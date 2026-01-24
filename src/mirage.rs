@@ -5,6 +5,7 @@ use nix::sys::signal::Signal;
 use nix::sys::wait::{WaitStatus, waitpid};
 use nix::unistd::Pid;
 use std::collections::HashMap;
+use std::error::Error;
 use std::ffi::CString;
 use std::fmt::Display;
 use std::path::{Path, PathBuf};
@@ -39,7 +40,7 @@ impl Display for InjectionError {
     }
 }
 
-impl std::error::Error for InjectionError {}
+impl Error for InjectionError {}
 
 impl From<nix::Error> for InjectionError {
     fn from(_: nix::Error) -> Self {
@@ -100,7 +101,7 @@ impl Mirage {
         }
     }
 
-    pub fn run(&mut self) -> Result<(), Box<dyn std::error::Error>> {
+    pub fn run(&mut self) -> Result<(), Box<dyn Error>> {
         let initial_child = self.initial_child;
         waitpid(initial_child, None)?;
         let opts = ptrace::Options::PTRACE_O_EXITKILL
@@ -138,11 +139,7 @@ impl Mirage {
         Ok(())
     }
 
-    fn dispatch_wait_status(
-        &mut self,
-        pid: Pid,
-        status: WaitStatus,
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    fn dispatch_wait_status(&mut self, pid: Pid, status: WaitStatus) -> Result<(), Box<dyn Error>> {
         let mut ctx = self
             .processes
             .remove(&pid)
@@ -171,7 +168,7 @@ impl Mirage {
         &mut self,
         ctx: &mut ProcessContext,
         status: WaitStatus,
-    ) -> Result<bool, Box<dyn std::error::Error>> {
+    ) -> Result<bool, Box<dyn Error>> {
         let pid = ctx.pid;
 
         match status {
@@ -228,7 +225,7 @@ impl Mirage {
         &mut self,
         ctx: &mut ProcessContext,
         sys_nr: u64,
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    ) -> Result<(), Box<dyn Error>> {
         let pid = ctx.pid;
 
         // --- 1. MOCKING (Security Bypass) ---
@@ -277,7 +274,7 @@ impl Mirage {
         &mut self,
         ctx: &mut ProcessContext,
         sys_nr: u64,
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    ) -> Result<(), Box<dyn Error>> {
         let pid = ctx.pid;
 
         // Restore Stack
@@ -380,7 +377,7 @@ impl Mirage {
         sys_nr: u64,
         arg_idx: usize,
         is_mkdir: bool,
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    ) -> Result<(), Box<dyn Error>> {
         let pid = ctx.pid;
         let path_ptr = self.adapter.get_arg(pid, arg_idx)?;
         if let Ok(path_str) = self.adapter.peek_string(pid, path_ptr) {
@@ -405,10 +402,7 @@ impl Mirage {
         Ok(())
     }
 
-    fn handle_execve(
-        &mut self,
-        ctx: &mut ProcessContext,
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    fn handle_execve(&mut self, ctx: &mut ProcessContext) -> Result<(), Box<dyn Error>> {
         let pid = ctx.pid;
         let filename_ptr = self.adapter.get_arg(pid, 0)?;
         let argv_ptr = self.adapter.get_arg(pid, 1)?;
@@ -495,7 +489,7 @@ impl Mirage {
         &mut self,
         ctx: &mut ProcessContext,
         sys_nr: u64,
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    ) -> Result<(), Box<dyn Error>> {
         let pid = ctx.pid;
         let old_idx = if sys_nr == SYS_RENAMEAT { 1 } else { 0 };
         let new_idx = if sys_nr == SYS_RENAMEAT { 3 } else { 1 };
@@ -515,11 +509,7 @@ impl Mirage {
         Ok(())
     }
 
-    fn read_remote_str_array(
-        &self,
-        pid: Pid,
-        addr: u64,
-    ) -> Result<Vec<String>, Box<dyn std::error::Error>> {
+    fn read_remote_str_array(&self, pid: Pid, addr: u64) -> Result<Vec<String>, Box<dyn Error>> {
         let mut result = Vec::new();
         let mut curr_ptr_addr = addr;
         loop {
@@ -539,7 +529,7 @@ impl Mirage {
         pid: Pid,
         args: &[String],
         stack_top: u64,
-    ) -> Result<u64, Box<dyn std::error::Error>> {
+    ) -> Result<u64, Box<dyn Error>> {
         let mut cursor = stack_top;
         let mut ptrs = Vec::new();
         for s in args {
@@ -568,7 +558,7 @@ impl Mirage {
         ctx: &mut ProcessContext,
         pid: Pid,
         required_size: usize,
-    ) -> Result<ScratchArea, Box<dyn std::error::Error>> {
+    ) -> Result<ScratchArea, Box<dyn Error>> {
         if required_size > ScratchArea::SIZE_LIMIT.max {
             return Err(Box::new(InjectionError::InsufficientAllocationSize(
                 required_size,
@@ -598,6 +588,13 @@ impl Mirage {
         size: usize,
     ) -> Result<ScratchArea, Box<dyn std::error::Error>> {
         let original_regs = self.adapter.get_all_regs(pid)?;
+        debug!(
+            "[Mirage] Injection Start (PID {}): PC={:x}, Syscall={}",
+            pid,
+            original_regs.get_instruction_pointer(),
+            original_regs.get_syscall_number(),
+        );
+
         let mut mmap_regs = original_regs.clone_box();
 
         mmap_regs.set_syscall_number(SYS_MMAP);
@@ -611,16 +608,42 @@ impl Mirage {
         ]);
 
         self.adapter.set_all_regs(pid, mmap_regs)?;
+
+        // Verify NT_ARM_SYSTEM_CALL write on debug builds to catch regression
+        if log::log_enabled!(log::Level::Debug) {
+            let os_sys = self.adapter.get_os_syscall_number(pid).unwrap_or(0);
+            debug!(
+                "[Mirage] Injecting mmap({}) via Syscall {} (OS_SYS={})",
+                size, SYS_MMAP, os_sys
+            );
+        }
+
         ptrace::syscall(pid, None)?;
-        waitpid(pid, None)?;
+
+        match waitpid(pid, None)? {
+            WaitStatus::PtraceSyscall(_) => {
+                // Good, we hit the syscall exit
+            }
+            other => {
+                debug!(
+                    "[Mirage] Injection failed: Unexpected wait status: {:?}",
+                    other
+                );
+                self.adapter.set_all_regs(pid, original_regs)?;
+                return Err(Box::new(InjectionError::SingleStepFailed));
+            }
+        }
 
         let exit_regs = self.adapter.get_all_regs(pid)?;
         let mmap_addr = exit_regs.get_return_value();
 
         if (mmap_addr as i64) < 0 && (mmap_addr as i64) > -4096 {
+            debug!("[Mirage] mmap failed with error code {}", mmap_addr as i64);
             self.adapter.set_all_regs(pid, original_regs)?;
             return Err(Box::new(InjectionError::MmapFailed(mmap_addr as i64)));
         }
+
+        debug!("[Mirage] Injection Success: Addr={:x}", mmap_addr);
 
         self.rewind_to_original_syscall(pid, &original_regs)?;
         self.adapter.set_all_regs(pid, original_regs)?;
@@ -632,7 +655,7 @@ impl Mirage {
         &mut self,
         pid: Pid,
         scratch_area: ScratchArea,
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    ) -> Result<(), Box<dyn Error>> {
         let original_regs = self.adapter.get_all_regs(pid)?;
         let mut munmap_regs = original_regs.clone_box();
 
@@ -652,7 +675,7 @@ impl Mirage {
         &self,
         pid: Pid,
         original_regs: &Box<dyn RegisterSet>,
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    ) -> Result<(), Box<dyn Error>> {
         let mut regs = original_regs.clone_box();
         let pc = regs.get_instruction_pointer();
         #[cfg(target_arch = "x86_64")]
@@ -676,6 +699,7 @@ mod tests {
 
     #[test]
     fn test_mmap_injection_native() -> Result<(), Box<dyn std::error::Error>> {
+        let _ = env_logger::builder().is_test(true).try_init();
         use nix::sys::wait::waitpid;
         use nix::unistd::{ForkResult, fork};
 
@@ -683,8 +707,9 @@ mod tests {
             ForkResult::Child => {
                 ptrace::traceme()?;
                 nix::sys::signal::raise(Signal::SIGSTOP)?;
-                // Trigger a simple syscall to be intercepted
-                let _ = nix::unistd::getpid();
+                // Trigger a guaranteed syscall (write) to avoid vDSO issues
+                use std::io::Write;
+                let _ = std::io::stdout().write(b"a");
                 std::process::exit(0);
             }
             ForkResult::Parent { child } => {

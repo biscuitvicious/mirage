@@ -3,9 +3,9 @@
 ## High Priority (Existing)
 
 ### Robust Stack Memory Injection
-* Address reliability issues with current sp - 1024 injection strategy
-* Research alternative injection methods (e.g., dedicated map page)
-* Implement red zone-aware stack injection for AArch64 and x86_64
+* [x] Address reliability issues with current sp - 1024 injection strategy
+* [x] Research alternative injection methods (e.g., mmap trapdoor)
+* [x] Implement stack-independent injection for AArch64 and x86_64
 * Add process_vm_writev fallback for Android hardened allocators
 
 ### Signal Propagation
