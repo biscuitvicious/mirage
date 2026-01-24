@@ -16,17 +16,28 @@ It uses `ptrace` to virtualize the filesystem and intercept system calls, creati
 * **Statefulness**: Manages a `HashMap<Pid, ProcessContext>`. 
 * **Failure Grace**: If a system call handler returns an `Err`, the orchestrator performs an **emergency resume** (`PTRACE_SYSCALL`) to keep the guest alive.
 
-### 3. `unionfs.rs` (Virtual Filesystem)
+### 3. `vfs.rs` (Virtual Filesystem)
 * **Purpose**: Logical path resolution and Copy-on-Write (CoW).
-* **Strategy**: Implements a logical walk of paths component by component to respect whiteouts (`.wh.`) and iterative symlinks.
-* **Infinite Loop Prevention**: `read_readdir_session` returns `EINVAL` if the provided buffer is too small for a single entry, preventing "Zero-Progress" CPU melt.
+* **Stacking**: Manages a generic `Vec<MountEntry>` stack allowing arbitrary layering (Lower, System, Upper, WorkDir).
+* **Atomic Operations**:
+    * **Opaque Directories**: Implements "Plant-then-Reveal". When resurrecting a deleted directory, it creates a staging directory with the `.wh..wh..opq` marker first, then renames it into place, before finally removing the whiteout.
+    * **Atomic Copy-Up**: Upgrading a file from ReadOnly to ReadWrite is done via a staging file and atomic rename.
+* **Infinite Loop Prevention**: 
+    * `resolve` has a hard limit of **40 iterations**.
+    * `readdir` returns `EINVAL` for tiny buffers to prevent "Zero-Progress" CPU melt.
+
+### 4. `main.rs` (CLI & Bootstrap)
+* **Purpose**: CLI parsing and physical anchoring.
+* **Anchoring**: All mount points are opened as `Arc<File>` handles at startup to prevent TOCTOU attacks.
+* **Mount Syntax**: supports complex Docker-like `-b host:guest:mode` syntax interleaved with `-s` system macros.
 
 ## Critical Invariants
 
-1. **Path Isolation**: The child thinks it is at `/`, but it is physically at `workspace/jail`.
+1. **Path Isolation**: The child thinks it is at `/`, but it is physically at `workspace/jail`. (Or other mount points).
 2. **Whitelist**: Paths like `/dev`, `/proc`, and `/sys` must be passed to the host kernel untouched.
 3. **Signal Suppression**: `SIGSTOP` on fork/clone must be swallowed so the parent shell doesn't think the child is suspended.
 4. **Syscall Mocking**: Root-like syscalls (`setuid`/`setgid`) are swapped for harmless `getpid` calls on entry to bypass Android Seccomp filters.
+5. **Physical Consistency**: Never operate on paths blindly; always resolve against the active mount stack and valid open anchors.
 
 ## Deployment Target
 * **Primary**: AArch64 (Android/Termux).
