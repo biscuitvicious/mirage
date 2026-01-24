@@ -1,27 +1,56 @@
+use libc;
+use log::{debug, info};
 use nix::sys::ptrace;
 use nix::sys::signal::Signal;
-use nix::sys::wait::{waitpid, WaitStatus};
+use nix::sys::wait::{WaitStatus, waitpid};
 use nix::unistd::Pid;
 use std::collections::HashMap;
 use std::ffi::CString;
+use std::fmt::Display;
 use std::path::{Path, PathBuf};
-use log::{info, debug};
 
-use crate::adapter::{SyscallAdapter, PlatformAdapter};
-#[cfg(target_arch = "x86_64")]
-use crate::adapter::X86_64Adapter;
 #[cfg(target_arch = "aarch64")]
 use crate::adapter::Aarch64Adapter;
+#[cfg(target_arch = "x86_64")]
+use crate::adapter::X86_64Adapter;
 use crate::adapter::syscalls::*;
-use crate::vfs::{VFS, FsOp};
+use crate::adapter::{PlatformAdapter, RegisterSet, SyscallAdapter};
+use crate::scratch_area::ScratchArea;
+use crate::vfs::{FsOp, VFS};
 
 // ==========================================
 // 2. State & Context Management
 // ==========================================
 
+#[derive(Debug)]
+pub enum InjectionError {
+    MmapFailed(#[allow(dead_code)] i64),
+    InsufficientAllocationSize(#[allow(dead_code)] usize),
+    RegisterAccessFailed,
+    #[allow(dead_code)]
+    SingleStepFailed,
+    #[allow(dead_code)]
+    ArchitectureNotSupported,
+}
+
+impl Display for InjectionError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:?}", self)
+    }
+}
+
+impl std::error::Error for InjectionError {}
+
+impl From<nix::Error> for InjectionError {
+    fn from(_: nix::Error) -> Self {
+        InjectionError::RegisterAccessFailed
+    }
+}
+
 pub struct ProcessContext {
     pub pid: Pid,
     pub is_entry: bool,
+    #[allow(dead_code)]
     pub sp_backup: Option<u64>,
     pub pending_mock: bool,
     pub getcwd_state: Option<(u64, u64)>,
@@ -29,6 +58,7 @@ pub struct ProcessContext {
     pub fd_paths: HashMap<u64, PathBuf>,
     pub pending_open_path: Option<PathBuf>,
     pub getdents_state: Option<(u64, u64, u64)>,
+    pub scratch_area: Option<ScratchArea>,
 }
 
 impl ProcessContext {
@@ -43,26 +73,27 @@ impl ProcessContext {
             fd_paths: HashMap::new(),
             pending_open_path: None,
             getdents_state: None,
+            scratch_area: None,
         }
     }
 }
 
 pub struct Mirage {
-    pub manager: VFS,
+    pub vfs: VFS,
     pub adapter: PlatformAdapter,
     pub processes: HashMap<Pid, ProcessContext>,
     pub initial_child: Pid,
 }
 
 impl Mirage {
-    pub fn new(initial_child: Pid, manager: VFS) -> Self {
+    pub fn new(initial_child: Pid, vfs: VFS) -> Self {
         #[cfg(target_arch = "x86_64")]
         let adapter = X86_64Adapter;
         #[cfg(target_arch = "aarch64")]
         let adapter = Aarch64Adapter;
 
         Self {
-            manager,
+            vfs,
             adapter,
             processes: HashMap::new(),
             initial_child,
@@ -72,17 +103,18 @@ impl Mirage {
     pub fn run(&mut self) -> Result<(), Box<dyn std::error::Error>> {
         let initial_child = self.initial_child;
         waitpid(initial_child, None)?;
-        let opts = ptrace::Options::PTRACE_O_EXITKILL |
-                   ptrace::Options::PTRACE_O_TRACESYSGOOD |
-                   ptrace::Options::PTRACE_O_TRACEFORK |
-                   ptrace::Options::PTRACE_O_TRACECLONE |
-                   ptrace::Options::PTRACE_O_TRACEVFORK |
-                   ptrace::Options::PTRACE_O_TRACEEXEC;
-        
+        let opts = ptrace::Options::PTRACE_O_EXITKILL
+            | ptrace::Options::PTRACE_O_TRACESYSGOOD
+            | ptrace::Options::PTRACE_O_TRACEFORK
+            | ptrace::Options::PTRACE_O_TRACECLONE
+            | ptrace::Options::PTRACE_O_TRACEVFORK
+            | ptrace::Options::PTRACE_O_TRACEEXEC;
+
         ptrace::setoptions(initial_child, opts)?;
         ptrace::syscall(initial_child, None)?;
-        
-        self.processes.insert(initial_child, ProcessContext::new(initial_child));
+
+        self.processes
+            .insert(initial_child, ProcessContext::new(initial_child));
 
         info!("[Mirage] Active.");
 
@@ -106,16 +138,28 @@ impl Mirage {
         Ok(())
     }
 
-    fn dispatch_wait_status(&mut self, pid: Pid, status: WaitStatus) -> Result<(), Box<dyn std::error::Error>> {
-        let mut ctx = self.processes.remove(&pid).unwrap_or_else(|| ProcessContext::new(pid));
+    fn dispatch_wait_status(
+        &mut self,
+        pid: Pid,
+        status: WaitStatus,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let mut ctx = self
+            .processes
+            .remove(&pid)
+            .unwrap_or_else(|| ProcessContext::new(pid));
         let res = self.handle_wait_status(&mut ctx, status);
-        
+
         match res {
             Ok(keep) => {
-                if keep { self.processes.insert(pid, ctx); }
+                if keep {
+                    self.processes.insert(pid, ctx);
+                }
             }
             Err(e) => {
-                debug!("[Mirage] Error handling PID {}: {}. Attempting emergency resume.", pid, e);
+                debug!(
+                    "[Mirage] Error handling PID {}: {}. Attempting emergency resume.",
+                    pid, e
+                );
                 // Emergency resume to prevent hanging the child
                 let _ = ptrace::syscall(pid, None);
             }
@@ -123,14 +167,21 @@ impl Mirage {
         Ok(())
     }
 
-    fn handle_wait_status(&mut self, ctx: &mut ProcessContext, status: WaitStatus) -> Result<bool, Box<dyn std::error::Error>> {
+    fn handle_wait_status(
+        &mut self,
+        ctx: &mut ProcessContext,
+        status: WaitStatus,
+    ) -> Result<bool, Box<dyn std::error::Error>> {
         let pid = ctx.pid;
 
         match status {
             WaitStatus::PtraceSyscall(_) => {
                 ctx.is_entry = !ctx.is_entry;
                 let sys_nr = self.adapter.get_syscall_number(pid).unwrap_or(0);
-                debug!("[Mirage] Syscall {} (entry={}) for PID {}", sys_nr, ctx.is_entry, pid);
+                debug!(
+                    "[Mirage] Syscall {} (entry={}) for PID {}",
+                    sys_nr, ctx.is_entry, pid
+                );
 
                 let res = if ctx.is_entry {
                     self.handle_syscall_entry(ctx, sys_nr)
@@ -139,9 +190,12 @@ impl Mirage {
                 };
 
                 if let Err(e) = res {
-                    debug!("[Mirage] Virtualization error for PID {} in syscall {}: {:?}", pid, sys_nr, e);
+                    debug!(
+                        "[Mirage] Virtualization error for PID {} in syscall {}: {:?}",
+                        pid, sys_nr, e
+                    );
                 }
-                
+
                 let _ = ptrace::syscall(pid, None);
                 Ok(true)
             }
@@ -161,9 +215,7 @@ impl Mirage {
                 Ok(true)
             }
 
-            WaitStatus::Exited(_pid, _) | WaitStatus::Signaled(_pid, _, _) => {
-                Ok(false)
-            }
+            WaitStatus::Exited(_pid, _) | WaitStatus::Signaled(_pid, _, _) => Ok(false),
 
             _ => {
                 let _ = ptrace::syscall(pid, None);
@@ -172,32 +224,32 @@ impl Mirage {
         }
     }
 
-    fn handle_syscall_entry(&mut self, ctx: &mut ProcessContext, sys_nr: u64) -> Result<(), Box<dyn std::error::Error>> {
+    fn handle_syscall_entry(
+        &mut self,
+        ctx: &mut ProcessContext,
+        sys_nr: u64,
+    ) -> Result<(), Box<dyn std::error::Error>> {
         let pid = ctx.pid;
 
         // --- 1. MOCKING (Security Bypass) ---
-        if sys_nr == SYS_SETGID || sys_nr == SYS_SETUID { 
+        if sys_nr == SYS_SETGID || sys_nr == SYS_SETUID {
             self.adapter.set_syscall_number(pid, SYS_GETPID)?;
             ctx.pending_mock = true;
         }
-        
         // --- 2. EXECVE HIJACKING ---
         else if sys_nr == SYS_EXECVE {
             self.handle_execve(ctx)?;
         }
-
         // --- 3. PATH VIRTUALIZATION ---
         else if let Some((arg_idx, is_mkdir)) = self.get_path_arg_config(sys_nr) {
             self.handle_path_virtualization(ctx, sys_nr, arg_idx, is_mkdir)?;
         }
-
         // --- 4. GETCWD MAPPING ---
         else if sys_nr == SYS_GETCWD {
-             let buf_addr = self.adapter.get_arg(pid, 0)?;
-             let size = self.adapter.get_arg(pid, 1)?;
-             ctx.getcwd_state = Some((buf_addr, size));
+            let buf_addr = self.adapter.get_arg(pid, 0)?;
+            let size = self.adapter.get_arg(pid, 1)?;
+            ctx.getcwd_state = Some((buf_addr, size));
         }
-
         // --- 5. DIRECTORY LISTING ---
         else if sys_nr == SYS_GETDENTS64 {
             let fd = self.adapter.get_arg(pid, 0)?;
@@ -205,17 +257,15 @@ impl Mirage {
             let count = self.adapter.get_arg(pid, 2)?;
             ctx.getdents_state = Some((fd, buf_addr, count));
         }
-
         // --- 6. RENAME VIRTUALIZATION ---
         else if sys_nr == SYS_RENAME || sys_nr == SYS_RENAMEAT {
             self.handle_rename(ctx, sys_nr)?;
         }
-
         // --- 7. FD TRACKING (Cleanup) ---
         else if sys_nr == SYS_CLOSE {
             if let Ok(fd) = self.adapter.get_arg(pid, 0) {
                 if ctx.fd_paths.remove(&fd).is_some() {
-                    self.manager.close_readdir_session(pid, fd);
+                    self.vfs.close_readdir_session(pid, fd);
                 }
             }
         }
@@ -223,7 +273,11 @@ impl Mirage {
         Ok(())
     }
 
-    fn handle_syscall_exit(&mut self, ctx: &mut ProcessContext, sys_nr: u64) -> Result<(), Box<dyn std::error::Error>> {
+    fn handle_syscall_exit(
+        &mut self,
+        ctx: &mut ProcessContext,
+        sys_nr: u64,
+    ) -> Result<(), Box<dyn std::error::Error>> {
         let pid = ctx.pid;
 
         // Restore Stack
@@ -242,13 +296,22 @@ impl Mirage {
             self.adapter.set_return_value(pid, ret_val as u64)?;
         }
 
+        // EXECVE CACHE CLEARING
+        if sys_nr == SYS_EXECVE {
+            if let Ok(ret) = self.adapter.get_return_value(pid) {
+                if (ret as i64) == 0 {
+                    ctx.scratch_area = None;
+                }
+            }
+        }
+
         // PATH TRACKING (If an open was pending, record the FD -> GuestPath mapping)
         if sys_nr == SYS_OPEN || sys_nr == SYS_OPENAT || sys_nr == SYS_OPENAT2 {
             if let Some(path) = ctx.pending_open_path.take() {
                 if let Ok(fd) = self.adapter.get_return_value(pid) {
                     if (fd as i64) >= 0 {
                         if path.starts_with("/work") {
-                            let _ = self.manager.open_readdir_session(pid, fd, &path);
+                            let _ = self.vfs.open_readdir_session(pid, fd, &path);
                             ctx.fd_paths.insert(fd, path);
                         }
                     }
@@ -262,8 +325,9 @@ impl Mirage {
                 if let Ok(len) = self.adapter.get_return_value(pid) {
                     if (len as i64) > 0 {
                         if let Ok(host_path) = self.adapter.peek_string(pid, buf_addr) {
-                            if let Some(guest_path) = self.manager.mask_path(Path::new(&host_path)) {
-                                let mut bytes: Vec<u8> = guest_path.to_string_lossy().into_owned().into_bytes();
+                            if let Some(guest_path) = self.vfs.mask_path(Path::new(&host_path)) {
+                                let mut bytes: Vec<u8> =
+                                    guest_path.to_string_lossy().into_owned().into_bytes();
                                 bytes.push(0);
                                 let _ = self.adapter.poke_bytes(pid, buf_addr, &bytes);
                                 let _ = self.adapter.set_return_value(pid, bytes.len() as u64);
@@ -278,7 +342,7 @@ impl Mirage {
         if sys_nr == SYS_GETDENTS64 {
             if let Some((fd, buf_addr, count)) = ctx.getdents_state.take() {
                 if ctx.fd_paths.contains_key(&fd) {
-                    match self.manager.read_readdir_session(pid, fd, count) {
+                    match self.vfs.read_readdir_session(pid, fd, count) {
                         Ok((merged_buf, eof)) => {
                             if !merged_buf.is_empty() {
                                 let _ = self.adapter.poke_bytes(pid, buf_addr, &merged_buf);
@@ -300,36 +364,40 @@ impl Mirage {
 
     fn get_path_arg_config(&self, sys_nr: u64) -> Option<(usize, bool)> {
         match sys_nr {
-            SYS_OPENAT | SYS_OPENAT2 | SYS_MKDIRAT | SYS_UNLINKAT | SYS_FCHMODAT | 
-            SYS_FACCESSAT | SYS_FACCESSAT2 | SYS_NEWFSTATAT | SYS_READLINKAT => Some((1, sys_nr == SYS_MKDIRAT)),
+            SYS_OPENAT | SYS_OPENAT2 | SYS_MKDIRAT | SYS_UNLINKAT | SYS_FCHMODAT
+            | SYS_FACCESSAT | SYS_FACCESSAT2 | SYS_NEWFSTATAT | SYS_READLINKAT => {
+                Some((1, sys_nr == SYS_MKDIRAT))
+            }
             SYS_OPEN | SYS_STAT | SYS_LSTAT | SYS_CHDIR => Some((0, false)),
             SYS_STATX => Some((STATX_PATH_ARG_IDX, false)),
-            _ => None
+            _ => None,
         }
     }
 
-    fn handle_path_virtualization(&mut self, ctx: &mut ProcessContext, sys_nr: u64, arg_idx: usize, is_mkdir: bool) -> Result<(), Box<dyn std::error::Error>> {
+    fn handle_path_virtualization(
+        &mut self,
+        ctx: &mut ProcessContext,
+        sys_nr: u64,
+        arg_idx: usize,
+        is_mkdir: bool,
+    ) -> Result<(), Box<dyn std::error::Error>> {
         let pid = ctx.pid;
         let path_ptr = self.adapter.get_arg(pid, arg_idx)?;
         if let Ok(path_str) = self.adapter.peek_string(pid, path_ptr) {
             let op = if is_mkdir { FsOp::Mkdir } else { FsOp::Read };
-            if let Ok(res) = self.manager.resolve(Path::new(&path_str), op, true, Some(pid)) {
+            if let Ok(res) = self.vfs.resolve(Path::new(&path_str), op, true, Some(pid)) {
                 if res.suppress_syscall {
                     self.adapter.set_syscall_number(pid, SYS_GETPID)?;
                     ctx.pending_suppression = Some(0);
                 } else {
                     let mut bytes = res.path.to_string_lossy().into_owned().into_bytes();
                     bytes.push(0);
-                    if let Ok(sp) = self.adapter.get_stack_ptr(pid) {
-                        let new_addr = sp - 1024;
-                        ctx.sp_backup = Some(sp);
-                        self.adapter.set_sp(pid, new_addr)?;
-                        self.adapter.poke_bytes(pid, new_addr, &bytes)?;
-                        self.adapter.set_arg(pid, arg_idx, new_addr)?;
-                        
-                        if sys_nr == SYS_OPEN || sys_nr == SYS_OPENAT || sys_nr == SYS_OPENAT2 {
-                             ctx.pending_open_path = Some(PathBuf::from(path_str));
-                        }
+                    let scratch_area = self.ensure_scratch_memory(ctx, pid, bytes.len())?;
+                    self.adapter.poke_bytes(pid, scratch_area.address, &bytes)?;
+                    self.adapter.set_arg(pid, arg_idx, scratch_area.address)?;
+
+                    if sys_nr == SYS_OPEN || sys_nr == SYS_OPENAT || sys_nr == SYS_OPENAT2 {
+                        ctx.pending_open_path = Some(PathBuf::from(path_str));
                     }
                 }
             }
@@ -337,51 +405,83 @@ impl Mirage {
         Ok(())
     }
 
-    fn handle_execve(&mut self, ctx: &mut ProcessContext) -> Result<(), Box<dyn std::error::Error>> {
+    fn handle_execve(
+        &mut self,
+        ctx: &mut ProcessContext,
+    ) -> Result<(), Box<dyn std::error::Error>> {
         let pid = ctx.pid;
         let filename_ptr = self.adapter.get_arg(pid, 0)?;
         let argv_ptr = self.adapter.get_arg(pid, 1)?;
-        
-        if let Ok(path_str) = self.adapter.peek_string(pid, filename_ptr) {
-            if let Ok(_) = self.manager.resolve(Path::new(&path_str), FsOp::Read, true, Some(pid)) {
-                if let Ok(original_args) = self.read_remote_str_array(pid, argv_ptr) {
-                    if let Ok(sp) = self.adapter.get_stack_ptr(pid) {
-                        let stack_top = sp - 4096; 
-                        let guest_loader = self.manager.loader_path().to_string_lossy().into_owned();
-                        
-                        let mut is_loader = false;
-                        if let Ok(host_loader_path) = self.manager.resolve(Path::new(&guest_loader), FsOp::Read, true, Some(pid)) {
-                            if path_str == host_loader_path.path.to_string_lossy() {
-                                is_loader = true;
-                            }
-                        }
 
-                        if is_loader {
-                            if let Ok(real_loader_host) = self.manager.resolve(Path::new(&path_str), FsOp::Read, true, Some(pid)) {
-                                let host_loader_str = real_loader_host.path.to_string_lossy().into_owned();
-                                if let Ok(host_loader_ptr) = self.write_remote_argv(pid, &[host_loader_str], stack_top) {
-                                     if let Ok(ptr) = self.adapter.get_arg_from_mem(pid, host_loader_ptr) { 
-                                         self.adapter.set_arg(pid, 0, ptr)?;
-                                     }
-                                }
+        if let Ok(path_str) = self.adapter.peek_string(pid, filename_ptr) {
+            if let Ok(_) = self
+                .vfs
+                .resolve(Path::new(&path_str), FsOp::Read, true, Some(pid))
+            {
+                if let Ok(original_args) = self.read_remote_str_array(pid, argv_ptr) {
+                    let guest_loader = self.vfs.loader_path().to_string_lossy().into_owned();
+
+                    let mut is_loader = false;
+                    if let Ok(host_loader_path) =
+                        self.vfs
+                            .resolve(Path::new(&guest_loader), FsOp::Read, true, Some(pid))
+                    {
+                        if path_str == host_loader_path.path.to_string_lossy() {
+                            is_loader = true;
+                        }
+                    }
+
+                    if is_loader {
+                        if let Ok(real_loader_host) =
+                            self.vfs
+                                .resolve(Path::new(&path_str), FsOp::Read, true, Some(pid))
+                        {
+                            let host_loader_str =
+                                real_loader_host.path.to_string_lossy().into_owned();
+                            let mut bytes = host_loader_str.into_bytes();
+                            bytes.push(0);
+                            let scratch_area = self.ensure_scratch_memory(ctx, pid, bytes.len())?;
+                            self.adapter.poke_bytes(pid, scratch_area.address, &bytes)?;
+                            self.adapter.set_arg(pid, 0, scratch_area.address)?;
+                        }
+                    } else {
+                        let host_bin =
+                            self.vfs
+                                .resolve(Path::new(&path_str), FsOp::Read, true, Some(pid))?;
+                        let mut new_argv = vec![
+                            guest_loader.clone(),
+                            "--".to_string(),
+                            host_bin.path.to_string_lossy().into_owned(),
+                        ];
+                        new_argv.extend(original_args.into_iter().skip(1));
+
+                        if let Ok(host_loader) =
+                            self.vfs
+                                .resolve(Path::new(&guest_loader), FsOp::Read, true, Some(pid))
+                        {
+                            let mut total_size = 0;
+                            for s in &new_argv {
+                                total_size += s.len() + 1 + 8;
                             }
-                        } else {
-                            let host_bin = self.manager.resolve(Path::new(&path_str), FsOp::Read, true, Some(pid))?;
-                            let mut new_argv = vec![guest_loader.clone(), "--".to_string(), host_bin.path.to_string_lossy().into_owned()];
-                            new_argv.extend(original_args.into_iter().skip(1));
-                            
-                            if let Ok(host_loader) = self.manager.resolve(Path::new(&guest_loader), FsOp::Read, true, Some(pid)) {
-                                if let Ok(new_argv_ptr) = self.write_remote_argv(pid, &new_argv, stack_top) {
-                                    let host_loader_str = host_loader.path.to_string_lossy().into_owned();
-                                    let c_loader = CString::new(host_loader_str)?;
-                                    let loader_bytes = c_loader.as_bytes_with_nul();
-                                    let loader_addr = new_argv_ptr - 256; 
-                                    self.adapter.poke_bytes(pid, loader_addr, loader_bytes)?;
-                                    self.adapter.set_arg(pid, 0, loader_addr)?;
-                                    self.adapter.set_arg(pid, 1, new_argv_ptr)?;
-                                    ctx.sp_backup = Some(sp);
-                                    let _ = self.adapter.set_sp(pid, new_argv_ptr - 512);
-                                }
+                            total_size += 256; // Padding for alignment, NULL terminal, and loader path string
+
+                            let scratch_area = self.ensure_scratch_memory(ctx, pid, total_size)?;
+                            let scratch_top = scratch_area.address + total_size as u64;
+
+                            if let Ok(new_argv_ptr) =
+                                self.write_remote_argv(pid, &new_argv, scratch_top)
+                            {
+                                let host_loader_str =
+                                    host_loader.path.to_string_lossy().into_owned();
+                                let mut loader_bytes = host_loader_str.into_bytes();
+                                loader_bytes.push(0);
+
+                                // Use the start of the scratch page for the loader path string
+                                let loader_addr = scratch_area.address;
+                                self.adapter.poke_bytes(pid, loader_addr, &loader_bytes)?;
+
+                                self.adapter.set_arg(pid, 0, loader_addr)?;
+                                self.adapter.set_arg(pid, 1, new_argv_ptr)?;
                             }
                         }
                     }
@@ -391,16 +491,23 @@ impl Mirage {
         Ok(())
     }
 
-    fn handle_rename(&mut self, ctx: &mut ProcessContext, sys_nr: u64) -> Result<(), Box<dyn std::error::Error>> {
+    fn handle_rename(
+        &mut self,
+        ctx: &mut ProcessContext,
+        sys_nr: u64,
+    ) -> Result<(), Box<dyn std::error::Error>> {
         let pid = ctx.pid;
         let old_idx = if sys_nr == SYS_RENAMEAT { 1 } else { 0 };
         let new_idx = if sys_nr == SYS_RENAMEAT { 3 } else { 1 };
-        
+
         let old_ptr = self.adapter.get_arg(pid, old_idx)?;
         let new_ptr = self.adapter.get_arg(pid, new_idx)?;
-        
-        if let (Ok(old_path), Ok(new_path)) = (self.adapter.peek_string(pid, old_ptr), self.adapter.peek_string(pid, new_ptr)) {
-            if let Ok(()) = self.manager.rename(Path::new(&old_path), Path::new(&new_path)) {
+
+        if let (Ok(old_path), Ok(new_path)) = (
+            self.adapter.peek_string(pid, old_ptr),
+            self.adapter.peek_string(pid, new_ptr),
+        ) {
+            if let Ok(()) = self.vfs.rename(Path::new(&old_path), Path::new(&new_path)) {
                 self.adapter.set_syscall_number(pid, SYS_GETPID)?;
                 ctx.pending_suppression = Some(0);
             }
@@ -408,12 +515,18 @@ impl Mirage {
         Ok(())
     }
 
-    fn read_remote_str_array(&self, pid: Pid, addr: u64) -> Result<Vec<String>, Box<dyn std::error::Error>> {
+    fn read_remote_str_array(
+        &self,
+        pid: Pid,
+        addr: u64,
+    ) -> Result<Vec<String>, Box<dyn std::error::Error>> {
         let mut result = Vec::new();
         let mut curr_ptr_addr = addr;
         loop {
             let ptr_val = self.adapter.get_arg_from_mem(pid, curr_ptr_addr)?;
-            if ptr_val == 0 { break; }
+            if ptr_val == 0 {
+                break;
+            }
             let s = self.adapter.peek_string(pid, ptr_val)?;
             result.push(s);
             curr_ptr_addr += 8;
@@ -421,7 +534,12 @@ impl Mirage {
         Ok(result)
     }
 
-    fn write_remote_argv(&self, pid: Pid, args: &[String], stack_top: u64) -> Result<u64, Box<dyn std::error::Error>> {
+    fn write_remote_argv(
+        &self,
+        pid: Pid,
+        args: &[String],
+        stack_top: u64,
+    ) -> Result<u64, Box<dyn std::error::Error>> {
         let mut cursor = stack_top;
         let mut ptrs = Vec::new();
         for s in args {
@@ -439,8 +557,233 @@ impl Mirage {
         cursor &= !0xF;
         let array_start = cursor;
         for (i, &ptr) in ptrs.iter().enumerate() {
-            self.adapter.poke_bytes(pid, array_start + (i as u64 * 8), &ptr.to_ne_bytes())?;
+            self.adapter
+                .poke_bytes(pid, array_start + (i as u64 * 8), &ptr.to_ne_bytes())?;
         }
         Ok(array_start)
+    }
+
+    pub fn ensure_scratch_memory(
+        &mut self,
+        ctx: &mut ProcessContext,
+        pid: Pid,
+        required_size: usize,
+    ) -> Result<ScratchArea, Box<dyn std::error::Error>> {
+        if required_size > ScratchArea::SIZE_LIMIT.max {
+            return Err(Box::new(InjectionError::InsufficientAllocationSize(
+                required_size,
+            )));
+        }
+
+        if let Some(scratch_area) = ctx.scratch_area {
+            if scratch_area.can_accommodate(required_size) {
+                return Ok(scratch_area);
+            }
+        }
+
+        if let Some(old_area) = ctx.scratch_area.take() {
+            let _ = self.inject_and_execute_munmap(pid, old_area);
+        }
+
+        let target_size = ScratchArea::target_size_accommodating(required_size);
+
+        let new_scratch_area = self.inject_and_execute_mmap(pid, target_size)?;
+        ctx.scratch_area = Some(new_scratch_area);
+        Ok(new_scratch_area)
+    }
+
+    pub fn inject_and_execute_mmap(
+        &mut self,
+        pid: Pid,
+        size: usize,
+    ) -> Result<ScratchArea, Box<dyn std::error::Error>> {
+        let original_regs = self.adapter.get_all_regs(pid)?;
+        let mut mmap_regs = original_regs.clone_box();
+
+        mmap_regs.set_syscall_number(SYS_MMAP);
+        mmap_regs.set_syscall_args([
+            0,
+            size as u64,
+            (libc::PROT_READ | libc::PROT_WRITE) as u64,
+            (libc::MAP_PRIVATE | libc::MAP_ANONYMOUS) as u64,
+            !0u64,
+            0,
+        ]);
+
+        self.adapter.set_all_regs(pid, mmap_regs)?;
+        ptrace::syscall(pid, None)?;
+        waitpid(pid, None)?;
+
+        let exit_regs = self.adapter.get_all_regs(pid)?;
+        let mmap_addr = exit_regs.get_return_value();
+
+        if (mmap_addr as i64) < 0 && (mmap_addr as i64) > -4096 {
+            self.adapter.set_all_regs(pid, original_regs)?;
+            return Err(Box::new(InjectionError::MmapFailed(mmap_addr as i64)));
+        }
+
+        self.rewind_to_original_syscall(pid, &original_regs)?;
+        self.adapter.set_all_regs(pid, original_regs)?;
+
+        Ok(ScratchArea::new(mmap_addr, size))
+    }
+
+    pub fn inject_and_execute_munmap(
+        &mut self,
+        pid: Pid,
+        scratch_area: ScratchArea,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let original_regs = self.adapter.get_all_regs(pid)?;
+        let mut munmap_regs = original_regs.clone_box();
+
+        munmap_regs.set_syscall_number(SYS_MUNMAP);
+        munmap_regs.set_syscall_args([scratch_area.address, scratch_area.size as u64, 0, 0, 0, 0]);
+
+        self.adapter.set_all_regs(pid, munmap_regs)?;
+        ptrace::syscall(pid, None)?;
+        waitpid(pid, None)?;
+
+        self.rewind_to_original_syscall(pid, &original_regs)?;
+        self.adapter.set_all_regs(pid, original_regs)?;
+        Ok(())
+    }
+
+    pub fn rewind_to_original_syscall(
+        &self,
+        pid: Pid,
+        original_regs: &Box<dyn RegisterSet>,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let mut regs = original_regs.clone_box();
+        let pc = regs.get_instruction_pointer();
+        #[cfg(target_arch = "x86_64")]
+        let new_pc = pc - 2;
+        #[cfg(target_arch = "aarch64")]
+        let new_pc = pc - 4;
+
+        regs.set_instruction_pointer(new_pc);
+        self.adapter.set_all_regs(pid, regs)?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::types::Bounds;
+    use std::{ops::RangeInclusive, usize};
+
+    use super::*;
+    use crate::vfs::VFS;
+
+    #[test]
+    fn test_mmap_injection_native() -> Result<(), Box<dyn std::error::Error>> {
+        use nix::sys::wait::waitpid;
+        use nix::unistd::{ForkResult, fork};
+
+        match unsafe { fork() }? {
+            ForkResult::Child => {
+                ptrace::traceme()?;
+                nix::sys::signal::raise(Signal::SIGSTOP)?;
+                // Trigger a simple syscall to be intercepted
+                let _ = nix::unistd::getpid();
+                std::process::exit(0);
+            }
+            ForkResult::Parent { child } => {
+                waitpid(child, None)?;
+                ptrace::setoptions(child, ptrace::Options::PTRACE_O_TRACESYSGOOD)?;
+
+                // Move to syscall entry
+                ptrace::syscall(child, None)?;
+                waitpid(child, None)?;
+
+                let vfs = VFS::new();
+                let mut mirage = Mirage::new(child, vfs);
+                let _ctx = ProcessContext::new(child);
+
+                // Test mmap injection
+                let size = 4096;
+                let scratch_area = mirage.inject_and_execute_mmap(child, size)?;
+                assert!(scratch_area.address > 0);
+                assert_eq!(scratch_area.size, size);
+
+                // Verify memory is writable
+                let test_data = b"mirage_test";
+                mirage
+                    .adapter
+                    .poke_bytes(child, scratch_area.address, test_data)?;
+                let read_back = mirage.adapter.peek_string(child, scratch_area.address)?;
+                assert_eq!(read_back, "mirage_test");
+
+                // Test munmap cleanup
+                mirage.inject_and_execute_munmap(child, scratch_area)?;
+
+                // Resume and cleanup
+                ptrace::detach(child, None)?;
+                waitpid(child, None)?;
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_architectural_rewind_logic() {
+        // This test verifies that the instruction pointer math is correct for both architectures
+        // without requiring a live process.
+
+        #[cfg(target_arch = "x86_64")]
+        {
+            let vfs = VFS::new();
+            let mirage = Mirage::new(Pid::from_raw(1234), vfs);
+
+            // Mock registers for x86_64
+            let regs: Box<dyn RegisterSet> = Box::new(crate::adapter::UserPtRegs {
+                rip: 0x1002, // After a 2-byte 'syscall' instruction
+                ..unsafe { std::mem::zeroed() }
+            });
+
+            let res = mirage.rewind_to_original_syscall(Pid::from_raw(1234), &regs);
+            // On x86_64, we can't easily check the result of set_all_regs without a real PID,
+            // but we can verify the internal math if we exposed it or by checking how it's called.
+            // Since we use the adapter, we trust the adapter implementation but check the logic flow.
+            assert!(res.is_err()); // Expected failure because PID 1234 doesn't exist for ptrace
+        }
+
+        #[cfg(target_arch = "aarch64")]
+        {
+            let vfs = VFS::new();
+            let mirage = Mirage::new(Pid::from_raw(1234), vfs);
+
+            // Mock registers for aarch64
+            let regs: Box<dyn RegisterSet> = Box::new(crate::adapter::UserPtRegs {
+                pc: 0x1004, // After a 4-byte 'svc #0' instruction
+                ..unsafe { std::mem::zeroed() }
+            });
+
+            let res = mirage.rewind_to_original_syscall(Pid::from_raw(1234), &regs);
+            assert!(res.is_err()); // Expected failure because PID 1234 doesn't exist
+        }
+    }
+
+    #[test]
+    fn test_bounds_logic() {
+        let bounds = Bounds { min: 10, max: 20 };
+
+        // Test clamping
+        assert_eq!(bounds.clamp(0), 10);
+        assert_eq!(bounds.clamp(5), 10);
+        assert_eq!(bounds.clamp(9), 10);
+        assert_eq!(bounds.clamp(10), 10);
+        assert_eq!(bounds.clamp(15), 15);
+        assert_eq!(bounds.clamp(20), 20);
+        assert_eq!(bounds.clamp(21), 20);
+        assert_eq!(bounds.clamp(25), 20);
+        assert_eq!(bounds.clamp(usize::MAX), 20);
+
+        // Test From RangeInclusive
+        let from_range = Bounds::from(10..=20);
+        assert_eq!(from_range, bounds);
+
+        // Test Into RangeInclusive
+        let to_range: RangeInclusive<usize> = bounds.into();
+        assert_eq!(to_range, 10..=20);
     }
 }

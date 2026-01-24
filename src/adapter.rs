@@ -1,6 +1,7 @@
 use nix::sys::ptrace;
 use nix::unistd::Pid;
 use std::mem;
+use std::any::Any;
 
 // ==========================================
 // 1. Architecture Adapters & Constants
@@ -31,6 +32,8 @@ pub mod syscalls {
     pub const SYS_RENAMEAT: u64 = 264;
     pub const SYS_GETDENTS64: u64 = 217;
     pub const SYS_CLOSE: u64 = 3;
+    pub const SYS_MMAP: u64 = 9;
+    pub const SYS_MUNMAP: u64 = 11;
     pub const STATX_PATH_ARG_IDX: usize = 1;
 }
 
@@ -59,13 +62,36 @@ pub mod syscalls {
     pub const SYS_RENAMEAT: u64 = 38;
     pub const SYS_GETDENTS64: u64 = 61;
     pub const SYS_CLOSE: u64 = 57;
+    pub const SYS_MMAP: u64 = 222;
+    pub const SYS_MUNMAP: u64 = 215;
     pub const STATX_PATH_ARG_IDX: usize = 1;
+}
+
+pub trait RegisterSet {
+    fn as_any(&self) -> &dyn Any;
+    #[allow(dead_code)]
+    fn as_any_mut(&mut self) -> &mut dyn Any;
+    #[allow(dead_code)]
+    fn get_syscall_number(&self) -> u64;
+    fn set_syscall_number(&mut self, nr: u64);
+    #[allow(dead_code)]
+    fn get_syscall_args(&self) -> [u64; 6];
+    fn set_syscall_args(&mut self, args: [u64; 6]);
+    fn get_return_value(&self) -> u64;
+    #[allow(dead_code)]
+    fn set_return_value(&mut self, val: u64);
+    fn get_instruction_pointer(&self) -> u64;
+    fn set_instruction_pointer(&mut self, pc: u64);
+    #[allow(dead_code)]
+    fn get_stack_pointer(&self) -> u64;
+    fn clone_box(&self) -> Box<dyn RegisterSet>;
 }
 
 pub trait SyscallAdapter {
     fn get_syscall_number(&self, pid: Pid) -> nix::Result<u64>;
     fn get_arg(&self, pid: Pid, idx: usize) -> nix::Result<u64>;
     fn set_arg(&self, pid: Pid, idx: usize, val: u64) -> nix::Result<()>;
+    #[allow(dead_code)]
     fn get_stack_ptr(&self, pid: Pid) -> nix::Result<u64>;
     fn set_sp(&self, pid: Pid, val: u64) -> nix::Result<()>;
     fn peek_string(&self, pid: Pid, addr: u64) -> Result<String, Box<dyn std::error::Error>>;
@@ -74,6 +100,8 @@ pub trait SyscallAdapter {
     fn set_syscall_number(&self, pid: Pid, sys_nr: u64) -> nix::Result<()>;
     fn set_return_value(&self, pid: Pid, val: u64) -> nix::Result<()>;
     fn get_return_value(&self, pid: Pid) -> nix::Result<u64>;
+    fn get_all_regs(&self, pid: Pid) -> nix::Result<Box<dyn RegisterSet>>;
+    fn set_all_regs(&self, pid: Pid, regs: Box<dyn RegisterSet>) -> nix::Result<()>;
 }
 
 // --- AArch64 Implementation ---
@@ -83,11 +111,31 @@ pub struct Aarch64Adapter;
 #[cfg(target_arch = "aarch64")]
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
-struct UserPtRegs {
-    regs: [u64; 31],
-    sp: u64,
-    pc: u64,
-    pstate: u64,
+pub struct UserPtRegs {
+    pub regs: [u64; 31],
+    pub sp: u64,
+    pub pc: u64,
+    pub pstate: u64,
+}
+
+#[cfg(target_arch = "aarch64")]
+impl RegisterSet for UserPtRegs {
+    fn as_any(&self) -> &dyn Any { self }
+    fn as_any_mut(&mut self) -> &mut dyn Any { self }
+    fn get_syscall_number(&self) -> u64 { self.regs[8] }
+    fn set_syscall_number(&mut self, nr: u64) { self.regs[8] = nr; }
+    fn get_syscall_args(&self) -> [u64; 6] {
+        [self.regs[0], self.regs[1], self.regs[2], self.regs[3], self.regs[4], self.regs[5]]
+    }
+    fn set_syscall_args(&mut self, args: [u64; 6]) {
+        for i in 0..6 { self.regs[i] = args[i]; }
+    }
+    fn get_return_value(&self) -> u64 { self.regs[0] }
+    fn set_return_value(&mut self, val: u64) { self.regs[0] = val; }
+    fn get_instruction_pointer(&self) -> u64 { self.pc }
+    fn set_instruction_pointer(&mut self, pc: u64) { self.pc = pc; }
+    fn get_stack_pointer(&self) -> u64 { self.sp }
+    fn clone_box(&self) -> Box<dyn RegisterSet> { Box::new(*self) }
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -135,7 +183,7 @@ impl SyscallAdapter for Aarch64Adapter {
         regs.sp = val;
         Self::set_regs(pid, regs)
     }
-    
+
     fn peek_string(&self, pid: Pid, addr: u64) -> Result<String, Box<dyn std::error::Error>> {
         let mut read_addr = addr;
         let mut buffer = Vec::new();
@@ -147,7 +195,7 @@ impl SyscallAdapter for Aarch64Adapter {
                 buffer.push(b);
             }
             read_addr += 8;
-            if buffer.len() > 1024 { break; } 
+            if buffer.len() > 1024 { break; }
         }
         Ok(String::from_utf8_lossy(&buffer).into_owned())
     }
@@ -180,6 +228,16 @@ impl SyscallAdapter for Aarch64Adapter {
         let regs = Self::get_regs(pid)?;
         Ok(regs.regs[0])
     }
+    fn get_all_regs(&self, pid: Pid) -> nix::Result<Box<dyn RegisterSet>> {
+        Ok(Box::new(Self::get_regs(pid)?))
+    }
+    fn set_all_regs(&self, pid: Pid, regs: Box<dyn RegisterSet>) -> nix::Result<()> {
+        if let Some(concrete) = regs.as_any().downcast_ref::<UserPtRegs>() {
+            Self::set_regs(pid, *concrete)
+        } else {
+            Err(nix::Error::EINVAL)
+        }
+    }
 }
 
 // --- x86_64 Implementation ---
@@ -190,14 +248,35 @@ pub struct X86_64Adapter;
 #[cfg(target_arch = "x86_64")]
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
-struct UserPtRegs {
-    r15: u64, r14: u64, r13: u64, r12: u64,
-    rbp: u64, rbx: u64, r11: u64, r10: u64,
-    r9: u64, r8: u64, rax: u64, rcx: u64,
-    rdx: u64, rsi: u64, rdi: u64, orig_rax: u64,
-    rip: u64, cs: u64, eflags: u64, rsp: u64,
-    ss: u64, fs_base: u64, gs_base: u64,
-    ds: u64, es: u64, fs: u64, gs: u64,
+pub struct UserPtRegs {
+    pub r15: u64, pub r14: u64, pub r13: u64, pub r12: u64,
+    pub rbp: u64, pub rbx: u64, pub r11: u64, pub r10: u64,
+    pub r9: u64, pub r8: u64, pub rax: u64, pub rcx: u64,
+    pub rdx: u64, pub rsi: u64, pub rdi: u64, pub orig_rax: u64,
+    pub rip: u64, pub cs: u64, pub eflags: u64, pub rsp: u64,
+    pub ss: u64, pub fs_base: u64, pub gs_base: u64,
+    pub ds: u64, pub es: u64, pub fs: u64, pub gs: u64,
+}
+
+#[cfg(target_arch = "x86_64")]
+impl RegisterSet for UserPtRegs {
+    fn as_any(&self) -> &dyn Any { self }
+    fn as_any_mut(&mut self) -> &mut dyn Any { self }
+    fn get_syscall_number(&self) -> u64 { self.orig_rax }
+    fn set_syscall_number(&mut self, nr: u64) { self.orig_rax = nr; }
+    fn get_syscall_args(&self) -> [u64; 6] {
+        [self.rdi, self.rsi, self.rdx, self.r10, self.r8, self.r9]
+    }
+    fn set_syscall_args(&mut self, args: [u64; 6]) {
+        self.rdi = args[0]; self.rsi = args[1]; self.rdx = args[2];
+        self.r10 = args[3]; self.r8 = args[4]; self.r9 = args[5];
+    }
+    fn get_return_value(&self) -> u64 { self.rax }
+    fn set_return_value(&mut self, val: u64) { self.rax = val; }
+    fn get_instruction_pointer(&self) -> u64 { self.rip }
+    fn set_instruction_pointer(&mut self, pc: u64) { self.rip = pc; }
+    fn get_stack_pointer(&self) -> u64 { self.rsp }
+    fn clone_box(&self) -> Box<dyn RegisterSet> { Box::new(*self) }
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -211,7 +290,7 @@ impl X86_64Adapter {
         }
         Ok(regs)
     }
-    
+
     fn set_regs(pid: Pid, mut regs: UserPtRegs) -> nix::Result<()> {
         unsafe {
             if libc::ptrace(libc::PTRACE_SETREGS, pid.as_raw(), 0, &mut regs) != 0 {
@@ -225,8 +304,8 @@ impl X86_64Adapter {
 #[cfg(target_arch = "x86_64")]
 impl SyscallAdapter for X86_64Adapter {
     fn get_syscall_number(&self, pid: Pid) -> nix::Result<u64> { Ok(Self::get_regs(pid)?.orig_rax) }
-    
-    fn get_arg(&self, pid: Pid, idx: usize) -> nix::Result<u64> { 
+
+    fn get_arg(&self, pid: Pid, idx: usize) -> nix::Result<u64> {
         let regs = Self::get_regs(pid)?;
         Ok(match idx {
             0 => regs.rdi,
@@ -238,7 +317,7 @@ impl SyscallAdapter for X86_64Adapter {
             _ => 0
         })
     }
-    
+
     fn set_arg(&self, pid: Pid, idx: usize, val: u64) -> nix::Result<()> {
         let mut regs = Self::get_regs(pid)?;
         match idx {
@@ -252,9 +331,9 @@ impl SyscallAdapter for X86_64Adapter {
         }
         Self::set_regs(pid, regs)
     }
-    
+
     fn get_stack_ptr(&self, pid: Pid) -> nix::Result<u64> { Ok(Self::get_regs(pid)?.rsp) }
-    
+
     fn set_sp(&self, pid: Pid, val: u64) -> nix::Result<()> {
         let mut regs = Self::get_regs(pid)?;
         regs.rsp = val;
@@ -272,7 +351,7 @@ impl SyscallAdapter for X86_64Adapter {
                 buffer.push(b);
             }
             read_addr += 8;
-            if buffer.len() > 1024 { break; } 
+            if buffer.len() > 1024 { break; }
         }
         Ok(String::from_utf8_lossy(&buffer).into_owned())
     }
@@ -305,6 +384,16 @@ impl SyscallAdapter for X86_64Adapter {
         let regs = Self::get_regs(pid)?;
         Ok(regs.rax)
     }
+    fn get_all_regs(&self, pid: Pid) -> nix::Result<Box<dyn RegisterSet>> {
+        Ok(Box::new(Self::get_regs(pid)?))
+    }
+    fn set_all_regs(&self, pid: Pid, regs: Box<dyn RegisterSet>) -> nix::Result<()> {
+        if let Some(concrete) = regs.as_any().downcast_ref::<UserPtRegs>() {
+            Self::set_regs(pid, *concrete)
+        } else {
+            Err(nix::Error::EINVAL)
+        }
+    }
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -312,3 +401,77 @@ pub type PlatformAdapter = Aarch64Adapter;
 
 #[cfg(target_arch = "x86_64")]
 pub type PlatformAdapter = X86_64Adapter;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn test_x86_64_register_set_logic() {
+        let mut regs = UserPtRegs {
+            orig_rax: 59,
+            rip: 0x1000,
+            rdi: 1, rsi: 2, rdx: 3, r10: 4, r8: 5, r9: 6,
+            rax: 0,
+            rsp: 0x2000,
+            ..unsafe { std::mem::zeroed() }
+        };
+
+        assert_eq!(regs.get_syscall_number(), 59);
+        regs.set_syscall_number(9);
+        assert_eq!(regs.orig_rax, 9);
+
+        assert_eq!(regs.get_instruction_pointer(), 0x1000);
+        regs.set_instruction_pointer(0x2000);
+        assert_eq!(regs.rip, 0x2000);
+
+        assert_eq!(regs.get_syscall_args(), [1, 2, 3, 4, 5, 6]);
+        regs.set_syscall_args([10, 20, 30, 40, 50, 60]);
+        assert_eq!(regs.rdi, 10);
+        assert_eq!(regs.r9, 60);
+
+        regs.set_return_value(123);
+        assert_eq!(regs.get_return_value(), 123);
+        assert_eq!(regs.get_stack_pointer(), 0x2000);
+
+        let cloned = regs.clone_box();
+        assert_eq!(cloned.get_syscall_number(), 9);
+        assert_eq!(cloned.get_return_value(), 123);
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn test_aarch64_register_set_logic() {
+        let mut regs = UserPtRegs {
+            regs: [0; 31],
+            sp: 0x2000,
+            pc: 0x1000,
+            pstate: 0,
+        };
+        regs.regs[8] = 221;
+        regs.regs[0] = 1; regs.regs[1] = 2; regs.regs[2] = 3;
+        regs.regs[3] = 4; regs.regs[4] = 5; regs.regs[5] = 6;
+
+        assert_eq!(regs.get_syscall_number(), 221);
+        regs.set_syscall_number(222);
+        assert_eq!(regs.regs[8], 222);
+
+        assert_eq!(regs.get_instruction_pointer(), 0x1000);
+        regs.set_instruction_pointer(0x3000);
+        assert_eq!(regs.pc, 0x3000);
+
+        assert_eq!(regs.get_syscall_args(), [1, 2, 3, 4, 5, 6]);
+        regs.set_syscall_args([10, 20, 30, 40, 50, 60]);
+        assert_eq!(regs.regs[0], 10);
+        assert_eq!(regs.regs[5], 60);
+
+        regs.set_return_value(123);
+        assert_eq!(regs.get_return_value(), 123);
+        assert_eq!(regs.get_stack_pointer(), 0x2000);
+
+        let cloned = regs.clone_box();
+        assert_eq!(cloned.get_syscall_number(), 222);
+        assert_eq!(cloned.get_return_value(), 123);
+    }
+}
