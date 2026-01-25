@@ -17,6 +17,8 @@ mod vfs;
 use runner::Mirage;
 use vfs::{MountMode, VFS};
 
+use crate::vfs::Symlinks;
+
 #[derive(Parser, Debug)]
 #[command(author, version, about, long_about = None)]
 struct Args {
@@ -229,7 +231,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // --- PRE-FLIGHT COMMAND CHECK ---
     let guest_target = &args.cmd;
-    match vfs.resolve(Path::new(guest_target), vfs::FsOp::Read, true, None) {
+    match vfs.resolve(
+        Path::new(guest_target),
+        vfs::FsOp::Read,
+        Symlinks::Follow,
+        None,
+    ) {
         Ok(res) => {
             if !res.path.exists() {
                 eprintln!(
@@ -267,7 +274,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
             let guest_target = &args.cmd;
             let res = vfs
-                .resolve(Path::new(guest_target), vfs::FsOp::Read, true, None)
+                .resolve(
+                    Path::new(guest_target),
+                    vfs::FsOp::Read,
+                    Symlinks::Follow,
+                    None,
+                )
                 .expect("Cmd checked in bootstrap");
             let host_bin_path = res.path;
 
@@ -276,7 +288,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let mut host_loader_path = PathBuf::new();
 
             // Resolve loader
-            if let Ok(res_loader) = vfs.resolve(&guest_loader, vfs::FsOp::Read, true, None) {
+            if let Ok(res_loader) =
+                vfs.resolve(&guest_loader, vfs::FsOp::Read, Symlinks::Follow, None)
+            {
                 if res_loader.path.exists() {
                     host_loader_path = res_loader.path;
                     loader_found = true;

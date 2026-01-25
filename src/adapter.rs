@@ -34,7 +34,8 @@ pub mod syscalls {
     pub const SYS_CLOSE: u64 = 3;
     pub const SYS_MMAP: u64 = 9;
     pub const SYS_MUNMAP: u64 = 11;
-    pub const STATX_PATH_ARG_IDX: usize = 1;
+    pub const SYS_ACCESS: u64 = 21;
+    pub const SYS_READLINK: u64 = 89;
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -58,13 +59,103 @@ pub mod syscalls {
     pub const SYS_SETUID: u64 = 146;
     pub const SYS_SETGID: u64 = 144;
     pub const SYS_GETPID: u64 = 172;
-    pub const SYS_RENAME: u64 = 0xFFFF; // Dummy for AArch64
+    pub const SYS_RENAME: u64 = 0xFFFF; // Not used on AArch64
     pub const SYS_RENAMEAT: u64 = 38;
     pub const SYS_GETDENTS64: u64 = 61;
     pub const SYS_CLOSE: u64 = 57;
     pub const SYS_MMAP: u64 = 222;
     pub const SYS_MUNMAP: u64 = 215;
-    pub const STATX_PATH_ARG_IDX: usize = 1;
+    pub const SYS_ACCESS: u64 = 48;
+    pub const SYS_READLINK: u64 = 0xFFFF; // Not used on AArch64
+}
+
+pub mod syscall_config {
+    use super::syscalls::*;
+    use crate::vfs::{FsOp, Symlinks};
+
+    #[derive(Debug, Copy, Clone, Eq, PartialEq, Hash)]
+    pub struct AutoResolveRule {
+        pub arg: usize,
+        pub access: FsOp,
+        pub symlinks: Symlinks,
+    }
+
+    impl AutoResolveRule {
+        const fn assign_to(self, syscalls: &[u64]) -> AutoResolveAssignment<'_> {
+            AutoResolveAssignment {
+                rule: self,
+                assignments: syscalls,
+            }
+        }
+    }
+
+    #[derive(Debug, Copy, Clone, Eq, PartialEq, Hash)]
+    pub struct AutoResolveAssignment<'a> {
+        pub rule: AutoResolveRule,
+        pub assignments: &'a [u64],
+    }
+
+    #[derive(Debug, Copy, Clone, Eq, PartialEq, Hash)]
+    pub struct AutoResolveConfig<'a>(pub &'a [AutoResolveAssignment<'a>]);
+
+    impl<'a> AutoResolveConfig<'a> {
+        pub fn get(syscall: u64) -> Option<AutoResolveRule> {
+            AUTO_RESOLVE_RULES
+                .0
+                .iter()
+                .find(|a| a.assignments.contains(&syscall))
+                .map(|a| a.rule)
+        }
+    }
+
+    const AUTO_RESOLVE_RULES: AutoResolveConfig<'static> = {
+        let idx_0_read_only_follow_symlinks = AutoResolveRule {
+            arg: 0,
+            access: FsOp::Read,
+            symlinks: Symlinks::Follow,
+        };
+
+        let idx_0_read_only_leave_symlinks = AutoResolveRule {
+            arg: 0,
+            access: FsOp::Read,
+            symlinks: Symlinks::Leave,
+        };
+
+        let idx_1_read_only_follow_symlinks = AutoResolveRule {
+            arg: 1,
+            access: FsOp::Read,
+            symlinks: Symlinks::Follow,
+        };
+
+        let idx_1_read_only_leave_symlinks = AutoResolveRule {
+            arg: 1,
+            access: FsOp::Read,
+            symlinks: Symlinks::Leave,
+        };
+
+        let idx_1_mkdir_follow_symlinks = AutoResolveRule {
+            arg: 1,
+            access: FsOp::Mkdir,
+            symlinks: Symlinks::Follow,
+        };
+
+        AutoResolveConfig(&[
+            idx_0_read_only_follow_symlinks
+                .assign_to(&[SYS_OPEN, SYS_STAT, SYS_LSTAT, SYS_CHDIR, SYS_ACCESS]),
+            idx_0_read_only_leave_symlinks.assign_to(&[SYS_READLINK]),
+            idx_1_read_only_follow_symlinks.assign_to(&[
+                SYS_OPENAT,
+                SYS_OPENAT2,
+                SYS_UNLINKAT,
+                SYS_FCHMODAT,
+                SYS_FACCESSAT,
+                SYS_FACCESSAT2,
+                SYS_STATX,
+            ]),
+            idx_1_read_only_leave_symlinks.assign_to(&[SYS_NEWFSTATAT, SYS_READLINKAT]),
+            idx_1_mkdir_follow_symlinks.assign_to(&[SYS_MKDIRAT]),
+        ])
+    };
 }
 
 pub trait RegisterSet {

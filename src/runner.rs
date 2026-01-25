@@ -1,5 +1,5 @@
 use libc;
-use log::{debug, error, info, warn};
+use log::{debug, error, info, trace, warn};
 use nix::sys::ptrace;
 use nix::sys::signal::Signal;
 use nix::sys::wait::{WaitStatus, waitpid};
@@ -15,10 +15,15 @@ use crate::adapter::Aarch64Adapter;
 #[cfg(target_arch = "x86_64")]
 use crate::adapter::X86_64Adapter;
 
+use crate::adapter::syscall_config::AutoResolveRule;
+use crate::vfs::Symlinks;
 use crate::{
-    adapter::{PlatformAdapter, RegisterSet, SyscallAdapter, syscalls::*},
+    adapter::{
+        PlatformAdapter, RegisterSet, SyscallAdapter, syscall_config::AutoResolveConfig,
+        syscalls::*,
+    },
     scratch_area::ScratchArea,
-    tracer::{SyscallInfo, SyscallInfo::Entry, SyscallInfo::Exit},
+    tracer::SyscallState::{self, Entry, Exit},
     vfs::{FsOp, VFS},
 };
 
@@ -204,11 +209,11 @@ impl Mirage {
                 let sys_nr = self.adapter.get_syscall_number(ctx.pid).unwrap_or(0);
                 let syscall_name = self.get_syscall_name(sys_nr);
 
-                let syscall_info = SyscallInfo::get(ctx.pid)?;
+                let syscall_state = SyscallState::get(ctx.pid)?;
 
                 info!(
-                    "[Mirage] PID {:?} SYSCALL INFO: {:?}",
-                    ctx.pid, syscall_info
+                    "[Mirage] PID {:?} SYSCALL STATE: {:?}",
+                    ctx.pid, syscall_state
                 );
 
                 // Enhanced debugging for critical syscalls
@@ -230,13 +235,13 @@ impl Mirage {
                     );
                 }
 
-                match syscall_info {
+                match syscall_state {
                     Entry { .. } => self.handle_syscall_entry(ctx, sys_nr)?,
                     Exit { .. } => self.handle_syscall_exit(ctx, sys_nr)?,
                     _ => {
                         debug!(
                             "Unexpected syscall info for PID {} in syscall {}: {:?}",
-                            ctx.pid, sys_nr, syscall_info
+                            ctx.pid, sys_nr, syscall_state
                         );
                     }
                 };
@@ -301,8 +306,8 @@ impl Mirage {
             self.handle_execve(ctx)?;
         }
         // --- 3. PATH VIRTUALIZATION ---
-        else if let Some((arg_idx, is_mkdir)) = self.get_path_arg_config(sys_nr) {
-            self.handle_path_virtualization(ctx, sys_nr, arg_idx, is_mkdir)?;
+        else if let Some(rule) = AutoResolveConfig::get(sys_nr) {
+            self.auto_resolve_path_args(ctx, sys_nr, rule)?;
         }
         // --- 4. GETCWD MAPPING ---
         else if sys_nr == SYS_GETCWD {
@@ -464,36 +469,24 @@ impl Mirage {
         Ok(())
     }
 
-    fn get_path_arg_config(&self, sys_nr: u64) -> Option<(usize, bool)> {
-        match sys_nr {
-            SYS_OPENAT | SYS_OPENAT2 | SYS_MKDIRAT | SYS_UNLINKAT | SYS_FCHMODAT
-            | SYS_FACCESSAT | SYS_FACCESSAT2 | SYS_NEWFSTATAT | SYS_READLINKAT => {
-                Some((1, sys_nr == SYS_MKDIRAT))
-            }
-            SYS_OPEN | SYS_STAT | SYS_LSTAT | SYS_CHDIR => Some((0, false)),
-            SYS_STATX => Some((STATX_PATH_ARG_IDX, false)),
-            _ => None,
-        }
-    }
-
-    fn handle_path_virtualization(
+    fn auto_resolve_path_args(
         &mut self,
         ctx: &mut ProcessContext,
         sys_nr: u64,
-        arg_idx: usize,
-        is_mkdir: bool,
+        rule: AutoResolveRule,
     ) -> Result<(), Box<dyn Error>> {
         let pid = ctx.pid;
         let syscall_name = self.get_syscall_name(sys_nr);
-        let path_ptr = self.adapter.get_arg(pid, arg_idx)?;
+        let path_ptr = self.adapter.get_arg(pid, rule.arg)?;
 
         let path_str = self.adapter.peek_string(pid, path_ptr)?;
 
         // Enhanced debugging for critical paths during execve phase
         let is_critical_path = path_str.starts_with("/lib/")
+            || path_str.starts_with("/lib64/")
             || path_str.starts_with("/bin/")
-            || path_str.starts_with("/usr/")
             || path_str.starts_with("/sbin/")
+            || path_str.starts_with("/usr/")
             || path_str.starts_with("/etc/");
 
         if is_critical_path {
@@ -501,57 +494,84 @@ impl Mirage {
                 "[Mirage] 🔍 PATH SYSCALL: {} path='{}' (PID {})",
                 syscall_name, path_str, pid
             );
+        } else {
+            trace!(
+                "[Mirage] 🔍 PATH SYSCALL: {} path='{}' (PID {})",
+                syscall_name, path_str, pid
+            );
         }
 
-        let op = if is_mkdir { FsOp::Mkdir } else { FsOp::Read };
-        if let Ok(res) = self.vfs.resolve(Path::new(&path_str), op, true, Some(pid)) {
+        let resolved_path =
+            self.vfs
+                .resolve(Path::new(&path_str), rule.access, rule.symlinks, Some(pid))?;
+        if is_critical_path {
+            info!(
+                "[Mirage] 📁 PATH RESOLVE: {} -> {} (virtual: {}, suppressed: {})",
+                path_str,
+                resolved_path.path.display(),
+                resolved_path.is_virtual,
+                resolved_path.suppress_syscall
+            );
+        } else {
+            trace!(
+                "[Mirage] 📁 PATH RESOLVE: {} -> {} (virtual: {}, suppressed: {})",
+                path_str,
+                resolved_path.path.display(),
+                resolved_path.is_virtual,
+                resolved_path.suppress_syscall
+            );
+        }
+
+        if resolved_path.suppress_syscall {
             if is_critical_path {
                 info!(
-                    "[Mirage] 📁 PATH RESOLVE: {} -> {} (virtual: {}, suppressed: {})",
-                    path_str,
-                    res.path.display(),
-                    res.is_virtual,
-                    res.suppress_syscall
+                    "[Mirage] 🚫 PATH SUPPRESSED: {} -> suppressing {}",
+                    path_str, syscall_name
+                );
+            } else {
+                trace!(
+                    "[Mirage] 🚫 PATH SUPPRESSED: {} -> suppressing {}",
+                    path_str, syscall_name
                 );
             }
 
-            if res.suppress_syscall {
-                if is_critical_path {
-                    info!(
-                        "[Mirage] 🚫 PATH SUPPRESSED: {} -> suppressing {}",
-                        path_str, syscall_name
-                    );
-                }
-                self.adapter.set_syscall_number(pid, SYS_GETPID)?;
-                ctx.pending_suppression = Some(0);
+            self.adapter.set_syscall_number(pid, SYS_GETPID)?;
+            ctx.pending_suppression = Some(0);
+        } else {
+            let mut bytes = resolved_path
+                .path
+                .to_string_lossy()
+                .into_owned()
+                .into_bytes();
+            bytes.push(0);
+            let scratch_area = self.ensure_scratch_memory(ctx, pid, bytes.len())?;
+            self.adapter.poke_bytes(pid, scratch_area.address, &bytes)?;
+            self.adapter.set_arg(pid, rule.arg, scratch_area.address)?;
+
+            if is_critical_path {
+                info!(
+                    "[Mirage] 🔄 PATH REWRITTEN: {} -> {} (addr: {:x})",
+                    path_str,
+                    resolved_path.path.display(),
+                    scratch_area.address
+                );
             } else {
-                let mut bytes = res.path.to_string_lossy().into_owned().into_bytes();
-                bytes.push(0);
-                let scratch_area = self.ensure_scratch_memory(ctx, pid, bytes.len())?;
-                self.adapter.poke_bytes(pid, scratch_area.address, &bytes)?;
-                self.adapter.set_arg(pid, arg_idx, scratch_area.address)?;
+                trace!(
+                    "[Mirage] 🔄 PATH REWRITTEN: {} -> {} (addr: {:x})",
+                    path_str,
+                    resolved_path.path.display(),
+                    scratch_area.address
+                );
+            }
 
+            if sys_nr == SYS_OPEN || sys_nr == SYS_OPENAT || sys_nr == SYS_OPENAT2 {
+                ctx.pending_open_path = Some(PathBuf::from(path_str.clone()));
                 if is_critical_path {
-                    info!(
-                        "[Mirage] 🔄 PATH REWRITTEN: {} -> {} (addr: {:x})",
-                        path_str,
-                        res.path.display(),
-                        scratch_area.address
-                    );
-                }
-
-                if sys_nr == SYS_OPEN || sys_nr == SYS_OPENAT || sys_nr == SYS_OPENAT2 {
-                    ctx.pending_open_path = Some(PathBuf::from(path_str.clone()));
-                    if is_critical_path {
-                        info!("[Mirage] 📂 TRACKING OPEN: {} for fd tracking", path_str);
-                    }
+                    info!("[Mirage] 📂 TRACKING OPEN: {} for fd tracking", path_str);
+                } else {
+                    trace!("[Mirage] 📂 TRACKING OPEN: {} for fd tracking", path_str);
                 }
             }
-        } else if is_critical_path {
-            error!(
-                "[Mirage] ❌ PATH RESOLVE FAILED: {} for {}",
-                path_str, syscall_name
-            );
         }
         Ok(())
     }
@@ -565,9 +585,12 @@ impl Mirage {
         let path_str = self.adapter.peek_string(ctx.pid, filename_ptr)?;
         info!("[Mirage] 📁 Original execve path: {}", path_str);
 
-        let resolved_path =
-            self.vfs
-                .resolve(Path::new(&path_str), FsOp::Read, true, Some(ctx.pid))?;
+        let resolved_path = self.vfs.resolve(
+            Path::new(&path_str),
+            FsOp::Read,
+            Symlinks::Leave,
+            Some(ctx.pid),
+        )?; // Don't follow symlinks for main binary
         info!(
             "[Mirage] ✅ Path resolution: {:?} -> {} (virtual: {}, suppressed: {})",
             path_str,
@@ -585,9 +608,12 @@ impl Mirage {
         let guest_loader = self.vfs.loader_path().to_string_lossy().into_owned();
         info!("[Mirage] 🔧 Guest loader path: {}", guest_loader);
 
-        let host_loader_path =
-            self.vfs
-                .resolve(Path::new(&guest_loader), FsOp::Read, true, Some(ctx.pid))?;
+        let host_loader_path = self.vfs.resolve(
+            Path::new(&guest_loader),
+            FsOp::Read,
+            Symlinks::Follow,
+            Some(ctx.pid),
+        )?;
         info!(
             "[Mirage] 🔍 Host loader resolved to: {}",
             host_loader_path.path.display()

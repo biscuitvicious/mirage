@@ -5,12 +5,18 @@ use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::{fs, io};
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Hash)]
 pub enum FsOp {
     Read,
     Write,
     Delete,
     Mkdir,
+}
+
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Hash)]
+pub enum Symlinks {
+    Follow,
+    Leave,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -201,7 +207,7 @@ impl VFS {
         &self,
         path: &Path,
         op: FsOp,
-        follow_symlinks: bool,
+        symlinks: Symlinks,
         pid: Option<Pid>,
     ) -> io::Result<ResolutionResult> {
         let mut current_guest = if path.is_absolute() {
@@ -268,7 +274,7 @@ impl VFS {
                 }
             };
 
-            if !follow_symlinks
+            if symlinks != Symlinks::Follow
                 || res_candidate.is_virtual
                 || res_candidate.path.as_os_str().is_empty()
             {
@@ -698,9 +704,9 @@ impl VFS {
         let new_guest = normalize_path(new_guest);
 
         // 1. Resolve source for Read to find current "Truth"
-        let res_old = self.resolve(&old_guest, FsOp::Read, false, None)?;
+        let res_old = self.resolve(&old_guest, FsOp::Read, Symlinks::Leave, None)?;
         // 2. Resolve target for Write (determines which Upper layer it lands in)
-        let res_new = self.resolve(&new_guest, FsOp::Write, false, None)?;
+        let res_new = self.resolve(&new_guest, FsOp::Write, Symlinks::Leave, None)?;
 
         if res_old.is_virtual || res_new.is_virtual {
             return Err(io::Error::new(
@@ -796,7 +802,8 @@ impl VFS {
                 let mut wh_name = std::ffi::OsString::from(".wh.");
                 wh_name.push(filename);
                 if let Some(guest_parent) = old_guest.parent() {
-                    let res_parent = self.resolve(guest_parent, FsOp::Write, false, None)?;
+                    let res_parent =
+                        self.resolve(guest_parent, FsOp::Write, Symlinks::Leave, None)?;
 
                     let mut tmp_wh_name = std::ffi::OsString::from(".mirage_tmp_wh.");
                     tmp_wh_name.push(filename);
@@ -935,7 +942,7 @@ mod tests {
     #[test]
     fn test_vfs_transparent_passthrough() -> io::Result<()> {
         let vfs = VFS::new();
-        let res = vfs.resolve(Path::new("/etc/passwd"), FsOp::Read, false, None)?;
+        let res = vfs.resolve(Path::new("/etc/passwd"), FsOp::Read, Symlinks::Leave, None)?;
         assert_eq!(res.path, PathBuf::from("/etc/passwd"));
         Ok(())
     }
@@ -952,7 +959,7 @@ mod tests {
         );
 
         // /work should virtually exist
-        let res = vfs.resolve(Path::new("/work"), FsOp::Read, false, None)?;
+        let res = vfs.resolve(Path::new("/work"), FsOp::Read, Symlinks::Leave, None)?;
         assert!(res.is_virtual);
 
         // readdir on / should see work
@@ -982,11 +989,16 @@ mod tests {
         );
 
         // Exact match
-        let res = vfs.resolve(Path::new("/passwd"), FsOp::Read, false, None)?;
+        let res = vfs.resolve(Path::new("/passwd"), FsOp::Read, Symlinks::Leave, None)?;
         assert_eq!(res.path, host_file);
 
         // Sub-path should fail
-        let res_sub = vfs.resolve(Path::new("/passwd/shadow"), FsOp::Read, false, None);
+        let res_sub = vfs.resolve(
+            Path::new("/passwd/shadow"),
+            FsOp::Read,
+            Symlinks::Leave,
+            None,
+        );
         assert!(res_sub.is_err());
         Ok(())
     }
@@ -1012,16 +1024,26 @@ mod tests {
         );
 
         // 1. Read existing from jail
-        let res = vfs.resolve(Path::new("/existing.txt"), FsOp::Read, false, None)?;
+        let res = vfs.resolve(
+            Path::new("/existing.txt"),
+            FsOp::Read,
+            Symlinks::Leave,
+            None,
+        )?;
         assert_eq!(res.path, jail.path().join("existing.txt"));
 
         // 2. Write (Copy-up) to delta
-        let res_w = vfs.resolve(Path::new("/existing.txt"), FsOp::Write, false, None)?;
+        let res_w = vfs.resolve(
+            Path::new("/existing.txt"),
+            FsOp::Write,
+            Symlinks::Leave,
+            None,
+        )?;
         assert_eq!(res_w.path, delta.path().join("existing.txt"));
         assert!(delta.path().join("existing.txt").exists());
 
         // 3. New file in delta
-        let res_new = vfs.resolve(Path::new("/new.txt"), FsOp::Write, false, None)?;
+        let res_new = vfs.resolve(Path::new("/new.txt"), FsOp::Write, Symlinks::Leave, None)?;
         assert_eq!(res_new.path, delta.path().join("new.txt"));
 
         Ok(())
@@ -1047,14 +1069,29 @@ mod tests {
         );
 
         // 1. Read from RO parent
-        let res1 = vfs.resolve(Path::new("/work/base.txt"), FsOp::Read, false, None)?;
+        let res1 = vfs.resolve(
+            Path::new("/work/base.txt"),
+            FsOp::Read,
+            Symlinks::Leave,
+            None,
+        )?;
         assert_eq!(res1.path, low.path().join("base.txt"));
 
-        let res_fail = vfs.resolve(Path::new("/work/new.txt"), FsOp::Write, false, None);
+        let res_fail = vfs.resolve(
+            Path::new("/work/new.txt"),
+            FsOp::Write,
+            Symlinks::Leave,
+            None,
+        );
         assert!(res_fail.is_err()); // Parent is RO
 
         // 2. Write to RW child
-        let res2 = vfs.resolve(Path::new("/work/sub/new.txt"), FsOp::Write, false, None)?;
+        let res2 = vfs.resolve(
+            Path::new("/work/sub/new.txt"),
+            FsOp::Write,
+            Symlinks::Leave,
+            None,
+        )?;
         assert_eq!(res2.path, sub.path().join("new.txt"));
 
         Ok(())
@@ -1090,14 +1127,19 @@ mod tests {
         );
 
         // Should see both files (low1 has priority if same name, but here distinct)
-        let res1 = vfs.resolve(Path::new("/work/f1.txt"), FsOp::Read, false, None)?;
+        let res1 = vfs.resolve(Path::new("/work/f1.txt"), FsOp::Read, Symlinks::Leave, None)?;
         assert_eq!(res1.path, low1.path().join("f1.txt"));
 
-        let res2 = vfs.resolve(Path::new("/work/f2.txt"), FsOp::Read, false, None)?;
+        let res2 = vfs.resolve(Path::new("/work/f2.txt"), FsOp::Read, Symlinks::Leave, None)?;
         assert_eq!(res2.path, low2.path().join("f2.txt"));
 
         // Copy up of f2 should go to up
-        let res_up = vfs.resolve(Path::new("/work/f2.txt"), FsOp::Write, false, None)?;
+        let res_up = vfs.resolve(
+            Path::new("/work/f2.txt"),
+            FsOp::Write,
+            Symlinks::Leave,
+            None,
+        )?;
         assert_eq!(res_up.path, up.path().join("f2.txt"));
 
         Ok(())
@@ -1131,7 +1173,12 @@ mod tests {
             None,
         );
 
-        let res = vfs.resolve(Path::new("/work/big.txt"), FsOp::Write, false, None)?;
+        let res = vfs.resolve(
+            Path::new("/work/big.txt"),
+            FsOp::Write,
+            Symlinks::Leave,
+            None,
+        )?;
         assert_eq!(res.path, up.path().join("big.txt"));
 
         Ok(())
@@ -1158,12 +1205,22 @@ mod tests {
         );
 
         // 1. Delete the file
-        let res = vfs.resolve(Path::new("/work/dead.txt"), FsOp::Delete, false, None)?;
+        let res = vfs.resolve(
+            Path::new("/work/dead.txt"),
+            FsOp::Delete,
+            Symlinks::Leave,
+            None,
+        )?;
         assert!(res.suppress_syscall);
         assert!(up.path().join(".wh.dead.txt").exists());
 
         // 2. Read should now fail
-        let res_read = vfs.resolve(Path::new("/work/dead.txt"), FsOp::Read, false, None);
+        let res_read = vfs.resolve(
+            Path::new("/work/dead.txt"),
+            FsOp::Read,
+            Symlinks::Leave,
+            None,
+        );
         assert!(res_read.is_err());
 
         // 3. readdir should not show it
@@ -1191,7 +1248,7 @@ mod tests {
         let res = vfs.resolve(
             Path::new("/home/user/work/rel/file.txt"),
             FsOp::Read,
-            false,
+            Symlinks::Leave,
             None,
         )?;
         assert_eq!(res.path, host.path().join("file.txt"));
@@ -1222,19 +1279,34 @@ mod tests {
         );
 
         // 1. App should be in /work (RO)
-        let res1 = vfs.resolve(Path::new("/work/app.bin"), FsOp::Read, false, None)?;
+        let res1 = vfs.resolve(
+            Path::new("/work/app.bin"),
+            FsOp::Read,
+            Symlinks::Leave,
+            None,
+        )?;
         assert_eq!(res1.path, host_root.path().join("app.bin"));
 
         // 2. Config should be in /work/etc (RW)
-        let res2 = vfs.resolve(Path::new("/work/etc/config"), FsOp::Read, false, None)?;
+        let res2 = vfs.resolve(
+            Path::new("/work/etc/config"),
+            FsOp::Read,
+            Symlinks::Leave,
+            None,
+        )?;
         assert_eq!(res2.path, host_etc.path().join("config"));
 
         // 3. Write to /work/etc works
-        let res_w = vfs.resolve(Path::new("/work/etc/new.log"), FsOp::Write, false, None)?;
+        let res_w = vfs.resolve(
+            Path::new("/work/etc/new.log"),
+            FsOp::Write,
+            Symlinks::Leave,
+            None,
+        )?;
         assert_eq!(res_w.path, host_etc.path().join("new.log"));
 
         // 4. Write to /work fails
-        let res_fail = vfs.resolve(Path::new("/work/oops"), FsOp::Write, false, None);
+        let res_fail = vfs.resolve(Path::new("/work/oops"), FsOp::Write, Symlinks::Leave, None);
         assert!(res_fail.is_err());
 
         Ok(())
@@ -1260,7 +1332,7 @@ mod tests {
         );
 
         // Scenario: mirage -b jail:/:ro -b delta:/:rw
-        let res = vfs.resolve(Path::new("/new_file"), FsOp::Write, false, None)?;
+        let res = vfs.resolve(Path::new("/new_file"), FsOp::Write, Symlinks::Leave, None)?;
         assert_eq!(res.path, delta.path().join("new_file"));
         Ok(())
     }
@@ -1284,13 +1356,23 @@ mod tests {
 
         // Guest is at /home/user, does 'ls work'
         // resolve("work") with pid contextual CWD
-        let _res = vfs.resolve(Path::new("work/file.txt"), FsOp::Read, false, None)?; // Contextless default is /
-                                                                                      // Wait, if no pid, resolve uses / as base.
-                                                                                      // Let's simulate pid context
+        let _res = vfs.resolve(
+            Path::new("work/file.txt"),
+            FsOp::Read,
+            Symlinks::Leave,
+            None,
+        )?; // Contextless default is /
+        // Wait, if no pid, resolve uses / as base.
+        // Let's simulate pid context
 
         // We'll mock mask_path/get_virtual_cwd behavior in a real run,
         // but here we just check if the absolute resolution works.
-        let res_abs = vfs.resolve(&guest_target.join("file.txt"), FsOp::Read, false, None)?;
+        let res_abs = vfs.resolve(
+            &guest_target.join("file.txt"),
+            FsOp::Read,
+            Symlinks::Leave,
+            None,
+        )?;
         assert_eq!(res_abs.path, host_src.path().join("file.txt"));
 
         Ok(())
@@ -1319,7 +1401,12 @@ mod tests {
             None,
         );
 
-        let res = vfs.resolve(Path::new("/work/precedence.txt"), FsOp::Read, false, None)?;
+        let res = vfs.resolve(
+            Path::new("/work/precedence.txt"),
+            FsOp::Read,
+            Symlinks::Leave,
+            None,
+        )?;
 
         // "second" should win because it was specified last
         assert_eq!(res.path, low2.path().join("precedence.txt"));
@@ -1348,7 +1435,12 @@ mod tests {
         );
 
         // This should trigger the "sister-file" logic because no 'wk' is mounted
-        let res = vfs.resolve(Path::new("/work/base.txt"), FsOp::Write, false, None)?;
+        let res = vfs.resolve(
+            Path::new("/work/base.txt"),
+            FsOp::Write,
+            Symlinks::Leave,
+            None,
+        )?;
         assert_eq!(res.path, up.path().join("base.txt"));
         assert!(up.path().join("base.txt").exists());
 
@@ -1381,12 +1473,17 @@ mod tests {
 
         // 2. Whiteout the middle directory 'b'
         // This simulates: 'rm -rf /work/a/b'
-        let res_del = vfs.resolve(Path::new("/work/a/b"), FsOp::Delete, false, None)?;
+        let res_del = vfs.resolve(Path::new("/work/a/b"), FsOp::Delete, Symlinks::Leave, None)?;
         assert!(res_del.suppress_syscall);
         assert!(up.path().join("a/.wh.b").exists());
 
         // 3. Resolve the deep file. It should return NotFound because 'b' is whited out.
-        let res_file = vfs.resolve(Path::new("/work/a/b/c/file.txt"), FsOp::Read, false, None);
+        let res_file = vfs.resolve(
+            Path::new("/work/a/b/c/file.txt"),
+            FsOp::Read,
+            Symlinks::Leave,
+            None,
+        );
         assert!(res_file.is_err());
         assert_eq!(res_file.unwrap_err().kind(), io::ErrorKind::NotFound);
 
@@ -1419,11 +1516,21 @@ mod tests {
         );
 
         // 1. Delete it
-        vfs.resolve(Path::new("/work/ghost.txt"), FsOp::Delete, false, None)?;
+        vfs.resolve(
+            Path::new("/work/ghost.txt"),
+            FsOp::Delete,
+            Symlinks::Leave,
+            None,
+        )?;
         assert!(up.path().join(".wh.ghost.txt").exists());
 
         // 2. Resurrection: open for Write
-        let res = vfs.resolve(Path::new("/work/ghost.txt"), FsOp::Write, false, None)?;
+        let res = vfs.resolve(
+            Path::new("/work/ghost.txt"),
+            FsOp::Write,
+            Symlinks::Leave,
+            None,
+        )?;
 
         // 3. Marker should be gone
         assert!(
@@ -1498,7 +1605,12 @@ mod tests {
         );
 
         // 1. Create target parent directory first
-        let res_dir = vfs.resolve(Path::new("/work/new_dir"), FsOp::Mkdir, false, None)?;
+        let res_dir = vfs.resolve(
+            Path::new("/work/new_dir"),
+            FsOp::Mkdir,
+            Symlinks::Leave,
+            None,
+        )?;
         fs::create_dir_all(res_dir.path)?;
 
         // 2. Move the link to a new virtual location
@@ -1569,11 +1681,11 @@ mod tests {
         );
 
         // 2. Delete 'dir' (creates whiteout)
-        vfs.resolve(Path::new("/work/dir"), FsOp::Delete, false, None)?;
+        vfs.resolve(Path::new("/work/dir"), FsOp::Delete, Symlinks::Leave, None)?;
         assert!(up.path().join(".wh.dir").exists());
 
         // 3. Recreate 'dir' (should resolve whiteout -> create opaque dir)
-        vfs.resolve(Path::new("/work/dir"), FsOp::Mkdir, false, None)?;
+        vfs.resolve(Path::new("/work/dir"), FsOp::Mkdir, Symlinks::Leave, None)?;
 
         // 4. Verify Opaque Marker exists
         assert!(
@@ -1716,7 +1828,12 @@ mod tests {
 
         // resolve should NOT return /etc/passwd on the host.
         // It should resolve iteratively: /work/escape -> /etc/passwd (guest) -> jail/etc/passwd (host)
-        let res = vfs.resolve(Path::new("/work/escape"), FsOp::Read, true, None)?;
+        let res = vfs.resolve(
+            Path::new("/work/escape"),
+            FsOp::Read,
+            Symlinks::Follow,
+            None,
+        )?;
 
         // Since we mounted 'jail' at '/', it should map to jail/etc/passwd
         let expected = jail.path().join("etc/passwd");
@@ -1756,7 +1873,7 @@ mod tests {
         }
 
         // Wait, loop limit is 40.
-        let res = vfs.resolve(Path::new("/work/a"), FsOp::Read, true, None);
+        let res = vfs.resolve(Path::new("/work/a"), FsOp::Read, Symlinks::Follow, None);
         assert!(res.is_err(), "Infinite loop should trigger an error");
 
         let err_str = res.unwrap_err().to_string();
@@ -1786,7 +1903,7 @@ mod tests {
         // Rust Path handles null bytes but OS might not.
         // Our resolve shouldn't choke or let it pass if unsafe.
         let evil_path = Path::new("/work/base.txt\0/etc/passwd");
-        let res = vfs.resolve(evil_path, FsOp::Read, true, None);
+        let res = vfs.resolve(evil_path, FsOp::Read, Symlinks::Follow, None);
 
         if let Ok(r) = res {
             // If it resolved, it better be inside the jail
@@ -1816,7 +1933,7 @@ mod tests {
             deep_path.push("a");
         }
 
-        let res = vfs.resolve(&deep_path, FsOp::Read, true, None);
+        let res = vfs.resolve(&deep_path, FsOp::Read, Symlinks::Follow, None);
         assert!(
             res.is_ok(),
             "Iterative VFS should handle deep paths without crashing"
