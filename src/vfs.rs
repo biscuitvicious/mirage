@@ -131,9 +131,8 @@ impl VFS {
                 } else {
                     // Check if we're at a proper path boundary
                     // "/work" should match "/work/file" but NOT "/workspace"
-                    let boundary_ok = guest_bytes.len() >= m_guest_bytes.len()
-                        && (guest_bytes.len() == m_guest_bytes.len()
-                            || guest_bytes.get(m_guest_bytes.len()) == Some(&b'/'));
+                    let boundary_ok = guest_bytes.len() > m_guest_bytes.len()
+                        && guest_bytes.get(m_guest_bytes.len()) == Some(&b'/');
                     debug!(
                         "[VFS] Mount[{}]: Prefix match, boundary_check={}, len_diff={}",
                         idx,

@@ -1,13 +1,13 @@
 use log::debug;
 use nix::sys::ptrace;
 use nix::unistd::{ForkResult, execve, execvp, fork};
+use serial_test::serial;
 use std::ffi::CString;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
 use tempfile::TempDir;
-use serial_test::serial;
 
 // The Mirage source files use `crate::` imports to refer to sibling modules.
 // By defining these modules at the root of our integration test and including
@@ -21,14 +21,17 @@ mod adapter {
 mod vfs {
     include!("../src/vfs.rs");
 }
+mod tracer {
+    include!("../src/tracer.rs");
+}
 mod scratch_area {
     include!("../src/scratch_area.rs");
 }
-mod mirage {
-    include!("../src/mirage.rs");
+mod runner {
+    include!("../src/runner.rs");
 }
 
-use mirage::Mirage;
+use runner::Mirage;
 use vfs::{MountMode, VFS};
 
 /// The Gauntlet provides a managed environment for E2E virtualization tests.
@@ -413,7 +416,7 @@ fn test_gauntlet_alpine_native_execution() {
     // Verify side effects
     assert_eq!(
         fs::read_to_string(host_data.join("pwned.txt"))
-            .unwrap()
+            .expect("pwned.txt should have been created")
             .trim(),
         "pwned"
     );

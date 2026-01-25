@@ -485,9 +485,7 @@ impl SyscallAdapter for X86_64Adapter {
             let mut buf = [0u8; 8];
             buf[..chunk.len()].copy_from_slice(chunk);
             let word = u64::from_ne_bytes(buf);
-            unsafe {
-                ptrace::write(pid, write_addr as *mut _, word as *mut _)?;
-            }
+            ptrace::write(pid, write_addr as *mut _, word as _)?;
             write_addr += 8;
         }
         Ok(())

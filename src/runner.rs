@@ -1,5 +1,5 @@
 use libc;
-use log::{debug, info};
+use log::{debug, error, info, warn};
 use nix::sys::ptrace;
 use nix::sys::signal::Signal;
 use nix::sys::wait::{WaitStatus, waitpid};
@@ -14,10 +14,13 @@ use std::path::{Path, PathBuf};
 use crate::adapter::Aarch64Adapter;
 #[cfg(target_arch = "x86_64")]
 use crate::adapter::X86_64Adapter;
-use crate::adapter::syscalls::*;
-use crate::adapter::{PlatformAdapter, RegisterSet, SyscallAdapter};
-use crate::scratch_area::ScratchArea;
-use crate::vfs::{FsOp, VFS};
+
+use crate::{
+    adapter::{PlatformAdapter, RegisterSet, SyscallAdapter, syscalls::*},
+    scratch_area::ScratchArea,
+    tracer::{SyscallInfo, SyscallInfo::Entry, SyscallInfo::Exit},
+    vfs::{FsOp, VFS},
+};
 
 // ==========================================
 // 2. State & Context Management
@@ -50,7 +53,6 @@ impl From<nix::Error> for InjectionError {
 
 pub struct ProcessContext {
     pub pid: Pid,
-    pub is_entry: bool,
     #[allow(dead_code)]
     pub sp_backup: Option<u64>,
     pub pending_mock: bool,
@@ -66,7 +68,6 @@ impl ProcessContext {
     pub fn new(pid: Pid) -> Self {
         Self {
             pid,
-            is_entry: false,
             sp_backup: None,
             pending_mock: false,
             getcwd_state: None,
@@ -87,6 +88,32 @@ pub struct Mirage {
 }
 
 impl Mirage {
+    /// Helper function to get syscall name for debugging
+    fn get_syscall_name(&self, sys_nr: u64) -> &'static str {
+        match sys_nr {
+            SYS_OPEN => "open",
+            SYS_OPENAT => "openat",
+            SYS_OPENAT2 => "openat2",
+            SYS_EXECVE => "execve",
+            SYS_STAT => "stat",
+            SYS_LSTAT => "lstat",
+            SYS_NEWFSTATAT => "newfstatat",
+            SYS_READLINKAT => "readlinkat",
+            SYS_GETCWD => "getcwd",
+            SYS_CHDIR => "chdir",
+            SYS_SETUID => "setuid",
+            SYS_SETGID => "setgid",
+            SYS_GETPID => "getpid",
+            SYS_RENAME => "rename",
+            SYS_RENAMEAT => "renameat",
+            SYS_GETDENTS64 => "getdents64",
+            SYS_CLOSE => "close",
+            SYS_MMAP => "mmap",
+            SYS_MUNMAP => "munmap",
+            _ => "unknown",
+        }
+    }
+
     pub fn new(initial_child: Pid, vfs: VFS) -> Self {
         #[cfg(target_arch = "x86_64")]
         let adapter = X86_64Adapter;
@@ -102,20 +129,22 @@ impl Mirage {
     }
 
     pub fn run(&mut self) -> Result<(), Box<dyn Error>> {
-        let initial_child = self.initial_child;
-        waitpid(initial_child, None)?;
-        let opts = ptrace::Options::PTRACE_O_EXITKILL
+        info!("[Mirage] Bootstrapping...");
+
+        waitpid(self.initial_child, None)?;
+
+        self.processes
+            .insert(self.initial_child, ProcessContext::new(self.initial_child));
+
+        let ptrace_opts = ptrace::Options::PTRACE_O_EXITKILL
             | ptrace::Options::PTRACE_O_TRACESYSGOOD
             | ptrace::Options::PTRACE_O_TRACEFORK
             | ptrace::Options::PTRACE_O_TRACECLONE
             | ptrace::Options::PTRACE_O_TRACEVFORK
             | ptrace::Options::PTRACE_O_TRACEEXEC;
 
-        ptrace::setoptions(initial_child, opts)?;
-        ptrace::syscall(initial_child, None)?;
-
-        self.processes
-            .insert(initial_child, ProcessContext::new(initial_child));
+        ptrace::setoptions(self.initial_child, ptrace_opts)?;
+        ptrace::syscall(self.initial_child, None)?;
 
         info!("[Mirage] Active.");
 
@@ -144,6 +173,7 @@ impl Mirage {
             .processes
             .remove(&pid)
             .unwrap_or_else(|| ProcessContext::new(pid));
+
         let res = self.handle_wait_status(&mut ctx, status);
 
         match res {
@@ -169,53 +199,86 @@ impl Mirage {
         ctx: &mut ProcessContext,
         status: WaitStatus,
     ) -> Result<bool, Box<dyn Error>> {
-        let pid = ctx.pid;
-
         match status {
             WaitStatus::PtraceSyscall(_) => {
-                ctx.is_entry = !ctx.is_entry;
-                let sys_nr = self.adapter.get_syscall_number(pid).unwrap_or(0);
-                debug!(
-                    "[Mirage] Syscall {} (entry={}) for PID {}",
-                    sys_nr, ctx.is_entry, pid
+                let sys_nr = self.adapter.get_syscall_number(ctx.pid).unwrap_or(0);
+                let syscall_name = self.get_syscall_name(sys_nr);
+
+                let syscall_info = SyscallInfo::get(ctx.pid)?;
+
+                info!(
+                    "[Mirage] PID {:?} SYSCALL INFO: {:?}",
+                    ctx.pid, syscall_info
                 );
 
-                let res = if ctx.is_entry {
-                    self.handle_syscall_entry(ctx, sys_nr)
+                // Enhanced debugging for critical syscalls
+                if sys_nr == SYS_EXECVE
+                    || sys_nr == SYS_OPENAT
+                    || sys_nr == SYS_NEWFSTATAT
+                    || sys_nr == SYS_READLINKAT
+                    || sys_nr == SYS_STAT
+                    || sys_nr == SYS_LSTAT
+                {
+                    info!(
+                        "[Mirage] 🔍 SYSCALL: {} ({}) for PID {}",
+                        syscall_name, sys_nr, ctx.pid
+                    );
                 } else {
-                    self.handle_syscall_exit(ctx, sys_nr)
-                };
-
-                if let Err(e) = res {
                     debug!(
-                        "[Mirage] Virtualization error for PID {} in syscall {}: {:?}",
-                        pid, sys_nr, e
+                        "[Mirage] Syscall {} ({}) for PID {}",
+                        syscall_name, sys_nr, ctx.pid
                     );
                 }
 
-                let _ = ptrace::syscall(pid, None);
+                match syscall_info {
+                    Entry { .. } => self.handle_syscall_entry(ctx, sys_nr)?,
+                    Exit { .. } => self.handle_syscall_exit(ctx, sys_nr)?,
+                    _ => {
+                        debug!(
+                            "Unexpected syscall info for PID {} in syscall {}: {:?}",
+                            ctx.pid, sys_nr, syscall_info
+                        );
+                    }
+                };
+
+                ptrace::syscall(ctx.pid, None)?;
+
                 Ok(true)
             }
 
             WaitStatus::Stopped(_, Signal::SIGSYS) => {
-                let _ = ptrace::syscall(pid, None);
+                let _ = ptrace::syscall(ctx.pid, None);
                 Ok(true)
             }
 
             WaitStatus::Stopped(_, Signal::SIGTRAP) => {
-                let _ = ptrace::syscall(pid, None);
+                let _ = ptrace::syscall(ctx.pid, None);
                 Ok(true)
             }
 
             WaitStatus::Stopped(_, sig) => {
-                let _ = ptrace::syscall(pid, Some(sig));
+                let _ = ptrace::syscall(ctx.pid, Some(sig));
                 Ok(true)
             }
 
-            WaitStatus::Exited(_pid, _) | WaitStatus::Signaled(_pid, _, _) => Ok(false),
+            WaitStatus::Exited(_, code) => {
+                info!(
+                    "[Mirage] 🏁 PROCESS EXITED: PID {} with code {}",
+                    ctx.pid, code
+                );
+                Ok(false)
+            }
+
+            WaitStatus::Signaled(_, signal, _) => {
+                warn!(
+                    "[Mirage] 💥 PROCESS KILLED: PID {} by signal {}",
+                    ctx.pid, signal
+                );
+                Ok(false)
+            }
 
             _ => {
-                let _ = ptrace::syscall(pid, None);
+                let _ = ptrace::syscall(ctx.pid, None);
                 Ok(true)
             }
         }
@@ -296,8 +359,27 @@ impl Mirage {
         // EXECVE CACHE CLEARING
         if sys_nr == SYS_EXECVE {
             if let Ok(ret) = self.adapter.get_return_value(pid) {
+                info!(
+                    "[Mirage] 🚀 EXECVE EXIT: PID {} returned {} ({})",
+                    pid,
+                    ret,
+                    if (ret as i64) == 0 {
+                        "SUCCESS"
+                    } else {
+                        "FAILED"
+                    }
+                );
                 if (ret as i64) == 0 {
                     ctx.scratch_area = None;
+                    info!(
+                        "[Mirage] ✅ EXECVE SUCCESS: Process {} successfully started",
+                        pid
+                    );
+                } else {
+                    error!(
+                        "[Mirage] ❌ EXECVE FAILED: PID {} failed with error code {}",
+                        pid, ret
+                    );
                 }
             }
         }
@@ -307,9 +389,31 @@ impl Mirage {
             if let Some(path) = ctx.pending_open_path.take() {
                 if let Ok(fd) = self.adapter.get_return_value(pid) {
                     if (fd as i64) >= 0 {
+                        let is_critical = path.starts_with("/lib/") || path.starts_with("/bin/");
+
+                        if is_critical {
+                            info!(
+                                "[Mirage] 📂 OPEN SUCCESS: fd={} for path='{}' (PID {})",
+                                fd,
+                                path.to_string_lossy(),
+                                pid
+                            );
+                        }
+
                         if path.starts_with("/work") {
                             let _ = self.vfs.open_readdir_session(pid, fd, &path);
                             ctx.fd_paths.insert(fd, path);
+                        }
+                    } else if (fd as i64) < 0 {
+                        let is_critical = path.starts_with("/lib/") || path.starts_with("/bin/");
+
+                        if is_critical {
+                            error!(
+                                "[Mirage] ❌ OPEN FAILED: error={} for path='{}' (PID {})",
+                                fd,
+                                path.to_string_lossy(),
+                                pid
+                            );
                         }
                     }
                 }
@@ -349,7 +453,8 @@ impl Mirage {
                             }
                         }
                         Err(_) => {
-                            let _ = self.adapter.set_return_value(pid, -22i64 as u64); // -EINVAL
+                            let _ = self.adapter.set_return_value(pid, -22i64 as u64);
+                            // -EINVAL
                         }
                     }
                 }
@@ -379,108 +484,177 @@ impl Mirage {
         is_mkdir: bool,
     ) -> Result<(), Box<dyn Error>> {
         let pid = ctx.pid;
+        let syscall_name = self.get_syscall_name(sys_nr);
         let path_ptr = self.adapter.get_arg(pid, arg_idx)?;
-        if let Ok(path_str) = self.adapter.peek_string(pid, path_ptr) {
-            let op = if is_mkdir { FsOp::Mkdir } else { FsOp::Read };
-            if let Ok(res) = self.vfs.resolve(Path::new(&path_str), op, true, Some(pid)) {
-                if res.suppress_syscall {
-                    self.adapter.set_syscall_number(pid, SYS_GETPID)?;
-                    ctx.pending_suppression = Some(0);
-                } else {
-                    let mut bytes = res.path.to_string_lossy().into_owned().into_bytes();
-                    bytes.push(0);
-                    let scratch_area = self.ensure_scratch_memory(ctx, pid, bytes.len())?;
-                    self.adapter.poke_bytes(pid, scratch_area.address, &bytes)?;
-                    self.adapter.set_arg(pid, arg_idx, scratch_area.address)?;
 
-                    if sys_nr == SYS_OPEN || sys_nr == SYS_OPENAT || sys_nr == SYS_OPENAT2 {
-                        ctx.pending_open_path = Some(PathBuf::from(path_str));
+        let path_str = self.adapter.peek_string(pid, path_ptr)?;
+
+        // Enhanced debugging for critical paths during execve phase
+        let is_critical_path = path_str.starts_with("/lib/")
+            || path_str.starts_with("/bin/")
+            || path_str.starts_with("/usr/")
+            || path_str.starts_with("/sbin/")
+            || path_str.starts_with("/etc/");
+
+        if is_critical_path {
+            info!(
+                "[Mirage] 🔍 PATH SYSCALL: {} path='{}' (PID {})",
+                syscall_name, path_str, pid
+            );
+        }
+
+        let op = if is_mkdir { FsOp::Mkdir } else { FsOp::Read };
+        if let Ok(res) = self.vfs.resolve(Path::new(&path_str), op, true, Some(pid)) {
+            if is_critical_path {
+                info!(
+                    "[Mirage] 📁 PATH RESOLVE: {} -> {} (virtual: {}, suppressed: {})",
+                    path_str,
+                    res.path.display(),
+                    res.is_virtual,
+                    res.suppress_syscall
+                );
+            }
+
+            if res.suppress_syscall {
+                if is_critical_path {
+                    info!(
+                        "[Mirage] 🚫 PATH SUPPRESSED: {} -> suppressing {}",
+                        path_str, syscall_name
+                    );
+                }
+                self.adapter.set_syscall_number(pid, SYS_GETPID)?;
+                ctx.pending_suppression = Some(0);
+            } else {
+                let mut bytes = res.path.to_string_lossy().into_owned().into_bytes();
+                bytes.push(0);
+                let scratch_area = self.ensure_scratch_memory(ctx, pid, bytes.len())?;
+                self.adapter.poke_bytes(pid, scratch_area.address, &bytes)?;
+                self.adapter.set_arg(pid, arg_idx, scratch_area.address)?;
+
+                if is_critical_path {
+                    info!(
+                        "[Mirage] 🔄 PATH REWRITTEN: {} -> {} (addr: {:x})",
+                        path_str,
+                        res.path.display(),
+                        scratch_area.address
+                    );
+                }
+
+                if sys_nr == SYS_OPEN || sys_nr == SYS_OPENAT || sys_nr == SYS_OPENAT2 {
+                    ctx.pending_open_path = Some(PathBuf::from(path_str.clone()));
+                    if is_critical_path {
+                        info!("[Mirage] 📂 TRACKING OPEN: {} for fd tracking", path_str);
                     }
                 }
             }
+        } else if is_critical_path {
+            error!(
+                "[Mirage] ❌ PATH RESOLVE FAILED: {} for {}",
+                path_str, syscall_name
+            );
         }
         Ok(())
     }
 
     fn handle_execve(&mut self, ctx: &mut ProcessContext) -> Result<(), Box<dyn Error>> {
-        let pid = ctx.pid;
-        let filename_ptr = self.adapter.get_arg(pid, 0)?;
-        let argv_ptr = self.adapter.get_arg(pid, 1)?;
+        let filename_ptr = self.adapter.get_arg(ctx.pid, 0)?;
+        let argv_ptr = self.adapter.get_arg(ctx.pid, 1)?;
 
-        if let Ok(path_str) = self.adapter.peek_string(pid, filename_ptr) {
-            if let Ok(_) = self
-                .vfs
-                .resolve(Path::new(&path_str), FsOp::Read, true, Some(pid))
-            {
-                if let Ok(original_args) = self.read_remote_str_array(pid, argv_ptr) {
-                    let guest_loader = self.vfs.loader_path().to_string_lossy().into_owned();
+        info!("[Mirage] 🚀 EXECVE ENTRY: PID {}", ctx.pid);
 
-                    let mut is_loader = false;
-                    if let Ok(host_loader_path) =
-                        self.vfs
-                            .resolve(Path::new(&guest_loader), FsOp::Read, true, Some(pid))
-                    {
-                        if path_str == host_loader_path.path.to_string_lossy() {
-                            is_loader = true;
-                        }
-                    }
+        let path_str = self.adapter.peek_string(ctx.pid, filename_ptr)?;
+        info!("[Mirage] 📁 Original execve path: {}", path_str);
 
-                    if is_loader {
-                        if let Ok(real_loader_host) =
-                            self.vfs
-                                .resolve(Path::new(&path_str), FsOp::Read, true, Some(pid))
-                        {
-                            let host_loader_str =
-                                real_loader_host.path.to_string_lossy().into_owned();
-                            let mut bytes = host_loader_str.into_bytes();
-                            bytes.push(0);
-                            let scratch_area = self.ensure_scratch_memory(ctx, pid, bytes.len())?;
-                            self.adapter.poke_bytes(pid, scratch_area.address, &bytes)?;
-                            self.adapter.set_arg(pid, 0, scratch_area.address)?;
-                        }
-                    } else {
-                        let host_bin =
-                            self.vfs
-                                .resolve(Path::new(&path_str), FsOp::Read, true, Some(pid))?;
-                        let mut new_argv = vec![
-                            guest_loader.clone(),
-                            "--".to_string(),
-                            host_bin.path.to_string_lossy().into_owned(),
-                        ];
-                        new_argv.extend(original_args.into_iter().skip(1));
+        let resolved_path =
+            self.vfs
+                .resolve(Path::new(&path_str), FsOp::Read, true, Some(ctx.pid))?;
+        info!(
+            "[Mirage] ✅ Path resolution: {:?} -> {} (virtual: {}, suppressed: {})",
+            path_str,
+            resolved_path.path.display(),
+            resolved_path.is_virtual,
+            resolved_path.suppress_syscall
+        );
 
-                        if let Ok(host_loader) =
-                            self.vfs
-                                .resolve(Path::new(&guest_loader), FsOp::Read, true, Some(pid))
-                        {
-                            let mut total_size = 0;
-                            for s in &new_argv {
-                                total_size += s.len() + 1 + 8;
-                            }
-                            total_size += 256; // Padding for alignment, NULL terminal, and loader path string
+        if resolved_path.suppress_syscall {
+            warn!("[Mirage] ⚠️  execve path suppressed by VFS!");
+        }
+        let original_args = self.read_remote_str_array(ctx.pid, argv_ptr)?;
+        info!("[Mirage] 📋 Original argv: {:?}", original_args);
 
-                            let scratch_area = self.ensure_scratch_memory(ctx, pid, total_size)?;
-                            let scratch_top = scratch_area.address + total_size as u64;
+        let guest_loader = self.vfs.loader_path().to_string_lossy().into_owned();
+        info!("[Mirage] 🔧 Guest loader path: {}", guest_loader);
 
-                            if let Ok(new_argv_ptr) =
-                                self.write_remote_argv(pid, &new_argv, scratch_top)
-                            {
-                                let host_loader_str =
-                                    host_loader.path.to_string_lossy().into_owned();
-                                let mut loader_bytes = host_loader_str.into_bytes();
-                                loader_bytes.push(0);
+        let host_loader_path =
+            self.vfs
+                .resolve(Path::new(&guest_loader), FsOp::Read, true, Some(ctx.pid))?;
+        info!(
+            "[Mirage] 🔍 Host loader resolved to: {}",
+            host_loader_path.path.display()
+        );
 
-                                // Use the start of the scratch page for the loader path string
-                                let loader_addr = scratch_area.address;
-                                self.adapter.poke_bytes(pid, loader_addr, &loader_bytes)?;
+        if path_str == host_loader_path.path.to_string_lossy() {
+            info!("[Mirage] ✅ This is a direct loader execution");
 
-                                self.adapter.set_arg(pid, 0, loader_addr)?;
-                                self.adapter.set_arg(pid, 1, new_argv_ptr)?;
-                            }
-                        }
-                    }
-                }
+            let host_loader_str = resolved_path.path.to_string_lossy().into_owned();
+            let mut bytes = host_loader_str.into_bytes();
+            bytes.push(0);
+            let scratch_area = self.ensure_scratch_memory(ctx, ctx.pid, bytes.len())?;
+            self.adapter
+                .poke_bytes(ctx.pid, scratch_area.address, &bytes)?;
+            self.adapter.set_arg(ctx.pid, 0, scratch_area.address)?;
+        } else {
+            // Use loader wrapping path_str: host loader + virtual binary path
+            info!("[Mirage] 🔄 Setting up loader wrapping for {}", path_str);
+
+            let mut new_argv = vec![
+                guest_loader.clone(),
+                "--".to_string(),
+                // Virtual path so loader can resolve via VFS when running under Mirage
+                path_str.clone(),
+            ];
+            new_argv.extend(original_args.into_iter().skip(1));
+
+            info!("[Mirage] 🎯 New wrapped argv: {:?}", new_argv);
+
+            let mut total_size = 0;
+            for s in &new_argv {
+                total_size += s.len() + 1 + 8;
             }
+            total_size += 256; // Padding for alignment, NULL terminal, and loader path string
+
+            info!(
+                "[Mirage] 📏 Allocating scratch area: {} bytes for argv",
+                total_size
+            );
+            let scratch_area = self.ensure_scratch_memory(ctx, ctx.pid, total_size)?;
+            let scratch_top = scratch_area.address + total_size as u64;
+            info!(
+                "[Mirage] 💾 Scratch allocated: {:x} - {:x}",
+                scratch_area.address, scratch_top
+            );
+
+            let new_argv_ptr = self.write_remote_argv(ctx.pid, &new_argv, scratch_top)?;
+            info!("[Mirage] 📝 argv written to: {:x}", new_argv_ptr);
+
+            let mut loader_bytes = guest_loader.clone().into_bytes();
+            loader_bytes.push(0);
+
+            // Use the start of the scratch page for the loader path string
+            let loader_addr = scratch_area.address;
+            info!(
+                "[Mirage] 🔧 Writing loader path '{}' to: {:x}",
+                guest_loader, loader_addr
+            );
+            self.adapter
+                .poke_bytes(ctx.pid, loader_addr, &loader_bytes)?;
+
+            self.adapter.set_arg(ctx.pid, 0, loader_addr)?;
+            self.adapter.set_arg(ctx.pid, 1, new_argv_ptr)?;
+            info!(
+                "[Mirage] ✅ execve setup complete - loader: {:x}, argv: {:x}",
+                loader_addr, new_argv_ptr
+            );
         }
         Ok(())
     }

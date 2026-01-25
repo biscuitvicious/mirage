@@ -8,12 +8,13 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 mod adapter;
-mod mirage;
+mod runner;
 mod scratch_area;
+mod tracer;
 mod types;
 mod vfs;
 
-use mirage::Mirage;
+use runner::Mirage;
 use vfs::{MountMode, VFS};
 
 #[derive(Parser, Debug)]
