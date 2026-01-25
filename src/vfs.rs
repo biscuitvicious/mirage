@@ -1,3 +1,4 @@
+use log::debug;
 use nix::unistd::Pid;
 use std::collections::HashMap;
 use std::fs::File;
@@ -87,12 +88,18 @@ impl VFS {
         mode: MountMode,
         anchor: Option<std::sync::Arc<File>>,
     ) {
+        let normalized_guest = normalize_path(&guest_path);
+        debug!(
+            "[VFS] Adding mount: host={:?}, guest={:?} -> normalized={:?}, mode={:?}",
+            host_path, guest_path, normalized_guest, mode
+        );
         self.mounts.push(MountEntry {
             host_path,
-            guest_path: normalize_path(&guest_path),
+            guest_path: normalized_guest,
             mode,
             anchor,
         });
+        debug!("[VFS] Total mounts after add: {}", self.mounts.len());
     }
 
     pub fn loader_path(&self) -> &Path {
@@ -100,16 +107,50 @@ impl VFS {
     }
 
     fn find_mount_stack(&self, guest_path: &Path) -> Option<(PathBuf, Vec<&MountEntry>)> {
+        debug!("[VFS] find_mount_stack called with path: {:?}", guest_path);
+        debug!("[VFS] Available mounts: {}", self.mounts.len());
+        for (i, m) in self.mounts.iter().enumerate() {
+            debug!("[VFS] Mount[{}]: guest_path={:?}", i, m.guest_path);
+        }
+
         let mut best_prefix: Option<PathBuf> = None;
         let guest_str = guest_path.to_string_lossy();
+        let guest_bytes = guest_str.as_bytes();
 
-        for m in &self.mounts {
+        for (idx, m) in self.mounts.iter().enumerate() {
             let m_guest_str = m.guest_path.to_string_lossy();
-            if guest_str == m_guest_str
-                || (guest_str.starts_with(m_guest_str.as_ref())
-                    && (m_guest_str == "/"
-                        || guest_str.as_ref().as_bytes()[m_guest_str.len()] == b'/'))
-            {
+            let m_guest_bytes = m_guest_str.as_bytes();
+
+            let is_match = if guest_bytes == m_guest_bytes {
+                debug!("[VFS] Mount[{}]: Exact byte match", idx);
+                true
+            } else if guest_str.starts_with(m_guest_str.as_ref()) {
+                if m_guest_str == "/" {
+                    debug!("[VFS] Mount[{}]: Root mount match", idx);
+                    true
+                } else {
+                    // Check if we're at a proper path boundary
+                    // "/work" should match "/work/file" but NOT "/workspace"
+                    let boundary_ok = guest_bytes.len() >= m_guest_bytes.len()
+                        && (guest_bytes.len() == m_guest_bytes.len()
+                            || guest_bytes.get(m_guest_bytes.len()) == Some(&b'/'));
+                    debug!(
+                        "[VFS] Mount[{}]: Prefix match, boundary_check={}, len_diff={}",
+                        idx,
+                        boundary_ok,
+                        guest_bytes.len() - m_guest_bytes.len()
+                    );
+                    boundary_ok
+                }
+            } else {
+                debug!(
+                    "[VFS] Mount[{}]: No match - guest_str='{}' vs mount_str='{}'",
+                    idx, guest_str, m_guest_str
+                );
+                false
+            };
+
+            if is_match {
                 match &best_prefix {
                     None => best_prefix = Some(m.guest_path.clone()),
                     Some(best) => {
@@ -127,8 +168,14 @@ impl VFS {
                 .iter()
                 .filter(|m| m.guest_path == prefix)
                 .collect();
+            debug!(
+                "[VFS] Mount stack found: prefix={:?}, stack_len={}",
+                prefix,
+                stack.len()
+            );
             Some((prefix, stack))
         } else {
+            debug!("[VFS] No mount stack found for path: {:?}", guest_path);
             None
         }
     }
@@ -169,6 +216,8 @@ impl VFS {
             normalize_path(&base.join(path))
         };
         let mut loop_count = 0;
+
+        debug!("[VFS] Resolving path: {:?} -> {:?}", path, current_guest);
 
         loop {
             // Linux Parity: Hard limit on resolution depth (40 iterations)
@@ -1237,8 +1286,8 @@ mod tests {
         // Guest is at /home/user, does 'ls work'
         // resolve("work") with pid contextual CWD
         let _res = vfs.resolve(Path::new("work/file.txt"), FsOp::Read, false, None)?; // Contextless default is /
-        // Wait, if no pid, resolve uses / as base.
-        // Let's simulate pid context
+                                                                                      // Wait, if no pid, resolve uses / as base.
+                                                                                      // Let's simulate pid context
 
         // We'll mock mask_path/get_virtual_cwd behavior in a real run,
         // but here we just check if the absolute resolution works.
