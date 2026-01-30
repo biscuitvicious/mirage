@@ -1,4 +1,7 @@
-use std::ops::RangeInclusive;
+use std::{
+    fmt::{self, Debug, Formatter},
+    ops::RangeInclusive,
+};
 
 pub const KB: usize = 1024;
 
@@ -26,5 +29,14 @@ impl<T: Ord + Copy> From<RangeInclusive<T>> for Bounds<T> {
 impl<T: Ord + Copy> From<Bounds<T>> for RangeInclusive<T> {
     fn from(range: Bounds<T>) -> Self {
         range.min..=range.max
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Hex(pub u64);
+
+impl Debug for Hex {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        write!(f, "{:#x}", self.0)
     }
 }

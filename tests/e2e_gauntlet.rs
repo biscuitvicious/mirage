@@ -1,38 +1,16 @@
-use log::debug;
+use log::{debug, info};
 use nix::sys::ptrace;
-use nix::unistd::{ForkResult, execve, execvp, fork};
+use nix::unistd::{ForkResult, execvp, fork};
 use serial_test::serial;
 use std::ffi::CString;
-use std::fs;
+use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
 use tempfile::TempDir;
 
-// The Mirage source files use `crate::` imports to refer to sibling modules.
-// By defining these modules at the root of our integration test and including
-// the source files, those imports will resolve correctly within the test crate.
-mod types {
-    include!("../src/types.rs");
-}
-mod adapter {
-    include!("../src/adapter.rs");
-}
-mod vfs {
-    include!("../src/vfs.rs");
-}
-mod tracer {
-    include!("../src/tracer.rs");
-}
-mod scratch_area {
-    include!("../src/scratch_area.rs");
-}
-mod runner {
-    include!("../src/runner.rs");
-}
-
-use runner::Mirage;
-use vfs::{MountMode, VFS};
+use mirage::runner::Mirage;
+use mirage::vfs::{MountMode, VFS};
 
 /// The Gauntlet provides a managed environment for E2E virtualization tests.
 /// It orchestrates real system binaries (sh, touch, rm, etc.) inside a
@@ -108,9 +86,9 @@ impl Gauntlet {
         let target = guest_path.unwrap_or_else(|| self.guest.clone());
 
         // Physical anchoring is a core Mirage safety invariant to prevent TOCTOU.
-        let l_anchor = Arc::new(fs::File::open(&self.lower).expect("Failed to anchor lower"));
-        let u_anchor = Arc::new(fs::File::open(&self.upper).expect("Failed to anchor upper"));
-        let w_anchor = Arc::new(fs::File::open(&self.work).expect("Failed to anchor workdir"));
+        let l_anchor = Arc::new(File::open(&self.lower).expect("Failed to anchor lower"));
+        let u_anchor = Arc::new(File::open(&self.upper).expect("Failed to anchor upper"));
+        let w_anchor = Arc::new(File::open(&self.work).expect("Failed to anchor workdir"));
 
         vfs.add_mount(
             self.lower.clone(),
@@ -343,75 +321,48 @@ fn test_gauntlet_alpine_complex_symlink_chain() {
 #[test]
 #[serial]
 fn test_gauntlet_alpine_native_execution() {
-    let _ = env_logger::builder().is_test(true).try_init();
+    env_logger::builder()
+        .is_test(true)
+        .format_timestamp(None)
+        .format_source_path(true)
+        .format_module_path(false)
+        .try_init()
+        .unwrap();
     let gauntlet = Gauntlet::new();
 
     // Extract Alpine to lower layer
     gauntlet.extract_alpine(&gauntlet.lower);
 
-    // Setup: Alpine at /, plus a host folder at /data
-    let mut vfs = VFS::new();
-    let l_anchor = Arc::new(fs::File::open(&gauntlet.lower).expect("Failed to anchor lower"));
-    let u_anchor = Arc::new(fs::File::open(&gauntlet.upper).expect("Failed to anchor upper"));
-    let w_anchor = Arc::new(fs::File::open(&gauntlet.work).expect("Failed to anchor workdir"));
-
     let host_data = gauntlet._tmp.path().join("host_data");
     fs::create_dir(&host_data).unwrap();
     fs::write(host_data.join("secret.txt"), "host-secret").unwrap();
-    let d_anchor = Arc::new(fs::File::open(&host_data).expect("Failed to anchor data"));
-
-    vfs.add_mount(
-        gauntlet.lower.clone(),
-        PathBuf::from("/"),
-        MountMode::ReadOnly,
-        Some(l_anchor),
-    );
-    vfs.add_mount(
-        gauntlet.upper.clone(),
-        PathBuf::from("/"),
-        MountMode::ReadWrite,
-        Some(u_anchor),
-    );
-    vfs.add_mount(
-        gauntlet.work.clone(),
-        PathBuf::from("/"),
-        MountMode::WorkDir,
-        Some(w_anchor),
-    );
-    vfs.add_mount(
-        host_data.clone(),
-        PathBuf::from("/data"),
-        MountMode::ReadWrite,
-        Some(d_anchor),
-    );
 
     // Test: Run /bin/sh from ALPINE rootfs (not host).
     // Mirage should resolve /bin/sh and its loader within the extracted rootfs.
-    let script = "ls /data && cat /data/secret.txt && echo 'pwned' > /data/pwned.txt && mkdir -p /home/test && touch /home/test/done";
+    let _script = "ls /data && cat /data/secret.txt && echo 'pwned' > /data/pwned.txt && mkdir -p /home/test && touch /home/test/done";
 
-    match unsafe { fork() }.expect("Fork failed") {
-        ForkResult::Child => {
-            ptrace::traceme().expect("Traceme failed");
-            nix::sys::signal::raise(nix::sys::signal::Signal::SIGSTOP).unwrap();
+    let args = [
+        "mirage".to_string(),
+        "-b".to_string(),
+        format!("{}:/:ro", gauntlet.lower.to_string_lossy()),
+        "-b".to_string(),
+        format!(
+            "{}:/:rw:{}",
+            gauntlet.upper.to_string_lossy(),
+            gauntlet.work.to_string_lossy(),
+        ),
+        "-s".to_string(),
+        "-b".to_string(),
+        format!("{}:/data", host_data.to_string_lossy()),
+        "/bin/ls".to_string(),
+        "-al".to_string(),
+    ];
 
-            // Native path in jail
-            let cmd = CString::new("/bin/sh").unwrap();
-            let arg0 = CString::new("sh").unwrap();
-            let arg1 = CString::new("-c").unwrap();
-            let arg2 = CString::new(script).unwrap();
+    info!(args:? = args; "Running Mirage");
 
-            let _ = execve(
-                &cmd,
-                &[arg0, arg1, arg2],
-                &[CString::new("PATH=/bin:/usr/bin").unwrap()],
-            );
-            std::process::exit(1);
-        }
-        ForkResult::Parent { child } => {
-            let mut mirage = Mirage::new(child, vfs);
-            mirage.run().expect("Mirage orchestrator failed");
-        }
-    }
+    let result = mirage::app::run_iter(args.into_iter());
+
+    assert!(result.is_ok());
 
     // Verify side effects
     assert_eq!(

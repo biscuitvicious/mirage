@@ -8,154 +8,61 @@ use std::mem;
 // ==========================================
 
 #[cfg(target_arch = "x86_64")]
-pub mod syscalls {
-    pub const SYS_GETCWD: u64 = 79;
-    pub const SYS_MKDIRAT: u64 = 258;
-    pub const SYS_UNLINKAT: u64 = 263;
-    pub const SYS_FCHMODAT: u64 = 268;
-    pub const SYS_FACCESSAT: u64 = 21;
-    pub const SYS_FACCESSAT2: u64 = 439;
-    pub const SYS_NEWFSTATAT: u64 = 262;
-    pub const SYS_STAT: u64 = 4;
-    pub const SYS_LSTAT: u64 = 6;
-    pub const SYS_READLINKAT: u64 = 267;
-    pub const SYS_STATX: u64 = 332;
-    pub const SYS_OPENAT: u64 = 257;
-    pub const SYS_OPEN: u64 = 2; // Legacy open for x86_64
-    pub const SYS_OPENAT2: u64 = 437;
-    pub const SYS_EXECVE: u64 = 59;
-    pub const SYS_CHDIR: u64 = 80;
-    pub const SYS_SETUID: u64 = 105;
-    pub const SYS_SETGID: u64 = 106;
-    pub const SYS_GETPID: u64 = 39;
-    pub const SYS_RENAME: u64 = 82;
-    pub const SYS_RENAMEAT: u64 = 264;
-    pub const SYS_GETDENTS64: u64 = 217;
-    pub const SYS_CLOSE: u64 = 3;
-    pub const SYS_MMAP: u64 = 9;
-    pub const SYS_MUNMAP: u64 = 11;
-    pub const SYS_ACCESS: u64 = 21;
-    pub const SYS_READLINK: u64 = 89;
+#[repr(u64)]
+pub enum Syscall {
+    SYS_GETCWD = 79,
+    SYS_MKDIRAT = 258,
+    SYS_UNLINKAT = 263,
+    SYS_FCHMODAT = 268,
+    SYS_FACCESSAT = 21,
+    SYS_FACCESSAT2 = 439,
+    SYS_NEWFSTATAT = 262,
+    SYS_STAT = 4,
+    SYS_LSTAT = 6,
+    SYS_READLINKAT = 267,
+    SYS_STATX = 332,
+    SYS_OPENAT = 257,
+    SYS_OPEN = 2, // Legacy open for x86_64
+    SYS_OPENAT2 = 437,
+    SYS_EXECVE = 59,
+    SYS_CHDIR = 80,
+    SYS_SETUID = 105,
+    SYS_SETGID = 106,
+    SYS_GETPID = 39,
+    SYS_RENAME = 82,
+    SYS_RENAMEAT = 264,
+    SYS_GETDENTS64 = 217,
+    SYS_CLOSE = 3,
+    SYS_MMAP = 9,
+    SYS_MUNMAP = 11,
 }
 
 #[cfg(target_arch = "aarch64")]
-pub mod syscalls {
-    pub const SYS_GETCWD: u64 = 17;
-    pub const SYS_MKDIRAT: u64 = 34;
-    pub const SYS_UNLINKAT: u64 = 35;
-    pub const SYS_FCHMODAT: u64 = 53;
-    pub const SYS_FACCESSAT: u64 = 48;
-    pub const SYS_FACCESSAT2: u64 = 439;
-    pub const SYS_NEWFSTATAT: u64 = 79;
-    pub const SYS_STAT: u64 = 0xFFFD;
-    pub const SYS_LSTAT: u64 = 0xFFFE;
-    pub const SYS_READLINKAT: u64 = 78;
-    pub const SYS_STATX: u64 = 291;
-    pub const SYS_OPENAT: u64 = 56;
-    pub const SYS_OPEN: u64 = 0xFFFF; // Not used on AArch64
-    pub const SYS_OPENAT2: u64 = 437;
-    pub const SYS_EXECVE: u64 = 221;
-    pub const SYS_CHDIR: u64 = 49;
-    pub const SYS_SETUID: u64 = 146;
-    pub const SYS_SETGID: u64 = 144;
-    pub const SYS_GETPID: u64 = 172;
-    pub const SYS_RENAME: u64 = 0xFFFF; // Not used on AArch64
-    pub const SYS_RENAMEAT: u64 = 38;
-    pub const SYS_GETDENTS64: u64 = 61;
-    pub const SYS_CLOSE: u64 = 57;
-    pub const SYS_MMAP: u64 = 222;
-    pub const SYS_MUNMAP: u64 = 215;
-    pub const SYS_ACCESS: u64 = 48;
-    pub const SYS_READLINK: u64 = 0xFFFF; // Not used on AArch64
-}
-
-pub mod syscall_config {
-    use super::syscalls::*;
-    use crate::vfs::{FsOp, Symlinks};
-
-    #[derive(Debug, Copy, Clone, Eq, PartialEq, Hash)]
-    pub struct AutoResolveRule {
-        pub arg: usize,
-        pub access: FsOp,
-        pub symlinks: Symlinks,
-    }
-
-    impl AutoResolveRule {
-        const fn assign_to(self, syscalls: &[u64]) -> AutoResolveAssignment<'_> {
-            AutoResolveAssignment {
-                rule: self,
-                assignments: syscalls,
-            }
-        }
-    }
-
-    #[derive(Debug, Copy, Clone, Eq, PartialEq, Hash)]
-    pub struct AutoResolveAssignment<'a> {
-        pub rule: AutoResolveRule,
-        pub assignments: &'a [u64],
-    }
-
-    #[derive(Debug, Copy, Clone, Eq, PartialEq, Hash)]
-    pub struct AutoResolveConfig<'a>(pub &'a [AutoResolveAssignment<'a>]);
-
-    impl<'a> AutoResolveConfig<'a> {
-        pub fn get(syscall: u64) -> Option<AutoResolveRule> {
-            AUTO_RESOLVE_RULES
-                .0
-                .iter()
-                .find(|a| a.assignments.contains(&syscall))
-                .map(|a| a.rule)
-        }
-    }
-
-    const AUTO_RESOLVE_RULES: AutoResolveConfig<'static> = {
-        let idx_0_read_only_follow_symlinks = AutoResolveRule {
-            arg: 0,
-            access: FsOp::Read,
-            symlinks: Symlinks::Follow,
-        };
-
-        let idx_0_read_only_leave_symlinks = AutoResolveRule {
-            arg: 0,
-            access: FsOp::Read,
-            symlinks: Symlinks::Leave,
-        };
-
-        let idx_1_read_only_follow_symlinks = AutoResolveRule {
-            arg: 1,
-            access: FsOp::Read,
-            symlinks: Symlinks::Follow,
-        };
-
-        let idx_1_read_only_leave_symlinks = AutoResolveRule {
-            arg: 1,
-            access: FsOp::Read,
-            symlinks: Symlinks::Leave,
-        };
-
-        let idx_1_mkdir_follow_symlinks = AutoResolveRule {
-            arg: 1,
-            access: FsOp::Mkdir,
-            symlinks: Symlinks::Follow,
-        };
-
-        AutoResolveConfig(&[
-            idx_0_read_only_follow_symlinks
-                .assign_to(&[SYS_OPEN, SYS_STAT, SYS_LSTAT, SYS_CHDIR, SYS_ACCESS]),
-            idx_0_read_only_leave_symlinks.assign_to(&[SYS_READLINK]),
-            idx_1_read_only_follow_symlinks.assign_to(&[
-                SYS_OPENAT,
-                SYS_OPENAT2,
-                SYS_UNLINKAT,
-                SYS_FCHMODAT,
-                SYS_FACCESSAT,
-                SYS_FACCESSAT2,
-                SYS_STATX,
-            ]),
-            idx_1_read_only_leave_symlinks.assign_to(&[SYS_NEWFSTATAT, SYS_READLINKAT]),
-            idx_1_mkdir_follow_symlinks.assign_to(&[SYS_MKDIRAT]),
-        ])
-    };
+#[repr(u64)]
+pub enum Syscall {
+    SYS_GETCWD = 17,
+    SYS_MKDIRAT = 34,
+    SYS_UNLINKAT = 35,
+    SYS_FCHMODAT = 53,
+    SYS_FACCESSAT = 48,
+    SYS_FACCESSAT2 = 439,
+    SYS_NEWFSTATAT = 79,
+    SYS_STAT = 0xFFFD,
+    SYS_LSTAT = 0xFFFE,
+    SYS_READLINKAT = 78,
+    SYS_STATX = 291,
+    SYS_OPENAT = 56,
+    SYS_OPENAT2 = 437,
+    SYS_EXECVE = 221,
+    SYS_CHDIR = 49,
+    SYS_SETUID = 146,
+    SYS_SETGID = 144,
+    SYS_GETPID = 172,
+    SYS_RENAMEAT = 38,
+    SYS_GETDENTS64 = 61,
+    SYS_CLOSE = 57,
+    SYS_MMAP = 222,
+    SYS_MUNMAP = 215,
 }
 
 pub trait RegisterSet {
@@ -576,7 +483,9 @@ impl SyscallAdapter for X86_64Adapter {
             let mut buf = [0u8; 8];
             buf[..chunk.len()].copy_from_slice(chunk);
             let word = u64::from_ne_bytes(buf);
-            ptrace::write(pid, write_addr as *mut _, word as _)?;
+            unsafe {
+                ptrace::write(pid, write_addr as *mut _, word as *mut _)?;
+            }
             write_addr += 8;
         }
         Ok(())
