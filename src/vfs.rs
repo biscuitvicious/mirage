@@ -1,4 +1,4 @@
-use log::debug;
+use log::{debug, info, trace};
 use nix::unistd::Pid;
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -106,9 +106,9 @@ impl VFS {
 
     fn find_mount_stack(&self, guest_path: &Path) -> Option<(PathBuf, Vec<&MountEntry>)> {
         debug!("[VFS] find_mount_stack called with path: {:?}", guest_path);
-        debug!("[VFS] Available mounts: {}", self.mounts.len());
+        trace!("[VFS] Available mounts: {}", self.mounts.len());
         for (i, m) in self.mounts.iter().enumerate() {
-            debug!("[VFS] Mount[{}]: guest_path={:?}", i, m.guest_path);
+            trace!("[VFS] Mount[{}]: guest_path={:?}", i, m.guest_path);
         }
 
         let mut best_prefix: Option<PathBuf> = None;
@@ -120,18 +120,18 @@ impl VFS {
             let m_guest_bytes = m_guest_str.as_bytes();
 
             let is_match = if guest_bytes == m_guest_bytes {
-                debug!("[VFS] Mount[{}]: Exact byte match", idx);
+                trace!("[VFS] Mount[{}]: Exact byte match", idx);
                 true
             } else if guest_str.starts_with(m_guest_str.as_ref()) {
                 if m_guest_str == "/" {
-                    debug!("[VFS] Mount[{}]: Root mount match", idx);
+                    trace!("[VFS] Mount[{}]: Root mount match", idx);
                     true
                 } else {
                     // Check if we're at a proper path boundary
                     // "/work" should match "/work/file" but NOT "/workspace"
                     let boundary_ok = guest_bytes.len() > m_guest_bytes.len()
                         && guest_bytes.get(m_guest_bytes.len()) == Some(&b'/');
-                    debug!(
+                    trace!(
                         "[VFS] Mount[{}]: Prefix match, boundary_check={}, len_diff={}",
                         idx,
                         boundary_ok,
@@ -140,7 +140,7 @@ impl VFS {
                     boundary_ok
                 }
             } else {
-                debug!(
+                trace!(
                     "[VFS] Mount[{}]: No match - guest_str='{}' vs mount_str='{}'",
                     idx, guest_str, m_guest_str
                 );
@@ -172,7 +172,7 @@ impl VFS {
             );
             Some((prefix, stack))
         } else {
-            debug!("[VFS] No mount stack found for path: {:?}", guest_path);
+            info!("[VFS] No mount stack found for path: {:?}", guest_path);
             None
         }
     }
@@ -216,7 +216,7 @@ impl VFS {
 
         debug!(
             path:% = guest_path.display(), normalized_path:% = current_guest.display();
-            "Resolving path: {:?} (normali<ed to {:?})", guest_path, current_guest
+            "Resolving path: {:?} (normalized to {:?})", guest_path, current_guest
         );
 
         loop {

@@ -50,7 +50,7 @@ impl Display for Verbose {
 }
 
 mod tests {
-    use crate::config::verbose::Verbose;
+    use crate::config::Verbose;
 
     #[test]
     fn test_verbosity() {

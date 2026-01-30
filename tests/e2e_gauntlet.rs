@@ -362,6 +362,8 @@ fn test_gauntlet_alpine_native_execution() {
 
     let result = mirage::app::run_iter(args.into_iter());
 
+    info!("Mirage app execution result: {:?}", result);
+
     assert!(result.is_ok());
 
     // Verify side effects

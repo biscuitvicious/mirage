@@ -1,20 +1,20 @@
 use crate::verbose;
 use anyhow::{Context, bail, format_err};
 use clap::Parser;
-use log::{info, warn};
+use log::info;
 use nix::sys::ptrace;
 use nix::sys::signal::Signal;
 use nix::unistd::{ForkResult, execve, fork};
 use std::ffi::CString;
 use std::fs::File;
-use std::path::{Path, PathBuf};
+use std::iter;
+use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
-use std::{io, iter};
 
 use crate::config::Config;
 use crate::config::verbose::Verbose;
 use crate::runner::Mirage;
-use crate::vfs::{FsOp, MountMode, ResolutionResult, Symlinks, VFS};
+use crate::vfs::{MountMode, VFS};
 
 #[derive(Parser, Debug)]
 #[command(author, version, about, long_about = None)]
@@ -58,7 +58,7 @@ fn init_config(mut init: impl FnMut(&mut Config)) -> &'static Config {
 }
 
 pub fn global_config() -> &'static Config {
-    CONFIG.get().expect("Illegal state: Config not initialized")
+    CONFIG.get_or_init(|| Config::default())
 }
 
 pub fn run_iter(args_itr: impl Iterator<Item = String>) -> anyhow::Result<()> {
@@ -81,14 +81,8 @@ pub fn run_vec(args_vec: Vec<String>) -> anyhow::Result<()> {
 
     let vfs = build_vfs(mount_specs);
 
-    fork_and_execute(vfs, args.cmd, args.args, args.clear_env)
-}
-
-struct MountSpec {
-    host: PathBuf,
-    guest: PathBuf,
-    mode: MountMode,
-    lock: Arc<File>,
+    fork_and_execute(vfs, args.cmd.clone(), args.args, args.clear_env)
+        .with_context(|| format!("Failure running command: {}", &args.cmd))
 }
 
 fn parse_mounts(
@@ -172,8 +166,6 @@ fn fork_and_execute(
     args: Vec<String>,
     clear_env: bool,
 ) -> anyhow::Result<()> {
-    let host_cmd_path = resolve_cmd_path(&vfs, &cmd)?;
-
     match unsafe { fork() }? {
         ForkResult::Child => {
             ptrace::traceme()?;
@@ -194,12 +186,8 @@ fn fork_and_execute(
                 })
                 .collect();
 
-            let c_cmd_path = CString::new(
-                host_cmd_path
-                    .to_str()
-                    .expect("invalid unicode not allowed in command path"),
-            )
-            .expect("null bytes not allowed in command path");
+            let c_cmd_path =
+                CString::new(cmd.as_str()).expect("null bytes not allowed in command path");
 
             let c_argv = iter::once(cmd)
                 .chain(args)
@@ -215,38 +203,6 @@ fn fork_and_execute(
         ForkResult::Parent { child } => {
             let mut mirage = Mirage::new(child, vfs);
             mirage.run().context("supervisor exited with error")
-        }
-    }
-}
-
-fn resolve_cmd_path(vfs: &VFS, guest_cmd_path: &String) -> Result<PathBuf, io::Error> {
-    match vfs.resolve(
-        Path::new(guest_cmd_path),
-        FsOp::Read,
-        Symlinks::Follow,
-        None,
-    ) {
-        Ok(ResolutionResult { host_path, .. }) => {
-            if host_path.exists() {
-                Ok(host_path)
-            } else {
-                Err(io::Error::new(
-                    io::ErrorKind::NotFound,
-                    format!(
-                        "command binary not found: {} (-> host path: {})",
-                        guest_cmd_path,
-                        host_path.display()
-                    ),
-                ))
-            }
-        }
-        Err(e) => {
-            warn!(error:% = e; "failed to resolve command path");
-
-            Err(io::Error::other(format!(
-                "command binary not found: {}",
-                guest_cmd_path,
-            )))
         }
     }
 }
@@ -430,7 +386,7 @@ mod tests {
     fn test_validate_hiding_failure() {
         // This test logic depends on the specific validate_mounts implementation details
         // which we simplified in restoration. We can re-introduce exact masking checks
-        // if needed, or simply verify that reNOTICE: Mdundant identity mounts don't crash.
+        // if needed, or simply verify that redundant identity mounts don't crash.
         let f = File::open("/dev/null").unwrap();
         let a = Arc::new(f);
         let specs = vec![(
