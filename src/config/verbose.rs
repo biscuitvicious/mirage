@@ -6,7 +6,7 @@ use crate::Data;
 macro_rules! verbose {
     ($($arg:tt)*) => {
         if $crate::app::global_config().verbose.is_on() {
-            tracing::info!($($arg)*);
+            println!($($arg)*);
         }
     };
 }
