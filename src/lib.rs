@@ -16,3 +16,10 @@ derive_alias! {
         Debug, Clone, Copy, PartialEq, Eq, Hash
     )];
 }
+
+pub fn init_test_logging() {
+    let _ = tracing_subscriber::fmt()
+        .without_time()
+        .with_test_writer()
+        .try_init();
+}

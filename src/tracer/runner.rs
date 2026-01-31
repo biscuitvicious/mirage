@@ -13,6 +13,7 @@ use syscalls::{Errno, Sysno};
 use tracing::{debug, error, info, trace, warn};
 
 use crate::tracee::process::Registers;
+use crate::{init_test_logging};
 use crate::{
     tracee::{
         get_syscall_info::SyscallState::{self, Entry, Exit},
@@ -860,10 +861,7 @@ mod tests {
 
     #[test]
     fn test_mmap_injection_native() -> Result<(), Box<dyn std::error::Error>> {
-        let _ = tracing_subscriber::fmt()
-            .without_time()
-            .with_test_writer()
-            .try_init();
+        init_test_logging();
         use nix::sys::wait::waitpid;
         use nix::unistd::{ForkResult, fork};
 
