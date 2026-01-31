@@ -21,8 +21,8 @@ use crate::{
     tracer::{
         memory::{ProcessInitPacker, TraceeMemoryArea},
         syscalls::{AutoResolveConfig, AutoResolveRule},
+        vfs::{FsOp, Symlinks, VFS},
     },
-    vfs::{FsOp, Symlinks, VFS},
 };
 
 // ==========================================

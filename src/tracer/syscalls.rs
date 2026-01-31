@@ -1,8 +1,8 @@
 use std::sync::LazyLock;
 use syscalls::Sysno::{self, *};
 
-use crate::vfs::FsOp;
-use crate::vfs::Symlinks;
+use crate::tracer::vfs::FsOp;
+use crate::tracer::vfs::Symlinks;
 
 #[derive(Debug, Copy, Clone, Eq, PartialEq, Hash)]
 pub struct AutoResolveRule {

@@ -9,8 +9,8 @@ use std::process::Command;
 use std::sync::Arc;
 use tempfile::TempDir;
 
-use mirage::runner::Mirage;
-use mirage::vfs::{MountMode, VFS};
+use mirage::tracer::runner::Mirage;
+use mirage::tracer::vfs::{MountMode, VFS};
 
 /// The Gauntlet provides a managed environment for E2E virtualization tests.
 /// It orchestrates real system binaries (sh, touch, rm, etc.) inside a

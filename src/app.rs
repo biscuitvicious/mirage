@@ -13,8 +13,8 @@ use std::sync::{Arc, OnceLock};
 
 use crate::config::Config;
 use crate::config::verbose::Verbose;
-use crate::runner::Mirage;
-use crate::vfs::{MountMode, VFS};
+use crate::tracer::runner::Mirage;
+use crate::tracer::vfs::{self, MountMode, VFS};
 
 #[derive(Parser, Debug)]
 #[command(author, version, about, long_about = None)]
@@ -132,7 +132,7 @@ fn parse_mounts(
                         } else {
                             let cwd =
                                 std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
-                            crate::vfs::normalize_path(&cwd.join(guest))
+                            vfs::normalize_path(&cwd.join(guest))
                         };
 
                         // --- IMMEDIATE LOCKING ---
