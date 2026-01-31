@@ -123,7 +123,9 @@ fn parse_mounts(
                         let canonical_host = if host.exists() {
                             std::fs::canonicalize(&host).unwrap_or(host)
                         } else {
-                            let _ = std::fs::create_dir_all(&host);
+                            std::fs::create_dir_all(&host).with_context(|| {
+                                format!("Failed to create host directory {:?}", host)
+                            })?;
                             std::fs::canonicalize(&host).unwrap_or(host)
                         };
 
@@ -136,8 +138,11 @@ fn parse_mounts(
                         };
 
                         // --- IMMEDIATE LOCKING ---
-                        let anchor = File::open(&canonical_host).map_err(|e| {
-                            format_err!("Failed to anchor mount point {:?}: {}", canonical_host, e)
+                        let anchor = File::open(&canonical_host).with_context(|| {
+                            format!(
+                                "Failed to anchor mount point {:?} for guest path {:?}",
+                                canonical_host, guest_abs
+                            )
                         })?;
                         let anchor = Arc::new(anchor);
 
@@ -168,8 +173,9 @@ fn fork_and_execute(
 ) -> anyhow::Result<()> {
     match unsafe { fork() }? {
         ForkResult::Child => {
-            ptrace::traceme()?;
-            nix::sys::signal::raise(Signal::SIGSTOP)?;
+            ptrace::traceme().context("Failed to enable ptrace for child process")?;
+            nix::sys::signal::raise(Signal::SIGSTOP)
+                .context("Failed to raise SIGSTOP for child synchronization")?;
 
             let mut env_map = Vec::new();
             if !clear_env {
@@ -187,7 +193,7 @@ fn fork_and_execute(
                 .collect();
 
             let c_cmd_path =
-                CString::new(cmd.as_str()).expect("null bytes not allowed in command path");
+                CString::new(cmd.as_str()).context("Command path contains null bytes")?;
 
             let c_argv = iter::once(cmd)
                 .chain(args)
@@ -297,7 +303,7 @@ fn validate_mounts(specs: &Vec<(PathBuf, PathBuf, MountMode, Arc<File>)>) -> any
                     guest.display()
                 );
             }
-            rw_paths.insert(guest);
+            rw_paths.insert(guest.to_path_buf());
         }
     }
 

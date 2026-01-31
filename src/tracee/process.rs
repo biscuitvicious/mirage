@@ -1,9 +1,9 @@
 use crate::{
-    Data,
     tracee::{
         arch::NativeBridge,
         get_syscall_info::{ProgramPointers, SyscallContext},
     },
+    Data,
 };
 
 use nix::{sys::ptrace, unistd::Pid};

@@ -107,7 +107,8 @@ impl Mirage {
 
         info!("Bootstrapping...");
 
-        waitpid(self.initial_child, None)?;
+        waitpid(self.initial_child, None)
+            .with_context(|| format!("Failed to wait for initial child process {}", self.initial_child))?;
 
         let machine = TraceeProcess::new(self.initial_child);
 
@@ -124,8 +125,10 @@ impl Mirage {
             | ptrace::Options::PTRACE_O_TRACEEXIT
             | ptrace::Options::PTRACE_O_TRACESECCOMP;
 
-        ptrace::setoptions(self.initial_child, ptrace_opts)?;
-        ptrace::syscall(self.initial_child, None)?;
+        ptrace::setoptions(self.initial_child, ptrace_opts)
+            .with_context(|| format!("Failed to set ptrace options for process {}", self.initial_child))?;
+        ptrace::syscall(self.initial_child, None)
+            .with_context(|| format!("Failed to resume process {} to syscall boundary", self.initial_child))?;
 
         info!("Active.");
 
@@ -186,7 +189,8 @@ impl Mirage {
             WaitStatus::PtraceSyscall(_) => {
                 let span = tracing::debug_span!("handle_syscall", pid = %ctx.pid);
                 let _enter = span.enter();
-                let regs = ctx.tracee.load_regs()?;
+                let regs = ctx.tracee.load_regs()
+                    .with_context(|| format!("Failed to load registers for pid {}", ctx.pid))?;
 
                 let sysno = regs
                     .syscall
@@ -216,7 +220,8 @@ impl Mirage {
                 };
 
                 trace!("Triggering next syscall");
-                ptrace::syscall(ctx.pid, None)?;
+                ptrace::syscall(ctx.pid, None)
+                    .with_context(|| format!("Failed to resume pid {} to next syscall", ctx.pid))?;
 
                 Ok(true)
             }
@@ -230,12 +235,14 @@ impl Mirage {
 
                     self.handle_syscall_exit(ctx, execve)?;
 
-                    ptrace::syscall(pid, None)?;
+                    ptrace::syscall(pid, None)
+                        .with_context(|| format!("Failed to resume pid {} after execve", pid))?;
                 } else if event == ptrace::Event::PTRACE_EVENT_EXIT as i32 {
                     debug!("👋 Process exiting");
 
                     // Use this to clean up readdir sessions, etc.
-                    ptrace::syscall(pid, None)?;
+                    ptrace::syscall(pid, None)
+                        .with_context(|| format!("Failed to resume pid {} after exit event", pid))?;
                 } else {
                     trace!(
                         event = ?event,
@@ -244,24 +251,28 @@ impl Mirage {
                     );
 
                     // For other events (fork/clone), just resume for now
-                    ptrace::syscall(pid, None)?;
+                    ptrace::syscall(pid, None)
+                        .with_context(|| format!("Failed to resume pid {} after ptrace event {}", pid, event))?;
                 }
 
                 Ok(true)
             }
 
             WaitStatus::Stopped(_, Signal::SIGSYS) => {
-                let _ = ptrace::syscall(ctx.pid, None);
+                let _ = ptrace::syscall(ctx.pid, None)
+                    .with_context(|| format!("Failed to deliver SIGSYS to pid {}", ctx.pid));
                 Ok(true)
             }
 
             WaitStatus::Stopped(_, Signal::SIGTRAP) => {
-                let _ = ptrace::syscall(ctx.pid, None);
+                let _ = ptrace::syscall(ctx.pid, None)
+                    .with_context(|| format!("Failed to deliver SIGTRAP to pid {}", ctx.pid));
                 Ok(true)
             }
 
             WaitStatus::Stopped(_, sig) => {
-                let _ = ptrace::syscall(ctx.pid, Some(sig));
+                let _ = ptrace::syscall(ctx.pid, Some(sig))
+                    .with_context(|| format!("Failed to deliver signal {:?} to pid {}", sig, ctx.pid));
                 Ok(true)
             }
 
@@ -280,7 +291,8 @@ impl Mirage {
             _ => {
                 warn!(status = ?status, "💥 UNEXPECTED STATUS");
 
-                let _ = ptrace::syscall(ctx.pid, None);
+                let _ = ptrace::syscall(ctx.pid, None)
+                    .with_context(|| format!("Failed to resume pid {} after unexpected status", ctx.pid));
                 Ok(true)
             }
         }
@@ -750,7 +762,8 @@ impl Mirage {
         ctx.tracee.save_regs(mmap_regs)?;
 
         debug!(mmap_regs = ?mmap_regs, "Running mmap injection");
-        ptrace::syscall(ctx.pid, None)?;
+        ptrace::syscall(ctx.pid, None)
+            .with_context(|| format!("Failed to resume pid {} to execute mmap injection", ctx.pid))?;
 
         let mmap_addr = match waitpid(ctx.pid, None)? {
             WaitStatus::PtraceSyscall(_) => {
