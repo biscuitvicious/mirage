@@ -1,4 +1,3 @@
-use log::{debug, info};
 use nix::sys::ptrace;
 use nix::unistd::{ForkResult, execvp, fork};
 use serial_test::serial;
@@ -8,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
 use tempfile::TempDir;
+use tracing::{debug, info};
 
 use mirage::tracer::runner::Mirage;
 use mirage::tracer::vfs::{MountMode, VFS};
@@ -123,7 +123,10 @@ impl Gauntlet {
 
         match unsafe { fork() }.expect("Fork failed") {
             ForkResult::Child => {
-                let _ = env_logger::builder().is_test(true).try_init();
+                let _ = tracing_subscriber::fmt()
+                    .without_time()
+                    .with_test_writer()
+                    .try_init();
                 debug!("[Gauntlet] Child: Executing script: {}", script);
                 // Initialize ptrace attachment
                 ptrace::traceme().expect("Traceme failed");
@@ -163,7 +166,10 @@ impl Gauntlet {
 #[test]
 #[serial]
 fn test_gauntlet_cow_workflow() {
-    let _ = env_logger::builder().is_test(true).try_init();
+    let _ = tracing_subscriber::fmt()
+        .without_time()
+        .with_test_writer()
+        .try_init();
     let gauntlet = Gauntlet::new();
 
     // 1. Create a new file in the virtual guest root
@@ -192,7 +198,10 @@ fn test_gauntlet_cow_workflow() {
 #[test]
 #[serial]
 fn test_gauntlet_whiteout_semantics() {
-    let _ = env_logger::builder().is_test(true).try_init();
+    let _ = tracing_subscriber::fmt()
+        .without_time()
+        .with_test_writer()
+        .try_init();
     let gauntlet = Gauntlet::new();
 
     // Delete a file that exists only in the lower layer
@@ -212,7 +221,10 @@ fn test_gauntlet_whiteout_semantics() {
 #[test]
 #[serial]
 fn test_gauntlet_directory_ops() {
-    let _ = env_logger::builder().is_test(true).try_init();
+    let _ = tracing_subscriber::fmt()
+        .without_time()
+        .with_test_writer()
+        .try_init();
     let gauntlet = Gauntlet::new();
 
     // 1. Create deeply nested directories
@@ -234,7 +246,10 @@ fn test_gauntlet_directory_ops() {
 #[test]
 #[serial]
 fn test_gauntlet_complex_shell_piping() {
-    let _ = env_logger::builder().is_test(true).try_init();
+    let _ = tracing_subscriber::fmt()
+        .without_time()
+        .with_test_writer()
+        .try_init();
     let gauntlet = Gauntlet::new();
 
     // Test complex redirection and piping that uses multiple FDs and syscalls
@@ -251,7 +266,10 @@ fn test_gauntlet_complex_shell_piping() {
 #[test]
 #[serial]
 fn test_gauntlet_symlink_traversal() {
-    let _ = env_logger::builder().is_test(true).try_init();
+    let _ = tracing_subscriber::fmt()
+        .without_time()
+        .with_test_writer()
+        .try_init();
     let gauntlet = Gauntlet::new();
 
     // Create a relative symlink in the guest pointing to another guest path
@@ -267,7 +285,10 @@ fn test_gauntlet_symlink_traversal() {
 #[test]
 #[serial]
 fn test_gauntlet_alpine_readonly_integrity() {
-    let _ = env_logger::builder().is_test(true).try_init();
+    let _ = tracing_subscriber::fmt()
+        .without_time()
+        .with_test_writer()
+        .try_init();
     let gauntlet = Gauntlet::new();
 
     // Extract Alpine to lower layer
@@ -285,7 +306,10 @@ fn test_gauntlet_alpine_readonly_integrity() {
 #[test]
 #[serial]
 fn test_gauntlet_alpine_overlay_nesting() {
-    let _ = env_logger::builder().is_test(true).try_init();
+    let _ = tracing_subscriber::fmt()
+        .without_time()
+        .with_test_writer()
+        .try_init();
     let gauntlet = Gauntlet::new();
 
     gauntlet.extract_alpine(&gauntlet.lower);
@@ -304,7 +328,10 @@ fn test_gauntlet_alpine_overlay_nesting() {
 #[test]
 #[serial]
 fn test_gauntlet_alpine_complex_symlink_chain() {
-    let _ = env_logger::builder().is_test(true).try_init();
+    let _ = tracing_subscriber::fmt()
+        .without_time()
+        .with_test_writer()
+        .try_init();
     let gauntlet = Gauntlet::new();
 
     gauntlet.extract_alpine(&gauntlet.lower);
@@ -321,13 +348,11 @@ fn test_gauntlet_alpine_complex_symlink_chain() {
 #[test]
 #[serial]
 fn test_gauntlet_alpine_native_execution() {
-    env_logger::builder()
-        .is_test(true)
-        .format_timestamp(None)
-        .format_source_path(true)
-        .format_module_path(false)
-        .try_init()
-        .unwrap();
+    let _ = tracing_subscriber::fmt()
+        .without_time()
+        .with_test_writer()
+        .with_target(false)
+        .try_init();
     let gauntlet = Gauntlet::new();
 
     // Extract Alpine to lower layer
@@ -358,11 +383,11 @@ fn test_gauntlet_alpine_native_execution() {
         "-al".to_string(),
     ];
 
-    info!(args:? = args; "Running Mirage");
+    info!(?args, "Running Mirage");
 
     let result = mirage::app::run_iter(args.into_iter());
 
-    info!("Mirage app execution result: {:?}", result);
+    info!(?result, "Mirage app execution result");
 
     assert!(result.is_ok());
 

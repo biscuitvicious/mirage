@@ -1,11 +1,11 @@
 use anyhow::format_err;
-use log::error;
 use nix::errno::Errno;
 use nix::unistd::Pid;
 use std::fmt;
 use std::fmt::Debug;
 use std::fmt::Formatter;
 use std::mem::MaybeUninit;
+use tracing::error;
 
 use crate::types::Hex;
 

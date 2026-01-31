@@ -1,10 +1,10 @@
-use log::{debug, info, trace};
 use nix::unistd::Pid;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::{fs, io};
+use tracing::{debug, info, trace};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum FsOp {
@@ -215,8 +215,11 @@ impl VFS {
         let mut loop_count = 0;
 
         debug!(
-            path:% = guest_path.display(), normalized_path:% = current_guest.display();
-            "Resolving path: {:?} (normalized to {:?})", guest_path, current_guest
+            path = %guest_path.display(),
+            normalized_path = %current_guest.display(),
+            "Resolving path: {:?} (normalized to {:?})",
+            guest_path,
+            current_guest
         );
 
         loop {

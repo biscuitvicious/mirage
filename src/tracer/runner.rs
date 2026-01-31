@@ -1,6 +1,5 @@
 use anyhow::{Context, bail};
 use libc;
-use log::{debug, error, info, trace, warn};
 use nix::sys::ptrace;
 use nix::sys::signal::Signal;
 use nix::sys::wait::{WaitStatus, waitpid};
@@ -11,6 +10,7 @@ use std::fmt::Display;
 use std::path::{Path, PathBuf};
 use syscalls::Sysno::*;
 use syscalls::{Errno, Sysno};
+use tracing::{debug, error, info, trace, warn};
 
 use crate::tracee::process::Registers;
 use crate::{
@@ -135,11 +135,11 @@ impl Mirage {
                 Err(e) => bail!("failure occurred during process tracing: {}", e),
             };
 
-            trace!(status:?; "Woken up from waitpid");
+            trace!(?status, "Woken up from waitpid");
 
             if let Some(pid) = status.pid() {
                 if let Err(e) = self.dispatch_wait_status(pid, status) {
-                    warn!(pid:?; "error handling wait status: {:?}", e);
+                    warn!(?pid, error = ?e, "error handling wait status");
                 }
             }
         }
@@ -470,7 +470,7 @@ impl Mirage {
         let path_str = ctx.tracee.peek_string(path_ptr)?;
         if path_str == "" {
             debug!(
-                pid:% = ctx.pid, sys_nr:%;
+                pid = %ctx.pid, %sys_nr,
                 "EMPTY path ptr for auto-resolving path of arg[{}] for {}: skipping injection",
                 rule.arg_idx, sys_nr
             );
@@ -478,7 +478,7 @@ impl Mirage {
         }
 
         info!(
-            pid:% = ctx.pid, sys_nr:%;
+            pid = %ctx.pid, %sys_nr,
             "{} Rewriting path of arg[{}] (currently {:?})",
             sys_nr, rule.arg_idx, path_str
         );
@@ -541,10 +541,10 @@ impl Mirage {
         let filename_ptr = registers.syscall.args[0];
         let argv_ptr = registers.syscall.args[1];
 
-        info!(pid:% = ctx.pid; "EXECVE ENTRY");
+        info!(pid = %ctx.pid, "EXECVE ENTRY");
 
         let command_path = ctx.tracee.peek_string(filename_ptr)?;
-        info!(original_command_path:% = command_path; "Original execve command path: {:?}", command_path);
+        info!(original_command_path = %command_path, "Original execve command path: {:?}", command_path);
 
         let resolved_command_path = self.vfs.resolve(
             Path::new(&command_path),
@@ -580,10 +580,16 @@ impl Mirage {
         );
 
         let scratch_area = Self::ensure_scratch_memory(ctx, packer.required_size())?;
-        info!(scratch_area:?; "execve Scratch allocated: {:?}", scratch_area);
+        info!(
+            ?scratch_area,
+            "execve Scratch allocated: {:?}", scratch_area
+        );
 
         let packed_parameters = packer.pack_into(scratch_area.address, ctx.tracee)?;
-        info!(packed_parameters:?; "execve Packed command parameters: {:?}", packed_parameters);
+        info!(
+            ?packed_parameters,
+            "execve Packed command parameters: {:?}", packed_parameters
+        );
 
         ctx.tracee.with_regs(&mut |r| {
             r.syscall.args[0] = packed_parameters.cmd_addr;
@@ -802,7 +808,10 @@ mod tests {
 
     #[test]
     fn test_mmap_injection_native() -> Result<(), Box<dyn std::error::Error>> {
-        let _ = env_logger::builder().is_test(true).try_init();
+        let _ = tracing_subscriber::fmt()
+            .without_time()
+            .with_test_writer()
+            .try_init();
         use nix::sys::wait::waitpid;
         use nix::unistd::{ForkResult, fork};
 
