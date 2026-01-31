@@ -6,7 +6,7 @@ use crate::Data;
 macro_rules! verbose {
     ($($arg:tt)*) => {
         if $crate::app::global_config().verbose.is_on() {
-            println!($($arg)*);
+            tracing::info!($($arg)*);
         }
     };
 }
@@ -49,8 +49,9 @@ impl Display for Verbose {
     }
 }
 
+#[cfg(test)]
 mod tests {
-    use crate::config::Verbose;
+    use super::Verbose;
 
     #[test]
     fn test_verbosity() {

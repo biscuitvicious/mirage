@@ -101,6 +101,9 @@ impl Mirage {
     }
 
     pub fn run(&mut self) -> anyhow::Result<()> {
+        let span = tracing::info_span!("mirage_run", initial_child = %self.initial_child);
+        let _enter = span.enter();
+
         info!("Bootstrapping...");
 
         waitpid(self.initial_child, None)?;
@@ -148,6 +151,9 @@ impl Mirage {
     }
 
     fn dispatch_wait_status(&mut self, pid: Pid, status: WaitStatus) -> Result<(), Box<dyn Error>> {
+        let span = tracing::debug_span!("dispatch_wait_status", pid = %pid, status = ?status);
+        let _enter = span.enter();
+
         let mut ctx = self
             .processes
             .remove(&pid)
@@ -162,10 +168,7 @@ impl Mirage {
                 }
             }
             Err(e) => {
-                debug!(
-                    "Error handling PID {}: {}. Attempting emergency resume.",
-                    pid, e
-                );
+                debug!(error = ?e, "Error handling pid. Attempting emergency resume.");
                 // Emergency resume to prevent hanging the child
                 let _ = ptrace::syscall(pid, None);
             }
@@ -180,6 +183,8 @@ impl Mirage {
     ) -> Result<bool, Box<dyn Error>> {
         match status {
             WaitStatus::PtraceSyscall(_) => {
+                let span = tracing::debug_span!("handle_syscall", pid = %ctx.pid);
+                let _enter = span.enter();
                 let regs = ctx.tracee.load_regs()?;
 
                 let sysno = regs
@@ -191,22 +196,25 @@ impl Mirage {
                 let syscall_state = SyscallState::load(ctx.pid)?;
 
                 debug!(
-                    "{:?} syscall: {:?} state: {:?} regs: {:?}",
-                    ctx.pid, sysno, syscall_state, regs
+                    syscall = %sysno,
+                    state = ?syscall_state,
+                    regs = ?regs,
+                    "Syscall detected"
                 );
 
                 match syscall_state {
                     Entry { .. } => self.handle_syscall_entry(ctx, sysno)?,
                     Exit { .. } => self.handle_syscall_exit(ctx, sysno)?,
                     _ => {
-                        debug!(
-                            "Unexpected syscall info for PID {} in syscall {}: {:?}",
-                            ctx.pid, sysno, syscall_state
-                        );
+                    debug!(
+                        syscall = %sysno,
+                        state = ?syscall_state,
+                        "Unexpected syscall info"
+                    );
                     }
                 };
 
-                trace!("Triggering next syscall for {:?}", ctx.pid);
+                trace!("Triggering next syscall");
                 ptrace::syscall(ctx.pid, None)?;
 
                 Ok(true)
@@ -214,7 +222,7 @@ impl Mirage {
 
             WaitStatus::PtraceEvent(pid, _sig, event) => {
                 if event == ptrace::Event::PTRACE_EVENT_EXEC as i32 {
-                    debug!("🚀 EXEC SUCCESSFUL for {:?}; {:?}", pid, _sig);
+                    debug!("🚀 EXEC SUCCESSFUL");
 
                     // This is your 'Virtual Exit' for execve
                     assert_eq!(pid, ctx.pid);
@@ -223,14 +231,15 @@ impl Mirage {
 
                     ptrace::syscall(pid, None)?;
                 } else if event == ptrace::Event::PTRACE_EVENT_EXIT as i32 {
-                    debug!("👋 Process {:?} is exiting: {:?}", pid, _sig);
+                    debug!("👋 Process exiting");
 
                     // Use this to clean up readdir sessions, etc.
                     ptrace::syscall(pid, None)?;
                 } else {
                     trace!(
-                        "💥 UNHANDLED PTRACE EVENT: {:?} {:?} {:?}",
-                        ctx.pid, event, _sig
+                        event = ?event,
+                        signal = ?_sig,
+                        "Unhandled ptrace event"
                     );
 
                     // For other events (fork/clone), just resume for now
@@ -256,17 +265,19 @@ impl Mirage {
             }
 
             WaitStatus::Exited(_, code) => {
-                info!("🏁 PROCESS EXITED: PID {} with code {}", ctx.pid, code);
+                let span = tracing::info_span!("process_exited", pid = %ctx.pid, code = code);
+                let _enter = span.enter();
+                info!("🏁 PROCESS EXITED");
                 Ok(false)
             }
 
             WaitStatus::Signaled(_, signal, _) => {
-                warn!("💥 PROCESS KILLED: PID {} by signal {}", ctx.pid, signal);
+                warn!(signal = %signal, "💥 PROCESS KILLED");
                 Ok(false)
             }
 
             _ => {
-                warn!("💥 UNEXPECTED STATUS: {:?} {:?}", ctx.pid, status);
+                warn!(status = ?status, "💥 UNEXPECTED STATUS");
 
                 let _ = ptrace::syscall(ctx.pid, None);
                 Ok(true)
@@ -279,6 +290,9 @@ impl Mirage {
         ctx: &mut ProcessContext,
         sys_nr: Sysno,
     ) -> Result<(), Box<dyn Error>> {
+        let span = tracing::trace_span!("syscall_entry", pid = %ctx.pid, syscall = %sys_nr);
+        let _enter = span.enter();
+
         // --- 1. MOCKING (Security Bypass) ---
         if sys_nr == setgid || sys_nr == setuid {
             ctx.tracee.with_regs(&mut |r| r.syscall.set_sysno(getpid))?;
@@ -338,6 +352,8 @@ impl Mirage {
         ctx: &mut ProcessContext,
         sys_nr: Sysno,
     ) -> Result<(), Box<dyn Error>> {
+        let span = tracing::trace_span!("syscall_exit", pid = %ctx.pid, syscall = %sys_nr);
+        let _enter = span.enter();
         let pid = ctx.pid;
 
         // MOCK Return Success
@@ -354,26 +370,24 @@ impl Mirage {
 
         // EXECVE CACHE CLEARING
         if sys_nr == execve {
-            info!("EXECVE EXIT: {:?} -- checking return value", pid,);
+            info!("EXECVE EXIT -- checking return value");
 
             let ret = ctx.tracee.load_regs()?.return_value;
             info!(
-                "EXECVE EXIT: PID {} returned {} ({})",
-                pid,
+                return_value = ret,
+                status = if (ret as i64) == 0 { "SUCCESS" } else { "FAILED" },
+                "EXECVE EXIT: PID returned {} ({})",
                 ret,
-                if (ret as i64) == 0 {
-                    "SUCCESS"
-                } else {
-                    "FAILED"
-                }
+                if (ret as i64) == 0 { "SUCCESS" } else { "FAILED" }
             );
             if (ret as i64) == 0 {
                 ctx.scratch_area = None;
-                info!("✅ EXECVE SUCCESS: Process {} successfully started", pid);
+                info!("✅ EXECVE SUCCESS: Process successfully started");
             } else {
                 error!(
-                    "❌ EXECVE FAILED: PID {} failed with error code {}",
-                    pid, ret
+                    error_code = ret,
+                    "❌ EXECVE FAILED: Process failed with error code {}",
+                    ret
                 );
             }
         }
@@ -390,17 +404,15 @@ impl Mirage {
                 let fd = ctx.tracee.load_regs()?.return_value;
                 if (fd as i64) >= 0 {
                     info!(
-                        "OPEN SUCCESS: fd={} for path='{}' (PID {})",
-                        fd,
-                        path.to_string_lossy(),
-                        pid
+                        fd = fd,
+                        path = %path.to_string_lossy(),
+                        "OPEN SUCCESS"
                     );
                 } else if (fd as i64) < 0 {
                     error!(
-                        "OPEN FAILED: error={} for path='{}' (PID {})",
-                        fd,
-                        path.to_string_lossy(),
-                        pid
+                        error_code = fd,
+                        path = %path.to_string_lossy(),
+                        "OPEN FAILED"
                     );
                 }
             }
@@ -461,8 +473,9 @@ impl Mirage {
         let path_ptr = ctx.tracee.load_regs()?.syscall.args[rule.arg_idx];
         if path_ptr == 0 {
             debug!(
-                "{:?} NULL path ptr for auto-resolving path at idx {} for {}: ignoring",
-                ctx.pid, rule.arg_idx, sys_nr
+                arg_idx = rule.arg_idx,
+                syscall = %sys_nr,
+                "NULL path ptr for auto-resolving. Ignoring"
             );
             return Ok(());
         }
@@ -470,17 +483,19 @@ impl Mirage {
         let path_str = ctx.tracee.peek_string(path_ptr)?;
         if path_str == "" {
             debug!(
-                pid = %ctx.pid, %sys_nr,
-                "EMPTY path ptr for auto-resolving path of arg[{}] for {}: skipping injection",
-                rule.arg_idx, sys_nr
+                arg_idx = rule.arg_idx,
+                syscall = %sys_nr,
+                "EMPTY path ptr for auto-resolving. Skipping injection"
             );
             return Ok(());
         }
 
         info!(
-            pid = %ctx.pid, %sys_nr,
-            "{} Rewriting path of arg[{}] (currently {:?})",
-            sys_nr, rule.arg_idx, path_str
+            arg_idx = rule.arg_idx,
+            syscall = %sys_nr,
+            original_path = ?path_str,
+            "Rewriting path of arg[{}]",
+            rule.arg_idx
         );
 
         let resolved_path = self.vfs.resolve(
@@ -490,12 +505,13 @@ impl Mirage {
             Some(ctx.pid),
         )?;
 
-        info!("{}, PATH RESOLVED: {:?}", sys_nr, resolved_path);
+        info!(resolved_path = ?resolved_path, "PATH RESOLVED");
 
         if resolved_path.suppress_syscall {
             info!(
-                "PATH SUPPRESSES SYSCALL: {:?} -> suppressing {:?}",
-                path_str, sys_nr
+                original_path = ?path_str,
+                syscall = %sys_nr,
+                "PATH SUPPRESSES SYSCALL"
             );
 
             ctx.tracee.with_regs(&mut |r| r.syscall.set_sysno(getpid))?;
@@ -515,8 +531,11 @@ impl Mirage {
                 .with_regs(&mut |r| r.syscall.args[rule.arg_idx] = scratch_area.address)?;
 
             info!(
-                "{} PATH REWRITTEN: {:?} -> {:?} (@{:#x})",
-                sys_nr, path_str, resolved_path, scratch_area.address
+                syscall = %sys_nr,
+                original_path = ?path_str,
+                resolved_path = ?resolved_path,
+                address = ?scratch_area.address,
+                "PATH REWRITTEN"
             );
 
             #[cfg(target_arch = "aarch64")]
@@ -528,8 +547,10 @@ impl Mirage {
             if relevant {
                 ctx.pending_open_path = Some(PathBuf::from(path_str.clone()));
                 info!(
-                    "{} TRACKING OPEN: ({:?} -> {:?}) for fd tracking",
-                    sys_nr, path_str, resolved_path.host_path
+                    syscall = %sys_nr,
+                    original_path = ?path_str,
+                    host_path = ?resolved_path.host_path,
+                    "TRACKING OPEN for fd tracking"
                 );
             }
         }
@@ -537,14 +558,21 @@ impl Mirage {
     }
 
     fn handle_execve(&mut self, ctx: &mut ProcessContext) -> Result<(), Box<dyn Error>> {
+        let span = tracing::info_span!("handle_execve", pid = %ctx.pid);
+        let _enter = span.enter();
+
         let registers = ctx.tracee.load_regs()?;
         let filename_ptr = registers.syscall.args[0];
         let argv_ptr = registers.syscall.args[1];
 
-        info!(pid = %ctx.pid, "EXECVE ENTRY");
+        info!("EXECVE ENTRY");
 
         let command_path = ctx.tracee.peek_string(filename_ptr)?;
-        info!(original_command_path = %command_path, "Original execve command path: {:?}", command_path);
+        info!(
+            original_command_path = %command_path,
+            "Original execve command path: {:?}",
+            command_path
+        );
 
         let resolved_command_path = self.vfs.resolve(
             Path::new(&command_path),
@@ -552,13 +580,19 @@ impl Mirage {
             Symlinks::Leave, // Don't follow symlinks for main binary
             Some(ctx.pid),
         )?;
-        info!("execve command path resolved: {:?}", resolved_command_path);
+        info!(
+            resolved_path = ?resolved_command_path,
+            "execve command path resolved"
+        );
 
         if resolved_command_path.suppress_syscall {
             warn!("⚠️  execve path suppressed by VFS!");
         }
         let original_args = self.read_remote_str_array(ctx, argv_ptr)?;
-        info!("execve Original argv: {:?}", original_args);
+        info!(
+            argv = ?original_args,
+            "execve Original argv"
+        );
 
         let new_argv = original_args; // args can pass through unchanged
 
@@ -571,12 +605,24 @@ impl Mirage {
 
         let packer = ProcessInitPacker::new(new_cmd, new_argv, new_env)?;
 
-        info!("execve Injecting command: {:?}", packer);
+        info!(packer = ?packer, "execve Injecting command");
 
         info!(
-            "execve Allocating scratch area: {} bytes for {}",
-            packer.required_size(),
-            execve,
+            required_size = packer.required_size(),
+            syscall = %execve,
+            "execve Allocating scratch area"
+        );
+
+        let scratch_area = Self::ensure_scratch_memory(ctx, packer.required_size())?;
+        info!(
+            scratch_area = ?scratch_area,
+            "execve Scratch allocated"
+        );
+
+        let packed_parameters = packer.pack_into(scratch_area.address, ctx.tracee)?;
+        info!(
+            packed_parameters = ?packed_parameters,
+            "execve Packed command parameters"
         );
 
         let scratch_area = Self::ensure_scratch_memory(ctx, packer.required_size())?;
@@ -673,12 +719,13 @@ impl Mirage {
         ctx: &mut ProcessContext,
         size: usize,
     ) -> Result<TraceeMemoryArea, Box<dyn std::error::Error>> {
+        let span = tracing::debug_span!("inject_mmap", pid = %ctx.pid, size = size);
+        let _enter = span.enter();
+
         let mut original_regs = ctx.tracee.load_regs()?;
         debug!(
-            "Injection Start (PID {}): PC={:x}, Syscall={}",
-            ctx.pid,
-            original_regs.pointers.cpu,
-            original_regs
+            pc = ?original_regs.pointers.cpu,
+            syscall = %original_regs
                 .syscall
                 .try_sysno()
                 .ok_or(Errno::EINVAL)
@@ -686,6 +733,7 @@ impl Mirage {
                     "Unrecognized syscall number: {}",
                     original_regs.syscall.nr
                 ))?,
+            "Injection Start"
         );
 
         let mut mmap_regs = original_regs.clone();
@@ -700,12 +748,15 @@ impl Mirage {
         ];
         ctx.tracee.save_regs(mmap_regs)?;
 
-        debug!("Running mmap injection: {:?}", mmap_regs);
+        debug!(mmap_regs = ?mmap_regs, "Running mmap injection");
         ptrace::syscall(ctx.pid, None)?;
 
         let mmap_addr = match waitpid(ctx.pid, None)? {
             WaitStatus::PtraceSyscall(_) => {
-                debug!("Injection complete: {:?}", ctx.tracee.load_regs()?);
+                debug!(
+                    regs = ?ctx.tracee.load_regs()?,
+                    "Injection complete"
+                );
                 let syscall_state = SyscallState::load(ctx.pid)?;
 
                 match syscall_state {
@@ -714,32 +765,33 @@ impl Mirage {
                         ..
                     } => {
                         debug!(
-                            "Injection success, state: {:?}; returning mmap address: {:x}",
-                            syscall_state, mmap_addr
+                            state = ?syscall_state,
+                            address = ?mmap_addr,
+                            "Injection success, returning mmap address"
                         );
                         mmap_addr
                     }
                     _ => {
-                        debug!("Bad injection state, aborting: {:?}", syscall_state);
+                        debug!(state = ?syscall_state, "Bad injection state, aborting");
                         ctx.tracee.save_regs(original_regs)?;
                         return Err(Box::new(InjectionError::SingleStepFailed));
                     }
                 }
             }
             other => {
-                debug!("Injection failed: Unexpected wait status: {:?}", other);
+                debug!(wait_status = ?other, "Injection failed: Unexpected wait status");
                 ctx.tracee.save_regs(original_regs)?;
                 return Err(Box::new(InjectionError::SingleStepFailed));
             }
         };
 
         if (mmap_addr as i64) < 0 && (mmap_addr as i64) > -4096 {
-            debug!("mmap failed with error code {}", mmap_addr as i64);
+            debug!(error_code = mmap_addr as i64, "mmap failed with error code");
             ctx.tracee.save_regs(original_regs)?;
             return Err(Box::new(InjectionError::MmapFailed(mmap_addr as i64)));
         }
 
-        debug!("Injection MMAP Addr: {:x}", mmap_addr);
+        debug!(address = ?mmap_addr, "Injection MMAP Addr");
 
         Self::rewind_to_original_syscall(ctx, &mut original_regs)?;
 

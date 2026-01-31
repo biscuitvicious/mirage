@@ -1,9 +1,9 @@
 use crate::verbose;
-use anyhow::{Context, bail, format_err};
+use anyhow::{bail, format_err, Context};
 use clap::Parser;
 use nix::sys::ptrace;
 use nix::sys::signal::Signal;
-use nix::unistd::{ForkResult, execve, fork};
+use nix::unistd::{execve, fork, ForkResult};
 use std::ffi::CString;
 use std::fs::File;
 use std::iter;
@@ -11,8 +11,8 @@ use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 use tracing::info;
 
-use crate::config::Config;
 use crate::config::verbose::Verbose;
+use crate::config::Config;
 use crate::tracer::runner::Mirage;
 use crate::tracer::vfs::{self, MountMode, VFS};
 
@@ -67,17 +67,17 @@ pub fn run_iter(args_itr: impl Iterator<Item = String>) -> anyhow::Result<()> {
 
 pub fn run_vec(args_vec: Vec<String>) -> anyhow::Result<()> {
     let args = Args::parse_from(args_vec.iter());
-    info!(?args, "Parsed args");
+    info!(args = ?args, "Parsed args");
 
     let config = init_config(|c| {
         if args.verbose {
             c.verbose = Verbose::On;
         }
     });
-    info!(?config, "Initialized config");
+    info!(config = ?config, "Initialized config");
 
     let mount_specs = parse_mounts(args_vec.clone())?;
-    info!(?mount_specs, "Parsed mounts");
+    info!(mount_specs = ?mount_specs, "Parsed mounts");
 
     let vfs = build_vfs(mount_specs);
 
@@ -194,7 +194,12 @@ fn fork_and_execute(
                 .map(|arg| CString::new(arg.as_str()).expect("null bytes not allowed in arguments"))
                 .collect::<Vec<_>>();
 
-            info!(host_cmd = ?c_cmd_path, argv = ?c_argv, envp = ?envp, "Executing command");
+            info!(
+                host_cmd = ?c_cmd_path,
+                argv = ?c_argv,
+                envp = ?envp,
+                "Executing command"
+            );
 
             execve(&c_cmd_path, &c_argv, &envp)
                 .context("execve failed")
@@ -211,6 +216,12 @@ fn build_vfs(mount_specs: Vec<(PathBuf, PathBuf, MountMode, Arc<File>)>) -> VFS 
     let mut vfs = VFS::new();
 
     for (h, g, m, a) in mount_specs {
+        tracing::debug!(
+            host_path = ?h,
+            guest_path = ?g,
+            mode = ?m,
+            "Adding mount to VFS"
+        );
         vfs.add_mount(h, g, m, Some(a));
     }
     vfs

@@ -92,8 +92,11 @@ impl VFS {
     ) {
         let normalized_guest = normalize_path(&guest_path);
         debug!(
-            "[VFS] Adding mount: host={:?}, guest={:?} -> normalized={:?}, mode={:?}",
-            host_path, guest_path, normalized_guest, mode
+            host_path = ?host_path,
+            guest_path = ?guest_path,
+            normalized_guest = ?normalized_guest,
+            mode = ?mode,
+            "Adding mount"
         );
         self.mounts.push(MountEntry {
             host_path,
@@ -101,14 +104,14 @@ impl VFS {
             mode,
             anchor,
         });
-        debug!("[VFS] Total mounts after add: {}", self.mounts.len());
+        debug!(total_mounts = self.mounts.len(), "Total mounts after add");
     }
 
     fn find_mount_stack(&self, guest_path: &Path) -> Option<(PathBuf, Vec<&MountEntry>)> {
-        debug!("[VFS] find_mount_stack called with path: {:?}", guest_path);
-        trace!("[VFS] Available mounts: {}", self.mounts.len());
+        debug!(guest_path = ?guest_path, "find_mount_stack called");
+        trace!(available_mounts = self.mounts.len(), "Available mounts");
         for (i, m) in self.mounts.iter().enumerate() {
-            trace!("[VFS] Mount[{}]: guest_path={:?}", i, m.guest_path);
+            trace!(mount_index = i, guest_path = ?m.guest_path, "Mount info");
         }
 
         let mut best_prefix: Option<PathBuf> = None;
@@ -120,11 +123,11 @@ impl VFS {
             let m_guest_bytes = m_guest_str.as_bytes();
 
             let is_match = if guest_bytes == m_guest_bytes {
-                trace!("[VFS] Mount[{}]: Exact byte match", idx);
+                trace!(mount_index = idx, "Exact byte match");
                 true
             } else if guest_str.starts_with(m_guest_str.as_ref()) {
                 if m_guest_str == "/" {
-                    trace!("[VFS] Mount[{}]: Root mount match", idx);
+                    trace!(mount_index = idx, "Root mount match");
                     true
                 } else {
                     // Check if we're at a proper path boundary
@@ -132,17 +135,19 @@ impl VFS {
                     let boundary_ok = guest_bytes.len() > m_guest_bytes.len()
                         && guest_bytes.get(m_guest_bytes.len()) == Some(&b'/');
                     trace!(
-                        "[VFS] Mount[{}]: Prefix match, boundary_check={}, len_diff={}",
-                        idx,
-                        boundary_ok,
-                        guest_bytes.len() - m_guest_bytes.len()
+                        mount_index = idx,
+                        boundary_ok = boundary_ok,
+                        len_diff = guest_bytes.len() - m_guest_bytes.len(),
+                        "Prefix match"
                     );
                     boundary_ok
                 }
             } else {
                 trace!(
-                    "[VFS] Mount[{}]: No match - guest_str='{}' vs mount_str='{}'",
-                    idx, guest_str, m_guest_str
+                    mount_index = idx,
+                    guest_str = guest_str.as_ref(),
+                    mount_str = m_guest_str.as_ref(),
+                    "No match"
                 );
                 false
             };
@@ -166,13 +171,13 @@ impl VFS {
                 .filter(|m| m.guest_path == prefix)
                 .collect();
             debug!(
-                "[VFS] Mount stack found: prefix={:?}, stack_len={}",
-                prefix,
-                stack.len()
+                prefix = ?prefix,
+                stack_len = stack.len(),
+                "Mount stack found"
             );
             Some((prefix, stack))
         } else {
-            info!("[VFS] No mount stack found for path: {:?}", guest_path);
+            info!(guest_path = ?guest_path, "No mount stack found for path");
             None
         }
     }
@@ -202,6 +207,9 @@ impl VFS {
         symlinks: Symlinks,
         pid: Option<Pid>,
     ) -> io::Result<ResolutionResult> {
+        let span = tracing::debug_span!("vfs_resolve", path = %guest_path.display(), op = ?op, symlinks = ?symlinks);
+        let _enter = span.enter();
+
         let mut current_guest = if guest_path.is_absolute() {
             normalize_path(guest_path)
         } else {
@@ -215,10 +223,8 @@ impl VFS {
         let mut loop_count = 0;
 
         debug!(
-            path = %guest_path.display(),
             normalized_path = %current_guest.display(),
-            "Resolving path: {:?} (normalized to {:?})",
-            guest_path,
+            "Resolving path (normalized to {:?})",
             current_guest
         );
 
@@ -320,9 +326,10 @@ impl VFS {
     ) -> io::Result<ResolutionResult> {
         for layer in &stack {
             if !anchor_unchanged(layer) {
-                eprintln!(
-                    "WARNING: The mount {:?} (-> {:?}) has changed on the underlying filesystem",
-                    layer.guest_path, layer.host_path
+                tracing::warn!(
+                    guest_path = ?layer.guest_path,
+                    host_path = ?layer.host_path,
+                    "WARNING: Mount has changed on the underlying filesystem"
                 );
             }
         }
@@ -636,6 +643,9 @@ impl VFS {
     }
 
     pub fn readdir(&self, guest_path: &Path) -> io::Result<Vec<(String, u8)>> {
+        let span = tracing::debug_span!("vfs_readdir", path = %guest_path.display());
+        let _enter = span.enter();
+
         let guest_path = normalize_path(guest_path);
         let mut entries = HashMap::new();
         let mut whiteouts = std::collections::HashSet::new();
@@ -721,6 +731,9 @@ impl VFS {
     }
 
     pub fn rename(&self, old_guest: &Path, new_guest: &Path) -> io::Result<()> {
+        let span = tracing::debug_span!("vfs_rename", old_path = %old_guest.display(), new_path = %new_guest.display());
+        let _enter = span.enter();
+
         let old_guest = normalize_path(old_guest);
         let new_guest = normalize_path(new_guest);
 
@@ -1383,8 +1396,8 @@ mod tests {
             Symlinks::Leave,
             None,
         )?; // Contextless default is /
-        // Wait, if no pid, resolve uses / as base.
-        // Let's simulate pid context
+            // Wait, if no pid, resolve uses / as base.
+            // Let's simulate pid context
 
         // We'll mock mask_path/get_virtual_cwd behavior in a real run,
         // but here we just check if the absolute resolution works.
