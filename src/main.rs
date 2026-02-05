@@ -1,11 +1,22 @@
+use std::fs::File;
+
+use tracing_subscriber::{EnvFilter, filter::LevelFilter};
+
 fn main() -> anyhow::Result<()> {
-    let env_filter = tracing_subscriber::EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("mirage=info"));
+    let env_filter = EnvFilter::builder()
+        .with_default_directive(LevelFilter::INFO.into())
+        .from_env_lossy();
+
+    let file = File::options().append(true).open("mirage.log")?;
 
     tracing_subscriber::fmt()
-        .without_time()
         .with_env_filter(env_filter)
+        .with_writer(file)
+        .with_file(true)
+        .with_line_number(true)
         .with_target(false)
+        .with_ansi(true)
         .init();
+
     mirage::app::run_iter(std::env::args())
 }

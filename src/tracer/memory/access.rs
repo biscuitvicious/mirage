@@ -1,16 +1,10 @@
-use crate::types::Bounds;
-use crate::types::KB;
 use std::ffi::CStr;
 use std::ffi::CString;
 use std::io::Error;
 use std::io::Write;
 use std::iter;
 
-use crate::tracee::process::TraceeProcess;
-
-fn align_to_word(size: usize) -> usize {
-    (size + 7) & !7
-}
+use crate::{tracee::process::TraceeProcess, types::word_align};
 
 #[derive(Default, Debug, Clone, Copy, Eq, PartialEq, Hash)]
 pub struct PackedProcessInit {
@@ -20,14 +14,14 @@ pub struct PackedProcessInit {
 }
 
 pub struct RemoteMemoryWriter {
-    pub(crate) machine: TraceeProcess,
-    pub(crate) position: u64,
+    pub tracee: TraceeProcess,
+    pub position: u64,
 }
 
 impl Write for RemoteMemoryWriter {
     fn write(&mut self, buf: &[u8]) -> Result<usize, Error> {
-        let count_written = self.machine.poke_bytes(self.position, buf)?;
-        Ok(self.advance(align_to_word(count_written)))
+        let count_written = self.tracee.memory.poke_bytes(self.position, buf)?;
+        Ok(self.advance(word_align(count_written)))
     }
 
     fn flush(&mut self) -> std::io::Result<()> {
@@ -38,13 +32,13 @@ impl Write for RemoteMemoryWriter {
 impl RemoteMemoryWriter {
     pub fn new(address: u64, machine: TraceeProcess) -> Self {
         Self {
-            machine,
+            tracee: machine,
             position: address,
         }
     }
 
     pub fn write_word(&mut self, val: u64) -> Result<usize, Error> {
-        self.machine.poke_word(self.position, val)?;
+        self.tracee.memory.poke_word(self.position, val)?;
 
         Ok(self.advance(8))
     }
@@ -53,7 +47,7 @@ impl RemoteMemoryWriter {
         self.write(str.to_bytes_with_nul())
     }
 
-    pub(crate) fn pos_was(
+    pub fn pos_was(
         &mut self,
         mut write_op: impl FnMut(&mut Self) -> Result<usize, Error>,
     ) -> Result<u64, Error> {
@@ -67,7 +61,7 @@ impl RemoteMemoryWriter {
         Ok(previous_position)
     }
 
-    pub(crate) fn advance(&mut self, val: usize) -> usize {
+    pub fn advance(&mut self, val: usize) -> usize {
         self.position += val as u64;
         val
     }
@@ -80,7 +74,6 @@ pub struct ProcessInitPacker {
     pub env: Vec<CString>,
 }
 
-#[allow(dead_code)]
 impl ProcessInitPacker {
     pub fn new(cmd: String, args: Vec<String>, env: Vec<String>) -> Result<Self, Error> {
         Ok(Self {
@@ -100,15 +93,15 @@ impl ProcessInitPacker {
         self.index_table_size() + self.string_area_size()
     }
 
-    pub(crate) fn index_table_size(&self) -> usize {
+    pub fn index_table_size(&self) -> usize {
         (self.args.len() + 1 + self.env.len() + 1) * 8
     }
 
-    pub(crate) fn string_area_size(&self) -> usize {
+    pub fn string_area_size(&self) -> usize {
         iter::once(&self.cmd)
             .chain(&self.args)
             .chain(&self.env)
-            .map(|s| align_to_word(s.count_bytes() + 1))
+            .map(|s| word_align(s.count_bytes() + 1))
             .sum::<usize>()
     }
 
@@ -155,62 +148,5 @@ impl ProcessInitPacker {
             args_table_addr,
             env_table_addr,
         })
-    }
-}
-
-#[derive(Debug, Clone, Copy, Eq, PartialEq)]
-pub struct TraceeMemoryArea {
-    pub machine: TraceeProcess,
-    pub address: u64,
-    pub size: usize,
-}
-
-impl TraceeMemoryArea {
-    pub const SIZE_LIMIT: Bounds<usize> = Bounds {
-        min: 1 * KB,
-        max: 64 * KB,
-    };
-
-    pub fn new(machine: TraceeProcess, address: u64, size: usize) -> Self {
-        Self {
-            machine,
-            address,
-            size,
-        }
-    }
-
-    pub fn can_accommodate(&self, required_size: usize) -> bool {
-        self.size >= required_size
-    }
-
-    pub fn target_size_accommodating(required_size: usize) -> usize {
-        Self::SIZE_LIMIT
-            .clamp(required_size * 2)
-            .next_power_of_two()
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use nix::unistd::Pid;
-
-    use super::*;
-
-    #[test]
-    fn test_scratch_size_accommodating() {
-        assert_eq!(TraceeMemoryArea::target_size_accommodating(512), 1024);
-        assert_eq!(TraceeMemoryArea::target_size_accommodating(1024), 2048);
-        assert_eq!(TraceeMemoryArea::target_size_accommodating(2049), 8192);
-        assert_eq!(TraceeMemoryArea::target_size_accommodating(40000), 65536);
-    }
-
-    #[test]
-    fn test_scratch_area_can_accommodate() {
-        let scratch_area =
-            TraceeMemoryArea::new(TraceeProcess::new(Pid::from_raw(1234)), 0x1000, 4096);
-
-        assert!(scratch_area.can_accommodate(1024));
-        assert!(scratch_area.can_accommodate(4096));
-        assert!(!scratch_area.can_accommodate(4097));
     }
 }

@@ -1,3 +1,5 @@
+use tracing_subscriber::EnvFilter;
+
 pub mod app;
 pub mod config;
 pub mod tracee;
@@ -8,18 +10,31 @@ pub mod types;
 extern crate macro_rules_attribute;
 
 derive_alias! {
-    #[derive(_Basics!)] = #[derive(
-        Debug, Clone, PartialEq, Hash
+    #[derive(Service!)] = #[derive(
+        Clone,
     )];
 
     #[derive(Data!)] = #[derive(
-        Debug, Clone, Copy, PartialEq, Eq, Hash
+        Clone, Copy, PartialEq, Eq, Hash,
+    )];
+
+    #[derive(Order!)] = #[derive(
+        Ord, PartialOrd,
+    )];
+
+    #[derive(Serde!)] = #[derive(
+        ::serde::Serialize, ::serde::Deserialize,
     )];
 }
 
 pub fn init_test_logging() {
     let _ = tracing_subscriber::fmt()
-        .without_time()
+        .with_env_filter(EnvFilter::from_default_env())
         .with_test_writer()
+        .without_time()
+        .with_ansi(true)
+        .with_file(true)
+        .with_line_number(true)
+        .with_target(false)
         .try_init();
 }

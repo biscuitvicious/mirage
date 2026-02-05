@@ -1,16 +1,14 @@
-use nix::sys::ptrace;
-use nix::unistd::{execvp, fork, ForkResult};
+use anyhow::Result;
+use mirage::types::pretty_print_command_line;
 use serial_test::serial;
-use std::ffi::CString;
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
 use tempfile::TempDir;
-use tracing::{debug, info};
 
+use mirage::app;
 use mirage::init_test_logging;
-use mirage::tracer::runner::Mirage;
 use mirage::tracer::vfs::{MountMode, VFS};
 
 /// The Gauntlet provides a managed environment for E2E virtualization tests.
@@ -122,42 +120,20 @@ impl Gauntlet {
             None
         });
 
-        match unsafe { fork() }.expect("Fork failed") {
-            ForkResult::Child => {
-                init_test_logging();
-                debug!("[Gauntlet] Child: Executing script: {}", script);
-                // Initialize ptrace attachment
-                ptrace::traceme().expect("Traceme failed");
-                nix::sys::signal::raise(nix::sys::signal::Signal::SIGSTOP).unwrap();
+        let shell = "/bin/sh";
+        let args = ["-c", script];
 
-                // Find a shell binary available on the host (Android vs Standard Linux)
-                let shell = if Path::new("/system/bin/sh").exists() {
-                    CString::new("/system/bin/sh").unwrap()
-                } else if Path::new("/bin/sh").exists() {
-                    CString::new("/bin/sh").unwrap()
-                } else {
-                    CString::new("sh").unwrap()
-                };
-
-                let c_arg = CString::new("-c").unwrap();
-                let c_script = CString::new(script).unwrap();
-
-                // Execute shell. Mirage will intercept all subsequent syscalls.
-                debug!("[Gauntlet] Child: Calling execvp on {:?}", shell);
-                let _ = execvp(&shell, &[shell.clone(), c_arg, c_script]);
-                std::process::exit(1);
-            }
-            ForkResult::Parent { child } => {
-                debug!(
-                    "[Gauntlet] Parent: Starting Mirage orchestrator for PID {}",
-                    child
-                );
-                let mut mirage = Mirage::new(child, vfs);
-                // The orchestrator runs the process tree to completion.
-                // This implicitly tests our new mmap-based memory injection.
-                mirage.run().expect("Mirage orchestrator failed");
-            }
-        }
+        app::fork_and_exec_traced(
+            vfs,
+            shell.to_string(),
+            args.map(str::to_string).into(),
+            false,
+        )
+        .expect(&format!(
+            "Running command under tracing hypervisor failed: {} {}",
+            shell,
+            pretty_print_command_line(args),
+        ));
     }
 }
 
@@ -321,7 +297,7 @@ fn test_gauntlet_alpine_complex_symlink_chain() {
 
 #[test]
 #[serial]
-fn test_gauntlet_alpine_native_execution() {
+fn test_gauntlet_alpine_native_execution() -> Result<()> {
     init_test_logging();
     let gauntlet = Gauntlet::new();
 
@@ -334,32 +310,9 @@ fn test_gauntlet_alpine_native_execution() {
 
     // Test: Run /bin/sh from ALPINE rootfs (not host).
     // Mirage should resolve /bin/sh and its loader within the extracted rootfs.
-    let _script = "ls /data && cat /data/secret.txt && echo 'pwned' > /data/pwned.txt && mkdir -p /home/test && touch /home/test/done";
+    let script = "/bin/ls /data && /bin/cat /data/secret.txt && echo 'pwned' > /data/pwned.txt && /bin/mkdir -p /home/test && /bin/touch /home/test/done";
 
-    let args = [
-        "mirage".to_string(),
-        "-b".to_string(),
-        format!("{}:/:ro", gauntlet.lower.to_string_lossy()),
-        "-b".to_string(),
-        format!(
-            "{}:/:rw:{}",
-            gauntlet.upper.to_string_lossy(),
-            gauntlet.work.to_string_lossy(),
-        ),
-        "-s".to_string(),
-        "-b".to_string(),
-        format!("{}:/data", host_data.to_string_lossy()),
-        "/bin/ls".to_string(),
-        "-al".to_string(),
-    ];
-
-    info!(?args, "Running Mirage");
-
-    let result = mirage::app::run_iter(args.into_iter());
-
-    info!(?result, "Mirage app execution result");
-
-    assert!(result.is_ok());
+    gauntlet.run_command(script, true);
 
     // Verify side effects
     assert_eq!(
@@ -369,4 +322,6 @@ fn test_gauntlet_alpine_native_execution() {
         "pwned"
     );
     assert!(gauntlet.upper.join("home/test/done").exists());
+
+    Ok(())
 }

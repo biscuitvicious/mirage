@@ -7,3 +7,5 @@ pub use self::x86_64::*;
 mod aarch64;
 #[cfg(target_arch = "aarch64")]
 pub use self::aarch64::*;
+
+pub mod native;

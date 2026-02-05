@@ -1,8 +1,8 @@
-use crate::{Data, config::verbose::Verbose};
+use crate::{Data, Serde, config::verbose::Verbose};
 
 pub mod verbose;
 
-#[derive(Data!, Default)]
+#[derive(Data!, Serde!, Debug, Default)]
 pub struct Config {
     pub verbose: Verbose,
 }

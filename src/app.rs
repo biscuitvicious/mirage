@@ -1,20 +1,35 @@
-use crate::verbose;
-use anyhow::{bail, format_err, Context};
+use anyhow::Result;
+use anyhow::{Context, bail};
 use clap::Parser;
-use nix::sys::ptrace;
+use libc::{O_CLOEXEC, O_NONBLOCK, pipe2};
+use nix::errno::Errno;
 use nix::sys::signal::Signal;
-use nix::unistd::{execve, fork, ForkResult};
+use nix::sys::wait::{WaitPidFlag, WaitStatus, waitpid};
+use nix::sys::{ptrace, signal, wait};
+use nix::unistd::{ForkResult, Pid, chdir, execve, fork};
+use std::collections::HashMap;
 use std::ffi::CString;
+use std::fmt::Display;
 use std::fs::File;
-use std::iter;
-use std::path::PathBuf;
+use std::iter::once;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
-use tracing::info;
+use std::thread;
+use std::time::Duration;
+use tracing::{debug, info};
 
-use crate::config::verbose::Verbose;
-use crate::config::Config;
-use crate::tracer::runner::Mirage;
-use crate::tracer::vfs::{self, MountMode, VFS};
+use crate::tracee::process::TraceeProcess;
+use crate::tracer::vfs::{FsOp, Symlinks};
+use crate::{Data, Order, Serde};
+use crate::{
+    config::{Config, verbose::Verbose},
+    tracer::{
+        hypervisor::Hypervisor,
+        vfs::{self, MountMode, VFS},
+    },
+    types::{into_c_string, pretty_print_command_line, truncating_join},
+    verbose,
+};
 
 #[derive(Parser, Debug)]
 #[command(author, version, about, long_about = None)]
@@ -33,7 +48,7 @@ pub struct Args {
 
     /// Clear environment variables
     #[arg(long)]
-    clear_env: bool,
+    keep_env: bool,
 
     #[arg(short, long)]
     verbose: bool,
@@ -61,13 +76,16 @@ pub fn global_config() -> &'static Config {
     CONFIG.get_or_init(|| Config::default())
 }
 
-pub fn run_iter(args_itr: impl Iterator<Item = String>) -> anyhow::Result<()> {
+pub fn run_iter(args_itr: impl Iterator<Item = String>) -> Result<()> {
     run_vec(args_itr.collect::<Vec<_>>())
 }
 
-pub fn run_vec(args_vec: Vec<String>) -> anyhow::Result<()> {
-    let args = Args::parse_from(args_vec.iter());
-    info!(args = ?args, "Parsed args");
+pub fn run_vec(args_vec: Vec<String>) -> Result<()> {
+    let pretty_argv = pretty_print_command_line(&args_vec);
+    info!("Initializing Mirage: {}", pretty_argv);
+
+    let args = Args::parse_from(&args_vec);
+    info!(?args, "Parsed args");
 
     let config = init_config(|c| {
         if args.verbose {
@@ -76,18 +94,20 @@ pub fn run_vec(args_vec: Vec<String>) -> anyhow::Result<()> {
     });
     info!(config = ?config, "Initialized config");
 
-    let mount_specs = parse_mounts(args_vec.clone())?;
+    let mount_specs = parse_mounts(&args_vec)?;
     info!(mount_specs = ?mount_specs, "Parsed mounts");
 
     let vfs = build_vfs(mount_specs);
 
-    fork_and_execute(vfs, args.cmd.clone(), args.args, args.clear_env)
-        .with_context(|| format!("Failure running command: {}", &args.cmd))
+    fork_and_exec_traced(vfs, args.cmd.clone(), args.args, args.keep_env).with_context(|| {
+        format!(
+            "Failure running hypervisor and/or guest command: {}",
+            args.cmd
+        )
+    })
 }
 
-fn parse_mounts(
-    args: Vec<String>,
-) -> anyhow::Result<Vec<(PathBuf, PathBuf, MountMode, Arc<File>)>> {
+fn parse_mounts(args: &Vec<String>) -> Result<Vec<(PathBuf, PathBuf, MountMode, Arc<File>)>> {
     let mut raw_sequence = Vec::new();
 
     let mut i = 1;
@@ -165,57 +185,280 @@ fn parse_mounts(
     Ok(mount_specs)
 }
 
-fn fork_and_execute(
+/// 8192 bytes will be "allocated" under this environment ariable on fork/exec
+const EXECVE_ENV_SCRATCH_AREA_NAME: &str = "__MIRAGE_SCRATCH_AREA";
+const EXECVE_ENV_SCRATCH_AREA_SIZE: usize = 8192;
+
+#[repr(i32)]
+#[derive(Data!, Order!, Serde!, Debug)]
+pub enum StartupStage {
+    Traceme = 1,
+    RaiseStop,
+    Chdir,
+    Execve,
+    ICantEven,
+}
+
+impl StartupStage {
+    pub fn from(i: i32) -> Self {
+        match i {
+            1 => StartupStage::Traceme,
+            2 => StartupStage::RaiseStop,
+            3 => StartupStage::Chdir,
+            4 => StartupStage::Execve,
+            5 => StartupStage::ICantEven,
+            _ => panic!("Invalid startup stage: {}", i),
+        }
+    }
+
+    fn decorate_err(&self) -> impl FnOnce(Errno) -> (StartupStage, Errno) {
+        move |err| (*self, err)
+    }
+}
+
+impl Display for StartupStage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            StartupStage::Traceme => write!(f, "Traceme"),
+            StartupStage::RaiseStop => write!(f, "RaiseStop"),
+            StartupStage::Chdir => write!(f, "Chdir"),
+            StartupStage::Execve => write!(f, "Execve"),
+            StartupStage::ICantEven => write!(f, "ICantEven"),
+        }
+    }
+}
+
+pub fn fork_and_exec_traced(
     vfs: VFS,
     cmd: String,
     args: Vec<String>,
-    clear_env: bool,
-) -> anyhow::Result<()> {
+    keep_env: bool,
+) -> Result<()> {
+    let (c_cmd, c_argv, c_envp) = prepare_execv(cmd.clone(), args, keep_env)?;
+
+    let env_preview = truncating_join(
+        c_envp.iter().map(|cs| cs.to_str().unwrap()),
+        " ",
+        250,
+        "...",
+    );
+
+    let resolved_workdir = vfs
+        .resolve(Path::new("/"), FsOp::Read, Symlinks::Leave, None)?
+        .host_path;
+
+    let c_resolved_command = into_c_string(
+        vfs.resolve(
+            Path::new(&*c_cmd.to_string_lossy()),
+            FsOp::Read,
+            Symlinks::Follow,
+            None,
+        )?
+        .host_path
+        .to_string_lossy()
+        .into_owned(),
+    )?;
+
+    info!(cmd = ?c_resolved_command, argv = ?c_argv, env_preview, ?resolved_workdir, "Forking and running command under tracing hypervisor: {:?}", cmd.clone());
+
+    let mut fds = [0; 2];
+    as_result(unsafe { pipe2(fds.as_mut_ptr(), O_CLOEXEC | O_NONBLOCK) })?;
+    let [read_fd, write_fd] = fds;
+
     match unsafe { fork() }? {
         ForkResult::Child => {
-            ptrace::traceme().context("Failed to enable ptrace for child process")?;
-            nix::sys::signal::raise(Signal::SIGSTOP)
-                .context("Failed to raise SIGSTOP for child synchronization")?;
+            unsafe { libc::close(read_fd) };
 
-            let mut env_map = Vec::new();
-            if !clear_env {
-                for (k, v) in std::env::vars() {
-                    env_map.push((k, v));
+            let result = (|| -> std::result::Result<(), (StartupStage, Errno)> {
+                ptrace::traceme().map_err(StartupStage::Traceme.decorate_err())?;
+                signal::raise(Signal::SIGSTOP).map_err(StartupStage::RaiseStop.decorate_err())?;
+
+                chdir(resolved_workdir.as_path()).map_err(StartupStage::Chdir.decorate_err())?;
+
+                execve(&c_resolved_command, &c_argv, &c_envp)
+                    .map(|_| ())
+                    .map_err(StartupStage::Execve.decorate_err())?;
+
+                // we should never reach here but let's keep the compiler happy
+                Err((StartupStage::ICantEven, Errno::last()))
+            })();
+
+            if let Err((stage, errno)) = result {
+                let err_data = [stage as i32, errno as i32];
+                unsafe {
+                    libc::write(write_fd, err_data.as_ptr() as *const _, 8);
+                    libc::_exit(1);
                 }
             }
 
-            let envp: Vec<CString> = env_map
-                .iter()
-                .map(|(k, v)| {
-                    CString::new(format!("{}={}", k, v))
-                        .expect("null bytes not allowed in environment variables")
-                })
-                .collect();
-
-            let c_cmd_path =
-                CString::new(cmd.as_str()).context("Command path contains null bytes")?;
-
-            let c_argv = iter::once(cmd)
-                .chain(args)
-                .map(|arg| CString::new(arg.as_str()).expect("null bytes not allowed in arguments"))
-                .collect::<Vec<_>>();
-
-            info!(
-                host_cmd = ?c_cmd_path,
-                argv = ?c_argv,
-                envp = ?envp,
-                "Executing command"
-            );
-
-            execve(&c_cmd_path, &c_argv, &envp)
-                .context("execve failed")
-                .map(|_| ())
+            unsafe { libc::_exit(0) };
         }
         ForkResult::Parent { child } => {
-            let mut mirage = Mirage::new(child, vfs);
-            mirage.run().context("supervisor exited with error")
+            unsafe { libc::close(write_fd) };
+
+            let tracee = TraceeProcess::new(child);
+
+            // Wait for child to raise(SIGSTOP)
+            debug!(
+                "{:?}: {:?}",
+                waitpid(child, None)?,
+                tracee.get_syscall_info()?
+            );
+
+            let ptrace_opts = ptrace::Options::PTRACE_O_EXITKILL
+                | ptrace::Options::PTRACE_O_TRACESYSGOOD
+                | ptrace::Options::PTRACE_O_TRACEFORK
+                | ptrace::Options::PTRACE_O_TRACECLONE
+                | ptrace::Options::PTRACE_O_TRACEVFORK
+                | ptrace::Options::PTRACE_O_TRACEEXEC
+                | ptrace::Options::PTRACE_O_TRACEVFORKDONE
+                | ptrace::Options::PTRACE_O_TRACEEXIT
+                | ptrace::Options::PTRACE_O_TRACESECCOMP;
+
+            ptrace::setoptions(child, ptrace_opts).with_context(|| {
+                format!("Failed to set ptrace options for child process {:?}", child)
+            })?;
+
+            // 3. Släpp lös barnet fram till ENTRY av chdir
+            ptrace::syscall(child, None)?;
+            debug!(
+                "{:?}: {:?}",
+                waitpid(child, None)?,
+                tracee.get_syscall_info()?
+            );
+
+            // 5. Släpp lös fram till ENTRY av execve
+            ptrace::syscall(child, None)?; // Exit chdir
+            debug!(
+                "{:?}: {:?}",
+                waitpid(child, None)?,
+                tracee.get_syscall_info()?
+            );
+
+            ptrace::syscall(child, None)?; // Entry execve
+            debug!(
+                "{:?}: {:?}",
+                waitpid(child, None)?,
+                tracee.get_syscall_info()?
+            );
+
+            // 7. Släpp lös barnet för att faktiskt köra execve
+            ptrace::syscall(child, None)?;
+            debug!(
+                "{:?}: {:?}",
+                waitpid(child, None)?,
+                tracee.get_syscall_info()?
+            );
+
+            ptrace::syscall(child, None)?;
+            debug!(
+                "{:?}: {:?}",
+                waitpid(child, None)?,
+                tracee.get_syscall_info()?
+            );
+
+            let startup_err = read_child_status_pipe(read_fd, child)?;
+            if let Some((stage, errno)) = startup_err {
+                Err(errno).context(stage).with_context(|| {
+                    format!(
+                        "Child startup failed at stage [{:?}] with error: {}",
+                        stage, errno
+                    )
+                })?;
+            }
+
+            let mut hyperv = Hypervisor::new(child, vfs);
+            hyperv.run().context("Hypervisor exited with error")
         }
     }
+}
+
+fn read_child_status_pipe(
+    read_fd: i32,
+    child: Pid,
+) -> Result<Option<(StartupStage, Errno)>, anyhow::Error> {
+    let mut err_buf = [0i32; 2];
+    let mut attempts = 0;
+
+    let startup_err = loop {
+        let bytes = unsafe { libc::read(read_fd, err_buf.as_mut_ptr() as *mut _, 8) };
+
+        if bytes == 8 {
+            let [stage, errno] = err_buf;
+
+            let stage = StartupStage::from(stage);
+            let errno = Errno::from_raw(errno);
+
+            break Some((stage, errno));
+        } else if bytes == 0 {
+            break None; // SUCCESS: Pipe closed by CLOEXEC
+        } else if bytes == -1 {
+            if Errno::last() == Errno::EAGAIN {
+                if let Ok(WaitStatus::Exited(_, _)) | Ok(WaitStatus::Signaled(_, _, _)) =
+                    wait::waitpid(child, Some(WaitPidFlag::WNOHANG))
+                {
+                    Err(Errno::last()).context("Child died during startup")?;
+                }
+            }
+        }
+
+        attempts += 1;
+        if attempts > 150 {
+            let _ = signal::kill(child, Signal::SIGKILL);
+
+            // Await the process so it doesn't become a zombie
+            let _ = wait::waitpid(child, None);
+
+            Err(Errno::last()).context("No response from child (timeout)")?;
+        }
+
+        thread::sleep(Duration::from_millis(2));
+    };
+
+    unsafe { libc::close(read_fd) };
+
+    Ok(startup_err)
+}
+
+fn as_result(err_code: i32) -> anyhow::Result<()> {
+    match err_code {
+        0 => Ok(()),
+        _ => {
+            let errno = Errno::from_raw(err_code);
+            Err(errno).with_context(|| format!("Failed to create error handling pipe: {}", errno))
+        }
+    }
+}
+
+fn prepare_execv(
+    cmd: String,
+    args: Vec<String>,
+    keep_env: bool,
+) -> Result<(CString, Vec<CString>, Vec<CString>), anyhow::Error> {
+    let c_cmd = into_c_string(cmd.clone())?;
+
+    let c_argv = once(cmd.clone()) // argv[0] is always the command itself
+        .chain(args) // ... followed by its arguments
+        .map(into_c_string)
+        .collect::<Result<Vec<_>>>()?;
+
+    let env_map = if keep_env {
+        std::env::vars().collect()
+    } else {
+        HashMap::with_capacity(0)
+    };
+
+    let c_envp = env_map
+        .iter()
+        .chain(once((
+            &EXECVE_ENV_SCRATCH_AREA_NAME.to_string(),
+            &"_".repeat(EXECVE_ENV_SCRATCH_AREA_SIZE),
+        )))
+        .map(|(k, v)| format!("{k}={v}"))
+        .map(into_c_string)
+        .collect::<Result<Vec<_>>>()?;
+
+    Ok((c_cmd, c_argv, c_envp))
 }
 
 fn build_vfs(mount_specs: Vec<(PathBuf, PathBuf, MountMode, Arc<File>)>) -> VFS {
@@ -289,7 +532,7 @@ fn parse_bind_mount(spec: &str) -> Result<Vec<(PathBuf, PathBuf, MountMode)>, St
     Ok(results)
 }
 
-fn validate_mounts(specs: &Vec<(PathBuf, PathBuf, MountMode, Arc<File>)>) -> anyhow::Result<()> {
+fn validate_mounts(specs: &Vec<(PathBuf, PathBuf, MountMode, Arc<File>)>) -> Result<()> {
     // 1. Cross-device check: WorkDir must be on same device as Upper (RW)
     // (Simplified anchor check here or relying on setup)
 
@@ -355,7 +598,7 @@ mod tests {
             "-al".to_string(),
         ];
 
-        let result = parse_mounts(args);
+        let result = parse_mounts(&args);
 
         match result {
             Ok(x) => println!("{:?}", x),

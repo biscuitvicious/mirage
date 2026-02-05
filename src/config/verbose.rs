@@ -1,6 +1,6 @@
 use std::fmt::Display;
 
-use crate::Data;
+use crate::{Data, Order, Serde};
 
 #[macro_export]
 macro_rules! verbose {
@@ -11,7 +11,7 @@ macro_rules! verbose {
     };
 }
 
-#[derive(Data!, PartialOrd, Ord, Default)]
+#[derive(Data!, Order!, Serde!, Debug, Default)]
 pub enum Verbose {
     Quiet,
     #[default]

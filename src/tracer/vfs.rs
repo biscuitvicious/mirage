@@ -6,6 +6,8 @@ use std::path::{Path, PathBuf};
 use std::{fs, io};
 use tracing::{debug, info, trace};
 
+use crate::Service;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum FsOp {
     Read,
@@ -43,13 +45,13 @@ pub struct ResolutionResult {
     pub is_virtual: bool, // Path only exists in Mirage imagination
 }
 
-#[derive(Clone, Debug)]
+#[derive(Service!, Debug)]
 pub struct VFS {
     pub mounts: Vec<MountEntry>,
     pub readdir_sessions: RefCell<HashMap<(Pid, u64), ReaddirSession>>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Service!, Debug)]
 pub struct ReaddirSession {
     pub entries: Vec<(String, u8)>,
     pub is_exhausted: bool,
@@ -207,7 +209,7 @@ impl VFS {
         symlinks: Symlinks,
         pid: Option<Pid>,
     ) -> io::Result<ResolutionResult> {
-        let span = tracing::debug_span!("vfs_resolve", path = %guest_path.display(), op = ?op, symlinks = ?symlinks);
+        let span = tracing::debug_span!("resolve", path = %guest_path.display(), op = ?op, symlinks = ?symlinks);
         let _enter = span.enter();
 
         let mut current_guest = if guest_path.is_absolute() {
@@ -643,7 +645,7 @@ impl VFS {
     }
 
     pub fn readdir(&self, guest_path: &Path) -> io::Result<Vec<(String, u8)>> {
-        let span = tracing::debug_span!("vfs_readdir", path = %guest_path.display());
+        let span = tracing::debug_span!("readdir", path = %guest_path.display());
         let _enter = span.enter();
 
         let guest_path = normalize_path(guest_path);
@@ -731,7 +733,7 @@ impl VFS {
     }
 
     pub fn rename(&self, old_guest: &Path, new_guest: &Path) -> io::Result<()> {
-        let span = tracing::debug_span!("vfs_rename", old_path = %old_guest.display(), new_path = %new_guest.display());
+        let span = tracing::debug_span!("rename", old_path = %old_guest.display(), new_path = %new_guest.display());
         let _enter = span.enter();
 
         let old_guest = normalize_path(old_guest);
@@ -1396,8 +1398,8 @@ mod tests {
             Symlinks::Leave,
             None,
         )?; // Contextless default is /
-            // Wait, if no pid, resolve uses / as base.
-            // Let's simulate pid context
+        // Wait, if no pid, resolve uses / as base.
+        // Let's simulate pid context
 
         // We'll mock mask_path/get_virtual_cwd behavior in a real run,
         // but here we just check if the absolute resolution works.

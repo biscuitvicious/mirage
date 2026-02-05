@@ -5,9 +5,11 @@ use std::fmt;
 use std::fmt::Debug;
 use std::fmt::Formatter;
 use std::mem::MaybeUninit;
-use tracing::error;
 
+use crate::Data;
+use crate::Serde;
 use crate::types::Hex;
+use crate::types::Naked;
 
 #[cfg(target_arch = "aarch64")]
 const PTRACE_GET_SYSCALL_INFO: i32 = 0x420e;
@@ -21,37 +23,42 @@ pub const PTRACE_SYSCALL_INFO_ENTRY: u8 = 1;
 pub const PTRACE_SYSCALL_INFO_EXIT: u8 = 2;
 pub const PTRACE_SYSCALL_INFO_SECCOMP: u8 = 3;
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Default)]
-pub struct ProgramPointers {
-    pub cpu: u64,
-    pub stack: u64,
+#[derive(Data!, Serde!, Default)]
+pub struct ProgramState {
+    pub pc: u64,
+    pub sp: u64,
 }
 
-impl Debug for ProgramPointers {
+impl Debug for ProgramState {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        f.debug_struct("ProgramPointers")
-            .field("cpu", &Hex(self.cpu))
-            .field("stack", &Hex(self.stack))
+        f.debug_struct("ProgramState")
+            .field("pc", &Hex(self.pc))
+            .field("sp", &Hex(self.sp))
             .finish()
     }
 }
 
-impl Into<ProgramPointers> for ptrace_syscall_info {
-    fn into(self) -> ProgramPointers {
-        ProgramPointers {
-            cpu: self.instruction_pointer,
-            stack: self.stack_pointer,
+impl Into<ProgramState> for ptrace_syscall_info {
+    fn into(self) -> ProgramState {
+        ProgramState {
+            pc: self.instruction_pointer,
+            sp: self.stack_pointer,
         }
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Default)]
-pub struct SyscallContext {
+#[derive(Data!, Serde!, Default)]
+pub struct SyscallInvocation {
     pub nr: u64,
     pub args: [u64; 6],
 }
 
-impl SyscallContext {
+impl SyscallInvocation {
+    pub fn name(&self) -> String {
+        self.try_sysno()
+            .map_or_else(|| format!("({})", self.nr), |no| no.name().to_string())
+    }
+
     pub fn try_sysno(&self) -> Option<syscalls::Sysno> {
         syscalls::Sysno::new(self.nr as usize)
     }
@@ -61,47 +68,47 @@ impl SyscallContext {
     }
 }
 
-impl Debug for SyscallContext {
+impl Debug for SyscallInvocation {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        f.debug_tuple("SyscallContext")
-            .field(&self.nr)
+        f.debug_tuple("SyscallInvocation")
+            .field(&Naked(self.name()))
             .field(&self.args.map(Hex))
             .finish()
     }
 }
 
 #[derive(Copy, Clone, Eq, PartialEq, Hash)]
-pub enum SyscallState {
+pub enum SyscallInfo {
     Entry {
-        syscall: SyscallContext,
-        pointers: ProgramPointers,
+        syscall: SyscallInvocation,
+        pointers: ProgramState,
     },
     Exit {
         result: Result<u64, u64>,
-        pointers: ProgramPointers,
+        pointers: ProgramState,
     },
     Seccomp {
-        syscall: SyscallContext,
+        syscall: SyscallInvocation,
         user_tag: u32,
-        pointers: ProgramPointers,
+        pointers: ProgramState,
     },
     None {
-        pointers: ProgramPointers,
+        pointers: ProgramState,
     },
 }
 
-impl Debug for SyscallState {
+impl Debug for SyscallInfo {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         match self {
-            SyscallState::Entry { syscall, pointers } => f
+            SyscallInfo::Entry { syscall, pointers } => f
                 .debug_tuple("Entry")
                 .field(syscall)
                 .field(pointers)
                 .finish(),
-            SyscallState::Exit { result, pointers } => {
+            SyscallInfo::Exit { result, pointers } => {
                 f.debug_tuple("Exit").field(result).field(pointers).finish()
             }
-            SyscallState::Seccomp {
+            SyscallInfo::Seccomp {
                 syscall,
                 user_tag,
                 pointers,
@@ -111,80 +118,83 @@ impl Debug for SyscallState {
                 .field(&Hex(*user_tag as u64))
                 .field(pointers)
                 .finish(),
-            SyscallState::None { pointers } => f.debug_tuple("None").field(pointers).finish(),
+            SyscallInfo::None { pointers } => f.debug_tuple("None").field(pointers).finish(),
         }
     }
 }
 
-impl SyscallState {
-    pub fn load(pid: Pid) -> anyhow::Result<SyscallState> {
-        let syscall_info = Self::get_syscall_info(pid)?;
-
-        match syscall_info.op {
+impl From<ptrace_syscall_info> for SyscallInfo {
+    fn from(sys_info: ptrace_syscall_info) -> Self {
+        match sys_info.op {
             PTRACE_SYSCALL_INFO_ENTRY => {
-                let syscall_info_entry = unsafe { syscall_info.u.entry }; // union is unsafe
+                let syscall_info_entry = unsafe { sys_info.u.entry }; // union is unsafe
 
-                Ok(SyscallState::Entry {
-                    syscall: SyscallContext {
+                SyscallInfo::Entry {
+                    syscall: SyscallInvocation {
                         nr: syscall_info_entry.nr,
                         args: syscall_info_entry.args,
                     },
-                    pointers: syscall_info.into(),
-                })
+                    pointers: sys_info.into(),
+                }
             }
             PTRACE_SYSCALL_INFO_EXIT => {
-                let syscall_info_exit = unsafe { syscall_info.u.exit }; // union is unsafe
+                let syscall_info_exit = unsafe { sys_info.u.exit }; // union is unsafe
 
-                Ok(SyscallState::Exit {
+                SyscallInfo::Exit {
                     result: if syscall_info_exit.is_error == 0 {
                         Ok(syscall_info_exit.rval as u64)
                     } else {
                         Err(-syscall_info_exit.rval as u64) // error code is the negated value
                     },
-                    pointers: syscall_info.into(),
-                })
+                    pointers: sys_info.into(),
+                }
             }
             PTRACE_SYSCALL_INFO_SECCOMP => {
-                let syscall_info_seccomp = unsafe { syscall_info.u.seccomp }; // union is unsafe
+                let syscall_info_seccomp = unsafe { sys_info.u.seccomp }; // union is unsafe
 
-                Ok(SyscallState::Seccomp {
-                    syscall: SyscallContext {
+                SyscallInfo::Seccomp {
+                    syscall: SyscallInvocation {
                         nr: syscall_info_seccomp.nr,
                         args: syscall_info_seccomp.args,
                     },
                     user_tag: syscall_info_seccomp.ret_data,
-                    pointers: syscall_info.into(),
-                })
+                    pointers: sys_info.into(),
+                }
             }
-            PTRACE_SYSCALL_INFO_NONE => Ok(SyscallState::None {
-                pointers: syscall_info.into(),
-            }),
-            _ => Err(format_err!(Errno::EINVAL)),
+            PTRACE_SYSCALL_INFO_NONE => SyscallInfo::None {
+                pointers: sys_info.into(),
+            },
+            unrecognized_op => panic!(
+                "Illegal state: Unexpected syscall info op: {} (expected one of: {:?})",
+                unrecognized_op,
+                [
+                    PTRACE_SYSCALL_INFO_NONE,
+                    PTRACE_SYSCALL_INFO_ENTRY,
+                    PTRACE_SYSCALL_INFO_EXIT,
+                    PTRACE_SYSCALL_INFO_SECCOMP,
+                ],
+            ),
         }
     }
+}
 
-    fn get_syscall_info(pid: Pid) -> anyhow::Result<ptrace_syscall_info> {
-        let mut info = MaybeUninit::<ptrace_syscall_info>::uninit();
-        let size = std::mem::size_of::<ptrace_syscall_info>();
+pub fn get_syscall_info(pid: Pid) -> anyhow::Result<ptrace_syscall_info> {
+    let mut info = MaybeUninit::<ptrace_syscall_info>::uninit();
+    let size = std::mem::size_of::<ptrace_syscall_info>();
 
-        let ret = unsafe {
-            libc::ptrace(
-                PTRACE_GET_SYSCALL_INFO,
-                pid,
-                size as *mut libc::c_void,
-                info.as_mut_ptr() as *mut libc::c_void,
-            )
-        };
+    let ret = unsafe {
+        libc::ptrace(
+            PTRACE_GET_SYSCALL_INFO,
+            pid,
+            size as *mut libc::c_void,
+            info.as_mut_ptr() as *mut libc::c_void,
+        )
+    };
 
-        if ret < 0 {
-            error!(
-                "failed to get syscall info for {:?}: error code: ({})",
-                pid, -ret
-            );
-            Err(format_err!(Errno::EFAULT))
-        } else {
-            Ok(unsafe { info.assume_init() })
-        }
+    if ret < 0 {
+        Err(format_err!("{}", Errno::last()))
+    } else {
+        Ok(unsafe { info.assume_init() })
     }
 }
 

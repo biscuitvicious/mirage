@@ -1,45 +1,32 @@
-use std::mem;
-
-use nix::unistd::Pid;
+use nix::{errno::Errno, unistd::Pid};
+use std::{marker::PhantomData, mem};
 
 use crate::{
-    Data,
+    Data, Serde,
     tracee::{
-        get_syscall_info::{ProgramPointers, SyscallContext},
-        process::Registers,
+        get_syscall_info::{ProgramState, SyscallInvocation},
+        process::{Entry, Exit, Registers},
     },
 };
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct NativeBridge {
-    pub pid: Pid,
+pub const SYSCALL_INSTRUCTION_WIDTH: usize = 2;
+
+pub fn load_native_regs(pid: Pid) -> nix::Result<NativeRegisters> {
+    let mut regs: NativeRegisters = unsafe { mem::zeroed() };
+
+    Errno::result(unsafe { libc::ptrace(libc::PTRACE_GETREGS, pid.as_raw(), 0, &mut regs) })?;
+
+    Ok(regs)
 }
 
-impl NativeBridge {
-    pub fn new(pid: Pid) -> Self {
-        Self { pid }
-    }
+pub fn save_native_regs(pid: Pid, regs: NativeRegisters) -> nix::Result<NativeRegisters> {
+    Errno::result(unsafe { libc::ptrace(libc::PTRACE_SETREGS, pid.as_raw(), 0, &regs) })?;
 
-    pub fn load_native_regs(&self) -> nix::Result<NativeRegisters> {
-        let mut regs: NativeRegisters = unsafe { mem::zeroed() };
-        let result = unsafe { libc::ptrace(libc::PTRACE_GETREGS, self.pid.as_raw(), 0, &mut regs) };
-        if result != 0 {
-            return Err(nix::Error::last());
-        }
-        Ok(regs)
-    }
-
-    pub fn save_native_regs(&mut self, regs: NativeRegisters) -> nix::Result<NativeRegisters> {
-        let result = unsafe { libc::ptrace(libc::PTRACE_SETREGS, self.pid.as_raw(), 0, &regs) };
-        if result != 0 {
-            return Err(nix::Error::last());
-        }
-        Ok(regs)
-    }
+    Ok(regs)
 }
 
 #[repr(C)]
-#[derive(Data!)]
+#[derive(Data!, Serde!, Default, Debug)]
 pub struct NativeRegisters {
     pub r15: u64,
     pub r14: u64,
@@ -71,7 +58,40 @@ pub struct NativeRegisters {
 }
 
 impl NativeRegisters {
-    pub fn update_from(&mut self, regs: Registers) {
+    pub fn into_entry(self) -> Registers<Entry> {
+        Registers {
+            syscall: SyscallInvocation {
+                nr: self.orig_rax, // Use orig_rax at entry for syscall number
+                args: [self.rdi, self.rsi, self.rdx, self.r10, self.r8, self.r9],
+            },
+            // At entry, rax is often same as nr, but we map it just in case
+            return_value: self.rax,
+            state: ProgramState {
+                pc: self.rip,
+                sp: self.rsp,
+            },
+            native: self,
+            _marker: PhantomData,
+        }
+    }
+
+    pub fn into_exit(self) -> Registers<Exit> {
+        Registers {
+            syscall: SyscallInvocation {
+                nr: self.orig_rax,
+                args: [self.rdi, self.rsi, self.rdx, self.r10, self.r8, self.r9],
+            },
+            return_value: self.rax, // At exit, rax is the actual result
+            state: ProgramState {
+                pc: self.rip,
+                sp: self.rsp,
+            },
+            native: self,
+            _marker: PhantomData,
+        }
+    }
+
+    pub fn sync_entry(&mut self, regs: Registers<Entry>) {
         self.orig_rax = regs.syscall.nr;
         self.rdi = regs.syscall.args[0];
         self.rsi = regs.syscall.args[1];
@@ -79,61 +99,20 @@ impl NativeRegisters {
         self.r10 = regs.syscall.args[3];
         self.r8 = regs.syscall.args[4];
         self.r9 = regs.syscall.args[5];
+
+        // Note: we usually don't touch rax at entry unless
+        // we are skipping the syscall (setting nr to -1)
         self.rax = regs.return_value;
-        self.rip = regs.pointers.cpu;
-        self.rsp = regs.pointers.stack;
+
+        self.rip = regs.state.pc;
+        self.rsp = regs.state.sp;
     }
-}
 
-impl From<NativeRegisters> for Registers {
-    fn from(regs: NativeRegisters) -> Self {
-        Registers {
-            syscall: SyscallContext {
-                nr: regs.orig_rax,
-                args: [regs.rdi, regs.rsi, regs.rdx, regs.r10, regs.r8, regs.r9],
-            },
-            return_value: regs.rax,
-            pointers: ProgramPointers {
-                cpu: regs.rip,
-                stack: regs.rsp,
-            },
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_x86_64_register_set_logic() {
-        let mut regs = NativeRegisters {
-            orig_rax: 59,
-            rip: 0x1000,
-            rdi: 1,
-            rsi: 2,
-            rdx: 3,
-            r10: 4,
-            r8: 5,
-            r9: 6,
-            rax: 17,
-            rsp: 0x2000,
-            ..unsafe { std::mem::zeroed() }
-        };
-
-        assert_eq!(
-            Registers {
-                syscall: SyscallContext {
-                    nr: 59,
-                    args: [1, 2, 3, 4, 5, 6],
-                },
-                return_value: 17,
-                pointers: ProgramPointers {
-                    cpu: 0x1000,
-                    stack: 0x2000,
-                }
-            },
-            Registers::from(regs),
-        );
+    pub fn sync_exit(&mut self, regs: Registers<Exit>) {
+        // At exit, we only care about the return value and potential PC/SP changes
+        self.rax = regs.return_value;
+        self.rip = regs.state.pc;
+        self.rsp = regs.state.sp;
+        // orig_rax, rdi, etc. should generally remain untouched at exit
     }
 }
