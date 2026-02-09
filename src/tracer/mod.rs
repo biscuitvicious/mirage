@@ -1,3 +1,4 @@
+pub mod bootstrap;
 pub mod hypervisor;
 pub mod memory;
 pub mod syscalls;

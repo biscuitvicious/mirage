@@ -26,6 +26,7 @@ use crate::{
         process::{self, Registers, TraceeProcess},
     },
     tracer::{
+        bootstrap::Bootstrap,
         memory::track::TraceeMemoryArea,
         syscalls::{AutoResolveConfig, AutoResolveRule},
         vfs::{FsOp, Symlinks, VFS},
@@ -98,11 +99,14 @@ pub struct Hypervisor {
 }
 
 impl Hypervisor {
-    pub fn new(root_child: Pid, vfs: VFS) -> Self {
-        Self {
-            vfs,
-            processes: HashMap::new(),
-            root_child,
+    pub fn new(bootstrap: Bootstrap) -> Self {
+        match bootstrap {
+            Bootstrap::Success(root_child, vfs) => Self {
+                vfs,
+                processes: HashMap::new(),
+                root_child,
+            },
+            _ => panic!("Hypervisor::new must be initialized with Bootstrap::Success"),
         }
     }
 
