@@ -134,11 +134,11 @@ impl Gauntlet {
         .dispatch();
 
         match bootstrap {
-            Bootstrap::Success(_, _) => {
-                let mut hyperv = Hypervisor::new(bootstrap);
+            Ok(Bootstrap::Handover(handover)) => {
+                let mut hyperv = Hypervisor::new(handover);
                 hyperv.run().expect("Hypervisor exited with error");
             }
-            Bootstrap::Failure(e) => panic!("Bootstrap failed: {:?}", e),
+            Err(e) => panic!("Bootstrap failed: {:?}", e),
             _ => unreachable!("Bootstrap::dispatch returned unexpected state"),
         }
     }

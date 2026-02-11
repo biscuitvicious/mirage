@@ -12,7 +12,7 @@ pub struct AutoResolveRule {
 }
 
 impl AutoResolveRule {
-    pub(crate) const fn assign_to(self, syscalls: Vec<Sysno>) -> AutoResolveAssignment {
+    pub const fn assign_to(self, syscalls: Vec<Sysno>) -> AutoResolveAssignment {
         AutoResolveAssignment {
             rule: self,
             assignments: syscalls,
@@ -41,7 +41,7 @@ impl AutoResolveConfig {
     }
 }
 
-pub(crate) const AUTO_RESOLVE_RULES: LazyLock<AutoResolveConfig> = LazyLock::new(|| {
+pub const AUTO_RESOLVE_RULES: LazyLock<AutoResolveConfig> = LazyLock::new(|| {
     let idx_0_read_only_follow_symlinks = AutoResolveRule {
         arg_idx: 0,
         access: FsOp::Read,

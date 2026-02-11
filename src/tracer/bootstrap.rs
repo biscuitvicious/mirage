@@ -1,4 +1,4 @@
-use anyhow::{Result, anyhow};
+use anyhow::{Context, Result, anyhow};
 use libc::{O_CLOEXEC, O_NONBLOCK, pipe2};
 use nix::errno::Errno;
 use nix::sys::signal::Signal;
@@ -14,7 +14,8 @@ use std::thread;
 use std::time::Duration;
 use tracing::{debug, info, info_span};
 
-use crate::tracee::process::TraceeProcess;
+use crate::tracee::get_syscall_info::SyscallInfo;
+use crate::tracee::process::{self, TraceeProcess};
 use crate::tracer::vfs::{FsOp, Symlinks, VFS};
 use crate::types::{into_c_string, truncating_join};
 use crate::{Data, Order, Serde};
@@ -37,12 +38,12 @@ impl StartupStage {
             3 => StartupStage::Chdir,
             4 => StartupStage::Execve,
             5 => StartupStage::ICantEven,
-            _ => panic!("Invalid startup stage: {}", i),
+            invalid => panic!("Invalid startup stage: {}", invalid),
         }
     }
 
-    fn decorate_err(&self) -> impl FnOnce(Errno) -> (StartupStage, Errno) {
-        move |err| (*self, err)
+    fn errno_decorator(self) -> impl FnOnce(Errno) -> (StartupStage, Errno) {
+        move |err| (self, err)
     }
 }
 
@@ -68,7 +69,7 @@ pub struct Init {
 }
 
 #[derive(Debug)]
-pub struct ChildTracee {
+pub struct ForkChild {
     pub write_error_fd: i32,
     pub host_workdir: PathBuf,
     pub host_cmd: CString,
@@ -77,19 +78,25 @@ pub struct ChildTracee {
 }
 
 #[derive(Debug)]
-pub struct ParentTracer {
+pub struct ForkParent {
+    pub tracee: TraceeProcess,
     pub read_error_fd: i32,
-    pub child_pid: Pid,
     pub vfs: VFS,
+}
+
+#[derive(Debug)]
+pub struct Handover {
+    pub vfs: VFS,
+    pub tracee: TraceeProcess,
+    pub buffered_signals: Vec<Signal>,
 }
 
 #[derive(Debug)]
 pub enum Bootstrap {
     Init(Init),
-    ChildTracee(ChildTracee),
-    ParentTracer(ParentTracer),
-    Success(Pid, VFS),
-    Failure(anyhow::Error),
+    ForkChild(ForkChild),
+    ForkParent(ForkParent),
+    Handover(Handover),
 }
 
 impl Bootstrap {
@@ -100,7 +107,7 @@ impl Bootstrap {
         args: Vec<String>,
         keep_env: bool,
     ) -> Result<Self> {
-        let (c_cmd, c_argv, c_envp) = build_execv_arguments(cmd, args, keep_env)?;
+        let (c_cmd, c_argv, c_envp) = Self::build_execv_arguments(cmd, args, keep_env)?;
 
         let resolved_workdir = vfs
             .resolve(&workdir, FsOp::Read, Symlinks::Leave, None)?
@@ -127,96 +134,53 @@ impl Bootstrap {
         }))
     }
 
-    pub fn dispatch(self) -> Self {
+    pub fn dispatch(self) -> Result<Self> {
         match self {
-            Bootstrap::Init(i) => i.fork_and_exec(),
-            Bootstrap::ChildTracee(c) => {
-                let result = (|| -> std::result::Result<(), (StartupStage, Errno)> {
-                    ptrace::traceme().map_err(StartupStage::Traceme.decorate_err())?;
-                    signal::raise(Signal::SIGSTOP)
-                        .map_err(StartupStage::RaiseStop.decorate_err())?;
-
-                    chdir(c.host_workdir.as_path()).map_err(StartupStage::Chdir.decorate_err())?;
-
-                    execve(&c.host_cmd, &c.argv, &c.envp)
-                        .map(|_| ())
-                        .map_err(StartupStage::Execve.decorate_err())?;
-
-                    // we should never reach here but let's keep the compiler happy
-                    Err((StartupStage::ICantEven, Errno::last()))
-                })();
-
-                if let Err((stage, errno)) = result {
-                    let err_data = [stage as i32, errno as i32];
-                    unsafe {
-                        libc::write(c.write_error_fd, err_data.as_ptr() as *const _, 8);
-                        libc::_exit(1);
-                    }
-                }
-                unsafe { libc::_exit(0) };
-            }
-            Bootstrap::ParentTracer(p) => {
-                let tracee = TraceeProcess::new(p.child_pid);
-
-                // 1. Wait for child to raise(SIGSTOP)
-                if let Err(e) = waitpid(p.child_pid, None) {
-                    return Bootstrap::Failure(anyhow!(e).context("Failed initial waitpid"));
-                }
-
-                if let Err(e) = tracee.get_syscall_info() {
-                    return Bootstrap::Failure(e.context("Failed to get initial syscall info"));
-                }
-
-                // 2. Set options
-                let ptrace_opts = ptrace::Options::PTRACE_O_EXITKILL
-                    | ptrace::Options::PTRACE_O_TRACESYSGOOD
-                    | ptrace::Options::PTRACE_O_TRACEFORK
-                    | ptrace::Options::PTRACE_O_TRACECLONE
-                    | ptrace::Options::PTRACE_O_TRACEVFORK
-                    | ptrace::Options::PTRACE_O_TRACEEXEC
-                    | ptrace::Options::PTRACE_O_TRACEVFORKDONE
-                    | ptrace::Options::PTRACE_O_TRACEEXIT
-                    | ptrace::Options::PTRACE_O_TRACESECCOMP;
-
-                if let Err(e) = ptrace::setoptions(p.child_pid, ptrace_opts) {
-                    return Bootstrap::Failure(anyhow!(e).context(format!(
-                        "Failed to set ptrace options for child {:?}",
-                        p.child_pid
-                    )));
-                }
-
-                // 3. Monitor loop
-                match p.monitor_startup(&tracee) {
-                    Ok(_) => {}
-                    Err(e) => return Bootstrap::Failure(e),
-                }
-
-                // 4. Check status pipe
-                let result = match read_child_status_pipe(p.read_error_fd, p.child_pid) {
-                    Ok(Some((stage, errno))) => Bootstrap::Failure(
-                        anyhow!(errno)
-                            .context(format!("Child startup failed at stage [{:?}]", stage)),
-                    ),
-                    Ok(None) => Bootstrap::Success(p.child_pid, p.vfs),
-                    Err(e) => Bootstrap::Failure(e),
-                };
-
-                info!("Child startup completed successfully: {:?}", result);
-
-                result
-            }
-            res @ Bootstrap::Success(_, _) => res,
-            res @ Bootstrap::Failure(_) => res,
+            Bootstrap::Init(i) => i.dispatch(),
+            Bootstrap::ForkChild(c) => c.dispatch(),
+            Bootstrap::ForkParent(p) => p.dispatch().map(Bootstrap::Handover),
+            res @ Bootstrap::Handover(_) => Ok(res),
         }
+    }
+
+    fn build_execv_arguments(
+        cmd: String,
+        args: Vec<String>,
+        keep_env: bool,
+    ) -> Result<(CString, Vec<CString>, Vec<CString>), anyhow::Error> {
+        let c_cmd = into_c_string(cmd.clone())?;
+
+        let c_argv = once(cmd.clone()) // argv[0] is always the command itself
+            .chain(args) // ... followed by its arguments
+            .map(into_c_string)
+            .collect::<Result<Vec<_>>>()?;
+
+        let env_map = if keep_env {
+            std::env::vars().collect::<HashMap<String, String>>()
+        } else {
+            HashMap::with_capacity(0)
+        };
+
+        let c_envp = env_map
+            .iter()
+            .map(|(k, v)| format!("{k}={v}"))
+            .map(into_c_string)
+            .collect::<Result<Vec<_>>>()?;
+
+        Ok((c_cmd, c_argv, c_envp))
     }
 }
 
 impl Init {
-    pub fn fork_and_exec(self) -> Bootstrap {
-        let (read_error_fd, write_error_fd) = match create_child_error_pipe() {
-            Ok(fds) => fds,
-            Err(e) => return Bootstrap::Failure(e),
-        };
+    fn create_child_error_pipe() -> Result<(i32, i32)> {
+        let mut error_fds = [0; 2];
+        Errno::result(unsafe { pipe2(error_fds.as_mut_ptr(), O_CLOEXEC | O_NONBLOCK) })?;
+        let [read_error_fd, write_error_fd] = error_fds;
+        Ok((read_error_fd, write_error_fd))
+    }
+
+    pub fn dispatch(self) -> Result<Bootstrap> {
+        let (read_error_fd, write_error_fd) = Self::create_child_error_pipe()?;
 
         let env_preview = truncating_join(
             self.envp.iter().map(|cs| cs.to_str().unwrap()),
@@ -230,7 +194,7 @@ impl Init {
         match unsafe { fork() } {
             Ok(ForkResult::Child) => {
                 unsafe { libc::close(read_error_fd) };
-                Bootstrap::ChildTracee(ChildTracee {
+                Bootstrap::ForkChild(ForkChild {
                     write_error_fd,
                     host_workdir: self.host_workdir,
                     host_cmd: self.c_host_cmd,
@@ -241,56 +205,181 @@ impl Init {
             }
             Ok(ForkResult::Parent { child }) => {
                 unsafe { libc::close(write_error_fd) };
-                Bootstrap::ParentTracer(ParentTracer {
+                Bootstrap::ForkParent(ForkParent {
+                    tracee: TraceeProcess::new(child),
                     read_error_fd,
-                    child_pid: child,
                     vfs: self.vfs,
                 })
                 .dispatch()
             }
-            Err(e) => Bootstrap::Failure(anyhow!(e).context("Fork failed")),
+            Err(e) => Err(anyhow!(e).context("Fork failed")),
         }
     }
 }
 
-impl ParentTracer {
-    fn monitor_startup(&self, tracee: &TraceeProcess) -> Result<Vec<WaitStatus>> {
-        let span = info_span!("startup_loop", child_pid = ?self.child_pid);
-        let _ = span.enter();
+impl ForkChild {
+    pub fn dispatch(self) -> Result<Bootstrap> {
+        let result = (|| -> std::result::Result<(), (StartupStage, Errno)> {
+            ptrace::traceme().map_err(StartupStage::Traceme.errno_decorator())?;
+            signal::raise(Signal::SIGSTOP).map_err(StartupStage::RaiseStop.errno_decorator())?;
 
-        let mut captured_events = Vec::new();
-        let mut pending_signal = None;
-        loop {
-            if let Err(e) = ptrace::syscall(self.child_pid, pending_signal.take()) {
-                return Err(anyhow!(e).context("Failed ptrace::syscall in loop"));
+            chdir(self.host_workdir.as_path()).map_err(StartupStage::Chdir.errno_decorator())?;
+
+            execve(&self.host_cmd, &self.argv, &self.envp)
+                .map(|_| ())
+                .map_err(StartupStage::Execve.errno_decorator())?;
+
+            // we should never reach here but let's keep the compiler happy
+            Err((StartupStage::ICantEven, Errno::last()))
+        })();
+
+        if let Err((stage, errno)) = result {
+            let err_data = [stage as i32, errno as i32];
+            unsafe {
+                libc::write(self.write_error_fd, err_data.as_ptr() as *const _, 8);
+                libc::_exit(1);
+            }
+        }
+        unsafe { libc::_exit(0) };
+    }
+}
+
+impl ForkParent {
+    fn is_crash_signal(sig: Signal) -> bool {
+        matches!(
+            sig,
+            Signal::SIGSEGV
+                | Signal::SIGBUS
+                | Signal::SIGILL
+                | Signal::SIGFPE
+                | Signal::SIGABRT
+                | Signal::SIGSYS
+        )
+    }
+
+    fn read_child_status_pipe(
+        read_fd: i32,
+        child: Pid,
+    ) -> Result<Option<(StartupStage, Errno)>, anyhow::Error> {
+        let mut err_buf = [0i32; 2];
+        let mut attempts = 0;
+
+        // TODO: Reason around the possible failure modes of this read loop;
+        // 1. Do the caught errors propagate correctly?
+        // 2. Does success propagate correctly?
+        // 3. Are there error conditions which aren't caught?
+        // 4. Are there valid workflows which are handled incorrectly?
+        let startup_err = loop {
+            let bytes = unsafe { libc::read(read_fd, err_buf.as_mut_ptr() as *mut _, 8) };
+
+            if bytes == 8 {
+                let [stage, errno] = err_buf;
+
+                let stage = StartupStage::from(stage);
+                let errno = Errno::from_raw(errno);
+
+                break Some((stage, errno));
+            } else if bytes == 0 {
+                break None; // SUCCESS: Pipe closed by CLOEXEC
+            } else if bytes == -1 {
+                if Errno::last() == Errno::EAGAIN {
+                    if let Ok(WaitStatus::Exited(_, _)) | Ok(WaitStatus::Signaled(_, _, _)) =
+                        wait::waitpid(child, Some(WaitPidFlag::WNOHANG))
+                    {
+                        return Err(anyhow!(Errno::last()).context("Child died during startup"));
+                    }
+                }
             }
 
-            let status = match waitpid(self.child_pid, None) {
-                Ok(s) => s,
-                Err(e) => return Err(anyhow!(e).context("Waitpid failed in loop")),
-            };
+            attempts += 1;
+            if attempts > 100 {
+                let _ = signal::kill(child, Signal::SIGKILL);
 
-            let info = match tracee.get_syscall_info() {
-                Ok(i) => i,
-                Err(e) => return Err(e.context("Failed to get syscall info in loop")),
-            };
+                // Await the process so it doesn't become a zombie
+                let _ = wait::waitpid(child, None);
 
-            debug!(?status, ?info, "Bootstrap stop");
+                return Err(anyhow!(Errno::last()).context("No response from child (timeout)"));
+            }
+
+            thread::sleep(Duration::from_millis(2));
+        };
+
+        unsafe { libc::close(read_fd) };
+
+        Ok(startup_err)
+    }
+
+    fn dispatch(self) -> anyhow::Result<Handover> {
+        // 1. Wait for child to raise(SIGSTOP)
+        waitpid(self.tracee.pid, None).context("Failed initial waitpid")?;
+
+        // 2. Set options
+        let minimal_bootstrap_ptrace_opts = ptrace::Options::PTRACE_O_EXITKILL
+            | ptrace::Options::PTRACE_O_TRACESYSGOOD
+            | ptrace::Options::PTRACE_O_TRACEEXEC;
+
+        ptrace::setoptions(self.tracee.pid, minimal_bootstrap_ptrace_opts).with_context(|| {
+            format!(
+                "Failed to set ptrace options for child {:?}: {:?}",
+                self.tracee.pid, minimal_bootstrap_ptrace_opts,
+            )
+        })?;
+
+        // 3. Monitor loop
+        let buffered_signals = self.monitor_startup()?;
+
+        // 4. Check status pipe
+        match Self::read_child_status_pipe(self.read_error_fd, self.tracee.pid) {
+            Ok(None) => Ok(Handover {
+                vfs: self.vfs,
+                tracee: self.tracee,
+                buffered_signals,
+            }),
+            Ok(Some((stage, errno))) => {
+                Err(errno).context(format!("Child startup failed at stage [{:?}]", stage))
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    fn monitor_startup(&self) -> Result<Vec<Signal>> {
+        let span = info_span!("startup_loop", child_pid = ?self.tracee.pid);
+        let _ = span.enter();
+
+        let mut captured_signals = Vec::new();
+        let mut next_injection = None;
+
+        loop {
+            ptrace::syscall(self.tracee.pid, next_injection).context(
+                "Failure requesting ptrace::syscall for child process in startup monitor",
+            )?;
+
+            // Reset injection unless we hit a crash
+            next_injection = None;
+
+            let status = waitpid(self.tracee.pid, None)
+                .context("Failure waiting for child process in startup monitor")?;
+
+            // We use ok() here because if the process died (WaitStatus::Exited),
+            // getting syscall info might fail or be irrelevant.
+            let sys_info = self.tracee.get_syscall_info().ok();
+
+            debug!(?status, ?sys_info, "Bootstrap stop");
 
             match status {
                 WaitStatus::PtraceSyscall(_) => {
-                    if let crate::tracee::get_syscall_info::SyscallInfo::Exit { .. } = info {
-                        let regs = match tracee.registers.load::<crate::tracee::process::Exit>() {
-                            Ok(r) => r,
-                            Err(e) => {
-                                return Err(anyhow!(e).context("Failed to load registers in loop"));
-                            }
-                        };
-                        if regs.syscall.try_sysno() == Some(syscalls::Sysno::execve) {
-                            if let Err(e) = Errno::result(regs.return_value as i64) {
-                                return Err(anyhow!(e).context("Execve returned failure"));
-                            }
-                            debug!("Execve success detected");
+                    if let Some(SyscallInfo::Exit { .. }) = sys_info {
+                        let exit_regs = self.tracee.registers.load::<process::Exit>().context(
+                            "Failure loading registers for child process in startup monitor",
+                        )?;
+
+                        if exit_regs.syscall.try_sysno() == Some(syscalls::Sysno::execve) {
+                            Errno::result(exit_regs.return_value as i64)
+                                .context("Child process execve exited with failure")?;
+
+                            info!(
+                                "Child process execve finished successfully, ready for next step"
+                            );
                             break;
                         }
                     }
@@ -298,116 +387,32 @@ impl ParentTracer {
                 WaitStatus::PtraceEvent(_, _, event)
                     if event == ptrace::Event::PTRACE_EVENT_EXEC as i32 =>
                 {
-                    debug!("PTRACE_EVENT_EXEC (success) detected");
+                    debug!("PTRACE_EVENT_EXEC (child process execve success) detected");
                 }
                 WaitStatus::Stopped(_, sig) => {
-                    if sig != Signal::SIGTRAP {
-                        debug!(?sig, "Captured signal during bootstrap");
-                        captured_events.push(status);
-                        pending_signal = Some(sig);
+                    if sig == Signal::SIGTRAP {
+                        // Internal ptrace stop, ignore.
+                    } else if Self::is_crash_signal(sig) {
+                        tracing::warn!(?sig, "Child crashed during bootstrap");
+                        next_injection = Some(sig);
+                    } else {
+                        debug!(
+                            ?sig,
+                            "Captured signal during bootstrap, buffering for later dispatch post bootstrap"
+                        );
+                        captured_signals.push(sig);
                     }
                 }
                 WaitStatus::Exited(_, _) | WaitStatus::Signaled(_, _, _) => {
                     debug!(?status, "Child terminated during startup");
-                    captured_events.push(status);
                     break;
                 }
                 _ => {
-                    captured_events.push(status);
-                }
-            }
-        }
-        Ok(captured_events)
-    }
-}
-
-fn build_execv_arguments(
-    cmd: String,
-    args: Vec<String>,
-    keep_env: bool,
-) -> Result<(CString, Vec<CString>, Vec<CString>), anyhow::Error> {
-    let c_cmd = into_c_string(cmd.clone())?;
-
-    let c_argv = once(cmd.clone()) // argv[0] is always the command itself
-        .chain(args) // ... followed by its arguments
-        .map(into_c_string)
-        .collect::<Result<Vec<_>>>()?;
-
-    let env_map = if keep_env {
-        std::env::vars().collect::<HashMap<String, String>>()
-    } else {
-        HashMap::with_capacity(0)
-    };
-
-    let c_envp = env_map
-        .iter()
-        .map(|(k, v)| format!("{k}={v}"))
-        .map(into_c_string)
-        .collect::<Result<Vec<_>>>()?;
-
-    Ok((c_cmd, c_argv, c_envp))
-}
-
-fn create_child_error_pipe() -> Result<(i32, i32), anyhow::Error> {
-    let mut error_fds = [0; 2];
-    as_result(unsafe { pipe2(error_fds.as_mut_ptr(), O_CLOEXEC | O_NONBLOCK) })?;
-    let [read_error_fd, write_error_fd] = error_fds;
-    Ok((read_error_fd, write_error_fd))
-}
-
-fn as_result(err_code: i32) -> anyhow::Result<()> {
-    match err_code {
-        0 => Ok(()),
-        _ => {
-            let errno = Errno::from_raw(err_code);
-            Err(anyhow!(errno).context(format!("Failed to create error handling pipe: {}", errno)))
-        }
-    }
-}
-
-fn read_child_status_pipe(
-    read_fd: i32,
-    child: Pid,
-) -> Result<Option<(StartupStage, Errno)>, anyhow::Error> {
-    let mut err_buf = [0i32; 2];
-    let mut attempts = 0;
-
-    let startup_err = loop {
-        let bytes = unsafe { libc::read(read_fd, err_buf.as_mut_ptr() as *mut _, 8) };
-
-        if bytes == 8 {
-            let [stage, errno] = err_buf;
-
-            let stage = StartupStage::from(stage);
-            let errno = Errno::from_raw(errno);
-
-            break Some((stage, errno));
-        } else if bytes == 0 {
-            break None; // SUCCESS: Pipe closed by CLOEXEC
-        } else if bytes == -1 {
-            if Errno::last() == Errno::EAGAIN {
-                if let Ok(WaitStatus::Exited(_, _)) | Ok(WaitStatus::Signaled(_, _, _)) =
-                    wait::waitpid(child, Some(WaitPidFlag::WNOHANG))
-                {
-                    return Err(anyhow!(Errno::last()).context("Child died during startup"));
+                    debug!(?status, "Unhandled status during bootstrap");
                 }
             }
         }
 
-        attempts += 1;
-        if attempts > 150 {
-            let _ = signal::kill(child, Signal::SIGKILL);
-
-            // Await the process so it doesn't become a zombie
-            let _ = wait::waitpid(child, None);
-
-            return Err(anyhow!(Errno::last()).context("No response from child (timeout)"));
-        }
-
-        thread::sleep(Duration::from_millis(2));
-    };
-
-    unsafe { libc::close(read_fd) };
-
-    Ok(startup_err)
+        Ok(captured_signals)
+    }
 }

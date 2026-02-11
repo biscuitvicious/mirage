@@ -5,7 +5,7 @@ use nix::sys::ptrace;
 use nix::sys::signal::Signal;
 use nix::sys::wait::{WaitStatus, waitpid};
 use nix::unistd::Pid;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::error::Error;
 use std::ffi::CString;
 use std::fmt::Debug;
@@ -15,6 +15,7 @@ use syscalls::Sysno;
 use syscalls::Sysno::*;
 use tracing::{debug, error, info, trace, warn};
 
+use crate::Data;
 use crate::{
     Service,
     tracee::{
@@ -26,7 +27,7 @@ use crate::{
         process::{self, Registers, TraceeProcess},
     },
     tracer::{
-        bootstrap::Bootstrap,
+        bootstrap::Handover,
         memory::track::TraceeMemoryArea,
         syscalls::{AutoResolveConfig, AutoResolveRule},
         vfs::{FsOp, Symlinks, VFS},
@@ -73,6 +74,13 @@ pub struct ProcessContext {
     pub pending_open_path: Option<PathBuf>,
     pub getdents_state: Option<(u64, u64, u64)>,
     pub scratch_area: Option<TraceeMemoryArea>,
+    pub pending_signals: VecDeque<Signal>,
+}
+
+#[derive(Data!, Debug)]
+pub enum ProcessRetention {
+    Alive,
+    Exited,
 }
 
 impl ProcessContext {
@@ -87,7 +95,14 @@ impl ProcessContext {
             pending_open_path: None,
             getdents_state: None,
             scratch_area: None,
+            pending_signals: VecDeque::new(),
         }
+    }
+
+    pub fn resume(&mut self) -> Result<()> {
+        let signal = self.pending_signals.pop_front();
+        ptrace::syscall(self.pid, signal)
+            .with_context(|| format!("Failed to resume {:?} (with signal: {:?}", self.pid, signal))
     }
 }
 
@@ -95,19 +110,24 @@ impl ProcessContext {
 pub struct Hypervisor {
     vfs: VFS,
     processes: HashMap<Pid, ProcessContext>,
-    root_child: Pid,
 }
 
 impl Hypervisor {
-    pub fn new(bootstrap: Bootstrap) -> Self {
-        match bootstrap {
-            Bootstrap::Success(root_child, vfs) => Self {
-                vfs,
-                processes: HashMap::new(),
-                root_child,
-            },
-            _ => panic!("Hypervisor::new must be initialized with Bootstrap::Success"),
-        }
+    pub fn new(handover: Handover) -> Self {
+        let Handover {
+            vfs,
+            tracee,
+            buffered_signals,
+        } = handover;
+
+        let mut processes = HashMap::new();
+
+        let mut root_ctx = ProcessContext::new(tracee);
+        root_ctx.pending_signals = buffered_signals.into();
+
+        processes.insert(root_ctx.pid, root_ctx);
+
+        Self { vfs, processes }
     }
 
     pub fn run(&mut self) -> Result<()> {
@@ -116,20 +136,29 @@ impl Hypervisor {
 
         info!("Bootstrapping...");
 
-        let tracee = TraceeProcess::new(self.root_child);
+        // Kickstart all initial processes (currently just the root)
+        for ctx in self.processes.values_mut() {
+            let options = ptrace::Options::PTRACE_O_EXITKILL
+                | ptrace::Options::PTRACE_O_TRACESYSGOOD
+                | ptrace::Options::PTRACE_O_TRACEEXEC
+                | ptrace::Options::PTRACE_O_TRACEFORK
+                | ptrace::Options::PTRACE_O_TRACEVFORK
+                | ptrace::Options::PTRACE_O_TRACECLONE
+                | ptrace::Options::PTRACE_O_TRACEEXIT;
 
-        self.processes
-            .insert(self.root_child, ProcessContext::new(tracee));
+            ptrace::setoptions(ctx.pid, options)
+                .with_context(|| format!("Failed to set ptrace options for {:?}", ctx.pid))?;
+
+            ctx.resume()?;
+        }
 
         info!("Active.");
-
-        ptrace::syscall(self.root_child, None)?;
 
         loop {
             let span = tracing::trace_span!("loop");
             let _enter = span.enter();
 
-            let status = match waitpid(None, None) {
+            let wait_status = match waitpid(None, None) {
                 Ok(s) => s,
                 Err(nix::Error::ECHILD) => {
                     info!("No children left (ECHILD). Exiting.");
@@ -138,15 +167,17 @@ impl Hypervisor {
                 Err(e) => bail!("failure occurred during process tracing: {}", e),
             };
 
-            trace!(?status, "Woken up after waitpid");
+            trace!(?wait_status, "Woken up by waitpid");
 
-            if let Some(pid) = status.pid() {
-                if let Err(e) = self.dispatch_wait_status(pid, status) {
+            if let Some(pid) = wait_status.pid() {
+                if let Err(e) = self.dispatch_wait_status(pid, wait_status) {
                     warn!(?pid, error = ?e, "error handling wait status");
                 }
             }
         }
+
         info!("All processes exited.");
+
         Ok(())
     }
 
@@ -159,24 +190,59 @@ impl Hypervisor {
             .remove(&pid)
             .unwrap_or_else(|| ProcessContext::new(TraceeProcess::new(pid)));
 
-        let res = self.handle_wait_status(&mut ctx, status);
+        let process_retention = self.handle_wait_status(&mut ctx, status);
 
-        match res {
-            Ok(keep) => {
-                if keep {
+        match process_retention {
+            Ok(ProcessRetention::Alive) => match ctx.resume() {
+                Ok(_) => {
                     self.processes.insert(pid, ctx);
                 }
+                Err(e) => {
+                    error!(?pid, error = ?e, "Failed to resume process. Killing and detaching.");
+                    let _ = nix::sys::signal::kill(pid, Signal::SIGKILL);
+                }
+            },
+            Ok(ProcessRetention::Exited) => {
+                // Process exited
             }
             Err(e) => {
-                debug!(error = ?e, "Error handling pid. Attempting emergency resume.");
-                // Emergency resume to prevent hanging the child
-                let _ = ptrace::syscall(pid, None);
+                error!(?pid, error = ?e, "Error handling wait status. Killing process.");
+                let _ = nix::sys::signal::kill(pid, Signal::SIGKILL);
+                return Err(e);
             }
         }
+
         Ok(())
     }
 
-    fn handle_wait_status(&mut self, ctx: &mut ProcessContext, status: WaitStatus) -> Result<bool> {
+    fn ptrace_event_from_i32(event: i32) -> Option<ptrace::Event> {
+        use ptrace::Event::*;
+        if event == PTRACE_EVENT_FORK as i32 {
+            Some(PTRACE_EVENT_FORK)
+        } else if event == PTRACE_EVENT_VFORK as i32 {
+            Some(PTRACE_EVENT_VFORK)
+        } else if event == PTRACE_EVENT_CLONE as i32 {
+            Some(PTRACE_EVENT_CLONE)
+        } else if event == PTRACE_EVENT_EXEC as i32 {
+            Some(PTRACE_EVENT_EXEC)
+        } else if event == PTRACE_EVENT_VFORK_DONE as i32 {
+            Some(PTRACE_EVENT_VFORK_DONE)
+        } else if event == PTRACE_EVENT_EXIT as i32 {
+            Some(PTRACE_EVENT_EXIT)
+        } else if event == PTRACE_EVENT_SECCOMP as i32 {
+            Some(PTRACE_EVENT_SECCOMP)
+        } else if event == PTRACE_EVENT_STOP as i32 {
+            Some(PTRACE_EVENT_STOP)
+        } else {
+            None
+        }
+    }
+
+    fn handle_wait_status(
+        &mut self,
+        ctx: &mut ProcessContext,
+        status: WaitStatus,
+    ) -> Result<ProcessRetention> {
         match status {
             WaitStatus::PtraceSyscall(_) => {
                 let span = tracing::debug_span!("syscall");
@@ -226,76 +292,67 @@ impl Hypervisor {
                 };
 
                 trace!("Triggering next syscall");
-                ptrace::syscall(ctx.pid, None)
-                    .with_context(|| format!("Failed to resume {:?} to next syscall", ctx.pid))?;
-
-                Ok(true)
+                Ok(ProcessRetention::Alive)
             }
 
-            WaitStatus::PtraceEvent(pid, _sig, event) => {
-                if event == ptrace::Event::PTRACE_EVENT_EXEC as i32 {
-                    info!("Exec successful");
-                } else if event == ptrace::Event::PTRACE_EVENT_EXIT as i32 {
-                    info!("Process exiting");
+            WaitStatus::PtraceEvent(_pid, _sig, event) => {
+                use ptrace::Event;
+                match Self::ptrace_event_from_i32(event) {
+                    Some(Event::PTRACE_EVENT_EXEC) => {
+                        info!("Exec successful");
+                    }
+                    Some(Event::PTRACE_EVENT_EXIT) => {
+                        info!("Process exiting");
 
-                    // Use this to clean up readdir sessions, etc.
-                } else {
-                    // For other events (fork/clone), just resume for now
-                    warn!(
-                        ?event,
-                        signal = ?_sig,
-                        "Unhandled ptrace event"
-                    );
+                        // Use this to clean up readdir sessions, etc.
+                    }
+                    _ => {
+                        warn!(
+                            ?event,
+                            signal = ?_sig,
+                            "Unhandled ptrace event"
+                        );
+                    }
                 }
 
-                ptrace::syscall(pid, None).with_context(|| {
-                    format!(
-                        "Failed to resume pid {:?} after ptrace event {:?}",
-                        pid, event
-                    )
-                })?;
-
-                Ok(true)
+                Ok(ProcessRetention::Alive)
             }
 
             WaitStatus::Stopped(_, Signal::SIGSYS) => {
-                let _ = ptrace::syscall(ctx.pid, None)
-                    .with_context(|| format!("Failed to deliver SIGSYS to {:?}", ctx.pid));
-                Ok(true)
+                // Treat SIGSYS as internal? Or crash? Assuming internal/handled by syscall logic elsewhere
+                // If not handled, we resume without signal (suppress)
+                Ok(ProcessRetention::Alive)
             }
 
             WaitStatus::Stopped(_, Signal::SIGTRAP) => {
-                let _ = ptrace::syscall(ctx.pid, None)
-                    .with_context(|| format!("Failed to deliver SIGTRAP to {:?}", ctx.pid));
-                Ok(true)
+                // Internal ptrace stop
+                Ok(ProcessRetention::Alive)
             }
 
             WaitStatus::Stopped(_, sig) => {
-                let _ = ptrace::syscall(ctx.pid, Some(sig)).with_context(|| {
-                    format!("Failed to deliver signal {:?} to {:?}", sig, ctx.pid)
-                });
-                Ok(true)
+                // Queue the signal instead of injecting immediately
+                debug!(?sig, "Queueing signal for injection");
+                ctx.pending_signals.push_back(sig);
+                Ok(ProcessRetention::Alive)
             }
 
             WaitStatus::Exited(_, code) => {
                 let span = tracing::info_span!("exited", pid = %ctx.pid, code);
                 let _enter = span.enter();
-                info!("PROCESS EXITED: {:?} ({})", ctx.pid, code);
-                Ok(false)
+                info!("PROCESS EXITED");
+                Ok(ProcessRetention::Exited)
             }
 
             WaitStatus::Signaled(_, signal, _) => {
-                warn!(signal = %signal, "💥 PROCESS KILLED");
-                Ok(false)
+                let span = tracing::info_span!("killed", pid = %ctx.pid, %signal);
+                let _enter = span.enter();
+                info!("PROCESS KILLED");
+                Ok(ProcessRetention::Exited)
             }
 
-            _ => {
-                warn!(status = ?status, "💥 UNEXPECTED STATUS");
-
-                let _ = ptrace::syscall(ctx.pid, None).with_context(|| {
-                    format!("Failed to resume {:?} after unexpected status", ctx.pid)
-                });
-                Ok(true)
+            unexpected_status => {
+                warn!(wait_status = ?unexpected_status, "UNEXPECTED WAIT STATUS");
+                Ok(ProcessRetention::Alive)
             }
         }
     }

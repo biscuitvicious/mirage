@@ -89,13 +89,13 @@ pub fn run_vec(args_vec: Vec<String>) -> Result<()> {
     let result = Bootstrap::new(vfs, workdir, args.cmd, args.args, args.keep_env)?.dispatch();
 
     match result {
-        Bootstrap::Success(_, _) => {
-            let mut hyperv = Hypervisor::new(result);
+        Ok(Bootstrap::Handover(success)) => {
+            let mut hyperv = Hypervisor::new(success);
             hyperv.run().context("Hypervisor exited with error")
         }
-        Bootstrap::Failure(e) => Err(e),
+        Err(e) => Err(e),
         _ => unreachable!(
-            "Bootstrap::dispatch returned unexpected state: {:?}",
+            "Invalid state: Bootstrap completed with unexpected state: {:?}",
             result
         ),
     }
