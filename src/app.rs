@@ -106,7 +106,9 @@ pub fn run_vec(args_vec: Vec<String>) -> Result<()> {
     }
 }
 
-fn parse_mounts(args: &Vec<String>) -> Result<Vec<(PathBuf, PathBuf, MountMode, Arc<File>)>> {
+fn parse_mounts(
+    args: &Vec<String>,
+) -> Result<Vec<(PathBuf, PathBuf, MountMode, Option<Arc<File>>)>> {
     let mut raw_sequence = Vec::new();
 
     let mut i = 1;
@@ -123,7 +125,7 @@ fn parse_mounts(args: &Vec<String>) -> Result<Vec<(PathBuf, PathBuf, MountMode, 
         i += 1;
     }
 
-    let mut mount_specs = Vec::new();
+    let mut mount_specs: Vec<(PathBuf, PathBuf, MountMode, Option<Arc<File>>)> = Vec::new();
     for entry in &raw_sequence {
         let specs_to_parse = if entry == "system" {
             vec![
@@ -157,13 +159,29 @@ fn parse_mounts(args: &Vec<String>) -> Result<Vec<(PathBuf, PathBuf, MountMode, 
                         };
 
                         // --- IMMEDIATE LOCKING ---
-                        let anchor = File::open(&canonical_host).with_context(|| {
-                            format!(
-                                "Failed to anchor mount point {:?} for guest path {:?}",
-                                canonical_host, guest_abs
-                            )
-                        })?;
-                        let anchor = Arc::new(anchor);
+                        let anchor = match File::open(&canonical_host) {
+                            Ok(f) => Some(Arc::new(f)),
+                            Err(e) => {
+                                if canonical_host.starts_with("/dev")
+                                    || canonical_host.starts_with("/proc")
+                                    || canonical_host.starts_with("/sys")
+                                {
+                                    tracing::warn!(
+                                        ?canonical_host,
+                                        error = ?e,
+                                        "Failed to anchor system mount point, proceeding without lock"
+                                    );
+                                    None
+                                } else {
+                                    return Err(e).with_context(|| {
+                                        format!(
+                                            "Failed to anchor mount point {:?} for guest path {:?}",
+                                            canonical_host, guest_abs
+                                        )
+                                    });
+                                }
+                            }
+                        };
 
                         mount_specs.push((canonical_host, guest_abs, mode, anchor));
                     }
@@ -184,7 +202,7 @@ fn parse_mounts(args: &Vec<String>) -> Result<Vec<(PathBuf, PathBuf, MountMode, 
     Ok(mount_specs)
 }
 
-fn build_vfs(mount_specs: Vec<(PathBuf, PathBuf, MountMode, Arc<File>)>) -> VFS {
+fn build_vfs(mount_specs: Vec<(PathBuf, PathBuf, MountMode, Option<Arc<File>>)>) -> VFS {
     let mut vfs = VFS::new();
 
     for (h, g, m, a) in mount_specs {
@@ -194,7 +212,7 @@ fn build_vfs(mount_specs: Vec<(PathBuf, PathBuf, MountMode, Arc<File>)>) -> VFS 
             mode = ?m,
             "Adding mount to VFS"
         );
-        vfs.add_mount(h, g, m, Some(a));
+        vfs.add_mount(h, g, m, a);
     }
     vfs
 }
@@ -255,7 +273,7 @@ fn parse_bind_mount(spec: &str) -> Result<Vec<(PathBuf, PathBuf, MountMode)>, St
     Ok(results)
 }
 
-fn validate_mounts(specs: &Vec<(PathBuf, PathBuf, MountMode, Arc<File>)>) -> Result<()> {
+fn validate_mounts(specs: &Vec<(PathBuf, PathBuf, MountMode, Option<Arc<File>>)>) -> Result<()> {
     // 1. Cross-device check: WorkDir must be on same device as Upper (RW)
     // (Simplified anchor check here or relying on setup)
 
@@ -348,15 +366,25 @@ mod tests {
 
     #[test]
     fn test_real_world_command_line() {
+        let tmp = tempfile::tempdir().unwrap();
+        let lower = tmp.path().join("lower");
+        let upper = tmp.path().join("upper");
+        let work = tmp.path().join("work");
+        let data = tmp.path().join("data");
+        std::fs::create_dir_all(&lower).unwrap();
+        std::fs::create_dir_all(&upper).unwrap();
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::create_dir_all(&data).unwrap();
+
         let args = vec![
             "mirage".to_string(),
             "-b".to_string(),
-            format!("{}:/:ro", "workspace/lower"),
+            format!("{}:/:ro", lower.display()),
             "-b".to_string(),
-            format!("{}:/:rw:{}", "workspace/upper", "workspace/work"),
+            format!("{}:/:rw:{}", upper.display(), work.display()),
             "-s".to_string(),
             "-b".to_string(),
-            format!("{}:/data", "data"),
+            format!("{}:/data", data.display()),
             "/bin/ls".to_string(),
             "-al".to_string(),
         ];
@@ -416,14 +444,16 @@ mod tests {
             PathBuf::from("/a"),
             PathBuf::from("/a"),
             MountMode::ReadWrite,
-            a.clone(),
+            Some(a.clone()),
         )];
         assert!(validate_mounts(&specs).is_ok());
     }
     #[test]
     fn test_resolve_initial_workdir_snap() -> anyhow::Result<()> {
+        crate::init_test_logging();
         let mut vfs = VFS::new();
-        let host_a = PathBuf::from("/tmp/a");
+        let tmp = tempfile::tempdir()?;
+        let host_a = tmp.path().join("a");
         let host_ab = host_a.join("b");
         let host_abc = host_ab.join("c");
 
@@ -440,9 +470,9 @@ mod tests {
             None,
         );
 
-        let original_cwd = std::env::current_dir()?;
-        std::fs::create_dir_all(&host_abc)?;
-        std::env::set_current_dir(&host_abc)?;
+        let original_cwd = std::env::current_dir().context("Failed to get original CWD")?;
+        std::fs::create_dir_all(&host_abc).context("Failed to create host_abc")?;
+        std::env::set_current_dir(&host_abc).context("Failed to set CWD to host_abc")?;
 
         let res = resolve_initial_workdir(&vfs, None);
 
@@ -454,12 +484,13 @@ mod tests {
             "Should snap to the deepest matching mount point"
         );
 
-        let _ = std::fs::remove_dir_all("/tmp/a");
+        let _ = std::fs::remove_dir_all(&host_a);
         Ok(())
     }
 
     #[test]
     fn test_resolve_initial_workdir_orphan() -> anyhow::Result<()> {
+        crate::init_test_logging();
         let mut vfs = VFS::new();
         // Host /jail is mapped to Guest /
         vfs.add_mount(
@@ -469,10 +500,12 @@ mod tests {
             None,
         );
 
-        // Host CWD is /tmp (completely outside /jail)
+        // Host CWD is outside /jail
+        let tmp = tempfile::tempdir()?;
+        let other = tmp.path().join("other");
         let original_cwd = std::env::current_dir()?;
-        std::fs::create_dir_all("/tmp/other")?;
-        std::env::set_current_dir("/tmp/other")?;
+        std::fs::create_dir_all(&other)?;
+        std::env::set_current_dir(&other)?;
 
         let res = resolve_initial_workdir(&vfs, None);
 
@@ -484,7 +517,7 @@ mod tests {
             "Orphaned host CWD should snap to guest root if it's overmounted"
         );
 
-        let _ = std::fs::remove_dir_all("/tmp/other");
+        let _ = std::fs::remove_dir_all(&other);
         Ok(())
     }
 }

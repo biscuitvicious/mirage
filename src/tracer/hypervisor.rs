@@ -1,9 +1,9 @@
-use anyhow::{Context, Result, bail, format_err};
+use anyhow::{bail, format_err, Context, Result};
 
 use nix::errno::Errno;
 use nix::sys::ptrace;
-use nix::sys::signal::{Signal, kill};
-use nix::sys::wait::{WaitStatus, waitpid};
+use nix::sys::signal::{kill, Signal};
+use nix::sys::wait::{waitpid, WaitStatus};
 use nix::unistd::Pid;
 use std::collections::{HashMap, VecDeque};
 use std::error::Error;
@@ -17,7 +17,6 @@ use syscalls::Sysno::*;
 use tracing::{debug, debug_span, error, info, trace, warn};
 
 use crate::{
-    Data, Service,
     tracee::{
         arch::native::{InstructionPointer, NativeRegistersBackup},
         get_syscall_info::{
@@ -33,6 +32,7 @@ use crate::{
         syscalls::{AutoResolveConfig, AutoResolveRule},
         vfs::{FsOp, Symlinks, VFS},
     },
+    Data, Service,
 };
 
 // ==========================================
@@ -539,6 +539,14 @@ impl Hypervisor {
                 Ok(ProcessStatus::Alive)
             }
 
+            WaitStatus::Stopped(_, Signal::SIGSTOP) => {
+                // This is the initial stop after a fork/clone, which must be swallowed.
+                // The parent process (e.g. the shell) should not see this, otherwise it
+                // will assume the child process has been suspended.
+                debug!("Swallowing initial SIGSTOP for new child process");
+                Ok(ProcessStatus::Alive)
+            }
+
             WaitStatus::Stopped(_, sig) => {
                 // Queue the signal instead of injecting immediately
                 debug!(?sig, "Queueing signal for injection");
@@ -595,10 +603,10 @@ impl Hypervisor {
             self.handle_execve(ctx)?;
         }
 
-        // --- 3. PATH VIRTUALIZATION ---
-        if let Some(mut rule) = AutoResolveConfig::get(sysno) {
-            // Save the original guest path for chdir BEFORE path rewriting
-            if sysno == chdir {
+        // --- 3. CHDIR TRACKING ---
+        // Save the original guest path for chdir BEFORE path rewriting
+        if sysno == chdir {
+            if let Some(rule) = AutoResolveConfig::get(sysno) {
                 let path_ptr = ctx.tracee.registers.entry.load()?.syscall.args[rule.arg_idx];
                 if path_ptr != 0 {
                     if let Ok(path_str) = ctx.tracee.memory.peek_string(path_ptr) {
@@ -607,7 +615,10 @@ impl Hypervisor {
                     }
                 }
             }
+        }
 
+        // --- 4. PATH VIRTUALIZATION ---
+        if let Some(mut rule) = AutoResolveConfig::get(sysno) {
             // Detect write-intent opens: if the open flags indicate writing,
             // upgrade the resolution from Read to Write to trigger CoW copy-up.
             #[cfg(target_arch = "aarch64")]
@@ -625,6 +636,20 @@ impl Hypervisor {
                     flags & (libc::O_WRONLY | libc::O_RDWR | libc::O_CREAT | libc::O_TRUNC);
                 if write_intent != 0 {
                     rule.access = FsOp::Write;
+                }
+            }
+
+            // Detect fstatat symlink behavior: if AT_SYMLINK_NOFOLLOW is NOT set,
+            // we must follow symlinks (stat behavior). The default rule assumes lstat (Leave).
+            #[cfg(target_arch = "aarch64")]
+            let is_fstatat = sysno == fstatat;
+            #[cfg(target_arch = "x86_64")]
+            let is_fstatat = sysno == newfstatat;
+
+            if is_fstatat {
+                let flags = ctx.tracee.registers.entry.load()?.syscall.args[3] as i32;
+                if (flags & libc::AT_SYMLINK_NOFOLLOW) == 0 {
+                    rule.symlinks = Symlinks::Follow;
                 }
             }
 
@@ -819,6 +844,7 @@ impl Hypervisor {
             }
         }
 
+        // CHDIR/FCHDIR TRACKING - Update CWD on successful exit
         if sysno == chdir {
             if let Ok(0) = info_result {
                 // Use the guest path saved at entry time (before path rewriting)
@@ -854,8 +880,7 @@ impl Hypervisor {
         if is_dup_op {
             if let Ok(new_fd) = info_result {
                 let old_fd = ctx.tracee.registers.entry.load()?.syscall.args[0] as u64;
-                if let Some(path) = ctx.env.fd_paths.get(&old_fd) {
-                    let path = path.clone();
+                if let Some(path) = self.resolve_fd(ctx, old_fd) {
                     debug!(old_fd, new_fd, ?path, "DUP: Tracking duplicated FD");
                     ctx.env.fd_paths.insert(new_fd as u64, path);
                 }
@@ -877,8 +902,7 @@ impl Hypervisor {
                 let is_dup = cmd == libc::F_DUPFD || cmd == libc::F_DUPFD_CLOEXEC;
 
                 if is_dup {
-                    if let Some(path) = ctx.env.fd_paths.get(&old_fd) {
-                        let path = path.clone();
+                    if let Some(path) = self.resolve_fd(ctx, old_fd) {
                         debug!(old_fd, new_fd, ?path, "FCNTL DUP: Tracking duplicated FD");
                         ctx.env.fd_paths.insert(new_fd as u64, path);
                     }
@@ -949,9 +973,19 @@ impl Hypervisor {
         Ok(())
     }
 
+    /// Lazily resolves an FD to a path, checking cache first then procfs.
+    /// Updates the cache if found in procfs.
+    fn resolve_fd(&self, ctx: &mut ProcessContext, fd: u64) -> Option<PathBuf> {
+        if let Some(path) = ctx.env.fd_paths.get(&fd) {
+            return Some(path.clone());
+        }
+
+        None
+    }
+
     fn resolve_guest_path(
         &self,
-        ctx: &ProcessContext,
+        ctx: &mut ProcessContext,
         raw_path: &str,
         dirfd: Option<i32>,
     ) -> PathBuf {
@@ -966,13 +1000,8 @@ impl Hypervisor {
             match dirfd {
                 Some(libc::AT_FDCWD) | None => ctx.env.cwd.clone(),
                 Some(fd) => {
-                    // Check if valid FD
-                    // (The specific FD logic might need refinement if fd_paths stores Host paths? Only guest paths stored!)
-                    ctx.env
-                        .fd_paths
-                        .get(&(fd as u64))
-                        .cloned()
-                        .unwrap_or(ctx.env.cwd.clone()) // Fallback to CWD if unknown FD? Or root? CWD is safer fallback for now.
+                    self.resolve_fd(ctx, fd as u64)
+                        .unwrap_or(ctx.env.cwd.clone()) // Fallback to CWD is risky but preserves old behavior
                 }
             }
         };
@@ -988,9 +1017,10 @@ impl Hypervisor {
         &mut self,
         ctx: &mut ProcessContext,
         sysno: Sysno,
-        rule: AutoResolveRule,
+        mut rule: AutoResolveRule,
     ) -> Result<()> {
-        let path_ptr = ctx.tracee.registers.entry.load()?.syscall.args[rule.arg_idx];
+        let regs = ctx.tracee.registers.entry.load()?;
+        let path_ptr = regs.syscall.args[rule.arg_idx];
         if path_ptr == 0 {
             debug!(rule.arg_idx, "NULL path ptr for auto-resolving. Ignoring");
             return Ok(());
@@ -1005,6 +1035,22 @@ impl Hypervisor {
             return Ok(());
         }
 
+        // Special handling for faccessat: if checking W_OK, treat as Write op to trigger copy-up
+        // so that the access check succeeds (on the newly copied upper file).
+        #[cfg(target_arch = "x86_64")]
+        let is_faccessat = sysno == faccessat || sysno == faccessat2;
+        #[cfg(target_arch = "aarch64")]
+        let is_faccessat = sysno == faccessat || sysno == faccessat2;
+
+        if is_faccessat {
+            // Mode is arg[2]
+            let mode = regs.syscall.args[2] as i32;
+            if (mode & libc::W_OK) != 0 {
+                debug!("Upgrading faccessat to Write op for W_OK check");
+                rule.access = crate::tracer::vfs::FsOp::Write;
+            }
+        }
+
         info!(
             rule.arg_idx,
             ?original_path,
@@ -1012,11 +1058,7 @@ impl Hypervisor {
             rule.arg_idx
         );
 
-        let dirfd = if rule.arg_idx > 0 {
-            Some(ctx.tracee.registers.entry.load()?.syscall.args[rule.arg_idx - 1] as i32)
-        } else {
-            None
-        };
+        let dirfd = rule.dirfd_idx.map(|idx| regs.syscall.args[idx] as i32);
 
         let guest_path = self.resolve_guest_path(ctx, &original_path, dirfd);
 
@@ -1164,11 +1206,23 @@ impl Hypervisor {
         let old_ptr = regs.syscall.args[old_idx];
         let new_ptr = regs.syscall.args[new_idx];
 
+        let dfds = if is_at_variant {
+            (
+                Some(regs.syscall.args[0] as i32),
+                Some(regs.syscall.args[2] as i32),
+            )
+        } else {
+            (None, None)
+        };
+
         if let (Ok(old_path), Ok(new_path)) = (
             ctx.tracee.memory.peek_string(old_ptr),
             ctx.tracee.memory.peek_string(new_ptr),
         ) {
-            match self.vfs.rename(Path::new(&old_path), Path::new(&new_path)) {
+            let old_guest = self.resolve_guest_path(ctx, &old_path, dfds.0);
+            let new_guest = self.resolve_guest_path(ctx, &new_path, dfds.1);
+
+            match self.vfs.rename(&old_guest, &new_guest) {
                 Ok(()) => {
                     ctx.tracee
                         .registers

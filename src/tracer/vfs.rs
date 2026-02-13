@@ -117,44 +117,11 @@ impl VFS {
         }
 
         let mut best_prefix: Option<PathBuf> = None;
-        let guest_str = guest_path.to_string_lossy();
-        let guest_bytes = guest_str.as_bytes();
-
         for (idx, m) in self.mounts.iter().enumerate() {
-            let m_guest_str = m.guest_path.to_string_lossy();
-            let m_guest_bytes = m_guest_str.as_bytes();
-
-            let is_match = if guest_bytes == m_guest_bytes {
-                trace!(mount_index = idx, "Exact byte match");
-                true
-            } else if guest_str.starts_with(m_guest_str.as_ref()) {
-                if m_guest_str == "/" {
-                    trace!(mount_index = idx, "Root mount match");
-                    true
-                } else {
-                    // Check if we're at a proper path boundary
-                    // "/work" should match "/work/file" but NOT "/workspace"
-                    let boundary_ok = guest_bytes.len() > m_guest_bytes.len()
-                        && guest_bytes.get(m_guest_bytes.len()) == Some(&b'/');
-                    trace!(
-                        mount_index = idx,
-                        boundary_ok = boundary_ok,
-                        len_diff = guest_bytes.len() - m_guest_bytes.len(),
-                        "Prefix match"
-                    );
-                    boundary_ok
-                }
-            } else {
-                trace!(
-                    mount_index = idx,
-                    guest_str = guest_str.as_ref(),
-                    mount_str = m_guest_str.as_ref(),
-                    "No match"
-                );
-                false
-            };
+            let is_match = guest_path.starts_with(&m.guest_path);
 
             if is_match {
+                trace!(mount_index = idx, mount_path = ?m.guest_path, "Match found");
                 match &best_prefix {
                     None => best_prefix = Some(m.guest_path.clone()),
                     Some(best) => {
@@ -163,6 +130,8 @@ impl VFS {
                         }
                     }
                 }
+            } else {
+                trace!(mount_index = idx, mount_path = ?m.guest_path, "No match");
             }
         }
 
@@ -455,6 +424,9 @@ impl VFS {
                 && (next_upper.exists() || next_upper.is_symlink())
             {
                 current_top = next_upper;
+                if !next_lower.as_os_str().is_empty() {
+                    found_lower_path = next_lower.clone();
+                }
 
                 // Opaque Directory Check
                 if current_top.is_dir() {
@@ -543,7 +515,7 @@ impl VFS {
                     is_virtual: false,
                 })
             } else if op == FsOp::Delete {
-                // ... (delete logic same as before, creating whiteout) ...
+                // Create a whiteout to hide the lower-layer file/dir
                 if let Some(filename) = current_top.file_name() {
                     let mut wh_name = std::ffi::OsString::from(".wh.");
                     wh_name.push(filename);
@@ -588,12 +560,36 @@ impl VFS {
                 })
             }
         } else {
-            Ok(ResolutionResult {
-                guest_path: original_path.to_path_buf(),
-                host_path: current_top,
-                suppress_syscall: false,
-                is_virtual: false,
-            })
+            // Path is fully in upper, or is a new path to be created in upper.
+            if op == FsOp::Delete && !found_lower_path.as_os_str().is_empty() {
+                let _ = if current_top.is_dir() {
+                    fs::remove_dir_all(&current_top)
+                } else {
+                    fs::remove_file(&current_top)
+                };
+
+                if let Some(filename) = current_top.file_name() {
+                    let mut wh_name = std::ffi::OsString::from(".wh.");
+                    wh_name.push(filename);
+                    if let Some(parent) = current_top.parent() {
+                        let _ = File::create(parent.join(wh_name));
+                    }
+                }
+
+                Ok(ResolutionResult {
+                    guest_path: original_path.to_path_buf(),
+                    host_path: PathBuf::new(),
+                    suppress_syscall: true,
+                    is_virtual: false,
+                })
+            } else {
+                Ok(ResolutionResult {
+                    guest_path: original_path.to_path_buf(),
+                    host_path: current_top,
+                    suppress_syscall: false,
+                    is_virtual: false,
+                })
+            }
         }
     }
 

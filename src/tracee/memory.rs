@@ -1,4 +1,3 @@
-use nix::sys::ptrace;
 use nix::sys::uio::RemoteIoVec;
 use nix::sys::uio::process_vm_readv;
 use nix::sys::uio::process_vm_writev;
@@ -45,6 +44,9 @@ impl TraceeMemory {
     }
 
     pub fn write_string(&self, addr: u64, s: &str) -> nix::Result<()> {
+        #[cfg(target_arch = "aarch64")]
+        let addr = addr & 0x00FF_FFFF_FFFF_FFFF;
+
         let mut bytes = s.as_bytes().to_vec();
         bytes.push(0);
 
@@ -56,24 +58,44 @@ impl TraceeMemory {
     }
 
     pub fn peek_word(&self, addr: u64) -> nix::Result<u64> {
-        let word = ptrace::read(self.pid, addr as *mut _)?;
-        Ok(word as u64)
+        #[cfg(target_arch = "aarch64")]
+        let addr = addr & 0x00FF_FFFF_FFFF_FFFF;
+
+        let bytes = self.read_mem(addr, 8)?;
+        if bytes.len() != 8 {
+            return Err(nix::Error::EFAULT);
+        }
+
+        let mut buf = [0u8; 8];
+        buf.copy_from_slice(&bytes);
+        Ok(u64::from_ne_bytes(buf))
     }
 
     pub fn peek_string(&self, addr: u64) -> nix::Result<String> {
+        // On AArch64, the top byte of the address may be used for tagging (TBI).
+        #[cfg(target_arch = "aarch64")]
+        let addr = addr & 0x00FF_FFFF_FFFF_FFFF;
+
         let mut current_addr = addr;
         let mut buffer = Vec::new();
+        let chunk_size = 256;
+
         loop {
-            let word = ptrace::read(self.pid, current_addr as *mut _)?;
-            let bytes = word.to_ne_bytes();
-            for b in bytes {
-                if b == 0 {
-                    return Ok(String::from_utf8_lossy(&buffer).into_owned());
-                }
-                buffer.push(b);
+            // process_vm_readv handles unaligned access correctly
+            let chunk = self.read_mem(current_addr, chunk_size)?;
+            if chunk.is_empty() {
+                break;
             }
-            current_addr += 8;
-            if buffer.len() > 1024 {
+
+            if let Some(pos) = chunk.iter().position(|&b| b == 0) {
+                buffer.extend_from_slice(&chunk[..pos]);
+                return Ok(String::from_utf8_lossy(&buffer).into_owned());
+            }
+
+            buffer.extend_from_slice(&chunk);
+            current_addr += chunk.len() as u64;
+
+            if buffer.len() > 4096 {
                 break;
             }
         }
@@ -97,20 +119,21 @@ impl TraceeMemory {
     }
 
     pub fn poke_word(&mut self, addr: u64, val: u64) -> nix::Result<usize> {
-        // ptrace on 64-bit Linux writes a 'word' (8 bytes) at a time
-        ptrace::write(self.pid, addr as *mut _, val as i64)?;
-        Ok(8)
+        #[cfg(target_arch = "aarch64")]
+        let addr = addr & 0x00FF_FFFF_FFFF_FFFF;
+
+        let bytes = val.to_ne_bytes();
+        self.write_mem(addr, &bytes)
     }
 
     pub fn poke_bytes(&mut self, addr: u64, bytes: &[u8]) -> nix::Result<usize> {
-        let mut write_addr = addr;
-        for chunk in bytes.chunks(8) {
-            let mut buf = [0u8; 8];
-            buf[..chunk.len()].copy_from_slice(chunk);
-            let word = u64::from_ne_bytes(buf);
-            ptrace::write(self.pid, write_addr as *mut _, word as i64)?;
-            write_addr += 8;
+        #[cfg(target_arch = "aarch64")]
+        let addr = addr & 0x00FF_FFFF_FFFF_FFFF;
+
+        let written = self.write_mem(addr, bytes)?;
+        if written != bytes.len() {
+            return Err(nix::Error::EFAULT);
         }
-        Ok((write_addr - addr) as usize)
+        Ok(written)
     }
 }

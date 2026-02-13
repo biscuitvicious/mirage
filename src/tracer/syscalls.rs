@@ -7,6 +7,7 @@ use crate::tracer::vfs::Symlinks;
 #[derive(Debug, Copy, Clone, Eq, PartialEq, Hash)]
 pub struct AutoResolveRule {
     pub arg_idx: usize,
+    pub dirfd_idx: Option<usize>,
     pub access: FsOp,
     pub symlinks: Symlinks,
 }
@@ -44,66 +45,84 @@ impl AutoResolveConfig {
 pub const AUTO_RESOLVE_RULES: LazyLock<AutoResolveConfig> = LazyLock::new(|| {
     let idx_0_read_only_follow_symlinks = AutoResolveRule {
         arg_idx: 0,
+        dirfd_idx: None,
         access: FsOp::Read,
         symlinks: Symlinks::Follow,
     };
 
     let _idx_0_read_only_leave_symlinks = AutoResolveRule {
         arg_idx: 0,
+        dirfd_idx: None,
         access: FsOp::Read,
         symlinks: Symlinks::Leave,
     };
 
     let idx_1_read_only_follow_symlinks = AutoResolveRule {
         arg_idx: 1,
+        dirfd_idx: Some(0),
         access: FsOp::Read,
         symlinks: Symlinks::Follow,
     };
 
     let idx_1_read_only_leave_symlinks = AutoResolveRule {
         arg_idx: 1,
+        dirfd_idx: Some(0),
         access: FsOp::Read,
         symlinks: Symlinks::Leave,
     };
 
-    let idx_1_mkdir_follow_symlinks = AutoResolveRule {
+    let _idx_1_mkdir_follow_symlinks = AutoResolveRule {
         arg_idx: 1,
+        dirfd_idx: Some(0),
         access: FsOp::Mkdir,
         symlinks: Symlinks::Follow,
     };
 
     let _idx_0_delete_leave_symlinks = AutoResolveRule {
         arg_idx: 0,
+        dirfd_idx: None,
         access: FsOp::Delete,
         symlinks: Symlinks::Leave,
     };
 
     let idx_1_delete_leave_symlinks = AutoResolveRule {
         arg_idx: 1,
+        dirfd_idx: Some(0),
         access: FsOp::Delete,
         symlinks: Symlinks::Leave,
     };
 
     let idx_2_write_leave_symlinks = AutoResolveRule {
         arg_idx: 2,
+        dirfd_idx: Some(1),
         access: FsOp::Write,
         symlinks: Symlinks::Leave,
     };
 
     let _idx_0_mkdir_follow_symlinks = AutoResolveRule {
         arg_idx: 0,
+        dirfd_idx: None,
         access: FsOp::Mkdir,
         symlinks: Symlinks::Follow,
     };
 
     let _idx_0_write_follow_symlinks = AutoResolveRule {
         arg_idx: 0,
+        dirfd_idx: None,
         access: FsOp::Write,
         symlinks: Symlinks::Follow,
     };
 
+    let idx_1_mkdir_leave_symlinks = AutoResolveRule {
+        arg_idx: 1,
+        dirfd_idx: Some(0),
+        access: FsOp::Mkdir,
+        symlinks: Symlinks::Leave,
+    };
+
     let idx_1_write_follow_symlinks = AutoResolveRule {
         arg_idx: 1,
+        dirfd_idx: Some(0),
         access: FsOp::Write,
         symlinks: Symlinks::Follow,
     };
@@ -111,12 +130,11 @@ pub const AUTO_RESOLVE_RULES: LazyLock<AutoResolveConfig> = LazyLock::new(|| {
     #[cfg(target_arch = "aarch64")]
     let config = AutoResolveConfig {
         assigned_rules: vec![
-            idx_0_read_only_follow_symlinks.assign_to(vec![chdir]),
-            idx_1_read_only_follow_symlinks
-                .assign_to(vec![openat, openat2, faccessat, faccessat2, statx]),
-            idx_1_write_follow_symlinks.assign_to(vec![fchmodat, fchownat]),
-            idx_1_read_only_leave_symlinks.assign_to(vec![readlinkat]),
-            idx_1_mkdir_follow_symlinks.assign_to(vec![mkdirat]),
+            idx_0_read_only_follow_symlinks.assign_to(vec![chdir, statfs]),
+            idx_1_read_only_follow_symlinks.assign_to(vec![openat, openat2, faccessat, faccessat2]),
+            idx_1_write_follow_symlinks.assign_to(vec![fchmodat, fchownat, utimensat]),
+            idx_1_read_only_leave_symlinks.assign_to(vec![readlinkat, fstatat, statx]),
+            idx_1_mkdir_leave_symlinks.assign_to(vec![mkdirat]),
             idx_1_delete_leave_symlinks.assign_to(vec![unlinkat]),
             idx_2_write_leave_symlinks.assign_to(vec![symlinkat]),
         ],
@@ -125,15 +143,15 @@ pub const AUTO_RESOLVE_RULES: LazyLock<AutoResolveConfig> = LazyLock::new(|| {
     #[cfg(target_arch = "x86_64")]
     let config = AutoResolveConfig {
         assigned_rules: vec![
-            idx_0_read_only_follow_symlinks.assign_to(vec![open, stat, chdir, access]),
+            idx_0_read_only_follow_symlinks.assign_to(vec![open, stat, chdir, access, statfs]),
             _idx_0_write_follow_symlinks.assign_to(vec![chmod, chown]),
             _idx_0_read_only_leave_symlinks.assign_to(vec![lstat, readlink]),
             idx_1_read_only_follow_symlinks
                 .assign_to(vec![openat, openat2, faccessat, faccessat2, statx]),
-            idx_1_write_follow_symlinks.assign_to(vec![fchmodat, fchownat]),
+            idx_1_write_follow_symlinks.assign_to(vec![fchmodat, fchownat, utimensat]),
             idx_1_read_only_leave_symlinks.assign_to(vec![newfstatat, readlinkat]),
             _idx_0_mkdir_follow_symlinks.assign_to(vec![mkdir]),
-            idx_1_mkdir_follow_symlinks.assign_to(vec![mkdirat]),
+            idx_1_mkdir_leave_symlinks.assign_to(vec![mkdirat]),
             _idx_0_delete_leave_symlinks.assign_to(vec![rmdir]),
             idx_1_delete_leave_symlinks.assign_to(vec![unlinkat]),
             idx_2_write_leave_symlinks.assign_to(vec![symlinkat]),
@@ -204,7 +222,7 @@ mod tests {
         let rule = AutoResolveConfig::get(Sysno::mkdirat).expect("mkdirat should be configured");
         assert_eq!(rule.arg_idx, 1);
         assert_eq!(rule.access, FsOp::Mkdir);
-        assert_eq!(rule.symlinks, Symlinks::Follow);
+        assert_eq!(rule.symlinks, Symlinks::Leave);
     }
 
     #[test]

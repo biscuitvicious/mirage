@@ -354,6 +354,10 @@ impl BootstrapForkParent {
         let mut root_ctx = ProcessContext::new(self.tracee);
         root_ctx.env.cwd = self.guest_workdir.clone();
 
+        // Populate initial file descriptors (inherited ones like stdin/stdout/stderr)
+        // so that fchdir and *at functions work correctly with inherited FDs.
+        self.populate_initial_fds(&mut root_ctx)?;
+
         // Run the monitor loop in the context and let it populate
         // `root_ctx.pending_signals` and potentially `root_ctx.scratch_area`
         // (e.g. after an async mmap completes).
@@ -372,6 +376,47 @@ impl BootstrapForkParent {
         }
     }
 
+    fn populate_initial_fds(&self, ctx: &mut ProcessContext) -> Result<()> {
+        let process = match procfs::process::Process::new(ctx.pid.as_raw()) {
+            Ok(p) => p,
+            Err(e) => {
+                tracing::warn!(
+                    ?e,
+                    "Failed to open process info via procfs during bootstrap"
+                );
+                return Ok(());
+            }
+        };
+
+        match process.fd() {
+            Ok(fds) => {
+                for fd_info in fds {
+                    match fd_info {
+                        Ok(fd) => {
+                            let raw_fd = fd.fd as u64;
+                            match fd.target {
+                                procfs::process::FDTarget::Path(path) => {
+                                    let guest_path = self.vfs.mask_path(&path).unwrap_or(path);
+                                    ctx.env.fd_paths.insert(raw_fd, guest_path);
+                                }
+                                _ => {
+                                    // Ignore non-path FDs (sockets, pipes, etc.) or handle them if needed later
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            tracing::warn!(?e, "Failed to read FD info");
+                        }
+                    }
+                }
+            }
+            Err(e) => {
+                tracing::warn!(?e, "Failed to read FDs from procfs");
+            }
+        }
+        Ok(())
+    }
+
     fn monitor_startup_ctx(&self, ctx: &mut ProcessContext) -> Result<()> {
         let span = info_span!("startup_loop", child_pid = ?ctx.tracee.pid);
         let _ = span.enter();
@@ -381,6 +426,7 @@ impl BootstrapForkParent {
         use BootstrapSupervisorState::*;
 
         let mut state = AwaitExecveSyscallExit;
+        let mut exec_detected = false;
 
         loop {
             ptrace::syscall(ctx.tracee.pid, next_injection).context(
@@ -407,11 +453,15 @@ impl BootstrapForkParent {
                                     "Failure loading registers for child process in startup monitor",
                                 )?;
 
-                                if exit_regs.syscall.try_sysno() == Some(Sysno::execve) {
-                                    // If execve failed, propagate the error.
-                                    exit_regs
-                                        .nix_result()
-                                        .context("Child process execve exited with failure")?;
+                                if exec_detected
+                                    || exit_regs.syscall.try_sysno() == Some(Sysno::execve)
+                                {
+                                    // If execve failed, propagate the error (only if we didn't get EVENT_EXEC which implies success)
+                                    if !exec_detected {
+                                        exit_regs
+                                            .nix_result()
+                                            .context("Child process execve exited with failure")?;
+                                    }
 
                                     info!(
                                         "Child process execve finished successfully, scheduling bootstrap mmap injection on next syscall"
@@ -492,6 +542,7 @@ impl BootstrapForkParent {
                     if event == ptrace::Event::PTRACE_EVENT_EXEC as i32 =>
                 {
                     debug!("PTRACE_EVENT_EXEC (child process execve success) detected");
+                    exec_detected = true;
                 }
 
                 WaitStatus::Stopped(_, sig) => {
@@ -519,6 +570,10 @@ impl BootstrapForkParent {
                     debug!(?status, "Unhandled status during bootstrap");
                 }
             }
+        }
+
+        if ctx.scratch_area.is_none() {
+            bail!("Child process terminated or failed before completing bootstrap handover");
         }
 
         Ok(())
