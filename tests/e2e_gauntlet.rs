@@ -843,3 +843,41 @@ mv: cannot move '/read_only.txt' to '/moved.txt': Read-only file system
 
     Ok(())
 }
+
+/// Tests that rmdir() works on logically empty directories (containing only whiteouts).
+/// This is a classic overlay/CoW edge case where the physical directory is NOT empty.
+#[test]
+#[serial]
+fn test_gauntlet_rmdir_logical_empty() -> Result<()> {
+    init_test_logging();
+    let gauntlet = Gauntlet::new();
+
+    // 1. Create a directory
+    let ec = gauntlet.run_command("mkdir -p /work/debug_dir", false);
+    assert_eq!(ec, 0);
+
+    // 2. Create a file in the lower layer physically
+    let lower_file = gauntlet.lower.join("debug_dir/file.txt");
+    fs::create_dir_all(lower_file.parent().unwrap())?;
+    fs::write(&lower_file, "lower")?;
+
+    // 3. Delete it via Mirage (creating whiteout in upper)
+    let ec = gauntlet.run_command("rm /work/debug_dir/file.txt", false);
+    assert_eq!(ec, 0);
+    assert!(gauntlet.upper.join("debug_dir/.wh.file.txt").exists());
+
+    // 4. Try rmdir (should physically fail with ENOTEMPTY, but Mirage should intercept and succeed)
+    let ec = gauntlet.run_command("rmdir /work/debug_dir", false);
+    assert_eq!(
+        ec, 0,
+        "rmdir should succeed logically even if physically non-empty due to whiteouts"
+    );
+
+    // Verify virtual removal - should have a whiteout for the directory itself in the upper layer root
+    assert!(
+        gauntlet.upper.join(".wh.debug_dir").exists(),
+        "Whiteout for directory should exist after virtual rmdir"
+    );
+
+    Ok(())
+}

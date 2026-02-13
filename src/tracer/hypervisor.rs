@@ -527,12 +527,15 @@ impl Hypervisor {
             // Detect write-intent opens: if the open flags indicate writing,
             // upgrade the resolution from Read to Write to trigger CoW copy-up.
             #[cfg(target_arch = "aarch64")]
-            let is_open = sysno == openat || sysno == openat2;
+            let (is_open, flags_idx) = (sysno == openat || sysno == openat2, 2);
             #[cfg(target_arch = "x86_64")]
-            let is_open = sysno == open || sysno == openat || sysno == openat2;
+            let (is_open, flags_idx) = if sysno == open {
+                (true, 1)
+            } else {
+                (sysno == openat || sysno == openat2, 2)
+            };
 
             if is_open && rule.access == FsOp::Read {
-                let flags_idx = if sysno == open { 1 } else { 2 };
                 let flags = ctx.tracee.registers.entry.load()?.syscall.args[flags_idx] as i32;
                 let write_intent =
                     flags & (libc::O_WRONLY | libc::O_RDWR | libc::O_CREAT | libc::O_TRUNC);
@@ -563,11 +566,11 @@ impl Hypervisor {
 
         // --- 6. RENAME VIRTUALIZATION ---
         #[cfg(target_arch = "x86_64")]
-        if sysno == rename {
-            self.handle_rename(ctx, sysno)?;
-        }
+        let is_rename = sysno == rename || sysno == renameat || sysno == renameat2;
+        #[cfg(target_arch = "aarch64")]
+        let is_rename = sysno == renameat || sysno == renameat2;
 
-        if sysno == renameat || sysno == renameat2 {
+        if is_rename {
             self.handle_rename(ctx, sysno)?;
         }
 
@@ -756,7 +759,12 @@ impl Hypervisor {
 
         // FD DUPLICATION TRACKING
         // dup, dup2, dup3
-        if sysno == dup || sysno == dup2 || sysno == dup3 {
+        #[cfg(target_arch = "x86_64")]
+        let is_dup_op = sysno == dup || sysno == dup2 || sysno == dup3;
+        #[cfg(target_arch = "aarch64")]
+        let is_dup_op = sysno == dup || sysno == dup3;
+
+        if is_dup_op {
             if let Ok(new_fd) = info_result {
                 let old_fd = ctx.tracee.registers.entry.load()?.syscall.args[0] as u64;
                 if let Some(path) = ctx.env.fd_paths.get(&old_fd) {
@@ -791,12 +799,21 @@ impl Hypervisor {
             }
         }
 
-        if sysno == unlinkat || sysno == rmdir {
+        #[cfg(target_arch = "x86_64")]
+        let is_rmdir_op = sysno == unlinkat || sysno == rmdir;
+        #[cfg(target_arch = "aarch64")]
+        let is_rmdir_op = sysno == unlinkat;
+
+        if is_rmdir_op {
             if let Err(err_code) = info_result {
                 if err_code == nix::errno::Errno::ENOTEMPTY as i32 as u64 {
                     debug!(?sysno, "Intercepting failed unlinkat/rmdir (ENOTEMPTY)");
 
+                    #[cfg(target_arch = "x86_64")]
                     let is_rmdir = sysno == rmdir;
+                    #[cfg(target_arch = "aarch64")]
+                    let is_rmdir = false;
+
                     let is_unlinkat_dir = if sysno == unlinkat {
                         // For unlinkat, we need to check if AT_REMOVEDIR flag was passed.
                         // Arguments are in entry registers.
@@ -807,7 +824,7 @@ impl Hypervisor {
                     };
 
                     if is_rmdir || is_unlinkat_dir {
-                        let path_ptr = if sysno == rmdir {
+                        let path_ptr = if is_rmdir {
                             ctx.tracee.registers.entry.load()?.syscall.args[0]
                         } else {
                             ctx.tracee.registers.entry.load()?.syscall.args[1]
@@ -1034,6 +1051,8 @@ impl Hypervisor {
     }
 
     fn handle_rename(&mut self, ctx: &mut ProcessContext, sys_nr: Sysno) -> Result<()> {
+        // renameat and renameat2 are universal. Legacy 'rename' (x86_64 only) is the only one
+        // where is_at_variant would be false.
         let is_at_variant = sys_nr == renameat || sys_nr == renameat2;
         let old_idx = if is_at_variant { 1 } else { 0 };
         let new_idx = if is_at_variant { 3 } else { 1 };

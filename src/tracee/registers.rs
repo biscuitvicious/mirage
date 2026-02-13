@@ -42,10 +42,10 @@ impl SyscallBoundary for SyscallEntry {
         native.sync_entry(regs);
     }
 
-    fn fixup_native(native: &mut NativeRegisters) {
+    fn fixup_native(_native: &mut NativeRegisters) {
         #[cfg(target_arch = "x86_64")]
         {
-            native.rax = native.orig_rax;
+            _native.rax = _native.orig_rax;
         }
     }
 
