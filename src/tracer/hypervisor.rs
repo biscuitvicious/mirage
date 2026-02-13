@@ -372,6 +372,37 @@ impl Hypervisor {
 
                         // Use this to clean up readdir sessions, etc.
                     }
+                    Some(
+                        Event::PTRACE_EVENT_FORK
+                        | Event::PTRACE_EVENT_VFORK
+                        | Event::PTRACE_EVENT_CLONE,
+                    ) => {
+                        // fork() duplicates the address space, so the parent's
+                        // mmap'd scratch region exists in the child at the same
+                        // virtual address. Pre-register the child with inherited
+                        // scratch area so it's ready before its first syscall.
+                        match ptrace::getevent(ctx.pid) {
+                            Ok(child_raw) => {
+                                let child_pid = Pid::from_raw(child_raw as i32);
+                                let mut child_ctx =
+                                    ProcessContext::new(TraceeProcess::new(child_pid));
+                                child_ctx.scratch_area = ctx.scratch_area;
+                                info!(
+                                    parent = %ctx.pid,
+                                    child = %child_pid,
+                                    scratch_inherited = ctx.scratch_area.is_some(),
+                                    "Child process registered with inherited scratch area"
+                                );
+                                self.processes.insert(child_pid, child_ctx);
+                            }
+                            Err(e) => {
+                                warn!(
+                                    error = ?e,
+                                    "Failed to get child PID from ptrace event"
+                                );
+                            }
+                        }
+                    }
                     _ => {
                         warn!(
                             ?event,
@@ -428,13 +459,13 @@ impl Hypervisor {
         let _enter = span.enter();
 
         // --- 0. SCRATCH AREA AUTO-ALLOCATION ---
+        // Every process must always have a scratch area. If one doesn't exist
+        // (e.g. forked child after exec), allocate unconditionally by hijacking
+        // this syscall entry for an mmap injection.
         if ctx.scratch_area.is_none() && ctx.env.pending_mmap_injection.is_none() {
-            let needs_scratch = AutoResolveConfig::get(sysno).is_some();
-            if needs_scratch {
-                info!(%sysno, "Syscall needs scratch area but none exists. Injecting mmap.");
-                ctx.inject_mmap(TracerScratchArea::SIZE_LIMIT.min, SyscallBoundary::Entry)?;
-                return Ok(());
-            }
+            info!(%sysno, "No scratch area. Injecting mmap.");
+            ctx.inject_mmap(TracerScratchArea::DEFAULT_SIZE, SyscallBoundary::Entry)?;
+            return Ok(());
         }
 
         // --- 1. MOCKING (Security Bypass) ---
@@ -452,7 +483,24 @@ impl Hypervisor {
         }
 
         // --- 3. PATH VIRTUALIZATION ---
-        if let Some(rule) = AutoResolveConfig::get(sysno) {
+        if let Some(mut rule) = AutoResolveConfig::get(sysno) {
+            // Detect write-intent opens: if the open flags indicate writing,
+            // upgrade the resolution from Read to Write to trigger CoW copy-up.
+            #[cfg(target_arch = "aarch64")]
+            let is_open = sysno == openat || sysno == openat2;
+            #[cfg(target_arch = "x86_64")]
+            let is_open = sysno == open || sysno == openat || sysno == openat2;
+
+            if is_open && rule.access == FsOp::Read {
+                let flags_idx = if sysno == open { 1 } else { 2 };
+                let flags = ctx.tracee.registers.entry.load()?.syscall.args[flags_idx] as i32;
+                let write_intent =
+                    flags & (libc::O_WRONLY | libc::O_RDWR | libc::O_CREAT | libc::O_TRUNC);
+                if write_intent != 0 {
+                    rule.access = FsOp::Write;
+                }
+            }
+
             self.auto_resolve_path_args(ctx, sysno, rule)?;
         }
 
@@ -479,7 +527,7 @@ impl Hypervisor {
             self.handle_rename(ctx, sysno)?;
         }
 
-        if sysno == renameat {
+        if sysno == renameat || sysno == renameat2 {
             self.handle_rename(ctx, sysno)?;
         }
 
@@ -773,8 +821,9 @@ impl Hypervisor {
     }
 
     fn handle_rename(&mut self, ctx: &mut ProcessContext, sys_nr: Sysno) -> Result<()> {
-        let old_idx = if sys_nr == renameat { 1 } else { 0 };
-        let new_idx = if sys_nr == renameat { 3 } else { 1 };
+        let is_at_variant = sys_nr == renameat || sys_nr == renameat2;
+        let old_idx = if is_at_variant { 1 } else { 0 };
+        let new_idx = if is_at_variant { 3 } else { 1 };
 
         let regs = ctx.tracee.registers.entry.load()?;
         let old_ptr = regs.syscall.args[old_idx];

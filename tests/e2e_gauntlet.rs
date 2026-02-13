@@ -145,7 +145,6 @@ impl Gauntlet {
 }
 
 #[test]
-#[ignore]
 #[serial]
 fn test_gauntlet_cow_workflow() {
     init_test_logging();
@@ -175,7 +174,6 @@ fn test_gauntlet_cow_workflow() {
 }
 
 #[test]
-#[ignore]
 #[serial]
 fn test_gauntlet_whiteout_semantics() {
     init_test_logging();
@@ -196,7 +194,6 @@ fn test_gauntlet_whiteout_semantics() {
 }
 
 #[test]
-#[ignore]
 #[serial]
 fn test_gauntlet_directory_ops() {
     init_test_logging();
@@ -219,7 +216,6 @@ fn test_gauntlet_directory_ops() {
 }
 
 #[test]
-#[ignore]
 #[serial]
 fn test_gauntlet_complex_shell_piping() {
     init_test_logging();
@@ -237,7 +233,6 @@ fn test_gauntlet_complex_shell_piping() {
 }
 
 #[test]
-#[ignore]
 #[serial]
 fn test_gauntlet_symlink_traversal() {
     init_test_logging();
@@ -254,7 +249,6 @@ fn test_gauntlet_symlink_traversal() {
 }
 
 #[test]
-#[ignore]
 #[serial]
 fn test_gauntlet_alpine_readonly_integrity() {
     init_test_logging();
@@ -273,7 +267,6 @@ fn test_gauntlet_alpine_readonly_integrity() {
 }
 
 #[test]
-#[ignore]
 #[serial]
 fn test_gauntlet_alpine_overlay_nesting() {
     init_test_logging();
@@ -293,7 +286,6 @@ fn test_gauntlet_alpine_overlay_nesting() {
 }
 
 #[test]
-#[ignore]
 #[serial]
 fn test_gauntlet_alpine_complex_symlink_chain() {
     init_test_logging();
@@ -311,7 +303,6 @@ fn test_gauntlet_alpine_complex_symlink_chain() {
 }
 
 #[test]
-#[ignore]
 #[serial]
 fn test_gauntlet_alpine_native_execution() -> Result<()> {
     init_test_logging();
@@ -324,11 +315,41 @@ fn test_gauntlet_alpine_native_execution() -> Result<()> {
     fs::create_dir(&host_data).unwrap();
     fs::write(host_data.join("secret.txt"), "host-secret").unwrap();
 
+    // Build VFS with guest root at "/" AND a bind mount for /data -> host_data
+    let mut vfs = gauntlet.create_vfs(Some(PathBuf::from("/")));
+    let data_anchor = Arc::new(File::open(&host_data).expect("Failed to anchor host_data"));
+    vfs.add_mount(
+        host_data.clone(),
+        PathBuf::from("/data"),
+        MountMode::ReadWrite,
+        Some(data_anchor),
+    );
+
     // Test: Run /bin/sh from ALPINE rootfs (not host).
     // Mirage should resolve /bin/sh and its loader within the extracted rootfs.
     let script = "/bin/ls /data && /bin/cat /data/secret.txt && echo 'pwned' > /data/pwned.txt && /bin/mkdir -p /home/test && /bin/touch /home/test/done";
 
-    gauntlet.run_command(script, true);
+    let shell = "/bin/sh";
+    let args = ["-c", script];
+
+    let bootstrap = Bootstrap::new(
+        vfs,
+        Path::new("/").to_path_buf(),
+        shell.to_string(),
+        args.map(str::to_string).into(),
+        false,
+    )
+    .expect("Failed to initialize bootstrap")
+    .dispatch();
+
+    match bootstrap {
+        Ok(Bootstrap::Handover(handover)) => {
+            let mut hyperv = Hypervisor::new(handover);
+            hyperv.run().expect("Hypervisor exited with error");
+        }
+        Err(e) => panic!("Bootstrap failed: {:?}", e),
+        _ => unreachable!("Bootstrap::dispatch returned unexpected state"),
+    }
 
     // Verify side effects
     assert_eq!(

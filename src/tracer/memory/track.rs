@@ -17,6 +17,8 @@ impl TracerScratchArea {
         max: 1 * MB,
     };
 
+    pub const DEFAULT_SIZE: usize = 128 * KB;
+
     pub fn new(tracee: TraceeProcess, address: u64, size: usize) -> Self {
         Self {
             tracee,

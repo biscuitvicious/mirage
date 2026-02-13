@@ -418,7 +418,7 @@ impl BootstrapForkParent {
                             if let Some(SyscallInfo::SyscallEntry { .. }) = &sys_info {
                                 debug!("Injected mmap syscall entry");
                                 ctx.inject_mmap(
-                                    TracerScratchArea::SIZE_LIMIT.min,
+                                    TracerScratchArea::DEFAULT_SIZE,
                                     SyscallBoundary::Entry,
                                 )?;
                                 state = AwaitMmapSyscallExit;
