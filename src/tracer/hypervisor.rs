@@ -82,6 +82,7 @@ pub struct VirtualEnvironment {
     pub pending_suppression: Option<Result<u64, u64>>,
     pub fd_paths: HashMap<u64, PathBuf>,
     pub pending_open_path: Option<PathBuf>,
+    pub pending_chdir_path: Option<PathBuf>,
     pub getdents_state: Option<(u64, u64, u64)>,
     pub pending_mmap_injection: Option<PendingMmapInjection>,
     pub cwd: PathBuf,
@@ -101,6 +102,7 @@ impl VirtualEnvironment {
             pending_suppression: None,
             fd_paths: HashMap::new(),
             pending_open_path: None,
+            pending_chdir_path: None,
             getdents_state: None,
             pending_mmap_injection: None,
             cwd: PathBuf::from("/"),
@@ -279,17 +281,51 @@ impl Hypervisor {
                     self.processes.insert(pid, ctx);
                 }
                 Err(e) => {
-                    error!(error = ?e, "Failed to resume process. Killing and detaching.");
-                    let _ = kill(pid, Signal::SIGKILL);
+                    // If ESRCH, the process is already gone — no action needed.
+                    if e.downcast_ref::<nix::Error>()
+                        .map_or(false, |err| *err == nix::Error::ESRCH)
+                    {
+                        debug!(?pid, "Resume failed with ESRCH. Process already gone.");
+                    } else {
+                        error!(error = ?e, "Failed to resume process. Force-resuming with SIGKILL.");
+                        // ptrace::cont delivers the signal AND resumes execution
+                        let _ = ptrace::cont(pid, Signal::SIGKILL);
+                    }
                 }
             },
             Ok(ProcessStatus::Exited) => {
                 info!("Process exited, detaching");
             }
             Err(e) => {
-                error!(error = ?e, "Error handling wait status. Killing process.");
+                // CRITICAL: The process is currently ptrace-stopped. A SIGKILL
+                // won't be delivered until we resume it. We MUST resume first,
+                // otherwise the process hangs forever as a zombie.
+                let is_eio = e
+                    .downcast_ref::<nix::Error>()
+                    .map_or(false, |err| *err == nix::Error::EIO);
+
+                if is_eio {
+                    // EIO means the process is likely exiting or gone.
+                    // Try to resume; if ESRCH, it's already dead.
+                    debug!(?pid, "EIO during wait status handling. Attempting resume.");
+                    match ptrace::syscall(pid, None) {
+                        Ok(_) => {
+                            // Still alive — re-insert so we handle its exit event.
+                            self.processes.insert(pid, ctx);
+                        }
+                        Err(_) => {
+                            debug!(?pid, "Resume after EIO failed. Process is gone.");
+                        }
+                    }
+                    return Ok(());
+                }
+
+                error!(error = ?e, "Error handling wait status. Resuming + killing.");
+                // Resume first so the pending SIGKILL is actually delivered.
+                let _ = ptrace::syscall(pid, None);
                 let _ = kill(pid, Signal::SIGKILL);
-                return Err(e);
+                // Don't propagate: let the main loop continue to drain other children.
+                warn!(?pid, "Process killed after error. Continuing.");
             }
         }
 
@@ -364,7 +400,7 @@ impl Hypervisor {
                         match regs.syscall.try_sysno() {
                             Some(s) => (s, Some(result)),
                             None => {
-                                error!(
+                                debug!(
                                     nr = regs.syscall.nr,
                                     "Unrecognized syscall exit. Resuming."
                                 );
@@ -398,7 +434,9 @@ impl Hypervisor {
                 use ptrace::Event;
                 match Self::ptrace_event_from_i32(event) {
                     Some(Event::PTRACE_EVENT_EXEC) => {
-                        info!("Exec successful");
+                        info!("Exec event detected, resetting process state");
+                        ctx.scratch_area = None;
+                        ctx.env.pending_mmap_injection = None;
                     }
                     Some(Event::PTRACE_EVENT_EXIT) => {
                         info!("Process exiting");
@@ -417,23 +455,27 @@ impl Hypervisor {
                         match ptrace::getevent(ctx.pid) {
                             Ok(child_raw) => {
                                 let child_pid = Pid::from_raw(child_raw as i32);
-                                let mut child_ctx =
-                                    ProcessContext::new(TraceeProcess::new(child_pid));
-                                child_ctx.scratch_area = ctx.scratch_area;
 
-                                // Inherit environment (CWD, open FDs) from parent
-                                // But reset transient syscall state
-                                // Whitelist-based inheritance (only CWD and FD map are persistent)
-                                child_ctx.env = VirtualEnvironment::inherit_from(&ctx.env);
+                                // CRITICAL: Only register the child if it hasn't been
+                                // seen yet. There's a race where the child's events
+                                // (exec, syscalls) arrive BEFORE the parent's FORK
+                                // event. In that case, the child already has a valid
+                                // context with its own scratch area and env state.
+                                // Overwriting it would corrupt the child's state.
+                                self.processes.entry(child_pid).or_insert_with(|| {
+                                    let mut child_ctx =
+                                        ProcessContext::new(TraceeProcess::new(child_pid));
+                                    child_ctx.scratch_area = ctx.scratch_area;
+                                    child_ctx.env = VirtualEnvironment::inherit_from(&ctx.env);
 
-                                info!(
-
-                                    parent = %ctx.pid,
-                                    child = %child_pid,
-                                    scratch_inherited = ctx.scratch_area.is_some(),
-                                    "Child process registered with inherited scratch area"
-                                );
-                                self.processes.insert(child_pid, child_ctx);
+                                    info!(
+                                        parent = %ctx.pid,
+                                        child = %child_pid,
+                                        scratch_inherited = ctx.scratch_area.is_some(),
+                                        "Child process registered with inherited state"
+                                    );
+                                    child_ctx
+                                });
                             }
                             Err(e) => {
                                 warn!(
@@ -524,6 +566,17 @@ impl Hypervisor {
 
         // --- 3. PATH VIRTUALIZATION ---
         if let Some(mut rule) = AutoResolveConfig::get(sysno) {
+            // Save the original guest path for chdir BEFORE path rewriting
+            if sysno == chdir {
+                let path_ptr = ctx.tracee.registers.entry.load()?.syscall.args[rule.arg_idx];
+                if path_ptr != 0 {
+                    if let Ok(path_str) = ctx.tracee.memory.peek_string(path_ptr) {
+                        let guest_path = self.resolve_guest_path(ctx, &path_str, None);
+                        ctx.env.pending_chdir_path = Some(guest_path);
+                    }
+                }
+            }
+
             // Detect write-intent opens: if the open flags indicate writing,
             // upgrade the resolution from Read to Write to trigger CoW copy-up.
             #[cfg(target_arch = "aarch64")]
@@ -634,6 +687,8 @@ impl Hypervisor {
             let result = ctx.tracee.registers.exit.load()?.nix_result();
             info!(?result, "EXECVE EXIT");
 
+            // Also cleared by PTRACE_EVENT_EXEC, but exec-exit can arrive
+            // without the event on some kernels. Defensive clear.
             ctx.scratch_area = None;
 
             match result {
@@ -735,12 +790,13 @@ impl Hypervisor {
 
         if sysno == chdir {
             if let Ok(0) = info_result {
-                let path_ptr = ctx.tracee.registers.entry.load()?.syscall.args[0];
-                if let Ok(path_str) = ctx.tracee.memory.peek_string(path_ptr) {
-                    let new_cwd = self.resolve_guest_path(ctx, &path_str, None);
-                    info!(?new_cwd, "CHDIR: Updating CWD");
-                    ctx.env.cwd = new_cwd;
+                // Use the guest path saved at entry time (before path rewriting)
+                if let Some(guest_path) = ctx.env.pending_chdir_path.take() {
+                    info!(?guest_path, "CHDIR: Updating CWD from saved guest path");
+                    ctx.env.cwd = guest_path;
                 }
+            } else {
+                ctx.env.pending_chdir_path = None;
             }
         }
         if sysno == fchdir {
@@ -939,16 +995,32 @@ impl Hypervisor {
 
         let resolved_path = match res {
             Ok(p) => p,
-            Err(e) if e.kind() == io::ErrorKind::ReadOnlyFilesystem => {
-                info!(?guest_path, "READ-ONLY FILESYSTEM ERROR. SUPPRESSING.");
+            Err(e) => {
+                // Map VFS errors to proper errno values for the guest.
+                // We must NOT propagate these as fatal errors — doing so kills
+                // the guest process via the ptrace error handler.
+                let errno = match e.kind() {
+                    io::ErrorKind::NotFound => libc::ENOENT,
+                    io::ErrorKind::PermissionDenied => libc::EACCES,
+                    io::ErrorKind::AlreadyExists => libc::EEXIST,
+                    io::ErrorKind::ReadOnlyFilesystem => libc::EROFS,
+                    _ => {
+                        if let Some(raw) = e.raw_os_error() {
+                            raw
+                        } else {
+                            warn!(?guest_path, error = ?e, "Unmapped VFS error, returning EIO");
+                            libc::EIO
+                        }
+                    }
+                };
+                debug!(?guest_path, errno, error = ?e, "VFS resolve error, suppressing with errno");
                 ctx.tracee
                     .registers
                     .entry
                     .with(|r| r.syscall.set_sysno(getpid))?;
-                ctx.env.pending_suppression = Some(Err(libc::EROFS as u64));
+                ctx.env.pending_suppression = Some(Err(errno as u64));
                 return Ok(());
             }
-            Err(e) => return Err(e.into()),
         };
 
         info!(?resolved_path, "PATH RESOLVED");
@@ -1073,20 +1145,12 @@ impl Hypervisor {
                         .with(|r| r.syscall.set_sysno(getpid))?;
                     ctx.env.pending_suppression = Some(Ok(0));
                 }
-                Err(e) if e.kind() == io::ErrorKind::ReadOnlyFilesystem => {
-                    ctx.tracee
-                        .registers
-                        .entry
-                        .with(|r| r.syscall.set_sysno(getpid))?;
-                    ctx.env.pending_suppression = Some(Err(libc::EROFS as u64));
-                }
                 Err(e) => {
-                    // For now, let other errors through or fail?
-                    // Safe path is to suppress and return the actual error kind if we can map it.
                     let errno = match e.kind() {
                         io::ErrorKind::NotFound => libc::ENOENT,
                         io::ErrorKind::PermissionDenied => libc::EACCES,
-                        _ => libc::EIO,
+                        io::ErrorKind::ReadOnlyFilesystem => libc::EROFS,
+                        _ => e.raw_os_error().unwrap_or(libc::EIO),
                     };
                     ctx.tracee
                         .registers

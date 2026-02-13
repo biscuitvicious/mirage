@@ -613,8 +613,11 @@ impl VFS {
 
     pub fn mask_path(&self, host_path: &Path) -> Option<PathBuf> {
         let mut best_match: Option<(&MountEntry, PathBuf)> = None;
+        let host_path = normalize_path(host_path);
+
         for m in &self.mounts {
-            if let Ok(rel) = host_path.strip_prefix(&m.host_path) {
+            let m_host = normalize_path(&m.host_path);
+            if let Ok(rel) = host_path.strip_prefix(&m_host) {
                 let guest = m.guest_path.join(rel);
                 match &best_match {
                     None => best_match = Some((m, guest)),
@@ -689,9 +692,9 @@ impl VFS {
 
                     for entry in dir.flatten() {
                         let name = entry.file_name().to_string_lossy().into_owned();
-                        if name == ".wh..wh..opq" {
+                        if name == ".wh..wh..opq" || name.starts_with(".mirage_") {
                             continue;
-                        } // Hide marker from output
+                        } // Hide marker and internal files from output
 
                         if name.starts_with(".wh.") {
                             whiteouts.insert(name[4..].to_string());
@@ -881,8 +884,14 @@ impl VFS {
         };
 
         if !upper_path.exists() {
-            // If it doesn't exist in upper, we can just create a whiteout
-            // (assuming it exists in lower, otherwise why are we called?)
+            // If it doesn't exist in upper, we can just jump to whiteout creation
+            debug!(
+                ?upper_path,
+                "rmdir_virtual: upper path doesn't exist, skipping scan"
+            );
+        } else if !upper_path.is_dir() {
+            debug!(?upper_path, "rmdir_virtual: upper path is not a directory");
+            return Err(io::Error::from_raw_os_error(libc::ENOTDIR));
         } else {
             // 2. Scan upper directory to fail if real files exist
             //    and collect whiteouts to delete.
@@ -897,20 +906,26 @@ impl VFS {
                 }
 
                 if name.starts_with(".wh.") {
+                    // This includes standard whiteouts and .wh..wh..opq
+                    whiteouts_to_delete.push(entry.path());
+                } else if name.starts_with(".mirage_") {
+                    // Internal transient files should also be cleaned up
                     whiteouts_to_delete.push(entry.path());
                 } else {
                     // Start of non-whiteout file -> Directory not empty!
-                    // (Even if it's a directory, we don't recurse)
+                    debug!(?name, path = ?upper_path, "rmdir_virtual: directory not empty (found real file)");
                     return Err(io::Error::from_raw_os_error(libc::ENOTEMPTY));
                 }
             }
 
-            // 3. Delete all whiteouts
+            // 3. Delete all whiteouts / internal files
             for wh in whiteouts_to_delete {
+                debug!(?wh, "rmdir_virtual: cleaning up internal/whiteout file");
                 fs::remove_file(wh)?;
             }
 
             // 4. Remove the now-empty upper directory
+            debug!(path = ?upper_path, "rmdir_virtual: removing upper directory");
             fs::remove_dir(&upper_path)?;
         }
 

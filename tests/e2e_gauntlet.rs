@@ -881,3 +881,54 @@ fn test_gauntlet_rmdir_logical_empty() -> Result<()> {
 
     Ok(())
 }
+
+/// A heavy load test that spawns many concurrent processes performing
+/// intensive filesystem operations to stress the orchestrator and VFS.
+#[test]
+#[serial]
+fn test_gauntlet_stress_heavy_filesystem() -> Result<()> {
+    init_test_logging();
+    let gauntlet = Gauntlet::new();
+
+    // 50 concurrent workers with per-PID failure tracking
+    let script = r#"
+stress_worker() {
+    ID=$1
+    DIR="/work/stress_$ID"
+    mkdir -p "$DIR/a/b/c" || exit 1
+    echo "data_$ID" > "$DIR/file.txt" || exit 1
+    grep -q "data_$ID" "$DIR/file.txt" || exit 1
+    mv "$DIR/file.txt" "$DIR/moved.txt" || exit 1
+    rm "$DIR/moved.txt" || exit 1
+    rmdir "$DIR/a/b/c" "$DIR/a/b" "$DIR/a" "$DIR" || exit 1
+}
+
+FAIL=0
+PIDS=""
+for i in $(seq 1 100); do
+    stress_worker $i &
+    PIDS="$PIDS $!"
+done
+
+for p in $PIDS; do
+    if ! wait $p; then
+        echo "Worker PID $p failed!" >&2
+        FAIL=1
+    fi
+done
+
+if [ "$FAIL" = "1" ]; then
+    echo "Some workers failed." >&2
+    exit 1
+fi
+echo "All 100 stress workers completed successfully."
+"#;
+
+    let exit_code = gauntlet.run_command(script, false);
+    assert_eq!(
+        exit_code, 0,
+        "Stress test failed! Check logs for worker errors."
+    );
+
+    Ok(())
+}
