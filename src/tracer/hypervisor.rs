@@ -456,26 +456,57 @@ impl Hypervisor {
                             Ok(child_raw) => {
                                 let child_pid = Pid::from_raw(child_raw as i32);
 
-                                // CRITICAL: Only register the child if it hasn't been
-                                // seen yet. There's a race where the child's events
+                                // CRITICAL: There's a race where the child's events
                                 // (exec, syscalls) arrive BEFORE the parent's FORK
-                                // event. In that case, the child already has a valid
-                                // context with its own scratch area and env state.
-                                // Overwriting it would corrupt the child's state.
-                                self.processes.entry(child_pid).or_insert_with(|| {
-                                    let mut child_ctx =
-                                        ProcessContext::new(TraceeProcess::new(child_pid));
-                                    child_ctx.scratch_area = ctx.scratch_area;
-                                    child_ctx.env = VirtualEnvironment::inherit_from(&ctx.env);
+                                // event. Handle both cases:
+                                use std::collections::hash_map::Entry;
+                                match self.processes.entry(child_pid) {
+                                    Entry::Vacant(slot) => {
+                                        // Normal case: child hasn't been seen yet.
+                                        let mut child_ctx =
+                                            ProcessContext::new(TraceeProcess::new(child_pid));
+                                        child_ctx.scratch_area = ctx.scratch_area;
+                                        child_ctx.env = VirtualEnvironment::inherit_from(&ctx.env);
 
-                                    info!(
-                                        parent = %ctx.pid,
-                                        child = %child_pid,
-                                        scratch_inherited = ctx.scratch_area.is_some(),
-                                        "Child process registered with inherited state"
-                                    );
-                                    child_ctx
-                                });
+                                        info!(
+                                            parent = %ctx.pid,
+                                            child = %child_pid,
+                                            scratch_inherited = ctx.scratch_area.is_some(),
+                                            "Child process registered with inherited state"
+                                        );
+                                        slot.insert(child_ctx);
+                                    }
+                                    Entry::Occupied(mut slot) => {
+                                        // Race case: child arrived first and got a default
+                                        // ProcessContext. Merge inheritable state from parent
+                                        // (CWD, fd_paths) if the child hasn't modified them.
+                                        let child_ctx = slot.get_mut();
+
+                                        // Only inherit CWD if child hasn't changed it yet
+                                        if child_ctx.env.cwd == PathBuf::from("/")
+                                            && ctx.env.cwd != PathBuf::from("/")
+                                        {
+                                            child_ctx.env.cwd = ctx.env.cwd.clone();
+                                        }
+
+                                        // Merge FD paths: only add parent FDs that child hasn't already opened/changed
+                                        for (fd, path) in &ctx.env.fd_paths {
+                                            child_ctx
+                                                .env
+                                                .fd_paths
+                                                .entry(*fd)
+                                                .or_insert_with(|| path.clone());
+                                        }
+
+                                        info!(
+                                            parent = %ctx.pid,
+                                            child = %child_pid,
+                                            cwd = %child_ctx.env.cwd.display(),
+                                            fd_count = child_ctx.env.fd_paths.len(),
+                                            "Late parent event: merged inherited state into existing child"
+                                        );
+                                    }
+                                }
                             }
                             Err(e) => {
                                 warn!(

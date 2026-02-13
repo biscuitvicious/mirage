@@ -237,24 +237,10 @@ impl VFS {
             const MAX_ITERATIONS: usize = 40;
 
             if loop_count > MAX_ITERATIONS {
-                return Err(io::Error::new(
-                    io::ErrorKind::Other,
-                    format!(
-                        "Resolution depth limit exceeded (too many symlinks or nested mounts): {} (original path {:?})",
-                        MAX_ITERATIONS,
-                        guest_path.display()
-                    ),
-                ));
+                return Err(io::Error::from_raw_os_error(libc::ELOOP));
             }
             if current_guest.as_os_str().len() > MAX_PATH_LENGTH {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    format!(
-                        "Resulting path name exceeded max length: {} (original path: {:?})",
-                        MAX_PATH_LENGTH,
-                        guest_path.display()
-                    ),
-                ));
+                return Err(io::Error::from_raw_os_error(libc::ENAMETOOLONG));
             }
 
             loop_count += 1;
