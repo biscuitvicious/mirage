@@ -38,6 +38,9 @@ pub struct Args {
     #[arg(short, long)]
     verbose: bool,
 
+    #[arg(short = 'w', long)]
+    work_dir: Option<String>,
+
     /// Command to run
     #[arg(required = true)]
     cmd: String,
@@ -83,8 +86,9 @@ pub fn run_vec(args_vec: Vec<String>) -> Result<()> {
     info!(mount_specs = ?mount_specs, "Parsed mounts");
 
     let vfs = build_vfs(mount_specs);
+    let workdir = resolve_initial_workdir(&vfs, args.work_dir.as_deref());
 
-    let workdir = Path::new("/").to_path_buf();
+    info!(?workdir, "Selected initial working directory");
 
     let result = Bootstrap::new(vfs, workdir, args.cmd, args.args, args.keep_env)?.dispatch();
 
@@ -297,9 +301,49 @@ fn validate_mounts(specs: &Vec<(PathBuf, PathBuf, MountMode, Arc<File>)>) -> Res
     Ok(())
 }
 
+pub fn resolve_initial_workdir(vfs: &VFS, args_work_dir: Option<&str>) -> PathBuf {
+    if let Some(wd) = args_work_dir {
+        return PathBuf::from(wd);
+    }
+
+    let host_cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
+
+    // Snap to the "Best" guest path:
+    // 1. Try to find the deepest host-based mapping.
+    let mut deepest_mount: Option<&crate::tracer::vfs::MountEntry> = None;
+    for m in &vfs.mounts {
+        if host_cwd.starts_with(&m.host_path) {
+            match deepest_mount {
+                None => deepest_mount = Some(m),
+                Some(best)
+                    if m.host_path.components().count() > best.host_path.components().count() =>
+                {
+                    deepest_mount = Some(m);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    if let Some(m) = deepest_mount {
+        return m.guest_path.clone();
+    }
+
+    // 2. If no host-based match found, but we have overmounted the guest root ("/"),
+    //    then logically we are "lost outside the jail" and should snap to "/".
+    let has_root_mount = vfs.mounts.iter().any(|m| m.guest_path == Path::new("/"));
+    if has_root_mount {
+        return PathBuf::from("/");
+    }
+
+    // 3. Fallback: Transparent Mode (stay at host CWD).
+    host_cwd
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tracer::vfs::MountMode;
 
     #[test]
     fn test_real_world_command_line() {
@@ -374,5 +418,72 @@ mod tests {
             a.clone(),
         )];
         assert!(validate_mounts(&specs).is_ok());
+    }
+    #[test]
+    fn test_resolve_initial_workdir_snap() -> anyhow::Result<()> {
+        let mut vfs = VFS::new();
+        let host_a = PathBuf::from("/tmp/a");
+        let host_ab = host_a.join("b");
+        let host_abc = host_ab.join("c");
+
+        vfs.add_mount(
+            host_a.clone(),
+            PathBuf::from("/mnt1"),
+            MountMode::ReadOnly,
+            None,
+        );
+        vfs.add_mount(
+            host_ab.clone(),
+            PathBuf::from("/mnt2"),
+            MountMode::ReadOnly,
+            None,
+        );
+
+        let original_cwd = std::env::current_dir()?;
+        std::fs::create_dir_all(&host_abc)?;
+        std::env::set_current_dir(&host_abc)?;
+
+        let res = resolve_initial_workdir(&vfs, None);
+
+        std::env::set_current_dir(original_cwd)?;
+
+        assert_eq!(
+            res,
+            PathBuf::from("/mnt2"),
+            "Should snap to the deepest matching mount point"
+        );
+
+        let _ = std::fs::remove_dir_all("/tmp/a");
+        Ok(())
+    }
+
+    #[test]
+    fn test_resolve_initial_workdir_orphan() -> anyhow::Result<()> {
+        let mut vfs = VFS::new();
+        // Host /jail is mapped to Guest /
+        vfs.add_mount(
+            PathBuf::from("/jail"),
+            PathBuf::from("/"),
+            MountMode::ReadOnly,
+            None,
+        );
+
+        // Host CWD is /tmp (completely outside /jail)
+        let original_cwd = std::env::current_dir()?;
+        std::fs::create_dir_all("/tmp/other")?;
+        std::env::set_current_dir("/tmp/other")?;
+
+        let res = resolve_initial_workdir(&vfs, None);
+
+        std::env::set_current_dir(original_cwd)?;
+
+        assert_eq!(
+            res,
+            PathBuf::from("/"),
+            "Orphaned host CWD should snap to guest root if it's overmounted"
+        );
+
+        let _ = std::fs::remove_dir_all("/tmp/other");
+        Ok(())
     }
 }

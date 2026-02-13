@@ -71,6 +71,7 @@ impl Display for StartupStage {
 pub struct BootstrapInit {
     pub vfs: VFS,
     pub host_workdir: PathBuf,
+    pub guest_workdir: PathBuf,
     pub c_host_cmd: CString,
     pub argv: Vec<CString>,
     pub envp: Vec<CString>,
@@ -90,6 +91,7 @@ pub struct BootstrapForkParent {
     pub tracee: TraceeProcess,
     pub read_error_fd: i32,
     pub vfs: VFS,
+    pub guest_workdir: PathBuf,
 }
 
 #[derive(Debug)]
@@ -117,7 +119,8 @@ impl Bootstrap {
         let (c_cmd, c_argv, c_envp) = Self::build_execv_arguments(cmd, args, keep_env)?;
 
         let resolved_workdir = vfs
-            .resolve(&workdir, FsOp::Read, Symlinks::Leave, None)?
+            .resolve(&workdir, FsOp::Read, Symlinks::Leave, None)
+            .with_context(|| format!("Failed to resolve workdir {:?}", workdir))?
             .host_path;
 
         let c_resolved_command = into_c_string(
@@ -126,7 +129,8 @@ impl Bootstrap {
                 FsOp::Read,
                 Symlinks::Follow,
                 None,
-            )?
+            )
+            .with_context(|| format!("Failed to resolve command {:?}", c_cmd))?
             .host_path
             .to_string_lossy()
             .into_owned(),
@@ -135,6 +139,7 @@ impl Bootstrap {
         Ok(Bootstrap::Init(BootstrapInit {
             vfs,
             host_workdir: resolved_workdir,
+            guest_workdir: workdir,
             c_host_cmd: c_resolved_command,
             argv: c_argv,
             envp: c_envp,
@@ -216,6 +221,7 @@ impl BootstrapInit {
                     tracee: TraceeProcess::new(child),
                     read_error_fd,
                     vfs: self.vfs,
+                    guest_workdir: self.guest_workdir,
                 })
                 .dispatch()
             }
@@ -346,6 +352,7 @@ impl BootstrapForkParent {
         //    monitor to schedule async injections and finalize them while the
         //    tracee is still under bootstrap control.
         let mut root_ctx = ProcessContext::new(self.tracee);
+        root_ctx.env.cwd = self.guest_workdir.clone();
 
         // Run the monitor loop in the context and let it populate
         // `root_ctx.pending_signals` and potentially `root_ctx.scratch_area`

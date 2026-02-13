@@ -7,7 +7,10 @@ fn main() -> anyhow::Result<()> {
         .with_default_directive(LevelFilter::INFO.into())
         .from_env_lossy();
 
-    let file = File::options().append(true).open("mirage.log")?;
+    let file = File::options()
+        .append(true)
+        .create(true)
+        .open("mirage.log")?;
 
     tracing_subscriber::fmt()
         .with_env_filter(env_filter)

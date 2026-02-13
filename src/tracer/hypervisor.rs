@@ -83,6 +83,13 @@ pub struct VirtualEnvironment {
     pub pending_open_path: Option<PathBuf>,
     pub getdents_state: Option<(u64, u64, u64)>,
     pub pending_mmap_injection: Option<PendingMmapInjection>,
+    pub cwd: PathBuf,
+}
+
+impl Default for VirtualEnvironment {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl VirtualEnvironment {
@@ -95,6 +102,17 @@ impl VirtualEnvironment {
             pending_open_path: None,
             getdents_state: None,
             pending_mmap_injection: None,
+            cwd: PathBuf::from("/"),
+        }
+    }
+
+    /// Whitelist-based inheritance for fork/clone.
+    /// Only persistent state (CWD, open FDs) is preserved.
+    pub fn inherit_from(parent: &Self) -> Self {
+        Self {
+            cwd: parent.cwd.clone(),
+            fd_paths: parent.fd_paths.clone(),
+            ..Self::default()
         }
     }
 }
@@ -387,7 +405,14 @@ impl Hypervisor {
                                 let mut child_ctx =
                                     ProcessContext::new(TraceeProcess::new(child_pid));
                                 child_ctx.scratch_area = ctx.scratch_area;
+
+                                // Inherit environment (CWD, open FDs) from parent
+                                // But reset transient syscall state
+                                // Whitelist-based inheritance (only CWD and FD map are persistent)
+                                child_ctx.env = VirtualEnvironment::inherit_from(&ctx.env);
+
                                 info!(
+
                                     parent = %ctx.pid,
                                     child = %child_pid,
                                     scratch_inherited = ctx.scratch_area.is_some(),
@@ -617,6 +642,9 @@ impl Hypervisor {
                 let result = ctx.tracee.registers.exit.load()?.nix_result();
                 match result {
                     Ok(fd) => {
+                        // Track the FD -> Path mapping for readdir virtualization
+                        ctx.env.fd_paths.insert(fd as u64, path.clone());
+
                         info!(
                             fd,
                             path = %path.to_string_lossy(),
@@ -659,6 +687,13 @@ impl Hypervisor {
         // GETDENTS64 MERGING
         if sysno == getdents64 {
             if let Some((fd, buf_addr, count)) = ctx.env.getdents_state.take() {
+                // Ensure we have a valid readdir session for this FD
+                if let Some(path) = ctx.env.fd_paths.get(&fd) {
+                    if let Err(e) = self.vfs.ensure_readdir_session(ctx.pid, fd, path) {
+                        debug!(%e, fd, "Failed to ensure readdir session (not a directory?)");
+                    }
+                }
+
                 if ctx.env.fd_paths.contains_key(&fd) {
                     match self.vfs.read_readdir_session(ctx.pid, fd, count) {
                         Ok((merged_buf, eof)) => {
@@ -683,7 +718,154 @@ impl Hypervisor {
             }
         }
 
+        if sysno == chdir {
+            if let Ok(0) = info_result {
+                let path_ptr = ctx.tracee.registers.entry.load()?.syscall.args[0];
+                if let Ok(path_str) = ctx.tracee.memory.peek_string(path_ptr) {
+                    let new_cwd = self.resolve_guest_path(ctx, &path_str, None);
+                    info!(?new_cwd, "CHDIR: Updating CWD");
+                    ctx.env.cwd = new_cwd;
+                }
+            }
+        }
+        if sysno == fchdir {
+            if let Ok(0) = info_result {
+                let fd = ctx.tracee.registers.entry.load()?.syscall.args[0] as u64;
+                if let Some(path) = ctx.env.fd_paths.get(&fd) {
+                    let new_cwd = path.clone();
+                    info!(?new_cwd, "FCHDIR: Updating CWD");
+                    ctx.env.cwd = new_cwd;
+                } else {
+                    warn!(fd, "FCHDIR: Unknown FD path, defaulting to /");
+                    ctx.env.cwd = PathBuf::from("/");
+                }
+            }
+        }
+
+        // FD DUPLICATION TRACKING
+        // dup, dup2, dup3
+        if sysno == dup || sysno == dup2 || sysno == dup3 {
+            if let Ok(new_fd) = info_result {
+                let old_fd = ctx.tracee.registers.entry.load()?.syscall.args[0] as u64;
+                if let Some(path) = ctx.env.fd_paths.get(&old_fd) {
+                    let path = path.clone();
+                    debug!(old_fd, new_fd, ?path, "DUP: Tracking duplicated FD");
+                    ctx.env.fd_paths.insert(new_fd as u64, path);
+                }
+            }
+        }
+
+        // fcntl (F_DUPFD, F_DUPFD_CLOEXEC)
+        if sysno == fcntl {
+            if let Ok(new_fd) = info_result {
+                let args = ctx.tracee.registers.entry.load()?.syscall.args;
+                let old_fd = args[0] as u64;
+                let cmd = args[1] as i32;
+
+                // specific magic constants for Linux
+                // F_DUPFD = 0
+                // F_DUPFD_CLOEXEC = 1030
+                // We should probably use libc constants if available, or literal.
+                // libc::F_DUPFD is available in libc crate.
+                let is_dup = cmd == libc::F_DUPFD || cmd == libc::F_DUPFD_CLOEXEC;
+
+                if is_dup {
+                    if let Some(path) = ctx.env.fd_paths.get(&old_fd) {
+                        let path = path.clone();
+                        debug!(old_fd, new_fd, ?path, "FCNTL DUP: Tracking duplicated FD");
+                        ctx.env.fd_paths.insert(new_fd as u64, path);
+                    }
+                }
+            }
+        }
+
+        if sysno == unlinkat || sysno == rmdir {
+            if let Err(err_code) = info_result {
+                if err_code == nix::errno::Errno::ENOTEMPTY as i32 as u64 {
+                    debug!(?sysno, "Intercepting failed unlinkat/rmdir (ENOTEMPTY)");
+
+                    let is_rmdir = sysno == rmdir;
+                    let is_unlinkat_dir = if sysno == unlinkat {
+                        // For unlinkat, we need to check if AT_REMOVEDIR flag was passed.
+                        // Arguments are in entry registers.
+                        let flags = ctx.tracee.registers.entry.load()?.syscall.args[2] as i32;
+                        (flags & libc::AT_REMOVEDIR) != 0
+                    } else {
+                        false
+                    };
+
+                    if is_rmdir || is_unlinkat_dir {
+                        let path_ptr = if sysno == rmdir {
+                            ctx.tracee.registers.entry.load()?.syscall.args[0]
+                        } else {
+                            ctx.tracee.registers.entry.load()?.syscall.args[1]
+                        };
+
+                        match ctx.tracee.memory.peek_string(path_ptr) {
+                            Ok(host_path) => {
+                                debug!(?host_path, "Peeked host path for rmdir interception");
+                                if let Some(guest_path) = self.vfs.mask_path(Path::new(&host_path))
+                                {
+                                    debug!(?guest_path, "Masked guest path");
+                                    // Attempt virtual rmdir
+                                    match self.vfs.rmdir_virtual(&guest_path) {
+                                        Ok(()) => {
+                                            info!(path = %guest_path.display(), "Virtual rmdir success (cleaned whiteouts)");
+                                            ctx.tracee.registers.exit.with(|r| r.result = Ok(0))?;
+                                        }
+                                        Err(e) => {
+                                            debug!(?e, "Virtual rmdir failed");
+                                        }
+                                    }
+                                } else {
+                                    debug!(host_path, "Failed to mask path (no mount match?)");
+                                }
+                            }
+                            Err(e) => {
+                                debug!(?e, "Failed to peek path string");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         Ok(())
+    }
+
+    fn resolve_guest_path(
+        &self,
+        ctx: &ProcessContext,
+        raw_path: &str,
+        dirfd: Option<i32>,
+    ) -> PathBuf {
+        let path = Path::new(raw_path);
+
+        // 1. Determine base
+        let base = if path.is_absolute() {
+            // Already absolute, but we still normalize it later to remove ..
+            PathBuf::from("/")
+        } else {
+            // Relative
+            match dirfd {
+                Some(libc::AT_FDCWD) | None => ctx.env.cwd.clone(),
+                Some(fd) => {
+                    // Check if valid FD
+                    // (The specific FD logic might need refinement if fd_paths stores Host paths? Only guest paths stored!)
+                    ctx.env
+                        .fd_paths
+                        .get(&(fd as u64))
+                        .cloned()
+                        .unwrap_or(ctx.env.cwd.clone()) // Fallback to CWD if unknown FD? Or root? CWD is safer fallback for now.
+                }
+            }
+        };
+
+        // 2. Join
+        let combined = base.join(path);
+
+        // 3. Normalize
+        crate::tracer::vfs::normalize_path(&combined)
     }
 
     fn auto_resolve_path_args(
@@ -714,12 +896,17 @@ impl Hypervisor {
             rule.arg_idx
         );
 
-        let resolved_path = self.vfs.resolve(
-            Path::new(&original_path),
-            rule.access,
-            rule.symlinks,
-            Some(ctx.pid),
-        )?;
+        let dirfd = if rule.arg_idx > 0 {
+            Some(ctx.tracee.registers.entry.load()?.syscall.args[rule.arg_idx - 1] as i32)
+        } else {
+            None
+        };
+
+        let guest_path = self.resolve_guest_path(ctx, &original_path, dirfd);
+
+        let resolved_path =
+            self.vfs
+                .resolve(&guest_path, rule.access, rule.symlinks, Some(ctx.pid))?;
 
         info!(?resolved_path, "PATH RESOLVED");
 
@@ -761,7 +948,7 @@ impl Hypervisor {
             let relevant = sysno == open || sysno == openat || sysno == openat2;
 
             if relevant {
-                ctx.env.pending_open_path = Some(PathBuf::from(original_path.clone()));
+                ctx.env.pending_open_path = Some(guest_path);
                 info!(
                     syscall = %sysno,
                     original_path = ?original_path,

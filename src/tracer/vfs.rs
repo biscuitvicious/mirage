@@ -612,12 +612,9 @@ impl VFS {
     }
 
     pub fn mask_path(&self, host_path: &Path) -> Option<PathBuf> {
-        let host_str = host_path.to_string_lossy();
         let mut best_match: Option<(&MountEntry, PathBuf)> = None;
         for m in &self.mounts {
-            let m_host_str = m.host_path.to_string_lossy();
-            if host_str.starts_with(m_host_str.as_ref()) {
-                let rel = host_path.strip_prefix(&m.host_path).unwrap();
+            if let Ok(rel) = host_path.strip_prefix(&m.host_path) {
                 let guest = m.guest_path.join(rel);
                 match &best_match {
                     None => best_match = Some((m, guest)),
@@ -862,6 +859,78 @@ impl VFS {
         Ok(())
     }
 
+    /// Virtual rmdir: effectively "rm -rf" the upper layer's whiteouts for this dir,
+    /// then rmdir the dir itself, then create a whiteout for the dir.
+    /// Returns Ok(()) if successful, or Err(ENOTEMPTY) if real files exist.
+    pub fn rmdir_virtual(&self, guest_path: &Path) -> io::Result<()> {
+        let span = tracing::debug_span!("rmdir_virtual", path = %guest_path.display());
+        let _enter = span.enter();
+
+        let guest_path = normalize_path(guest_path);
+
+        // 1. Find the upper layer path
+        let upper_path = if let Some(m) = self
+            .mounts
+            .iter()
+            .find(|m| m.mode == MountMode::ReadWrite && guest_path.starts_with(&m.guest_path))
+        {
+            let sub = guest_path.strip_prefix(&m.guest_path).unwrap();
+            m.host_path.join(sub)
+        } else {
+            return Err(io::Error::from_raw_os_error(libc::EACCES));
+        };
+
+        if !upper_path.exists() {
+            // If it doesn't exist in upper, we can just create a whiteout
+            // (assuming it exists in lower, otherwise why are we called?)
+        } else {
+            // 2. Scan upper directory to fail if real files exist
+            //    and collect whiteouts to delete.
+            let mut whiteouts_to_delete = Vec::new();
+
+            for entry in fs::read_dir(&upper_path)? {
+                let entry = entry?;
+                let name = entry.file_name().to_string_lossy().into_owned();
+
+                if name == "." || name == ".." {
+                    continue;
+                }
+
+                if name.starts_with(".wh.") {
+                    whiteouts_to_delete.push(entry.path());
+                } else {
+                    // Start of non-whiteout file -> Directory not empty!
+                    // (Even if it's a directory, we don't recurse)
+                    return Err(io::Error::from_raw_os_error(libc::ENOTEMPTY));
+                }
+            }
+
+            // 3. Delete all whiteouts
+            for wh in whiteouts_to_delete {
+                fs::remove_file(wh)?;
+            }
+
+            // 4. Remove the now-empty upper directory
+            fs::remove_dir(&upper_path)?;
+        }
+
+        // 5. Create whiteout for the directory itself in the parent
+        if let Some(parent_guest) = guest_path.parent() {
+            if let Some(dirname) = guest_path.file_name() {
+                let wh_name = format!(".wh.{}", dirname.to_string_lossy());
+                if let Some(m) = self.mounts.iter().find(|m| {
+                    m.mode == MountMode::ReadWrite && parent_guest.starts_with(&m.guest_path)
+                }) {
+                    let sub = parent_guest.strip_prefix(&m.guest_path).unwrap();
+                    let wh_path = m.host_path.join(sub).join(wh_name);
+                    fs::File::create(wh_path)?;
+                }
+            }
+        }
+
+        Ok(())
+    }
+
     pub fn open_readdir_session(&self, pid: Pid, fd: u64, guest_path: &Path) -> io::Result<()> {
         let entries = self.readdir(guest_path)?;
         self.readdir_sessions.borrow_mut().insert(
@@ -871,6 +940,13 @@ impl VFS {
                 is_exhausted: false,
             },
         );
+        Ok(())
+    }
+
+    pub fn ensure_readdir_session(&self, pid: Pid, fd: u64, guest_path: &Path) -> io::Result<()> {
+        if !self.readdir_sessions.borrow().contains_key(&(pid, fd)) {
+            self.open_readdir_session(pid, fd, guest_path)?;
+        }
         Ok(())
     }
 
@@ -1975,5 +2051,56 @@ mod tests {
             "Iterative VFS should handle deep paths without crashing"
         );
         Ok(())
+    }
+
+    #[test]
+    fn test_mask_path_prefix_safety() {
+        let mut vfs = VFS::new();
+        vfs.add_mount(
+            PathBuf::from("/host/work"),
+            PathBuf::from("/work"),
+            MountMode::ReadOnly,
+            None,
+        );
+
+        // Exact match
+        assert_eq!(
+            vfs.mask_path(Path::new("/host/work")),
+            Some(PathBuf::from("/work"))
+        );
+        // Sub-path match
+        assert_eq!(
+            vfs.mask_path(Path::new("/host/work/file")),
+            Some(PathBuf::from("/work/file"))
+        );
+        // Sibling path match (prefix but not component boundary) - SHOULD BE NONE
+        assert_eq!(
+            vfs.mask_path(Path::new("/host/workspace")),
+            None,
+            "Should not match partial component prefix '/host/work' to '/host/workspace'"
+        );
+    }
+
+    #[test]
+    fn test_mask_path_best_match() {
+        let mut vfs = VFS::new();
+        vfs.add_mount(
+            PathBuf::from("/host"),
+            PathBuf::from("/"),
+            MountMode::ReadOnly,
+            None,
+        );
+        vfs.add_mount(
+            PathBuf::from("/host/sub"),
+            PathBuf::from("/sub"),
+            MountMode::ReadOnly,
+            None,
+        );
+
+        // Should pick /host/sub mapping over /host mapping
+        assert_eq!(
+            vfs.mask_path(Path::new("/host/sub/file")),
+            Some(PathBuf::from("/sub/file"))
+        );
     }
 }

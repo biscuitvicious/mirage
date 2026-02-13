@@ -117,6 +117,12 @@ pub const AUTO_RESOLVE_RULES: LazyLock<AutoResolveConfig> = LazyLock::new(|| {
             idx_0_mkdir_follow_symlinks.assign_to(vec![mkdir]),
             idx_1_mkdir_follow_symlinks.assign_to(vec![mkdirat]),
             idx_1_delete_leave_symlinks.assign_to(vec![unlinkat]),
+            AutoResolveRule {
+                arg_idx: 0,
+                access: FsOp::Delete,
+                symlinks: Symlinks::Leave,
+            }
+            .assign_to(vec![rmdir]),
             idx_2_write_leave_symlinks.assign_to(vec![symlinkat]),
         ],
     };

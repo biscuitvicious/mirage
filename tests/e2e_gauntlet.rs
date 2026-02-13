@@ -420,18 +420,16 @@ fn test_gauntlet_recursive_rm() {
     gauntlet.run_command("echo upper_file > /work/existing_dir/upper.txt", false);
     assert!(gauntlet.upper.join("existing_dir/upper.txt").exists());
 
-    // Delete the upper file and the lower file individually
-    gauntlet.run_command(
-        "rm /work/existing_dir/upper.txt && \
-         rm /work/existing_dir/file.txt",
-        false,
+    // Try recursive remove - this should now work with layer merging
+    gauntlet.run_command("rm -rf /work/existing_dir", false);
+
+    // The directory should be logically gone: whiteout in upper
+    assert!(
+        gauntlet.upper.join(".wh.existing_dir").exists(),
+        "Whiteout for directory should exist"
     );
 
-    // Both should have whiteouts; lower layer should be untouched
-    assert!(
-        gauntlet.upper.join("existing_dir/.wh.file.txt").exists(),
-        "Whiteout for lower-layer file should exist"
-    );
+    // The lower layer should still be intact
     assert!(gauntlet.lower.join("existing_dir/file.txt").exists());
 }
 
@@ -666,4 +664,64 @@ fn test_gauntlet_conditional_execution() {
 
     let content = fs::read_to_string(gauntlet.upper.join("cond.txt")).unwrap();
     assert_eq!(content.trim(), "yes");
+}
+
+#[test]
+#[serial]
+fn test_gauntlet_cwd_priority() -> Result<()> {
+    init_test_logging();
+    let g = Gauntlet::new();
+
+    // We overmount host root with a read-only view of our lower layer.
+    let mut vfs = VFS::new();
+    vfs.add_mount(
+        g.lower.clone(),
+        PathBuf::from("/"),
+        MountMode::ReadOnly,
+        Some(Arc::new(File::open(&g.lower)?)),
+    );
+
+    // Setup a specific host directory: host_root/existing_dir -> guest /existing_dir
+    let host_sub = g.lower.join("existing_dir");
+    let original_cwd = std::env::current_dir()?;
+    std::env::set_current_dir(&host_sub)?;
+
+    // We use app::resolve_initial_workdir to mirror the CLI entry point behavior.
+    use mirage::app::resolve_initial_workdir;
+    let guest_workdir = resolve_initial_workdir(&vfs, None);
+
+    assert_eq!(
+        guest_workdir,
+        PathBuf::from("/"),
+        "Guest CWD should snap to the mount point (/) when host is in a subdirectory of the mount"
+    );
+
+    // We need to ensure /usr/bin/pwd exists in the guest.
+    // Usually Gauntlet doesn't mount host /usr unless asked.
+    // Let's mount host /usr as well for this test.
+    vfs.add_mount(
+        PathBuf::from("/usr"),
+        PathBuf::from("/usr"),
+        MountMode::ReadOnly,
+        None,
+    );
+
+    let bootstrap = Bootstrap::new(
+        vfs,
+        guest_workdir,
+        "/usr/bin/pwd".to_string(),
+        vec![],
+        false,
+    )?
+    .dispatch()?;
+
+    if let Bootstrap::Handover(handover) = bootstrap {
+        let mut hyperv = Hypervisor::new(handover);
+        hyperv.run()?;
+    } else {
+        panic!("Unexpected bootstrap state");
+    }
+
+    std::env::set_current_dir(original_cwd)?;
+    Ok(())
 }
