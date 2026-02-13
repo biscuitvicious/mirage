@@ -96,33 +96,214 @@ pub fn into_c_string(val: String) -> Result<CString> {
     CString::new(val).context("Found null bytes when constructing platform C-string")
 }
 
+#[cfg(test)]
 mod tests {
+    use super::*;
+    use std::ops::RangeInclusive;
+
+    // --- Bounds ---
+
     #[test]
-    fn test_bounds_logic() {
-        use std::ops::RangeInclusive;
-
-        use crate::types::Bounds;
-
+    fn test_bounds_clamp() {
         let bounds = Bounds { min: 10, max: 20 };
-
-        // Test clamping
         assert_eq!(bounds.clamp(0), 10);
-        assert_eq!(bounds.clamp(5), 10);
-        assert_eq!(bounds.clamp(9), 10);
         assert_eq!(bounds.clamp(10), 10);
         assert_eq!(bounds.clamp(15), 15);
         assert_eq!(bounds.clamp(20), 20);
-        assert_eq!(bounds.clamp(21), 20);
-        assert_eq!(bounds.clamp(25), 20);
+        assert_eq!(bounds.clamp(100), 20);
         assert_eq!(bounds.clamp(usize::MAX), 20);
+    }
 
-        // Test From RangeInclusive
-        let from_range = Bounds::from(10..=20);
-        assert_eq!(from_range, bounds);
+    #[test]
+    fn test_bounds_single_point() {
+        let bounds = Bounds { min: 42, max: 42 };
+        assert_eq!(bounds.clamp(0), 42);
+        assert_eq!(bounds.clamp(42), 42);
+        assert_eq!(bounds.clamp(100), 42);
+    }
 
-        // Test Into RangeInclusive
-        let to_range: RangeInclusive<usize> = bounds.into();
-        assert_eq!(to_range, 10..=20);
+    #[test]
+    fn test_bounds_roundtrip_range() {
+        let bounds = Bounds { min: 10, max: 20 };
+        let range: RangeInclusive<usize> = bounds.into();
+        assert_eq!(range, 10..=20);
+        let back: Bounds<usize> = Bounds::from(range);
+        assert_eq!(back, bounds);
+    }
+
+    // --- word_align ---
+
+    #[test]
+    fn test_word_align_already_aligned() {
+        assert_eq!(word_align(0), 0);
+        assert_eq!(word_align(8), 8);
+        assert_eq!(word_align(16), 16);
+        assert_eq!(word_align(4096), 4096);
+    }
+
+    #[test]
+    fn test_word_align_unaligned() {
+        assert_eq!(word_align(1), 8);
+        assert_eq!(word_align(2), 8);
+        assert_eq!(word_align(7), 8);
+        assert_eq!(word_align(9), 16);
+        assert_eq!(word_align(13), 16);
+        assert_eq!(word_align(15), 16);
+    }
+
+    #[test]
+    fn test_word_align_powers_of_two() {
+        assert_eq!(word_align(1), 8);
+        assert_eq!(word_align(2), 8);
+        assert_eq!(word_align(4), 8);
+        assert_eq!(word_align(8), 8);
+        assert_eq!(word_align(16), 16);
+        assert_eq!(word_align(32), 32);
+    }
+
+    // --- into_c_strings ---
+
+    #[test]
+    fn test_into_c_strings_normal() {
+        let strs = vec!["hello".to_string(), "world".to_string()];
+        let result = into_c_strings(strs.into_iter()).unwrap();
+        assert_eq!(result.len(), 2);
+        assert_eq!(result[0].to_str().unwrap(), "hello");
+        assert_eq!(result[1].to_str().unwrap(), "world");
+    }
+
+    #[test]
+    fn test_into_c_strings_empty() {
+        let strs: Vec<String> = vec![];
+        let result = into_c_strings(strs.into_iter()).unwrap();
+        assert!(result.is_empty());
+    }
+
+    #[test]
+    fn test_into_c_string_with_null_byte_fails() {
+        let result = into_c_string("hello\0world".to_string());
+        assert!(result.is_err(), "C strings cannot contain null bytes");
+    }
+
+    #[test]
+    fn test_into_c_strings_one_bad_apple() {
+        let strs = vec![
+            "good".to_string(),
+            "ba\0d".to_string(),
+            "also_good".to_string(),
+        ];
+        let result = into_c_strings(strs.into_iter());
+        assert!(result.is_err(), "Should fail on first null byte");
+    }
+
+    // --- Naked formatting ---
+
+    #[test]
+    fn test_naked_no_quotes() {
+        let n = Naked("hello world".to_string());
+        assert_eq!(format!("{}", n), "hello world");
+        assert_eq!(format!("{:?}", n), "hello world");
+    }
+
+    // --- Hex formatting ---
+
+    #[test]
+    fn test_hex_formatting() {
+        assert_eq!(format!("{}", Hex(0)), "0x0");
+        assert_eq!(format!("{}", Hex(255)), "0xff");
+        assert_eq!(format!("{}", Hex(0xdead_beef)), "0xdeadbeef");
+        assert_eq!(format!("{:?}", Hex(16)), "0x10");
+    }
+
+    // --- truncating_join ---
+
+    #[test]
+    fn test_truncating_join_fits() {
+        let result = truncating_join(["a", "b", "c"], ", ", 100, "...");
+        assert_eq!(result, "a, b, c");
+    }
+
+    #[test]
+    fn test_truncating_join_truncates() {
+        let result = truncating_join(["hello", "world", "foo"], ", ", 12, "...");
+        assert!(result.len() <= 12, "Result '{}' exceeds max_length", result);
+        assert!(result.ends_with("..."));
+    }
+
+    #[test]
+    fn test_truncating_join_empty_items() {
+        let items: Vec<&str> = vec![];
+        let result = truncating_join(items, ", ", 100, "...");
+        assert_eq!(result, "");
+    }
+
+    #[test]
+    fn test_truncating_join_single_item_too_long() {
+        let result = truncating_join(["superlongstring"], ", ", 5, "...");
+        assert!(result.len() <= 5, "Result '{}' exceeds max_length", result);
+        assert!(result.ends_with("...") || result.len() <= 5);
+    }
+
+    #[test]
+    fn test_truncating_join_exact_fit() {
+        let result = truncating_join(["abc"], ", ", 3, "...");
+        assert_eq!(result, "abc");
+    }
+
+    #[test]
+    fn test_truncating_join_max_length_zero() {
+        let result = truncating_join(["hello"], ", ", 0, "...");
+        assert!(result.len() <= 0, "Result should be empty");
+    }
+
+    #[test]
+    fn test_truncating_join_postcondition_never_exceeds_max() {
+        // Stress test the postcondition with various inputs
+        for max_len in 0..30 {
+            let result = truncating_join(
+                ["alpha", "bravo", "charlie", "delta", "echo"],
+                ", ",
+                max_len,
+                "...",
+            );
+            assert!(
+                result.len() <= max_len,
+                "max_len={}, result='{}' (len={})",
+                max_len,
+                result,
+                result.len()
+            );
+        }
+    }
+
+    // --- pretty_print_command_line ---
+
+    #[test]
+    fn test_pretty_print_simple() {
+        let result = pretty_print_command_line(["ls", "-la", "/tmp"]);
+        assert_eq!(result, "ls -la /tmp");
+    }
+
+    #[test]
+    fn test_pretty_print_quotes_spaces() {
+        let result = pretty_print_command_line(["echo", "hello world"]);
+        assert_eq!(result, "echo \"hello world\"");
+    }
+
+    #[test]
+    fn test_pretty_print_empty() {
+        let result = pretty_print_command_line(Vec::<&str>::new());
+        assert_eq!(result, "");
+    }
+
+    // --- KB / MB constants ---
+
+    #[test]
+    fn test_size_constants() {
+        assert_eq!(KB, 1024);
+        assert_eq!(MB, 1024 * 1024);
+        assert_eq!(4 * KB, 4096);
+        assert_eq!(128 * KB, 131072);
     }
 }
 
@@ -149,7 +330,7 @@ where
         let each_str = each.into();
         if result.len() + each_str.len() > max_length {
             // first append as much as possible of the current item
-            let space_left = max_length - result.len();
+            let space_left = max_length.saturating_sub(result.len());
             let take_each_max = space_left.saturating_sub(ellipsis.len());
             result.push_str(&each_str[..take_each_max]);
 

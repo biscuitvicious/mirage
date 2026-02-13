@@ -150,3 +150,99 @@ impl ProcessInitPacker {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_packer_new_valid() {
+        let packer = ProcessInitPacker::new(
+            "/bin/sh".to_string(),
+            vec!["-c".to_string(), "echo hi".to_string()],
+            vec!["PATH=/usr/bin".to_string()],
+        );
+        assert!(packer.is_ok());
+        let packer = packer.unwrap();
+        assert_eq!(packer.args.len(), 2);
+        assert_eq!(packer.env.len(), 1);
+    }
+
+    #[test]
+    fn test_packer_new_null_in_cmd_fails() {
+        let result = ProcessInitPacker::new("/bin/\0sh".to_string(), vec![], vec![]);
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_packer_new_null_in_args_fails() {
+        let result = ProcessInitPacker::new(
+            "/bin/sh".to_string(),
+            vec!["ok".to_string(), "ba\0d".to_string()],
+            vec![],
+        );
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_packer_new_null_in_env_fails() {
+        let result = ProcessInitPacker::new(
+            "/bin/sh".to_string(),
+            vec![],
+            vec!["PATH=\0bad".to_string()],
+        );
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_index_table_size() {
+        // 2 args + NULL_TERM + 1 env + NULL_TERM = 5 entries × 8 bytes = 40
+        let packer = ProcessInitPacker::new(
+            "/bin/sh".to_string(),
+            vec!["-c".to_string(), "echo".to_string()],
+            vec!["HOME=/root".to_string()],
+        )
+        .unwrap();
+        assert_eq!(packer.index_table_size(), 5 * 8);
+    }
+
+    #[test]
+    fn test_index_table_size_empty() {
+        // 0 args + NULL + 0 env + NULL = 2 entries × 8 bytes
+        let packer = ProcessInitPacker::new("/bin/sh".to_string(), vec![], vec![]).unwrap();
+        assert_eq!(packer.index_table_size(), 2 * 8);
+    }
+
+    #[test]
+    fn test_string_area_size_word_aligned() {
+        let packer = ProcessInitPacker::new(
+            "/bin/sh".to_string(), // 7 + 1 (nul) = 8, word_align(8) = 8
+            vec![],
+            vec![],
+        )
+        .unwrap();
+        // Only cmd string
+        assert_eq!(packer.string_area_size(), 8); // "/bin/sh\0" = 8 bytes, already aligned
+    }
+
+    #[test]
+    fn test_required_size_is_sum() {
+        let packer = ProcessInitPacker::new(
+            "/bin/sh".to_string(),
+            vec!["-c".to_string()],
+            vec!["A=B".to_string()],
+        )
+        .unwrap();
+        assert_eq!(
+            packer.required_size(),
+            packer.index_table_size() + packer.string_area_size()
+        );
+    }
+
+    #[test]
+    fn test_string_area_accounts_for_nul() {
+        // "a" = 1 byte + 1 nul = 2 bytes, word_align(2) = 8
+        let packer = ProcessInitPacker::new("a".to_string(), vec![], vec![]).unwrap();
+        assert_eq!(packer.string_area_size(), 8);
+    }
+}

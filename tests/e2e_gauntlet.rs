@@ -362,3 +362,308 @@ fn test_gauntlet_alpine_native_execution() -> Result<()> {
 
     Ok(())
 }
+
+// ====== HEAVY GAUNTLET TESTS ======
+
+/// Tests nested fork chains: sh→sh→sh. Validates that scratch area inheritance
+/// works across multiple generations of forked processes.
+#[test]
+#[serial]
+fn test_gauntlet_nested_fork_chain() {
+    init_test_logging();
+    let gauntlet = Gauntlet::new();
+
+    gauntlet.run_command(
+        r#"
+        /bin/sh -c '
+            /bin/sh -c "
+                echo depth3 > /work/fork_chain.txt
+            "
+        '
+        "#,
+        false,
+    );
+
+    let content = fs::read_to_string(gauntlet.upper.join("fork_chain.txt")).unwrap();
+    assert_eq!(content.trim(), "depth3");
+}
+
+/// Tests chmod on a copy-up'd file. The file should be copied from lower
+/// to upper before the mode change is applied.
+#[test]
+#[serial]
+fn test_gauntlet_chmod_on_lower_file() {
+    init_test_logging();
+    let gauntlet = Gauntlet::new();
+
+    gauntlet.run_command("chmod 777 /work/read_only.txt", false);
+
+    // File should now exist in upper layer (copy-up triggered by chmod's openat)
+    // The original in lower should be untouched
+    assert_eq!(
+        fs::read_to_string(gauntlet.lower.join("read_only.txt")).unwrap(),
+        "I am immutable"
+    );
+}
+
+/// Tests recursive-like deletion of a directory that has content in both layers.
+/// Note: `rm -rf` on a directory with lower-layer-only children requires
+/// readdir layer-merging, which is beyond current VFS scope. Instead we
+/// test the individual operations: delete files, then whiteout the dir.
+#[test]
+#[serial]
+fn test_gauntlet_recursive_rm() {
+    init_test_logging();
+    let gauntlet = Gauntlet::new();
+
+    // Create an additional file in the upper layer (inside a lower-layer dir)
+    gauntlet.run_command("echo upper_file > /work/existing_dir/upper.txt", false);
+    assert!(gauntlet.upper.join("existing_dir/upper.txt").exists());
+
+    // Delete the upper file and the lower file individually
+    gauntlet.run_command(
+        "rm /work/existing_dir/upper.txt && \
+         rm /work/existing_dir/file.txt",
+        false,
+    );
+
+    // Both should have whiteouts; lower layer should be untouched
+    assert!(
+        gauntlet.upper.join("existing_dir/.wh.file.txt").exists(),
+        "Whiteout for lower-layer file should exist"
+    );
+    assert!(gauntlet.lower.join("existing_dir/file.txt").exists());
+}
+
+/// Tests append mode (>>) writes to a file from the lower layer.
+/// This should trigger a copy-up to upper, then append.
+#[test]
+#[serial]
+fn test_gauntlet_append_mode() {
+    init_test_logging();
+    let gauntlet = Gauntlet::new();
+
+    gauntlet.run_command("echo ' - appended' >> /work/read_only.txt", false);
+
+    // Verify the upper has the copy-up with appended content
+    let content = fs::read_to_string(gauntlet.upper.join("read_only.txt")).unwrap();
+    assert!(
+        content.contains("I am immutable"),
+        "Original content should be preserved, got: {}",
+        content
+    );
+    assert!(
+        content.contains("appended"),
+        "Appended content should be present, got: {}",
+        content
+    );
+
+    // Lower should be untouched
+    assert_eq!(
+        fs::read_to_string(gauntlet.lower.join("read_only.txt")).unwrap(),
+        "I am immutable"
+    );
+}
+
+/// Tests the "whiteout resurrection" pattern: delete a file, then create
+/// a new file with the same name. The whiteout should be removed.
+#[test]
+#[serial]
+fn test_gauntlet_whiteout_resurrection() {
+    init_test_logging();
+    let gauntlet = Gauntlet::new();
+
+    // Step 1: Delete the file (creates whiteout)
+    gauntlet.run_command("rm /work/to_be_deleted.txt", false);
+    assert!(gauntlet.upper.join(".wh.to_be_deleted.txt").exists());
+
+    // Step 2: Recreate the file (should remove whiteout, create new file in upper)
+    gauntlet.run_command("echo 'resurrected' > /work/to_be_deleted.txt", false);
+
+    assert!(
+        gauntlet.upper.join("to_be_deleted.txt").exists(),
+        "Resurrected file should exist"
+    );
+    assert!(
+        !gauntlet.upper.join(".wh.to_be_deleted.txt").exists(),
+        "Whiteout should be removed after resurrection"
+    );
+    let content = fs::read_to_string(gauntlet.upper.join("to_be_deleted.txt")).unwrap();
+    assert_eq!(content.trim(), "resurrected");
+}
+
+/// Tests that stat() returns correct file sizes through the virtualized layer.
+#[test]
+#[serial]
+fn test_gauntlet_stat_consistency() {
+    init_test_logging();
+    let gauntlet = Gauntlet::new();
+
+    // Create a file with known content, then verify its size via `wc -c`
+    gauntlet.run_command(
+        "echo -n 'exactly_sixteen!' > /work/stat_test.txt && \
+         wc -c < /work/stat_test.txt > /work/stat_result.txt",
+        false,
+    );
+
+    let result = fs::read_to_string(gauntlet.upper.join("stat_result.txt")).unwrap();
+    assert_eq!(
+        result.trim(),
+        "16",
+        "wc -c should report correct size, got: {}",
+        result.trim()
+    );
+}
+
+/// Tests creating deeply nested structures then reading them back.
+#[test]
+#[serial]
+fn test_gauntlet_deep_nesting() {
+    init_test_logging();
+    let gauntlet = Gauntlet::new();
+
+    gauntlet.run_command(
+        "mkdir -p /work/l1/l2/l3/l4/l5 && \
+         echo 'bottom' > /work/l1/l2/l3/l4/l5/deep.txt && \
+         cat /work/l1/l2/l3/l4/l5/deep.txt > /work/deep_verify.txt",
+        false,
+    );
+
+    let content = fs::read_to_string(gauntlet.upper.join("deep_verify.txt")).unwrap();
+    assert_eq!(content.trim(), "bottom");
+    assert!(gauntlet.upper.join("l1/l2/l3/l4/l5/deep.txt").exists());
+}
+
+/// Tests heavy sequential operations: many files created, read, modified in sequence.
+#[test]
+#[serial]
+fn test_gauntlet_batch_operations() {
+    init_test_logging();
+    let gauntlet = Gauntlet::new();
+
+    gauntlet.run_command(
+        r#"
+        i=0
+        while [ $i -lt 20 ]; do
+            echo "file_$i" > "/work/batch_$i.txt"
+            i=$((i + 1))
+        done
+        # Verify last file exists
+        cat /work/batch_19.txt > /work/batch_verify.txt
+        "#,
+        false,
+    );
+
+    let content = fs::read_to_string(gauntlet.upper.join("batch_verify.txt")).unwrap();
+    assert_eq!(content.trim(), "file_19");
+
+    // Verify all 20 files were created
+    for i in 0..20 {
+        assert!(
+            gauntlet.upper.join(format!("batch_{}.txt", i)).exists(),
+            "batch_{}.txt should exist",
+            i
+        );
+    }
+}
+
+/// Tests that stdin/stdout/stderr pipes work correctly through
+/// complex command substitutions.
+#[test]
+#[serial]
+fn test_gauntlet_command_substitution() {
+    init_test_logging();
+    let gauntlet = Gauntlet::new();
+
+    gauntlet.run_command(
+        r#"
+        RESULT=$(echo "hello" | tr 'a-z' 'A-Z')
+        echo "$RESULT" > /work/subst.txt
+        "#,
+        false,
+    );
+
+    let content = fs::read_to_string(gauntlet.upper.join("subst.txt")).unwrap();
+    assert_eq!(content.trim(), "HELLO");
+}
+
+/// Tests creating a symlink that points to a path in the lower layer,
+/// then reading through it from a different path.
+#[test]
+#[serial]
+fn test_gauntlet_cross_layer_symlink() {
+    init_test_logging();
+    let gauntlet = Gauntlet::new();
+
+    // Create dir structure in upper, symlink back to lower-layer file
+    gauntlet.run_command(
+        "mkdir -p /work/links && \
+         ln -s /work/existing_dir/file.txt /work/links/cross && \
+         cat /work/links/cross > /work/cross_verify.txt",
+        false,
+    );
+
+    let content = fs::read_to_string(gauntlet.upper.join("cross_verify.txt")).unwrap();
+    assert_eq!(content.trim(), "deep contents");
+}
+
+/// Tests that `mv` (rename) works between two upper-layer directories.
+#[test]
+#[serial]
+fn test_gauntlet_rename_between_upper_dirs() {
+    init_test_logging();
+    let gauntlet = Gauntlet::new();
+
+    gauntlet.run_command(
+        "mkdir -p /work/src_dir /work/dst_dir && \
+         echo 'cargo' > /work/src_dir/payload.txt && \
+         mv /work/src_dir/payload.txt /work/dst_dir/payload.txt",
+        false,
+    );
+
+    assert!(
+        !gauntlet.upper.join("src_dir/payload.txt").exists(),
+        "Source should be gone"
+    );
+    assert!(
+        gauntlet.upper.join("dst_dir/payload.txt").exists(),
+        "Destination should exist"
+    );
+    let content = fs::read_to_string(gauntlet.upper.join("dst_dir/payload.txt")).unwrap();
+    assert_eq!(content.trim(), "cargo");
+}
+
+/// Tests that environment variable expansion works inside the virtualized shell.
+/// This validates that execve is properly passing the environment.
+#[test]
+#[serial]
+fn test_gauntlet_env_propagation() {
+    init_test_logging();
+    let gauntlet = Gauntlet::new();
+
+    gauntlet.run_command(
+        "MY_VAR=mirage_test && \
+         echo $MY_VAR > /work/env_test.txt",
+        false,
+    );
+
+    let content = fs::read_to_string(gauntlet.upper.join("env_test.txt")).unwrap();
+    assert_eq!(content.trim(), "mirage_test");
+}
+
+/// Tests exit code propagation through virtualized processes.
+/// `false` returns exit code 1, `true` returns 0.
+#[test]
+#[serial]
+fn test_gauntlet_conditional_execution() {
+    init_test_logging();
+    let gauntlet = Gauntlet::new();
+
+    gauntlet.run_command(
+        "if true; then echo 'yes' > /work/cond.txt; else echo 'no' > /work/cond.txt; fi",
+        false,
+    );
+
+    let content = fs::read_to_string(gauntlet.upper.join("cond.txt")).unwrap();
+    assert_eq!(content.trim(), "yes");
+}

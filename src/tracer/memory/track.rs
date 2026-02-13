@@ -69,4 +69,63 @@ mod tests {
         assert!(scratch_area.can_accommodate(4096));
         assert!(!scratch_area.can_accommodate(4097));
     }
+
+    #[test]
+    fn test_can_accommodate_zero() {
+        let scratch_area =
+            TracerScratchArea::new(TraceeProcess::new(Pid::from_raw(1)), 0x1000, 4096);
+        assert!(scratch_area.can_accommodate(0));
+    }
+
+    #[test]
+    fn test_default_size_within_limits() {
+        assert!(TracerScratchArea::DEFAULT_SIZE >= TracerScratchArea::SIZE_LIMIT.min);
+        assert!(TracerScratchArea::DEFAULT_SIZE <= TracerScratchArea::SIZE_LIMIT.max);
+    }
+
+    #[test]
+    fn test_default_size_is_power_of_two() {
+        assert!(TracerScratchArea::DEFAULT_SIZE.is_power_of_two());
+    }
+
+    #[test]
+    fn test_scratch_size_accommodating_is_power_of_two() {
+        for size in [1, 100, 512, 1000, 2048, 5000, 8192, 65536] {
+            let result = TracerScratchArea::scratch_size_accommodating(size);
+            assert!(
+                result.is_power_of_two(),
+                "scratch_size_accommodating({}) = {} is not a power of two",
+                size,
+                result
+            );
+        }
+    }
+
+    #[test]
+    fn test_scratch_size_accommodating_at_least_doubles() {
+        // For sizes within bounds, the result should be >= 2 * input
+        for size in [512, 1024, 2048] {
+            let result = TracerScratchArea::scratch_size_accommodating(size);
+            assert!(
+                result >= size * 2,
+                "scratch_size_accommodating({}) = {} should be >= {}",
+                size,
+                result,
+                size * 2
+            );
+        }
+    }
+
+    #[test]
+    fn test_size_limit_constants() {
+        assert_eq!(TracerScratchArea::SIZE_LIMIT.min, 4 * KB);
+        assert_eq!(TracerScratchArea::SIZE_LIMIT.max, 1 * MB);
+        assert!(TracerScratchArea::SIZE_LIMIT.min < TracerScratchArea::SIZE_LIMIT.max);
+    }
+
+    #[test]
+    fn test_scratch_size_enormous_input_clamped() {
+        let result = TracerScratchArea::scratch_size_accommodating(100 * MB);
+        assert_eq!(result, 1 * MB, "Should be clamped to max");
+    }
 }
