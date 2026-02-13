@@ -735,7 +735,7 @@ impl Hypervisor {
 
         let command_path = ctx.tracee.memory.peek_string(command_path_ptr)?;
         info!(
-            original_command_path = %command_path,
+            %command_path,
             "Original execve command path: {:?}",
             command_path
         );
@@ -746,10 +746,7 @@ impl Hypervisor {
             Symlinks::Follow,
             Some(ctx.pid),
         )?;
-        info!(
-            resolved_path = ?resolved_command_path,
-            "execve command path resolved"
-        );
+        info!(?resolved_command_path, "execve command path resolved");
 
         if resolved_command_path.suppress_syscall {
             warn!("⚠️  execve path suppressed by VFS!");
@@ -760,14 +757,17 @@ impl Hypervisor {
         let c_new_cmd_path = CString::new(new_cmd_path.as_bytes()).unwrap();
         let c_new_cmd_bytes_with_nul = c_new_cmd_path.as_bytes_with_nul();
 
+        let scratch_area = ctx.scratch_area.expect("Should have a scratch area");
+        let buffer_ptr = scratch_area.address;
+
         ctx.tracee
             .memory
-            .poke_bytes(command_path_ptr, c_new_cmd_bytes_with_nul)?;
+            .poke_bytes(buffer_ptr, c_new_cmd_bytes_with_nul)?;
 
-        /*
-                ctx.tracee
-                    .with_regs(&mut |regs| regs.syscall.args[0] = buffer_ptr)?;
-        */
+        ctx.tracee
+            .registers
+            .entry
+            .with(|regs| regs.syscall.args[0] = buffer_ptr)?;
 
         Ok(())
     }
