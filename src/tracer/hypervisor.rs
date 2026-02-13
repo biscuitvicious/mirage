@@ -10,6 +10,7 @@ use std::error::Error;
 use std::ffi::CString;
 use std::fmt::Debug;
 use std::fmt::Display;
+use std::io;
 use std::path::{Path, PathBuf};
 use syscalls::Sysno;
 use syscalls::Sysno::*;
@@ -78,7 +79,7 @@ pub struct PendingMmapInjection {
 pub struct VirtualEnvironment {
     pub pending_mock: bool,
     pub getcwd_state: Option<(u64, u64)>,
-    pub pending_suppression: Option<i32>,
+    pub pending_suppression: Option<Result<u64, u64>>,
     pub fd_paths: HashMap<u64, PathBuf>,
     pub pending_open_path: Option<PathBuf>,
     pub getdents_state: Option<(u64, u64, u64)>,
@@ -196,13 +197,19 @@ impl Hypervisor {
         Self { vfs, processes }
     }
 
-    pub fn run(&mut self) -> Result<()> {
+    pub fn run(&mut self) -> Result<i32> {
         let span = tracing::info_span!("hyperv");
         let _enter = span.enter();
 
         info!("Bootstrapping...");
 
         // Kickstart all initial processes (currently just the root)
+        let root_pid = self
+            .processes
+            .keys()
+            .next()
+            .cloned()
+            .expect("No root process");
         for ctx in self.processes.values_mut() {
             let options = ptrace::Options::PTRACE_O_EXITKILL
                 | ptrace::Options::PTRACE_O_TRACESYSGOOD
@@ -220,6 +227,8 @@ impl Hypervisor {
 
         info!("Active.");
 
+        let mut root_exit_code = 0;
+
         loop {
             let span = tracing::trace_span!("loop");
             let _enter = span.enter();
@@ -236,6 +245,12 @@ impl Hypervisor {
             trace!(?wait_status, "Woken up by waitpid");
 
             if let Some(pid) = wait_status.pid() {
+                if pid == root_pid {
+                    if let WaitStatus::Exited(_, code) = wait_status {
+                        root_exit_code = code;
+                    }
+                }
+
                 if let Err(e) = self.dispatch_wait_status(pid, wait_status) {
                     warn!(?pid, error = ?e, "error handling wait status");
                 }
@@ -244,7 +259,7 @@ impl Hypervisor {
 
         info!("All processes exited.");
 
-        Ok(())
+        Ok(root_exit_code)
     }
 
     fn dispatch_wait_status(&mut self, pid: Pid, status: WaitStatus) -> Result<()> {
@@ -583,11 +598,8 @@ impl Hypervisor {
         }
 
         // PENDING SUPPRESSION
-        if let Some(ret_val) = ctx.env.pending_suppression.take() {
-            ctx.tracee
-                .registers
-                .exit
-                .with(|r| r.result = Ok(ret_val as u64))?;
+        if let Some(res) = ctx.env.pending_suppression.take() {
+            ctx.tracee.registers.exit.with(|r| r.result = res)?;
         }
 
         // PENDING MMAP INJECTION: if we previously scheduled an mmap, handle it now.
@@ -904,9 +916,23 @@ impl Hypervisor {
 
         let guest_path = self.resolve_guest_path(ctx, &original_path, dirfd);
 
-        let resolved_path =
-            self.vfs
-                .resolve(&guest_path, rule.access, rule.symlinks, Some(ctx.pid))?;
+        let res = self
+            .vfs
+            .resolve(&guest_path, rule.access, rule.symlinks, Some(ctx.pid));
+
+        let resolved_path = match res {
+            Ok(p) => p,
+            Err(e) if e.kind() == io::ErrorKind::ReadOnlyFilesystem => {
+                info!(?guest_path, "READ-ONLY FILESYSTEM ERROR. SUPPRESSING.");
+                ctx.tracee
+                    .registers
+                    .entry
+                    .with(|r| r.syscall.set_sysno(getpid))?;
+                ctx.env.pending_suppression = Some(Err(libc::EROFS as u64));
+                return Ok(());
+            }
+            Err(e) => return Err(e.into()),
+        };
 
         info!(?resolved_path, "PATH RESOLVED");
 
@@ -917,7 +943,7 @@ impl Hypervisor {
                 .registers
                 .entry
                 .with(|r| r.syscall.set_sysno(getpid))?;
-            ctx.env.pending_suppression = Some(0);
+            ctx.env.pending_suppression = Some(Ok(0));
         } else {
             let mut bytes = resolved_path
                 .host_path
@@ -1020,12 +1046,35 @@ impl Hypervisor {
             ctx.tracee.memory.peek_string(old_ptr),
             ctx.tracee.memory.peek_string(new_ptr),
         ) {
-            if let Ok(()) = self.vfs.rename(Path::new(&old_path), Path::new(&new_path)) {
-                ctx.tracee
-                    .registers
-                    .entry
-                    .with(|r| r.syscall.set_sysno(getpid))?;
-                ctx.env.pending_suppression = Some(0);
+            match self.vfs.rename(Path::new(&old_path), Path::new(&new_path)) {
+                Ok(()) => {
+                    ctx.tracee
+                        .registers
+                        .entry
+                        .with(|r| r.syscall.set_sysno(getpid))?;
+                    ctx.env.pending_suppression = Some(Ok(0));
+                }
+                Err(e) if e.kind() == io::ErrorKind::ReadOnlyFilesystem => {
+                    ctx.tracee
+                        .registers
+                        .entry
+                        .with(|r| r.syscall.set_sysno(getpid))?;
+                    ctx.env.pending_suppression = Some(Err(libc::EROFS as u64));
+                }
+                Err(e) => {
+                    // For now, let other errors through or fail?
+                    // Safe path is to suppress and return the actual error kind if we can map it.
+                    let errno = match e.kind() {
+                        io::ErrorKind::NotFound => libc::ENOENT,
+                        io::ErrorKind::PermissionDenied => libc::EACCES,
+                        _ => libc::EIO,
+                    };
+                    ctx.tracee
+                        .registers
+                        .entry
+                        .with(|r| r.syscall.set_sysno(getpid))?;
+                    ctx.env.pending_suppression = Some(Err(errno as u64));
+                }
             }
         }
         Ok(())

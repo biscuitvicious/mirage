@@ -361,7 +361,7 @@ impl VFS {
                 let target = lowers[0].host_path.join(sub_path);
                 if op != FsOp::Read {
                     return Err(io::Error::new(
-                        io::ErrorKind::PermissionDenied,
+                        io::ErrorKind::ReadOnlyFilesystem,
                         "Read-only file system",
                     ));
                 }
@@ -510,7 +510,7 @@ impl VFS {
             if op == FsOp::Write || op == FsOp::Mkdir {
                 if current_top.as_os_str().is_empty() {
                     return Err(io::Error::new(
-                        io::ErrorKind::PermissionDenied,
+                        io::ErrorKind::ReadOnlyFilesystem,
                         "No writable layer",
                     ));
                 }
@@ -2102,5 +2102,40 @@ mod tests {
             vfs.mask_path(Path::new("/host/sub/file")),
             Some(PathBuf::from("/sub/file"))
         );
+    }
+
+    #[test]
+    fn test_vfs_rename_ro_security() -> io::Result<()> {
+        let mut vfs = VFS::new();
+        let jail = TempDir::new()?;
+        let work = TempDir::new()?;
+
+        // Source is in a RO mount
+        vfs.add_mount(
+            jail.path().to_path_buf(),
+            PathBuf::from("/"),
+            MountMode::ReadOnly,
+            None,
+        );
+        // Target is ALSO in a RO mount
+        vfs.add_mount(
+            work.path().to_path_buf(),
+            PathBuf::from("/work"),
+            MountMode::ReadOnly,
+            None,
+        );
+
+        fs::write(jail.path().join("src.txt"), "hello")?;
+
+        // This should fail because the target resolves to a RO mount with no upper layer
+        let res = vfs.rename(Path::new("/src.txt"), Path::new("/work/dst.txt"));
+        assert!(res.is_err(), "Rename to RO mount should fail");
+        assert_eq!(
+            res.unwrap_err().kind(),
+            io::ErrorKind::ReadOnlyFilesystem,
+            "Should return ReadOnlyFilesystem"
+        );
+
+        Ok(())
     }
 }

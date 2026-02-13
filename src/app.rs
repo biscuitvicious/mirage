@@ -95,7 +95,8 @@ pub fn run_vec(args_vec: Vec<String>) -> Result<()> {
     match result {
         Ok(Bootstrap::Handover(success)) => {
             let mut hyperv = Hypervisor::new(success);
-            hyperv.run().context("Hypervisor exited with error")
+            let exit_code = hyperv.run().context("Hypervisor exited with error")?;
+            std::process::exit(exit_code);
         }
         Err(e) => Err(e),
         _ => unreachable!(

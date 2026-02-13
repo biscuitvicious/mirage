@@ -113,7 +113,7 @@ impl Gauntlet {
 
     /// Executes a shell script within the virtualized Mirage environment.
     /// This triggers real syscalls which Mirage must intercept and redirect.
-    fn run_command(&self, script: &str, guest_root: bool) {
+    fn run_command(&self, script: &str, guest_root: bool) -> i32 {
         let vfs = self.create_vfs(if guest_root {
             Some(PathBuf::from("/"))
         } else {
@@ -136,7 +136,7 @@ impl Gauntlet {
         match bootstrap {
             Ok(Bootstrap::Handover(handover)) => {
                 let mut hyperv = Hypervisor::new(handover);
-                hyperv.run().expect("Hypervisor exited with error");
+                hyperv.run().expect("Hypervisor exited with error")
             }
             Err(e) => panic!("Bootstrap failed: {:?}", e),
             _ => unreachable!("Bootstrap::dispatch returned unexpected state"),
@@ -723,5 +723,123 @@ fn test_gauntlet_cwd_priority() -> Result<()> {
     }
 
     std::env::set_current_dir(original_cwd)?;
+    Ok(())
+}
+
+fn run_command_with_vfs(vfs: VFS, script: &str) -> Result<i32> {
+    let shell = "/bin/sh";
+    let args = ["-c", script];
+
+    let bootstrap = Bootstrap::new(
+        vfs,
+        Path::new("/").to_path_buf(),
+        shell.to_string(),
+        args.map(str::to_string).into(),
+        false,
+    )?
+    .dispatch()?;
+
+    if let Bootstrap::Handover(handover) = bootstrap {
+        let mut hyperv = Hypervisor::new(handover);
+        Ok(hyperv.run()?)
+    } else {
+        panic!("Unexpected bootstrap state");
+    }
+}
+
+#[test]
+#[serial]
+fn test_gauntlet_read_only_enforcement() -> Result<()> {
+    init_test_logging();
+    let g = Gauntlet::new();
+
+    let mut vfs = VFS::new();
+    // 1. RO mount for /
+    vfs.add_mount(
+        g.lower.clone(),
+        PathBuf::from("/"),
+        MountMode::ReadOnly,
+        Some(Arc::new(File::open(&g.lower)?)),
+    );
+
+    // 2. RW mount for /work (Identity)
+    vfs.add_mount(
+        g.work.clone(),
+        PathBuf::from("/work"),
+        MountMode::ReadWrite,
+        Some(Arc::new(File::open(&g.work)?)),
+    );
+
+    // 3. System mounts for tooling
+    vfs.add_mount(
+        PathBuf::from("/usr"),
+        PathBuf::from("/usr"),
+        MountMode::ReadOnly,
+        None,
+    );
+    vfs.add_mount(
+        PathBuf::from("/bin"),
+        PathBuf::from("/bin"),
+        MountMode::ReadOnly,
+        None,
+    );
+    vfs.add_mount(
+        PathBuf::from("/lib"),
+        PathBuf::from("/lib"),
+        MountMode::ReadOnly,
+        None,
+    );
+    #[cfg(target_arch = "x86_64")]
+    vfs.add_mount(
+        PathBuf::from("/lib64"),
+        PathBuf::from("/lib64"),
+        MountMode::ReadOnly,
+        None,
+    );
+
+    // 4. Test various forbidden operations on RO mount
+    // We run them all in a subshell and redirect everything to a file in /work
+    let script = r#"(
+        touch /root_file.txt
+        mkdir /new_dir
+        rm /read_only.txt
+        /bin/sh -c 'echo data > /read_only.txt'
+        mv /read_only.txt /moved.txt
+    ) > /work/output.log 2>&1"#;
+
+    run_command_with_vfs(vfs.clone(), script)?;
+
+    let output = fs::read_to_string(g.work.join("output.log"))?;
+
+    let expected = r#"touch: cannot touch '/root_file.txt': Read-only file system
+mkdir: cannot create directory '/new_dir': Read-only file system
+rm: cannot remove '/read_only.txt': Read-only file system
+/bin/sh: line 1: /read_only.txt: Read-only file system
+mv: cannot move '/read_only.txt' to '/moved.txt': Read-only file system
+"#;
+
+    assert_eq!(
+        output, expected,
+        "Mirage output did not match expected read-only error sequence"
+    );
+
+    // 5. Test allowed operations on RW mount
+    let allowed = [
+        "touch /work/ok.txt",
+        "mkdir /work/subdir",
+        "echo 'hello' > /work/ok.txt",
+        "mv /work/ok.txt /work/moved.txt",
+        "rm /work/moved.txt",
+    ];
+
+    for cmd in allowed {
+        let exit_code = run_command_with_vfs(vfs.clone(), cmd)?;
+        assert_eq!(
+            exit_code, 0,
+            "Command '{}' should have succeeded on read-write mount",
+            cmd
+        );
+    }
+
     Ok(())
 }
