@@ -4,8 +4,8 @@ use std::{marker::PhantomData, mem};
 use crate::{
     Data, Serde,
     tracee::{
-        get_syscall_info::{ProgramState, SyscallInvocation},
-        process::{Entry, Exit, Registers},
+        get_syscall_info::{ProgramState, SyscallDefinition},
+        registers::{Registers, SyscallEntry, SyscallExit},
     },
 };
 
@@ -58,30 +58,13 @@ pub struct NativeRegisters {
 }
 
 impl NativeRegisters {
-    pub fn into_entry(self) -> Registers<Entry> {
+    pub fn into_entry(self) -> Registers<SyscallEntry> {
         Registers {
-            syscall: SyscallInvocation {
-                nr: self.orig_rax, // Use orig_rax at entry for syscall number
-                args: [self.rdi, self.rsi, self.rdx, self.r10, self.r8, self.r9],
-            },
-            // At entry, rax is often same as nr, but we map it just in case
-            return_value: self.rax,
-            state: ProgramState {
-                pc: self.rip,
-                sp: self.rsp,
-            },
-            native: self,
-            _marker: PhantomData,
-        }
-    }
-
-    pub fn into_exit(self) -> Registers<Exit> {
-        Registers {
-            syscall: SyscallInvocation {
+            syscall: SyscallDefinition {
                 nr: self.orig_rax,
                 args: [self.rdi, self.rsi, self.rdx, self.r10, self.r8, self.r9],
             },
-            return_value: self.rax, // At exit, rax is the actual result
+            result: Ok(self.orig_rax),
             state: ProgramState {
                 pc: self.rip,
                 sp: self.rsp,
@@ -91,7 +74,28 @@ impl NativeRegisters {
         }
     }
 
-    pub fn sync_entry(&mut self, regs: Registers<Entry>) {
+    pub fn into_exit(self) -> Registers<SyscallExit> {
+        Registers {
+            syscall: SyscallDefinition {
+                nr: self.orig_rax,
+                args: [self.rdi, self.rsi, self.rdx, self.r10, self.r8, self.r9],
+            },
+            // At exit, rax is the actual result
+            result: if self.rax as i64 >= 0 {
+                Ok(self.rax)
+            } else {
+                Err(-(self.rax as i64) as u64)
+            },
+            state: ProgramState {
+                pc: self.rip,
+                sp: self.rsp,
+            },
+            native: self,
+            _marker: PhantomData,
+        }
+    }
+
+    pub fn sync_entry(&mut self, regs: Registers<SyscallEntry>) {
         self.orig_rax = regs.syscall.nr;
         self.rdi = regs.syscall.args[0];
         self.rsi = regs.syscall.args[1];
@@ -102,15 +106,16 @@ impl NativeRegisters {
 
         // Note: we usually don't touch rax at entry unless
         // we are skipping the syscall (setting nr to -1)
-        self.rax = regs.return_value;
+        self.rax = regs.result.map_or_else(|e| -(e as i64) as u64, |v| v);
 
         self.rip = regs.state.pc;
         self.rsp = regs.state.sp;
     }
 
-    pub fn sync_exit(&mut self, regs: Registers<Exit>) {
+    pub fn sync_exit(&mut self, regs: Registers<SyscallExit>) {
         // At exit, we only care about the return value and potential PC/SP changes
-        self.rax = regs.return_value;
+        self.rax = regs.result.map_or_else(|e| -(e as i64) as u64, |v| v);
+
         self.rip = regs.state.pc;
         self.rsp = regs.state.sp;
         // orig_rax, rdi, etc. should generally remain untouched at exit

@@ -1,4 +1,4 @@
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, anyhow, bail};
 use libc::{O_CLOEXEC, O_NONBLOCK, pipe2};
 use nix::errno::Errno;
 use nix::sys::signal::Signal;
@@ -12,13 +12,21 @@ use std::iter::once;
 use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::Duration;
-use tracing::{debug, info, info_span};
+use syscalls::Sysno;
+use tracing::{debug, error, info, info_span};
 
-use crate::tracee::get_syscall_info::SyscallInfo;
-use crate::tracee::process::{self, TraceeProcess};
-use crate::tracer::vfs::{FsOp, Symlinks, VFS};
-use crate::types::{into_c_string, truncating_join};
-use crate::{Data, Order, Serde};
+use crate::{
+    Data, Order, Serde,
+    tracee::{
+        arch::native::InstructionPointer, get_syscall_info::SyscallInfo, process::TraceeProcess,
+    },
+    tracer::{
+        hypervisor::{ProcessContext, SyscallBoundary},
+        memory::track::TracerScratchArea,
+        vfs::{FsOp, Symlinks, VFS},
+    },
+    types::{into_c_string, truncating_join},
+};
 
 #[repr(i32)]
 #[derive(Data!, Order!, Serde!, Debug)]
@@ -60,7 +68,7 @@ impl Display for StartupStage {
 }
 
 #[derive(Debug)]
-pub struct Init {
+pub struct BootstrapInit {
     pub vfs: VFS,
     pub host_workdir: PathBuf,
     pub c_host_cmd: CString,
@@ -69,7 +77,7 @@ pub struct Init {
 }
 
 #[derive(Debug)]
-pub struct ForkChild {
+pub struct BootstrapForkChild {
     pub write_error_fd: i32,
     pub host_workdir: PathBuf,
     pub host_cmd: CString,
@@ -78,25 +86,24 @@ pub struct ForkChild {
 }
 
 #[derive(Debug)]
-pub struct ForkParent {
+pub struct BootstrapForkParent {
     pub tracee: TraceeProcess,
     pub read_error_fd: i32,
     pub vfs: VFS,
 }
 
 #[derive(Debug)]
-pub struct Handover {
+pub struct BootstrapHandover {
     pub vfs: VFS,
-    pub tracee: TraceeProcess,
-    pub buffered_signals: Vec<Signal>,
+    pub root_child: ProcessContext,
 }
 
 #[derive(Debug)]
 pub enum Bootstrap {
-    Init(Init),
-    ForkChild(ForkChild),
-    ForkParent(ForkParent),
-    Handover(Handover),
+    Init(BootstrapInit),
+    ForkChild(BootstrapForkChild),
+    ForkParent(BootstrapForkParent),
+    Handover(BootstrapHandover),
 }
 
 impl Bootstrap {
@@ -125,7 +132,7 @@ impl Bootstrap {
             .into_owned(),
         )?;
 
-        Ok(Bootstrap::Init(Init {
+        Ok(Bootstrap::Init(BootstrapInit {
             vfs,
             host_workdir: resolved_workdir,
             c_host_cmd: c_resolved_command,
@@ -171,7 +178,7 @@ impl Bootstrap {
     }
 }
 
-impl Init {
+impl BootstrapInit {
     fn create_child_error_pipe() -> Result<(i32, i32)> {
         let mut error_fds = [0; 2];
         Errno::result(unsafe { pipe2(error_fds.as_mut_ptr(), O_CLOEXEC | O_NONBLOCK) })?;
@@ -194,7 +201,7 @@ impl Init {
         match unsafe { fork() } {
             Ok(ForkResult::Child) => {
                 unsafe { libc::close(read_error_fd) };
-                Bootstrap::ForkChild(ForkChild {
+                Bootstrap::ForkChild(BootstrapForkChild {
                     write_error_fd,
                     host_workdir: self.host_workdir,
                     host_cmd: self.c_host_cmd,
@@ -205,7 +212,7 @@ impl Init {
             }
             Ok(ForkResult::Parent { child }) => {
                 unsafe { libc::close(write_error_fd) };
-                Bootstrap::ForkParent(ForkParent {
+                Bootstrap::ForkParent(BootstrapForkParent {
                     tracee: TraceeProcess::new(child),
                     read_error_fd,
                     vfs: self.vfs,
@@ -217,13 +224,16 @@ impl Init {
     }
 }
 
-impl ForkChild {
+impl BootstrapForkChild {
     pub fn dispatch(self) -> Result<Bootstrap> {
         let result = (|| -> std::result::Result<(), (StartupStage, Errno)> {
             ptrace::traceme().map_err(StartupStage::Traceme.errno_decorator())?;
             signal::raise(Signal::SIGSTOP).map_err(StartupStage::RaiseStop.errno_decorator())?;
 
-            chdir(self.host_workdir.as_path()).map_err(StartupStage::Chdir.errno_decorator())?;
+            if !self.host_workdir.as_os_str().is_empty() {
+                chdir(self.host_workdir.as_path())
+                    .map_err(StartupStage::Chdir.errno_decorator())?;
+            }
 
             execve(&self.host_cmd, &self.argv, &self.envp)
                 .map(|_| ())
@@ -244,7 +254,13 @@ impl ForkChild {
     }
 }
 
-impl ForkParent {
+enum BootstrapSupervisorState {
+    AwaitExecveSyscallExit,
+    AwaitFirstSyscallEntry,
+    AwaitMmapSyscallExit,
+}
+
+impl BootstrapForkParent {
     fn is_crash_signal(sig: Signal) -> bool {
         matches!(
             sig,
@@ -309,7 +325,7 @@ impl ForkParent {
         Ok(startup_err)
     }
 
-    fn dispatch(self) -> anyhow::Result<Handover> {
+    fn dispatch(self) -> anyhow::Result<BootstrapHandover> {
         // 1. Wait for child to raise(SIGSTOP)
         waitpid(self.tracee.pid, None).context("Failed initial waitpid")?;
 
@@ -325,15 +341,22 @@ impl ForkParent {
             )
         })?;
 
-        // 3. Monitor loop
-        let buffered_signals = self.monitor_startup()?;
+        // 3. Create a process context for the initial tracee and run the
+        //    startup monitor bound to that context. This allows the bootstrap
+        //    monitor to schedule async injections and finalize them while the
+        //    tracee is still under bootstrap control.
+        let mut root_ctx = ProcessContext::new(self.tracee);
 
-        // 4. Check status pipe
-        match Self::read_child_status_pipe(self.read_error_fd, self.tracee.pid) {
-            Ok(None) => Ok(Handover {
+        // Run the monitor loop in the context and let it populate
+        // `root_ctx.pending_signals` and potentially `root_ctx.scratch_area`
+        // (e.g. after an async mmap completes).
+        self.monitor_startup_ctx(&mut root_ctx)?;
+
+        // 4. Check status pipe (child reported startup failure or success)
+        match Self::read_child_status_pipe(self.read_error_fd, root_ctx.pid) {
+            Ok(None) => Ok(BootstrapHandover {
                 vfs: self.vfs,
-                tracee: self.tracee,
-                buffered_signals,
+                root_child: root_ctx,
             }),
             Ok(Some((stage, errno))) => {
                 Err(errno).context(format!("Child startup failed at stage [{:?}]", stage))
@@ -342,53 +365,128 @@ impl ForkParent {
         }
     }
 
-    fn monitor_startup(&self) -> Result<Vec<Signal>> {
-        let span = info_span!("startup_loop", child_pid = ?self.tracee.pid);
+    fn monitor_startup_ctx(&self, ctx: &mut ProcessContext) -> Result<()> {
+        let span = info_span!("startup_loop", child_pid = ?ctx.tracee.pid);
         let _ = span.enter();
 
-        let mut captured_signals = Vec::new();
         let mut next_injection = None;
 
+        use BootstrapSupervisorState::*;
+
+        let mut state = AwaitExecveSyscallExit;
+
         loop {
-            ptrace::syscall(self.tracee.pid, next_injection).context(
+            ptrace::syscall(ctx.tracee.pid, next_injection).context(
                 "Failure requesting ptrace::syscall for child process in startup monitor",
             )?;
 
             // Reset injection unless we hit a crash
             next_injection = None;
 
-            let status = waitpid(self.tracee.pid, None)
+            let status = waitpid(ctx.tracee.pid, None)
                 .context("Failure waiting for child process in startup monitor")?;
-
-            // We use ok() here because if the process died (WaitStatus::Exited),
-            // getting syscall info might fail or be irrelevant.
-            let sys_info = self.tracee.get_syscall_info().ok();
-
-            debug!(?status, ?sys_info, "Bootstrap stop");
 
             match status {
                 WaitStatus::PtraceSyscall(_) => {
-                    if let Some(SyscallInfo::Exit { .. }) = sys_info {
-                        let exit_regs = self.tracee.registers.load::<process::Exit>().context(
-                            "Failure loading registers for child process in startup monitor",
-                        )?;
+                    // `get_syscall_info` may fail for terminated processes, so treat it as Optional.
+                    let sys_info = ctx.tracee.get_syscall_info().ok();
 
-                        if exit_regs.syscall.try_sysno() == Some(syscalls::Sysno::execve) {
-                            Errno::result(exit_regs.return_value as i64)
-                                .context("Child process execve exited with failure")?;
+                    debug!(?sys_info, "Bootstrap syscall stop");
 
-                            info!(
-                                "Child process execve finished successfully, ready for next step"
-                            );
-                            break;
+                    match state {
+                        AwaitExecveSyscallExit => {
+                            if let Some(SyscallInfo::SyscallExit { .. }) = &sys_info {
+                                let exit_regs = ctx.tracee.registers.exit.load().context(
+                                    "Failure loading registers for child process in startup monitor",
+                                )?;
+
+                                if exit_regs.syscall.try_sysno() == Some(Sysno::execve) {
+                                    // If execve failed, propagate the error.
+                                    exit_regs
+                                        .nix_result()
+                                        .context("Child process execve exited with failure")?;
+
+                                    info!(
+                                        "Child process execve finished successfully, scheduling bootstrap mmap injection on next syscall"
+                                    );
+
+                                    state = AwaitFirstSyscallEntry;
+                                }
+                            }
+                        }
+                        AwaitFirstSyscallEntry => {
+                            if let Some(SyscallInfo::SyscallEntry { .. }) = &sys_info {
+                                debug!("Injected mmap syscall entry");
+                                ctx.inject_mmap(
+                                    TracerScratchArea::SIZE_LIMIT.min,
+                                    SyscallBoundary::Entry,
+                                )?;
+                                state = AwaitMmapSyscallExit;
+                            }
+                        }
+                        AwaitMmapSyscallExit => {
+                            if let Some(SyscallInfo::SyscallExit { .. }) = &sys_info {
+                                let exit_regs = ctx.tracee.registers.exit.load().context(
+                                    "Failure loading registers for child process in startup monitor",
+                                )?;
+
+                                if exit_regs.syscall.try_sysno() != Some(Sysno::mmap) {
+                                    bail!(
+                                        "Expected mmap syscall exit but syscall exit was for: {}",
+                                        exit_regs.syscall.try_sysno().unwrap()
+                                    );
+                                }
+
+                                // Check whether an async mmap we scheduled has just completed.
+                                let Some(pending) = ctx.env.pending_mmap_injection.take() else {
+                                    bail!("Expected pending mmap injection in process context");
+                                };
+
+                                let instruction_pointer = match pending.injected_at {
+                                    SyscallBoundary::Entry => InstructionPointer::Rewind,
+                                    SyscallBoundary::Exit => InstructionPointer::Restore,
+                                };
+
+                                pending.register_backup.restore(instruction_pointer)?;
+
+                                let result = exit_regs.nix_result();
+
+                                match result {
+                                    Err(errno) => {
+                                        error!(%errno, "mmap injection failed during bootstrap");
+
+                                        return Err(errno)
+                                            .context("Bootstrap mmap injection failed");
+                                    }
+                                    Ok(mmap_address) => {
+                                        let scratch_area = TracerScratchArea::new(
+                                            ctx.tracee,
+                                            mmap_address as u64,
+                                            pending.size,
+                                        );
+
+                                        ctx.scratch_area = Some(scratch_area);
+
+                                        info!(
+                                            ?scratch_area,
+                                            "mmap injection succeeded during bootstrap"
+                                        );
+
+                                        // We've finished the important bootstrap task; handover will occur.
+                                        break;
+                                    }
+                                }
+                            }
                         }
                     }
                 }
+
                 WaitStatus::PtraceEvent(_, _, event)
                     if event == ptrace::Event::PTRACE_EVENT_EXEC as i32 =>
                 {
                     debug!("PTRACE_EVENT_EXEC (child process execve success) detected");
                 }
+
                 WaitStatus::Stopped(_, sig) => {
                     if sig == Signal::SIGTRAP {
                         // Internal ptrace stop, ignore.
@@ -400,19 +498,22 @@ impl ForkParent {
                             ?sig,
                             "Captured signal during bootstrap, buffering for later dispatch post bootstrap"
                         );
-                        captured_signals.push(sig);
+                        // Move bootstrap pending signals into the ProcessContext's queue.
+                        ctx.pending_signals.push_back(sig);
                     }
                 }
+
                 WaitStatus::Exited(_, _) | WaitStatus::Signaled(_, _, _) => {
                     debug!(?status, "Child terminated during startup");
                     break;
                 }
+
                 _ => {
                     debug!(?status, "Unhandled status during bootstrap");
                 }
             }
         }
 
-        Ok(captured_signals)
+        Ok(())
     }
 }

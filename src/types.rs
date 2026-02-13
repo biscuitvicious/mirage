@@ -8,6 +8,7 @@ use std::{
 use crate::{Data, Serde};
 
 pub const KB: usize = 1024;
+pub const MB: usize = 1024 * KB;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Copy)]
 pub struct Bounds<T: Ord + Copy> {

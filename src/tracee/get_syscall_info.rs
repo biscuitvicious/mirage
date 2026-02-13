@@ -1,4 +1,3 @@
-use anyhow::format_err;
 use nix::errno::Errno;
 use nix::unistd::Pid;
 use std::fmt;
@@ -6,10 +5,10 @@ use std::fmt::Debug;
 use std::fmt::Formatter;
 use std::mem::MaybeUninit;
 
-use crate::Data;
-use crate::Serde;
-use crate::types::Hex;
-use crate::types::Naked;
+use crate::{
+    Data, Serde,
+    types::{Hex, Naked},
+};
 
 #[cfg(target_arch = "aarch64")]
 const PTRACE_GET_SYSCALL_INFO: i32 = 0x420e;
@@ -48,12 +47,12 @@ impl Into<ProgramState> for ptrace_syscall_info {
 }
 
 #[derive(Data!, Serde!, Default)]
-pub struct SyscallInvocation {
+pub struct SyscallDefinition {
     pub nr: u64,
     pub args: [u64; 6],
 }
 
-impl SyscallInvocation {
+impl SyscallDefinition {
     pub fn name(&self) -> String {
         self.try_sysno()
             .map_or_else(|| format!("({})", self.nr), |no| no.name().to_string())
@@ -68,9 +67,9 @@ impl SyscallInvocation {
     }
 }
 
-impl Debug for SyscallInvocation {
+impl Debug for SyscallDefinition {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        f.debug_tuple("SyscallInvocation")
+        f.debug_tuple("SyscallDefinition")
             .field(&Naked(self.name()))
             .field(&self.args.map(Hex))
             .finish()
@@ -79,46 +78,48 @@ impl Debug for SyscallInvocation {
 
 #[derive(Copy, Clone, Eq, PartialEq, Hash)]
 pub enum SyscallInfo {
-    Entry {
-        syscall: SyscallInvocation,
-        pointers: ProgramState,
+    SyscallEntry {
+        state: ProgramState,
+        syscall: SyscallDefinition,
     },
-    Exit {
+    SyscallExit {
+        state: ProgramState,
         result: Result<u64, u64>,
-        pointers: ProgramState,
     },
-    Seccomp {
-        syscall: SyscallInvocation,
+    SyscallSeccomp {
+        state: ProgramState,
+        syscall: SyscallDefinition,
         user_tag: u32,
-        pointers: ProgramState,
     },
     None {
-        pointers: ProgramState,
+        state: ProgramState,
     },
 }
 
 impl Debug for SyscallInfo {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         match self {
-            SyscallInfo::Entry { syscall, pointers } => f
-                .debug_tuple("Entry")
+            SyscallInfo::SyscallEntry { syscall, state } => f
+                .debug_tuple("SyscallEntry")
                 .field(syscall)
-                .field(pointers)
+                .field(state)
                 .finish(),
-            SyscallInfo::Exit { result, pointers } => {
-                f.debug_tuple("Exit").field(result).field(pointers).finish()
-            }
-            SyscallInfo::Seccomp {
+            SyscallInfo::SyscallExit { result, state } => f
+                .debug_tuple("SyscallExit")
+                .field(result)
+                .field(state)
+                .finish(),
+            SyscallInfo::SyscallSeccomp {
                 syscall,
                 user_tag,
-                pointers,
+                state,
             } => f
-                .debug_tuple("Seccomp")
+                .debug_tuple("SyscallSeccomp")
                 .field(syscall)
                 .field(&Hex(*user_tag as u64))
-                .field(pointers)
+                .field(state)
                 .finish(),
-            SyscallInfo::None { pointers } => f.debug_tuple("None").field(pointers).finish(),
+            SyscallInfo::None { state } => f.debug_tuple("None").field(state).finish(),
         }
     }
 }
@@ -129,40 +130,40 @@ impl From<ptrace_syscall_info> for SyscallInfo {
             PTRACE_SYSCALL_INFO_ENTRY => {
                 let syscall_info_entry = unsafe { sys_info.u.entry }; // union is unsafe
 
-                SyscallInfo::Entry {
-                    syscall: SyscallInvocation {
+                SyscallInfo::SyscallEntry {
+                    syscall: SyscallDefinition {
                         nr: syscall_info_entry.nr,
                         args: syscall_info_entry.args,
                     },
-                    pointers: sys_info.into(),
+                    state: sys_info.into(),
                 }
             }
             PTRACE_SYSCALL_INFO_EXIT => {
                 let syscall_info_exit = unsafe { sys_info.u.exit }; // union is unsafe
 
-                SyscallInfo::Exit {
+                SyscallInfo::SyscallExit {
                     result: if syscall_info_exit.is_error == 0 {
                         Ok(syscall_info_exit.rval as u64)
                     } else {
                         Err(-syscall_info_exit.rval as u64) // error code is the negated value
                     },
-                    pointers: sys_info.into(),
+                    state: sys_info.into(),
                 }
             }
             PTRACE_SYSCALL_INFO_SECCOMP => {
                 let syscall_info_seccomp = unsafe { sys_info.u.seccomp }; // union is unsafe
 
-                SyscallInfo::Seccomp {
-                    syscall: SyscallInvocation {
+                SyscallInfo::SyscallSeccomp {
+                    syscall: SyscallDefinition {
                         nr: syscall_info_seccomp.nr,
                         args: syscall_info_seccomp.args,
                     },
                     user_tag: syscall_info_seccomp.ret_data,
-                    pointers: sys_info.into(),
+                    state: sys_info.into(),
                 }
             }
             PTRACE_SYSCALL_INFO_NONE => SyscallInfo::None {
-                pointers: sys_info.into(),
+                state: sys_info.into(),
             },
             unrecognized_op => panic!(
                 "Illegal state: Unexpected syscall info op: {} (expected one of: {:?})",
@@ -178,7 +179,7 @@ impl From<ptrace_syscall_info> for SyscallInfo {
     }
 }
 
-pub fn get_syscall_info(pid: Pid) -> anyhow::Result<ptrace_syscall_info> {
+pub fn get_syscall_info(pid: Pid) -> nix::Result<ptrace_syscall_info> {
     let mut info = MaybeUninit::<ptrace_syscall_info>::uninit();
     let size = std::mem::size_of::<ptrace_syscall_info>();
 
@@ -192,7 +193,8 @@ pub fn get_syscall_info(pid: Pid) -> anyhow::Result<ptrace_syscall_info> {
     };
 
     if ret < 0 {
-        Err(format_err!("{}", Errno::last()))
+        // TODO: Is ret == -errno so we can use Errno:from_raw(-ret as i32) instead?
+        Err(Errno::last())
     } else {
         Ok(unsafe { info.assume_init() })
     }

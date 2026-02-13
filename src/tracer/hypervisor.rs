@@ -1,8 +1,8 @@
 use anyhow::{Context, Result, bail, format_err};
-use libc;
+
 use nix::errno::Errno;
 use nix::sys::ptrace;
-use nix::sys::signal::Signal;
+use nix::sys::signal::{Signal, kill};
 use nix::sys::wait::{WaitStatus, waitpid};
 use nix::unistd::Pid;
 use std::collections::{HashMap, VecDeque};
@@ -13,22 +13,22 @@ use std::fmt::Display;
 use std::path::{Path, PathBuf};
 use syscalls::Sysno;
 use syscalls::Sysno::*;
-use tracing::{debug, error, info, trace, warn};
+use tracing::{debug, debug_span, error, info, trace, warn};
 
-use crate::Data;
 use crate::{
-    Service,
+    Data, Service,
     tracee::{
-        arch::native::InstructionPointer::Rewind,
+        arch::native::{InstructionPointer, NativeRegistersBackup},
         get_syscall_info::{
-            SyscallInfo::{Entry, Exit},
-            SyscallInvocation,
+            SyscallDefinition,
+            SyscallInfo::{SyscallEntry as InfoEntry, SyscallExit as InfoExit},
         },
-        process::{self, Registers, TraceeProcess},
+        process::TraceeProcess,
+        registers::{SyscallEntry, SyscallExit},
     },
     tracer::{
-        bootstrap::Handover,
-        memory::track::TraceeMemoryArea,
+        bootstrap::BootstrapHandover,
+        memory::track::TracerScratchArea,
         syscalls::{AutoResolveConfig, AutoResolveRule},
         vfs::{FsOp, Symlinks, VFS},
     },
@@ -38,15 +38,13 @@ use crate::{
 // 2. State & Context Management
 // ==========================================
 
+// TODO: Refactor to reflect actual usage
 #[derive(Debug)]
 pub enum InjectionError {
-    MmapFailed(#[allow(dead_code)] i64),
-    InsufficientAllocationSize(#[allow(dead_code)] usize),
-    RegisterAccessFailed,
-    #[allow(dead_code)]
-    SingleStepFailed,
-    #[allow(dead_code)]
-    ArchitectureNotSupported,
+    MmapFailed(Errno),
+    RegisterAccessFailed(Errno),
+    InsufficientAllocationSize { required: usize, available: usize },
+    ScratchAreaNotInitialized,
 }
 
 impl Display for InjectionError {
@@ -57,9 +55,47 @@ impl Display for InjectionError {
 
 impl Error for InjectionError {}
 
-impl From<nix::Error> for InjectionError {
-    fn from(_: nix::Error) -> Self {
-        InjectionError::RegisterAccessFailed
+#[derive(Data!, Debug)]
+pub enum ProcessStatus {
+    Alive,
+    Exited,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SyscallBoundary {
+    Entry,
+    Exit,
+}
+
+#[derive(Clone, Debug)]
+pub struct PendingMmapInjection {
+    pub size: usize,
+    pub register_backup: NativeRegistersBackup,
+    pub injected_at: SyscallBoundary,
+}
+
+#[derive(Clone, Debug)]
+pub struct VirtualEnvironment {
+    pub pending_mock: bool,
+    pub getcwd_state: Option<(u64, u64)>,
+    pub pending_suppression: Option<i32>,
+    pub fd_paths: HashMap<u64, PathBuf>,
+    pub pending_open_path: Option<PathBuf>,
+    pub getdents_state: Option<(u64, u64, u64)>,
+    pub pending_mmap_injection: Option<PendingMmapInjection>,
+}
+
+impl VirtualEnvironment {
+    pub fn new() -> Self {
+        VirtualEnvironment {
+            pending_mock: false,
+            getcwd_state: None,
+            pending_suppression: None,
+            fd_paths: HashMap::new(),
+            pending_open_path: None,
+            getdents_state: None,
+            pending_mmap_injection: None,
+        }
     }
 }
 
@@ -67,42 +103,63 @@ impl From<nix::Error> for InjectionError {
 pub struct ProcessContext {
     pub pid: Pid,
     pub tracee: TraceeProcess,
-    pub pending_mock: bool,
-    pub getcwd_state: Option<(u64, u64)>,
-    pub pending_suppression: Option<i64>,
-    pub fd_paths: HashMap<u64, PathBuf>,
-    pub pending_open_path: Option<PathBuf>,
-    pub getdents_state: Option<(u64, u64, u64)>,
-    pub scratch_area: Option<TraceeMemoryArea>,
     pub pending_signals: VecDeque<Signal>,
-}
-
-#[derive(Data!, Debug)]
-pub enum ProcessRetention {
-    Alive,
-    Exited,
+    pub scratch_area: Option<TracerScratchArea>,
+    pub env: VirtualEnvironment,
 }
 
 impl ProcessContext {
-    pub fn new(process: TraceeProcess) -> Self {
+    pub fn new(tracee: TraceeProcess) -> Self {
         Self {
-            pid: process.pid,
-            tracee: process,
-            pending_mock: false,
-            getcwd_state: None,
-            pending_suppression: None,
-            fd_paths: HashMap::new(),
-            pending_open_path: None,
-            getdents_state: None,
-            scratch_area: None,
+            pid: tracee.pid,
+            tracee,
             pending_signals: VecDeque::new(),
+            scratch_area: None,
+            env: VirtualEnvironment::new(),
         }
+    }
+
+    pub fn inject_mmap(&mut self, size: usize, boundary: SyscallBoundary) -> Result<()> {
+        // Take a snapshot so we can restore it after injection completes.
+        // We use the generic backup method to ensure architectural fixes are applied
+        // based on the boundary context.
+        let backup = match boundary {
+            SyscallBoundary::Entry => self.tracee.registers.backup::<SyscallEntry>()?,
+            SyscallBoundary::Exit => self.tracee.registers.backup::<SyscallExit>()?,
+        };
+
+        // Overwrite entry registers to perform mmap on next syscall resume
+        self.tracee.registers.entry.with(|r| {
+            r.syscall = SyscallDefinition {
+                nr: mmap.id() as u64,
+                args: [
+                    0,
+                    size as u64,
+                    (libc::PROT_READ | libc::PROT_WRITE) as u64,
+                    (libc::MAP_PRIVATE | libc::MAP_ANONYMOUS) as u64,
+                    !0u64,
+                    0,
+                ],
+            };
+        })?;
+
+        self.env.pending_mmap_injection = Some(PendingMmapInjection {
+            size,
+            register_backup: backup,
+            injected_at: boundary,
+        });
+
+        Ok(())
     }
 
     pub fn resume(&mut self) -> Result<()> {
         let signal = self.pending_signals.pop_front();
-        ptrace::syscall(self.pid, signal)
-            .with_context(|| format!("Failed to resume {:?} (with signal: {:?}", self.pid, signal))
+        ptrace::syscall(self.pid, signal).with_context(|| {
+            format!(
+                "Failed to resume {:?} (with signal: {:?})",
+                self.pid, signal
+            )
+        })
     }
 }
 
@@ -113,19 +170,10 @@ pub struct Hypervisor {
 }
 
 impl Hypervisor {
-    pub fn new(handover: Handover) -> Self {
-        let Handover {
-            vfs,
-            tracee,
-            buffered_signals,
-        } = handover;
+    pub fn new(handover: BootstrapHandover) -> Self {
+        let BootstrapHandover { vfs, root_child } = handover;
 
-        let mut processes = HashMap::new();
-
-        let mut root_ctx = ProcessContext::new(tracee);
-        root_ctx.pending_signals = buffered_signals.into();
-
-        processes.insert(root_ctx.pid, root_ctx);
+        let processes = HashMap::from([(root_child.pid, root_child)]);
 
         Self { vfs, processes }
     }
@@ -182,7 +230,7 @@ impl Hypervisor {
     }
 
     fn dispatch_wait_status(&mut self, pid: Pid, status: WaitStatus) -> Result<()> {
-        let span = tracing::debug_span!("dispatch", ?status);
+        let span = debug_span!("dispatch", ?pid);
         let _enter = span.enter();
 
         let mut ctx = self
@@ -193,21 +241,21 @@ impl Hypervisor {
         let process_retention = self.handle_wait_status(&mut ctx, status);
 
         match process_retention {
-            Ok(ProcessRetention::Alive) => match ctx.resume() {
+            Ok(ProcessStatus::Alive) => match ctx.resume() {
                 Ok(_) => {
                     self.processes.insert(pid, ctx);
                 }
                 Err(e) => {
-                    error!(?pid, error = ?e, "Failed to resume process. Killing and detaching.");
-                    let _ = nix::sys::signal::kill(pid, Signal::SIGKILL);
+                    error!(error = ?e, "Failed to resume process. Killing and detaching.");
+                    let _ = kill(pid, Signal::SIGKILL);
                 }
             },
-            Ok(ProcessRetention::Exited) => {
-                // Process exited
+            Ok(ProcessStatus::Exited) => {
+                info!("Process exited, detaching");
             }
             Err(e) => {
-                error!(?pid, error = ?e, "Error handling wait status. Killing process.");
-                let _ = nix::sys::signal::kill(pid, Signal::SIGKILL);
+                error!(error = ?e, "Error handling wait status. Killing process.");
+                let _ = kill(pid, Signal::SIGKILL);
                 return Err(e);
             }
         }
@@ -242,57 +290,75 @@ impl Hypervisor {
         &mut self,
         ctx: &mut ProcessContext,
         status: WaitStatus,
-    ) -> Result<ProcessRetention> {
+    ) -> Result<ProcessStatus> {
         match status {
             WaitStatus::PtraceSyscall(_) => {
-                let span = tracing::debug_span!("syscall");
+                let span = debug_span!("syscall");
                 let _enter = span.enter();
 
                 let syscall_info = ctx.tracee.get_syscall_info()?;
 
-                let sysno =
-                    match syscall_info {
-                        Entry { syscall, .. } => {
-                            syscall.try_sysno().ok_or(Errno::EINVAL).with_context(|| {
-                                format!("Unrecognized syscall number: {}", syscall.nr)
-                            })?
+                let (sysno, result) = match syscall_info {
+                    InfoEntry { syscall, .. } => {
+                        let signed_nr = syscall.nr as i64;
+                        if signed_nr == -(libc::ENOSYS as i64) {
+                            info!("Ignoring phantom ENOSYS (-38) syscall entry stop");
+                            return Ok(ProcessStatus::Alive);
                         }
-                        Exit { .. } => {
-                            let regs = ctx.tracee.registers.load::<process::Exit>().with_context(
-                                || format!("Failed to load registers for {:?}", ctx.pid),
-                            )?;
-                            regs.syscall
-                                .try_sysno()
-                                .ok_or(Errno::EINVAL)
-                                .with_context(|| {
-                                    format!("Unrecognized syscall number: {}", regs.syscall.nr)
-                                })?
-                        }
-                        _ => {
-                            bail!("Unexpected syscall info: {:?}", syscall_info);
-                        }
-                    };
 
-                debug!(
-                    syscall = %sysno,
-                    info = ?syscall_info,
-                    "Syscall detected"
-                );
+                        match syscall.try_sysno() {
+                            Some(s) => (s, None),
+                            None => {
+                                error!(
+                                    nr = syscall.nr,
+                                    "Unrecognized syscall entry. Resuming without virtualization."
+                                );
+                                return Ok(ProcessStatus::Alive);
+                            }
+                        }
+                    }
+                    InfoExit { result, .. } => {
+                        let regs = ctx.tracee.registers.exit.load().with_context(|| {
+                            format!("Failed to load registers for {:?}", ctx.pid)
+                        })?;
 
-                match syscall_info {
-                    Entry { .. } => self.handle_syscall_entry(ctx, sysno)?,
-                    Exit { .. } => self.handle_syscall_exit(ctx, sysno)?,
+                        let signed_nr = regs.syscall.nr as i64;
+                        if signed_nr == -(libc::ENOSYS as i64) {
+                            info!("Ignoring phantom ENOSYS (-38) syscall exit stop");
+                            return Ok(ProcessStatus::Alive);
+                        }
+
+                        match regs.syscall.try_sysno() {
+                            Some(s) => (s, Some(result)),
+                            None => {
+                                error!(
+                                    nr = regs.syscall.nr,
+                                    "Unrecognized syscall exit. Resuming."
+                                );
+                                return Ok(ProcessStatus::Alive);
+                            }
+                        }
+                    }
                     _ => {
-                        debug!(
-                            syscall = %sysno,
-                            state = ?syscall_info,
-                            "Unexpected syscall info"
-                        );
+                        debug!(?syscall_info, "Passthrough for non-entry/exit syscall stop");
+                        return Ok(ProcessStatus::Alive);
                     }
                 };
 
-                trace!("Triggering next syscall");
-                Ok(ProcessRetention::Alive)
+                drop(_enter);
+
+                let span = debug_span!("syscall", %sysno);
+                let _enter = span.enter();
+
+                debug!(?syscall_info, "Syscall detected");
+
+                match (sysno, result) {
+                    (sysno, None) => self.handle_syscall_entry(ctx, sysno)?,
+                    (sysno, Some(res)) => self.handle_syscall_exit(ctx, sysno, res)?,
+                };
+
+                trace!("Finished processing syscall");
+                Ok(ProcessStatus::Alive)
             }
 
             WaitStatus::PtraceEvent(_pid, _sig, event) => {
@@ -315,101 +381,112 @@ impl Hypervisor {
                     }
                 }
 
-                Ok(ProcessRetention::Alive)
+                Ok(ProcessStatus::Alive)
             }
 
             WaitStatus::Stopped(_, Signal::SIGSYS) => {
                 // Treat SIGSYS as internal? Or crash? Assuming internal/handled by syscall logic elsewhere
                 // If not handled, we resume without signal (suppress)
-                Ok(ProcessRetention::Alive)
+                Ok(ProcessStatus::Alive)
             }
 
             WaitStatus::Stopped(_, Signal::SIGTRAP) => {
                 // Internal ptrace stop
-                Ok(ProcessRetention::Alive)
+                Ok(ProcessStatus::Alive)
             }
 
             WaitStatus::Stopped(_, sig) => {
                 // Queue the signal instead of injecting immediately
                 debug!(?sig, "Queueing signal for injection");
                 ctx.pending_signals.push_back(sig);
-                Ok(ProcessRetention::Alive)
+                Ok(ProcessStatus::Alive)
             }
 
             WaitStatus::Exited(_, code) => {
                 let span = tracing::info_span!("exited", pid = %ctx.pid, code);
                 let _enter = span.enter();
                 info!("PROCESS EXITED");
-                Ok(ProcessRetention::Exited)
+                Ok(ProcessStatus::Exited)
             }
 
             WaitStatus::Signaled(_, signal, _) => {
                 let span = tracing::info_span!("killed", pid = %ctx.pid, %signal);
                 let _enter = span.enter();
                 info!("PROCESS KILLED");
-                Ok(ProcessRetention::Exited)
+                Ok(ProcessStatus::Exited)
             }
 
             unexpected_status => {
                 warn!(wait_status = ?unexpected_status, "UNEXPECTED WAIT STATUS");
-                Ok(ProcessRetention::Alive)
+                Ok(ProcessStatus::Alive)
             }
         }
     }
 
-    fn handle_syscall_entry(&mut self, ctx: &mut ProcessContext, sys_nr: Sysno) -> Result<()> {
-        let span = tracing::trace_span!("syscall_entry", pid = %ctx.pid, syscall = %sys_nr);
+    fn handle_syscall_entry(&mut self, ctx: &mut ProcessContext, sysno: Sysno) -> Result<()> {
+        let span = tracing::trace_span!("pre-entry");
         let _enter = span.enter();
 
+        // --- 0. SCRATCH AREA AUTO-ALLOCATION ---
+        if ctx.scratch_area.is_none() && ctx.env.pending_mmap_injection.is_none() {
+            let needs_scratch = AutoResolveConfig::get(sysno).is_some();
+            if needs_scratch {
+                info!(%sysno, "Syscall needs scratch area but none exists. Injecting mmap.");
+                ctx.inject_mmap(TracerScratchArea::SIZE_LIMIT.min, SyscallBoundary::Entry)?;
+                return Ok(());
+            }
+        }
+
         // --- 1. MOCKING (Security Bypass) ---
-        if sys_nr == setgid || sys_nr == setuid {
+        if sysno == setgid || sysno == setuid {
             ctx.tracee
                 .registers
-                .with(|r: &mut Registers<process::Entry>| r.syscall.set_sysno(getpid))?;
-            ctx.pending_mock = true;
+                .entry
+                .with(|r| r.syscall.set_sysno(getpid))?;
+            ctx.env.pending_mock = true;
         }
 
         // --- 2. EXECVE HIJACKING ---
-        if sys_nr == execve {
+        if sysno == execve {
             self.handle_execve(ctx)?;
         }
 
         // --- 3. PATH VIRTUALIZATION ---
-        if let Some(rule) = AutoResolveConfig::get(sys_nr) {
-            self.auto_resolve_path_args(ctx, sys_nr, rule)?;
+        if let Some(rule) = AutoResolveConfig::get(sysno) {
+            self.auto_resolve_path_args(ctx, sysno, rule)?;
         }
 
         // --- 4. GETCWD MAPPING ---
-        if sys_nr == getcwd {
-            let registers = ctx.tracee.registers.load::<process::Entry>()?;
+        if sysno == getcwd {
+            let registers = ctx.tracee.registers.entry.load()?;
             let buf_addr = registers.syscall.args[0];
             let size = registers.syscall.args[1];
-            ctx.getcwd_state = Some((buf_addr, size));
+            ctx.env.getcwd_state = Some((buf_addr, size));
         }
 
         // --- 5. DIRECTORY LISTING ---
-        if sys_nr == getdents64 {
-            let registers = ctx.tracee.registers.load::<process::Entry>()?;
+        if sysno == getdents64 {
+            let registers = ctx.tracee.registers.entry.load()?;
             let fd = registers.syscall.args[0];
             let buf_addr = registers.syscall.args[1];
             let count = registers.syscall.args[2];
-            ctx.getdents_state = Some((fd, buf_addr, count));
+            ctx.env.getdents_state = Some((fd, buf_addr, count));
         }
 
         // --- 6. RENAME VIRTUALIZATION ---
         #[cfg(target_arch = "x86_64")]
-        if sys_nr == rename {
-            self.handle_rename(ctx, sys_nr)?;
+        if sysno == rename {
+            self.handle_rename(ctx, sysno)?;
         }
 
-        if sys_nr == renameat {
-            self.handle_rename(ctx, sys_nr)?;
+        if sysno == renameat {
+            self.handle_rename(ctx, sysno)?;
         }
 
         // --- 7. FD TRACKING (Cleanup) ---
-        if sys_nr == close {
-            let fd = ctx.tracee.registers.load::<process::Entry>()?.syscall.args[0];
-            if ctx.fd_paths.remove(&fd).is_some() {
+        if sysno == close {
+            let fd = ctx.tracee.registers.entry.load()?.syscall.args[0];
+            if ctx.env.fd_paths.remove(&fd).is_some() {
                 self.vfs.close_readdir_session(ctx.pid, fd);
             }
         }
@@ -417,86 +494,114 @@ impl Hypervisor {
         Ok(())
     }
 
-    fn handle_syscall_exit(&mut self, ctx: &mut ProcessContext, sys_nr: Sysno) -> Result<()> {
-        let span = tracing::trace_span!("syscall_exit", pid = %ctx.pid, syscall = %sys_nr);
+    fn handle_syscall_exit(
+        &mut self,
+        ctx: &mut ProcessContext,
+        sysno: Sysno,
+        info_result: Result<u64, u64>,
+    ) -> Result<()> {
+        let span = tracing::trace_span!("post-exit");
         let _enter = span.enter();
-        let pid = ctx.pid;
 
         // MOCK Return Success
-        if ctx.pending_mock {
-            ctx.pending_mock = false;
-            ctx.tracee
-                .registers
-                .with(|r: &mut Registers<process::Exit>| r.return_value = 0)?;
+        if ctx.env.pending_mock {
+            ctx.env.pending_mock = false;
+            ctx.tracee.registers.exit.with(|r| r.result = Ok(0))?;
         }
 
         // PENDING SUPPRESSION
-        if let Some(ret_val) = ctx.pending_suppression.take() {
+        if let Some(ret_val) = ctx.env.pending_suppression.take() {
             ctx.tracee
                 .registers
-                .with(|r: &mut Registers<process::Exit>| r.return_value = ret_val as u64)?;
+                .exit
+                .with(|r| r.result = Ok(ret_val as u64))?;
+        }
+
+        // PENDING MMAP INJECTION: if we previously scheduled an mmap, handle it now.
+        if let Some(pending) = ctx.env.pending_mmap_injection.take() {
+            let instruction_pointer = match pending.injected_at {
+                SyscallBoundary::Entry => InstructionPointer::Rewind,
+                SyscallBoundary::Exit => InstructionPointer::Restore,
+            };
+
+            pending.register_backup.restore(instruction_pointer)?;
+
+            // Trust the result from get_syscall_info (info_result) over raw register peek
+            // as it correctly interprets kernel error states and ptrace artifacts.
+            match info_result {
+                Ok(mmap_address) => {
+                    let scratch_area =
+                        TracerScratchArea::new(ctx.tracee, mmap_address, pending.size);
+                    ctx.scratch_area = Some(scratch_area);
+                    info!(?scratch_area, "mmap injection succeeded");
+                }
+                Err(error_code) => {
+                    error!(error_code, "mmap injection failed");
+                }
+            }
         }
 
         // EXECVE CACHE CLEARING
-        if sys_nr == execve {
-            let return_value = ctx.tracee.registers.load::<process::Exit>()?.return_value as i64;
-            info!(return_value, "EXECVE EXIT");
+        if sysno == execve {
+            let result = ctx.tracee.registers.exit.load()?.nix_result();
+            info!(?result, "EXECVE EXIT");
 
-            if (return_value) == 0 {
-                info!("EXECVE SUCCESS: Successfully started");
-            } else {
-                let error_code = -(return_value as i32);
-                let execve_errno = Errno::from_raw(error_code);
-                error!(
-                    execve_errno = %execve_errno,
-                    "EXECVE FAILED with error code {}",
-                    error_code,
-                );
+            ctx.scratch_area = None;
+
+            match result {
+                Ok(_) => {
+                    info!("EXECVE SUCCESS");
+                }
+                Err(errno) => {
+                    error!(%errno, "EXECVE FAILED");
+                }
             }
         }
 
         // PATH TRACKING (If an open was pending, record the FD -> GuestPath mapping)
-
-        if match sys_nr {
+        if match sysno {
             openat | openat2 => true,
             #[cfg(target_arch = "x86_64")]
             open => true,
             _ => false,
         } {
-            if let Some(path) = ctx.pending_open_path.take() {
-                let fd = ctx.tracee.registers.load::<process::Exit>()?.return_value;
-                if (fd as i64) >= 0 {
-                    info!(
-                        fd = fd,
-                        path = %path.to_string_lossy(),
-                        "OPEN SUCCESS"
-                    );
-                } else if (fd as i64) < 0 {
-                    error!(
-                        error_code = fd,
-                        path = %path.to_string_lossy(),
-                        "OPEN FAILED"
-                    );
+            if let Some(path) = ctx.env.pending_open_path.take() {
+                let result = ctx.tracee.registers.exit.load()?.nix_result();
+                match result {
+                    Ok(fd) => {
+                        info!(
+                            fd,
+                            path = %path.to_string_lossy(),
+                            "OPEN SUCCESS"
+                        );
+                    }
+                    Err(errno) => {
+                        error!(
+                            %errno,
+                            path = %path.to_string_lossy(),
+                            "OPEN FAILED"
+                        );
+                    }
                 }
             }
         }
 
         // GETCWD REWRITE
-        if sys_nr == getcwd {
-            if let Some((buf_addr, _size)) = ctx.getcwd_state.take() {
-                let len = ctx.tracee.registers.load::<process::Exit>()?.return_value;
-                if (len as i64) > 0 {
+        if sysno == getcwd {
+            if let Some((buf_addr, _size)) = ctx.env.getcwd_state.take() {
+                let result = ctx.tracee.registers.exit.load()?.nix_result();
+                if let Ok(_len) = result {
                     if let Ok(host_path) = ctx.tracee.memory.peek_string(buf_addr) {
                         if let Some(guest_path) = self.vfs.mask_path(Path::new(&host_path)) {
-                            let mut bytes: Vec<u8> =
-                                guest_path.to_string_lossy().into_owned().into_bytes();
+                            let mut bytes = guest_path.to_string_lossy().into_owned().into_bytes();
                             bytes.push(0);
+
                             ctx.tracee.memory.poke_bytes(buf_addr, &bytes)?;
+
                             ctx.tracee
                                 .registers
-                                .with(|r: &mut Registers<process::Exit>| {
-                                    r.return_value = bytes.len() as u64
-                                })?;
+                                .exit
+                                .with(|r| r.result = Ok(bytes.len() as u64))?;
                         }
                     }
                 }
@@ -504,30 +609,26 @@ impl Hypervisor {
         }
 
         // GETDENTS64 MERGING
-        if sys_nr == getdents64 {
-            if let Some((fd, buf_addr, count)) = ctx.getdents_state.take() {
-                if ctx.fd_paths.contains_key(&fd) {
-                    match self.vfs.read_readdir_session(pid, fd, count) {
+        if sysno == getdents64 {
+            if let Some((fd, buf_addr, count)) = ctx.env.getdents_state.take() {
+                if ctx.env.fd_paths.contains_key(&fd) {
+                    match self.vfs.read_readdir_session(ctx.pid, fd, count) {
                         Ok((merged_buf, eof)) => {
                             if !merged_buf.is_empty() {
                                 ctx.tracee.memory.poke_bytes(buf_addr, &merged_buf)?;
                                 ctx.tracee
                                     .registers
-                                    .with(|r: &mut Registers<process::Exit>| {
-                                        r.return_value = merged_buf.len() as u64
-                                    })?;
+                                    .exit
+                                    .with(|r| r.result = Ok(merged_buf.len() as u64))?;
                             } else if eof {
-                                ctx.tracee
-                                    .registers
-                                    .with(|r: &mut Registers<process::Exit>| r.return_value = 0)?;
+                                ctx.tracee.registers.exit.with(|r| r.result = Ok(0))?;
                             }
                         }
                         Err(_) => {
                             ctx.tracee
                                 .registers
-                                .with(|r: &mut Registers<process::Exit>| {
-                                    r.return_value = -(Errno::EINVAL as i32) as u64
-                                })?;
+                                .exit
+                                .with(|r| r.result = Err(-(Errno::EINVAL as i32) as u64))?;
                         }
                     }
                 }
@@ -540,57 +641,48 @@ impl Hypervisor {
     fn auto_resolve_path_args(
         &mut self,
         ctx: &mut ProcessContext,
-        sys_nr: Sysno,
+        sysno: Sysno,
         rule: AutoResolveRule,
     ) -> Result<()> {
-        let path_ptr = ctx.tracee.registers.load::<process::Entry>()?.syscall.args[rule.arg_idx];
+        let path_ptr = ctx.tracee.registers.entry.load()?.syscall.args[rule.arg_idx];
         if path_ptr == 0 {
-            debug!(
-                arg_idx = rule.arg_idx,
-                syscall = %sys_nr,
-                "NULL path ptr for auto-resolving. Ignoring"
-            );
+            debug!(rule.arg_idx, "NULL path ptr for auto-resolving. Ignoring");
             return Ok(());
         }
 
-        let path_str = ctx.tracee.memory.peek_string(path_ptr)?;
-        if path_str == "" {
+        let original_path = ctx.tracee.memory.peek_string(path_ptr)?;
+        if original_path == "" {
             debug!(
-                arg_idx = rule.arg_idx,
-                syscall = %sys_nr,
+                rule.arg_idx,
                 "EMPTY path ptr for auto-resolving. Skipping injection"
             );
             return Ok(());
         }
 
         info!(
-            arg_idx = rule.arg_idx,
-            syscall = %sys_nr,
-            original_path = ?path_str,
+            rule.arg_idx,
+            ?original_path,
             "Rewriting path of arg[{}]",
             rule.arg_idx
         );
 
         let resolved_path = self.vfs.resolve(
-            Path::new(&path_str),
+            Path::new(&original_path),
             rule.access,
             rule.symlinks,
             Some(ctx.pid),
         )?;
 
-        info!(resolved_path = ?resolved_path, "PATH RESOLVED");
+        info!(?resolved_path, "PATH RESOLVED");
 
         if resolved_path.suppress_syscall {
-            info!(
-                original_path = ?path_str,
-                syscall = %sys_nr,
-                "PATH SUPPRESSES SYSCALL"
-            );
+            info!(?original_path, "PATH SUPPRESSES SYSCALL");
 
             ctx.tracee
                 .registers
-                .with(|r: &mut Registers<process::Entry>| r.syscall.set_sysno(getpid))?;
-            ctx.pending_suppression = Some(0);
+                .entry
+                .with(|r| r.syscall.set_sysno(getpid))?;
+            ctx.env.pending_suppression = Some(0);
         } else {
             let mut bytes = resolved_path
                 .host_path
@@ -604,28 +696,27 @@ impl Hypervisor {
             ctx.tracee.memory.poke_bytes(scratch_area.address, &bytes)?;
             ctx.tracee
                 .registers
-                .with(|r: &mut Registers<process::Entry>| {
-                    r.syscall.args[rule.arg_idx] = scratch_area.address
-                })?;
+                .entry
+                .with(|r| r.syscall.args[rule.arg_idx] = scratch_area.address)?;
 
             info!(
-                syscall = %sys_nr,
+                syscall = %sysno,
                 resolved_path = ?resolved_path,
                 address = ?scratch_area.address,
                 "PATH REWRITTEN"
             );
 
             #[cfg(target_arch = "aarch64")]
-            let relevant = sys_nr == openat || sys_nr == openat2;
+            let relevant = sysno == openat || sysno == openat2;
 
             #[cfg(target_arch = "x86_64")]
-            let relevant = sys_nr == open || sys_nr == openat || sys_nr == openat2;
+            let relevant = sysno == open || sysno == openat || sysno == openat2;
 
             if relevant {
-                ctx.pending_open_path = Some(PathBuf::from(path_str.clone()));
+                ctx.env.pending_open_path = Some(PathBuf::from(original_path.clone()));
                 info!(
-                    syscall = %sys_nr,
-                    original_path = ?path_str,
+                    syscall = %sysno,
+                    original_path = ?original_path,
                     host_path = ?resolved_path.host_path,
                     "TRACKING OPEN for fd tracking"
                 );
@@ -638,7 +729,7 @@ impl Hypervisor {
         let span = tracing::info_span!("execve", pid = %ctx.pid);
         let _enter = span.enter();
 
-        let registers = ctx.tracee.registers.load::<process::Entry>()?;
+        let registers = ctx.tracee.registers.entry.load()?;
 
         let command_path_ptr = registers.syscall.args[0];
 
@@ -685,7 +776,7 @@ impl Hypervisor {
         let old_idx = if sys_nr == renameat { 1 } else { 0 };
         let new_idx = if sys_nr == renameat { 3 } else { 1 };
 
-        let regs = ctx.tracee.registers.load::<process::Entry>()?;
+        let regs = ctx.tracee.registers.entry.load()?;
         let old_ptr = regs.syscall.args[old_idx];
         let new_ptr = regs.syscall.args[new_idx];
 
@@ -696,8 +787,9 @@ impl Hypervisor {
             if let Ok(()) = self.vfs.rename(Path::new(&old_path), Path::new(&new_path)) {
                 ctx.tracee
                     .registers
-                    .with(|r: &mut Registers<process::Entry>| r.syscall.set_sysno(getpid))?;
-                ctx.pending_suppression = Some(0);
+                    .entry
+                    .with(|r| r.syscall.set_sysno(getpid))?;
+                ctx.env.pending_suppression = Some(0);
             }
         }
         Ok(())
@@ -706,112 +798,24 @@ impl Hypervisor {
     pub fn allocate_scratch_memory(
         ctx: &mut ProcessContext,
         required_size: usize,
-    ) -> Result<TraceeMemoryArea> {
-        let new_scratch_area_size = TraceeMemoryArea::target_size_accommodating(required_size);
-        if required_size > new_scratch_area_size {
-            return Err(format_err!(InjectionError::InsufficientAllocationSize(
-                required_size
-            )))
-            .with_context(|| {
-                format!(
-                    "Required scratch area size ({}) exceeds maximum allowed size ({})",
-                    required_size, new_scratch_area_size
-                )
-            });
-        }
-
-        // ok, green light to go ahead, return stub that allows caller to control
-        // when to activate the mmap syscall injection in terms of their own flow
-        let new_scratch_area = Self::inject_and_execute_mmap(ctx, new_scratch_area_size)?;
-        ctx.scratch_area.replace(new_scratch_area);
-        Ok(new_scratch_area)
-    }
-
-    pub fn inject_and_execute_mmap(
-        ctx: &mut ProcessContext,
-        size: usize,
-    ) -> Result<TraceeMemoryArea> {
-        let span = tracing::debug_span!("inject_mmap", pid = %ctx.pid, size = size);
-        let _enter = span.enter();
-
-        let original_native_regs_backup = ctx.tracee.registers.native.backup()?;
-        let original_regs: Registers<process::Entry> =
-            original_native_regs_backup.snapshot.into_entry();
-        info!(
-            pc = ?original_regs.state.pc,
-            syscall = %original_regs.syscall.name(),
-            "Injection Start"
-        );
-
-        let mmap_regs = ctx
-            .tracee
-            .registers
-            .with(|r: &mut Registers<process::Entry>| {
-                r.syscall = SyscallInvocation {
-                    nr: mmap.id() as u64,
-                    args: [
-                        0,
-                        size as u64,
-                        (libc::PROT_READ | libc::PROT_WRITE) as u64,
-                        (libc::MAP_PRIVATE | libc::MAP_ANONYMOUS) as u64,
-                        !0u64,
-                        0,
-                    ],
-                }
-            });
-
-        debug!(mmap_regs = ?mmap_regs, "Replaced syscall registers, starting injected mmap");
-        ptrace::syscall(ctx.pid, None)
-            .with_context(|| format!("Failed to resume {:?} to execute mmap injection", ctx.pid))?;
-
-        let mmap_addr = match waitpid(ctx.pid, None)? {
-            WaitStatus::PtraceSyscall(_) => {
-                let syscall_info = ctx.tracee.get_syscall_info()?;
-
-                debug!(
-                    ?syscall_info,
-                    "Injection complete, stopped at next syscall event"
-                );
-
-                match syscall_info {
-                    Exit {
-                        result: Ok(mmap_addr),
-                        ..
-                    } => {
-                        debug!(
-                            info = ?syscall_info,
-                            address = ?mmap_addr,
-                            "Injection success, returning mmap address"
-                        );
-                        mmap_addr
-                    }
-                    _ => {
-                        debug!(info = ?syscall_info, "Bad injection state, aborting");
-                        original_native_regs_backup.restore(Rewind)?;
-                        return Err(format_err!(InjectionError::SingleStepFailed));
-                    }
-                }
+    ) -> Result<TracerScratchArea> {
+        if let Some(scratch_area) = ctx.scratch_area {
+            if scratch_area.can_accommodate(required_size) {
+                Ok(scratch_area)
+            } else {
+                Err(InjectionError::InsufficientAllocationSize {
+                    required: required_size,
+                    available: scratch_area.size,
+                })
+                .with_context(|| {
+                    format!(
+                        "Required scratch area size ({}) exceeds allocated size ({})",
+                        required_size, scratch_area.size
+                    )
+                })
             }
-            other => {
-                debug!(wait_status = ?other, "Injection failed: Unexpected wait status");
-                original_native_regs_backup.restore(Rewind)?;
-                return Err(format_err!(InjectionError::SingleStepFailed));
-            }
-        };
-
-        if (mmap_addr as i64) < 0 && (mmap_addr as i64) > -4096 {
-            debug!(error_code = mmap_addr as i64, "mmap failed with error code");
-            original_native_regs_backup.restore(Rewind)?;
-            return Err(format_err!(InjectionError::MmapFailed(mmap_addr as i64)));
+        } else {
+            Err(format_err!(InjectionError::ScratchAreaNotInitialized))
         }
-
-        let restored_regs = original_native_regs_backup.restore(Rewind)?.into_entry();
-
-        info!(
-            "Restored original syscall and wound back pc post mmap injection (returning mmap address {:#x}): {:?}",
-            mmap_addr, restored_regs,
-        );
-
-        Ok(TraceeMemoryArea::new(ctx.tracee, mmap_addr, size))
     }
 }

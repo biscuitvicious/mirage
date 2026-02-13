@@ -6,8 +6,8 @@ use std::mem;
 use crate::{
     Data, Serde,
     tracee::{
-        get_syscall_info::{ProgramState, SyscallInvocation},
-        process::{Entry, Exit, Registers},
+        get_syscall_info::{ProgramState, SyscallDefinition},
+        registers::{Registers, SyscallEntry, SyscallExit},
     },
 };
 
@@ -72,9 +72,9 @@ pub struct NativeRegisters {
 }
 
 impl NativeRegisters {
-    pub fn into_entry(self) -> Registers<Entry> {
+    pub fn into_entry(self) -> Registers<SyscallEntry> {
         Registers {
-            syscall: SyscallInvocation {
+            syscall: SyscallDefinition {
                 nr: self.regs[8], // x8 is syscall number on ARM
                 args: {
                     let mut args = [0u64; 6];
@@ -82,7 +82,7 @@ impl NativeRegisters {
                     args
                 },
             },
-            return_value: self.regs[0], // Identical to arg0 at entry
+            result: Ok(self.regs[0]), // Identical to arg0 at entry
             state: ProgramState {
                 pc: self.pc,
                 sp: self.sp,
@@ -92,9 +92,9 @@ impl NativeRegisters {
         }
     }
 
-    pub fn into_exit(self) -> Registers<Exit> {
+    pub fn into_exit(self) -> Registers<SyscallExit> {
         Registers {
-            syscall: SyscallInvocation {
+            syscall: SyscallDefinition {
                 nr: self.regs[8],
                 args: {
                     let mut args = [0u64; 6];
@@ -104,7 +104,11 @@ impl NativeRegisters {
                     args
                 },
             },
-            return_value: self.regs[0], // Result is in x0
+            result: if (self.regs[0] as i64) >= 0 {
+                Ok(self.regs[0])
+            } else {
+                Err(-(self.regs[0] as i64) as u64)
+            },
             state: ProgramState {
                 pc: self.pc,
                 sp: self.sp,
@@ -114,7 +118,7 @@ impl NativeRegisters {
         }
     }
 
-    pub fn sync_entry(&mut self, regs: Registers<Entry>) {
+    pub fn sync_entry(&mut self, regs: Registers<SyscallEntry>) {
         self.regs[8] = regs.syscall.nr;
         self.regs[0..6].copy_from_slice(&regs.syscall.args);
 
@@ -126,8 +130,8 @@ impl NativeRegisters {
         self.sp = regs.state.sp;
     }
 
-    pub fn sync_exit(&mut self, regs: Registers<Exit>) {
-        self.regs[0] = regs.return_value; // Result back into x0
+    pub fn sync_exit(&mut self, regs: Registers<SyscallExit>) {
+        self.regs[0] = regs.result.map_or_else(|e| -(e as i64) as u64, |v| v);
         self.pc = regs.state.pc;
         self.sp = regs.state.sp;
     }
