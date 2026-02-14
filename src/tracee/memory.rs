@@ -1,6 +1,6 @@
-use nix::sys::uio::RemoteIoVec;
 use nix::sys::uio::process_vm_readv;
 use nix::sys::uio::process_vm_writev;
+use nix::sys::uio::RemoteIoVec;
 use nix::unistd::Pid;
 use std::io::IoSlice;
 use std::io::IoSliceMut;
@@ -102,8 +102,8 @@ impl TraceeMemory {
         Ok(String::from_utf8_lossy(&buffer).into_owned())
     }
 
-    #[allow(dead_code)] // For now
-    fn read_remote_str_array(&self, addr: u64) -> nix::Result<Vec<String>> {
+    /// Read a null-terminated array of string pointers (like argv or envp)
+    pub fn read_remote_str_array(&self, addr: u64) -> nix::Result<Vec<String>> {
         let mut result = Vec::new();
         let mut curr_ptr_addr = addr;
         loop {

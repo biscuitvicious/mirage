@@ -28,7 +28,7 @@ use crate::{
     },
     tracer::{
         bootstrap::BootstrapHandover,
-        memory::track::TracerScratchArea,
+        memory::{access::ProcessInitPacker, track::TracerScratchArea},
         syscalls::{AutoResolveConfig, AutoResolveRule},
         vfs::{FsOp, Symlinks, VFS},
     },
@@ -81,7 +81,8 @@ pub struct VirtualEnvironment {
     pub getcwd_state: Option<(u64, u64)>,
     pub pending_suppression: Option<Result<u64, u64>>,
     pub fd_paths: HashMap<u64, PathBuf>,
-    pub pending_open_path: Option<PathBuf>,
+    /// Pending open tracking: (guest_path, host_path) - stores both to check if directory at exit
+    pub pending_open_path: Option<(PathBuf, PathBuf)>,
     pub pending_chdir_path: Option<PathBuf>,
     pub getdents_state: Option<(u64, u64, u64)>,
     pub pending_mmap_injection: Option<PendingMmapInjection>,
@@ -758,29 +759,38 @@ impl Hypervisor {
         }
 
         // PATH TRACKING (If an open was pending, record the FD -> GuestPath mapping)
+        // Only track DIRECTORY FDs - non-directory FDs should never be used as dirfd
         if match sysno {
             openat | openat2 => true,
             #[cfg(target_arch = "x86_64")]
             open => true,
             _ => false,
         } {
-            if let Some(path) = ctx.env.pending_open_path.take() {
+            if let Some((guest_path, host_path)) = ctx.env.pending_open_path.take() {
                 let result = ctx.tracee.registers.exit.load()?.nix_result();
                 match result {
                     Ok(fd) => {
-                        // Track the FD -> Path mapping for readdir virtualization
-                        ctx.env.fd_paths.insert(fd as u64, path.clone());
-
-                        info!(
-                            fd,
-                            path = %path.to_string_lossy(),
-                            "OPEN SUCCESS"
-                        );
+                        // Only track directories - non-directory FDs can never be valid dirfds
+                        // and tracking them causes path resolution bugs (e.g., /dev/pts/1)
+                        if host_path.is_dir() {
+                            ctx.env.fd_paths.insert(fd as u64, guest_path.clone());
+                            info!(
+                                fd,
+                                path = %guest_path.to_string_lossy(),
+                                "OPEN SUCCESS (directory tracked)"
+                            );
+                        } else {
+                            info!(
+                                fd,
+                                path = %guest_path.to_string_lossy(),
+                                "OPEN SUCCESS (file - not tracked)"
+                            );
+                        }
                     }
                     Err(errno) => {
                         error!(
                             %errno,
-                            path = %path.to_string_lossy(),
+                            path = %guest_path.to_string_lossy(),
                             "OPEN FAILED"
                         );
                     }
@@ -1136,7 +1146,7 @@ impl Hypervisor {
             let relevant = sysno == open || sysno == openat || sysno == openat2;
 
             if relevant {
-                ctx.env.pending_open_path = Some(guest_path);
+                ctx.env.pending_open_path = Some((guest_path, resolved_path.host_path.clone()));
                 info!(
                     syscall = %sysno,
                     original_path = ?original_path,
@@ -1155,6 +1165,8 @@ impl Hypervisor {
         let registers = ctx.tracee.registers.entry.load()?;
 
         let command_path_ptr = registers.syscall.args[0];
+        let argv_ptr = registers.syscall.args[1];
+        let envp_ptr = registers.syscall.args[2];
 
         let command_path = ctx.tracee.memory.peek_string(command_path_ptr)?;
         info!(
@@ -1173,24 +1185,119 @@ impl Hypervisor {
 
         if resolved_command_path.suppress_syscall {
             warn!("⚠️  execve path suppressed by VFS!");
+            return Ok(());
         }
 
-        let new_cmd_path = resolved_command_path.host_path.to_string_lossy();
+        let host_binary_path = &resolved_command_path.host_path;
 
-        let c_new_cmd_path = CString::new(new_cmd_path.as_bytes()).unwrap();
-        let c_new_cmd_bytes_with_nul = c_new_cmd_path.as_bytes_with_nul();
+        // Check if the binary is inside a virtualized mount stack
+        // by asking the VFS if the guest path has a mount stack
+        let is_virtualized_binary = self
+            .vfs
+            .is_path_in_mount_stack(Path::new(&resolved_command_path.guest_path));
 
-        let scratch_area = ctx.scratch_area.expect("Should have a scratch area");
-        let buffer_ptr = scratch_area.address;
+        // Check for PT_INTERP in the ELF binary
+        let needs_interp_rewrite = if is_virtualized_binary {
+            if let Some(interp_path) = crate::tracer::elf::read_elf_interp(host_binary_path)? {
+                info!(?interp_path, "Found PT_INTERP in virtualized ELF binary");
 
-        ctx.tracee
-            .memory
-            .poke_bytes(buffer_ptr, c_new_cmd_bytes_with_nul)?;
+                // Resolve the interpreter path through VFS
+                let resolved_interp = self.vfs.resolve(
+                    Path::new(&interp_path),
+                    FsOp::Read,
+                    Symlinks::Follow,
+                    Some(ctx.pid),
+                );
 
-        ctx.tracee
-            .registers
-            .entry
-            .with(|regs| regs.syscall.args[0] = buffer_ptr)?;
+                match resolved_interp {
+                    Ok(interp_res) => {
+                        // Check if interpreter is also virtualized
+                        let is_interp_virtualized = interp_res.guest_path != interp_res.host_path;
+
+                        if is_interp_virtualized {
+                            // Interpreter is in the mount stack - use it
+                            info!(
+                                guest_interp = %interp_path,
+                                host_interp = %interp_res.host_path.display(),
+                                "Interpreter is virtualized, rewriting execve"
+                            );
+                            Some((
+                                interp_res.host_path.to_string_lossy().to_string(),
+                                command_path, // Use original guest path as argv[0]
+                            ))
+                        } else {
+                            // Interpreter exists on host at expected path - don't rewrite
+                            info!("Interpreter exists on host, no rewrite needed");
+                            None
+                        }
+                    }
+                    Err(_) => {
+                        // Interpreter not found in mount stack or on host
+                        // The execve will fail naturally, no rewrite needed
+                        info!("Interpreter not found, letting execve fail naturally");
+                        None
+                    }
+                }
+            } else {
+                // No PT_INTERP (static binary)
+                None
+            }
+        } else {
+            // Binary is not virtualized (host binary) - don't rewrite
+            None
+        };
+
+        if let Some((loader_host_path, original_binary_guest_path)) = needs_interp_rewrite {
+            // Read original argv/envp from tracee memory
+            let original_argv = ctx.tracee.memory.read_remote_str_array(argv_ptr)?;
+            let original_envp = ctx.tracee.memory.read_remote_str_array(envp_ptr)?;
+
+            info!(?original_argv, ?original_envp, "Original execve arguments");
+
+            // Rewrite: loader becomes command, original binary becomes argv[0]
+            // argv becomes: [original_binary_guest_path, original_argv[0], original_argv[1..]]
+            let mut new_argv = vec![original_binary_guest_path];
+            new_argv.extend(original_argv);
+
+            info!(?loader_host_path, ?new_argv, "Rewriting execve for loader");
+
+            // Pack into scratch area using ProcessInitPacker
+            let packer = ProcessInitPacker::new(loader_host_path, new_argv, original_envp)?;
+
+            let required_size = packer.required_size();
+            let scratch_area = Self::allocate_scratch_memory(ctx, required_size)?;
+
+            let packed = packer.pack_into(scratch_area.address, ctx.tracee.clone())?;
+
+            // Update syscall registers to point to packed data
+            ctx.tracee.registers.entry.with(|regs| {
+                regs.syscall.args[0] = packed.cmd_addr;
+                regs.syscall.args[1] = packed.args_table_addr;
+                regs.syscall.args[2] = packed.env_table_addr;
+            })?;
+
+            info!("execve rewritten to use virtualized loader");
+        } else {
+            // Standard path rewrite (no loader needed)
+            let new_cmd_path = host_binary_path.to_string_lossy();
+
+            let c_new_cmd_path = CString::new(new_cmd_path.as_bytes()).unwrap();
+            let c_new_cmd_bytes_with_nul = c_new_cmd_path.as_bytes_with_nul();
+
+            let scratch_area = ctx.scratch_area.expect("Should have a scratch area");
+            let buffer_ptr = scratch_area.address;
+
+            ctx.tracee
+                .memory
+                .poke_bytes(buffer_ptr, c_new_cmd_bytes_with_nul)?;
+
+            ctx.tracee
+                .registers
+                .entry
+                .with(|regs| regs.syscall.args[0] = buffer_ptr)?;
+
+            info!("execve path rewritten (no loader needed)");
+        }
 
         Ok(())
     }

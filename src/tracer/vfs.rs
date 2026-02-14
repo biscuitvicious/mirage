@@ -109,6 +109,11 @@ impl VFS {
         debug!(total_mounts = self.mounts.len(), "Total mounts after add");
     }
 
+    /// Check if a guest path is within any mount stack (i.e., it's a virtualized path)
+    pub fn is_path_in_mount_stack(&self, guest_path: &Path) -> bool {
+        self.find_mount_stack(guest_path).is_some()
+    }
+
     fn find_mount_stack(&self, guest_path: &Path) -> Option<(PathBuf, Vec<&MountEntry>)> {
         debug!(guest_path = ?guest_path, "find_mount_stack called");
         trace!(available_mounts = self.mounts.len(), "Available mounts");
@@ -1471,8 +1476,8 @@ mod tests {
             Symlinks::Leave,
             None,
         )?; // Contextless default is /
-        // Wait, if no pid, resolve uses / as base.
-        // Let's simulate pid context
+            // Wait, if no pid, resolve uses / as base.
+            // Let's simulate pid context
 
         // We'll mock mask_path/get_virtual_cwd behavior in a real run,
         // but here we just check if the absolute resolution works.

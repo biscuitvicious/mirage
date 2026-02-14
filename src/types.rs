@@ -83,6 +83,11 @@ pub fn word_align(size: usize) -> usize {
     (size + 7) & !7
 }
 
+/// 16-byte alignment for aarch64 (SPARC/AArch64 requirement for stack data)
+pub fn double_word_align(size: usize) -> usize {
+    (size + 15) & !15
+}
+
 pub fn into_c_strings<J>(vals: J) -> Result<Vec<CString>>
 where
     J: Iterator<Item = String>,

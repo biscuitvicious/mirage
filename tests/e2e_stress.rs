@@ -19,7 +19,7 @@ use std::fs;
 #[serial]
 fn test_gauntlet_stress_heavy_filesystem() -> Result<()> {
     init_test_logging();
-    let gauntlet = Gauntlet::new();
+    let gauntlet = Gauntlet::with_alpine();
 
     // Seed lower layer with per-worker files for CoW copy-up testing
     for i in 1..=100 {

@@ -1,10 +1,10 @@
-use anyhow::{Context, Result, anyhow, bail};
-use libc::{O_CLOEXEC, O_NONBLOCK, pipe2};
+use anyhow::{anyhow, bail, Context, Result};
+use libc::{pipe2, O_CLOEXEC, O_NONBLOCK};
 use nix::errno::Errno;
 use nix::sys::signal::Signal;
-use nix::sys::wait::{WaitPidFlag, WaitStatus, waitpid};
+use nix::sys::wait::{waitpid, WaitPidFlag, WaitStatus};
 use nix::sys::{ptrace, signal, wait};
-use nix::unistd::{ForkResult, Pid, chdir, execve, fork};
+use nix::unistd::{chdir, execve, fork, ForkResult, Pid};
 use std::collections::HashMap;
 use std::ffi::CString;
 use std::fmt::Display;
@@ -16,16 +16,16 @@ use syscalls::Sysno;
 use tracing::{debug, error, info, info_span};
 
 use crate::{
-    Data, Order, Serde,
     tracee::{
         arch::native::InstructionPointer, get_syscall_info::SyscallInfo, process::TraceeProcess,
     },
     tracer::{
         hypervisor::{ProcessContext, SyscallBoundary},
-        memory::track::TracerScratchArea,
+        memory::{access::ProcessInitPacker, track::TracerScratchArea},
         vfs::{FsOp, Symlinks, VFS},
     },
     types::{into_c_string, truncating_join},
+    Data, Order, Serde,
 };
 
 #[repr(i32)]
@@ -116,14 +116,14 @@ impl Bootstrap {
         args: Vec<String>,
         keep_env: bool,
     ) -> Result<Self> {
-        let (c_cmd, c_argv, c_envp) = Self::build_execv_arguments(cmd, args, keep_env)?;
+        let (c_cmd, mut c_argv, c_envp) = Self::build_execv_arguments(cmd, args, keep_env)?;
 
         let resolved_workdir = vfs
             .resolve(&workdir, FsOp::Read, Symlinks::Leave, None)
             .with_context(|| format!("Failed to resolve workdir {:?}", workdir))?
             .host_path;
 
-        let c_resolved_command = into_c_string(
+        let mut c_resolved_command = into_c_string(
             vfs.resolve(
                 Path::new(&*c_cmd.to_string_lossy()),
                 FsOp::Read,
@@ -135,6 +135,36 @@ impl Bootstrap {
             .to_string_lossy()
             .into_owned(),
         )?;
+
+        // Check for PT_INTERP in the resolved host binary
+        if let Some(interp) =
+            crate::tracer::elf::read_elf_interp(Path::new(&*c_resolved_command.to_string_lossy()))?
+        {
+            // Resolve the interpreter path
+            let interp_res = vfs.resolve(Path::new(&interp), FsOp::Read, Symlinks::Follow, None)?;
+
+            // If the interpreter is virtualized (host path != guest path), we must rewrite the execve
+            // to invoke the loader directly, passing the original binary as an argument.
+            // This is critical during bootstrap because the hypervisor is not yet active to intercept
+            // the loader's open() calls if we were to pass the guest path.
+            if interp_res.guest_path != interp_res.host_path {
+                info!(
+                    ?interp,
+                    host_interp = ?interp_res.host_path,
+                    "Rewriting bootstrap execve for virtualized interpreter"
+                );
+
+                let c_host_interp =
+                    into_c_string(interp_res.host_path.to_string_lossy().into_owned())?;
+
+                // Prepend interpreter to argv: [loader, original_binary, args...]
+                // Note: c_argv already contains [original_binary, args...]
+                c_argv.insert(0, c_host_interp.clone());
+
+                // Update command to execute the interpreter
+                c_resolved_command = c_host_interp;
+            }
+        }
 
         Ok(Bootstrap::Init(BootstrapInit {
             vfs,
@@ -377,6 +407,10 @@ impl BootstrapForkParent {
     }
 
     fn populate_initial_fds(&self, ctx: &mut ProcessContext) -> Result<()> {
+        // Only track directory FDs for path resolution.
+        // Standard streams (0, 1, 2) and other non-directory FDs should NOT be tracked
+        // because they can never be valid dirfd arguments for *at syscalls.
+        // Tracking them causes path resolution bugs (e.g., resolving relative to /dev/pts/1).
         let process = match procfs::process::Process::new(ctx.pid.as_raw()) {
             Ok(p) => p,
             Err(e) => {
@@ -394,13 +428,22 @@ impl BootstrapForkParent {
                     match fd_info {
                         Ok(fd) => {
                             let raw_fd = fd.fd as u64;
+
+                            // Skip standard streams - they are never directories
+                            if raw_fd <= 2 {
+                                continue;
+                            }
+
                             match fd.target {
                                 procfs::process::FDTarget::Path(path) => {
-                                    let guest_path = self.vfs.mask_path(&path).unwrap_or(path);
-                                    ctx.env.fd_paths.insert(raw_fd, guest_path);
+                                    // Only track if it's a directory
+                                    if path.is_dir() {
+                                        let guest_path = self.vfs.mask_path(&path).unwrap_or(path);
+                                        ctx.env.fd_paths.insert(raw_fd, guest_path);
+                                    }
                                 }
                                 _ => {
-                                    // Ignore non-path FDs (sockets, pipes, etc.) or handle them if needed later
+                                    // Ignore non-path FDs (sockets, pipes, etc.)
                                 }
                             }
                         }
