@@ -88,6 +88,18 @@ pub fn double_word_align(size: usize) -> usize {
     (size + 15) & !15
 }
 
+/// Architecture-specific word alignment (16-byte on aarch64, 8-byte elsewhere)
+pub fn arch_word_align(size: usize) -> usize {
+    #[cfg(target_arch = "aarch64")]
+    {
+        double_word_align(size)
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        word_align(size)
+    }
+}
+
 pub fn into_c_strings<J>(vals: J) -> Result<Vec<CString>>
 where
     J: Iterator<Item = String>,

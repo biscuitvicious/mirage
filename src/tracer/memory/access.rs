@@ -5,11 +5,7 @@ use std::io::Write;
 use std::iter;
 
 use crate::tracee::process::TraceeProcess;
-
-#[cfg(target_arch = "aarch64")]
-use crate::types::double_word_align;
-#[cfg(target_arch = "x86_64")]
-use crate::types::word_align;
+use crate::types::arch_word_align;
 
 #[derive(Default, Debug, Clone, Copy, Eq, PartialEq, Hash)]
 pub struct PackedProcessInit {
@@ -26,11 +22,7 @@ pub struct RemoteMemoryWriter {
 impl Write for RemoteMemoryWriter {
     fn write(&mut self, buf: &[u8]) -> Result<usize, Error> {
         let count_written = self.tracee.memory.poke_bytes(self.position, buf)?;
-        // aarch64 requires 16-byte alignment, x86_64 uses 8-byte
-        #[cfg(target_arch = "aarch64")]
-        let aligned_size = double_word_align(count_written);
-        #[cfg(target_arch = "x86_64")]
-        let aligned_size = word_align(count_written);
+        let aligned_size = arch_word_align(count_written);
         Ok(self.advance(aligned_size))
     }
 
@@ -105,24 +97,14 @@ impl ProcessInitPacker {
 
     pub fn index_table_size(&self) -> usize {
         let raw_size = (self.args.len() + 1 + self.env.len() + 1) * 8;
-        #[cfg(target_arch = "aarch64")]
-        let aligned = double_word_align(raw_size);
-        #[cfg(target_arch = "x86_64")]
-        let aligned = raw_size;
-        aligned
+        arch_word_align(raw_size)
     }
 
     pub fn string_area_size(&self) -> usize {
         iter::once(&self.cmd)
             .chain(&self.args)
             .chain(&self.env)
-            .map(|s| {
-                #[cfg(target_arch = "aarch64")]
-                let aligned = double_word_align(s.count_bytes() + 1);
-                #[cfg(target_arch = "x86_64")]
-                let aligned = word_align(s.count_bytes() + 1);
-                aligned
-            })
+            .map(|s| arch_word_align(s.count_bytes() + 1))
             .sum::<usize>()
     }
 
@@ -228,10 +210,7 @@ mod tests {
         .unwrap();
 
         let raw_size = 5 * 8;
-        #[cfg(target_arch = "aarch64")]
-        let expected = double_word_align(raw_size);
-        #[cfg(target_arch = "x86_64")]
-        let expected = word_align(raw_size);
+        let expected = arch_word_align(raw_size);
 
         assert_eq!(packer.index_table_size(), expected);
     }
@@ -242,10 +221,7 @@ mod tests {
         let packer = ProcessInitPacker::new("/bin/sh".to_string(), vec![], vec![]).unwrap();
 
         let raw_size = 2 * 8;
-        #[cfg(target_arch = "aarch64")]
-        let expected = double_word_align(raw_size);
-        #[cfg(target_arch = "x86_64")]
-        let expected = word_align(raw_size);
+        let expected = arch_word_align(raw_size);
 
         assert_eq!(packer.index_table_size(), expected);
     }
@@ -253,17 +229,14 @@ mod tests {
     #[test]
     fn test_string_area_size_word_aligned() {
         let packer = ProcessInitPacker::new(
-            "/bin/sh".to_string(), // 7 + 1 (nul) = 8, word_align(8) = 8
+            "/bin/sh".to_string(), // 7 + 1 (nul) = 8
             vec![],
             vec![],
         )
         .unwrap();
         // Only cmd string
         // "/bin/sh\0" = 8 bytes
-        #[cfg(target_arch = "aarch64")]
-        let expected = double_word_align(8);
-        #[cfg(target_arch = "x86_64")]
-        let expected = word_align(8);
+        let expected = arch_word_align(8);
 
         assert_eq!(packer.string_area_size(), expected);
     }
@@ -284,13 +257,10 @@ mod tests {
 
     #[test]
     fn test_string_area_accounts_for_nul() {
-        // "a" = 1 byte + 1 nul = 2 bytes, word_align(2) = 8
+        // "a" = 1 byte + 1 nul = 2 bytes
         let packer = ProcessInitPacker::new("a".to_string(), vec![], vec![]).unwrap();
 
-        #[cfg(target_arch = "aarch64")]
-        let expected = double_word_align(2);
-        #[cfg(target_arch = "x86_64")]
-        let expected = word_align(2);
+        let expected = arch_word_align(2);
 
         assert_eq!(packer.string_area_size(), expected);
     }

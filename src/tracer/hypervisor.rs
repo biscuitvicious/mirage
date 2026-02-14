@@ -19,10 +19,7 @@ use tracing::{debug, debug_span, error, info, trace, warn};
 use crate::{
     tracee::{
         arch::native::{InstructionPointer, NativeRegistersBackup},
-        get_syscall_info::{
-            SyscallDefinition,
-            SyscallInfo::{SyscallEntry as InfoEntry, SyscallExit as InfoExit},
-        },
+        get_syscall_info::{SyscallDefinition, SyscallInfo},
         process::TraceeProcess,
         registers::{SyscallEntry, SyscallExit},
     },
@@ -86,6 +83,8 @@ pub struct VirtualEnvironment {
     pub pending_chdir_path: Option<PathBuf>,
     pub getdents_state: Option<(u64, u64, u64)>,
     pub pending_mmap_injection: Option<PendingMmapInjection>,
+    pub pending_stat_ptr: Option<u64>,
+    pub pending_statx_ptr: Option<u64>,
     pub cwd: PathBuf,
 }
 
@@ -106,6 +105,8 @@ impl VirtualEnvironment {
             pending_chdir_path: None,
             getdents_state: None,
             pending_mmap_injection: None,
+            pending_stat_ptr: None,
+            pending_statx_ptr: None,
             cwd: PathBuf::from("/"),
         }
     }
@@ -127,6 +128,7 @@ pub struct ProcessContext {
     pub tracee: TraceeProcess,
     pub pending_signals: VecDeque<Signal>,
     pub scratch_area: Option<TracerScratchArea>,
+    pub last_syscall_entry: Option<SyscallDefinition>,
     pub env: VirtualEnvironment,
 }
 
@@ -137,6 +139,7 @@ impl ProcessContext {
             tracee,
             pending_signals: VecDeque::new(),
             scratch_area: None,
+            last_syscall_entry: None,
             env: VirtualEnvironment::new(),
         }
     }
@@ -296,6 +299,7 @@ impl Hypervisor {
             },
             Ok(ProcessStatus::Exited) => {
                 info!("Process exited, detaching");
+                self.vfs.close_all_sessions_for_pid(pid);
             }
             Err(e) => {
                 // CRITICAL: The process is currently ptrace-stopped. A SIGKILL
@@ -369,45 +373,26 @@ impl Hypervisor {
                 let syscall_info = ctx.tracee.get_syscall_info()?;
 
                 let (sysno, result) = match syscall_info {
-                    InfoEntry { syscall, .. } => {
-                        let signed_nr = syscall.nr as i64;
-                        if signed_nr == -(libc::ENOSYS as i64) {
-                            info!("Ignoring phantom ENOSYS (-38) syscall entry stop");
-                            return Ok(ProcessStatus::Alive);
-                        }
-
-                        match syscall.try_sysno() {
-                            Some(s) => (s, None),
+                    SyscallInfo::SyscallEntry { syscall, .. } => {
+                        ctx.last_syscall_entry = Some(syscall);
+                        let no = match syscall.try_sysno() {
+                            Some(no) => no,
                             None => {
-                                error!(
-                                    nr = syscall.nr,
-                                    "Unrecognized syscall entry. Resuming without virtualization."
-                                );
+                                debug!(nr = syscall.nr, "Passthrough for unknown syscall");
                                 return Ok(ProcessStatus::Alive);
                             }
-                        }
+                        };
+                        (no, None)
                     }
-                    InfoExit { result, .. } => {
-                        let regs = ctx.tracee.registers.exit.load().with_context(|| {
-                            format!("Failed to load registers for {:?}", ctx.pid)
-                        })?;
-
-                        let signed_nr = regs.syscall.nr as i64;
-                        if signed_nr == -(libc::ENOSYS as i64) {
-                            info!("Ignoring phantom ENOSYS (-38) syscall exit stop");
-                            return Ok(ProcessStatus::Alive);
-                        }
-
-                        match regs.syscall.try_sysno() {
-                            Some(s) => (s, Some(result)),
+                    SyscallInfo::SyscallExit { result, .. } => {
+                        let no = match ctx.last_syscall_entry.as_ref().and_then(|s| s.try_sysno()) {
+                            Some(no) => no,
                             None => {
-                                debug!(
-                                    nr = regs.syscall.nr,
-                                    "Unrecognized syscall exit. Resuming."
-                                );
+                                debug!("Passthrough for syscall exit without entry record");
                                 return Ok(ProcessStatus::Alive);
                             }
-                        }
+                        };
+                        (no, Some(result))
                     }
                     _ => {
                         debug!(?syscall_info, "Passthrough for non-entry/exit syscall stop");
@@ -549,9 +534,13 @@ impl Hypervisor {
             }
 
             WaitStatus::Stopped(_, sig) => {
-                // Queue the signal instead of injecting immediately
-                debug!(?sig, "Queueing signal for injection");
-                ctx.pending_signals.push_back(sig);
+                // Only queue signals that are NOT internal ptrace stops.
+                // SIGTRAP and SIGSTOP (handled above) are internal.
+                // SIGSYS might be internal depending on usage.
+                if sig != Signal::SIGTRAP && sig != Signal::SIGSTOP {
+                    debug!(?sig, "Queueing external signal for injection");
+                    ctx.pending_signals.push_back(sig);
+                }
                 Ok(ProcessStatus::Alive)
             }
 
@@ -692,6 +681,32 @@ impl Hypervisor {
             }
         }
 
+        // --- 8. STAT VIRTUALIZATION ---
+        #[cfg(target_arch = "x86_64")]
+        let (is_stat, fstatat_nr) = (
+            sysno == stat || sysno == lstat || sysno == fstat || sysno == newfstatat,
+            newfstatat,
+        );
+        #[cfg(target_arch = "aarch64")]
+        let (is_stat, fstatat_nr) = (sysno == fstat || sysno == fstatat, fstatat);
+
+        if is_stat {
+            let registers = ctx.tracee.registers.entry.load()?;
+            let buf_ptr = if sysno == fstatat_nr {
+                registers.syscall.args[2]
+            } else {
+                registers.syscall.args[1]
+            };
+            ctx.env.pending_stat_ptr = Some(buf_ptr);
+        }
+
+        // statx is common on modern Linux/Android
+        // statx(dirfd, path, flags, mask, statxbuf)
+        if sysno == statx {
+            let registers = ctx.tracee.registers.entry.load()?;
+            ctx.env.pending_statx_ptr = Some(registers.syscall.args[4]);
+        }
+
         Ok(())
     }
 
@@ -703,6 +718,14 @@ impl Hypervisor {
     ) -> Result<()> {
         let span = tracing::trace_span!("post-exit");
         let _enter = span.enter();
+
+        let entry_args = match ctx.last_syscall_entry.as_ref() {
+            Some(s) => s.args,
+            None => {
+                warn!(%sysno, "Syscall exit without entry arguments");
+                [0; 6]
+            }
+        };
 
         // MOCK Return Success
         if ctx.env.pending_mock {
@@ -868,8 +891,8 @@ impl Hypervisor {
         }
         if sysno == fchdir {
             if let Ok(0) = info_result {
-                let fd = ctx.tracee.registers.entry.load()?.syscall.args[0] as u64;
-                if let Some(path) = ctx.env.fd_paths.get(&fd) {
+                let fd = entry_args[0];
+                if let Some(path) = self.resolve_fd(ctx, fd) {
                     let new_cwd = path.clone();
                     info!(?new_cwd, "FCHDIR: Updating CWD");
                     ctx.env.cwd = new_cwd;
@@ -889,31 +912,41 @@ impl Hypervisor {
 
         if is_dup_op {
             if let Ok(new_fd) = info_result {
-                let old_fd = ctx.tracee.registers.entry.load()?.syscall.args[0] as u64;
+                let old_fd = entry_args[0];
                 if let Some(path) = self.resolve_fd(ctx, old_fd) {
-                    debug!(old_fd, new_fd, ?path, "DUP: Tracking duplicated FD");
+                    info!(old_fd, new_fd, ?path, "DUP: Tracking duplicated FD");
                     ctx.env.fd_paths.insert(new_fd as u64, path);
                 }
+            }
+        }
+
+        // STAT VIRTUALIZATION (Inode Rewriting)
+        if let Some(buf_ptr) = ctx.env.pending_stat_ptr.take() {
+            if let Ok(0) = info_result {
+                self.handle_stat_exit(ctx, buf_ptr)?;
+            }
+        }
+
+        if let Some(buf_ptr) = ctx.env.pending_statx_ptr.take() {
+            if let Ok(0) = info_result {
+                self.handle_statx_exit(ctx, buf_ptr)?;
             }
         }
 
         // fcntl (F_DUPFD, F_DUPFD_CLOEXEC)
         if sysno == fcntl {
             if let Ok(new_fd) = info_result {
-                let args = ctx.tracee.registers.entry.load()?.syscall.args;
-                let old_fd = args[0] as u64;
-                let cmd = args[1] as i32;
+                let old_fd = entry_args[0];
+                let cmd = entry_args[1] as i32;
 
                 // specific magic constants for Linux
                 // F_DUPFD = 0
                 // F_DUPFD_CLOEXEC = 1030
-                // We should probably use libc constants if available, or literal.
-                // libc::F_DUPFD is available in libc crate.
                 let is_dup = cmd == libc::F_DUPFD || cmd == libc::F_DUPFD_CLOEXEC;
 
                 if is_dup {
                     if let Some(path) = self.resolve_fd(ctx, old_fd) {
-                        debug!(old_fd, new_fd, ?path, "FCNTL DUP: Tracking duplicated FD");
+                        info!(old_fd, new_fd, ?path, "FCNTL DUP: Tracking duplicated FD");
                         ctx.env.fd_paths.insert(new_fd as u64, path);
                     }
                 }
@@ -937,8 +970,7 @@ impl Hypervisor {
 
                     let is_unlinkat_dir = if sysno == unlinkat {
                         // For unlinkat, we need to check if AT_REMOVEDIR flag was passed.
-                        // Arguments are in entry registers.
-                        let flags = ctx.tracee.registers.entry.load()?.syscall.args[2] as i32;
+                        let flags = entry_args[2] as i32;
                         (flags & libc::AT_REMOVEDIR) != 0
                     } else {
                         false
@@ -946,9 +978,9 @@ impl Hypervisor {
 
                     if is_rmdir || is_unlinkat_dir {
                         let path_ptr = if is_rmdir {
-                            ctx.tracee.registers.entry.load()?.syscall.args[0]
+                            entry_args[0]
                         } else {
-                            ctx.tracee.registers.entry.load()?.syscall.args[1]
+                            entry_args[1]
                         };
 
                         match ctx.tracee.memory.peek_string(path_ptr) {
@@ -958,7 +990,7 @@ impl Hypervisor {
                                 {
                                     debug!(?guest_path, "Masked guest path");
                                     // Attempt virtual rmdir
-                                    match self.vfs.rmdir_virtual(&guest_path) {
+                                    match self.vfs.rmdir_virtual(ctx.pid, &guest_path) {
                                         Ok(()) => {
                                             info!(path = %guest_path.display(), "Virtual rmdir success (cleaned whiteouts)");
                                             ctx.tracee.registers.exit.with(|r| r.result = Ok(0))?;
@@ -1329,7 +1361,7 @@ impl Hypervisor {
             let old_guest = self.resolve_guest_path(ctx, &old_path, dfds.0);
             let new_guest = self.resolve_guest_path(ctx, &new_path, dfds.1);
 
-            match self.vfs.rename(&old_guest, &new_guest) {
+            match self.vfs.rename(ctx.pid, &old_guest, &new_guest) {
                 Ok(()) => {
                     ctx.tracee
                         .registers
@@ -1352,6 +1384,36 @@ impl Hypervisor {
                 }
             }
         }
+        Ok(())
+    }
+
+    fn handle_stat_exit(&self, ctx: &mut ProcessContext, buf_ptr: u64) -> Result<()> {
+        let host_dev = ctx.tracee.memory.peek_word(buf_ptr)?;
+        let host_ino = ctx.tracee.memory.peek_word(buf_ptr + 8)?;
+
+        let guest_ino = self.vfs.get_guest_inode(host_dev, host_ino);
+
+        ctx.tracee.memory.poke_word(buf_ptr + 8, guest_ino)?;
+        debug!(host_ino, guest_ino, "Virtualized stat inode");
+        Ok(())
+    }
+
+    fn handle_statx_exit(&self, ctx: &mut ProcessContext, buf_ptr: u64) -> Result<()> {
+        // stx_dev_major is at offset 144 (u32), stx_dev_minor at 148 (u32)
+        let dev_combined = ctx.tracee.memory.peek_word(buf_ptr + 144)?;
+        let major = (dev_combined & 0xFFFFFFFF) as u32;
+        let minor = (dev_combined >> 32) as u32;
+
+        // stx_ino is at offset 32 (u64)
+        let host_ino = ctx.tracee.memory.peek_word(buf_ptr + 32)?;
+
+        // Use a combined dev key for stable mapping
+        let host_dev = (major as u64) << 32 | (minor as u64);
+
+        let guest_ino = self.vfs.get_guest_inode(host_dev, host_ino);
+
+        ctx.tracee.memory.poke_word(buf_ptr + 32, guest_ino)?;
+        debug!(host_ino, guest_ino, "Virtualized statx inode");
         Ok(())
     }
 

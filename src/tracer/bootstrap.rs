@@ -21,7 +21,7 @@ use crate::{
     },
     tracer::{
         hypervisor::{ProcessContext, SyscallBoundary},
-        memory::{access::ProcessInitPacker, track::TracerScratchArea},
+        memory::track::TracerScratchArea,
         vfs::{FsOp, Symlinks, VFS},
     },
     types::{into_c_string, truncating_join},

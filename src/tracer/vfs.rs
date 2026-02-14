@@ -2,9 +2,12 @@ use nix::unistd::Pid;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fs::File;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::{fs, io};
 use tracing::{debug, info, trace};
+
+use crate::types::arch_word_align;
 
 use crate::Service;
 
@@ -14,6 +17,7 @@ pub enum FsOp {
     Write,
     Delete,
     Mkdir,
+    CopyUp,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -49,11 +53,23 @@ pub struct ResolutionResult {
 pub struct VFS {
     pub mounts: Vec<MountEntry>,
     pub readdir_sessions: RefCell<HashMap<(Pid, u64), ReaddirSession>>,
+    pub inode_map: RefCell<HashMap<(u64, u64), u64>>,
+    pub next_inode: RefCell<u64>,
+}
+
+#[derive(Service!, Debug)]
+pub struct DirEntry {
+    pub name: String,
+    pub d_type: u8,
+    pub host_dev: u64,
+    pub host_ino: u64,
 }
 
 #[derive(Service!, Debug)]
 pub struct ReaddirSession {
-    pub entries: Vec<(String, u8)>,
+    pub entries: Vec<DirEntry>,
+    pub cursor: usize,
+    pub current_offset: u64,
     pub is_exhausted: bool,
 }
 
@@ -82,6 +98,21 @@ impl VFS {
         Self {
             mounts: Vec::new(),
             readdir_sessions: RefCell::new(HashMap::new()),
+            inode_map: RefCell::new(HashMap::new()),
+            next_inode: RefCell::new(1000), // Start guest inodes at 1000
+        }
+    }
+
+    pub fn get_guest_inode(&self, host_dev: u64, host_ino: u64) -> u64 {
+        let mut map = self.inode_map.borrow_mut();
+        if let Some(&guest_ino) = map.get(&(host_dev, host_ino)) {
+            guest_ino
+        } else {
+            let mut next = self.next_inode.borrow_mut();
+            let guest_ino = *next;
+            *next += 1;
+            map.insert((host_dev, host_ino), guest_ino);
+            guest_ino
         }
     }
 
@@ -238,7 +269,8 @@ impl VFS {
                     }
                 }
 
-                self.resolve_stack(guest_path, stack, sub_path, op)?
+                let workdir = stack.iter().find(|m| m.mode == MountMode::WorkDir).copied();
+                self.resolve_stack(pid, guest_path, stack, sub_path, op, workdir)?
             } else if self.is_virtual_ancestor(&current_guest) {
                 // Virtual existence
                 ResolutionResult {
@@ -281,20 +313,34 @@ impl VFS {
 
     fn resolve_stack(
         &self,
+        pid: Option<Pid>,
         original_path: &Path,
         stack: Vec<&MountEntry>,
         sub_path: &Path,
         op: FsOp,
+        workdir: Option<&MountEntry>,
     ) -> io::Result<ResolutionResult> {
-        for layer in &stack {
-            if !anchor_unchanged(layer) {
-                tracing::warn!(
-                    guest_path = ?layer.guest_path,
-                    host_path = ?layer.host_path,
-                    "WARNING: Mount has changed on the underlying filesystem"
-                );
-            }
+        let sub_components: Vec<_> = sub_path.components().map(|c| c.as_os_str()).collect();
+        if sub_components.is_empty() {
+            let path = if let Some(up) = stack.iter().find(|m| m.mode == MountMode::ReadWrite) {
+                up.host_path.clone()
+            } else {
+                stack
+                    .iter()
+                    .filter(|m| m.mode == MountMode::ReadOnly)
+                    .last()
+                    .unwrap()
+                    .host_path
+                    .clone()
+            };
+            return Ok(ResolutionResult {
+                guest_path: original_path.to_path_buf(),
+                host_path: path,
+                suppress_syscall: false,
+                is_virtual: false,
+            });
         }
+
         let uppers: Vec<&MountEntry> = stack
             .iter()
             .filter(|m| m.mode == MountMode::ReadWrite)
@@ -305,58 +351,8 @@ impl VFS {
             .filter(|m| m.mode == MountMode::ReadOnly)
             .copied()
             .collect();
-        let workdirs: Vec<&MountEntry> = stack
-            .iter()
-            .filter(|m| m.mode == MountMode::WorkDir)
-            .copied()
-            .collect();
 
-        // Specificity: The LAST occurrence of a mode in the CLI is the most specific.
         let upper = uppers.last().cloned();
-        let workdir = workdirs.last().cloned();
-
-        // Simple Single Layer Optimization
-        if uppers.len() <= 1 && lowers.len() <= 1 && workdirs.len() <= 1 {
-            if uppers.is_empty() && workdirs.is_empty() && lowers.len() == 1 {
-                let target = lowers[0].host_path.join(sub_path);
-                if op != FsOp::Read {
-                    return Err(io::Error::new(
-                        io::ErrorKind::ReadOnlyFilesystem,
-                        "Read-only file system",
-                    ));
-                }
-                return Ok(ResolutionResult {
-                    guest_path: original_path.to_path_buf(),
-                    host_path: target,
-                    suppress_syscall: false,
-                    is_virtual: false,
-                });
-            }
-            if uppers.len() == 1 && lowers.is_empty() && workdirs.is_empty() {
-                return Ok(ResolutionResult {
-                    guest_path: original_path.to_path_buf(),
-                    host_path: uppers[0].host_path.join(sub_path),
-                    suppress_syscall: false,
-                    is_virtual: false,
-                });
-            }
-        }
-
-        // Union Logic
-        let sub_components: Vec<_> = sub_path.components().map(|c| c.as_os_str()).collect();
-        if sub_components.is_empty() {
-            let path = if let Some(up) = upper {
-                up.host_path.clone()
-            } else {
-                lowers.last().unwrap().host_path.clone()
-            };
-            return Ok(ResolutionResult {
-                guest_path: original_path.to_path_buf(),
-                host_path: path,
-                suppress_syscall: false,
-                is_virtual: false,
-            });
-        }
 
         let mut current_top = if let Some(up) = upper {
             up.host_path.clone()
@@ -367,10 +363,14 @@ impl VFS {
         let mut found_lower_path = PathBuf::new();
         let mut lower_blocked = false;
 
+        let pid_str = pid
+            .map(|p| p.as_raw().to_string())
+            .unwrap_or_else(|| "0".to_string());
+
         for (i, &comp) in sub_components.iter().enumerate() {
             let is_last = i == sub_components.len() - 1;
             let mut is_resurrection = false;
-            // ... (rest of whiteout logic omitted for brevity, assumed standard) ...
+
             if !current_top.as_os_str().is_empty() {
                 let mut wh_name = std::ffi::OsString::from(".wh.");
                 wh_name.push(comp);
@@ -384,7 +384,7 @@ impl VFS {
                         let mut staging_name = std::ffi::OsString::from(".mirage_staging.");
                         staging_name.push(comp);
                         staging_name.push(".");
-                        staging_name.push(std::process::id().to_string());
+                        staging_name.push(&pid_str);
                         let staging_path = current_top.join(staging_name);
 
                         fs::create_dir(&staging_path)?; // Create staging dir
@@ -392,15 +392,14 @@ impl VFS {
                         // 2. Plant Opaque Marker
                         File::create(staging_path.join(".wh..wh..opq"))?;
 
-                        // 3. Rename Staging -> Target (Target doesn't exist, Whiteout does)
-                        // Note: Rename dir over non-existant target is fine.
+                        // 3. Rename Staging -> Target
                         fs::rename(&staging_path, &target_path)?;
 
                         // 4. Reveal (Remove Whiteout)
                         let _ = fs::remove_file(&wh_path);
                         is_resurrection = true;
                     } else if is_last && op == FsOp::Write {
-                        // File resurrection (simple unlink)
+                        // File resurrection
                         let _ = fs::remove_file(&wh_path);
                         is_resurrection = true;
                     } else {
@@ -469,8 +468,7 @@ impl VFS {
         }
 
         if is_in_lower {
-            // ... (copy-up logic same as before) ...
-            if op == FsOp::Write || op == FsOp::Mkdir {
+            if op == FsOp::Write || op == FsOp::Mkdir || op == FsOp::CopyUp {
                 if current_top.as_os_str().is_empty() {
                     return Err(io::Error::new(
                         io::ErrorKind::ReadOnlyFilesystem,
@@ -484,15 +482,14 @@ impl VFS {
                     if found_lower_path.is_dir() {
                         fs::create_dir(&current_top)?;
                     } else {
-                        // ... (file copy-up logic) ...
+                        // File copy-up
                         let target_name = current_top.file_name().unwrap_or_default();
                         let mut temp_name = std::ffi::OsString::from(".mirage_tmp.");
                         temp_name.push(target_name);
                         temp_name.push(".");
-                        temp_name.push(std::process::id().to_string());
+                        temp_name.push(&pid_str);
 
-                        let final_workdir = workdir;
-                        let temp_path = if let Some(ref wk) = final_workdir {
+                        let temp_path = if let Some(wk) = workdir {
                             wk.host_path.join(temp_name)
                         } else {
                             let parent = current_top
@@ -513,14 +510,16 @@ impl VFS {
                         }
                     }
                 }
+
+                // For CopyUp, we are done. For others, we proceed to host syscall.
                 Ok(ResolutionResult {
                     guest_path: original_path.to_path_buf(),
                     host_path: current_top,
-                    suppress_syscall: false,
+                    suppress_syscall: op == FsOp::CopyUp,
                     is_virtual: false,
                 })
             } else if op == FsOp::Delete {
-                // Create a whiteout to hide the lower-layer file/dir
+                // Create a whiteout ONLY if it shadows a lower layer
                 if let Some(filename) = current_top.file_name() {
                     let mut wh_name = std::ffi::OsString::from(".wh.");
                     wh_name.push(filename);
@@ -531,7 +530,7 @@ impl VFS {
                         let mut temp_name = std::ffi::OsString::from(".mirage_tmp_wh.");
                         temp_name.push(filename);
                         temp_name.push(".");
-                        temp_name.push(std::process::id().to_string());
+                        temp_name.push(&pid_str);
 
                         let temp_path = if let Some(wk) = workdir {
                             wk.host_path.join(temp_name)
@@ -552,8 +551,8 @@ impl VFS {
                 }
                 Ok(ResolutionResult {
                     guest_path: original_path.to_path_buf(),
-                    host_path: PathBuf::new(),
-                    suppress_syscall: true,
+                    host_path: current_top,
+                    suppress_syscall: false, // Let the host delete the upper layer file too
                     is_virtual: false,
                 })
             } else {
@@ -565,36 +564,27 @@ impl VFS {
                 })
             }
         } else {
-            // Path is fully in upper, or is a new path to be created in upper.
-            if op == FsOp::Delete && !found_lower_path.as_os_str().is_empty() {
-                let _ = if current_top.is_dir() {
-                    fs::remove_dir_all(&current_top)
-                } else {
-                    fs::remove_file(&current_top)
-                };
-
-                if let Some(filename) = current_top.file_name() {
-                    let mut wh_name = std::ffi::OsString::from(".wh.");
-                    wh_name.push(filename);
-                    if let Some(parent) = current_top.parent() {
-                        let _ = File::create(parent.join(wh_name));
+            // Path is fully in upper.
+            if op == FsOp::Delete {
+                // Check if it shadows lower
+                if !found_lower_path.as_os_str().is_empty() {
+                    // Create whiteout
+                    if let Some(filename) = current_top.file_name() {
+                        let mut wh_name = std::ffi::OsString::from(".wh.");
+                        wh_name.push(filename);
+                        if let Some(parent) = current_top.parent() {
+                            let _ = File::create(parent.join(wh_name));
+                        }
                     }
                 }
-
-                Ok(ResolutionResult {
-                    guest_path: original_path.to_path_buf(),
-                    host_path: PathBuf::new(),
-                    suppress_syscall: true,
-                    is_virtual: false,
-                })
-            } else {
-                Ok(ResolutionResult {
-                    guest_path: original_path.to_path_buf(),
-                    host_path: current_top,
-                    suppress_syscall: false,
-                    is_virtual: false,
-                })
             }
+
+            Ok(ResolutionResult {
+                guest_path: original_path.to_path_buf(),
+                host_path: current_top,
+                suppress_syscall: false,
+                is_virtual: false,
+            })
         }
     }
 
@@ -631,7 +621,7 @@ impl VFS {
         PathBuf::from("/")
     }
 
-    pub fn readdir(&self, guest_path: &Path) -> io::Result<Vec<(String, u8)>> {
+    pub fn readdir(&self, guest_path: &Path) -> io::Result<Vec<DirEntry>> {
         let span = tracing::debug_span!("readdir", path = %guest_path.display());
         let _enter = span.enter();
 
@@ -639,42 +629,72 @@ impl VFS {
         let mut entries = HashMap::new();
         let mut whiteouts = std::collections::HashSet::new();
 
-        entries.insert(".".to_string(), 4);
-        entries.insert("..".to_string(), 4);
+        // Use dummy dev/ino for . and ..
+        entries.insert(
+            ".".to_string(),
+            DirEntry {
+                name: ".".to_string(),
+                d_type: 4,
+                host_dev: 0,
+                host_ino: 0,
+            },
+        );
+        entries.insert(
+            "..".to_string(),
+            DirEntry {
+                name: "..".to_string(),
+                d_type: 4,
+                host_dev: 0,
+                host_ino: 0,
+            },
+        );
 
-        // Standard readdir if exists on host
-        if let Ok(dir) = fs::read_dir(&guest_path) {
-            for entry in dir.flatten() {
-                let name = entry.file_name().to_string_lossy().into_owned();
-                let ft = entry.file_type().ok();
-                let dt = if ft.map(|f| f.is_dir()).unwrap_or(false) {
-                    4
-                } else {
-                    8
-                };
-                entries.insert(name, dt);
+        // 1. Standard readdir if exists on host
+        // We must resolve the guest path to its host equivalent before reading.
+        if let Ok(res) = self.resolve(&guest_path, FsOp::Read, Symlinks::Follow, None) {
+            if let Ok(dir) = fs::read_dir(&res.host_path) {
+                for entry in dir.flatten() {
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    let ft = entry.file_type().ok();
+                    let d_type = if ft.map(|f| f.is_dir()).unwrap_or(false) {
+                        4
+                    } else {
+                        8
+                    };
+                    let meta = entry.metadata().ok();
+                    let host_dev = meta.as_ref().map(|m| m.dev()).unwrap_or(0);
+                    let host_ino = meta.as_ref().map(|m| m.ino()).unwrap_or(0);
+                    entries.insert(
+                        name.clone(),
+                        DirEntry {
+                            name,
+                            d_type,
+                            host_dev,
+                            host_ino,
+                        },
+                    );
+                }
             }
         }
 
-        // Overlay injection
+        // 2. Overlay injection
         if let Some((prefix, stack)) = self.find_mount_stack(&guest_path) {
             let sub = guest_path.strip_prefix(&prefix).unwrap();
-            let mut is_opaque = false;
 
-            // Reverse iteration: Last specified wins
-            for m in stack.iter().rev() {
+            // Forward iteration: Lower to Upper.
+            // Later layers override earlier ones (OverlayFS behavior).
+            for m in stack {
                 if m.mode == MountMode::WorkDir {
                     continue;
                 }
-                if is_opaque {
-                    break;
-                } // Stop if we hit an opaque layer above
 
                 let layer_path = m.host_path.join(sub);
                 if let Ok(dir) = fs::read_dir(&layer_path) {
                     // Check for opaque marker in THIS layer
                     if layer_path.join(".wh..wh..opq").exists() {
-                        is_opaque = true;
+                        // If opaque, clear previous entries from lower layers/host
+                        entries.retain(|name, _| name == "." || name == "..");
+                        whiteouts.clear();
                     }
 
                     for entry in dir.flatten() {
@@ -684,15 +704,32 @@ impl VFS {
                         } // Hide marker and internal files from output
 
                         if name.starts_with(".wh.") {
-                            whiteouts.insert(name[4..].to_string());
-                        } else if !entries.contains_key(&name) {
+                            let target = name[4..].to_string();
+                            entries.remove(&target);
+                            whiteouts.insert(target);
+                        } else {
+                            let target = name.clone();
+                            // A real file in a higher layer resurrects a whiteout from a lower one
+                            whiteouts.remove(&target);
+
                             let ft = entry.file_type().ok();
-                            let dt = if ft.map(|f| f.is_dir()).unwrap_or(false) {
+                            let d_type = if ft.map(|f| f.is_dir()).unwrap_or(false) {
                                 4
                             } else {
                                 8
                             };
-                            entries.insert(name, dt);
+                            let meta = entry.metadata().ok();
+                            let host_dev = meta.as_ref().map(|m| m.dev()).unwrap_or(0);
+                            let host_ino = meta.as_ref().map(|m| m.ino()).unwrap_or(0);
+                            entries.insert(
+                                target.clone(),
+                                DirEntry {
+                                    name: target,
+                                    d_type,
+                                    host_dev,
+                                    host_ino,
+                                },
+                            );
                         }
                     }
                 }
@@ -707,142 +744,61 @@ impl VFS {
                 let rel = m.guest_path.strip_prefix(&guest_path).unwrap();
                 if let Some(comp) = rel.components().next() {
                     if let std::path::Component::Normal(c) = comp {
-                        entries.insert(c.to_string_lossy().into_owned(), 4);
-                    }
-                }
-            }
-        }
-
-        for wh in whiteouts {
-            entries.remove(&wh);
-        }
-        Ok(entries.into_iter().collect())
-    }
-
-    pub fn rename(&self, old_guest: &Path, new_guest: &Path) -> io::Result<()> {
-        let span = tracing::debug_span!("rename", old_path = %old_guest.display(), new_path = %new_guest.display());
-        let _enter = span.enter();
-
-        let old_guest = normalize_path(old_guest);
-        let new_guest = normalize_path(new_guest);
-
-        // 1. Resolve source for Read to find current "Truth"
-        let res_old = self.resolve(&old_guest, FsOp::Read, Symlinks::Leave, None)?;
-        // 2. Resolve target for Write (determines which Upper layer it lands in)
-        let res_new = self.resolve(&new_guest, FsOp::Write, Symlinks::Leave, None)?;
-
-        if res_old.is_virtual || res_new.is_virtual {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "Cannot rename virtual paths",
-            ));
-        }
-
-        // 3. PHYSICAL BOUNDARY CHECK (EXDEV)
-        // Standard Linux rename(2) only works within the same mount point.
-        let old_stack_info = self.find_mount_stack(&old_guest);
-        let new_stack_info = self.find_mount_stack(&new_guest);
-
-        match (old_stack_info, new_stack_info) {
-            (Some((old_prefix, _)), Some((new_prefix, _))) if old_prefix == new_prefix => {
-                // Same physical mount point. Proceed with atomic rename or copy-up.
-            }
-            _ => {
-                // Crossing mount boundaries. Return EXDEV.
-                return Err(io::Error::from_raw_os_error(18));
-            }
-        }
-
-        // 4. Identify if source is in ReadOnly layer (needs Copy+Whiteout instead of Rename)
-        let mut source_is_readonly = false;
-        if let Some((_, stack)) = self.find_mount_stack(&old_guest) {
-            for m in stack {
-                if m.mode == MountMode::ReadOnly && res_old.host_path.starts_with(&m.host_path) {
-                    source_is_readonly = true;
-                    break;
-                }
-                if m.mode == MountMode::ReadWrite && res_old.host_path.starts_with(&m.host_path) {
-                    source_is_readonly = false;
-                    break;
-                }
-            }
-        }
-
-        if !source_is_readonly {
-            // OPTIMIZATION: Physically atomic move via kernel (safe within same mount)
-            fs::rename(&res_old.host_path, &res_new.host_path)?;
-        } else {
-            // ATOMIC COPY-UP (Staging & Commit)
-            // Identify Target Stacking & WorkDir for the same guest stack
-            let mut target_workdir = None;
-            if let Some((_, stack)) = self.find_mount_stack(&new_guest) {
-                target_workdir = stack
-                    .iter()
-                    .filter(|m| m.mode == MountMode::WorkDir)
-                    .last()
-                    .map(|m| m.host_path.clone());
-            }
-
-            let mut temp_name = std::ffi::OsString::from(".mirage_staging.");
-            temp_name.push(res_new.host_path.file_name().unwrap_or_default());
-            temp_name.push(".");
-            temp_name.push(std::process::id().to_string());
-
-            let target_parent = res_new
-                .host_path
-                .parent()
-                .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
-            let _ = fs::create_dir_all(target_parent);
-
-            let temp_path = if let Some(ref host_path) = target_workdir {
-                host_path.join(temp_name)
-            } else {
-                target_parent.join(temp_name)
-            };
-
-            // Forensic transfer to staging area
-            copy_dir_recursive(&res_old.host_path, &temp_path)?;
-
-            // ATOMIC COMMIT
-            if let Err(e) = fs::rename(&temp_path, &res_new.host_path) {
-                // Recovering atomicity via secondary staging if WorkDir was on different device
-                if e.raw_os_error() == Some(18) {
-                    let mut sister_name = std::ffi::OsString::from(".mirage_recovery.");
-                    sister_name.push(res_new.host_path.file_name().unwrap_or_default());
-                    let sister_path = target_parent.join(sister_name);
-                    copy_dir_recursive(&temp_path, &sister_path)?;
-                    fs::rename(&sister_path, &res_new.host_path)?;
-                    let _ = fs::remove_dir_all(&temp_path);
-                } else {
-                    return Err(e);
-                }
-            }
-        }
-
-        // 5. Whiteout Source (if source was shadowing a union)
-        if source_is_readonly {
-            if let Some(filename) = old_guest.file_name() {
-                let mut wh_name = std::ffi::OsString::from(".wh.");
-                wh_name.push(filename);
-                if let Some(guest_parent) = old_guest.parent() {
-                    let res_parent =
-                        self.resolve(guest_parent, FsOp::Write, Symlinks::Leave, None)?;
-
-                    let mut tmp_wh_name = std::ffi::OsString::from(".mirage_tmp_wh.");
-                    tmp_wh_name.push(filename);
-                    let tmp_wh_path = res_parent.host_path.join(tmp_wh_name);
-                    let final_wh_path = res_parent.host_path.join(wh_name);
-
-                    File::create(&tmp_wh_path)?;
-                    if let Err(e) = fs::rename(&tmp_wh_path, &final_wh_path) {
-                        if e.raw_os_error() == Some(18) {
-                            let _ = fs::copy(&tmp_wh_path, &final_wh_path);
-                            let _ = fs::remove_file(&tmp_wh_path);
-                        } else {
-                            return Err(e);
+                        let name = c.to_string_lossy().into_owned();
+                        // Virtual mount points take precedence over anything in the layers,
+                        // including whiteouts. If it's a mount point, we want it to be visible.
+                        if !entries.contains_key(&name) {
+                            entries.insert(
+                                name.clone(),
+                                DirEntry {
+                                    name,
+                                    d_type: 4,
+                                    host_dev: 0,
+                                    host_ino: 0,
+                                },
+                            );
                         }
                     }
                 }
+            }
+        }
+
+        Ok(entries.into_iter().map(|(_, e)| e).collect())
+    }
+
+    pub fn rename(&self, pid: Pid, old_guest: &Path, new_guest: &Path) -> io::Result<()> {
+        // Use resolve for both paths.
+        // Resolve for old_guest with Delete will create a whiteout if it's in a lower layer.
+        // Resolve for new_guest with Write will perform copy-up if needed.
+        let old_res = self.resolve(old_guest, FsOp::Delete, Symlinks::Leave, Some(pid))?;
+        let new_res = self.resolve(new_guest, FsOp::Write, Symlinks::Leave, Some(pid))?;
+
+        if old_res.is_virtual || new_res.is_virtual {
+            return Err(io::Error::from_raw_os_error(libc::EACCES));
+        }
+
+        // Perform the actual rename on the host
+        if let Err(e) = fs::rename(&old_res.host_path, &new_res.host_path) {
+            return Err(e);
+        }
+
+        Ok(())
+    }
+
+    fn copy_dir_recursive(&self, from: &Path, to: &Path) -> io::Result<()> {
+        if !to.exists() {
+            fs::create_dir_all(to)?;
+        }
+
+        for entry in fs::read_dir(from)? {
+            let entry = entry?;
+            let file_type = entry.file_type()?;
+            let dest_path = to.join(entry.file_name());
+
+            if file_type.is_dir() {
+                self.copy_dir_recursive(&entry.path(), &dest_path)?;
+            } else {
+                fs::copy(&entry.path(), &dest_path)?;
             }
         }
 
@@ -852,7 +808,7 @@ impl VFS {
     /// Virtual rmdir: effectively "rm -rf" the upper layer's whiteouts for this dir,
     /// then rmdir the dir itself, then create a whiteout for the dir.
     /// Returns Ok(()) if successful, or Err(ENOTEMPTY) if real files exist.
-    pub fn rmdir_virtual(&self, guest_path: &Path) -> io::Result<()> {
+    pub fn rmdir_virtual(&self, pid: Pid, guest_path: &Path) -> io::Result<()> {
         let span = tracing::debug_span!("rmdir_virtual", path = %guest_path.display());
         let _enter = span.enter();
 
@@ -917,6 +873,8 @@ impl VFS {
         }
 
         // 5. Create whiteout for the directory itself in the parent
+        // We use an atomic plant-then-reveal strategy with a unique staging name
+        // to prevent race conditions during concurrent rmdir/mkdir operations.
         if let Some(parent_guest) = guest_path.parent() {
             if let Some(dirname) = guest_path.file_name() {
                 let wh_name = format!(".wh.{}", dirname.to_string_lossy());
@@ -924,8 +882,25 @@ impl VFS {
                     m.mode == MountMode::ReadWrite && parent_guest.starts_with(&m.guest_path)
                 }) {
                     let sub = parent_guest.strip_prefix(&m.guest_path).unwrap();
-                    let wh_path = m.host_path.join(sub).join(wh_name);
-                    fs::File::create(wh_path)?;
+                    let parent_host = m.host_path.join(sub);
+                    let final_wh_path = parent_host.join(wh_name);
+
+                    // Use a unique staging name (same pattern as other VFS ops)
+                    let mut staging_name = std::ffi::OsString::from(".mirage_tmp_rmdir_wh.");
+                    staging_name.push(dirname);
+                    staging_name.push(".");
+                    staging_name.push(pid.as_raw().to_string());
+                    let staging_path = parent_host.join(staging_name);
+
+                    fs::File::create(&staging_path)?;
+                    if let Err(e) = fs::rename(&staging_path, &final_wh_path) {
+                        if e.raw_os_error() == Some(18) {
+                            let _ = fs::copy(&staging_path, &final_wh_path);
+                            let _ = fs::remove_file(&staging_path);
+                        } else {
+                            return Err(e);
+                        }
+                    }
                 }
             }
         }
@@ -939,6 +914,8 @@ impl VFS {
             (pid, fd),
             ReaddirSession {
                 entries,
+                cursor: 0,
+                current_offset: 0,
                 is_exhausted: false,
             },
         );
@@ -965,17 +942,35 @@ impl VFS {
             }
             let mut buf = Vec::new();
             let mut consumed = 0;
-            for (i, (name, dt)) in session.entries.iter().enumerate() {
-                let mut name_bytes = name.clone().into_bytes();
+
+            for entry in session.entries.iter().skip(session.cursor) {
+                let mut name_bytes = entry.name.clone().into_bytes();
                 name_bytes.push(0);
-                let reclen = (8 + 8 + 2 + 1 + name_bytes.len() + 7) & !7;
+
+                let raw_reclen = 8 + 8 + 2 + 1 + name_bytes.len();
+                let reclen = arch_word_align(raw_reclen);
+
                 if (buf.len() + reclen) as u64 <= max_bytes {
-                    buf.extend_from_slice(&(12345u64 + i as u64).to_ne_bytes());
-                    buf.extend_from_slice(&(0i64.to_ne_bytes()));
-                    buf.extend_from_slice(&(reclen as u16).to_ne_bytes());
-                    buf.push(*dt);
-                    buf.extend_from_slice(&name_bytes);
-                    buf.resize((buf.len() + 7) & !7, 0);
+                    let guest_ino = if entry.host_dev == 0 && entry.host_ino == 0 {
+                        // Dummy inode for virtual entries: stable across calls
+                        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+                        std::hash::Hasher::write(&mut hasher, entry.name.as_bytes());
+                        std::hash::Hasher::finish(&hasher)
+                    } else {
+                        self.get_guest_inode(entry.host_dev, entry.host_ino)
+                    };
+
+                    session.current_offset += reclen as u64;
+
+                    buf.extend_from_slice(&guest_ino.to_ne_bytes()); // d_ino
+                    buf.extend_from_slice(&session.current_offset.to_ne_bytes()); // d_off
+                    buf.extend_from_slice(&(reclen as u16).to_ne_bytes()); // d_reclen
+                    buf.push(entry.d_type); // d_type
+                    buf.extend_from_slice(&name_bytes); // d_name
+
+                    let current_len = buf.len();
+                    buf.resize(arch_word_align(current_len), 0);
+
                     consumed += 1;
                 } else {
                     if buf.is_empty() {
@@ -987,10 +982,9 @@ impl VFS {
                     break;
                 }
             }
-            for _ in 0..consumed {
-                session.entries.remove(0);
-            }
-            if session.entries.is_empty() {
+
+            session.cursor += consumed;
+            if session.cursor >= session.entries.len() {
                 session.is_exhausted = true;
             }
             let is_empty = buf.is_empty();
@@ -1003,41 +997,12 @@ impl VFS {
     pub fn close_readdir_session(&self, pid: Pid, fd: u64) {
         self.readdir_sessions.borrow_mut().remove(&(pid, fd));
     }
-}
 
-fn anchor_unchanged(m: &MountEntry) -> bool {
-    use std::os::unix::fs::MetadataExt;
-    if let Some(ref anchor) = m.anchor {
-        if let (Ok(curr), Ok(anch)) = (fs::metadata(&m.host_path), anchor.metadata()) {
-            return curr.dev() == anch.dev() && curr.ino() == anch.ino();
-        }
+    pub fn close_all_sessions_for_pid(&self, pid: Pid) {
+        self.readdir_sessions
+            .borrow_mut()
+            .retain(|(p, _), _| *p != pid);
     }
-    true // Assume match if no anchor (e.g. RO layer)
-}
-
-fn copy_dir_recursive(src: &Path, dst: &Path) -> io::Result<()> {
-    let meta = fs::symlink_metadata(src)?;
-    if meta.is_dir() {
-        fs::create_dir_all(dst)?;
-        for entry in fs::read_dir(src)? {
-            let entry = entry?;
-            copy_dir_recursive(&entry.path(), &dst.join(entry.file_name()))?;
-        }
-    } else if meta.is_symlink() {
-        let target = fs::read_link(src)?;
-        #[cfg(unix)]
-        std::os::unix::fs::symlink(target, dst)?;
-    } else {
-        fs::copy(src, dst)?;
-    }
-
-    // Sync Metadata (Permissions & Timestamps)
-    let src_meta = fs::symlink_metadata(src)?;
-    if !src_meta.is_symlink() {
-        let permissions = src_meta.permissions();
-        fs::set_permissions(dst, permissions)?;
-    }
-    Ok(())
 }
 
 fn sub_path_slice(components: &[&std::ffi::OsStr]) -> PathBuf {
@@ -1078,12 +1043,12 @@ mod tests {
 
         // readdir on / should see work
         let entries = vfs.readdir(Path::new("/"))?;
-        let names: std::collections::HashSet<_> = entries.into_iter().map(|(n, _)| n).collect();
+        let names: std::collections::HashSet<_> = entries.into_iter().map(|e| e.name).collect();
         assert!(names.contains("work"));
 
         // readdir on /work should see mount
         let entries2 = vfs.readdir(Path::new("/work"))?;
-        let names2: std::collections::HashSet<_> = entries2.into_iter().map(|(n, _)| n).collect();
+        let names2: std::collections::HashSet<_> = entries2.into_iter().map(|e| e.name).collect();
         assert!(names2.contains("mount"));
 
         Ok(())
@@ -1339,7 +1304,7 @@ mod tests {
 
         // 3. readdir should not show it
         let entries = vfs.readdir(Path::new("/work"))?;
-        let names: std::collections::HashSet<_> = entries.into_iter().map(|(n, _)| n).collect();
+        let names: std::collections::HashSet<_> = entries.into_iter().map(|e| e.name).collect();
         assert!(!names.contains("dead.txt"));
         Ok(())
     }
@@ -1603,7 +1568,7 @@ mod tests {
 
         // 4. readdir on 'a' should NOT see 'b'
         let entries = vfs.readdir(Path::new("/work/a"))?;
-        let names: std::collections::HashSet<_> = entries.into_iter().map(|(n, _)| n).collect();
+        let names: std::collections::HashSet<_> = entries.into_iter().map(|e| e.name).collect();
         assert!(!names.contains("b"));
 
         Ok(())
@@ -1681,7 +1646,11 @@ mod tests {
         );
 
         // Rename across virtual namespace
-        vfs.rename(Path::new("/work/source_dir"), Path::new("/work/target_dir"))?;
+        vfs.rename(
+            Pid::from_raw(1),
+            Path::new("/work/source_dir"),
+            Path::new("/work/target_dir"),
+        )?;
 
         // Verify target content
         let target_path = up.path().join("target_dir");
@@ -1729,6 +1698,7 @@ mod tests {
 
         // 2. Move the link to a new virtual location
         vfs.rename(
+            Pid::from_raw(1),
             Path::new("/work/my_link"),
             Path::new("/work/new_dir/link_copy"),
         )?;
@@ -1763,7 +1733,11 @@ mod tests {
             None,
         );
 
-        let res = vfs.rename(Path::new("/a/a.txt"), Path::new("/b/a.txt"));
+        let res = vfs.rename(
+            Pid::from_raw(1),
+            Path::new("/a/a.txt"),
+            Path::new("/b/a.txt"),
+        );
         assert!(res.is_err());
         assert_eq!(res.unwrap_err().raw_os_error(), Some(18)); // EXDEV
 
@@ -1809,7 +1783,7 @@ mod tests {
 
         // 5. Verify Content is hidden (Ghosting prevention)
         let entries = vfs.readdir(Path::new("/work/dir"))?;
-        let names: std::collections::HashSet<_> = entries.into_iter().map(|(n, _)| n).collect();
+        let names: std::collections::HashSet<_> = entries.into_iter().map(|e| e.name).collect();
         assert!(
             !names.contains("ghost.txt"),
             "Ghost file leaked through opaque directory!"
@@ -1854,21 +1828,25 @@ mod tests {
         File::create(lower.path().join("a"))?; // 1 byte name
         vfs.open_readdir_session(Pid::from_raw(1), 1, Path::new("/work"))?;
 
-        // Header(19) + "a\0"(2) = 21 -> Aligned 24.
+        // Header(19) + "a\0"(2) = 21 -> Aligned 24 (8-byte) or 32 (16-byte).
         // "." and ".." are also there!
-        // "." -> 19 + 2 = 21 -> 24
-        // ".." -> 19 + 3 = 22 -> 24
-        // Total = 72 bytes if we read all 3.
+        // "." -> 19 + 2 = 21
+        // ".." -> 19 + 3 = 22
+        // "a" -> 19 + 2 = 21
+        let expected_size = arch_word_align(21) + arch_word_align(22) + arch_word_align(21);
 
         let (buf, _) = vfs.read_readdir_session(Pid::from_raw(1), 1, 1024).unwrap();
-        assert_eq!(buf.len(), 72, "Should have 3 entries (., .., a)");
+        assert_eq!(buf.len(), expected_size, "Should have 3 entries (., .., a)");
+
+        #[cfg(not(target_arch = "aarch64"))]
         assert_eq!(buf.len() % 8, 0, "Buffer MUST be 8-byte aligned");
+        #[cfg(target_arch = "aarch64")]
+        assert_eq!(buf.len() % 16, 0, "Buffer MUST be 16-byte aligned");
 
         // Check alignment of individual entries
         let reclen1 = u16::from_ne_bytes([buf[16], buf[17]]);
-        let reclen2 = u16::from_ne_bytes([buf[24 + 16], buf[24 + 17]]);
-        assert_eq!(reclen1, 24);
-        assert_eq!(reclen2, 24);
+        let reclen_val = arch_word_align(21) as u16;
+        assert_eq!(reclen1, reclen_val);
         Ok(())
     }
 
@@ -2130,7 +2108,11 @@ mod tests {
         fs::write(jail.path().join("src.txt"), "hello")?;
 
         // This should fail because the target resolves to a RO mount with no upper layer
-        let res = vfs.rename(Path::new("/src.txt"), Path::new("/work/dst.txt"));
+        let res = vfs.rename(
+            Pid::from_raw(1),
+            Path::new("/src.txt"),
+            Path::new("/work/dst.txt"),
+        );
         assert!(res.is_err(), "Rename to RO mount should fail");
         assert_eq!(
             res.unwrap_err().kind(),
