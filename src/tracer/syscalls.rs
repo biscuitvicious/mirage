@@ -50,7 +50,8 @@ pub const AUTO_RESOLVE_RULES: LazyLock<AutoResolveConfig> = LazyLock::new(|| {
         symlinks: Symlinks::Follow,
     };
 
-    let _idx_0_read_only_leave_symlinks = AutoResolveRule {
+    #[cfg(target_arch = "x86_64")]
+    let idx_0_read_only_leave_symlinks = AutoResolveRule {
         arg_idx: 0,
         dirfd_idx: None,
         access: FsOp::Read,
@@ -71,14 +72,8 @@ pub const AUTO_RESOLVE_RULES: LazyLock<AutoResolveConfig> = LazyLock::new(|| {
         symlinks: Symlinks::Leave,
     };
 
-    let _idx_1_mkdir_follow_symlinks = AutoResolveRule {
-        arg_idx: 1,
-        dirfd_idx: Some(0),
-        access: FsOp::Mkdir,
-        symlinks: Symlinks::Follow,
-    };
-
-    let _idx_0_delete_leave_symlinks = AutoResolveRule {
+    #[cfg(target_arch = "x86_64")]
+    let idx_0_delete_leave_symlinks = AutoResolveRule {
         arg_idx: 0,
         dirfd_idx: None,
         access: FsOp::Delete,
@@ -99,14 +94,16 @@ pub const AUTO_RESOLVE_RULES: LazyLock<AutoResolveConfig> = LazyLock::new(|| {
         symlinks: Symlinks::Leave,
     };
 
-    let _idx_0_mkdir_follow_symlinks = AutoResolveRule {
+    #[cfg(target_arch = "x86_64")]
+    let idx_0_mkdir_follow_symlinks = AutoResolveRule {
         arg_idx: 0,
         dirfd_idx: None,
         access: FsOp::Mkdir,
         symlinks: Symlinks::Follow,
     };
 
-    let _idx_0_write_follow_symlinks = AutoResolveRule {
+    #[cfg(target_arch = "x86_64")]
+    let idx_0_write_follow_symlinks = AutoResolveRule {
         arg_idx: 0,
         dirfd_idx: None,
         access: FsOp::Write,
@@ -144,15 +141,15 @@ pub const AUTO_RESOLVE_RULES: LazyLock<AutoResolveConfig> = LazyLock::new(|| {
     let config = AutoResolveConfig {
         assigned_rules: vec![
             idx_0_read_only_follow_symlinks.assign_to(vec![open, stat, chdir, access, statfs]),
-            _idx_0_write_follow_symlinks.assign_to(vec![chmod, chown]),
-            _idx_0_read_only_leave_symlinks.assign_to(vec![lstat, readlink]),
+            idx_0_write_follow_symlinks.assign_to(vec![chmod, chown]),
+            idx_0_read_only_leave_symlinks.assign_to(vec![lstat, readlink]),
             idx_1_read_only_follow_symlinks
                 .assign_to(vec![openat, openat2, faccessat, faccessat2, statx]),
             idx_1_write_follow_symlinks.assign_to(vec![fchmodat, fchownat, utimensat]),
             idx_1_read_only_leave_symlinks.assign_to(vec![newfstatat, readlinkat]),
-            _idx_0_mkdir_follow_symlinks.assign_to(vec![mkdir]),
+            idx_0_mkdir_follow_symlinks.assign_to(vec![mkdir]),
             idx_1_mkdir_leave_symlinks.assign_to(vec![mkdirat]),
-            _idx_0_delete_leave_symlinks.assign_to(vec![rmdir]),
+            idx_0_delete_leave_symlinks.assign_to(vec![rmdir]),
             idx_1_delete_leave_symlinks.assign_to(vec![unlinkat]),
             idx_2_write_leave_symlinks.assign_to(vec![symlinkat]),
         ],
