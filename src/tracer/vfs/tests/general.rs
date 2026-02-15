@@ -1,0 +1,359 @@
+use super::super::*;
+use nix::unistd::Pid;
+use std::fs::{self};
+use std::io;
+use std::path::{Path, PathBuf};
+use tempfile::TempDir;
+
+#[test]
+fn test_vfs_transparent_passthrough() -> io::Result<()> {
+    let vfs = VFS::new();
+    let res = vfs.resolve(Path::new("/etc/passwd"), FsOp::Read, Symlinks::Leave, None)?;
+    assert_eq!(res.host_path, PathBuf::from("/etc/passwd"));
+    Ok(())
+}
+
+#[test]
+fn test_vfs_virtual_appearance() -> io::Result<()> {
+    let mut vfs = VFS::new();
+    let host_dir = TempDir::new()?;
+    vfs.add_mount(
+        host_dir.path().to_path_buf(),
+        PathBuf::from("/work/mount"),
+        MountMode::ReadOnly,
+        None,
+    );
+
+    // /work should virtually exist
+    let res = vfs.resolve(Path::new("/work"), FsOp::Read, Symlinks::Leave, None)?;
+    assert!(res.is_virtual);
+
+    // readdir on / should see work
+    let entries = vfs.readdir(Path::new("/"))?;
+    let names: std::collections::HashSet<_> = entries.into_iter().map(|e| e.name).collect();
+    assert!(names.contains("work"));
+
+    // readdir on /work should see mount
+    let entries2 = vfs.readdir(Path::new("/work"))?;
+    let names2: std::collections::HashSet<_> = entries2.into_iter().map(|e| e.name).collect();
+    assert!(names2.contains("mount"));
+
+    Ok(())
+}
+
+#[test]
+fn test_vfs_relative_mount_normalization() -> io::Result<()> {
+    let mut vfs = VFS::new();
+    let host = TempDir::new()?;
+    // Simulation of main.rs logic
+    let guest_rel = PathBuf::from("work/rel");
+    let guest_abs = PathBuf::from("/home/user").join(guest_rel);
+
+    vfs.add_mount(
+        host.path().to_path_buf(),
+        guest_abs.clone(),
+        MountMode::ReadOnly,
+        None,
+    );
+
+    let res = vfs.resolve(
+        Path::new("/home/user/work/rel/file.txt"),
+        FsOp::Read,
+        Symlinks::Leave,
+        None,
+    )?;
+    assert_eq!(res.host_path, host.path().join("file.txt"));
+    Ok(())
+}
+
+#[test]
+fn test_vfs_scenario_mixed_hierarchy() -> io::Result<()> {
+    let mut vfs = VFS::new();
+    let host_root = TempDir::new()?;
+    let host_etc = TempDir::new()?;
+
+    fs::write(host_root.path().join("app.bin"), "bin")?;
+    fs::write(host_etc.path().join("config"), "cfg")?;
+
+    // -b host_root:/work:ro -b host_etc:/work/etc:rw
+    vfs.add_mount(
+        host_root.path().to_path_buf(),
+        PathBuf::from("/work"),
+        MountMode::ReadOnly,
+        None,
+    );
+    vfs.add_mount(
+        host_etc.path().to_path_buf(),
+        PathBuf::from("/work/etc"),
+        MountMode::ReadWrite,
+        None,
+    );
+
+    // 1. App should be in /work (RO)
+    let res1 = vfs.resolve(
+        Path::new("/work/app.bin"),
+        FsOp::Read,
+        Symlinks::Leave,
+        None,
+    )?;
+    assert_eq!(res1.host_path, host_root.path().join("app.bin"));
+
+    // 2. Config should be in /work/etc (RW)
+    let res2 = vfs.resolve(
+        Path::new("/work/etc/config"),
+        FsOp::Read,
+        Symlinks::Leave,
+        None,
+    )?;
+    assert_eq!(res2.host_path, host_etc.path().join("config"));
+
+    // 3. Write to /work/etc works
+    let res_w = vfs.resolve(
+        Path::new("/work/etc/new.log"),
+        FsOp::Write,
+        Symlinks::Leave,
+        None,
+    )?;
+    assert_eq!(res_w.host_path, host_etc.path().join("new.log"));
+
+    // 4. Write to /work fails
+    let res_fail = vfs.resolve(Path::new("/work/oops"), FsOp::Write, Symlinks::Leave, None);
+    assert!(res_fail.is_err());
+
+    Ok(())
+}
+
+#[test]
+fn test_vfs_transparent_relative_mount() -> io::Result<()> {
+    let mut vfs = VFS::new();
+    let host_src = TempDir::new()?;
+
+    // Scenario: mirage -b src:./work:ro
+    // Initial guest CWD: /home/user (inherited)
+    let guest_initial_cwd = PathBuf::from("/home/user");
+    let guest_target = guest_initial_cwd.join("work");
+
+    vfs.add_mount(
+        host_src.path().to_path_buf(),
+        guest_target.clone(),
+        MountMode::ReadOnly,
+        None,
+    );
+
+    // Guest is at /home/user, does 'ls work'
+    // resolve("work") with pid contextual CWD
+    let _res = vfs.resolve(
+        Path::new("work/file.txt"),
+        FsOp::Read,
+        Symlinks::Leave,
+        None,
+    )?; // Contextless default is /
+        // Wait, if no pid, resolve uses / as base.
+        // Let's simulate pid context
+
+    // We'll mock mask_path/get_virtual_cwd behavior in a real run,
+    // but here we just check if the absolute resolution works.
+    let res_abs = vfs.resolve(
+        &guest_target.join("file.txt"),
+        FsOp::Read,
+        Symlinks::Leave,
+        None,
+    )?;
+    assert_eq!(res_abs.host_path, host_src.path().join("file.txt"));
+
+    Ok(())
+}
+
+#[test]
+fn test_vfs_cli_precedence() -> io::Result<()> {
+    let mut vfs = VFS::new();
+    let low1 = TempDir::new()?;
+    let low2 = TempDir::new()?;
+
+    fs::write(low1.path().join("precedence.txt"), "first")?;
+    fs::write(low2.path().join("precedence.txt"), "second")?;
+
+    // mirage -b low1:/work:ro -b low2:/work:ro
+    vfs.add_mount(
+        low1.path().to_path_buf(),
+        PathBuf::from("/work"),
+        MountMode::ReadOnly,
+        None,
+    );
+    vfs.add_mount(
+        low2.path().to_path_buf(),
+        PathBuf::from("/work"),
+        MountMode::ReadOnly,
+        None,
+    );
+
+    let res = vfs.resolve(
+        Path::new("/work/precedence.txt"),
+        FsOp::Read,
+        Symlinks::Leave,
+        None,
+    )?;
+
+    // "second" should win because it was specified last
+    assert_eq!(res.host_path, low2.path().join("precedence.txt"));
+
+    Ok(())
+}
+
+#[test]
+fn test_vfs_relative_symlink_move() -> io::Result<()> {
+    let mut vfs = VFS::new();
+    let low = TempDir::new()?;
+    let up = TempDir::new()?;
+
+    let link_src = low.path().join("my_link");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink("../outside_dir/target.txt", &link_src)?;
+
+    vfs.add_mount(
+        low.path().to_path_buf(),
+        PathBuf::from("/work"),
+        MountMode::ReadOnly,
+        None,
+    );
+    vfs.add_mount(
+        up.path().to_path_buf(),
+        PathBuf::from("/work"),
+        MountMode::ReadWrite,
+        None,
+    );
+
+    // 1. Create target parent directory first
+    let res_dir = vfs.resolve(
+        Path::new("/work/new_dir"),
+        FsOp::Mkdir,
+        Symlinks::Leave,
+        None,
+    )?;
+    fs::create_dir_all(res_dir.host_path)?;
+
+    // 2. Move the link to a new virtual location
+    vfs.rename(
+        Pid::from_raw(1),
+        Path::new("/work/my_link"),
+        Path::new("/work/new_dir/link_copy"),
+    )?;
+
+    // Verify that the link target is PRESERVED exactly (Standard Unix behavior)
+    let final_path = up.path().join("new_dir/link_copy");
+    assert!(final_path.is_symlink());
+    let target = fs::read_link(final_path)?;
+    assert_eq!(target, PathBuf::from("../outside_dir/target.txt"));
+
+    Ok(())
+}
+
+#[test]
+fn test_vfs_rename_exdev() -> io::Result<()> {
+    let mut vfs = VFS::new();
+    let h1 = TempDir::new()?;
+    let h2 = TempDir::new()?;
+
+    fs::write(h1.path().join("a.txt"), "A")?;
+
+    vfs.add_mount(
+        h1.path().to_path_buf(),
+        PathBuf::from("/a"),
+        MountMode::ReadWrite,
+        None,
+    );
+    vfs.add_mount(
+        h2.path().to_path_buf(),
+        PathBuf::from("/b"),
+        MountMode::ReadWrite,
+        None,
+    );
+
+    let res = vfs.rename(
+        Pid::from_raw(1),
+        Path::new("/a/a.txt"),
+        Path::new("/b/a.txt"),
+    );
+    assert!(res.is_err());
+    assert_eq!(res.unwrap_err().raw_os_error(), Some(18)); // EXDEV
+
+    Ok(())
+}
+
+#[test]
+fn test_mask_path_prefix_safety() {
+    let mut vfs = VFS::new();
+    vfs.add_mount(
+        PathBuf::from("/host/work"),
+        PathBuf::from("/work"),
+        MountMode::ReadOnly,
+        None,
+    );
+
+    // Exact match
+    assert_eq!(
+        vfs.mask_path(Path::new("/host/work")),
+        Some(PathBuf::from("/work"))
+    );
+    // Sub-path match
+    assert_eq!(
+        vfs.mask_path(Path::new("/host/work/file")),
+        Some(PathBuf::from("/work/file"))
+    );
+    // Sibling path match (prefix but not component boundary) - SHOULD BE NONE
+    assert_eq!(
+        vfs.mask_path(Path::new("/host/workspace")),
+        None,
+        "Should not match partial component prefix '/host/work' to '/host/workspace'"
+    );
+}
+
+#[test]
+fn test_mask_path_best_match() {
+    let mut vfs = VFS::new();
+    vfs.add_mount(
+        PathBuf::from("/host"),
+        PathBuf::from("/"),
+        MountMode::ReadOnly,
+        None,
+    );
+    vfs.add_mount(
+        PathBuf::from("/host/sub"),
+        PathBuf::from("/sub"),
+        MountMode::ReadOnly,
+        None,
+    );
+
+    // Should pick /host/sub mapping over /host mapping
+    assert_eq!(
+        vfs.mask_path(Path::new("/host/sub/file")),
+        Some(PathBuf::from("/sub/file"))
+    );
+}
+
+#[test]
+fn test_vfs_mask_path_overlapping() {
+    let mut vfs = VFS::new();
+    vfs.add_mount(
+        PathBuf::from("/host/a"),
+        PathBuf::from("/guest/a"),
+        MountMode::ReadOnly,
+        None,
+    );
+    vfs.add_mount(
+        PathBuf::from("/host/a/b"),
+        PathBuf::from("/guest/a/b"),
+        MountMode::ReadOnly,
+        None,
+    );
+
+    // Should pick the longest host prefix
+    assert_eq!(
+        vfs.mask_path(Path::new("/host/a/b/c")),
+        Some(PathBuf::from("/guest/a/b/c"))
+    );
+    assert_eq!(
+        vfs.mask_path(Path::new("/host/a/x")),
+        Some(PathBuf::from("/guest/a/x"))
+    );
+}
