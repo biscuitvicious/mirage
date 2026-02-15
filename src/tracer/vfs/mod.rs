@@ -794,6 +794,10 @@ impl VFS {
             if let Ok(dir) = fs::read_dir(&res.host_path) {
                 for entry in dir.flatten() {
                     let name = entry.file_name().to_string_lossy().into_owned();
+                    // Filter out whiteout markers and internal files from host directory listing
+                    if name.starts_with(".wh.") || name.starts_with(".mirage_") {
+                        continue;
+                    }
                     let ft = entry.file_type().ok();
                     let d_type = if ft.map(|f| f.is_dir()).unwrap_or(false) {
                         4

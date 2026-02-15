@@ -1180,6 +1180,11 @@ impl Hypervisor {
                 .entry
                 .with(|r| r.syscall.args[rule.arg_idx] = scratch_area.address)?;
 
+            // CRITICAL: Also update last_syscall_entry so that syscall exit handlers
+            // (like the rmdir ENOTEMPTY handler) see the rewritten path pointer.
+            if let Some(ref mut entry) = ctx.last_syscall_entry {
+                entry.args[rule.arg_idx] = scratch_area.address;
+            }
             info!(
                 syscall = %sysno,
                 resolved_path = ?resolved_path,

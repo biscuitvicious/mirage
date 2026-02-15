@@ -1,15 +1,17 @@
 #![allow(dead_code)]
-use std::fs::{self, File};
-use std::path::{Path, PathBuf};
+use std::fs;
+use std::path::PathBuf;
 use std::process::Command;
-use std::sync::Arc;
 use std::sync::LazyLock;
 use tempfile::TempDir;
 
 pub use mirage::init_test_logging;
-use mirage::tracer::bootstrap::Bootstrap;
-use mirage::tracer::hypervisor::Hypervisor;
-use mirage::tracer::vfs::{MountMode, VFS};
+
+pub struct CommandLineOutput {
+    pub stdout: String,
+    pub stderr: String,
+    pub exit_code: i32,
+}
 
 /// Shared Alpine rootfs to avoid redundant extraction across tests.
 pub static ALPINE_ROOTFS: LazyLock<TempDir> = LazyLock::new(|| {
@@ -59,6 +61,7 @@ pub struct Gauntlet {
 
 impl Gauntlet {
     pub fn new() -> Self {
+        init_test_logging();
         let tmp = TempDir::new().expect("Failed to create temp dir");
         let lower = tmp.path().join("lower");
         let upper = tmp.path().join("upper");
@@ -90,81 +93,68 @@ impl Gauntlet {
         g
     }
 
-    pub fn create_vfs(&self, guest_path: Option<PathBuf>) -> VFS {
-        let mut vfs = VFS::new();
-        let target = guest_path.unwrap_or_else(|| self.guest.clone());
+    pub fn build_mount_args(&self, target: &str) -> Vec<String> {
+        let mut args = Vec::new();
 
-        // Physical anchoring is a core Mirage safety invariant to prevent TOCTOU.
-        let l_anchor = Arc::new(File::open(&self.lower).expect("Failed to anchor lower"));
-        let u_anchor = Arc::new(File::open(&self.upper).expect("Failed to anchor upper"));
-        let w_anchor = Arc::new(File::open(&self.work).expect("Failed to anchor workdir"));
+        // Lower layer: -b <lower>:<target>:ro
+        args.push("-b".to_string());
+        args.push(format!("{}:{}:ro", self.lower.display(), target));
 
-        vfs.add_mount(
-            self.lower.clone(),
-            target.clone(),
-            MountMode::ReadOnly,
-            Some(l_anchor),
-        );
-
+        // Base layer (Alpine) if present
         if let Some(base) = &self.base_layer {
-            let b_anchor = Arc::new(File::open(base).expect("Failed to anchor base layer"));
-            vfs.add_mount(
-                base.clone(),
-                target.clone(),
-                MountMode::ReadOnly,
-                Some(b_anchor),
-            );
+            args.push("-b".to_string());
+            args.push(format!("{}:{}:ro", base.display(), target));
         }
 
-        vfs.add_mount(
-            self.upper.clone(),
-            target.clone(),
-            MountMode::ReadWrite,
-            Some(u_anchor),
-        );
-        vfs.add_mount(
-            self.work.clone(),
-            target.clone(),
-            MountMode::WorkDir,
-            Some(w_anchor),
-        );
+        // Upper layer: -b <upper>:<target>:rw:<work>
+        args.push("-b".to_string());
+        args.push(format!(
+            "{}:{}:rw:{}",
+            self.upper.display(),
+            target,
+            self.work.display()
+        ));
 
-        vfs
+        // Workdir: -b <work>:<target>:wk
+        args.push("-b".to_string());
+        args.push(format!("{}:{}:wk", self.work.display(), target));
+
+        // System mounts: -s enables /dev, /proc, /sys passthrough
+        args.push("-s".to_string());
+
+        args
     }
 
     /// Executes a shell script within the virtualized Mirage environment.
     /// This triggers real syscalls which Mirage must intercept and redirect.
-    pub fn run_command(&self, script: &str, guest_root: bool) -> i32 {
-        let vfs = self.create_vfs(if guest_root {
-            Some(PathBuf::from("/"))
-        } else {
-            None
-        });
+    pub fn run_command(&self, script: &str, guest_workdir: Option<&str>) -> CommandLineOutput {
+        let mirage_bin = env!("CARGO_BIN_EXE_mirage");
 
-        let shell = "/bin/sh";
-        let args = ["-c", script];
+        let mut cmd = Command::new(mirage_bin);
 
-        let bootstrap = Bootstrap::new(
-            vfs,
-            Path::new("/").to_path_buf(),
-            shell.to_string(),
-            args.iter()
-                .map(|s| s.to_string())
-                .collect::<Vec<_>>()
-                .into(),
-            false,
-            true,
-        )
-        .expect("Failed to initialize bootstrap")
-        .dispatch();
+        // Add mount args (target is /work)
+        let mount_args = self.build_mount_args("/work");
+        for arg in mount_args {
+            cmd.arg(arg);
+        }
 
-        match bootstrap {
-            Ok(Bootstrap::Handover(handover)) => {
-                let mut hyperv = Hypervisor::new(handover);
-                hyperv.run().expect("Hypervisor exited with error")
-            }
-            Err(e) => panic!("Bootstrap failed: {:?}", e),
-            _ => unreachable!("Bootstrap::dispatch returned unexpected state"),
+        // Add guest workdir if specified
+        if let Some(wd) = guest_workdir {
+            cmd.arg("-w");
+            cmd.arg(wd);
+        }
+
+        // Add shell command
+        cmd.arg("/bin/sh");
+        cmd.arg("-c");
+        cmd.arg(script);
+
+        let output = cmd.output().expect("Failed to execute mirage");
+
+        CommandLineOutput {
+            stdout: String::from_utf8_lossy(&output.stdout).to_string(),
+            stderr: String::from_utf8_lossy(&output.stderr).to_string(),
+            exit_code: output.status.code().unwrap_or(-1),
         }
     }
 }

@@ -18,7 +18,7 @@ use std::fs;
 #[test]
 #[serial]
 fn test_gauntlet_stress_heavy_filesystem() -> Result<()> {
-    init_test_logging();
+    // init_test_logging();
     let gauntlet = Gauntlet::with_alpine();
 
     // Seed lower layer with per-worker files for CoW copy-up testing
@@ -173,9 +173,9 @@ fi
 echo "All 100 stress workers completed successfully."
 "#;
 
-    let exit_code = gauntlet.run_command(script, false);
+    let output = gauntlet.run_command(script, None);
     assert_eq!(
-        exit_code, 0,
+        output.exit_code, 0,
         "Stress test failed! Check logs for worker errors."
     );
 
