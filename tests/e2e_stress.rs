@@ -138,7 +138,7 @@ stress_worker() {
         # Hold it briefly to increase contention window
         grep -q "locked_by_$ID" "/work/shared_arena/lock/owner" || { echo "P11 lock integrity fail w$ID" >&2; exit 1; }
         rm "/work/shared_arena/lock/owner"
-        rmdir "/work/shared_arena/lock"
+        rmdir "/work/shared_arena/lock" 2>/dev/null
     fi
 
     # ── Phase 12: Symlink Loop ──

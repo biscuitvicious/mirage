@@ -272,10 +272,16 @@ impl Hypervisor {
         let span = debug_span!("dispatch", ?pid);
         let _enter = span.enter();
 
-        let mut ctx = self
-            .processes
-            .remove(&pid)
-            .unwrap_or_else(|| ProcessContext::new(TraceeProcess::new(pid)));
+        let mut ctx = match self.processes.remove(&pid) {
+            Some(ctx) => ctx,
+            None => {
+                let mut new_ctx = ProcessContext::new(TraceeProcess::new(pid));
+                // Eagerly resolve CWD from kernel to handle race between child syscalls
+                // and parent FORK event.
+                new_ctx.env.cwd = self.vfs.get_virtual_cwd(pid);
+                new_ctx
+            }
+        };
 
         let process_retention = self.handle_wait_status(&mut ctx, status);
 
@@ -1020,6 +1026,16 @@ impl Hypervisor {
     fn resolve_fd(&self, ctx: &mut ProcessContext, fd: u64) -> Option<PathBuf> {
         if let Some(path) = ctx.env.fd_paths.get(&fd) {
             return Some(path.clone());
+        }
+
+        // Fallback to procfs if not in cache
+        let fd_link = format!("/proc/{}/fd/{}", ctx.pid, fd);
+        if let Ok(host_path) = std::fs::read_link(fd_link) {
+            if let Some(guest_path) = self.vfs.mask_path(&host_path) {
+                // Update cache
+                ctx.env.fd_paths.insert(fd, guest_path.clone());
+                return Some(guest_path);
+            }
         }
 
         None
