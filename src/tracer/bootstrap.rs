@@ -75,6 +75,7 @@ pub struct BootstrapInit {
     pub c_host_cmd: CString,
     pub argv: Vec<CString>,
     pub envp: Vec<CString>,
+    pub quiet: bool,
 }
 
 #[derive(Debug)]
@@ -84,6 +85,7 @@ pub struct BootstrapForkChild {
     pub host_cmd: CString,
     pub argv: Vec<CString>,
     pub envp: Vec<CString>,
+    pub quiet: bool,
 }
 
 #[derive(Debug)]
@@ -115,6 +117,7 @@ impl Bootstrap {
         cmd: String,
         args: Vec<String>,
         keep_env: bool,
+        quiet: bool,
     ) -> Result<Self> {
         let (c_cmd, mut c_argv, c_envp) = Self::build_execv_arguments(cmd, args, keep_env)?;
 
@@ -173,6 +176,7 @@ impl Bootstrap {
             c_host_cmd: c_resolved_command,
             argv: c_argv,
             envp: c_envp,
+            quiet,
         }))
     }
 
@@ -242,6 +246,7 @@ impl BootstrapInit {
                     host_cmd: self.c_host_cmd,
                     argv: self.argv,
                     envp: self.envp,
+                    quiet: self.quiet,
                 })
                 .dispatch()
             }
@@ -265,6 +270,23 @@ impl BootstrapForkChild {
         let result = (|| -> std::result::Result<(), (StartupStage, Errno)> {
             ptrace::traceme().map_err(StartupStage::Traceme.errno_decorator())?;
             signal::raise(Signal::SIGSTOP).map_err(StartupStage::RaiseStop.errno_decorator())?;
+
+            if self.quiet {
+                use std::os::unix::io::IntoRawFd;
+                // Open /dev/null for reading (stdin) and writing (stdout/stderr)
+                let dev_null_read = std::fs::File::open("/dev/null").unwrap();
+                let dev_null_write = std::fs::File::create("/dev/null").unwrap();
+                unsafe {
+                    // Redirect stdin, stdout, stderr to /dev/null
+                    libc::dup2(dev_null_read.into_raw_fd(), 0);
+                    let write_fd = dev_null_write.into_raw_fd();
+                    libc::dup2(write_fd, 1);
+                    libc::dup2(write_fd, 2);
+                    if write_fd > 2 {
+                        libc::close(write_fd);
+                    }
+                }
+            }
 
             if !self.host_workdir.as_os_str().is_empty() {
                 chdir(self.host_workdir.as_path())

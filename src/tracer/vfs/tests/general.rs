@@ -364,3 +364,35 @@ fn test_vfs_mask_path_overlapping() {
         Some(PathBuf::from("/guest/a/x"))
     );
 }
+
+#[test]
+fn test_proc_self_resolution() -> io::Result<()> {
+    let vfs = VFS::new();
+    let guest_pid = Pid::from_raw(12345);
+
+    // Case 1: With Guest PID context
+    let res = vfs.resolve(
+        Path::new("/proc/self/status"),
+        FsOp::Read,
+        Symlinks::Follow,
+        Some(guest_pid),
+    )?;
+    assert_eq!(res.host_path, PathBuf::from("/proc/12345/status"));
+
+    // Case 2: Without Guest PID context
+    let res_no_pid = vfs.resolve(
+        Path::new("/proc/self/status"),
+        FsOp::Read,
+        Symlinks::Follow,
+        None,
+    )?;
+    // It resolves to the host PID (tracer's PID) because /proc/self is a symlink on the host
+    // and we are using Symlinks::Follow.
+    let host_pid = std::process::id();
+    assert_eq!(
+        res_no_pid.host_path,
+        PathBuf::from(format!("/proc/{}/status", host_pid))
+    );
+
+    Ok(())
+}

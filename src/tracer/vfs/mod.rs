@@ -304,7 +304,15 @@ impl VFS {
                         return Ok(res);
                     }
 
-                    let target = fs::read_link(&res.host_path)?;
+                    let target = if res.host_path == Path::new("/proc/self") {
+                        if let Some(p) = pid {
+                            PathBuf::from(p.as_raw().to_string())
+                        } else {
+                            fs::read_link(&res.host_path)?
+                        }
+                    } else {
+                        fs::read_link(&res.host_path)?
+                    };
                     if target.is_absolute() {
                         // Absolute symlink: restart resolution from the new absolute path
                         let mut new_path = normalize_path(&target);

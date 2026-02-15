@@ -153,6 +153,7 @@ impl Gauntlet {
                 .collect::<Vec<_>>()
                 .into(),
             false,
+            true,
         )
         .expect("Failed to initialize bootstrap")
         .dispatch();

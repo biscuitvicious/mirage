@@ -120,14 +120,12 @@ fn test_gauntlet_alpine_readonly_integrity() {
     // Verify that attempting to delete a system file creates a whiteout but doesn't touch lower
     gauntlet.run_command("rm /work/etc/alpine-release", false);
     assert!(gauntlet.upper.join("etc/.wh.alpine-release").exists());
-    assert!(
-        gauntlet
-            .base_layer
-            .as_ref()
-            .unwrap()
-            .join("etc/alpine-release")
-            .exists()
-    );
+    assert!(gauntlet
+        .base_layer
+        .as_ref()
+        .unwrap()
+        .join("etc/alpine-release")
+        .exists());
 }
 
 #[test]
@@ -198,6 +196,7 @@ fn test_gauntlet_alpine_native_execution() -> Result<()> {
             .collect::<Vec<_>>()
             .into(),
         false,
+        true,
     )
     .expect("Failed to initialize bootstrap")
     .dispatch();

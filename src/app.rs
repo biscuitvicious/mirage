@@ -1,4 +1,4 @@
-use anyhow::{Context, Result, bail};
+use anyhow::{bail, Context, Result};
 use clap::Parser;
 use std::fs::File;
 use std::path::{Path, PathBuf};
@@ -6,7 +6,7 @@ use std::sync::{Arc, OnceLock};
 use tracing::info;
 
 use crate::{
-    config::{Config, verbose::Verbose},
+    config::{verbose::Verbose, Config},
     tracer::{
         bootstrap::Bootstrap,
         hypervisor::Hypervisor,
@@ -90,7 +90,8 @@ pub fn run_vec(args_vec: Vec<String>) -> Result<()> {
 
     info!(?workdir, "Selected initial working directory");
 
-    let result = Bootstrap::new(vfs, workdir, args.cmd, args.args, args.keep_env)?.dispatch();
+    let result =
+        Bootstrap::new(vfs, workdir, args.cmd, args.args, args.keep_env, false)?.dispatch();
 
     match result {
         Ok(Bootstrap::Handover(success)) => {
@@ -391,10 +392,7 @@ mod tests {
 
         let result = parse_mounts(&args);
 
-        match result {
-            Ok(x) => println!("{:?}", x),
-            Err(e) => panic!("Error: {}", e),
-        }
+        result.expect("Error parsing mounts");
     }
 
     #[test]
