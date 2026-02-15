@@ -8,8 +8,15 @@ use tempfile::TempDir;
 #[test]
 fn test_vfs_transparent_passthrough() -> io::Result<()> {
     let vfs = VFS::new();
-    let res = vfs.resolve(Path::new("/etc/passwd"), FsOp::Read, Symlinks::Leave, None)?;
-    assert_eq!(res.host_path, PathBuf::from("/etc/passwd"));
+    let temp_dir = TempDir::new()?;
+    let file_path = temp_dir.path().join("test_file");
+    fs::File::create(&file_path)?;
+
+    // Canonicalize to resolve any symlinks in the temp path (common on Android/macOS)
+    let canonical_path = fs::canonicalize(&file_path)?;
+
+    let res = vfs.resolve(&canonical_path, FsOp::Read, Symlinks::Leave, None)?;
+    assert_eq!(res.host_path, canonical_path);
     Ok(())
 }
 
