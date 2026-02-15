@@ -319,6 +319,14 @@ mod tests {
         }
 
         #[test]
+        fn test_legacy_rmdir() {
+            let rule = AutoResolveConfig::get(Sysno::rmdir).expect("rmdir should be configured");
+            assert_eq!(rule.arg_idx, 0);
+            assert_eq!(rule.access, FsOp::Delete);
+            assert_eq!(rule.symlinks, Symlinks::Leave);
+        }
+
+        #[test]
         fn test_newfstatat() {
             let rule =
                 AutoResolveConfig::get(Sysno::newfstatat).expect("newfstatat should be configured");
