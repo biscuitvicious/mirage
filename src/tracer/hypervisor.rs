@@ -429,6 +429,7 @@ impl Hypervisor {
                         info!("Exec event detected, resetting process state");
                         ctx.scratch_area = None;
                         ctx.env.pending_mmap_injection = None;
+                        ctx.env.pending_chdir_path = None;
                     }
                     Some(Event::PTRACE_EVENT_EXIT) => {
                         info!("Process exiting");
@@ -776,6 +777,8 @@ impl Hypervisor {
             // Also cleared by PTRACE_EVENT_EXEC, but exec-exit can arrive
             // without the event on some kernels. Defensive clear.
             ctx.scratch_area = None;
+            ctx.env.pending_mmap_injection = None;
+            ctx.env.pending_chdir_path = None;
 
             match result {
                 Ok(_) => {
@@ -1071,6 +1074,16 @@ impl Hypervisor {
         crate::tracer::vfs::normalize_path(&combined)
     }
 
+    fn map_vfs_error(e: &std::io::Error) -> i32 {
+        match e.kind() {
+            io::ErrorKind::NotFound => libc::ENOENT,
+            io::ErrorKind::PermissionDenied => libc::EACCES,
+            io::ErrorKind::AlreadyExists => libc::EEXIST,
+            io::ErrorKind::ReadOnlyFilesystem => libc::EROFS,
+            _ => e.raw_os_error().unwrap_or(libc::EIO),
+        }
+    }
+
     fn auto_resolve_path_args(
         &mut self,
         ctx: &mut ProcessContext,
@@ -1130,20 +1143,7 @@ impl Hypervisor {
                 // Map VFS errors to proper errno values for the guest.
                 // We must NOT propagate these as fatal errors — doing so kills
                 // the guest process via the ptrace error handler.
-                let errno = match e.kind() {
-                    io::ErrorKind::NotFound => libc::ENOENT,
-                    io::ErrorKind::PermissionDenied => libc::EACCES,
-                    io::ErrorKind::AlreadyExists => libc::EEXIST,
-                    io::ErrorKind::ReadOnlyFilesystem => libc::EROFS,
-                    _ => {
-                        if let Some(raw) = e.raw_os_error() {
-                            raw
-                        } else {
-                            warn!(?guest_path, error = ?e, "Unmapped VFS error, returning EIO");
-                            libc::EIO
-                        }
-                    }
-                };
+                let errno = Self::map_vfs_error(&e);
                 debug!(?guest_path, errno, error = ?e, "VFS resolve error, suppressing with errno");
                 ctx.tracee
                     .registers
@@ -1386,12 +1386,7 @@ impl Hypervisor {
                     ctx.env.pending_suppression = Some(Ok(0));
                 }
                 Err(e) => {
-                    let errno = match e.kind() {
-                        io::ErrorKind::NotFound => libc::ENOENT,
-                        io::ErrorKind::PermissionDenied => libc::EACCES,
-                        io::ErrorKind::ReadOnlyFilesystem => libc::EROFS,
-                        _ => e.raw_os_error().unwrap_or(libc::EIO),
-                    };
+                    let errno = Self::map_vfs_error(&e);
                     ctx.tracee
                         .registers
                         .entry

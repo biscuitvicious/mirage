@@ -129,16 +129,16 @@ impl VFS {
         mode: MountMode,
         anchor: Option<Arc<File>>,
     ) {
+        let normalized_host = normalize_path(&host_path);
         let normalized_guest = normalize_path(&guest_path);
         debug!(
-            host_path = ?host_path,
-            guest_path = ?guest_path,
-            normalized_guest = ?normalized_guest,
+            host_path = ?normalized_host,
+            guest_path = ?normalized_guest,
             mode = ?mode,
             "Adding mount"
         );
         self.mounts.push(MountEntry {
-            host_path,
+            host_path: normalized_host,
             guest_path: normalized_guest,
             mode,
             anchor,
@@ -724,8 +724,8 @@ impl VFS {
         let host_path = normalize_path(host_path);
 
         for m in &self.mounts {
-            let m_host = normalize_path(&m.host_path);
-            if let Ok(rel) = host_path.strip_prefix(&m_host) {
+            // m.host_path is already normalized by add_mount
+            if let Ok(rel) = host_path.strip_prefix(&m.host_path) {
                 let guest = m.guest_path.join(rel);
                 match &best_match {
                     None => best_match = Some((m, guest)),
