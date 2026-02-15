@@ -406,7 +406,12 @@ impl VFS {
                         is_resurrection = true;
                     } else if is_last && op == FsOp::Write {
                         // File resurrection
+                        let target_path = current_top.join(comp);
                         let _ = fs::remove_file(&wh_path);
+                        // Ensure the file exists in upper so subsequent host syscall works
+                        if !target_path.exists() {
+                            File::create(&target_path)?;
+                        }
                         is_resurrection = true;
                     } else {
                         return Err(io::Error::from(io::ErrorKind::NotFound));
@@ -2235,6 +2240,203 @@ mod tests {
             io::ErrorKind::ReadOnlyFilesystem,
             "Should return ReadOnlyFilesystem"
         );
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_destructo_symlink_depth_limit() -> io::Result<()> {
+        let mut vfs = VFS::new();
+        let jail = TempDir::new()?;
+        vfs.add_mount(
+            jail.path().to_path_buf(),
+            PathBuf::from("/"),
+            MountMode::ReadWrite,
+            None,
+        );
+
+        // Create a chain of 41 symlinks: link40 -> link39 -> ... -> link0 -> target
+        fs::write(jail.path().join("target"), "goal")?;
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("target", jail.path().join("link0"))?;
+            for i in 1..=40 {
+                std::os::unix::fs::symlink(
+                    format!("link{}", i - 1),
+                    jail.path().join(format!("link{}", i)),
+                )?;
+            }
+        }
+
+        let res = vfs.resolve(Path::new("/link40"), FsOp::Read, Symlinks::Follow, None);
+        assert!(res.is_err());
+        assert_eq!(res.unwrap_err().raw_os_error(), Some(libc::ELOOP));
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_destructo_path_length_limit() -> io::Result<()> {
+        let vfs = VFS::new();
+        let mut long_name = String::new();
+        for _ in 0..4097 {
+            long_name.push('a');
+        }
+        let res = vfs.resolve(Path::new(&long_name), FsOp::Read, Symlinks::Follow, None);
+        assert!(res.is_err());
+        assert_eq!(res.unwrap_err().raw_os_error(), Some(libc::ENAMETOOLONG));
+        Ok(())
+    }
+
+    #[test]
+    fn test_vfs_readdir_opaque_clearing() -> io::Result<()> {
+        let mut vfs = VFS::new();
+        let low = TempDir::new()?;
+        let up = TempDir::new()?;
+
+        // Lower: file1, file2
+        fs::write(low.path().join("file1"), "1")?;
+        fs::write(low.path().join("file2"), "2")?;
+
+        // Upper: .wh..wh..opq, file3
+        fs::write(up.path().join(".wh..wh..opq"), "")?;
+        fs::write(up.path().join("file3"), "3")?;
+
+        vfs.add_mount(
+            low.path().to_path_buf(),
+            PathBuf::from("/work"),
+            MountMode::ReadOnly,
+            None,
+        );
+        vfs.add_mount(
+            up.path().to_path_buf(),
+            PathBuf::from("/work"),
+            MountMode::ReadWrite,
+            None,
+        );
+
+        let entries = vfs.readdir(Path::new("/work"))?;
+        let names: std::collections::HashSet<_> = entries.into_iter().map(|e| e.name).collect();
+
+        assert!(names.contains("file3"));
+        assert!(!names.contains("file1"));
+        assert!(!names.contains("file2"));
+        assert!(names.contains("."));
+        assert!(names.contains(".."));
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_vfs_mask_path_overlapping() {
+        let mut vfs = VFS::new();
+        vfs.add_mount(
+            PathBuf::from("/host/a"),
+            PathBuf::from("/guest/a"),
+            MountMode::ReadOnly,
+            None,
+        );
+        vfs.add_mount(
+            PathBuf::from("/host/a/b"),
+            PathBuf::from("/guest/a/b"),
+            MountMode::ReadOnly,
+            None,
+        );
+
+        // Should pick the longest host prefix
+        assert_eq!(
+            vfs.mask_path(Path::new("/host/a/b/c")),
+            Some(PathBuf::from("/guest/a/b/c"))
+        );
+        assert_eq!(
+            vfs.mask_path(Path::new("/host/a/x")),
+            Some(PathBuf::from("/guest/a/x"))
+        );
+    }
+
+    #[test]
+    fn test_vfs_resolve_resurrection_file_vs_dir() -> io::Result<()> {
+        let mut vfs = VFS::new();
+        let low = TempDir::new()?;
+        let up = TempDir::new()?;
+        let pid = Pid::from_raw(1);
+
+        fs::write(low.path().join("file"), "f")?;
+        fs::create_dir(low.path().join("dir"))?;
+
+        vfs.add_mount(
+            low.path().to_path_buf(),
+            PathBuf::from("/work"),
+            MountMode::ReadOnly,
+            None,
+        );
+        vfs.add_mount(
+            up.path().to_path_buf(),
+            PathBuf::from("/work"),
+            MountMode::ReadWrite,
+            None,
+        );
+
+        // 1. Whiteout the file, then Mkdir it
+        vfs.resolve(
+            Path::new("/work/file"),
+            FsOp::Delete,
+            Symlinks::Leave,
+            Some(pid),
+        )?;
+        assert!(up.path().join(".wh.file").exists());
+        vfs.resolve(
+            Path::new("/work/file"),
+            FsOp::Mkdir,
+            Symlinks::Leave,
+            Some(pid),
+        )?;
+        assert!(up.path().join("file").is_dir());
+        assert!(up.path().join("file/.wh..wh..opq").exists());
+        assert!(!up.path().join(".wh.file").exists());
+
+        // 2. Whiteout the dir, then Write to it
+        vfs.resolve(
+            Path::new("/work/dir"),
+            FsOp::Delete,
+            Symlinks::Leave,
+            Some(pid),
+        )?;
+        assert!(up.path().join(".wh.dir").exists());
+        vfs.resolve(
+            Path::new("/work/dir"),
+            FsOp::Write,
+            Symlinks::Leave,
+            Some(pid),
+        )?;
+        assert!(up.path().join("dir").is_file());
+        assert!(!up.path().join(".wh.dir").exists());
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_vfs_rmdir_virtual_internal_cleanup() -> io::Result<()> {
+        let mut vfs = VFS::new();
+        let up = TempDir::new()?;
+        let pid = Pid::from_raw(1);
+
+        vfs.add_mount(
+            up.path().to_path_buf(),
+            PathBuf::from("/work"),
+            MountMode::ReadWrite,
+            None,
+        );
+
+        let target = up.path().join("dir");
+        fs::create_dir(&target)?;
+        fs::write(target.join(".wh.some_file"), "")?;
+        fs::write(target.join(".mirage_staging.tmp.123"), "")?;
+
+        // Should succeed because it only contains virtual files
+        vfs.rmdir_virtual(pid, Path::new("/work/dir"))?;
+        assert!(!target.exists());
+        assert!(up.path().join(".wh.dir").exists());
 
         Ok(())
     }
