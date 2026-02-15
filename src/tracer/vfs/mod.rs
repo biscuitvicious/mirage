@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::{fs, io};
 use tracing::{debug, info, trace};
 
@@ -38,14 +39,17 @@ pub struct MountEntry {
     pub host_path: PathBuf,
     pub guest_path: PathBuf,
     pub mode: MountMode,
-    pub anchor: Option<std::sync::Arc<File>>,
+    /// An open file handle to the host path. Used to anchor operations and prevent TOCTOU (Time-of-Check Time-of-Use) attacks where the mount point might be moved or replaced on the host.
+    pub anchor: Option<Arc<File>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ResolutionResult {
     pub guest_path: PathBuf,
     pub host_path: PathBuf,
+    /// If true, the hypervisor must NOT execute the actual system call on the host. This occurs when the VFS has fully handled the operation (e.g., creating a whiteout) or when the operation targets a purely virtual path.
     pub suppress_syscall: bool,
+    /// Indicates the path exists only in the VFS's logical view (e.g., a mount point directory that doesn't exist on the host). Host syscalls on this path will inevitably fail.
     pub is_virtual: bool, // Path only exists in Mirage imagination
 }
 
@@ -53,6 +57,7 @@ pub struct ResolutionResult {
 pub struct VFS {
     pub mounts: Vec<MountEntry>,
     pub readdir_sessions: RefCell<HashMap<(Pid, u64), ReaddirSession>>,
+    /// Maps (host_dev, host_ino) pairs to stable guest inode numbers. Essential for maintaining inode consistency across VFS operations.
     pub inode_map: RefCell<HashMap<(u64, u64), u64>>,
     pub next_inode: RefCell<u64>,
 }
@@ -122,7 +127,7 @@ impl VFS {
         host_path: PathBuf,
         guest_path: PathBuf,
         mode: MountMode,
-        anchor: Option<std::sync::Arc<File>>,
+        anchor: Option<Arc<File>>,
     ) {
         let normalized_guest = normalize_path(&guest_path);
         debug!(
@@ -208,6 +213,7 @@ impl VFS {
         false
     }
 
+    /// Resolves the path component-by-component to strictly enforce jail boundaries. This prevents "wormhole" attacks where a symlink in the middle of a path points outside the jail.
     pub fn resolve(
         &self,
         guest_path: &Path,
@@ -224,8 +230,8 @@ impl VFS {
         op: FsOp,
         symlinks: Symlinks,
         pid: Option<Pid>,
-        symlink_count: &mut usize,
-        total_depth_count: &mut usize,
+        symlink_count: &mut usize,     // Max 40 (standard Unix limit)
+        total_depth_count: &mut usize, // Max 255/1024 to prevent infinite loops in deep hierarchies
     ) -> io::Result<ResolutionResult> {
         let span = tracing::debug_span!("resolve", path = %guest_path.display(), op = ?op, symlinks = ?symlinks);
         let _enter = span.enter();
@@ -366,6 +372,7 @@ impl VFS {
         }
     }
 
+    /// Implements the core OverlayFS behavior: searching from top (RW) to bottom (RO) layers, respecting whiteouts (`.wh.prefix`), and handling Copy-On-Write (CoW) for modifications.
     fn resolve_stack(
         &self,
         pid: Option<Pid>,
@@ -982,8 +989,11 @@ impl VFS {
         Ok(())
     }
 
-    /// Virtual rmdir: effectively "rm -rf" the upper layer's whiteouts for this dir,
-    /// then rmdir the dir itself, then create a whiteout for the dir.
+    /// Performs a virtual directory removal. This involves:
+    /// 1. Verifying the upper directory contains only whiteouts (is logically empty).
+    /// 2. Deleting those whiteouts.
+    /// 3. Removing the upper directory.
+    /// 4. Creating a whiteout in the parent to hide the directory from lower layers.
     /// Returns Ok(()) if successful, or Err(ENOTEMPTY) if real files exist.
     pub fn rmdir_virtual(&self, pid: Pid, guest_path: &Path) -> io::Result<()> {
         let span = tracing::debug_span!("rmdir_virtual", path = %guest_path.display());
