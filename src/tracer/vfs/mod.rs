@@ -50,7 +50,13 @@ pub struct ResolutionResult {
     /// If true, the hypervisor must NOT execute the actual system call on the host. This occurs when the VFS has fully handled the operation (e.g., creating a whiteout) or when the operation targets a purely virtual path.
     pub suppress_syscall: bool,
     /// Indicates the path exists only in the VFS's logical view (e.g., a mount point directory that doesn't exist on the host). Host syscalls on this path will inevitably fail.
+    ///
+    /// TODO: This field is only used internally by VFS for path resolution logic (symlink checking, rename blocking).
+    /// Consider making it internal-only rather than exposing it in the public ResolutionResult.
     pub is_virtual: bool, // Path only exists in Mirage imagination
+    /// Explicitly tracks whether the path was transformed by a mount (overlayfs).
+    /// This is authoritative - entry handlers should use this, not compare paths.
+    pub is_mount_transformed: bool,
 }
 
 #[derive(Service!, Debug)]
@@ -151,6 +157,13 @@ impl VFS {
         self.find_mount_stack(guest_path).is_some()
     }
 
+    /// Check if a guest path IS a mount point (exact match).
+    /// Returns true if the path exactly matches any mount's guest_path.
+    /// This is used to prevent deletion of mount points.
+    pub fn is_path_mount_point(&self, guest_path: &Path) -> bool {
+        self.mounts.iter().any(|m| m.guest_path == guest_path)
+    }
+
     fn find_mount_stack(&self, guest_path: &Path) -> Option<(PathBuf, Vec<&MountEntry>)> {
         debug!(guest_path = ?guest_path, "find_mount_stack called");
         trace!(available_mounts = self.mounts.len(), "Available mounts");
@@ -197,10 +210,16 @@ impl VFS {
 
     /// Checks if a path is a "virtual ancestor" of any mount point.
     fn is_virtual_ancestor(&self, guest_path: &Path) -> bool {
+        self.is_ancestor_of_mount(guest_path)
+    }
+
+    /// Checks if a path is an ancestor of any mount point (regardless of whether the path exists).
+    /// This is used to block operations like rmdir/rename on mount ancestors, matching Linux EBUSY semantics.
+    pub fn is_ancestor_of_mount(&self, guest_path: &Path) -> bool {
         let guest_str = guest_path.to_string_lossy();
         if guest_str == "/" {
             return true;
-        } // Root always exists
+        } // Root is always an ancestor
         for m in &self.mounts {
             let m_guest_str = m.guest_path.to_string_lossy();
             if m_guest_str.starts_with(guest_str.as_ref())
@@ -212,6 +231,24 @@ impl VFS {
         }
         false
     }
+
+    // ================================================================================================
+    // TODO: Deep Virtual Existence - Mount Points and Their Ancestors Should Appear to Exist
+    // ================================================================================================
+    // Currently, operations like stat() on mount points/ancestors that don't exist on the host
+    // return ENOENT. However, from the guest's perspective, these paths SHOULD exist as normal
+    // directories - they just happen to be mount points or ancestors of mount points.
+    //
+    // This affects multiple syscalls beyond rename/rmdir:
+    // - stat/lstat/newfstatat: Should return struct stat for virtual directories
+    // - readdir: Should enumerate virtual mount ancestors as empty directories
+    // - access/faccessat: Should return 0 for R_OK|W_OK|X_OK on virtual ancestors
+    // - etc.
+    //
+    // The fix requires making is_ancestor_of_mount (and is_path_mount_point) "transparent" for
+    // read operations - returning virtual success instead of ENOENT. This is a deeper architectural
+    // change that touches resolve(), getdents, and all stat-like operations.
+    // ================================================================================================
 
     /// Resolves the path component-by-component to strictly enforce jail boundaries. This prevents "wormhole" attacks where a symlink in the middle of a path points outside the jail.
     pub fn resolve(
@@ -367,6 +404,7 @@ impl VFS {
                 host_path: PathBuf::new(),
                 suppress_syscall: true,
                 is_virtual: true,
+                is_mount_transformed: false, // Virtual ancestor - not a mount transformation
             })
         } else {
             // Transparent fallback - in a strict jail, this should probably fail
@@ -376,6 +414,7 @@ impl VFS {
                 host_path: guest_path.to_path_buf(),
                 suppress_syscall: false,
                 is_virtual: false,
+                is_mount_transformed: false, // Transparent fallback - not transformed
             })
         }
     }
@@ -414,6 +453,7 @@ impl VFS {
                 host_path: path,
                 suppress_syscall: false,
                 is_virtual: false,
+                is_mount_transformed: true, // Mount transformation
             });
         }
 
@@ -563,6 +603,7 @@ impl VFS {
                         host_path: current_top,
                         suppress_syscall: false,
                         is_virtual: false,
+                        is_mount_transformed: true, // Mount transformation
                     });
                 }
                 return Err(io::Error::from(io::ErrorKind::NotFound));
@@ -638,6 +679,7 @@ impl VFS {
                     host_path: current_top,
                     suppress_syscall: op == FsOp::CopyUp,
                     is_virtual: false,
+                    is_mount_transformed: true, // Mount transformation
                 })
             } else if op == FsOp::Delete {
                 // Create a whiteout ONLY if it shadows a lower layer
@@ -682,6 +724,7 @@ impl VFS {
                     host_path: current_top,
                     suppress_syscall: true, // MUST suppress because host path is in RO layer
                     is_virtual: false,
+                    is_mount_transformed: true, // Mount transformation
                 })
             } else {
                 Ok(ResolutionResult {
@@ -689,6 +732,7 @@ impl VFS {
                     host_path: found_lower_path,
                     suppress_syscall: false,
                     is_virtual: false,
+                    is_mount_transformed: true, // Mount transformation
                 })
             }
         } else {
@@ -723,6 +767,7 @@ impl VFS {
                 host_path: current_top,
                 suppress_syscall: false,
                 is_virtual: false,
+                is_mount_transformed: true, // Mount transformation
             })
         }
     }
@@ -910,7 +955,17 @@ impl VFS {
     }
 
     pub fn rename(&self, pid: Pid, old_guest: &Path, new_guest: &Path) -> io::Result<()> {
-        // 1. Resolve both paths first.
+        // 1. Block rename on mount points or their ancestors FIRST.
+        // This matches Linux EBUSY semantics and works even for non-existent paths.
+        let old_is_mount =
+            self.is_path_mount_point(old_guest) || self.is_ancestor_of_mount(old_guest);
+        let new_is_mount =
+            self.is_path_mount_point(new_guest) || self.is_ancestor_of_mount(new_guest);
+        if old_is_mount || new_is_mount {
+            return Err(io::Error::from_raw_os_error(libc::EBUSY));
+        }
+
+        // 2. Resolve both paths.
         // Resolve for old_guest with Read (we don't want to whiteout it yet!)
         let old_res = self.resolve(old_guest, FsOp::Read, Symlinks::Leave, Some(pid))?;
         // Resolve for new_guest with Write (triggers copy-up of parent if needed)
@@ -925,11 +980,7 @@ impl VFS {
             return Err(io::Error::from_raw_os_error(libc::EXDEV));
         }
 
-        if old_res.is_virtual || new_res.is_virtual {
-            return Err(io::Error::from_raw_os_error(libc::EACCES));
-        }
-
-        // 2. Perform the actual rename or copy-up
+        // 3. Perform the actual rename or copy-up
         let source_is_readonly = if let Some((_, stack)) = self.find_mount_stack(old_guest) {
             stack.iter().any(|m| {
                 m.mode == MountMode::ReadOnly && old_res.host_path.starts_with(&m.host_path)
@@ -974,7 +1025,7 @@ impl VFS {
             }
         }
 
-        // 3. Create whiteout for the old name if it was shadowing a lower layer
+        // 4. Create whiteout for the old name if it was shadowing a lower layer
         // We call resolve with Delete to trigger whiteout creation.
         let _ = self.resolve(old_guest, FsOp::Delete, Symlinks::Leave, Some(pid))?;
 
@@ -1012,6 +1063,14 @@ impl VFS {
         let _enter = span.enter();
 
         let guest_path = normalize_path(guest_path);
+
+        // 0. Check if this path IS a mount point - cannot delete mount points while mounted
+        for m in &self.mounts {
+            if m.guest_path == guest_path {
+                debug!(?guest_path, "Cannot rmdir: path is a mount point");
+                return Err(io::Error::from_raw_os_error(libc::EBUSY));
+            }
+        }
 
         // 1. Find the upper layer path
         let upper_path = if let Some(m) = self

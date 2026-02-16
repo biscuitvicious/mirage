@@ -48,6 +48,14 @@ pub static ALPINE_ROOTFS: LazyLock<TempDir> = LazyLock::new(|| {
     tmp
 });
 
+/// Extra mount configuration for testing partial virtualization scenarios.
+#[derive(Clone)]
+pub struct ExtraMount {
+    pub host_path: PathBuf,
+    pub guest_path: PathBuf,
+    pub read_only: bool,
+}
+
 /// The Gauntlet provides a managed environment for E2E virtualization tests.
 pub struct Gauntlet {
     pub _tmp: TempDir,
@@ -57,6 +65,9 @@ pub struct Gauntlet {
     pub guest: PathBuf,
     /// Optional extra lower layer (e.g. for Alpine)
     pub base_layer: Option<PathBuf>,
+    /// Additional mounts beyond the default /work mount.
+    /// Useful for testing partial virtualization scenarios.
+    pub extra_mounts: Vec<ExtraMount>,
 }
 
 impl Gauntlet {
@@ -84,6 +95,7 @@ impl Gauntlet {
             work,
             guest: PathBuf::from("/work"),
             base_layer: None,
+            extra_mounts: Vec::new(),
         }
     }
 
@@ -93,18 +105,53 @@ impl Gauntlet {
         g
     }
 
+    /// Add an extra mount for testing partial virtualization scenarios.
+    /// The host_path will have lower/upper/work created as subdirectories.
+    pub fn add_mount(mut self, guest_path: &str) -> Self {
+        let host_path = self
+            ._tmp
+            .path()
+            .join(format!("mount_{}", self.extra_mounts.len()));
+        let lower = host_path.join("lower");
+        let upper = host_path.join("upper");
+        let work = host_path.join("work");
+
+        fs::create_dir_all(&lower).unwrap();
+        fs::create_dir_all(&upper).unwrap();
+        fs::create_dir_all(&work).unwrap();
+
+        self.extra_mounts.push(ExtraMount {
+            host_path,
+            guest_path: PathBuf::from(guest_path),
+            read_only: false,
+        });
+        self
+    }
+
+    /// Check if this Gauntlet is configured as a "root jail" (mounting the root filesystem).
+    /// This determines shell semantics: root jail = sh -i (login shell), pass-through = --keep-env (transparent).
+    fn is_root_jail(&self) -> bool {
+        // The default guest is /work, which is pass-through
+        // Check if default guest or any extra mount targets root
+        self.guest == PathBuf::from("/")
+            || self
+                .extra_mounts
+                .iter()
+                .any(|m| m.guest_path == PathBuf::from("/"))
+    }
+
     pub fn build_mount_args(&self, target: &str) -> Vec<String> {
         let mut args = Vec::new();
-
-        // Lower layer: -b <lower>:<target>:ro
-        args.push("-b".to_string());
-        args.push(format!("{}:{}:ro", self.lower.display(), target));
 
         // Base layer (Alpine) if present
         if let Some(base) = &self.base_layer {
             args.push("-b".to_string());
             args.push(format!("{}:{}:ro", base.display(), target));
         }
+
+        // Lower layer: -b <lower>:<target>:ro
+        args.push("-b".to_string());
+        args.push(format!("{}:{}:ro", self.lower.display(), target));
 
         // Upper layer: -b <upper>:<target>:rw:<work>
         args.push("-b".to_string());
@@ -115,19 +162,43 @@ impl Gauntlet {
             self.work.display()
         ));
 
-        // Workdir: -b <work>:<target>:wk
-        args.push("-b".to_string());
-        args.push(format!("{}:{}:wk", self.work.display(), target));
+        if target == "/" {
+            // System mounts: -s enables /dev, /proc, /sys passthrough
+            args.push("-s".to_string());
+        }
 
-        // System mounts: -s enables /dev, /proc, /sys passthrough
-        args.push("-s".to_string());
+        // Extra mounts (for partial virtualization testing)
+        for mount in &self.extra_mounts {
+            let mount_host = &mount.host_path;
+            let mount_lower = mount_host.join("lower");
+            let mount_upper = mount_host.join("upper");
+            let mount_work = mount_host.join("work");
+            let mount_target = mount.guest_path.display().to_string();
+
+            // Extra lower
+            args.push("-b".to_string());
+            args.push(format!("{}:{}:ro", mount_lower.display(), mount_target));
+
+            // Extra upper
+            args.push("-b".to_string());
+            args.push(format!(
+                "{}:{}:rw:{}",
+                mount_upper.display(),
+                mount_target,
+                mount_work.display()
+            ));
+        }
 
         args
     }
 
     /// Executes a shell script within the virtualized Mirage environment.
     /// This triggers real syscalls which Mirage must intercept and redirect.
-    pub fn run_command(&self, script: &str, guest_workdir: Option<&str>) -> CommandLineOutput {
+    ///
+    /// Shell semantics differ based on whether we're running a "root jail" or "pass-through":
+    /// - Root jail (mounting /): use `sh -i` for a fresh login shell environment
+    /// - Pass-through (partial mount): use `--keep-env` for transparent command execution
+    pub fn run_command(&self, script: &str) -> CommandLineOutput {
         let mirage_bin = env!("CARGO_BIN_EXE_mirage");
 
         let mut cmd = Command::new(mirage_bin);
@@ -138,16 +209,22 @@ impl Gauntlet {
             cmd.arg(arg);
         }
 
-        // Add guest workdir if specified
-        if let Some(wd) = guest_workdir {
-            cmd.arg("-w");
-            cmd.arg(wd);
+        // Choose shell invocation based on mount type:
+        // - Root jail (mounting /): sh -i for login shell semantics
+        // - Pass-through: --keep-env for transparent execution
+        if self.is_root_jail() {
+            // Root jail: use interactive shell to get clean environment
+            cmd.arg("/bin/sh");
+            cmd.arg("-i");
+            cmd.arg("-c");
+            cmd.arg(script);
+        } else {
+            // Pass-through: keep environment for transparent execution
+            cmd.arg("--keep-env");
+            cmd.arg("/bin/sh");
+            cmd.arg("-c");
+            cmd.arg(script);
         }
-
-        // Add shell command
-        cmd.arg("/bin/sh");
-        cmd.arg("-c");
-        cmd.arg(script);
 
         let output = cmd.output().expect("Failed to execute mirage");
 

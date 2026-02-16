@@ -181,7 +181,7 @@ echo "All {workers} stress workers completed successfully."
         workers = workers
     );
 
-    let output = gauntlet.run_command(&script, None);
+    let output = gauntlet.run_command(&script);
     assert_eq!(
         output.exit_code, 0,
         "Stress test failed! Check logs for worker errors."

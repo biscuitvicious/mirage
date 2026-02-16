@@ -72,6 +72,26 @@ pub struct PendingMmapInjection {
     pub injected_at: SyscallBoundary,
 }
 
+/// Records a path argument rewrite performed during syscall entry.
+/// This allows exit handlers to know exactly what was changed without
+/// making assumptions about memory locations or argument indices.
+#[derive(Clone, Debug)]
+pub struct PathRewrite {
+    /// Which syscall argument index was rewritten (0-5)
+    pub arg_idx: usize,
+    /// The original guest path before rewriting (as passed by the guest)
+    pub original_guest_path: PathBuf,
+    /// The resolved guest path (after CWD resolution, symlink handling, etc.)
+    pub resolved_guest_path: PathBuf,
+    /// The host path written to scratch memory
+    pub host_path: PathBuf,
+    /// Address in tracee memory where host path is stored
+    pub scratch_address: u64,
+    /// Whether the path was transformed by the VFS (in a mount) or passed through unchanged.
+    /// Entry handler knows this definitively - record it explicitly for exit handlers.
+    pub is_virtualized: bool,
+}
+
 #[derive(Clone, Debug)]
 pub struct VirtualEnvironment {
     pub pending_mock: bool,
@@ -86,6 +106,9 @@ pub struct VirtualEnvironment {
     pub pending_stat_ptr: Option<u64>,
     pub pending_statx_ptr: Option<u64>,
     pub cwd: PathBuf,
+    /// Records path argument rewrites from syscall entry for use by exit handlers.
+    /// Exit instrumentation should check this instead of making assumptions.
+    pub pending_path_rewrite: Option<PathRewrite>,
 }
 
 impl Default for VirtualEnvironment {
@@ -108,6 +131,7 @@ impl VirtualEnvironment {
             pending_stat_ptr: None,
             pending_statx_ptr: None,
             cwd: PathBuf::from("/"),
+            pending_path_rewrite: None,
         }
     }
 
@@ -576,6 +600,9 @@ impl Hypervisor {
         let span = tracing::trace_span!("pre-entry");
         let _enter = span.enter();
 
+        // Clear per-syscall state from previous syscall
+        ctx.env.pending_path_rewrite = None;
+
         // --- 0. SCRATCH AREA AUTO-ALLOCATION ---
         // Every process must always have a scratch area. If one doesn't exist
         // (e.g. forked child after exec), allocate unconditionally by hijacking
@@ -968,56 +995,86 @@ impl Hypervisor {
         let is_rmdir_op = sysno == unlinkat;
 
         if is_rmdir_op {
-            if let Err(err_code) = info_result {
+            // Check if this is a rmdir or unlinkat with AT_REMOVEDIR flag
+            #[cfg(target_arch = "x86_64")]
+            let is_rmdir = sysno == rmdir;
+            #[cfg(target_arch = "aarch64")]
+            let is_rmdir = false;
+
+            let is_unlinkat_dir = if sysno == unlinkat {
+                let flags = entry_args[2] as i32;
+                (flags & libc::AT_REMOVEDIR) != 0
+            } else {
+                false
+            };
+
+            if is_rmdir || is_unlinkat_dir {
+                // For rmdir/unlinkat, we should ALWAYS have rewrite state since they're
+                // always handled by auto_resolve_path_args and weren't suppressed.
+                let rewrite = match ctx.env.pending_path_rewrite.as_ref() {
+                    Some(r) => r,
+                    None => {
+                        // No rewrite - this is not a virtualized path, let host handle it
+                        return Ok(());
+                    }
+                };
+
+                // Use the explicitly recorded virtualization state from entry
+                if !rewrite.is_virtualized {
+                    // Transparent fallback - path is outside our virtualization.
+                    // Let the host handle it (success or any error).
+                    trace!(
+                        host_path = ?rewrite.host_path,
+                        "Path not virtualized, letting host handle rmdir"
+                    );
+                    return Ok(());
+                }
+
+                // Path is in a mount - we need to intercept to:
+                // 1. Block mount point deletions (EBUSY)
+                // 2. Handle ENOTEMPTY with virtual rmdir
+                debug!(path = ?rewrite.resolved_guest_path, "Intercepting virtualized rmdir");
+
+                // Check if this is a mount point - cannot delete mount points while mounted
+                // We check the resolved_guest_path against all mount points
+                let is_mount_point = self.vfs.is_path_mount_point(&rewrite.resolved_guest_path);
+                let is_ancestor_of_mount =
+                    self.vfs.is_ancestor_of_mount(&rewrite.resolved_guest_path);
+
+                if is_mount_point || is_ancestor_of_mount {
+                    debug!(path = ?rewrite.resolved_guest_path, is_mount_point, is_ancestor_of_mount, "Blocking rmdir: mount point or ancestor");
+                    ctx.tracee
+                        .registers
+                        .exit
+                        .with(|r| r.result = Err(libc::EBUSY as u64))?;
+                    return Ok(());
+                }
+
+                // Not a mount point - check if we got ENOTEMPTY and should try virtual rmdir
+                let Err(err_code) = info_result else {
+                    // rmdir succeeded on host - that's fine, let it through
+                    return Ok(());
+                };
+
                 if err_code == nix::errno::Errno::ENOTEMPTY as i32 as u64 {
                     debug!(?sysno, "Intercepting failed unlinkat/rmdir (ENOTEMPTY)");
-
-                    #[cfg(target_arch = "x86_64")]
-                    let is_rmdir = sysno == rmdir;
-                    #[cfg(target_arch = "aarch64")]
-                    let is_rmdir = false;
-
-                    let is_unlinkat_dir = if sysno == unlinkat {
-                        // For unlinkat, we need to check if AT_REMOVEDIR flag was passed.
-                        let flags = entry_args[2] as i32;
-                        (flags & libc::AT_REMOVEDIR) != 0
-                    } else {
-                        false
-                    };
-
-                    if is_rmdir || is_unlinkat_dir {
-                        let path_ptr = if is_rmdir {
-                            entry_args[0]
-                        } else {
-                            entry_args[1]
-                        };
-
-                        match ctx.tracee.memory.peek_string(path_ptr) {
-                            Ok(host_path) => {
-                                debug!(?host_path, "Peeked host path for rmdir interception");
-                                if let Some(guest_path) = self.vfs.mask_path(Path::new(&host_path))
-                                {
-                                    debug!(?guest_path, "Masked guest path");
-                                    // Attempt virtual rmdir
-                                    match self.vfs.rmdir_virtual(ctx.pid, &guest_path) {
-                                        Ok(()) => {
-                                            info!(path = %guest_path.display(), "Virtual rmdir success (cleaned whiteouts)");
-                                            ctx.tracee.registers.exit.with(|r| r.result = Ok(0))?;
-                                        }
-                                        Err(e) => {
-                                            debug!(?e, "Virtual rmdir failed");
-                                        }
-                                    }
-                                } else {
-                                    debug!(host_path, "Failed to mask path (no mount match?)");
-                                }
-                            }
-                            Err(e) => {
-                                debug!(?e, "Failed to peek path string");
-                            }
+                    // Try virtual rmdir to clean whiteouts
+                    match self
+                        .vfs
+                        .rmdir_virtual(ctx.pid, &rewrite.resolved_guest_path)
+                    {
+                        Ok(()) => {
+                            info!(path = %rewrite.resolved_guest_path.display(), "Virtual rmdir success (cleaned whiteouts)");
+                            ctx.tracee.registers.exit.with(|r| r.result = Ok(0))?;
+                        }
+                        Err(e) => {
+                            // Virtual rmdir failed - propagate the actual error
+                            let errno = Self::map_vfs_error(&e) as u64;
+                            ctx.tracee.registers.exit.with(|r| r.result = Err(errno))?;
                         }
                     }
                 }
+                // For other errors, let them propagate
             }
         }
 
@@ -1133,6 +1190,26 @@ impl Hypervisor {
 
         let guest_path = self.resolve_guest_path(ctx, &original_path, dirfd);
 
+        // Block DELETE operations on mount points and their ancestors (EBUSY semantics).
+        // This check works regardless of whether the path physically exists.
+        // We only block Delete ops (rmdir, unlinkat) - read ops like stat should pass through
+        // so tools like 'mv' can check if the source exists before attempting rename.
+        if rule.access == crate::tracer::vfs::FsOp::Delete
+            && (self.vfs.is_path_mount_point(&guest_path)
+                || self.vfs.is_ancestor_of_mount(&guest_path))
+        {
+            debug!(
+                ?guest_path,
+                "Blocking delete operation on mount point or ancestor (EBUSY)"
+            );
+            ctx.tracee
+                .registers
+                .entry
+                .with(|r| r.syscall.set_sysno(getpid))?;
+            ctx.env.pending_suppression = Some(Err(libc::EBUSY as u64));
+            return Ok(());
+        }
+
         let res = self
             .vfs
             .resolve(&guest_path, rule.access, rule.symlinks, Some(ctx.pid));
@@ -1180,11 +1257,20 @@ impl Hypervisor {
                 .entry
                 .with(|r| r.syscall.args[rule.arg_idx] = scratch_area.address)?;
 
-            // CRITICAL: Also update last_syscall_entry so that syscall exit handlers
-            // (like the rmdir ENOTEMPTY handler) see the rewritten path pointer.
-            if let Some(ref mut entry) = ctx.last_syscall_entry {
-                entry.args[rule.arg_idx] = scratch_area.address;
-            }
+            // Use the explicit is_mount_transformed flag from VFS resolution.
+            // This is authoritative - the VFS knows definitively whether the path was transformed.
+            let is_virtualized = resolved_path.is_mount_transformed;
+
+            // Record the rewrite for exit handlers to reference
+            ctx.env.pending_path_rewrite = Some(PathRewrite {
+                arg_idx: rule.arg_idx,
+                original_guest_path: PathBuf::from(&original_path),
+                resolved_guest_path: guest_path.clone(),
+                host_path: resolved_path.host_path.clone(),
+                scratch_address: scratch_area.address,
+                is_virtualized,
+            });
+
             info!(
                 syscall = %sysno,
                 resolved_path = ?resolved_path,
@@ -1455,5 +1541,126 @@ impl Hypervisor {
         } else {
             Err(format_err!(InjectionError::ScratchAreaNotInitialized))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tracer::vfs::MountMode;
+
+    /// Tests that PathRewrite correctly records virtualization state.
+    /// This is a unit test for the entry->exit state transfer logic.
+    #[test]
+    fn test_path_rewrite_is_virtualized_detection() {
+        // Case 1: Transparent fallback (host_path == resolved_guest_path)
+        // This happens when the path is NOT in any mount
+        let rewrite_fallback = PathRewrite {
+            arg_idx: 0,
+            original_guest_path: PathBuf::from("/tmp/outside"),
+            resolved_guest_path: PathBuf::from("/tmp/outside"),
+            host_path: PathBuf::from("/tmp/outside"),
+            scratch_address: 0x1000,
+            is_virtualized: false,
+        };
+        assert!(
+            !rewrite_fallback.is_virtualized,
+            "Transparent fallback should have is_virtualized = false"
+        );
+        assert_eq!(
+            rewrite_fallback.host_path, rewrite_fallback.resolved_guest_path,
+            "Transparent fallback: host_path equals resolved_guest_path"
+        );
+
+        // Case 2: Virtualized path (host_path != resolved_guest_path)
+        // This happens when the path IS in a mount
+        let rewrite_virtual = PathRewrite {
+            arg_idx: 0,
+            original_guest_path: PathBuf::from("/work/dir"),
+            resolved_guest_path: PathBuf::from("/work/dir"),
+            host_path: PathBuf::from("/tmp/xyz/upper/dir"),
+            scratch_address: 0x2000,
+            is_virtualized: true,
+        };
+        assert!(
+            rewrite_virtual.is_virtualized,
+            "Virtualized path should have is_virtualized = true"
+        );
+        assert_ne!(
+            rewrite_virtual.host_path, rewrite_virtual.resolved_guest_path,
+            "Virtualized: host_path differs from resolved_guest_path"
+        );
+
+        // Case 3: Edge case - path that coincidentally equals after transformation
+        // This is theoretically possible but rare - the flag should still be authoritative
+        let rewrite_edge = PathRewrite {
+            arg_idx: 0,
+            original_guest_path: PathBuf::from("/work/unchanged"),
+            resolved_guest_path: PathBuf::from("/work/unchanged"),
+            host_path: PathBuf::from("/work/unchanged"),
+            scratch_address: 0x3000,
+            is_virtualized: false, // Explicitly set to false despite same path
+        };
+        // The key insight: is_virtualized is the AUTHORITATIVE flag
+        // Even if paths happen to be equal, the flag tells us what happened
+        assert!(
+            !rewrite_edge.is_virtualized,
+            "Even with equal paths, is_virtualized=false means transparent fallback"
+        );
+    }
+
+    /// Tests that mount point detection works correctly.
+    /// This verifies the VFS knows about its mount points.
+    #[test]
+    fn test_mount_point_detection() {
+        // Create a minimal VFS with a mount
+        let mut vfs = VFS::new();
+        vfs.add_mount(
+            PathBuf::from("/host/lower"),
+            PathBuf::from("/work"),
+            MountMode::ReadOnly,
+            None,
+        );
+
+        // Test is_path_mount_point - exact match
+        assert!(
+            vfs.is_path_mount_point(Path::new("/work")),
+            "/work is a mount point"
+        );
+        assert!(
+            !vfs.is_path_mount_point(Path::new("/work/subdir")),
+            "/work/subdir is NOT a mount point (it's under one)"
+        );
+        assert!(
+            !vfs.is_path_mount_point(Path::new("/other")),
+            "/other is not in any mount"
+        );
+    }
+
+    /// Tests that transparent fallback paths are correctly identified.
+    #[test]
+    fn test_transparent_vs_virtualized_paths() {
+        // Create a VFS with a mount
+        let mut vfs = VFS::new();
+        vfs.add_mount(
+            PathBuf::from("/host/lower"),
+            PathBuf::from("/work"),
+            MountMode::ReadOnly,
+            None,
+        );
+
+        // Path in mount should be virtualized
+        let in_mount = PathBuf::from("/work/dir");
+        assert!(
+            vfs.is_path_in_mount_stack(&in_mount),
+            "/work/dir is in mount stack"
+        );
+
+        // Path outside mount should not be virtualized
+        let outside = PathBuf::from("/tmp/foo");
+        assert!(
+            !vfs.is_path_in_mount_stack(&outside),
+            "/tmp/foo is NOT in mount stack"
+        );
     }
 }

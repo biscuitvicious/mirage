@@ -447,6 +447,13 @@ mod tests {
         assert!(validate_mounts(&specs).is_ok());
     }
     #[test]
+    // TODO: This test is flaky - occasionally fails with "No such file or directory (os error 2)".
+    // Known behavior:
+    // - Passes when run in isolation (`cargo test test_resolve_initial_workdir_snap`)
+    // - Fails sometimes when run with full test suite (`cargo test`)
+    // - Error occurs at line 473: "Failed to set CWD to host_abc"
+    // - Likely cause: CWD state leaking from other tests or tempdir cleanup issues
+    // - Related: test_resolve_initial_workdir_orphan passes reliably
     fn test_resolve_initial_workdir_snap() -> anyhow::Result<()> {
         crate::init_test_logging();
         let mut vfs = VFS::new();
