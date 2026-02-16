@@ -35,7 +35,7 @@ fn test_gauntlet_stress_heavy_filesystem() -> Result<()> {
     // Seed a shared directory visible in lower for readdir merging contention
     let shared = gauntlet.lower.join("shared_arena");
     fs::create_dir_all(&shared).unwrap();
-    for i in 1..=20 {
+    for i in 1..=STRESS_WORKERS {
         fs::write(
             shared.join(format!("base_{}.txt", i)),
             format!("base_data_{}", i),

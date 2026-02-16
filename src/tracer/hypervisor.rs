@@ -5,7 +5,7 @@ use nix::sys::ptrace;
 use nix::sys::signal::{kill, Signal};
 use nix::sys::wait::{waitpid, WaitStatus};
 use nix::unistd::Pid;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::error::Error;
 use std::ffi::CString;
 use std::fmt::Debug;
@@ -109,6 +109,12 @@ pub struct VirtualEnvironment {
     /// Records path argument rewrites from syscall entry for use by exit handlers.
     /// Exit instrumentation should check this instead of making assumptions.
     pub pending_path_rewrite: Option<PathRewrite>,
+    /// Tracks if the CWD has been explicitly modified by the process.
+    /// Used to prevent late parent state inheritance from overwriting child's changes.
+    pub cwd_dirty: bool,
+    /// Tracks FDs that have been modified (opened, closed, duped) by the process.
+    /// Used to prevent late parent state inheritance from overwriting child's changes.
+    pub fd_dirty: HashSet<u64>,
 }
 
 impl Default for VirtualEnvironment {
@@ -132,6 +138,8 @@ impl VirtualEnvironment {
             pending_statx_ptr: None,
             cwd: PathBuf::from("/"),
             pending_path_rewrite: None,
+            cwd_dirty: false,
+            fd_dirty: HashSet::new(),
         }
     }
 
@@ -141,6 +149,8 @@ impl VirtualEnvironment {
         Self {
             cwd: parent.cwd.clone(),
             fd_paths: parent.fd_paths.clone(),
+            cwd_dirty: false,
+            fd_dirty: HashSet::new(),
             ..Self::default()
         }
     }
@@ -500,19 +510,19 @@ impl Hypervisor {
                                         let child_ctx = slot.get_mut();
 
                                         // Only inherit CWD if child hasn't changed it yet
-                                        if child_ctx.env.cwd == PathBuf::from("/")
-                                            && ctx.env.cwd != PathBuf::from("/")
-                                        {
+                                        if !child_ctx.env.cwd_dirty {
                                             child_ctx.env.cwd = ctx.env.cwd.clone();
                                         }
 
-                                        // Merge FD paths: only add parent FDs that child hasn't already opened/changed
+                                        // Merge FD paths: only add parent FDs that child hasn't already modified (opened/closed)
                                         for (fd, path) in &ctx.env.fd_paths {
-                                            child_ctx
-                                                .env
-                                                .fd_paths
-                                                .entry(*fd)
-                                                .or_insert_with(|| path.clone());
+                                            if !child_ctx.env.fd_dirty.contains(fd) {
+                                                child_ctx
+                                                    .env
+                                                    .fd_paths
+                                                    .entry(*fd)
+                                                    .or_insert_with(|| path.clone());
+                                            }
                                         }
 
                                         info!(
@@ -710,6 +720,7 @@ impl Hypervisor {
         // --- 7. FD TRACKING (Cleanup) ---
         if sysno == close {
             let fd = ctx.tracee.registers.entry.load()?.syscall.args[0];
+            ctx.env.fd_dirty.insert(fd);
             if ctx.env.fd_paths.remove(&fd).is_some() {
                 self.vfs.close_readdir_session(ctx.pid, fd);
             }
@@ -829,6 +840,7 @@ impl Hypervisor {
                 let result = ctx.tracee.registers.exit.load()?.nix_result();
                 match result {
                     Ok(fd) => {
+                        ctx.env.fd_dirty.insert(fd as u64);
                         // Only track directories - non-directory FDs can never be valid dirfds
                         // and tracking them causes path resolution bugs (e.g., /dev/pts/1)
                         if host_path.is_dir() {
@@ -920,6 +932,7 @@ impl Hypervisor {
                 if let Some(guest_path) = ctx.env.pending_chdir_path.take() {
                     info!(?guest_path, "CHDIR: Updating CWD from saved guest path");
                     ctx.env.cwd = guest_path;
+                    ctx.env.cwd_dirty = true;
                 }
             } else {
                 ctx.env.pending_chdir_path = None;
@@ -932,9 +945,12 @@ impl Hypervisor {
                     let new_cwd = path.clone();
                     info!(?new_cwd, "FCHDIR: Updating CWD");
                     ctx.env.cwd = new_cwd;
+                    ctx.env.cwd_dirty = true;
                 } else {
                     warn!(fd, "FCHDIR: Unknown FD path, defaulting to /");
                     ctx.env.cwd = PathBuf::from("/");
+                    // Defaulting to root is a "change", so mark dirty
+                    ctx.env.cwd_dirty = true;
                 }
             }
         }
@@ -948,6 +964,7 @@ impl Hypervisor {
 
         if is_dup_op {
             if let Ok(new_fd) = info_result {
+                ctx.env.fd_dirty.insert(new_fd as u64);
                 let old_fd = entry_args[0];
                 if let Some(path) = self.resolve_fd(ctx, old_fd) {
                     info!(old_fd, new_fd, ?path, "DUP: Tracking duplicated FD");
@@ -981,6 +998,7 @@ impl Hypervisor {
                 let is_dup = cmd == libc::F_DUPFD || cmd == libc::F_DUPFD_CLOEXEC;
 
                 if is_dup {
+                    ctx.env.fd_dirty.insert(new_fd as u64);
                     if let Some(path) = self.resolve_fd(ctx, old_fd) {
                         info!(old_fd, new_fd, ?path, "FCNTL DUP: Tracking duplicated FD");
                         ctx.env.fd_paths.insert(new_fd as u64, path);
