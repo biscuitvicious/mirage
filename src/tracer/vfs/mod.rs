@@ -3,7 +3,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fs::File;
 use std::os::unix::fs::MetadataExt;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::{fs, io};
 use tracing::{debug, info, trace};
@@ -88,14 +88,14 @@ pub fn normalize_path(path: &Path) -> PathBuf {
     let mut components = Vec::new();
     for component in path.components() {
         match component {
-            std::path::Component::Prefix(_) => {}
-            std::path::Component::RootDir => components.clear(),
-            std::path::Component::CurDir => {}
-            std::path::Component::ParentDir => {
+            Component::Prefix(_) => {}
+            Component::RootDir => components.clear(),
+            Component::CurDir => {}
+            Component::ParentDir => {
                 // Never go above root
                 components.pop();
             }
-            std::path::Component::Normal(c) => components.push(c),
+            Component::Normal(c) => components.push(c),
         }
     }
     let mut result = PathBuf::from("/");
@@ -963,10 +963,11 @@ impl VFS {
         let guest_str = guest_path.to_string_lossy();
         for m in &self.mounts {
             let m_guest_str = m.guest_path.to_string_lossy();
+            // FIXME: Determine if this starts_with string match is innocuous or could produce erroneous matches.
             if m_guest_str.starts_with(guest_str.as_ref()) && m_guest_str.len() > guest_str.len() {
                 let rel = m.guest_path.strip_prefix(&guest_path).unwrap();
                 if let Some(comp) = rel.components().next() {
-                    if let std::path::Component::Normal(c) = comp {
+                    if let Component::Normal(c) = comp {
                         let name = c.to_string_lossy().into_owned();
                         // Virtual mount points take precedence over anything in the layers,
                         // including whiteouts. If it's a mount point, we want it to be visible.
@@ -1107,14 +1108,30 @@ impl VFS {
             }
         }
 
-        // 1. Find the upper layer path
-        let upper_path = if let Some(m) = self
-            .mounts
-            .iter()
-            .find(|m| m.mode == MountMode::ReadWrite && guest_path.starts_with(&m.guest_path))
-        {
-            let sub = guest_path.strip_prefix(&m.guest_path).unwrap();
-            m.host_path.join(sub)
+        // 1. Find the upper layer path (deepest matching RW mount)
+        let mut best_match: Option<(&MountEntry, PathBuf)> = None;
+
+        for m in &self.mounts {
+            if m.mode == MountMode::ReadWrite {
+                if let Ok(sub) = guest_path.strip_prefix(&m.guest_path) {
+                    let candidate = m.host_path.join(sub);
+                    match &best_match {
+                        None => best_match = Some((m, candidate)),
+                        Some((best_m, _)) => {
+                            // Select deepest match
+                            if m.guest_path.components().count()
+                                > best_m.guest_path.components().count()
+                            {
+                                best_match = Some((m, candidate));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let upper_path = if let Some((_, path)) = best_match {
+            path
         } else {
             return Err(io::Error::from_raw_os_error(libc::EACCES));
         };
@@ -1176,35 +1193,33 @@ impl VFS {
         // We use an atomic plant-then-reveal strategy with a unique staging name
         // to prevent race conditions during concurrent rmdir/mkdir operations.
         if let Some(parent_guest) = guest_path.parent() {
+            // Resolve parent with Write intent to trigger copy-up if needed
+            let parent_res =
+                self.resolve(parent_guest, FsOp::Write, Symlinks::Follow, Some(pid))?;
+
             if let Some(dirname) = guest_path.file_name() {
                 let wh_name = format!(".wh.{}", dirname.to_string_lossy());
-                if let Some(m) = self.mounts.iter().find(|m| {
-                    m.mode == MountMode::ReadWrite && parent_guest.starts_with(&m.guest_path)
-                }) {
-                    let sub = parent_guest.strip_prefix(&m.guest_path).unwrap();
-                    let parent_host = m.host_path.join(sub);
-                    let final_wh_path = parent_host.join(wh_name);
+                let final_wh_path = parent_res.host_path.join(wh_name);
 
-                    // Use a unique staging name (same pattern as other VFS ops)
-                    let mut staging_name = std::ffi::OsString::from(".mirage_tmp_rmdir_wh.");
-                    staging_name.push(dirname);
-                    staging_name.push(".");
-                    staging_name.push(pid.as_raw().to_string());
-                    let staging_path = parent_host.join(staging_name);
+                // Use a unique staging name (same pattern as other VFS ops)
+                let mut staging_name = std::ffi::OsString::from(".mirage_tmp_rmdir_wh.");
+                staging_name.push(dirname);
+                staging_name.push(".");
+                staging_name.push(pid.as_raw().to_string());
+                let staging_path = parent_res.host_path.join(staging_name);
 
-                    fs::File::create(&staging_path)?;
-                    if let Err(e) = fs::rename(&staging_path, &final_wh_path) {
-                        if e.raw_os_error() == Some(18) {
-                            let _ = fs::copy(&staging_path, &final_wh_path);
-                            let _ = fs::remove_file(&staging_path);
-                        } else if e.kind() == io::ErrorKind::AlreadyExists {
-                            let _ = fs::remove_file(&staging_path);
-                        } else {
-                            if !final_wh_path.exists() {
-                                return Err(e);
-                            }
-                            let _ = fs::remove_file(&staging_path);
+                fs::File::create(&staging_path)?;
+                if let Err(e) = fs::rename(&staging_path, &final_wh_path) {
+                    if e.raw_os_error() == Some(18) {
+                        let _ = fs::copy(&staging_path, &final_wh_path);
+                        let _ = fs::remove_file(&staging_path);
+                    } else if e.kind() == io::ErrorKind::AlreadyExists {
+                        let _ = fs::remove_file(&staging_path);
+                    } else {
+                        if !final_wh_path.exists() {
+                            return Err(e);
                         }
+                        let _ = fs::remove_file(&staging_path);
                     }
                 }
             }

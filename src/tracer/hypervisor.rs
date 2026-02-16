@@ -16,7 +16,6 @@ use syscalls::Sysno;
 use syscalls::Sysno::*;
 use tracing::{debug, debug_span, error, info, trace, warn};
 
-use crate::tracer::elf::read_elf_interp;
 use crate::{
     Data, Service,
     tracee::{
@@ -27,6 +26,7 @@ use crate::{
     },
     tracer::{
         bootstrap::BootstrapHandover,
+        elf::read_elf_interp,
         memory::{access::ProcessInitPacker, track::TracerScratchArea},
         syscalls::{AutoResolveConfig, AutoResolveRule},
         vfs::{FsOp, Symlinks, VFS},
@@ -754,12 +754,53 @@ impl Hypervisor {
             self.handle_rename(ctx, sysno)?;
         }
 
-        // --- 7. FD TRACKING (Cleanup) ---
-        if sysno == close {
-            let fd = ctx.tracee.registers.entry.load()?.syscall.args[0];
-            ctx.env.fd_dirty.insert(fd);
-            if ctx.env.fd_paths.remove(&fd).is_some() {
-                self.vfs.close_readdir_session(ctx.pid, fd);
+        // --- 7. RMDIR VIRTUALIZATION ---
+        #[cfg(target_arch = "x86_64")]
+        let is_rmdir = sysno == rmdir;
+        #[cfg(target_arch = "aarch64")]
+        let is_rmdir = false;
+
+        let is_unlinkat_dir = if sysno == unlinkat {
+            let registers = ctx.tracee.registers.entry.load()?;
+            let flags = registers.syscall.args[2];
+            (flags & libc::AT_REMOVEDIR as u64) != 0
+        } else {
+            false
+        };
+
+        if (is_rmdir || is_unlinkat_dir)
+            && let Some(rewrite) = &ctx.env.pending_path_rewrite
+            && rewrite.is_virtualized
+        {
+            // Verify logical emptiness
+            match self.vfs.readdir(&rewrite.resolved_guest_path) {
+                Ok(entries) if entries.len() > 2 => {
+                    debug!(
+                        path = ?rewrite.resolved_guest_path,
+                        "Blocking rmdir: directory not logically empty"
+                    );
+                    ctx.suppress_syscall(sysno, Err(libc::ENOTEMPTY as u64))?;
+                }
+                Ok(_) => match self
+                    .vfs
+                    .rmdir_virtual(ctx.pid, &rewrite.resolved_guest_path)
+                {
+                    Ok(()) => {
+                        info!(
+                            path = ?rewrite.resolved_guest_path,
+                            "Virtual rmdir success"
+                        );
+                        ctx.suppress_syscall(sysno, Ok(0))?;
+                    }
+                    Err(e) => {
+                        let errno = Self::map_vfs_error(&e);
+                        ctx.suppress_syscall(sysno, Err(errno as u64))?;
+                    }
+                },
+                Err(e) => {
+                    let errno = Self::map_vfs_error(&e);
+                    ctx.suppress_syscall(sysno, Err(errno as u64))?;
+                }
             }
         }
 
@@ -983,10 +1024,18 @@ impl Hypervisor {
                     ctx.env.cwd = new_cwd;
                     ctx.env.cwd_dirty = true;
                 } else {
-                    warn!(fd, "FCHDIR: Unknown FD path, defaulting to /");
-                    ctx.env.cwd = PathBuf::from("/");
-                    // Defaulting to root is a "change", so mark dirty
-                    ctx.env.cwd_dirty = true;
+                    warn!(fd, "FCHDIR: Unknown FD path, ignoring CWD update");
+                }
+            }
+        }
+
+        // FD TRACKING (Cleanup)
+        if sysno == close {
+            if let Ok(0) = info_result {
+                let fd = entry_args[0];
+                ctx.env.fd_dirty.insert(fd);
+                if ctx.env.fd_paths.remove(&fd).is_some() {
+                    self.vfs.close_readdir_session(ctx.pid, fd);
                 }
             }
         }
@@ -1040,95 +1089,6 @@ impl Hypervisor {
                         ctx.env.fd_paths.insert(new_fd as u64, path);
                     }
                 }
-            }
-        }
-
-        #[cfg(target_arch = "x86_64")]
-        let is_rmdir_op = sysno == unlinkat || sysno == rmdir;
-        #[cfg(target_arch = "aarch64")]
-        let is_rmdir_op = sysno == unlinkat;
-
-        if is_rmdir_op {
-            // Check if this is a rmdir or unlinkat with AT_REMOVEDIR flag
-            #[cfg(target_arch = "x86_64")]
-            let is_rmdir = sysno == rmdir;
-            #[cfg(target_arch = "aarch64")]
-            let is_rmdir = false;
-
-            let is_unlinkat_dir = if sysno == unlinkat {
-                let flags = entry_args[2];
-                (flags & libc::AT_REMOVEDIR as u64) != 0
-            } else {
-                false
-            };
-
-            if is_rmdir || is_unlinkat_dir {
-                // For rmdir/unlinkat, we should ALWAYS have rewrite state since they're
-                // always handled by auto_resolve_path_args and weren't suppressed.
-                let rewrite = match ctx.env.pending_path_rewrite.as_ref() {
-                    Some(r) => r,
-                    None => {
-                        // No rewrite - this is not a virtualized path, let host handle it
-                        return Ok(());
-                    }
-                };
-
-                // Use the explicitly recorded virtualization state from entry
-                if !rewrite.is_virtualized {
-                    // Transparent fallback - path is outside our virtualization.
-                    // Let the host handle it (success or any error).
-                    trace!(
-                        host_path = ?rewrite.host_path,
-                        "Path not virtualized, letting host handle rmdir"
-                    );
-                    return Ok(());
-                }
-
-                // Path is in a mount - we need to intercept to:
-                // 1. Block mount point deletions (EBUSY)
-                // 2. Handle ENOTEMPTY with virtual rmdir
-                debug!(path = ?rewrite.resolved_guest_path, "Intercepting virtualized rmdir");
-
-                // Check if this is a mount point - cannot delete mount points while mounted
-                // We check the resolved_guest_path against all mount points
-                let is_mount_point = self.vfs.is_path_mount_point(&rewrite.resolved_guest_path);
-                let is_ancestor_of_mount =
-                    self.vfs.is_ancestor_of_mount(&rewrite.resolved_guest_path);
-
-                if is_mount_point || is_ancestor_of_mount {
-                    debug!(path = ?rewrite.resolved_guest_path, is_mount_point, is_ancestor_of_mount, "Blocking rmdir: mount point or ancestor");
-                    ctx.tracee
-                        .registers
-                        .exit
-                        .with(|r| r.result = Err(libc::EBUSY as u64))?;
-                    return Ok(());
-                }
-
-                // Not a mount point - check if we got ENOTEMPTY and should try virtual rmdir
-                let Err(err_code) = info_result else {
-                    // rmdir succeeded on host - that's fine, let it through
-                    return Ok(());
-                };
-
-                if err_code == nix::errno::Errno::ENOTEMPTY as i32 as u64 {
-                    debug!(?sysno, "Intercepting failed unlinkat/rmdir (ENOTEMPTY)");
-                    // Try virtual rmdir to clean whiteouts
-                    match self
-                        .vfs
-                        .rmdir_virtual(ctx.pid, &rewrite.resolved_guest_path)
-                    {
-                        Ok(()) => {
-                            info!(path = %rewrite.resolved_guest_path.display(), "Virtual rmdir success (cleaned whiteouts)");
-                            ctx.tracee.registers.exit.with(|r| r.result = Ok(0))?;
-                        }
-                        Err(e) => {
-                            // Virtual rmdir failed - propagate the actual error
-                            let errno = Self::map_vfs_error(&e) as u64;
-                            ctx.tracee.registers.exit.with(|r| r.result = Err(errno))?;
-                        }
-                    }
-                }
-                // For other errors, let them propagate
             }
         }
 
