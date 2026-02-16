@@ -503,7 +503,17 @@ impl Hypervisor {
                                         // Normal case: child hasn't been seen yet.
                                         let mut child_ctx =
                                             ProcessContext::new(TraceeProcess::new(child_pid));
-                                        child_ctx.scratch_area = ctx.scratch_area;
+
+                                        // Re-initialize scratch area for the child using the child's process handle
+                                        // but preserving the parent's address/size (since fork duplicates address space)
+                                        if let Some(parent_scratch) = &ctx.scratch_area {
+                                            child_ctx.scratch_area = Some(TracerScratchArea::new(
+                                                child_ctx.tracee.clone(),
+                                                parent_scratch.address,
+                                                parent_scratch.size,
+                                            ));
+                                        }
+
                                         child_ctx.env = VirtualEnvironment::inherit_from(&ctx.env);
 
                                         info!(
@@ -625,11 +635,12 @@ impl Hypervisor {
         ctx.env.pending_path_rewrite = None;
 
         // --- 0. SCRATCH AREA AUTO-ALLOCATION ---
-        // Every process must always have a scratch area. If one doesn't exist
-        // (e.g. forked child after exec), allocate unconditionally by hijacking
-        // this syscall entry for an mmap injection.
-        if ctx.scratch_area.is_none() && ctx.env.pending_mmap_injection.is_none() {
-            info!(%sysno, "No scratch area. Injecting mmap.");
+        // Greedily allocate a scratch area as soon as possible, to prevent us ending up in
+        // a situation where we must have one but our current state is too delicate to allocate one.
+        // This happens, for example, when handling an execve syscall after a fork.
+        let needs_scratch = true; //Sorry but this does not work: AutoResolveConfig::get(sysno).is_some() || sysno == execve;
+        if needs_scratch && ctx.scratch_area.is_none() && ctx.env.pending_mmap_injection.is_none() {
+            info!(%sysno, "No scratch area allocated yet, greedily injecting mmap.");
             ctx.inject_mmap(TracerScratchArea::DEFAULT_SIZE, SyscallBoundary::Entry)?;
             return Ok(());
         }
@@ -663,21 +674,39 @@ impl Hypervisor {
         if let Some(mut rule) = AutoResolveConfig::get(sysno) {
             // Detect write-intent opens: if the open flags indicate writing,
             // upgrade the resolution from Read to Write to trigger CoW copy-up.
-            #[cfg(target_arch = "aarch64")]
-            let (is_open, flags_idx) = (sysno == openat || sysno == openat2, 2);
-            #[cfg(target_arch = "x86_64")]
-            let (is_open, flags_idx) = if sysno == open {
-                (true, 1)
-            } else {
-                (sysno == openat || sysno == openat2, 2)
-            };
 
-            if is_open && rule.access == FsOp::Read {
-                let flags = ctx.tracee.registers.entry.load()?.syscall.args[flags_idx] as i32;
-                let write_intent =
-                    flags & (libc::O_WRONLY | libc::O_RDWR | libc::O_CREAT | libc::O_TRUNC);
-                if write_intent != 0 {
-                    rule.access = FsOp::Write;
+            if sysno == openat2 {
+                if rule.access == FsOp::Read {
+                    // openat2(dirfd, path, *how, size)
+                    // The flags are inside the open_how struct pointed to by args[2]
+                    let how_ptr = ctx.tracee.registers.entry.load()?.syscall.args[2];
+                    // struct open_how starts with u64 flags
+                    if let Ok(flags) = ctx.tracee.memory.peek_word(how_ptr) {
+                        let write_intent = flags
+                            & (libc::O_WRONLY | libc::O_RDWR | libc::O_CREAT | libc::O_TRUNC)
+                                as u64;
+                        if write_intent != 0 {
+                            rule.access = FsOp::Write;
+                        }
+                    }
+                }
+            } else {
+                #[cfg(target_arch = "aarch64")]
+                let (is_open, flags_idx) = (sysno == openat, 2);
+                #[cfg(target_arch = "x86_64")]
+                let (is_open, flags_idx) = if sysno == open {
+                    (true, 1)
+                } else {
+                    (sysno == openat, 2)
+                };
+
+                if is_open && rule.access == FsOp::Read {
+                    let flags = ctx.tracee.registers.entry.load()?.syscall.args[flags_idx];
+                    let write_intent = flags
+                        & (libc::O_WRONLY | libc::O_RDWR | libc::O_CREAT | libc::O_TRUNC) as u64;
+                    if write_intent != 0 {
+                        rule.access = FsOp::Write;
+                    }
                 }
             }
 
@@ -689,8 +718,8 @@ impl Hypervisor {
             let is_fstatat = sysno == newfstatat;
 
             if is_fstatat {
-                let flags = ctx.tracee.registers.entry.load()?.syscall.args[3] as i32;
-                if (flags & libc::AT_SYMLINK_NOFOLLOW) == 0 {
+                let flags = ctx.tracee.registers.entry.load()?.syscall.args[3];
+                if (flags & libc::AT_SYMLINK_NOFOLLOW as u64) == 0 {
                     rule.symlinks = Symlinks::Follow;
                 }
             }
@@ -1027,8 +1056,8 @@ impl Hypervisor {
             let is_rmdir = false;
 
             let is_unlinkat_dir = if sysno == unlinkat {
-                let flags = entry_args[2] as i32;
-                (flags & libc::AT_REMOVEDIR) != 0
+                let flags = entry_args[2];
+                (flags & libc::AT_REMOVEDIR as u64) != 0
             } else {
                 false
             };
@@ -1197,8 +1226,8 @@ impl Hypervisor {
 
         if is_faccessat {
             // Mode is arg[2]
-            let mode = regs.syscall.args[2] as i32;
-            if (mode & libc::W_OK) != 0 {
+            let mode = regs.syscall.args[2];
+            if (mode & libc::W_OK as u64) != 0 {
                 debug!("Upgrading faccessat to Write op for W_OK check");
                 rule.access = crate::tracer::vfs::FsOp::Write;
             }
