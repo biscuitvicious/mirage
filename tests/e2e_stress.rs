@@ -2,7 +2,6 @@ mod common;
 
 use anyhow::Result;
 use common::*;
-use serial_test::serial;
 use std::fs;
 
 /// Number of concurrent workers for stress testing.
@@ -20,7 +19,6 @@ const STRESS_WORKERS: usize = 20;
 ///   CoW copy-up, whiteout creation, symlink chain resolution, deep nesting,
 ///   concurrent same-directory contention, layer merging, path normalization
 #[test]
-#[serial]
 fn test_gauntlet_stress_heavy_filesystem() -> Result<()> {
     // init_test_logging();
     let gauntlet = Gauntlet::with_alpine();

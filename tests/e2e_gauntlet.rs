@@ -2,11 +2,9 @@ mod common;
 
 use anyhow::Result;
 use common::*;
-use serial_test::serial;
 use std::fs;
 
 #[test]
-#[serial]
 fn test_gauntlet_cow_workflow() {
     let gauntlet = Gauntlet::new();
 
@@ -36,7 +34,6 @@ fn test_gauntlet_cow_workflow() {
 }
 
 #[test]
-#[serial]
 fn test_gauntlet_whiteout_semantics() {
     let gauntlet = Gauntlet::new();
 
@@ -59,7 +56,6 @@ fn test_gauntlet_whiteout_semantics() {
 }
 
 #[test]
-#[serial]
 fn test_gauntlet_directory_ops() {
     let gauntlet = Gauntlet::new();
 
@@ -79,7 +75,6 @@ fn test_gauntlet_directory_ops() {
 }
 
 #[test]
-#[serial]
 fn test_gauntlet_complex_shell_piping() {
     let gauntlet = Gauntlet::new();
 
@@ -92,7 +87,6 @@ fn test_gauntlet_complex_shell_piping() {
 }
 
 #[test]
-#[serial]
 fn test_gauntlet_symlink_traversal() {
     let gauntlet = Gauntlet::new();
 
@@ -109,7 +103,6 @@ fn test_gauntlet_symlink_traversal() {
 }
 
 #[test]
-#[serial]
 fn test_gauntlet_alpine_readonly_integrity() {
     let gauntlet = Gauntlet::with_alpine();
 
@@ -121,16 +114,17 @@ fn test_gauntlet_alpine_readonly_integrity() {
     let output = gauntlet.run_command("rm /work/etc/alpine-release");
     assert_eq!(output.exit_code, 0);
     assert!(gauntlet.upper.join("etc/.wh.alpine-release").exists());
-    assert!(gauntlet
-        .base_layer
-        .as_ref()
-        .unwrap()
-        .join("etc/alpine-release")
-        .exists());
+    assert!(
+        gauntlet
+            .base_layer
+            .as_ref()
+            .unwrap()
+            .join("etc/alpine-release")
+            .exists()
+    );
 }
 
 #[test]
-#[serial]
 fn test_gauntlet_alpine_overlay_nesting() {
     let gauntlet = Gauntlet::with_alpine();
 
@@ -146,7 +140,6 @@ fn test_gauntlet_alpine_overlay_nesting() {
 }
 
 #[test]
-#[serial]
 fn test_gauntlet_alpine_complex_symlink_chain() {
     let gauntlet = Gauntlet::with_alpine();
 
@@ -163,7 +156,6 @@ fn test_gauntlet_alpine_complex_symlink_chain() {
 }
 
 #[test]
-#[serial]
 fn test_gauntlet_alpine_native_execution() -> Result<()> {
     let gauntlet = Gauntlet::with_alpine();
 
@@ -220,7 +212,6 @@ fn test_gauntlet_alpine_native_execution() -> Result<()> {
 /// Verifies transparent fallback: rmdir on a path NOT in any mount should let the host handle it.
 /// This tests that the is_virtualized flag is correctly set to false for non-virtualized paths.
 #[test]
-#[serial]
 fn test_gauntlet_rmdir_transparent_fallback() -> Result<()> {
     let gauntlet = Gauntlet::new();
 
@@ -255,7 +246,6 @@ fn test_gauntlet_rmdir_transparent_fallback() -> Result<()> {
 /// The path /work/outer contains a nested mount /work/outer/inner.
 /// rmdir on /work/outer/inner/subdir should be handled by the inner mount.
 #[test]
-#[serial]
 fn test_gauntlet_rmdir_partial_virtualization() -> Result<()> {
     // Create a Gauntlet with a nested mount
     let gauntlet = Gauntlet::new().add_mount("/work/outer/inner");
@@ -285,7 +275,6 @@ fn test_gauntlet_rmdir_partial_virtualization() -> Result<()> {
 /// Verifies that rmdir on a path that IS in a mount uses virtual rmdir (success case).
 /// This is the fully virtualized case - tests is_virtualized = true.
 #[test]
-#[serial]
 fn test_gauntlet_rmdir_fully_virtualized() -> Result<()> {
     let gauntlet = Gauntlet::new();
 
@@ -313,7 +302,6 @@ fn test_gauntlet_rmdir_fully_virtualized() -> Result<()> {
 }
 
 #[test]
-#[serial]
 fn test_gauntlet_rmdir_mount_point_forbidden() -> Result<()> {
     // Create a Gauntlet with an extra mount
     let gauntlet = Gauntlet::new().add_mount("/work/mymount");
@@ -333,7 +321,6 @@ fn test_gauntlet_rmdir_mount_point_forbidden() -> Result<()> {
 /// Test rmdir on ancestor of mount point should also fail (EBUSY).
 /// In Linux, you cannot rename/move a directory that is an ancestor of a mount point.
 #[test]
-#[serial]
 fn test_gauntlet_rmdir_ancestor_of_mount_forbidden() -> Result<()> {
     // Create a Gauntlet with a nested mount
     let gauntlet = Gauntlet::new().add_mount("/work/parent/child");
@@ -357,7 +344,6 @@ fn test_gauntlet_rmdir_ancestor_of_mount_forbidden() -> Result<()> {
 
 /// Test rename FROM a mount point should fail (EBUSY).
 #[test]
-#[serial]
 fn test_gauntlet_rename_from_mount_point_forbidden() -> Result<()> {
     let gauntlet = Gauntlet::new().add_mount("/work/mymount");
 
@@ -380,7 +366,6 @@ fn test_gauntlet_rename_from_mount_point_forbidden() -> Result<()> {
 /// Test rename TO a mount point - in Linux this is ALLOWED (you can move files into a mounted directory).
 /// The EBUSY is only for renaming the mount point itself.
 #[test]
-#[serial]
 fn test_gauntlet_rename_to_mount_point_allowed() -> Result<()> {
     let gauntlet = Gauntlet::new().add_mount("/work/mymount");
 
@@ -404,7 +389,6 @@ fn test_gauntlet_rename_to_mount_point_allowed() -> Result<()> {
 
 /// Test rename involving ancestor of mount point should fail (EBUSY).
 #[test]
-#[serial]
 fn test_gauntlet_rename_ancestor_of_mount_forbidden() -> Result<()> {
     let gauntlet = Gauntlet::new().add_mount("/work/parent/child");
 
@@ -429,7 +413,6 @@ fn test_gauntlet_rename_ancestor_of_mount_forbidden() -> Result<()> {
 /// regardless of whether it exists on the host.
 /// Note: We use Python to bypass the shell's stat check that mv performs before rename.
 #[test]
-#[serial]
 fn test_gauntlet_rename_nonexistent_ancestor_of_mount_forbidden() -> Result<()> {
     let gauntlet = Gauntlet::new().add_mount("/work/parent/child");
 
@@ -456,7 +439,6 @@ fn test_gauntlet_rename_nonexistent_ancestor_of_mount_forbidden() -> Result<()> 
 
 /// Test unlink on transparent fallback (path outside mounts)
 #[test]
-#[serial]
 fn test_gauntlet_unlink_transparent_fallback() -> Result<()> {
     let gauntlet = Gauntlet::new();
 
@@ -487,7 +469,6 @@ fn test_gauntlet_unlink_transparent_fallback() -> Result<()> {
 
 /// Test unlink on fully virtualized path (creates whiteout when file exists in lower)
 #[test]
-#[serial]
 fn test_gauntlet_unlink_fully_virtualized() -> Result<()> {
     let gauntlet = Gauntlet::new();
 
@@ -526,7 +507,6 @@ fn test_gauntlet_unlink_fully_virtualized() -> Result<()> {
 
 /// Test unlink on partially virtualized path (nested mount)
 #[test]
-#[serial]
 fn test_gauntlet_unlink_partial_virtualization() -> Result<()> {
     let gauntlet = Gauntlet::new().add_mount("/work/outer/inner");
 
@@ -558,7 +538,6 @@ fn test_gauntlet_unlink_partial_virtualization() -> Result<()> {
 
 /// Test mkdir on transparent fallback (creates on host)
 #[test]
-#[serial]
 fn test_gauntlet_mkdir_transparent_fallback() -> Result<()> {
     let gauntlet = Gauntlet::new();
 
@@ -582,7 +561,6 @@ fn test_gauntlet_mkdir_transparent_fallback() -> Result<()> {
 
 /// Test mkdir on fully virtualized path (creates in upper)
 #[test]
-#[serial]
 fn test_gauntlet_mkdir_fully_virtualized() -> Result<()> {
     let gauntlet = Gauntlet::new();
 
@@ -605,7 +583,6 @@ fn test_gauntlet_mkdir_fully_virtualized() -> Result<()> {
 
 /// Test mkdir on partially virtualized path (nested mount)
 #[test]
-#[serial]
 fn test_gauntlet_mkdir_partial_virtualization() -> Result<()> {
     let gauntlet = Gauntlet::new().add_mount("/work/outer/inner");
 
@@ -621,7 +598,6 @@ fn test_gauntlet_mkdir_partial_virtualization() -> Result<()> {
 }
 
 #[test]
-#[serial]
 fn test_gauntlet_nested_fork_chain() {
     let gauntlet = Gauntlet::new();
 
@@ -632,7 +608,6 @@ fn test_gauntlet_nested_fork_chain() {
 
 /// Test rename across mount boundaries - this is tricky!
 #[test]
-#[serial]
 fn test_gauntlet_rename_cross_mount() -> Result<()> {
     let gauntlet = Gauntlet::new().add_mount("/work/extra");
 
@@ -657,7 +632,6 @@ fn test_gauntlet_rename_cross_mount() -> Result<()> {
 
 /// Test rename from transparent to virtualized
 #[test]
-#[serial]
 fn test_gauntlet_rename_transparent_to_virtual() -> Result<()> {
     let gauntlet = Gauntlet::new();
 
@@ -692,7 +666,6 @@ fn test_gauntlet_rename_transparent_to_virtual() -> Result<()> {
 
 /// Test stat on transparent path
 #[test]
-#[serial]
 fn test_gauntlet_stat_transparent_fallback() -> Result<()> {
     let gauntlet = Gauntlet::new();
 
@@ -716,7 +689,6 @@ fn test_gauntlet_stat_transparent_fallback() -> Result<()> {
 
 /// Test stat on fully virtualized path
 #[test]
-#[serial]
 fn test_gauntlet_stat_fully_virtualized() -> Result<()> {
     let gauntlet = Gauntlet::new();
 
@@ -737,7 +709,6 @@ fn test_gauntlet_stat_fully_virtualized() -> Result<()> {
 
 /// Test stat on partially virtualized path
 #[test]
-#[serial]
 fn test_gauntlet_stat_partial_virtualization() -> Result<()> {
     let gauntlet = Gauntlet::new().add_mount("/work/outer/inner");
 
@@ -757,7 +728,6 @@ fn test_gauntlet_stat_partial_virtualization() -> Result<()> {
 
 /// Test readdir with partial virtualization (layer merging)
 #[test]
-#[serial]
 fn test_gauntlet_readdir_partial_virtualization() -> Result<()> {
     let gauntlet = Gauntlet::new().add_mount("/work/mount1");
 
@@ -788,7 +758,6 @@ fn test_gauntlet_readdir_partial_virtualization() -> Result<()> {
 
 /// Test readdir with transparent fallback - should show host contents
 #[test]
-#[serial]
 fn test_gauntlet_readdir_transparent_fallback() -> Result<()> {
     let gauntlet = Gauntlet::new();
 
@@ -812,7 +781,6 @@ fn test_gauntlet_readdir_transparent_fallback() -> Result<()> {
 }
 
 #[test]
-#[serial]
 fn test_gauntlet_chmod_on_lower_file() {
     let gauntlet = Gauntlet::new();
 
@@ -823,7 +791,6 @@ fn test_gauntlet_chmod_on_lower_file() {
 }
 
 #[test]
-#[serial]
 fn test_gauntlet_recursive_rm() {
     let gauntlet = Gauntlet::new();
 
@@ -844,7 +811,6 @@ fn test_gauntlet_recursive_rm() {
 }
 
 #[test]
-#[serial]
 fn test_gauntlet_append_mode() {
     let gauntlet = Gauntlet::new();
 
@@ -857,7 +823,6 @@ fn test_gauntlet_append_mode() {
 }
 
 #[test]
-#[serial]
 fn test_gauntlet_whiteout_resurrection() {
     let gauntlet = Gauntlet::new();
 
@@ -872,7 +837,6 @@ fn test_gauntlet_whiteout_resurrection() {
 }
 
 #[test]
-#[serial]
 fn test_gauntlet_stat_consistency() {
     let gauntlet = Gauntlet::new();
 
@@ -888,7 +852,6 @@ fn test_gauntlet_stat_consistency() {
 }
 
 #[test]
-#[serial]
 fn test_gauntlet_deep_nesting() {
     let gauntlet = Gauntlet::new();
 
@@ -903,7 +866,6 @@ fn test_gauntlet_deep_nesting() {
 }
 
 #[test]
-#[serial]
 fn test_gauntlet_batch_operations() {
     let gauntlet = Gauntlet::new();
 
@@ -926,7 +888,6 @@ fn test_gauntlet_batch_operations() {
 }
 
 #[test]
-#[serial]
 fn test_gauntlet_command_substitution() {
     let gauntlet = Gauntlet::new();
 
@@ -938,7 +899,6 @@ fn test_gauntlet_command_substitution() {
 }
 
 #[test]
-#[serial]
 fn test_gauntlet_cross_layer_symlink() {
     let gauntlet = Gauntlet::new();
 
@@ -952,7 +912,6 @@ fn test_gauntlet_cross_layer_symlink() {
 }
 
 #[test]
-#[serial]
 fn test_gauntlet_rename_between_upper_dirs() {
     let gauntlet = Gauntlet::new();
 
@@ -968,7 +927,6 @@ fn test_gauntlet_rename_between_upper_dirs() {
 }
 
 #[test]
-#[serial]
 fn test_gauntlet_env_propagation() {
     let gauntlet = Gauntlet::new();
 
@@ -980,7 +938,6 @@ fn test_gauntlet_env_propagation() {
 }
 
 #[test]
-#[serial]
 fn test_gauntlet_conditional_execution() {
     let gauntlet = Gauntlet::new();
 
@@ -992,7 +949,6 @@ fn test_gauntlet_conditional_execution() {
 }
 
 #[test]
-#[serial]
 fn test_gauntlet_cwd_priority() -> Result<()> {
     let g = Gauntlet::new();
 
@@ -1006,7 +962,6 @@ fn test_gauntlet_cwd_priority() -> Result<()> {
 }
 
 #[test]
-#[serial]
 fn test_gauntlet_read_only_enforcement() -> Result<()> {
     let g = Gauntlet::new();
 
@@ -1031,7 +986,6 @@ fn test_gauntlet_read_only_enforcement() -> Result<()> {
 }
 
 #[test]
-#[serial]
 fn test_gauntlet_rmdir_logical_empty() -> Result<()> {
     let gauntlet = Gauntlet::new();
 
@@ -1062,7 +1016,6 @@ fn test_gauntlet_rmdir_logical_empty() -> Result<()> {
 /// Covers the error propagation path: when rmdir_virtual can't clean the directory,
 /// the original ENOTEMPTY should propagate to the caller.
 #[test]
-#[serial]
 fn test_gauntlet_rmdir_fails_on_truly_nonempty() -> Result<()> {
     let gauntlet = Gauntlet::new();
 
@@ -1090,7 +1043,6 @@ fn test_gauntlet_rmdir_fails_on_truly_nonempty() -> Result<()> {
 /// whiteouts (deleted files from lower layer), rmdir should succeed by cleaning
 /// them up. Tests that pending_path_rewrite state is correctly used at exit.
 #[test]
-#[serial]
 fn test_gauntlet_virtual_rmdir_success_path() -> Result<()> {
     let gauntlet = Gauntlet::new();
 
