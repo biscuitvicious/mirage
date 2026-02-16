@@ -401,10 +401,10 @@ impl VFS {
         } else if self.is_virtual_ancestor(guest_path) {
             Ok(ResolutionResult {
                 guest_path: guest_path.to_path_buf(),
-                host_path: PathBuf::new(),
+                host_path: guest_path.to_path_buf(), // Best effort host path
                 suppress_syscall: true,
                 is_virtual: true,
-                is_mount_transformed: false, // Virtual ancestor - not a mount transformation
+                is_mount_transformed: true, // Side-effect of mount configuration
             })
         } else {
             // Transparent fallback - in a strict jail, this should probably fail
@@ -598,6 +598,19 @@ impl VFS {
                             ));
                         }
                     }
+                    if op == FsOp::Read
+                        && !current_top.exists()
+                        && self.is_ancestor_of_mount(original_path)
+                    {
+                        return Ok(ResolutionResult {
+                            guest_path: original_path.to_path_buf(),
+                            host_path: PathBuf::new(),
+                            suppress_syscall: true,
+                            is_virtual: true,
+                            is_mount_transformed: true,
+                        });
+                    }
+
                     return Ok(ResolutionResult {
                         guest_path: original_path.to_path_buf(),
                         host_path: current_top,
@@ -737,6 +750,17 @@ impl VFS {
             }
         } else {
             // Path is fully in upper (or doesn't exist in lower).
+            if op == FsOp::Read && !current_top.exists() && self.is_ancestor_of_mount(original_path)
+            {
+                return Ok(ResolutionResult {
+                    guest_path: original_path.to_path_buf(),
+                    host_path: current_top,
+                    suppress_syscall: true,
+                    is_virtual: true,
+                    is_mount_transformed: true,
+                });
+            }
+
             if op == FsOp::Write || op == FsOp::Mkdir || op == FsOp::CopyUp {
                 // Check if the topmost layer is actually writable
                 if upper.is_none() {
@@ -760,6 +784,17 @@ impl VFS {
                         }
                     }
                 }
+            }
+
+            if op == FsOp::Read && !current_top.exists() && self.is_ancestor_of_mount(original_path)
+            {
+                return Ok(ResolutionResult {
+                    guest_path: original_path.to_path_buf(),
+                    host_path: current_top,
+                    suppress_syscall: true,
+                    is_virtual: true,
+                    is_mount_transformed: true,
+                });
             }
 
             Ok(ResolutionResult {

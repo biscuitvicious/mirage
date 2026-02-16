@@ -2,11 +2,11 @@ use nix::{errno::Errno, unistd::Pid};
 use std::{marker::PhantomData, mem};
 
 use crate::{
-    Data, Serde,
     tracee::{
         get_syscall_info::{ProgramState, SyscallDefinition},
         registers::{Registers, SyscallEntry, SyscallExit},
     },
+    Data, Serde,
 };
 
 pub const SYSCALL_INSTRUCTION_WIDTH: usize = 2;
@@ -115,9 +115,10 @@ impl NativeRegisters {
     pub fn sync_exit(&mut self, regs: Registers<SyscallExit>) {
         // At exit, we only care about the return value and potential PC/SP changes
         self.rax = regs.result.map_or_else(|e| -(e as i64) as u64, |v| v);
+        self.orig_rax = regs.syscall.nr;
 
         self.rip = regs.state.pc;
         self.rsp = regs.state.sp;
-        // orig_rax, rdi, etc. should generally remain untouched at exit
+        // rdi, etc. should generally remain untouched at exit
     }
 }

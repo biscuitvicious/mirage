@@ -188,11 +188,11 @@ fn test_gauntlet_alpine_native_execution() -> Result<()> {
 
     let output = cmd.output().expect("Failed to execute mirage");
 
-    if !output.status.success() {
-        println!("Stdout: {}", String::from_utf8_lossy(&output.stdout));
-        println!("Stderr: {}", String::from_utf8_lossy(&output.stderr));
-        panic!("Mirage exited with error code: {:?}", output.status.code());
-    }
+    assert!(
+        output.status.success(),
+        "Mirage execution failed.\nOutput: {:?}",
+        output,
+    );
 
     // Verify that mutations happened in the host_data bind mount
     assert!(host_data.join("pwned.txt").exists());
@@ -238,6 +238,37 @@ fn test_gauntlet_rmdir_transparent_fallback() -> Result<()> {
     // Cleanup
     let _ = std::fs::remove_file(host_tmp_dir.join("file.txt"));
     let _ = std::fs::remove_dir(host_tmp_dir);
+
+    Ok(())
+}
+
+/// POSIX shell exit code for "Command found but not executable" (e.g., EACCES)
+const EXIT_SHELL_NOT_EXECUTABLE: i32 = 126;
+
+/// Test that executing a virtual ancestor (directory) returns EACCES (Permission Denied).
+/// This verifies the fix for execve suppression mocking success.
+#[test]
+fn test_gauntlet_exec_virtual_ancestor_forbidden() -> Result<()> {
+    let gauntlet = Gauntlet::new().add_mount("/work/a/b/c");
+
+    // /work/a is a virtual ancestor. Attempting to execute it should fail with EACCES.
+    // Standard shell behavior for executing a directory is "Permission denied" (EACCES),
+    // which results in exit code 126.
+    let output = gauntlet.run_command("/work/a");
+
+    // Exit code 126 is the standard POSIX shell exit code for "Command found but not executable"
+    // (which includes EACCES errors from execve).
+    assert_eq!(
+        output.exit_code, EXIT_SHELL_NOT_EXECUTABLE,
+        "Expected shell exit code 126 (EACCES) when executing directory, got {:?}\nOutput: {:?}",
+        output.exit_code, output
+    );
+
+    assert!(
+        output.contains("Permission denied"),
+        "Output did not contain \"Permission denied\"\nOutput: {:?}",
+        output
+    );
 
     Ok(())
 }
@@ -801,10 +832,7 @@ fn test_gauntlet_recursive_rm() {
     // Test rmdir on directory containing only a whiteout
     // Use rm -r which uses unlinkat with AT_REMOVEDIR
     let output = gauntlet.run_command("rm -r /work/existing_dir");
-    println!("rm -r stdout: {}", output.stdout);
-    println!("rm -r stderr: {}", output.stderr);
-    println!("rm -r exit_code: {}", output.exit_code);
-    assert_eq!(output.exit_code, 0);
+    assert_eq!(output.exit_code, 0, "rm -r failed.\nOutput: {:?}", output);
 
     assert!(gauntlet.upper.join("existing_dir/file.txt").is_file() == false);
     assert!(gauntlet.upper.join(".wh.existing_dir").exists());

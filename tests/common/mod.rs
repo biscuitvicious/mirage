@@ -1,4 +1,5 @@
 #![allow(dead_code)]
+use std::fmt::Debug;
 use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
@@ -7,10 +8,17 @@ use tempfile::TempDir;
 
 pub use mirage::init_test_logging;
 
+#[derive(Clone, Eq, PartialEq, Hash, Debug)]
 pub struct CommandLineOutput {
     pub stdout: String,
     pub stderr: String,
     pub exit_code: i32,
+}
+
+impl CommandLineOutput {
+    pub fn contains(&self, pattern: &str) -> bool {
+        self.stdout.contains(pattern) || self.stderr.contains(pattern)
+    }
 }
 
 /// Shared Alpine rootfs to avoid redundant extraction across tests.

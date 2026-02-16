@@ -1,9 +1,9 @@
-use anyhow::{bail, format_err, Context, Result};
+use anyhow::{Context, Result, bail, format_err};
 
 use nix::errno::Errno;
 use nix::sys::ptrace;
-use nix::sys::signal::{kill, Signal};
-use nix::sys::wait::{waitpid, WaitStatus};
+use nix::sys::signal::{Signal, kill};
+use nix::sys::wait::{WaitStatus, waitpid};
 use nix::unistd::Pid;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::error::Error;
@@ -16,7 +16,9 @@ use syscalls::Sysno;
 use syscalls::Sysno::*;
 use tracing::{debug, debug_span, error, info, trace, warn};
 
+use crate::tracer::elf::read_elf_interp;
 use crate::{
+    Data, Service,
     tracee::{
         arch::native::{InstructionPointer, NativeRegistersBackup},
         get_syscall_info::{SyscallDefinition, SyscallInfo},
@@ -29,7 +31,6 @@ use crate::{
         syscalls::{AutoResolveConfig, AutoResolveRule},
         vfs::{FsOp, Symlinks, VFS},
     },
-    Data, Service,
 };
 
 // ==========================================
@@ -94,9 +95,8 @@ pub struct PathRewrite {
 
 #[derive(Clone, Debug)]
 pub struct VirtualEnvironment {
-    pub pending_mock: bool,
     pub getcwd_state: Option<(u64, u64)>,
-    pub pending_suppression: Option<Result<u64, u64>>,
+    pub pending_suppression: Option<(Sysno, Result<u64, u64>)>,
     pub fd_paths: HashMap<u64, PathBuf>,
     /// Pending open tracking: (guest_path, host_path) - stores both to check if directory at exit
     pub pending_open_path: Option<(PathBuf, PathBuf)>,
@@ -126,7 +126,6 @@ impl Default for VirtualEnvironment {
 impl VirtualEnvironment {
     pub fn new() -> Self {
         VirtualEnvironment {
-            pending_mock: false,
             getcwd_state: None,
             pending_suppression: None,
             fd_paths: HashMap::new(),
@@ -219,6 +218,18 @@ impl ProcessContext {
                 self.pid, signal
             )
         })
+    }
+
+    /// Suppresses the current syscall by replacing it with a harmless mock (getpid)
+    /// and scheduling a forced result injection at syscall exit.
+    pub fn suppress_syscall(&mut self, sysno: Sysno, result: Result<u64, u64>) -> Result<()> {
+        debug!(?sysno, ?result, "Mocking syscall with getpid");
+        self.tracee
+            .registers
+            .entry
+            .with(|r| r.syscall.set_sysno(getpid))?;
+        self.env.pending_suppression = Some((sysno, result));
+        Ok(())
     }
 }
 
@@ -625,16 +636,13 @@ impl Hypervisor {
 
         // --- 1. MOCKING (Security Bypass) ---
         if sysno == setgid || sysno == setuid {
-            ctx.tracee
-                .registers
-                .entry
-                .with(|r| r.syscall.set_sysno(getpid))?;
-            ctx.env.pending_mock = true;
+            ctx.suppress_syscall(sysno, Ok(0))?;
         }
 
         // --- 2. EXECVE HIJACKING ---
         if sysno == execve {
-            self.handle_execve(ctx)?;
+            self.handle_execve(ctx, sysno)?;
+            return Ok(());
         }
 
         // --- 3. CHDIR TRACKING ---
@@ -772,15 +780,14 @@ impl Hypervisor {
             }
         };
 
-        // MOCK Return Success
-        if ctx.env.pending_mock {
-            ctx.env.pending_mock = false;
-            ctx.tracee.registers.exit.with(|r| r.result = Ok(0))?;
-        }
-
         // PENDING SUPPRESSION
-        if let Some(res) = ctx.env.pending_suppression.take() {
-            ctx.tracee.registers.exit.with(|r| r.result = res)?;
+        if let Some((original_sysno, res)) = ctx.env.pending_suppression.take() {
+            ctx.tracee.registers.exit.with(|r| {
+                r.result = res;
+                // Restore the original syscall number to complete the illusion for any
+                // debuggers or tracers watching the guest process.
+                r.syscall.set_sysno(original_sysno);
+            })?;
         }
 
         // PENDING MMAP INJECTION: if we previously scheduled an mmap, handle it now.
@@ -1220,11 +1227,7 @@ impl Hypervisor {
                 ?guest_path,
                 "Blocking delete operation on mount point or ancestor (EBUSY)"
             );
-            ctx.tracee
-                .registers
-                .entry
-                .with(|r| r.syscall.set_sysno(getpid))?;
-            ctx.env.pending_suppression = Some(Err(libc::EBUSY as u64));
+            ctx.suppress_syscall(sysno, Err(libc::EBUSY as u64))?;
             return Ok(());
         }
 
@@ -1240,11 +1243,7 @@ impl Hypervisor {
                 // the guest process via the ptrace error handler.
                 let errno = Self::map_vfs_error(&e);
                 debug!(?guest_path, errno, error = ?e, "VFS resolve error, suppressing with errno");
-                ctx.tracee
-                    .registers
-                    .entry
-                    .with(|r| r.syscall.set_sysno(getpid))?;
-                ctx.env.pending_suppression = Some(Err(errno as u64));
+                ctx.suppress_syscall(sysno, Err(errno as u64))?;
                 return Ok(());
             }
         };
@@ -1253,12 +1252,7 @@ impl Hypervisor {
 
         if resolved_path.suppress_syscall {
             info!(?original_path, "PATH SUPPRESSES SYSCALL");
-
-            ctx.tracee
-                .registers
-                .entry
-                .with(|r| r.syscall.set_sysno(getpid))?;
-            ctx.env.pending_suppression = Some(Ok(0));
+            ctx.suppress_syscall(sysno, Ok(0))?;
         } else {
             let mut bytes = resolved_path
                 .host_path
@@ -1315,7 +1309,7 @@ impl Hypervisor {
         Ok(())
     }
 
-    fn handle_execve(&mut self, ctx: &mut ProcessContext) -> Result<()> {
+    fn handle_execve(&mut self, ctx: &mut ProcessContext, sysno: Sysno) -> Result<()> {
         let span = tracing::info_span!("execve", pid = %ctx.pid);
         let _enter = span.enter();
 
@@ -1326,11 +1320,7 @@ impl Hypervisor {
         let envp_ptr = registers.syscall.args[2];
 
         let command_path = ctx.tracee.memory.peek_string(command_path_ptr)?;
-        info!(
-            %command_path,
-            "Original execve command path: {:?}",
-            command_path
-        );
+        info!(%command_path, "Original execve command path");
 
         let resolved_command_path = self.vfs.resolve(
             Path::new(&command_path),
@@ -1338,24 +1328,19 @@ impl Hypervisor {
             Symlinks::Follow,
             Some(ctx.pid),
         )?;
-        info!(?resolved_command_path, "execve command path resolved");
+        info!(?resolved_command_path, "Resolved execve command path");
 
         if resolved_command_path.suppress_syscall {
-            warn!("⚠️  execve path suppressed by VFS!");
+            info!("execve path suppressed by VFS (virtual ancestor/directory)");
+            ctx.suppress_syscall(sysno, Err(Errno::EACCES as u32 as u64))?;
             return Ok(());
         }
 
         let host_binary_path = &resolved_command_path.host_path;
 
-        // Check if the binary is inside a virtualized mount stack
-        // by asking the VFS if the guest path has a mount stack
-        let is_virtualized_binary = self
-            .vfs
-            .is_path_in_mount_stack(Path::new(&resolved_command_path.guest_path));
-
         // Check for PT_INTERP in the ELF binary
-        let needs_interp_rewrite = if is_virtualized_binary {
-            if let Some(interp_path) = crate::tracer::elf::read_elf_interp(host_binary_path)? {
+        let needs_interp_rewrite = if resolved_command_path.is_mount_transformed {
+            if let Some(interp_path) = read_elf_interp(host_binary_path)? {
                 info!(?interp_path, "Found PT_INTERP in virtualized ELF binary");
 
                 // Resolve the interpreter path through VFS
@@ -1369,9 +1354,7 @@ impl Hypervisor {
                 match resolved_interp {
                     Ok(interp_res) => {
                         // Check if interpreter is also virtualized
-                        let is_interp_virtualized = interp_res.guest_path != interp_res.host_path;
-
-                        if is_interp_virtualized {
+                        if interp_res.is_mount_transformed {
                             // Interpreter is in the mount stack - use it
                             info!(
                                 guest_interp = %interp_path,
@@ -1383,8 +1366,10 @@ impl Hypervisor {
                                 command_path, // Use original guest path as argv[0]
                             ))
                         } else {
-                            // Interpreter exists on host at expected path - don't rewrite
-                            info!("Interpreter exists on host, no rewrite needed");
+                            // Interpreter exists on host, transparently available at the expected path - don't rewrite
+                            info!(
+                                "Interpreter exists on host, transparently available, no rewrite needed"
+                            );
                             None
                         }
                     }
@@ -1438,10 +1423,11 @@ impl Hypervisor {
             // Standard path rewrite (no loader needed)
             let new_cmd_path = host_binary_path.to_string_lossy();
 
-            let c_new_cmd_path = CString::new(new_cmd_path.as_bytes()).unwrap();
+            let c_new_cmd_path =
+                CString::new(new_cmd_path.as_bytes()).context("Failed to create CString")?;
             let c_new_cmd_bytes_with_nul = c_new_cmd_path.as_bytes_with_nul();
 
-            let scratch_area = ctx.scratch_area.expect("Should have a scratch area");
+            let scratch_area = Self::allocate_scratch_memory(ctx, c_new_cmd_bytes_with_nul.len())?;
             let buffer_ptr = scratch_area.address;
 
             ctx.tracee
@@ -1488,19 +1474,11 @@ impl Hypervisor {
 
             match self.vfs.rename(ctx.pid, &old_guest, &new_guest) {
                 Ok(()) => {
-                    ctx.tracee
-                        .registers
-                        .entry
-                        .with(|r| r.syscall.set_sysno(getpid))?;
-                    ctx.env.pending_suppression = Some(Ok(0));
+                    ctx.suppress_syscall(sys_nr, Ok(0))?;
                 }
                 Err(e) => {
                     let errno = Self::map_vfs_error(&e);
-                    ctx.tracee
-                        .registers
-                        .entry
-                        .with(|r| r.syscall.set_sysno(getpid))?;
-                    ctx.env.pending_suppression = Some(Err(errno as u64));
+                    ctx.suppress_syscall(sys_nr, Err(errno as u64))?;
                 }
             }
         }
