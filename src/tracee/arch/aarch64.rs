@@ -4,11 +4,11 @@ use std::marker::PhantomData;
 use std::mem;
 
 use crate::{
+    Data, Serde,
     tracee::{
         get_syscall_info::{ProgramState, SyscallDefinition},
         registers::{Registers, SyscallEntry, SyscallExit},
     },
-    Data, Serde,
 };
 
 pub const SYSCALL_INSTRUCTION_WIDTH: usize = 4;

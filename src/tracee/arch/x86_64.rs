@@ -2,11 +2,11 @@ use nix::{errno::Errno, unistd::Pid};
 use std::{marker::PhantomData, mem};
 
 use crate::{
+    Data, Serde,
     tracee::{
         get_syscall_info::{ProgramState, SyscallDefinition},
         registers::{Registers, SyscallEntry, SyscallExit},
     },
-    Data, Serde,
 };
 
 pub const SYSCALL_INSTRUCTION_WIDTH: usize = 2;

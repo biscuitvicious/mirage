@@ -1129,10 +1129,9 @@ impl Hypervisor {
             // Relative
             match dirfd {
                 Some(libc::AT_FDCWD) | None => ctx.env.cwd.clone(),
-                Some(fd) => {
-                    self.resolve_fd(ctx, fd as u64)
-                        .ok_or_else(|| anyhow::anyhow!("Invalid dirfd {}", fd))?
-                }
+                Some(fd) => self
+                    .resolve_fd(ctx, fd as u64)
+                    .ok_or_else(|| anyhow::anyhow!("Invalid dirfd {}", fd))?,
             }
         };
 
@@ -1213,7 +1212,12 @@ impl Hypervisor {
         let guest_path = match self.resolve_guest_path(ctx, &original_path, dirfd) {
             Ok(p) => p,
             Err(e) => {
-                debug!(?original_path, ?dirfd, "Failed to resolve guest path: {}", e);
+                debug!(
+                    ?original_path,
+                    ?dirfd,
+                    "Failed to resolve guest path: {}",
+                    e
+                );
                 ctx.suppress_syscall(sysno, Err(libc::EBADF as u64))?;
                 return Ok(());
             }
@@ -1526,7 +1530,9 @@ impl Hypervisor {
 
         let guest_ino = self.vfs.get_guest_inode(host_dev, host_ino);
 
-        ctx.tracee.memory.poke_word(buf_ptr + ino_offset, guest_ino)?;
+        ctx.tracee
+            .memory
+            .poke_word(buf_ptr + ino_offset, guest_ino)?;
         debug!(host_ino, guest_ino, "Virtualized stat inode");
         Ok(())
     }

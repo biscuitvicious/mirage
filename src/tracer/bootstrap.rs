@@ -1,10 +1,10 @@
-use anyhow::{anyhow, bail, Context, Result};
-use libc::{pipe2, O_CLOEXEC, O_NONBLOCK};
+use anyhow::{Context, Result, anyhow, bail};
+use libc::{O_CLOEXEC, O_NONBLOCK, pipe2};
 use nix::errno::Errno;
 use nix::sys::signal::Signal;
-use nix::sys::wait::{waitpid, WaitPidFlag, WaitStatus};
+use nix::sys::wait::{WaitPidFlag, WaitStatus, waitpid};
 use nix::sys::{ptrace, signal, wait};
-use nix::unistd::{chdir, execve, fork, ForkResult, Pid};
+use nix::unistd::{ForkResult, Pid, chdir, execve, fork};
 use std::collections::HashMap;
 use std::ffi::CString;
 use std::fmt::Display;
@@ -16,6 +16,7 @@ use syscalls::Sysno;
 use tracing::{debug, error, info, info_span};
 
 use crate::{
+    Data, Order, Serde,
     tracee::{
         arch::native::InstructionPointer, get_syscall_info::SyscallInfo, process::TraceeProcess,
     },
@@ -25,7 +26,6 @@ use crate::{
         vfs::{FsOp, Symlinks, VFS},
     },
     types::{into_c_string, truncating_join},
-    Data, Order, Serde,
 };
 
 #[repr(i32)]

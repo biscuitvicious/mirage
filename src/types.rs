@@ -378,7 +378,7 @@ where
     T::Item: Into<&'a str>,
 {
     let mut result: String = String::new();
-    
+
     for (i, item) in items.into_iter().enumerate() {
         let item_str = item.into();
         let delimiter_len = if i > 0 { delimiter.len() } else { 0 };

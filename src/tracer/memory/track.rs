@@ -1,7 +1,7 @@
 use crate::{
+    Data,
     tracee::process::TraceeProcess,
     types::{Bounds, KB, MB},
-    Data,
 };
 
 #[derive(Data!, Debug)]
