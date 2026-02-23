@@ -6,8 +6,8 @@ use std::fmt::Formatter;
 use std::mem::MaybeUninit;
 
 use crate::{
-    Data, Serde,
     types::{Hex, Naked},
+    Data, Serde,
 };
 
 #[cfg(target_arch = "aarch64")]
@@ -337,7 +337,6 @@ mod tests {
     }
 
     #[test]
-    #[allow(unused_unsafe)]
     fn test_from_exit_success() {
         let mut raw = make_raw_info(PTRACE_SYSCALL_INFO_EXIT);
         unsafe {
@@ -355,7 +354,6 @@ mod tests {
     }
 
     #[test]
-    #[allow(unused_unsafe)]
     fn test_from_exit_error() {
         let mut raw = make_raw_info(PTRACE_SYSCALL_INFO_EXIT);
         unsafe {
@@ -373,7 +371,6 @@ mod tests {
     }
 
     #[test]
-    #[allow(unused_unsafe)]
     fn test_from_seccomp() {
         let mut raw = make_raw_info(PTRACE_SYSCALL_INFO_SECCOMP);
         unsafe {

@@ -50,7 +50,7 @@ pub const AUTO_RESOLVE_RULES: LazyLock<AutoResolveConfig> = LazyLock::new(|| {
         symlinks: Symlinks::Follow,
     };
 
-    #[cfg(target_arch = "x86_64")]
+    #[allow(unused)]
     let idx_0_read_only_leave_symlinks = AutoResolveRule {
         arg_idx: 0,
         dirfd_idx: None,
@@ -72,7 +72,7 @@ pub const AUTO_RESOLVE_RULES: LazyLock<AutoResolveConfig> = LazyLock::new(|| {
         symlinks: Symlinks::Leave,
     };
 
-    #[cfg(target_arch = "x86_64")]
+    #[allow(unused)]
     let idx_0_delete_leave_symlinks = AutoResolveRule {
         arg_idx: 0,
         dirfd_idx: None,
@@ -94,7 +94,7 @@ pub const AUTO_RESOLVE_RULES: LazyLock<AutoResolveConfig> = LazyLock::new(|| {
         symlinks: Symlinks::Leave,
     };
 
-    #[cfg(target_arch = "x86_64")]
+    #[allow(unused)]
     let idx_0_mkdir_follow_symlinks = AutoResolveRule {
         arg_idx: 0,
         dirfd_idx: None,
@@ -102,7 +102,7 @@ pub const AUTO_RESOLVE_RULES: LazyLock<AutoResolveConfig> = LazyLock::new(|| {
         symlinks: Symlinks::Follow,
     };
 
-    #[cfg(target_arch = "x86_64")]
+    #[allow(unused)]
     let idx_0_write_follow_symlinks = AutoResolveRule {
         arg_idx: 0,
         dirfd_idx: None,
@@ -124,38 +124,41 @@ pub const AUTO_RESOLVE_RULES: LazyLock<AutoResolveConfig> = LazyLock::new(|| {
         symlinks: Symlinks::Follow,
     };
 
-    #[cfg(target_arch = "aarch64")]
-    let config = AutoResolveConfig {
-        assigned_rules: vec![
-            idx_0_read_only_follow_symlinks.assign_to(vec![chdir, statfs]),
-            idx_1_read_only_follow_symlinks.assign_to(vec![openat, openat2, faccessat, faccessat2]),
-            idx_1_write_follow_symlinks.assign_to(vec![fchmodat, fchownat, utimensat]),
-            idx_1_read_only_leave_symlinks.assign_to(vec![readlinkat, fstatat, statx]),
-            idx_1_mkdir_leave_symlinks.assign_to(vec![mkdirat]),
-            idx_1_delete_leave_symlinks.assign_to(vec![unlinkat]),
-            idx_2_write_leave_symlinks.assign_to(vec![symlinkat]),
-        ],
-    };
+    let mut rules = vec![
+        idx_1_write_follow_symlinks.assign_to(vec![fchmodat, fchownat, utimensat]),
+        idx_1_mkdir_leave_symlinks.assign_to(vec![mkdirat]),
+        idx_1_delete_leave_symlinks.assign_to(vec![unlinkat]),
+        idx_2_write_leave_symlinks.assign_to(vec![symlinkat]),
+    ];
 
     #[cfg(target_arch = "x86_64")]
-    let config = AutoResolveConfig {
-        assigned_rules: vec![
+    {
+        rules.push(
             idx_0_read_only_follow_symlinks.assign_to(vec![open, stat, chdir, access, statfs]),
-            idx_0_write_follow_symlinks.assign_to(vec![chmod, chown]),
-            idx_0_read_only_leave_symlinks.assign_to(vec![lstat, readlink]),
+        );
+        rules.push(idx_0_write_follow_symlinks.assign_to(vec![chmod, chown]));
+        rules.push(idx_0_read_only_leave_symlinks.assign_to(vec![lstat, readlink]));
+        rules.push(
             idx_1_read_only_follow_symlinks
                 .assign_to(vec![openat, openat2, faccessat, faccessat2, statx]),
-            idx_1_write_follow_symlinks.assign_to(vec![fchmodat, fchownat, utimensat]),
-            idx_1_read_only_leave_symlinks.assign_to(vec![newfstatat, readlinkat]),
-            idx_0_mkdir_follow_symlinks.assign_to(vec![mkdir]),
-            idx_1_mkdir_leave_symlinks.assign_to(vec![mkdirat]),
-            idx_0_delete_leave_symlinks.assign_to(vec![rmdir]),
-            idx_1_delete_leave_symlinks.assign_to(vec![unlinkat]),
-            idx_2_write_leave_symlinks.assign_to(vec![symlinkat]),
-        ],
-    };
+        );
+        rules.push(idx_1_read_only_leave_symlinks.assign_to(vec![newfstatat, readlinkat]));
+        rules.push(idx_0_mkdir_follow_symlinks.assign_to(vec![mkdir]));
+        rules.push(idx_0_delete_leave_symlinks.assign_to(vec![rmdir]));
+    }
 
-    config
+    #[cfg(target_arch = "aarch64")]
+    {
+        rules.push(idx_0_read_only_follow_symlinks.assign_to(vec![chdir, statfs]));
+        rules.push(
+            idx_1_read_only_follow_symlinks.assign_to(vec![openat, openat2, faccessat, faccessat2]),
+        );
+        rules.push(idx_1_read_only_leave_symlinks.assign_to(vec![readlinkat, fstatat, statx]));
+    }
+
+    AutoResolveConfig {
+        assigned_rules: rules,
+    }
 });
 
 #[cfg(test)]

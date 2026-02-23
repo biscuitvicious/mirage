@@ -319,6 +319,10 @@ impl VFS {
     ///
     /// Do not call this function with mutating operations unless you intend to perform the mutation.
     /// For checking existence or permissions without mutation, use `FsOp::Read`.
+    ///
+    /// TODO: Refactor `resolve` to be side-effect free. Currently, it performs CoW and resurrection
+    /// during resolution if `op` implies mutation. This can lead to unintended filesystem changes
+    /// if resolution is called speculatively or fails later.
     pub fn resolve(
         &self,
         guest_path: &Path,
