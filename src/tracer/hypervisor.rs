@@ -8,6 +8,7 @@ use nix::unistd::Pid;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::error::Error;
 use std::ffi::CString;
+use std::os::unix::ffi::OsStrExt;
 use std::fmt::Debug;
 use std::fmt::Display;
 use std::io;
@@ -1262,41 +1263,29 @@ impl Hypervisor {
         };
 
         if rule.access == crate::tracer::vfs::FsOp::CheckWrite {
-            // Emulate access check to avoid side effects (CoW)
-            use std::os::unix::fs::PermissionsExt;
-
             #[cfg(target_arch = "x86_64")]
             let mode = if sysno == access {
                 regs.syscall.args[1]
             } else {
                 regs.syscall.args[2]
-            } as u32;
+            } as i32;
             #[cfg(target_arch = "aarch64")]
-            let mode = regs.syscall.args[2] as u32;
+            let mode = regs.syscall.args[2] as i32;
 
-            if let Ok(meta) = std::fs::metadata(&resolved_path.host_path) {
-                let file_mode = meta.permissions().mode();
-                let mut allowed = true;
+            let c_path = match CString::new(resolved_path.host_path.as_os_str().as_bytes()) {
+                Ok(p) => p,
+                Err(_) => {
+                    ctx.suppress_syscall(sysno, Err(libc::EINVAL as u64))?;
+                    return Ok(());
+                }
+            };
 
-                // Simple owner-based check (assuming we are the owner in the jail)
-                if (mode & libc::R_OK as u32) != 0 && (file_mode & 0o400) == 0 {
-                    allowed = false;
-                }
-                if (mode & libc::W_OK as u32) != 0 && (file_mode & 0o200) == 0 {
-                    allowed = false;
-                }
-                if (mode & libc::X_OK as u32) != 0 && (file_mode & 0o100) == 0 {
-                    allowed = false;
-                }
-
-                if allowed {
-                    ctx.suppress_syscall(sysno, Ok(0))?;
-                } else {
-                    ctx.suppress_syscall(sysno, Err(libc::EACCES as u64))?;
-                }
+            let result = unsafe { libc::faccessat(libc::AT_FDCWD, c_path.as_ptr(), mode, 0) };
+            if result == 0 {
+                ctx.suppress_syscall(sysno, Ok(0))?;
             } else {
-                // File disappeared or other error
-                ctx.suppress_syscall(sysno, Err(libc::ENOENT as u64))?;
+                let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(libc::EACCES);
+                ctx.suppress_syscall(sysno, Err(errno as u64))?;
             }
             return Ok(());
         }

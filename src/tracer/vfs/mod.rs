@@ -268,13 +268,14 @@ impl VFS {
 
     fn atomic_install(staging_path: &Path, target_path: &Path) -> io::Result<()> {
         if let Err(e) = fs::rename(staging_path, target_path) {
-            if e.raw_os_error() == Some(18) {
+            if e.raw_os_error() == Some(libc::EXDEV) {
                 // EXDEV: Fallback to copy-and-delete for files
                 if staging_path.is_dir() {
                     return Err(e);
                 }
-                fs::copy(staging_path, target_path)?;
+                let copy_result = fs::copy(staging_path, target_path);
                 let _ = fs::remove_file(staging_path);
+                copy_result?;
             } else {
                 // Check if target exists now (race condition)
                 if !target_path.exists() {
@@ -305,7 +306,10 @@ impl VFS {
         let staging_path = upper_dir.join(staging_name);
 
         create_fn(&staging_path)?;
-        Self::atomic_install(&staging_path, &target_path)?;
+        if let Err(e) = Self::atomic_install(&staging_path, &target_path) {
+            let _ = fs::remove_file(&staging_path);
+            return Err(e);
+        }
         Ok(target_path)
     }
 
@@ -500,8 +504,7 @@ impl VFS {
     ) -> io::Result<ResolutionResult> {
         if let Some((prefix, stack)) = self.find_mount_stack(guest_path) {
             let sub_path = guest_path.strip_prefix(&prefix).unwrap();
-            let workdir = stack.iter().find(|m| m.mode == MountMode::WorkDir).copied();
-            self.resolve_stack(pid, original_path, stack, sub_path, op, workdir)
+            self.resolve_stack(pid, original_path, stack, sub_path, op)
         } else if self.is_virtual_ancestor(guest_path) {
             Ok(ResolutionResult {
                 guest_path: original_path.to_path_buf(),
@@ -531,7 +534,6 @@ impl VFS {
         stack: Vec<&MountEntry>,
         sub_path: &Path,
         op: FsOp,
-        _workdir: Option<&MountEntry>,
     ) -> io::Result<ResolutionResult> {
         if let Some(first_mount) = stack.first() {
             if first_mount.host_path.is_file() && !sub_path.as_os_str().is_empty() {
