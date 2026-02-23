@@ -324,6 +324,7 @@ impl VFS {
                 // Resolve the current prefix
                 let res = self.resolve_prefix(
                     &resolved_guest,
+                    guest_path,
                     if is_last { op } else { FsOp::Read },
                     pid,
                 )?;
@@ -395,23 +396,24 @@ impl VFS {
         }
 
         // Final resolution of the fully expanded path
-        self.resolve_prefix(&resolved_guest, op, pid)
+        self.resolve_prefix(&resolved_guest, guest_path, op, pid)
     }
 
     /// Internal helper to resolve a path prefix without symlink following
     fn resolve_prefix(
         &self,
         guest_path: &Path,
+        original_path: &Path,
         op: FsOp,
         pid: Option<Pid>,
     ) -> io::Result<ResolutionResult> {
         if let Some((prefix, stack)) = self.find_mount_stack(guest_path) {
             let sub_path = guest_path.strip_prefix(&prefix).unwrap();
             let workdir = stack.iter().find(|m| m.mode == MountMode::WorkDir).copied();
-            self.resolve_stack(pid, guest_path, stack, sub_path, op, workdir)
+            self.resolve_stack(pid, original_path, stack, sub_path, op, workdir)
         } else if self.is_virtual_ancestor(guest_path) {
             Ok(ResolutionResult {
-                guest_path: guest_path.to_path_buf(),
+                guest_path: original_path.to_path_buf(),
                 host_path: guest_path.to_path_buf(), // Best effort host path
                 suppress_syscall: true,
                 is_virtual: true,
@@ -421,7 +423,7 @@ impl VFS {
             // Transparent fallback - in a strict jail, this should probably fail
             // or be re-anchored to the jail root.
             Ok(ResolutionResult {
-                guest_path: guest_path.to_path_buf(),
+                guest_path: original_path.to_path_buf(),
                 host_path: guest_path.to_path_buf(),
                 suppress_syscall: false,
                 is_virtual: false,
@@ -684,8 +686,6 @@ impl VFS {
                                 // EXDEV
                                 fs::copy(&temp_path, &current_top)?;
                                 let _ = fs::remove_file(&temp_path);
-                            } else if e.kind() == io::ErrorKind::AlreadyExists {
-                                let _ = fs::remove_file(&temp_path);
                             } else {
                                 // Check if target exists now (someone else won the race)
                                 if !current_top.exists() {
@@ -729,9 +729,6 @@ impl VFS {
                         if let Err(e) = fs::rename(&temp_path, &final_wh_path) {
                             if e.raw_os_error() == Some(18) {
                                 fs::copy(&temp_path, &final_wh_path)?;
-                                let _ = fs::remove_file(&temp_path);
-                            } else if e.kind() == io::ErrorKind::AlreadyExists {
-                                // Someone else already created the whiteout
                                 let _ = fs::remove_file(&temp_path);
                             } else {
                                 // Check if target exists now
@@ -1247,14 +1244,7 @@ impl VFS {
 
             // 4. Remove the now-empty upper directory
             debug!(path = ?upper_path, "rmdir_virtual: removing upper directory");
-            if let Err(e) = fs::remove_dir(&upper_path) {
-                if e.raw_os_error() == Some(libc::ENOTEMPTY) {
-                    // Race condition: someone added a file between scan and remove.
-                    // We return ENOTEMPTY to the guest so it can retry or fail correctly.
-                    return Err(e);
-                }
-                return Err(e);
-            }
+            fs::remove_dir(&upper_path)?;
         }
 
         // 5. Create whiteout for the directory itself in the parent
@@ -1280,8 +1270,6 @@ impl VFS {
                 if let Err(e) = fs::rename(&staging_path, &final_wh_path) {
                     if e.raw_os_error() == Some(18) {
                         let _ = fs::copy(&staging_path, &final_wh_path);
-                        let _ = fs::remove_file(&staging_path);
-                    } else if e.kind() == io::ErrorKind::AlreadyExists {
                         let _ = fs::remove_file(&staging_path);
                     } else {
                         if !final_wh_path.exists() {
