@@ -247,7 +247,11 @@ impl Hypervisor {
 
         let processes = HashMap::from([(root_child.pid, root_child)]);
 
-        Self { vfs, processes, root_pid }
+        Self {
+            vfs,
+            processes,
+            root_pid,
+        }
     }
 
     pub fn run(&mut self) -> Result<i32> {
@@ -710,39 +714,10 @@ impl Hypervisor {
             }
 
             // Detect symlink behavior based on flags
-            // fstatat/newfstatat: arg[3]
-            // statx: arg[2]
-            // utimensat: arg[3]
-
-            #[cfg(target_arch = "aarch64")]
-            let is_fstatat = sysno == fstatat;
-            #[cfg(target_arch = "x86_64")]
-            let is_fstatat = sysno == newfstatat;
-
-            let is_statx = sysno == statx;
-            let is_utimensat = sysno == utimensat;
-
-            if is_fstatat {
-                let flags = ctx.tracee.registers.entry.load()?.syscall.args[3];
-                if (flags & libc::AT_SYMLINK_NOFOLLOW as u64) == 0 {
-                    rule.symlinks = Symlinks::Follow;
-                } else {
-                    rule.symlinks = Symlinks::Leave;
-                }
-            } else if is_statx {
-                let flags = ctx.tracee.registers.entry.load()?.syscall.args[2];
-                if (flags & libc::AT_SYMLINK_NOFOLLOW as u64) == 0 {
-                    rule.symlinks = Symlinks::Follow;
-                } else {
-                    rule.symlinks = Symlinks::Leave;
-                }
-            } else if is_utimensat {
-                let flags = ctx.tracee.registers.entry.load()?.syscall.args[3];
-                if (flags & libc::AT_SYMLINK_NOFOLLOW as u64) != 0 {
-                    rule.symlinks = Symlinks::Leave;
-                } else {
-                    rule.symlinks = Symlinks::Follow;
-                }
+            if let Some(symlinks) =
+                determine_symlink_rule(sysno, &ctx.tracee.registers.entry.load()?.syscall.args)
+            {
+                rule.symlinks = symlinks;
             }
 
             self.auto_resolve_path_args(ctx, sysno, rule)?;
@@ -1565,6 +1540,41 @@ impl Hypervisor {
         } else {
             Err(format_err!(InjectionError::ScratchAreaNotInitialized))
         }
+    }
+}
+
+fn determine_symlink_rule(sysno: Sysno, args: &[u64; 6]) -> Option<Symlinks> {
+    #[cfg(target_arch = "aarch64")]
+    let is_fstatat = sysno == fstatat;
+    #[cfg(target_arch = "x86_64")]
+    let is_fstatat = sysno == newfstatat;
+
+    let is_statx = sysno == statx;
+    let is_utimensat = sysno == utimensat;
+
+    if is_fstatat {
+        let flags = args[3];
+        if (flags & libc::AT_SYMLINK_NOFOLLOW as u64) == 0 {
+            Some(Symlinks::Follow)
+        } else {
+            Some(Symlinks::Leave)
+        }
+    } else if is_statx {
+        let flags = args[2];
+        if (flags & libc::AT_SYMLINK_NOFOLLOW as u64) == 0 {
+            Some(Symlinks::Follow)
+        } else {
+            Some(Symlinks::Leave)
+        }
+    } else if is_utimensat {
+        let flags = args[3];
+        if (flags & libc::AT_SYMLINK_NOFOLLOW as u64) != 0 {
+            Some(Symlinks::Leave)
+        } else {
+            Some(Symlinks::Follow)
+        }
+    } else {
+        None
     }
 }
 

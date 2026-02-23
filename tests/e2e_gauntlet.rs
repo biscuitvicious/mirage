@@ -376,6 +376,29 @@ fn test_gauntlet_stat_symlinks() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn test_gauntlet_stat_utimensat_nofollow() -> Result<()> {
+    let gauntlet = Gauntlet::new();
+
+    let target = gauntlet.lower.join("target.txt");
+    fs::write(&target, "target content").unwrap();
+    let link = gauntlet.lower.join("link_to_target");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink("target.txt", &link).unwrap();
+
+    let py_script = "import os; os.utime('/work/link_to_target', ns=(2000000000, 2000000000), follow_symlinks=False); print(os.stat('/work/link_to_target', follow_symlinks=False).st_mtime_ns)";
+    let output = gauntlet.run_command(&format!("python3 -c \"{}\"", py_script));
+    assert_eq!(output.exit_code, 0);
+    assert!(output.stdout.contains("2000000000"));
+
+    let py_check_target = "import os; print(os.stat('/work/target.txt').st_mtime_ns != 2000000000)";
+    let output = gauntlet.run_command(&format!("python3 -c \"{}\"", py_check_target));
+    assert_eq!(output.exit_code, 0);
+    assert!(output.stdout.contains("True"));
+
+    Ok(())
+}
+
 /// POSIX shell exit code for "Command found but not executable" (e.g., EACCES)
 const EXIT_SHELL_NOT_EXECUTABLE: i32 = 126;
 
@@ -1139,14 +1162,17 @@ fn test_gauntlet_read_only_enforcement() -> Result<()> {
     // We expect "Read-only file system" (EROFS) or "Permission denied" (EACCES) depending on how VFS handles it.
     // Mirage VFS likely returns EROFS for write on RO mount.
     let output = g.run_command("echo 'fail' > /work/ro_mount/ro_file.txt");
-    
+
     assert_ne!(
-        output.exit_code, 0, 
-        "Write to read-only mount should fail. Output: {:?}", output
+        output.exit_code, 0,
+        "Write to read-only mount should fail. Output: {:?}",
+        output
     );
     assert!(
-        output.stderr.contains("Read-only file system") || output.stderr.contains("Permission denied"),
-        "Expected EROFS or EACCES, got: {}", output.stderr
+        output.stderr.contains("Read-only file system")
+            || output.stderr.contains("Permission denied"),
+        "Expected EROFS or EACCES, got: {}",
+        output.stderr
     );
 
     // 4. Verify content remains unchanged in the backing store
