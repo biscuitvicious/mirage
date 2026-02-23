@@ -21,6 +21,7 @@ pub enum FsOp {
     Delete,
     Mkdir,
     CopyUp,
+    CheckWrite,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -701,7 +702,11 @@ impl VFS {
                 }
                 if is_last {
                     // Check writability before returning Ok for a new file
-                    if op == FsOp::Write || op == FsOp::Mkdir || op == FsOp::CopyUp {
+                    if op == FsOp::Write
+                        || op == FsOp::Mkdir
+                        || op == FsOp::CopyUp
+                        || op == FsOp::CheckWrite
+                    {
                         if upper.is_none() {
                             return Err(io::Error::new(
                                 io::ErrorKind::ReadOnlyFilesystem,
@@ -742,12 +747,31 @@ impl VFS {
         }
 
         if is_in_lower {
-            if op == FsOp::Write || op == FsOp::Mkdir || op == FsOp::CopyUp {
+            if op == FsOp::Write
+                || op == FsOp::Mkdir
+                || op == FsOp::CopyUp
+                || op == FsOp::CheckWrite
+            {
                 if upper.is_none() {
                     return Err(io::Error::new(
                         io::ErrorKind::ReadOnlyFilesystem,
                         "No writable layer",
                     ));
+                }
+
+                if op == FsOp::CheckWrite {
+                    let path = if !found_lower_path.as_os_str().is_empty() {
+                        found_lower_path
+                    } else {
+                        current_top
+                    };
+                    return Ok(ResolutionResult {
+                        guest_path: original_path.to_path_buf(),
+                        host_path: path,
+                        suppress_syscall: false,
+                        is_virtual: false,
+                        is_mount_transformed: true,
+                    });
                 }
 
                 // If it exists already, we just proceed.
@@ -832,7 +856,11 @@ impl VFS {
                 });
             }
 
-            if op == FsOp::Write || op == FsOp::Mkdir || op == FsOp::CopyUp {
+            if op == FsOp::Write
+                || op == FsOp::Mkdir
+                || op == FsOp::CopyUp
+                || op == FsOp::CheckWrite
+            {
                 // Check if the topmost layer is actually writable
                 if upper.is_none() {
                     return Err(io::Error::new(

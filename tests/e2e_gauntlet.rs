@@ -114,14 +114,12 @@ fn test_gauntlet_alpine_readonly_integrity() {
     let output = gauntlet.run_command("rm /work/etc/alpine-release");
     assert_eq!(output.exit_code, 0);
     assert!(gauntlet.upper.join("etc/.wh.alpine-release").exists());
-    assert!(
-        gauntlet
-            .base_layer
-            .as_ref()
-            .unwrap()
-            .join("etc/alpine-release")
-            .exists()
-    );
+    assert!(gauntlet
+        .base_layer
+        .as_ref()
+        .unwrap()
+        .join("etc/alpine-release")
+        .exists());
 }
 
 #[test]
@@ -294,7 +292,14 @@ fn test_gauntlet_faccessat_copy_up() -> Result<()> {
     assert_eq!(output.exit_code, 0);
     assert!(output.stdout.contains("True"));
 
-    // 3. Verify copy-up happened
+    // 3. Verify copy-up did NOT happen (optimization: access shouldn't trigger CoW)
+    assert!(!gauntlet.upper.join("read_only.txt").exists());
+
+    // 4. But if we actually write, it should copy up
+    let output = gauntlet.run_command(
+        "python3 -c \"with open('/work/read_only.txt', 'a') as f: f.write('append')\"",
+    );
+    assert_eq!(output.exit_code, 0);
     assert!(gauntlet.upper.join("read_only.txt").exists());
 
     Ok(())

@@ -1,7 +1,7 @@
 use libc;
-use nix::sys::uio::RemoteIoVec;
 use nix::sys::uio::process_vm_readv;
 use nix::sys::uio::process_vm_writev;
+use nix::sys::uio::RemoteIoVec;
 use nix::unistd::Pid;
 use std::io::IoSlice;
 use std::io::IoSliceMut;
@@ -15,6 +15,9 @@ pub struct TraceeMemory {
 
 impl TraceeMemory {
     pub fn read_mem(&self, addr: u64, len: usize) -> nix::Result<Vec<u8>> {
+        #[cfg(target_arch = "aarch64")]
+        let addr = addr & 0x00FF_FFFF_FFFF_FFFF;
+
         let mut buf = vec![0u8; len];
 
         let local_iov = IoSliceMut::new(&mut buf);
@@ -34,6 +37,9 @@ impl TraceeMemory {
     }
 
     pub fn write_mem(&self, addr: u64, data: &[u8]) -> nix::Result<usize> {
+        #[cfg(target_arch = "aarch64")]
+        let addr = addr & 0x00FF_FFFF_FFFF_FFFF;
+
         let local_iov = [IoSlice::new(data)];
 
         let remote_iov = [RemoteIoVec {
@@ -45,9 +51,6 @@ impl TraceeMemory {
     }
 
     pub fn write_string(&self, addr: u64, s: &str) -> nix::Result<()> {
-        #[cfg(target_arch = "aarch64")]
-        let addr = addr & 0x00FF_FFFF_FFFF_FFFF;
-
         let mut bytes = s.as_bytes().to_vec();
         bytes.push(0);
 
@@ -59,9 +62,6 @@ impl TraceeMemory {
     }
 
     pub fn peek_word(&self, addr: u64) -> nix::Result<u64> {
-        #[cfg(target_arch = "aarch64")]
-        let addr = addr & 0x00FF_FFFF_FFFF_FFFF;
-
         let bytes = self.read_mem(addr, 8)?;
         if bytes.len() != 8 {
             return Err(nix::Error::EFAULT);
@@ -74,8 +74,7 @@ impl TraceeMemory {
 
     pub fn peek_string(&self, addr: u64) -> nix::Result<String> {
         // On AArch64, the top byte of the address may be used for tagging (TBI).
-        #[cfg(target_arch = "aarch64")]
-        let addr = addr & 0x00FF_FFFF_FFFF_FFFF;
+        // This is handled in read_mem.
 
         let mut current_addr = addr;
         let mut buffer = Vec::new();
