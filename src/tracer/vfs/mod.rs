@@ -74,6 +74,7 @@ pub struct DirEntry {
     pub d_type: u8,
     pub host_dev: u64,
     pub host_ino: u64,
+    pub guest_ino: u64,
 }
 
 #[derive(Service!, Debug)]
@@ -859,6 +860,10 @@ impl VFS {
         let mut whiteouts = std::collections::HashSet::new();
 
         // Use dummy dev/ino for . and ..
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        std::hash::Hasher::write(&mut hasher, ".".as_bytes());
+        let dot_ino = std::hash::Hasher::finish(&hasher);
+
         entries.insert(
             ".".to_string(),
             DirEntry {
@@ -866,8 +871,14 @@ impl VFS {
                 d_type: 4,
                 host_dev: 0,
                 host_ino: 0,
+                guest_ino: dot_ino,
             },
         );
+
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        std::hash::Hasher::write(&mut hasher, "..".as_bytes());
+        let dotdot_ino = std::hash::Hasher::finish(&hasher);
+
         entries.insert(
             "..".to_string(),
             DirEntry {
@@ -875,6 +886,7 @@ impl VFS {
                 d_type: 4,
                 host_dev: 0,
                 host_ino: 0,
+                guest_ino: dotdot_ino,
             },
         );
 
@@ -897,6 +909,7 @@ impl VFS {
                     let meta = entry.metadata().ok();
                     let host_dev = meta.as_ref().map(|m| m.dev()).unwrap_or(0);
                     let host_ino = meta.as_ref().map(|m| m.ino()).unwrap_or(0);
+                    let guest_ino = self.get_guest_inode(host_dev, host_ino);
                     entries.insert(
                         name.clone(),
                         DirEntry {
@@ -904,6 +917,7 @@ impl VFS {
                             d_type,
                             host_dev,
                             host_ino,
+                            guest_ino,
                         },
                     );
                 }
@@ -954,6 +968,15 @@ impl VFS {
                             let meta = entry.metadata().ok();
                             let host_dev = meta.as_ref().map(|m| m.dev()).unwrap_or(0);
                             let host_ino = meta.as_ref().map(|m| m.ino()).unwrap_or(0);
+                            let guest_ino = if host_dev == 0 && host_ino == 0 {
+                                // Dummy inode for virtual entries: stable across calls
+                                let mut hasher = std::collections::hash_map::DefaultHasher::new();
+                                std::hash::Hasher::write(&mut hasher, target.as_bytes());
+                                std::hash::Hasher::finish(&hasher)
+                            } else {
+                                self.get_guest_inode(host_dev, host_ino)
+                            };
+
                             entries.insert(
                                 target.clone(),
                                 DirEntry {
@@ -961,6 +984,7 @@ impl VFS {
                                     d_type,
                                     host_dev,
                                     host_ino,
+                                    guest_ino,
                                 },
                             );
                         }
@@ -982,6 +1006,10 @@ impl VFS {
                         // Virtual mount points take precedence over anything in the layers,
                         // including whiteouts. If it's a mount point, we want it to be visible.
                         if !entries.contains_key(&name) {
+                            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+                            std::hash::Hasher::write(&mut hasher, name.as_bytes());
+                            let guest_ino = std::hash::Hasher::finish(&hasher);
+
                             entries.insert(
                                 name.clone(),
                                 DirEntry {
@@ -989,6 +1017,7 @@ impl VFS {
                                     d_type: 4,
                                     host_dev: 0,
                                     host_ino: 0,
+                                    guest_ino,
                                 },
                             );
                         }
@@ -1027,25 +1056,46 @@ impl VFS {
         }
 
         // 3. Perform the actual rename or copy-up
-        let source_is_readonly = if let Some((_, stack)) = self.find_mount_stack(old_guest) {
-            stack.iter().any(|m| {
-                m.mode == MountMode::ReadOnly && old_res.host_path.starts_with(&m.host_path)
-            })
-        } else {
-            false
-        };
+        let mut source_in_upper = false;
+        if let Some((_, stack)) = self.find_mount_stack(old_guest) {
+            // Find the upper layer (ReadWrite)
+            if let Some(upper) = stack.iter().find(|m| m.mode == MountMode::ReadWrite) {
+                if old_res.host_path.starts_with(&upper.host_path) {
+                    source_in_upper = true;
+                }
+            }
+        }
 
-        if source_is_readonly {
+        if !source_in_upper {
             // Manual copy-up (don't move out of RO layer!)
+            // Atomic Copy-Up: Copy to staging file, then rename.
+            let parent = new_res
+                .host_path
+                .parent()
+                .ok_or_else(|| io::Error::from_raw_os_error(libc::EINVAL))?;
+            let staging_name = format!(".mirage_tmp_rename_{}", pid);
+            let staging_path = parent.join(staging_name);
+
             let meta = fs::symlink_metadata(&old_res.host_path)?;
             if meta.file_type().is_symlink() {
                 let target = fs::read_link(&old_res.host_path)?;
                 #[cfg(unix)]
-                std::os::unix::fs::symlink(target, &new_res.host_path)?;
+                std::os::unix::fs::symlink(target, &staging_path)?;
             } else if meta.is_dir() {
-                self.copy_dir_recursive(&old_res.host_path, &new_res.host_path)?;
+                self.copy_dir_recursive(&old_res.host_path, &staging_path)?;
             } else {
-                fs::copy(&old_res.host_path, &new_res.host_path)?;
+                fs::copy(&old_res.host_path, &staging_path)?;
+            }
+
+            // Atomic rename from staging to target
+            if let Err(e) = fs::rename(&staging_path, &new_res.host_path) {
+                // Cleanup staging if rename fails
+                if meta.is_dir() {
+                    let _ = fs::remove_dir_all(&staging_path);
+                } else {
+                    let _ = fs::remove_file(&staging_path);
+                }
+                return Err(e);
             }
         } else {
             // Normal rename in Upper
@@ -1289,17 +1339,14 @@ impl VFS {
                 let reclen = arch_word_align(raw_reclen);
 
                 if (buf.len() + reclen) as u64 <= max_bytes {
-                    let guest_ino = if entry.host_dev == 0 && entry.host_ino == 0 {
-                        // Dummy inode for virtual entries: stable across calls
-                        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-                        std::hash::Hasher::write(&mut hasher, entry.name.as_bytes());
-                        std::hash::Hasher::finish(&hasher)
-                    } else {
-                        self.get_guest_inode(entry.host_dev, entry.host_ino)
-                    };
+                    let guest_ino = entry.guest_ino;
 
-                    session.current_offset += reclen as u64;
-
+                    // Linux dirent64 layout:
+                    // u64 d_ino
+                    // u64 d_off
+                    // u16 d_reclen
+                    // u8  d_type
+                    // char d_name[]
                     buf.extend_from_slice(&guest_ino.to_ne_bytes()); // d_ino
                     buf.extend_from_slice(&session.current_offset.to_ne_bytes()); // d_off
                     buf.extend_from_slice(&(reclen as u16).to_ne_bytes()); // d_reclen

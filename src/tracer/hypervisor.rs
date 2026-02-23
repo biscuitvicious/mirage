@@ -1512,12 +1512,21 @@ impl Hypervisor {
     }
 
     fn handle_stat_exit(&self, ctx: &mut ProcessContext, buf_ptr: u64) -> Result<()> {
-        let host_dev = ctx.tracee.memory.peek_word(buf_ptr)?;
-        let host_ino = ctx.tracee.memory.peek_word(buf_ptr + 8)?;
+        // Dynamically determine offsets to avoid fragility
+        let (dev_offset, ino_offset) = {
+            let st: libc::stat = unsafe { std::mem::zeroed() };
+            let base = &st as *const _ as usize;
+            let dev = (&st.st_dev as *const _ as usize) - base;
+            let ino = (&st.st_ino as *const _ as usize) - base;
+            (dev as u64, ino as u64)
+        };
+
+        let host_dev = ctx.tracee.memory.peek_word(buf_ptr + dev_offset)?;
+        let host_ino = ctx.tracee.memory.peek_word(buf_ptr + ino_offset)?;
 
         let guest_ino = self.vfs.get_guest_inode(host_dev, host_ino);
 
-        ctx.tracee.memory.poke_word(buf_ptr + 8, guest_ino)?;
+        ctx.tracee.memory.poke_word(buf_ptr + ino_offset, guest_ino)?;
         debug!(host_ino, guest_ino, "Virtualized stat inode");
         Ok(())
     }
