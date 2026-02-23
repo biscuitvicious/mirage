@@ -38,7 +38,11 @@ pub static ALPINE_ROOTFS: LazyLock<TempDir> = LazyLock::new(|| {
     }
 
     if !tar_path.exists() {
-        panic!("Alpine rootfs not found at {:?}", tar_path);
+        panic!(
+            "Alpine rootfs not found! Expected to find it at: {:?}\n\
+             Please ensure the file '{}' exists in tests/assets/.",
+            tar_path, tar_name
+        );
     }
 
     let status = Command::new("tar")
@@ -136,6 +140,25 @@ impl Gauntlet {
         self
     }
 
+    /// Add a read-only extra mount.
+    pub fn add_read_only_mount(mut self, guest_path: &str) -> Self {
+        let host_path = self
+            ._tmp
+            .path()
+            .join(format!("mount_{}", self.extra_mounts.len()));
+        let lower = host_path.join("lower");
+        // No upper/work needed for RO mount
+
+        fs::create_dir_all(&lower).unwrap();
+
+        self.extra_mounts.push(ExtraMount {
+            host_path,
+            guest_path: PathBuf::from(guest_path),
+            read_only: true,
+        });
+        self
+    }
+
     /// Check if this Gauntlet is configured as a "root jail" (mounting the root filesystem).
     /// This determines shell semantics: root jail = sh -i (login shell), pass-through = --keep-env (transparent).
     fn is_root_jail(&self) -> bool {
@@ -187,14 +210,16 @@ impl Gauntlet {
             args.push("-b".to_string());
             args.push(format!("{}:{}:ro", mount_lower.display(), mount_target));
 
-            // Extra upper
-            args.push("-b".to_string());
-            args.push(format!(
-                "{}:{}:rw:{}",
-                mount_upper.display(),
-                mount_target,
-                mount_work.display()
-            ));
+            // Extra upper (only if not read-only)
+            if !mount.read_only {
+                args.push("-b".to_string());
+                args.push(format!(
+                    "{}:{}:rw:{}",
+                    mount_upper.display(),
+                    mount_target,
+                    mount_work.display()
+                ));
+            }
         }
 
         args

@@ -1125,23 +1125,32 @@ fn test_gauntlet_cwd_priority() -> Result<()> {
 
 #[test]
 fn test_gauntlet_read_only_enforcement() -> Result<()> {
-    let g = Gauntlet::new();
+    // 1. Create a Gauntlet with a read-only mount at /work/ro_mount
+    let g = Gauntlet::new().add_read_only_mount("/work/ro_mount");
 
-    // 1. Mark a file as read-only in the upper layer (host-side)
-    let rw_file = g.upper.join("ro_file.txt");
-    fs::write(&rw_file, "original").unwrap();
+    // 2. Pre-populate the read-only mount with a file (in the lower layer)
+    // We access the backing store of the first extra mount
+    let mount_lower = g._tmp.path().join("mount_0/lower");
+    fs::create_dir_all(&mount_lower).unwrap();
+    fs::write(mount_lower.join("ro_file.txt"), "original").unwrap();
 
-    let mut perms = fs::metadata(&rw_file).unwrap().permissions();
-    perms.set_readonly(true);
-    fs::set_permissions(&rw_file, perms).unwrap();
+    // 3. Try to write to it from within the jail (guest-side)
+    // Since it is a read-only mount, any write attempt (open with O_WRONLY/O_RDWR/O_CREAT) should fail.
+    // We expect "Read-only file system" (EROFS) or "Permission denied" (EACCES) depending on how VFS handles it.
+    // Mirage VFS likely returns EROFS for write on RO mount.
+    let output = g.run_command("echo 'fail' > /work/ro_mount/ro_file.txt");
+    
+    assert_ne!(
+        output.exit_code, 0, 
+        "Write to read-only mount should fail. Output: {:?}", output
+    );
+    assert!(
+        output.stderr.contains("Read-only file system") || output.stderr.contains("Permission denied"),
+        "Expected EROFS or EACCES, got: {}", output.stderr
+    );
 
-    // 2. Try to write to it from within the jail (guest-side)
-    // Shell redirection (>) should fail with EACCES or equivalent
-    let output = g.run_command("echo 'fail' > /work/ro_file.txt");
-    assert_ne!(output.exit_code, 0, "Write to read-only file should fail");
-
-    // 3. Verify content remains unchanged
-    let content = fs::read_to_string(&rw_file).unwrap();
+    // 4. Verify content remains unchanged in the backing store
+    let content = fs::read_to_string(mount_lower.join("ro_file.txt")).unwrap();
     assert_eq!(content, "original");
 
     Ok(())
