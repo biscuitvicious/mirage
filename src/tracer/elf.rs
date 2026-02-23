@@ -22,14 +22,43 @@ pub fn read_elf_interp(binary_path: &Path) -> Result<Option<String>> {
         return Ok(None); // 32-bit not supported for now
     }
 
+    // Check endianness (EI_DATA)
+    let is_le = match header[5] {
+        1 => true,  // ELFDATA2LSB
+        2 => false, // ELFDATA2MSB
+        _ => return Ok(None),
+    };
+
+    let u16_from = |b: [u8; 2]| {
+        if is_le {
+            u16::from_le_bytes(b)
+        } else {
+            u16::from_be_bytes(b)
+        }
+    };
+    let u32_from = |b: [u8; 4]| {
+        if is_le {
+            u32::from_le_bytes(b)
+        } else {
+            u32::from_be_bytes(b)
+        }
+    };
+    let u64_from = |b: [u8; 8]| {
+        if is_le {
+            u64::from_le_bytes(b)
+        } else {
+            u64::from_be_bytes(b)
+        }
+    };
+
     // Get program header info
-    let phdr_offset = u64::from_le_bytes([
+    let phdr_offset = u64_from([
         header[32], header[33], header[34], header[35], header[36], header[37], header[38],
         header[39],
     ]);
 
-    let phdr_entry_size = u16::from_le_bytes([header[54], header[55]]) as usize;
-    let phdr_count = u16::from_le_bytes([header[56], header[57]]) as usize;
+    let phdr_entry_size = u16_from([header[54], header[55]]) as usize;
+    let phdr_count = u16_from([header[56], header[57]]) as usize;
 
     // Read program headers
     file.seek(SeekFrom::Start(phdr_offset))?;
@@ -39,14 +68,14 @@ pub fn read_elf_interp(binary_path: &Path) -> Result<Option<String>> {
         file.read_exact(&mut phdr)?;
 
         // PT_INTERP = 3
-        let p_type = u32::from_le_bytes([phdr[0], phdr[1], phdr[2], phdr[3]]);
+        let p_type = u32_from([phdr[0], phdr[1], phdr[2], phdr[3]]);
 
         if p_type == 3 {
             // Found PT_INTERP
-            let offset = u64::from_le_bytes([
+            let offset = u64_from([
                 phdr[8], phdr[9], phdr[10], phdr[11], phdr[12], phdr[13], phdr[14], phdr[15],
             ]);
-            let filesz = u64::from_le_bytes([
+            let filesz = u64_from([
                 phdr[32], phdr[33], phdr[34], phdr[35], phdr[36], phdr[37], phdr[38], phdr[39],
             ]);
 

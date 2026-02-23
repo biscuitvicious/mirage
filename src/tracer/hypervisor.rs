@@ -917,6 +917,7 @@ impl Hypervisor {
                         ctx.env.fd_dirty.insert(fd as u64);
                         // Only track directories - non-directory FDs can never be valid dirfds
                         // and tracking them causes path resolution bugs (e.g., /dev/pts/1)
+                        // TODO: host_path.is_dir() is a blocking I/O operation. Consider caching or using fstat.
                         if host_path.is_dir() {
                             ctx.env.fd_paths.insert(fd as u64, guest_path.clone());
                             info!(
@@ -1409,6 +1410,8 @@ impl Hypervisor {
 
             // Rewrite: loader becomes command, original binary becomes argv[0]
             // argv becomes: [original_binary_guest_path, original_argv[0], original_argv[1..]]
+            // NOTE: This assumes the hypervisor is active and will intercept the loader's
+            // subsequent open() call for argv[0] to redirect it to the host path if needed.
             let mut new_argv = vec![original_binary_guest_path];
             new_argv.extend(original_argv);
 
