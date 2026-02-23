@@ -1050,10 +1050,18 @@ impl VFS {
                         let _ = fs::remove_file(&old_res.host_path);
                     } else if meta.is_dir() {
                         self.copy_dir_recursive(&old_res.host_path, &new_res.host_path)?;
-                        let _ = fs::remove_dir_all(&old_res.host_path);
+                        if let Err(e) = fs::remove_dir_all(&old_res.host_path) {
+                            // Rollback: try to remove the copy we just made
+                            let _ = fs::remove_dir_all(&new_res.host_path);
+                            return Err(e);
+                        }
                     } else {
                         fs::copy(&old_res.host_path, &new_res.host_path)?;
-                        let _ = fs::remove_file(&old_res.host_path);
+                        if let Err(e) = fs::remove_file(&old_res.host_path) {
+                            // Rollback: try to remove the copy we just made
+                            let _ = fs::remove_file(&new_res.host_path);
+                            return Err(e);
+                        }
                     }
                 } else {
                     return Err(e);
