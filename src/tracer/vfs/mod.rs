@@ -1,11 +1,11 @@
 use nix::unistd::Pid;
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::fs::File;
+use std::fs::{self, File, OpenOptions};
+use std::io;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
-use std::{fs, io};
 use tracing::{debug, info, trace};
 
 use crate::types::arch_word_align;
@@ -121,6 +121,14 @@ impl VFS {
         if let Some(&guest_ino) = map.get(&(host_dev, host_ino)) {
             guest_ino
         } else {
+            // Simple cleanup mechanism to prevent unbounded growth
+            if map.len() > 100_000 {
+                tracing::warn!(
+                    "Inode map exceeded limit, clearing cache. Inode numbers may change."
+                );
+                map.clear();
+            }
+
             let mut next = self.next_inode.borrow_mut();
             let guest_ino = *next;
             *next += 1;
@@ -288,6 +296,24 @@ impl VFS {
         Ok(())
     }
 
+    fn atomic_create_in_upper<F>(
+        upper_dir: &Path,
+        name: &std::ffi::OsStr,
+        pid_str: &str,
+        create_fn: F,
+    ) -> io::Result<PathBuf>
+    where
+        F: FnOnce(&Path) -> io::Result<()>,
+    {
+        let target_path = upper_dir.join(name);
+        let staging_name = Self::generate_staging_name(".mirage_staging.", name, pid_str);
+        let staging_path = upper_dir.join(staging_name);
+
+        create_fn(&staging_path)?;
+        Self::atomic_install(&staging_path, &target_path)?;
+        Ok(target_path)
+    }
+
     /// Resolves the path component-by-component to strictly enforce jail boundaries. This prevents "wormhole" attacks where a symlink in the middle of a path points outside the jail.
     /// Resolves a guest path to a host path, handling layering, copy-up, and whiteouts.
     ///
@@ -336,7 +362,7 @@ impl VFS {
             normalize_path(&base.join(guest_path))
         };
 
-        const MAX_SYMLINKS: usize = 20;
+        const MAX_SYMLINKS: usize = 40;
         const MAX_DEPTH: usize = 255;
 
         // We resolve the path component by component to handle intermediate symlinks correctly.
@@ -477,7 +503,7 @@ impl VFS {
         stack: Vec<&MountEntry>,
         sub_path: &Path,
         op: FsOp,
-        workdir: Option<&MountEntry>,
+        _workdir: Option<&MountEntry>,
     ) -> io::Result<ResolutionResult> {
         if let Some(first_mount) = stack.first() {
             if first_mount.host_path.is_file() && !sub_path.as_os_str().is_empty() {
@@ -487,7 +513,11 @@ impl VFS {
 
         let sub_components: Vec<_> = sub_path.components().map(|c| c.as_os_str()).collect();
         if sub_components.is_empty() {
-            let path = if let Some(up) = stack.iter().find(|m| m.mode == MountMode::ReadWrite) {
+            let path = if let Some(up) = stack
+                .iter()
+                .filter(|m| m.mode == MountMode::ReadWrite)
+                .last()
+            {
                 up.host_path.clone()
             } else {
                 stack
@@ -556,48 +586,34 @@ impl VFS {
                 if wh_path.exists() {
                     if is_last && (op == FsOp::Mkdir) {
                         // PLANT-THEN-REVEAL RESURRECTION
-                        let target_path = current_upper_dir.join(comp);
-
-                        // 1. Create Staging
-                        let staging_name =
-                            Self::generate_staging_name(".mirage_staging.", comp, &pid_str);
-                        let staging_path = current_upper_dir.join(staging_name);
-
-                        fs::create_dir(&staging_path)?; // Create staging dir
-
-                        // 2. Plant Opaque Marker
-                        File::create(staging_path.join(".wh..wh..opq"))?;
-
-                        // 3. Rename Staging -> Target
-                        // Same directory, so rename is atomic and no EXDEV
-                        if let Err(e) = fs::rename(&staging_path, &target_path) {
-                            if !target_path.exists() {
-                                return Err(e);
-                            }
-                            let _ = fs::remove_dir_all(&staging_path);
-                        }
+                        let _ = Self::atomic_create_in_upper(
+                            &current_upper_dir,
+                            comp,
+                            &pid_str,
+                            |staging_path| {
+                                fs::create_dir(staging_path)?;
+                                File::create(staging_path.join(".wh..wh..opq"))?;
+                                Ok(())
+                            },
+                        )?;
 
                         // 4. Reveal (Remove Whiteout)
                         let _ = fs::remove_file(&wh_path);
                         is_resurrection = true;
                     } else if is_last && op == FsOp::Write {
                         // File resurrection
-                        let target_path = current_upper_dir.join(comp);
-
-                        // 1. Create Staging
-                        let staging_name =
-                            Self::generate_staging_name(".mirage_staging.", comp, &pid_str);
-                        let staging_path = current_upper_dir.join(staging_name);
-
-                        File::create(&staging_path)?;
-
-                        // 2. Rename Staging -> Target
-                        if let Err(e) = fs::rename(&staging_path, &target_path) {
-                            if !target_path.exists() {
-                                return Err(e);
-                            }
-                            let _ = fs::remove_file(&staging_path);
-                        }
+                        let _ = Self::atomic_create_in_upper(
+                            &current_upper_dir,
+                            comp,
+                            &pid_str,
+                            |staging_path| {
+                                OpenOptions::new()
+                                    .write(true)
+                                    .create_new(true)
+                                    .open(staging_path)?;
+                                Ok(())
+                            },
+                        )?;
 
                         // 3. Reveal (Remove Whiteout)
                         let _ = fs::remove_file(&wh_path);
@@ -719,20 +735,17 @@ impl VFS {
                     } else {
                         // File copy-up
                         let target_name = current_top.file_name().unwrap_or_default();
-                        let temp_name =
-                            Self::generate_staging_name(".mirage_tmp.", target_name, &pid_str);
+                        let parent = current_top.parent().expect("RW target must have parent");
 
-                        let temp_path = if let Some(wk) = workdir {
-                            wk.host_path.join(temp_name)
-                        } else {
-                            let parent = current_top
-                                .parent()
-                                .expect("RW target must have parent for copy-up");
-                            parent.join(temp_name)
-                        };
-
-                        fs::copy(&found_lower_path, &temp_path)?;
-                        Self::atomic_install(&temp_path, &current_top)?;
+                        let _ = Self::atomic_create_in_upper(
+                            parent,
+                            target_name,
+                            &pid_str,
+                            |staging_path| {
+                                fs::copy(&found_lower_path, staging_path)?;
+                                Ok(())
+                            },
+                        )?;
                     }
                 }
 
@@ -751,19 +764,16 @@ impl VFS {
                     wh_name.push(filename);
                     if let Some(parent) = current_top.parent() {
                         fs::create_dir_all(parent)?;
-                        let final_wh_path = parent.join(&wh_name);
 
-                        let temp_name =
-                            Self::generate_staging_name(".mirage_tmp_wh.", filename, &pid_str);
-
-                        let temp_path = if let Some(wk) = workdir {
-                            wk.host_path.join(temp_name)
-                        } else {
-                            parent.join(temp_name)
-                        };
-
-                        File::create(&temp_path)?;
-                        Self::atomic_install(&temp_path, &final_wh_path)?;
+                        let _ = Self::atomic_create_in_upper(
+                            parent,
+                            &wh_name,
+                            &pid_str,
+                            |staging_path| {
+                                File::create(staging_path)?;
+                                Ok(())
+                            },
+                        )?;
                     }
                 }
                 Ok(ResolutionResult {
@@ -1283,27 +1293,15 @@ impl VFS {
 
             if let Some(dirname) = guest_path.file_name() {
                 let wh_name = format!(".wh.{}", dirname.to_string_lossy());
-                let final_wh_path = parent_res.host_path.join(wh_name);
-
-                // Use a unique staging name (same pattern as other VFS ops)
-                let mut staging_name = std::ffi::OsString::from(".mirage_tmp_rmdir_wh.");
-                staging_name.push(dirname);
-                staging_name.push(".");
-                staging_name.push(pid.as_raw().to_string());
-                let staging_path = parent_res.host_path.join(staging_name);
-
-                fs::File::create(&staging_path)?;
-                if let Err(e) = fs::rename(&staging_path, &final_wh_path) {
-                    if e.raw_os_error() == Some(18) {
-                        let _ = fs::copy(&staging_path, &final_wh_path);
-                        let _ = fs::remove_file(&staging_path);
-                    } else {
-                        if !final_wh_path.exists() {
-                            return Err(e);
-                        }
-                        let _ = fs::remove_file(&staging_path);
-                    }
-                }
+                let _ = Self::atomic_create_in_upper(
+                    &parent_res.host_path,
+                    std::ffi::OsStr::new(&wh_name),
+                    &pid.as_raw().to_string(),
+                    |staging_path| {
+                        File::create(staging_path)?;
+                        Ok(())
+                    },
+                )?;
             }
         }
 
