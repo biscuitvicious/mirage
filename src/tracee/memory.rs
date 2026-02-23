@@ -1,7 +1,7 @@
 use libc;
+use nix::sys::uio::RemoteIoVec;
 use nix::sys::uio::process_vm_readv;
 use nix::sys::uio::process_vm_writev;
-use nix::sys::uio::RemoteIoVec;
 use nix::unistd::Pid;
 use std::io::IoSlice;
 use std::io::IoSliceMut;

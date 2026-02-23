@@ -280,7 +280,9 @@ impl VFS {
                     return Err(e);
                 }
                 let copy_result = fs::copy(staging_path, target_path);
-                if let Err(e) = fs::remove_file(staging_path) { tracing::warn!("Cleanup failed: {}", e); }
+                if let Err(e) = fs::remove_file(staging_path) {
+                    tracing::warn!("Cleanup failed: {}", e);
+                }
                 copy_result?;
             } else {
                 // Check if target exists now (race condition)
@@ -289,8 +291,12 @@ impl VFS {
                 }
                 // Cleanup
                 if staging_path.is_dir() {
-                    if let Err(e) = fs::remove_dir_all(staging_path) { tracing::warn!("Cleanup failed: {}", e); }
-                } else if let Err(e) = fs::remove_file(staging_path) { tracing::warn!("Cleanup failed: {}", e); }
+                    if let Err(e) = fs::remove_dir_all(staging_path) {
+                        tracing::warn!("Cleanup failed: {}", e);
+                    }
+                } else if let Err(e) = fs::remove_file(staging_path) {
+                    tracing::warn!("Cleanup failed: {}", e);
+                }
             }
         }
         Ok(())
@@ -311,7 +317,9 @@ impl VFS {
 
         create_fn(&staging_path)?;
         if let Err(e) = Self::atomic_install(&staging_path, &target_path) {
-            if let Err(e) = fs::remove_file(&staging_path) { tracing::warn!("Cleanup failed: {}", e); }
+            if let Err(e) = fs::remove_file(&staging_path) {
+                tracing::warn!("Cleanup failed: {}", e);
+            }
             return Err(e);
         }
         Ok(target_path)
@@ -540,19 +548,20 @@ impl VFS {
         op: FsOp,
     ) -> io::Result<ResolutionResult> {
         if let Some(first_mount) = stack.first()
-            && first_mount.host_path.is_file() && !sub_path.as_os_str().is_empty() {
-                return Err(io::Error::from_raw_os_error(libc::ENOTDIR));
-            }
+            && first_mount.host_path.is_file()
+            && !sub_path.as_os_str().is_empty()
+        {
+            return Err(io::Error::from_raw_os_error(libc::ENOTDIR));
+        }
 
         let sub_components: Vec<_> = sub_path.components().map(|c| c.as_os_str()).collect();
         if sub_components.is_empty() {
-            let path = if let Some(up) = stack
-                .iter().rfind(|m| m.mode == MountMode::ReadWrite)
-            {
+            let path = if let Some(up) = stack.iter().rfind(|m| m.mode == MountMode::ReadWrite) {
                 up.host_path.clone()
             } else {
                 stack
-                    .iter().rfind(|m| m.mode == MountMode::ReadOnly)
+                    .iter()
+                    .rfind(|m| m.mode == MountMode::ReadOnly)
                     .unwrap()
                     .host_path
                     .clone()
@@ -627,7 +636,9 @@ impl VFS {
                         )?;
 
                         // 4. Reveal (Remove Whiteout)
-                        if let Err(e) = fs::remove_file(&wh_path) { tracing::warn!("Cleanup failed: {}", e); }
+                        if let Err(e) = fs::remove_file(&wh_path) {
+                            tracing::warn!("Cleanup failed: {}", e);
+                        }
                         is_resurrection = true;
                     } else if is_last && op == FsOp::Write {
                         // File resurrection
@@ -645,7 +656,9 @@ impl VFS {
                         )?;
 
                         // 3. Reveal (Remove Whiteout)
-                        if let Err(e) = fs::remove_file(&wh_path) { tracing::warn!("Cleanup failed: {}", e); }
+                        if let Err(e) = fs::remove_file(&wh_path) {
+                            tracing::warn!("Cleanup failed: {}", e);
+                        }
 
                         is_resurrection = true;
                     } else {
@@ -707,12 +720,13 @@ impl VFS {
                         || op == FsOp::Mkdir
                         || op == FsOp::CopyUp
                         || op == FsOp::CheckWrite)
-                        && upper.is_none() {
-                            return Err(io::Error::new(
-                                io::ErrorKind::ReadOnlyFilesystem,
-                                "No writable layer",
-                            ));
-                        }
+                        && upper.is_none()
+                    {
+                        return Err(io::Error::new(
+                            io::ErrorKind::ReadOnlyFilesystem,
+                            "No writable layer",
+                        ));
+                    }
                     if op == FsOp::Read
                         && !current_top.exists()
                         && self.is_ancestor_of_mount(original_path)
@@ -737,11 +751,15 @@ impl VFS {
                 return Err(io::Error::from(io::ErrorKind::NotFound));
             }
 
-            if !is_last && (op == FsOp::Write || op == FsOp::Mkdir) && is_in_lower
-                && !current_top.as_os_str().is_empty() && !current_top.exists() {
-                    // Atomic directory creation (ignore if already exists)
-                    let _ = fs::create_dir(&current_top);
-                }
+            if !is_last
+                && (op == FsOp::Write || op == FsOp::Mkdir)
+                && is_in_lower
+                && !current_top.as_os_str().is_empty()
+                && !current_top.exists()
+            {
+                // Atomic directory creation (ignore if already exists)
+                let _ = fs::create_dir(&current_top);
+            }
         }
 
         if is_in_lower {
@@ -930,9 +948,10 @@ impl VFS {
     pub fn get_virtual_cwd(&self, pid: Pid) -> PathBuf {
         let cwd_link = format!("/proc/{}/cwd", pid);
         if let Ok(real_cwd) = fs::read_link(cwd_link)
-            && let Some(guest) = self.mask_path(&real_cwd) {
-                return guest;
-            }
+            && let Some(guest) = self.mask_path(&real_cwd)
+        {
+            return guest;
+        }
         PathBuf::from("/")
     }
 
@@ -974,35 +993,36 @@ impl VFS {
         // 1. Standard readdir if exists on host
         // We must resolve the guest path to its host equivalent before reading.
         if let Ok(res) = self.resolve(&guest_path, FsOp::Read, Symlinks::Follow, None)
-            && let Ok(dir) = fs::read_dir(&res.host_path) {
-                for entry in dir.flatten() {
-                    let name = entry.file_name().to_string_lossy().into_owned();
-                    // Filter out whiteout markers and internal files from host directory listing
-                    if name.starts_with(".wh.") || name.starts_with(".mirage_") {
-                        continue;
-                    }
-                    let ft = entry.file_type().ok();
-                    let d_type = if ft.map(|f| f.is_dir()).unwrap_or(false) {
-                        4
-                    } else {
-                        8
-                    };
-                    let meta = entry.metadata().ok();
-                    let host_dev = meta.as_ref().map(|m| m.dev()).unwrap_or(0);
-                    let host_ino = meta.as_ref().map(|m| m.ino()).unwrap_or(0);
-                    let guest_ino = self.get_guest_inode(host_dev, host_ino);
-                    entries.insert(
-                        name.clone(),
-                        DirEntry {
-                            name,
-                            d_type,
-                            host_dev,
-                            host_ino,
-                            guest_ino,
-                        },
-                    );
+            && let Ok(dir) = fs::read_dir(&res.host_path)
+        {
+            for entry in dir.flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                // Filter out whiteout markers and internal files from host directory listing
+                if name.starts_with(".wh.") || name.starts_with(".mirage_") {
+                    continue;
                 }
+                let ft = entry.file_type().ok();
+                let d_type = if ft.map(|f| f.is_dir()).unwrap_or(false) {
+                    4
+                } else {
+                    8
+                };
+                let meta = entry.metadata().ok();
+                let host_dev = meta.as_ref().map(|m| m.dev()).unwrap_or(0);
+                let host_ino = meta.as_ref().map(|m| m.ino()).unwrap_or(0);
+                let guest_ino = self.get_guest_inode(host_dev, host_ino);
+                entries.insert(
+                    name.clone(),
+                    DirEntry {
+                        name,
+                        d_type,
+                        host_dev,
+                        host_ino,
+                        guest_ino,
+                    },
+                );
             }
+        }
 
         // 2. Overlay injection
         if let Some((prefix, stack)) = self.find_mount_stack(&guest_path) {
@@ -1077,25 +1097,26 @@ impl VFS {
                 // Ensure it's a child mount, not the directory itself
                 if !rel.as_os_str().is_empty()
                     && let Some(comp) = rel.components().next()
-                        && let Component::Normal(c) = comp {
-                            let name = c.to_string_lossy().into_owned();
-                            // Virtual mount points take precedence over anything in the layers,
-                            // including whiteouts. If it's a mount point, we want it to be visible.
-                            if !entries.contains_key(&name) {
-                                let guest_ino = Self::fnv1a_hash(name.as_bytes());
+                    && let Component::Normal(c) = comp
+                {
+                    let name = c.to_string_lossy().into_owned();
+                    // Virtual mount points take precedence over anything in the layers,
+                    // including whiteouts. If it's a mount point, we want it to be visible.
+                    if !entries.contains_key(&name) {
+                        let guest_ino = Self::fnv1a_hash(name.as_bytes());
 
-                                entries.insert(
-                                    name.clone(),
-                                    DirEntry {
-                                        name,
-                                        d_type: 4,
-                                        host_dev: 0,
-                                        host_ino: 0,
-                                        guest_ino,
-                                    },
-                                );
-                            }
-                        }
+                        entries.insert(
+                            name.clone(),
+                            DirEntry {
+                                name,
+                                d_type: 4,
+                                host_dev: 0,
+                                host_ino: 0,
+                                guest_ino,
+                            },
+                        );
+                    }
+                }
             }
         }
 
@@ -1133,9 +1154,10 @@ impl VFS {
         if let Some((_, stack)) = self.find_mount_stack(old_guest) {
             // Find the upper layer (ReadWrite)
             if let Some(upper) = stack.iter().find(|m| m.mode == MountMode::ReadWrite)
-                && old_res.host_path.starts_with(&upper.host_path) {
-                    source_in_upper = true;
-                }
+                && old_res.host_path.starts_with(&upper.host_path)
+            {
+                source_in_upper = true;
+            }
         }
 
         if !source_in_upper {
@@ -1169,8 +1191,12 @@ impl VFS {
 
             if let Err(e) = copy_result {
                 if meta.is_dir() {
-                    if let Err(e) = fs::remove_dir_all(&staging_path) { tracing::warn!("Cleanup failed: {}", e); }
-                } else if let Err(e) = fs::remove_file(&staging_path) { tracing::warn!("Cleanup failed: {}", e); }
+                    if let Err(e) = fs::remove_dir_all(&staging_path) {
+                        tracing::warn!("Cleanup failed: {}", e);
+                    }
+                } else if let Err(e) = fs::remove_file(&staging_path) {
+                    tracing::warn!("Cleanup failed: {}", e);
+                }
                 return Err(e);
             }
 
@@ -1178,8 +1204,12 @@ impl VFS {
             if let Err(e) = fs::rename(&staging_path, &new_res.host_path) {
                 // Cleanup staging if rename fails
                 if meta.is_dir() {
-                    if let Err(e) = fs::remove_dir_all(&staging_path) { tracing::warn!("Cleanup failed: {}", e); }
-                } else if let Err(e) = fs::remove_file(&staging_path) { tracing::warn!("Cleanup failed: {}", e); }
+                    if let Err(e) = fs::remove_dir_all(&staging_path) {
+                        tracing::warn!("Cleanup failed: {}", e);
+                    }
+                } else if let Err(e) = fs::remove_file(&staging_path) {
+                    tracing::warn!("Cleanup failed: {}", e);
+                }
                 return Err(e);
             }
         } else {
@@ -1192,19 +1222,25 @@ impl VFS {
                         let target = fs::read_link(&old_res.host_path)?;
                         #[cfg(unix)]
                         std::os::unix::fs::symlink(target, &new_res.host_path)?;
-                        if let Err(e) = fs::remove_file(&old_res.host_path) { tracing::warn!("Cleanup failed: {}", e); }
+                        if let Err(e) = fs::remove_file(&old_res.host_path) {
+                            tracing::warn!("Cleanup failed: {}", e);
+                        }
                     } else if meta.is_dir() {
                         self.copy_dir_recursive(&old_res.host_path, &new_res.host_path)?;
                         if let Err(e) = fs::remove_dir_all(&old_res.host_path) {
                             // Rollback: try to remove the copy we just made
-                            if let Err(e) = fs::remove_dir_all(&new_res.host_path) { tracing::warn!("Cleanup failed: {}", e); }
+                            if let Err(e) = fs::remove_dir_all(&new_res.host_path) {
+                                tracing::warn!("Cleanup failed: {}", e);
+                            }
                             return Err(e);
                         }
                     } else {
                         fs::copy(&old_res.host_path, &new_res.host_path)?;
                         if let Err(e) = fs::remove_file(&old_res.host_path) {
                             // Rollback: try to remove the copy we just made
-                            if let Err(e) = fs::remove_file(&new_res.host_path) { tracing::warn!("Cleanup failed: {}", e); }
+                            if let Err(e) = fs::remove_file(&new_res.host_path) {
+                                tracing::warn!("Cleanup failed: {}", e);
+                            }
                             return Err(e);
                         }
                     }
@@ -1266,20 +1302,21 @@ impl VFS {
 
         for m in &self.mounts {
             if m.mode == MountMode::ReadWrite
-                && let Ok(sub) = guest_path.strip_prefix(&m.guest_path) {
-                    let candidate = m.host_path.join(sub);
-                    match &best_match {
-                        None => best_match = Some((m, candidate)),
-                        Some((best_m, _)) => {
-                            // Select deepest match
-                            if m.guest_path.components().count()
-                                > best_m.guest_path.components().count()
-                            {
-                                best_match = Some((m, candidate));
-                            }
+                && let Ok(sub) = guest_path.strip_prefix(&m.guest_path)
+            {
+                let candidate = m.host_path.join(sub);
+                match &best_match {
+                    None => best_match = Some((m, candidate)),
+                    Some((best_m, _)) => {
+                        // Select deepest match
+                        if m.guest_path.components().count()
+                            > best_m.guest_path.components().count()
+                        {
+                            best_match = Some((m, candidate));
                         }
                     }
                 }
+            }
         }
 
         let upper_path = if let Some((_, path)) = best_match {

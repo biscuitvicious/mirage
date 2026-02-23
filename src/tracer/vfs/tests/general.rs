@@ -210,8 +210,8 @@ fn test_vfs_transparent_relative_mount() -> io::Result<()> {
         Symlinks::Leave,
         None,
     )?; // Contextless default is /
-        // Wait, if no pid, resolve uses / as base.
-        // Let's simulate pid context
+    // Wait, if no pid, resolve uses / as base.
+    // Let's simulate pid context
 
     // We'll mock mask_path/get_virtual_cwd behavior in a real run,
     // but here we just check if the absolute resolution works.

@@ -8,10 +8,10 @@ use nix::unistd::Pid;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::error::Error;
 use std::ffi::CString;
-use std::os::unix::ffi::OsStrExt;
 use std::fmt::Debug;
 use std::fmt::Display;
 use std::io;
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use syscalls::Sysno;
 use syscalls::Sysno::*;
@@ -671,20 +671,26 @@ impl Hypervisor {
         // --- 3. CHDIR TRACKING ---
         // Save the original guest path for chdir BEFORE path rewriting
         if sysno == chdir
-            && let Some(rule) = AutoResolveConfig::get(sysno) {
-                let path_ptr = ctx.tracee.registers.entry.load()?.syscall.args[rule.arg_idx];
-                if path_ptr != 0
-                    && let Ok(path_str) = ctx.tracee.memory.peek_string(path_ptr) {
-                        match self.resolve_guest_path(ctx, &path_str, None) {
-                            Ok(guest_path) => {
-                                ctx.env.pending_chdir_path = Some(guest_path);
-                            }
-                            Err(e) => {
-                                tracing::warn!("Failed to resolve guest path for chdir ({}): {}", path_str, e);
-                            }
-                        }
+            && let Some(rule) = AutoResolveConfig::get(sysno)
+        {
+            let path_ptr = ctx.tracee.registers.entry.load()?.syscall.args[rule.arg_idx];
+            if path_ptr != 0
+                && let Ok(path_str) = ctx.tracee.memory.peek_string(path_ptr)
+            {
+                match self.resolve_guest_path(ctx, &path_str, None) {
+                    Ok(guest_path) => {
+                        ctx.env.pending_chdir_path = Some(guest_path);
                     }
+                    Err(e) => {
+                        tracing::warn!(
+                            "Failed to resolve guest path for chdir ({}): {}",
+                            path_str,
+                            e
+                        );
+                    }
+                }
             }
+        }
 
         // --- 4. PATH VIRTUALIZATION ---
         if let Some(mut rule) = AutoResolveConfig::get(sysno) {
@@ -921,90 +927,94 @@ impl Hypervisor {
             #[cfg(target_arch = "x86_64")]
             open => true,
             _ => false,
-        }
-            && let Some((guest_path, host_path)) = ctx.env.pending_open_path.take() {
-                let result = ctx.tracee.registers.exit.load()?.nix_result();
-                match result {
-                    Ok(fd) => {
-                        ctx.env.fd_dirty.insert(fd);
-                        // Only track directories - non-directory FDs can never be valid dirfds
-                        // and tracking them causes path resolution bugs (e.g., /dev/pts/1)
-                        // TODO: host_path.is_dir() is a blocking I/O operation. Consider caching or using fstat.
-                        if host_path.is_dir() {
-                            ctx.env.fd_paths.insert(fd, guest_path.clone());
-                            info!(
-                                fd,
-                                path = %guest_path.to_string_lossy(),
-                                "OPEN SUCCESS (directory tracked)"
-                            );
-                        } else {
-                            info!(
-                                fd,
-                                path = %guest_path.to_string_lossy(),
-                                "OPEN SUCCESS (file - not tracked)"
-                            );
-                        }
-                    }
-                    Err(errno) => {
-                        error!(
-                            %errno,
+        } && let Some((guest_path, host_path)) = ctx.env.pending_open_path.take()
+        {
+            let result = ctx.tracee.registers.exit.load()?.nix_result();
+            match result {
+                Ok(fd) => {
+                    ctx.env.fd_dirty.insert(fd);
+                    // Only track directories - non-directory FDs can never be valid dirfds
+                    // and tracking them causes path resolution bugs (e.g., /dev/pts/1)
+                    // TODO: host_path.is_dir() is a blocking I/O operation. Consider caching or using fstat.
+                    if host_path.is_dir() {
+                        ctx.env.fd_paths.insert(fd, guest_path.clone());
+                        info!(
+                            fd,
                             path = %guest_path.to_string_lossy(),
-                            "OPEN FAILED"
+                            "OPEN SUCCESS (directory tracked)"
+                        );
+                    } else {
+                        info!(
+                            fd,
+                            path = %guest_path.to_string_lossy(),
+                            "OPEN SUCCESS (file - not tracked)"
                         );
                     }
                 }
+                Err(errno) => {
+                    error!(
+                        %errno,
+                        path = %guest_path.to_string_lossy(),
+                        "OPEN FAILED"
+                    );
+                }
             }
+        }
 
         // GETCWD REWRITE
         if sysno == getcwd
-            && let Some((buf_addr, _size)) = ctx.env.getcwd_state.take() {
-                let result = ctx.tracee.registers.exit.load()?.nix_result();
-                if let Ok(_len) = result
-                    && let Ok(host_path) = ctx.tracee.memory.peek_string(buf_addr)
-                        && let Some(guest_path) = self.vfs.mask_path(Path::new(&host_path)) {
-                            let mut bytes = guest_path.to_string_lossy().into_owned().into_bytes();
-                            bytes.push(0);
+            && let Some((buf_addr, _size)) = ctx.env.getcwd_state.take()
+        {
+            let result = ctx.tracee.registers.exit.load()?.nix_result();
+            if let Ok(_len) = result
+                && let Ok(host_path) = ctx.tracee.memory.peek_string(buf_addr)
+                && let Some(guest_path) = self.vfs.mask_path(Path::new(&host_path))
+            {
+                let mut bytes = guest_path.to_string_lossy().into_owned().into_bytes();
+                bytes.push(0);
 
-                            ctx.tracee.memory.poke_bytes(buf_addr, &bytes)?;
+                ctx.tracee.memory.poke_bytes(buf_addr, &bytes)?;
 
-                            ctx.tracee
-                                .registers
-                                .exit
-                                .with(|r| r.result = Ok(bytes.len() as u64))?;
-                        }
+                ctx.tracee
+                    .registers
+                    .exit
+                    .with(|r| r.result = Ok(bytes.len() as u64))?;
             }
+        }
 
         // GETDENTS64 MERGING
         if sysno == getdents64
-            && let Some((fd, buf_addr, count)) = ctx.env.getdents_state.take() {
-                // Ensure we have a valid readdir session for this FD
-                if let Some(path) = ctx.env.fd_paths.get(&fd)
-                    && let Err(e) = self.vfs.ensure_readdir_session(ctx.pid, fd, path) {
-                        debug!(%e, fd, "Failed to ensure readdir session (not a directory?)");
-                    }
+            && let Some((fd, buf_addr, count)) = ctx.env.getdents_state.take()
+        {
+            // Ensure we have a valid readdir session for this FD
+            if let Some(path) = ctx.env.fd_paths.get(&fd)
+                && let Err(e) = self.vfs.ensure_readdir_session(ctx.pid, fd, path)
+            {
+                debug!(%e, fd, "Failed to ensure readdir session (not a directory?)");
+            }
 
-                if ctx.env.fd_paths.contains_key(&fd) {
-                    match self.vfs.read_readdir_session(ctx.pid, fd, count) {
-                        Ok((merged_buf, eof)) => {
-                            if !merged_buf.is_empty() {
-                                ctx.tracee.memory.poke_bytes(buf_addr, &merged_buf)?;
-                                ctx.tracee
-                                    .registers
-                                    .exit
-                                    .with(|r| r.result = Ok(merged_buf.len() as u64))?;
-                            } else if eof {
-                                ctx.tracee.registers.exit.with(|r| r.result = Ok(0))?;
-                            }
-                        }
-                        Err(_) => {
+            if ctx.env.fd_paths.contains_key(&fd) {
+                match self.vfs.read_readdir_session(ctx.pid, fd, count) {
+                    Ok((merged_buf, eof)) => {
+                        if !merged_buf.is_empty() {
+                            ctx.tracee.memory.poke_bytes(buf_addr, &merged_buf)?;
                             ctx.tracee
                                 .registers
                                 .exit
-                                .with(|r| r.result = Err(-(Errno::EINVAL as i32) as u64))?;
+                                .with(|r| r.result = Ok(merged_buf.len() as u64))?;
+                        } else if eof {
+                            ctx.tracee.registers.exit.with(|r| r.result = Ok(0))?;
                         }
+                    }
+                    Err(_) => {
+                        ctx.tracee
+                            .registers
+                            .exit
+                            .with(|r| r.result = Err(-(Errno::EINVAL as i32) as u64))?;
                     }
                 }
             }
+        }
 
         // CHDIR/FCHDIR TRACKING - Update CWD on successful exit
         if sysno == chdir {
@@ -1020,27 +1030,29 @@ impl Hypervisor {
             }
         }
         if sysno == fchdir
-            && let Ok(0) = info_result {
-                let fd = entry_args[0];
-                if let Some(path) = self.resolve_fd(ctx, fd) {
-                    let new_cwd = path.clone();
-                    info!(?new_cwd, "FCHDIR: Updating CWD");
-                    ctx.env.cwd = new_cwd;
-                    ctx.env.cwd_dirty = true;
-                } else {
-                    warn!(fd, "FCHDIR: Unknown FD path, ignoring CWD update");
-                }
+            && let Ok(0) = info_result
+        {
+            let fd = entry_args[0];
+            if let Some(path) = self.resolve_fd(ctx, fd) {
+                let new_cwd = path.clone();
+                info!(?new_cwd, "FCHDIR: Updating CWD");
+                ctx.env.cwd = new_cwd;
+                ctx.env.cwd_dirty = true;
+            } else {
+                warn!(fd, "FCHDIR: Unknown FD path, ignoring CWD update");
             }
+        }
 
         // FD TRACKING (Cleanup)
         if sysno == close
-            && let Ok(0) = info_result {
-                let fd = entry_args[0];
-                ctx.env.fd_dirty.insert(fd);
-                if ctx.env.fd_paths.remove(&fd).is_some() {
-                    self.vfs.close_readdir_session(ctx.pid, fd);
-                }
+            && let Ok(0) = info_result
+        {
+            let fd = entry_args[0];
+            ctx.env.fd_dirty.insert(fd);
+            if ctx.env.fd_paths.remove(&fd).is_some() {
+                self.vfs.close_readdir_session(ctx.pid, fd);
             }
+        }
 
         // FD DUPLICATION TRACKING
         // dup, dup2, dup3
@@ -1049,46 +1061,48 @@ impl Hypervisor {
         #[cfg(target_arch = "aarch64")]
         let is_dup_op = sysno == dup || sysno == dup3;
 
-        if is_dup_op
-            && let Ok(new_fd) = info_result {
-                ctx.env.fd_dirty.insert(new_fd);
-                let old_fd = entry_args[0];
-                if let Some(path) = self.resolve_fd(ctx, old_fd) {
-                    info!(old_fd, new_fd, ?path, "DUP: Tracking duplicated FD");
-                    ctx.env.fd_paths.insert(new_fd, path);
-                }
+        if is_dup_op && let Ok(new_fd) = info_result {
+            ctx.env.fd_dirty.insert(new_fd);
+            let old_fd = entry_args[0];
+            if let Some(path) = self.resolve_fd(ctx, old_fd) {
+                info!(old_fd, new_fd, ?path, "DUP: Tracking duplicated FD");
+                ctx.env.fd_paths.insert(new_fd, path);
             }
+        }
 
         // STAT VIRTUALIZATION (Inode Rewriting)
         if let Some(buf_ptr) = ctx.env.pending_stat_ptr.take()
-            && let Ok(0) = info_result {
-                self.handle_stat_exit(ctx, buf_ptr)?;
-            }
+            && let Ok(0) = info_result
+        {
+            self.handle_stat_exit(ctx, buf_ptr)?;
+        }
 
         if let Some(buf_ptr) = ctx.env.pending_statx_ptr.take()
-            && let Ok(0) = info_result {
-                self.handle_statx_exit(ctx, buf_ptr)?;
-            }
+            && let Ok(0) = info_result
+        {
+            self.handle_statx_exit(ctx, buf_ptr)?;
+        }
 
         // fcntl (F_DUPFD, F_DUPFD_CLOEXEC)
         if sysno == fcntl
-            && let Ok(new_fd) = info_result {
-                let old_fd = entry_args[0];
-                let cmd = entry_args[1] as i32;
+            && let Ok(new_fd) = info_result
+        {
+            let old_fd = entry_args[0];
+            let cmd = entry_args[1] as i32;
 
-                // specific magic constants for Linux
-                // F_DUPFD = 0
-                // F_DUPFD_CLOEXEC = 1030
-                let is_dup = cmd == libc::F_DUPFD || cmd == libc::F_DUPFD_CLOEXEC;
+            // specific magic constants for Linux
+            // F_DUPFD = 0
+            // F_DUPFD_CLOEXEC = 1030
+            let is_dup = cmd == libc::F_DUPFD || cmd == libc::F_DUPFD_CLOEXEC;
 
-                if is_dup {
-                    ctx.env.fd_dirty.insert(new_fd);
-                    if let Some(path) = self.resolve_fd(ctx, old_fd) {
-                        info!(old_fd, new_fd, ?path, "FCNTL DUP: Tracking duplicated FD");
-                        ctx.env.fd_paths.insert(new_fd, path);
-                    }
+            if is_dup {
+                ctx.env.fd_dirty.insert(new_fd);
+                if let Some(path) = self.resolve_fd(ctx, old_fd) {
+                    info!(old_fd, new_fd, ?path, "FCNTL DUP: Tracking duplicated FD");
+                    ctx.env.fd_paths.insert(new_fd, path);
                 }
             }
+        }
 
         Ok(())
     }
@@ -1103,11 +1117,12 @@ impl Hypervisor {
         // Fallback to procfs if not in cache
         let fd_link = format!("/proc/{}/fd/{}", ctx.pid, fd);
         if let Ok(host_path) = std::fs::read_link(fd_link)
-            && let Some(guest_path) = self.vfs.mask_path(&host_path) {
-                // Update cache
-                ctx.env.fd_paths.insert(fd, guest_path.clone());
-                return Some(guest_path);
-            }
+            && let Some(guest_path) = self.vfs.mask_path(&host_path)
+        {
+            // Update cache
+            ctx.env.fd_paths.insert(fd, guest_path.clone());
+            return Some(guest_path);
+        }
 
         None
     }
@@ -1282,7 +1297,9 @@ impl Hypervisor {
             if result == 0 {
                 ctx.suppress_syscall(sysno, Ok(0))?;
             } else {
-                let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(libc::EACCES);
+                let errno = std::io::Error::last_os_error()
+                    .raw_os_error()
+                    .unwrap_or(libc::EACCES);
                 ctx.suppress_syscall(sysno, Err(errno as u64))?;
             }
             return Ok(());

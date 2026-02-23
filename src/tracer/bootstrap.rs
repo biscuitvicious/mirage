@@ -358,11 +358,11 @@ impl BootstrapForkParent {
                 break None; // SUCCESS: Pipe closed by CLOEXEC
             } else if bytes == -1
                 && Errno::last() == Errno::EAGAIN
-                    && let Ok(WaitStatus::Exited(_, _)) | Ok(WaitStatus::Signaled(_, _, _)) =
-                        wait::waitpid(child, Some(WaitPidFlag::WNOHANG))
-                    {
-                        return Err(anyhow!(Errno::last()).context("Child died during startup"));
-                    }
+                && let Ok(WaitStatus::Exited(_, _)) | Ok(WaitStatus::Signaled(_, _, _)) =
+                    wait::waitpid(child, Some(WaitPidFlag::WNOHANG))
+            {
+                return Err(anyhow!(Errno::last()).context("Child died during startup"));
+            }
 
             attempts += 1;
             if attempts > 100 {
