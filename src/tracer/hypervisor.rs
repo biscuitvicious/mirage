@@ -709,16 +709,38 @@ impl Hypervisor {
                 }
             }
 
-            // Detect fstatat symlink behavior: if AT_SYMLINK_NOFOLLOW is NOT set,
-            // we must follow symlinks (stat behavior). The default rule assumes lstat (Leave).
+            // Detect symlink behavior based on flags
+            // fstatat/newfstatat: arg[3]
+            // statx: arg[2]
+            // utimensat: arg[3]
+
             #[cfg(target_arch = "aarch64")]
             let is_fstatat = sysno == fstatat;
             #[cfg(target_arch = "x86_64")]
             let is_fstatat = sysno == newfstatat;
 
+            let is_statx = sysno == statx;
+            let is_utimensat = sysno == utimensat;
+
             if is_fstatat {
                 let flags = ctx.tracee.registers.entry.load()?.syscall.args[3];
                 if (flags & libc::AT_SYMLINK_NOFOLLOW as u64) == 0 {
+                    rule.symlinks = Symlinks::Follow;
+                } else {
+                    rule.symlinks = Symlinks::Leave;
+                }
+            } else if is_statx {
+                let flags = ctx.tracee.registers.entry.load()?.syscall.args[2];
+                if (flags & libc::AT_SYMLINK_NOFOLLOW as u64) == 0 {
+                    rule.symlinks = Symlinks::Follow;
+                } else {
+                    rule.symlinks = Symlinks::Leave;
+                }
+            } else if is_utimensat {
+                let flags = ctx.tracee.registers.entry.load()?.syscall.args[3];
+                if (flags & libc::AT_SYMLINK_NOFOLLOW as u64) != 0 {
+                    rule.symlinks = Symlinks::Leave;
+                } else {
                     rule.symlinks = Symlinks::Follow;
                 }
             }

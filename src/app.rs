@@ -1,4 +1,4 @@
-use anyhow::{Context, Result, bail};
+use anyhow::{bail, Context, Result};
 use clap::Parser;
 use std::fs::File;
 use std::path::{Path, PathBuf};
@@ -7,7 +7,7 @@ use tracing::info;
 
 use crate::tracer::vfs::MountEntry;
 use crate::{
-    config::{Config, verbose::Verbose},
+    config::{verbose::Verbose, Config},
     tracer::{
         bootstrap::Bootstrap,
         hypervisor::Hypervisor,
@@ -120,10 +120,10 @@ fn parse_mounts(
     while i < args.len() {
         let arg = &args[i];
         if arg == "-s" || arg == "--system" {
-            raw_sequence.push("system".to_string());
+            raw_sequence.push(("system".to_string(), true));
         } else if arg == "-b" || arg == "--bind" {
             if i + 1 < args.len() {
-                raw_sequence.push(args[i + 1].clone());
+                raw_sequence.push((args[i + 1].clone(), false));
                 i += 1;
             }
         }
@@ -131,7 +131,7 @@ fn parse_mounts(
     }
 
     let mut mount_specs: Vec<(PathBuf, PathBuf, MountMode, Option<Arc<File>>)> = Vec::new();
-    for entry in &raw_sequence {
+    for (entry, is_system) in &raw_sequence {
         let specs_to_parse = if entry == "system" {
             vec![
                 "/dev::rw".to_string(),
@@ -167,9 +167,10 @@ fn parse_mounts(
                         let anchor = match File::open(&canonical_host) {
                             Ok(f) => Some(Arc::new(f)),
                             Err(e) => {
-                                if canonical_host.starts_with("/dev")
-                                    || canonical_host.starts_with("/proc")
-                                    || canonical_host.starts_with("/sys")
+                                if *is_system
+                                    && (canonical_host.starts_with("/dev")
+                                        || canonical_host.starts_with("/proc")
+                                        || canonical_host.starts_with("/sys"))
                                 {
                                     tracing::warn!(
                                         ?canonical_host,

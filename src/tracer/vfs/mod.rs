@@ -251,6 +251,16 @@ impl VFS {
     // ================================================================================================
 
     /// Resolves the path component-by-component to strictly enforce jail boundaries. This prevents "wormhole" attacks where a symlink in the middle of a path points outside the jail.
+    /// Resolves a guest path to a host path, handling layering, copy-up, and whiteouts.
+    ///
+    /// # Side Effects
+    ///
+    /// WARNING: This function performs filesystem mutations when `op` implies writing or deleting.
+    /// - `FsOp::Write` / `FsOp::Mkdir`: May trigger copy-up from lower layers to upper layer.
+    /// - `FsOp::Delete`: May create whiteout files in the upper layer.
+    ///
+    /// Do not call this function with mutating operations unless you intend to perform the mutation.
+    /// For checking existence or permissions without mutation, use `FsOp::Read`.
     pub fn resolve(
         &self,
         guest_path: &Path,
