@@ -163,7 +163,7 @@ Prefer `crate::tracer::vfs::VFS` over adding `use crate::tracer::vfs::*;`
 | Variables | snake_case | `guest_path`, `mount_specs` |
 | Functions | snake_case | `resolve_path()`, `add_mount()` |
 | Structs/Enums | PascalCase | `MountEntry`, `FsOp::Read` |
-| Constants | SCREAMING_SNAKE | `MAX_SYMLINKS = 20` |
+| Constants | SCREAMING_SNAKE | `MAX_SYMLINKS = 40` |
 | Types | PascalCase | `PathBuf`, `Result<T>` |
 | Traits | PascalCase | `Service` (with Service! macro) |
 | Private fields | snake_case | `pub guest_path: PathBuf` |

@@ -1,8 +1,10 @@
+use lru::LruCache;
 use nix::unistd::Pid;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io;
+use std::num::NonZeroUsize;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
@@ -64,7 +66,7 @@ pub struct VFS {
     pub mounts: Vec<MountEntry>,
     pub readdir_sessions: RefCell<HashMap<(Pid, u64), ReaddirSession>>,
     /// Maps (host_dev, host_ino) pairs to stable guest inode numbers. Essential for maintaining inode consistency across VFS operations.
-    pub inode_map: RefCell<HashMap<(u64, u64), u64>>,
+    pub inode_map: RefCell<LruCache<(u64, u64), u64>>,
     pub next_inode: RefCell<u64>,
 }
 
@@ -111,7 +113,7 @@ impl VFS {
         Self {
             mounts: Vec::new(),
             readdir_sessions: RefCell::new(HashMap::new()),
-            inode_map: RefCell::new(HashMap::new()),
+            inode_map: RefCell::new(LruCache::new(NonZeroUsize::new(100_000).unwrap())),
             next_inode: RefCell::new(1000), // Start guest inodes at 1000
         }
     }
@@ -121,18 +123,10 @@ impl VFS {
         if let Some(&guest_ino) = map.get(&(host_dev, host_ino)) {
             guest_ino
         } else {
-            // Simple cleanup mechanism to prevent unbounded growth
-            if map.len() > 100_000 {
-                tracing::warn!(
-                    "Inode map exceeded limit, clearing cache. Inode numbers may change."
-                );
-                map.clear();
-            }
-
             let mut next = self.next_inode.borrow_mut();
             let guest_ino = *next;
             *next += 1;
-            map.insert((host_dev, host_ino), guest_ino);
+            map.put((host_dev, host_ino), guest_ino);
             guest_ino
         }
     }
@@ -385,12 +379,41 @@ impl VFS {
 
             loop {
                 // Resolve the current prefix
-                let res = self.resolve_prefix(
-                    &resolved_guest,
-                    guest_path,
-                    if is_last { op } else { FsOp::Read },
-                    pid,
-                )?;
+                // Strategy: Use Read first to avoid side effects (copy-up) on symlinks if we are following them.
+                // If it turns out to be a non-symlink (or doesn't exist) and we needed Write, we re-resolve.
+                let first_op = if is_last && symlinks == Symlinks::Leave {
+                    op
+                } else {
+                    FsOp::Read
+                };
+
+                let mut res = self.resolve_prefix(&resolved_guest, guest_path, first_op, pid);
+
+                // If we used Read but needed Write/Delete/etc, check if we need to upgrade
+                if is_last && symlinks == Symlinks::Follow && op != FsOp::Read {
+                    let needs_upgrade = match &res {
+                        Ok(r) => {
+                            // If it exists, check if it's a symlink
+                            if let Ok(meta) = fs::symlink_metadata(&r.host_path) {
+                                !meta.file_type().is_symlink()
+                            } else {
+                                // Metadata failed (race?), try upgrade to be safe
+                                true
+                            }
+                        }
+                        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                            // Doesn't exist, so we might be creating
+                            true
+                        }
+                        _ => false,
+                    };
+
+                    if needs_upgrade {
+                        res = self.resolve_prefix(&resolved_guest, guest_path, op, pid);
+                    }
+                }
+
+                let res = res?;
 
                 // If it's a virtual ancestor or doesn't exist on host, we can't check for symlinks
                 // Note: use symlink_metadata to check existence because exists() follows symlinks

@@ -94,7 +94,9 @@ impl ProcessInitPacker {
     }
 
     pub fn index_table_size(&self) -> usize {
-        (self.args.len() + 1 + self.env.len() + 1) * 8
+        let size = (self.args.len() + 1 + self.env.len() + 1) * 8;
+        // Align to 16 bytes for AArch64 compliance
+        (size + 15) & !15
     }
 
     pub fn string_area_size(&self) -> usize {
@@ -207,7 +209,8 @@ mod tests {
         .unwrap();
 
         let raw_size = 5 * 8;
-        let expected = raw_size;
+        // Aligned to 16 bytes: 40 -> 48
+        let expected = (raw_size + 15) & !15;
 
         assert_eq!(packer.index_table_size(), expected);
     }
