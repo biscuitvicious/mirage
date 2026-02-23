@@ -237,15 +237,17 @@ impl ProcessContext {
 pub struct Hypervisor {
     vfs: VFS,
     processes: HashMap<Pid, ProcessContext>,
+    root_pid: Pid,
 }
 
 impl Hypervisor {
     pub fn new(handover: BootstrapHandover) -> Self {
         let BootstrapHandover { vfs, root_child } = handover;
+        let root_pid = root_child.pid;
 
         let processes = HashMap::from([(root_child.pid, root_child)]);
 
-        Self { vfs, processes }
+        Self { vfs, processes, root_pid }
     }
 
     pub fn run(&mut self) -> Result<i32> {
@@ -255,12 +257,7 @@ impl Hypervisor {
         info!("Bootstrapping...");
 
         // Kickstart all initial processes (currently just the root)
-        let root_pid = self
-            .processes
-            .keys()
-            .next()
-            .cloned()
-            .expect("No root process");
+        let root_pid = self.root_pid;
         for ctx in self.processes.values_mut() {
             let options = ptrace::Options::PTRACE_O_EXITKILL
                 | ptrace::Options::PTRACE_O_TRACESYSGOOD
@@ -297,8 +294,10 @@ impl Hypervisor {
 
             if let Some(pid) = wait_status.pid() {
                 if pid == root_pid {
-                    if let WaitStatus::Exited(_, code) = wait_status {
-                        root_exit_code = code;
+                    match wait_status {
+                        WaitStatus::Exited(_, code) => root_exit_code = code,
+                        WaitStatus::Signaled(_, sig, _) => root_exit_code = 128 + sig as i32,
+                        _ => {}
                     }
                 }
 
@@ -1321,12 +1320,20 @@ impl Hypervisor {
         let command_path = ctx.tracee.memory.peek_string(command_path_ptr)?;
         info!(%command_path, "Original execve command path");
 
-        let resolved_command_path = self.vfs.resolve(
+        let resolved_command_path = match self.vfs.resolve(
             Path::new(&command_path),
             FsOp::Read,
             Symlinks::Follow,
             Some(ctx.pid),
-        )?;
+        ) {
+            Ok(p) => p,
+            Err(e) => {
+                let errno = Self::map_vfs_error(&e);
+                debug!(?command_path, errno, "Failed to resolve execve path");
+                ctx.suppress_syscall(sysno, Err(errno as u64))?;
+                return Ok(());
+            }
+        };
         info!(?resolved_command_path, "Resolved execve command path");
 
         if resolved_command_path.suppress_syscall {
