@@ -34,7 +34,7 @@ pub struct AutoResolveConfig {
 
 impl AutoResolveConfig {
     pub fn get(syscall: Sysno) -> Option<AutoResolveRule> {
-        (*AUTO_RESOLVE_RULES)
+        AUTO_RESOLVE_RULES
             .assigned_rules
             .iter()
             .find(|a| a.assignments.contains(&syscall))
@@ -42,7 +42,7 @@ impl AutoResolveConfig {
     }
 }
 
-pub const AUTO_RESOLVE_RULES: LazyLock<AutoResolveConfig> = LazyLock::new(|| {
+pub static AUTO_RESOLVE_RULES: LazyLock<AutoResolveConfig> = LazyLock::new(|| {
     let idx_0_read_only_follow_symlinks = AutoResolveRule {
         arg_idx: 0,
         dirfd_idx: None,

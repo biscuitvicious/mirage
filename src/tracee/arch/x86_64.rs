@@ -106,7 +106,7 @@ impl NativeRegisters {
 
         // Note: we usually don't touch rax at entry unless
         // we are skipping the syscall (setting nr to -1)
-        self.rax = regs.result.map_or_else(|e| -(e as i64) as u64, |v| v);
+        self.rax = regs.result.unwrap_or_else(|e| -(e as i64) as u64);
 
         self.rip = regs.state.pc;
         self.rsp = regs.state.sp;
@@ -114,7 +114,7 @@ impl NativeRegisters {
 
     pub fn sync_exit(&mut self, regs: Registers<SyscallExit>) {
         // At exit, we only care about the return value and potential PC/SP changes
-        self.rax = regs.result.map_or_else(|e| -(e as i64) as u64, |v| v);
+        self.rax = regs.result.unwrap_or_else(|e| -(e as i64) as u64);
         self.orig_rax = regs.syscall.nr;
 
         self.rip = regs.state.pc;

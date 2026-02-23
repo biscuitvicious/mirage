@@ -342,13 +342,15 @@ impl Hypervisor {
                 Err(e) => {
                     // If ESRCH, the process is already gone — no action needed.
                     if e.downcast_ref::<nix::Error>()
-                        .map_or(false, |err| *err == nix::Error::ESRCH)
+                        .is_some_and(|err| *err == nix::Error::ESRCH)
                     {
                         debug!(?pid, "Resume failed with ESRCH. Process already gone.");
                     } else {
                         error!(error = ?e, "Failed to resume process. Force-resuming with SIGKILL.");
                         // ptrace::cont delivers the signal AND resumes execution
-                        let _ = ptrace::cont(pid, Signal::SIGKILL);
+                        if let Err(e) = ptrace::cont(pid, Signal::SIGKILL) {
+                            tracing::warn!("Failed to deliver SIGKILL to {}: {}", pid, e);
+                        }
                     }
                 }
             },
@@ -362,7 +364,7 @@ impl Hypervisor {
                 // otherwise the process hangs forever as a zombie.
                 let is_eio = e
                     .downcast_ref::<nix::Error>()
-                    .map_or(false, |err| *err == nix::Error::EIO);
+                    .is_some_and(|err| *err == nix::Error::EIO);
 
                 if is_eio {
                     // EIO means the process is likely exiting or gone.
@@ -382,8 +384,12 @@ impl Hypervisor {
 
                 error!(error = ?e, "Error handling wait status. Resuming + killing.");
                 // Resume first so the pending SIGKILL is actually delivered.
-                let _ = ptrace::syscall(pid, None);
-                let _ = kill(pid, Signal::SIGKILL);
+                if let Err(e) = ptrace::syscall(pid, None) {
+                    tracing::warn!("Failed to resume process {}: {}", pid, e);
+                }
+                if let Err(e) = kill(pid, Signal::SIGKILL) {
+                    tracing::warn!("Failed to deliver SIGKILL to {}: {}", pid, e);
+                }
                 // Don't propagate: let the main loop continue to drain other children.
                 warn!(?pid, "Process killed after error. Continuing.");
             }
@@ -512,7 +518,7 @@ impl Hypervisor {
                                         // but preserving the parent's address/size (since fork duplicates address space)
                                         if let Some(parent_scratch) = &ctx.scratch_area {
                                             child_ctx.scratch_area = Some(TracerScratchArea::new(
-                                                child_ctx.tracee.clone(),
+                                                child_ctx.tracee,
                                                 parent_scratch.address,
                                                 parent_scratch.size,
                                             ));
@@ -642,7 +648,9 @@ impl Hypervisor {
         // Greedily allocate a scratch area as soon as possible, to prevent us ending up in
         // a situation where we must have one but our current state is too delicate to allocate one.
         // This happens, for example, when handling an execve syscall after a fork.
-        let needs_scratch = true; //Sorry but this does not work: AutoResolveConfig::get(sysno).is_some() || sysno == execve;
+        // We allocate scratch unconditionally right now because relying solely on path-resolving
+        // syscalls misses corner cases like execve after fork.
+        let needs_scratch = true;
         if needs_scratch && ctx.scratch_area.is_none() && ctx.env.pending_mmap_injection.is_none() {
             info!(%sysno, "No scratch area allocated yet, greedily injecting mmap.");
             ctx.inject_mmap(TracerScratchArea::DEFAULT_SIZE, SyscallBoundary::Entry)?;
@@ -662,18 +670,21 @@ impl Hypervisor {
 
         // --- 3. CHDIR TRACKING ---
         // Save the original guest path for chdir BEFORE path rewriting
-        if sysno == chdir {
-            if let Some(rule) = AutoResolveConfig::get(sysno) {
+        if sysno == chdir
+            && let Some(rule) = AutoResolveConfig::get(sysno) {
                 let path_ptr = ctx.tracee.registers.entry.load()?.syscall.args[rule.arg_idx];
-                if path_ptr != 0 {
-                    if let Ok(path_str) = ctx.tracee.memory.peek_string(path_ptr) {
-                        if let Ok(guest_path) = self.resolve_guest_path(ctx, &path_str, None) {
-                            ctx.env.pending_chdir_path = Some(guest_path);
+                if path_ptr != 0
+                    && let Ok(path_str) = ctx.tracee.memory.peek_string(path_ptr) {
+                        match self.resolve_guest_path(ctx, &path_str, None) {
+                            Ok(guest_path) => {
+                                ctx.env.pending_chdir_path = Some(guest_path);
+                            }
+                            Err(e) => {
+                                tracing::warn!("Failed to resolve guest path for chdir ({}): {}", path_str, e);
+                            }
                         }
                     }
-                }
             }
-        }
 
         // --- 4. PATH VIRTUALIZATION ---
         if let Some(mut rule) = AutoResolveConfig::get(sysno) {
@@ -910,17 +921,17 @@ impl Hypervisor {
             #[cfg(target_arch = "x86_64")]
             open => true,
             _ => false,
-        } {
-            if let Some((guest_path, host_path)) = ctx.env.pending_open_path.take() {
+        }
+            && let Some((guest_path, host_path)) = ctx.env.pending_open_path.take() {
                 let result = ctx.tracee.registers.exit.load()?.nix_result();
                 match result {
                     Ok(fd) => {
-                        ctx.env.fd_dirty.insert(fd as u64);
+                        ctx.env.fd_dirty.insert(fd);
                         // Only track directories - non-directory FDs can never be valid dirfds
                         // and tracking them causes path resolution bugs (e.g., /dev/pts/1)
                         // TODO: host_path.is_dir() is a blocking I/O operation. Consider caching or using fstat.
                         if host_path.is_dir() {
-                            ctx.env.fd_paths.insert(fd as u64, guest_path.clone());
+                            ctx.env.fd_paths.insert(fd, guest_path.clone());
                             info!(
                                 fd,
                                 path = %guest_path.to_string_lossy(),
@@ -943,15 +954,14 @@ impl Hypervisor {
                     }
                 }
             }
-        }
 
         // GETCWD REWRITE
-        if sysno == getcwd {
-            if let Some((buf_addr, _size)) = ctx.env.getcwd_state.take() {
+        if sysno == getcwd
+            && let Some((buf_addr, _size)) = ctx.env.getcwd_state.take() {
                 let result = ctx.tracee.registers.exit.load()?.nix_result();
-                if let Ok(_len) = result {
-                    if let Ok(host_path) = ctx.tracee.memory.peek_string(buf_addr) {
-                        if let Some(guest_path) = self.vfs.mask_path(Path::new(&host_path)) {
+                if let Ok(_len) = result
+                    && let Ok(host_path) = ctx.tracee.memory.peek_string(buf_addr)
+                        && let Some(guest_path) = self.vfs.mask_path(Path::new(&host_path)) {
                             let mut bytes = guest_path.to_string_lossy().into_owned().into_bytes();
                             bytes.push(0);
 
@@ -962,20 +972,16 @@ impl Hypervisor {
                                 .exit
                                 .with(|r| r.result = Ok(bytes.len() as u64))?;
                         }
-                    }
-                }
             }
-        }
 
         // GETDENTS64 MERGING
-        if sysno == getdents64 {
-            if let Some((fd, buf_addr, count)) = ctx.env.getdents_state.take() {
+        if sysno == getdents64
+            && let Some((fd, buf_addr, count)) = ctx.env.getdents_state.take() {
                 // Ensure we have a valid readdir session for this FD
-                if let Some(path) = ctx.env.fd_paths.get(&fd) {
-                    if let Err(e) = self.vfs.ensure_readdir_session(ctx.pid, fd, path) {
+                if let Some(path) = ctx.env.fd_paths.get(&fd)
+                    && let Err(e) = self.vfs.ensure_readdir_session(ctx.pid, fd, path) {
                         debug!(%e, fd, "Failed to ensure readdir session (not a directory?)");
                     }
-                }
 
                 if ctx.env.fd_paths.contains_key(&fd) {
                     match self.vfs.read_readdir_session(ctx.pid, fd, count) {
@@ -999,7 +1005,6 @@ impl Hypervisor {
                     }
                 }
             }
-        }
 
         // CHDIR/FCHDIR TRACKING - Update CWD on successful exit
         if sysno == chdir {
@@ -1014,8 +1019,8 @@ impl Hypervisor {
                 ctx.env.pending_chdir_path = None;
             }
         }
-        if sysno == fchdir {
-            if let Ok(0) = info_result {
+        if sysno == fchdir
+            && let Ok(0) = info_result {
                 let fd = entry_args[0];
                 if let Some(path) = self.resolve_fd(ctx, fd) {
                     let new_cwd = path.clone();
@@ -1026,18 +1031,16 @@ impl Hypervisor {
                     warn!(fd, "FCHDIR: Unknown FD path, ignoring CWD update");
                 }
             }
-        }
 
         // FD TRACKING (Cleanup)
-        if sysno == close {
-            if let Ok(0) = info_result {
+        if sysno == close
+            && let Ok(0) = info_result {
                 let fd = entry_args[0];
                 ctx.env.fd_dirty.insert(fd);
                 if ctx.env.fd_paths.remove(&fd).is_some() {
                     self.vfs.close_readdir_session(ctx.pid, fd);
                 }
             }
-        }
 
         // FD DUPLICATION TRACKING
         // dup, dup2, dup3
@@ -1046,33 +1049,30 @@ impl Hypervisor {
         #[cfg(target_arch = "aarch64")]
         let is_dup_op = sysno == dup || sysno == dup3;
 
-        if is_dup_op {
-            if let Ok(new_fd) = info_result {
-                ctx.env.fd_dirty.insert(new_fd as u64);
+        if is_dup_op
+            && let Ok(new_fd) = info_result {
+                ctx.env.fd_dirty.insert(new_fd);
                 let old_fd = entry_args[0];
                 if let Some(path) = self.resolve_fd(ctx, old_fd) {
                     info!(old_fd, new_fd, ?path, "DUP: Tracking duplicated FD");
-                    ctx.env.fd_paths.insert(new_fd as u64, path);
+                    ctx.env.fd_paths.insert(new_fd, path);
                 }
             }
-        }
 
         // STAT VIRTUALIZATION (Inode Rewriting)
-        if let Some(buf_ptr) = ctx.env.pending_stat_ptr.take() {
-            if let Ok(0) = info_result {
+        if let Some(buf_ptr) = ctx.env.pending_stat_ptr.take()
+            && let Ok(0) = info_result {
                 self.handle_stat_exit(ctx, buf_ptr)?;
             }
-        }
 
-        if let Some(buf_ptr) = ctx.env.pending_statx_ptr.take() {
-            if let Ok(0) = info_result {
+        if let Some(buf_ptr) = ctx.env.pending_statx_ptr.take()
+            && let Ok(0) = info_result {
                 self.handle_statx_exit(ctx, buf_ptr)?;
             }
-        }
 
         // fcntl (F_DUPFD, F_DUPFD_CLOEXEC)
-        if sysno == fcntl {
-            if let Ok(new_fd) = info_result {
+        if sysno == fcntl
+            && let Ok(new_fd) = info_result {
                 let old_fd = entry_args[0];
                 let cmd = entry_args[1] as i32;
 
@@ -1082,14 +1082,13 @@ impl Hypervisor {
                 let is_dup = cmd == libc::F_DUPFD || cmd == libc::F_DUPFD_CLOEXEC;
 
                 if is_dup {
-                    ctx.env.fd_dirty.insert(new_fd as u64);
+                    ctx.env.fd_dirty.insert(new_fd);
                     if let Some(path) = self.resolve_fd(ctx, old_fd) {
                         info!(old_fd, new_fd, ?path, "FCNTL DUP: Tracking duplicated FD");
-                        ctx.env.fd_paths.insert(new_fd as u64, path);
+                        ctx.env.fd_paths.insert(new_fd, path);
                     }
                 }
             }
-        }
 
         Ok(())
     }
@@ -1103,13 +1102,12 @@ impl Hypervisor {
 
         // Fallback to procfs if not in cache
         let fd_link = format!("/proc/{}/fd/{}", ctx.pid, fd);
-        if let Ok(host_path) = std::fs::read_link(fd_link) {
-            if let Some(guest_path) = self.vfs.mask_path(&host_path) {
+        if let Ok(host_path) = std::fs::read_link(fd_link)
+            && let Some(guest_path) = self.vfs.mask_path(&host_path) {
                 // Update cache
                 ctx.env.fd_paths.insert(fd, guest_path.clone());
                 return Some(guest_path);
             }
-        }
 
         None
     }
@@ -1172,7 +1170,7 @@ impl Hypervisor {
         }
 
         let original_path = ctx.tracee.memory.peek_string(path_ptr)?;
-        if original_path == "" {
+        if original_path.is_empty() {
             debug!(
                 rule.arg_idx,
                 "EMPTY path ptr for auto-resolving. Skipping injection"
@@ -1461,7 +1459,7 @@ impl Hypervisor {
             let required_size = packer.required_size();
             let scratch_area = Self::allocate_scratch_memory(ctx, required_size)?;
 
-            let packed = packer.pack_into(scratch_area.address, ctx.tracee.clone())?;
+            let packed = packer.pack_into(scratch_area.address, ctx.tracee)?;
 
             // Update syscall registers to point to packed data
             ctx.tracee.registers.entry.with(|regs| {

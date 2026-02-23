@@ -436,7 +436,7 @@ fn quote_shell_like(arg: String) -> String {
     }
 }
 
-pub fn pretty_print_command_line<'a, I>(argv: I) -> String
+pub fn pretty_print_command_line<I>(argv: I) -> String
 where
     I: IntoIterator,
     I::Item: Into<String>,

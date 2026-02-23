@@ -62,7 +62,7 @@ fn init_config(mut init: impl FnMut(&mut Config)) -> &'static Config {
 }
 
 pub fn global_config() -> &'static Config {
-    CONFIG.get_or_init(|| Config::default())
+    CONFIG.get_or_init(Config::default)
 }
 
 pub fn run_iter(args_itr: impl Iterator<Item = String>) -> Result<()> {
@@ -97,7 +97,7 @@ pub fn run_vec(args_vec: Vec<String>) -> Result<()> {
 
     match result {
         Ok(Bootstrap::Handover(success)) => {
-            let mut hyperv = Hypervisor::new(success);
+            let mut hyperv = Hypervisor::new(*success);
             let exit_code = hyperv
                 .run()
                 .context("Unexpected error running command & tracer")?;
@@ -111,8 +111,9 @@ pub fn run_vec(args_vec: Vec<String>) -> Result<()> {
     }
 }
 
+#[allow(clippy::type_complexity)]
 fn parse_mounts(
-    args: &Vec<String>,
+    args: &[String],
 ) -> Result<Vec<(PathBuf, PathBuf, MountMode, Option<Arc<File>>)>> {
     let mut raw_sequence = Vec::new();
 
@@ -121,12 +122,11 @@ fn parse_mounts(
         let arg = &args[i];
         if arg == "-s" || arg == "--system" {
             raw_sequence.push(("system".to_string(), true));
-        } else if arg == "-b" || arg == "--bind" {
-            if i + 1 < args.len() {
+        } else if (arg == "-b" || arg == "--bind")
+            && i + 1 < args.len() {
                 raw_sequence.push((args[i + 1].clone(), false));
                 i += 1;
             }
-        }
         i += 1;
     }
 

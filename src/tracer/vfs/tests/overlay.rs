@@ -619,10 +619,7 @@ fn test_rmdir_virtual_deepest_match() -> io::Result<()> {
     assert!(!target_host_inner.exists());
 
     // Verify whiteout was created in inner host's parent (since /work/inner is the mount root)
-    // Wait, if /work/inner is a mount root, its parent is /work.
-    // resolve("/work", Write) will use the outer mount!
-    // So .wh.inner should be created in outer_host.
-    // Wait, the dirname being removed is "target". So .wh.target should be in inner_host.
+    // The removed directory is "target", so .wh.target should be created in inner_host.
     assert!(inner_host.path().join(".wh.target").exists());
 
     Ok(())

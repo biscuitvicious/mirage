@@ -112,9 +112,9 @@ impl ProcessInitPacker {
         dest_addr: u64,
         machine: TraceeProcess,
     ) -> Result<PackedProcessInit, Error> {
-        let mut index_table_writer = RemoteMemoryWriter::new(dest_addr, machine.clone());
+        let mut index_table_writer = RemoteMemoryWriter::new(dest_addr, machine);
         let mut string_area_writer =
-            RemoteMemoryWriter::new(dest_addr + self.index_table_size() as u64, machine.clone());
+            RemoteMemoryWriter::new(dest_addr + self.index_table_size() as u64, machine);
 
         let cmd_addr = string_area_writer.pos_was(|w| w.write_str(&self.cmd))?;
 

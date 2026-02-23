@@ -107,7 +107,7 @@ pub enum Bootstrap {
     Init(BootstrapInit),
     ForkChild(BootstrapForkChild),
     ForkParent(BootstrapForkParent),
-    Handover(BootstrapHandover),
+    Handover(Box<BootstrapHandover>),
 }
 
 impl Bootstrap {
@@ -184,7 +184,7 @@ impl Bootstrap {
         match self {
             Bootstrap::Init(i) => i.dispatch(),
             Bootstrap::ForkChild(c) => c.dispatch(),
-            Bootstrap::ForkParent(p) => p.dispatch().map(Bootstrap::Handover),
+            Bootstrap::ForkParent(p) => p.dispatch().map(|h| Bootstrap::Handover(Box::new(h))),
             res @ Bootstrap::Handover(_) => Ok(res),
         }
     }
@@ -312,6 +312,7 @@ impl BootstrapForkChild {
     }
 }
 
+#[allow(clippy::enum_variant_names)]
 enum BootstrapSupervisorState {
     AwaitExecveSyscallExit,
     AwaitFirstSyscallEntry,
@@ -355,15 +356,13 @@ impl BootstrapForkParent {
                 break Some((stage, errno));
             } else if bytes == 0 {
                 break None; // SUCCESS: Pipe closed by CLOEXEC
-            } else if bytes == -1 {
-                if Errno::last() == Errno::EAGAIN {
-                    if let Ok(WaitStatus::Exited(_, _)) | Ok(WaitStatus::Signaled(_, _, _)) =
+            } else if bytes == -1
+                && Errno::last() == Errno::EAGAIN
+                    && let Ok(WaitStatus::Exited(_, _)) | Ok(WaitStatus::Signaled(_, _, _)) =
                         wait::waitpid(child, Some(WaitPidFlag::WNOHANG))
                     {
                         return Err(anyhow!(Errno::last()).context("Child died during startup"));
                     }
-                }
-            }
 
             attempts += 1;
             if attempts > 100 {
@@ -583,7 +582,7 @@ impl BootstrapForkParent {
                                     Ok(mmap_address) => {
                                         let scratch_area = TracerScratchArea::new(
                                             ctx.tracee,
-                                            mmap_address as u64,
+                                            mmap_address,
                                             pending.size,
                                         );
 

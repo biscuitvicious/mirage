@@ -323,9 +323,7 @@ fn test_gauntlet_openat2_copy_up() -> Result<()> {
     let py_script = r#"
 import ctypes, os
 libc = ctypes.CDLL(None)
-SYS_openat2 = 437 # x86_64
-if os.uname().machine == "aarch64":
-    SYS_openat2 = 437
+SYS_openat2 = 437 # Same for x86_64 and aarch64
 
 # struct open_how
 class OpenHow(ctypes.Structure):
@@ -1266,6 +1264,52 @@ fn test_gauntlet_virtual_rmdir_success_path() -> Result<()> {
         output.exit_code, 0,
         "rmdir should succeed after cleaning whiteouts"
     );
+
+    Ok(())
+}
+
+/// Test that *at syscalls with invalid directory FDs return EBADF.
+#[test]
+fn test_gauntlet_invalid_fd_returns_ebadf() -> Result<()> {
+    let gauntlet = Gauntlet::new();
+
+    let py_script = r#"
+import os
+import sys
+
+# Attempt open with invalid dir_fd
+try:
+    os.open('test_openat_ebadf.txt', os.O_RDWR | os.O_CREAT, dir_fd=12345)
+    print('openat success: unexpected')
+    sys.exit(1)
+except OSError as e:
+    if e.errno == 9: # EBADF
+        print('openat EBADF: success')
+    else:
+        print(f'openat failed with wrong errno: {e.errno}')
+        sys.exit(1)
+
+# Attempt unlink with invalid dir_fd
+try:
+    os.unlink('test_unlinkat_ebadf.txt', dir_fd=12345)
+    print('unlinkat success: unexpected')
+    sys.exit(1)
+except OSError as e:
+    if e.errno == 9: # EBADF
+        print('unlinkat EBADF: success')
+    else:
+        print(f'unlinkat failed with wrong errno: {e.errno}')
+        sys.exit(1)
+"#;
+
+    let output = gauntlet.run_command(&format!("python3 -c \"{}\"", py_script));
+    assert_eq!(
+        output.exit_code, 0,
+        "Python script failed:\n{}",
+        output.stderr
+    );
+    assert!(output.stdout.contains("openat EBADF: success"));
+    assert!(output.stdout.contains("unlinkat EBADF: success"));
 
     Ok(())
 }
