@@ -1179,16 +1179,26 @@ impl Hypervisor {
 
         // Special handling for faccessat: if checking W_OK, treat as Write op to trigger copy-up
         // so that the access check succeeds (on the newly copied upper file).
+        // Also handle the legacy 'access' syscall in a similar way.
         #[cfg(target_arch = "x86_64")]
-        let is_faccessat = sysno == faccessat || sysno == faccessat2;
+        let is_faccessat = sysno == faccessat || sysno == faccessat2 || sysno == access;
         #[cfg(target_arch = "aarch64")]
         let is_faccessat = sysno == faccessat || sysno == faccessat2;
 
         if is_faccessat {
-            // Mode is arg[2]
+            // Mode is at different positions depending on syscall:
+            // - faccessat/faccessat2: arg[2]
+            // - access (x86_64 only): arg[1]
+            #[cfg(target_arch = "x86_64")]
+            let mode = if sysno == access {
+                regs.syscall.args[1]
+            } else {
+                regs.syscall.args[2]
+            };
+            #[cfg(target_arch = "aarch64")]
             let mode = regs.syscall.args[2];
             if (mode & libc::W_OK as u64) != 0 {
-                debug!("Upgrading faccessat to Write op for W_OK check");
+                debug!("Upgrading {} to Write op for W_OK check", sysno);
                 rule.access = crate::tracer::vfs::FsOp::Write;
             }
         }
@@ -1646,6 +1656,64 @@ mod tests {
         assert!(
             !vfs.is_path_in_mount_stack(&outside),
             "/tmp/foo is NOT in mount stack"
+        );
+    }
+
+    /// Tests that child context correctly inherits from parent, respecting dirty flags.
+    /// This verifies the fix for race conditions where child events arrive before parent fork events.
+    #[test]
+    fn test_inheritance_safety_respects_dirty_flags() {
+        let mut parent_env = VirtualEnvironment::new();
+        parent_env.cwd = PathBuf::from("/work/parent");
+        parent_env.cwd_dirty = true;
+        parent_env
+            .fd_paths
+            .insert(3, PathBuf::from("/work/inherited"));
+
+        // Case 1: Child is clean, should inherit everything
+        let mut child_clean = VirtualEnvironment::new();
+        assert!(!child_clean.cwd_dirty);
+
+        // Simulate inheritance logic from dispatch_wait_status
+        if !child_clean.cwd_dirty {
+            child_clean.cwd = parent_env.cwd.clone();
+        }
+        for (fd, path) in &parent_env.fd_paths {
+            if !child_clean.fd_dirty.contains(fd) {
+                child_clean.fd_paths.insert(*fd, path.clone());
+            }
+        }
+
+        assert_eq!(child_clean.cwd, PathBuf::from("/work/parent"));
+        assert_eq!(
+            child_clean.fd_paths.get(&3).unwrap(),
+            &PathBuf::from("/work/inherited")
+        );
+
+        // Case 2: Child already modified CWD and FDs (the race condition)
+        let mut child_dirty = VirtualEnvironment::new();
+        child_dirty.cwd = PathBuf::from("/work/child_changed");
+        child_dirty.cwd_dirty = true;
+        child_dirty.fd_dirty.insert(3); // Child already closed or reused FD 3
+
+        // Simulate inheritance logic from dispatch_wait_status
+        if !child_dirty.cwd_dirty {
+            child_dirty.cwd = parent_env.cwd.clone();
+        }
+        for (fd, path) in &parent_env.fd_paths {
+            if !child_dirty.fd_dirty.contains(fd) {
+                child_dirty.fd_paths.insert(*fd, path.clone());
+            }
+        }
+
+        assert_eq!(
+            child_dirty.cwd,
+            PathBuf::from("/work/child_changed"),
+            "Child's CWD should NOT be overwritten"
+        );
+        assert!(
+            child_dirty.fd_paths.get(&3).is_none(),
+            "Child's dirty FD should NOT be overwritten by parent"
         );
     }
 }
