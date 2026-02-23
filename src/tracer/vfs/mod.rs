@@ -710,7 +710,7 @@ impl VFS {
                     let mut wh_name = std::ffi::OsString::from(".wh.");
                     wh_name.push(filename);
                     if let Some(parent) = current_top.parent() {
-                        let _ = fs::create_dir_all(parent);
+                        fs::create_dir_all(parent)?;
                         let final_wh_path = parent.join(&wh_name);
 
                         let mut temp_name = std::ffi::OsString::from(".mirage_tmp_wh.");
@@ -727,7 +727,7 @@ impl VFS {
                         File::create(&temp_path)?;
                         if let Err(e) = fs::rename(&temp_path, &final_wh_path) {
                             if e.raw_os_error() == Some(18) {
-                                let _ = fs::copy(&temp_path, &final_wh_path);
+                                fs::copy(&temp_path, &final_wh_path)?;
                                 let _ = fs::remove_file(&temp_path);
                             } else if e.kind() == io::ErrorKind::AlreadyExists {
                                 // Someone else already created the whiteout

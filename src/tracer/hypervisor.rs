@@ -666,8 +666,9 @@ impl Hypervisor {
                 let path_ptr = ctx.tracee.registers.entry.load()?.syscall.args[rule.arg_idx];
                 if path_ptr != 0 {
                     if let Ok(path_str) = ctx.tracee.memory.peek_string(path_ptr) {
-                        let guest_path = self.resolve_guest_path(ctx, &path_str, None);
-                        ctx.env.pending_chdir_path = Some(guest_path);
+                        if let Ok(guest_path) = self.resolve_guest_path(ctx, &path_str, None) {
+                            ctx.env.pending_chdir_path = Some(guest_path);
+                        }
                     }
                 }
             }
@@ -1116,7 +1117,7 @@ impl Hypervisor {
         ctx: &mut ProcessContext,
         raw_path: &str,
         dirfd: Option<i32>,
-    ) -> PathBuf {
+    ) -> Result<PathBuf> {
         let path = Path::new(raw_path);
 
         // 1. Determine base
@@ -1129,7 +1130,7 @@ impl Hypervisor {
                 Some(libc::AT_FDCWD) | None => ctx.env.cwd.clone(),
                 Some(fd) => {
                     self.resolve_fd(ctx, fd as u64)
-                        .unwrap_or(ctx.env.cwd.clone()) // Fallback to CWD is risky but preserves old behavior
+                        .ok_or_else(|| anyhow::anyhow!("Invalid dirfd {}", fd))?
                 }
             }
         };
@@ -1138,7 +1139,7 @@ impl Hypervisor {
         let combined = base.join(path);
 
         // 3. Normalize
-        crate::tracer::vfs::normalize_path(&combined)
+        Ok(crate::tracer::vfs::normalize_path(&combined))
     }
 
     fn map_vfs_error(e: &std::io::Error) -> i32 {
@@ -1208,7 +1209,14 @@ impl Hypervisor {
 
         let dirfd = rule.dirfd_idx.map(|idx| regs.syscall.args[idx] as i32);
 
-        let guest_path = self.resolve_guest_path(ctx, &original_path, dirfd);
+        let guest_path = match self.resolve_guest_path(ctx, &original_path, dirfd) {
+            Ok(p) => p,
+            Err(e) => {
+                debug!(?original_path, ?dirfd, "Failed to resolve guest path: {}", e);
+                ctx.suppress_syscall(sysno, Err(libc::EBADF as u64))?;
+                return Ok(());
+            }
+        };
 
         // Block DELETE operations on mount points and their ancestors (EBUSY semantics).
         // This check works regardless of whether the path physically exists.
@@ -1472,8 +1480,20 @@ impl Hypervisor {
             ctx.tracee.memory.peek_string(old_ptr),
             ctx.tracee.memory.peek_string(new_ptr),
         ) {
-            let old_guest = self.resolve_guest_path(ctx, &old_path, dfds.0);
-            let new_guest = self.resolve_guest_path(ctx, &new_path, dfds.1);
+            let old_guest = match self.resolve_guest_path(ctx, &old_path, dfds.0) {
+                Ok(p) => p,
+                Err(_) => {
+                    ctx.suppress_syscall(sys_nr, Err(libc::EBADF as u64))?;
+                    return Ok(());
+                }
+            };
+            let new_guest = match self.resolve_guest_path(ctx, &new_path, dfds.1) {
+                Ok(p) => p,
+                Err(_) => {
+                    ctx.suppress_syscall(sys_nr, Err(libc::EBADF as u64))?;
+                    return Ok(());
+                }
+            };
 
             match self.vfs.rename(ctx.pid, &old_guest, &new_guest) {
                 Ok(()) => {

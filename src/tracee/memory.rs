@@ -1,3 +1,4 @@
+use libc;
 use nix::sys::uio::process_vm_readv;
 use nix::sys::uio::process_vm_writev;
 use nix::sys::uio::RemoteIoVec;
@@ -95,7 +96,7 @@ impl TraceeMemory {
             buffer.extend_from_slice(&chunk);
             current_addr += chunk.len() as u64;
 
-            if buffer.len() > 4096 {
+            if buffer.len() > libc::PATH_MAX as usize {
                 break;
             }
         }
