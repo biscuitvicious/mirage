@@ -163,11 +163,11 @@ impl VirtualEnvironment {
 
             // Check if ranges overlap or are adjacent
             let r_end_plus_1 = r.end().checked_add(1);
-            let last_plus_1 = last.checked_add(1);
+            let new_range_end_plus_1 = new_range.end().checked_add(1);
 
-            let overlap_or_adjacent = (first <= *r.end() && last >= *r.start())
-                || r_end_plus_1.map_or(false, |val| first == val)
-                || last_plus_1.map_or(false, |val| *r.start() == val);
+            let overlap_or_adjacent = (*new_range.start() <= *r.end() && *new_range.end() >= *r.start())
+                || r_end_plus_1.is_some_and(|val| *new_range.start() == val)
+                || new_range_end_plus_1.is_some_and(|val| *r.start() == val);
 
             if overlap_or_adjacent {
                 let start = std::cmp::min(*new_range.start(), *r.start());
@@ -189,7 +189,7 @@ impl VirtualEnvironment {
                 let mut current = first_r;
                 for next in self.fd_dirty_ranges.iter().skip(1) {
                     let current_end_plus_1 = current.end().checked_add(1);
-                    if current_end_plus_1.map_or(false, |val| *next.start() <= val) {
+                    if current_end_plus_1.is_some_and(|val| *next.start() <= val) {
                         current = *current.start()..=std::cmp::max(*current.end(), *next.end());
                     } else {
                         new_ranges.push(current);
