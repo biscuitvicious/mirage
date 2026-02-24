@@ -449,6 +449,39 @@ fn test_gauntlet_stat_symlinks() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn test_gauntlet_utimensat_nofollow() -> Result<()> {
+    let gauntlet = Gauntlet::new();
+
+    let target = gauntlet.lower.join("target.txt");
+    fs::write(&target, "target content").unwrap();
+    let link = gauntlet.lower.join("link_to_target");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink("target.txt", &link).unwrap();
+
+    // Use mirage test helper to invoke utimensat with AT_SYMLINK_NOFOLLOW
+    // This sets mtime to 2000000000 seconds (Feb 18, 2033)
+    let output = gauntlet
+        .run_command("/usr/bin/mirage --test-syscall utime /work/link_to_target 2000000000");
+    assert_eq!(output.exit_code, 0, "utimensat failed: {}", output.stderr);
+
+    // Verify symlink mtime was changed (but not target)
+    let output = gauntlet.run_command("stat -L -c %Y /work/link_to_target");
+    assert_eq!(output.exit_code, 0);
+    assert!(output.stdout.trim().contains("2000000000"));
+
+    // Verify target was NOT modified
+    let output = gauntlet.run_command("stat -L -c %Y /work/target.txt");
+    assert_eq!(output.exit_code, 0);
+    let target_mtime: i64 = output.stdout.trim().parse().unwrap();
+    assert!(
+        target_mtime != 2000000000,
+        "target should not have been modified"
+    );
+
+    Ok(())
+}
+
 /// POSIX shell exit code for "Command found but not executable" (e.g., EACCES)
 const EXIT_SHELL_NOT_EXECUTABLE: i32 = 126;
 

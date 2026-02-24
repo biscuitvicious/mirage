@@ -389,6 +389,10 @@ fn handle_test_syscall(spec: &str, args: Vec<String>) -> Result<()> {
             // openat2(path, flags)
             let path = &args[0];
             let flags = args[1].parse::<u64>().unwrap_or(0);
+            // O_RDWR (2) or O_WRONLY (1) required for write test
+            if flags & 3 == 0 {
+                bail!("openat2 requires O_RDWR or O_WRONLY flags for write test");
+            }
             let c_path =
                 std::ffi::CString::new(path.as_str()).context("Path contains null byte")?;
 
