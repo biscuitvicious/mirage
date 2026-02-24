@@ -1281,9 +1281,17 @@ impl Hypervisor {
                 regs.syscall.args[1]
             } else {
                 regs.syscall.args[2]
-            };
+            } as i32;
             #[cfg(target_arch = "aarch64")]
-            let mode = regs.syscall.args[2];
+            let mode = regs.syscall.args[2] as i32;
+
+            // Validate mode: should only contain R_OK | W_OK | X_OK | F_OK (0-7).
+            // libc::faccessat returns EINVAL if invalid bits are set in mode.
+            if (mode & !0x7) != 0 {
+                debug!(?mode, "faccessat called with invalid mode bits, suppressing with EINVAL");
+                ctx.suppress_syscall(sysno, Err(libc::EINVAL as u64))?;
+                return Ok(());
+            }
 
             #[cfg(target_arch = "x86_64")]
             let flags = if sysno == faccessat || sysno == faccessat2 {
@@ -1292,7 +1300,11 @@ impl Hypervisor {
                 0
             };
             #[cfg(target_arch = "aarch64")]
-            let flags = regs.syscall.args[3] as i32;
+            let flags = if sysno == faccessat || sysno == faccessat2 {
+                regs.syscall.args[3] as i32
+            } else {
+                0
+            };
 
             let c_path = match CString::new(resolved_path.host_path.as_os_str().as_bytes()) {
                 Ok(p) => p,
@@ -1303,7 +1315,7 @@ impl Hypervisor {
             };
 
             let result =
-                unsafe { libc::faccessat(libc::AT_FDCWD, c_path.as_ptr(), mode as i32, flags) };
+                unsafe { libc::faccessat(libc::AT_FDCWD, c_path.as_ptr(), mode, flags) };
             if result == 0 {
                 ctx.suppress_syscall(sysno, Ok(0))?;
             } else {
