@@ -278,7 +278,7 @@ impl BootstrapForkChild {
             // Security: Remove internal env vars from guest process
             // FIXME: unsetenv is not async-signal-safe. Future implementations should build
             // the filtered environment array before forking and pass it directly to execve/execvpe.
-            let env_name = std::ffi::CStr::from_bytes_with_nul(b"MIRAGE_TEST_MODE\0").unwrap();
+            let env_name = c"MIRAGE_TEST_MODE";
             let ret = unsafe { libc::unsetenv(env_name.as_ptr()) };
             if ret != 0 {
                 return Err((StartupStage::FilterEnv, Errno::last()));

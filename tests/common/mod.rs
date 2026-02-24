@@ -302,6 +302,13 @@ impl Gauntlet {
         cmd.arg("-b");
         cmd.arg(format!("{}:/usr/bin/mirage:rw", mirage_bin));
 
+        let test_helper_bin = env!("CARGO_BIN_EXE_mirage_test_helper");
+        cmd.arg("-b");
+        cmd.arg(format!(
+            "{}:/usr/bin/mirage_test_helper:rw",
+            test_helper_bin
+        ));
+
         // Choose shell invocation based on mount type:
         // - Root jail (mounting /): sh -i for login shell semantics
         // - Pass-through: --keep-env for transparent execution

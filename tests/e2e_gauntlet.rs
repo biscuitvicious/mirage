@@ -114,14 +114,7 @@ fn test_gauntlet_alpine_readonly_integrity() {
     let output = gauntlet.run_command("rm /work/etc/alpine-release");
     assert_eq!(output.exit_code, 0);
     assert!(gauntlet.upper.join("etc/.wh.alpine-release").exists());
-    assert!(
-        gauntlet
-            .base_layer
-            .as_ref()
-            .unwrap()
-            .join("etc/alpine-release")
-            .exists()
-    );
+    assert!(gauntlet.base_layer.as_ref().unwrap().join("etc/alpine-release").exists());
 }
 
 #[test]
@@ -413,7 +406,7 @@ fn test_gauntlet_openat2_copy_up() -> Result<()> {
     // 2. Invoke openat2 via mirage internal test helper
     // O_RDWR = 2, O_CREAT = 0o100 = 64
     let output = gauntlet.run_command(
-        "MIRAGE_TEST_MODE=1 /usr/bin/mirage --test-syscall openat2 /work/openat2_victim.txt 66",
+        "MIRAGE_TEST_MODE=1 /usr/bin/mirage_test_helper openat2 /work/openat2_victim.txt 66",
     );
     assert_eq!(output.exit_code, 0, "openat2 failed: {}", output.stderr);
 
@@ -465,7 +458,7 @@ fn test_gauntlet_utimensat_nofollow() -> Result<()> {
     // Use mirage test helper to invoke utimensat with AT_SYMLINK_NOFOLLOW
     // This sets mtime to 2000000000 seconds (Feb 18, 2033)
     let output = gauntlet.run_command(
-        "MIRAGE_TEST_MODE=1 /usr/bin/mirage --test-syscall utime /work/link_to_target 2000000000",
+        "MIRAGE_TEST_MODE=1 /usr/bin/mirage_test_helper utime /work/link_to_target 2000000000",
     );
     assert_eq!(output.exit_code, 0, "utimensat failed: {}", output.stderr);
 
@@ -493,8 +486,8 @@ fn test_gauntlet_utimensat_nofollow() -> Result<()> {
 fn test_gauntlet_close_range_basic() -> Result<()> {
     let gauntlet = Gauntlet::new();
 
-    let output = gauntlet
-        .run_command("MIRAGE_TEST_MODE=1 /usr/bin/mirage --test-syscall close_range 3 10 0");
+    let output =
+        gauntlet.run_command("MIRAGE_TEST_MODE=1 /usr/bin/mirage_test_helper close_range 3 10 0");
     assert_eq!(
         output.exit_code, 0,
         "close_range basic failed: {}",
@@ -509,8 +502,8 @@ fn test_gauntlet_close_range_basic() -> Result<()> {
 fn test_gauntlet_close_range_cloexec_flag() -> Result<()> {
     let gauntlet = Gauntlet::new();
 
-    let output = gauntlet
-        .run_command("MIRAGE_TEST_MODE=1 /usr/bin/mirage --test-syscall close_range 3 10 4");
+    let output =
+        gauntlet.run_command("MIRAGE_TEST_MODE=1 /usr/bin/mirage_test_helper close_range 3 10 4");
     assert_eq!(
         output.exit_code, 0,
         "close_range with CLOSE_RANGE_CLOEXEC failed: {}",
@@ -525,8 +518,8 @@ fn test_gauntlet_close_range_cloexec_flag() -> Result<()> {
 fn test_gauntlet_close_range_unshare_flag() -> Result<()> {
     let gauntlet = Gauntlet::new();
 
-    let output = gauntlet
-        .run_command("MIRAGE_TEST_MODE=1 /usr/bin/mirage --test-syscall close_range 3 10 2");
+    let output =
+        gauntlet.run_command("MIRAGE_TEST_MODE=1 /usr/bin/mirage_test_helper close_range 3 10 2");
     assert_eq!(
         output.exit_code, 0,
         "close_range with CLOSE_RANGE_UNSHARE failed: {}",
@@ -1408,7 +1401,7 @@ fn test_gauntlet_invalid_fd_returns_ebadf() -> Result<()> {
     let gauntlet = Gauntlet::new();
 
     let output =
-        gauntlet.run_command("MIRAGE_TEST_MODE=1 /usr/bin/mirage --test-syscall ebadf openat");
+        gauntlet.run_command("MIRAGE_TEST_MODE=1 /usr/bin/mirage_test_helper ebadf openat");
     assert_eq!(
         output.exit_code, 0,
         "mirage test helper failed:\n{}",
@@ -1417,7 +1410,7 @@ fn test_gauntlet_invalid_fd_returns_ebadf() -> Result<()> {
     assert!(output.stdout.contains("openat EBADF: success"));
 
     let output =
-        gauntlet.run_command("MIRAGE_TEST_MODE=1 /usr/bin/mirage --test-syscall ebadf unlinkat");
+        gauntlet.run_command("MIRAGE_TEST_MODE=1 /usr/bin/mirage_test_helper ebadf unlinkat");
     assert_eq!(
         output.exit_code, 0,
         "mirage test helper failed:\n{}",
@@ -1447,4 +1440,3 @@ fn test_gauntlet_env_filtering() -> Result<()> {
 
     Ok(())
 }
-
