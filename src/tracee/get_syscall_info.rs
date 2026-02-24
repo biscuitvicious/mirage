@@ -6,8 +6,8 @@ use std::fmt::Formatter;
 use std::mem::MaybeUninit;
 
 use crate::{
-    types::{Hex, Naked},
     Data, Serde,
+    types::{Hex, Naked},
 };
 
 #[cfg(target_arch = "aarch64")]

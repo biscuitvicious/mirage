@@ -1145,7 +1145,10 @@ impl Hypervisor {
             // Validate that only known flags are set
             let valid_flags = CLOSE_RANGE_CLOEXEC | CLOSE_RANGE_UNSHARE;
             if flags_u32 & !valid_flags != 0 {
-                debug!(flags = flags_u32, "close_range called with unknown flags, ignoring");
+                debug!(
+                    flags = flags_u32,
+                    "close_range called with unknown flags, ignoring"
+                );
             }
 
             if !is_cloexec {

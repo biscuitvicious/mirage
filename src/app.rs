@@ -1,4 +1,4 @@
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use clap::Parser;
 use std::fs::File;
 use std::path::{Path, PathBuf};
@@ -7,7 +7,7 @@ use tracing::info;
 
 use crate::tracer::vfs::MountEntry;
 use crate::{
-    config::{verbose::Verbose, Config},
+    config::{Config, verbose::Verbose},
     tracer::{
         bootstrap::Bootstrap,
         hypervisor::Hypervisor,
@@ -514,6 +514,34 @@ fn handle_test_syscall(spec: &str, args: Vec<String>) -> Result<()> {
                     let err = std::io::Error::last_os_error();
                     bail!("utimensat failed for {}: {}", path_str, err);
                 }
+            }
+        }
+        "close_range" => {
+            if args.len() < 3 {
+                bail!("close_range requires first, last, and flags arguments");
+            }
+            let first: i32 = args[0].parse().unwrap_or(0);
+            let last: i32 = args[1].parse().unwrap_or(0);
+            let flags: i32 = args[2].parse().unwrap_or(0);
+
+            #[cfg(target_arch = "aarch64")]
+            const SYS_CLOSE_RANGE: i64 = 436;
+            #[cfg(target_arch = "x86_64")]
+            const SYS_CLOSE_RANGE: i64 = 436;
+
+            unsafe {
+                let res = libc::syscall(SYS_CLOSE_RANGE, first, last, flags);
+                if res < 0 {
+                    let err = std::io::Error::last_os_error();
+                    bail!(
+                        "close_range({}, {}, {}) failed: {}",
+                        first,
+                        last,
+                        flags,
+                        err
+                    );
+                }
+                println!("close_range({}, {}, {}) = {}", first, last, flags, res);
             }
         }
         _ => bail!("Unknown test syscall: {}", spec),
