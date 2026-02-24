@@ -1286,10 +1286,10 @@ impl Hypervisor {
             let mode = regs.syscall.args[2];
 
             #[cfg(target_arch = "x86_64")]
-            let flags = if sysno == access {
-                0
-            } else {
+            let flags = if sysno == faccessat || sysno == faccessat2 {
                 regs.syscall.args[3] as i32
+            } else {
+                0
             };
             #[cfg(target_arch = "aarch64")]
             let flags = regs.syscall.args[3] as i32;
@@ -1302,7 +1302,8 @@ impl Hypervisor {
                 }
             };
 
-            let result = unsafe { libc::faccessat(libc::AT_FDCWD, c_path.as_ptr(), mode as i32, flags) };
+            let result =
+                unsafe { libc::faccessat(libc::AT_FDCWD, c_path.as_ptr(), mode as i32, flags) };
             if result == 0 {
                 ctx.suppress_syscall(sysno, Ok(0))?;
             } else {

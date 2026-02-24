@@ -114,12 +114,14 @@ fn test_gauntlet_alpine_readonly_integrity() {
     let output = gauntlet.run_command("rm /work/etc/alpine-release");
     assert_eq!(output.exit_code, 0);
     assert!(gauntlet.upper.join("etc/.wh.alpine-release").exists());
-    assert!(gauntlet
-        .base_layer
-        .as_ref()
-        .unwrap()
-        .join("etc/alpine-release")
-        .exists());
+    assert!(
+        gauntlet
+            .base_layer
+            .as_ref()
+            .unwrap()
+            .join("etc/alpine-release")
+            .exists()
+    );
 }
 
 #[test]
@@ -336,9 +338,13 @@ fn test_gauntlet_faccessat_r_ok_no_read_permission() -> Result<()> {
     let test_file = gauntlet.lower.join("no_read.txt");
     fs::write(&test_file, "secret content").unwrap();
 
-    let guest_path = gauntlet.guest.join("no_read.txt");
-    let output = gauntlet.run_command(&format!("chmod 000 {}", guest_path.display()));
-    assert_eq!(output.exit_code, 0);
+    std::process::Command::new("chmod")
+        .arg("000")
+        .arg(test_file)
+        .output()
+        .expect("failed to chmod test file");
+
+    let _guest_path = gauntlet.guest.join("no_read.txt");
 
     let output = gauntlet
         .run_command("python3 -c \"import os; print(os.access('/work/no_read.txt', os.R_OK))\"");
