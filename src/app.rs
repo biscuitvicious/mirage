@@ -1,4 +1,4 @@
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use clap::Parser;
 use std::fs::File;
 use std::path::{Path, PathBuf};
@@ -7,7 +7,7 @@ use tracing::info;
 
 use crate::tracer::vfs::MountEntry;
 use crate::{
-    config::{verbose::Verbose, Config},
+    config::{Config, verbose::Verbose},
     tracer::{
         bootstrap::Bootstrap,
         hypervisor::Hypervisor,

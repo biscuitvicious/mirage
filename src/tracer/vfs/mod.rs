@@ -443,7 +443,7 @@ impl VFS {
                         return Ok(res);
                     }
 
-                    let target = if resolved_guest == Path::new("/proc/self") {
+                    let target = if res.host_path == Path::new("/proc/self") {
                         if let Some(p) = pid {
                             PathBuf::from(p.as_raw().to_string())
                         } else {
