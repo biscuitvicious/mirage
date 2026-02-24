@@ -165,7 +165,7 @@ impl VFS {
         // Add all ancestors of the guest path to the ancestor cache
         let mut ancestor = normalized_guest;
         while ancestor.pop() {
-            if ancestor == Path::new("/") {
+            if ancestor == Path::new("/") || ancestor.as_os_str().is_empty() {
                 break;
             }
             self.mount_ancestors.insert(ancestor.clone());
