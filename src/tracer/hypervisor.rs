@@ -154,36 +154,42 @@ impl VirtualEnvironment {
             return;
         }
 
-        let new_range = first..=last;
+        let mut new_range = first..=last;
 
-        // Try to merge with existing ranges
-        let mut merged = false;
-        for r in &mut self.fd_dirty_ranges {
+        // Merge with existing ranges and remove the ones that are merged
+        let mut i = 0;
+        while i < self.fd_dirty_ranges.len() {
+            let r = &self.fd_dirty_ranges[i];
+
             // Check if ranges overlap or are adjacent
-            if (first <= *r.end() && last >= *r.start())
-                || (first == *r.end() + 1)
-                || (*r.start() > 0 && last == *r.start() - 1)
-            {
-                let start = std::cmp::min(first, *r.start());
-                let end = std::cmp::max(last, *r.end());
-                *r = start..=end;
-                merged = true;
-                break;
+            let r_end_plus_1 = r.end().checked_add(1);
+            let last_plus_1 = last.checked_add(1);
+
+            let overlap_or_adjacent = (first <= *r.end() && last >= *r.start())
+                || r_end_plus_1.map_or(false, |val| first == val)
+                || last_plus_1.map_or(false, |val| *r.start() == val);
+
+            if overlap_or_adjacent {
+                let start = std::cmp::min(*new_range.start(), *r.start());
+                let end = std::cmp::max(*new_range.end(), *r.end());
+                new_range = start..=end;
+                self.fd_dirty_ranges.remove(i);
+            } else {
+                i += 1;
             }
         }
 
-        if !merged {
-            self.fd_dirty_ranges.push(new_range);
-        }
+        self.fd_dirty_ranges.push(new_range);
 
         // Periodically merge all ranges if the list grows too large
         if self.fd_dirty_ranges.len() > 16 {
             self.fd_dirty_ranges.sort_by_key(|r| *r.start());
             let mut new_ranges = Vec::with_capacity(self.fd_dirty_ranges.len());
-            if let Some(first) = self.fd_dirty_ranges.first().cloned() {
-                let mut current = first;
+            if let Some(first_r) = self.fd_dirty_ranges.first().cloned() {
+                let mut current = first_r;
                 for next in self.fd_dirty_ranges.iter().skip(1) {
-                    if *next.start() <= *current.end() + 1 {
+                    let current_end_plus_1 = current.end().checked_add(1);
+                    if current_end_plus_1.map_or(false, |val| *next.start() <= val) {
                         current = *current.start()..=std::cmp::max(*current.end(), *next.end());
                     } else {
                         new_ranges.push(current);
@@ -1118,7 +1124,7 @@ impl Hypervisor {
 
             // CLOSE_RANGE_CLOEXEC (1 << 2) only sets O_CLOEXEC, doesn't close FDs.
             // We only mark as dirty if FDs are actually being closed.
-            let is_cloexec = (flags & 4) != 0; // libc::CLOSE_RANGE_CLOEXEC is usually 4
+            let is_cloexec = (flags as u32 & libc::CLOSE_RANGE_CLOEXEC) != 0;
 
             if !is_cloexec {
                 info!(first, last, "CLOSE_RANGE: Marking range as dirty");

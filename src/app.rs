@@ -411,20 +411,17 @@ fn handle_test_syscall(spec: &str, args: Vec<String>) -> Result<()> {
                 );
                 if res < 0 {
                     let err = std::io::Error::last_os_error();
-                    eprintln!("openat2 failed: {}", err);
-                    std::process::exit(1);
+                    bail!("openat2 failed: {}", err);
                 }
                 let fd = res as i32;
                 if libc::write(fd, "modified".as_ptr() as *const _, 8) < 0 {
                     let err = std::io::Error::last_os_error();
-                    eprintln!("write failed: {}", err);
                     libc::close(fd);
-                    std::process::exit(1);
+                    bail!("write failed: {}", err);
                 }
                 if libc::close(fd) < 0 {
                     let err = std::io::Error::last_os_error();
-                    eprintln!("close failed: {}", err);
-                    std::process::exit(1);
+                    bail!("close failed: {}", err);
                 }
             }
         }
@@ -437,8 +434,7 @@ fn handle_test_syscall(spec: &str, args: Vec<String>) -> Result<()> {
                 let res = libc::rename(src.as_ptr(), dst.as_ptr());
                 if res < 0 {
                     let err = std::io::Error::last_os_error();
-                    eprintln!("rename failed: {}", err);
-                    std::process::exit(1);
+                    bail!("rename failed: {}", err);
                 }
             }
         }
@@ -464,16 +460,14 @@ fn handle_test_syscall(spec: &str, args: Vec<String>) -> Result<()> {
                     if errno == libc::EBADF {
                         println!("{} EBADF: success", sys);
                     } else {
-                        eprintln!("{} failed with wrong errno: {}", sys, errno);
-                        std::process::exit(1);
+                        bail!("{} failed with wrong errno: {}", sys, errno);
                     }
                 } else {
-                    eprintln!("{} succeeded unexpectedly", sys);
                     if libc::close(res as i32) < 0 {
                         let err = std::io::Error::last_os_error();
-                        eprintln!("close failed: {}", err);
+                        tracing::warn!("close failed: {}", err);
                     }
-                    std::process::exit(1);
+                    bail!("{} succeeded unexpectedly", sys);
                 }
             }
         }
@@ -501,8 +495,7 @@ fn handle_test_syscall(spec: &str, args: Vec<String>) -> Result<()> {
                 );
                 if res < 0 {
                     let err = std::io::Error::last_os_error();
-                    eprintln!("utimensat failed for {}: {}", path_str, err);
-                    std::process::exit(1);
+                    bail!("utimensat failed for {}: {}", path_str, err);
                 }
             }
         }
