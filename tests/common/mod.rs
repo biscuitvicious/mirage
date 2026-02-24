@@ -295,6 +295,10 @@ impl Gauntlet {
             cmd.arg(arg);
         }
 
+        // Mount the mirage binary itself into the jail so it can be used for test helpers
+        cmd.arg("-b");
+        cmd.arg(format!("{}:/usr/bin/mirage:ro", mirage_bin));
+
         // Choose shell invocation based on mount type:
         // - Root jail (mounting /): sh -i for login shell semantics
         // - Pass-through: --keep-env for transparent execution

@@ -1,7 +1,7 @@
 use lru::LruCache;
 use nix::unistd::Pid;
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::num::NonZeroUsize;
@@ -65,6 +65,7 @@ pub struct ResolutionResult {
 #[derive(Service!, Debug)]
 pub struct VFS {
     pub mounts: Vec<MountEntry>,
+    pub mount_ancestors: HashSet<PathBuf>,
     pub readdir_sessions: RefCell<HashMap<(Pid, u64), ReaddirSession>>,
     /// Maps (host_dev, host_ino) pairs to stable guest inode numbers. Essential for maintaining inode consistency across VFS operations.
     pub inode_map: RefCell<LruCache<(u64, u64), u64>>,
@@ -119,6 +120,7 @@ impl VFS {
     pub fn new() -> Self {
         Self {
             mounts: Vec::new(),
+            mount_ancestors: HashSet::new(),
             readdir_sessions: RefCell::new(HashMap::new()),
             inode_map: RefCell::new(LruCache::new(NonZeroUsize::new(100_000).unwrap())),
             next_inode: RefCell::new(1000), // Start guest inodes at 1000
@@ -155,10 +157,20 @@ impl VFS {
         );
         self.mounts.push(MountEntry {
             host_path: normalized_host,
-            guest_path: normalized_guest,
+            guest_path: normalized_guest.clone(),
             mode,
             anchor,
         });
+
+        // Add all ancestors of the guest path to the ancestor cache
+        let mut ancestor = normalized_guest;
+        while ancestor.pop() {
+            if ancestor == Path::new("/") {
+                break;
+            }
+            self.mount_ancestors.insert(ancestor.clone());
+        }
+
         debug!(total_mounts = self.mounts.len(), "Total mounts after add");
     }
 
@@ -168,10 +180,17 @@ impl VFS {
     }
 
     /// Check if a guest path IS a mount point (exact match).
-    /// Returns true if the path exactly matches any mount's guest_path.
-    /// This is used to prevent deletion of mount points.
     pub fn is_path_mount_point(&self, guest_path: &Path) -> bool {
         self.mounts.iter().any(|m| m.guest_path == guest_path)
+    }
+
+    /// Checks if a path is an ancestor of any mount point (regardless of whether the path exists).
+    /// This is used to block operations like rmdir/rename on mount ancestors, matching Linux EBUSY semantics.
+    pub fn is_ancestor_of_mount(&self, guest_path: &Path) -> bool {
+        if guest_path == Path::new("/") {
+            return true;
+        } // Root is always an ancestor
+        self.mount_ancestors.contains(guest_path)
     }
 
     fn find_mount_stack(&self, guest_path: &Path) -> Option<(PathBuf, Vec<&MountEntry>)> {
@@ -222,43 +241,6 @@ impl VFS {
     fn is_virtual_ancestor(&self, guest_path: &Path) -> bool {
         self.is_ancestor_of_mount(guest_path)
     }
-
-    /// Checks if a path is an ancestor of any mount point (regardless of whether the path exists).
-    /// This is used to block operations like rmdir/rename on mount ancestors, matching Linux EBUSY semantics.
-    pub fn is_ancestor_of_mount(&self, guest_path: &Path) -> bool {
-        let guest_str = guest_path.to_string_lossy();
-        if guest_str == "/" {
-            return true;
-        } // Root is always an ancestor
-        for m in &self.mounts {
-            let m_guest_str = m.guest_path.to_string_lossy();
-            if m_guest_str.starts_with(guest_str.as_ref())
-                && m_guest_str.len() > guest_str.len()
-                && m_guest_str.as_bytes()[guest_str.len()] == b'/'
-            {
-                return true;
-            }
-        }
-        false
-    }
-
-    // ================================================================================================
-    // TODO: Deep Virtual Existence - Mount Points and Their Ancestors Should Appear to Exist
-    // ================================================================================================
-    // Currently, operations like stat() on mount points/ancestors that don't exist on the host
-    // return ENOENT. However, from the guest's perspective, these paths SHOULD exist as normal
-    // directories - they just happen to be mount points or ancestors of mount points.
-    //
-    // This affects multiple syscalls beyond rename/rmdir:
-    // - stat/lstat/newfstatat: Should return struct stat for virtual directories
-    // - readdir: Should enumerate virtual mount ancestors as empty directories
-    // - access/faccessat: Should return 0 for R_OK|W_OK|X_OK on virtual ancestors
-    // - etc.
-    //
-    // The fix requires making is_ancestor_of_mount (and is_path_mount_point) "transparent" for
-    // read operations - returning virtual success instead of ENOENT. This is a deeper architectural
-    // change that touches resolve(), getdents, and all stat-like operations.
-    // ================================================================================================
 
     fn generate_staging_name(
         prefix: &str,
@@ -460,7 +442,7 @@ impl VFS {
                         return Ok(res);
                     }
 
-                    let target = if res.host_path == Path::new("/proc/self") {
+                    let target = if resolved_guest == Path::new("/proc/self") {
                         if let Some(p) = pid {
                             PathBuf::from(p.as_raw().to_string())
                         } else {

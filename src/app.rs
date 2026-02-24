@@ -1,4 +1,4 @@
-use anyhow::{Context, Result, bail};
+use anyhow::{bail, Context, Result};
 use clap::Parser;
 use std::fs::File;
 use std::path::{Path, PathBuf};
@@ -7,7 +7,7 @@ use tracing::info;
 
 use crate::tracer::vfs::MountEntry;
 use crate::{
-    config::{Config, verbose::Verbose},
+    config::{verbose::Verbose, Config},
     tracer::{
         bootstrap::Bootstrap,
         hypervisor::Hypervisor,
@@ -42,9 +42,13 @@ pub struct Args {
     #[arg(short = 'w', long)]
     work_dir: Option<String>,
 
+    /// Internal use only for E2E tests
+    #[arg(long, hide = true)]
+    test_syscall: Option<String>,
+
     /// Command to run
-    #[arg(required = true)]
-    cmd: String,
+    #[arg(required_unless_present = "test_syscall")]
+    cmd: Option<String>,
 
     /// Command arguments
     #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
@@ -76,6 +80,15 @@ pub fn run_vec(args_vec: Vec<String>) -> Result<()> {
     let args = Args::parse_from(&args_vec);
     info!(?args, "Parsed app args");
 
+    if let Some(spec) = args.test_syscall {
+        let mut test_args = Vec::new();
+        if let Some(c) = args.cmd {
+            test_args.push(c);
+        }
+        test_args.extend(args.args);
+        return handle_test_syscall(&spec, test_args);
+    }
+
     let config = init_config(|c| {
         if args.verbose {
             c.verbose = Verbose::On;
@@ -92,8 +105,15 @@ pub fn run_vec(args_vec: Vec<String>) -> Result<()> {
     let workdir = resolve_workdir(&vfs, args.work_dir.as_deref(), cwd);
     info!(?workdir, "Selected working directory");
 
-    let result =
-        Bootstrap::new(vfs, workdir, args.cmd, args.args, args.keep_env, false)?.dispatch();
+    let result = Bootstrap::new(
+        vfs,
+        workdir,
+        args.cmd.unwrap(),
+        args.args,
+        args.keep_env,
+        false,
+    )?
+    .dispatch();
 
     match result {
         Ok(Bootstrap::Handover(success)) => {
@@ -358,6 +378,121 @@ pub fn resolve_workdir(vfs: &VFS, args_work_dir: Option<&str>, host_cwd: PathBuf
 
     // 3. Fallback: Transparent Mode (stay at host CWD).
     host_cwd
+}
+
+fn handle_test_syscall(spec: &str, args: Vec<String>) -> Result<()> {
+    match spec {
+        "openat2" => {
+            // openat2(path, flags)
+            let path = &args[0];
+            let flags = args[1].parse::<u64>().unwrap_or(0);
+            let c_path = std::ffi::CString::new(path.as_str()).unwrap();
+
+            #[repr(C)]
+            struct open_how {
+                flags: u64,
+                mode: u64,
+                resolve: u64,
+            }
+            let how = open_how {
+                flags,
+                mode: 0,
+                resolve: 0,
+            };
+
+            unsafe {
+                let res = libc::syscall(
+                    437,
+                    libc::AT_FDCWD,
+                    c_path.as_ptr(),
+                    &how,
+                    std::mem::size_of::<open_how>(),
+                );
+                if res < 0 {
+                    let errno = *libc::__errno_location();
+                    eprintln!("openat2 failed with errno {}", errno);
+                    std::process::exit(1);
+                }
+                libc::write(res as i32, "modified".as_ptr() as *const _, 8);
+                libc::close(res as i32);
+            }
+        }
+        "rename" => {
+            let src = std::ffi::CString::new(args[0].as_str()).unwrap();
+            let dst = std::ffi::CString::new(args[1].as_str()).unwrap();
+            unsafe {
+                let res = libc::rename(src.as_ptr(), dst.as_ptr());
+                if res < 0 {
+                    let errno = *libc::__errno_location();
+                    let err_str = std::ffi::CStr::from_ptr(libc::strerror(errno)).to_string_lossy();
+                    eprintln!("rename failed: {}", err_str);
+                    std::process::exit(1);
+                }
+            }
+        }
+        "ebadf" => {
+            // args[0] is syscall name: openat or unlinkat
+            let sys = &args[0];
+            let dir_fd = 12345;
+            let path = std::ffi::CString::new("test.txt").unwrap();
+            unsafe {
+                let res = match sys.as_str() {
+                    "openat" => libc::syscall(
+                        libc::SYS_openat,
+                        dir_fd,
+                        path.as_ptr(),
+                        libc::O_RDWR | libc::O_CREAT,
+                        0o644,
+                    ),
+                    "unlinkat" => libc::syscall(libc::SYS_unlinkat, dir_fd, path.as_ptr(), 0),
+                    _ => panic!("unknown syscall for ebadf test"),
+                };
+                if res < 0 {
+                    let errno = *libc::__errno_location();
+                    if errno == libc::EBADF {
+                        println!("{} EBADF: success", sys);
+                    } else {
+                        eprintln!("{} failed with wrong errno: {}", sys, errno);
+                        std::process::exit(1);
+                    }
+                } else {
+                    eprintln!("{} succeeded unexpectedly", sys);
+                    std::process::exit(1);
+                }
+            }
+        }
+        "utime" => {
+            let path_str = &args[0];
+            let path = std::ffi::CString::new(path_str.as_str()).unwrap();
+            let secs = args[1].parse::<i64>().unwrap_or(0);
+            let times = [
+                libc::timespec {
+                    tv_sec: secs as _,
+                    tv_nsec: 0,
+                },
+                libc::timespec {
+                    tv_sec: secs as _,
+                    tv_nsec: 0,
+                },
+            ];
+            unsafe {
+                let res = libc::utimensat(
+                    libc::AT_FDCWD,
+                    path.as_ptr(),
+                    times.as_ptr(),
+                    libc::AT_SYMLINK_NOFOLLOW,
+                );
+                if res < 0 {
+                    let errno = *libc::__errno_location();
+                    let err_str = std::ffi::CStr::from_ptr(libc::strerror(errno)).to_string_lossy();
+                    eprintln!("utimensat failed for {}: {}", path_str, err_str);
+                    std::process::exit(1);
+                }
+            }
+        }
+        _ => bail!("Unknown test syscall: {}", spec),
+    }
+    Ok(())
 }
 
 #[cfg(test)]

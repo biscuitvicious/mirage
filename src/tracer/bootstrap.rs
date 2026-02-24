@@ -278,7 +278,12 @@ impl BootstrapForkChild {
                 let dev_null_write = std::fs::File::create("/dev/null").unwrap();
                 unsafe {
                     // Redirect stdin, stdout, stderr to /dev/null
-                    libc::dup2(dev_null_read.into_raw_fd(), 0);
+                    let read_fd = dev_null_read.into_raw_fd();
+                    libc::dup2(read_fd, 0);
+                    if read_fd > 0 {
+                        libc::close(read_fd);
+                    }
+
                     let write_fd = dev_null_write.into_raw_fd();
                     libc::dup2(write_fd, 1);
                     libc::dup2(write_fd, 2);

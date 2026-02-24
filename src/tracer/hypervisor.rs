@@ -116,6 +116,7 @@ pub struct VirtualEnvironment {
     /// Tracks FDs that have been modified (opened, closed, duped) by the process.
     /// Used to prevent late parent state inheritance from overwriting child's changes.
     pub fd_dirty: HashSet<u64>,
+    pub fd_dirty_ranges: Vec<std::ops::RangeInclusive<u64>>,
 }
 
 impl Default for VirtualEnvironment {
@@ -140,6 +141,7 @@ impl VirtualEnvironment {
             pending_path_rewrite: None,
             cwd_dirty: false,
             fd_dirty: HashSet::new(),
+            fd_dirty_ranges: Vec::new(),
         }
     }
 
@@ -151,6 +153,7 @@ impl VirtualEnvironment {
             fd_paths: parent.fd_paths.clone(),
             cwd_dirty: false,
             fd_dirty: HashSet::new(),
+            fd_dirty_ranges: Vec::new(),
             ..Self::default()
         }
     }
@@ -547,7 +550,13 @@ impl Hypervisor {
 
                                         // Merge FD paths: only add parent FDs that child hasn't already modified (opened/closed)
                                         for (fd, path) in &ctx.env.fd_paths {
-                                            if !child_ctx.env.fd_dirty.contains(fd) {
+                                            let is_dirty = child_ctx.env.fd_dirty.contains(fd)
+                                                || child_ctx
+                                                    .env
+                                                    .fd_dirty_ranges
+                                                    .iter()
+                                                    .any(|r| r.contains(fd));
+                                            if !is_dirty {
                                                 child_ctx
                                                     .env
                                                     .fd_paths
@@ -1050,6 +1059,28 @@ impl Hypervisor {
             let fd = entry_args[0];
             ctx.env.fd_dirty.insert(fd);
             if ctx.env.fd_paths.remove(&fd).is_some() {
+                self.vfs.close_readdir_session(ctx.pid, fd);
+            }
+        }
+
+        // FD TRACKING (Bulk cleanup)
+        // close_range(first, last, flags)
+        if sysno == close_range && let Ok(0) = info_result {
+            let first = entry_args[0];
+            let last = entry_args[1];
+            info!(first, last, "CLOSE_RANGE: Marking range as dirty");
+            ctx.env.fd_dirty_ranges.push(first..=last);
+
+            // Also clear our tracked paths in this range
+            let to_remove: Vec<u64> = ctx
+                .env
+                .fd_paths
+                .keys()
+                .filter(|&&fd| fd >= first && fd <= last)
+                .cloned()
+                .collect();
+            for fd in to_remove {
+                ctx.env.fd_paths.remove(&fd);
                 self.vfs.close_readdir_session(ctx.pid, fd);
             }
         }

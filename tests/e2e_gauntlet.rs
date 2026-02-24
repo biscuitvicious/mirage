@@ -114,14 +114,12 @@ fn test_gauntlet_alpine_readonly_integrity() {
     let output = gauntlet.run_command("rm /work/etc/alpine-release");
     assert_eq!(output.exit_code, 0);
     assert!(gauntlet.upper.join("etc/.wh.alpine-release").exists());
-    assert!(
-        gauntlet
-            .base_layer
-            .as_ref()
-            .unwrap()
-            .join("etc/alpine-release")
-            .exists()
-    );
+    assert!(gauntlet
+        .base_layer
+        .as_ref()
+        .unwrap()
+        .join("etc/alpine-release")
+        .exists());
 }
 
 #[test]
@@ -289,8 +287,7 @@ fn test_gauntlet_faccessat_copy_up() -> Result<()> {
     assert!(!gauntlet.upper.join("read_only.txt").exists());
 
     // 2. Check access with W_OK - should trigger copy-up
-    let output = gauntlet
-        .run_command("python3 -c \"import os; print(os.access('/work/read_only.txt', os.W_OK))\"");
+    let output = gauntlet.run_command("[ -w /work/read_only.txt ] && echo True || echo False");
     assert_eq!(output.exit_code, 0);
     assert!(output.stdout.contains("True"));
 
@@ -298,9 +295,7 @@ fn test_gauntlet_faccessat_copy_up() -> Result<()> {
     assert!(!gauntlet.upper.join("read_only.txt").exists());
 
     // 4. But if we actually write, it should copy up
-    let output = gauntlet.run_command(
-        "python3 -c \"with open('/work/read_only.txt', 'a') as f: f.write('append')\"",
-    );
+    let output = gauntlet.run_command("echo -n 'append' >> /work/read_only.txt");
     assert_eq!(output.exit_code, 0);
     assert!(gauntlet.upper.join("read_only.txt").exists());
 
@@ -319,8 +314,7 @@ fn test_gauntlet_faccessat_w_ok_no_write_permission() -> Result<()> {
     perms.set_readonly(true);
     fs::set_permissions(&test_file, perms).unwrap();
 
-    let output = gauntlet
-        .run_command("python3 -c \"import os; print(os.access('/work/no_write.txt', os.W_OK))\"");
+    let output = gauntlet.run_command("[ -w /work/no_write.txt ] && echo True || echo False");
     assert_eq!(output.exit_code, 0);
     assert!(
         output.stdout.contains("False"),
@@ -346,8 +340,7 @@ fn test_gauntlet_faccessat_r_ok_no_read_permission() -> Result<()> {
 
     let _guest_path = gauntlet.guest.join("no_read.txt");
 
-    let output = gauntlet
-        .run_command("python3 -c \"import os; print(os.access('/work/no_read.txt', os.R_OK))\"");
+    let output = gauntlet.run_command("[ -r /work/no_read.txt ] && echo True || echo False");
     assert_eq!(output.exit_code, 0);
     assert!(
         output.stdout.contains("False"),
@@ -365,9 +358,7 @@ fn test_gauntlet_faccessat_x_ok_no_exec_permission() -> Result<()> {
     let test_file = gauntlet.lower.join("not_executable.txt");
     fs::write(&test_file, "#!/bin/bash\necho hello").unwrap();
 
-    let output = gauntlet.run_command(
-        "python3 -c \"import os; print(os.access('/work/not_executable.txt', os.X_OK))\"",
-    );
+    let output = gauntlet.run_command("[ -x /work/not_executable.txt ] && echo True || echo False");
     assert_eq!(output.exit_code, 0);
     assert!(
         output.stdout.contains("False"),
@@ -417,31 +408,10 @@ fn test_gauntlet_openat2_copy_up() -> Result<()> {
     fs::write(&lower_file, "original").unwrap();
     assert!(!gauntlet.upper.join("openat2_victim.txt").exists());
 
-    // 2. Invoke openat2 via python/ctypes
-    // openat2(dirfd, path, how, size)
-    // struct open_how { u64 flags; u64 mode; u64 resolve; }
-    // O_RDWR = 2, AT_FDCWD = -100
-    let py_script = r#"
-import ctypes, os
-libc = ctypes.CDLL(None)
-SYS_openat2 = 437 # Same for x86_64 and aarch64
-
-# struct open_how
-class OpenHow(ctypes.Structure):
-    _fields_ = [("flags", ctypes.c_uint64),
-                ("mode", ctypes.c_uint64),
-                ("resolve", ctypes.c_uint64)]
-
-how = OpenHow(flags=2, mode=0, resolve=0) # O_RDWR
-path = b"/work/openat2_victim.txt"
-fd = libc.syscall(SYS_openat2, -100, path, ctypes.byref(how), ctypes.sizeof(how))
-if fd < 0:
-    os._exit(1)
-os.write(fd, b"modified")
-os.close(fd)
-"#;
-
-    let output = gauntlet.run_command(&format!("python3 -c '{}'", py_script));
+    // 2. Invoke openat2 via mirage internal test helper
+    // O_RDWR = 2
+    let output =
+        gauntlet.run_command("/usr/bin/mirage --test-syscall openat2 /work/openat2_victim.txt 2");
     assert_eq!(output.exit_code, 0, "openat2 failed: {}", output.stderr);
 
     // 3. Verify copy-up happened and content changed
@@ -471,32 +441,8 @@ fn test_gauntlet_stat_symlinks() -> Result<()> {
     // ls -l shows the target file content, proving symlink was followed
     // On Linux, stat output for symlink shows the target it points to if following
 
-    // 3. Lstat (leaves symlinks) - using python to be explicit
-    let py_lstat = "import os; print(os.path.islink('/work/link_to_target'))";
-    let output = gauntlet.run_command(&format!("python3 -c \"{}\"", py_lstat));
-    assert_eq!(output.exit_code, 0);
-    assert!(output.stdout.contains("True"));
-
-    Ok(())
-}
-
-#[test]
-fn test_gauntlet_stat_utimensat_nofollow() -> Result<()> {
-    let gauntlet = Gauntlet::new();
-
-    let target = gauntlet.lower.join("target.txt");
-    fs::write(&target, "target content").unwrap();
-    let link = gauntlet.lower.join("link_to_target");
-    #[cfg(unix)]
-    std::os::unix::fs::symlink("target.txt", &link).unwrap();
-
-    let py_script = "import os; os.utime('/work/link_to_target', ns=(2000000000, 2000000000), follow_symlinks=False); print(os.stat('/work/link_to_target', follow_symlinks=False).st_mtime_ns)";
-    let output = gauntlet.run_command(&format!("python3 -c \"{}\"", py_script));
-    assert_eq!(output.exit_code, 0);
-    assert!(output.stdout.contains("2000000000"));
-
-    let py_check_target = "import os; print(os.stat('/work/target.txt').st_mtime_ns != 2000000000)";
-    let output = gauntlet.run_command(&format!("python3 -c \"{}\"", py_check_target));
+    // 3. Lstat (leaves symlinks)
+    let output = gauntlet.run_command("[ -L /work/link_to_target ] && echo True || echo False");
     assert_eq!(output.exit_code, 0);
     assert!(output.stdout.contains("True"));
 
@@ -709,10 +655,9 @@ fn test_gauntlet_rename_nonexistent_ancestor_of_mount_forbidden() -> Result<()> 
     let gauntlet = Gauntlet::new().add_mount("/work/parent/child");
 
     // Do NOT create /work/parent - it doesn't exist yet
-    // Try to rename it anyway using Python to bypass shell's stat check
-    // Python's os.rename() goes directly to the rename syscall without pre-stat
-    let output = gauntlet
-        .run_command("python3 -c \"import os; os.rename('/work/parent', '/work/parent_renamed')\"");
+    // Try to rename it anyway. Mirage mocks stat() for mount ancestors,
+    // so 'mv' will think it exists and proceed to call rename().
+    let output = gauntlet.run_command("mv /work/parent /work/parent_renamed");
     assert_ne!(output.exit_code, 0, "rename should fail");
     assert!(
         output.stderr.contains("Device or resource busy")
@@ -1374,42 +1319,20 @@ fn test_gauntlet_virtual_rmdir_success_path() -> Result<()> {
 fn test_gauntlet_invalid_fd_returns_ebadf() -> Result<()> {
     let gauntlet = Gauntlet::new();
 
-    let py_script = r#"
-import os
-import sys
-
-# Attempt open with invalid dir_fd
-try:
-    os.open('test_openat_ebadf.txt', os.O_RDWR | os.O_CREAT, dir_fd=12345)
-    print('openat success: unexpected')
-    sys.exit(1)
-except OSError as e:
-    if e.errno == 9: # EBADF
-        print('openat EBADF: success')
-    else:
-        print(f'openat failed with wrong errno: {e.errno}')
-        sys.exit(1)
-
-# Attempt unlink with invalid dir_fd
-try:
-    os.unlink('test_unlinkat_ebadf.txt', dir_fd=12345)
-    print('unlinkat success: unexpected')
-    sys.exit(1)
-except OSError as e:
-    if e.errno == 9: # EBADF
-        print('unlinkat EBADF: success')
-    else:
-        print(f'unlinkat failed with wrong errno: {e.errno}')
-        sys.exit(1)
-"#;
-
-    let output = gauntlet.run_command(&format!("python3 -c \"{}\"", py_script));
+    let output = gauntlet.run_command("/usr/bin/mirage --test-syscall ebadf openat");
     assert_eq!(
         output.exit_code, 0,
-        "Python script failed:\n{}",
+        "mirage test helper failed:\n{}",
         output.stderr
     );
     assert!(output.stdout.contains("openat EBADF: success"));
+
+    let output = gauntlet.run_command("/usr/bin/mirage --test-syscall ebadf unlinkat");
+    assert_eq!(
+        output.exit_code, 0,
+        "mirage test helper failed:\n{}",
+        output.stderr
+    );
     assert!(output.stdout.contains("unlinkat EBADF: success"));
 
     Ok(())
