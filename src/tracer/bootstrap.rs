@@ -36,6 +36,7 @@ pub enum StartupStage {
     Chdir,
     Execve,
     ICantEven,
+    FilterEnv,
 }
 
 impl StartupStage {
@@ -46,6 +47,7 @@ impl StartupStage {
             3 => StartupStage::Chdir,
             4 => StartupStage::Execve,
             5 => StartupStage::ICantEven,
+            6 => StartupStage::FilterEnv,
             invalid => panic!("Invalid startup stage: {}", invalid),
         }
     }
@@ -63,6 +65,7 @@ impl Display for StartupStage {
             StartupStage::Chdir => write!(f, "Chdir"),
             StartupStage::Execve => write!(f, "Execve"),
             StartupStage::ICantEven => write!(f, "ICantEven"),
+            StartupStage::FilterEnv => write!(f, "FilterEnv"),
         }
     }
 }
@@ -201,11 +204,12 @@ impl Bootstrap {
             .map(into_c_string)
             .collect::<Result<Vec<_>>>()?;
 
-        let env_map = if keep_env {
+        let mut env_map = if keep_env {
             std::env::vars().collect::<HashMap<String, String>>()
         } else {
             HashMap::with_capacity(0)
         };
+        env_map.remove("MIRAGE_TEST_MODE");
 
         let c_envp = env_map
             .iter()
@@ -272,7 +276,13 @@ impl BootstrapForkChild {
             signal::raise(Signal::SIGSTOP).map_err(StartupStage::RaiseStop.errno_decorator())?;
 
             // Security: Remove internal env vars from guest process
-            unsafe { libc::unsetenv(b"MIRAGE_TEST_MODE\0" as *const _ as *mut _) };
+            // FIXME: unsetenv is not async-signal-safe. Future implementations should build
+            // the filtered environment array before forking and pass it directly to execve/execvpe.
+            let env_name = std::ffi::CStr::from_bytes_with_nul(b"MIRAGE_TEST_MODE\0").unwrap();
+            let ret = unsafe { libc::unsetenv(env_name.as_ptr()) };
+            if ret != 0 {
+                return Err((StartupStage::FilterEnv, Errno::last()));
+            }
 
             if self.quiet {
                 use std::os::unix::io::IntoRawFd;
