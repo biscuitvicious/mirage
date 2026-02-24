@@ -271,6 +271,9 @@ impl BootstrapForkChild {
             ptrace::traceme().map_err(StartupStage::Traceme.errno_decorator())?;
             signal::raise(Signal::SIGSTOP).map_err(StartupStage::RaiseStop.errno_decorator())?;
 
+            // Security: Remove internal env vars from guest process
+            unsafe { libc::unsetenv(b"MIRAGE_TEST_MODE\0" as *const _ as *mut _) };
+
             if self.quiet {
                 use std::os::unix::io::IntoRawFd;
                 // Open /dev/null for reading (stdin) and writing (stdout/stderr)

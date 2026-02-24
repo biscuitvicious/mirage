@@ -409,7 +409,7 @@ fn test_gauntlet_openat2_copy_up() -> Result<()> {
     assert!(!gauntlet.upper.join("openat2_victim.txt").exists());
 
     // 2. Invoke openat2 via mirage internal test helper
-    // O_RDWR = 2, O_CREAT = 64
+    // O_RDWR = 2, O_CREAT = 0o100 = 64
     let output =
         gauntlet.run_command("/usr/bin/mirage --test-syscall openat2 /work/openat2_victim.txt 66");
     assert_eq!(output.exit_code, 0, "openat2 failed: {}", output.stderr);
