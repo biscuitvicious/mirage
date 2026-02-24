@@ -114,14 +114,12 @@ fn test_gauntlet_alpine_readonly_integrity() {
     let output = gauntlet.run_command("rm /work/etc/alpine-release");
     assert_eq!(output.exit_code, 0);
     assert!(gauntlet.upper.join("etc/.wh.alpine-release").exists());
-    assert!(
-        gauntlet
-            .base_layer
-            .as_ref()
-            .unwrap()
-            .join("etc/alpine-release")
-            .exists()
-    );
+    assert!(gauntlet
+        .base_layer
+        .as_ref()
+        .unwrap()
+        .join("etc/alpine-release")
+        .exists());
 }
 
 #[test]
@@ -484,6 +482,9 @@ fn test_gauntlet_utimensat_nofollow() -> Result<()> {
     Ok(())
 }
 
+/// close_range operates on file descriptors, not paths, so it passes through
+/// to the host kernel. These tests verify that the syscall interception works
+/// correctly and returns expected values.
 #[test]
 fn test_gauntlet_close_range_basic() -> Result<()> {
     let gauntlet = Gauntlet::new();
