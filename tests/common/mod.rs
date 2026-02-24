@@ -1,7 +1,7 @@
 #![allow(dead_code)]
 use std::fmt::Debug;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::LazyLock;
 use tempfile::TempDir;
@@ -22,20 +22,42 @@ impl CommandLineOutput {
 }
 
 /// Shared Alpine rootfs to avoid redundant extraction across tests.
-pub static ALPINE_ROOTFS: LazyLock<TempDir> = LazyLock::new(|| {
-    let tmp = TempDir::new().expect("Failed to create temp dir for Alpine");
-    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let arch = if cfg!(target_arch = "x86_64") {
-        "x86_64"
-    } else {
-        "aarch64"
-    };
-    let tar_name = format!("alpine-minirootfs-3.23.2-{}.tar.gz", arch);
-    let mut tar_path = manifest_dir.join("tests/assets").join(&tar_name);
+pub static ALPINE: LazyLock<TempDir> = LazyLock::new(|| {
+    let tmp = tempfile::Builder::new()
+        .tempdir_in("/dev/shm")
+        .expect("Failed to create temp dir for Alpine");
 
-    if !tar_path.exists() {
-        tar_path = manifest_dir.join("tests/assets/alpine-minirootfs-3.23.2-x86_64.tar.gz");
+    install_alpine_at_root(tmp.path());
+
+    tmp
+});
+
+fn install_alpine_under(parent_dir: &Path) -> PathBuf {
+    let root_dir_name = format!("alpine-minirootfs-3.23.2-{}", alpine_arch());
+
+    let root_dir = parent_dir.join(root_dir_name);
+
+    install_alpine_at_root(&root_dir);
+
+    root_dir
+}
+
+fn alpine_arch() -> &'static str {
+    if cfg!(target_arch = "x86_64") {
+        "x86_64"
+    } else if cfg!(target_arch = "aarch64") {
+        "aarch64"
+    } else {
+        panic!("Unsupported architecture for locally sourced alpine rootfs");
     }
+}
+
+fn install_alpine_at_root(root_dir: &Path) {
+    let tar_name = format!("alpine-minirootfs-3.23.2-{}.tar.gz", alpine_arch());
+
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+
+    let tar_path = manifest_dir.join("tests/assets").join(&tar_name);
 
     if !tar_path.exists() {
         panic!(
@@ -49,16 +71,14 @@ pub static ALPINE_ROOTFS: LazyLock<TempDir> = LazyLock::new(|| {
         .arg("-xzf")
         .arg(&tar_path)
         .arg("-C")
-        .arg(tmp.path())
+        .arg(root_dir)
         .status()
         .expect("Failed to execute tar");
 
     if !status.success() {
-        panic!("Failed to extract Alpine rootfs to {:?}", tmp.path());
+        panic!("Failed to extract Alpine rootfs to {:?}", root_dir);
     }
-
-    tmp
-});
+}
 
 /// Extra mount configuration for testing partial virtualization scenarios.
 #[derive(Clone)]
@@ -70,7 +90,7 @@ pub struct ExtraMount {
 
 /// The Gauntlet provides a managed environment for E2E virtualization tests.
 pub struct Gauntlet {
-    pub _tmp: TempDir,
+    pub tmp_dir: PathBuf,
     pub lower: PathBuf,
     pub upper: PathBuf,
     pub work: PathBuf,
@@ -80,12 +100,18 @@ pub struct Gauntlet {
     /// Additional mounts beyond the default /work mount.
     /// Useful for testing partial virtualization scenarios.
     pub extra_mounts: Vec<ExtraMount>,
+    // TempDir guard is last in struct to ensure it is dropped last, freeing the directory
+    pub _tmp: TempDir,
 }
 
 impl Gauntlet {
     pub fn new() -> Self {
         init_test_logging();
-        let tmp = TempDir::new().expect("Failed to create temp dir");
+
+        let tmp = tempfile::Builder::new()
+            .tempdir_in("/dev/shm")
+            .expect("Failed to create temp dir");
+
         let lower = tmp.path().join("lower");
         let upper = tmp.path().join("upper");
         let work = tmp.path().join("work");
@@ -101,19 +127,27 @@ impl Gauntlet {
         fs::write(lower.join("existing_dir/file.txt"), "deep contents").unwrap();
 
         Self {
-            _tmp: tmp,
+            tmp_dir: tmp.path().to_path_buf(),
             lower,
             upper,
             work,
             guest: PathBuf::from("/work"),
             base_layer: None,
             extra_mounts: Vec::new(),
+            _tmp: tmp,
         }
     }
 
     pub fn with_alpine() -> Self {
         let mut g = Self::new();
-        g.base_layer = Some(ALPINE_ROOTFS.path().to_path_buf());
+        g.base_layer = Some(ALPINE.path().to_path_buf());
+        g
+    }
+
+    pub fn with_colocated_alpine() -> Self {
+        let mut g = Self::new();
+        let alpine_path = install_alpine_under(&g.tmp_dir);
+        g.base_layer = Some(alpine_path);
         g
     }
 
