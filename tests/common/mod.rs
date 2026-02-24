@@ -1,4 +1,5 @@
 #![allow(dead_code)]
+use anyhow::Context;
 use std::fmt::Debug;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -21,11 +22,29 @@ impl CommandLineOutput {
     }
 }
 
+/// Create a temporary directory, preferring /dev/shm on Linux for performance.
+fn create_temp_dir(label: &str) -> TempDir {
+    let tmp_base = Path::new("/dev/shm");
+    if tmp_base.exists() {
+        tempfile::Builder::new()
+            .tempdir_in(tmp_base)
+            .with_context(|| format!("Failed to create temp dir in /dev/shm for {}", label))
+            .unwrap_or_else(|_| {
+                tempfile::Builder::new()
+                    .tempdir()
+                    .expect("Failed to create fallback temp dir")
+            })
+    } else {
+        tempfile::Builder::new()
+            .tempdir()
+            .with_context(|| format!("Failed to create temp dir for {}", label))
+            .expect("Failed to create temp dir")
+    }
+}
+
 /// Shared Alpine rootfs to avoid redundant extraction across tests.
 pub static ALPINE: LazyLock<TempDir> = LazyLock::new(|| {
-    let tmp = tempfile::Builder::new()
-        .tempdir_in("/dev/shm")
-        .expect("Failed to create temp dir for Alpine");
+    let tmp = create_temp_dir("Alpine");
 
     install_alpine_at_root(tmp.path());
 
@@ -36,6 +55,8 @@ fn install_alpine_under(parent_dir: &Path) -> PathBuf {
     let root_dir_name = format!("alpine-minirootfs-3.23.2-{}", alpine_arch());
 
     let root_dir = parent_dir.join(root_dir_name);
+
+    fs::create_dir_all(&root_dir).expect("Failed to create colocated alpine dir");
 
     install_alpine_at_root(&root_dir);
 
@@ -108,9 +129,7 @@ impl Gauntlet {
     pub fn new() -> Self {
         init_test_logging();
 
-        let tmp = tempfile::Builder::new()
-            .tempdir_in("/dev/shm")
-            .expect("Failed to create temp dir");
+        let tmp = create_temp_dir("Gauntlet");
 
         let lower = tmp.path().join("lower");
         let upper = tmp.path().join("upper");
