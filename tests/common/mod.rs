@@ -1,52 +1,105 @@
 #![allow(dead_code)]
+use anyhow::Context;
+use std::fmt::Debug;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::LazyLock;
 use tempfile::TempDir;
 
 pub use mirage::init_test_logging;
 
+#[derive(Clone, Eq, PartialEq, Hash, Debug)]
 pub struct CommandLineOutput {
     pub stdout: String,
     pub stderr: String,
     pub exit_code: i32,
 }
 
-/// Shared Alpine rootfs to avoid redundant extraction across tests.
-pub static ALPINE_ROOTFS: LazyLock<TempDir> = LazyLock::new(|| {
-    let tmp = TempDir::new().expect("Failed to create temp dir for Alpine");
-    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let arch = if cfg!(target_arch = "x86_64") {
-        "x86_64"
-    } else {
-        "aarch64"
-    };
-    let tar_name = format!("alpine-minirootfs-3.23.2-{}.tar.gz", arch);
-    let mut tar_path = manifest_dir.join("tests/assets").join(&tar_name);
-
-    if !tar_path.exists() {
-        tar_path = manifest_dir.join("tests/assets/alpine-minirootfs-3.23.2-x86_64.tar.gz");
+impl CommandLineOutput {
+    pub fn contains(&self, pattern: &str) -> bool {
+        self.stdout.contains(pattern) || self.stderr.contains(pattern)
     }
+}
+
+/// Create a temporary directory, preferring /dev/shm on Linux for performance.
+fn create_temp_dir(label: &str) -> TempDir {
+    let tmp_base = Path::new("/dev/shm");
+    if tmp_base.exists() {
+        tempfile::Builder::new()
+            .tempdir_in(tmp_base)
+            .with_context(|| format!("Failed to create temp dir in /dev/shm for {}", label))
+            .unwrap_or_else(|_| {
+                tempfile::Builder::new()
+                    .tempdir()
+                    .expect("Failed to create fallback temp dir")
+            })
+    } else {
+        tempfile::Builder::new()
+            .tempdir()
+            .with_context(|| format!("Failed to create temp dir for {}", label))
+            .expect("Failed to create temp dir")
+    }
+}
+
+/// Shared Alpine rootfs to avoid redundant extraction across tests.
+pub static ALPINE: LazyLock<TempDir> = LazyLock::new(|| {
+    let tmp = create_temp_dir("Alpine");
+
+    install_alpine_at_root(tmp.path());
+
+    tmp
+});
+
+fn install_alpine_under(parent_dir: &Path) -> PathBuf {
+    let root_dir_name = format!("alpine-minirootfs-3.23.2-{}", alpine_arch());
+
+    let root_dir = parent_dir.join(root_dir_name);
+
+    fs::create_dir_all(&root_dir).expect("Failed to create colocated alpine dir");
+
+    install_alpine_at_root(&root_dir);
+
+    root_dir
+}
+
+fn alpine_arch() -> &'static str {
+    if cfg!(target_arch = "x86_64") {
+        "x86_64"
+    } else if cfg!(target_arch = "aarch64") {
+        "aarch64"
+    } else {
+        panic!("Unsupported architecture for locally sourced alpine rootfs");
+    }
+}
+
+fn install_alpine_at_root(root_dir: &Path) {
+    let tar_name = format!("alpine-minirootfs-3.23.2-{}.tar.gz", alpine_arch());
+
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+
+    let tar_path = manifest_dir.join("tests/assets").join(&tar_name);
 
     if !tar_path.exists() {
-        panic!("Alpine rootfs not found at {:?}", tar_path);
+        panic!(
+            "Alpine rootfs not found! Expected to find it at: {:?}\n\
+             Please ensure the file '{}' exists in tests/assets/.",
+            tar_path, tar_name
+        );
     }
 
     let status = Command::new("tar")
         .arg("-xzf")
         .arg(&tar_path)
         .arg("-C")
-        .arg(tmp.path())
+        .arg(root_dir)
         .status()
         .expect("Failed to execute tar");
 
     if !status.success() {
-        panic!("Failed to extract Alpine rootfs to {:?}", tmp.path());
+        panic!("Failed to extract Alpine rootfs to {:?}", root_dir);
     }
-
-    tmp
-});
+}
 
 /// Extra mount configuration for testing partial virtualization scenarios.
 #[derive(Clone)]
@@ -58,7 +111,7 @@ pub struct ExtraMount {
 
 /// The Gauntlet provides a managed environment for E2E virtualization tests.
 pub struct Gauntlet {
-    pub _tmp: TempDir,
+    pub tmp_dir: PathBuf,
     pub lower: PathBuf,
     pub upper: PathBuf,
     pub work: PathBuf,
@@ -68,12 +121,16 @@ pub struct Gauntlet {
     /// Additional mounts beyond the default /work mount.
     /// Useful for testing partial virtualization scenarios.
     pub extra_mounts: Vec<ExtraMount>,
+    // TempDir guard is last in struct to ensure it is dropped last, freeing the directory
+    pub _tmp: TempDir,
 }
 
 impl Gauntlet {
     pub fn new() -> Self {
         init_test_logging();
-        let tmp = TempDir::new().expect("Failed to create temp dir");
+
+        let tmp = create_temp_dir("Gauntlet");
+
         let lower = tmp.path().join("lower");
         let upper = tmp.path().join("upper");
         let work = tmp.path().join("work");
@@ -89,19 +146,27 @@ impl Gauntlet {
         fs::write(lower.join("existing_dir/file.txt"), "deep contents").unwrap();
 
         Self {
-            _tmp: tmp,
+            tmp_dir: tmp.path().to_path_buf(),
             lower,
             upper,
             work,
             guest: PathBuf::from("/work"),
             base_layer: None,
             extra_mounts: Vec::new(),
+            _tmp: tmp,
         }
     }
 
     pub fn with_alpine() -> Self {
         let mut g = Self::new();
-        g.base_layer = Some(ALPINE_ROOTFS.path().to_path_buf());
+        g.base_layer = Some(ALPINE.path().to_path_buf());
+        g
+    }
+
+    pub fn with_colocated_alpine() -> Self {
+        let mut g = Self::new();
+        let alpine_path = install_alpine_under(&g.tmp_dir);
+        g.base_layer = Some(alpine_path);
         g
     }
 
@@ -124,6 +189,25 @@ impl Gauntlet {
             host_path,
             guest_path: PathBuf::from(guest_path),
             read_only: false,
+        });
+        self
+    }
+
+    /// Add a read-only extra mount.
+    pub fn add_read_only_mount(mut self, guest_path: &str) -> Self {
+        let host_path = self
+            ._tmp
+            .path()
+            .join(format!("mount_{}", self.extra_mounts.len()));
+        let lower = host_path.join("lower");
+        // No upper/work needed for RO mount
+
+        fs::create_dir_all(&lower).unwrap();
+
+        self.extra_mounts.push(ExtraMount {
+            host_path,
+            guest_path: PathBuf::from(guest_path),
+            read_only: true,
         });
         self
     }
@@ -179,14 +263,16 @@ impl Gauntlet {
             args.push("-b".to_string());
             args.push(format!("{}:{}:ro", mount_lower.display(), mount_target));
 
-            // Extra upper
-            args.push("-b".to_string());
-            args.push(format!(
-                "{}:{}:rw:{}",
-                mount_upper.display(),
-                mount_target,
-                mount_work.display()
-            ));
+            // Extra upper (only if not read-only)
+            if !mount.read_only {
+                args.push("-b".to_string());
+                args.push(format!(
+                    "{}:{}:rw:{}",
+                    mount_upper.display(),
+                    mount_target,
+                    mount_work.display()
+                ));
+            }
         }
 
         args

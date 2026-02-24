@@ -1,7 +1,7 @@
 use crate::{
+    Data,
     tracee::process::TraceeProcess,
     types::{Bounds, KB, MB},
-    Data,
 };
 
 #[derive(Data!, Debug)]
@@ -14,7 +14,7 @@ pub struct TracerScratchArea {
 impl TracerScratchArea {
     pub const SIZE_LIMIT: Bounds<usize> = Bounds {
         min: 4 * KB,
-        max: 1 * MB,
+        max: MB,
     };
 
     pub const DEFAULT_SIZE: usize = 128 * KB;

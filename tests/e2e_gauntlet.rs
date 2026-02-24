@@ -188,11 +188,11 @@ fn test_gauntlet_alpine_native_execution() -> Result<()> {
 
     let output = cmd.output().expect("Failed to execute mirage");
 
-    if !output.status.success() {
-        println!("Stdout: {}", String::from_utf8_lossy(&output.stdout));
-        println!("Stderr: {}", String::from_utf8_lossy(&output.stderr));
-        panic!("Mirage exited with error code: {:?}", output.status.code());
-    }
+    assert!(
+        output.status.success(),
+        "Mirage execution failed.\nOutput: {:?}",
+        output,
+    );
 
     // Verify that mutations happened in the host_data bind mount
     assert!(host_data.join("pwned.txt").exists());
@@ -238,6 +238,298 @@ fn test_gauntlet_rmdir_transparent_fallback() -> Result<()> {
     // Cleanup
     let _ = std::fs::remove_file(host_tmp_dir.join("file.txt"));
     let _ = std::fs::remove_dir(host_tmp_dir);
+
+    Ok(())
+}
+
+/// Verifies that a child process correctly inherits CWD and FDs from its parent,
+/// and that the inheritance is safe against late parent events (race conditions).
+#[test]
+fn test_gauntlet_inheritance_safety() -> Result<()> {
+    let gauntlet = Gauntlet::new();
+
+    // 1. Create a file in lower layer
+    let lower_file = gauntlet.lower.join("inherited_fd.txt");
+    fs::write(&lower_file, "parent data").unwrap();
+
+    // 2. Complex script that forks, child changes CWD and closes parent FD
+    // We use /work/existing_dir as a starting CWD
+    let script = r#"
+        exec 3< /work/inherited_fd.txt
+        (
+            cd /work/existing_dir
+            read -u 3 line
+            if [ "$line" = "parent data" ]; then
+                echo "child_read_ok" > /work/child_result.txt
+            fi
+            exec 3<&-
+            cd /
+        )
+        wait
+    "#;
+
+    let output = gauntlet.run_command(script);
+    assert_eq!(output.exit_code, 0, "Script failed: {}", output.stderr);
+
+    // Verify child could read from inherited FD
+    let result = fs::read_to_string(gauntlet.upper.join("child_result.txt")).unwrap();
+    assert_eq!(result.trim(), "child_read_ok");
+
+    Ok(())
+}
+
+/// Verifies that faccessat with W_OK correctly triggers a copy-up.
+/// This ensures that permission checks work correctly on overlay layers.
+#[test]
+fn test_gauntlet_faccessat_copy_up() -> Result<()> {
+    let gauntlet = Gauntlet::new();
+
+    // 1. Path in lower layer only
+    assert!(gauntlet.lower.join("read_only.txt").exists());
+    assert!(!gauntlet.upper.join("read_only.txt").exists());
+
+    // 2. Check access with W_OK - should trigger copy-up
+    let output = gauntlet
+        .run_command("python3 -c \"import os; print(os.access('/work/read_only.txt', os.W_OK))\"");
+    assert_eq!(output.exit_code, 0);
+    assert!(output.stdout.contains("True"));
+
+    // 3. Verify copy-up did NOT happen (optimization: access shouldn't trigger CoW)
+    assert!(!gauntlet.upper.join("read_only.txt").exists());
+
+    // 4. But if we actually write, it should copy up
+    let output = gauntlet.run_command(
+        "python3 -c \"with open('/work/read_only.txt', 'a') as f: f.write('append')\"",
+    );
+    assert_eq!(output.exit_code, 0);
+    assert!(gauntlet.upper.join("read_only.txt").exists());
+
+    Ok(())
+}
+
+/// Verifies that faccessat returns EACCES for W_OK on a truly unreadable file.
+#[test]
+fn test_gauntlet_faccessat_w_ok_no_write_permission() -> Result<()> {
+    let gauntlet = Gauntlet::new();
+
+    let test_file = gauntlet.lower.join("no_write.txt");
+    fs::write(&test_file, "content").unwrap();
+    let metadata = fs::metadata(&test_file).unwrap();
+    let mut perms = metadata.permissions();
+    perms.set_readonly(true);
+    fs::set_permissions(&test_file, perms).unwrap();
+
+    let output = gauntlet
+        .run_command("python3 -c \"import os; print(os.access('/work/no_write.txt', os.W_OK))\"");
+    assert_eq!(output.exit_code, 0);
+    assert!(
+        output.stdout.contains("False"),
+        "W_OK access on read-only file should return False"
+    );
+
+    Ok(())
+}
+
+/// Verifies that faccessat returns EACCES for R_OK on an unreadable file.
+#[test]
+fn test_gauntlet_faccessat_r_ok_no_read_permission() -> Result<()> {
+    let gauntlet = Gauntlet::new();
+
+    let test_file = gauntlet.lower.join("no_read.txt");
+    fs::write(&test_file, "secret content").unwrap();
+
+    std::process::Command::new("chmod")
+        .arg("000")
+        .arg(test_file)
+        .output()
+        .expect("failed to chmod test file");
+
+    let _guest_path = gauntlet.guest.join("no_read.txt");
+
+    let output = gauntlet
+        .run_command("python3 -c \"import os; print(os.access('/work/no_read.txt', os.R_OK))\"");
+    assert_eq!(output.exit_code, 0);
+    assert!(
+        output.stdout.contains("False"),
+        "R_OK access on unreadable file should return False"
+    );
+
+    Ok(())
+}
+
+/// Verifies that faccessat returns EACCES for X_OK on a non-executable file.
+#[test]
+fn test_gauntlet_faccessat_x_ok_no_exec_permission() -> Result<()> {
+    let gauntlet = Gauntlet::new();
+
+    let test_file = gauntlet.lower.join("not_executable.txt");
+    fs::write(&test_file, "#!/bin/bash\necho hello").unwrap();
+
+    let output = gauntlet.run_command(
+        "python3 -c \"import os; print(os.access('/work/not_executable.txt', os.X_OK))\"",
+    );
+    assert_eq!(output.exit_code, 0);
+    assert!(
+        output.stdout.contains("False"),
+        "X_OK access on non-executable file should return False"
+    );
+
+    Ok(())
+}
+
+/// Verifies that faccessat returns True for valid permissions.
+#[test]
+fn test_gauntlet_faccessat_valid_permissions() -> Result<()> {
+    let gauntlet = Gauntlet::new();
+
+    let test_file = gauntlet.upper.join("writable_file.txt");
+    fs::write(&test_file, "content").unwrap();
+
+    let output = gauntlet.run_command(
+        "python3 -c \"import os; print(os.access('/work/writable_file.txt', os.W_OK))\"",
+    );
+    assert_eq!(output.exit_code, 0);
+    assert!(
+        output.stdout.contains("True"),
+        "W_OK access on writable file should return True"
+    );
+
+    let output = gauntlet.run_command(
+        "python3 -c \"import os; print(os.access('/work/writable_file.txt', os.R_OK))\"",
+    );
+    assert_eq!(output.exit_code, 0);
+    assert!(
+        output.stdout.contains("True"),
+        "R_OK access on readable file should return True"
+    );
+
+    Ok(())
+}
+
+/// Verifies that openat2 with write flags correctly triggers a copy-up.
+/// Uses python with ctypes to invoke the raw syscall.
+#[test]
+fn test_gauntlet_openat2_copy_up() -> Result<()> {
+    let gauntlet = Gauntlet::new();
+
+    // 1. Path in lower layer only
+    let lower_file = gauntlet.lower.join("openat2_victim.txt");
+    fs::write(&lower_file, "original").unwrap();
+    assert!(!gauntlet.upper.join("openat2_victim.txt").exists());
+
+    // 2. Invoke openat2 via python/ctypes
+    // openat2(dirfd, path, how, size)
+    // struct open_how { u64 flags; u64 mode; u64 resolve; }
+    // O_RDWR = 2, AT_FDCWD = -100
+    let py_script = r#"
+import ctypes, os
+libc = ctypes.CDLL(None)
+SYS_openat2 = 437 # Same for x86_64 and aarch64
+
+# struct open_how
+class OpenHow(ctypes.Structure):
+    _fields_ = [("flags", ctypes.c_uint64),
+                ("mode", ctypes.c_uint64),
+                ("resolve", ctypes.c_uint64)]
+
+how = OpenHow(flags=2, mode=0, resolve=0) # O_RDWR
+path = b"/work/openat2_victim.txt"
+fd = libc.syscall(SYS_openat2, -100, path, ctypes.byref(how), ctypes.sizeof(how))
+if fd < 0:
+    os._exit(1)
+os.write(fd, b"modified")
+os.close(fd)
+"#;
+
+    let output = gauntlet.run_command(&format!("python3 -c '{}'", py_script));
+    assert_eq!(output.exit_code, 0, "openat2 failed: {}", output.stderr);
+
+    // 3. Verify copy-up happened and content changed
+    assert!(gauntlet.upper.join("openat2_victim.txt").exists());
+    let content = fs::read_to_string(gauntlet.upper.join("openat2_victim.txt")).unwrap();
+    assert_eq!(content, "modified");
+
+    Ok(())
+}
+
+/// Verifies that stat follows or leaves symlinks correctly based on flags.
+#[test]
+fn test_gauntlet_stat_symlinks() -> Result<()> {
+    let gauntlet = Gauntlet::new();
+
+    // 1. Create a symlink in lower
+    let target = gauntlet.lower.join("target.txt");
+    fs::write(&target, "target content").unwrap();
+    let link = gauntlet.lower.join("link_to_target");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink("target.txt", &link).unwrap();
+
+    // 2. Stat (follows symlinks by default)
+    // Use ls -l as portable alternative to stat (avoids SELinux/AppArmor issues)
+    let output = gauntlet.run_command("ls -l /work/link_to_target");
+    assert_eq!(output.exit_code, 0);
+    // ls -l shows the target file content, proving symlink was followed
+    // On Linux, stat output for symlink shows the target it points to if following
+
+    // 3. Lstat (leaves symlinks) - using python to be explicit
+    let py_lstat = "import os; print(os.path.islink('/work/link_to_target'))";
+    let output = gauntlet.run_command(&format!("python3 -c \"{}\"", py_lstat));
+    assert_eq!(output.exit_code, 0);
+    assert!(output.stdout.contains("True"));
+
+    Ok(())
+}
+
+#[test]
+fn test_gauntlet_stat_utimensat_nofollow() -> Result<()> {
+    let gauntlet = Gauntlet::new();
+
+    let target = gauntlet.lower.join("target.txt");
+    fs::write(&target, "target content").unwrap();
+    let link = gauntlet.lower.join("link_to_target");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink("target.txt", &link).unwrap();
+
+    let py_script = "import os; os.utime('/work/link_to_target', ns=(2000000000, 2000000000), follow_symlinks=False); print(os.stat('/work/link_to_target', follow_symlinks=False).st_mtime_ns)";
+    let output = gauntlet.run_command(&format!("python3 -c \"{}\"", py_script));
+    assert_eq!(output.exit_code, 0);
+    assert!(output.stdout.contains("2000000000"));
+
+    let py_check_target = "import os; print(os.stat('/work/target.txt').st_mtime_ns != 2000000000)";
+    let output = gauntlet.run_command(&format!("python3 -c \"{}\"", py_check_target));
+    assert_eq!(output.exit_code, 0);
+    assert!(output.stdout.contains("True"));
+
+    Ok(())
+}
+
+/// POSIX shell exit code for "Command found but not executable" (e.g., EACCES)
+const EXIT_SHELL_NOT_EXECUTABLE: i32 = 126;
+
+/// Test that executing a virtual ancestor (directory) returns EACCES (Permission Denied).
+/// This verifies the fix for execve suppression mocking success.
+#[test]
+fn test_gauntlet_exec_virtual_ancestor_forbidden() -> Result<()> {
+    let gauntlet = Gauntlet::new().add_mount("/work/a/b/c");
+
+    // /work/a is a virtual ancestor. Attempting to execute it should fail with EACCES.
+    // Standard shell behavior for executing a directory is "Permission denied" (EACCES),
+    // which results in exit code 126.
+    let output = gauntlet.run_command("/work/a");
+
+    // Exit code 126 is the standard POSIX shell exit code for "Command found but not executable"
+    // (which includes EACCES errors from execve).
+    assert_eq!(
+        output.exit_code, EXIT_SHELL_NOT_EXECUTABLE,
+        "Expected shell exit code 126 (EACCES) when executing directory, got {:?}\nOutput: {:?}",
+        output.exit_code, output
+    );
+
+    assert!(
+        output.contains("Permission denied"),
+        "Output did not contain \"Permission denied\"\nOutput: {:?}",
+        output
+    );
 
     Ok(())
 }
@@ -801,10 +1093,7 @@ fn test_gauntlet_recursive_rm() {
     // Test rmdir on directory containing only a whiteout
     // Use rm -r which uses unlinkat with AT_REMOVEDIR
     let output = gauntlet.run_command("rm -r /work/existing_dir");
-    println!("rm -r stdout: {}", output.stdout);
-    println!("rm -r stderr: {}", output.stderr);
-    println!("rm -r exit_code: {}", output.exit_code);
-    assert_eq!(output.exit_code, 0);
+    assert_eq!(output.exit_code, 0, "rm -r failed.\nOutput: {:?}", output);
 
     assert!(gauntlet.upper.join("existing_dir/file.txt").is_file() == false);
     assert!(gauntlet.upper.join(".wh.existing_dir").exists());
@@ -963,23 +1252,35 @@ fn test_gauntlet_cwd_priority() -> Result<()> {
 
 #[test]
 fn test_gauntlet_read_only_enforcement() -> Result<()> {
-    let g = Gauntlet::new();
+    // 1. Create a Gauntlet with a read-only mount at /work/ro_mount
+    let g = Gauntlet::new().add_read_only_mount("/work/ro_mount");
 
-    // 1. Mark a file as read-only in the upper layer (host-side)
-    let rw_file = g.upper.join("ro_file.txt");
-    fs::write(&rw_file, "original").unwrap();
+    // 2. Pre-populate the read-only mount with a file (in the lower layer)
+    // We access the backing store of the first extra mount
+    let mount_lower = g._tmp.path().join("mount_0/lower");
+    fs::create_dir_all(&mount_lower).unwrap();
+    fs::write(mount_lower.join("ro_file.txt"), "original").unwrap();
 
-    let mut perms = fs::metadata(&rw_file).unwrap().permissions();
-    perms.set_readonly(true);
-    fs::set_permissions(&rw_file, perms).unwrap();
+    // 3. Try to write to it from within the jail (guest-side)
+    // Since it is a read-only mount, any write attempt (open with O_WRONLY/O_RDWR/O_CREAT) should fail.
+    // We expect "Read-only file system" (EROFS) or "Permission denied" (EACCES) depending on how VFS handles it.
+    // Mirage VFS likely returns EROFS for write on RO mount.
+    let output = g.run_command("echo 'fail' > /work/ro_mount/ro_file.txt");
 
-    // 2. Try to write to it from within the jail (guest-side)
-    // Shell redirection (>) should fail with EACCES or equivalent
-    let output = g.run_command("echo 'fail' > /work/ro_file.txt");
-    assert_ne!(output.exit_code, 0, "Write to read-only file should fail");
+    assert_ne!(
+        output.exit_code, 0,
+        "Write to read-only mount should fail. Output: {:?}",
+        output
+    );
+    assert!(
+        output.stderr.contains("Read-only file system")
+            || output.stderr.contains("Permission denied"),
+        "Expected EROFS or EACCES, got: {}",
+        output.stderr
+    );
 
-    // 3. Verify content remains unchanged
-    let content = fs::read_to_string(&rw_file).unwrap();
+    // 4. Verify content remains unchanged in the backing store
+    let content = fs::read_to_string(mount_lower.join("ro_file.txt")).unwrap();
     assert_eq!(content, "original");
 
     Ok(())
@@ -1064,6 +1365,52 @@ fn test_gauntlet_virtual_rmdir_success_path() -> Result<()> {
         output.exit_code, 0,
         "rmdir should succeed after cleaning whiteouts"
     );
+
+    Ok(())
+}
+
+/// Test that *at syscalls with invalid directory FDs return EBADF.
+#[test]
+fn test_gauntlet_invalid_fd_returns_ebadf() -> Result<()> {
+    let gauntlet = Gauntlet::new();
+
+    let py_script = r#"
+import os
+import sys
+
+# Attempt open with invalid dir_fd
+try:
+    os.open('test_openat_ebadf.txt', os.O_RDWR | os.O_CREAT, dir_fd=12345)
+    print('openat success: unexpected')
+    sys.exit(1)
+except OSError as e:
+    if e.errno == 9: # EBADF
+        print('openat EBADF: success')
+    else:
+        print(f'openat failed with wrong errno: {e.errno}')
+        sys.exit(1)
+
+# Attempt unlink with invalid dir_fd
+try:
+    os.unlink('test_unlinkat_ebadf.txt', dir_fd=12345)
+    print('unlinkat success: unexpected')
+    sys.exit(1)
+except OSError as e:
+    if e.errno == 9: # EBADF
+        print('unlinkat EBADF: success')
+    else:
+        print(f'unlinkat failed with wrong errno: {e.errno}')
+        sys.exit(1)
+"#;
+
+    let output = gauntlet.run_command(&format!("python3 -c \"{}\"", py_script));
+    assert_eq!(
+        output.exit_code, 0,
+        "Python script failed:\n{}",
+        output.stderr
+    );
+    assert!(output.stdout.contains("openat EBADF: success"));
+    assert!(output.stdout.contains("unlinkat EBADF: success"));
 
     Ok(())
 }

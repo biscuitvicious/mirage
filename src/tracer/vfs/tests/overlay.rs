@@ -583,3 +583,44 @@ fn test_vfs_rmdir_virtual_internal_cleanup() -> io::Result<()> {
 
     Ok(())
 }
+
+#[test]
+fn test_rmdir_virtual_deepest_match() -> io::Result<()> {
+    let mut vfs = VFS::new();
+    let outer_host = TempDir::new()?;
+    let inner_host = TempDir::new()?;
+
+    vfs.add_mount(
+        outer_host.path().to_path_buf(),
+        PathBuf::from("/work"),
+        MountMode::ReadWrite,
+        None,
+    );
+    vfs.add_mount(
+        inner_host.path().to_path_buf(),
+        PathBuf::from("/work/inner"),
+        MountMode::ReadWrite,
+        None,
+    );
+
+    // Create a directory in the inner mount
+    let target_guest = Path::new("/work/inner/target");
+    let target_host_inner = inner_host.path().join("target");
+    fs::create_dir(&target_host_inner)?;
+
+    // Ensure it doesn't exist in outer mount to be sure we're testing the selection
+    let target_host_outer = outer_host.path().join("inner/target");
+    assert!(!target_host_outer.exists());
+
+    // rmdir_virtual should use inner mount.
+    vfs.rmdir_virtual(Pid::from_raw(123), target_guest)?;
+
+    // Verify it was deleted from inner host
+    assert!(!target_host_inner.exists());
+
+    // Verify whiteout was created in inner host's parent (since /work/inner is the mount root)
+    // The removed directory is "target", so .wh.target should be created in inner_host.
+    assert!(inner_host.path().join(".wh.target").exists());
+
+    Ok(())
+}

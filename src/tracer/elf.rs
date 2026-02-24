@@ -22,14 +22,43 @@ pub fn read_elf_interp(binary_path: &Path) -> Result<Option<String>> {
         return Ok(None); // 32-bit not supported for now
     }
 
-    // Get program header info
-    let phdr_offset = u64::from_le_bytes([
-        header[32], header[33], header[34], header[35], header[36], header[37], header[38],
-        header[39],
-    ]);
+    const ELFDATA2LSB: u8 = 1;
+    const ELFDATA2MSB: u8 = 2;
 
-    let phdr_entry_size = u16::from_le_bytes([header[54], header[55]]) as usize;
-    let phdr_count = u16::from_le_bytes([header[56], header[57]]) as usize;
+    // Check endianness (EI_DATA)
+    let is_le = match header[5] {
+        ELFDATA2LSB => true,
+        ELFDATA2MSB => false,
+        _ => return Ok(None),
+    };
+
+    let u16_from = |b: [u8; 2]| {
+        if is_le {
+            u16::from_le_bytes(b)
+        } else {
+            u16::from_be_bytes(b)
+        }
+    };
+    let u32_from = |b: [u8; 4]| {
+        if is_le {
+            u32::from_le_bytes(b)
+        } else {
+            u32::from_be_bytes(b)
+        }
+    };
+    let u64_from = |b: [u8; 8]| {
+        if is_le {
+            u64::from_le_bytes(b)
+        } else {
+            u64::from_be_bytes(b)
+        }
+    };
+
+    // Get program header info
+    let phdr_offset = u64_from(header[32..40].try_into().unwrap());
+
+    let phdr_entry_size = u16_from(header[54..56].try_into().unwrap()) as usize;
+    let phdr_count = u16_from(header[56..58].try_into().unwrap()) as usize;
 
     // Read program headers
     file.seek(SeekFrom::Start(phdr_offset))?;
@@ -39,16 +68,12 @@ pub fn read_elf_interp(binary_path: &Path) -> Result<Option<String>> {
         file.read_exact(&mut phdr)?;
 
         // PT_INTERP = 3
-        let p_type = u32::from_le_bytes([phdr[0], phdr[1], phdr[2], phdr[3]]);
+        let p_type = u32_from(phdr[0..4].try_into().unwrap());
 
         if p_type == 3 {
             // Found PT_INTERP
-            let offset = u64::from_le_bytes([
-                phdr[8], phdr[9], phdr[10], phdr[11], phdr[12], phdr[13], phdr[14], phdr[15],
-            ]);
-            let filesz = u64::from_le_bytes([
-                phdr[32], phdr[33], phdr[34], phdr[35], phdr[36], phdr[37], phdr[38], phdr[39],
-            ]);
+            let offset = u64_from(phdr[8..16].try_into().unwrap());
+            let filesz = u64_from(phdr[32..40].try_into().unwrap());
 
             // Read interpreter path
             file.seek(SeekFrom::Start(offset))?;
@@ -68,4 +93,52 @@ pub fn read_elf_interp(binary_path: &Path) -> Result<Option<String>> {
 
     // No PT_INTERP found (static binary)
     Ok(None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+    use tempfile::NamedTempFile;
+
+    #[test]
+    fn test_read_elf_interp_big_endian() -> Result<()> {
+        let mut temp_file = NamedTempFile::new()?;
+        let mut elf_data = vec![0u8; 64];
+
+        // ELF Magic
+        elf_data[0..4].copy_from_slice(&[0x7f, b'E', b'L', b'F']);
+        elf_data[4] = 2; // 64-bit
+        elf_data[5] = 2; // ELFDATA2MSB (Big Endian)
+
+        // Program header offset = 64
+        elf_data[32..40].copy_from_slice(&64u64.to_be_bytes());
+        // e_phentsize = 56
+        elf_data[54..56].copy_from_slice(&56u16.to_be_bytes());
+        // e_phnum = 1
+        elf_data[56..58].copy_from_slice(&1u16.to_be_bytes());
+
+        // Write ELF header
+        temp_file.write_all(&elf_data)?;
+
+        // Write PT_INTERP Program Header
+        let mut phdr = vec![0u8; 56];
+        // p_type = 3 (PT_INTERP)
+        phdr[0..4].copy_from_slice(&3u32.to_be_bytes());
+        // p_offset = 64 + 56 = 120
+        phdr[8..16].copy_from_slice(&120u64.to_be_bytes());
+        // p_filesz = 14 ("/lib/ld64.so.1" + null)
+        let interp_str = "/lib/ld64.so.1\0";
+        phdr[32..40].copy_from_slice(&(interp_str.len() as u64).to_be_bytes());
+
+        temp_file.write_all(&phdr)?;
+
+        // Write interpreter string
+        temp_file.write_all(interp_str.as_bytes())?;
+
+        let interp = read_elf_interp(temp_file.path())?;
+        assert_eq!(interp, Some("/lib/ld64.so.1".to_string()));
+
+        Ok(())
+    }
 }

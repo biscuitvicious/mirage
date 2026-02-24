@@ -1,12 +1,13 @@
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use clap::Parser;
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use tracing::info;
 
+use crate::tracer::vfs::MountEntry;
 use crate::{
-    config::{verbose::Verbose, Config},
+    config::{Config, verbose::Verbose},
     tracer::{
         bootstrap::Bootstrap,
         hypervisor::Hypervisor,
@@ -31,7 +32,7 @@ pub struct Args {
     #[arg(short, long)]
     system: bool,
 
-    /// Clear environment variables
+    /// Pass-through environment variables to the guest
     #[arg(long)]
     keep_env: bool,
 
@@ -61,7 +62,7 @@ fn init_config(mut init: impl FnMut(&mut Config)) -> &'static Config {
 }
 
 pub fn global_config() -> &'static Config {
-    CONFIG.get_or_init(|| Config::default())
+    CONFIG.get_or_init(Config::default)
 }
 
 pub fn run_iter(args_itr: impl Iterator<Item = String>) -> Result<()> {
@@ -73,7 +74,7 @@ pub fn run_vec(args_vec: Vec<String>) -> Result<()> {
     info!("Initializing Mirage: {}", pretty_argv);
 
     let args = Args::parse_from(&args_vec);
-    info!(?args, "Parsed args");
+    info!(?args, "Parsed app args");
 
     let config = init_config(|c| {
         if args.verbose {
@@ -86,48 +87,48 @@ pub fn run_vec(args_vec: Vec<String>) -> Result<()> {
     info!(mount_specs = ?mount_specs, "Parsed mounts");
 
     let vfs = build_vfs(mount_specs);
-    let workdir = resolve_initial_workdir(&vfs, args.work_dir.as_deref());
 
-    info!(?workdir, "Selected initial working directory");
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
+    let workdir = resolve_workdir(&vfs, args.work_dir.as_deref(), cwd);
+    info!(?workdir, "Selected working directory");
 
     let result =
         Bootstrap::new(vfs, workdir, args.cmd, args.args, args.keep_env, false)?.dispatch();
 
     match result {
         Ok(Bootstrap::Handover(success)) => {
-            let mut hyperv = Hypervisor::new(success);
-            let exit_code = hyperv.run().context("Hypervisor exited with error")?;
+            let mut hyperv = Hypervisor::new(*success);
+            let exit_code = hyperv
+                .run()
+                .context("Unexpected error running command & tracer")?;
             std::process::exit(exit_code);
         }
         Err(e) => Err(e),
         _ => unreachable!(
-            "Invalid state: Bootstrap completed with unexpected state: {:?}",
+            "Invalid state: Bootstrap completed with non-Handover Ok(...) value: {:?}",
             result
         ),
     }
 }
 
-fn parse_mounts(
-    args: &Vec<String>,
-) -> Result<Vec<(PathBuf, PathBuf, MountMode, Option<Arc<File>>)>> {
+#[allow(clippy::type_complexity)]
+fn parse_mounts(args: &[String]) -> Result<Vec<(PathBuf, PathBuf, MountMode, Option<Arc<File>>)>> {
     let mut raw_sequence = Vec::new();
 
     let mut i = 1;
     while i < args.len() {
         let arg = &args[i];
         if arg == "-s" || arg == "--system" {
-            raw_sequence.push("system".to_string());
-        } else if arg == "-b" || arg == "--bind" {
-            if i + 1 < args.len() {
-                raw_sequence.push(args[i + 1].clone());
-                i += 1;
-            }
+            raw_sequence.push(("system".to_string(), true));
+        } else if (arg == "-b" || arg == "--bind") && i + 1 < args.len() {
+            raw_sequence.push((args[i + 1].clone(), false));
+            i += 1;
         }
         i += 1;
     }
 
     let mut mount_specs: Vec<(PathBuf, PathBuf, MountMode, Option<Arc<File>>)> = Vec::new();
-    for entry in &raw_sequence {
+    for (entry, is_system) in &raw_sequence {
         let specs_to_parse = if entry == "system" {
             vec![
                 "/dev::rw".to_string(),
@@ -163,9 +164,10 @@ fn parse_mounts(
                         let anchor = match File::open(&canonical_host) {
                             Ok(f) => Some(Arc::new(f)),
                             Err(e) => {
-                                if canonical_host.starts_with("/dev")
-                                    || canonical_host.starts_with("/proc")
-                                    || canonical_host.starts_with("/sys")
+                                if *is_system
+                                    && (canonical_host.starts_with("/dev")
+                                        || canonical_host.starts_with("/proc")
+                                        || canonical_host.starts_with("/sys"))
                                 {
                                     tracing::warn!(
                                         ?canonical_host,
@@ -321,16 +323,14 @@ fn validate_mounts(specs: &Vec<(PathBuf, PathBuf, MountMode, Option<Arc<File>>)>
     Ok(())
 }
 
-pub fn resolve_initial_workdir(vfs: &VFS, args_work_dir: Option<&str>) -> PathBuf {
+pub fn resolve_workdir(vfs: &VFS, args_work_dir: Option<&str>, host_cwd: PathBuf) -> PathBuf {
     if let Some(wd) = args_work_dir {
         return PathBuf::from(wd);
     }
 
-    let host_cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
-
     // Snap to the "Best" guest path:
     // 1. Try to find the deepest host-based mapping.
-    let mut deepest_mount: Option<&crate::tracer::vfs::MountEntry> = None;
+    let mut deepest_mount: Option<&MountEntry> = None;
     for m in &vfs.mounts {
         if host_cwd.starts_with(&m.host_path) {
             match deepest_mount {
@@ -362,20 +362,24 @@ pub fn resolve_initial_workdir(vfs: &VFS, args_work_dir: Option<&str>) -> PathBu
 
 #[cfg(test)]
 mod tests {
+    use std::fs::{create_dir_all, remove_dir_all};
+
+    use tempfile::tempdir;
+
     use super::*;
-    use crate::tracer::vfs::MountMode;
+    use crate::{init_test_logging, tracer::vfs::MountMode};
 
     #[test]
     fn test_real_world_command_line() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = tempdir().unwrap();
         let lower = tmp.path().join("lower");
         let upper = tmp.path().join("upper");
         let work = tmp.path().join("work");
         let data = tmp.path().join("data");
-        std::fs::create_dir_all(&lower).unwrap();
-        std::fs::create_dir_all(&upper).unwrap();
-        std::fs::create_dir_all(&work).unwrap();
-        std::fs::create_dir_all(&data).unwrap();
+        create_dir_all(&lower).unwrap();
+        create_dir_all(&upper).unwrap();
+        create_dir_all(&work).unwrap();
+        create_dir_all(&data).unwrap();
 
         let args = vec![
             "mirage".to_string(),
@@ -446,21 +450,17 @@ mod tests {
         )];
         assert!(validate_mounts(&specs).is_ok());
     }
+
     #[test]
-    // TODO: This test is flaky - occasionally fails with "No such file or directory (os error 2)".
-    // Known behavior:
-    // - Passes when run in isolation (`cargo test test_resolve_initial_workdir_snap`)
-    // - Fails sometimes when run with full test suite (`cargo test`)
-    // - Error occurs at line 473: "Failed to set CWD to host_abc"
-    // - Likely cause: CWD state leaking from other tests or tempdir cleanup issues
-    // - Related: test_resolve_initial_workdir_orphan passes reliably
     fn test_resolve_initial_workdir_snap() -> anyhow::Result<()> {
-        crate::init_test_logging();
+        init_test_logging();
         let mut vfs = VFS::new();
-        let tmp = tempfile::tempdir()?;
+        let tmp = tempdir()?;
         let host_a = tmp.path().join("a");
         let host_ab = host_a.join("b");
         let host_abc = host_ab.join("c");
+
+        create_dir_all(&host_abc).context("Failed to create host_abc")?;
 
         vfs.add_mount(
             host_a.clone(),
@@ -475,28 +475,29 @@ mod tests {
             None,
         );
 
-        let original_cwd = std::env::current_dir().context("Failed to get original CWD")?;
-        std::fs::create_dir_all(&host_abc).context("Failed to create host_abc")?;
-        std::env::set_current_dir(&host_abc).context("Failed to set CWD to host_abc")?;
-
-        let res = resolve_initial_workdir(&vfs, None);
-
-        std::env::set_current_dir(original_cwd)?;
+        let resolved_workdir = resolve_workdir(&vfs, None, host_abc);
 
         assert_eq!(
-            res,
+            resolved_workdir,
             PathBuf::from("/mnt2"),
             "Should snap to the deepest matching mount point"
         );
 
-        let _ = std::fs::remove_dir_all(&host_a);
+        let _ = remove_dir_all(&host_a);
         Ok(())
     }
 
     #[test]
     fn test_resolve_initial_workdir_orphan() -> anyhow::Result<()> {
-        crate::init_test_logging();
+        init_test_logging();
+
+        // Host CWD is outside /jail
+        let tmp = tempdir()?;
+        let other = tmp.path().join("other");
+        create_dir_all(&other)?;
+
         let mut vfs = VFS::new();
+
         // Host /jail is mapped to Guest /
         vfs.add_mount(
             PathBuf::from("/jail"),
@@ -505,24 +506,15 @@ mod tests {
             None,
         );
 
-        // Host CWD is outside /jail
-        let tmp = tempfile::tempdir()?;
-        let other = tmp.path().join("other");
-        let original_cwd = std::env::current_dir()?;
-        std::fs::create_dir_all(&other)?;
-        std::env::set_current_dir(&other)?;
-
-        let res = resolve_initial_workdir(&vfs, None);
-
-        std::env::set_current_dir(original_cwd)?;
+        let resolved_workdir = resolve_workdir(&vfs, None, other.clone());
 
         assert_eq!(
-            res,
+            resolved_workdir,
             PathBuf::from("/"),
             "Orphaned host CWD should snap to guest root if it's overmounted"
         );
 
-        let _ = std::fs::remove_dir_all(&other);
+        let _ = remove_dir_all(&other);
         Ok(())
     }
 }

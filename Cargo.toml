@@ -20,7 +20,11 @@ serde_json = "1.0"
 tracing = { version = "0.1.44", features = ["log"] }
 tracing-subscriber = { version = "0.3.22", features = ["env-filter", "json", "serde", "ansi"] }
 procfs = "0.18.0"
+lru = "0.16.3"
 
 [dev-dependencies]
 tempfile = "3.24"
 serial_test = "3.3"
+
+[profile.test]
+opt-level = 1

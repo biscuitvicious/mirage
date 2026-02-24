@@ -1,10 +1,10 @@
-use anyhow::{anyhow, bail, Context, Result};
-use libc::{pipe2, O_CLOEXEC, O_NONBLOCK};
+use anyhow::{Context, Result, anyhow, bail};
+use libc::{O_CLOEXEC, O_NONBLOCK, pipe2};
 use nix::errno::Errno;
 use nix::sys::signal::Signal;
-use nix::sys::wait::{waitpid, WaitPidFlag, WaitStatus};
+use nix::sys::wait::{WaitPidFlag, WaitStatus, waitpid};
 use nix::sys::{ptrace, signal, wait};
-use nix::unistd::{chdir, execve, fork, ForkResult, Pid};
+use nix::unistd::{ForkResult, Pid, chdir, execve, fork};
 use std::collections::HashMap;
 use std::ffi::CString;
 use std::fmt::Display;
@@ -16,6 +16,7 @@ use syscalls::Sysno;
 use tracing::{debug, error, info, info_span};
 
 use crate::{
+    Data, Order, Serde,
     tracee::{
         arch::native::InstructionPointer, get_syscall_info::SyscallInfo, process::TraceeProcess,
     },
@@ -25,7 +26,6 @@ use crate::{
         vfs::{FsOp, Symlinks, VFS},
     },
     types::{into_c_string, truncating_join},
-    Data, Order, Serde,
 };
 
 #[repr(i32)]
@@ -107,7 +107,7 @@ pub enum Bootstrap {
     Init(BootstrapInit),
     ForkChild(BootstrapForkChild),
     ForkParent(BootstrapForkParent),
-    Handover(BootstrapHandover),
+    Handover(Box<BootstrapHandover>),
 }
 
 impl Bootstrap {
@@ -184,7 +184,7 @@ impl Bootstrap {
         match self {
             Bootstrap::Init(i) => i.dispatch(),
             Bootstrap::ForkChild(c) => c.dispatch(),
-            Bootstrap::ForkParent(p) => p.dispatch().map(Bootstrap::Handover),
+            Bootstrap::ForkParent(p) => p.dispatch().map(|h| Bootstrap::Handover(Box::new(h))),
             res @ Bootstrap::Handover(_) => Ok(res),
         }
     }
@@ -312,6 +312,7 @@ impl BootstrapForkChild {
     }
 }
 
+#[allow(clippy::enum_variant_names)]
 enum BootstrapSupervisorState {
     AwaitExecveSyscallExit,
     AwaitFirstSyscallEntry,
@@ -355,14 +356,12 @@ impl BootstrapForkParent {
                 break Some((stage, errno));
             } else if bytes == 0 {
                 break None; // SUCCESS: Pipe closed by CLOEXEC
-            } else if bytes == -1 {
-                if Errno::last() == Errno::EAGAIN {
-                    if let Ok(WaitStatus::Exited(_, _)) | Ok(WaitStatus::Signaled(_, _, _)) =
-                        wait::waitpid(child, Some(WaitPidFlag::WNOHANG))
-                    {
-                        return Err(anyhow!(Errno::last()).context("Child died during startup"));
-                    }
-                }
+            } else if bytes == -1
+                && Errno::last() == Errno::EAGAIN
+                && let Ok(WaitStatus::Exited(_, _)) | Ok(WaitStatus::Signaled(_, _, _)) =
+                    wait::waitpid(child, Some(WaitPidFlag::WNOHANG))
+            {
+                return Err(anyhow!(Errno::last()).context("Child died during startup"));
             }
 
             attempts += 1;
@@ -583,7 +582,7 @@ impl BootstrapForkParent {
                                     Ok(mmap_address) => {
                                         let scratch_area = TracerScratchArea::new(
                                             ctx.tracee,
-                                            mmap_address as u64,
+                                            mmap_address,
                                             pending.size,
                                         );
 

@@ -37,11 +37,11 @@ impl Debug for ProgramState {
     }
 }
 
-impl Into<ProgramState> for ptrace_syscall_info {
-    fn into(self) -> ProgramState {
+impl From<ptrace_syscall_info> for ProgramState {
+    fn from(val: ptrace_syscall_info) -> Self {
         ProgramState {
-            pc: self.instruction_pointer,
-            sp: self.stack_pointer,
+            pc: val.instruction_pointer,
+            sp: val.stack_pointer,
         }
     }
 }
@@ -337,7 +337,6 @@ mod tests {
     }
 
     #[test]
-    #[allow(unused_unsafe)]
     fn test_from_exit_success() {
         let mut raw = make_raw_info(PTRACE_SYSCALL_INFO_EXIT);
         unsafe {
@@ -355,7 +354,6 @@ mod tests {
     }
 
     #[test]
-    #[allow(unused_unsafe)]
     fn test_from_exit_error() {
         let mut raw = make_raw_info(PTRACE_SYSCALL_INFO_EXIT);
         unsafe {
@@ -373,7 +371,6 @@ mod tests {
     }
 
     #[test]
-    #[allow(unused_unsafe)]
     fn test_from_seccomp() {
         let mut raw = make_raw_info(PTRACE_SYSCALL_INFO_SECCOMP);
         unsafe {

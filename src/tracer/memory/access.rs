@@ -5,7 +5,6 @@ use std::io::Write;
 use std::iter;
 
 use crate::tracee::process::TraceeProcess;
-use crate::types::arch_word_align;
 
 #[derive(Default, Debug, Clone, Copy, Eq, PartialEq, Hash)]
 pub struct PackedProcessInit {
@@ -22,8 +21,7 @@ pub struct RemoteMemoryWriter {
 impl Write for RemoteMemoryWriter {
     fn write(&mut self, buf: &[u8]) -> Result<usize, Error> {
         let count_written = self.tracee.memory.poke_bytes(self.position, buf)?;
-        let aligned_size = arch_word_align(count_written);
-        Ok(self.advance(aligned_size))
+        Ok(self.advance(count_written))
     }
 
     fn flush(&mut self) -> std::io::Result<()> {
@@ -96,15 +94,16 @@ impl ProcessInitPacker {
     }
 
     pub fn index_table_size(&self) -> usize {
-        let raw_size = (self.args.len() + 1 + self.env.len() + 1) * 8;
-        arch_word_align(raw_size)
+        let size = (self.args.len() + 1 + self.env.len() + 1) * 8;
+        // Align to 16 bytes for AArch64 compliance
+        (size + 15) & !15
     }
 
     pub fn string_area_size(&self) -> usize {
         iter::once(&self.cmd)
             .chain(&self.args)
             .chain(&self.env)
-            .map(|s| arch_word_align(s.count_bytes() + 1))
+            .map(|s| s.count_bytes() + 1)
             .sum::<usize>()
     }
 
@@ -113,9 +112,9 @@ impl ProcessInitPacker {
         dest_addr: u64,
         machine: TraceeProcess,
     ) -> Result<PackedProcessInit, Error> {
-        let mut index_table_writer = RemoteMemoryWriter::new(dest_addr, machine.clone());
+        let mut index_table_writer = RemoteMemoryWriter::new(dest_addr, machine);
         let mut string_area_writer =
-            RemoteMemoryWriter::new(dest_addr + self.index_table_size() as u64, machine.clone());
+            RemoteMemoryWriter::new(dest_addr + self.index_table_size() as u64, machine);
 
         let cmd_addr = string_area_writer.pos_was(|w| w.write_str(&self.cmd))?;
 
@@ -210,7 +209,8 @@ mod tests {
         .unwrap();
 
         let raw_size = 5 * 8;
-        let expected = arch_word_align(raw_size);
+        // Aligned to 16 bytes: 40 -> 48
+        let expected = (raw_size + 15) & !15;
 
         assert_eq!(packer.index_table_size(), expected);
     }
@@ -221,7 +221,7 @@ mod tests {
         let packer = ProcessInitPacker::new("/bin/sh".to_string(), vec![], vec![]).unwrap();
 
         let raw_size = 2 * 8;
-        let expected = arch_word_align(raw_size);
+        let expected = raw_size;
 
         assert_eq!(packer.index_table_size(), expected);
     }
@@ -236,7 +236,7 @@ mod tests {
         .unwrap();
         // Only cmd string
         // "/bin/sh\0" = 8 bytes
-        let expected = arch_word_align(8);
+        let expected = 8;
 
         assert_eq!(packer.string_area_size(), expected);
     }
@@ -260,7 +260,7 @@ mod tests {
         // "a" = 1 byte + 1 nul = 2 bytes
         let packer = ProcessInitPacker::new("a".to_string(), vec![], vec![]).unwrap();
 
-        let expected = arch_word_align(2);
+        let expected = 2;
 
         assert_eq!(packer.string_area_size(), expected);
     }

@@ -293,6 +293,34 @@ mod tests {
         }
     }
 
+    #[test]
+    fn test_truncating_join_utf8_boundary_safety() {
+        // "🦀" is 4 bytes.
+        // This test ensures we don't slice in the middle of a multibyte character
+        let result = truncating_join(["🦀"], ",", 2, ".");
+        assert!(result.len() <= 2);
+        // Expect result to be just "." because "🦀" (4 bytes) cannot fit in 1 byte (max 2 - ellipsis 1)
+        assert_eq!(result, ".");
+    }
+
+    #[test]
+    fn test_truncating_join_utf8_truncate_safety() {
+        // Case where `truncate` used to panic because it tried to cut a multibyte char in half.
+        // Max 4, ellipsis ".", delimiter ","
+        // Item 1: "🦀" (4 bytes). Fits exactly in 4? Yes.
+        // Item 2: "a". Total len would be 4 + 1(delim) + 1(a) = 6 > 4.
+        // Logic:
+        // target_content_len = 4 - 1 = 3.
+        // result is "🦀" (4 bytes).
+        // 4 > 3, so we must truncate result.
+        // floor_char_boundary("🦀", 3) -> 0.
+        // result becomes "".
+        // append ellipsis "." -> result ".".
+        let result = truncating_join(["🦀", "a"], ",", 4, ".");
+        assert!(result.len() <= 4);
+        assert_eq!(result, ".");
+    }
+
     // --- pretty_print_command_line ---
 
     #[test]
@@ -324,6 +352,17 @@ mod tests {
     }
 }
 
+fn floor_char_boundary(s: &str, index: usize) -> usize {
+    if index >= s.len() {
+        return s.len();
+    }
+    let mut i = index;
+    while !s.is_char_boundary(i) {
+        i -= 1;
+    }
+    i
+}
+
 /// Join items with a delimiter, truncating the result if it exceeds a maximum length.
 ///
 /// Postconditions:
@@ -339,28 +378,51 @@ where
     T::Item: Into<&'a str>,
 {
     let mut result: String = String::new();
-    for each in items {
-        if !result.is_empty() {
+
+    for (i, item) in items.into_iter().enumerate() {
+        let item_str = item.into();
+        let delimiter_len = if i > 0 { delimiter.len() } else { 0 };
+        let added_len = delimiter_len + item_str.len();
+
+        if result.len() + added_len > max_length {
+            // Calculate how much space we have for content (excluding ellipsis)
+            let target_content_len = max_length.saturating_sub(ellipsis.len());
+
+            // 1. Handle delimiter (if it helps fill up to target_content_len)
+            if i > 0 && result.len() < target_content_len {
+                let remaining = target_content_len - result.len();
+                let take = remaining.min(delimiter.len());
+                let cut = floor_char_boundary(delimiter, take);
+                result.push_str(&delimiter[..cut]);
+            }
+
+            // 2. Handle item (if it helps fill up to target_content_len)
+            if result.len() < target_content_len {
+                let remaining = target_content_len - result.len();
+                let take = remaining.min(item_str.len());
+                let cut = floor_char_boundary(item_str, take);
+                result.push_str(&item_str[..cut]);
+            }
+
+            // 3. If result is already longer than target_content_len (from previous iterations), truncate it.
+            if result.len() > target_content_len {
+                let cut = floor_char_boundary(&result, target_content_len);
+                result.truncate(cut);
+            }
+
+            // 4. Append ellipsis
+            let ellipsis_len_avail = max_length.saturating_sub(result.len());
+            let take_ellipsis = ellipsis_len_avail.min(ellipsis.len());
+            let cut = floor_char_boundary(ellipsis, take_ellipsis);
+            result.push_str(&ellipsis[..cut]);
+
+            return result;
+        }
+
+        if i > 0 {
             result.push_str(delimiter);
         }
-
-        let each_str = each.into();
-        if result.len() + each_str.len() > max_length {
-            // first append as much as possible of the current item
-            let space_left = max_length.saturating_sub(result.len());
-            let take_each_max = space_left.saturating_sub(ellipsis.len());
-            result.push_str(&each_str[..take_each_max]);
-
-            // make space for the ellipsis at the end (and deal with edge conditions)
-            result.truncate(max_length.saturating_sub(ellipsis.len()));
-
-            // add the ellipsis (while dealing with edge conditions)
-            let take_ellipsis_max = ellipsis.len().min(max_length);
-            result.push_str(&ellipsis[..take_ellipsis_max]);
-
-            break;
-        }
-        result.push_str(each_str);
+        result.push_str(item_str);
     }
     debug_assert!(result.len() <= max_length);
     result
@@ -374,7 +436,7 @@ fn quote_shell_like(arg: String) -> String {
     }
 }
 
-pub fn pretty_print_command_line<'a, I>(argv: I) -> String
+pub fn pretty_print_command_line<I>(argv: I) -> String
 where
     I: IntoIterator,
     I::Item: Into<String>,

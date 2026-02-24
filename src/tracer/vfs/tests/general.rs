@@ -49,6 +49,61 @@ fn test_vfs_virtual_appearance() -> io::Result<()> {
 }
 
 #[test]
+fn test_vfs_nested_virtual_ancestor_resolution() -> io::Result<()> {
+    let mut vfs = VFS::new();
+    let host_dir = TempDir::new()?;
+
+    // Mount at /work/a/b/c
+    vfs.add_mount(
+        host_dir.path().to_path_buf(),
+        PathBuf::from("/work/a/b/c"),
+        MountMode::ReadOnly,
+        None,
+    );
+
+    // /work/a should be a virtual ancestor (prefix resolution)
+    let res_a = vfs.resolve(Path::new("/work/a"), FsOp::Read, Symlinks::Follow, None)?;
+    assert!(res_a.suppress_syscall);
+    assert!(res_a.is_virtual);
+
+    // /work/a/b should be a virtual ancestor (stack resolution - within the /work/a/b/c stack)
+    // Wait, /work/a/b is NOT within the /work/a/b/c stack.
+    // find_mount_stack("/work/a/b") will return None because no mount is a prefix of /work/a/b.
+    // So it falls through to is_virtual_ancestor("/work/a/b"), which returns true.
+    let res_b = vfs.resolve(Path::new("/work/a/b"), FsOp::Read, Symlinks::Follow, None)?;
+    assert!(res_b.suppress_syscall);
+    assert!(res_b.is_virtual);
+
+    // Now test within a mount:
+    // Mount root at host_root
+    let host_root = TempDir::new()?;
+    vfs.add_mount(
+        host_root.path().to_path_buf(),
+        PathBuf::from("/"),
+        MountMode::ReadWrite,
+        None,
+    );
+
+    // Mount something else nested
+    let host_nested = TempDir::new()?;
+    vfs.add_mount(
+        host_nested.path().to_path_buf(),
+        PathBuf::from("/mount/nested"),
+        MountMode::ReadOnly,
+        None,
+    );
+
+    // /mount should be a virtual ancestor even though it's within the "/" mount stack
+    // (assuming /mount doesn't exist on host_root)
+    let res_mount = vfs.resolve(Path::new("/mount"), FsOp::Read, Symlinks::Follow, None)?;
+    assert!(res_mount.suppress_syscall);
+    assert!(res_mount.is_virtual);
+    assert_eq!(res_mount.host_path, PathBuf::new());
+
+    Ok(())
+}
+
+#[test]
 fn test_vfs_relative_mount_normalization() -> io::Result<()> {
     let mut vfs = VFS::new();
     let host = TempDir::new()?;
@@ -155,8 +210,8 @@ fn test_vfs_transparent_relative_mount() -> io::Result<()> {
         Symlinks::Leave,
         None,
     )?; // Contextless default is /
-        // Wait, if no pid, resolve uses / as base.
-        // Let's simulate pid context
+    // Without pid context, resolve defaults to / as base directory.
+    // Let's simulate pid context
 
     // We'll mock mask_path/get_virtual_cwd behavior in a real run,
     // but here we just check if the absolute resolution works.
