@@ -388,7 +388,9 @@ fn handle_test_syscall(spec: &str, args: Vec<String>) -> Result<()> {
             }
             // openat2(path, flags)
             let path = &args[0];
-            let flags = args[1].parse::<u64>().unwrap_or(0);
+            let flags = args[1]
+                .parse::<u64>()
+                .context("Failed to parse 'flags' as u64")?;
             // O_RDWR (2) or O_WRONLY (1) required for write test
             if flags & 3 == 0 {
                 bail!("openat2 requires O_RDWR or O_WRONLY flags for write test");
@@ -492,7 +494,9 @@ fn handle_test_syscall(spec: &str, args: Vec<String>) -> Result<()> {
             let path_str = &args[0];
             let path =
                 std::ffi::CString::new(path_str.as_str()).context("Path contains null byte")?;
-            let secs = args[1].parse::<i64>().unwrap_or(0);
+            let secs = args[1]
+                .parse::<i64>()
+                .context("Failed to parse 'secs' as i64")?;
             let times = [
                 libc::timespec {
                     tv_sec: secs as _,
