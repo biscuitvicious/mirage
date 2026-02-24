@@ -456,11 +456,12 @@ fn handle_test_syscall(spec: &str, args: Vec<String>) -> Result<()> {
                     _ => panic!("unknown syscall for ebadf test"),
                 };
                 if res < 0 {
-                    let errno = *libc::__errno_location();
-                    if errno == libc::EBADF {
+                    let err = std::io::Error::last_os_error();
+                    let errno = err.raw_os_error();
+                    if errno == Some(libc::EBADF) {
                         println!("{} EBADF: success", sys);
                     } else {
-                        bail!("{} failed with wrong errno: {}", sys, errno);
+                        bail!("{} failed with wrong errno: {:?}", sys, err);
                     }
                 } else {
                     if libc::close(res as i32) < 0 {

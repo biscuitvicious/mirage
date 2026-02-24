@@ -31,7 +31,7 @@ fn test_atomic_file_resurrection() {
     vfs.add_mount(work.clone(), PathBuf::from("/"), MountMode::WorkDir, None);
 
     // Resolve with Write (should trigger resurrection)
-    let res = vfs
+    let _res = vfs
         .resolve(
             std::path::Path::new("/foo"),
             FsOp::Write,

@@ -165,7 +165,8 @@ impl VirtualEnvironment {
             let r_end_plus_1 = r.end().checked_add(1);
             let new_range_end_plus_1 = new_range.end().checked_add(1);
 
-            let overlap_or_adjacent = (*new_range.start() <= *r.end() && *new_range.end() >= *r.start())
+            let overlap_or_adjacent = (*new_range.start() <= *r.end()
+                && *new_range.end() >= *r.start())
                 || r_end_plus_1.is_some_and(|val| *new_range.start() == val)
                 || new_range_end_plus_1.is_some_and(|val| *r.start() == val);
 
@@ -605,7 +606,7 @@ impl Hypervisor {
                                             child_ctx.env.cwd = ctx.env.cwd.clone();
                                         }
 
-                                         // Merge FD paths: only add parent FDs that child hasn't already modified (opened/closed)
+                                        // Merge FD paths: only add parent FDs that child hasn't already modified (opened/closed)
                                         for (fd, path) in &ctx.env.fd_paths {
                                             if !child_ctx.env.is_fd_dirty(*fd) {
                                                 child_ctx
@@ -615,7 +616,6 @@ impl Hypervisor {
                                                     .or_insert_with(|| path.clone());
                                             }
                                         }
-
 
                                         info!(
                                             parent = %ctx.pid,
@@ -1117,14 +1117,23 @@ impl Hypervisor {
 
         // FD TRACKING (Bulk cleanup)
         // close_range(first, last, flags)
-        if sysno == close_range && let Ok(0) = info_result {
+        if sysno == close_range
+            && let Ok(0) = info_result
+        {
             let first = entry_args[0];
             let last = entry_args[1];
             let flags = entry_args[2] as i32;
 
             // CLOSE_RANGE_CLOEXEC (1 << 2) only sets O_CLOEXEC, doesn't close FDs.
             // We only mark as dirty if FDs are actually being closed.
-            let is_cloexec = (flags as u32 & libc::CLOSE_RANGE_CLOEXEC) != 0;
+
+            // Define constant locally as it's not in libc for Android aarch64
+            #[cfg(target_arch = "aarch64")]
+            const CLOSE_RANGE_CLOEXEC: u32 = 1 << 2; // not in libc for aarch64
+            #[cfg(not(target_arch = "aarch64"))]
+            const CLOSE_RANGE_CLOEXEC: u32 = libc::CLOSE_RANGE_CLOEXEC;
+
+            let is_cloexec = (flags as u32 & CLOSE_RANGE_CLOEXEC) != 0;
 
             if !is_cloexec {
                 info!(first, last, "CLOSE_RANGE: Marking range as dirty");
@@ -1379,7 +1388,10 @@ impl Hypervisor {
             // Validate mode: should only contain R_OK | W_OK | X_OK | F_OK (0-7).
             // libc::faccessat returns EINVAL if invalid bits are set in mode.
             if (mode & !0x7) != 0 {
-                debug!(?mode, "faccessat called with invalid mode bits, suppressing with EINVAL");
+                debug!(
+                    ?mode,
+                    "faccessat called with invalid mode bits, suppressing with EINVAL"
+                );
                 ctx.suppress_syscall(sysno, Err(libc::EINVAL as u64))?;
                 return Ok(());
             }
@@ -1405,8 +1417,7 @@ impl Hypervisor {
                 }
             };
 
-            let result =
-                unsafe { libc::faccessat(libc::AT_FDCWD, c_path.as_ptr(), mode, flags) };
+            let result = unsafe { libc::faccessat(libc::AT_FDCWD, c_path.as_ptr(), mode, flags) };
             if result == 0 {
                 ctx.suppress_syscall(sysno, Ok(0))?;
             } else {
