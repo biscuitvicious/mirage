@@ -386,7 +386,8 @@ fn handle_test_syscall(spec: &str, args: Vec<String>) -> Result<()> {
             // openat2(path, flags)
             let path = &args[0];
             let flags = args[1].parse::<u64>().unwrap_or(0);
-            let c_path = std::ffi::CString::new(path.as_str()).unwrap();
+            let c_path =
+                std::ffi::CString::new(path.as_str()).context("Path contains null byte")?;
 
             #[repr(C)]
             struct open_how {
@@ -409,23 +410,34 @@ fn handle_test_syscall(spec: &str, args: Vec<String>) -> Result<()> {
                     std::mem::size_of::<open_how>(),
                 );
                 if res < 0 {
-                    let errno = *libc::__errno_location();
-                    eprintln!("openat2 failed with errno {}", errno);
+                    let err = std::io::Error::last_os_error();
+                    eprintln!("openat2 failed: {}", err);
                     std::process::exit(1);
                 }
-                libc::write(res as i32, "modified".as_ptr() as *const _, 8);
-                libc::close(res as i32);
+                let fd = res as i32;
+                if libc::write(fd, "modified".as_ptr() as *const _, 8) < 0 {
+                    let err = std::io::Error::last_os_error();
+                    eprintln!("write failed: {}", err);
+                    libc::close(fd);
+                    std::process::exit(1);
+                }
+                if libc::close(fd) < 0 {
+                    let err = std::io::Error::last_os_error();
+                    eprintln!("close failed: {}", err);
+                    std::process::exit(1);
+                }
             }
         }
         "rename" => {
-            let src = std::ffi::CString::new(args[0].as_str()).unwrap();
-            let dst = std::ffi::CString::new(args[1].as_str()).unwrap();
+            let src = std::ffi::CString::new(args[0].as_str())
+                .context("Source path contains null byte")?;
+            let dst = std::ffi::CString::new(args[1].as_str())
+                .context("Destination path contains null byte")?;
             unsafe {
                 let res = libc::rename(src.as_ptr(), dst.as_ptr());
                 if res < 0 {
-                    let errno = *libc::__errno_location();
-                    let err_str = std::ffi::CStr::from_ptr(libc::strerror(errno)).to_string_lossy();
-                    eprintln!("rename failed: {}", err_str);
+                    let err = std::io::Error::last_os_error();
+                    eprintln!("rename failed: {}", err);
                     std::process::exit(1);
                 }
             }
@@ -434,7 +446,7 @@ fn handle_test_syscall(spec: &str, args: Vec<String>) -> Result<()> {
             // args[0] is syscall name: openat or unlinkat
             let sys = &args[0];
             let dir_fd = 12345;
-            let path = std::ffi::CString::new("test.txt").unwrap();
+            let path = std::ffi::CString::new("test.txt").context("Path contains null byte")?;
             unsafe {
                 let res = match sys.as_str() {
                     "openat" => libc::syscall(
@@ -457,13 +469,18 @@ fn handle_test_syscall(spec: &str, args: Vec<String>) -> Result<()> {
                     }
                 } else {
                     eprintln!("{} succeeded unexpectedly", sys);
+                    if libc::close(res as i32) < 0 {
+                        let err = std::io::Error::last_os_error();
+                        eprintln!("close failed: {}", err);
+                    }
                     std::process::exit(1);
                 }
             }
         }
         "utime" => {
             let path_str = &args[0];
-            let path = std::ffi::CString::new(path_str.as_str()).unwrap();
+            let path =
+                std::ffi::CString::new(path_str.as_str()).context("Path contains null byte")?;
             let secs = args[1].parse::<i64>().unwrap_or(0);
             let times = [
                 libc::timespec {
@@ -483,9 +500,8 @@ fn handle_test_syscall(spec: &str, args: Vec<String>) -> Result<()> {
                     libc::AT_SYMLINK_NOFOLLOW,
                 );
                 if res < 0 {
-                    let errno = *libc::__errno_location();
-                    let err_str = std::ffi::CStr::from_ptr(libc::strerror(errno)).to_string_lossy();
-                    eprintln!("utimensat failed for {}: {}", path_str, err_str);
+                    let err = std::io::Error::last_os_error();
+                    eprintln!("utimensat failed for {}: {}", path_str, err);
                     std::process::exit(1);
                 }
             }

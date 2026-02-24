@@ -145,6 +145,57 @@ impl VirtualEnvironment {
         }
     }
 
+    pub fn is_fd_dirty(&self, fd: u64) -> bool {
+        self.fd_dirty.contains(&fd) || self.fd_dirty_ranges.iter().any(|r| r.contains(&fd))
+    }
+
+    pub fn add_dirty_range(&mut self, first: u64, last: u64) {
+        if first > last {
+            return;
+        }
+
+        let new_range = first..=last;
+
+        // Try to merge with existing ranges
+        let mut merged = false;
+        for r in &mut self.fd_dirty_ranges {
+            // Check if ranges overlap or are adjacent
+            if (first <= *r.end() && last >= *r.start())
+                || (first == *r.end() + 1)
+                || (*r.start() > 0 && last == *r.start() - 1)
+            {
+                let start = std::cmp::min(first, *r.start());
+                let end = std::cmp::max(last, *r.end());
+                *r = start..=end;
+                merged = true;
+                break;
+            }
+        }
+
+        if !merged {
+            self.fd_dirty_ranges.push(new_range);
+        }
+
+        // Periodically merge all ranges if the list grows too large
+        if self.fd_dirty_ranges.len() > 16 {
+            self.fd_dirty_ranges.sort_by_key(|r| *r.start());
+            let mut new_ranges = Vec::with_capacity(self.fd_dirty_ranges.len());
+            if let Some(first) = self.fd_dirty_ranges.first().cloned() {
+                let mut current = first;
+                for next in self.fd_dirty_ranges.iter().skip(1) {
+                    if *next.start() <= *current.end() + 1 {
+                        current = *current.start()..=std::cmp::max(*current.end(), *next.end());
+                    } else {
+                        new_ranges.push(current);
+                        current = next.clone();
+                    }
+                }
+                new_ranges.push(current);
+            }
+            self.fd_dirty_ranges = new_ranges;
+        }
+    }
+
     /// Whitelist-based inheritance for fork/clone.
     /// Only persistent state (CWD, open FDs) is preserved.
     pub fn inherit_from(parent: &Self) -> Self {
@@ -548,15 +599,9 @@ impl Hypervisor {
                                             child_ctx.env.cwd = ctx.env.cwd.clone();
                                         }
 
-                                        // Merge FD paths: only add parent FDs that child hasn't already modified (opened/closed)
+                                         // Merge FD paths: only add parent FDs that child hasn't already modified (opened/closed)
                                         for (fd, path) in &ctx.env.fd_paths {
-                                            let is_dirty = child_ctx.env.fd_dirty.contains(fd)
-                                                || child_ctx
-                                                    .env
-                                                    .fd_dirty_ranges
-                                                    .iter()
-                                                    .any(|r| r.contains(fd));
-                                            if !is_dirty {
+                                            if !child_ctx.env.is_fd_dirty(*fd) {
                                                 child_ctx
                                                     .env
                                                     .fd_paths
@@ -564,6 +609,7 @@ impl Hypervisor {
                                                     .or_insert_with(|| path.clone());
                                             }
                                         }
+
 
                                         info!(
                                             parent = %ctx.pid,
@@ -1068,20 +1114,28 @@ impl Hypervisor {
         if sysno == close_range && let Ok(0) = info_result {
             let first = entry_args[0];
             let last = entry_args[1];
-            info!(first, last, "CLOSE_RANGE: Marking range as dirty");
-            ctx.env.fd_dirty_ranges.push(first..=last);
+            let flags = entry_args[2] as i32;
 
-            // Also clear our tracked paths in this range
-            let to_remove: Vec<u64> = ctx
-                .env
-                .fd_paths
-                .keys()
-                .filter(|&&fd| fd >= first && fd <= last)
-                .cloned()
-                .collect();
-            for fd in to_remove {
-                ctx.env.fd_paths.remove(&fd);
-                self.vfs.close_readdir_session(ctx.pid, fd);
+            // CLOSE_RANGE_CLOEXEC (1 << 2) only sets O_CLOEXEC, doesn't close FDs.
+            // We only mark as dirty if FDs are actually being closed.
+            let is_cloexec = (flags & 4) != 0; // libc::CLOSE_RANGE_CLOEXEC is usually 4
+
+            if !is_cloexec {
+                info!(first, last, "CLOSE_RANGE: Marking range as dirty");
+                ctx.env.add_dirty_range(first, last);
+
+                // Also clear our tracked paths in this range
+                let to_remove: Vec<u64> = ctx
+                    .env
+                    .fd_paths
+                    .keys()
+                    .filter(|&&fd| fd >= first && fd <= last)
+                    .cloned()
+                    .collect();
+                for fd in to_remove {
+                    ctx.env.fd_paths.remove(&fd);
+                    self.vfs.close_readdir_session(ctx.pid, fd);
+                }
             }
         }
 
