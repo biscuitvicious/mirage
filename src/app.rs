@@ -383,6 +383,9 @@ pub fn resolve_workdir(vfs: &VFS, args_work_dir: Option<&str>, host_cwd: PathBuf
 fn handle_test_syscall(spec: &str, args: Vec<String>) -> Result<()> {
     match spec {
         "openat2" => {
+            if args.len() < 2 {
+                bail!("openat2 requires path and flags arguments");
+            }
             // openat2(path, flags)
             let path = &args[0];
             let flags = args[1].parse::<u64>().unwrap_or(0);
@@ -403,7 +406,7 @@ fn handle_test_syscall(spec: &str, args: Vec<String>) -> Result<()> {
 
             unsafe {
                 let res = libc::syscall(
-                    437,
+                    libc::SYS_openat2,
                     libc::AT_FDCWD,
                     c_path.as_ptr(),
                     &how,
@@ -426,6 +429,9 @@ fn handle_test_syscall(spec: &str, args: Vec<String>) -> Result<()> {
             }
         }
         "rename" => {
+            if args.len() < 2 {
+                bail!("rename requires src and dst arguments");
+            }
             let src = std::ffi::CString::new(args[0].as_str())
                 .context("Source path contains null byte")?;
             let dst = std::ffi::CString::new(args[1].as_str())
@@ -439,6 +445,9 @@ fn handle_test_syscall(spec: &str, args: Vec<String>) -> Result<()> {
             }
         }
         "ebadf" => {
+            if args.is_empty() {
+                bail!("ebadf requires syscall name argument (openat or unlinkat)");
+            }
             // args[0] is syscall name: openat or unlinkat
             let sys = &args[0];
             let dir_fd = 12345;
@@ -473,6 +482,9 @@ fn handle_test_syscall(spec: &str, args: Vec<String>) -> Result<()> {
             }
         }
         "utime" => {
+            if args.len() < 2 {
+                bail!("utime requires path and secs arguments");
+            }
             let path_str = &args[0];
             let path =
                 std::ffi::CString::new(path_str.as_str()).context("Path contains null byte")?;

@@ -1136,7 +1136,17 @@ impl Hypervisor {
             #[cfg(not(target_arch = "aarch64"))]
             const CLOSE_RANGE_CLOEXEC: u32 = libc::CLOSE_RANGE_CLOEXEC;
 
-            let is_cloexec = (flags as u32 & CLOSE_RANGE_CLOEXEC) != 0;
+            // CLOSE_RANGE_UNSHARE (1 << 1) - must match kernel definition
+            const CLOSE_RANGE_UNSHARE: u32 = 1 << 1;
+
+            let flags_u32 = flags as u32;
+            let is_cloexec = (flags_u32 & CLOSE_RANGE_CLOEXEC) != 0;
+
+            // Validate that only known flags are set
+            let valid_flags = CLOSE_RANGE_CLOEXEC | CLOSE_RANGE_UNSHARE;
+            if flags_u32 & !valid_flags != 0 {
+                debug!(flags = flags_u32, "close_range called with unknown flags, ignoring");
+            }
 
             if !is_cloexec {
                 info!(first, last, "CLOSE_RANGE: Marking range as dirty");
