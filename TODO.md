@@ -2,6 +2,25 @@
 
 ## High Priority (Existing)
 
+(Resurrected from having been removed during a possibly overly diligent code review):
+// ================================================================================================
+// TODO: Deep Virtual Existence - Mount Points and Their Ancestors Should Appear to Exist
+// ================================================================================================
+// Currently, operations like stat() on mount points/ancestors that don't exist on the host
+// return ENOENT. However, from the guest's perspective, these paths SHOULD exist as normal
+// directories - they just happen to be mount points or ancestors of mount points.
+//
+// This affects multiple syscalls beyond rename/rmdir:
+// - stat/lstat/newfstatat: Should return struct stat for virtual directories
+// - readdir: Should enumerate virtual mount ancestors as empty directories
+// - access/faccessat: Should return 0 for R_OK|W_OK|X_OK on virtual ancestors
+// - etc.
+//
+// The fix requires making is_ancestor_of_mount (and is_path_mount_point) "transparent" for
+// read operations - returning virtual success instead of ENOENT. This is a deeper architectural
+// change that touches resolve(), getdents, and all stat-like operations.
+// ================================================================================================
+
 ### Robust Stack Memory Injection
 * [x] Address reliability issues with current sp - 1024 injection strategy
 * [x] Research alternative injection methods (e.g., mmap trapdoor)
