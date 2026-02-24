@@ -1147,8 +1147,10 @@ impl Hypervisor {
             if flags_u32 & !valid_flags != 0 {
                 debug!(
                     flags = flags_u32,
-                    "close_range called with unknown flags, ignoring"
+                    "close_range called with unknown flags, returning EINVAL"
                 );
+                ctx.suppress_syscall(sysno, Err(libc::EINVAL as u64))?;
+                return Ok(());
             }
 
             if !is_cloexec {

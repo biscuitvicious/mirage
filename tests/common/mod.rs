@@ -289,6 +289,9 @@ impl Gauntlet {
 
         let mut cmd = Command::new(mirage_bin);
 
+        // Security: Enable test syscalls only when MIRAGE_TEST_MODE is set
+        cmd.env("MIRAGE_TEST_MODE", "1");
+
         // Add mount args (target is /work)
         let mount_args = self.build_mount_args("/work");
         for arg in mount_args {

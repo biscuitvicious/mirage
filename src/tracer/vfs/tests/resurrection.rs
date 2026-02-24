@@ -31,14 +31,13 @@ fn test_atomic_file_resurrection() {
     vfs.add_mount(work.clone(), PathBuf::from("/"), MountMode::WorkDir, None);
 
     // Resolve with Write (should trigger resurrection)
-    let _ = vfs
-        .resolve(
-            std::path::Path::new("/foo"),
-            FsOp::Write,
-            Symlinks::Follow,
-            None,
-        )
-        .unwrap();
+    vfs.resolve(
+        std::path::Path::new("/foo"),
+        FsOp::Write,
+        Symlinks::Follow,
+        None,
+    )
+    .unwrap();
 
     // Verify whiteout is gone
     assert!(!upper.join(".wh.foo").exists());

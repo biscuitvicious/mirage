@@ -1,4 +1,4 @@
-use anyhow::{Context, Result, bail};
+use anyhow::{bail, Context, Result};
 use clap::Parser;
 use std::fs::File;
 use std::path::{Path, PathBuf};
@@ -7,7 +7,7 @@ use tracing::info;
 
 use crate::tracer::vfs::MountEntry;
 use crate::{
-    config::{Config, verbose::Verbose},
+    config::{verbose::Verbose, Config},
     tracer::{
         bootstrap::Bootstrap,
         hypervisor::Hypervisor,
@@ -381,6 +381,12 @@ pub fn resolve_workdir(vfs: &VFS, args_work_dir: Option<&str>, host_cwd: PathBuf
 }
 
 fn handle_test_syscall(spec: &str, args: Vec<String>) -> Result<()> {
+    // Security: Only allow test syscalls when running in test mode
+    std::env::var("MIRAGE_TEST_MODE")
+        .ok()
+        .filter(|v| v == "1")
+        .context("Test syscalls are only available in test mode (set MIRAGE_TEST_MODE=1)")?;
+
     match spec {
         "openat2" => {
             if args.len() < 2 {
@@ -392,8 +398,9 @@ fn handle_test_syscall(spec: &str, args: Vec<String>) -> Result<()> {
                 .parse::<u64>()
                 .context("Failed to parse 'flags' as u64")?;
             // O_RDWR (2) or O_WRONLY (1) required for write test
-            if flags & 3 == 0 {
-                bail!("openat2 requires O_RDWR or O_WRONLY flags for write test");
+            // O_CREAT (0o100) must also be set to avoid ENOENT for missing files
+            if flags & 3 == 0 || flags & (libc::O_CREAT as u64) == 0 {
+                bail!("openat2 requires O_RDWR or O_WRONLY flags AND O_CREAT for write test");
             }
             let c_path =
                 std::ffi::CString::new(path.as_str()).context("Path contains null byte")?;

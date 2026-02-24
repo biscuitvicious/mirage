@@ -114,14 +114,12 @@ fn test_gauntlet_alpine_readonly_integrity() {
     let output = gauntlet.run_command("rm /work/etc/alpine-release");
     assert_eq!(output.exit_code, 0);
     assert!(gauntlet.upper.join("etc/.wh.alpine-release").exists());
-    assert!(
-        gauntlet
-            .base_layer
-            .as_ref()
-            .unwrap()
-            .join("etc/alpine-release")
-            .exists()
-    );
+    assert!(gauntlet
+        .base_layer
+        .as_ref()
+        .unwrap()
+        .join("etc/alpine-release")
+        .exists());
 }
 
 #[test]
@@ -411,9 +409,9 @@ fn test_gauntlet_openat2_copy_up() -> Result<()> {
     assert!(!gauntlet.upper.join("openat2_victim.txt").exists());
 
     // 2. Invoke openat2 via mirage internal test helper
-    // O_RDWR = 2
+    // O_RDWR = 2, O_CREAT = 64
     let output =
-        gauntlet.run_command("/usr/bin/mirage --test-syscall openat2 /work/openat2_victim.txt 2");
+        gauntlet.run_command("/usr/bin/mirage --test-syscall openat2 /work/openat2_victim.txt 66");
     assert_eq!(output.exit_code, 0, "openat2 failed: {}", output.stderr);
 
     // 3. Verify copy-up happened and content changed
