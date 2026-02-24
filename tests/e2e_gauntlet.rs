@@ -114,7 +114,14 @@ fn test_gauntlet_alpine_readonly_integrity() {
     let output = gauntlet.run_command("rm /work/etc/alpine-release");
     assert_eq!(output.exit_code, 0);
     assert!(gauntlet.upper.join("etc/.wh.alpine-release").exists());
-    assert!(gauntlet.base_layer.as_ref().unwrap().join("etc/alpine-release").exists());
+    assert!(
+        gauntlet
+            .base_layer
+            .as_ref()
+            .unwrap()
+            .join("etc/alpine-release")
+            .exists()
+    );
 }
 
 #[test]

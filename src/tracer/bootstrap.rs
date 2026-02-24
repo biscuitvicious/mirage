@@ -36,7 +36,6 @@ pub enum StartupStage {
     Chdir,
     Execve,
     ICantEven,
-    FilterEnv,
 }
 
 impl StartupStage {
@@ -47,7 +46,6 @@ impl StartupStage {
             3 => StartupStage::Chdir,
             4 => StartupStage::Execve,
             5 => StartupStage::ICantEven,
-            6 => StartupStage::FilterEnv,
             invalid => panic!("Invalid startup stage: {}", invalid),
         }
     }
@@ -65,7 +63,6 @@ impl Display for StartupStage {
             StartupStage::Chdir => write!(f, "Chdir"),
             StartupStage::Execve => write!(f, "Execve"),
             StartupStage::ICantEven => write!(f, "ICantEven"),
-            StartupStage::FilterEnv => write!(f, "FilterEnv"),
         }
     }
 }
@@ -274,15 +271,6 @@ impl BootstrapForkChild {
         let result = (|| -> std::result::Result<(), (StartupStage, Errno)> {
             ptrace::traceme().map_err(StartupStage::Traceme.errno_decorator())?;
             signal::raise(Signal::SIGSTOP).map_err(StartupStage::RaiseStop.errno_decorator())?;
-
-            // Security: Remove internal env vars from guest process
-            // FIXME: unsetenv is not async-signal-safe. Future implementations should build
-            // the filtered environment array before forking and pass it directly to execve/execvpe.
-            let env_name = c"MIRAGE_TEST_MODE";
-            let ret = unsafe { libc::unsetenv(env_name.as_ptr()) };
-            if ret != 0 {
-                return Err((StartupStage::FilterEnv, Errno::last()));
-            }
 
             if self.quiet {
                 use std::os::unix::io::IntoRawFd;
