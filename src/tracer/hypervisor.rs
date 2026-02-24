@@ -1281,9 +1281,18 @@ impl Hypervisor {
                 regs.syscall.args[1]
             } else {
                 regs.syscall.args[2]
-            } as i32;
+            };
             #[cfg(target_arch = "aarch64")]
-            let mode = regs.syscall.args[2] as i32;
+            let mode = regs.syscall.args[2];
+
+            #[cfg(target_arch = "x86_64")]
+            let flags = if sysno == access {
+                0
+            } else {
+                regs.syscall.args[3] as i32
+            };
+            #[cfg(target_arch = "aarch64")]
+            let flags = regs.syscall.args[3] as i32;
 
             let c_path = match CString::new(resolved_path.host_path.as_os_str().as_bytes()) {
                 Ok(p) => p,
@@ -1293,7 +1302,7 @@ impl Hypervisor {
                 }
             };
 
-            let result = unsafe { libc::faccessat(libc::AT_FDCWD, c_path.as_ptr(), mode, 0) };
+            let result = unsafe { libc::faccessat(libc::AT_FDCWD, c_path.as_ptr(), mode as i32, flags) };
             if result == 0 {
                 ctx.suppress_syscall(sysno, Ok(0))?;
             } else {

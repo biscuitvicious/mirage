@@ -114,14 +114,12 @@ fn test_gauntlet_alpine_readonly_integrity() {
     let output = gauntlet.run_command("rm /work/etc/alpine-release");
     assert_eq!(output.exit_code, 0);
     assert!(gauntlet.upper.join("etc/.wh.alpine-release").exists());
-    assert!(
-        gauntlet
-            .base_layer
-            .as_ref()
-            .unwrap()
-            .join("etc/alpine-release")
-            .exists()
-    );
+    assert!(gauntlet
+        .base_layer
+        .as_ref()
+        .unwrap()
+        .join("etc/alpine-release")
+        .exists());
 }
 
 #[test]
@@ -303,6 +301,101 @@ fn test_gauntlet_faccessat_copy_up() -> Result<()> {
     );
     assert_eq!(output.exit_code, 0);
     assert!(gauntlet.upper.join("read_only.txt").exists());
+
+    Ok(())
+}
+
+/// Verifies that faccessat returns EACCES for W_OK on a truly unreadable file.
+#[test]
+fn test_gauntlet_faccessat_w_ok_no_write_permission() -> Result<()> {
+    let gauntlet = Gauntlet::new();
+
+    let test_file = gauntlet.lower.join("no_write.txt");
+    fs::write(&test_file, "content").unwrap();
+    let metadata = fs::metadata(&test_file).unwrap();
+    let mut perms = metadata.permissions();
+    perms.set_readonly(true);
+    fs::set_permissions(&test_file, perms).unwrap();
+
+    let output = gauntlet
+        .run_command("python3 -c \"import os; print(os.access('/work/no_write.txt', os.W_OK))\"");
+    assert_eq!(output.exit_code, 0);
+    assert!(
+        output.stdout.contains("False"),
+        "W_OK access on read-only file should return False"
+    );
+
+    Ok(())
+}
+
+/// Verifies that faccessat returns EACCES for R_OK on an unreadable file.
+#[test]
+fn test_gauntlet_faccessat_r_ok_no_read_permission() -> Result<()> {
+    let gauntlet = Gauntlet::new();
+
+    let test_file = gauntlet.lower.join("no_read.txt");
+    fs::write(&test_file, "secret content").unwrap();
+
+    let guest_path = gauntlet.guest.join("no_read.txt");
+    let output = gauntlet.run_command(&format!("chmod 000 {}", guest_path.display()));
+    assert_eq!(output.exit_code, 0);
+
+    let output = gauntlet
+        .run_command("python3 -c \"import os; print(os.access('/work/no_read.txt', os.R_OK))\"");
+    assert_eq!(output.exit_code, 0);
+    assert!(
+        output.stdout.contains("False"),
+        "R_OK access on unreadable file should return False"
+    );
+
+    Ok(())
+}
+
+/// Verifies that faccessat returns EACCES for X_OK on a non-executable file.
+#[test]
+fn test_gauntlet_faccessat_x_ok_no_exec_permission() -> Result<()> {
+    let gauntlet = Gauntlet::new();
+
+    let test_file = gauntlet.lower.join("not_executable.txt");
+    fs::write(&test_file, "#!/bin/bash\necho hello").unwrap();
+
+    let output = gauntlet.run_command(
+        "python3 -c \"import os; print(os.access('/work/not_executable.txt', os.X_OK))\"",
+    );
+    assert_eq!(output.exit_code, 0);
+    assert!(
+        output.stdout.contains("False"),
+        "X_OK access on non-executable file should return False"
+    );
+
+    Ok(())
+}
+
+/// Verifies that faccessat returns True for valid permissions.
+#[test]
+fn test_gauntlet_faccessat_valid_permissions() -> Result<()> {
+    let gauntlet = Gauntlet::new();
+
+    let test_file = gauntlet.upper.join("writable_file.txt");
+    fs::write(&test_file, "content").unwrap();
+
+    let output = gauntlet.run_command(
+        "python3 -c \"import os; print(os.access('/work/writable_file.txt', os.W_OK))\"",
+    );
+    assert_eq!(output.exit_code, 0);
+    assert!(
+        output.stdout.contains("True"),
+        "W_OK access on writable file should return True"
+    );
+
+    let output = gauntlet.run_command(
+        "python3 -c \"import os; print(os.access('/work/writable_file.txt', os.R_OK))\"",
+    );
+    assert_eq!(output.exit_code, 0);
+    assert!(
+        output.stdout.contains("True"),
+        "R_OK access on readable file should return True"
+    );
 
     Ok(())
 }
