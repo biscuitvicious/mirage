@@ -154,6 +154,13 @@ impl VirtualEnvironment {
             return;
         }
 
+        // Reject ranges ending at u64::MAX since RangeInclusive<u64> cannot represent it
+        // (would require u64::MAX + 1 which overflows). This is an extremely unlikely edge case
+        // since no process has FD u64::MAX, but we document it for completeness.
+        if last == u64::MAX {
+            return;
+        }
+
         let mut new_range = first..=last;
 
         // Merge with existing ranges and remove the ones that are merged

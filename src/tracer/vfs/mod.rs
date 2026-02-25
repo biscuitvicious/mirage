@@ -187,6 +187,9 @@ impl VFS {
 
     /// Checks if a path is an ancestor of any mount point (regardless of whether the path exists).
     /// This is used to block operations like rmdir/rename on mount ancestors, matching Linux EBUSY semantics.
+    ///
+    /// Note: Root ("/") is handled specially - it returns true explicitly rather than being stored
+    /// in the mount_ancestors set, since we don't add root to avoid polluting the cache.
     pub fn is_ancestor_of_mount(&self, guest_path: &Path) -> bool {
         if guest_path == Path::new("/") {
             return true;
