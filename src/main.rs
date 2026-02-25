@@ -1,18 +1,36 @@
+use std::fs::File;
+
 use tracing_subscriber::{EnvFilter, filter::LevelFilter};
 
 fn main() -> anyhow::Result<()> {
+    init_tracing_subscriber();
+
+    mirage::app::run_iter(std::env::args())
+}
+
+// TODO: Configure tracing subscriber with Registry and Layers -- this is the idiomatic way as opposed to using legacy Subscriber
+fn init_tracing_subscriber() {
     let env_filter = EnvFilter::builder()
         .with_default_directive(LevelFilter::OFF.into())
         .from_env_lossy();
 
-    tracing_subscriber::fmt()
+    let fmt = tracing_subscriber::fmt()
         .with_env_filter(env_filter)
-        .with_writer(std::io::stderr)
         .with_file(true)
         .with_line_number(true)
         .with_target(false)
-        .with_ansi(false)
-        .init();
+        .with_level(false)
+        .without_time();
 
-    mirage::app::run_iter(std::env::args())
+    if let Ok(log_path) = std::env::var("LOG_FILE") {
+        let file = File::options()
+            .create(true)
+            .append(true)
+            .open(&log_path)
+            .expect(&format!("Failed to open configured log file: {}", log_path));
+
+        fmt.with_writer(file).init();
+    } else {
+        fmt.with_writer(std::io::stderr).init();
+    }
 }

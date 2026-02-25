@@ -22,18 +22,20 @@ tracing-subscriber = { version = "0.3.22", features = ["env-filter", "json", "se
 procfs = "0.18.0"
 lru = "0.16.3"
 
+[workspace]
+members = [".", "tests/gauntlet"]
+
 [dev-dependencies]
+gauntlet = { path = "tests/gauntlet" }
 tempfile = "3.24"
-serial_test = "3.3"
-test-log = {version = "0.2", default-features = false, features = ["trace"]}
+rstest = "0.26.1"
+rstest_reuse = "0.7.0"
 
 [[bin]]
 name = "mirage"
 path = "src/main.rs"
 
-[[bin]]
-name = "mirage_test_helper"
-path = "tests/bin/mirage_test_helper.rs"
+
 
 [profile.test]
 opt-level = 1

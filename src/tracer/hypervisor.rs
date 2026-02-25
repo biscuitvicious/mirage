@@ -1577,8 +1577,9 @@ impl Hypervisor {
                                 "Interpreter is virtualized, rewriting execve"
                             );
                             Some((
-                                interp_res.host_path.to_string_lossy().to_string(),
-                                command_path, // Use original guest path as argv[0]
+                                interp_res.host_path.to_string_lossy().to_string(), // loader_host_path
+                                interp_path,  // loader_guest_path
+                                command_path, // original_binary_guest_path
                             ))
                         } else {
                             // Interpreter exists on host, transparently available at the expected path - don't rewrite
@@ -1604,23 +1605,29 @@ impl Hypervisor {
             None
         };
 
-        if let Some((loader_host_path, original_binary_guest_path)) = needs_interp_rewrite {
+        if let Some((loader_host_path, loader_guest_path, original_binary_guest_path)) =
+            needs_interp_rewrite
+        {
             // Read original argv/envp from tracee memory
             let original_argv = ctx.tracee.memory.read_remote_str_array(argv_ptr)?;
             let original_envp = ctx.tracee.memory.read_remote_str_array(envp_ptr)?;
 
             info!(?original_argv, ?original_envp, "Original execve arguments");
 
-            // Rewrite: loader becomes command, original binary becomes argv[0]
-            // argv becomes: [original_binary_guest_path, original_argv[0], original_argv[1..]]
-            // NOTE: This assumes the hypervisor is active and will intercept the loader's
-            // subsequent open() call for argv[0] to redirect it to the host path if needed.
-            let mut new_argv = vec![original_binary_guest_path];
-            new_argv.extend(original_argv);
+            // The loader (ld-musl) is executed by the kernel as argv[0].
+            // In hypervisor, we use guest paths so VFS can intercept loader's open() calls.
+            // argv[1] is the binary to load (also guest path so VFS can intercept).
+            // argv[2...] are passed to the binary as its argv.
+            //
+            // Structure: [loader_guest_path, original_binary_guest_path, original_argv[0], original_argv[1], ...]
+            // Note: we skip original_argv[0] because binary_guest_path is already in argv[1]
+            let mut new_argv = vec![loader_guest_path.clone(), original_binary_guest_path];
+            new_argv.extend(original_argv.iter().skip(1).cloned());
 
-            info!(?loader_host_path, ?new_argv, "Rewriting execve for loader");
+            info!(?loader_guest_path, ?new_argv, "Rewriting execve for loader");
 
-            // Pack into scratch area using ProcessInitPacker
+            // Pack into scratch area. The actual command executed by the kernel is the *host* path
+            // to the loader.
             let packer = ProcessInitPacker::new(loader_host_path, new_argv, original_envp)?;
 
             let required_size = packer.required_size();

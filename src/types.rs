@@ -428,11 +428,12 @@ where
     result
 }
 
-fn quote_shell_like(arg: String) -> String {
-    if arg.contains(" ") {
-        format!("\"{}\"", arg)
+pub fn quote_shell_like<S: Into<String>>(arg: S) -> String {
+    let arg = arg.into();
+    if arg.contains(" ") && !(arg.starts_with('"') && arg.ends_with('"')) {
+        format!("\"{}\"", arg.replace("\"", r"\"))
     } else {
-        arg.to_owned()
+        arg
     }
 }
 

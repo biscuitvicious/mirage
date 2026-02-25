@@ -28,6 +28,7 @@ fn main() -> Result<()> {
                 std::ffi::CString::new(path.as_str()).context("Path contains null byte")?;
 
             #[repr(C)]
+            #[allow(non_camel_case_types)]
             struct open_how {
                 flags: u64,
                 mode: u64,

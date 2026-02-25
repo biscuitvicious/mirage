@@ -572,6 +572,8 @@ impl VFS {
             .copied()
             .collect();
 
+        debug!(?uppers, ?lowers, "Mount stack for resolution");
+
         let upper = uppers.last().cloned();
 
         let mut current_upper_dir = if let Some(up) = &upper {
@@ -608,6 +610,7 @@ impl VFS {
                 wh_name.push(comp);
                 let wh_path = current_upper_dir.join(&wh_name);
                 if wh_path.exists() {
+                    debug!(?wh_path, "Found whiteout");
                     if is_last && (op == FsOp::Mkdir) {
                         // PLANT-THEN-REVEAL RESURRECTION
                         let _ = Self::atomic_create_in_upper(
@@ -648,6 +651,7 @@ impl VFS {
 
                         is_resurrection = true;
                     } else {
+                        debug!("Lower layer blocked by whiteout");
                         return Err(io::Error::from(io::ErrorKind::NotFound));
                     }
                 }
@@ -664,8 +668,10 @@ impl VFS {
                 for low in lowers.iter().rev() {
                     let sub = sub_path_slice(&sub_components[..i + 1]);
                     let candidate = low.host_path.join(&sub);
+                    debug!(?candidate, "Checking lower layer");
                     if candidate.exists() || candidate.is_symlink() {
                         next_lower = candidate;
+                        debug!(host_path = ?next_lower, "Found in lower layer");
                         break;
                     }
                 }
@@ -674,18 +680,21 @@ impl VFS {
             if !next_upper.as_os_str().is_empty()
                 && (next_upper.exists() || next_upper.is_symlink())
             {
+                debug!(?next_upper, "Found in upper");
                 current_top = next_upper.clone();
                 current_upper_dir = next_upper;
                 is_in_lower = false;
 
                 // Opaque Directory Check
                 if current_top.is_dir() && current_top.join(".wh..wh..opq").exists() {
+                    debug!("Directory is opaque");
                     found_lower_path = PathBuf::new();
                     lower_blocked = true;
                 } else if !next_lower.as_os_str().is_empty() {
                     found_lower_path = next_lower;
                 }
             } else if !next_lower.as_os_str().is_empty() {
+                debug!(?next_lower, "Not in upper, using lower");
                 if upper.is_some() {
                     current_top = next_upper.clone();
                 } else {
@@ -1273,14 +1282,18 @@ impl VFS {
         let span = tracing::debug_span!("rmdir_virtual", path = %guest_path.display());
         let _enter = span.enter();
 
-        let guest_path = normalize_path(guest_path);
+        let resolved = self
+            .resolve(guest_path, FsOp::Write, Symlinks::Follow, Some(pid))
+            .map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
 
-        // 0. Check if this path IS a mount point - cannot delete mount points while mounted
-        for m in &self.mounts {
-            if m.guest_path == guest_path {
-                debug!(?guest_path, "Cannot rmdir: path is a mount point");
-                return Err(io::Error::from_raw_os_error(libc::EBUSY));
-            }
+        if !resolved.is_mount_transformed {
+            // Not in VFS, let the kernel handle it
+            return Err(io::Error::new(io::ErrorKind::Other, "pass through"));
+        }
+
+        if self.is_path_mount_point(guest_path) {
+            debug!(?guest_path, "Cannot rmdir: path is a mount point");
+            return Err(io::Error::from_raw_os_error(libc::EBUSY));
         }
 
         // 1. Find the upper layer path (deepest matching RW mount)

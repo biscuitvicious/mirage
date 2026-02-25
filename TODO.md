@@ -1,5 +1,30 @@
 # Mirage TODO List
 
+## Cross-Layer Symlink Virtualization (NEW)
+
+### Problem
+When Alpine Linux is mounted as a read-only base layer at `/` with an overlay on top, directory reads fail. This breaks:
+- `ls` commands (reading directories)
+- `which` and command PATH resolution  
+- Any functionality that requires reading directory contents
+
+### Root Cause
+Alpine uses busybox symlinks (e.g., `/bin/sh -> /bin/busybox`, `/bin/ls -> /bin/busybox`). When the base is read-only and overlaid:
+- Direct file access works (`/bin/touch file` works)
+- Directory reads fail
+- PATH-based command resolution fails
+
+### Requirements
+Symlinks MUST be deeply virtualized by Mirage and rewritten "on the fly" so they "land" in the correct layer. This requires:
+1. Intercepting symlink resolution in the VFS
+2. Rewriting symlink targets to point to the correct overlay layer
+3. Ensuring cross-layer symlink resolution works correctly with read-only bases
+
+### Status
+**Not started** - This is a fundamental virtualization issue that needs to be addressed before Alpine-at-root can be used as the default test environment.
+
+---
+
 ## High Priority (Existing)
 
 (Resurrected from having been removed during a possibly overly diligent code review):

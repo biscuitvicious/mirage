@@ -5,11 +5,16 @@ use std::path::Path;
 
 /// Read PT_INTERP from an ELF binary
 pub fn read_elf_interp(binary_path: &Path) -> Result<Option<String>> {
-    let mut file = File::open(binary_path)?;
+    let mut file = match File::open(binary_path) {
+        Ok(f) => f,
+        Err(_) => return Ok(None),
+    };
 
     // Read ELF header (64-bit)
     let mut header = [0u8; 64];
-    file.read_exact(&mut header)?;
+    if file.read_exact(&mut header).is_err() {
+        return Ok(None);
+    }
 
     // Check ELF magic
     if header[0..4] != [0x7f, b'E', b'L', b'F'] {

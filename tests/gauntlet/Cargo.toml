@@ -1,0 +1,16 @@
+[package]
+name = "gauntlet"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+mirage = { path = "../.." }
+anyhow = "1.0.100"
+regex = "1"
+tempfile = "3.24"
+libc = "0.2"
+
+[[bin]]
+name = "mirage_test_helper"
+path = "bin/mirage_test_helper.rs"

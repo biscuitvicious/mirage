@@ -119,55 +119,29 @@ impl Bootstrap {
         keep_env: bool,
         quiet: bool,
     ) -> Result<Self> {
-        let (c_cmd, mut c_argv, c_envp) = Self::build_execv_arguments(cmd, args, keep_env)?;
+        let (c_cmd, c_argv, c_envp) = Self::build_execv_arguments(cmd, args, keep_env)?;
 
         let resolved_workdir = vfs
             .resolve(&workdir, FsOp::Read, Symlinks::Leave, None)
             .with_context(|| format!("Failed to resolve workdir {:?}", workdir))?
             .host_path;
 
-        let mut c_resolved_command = into_c_string(
-            vfs.resolve(
+        let resolved_command = &vfs
+            .resolve(
                 Path::new(&*c_cmd.to_string_lossy()),
                 FsOp::Read,
                 Symlinks::Follow,
                 None,
             )
             .with_context(|| format!("Failed to resolve command {:?}", c_cmd))?
-            .host_path
-            .to_string_lossy()
-            .into_owned(),
-        )?;
+            .host_path;
 
-        // Check for PT_INTERP in the resolved host binary
-        if let Some(interp) =
-            crate::tracer::elf::read_elf_interp(Path::new(&*c_resolved_command.to_string_lossy()))?
-        {
-            // Resolve the interpreter path
-            let interp_res = vfs.resolve(Path::new(&interp), FsOp::Read, Symlinks::Follow, None)?;
+        let c_resolved_command = into_c_string(resolved_command.to_string_lossy().into_owned())?;
 
-            // If the interpreter is virtualized (host path != guest path), we must rewrite the execve
-            // to invoke the loader directly, passing the original binary as an argument.
-            // This is critical during bootstrap because the hypervisor is not yet active to intercept
-            // the loader's open() calls if we were to pass the guest path.
-            if interp_res.guest_path != interp_res.host_path {
-                info!(
-                    ?interp,
-                    host_interp = ?interp_res.host_path,
-                    "Rewriting bootstrap execve for virtualized interpreter"
-                );
-
-                let c_host_interp =
-                    into_c_string(interp_res.host_path.to_string_lossy().into_owned())?;
-
-                // Prepend interpreter to argv: [loader, original_binary, args...]
-                // Note: c_argv already contains [original_binary, args...]
-                c_argv.insert(0, c_host_interp.clone());
-
-                // Update command to execute the interpreter
-                c_resolved_command = c_host_interp;
-            }
-        }
+        // Note: We used to do interpreter rewriting here, but that requires setting up
+        // LD_LIBRARY_PATH and other environment variables which is complex.
+        // Instead, we rely on the hypervisor to handle dynamically linked binaries
+        // by intercepting the loader's open() calls.
 
         Ok(Bootstrap::Init(BootstrapInit {
             vfs,

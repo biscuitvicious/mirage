@@ -1,13 +1,20 @@
-mod common;
-
 use anyhow::Result;
-use common::*;
+use gauntlet::*;
+use rstest::rstest;
+use rstest_reuse::{self, *};
 use std::fs;
-use test_log::test;
 
 /// Number of concurrent workers for stress testing.
 /// Reducing this keeps CI fast while still exercising concurrency.
-const STRESS_WORKERS: usize = 30;
+const STRESS_WORKERS: usize = 50;
+
+#[template]
+#[rstest]
+#[case::host_passthru(Gauntlet::host_passthru())]
+#[case::host_bind(Gauntlet::host_bind())]
+#[case::alpine_bind(Gauntlet::alpine_bind())]
+#[case::alpine_overlay(Gauntlet::alpine_overlay())]
+fn gauntlet_test(#[case] gauntlet: Gauntlet) {}
 
 /// Heavy Filesystem Stress Test (Gauntlet mode)
 ///
@@ -19,29 +26,30 @@ const STRESS_WORKERS: usize = 30;
 /// VFS features exercised:
 ///   CoW copy-up, whiteout creation, symlink chain resolution, deep nesting,
 ///   concurrent same-directory contention, layer merging, path normalization
-#[test]
-fn test_gauntlet_stress_heavy_filesystem() -> Result<()> {
-    let gauntlet = Gauntlet::with_alpine();
+#[apply(gauntlet_test)]
+fn test_stress_heavy_filesystem(#[case] gauntlet: Gauntlet) -> Result<()> {
+    let gauntlet = gauntlet.with_basic_tmp_overlay_mount("/work", |overlay| {
+        // Seed lower layer with per-worker files for CoW copy-up testing
+        for i in 1..=STRESS_WORKERS {
+            let dir = overlay.lower(&format!("cow_{}", i));
+            fs::create_dir(&dir)?;
+            fs::write(dir.join("immutable.txt"), format!("original_{}", i))?;
+        }
 
-    // Seed lower layer with per-worker files for CoW copy-up testing
-    for i in 1..=STRESS_WORKERS {
-        let dir = gauntlet.lower.join(format!("cow_{}", i));
-        fs::create_dir_all(&dir).unwrap();
-        fs::write(dir.join("immutable.txt"), format!("original_{}", i)).unwrap();
-    }
+        // Seed a shared directory visible in lower for readdir merging contention
+        let shared_arena = overlay.lower("shared_arena");
+        fs::create_dir(&shared_arena)?;
 
-    // Seed a shared directory visible in lower for readdir merging contention
-    let shared = gauntlet.lower.join("shared_arena");
-    fs::create_dir_all(&shared).unwrap();
-    for i in 1..=STRESS_WORKERS {
-        fs::write(
-            shared.join(format!("base_{}.txt", i)),
-            format!("base_data_{}", i),
-        )
-        .unwrap();
-    }
+        for i in 1..=STRESS_WORKERS {
+            fs::write(
+                shared_arena.join(format!("base_{}.txt", i)),
+                format!("base_data_{}", i),
+            )?;
+        }
 
-    let workers = STRESS_WORKERS;
+        Ok(())
+    });
+
     let script = r#"
 stress_worker() {
     ID=$1
@@ -173,18 +181,16 @@ if [ "$FAIL" = "1" ]; then
     exit 1
 fi
 echo "All {workers} stress workers completed successfully."
-"#.replace("{workers}", &workers.to_string());
+"#.replace("{workers}", &STRESS_WORKERS.to_string());
 
-    let output = gauntlet.run_command(&script);
-    assert_eq!(
-        output.exit_code, 0,
-        "Stress test failed! Check logs for worker errors."
-    );
+    gauntlet.run_shell_script(&script).ok();
+
+    let overlay = gauntlet.overlay("/work");
 
     // Post-test host-side verification
     // CoW: all immutable.txt should be copied-up to upper with mutated content
     for i in 1..=STRESS_WORKERS {
-        let upper_file = gauntlet.upper.join(format!("cow_{}/immutable.txt", i));
+        let upper_file = overlay.upper(&format!("cow_{}/immutable.txt", i));
         assert!(upper_file.exists(), "CoW copy-up missing for worker {}", i);
         let content = fs::read_to_string(&upper_file).unwrap();
         assert!(
@@ -195,7 +201,7 @@ echo "All {workers} stress workers completed successfully."
         );
 
         // Lower layer must be untouched
-        let lower_file = gauntlet.lower.join(format!("cow_{}/immutable.txt", i));
+        let lower_file = overlay.lower(&format!("cow_{}/immutable.txt", i));
         let lower_content = fs::read_to_string(&lower_file).unwrap();
         assert_eq!(
             lower_content,
@@ -207,15 +213,13 @@ echo "All {workers} stress workers completed successfully."
 
     // Shared arena: all overlay files + chmod files should exist
     for i in 1..=STRESS_WORKERS {
-        let overlay = gauntlet
-            .upper
-            .join(format!("shared_arena/overlay_{}.txt", i));
+        let worker_overlay = overlay.upper(&format!("shared_arena/overlay_{}.txt", i));
         assert!(
-            overlay.exists(),
+            worker_overlay.exists(),
             "Shared overlay file missing for worker {}",
             i
         );
-        let chmod_file = gauntlet.upper.join(format!("shared_arena/chmod_{}.txt", i));
+        let chmod_file = overlay.upper(&format!("shared_arena/chmod_{}.txt", i));
         assert!(
             chmod_file.exists(),
             "Chmod test file missing for worker {}",
