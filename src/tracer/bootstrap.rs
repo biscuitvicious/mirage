@@ -289,7 +289,8 @@ impl BootstrapForkChild {
                     libc::dup2(write_fd, 1);
                     libc::dup2(write_fd, 2);
                     // Only close if > 2 to avoid closing stdin/stdout/stderr.
-                    // If fd is 0/1/2, the File will be dropped automatically at scope end.
+                    // Note: into_raw_fd() consumes the File without running its destructor,
+                    // so the fd is not dropped. We only close explicitly when fd > 2.
                     if write_fd > 2 {
                         libc::close(write_fd);
                     }
