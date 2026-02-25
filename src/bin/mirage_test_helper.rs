@@ -58,10 +58,9 @@ fn main() -> Result<()> {
                     bail!("openat2 failed: {}", err);
                 }
                 let fd = res as i32;
-                if libc::write(fd, "modified".as_ptr() as *const _, 8) < 0 {
-                    let err = std::io::Error::last_os_error();
+                if libc::write(fd, "modified".as_ptr() as *const _, 8) != 8 {
                     libc::close(fd);
-                    bail!("write failed: {}", err);
+                    bail!("write failed: expected 8 bytes");
                 }
                 println!("FD: {}", fd);
                 if libc::close(fd) < 0 {
