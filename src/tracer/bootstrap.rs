@@ -288,6 +288,8 @@ impl BootstrapForkChild {
                     let write_fd = dev_null_write.into_raw_fd();
                     libc::dup2(write_fd, 1);
                     libc::dup2(write_fd, 2);
+                    // Only close if > 2 to avoid closing stdin/stdout/stderr.
+                    // If fd is 0/1/2, the File will be dropped automatically at scope end.
                     if write_fd > 2 {
                         libc::close(write_fd);
                     }

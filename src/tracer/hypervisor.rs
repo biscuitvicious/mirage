@@ -162,8 +162,8 @@ impl VirtualEnvironment {
             let r = &self.fd_dirty_ranges[i];
 
             // Check if ranges overlap or are adjacent
-            // Note: Direct u64 comparisons don't overflow. The checked_add calls below
-            // handle the edge case where r.end() or new_range.end() equals u64::MAX.
+            // Note: Direct u64 comparisons don't overflow. When r.end() or new_range.end()
+            // equals u64::MAX, checked_add returns None, so adjacent ranges to u64::MAX won't merge.
             let r_end_plus_1 = r.end().checked_add(1);
             let new_range_end_plus_1 = new_range.end().checked_add(1);
 

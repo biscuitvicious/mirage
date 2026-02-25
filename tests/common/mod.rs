@@ -316,7 +316,7 @@ impl Gauntlet {
         }
         cmd.arg("-b");
         cmd.arg(format!(
-            "{}:/usr/bin/mirage_test_helper:rw",
+            "{}:/usr/bin/mirage_test_helper:ro",
             test_helper_bin
         ));
 
