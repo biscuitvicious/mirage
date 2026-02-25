@@ -299,7 +299,7 @@ impl Gauntlet {
         }
 
         // Mount the mirage binary itself into the jail so it can be used for test helpers
-        let mirage_bin_path = mirage_bin.clone();
+        let mirage_bin_path = PathBuf::from(mirage_bin);
         if !mirage_bin_path.exists() {
             panic!("mirage binary not found at {}", mirage_bin_path.display());
         }
