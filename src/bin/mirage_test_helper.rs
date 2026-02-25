@@ -25,10 +25,10 @@ fn main() -> Result<()> {
             let flags = syscall_args[1]
                 .parse::<u64>()
                 .context("Failed to parse 'flags' as u64")?;
-            // Check that either O_RDWR or O_WRONLY is set (flags & 3 != 0 means at least one of bits 0 or 1 is set)
+            // Check that neither O_RDWR nor O_WRONLY is set (flags & 3 == 0 means bits 0 and 1 are both 0, i.e., O_RDONLY)
             // O_CREAT (0o100) must also be set to avoid ENOENT for missing files
             if flags & 3 == 0 || flags & (libc::O_CREAT as u64) == 0 {
-                bail!("openat2 requires O_RDWR or O_WRONLY flags AND O_CREAT for write test");
+                bail!("openat2 requires O_RDWR or O_WRONLY with O_CREAT for write test");
             }
             let c_path =
                 std::ffi::CString::new(path.as_str()).context("Path contains null byte")?;
