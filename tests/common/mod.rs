@@ -299,10 +299,21 @@ impl Gauntlet {
         }
 
         // Mount the mirage binary itself into the jail so it can be used for test helpers
+        let mirage_bin_path = mirage_bin.clone();
+        if !mirage_bin_path.exists() {
+            panic!("mirage binary not found at {}", mirage_bin_path.display());
+        }
         cmd.arg("-b");
         cmd.arg(format!("{}:/usr/bin/mirage:rw", mirage_bin));
 
         let test_helper_bin = env!("CARGO_BIN_EXE_mirage_test_helper");
+        let test_helper_bin_path = PathBuf::from(test_helper_bin);
+        if !test_helper_bin_path.exists() {
+            panic!(
+                "mirage_test_helper binary not found at {}",
+                test_helper_bin_path.display()
+            );
+        }
         cmd.arg("-b");
         cmd.arg(format!(
             "{}:/usr/bin/mirage_test_helper:rw",

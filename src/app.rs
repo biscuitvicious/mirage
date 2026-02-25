@@ -95,7 +95,7 @@ pub fn run_vec(args_vec: Vec<String>) -> Result<()> {
     let result = Bootstrap::new(
         vfs,
         workdir,
-        args.cmd.unwrap(),
+        args.cmd.expect("cmd is required"),
         args.args,
         args.keep_env,
         false,

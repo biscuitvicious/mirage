@@ -1131,6 +1131,7 @@ impl Hypervisor {
             // We only mark as dirty if FDs are actually being closed.
 
             // Define constant locally as it's not in libc for Android aarch64
+            // NOTE: This value must be kept in sync with the kernel's CLOSE_RANGE_CLOEXEC definition (1 << 2 = 4)
             #[cfg(target_arch = "aarch64")]
             const CLOSE_RANGE_CLOEXEC: u32 = 1 << 2; // not in libc for aarch64
             #[cfg(not(target_arch = "aarch64"))]
@@ -1144,7 +1145,7 @@ impl Hypervisor {
 
             // Validate that only known flags are set
             let valid_flags = CLOSE_RANGE_CLOEXEC | CLOSE_RANGE_UNSHARE;
-            if flags_u32 & !valid_flags != 0 {
+            if (flags_u32 & !valid_flags) != 0 {
                 debug!(
                     flags = flags_u32,
                     "close_range called with unknown flags, returning EINVAL"
