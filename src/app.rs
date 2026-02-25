@@ -1,4 +1,4 @@
-use anyhow::{Context, Result, bail};
+use anyhow::{bail, Context, Result};
 use clap::Parser;
 use std::fs::File;
 use std::path::{Path, PathBuf};
@@ -7,7 +7,7 @@ use tracing::info;
 
 use crate::tracer::vfs::MountEntry;
 use crate::{
-    config::{Config, verbose::Verbose},
+    config::{verbose::Verbose, Config},
     tracer::{
         bootstrap::Bootstrap,
         hypervisor::Hypervisor,
@@ -95,7 +95,7 @@ pub fn run_vec(args_vec: Vec<String>) -> Result<()> {
     let result = Bootstrap::new(
         vfs,
         workdir,
-        args.cmd.expect("cmd is required"),
+        args.cmd.ok_or_else(|| anyhow::anyhow!("cmd is required"))?,
         args.args,
         args.keep_env,
         false,

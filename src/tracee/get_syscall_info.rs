@@ -6,8 +6,8 @@ use std::fmt::Formatter;
 use std::mem::MaybeUninit;
 
 use crate::{
-    Data, Serde,
     types::{Hex, Naked},
+    Data, Serde,
 };
 
 #[cfg(target_arch = "aarch64")]
@@ -339,8 +339,10 @@ mod tests {
     #[test]
     fn test_from_exit_success() {
         let mut raw = make_raw_info(PTRACE_SYSCALL_INFO_EXIT);
-        raw.u.exit.rval = 42;
-        raw.u.exit.is_error = 0;
+        unsafe {
+            raw.u.exit.rval = 42;
+            raw.u.exit.is_error = 0;
+        }
 
         let info: SyscallInfo = raw.into();
         match info {
@@ -354,8 +356,10 @@ mod tests {
     #[test]
     fn test_from_exit_error() {
         let mut raw = make_raw_info(PTRACE_SYSCALL_INFO_EXIT);
-        raw.u.exit.rval = -2; // ENOENT
-        raw.u.exit.is_error = 1;
+        unsafe {
+            raw.u.exit.rval = -2; // ENOENT
+            raw.u.exit.is_error = 1;
+        }
 
         let info: SyscallInfo = raw.into();
         match info {
@@ -369,8 +373,10 @@ mod tests {
     #[test]
     fn test_from_seccomp() {
         let mut raw = make_raw_info(PTRACE_SYSCALL_INFO_SECCOMP);
-        raw.u.seccomp.nr = syscalls::Sysno::write as u64;
-        raw.u.seccomp.ret_data = 0xBEEF;
+        unsafe {
+            raw.u.seccomp.nr = syscalls::Sysno::write as u64;
+            raw.u.seccomp.ret_data = 0xBEEF;
+        }
 
         let info: SyscallInfo = raw.into();
         match info {

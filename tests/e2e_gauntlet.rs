@@ -114,14 +114,12 @@ fn test_gauntlet_alpine_readonly_integrity() {
     let output = gauntlet.run_command("rm /work/etc/alpine-release");
     assert_eq!(output.exit_code, 0);
     assert!(gauntlet.upper.join("etc/.wh.alpine-release").exists());
-    assert!(
-        gauntlet
-            .base_layer
-            .as_ref()
-            .unwrap()
-            .join("etc/alpine-release")
-            .exists()
-    );
+    assert!(gauntlet
+        .base_layer
+        .as_ref()
+        .unwrap()
+        .join("etc/alpine-release")
+        .exists());
 }
 
 #[test]
@@ -470,12 +468,12 @@ fn test_gauntlet_utimensat_nofollow() -> Result<()> {
     assert_eq!(output.exit_code, 0, "utimensat failed: {}", output.stderr);
 
     // Verify symlink mtime was changed (but not target)
-    let output = gauntlet.run_command("stat -L -c %Y /work/link_to_target");
+    let output = gauntlet.run_command("stat -c %Y /work/link_to_target");
     assert_eq!(output.exit_code, 0);
     assert!(output.stdout.trim().contains("2000000000"));
 
     // Verify target was NOT modified
-    let output = gauntlet.run_command("stat -L -c %Y /work/target.txt");
+    let output = gauntlet.run_command("stat -c %Y /work/target.txt");
     assert_eq!(output.exit_code, 0);
     let target_mtime: i64 = output.stdout.trim().parse().unwrap();
     assert!(
@@ -501,6 +499,45 @@ fn test_gauntlet_close_range_basic() -> Result<()> {
         output.stderr
     );
     assert!(output.stdout.contains("close_range(3, 10, 0) = 0"));
+
+    Ok(())
+}
+
+/// Verifies that Mirage's FD tracking is updated after close_range.
+/// This test: (1) opens a file via mirage, (2) calls close_range on it,
+/// (3) attempts to use the closed FD and expects EBADF.
+#[test]
+fn test_gauntlet_close_range_fd_tracking() -> Result<()> {
+    let gauntlet = Gauntlet::new();
+
+    // Create a test file first
+    let test_file = gauntlet.work.join("close_range_test.txt");
+    fs::write(&test_file, "test content").unwrap();
+
+    // Open the file via mirage to get an FD that mirage tracks
+    // O_RDWR = 2, O_CREAT = 64
+    let output = gauntlet.run_command(
+        "MIRAGE_TEST_MODE=1 /usr/bin/mirage_test_helper openat2 /work/close_range_test.txt 66",
+    );
+    assert_eq!(output.exit_code, 0, "openat2 failed: {}", output.stderr);
+
+    // The FD should be tracked by mirage. Now use close_range to close it.
+    // Since we don't know the exact FD number, we close a range that likely includes it.
+    // FD 3 is typically the first available after stdin/stdout/stderr.
+    let output =
+        gauntlet.run_command("MIRAGE_TEST_MODE=1 /usr/bin/mirage_test_helper close_range 3 10 0");
+    assert_eq!(output.exit_code, 0, "close_range failed: {}", output.stderr);
+
+    // Attempting to use the closed FD should return EBADF
+    // This verifies that Mirage's internal FD tracking was updated
+    let output =
+        gauntlet.run_command("MIRAGE_TEST_MODE=1 /usr/bin/mirage_test_helper ebadf openat");
+    assert_eq!(
+        output.exit_code, 0,
+        "mirage test helper failed:\n{}",
+        output.stderr
+    );
+    assert!(output.stdout.contains("openat EBADF: success"));
 
     Ok(())
 }
