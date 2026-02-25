@@ -281,6 +281,8 @@ impl BootstrapForkChild {
                     // Redirect stdin, stdout, stderr to /dev/null
                     let read_fd = dev_null_read.into_raw_fd();
                     libc::dup2(read_fd, 0);
+                    // dup2 closes the target fd, so read_fd is now closed if != 0
+                    // Only close explicitly if > 0 (wasn't fd 0)
                     if read_fd > 0 {
                         libc::close(read_fd);
                     }
@@ -288,9 +290,8 @@ impl BootstrapForkChild {
                     let write_fd = dev_null_write.into_raw_fd();
                     libc::dup2(write_fd, 1);
                     libc::dup2(write_fd, 2);
-                    // Only close if > 2 to avoid closing stdin/stdout/stderr.
-                    // Note: into_raw_fd() consumes the File without running its destructor,
-                    // so the fd is not dropped. We only close explicitly when fd > 2.
+                    // dup2 closes the target fd, so write_fd is now closed if != 1 && != 2
+                    // Only close explicitly if > 2 (wasn't stdin/stdout/stderr)
                     if write_fd > 2 {
                         libc::close(write_fd);
                     }

@@ -164,7 +164,7 @@ impl VFS {
 
         // Add all ancestors of the guest path to the ancestor cache
         // Note: we don't cache "/" or empty paths because is_ancestor_of_mount() handles root specially
-        let mut ancestor = normalized_guest;
+        let mut ancestor = normalized_guest.clone();
         while ancestor.pop() {
             if ancestor == Path::new("/") || ancestor.as_os_str().is_empty() {
                 break;
