@@ -1,4 +1,4 @@
-use anyhow::{Context, Result, bail};
+use anyhow::{bail, Context, Result};
 
 fn main() -> Result<()> {
     // Security: Only allow test syscalls when running in test mode
@@ -63,6 +63,7 @@ fn main() -> Result<()> {
                     libc::close(fd);
                     bail!("write failed: {}", err);
                 }
+                println!("FD: {}", fd);
                 if libc::close(fd) < 0 {
                     let err = std::io::Error::last_os_error();
                     bail!("close failed: {}", err);

@@ -1,6 +1,6 @@
 mod common;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use common::*;
 use std::fs;
 
@@ -521,11 +521,23 @@ fn test_gauntlet_close_range_fd_tracking() -> Result<()> {
     );
     assert_eq!(output.exit_code, 0, "openat2 failed: {}", output.stderr);
 
-    // The FD should be tracked by mirage. Now use close_range to close it.
-    // Since we don't know the exact FD number, we close a range that likely includes it.
-    // FD 3 is typically the first available after stdin/stdout/stderr.
-    let output =
-        gauntlet.run_command("MIRAGE_TEST_MODE=1 /usr/bin/mirage_test_helper close_range 3 10 0");
+    // Parse the FD number from the output
+    let fd_line = output
+        .stdout
+        .lines()
+        .find(|l| l.starts_with("FD: "))
+        .context("FD number not found in output")?;
+    let fd: i32 = fd_line
+        .strip_prefix("FD: ")
+        .context("Failed to parse FD")?
+        .parse()
+        .context("Failed to parse FD as i32")?;
+
+    // Now use close_range to close that specific FD
+    let output = gauntlet.run_command(&format!(
+        "MIRAGE_TEST_MODE=1 /usr/bin/mirage_test_helper close_range {} {} 0",
+        fd, fd
+    ));
     assert_eq!(output.exit_code, 0, "close_range failed: {}", output.stderr);
 
     // Attempting to use the closed FD should return EBADF
