@@ -304,7 +304,7 @@ impl Gauntlet {
             panic!("mirage binary not found at {}", mirage_bin_path.display());
         }
         cmd.arg("-b");
-        cmd.arg(format!("{}:/usr/bin/mirage:rw", mirage_bin));
+        cmd.arg(format!("{}:/usr/bin/mirage:ro", mirage_bin));
 
         let test_helper_bin = env!("CARGO_BIN_EXE_mirage_test_helper");
         let test_helper_bin_path = PathBuf::from(test_helper_bin);

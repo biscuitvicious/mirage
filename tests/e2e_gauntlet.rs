@@ -491,14 +491,14 @@ fn test_gauntlet_utimensat_nofollow() -> Result<()> {
 fn test_gauntlet_close_range_basic() -> Result<()> {
     let gauntlet = Gauntlet::new();
 
-    let output =
-        gauntlet.run_command("MIRAGE_TEST_MODE=1 /usr/bin/mirage_test_helper close_range 3 10 0");
+    let output = gauntlet
+        .run_command("MIRAGE_TEST_MODE=1 /usr/bin/mirage_test_helper close_range 100 110 0");
     assert_eq!(
         output.exit_code, 0,
         "close_range basic failed: {}",
         output.stderr
     );
-    assert!(output.stdout.contains("close_range(3, 10, 0) = 0"));
+    assert!(output.stdout.contains("close_range(100, 110, 0) = 0"));
 
     Ok(())
 }
@@ -558,14 +558,14 @@ fn test_gauntlet_close_range_fd_tracking() -> Result<()> {
 fn test_gauntlet_close_range_cloexec_flag() -> Result<()> {
     let gauntlet = Gauntlet::new();
 
-    let output =
-        gauntlet.run_command("MIRAGE_TEST_MODE=1 /usr/bin/mirage_test_helper close_range 3 10 4");
+    let output = gauntlet
+        .run_command("MIRAGE_TEST_MODE=1 /usr/bin/mirage_test_helper close_range 100 110 4");
     assert_eq!(
         output.exit_code, 0,
         "close_range with CLOSE_RANGE_CLOEXEC failed: {}",
         output.stderr
     );
-    assert!(output.stdout.contains("close_range(3, 10, 4) = 0"));
+    assert!(output.stdout.contains("close_range(100, 110, 4) = 0"));
 
     Ok(())
 }
@@ -574,14 +574,14 @@ fn test_gauntlet_close_range_cloexec_flag() -> Result<()> {
 fn test_gauntlet_close_range_unshare_flag() -> Result<()> {
     let gauntlet = Gauntlet::new();
 
-    let output =
-        gauntlet.run_command("MIRAGE_TEST_MODE=1 /usr/bin/mirage_test_helper close_range 3 10 2");
+    let output = gauntlet
+        .run_command("MIRAGE_TEST_MODE=1 /usr/bin/mirage_test_helper close_range 100 110 2");
     assert_eq!(
         output.exit_code, 0,
         "close_range with CLOSE_RANGE_UNSHARE failed: {}",
         output.stderr
     );
-    assert!(output.stdout.contains("close_range(3, 10, 2) = 0"));
+    assert!(output.stdout.contains("close_range(100, 110, 2) = 0"));
 
     Ok(())
 }
