@@ -27,5 +27,13 @@ tempfile = "3.24"
 serial_test = "3.3"
 test-log = {version = "0.2", default-features = false, features = ["trace"]}
 
+[[bin]]
+name = "mirage"
+path = "src/main.rs"
+
+[[bin]]
+name = "mirage_test_helper"
+path = "tests/bin/mirage_test_helper.rs"
+
 [profile.test]
 opt-level = 1
