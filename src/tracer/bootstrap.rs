@@ -201,12 +201,11 @@ impl Bootstrap {
             .map(into_c_string)
             .collect::<Result<Vec<_>>>()?;
 
-        let mut env_map = if keep_env {
+        let env_map = if keep_env {
             std::env::vars().collect::<HashMap<String, String>>()
         } else {
             HashMap::with_capacity(0)
         };
-        env_map.remove("MIRAGE_TEST_MODE");
 
         let c_envp = env_map
             .iter()

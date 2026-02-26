@@ -1,12 +1,6 @@
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 
 fn main() -> Result<()> {
-    // Security: Only allow test syscalls when running in test mode
-    std::env::var("MIRAGE_TEST_MODE")
-        .ok()
-        .filter(|v| v == "1")
-        .context("Test syscalls are only available in test mode (set MIRAGE_TEST_MODE=1)")?;
-
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 2 {
         bail!("Usage: mirage-test-helper <syscall> [args...]");

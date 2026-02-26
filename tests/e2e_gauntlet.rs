@@ -3,6 +3,7 @@ mod common;
 use anyhow::{Context, Result};
 use common::*;
 use std::fs;
+use test_log::test;
 
 #[test]
 fn test_gauntlet_cow_workflow() {
@@ -256,7 +257,7 @@ fn test_gauntlet_inheritance_safety() -> Result<()> {
         exec 3< /work/inherited_fd.txt
         (
             cd /work/existing_dir
-            read -u 3 line
+            read line <&3
             if [ "$line" = "parent data" ]; then
                 echo "child_read_ok" > /work/child_result.txt
             fi
@@ -409,10 +410,8 @@ fn test_gauntlet_openat2_copy_up() -> Result<()> {
     assert!(!gauntlet.upper.join("openat2_victim.txt").exists());
 
     // 2. Invoke openat2 via mirage internal test helper
-    // O_RDWR = 2, O_CREAT = 0o100 = 64
-    let output = gauntlet.run_command(
-        "MIRAGE_TEST_MODE=1 /usr/bin/mirage_test_helper openat2 /work/openat2_victim.txt 66",
-    );
+    // O_RDWR = 2
+    let output = gauntlet.run_test_helper("openat2 /work/openat2_victim.txt 66");
     assert_eq!(output.exit_code, 0, "openat2 failed: {}", output.stderr);
 
     // 3. Verify copy-up happened and content changed
@@ -462,9 +461,7 @@ fn test_gauntlet_utimensat_nofollow() -> Result<()> {
 
     // Use mirage test helper to invoke utimensat with AT_SYMLINK_NOFOLLOW
     // This sets mtime to 2000000000 seconds (Feb 18, 2033)
-    let output = gauntlet.run_command(
-        "MIRAGE_TEST_MODE=1 /usr/bin/mirage_test_helper utime /work/link_to_target 2000000000",
-    );
+    let output = gauntlet.run_test_helper("utime /work/link_to_target 2000000000");
     assert_eq!(output.exit_code, 0, "utimensat failed: {}", output.stderr);
 
     // Verify symlink mtime was changed (but not target)
@@ -491,8 +488,7 @@ fn test_gauntlet_utimensat_nofollow() -> Result<()> {
 fn test_gauntlet_close_range_basic() -> Result<()> {
     let gauntlet = Gauntlet::new();
 
-    let output = gauntlet
-        .run_command("MIRAGE_TEST_MODE=1 /usr/bin/mirage_test_helper close_range 100 110 0");
+    let output = gauntlet.run_test_helper("close_range 100 110 0");
     assert_eq!(
         output.exit_code, 0,
         "close_range basic failed: {}",
@@ -516,34 +512,27 @@ fn test_gauntlet_close_range_fd_tracking() -> Result<()> {
 
     // Open the file via mirage to get an FD that mirage tracks
     // O_RDWR = 2, O_CREAT = 64
-    let output = gauntlet.run_command(
-        "MIRAGE_TEST_MODE=1 /usr/bin/mirage_test_helper openat2 /work/close_range_test.txt 66",
-    );
+    let output = gauntlet.run_test_helper("openat2 /work/close_range_test.txt 66");
     assert_eq!(output.exit_code, 0, "openat2 failed: {}", output.stderr);
 
     // Parse the FD number from the output
-    let fd_line = output
+    let fd: i32 = output
         .stdout
         .lines()
         .find(|l| l.starts_with("FD: "))
-        .context("FD number not found in output")?;
-    let fd: i32 = fd_line
+        .context("FD number not found in output")?
         .strip_prefix("FD: ")
-        .context("Failed to parse FD")?
+        .context("Failed to strip FD prefix")?
         .parse()
         .context("Failed to parse FD as i32")?;
 
     // Now use close_range to close that specific FD
-    let output = gauntlet.run_command(&format!(
-        "MIRAGE_TEST_MODE=1 /usr/bin/mirage_test_helper close_range {} {} 0",
-        fd, fd
-    ));
+    let output = gauntlet.run_test_helper(&format!("close_range {} {} 0", fd, fd));
     assert_eq!(output.exit_code, 0, "close_range failed: {}", output.stderr);
 
     // Attempting to use the closed FD should return EBADF
     // This verifies that Mirage's internal FD tracking was updated
-    let output =
-        gauntlet.run_command("MIRAGE_TEST_MODE=1 /usr/bin/mirage_test_helper ebadf openat");
+    let output = gauntlet.run_test_helper("ebadf openat");
     assert_eq!(
         output.exit_code, 0,
         "mirage test helper failed:\n{}",
@@ -558,8 +547,7 @@ fn test_gauntlet_close_range_fd_tracking() -> Result<()> {
 fn test_gauntlet_close_range_cloexec_flag() -> Result<()> {
     let gauntlet = Gauntlet::new();
 
-    let output = gauntlet
-        .run_command("MIRAGE_TEST_MODE=1 /usr/bin/mirage_test_helper close_range 100 110 4");
+    let output = gauntlet.run_test_helper("close_range 100 110 4");
     assert_eq!(
         output.exit_code, 0,
         "close_range with CLOSE_RANGE_CLOEXEC failed: {}",
@@ -574,8 +562,7 @@ fn test_gauntlet_close_range_cloexec_flag() -> Result<()> {
 fn test_gauntlet_close_range_unshare_flag() -> Result<()> {
     let gauntlet = Gauntlet::new();
 
-    let output = gauntlet
-        .run_command("MIRAGE_TEST_MODE=1 /usr/bin/mirage_test_helper close_range 100 110 2");
+    let output = gauntlet.run_test_helper("close_range 100 110 2");
     assert_eq!(
         output.exit_code, 0,
         "close_range with CLOSE_RANGE_UNSHARE failed: {}",
@@ -1456,8 +1443,7 @@ fn test_gauntlet_virtual_rmdir_success_path() -> Result<()> {
 fn test_gauntlet_invalid_fd_returns_ebadf() -> Result<()> {
     let gauntlet = Gauntlet::new();
 
-    let output =
-        gauntlet.run_command("MIRAGE_TEST_MODE=1 /usr/bin/mirage_test_helper ebadf openat");
+    let output = gauntlet.run_test_helper("ebadf openat");
     assert_eq!(
         output.exit_code, 0,
         "mirage test helper failed:\n{}",
@@ -1465,34 +1451,13 @@ fn test_gauntlet_invalid_fd_returns_ebadf() -> Result<()> {
     );
     assert!(output.stdout.contains("openat EBADF: success"));
 
-    let output =
-        gauntlet.run_command("MIRAGE_TEST_MODE=1 /usr/bin/mirage_test_helper ebadf unlinkat");
+    let output = gauntlet.run_test_helper("ebadf unlinkat");
     assert_eq!(
         output.exit_code, 0,
         "mirage test helper failed:\n{}",
         output.stderr
     );
     assert!(output.stdout.contains("unlinkat EBADF: success"));
-
-    Ok(())
-}
-
-/// Verifies that internal environment variables (like MIRAGE_TEST_MODE)
-/// are filtered and do not leak into the guest process, even when using --keep-env.
-#[test]
-fn test_gauntlet_env_filtering() -> Result<()> {
-    let gauntlet = Gauntlet::new();
-
-    // The Gauntlet runs the command with MIRAGE_TEST_MODE=1 and --keep-env by default.
-    // The internal test mode flag should NOT leak into the guest environment.
-    let output = gauntlet.run_command("env");
-    assert_eq!(output.exit_code, 0, "env command failed: {}", output.stderr);
-
-    assert!(
-        !output.stdout.contains("MIRAGE_TEST_MODE"),
-        "MIRAGE_TEST_MODE leaked into guest environment:\n{}",
-        output.stdout
-    );
 
     Ok(())
 }

@@ -8,7 +8,7 @@ use std::num::NonZeroUsize;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
-use tracing::{debug, info, trace};
+use tracing::{debug, trace};
 
 use crate::types::arch_word_align;
 
@@ -232,11 +232,11 @@ impl VFS {
             debug!(
                 prefix = ?prefix,
                 stack_len = stack.len(),
-                "Mount stack found"
+                "Mount stack matches"
             );
             Some((prefix, stack))
         } else {
-            info!(guest_path = ?guest_path, "No mount stack found for path");
+            debug!(guest_path = ?guest_path, "No mount stack matches");
             None
         }
     }

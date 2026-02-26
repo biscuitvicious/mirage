@@ -3,6 +3,7 @@ mod common;
 use anyhow::Result;
 use common::*;
 use std::fs;
+use test_log::test;
 
 /// Number of concurrent workers for stress testing.
 /// Reducing this keeps CI fast while still exercising concurrency.

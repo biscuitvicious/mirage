@@ -6,8 +6,10 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::LazyLock;
 use tempfile::TempDir;
+use tracing::info;
 
-pub use mirage::init_test_logging;
+// Disabled in favor of test_log: add `use test_log::test;` to enable test logging in new test files
+// pub use mirage::init_test_logging;
 
 #[derive(Clone, Eq, PartialEq, Hash, Debug)]
 pub struct CommandLineOutput {
@@ -121,13 +123,17 @@ pub struct Gauntlet {
     /// Additional mounts beyond the default /work mount.
     /// Useful for testing partial virtualization scenarios.
     pub extra_mounts: Vec<ExtraMount>,
-    // TempDir guard is last in struct to ensure it is dropped last, freeing the directory
+    /// Path to the mirage test helper binary within the virtualized environment, used to
+    /// provoke the calling of hard to reach syscalls so that we can test their virtualization.
+    pub test_helper: String,
+    // TempDir guard is last in struct to ensure it is dropped last (freeing the directory)
     pub _tmp: TempDir,
 }
 
 impl Gauntlet {
     pub fn new() -> Self {
-        init_test_logging();
+        // Disabled in favor of test_log: add `use test_log::test;` to enable test logging in new test files
+        // init_test_logging();
 
         let tmp = create_temp_dir("Gauntlet");
 
@@ -153,6 +159,7 @@ impl Gauntlet {
             guest: PathBuf::from("/work"),
             base_layer: None,
             extra_mounts: Vec::new(),
+            test_helper: "/.mirage_testing/bin/mirage_test_helper".to_string(),
             _tmp: tmp,
         }
     }
@@ -289,35 +296,34 @@ impl Gauntlet {
 
         let mut cmd = Command::new(mirage_bin);
 
-        // Security: Enable test syscalls only when MIRAGE_TEST_MODE is set
-        cmd.env("MIRAGE_TEST_MODE", "1");
-
         // Add mount args (target is /work)
         let mount_args = self.build_mount_args("/work");
         for arg in mount_args {
             cmd.arg(arg);
         }
 
-        // Mount the mirage binary itself into the jail so it can be used for test helpers
-        let mirage_bin_path = PathBuf::from(mirage_bin);
-        if !mirage_bin_path.exists() {
-            panic!("mirage binary not found at {}", mirage_bin_path.display());
-        }
-        cmd.arg("-b");
-        cmd.arg(format!("{}:/usr/bin/mirage:ro", mirage_bin));
-
-        let test_helper_bin = env!("CARGO_BIN_EXE_mirage_test_helper");
-        let test_helper_bin_path = PathBuf::from(test_helper_bin);
-        if !test_helper_bin_path.exists() {
+        // Mount the mirage test helper binary into the jail so it can be used in tests to provoke hard to reach syscalls.
+        // NOTE ON PATH SELECTION (ANDROID/TERMUX COMPATIBILITY):
+        // We MUST NOT use standard Linux paths like `/usr/bin/mirage`, `/bin/mirage`, `/etc`, etc.
+        // In Termux, the default shell (`sh` / `bash`) automatically intercepts these hardcoded
+        // standard paths and rewrites them to the Termux prefix (e.g. `/data/data/.../usr/bin/mirage`)
+        // *before* calling execve. Mirage intercepts this translated path, fails to find it in the
+        // VFS mounts, and passes it through to the host where it doesn't exist (ENOENT).
+        // By using a custom, non-standard root directory (`/.mirage_testing/...`), we bypass Termux's
+        // translation hooks completely and keep our test tooling cleanly separated from the `/work` area.
+        let test_helper_bin = PathBuf::from(env!("CARGO_BIN_EXE_mirage_test_helper"));
+        if !test_helper_bin.exists() {
             panic!(
                 "mirage_test_helper binary not found at {}",
-                test_helper_bin_path.display()
+                test_helper_bin.display()
             );
         }
+
         cmd.arg("-b");
         cmd.arg(format!(
-            "{}:/usr/bin/mirage_test_helper:ro",
-            test_helper_bin
+            "{}:{}:ro",
+            test_helper_bin.display(),
+            self.test_helper
         ));
 
         // Choose shell invocation based on mount type:
@@ -337,12 +343,18 @@ impl Gauntlet {
             cmd.arg(script);
         }
 
-        let output = cmd.output().expect("Failed to execute mirage");
+        let output = cmd.output().expect("Failed to run mirage");
+
+        info!("Mirage command execution result: {:?}", output);
 
         CommandLineOutput {
             stdout: String::from_utf8_lossy(&output.stdout).to_string(),
             stderr: String::from_utf8_lossy(&output.stderr).to_string(),
             exit_code: output.status.code().unwrap_or(-1),
         }
+    }
+
+    pub fn run_test_helper(&self, args: &str) -> CommandLineOutput {
+        self.run_command(&format!("{} {}", self.test_helper, args))
     }
 }
