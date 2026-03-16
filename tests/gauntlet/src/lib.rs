@@ -584,7 +584,7 @@ impl Gauntlet {
         env_vars.entry(LOG_FILE.into()).or_insert(
             self.tmp_dir
                 .path()
-                .join("mirage.log")
+                .join(new_log_filename())
                 .to_string_lossy()
                 .into_owned()
                 .into(),
@@ -666,4 +666,16 @@ impl Gauntlet {
             },
         }
     }
+}
+
+fn new_log_filename() -> String {
+    static COUNTER: AtomicU16 = AtomicU16::new(1);
+
+    let next_cnt = COUNTER.fetch_add(1, Ordering::SeqCst);
+
+    // if increasing this max (1 000), also update the format string below
+    // (width of counter padding in `identity-{:03}` -- handles 001 - 999)
+    assert_ne!(1000, next_cnt, "Max tmp log files reached: {}", next_cnt,);
+
+    format!("mirage-{:03}.log", next_cnt)
 }

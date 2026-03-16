@@ -335,17 +335,6 @@ impl Hypervisor {
         // Kickstart all initial processes (currently just the root)
         let root_pid = self.root_pid;
         for ctx in self.processes.values_mut() {
-            let options = ptrace::Options::PTRACE_O_EXITKILL
-                | ptrace::Options::PTRACE_O_TRACESYSGOOD
-                | ptrace::Options::PTRACE_O_TRACEEXEC
-                | ptrace::Options::PTRACE_O_TRACEFORK
-                | ptrace::Options::PTRACE_O_TRACEVFORK
-                | ptrace::Options::PTRACE_O_TRACECLONE
-                | ptrace::Options::PTRACE_O_TRACEEXIT;
-
-            ptrace::setoptions(ctx.pid, options)
-                .with_context(|| format!("Failed to set ptrace options for {:?}", ctx.pid))?;
-
             ctx.resume()?;
         }
 
