@@ -572,10 +572,11 @@ fn test_exec_virtual_ancestor_forbidden(#[case] gauntlet: Gauntlet) -> Result<()
 /// The path /work/outer contains a nested mount /work/outer/inner.
 /// rmdir on /work/outer/inner/subdir should be handled by the inner mount.
 ///
-/// NOTE: This test is SKIPPED because nested overlay mounts create a fundamental
-/// path resolution conflict. See test_mkdir_partial_virtualization for details.
+/// NOTE: This test is SKIPPED because nested overlay mounts require:
+/// 1. Updating guest CWD when virtual ancestor mkdir is suppressed
+/// 2. Checking for more-specific nested mounts during component-by-component resolution
 #[test]
-#[ignore = "Nested overlay mounts not yet supported - see test_mkdir_partial_virtualization"]
+#[ignore = "Nested overlay mounts require VFS changes to track virtual ancestors"]
 fn test_rmdir_partial_virtualization() -> Result<()> {
     // Create a Gauntlet with a nested mount
     let gauntlet = Gauntlet::host_passthru()
@@ -708,9 +709,7 @@ fn test_rename_to_mount_point_allowed(#[case] gauntlet: Gauntlet) -> Result<()> 
 }
 
 /// Test rename involving ancestor of mount point should fail (EBUSY).
-/// Skipped for Alpine variants because nested overlay mounts have path resolution issues.
 #[apply(gauntlet_test)]
-#[ignore = "Nested overlay mounts not yet supported"]
 fn test_rename_ancestor_of_mount_forbidden(#[case] gauntlet: Gauntlet) -> Result<()> {
     let gauntlet = gauntlet
         .with_work_overlay()
@@ -893,21 +892,11 @@ fn test_mkdir_fully_virtualized(#[case] gauntlet: Gauntlet) -> Result<()> {
 
 /// Test mkdir on partially virtualized path (nested mount).
 ///
-/// NOTE: This test is SKIPPED because nested overlay mounts create a fundamental
-/// path resolution conflict. When /work is an overlay and /work/outer/inner is also
-/// an overlay:
-/// - /work/outer is a "virtual ancestor" (doesn't exist on host)
-/// - Creating /work/outer requires creating it in /work's upper
-/// - But /work/outer/inner is a mount point that should use its own upper
-///
-/// The current VFS cannot handle this because:
-/// 1. mkdir("outer") is suppressed (virtual ancestor), but chdir succeeds
-/// 2. mkdir("inner") then creates in wrong overlay
-///
-/// To properly support this, the VFS would need to track virtual ancestors
-/// and redirect mkdir to the correct overlay, which requires significant changes.
+/// NOTE: This test is SKIPPED because nested overlay mounts require:
+/// 1. Updating guest CWD when virtual ancestor mkdir is suppressed
+/// 2. Checking for more-specific nested mounts during component-by-component resolution
 #[test]
-#[ignore = "Nested overlay mounts not yet supported - see comment above"]
+#[ignore = "Nested overlay mounts require VFS changes to track virtual ancestors"]
 fn test_mkdir_partial_virtualization() -> Result<()> {
     let gauntlet = Gauntlet::host_passthru()
         .with_work_overlay()
@@ -970,9 +959,10 @@ fn test_rename_cross_mount(#[case] gauntlet: Gauntlet) -> Result<()> {
 }
 
 /// Test rename from transparent to virtualized
-/// Skipped for Alpine variants because host paths are inside /tmp mount.
+/// NOTE: Skipped for Alpine bind because /tmp is bind-mounted and rename across
+/// mount boundaries fails with EXDEV.
 #[apply(gauntlet_test)]
-#[ignore = "Host paths inside /tmp mount for Alpine variants"]
+#[ignore = "Rename across mount boundaries (from /tmp bind to /work overlay) fails with EXDEV"]
 fn test_rename_transparent_to_virtual(#[case] gauntlet: Gauntlet) -> Result<()> {
     let mut gauntlet = gauntlet.with_work_overlay();
     let host_tmp_dir = gauntlet.create_tmp_dir("mirage_test_rename");

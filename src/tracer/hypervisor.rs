@@ -822,6 +822,35 @@ impl Hypervisor {
             }
         }
 
+        // --- 3c. CHDIR TO VIRTUAL ANCESTORS ---
+        // When chdir is called on a virtual ancestor (e.g., /work/outer where
+        // /work/outer/inner is a mount point), we should return success and
+        // update the CWD tracking. From the guest's perspective, the directory
+        // "exists" as part of the VFS namespace.
+        if sysno == chdir {
+            let registers = ctx.tracee.registers.entry.load()?;
+            let path_ptr = registers.syscall.args[0];
+
+            if path_ptr != 0 {
+                if let Ok(path_str) = ctx.tracee.memory.peek_string(path_ptr) {
+                    let path = Path::new(&path_str);
+
+                    // Check if this path is a virtual ancestor
+                    if self.vfs.is_virtual_ancestor(path) {
+                        // Suppress with success and update CWD
+                        ctx.env.cwd = path.to_path_buf();
+                        ctx.env.cwd_dirty = true;
+                        ctx.env.pending_chdir_path = None;
+
+                        debug!(path = ?path, "CHDIR: Suppressing chdir to virtual ancestor");
+
+                        ctx.suppress_syscall(sysno, Ok(0))?;
+                        return Ok(());
+                    }
+                }
+            }
+        }
+
         // --- 4. PATH VIRTUALIZATION ---
         if let Some(mut rule) = AutoResolveConfig::get(sysno) {
             // Detect write-intent opens: if the open flags indicate writing,
@@ -1550,6 +1579,27 @@ impl Hypervisor {
 
                 ctx.suppress_syscall(sysno, Ok(new_fd))?;
                 return Ok(());
+            }
+
+            // For mkdir on virtual ancestor, update the guest CWD to include the new virtual directory.
+            // This simulates the behavior of mkdir -p which advances the current path after each mkdir.
+            #[cfg(target_arch = "x86_64")]
+            let is_mkdir = sysno == mkdir;
+            #[cfg(target_arch = "aarch64")]
+            let is_mkdir = sysno == mkdirat;
+
+            debug!(
+                is_mkdir,
+                is_virtual = resolved_path.is_virtual,
+                suppress = resolved_path.suppress_syscall,
+                "MKDIR CHECK"
+            );
+
+            if is_mkdir && resolved_path.is_virtual {
+                // Update CWD to reflect that this virtual directory "exists" now
+                ctx.env.cwd = guest_path.clone();
+                ctx.env.cwd_dirty = true;
+                info!(?guest_path, "MKDIR: Updating CWD for virtual ancestor");
             }
 
             info!(?original_path, "PATH SUPPRESSES SYSCALL");

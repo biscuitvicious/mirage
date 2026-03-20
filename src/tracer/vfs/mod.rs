@@ -280,7 +280,7 @@ impl VFS {
     }
 
     /// Checks if a path is a "virtual ancestor" of any mount point.
-    fn is_virtual_ancestor(&self, guest_path: &Path) -> bool {
+    pub fn is_virtual_ancestor(&self, guest_path: &Path) -> bool {
         self.is_ancestor_of_mount(guest_path)
     }
 
@@ -835,8 +835,51 @@ impl VFS {
                             });
                         }
 
-                        // For writes on virtual ancestors, block with EBUSY.
-                        // Mount ancestors cannot be modified (matches Linux EBUSY semantics).
+                        // For destructive writes (Delete), block with EBUSY.
+                        // You cannot remove a mount ancestor (matches Linux semantics).
+                        if op == FsOp::Delete {
+                            return Err(io::Error::from_raw_os_error(libc::EBUSY));
+                        }
+
+                        // For non-destructive writes (Mkdir, Write, etc.), allow.
+                        // The directory should be created so the mount point can be used.
+                        // This allows `mkdir -p /work/parent` when /work/parent/child is a mount.
+                        if op == FsOp::Mkdir {
+                            // "mkdir on demand" - find the writable mount below and compute host path
+                            if self.has_writable_mount_below(&current_guest_path) {
+                                if let Some(mount) = self.mounts.iter().find(|m| {
+                                    m.mode == MountMode::ReadWrite
+                                        && m.guest_path.starts_with(&current_guest_path)
+                                }) {
+                                    let mount_relative = mount
+                                        .guest_path
+                                        .strip_prefix(&current_guest_path)
+                                        .unwrap_or(Path::new(""));
+                                    let mut host_ancestor =
+                                        mount.host_path.clone();
+                                    for _ in mount_relative.components() {
+                                        host_ancestor = host_ancestor
+                                            .parent()
+                                            .unwrap_or(Path::new("/"))
+                                            .to_path_buf();
+                                    }
+                                    let target_relative = original_path
+                                        .strip_prefix(&current_guest_path)
+                                        .unwrap_or(Path::new(""));
+                                    let host_path = host_ancestor.join(target_relative);
+
+                                    return Ok(ResolutionResult {
+                                        guest_path: original_path.to_path_buf(),
+                                        host_path,
+                                        suppress_syscall: false,
+                                        is_virtual: true,
+                                        is_mount_transformed: true,
+                                    });
+                                }
+                            }
+                        }
+
+                        // For other writes on virtual ancestors, return EBUSY
                         return Err(io::Error::from_raw_os_error(libc::EBUSY));
                     }
                     // Not last component: continue traversal through virtual directory.
