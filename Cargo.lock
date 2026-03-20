@@ -299,6 +299,7 @@ dependencies = [
  "anyhow",
  "libc",
  "mirage",
+ "mirage-test-helper",
  "regex",
  "tempfile",
 ]
@@ -530,6 +531,14 @@ dependencies = [
  "thiserror",
  "tracing",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "mirage-test-helper"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "libc",
 ]
 
 [[package]]

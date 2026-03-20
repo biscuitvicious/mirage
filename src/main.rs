@@ -1,4 +1,4 @@
-use std::fs::File;
+use std::{fs::File, io::stderr};
 
 use tracing_subscriber::{EnvFilter, filter::LevelFilter};
 
@@ -27,10 +27,15 @@ fn init_tracing_subscriber() {
             .create(true)
             .append(true)
             .open(&log_path)
-            .expect(&format!("Failed to open configured log file: {}", log_path));
+            .unwrap_or_else(|_| {
+                panic!(
+                    "Failed to open configured log file for writing: {}",
+                    log_path
+                )
+            });
 
         fmt.with_writer(file).init();
     } else {
-        fmt.with_writer(std::io::stderr).init();
+        fmt.with_writer(stderr).init();
     }
 }

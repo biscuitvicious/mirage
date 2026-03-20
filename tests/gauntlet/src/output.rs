@@ -89,7 +89,7 @@ impl Display for OutputContent<'_> {
         match self {
             OutputContent::Empty { label } => write!(f, "{}: <empty>\n", label),
             OutputContent::SingleLine { label, line } => {
-                write!(f, "{}: <1 line>: [{}]\n", label, line)
+                write!(f, "{}: <1 line>: {}\n", label, line)
             }
             OutputContent::MultiLine { label, lines } => write!(
                 f,

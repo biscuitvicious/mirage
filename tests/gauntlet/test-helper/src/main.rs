@@ -1,4 +1,4 @@
-use anyhow::{Context, Result, bail};
+use anyhow::{bail, Context, Result};
 
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().collect();
@@ -177,6 +177,66 @@ fn main() -> Result<()> {
                     );
                 }
                 println!("close_range({}, {}, {}) = {}", first, last, flags, res);
+            }
+        }
+        "access" => {
+            if syscall_args.len() < 2 {
+                bail!("access requires path and mode arguments");
+            }
+            let path = &syscall_args[0];
+            let mode = syscall_args[1]
+                .parse::<i32>()
+                .context("Failed to parse 'mode' as i32")?;
+            let c_path =
+                std::ffi::CString::new(path.as_str()).context("Path contains null byte")?;
+
+            unsafe {
+                let res = libc::faccessat(libc::AT_FDCWD, c_path.as_ptr(), mode, 0);
+                if res < 0 {
+                    let err = std::io::Error::last_os_error();
+                    if err.raw_os_error() == Some(libc::EACCES) {
+                        println!("access({}, {}) = -1 (EACCES)", path, mode);
+                    } else if err.raw_os_error() == Some(libc::ENOENT) {
+                        println!("access({}, {}) = -1 (ENOENT)", path, mode);
+                    } else {
+                        bail!("access({}, {}) failed: {}", path, mode, err);
+                    }
+                } else {
+                    println!("access({}, {}) = 0", path, mode);
+                }
+            }
+        }
+        "fstat" => {
+            if syscall_args.len() < 1 {
+                bail!("fstat requires path argument");
+            }
+            // fstat(path) - opens path and calls fstat on the fd
+            let path = &syscall_args[0];
+            let c_path =
+                std::ffi::CString::new(path.as_str()).context("Path contains null byte")?;
+
+            unsafe {
+                let fd = libc::open(c_path.as_ptr(), libc::O_RDONLY);
+                if fd < 0 {
+                    bail!("open({}) failed: {}", path, std::io::Error::last_os_error());
+                }
+
+                let mut stat_buf: libc::stat = std::mem::zeroed();
+                let res = libc::fstat(fd, &mut stat_buf);
+                libc::close(fd);
+
+                if res < 0 {
+                    bail!(
+                        "fstat({}) failed: {}",
+                        path,
+                        std::io::Error::last_os_error()
+                    );
+                }
+
+                println!(
+                    "fstat({}) ok: ino={} mode={:o} size={}",
+                    path, stat_buf.st_ino, stat_buf.st_mode, stat_buf.st_size
+                );
             }
         }
         _ => bail!("Unknown test syscall: {}", spec),

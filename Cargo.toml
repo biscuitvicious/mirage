@@ -23,7 +23,7 @@ procfs = "0.18.0"
 lru = "0.16.3"
 
 [workspace]
-members = [".", "tests/gauntlet"]
+members = [".", "tests/gauntlet", "tests/gauntlet/test-helper"]
 
 [dev-dependencies]
 gauntlet = { path = "tests/gauntlet" }
@@ -34,8 +34,6 @@ rstest_reuse = "0.7.0"
 [[bin]]
 name = "mirage"
 path = "src/main.rs"
-
-
 
 [profile.test]
 opt-level = 1

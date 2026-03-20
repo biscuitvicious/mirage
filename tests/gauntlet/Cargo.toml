@@ -1,3 +1,6 @@
+# Build script: automatically builds mirage-test-helper with musl and copies it
+# to target/debug/mirage_test_helper for Alpine compatibility.
+
 [package]
 name = "gauntlet"
 version = "0.1.0"
@@ -11,6 +14,7 @@ regex = "1"
 tempfile = "3.24"
 libc = "0.2"
 
-[[bin]]
-name = "mirage_test_helper"
-path = "bin/mirage_test_helper.rs"
+# mirage-test-helper is built as a separate crate so it can be statically linked
+# with musl libc for Alpine guests. See test-helper/Cargo.toml for details.
+[dev-dependencies]
+mirage-test-helper = { path = "./test-helper" }

@@ -5,6 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::num::NonZeroUsize;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
@@ -191,10 +192,23 @@ impl VFS {
     /// Note: Root ("/") is handled specially - it returns true explicitly rather than being stored
     /// in the mount_ancestors set, since we don't add root to avoid polluting the cache.
     pub fn is_ancestor_of_mount(&self, guest_path: &Path) -> bool {
+        // Root "/" is only a virtual ancestor if there are actual mounts defined.
+        // For transparent passthrough (no mounts), "/" should pass through to host.
         if guest_path == Path::new("/") {
-            return true;
-        } // Root is always an ancestor
-        self.mount_ancestors.contains(guest_path)
+            return !self.mounts.is_empty();
+        }
+
+        // A path is only a proper ancestor of a mount if it's strictly shorter
+        // than the mount point. For example, /home is an ancestor of /home/user,
+        // but /home/user is NOT an ancestor of /home/user (it's the mount point itself).
+        for m in &self.mounts {
+            if m.guest_path.starts_with(guest_path)
+                && m.guest_path.components().count() > guest_path.components().count()
+            {
+                return true;
+            }
+        }
+        false
     }
 
     fn find_mount_stack(&self, guest_path: &Path) -> Option<(PathBuf, Vec<&MountEntry>)> {
@@ -206,9 +220,33 @@ impl VFS {
 
         let mut best_prefix: Option<PathBuf> = None;
         for (idx, m) in self.mounts.iter().enumerate() {
-            let is_match = guest_path.starts_with(&m.guest_path);
+            // Only match if guest_path is AT or UNDER the mount point
+            // (not just sharing a common prefix like /tmp/a vs /tmp/alice)
+            let is_under_mount = if guest_path == m.guest_path {
+                // Exact match - this path IS the mount point
+                true
+            } else if guest_path.starts_with(&m.guest_path) {
+                // Subpath match - ensure the next character is "/" to avoid /tmp/a matching /tmp/alice
+                // e.g., /tmp/alice should NOT match /tmp/alice-bob
+                // For root mount ("/"), always match subpaths
+                if m.guest_path.as_os_str().len() == 1 {
+                    // Mount is root "/", so any path under "/" is under this mount
+                    true
+                } else {
+                    let mount_len = m.guest_path.as_os_str().len();
+                    let guest_str = guest_path.as_os_str();
+                    if mount_len < guest_str.len() {
+                        let next_char = guest_str.as_bytes().get(mount_len).copied();
+                        next_char == Some(b'/')
+                    } else {
+                        true // Exact match handled above
+                    }
+                }
+            } else {
+                false
+            };
 
-            if is_match {
+            if is_under_mount {
                 trace!(mount_index = idx, mount_path = ?m.guest_path, "Match found");
                 match &best_prefix {
                     None => best_prefix = Some(m.guest_path.clone()),
@@ -244,6 +282,31 @@ impl VFS {
     /// Checks if a path is a "virtual ancestor" of any mount point.
     fn is_virtual_ancestor(&self, guest_path: &Path) -> bool {
         self.is_ancestor_of_mount(guest_path)
+    }
+
+    /// Checks if there's a writable mount point at or below the given guest path.
+    /// This is used to determine if writes to virtual ancestors should be allowed.
+    pub fn has_writable_mount_below(&self, guest_path: &Path) -> bool {
+        for m in &self.mounts {
+            if m.mode == MountMode::ReadWrite {
+                // Check if mount's guest path is at or below guest_path
+                if m.guest_path.starts_with(guest_path) || guest_path == Path::new("/") {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Strips a suffix path from a host path by removing the same number of components.
+    /// For example: strip_suffix_path("/host/upper/b", "/b") = "/host/upper"
+    fn strip_suffix_path(host_path: &Path, suffix: &Path) -> PathBuf {
+        let suffix_components = suffix.components().count();
+        let mut result = host_path.to_path_buf();
+        for _ in 0..suffix_components {
+            result = result.parent().unwrap_or(&result).to_path_buf();
+        }
+        result
     }
 
     fn generate_staging_name(
@@ -504,22 +567,64 @@ impl VFS {
             let sub_path = guest_path.strip_prefix(&prefix).unwrap();
             self.resolve_stack(pid, original_path, stack, sub_path, op)
         } else if self.is_virtual_ancestor(guest_path) {
-            Ok(ResolutionResult {
-                guest_path: original_path.to_path_buf(),
-                host_path: guest_path.to_path_buf(), // Best effort host path
-                suppress_syscall: true,
-                is_virtual: true,
-                is_mount_transformed: true, // Side-effect of mount configuration
-            })
+            // Virtual ancestor - for reads, suppress and let hypervisor handle
+            // For writes, allow if there's a writable mount below
+            if op == FsOp::Read {
+                return Ok(ResolutionResult {
+                    guest_path: original_path.to_path_buf(),
+                    host_path: PathBuf::new(),
+                    suppress_syscall: true,
+                    is_virtual: true,
+                    is_mount_transformed: true,
+                });
+            }
+
+            // For writes, "mkdir on demand": create ancestor directories in the host
+            if self.has_writable_mount_below(guest_path) {
+                // Find the deepest writable mount
+                let mut best_mount: Option<&MountEntry> = None;
+                let mut best_depth = 0;
+                for m in &self.mounts {
+                    if m.mode == MountMode::ReadWrite && m.guest_path.starts_with(guest_path) {
+                        let depth = m.guest_path.components().count();
+                        if depth > best_depth {
+                            best_depth = depth;
+                            best_mount = Some(m);
+                        }
+                    }
+                }
+
+                if let Some(mount) = best_mount {
+                    // Compute the host path for the virtual ancestor write
+                    // If mount is at /guest/a/b mapping to /host/x/b,
+                    // then /guest/a maps to /host/x, and /guest/a/file maps to /host/x/file
+                    let mount_relative = mount.guest_path.strip_prefix(guest_path).unwrap();
+                    let host_ancestor = Self::strip_suffix_path(&mount.host_path, mount_relative);
+                    let target_relative = original_path
+                        .strip_prefix(guest_path)
+                        .unwrap_or(std::path::Path::new(""));
+                    let host_path = host_ancestor.join(target_relative);
+
+                    return Ok(ResolutionResult {
+                        guest_path: original_path.to_path_buf(),
+                        host_path,
+                        suppress_syscall: false,
+                        is_virtual: true,
+                        is_mount_transformed: true,
+                    });
+                }
+            }
+
+            // Read-only virtual ancestor - deny write
+            Err(io::Error::from_raw_os_error(libc::EROFS))
         } else {
-            // Transparent fallback - in a strict jail, this should probably fail
-            // or be re-anchored to the jail root.
+            // Transparent fallback
             Ok(ResolutionResult {
                 guest_path: original_path.to_path_buf(),
                 host_path: guest_path.to_path_buf(),
                 suppress_syscall: false,
                 is_virtual: false,
-                is_mount_transformed: false, // Transparent fallback - not transformed
+                is_mount_transformed: false,
             })
         }
     }
@@ -601,8 +706,11 @@ impl VFS {
             .map(|p| p.as_raw().to_string())
             .unwrap_or_else(|| "0".to_string());
 
+        let mut current_guest_path = stack[0].guest_path.clone();
+
         for (i, &comp) in sub_components.iter().enumerate() {
             let is_last = i == sub_components.len() - 1;
+            current_guest_path.push(comp);
             let mut is_resurrection = false;
 
             if !current_upper_dir.as_os_str().is_empty() && current_upper_dir.exists() {
@@ -704,11 +812,39 @@ impl VFS {
                 found_lower_path = next_lower;
                 is_in_lower = true;
             } else {
+                // Not found in any physical layer.
                 if upper.is_some() {
                     current_top = next_upper.clone();
                 } else {
                     current_top = current_top.join(comp);
                 }
+
+                // If this path component is a virtual ancestor of another mount point,
+                // it logically exists as a virtual directory.
+                if self.is_ancestor_of_mount(&current_guest_path) {
+                    if is_last {
+                        // For reads on virtual ancestors, suppress the syscall.
+                        // The hypervisor will inject fake stat/readdir results.
+                        if op == FsOp::Read {
+                            return Ok(ResolutionResult {
+                                guest_path: original_path.to_path_buf(),
+                                host_path: PathBuf::new(),
+                                suppress_syscall: true,
+                                is_virtual: true,
+                                is_mount_transformed: true,
+                            });
+                        }
+
+                        // For writes on virtual ancestors, block with EBUSY.
+                        // Mount ancestors cannot be modified (matches Linux EBUSY semantics).
+                        return Err(io::Error::from_raw_os_error(libc::EBUSY));
+                    }
+                    // Not last component: continue traversal through virtual directory.
+                    current_upper_dir = PathBuf::new();
+                    is_in_lower = false;
+                    continue;
+                }
+
                 if is_last {
                     // Check writability before returning Ok for a new file
                     if (op == FsOp::Write
@@ -721,18 +857,6 @@ impl VFS {
                             io::ErrorKind::ReadOnlyFilesystem,
                             "No writable layer",
                         ));
-                    }
-                    if op == FsOp::Read
-                        && !current_top.exists()
-                        && self.is_ancestor_of_mount(original_path)
-                    {
-                        return Ok(ResolutionResult {
-                            guest_path: original_path.to_path_buf(),
-                            host_path: PathBuf::new(),
-                            suppress_syscall: true,
-                            is_virtual: true,
-                            is_mount_transformed: true,
-                        });
                     }
 
                     return Ok(ResolutionResult {
@@ -820,6 +944,15 @@ impl VFS {
                     is_mount_transformed: true, // Mount transformation
                 })
             } else if op == FsOp::Delete {
+                // For ReadOnly mounts (no upper layer), delete should fail entirely.
+                // For overlays with writable upper, allow whiteout creation.
+                if upper.is_none() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "Read-only filesystem",
+                    ));
+                }
+
                 // Create a whiteout ONLY if it shadows a lower layer
                 if let Some(filename) = current_top.file_name() {
                     let mut wh_name = std::ffi::OsString::from(".wh.");
@@ -1282,12 +1415,14 @@ impl VFS {
         let span = tracing::debug_span!("rmdir_virtual", path = %guest_path.display());
         let _enter = span.enter();
 
+        #[allow(clippy::io_other_error)]
         let resolved = self
             .resolve(guest_path, FsOp::Write, Symlinks::Follow, Some(pid))
             .map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
 
         if !resolved.is_mount_transformed {
             // Not in VFS, let the kernel handle it
+            #[allow(clippy::io_other_error)]
             return Err(io::Error::new(io::ErrorKind::Other, "pass through"));
         }
 
@@ -1395,7 +1530,7 @@ impl VFS {
         Ok(())
     }
 
-    fn fnv1a_hash(bytes: &[u8]) -> u64 {
+    pub fn fnv1a_hash(bytes: &[u8]) -> u64 {
         let mut hash: u64 = 0xcbf29ce484222325;
         for &b in bytes {
             hash ^= b as u64;

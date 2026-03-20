@@ -624,3 +624,52 @@ fn test_rmdir_virtual_deepest_match() -> io::Result<()> {
 
     Ok(())
 }
+
+#[test]
+fn test_vfs_nested_mounts_deep() -> io::Result<()> {
+    let mut vfs = VFS::new();
+    let lower1 = TempDir::new()?;
+    let upper1 = TempDir::new()?;
+    let lower2 = TempDir::new()?;
+    let upper2 = TempDir::new()?;
+
+    // Mount at /work (overlay)
+    vfs.add_mount(
+        lower1.path().to_path_buf(),
+        PathBuf::from("/work"),
+        MountMode::ReadOnly,
+        None,
+    );
+    vfs.add_mount(
+        upper1.path().to_path_buf(),
+        PathBuf::from("/work"),
+        MountMode::ReadWrite,
+        None,
+    );
+
+    // Mount at /work/outer/inner (overlay)
+    vfs.add_mount(
+        lower2.path().to_path_buf(),
+        PathBuf::from("/work/outer/inner"),
+        MountMode::ReadOnly,
+        None,
+    );
+    vfs.add_mount(
+        upper2.path().to_path_buf(),
+        PathBuf::from("/work/outer/inner"),
+        MountMode::ReadWrite,
+        None,
+    );
+
+    // Resolve /work/outer/inner/file.txt - should use inner mount
+    let res = vfs.resolve(
+        Path::new("/work/outer/inner/file.txt"),
+        FsOp::Read,
+        Symlinks::Leave,
+        None,
+    )?;
+    assert!(res.is_mount_transformed, "Should be mount transformed");
+    assert_eq!(res.host_path, upper2.path().join("file.txt"));
+
+    Ok(())
+}

@@ -103,16 +103,54 @@ fn resolve_bin(name: &str) -> PathBuf {
 
     // Fallback: search relative to the current test executable
     let mut path = env::current_exe().expect("Failed to get current exe path");
-    // current_exe is usually target/debug/deps/test_bin-hash
-    // We want target/debug/name
-    path.pop(); // pop filename
+    path.pop(); // pop filename (e2e_gauntlet-xxx)
+
+    // Handle different paths:
+    // target/debug/deps/e2e_gauntlet-xxx -> target
+    // target/debug/e2e_gauntlet -> target
     if path.ends_with("deps") {
-        path.pop(); // pop deps
+        path.pop(); // pop deps -> target/debug
     }
 
+    // Now path is target/debug or target/release
+    // Check if binary exists here first
     let bin = path.join(name);
     if bin.is_file() {
         return bin;
+    }
+
+    // Try musl-built binary (for Alpine compatibility)
+    // musl binary is named mirage-test-helper (kebab-case)
+    let musl_name = if name == "mirage_test_helper" {
+        "mirage-test-helper"
+    } else {
+        name
+    };
+    let musl_bin = path
+        .join("x86_64-unknown-linux-musl")
+        .join("debug")
+        .join(musl_name);
+    if musl_bin.is_file() {
+        return musl_bin;
+    }
+
+    // Try the other build directory
+    let other = if path.ends_with("debug") {
+        path.with_file_name("release").join(name)
+    } else if path.ends_with("release") {
+        path.with_file_name("debug").join(name)
+    } else {
+        // Fallback: try both
+        let debug_bin = path.join("debug").join(name);
+        let release_bin = path.join("release").join(name);
+        if release_bin.is_file() {
+            return release_bin;
+        }
+        return debug_bin;
+    };
+
+    if other.is_file() {
+        return other;
     }
 
     // Final fallback: assume it is on the PATH
@@ -121,7 +159,27 @@ fn resolve_bin(name: &str) -> PathBuf {
 
 pub struct Gauntlet {
     pub mounts: Vec<Mount>,
-    pub tmp_dir: TempDir,
+    pub tmp_dir: std::mem::ManuallyDrop<TempDir>,
+    pub keep_tmp_dir: bool,
+}
+
+impl Drop for Gauntlet {
+    fn drop(&mut self) {
+        if self.keep_tmp_dir {
+            unsafe {
+                // Read the TempDir out of ManuallyDrop and keep it,
+                // which prevents its custom Drop (cleanup) from running.
+                let temp = std::ptr::read(&*self.tmp_dir);
+                let path = temp.keep();
+                eprintln!("Gauntlet temp dir preserved at: {}", path.display());
+            }
+        } else {
+            // Drop it normally to clean up the directory
+            unsafe {
+                std::mem::ManuallyDrop::drop(&mut self.tmp_dir);
+            }
+        }
+    }
 }
 
 impl Gauntlet {
@@ -131,11 +189,19 @@ impl Gauntlet {
     pub fn empty() -> Self {
         Self {
             mounts: Vec::new(),
-            tmp_dir: tempfile::Builder::new()
-                .prefix("gauntlet-")
-                .tempdir()
-                .expect("Failed to create Gauntlet global temp dir"),
+            tmp_dir: std::mem::ManuallyDrop::new(
+                tempfile::Builder::new()
+                    .prefix("gauntlet-")
+                    .tempdir()
+                    .expect("Failed to create Gauntlet global temp dir"),
+            ),
+            keep_tmp_dir: false,
         }
+    }
+
+    pub fn with_keep_tmp_dir(mut self) -> Self {
+        self.keep_tmp_dir = true;
+        self
     }
 
     pub fn host_passthru() -> Self {
@@ -352,7 +418,7 @@ impl Gauntlet {
             },
         });
 
-        for sys_mnt in ["/proc", "/dev", "/sys"] {
+        for sys_mnt in ["/proc", "/dev", "/sys", "/tmp"] {
             self.mounts.push(Mount {
                 mount_point: PathBuf::from(sys_mnt),
                 implementation: MountImplementation::Identity {
@@ -524,16 +590,14 @@ impl Gauntlet {
         self
     }
 
-    pub fn with_tmp_identity_mount<F>(mut self, mode: MountMode, init: F) -> Self
-    where
-        F: FnOnce(&PathBuf) -> anyhow::Result<()>,
-    {
+    /// Creates a temp directory on the host filesystem and identity-mounts it.
+    /// Returns the host path to the created directory.
+    /// This is useful for testing transparent fallback behavior.
+    pub fn add_tmp_identity_mount(&mut self, mode: MountMode) -> PathBuf {
         static COUNTER: AtomicU16 = AtomicU16::new(1);
 
         let next_cnt = COUNTER.fetch_add(1, Ordering::SeqCst);
 
-        // if increasing this max (10 000), also update the format string below
-        // (width of counter padding in `identity-{:04}` -- handles 0001 - 9999)
         assert_ne!(
             10000, next_cnt,
             "Max tmp identity mounts reached: {}",
@@ -541,13 +605,11 @@ impl Gauntlet {
         );
 
         let path = self.create_tmp_dir(&format!("identity-{:04}", next_cnt));
-
-        init(&path).expect(&format!(
-            "Initializer failed for tmp identity mount: {:?}",
-            &path,
-        ));
-
-        self.with_identity_mount(&*path.to_string_lossy(), mode)
+        self.mounts.push(Mount {
+            mount_point: path.clone(),
+            implementation: MountImplementation::Identity { mode },
+        });
+        path
     }
 
     pub fn with_identity_mount(mut self, path: &str, mode: MountMode) -> Self {

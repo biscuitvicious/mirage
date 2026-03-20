@@ -1,20 +1,20 @@
 use anyhow::{Context, Result, bail, format_err};
 
 use nix::errno::Errno;
-use nix::sys::ptrace;
-use nix::sys::signal::{Signal, kill};
-use nix::sys::wait::{WaitStatus, waitpid};
+use nix::sys::{
+    ptrace,
+    signal::{Signal, kill},
+    wait::{WaitStatus, waitpid},
+};
 use nix::unistd::Pid;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::error::Error;
 use std::ffi::CString;
-use std::fmt::Debug;
-use std::fmt::Display;
+use std::fmt::{Debug, Display};
 use std::io;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
-use syscalls::Sysno;
-use syscalls::Sysno::*;
+use syscalls::Sysno::{self, *};
 use tracing::{debug, debug_span, error, info, trace, warn};
 
 use crate::{
@@ -30,7 +30,7 @@ use crate::{
         elf::read_elf_interp,
         memory::{access::ProcessInitPacker, track::TracerScratchArea},
         syscalls::{AutoResolveConfig, AutoResolveRule},
-        vfs::{FsOp, Symlinks, VFS},
+        vfs::{FsOp, ResolutionResult, Symlinks, VFS},
     },
 };
 
@@ -752,6 +752,76 @@ impl Hypervisor {
             }
         }
 
+        // --- 3b. FSTAT ON SYNTHETIC FDS ---
+        // When fstat is called on a synthetic fd (created for virtual ancestors),
+        // we suppress the syscall and inject synthetic stat data as if the directory was real.
+        // This makes virtual ancestors behave like real directories from the guest's perspective.
+        {
+            #[cfg(target_arch = "x86_64")]
+            let is_fstat = sysno == fstat;
+            #[cfg(target_arch = "aarch64")]
+            let is_fstat = sysno == fstat;
+
+            if is_fstat {
+                let registers = ctx.tracee.registers.entry.load()?;
+                let fd = registers.syscall.args[0];
+
+                // Check if this is a synthetic fd for a virtual path
+                if let Some(virtual_path) = ctx.env.fd_paths.get(&fd) {
+                    let buf_ptr = registers.syscall.args[1];
+                    if buf_ptr != 0 {
+                        // Compute a stable inode from the virtual path
+                        use std::collections::hash_map::DefaultHasher;
+                        use std::hash::{Hash, Hasher};
+                        let mut hasher = DefaultHasher::new();
+                        virtual_path.hash(&mut hasher);
+                        let ino = (hasher.finish() % 0xFFFFFFFFFFFFF) | 0x80000000000;
+
+                        // Virtual ancestors should look like writable directories
+                        let mode = 0o40777u32;
+
+                        // Build stat structure (same as synthesize_stat_data)
+                        #[cfg(target_arch = "x86_64")]
+                        let stat_data: Vec<u8> = {
+                            let mut data = vec![0u8; 144];
+                            data[8..16].copy_from_slice(&ino.to_le_bytes());   // st_ino
+                            data[16..24].copy_from_slice(&2u64.to_le_bytes()); // st_nlink
+                            data[24..28].copy_from_slice(&mode.to_le_bytes()); // st_mode
+                            data[48..56].copy_from_slice(&4096i64.to_le_bytes()); // st_blksize
+                            data[56..64].copy_from_slice(&4096i64.to_le_bytes()); // st_blocks
+                            data[64..72].copy_from_slice(&8i64.to_le_bytes());   // st_size
+                            data
+                        };
+
+                        #[cfg(target_arch = "aarch64")]
+                        let stat_data: Vec<u8> = {
+                            let mut data = vec![0u8; 128];
+                            data[0..8].copy_from_slice(&ino.to_le_bytes());    // st_ino
+                            data[8..16].copy_from_slice(&2u64.to_le_bytes());  // st_nlink
+                            data[16..20].copy_from_slice(&mode.to_le_bytes()); // st_mode
+                            data[32..40].copy_from_slice(&4096i64.to_le_bytes()); // st_blksize
+                            data[48..56].copy_from_slice(&8i64.to_le_bytes());   // st_size
+                            data
+                        };
+
+                        // Inject the stat data into the tracee's memory at buf_ptr
+                        ctx.tracee.memory.poke_bytes(buf_ptr, &stat_data)?;
+
+                        debug!(
+                            fd,
+                            virtual_path = ?virtual_path,
+                            ino,
+                            "FSTAT: Returning synthetic stat for virtual fd"
+                        );
+
+                        // Suppress the syscall (return 0 = success)
+                        ctx.suppress_syscall(sysno, Ok(0))?;
+                        return Ok(());
+                    }
+                }
+            }
+        }
+
         // --- 4. PATH VIRTUALIZATION ---
         if let Some(mut rule) = AutoResolveConfig::get(sysno) {
             // Detect write-intent opens: if the open flags indicate writing,
@@ -789,10 +859,11 @@ impl Hypervisor {
                     if write_intent != 0 {
                         rule.access = FsOp::Write;
                     }
-                }
             }
+        }
 
-            // Detect symlink behavior based on flags
+        // --- 4. PATH RESOLUTION ---
+        // Get the rule for this syscall (if it has path arguments)
             if let Some(symlinks) =
                 determine_symlink_rule(sysno, &ctx.tracee.registers.entry.load()?.syscall.args)
             {
@@ -1199,6 +1270,8 @@ impl Hypervisor {
         }
 
         // fcntl (F_DUPFD, F_DUPFD_CLOEXEC)
+
+        // fcntl (F_DUPFD, F_DUPFD_CLOEXEC)
         if sysno == fcntl
             && let Ok(new_fd) = info_result
         {
@@ -1447,6 +1520,38 @@ impl Hypervisor {
         info!(?resolved_path, "PATH RESOLVED");
 
         if resolved_path.suppress_syscall {
+            // For stat-like syscalls, we need to inject fake stat data, not just return 0
+            #[cfg(target_arch = "x86_64")]
+            let is_stat = matches!(sysno, stat | lstat | fstat | newfstatat | statx);
+            #[cfg(target_arch = "aarch64")]
+            let is_stat = matches!(sysno, fstat | fstatat | statx);
+
+            if is_stat {
+                self.synthesize_stat_data(ctx, sysno, &guest_path, &resolved_path)?;
+                return Ok(());
+            }
+
+            // For open/openat on virtual directory, allocate a synthetic fd
+            #[cfg(target_arch = "x86_64")]
+            let is_open = matches!(sysno, open | openat | openat2);
+            #[cfg(target_arch = "aarch64")]
+            let is_open = matches!(sysno, openat | openat2);
+
+            if is_open {
+                // Find lowest unused fd (start from 3 to avoid 0,1,2)
+                let new_fd = (3..)
+                    .find(|&fd| !ctx.env.fd_paths.contains_key(&(fd as u64)))
+                    .unwrap_or(3) as u64;
+
+                debug!(guest_path = ?guest_path, new_fd = new_fd, "Allocating synthetic FD for virtual directory");
+
+                // Track the virtual path
+                ctx.env.fd_paths.insert(new_fd, guest_path.clone());
+
+                ctx.suppress_syscall(sysno, Ok(new_fd))?;
+                return Ok(());
+            }
+
             info!(?original_path, "PATH SUPPRESSES SYSCALL");
             ctx.suppress_syscall(sysno, Ok(0))?;
         } else {
@@ -1502,6 +1607,122 @@ impl Hypervisor {
                 );
             }
         }
+        Ok(())
+    }
+
+    fn synthesize_stat_data(
+        &mut self,
+        ctx: &mut ProcessContext,
+        sysno: Sysno,
+        guest_path: &PathBuf,
+        resolved_path: &ResolutionResult,
+    ) -> Result<()> {
+        let registers = ctx.tracee.registers.entry.load()?;
+
+        let stat_buf_ptr_arg_idx = match sysno {
+            statx => 4,
+            #[cfg(target_arch = "x86_64")]
+            newfstatat => 2,
+            #[cfg(target_arch = "x86_64")]
+            stat | lstat | fstat => 1,
+            #[cfg(target_arch = "aarch64")]
+            fstatat => 2,
+            #[cfg(target_arch = "aarch64")]
+            fstat => 1,
+            _ => bail!("Invalid stat syscall: {}", sysno),
+        };
+
+        let stat_buf_ptr = registers.syscall.args[stat_buf_ptr_arg_idx];
+        if stat_buf_ptr != 0 {
+            use std::collections::hash_map::DefaultHasher;
+            use std::hash::{Hash, Hasher};
+            let mut hasher = DefaultHasher::new();
+            guest_path.hash(&mut hasher);
+            let ino = (hasher.finish() % 0xFFFFFFFFFFFFF) | 0x80000000000;
+
+            // Determine mode based on permissions:
+            // - Virtual ancestors: 0o40777 if writable mount below, 0o40555 if read-only
+            // - Others: 0o40755 (default)
+            let mode = if resolved_path.is_virtual {
+                if self
+                    .vfs
+                    .has_writable_mount_below(&PathBuf::from(guest_path))
+                {
+                    0o40777u32 // rwxrwxrwt - writable directory
+                } else {
+                    0o40555u32 // r-xr-xr-x - read-only directory
+                }
+            } else {
+                0o40755u32 // default directory mode
+            };
+
+            #[cfg(target_arch = "x86_64")]
+            let stat_data: Vec<u8> = match sysno {
+                statx => {
+                    // statx structure for x86_64:
+                    // stx_mask(4,0), stx_blksize(4,4), stx_attributes(8,8),
+                    // stx_nlink(4,16), stx_uid(4,20), stx_gid(4,24),
+                    // stx_mode(2,28), __statx_pad1(2,30),
+                    // stx_ino(8,32), stx_size(8,40), stx_blocks(8,48), ...
+                    let mut data = vec![0u8; 256];
+                    // stx_mask = STATX_TYPE | STATX_MODE | STATX_SIZE | STATX_BLOCKS | STATX_NLINK
+                    data[0..4].copy_from_slice(&0x8DFFu32.to_le_bytes());
+                    // stx_blksize = 4096
+                    data[4..8].copy_from_slice(&4096u32.to_le_bytes());
+                    // stx_attributes = 0
+                    // stx_nlink = 2 (. and ..)
+                    data[16..20].copy_from_slice(&2u32.to_le_bytes());
+                    // stx_uid = 0
+                    // stx_gid = 0
+                    // stx_mode = directory mode - uint16_t at offset 28
+                    data[28..30].copy_from_slice(&(mode as u16).to_le_bytes());
+                    // stx_ino (8 bytes) at offset 32
+                    data[32..40].copy_from_slice(&ino.to_le_bytes());
+                    // stx_size = 4096 at offset 40
+                    data[40..48].copy_from_slice(&4096i64.to_le_bytes());
+                    // stx_blocks = 8 at offset 48
+                    data[48..56].copy_from_slice(&8i64.to_le_bytes());
+                    data
+                }
+                stat | lstat | fstat | newfstatat => {
+                    let mut data = vec![0u8; 144];
+                    data[8..16].copy_from_slice(&ino.to_le_bytes());
+                    data[16..24].copy_from_slice(&2u64.to_le_bytes());
+                    data[24..28].copy_from_slice(&mode.to_le_bytes());
+                    data[48..56].copy_from_slice(&4096i64.to_le_bytes());
+                    data[56..64].copy_from_slice(&4096i64.to_le_bytes());
+                    data[64..72].copy_from_slice(&8i64.to_le_bytes());
+                    data
+                }
+                _ => bail!("Invalid stat syscall for x86_64: {}", sysno),
+            };
+
+            #[cfg(target_arch = "aarch64")]
+            let stat_data: Vec<u8> = match sysno {
+                statx | fstatat | fstat => {
+                    let mut data = vec![0u8; 128];
+                    data[0..8].copy_from_slice(&ino.to_le_bytes());
+                    data[8..16].copy_from_slice(&2u64.to_le_bytes());
+                    data[16..20].copy_from_slice(&mode.to_le_bytes());
+                    data[32..40].copy_from_slice(&4096i64.to_le_bytes());
+                    data[48..56].copy_from_slice(&8i64.to_le_bytes());
+                    data
+                }
+                _ => bail!("Invalid stat syscall for aarch64: {}", sysno),
+            };
+
+            ctx.tracee.memory.poke_bytes(stat_buf_ptr, &stat_data)?;
+
+            debug!(
+                stat_buf_ptr,
+                ino,
+                mode = format!("{:o}", mode),
+                "Injected fake stat for virtual directory"
+            );
+        }
+
+        ctx.suppress_syscall(sysno, Ok(0))?;
+
         Ok(())
     }
 

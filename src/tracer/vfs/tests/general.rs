@@ -95,6 +95,7 @@ fn test_vfs_nested_virtual_ancestor_resolution() -> io::Result<()> {
 
     // /mount should be a virtual ancestor even though it's within the "/" mount stack
     // (assuming /mount doesn't exist on host_root)
+    // For reads, we suppress the syscall and let the hypervisor inject fake stat/readdir
     let res_mount = vfs.resolve(Path::new("/mount"), FsOp::Read, Symlinks::Follow, None)?;
     assert!(res_mount.suppress_syscall);
     assert!(res_mount.is_virtual);

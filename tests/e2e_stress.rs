@@ -6,7 +6,7 @@ use std::fs;
 
 /// Number of concurrent workers for stress testing.
 /// Reducing this keeps CI fast while still exercising concurrency.
-const STRESS_WORKERS: usize = 50;
+const STRESS_WORKERS: usize = 100;
 
 #[template]
 #[rstest]
