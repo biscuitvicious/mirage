@@ -338,7 +338,7 @@ fn test_vfs_rename_exdev() -> io::Result<()> {
         Path::new("/b/a.txt"),
     );
     assert!(res.is_err());
-    assert_eq!(res.unwrap_err().raw_os_error(), Some(18)); // EXDEV
+    assert_eq!(res.unwrap_err().raw_os_error(), Some(libc::EXDEV));
 
     Ok(())
 }

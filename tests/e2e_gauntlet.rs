@@ -571,15 +571,10 @@ fn test_exec_virtual_ancestor_forbidden(#[case] gauntlet: Gauntlet) -> Result<()
 /// Verifies partial virtualization: rmdir on a path that spans multiple mounts.
 /// The path /work/outer contains a nested mount /work/outer/inner.
 /// rmdir on /work/outer/inner/subdir should be handled by the inner mount.
-///
-/// NOTE: This test is SKIPPED because nested overlay mounts require:
-/// 1. Updating guest CWD when virtual ancestor mkdir is suppressed
-/// 2. Checking for more-specific nested mounts during component-by-component resolution
-#[test]
-#[ignore = "Nested overlay mounts require VFS changes to track virtual ancestors"]
-fn test_rmdir_partial_virtualization() -> Result<()> {
+#[apply(gauntlet_test)]
+fn test_rmdir_partial_virtualization(#[case] gauntlet: Gauntlet) -> Result<()> {
     // Create a Gauntlet with a nested mount
-    let gauntlet = Gauntlet::host_passthru()
+    let gauntlet = gauntlet
         .with_work_overlay()
         .with_basic_tmp_overlay_mount("/work/outer/inner", |_| Ok(()));
 
@@ -895,10 +890,10 @@ fn test_mkdir_fully_virtualized(#[case] gauntlet: Gauntlet) -> Result<()> {
 /// NOTE: This test is SKIPPED because nested overlay mounts require:
 /// 1. Updating guest CWD when virtual ancestor mkdir is suppressed
 /// 2. Checking for more-specific nested mounts during component-by-component resolution
-#[test]
-#[ignore = "Nested overlay mounts require VFS changes to track virtual ancestors"]
-fn test_mkdir_partial_virtualization() -> Result<()> {
-    let gauntlet = Gauntlet::host_passthru()
+/// Test mkdir on partially virtualized path (nested mount).
+#[apply(gauntlet_test)]
+fn test_mkdir_partial_virtualization(#[case] gauntlet: Gauntlet) -> Result<()> {
+    let gauntlet = gauntlet
         .with_work_overlay()
         .with_basic_tmp_overlay_mount("/work/outer/inner", |_| Ok(()));
 
@@ -958,22 +953,23 @@ fn test_rename_cross_mount(#[case] gauntlet: Gauntlet) -> Result<()> {
     Ok(())
 }
 
-/// Test rename from transparent to virtualized
-/// NOTE: Skipped for Alpine bind because /tmp is bind-mounted and rename across
-/// mount boundaries fails with EXDEV.
+/// Test rename from transparent passthrough to virtualized overlay.
+/// Uses identity mount so the source file is accessed via transparent passthrough.
 #[apply(gauntlet_test)]
-#[ignore = "Rename across mount boundaries (from /tmp bind to /work overlay) fails with EXDEV"]
-fn test_rename_transparent_to_virtual(#[case] gauntlet: Gauntlet) -> Result<()> {
-    let mut gauntlet = gauntlet.with_work_overlay();
-    let host_tmp_dir = gauntlet.create_tmp_dir("mirage_test_rename");
+fn test_rename_transparent_to_virtual(mut gauntlet: Gauntlet) -> Result<()> {
+    // Create a host directory and identity-mount it for true host passthrough
+    let host_path = gauntlet.add_tmp_identity_mount(MountMode::ReadWrite);
 
-    // Create file on host (transparent)
-    let host_tmp_file = host_tmp_dir.join("source.txt");
-    write(&host_tmp_file, "content")?;
+    // Then add overlay mount
+    let gauntlet = gauntlet.with_work_overlay();
 
-    // Rename from transparent to virtualized
+    // Create source file on HOST (inside the identity-mounted directory)
+    let source_path = host_path.join("source.txt");
+    write(&source_path, "content")?;
+
+    // Rename from transparent passthrough to virtualized overlay
     gauntlet
-        .run_shell_script(&format!("mv {} /work/target.txt", host_tmp_file.display()))
+        .run_shell_script(&format!("mv {} /work/target.txt", source_path.display()))
         .ok();
 
     // Verify file is now in /work's upper layer
@@ -983,8 +979,11 @@ fn test_rename_transparent_to_virtual(#[case] gauntlet: Gauntlet) -> Result<()> 
         "File should have been moved to work upper",
     );
 
-    // Verify file does not remain on host
-    assert!(!host_tmp_file.exists(), "File should not remain on host",);
+    // Verify source file no longer exists on host
+    assert!(
+        !source_path.exists(),
+        "Source file should not remain on host"
+    );
 
     Ok(())
 }

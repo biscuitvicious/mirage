@@ -784,23 +784,23 @@ impl Hypervisor {
                         #[cfg(target_arch = "x86_64")]
                         let stat_data: Vec<u8> = {
                             let mut data = vec![0u8; 144];
-                            data[8..16].copy_from_slice(&ino.to_le_bytes());   // st_ino
+                            data[8..16].copy_from_slice(&ino.to_le_bytes()); // st_ino
                             data[16..24].copy_from_slice(&2u64.to_le_bytes()); // st_nlink
                             data[24..28].copy_from_slice(&mode.to_le_bytes()); // st_mode
                             data[48..56].copy_from_slice(&4096i64.to_le_bytes()); // st_blksize
                             data[56..64].copy_from_slice(&4096i64.to_le_bytes()); // st_blocks
-                            data[64..72].copy_from_slice(&8i64.to_le_bytes());   // st_size
+                            data[64..72].copy_from_slice(&8i64.to_le_bytes()); // st_size
                             data
                         };
 
                         #[cfg(target_arch = "aarch64")]
                         let stat_data: Vec<u8> = {
                             let mut data = vec![0u8; 128];
-                            data[0..8].copy_from_slice(&ino.to_le_bytes());    // st_ino
-                            data[8..16].copy_from_slice(&2u64.to_le_bytes());  // st_nlink
+                            data[0..8].copy_from_slice(&ino.to_le_bytes()); // st_ino
+                            data[8..16].copy_from_slice(&2u64.to_le_bytes()); // st_nlink
                             data[16..20].copy_from_slice(&mode.to_le_bytes()); // st_mode
                             data[32..40].copy_from_slice(&4096i64.to_le_bytes()); // st_blksize
-                            data[48..56].copy_from_slice(&8i64.to_le_bytes());   // st_size
+                            data[48..56].copy_from_slice(&8i64.to_le_bytes()); // st_size
                             data
                         };
 
@@ -888,11 +888,11 @@ impl Hypervisor {
                     if write_intent != 0 {
                         rule.access = FsOp::Write;
                     }
+                }
             }
-        }
 
-        // --- 4. PATH RESOLUTION ---
-        // Get the rule for this syscall (if it has path arguments)
+            // --- 4. PATH RESOLUTION ---
+            // Get the rule for this syscall (if it has path arguments)
             if let Some(symlinks) =
                 determine_symlink_rule(sysno, &ctx.tracee.registers.entry.load()?.syscall.args)
             {
@@ -1595,11 +1595,13 @@ impl Hypervisor {
                 "MKDIR CHECK"
             );
 
-            if is_mkdir && resolved_path.is_virtual {
-                // Update CWD to reflect that this virtual directory "exists" now
-                ctx.env.cwd = guest_path.clone();
+            if (is_mkdir || sysno == chdir) && resolved_path.is_virtual {
+                // Update CWD to reflect that this virtual directory "exists" now.
+                // The kernel updates CWD on chdir (not mkdir), so we must emulate that
+                // behavior here for virtual ancestors.
+                ctx.env.cwd = resolved_path.guest_path.clone();
                 ctx.env.cwd_dirty = true;
-                info!(?guest_path, "MKDIR: Updating CWD for virtual ancestor");
+                info!(guest_path = ?resolved_path.guest_path, "VIRTUAL: Updating CWD for virtual ancestor");
             }
 
             info!(?original_path, "PATH SUPPRESSES SYSCALL");

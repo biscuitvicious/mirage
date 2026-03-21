@@ -845,28 +845,24 @@ impl VFS {
                         // The directory should be created so the mount point can be used.
                         // This allows `mkdir -p /work/parent` when /work/parent/child is a mount.
                         if op == FsOp::Mkdir {
-                            // "mkdir on demand" - find the writable mount below and compute host path
+                            // "mkdir on demand" - find the PARENT mount (the mount whose
+                            // guest_path is the longest prefix of current_guest_path) and
+                            // compute host path relative to it.
                             if self.has_writable_mount_below(&current_guest_path) {
-                                if let Some(mount) = self.mounts.iter().find(|m| {
-                                    m.mode == MountMode::ReadWrite
-                                        && m.guest_path.starts_with(&current_guest_path)
-                                }) {
-                                    let mount_relative = mount
-                                        .guest_path
-                                        .strip_prefix(&current_guest_path)
+                                if let Some(parent_mount) = self
+                                    .mounts
+                                    .iter()
+                                    .filter(|m| {
+                                        m.mode == MountMode::ReadWrite
+                                            && current_guest_path.starts_with(&m.guest_path)
+                                            && m.guest_path != current_guest_path
+                                    })
+                                    .max_by_key(|m| m.guest_path.components().count())
+                                {
+                                    let mount_relative = current_guest_path
+                                        .strip_prefix(&parent_mount.guest_path)
                                         .unwrap_or(Path::new(""));
-                                    let mut host_ancestor =
-                                        mount.host_path.clone();
-                                    for _ in mount_relative.components() {
-                                        host_ancestor = host_ancestor
-                                            .parent()
-                                            .unwrap_or(Path::new("/"))
-                                            .to_path_buf();
-                                    }
-                                    let target_relative = original_path
-                                        .strip_prefix(&current_guest_path)
-                                        .unwrap_or(Path::new(""));
-                                    let host_path = host_ancestor.join(target_relative);
+                                    let host_path = parent_mount.host_path.join(mount_relative);
 
                                     return Ok(ResolutionResult {
                                         guest_path: original_path.to_path_buf(),
@@ -1314,10 +1310,56 @@ impl VFS {
         let old_stack = self.find_mount_stack(old_guest);
         let new_stack = self.find_mount_stack(new_guest);
 
-        // If they are in different mount stacks, return EXDEV.
-        // This is critical for virtual isolation.
+        // Different mount stacks always get EXDEV - the VFS layer cannot handle
+        // cross-stack renames, the child process must handle this.
         if old_stack.as_ref().map(|(p, _)| p) != new_stack.as_ref().map(|(p, _)| p) {
             return Err(io::Error::from_raw_os_error(libc::EXDEV));
+        }
+
+        // Additionally check host device IDs to catch same-prefix renames across
+        // different host filesystems (e.g., two bind mounts with the same guest prefix
+        // but on different host disks).
+        let cross_device = {
+            let old_dev = fs::symlink_metadata(&old_res.host_path)
+                .map(|m| m.dev())
+                .unwrap_or(0);
+            let new_parent = new_res.host_path.parent().unwrap_or(&new_res.host_path);
+            let new_dev = fs::symlink_metadata(new_parent)
+                .map(|m| m.dev())
+                .unwrap_or(old_dev);
+            old_dev != new_dev
+        };
+
+        if cross_device {
+            // Cross-device rename: copy + delete, then whiteout.
+            let meta = fs::symlink_metadata(&old_res.host_path)?;
+            if meta.file_type().is_symlink() {
+                let target = fs::read_link(&old_res.host_path)?;
+                #[cfg(unix)]
+                std::os::unix::fs::symlink(target, &new_res.host_path)?;
+                if let Err(e) = fs::remove_file(&old_res.host_path) {
+                    tracing::warn!("Cleanup failed: {}", e);
+                }
+            } else if meta.is_dir() {
+                self.copy_dir_recursive(&old_res.host_path, &new_res.host_path)?;
+                if let Err(e) = fs::remove_dir_all(&old_res.host_path) {
+                    if let Err(e) = fs::remove_dir_all(&new_res.host_path) {
+                        tracing::warn!("Cleanup failed: {}", e);
+                    }
+                    return Err(e);
+                }
+            } else {
+                fs::copy(&old_res.host_path, &new_res.host_path)?;
+                if let Err(e) = fs::remove_file(&old_res.host_path) {
+                    if let Err(e) = fs::remove_file(&new_res.host_path) {
+                        tracing::warn!("Cleanup failed: {}", e);
+                    }
+                    return Err(e);
+                }
+            }
+            // Create whiteout for the old name if it was shadowing a lower layer.
+            let _ = self.resolve(old_guest, FsOp::Delete, Symlinks::Leave, Some(pid))?;
+            return Ok(());
         }
 
         // 3. Perform the actual rename or copy-up
@@ -1387,7 +1429,7 @@ impl VFS {
             // Normal rename in Upper
             if let Err(e) = fs::rename(&old_res.host_path, &new_res.host_path) {
                 // If rename failed with EXDEV (cross-device), fall back to copy
-                if e.raw_os_error() == Some(18) {
+                if e.raw_os_error() == Some(libc::EXDEV) {
                     let meta = fs::symlink_metadata(&old_res.host_path)?;
                     if meta.file_type().is_symlink() {
                         let target = fs::read_link(&old_res.host_path)?;
