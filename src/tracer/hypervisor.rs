@@ -831,8 +831,8 @@ impl Hypervisor {
             let registers = ctx.tracee.registers.entry.load()?;
             let path_ptr = registers.syscall.args[0];
 
-            if path_ptr != 0 {
-                if let Ok(path_str) = ctx.tracee.memory.peek_string(path_ptr) {
+            if path_ptr != 0
+                && let Ok(path_str) = ctx.tracee.memory.peek_string(path_ptr) {
                     let path = Path::new(&path_str);
 
                     // Check if this path is a virtual ancestor
@@ -848,7 +848,6 @@ impl Hypervisor {
                         return Ok(());
                     }
                 }
-            }
         }
 
         // --- 4. PATH VIRTUALIZATION ---

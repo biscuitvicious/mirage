@@ -848,8 +848,8 @@ impl VFS {
                             // "mkdir on demand" - find the PARENT mount (the mount whose
                             // guest_path is the longest prefix of current_guest_path) and
                             // compute host path relative to it.
-                            if self.has_writable_mount_below(&current_guest_path) {
-                                if let Some(parent_mount) = self
+                            if self.has_writable_mount_below(&current_guest_path)
+                                && let Some(parent_mount) = self
                                     .mounts
                                     .iter()
                                     .filter(|m| {
@@ -872,7 +872,6 @@ impl VFS {
                                         is_mount_transformed: true,
                                     });
                                 }
-                            }
                         }
 
                         // For other writes on virtual ancestors, return EBUSY
