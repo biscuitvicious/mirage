@@ -369,13 +369,13 @@ fn floor_char_boundary(s: &str, index: usize) -> usize {
 /// - The returned string will be no longer than `max_length`.
 pub fn truncating_join<'a, T>(
     items: T,
-    delimiter: &str,
+    delimiter: &'a str,
     max_length: usize,
-    ellipsis: &str,
+    ellipsis: &'a str,
 ) -> String
 where
     T: IntoIterator,
-    T::Item: Into<&'a str>,
+    T::Item: Into<String>,
 {
     let mut result: String = String::new();
 
@@ -400,7 +400,7 @@ where
             if result.len() < target_content_len {
                 let remaining = target_content_len - result.len();
                 let take = remaining.min(item_str.len());
-                let cut = floor_char_boundary(item_str, take);
+                let cut = floor_char_boundary(&item_str, take);
                 result.push_str(&item_str[..cut]);
             }
 
@@ -422,9 +422,11 @@ where
         if i > 0 {
             result.push_str(delimiter);
         }
-        result.push_str(item_str);
+        result.push_str(&item_str);
     }
+
     debug_assert!(result.len() <= max_length);
+
     result
 }
 

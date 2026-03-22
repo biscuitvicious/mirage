@@ -4,16 +4,18 @@ use rstest::rstest;
 use rstest_reuse::{self, *};
 use std::fs;
 
+const TMP_DIR: &'static str = env!("CARGO_TARGET_TMPDIR");
+
 /// Number of concurrent workers for stress testing.
 /// Reducing this keeps CI fast while still exercising concurrency.
 const STRESS_WORKERS: usize = 100;
 
 #[template]
 #[rstest]
-#[case::host_passthru(Gauntlet::host_passthru())]
-#[case::host_bind(Gauntlet::host_bind())]
-#[case::alpine_bind(Gauntlet::alpine_bind())]
-#[case::alpine_overlay(Gauntlet::alpine_overlay())]
+#[case::host_passthru(Gauntlet::host_passthru(TMP_DIR))]
+#[case::host_bind(Gauntlet::host_bind(TMP_DIR))]
+#[case::alpine_bind(Gauntlet::alpine_bind(TMP_DIR))]
+#[case::alpine_overlay(Gauntlet::alpine_overlay(TMP_DIR))]
 fn gauntlet_test(#[case] gauntlet: Gauntlet) {}
 
 /// Heavy Filesystem Stress Test (Gauntlet mode)

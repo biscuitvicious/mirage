@@ -1,6 +1,7 @@
 #![allow(dead_code)]
 
-use mirage::types::{pretty_print_command_line, quote_shell_like};
+use anyhow::Context;
+use mirage::types::{pretty_print_command_line, quote_shell_like, truncating_join};
 
 pub use mount::{
     AutoTmpOverlayLayerSpec, Mount, MountImplementation, MountMode, OverlayInspector, OverlayLayer,
@@ -13,11 +14,12 @@ pub use output::{
 use std::{
     collections::HashMap,
     env,
-    fs::{self, create_dir, create_dir_all, read_to_string},
+    fs::{self, File, canonicalize, create_dir, create_dir_all, read_to_string},
     iter::chain,
     path::{Path, PathBuf},
     process::Command,
-    sync::atomic::{AtomicU16, Ordering},
+    sync::atomic::{AtomicU32, Ordering},
+    thread::panicking,
 };
 
 use tempfile::TempDir;
@@ -25,178 +27,72 @@ use tempfile::TempDir;
 pub mod mount;
 pub mod output;
 
-#[derive(Clone, Debug)]
-pub struct CommandRunOptions {
-    pub cmd: String,
-    pub args: Vec<String>,
-    pub mounts: Vec<Mount>,
-}
-
-impl CommandRunOptions {
-    pub fn new(cmd: &str, args: Vec<&str>) -> Self {
-        Self {
-            mounts: Vec::new(),
-            cmd: cmd.into(),
-            args: args.into_iter().map(str::to_string).collect(),
-        }
-    }
-
-    pub fn shell(script: &str) -> Self {
-        Self::new("/bin/sh", vec!["-c", script])
-    }
-
-    pub fn test_helper(args: &str) -> Self {
-        // Mount the mirage test helper binary into the jail so it can be used in tests to provoke hard to reach syscalls.
-        // NOTE ON PATH SELECTION (ANDROID/TERMUX COMPATIBILITY):
-        // We MUST NOT use standard Linux paths like `/usr/bin/mirage`, `/bin/mirage`, `/etc`, etc.
-        // In Termux, the default shell (`sh` / `bash`) automatically intercepts these hardcoded
-        // standard paths and rewrites them to the Termux prefix (e.g. `/data/data/.../usr/bin/mirage`)
-        // *before* calling execve. Mirage intercepts this translated path, fails to find it in the
-        // VFS mounts, and passes it through to the host where it doesn't exist (ENOENT).
-        // By using a custom, non-standard root directory (`/.mirage_testing/...`), we bypass Termux's
-        // translation hooks completely and keep our test tooling cleanly separated from the `/work` area.
-        const TEST_HELPER_MOUNT_POINT: &str = "/.mirage_testing/bin/mirage_test_helper";
-
-        let test_helper_bin = resolve_bin("mirage_test_helper");
-        if !test_helper_bin.exists() {
-            panic!(
-                "mirage_test_helper binary not found at {:?}",
-                test_helper_bin.display()
-            );
-        }
-
-        let script = format!("{} {}", TEST_HELPER_MOUNT_POINT, args);
-
-        let test_helper_mount = Mount {
-            mount_point: PathBuf::from(TEST_HELPER_MOUNT_POINT),
-            implementation: MountImplementation::Bind {
-                path: test_helper_bin,
-                mode: MountMode::ReadOnly,
-            },
-        };
-
-        Self::shell(&script).with_mounts(vec![test_helper_mount])
-    }
-
-    pub fn with_mounts(mut self, mounts: Vec<Mount>) -> Self {
-        self.mounts = mounts;
-        self
-    }
-}
-
-fn create_subdir(parent: &Path, sub_path: &String) -> PathBuf {
-    let path = parent.join(sub_path);
-
-    create_dir_all(&path).expect(&format!("Failed to create subdir: {:?}", path));
-
-    path
-}
-
-fn resolve_bin(name: &str) -> PathBuf {
-    // Cargo sets CARGO_BIN_EXE_<name> for integration tests. Even though this is now
-    // a separate library crate, the environment variables should be available to the
-    // test process at runtime.
-    let env_key = format!("CARGO_BIN_EXE_{}", name);
-    if let Ok(val) = env::var(env_key) {
-        return PathBuf::from(val);
-    }
-
-    // Fallback: search relative to the current test executable
-    let mut path = env::current_exe().expect("Failed to get current exe path");
-    path.pop(); // pop filename (e2e_gauntlet-xxx)
-
-    // Handle different paths:
-    // target/debug/deps/e2e_gauntlet-xxx -> target
-    // target/debug/e2e_gauntlet -> target
-    if path.ends_with("deps") {
-        path.pop(); // pop deps -> target/debug
-    }
-
-    // Now path is target/debug or target/release
-    // Check if binary exists here first
-    let bin = path.join(name);
-    if bin.is_file() {
-        return bin;
-    }
-
-    // Try musl-built binary (for Alpine compatibility)
-    // musl binary is named mirage-test-helper (kebab-case)
-    let musl_name = if name == "mirage_test_helper" {
-        "mirage-test-helper"
-    } else {
-        name
-    };
-    let musl_bin = path
-        .join("x86_64-unknown-linux-musl")
-        .join("debug")
-        .join(musl_name);
-    if musl_bin.is_file() {
-        return musl_bin;
-    }
-
-    // Try the other build directory
-    let other = if path.ends_with("debug") {
-        path.with_file_name("release").join(name)
-    } else if path.ends_with("release") {
-        path.with_file_name("debug").join(name)
-    } else {
-        // Fallback: try both
-        let debug_bin = path.join("debug").join(name);
-        let release_bin = path.join("release").join(name);
-        if release_bin.is_file() {
-            return release_bin;
-        }
-        return debug_bin;
-    };
-
-    if other.is_file() {
-        return other;
-    }
-
-    // Final fallback: assume it is on the PATH
-    PathBuf::from(name)
-}
-
+#[derive(Debug)]
 pub struct Gauntlet {
     pub mounts: Vec<Mount>,
-    pub tmp_dir: std::mem::ManuallyDrop<TempDir>,
+    pub tmp_dir: TempDir,
     pub keep_tmp_dir: bool,
 }
 
 impl Drop for Gauntlet {
     fn drop(&mut self) {
-        if self.keep_tmp_dir {
-            unsafe {
-                // Read the TempDir out of ManuallyDrop and keep it,
-                // which prevents its custom Drop (cleanup) from running.
-                let temp = std::ptr::read(&*self.tmp_dir);
-                let path = temp.keep();
-                eprintln!("Gauntlet temp dir preserved at: {}", path.display());
-            }
-        } else {
-            // Drop it normally to clean up the directory
-            unsafe {
-                std::mem::ManuallyDrop::drop(&mut self.tmp_dir);
-            }
+        if self.keep_tmp_dir || panicking() {
+            self.tmp_dir.disable_cleanup(true);
+            eprintln!(
+                "Gauntlet temp dir preserved at: {}",
+                self.tmp_dir.path().display()
+            );
         }
     }
+}
+
+fn manifest_dir(path: &str) -> PathBuf {
+    const CARGO_MANIFEST_DIR: &'static str = env!("CARGO_MANIFEST_DIR");
+
+    Path::new(CARGO_MANIFEST_DIR).join(path)
 }
 
 impl Gauntlet {
     const MIRAGE_BIN_NAME: &str = "mirage";
     const TEST_ASSETS: &str = "assets";
 
-    pub fn empty() -> Self {
+    pub fn new(tmp_dir: &str) -> Self {
+        let tmp_dir_path = Path::new(tmp_dir);
+        let cwd = canonicalize(".").unwrap();
+
+        let tmp_dir_path = if tmp_dir_path.starts_with(&cwd) {
+            tmp_dir_path.strip_prefix(&cwd).unwrap()
+        } else {
+            tmp_dir_path
+        };
+
         Self {
             mounts: Vec::new(),
-            tmp_dir: std::mem::ManuallyDrop::new(
-                tempfile::Builder::new()
-                    .prefix("gauntlet-")
-                    .tempdir()
-                    .expect("Failed to create Gauntlet global temp dir"),
-            ),
+            tmp_dir: tempfile::Builder::new()
+                .prefix("gauntlet-")
+                .tempdir_in(tmp_dir_path)
+                .with_context(|| {
+                    format!("Failed to create Gauntlet temp dir in {:?}", tmp_dir_path)
+                })
+                .unwrap(),
             keep_tmp_dir: false,
         }
+    }
+
+    pub fn host_passthru(tmp_dir: &str) -> Self {
+        Self::new(tmp_dir).with_host_passthrough_root()
+    }
+
+    pub fn host_bind(tmp_dir: &str) -> Self {
+        Self::new(tmp_dir).with_host_identity_root()
+    }
+
+    pub fn alpine_bind(tmp_dir: &str) -> Self {
+        Self::new(tmp_dir).with_alpine_bind_root()
+    }
+
+    pub fn alpine_overlay(tmp_dir: &str) -> Self {
+        Self::new(tmp_dir).with_alpine_overlay_root()
     }
 
     pub fn with_keep_tmp_dir(mut self) -> Self {
@@ -204,57 +100,41 @@ impl Gauntlet {
         self
     }
 
-    pub fn host_passthru() -> Self {
-        Self::empty()
-    }
-
-    pub fn host_bind() -> Self {
-        Self::empty().with_host_identity_root()
-    }
-
-    pub fn alpine_bind() -> Self {
-        Self::empty().with_alpine_bind_root()
-    }
-
-    pub fn alpine_overlay() -> Self {
-        Self::empty().with_alpine_overlay_root()
-    }
-
-    pub fn create_tmp_dir(&mut self, dir_name: &str) -> PathBuf {
+    pub fn create_tmp_dir(&self, dir_name: &str) -> PathBuf {
         let path = self.tmp_dir.path().join(dir_name);
 
-        create_dir_all(&path).expect(&format!(
-            "Failed to create subdir {:?} in Gauntlet temp dir {:?}",
-            dir_name,
-            self.tmp_dir.path().display(),
-        ));
+        create_dir_all(&path)
+            .with_context(|| format!("Failed to create tmp dir {:?}", path))
+            .unwrap();
 
         path
     }
 
-    fn create_mnt_pt_dir_in_gauntlet_tmp(&mut self, mount_point: &str, label: &str) -> PathBuf {
-        let tmp_dir_name = Self::mount_tmp_dir_name(mount_point, label);
-        self.create_tmp_dir(&tmp_dir_name)
+    pub fn create_mnt_tmp_dir(&self, dir_name: &str) -> PathBuf {
+        let path = self.tmp_dir.path().join("mounts").join(dir_name);
+
+        create_dir_all(&path)
+            .with_context(|| format!("Failed to create mount tmp dir {:?}", path))
+            .unwrap();
+
+        path
     }
 
-    fn mount_tmp_dir_name(mount_point: &str, label: &str) -> String {
-        let mount_point_tmp_name = Self::mount_point_as_label(mount_point);
-
-        format!("{}-{}", mount_point_tmp_name, label)
-    }
-
-    fn mount_point_as_label(mount_point: &str) -> String {
-        let mount_point_tmp_name = match mount_point {
+    fn create_mnt_pt_tmp_dir(&self, mount_point: &str, label: &str) -> PathBuf {
+        let mount_point_filename = match mount_point {
             "/" => "root".to_owned(),
             non_root => non_root.replace("/", "-").trim_matches('-').to_owned(),
         };
-        mount_point_tmp_name
+
+        let tmp_dir_name = format!("{}-{}", mount_point_filename, label);
+
+        self.create_mnt_tmp_dir(&tmp_dir_name)
     }
 
     pub fn root(&self) -> PathBuf {
         self.mounts
             .iter()
-            .find(|m| m.mount_point == PathBuf::from("/"))
+            .rfind(|m| m.mount_point == PathBuf::from("/"))
             .map(|m| m.host_path())
             .unwrap_or_else(|| PathBuf::from("/"))
     }
@@ -324,7 +204,11 @@ impl Gauntlet {
             .any(|m| m.mount_point == PathBuf::from("/"))
     }
 
-    fn with_host_identity_root(mut self) -> Gauntlet {
+    pub fn with_host_passthrough_root(self) -> Self {
+        self
+    }
+
+    pub fn with_host_identity_root(mut self) -> Self {
         self.mounts.push(Mount {
             mount_point: PathBuf::from("/"),
             implementation: MountImplementation::Identity {
@@ -354,7 +238,7 @@ impl Gauntlet {
     }
 
     pub fn with_alpine_bind_root(mut self) -> Self {
-        let alpine_tmp_root_path = self.create_tmp_dir("alpine");
+        let alpine_tmp_root_path = self.create_mnt_tmp_dir("alpine");
 
         Self::install_alpine_in(&alpine_tmp_root_path);
 
@@ -389,7 +273,7 @@ impl Gauntlet {
     }
 
     pub fn with_alpine_overlay_root(mut self) -> Self {
-        let parent_dir = self.create_tmp_dir("alpine");
+        let parent_dir = self.create_mnt_tmp_dir("alpine");
 
         let create_overlay_dir = |dir_name| {
             let dir_path = parent_dir.join(dir_name);
@@ -508,7 +392,7 @@ impl Gauntlet {
     {
         assert_ne!(0, tmp_layers.len(), "No overlay layers provided");
 
-        let overlay_tmp_parent_dir = self.create_mnt_pt_dir_in_gauntlet_tmp(mount_point, "overlay");
+        let overlay_tmp_parent_dir = self.create_mnt_pt_tmp_dir(mount_point, "overlay");
         let create_overlay_tmp_subdir = |dirname| create_subdir(&overlay_tmp_parent_dir, &dirname);
 
         let layer_num_max_width = tmp_layers.len().ilog10() as usize + 1;
@@ -564,11 +448,11 @@ impl Gauntlet {
         self
     }
 
-    pub fn with_tmp_bind_mount<F>(mut self, mount_point: &str, mode: MountMode, init: F) -> Self
+    pub fn with_tmp_bind_mount<F>(self, mount_point: &str, mode: MountMode, init: F) -> Self
     where
         F: FnOnce(&PathBuf) -> anyhow::Result<()>,
     {
-        let host_path = self.create_mnt_pt_dir_in_gauntlet_tmp(mount_point, "bind");
+        let host_path = self.create_mnt_pt_tmp_dir(mount_point, "bind");
 
         init(&host_path).expect(&format!(
             "Initializer failed for tmp bind mount: {:?}",
@@ -594,21 +478,16 @@ impl Gauntlet {
     /// Returns the host path to the created directory.
     /// This is useful for testing transparent fallback behavior.
     pub fn add_tmp_identity_mount(&mut self, mode: MountMode) -> PathBuf {
-        static COUNTER: AtomicU16 = AtomicU16::new(1);
+        static IDENTITY_MNT_NAME_BUILDER: FixedWidthCounter =
+            FixedWidthCounter::new("identity", "", 4);
 
-        let next_cnt = COUNTER.fetch_add(1, Ordering::SeqCst);
+        let path = self.create_mnt_tmp_dir(&IDENTITY_MNT_NAME_BUILDER.next());
 
-        assert_ne!(
-            10000, next_cnt,
-            "Max tmp identity mounts reached: {}",
-            next_cnt,
-        );
-
-        let path = self.create_tmp_dir(&format!("identity-{:04}", next_cnt));
         self.mounts.push(Mount {
             mount_point: path.clone(),
             implementation: MountImplementation::Identity { mode },
         });
+
         path
     }
 
@@ -622,7 +501,7 @@ impl Gauntlet {
     }
 
     pub fn run_shell_script(&self, script: &str) -> CommandStatusInspector {
-        self.run(CommandRunOptions::shell(script))
+        self.run(CommandRunOptions::shell_script(script))
     }
 
     pub fn run_test_helper(&self, args: &str) -> CommandStatusInspector {
@@ -630,9 +509,23 @@ impl Gauntlet {
     }
 
     pub fn run(&self, options: CommandRunOptions) -> CommandStatusInspector {
+        static RUN_DIR_NAME_BUILDER: FixedWidthCounter = FixedWidthCounter::new("run", "", 3);
+
+        let run_tmp_dir = self.create_tmp_dir(&RUN_DIR_NAME_BUILDER.next());
+
+        let stdout_path = run_tmp_dir.join("stdout.txt");
+        let stderr_path = run_tmp_dir.join("stderr.txt");
+        let log_path = run_tmp_dir.join("mirage.log");
+
+        let stdout_file = File::create_new(&stdout_path).unwrap();
+        let stderr_file = File::create_new(&stderr_path).unwrap();
+
         let mut cmd = Command::new(resolve_bin(Self::MIRAGE_BIN_NAME));
+        cmd.stdout(stdout_file);
+        cmd.stderr(stderr_file);
 
         const RUST_LOG: &str = "RUST_LOG";
+        const DEFAULT_RUST_LOG: &str = "info";
         const LOG_FILE: &str = "LOG_FILE";
         const RUST_BACKTRACE: &str = "RUST_BACKTRACE";
 
@@ -642,23 +535,20 @@ impl Gauntlet {
             })
             .collect::<HashMap<_, _>>();
 
-        env_vars.entry(RUST_LOG.into()).or_insert("info".into());
-        env_vars.entry(LOG_FILE.into()).or_insert(
-            self.tmp_dir
-                .path()
-                .join(new_log_filename())
-                .to_string_lossy()
-                .into_owned()
-                .into(),
-        );
+        env_vars
+            .entry(RUST_LOG.into())
+            .or_insert(DEFAULT_RUST_LOG.into());
+        env_vars
+            .entry(LOG_FILE.into())
+            .or_insert_with(|| log_path.to_string_lossy().into());
         env_vars.entry(RUST_BACKTRACE.into()).or_insert("1".into());
 
         cmd.env_clear();
         cmd.envs(env_vars.clone());
 
-        let active_mounts = chain(self.mounts.clone(), options.mounts.clone()).collect::<Vec<_>>();
+        let mounts = chain(self.mounts.clone(), options.mounts.clone()).collect::<Vec<_>>();
 
-        let mount_specs = active_mounts
+        let mount_specs = mounts
             .iter()
             .flat_map(|mnt| mnt.cmd_mnt_arg_specs())
             .collect::<Vec<_>>();
@@ -673,12 +563,17 @@ impl Gauntlet {
             cmd.arg(arg);
         }
 
-        let output = cmd.output().expect(&format!(
-            "Failed to spawn/await {}",
-            Path::new(cmd.get_program()).file_name().unwrap().display(),
-        ));
+        let output = cmd
+            .output()
+            .with_context(|| {
+                format!(
+                    "Failed to spawn/await {}",
+                    Path::new(cmd.get_program()).file_name().unwrap().display(),
+                )
+            })
+            .unwrap();
 
-        let command = Path::new(cmd.get_program())
+        let command_name = Path::new(cmd.get_program())
             .file_name()
             .unwrap()
             .to_string_lossy()
@@ -692,7 +587,7 @@ impl Gauntlet {
         let command_summary = format!(
             "{} {}",
             options.cmd,
-            pretty_print_command_line(&options.args)
+            truncating_join(options.args.iter().map(quote_shell_like), " ", 40, "...")
         );
 
         let command_line = format!(
@@ -702,42 +597,224 @@ impl Gauntlet {
                 .map(|(k, v)| format!("{}={}", k, quote_shell_like(v)))
                 .collect::<Vec<_>>()
                 .join(" "),
-            command,
+            command_name,
             pretty_print_command_line(&args)
         );
 
-        let log_file = PathBuf::from(env_vars[LOG_FILE].clone());
+        let stdout_str = read_to_string(&stdout_path)
+            .with_context(|| format!("Failed to read stdout file: {:?}", &stdout_path))
+            .unwrap();
 
-        let log_str =
-            read_to_string(&log_file).expect(&format!("Failed to read log file: {:?}", log_file));
-        let out_str = String::from_utf8_lossy(&output.stdout).into_owned();
-        let err_str = String::from_utf8_lossy(&output.stderr).into_owned();
+        let stderr_str = read_to_string(&stderr_path)
+            .with_context(|| format!("Failed to read stderr file: {:?}", &stderr_path))
+            .unwrap();
+
+        let log_path = PathBuf::from(env_vars[LOG_FILE].clone());
+
+        let log_str = read_to_string(&log_path)
+            .with_context(|| format!("Failed to read log file: {:?}", log_path))
+            .unwrap();
+
+        let result = CommandResultInspector {
+            options,
+            mounts,
+            command_name,
+            args,
+            command_summary,
+            command_line,
+            exit_code: output.status.code(),
+            stdout: OutputInspector::new("STDOUT", stdout_str, stdout_path),
+            stderr: OutputInspector::new("STDERR", stderr_str, stderr_path),
+            log: OutputInspector::new("LOG", log_str, log_path),
+        };
+
+        let summary_path = run_tmp_dir.join("summary.txt");
+        fs::write(summary_path.clone(), result.to_string())
+            .with_context(|| format!("Failed to write summary to: {}", summary_path.display()))
+            .unwrap();
 
         CommandStatusInspector {
-            result: CommandResultInspector {
-                options,
-                active_mounts,
-                command,
-                args,
-                command_summary,
-                command_line,
-                exit_code: output.status.code(),
-                stdout: OutputInspector::new("stdout", out_str),
-                stderr: OutputInspector::new("stderr", err_str),
-                log: OutputInspector::new(format!("log ({})", log_file.display()), log_str),
-            },
+            exit_code: output.status.code(),
+            result,
         }
     }
 }
 
-fn new_log_filename() -> String {
-    static COUNTER: AtomicU16 = AtomicU16::new(1);
+#[derive(Clone, Debug)]
+pub struct CommandRunOptions {
+    pub cmd: String,
+    pub args: Vec<String>,
+    pub mounts: Vec<Mount>,
+}
 
-    let next_cnt = COUNTER.fetch_add(1, Ordering::SeqCst);
+impl CommandRunOptions {
+    pub fn new(cmd: &str, args: Vec<&str>) -> Self {
+        Self {
+            mounts: Vec::new(),
+            cmd: cmd.into(),
+            args: args.into_iter().map(str::to_string).collect(),
+        }
+    }
 
-    // if increasing this max (1 000), also update the format string below
-    // (width of counter padding in `identity-{:03}` -- handles 001 - 999)
-    assert_ne!(1000, next_cnt, "Max tmp log files reached: {}", next_cnt,);
+    pub fn shell_script(script: &str) -> Self {
+        Self::new("/bin/sh", vec!["-c", script])
+    }
 
-    format!("mirage-{:03}.log", next_cnt)
+    pub fn test_helper(args: &str) -> Self {
+        // Mount the mirage test helper binary into the jail so it can be used in tests to provoke hard to reach syscalls.
+        // NOTE ON PATH SELECTION (ANDROID/TERMUX COMPATIBILITY):
+        // We MUST NOT use standard Linux paths like `/usr/bin/mirage`, `/bin/mirage`, `/etc`, etc.
+        // In Termux, the default shell (`sh` / `bash`) automatically intercepts these hardcoded
+        // standard paths and rewrites them to the Termux prefix (e.g. `/data/data/.../usr/bin/mirage`)
+        // *before* calling execve. Mirage intercepts this translated path, fails to find it in the
+        // VFS mounts, and passes it through to the host where it doesn't exist (ENOENT).
+        // By using a custom, non-standard root directory (`/.mirage_testing/...`), we bypass Termux's
+        // translation hooks completely and keep our test tooling cleanly separated from the `/work` area.
+        const TEST_HELPER_MOUNT_POINT: &str = "/.mirage_testing/bin/mirage_test_helper";
+
+        let test_helper_bin = resolve_bin("mirage_test_helper");
+        if !test_helper_bin.exists() {
+            panic!(
+                "mirage_test_helper binary not found at {:?}",
+                test_helper_bin.display()
+            );
+        }
+
+        let script = format!("{} {}", TEST_HELPER_MOUNT_POINT, args);
+
+        let test_helper_mount = Mount {
+            mount_point: PathBuf::from(TEST_HELPER_MOUNT_POINT),
+            implementation: MountImplementation::Bind {
+                path: test_helper_bin,
+                mode: MountMode::ReadOnly,
+            },
+        };
+
+        Self::shell_script(&script).with_mounts(vec![test_helper_mount])
+    }
+
+    pub fn with_mounts(mut self, mounts: Vec<Mount>) -> Self {
+        self.mounts = mounts;
+        self
+    }
+}
+
+fn create_subdir(parent: &Path, sub_path: &String) -> PathBuf {
+    let path = parent.join(sub_path);
+
+    create_dir_all(&path).expect(&format!("Failed to create subdir: {:?}", path));
+
+    path
+}
+
+fn resolve_bin(name: &str) -> PathBuf {
+    // Cargo sets CARGO_BIN_EXE_<name> for integration tests. Even though this is now
+    // a separate library crate, the environment variables should be available to the
+    // test process at runtime.
+    let env_key = format!("CARGO_BIN_EXE_{}", name);
+    if let Ok(val) = env::var(env_key) {
+        return PathBuf::from(val);
+    }
+
+    // Fallback: search relative to the current test executable
+    let mut path = env::current_exe().expect("Failed to get current exe path");
+    path.pop(); // pop filename (e2e_gauntlet-xxx)
+
+    // Handle different paths:
+    // target/debug/deps/e2e_gauntlet-xxx -> target
+    // target/debug/e2e_gauntlet -> target
+    if path.ends_with("deps") {
+        path.pop(); // pop deps -> target/debug
+    }
+
+    // Now path is target/debug or target/release
+    // Check if binary exists here first
+    let bin = path.join(name);
+    if bin.is_file() {
+        return bin;
+    }
+
+    // Try musl-built binary (for Alpine compatibility)
+    // musl binary is named mirage-test-helper (kebab-case)
+    let musl_name = if name == "mirage_test_helper" {
+        "mirage-test-helper"
+    } else {
+        name
+    };
+    let musl_bin = path
+        .join("x86_64-unknown-linux-musl")
+        .join("debug")
+        .join(musl_name);
+    if musl_bin.is_file() {
+        return musl_bin;
+    }
+
+    // Try the other build directory
+    let other = if path.ends_with("debug") {
+        path.with_file_name("release").join(name)
+    } else if path.ends_with("release") {
+        path.with_file_name("debug").join(name)
+    } else {
+        // Fallback: try both
+        let debug_bin = path.join("debug").join(name);
+        let release_bin = path.join("release").join(name);
+        if release_bin.is_file() {
+            return release_bin;
+        }
+        return debug_bin;
+    };
+
+    if other.is_file() {
+        return other;
+    }
+
+    // Final fallback: assume it is on the PATH
+    PathBuf::from(name)
+}
+
+struct FixedWidthCounter {
+    next: AtomicU32,
+    label: &'static str,
+    suffix: &'static str,
+    width: u8,
+}
+
+impl FixedWidthCounter {
+    pub const fn new(label: &'static str, suffix: &'static str, width: u8) -> Self {
+        Self {
+            next: AtomicU32::new(1),
+            label,
+            suffix,
+            width,
+        }
+    }
+
+    pub fn next(&self) -> String {
+        assert!(
+            self.width >= 1 && self.width <= 10,
+            "Invalid {} counter width: {}: must be 1-10",
+            self.label,
+            self.width
+        );
+
+        let next_cnt = self.next.fetch_add(1, Ordering::SeqCst);
+        let max_cnt = 10_u32.pow(self.width as u32);
+
+        // if increasing this max (1 000), also update the format string below
+        // (width of counter padding in `identity-{:03}` -- handles 001 - 999)
+        assert_ne!(
+            max_cnt, next_cnt,
+            "Max {}{} reached: {}",
+            self.label, self.suffix, next_cnt
+        );
+
+        let s = next_cnt.to_string();
+        format!(
+            "{}-{}{}{}",
+            self.label,
+            "0".repeat(self.width as usize - s.len()),
+            s,
+            self.suffix,
+        )
+    }
 }

@@ -1,4 +1,4 @@
-use anyhow::Result;
+use anyhow::{Result, anyhow};
 use gauntlet::*;
 use rstest::rstest;
 use rstest_reuse::{self, *};
@@ -8,15 +8,17 @@ use std::{
     path::Path,
 };
 
+const TMP_DIR: &'static str = env!("CARGO_TARGET_TMPDIR");
+
 /// POSIX shell exit code for "Command found but not executable" (e.g., EACCES)
 const EXIT_SHELL_NOT_EXECUTABLE: i32 = 126;
 
 #[template]
 #[rstest]
-#[case::host_passthru(Gauntlet::host_passthru())]
-#[case::host_bind(Gauntlet::host_bind())]
-#[case::alpine_bind(Gauntlet::alpine_bind())]
-#[case::alpine_overlay(Gauntlet::alpine_overlay())]
+#[case::host_passthru(Gauntlet::host_passthru(TMP_DIR))]
+#[case::host_bind(Gauntlet::host_bind(TMP_DIR))]
+#[case::alpine_bind(Gauntlet::alpine_bind(TMP_DIR))]
+#[case::alpine_overlay(Gauntlet::alpine_overlay(TMP_DIR))]
 fn gauntlet_test(#[case] gauntlet: Gauntlet) -> Result<()> {}
 
 #[apply(gauntlet_test)]
@@ -154,13 +156,9 @@ fn test_symlink_traversal(#[case] gauntlet: Gauntlet) -> Result<()> {
 
 /// Test that system files cannot be deleted from a readonly bind mount root.
 /// For overlay roots, whiteouts are allowed (tested separately).
-#[template]
 #[rstest]
-#[case::host_bind(Gauntlet::host_bind())]
-#[case::alpine_bind(Gauntlet::alpine_bind())]
-fn bind_readonly_test(#[case] gauntlet: Gauntlet) -> Result<()> {}
-
-#[apply(bind_readonly_test)]
+#[case::host_bind(Gauntlet::host_bind(TMP_DIR))]
+#[case::alpine_bind(Gauntlet::alpine_bind(TMP_DIR))]
 fn test_root_readonly_integrity_bind(#[case] gauntlet: Gauntlet) -> Result<()> {
     // Verify we can read os-release via the guest view
     gauntlet
@@ -178,12 +176,8 @@ fn test_root_readonly_integrity_bind(#[case] gauntlet: Gauntlet) -> Result<()> {
 
 /// Test that for overlay roots, deleting a file in the lower layer
 /// creates a whiteout (file appears deleted to guest, but exists on host).
-#[template]
 #[rstest]
-#[case::alpine_overlay(Gauntlet::alpine_overlay())]
-fn overlay_readonly_test(#[case] gauntlet: Gauntlet) -> Result<()> {}
-
-#[apply(overlay_readonly_test)]
+#[case::alpine_overlay(Gauntlet::alpine_overlay(TMP_DIR))]
 fn test_root_readonly_integrity_overlay(#[case] gauntlet: Gauntlet) -> Result<()> {
     // Verify we can read os-release via the guest view
     gauntlet
@@ -228,7 +222,7 @@ fn test_complex_symlink_chain(#[case] gauntlet: Gauntlet) -> Result<()> {
             .find(|l| l.starts_with("NAME="))
             .and_then(|l| l.strip_prefix("NAME="))
             .map(|v| v.to_string())
-            .ok_or_else(|| anyhow::anyhow!("NAME not found in {}", path))
+            .ok_or_else(|| anyhow!("NAME not found in {}", path))
     }
 
     // Create a chain of symlinks in /work
@@ -555,15 +549,11 @@ fn test_exec_virtual_ancestor_forbidden(#[case] gauntlet: Gauntlet) -> Result<()
     let gauntlet =
         gauntlet.with_tmp_bind_mount("/work/a/b", MountMode::DefaultReadWrite, |_| Ok(()));
 
-    // Verify that attempting to execute a virtual ancestor (e.g. virtually a directory) fails
-    // Exit code 126 = not executable, 127 = not found - both indicate failure to execute
-    let result = gauntlet.run_shell_script("/work/a").err();
-    let exit_code = result.exit_code;
-    assert!(
-        exit_code == Some(EXIT_SHELL_NOT_EXECUTABLE) || exit_code == Some(127),
-        "Expected exit code 126 or 127, got {:?}",
-        exit_code
-    );
+    // Verify that attempting to execute a virtual ancestor (e.g. virtually a directory)
+    // fails with exit code 126 (POSIX shell exit code for "file found but not executable")
+    gauntlet
+        .run_shell_script("/work/a")
+        .exit(EXIT_SHELL_NOT_EXECUTABLE);
 
     Ok(())
 }
@@ -836,14 +826,10 @@ fn test_unlink_partial_virtualization(#[case] gauntlet: Gauntlet) -> Result<()> 
 /// Test mkdir on transparent fallback (creates on host).
 /// Only runs on host_passthru and host_bind variants because Alpine's /tmp
 /// bind mount shadows identity mounts added inside /tmp.
-#[template]
 #[rstest]
-#[case::host_passthru(Gauntlet::host_passthru())]
-#[case::host_bind(Gauntlet::host_bind())]
-fn transparent_fallback_test(#[case] gauntlet: Gauntlet) -> Result<()> {}
-
-#[apply(transparent_fallback_test)]
-fn test_mkdir_transparent_fallback(mut gauntlet: Gauntlet) -> Result<()> {
+#[case::host_passthru(Gauntlet::host_passthru(TMP_DIR))]
+#[case::host_bind(Gauntlet::host_bind(TMP_DIR))]
+fn test_mkdir_transparent_fallback(#[case] mut gauntlet: Gauntlet) -> Result<()> {
     // Create a host directory and identity-mount it for true host passthrough
     let host_path = gauntlet.add_tmp_identity_mount(MountMode::ReadWrite);
 
@@ -1065,7 +1051,8 @@ fn test_readdir_partial_virtualization(#[case] gauntlet: Gauntlet) -> Result<()>
 }
 
 /// Test readdir with transparent fallback - should show host contents
-fn test_readdir_transparent_fallback(mut gauntlet: Gauntlet) -> Result<()> {
+#[apply(gauntlet_test)]
+fn test_readdir_transparent_fallback(#[case] mut gauntlet: Gauntlet) -> Result<()> {
     let host_path = gauntlet.add_tmp_identity_mount(MountMode::ReadWrite);
 
     write(host_path.join("host_file.txt"), "host")?;
