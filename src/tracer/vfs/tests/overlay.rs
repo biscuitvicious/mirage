@@ -561,9 +561,19 @@ fn test_vfs_resolve_resurrection_file_vs_dir() -> io::Result<()> {
 #[test]
 fn test_vfs_rmdir_virtual_internal_cleanup() -> io::Result<()> {
     let mut vfs = VFS::new();
+    let lo = TempDir::new()?;
     let up = TempDir::new()?;
     let pid = Pid::from_raw(1);
 
+    // Add a read-only lower layer with the directory (so whiteout is needed)
+    vfs.add_mount(
+        lo.path().to_path_buf(),
+        PathBuf::from("/work"),
+        MountMode::ReadOnly,
+        None,
+    );
+
+    // Add read-only upper layer that will receive modifications
     vfs.add_mount(
         up.path().to_path_buf(),
         PathBuf::from("/work"),
@@ -571,6 +581,10 @@ fn test_vfs_rmdir_virtual_internal_cleanup() -> io::Result<()> {
         None,
     );
 
+    // Create the directory in the lower layer (so it's shadowed)
+    fs::create_dir(lo.path().join("dir"))?;
+
+    // Create the directory in upper (copy-up) with internal files
     let target = up.path().join("dir");
     fs::create_dir(&target)?;
     fs::write(target.join(".wh.some_file"), "")?;
@@ -579,6 +593,7 @@ fn test_vfs_rmdir_virtual_internal_cleanup() -> io::Result<()> {
     // Should succeed because it only contains virtual files
     vfs.rmdir_virtual(pid, Path::new("/work/dir"))?;
     assert!(!target.exists());
+    // Whiteout needed because dir existed in lower
     assert!(up.path().join(".wh.dir").exists());
 
     Ok(())
@@ -587,40 +602,57 @@ fn test_vfs_rmdir_virtual_internal_cleanup() -> io::Result<()> {
 #[test]
 fn test_rmdir_virtual_deepest_match() -> io::Result<()> {
     let mut vfs = VFS::new();
-    let outer_host = TempDir::new()?;
-    let inner_host = TempDir::new()?;
+    let outer_lower = TempDir::new()?;
+    let outer_upper = TempDir::new()?;
+    let inner_lower = TempDir::new()?;
+    let inner_upper = TempDir::new()?;
 
+    // Lower (read-only) mounts - these contain the original directories
     vfs.add_mount(
-        outer_host.path().to_path_buf(),
+        outer_lower.path().to_path_buf(),
+        PathBuf::from("/work"),
+        MountMode::ReadOnly,
+        None,
+    );
+    vfs.add_mount(
+        inner_lower.path().to_path_buf(),
+        PathBuf::from("/work/inner"),
+        MountMode::ReadOnly,
+        None,
+    );
+
+    // Upper (read-write) mounts - these receive modifications
+    vfs.add_mount(
+        outer_upper.path().to_path_buf(),
         PathBuf::from("/work"),
         MountMode::ReadWrite,
         None,
     );
     vfs.add_mount(
-        inner_host.path().to_path_buf(),
+        inner_upper.path().to_path_buf(),
         PathBuf::from("/work/inner"),
         MountMode::ReadWrite,
         None,
     );
 
-    // Create a directory in the inner mount
+    // Create target in the inner LOWER mount (so it shadows something)
     let target_guest = Path::new("/work/inner/target");
-    let target_host_inner = inner_host.path().join("target");
+    fs::create_dir(inner_lower.path().join("target"))?;
+
+    // Create corresponding directory in inner UPPER (copy-up simulation)
+    let target_host_inner = inner_upper.path().join("target");
     fs::create_dir(&target_host_inner)?;
 
-    // Ensure it doesn't exist in outer mount to be sure we're testing the selection
-    let target_host_outer = outer_host.path().join("inner/target");
-    assert!(!target_host_outer.exists());
-
-    // rmdir_virtual should use inner mount.
+    // rmdir_virtual should use inner upper mount.
     vfs.rmdir_virtual(Pid::from_raw(123), target_guest)?;
 
-    // Verify it was deleted from inner host
+    // Verify it was deleted from inner upper
     assert!(!target_host_inner.exists());
 
-    // Verify whiteout was created in inner host's parent (since /work/inner is the mount root)
-    // The removed directory is "target", so .wh.target should be created in inner_host.
-    assert!(inner_host.path().join(".wh.target").exists());
+    // Verify whiteout was created in inner upper's parent.
+    // The removed directory "target" shadowed something in the lower layer,
+    // so .wh.target must be created to hide it.
+    assert!(inner_upper.path().join(".wh.target").exists());
 
     Ok(())
 }

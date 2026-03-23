@@ -36,45 +36,41 @@ const NUM_BASE_FILES: usize = 50;
 ///   concurrent same-directory contention, layer merging, path normalization
 #[apply(gauntlet_test)]
 fn test_stress_heavy_filesystem(#[case] gauntlet: Gauntlet) -> Result<()> {
-    let gauntlet = gauntlet
-        .with_keep_tmp_dir()
-        .with_basic_tmp_overlay_mount("/work", |overlay| {
-            // Seed lower layer with per-worker files for CoW copy-up testing (Phase 7)
-            for i in 1..=STRESS_WORKERS {
-                let dir = overlay.lower(&format!("cow_{}", i));
-                create_dir(&dir)?;
-                write(dir.join("immutable.txt"), format!("original_{}", i))?;
-            }
+    let gauntlet = gauntlet.with_basic_tmp_overlay_mount("/work", |overlay| {
+        // Seed lower layer with per-worker files for CoW copy-up testing (Phase 7)
+        for i in 1..=STRESS_WORKERS {
+            let dir = overlay.lower(&format!("cow_{}", i));
+            create_dir(&dir)?;
+            write(dir.join("immutable.txt"), format!("original_{}", i))?;
+        }
 
-            // Seed a shared directory visible in lower for readdir merging contention
-            let shared_arena = overlay.lower("shared_arena");
-            create_dir(&shared_arena)?;
+        // Seed a shared directory visible in lower for readdir merging contention
+        let shared_arena = overlay.lower("shared_arena");
+        create_dir(&shared_arena)?;
 
-            for i in 1..=NUM_BASE_FILES {
-                write(
-                    shared_arena.join(format!("base_{}.txt", i)),
-                    format!("base_data_{}", i),
-                )?;
-            }
+        for i in 1..=NUM_BASE_FILES {
+            write(
+                shared_arena.join(format!("base_{}.txt", i)),
+                format!("base_data_{}", i),
+            )?;
+        }
 
-            // Phase 7b: Seed base_cow files in shared_arena lower layer
-            // Each worker will write to one of these, triggering CoW copy-up
-            // This tests that readdir sees both the written (upper) entries and lower entries
-            for i in 1..=STRESS_WORKERS {
-                write(
-                    shared_arena.join(format!("base_cow_{}.txt", i)),
-                    format!("I am the original {}", i),
-                )?;
-            }
+        // Phase 7b: Seed base_cow files in shared_arena lower layer
+        // Each worker will write to one of these, triggering CoW copy-up
+        // This tests that readdir sees both the written (upper) entries and lower entries
+        for i in 1..=STRESS_WORKERS {
+            write(
+                shared_arena.join(format!("base_cow_{}.txt", i)),
+                format!("I am the original {}", i),
+            )?;
+        }
 
-            // Create subdirectory for lock contention (keeps lock operations separate
-            // from ls on shared_arena, but still stresses the same overlay mount)
-            let upper_shared_arena = overlay.upper("shared_arena");
-            create_dir(&upper_shared_arena)?;
-            create_dir(&upper_shared_arena.join("contention"))?;
+        // Create subdirectory for lock contention (keeps lock operations separate
+        // from ls on shared_arena, but still stresses the same overlay mount)
+        create_dir(&shared_arena.join("contention"))?;
 
-            Ok(())
-        });
+        Ok(())
+    });
 
     let script = STRESS_SCRIPT
         .replace("{STRESS_WORKERS}", &STRESS_WORKERS.to_string())
@@ -294,7 +290,7 @@ stress_worker() {
 
             # Small delay to increase contention window - another worker might
             # also succeed at mkdir while we hold the lock
-            sleep 0.001
+            sleep 0.01
 
             # Read back the owner - if it's not us, someone else acquired the lock too!
             actual_owner=$(cat "$LOCK_DIR/owner" 2>/dev/null)

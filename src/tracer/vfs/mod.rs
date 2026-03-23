@@ -1056,8 +1056,33 @@ impl VFS {
             }
 
             if op == FsOp::Delete {
-                // Check if it shadows lower
-                if !found_lower_path.as_os_str().is_empty() {
+                // Check if it shadows lower - but only if the actual directory being
+                // deleted exists in lower, not if an ancestor exists in lower.
+                // found_lower_path may contain the path of an ancestor, so we need to
+                // check if the actual directory (current_top) has a corresponding path in lower.
+                let actual_in_lower = if !found_lower_path.as_os_str().is_empty() {
+                    // Construct the lower path for the actual directory being operated on
+                    // by replacing the upper prefix with the lower prefix
+                    if let Some(upper_prefix) = &upper {
+                        if let Some(lower_mount) = lowers.last() {
+                            if let Ok(stripped) = current_top.strip_prefix(&upper_prefix.host_path)
+                            {
+                                let lower_path = lower_mount.host_path.join(stripped);
+                                lower_path.exists()
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+
+                if actual_in_lower {
                     // Create whiteout
                     if let Some(filename) = current_top.file_name() {
                         let mut wh_name = std::ffi::OsString::from(".wh.");
@@ -1140,10 +1165,11 @@ impl VFS {
 
         // Resolve ".." by doing a full path resolution of guest_path/..
         // This handles mount point crossings correctly (e.g., .. from /work points to the host path of /work's parent)
-        let dotdot_host_path = match self.resolve(&guest_path.join(".."), FsOp::Read, Symlinks::Follow, None) {
-            Ok(res) if !res.host_path.as_os_str().is_empty() => res.host_path.clone(),
-            _ => PathBuf::from("/"),
-        };
+        let dotdot_host_path =
+            match self.resolve(&guest_path.join(".."), FsOp::Read, Symlinks::Follow, None) {
+                Ok(res) if !res.host_path.as_os_str().is_empty() => res.host_path.clone(),
+                _ => PathBuf::from("/"),
+            };
 
         // Use dummy dev/ino for . and ..
         let dot_ino = Self::fnv1a_hash(".".as_bytes());
@@ -1565,8 +1591,8 @@ impl VFS {
             }
         }
 
-        let upper_path = if let Some((_, path)) = best_match {
-            path
+        let (best_mount, upper_path) = if let Some((m, path)) = best_match {
+            (m, path)
         } else {
             return Err(io::Error::from_raw_os_error(libc::EACCES));
         };
@@ -1618,24 +1644,54 @@ impl VFS {
         }
 
         // 5. Create whiteout for the directory itself in the parent
-        // We use an atomic plant-then-reveal strategy with a unique staging name
-        // to prevent race conditions during concurrent rmdir/mkdir operations.
+        // Only create whiteout if the directory existed in the lower layer (i.e., it was shadowing something).
+        // If the directory was created entirely in upper (never existed in lower), no whiteout is needed.
         if let Some(parent_guest) = guest_path.parent() {
             // Resolve parent with Write intent to trigger copy-up if needed
             let parent_res =
                 self.resolve(parent_guest, FsOp::Write, Symlinks::Follow, Some(pid))?;
 
             if let Some(dirname) = guest_path.file_name() {
-                let wh_name = format!(".wh.{}", dirname.to_string_lossy());
-                let _ = Self::atomic_create_in_upper(
-                    &parent_res.host_path,
-                    std::ffi::OsStr::new(&wh_name),
-                    &pid.as_raw().to_string(),
-                    |staging_path| {
-                        File::create(staging_path)?;
-                        Ok(())
-                    },
-                )?;
+                // Check if this directory existed in any lower layer (any mount that
+                // appears before the best match in the stack). If it shadows something
+                // in a lower layer, a whiteout must be created.
+                let mut exists_in_lower = false;
+                for m in &self.mounts {
+                    // Skip the best match itself and any mounts after it
+                    if std::ptr::eq(m, best_mount) {
+                        break;
+                    }
+                    if let Ok(sub) = guest_path.strip_prefix(&m.guest_path) {
+                        let lower_path = m.host_path.join(sub);
+                        if lower_path.is_dir() {
+                            exists_in_lower = true;
+                            debug!(
+                                ?guest_path,
+                                ?lower_path,
+                                "rmdir_virtual: directory exists in lower, will create whiteout"
+                            );
+                            break;
+                        }
+                    }
+                }
+
+                if exists_in_lower {
+                    let wh_name = format!(".wh.{}", dirname.to_string_lossy());
+                    let _ = Self::atomic_create_in_upper(
+                        &parent_res.host_path,
+                        std::ffi::OsStr::new(&wh_name),
+                        &pid.as_raw().to_string(),
+                        |staging_path| {
+                            File::create(staging_path)?;
+                            Ok(())
+                        },
+                    )?;
+                } else {
+                    debug!(
+                        ?guest_path,
+                        "rmdir_virtual: directory never existed in lower, skipping whiteout"
+                    );
+                }
             }
         }
 
