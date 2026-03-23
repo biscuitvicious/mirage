@@ -945,36 +945,44 @@ impl Hypervisor {
 
         if (is_rmdir || is_unlinkat_dir)
             && let Some(rewrite) = &ctx.env.pending_path_rewrite
-            && rewrite.is_virtualized
         {
-            // Verify logical emptiness
-            match self.vfs.readdir(&rewrite.resolved_guest_path) {
-                Ok(entries) if entries.len() > 2 => {
-                    debug!(
-                        path = ?rewrite.resolved_guest_path,
-                        "Blocking rmdir: directory not logically empty"
-                    );
-                    ctx.suppress_syscall(sysno, Err(libc::ENOTEMPTY as u64))?;
-                }
-                Ok(_) => match self
-                    .vfs
-                    .rmdir_virtual(ctx.pid, &rewrite.resolved_guest_path)
-                {
-                    Ok(()) => {
-                        info!(
+            // Check if this is a virtual rmdir OR a directory in an overlay
+            // that exists in the upper layer with an opaque marker
+            let is_virtual = rewrite.is_virtualized;
+            let is_overlay_dir = rewrite.host_path.exists()
+                && rewrite.host_path.is_dir()
+                && rewrite.host_path.join(".wh..wh..opq").exists();
+
+            if is_virtual || is_overlay_dir {
+                // Verify logical emptiness
+                match self.vfs.readdir(&rewrite.resolved_guest_path) {
+                    Ok(entries) if entries.len() > 2 => {
+                        debug!(
                             path = ?rewrite.resolved_guest_path,
-                            "Virtual rmdir success"
+                            "Blocking rmdir: directory not logically empty"
                         );
-                        ctx.suppress_syscall(sysno, Ok(0))?;
+                        ctx.suppress_syscall(sysno, Err(libc::ENOTEMPTY as u64))?;
                     }
+                    Ok(_) => match self
+                        .vfs
+                        .rmdir_virtual(ctx.pid, &rewrite.resolved_guest_path)
+                    {
+                        Ok(()) => {
+                            info!(
+                                path = ?rewrite.resolved_guest_path,
+                                "Virtual rmdir success"
+                            );
+                            ctx.suppress_syscall(sysno, Ok(0))?;
+                        }
+                        Err(e) => {
+                            let errno = Self::map_vfs_error(&e);
+                            ctx.suppress_syscall(sysno, Err(errno as u64))?;
+                        }
+                    },
                     Err(e) => {
                         let errno = Self::map_vfs_error(&e);
                         ctx.suppress_syscall(sysno, Err(errno as u64))?;
                     }
-                },
-                Err(e) => {
-                    let errno = Self::map_vfs_error(&e);
-                    ctx.suppress_syscall(sysno, Err(errno as u64))?;
                 }
             }
         }

@@ -1186,15 +1186,19 @@ impl VFS {
                 if name.starts_with(".wh.") || name.starts_with(".mirage_") {
                     continue;
                 }
+                // Get metadata - if this fails (e.g., file was removed between readdir and stat), skip this entry
+                let meta = match entry.metadata() {
+                    Ok(meta) => meta,
+                    Err(_) => continue, // Skip entries that disappeared
+                };
                 let ft = entry.file_type().ok();
                 let d_type = if ft.map(|f| f.is_dir()).unwrap_or(false) {
                     4
                 } else {
                     8
                 };
-                let meta = entry.metadata().ok();
-                let host_dev = meta.as_ref().map(|m| m.dev()).unwrap_or(0);
-                let host_ino = meta.as_ref().map(|m| m.ino()).unwrap_or(0);
+                let host_dev = meta.dev();
+                let host_ino = meta.ino();
                 let guest_ino = self.get_guest_inode(host_dev, host_ino);
                 let host_path = dir_host_path.join(&name);
                 entries.insert(

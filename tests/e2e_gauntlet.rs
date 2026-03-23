@@ -1,4 +1,4 @@
-use anyhow::{Result, anyhow};
+use anyhow::{anyhow, Result};
 use gauntlet::*;
 use rstest::rstest;
 use rstest_reuse::{self, *};
@@ -1610,6 +1610,115 @@ fn test_fstat_on_virtual_ancestor(#[case] gauntlet: Gauntlet) -> Result<()> {
     let result = gauntlet.run_test_helper("fstat /work/child_a").ok();
 
     result.stdout(|o| o.contains("fstat").contains("mode="));
+
+    Ok(())
+}
+
+/// Test mkdir/rmdir cycle with opaque markers.
+/// This isolates the behavior observed in the stress test where:
+/// 1. mkdir creates a directory (with opaque marker to hide lower layer contents)
+/// 2. Create a file inside
+/// 3. Remove the file
+/// 4. rmdir should succeed
+/// 5. mkdir again (second cycle) - this is where atomicity issues appear
+///
+/// This test reproduces the Phase 11 stress test failure where mkdir is not
+/// atomic the second time it's called (lock acquired twice).
+#[apply(gauntlet_test)]
+fn test_mkdir_rmdir_cycle(#[case] gauntlet: Gauntlet) -> Result<()> {
+    // Create overlay with parent directory in upper layer (like stress test does)
+    let gauntlet = gauntlet.with_basic_tmp_overlay_mount("/work", |overlay| {
+        // Create parent directory in upper layer
+        create_dir(overlay.upper("test_cycle_parent"))?;
+        Ok(())
+    });
+
+    // Use unique directory names to avoid conflicts with other tests
+    let parent_dir = "/work/test_cycle_parent";
+    let lock_dir = format!("{}/test_lock", parent_dir);
+
+    // First cycle: mkdir, create file, remove file, rmdir
+    // This should succeed - the lock directory doesn't exist yet
+    gauntlet
+        .run_shell_script(&format!("mkdir {}", lock_dir))
+        .ok();
+
+    // First cycle: mkdir, create file, remove file, rmdir
+    gauntlet
+        .run_shell_script(&format!("mkdir -p {}", parent_dir))
+        .ok();
+
+    // This should succeed - the lock directory doesn't exist yet
+    gauntlet
+        .run_shell_script(&format!("mkdir {}", lock_dir))
+        .ok();
+
+    // Verify the lock directory was created in upper layer
+    assert!(
+        gauntlet
+            .upper("/work", "test_cycle_parent/test_lock")
+            .is_dir(),
+        "Lock directory should exist in upper layer after mkdir"
+    );
+
+    // Check if opaque marker was created (expected for overlay mkdir)
+    let _has_opaque_marker = gauntlet
+        .upper("/work", "test_cycle_parent/test_lock/.wh..wh..opq")
+        .exists();
+
+    // Create a file inside the lock directory
+    gauntlet
+        .run_shell_script(&format!("echo 'owner' > {}/owner", lock_dir))
+        .ok();
+    assert!(
+        gauntlet
+            .upper("/work", "test_cycle_parent/test_lock/owner")
+            .is_file(),
+        "Owner file should exist after creation"
+    );
+
+    // Remove the file
+    gauntlet
+        .run_shell_script(&format!("rm {}/owner", lock_dir))
+        .ok();
+    assert!(
+        !gauntlet
+            .upper("/work", "test_cycle_parent/test_lock/owner")
+            .exists(),
+        "Owner file should be removed"
+    );
+
+    // Try to rmdir - this may fail if opaque marker remains
+    gauntlet
+        .run_shell_script(&format!("rmdir {}", lock_dir))
+        .ok();
+
+    // Verify the directory was removed
+    assert!(
+        !gauntlet
+            .upper("/work", "test_cycle_parent/test_lock")
+            .exists(),
+        "Lock directory should be removed after rmdir"
+    );
+
+    // Second cycle: mkdir again should work
+    gauntlet
+        .run_shell_script(&format!("mkdir {}", lock_dir))
+        .ok();
+    assert!(
+        gauntlet
+            .upper("/work", "test_cycle_parent/test_lock")
+            .is_dir(),
+        "Second mkdir should succeed after first rmdir"
+    );
+
+    // Clean up
+    gauntlet
+        .run_shell_script(&format!("rmdir {}", lock_dir))
+        .ok();
+    gauntlet
+        .run_shell_script(&format!("rmdir {}", parent_dir))
+        .ok();
 
     Ok(())
 }

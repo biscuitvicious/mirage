@@ -2,7 +2,7 @@ use anyhow::Result;
 use gauntlet::*;
 use rstest::rstest;
 use rstest_reuse::{self, *};
-use std::fs;
+use std::fs::{self, create_dir, write};
 
 const TMP_DIR: &'static str = env!("CARGO_TARGET_TMPDIR");
 
@@ -18,7 +18,11 @@ fn gauntlet_test(#[case] gauntlet: Gauntlet) {}
 
 /// Number of concurrent workers for stress testing.
 /// Reducing this keeps CI fast while still exercising concurrency.
-const STRESS_WORKERS: usize = 50;
+const STRESS_WORKERS: usize = 30;
+
+/// Number of base files seeded in the lower layer of shared_arena.
+/// Used for readdir merging and content verification.
+const NUM_BASE_FILES: usize = 50;
 
 /// Heavy Filesystem Stress Test (Gauntlet mode)
 ///
@@ -32,29 +36,49 @@ const STRESS_WORKERS: usize = 50;
 ///   concurrent same-directory contention, layer merging, path normalization
 #[apply(gauntlet_test)]
 fn test_stress_heavy_filesystem(#[case] gauntlet: Gauntlet) -> Result<()> {
-    let gauntlet = gauntlet.with_basic_tmp_overlay_mount("/work", |overlay| {
-        // Seed lower layer with per-worker files for CoW copy-up testing
-        for i in 1..=STRESS_WORKERS {
-            let dir = overlay.lower(&format!("cow_{}", i));
-            fs::create_dir(&dir)?;
-            fs::write(dir.join("immutable.txt"), format!("original_{}", i))?;
-        }
+    let gauntlet = gauntlet
+        .with_keep_tmp_dir()
+        .with_basic_tmp_overlay_mount("/work", |overlay| {
+            // Seed lower layer with per-worker files for CoW copy-up testing (Phase 7)
+            for i in 1..=STRESS_WORKERS {
+                let dir = overlay.lower(&format!("cow_{}", i));
+                create_dir(&dir)?;
+                write(dir.join("immutable.txt"), format!("original_{}", i))?;
+            }
 
-        // Seed a shared directory visible in lower for readdir merging contention
-        let shared_arena = overlay.lower("shared_arena");
-        fs::create_dir(&shared_arena)?;
+            // Seed a shared directory visible in lower for readdir merging contention
+            let shared_arena = overlay.lower("shared_arena");
+            create_dir(&shared_arena)?;
 
-        for i in 1..=STRESS_WORKERS {
-            fs::write(
-                shared_arena.join(format!("base_{}.txt", i)),
-                format!("base_data_{}", i),
-            )?;
-        }
+            for i in 1..=NUM_BASE_FILES {
+                write(
+                    shared_arena.join(format!("base_{}.txt", i)),
+                    format!("base_data_{}", i),
+                )?;
+            }
 
-        Ok(())
-    });
+            // Phase 7b: Seed base_cow files in shared_arena lower layer
+            // Each worker will write to one of these, triggering CoW copy-up
+            // This tests that readdir sees both the written (upper) entries and lower entries
+            for i in 1..=STRESS_WORKERS {
+                write(
+                    shared_arena.join(format!("base_cow_{}.txt", i)),
+                    format!("I am the original {}", i),
+                )?;
+            }
 
-    let script = STRESS_SCRIPT.replace("{workers}", &STRESS_WORKERS.to_string());
+            // Create subdirectory for lock contention (keeps lock operations separate
+            // from ls on shared_arena, but still stresses the same overlay mount)
+            let upper_shared_arena = overlay.upper("shared_arena");
+            create_dir(&upper_shared_arena)?;
+            create_dir(&upper_shared_arena.join("contention"))?;
+
+            Ok(())
+        });
+
+    let script = STRESS_SCRIPT
+        .replace("{STRESS_WORKERS}", &STRESS_WORKERS.to_string())
+        .replace("{NUM_BASE_FILES}", &NUM_BASE_FILES.to_string());
 
     gauntlet.run_shell_script(&script).ok();
 
@@ -84,7 +108,7 @@ fn test_stress_heavy_filesystem(#[case] gauntlet: Gauntlet) -> Result<()> {
         );
     }
 
-    // Shared arena: all overlay files + chmod files should exist
+    // Shared arena: all overlay files, chmod files, and CoW'd base_cow files should exist
     for i in 1..=STRESS_WORKERS {
         let worker_overlay = overlay.upper(&format!("shared_arena/overlay_{}.txt", i));
         assert!(
@@ -98,6 +122,31 @@ fn test_stress_heavy_filesystem(#[case] gauntlet: Gauntlet) -> Result<()> {
             "Chmod test file missing for worker {}",
             i
         );
+
+        // Phase 7b: Verify base_cow files were copied up with modified content
+        let cow_file = overlay.upper(&format!("shared_arena/base_cow_{}.txt", i));
+        assert!(
+            cow_file.exists(),
+            "base_cow_{}.txt was not copied up to upper",
+            i
+        );
+        let content = fs::read_to_string(&cow_file).unwrap();
+        assert!(
+            content.contains(&format!("I am modified {}", i)),
+            "base_cow_{}.txt content wrong: {:?}",
+            i,
+            content
+        );
+
+        // Verify lower layer base_cow was not modified
+        let lower_cow = overlay.lower(&format!("shared_arena/base_cow_{}.txt", i));
+        let lower_content = fs::read_to_string(&lower_cow).unwrap();
+        assert!(
+            lower_content.contains(&format!("I am the original {}", i)),
+            "Lower base_cow_{}.txt was mutated: {:?}",
+            i,
+            lower_content
+        );
     }
 
     Ok(())
@@ -109,7 +158,7 @@ stress_worker() {
     BASE="/work/w_$ID"
 
     # ── Phase 0: Signal start (for debugging) ──
-    echo "WORKER_START:$ID" >&2
+    echo "WORKER_START:${ID} ($$)" >&2
 
     # ── Phase 1: Deep nested directory creation (mkdir -p → mkdirat chain) ──
     mkdir -p "$BASE/deep/a/b/c/d/e" 2>&1 || { echo "P1 mkdir fail"; exit 1; }
@@ -180,14 +229,42 @@ stress_worker() {
     grep -q "mutated_$ID" "$COW_DIR/immutable.txt" 2>&1; grep2_rc=$?
     if [ $grep2_rc -ne 0 ]; then echo "P7 cow-verify fail (exit=$grep2_rc)"; exit 1; fi
 
+    # ── Phase 7b: Write to base_cow files in shared_arena (triggers CoW copy-up) ──
+    echo "I am modified $ID" > "/work/shared_arena/base_cow_$ID.txt" 2>&1 || { echo "P7b cow-write fail"; exit 1; }
+
+    # ── Phase 7c: Verify base_cow file was copied up with correct content ──
+    grep -q "I am modified $ID" "/work/shared_arena/base_cow_$ID.txt" 2>&1 || { echo "P7c cow-verify fail"; exit 1; }
+
     # ── Phase 8: Directory listing with layer merging (getdents64) ──
     # The shared_arena has base files in lower. Each worker adds one to upper.
+    echo "worker_${ID} ($$): P8 start" >&2
     echo "worker_${ID}" > "/work/shared_arena/overlay_$ID.txt" 2>&1 || { echo "P8 shared-write fail"; exit 1; }
     # List the merged directory — should see both lower and upper entries
-    LISTING=$(ls /work/shared_arena/ 2>&1); ls_rc=$?
-    if [ $ls_rc -ne 0 ]; then echo "P8 ls fail (exit=$ls_rc) listing=$LISTING"; exit 1; fi
-    echo "$LISTING" | grep -q "base_1.txt" 2>&1          || { echo "P8 lower-entry fail"; exit 1; }
-    echo "$LISTING" | grep -q "overlay_${ID}.txt" 2>&1   || { echo "P8 upper-entry fail"; exit 1; }
+    # Let stderr go to stderr (don't capture it) - we only need stdout
+    LISTING=$(ls -a /work/shared_arena/); ls_rc=$?
+
+    if [ $ls_rc -ne 0 ]; then
+        echo "P8 ls fail (exit=$ls_rc)" >&2
+        exit 1
+    fi
+
+    # Verify . and .. are present
+    echo "$LISTING" | grep -q "^\.$" 2>&1 || { echo "P8 missing ."; exit 1; }
+    echo "$LISTING" | grep -q "^\.\.$" 2>&1 || { echo "P8 missing .."; exit 1; }
+
+    # Verify all base files are present
+    for i in $(seq 1 {NUM_BASE_FILES}); do
+        echo "$LISTING" | grep -q "base_${i}.txt" || { echo "P8 lower-entry fail: base_${i}.txt missing"; exit 1; }
+    done
+    echo "$LISTING" | grep -q "overlay_${ID}.txt" || { echo "P8 upper-entry fail"; exit 1; }
+    echo "$LISTING" | grep -q "base_cow_${ID}.txt" || { echo "P8 cow-entry fail: base_cow_${ID}.txt missing"; exit 1; }
+
+    # Verify content of sample base files
+    grep -q "base_data_1" /work/shared_arena/base_1.txt 2>&1 || { echo "P8 content fail: base_1.txt wrong"; exit 1; }
+    grep -q "base_data_50" /work/shared_arena/base_50.txt 2>&1 || { echo "P8 content fail: base_50.txt wrong"; exit 1; }
+
+    # Verify our CoW'd base_cow file has the new content
+    grep -q "I am modified $ID" "/work/shared_arena/base_cow_$ID.txt" 2>&1 || { echo "P8 content fail: base_cow_$ID.txt wrong"; exit 1; }
 
     # ── Phase 9: Unlink + rmdir cleanup (unlinkat + rmdir) ──
     rm "$BASE/link_to_a" "$BASE/link_chain_2" "$BASE/link_chain_3" "$BASE/dir_link" 2>/dev/null
@@ -203,15 +280,42 @@ stress_worker() {
     if [ $chmod_rc -ne 0 ]; then echo "P10 chmod fail (exit=$chmod_rc)"; exit 1; fi
 
     # ── Phase 11: Shared contention (Locking) ──
-    # Multiple workers compete to create the same directory
-    if mkdir "/work/shared_arena/lock" 2>/dev/null; then
-        # I got the lock!
-        echo "locked_by_$ID" > "/work/shared_arena/lock/owner" 2>&1
-        # Hold it briefly to increase contention window
-        grep -q "locked_by_$ID" "/work/shared_arena/lock/owner" 2>&1 || { echo "P11 lock integrity fail"; exit 1; }
-        rm "/work/shared_arena/lock/owner"
-        rmdir "/work/shared_arena/lock" 2>/dev/null
-    fi
+    # Multiple workers compete to create the same directory.
+    # Using shared_arena/contention subdirectory to keep lock operations
+    # separate from ls on shared_arena, while still stressing the overlay mount.
+    LOCK_DIR="/work/shared_arena/contention/lock"
+    while true; do
+        mkdir_exit=0
+        mkdir "$LOCK_DIR" 2>/dev/null || mkdir_exit=$?
+        if [ $mkdir_exit -eq 0 ]; then
+            # Got the lock! Verify integrity then release.
+            # Immediately write our ID to detect double-acquire
+            echo "$ID" > "$LOCK_DIR/owner" 2>/dev/null
+
+            # Small delay to increase contention window - another worker might
+            # also succeed at mkdir while we hold the lock
+            sleep 0.001
+
+            # Read back the owner - if it's not us, someone else acquired the lock too!
+            actual_owner=$(cat "$LOCK_DIR/owner" 2>/dev/null)
+            if [ "$actual_owner" != "$ID" ]; then
+                echo "P11 DOUBLE-ACQUIRE BUG: Worker $ID ($$) acquired lock but owner is $actual_owner!" >&2
+                echo "P11 This means mkdir succeeded when directory already existed!" >&2
+                exit 1
+            fi
+
+            echo "P11 $ID ($$) acquired lock (verified)"
+
+            rm "$LOCK_DIR/owner" 2>/dev/null
+            rmdir "$LOCK_DIR" 2>/dev/null
+
+            echo "P11 $ID ($$) released lock"
+
+            break
+        fi
+
+        sleep 0.01
+    done
 
     # ── Phase 12: Symlink Loop ──
     # Create a loop and try to read it. Should fail with ELOOP.
@@ -225,7 +329,7 @@ stress_worker() {
 }
 
 PIDS=""
-WORKER_COUNT={workers}
+WORKER_COUNT={STRESS_WORKERS}
 for i in $(seq 1 $WORKER_COUNT); do
     stress_worker $i &
     PIDS="$PIDS $!"

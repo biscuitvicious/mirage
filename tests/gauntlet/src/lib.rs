@@ -630,12 +630,12 @@ impl Gauntlet {
         self
     }
 
-    pub fn run_shell_script(&self, script: &str) -> CommandStatusInspector {
-        self.run(CommandRunOptions::shell_script(script))
+    pub fn run_shell_script(&self, script: impl AsRef<str>) -> CommandStatusInspector {
+        self.run(CommandRunOptions::shell_script(script.as_ref()))
     }
 
-    pub fn run_test_helper(&self, args: &str) -> CommandStatusInspector {
-        self.run(CommandRunOptions::test_helper(args))
+    pub fn run_test_helper(&self, args: impl AsRef<str>) -> CommandStatusInspector {
+        self.run(CommandRunOptions::test_helper(args.as_ref()))
     }
 
     pub fn run(&self, options: CommandRunOptions) -> CommandStatusInspector {
