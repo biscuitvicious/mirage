@@ -9,7 +9,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
-use tracing::{debug, trace};
+use tracing::{debug, error, trace};
 
 use crate::types::arch_word_align;
 
@@ -80,6 +80,7 @@ pub struct DirEntry {
     pub host_dev: u64,
     pub host_ino: u64,
     pub guest_ino: u64,
+    pub host_path: PathBuf,
 }
 
 #[derive(Service!, Debug)]
@@ -88,6 +89,8 @@ pub struct ReaddirSession {
     pub cursor: usize,
     pub current_offset: u64,
     pub is_exhausted: bool,
+    pub is_populated: bool,
+    pub guest_path: PathBuf,
 }
 
 pub fn normalize_path(path: &Path) -> PathBuf {
@@ -858,20 +861,20 @@ impl VFS {
                                             && m.guest_path != current_guest_path
                                     })
                                     .max_by_key(|m| m.guest_path.components().count())
-                                {
-                                    let mount_relative = current_guest_path
-                                        .strip_prefix(&parent_mount.guest_path)
-                                        .unwrap_or(Path::new(""));
-                                    let host_path = parent_mount.host_path.join(mount_relative);
+                            {
+                                let mount_relative = current_guest_path
+                                    .strip_prefix(&parent_mount.guest_path)
+                                    .unwrap_or(Path::new(""));
+                                let host_path = parent_mount.host_path.join(mount_relative);
 
-                                    return Ok(ResolutionResult {
-                                        guest_path: original_path.to_path_buf(),
-                                        host_path,
-                                        suppress_syscall: false,
-                                        is_virtual: true,
-                                        is_mount_transformed: true,
-                                    });
-                                }
+                                return Ok(ResolutionResult {
+                                    guest_path: original_path.to_path_buf(),
+                                    host_path,
+                                    suppress_syscall: false,
+                                    is_virtual: true,
+                                    is_mount_transformed: true,
+                                });
+                            }
                         }
 
                         // For other writes on virtual ancestors, return EBUSY
@@ -1129,6 +1132,19 @@ impl VFS {
         let mut entries = HashMap::new();
         let mut whiteouts = std::collections::HashSet::new();
 
+        // First resolve the guest_path to get host paths for . and ..
+        let dir_host_path = match self.resolve(&guest_path, FsOp::Read, Symlinks::Follow, None) {
+            Ok(res) if !res.host_path.as_os_str().is_empty() => Some(res.host_path.clone()),
+            _ => None,
+        };
+
+        // Resolve ".." by doing a full path resolution of guest_path/..
+        // This handles mount point crossings correctly (e.g., .. from /work points to the host path of /work's parent)
+        let dotdot_host_path = match self.resolve(&guest_path.join(".."), FsOp::Read, Symlinks::Follow, None) {
+            Ok(res) if !res.host_path.as_os_str().is_empty() => res.host_path.clone(),
+            _ => PathBuf::from("/"),
+        };
+
         // Use dummy dev/ino for . and ..
         let dot_ino = Self::fnv1a_hash(".".as_bytes());
 
@@ -1140,6 +1156,7 @@ impl VFS {
                 host_dev: 0,
                 host_ino: 0,
                 guest_ino: dot_ino,
+                host_path: dir_host_path.clone().unwrap_or_default(),
             },
         );
 
@@ -1153,14 +1170,16 @@ impl VFS {
                 host_dev: 0,
                 host_ino: 0,
                 guest_ino: dotdot_ino,
+                host_path: dotdot_host_path,
             },
         );
 
         // 1. Standard readdir if exists on host
         // We must resolve the guest path to its host equivalent before reading.
-        if let Ok(res) = self.resolve(&guest_path, FsOp::Read, Symlinks::Follow, None)
-            && let Ok(dir) = fs::read_dir(&res.host_path)
+        if let Some(dir_host_path) = &dir_host_path
+            && let Ok(dir) = fs::read_dir(dir_host_path)
         {
+            let dir_host_path = dir_host_path.clone();
             for entry in dir.flatten() {
                 let name = entry.file_name().to_string_lossy().into_owned();
                 // Filter out whiteout markers and internal files from host directory listing
@@ -1177,6 +1196,7 @@ impl VFS {
                 let host_dev = meta.as_ref().map(|m| m.dev()).unwrap_or(0);
                 let host_ino = meta.as_ref().map(|m| m.ino()).unwrap_or(0);
                 let guest_ino = self.get_guest_inode(host_dev, host_ino);
+                let host_path = dir_host_path.join(&name);
                 entries.insert(
                     name.clone(),
                     DirEntry {
@@ -1185,6 +1205,7 @@ impl VFS {
                         host_dev,
                         host_ino,
                         guest_ino,
+                        host_path,
                     },
                 );
             }
@@ -1203,6 +1224,7 @@ impl VFS {
 
                 let layer_path = m.host_path.join(sub);
                 if let Ok(dir) = fs::read_dir(&layer_path) {
+                    let entry_dir_path = layer_path.clone();
                     // Check for opaque marker in THIS layer
                     if layer_path.join(".wh..wh..opq").exists() {
                         // If opaque, clear previous entries from lower layers/host
@@ -1249,6 +1271,7 @@ impl VFS {
                                     host_dev,
                                     host_ino,
                                     guest_ino,
+                                    host_path: entry_dir_path.join(&name),
                                 },
                             );
                         }
@@ -1279,6 +1302,7 @@ impl VFS {
                                 host_dev: 0,
                                 host_ino: 0,
                                 guest_ino,
+                                host_path: PathBuf::new(),
                             },
                         );
                     }
@@ -1624,14 +1648,21 @@ impl VFS {
     }
 
     pub fn open_readdir_session(&self, pid: Pid, fd: u64, guest_path: &Path) -> io::Result<()> {
-        let entries = self.readdir(guest_path)?;
+        debug!(
+            pid = %pid,
+            fd,
+            path = %guest_path.display(),
+            "Creating lazy readdir session (will populate on first read)"
+        );
         self.readdir_sessions.borrow_mut().insert(
             (pid, fd),
             ReaddirSession {
-                entries,
+                entries: Vec::new(),
                 cursor: 0,
                 current_offset: 0,
                 is_exhausted: false,
+                is_populated: false,
+                guest_path: guest_path.to_path_buf(),
             },
         );
         Ok(())
@@ -1650,6 +1681,50 @@ impl VFS {
         fd: u64,
         max_bytes: u64,
     ) -> io::Result<(Vec<u8>, bool)> {
+        let needs_population;
+        let guest_path;
+        {
+            let mut sessions = self.readdir_sessions.borrow_mut();
+            if let Some(session) = sessions.get_mut(&(pid, fd)) {
+                if session.is_exhausted {
+                    return Ok((Vec::new(), true));
+                }
+                needs_population = !session.is_populated;
+                guest_path = if needs_population {
+                    Some(session.guest_path.clone())
+                } else {
+                    None
+                };
+            } else {
+                return Ok((Vec::new(), true));
+            }
+        }
+
+        if needs_population && let Some(path) = guest_path {
+            let entries = self.readdir(&path).map_err(|e| {
+                error!(
+                    pid = %pid,
+                    fd,
+                    path = %path.display(),
+                    %e,
+                    "readdir failed during lazy population"
+                );
+                e
+            })?;
+            debug!(
+                pid = %pid,
+                fd,
+                path = %path.display(),
+                entry_count = entries.len(),
+                "Lazily populating readdir session (entries fresh at read time)"
+            );
+            let mut sessions = self.readdir_sessions.borrow_mut();
+            if let Some(session) = sessions.get_mut(&(pid, fd)) {
+                session.entries = entries;
+                session.is_populated = true;
+            }
+        }
+
         let mut sessions = self.readdir_sessions.borrow_mut();
         if let Some(session) = sessions.get_mut(&(pid, fd)) {
             if session.is_exhausted {
@@ -1659,6 +1734,10 @@ impl VFS {
             let mut consumed = 0;
 
             for entry in session.entries.iter().skip(session.cursor) {
+                // Directory entries are a snapshot at open time - we don't filter or
+                // reconcile changes that happened after the directory was opened.
+                // This matches the semantics of readdir on any filesystem.
+
                 let mut name_bytes = entry.name.clone().into_bytes();
                 name_bytes.push(0);
 
@@ -1700,6 +1779,16 @@ impl VFS {
                 session.is_exhausted = true;
             }
             let is_empty = buf.is_empty();
+            debug!(
+                pid = %pid,
+                fd,
+                returned_entries = consumed,
+                total_entries = session.entries.len(),
+                cursor = session.cursor,
+                buf_size = buf.len(),
+                is_exhausted = session.is_exhausted,
+                "read_readdir_session result"
+            );
             Ok((buf, is_empty && session.is_exhausted))
         } else {
             Ok((Vec::new(), true))

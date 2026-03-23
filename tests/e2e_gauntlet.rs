@@ -17,6 +17,8 @@ const EXIT_SHELL_NOT_EXECUTABLE: i32 = 126;
 #[rstest]
 #[case::host_passthru(Gauntlet::host_passthru(TMP_DIR))]
 #[case::host_bind(Gauntlet::host_bind(TMP_DIR))]
+#[case::host_overlay(Gauntlet::host_overlay(TMP_DIR))]
+#[case::alpine_write(Gauntlet::alpine_write(TMP_DIR))]
 #[case::alpine_bind(Gauntlet::alpine_bind(TMP_DIR))]
 #[case::alpine_overlay(Gauntlet::alpine_overlay(TMP_DIR))]
 fn gauntlet_test(#[case] gauntlet: Gauntlet) -> Result<()> {}

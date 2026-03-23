@@ -31,9 +31,5 @@ tempfile = "3.24"
 rstest = "0.26.1"
 rstest_reuse = "0.7.0"
 
-[[bin]]
-name = "mirage"
-path = "src/main.rs"
-
 [profile.test]
 opt-level = 1

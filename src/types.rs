@@ -363,9 +363,18 @@ fn floor_char_boundary(s: &str, index: usize) -> usize {
     i
 }
 
+/// Truncate the string if it exceeds a maximum length.
+///
+/// Postcondition:
+/// - The returned string will be no longer than `max_length`.
+pub fn truncate(str: impl AsRef<str>, max_length: usize, ellipsis: impl AsRef<str>) -> String {
+    // FIXME: Cheating a bit here -- do this properly
+    truncating_join(Some(str.as_ref()), "", max_length, ellipsis.as_ref())
+}
+
 /// Join items with a delimiter, truncating the result if it exceeds a maximum length.
 ///
-/// Postconditions:
+/// Postcondition:
 /// - The returned string will be no longer than `max_length`.
 pub fn truncating_join<'a, T>(
     items: T,
@@ -433,7 +442,12 @@ where
 pub fn quote_shell_like<S: Into<String>>(arg: S) -> String {
     let arg = arg.into();
     if arg.contains(" ") && !(arg.starts_with('"') && arg.ends_with('"')) {
-        format!("\"{}\"", arg.replace("\"", r"\"))
+        format!(
+            r#""{}""#,
+            arg.replace('"', r#"\""#)
+                .replace('\'', r#"\'"#)
+                .replace('\n', r#"\n"#)
+        )
     } else {
         arg
     }

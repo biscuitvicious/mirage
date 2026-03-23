@@ -832,22 +832,23 @@ impl Hypervisor {
             let path_ptr = registers.syscall.args[0];
 
             if path_ptr != 0
-                && let Ok(path_str) = ctx.tracee.memory.peek_string(path_ptr) {
-                    let path = Path::new(&path_str);
+                && let Ok(path_str) = ctx.tracee.memory.peek_string(path_ptr)
+            {
+                let path = Path::new(&path_str);
 
-                    // Check if this path is a virtual ancestor
-                    if self.vfs.is_virtual_ancestor(path) {
-                        // Suppress with success and update CWD
-                        ctx.env.cwd = path.to_path_buf();
-                        ctx.env.cwd_dirty = true;
-                        ctx.env.pending_chdir_path = None;
+                // Check if this path is a virtual ancestor
+                if self.vfs.is_virtual_ancestor(path) {
+                    // Suppress with success and update CWD
+                    ctx.env.cwd = path.to_path_buf();
+                    ctx.env.cwd_dirty = true;
+                    ctx.env.pending_chdir_path = None;
 
-                        debug!(path = ?path, "CHDIR: Suppressing chdir to virtual ancestor");
+                    debug!(path = ?path, "CHDIR: Suppressing chdir to virtual ancestor");
 
-                        ctx.suppress_syscall(sysno, Ok(0))?;
-                        return Ok(());
-                    }
+                    ctx.suppress_syscall(sysno, Ok(0))?;
+                    return Ok(());
                 }
+            }
         }
 
         // --- 4. PATH VIRTUALIZATION ---
@@ -1146,15 +1147,24 @@ impl Hypervisor {
             && let Some((fd, buf_addr, count)) = ctx.env.getdents_state.take()
         {
             // Ensure we have a valid readdir session for this FD
-            if let Some(path) = ctx.env.fd_paths.get(&fd)
-                && let Err(e) = self.vfs.ensure_readdir_session(ctx.pid, fd, path)
-            {
-                debug!(%e, fd, "Failed to ensure readdir session (not a directory?)");
+            if let Some(path) = ctx.env.fd_paths.get(&fd) {
+                debug!(fd, path = %path.display(), count, "getdents64: ensuring readdir session");
+                if let Err(e) = self.vfs.ensure_readdir_session(ctx.pid, fd, path) {
+                    warn!(%e, fd, "Failed to ensure readdir session (not a directory?)");
+                }
+            } else {
+                debug!(fd, "getdents64: FD not tracked, bypassing VFS");
             }
 
             if ctx.env.fd_paths.contains_key(&fd) {
                 match self.vfs.read_readdir_session(ctx.pid, fd, count) {
                     Ok((merged_buf, eof)) => {
+                        debug!(
+                            fd,
+                            buf_size = merged_buf.len(),
+                            eof,
+                            "getdents64: readdir session result"
+                        );
                         if !merged_buf.is_empty() {
                             ctx.tracee.memory.poke_bytes(buf_addr, &merged_buf)?;
                             ctx.tracee
@@ -1163,9 +1173,16 @@ impl Hypervisor {
                                 .with(|r| r.result = Ok(merged_buf.len() as u64))?;
                         } else if eof {
                             ctx.tracee.registers.exit.with(|r| r.result = Ok(0))?;
+                        } else {
+                            // Buffer is empty but session is not exhausted.
+                            // This can happen if entries were filtered or if there's
+                            // a race condition. Return 0 (EOF) to avoid leaving the
+                            // syscall with an undefined return value.
+                            ctx.tracee.registers.exit.with(|r| r.result = Ok(0))?;
                         }
                     }
-                    Err(_) => {
+                    Err(e) => {
+                        warn!(%e, "read_readdir_session returned error");
                         ctx.tracee
                             .registers
                             .exit

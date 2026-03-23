@@ -3,6 +3,7 @@
 use crate::{CommandRunOptions, Mount, MountImplementation, OverlayInspector};
 
 use anyhow::Result;
+use mirage::types::{quote_shell_like, truncate, truncating_join};
 use regex::Regex;
 use std::{
     fmt::Display,
@@ -63,13 +64,106 @@ impl CommandStatusInspector {
     }
 }
 
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub enum OutputContent<'a> {
+    /// empty content (text == "")
+    Empty,
+    /// content exactly 1 line
+    SingleLine { line: &'a str },
+    /// content 2 or more lines
+    MultiLine { lines: Vec<&'a str> },
+}
+
+impl<'a> OutputContent<'a> {
+    const MAX_LINE_COUNT: usize = 40;
+    const MAX_LINE_LENGTH: usize = 1024;
+
+    fn new(text: &'a str) -> Self {
+        let lines: Vec<&str> = text.lines().collect();
+
+        use OutputContent::*;
+
+        match lines.len() {
+            0 => Empty,
+            1 => SingleLine { line: lines[0] },
+            _ => MultiLine { lines },
+        }
+    }
+
+    fn format(&self, label: &str, path: &Path) -> String {
+        match self {
+            OutputContent::Empty => format!("{}: <empty>\n", label),
+            OutputContent::SingleLine { line } => {
+                format!(
+                    "{}: <1 line>: {}\n",
+                    label,
+                    truncate(line, Self::MAX_LINE_LENGTH, "..."),
+                )
+            }
+            OutputContent::MultiLine { lines } => {
+                if lines.len() <= Self::MAX_LINE_COUNT {
+                    format!(
+                        "{}: <{} lines>:\n{}",
+                        label,
+                        lines.len(),
+                        lines
+                            .into_iter()
+                            .map(|&line| format!(
+                                "  > {}\n",
+                                truncate(line, Self::MAX_LINE_LENGTH, "...")
+                            ))
+                            .collect::<String>()
+                    )
+                } else {
+                    let count_head = Self::MAX_LINE_COUNT / 2;
+                    let count_tail = Self::MAX_LINE_COUNT / 2;
+                    let count_omitted = lines.len() - count_head - count_tail;
+
+                    let head = lines
+                        .iter()
+                        .take(count_head)
+                        .map(|line| {
+                            format!("  > {}\n", truncate(line, Self::MAX_LINE_LENGTH, "..."))
+                        })
+                        .collect::<String>();
+
+                    let omitted = format!(
+                        r#"----------------------------------------8<----------------------------------------
+... {} lines omitted, see: {}
+----------------------------------------8<----------------------------------------
+"#,
+                        count_omitted,
+                        path.display(),
+                    );
+
+                    let tail = lines
+                        .iter()
+                        .skip(count_head + count_omitted)
+                        .map(|line| {
+                            format!("  > {}\n", truncate(line, Self::MAX_LINE_LENGTH, "..."))
+                        })
+                        .collect::<String>();
+
+                    format!(
+                        "{}: <{} lines>:\n{}{}{}",
+                        label,
+                        lines.len(),
+                        head,
+                        omitted,
+                        tail,
+                    )
+                }
+            }
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct CommandResultInspector {
     pub options: CommandRunOptions,
     pub mounts: Vec<Mount>,
-    pub command_name: String,
+    pub command: String,
     pub args: Vec<String>,
-    pub command_summary: String,
     pub command_line: String,
     pub exit_code: Option<i32>,
     pub stdout: OutputInspector,
@@ -77,12 +171,41 @@ pub struct CommandResultInspector {
     pub log: OutputInspector,
 }
 
+impl Display for CommandResultInspector {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "RUN: {}\nCMD:\n  $ {}\n{}{}{}",
+            self.format_run(),
+            truncate(&self.command_line, Self::MAX_CMD_LENGTH, "..."),
+            self.stdout,
+            self.stderr,
+            self.log,
+        )
+    }
+}
+
 impl CommandResultInspector {
-    fn format_exit_code(&self) -> String {
-        self.exit_code.map_or_else(
+    const MAX_RUN_LENGTH: usize = 100;
+    const MAX_CMD_LENGTH: usize = 1024;
+
+    fn format_run(&self) -> String {
+        let formatted_run = truncating_join(
+            chain(
+                Some(self.options.cmd.clone()),
+                self.options.args.iter().map(quote_shell_like),
+            ),
+            " ",
+            Self::MAX_RUN_LENGTH,
+            "...",
+        );
+
+        let formatted_exit_code = self.exit_code.map_or_else(
             || "<none/killed>".to_string(),
             |exit_code| exit_code.to_string(),
-        )
+        );
+
+        format!("{} # -> exit: {}", formatted_run, formatted_exit_code)
     }
 
     pub fn stdout<F>(self, block: F) -> Self
@@ -217,26 +340,17 @@ impl CommandResultInspector {
     }
 }
 
-impl Display for CommandResultInspector {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "command: {} # -> <exit code: {}>\nfull command line:\n  $ {}\n{}{}{}",
-            self.command_summary,
-            self.format_exit_code(),
-            self.command_line,
-            self.stdout,
-            self.stderr,
-            self.log,
-        )
-    }
-}
-
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub struct OutputInspector {
     pub label: String,
     pub text: String,
     pub path: PathBuf,
+}
+
+impl Display for OutputInspector {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.content().format(&self.label, &self.path))
+    }
 }
 
 impl OutputInspector {
@@ -332,82 +446,6 @@ impl OutputInspector {
             label: label.into(),
             text: self.text.to_owned(),
             path: self.path.to_owned(),
-        }
-    }
-}
-
-impl Display for OutputInspector {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}", self.content().format(&self.label, &self.path))
-    }
-}
-
-#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
-pub enum OutputContent<'a> {
-    /// empty content (text == "")
-    Empty,
-    /// content exactly 1 line
-    SingleLine { line: &'a str },
-    /// content 2 or more lines
-    MultiLine { lines: Vec<&'a str> },
-}
-
-impl<'a> OutputContent<'a> {
-    const MAX_LINES_IN_DISPLAY: usize = 20;
-
-    fn new(text: &'a str) -> Self {
-        let lines: Vec<&str> = text.lines().collect();
-
-        use OutputContent::*;
-
-        match lines.len() {
-            0 => Empty,
-            1 => SingleLine { line: lines[0] },
-            _ => MultiLine { lines },
-        }
-    }
-
-    fn format(&self, label: &str, path: &Path) -> String {
-        match self {
-            OutputContent::Empty => format!("{}: <empty>\n", label),
-            OutputContent::SingleLine { line } => {
-                format!("{}: <1 line>: {}\n", label, line)
-            }
-            OutputContent::MultiLine { lines } => {
-                if lines.len() <= Self::MAX_LINES_IN_DISPLAY {
-                    format!(
-                        "{}: <{} lines>:\n{}",
-                        label,
-                        lines.len(),
-                        lines
-                            .into_iter()
-                            .map(|&line| format!("  > {}\n", line))
-                            .collect::<String>()
-                    )
-                } else {
-                    let count_included = Self::MAX_LINES_IN_DISPLAY;
-                    let count_omitted = lines.len() - count_included;
-
-                    format!(
-                        "{}: <last {} of {} lines>:\n{}",
-                        label,
-                        count_included,
-                        lines.len(),
-                        chain(
-                            Some(format!(
-                                "  [ ... {} lines omitted, see: {}]\n",
-                                count_omitted,
-                                path.display(),
-                            )),
-                            lines
-                                .iter()
-                                .skip(count_omitted)
-                                .map(|line| format!("  > {}\n", line)),
-                        )
-                        .collect::<String>()
-                    )
-                }
-            }
         }
     }
 }

@@ -19,7 +19,6 @@ fn init_tracing_subscriber() {
         .with_file(true)
         .with_line_number(true)
         .with_target(false)
-        .with_level(false)
         .without_time();
 
     if let Ok(log_path) = std::env::var("LOG_FILE") {
