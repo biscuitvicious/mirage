@@ -2,14 +2,15 @@ use lru::LruCache;
 use nix::unistd::Pid;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
-use std::fs::{self, File, OpenOptions};
+use std::ffi::{OsStr, OsString};
+use std::fs::{self, File, OpenOptions, create_dir, read_dir, remove_file};
 use std::io;
 use std::num::NonZeroUsize;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
-use tracing::{debug, error, trace};
+use tracing::{debug, error, trace, warn};
 
 use crate::types::arch_word_align;
 
@@ -312,12 +313,8 @@ impl VFS {
         result
     }
 
-    fn generate_staging_name(
-        prefix: &str,
-        name: &std::ffi::OsStr,
-        pid: &str,
-    ) -> std::ffi::OsString {
-        let mut staging = std::ffi::OsString::from(prefix);
+    fn generate_staging_name(prefix: &str, name: &OsStr, pid: &str) -> OsString {
+        let mut staging = OsString::from(prefix);
         staging.push(name);
         staging.push(".");
         staging.push(pid);
@@ -332,8 +329,8 @@ impl VFS {
                     return Err(e);
                 }
                 let copy_result = fs::copy(staging_path, target_path);
-                if let Err(e) = fs::remove_file(staging_path) {
-                    tracing::warn!("Cleanup failed: {}", e);
+                if let Err(e) = remove_file(staging_path) {
+                    warn!("Cleanup failed: {}", e);
                 }
                 copy_result?;
             } else {
@@ -344,10 +341,10 @@ impl VFS {
                 // Cleanup
                 if staging_path.is_dir() {
                     if let Err(e) = fs::remove_dir_all(staging_path) {
-                        tracing::warn!("Cleanup failed: {}", e);
+                        warn!("Cleanup failed: {}", e);
                     }
-                } else if let Err(e) = fs::remove_file(staging_path) {
-                    tracing::warn!("Cleanup failed: {}", e);
+                } else if let Err(e) = remove_file(staging_path) {
+                    warn!("Cleanup failed: {}", e);
                 }
             }
         }
@@ -356,7 +353,7 @@ impl VFS {
 
     fn atomic_create_in_upper<F>(
         upper_dir: &Path,
-        name: &std::ffi::OsStr,
+        name: &OsStr,
         pid_str: &str,
         create_fn: F,
     ) -> io::Result<PathBuf>
@@ -369,8 +366,8 @@ impl VFS {
 
         create_fn(&staging_path)?;
         if let Err(e) = Self::atomic_install(&staging_path, &target_path) {
-            if let Err(e) = fs::remove_file(&staging_path) {
-                tracing::warn!("Cleanup failed: {}", e);
+            if let Err(e) = remove_file(&staging_path) {
+                warn!("Cleanup failed: {}", e);
             }
             return Err(e);
         }
@@ -716,55 +713,62 @@ impl VFS {
             current_guest_path.push(comp);
             let mut is_resurrection = false;
 
-            if !current_upper_dir.as_os_str().is_empty() && current_upper_dir.exists() {
-                let mut wh_name = std::ffi::OsString::from(".wh.");
-                wh_name.push(comp);
-                let wh_path = current_upper_dir.join(&wh_name);
-                if wh_path.exists() {
-                    debug!(?wh_path, "Found whiteout");
-                    if is_last && (op == FsOp::Mkdir) {
-                        // PLANT-THEN-REVEAL RESURRECTION
-                        let _ = Self::atomic_create_in_upper(
-                            &current_upper_dir,
-                            comp,
-                            &pid_str,
-                            |staging_path| {
-                                fs::create_dir(staging_path)?;
-                                File::create(staging_path.join(".wh..wh..opq"))?;
-                                Ok(())
-                            },
-                        )?;
+            if !current_upper_dir.as_os_str().is_empty()
+                && current_upper_dir.exists()
+                && let wh_path = wh_path(&current_upper_dir, comp)
+                && wh_path.exists()
+            {
+                debug!(wh_path = %wh_path.display(), "Found whiteout");
 
-                        // 4. Reveal (Remove Whiteout)
-                        if let Err(e) = fs::remove_file(&wh_path) {
-                            tracing::warn!("Cleanup failed: {}", e);
-                        }
-                        is_resurrection = true;
-                    } else if is_last && op == FsOp::Write {
-                        // File resurrection
-                        let _ = Self::atomic_create_in_upper(
-                            &current_upper_dir,
-                            comp,
-                            &pid_str,
-                            |staging_path| {
-                                OpenOptions::new()
-                                    .write(true)
-                                    .create_new(true)
-                                    .open(staging_path)?;
-                                Ok(())
-                            },
-                        )?;
+                if is_last && op == FsOp::Mkdir {
+                    // PLANT-THEN-REVEAL RESURRECTION
+                    Self::atomic_create_in_upper(
+                        &current_upper_dir,
+                        comp,
+                        &pid_str,
+                        |staging_path| {
+                            create_dir(staging_path)?;
+                            File::create(staging_path.join(WH_WH_OPQ))?;
 
-                        // 3. Reveal (Remove Whiteout)
-                        if let Err(e) = fs::remove_file(&wh_path) {
-                            tracing::warn!("Cleanup failed: {}", e);
-                        }
+                            Ok(())
+                        },
+                    )?;
 
-                        is_resurrection = true;
-                    } else {
-                        debug!("Lower layer blocked by whiteout");
-                        return Err(io::Error::from(io::ErrorKind::NotFound));
+                    // 4. Reveal (Remove Whiteout)
+                    if let Err(e) = remove_file(&wh_path) {
+                        warn!("Cleanup failed: {}", e);
                     }
+
+                    is_resurrection = true;
+                } else if is_last && op == FsOp::Write {
+                    // File resurrection
+                    Self::atomic_create_in_upper(
+                        &current_upper_dir,
+                        comp,
+                        &pid_str,
+                        |staging_path| {
+                            OpenOptions::new()
+                                .write(true)
+                                .create_new(true)
+                                .open(staging_path)?;
+
+                            Ok(())
+                        },
+                    )?;
+
+                    // 3. Reveal (Remove Whiteout)
+                    if let Err(e) = remove_file(&wh_path) {
+                        warn!("Cleanup failed: {}", e);
+                    }
+
+                    is_resurrection = true;
+                } else {
+                    debug!(
+                        wh_path = %wh_path.display(),
+                        "Lower layer blocked by whiteout"
+                    );
+
+                    return Err(io::Error::from(io::ErrorKind::NotFound));
                 }
             }
 
@@ -797,7 +801,7 @@ impl VFS {
                 is_in_lower = false;
 
                 // Opaque Directory Check
-                if current_top.is_dir() && current_top.join(".wh..wh..opq").exists() {
+                if current_top.is_dir() && current_top.join(WH_WH_OPQ).exists() {
                     debug!("Directory is opaque");
                     found_lower_path = PathBuf::new();
                     lower_blocked = true;
@@ -918,7 +922,7 @@ impl VFS {
                 && !current_top.exists()
             {
                 // Atomic directory creation (ignore if already exists)
-                let _ = fs::create_dir(&current_top);
+                let _ = create_dir(&current_top);
             }
         }
 
@@ -958,7 +962,7 @@ impl VFS {
                     }
                     if found_lower_path.is_dir() {
                         // Atomic mkdir (ignore if exists)
-                        let _ = fs::create_dir(&current_top);
+                        let _ = create_dir(&current_top);
                     } else {
                         // File copy-up
                         let target_name = current_top.file_name().unwrap_or_default();
@@ -996,14 +1000,12 @@ impl VFS {
 
                 // Create a whiteout ONLY if it shadows a lower layer
                 if let Some(filename) = current_top.file_name() {
-                    let mut wh_name = std::ffi::OsString::from(".wh.");
-                    wh_name.push(filename);
                     if let Some(parent) = current_top.parent() {
                         fs::create_dir_all(parent)?;
 
                         let _ = Self::atomic_create_in_upper(
                             parent,
-                            &wh_name,
+                            &wh_name(filename),
                             &pid_str,
                             |staging_path| {
                                 File::create(staging_path)?;
@@ -1056,42 +1058,23 @@ impl VFS {
             }
 
             if op == FsOp::Delete {
-                // Check if it shadows lower - but only if the actual directory being
-                // deleted exists in lower, not if an ancestor exists in lower.
-                // found_lower_path may contain the path of an ancestor, so we need to
-                // check if the actual directory (current_top) has a corresponding path in lower.
-                let actual_in_lower = if !found_lower_path.as_os_str().is_empty() {
-                    // Construct the lower path for the actual directory being operated on
-                    // by replacing the upper prefix with the lower prefix
-                    if let Some(upper_prefix) = &upper {
-                        if let Some(lower_mount) = lowers.last() {
-                            if let Ok(stripped) = current_top.strip_prefix(&upper_prefix.host_path)
-                            {
-                                let lower_path = lower_mount.host_path.join(stripped);
-                                lower_path.exists()
-                            } else {
-                                false
-                            }
-                        } else {
-                            false
-                        }
-                    } else {
-                        false
-                    }
-                } else {
-                    false
-                };
-
-                if actual_in_lower {
+                // Check if it shadows any lower layer - must check ALL lower layers,
+                // not just the last one. found_lower_path may contain the path of an
+                // ancestor, so we need to check if the actual file (current_top) has
+                // a corresponding path in ANY lower layer.
+                if !found_lower_path.as_os_str().is_empty()
+                    && let Some(upper_prefix) = upper
+                    && let Ok(stripped) = current_top.strip_prefix(&upper_prefix.host_path)
+                    // Check ALL lower layers, not just the last one
+                    && lowers.iter().rev().any(|lower_mount| {
+                        lower_mount.host_path.join(stripped).exists()
+                    })
                     // Create whiteout
-                    if let Some(filename) = current_top.file_name() {
-                        let mut wh_name = std::ffi::OsString::from(".wh.");
-                        wh_name.push(filename);
-                        if let Some(parent) = current_top.parent() {
-                            // Atomic creation
-                            let _ = fs::File::create(parent.join(wh_name));
-                        }
-                    }
+                    && let Some(parent) = current_top.parent()
+                    && let Some(filename) = current_top.file_name()
+                {
+                    // Atomic creation
+                    File::create(wh_path(parent, filename))?;
                 }
             }
 
@@ -1203,30 +1186,34 @@ impl VFS {
         // 1. Standard readdir if exists on host
         // We must resolve the guest path to its host equivalent before reading.
         if let Some(dir_host_path) = &dir_host_path
-            && let Ok(dir) = fs::read_dir(dir_host_path)
+            && let Ok(dir) = read_dir(dir_host_path)
         {
-            let dir_host_path = dir_host_path.clone();
             for entry in dir.flatten() {
                 let name = entry.file_name().to_string_lossy().into_owned();
+
                 // Filter out whiteout markers and internal files from host directory listing
                 if name.starts_with(".wh.") || name.starts_with(".mirage_") {
                     continue;
                 }
+
                 // Get metadata - if this fails (e.g., file was removed between readdir and stat), skip this entry
                 let meta = match entry.metadata() {
                     Ok(meta) => meta,
                     Err(_) => continue, // Skip entries that disappeared
                 };
-                let ft = entry.file_type().ok();
-                let d_type = if ft.map(|f| f.is_dir()).unwrap_or(false) {
-                    4
-                } else {
-                    8
+
+                let d_type = match entry.file_type() {
+                    Ok(filetype) if filetype.is_dir() => 4,
+                    Err(_) => continue, // Skip entries we can't determine the type of
+                    _ => 8,
                 };
+
                 let host_dev = meta.dev();
                 let host_ino = meta.ino();
                 let guest_ino = self.get_guest_inode(host_dev, host_ino);
+
                 let host_path = dir_host_path.join(&name);
+
                 entries.insert(
                     name.clone(),
                     DirEntry {
@@ -1253,10 +1240,10 @@ impl VFS {
                 }
 
                 let layer_path = m.host_path.join(sub);
-                if let Ok(dir) = fs::read_dir(&layer_path) {
+                if let Ok(dir) = read_dir(&layer_path) {
                     let entry_dir_path = layer_path.clone();
                     // Check for opaque marker in THIS layer
-                    if layer_path.join(".wh..wh..opq").exists() {
+                    if layer_path.join(WH_WH_OPQ).exists() {
                         // If opaque, clear previous entries from lower layers/host
                         entries.retain(|name, _| name == "." || name == "..");
                         whiteouts.clear();
@@ -1264,7 +1251,7 @@ impl VFS {
 
                     for entry in dir.flatten() {
                         let name = entry.file_name().to_string_lossy().into_owned();
-                        if name == ".wh..wh..opq" || name.starts_with(".mirage_") {
+                        if name == WH_WH_OPQ || name.starts_with(".mirage_") {
                             continue;
                         } // Hide marker and internal files from output
 
@@ -1390,22 +1377,22 @@ impl VFS {
                 let target = fs::read_link(&old_res.host_path)?;
                 #[cfg(unix)]
                 std::os::unix::fs::symlink(target, &new_res.host_path)?;
-                if let Err(e) = fs::remove_file(&old_res.host_path) {
-                    tracing::warn!("Cleanup failed: {}", e);
+                if let Err(e) = remove_file(&old_res.host_path) {
+                    warn!("Cleanup failed: {}", e);
                 }
             } else if meta.is_dir() {
                 self.copy_dir_recursive(&old_res.host_path, &new_res.host_path)?;
                 if let Err(e) = fs::remove_dir_all(&old_res.host_path) {
                     if let Err(e) = fs::remove_dir_all(&new_res.host_path) {
-                        tracing::warn!("Cleanup failed: {}", e);
+                        warn!("Cleanup failed: {}", e);
                     }
                     return Err(e);
                 }
             } else {
                 fs::copy(&old_res.host_path, &new_res.host_path)?;
-                if let Err(e) = fs::remove_file(&old_res.host_path) {
-                    if let Err(e) = fs::remove_file(&new_res.host_path) {
-                        tracing::warn!("Cleanup failed: {}", e);
+                if let Err(e) = remove_file(&old_res.host_path) {
+                    if let Err(e) = remove_file(&new_res.host_path) {
+                        warn!("Cleanup failed: {}", e);
                     }
                     return Err(e);
                 }
@@ -1458,10 +1445,10 @@ impl VFS {
             if let Err(e) = copy_result {
                 if meta.is_dir() {
                     if let Err(e) = fs::remove_dir_all(&staging_path) {
-                        tracing::warn!("Cleanup failed: {}", e);
+                        warn!("Cleanup failed: {}", e);
                     }
-                } else if let Err(e) = fs::remove_file(&staging_path) {
-                    tracing::warn!("Cleanup failed: {}", e);
+                } else if let Err(e) = remove_file(&staging_path) {
+                    warn!("Cleanup failed: {}", e);
                 }
                 return Err(e);
             }
@@ -1471,10 +1458,10 @@ impl VFS {
                 // Cleanup staging if rename fails
                 if meta.is_dir() {
                     if let Err(e) = fs::remove_dir_all(&staging_path) {
-                        tracing::warn!("Cleanup failed: {}", e);
+                        warn!("Cleanup failed: {}", e);
                     }
-                } else if let Err(e) = fs::remove_file(&staging_path) {
-                    tracing::warn!("Cleanup failed: {}", e);
+                } else if let Err(e) = remove_file(&staging_path) {
+                    warn!("Cleanup failed: {}", e);
                 }
                 return Err(e);
             }
@@ -1488,24 +1475,24 @@ impl VFS {
                         let target = fs::read_link(&old_res.host_path)?;
                         #[cfg(unix)]
                         std::os::unix::fs::symlink(target, &new_res.host_path)?;
-                        if let Err(e) = fs::remove_file(&old_res.host_path) {
-                            tracing::warn!("Cleanup failed: {}", e);
+                        if let Err(e) = remove_file(&old_res.host_path) {
+                            warn!("Cleanup failed: {}", e);
                         }
                     } else if meta.is_dir() {
                         self.copy_dir_recursive(&old_res.host_path, &new_res.host_path)?;
                         if let Err(e) = fs::remove_dir_all(&old_res.host_path) {
                             // Rollback: try to remove the copy we just made
                             if let Err(e) = fs::remove_dir_all(&new_res.host_path) {
-                                tracing::warn!("Cleanup failed: {}", e);
+                                warn!("Cleanup failed: {}", e);
                             }
                             return Err(e);
                         }
                     } else {
                         fs::copy(&old_res.host_path, &new_res.host_path)?;
-                        if let Err(e) = fs::remove_file(&old_res.host_path) {
+                        if let Err(e) = remove_file(&old_res.host_path) {
                             // Rollback: try to remove the copy we just made
-                            if let Err(e) = fs::remove_file(&new_res.host_path) {
-                                tracing::warn!("Cleanup failed: {}", e);
+                            if let Err(e) = remove_file(&new_res.host_path) {
+                                warn!("Cleanup failed: {}", e);
                             }
                             return Err(e);
                         }
@@ -1528,7 +1515,7 @@ impl VFS {
             fs::create_dir_all(to)?;
         }
 
-        for entry in fs::read_dir(from)? {
+        for entry in read_dir(from)? {
             let entry = entry?;
             let file_type = entry.file_type()?;
             let dest_path = to.join(entry.file_name());
@@ -1611,7 +1598,7 @@ impl VFS {
             //    and collect whiteouts to delete.
             let mut whiteouts_to_delete = Vec::new();
 
-            for entry in fs::read_dir(&upper_path)? {
+            for entry in read_dir(&upper_path)? {
                 let entry = entry?;
                 let name = entry.file_name().to_string_lossy().into_owned();
 
@@ -1635,7 +1622,7 @@ impl VFS {
             // 3. Delete all whiteouts / internal files
             for wh in whiteouts_to_delete {
                 debug!(?wh, "rmdir_virtual: cleaning up internal/whiteout file");
-                fs::remove_file(wh)?;
+                remove_file(wh)?;
             }
 
             // 4. Remove the now-empty upper directory
@@ -1676,10 +1663,9 @@ impl VFS {
                 }
 
                 if exists_in_lower {
-                    let wh_name = format!(".wh.{}", dirname.to_string_lossy());
                     let _ = Self::atomic_create_in_upper(
                         &parent_res.host_path,
-                        std::ffi::OsStr::new(&wh_name),
+                        &wh_name(dirname),
                         &pid.as_raw().to_string(),
                         |staging_path| {
                             File::create(staging_path)?;
@@ -1866,7 +1852,19 @@ impl VFS {
     }
 }
 
-fn sub_path_slice(components: &[&std::ffi::OsStr]) -> PathBuf {
+const WH_WH_OPQ: &'static str = ".wh..wh..opq";
+
+fn wh_name(filename: impl AsRef<OsStr>) -> OsString {
+    let mut wh_name = OsString::from(".wh.");
+    wh_name.push(filename);
+    wh_name
+}
+
+fn wh_path(parent_dir: impl AsRef<Path>, filename: impl AsRef<OsStr>) -> PathBuf {
+    parent_dir.as_ref().join(wh_name(filename))
+}
+
+fn sub_path_slice(components: &[&OsStr]) -> PathBuf {
     let mut p = PathBuf::new();
     for c in components {
         p.push(c);

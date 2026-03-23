@@ -1,4 +1,4 @@
-use anyhow::{anyhow, Result};
+use anyhow::{Result, anyhow};
 use gauntlet::*;
 use rstest::rstest;
 use rstest_reuse::{self, *};
@@ -820,6 +820,313 @@ fn test_unlink_partial_virtualization(#[case] gauntlet: Gauntlet) -> Result<()> 
         read_to_string(gauntlet.lower("/work/outer/inner", "lower_file.txt"))?,
         "lower content",
         "Original file should remain untouched in Inner mount's lower"
+    );
+
+    Ok(())
+}
+
+/// Test unlink where parent directory exists in lower but the file itself doesn't.
+/// This should NOT create a whiteout because the file never existed in lower.
+/// This mirrors the mkdir/rmdir cycle bug but for file deletion.
+#[apply(gauntlet_test)]
+fn test_unlink_no_whiteout_for_upper_only_file(#[case] gauntlet: Gauntlet) -> Result<()> {
+    let gauntlet = gauntlet.with_basic_tmp_overlay_mount("/work", |overlay| {
+        // Create parent directory in LOWER layer
+        create_dir(overlay.lower("parent_dir"))?;
+        Ok(())
+    });
+
+    // Create a file in parent_dir via guest (goes to upper)
+    let file_path = "/work/parent_dir/upper_file.txt";
+    gauntlet
+        .run_shell_script(&format!("echo 'content' > {}", file_path))
+        .ok();
+
+    // Verify file exists in upper
+    assert!(
+        gauntlet
+            .upper("/work", "parent_dir/upper_file.txt")
+            .is_file(),
+        "File should exist in upper after creation"
+    );
+
+    // Unlink the file
+    gauntlet.run_shell_script(&format!("rm {}", file_path)).ok();
+
+    // Verify file is gone
+    assert!(
+        !gauntlet
+            .upper("/work", "parent_dir/upper_file.txt")
+            .exists(),
+        "File should be removed after unlink"
+    );
+
+    // CRITICAL: No whiteout should exist because the file never existed in lower
+    assert!(
+        !gauntlet
+            .upper("/work", "parent_dir/.wh.upper_file.txt")
+            .exists(),
+        "Whiteout should NOT exist (file never existed in lower)"
+    );
+
+    Ok(())
+}
+
+/// Test unlink with multiple lower layers - file exists in one lower layer.
+/// Whiteout MUST be created because the file shadows something in a lower layer.
+#[apply(gauntlet_test)]
+fn test_unlink_whiteout_across_multiple_lower_layers(#[case] gauntlet: Gauntlet) -> Result<()> {
+    let gauntlet = gauntlet.with_basic_tmp_overlay_mount("/work", |overlay| {
+        // Create file in the first (lowest) lower layer
+        write(overlay.lower("shadowed_file.txt"), "from lower")?;
+        Ok(())
+    });
+
+    // Create the same file in upper (shadowing the lower)
+    write(gauntlet.upper("/work", "shadowed_file.txt"), "from upper")?;
+
+    // Unlink should create whiteout because file exists in lower
+    gauntlet.run_shell_script("rm /work/shadowed_file.txt").ok();
+
+    // Whiteout MUST exist because file was shadowing something in lower
+    assert!(
+        gauntlet.upper("/work", ".wh.shadowed_file.txt").exists(),
+        "Whiteout should exist (file shadowed something in lower)"
+    );
+
+    // Lower should be untouched
+    assert_eq!(
+        read_to_string(gauntlet.lower("/work", "shadowed_file.txt"))?,
+        "from lower",
+        "Lower layer file should be untouched"
+    );
+
+    Ok(())
+}
+
+/// Test unlink with TWO lower layers where file exists only in the FIRST (lowest) layer.
+/// This verifies that the fix checks ALL lower layers, not just the last one.
+#[apply(gauntlet_test)]
+fn test_unlink_whiteout_checks_all_lower_layers(#[case] gauntlet: Gauntlet) -> Result<()> {
+    use gauntlet::AutoTmpOverlayLayerSpec::{Lower, Upper};
+
+    let gauntlet = gauntlet.with_tmp_overlay_mount(
+        "/work",
+        &[Lower, Lower, Upper { work_dir: true }],
+        |overlay| {
+            // File only in the FIRST (lowest) lower layer, not the second
+            write(overlay.lower("deep_file.txt"), "from deepest layer")?;
+            Ok(())
+        },
+    );
+
+    // Create the same file in upper (shadowing both lowers)
+    write(gauntlet.upper("/work", "deep_file.txt"), "from upper")?;
+
+    // Unlink should create whiteout because file exists in lower1
+    gauntlet.run_shell_script("rm /work/deep_file.txt").ok();
+
+    // Whiteout MUST exist even though file doesn't exist in lower2 (the "last" lower)
+    assert!(
+        gauntlet.upper("/work", ".wh.deep_file.txt").exists(),
+        "Whiteout should exist (file shadowed something in lower layer 1)"
+    );
+
+    // Lower1 should be untouched
+    assert_eq!(
+        read_to_string(gauntlet.lower("/work", "deep_file.txt"))?,
+        "from deepest layer",
+        "Lowest layer file should be untouched"
+    );
+
+    Ok(())
+}
+
+/// Test that creating a NEW file in a directory that exists in lower
+/// correctly creates a file (not a directory) in upper.
+/// This tests the found_lower_path handling in the copy-up logic.
+#[apply(gauntlet_test)]
+fn test_write_new_file_in_lower_parent(#[case] gauntlet: Gauntlet) -> Result<()> {
+    let gauntlet = gauntlet.with_basic_tmp_overlay_mount("/work", |overlay| {
+        // Create parent directory in LOWER layer
+        create_dir(overlay.lower("parent"))?;
+        Ok(())
+    });
+
+    // Create a NEW file in the parent (file doesn't exist in lower)
+    let file_path = "/work/parent/new_file.txt";
+    gauntlet
+        .run_shell_script(&format!("echo 'file content' > {}", file_path))
+        .ok();
+
+    // Verify the file was created as a FILE (not a directory) in upper
+    let upper_file = gauntlet.upper("/work", "parent/new_file.txt");
+    assert!(upper_file.is_file(), "Should be a file, not a directory");
+    assert!(!upper_file.is_dir(), "Should NOT be a directory");
+
+    // Verify the content
+    let content = read_to_string(&upper_file)?;
+    assert_eq!(
+        content.trim(),
+        "file content",
+        "File should contain expected content"
+    );
+
+    Ok(())
+}
+
+/// Test readdir correctly filters whiteouts across multiple layers.
+/// This verifies that whiteouts from lower layers properly hide files
+/// and that files in upper layers resurrect whiteouts.
+#[apply(gauntlet_test)]
+fn test_readdir_whiteout_filtering(#[case] gauntlet: Gauntlet) -> Result<()> {
+    let gauntlet = gauntlet.with_basic_tmp_overlay_mount("/work", |overlay| {
+        // Create files in lower layer
+        write(overlay.lower("visible.txt"), "lower content")?;
+        write(overlay.lower("will_be_whiteout.txt"), "lower content")?;
+        Ok(())
+    });
+
+    // Create a whiteout in upper to hide will_be_whiteout.txt
+    write(gauntlet.upper("/work", ".wh.will_be_whiteout.txt"), "")?;
+
+    // List directory from guest
+    let result = gauntlet.run_shell_script("ls /work").ok();
+
+    // visible.txt should appear (from lower, not whiteouted)
+    assert!(
+        result.stdout.text.contains("visible.txt"),
+        "visible.txt should appear in readdir"
+    );
+
+    // will_be_whiteout.txt should NOT appear (whiteouted)
+    assert!(
+        !result.stdout.text.contains("will_be_whiteout.txt"),
+        "will_be_whiteout.txt should be hidden by whiteout"
+    );
+
+    // Whiteout marker itself should NOT appear
+    assert!(
+        !result.stdout.text.contains(".wh."),
+        "Whiteout markers should not appear in readdir"
+    );
+
+    Ok(())
+}
+
+/// Test readdir with opaque directory - lower layer contents should be hidden.
+#[apply(gauntlet_test)]
+fn test_readdir_opaque_directory(#[case] gauntlet: Gauntlet) -> Result<()> {
+    let gauntlet = gauntlet.with_basic_tmp_overlay_mount("/work", |overlay| {
+        // Create directory with files in lower layer
+        create_dir(overlay.lower("opaque_dir"))?;
+        write(overlay.lower("opaque_dir/lower_file.txt"), "lower")?;
+        Ok(())
+    });
+
+    // Create opaque directory in upper (hides all lower contents)
+    create_dir(gauntlet.upper("/work", "opaque_dir"))?;
+    write(gauntlet.upper("/work", "opaque_dir/.wh..wh..opq"), "")?;
+    // Add a file in the upper opaque directory
+    write(
+        gauntlet.upper("/work", "opaque_dir/upper_file.txt"),
+        "upper",
+    )?;
+
+    // List directory from guest
+    let result = gauntlet.run_shell_script("ls /work/opaque_dir").ok();
+
+    // upper_file.txt should appear
+    assert!(
+        result.stdout.text.contains("upper_file.txt"),
+        "upper_file.txt should appear in opaque dir"
+    );
+
+    // lower_file.txt should NOT appear (hidden by opaque marker)
+    assert!(
+        !result.stdout.text.contains("lower_file.txt"),
+        "lower_file.txt should be hidden by opaque marker"
+    );
+
+    Ok(())
+}
+
+/// Test rename within upper layer - should NOT create whiteout for file that never existed in lower.
+#[apply(gauntlet_test)]
+fn test_rename_no_whiteout_for_upper_only(#[case] gauntlet: Gauntlet) -> Result<()> {
+    let gauntlet = gauntlet.with_basic_tmp_overlay_mount("/work", |overlay| {
+        // Create parent directory in lower
+        create_dir(overlay.lower("parent"))?;
+        Ok(())
+    });
+
+    // Create a file in parent via guest (triggers copy-up of parent to upper)
+    gauntlet
+        .run_shell_script("echo 'content' > /work/parent/file.txt")
+        .ok();
+
+    // Rename the file within upper
+    gauntlet
+        .run_shell_script("mv /work/parent/file.txt /work/parent/renamed.txt")
+        .ok();
+
+    // Verify rename worked
+    assert!(
+        gauntlet.upper("/work", "parent/renamed.txt").is_file(),
+        "Renamed file should exist"
+    );
+    assert!(
+        !gauntlet.upper("/work", "parent/file.txt").exists(),
+        "Original file should be gone"
+    );
+
+    // No whiteout for file.txt since it never existed in lower
+    assert!(
+        !gauntlet.upper("/work", "parent/.wh.file.txt").exists(),
+        "No whiteout for file that never existed in lower"
+    );
+
+    Ok(())
+}
+
+/// Test rename where source shadows a lower layer - whiteout SHOULD be created.
+#[apply(gauntlet_test)]
+fn test_rename_whiteout_for_shadowed_file(#[case] gauntlet: Gauntlet) -> Result<()> {
+    let gauntlet = gauntlet.with_basic_tmp_overlay_mount("/work", |overlay| {
+        // Create file in lower
+        write(overlay.lower("file.txt"), "lower content")?;
+        Ok(())
+    });
+
+    // Create same file in upper (shadowing lower)
+    write(gauntlet.upper("/work", "file.txt"), "upper content")?;
+
+    // Rename the file
+    gauntlet
+        .run_shell_script("mv /work/file.txt /work/renamed.txt")
+        .ok();
+
+    // Verify rename worked
+    assert!(
+        gauntlet.upper("/work", "renamed.txt").is_file(),
+        "Renamed file should exist"
+    );
+    assert!(
+        !gauntlet.upper("/work", "file.txt").exists(),
+        "Original file should be gone"
+    );
+
+    // Whiteout for file.txt IS needed since it shadowed something in lower
+    assert!(
+        gauntlet.upper("/work", ".wh.file.txt").exists(),
+        "Whiteout needed for file that shadowed lower"
+    );
+
+    // Lower should be untouched
+    assert_eq!(
+        read_to_string(gauntlet.lower("/work", "file.txt"))?,
+        "lower content",
+        "Lower layer should be untouched"
     );
 
     Ok(())
