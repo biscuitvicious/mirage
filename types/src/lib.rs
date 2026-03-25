@@ -5,8 +5,6 @@ use std::{
     ops::RangeInclusive,
 };
 
-use crate::{Data, Serde};
-
 pub const KB: usize = 1024;
 pub const MB: usize = 1024 * KB;
 
@@ -37,7 +35,7 @@ impl<T: Ord + Copy> From<Bounds<T>> for RangeInclusive<T> {
     }
 }
 
-#[derive(Clone, PartialEq, Eq, Hash, Serde!)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 pub struct Naked(pub String);
 
 impl Naked {
@@ -58,7 +56,7 @@ impl Display for Naked {
     }
 }
 
-#[derive(Data!, Serde!)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Hex(pub u64);
 
 impl Hex {

@@ -3,13 +3,14 @@
 use crate::{CommandRunOptions, Mount, MountImplementation, OverlayInspector};
 
 use anyhow::Result;
-use mirage::types::{quote_shell_like, truncate, truncating_join};
 use regex::Regex;
 use std::{
     fmt::Display,
     iter::chain,
     path::{Path, PathBuf},
 };
+
+use types::{quote_shell_like, truncate, truncating_join};
 
 #[must_use = "Command exit status must be verified with .ok(), .err(), or .exit()"]
 #[derive(Clone, Debug)]

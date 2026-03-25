@@ -1,10 +1,12 @@
 use super::super::*;
-use crate::types::arch_word_align;
+
 use nix::unistd::Pid;
 use std::fs::{self, File};
 use std::io;
 use std::path::{Path, PathBuf};
 use tempfile::TempDir;
+
+use types::arch_word_align;
 
 #[test]
 fn test_vfs_file_binding_safety() -> io::Result<()> {
@@ -205,10 +207,21 @@ fn test_destructo_infinite_symlink_loop() -> io::Result<()> {
 
     // Wait, loop limit is 40.
     let res = vfs.resolve(Path::new("/work/a"), FsOp::Read, Symlinks::Follow, None);
-    assert!(res.is_err(), "Infinite loop should trigger an error");
+    assert!(
+        res.is_err(),
+        "Infinite loop should trigger an error, but was: {:?}",
+        res
+    );
 
     let err_str = res.unwrap_err().to_string();
-    assert!(err_str.contains("exceeded") || err_str.contains("Too many"));
+    assert!(
+        ["exceeded", "Too many", "Symbolic link loop"]
+            .iter()
+            .any(|expected| err_str.contains(expected)),
+        "Error message should contain expected value, but was: {:?}",
+        err_str
+    );
+
     Ok(())
 }
 

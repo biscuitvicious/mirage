@@ -7,21 +7,45 @@ use std::{
     os::unix::{fs::symlink, prelude::*},
     path::Path,
 };
+use tempfile::TempDir;
 
+const WORKSPACE_DIR: &'static str = env!("CARGO_WORKSPACE_DIR");
 const TMP_DIR: &'static str = env!("CARGO_TARGET_TMPDIR");
+const MIRAGE_BIN: &'static str = env!("CARGO_BIN_EXE_mirage");
 
-/// POSIX shell exit code for "Command found but not executable" (e.g., EACCES)
-const EXIT_SHELL_NOT_EXECUTABLE: i32 = 126;
+#[cfg(target_arch = "aarch64")]
+const TEST_HELPER_BIN: &'static str = concat!(
+    env!("CARGO_WORKSPACE_DIR"),
+    "/test-harness/test-helper/target/aarch64-unknown-linux-musl/debug/test-helper"
+);
+
+#[cfg(target_arch = "x86_64")]
+const TEST_HELPER_BIN: &'static str = concat!(
+    env!("CARGO_WORKSPACE_DIR"),
+    "/test-harness/test-helper/target/x86_64-unknown-linux-musl/debug/test-helper"
+);
+
+const GAUNTLET_ENV: GauntletEnv = GauntletEnv {
+    workspace_dir: WORKSPACE_DIR,
+    tmp_dir: TMP_DIR,
+    mirage_cmd: MIRAGE_BIN,
+    test_helper_cmd: TEST_HELPER_BIN,
+};
 
 #[template]
 #[rstest]
-#[case::host_passthru(Gauntlet::host_passthru(TMP_DIR))]
-#[case::host_bind(Gauntlet::host_bind(TMP_DIR))]
-#[case::host_overlay(Gauntlet::host_overlay(TMP_DIR))]
-#[case::alpine_write(Gauntlet::alpine_write(TMP_DIR))]
-#[case::alpine_bind(Gauntlet::alpine_bind(TMP_DIR))]
-#[case::alpine_overlay(Gauntlet::alpine_overlay(TMP_DIR))]
-fn gauntlet_test(#[case] gauntlet: Gauntlet) -> Result<()> {}
+#[case::host_passthru(Gauntlet::host_passthru(GAUNTLET_ENV))]
+#[case::host_bind(Gauntlet::host_bind(GAUNTLET_ENV))]
+#[case::host_overlay(Gauntlet::host_overlay(GAUNTLET_ENV))]
+#[case::alpine_write(Gauntlet::alpine_write(GAUNTLET_ENV))]
+#[case::alpine_bind(Gauntlet::alpine_bind(GAUNTLET_ENV))]
+#[case::alpine_overlay(Gauntlet::alpine_overlay(GAUNTLET_ENV))]
+fn gauntlet_test(#[case] gauntlet: Gauntlet) -> Result<()> {
+    Ok(())
+}
+
+/// POSIX shell exit code for "Command found but not executable" (e.g., EACCES)
+const EXIT_SHELL_NOT_EXECUTABLE: i32 = 126;
 
 #[apply(gauntlet_test)]
 fn test_cow_workflow(#[case] gauntlet: Gauntlet) -> Result<()> {
@@ -159,8 +183,9 @@ fn test_symlink_traversal(#[case] gauntlet: Gauntlet) -> Result<()> {
 /// Test that system files cannot be deleted from a readonly bind mount root.
 /// For overlay roots, whiteouts are allowed (tested separately).
 #[rstest]
-#[case::host_bind(Gauntlet::host_bind(TMP_DIR))]
-#[case::alpine_bind(Gauntlet::alpine_bind(TMP_DIR))]
+#[case::host_passthru(Gauntlet::host_passthru(GAUNTLET_ENV))]
+#[case::host_bind(Gauntlet::host_bind(GAUNTLET_ENV))]
+#[case::alpine_bind(Gauntlet::alpine_bind(GAUNTLET_ENV))]
 fn test_root_readonly_integrity_bind(#[case] gauntlet: Gauntlet) -> Result<()> {
     // Verify we can read os-release via the guest view
     gauntlet
@@ -179,7 +204,8 @@ fn test_root_readonly_integrity_bind(#[case] gauntlet: Gauntlet) -> Result<()> {
 /// Test that for overlay roots, deleting a file in the lower layer
 /// creates a whiteout (file appears deleted to guest, but exists on host).
 #[rstest]
-#[case::alpine_overlay(Gauntlet::alpine_overlay(TMP_DIR))]
+#[case::host_overlay(Gauntlet::host_overlay(GAUNTLET_ENV))]
+#[case::alpine_overlay(Gauntlet::alpine_overlay(GAUNTLET_ENV))]
 fn test_root_readonly_integrity_overlay(#[case] gauntlet: Gauntlet) -> Result<()> {
     // Verify we can read os-release via the guest view
     gauntlet
@@ -1135,20 +1161,22 @@ fn test_rename_whiteout_for_shadowed_file(#[case] gauntlet: Gauntlet) -> Result<
 /// Test mkdir on transparent fallback (creates on host).
 /// Only runs on host_passthru and host_bind variants because Alpine's /tmp
 /// bind mount shadows identity mounts added inside /tmp.
-#[rstest]
-#[case::host_passthru(Gauntlet::host_passthru(TMP_DIR))]
-#[case::host_bind(Gauntlet::host_bind(TMP_DIR))]
-fn test_mkdir_transparent_fallback(#[case] mut gauntlet: Gauntlet) -> Result<()> {
+#[apply(gauntlet_test)]
+fn test_mkdir_transparent_fallback(#[case] gauntlet: Gauntlet) -> Result<()> {
+    let tmp_dir = TempDir::new()?;
+
     // Create a host directory and identity-mount it for true host passthrough
-    let host_path = gauntlet.add_tmp_identity_mount(MountMode::ReadWrite);
+    let gauntlet = gauntlet.with_identity_mount(tmp_dir.path(), MountMode::ReadWrite);
+
+    let target_mkdir_path = tmp_dir.path().join("a/b/c");
 
     // mkdir in the host path should create on host
     gauntlet
-        .run_shell_script(&format!("mkdir -p {}", host_path.display()))
+        .run_shell_script(&format!("mkdir -p {}", target_mkdir_path.display()))
         .ok();
 
     // Verify created on host
-    assert!(host_path.is_dir(), "Directory should exist on host");
+    assert!(target_mkdir_path.is_dir(), "Directory should exist on host");
 
     Ok(())
 }

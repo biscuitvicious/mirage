@@ -1,7 +1,8 @@
 #![allow(dead_code)]
 
 use anyhow::{Context, Result};
-use mirage::types::{pretty_print_command_line, quote_shell_like};
+
+use types::{pretty_print_command_line, quote_shell_like};
 
 pub use mount::{
     AutoTmpOverlayLayerSpec, Mount, MountImplementation, MountMode, OverlayInspector, OverlayLayer,
@@ -10,7 +11,7 @@ pub use mount::{
 pub use output::{
     CommandResultInspector, CommandStatusInspector, OutputCheck, OutputContent, OutputInspector,
 };
-pub use util::{FixedWidthCounter, relativize, resolve_bin};
+pub use util::FixedWidthCounter;
 
 use std::{
     collections::HashMap,
@@ -28,11 +29,33 @@ pub mod mount;
 pub mod output;
 pub mod util;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct GauntletEnv {
+    pub workspace_dir: &'static str,
+    pub tmp_dir: &'static str,
+    pub mirage_cmd: &'static str,
+    pub test_helper_cmd: &'static str,
+}
+
+impl GauntletEnv {
+    pub fn relativize(&self, path: impl AsRef<Path>) -> PathBuf {
+        let base_path = Path::new(self.workspace_dir);
+        let path = path.as_ref();
+
+        match path.strip_prefix(base_path) {
+            Ok(relative_path) => relative_path,
+            Err(_) => path,
+        }
+        .to_owned()
+    }
+}
+
 #[derive(Debug)]
 pub struct GauntletTemp {
     pub path: PathBuf,
     keep: bool,
     hold: TempDir,
+    env: GauntletEnv,
 }
 
 impl Drop for GauntletTemp {
@@ -42,14 +65,16 @@ impl Drop for GauntletTemp {
 
             eprintln!(
                 "Gauntlet temp dir preserved at: {}",
-                relativize(&self.path).display()
+                self.env.relativize(&self.path).display()
             );
         }
     }
 }
 
 impl GauntletTemp {
-    pub fn new(tmp_dir: &str) -> Result<Self> {
+    pub fn new(env: GauntletEnv) -> Result<Self> {
+        let tmp_dir = Path::new(env.tmp_dir);
+
         let current_time = time_format::now_ms().context("Failed to get current time")?;
 
         let formatted_time = time_format::strftime_ms_local("%y%m%d-%H%M%S-{ms}", current_time)
@@ -58,13 +83,14 @@ impl GauntletTemp {
         let tmp_dir = tempfile::Builder::new()
             .prefix(&format!("gauntlet-{}-", formatted_time))
             .tempdir_in(tmp_dir)
-            .with_context(|| format!("Failed to create temp dir in {:?}", tmp_dir))?;
+            .with_context(|| format!("Failed to create temp dir in '{}'", tmp_dir.display()))?;
 
         Ok(Self {
             // FIXME: the idea was to relativize(path) but relative paths in mirage mount specs don't currently work
             path: tmp_dir.path().to_owned(),
             keep: false,
             hold: tmp_dir,
+            env: env,
         })
     }
 
@@ -72,7 +98,7 @@ impl GauntletTemp {
         self.keep = true;
     }
 
-    pub fn create_subdir(&self, subdir_path: impl AsRef<Path>) -> PathBuf {
+    pub fn create_dir(&self, subdir_path: impl AsRef<Path>) -> PathBuf {
         let path = self.path.join(subdir_path.as_ref());
 
         create_dir_all(&path)
@@ -88,11 +114,11 @@ impl GauntletTemp {
         path
     }
 
-    pub fn create_mnt_subdir(&self, mnt_subdir_path: impl AsRef<Path>) -> PathBuf {
-        self.create_subdir(Path::new("mounts").join(mnt_subdir_path))
+    pub fn create_mnt_dir(&self, mnt_subdir_path: impl AsRef<Path>) -> PathBuf {
+        self.create_dir(Path::new("mounts").join(mnt_subdir_path))
     }
 
-    pub fn create_mnt_pt_subdir(&self, mount_point: &str, label: &str) -> PathBuf {
+    pub fn create_mnt_pt_dir(&self, mount_point: &str, label: &str) -> PathBuf {
         let mount_point_filename = match mount_point {
             "/" => "root".to_owned(),
             non_root => non_root.replace("/", "-").trim_matches('-').to_owned(),
@@ -100,7 +126,7 @@ impl GauntletTemp {
 
         let tmp_dir_name = format!("{}-{}", mount_point_filename, label);
 
-        self.create_mnt_subdir(&tmp_dir_name)
+        self.create_mnt_dir(&tmp_dir_name)
     }
 }
 
@@ -108,45 +134,46 @@ impl GauntletTemp {
 pub struct Gauntlet {
     pub mounts: Vec<Mount>,
     pub tmp: GauntletTemp,
+    pub env: GauntletEnv,
 }
 
 impl Gauntlet {
-    const MIRAGE_BIN_NAME: &str = "mirage";
     const TEST_ASSETS: &str = "assets";
 
-    pub fn new(tmp_dir: &str) -> Self {
-        let tmp = GauntletTemp::new(tmp_dir)
-            .with_context(|| format!("Failed to create Gauntlet temp dir in: '{}'", tmp_dir))
+    pub fn new(env: GauntletEnv) -> Self {
+        let tmp = GauntletTemp::new(env)
+            .with_context(|| format!("Failed to create Gauntlet temp dir in: '{}'", env.tmp_dir))
             .unwrap();
 
         Self {
             mounts: Vec::new(),
             tmp,
+            env,
         }
     }
 
-    pub fn host_passthru(tmp_dir: &str) -> Self {
-        Self::new(tmp_dir).with_host_passthrough_root()
+    pub fn host_passthru(env: GauntletEnv) -> Self {
+        Self::new(env).with_host_passthrough_root()
     }
 
-    pub fn host_bind(tmp_dir: &str) -> Self {
-        Self::new(tmp_dir).with_host_identity_root()
+    pub fn host_bind(env: GauntletEnv) -> Self {
+        Self::new(env).with_host_identity_root()
     }
 
-    pub fn host_overlay(tmp_dir: &str) -> Self {
-        Self::new(tmp_dir).with_host_overlay_root()
+    pub fn host_overlay(env: GauntletEnv) -> Self {
+        Self::new(env).with_host_overlay_root()
     }
 
-    pub fn alpine_write(tmp_dir: &str) -> Self {
-        Self::new(tmp_dir).with_alpine_write_root()
+    pub fn alpine_write(env: GauntletEnv) -> Self {
+        Self::new(env).with_alpine_write_root()
     }
 
-    pub fn alpine_bind(tmp_dir: &str) -> Self {
-        Self::new(tmp_dir).with_alpine_bind_root()
+    pub fn alpine_bind(env: GauntletEnv) -> Self {
+        Self::new(env).with_alpine_bind_root()
     }
 
-    pub fn alpine_overlay(tmp_dir: &str) -> Self {
-        Self::new(tmp_dir).with_alpine_overlay_root()
+    pub fn alpine_overlay(env: GauntletEnv) -> Self {
+        Self::new(env).with_alpine_overlay_root()
     }
 
     pub fn with_keep_tmp_dir(mut self) -> Self {
@@ -239,16 +266,7 @@ impl Gauntlet {
             },
         });
 
-        for write_mnt in ["tmp", "var"] {
-            self.mounts.push(Mount {
-                mount_point: PathBuf::from("/").join(write_mnt),
-                implementation: MountImplementation::Identity {
-                    mode: MountMode::DefaultReadWrite,
-                },
-            });
-        }
-
-        for sys_mnt in ["/proc", "/dev", "/sys"] {
+        for sys_mnt in ["/proc", "/dev", "/sys", "/tmp", "/var"] {
             self.mounts.push(Mount {
                 mount_point: PathBuf::from(sys_mnt),
                 implementation: MountImplementation::Identity {
@@ -261,7 +279,7 @@ impl Gauntlet {
     }
 
     pub fn with_host_overlay_root(mut self) -> Self {
-        let parent_dir = self.tmp.create_mnt_subdir("host-overlay");
+        let parent_dir = self.tmp.create_mnt_dir("host-overlay");
 
         let create_overlay_dir = |dir_name| {
             let dir_path = Path::new(dir_name);
@@ -298,7 +316,7 @@ impl Gauntlet {
             },
         });
 
-        for sys_mnt in ["/proc", "/dev", "/sys", "/tmp"] {
+        for sys_mnt in ["/proc", "/dev", "/sys", "/tmp", "/var"] {
             self.mounts.push(Mount {
                 mount_point: PathBuf::from(sys_mnt),
                 implementation: MountImplementation::Identity {
@@ -311,7 +329,7 @@ impl Gauntlet {
     }
 
     pub fn with_alpine_write_root(mut self) -> Self {
-        let alpine_tmp_root_path = self.tmp.create_mnt_subdir("alpine");
+        let alpine_tmp_root_path = self.tmp.create_mnt_dir("alpine");
 
         Self::install_alpine_in(&alpine_tmp_root_path);
 
@@ -323,7 +341,7 @@ impl Gauntlet {
             },
         });
 
-        for sys_mnt in ["/proc", "/dev", "/sys"] {
+        for sys_mnt in ["/proc", "/dev", "/sys", "/tmp"] {
             self.mounts.push(Mount {
                 mount_point: PathBuf::from(sys_mnt),
                 implementation: MountImplementation::Identity {
@@ -336,7 +354,7 @@ impl Gauntlet {
     }
 
     pub fn with_alpine_bind_root(mut self) -> Self {
-        let alpine_tmp_root_path = self.tmp.create_mnt_subdir("alpine");
+        let alpine_tmp_root_path = self.tmp.create_mnt_dir("alpine");
 
         Self::install_alpine_in(&alpine_tmp_root_path);
 
@@ -348,17 +366,7 @@ impl Gauntlet {
             },
         });
 
-        for write_mnt in ["tmp", "var", "run"] {
-            self.mounts.push(Mount {
-                mount_point: PathBuf::from("/").join(write_mnt),
-                implementation: MountImplementation::Bind {
-                    path: alpine_tmp_root_path.clone().join(write_mnt),
-                    mode: MountMode::DefaultReadWrite,
-                },
-            });
-        }
-
-        for sys_mnt in ["/proc", "/dev", "/sys"] {
+        for sys_mnt in ["/proc", "/dev", "/sys", "/tmp"] {
             self.mounts.push(Mount {
                 mount_point: PathBuf::from(sys_mnt),
                 implementation: MountImplementation::Identity {
@@ -371,7 +379,7 @@ impl Gauntlet {
     }
 
     pub fn with_alpine_overlay_root(mut self) -> Self {
-        let parent_dir = self.tmp.create_mnt_subdir("alpine");
+        let parent_dir = self.tmp.create_mnt_dir("alpine");
 
         let create_overlay_dir = |dir_name| {
             let dir_path = Path::new(dir_name);
@@ -498,7 +506,7 @@ impl Gauntlet {
     {
         assert_ne!(0, tmp_layers.len(), "No overlay layers provided");
 
-        let overlay_tmp_parent_dir = self.tmp.create_mnt_pt_subdir(mount_point, "overlay");
+        let overlay_tmp_parent_dir = self.tmp.create_mnt_pt_dir(mount_point, "overlay");
 
         let create_overlay_tmp_subdir = |dirname| {
             let path = overlay_tmp_parent_dir.join(dirname);
@@ -578,7 +586,7 @@ impl Gauntlet {
     where
         F: FnOnce(&PathBuf) -> anyhow::Result<()>,
     {
-        let host_path = self.tmp.create_mnt_pt_subdir(mount_point.as_ref(), "bind");
+        let host_path = self.tmp.create_mnt_pt_dir(mount_point.as_ref(), "bind");
 
         init(&host_path)
             .with_context(|| format!("Initializer failed for tmp bind mount: {:?}", &host_path))
@@ -611,7 +619,7 @@ impl Gauntlet {
         static IDENTITY_MNT_NAME_BUILDER: FixedWidthCounter =
             FixedWidthCounter::new("identity", "", 3);
 
-        let path = self.tmp.create_mnt_subdir(IDENTITY_MNT_NAME_BUILDER.next());
+        let path = self.tmp.create_mnt_dir(IDENTITY_MNT_NAME_BUILDER.next());
 
         self.mounts.push(Mount {
             mount_point: path.clone(),
@@ -621,9 +629,9 @@ impl Gauntlet {
         path
     }
 
-    pub fn with_identity_mount(mut self, path: &str, mode: MountMode) -> Self {
+    pub fn with_identity_mount(mut self, path: impl AsRef<Path>, mode: MountMode) -> Self {
         self.mounts.push(Mount {
-            mount_point: PathBuf::from(path),
+            mount_point: path.as_ref().to_path_buf(),
             implementation: MountImplementation::Identity { mode },
         });
 
@@ -635,13 +643,18 @@ impl Gauntlet {
     }
 
     pub fn run_test_helper(&self, args: impl AsRef<str>) -> CommandStatusInspector {
-        self.run(CommandRunOptions::test_helper(args.as_ref()))
+        self.run(CommandRunOptions::test_helper(
+            &self.env.test_helper_cmd,
+            args.as_ref(),
+        ))
     }
 
     pub fn run(&self, options: CommandRunOptions) -> CommandStatusInspector {
         static RUN_DIR_NAME_BUILDER: FixedWidthCounter = FixedWidthCounter::new("run", "", 3);
 
-        let run_tmp_dir = relativize(&self.tmp.create_subdir(RUN_DIR_NAME_BUILDER.next()));
+        let run_tmp_dir = self
+            .env
+            .relativize(&self.tmp.create_dir(RUN_DIR_NAME_BUILDER.next()));
 
         let stdout_path = run_tmp_dir.join("stdout.txt");
         let stderr_path = run_tmp_dir.join("stderr.txt");
@@ -650,7 +663,7 @@ impl Gauntlet {
         let stdout_file = File::create_new(&stdout_path).unwrap();
         let stderr_file = File::create_new(&stderr_path).unwrap();
 
-        let mut cmd = Command::new(resolve_bin(Self::MIRAGE_BIN_NAME));
+        let mut cmd = Command::new(self.env.mirage_cmd);
         cmd.stdout(stdout_file);
         cmd.stderr(stderr_file);
 
@@ -784,7 +797,7 @@ impl CommandRunOptions {
         Self::new("/bin/sh", vec!["-c", script])
     }
 
-    pub fn test_helper(args: &str) -> Self {
+    pub fn test_helper(test_helper_cmd: &str, args: &str) -> Self {
         // Mount the mirage test helper binary into the jail so it can be used in tests to provoke hard to reach syscalls.
         // NOTE ON PATH SELECTION (ANDROID/TERMUX COMPATIBILITY):
         // We MUST NOT use standard Linux paths like `/usr/bin/mirage`, `/bin/mirage`, `/etc`, etc.
@@ -794,22 +807,14 @@ impl CommandRunOptions {
         // VFS mounts, and passes it through to the host where it doesn't exist (ENOENT).
         // By using a custom, non-standard root directory (`/.mirage_testing/...`), we bypass Termux's
         // translation hooks completely and keep our test tooling cleanly separated from the `/work` area.
-        const TEST_HELPER_MOUNT_POINT: &str = "/.mirage_testing/bin/mirage_test_helper";
-
-        let test_helper_bin = resolve_bin("mirage_test_helper");
-        if !test_helper_bin.exists() {
-            panic!(
-                "mirage_test_helper binary not found at {:?}",
-                test_helper_bin.display()
-            );
-        }
+        const TEST_HELPER_MOUNT_POINT: &str = "/.mirage/bin/test-helper";
 
         let script = format!("{} {}", TEST_HELPER_MOUNT_POINT, args);
 
         let test_helper_mount = Mount {
             mount_point: PathBuf::from(TEST_HELPER_MOUNT_POINT),
             implementation: MountImplementation::Bind {
-                path: test_helper_bin,
+                path: PathBuf::from(test_helper_cmd),
                 mode: MountMode::ReadOnly,
             },
         };

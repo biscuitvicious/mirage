@@ -3,7 +3,7 @@ use anyhow::{Context, Result, bail};
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 2 {
-        bail!("Usage: mirage-test-helper <syscall> [args...]");
+        bail!("Usage: test-helper <syscall> [args...]");
     }
 
     let spec = &args[1];

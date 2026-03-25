@@ -1,8 +1,6 @@
-use crate::{
-    Data,
-    tracee::process::TraceeProcess,
-    types::{Bounds, KB, MB},
-};
+use types::{Bounds, KB, MB};
+
+use crate::{Data, tracee::process::TraceeProcess};
 
 #[derive(Data!, Debug)]
 pub struct TracerScratchArea {

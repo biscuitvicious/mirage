@@ -13,9 +13,10 @@ use crate::{
         hypervisor::Hypervisor,
         vfs::{self, MountMode, VFS},
     },
-    types::pretty_print_command_line,
     verbose,
 };
+
+use types::pretty_print_command_line;
 
 #[derive(Parser, Debug)]
 #[command(author, version, about, long_about = None)]

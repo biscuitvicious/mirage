@@ -6,7 +6,6 @@ pub mod app;
 pub mod config;
 pub mod tracee;
 pub mod tracer;
-pub mod types;
 
 #[macro_use]
 extern crate macro_rules_attribute;

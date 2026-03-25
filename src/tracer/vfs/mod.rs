@@ -12,7 +12,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use tracing::{debug, error, trace, warn};
 
-use crate::types::arch_word_align;
+use types::arch_word_align;
 
 use crate::Service;
 

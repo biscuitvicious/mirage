@@ -1,0 +1,13 @@
+[package]
+name = "gauntlet"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+types = { path = "../../types" }
+anyhow = "1.0.102"
+regex = "1"
+tempfile = "3.27"
+libc = "0.2"
+time-format = "1.2.2"
