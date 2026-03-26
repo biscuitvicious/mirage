@@ -1,40 +1,55 @@
 use anyhow::Result;
-use gauntlet::*;
+use gauntlet::{
+    alpine::{AlpineCache, AlpineTar},
+    *,
+};
 use rstest::rstest;
 use rstest_reuse::{self, *};
-use std::fs::{self, create_dir, write};
+use std::{
+    fs::{self, create_dir, write},
+    sync::LazyLock,
+};
 
 const WORKSPACE_DIR: &'static str = env!("CARGO_WORKSPACE_DIR");
 const TMP_DIR: &'static str = env!("CARGO_TARGET_TMPDIR");
 const MIRAGE_BIN: &'static str = env!("CARGO_BIN_EXE_mirage");
 
 #[cfg(target_arch = "aarch64")]
-const TEST_HELPER_BIN: &'static str = concat!(
-    env!("CARGO_WORKSPACE_DIR"),
-    "/test-harness/test-helper/target/aarch64-unknown-linux-musl/debug/test-helper"
-);
+const ALPINE_TAR_PATH: &'static str = alpine::ALPINE_AARCH64_TAR_PATH;
 
 #[cfg(target_arch = "x86_64")]
-const TEST_HELPER_BIN: &'static str = concat!(
-    env!("CARGO_WORKSPACE_DIR"),
-    "/test-harness/test-helper/target/x86_64-unknown-linux-musl/debug/test-helper"
-);
+const ALPINE_TAR_PATH: &'static str = alpine::ALPINE_X86_64_TAR_PATH;
 
-const GAUNTLET_ENV: GauntletEnv = GauntletEnv {
-    workspace_dir: WORKSPACE_DIR,
-    tmp_dir: TMP_DIR,
-    mirage_cmd: MIRAGE_BIN,
-    test_helper_cmd: TEST_HELPER_BIN,
+const WORKSPACE_BASE_DIR: BaseDir = BaseDir {
+    path: WORKSPACE_DIR,
 };
+
+static GAUNTLET_ENV: LazyLock<GauntletEnv> = LazyLock::new(|| {
+    extern "C" fn cleanup_gauntlet() {
+        GAUNTLET_ENV.cleanup();
+    }
+
+    unsafe {
+        libc::atexit(cleanup_gauntlet);
+    }
+
+    GauntletEnv {
+        workspace_dir: WORKSPACE_BASE_DIR,
+        tmp_dir: TMP_DIR,
+        mirage_cmd_path: MIRAGE_BIN,
+        test_helper_cmd_path: None,
+        alpine_tar: AlpineTar::new(ALPINE_TAR_PATH),
+        alpine_index: AlpineCache::new("/dev/shm"),
+    }
+});
 
 #[template]
 #[rstest]
-#[case::host_passthru(Gauntlet::host_passthru(GAUNTLET_ENV))]
-#[case::host_bind(Gauntlet::host_bind(GAUNTLET_ENV))]
-#[case::host_overlay(Gauntlet::host_overlay(GAUNTLET_ENV))]
-#[case::alpine_write(Gauntlet::alpine_write(GAUNTLET_ENV))]
-#[case::alpine_bind(Gauntlet::alpine_bind(GAUNTLET_ENV))]
-#[case::alpine_overlay(Gauntlet::alpine_overlay(GAUNTLET_ENV))]
+#[case::host_passthru(Gauntlet::host_passthru(&GAUNTLET_ENV))]
+#[case::host_bind(Gauntlet::host_bind(&GAUNTLET_ENV))]
+#[case::host_overlay(Gauntlet::host_overlay(&GAUNTLET_ENV))]
+#[case::alpine_bind(Gauntlet::alpine_bind(&GAUNTLET_ENV))]
+#[case::alpine_overlay(Gauntlet::alpine_overlay(&GAUNTLET_ENV))]
 fn gauntlet_test(#[case] gauntlet: Gauntlet) {}
 
 /// Number of concurrent workers for stress testing.

@@ -1,17 +1,23 @@
 use anyhow::{Result, anyhow};
-use gauntlet::*;
 use rstest::rstest;
 use rstest_reuse::{self, *};
 use std::{
     fs::{self, create_dir, read_link, read_to_string, write},
     os::unix::{fs::symlink, prelude::*},
     path::Path,
+    sync::LazyLock,
 };
 use tempfile::TempDir;
 
+use gauntlet::{
+    BaseDir,
+    alpine::{AlpineCache, AlpineTar},
+    *,
+};
+
 const WORKSPACE_DIR: &'static str = env!("CARGO_WORKSPACE_DIR");
 const TMP_DIR: &'static str = env!("CARGO_TARGET_TMPDIR");
-const MIRAGE_BIN: &'static str = env!("CARGO_BIN_EXE_mirage");
+const MIRAGE_CMD_PATH: &'static str = env!("CARGO_BIN_EXE_mirage");
 
 #[cfg(target_arch = "aarch64")]
 const TEST_HELPER_BIN: &'static str = concat!(
@@ -20,26 +26,47 @@ const TEST_HELPER_BIN: &'static str = concat!(
 );
 
 #[cfg(target_arch = "x86_64")]
-const TEST_HELPER_BIN: &'static str = concat!(
+const TEST_HELPER_CMD_PATH: &'static str = concat!(
     env!("CARGO_WORKSPACE_DIR"),
     "/test-harness/test-helper/target/x86_64-unknown-linux-musl/debug/test-helper"
 );
 
-const GAUNTLET_ENV: GauntletEnv = GauntletEnv {
-    workspace_dir: WORKSPACE_DIR,
-    tmp_dir: TMP_DIR,
-    mirage_cmd: MIRAGE_BIN,
-    test_helper_cmd: TEST_HELPER_BIN,
+#[cfg(target_arch = "aarch64")]
+const ALPINE_TAR_PATH: &'static str = alpine::ALPINE_AARCH64_TAR_PATH;
+
+#[cfg(target_arch = "x86_64")]
+const ALPINE_TAR_PATH: &'static str = alpine::ALPINE_X86_64_TAR_PATH;
+
+const WORKSPACE_BASE_DIR: BaseDir = BaseDir {
+    path: WORKSPACE_DIR,
 };
+
+static GAUNTLET_ENV: LazyLock<GauntletEnv> = LazyLock::new(|| {
+    extern "C" fn cleanup_gauntlet() {
+        GAUNTLET_ENV.cleanup();
+    }
+
+    unsafe {
+        libc::atexit(cleanup_gauntlet);
+    }
+
+    GauntletEnv {
+        workspace_dir: WORKSPACE_BASE_DIR,
+        tmp_dir: TMP_DIR,
+        mirage_cmd_path: MIRAGE_CMD_PATH,
+        test_helper_cmd_path: Some(TEST_HELPER_CMD_PATH),
+        alpine_tar: AlpineTar::new(ALPINE_TAR_PATH),
+        alpine_index: AlpineCache::new("/dev/shm"),
+    }
+});
 
 #[template]
 #[rstest]
-#[case::host_passthru(Gauntlet::host_passthru(GAUNTLET_ENV))]
-#[case::host_bind(Gauntlet::host_bind(GAUNTLET_ENV))]
-#[case::host_overlay(Gauntlet::host_overlay(GAUNTLET_ENV))]
-#[case::alpine_write(Gauntlet::alpine_write(GAUNTLET_ENV))]
-#[case::alpine_bind(Gauntlet::alpine_bind(GAUNTLET_ENV))]
-#[case::alpine_overlay(Gauntlet::alpine_overlay(GAUNTLET_ENV))]
+#[case::host_passthru(Gauntlet::host_passthru(&GAUNTLET_ENV))]
+#[case::host_bind(Gauntlet::host_bind(&GAUNTLET_ENV))]
+#[case::host_overlay(Gauntlet::host_overlay(&GAUNTLET_ENV))]
+#[case::alpine_bind(Gauntlet::alpine_bind(&GAUNTLET_ENV))]
+#[case::alpine_overlay(Gauntlet::alpine_overlay(&GAUNTLET_ENV))]
 fn gauntlet_test(#[case] gauntlet: Gauntlet) -> Result<()> {
     Ok(())
 }
@@ -183,9 +210,9 @@ fn test_symlink_traversal(#[case] gauntlet: Gauntlet) -> Result<()> {
 /// Test that system files cannot be deleted from a readonly bind mount root.
 /// For overlay roots, whiteouts are allowed (tested separately).
 #[rstest]
-#[case::host_passthru(Gauntlet::host_passthru(GAUNTLET_ENV))]
-#[case::host_bind(Gauntlet::host_bind(GAUNTLET_ENV))]
-#[case::alpine_bind(Gauntlet::alpine_bind(GAUNTLET_ENV))]
+#[case::host_passthru(Gauntlet::host_passthru(&GAUNTLET_ENV))]
+#[case::host_bind(Gauntlet::host_bind(&GAUNTLET_ENV))]
+#[case::alpine_bind(Gauntlet::alpine_bind(&GAUNTLET_ENV))]
 fn test_root_readonly_integrity_bind(#[case] gauntlet: Gauntlet) -> Result<()> {
     // Verify we can read os-release via the guest view
     gauntlet
@@ -204,8 +231,8 @@ fn test_root_readonly_integrity_bind(#[case] gauntlet: Gauntlet) -> Result<()> {
 /// Test that for overlay roots, deleting a file in the lower layer
 /// creates a whiteout (file appears deleted to guest, but exists on host).
 #[rstest]
-#[case::host_overlay(Gauntlet::host_overlay(GAUNTLET_ENV))]
-#[case::alpine_overlay(Gauntlet::alpine_overlay(GAUNTLET_ENV))]
+#[case::host_overlay(Gauntlet::host_overlay(&GAUNTLET_ENV))]
+#[case::alpine_overlay(Gauntlet::alpine_overlay(&GAUNTLET_ENV))]
 fn test_root_readonly_integrity_overlay(#[case] gauntlet: Gauntlet) -> Result<()> {
     // Verify we can read os-release via the guest view
     gauntlet

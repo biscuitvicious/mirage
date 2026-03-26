@@ -10,3 +10,10 @@ members = ["."]
 [dependencies]
 anyhow = "1.0.102"
 libc = "0.2"
+
+[profile.dev]
+opt-level = "s"      # Optimize for size
+panic = "abort"      # Remove unwinding code to save space
+lto = "thin"         # Thin LTO for better size/speed balance
+codegen-units = 1    # Allow better optimization/compression
+debug = true         # Keep full debug info for debuggability

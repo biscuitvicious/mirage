@@ -3,6 +3,7 @@ use std::{
     time::Instant,
 };
 
+#[derive(Debug)]
 pub struct FixedWidthCounter {
     next: AtomicU32,
     label: &'static str,
