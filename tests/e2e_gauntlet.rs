@@ -598,9 +598,11 @@ fn test_exec_virtual_ancestor_forbidden(#[case] gauntlet: Gauntlet) -> Result<()
 /// rmdir on /work/outer/inner/subdir should be handled by the inner mount.
 #[apply(gauntlet_test)]
 fn test_rmdir_partial_virtualization(#[case] gauntlet: Gauntlet) -> Result<()> {
+    // FIXME: Make this test actually validate something (it doesn't look like its doing anything useful)
+
     // Create a Gauntlet with a nested mount
     let gauntlet = gauntlet
-        .with_work_overlay()
+        .with_basic_tmp_overlay_mount("/work", |_| Ok(()))
         .with_basic_tmp_overlay_mount("/work/outer/inner", |_| Ok(()));
 
     // Create a directory in the inner mount (fully virtualized)
@@ -664,9 +666,7 @@ fn test_rmdir_mount_point_forbidden(#[case] gauntlet: Gauntlet) -> Result<()> {
 #[apply(gauntlet_test)]
 fn test_rmdir_ancestor_of_mount_forbidden(#[case] gauntlet: Gauntlet) -> Result<()> {
     // Create a writable /work mount and a nested mount at /work/parent/child
-    let gauntlet = gauntlet
-        .with_work_overlay()
-        .with_basic_tmp_overlay_mount("/work/parent/child", |_| Ok(()));
+    let gauntlet = gauntlet.with_basic_tmp_overlay_mount("/work/parent/child", |_| Ok(()));
 
     // /work/parent is a virtual ancestor of the /work/parent/child mount
     // rmdir on it should fail with EBUSY
@@ -682,7 +682,7 @@ fn test_rmdir_ancestor_of_mount_forbidden(#[case] gauntlet: Gauntlet) -> Result<
 #[apply(gauntlet_test)]
 fn test_rename_from_mount_point_forbidden(#[case] gauntlet: Gauntlet) -> Result<()> {
     let gauntlet = gauntlet
-        .with_work_overlay()
+        .with_basic_tmp_overlay_mount("/work", |_| Ok(()))
         .with_basic_tmp_overlay_mount("/work/mymount", |_| Ok(()));
 
     // Create a file inside the mount
@@ -704,7 +704,7 @@ fn test_rename_from_mount_point_forbidden(#[case] gauntlet: Gauntlet) -> Result<
 #[apply(gauntlet_test)]
 fn test_rename_to_mount_point_allowed(#[case] gauntlet: Gauntlet) -> Result<()> {
     let gauntlet = gauntlet
-        .with_work_overlay()
+        .with_basic_tmp_overlay_mount("/work", |_| Ok(()))
         .with_basic_tmp_overlay_mount("/work/mymount", |_| Ok(()));
 
     // Create a file outside the mount
@@ -732,7 +732,7 @@ fn test_rename_to_mount_point_allowed(#[case] gauntlet: Gauntlet) -> Result<()> 
 #[apply(gauntlet_test)]
 fn test_rename_ancestor_of_mount_forbidden(#[case] gauntlet: Gauntlet) -> Result<()> {
     let gauntlet = gauntlet
-        .with_work_overlay()
+        .with_basic_tmp_overlay_mount("/work", |_| Ok(()))
         .with_basic_tmp_overlay_mount("/work/parent/child", |_| Ok(()));
 
     // First create the parent directory
@@ -753,7 +753,7 @@ fn test_rename_ancestor_of_mount_forbidden(#[case] gauntlet: Gauntlet) -> Result
 #[apply(gauntlet_test)]
 fn test_rename_nonexistent_ancestor_of_mount_forbidden(#[case] gauntlet: Gauntlet) -> Result<()> {
     let gauntlet = gauntlet
-        .with_work_overlay()
+        .with_basic_tmp_overlay_mount("/work", |_| Ok(()))
         .with_basic_tmp_overlay_mount("/work/parent/child", |_| Ok(()));
 
     // Do NOT create /work/parent - it doesn't exist yet
@@ -791,7 +791,11 @@ fn test_unlink_transparent_fallback(mut gauntlet: Gauntlet) -> Result<()> {
 /// Test unlink on fully virtualized path (creates whiteout when file exists in lower)
 #[apply(gauntlet_test)]
 fn test_unlink_fully_virtualized(#[case] gauntlet: Gauntlet) -> Result<()> {
-    let gauntlet = gauntlet.with_work_overlay();
+    let gauntlet = gauntlet.with_basic_tmp_overlay_mount("/work", |overlay| {
+        write(overlay.lower("to_be_deleted.txt"), "Goodbye world")?;
+
+        Ok(())
+    });
 
     // The lower layer already has "to_be_deleted.txt" - this is key!
     // Unlinking a file from lower should create whiteout, not delete from lower
@@ -827,14 +831,13 @@ fn test_unlink_fully_virtualized(#[case] gauntlet: Gauntlet) -> Result<()> {
 /// Test unlink on partially virtualized path (nested mount)
 #[apply(gauntlet_test)]
 fn test_unlink_partial_virtualization(#[case] gauntlet: Gauntlet) -> Result<()> {
-    let gauntlet =
-        gauntlet
-            .with_work_overlay()
-            .with_basic_tmp_overlay_mount("/work/outer/inner", |overlay| {
-                // Create a file in lower of the nested mount
-                write(overlay.lower("lower_file.txt"), "lower content")?;
-                Ok(())
-            });
+    let gauntlet = gauntlet
+        .with_basic_tmp_overlay_mount("/work", |_| Ok(()))
+        .with_basic_tmp_overlay_mount("/work/outer/inner", |overlay| {
+            // Create a file in lower of the nested mount
+            write(overlay.lower("lower_file.txt"), "lower content")?;
+            Ok(())
+        });
 
     // Unlink from guest should create whiteout in INNER mount's upper
     gauntlet
@@ -1191,7 +1194,7 @@ fn test_mkdir_transparent_fallback(#[case] gauntlet: Gauntlet) -> Result<()> {
 /// Test mkdir on fully virtualized path (creates in upper)
 #[apply(gauntlet_test)]
 fn test_mkdir_fully_virtualized(#[case] gauntlet: Gauntlet) -> Result<()> {
-    let gauntlet = gauntlet.with_work_overlay();
+    let gauntlet = gauntlet.with_basic_tmp_overlay_mount("/work", |_| Ok(()));
 
     // mkdir in virtualized space should create in upper
     gauntlet
@@ -1224,7 +1227,7 @@ fn test_mkdir_fully_virtualized(#[case] gauntlet: Gauntlet) -> Result<()> {
 #[apply(gauntlet_test)]
 fn test_mkdir_partial_virtualization(#[case] gauntlet: Gauntlet) -> Result<()> {
     let gauntlet = gauntlet
-        .with_work_overlay()
+        .with_basic_tmp_overlay_mount("/work", |_| Ok(()))
         .with_basic_tmp_overlay_mount("/work/outer/inner", |_| Ok(()));
 
     // mkdir in inner mount should create in inner mount's upper
@@ -1258,7 +1261,7 @@ fn test_nested_fork_chain(#[case] gauntlet: Gauntlet) -> Result<()> {
 #[apply(gauntlet_test)]
 fn test_rename_cross_mount(#[case] gauntlet: Gauntlet) -> Result<()> {
     let gauntlet = gauntlet
-        .with_work_overlay()
+        .with_basic_tmp_overlay_mount("/work", |_| Ok(()))
         .with_basic_tmp_overlay_mount("/work/extra", |_| Ok(()));
 
     // Create file in first location
@@ -1291,7 +1294,7 @@ fn test_rename_transparent_to_virtual(mut gauntlet: Gauntlet) -> Result<()> {
     let host_path = gauntlet.add_tmp_identity_mount(MountMode::ReadWrite);
 
     // Then add overlay mount
-    let gauntlet = gauntlet.with_work_overlay();
+    let gauntlet = gauntlet.with_basic_tmp_overlay_mount("/work", |_| Ok(()));
 
     // Create source file on HOST (inside the identity-mounted directory)
     let source_path = host_path.join("source.txt");
@@ -1338,7 +1341,7 @@ fn test_stat_transparent_fallback(mut gauntlet: Gauntlet) -> Result<()> {
 /// Test stat on fully virtualized path
 #[apply(gauntlet_test)]
 fn test_stat_fully_virtualized(#[case] gauntlet: Gauntlet) -> Result<()> {
-    let gauntlet = gauntlet.with_work_overlay();
+    let gauntlet = gauntlet.with_basic_tmp_overlay_mount("/work", |_| Ok(()));
 
     // Create file in virtualized space
     gauntlet.run_shell_script("touch /work/stat_test.txt").ok();
@@ -1353,7 +1356,7 @@ fn test_stat_fully_virtualized(#[case] gauntlet: Gauntlet) -> Result<()> {
 #[apply(gauntlet_test)]
 fn test_stat_partial_virtualization(#[case] gauntlet: Gauntlet) -> Result<()> {
     let gauntlet = gauntlet
-        .with_work_overlay()
+        .with_basic_tmp_overlay_mount("/work", |_| Ok(()))
         .with_basic_tmp_overlay_mount("/work/outer/inner", |_| Ok(()));
 
     // Create file in inner mount
@@ -1372,18 +1375,17 @@ fn test_stat_partial_virtualization(#[case] gauntlet: Gauntlet) -> Result<()> {
 /// Test readdir with partial virtualization (layer merging)
 #[apply(gauntlet_test)]
 fn test_readdir_partial_virtualization(#[case] gauntlet: Gauntlet) -> Result<()> {
-    let gauntlet =
-        gauntlet
-            .with_work_overlay()
-            .with_basic_tmp_overlay_mount("/work/mount1", |overlay| {
-                // Create files in lower of mount
-                write(overlay.lower("lower_file.txt"), "lower")?;
+    let gauntlet = gauntlet
+        .with_basic_tmp_overlay_mount("/work", |_| Ok(()))
+        .with_basic_tmp_overlay_mount("/work/mount1", |overlay| {
+            // Create files in lower of mount
+            write(overlay.lower("lower_file.txt"), "lower")?;
 
-                // Create files in upper of mount
-                write(overlay.upper("upper_file.txt"), "upper")?;
+            // Create files in upper of mount
+            write(overlay.upper("upper_file.txt"), "upper")?;
 
-                Ok(())
-            });
+            Ok(())
+        });
 
     // readdir should show merged contents from both layers
     gauntlet
@@ -1411,7 +1413,11 @@ fn test_readdir_transparent_fallback(#[case] mut gauntlet: Gauntlet) -> Result<(
 
 #[apply(gauntlet_test)]
 fn test_chmod_on_lower_file(#[case] gauntlet: Gauntlet) -> Result<()> {
-    let gauntlet = gauntlet.with_work_overlay();
+    let gauntlet = gauntlet.with_basic_tmp_overlay_mount("/work", |overlay| {
+        write(overlay.lower("read_only.txt"), "I am immutable")?;
+
+        Ok(())
+    });
 
     gauntlet
         .run_shell_script("chmod 600 /work/read_only.txt")
@@ -1434,7 +1440,12 @@ fn test_chmod_on_lower_file(#[case] gauntlet: Gauntlet) -> Result<()> {
 
 #[apply(gauntlet_test)]
 fn test_recursive_rm(#[case] gauntlet: Gauntlet) -> Result<()> {
-    let gauntlet = gauntlet.with_work_overlay();
+    let gauntlet = gauntlet.with_basic_tmp_overlay_mount("/work", |overlay| {
+        create_dir(overlay.lower("existing_dir"))?;
+        write(overlay.lower("existing_dir/file.txt"), "deep contents")?;
+
+        Ok(())
+    });
 
     // Use absolute paths to bypass CWD issues in nested tools
     gauntlet
@@ -1458,7 +1469,11 @@ fn test_recursive_rm(#[case] gauntlet: Gauntlet) -> Result<()> {
 
 #[apply(gauntlet_test)]
 fn test_append_mode(#[case] gauntlet: Gauntlet) -> Result<()> {
-    let gauntlet = gauntlet.with_work_overlay();
+    let gauntlet = gauntlet.with_basic_tmp_overlay_mount("/work", |overlay| {
+        write(overlay.lower("read_only.txt"), "I am immutable")?;
+
+        Ok(())
+    });
 
     gauntlet
         .run_shell_script("echo ' - append' >> /work/read_only.txt")
@@ -1481,7 +1496,11 @@ fn test_append_mode(#[case] gauntlet: Gauntlet) -> Result<()> {
 
 #[apply(gauntlet_test)]
 fn test_whiteout_resurrection(#[case] gauntlet: Gauntlet) -> Result<()> {
-    let gauntlet = gauntlet.with_work_overlay();
+    let gauntlet = gauntlet.with_basic_tmp_overlay_mount("/work", |overlay| {
+        write(overlay.lower("read_only.txt"), "I am immutable")?;
+
+        Ok(())
+    });
 
     gauntlet.run_shell_script("rm /work/read_only.txt").ok();
     assert!(gauntlet.upper("/work", ".wh.read_only.txt").is_file());
@@ -1507,7 +1526,11 @@ fn test_whiteout_resurrection(#[case] gauntlet: Gauntlet) -> Result<()> {
 
 #[apply(gauntlet_test)]
 fn test_stat_consistency(#[case] gauntlet: Gauntlet) -> Result<()> {
-    let gauntlet = gauntlet.with_work_overlay();
+    let gauntlet = gauntlet.with_basic_tmp_overlay_mount("/work", |overlay| {
+        write(overlay.lower("read_only.txt"), "I am immutable")?;
+
+        Ok(())
+    });
 
     // Read size from lower
     gauntlet
@@ -1527,7 +1550,7 @@ fn test_stat_consistency(#[case] gauntlet: Gauntlet) -> Result<()> {
 
 #[apply(gauntlet_test)]
 fn test_deep_nesting(#[case] gauntlet: Gauntlet) -> Result<()> {
-    let gauntlet = gauntlet.with_work_overlay();
+    let gauntlet = gauntlet.with_basic_tmp_overlay_mount("/work", |_| Ok(()));
 
     gauntlet.run_shell_script("mkdir -p /work/a/b/c/d/e").ok();
     gauntlet
@@ -1544,7 +1567,7 @@ fn test_deep_nesting(#[case] gauntlet: Gauntlet) -> Result<()> {
 
 #[apply(gauntlet_test)]
 fn test_batch_operations(#[case] gauntlet: Gauntlet) -> Result<()> {
-    let gauntlet = gauntlet.with_work_overlay();
+    let gauntlet = gauntlet.with_basic_tmp_overlay_mount("/work", |_| Ok(()));
 
     gauntlet
         .run_shell_script("for i in $(seq 1 20); do touch /work/file_$i.txt; done")
@@ -1591,7 +1614,7 @@ fn test_batch_operations(#[case] gauntlet: Gauntlet) -> Result<()> {
 
 #[apply(gauntlet_test)]
 fn test_command_substitution(#[case] gauntlet: Gauntlet) -> Result<()> {
-    let gauntlet = gauntlet.with_work_overlay();
+    let gauntlet = gauntlet.with_basic_tmp_overlay_mount("/work", |_| Ok(()));
 
     gauntlet
         .run_shell_script("echo -n $(echo -n hello | tr a-z A-Z) > /work/caps.txt")
@@ -1610,7 +1633,11 @@ fn test_command_substitution(#[case] gauntlet: Gauntlet) -> Result<()> {
 // FIXME: tests to determine if this test is needed or is a duplication
 #[apply(gauntlet_test)]
 fn test_cross_layer_symlink(#[case] gauntlet: Gauntlet) -> Result<()> {
-    let gauntlet = gauntlet.with_work_overlay();
+    let gauntlet = gauntlet.with_basic_tmp_overlay_mount("/work", |overlay| {
+        write(overlay.lower("read_only.txt"), "I am immutable")?;
+
+        Ok(())
+    });
 
     gauntlet
         .run_shell_script("ln -s /work/read_only.txt /work/link")
@@ -1625,7 +1652,7 @@ fn test_cross_layer_symlink(#[case] gauntlet: Gauntlet) -> Result<()> {
 
 #[apply(gauntlet_test)]
 fn test_rename_between_upper_dirs(#[case] gauntlet: Gauntlet) -> Result<()> {
-    let gauntlet = gauntlet.with_work_overlay();
+    let gauntlet = gauntlet.with_basic_tmp_overlay_mount("/work", |_| Ok(()));
 
     gauntlet
         .run_shell_script("mkdir /work/dir1 /work/dir2")
@@ -1647,7 +1674,7 @@ fn test_rename_between_upper_dirs(#[case] gauntlet: Gauntlet) -> Result<()> {
 // FIXME: or whether it should be rewritten to actually test something meaningful
 #[apply(gauntlet_test)]
 fn test_env_propagation(#[case] gauntlet: Gauntlet) -> Result<()> {
-    let gauntlet = gauntlet.with_work_overlay();
+    let gauntlet = gauntlet.with_basic_tmp_overlay_mount("/work", |_| Ok(()));
 
     gauntlet
         .run_shell_script("export TEST_VAR=mirage; echo $TEST_VAR > /work/env.txt")
@@ -1661,8 +1688,6 @@ fn test_env_propagation(#[case] gauntlet: Gauntlet) -> Result<()> {
 
 #[apply(gauntlet_test)]
 fn test_conditional_execution(#[case] gauntlet: Gauntlet) -> Result<()> {
-    let gauntlet = gauntlet.with_work_overlay();
-
     gauntlet.run_shell_script("true && ! false").ok();
 
     gauntlet.run_shell_script("false").exit(1);
@@ -1672,7 +1697,12 @@ fn test_conditional_execution(#[case] gauntlet: Gauntlet) -> Result<()> {
 
 #[apply(gauntlet_test)]
 fn test_cwd_priority(#[case] gauntlet: Gauntlet) -> Result<()> {
-    let gauntlet = gauntlet.with_work_overlay();
+    let gauntlet = gauntlet.with_basic_tmp_overlay_mount("/work", |overlay| {
+        create_dir(overlay.lower("existing_dir"))?;
+        write(overlay.lower("existing_dir/file.txt"), "deep contents")?;
+
+        Ok(())
+    });
 
     // sh does: chdir("/work/existing_dir"), then open("file.txt").
     // Mirage must resolve "file.txt" relative to "/work/existing_dir".
@@ -1686,15 +1716,11 @@ fn test_cwd_priority(#[case] gauntlet: Gauntlet) -> Result<()> {
 #[apply(gauntlet_test)]
 fn test_read_only_enforcement(#[case] gauntlet: Gauntlet) -> Result<()> {
     // 1. Create a Gauntlet with a read-only mount at /work/ro_mount
-    let gauntlet = gauntlet.with_work_overlay().with_tmp_bind_mount(
-        "/work/ro_mount",
-        MountMode::ReadOnly,
-        |bind| {
-            // 2. Pre-populate the read-only mount with a file
-            write(bind.join("ro_file.txt"), "original")?;
-            Ok(())
-        },
-    );
+    let gauntlet = gauntlet.with_tmp_bind_mount("/work/ro_mount", MountMode::ReadOnly, |bind| {
+        // 2. Pre-populate the read-only mount with a file
+        write(bind.join("ro_file.txt"), "original")?;
+        Ok(())
+    });
 
     // 3. Try to write to the file from within the jail (guest-side)
     // Since it is a read-only mount, any write attempt (open with O_WRONLY/O_RDWR/O_CREAT) should fail.
@@ -1717,7 +1743,7 @@ fn test_read_only_enforcement(#[case] gauntlet: Gauntlet) -> Result<()> {
 
 #[apply(gauntlet_test)]
 fn test_rmdir_logical_empty(#[case] gauntlet: Gauntlet) -> Result<()> {
-    let gauntlet = gauntlet.with_work_overlay();
+    let gauntlet = gauntlet.with_basic_tmp_overlay_mount("/work", |_| Ok(()));
 
     // 1. Create a dir with a file
     gauntlet.run_shell_script("mkdir /work/logical_empty").ok();
@@ -1749,7 +1775,7 @@ fn test_rmdir_logical_empty(#[case] gauntlet: Gauntlet) -> Result<()> {
 /// the original ENOTEMPTY should propagate to the caller.
 #[apply(gauntlet_test)]
 fn test_rmdir_fails_on_truly_nonempty(#[case] gauntlet: Gauntlet) -> Result<()> {
-    let gauntlet = gauntlet.with_work_overlay();
+    let gauntlet = gauntlet.with_basic_tmp_overlay_mount("/work", |_| Ok(()));
 
     // Create a directory with real files (not whiteouts)
     gauntlet.run_shell_script("mkdir /work/real_dir").ok();
@@ -1772,7 +1798,7 @@ fn test_rmdir_fails_on_truly_nonempty(#[case] gauntlet: Gauntlet) -> Result<()> 
 /// them up. Tests that pending_path_rewrite state is correctly used at exit.
 #[apply(gauntlet_test)]
 fn test_virtual_rmdir_success_path(#[case] gauntlet: Gauntlet) -> Result<()> {
-    let gauntlet = gauntlet.with_work_overlay();
+    let gauntlet = gauntlet.with_basic_tmp_overlay_mount("/work", |_| Ok(()));
 
     // Create a directory in lower layer
     // FIXME: No it does not, it creates it in the upper layer (obviously).

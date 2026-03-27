@@ -12,7 +12,7 @@ pub use util::FixedWidthCounter;
 
 use anyhow::{Context, Result};
 use std::{
-    fs::{create_dir, create_dir_all, write},
+    fs::create_dir_all,
     path::{Path, PathBuf},
     thread::panicking,
 };
@@ -435,17 +435,6 @@ impl<'a> Gauntlet<'a> {
         }
 
         self
-    }
-
-    pub fn with_work_overlay(self) -> Self {
-        self.with_basic_tmp_overlay_mount("/work", |overlay| {
-            write(overlay.lower("read_only.txt"), "I am immutable")?;
-            write(overlay.lower("to_be_deleted.txt"), "Goodbye world")?;
-            create_dir(overlay.lower("existing_dir"))?;
-            write(overlay.lower("existing_dir/file.txt"), "deep contents")?;
-
-            Ok(())
-        })
     }
 
     pub fn with_basic_tmp_overlay_mount<F>(self, mount_point: &str, init: F) -> Self
