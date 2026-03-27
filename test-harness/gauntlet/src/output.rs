@@ -1,6 +1,4 @@
-#![allow(dead_code)]
-
-use crate::{CommandRunOptions, Mount, MountImplementation, OverlayInspector};
+use crate::{Mount, MountImplementation, OverlayInspector, command::CommandRunOptions};
 
 use anyhow::Result;
 use regex::Regex;
@@ -395,13 +393,7 @@ impl OutputInspector {
 
     /// Provides a categorized view of the output content.
     pub fn content(&self) -> OutputContent<'_> {
-        let lines: Vec<&str> = self.text.lines().collect();
-
-        match lines.len() {
-            0 => OutputContent::Empty,
-            1 => OutputContent::SingleLine { line: lines[0] },
-            _ => OutputContent::MultiLine { lines },
-        }
+        OutputContent::new(&self.text)
     }
 
     pub fn line(&self) -> &str {

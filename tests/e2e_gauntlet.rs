@@ -1885,6 +1885,8 @@ fn test_stat_overlay_mount_ancestors(#[case] gauntlet: Gauntlet) -> Result<()> {
 
 #[apply(gauntlet_test)]
 fn test_direct_command(#[case] gauntlet: Gauntlet) -> Result<()> {
+    use gauntlet::command::CommandRunOptions;
+
     gauntlet
         .run(CommandRunOptions::new("/bin/ls", vec!["-la", "/"]))
         .ok()
