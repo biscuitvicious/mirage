@@ -19,10 +19,10 @@ fn run(args: &[&str]) -> (bool, String, String) {
 }
 
 #[test]
-fn test_no_args_fails() {
-    let (ok, _, stderr) = run(&[]);
+fn test_no_args_shows_usage() {
+    let (ok, stdout, _) = run(&[]);
     assert!(!ok);
-    assert!(stderr.contains("Usage:") || stderr.contains("required"));
+    assert!(stdout.contains("Usage:") || stdout.contains("test-helper"));
 }
 
 #[test]
@@ -195,4 +195,72 @@ fn test_openat2_bad_flags_fails() {
     let (ok, _, stderr) = run(&["openat2", "/tmp/test.txt", "0"]);
     assert!(!ok);
     assert!(stderr.contains("openat2 requires O_RDWR or O_WRONLY with O_CREAT"));
+}
+
+#[test]
+fn test_script_single_command() {
+    let (ok, stdout, _) = run(&["-c", "ebadf openat"]);
+    assert!(ok);
+    assert!(stdout.contains("EBADF"));
+}
+
+#[test]
+fn test_script_multiple_commands() {
+    let (ok, stdout, _) = run(&["-c", "ebadf openat", "-c", "ebadf unlinkat"]);
+    assert!(ok);
+    assert!(stdout.contains("EBADF"));
+}
+
+#[test]
+fn test_script_with_trailing_subcommand() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("test.txt");
+    std::fs::write(&file, "hello").unwrap();
+
+    let (ok, stdout, _) = run(&["-c", "ebadf openat", "fstat", &file.to_string_lossy()]);
+    assert!(ok);
+    assert!(stdout.contains("EBADF"));
+    assert!(stdout.contains("fstat("));
+}
+
+#[test]
+fn test_script_long_form() {
+    let (ok, stdout, _) = run(&["--command", "close_range 1000 1100 0"]);
+    assert!(ok);
+    assert!(stdout.contains("close_range(1000, 1100, 0)"));
+}
+
+#[test]
+fn test_script_empty_fails() {
+    let (ok, _, stderr) = run(&["-c", "  "]);
+    assert!(!ok);
+    assert!(stderr.contains("empty"));
+}
+
+#[test]
+fn test_script_bad_command_fails() {
+    let (ok, _, stderr) = run(&["-c", "nonexistent_cmd"]);
+    assert!(!ok);
+    assert!(stderr.contains("unrecognized") || stderr.contains("nonexistent_cmd"));
+}
+
+#[test]
+fn test_script_bad_args_fails() {
+    let (ok, _, stderr) = run(&["-c", "openat2 /tmp/test.txt"]);
+    assert!(!ok);
+    assert!(stderr.contains("required"));
+}
+
+#[test]
+fn test_script_trimmed_whitespace() {
+    let (ok, stdout, _) = run(&["-c", "  ebadf openat  "]);
+    assert!(ok);
+    assert!(stdout.contains("EBADF"));
+}
+
+#[test]
+fn test_script_multiple_whitespace_between_args() {
+    let (ok, stdout, _) = run(&["-c", "ebadf   openat"]);
+    assert!(ok);
+    assert!(stdout.contains("EBADF"));
 }
