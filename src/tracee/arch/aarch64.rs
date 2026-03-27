@@ -131,7 +131,7 @@ impl NativeRegisters {
     }
 
     pub fn sync_exit(&mut self, regs: Registers<SyscallExit>) {
-        self.regs[0] = regs.result.map_or_else(|e| -(e as i64) as u64, |v| v);
+        self.regs[0] = regs.result.unwrap_or_else(|e| -(e as i64) as u64);
         self.regs[8] = regs.syscall.nr;
         self.pc = regs.state.pc;
         self.sp = regs.state.sp;

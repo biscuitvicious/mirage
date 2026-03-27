@@ -999,20 +999,20 @@ impl VFS {
                 }
 
                 // Create a whiteout ONLY if it shadows a lower layer
-                if let Some(filename) = current_top.file_name() {
-                    if let Some(parent) = current_top.parent() {
-                        fs::create_dir_all(parent)?;
+                if let Some(filename) = current_top.file_name()
+                    && let Some(parent) = current_top.parent()
+                {
+                    fs::create_dir_all(parent)?;
 
-                        let _ = Self::atomic_create_in_upper(
-                            parent,
-                            &wh_name(filename),
-                            &pid_str,
-                            |staging_path| {
-                                File::create(staging_path)?;
-                                Ok(())
-                            },
-                        )?;
-                    }
+                    let _ = Self::atomic_create_in_upper(
+                        parent,
+                        &wh_name(filename),
+                        &pid_str,
+                        |staging_path| {
+                            File::create(staging_path)?;
+                            Ok(())
+                        },
+                    )?;
                 }
                 Ok(ResolutionResult {
                     guest_path: original_path.to_path_buf(),
@@ -1852,7 +1852,7 @@ impl VFS {
     }
 }
 
-const WH_WH_OPQ: &'static str = ".wh..wh..opq";
+const WH_WH_OPQ: &str = ".wh..wh..opq";
 
 fn wh_name(filename: impl AsRef<OsStr>) -> OsString {
     let mut wh_name = OsString::from(".wh.");

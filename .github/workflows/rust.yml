@@ -2,19 +2,81 @@ name: Rust
 
 on:
   push:
-    branches: [ "main" ]
+    branches: [ "main", "dev" ]
   pull_request:
-    branches: [ "main" ]
+    branches: [ "main", "dev" ]
 
 env:
   CARGO_TERM_COLOR: always
+  SCCACHE_GHA_ENABLED: "true"
+  RUSTC_WRAPPER: "sccache"
 
 jobs:
-  build:
+  build-and-test:
     runs-on: ubuntu-latest
+
     steps:
     - uses: actions/checkout@v6
+
+    - name: Set up QEMU
+      uses: docker/setup-qemu-action@v3
+
+    - name: Install system dependencies
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y musl-tools clang gcc-aarch64-linux-gnu
+
+    - uses: dtolnay/rust-toolchain@stable
+      with:
+        targets: x86_64-unknown-linux-musl,x86_64-unknown-linux-gnu,aarch64-unknown-linux-musl,aarch64-linux-android
+        components: clippy, rustfmt
+
+    - name: Run sccache-cache
+      uses: mozilla-actions/sccache-action@v0.0.9
+
+    - name: Set Android Linker Env
+      run: |
+        echo "CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android26-clang" >> $GITHUB_ENV
+
+    - name: Set AArch64 Musl Linker
+      run: |
+        echo "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=aarch64-linux-gnu-gcc" >> $GITHUB_ENV
+
     - name: Build
-      run: cargo build --verbose
+      run: |
+        cargo build --verbose \
+          --target x86_64-unknown-linux-gnu \
+          --target x86_64-unknown-linux-musl \
+          --target aarch64-linux-android
+
+    - name: Build Test Helper
+      run: |
+        cd test-harness/test-helper && cargo build --verbose --release \
+          --target x86_64-unknown-linux-musl \
+          --target aarch64-unknown-linux-musl
+
     - name: Test
-      run: cargo test --verbose
+      run: cargo test --verbose --target x86_64-unknown-linux-gnu --target x86_64-unknown-linux-musl
+
+    - name: Test Test Helper (currently a no-op but maybe one day...)
+      run: |
+        cd test-harness/test-helper && cargo test --verbose --release \
+          --target x86_64-unknown-linux-musl \
+          --target aarch64-unknown-linux-musl
+
+    - name: Run rustfmt
+      run: |
+        cargo fmt --all -- --check
+        cd test-harness/test-helper && cargo fmt --all -- --check
+
+    - name: Run clippy
+      run: |
+        cargo clippy --no-deps \
+          --target x86_64-unknown-linux-gnu \
+          --target x86_64-unknown-linux-musl \
+          --target aarch64-linux-android \
+          -- -D warnings
+        cd test-harness/test-helper && cargo clippy --no-deps \
+          --target x86_64-unknown-linux-musl \
+          --target aarch64-unknown-linux-musl \
+          -- -D warnings

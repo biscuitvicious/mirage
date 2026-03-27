@@ -207,7 +207,7 @@ fn main() -> Result<()> {
             }
         }
         "fstat" => {
-            if syscall_args.len() < 1 {
+            if syscall_args.is_empty() {
                 bail!("fstat requires path argument");
             }
             // fstat(path) - opens path and calls fstat on the fd

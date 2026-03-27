@@ -191,7 +191,7 @@ fn test_symlink_traversal(#[case] gauntlet: Gauntlet) -> Result<()> {
 fn test_root_readonly_integrity_bind(#[case] gauntlet: Gauntlet) -> Result<()> {
     // Verify we can read os-release via the guest view
     gauntlet
-        .run_shell_script("grep 'Linux' /etc/os-release")
+        .run_shell_script("grep -q ^PRETTY_NAME= /etc/os-release")
         .ok();
 
     // Verify that attempting to delete a system file fails (for readonly mounts)
@@ -211,7 +211,7 @@ fn test_root_readonly_integrity_bind(#[case] gauntlet: Gauntlet) -> Result<()> {
 fn test_root_readonly_integrity_overlay(#[case] gauntlet: Gauntlet) -> Result<()> {
     // Verify we can read os-release via the guest view
     gauntlet
-        .run_shell_script("grep 'Linux' /etc/os-release")
+        .run_shell_script("grep -q ^PRETTY_NAME= /etc/os-release")
         .ok();
 
     // For overlays, deleting a file in the lower layer creates a whiteout.
@@ -1722,7 +1722,7 @@ fn test_read_only_enforcement(#[case] gauntlet: Gauntlet) -> Result<()> {
     // We expect "Read-only file system" (EROFS) or "Permission denied" (EACCES) depending on how VFS handles it.
     // Mirage VFS likely returns EROFS for write on RO mount.
     gauntlet
-        .run_shell_script("echo 'fail' > /work/ro_mount/ro_file.txt")
+        .run_shell_script("cp /etc/os-release /work/ro_mount/ro_file.txt")
         .exit(1)
         // FIXME: Actually test for exactly the output we expect,
         // FIXME: possibly parameterizing per OS standard behaviour,

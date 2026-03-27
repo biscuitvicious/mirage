@@ -3,14 +3,8 @@ target = [ "x86_64-unknown-linux-musl", "aarch64-unknown-linux-musl" ]
 
 [target.x86_64-unknown-linux-musl]
 linker = "clang"
-rustflags = [
-    "-C", "link-arg=-fuse-ld=mold",
-    "-C", "target-feature=+crt-static", # force static linking
-]
+rustflags = [ "-C", "target-feature=+crt-static" ] # force static linking
 
 [target.aarch64-unknown-linux-musl]
 linker = "aarch64-linux-gnu-gcc"
-rustflags = [
-    "-C", "link-arg=-fuse-ld=mold",
-    "-C", "target-feature=+crt-static", # force static linking
-]
+rustflags = [ "-C", "target-feature=+crt-static" ] # force static linking
