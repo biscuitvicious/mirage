@@ -1,4 +1,4 @@
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 
 pub fn run(path: String) -> Result<()> {
     let c_path = std::ffi::CString::new(path.as_str()).context("Path contains null byte")?;
@@ -38,10 +38,12 @@ mod tests {
     fn test_null_byte_in_path() {
         let result = run("/tmp/test\x00.txt".to_string());
         assert!(result.is_err());
-        assert!(result
-            .unwrap_err()
-            .to_string()
-            .contains("Path contains null byte"));
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("Path contains null byte")
+        );
     }
 
     #[test]

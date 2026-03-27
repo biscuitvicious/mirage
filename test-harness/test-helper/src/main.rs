@@ -1,14 +1,14 @@
+mod run;
 mod syscalls;
 
-use anyhow::{bail, Context, Result};
 use clap::{CommandFactory, Parser, Subcommand};
 
 #[derive(Parser, Debug)]
 #[command(name = "test-helper")]
 #[command(about = "Syscall testing helper for Mirage VFS/ptrace testing")]
 struct Args {
-    /// Run a syscall command from a string. May be specified multiple times.
-    /// Commands run in order before any trailing subcommand.
+    /// Run a command. No prefix = shell command. Prefix with "@" for syscall commands.
+    /// May be specified multiple times; commands run in order.
     #[arg(short = 'c', long)]
     command: Vec<String>,
 
@@ -16,7 +16,7 @@ struct Args {
     subcommand: Option<Commands>,
 }
 
-#[derive(Subcommand, Debug)]
+#[derive(Subcommand, Debug, Clone)]
 enum Commands {
     /// Test openat2 syscall with file operations
     Openat2 {
@@ -68,21 +68,7 @@ enum Commands {
     },
 }
 
-fn dispatch(cmd: Commands) -> Result<()> {
-    match cmd {
-        Commands::Openat2 { path, flags } => syscalls::openat2::run(path, flags),
-        Commands::Rename { src, dst } => syscalls::rename::run(src, dst),
-        Commands::Access { path, mode } => syscalls::access::run(path, mode),
-        Commands::Utime { path, secs } => syscalls::utime::run(path, secs),
-        Commands::CloseRange { first, last, flags } => {
-            syscalls::close_range::run(first, last, flags)
-        }
-        Commands::Ebadf { syscall } => syscalls::ebadf::run(syscall),
-        Commands::Fstat { path } => syscalls::fstat::run(path),
-    }
-}
-
-fn main() -> Result<()> {
+fn main() -> anyhow::Result<()> {
     let args = Args::parse();
 
     if args.command.is_empty() && args.subcommand.is_none() {
@@ -90,35 +76,15 @@ fn main() -> Result<()> {
         std::process::exit(1);
     }
 
-    for (i, script) in args.command.iter().enumerate() {
-        let trimmed = script.trim();
-        if trimmed.is_empty() {
-            bail!("-c argument {} is empty", i);
-        }
-        let words = shlex::split(trimmed)
-            .with_context(|| format!("-c argument {}: failed to split: {:?}", i, trimmed))?;
-        let mut full_args: Vec<&str> = vec!["test-helper"];
-        full_args.extend(words.iter().map(String::as_str));
-        let parsed = Args::try_parse_from(&full_args)
-            .with_context(|| format!("-c argument {}: {:?}", i, trimmed))?;
-        if let Some(cmd) = parsed.subcommand {
-            dispatch(cmd)?;
-        } else {
-            bail!("-c argument {} did not specify a command: {:?}", i, trimmed);
-        }
-    }
-
-    if let Some(cmd) = args.subcommand {
-        dispatch(cmd)?;
-    }
-
-    Ok(())
+    run::execute(&args)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use clap::Parser;
+
+    // --- Args/Commands parsing tests ---
 
     #[test]
     fn test_args_parse_openat2() {
@@ -231,68 +197,86 @@ mod tests {
     }
 
     #[test]
-    fn test_no_args_at_all_is_ok() {
+    fn test_no_args_at_all() {
         let args = Args::try_parse_from(["test-helper"]).unwrap();
         assert!(args.command.is_empty());
         assert!(args.subcommand.is_none());
     }
 
+    // --- -c flag tests ---
+
     #[test]
-    fn test_script_flag_single() {
-        let args = Args::try_parse_from(["test-helper", "-c", "ebadf openat"]).unwrap();
-        assert_eq!(args.command, vec!["ebadf openat"]);
+    fn test_c_flag_single() {
+        let args = Args::try_parse_from(["test-helper", "-c", "echo hello"]).unwrap();
+        assert_eq!(args.command, vec!["echo hello"]);
         assert!(args.subcommand.is_none());
     }
 
     #[test]
-    fn test_script_flag_multiple() {
+    fn test_c_flag_multiple() {
         let args =
-            Args::try_parse_from(["test-helper", "-c", "ebadf openat", "-c", "ebadf unlinkat"])
-                .unwrap();
+            Args::try_parse_from(["test-helper", "-c", "echo one", "-c", "echo two"]).unwrap();
         assert_eq!(args.command.len(), 2);
-        assert!(args.subcommand.is_none());
     }
 
     #[test]
-    fn test_script_flag_long_form() {
-        let args =
-            Args::try_parse_from(["test-helper", "--command", "close_range 100 110 0"]).unwrap();
+    fn test_c_flag_long_form() {
+        let args = Args::try_parse_from(["test-helper", "--command", "echo hello"]).unwrap();
         assert_eq!(args.command.len(), 1);
     }
 
     #[test]
-    fn test_script_flag_with_trailing_subcommand() {
-        let args = Args::try_parse_from([
-            "test-helper",
-            "-c",
-            "ebadf openat",
-            "fstat",
-            "/tmp/test.txt",
-        ])
-        .unwrap();
+    fn test_c_flag_with_trailing_subcommand() {
+        let args =
+            Args::try_parse_from(["test-helper", "-c", "echo hello", "fstat", "/tmp/test.txt"])
+                .unwrap();
         assert_eq!(args.command.len(), 1);
         assert!(matches!(args.subcommand, Some(Commands::Fstat { .. })));
     }
 
     #[test]
+    fn test_c_flag_syscall_prefix_detected() {
+        let args = Args::try_parse_from(["test-helper", "-c", "@ebadf openat"]).unwrap();
+        assert_eq!(args.command, vec!["@ebadf openat"]);
+    }
+
+    #[test]
+    fn test_c_flag_syscall_prefix_with_space() {
+        let args = Args::try_parse_from(["test-helper", "-c", "@ ebadf openat"]).unwrap();
+        assert_eq!(args.command, vec!["@ ebadf openat"]);
+    }
+
+    #[test]
+    fn test_c_flag_syscall_prefix_with_multiple_spaces() {
+        let args = Args::try_parse_from(["test-helper", "-c", "@   ebadf openat"]).unwrap();
+        assert_eq!(args.command, vec!["@   ebadf openat"]);
+    }
+
+    #[test]
+    fn test_c_flag_interleaved_shell_and_syscall() {
+        let args = Args::try_parse_from([
+            "test-helper",
+            "-c",
+            "echo shell_first",
+            "-c",
+            "@ebadf openat",
+            "-c",
+            "echo shell_last",
+        ])
+        .unwrap();
+        assert_eq!(args.command.len(), 3);
+        assert_eq!(args.command[0], "echo shell_first");
+        assert_eq!(args.command[1], "@ebadf openat");
+        assert_eq!(args.command[2], "echo shell_last");
+    }
+
+    #[test]
     fn test_dispatch_close_range_alias() {
-        let cmd = Args::try_parse_from(["test-helper", "close_range", "100", "110", "0"]);
-        assert!(cmd.is_ok());
+        let args = Args::try_parse_from(["test-helper", "close_range", "100", "110", "0"]);
+        assert!(args.is_ok());
         assert!(matches!(
-            cmd.unwrap().subcommand,
+            args.unwrap().subcommand,
             Some(Commands::CloseRange { .. })
         ));
-    }
-
-    #[test]
-    fn test_script_parse_unknown_command_in_c() {
-        let cmd = Args::try_parse_from(["test-helper", "nonexistent"]);
-        assert!(cmd.is_err());
-    }
-
-    #[test]
-    fn test_script_parse_missing_args_in_c() {
-        let cmd = Args::try_parse_from(["test-helper", "openat2", "/tmp/test.txt"]);
-        assert!(cmd.is_err());
     }
 }

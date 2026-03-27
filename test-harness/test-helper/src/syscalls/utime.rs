@@ -39,20 +39,24 @@ mod tests {
     fn test_invalid_secs() {
         let result = run("/tmp/test.txt".to_string(), "invalid".to_string());
         assert!(result.is_err());
-        assert!(result
-            .unwrap_err()
-            .to_string()
-            .contains("Failed to parse 'secs' as i64"));
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("Failed to parse 'secs' as i64")
+        );
     }
 
     #[test]
     fn test_null_byte_in_path() {
         let result = run("/tmp/test\x00.txt".to_string(), "1234567890".to_string());
         assert!(result.is_err());
-        assert!(result
-            .unwrap_err()
-            .to_string()
-            .contains("Path contains null byte"));
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("Path contains null byte")
+        );
     }
 
     #[test]

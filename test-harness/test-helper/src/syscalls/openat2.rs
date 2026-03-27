@@ -1,4 +1,4 @@
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 
 pub fn run(path: String, flags: String) -> Result<()> {
     let flags_num = flags
@@ -57,20 +57,24 @@ mod tests {
     fn test_invalid_flags() {
         let result = run("/tmp/test.txt".to_string(), "invalid".to_string());
         assert!(result.is_err());
-        assert!(result
-            .unwrap_err()
-            .to_string()
-            .contains("Failed to parse 'flags' as u64"));
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("Failed to parse 'flags' as u64")
+        );
     }
 
     #[test]
     fn test_no_write_flag() {
         let result = run("/tmp/test.txt".to_string(), "0".to_string());
         assert!(result.is_err());
-        assert!(result
-            .unwrap_err()
-            .to_string()
-            .contains("openat2 requires O_RDWR or O_WRONLY with O_CREAT"));
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("openat2 requires O_RDWR or O_WRONLY with O_CREAT")
+        );
     }
 
     #[test]
@@ -78,20 +82,24 @@ mod tests {
         let flags = (libc::O_RDWR as u64) | 0o10;
         let result = run("/tmp/test.txt".to_string(), flags.to_string());
         assert!(result.is_err());
-        assert!(result
-            .unwrap_err()
-            .to_string()
-            .contains("openat2 requires O_RDWR or O_WRONLY with O_CREAT"));
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("openat2 requires O_RDWR or O_WRONLY with O_CREAT")
+        );
     }
 
     #[test]
     fn test_null_byte_in_path() {
         let result = run("/tmp/test\x00.txt".to_string(), "66".to_string());
         assert!(result.is_err());
-        assert!(result
-            .unwrap_err()
-            .to_string()
-            .contains("Path contains null byte"));
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("Path contains null byte")
+        );
     }
 
     #[test]

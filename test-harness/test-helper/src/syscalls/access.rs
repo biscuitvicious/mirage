@@ -33,20 +33,24 @@ mod tests {
     fn test_invalid_mode() {
         let result = run("/tmp/test.txt".to_string(), "invalid".to_string());
         assert!(result.is_err());
-        assert!(result
-            .unwrap_err()
-            .to_string()
-            .contains("Failed to parse 'mode' as i32"));
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("Failed to parse 'mode' as i32")
+        );
     }
 
     #[test]
     fn test_null_byte_in_path() {
         let result = run("/tmp/test\x00.txt".to_string(), "2".to_string());
         assert!(result.is_err());
-        assert!(result
-            .unwrap_err()
-            .to_string()
-            .contains("Path contains null byte"));
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("Path contains null byte")
+        );
     }
 
     #[test]

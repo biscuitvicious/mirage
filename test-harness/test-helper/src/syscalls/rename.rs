@@ -24,20 +24,24 @@ mod tests {
     fn test_null_byte_in_src() {
         let result = run("/tmp/test\x00.txt".to_string(), "/tmp/dst.txt".to_string());
         assert!(result.is_err());
-        assert!(result
-            .unwrap_err()
-            .to_string()
-            .contains("Source path contains null byte"));
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("Source path contains null byte")
+        );
     }
 
     #[test]
     fn test_null_byte_in_dst() {
         let result = run("/tmp/src.txt".to_string(), "/tmp/test\x00.txt".to_string());
         assert!(result.is_err());
-        assert!(result
-            .unwrap_err()
-            .to_string()
-            .contains("Destination path contains null byte"));
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("Destination path contains null byte")
+        );
     }
 
     #[test]

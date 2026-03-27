@@ -1,4 +1,4 @@
-use anyhow::{bail, Result};
+use anyhow::{Result, bail};
 
 pub fn run(first: i32, last: i32, flags: i32) -> Result<()> {
     unsafe {

@@ -1,4 +1,4 @@
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 
 pub fn run(syscall: String) -> Result<()> {
     let dir_fd = 12345;
@@ -42,10 +42,12 @@ mod tests {
     fn test_unknown_syscall() {
         let result = run("unknown".to_string());
         assert!(result.is_err());
-        assert!(result
-            .unwrap_err()
-            .to_string()
-            .contains("unknown syscall for ebadf test: unknown"));
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("unknown syscall for ebadf test: unknown")
+        );
     }
 
     #[test]
