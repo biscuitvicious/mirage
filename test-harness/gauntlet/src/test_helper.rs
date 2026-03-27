@@ -1,4 +1,4 @@
-use anyhow::Result;
+use anyhow::{Result, format_err};
 use std::{
     env,
     io::Write,
@@ -35,14 +35,14 @@ const MOUNT_POINT: &str = "/.mirage/bin/test-helper";
 #[derive(Debug)]
 pub struct TestHelper {
     pub tmp_dir: PathBuf,
-    pub cmd_path: Mutex<Option<TempPath>>,
+    pub cmd_path_sync: Mutex<Option<TempPath>>,
 }
 
 impl TestHelper {
     pub fn new(tmp_dir: impl AsRef<Path>) -> Self {
         Self {
             tmp_dir: tmp_dir.as_ref().to_path_buf(),
-            cmd_path: Mutex::new(None),
+            cmd_path_sync: Mutex::new(None),
         }
     }
 
@@ -58,9 +58,9 @@ impl TestHelper {
 
     pub fn cmd_path(&self) -> Result<PathBuf> {
         let mut guard = self
-            .cmd_path
+            .cmd_path_sync
             .lock()
-            .map_err(|e| anyhow::anyhow!("Mutex poisoned: {}", e))?;
+            .map_err(|e| format_err!("Mutex poisoned: {}", e))?;
 
         if let Some(cmd_path) = &*guard {
             return Ok(cmd_path.to_path_buf());
@@ -74,7 +74,7 @@ impl TestHelper {
     }
 
     pub fn release(&self) {
-        if let Ok(mut guard) = self.cmd_path.lock() {
+        if let Ok(mut guard) = self.cmd_path_sync.lock() {
             guard.take();
         }
     }

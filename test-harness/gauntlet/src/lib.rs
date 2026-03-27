@@ -1,4 +1,4 @@
-pub use alpine::{Alpine, AlpineCache, AlpineTar};
+pub use alpine::{Alpine, AlpineTar};
 pub use command::{CommandInvocation, CommandRunOptions};
 pub use mount::{
     AutoTmpOverlayLayerSpec, Mount, MountImplementation, MountMode, OverlayInspector, OverlayLayer,
@@ -53,18 +53,13 @@ pub struct GauntletEnv {
     pub tmp_dir: PathBuf,
     pub mirage_cmd_path: PathBuf,
     pub test_helper: TestHelper,
-    pub alpine_tar: AlpineTar,
-    pub alpine_cache: AlpineCache,
+    pub alpine: Alpine,
 }
 
 impl GauntletEnv {
-    pub fn alpine(&self) -> &Alpine {
-        self.alpine_cache.get(&self.alpine_tar)
-    }
-
     pub fn cleanup(&self) {
-        self.alpine_cache.clear();
         self.test_helper.release();
+        self.alpine.release();
     }
 }
 
@@ -169,7 +164,6 @@ impl GauntletTemp {
 pub struct Gauntlet<'a> {
     pub mounts: Vec<Mount>,
     pub tmp: GauntletTemp,
-    pub alpine: &'a Alpine,
     pub env: &'a GauntletEnv,
 }
 
@@ -184,12 +178,9 @@ impl<'a> Gauntlet<'a> {
             })
             .unwrap();
 
-        let alpine = env.alpine();
-
         Self {
             mounts: Vec::new(),
             tmp,
-            alpine,
             env,
         }
     }
@@ -370,7 +361,7 @@ impl<'a> Gauntlet<'a> {
         self.mounts.push(Mount {
             mount_point: PathBuf::from("/"),
             implementation: MountImplementation::Bind {
-                path: self.alpine.path().to_path_buf(),
+                path: self.alpine_root_dir(),
                 mode: MountMode::ReadOnly,
             },
         });
@@ -412,7 +403,7 @@ impl<'a> Gauntlet<'a> {
             implementation: MountImplementation::Overlay {
                 layers: vec![
                     OverlayLayer {
-                        path: self.alpine.path().to_owned(),
+                        path: self.alpine_root_dir(),
                         implementation: OverlayLayerImplementation::Lower,
                     },
                     OverlayLayer {
@@ -587,6 +578,13 @@ impl<'a> Gauntlet<'a> {
         });
 
         self
+    }
+
+    fn alpine_root_dir(&self) -> PathBuf {
+        self.env
+            .alpine
+            .root_dir()
+            .expect("Should have an Alpine root dir")
     }
 
     pub fn run_shell_script(&'a self, script: impl AsRef<str>) -> CommandStatusInspector<'a> {

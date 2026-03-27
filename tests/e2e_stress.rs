@@ -1,8 +1,5 @@
 use anyhow::Result;
-use gauntlet::{
-    alpine::{AlpineCache, AlpineTar},
-    *,
-};
+use gauntlet::*;
 use rstest::rstest;
 use rstest_reuse::{self, *};
 use std::{
@@ -30,8 +27,7 @@ static GAUNTLET_ENV: LazyLock<GauntletEnv> = LazyLock::new(|| {
         tmp_dir: TMP_DIR.into(),
         mirage_cmd_path: MIRAGE_CMD_PATH.into(),
         test_helper: TestHelper::new(TEST_HELPER_TMP_DIR),
-        alpine_tar: AlpineTar::new(alpine::ALPINE_TAR_PATH),
-        alpine_cache: AlpineCache::new(ALPINE_ROOTFS_TMP_DIR),
+        alpine: Alpine::new(ALPINE_ROOTFS_TMP_DIR),
     }
 });
 

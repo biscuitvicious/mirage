@@ -1,11 +1,11 @@
-use anyhow::{Context, Result, bail};
+use anyhow::{Result, format_err};
 use std::{
-    collections::HashMap,
     path::{Path, PathBuf},
-    process::Command,
-    sync::{Mutex, OnceLock},
+    sync::Mutex,
 };
 use tempfile::TempDir;
+
+use crate::util::TarArchive;
 
 #[cfg(target_arch = "aarch64")]
 pub const ALPINE_TAR_PATH: &'static str = concat!(
@@ -21,126 +21,65 @@ pub const ALPINE_TAR_PATH: &'static str = concat!(
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct AlpineTar {
-    path: PathBuf,
+    tar_archive: TarArchive,
 }
 
 impl AlpineTar {
     pub fn new(path: impl AsRef<Path>) -> Self {
         Self {
-            path: path.as_ref().to_owned(),
+            tar_archive: TarArchive::new(path),
         }
     }
 
-    pub fn install_in_tmp_dir_of(&self, tmp_dir: impl AsRef<Path>) -> Result<Alpine> {
-        let tmp_dir = tmp_dir.as_ref();
-
+    pub fn install_in_tmp_dir_of(&self, tmp_dir: impl AsRef<Path>) -> Result<TempDir> {
         let new_tmp_dir = tempfile::Builder::new()
             .prefix("alpine-")
-            .tempdir_in(tmp_dir)
-            .with_context(|| format!("Failed to create temp dir in '{}'", tmp_dir.display()))?;
+            .tempdir_in(tmp_dir)?;
 
-        self.install_in(new_tmp_dir.path())?;
+        self.tar_archive.extract(&new_tmp_dir)?;
 
-        Ok(Alpine::new(new_tmp_dir))
-    }
-
-    pub fn install_in(&self, target_dir: impl AsRef<Path>) -> Result<()> {
-        let target_dir = target_dir.as_ref();
-
-        let output = Command::new("tar")
-            .arg("-xzf")
-            .arg(&self.path)
-            .arg("-C")
-            .arg(target_dir)
-            .output()
-            .with_context(|| {
-                format!(
-                    "Failed to execute tar for: {} -> {}",
-                    self.path.display(),
-                    target_dir.display()
-                )
-            })?;
-
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            bail!(
-                "Failed to execute tar for: {} -> {}:\n{}",
-                self.path.display(),
-                target_dir.display(),
-                stderr
-            );
-        }
-
-        Ok(())
-    }
-}
-
-#[derive(Debug)]
-pub struct AlpineCache {
-    tmp_dir: String,
-    // Box<OnceLock<Alpine>> ensures that Alpine stays at a stable memory address
-    // even if the HashMap reallocates. This allows us to return long-lived references
-    // without using Box::leak.
-    index: Mutex<HashMap<AlpineTar, Box<OnceLock<Alpine>>>>,
-}
-
-impl AlpineCache {
-    pub fn new(tmp_dir: impl Into<String>) -> Self {
-        Self {
-            tmp_dir: tmp_dir.into(),
-            index: Mutex::new(HashMap::new()),
-        }
-    }
-
-    pub fn get(&self, alpine_tar: &AlpineTar) -> &Alpine {
-        let mut index = self
-            .index
-            .lock()
-            .expect("Should always be able to acquire lock on index");
-
-        let cell = index
-            .entry(alpine_tar.clone())
-            .or_insert_with(|| Box::new(OnceLock::new()));
-
-        // We take a raw pointer to the OnceLock inside the Box.
-        // Because it's boxed, its address is stable.
-        let cell_ptr: *const OnceLock<Alpine> = &**cell;
-
-        // We can drop the lock now! Other threads can access the map while we
-        // potentially do the slow Alpine installation in the OnceLock below.
-        drop(index);
-
-        // Safety:
-        // 1. Entries are never removed from the `index` HashMap.
-        // 2. The `Box` ensures the `OnceLock` remains at a stable memory address.
-        // 3. The reference is valid for the lifetime of the cache itself.
-        let cell = unsafe { &*cell_ptr };
-
-        cell.get_or_init(|| {
-            alpine_tar
-                .install_in_tmp_dir_of(&self.tmp_dir)
-                .expect("Failed to initialize Alpine rootfs")
-        })
-    }
-
-    /// Manually drops all cached Alpine environments, triggering disk cleanup.
-    pub fn clear(&self) {
-        let mut index = self.index.lock().expect("Lock poisoned");
-        index.clear();
+        Ok(new_tmp_dir)
     }
 }
 
 #[derive(Debug)]
 pub struct Alpine {
-    tmp_dir: TempDir,
+    tmp_dir: PathBuf,
+    root_dir_sync: Mutex<Option<TempDir>>,
 }
 
 impl Alpine {
-    pub fn new(tmp_dir: TempDir) -> Self {
-        Self { tmp_dir }
+    pub fn new(tmp_dir: impl AsRef<Path>) -> Self {
+        Self {
+            tmp_dir: tmp_dir.as_ref().to_path_buf(),
+            root_dir_sync: Mutex::new(None),
+        }
     }
 
-    pub fn path(&self) -> &Path {
-        &self.tmp_dir.path()
+    pub fn root_dir(&self) -> Result<PathBuf> {
+        let mut guard = self
+            .root_dir_sync
+            .lock()
+            .map_err(|e| format_err!("Mutex poisoned: {}", e))?;
+
+        if let Some(root_tmp_dir) = &*guard {
+            return Ok(root_tmp_dir.path().to_path_buf());
+        }
+
+        let root_tmp_dir = self.init()?;
+
+        let root_dir_path = root_tmp_dir.path().to_path_buf();
+        *guard = Some(root_tmp_dir);
+        Ok(root_dir_path)
+    }
+
+    pub fn release(&self) {
+        if let Ok(mut guard) = self.root_dir_sync.lock() {
+            guard.take();
+        }
+    }
+
+    fn init(&self) -> Result<TempDir> {
+        AlpineTar::new(ALPINE_TAR_PATH).install_in_tmp_dir_of(&self.tmp_dir)
     }
 }

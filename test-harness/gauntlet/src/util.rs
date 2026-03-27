@@ -1,7 +1,11 @@
 use std::{
+    path::{Path, PathBuf},
+    process::Command,
     sync::atomic::{AtomicU32, Ordering},
     time::Instant,
 };
+
+use anyhow::{Context, Result, bail};
 
 #[derive(Debug)]
 pub struct FixedWidthCounter {
@@ -67,5 +71,58 @@ impl TimeMeasurement {
             Self::Begin(begin) => Self::End(begin, Instant::now()),
             _ => panic!("TimeMeasurement::end called on a non-Begin state"),
         }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct TarArchive {
+    tar_path: PathBuf,
+}
+
+impl TarArchive {
+    pub fn new(tar_path: impl AsRef<Path>) -> Self {
+        Self {
+            tar_path: tar_path.as_ref().to_owned(),
+        }
+    }
+
+    pub fn extract(&self, target_dir: impl AsRef<Path>) -> Result<()> {
+        let target_dir = target_dir.as_ref();
+
+        let mut cmd = Command::new("tar");
+        cmd.arg("-x");
+
+        let decompress = match self.tar_path.extension() {
+            Some(ext) if ext == "gz" => "-z",
+            Some(ext) if ext == "bz2" => "-j",
+            _ => "",
+        };
+
+        if decompress != "" {
+            cmd.arg(decompress);
+        }
+
+        cmd.arg("-f").arg(&self.tar_path);
+        cmd.arg("-C").arg(target_dir);
+
+        let output = cmd.output().with_context(|| {
+            format!(
+                "Failed to execute tar for extracting: {} -> {}",
+                self.tar_path.display(),
+                target_dir.display(),
+            )
+        })?;
+
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            bail!(
+                "Failed to execute tar for extracting: {} -> {}:\n{}",
+                self.tar_path.display(),
+                target_dir.display(),
+                stderr
+            );
+        }
+
+        Ok(())
     }
 }
