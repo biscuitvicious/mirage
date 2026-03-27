@@ -1,4 +1,5 @@
 pub use alpine::{Alpine, AlpineCache, AlpineTar};
+pub use command::{CommandInvocation, CommandRunOptions};
 pub use mount::{
     AutoTmpOverlayLayerSpec, Mount, MountImplementation, MountMode, OverlayInspector, OverlayLayer,
     OverlayLayerImplementation, OverlayLayerKind,
@@ -6,39 +7,23 @@ pub use mount::{
 pub use output::{
     CommandResultInspector, CommandStatusInspector, OutputCheck, OutputContent, OutputInspector,
 };
+pub use test_helper::TestHelper;
 pub use util::FixedWidthCounter;
 
 use anyhow::{Context, Result};
 use std::{
-    env,
     fs::{create_dir, create_dir_all, write},
-    io::Write,
-    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
-    sync::Mutex,
     thread::panicking,
 };
-use tempfile::{NamedTempFile, TempDir, TempPath};
-
-use crate::command::{CommandInvocation, CommandRunOptions};
+use tempfile::TempDir;
 
 pub mod alpine;
 pub mod command;
 pub mod mount;
 pub mod output;
+pub mod test_helper;
 pub mod util;
-
-#[cfg(target_arch = "aarch64")]
-const TEST_HELPER_BYTES: &'static [u8] = include_bytes!(concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/../test-helper/target/aarch64-unknown-linux-musl/release/test-helper"
-));
-
-#[cfg(target_arch = "x86_64")]
-const TEST_HELPER_BYTES: &'static [u8] = include_bytes!(concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/../test-helper/target/x86_64-unknown-linux-musl/release/test-helper"
-));
 
 #[derive(Debug, Clone)]
 pub struct BaseDir {
@@ -59,60 +44,6 @@ impl BaseDir {
             Err(_) => path,
         }
         .to_owned()
-    }
-}
-
-#[derive(Debug)]
-pub struct TestHelper {
-    pub tmp_dir: PathBuf,
-    pub cmd_path: Mutex<Option<TempPath>>,
-}
-
-impl TestHelper {
-    pub fn new(tmp_dir: impl AsRef<Path>) -> Self {
-        Self {
-            tmp_dir: tmp_dir.as_ref().to_path_buf(),
-            cmd_path: Mutex::new(None),
-        }
-    }
-
-    pub fn cmd_path(&self) -> Result<PathBuf> {
-        let mut guard = self
-            .cmd_path
-            .lock()
-            .map_err(|e| anyhow::anyhow!("Mutex poisoned: {}", e))?;
-
-        if let Some(cmd_path) = &*guard {
-            return Ok(cmd_path.to_path_buf());
-        }
-
-        let cmd_temp_path = self.create()?;
-
-        let path = cmd_temp_path.to_path_buf();
-        *guard = Some(cmd_temp_path);
-        Ok(path)
-    }
-
-    pub fn release(&self) {
-        if let Ok(mut guard) = self.cmd_path.lock() {
-            guard.take();
-        }
-    }
-
-    fn create(&self) -> Result<TempPath> {
-        let mut named_temp_file = NamedTempFile::with_prefix_in("test-helper-", &self.tmp_dir)?;
-
-        let file = named_temp_file.as_file_mut();
-
-        file.write_all(TEST_HELPER_BYTES)?;
-
-        let mut permissions = file.metadata()?.permissions();
-        permissions.set_mode(0o755);
-        file.set_permissions(permissions)?;
-
-        file.sync_all()?;
-
-        Ok(named_temp_file.into_temp_path())
     }
 }
 
@@ -675,14 +606,7 @@ impl<'a> Gauntlet<'a> {
 
     pub fn run_test_helper(&'a self, args: impl AsRef<str>) -> CommandStatusInspector<'a> {
         self.run(CommandRunOptions::test_helper(
-            &self
-                .env
-                .test_helper
-                .cmd_path()
-                .with_context(|| format!("Should have created a temporary test-helper"))
-                .unwrap()
-                .to_string_lossy()
-                .to_string(),
+            &self.env.test_helper,
             args.as_ref(),
         ))
     }

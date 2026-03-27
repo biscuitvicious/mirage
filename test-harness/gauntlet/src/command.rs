@@ -1,4 +1,5 @@
-use crate::mount::{Mount, MountImplementation, MountMode};
+use crate::TestHelper;
+use crate::mount::Mount;
 use crate::output::{CommandResultInspector, CommandStatusInspector, OutputInspector};
 
 use anyhow::Context;
@@ -174,29 +175,15 @@ impl CommandRunOptions {
         Self::new("/bin/sh", vec!["-c", script])
     }
 
-    pub fn test_helper(test_helper_cmd: &str, args: &str) -> Self {
-        // Mount the mirage test helper binary into the jail so it can be used in tests to provoke hard to reach syscalls.
-        // NOTE ON PATH SELECTION (ANDROID/TERMUX COMPATIBILITY):
-        // We MUST NOT use standard Linux paths like `/usr/bin/mirage`, `/bin/mirage`, `/etc`, etc.
-        // In Termux, the default shell (`sh` / `bash`) automatically intercepts these hardcoded
-        // standard paths and rewrites them to the Termux prefix (e.g. `/data/data/.../usr/bin/mirage`)
-        // *before* calling execve. Mirage intercepts this translated path, fails to find it in the
-        // VFS mounts, and passes it through to the host where it doesn't exist (ENOENT).
-        // By using a custom, non-standard root directory (`/.mirage_testing/...`), we bypass Termux's
-        // translation hooks completely and keep our test tooling cleanly separated from the `/work` area.
-        const TEST_HELPER_MOUNT_POINT: &str = "/.mirage/bin/test-helper";
+    pub fn test_helper(test_helper: &TestHelper, args: &str) -> Self {
+        let mount = test_helper
+            .mount()
+            .context("Should get test helper mount")
+            .unwrap();
 
-        let script = format!("{} {}", TEST_HELPER_MOUNT_POINT, args);
+        let script = format!("{} {}", mount.mount_point.display(), args);
 
-        let test_helper_mount = Mount {
-            mount_point: PathBuf::from(TEST_HELPER_MOUNT_POINT),
-            implementation: MountImplementation::Bind {
-                path: PathBuf::from(test_helper_cmd),
-                mode: MountMode::ReadOnly,
-            },
-        };
-
-        Self::shell_script(&script).with_mounts(vec![test_helper_mount])
+        Self::shell_script(&script).with_mounts(vec![mount])
     }
 
     pub fn with_mounts(mut self, mounts: Vec<Mount>) -> Self {
