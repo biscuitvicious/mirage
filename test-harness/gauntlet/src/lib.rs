@@ -1,9 +1,6 @@
 #![allow(dead_code)]
 
-use anyhow::{Context, Result};
-
-use types::{pretty_print_command_line, quote_shell_like};
-
+pub use alpine::{Alpine, AlpineCache, AlpineTar};
 pub use mount::{
     AutoTmpOverlayLayerSpec, Mount, MountImplementation, MountMode, OverlayInspector, OverlayLayer,
     OverlayLayerImplementation, OverlayLayerKind,
@@ -13,23 +10,37 @@ pub use output::{
 };
 pub use util::FixedWidthCounter;
 
+use anyhow::{Context, Result};
 use std::{
     collections::HashMap,
-    fs::{File, create_dir, create_dir_all, read_to_string, write},
+    env,
+    fs::{create_dir, create_dir_all, read_to_string, write},
+    io::Write,
     iter::chain,
+    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
-    process::Command,
+    process::{Command, Output},
+    sync::Mutex,
     thread::panicking,
 };
-
-use tempfile::TempDir;
-
-use crate::alpine::{Alpine, AlpineCache, AlpineTar};
+use tempfile::{NamedTempFile, TempDir, TempPath};
 
 pub mod alpine;
 pub mod mount;
 pub mod output;
 pub mod util;
+
+#[cfg(target_arch = "aarch64")]
+const TEST_HELPER_BYTES: &'static [u8] = include_bytes!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../test-helper/target/aarch64-unknown-linux-musl/release/test-helper"
+));
+
+#[cfg(target_arch = "x86_64")]
+const TEST_HELPER_BYTES: &'static [u8] = include_bytes!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../test-helper/target/x86_64-unknown-linux-musl/release/test-helper"
+));
 
 #[derive(Debug, Clone)]
 pub struct BaseDir {
@@ -37,6 +48,10 @@ pub struct BaseDir {
 }
 
 impl BaseDir {
+    pub fn new(path: &'static str) -> Self {
+        Self { path }
+    }
+
     pub fn relativize(&self, path: impl AsRef<Path>) -> PathBuf {
         let base_path = Path::new(self.path);
         let path = path.as_ref();
@@ -50,30 +65,86 @@ impl BaseDir {
 }
 
 #[derive(Debug)]
+pub struct TestHelper {
+    pub tmp_dir: PathBuf,
+    pub cmd_path: Mutex<Option<TempPath>>,
+}
+
+impl TestHelper {
+    pub fn new(tmp_dir: impl AsRef<Path>) -> Self {
+        Self {
+            tmp_dir: tmp_dir.as_ref().to_path_buf(),
+            cmd_path: Mutex::new(None),
+        }
+    }
+
+    pub fn cmd_path(&self) -> Result<PathBuf> {
+        let mut guard = self
+            .cmd_path
+            .lock()
+            .map_err(|e| anyhow::anyhow!("Mutex poisoned: {}", e))?;
+
+        if let Some(cmd_path) = &*guard {
+            return Ok(cmd_path.to_path_buf());
+        }
+
+        let cmd_temp_path = self.create()?;
+
+        let path = cmd_temp_path.to_path_buf();
+        *guard = Some(cmd_temp_path);
+        Ok(path)
+    }
+
+    pub fn release(&self) {
+        if let Ok(mut guard) = self.cmd_path.lock() {
+            guard.take();
+        }
+    }
+
+    fn create(&self) -> Result<TempPath> {
+        let mut named_temp_file = NamedTempFile::with_prefix_in("test-helper-", &self.tmp_dir)?;
+
+        let file = named_temp_file.as_file_mut();
+
+        file.write_all(TEST_HELPER_BYTES)?;
+
+        let mut permissions = file.metadata()?.permissions();
+        permissions.set_mode(0o755);
+        file.set_permissions(permissions)?;
+
+        file.sync_all()?;
+
+        Ok(named_temp_file.into_temp_path())
+    }
+}
+
+#[derive(Debug)]
 pub struct GauntletEnv {
-    pub workspace_dir: BaseDir,
-    pub tmp_dir: &'static str,
-    pub mirage_cmd_path: &'static str,
-    pub test_helper_cmd_path: Option<&'static str>,
+    pub base_dir: BaseDir,
+    pub tmp_dir: PathBuf,
+    pub mirage_cmd_path: PathBuf,
+    pub test_helper: TestHelper,
     pub alpine_tar: AlpineTar,
-    pub alpine_index: AlpineCache,
+    pub alpine_cache: AlpineCache,
 }
 
 impl GauntletEnv {
     pub fn alpine(&self) -> &Alpine {
-        self.alpine_index.get(&self.alpine_tar)
+        self.alpine_cache.get(&self.alpine_tar)
     }
 
     pub fn cleanup(&self) {
-        self.alpine_index.clear();
+        self.alpine_cache.clear();
+        self.test_helper.release();
     }
 }
 
 #[derive(Debug)]
 pub struct GauntletTemp {
-    workspace_dir: BaseDir,
+    base_dir: BaseDir,
     keep: bool,
     tmp_dir: TempDir,
+    identity_mnt_dir_name_builder: FixedWidthCounter,
     run_dir_name_builder: FixedWidthCounter,
 }
 
@@ -84,7 +155,7 @@ impl Drop for GauntletTemp {
 
             eprintln!(
                 "Gauntlet temp dir preserved at: {}",
-                self.workspace_dir.relativize(self.tmp_dir.path()).display()
+                self.base_dir.relativize(self.tmp_dir.path()).display()
             );
         }
     }
@@ -92,8 +163,6 @@ impl Drop for GauntletTemp {
 
 impl GauntletTemp {
     pub fn new(env: &GauntletEnv) -> Result<Self> {
-        let base_tmp_dir = Path::new(env.tmp_dir);
-
         let current_time = time_format::now_ms().context("Failed to get current time")?;
 
         let formatted_time = time_format::strftime_ms_local("%y%m%d-%H%M%S-{ms}", current_time)
@@ -101,19 +170,22 @@ impl GauntletTemp {
 
         let tmp_dir = tempfile::Builder::new()
             .prefix(&format!("gauntlet-{}-", formatted_time))
-            .tempdir_in(base_tmp_dir)
+            .tempdir_in(&env.tmp_dir)
             .with_context(|| {
-                format!("Failed to create temp dir in '{}'", base_tmp_dir.display())
+                format!("Failed to create temp dir in '{}'", &env.tmp_dir.display())
             })?;
 
         let run_dir_name_builder = FixedWidthCounter::new("run", "", 3);
 
+        let identity_mnt_dir_name_builder = FixedWidthCounter::new("identity", "", 3);
+
         // FIXME: the idea was to relativize(tmp_dir.path()) for cleaner diagnostic output,
         // FIXME: but relative paths in mirage mount specs don't currently work
         Ok(Self {
-            workspace_dir: env.workspace_dir.clone(),
+            base_dir: env.base_dir.clone(),
             keep: false,
             tmp_dir,
+            identity_mnt_dir_name_builder,
             run_dir_name_builder,
         })
     }
@@ -153,10 +225,14 @@ impl GauntletTemp {
         self.create_mnt_dir(&tmp_dir_name)
     }
 
+    fn create_identity_mnt_dir(&mut self) -> PathBuf {
+        self.create_mnt_dir(self.identity_mnt_dir_name_builder.next())
+    }
+
     fn create_run_dir(&self) -> PathBuf {
         let run_dir = &self.create_dir(self.run_dir_name_builder.next());
 
-        self.workspace_dir.relativize(run_dir)
+        self.base_dir.relativize(run_dir)
     }
 }
 
@@ -171,7 +247,12 @@ pub struct Gauntlet<'a> {
 impl<'a> Gauntlet<'a> {
     pub fn new(env: &'a GauntletEnv) -> Self {
         let tmp = GauntletTemp::new(env)
-            .with_context(|| format!("Failed to create Gauntlet temp dir in: '{}'", env.tmp_dir))
+            .with_context(|| {
+                format!(
+                    "Failed to create Gauntlet temp dir in: '{}'",
+                    env.tmp_dir.display()
+                )
+            })
             .unwrap();
 
         let alpine = env.alpine();
@@ -571,10 +652,7 @@ impl<'a> Gauntlet<'a> {
     /// Returns the host path to the created directory.
     /// This is useful for testing transparent fallback behavior.
     pub fn add_tmp_identity_mount(&mut self, mode: MountMode) -> PathBuf {
-        static IDENTITY_MNT_NAME_BUILDER: FixedWidthCounter =
-            FixedWidthCounter::new("identity", "", 3);
-
-        let path = self.tmp.create_mnt_dir(IDENTITY_MNT_NAME_BUILDER.next());
+        let path = self.tmp.create_identity_mnt_dir();
 
         self.mounts.push(Mount {
             mount_point: path.clone(),
@@ -593,133 +671,165 @@ impl<'a> Gauntlet<'a> {
         self
     }
 
-    pub fn run_shell_script(&self, script: impl AsRef<str>) -> CommandStatusInspector {
+    pub fn run_shell_script(&'a self, script: impl AsRef<str>) -> CommandStatusInspector<'a> {
         self.run(CommandRunOptions::shell_script(script.as_ref()))
     }
 
-    pub fn run_test_helper(&self, args: impl AsRef<str>) -> CommandStatusInspector {
+    pub fn run_test_helper(&'a self, args: impl AsRef<str>) -> CommandStatusInspector<'a> {
         self.run(CommandRunOptions::test_helper(
             &self
                 .env
-                .test_helper_cmd_path
-                .expect("Expected test-helper command path to be set"),
+                .test_helper
+                .cmd_path()
+                .with_context(|| format!("Should have created a temporary test-helper"))
+                .unwrap()
+                .to_string_lossy()
+                .to_string(),
             args.as_ref(),
         ))
     }
 
-    pub fn run(&self, options: CommandRunOptions) -> CommandStatusInspector {
+    pub fn run(&'a self, options: CommandRunOptions) -> CommandStatusInspector<'a> {
         let run_tmp_dir = self.tmp.create_run_dir();
 
-        let stdout_path = run_tmp_dir.join("stdout.txt");
-        let stderr_path = run_tmp_dir.join("stderr.txt");
-        let log_path = run_tmp_dir.join("mirage.log");
+        let invocation = CommandInvocation {
+            run_tmp_dir,
+            mirage_cmd_path: self.env.mirage_cmd_path.clone(),
+            options,
+            mounts: self.mounts.iter().collect(),
+        };
 
-        let stdout_file = File::create_new(&stdout_path).unwrap();
-        let stderr_file = File::create_new(&stderr_path).unwrap();
+        invocation.run()
+    }
+}
 
-        let mut cmd = Command::new(self.env.mirage_cmd_path);
-        cmd.stdout(stdout_file);
-        cmd.stderr(stderr_file);
+pub struct CommandInvocation<'a> {
+    run_tmp_dir: PathBuf,
+    mirage_cmd_path: PathBuf,
+    options: CommandRunOptions,
+    mounts: Vec<&'a Mount>,
+}
 
-        const RUST_LOG: &str = "RUST_LOG";
-        const DEFAULT_RUST_LOG: &str = "info";
-        const LOG_FILE: &str = "LOG_FILE";
-        const RUST_BACKTRACE: &str = "RUST_BACKTRACE";
-
-        let mut env_vars = std::env::vars()
-            .filter(|(k, v)| {
-                !v.trim().is_empty() && (k == RUST_LOG || k == LOG_FILE || k == RUST_BACKTRACE)
-            })
-            .collect::<HashMap<_, _>>();
-
-        // Only set default RUST_LOG if not already provided in parent environment
-        if !env_vars.contains_key(RUST_LOG) {
-            env_vars.insert(RUST_LOG.into(), DEFAULT_RUST_LOG.into());
+impl<'a> CommandInvocation<'a> {
+    pub fn new(
+        run_tmp_dir: PathBuf,
+        mirage_cmd_path: PathBuf,
+        options: CommandRunOptions,
+        mounts: Vec<&'a Mount>,
+    ) -> Self {
+        Self {
+            run_tmp_dir,
+            mirage_cmd_path,
+            options,
+            mounts,
         }
-        env_vars
-            .entry(LOG_FILE.into())
-            .or_insert_with(|| log_path.to_string_lossy().into());
-        env_vars.entry(RUST_BACKTRACE.into()).or_insert("1".into());
+    }
 
+    pub fn run(self) -> CommandStatusInspector<'a> {
+        let mut cmd = Command::new(&self.mirage_cmd_path);
+
+        let log_path = self.run_tmp_dir.join("mirage.log");
+
+        let env_vars = self.build_env_vars(log_path);
         cmd.env_clear();
         cmd.envs(env_vars.clone());
 
-        let mounts = chain(self.mounts.clone(), options.mounts.clone()).collect::<Vec<_>>();
+        let mount_specs = chain(self.mounts.clone(), &self.options.mounts)
+            .flat_map(|mnt| mnt.cmd_mnt_arg_specs());
 
-        let mount_specs = mounts
-            .iter()
-            .flat_map(|mnt| mnt.cmd_mnt_arg_specs())
-            .collect::<Vec<_>>();
-
-        for mount_spec in &mount_specs {
+        for mount_spec in mount_specs {
             cmd.arg("-b");
             cmd.arg(mount_spec);
         }
 
-        cmd.arg(&options.cmd);
-        for arg in &options.args {
+        cmd.arg(&self.options.cmd);
+        for arg in &self.options.args {
             cmd.arg(arg);
         }
 
         let output = cmd
             .output()
-            .with_context(|| {
-                format!(
-                    "Failed to spawn/await {}",
-                    Path::new(cmd.get_program()).file_name().unwrap().display(),
-                )
-            })
+            .with_context(|| format!("Failed to execute {}", cmd.get_program().display()))
             .unwrap();
 
+        self.build_cmd_run_result(cmd, output)
+    }
+
+    fn build_env_vars(&self, log_path: PathBuf) -> HashMap<String, String> {
+        let mut env_vars = env::vars()
+            .filter(|(k, v)| {
+                !v.trim().is_empty() && (k == RUST_LOG || k == LOG_FILE || k == RUST_BACKTRACE)
+            })
+            .collect::<HashMap<_, _>>();
+
+        env_vars
+            .entry(RUST_LOG.into())
+            .or_insert(DEFAULT_RUST_LOG.into());
+
+        env_vars
+            .entry(LOG_FILE.into())
+            .or_insert_with(|| log_path.to_string_lossy().into());
+
+        env_vars.entry(RUST_BACKTRACE.into()).or_insert("1".into());
+
+        env_vars
+    }
+
+    fn build_cmd_run_result(self, cmd: Command, output: Output) -> CommandStatusInspector<'a> {
         let command = Path::new(cmd.get_program())
             .file_name()
-            .unwrap()
+            .expect("Command should have a filename")
             .to_string_lossy()
             .to_string();
 
         let args = cmd
             .get_args()
-            .map(|arg| arg.display().to_string())
+            .map(|arg| arg.to_string_lossy().to_string())
             .collect::<Vec<_>>();
 
-        let command_line = format!(
-            "{} {} {}",
-            env_vars
-                .iter()
-                .map(|(k, v)| format!("{}={}", k, quote_shell_like(v)))
-                .collect::<Vec<_>>()
-                .join(" "),
-            command,
-            pretty_print_command_line(&args)
-        );
+        let envs = cmd
+            .get_envs()
+            .flat_map(|(k, v)| v.map(|v| (k, v)))
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().to_string(),
+                    v.to_string_lossy().to_string(),
+                )
+            })
+            .collect::<HashMap<_, _>>();
 
-        let stdout_str = read_to_string(&stdout_path)
-            .with_context(|| format!("Failed to read stdout file: {:?}", &stdout_path))
-            .unwrap();
+        let stdout_str = String::from_utf8_lossy(&output.stdout);
+        let stderr_str = String::from_utf8_lossy(&output.stderr);
 
-        let stderr_str = read_to_string(&stderr_path)
-            .with_context(|| format!("Failed to read stderr file: {:?}", &stderr_path))
-            .unwrap();
-
-        let log_path = PathBuf::from(env_vars[LOG_FILE].clone());
+        let log_path = PathBuf::from(envs[LOG_FILE].clone());
 
         let log_str = read_to_string(&log_path)
             .with_context(|| format!("Failed to read log file: {:?}", log_path))
             .unwrap();
 
+        let stdout_path = self.run_tmp_dir.join("stdout.txt");
+        write(&stdout_path, &output.stdout)
+            .with_context(|| format!("Should write stdout to: '{}'", stdout_path.display()))
+            .unwrap();
+
+        let stderr_path = self.run_tmp_dir.join("stderr.txt");
+        write(&stderr_path, &output.stderr)
+            .with_context(|| format!("Should write stderr to: '{}'", stderr_path.display()))
+            .unwrap();
+
         let result = CommandResultInspector {
-            options,
-            mounts,
+            options: self.options,
+            mounts: self.mounts,
+            envs,
             command,
             args,
-            command_line,
             exit_code: output.status.code(),
             stdout: OutputInspector::new("STDOUT", stdout_str, stdout_path),
             stderr: OutputInspector::new("STDERR", stderr_str, stderr_path),
             log: OutputInspector::new("LOG", log_str, log_path),
         };
 
-        let summary_path = run_tmp_dir.join("summary.txt");
+        let summary_path = self.run_tmp_dir.join("summary.txt");
         write(summary_path.clone(), result.to_string())
             .with_context(|| format!("Failed to write summary to: {}", summary_path.display()))
             .unwrap();
@@ -730,6 +840,11 @@ impl<'a> Gauntlet<'a> {
         }
     }
 }
+
+const RUST_LOG: &'static str = "RUST_LOG";
+const DEFAULT_RUST_LOG: &'static str = "info";
+const LOG_FILE: &'static str = "LOG_FILE";
+const RUST_BACKTRACE: &'static str = "RUST_BACKTRACE";
 
 #[derive(Clone, Debug)]
 pub struct CommandRunOptions {

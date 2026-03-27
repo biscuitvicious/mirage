@@ -5,22 +5,23 @@ use crate::{CommandRunOptions, Mount, MountImplementation, OverlayInspector};
 use anyhow::Result;
 use regex::Regex;
 use std::{
+    collections::HashMap,
     fmt::Display,
     iter::chain,
     path::{Path, PathBuf},
 };
 
-use types::{quote_shell_like, truncate, truncating_join};
+use types::{pretty_print_command_line, quote_shell_like, truncate, truncating_join};
 
 #[must_use = "Command exit status must be verified with .ok(), .err(), or .exit()"]
 #[derive(Clone, Debug)]
-pub struct CommandStatusInspector {
+pub struct CommandStatusInspector<'a> {
     pub exit_code: Option<i32>,
-    pub result: CommandResultInspector,
+    pub result: CommandResultInspector<'a>,
 }
 
-impl CommandStatusInspector {
-    pub fn ok(self) -> CommandResultInspector {
+impl<'a> CommandStatusInspector<'a> {
+    pub fn ok(self) -> CommandResultInspector<'a> {
         match self.exit_code {
             Some(0) => self.result,
             Some(exit_code) => panic!(
@@ -34,7 +35,7 @@ impl CommandStatusInspector {
         }
     }
 
-    pub fn err(self) -> CommandResultInspector {
+    pub fn err(self) -> CommandResultInspector<'a> {
         match self.exit_code {
             Some(0) => panic!(
                 "Expected command to fail, but exit code was: 0\n{}",
@@ -48,7 +49,7 @@ impl CommandStatusInspector {
         }
     }
 
-    pub fn exit(self, expected_exit_code: i32) -> CommandResultInspector {
+    pub fn exit(self, expected_exit_code: i32) -> CommandResultInspector<'a> {
         assert_ne!(0, expected_exit_code, "Expected exit code must be nonzero");
 
         match self.exit_code {
@@ -160,25 +161,25 @@ impl<'a> OutputContent<'a> {
 }
 
 #[derive(Clone, Debug)]
-pub struct CommandResultInspector {
+pub struct CommandResultInspector<'a> {
     pub options: CommandRunOptions,
-    pub mounts: Vec<Mount>,
+    pub mounts: Vec<&'a Mount>,
+    pub envs: HashMap<String, String>,
     pub command: String,
     pub args: Vec<String>,
-    pub command_line: String,
     pub exit_code: Option<i32>,
     pub stdout: OutputInspector,
     pub stderr: OutputInspector,
     pub log: OutputInspector,
 }
 
-impl Display for CommandResultInspector {
+impl Display for CommandResultInspector<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
             "RUN: {}\nCMD:\n  $ {}\n{}{}{}",
             self.format_run(),
-            truncate(&self.command_line, Self::MAX_CMD_LENGTH, "..."),
+            truncate(&self.format_command_line(), Self::MAX_CMD_LENGTH, "..."),
             self.stdout,
             self.stderr,
             self.log,
@@ -186,7 +187,7 @@ impl Display for CommandResultInspector {
     }
 }
 
-impl CommandResultInspector {
+impl<'a> CommandResultInspector<'a> {
     const MAX_RUN_LENGTH: usize = 100;
     const MAX_CMD_LENGTH: usize = 1024;
 
@@ -207,6 +208,22 @@ impl CommandResultInspector {
         );
 
         format!("{} # -> exit: {}", formatted_run, formatted_exit_code)
+    }
+
+    fn format_command_line(&self) -> String {
+        let formatted_envs = self
+            .envs
+            .iter()
+            .map(|(k, v)| format!("{}={}", k, quote_shell_like(v)))
+            .collect::<Vec<_>>()
+            .join(" ");
+
+        format!(
+            "{} {} {}",
+            formatted_envs,
+            self.command,
+            pretty_print_command_line(&self.args)
+        )
     }
 
     pub fn stdout<F>(self, block: F) -> Self
@@ -268,8 +285,9 @@ impl CommandResultInspector {
         F: FnOnce(OverlayInspector) -> Result<()>,
     {
         let mount_point_path = Path::new(mount_point);
-        let mount = self
-            .mounts
+
+        let mounts = self.mounts();
+        let mount = mounts
             .iter()
             .find(|m| m.mount_point == mount_point_path)
             .expect(&format!(
@@ -293,6 +311,14 @@ impl CommandResultInspector {
         }
 
         self
+    }
+
+    fn mounts(&'a self) -> Vec<&'a Mount> {
+        chain(
+            self.mounts.clone(),
+            self.options.mounts.iter().collect::<Vec<_>>(),
+        )
+        .collect::<Vec<_>>()
     }
 
     pub fn contains(self, substring: &str) -> Self {

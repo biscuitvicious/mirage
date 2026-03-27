@@ -1,21 +1,22 @@
+use anyhow::{Context, Result, bail};
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
     process::Command,
     sync::{Mutex, OnceLock},
 };
-
-use anyhow::{Context, Result, bail};
 use tempfile::TempDir;
 
-pub const ALPINE_AARCH64_TAR_PATH: &'static str = concat!(
+#[cfg(target_arch = "aarch64")]
+pub const ALPINE_TAR_PATH: &'static str = concat!(
     env!("CARGO_MANIFEST_DIR"),
-    "/assets/alpine-minirootfs-3.23.2-aarch64.tar.gz"
+    "/assets/readonly-alpine-minirootfs-3.23.2-aarch64.tar.gz"
 );
 
-pub const ALPINE_X86_64_TAR_PATH: &'static str = concat!(
+#[cfg(target_arch = "x86_64")]
+pub const ALPINE_TAR_PATH: &'static str = concat!(
     env!("CARGO_MANIFEST_DIR"),
-    "/assets/alpine-minirootfs-3.23.2-x86_64.tar.gz"
+    "/assets/readonly-alpine-minirootfs-3.23.2-x86_64.tar.gz"
 );
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -30,7 +31,7 @@ impl AlpineTar {
         }
     }
 
-    pub fn install_in_tmp_dir_of(&self, tmp_dir: impl AsRef<Path>) -> Result<TempDir> {
+    pub fn install_in_tmp_dir_of(&self, tmp_dir: impl AsRef<Path>) -> Result<Alpine> {
         let tmp_dir = tmp_dir.as_ref();
 
         let new_tmp_dir = tempfile::Builder::new()
@@ -40,7 +41,7 @@ impl AlpineTar {
 
         self.install_in(new_tmp_dir.path())?;
 
-        Ok(new_tmp_dir)
+        Ok(Alpine::new(new_tmp_dir))
     }
 
     pub fn install_in(&self, target_dir: impl AsRef<Path>) -> Result<()> {
@@ -116,11 +117,9 @@ impl AlpineCache {
         let cell = unsafe { &*cell_ptr };
 
         cell.get_or_init(|| {
-            let tmp_dir = alpine_tar
+            alpine_tar
                 .install_in_tmp_dir_of(&self.tmp_dir)
-                .expect("Failed to initialize Alpine rootfs");
-
-            Alpine::new(tmp_dir)
+                .expect("Failed to initialize Alpine rootfs")
         })
     }
 

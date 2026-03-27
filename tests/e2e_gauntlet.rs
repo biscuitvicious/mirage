@@ -15,33 +15,7 @@ use gauntlet::{
     *,
 };
 
-const WORKSPACE_DIR: &'static str = env!("CARGO_WORKSPACE_DIR");
-const TMP_DIR: &'static str = env!("CARGO_TARGET_TMPDIR");
-const MIRAGE_CMD_PATH: &'static str = env!("CARGO_BIN_EXE_mirage");
-
-#[cfg(target_arch = "aarch64")]
-const TEST_HELPER_BIN: &'static str = concat!(
-    env!("CARGO_WORKSPACE_DIR"),
-    "/test-harness/test-helper/target/aarch64-unknown-linux-musl/debug/test-helper"
-);
-
-#[cfg(target_arch = "x86_64")]
-const TEST_HELPER_CMD_PATH: &'static str = concat!(
-    env!("CARGO_WORKSPACE_DIR"),
-    "/test-harness/test-helper/target/x86_64-unknown-linux-musl/debug/test-helper"
-);
-
-#[cfg(target_arch = "aarch64")]
-const ALPINE_TAR_PATH: &'static str = alpine::ALPINE_AARCH64_TAR_PATH;
-
-#[cfg(target_arch = "x86_64")]
-const ALPINE_TAR_PATH: &'static str = alpine::ALPINE_X86_64_TAR_PATH;
-
-const WORKSPACE_BASE_DIR: BaseDir = BaseDir {
-    path: WORKSPACE_DIR,
-};
-
-static GAUNTLET_ENV: LazyLock<GauntletEnv> = LazyLock::new(|| {
+static GAUNTLET_ENV: LazyLock<GauntletEnv> = LazyLock::new(|| -> GauntletEnv {
     extern "C" fn cleanup_gauntlet() {
         GAUNTLET_ENV.cleanup();
     }
@@ -50,13 +24,19 @@ static GAUNTLET_ENV: LazyLock<GauntletEnv> = LazyLock::new(|| {
         libc::atexit(cleanup_gauntlet);
     }
 
+    const BASE_DIR: &str = env!("CARGO_WORKSPACE_DIR");
+    const TMP_DIR: &str = env!("CARGO_TARGET_TMPDIR");
+    const MIRAGE_CMD_PATH: &str = env!("CARGO_BIN_EXE_mirage");
+    const TEST_HELPER_TMP_DIR: &str = "/dev/shm";
+    const ALPINE_ROOTFS_TMP_DIR: &str = "/dev/shm";
+
     GauntletEnv {
-        workspace_dir: WORKSPACE_BASE_DIR,
-        tmp_dir: TMP_DIR,
-        mirage_cmd_path: MIRAGE_CMD_PATH,
-        test_helper_cmd_path: Some(TEST_HELPER_CMD_PATH),
-        alpine_tar: AlpineTar::new(ALPINE_TAR_PATH),
-        alpine_index: AlpineCache::new("/dev/shm"),
+        base_dir: BaseDir::new(BASE_DIR),
+        tmp_dir: TMP_DIR.into(),
+        mirage_cmd_path: MIRAGE_CMD_PATH.into(),
+        test_helper: TestHelper::new(TEST_HELPER_TMP_DIR),
+        alpine_tar: AlpineTar::new(alpine::ALPINE_TAR_PATH),
+        alpine_cache: AlpineCache::new(ALPINE_ROOTFS_TMP_DIR),
     }
 });
 
