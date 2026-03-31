@@ -172,7 +172,18 @@ impl Executor {
                 }
 
                 if !output.status.success() {
-                    bail!("shell command exited with code {:?}", output.status.code());
+                    let error_msg = format!(
+                        "shell command exited with code {:?}",
+                        output
+                            .status
+                            .code()
+                            .map_or("[killed]".to_string(), |c| c.to_string())
+                    );
+                    if prefix_output {
+                        results.push(format!("{}: {}", thread_name, error_msg));
+                    } else {
+                        results.push(error_msg);
+                    }
                 }
             }
         }

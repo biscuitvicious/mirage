@@ -104,20 +104,28 @@ fn test_shell_spawn_threaded(#[case] gauntlet: Gauntlet) -> Result<()> {
 
 #[apply(gauntlet_test)]
 fn test_threading_stress(#[case] gauntlet: Gauntlet) -> Result<()> {
-    // Run 10 threads doing 'ls /'
-    gauntlet
-        .run_test_helper("-p --threads 10 --script \"ls /\"")
-        .ok()
-        .stdout(|o| o.contains("group-1|thread-01:"))
-        .stdout(|o| o.contains("group-1|thread-02:"))
-        .stdout(|o| o.contains("group-1|thread-03:"))
-        .stdout(|o| o.contains("group-1|thread-04:"))
-        .stdout(|o| o.contains("group-1|thread-05:"))
-        .stdout(|o| o.contains("group-1|thread-06:"))
-        .stdout(|o| o.contains("group-1|thread-07:"))
-        .stdout(|o| o.contains("group-1|thread-08:"))
-        .stdout(|o| o.contains("group-1|thread-09:"))
-        .stdout(|o| o.contains("group-1|thread-10:"));
+    let n_threads = 10;
+
+    // Run many threads doing 'ls' on the root directory
+    let result = gauntlet
+        .run_test_helper(format!(
+            "-p --threads {n_threads} --script \"ls -a1d /.mirage /bin /etc\""
+        ))
+        .ok();
+
+    assert_eq!(result.stderr.text, "");
+
+    let mut lines = result.stdout.lines();
+    lines.sort_by_key(|&l| l.splitn(2, ':').next().unwrap());
+
+    let mut expected_lines = Vec::new();
+    for i in 1..=n_threads {
+        expected_lines.push(format!("group-1|thread-{:02}: /.mirage", i));
+        expected_lines.push(format!("group-1|thread-{:02}: /bin", i));
+        expected_lines.push(format!("group-1|thread-{:02}: /etc", i));
+    }
+
+    assert_eq!(lines, expected_lines);
 
     Ok(())
 }
