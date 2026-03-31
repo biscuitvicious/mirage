@@ -497,6 +497,21 @@ fn test_dry_run_threaded() {
 }
 
 #[test]
+fn test_multithreaded_shell_stress() {
+    // Run 10 threads each doing an 'ls'
+    let (ok, stdout, _) = run(&["-p", "-t", "10", "-s", "ls /"]);
+    assert!(ok);
+
+    // Verify we see output from all 10 threads
+    for i in 1..=10 {
+        assert!(
+            stdout.contains(&format!("group-1|thread-{:02}:", i)),
+            "Missing output from thread {}",
+            i
+        );
+    }
+}
+#[test]
 fn test_output_to_file() {
     let dir = tempfile::tempdir().unwrap();
     let out_file = dir.path().join("out.txt");

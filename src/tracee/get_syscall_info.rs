@@ -192,7 +192,7 @@ pub fn get_syscall_info(pid: Pid) -> nix::Result<ptrace_syscall_info> {
     };
 
     if ret < 0 {
-        // TODO: Is ret == -errno so we can use Errno:from_raw(-ret as i32) instead?
+        // FIXME: Is ret == -errno so we can use Errno:from_raw(-ret as i32) instead?
         Err(Errno::last())
     } else {
         Ok(unsafe { info.assume_init() })

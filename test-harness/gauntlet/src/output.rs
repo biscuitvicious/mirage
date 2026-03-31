@@ -1,4 +1,4 @@
-use crate::{Mount, MountImplementation, OverlayInspector, command::CommandRunOptions};
+use crate::{Mount, MountImplementation, OverlayInspector, command::Run};
 
 use anyhow::Result;
 use regex::Regex;
@@ -160,7 +160,7 @@ impl<'a> OutputContent<'a> {
 
 #[derive(Clone, Debug)]
 pub struct CommandResultInspector<'a> {
-    pub options: CommandRunOptions,
+    pub options: Run,
     pub mounts: Vec<&'a Mount>,
     pub envs: HashMap<String, String>,
     pub command: String,

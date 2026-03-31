@@ -17,11 +17,11 @@ use crate::routines::Routine;
   # Run fstat directly
   test-helper fstat /tmp/file.txt
 
-  # Run interleaved scripts and routines
-  test-helper --script \"echo start\" --routine \"fstat /tmp/file.txt\"
+  # Run interleaved scripts and routines with thread prefixing
+  test-helper --prefix-output --script \"echo start\" --routine \"fstat /tmp/file.txt\"
 
-  # Run routines in parallel (7 threads)
-  test-helper --threads 7 --routine \"access /tmp/data 4\"",
+  # Run routines in parallel (7 threads) with thread prefixing
+  test-helper -p --threads 7 --routine \"access /tmp/data 4\"",
     arg_required_else_help = true
 )]
 pub struct AppArgs {
@@ -32,6 +32,10 @@ pub struct AppArgs {
     /// Print the execution plan without actually performing any operations.
     #[arg(short = 'n', long = "dry-run")]
     pub dry_run: bool,
+
+    /// Prefix all output lines with the thread name.
+    #[arg(short = 'p', long = "prefix-output")]
+    pub prefix_output: bool,
 
     #[command(flatten)]
     pub plan_args: PlanArgs,
@@ -328,6 +332,7 @@ mod tests {
             AppArgs {
                 output: None,
                 dry_run: false,
+                prefix_output: false,
                 help_subcommand: None,
                 plan_args: PlanArgs {
                     args: vec!["fstat".to_string(), "/tmp/test.txt".to_string()],
@@ -350,6 +355,7 @@ mod tests {
             AppArgs {
                 output: None,
                 dry_run: false,
+                prefix_output: false,
                 help_subcommand: None,
                 plan_args: PlanArgs {
                     args: vec!["fstat".to_string(), "/tmp/test.txt".to_string()],
@@ -372,6 +378,7 @@ mod tests {
             AppArgs {
                 output: None,
                 dry_run: false,
+                prefix_output: false,
                 help_subcommand: None,
                 plan_args: PlanArgs {
                     routines: vec!["fstat /tmp/test.txt".to_string()],
@@ -394,6 +401,7 @@ mod tests {
             AppArgs {
                 output: None,
                 dry_run: false,
+                prefix_output: false,
                 help_subcommand: None,
                 plan_args: PlanArgs {
                     routines: vec!["access /tmp/test.txt 4".to_string()],
@@ -416,6 +424,7 @@ mod tests {
             AppArgs {
                 output: None,
                 dry_run: false,
+                prefix_output: false,
                 help_subcommand: None,
                 plan_args: PlanArgs {
                     routines: vec!["ebadf openat".to_string(), "ebadf unlinkat".to_string()],
@@ -447,6 +456,7 @@ mod tests {
             AppArgs {
                 output: None,
                 dry_run: false,
+                prefix_output: false,
                 help_subcommand: None,
                 plan_args: PlanArgs {
                     threads: vec![7],
@@ -486,6 +496,7 @@ mod tests {
             AppArgs {
                 output: None,
                 dry_run: false,
+                prefix_output: false,
                 help_subcommand: None,
                 plan_args: PlanArgs {
                     threads: vec![7],
@@ -541,6 +552,7 @@ mod tests {
             AppArgs {
                 output: None,
                 dry_run: false,
+                prefix_output: false,
                 help_subcommand: None,
                 plan_args: PlanArgs {
                     threads: vec![7, 3],

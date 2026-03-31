@@ -37,8 +37,7 @@ impl ThreadingDispatch {
         for (i, group) in plan.groups.iter().enumerate() {
             let prefix = group_prefix(i + 1);
             if group.threads == 0 {
-                let mut out_lock = out.lock().unwrap();
-                self.run_inline(&mut *out_lock, prefix, group)?;
+                self.run_inline(Arc::clone(&out), prefix, group)?;
             }
         }
 
@@ -76,9 +75,7 @@ impl ThreadingDispatch {
                     .name(thread_name.clone())
                     .spawn(move || -> Result<()> {
                         for exec in &sequence {
-                            // By-line (or per-exec) synchronization using the Mutex lock
-                            let mut out_lock = out.lock().unwrap();
-                            executor.run(&thread_name, exec, &mut *out_lock)?;
+                            executor.run(&thread_name, exec, &out)?;
                         }
                         Ok(())
                     })?;
@@ -88,11 +85,16 @@ impl ThreadingDispatch {
         Ok(join_handles)
     }
 
-    fn run_inline<W: Write>(&self, out: &mut W, group_prefix: String, group: &Group) -> Result<()> {
+    fn run_inline<W: Write + Send + 'static>(
+        &self,
+        out: Arc<Mutex<W>>,
+        group_prefix: String,
+        group: &Group,
+    ) -> Result<()> {
         let thread_name = format!("{}|main", group_prefix);
 
         for exec in &group.sequence {
-            self.executor.run(&thread_name, exec, out)?;
+            self.executor.run(&thread_name, exec, &out)?;
         }
         Ok(())
     }
@@ -102,38 +104,79 @@ impl ThreadingDispatch {
 #[derive(Debug, Clone, Copy)]
 pub enum Executor {
     DryRun,
-    Live,
+    Live { prefix_output: bool },
 }
 
 impl Executor {
-    fn run<W: Write>(&self, thread_name: &str, exec: &Exec, out: &mut W) -> Result<()> {
+    fn run<W: Write + Send + 'static>(
+        &self,
+        thread_name: &str,
+        exec: &Exec,
+        out: &Arc<Mutex<W>>,
+    ) -> Result<()> {
         match self {
             Executor::DryRun => {
                 let exec_spec = match exec {
                     Exec::Routine(routine) => format!("@{}", routine),
                     Exec::Shell { script } => format!("sh -c {}", quote_shell_arg(script)),
                 };
-                writeln!(out, "{}: {}", thread_name, exec_spec)?;
+                let mut out_lock = out.lock().unwrap();
+                writeln!(out_lock, "{}: {}", thread_name, exec_spec)?;
             }
-            Executor::Live => self.run_live(exec, out)?,
+            Executor::Live { prefix_output } => {
+                // Perform the potentially long-running operation WITHOUT holding the lock
+                let lines = self.run_live_captured(thread_name, exec, *prefix_output)?;
+
+                // Now lock and write everything at once
+                let mut out_lock = out.lock().unwrap();
+                for line in lines {
+                    writeln!(out_lock, "{}", line)?;
+                }
+            }
         }
 
         Ok(())
     }
 
-    fn run_live<W: Write>(&self, exec: &Exec, out: &mut W) -> Result<()> {
+    fn run_live_captured(
+        &self,
+        thread_name: &str,
+        exec: &Exec,
+        prefix_output: bool,
+    ) -> Result<Vec<String>> {
+        let mut results = Vec::new();
         match exec {
-            Exec::Routine(routine) => routine.run(out)?,
+            Exec::Routine(routine) => {
+                let mut buf = Vec::new();
+                routine.run(&mut buf)?;
+                let output = String::from_utf8_lossy(&buf);
+                for line in output.lines() {
+                    if prefix_output {
+                        results.push(format!("{}: {}", thread_name, line));
+                    } else {
+                        results.push(line.to_string());
+                    }
+                }
+            }
             Exec::Shell { script } => {
-                let output = Command::new("sh").arg("-c").arg(script).output()?;
-                out.write_all(&output.stdout)?;
-                out.write_all(&output.stderr)?;
+                let output = Command::new("/bin/sh").arg("-c").arg(script).output()?;
+
+                let combined = [output.stdout, output.stderr].concat();
+                let output_str = String::from_utf8_lossy(&combined);
+                for line in output_str.lines() {
+                    if prefix_output {
+                        results.push(format!("{}: {}", thread_name, line));
+                    } else {
+                        results.push(line.to_string());
+                    }
+                }
+
                 if !output.status.success() {
                     bail!("shell command exited with code {:?}", output.status.code());
                 }
             }
         }
-        Ok(())
+        Ok(results)
     }
 }
 

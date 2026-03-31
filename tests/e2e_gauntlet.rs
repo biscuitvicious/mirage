@@ -1,4 +1,4 @@
-use anyhow::{Result, anyhow};
+use anyhow::{anyhow, Result};
 use rstest::rstest;
 use rstest_reuse::{self, *};
 use std::{
@@ -1906,12 +1906,41 @@ fn test_stat_overlay_mount_ancestors(#[case] gauntlet: Gauntlet) -> Result<()> {
 
 #[apply(gauntlet_test)]
 fn test_direct_command(#[case] gauntlet: Gauntlet) -> Result<()> {
-    use gauntlet::command::CommandRunOptions;
-
     gauntlet
-        .run(CommandRunOptions::new("/bin/ls", vec!["-la", "/"]))
+        .run_command("/bin/ls", vec!["-la", "/"])
         .ok()
         .stdout(|o| o.contains_all(&["bin", "etc"]));
+
+    Ok(())
+}
+
+#[apply(gauntlet_test)]
+fn test_ls_root_with_extra_mount(#[case] gauntlet: Gauntlet) -> Result<()> {
+    // Add a mount into a sub-path of .mirage to trigger virtual ancestor creation
+    let gauntlet = gauntlet.with_bind_mount("/.mirage/etc", "/etc", MountMode::ReadOnly);
+
+    // 1. Verify ls / sees the virtual ancestor .mirage
+    gauntlet
+        .run_command("/bin/ls", vec!["-1a", "/"])
+        .ok()
+        .stdout(|o| o.contains_all(&[".mirage", "bin", "etc"]));
+
+    // 2. Verify ls /.mirage sees the mount point etc
+    gauntlet
+        .run_command("/bin/ls", vec!["-1", "/.mirage"])
+        .ok()
+        .stdout(|o| o.contains("etc"));
+
+    // 3. Verify ls /.mirage/etc sees the contents of etc
+    gauntlet
+        .run_command("/bin/ls", vec!["-1", "/.mirage/etc"])
+        .ok()
+        .stdout(|o| o.contains("hostname"));
+
+    // 4. Verify cat /.mirage/etc/hostname reads a regular file through the mount
+    gauntlet
+        .run_command("/bin/cat", vec!["/.mirage/etc/hostname"])
+        .ok();
 
     Ok(())
 }

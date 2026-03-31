@@ -57,7 +57,9 @@ fn build_dispatch(app_args: &parse::AppArgs) -> ThreadingDispatch {
     let executor = if app_args.dry_run {
         Executor::DryRun
     } else {
-        Executor::Live
+        Executor::Live {
+            prefix_output: app_args.prefix_output,
+        }
     };
 
     ThreadingDispatch { executor }

@@ -16,6 +16,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use syscalls::Sysno::{self, *};
 use tracing::{debug, debug_span, error, info, trace, warn};
+use util::format::Hex;
 
 use crate::{
     Data, Service,
@@ -99,6 +100,7 @@ pub struct VirtualEnvironment {
     pub getcwd_state: Option<(u64, u64)>,
     pub pending_suppression: Option<(Sysno, Result<u64, u64>)>,
     pub fd_paths: HashMap<u64, PathBuf>,
+    pub synthetic_fds: HashSet<u64>,
     /// Pending open tracking: (guest_path, host_path) - stores both to check if directory at exit
     pub pending_open_path: Option<(PathBuf, PathBuf)>,
     pub pending_chdir_path: Option<PathBuf>,
@@ -131,6 +133,7 @@ impl VirtualEnvironment {
             getcwd_state: None,
             pending_suppression: None,
             fd_paths: HashMap::new(),
+            synthetic_fds: HashSet::new(),
             pending_open_path: None,
             pending_chdir_path: None,
             getdents_state: None,
@@ -219,6 +222,7 @@ impl VirtualEnvironment {
         Self {
             cwd: parent.cwd.clone(),
             fd_paths: parent.fd_paths.clone(),
+            synthetic_fds: parent.synthetic_fds.clone(),
             cwd_dirty: false,
             fd_dirty: HashSet::new(),
             fd_dirty_ranges: Vec::new(),
@@ -234,6 +238,7 @@ pub struct ProcessContext {
     pub pending_signals: VecDeque<Signal>,
     pub scratch_area: Option<TracerScratchArea>,
     pub last_syscall_entry: Option<SyscallDefinition>,
+    pub boundary: Option<SyscallBoundary>,
     pub env: VirtualEnvironment,
 }
 
@@ -245,6 +250,7 @@ impl ProcessContext {
             pending_signals: VecDeque::new(),
             scratch_area: None,
             last_syscall_entry: None,
+            boundary: None,
             env: VirtualEnvironment::new(),
         }
     }
@@ -496,6 +502,7 @@ impl Hypervisor {
                 let (sysno, result) = match syscall_info {
                     SyscallInfo::SyscallEntry { syscall, .. } => {
                         ctx.last_syscall_entry = Some(syscall);
+                        ctx.boundary = Some(SyscallBoundary::Entry);
                         let no = match syscall.try_sysno() {
                             Some(no) => no,
                             None => {
@@ -506,6 +513,7 @@ impl Hypervisor {
                         (no, None)
                     }
                     SyscallInfo::SyscallExit { result, .. } => {
+                        ctx.boundary = Some(SyscallBoundary::Exit);
                         let no = match ctx.last_syscall_entry.as_ref().and_then(|s| s.try_sysno()) {
                             Some(no) => no,
                             None => {
@@ -987,7 +995,88 @@ impl Hypervisor {
             }
         }
 
-        // --- 8. STAT VIRTUALIZATION ---
+        // --- 8. DUP VIRTUALIZATION ---
+        #[cfg(target_arch = "x86_64")]
+        let is_dup_op = sysno == dup || sysno == dup2 || sysno == dup3;
+        #[cfg(target_arch = "aarch64")]
+        let is_dup_op = sysno == dup || sysno == dup3;
+
+        if is_dup_op {
+            let regs = ctx.tracee.registers.entry.load()?;
+            let old_fd = regs.syscall.args[0];
+            if ctx.env.synthetic_fds.contains(&old_fd) {
+                let target_fd = match sysno {
+                    #[cfg(target_arch = "x86_64")]
+                    dup2 | dup3 => Some(regs.syscall.args[1]),
+                    #[cfg(target_arch = "aarch64")]
+                    dup3 => Some(regs.syscall.args[1]),
+                    _ => None,
+                };
+
+                let new_fd = if let Some(fd) = target_fd {
+                    fd
+                } else {
+                    // Find lowest unused fd for the new one
+                    (3..)
+                        .find(|&fd| !ctx.env.fd_paths.contains_key(&(fd as u64)))
+                        .unwrap_or(3) as u64
+                };
+
+                // Propagate synthetic state
+                if let Some(path) = ctx.env.fd_paths.get(&old_fd).cloned() {
+                    ctx.env.fd_paths.insert(new_fd, path);
+                    ctx.env.synthetic_fds.insert(new_fd);
+                    info!(old_fd, new_fd, %sysno, "DUP: Virtualizing synthetic FD duplication");
+                    ctx.suppress_syscall(sysno, Ok(new_fd))?;
+                    return Ok(());
+                }
+            }
+        }
+
+        if sysno == fcntl {
+            let regs = ctx.tracee.registers.entry.load()?;
+            let old_fd = regs.syscall.args[0];
+            let cmd = regs.syscall.args[1] as i32;
+            let is_dup = cmd == libc::F_DUPFD || cmd == libc::F_DUPFD_CLOEXEC;
+
+            if is_dup && ctx.env.synthetic_fds.contains(&old_fd) {
+                let min_fd = regs.syscall.args[2];
+                let new_fd = (min_fd..)
+                    .find(|&fd| !ctx.env.fd_paths.contains_key(&fd))
+                    .unwrap_or(min_fd);
+
+                if let Some(path) = ctx.env.fd_paths.get(&old_fd).cloned() {
+                    ctx.env.fd_paths.insert(new_fd, path);
+                    ctx.env.synthetic_fds.insert(new_fd);
+                    info!(
+                        old_fd,
+                        new_fd, "FCNTL: Virtualizing synthetic FD duplication"
+                    );
+                    ctx.suppress_syscall(sysno, Ok(new_fd))?;
+                    return Ok(());
+                }
+            }
+        }
+
+        // --- 8b. CLOSE VIRTUALIZATION ---
+        if sysno == close {
+            let regs = ctx.tracee.registers.entry.load()?;
+            let fd = regs.syscall.args[0];
+            if ctx.env.synthetic_fds.contains(&fd) {
+                debug!(fd, "CLOSE: Suppressing close for synthetic FD");
+                // Clean up state immediately for synthetic FDs since they are suppressed
+                ctx.env.fd_dirty.insert(fd);
+                if ctx.env.fd_paths.remove(&fd).is_some() {
+                    self.vfs.close_readdir_session(ctx.pid, fd);
+                }
+                ctx.env.synthetic_fds.remove(&fd);
+
+                ctx.suppress_syscall(sysno, Ok(0))?;
+                return Ok(());
+            }
+        }
+
+        // --- 9. STAT VIRTUALIZATION ---
         #[cfg(target_arch = "x86_64")]
         let (is_stat, fstatat_nr) = (
             sysno == stat || sysno == lstat || sysno == fstat || sysno == newfstatat,
@@ -1041,6 +1130,7 @@ impl Hypervisor {
                 // debuggers or tracers watching the guest process.
                 r.syscall.set_sysno(original_sysno);
             })?;
+            return Ok(());
         }
 
         // PENDING MMAP INJECTION: if we previously scheduled an mmap, handle it now.
@@ -1228,13 +1318,14 @@ impl Hypervisor {
         }
 
         // FD TRACKING (Cleanup)
-        if sysno == close
-            && let Ok(0) = info_result
-        {
+        if sysno == close {
             let fd = entry_args[0];
-            ctx.env.fd_dirty.insert(fd);
-            if ctx.env.fd_paths.remove(&fd).is_some() {
-                self.vfs.close_readdir_session(ctx.pid, fd);
+            if let Ok(0) = info_result {
+                ctx.env.fd_dirty.insert(fd);
+                if ctx.env.fd_paths.remove(&fd).is_some() {
+                    self.vfs.close_readdir_session(ctx.pid, fd);
+                }
+                ctx.env.synthetic_fds.remove(&fd);
             }
         }
 
@@ -1288,6 +1379,7 @@ impl Hypervisor {
                     .collect();
                 for fd in to_remove {
                     ctx.env.fd_paths.remove(&fd);
+                    ctx.env.synthetic_fds.remove(&fd);
                     self.vfs.close_readdir_session(ctx.pid, fd);
                 }
             }
@@ -1421,7 +1513,10 @@ impl Hypervisor {
         let regs = ctx.tracee.registers.entry.load()?;
         let path_ptr = regs.syscall.args[rule.arg_idx];
         if path_ptr == 0 {
-            debug!(rule.arg_idx, "NULL path ptr for auto-resolving. Ignoring");
+            debug!(
+                rule.arg_idx,
+                "Null path ptr for auto-resolve; skipping injection"
+            );
             return Ok(());
         }
 
@@ -1429,7 +1524,7 @@ impl Hypervisor {
         if original_path.is_empty() {
             debug!(
                 rule.arg_idx,
-                "EMPTY path ptr for auto-resolving. Skipping injection"
+                "Empty path ptr for auto-resolve; skipping injection"
             );
             return Ok(());
         }
@@ -1456,7 +1551,7 @@ impl Hypervisor {
             let mode = regs.syscall.args[2];
             if (mode & libc::W_OK as u64) != 0 {
                 debug!("Using CheckWrite for {} W_OK check", sysno);
-                rule.access = crate::tracer::vfs::FsOp::CheckWrite;
+                rule.access = FsOp::CheckWrite;
             }
         }
 
@@ -1487,7 +1582,7 @@ impl Hypervisor {
         // This check works regardless of whether the path physically exists.
         // We only block Delete ops (rmdir, unlinkat) - read ops like stat should pass through
         // so tools like 'mv' can check if the source exists before attempting rename.
-        if rule.access == crate::tracer::vfs::FsOp::Delete
+        if rule.access == FsOp::Delete
             && (self.vfs.is_path_mount_point(&guest_path)
                 || self.vfs.is_ancestor_of_mount(&guest_path))
         {
@@ -1503,7 +1598,7 @@ impl Hypervisor {
             .vfs
             .resolve(&guest_path, rule.access, rule.symlinks, Some(ctx.pid));
 
-        let resolved_path = match res {
+        let resolved = match res {
             Ok(p) => p,
             Err(e) => {
                 // Map VFS errors to proper errno values for the guest.
@@ -1516,7 +1611,7 @@ impl Hypervisor {
             }
         };
 
-        if rule.access == crate::tracer::vfs::FsOp::CheckWrite {
+        if rule.access == FsOp::CheckWrite {
             #[cfg(target_arch = "x86_64")]
             let mode = if sysno == access {
                 regs.syscall.args[1]
@@ -1550,7 +1645,7 @@ impl Hypervisor {
                 0
             };
 
-            let c_path = match CString::new(resolved_path.host_path.as_os_str().as_bytes()) {
+            let c_path = match CString::new(resolved.host_path.as_os_str().as_bytes()) {
                 Ok(p) => p,
                 Err(_) => {
                     ctx.suppress_syscall(sysno, Err(libc::EINVAL as u64))?;
@@ -1570,9 +1665,9 @@ impl Hypervisor {
             return Ok(());
         }
 
-        info!(?resolved_path, "PATH RESOLVED");
+        info!(syscall = %sysno, ?resolved, "Path resolved");
 
-        if resolved_path.suppress_syscall {
+        if resolved.suppress_syscall {
             // For stat-like syscalls, we need to inject fake stat data, not just return 0
             #[cfg(target_arch = "x86_64")]
             let is_stat = matches!(sysno, stat | lstat | fstat | newfstatat | statx);
@@ -1580,7 +1675,7 @@ impl Hypervisor {
             let is_stat = matches!(sysno, fstat | fstatat | statx);
 
             if is_stat {
-                self.synthesize_stat_data(ctx, sysno, &guest_path, &resolved_path)?;
+                self.synthesize_stat_data(ctx, sysno, &guest_path, &resolved)?;
                 return Ok(());
             }
 
@@ -1600,6 +1695,7 @@ impl Hypervisor {
 
                 // Track the virtual path
                 ctx.env.fd_paths.insert(new_fd, guest_path.clone());
+                ctx.env.synthetic_fds.insert(new_fd);
 
                 ctx.suppress_syscall(sysno, Ok(new_fd))?;
                 return Ok(());
@@ -1614,24 +1710,24 @@ impl Hypervisor {
 
             debug!(
                 is_mkdir,
-                is_virtual = resolved_path.is_virtual,
-                suppress = resolved_path.suppress_syscall,
-                "MKDIR CHECK"
+                is_virtual = resolved.is_virtual,
+                suppress = resolved.suppress_syscall,
+                "mkdir check"
             );
 
-            if (is_mkdir || sysno == chdir) && resolved_path.is_virtual {
+            if (is_mkdir || sysno == chdir) && resolved.is_virtual {
                 // Update CWD to reflect that this virtual directory "exists" now.
                 // The kernel updates CWD on chdir (not mkdir), so we must emulate that
                 // behavior here for virtual ancestors.
-                ctx.env.cwd = resolved_path.guest_path.clone();
+                ctx.env.cwd = resolved.guest_path.clone();
                 ctx.env.cwd_dirty = true;
-                info!(guest_path = ?resolved_path.guest_path, "VIRTUAL: Updating CWD for virtual ancestor");
+                info!(guest_path = ?resolved.guest_path, "Virtual: Updating CWD for virtual ancestor");
             }
 
-            info!(?original_path, "PATH SUPPRESSES SYSCALL");
+            info!(?original_path, "Path suppressed by auto-resolve");
             ctx.suppress_syscall(sysno, Ok(0))?;
         } else {
-            let mut bytes = resolved_path
+            let mut bytes = resolved
                 .host_path
                 .to_string_lossy()
                 .into_owned()
@@ -1648,23 +1744,23 @@ impl Hypervisor {
 
             // Use the explicit is_mount_transformed flag from VFS resolution.
             // This is authoritative - the VFS knows definitively whether the path was transformed.
-            let is_virtualized = resolved_path.is_mount_transformed;
+            let is_virtualized = resolved.is_mount_transformed;
 
             // Record the rewrite for exit handlers to reference
             ctx.env.pending_path_rewrite = Some(PathRewrite {
                 arg_idx: rule.arg_idx,
                 original_guest_path: PathBuf::from(&original_path),
                 resolved_guest_path: guest_path.clone(),
-                host_path: resolved_path.host_path.clone(),
+                host_path: resolved.host_path.clone(),
                 scratch_address: scratch_area.address,
                 is_virtualized,
             });
 
             info!(
                 syscall = %sysno,
-                resolved_path = ?resolved_path,
-                address = ?scratch_area.address,
-                "PATH REWRITTEN"
+                resolved_path = ?resolved.host_path,
+                address = %Hex(scratch_area.address),
+                "Path rewritten"
             );
 
             #[cfg(target_arch = "aarch64")]
@@ -1674,12 +1770,12 @@ impl Hypervisor {
             let relevant = sysno == open || sysno == openat || sysno == openat2;
 
             if relevant {
-                ctx.env.pending_open_path = Some((guest_path, resolved_path.host_path.clone()));
+                ctx.env.pending_open_path = Some((guest_path, resolved.host_path.clone()));
                 info!(
                     syscall = %sysno,
                     original_path = ?original_path,
-                    host_path = ?resolved_path.host_path,
-                    "TRACKING OPEN for fd tracking"
+                    host_path = ?resolved.host_path,
+                    "Tracking open for fd tracking"
                 );
             }
         }

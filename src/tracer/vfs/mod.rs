@@ -567,12 +567,20 @@ impl VFS {
             let sub_path = guest_path.strip_prefix(&prefix).unwrap();
             self.resolve_stack(pid, original_path, stack, sub_path, op)
         } else if self.is_virtual_ancestor(guest_path) {
-            // Virtual ancestor - for reads, suppress and let hypervisor handle
-            // For writes, allow if there's a writable mount below
             if op == FsOp::Read {
+                let host_path = guest_path.to_path_buf();
+                if host_path.is_dir() {
+                    return Ok(ResolutionResult {
+                        guest_path: original_path.to_path_buf(),
+                        host_path,
+                        suppress_syscall: false,
+                        is_virtual: false,
+                        is_mount_transformed: true,
+                    });
+                }
                 return Ok(ResolutionResult {
                     guest_path: original_path.to_path_buf(),
-                    host_path: PathBuf::new(),
+                    host_path,
                     suppress_syscall: true,
                     is_virtual: true,
                     is_mount_transformed: true,
@@ -830,12 +838,19 @@ impl VFS {
                 // it logically exists as a virtual directory.
                 if self.is_ancestor_of_mount(&current_guest_path) {
                     if is_last {
-                        // For reads on virtual ancestors, suppress the syscall.
-                        // The hypervisor will inject fake stat/readdir results.
                         if op == FsOp::Read {
+                            if current_top.is_dir() {
+                                return Ok(ResolutionResult {
+                                    guest_path: original_path.to_path_buf(),
+                                    host_path: current_top,
+                                    suppress_syscall: false,
+                                    is_virtual: false,
+                                    is_mount_transformed: true,
+                                });
+                            }
                             return Ok(ResolutionResult {
                                 guest_path: original_path.to_path_buf(),
-                                host_path: PathBuf::new(),
+                                host_path: current_top,
                                 suppress_syscall: true,
                                 is_virtual: true,
                                 is_mount_transformed: true,

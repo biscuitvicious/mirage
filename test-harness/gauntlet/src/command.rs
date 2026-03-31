@@ -15,7 +15,7 @@ use std::{
 pub struct CommandInvocation<'a> {
     pub run_tmp_dir: PathBuf,
     pub mirage_cmd_path: PathBuf,
-    pub options: CommandRunOptions,
+    pub run: Run,
     pub mounts: Vec<&'a Mount>,
 }
 
@@ -23,13 +23,13 @@ impl<'a> CommandInvocation<'a> {
     pub fn new(
         run_tmp_dir: PathBuf,
         mirage_cmd_path: PathBuf,
-        options: CommandRunOptions,
+        run: Run,
         mounts: Vec<&'a Mount>,
     ) -> Self {
         Self {
             run_tmp_dir,
             mirage_cmd_path,
-            options,
+            run,
             mounts,
         }
     }
@@ -43,16 +43,16 @@ impl<'a> CommandInvocation<'a> {
         cmd.env_clear();
         cmd.envs(env_vars.clone());
 
-        let mount_specs = chain(self.mounts.clone(), &self.options.mounts)
-            .flat_map(|mnt| mnt.cmd_mnt_arg_specs());
+        let mount_specs =
+            chain(self.mounts.clone(), &self.run.mounts).flat_map(|mnt| mnt.cmd_mnt_arg_specs());
 
         for mount_spec in mount_specs {
             cmd.arg("-b");
             cmd.arg(mount_spec);
         }
 
-        cmd.arg(&self.options.cmd);
-        for arg in &self.options.args {
+        cmd.arg(&self.run.cmd);
+        for arg in &self.run.args {
             cmd.arg(arg);
         }
 
@@ -127,7 +127,7 @@ impl<'a> CommandInvocation<'a> {
             .unwrap();
 
         let result = CommandResultInspector {
-            options: self.options,
+            options: self.run,
             mounts: self.mounts,
             envs,
             command,
@@ -156,38 +156,38 @@ const LOG_FILE: &str = "LOG_FILE";
 const RUST_BACKTRACE: &str = "RUST_BACKTRACE";
 
 #[derive(Clone, Debug)]
-pub struct CommandRunOptions {
+pub struct Run {
     pub cmd: String,
     pub args: Vec<String>,
     pub mounts: Vec<Mount>,
 }
 
-impl CommandRunOptions {
-    pub fn new(cmd: &str, args: Vec<&str>) -> Self {
+impl Run {
+    pub fn command(cmd: impl AsRef<str>, args: Vec<impl AsRef<str>>) -> Self {
         Self {
             mounts: Vec::new(),
-            cmd: cmd.into(),
-            args: args.into_iter().map(str::to_string).collect(),
+            cmd: cmd.as_ref().into(),
+            args: args.into_iter().map(|a| a.as_ref().to_string()).collect(),
         }
     }
 
-    pub fn shell_script(script: &str) -> Self {
-        Self::new("/bin/sh", vec!["-c", script])
+    pub fn shell_script(script: impl AsRef<str>) -> Self {
+        Self::command("/bin/sh", vec!["-c", script.as_ref()])
     }
 
-    pub fn test_helper(test_helper: &TestHelper, args: &str) -> Self {
+    pub fn test_helper(test_helper: &TestHelper, args: impl AsRef<str>) -> Self {
         let mount = test_helper
             .mount()
-            .context("Should get test helper mount")
+            .context("Should have test helper mount")
             .unwrap();
 
-        let script = format!("{} {}", mount.mount_point.display(), args);
+        let script = format!("{} {}", mount.mount_point.display(), args.as_ref());
 
         Self::shell_script(&script).with_mounts(vec![mount])
     }
 
     pub fn with_mounts(mut self, mounts: Vec<Mount>) -> Self {
-        self.mounts = mounts;
+        self.mounts.extend(mounts);
         self
     }
 }
