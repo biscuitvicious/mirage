@@ -99,7 +99,7 @@ fn test_vfs_nested_virtual_ancestor_resolution() -> io::Result<()> {
     let res_mount = vfs.resolve(Path::new("/mount"), FsOp::Read, Symlinks::Follow, None)?;
     assert!(res_mount.suppress_syscall);
     assert!(res_mount.is_virtual);
-    assert_eq!(res_mount.host_path, PathBuf::new());
+    assert_eq!(res_mount.host_path, host_root.path().join("mount"));
 
     Ok(())
 }
