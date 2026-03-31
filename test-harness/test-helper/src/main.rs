@@ -28,11 +28,15 @@ async fn main() -> Result<()> {
 
     let err = Arc::new(Mutex::new(std::io::stderr()));
 
-    dispatch
+    let exit_code = dispatch
         .run(&app_args.plan, out, err, app_args.prefix_output)
         .await?;
 
-    Ok(())
+    if exit_code != 0 {
+        eprintln!("Command failed with exit code: {}", exit_code);
+    }
+
+    std::process::exit(exit_code);
 }
 
 fn parse_error(e: anyhow::Error) -> ! {

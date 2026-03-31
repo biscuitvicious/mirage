@@ -9,12 +9,13 @@ use std::path::Path;
 ///
 /// Sets the access and modification times using the specified timestamp.
 /// Sends the result as a LogMessage via the tx channel.
+/// Returns Ok(0) on success, or Err on failure.
 pub async fn run(
     path: &Path,
     secs_num: i64,
     thread_name: impl AsRef<str>,
     tx: mpsc::Sender<LogMessage>,
-) -> Result<()> {
+) -> Result<i32> {
     let path_cstr =
         CString::new(path.to_string_lossy().as_ref()).context("Path contains null byte")?;
     let times = [
@@ -44,7 +45,7 @@ pub async fn run(
         line: format!("utimensat({}) = 0", path.display()),
     })
     .await?;
-    Ok(())
+    Ok(0)
 }
 
 #[cfg(test)]

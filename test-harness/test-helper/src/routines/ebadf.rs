@@ -29,11 +29,12 @@ impl Display for EbadfSyscall {
 /// Test syscall behavior with an invalid file descriptor (EBADF).
 ///
 /// Opens or unlinks with a deliberately bad fd to verify error handling.
+/// Returns Ok(0) if the syscall correctly returns EBADF, or Err on unexpected behavior.
 pub async fn run(
     syscall: EbadfSyscall,
     thread_name: impl AsRef<str>,
     tx: mpsc::Sender<LogMessage>,
-) -> Result<()> {
+) -> Result<i32> {
     let dir_fd = 12345;
     let path = std::ffi::CString::new("test.txt").context("Path contains null byte")?;
     unsafe {
@@ -56,6 +57,7 @@ pub async fn run(
                     line: format!("{} EBADF: success", syscall),
                 })
                 .await?;
+                Ok(0)
             } else {
                 anyhow::bail!("{} failed with wrong errno: {:?}", syscall, err);
             }
@@ -71,7 +73,6 @@ pub async fn run(
             anyhow::bail!("{} succeeded unexpectedly", syscall);
         }
     }
-    Ok(())
 }
 
 #[cfg(test)]

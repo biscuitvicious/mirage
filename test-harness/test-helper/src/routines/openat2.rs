@@ -8,12 +8,13 @@ use std::path::Path;
 ///
 /// Uses the Linux-specific openat2 syscall which allows fine-grained
 /// control over open behavior. Sends the resulting fd as a LogMessage.
+/// Returns Ok(0) on success, or Err on failure.
 pub async fn run(
     path: &Path,
     flags_num: u64,
     thread_name: impl AsRef<str>,
     tx: mpsc::Sender<LogMessage>,
-) -> Result<()> {
+) -> Result<i32> {
     if flags_num & 3 == 0 || flags_num & (libc::O_CREAT as u64) == 0 {
         anyhow::bail!("openat2 requires O_RDWR or O_WRONLY with O_CREAT for write test");
     }
@@ -60,7 +61,7 @@ pub async fn run(
             anyhow::bail!("close failed: {}", err);
         }
     }
-    Ok(())
+    Ok(0)
 }
 
 #[cfg(test)]

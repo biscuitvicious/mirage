@@ -6,13 +6,14 @@ use crate::execute::LogMessage;
 /// Runs the close_range(2) system call to close a range of file descriptors.
 ///
 /// Sends the result as a LogMessage via the tx channel.
+/// Returns Ok(0) on success, or Err on failure.
 pub async fn run(
     first: u32,
     last: u32,
     flags: u32,
     thread_name: impl AsRef<str>,
     tx: mpsc::Sender<LogMessage>,
-) -> Result<()> {
+) -> Result<i32> {
     unsafe {
         let res = libc::syscall(libc::SYS_close_range, first, last, flags);
         if res < 0 {
@@ -31,7 +32,7 @@ pub async fn run(
         })
         .await?;
     }
-    Ok(())
+    Ok(0)
 }
 
 #[cfg(test)]

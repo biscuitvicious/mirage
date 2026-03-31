@@ -129,7 +129,7 @@ fn test_access_nonexistent_file() {
     let file = dir.path().join("nonexistent.txt");
 
     let (ok, stdout, _) = run(&["access", &file.to_string_lossy(), "4"]);
-    assert!(ok);
+    assert!(!ok); // Non-zero exit for ENOENT
     assert!(stdout.contains("ENOENT"));
 }
 
@@ -266,7 +266,7 @@ fn test_c_shell_simple() {
 fn test_shell_exit_code_fails() {
     let (ok, _, stderr) = run(&["-s", "exit 42"]);
     assert!(!ok);
-    assert!(stderr.contains("Error: Command exited with status: 42"));
+    assert!(stderr.contains("exit code: 42"));
 }
 
 #[test]
@@ -345,7 +345,7 @@ fn test_c_multiple_syscalls() {
 fn test_shell_failure_stops_sequence() {
     let (ok, _, stderr) = run(&["-s", "exit 1", "-r", "ebadf openat"]);
     assert!(!ok);
-    assert!(stderr.contains("Command exited with status: 1"));
+    assert!(stderr.contains("exit code: 1"));
 }
 
 // --- --group threading tests ---
@@ -437,7 +437,7 @@ fn test_group_fail_fast() {
         "echo should_not_run",
     ]);
     assert!(!ok);
-    assert!(stderr.contains("exit") || stderr.contains("group"));
+    assert!(stderr.contains("exit code: 1"));
 }
 
 #[test]

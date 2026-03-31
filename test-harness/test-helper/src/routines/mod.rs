@@ -121,12 +121,12 @@ impl Display for Routine {
 }
 
 impl Routine {
-    /// Runs the routine.
+    /// Runs the routine and returns an exit code (0 = success, non-zero = failure).
     pub async fn run(
         &self,
         thread_name: impl AsRef<str>,
         tx: mpsc::Sender<LogMessage>,
-    ) -> Result<()> {
+    ) -> Result<i32> {
         match self {
             Self::Access { path, mode } => access::run(path, *mode, thread_name, tx).await,
             Self::CloseRange { first, last, flags } => {

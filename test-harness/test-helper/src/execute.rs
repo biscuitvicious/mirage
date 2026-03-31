@@ -41,13 +41,13 @@ impl ThreadingDispatch {
         out: Arc<Mutex<W>>,
         err: Arc<Mutex<E>>,
         prefix_output: bool,
-    ) -> Result<()>
+    ) -> Result<i32>
     where
         W: Write + Send + 'static,
         E: Write + Send + 'static,
     {
         if plan.groups.is_empty() {
-            return Ok(());
+            return Ok(0);
         }
 
         let (tx, mut rx) = mpsc::channel::<LogMessage>(1024);
@@ -93,24 +93,38 @@ impl ThreadingDispatch {
 
         // 3. Kör alla sekventiella grupper
         for (i, group) in plan.groups.iter().enumerate() {
-            if group.threads == 0 && self.run_inline(tx.clone(), i + 1, group).await.is_err() {
-                background_tasks.abort_all();
-                return Err(anyhow::anyhow!("Inline group failed"));
+            if group.threads == 0 {
+                let exit_code = self.run_inline(tx.clone(), i + 1, group).await?;
+                if exit_code != 0 {
+                    background_tasks.abort_all();
+                    drop(tx);
+                    writer_handle.await??;
+                    return Ok(exit_code);
+                }
             }
         }
 
         // 4. Vänta på bakgrunds-tasks med Fail-Fast logik
         while let Some(res) = background_tasks.join_next().await {
             match res {
-                Ok(Err(e)) => {
-                    // EN TASK MISSLYCKADES!
-                    // Om vi vill ha fail-fast: Aborta alla andra pågående tasks omedelbart.
-                    background_tasks.abort_all();
-                    return Err(e); // Avbryt hela run-metoden
+                Ok(Ok(exit_code)) => {
+                    if exit_code != 0 {
+                        background_tasks.abort_all();
+                        drop(tx);
+                        writer_handle.await??;
+                        return Ok(exit_code);
+                    }
                 }
-                Ok(Ok(_)) => {} // Tasken gick bra
+                Ok(Err(e)) => {
+                    background_tasks.abort_all();
+                    drop(tx);
+                    writer_handle.await??;
+                    return Err(e);
+                }
                 Err(e) if e.is_panic() => {
                     background_tasks.abort_all();
+                    drop(tx);
+                    writer_handle.await??;
                     return Err(anyhow::anyhow!("Task panicked"));
                 }
                 Err(_) => {} // Tasken blev avbruten (av oss)
@@ -121,12 +135,12 @@ impl ThreadingDispatch {
         drop(tx);
         writer_handle.await??;
 
-        Ok(())
+        Ok(0)
     }
 
     async fn spawn_tasks(
         &self,
-        set: &mut JoinSet<Result<()>>,
+        set: &mut JoinSet<Result<i32>>,
         tx: mpsc::Sender<LogMessage>,
         group_id: usize,
         group: &Group,
@@ -147,35 +161,17 @@ impl ThreadingDispatch {
 
             set.spawn(async move {
                 for exec in sequence {
-                    let local_out = Arc::new(Mutex::new(Vec::new()));
                     let thread_name = thread_name.clone();
 
-                    // 1. Kör asynkront
-                    executor
+                    let exit_code = executor
                         .run_async(&thread_name, &exec, tx_clone.clone())
                         .await?;
 
-                    // 2. Extrahera datan och släpp låset direkt
-                    let lines: Vec<String> = {
-                        let buf = local_out.lock().unwrap();
-                        String::from_utf8_lossy(&buf)
-                            .lines()
-                            .map(|s| s.to_string())
-                            .collect()
-                    }; // <--- MutexGuard (buf) går ur scope här och låset släpps!
-
-                    // 3. Nu kan vi await-a utan problem
-                    for line in lines {
-                        tx_clone
-                            .send(LogMessage::Stdout {
-                                thread: thread_name.clone(),
-                                line: line.to_string(),
-                            })
-                            .await
-                            .ok();
+                    if exit_code != 0 {
+                        return Ok(exit_code);
                     }
                 }
-                Ok(())
+                Ok(0)
             });
         }
         Ok(())
@@ -186,33 +182,20 @@ impl ThreadingDispatch {
         tx: mpsc::Sender<LogMessage>,
         group_id: usize,
         group: &Group,
-    ) -> Result<()> {
+    ) -> Result<i32> {
         let thread_name = format!("group-{}|main", group_id);
-        let thread_out = Arc::new(Mutex::new(Vec::new()));
 
         for exec in &group.sequence {
-            self.executor
+            let exit_code = self
+                .executor
                 .run_async(&thread_name, exec, tx.clone())
                 .await?;
 
-            let lines = {
-                let mut buf = thread_out.lock().unwrap();
-                let lines: Vec<_> = String::from_utf8_lossy(&buf)
-                    .lines()
-                    .map(|s| s.to_string())
-                    .collect();
-                buf.clear();
-                lines
-            };
-            for line in lines {
-                tx.send(LogMessage::Stdout {
-                    thread: thread_name.clone(),
-                    line,
-                })
-                .await?;
+            if exit_code != 0 {
+                return Ok(exit_code);
             }
         }
-        Ok(())
+        Ok(0)
     }
 }
 
@@ -235,7 +218,7 @@ impl Executor {
         thread_name: &str,
         exec: &Exec,
         tx: mpsc::Sender<LogMessage>,
-    ) -> Result<()> {
+    ) -> Result<i32> {
         match self {
             Executor::DryRun => {
                 let exec_spec = match exec {
@@ -248,7 +231,7 @@ impl Executor {
                     line: exec_spec,
                 })
                 .await?;
-                Ok(())
+                Ok(0)
             }
             Executor::Live => self.run_live_streaming(thread_name, exec, tx).await,
         }
@@ -259,7 +242,7 @@ impl Executor {
         thread_name: impl AsRef<str>,
         exec: &Exec,
         tx: mpsc::Sender<LogMessage>,
-    ) -> Result<()> {
+    ) -> Result<i32> {
         match exec {
             Exec::Shell { script } => {
                 let mut child = TokioCommand::new("/bin/sh")
@@ -302,18 +285,11 @@ impl Executor {
                     }
 
                     let status = child.wait().await.map_err(anyhow::Error::from)?;
-                    if !status.success() {
-                        return Err(anyhow::anyhow!(
-                            "Command exited with status: {}",
-                            status.code().map_or("signaled".to_string(), |c| c.to_string())
-                        ));
-                    }
-
-                    Ok(())
+                    Ok(status.code().unwrap_or(1))
                 }).await;
 
                 match run_res {
-                    Ok(Ok(_status)) => Ok(()),
+                    Ok(Ok(code)) => Ok(code),
                     Ok(Err(e)) => Err(e),
                     Err(_) => {
                         child.kill().await?;
@@ -326,10 +302,7 @@ impl Executor {
                     }
                 }
             }
-            Exec::Routine(routine) => {
-                routine.run(thread_name.as_ref().to_string(), tx).await?;
-                Ok(())
-            }
+            Exec::Routine(routine) => routine.run(thread_name.as_ref().to_string(), tx).await,
         }
     }
 }

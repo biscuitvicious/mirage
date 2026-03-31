@@ -8,11 +8,12 @@ use std::path::Path;
 ///
 /// Opens the file and calls fstat on the resulting fd, then closes it.
 /// Sends the stat result as a LogMessage via the tx channel.
+/// Returns Ok(0) on success, or Err on failure.
 pub async fn run(
     path: &Path,
     thread_name: impl AsRef<str>,
     tx: mpsc::Sender<LogMessage>,
-) -> Result<()> {
+) -> Result<i32> {
     let c_path = std::ffi::CString::new(path.to_string_lossy().as_ref())
         .context("Path contains null byte")?;
 
@@ -50,7 +51,7 @@ pub async fn run(
         })
         .await?;
     }
-    Ok(())
+    Ok(0)
 }
 
 #[cfg(test)]

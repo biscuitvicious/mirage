@@ -7,12 +7,13 @@ use std::path::Path;
 /// Runs rename(2) to move a file from source to destination.
 ///
 /// Sends the result as a LogMessage via the tx channel.
+/// Returns Ok(0) on success, or Err on failure.
 pub async fn run(
     src: &Path,
     dst: &Path,
     thread_name: impl AsRef<str>,
     tx: mpsc::Sender<LogMessage>,
-) -> Result<()> {
+) -> Result<i32> {
     let src_cstr = std::ffi::CString::new(src.to_string_lossy().as_ref())
         .context("Source path contains null byte")?;
     let dst_cstr = std::ffi::CString::new(dst.to_string_lossy().as_ref())
@@ -29,7 +30,7 @@ pub async fn run(
         line: format!("rename({} -> {}) = 0", src.display(), dst.display()),
     })
     .await?;
-    Ok(())
+    Ok(0)
 }
 
 #[cfg(test)]

@@ -7,13 +7,13 @@ use std::path::Path;
 /// Runs the faccessat(2) system call to check file access permissions.
 ///
 /// Sends the result as a LogMessage via the tx channel.
-/// Returns Ok(()) on success, or an error if the syscall fails.
+/// Returns Ok(0) on success, Ok(1) on access failure, or Err on fatal errors.
 pub async fn run(
     path: &Path,
     mode_num: u32,
     thread_name: impl AsRef<str>,
     tx: mpsc::Sender<LogMessage>,
-) -> Result<()> {
+) -> Result<i32> {
     let c_path = std::ffi::CString::new(path.to_string_lossy().as_ref())
         .context("Path contains null byte")?;
 
@@ -27,12 +27,14 @@ pub async fn run(
                     line: format!("access({}, {}) = -1 (EACCES)", path.display(), mode_num),
                 })
                 .await?;
+                return Ok(1);
             } else if err.raw_os_error() == Some(libc::ENOENT) {
                 tx.send(LogMessage::Stdout {
                     thread: thread_name.as_ref().to_string(),
                     line: format!("access({}, {}) = -1 (ENOENT)", path.display(), mode_num),
                 })
                 .await?;
+                return Ok(1);
             } else {
                 anyhow::bail!("access({}, {}) failed: {}", path.display(), mode_num, err);
             }
@@ -44,7 +46,7 @@ pub async fn run(
             .await?;
         }
     }
-    Ok(())
+    Ok(0)
 }
 
 #[cfg(test)]
