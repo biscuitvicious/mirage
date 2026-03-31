@@ -1,12 +1,33 @@
-use std::io::Write;
-use std::process::Command;
-use std::sync::{Arc, Mutex};
-use std::thread::{Builder, JoinHandle};
+use std::{
+    io::Write,
+    process::Stdio,
+    sync::{Arc, Mutex},
+};
 
 use anyhow::Result;
+
+use tokio::{
+    io::{AsyncBufReadExt, BufReader},
+    process::Command as TokioCommand,
+    sync::mpsc,
+    task::JoinSet,
+    time::{Duration, timeout},
+};
+
 use util::format::quote_shell_arg;
 
 use crate::plan::{Exec, Group, Plan};
+
+/// Message type for passing stdout/stderr output from async tasks.
+///
+/// Used by the threaded dispatch system to route output from
+/// concurrent execution threads back to the main writer task.
+pub enum LogMessage {
+    /// A line of stdout output with its associated thread name.
+    Stdout { thread: String, line: String },
+    /// A line of stderr output with its associated thread name.
+    Stderr { thread: String, line: String },
+}
 
 /// Orchestrates the execution of a plan across synchronous and asynchronous groups.
 pub struct ThreadingDispatch {
@@ -14,87 +35,182 @@ pub struct ThreadingDispatch {
 }
 
 impl ThreadingDispatch {
-    pub fn run<W: Write + Send + 'static>(&self, plan: &Plan, out: Arc<Mutex<W>>) -> Result<()> {
+    pub async fn run<W, E>(
+        &self,
+        plan: &Plan,
+        out: Arc<Mutex<W>>,
+        err: Arc<Mutex<E>>,
+        prefix_output: bool,
+    ) -> Result<()>
+    where
+        W: Write + Send + 'static,
+        E: Write + Send + 'static,
+    {
         if plan.groups.is_empty() {
             return Ok(());
         }
-        let group_num_width = plan.groups.len().ilog10() as usize + 1;
-        let group_prefix =
-            |group_num: usize| format!("group-{:0width$}", group_num, width = group_num_width);
 
-        let mut join_handles = Vec::new();
+        let (tx, mut rx) = mpsc::channel::<LogMessage>(1024);
+        let mut background_tasks = JoinSet::new(); // Motsvarar join_handles
 
-        // 1) Spawn all threaded groups up front
+        // 1. Writer-task (Startas i bakgrunden)
+        let writer_out = Arc::clone(&out);
+        let writer_err = Arc::clone(&err);
+
+        let writer_handle = tokio::spawn(async move {
+            while let Some(message) = rx.recv().await {
+                match message {
+                    LogMessage::Stdout { thread, line } => {
+                        let mut lock = writer_out.lock().unwrap();
+                        if prefix_output {
+                            writeln!(lock, "{}: {}", thread, line)?;
+                        } else {
+                            writeln!(lock, "{}", line)?;
+                        }
+                    }
+                    LogMessage::Stderr { thread, line } => {
+                        let mut lock = writer_err.lock().unwrap();
+                        if prefix_output {
+                            writeln!(lock, "{}: {}", thread, line)?;
+                        } else {
+                            writeln!(lock, "{}", line)?;
+                        }
+                    }
+                };
+            }
+
+            Ok::<(), std::io::Error>(())
+        });
+
+        // 2. Starta alla trådade grupper (De körs nu massivt parallellt)
         for (i, group) in plan.groups.iter().enumerate() {
-            let prefix = group_prefix(i + 1);
             if group.threads >= 1 {
-                let mut handles = self.spawn_threaded(Arc::clone(&out), prefix, group)?;
-                join_handles.append(&mut handles);
+                // Vi skickar in JoinSet så spawn_tasks kan lägga till sina handles där
+                self.spawn_tasks(&mut background_tasks, tx.clone(), i + 1, group)
+                    .await?;
             }
         }
 
-        // 2) Run all inline groups sequentially
+        // 3. Kör alla sekventiella grupper
         for (i, group) in plan.groups.iter().enumerate() {
-            let prefix = group_prefix(i + 1);
-            if group.threads == 0 {
-                self.run_inline(Arc::clone(&out), prefix, group)?;
+            if group.threads == 0 && self.run_inline(tx.clone(), i + 1, group).await.is_err() {
+                background_tasks.abort_all();
+                return Err(anyhow::anyhow!("Inline group failed"));
             }
         }
 
-        // 3) Join all threads
-        for jh in join_handles {
-            jh.join()
-                .map_err(|e| anyhow::anyhow!("Thread panicked: {:?}", e))??;
+        // 4. Vänta på bakgrunds-tasks med Fail-Fast logik
+        while let Some(res) = background_tasks.join_next().await {
+            match res {
+                Ok(Err(e)) => {
+                    // EN TASK MISSLYCKADES!
+                    // Om vi vill ha fail-fast: Aborta alla andra pågående tasks omedelbart.
+                    background_tasks.abort_all();
+                    return Err(e); // Avbryt hela run-metoden
+                }
+                Ok(Ok(_)) => {} // Tasken gick bra
+                Err(e) if e.is_panic() => {
+                    background_tasks.abort_all();
+                    return Err(anyhow::anyhow!("Task panicked"));
+                }
+                Err(_) => {} // Tasken blev avbruten (av oss)
+            }
         }
+
+        // 5. Stäng ner sändaren och vänta på att writern tömt kön
+        drop(tx);
+        writer_handle.await??;
 
         Ok(())
     }
 
-    fn spawn_threaded<W: Write + Send + 'static>(
+    async fn spawn_tasks(
         &self,
-        out: Arc<Mutex<W>>,
-        group_prefix: String,
+        set: &mut JoinSet<Result<()>>,
+        tx: mpsc::Sender<LogMessage>,
+        group_id: usize,
         group: &Group,
-    ) -> Result<Vec<JoinHandle<Result<()>>>> {
-        let mut join_handles = Vec::new();
+    ) -> Result<()> {
         let thread_num_width = group.threads.ilog10() as usize + 1;
-        let executor = self.executor;
+        let group_prefix = format!("group-{}", group_id);
 
         for t_num in 1..=group.threads {
+            let tx_clone = tx.clone();
             let thread_name = format!(
                 "{}|thread-{:0width$}",
                 group_prefix,
                 t_num,
                 width = thread_num_width
             );
-            let out = Arc::clone(&out);
             let sequence = group.sequence.clone();
+            let executor = self.executor;
 
-            let handle =
-                Builder::new()
-                    .name(thread_name.clone())
-                    .spawn(move || -> Result<()> {
-                        for exec in &sequence {
-                            executor.run(&thread_name, exec, &out)?;
-                        }
-                        Ok(())
-                    })?;
-            join_handles.push(handle);
+            set.spawn(async move {
+                for exec in sequence {
+                    let local_out = Arc::new(Mutex::new(Vec::new()));
+                    let thread_name = thread_name.clone();
+
+                    // 1. Kör asynkront
+                    executor
+                        .run_async(&thread_name, &exec, tx_clone.clone())
+                        .await?;
+
+                    // 2. Extrahera datan och släpp låset direkt
+                    let lines: Vec<String> = {
+                        let buf = local_out.lock().unwrap();
+                        String::from_utf8_lossy(&buf)
+                            .lines()
+                            .map(|s| s.to_string())
+                            .collect()
+                    }; // <--- MutexGuard (buf) går ur scope här och låset släpps!
+
+                    // 3. Nu kan vi await-a utan problem
+                    for line in lines {
+                        tx_clone
+                            .send(LogMessage::Stdout {
+                                thread: thread_name.clone(),
+                                line: line.to_string(),
+                            })
+                            .await
+                            .ok();
+                    }
+                }
+                Ok(())
+            });
         }
-
-        Ok(join_handles)
+        Ok(())
     }
 
-    fn run_inline<W: Write + Send + 'static>(
+    async fn run_inline(
         &self,
-        out: Arc<Mutex<W>>,
-        group_prefix: String,
+        tx: mpsc::Sender<LogMessage>,
+        group_id: usize,
         group: &Group,
     ) -> Result<()> {
-        let thread_name = format!("{}|main", group_prefix);
+        let thread_name = format!("group-{}|main", group_id);
+        let thread_out = Arc::new(Mutex::new(Vec::new()));
 
         for exec in &group.sequence {
-            self.executor.run(&thread_name, exec, &out)?;
+            self.executor
+                .run_async(&thread_name, exec, tx.clone())
+                .await?;
+
+            let lines = {
+                let mut buf = thread_out.lock().unwrap();
+                let lines: Vec<_> = String::from_utf8_lossy(&buf)
+                    .lines()
+                    .map(|s| s.to_string())
+                    .collect();
+                buf.clear();
+                lines
+            };
+            for line in lines {
+                tx.send(LogMessage::Stdout {
+                    thread: thread_name.clone(),
+                    line,
+                })
+                .await?;
+            }
         }
         Ok(())
     }
@@ -103,16 +219,22 @@ impl ThreadingDispatch {
 /// An execution strategy for the plan, either performing live operations or simulating them.
 #[derive(Debug, Clone, Copy)]
 pub enum Executor {
+    /// Dry-run mode: simulates execution without running actual commands.
     DryRun,
-    Live { prefix_output: bool },
+    /// Live mode: executes commands and routines normally.
+    Live,
 }
 
 impl Executor {
-    fn run<W: Write + Send + 'static>(
+    /// Runs an execution item (shell script or routine) based on the executor strategy.
+    ///
+    /// In DryRun mode, this formats the execution spec without running it.
+    /// In Live mode, this actually executes the shell command or routine.
+    pub async fn run_async(
         &self,
         thread_name: &str,
         exec: &Exec,
-        out: &Arc<Mutex<W>>,
+        tx: mpsc::Sender<LogMessage>,
     ) -> Result<()> {
         match self {
             Executor::DryRun => {
@@ -120,74 +242,95 @@ impl Executor {
                     Exec::Routine(routine) => format!("@{}", routine),
                     Exec::Shell { script } => format!("sh -c {}", quote_shell_arg(script)),
                 };
-                let mut out_lock = out.lock().unwrap();
-                writeln!(out_lock, "{}: {}", thread_name, exec_spec)?;
-            }
-            Executor::Live { prefix_output } => {
-                // Perform the potentially long-running operation WITHOUT holding the lock
-                let lines = self.run_live_captured(thread_name, exec, *prefix_output)?;
 
-                // Now lock and write everything at once
-                let mut out_lock = out.lock().unwrap();
-                for line in lines {
-                    writeln!(out_lock, "{}", line)?;
-                }
+                tx.send(LogMessage::Stdout {
+                    thread: thread_name.to_string(),
+                    line: exec_spec,
+                })
+                .await?;
+                Ok(())
             }
+            Executor::Live => self.run_live_streaming(thread_name, exec, tx).await,
         }
-
-        Ok(())
     }
 
-    fn run_live_captured(
+    async fn run_live_streaming(
         &self,
-        thread_name: &str,
+        thread_name: impl AsRef<str>,
         exec: &Exec,
-        prefix_output: bool,
-    ) -> Result<Vec<String>> {
-        let mut results = Vec::new();
+        tx: mpsc::Sender<LogMessage>,
+    ) -> Result<()> {
         match exec {
-            Exec::Routine(routine) => {
-                let mut buf = Vec::new();
-                routine.run(&mut buf)?;
-                let output = String::from_utf8_lossy(&buf);
-                for line in output.lines() {
-                    if prefix_output {
-                        results.push(format!("{}: {}", thread_name, line));
-                    } else {
-                        results.push(line.to_string());
+            Exec::Shell { script } => {
+                let mut child = TokioCommand::new("/bin/sh")
+                    .arg("-c")
+                    .arg(script)
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .spawn()?;
+
+                let stdout = child.stdout.take().expect("Failed to capture stdout");
+                let stderr = child.stderr.take().expect("Failed to capture stderr");
+
+                let mut out_reader = BufReader::new(stdout).lines();
+                let mut err_reader = BufReader::new(stderr).lines();
+
+                // 60 sekunders timeout för hela körningen
+                let run_res = timeout(Duration::from_secs(60), async {
+                    loop {
+                        tokio::select! {
+                            // Här mappar vi om io::Error till anyhow::Error med .map_err(...)
+                            res = out_reader.next_line() => {
+                                match res.map_err(anyhow::Error::from)? {
+                                    Some(line) => {
+                                        tx.send(LogMessage::Stdout { thread: thread_name.as_ref().to_string(), line })
+                                            .await
+                                            .map_err(|e| anyhow::anyhow!("failed to send to channel: {}", e))?;
+                                    }
+                                    None => break, // Stdout stängd
+                                }
+                            }
+                            res = err_reader.next_line() => {
+                                // Gör samma sak här för stderr
+                                if let Some(line) = res.map_err(anyhow::Error::from)? {
+                                    tx.send(LogMessage::Stderr { thread: thread_name.as_ref().to_string(), line })
+                                        .await
+                                        .map_err(|e| anyhow::anyhow!("failed to send to channel: {}", e))?;
+                                }
+                            }
+                        }
+                    }
+
+                    let status = child.wait().await.map_err(anyhow::Error::from)?;
+                    if !status.success() {
+                        return Err(anyhow::anyhow!(
+                            "Command exited with status: {}",
+                            status.code().map_or("signaled".to_string(), |c| c.to_string())
+                        ));
+                    }
+
+                    Ok(())
+                }).await;
+
+                match run_res {
+                    Ok(Ok(_status)) => Ok(()),
+                    Ok(Err(e)) => Err(e),
+                    Err(_) => {
+                        child.kill().await?;
+                        tx.send(LogMessage::Stderr {
+                            thread: thread_name.as_ref().to_string(),
+                            line: "TIMEOUT: Process killed after 60s".to_string(),
+                        })
+                        .await?;
+                        Err(anyhow::anyhow!("Command timed out"))
                     }
                 }
             }
-            Exec::Shell { script } => {
-                let output = Command::new("/bin/sh").arg("-c").arg(script).output()?;
-
-                let combined = [output.stdout, output.stderr].concat();
-                let output_str = String::from_utf8_lossy(&combined);
-                for line in output_str.lines() {
-                    if prefix_output {
-                        results.push(format!("{}: {}", thread_name, line));
-                    } else {
-                        results.push(line.to_string());
-                    }
-                }
-
-                if !output.status.success() {
-                    let error_msg = format!(
-                        "shell command exited with code {:?}",
-                        output
-                            .status
-                            .code()
-                            .map_or("[killed]".to_string(), |c| c.to_string())
-                    );
-                    if prefix_output {
-                        results.push(format!("{}: {}", thread_name, error_msg));
-                    } else {
-                        results.push(error_msg);
-                    }
-                }
+            Exec::Routine(routine) => {
+                routine.run(thread_name.as_ref().to_string(), tx).await?;
+                Ok(())
             }
         }
-        Ok(results)
     }
 }
 
@@ -198,21 +341,26 @@ mod tests {
 
     use super::*;
 
-    fn dry_run(plan: Plan) -> Result<String> {
+    async fn dry_run(plan: Plan) -> Result<(String, String)> {
         let out = Arc::new(Mutex::new(Vec::new()));
+        let err = Arc::new(Mutex::new(Vec::new()));
 
         let dispatch = ThreadingDispatch {
             executor: Executor::DryRun,
         };
 
-        dispatch.run(&plan, Arc::clone(&out))?;
+        dispatch
+            .run(&plan, Arc::clone(&out), Arc::clone(&err), true)
+            .await?;
 
-        let res = out.lock().unwrap().clone();
-        Ok(String::from_utf8(res)?)
+        let out_txt = String::from_utf8(out.lock().unwrap().clone())?;
+        let err_txt = String::from_utf8(err.lock().unwrap().clone())?;
+
+        Ok((out_txt, err_txt))
     }
 
-    #[test]
-    fn test_fake_executor_simple_group_unthreaded() -> Result<()> {
+    #[tokio::test]
+    async fn test_fake_executor_simple_group_unthreaded() -> Result<()> {
         let plan = Plan {
             groups: vec![Group {
                 threads: 0,
@@ -220,7 +368,7 @@ mod tests {
             }],
         };
 
-        let out = dry_run(plan)?;
+        let (out, _) = dry_run(plan).await?;
 
         assert_eq!(
             out.lines().collect::<Vec<_>>(),
@@ -230,8 +378,8 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn test_fake_executor_multi_group_unthreaded() -> Result<()> {
+    #[tokio::test]
+    async fn test_fake_executor_multi_group_unthreaded() -> Result<()> {
         let plan = Plan {
             groups: vec![
                 Group {
@@ -245,7 +393,7 @@ mod tests {
             ],
         };
 
-        let out = dry_run(plan)?;
+        let (out, _) = dry_run(plan).await?;
 
         assert_eq!(
             out.lines().collect::<Vec<_>>(),
@@ -259,8 +407,8 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn test_fake_executor_multi_group_single_threaded() -> Result<()> {
+    #[tokio::test]
+    async fn test_fake_executor_multi_group_single_threaded() -> Result<()> {
         let plan = Plan {
             groups: vec![
                 Group {
@@ -274,7 +422,7 @@ mod tests {
             ],
         };
 
-        let out = dry_run(plan)?;
+        let (out, _) = dry_run(plan).await?;
 
         let expected_main_lines = vec!["group-2|main: sh -c 'sh 2'"]
             .into_iter()
@@ -317,8 +465,8 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn test_fake_executor_multi_group_multi_threaded() -> Result<()> {
+    #[tokio::test]
+    async fn test_fake_executor_multi_group_multi_threaded() -> Result<()> {
         let plan = Plan {
             groups: vec![
                 Group {
@@ -336,7 +484,7 @@ mod tests {
             ],
         };
 
-        let out = dry_run(plan)?;
+        let (out, _) = dry_run(plan).await?;
 
         let expected_main_lines = vec![
             "group-1|main: @fstat /tmp/test.txt",

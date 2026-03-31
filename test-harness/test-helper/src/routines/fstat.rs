@@ -1,8 +1,18 @@
 use anyhow::{Context, Result};
-use std::io::Write;
+use tokio::sync::mpsc;
+
+use crate::execute::LogMessage;
 use std::path::Path;
 
-pub fn run(path: &Path, out: &mut dyn Write) -> Result<()> {
+/// Runs fstat(2) on a file to get its metadata.
+///
+/// Opens the file and calls fstat on the resulting fd, then closes it.
+/// Sends the stat result as a LogMessage via the tx channel.
+pub async fn run(
+    path: &Path,
+    thread_name: impl AsRef<str>,
+    tx: mpsc::Sender<LogMessage>,
+) -> Result<()> {
     let c_path = std::ffi::CString::new(path.to_string_lossy().as_ref())
         .context("Path contains null byte")?;
 
@@ -28,14 +38,17 @@ pub fn run(path: &Path, out: &mut dyn Write) -> Result<()> {
             );
         }
 
-        writeln!(
-            out,
-            "fstat({}) ok: ino={} mode={:o} size={}",
-            path.display(),
-            stat_buf.st_ino,
-            stat_buf.st_mode,
-            stat_buf.st_size
-        )?;
+        tx.send(LogMessage::Stdout {
+            thread: thread_name.as_ref().to_string(),
+            line: format!(
+                "fstat({}) ok: ino={} mode={:o} size={}",
+                path.display(),
+                stat_buf.st_ino,
+                stat_buf.st_mode,
+                stat_buf.st_size
+            ),
+        })
+        .await?;
     }
     Ok(())
 }
@@ -45,10 +58,10 @@ mod tests {
     use super::*;
     use std::fs;
 
-    #[test]
-    fn test_null_byte_in_path() {
-        let mut buf = Vec::new();
-        let result = run(Path::new("/tmp/test\x00.txt"), &mut buf);
+    #[tokio::test]
+    async fn test_null_byte_in_path() {
+        let (tx, _rx) = mpsc::channel(100);
+        let result = run(Path::new("/tmp/test\x00.txt"), "test-thread", tx).await;
         assert!(result.is_err());
         assert!(
             result
@@ -58,25 +71,27 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_nonexistent_file() {
-        let mut buf = Vec::new();
+    #[tokio::test]
+    async fn test_nonexistent_file() {
+        let (tx, _rx) = mpsc::channel(100);
         let result = run(
             Path::new("/tmp/nonexistent_file_test_helper_12345.txt"),
-            &mut buf,
-        );
+            "test-thread",
+            tx,
+        )
+        .await;
         assert!(result.is_err());
         assert!(result.unwrap_err().to_string().contains("open"));
     }
 
-    #[test]
-    fn test_real_file() {
+    #[tokio::test]
+    async fn test_real_file() {
         let dir = tempfile::tempdir().expect("Failed to create temp dir");
         let file_path = dir.path().join("test.txt");
         fs::write(&file_path, "test content").expect("Failed to write test file");
 
-        let mut buf = Vec::new();
-        let result = run(&file_path, &mut buf);
+        let (tx, _rx) = mpsc::channel(100);
+        let result = run(&file_path, "test-thread", tx).await;
 
         assert!(result.is_ok(), "fstat failed: {:?}", result);
     }

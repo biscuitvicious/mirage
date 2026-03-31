@@ -7,7 +7,9 @@ use crate::routines::Routine;
 /// A single executable unit, either a direct routine or a shell command.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Exec {
+    /// Execute a predefined routine (e.g., access, fstat, openat2).
     Routine(Routine),
+    /// Execute a shell script/command.
     Shell { script: String },
 }
 

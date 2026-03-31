@@ -11,15 +11,16 @@ fn run(args: &[&str]) -> (bool, String, String) {
         .unchecked()
         .run()
         .expect("failed to spawn test-helper");
+
     let ok = out.status.success();
     let stdout = String::from_utf8_lossy(&out.stdout).to_string();
     let stderr = String::from_utf8_lossy(&out.stderr).to_string();
 
-    if !ok {
-        println!("COMMAND FAILED. args: {:?}", args);
-        println!("STDOUT:\n{}", stdout);
-        println!("STDERR:\n{}", stderr);
-    }
+    //    if !ok {
+    println!("COMMAND FAILED. args: {:?}", args);
+    print!("STDOUT:\n{}", stdout);
+    print!("STDERR:\n{}", stderr);
+    //    }
 
     (ok, stdout, stderr)
 }
@@ -58,15 +59,9 @@ fn test_help_shows_usage() {
 // --- Trailing subcommand (no prefix) ---
 
 #[test]
-fn test_close_range_alias_accepted() {
-    let (ok, _, _) = run(&["close_range", "1000", "1100", "0"]);
-    assert!(ok, "close_range snake_case alias should work");
-}
-
-#[test]
-fn test_close_range_underscore() {
+fn test_close_range() {
     let (ok, stdout, _) = run(&["close_range", "1000", "1100", "0"]);
-    assert!(ok, "close_range snake_case should work");
+    assert!(ok, "close_range should work");
     assert!(stdout.contains("close_range(1000, 1100, 0)"));
 }
 
@@ -271,7 +266,7 @@ fn test_c_shell_simple() {
 fn test_shell_exit_code_fails() {
     let (ok, _, stderr) = run(&["-s", "exit 42"]);
     assert!(!ok);
-    assert!(stderr.contains("exited with code"));
+    assert!(stderr.contains("Error: Command exited with status: 42"));
 }
 
 #[test]
@@ -350,7 +345,7 @@ fn test_c_multiple_syscalls() {
 fn test_shell_failure_stops_sequence() {
     let (ok, _, stderr) = run(&["-s", "exit 1", "-r", "ebadf openat"]);
     assert!(!ok);
-    assert!(stderr.contains("exited with code"));
+    assert!(stderr.contains("Command exited with status: 1"));
 }
 
 // --- --group threading tests ---
@@ -469,7 +464,7 @@ fn test_trailing_subcommand_implicit_group_and_bare_script() {
 
 #[test]
 fn test_dry_run_single_command() {
-    let (ok, stdout, _) = run(&["-n", "-r", "ebadf openat"]);
+    let (ok, stdout, _) = run(&["-n", "-p", "-r", "ebadf openat"]);
     assert!(ok);
     assert!(stdout.contains("group-1|main: @ebadf openat"));
     assert!(!stdout.contains("EBADF")); // Shouldn't actually run
@@ -479,6 +474,7 @@ fn test_dry_run_single_command() {
 fn test_dry_run_threaded() {
     let (ok, stdout, _) = run(&[
         "-n",
+        "-p",
         "--group",
         "--threads",
         "2",

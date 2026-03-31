@@ -1,9 +1,13 @@
+use std::{
+    fmt::{self, Display, Formatter},
+    path::PathBuf,
+};
+
 use anyhow::Result;
 use clap::Subcommand;
-use std::fmt::{self, Display, Formatter};
-use std::io::Write;
-use std::path::PathBuf;
+use tokio::sync::mpsc;
 
+use crate::execute::LogMessage;
 use crate::routines::ebadf::EbadfSyscall;
 
 pub mod access;
@@ -118,15 +122,21 @@ impl Display for Routine {
 
 impl Routine {
     /// Runs the routine.
-    pub fn run(&self, out: &mut dyn Write) -> Result<()> {
+    pub async fn run(
+        &self,
+        thread_name: impl AsRef<str>,
+        tx: mpsc::Sender<LogMessage>,
+    ) -> Result<()> {
         match self {
-            Self::Access { path, mode } => access::run(path, *mode, out),
-            Self::CloseRange { first, last, flags } => close_range::run(*first, *last, *flags, out),
-            Self::Ebadf { syscall } => ebadf::run(*syscall, out),
-            Self::Fstat { path } => fstat::run(path, out),
-            Self::Openat2 { path, flags } => openat2::run(path, *flags, out),
-            Self::Rename { src, dst } => rename::run(src, dst, out),
-            Self::Utime { path, secs } => utime::run(path, *secs, out),
+            Self::Access { path, mode } => access::run(path, *mode, thread_name, tx).await,
+            Self::CloseRange { first, last, flags } => {
+                close_range::run(*first, *last, *flags, thread_name, tx).await
+            }
+            Self::Ebadf { syscall } => ebadf::run(*syscall, thread_name, tx).await,
+            Self::Fstat { path } => fstat::run(path, thread_name, tx).await,
+            Self::Openat2 { path, flags } => openat2::run(path, *flags, thread_name, tx).await,
+            Self::Rename { src, dst } => rename::run(src, dst, thread_name, tx).await,
+            Self::Utime { path, secs } => utime::run(path, *secs, thread_name, tx).await,
         }
     }
 }

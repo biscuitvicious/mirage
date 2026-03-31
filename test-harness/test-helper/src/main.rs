@@ -8,7 +8,8 @@ use execute::{Executor, ThreadingDispatch};
 use std::io::{self, Write};
 use std::sync::{Arc, Mutex};
 
-fn main() -> Result<()> {
+#[tokio::main]
+async fn main() -> Result<()> {
     let raw_args: Vec<String> = std::env::args().collect();
 
     // parse_args handles --help and missing args via Clap's arg_required_else_help
@@ -25,7 +26,11 @@ fn main() -> Result<()> {
     let out = build_out(&app_args)?;
     let out = Arc::new(Mutex::new(out));
 
-    dispatch.run(&app_args.plan, out)?;
+    let err = Arc::new(Mutex::new(std::io::stderr()));
+
+    dispatch
+        .run(&app_args.plan, out, err, app_args.prefix_output)
+        .await?;
 
     Ok(())
 }
@@ -57,9 +62,7 @@ fn build_dispatch(app_args: &parse::AppArgs) -> ThreadingDispatch {
     let executor = if app_args.dry_run {
         Executor::DryRun
     } else {
-        Executor::Live {
-            prefix_output: app_args.prefix_output,
-        }
+        Executor::Live
     };
 
     ThreadingDispatch { executor }

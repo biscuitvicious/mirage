@@ -1,12 +1,19 @@
 use anyhow::{Context, Result};
 use clap::ValueEnum;
 use std::fmt::{self, Display, Formatter};
-use std::io::Write;
+use tokio::sync::mpsc;
 
+use crate::execute::LogMessage;
+
+/// Test syscall behavior with an invalid file descriptor (EBADF).
+///
+/// Opens or unlinks with a deliberately bad fd to verify error handling.
 #[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
 #[clap(rename_all = "snake_case")]
 pub enum EbadfSyscall {
+    /// Test openat with bad fd (returns EBADF).
     Openat,
+    /// Test unlinkat with bad fd (returns EBADF).
     Unlinkat,
 }
 
@@ -19,7 +26,14 @@ impl Display for EbadfSyscall {
     }
 }
 
-pub fn run(syscall: EbadfSyscall, out: &mut dyn Write) -> Result<()> {
+/// Test syscall behavior with an invalid file descriptor (EBADF).
+///
+/// Opens or unlinks with a deliberately bad fd to verify error handling.
+pub async fn run(
+    syscall: EbadfSyscall,
+    thread_name: impl AsRef<str>,
+    tx: mpsc::Sender<LogMessage>,
+) -> Result<()> {
     let dir_fd = 12345;
     let path = std::ffi::CString::new("test.txt").context("Path contains null byte")?;
     unsafe {
@@ -37,14 +51,22 @@ pub fn run(syscall: EbadfSyscall, out: &mut dyn Write) -> Result<()> {
             let err = std::io::Error::last_os_error();
             let errno = err.raw_os_error();
             if errno == Some(libc::EBADF) {
-                writeln!(out, "{} EBADF: success", syscall)?;
+                tx.send(LogMessage::Stdout {
+                    thread: thread_name.as_ref().to_string(),
+                    line: format!("{} EBADF: success", syscall),
+                })
+                .await?;
             } else {
                 anyhow::bail!("{} failed with wrong errno: {:?}", syscall, err);
             }
         } else {
             if libc::close(res as i32) < 0 {
                 let err = std::io::Error::last_os_error();
-                writeln!(out, "close failed: {}", err)?;
+                tx.send(LogMessage::Stdout {
+                    thread: thread_name.as_ref().to_string(),
+                    line: format!("close failed: {}", err),
+                })
+                .await?;
             }
             anyhow::bail!("{} succeeded unexpectedly", syscall);
         }
@@ -56,17 +78,17 @@ pub fn run(syscall: EbadfSyscall, out: &mut dyn Write) -> Result<()> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn test_openat() {
-        let mut buf = Vec::new();
-        let result = run(EbadfSyscall::Openat, &mut buf);
+    #[tokio::test]
+    async fn test_openat() {
+        let (tx, _rx) = mpsc::channel(100);
+        let result = run(EbadfSyscall::Openat, "test-thread", tx).await;
         assert!(result.is_ok(), "ebadf openat should succeed: {:?}", result);
     }
 
-    #[test]
-    fn test_unlinkat() {
-        let mut buf = Vec::new();
-        let result = run(EbadfSyscall::Unlinkat, &mut buf);
+    #[tokio::test]
+    async fn test_unlinkat() {
+        let (tx, _rx) = mpsc::channel(100);
+        let result = run(EbadfSyscall::Unlinkat, "test-thread", tx).await;
         assert!(
             result.is_ok(),
             "ebadf unlinkat should succeed: {:?}",

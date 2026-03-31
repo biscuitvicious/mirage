@@ -1,8 +1,18 @@
 use anyhow::{Context, Result};
-use std::io::Write;
+use tokio::sync::mpsc;
+
+use crate::execute::LogMessage;
 use std::path::Path;
 
-pub fn run(src: &Path, dst: &Path, _out: &mut dyn Write) -> Result<()> {
+/// Runs rename(2) to move a file from source to destination.
+///
+/// Sends the result as a LogMessage via the tx channel.
+pub async fn run(
+    src: &Path,
+    dst: &Path,
+    thread_name: impl AsRef<str>,
+    tx: mpsc::Sender<LogMessage>,
+) -> Result<()> {
     let src_cstr = std::ffi::CString::new(src.to_string_lossy().as_ref())
         .context("Source path contains null byte")?;
     let dst_cstr = std::ffi::CString::new(dst.to_string_lossy().as_ref())
@@ -14,6 +24,11 @@ pub fn run(src: &Path, dst: &Path, _out: &mut dyn Write) -> Result<()> {
             anyhow::bail!("rename failed: {}", err);
         }
     }
+    tx.send(LogMessage::Stdout {
+        thread: thread_name.as_ref().to_string(),
+        line: format!("rename({} -> {}) = 0", src.display(), dst.display()),
+    })
+    .await?;
     Ok(())
 }
 
@@ -22,14 +37,16 @@ mod tests {
     use super::*;
     use std::fs;
 
-    #[test]
-    fn test_null_byte_in_src() {
-        let mut buf = Vec::new();
+    #[tokio::test]
+    async fn test_null_byte_in_src() {
+        let (tx, _rx) = mpsc::channel(100);
         let result = run(
             Path::new("/tmp/test\x00.txt"),
             Path::new("/tmp/dst.txt"),
-            &mut buf,
-        );
+            "test-thread",
+            tx,
+        )
+        .await;
         assert!(result.is_err());
         assert!(
             result
@@ -39,14 +56,16 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_null_byte_in_dst() {
-        let mut buf = Vec::new();
+    #[tokio::test]
+    async fn test_null_byte_in_dst() {
+        let (tx, _rx) = mpsc::channel(100);
         let result = run(
             Path::new("/tmp/src.txt"),
             Path::new("/tmp/test\x00.txt"),
-            &mut buf,
-        );
+            "test-thread",
+            tx,
+        )
+        .await;
         assert!(result.is_err());
         assert!(
             result
@@ -56,16 +75,16 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_real_files() {
+    #[tokio::test]
+    async fn test_real_files() {
         let dir = tempfile::tempdir().expect("Failed to create temp dir");
         let src_path = dir.path().join("src.txt");
         let dst_path = dir.path().join("dst.txt");
 
         fs::write(&src_path, "test content").expect("Failed to write source file");
 
-        let mut buf = Vec::new();
-        let result = run(&src_path, &dst_path, &mut buf);
+        let (tx, _rx) = mpsc::channel(100);
+        let result = run(&src_path, &dst_path, "test-thread", tx).await;
 
         assert!(result.is_ok(), "Rename failed: {:?}", result);
         assert!(

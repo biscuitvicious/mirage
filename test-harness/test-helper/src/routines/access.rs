@@ -1,8 +1,19 @@
 use anyhow::{Context, Result};
-use std::io::Write;
+use tokio::sync::mpsc;
+
+use crate::execute::LogMessage;
 use std::path::Path;
 
-pub fn run(path: &Path, mode_num: u32, out: &mut dyn Write) -> Result<()> {
+/// Runs the faccessat(2) system call to check file access permissions.
+///
+/// Sends the result as a LogMessage via the tx channel.
+/// Returns Ok(()) on success, or an error if the syscall fails.
+pub async fn run(
+    path: &Path,
+    mode_num: u32,
+    thread_name: impl AsRef<str>,
+    tx: mpsc::Sender<LogMessage>,
+) -> Result<()> {
     let c_path = std::ffi::CString::new(path.to_string_lossy().as_ref())
         .context("Path contains null byte")?;
 
@@ -11,24 +22,26 @@ pub fn run(path: &Path, mode_num: u32, out: &mut dyn Write) -> Result<()> {
         if res < 0 {
             let err = std::io::Error::last_os_error();
             if err.raw_os_error() == Some(libc::EACCES) {
-                writeln!(
-                    out,
-                    "access({}, {}) = -1 (EACCES)",
-                    path.display(),
-                    mode_num
-                )?;
+                tx.send(LogMessage::Stdout {
+                    thread: thread_name.as_ref().to_string(),
+                    line: format!("access({}, {}) = -1 (EACCES)", path.display(), mode_num),
+                })
+                .await?;
             } else if err.raw_os_error() == Some(libc::ENOENT) {
-                writeln!(
-                    out,
-                    "access({}, {}) = -1 (ENOENT)",
-                    path.display(),
-                    mode_num
-                )?;
+                tx.send(LogMessage::Stdout {
+                    thread: thread_name.as_ref().to_string(),
+                    line: format!("access({}, {}) = -1 (ENOENT)", path.display(), mode_num),
+                })
+                .await?;
             } else {
                 anyhow::bail!("access({}, {}) failed: {}", path.display(), mode_num, err);
             }
         } else {
-            writeln!(out, "access({}, {}) = 0", path.display(), mode_num)?;
+            tx.send(LogMessage::Stdout {
+                thread: thread_name.as_ref().to_string(),
+                line: format!("access({}, {}) = 0", path.display(), mode_num),
+            })
+            .await?;
         }
     }
     Ok(())
@@ -36,13 +49,37 @@ pub fn run(path: &Path, mode_num: u32, out: &mut dyn Write) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use tokio::sync::mpsc;
+
+    use crate::routines::access;
+
     use super::*;
     use std::fs;
 
-    #[test]
-    fn test_null_byte_in_path() {
-        let mut buf = Vec::new();
-        let result = run(Path::new("/tmp/test\x00.txt"), 2, &mut buf);
+    async fn run(
+        file_path: impl AsRef<Path>,
+        mode_num: u32,
+    ) -> std::result::Result<(Vec<String>, Vec<String>), anyhow::Error> {
+        let (tx, mut rx) = mpsc::channel(100);
+
+        access::run(file_path.as_ref(), mode_num, "thread-1", tx).await?;
+
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+
+        while let Ok(msg) = rx.try_recv() {
+            match msg {
+                LogMessage::Stdout { line, .. } => out.push(line),
+                LogMessage::Stderr { line, .. } => err.push(line),
+            }
+        }
+
+        Ok((out, err))
+    }
+
+    #[tokio::test]
+    async fn test_null_byte_in_path() {
+        let result = run(Path::new("/tmp/test\x00.txt"), 2).await;
         assert!(result.is_err());
         assert!(
             result
@@ -52,30 +89,27 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_real_file_readable() {
+    #[tokio::test]
+    async fn test_real_file_readable() {
         let dir = tempfile::tempdir().expect("Failed to create temp dir");
         let file_path = dir.path().join("test.txt");
         fs::write(&file_path, "test content").expect("Failed to write test file");
 
-        let mut buf = Vec::new();
-        let result = run(&file_path, 4, &mut buf);
+        let result = run(file_path, 4).await;
 
-        assert!(result.is_ok(), "access for read failed: {:?}", result);
+        assert!(result.is_ok(), "access for read failed");
     }
 
-    #[test]
-    fn test_real_file_nonexistent() {
+    #[tokio::test]
+    async fn test_real_file_nonexistent() {
         let dir = tempfile::tempdir().expect("Failed to create temp dir");
         let file_path = dir.path().join("nonexistent.txt");
 
-        let mut buf = Vec::new();
-        let result = run(&file_path, 4, &mut buf);
+        let result = run(&file_path, 4).await;
 
         assert!(
             result.is_ok(),
-            "access for nonexistent file should return error but not crash: {:?}",
-            result
+            "access for nonexistent file should return error but not crash"
         );
     }
 }
