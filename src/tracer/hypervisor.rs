@@ -2281,7 +2281,7 @@ mod tests {
             "Child's CWD should NOT be overwritten"
         );
         assert!(
-            child_dirty.fd_paths.get(&3).is_none(),
+            !child_dirty.fd_paths.contains_key(&3),
             "Child's dirty FD should NOT be overwritten by parent"
         );
     }

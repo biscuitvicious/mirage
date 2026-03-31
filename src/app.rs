@@ -16,7 +16,7 @@ use crate::{
     verbose,
 };
 
-use types::pretty_print_command_line;
+use util::format::quote_shell_args;
 
 #[derive(Parser, Debug)]
 #[command(author, version, about, long_about = None)]
@@ -71,7 +71,7 @@ pub fn run_iter(args_itr: impl Iterator<Item = String>) -> Result<()> {
 }
 
 pub fn run_vec(args_vec: Vec<String>) -> Result<()> {
-    let pretty_argv = pretty_print_command_line(&args_vec);
+    let pretty_argv = quote_shell_args(&args_vec);
     info!("Initializing Mirage: {}", pretty_argv);
 
     let args = Args::parse_from(&args_vec);

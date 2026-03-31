@@ -12,6 +12,7 @@ use std::iter::once;
 use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::Duration;
+use util::into_c_strings;
 
 use tracing::info;
 
@@ -24,7 +25,7 @@ use crate::{
     },
 };
 
-use types::{into_c_string, truncating_join};
+use util::{format::truncating_join, into_c_string};
 
 #[repr(i32)]
 #[derive(Data!, Order!, Serde!, Debug)]
@@ -168,10 +169,10 @@ impl Bootstrap {
     ) -> Result<(CString, Vec<CString>, Vec<CString>), anyhow::Error> {
         let c_cmd = into_c_string(cmd.clone())?;
 
-        let c_argv = once(cmd.clone()) // argv[0] is always the command itself
-            .chain(args) // ... followed by its arguments
-            .map(into_c_string)
-            .collect::<Result<Vec<_>>>()?;
+        let c_argv: Vec<CString> = into_c_strings(
+            once(cmd.clone()) // argv[0] is always the command itself
+                .chain(args), // ... followed by its arguments
+        )?;
 
         let env_map = if keep_env {
             std::env::vars().collect::<HashMap<String, String>>()
@@ -179,11 +180,7 @@ impl Bootstrap {
             HashMap::with_capacity(0)
         };
 
-        let c_envp = env_map
-            .iter()
-            .map(|(k, v)| format!("{k}={v}"))
-            .map(into_c_string)
-            .collect::<Result<Vec<_>>>()?;
+        let c_envp: Vec<CString> = into_c_strings(env_map.iter().map(|(k, v)| format!("{k}={v}")))?;
 
         Ok((c_cmd, c_argv, c_envp))
     }

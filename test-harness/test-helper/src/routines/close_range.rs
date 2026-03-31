@@ -1,11 +1,12 @@
-use anyhow::{Result, bail};
+use anyhow::Result;
+use std::io::Write;
 
-pub fn run(first: i32, last: i32, flags: i32) -> Result<()> {
+pub fn run(first: u32, last: u32, flags: u32, out: &mut dyn Write) -> Result<()> {
     unsafe {
         let res = libc::syscall(libc::SYS_close_range, first, last, flags);
         if res < 0 {
             let err = std::io::Error::last_os_error();
-            bail!(
+            anyhow::bail!(
                 "close_range({}, {}, {}) failed: {}",
                 first,
                 last,
@@ -13,7 +14,7 @@ pub fn run(first: i32, last: i32, flags: i32) -> Result<()> {
                 err
             );
         }
-        println!("close_range({}, {}, {}) = {}", first, last, flags, res);
+        writeln!(out, "close_range({}, {}, {}) = {}", first, last, flags, res)?;
     }
     Ok(())
 }
@@ -24,13 +25,15 @@ mod tests {
 
     #[test]
     fn test_success() {
-        let result = run(1000, 1100, 0);
+        let mut buf = Vec::new();
+        let result = run(1000, 1100, 0, &mut buf);
         assert!(result.is_ok(), "close_range failed: {:?}", result);
     }
 
     #[test]
     fn test_cloexec() {
-        let result = run(1000, 1100, libc::CLOSE_RANGE_CLOEXEC as i32);
+        let mut buf = Vec::new();
+        let result = run(1000, 1100, libc::CLOSE_RANGE_CLOEXEC as u32, &mut buf);
         assert!(
             result.is_ok(),
             "close_range with CLOEXEC failed: {:?}",
@@ -40,7 +43,8 @@ mod tests {
 
     #[test]
     fn test_unshare() {
-        let result = run(1000, 1100, libc::CLOSE_RANGE_UNSHARE as i32);
+        let mut buf = Vec::new();
+        let result = run(1000, 1100, libc::CLOSE_RANGE_UNSHARE as u32, &mut buf);
         assert!(
             result.is_ok(),
             "close_range with UNSHARE failed: {:?}",

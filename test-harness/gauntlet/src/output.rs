@@ -9,7 +9,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use types::{pretty_print_command_line, quote_shell_like, truncate, truncating_join};
+use util::format::{quote_shell_arg, quote_shell_args, truncate, truncating_join};
 
 #[must_use = "Command exit status must be verified with .ok(), .err(), or .exit()"]
 #[derive(Clone, Debug)]
@@ -107,7 +107,7 @@ impl<'a> OutputContent<'a> {
                         label,
                         lines.len(),
                         lines
-                            .into_iter()
+                            .iter()
                             .map(|&line| format!(
                                 "  > {}\n",
                                 truncate(line, Self::MAX_LINE_LENGTH, "...")
@@ -177,7 +177,7 @@ impl Display for CommandResultInspector<'_> {
             f,
             "RUN: {}\nCMD:\n  $ {}\n{}{}{}",
             self.format_run(),
-            truncate(&self.format_command_line(), Self::MAX_CMD_LENGTH, "..."),
+            truncate(self.format_command_line(), Self::MAX_CMD_LENGTH, "..."),
             self.stdout,
             self.stderr,
             self.log,
@@ -193,7 +193,7 @@ impl<'a> CommandResultInspector<'a> {
         let formatted_run = truncating_join(
             chain(
                 Some(self.options.cmd.clone()),
-                self.options.args.iter().map(quote_shell_like),
+                self.options.args.iter().map(quote_shell_arg),
             ),
             " ",
             Self::MAX_RUN_LENGTH,
@@ -212,7 +212,7 @@ impl<'a> CommandResultInspector<'a> {
         let formatted_envs = self
             .envs
             .iter()
-            .map(|(k, v)| format!("{}={}", k, quote_shell_like(v)))
+            .map(|(k, v)| format!("{}={}", k, quote_shell_arg(v)))
             .collect::<Vec<_>>()
             .join(" ");
 
@@ -220,7 +220,7 @@ impl<'a> CommandResultInspector<'a> {
             "{} {} {}",
             formatted_envs,
             self.command,
-            pretty_print_command_line(&self.args)
+            quote_shell_args(&self.args)
         )
     }
 
@@ -288,10 +288,12 @@ impl<'a> CommandResultInspector<'a> {
         let mount = mounts
             .iter()
             .find(|m| m.mount_point == mount_point_path)
-            .expect(&format!(
-                "Expected mount at {:?}, but none was found\n{}",
-                mount_point, self
-            ));
+            .unwrap_or_else(|| {
+                panic!(
+                    "Expected mount at {:?}, but none was found\n{}",
+                    mount_point, self
+                )
+            });
 
         let inspector = match &mount.implementation {
             MountImplementation::Overlay { layers } => OverlayInspector::new(layers.clone()),
@@ -421,7 +423,7 @@ impl OutputInspector {
 
     pub fn captures(&self, regex: &str) -> Vec<Vec<&str>> {
         Regex::new(regex)
-            .expect(&format!("Invalid regex: {:?}", regex))
+            .unwrap_or_else(|_| panic!("Invalid regex: {:?}", regex))
             .captures_iter(&self.text)
             .map(|c| c.iter().skip(1).flatten().map(|m| m.as_str()).collect())
             .collect()
@@ -528,7 +530,8 @@ impl<'a> OutputCheck<'a> {
             return self;
         }
 
-        let rex = Regex::new(pattern).expect(&format!("Invalid regex pattern: {:?}", pattern));
+        let rex =
+            Regex::new(pattern).unwrap_or_else(|_| panic!("Invalid regex pattern: {:?}", pattern));
 
         if !rex.is_match(&self.output.text) {
             self.failure = Some(format!(

@@ -4,10 +4,8 @@ version = "0.1.0"
 edition = "2024"
 publish = false
 
-[workspace]
-members = ["."]
-
 [dependencies]
+util = { path = "../../util" }
 anyhow = "1.0.102"
 libc = "0.2"
 clap = { version = "4.6.0", features = ["derive"] }
@@ -16,9 +14,3 @@ shlex = "1"
 [dev-dependencies]
 duct = "1"
 tempfile = "3"
-
-[profile.dev]
-opt-level = "s"      # Optimize for size
-lto = "thin"         # Thin LTO for better size/speed balance
-codegen-units = 1    # Allow better optimization/compression
-debug = true         # Keep full debug info for debuggability

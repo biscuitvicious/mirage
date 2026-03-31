@@ -11,47 +11,48 @@ fn run(args: &[&str]) -> (bool, String, String) {
         .unchecked()
         .run()
         .expect("failed to spawn test-helper");
-    (
-        out.status.success(),
-        String::from_utf8_lossy(&out.stdout).to_string(),
-        String::from_utf8_lossy(&out.stderr).to_string(),
-    )
+    let ok = out.status.success();
+    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+    let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+
+    if !ok {
+        println!("COMMAND FAILED. args: {:?}", args);
+        println!("STDOUT:\n{}", stdout);
+        println!("STDERR:\n{}", stderr);
+    }
+
+    (ok, stdout, stderr)
 }
 
 #[test]
 fn test_no_args_shows_usage() {
-    let (ok, stdout, _) = run(&[]);
+    let (ok, stdout, stderr) = run(&[]);
     assert!(!ok);
-    assert!(stdout.contains("Usage:") || stdout.contains("test-helper"));
+    let all_out = format!("{}{}", stdout, stderr);
+    assert!(all_out.contains("Usage: test-helper"));
 }
 
 #[test]
 fn test_unknown_command_fails() {
     let (ok, _, stderr) = run(&["foobar"]);
     assert!(!ok);
-    assert!(stderr.contains("unrecognized subcommand"));
+    assert!(stderr.contains("unrecognized routine"));
 }
 
 #[test]
 fn test_missing_required_args_fails() {
     let (ok, _, stderr) = run(&["openat2", "/tmp/test.txt"]);
     assert!(!ok);
-    assert!(stderr.contains("required"));
+    assert!(stderr.contains("requires 2 arguments"));
 }
 
 #[test]
 fn test_help_shows_usage() {
     let (ok, stdout, _) = run(&["--help"]);
     assert!(ok);
-    assert!(stdout.contains("test-helper"));
-    assert!(stdout.contains("openat2"));
-    assert!(stdout.contains("rename"));
-    assert!(stdout.contains("access"));
-    assert!(stdout.contains("utime"));
-    assert!(stdout.contains("close-range"));
-    assert!(stdout.contains("ebadf"));
-    assert!(stdout.contains("fstat"));
-    assert!(stdout.contains("@"));
+    assert!(stdout.contains("Usage: test-helper"));
+    assert!(stdout.contains("--routine"));
+    assert!(stdout.contains("--script"));
 }
 
 // --- Trailing subcommand (no prefix) ---
@@ -63,10 +64,17 @@ fn test_close_range_alias_accepted() {
 }
 
 #[test]
-fn test_close_range_kebab() {
-    let (ok, stdout, _) = run(&["close-range", "1000", "1100", "0"]);
-    assert!(ok, "close-range kebab-case should work");
+fn test_close_range_underscore() {
+    let (ok, stdout, _) = run(&["close_range", "1000", "1100", "0"]);
+    assert!(ok, "close_range snake_case should work");
     assert!(stdout.contains("close_range(1000, 1100, 0)"));
+}
+
+#[test]
+fn test_close_range_invalid_flags_fails() {
+    let (ok, _, stderr) = run(&["close_range", "1000", "1100", "7"]);
+    assert!(!ok);
+    assert!(stderr.contains("Invalid close_range flags"));
 }
 
 #[test]
@@ -87,7 +95,7 @@ fn test_ebadf_unlinkat() {
 fn test_ebadf_unknown_syscall_fails() {
     let (ok, _, stderr) = run(&["ebadf", "nonexistent"]);
     assert!(!ok);
-    assert!(stderr.contains("unknown syscall for ebadf test"));
+    assert!(stderr.contains("invalid value 'nonexistent'"));
 }
 
 #[test]
@@ -128,6 +136,13 @@ fn test_access_nonexistent_file() {
     let (ok, stdout, _) = run(&["access", &file.to_string_lossy(), "4"]);
     assert!(ok);
     assert!(stdout.contains("ENOENT"));
+}
+
+#[test]
+fn test_access_invalid_mode_fails() {
+    let (ok, _, stderr) = run(&["access", "/tmp/test.txt", "8"]);
+    assert!(!ok);
+    assert!(stderr.contains("Failed to parse arguments for routine access"));
 }
 
 #[test]
@@ -187,7 +202,7 @@ fn test_openat2_real_file() {
 fn test_openat2_invalid_flags_fails() {
     let (ok, _, stderr) = run(&["openat2", "/tmp/test.txt", "abc"]);
     assert!(!ok);
-    assert!(stderr.contains("Failed to parse 'flags' as u64"));
+    assert!(stderr.contains("Failed to parse arguments for routine openat2"));
 }
 
 #[test]
@@ -197,98 +212,86 @@ fn test_openat2_bad_flags_fails() {
     assert!(stderr.contains("openat2 requires O_RDWR or O_WRONLY with O_CREAT"));
 }
 
-// --- -c with @ prefix (syscall) ---
+#[test]
+fn test_openat2_out_of_range_flags_fails() {
+    let (ok, _, stderr) = run(&["openat2", "/tmp/test.txt", "5000000000"]); // > u32::MAX
+    assert!(!ok);
+    assert!(stderr.contains("Failed to parse arguments for routine openat2"));
+}
+
+// --- -r (syscall) ---
 
 #[test]
 fn test_c_syscall_ebadf() {
-    let (ok, stdout, _) = run(&["-c", "@ebadf openat"]);
-    assert!(ok);
-    assert!(stdout.contains("EBADF"));
-}
-
-#[test]
-fn test_c_syscall_with_space() {
-    let (ok, stdout, _) = run(&["-c", "@ ebadf openat"]);
+    let (ok, stdout, _) = run(&["-r", "ebadf openat"]);
     assert!(ok);
     assert!(stdout.contains("EBADF"));
 }
 
 #[test]
 fn test_c_syscall_close_range() {
-    let (ok, stdout, _) = run(&["-c", "@close_range 1000 1100 0"]);
+    let (ok, stdout, _) = run(&["-r", "close_range 1000 1100 0"]);
     assert!(ok);
     assert!(stdout.contains("close_range(1000, 1100, 0)"));
 }
 
 #[test]
 fn test_c_syscall_long_form() {
-    let (ok, stdout, _) = run(&["--command", "@close_range 1000 1100 0"]);
+    let (ok, stdout, _) = run(&["--routine", "close_range 1000 1100 0"]);
     assert!(ok);
     assert!(stdout.contains("close_range(1000, 1100, 0)"));
 }
 
 #[test]
 fn test_c_syscall_bad_command_fails() {
-    let (ok, _, stderr) = run(&["-c", "@nonexistent_cmd"]);
+    let (ok, _, stderr) = run(&["-r", "nonexistent_cmd"]);
     assert!(!ok);
-    assert!(stderr.contains("unrecognized") || stderr.contains("nonexistent_cmd"));
+    assert!(
+        stderr.contains("error: unrecognized subcommand") || stderr.contains("nonexistent_cmd")
+    );
 }
 
 #[test]
 fn test_c_syscall_bad_args_fails() {
-    let (ok, _, stderr) = run(&["-c", "@openat2 /tmp/test.txt"]);
+    let (ok, _, stderr) = run(&["-r", "openat2 /tmp/test.txt"]);
     assert!(!ok);
-    assert!(stderr.contains("required"));
+    assert!(stderr.contains("requires 2 arguments"));
 }
 
-#[test]
-fn test_c_syscall_empty_after_at_fails() {
-    let (ok, _, stderr) = run(&["-c", "@"]);
-    assert!(!ok);
-    assert!(stderr.contains("did not specify"));
-}
-
-#[test]
-fn test_c_syscall_whitespace_after_at_fails() {
-    let (ok, _, stderr) = run(&["-c", "@   "]);
-    assert!(!ok);
-    assert!(stderr.contains("did not specify"));
-}
-
-// --- -c with no prefix (shell) ---
+// --- -s (shell) ---
 
 #[test]
 fn test_c_shell_simple() {
-    let (ok, stdout, _) = run(&["-c", "echo hello world"]);
+    let (ok, stdout, _) = run(&["-s", "echo hello world"]);
     assert!(ok);
     assert!(stdout.contains("hello world"));
 }
 
 #[test]
 fn test_shell_exit_code_fails() {
-    let (ok, _, stderr) = run(&["-c", "exit 42"]);
+    let (ok, _, stderr) = run(&["-s", "exit 42"]);
     assert!(!ok);
     assert!(stderr.contains("exited with code"));
 }
 
 #[test]
 fn test_c_shell_empty_fails() {
-    let (ok, _, stderr) = run(&["-c", "   "]);
+    let (ok, _, stderr) = run(&["-s", "   "]);
     assert!(!ok);
-    assert!(stderr.contains("empty"));
+    assert!(stderr.contains("Empty"));
 }
 
-// --- Interleaved @syscalls and shell in -c ---
+// --- Interleaved syscalls and shell ---
 
 #[test]
 fn test_interleaved_syscall_shell_syscall() {
     let (ok, stdout, _) = run(&[
-        "-c",
-        "@ebadf openat",
-        "-c",
+        "-r",
+        "ebadf openat",
+        "-s",
         "echo middle",
-        "-c",
-        "@ebadf unlinkat",
+        "-r",
+        "ebadf unlinkat",
     ]);
     assert!(ok);
     assert!(stdout.contains("EBADF"));
@@ -301,8 +304,8 @@ fn test_interleaved_syscall_shell_syscall() {
 }
 
 #[test]
-fn test_interleaved_shell_syscall_shell() {
-    let (ok, stdout, _) = run(&["-c", "echo first", "-c", "@ebadf openat", "-c", "echo last"]);
+fn test_interleaved_shell_routine_shell() {
+    let (ok, stdout, _) = run(&["-s", "echo first", "-r", "ebadf openat", "-s", "echo last"]);
     assert!(ok);
     let first = stdout.find("first").unwrap();
     let ebadf = stdout.find("EBADF").unwrap();
@@ -312,16 +315,16 @@ fn test_interleaved_shell_syscall_shell() {
 }
 
 #[test]
-fn test_interleaved_with_trailing_subcommand() {
+fn test_interleaved_execs_and_trailing_subcommand() {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("test.txt");
     std::fs::write(&file, "hello").unwrap();
 
     let (ok, stdout, _) = run(&[
-        "-c",
+        "-s",
         "echo before",
-        "-c",
-        "@ebadf openat",
+        "-r",
+        "ebadf openat",
         "fstat",
         &file.to_string_lossy(),
     ]);
@@ -338,14 +341,209 @@ fn test_interleaved_with_trailing_subcommand() {
 
 #[test]
 fn test_c_multiple_syscalls() {
-    let (ok, stdout, _) = run(&["-c", "@ebadf openat", "-c", "@ebadf unlinkat"]);
+    let (ok, stdout, _) = run(&["-r", "ebadf openat", "-r", "ebadf unlinkat"]);
     assert!(ok);
     assert!(stdout.contains("EBADF"));
 }
 
 #[test]
 fn test_shell_failure_stops_sequence() {
-    let (ok, _, stderr) = run(&["-c", "exit 1", "-c", "@ebadf openat"]);
+    let (ok, _, stderr) = run(&["-s", "exit 1", "-r", "ebadf openat"]);
     assert!(!ok);
     assert!(stderr.contains("exited with code"));
+}
+
+// --- --group threading tests ---
+
+#[test]
+fn test_group_no_flags_backwards_compat() {
+    let (ok, stdout, _) = run(&["-s", "echo a", "-s", "echo b"]);
+    assert!(ok);
+    assert!(stdout.contains("a"));
+    assert!(stdout.contains("b"));
+}
+
+#[test]
+fn test_group_two_groups_parallel() {
+    let (ok, stdout, _) = run(&[
+        "--group",
+        "-s",
+        "echo group0",
+        "--group",
+        "-s",
+        "echo group1",
+    ]);
+    assert!(ok);
+    assert!(stdout.contains("group0"));
+    assert!(stdout.contains("group1"));
+}
+
+#[test]
+fn test_group_implicit_plus_explicit() {
+    let (ok, stdout, _) = run(&["-s", "echo implicit", "--group", "-s", "echo explicit"]);
+    assert!(ok);
+    assert!(stdout.contains("implicit"));
+    assert!(stdout.contains("explicit"));
+}
+
+#[test]
+fn test_group_three_groups() {
+    let (ok, stdout, _) = run(&[
+        "-s",
+        "echo first",
+        "--group",
+        "-s",
+        "echo second",
+        "--group",
+        "-s",
+        "echo third",
+    ]);
+    assert!(ok);
+    assert!(stdout.contains("first"));
+    assert!(stdout.contains("second"));
+    assert!(stdout.contains("third"));
+}
+
+#[test]
+fn test_trailing_subcommand_implicit_group() {
+    let (ok, stdout, _) = run(&[
+        "--group",
+        "-s",
+        "echo parallel",
+        "close_range",
+        "1000",
+        "1100",
+        "0",
+    ]);
+    assert!(ok);
+    assert!(stdout.contains("parallel"));
+    assert!(stdout.contains("close_range(1000, 1100, 0)"));
+}
+
+#[test]
+fn test_group_multiple_commands_per_group() {
+    let (ok, stdout, _) = run(&[
+        "--group", "-s", "echo a", "-s", "echo b", "--group", "-s", "echo c",
+    ]);
+    assert!(ok);
+    assert!(stdout.contains("a"));
+    assert!(stdout.contains("b"));
+    assert!(stdout.contains("c"));
+}
+
+#[test]
+fn test_group_fail_fast() {
+    let (ok, _, stderr) = run(&[
+        "--group",
+        "-s",
+        "exit 1",
+        "--group",
+        "-s",
+        "echo should_not_run",
+    ]);
+    assert!(!ok);
+    assert!(stderr.contains("exit") || stderr.contains("group"));
+}
+
+#[test]
+fn test_trailing_subcommand_implicit_group_and_bare_script() {
+    // bare -s creates implicit group, --group creates explicit, trailing subcommand creates implicit
+    let (ok, stdout, _) = run(&[
+        "-s",
+        "echo bare",
+        "--group",
+        "-s",
+        "echo grouped",
+        "close_range",
+        "1000",
+        "1100",
+        "0",
+    ]);
+    assert!(ok);
+    assert!(stdout.contains("bare"));
+    assert!(stdout.contains("grouped"));
+    assert!(stdout.contains("close_range(1000, 1100, 0)"));
+}
+
+// --- Dry Run Tests (-n / --dry-run) ---
+
+#[test]
+fn test_dry_run_single_command() {
+    let (ok, stdout, _) = run(&["-n", "-r", "ebadf openat"]);
+    assert!(ok);
+    assert!(stdout.contains("group-1|main: @ebadf openat"));
+    assert!(!stdout.contains("EBADF")); // Shouldn't actually run
+}
+
+#[test]
+fn test_dry_run_threaded() {
+    let (ok, stdout, _) = run(&[
+        "-n",
+        "--group",
+        "--threads",
+        "2",
+        "-r",
+        "ebadf openat",
+        "-s",
+        "echo hello",
+    ]);
+    assert!(ok);
+    assert!(stdout.contains("group-1|thread-1: @ebadf openat"));
+    assert!(stdout.contains("group-1|thread-1: sh -c 'echo hello'"));
+    assert!(stdout.contains("group-1|thread-2: @ebadf openat"));
+    assert!(stdout.contains("group-1|thread-2: sh -c 'echo hello'"));
+    assert!(!stdout.contains("EBADF"));
+    assert!(!stdout.contains("hello\n"));
+}
+
+#[test]
+fn test_output_to_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let out_file = dir.path().join("out.txt");
+
+    let (ok, stdout, _) = run(&["-s", "echo hello world", "-o", out_file.to_str().unwrap()]);
+    assert!(ok);
+    assert!(!stdout.contains("hello world"));
+
+    let content = std::fs::read_to_string(&out_file).unwrap();
+    assert!(content.contains("hello world"));
+}
+
+#[test]
+fn test_syscall_output_to_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let out_file = dir.path().join("out.txt");
+
+    let (ok, stdout, _) = run(&["-r", "ebadf openat", "-o", out_file.to_str().unwrap()]);
+    assert!(ok);
+    assert!(!stdout.contains("EBADF"));
+
+    let content = std::fs::read_to_string(&out_file).unwrap();
+    assert!(content.contains("EBADF"));
+}
+
+#[test]
+fn test_syscall_error_to_stderr_not_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let out_file = dir.path().join("out.txt");
+
+    let (ok, _stdout, stderr) = run(&["-r", "ebadf nonexistent", "-o", out_file.to_str().unwrap()]);
+    assert!(!ok);
+    assert!(stderr.contains("invalid value 'nonexistent'"));
+
+    let content = std::fs::read_to_string(&out_file).unwrap_or_default();
+    assert!(!content.contains("invalid value 'nonexistent'"));
+}
+#[test]
+fn test_output_to_fd() {
+    // fd 1 is stdout
+    let (ok, stdout, _) = run(&["-s", "echo hello fd", "-o", "1"]);
+    assert!(ok);
+    assert!(stdout.contains("hello fd"));
+
+    // fd 2 is stderr
+    let (ok, stdout, stderr) = run(&["-s", "echo hello fd 2", "-o", "2"]);
+    assert!(ok);
+    assert!(!stdout.contains("hello fd 2"));
+    assert!(stderr.contains("hello fd 2"));
 }

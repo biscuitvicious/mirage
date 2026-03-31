@@ -150,10 +150,10 @@ impl<'a> CommandInvocation<'a> {
     }
 }
 
-const RUST_LOG: &'static str = "RUST_LOG";
-const DEFAULT_RUST_LOG: &'static str = "info";
-const LOG_FILE: &'static str = "LOG_FILE";
-const RUST_BACKTRACE: &'static str = "RUST_BACKTRACE";
+const RUST_LOG: &str = "RUST_LOG";
+const DEFAULT_RUST_LOG: &str = "info";
+const LOG_FILE: &str = "LOG_FILE";
+const RUST_BACKTRACE: &str = "RUST_BACKTRACE";
 
 #[derive(Clone, Debug)]
 pub struct CommandRunOptions {

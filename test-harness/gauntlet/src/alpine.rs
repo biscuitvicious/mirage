@@ -8,13 +8,13 @@ use tempfile::TempDir;
 use crate::util::TarArchive;
 
 #[cfg(target_arch = "aarch64")]
-pub const ALPINE_TAR_PATH: &'static str = concat!(
+pub const ALPINE_TAR_PATH: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/assets/alpine-minirootfs-3.23.2-aarch64.tar.gz"
 );
 
 #[cfg(target_arch = "x86_64")]
-pub const ALPINE_TAR_PATH: &'static str = concat!(
+pub const ALPINE_TAR_PATH: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/assets/alpine-minirootfs-3.23.2-x86_64.tar.gz"
 );

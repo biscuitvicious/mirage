@@ -10,17 +10,8 @@ use tempfile::{NamedTempFile, TempPath};
 
 use crate::{Mount, MountImplementation, MountMode};
 
-#[cfg(target_arch = "aarch64")]
-const TEST_HELPER_BYTES: &'static [u8] = include_bytes!(concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/../test-helper/target/aarch64-unknown-linux-musl/release/test-helper"
-));
-
-#[cfg(target_arch = "x86_64")]
-const TEST_HELPER_BYTES: &'static [u8] = include_bytes!(concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/../test-helper/target/x86_64-unknown-linux-musl/release/test-helper"
-));
+// Automatically embedded binary from the build script.
+const TEST_HELPER_BYTES: &[u8] = include_bytes!(env!("TEST_HELPER_BIN_PATH"));
 
 // NOTE ON PATH SELECTION (ANDROID/TERMUX COMPATIBILITY):
 // We MUST NOT use standard Linux paths like `/usr/bin/mirage`, `/bin/mirage`, `/etc`, etc.

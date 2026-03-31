@@ -213,7 +213,7 @@ impl<'a> Gauntlet<'a> {
     pub fn root(&self) -> PathBuf {
         self.mounts
             .iter()
-            .rfind(|m| m.mount_point == PathBuf::from("/"))
+            .rfind(|m| m.mount_point == std::path::Path::new("/"))
             .map(|m| m.host_path())
             .unwrap_or_else(|| PathBuf::from("/"))
     }
@@ -271,16 +271,13 @@ impl<'a> Gauntlet<'a> {
         self.mounts
             .iter()
             .rfind(|mnt| mnt.mount_point == mount_point)
-            .expect(&format!(
-                "Failed to find mount at: '{}'",
-                mount_point.display()
-            ))
+            .unwrap_or_else(|| panic!("Failed to find mount at: '{}'", mount_point.display()))
     }
 
     pub fn is_root_jail(&self) -> bool {
         self.mounts
             .iter()
-            .any(|m| m.mount_point == PathBuf::from("/"))
+            .any(|m| m.mount_point == std::path::Path::new("/"))
     }
 
     pub fn with_host_passthrough_root(self) -> Self {
@@ -507,10 +504,9 @@ impl<'a> Gauntlet<'a> {
 
         let inspector = OverlayInspector::new(mount_layers.clone());
 
-        init(&inspector).expect(&format!(
-            "Initializer failed for tmp overlay mount: {:?}",
-            &inspector,
-        ));
+        init(&inspector).unwrap_or_else(|_| {
+            panic!("Initializer failed for tmp overlay mount: {:?}", &inspector,)
+        });
 
         self.mounts.push(Mount {
             mount_point: PathBuf::from(mount_point),

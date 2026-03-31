@@ -1,12 +1,19 @@
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
+use std::io::Write;
+use std::path::Path;
 
-pub fn run(path: String) -> Result<()> {
-    let c_path = std::ffi::CString::new(path.as_str()).context("Path contains null byte")?;
+pub fn run(path: &Path, out: &mut dyn Write) -> Result<()> {
+    let c_path = std::ffi::CString::new(path.to_string_lossy().as_ref())
+        .context("Path contains null byte")?;
 
     unsafe {
         let fd = libc::open(c_path.as_ptr(), libc::O_RDONLY);
         if fd < 0 {
-            bail!("open({}) failed: {}", path, std::io::Error::last_os_error());
+            anyhow::bail!(
+                "open({}) failed: {}",
+                path.display(),
+                std::io::Error::last_os_error()
+            );
         }
 
         let mut stat_buf: libc::stat = std::mem::zeroed();
@@ -14,17 +21,21 @@ pub fn run(path: String) -> Result<()> {
         libc::close(fd);
 
         if res < 0 {
-            bail!(
+            anyhow::bail!(
                 "fstat({}) failed: {}",
-                path,
+                path.display(),
                 std::io::Error::last_os_error()
             );
         }
 
-        println!(
+        writeln!(
+            out,
             "fstat({}) ok: ino={} mode={:o} size={}",
-            path, stat_buf.st_ino, stat_buf.st_mode, stat_buf.st_size
-        );
+            path.display(),
+            stat_buf.st_ino,
+            stat_buf.st_mode,
+            stat_buf.st_size
+        )?;
     }
     Ok(())
 }
@@ -36,7 +47,8 @@ mod tests {
 
     #[test]
     fn test_null_byte_in_path() {
-        let result = run("/tmp/test\x00.txt".to_string());
+        let mut buf = Vec::new();
+        let result = run(Path::new("/tmp/test\x00.txt"), &mut buf);
         assert!(result.is_err());
         assert!(
             result
@@ -48,7 +60,11 @@ mod tests {
 
     #[test]
     fn test_nonexistent_file() {
-        let result = run("/tmp/nonexistent_file_test_helper_12345.txt".to_string());
+        let mut buf = Vec::new();
+        let result = run(
+            Path::new("/tmp/nonexistent_file_test_helper_12345.txt"),
+            &mut buf,
+        );
         assert!(result.is_err());
         assert!(result.unwrap_err().to_string().contains("open"));
     }
@@ -59,7 +75,8 @@ mod tests {
         let file_path = dir.path().join("test.txt");
         fs::write(&file_path, "test content").expect("Failed to write test file");
 
-        let result = run(file_path.to_string_lossy().to_string());
+        let mut buf = Vec::new();
+        let result = run(&file_path, &mut buf);
 
         assert!(result.is_ok(), "fstat failed: {:?}", result);
     }

@@ -6,7 +6,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use tempfile::TempDir;
 
-use types::arch_word_align;
+use util::arch_word_align;
 
 #[test]
 fn test_vfs_file_binding_safety() -> io::Result<()> {

@@ -5,7 +5,8 @@ edition = "2024"
 publish = false
 
 [dependencies]
-types = { path = "../../types" }
+util = { path = "../../util" }
+test-helper = { path = "../test-helper" }
 anyhow = "1.0.102"
 regex = "1"
 tempfile = "3.27"

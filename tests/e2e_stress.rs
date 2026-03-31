@@ -91,7 +91,7 @@ fn test_stress_heavy_filesystem(#[case] gauntlet: Gauntlet) -> Result<()> {
 
         // Create subdirectory for lock contention (keeps lock operations separate
         // from ls on shared_arena, but still stresses the same overlay mount)
-        create_dir(&shared_arena.join("contention"))?;
+        create_dir(shared_arena.join("contention"))?;
 
         Ok(())
     });

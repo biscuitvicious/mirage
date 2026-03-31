@@ -5,7 +5,7 @@ use std::fmt::Debug;
 use std::fmt::Formatter;
 use std::mem::MaybeUninit;
 
-use types::{Hex, Naked};
+use util::format::{Hex, Naked};
 
 use crate::{Data, Serde};
 

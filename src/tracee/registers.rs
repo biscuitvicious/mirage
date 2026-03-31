@@ -228,18 +228,19 @@ mod tests {
         use super::*;
 
         fn create_mock_native_regs() -> NativeRegisters {
-            let mut native = NativeRegisters::default();
-            native.orig_rax = 1; // write syscall
-            native.rdi = 2; // fd
-            native.rsi = 0x1000; // buf
-            native.rdx = 10; // count
-            native.r10 = 0;
-            native.r8 = 0;
-            native.r9 = 0;
-            native.rax = 1; // return value (same as nr on entry usually)
-            native.rip = 0x2000;
-            native.rsp = 0x3000;
-            native
+            NativeRegisters {
+                orig_rax: 1, // write syscall
+                rdi: 2,      // fd
+                rsi: 0x1000, // buf
+                rdx: 10,     // count
+                r10: 0,
+                r8: 0,
+                r9: 0,
+                rax: 1, // return value (same as nr on entry usually)
+                rip: 0x2000,
+                rsp: 0x3000,
+                ..Default::default()
+            }
         }
 
         #[test]

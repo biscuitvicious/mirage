@@ -4,14 +4,14 @@ version = "0.1.0"
 edition = "2024"
 
 [workspace]
-members = [".", "types", "test-harness/gauntlet"]
+members = [".", "util", "test-harness/gauntlet", "test-harness/test-helper"]
 
 [package.metadata.android]
 build_targets = ["aarch64-linux-android"]
 min_sdk_version = 35
 
 [dependencies]
-types = { path = "types" }
+util = { path = "util" }
 nix = { version = "0.31.2", features = ["ptrace", "uio", "user", "process", "signal", "fs"] }
 libc = "0.2"
 clap = { version = "4.6.0", features = ["derive"] }
@@ -28,9 +28,17 @@ lru = "0.16.3"
 
 [dev-dependencies]
 gauntlet = { path = "test-harness/gauntlet" }
+test-helper = { path = "test-harness/test-helper" }
 tempfile = "3.27"
 rstest = "0.26.1"
 rstest_reuse = "0.7.0"
 
 [profile.test]
 opt-level = 1
+
+# Ensure test-helper is always optimized even in dev/test profiles
+[profile.dev.package.test-helper]
+opt-level = 3
+
+[profile.test.package.test-helper]
+opt-level = 3

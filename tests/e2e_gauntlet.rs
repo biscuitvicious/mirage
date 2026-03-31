@@ -268,11 +268,11 @@ fn test_complex_symlink_chain(#[case] gauntlet: Gauntlet) -> Result<()> {
         Ok(())
     });
 
-    let expected_os = read_os_name(&*gauntlet.root().join("etc/os-release").to_string_lossy())?;
+    let expected_os = read_os_name(&gauntlet.root().join("etc/os-release").to_string_lossy())?;
 
     // Verify mirage can follow the chain
     gauntlet
-        .run_shell_script(&format!("grep 'NAME={}' /work/os-link-3", expected_os))
+        .run_shell_script(format!("grep 'NAME={}' /work/os-link-3", expected_os))
         .ok();
 
     Ok(())
@@ -291,7 +291,7 @@ fn test_rmdir_transparent_fallback(mut gauntlet: Gauntlet) -> Result<()> {
 
     // rmdir on the subdir should succeed
     gauntlet
-        .run_shell_script(&format!("rmdir {}", host_path.join("subdir").display()))
+        .run_shell_script(format!("rmdir {}", host_path.join("subdir").display()))
         .ok();
 
     // Verify it was actually removed from host
@@ -304,7 +304,7 @@ fn test_rmdir_transparent_fallback(mut gauntlet: Gauntlet) -> Result<()> {
 fn test_inheritance_safety(#[case] gauntlet: Gauntlet) -> Result<()> {
     let gauntlet = gauntlet.with_basic_tmp_overlay_mount("/work", |overlay| {
         create_dir(overlay.lower("existing_dir"))?;
-        write(&overlay.lower("inherited_fd.txt"), "parent data")?;
+        write(overlay.lower("inherited_fd.txt"), "parent data")?;
 
         Ok(())
     });
@@ -374,7 +374,7 @@ fn test_faccessat_copy_up(#[case] gauntlet: Gauntlet) -> Result<()> {
 #[apply(gauntlet_test)]
 fn test_faccessat_x_ok_no_exec_permission(#[case] gauntlet: Gauntlet) -> Result<()> {
     let gauntlet = gauntlet.with_tmp_bind_mount("/work", MountMode::ReadOnly, |bind| {
-        write(&bind.join("not_executable.txt"), "#!/bin/bash\necho hello")?;
+        write(bind.join("not_executable.txt"), "#!/bin/bash\necho hello")?;
 
         Ok(())
     });
@@ -392,7 +392,7 @@ fn test_faccessat_x_ok_no_exec_permission(#[case] gauntlet: Gauntlet) -> Result<
 #[apply(gauntlet_test)]
 fn test_faccessat_valid_permissions(#[case] gauntlet: Gauntlet) -> Result<()> {
     let gauntlet = gauntlet.with_tmp_bind_mount("/work", MountMode::DefaultReadWrite, |bind| {
-        write(&bind.join("writable_file.txt"), "content")?;
+        write(bind.join("writable_file.txt"), "content")?;
 
         Ok(())
     });
@@ -415,7 +415,7 @@ fn test_faccessat_valid_permissions(#[case] gauntlet: Gauntlet) -> Result<()> {
 #[apply(gauntlet_test)]
 fn test_openat2_copy_up(#[case] gauntlet: Gauntlet) -> Result<()> {
     let gauntlet = gauntlet.with_basic_tmp_overlay_mount("/work", |work| {
-        write(&work.lower("openat2_victim.txt"), "original")?;
+        write(work.lower("openat2_victim.txt"), "original")?;
 
         Ok(())
     });
@@ -536,7 +536,7 @@ fn test_close_range_fd_tracking(#[case] gauntlet: Gauntlet) -> Result<()> {
 
     // Now use close_range to close that specific FD
     gauntlet
-        .run_test_helper(&format!("close_range {} {} 0", fd, fd))
+        .run_test_helper(format!("close_range {} {} 0", fd, fd))
         .ok();
 
     // FIXME: This only checks a hardcoded FD / file in the test_helper,
@@ -627,7 +627,7 @@ fn test_rmdir_partial_virtualization(#[case] gauntlet: Gauntlet) -> Result<()> {
 fn test_rmdir_fully_virtualized(#[case] gauntlet: Gauntlet) -> Result<()> {
     let gauntlet = gauntlet.with_basic_tmp_overlay_mount("/work", |overlay| {
         create_dir(overlay.lower("test_dir"))?;
-        write(&overlay.lower("test_dir/file.txt"), "target content")?;
+        write(overlay.lower("test_dir/file.txt"), "target content")?;
 
         Ok(())
     });
@@ -775,7 +775,7 @@ fn test_unlink_transparent_fallback(mut gauntlet: Gauntlet) -> Result<()> {
     write(&host_file, "content")?;
 
     gauntlet
-        .run_shell_script(&format!("rm {}", host_file.display().to_string()))
+        .run_shell_script(format!("rm {}", host_file.display()))
         .ok();
 
     assert!(!host_file.exists(), "File should be removed from host");
@@ -870,7 +870,7 @@ fn test_unlink_no_whiteout_for_upper_only_file(#[case] gauntlet: Gauntlet) -> Re
     // Create a file in parent_dir via guest (goes to upper)
     let file_path = "/work/parent_dir/upper_file.txt";
     gauntlet
-        .run_shell_script(&format!("echo 'content' > {}", file_path))
+        .run_shell_script(format!("echo 'content' > {}", file_path))
         .ok();
 
     // Verify file exists in upper
@@ -882,7 +882,7 @@ fn test_unlink_no_whiteout_for_upper_only_file(#[case] gauntlet: Gauntlet) -> Re
     );
 
     // Unlink the file
-    gauntlet.run_shell_script(&format!("rm {}", file_path)).ok();
+    gauntlet.run_shell_script(format!("rm {}", file_path)).ok();
 
     // Verify file is gone
     assert!(
@@ -987,7 +987,7 @@ fn test_write_new_file_in_lower_parent(#[case] gauntlet: Gauntlet) -> Result<()>
     // Create a NEW file in the parent (file doesn't exist in lower)
     let file_path = "/work/parent/new_file.txt";
     gauntlet
-        .run_shell_script(&format!("echo 'file content' > {}", file_path))
+        .run_shell_script(format!("echo 'file content' > {}", file_path))
         .ok();
 
     // Verify the file was created as a FILE (not a directory) in upper
@@ -1177,7 +1177,7 @@ fn test_mkdir_transparent_fallback(#[case] gauntlet: Gauntlet) -> Result<()> {
 
     // mkdir in the host path should create on host
     gauntlet
-        .run_shell_script(&format!("mkdir -p {}", target_mkdir_path.display()))
+        .run_shell_script(format!("mkdir -p {}", target_mkdir_path.display()))
         .ok();
 
     // Verify created on host
@@ -1297,7 +1297,7 @@ fn test_rename_transparent_to_virtual(mut gauntlet: Gauntlet) -> Result<()> {
 
     // Rename from transparent passthrough to virtualized overlay
     gauntlet
-        .run_shell_script(&format!("mv {} /work/target.txt", source_path.display()))
+        .run_shell_script(format!("mv {} /work/target.txt", source_path.display()))
         .ok();
 
     // Verify file is now in /work's upper layer
@@ -1327,7 +1327,7 @@ fn test_stat_transparent_fallback(mut gauntlet: Gauntlet) -> Result<()> {
 
     // stat on transparent path should work (host handles it)
     gauntlet
-        .run_shell_script(&format!("stat {}", host_file.display()))
+        .run_shell_script(format!("stat {}", host_file.display()))
         .ok();
 
     Ok(())
@@ -1399,7 +1399,7 @@ fn test_readdir_transparent_fallback(#[case] mut gauntlet: Gauntlet) -> Result<(
     write(host_path.join("host_file.txt"), "host")?;
 
     gauntlet
-        .run_shell_script(&format!("ls {}", host_path.display()))
+        .run_shell_script(format!("ls {}", host_path.display()))
         .ok()
         .stdout(|o| o.contains("host_file.txt"));
 
@@ -2008,7 +2008,7 @@ fn test_mkdir_rmdir_cycle(#[case] gauntlet: Gauntlet) -> Result<()> {
         // mkdir should trigger copy-up of test_cycle_parent to upper,
         // then create test_lock inside it in upper layer
         gauntlet
-            .run_shell_script(&format!("mkdir {}", lock_dir))
+            .run_shell_script(format!("mkdir {}", lock_dir))
             .ok();
 
         // Verify the lock directory was created in upper layer
@@ -2024,7 +2024,7 @@ fn test_mkdir_rmdir_cycle(#[case] gauntlet: Gauntlet) -> Result<()> {
         let owner_file = format!("{}/owner", lock_dir);
         let expected_content = format!("content{}", iteration);
         gauntlet
-            .run_shell_script(&format!("echo '{}' > {}", expected_content, owner_file))
+            .run_shell_script(format!("echo '{}' > {}", expected_content, owner_file))
             .ok();
         let owner_path = gauntlet.upper("/work", "test_cycle_parent/test_lock/owner");
         assert!(
@@ -2042,9 +2042,7 @@ fn test_mkdir_rmdir_cycle(#[case] gauntlet: Gauntlet) -> Result<()> {
         );
 
         // Remove the file from inside test_lock
-        gauntlet
-            .run_shell_script(&format!("rm {}", owner_file))
-            .ok();
+        gauntlet.run_shell_script(format!("rm {}", owner_file)).ok();
         assert!(
             !gauntlet
                 .upper("/work", "test_cycle_parent/test_lock/owner")
@@ -2063,7 +2061,7 @@ fn test_mkdir_rmdir_cycle(#[case] gauntlet: Gauntlet) -> Result<()> {
 
         // rmdir should succeed
         gauntlet
-            .run_shell_script(&format!("rmdir {}", lock_dir))
+            .run_shell_script(format!("rmdir {}", lock_dir))
             .ok();
 
         // Verify the directory was removed

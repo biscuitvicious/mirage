@@ -98,7 +98,7 @@ impl TarArchive {
             _ => "",
         };
 
-        if decompress != "" {
+        if !decompress.is_empty() {
             cmd.arg(decompress);
         }
 

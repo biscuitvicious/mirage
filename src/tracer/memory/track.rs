@@ -1,4 +1,4 @@
-use types::{Bounds, KB, MB};
+use util::{Bounds, KB, MB};
 
 use crate::{Data, tracee::process::TraceeProcess};
 
@@ -48,14 +48,8 @@ mod tests {
         assert_eq!(TracerScratchArea::scratch_size_accommodating(1024), 4096);
         assert_eq!(TracerScratchArea::scratch_size_accommodating(4096), 8192);
         assert_eq!(TracerScratchArea::scratch_size_accommodating(4097), 16384);
-        assert_eq!(
-            TracerScratchArea::scratch_size_accommodating(1 * MB),
-            1 * MB
-        );
-        assert_eq!(
-            TracerScratchArea::scratch_size_accommodating(2 * MB),
-            1 * MB
-        );
+        assert_eq!(TracerScratchArea::scratch_size_accommodating(MB), MB);
+        assert_eq!(TracerScratchArea::scratch_size_accommodating(2 * MB), MB);
     }
 
     #[test]
@@ -77,8 +71,10 @@ mod tests {
 
     #[test]
     fn test_default_size_within_limits() {
-        assert!(TracerScratchArea::DEFAULT_SIZE >= TracerScratchArea::SIZE_LIMIT.min);
-        assert!(TracerScratchArea::DEFAULT_SIZE <= TracerScratchArea::SIZE_LIMIT.max);
+        const {
+            assert!(TracerScratchArea::DEFAULT_SIZE >= TracerScratchArea::SIZE_LIMIT.min);
+            assert!(TracerScratchArea::DEFAULT_SIZE <= TracerScratchArea::SIZE_LIMIT.max);
+        }
     }
 
     #[test]
@@ -117,13 +113,15 @@ mod tests {
     #[test]
     fn test_size_limit_constants() {
         assert_eq!(TracerScratchArea::SIZE_LIMIT.min, 4 * KB);
-        assert_eq!(TracerScratchArea::SIZE_LIMIT.max, 1 * MB);
-        assert!(TracerScratchArea::SIZE_LIMIT.min < TracerScratchArea::SIZE_LIMIT.max);
+        assert_eq!(TracerScratchArea::SIZE_LIMIT.max, MB);
+        const {
+            assert!(TracerScratchArea::SIZE_LIMIT.min < TracerScratchArea::SIZE_LIMIT.max);
+        }
     }
 
     #[test]
     fn test_scratch_size_enormous_input_clamped() {
         let result = TracerScratchArea::scratch_size_accommodating(100 * MB);
-        assert_eq!(result, 1 * MB, "Should be clamped to max");
+        assert_eq!(result, MB, "Should be clamped to max");
     }
 }

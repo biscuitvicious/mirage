@@ -1,10 +1,12 @@
 use anyhow::{Context, Result};
+use std::io::Write;
+use std::path::Path;
 
-pub fn run(src: String, dst: String) -> Result<()> {
-    let src_cstr =
-        std::ffi::CString::new(src.as_str()).context("Source path contains null byte")?;
-    let dst_cstr =
-        std::ffi::CString::new(dst.as_str()).context("Destination path contains null byte")?;
+pub fn run(src: &Path, dst: &Path, _out: &mut dyn Write) -> Result<()> {
+    let src_cstr = std::ffi::CString::new(src.to_string_lossy().as_ref())
+        .context("Source path contains null byte")?;
+    let dst_cstr = std::ffi::CString::new(dst.to_string_lossy().as_ref())
+        .context("Destination path contains null byte")?;
     unsafe {
         let res = libc::rename(src_cstr.as_ptr(), dst_cstr.as_ptr());
         if res < 0 {
@@ -22,7 +24,12 @@ mod tests {
 
     #[test]
     fn test_null_byte_in_src() {
-        let result = run("/tmp/test\x00.txt".to_string(), "/tmp/dst.txt".to_string());
+        let mut buf = Vec::new();
+        let result = run(
+            Path::new("/tmp/test\x00.txt"),
+            Path::new("/tmp/dst.txt"),
+            &mut buf,
+        );
         assert!(result.is_err());
         assert!(
             result
@@ -34,7 +41,12 @@ mod tests {
 
     #[test]
     fn test_null_byte_in_dst() {
-        let result = run("/tmp/src.txt".to_string(), "/tmp/test\x00.txt".to_string());
+        let mut buf = Vec::new();
+        let result = run(
+            Path::new("/tmp/src.txt"),
+            Path::new("/tmp/test\x00.txt"),
+            &mut buf,
+        );
         assert!(result.is_err());
         assert!(
             result
@@ -52,10 +64,8 @@ mod tests {
 
         fs::write(&src_path, "test content").expect("Failed to write source file");
 
-        let result = run(
-            src_path.to_string_lossy().to_string(),
-            dst_path.to_string_lossy().to_string(),
-        );
+        let mut buf = Vec::new();
+        let result = run(&src_path, &dst_path, &mut buf);
 
         assert!(result.is_ok(), "Rename failed: {:?}", result);
         assert!(
