@@ -387,18 +387,19 @@ impl Hypervisor {
         let span = debug_span!("dispatch", ?pid);
         let _enter = span.enter();
 
+        let vfs = &self.vfs;
+
         let mut ctx = match self.processes.remove(&pid) {
             Some(ctx) => ctx,
             None => {
                 let mut new_ctx = ProcessContext::new(TraceeProcess::new(pid));
-                // Eagerly resolve CWD from kernel to handle race between child syscalls
-                // and parent FORK event.
-                new_ctx.env.cwd = self.vfs.get_virtual_cwd(pid);
+                new_ctx.env.cwd = vfs.get_virtual_cwd(pid);
                 new_ctx
             }
         };
 
-        let process_retention = self.handle_wait_status(&mut ctx, status);
+        let processes = &mut self.processes;
+        let process_retention = Self::handle_wait_status(vfs, processes, &mut ctx, status);
 
         match process_retention {
             Ok(ProcessStatus::Alive) => match ctx.resume() {
@@ -438,8 +439,7 @@ impl Hypervisor {
                     debug!(?pid, "EIO during wait status handling. Attempting resume.");
                     match ptrace::syscall(pid, None) {
                         Ok(_) => {
-                            // Still alive — re-insert so we handle its exit event.
-                            self.processes.insert(pid, ctx);
+                            // Still alive — context already in map via entry()
                         }
                         Err(_) => {
                             debug!(?pid, "Resume after EIO failed. Process is gone.");
@@ -488,7 +488,8 @@ impl Hypervisor {
     }
 
     fn handle_wait_status(
-        &mut self,
+        vfs: &VFS,
+        processes: &mut HashMap<Pid, ProcessContext>,
         ctx: &mut ProcessContext,
         status: WaitStatus,
     ) -> Result<ProcessStatus> {
@@ -537,8 +538,8 @@ impl Hypervisor {
                 debug!(?syscall_info, "Syscall detected");
 
                 match (sysno, result) {
-                    (sysno, None) => self.handle_syscall_entry(ctx, sysno)?,
-                    (sysno, Some(res)) => self.handle_syscall_exit(ctx, sysno, res)?,
+                    (sysno, None) => Self::handle_syscall_entry(vfs, ctx, sysno)?,
+                    (sysno, Some(res)) => Self::handle_syscall_exit(vfs, ctx, sysno, res)?,
                 };
 
                 trace!("Finished processing syscall");
@@ -576,7 +577,7 @@ impl Hypervisor {
                                 // (exec, syscalls) arrive BEFORE the parent's FORK
                                 // event. Handle both cases:
                                 use std::collections::hash_map::Entry;
-                                match self.processes.entry(child_pid) {
+                                match processes.entry(child_pid) {
                                     Entry::Vacant(slot) => {
                                         // Normal case: child hasn't been seen yet.
                                         let mut child_ctx =
@@ -705,7 +706,7 @@ impl Hypervisor {
         }
     }
 
-    fn handle_syscall_entry(&mut self, ctx: &mut ProcessContext, sysno: Sysno) -> Result<()> {
+    fn handle_syscall_entry(vfs: &VFS, ctx: &mut ProcessContext, sysno: Sysno) -> Result<()> {
         let span = tracing::trace_span!("pre-entry");
         let _enter = span.enter();
 
@@ -732,7 +733,7 @@ impl Hypervisor {
 
         // --- 2. EXECVE HIJACKING ---
         if sysno == execve {
-            self.handle_execve(ctx, sysno)?;
+            Self::handle_execve(vfs, ctx, sysno)?;
             return Ok(());
         }
 
@@ -745,7 +746,7 @@ impl Hypervisor {
             if path_ptr != 0
                 && let Ok(path_str) = ctx.tracee.memory.peek_string(path_ptr)
             {
-                match self.resolve_guest_path(ctx, &path_str, None) {
+                match Self::resolve_guest_path(vfs, ctx, &path_str, None) {
                     Ok(guest_path) => {
                         ctx.env.pending_chdir_path = Some(guest_path);
                     }
@@ -845,7 +846,7 @@ impl Hypervisor {
                 let path = Path::new(&path_str);
 
                 // Check if this path is a virtual ancestor
-                if self.vfs.is_virtual_ancestor(path) {
+                if vfs.is_virtual_ancestor(path) {
                     // Suppress with success and update CWD
                     ctx.env.cwd = path.to_path_buf();
                     ctx.env.cwd_dirty = true;
@@ -907,7 +908,7 @@ impl Hypervisor {
                 rule.symlinks = symlinks;
             }
 
-            self.auto_resolve_path_args(ctx, sysno, rule)?;
+            Self::auto_resolve_path_args(vfs, ctx, sysno, rule)?;
         }
 
         // --- 4. GETCWD MAPPING ---
@@ -934,7 +935,7 @@ impl Hypervisor {
         let is_rename = sysno == renameat || sysno == renameat2;
 
         if is_rename {
-            self.handle_rename(ctx, sysno)?;
+            Self::handle_rename(vfs, ctx, sysno)?;
         }
 
         // --- 7. RMDIR VIRTUALIZATION ---
@@ -963,7 +964,7 @@ impl Hypervisor {
 
             if is_virtual || is_overlay_dir {
                 // Verify logical emptiness
-                match self.vfs.readdir(&rewrite.resolved_guest_path) {
+                match vfs.readdir(&rewrite.resolved_guest_path) {
                     Ok(entries) if entries.len() > 2 => {
                         debug!(
                             path = ?rewrite.resolved_guest_path,
@@ -971,10 +972,7 @@ impl Hypervisor {
                         );
                         ctx.suppress_syscall(sysno, Err(libc::ENOTEMPTY as u64))?;
                     }
-                    Ok(_) => match self
-                        .vfs
-                        .rmdir_virtual(ctx.pid, &rewrite.resolved_guest_path)
-                    {
+                    Ok(_) => match vfs.rmdir_virtual(ctx.pid, &rewrite.resolved_guest_path) {
                         Ok(()) => {
                             info!(
                                 path = ?rewrite.resolved_guest_path,
@@ -1067,7 +1065,7 @@ impl Hypervisor {
                 // Clean up state immediately for synthetic FDs since they are suppressed
                 ctx.env.fd_dirty.insert(fd);
                 if ctx.env.fd_paths.remove(&fd).is_some() {
-                    self.vfs.close_readdir_session(ctx.pid, fd);
+                    vfs.close_readdir_session(ctx.pid, fd);
                 }
                 ctx.env.synthetic_fds.remove(&fd);
 
@@ -1106,7 +1104,7 @@ impl Hypervisor {
     }
 
     fn handle_syscall_exit(
-        &mut self,
+        vfs: &VFS,
         ctx: &mut ProcessContext,
         sysno: Sysno,
         info_result: Result<u64, u64>,
@@ -1226,7 +1224,7 @@ impl Hypervisor {
             let result = ctx.tracee.registers.exit.load()?.nix_result();
             if let Ok(_len) = result
                 && let Ok(host_path) = ctx.tracee.memory.peek_string(buf_addr)
-                && let Some(guest_path) = self.vfs.mask_path(Path::new(&host_path))
+                && let Some(guest_path) = vfs.mask_path(Path::new(&host_path))
             {
                 let mut bytes = guest_path.to_string_lossy().into_owned().into_bytes();
                 bytes.push(0);
@@ -1247,7 +1245,7 @@ impl Hypervisor {
             // Ensure we have a valid readdir session for this FD
             if let Some(path) = ctx.env.fd_paths.get(&fd) {
                 debug!(fd, path = %path.display(), count, "getdents64: ensuring readdir session");
-                if let Err(e) = self.vfs.ensure_readdir_session(ctx.pid, fd, path) {
+                if let Err(e) = vfs.ensure_readdir_session(ctx.pid, fd, path) {
                     warn!(%e, fd, "Failed to ensure readdir session (not a directory?)");
                 }
             } else {
@@ -1255,7 +1253,7 @@ impl Hypervisor {
             }
 
             if ctx.env.fd_paths.contains_key(&fd) {
-                match self.vfs.read_readdir_session(ctx.pid, fd, count) {
+                match vfs.read_readdir_session(ctx.pid, fd, count) {
                     Ok((merged_buf, eof)) => {
                         debug!(
                             fd,
@@ -1307,7 +1305,7 @@ impl Hypervisor {
             && let Ok(0) = info_result
         {
             let fd = entry_args[0];
-            if let Some(path) = self.resolve_fd(ctx, fd) {
+            if let Some(path) = Self::resolve_fd(vfs, ctx, fd) {
                 let new_cwd = path.clone();
                 info!(?new_cwd, "FCHDIR: Updating CWD");
                 ctx.env.cwd = new_cwd;
@@ -1323,7 +1321,7 @@ impl Hypervisor {
             if let Ok(0) = info_result {
                 ctx.env.fd_dirty.insert(fd);
                 if ctx.env.fd_paths.remove(&fd).is_some() {
-                    self.vfs.close_readdir_session(ctx.pid, fd);
+                    vfs.close_readdir_session(ctx.pid, fd);
                 }
                 ctx.env.synthetic_fds.remove(&fd);
             }
@@ -1380,7 +1378,7 @@ impl Hypervisor {
                 for fd in to_remove {
                     ctx.env.fd_paths.remove(&fd);
                     ctx.env.synthetic_fds.remove(&fd);
-                    self.vfs.close_readdir_session(ctx.pid, fd);
+                    vfs.close_readdir_session(ctx.pid, fd);
                 }
             }
         }
@@ -1395,7 +1393,7 @@ impl Hypervisor {
         if is_dup_op && let Ok(new_fd) = info_result {
             ctx.env.fd_dirty.insert(new_fd);
             let old_fd = entry_args[0];
-            if let Some(path) = self.resolve_fd(ctx, old_fd) {
+            if let Some(path) = Self::resolve_fd(vfs, ctx, old_fd) {
                 info!(old_fd, new_fd, ?path, "DUP: Tracking duplicated FD");
                 ctx.env.fd_paths.insert(new_fd, path);
             }
@@ -1405,13 +1403,13 @@ impl Hypervisor {
         if let Some(buf_ptr) = ctx.env.pending_stat_ptr.take()
             && let Ok(0) = info_result
         {
-            self.handle_stat_exit(ctx, buf_ptr)?;
+            Self::handle_stat_exit(vfs, ctx, buf_ptr)?;
         }
 
         if let Some(buf_ptr) = ctx.env.pending_statx_ptr.take()
             && let Ok(0) = info_result
         {
-            self.handle_statx_exit(ctx, buf_ptr)?;
+            Self::handle_statx_exit(vfs, ctx, buf_ptr)?;
         }
 
         // fcntl (F_DUPFD, F_DUPFD_CLOEXEC)
@@ -1430,7 +1428,7 @@ impl Hypervisor {
 
             if is_dup {
                 ctx.env.fd_dirty.insert(new_fd);
-                if let Some(path) = self.resolve_fd(ctx, old_fd) {
+                if let Some(path) = Self::resolve_fd(vfs, ctx, old_fd) {
                     info!(old_fd, new_fd, ?path, "FCNTL DUP: Tracking duplicated FD");
                     ctx.env.fd_paths.insert(new_fd, path);
                 }
@@ -1442,7 +1440,7 @@ impl Hypervisor {
 
     /// Lazily resolves an FD to a path, checking cache first then procfs.
     /// Updates the cache if found in procfs.
-    fn resolve_fd(&self, ctx: &mut ProcessContext, fd: u64) -> Option<PathBuf> {
+    fn resolve_fd(vfs: &VFS, ctx: &mut ProcessContext, fd: u64) -> Option<PathBuf> {
         if let Some(path) = ctx.env.fd_paths.get(&fd) {
             return Some(path.clone());
         }
@@ -1450,7 +1448,7 @@ impl Hypervisor {
         // Fallback to procfs if not in cache
         let fd_link = format!("/proc/{}/fd/{}", ctx.pid, fd);
         if let Ok(host_path) = std::fs::read_link(fd_link)
-            && let Some(guest_path) = self.vfs.mask_path(&host_path)
+            && let Some(guest_path) = vfs.mask_path(&host_path)
         {
             // Update cache
             ctx.env.fd_paths.insert(fd, guest_path.clone());
@@ -1461,7 +1459,7 @@ impl Hypervisor {
     }
 
     fn resolve_guest_path(
-        &self,
+        vfs: &VFS,
         ctx: &mut ProcessContext,
         raw_path: &str,
         dirfd: Option<i32>,
@@ -1476,8 +1474,7 @@ impl Hypervisor {
             // Relative
             match dirfd {
                 Some(libc::AT_FDCWD) | None => ctx.env.cwd.clone(),
-                Some(fd) => self
-                    .resolve_fd(ctx, fd as u64)
+                Some(fd) => Self::resolve_fd(vfs, ctx, fd as u64)
                     .ok_or_else(|| anyhow::anyhow!("Invalid dirfd {}", fd))?,
             }
         };
@@ -1505,7 +1502,7 @@ impl Hypervisor {
     }
 
     fn auto_resolve_path_args(
-        &mut self,
+        vfs: &VFS,
         ctx: &mut ProcessContext,
         sysno: Sysno,
         mut rule: AutoResolveRule,
@@ -1564,7 +1561,7 @@ impl Hypervisor {
 
         let dirfd = rule.dirfd_idx.map(|idx| regs.syscall.args[idx] as i32);
 
-        let guest_path = match self.resolve_guest_path(ctx, &original_path, dirfd) {
+        let guest_path = match Self::resolve_guest_path(vfs, ctx, &original_path, dirfd) {
             Ok(p) => p,
             Err(e) => {
                 debug!(
@@ -1583,8 +1580,7 @@ impl Hypervisor {
         // We only block Delete ops (rmdir, unlinkat) - read ops like stat should pass through
         // so tools like 'mv' can check if the source exists before attempting rename.
         if rule.access == FsOp::Delete
-            && (self.vfs.is_path_mount_point(&guest_path)
-                || self.vfs.is_ancestor_of_mount(&guest_path))
+            && (vfs.is_path_mount_point(&guest_path) || vfs.is_ancestor_of_mount(&guest_path))
         {
             debug!(
                 ?guest_path,
@@ -1594,9 +1590,7 @@ impl Hypervisor {
             return Ok(());
         }
 
-        let res = self
-            .vfs
-            .resolve(&guest_path, rule.access, rule.symlinks, Some(ctx.pid));
+        let res = vfs.resolve(&guest_path, rule.access, rule.symlinks, Some(ctx.pid));
 
         let resolved = match res {
             Ok(p) => p,
@@ -1675,7 +1669,7 @@ impl Hypervisor {
             let is_stat = matches!(sysno, fstat | fstatat | statx);
 
             if is_stat {
-                self.synthesize_stat_data(ctx, sysno, &guest_path, &resolved)?;
+                Self::synthesize_stat_data(vfs, ctx, sysno, &guest_path, &resolved)?;
                 return Ok(());
             }
 
@@ -1770,7 +1764,7 @@ impl Hypervisor {
             let relevant = sysno == open || sysno == openat || sysno == openat2;
 
             if relevant {
-                ctx.env.pending_open_path = Some((guest_path, resolved.host_path.clone()));
+                ctx.env.pending_open_path = Some((guest_path.clone(), resolved.host_path.clone()));
                 info!(
                     syscall = %sysno,
                     original_path = ?original_path,
@@ -1783,7 +1777,7 @@ impl Hypervisor {
     }
 
     fn synthesize_stat_data(
-        &mut self,
+        vfs: &VFS,
         ctx: &mut ProcessContext,
         sysno: Sysno,
         guest_path: &PathBuf,
@@ -1816,10 +1810,7 @@ impl Hypervisor {
             // - Virtual ancestors: 0o40777 if writable mount below, 0o40555 if read-only
             // - Others: 0o40755 (default)
             let mode = if resolved_path.is_virtual {
-                if self
-                    .vfs
-                    .has_writable_mount_below(&PathBuf::from(guest_path))
-                {
+                if vfs.has_writable_mount_below(&PathBuf::from(guest_path)) {
                     0o40777u32 // rwxrwxrwt - writable directory
                 } else {
                     0o40555u32 // r-xr-xr-x - read-only directory
@@ -1898,7 +1889,7 @@ impl Hypervisor {
         Ok(())
     }
 
-    fn handle_execve(&mut self, ctx: &mut ProcessContext, sysno: Sysno) -> Result<()> {
+    fn handle_execve(vfs: &VFS, ctx: &mut ProcessContext, sysno: Sysno) -> Result<()> {
         let span = tracing::info_span!("execve", pid = %ctx.pid);
         let _enter = span.enter();
 
@@ -1911,7 +1902,7 @@ impl Hypervisor {
         let command_path = ctx.tracee.memory.peek_string(command_path_ptr)?;
         info!(%command_path, "Original execve command path");
 
-        let resolved_command_path = match self.vfs.resolve(
+        let resolved_command_path = match vfs.resolve(
             Path::new(&command_path),
             FsOp::Read,
             Symlinks::Follow,
@@ -1941,7 +1932,7 @@ impl Hypervisor {
                 info!(?interp_path, "Found PT_INTERP in virtualized ELF binary");
 
                 // Resolve the interpreter path through VFS
-                let resolved_interp = self.vfs.resolve(
+                let resolved_interp = vfs.resolve(
                     Path::new(&interp_path),
                     FsOp::Read,
                     Symlinks::Follow,
@@ -2051,7 +2042,7 @@ impl Hypervisor {
         Ok(())
     }
 
-    fn handle_rename(&mut self, ctx: &mut ProcessContext, sys_nr: Sysno) -> Result<()> {
+    fn handle_rename(vfs: &VFS, ctx: &mut ProcessContext, sys_nr: Sysno) -> Result<()> {
         // renameat and renameat2 are universal. Legacy 'rename' (x86_64 only) is the only one
         // where is_at_variant would be false.
         let is_at_variant = sys_nr == renameat || sys_nr == renameat2;
@@ -2075,14 +2066,14 @@ impl Hypervisor {
             ctx.tracee.memory.peek_string(old_ptr),
             ctx.tracee.memory.peek_string(new_ptr),
         ) {
-            let old_guest = match self.resolve_guest_path(ctx, &old_path, dfds.0) {
+            let old_guest = match Self::resolve_guest_path(vfs, ctx, &old_path, dfds.0) {
                 Ok(p) => p,
                 Err(_) => {
                     ctx.suppress_syscall(sys_nr, Err(libc::EBADF as u64))?;
                     return Ok(());
                 }
             };
-            let new_guest = match self.resolve_guest_path(ctx, &new_path, dfds.1) {
+            let new_guest = match Self::resolve_guest_path(vfs, ctx, &new_path, dfds.1) {
                 Ok(p) => p,
                 Err(_) => {
                     ctx.suppress_syscall(sys_nr, Err(libc::EBADF as u64))?;
@@ -2090,7 +2081,7 @@ impl Hypervisor {
                 }
             };
 
-            match self.vfs.rename(ctx.pid, &old_guest, &new_guest) {
+            match vfs.rename(ctx.pid, &old_guest, &new_guest) {
                 Ok(()) => {
                     ctx.suppress_syscall(sys_nr, Ok(0))?;
                 }
@@ -2103,7 +2094,7 @@ impl Hypervisor {
         Ok(())
     }
 
-    fn handle_stat_exit(&self, ctx: &mut ProcessContext, buf_ptr: u64) -> Result<()> {
+    fn handle_stat_exit(vfs: &VFS, ctx: &mut ProcessContext, buf_ptr: u64) -> Result<()> {
         // Dynamically determine offsets to avoid fragility
         let (dev_offset, ino_offset) = {
             let st: libc::stat = unsafe { std::mem::zeroed() };
@@ -2116,7 +2107,7 @@ impl Hypervisor {
         let host_dev = ctx.tracee.memory.peek_word(buf_ptr + dev_offset)?;
         let host_ino = ctx.tracee.memory.peek_word(buf_ptr + ino_offset)?;
 
-        let guest_ino = self.vfs.get_guest_inode(host_dev, host_ino);
+        let guest_ino = vfs.get_guest_inode(host_dev, host_ino);
 
         ctx.tracee
             .memory
@@ -2125,7 +2116,7 @@ impl Hypervisor {
         Ok(())
     }
 
-    fn handle_statx_exit(&self, ctx: &mut ProcessContext, buf_ptr: u64) -> Result<()> {
+    fn handle_statx_exit(vfs: &VFS, ctx: &mut ProcessContext, buf_ptr: u64) -> Result<()> {
         // stx_dev_major is at offset 144 (u32), stx_dev_minor at 148 (u32)
         let dev_combined = ctx.tracee.memory.peek_word(buf_ptr + 144)?;
         let major = (dev_combined & 0xFFFFFFFF) as u32;
@@ -2137,7 +2128,7 @@ impl Hypervisor {
         // Use a combined dev key for stable mapping
         let host_dev = (major as u64) << 32 | (minor as u64);
 
-        let guest_ino = self.vfs.get_guest_inode(host_dev, host_ino);
+        let guest_ino = vfs.get_guest_inode(host_dev, host_ino);
 
         ctx.tracee.memory.poke_word(buf_ptr + 32, guest_ino)?;
         debug!(host_ino, guest_ino, "Virtualized statx inode");
