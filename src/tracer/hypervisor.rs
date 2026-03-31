@@ -1,5 +1,6 @@
 use anyhow::{Context, Result, bail, format_err};
 
+use libc::CLONE_THREAD;
 use nix::errno::Errno;
 use nix::sys::{
     ptrace,
@@ -16,6 +17,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use syscalls::Sysno::{self, *};
 use tracing::{debug, debug_span, error, info, trace, warn};
+
 use util::format::Hex;
 
 use crate::{
@@ -234,11 +236,13 @@ impl VirtualEnvironment {
 #[derive(Service!, Debug)]
 pub struct ProcessContext {
     pub pid: Pid,
+    pub tgid: i32,
     pub tracee: TraceeProcess,
     pub pending_signals: VecDeque<Signal>,
     pub scratch_area: Option<TracerScratchArea>,
     pub last_syscall_entry: Option<SyscallDefinition>,
     pub boundary: Option<SyscallBoundary>,
+    pub pending_clone_flags: Option<u64>,
     pub env: VirtualEnvironment,
 }
 
@@ -246,11 +250,13 @@ impl ProcessContext {
     pub fn new(tracee: TraceeProcess) -> Self {
         Self {
             pid: tracee.pid,
+            tgid: tracee.pid.as_raw(),
             tracee,
             pending_signals: VecDeque::new(),
             scratch_area: None,
             last_syscall_entry: None,
             boundary: None,
+            pending_clone_flags: None,
             env: VirtualEnvironment::new(),
         }
     }
@@ -565,13 +571,29 @@ impl Hypervisor {
                         | Event::PTRACE_EVENT_VFORK
                         | Event::PTRACE_EVENT_CLONE,
                     ) => {
-                        // fork() duplicates the address space, so the parent's
+                        // fork()/clone() duplicates the address space, so the parent's
                         // mmap'd scratch region exists in the child at the same
                         // virtual address. Pre-register the child with inherited
                         // scratch area so it's ready before its first syscall.
                         match ptrace::getevent(ctx.pid) {
                             Ok(child_raw) => {
                                 let child_pid = Pid::from_raw(child_raw as i32);
+
+                                let is_thread = ctx
+                                    .pending_clone_flags
+                                    .map(|flags| (flags as i32) & CLONE_THREAD != 0)
+                                    .unwrap_or(false);
+
+                                let (child_tgid, child_env) = if is_thread {
+                                    debug!(parent = %ctx.pid, child = %child_pid, "Thread created (CLONE_THREAD)");
+                                    (ctx.tgid, VirtualEnvironment::inherit_from(&ctx.env))
+                                } else {
+                                    debug!(parent = %ctx.pid, child = %child_pid, "Process forked");
+                                    (
+                                        child_pid.as_raw(),
+                                        VirtualEnvironment::inherit_from(&ctx.env),
+                                    )
+                                };
 
                                 // CRITICAL: There's a race where the child's events
                                 // (exec, syscalls) arrive BEFORE the parent's FORK
@@ -583,6 +605,8 @@ impl Hypervisor {
                                         let mut child_ctx =
                                             ProcessContext::new(TraceeProcess::new(child_pid));
 
+                                        child_ctx.tgid = child_tgid;
+
                                         // Re-initialize scratch area for the child using the child's process handle
                                         // but preserving the parent's address/size (since fork duplicates address space)
                                         if let Some(parent_scratch) = &ctx.scratch_area {
@@ -593,11 +617,13 @@ impl Hypervisor {
                                             ));
                                         }
 
-                                        child_ctx.env = VirtualEnvironment::inherit_from(&ctx.env);
+                                        child_ctx.env = child_env;
 
                                         info!(
                                             parent = %ctx.pid,
                                             child = %child_pid,
+                                            tgid = child_tgid,
+                                            is_thread = is_thread,
                                             scratch_inherited = ctx.scratch_area.is_some(),
                                             "Child process registered with inherited state"
                                         );
@@ -608,6 +634,8 @@ impl Hypervisor {
                                         // ProcessContext. Merge inheritable state from parent
                                         // (CWD, fd_paths) if the child hasn't modified them.
                                         let child_ctx = slot.get_mut();
+
+                                        child_ctx.tgid = child_tgid;
 
                                         // Only inherit CWD if child hasn't changed it yet
                                         if !child_ctx.env.cwd_dirty {
@@ -724,6 +752,13 @@ impl Hypervisor {
             info!(%sysno, "No scratch area allocated yet, greedily injecting mmap.");
             ctx.inject_mmap(TracerScratchArea::DEFAULT_SIZE, SyscallBoundary::Entry)?;
             return Ok(());
+        }
+
+        // --- 0.5. CLONE FLAG CAPTURE ---
+        if sysno == clone {
+            let flags = ctx.tracee.registers.entry.load()?.syscall.args[0];
+            ctx.pending_clone_flags = Some(flags);
+            trace!(flags = flags, "Captured clone flags at entry");
         }
 
         // --- 1. MOCKING (Security Bypass) ---
@@ -1119,6 +1154,11 @@ impl Hypervisor {
                 [0; 6]
             }
         };
+
+        // CLONE EXIT: clear pending clone flags
+        if sysno == clone {
+            ctx.pending_clone_flags = None;
+        }
 
         // PENDING SUPPRESSION
         if let Some((original_sysno, res)) = ctx.env.pending_suppression.take() {
