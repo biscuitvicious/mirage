@@ -49,25 +49,12 @@ jobs:
           --target x86_64-unknown-linux-musl \
           --target aarch64-linux-android
 
-    - name: Build Test Helper
-      run: |
-        cd test-harness/test-helper && cargo build --verbose --release \
-          --target x86_64-unknown-linux-musl \
-          --target aarch64-unknown-linux-musl
-
     - name: Test
       run: cargo test --verbose --target x86_64-unknown-linux-gnu --target x86_64-unknown-linux-musl
-
-    - name: Test Test Helper (currently a no-op but maybe one day...)
-      run: |
-        cd test-harness/test-helper && cargo test --verbose --release \
-          --target x86_64-unknown-linux-musl \
-          --target aarch64-unknown-linux-musl
 
     - name: Run rustfmt
       run: |
         cargo fmt --all -- --check
-        cd test-harness/test-helper && cargo fmt --all -- --check
 
     - name: Run clippy
       run: |
@@ -75,8 +62,4 @@ jobs:
           --target x86_64-unknown-linux-gnu \
           --target x86_64-unknown-linux-musl \
           --target aarch64-linux-android \
-          -- -D warnings
-        cd test-harness/test-helper && cargo clippy --no-deps \
-          --target x86_64-unknown-linux-musl \
-          --target aarch64-unknown-linux-musl \
           -- -D warnings
