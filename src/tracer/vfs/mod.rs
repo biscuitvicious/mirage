@@ -16,6 +16,17 @@ use util::arch_word_align;
 
 use crate::Service;
 
+/// Key for identifying a readdir session: (thread_group_id, file_descriptor).
+///
+/// All threads in the same thread group (same tgid) share the same FD table,
+/// so they share readdir sessions for the same fd. This replaces the old
+/// `(Pid, u64)` key which incorrectly created separate sessions per thread.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ReaddirSessionKey {
+    pub tgid: i32,
+    pub fd: u64,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum FsOp {
     Read,
@@ -68,7 +79,7 @@ pub struct ResolutionResult {
 pub struct VFS {
     pub mounts: Vec<MountEntry>,
     pub mount_ancestors: HashSet<PathBuf>,
-    pub readdir_sessions: RefCell<HashMap<(Pid, u64), ReaddirSession>>,
+    pub readdir_sessions: RefCell<HashMap<ReaddirSessionKey, ReaddirSession>>,
     /// Maps (host_dev, host_ino) pairs to stable guest inode numbers. Essential for maintaining inode consistency across VFS operations.
     pub inode_map: RefCell<LruCache<(u64, u64), u64>>,
     pub next_inode: RefCell<u64>,
@@ -1708,15 +1719,19 @@ impl VFS {
         hash
     }
 
-    pub fn open_readdir_session(&self, pid: Pid, fd: u64, guest_path: &Path) -> io::Result<()> {
+    pub fn open_readdir_session(
+        &self,
+        key: ReaddirSessionKey,
+        guest_path: &Path,
+    ) -> io::Result<()> {
         debug!(
-            pid = %pid,
-            fd,
+            tgid = key.tgid,
+            fd = key.fd,
             path = %guest_path.display(),
             "Creating lazy readdir session (will populate on first read)"
         );
         self.readdir_sessions.borrow_mut().insert(
-            (pid, fd),
+            key,
             ReaddirSession {
                 entries: Vec::new(),
                 cursor: 0,
@@ -1729,24 +1744,27 @@ impl VFS {
         Ok(())
     }
 
-    pub fn ensure_readdir_session(&self, pid: Pid, fd: u64, guest_path: &Path) -> io::Result<()> {
-        if !self.readdir_sessions.borrow().contains_key(&(pid, fd)) {
-            self.open_readdir_session(pid, fd, guest_path)?;
+    pub fn ensure_readdir_session(
+        &self,
+        key: ReaddirSessionKey,
+        guest_path: &Path,
+    ) -> io::Result<()> {
+        if !self.readdir_sessions.borrow().contains_key(&key) {
+            self.open_readdir_session(key, guest_path)?;
         }
         Ok(())
     }
 
     pub fn read_readdir_session(
         &self,
-        pid: Pid,
-        fd: u64,
+        key: ReaddirSessionKey,
         max_bytes: u64,
     ) -> io::Result<(Vec<u8>, bool)> {
         let needs_population;
         let guest_path;
         {
             let mut sessions = self.readdir_sessions.borrow_mut();
-            if let Some(session) = sessions.get_mut(&(pid, fd)) {
+            if let Some(session) = sessions.get_mut(&key) {
                 if session.is_exhausted {
                     return Ok((Vec::new(), true));
                 }
@@ -1764,8 +1782,8 @@ impl VFS {
         if needs_population && let Some(path) = guest_path {
             let entries = self.readdir(&path).map_err(|e| {
                 error!(
-                    pid = %pid,
-                    fd,
+                    tgid = key.tgid,
+                    fd = key.fd,
                     path = %path.display(),
                     %e,
                     "readdir failed during lazy population"
@@ -1773,21 +1791,21 @@ impl VFS {
                 e
             })?;
             debug!(
-                pid = %pid,
-                fd,
+                tgid = key.tgid,
+                fd = key.fd,
                 path = %path.display(),
                 entry_count = entries.len(),
                 "Lazily populating readdir session (entries fresh at read time)"
             );
             let mut sessions = self.readdir_sessions.borrow_mut();
-            if let Some(session) = sessions.get_mut(&(pid, fd)) {
+            if let Some(session) = sessions.get_mut(&key) {
                 session.entries = entries;
                 session.is_populated = true;
             }
         }
 
         let mut sessions = self.readdir_sessions.borrow_mut();
-        if let Some(session) = sessions.get_mut(&(pid, fd)) {
+        if let Some(session) = sessions.get_mut(&key) {
             if session.is_exhausted {
                 return Ok((Vec::new(), true));
             }
@@ -1841,8 +1859,8 @@ impl VFS {
             }
             let is_empty = buf.is_empty();
             debug!(
-                pid = %pid,
-                fd,
+                tgid = key.tgid,
+                fd = key.fd,
                 returned_entries = consumed,
                 total_entries = session.entries.len(),
                 cursor = session.cursor,
@@ -1856,14 +1874,14 @@ impl VFS {
         }
     }
 
-    pub fn close_readdir_session(&self, pid: Pid, fd: u64) {
-        self.readdir_sessions.borrow_mut().remove(&(pid, fd));
+    pub fn close_readdir_session(&self, key: ReaddirSessionKey) {
+        self.readdir_sessions.borrow_mut().remove(&key);
     }
 
-    pub fn close_all_sessions_for_pid(&self, pid: Pid) {
+    pub fn close_all_sessions_for_tgid(&self, tgid: i32) {
         self.readdir_sessions
             .borrow_mut()
-            .retain(|(p, _), _| *p != pid);
+            .retain(|key, _| key.tgid != tgid);
     }
 }
 

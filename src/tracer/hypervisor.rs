@@ -34,7 +34,7 @@ use crate::{
             SyscallBoundary,
         },
         syscalls::{AutoResolveConfig, AutoResolveRule},
-        vfs::{FsOp, ResolutionResult, Symlinks, VFS},
+        vfs::{FsOp, ReaddirSessionKey, ResolutionResult, Symlinks, VFS},
     },
 };
 
@@ -156,7 +156,7 @@ impl Hypervisor {
             },
             Ok(ProcessStatus::Exited) => {
                 info!("Process exited, detaching");
-                self.vfs.close_all_sessions_for_pid(pid);
+                self.vfs.close_all_sessions_for_tgid(ctx.tgid);
             }
             Err(e) => {
                 // CRITICAL: The process is currently ptrace-stopped. A SIGKILL
@@ -859,7 +859,7 @@ impl Hypervisor {
                 let mut env = ctx.env.borrow_mut();
                 env.fd_dirty.insert(fd);
                 if env.fd_paths.remove(&fd).is_some() {
-                    vfs.close_readdir_session(ctx.pid, fd);
+                    vfs.close_readdir_session(ReaddirSessionKey { tgid: ctx.tgid, fd });
                 }
                 env.synthetic_fds.remove(&fd);
                 drop(env);
@@ -1066,7 +1066,9 @@ impl Hypervisor {
             let path = ctx.env.borrow().fd_paths.get(&fd).cloned();
             if let Some(path) = path {
                 debug!(fd, path = %path.display(), count, "getdents64: ensuring readdir session");
-                if let Err(e) = vfs.ensure_readdir_session(ctx.pid, fd, &path) {
+                if let Err(e) =
+                    vfs.ensure_readdir_session(ReaddirSessionKey { tgid: ctx.tgid, fd }, &path)
+                {
                     warn!(%e, fd, "Failed to ensure readdir session (not a directory?)");
                 }
             } else {
@@ -1075,7 +1077,7 @@ impl Hypervisor {
 
             let is_tracked = ctx.env.borrow().fd_paths.contains_key(&fd);
             if is_tracked {
-                match vfs.read_readdir_session(ctx.pid, fd, count) {
+                match vfs.read_readdir_session(ReaddirSessionKey { tgid: ctx.tgid, fd }, count) {
                     Ok((merged_buf, eof)) => {
                         debug!(
                             fd,
@@ -1147,7 +1149,7 @@ impl Hypervisor {
                 let mut env = ctx.env.borrow_mut();
                 env.fd_dirty.insert(fd);
                 if env.fd_paths.remove(&fd).is_some() {
-                    vfs.close_readdir_session(ctx.pid, fd);
+                    vfs.close_readdir_session(ReaddirSessionKey { tgid: ctx.tgid, fd });
                 }
                 env.synthetic_fds.remove(&fd);
             }
@@ -1204,7 +1206,7 @@ impl Hypervisor {
                 for fd in to_remove {
                     env.fd_paths.remove(&fd);
                     env.synthetic_fds.remove(&fd);
-                    vfs.close_readdir_session(ctx.pid, fd);
+                    vfs.close_readdir_session(ReaddirSessionKey { tgid: ctx.tgid, fd });
                 }
             }
         }

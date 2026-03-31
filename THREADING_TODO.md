@@ -15,7 +15,7 @@
 - [x] **P0: Separate VFS parameter refactor**
 - [x] **P0: Clone flag detection**
 - [x] **P0: VirtualEnvironment sharing via Arc**
-- [ ] **P1: Readdir session keying by (tgid, fd)**
+- [x] **P1: Readdir session keying by (tgid, fd)**
 - [ ] **P1: Bump-offset allocator for shared scratch area**
 - [ ] **P1: `exit_group` interception and thread group cleanup**
 - [ ] **P1: `PTRACE_EVENT_EXEC` thread group cleanup**

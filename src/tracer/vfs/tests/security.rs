@@ -1,6 +1,5 @@
 use super::super::*;
 
-use nix::unistd::Pid;
 use std::fs::{self, File};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -63,7 +62,7 @@ fn test_destructo_long_name_overflow() -> io::Result<()> {
     );
 
     File::create(lower.path().join("a"))?; // 1 byte name
-    vfs.open_readdir_session(Pid::from_raw(1), 1, Path::new("/work"))?;
+    vfs.open_readdir_session(ReaddirSessionKey { tgid: 1, fd: 1 }, Path::new("/work"))?;
 
     // Header(19) + "a\0"(2) = 21 -> Aligned 24 (8-byte) or 32 (16-byte).
     // "." and ".." are also there!
@@ -72,7 +71,9 @@ fn test_destructo_long_name_overflow() -> io::Result<()> {
     // "a" -> 19 + 2 = 21
     let expected_size = arch_word_align(21) + arch_word_align(22) + arch_word_align(21);
 
-    let (buf, _) = vfs.read_readdir_session(Pid::from_raw(1), 1, 1024).unwrap();
+    let (buf, _) = vfs
+        .read_readdir_session(ReaddirSessionKey { tgid: 1, fd: 1 }, 1024)
+        .unwrap();
     assert_eq!(buf.len(), expected_size, "Should have 3 entries (., .., a)");
 
     #[cfg(not(target_arch = "aarch64"))]
@@ -114,11 +115,11 @@ fn test_destructo_buffer_torture_too_small() -> io::Result<()> {
     );
 
     File::create(lower.path().join("long_filename_to_test_limits.txt"))?;
-    vfs.open_readdir_session(Pid::from_raw(1), 1, Path::new("/work"))?;
+    vfs.open_readdir_session(ReaddirSessionKey { tgid: 1, fd: 1 }, Path::new("/work"))?;
 
     // Attack: Pass a buffer size of 1 byte.
     // Our logic now returns Err!
-    let res = vfs.read_readdir_session(Pid::from_raw(1), 1, 1);
+    let res = vfs.read_readdir_session(ReaddirSessionKey { tgid: 1, fd: 1 }, 1);
 
     assert!(res.is_err());
     assert_eq!(res.unwrap_err().kind(), io::ErrorKind::InvalidInput);
