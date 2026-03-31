@@ -8,321 +8,48 @@ use nix::sys::{
     wait::{WaitStatus, waitpid},
 };
 use nix::unistd::Pid;
-use std::collections::{HashMap, HashSet, VecDeque};
-use std::error::Error;
+use std::collections::HashMap;
 use std::ffi::CString;
-use std::fmt::{Debug, Display};
+use std::fmt::Debug;
 use std::io;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use syscalls::Sysno::{self, *};
 use tracing::{debug, debug_span, error, info, trace, warn};
 
 use util::format::Hex;
 
 use crate::{
-    Data, Service,
+    Service,
     tracee::{
-        arch::native::{InstructionPointer, NativeRegistersBackup},
-        get_syscall_info::{SyscallDefinition, SyscallInfo},
-        process::TraceeProcess,
-        registers::{SyscallEntry, SyscallExit},
+        arch::native::InstructionPointer, get_syscall_info::SyscallInfo, process::TraceeProcess,
     },
     tracer::{
         bootstrap::BootstrapHandover,
         elf::read_elf_interp,
         memory::{access::ProcessInitPacker, track::TracerScratchArea},
+        process::{
+            InjectionError, PathRewrite, ProcessEnvironment, ProcessStatus, SupervisedProcess,
+            SyscallBoundary,
+        },
         syscalls::{AutoResolveConfig, AutoResolveRule},
         vfs::{FsOp, ResolutionResult, Symlinks, VFS},
     },
 };
 
 // ==========================================
-// 2. State & Context Management
+// Hypervisor
 // ==========================================
-
-// TODO: Refactor to reflect actual usage
-#[derive(Debug)]
-pub enum InjectionError {
-    MmapFailed(Errno),
-    RegisterAccessFailed(Errno),
-    InsufficientAllocationSize { required: usize, available: usize },
-    ScratchAreaNotInitialized,
-}
-
-impl Display for InjectionError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{:?}", self)
-    }
-}
-
-impl Error for InjectionError {}
-
-#[derive(Data!, Debug)]
-pub enum ProcessStatus {
-    Alive,
-    Exited,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SyscallBoundary {
-    Entry,
-    Exit,
-}
-
-#[derive(Clone, Debug)]
-pub struct PendingMmapInjection {
-    pub size: usize,
-    pub register_backup: NativeRegistersBackup,
-    pub injected_at: SyscallBoundary,
-}
-
-/// Records a path argument rewrite performed during syscall entry.
-/// This allows exit handlers to know exactly what was changed without
-/// making assumptions about memory locations or argument indices.
-#[derive(Clone, Debug)]
-pub struct PathRewrite {
-    /// Which syscall argument index was rewritten (0-5)
-    pub arg_idx: usize,
-    /// The original guest path before rewriting (as passed by the guest)
-    pub original_guest_path: PathBuf,
-    /// The resolved guest path (after CWD resolution, symlink handling, etc.)
-    pub resolved_guest_path: PathBuf,
-    /// The host path written to scratch memory
-    pub host_path: PathBuf,
-    /// Address in tracee memory where host path is stored
-    pub scratch_address: u64,
-    /// Whether the path was transformed by the VFS (in a mount) or passed through unchanged.
-    /// Entry handler knows this definitively - record it explicitly for exit handlers.
-    pub is_virtualized: bool,
-}
-
-#[derive(Clone, Debug)]
-pub struct VirtualEnvironment {
-    pub getcwd_state: Option<(u64, u64)>,
-    pub pending_suppression: Option<(Sysno, Result<u64, u64>)>,
-    pub fd_paths: HashMap<u64, PathBuf>,
-    pub synthetic_fds: HashSet<u64>,
-    /// Pending open tracking: (guest_path, host_path) - stores both to check if directory at exit
-    pub pending_open_path: Option<(PathBuf, PathBuf)>,
-    pub pending_chdir_path: Option<PathBuf>,
-    pub getdents_state: Option<(u64, u64, u64)>,
-    pub pending_mmap_injection: Option<PendingMmapInjection>,
-    pub pending_stat_ptr: Option<u64>,
-    pub pending_statx_ptr: Option<u64>,
-    pub cwd: PathBuf,
-    /// Records path argument rewrites from syscall entry for use by exit handlers.
-    /// Exit instrumentation should check this instead of making assumptions.
-    pub pending_path_rewrite: Option<PathRewrite>,
-    /// Tracks if the CWD has been explicitly modified by the process.
-    /// Used to prevent late parent state inheritance from overwriting child's changes.
-    pub cwd_dirty: bool,
-    /// Tracks FDs that have been modified (opened, closed, duped) by the process.
-    /// Used to prevent late parent state inheritance from overwriting child's changes.
-    pub fd_dirty: HashSet<u64>,
-    pub fd_dirty_ranges: Vec<std::ops::RangeInclusive<u64>>,
-}
-
-impl Default for VirtualEnvironment {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl VirtualEnvironment {
-    pub fn new() -> Self {
-        VirtualEnvironment {
-            getcwd_state: None,
-            pending_suppression: None,
-            fd_paths: HashMap::new(),
-            synthetic_fds: HashSet::new(),
-            pending_open_path: None,
-            pending_chdir_path: None,
-            getdents_state: None,
-            pending_mmap_injection: None,
-            pending_stat_ptr: None,
-            pending_statx_ptr: None,
-            cwd: PathBuf::from("/"),
-            pending_path_rewrite: None,
-            cwd_dirty: false,
-            fd_dirty: HashSet::new(),
-            fd_dirty_ranges: Vec::new(),
-        }
-    }
-
-    pub fn is_fd_dirty(&self, fd: u64) -> bool {
-        self.fd_dirty.contains(&fd) || self.fd_dirty_ranges.iter().any(|r| r.contains(&fd))
-    }
-
-    pub fn add_dirty_range(&mut self, first: u64, last: u64) {
-        if first > last {
-            return;
-        }
-
-        // Reject ranges ending at u64::MAX since RangeInclusive<u64> cannot represent it
-        // (would require u64::MAX + 1 which overflows). This is an extremely unlikely edge case
-        // since no process has FD u64::MAX, but we document it for completeness.
-        if last == u64::MAX {
-            return;
-        }
-
-        let mut new_range = first..=last;
-
-        // Merge with existing ranges and remove the ones that are merged
-        let mut i = 0;
-        while i < self.fd_dirty_ranges.len() {
-            let r = &self.fd_dirty_ranges[i];
-
-            // Check if ranges overlap or are adjacent
-            // Note: Direct u64 comparisons don't overflow. When r.end() or new_range.end()
-            // equals u64::MAX, checked_add returns None, so adjacent ranges to u64::MAX won't merge.
-            let r_end_plus_1 = r.end().checked_add(1);
-            let new_range_end_plus_1 = new_range.end().checked_add(1);
-
-            let ranges_overlap = *new_range.start() <= *r.end() && *new_range.end() >= *r.start();
-
-            let overlap_or_adjacent = ranges_overlap
-                || r_end_plus_1.is_some_and(|val| *new_range.start() == val)
-                || new_range_end_plus_1.is_some_and(|val| *r.start() == val);
-
-            if overlap_or_adjacent {
-                let start = std::cmp::min(*new_range.start(), *r.start());
-                let end = std::cmp::max(*new_range.end(), *r.end());
-                new_range = start..=end;
-                self.fd_dirty_ranges.remove(i);
-            } else {
-                i += 1;
-            }
-        }
-
-        self.fd_dirty_ranges.push(new_range);
-
-        // Periodically merge all ranges if the list grows too large
-        if self.fd_dirty_ranges.len() > 16 {
-            self.fd_dirty_ranges.sort_by_key(|r| *r.start());
-            let mut new_ranges = Vec::with_capacity(self.fd_dirty_ranges.len());
-            if let Some(first_r) = self.fd_dirty_ranges.first().cloned() {
-                let mut current = first_r;
-                for next in self.fd_dirty_ranges.iter().skip(1) {
-                    let current_end_plus_1 = current.end().checked_add(1);
-                    if current_end_plus_1.is_some_and(|val| *next.start() <= val) {
-                        current = *current.start()..=std::cmp::max(*current.end(), *next.end());
-                    } else {
-                        new_ranges.push(current);
-                        current = next.clone();
-                    }
-                }
-                new_ranges.push(current);
-            }
-            self.fd_dirty_ranges = new_ranges;
-        }
-    }
-
-    /// Whitelist-based inheritance for fork/clone.
-    /// Only persistent state (CWD, open FDs) is preserved.
-    pub fn inherit_from(parent: &Self) -> Self {
-        Self {
-            cwd: parent.cwd.clone(),
-            fd_paths: parent.fd_paths.clone(),
-            synthetic_fds: parent.synthetic_fds.clone(),
-            cwd_dirty: false,
-            fd_dirty: HashSet::new(),
-            fd_dirty_ranges: Vec::new(),
-            ..Self::default()
-        }
-    }
-}
-
-#[derive(Service!, Debug)]
-pub struct ProcessContext {
-    pub pid: Pid,
-    pub tgid: i32,
-    pub tracee: TraceeProcess,
-    pub pending_signals: VecDeque<Signal>,
-    pub scratch_area: Option<TracerScratchArea>,
-    pub last_syscall_entry: Option<SyscallDefinition>,
-    pub boundary: Option<SyscallBoundary>,
-    pub pending_clone_flags: Option<u64>,
-    pub env: VirtualEnvironment,
-}
-
-impl ProcessContext {
-    pub fn new(tracee: TraceeProcess) -> Self {
-        Self {
-            pid: tracee.pid,
-            tgid: tracee.pid.as_raw(),
-            tracee,
-            pending_signals: VecDeque::new(),
-            scratch_area: None,
-            last_syscall_entry: None,
-            boundary: None,
-            pending_clone_flags: None,
-            env: VirtualEnvironment::new(),
-        }
-    }
-
-    pub fn inject_mmap(&mut self, size: usize, boundary: SyscallBoundary) -> Result<()> {
-        // Take a snapshot so we can restore it after injection completes.
-        // We use the generic backup method to ensure architectural fixes are applied
-        // based on the boundary context.
-        let backup = match boundary {
-            SyscallBoundary::Entry => self.tracee.registers.backup::<SyscallEntry>()?,
-            SyscallBoundary::Exit => self.tracee.registers.backup::<SyscallExit>()?,
-        };
-
-        // Overwrite entry registers to perform mmap on next syscall resume
-        self.tracee.registers.entry.with(|r| {
-            r.syscall = SyscallDefinition {
-                nr: mmap.id() as u64,
-                args: [
-                    0,
-                    size as u64,
-                    (libc::PROT_READ | libc::PROT_WRITE) as u64,
-                    (libc::MAP_PRIVATE | libc::MAP_ANONYMOUS) as u64,
-                    !0u64,
-                    0,
-                ],
-            };
-        })?;
-
-        self.env.pending_mmap_injection = Some(PendingMmapInjection {
-            size,
-            register_backup: backup,
-            injected_at: boundary,
-        });
-
-        Ok(())
-    }
-
-    pub fn resume(&mut self) -> Result<()> {
-        let signal = self.pending_signals.pop_front();
-        ptrace::syscall(self.pid, signal).with_context(|| {
-            format!(
-                "Failed to resume {:?} (with signal: {:?})",
-                self.pid, signal
-            )
-        })
-    }
-
-    /// Suppresses the current syscall by replacing it with a harmless mock (getpid)
-    /// and scheduling a forced result injection at syscall exit.
-    pub fn suppress_syscall(&mut self, sysno: Sysno, result: Result<u64, u64>) -> Result<()> {
-        debug!(?sysno, ?result, "Mocking syscall with getpid");
-        self.tracee
-            .registers
-            .entry
-            .with(|r| r.syscall.set_sysno(getpid))?;
-        self.env.pending_suppression = Some((sysno, result));
-        Ok(())
-    }
-}
 
 #[derive(Service!, Debug)]
 pub struct Hypervisor {
     vfs: VFS,
-    processes: HashMap<Pid, ProcessContext>,
+    processes: HashMap<Pid, SupervisedProcess>,
     root_pid: Pid,
 }
+// Hypervisor
+// ==========================================
 
 impl Hypervisor {
     pub fn new(handover: BootstrapHandover) -> Self {
@@ -398,8 +125,8 @@ impl Hypervisor {
         let mut ctx = match self.processes.remove(&pid) {
             Some(ctx) => ctx,
             None => {
-                let mut new_ctx = ProcessContext::new(TraceeProcess::new(pid));
-                new_ctx.env.cwd = vfs.get_virtual_cwd(pid);
+                let new_ctx = SupervisedProcess::new(TraceeProcess::new(pid));
+                new_ctx.env.borrow_mut().cwd = vfs.get_virtual_cwd(pid);
                 new_ctx
             }
         };
@@ -495,8 +222,8 @@ impl Hypervisor {
 
     fn handle_wait_status(
         vfs: &VFS,
-        processes: &mut HashMap<Pid, ProcessContext>,
-        ctx: &mut ProcessContext,
+        processes: &mut HashMap<Pid, SupervisedProcess>,
+        ctx: &mut SupervisedProcess,
         status: WaitStatus,
     ) -> Result<ProcessStatus> {
         match status {
@@ -508,8 +235,8 @@ impl Hypervisor {
 
                 let (sysno, result) = match syscall_info {
                     SyscallInfo::SyscallEntry { syscall, .. } => {
-                        ctx.last_syscall_entry = Some(syscall);
-                        ctx.boundary = Some(SyscallBoundary::Entry);
+                        ctx.state.last_syscall_entry = Some(syscall);
+                        ctx.state.boundary = Some(SyscallBoundary::Entry);
                         let no = match syscall.try_sysno() {
                             Some(no) => no,
                             None => {
@@ -520,8 +247,13 @@ impl Hypervisor {
                         (no, None)
                     }
                     SyscallInfo::SyscallExit { result, .. } => {
-                        ctx.boundary = Some(SyscallBoundary::Exit);
-                        let no = match ctx.last_syscall_entry.as_ref().and_then(|s| s.try_sysno()) {
+                        ctx.state.boundary = Some(SyscallBoundary::Exit);
+                        let no = match ctx
+                            .state
+                            .last_syscall_entry
+                            .as_ref()
+                            .and_then(|s| s.try_sysno())
+                        {
                             Some(no) => no,
                             None => {
                                 debug!("Passthrough for syscall exit without entry record");
@@ -557,9 +289,7 @@ impl Hypervisor {
                 match Self::ptrace_event_from_i32(event) {
                     Some(Event::PTRACE_EVENT_EXEC) => {
                         info!("Exec event detected, resetting process state");
-                        ctx.scratch_area = None;
-                        ctx.env.pending_mmap_injection = None;
-                        ctx.env.pending_chdir_path = None;
+                        ctx.env.borrow_mut().scratch_area = None;
                     }
                     Some(Event::PTRACE_EVENT_EXIT) => {
                         info!("Process exiting");
@@ -580,18 +310,19 @@ impl Hypervisor {
                                 let child_pid = Pid::from_raw(child_raw as i32);
 
                                 let is_thread = ctx
+                                    .state
                                     .pending_clone_flags
                                     .map(|flags| (flags as i32) & CLONE_THREAD != 0)
                                     .unwrap_or(false);
 
                                 let (child_tgid, child_env) = if is_thread {
                                     debug!(parent = %ctx.pid, child = %child_pid, "Thread created (CLONE_THREAD)");
-                                    (ctx.tgid, VirtualEnvironment::inherit_from(&ctx.env))
+                                    (ctx.tgid, Arc::clone(&ctx.env))
                                 } else {
                                     debug!(parent = %ctx.pid, child = %child_pid, "Process forked");
                                     (
                                         child_pid.as_raw(),
-                                        VirtualEnvironment::inherit_from(&ctx.env),
+                                        ProcessEnvironment::inherit_from(&ctx.env.borrow()),
                                     )
                                 };
 
@@ -603,18 +334,20 @@ impl Hypervisor {
                                     Entry::Vacant(slot) => {
                                         // Normal case: child hasn't been seen yet.
                                         let mut child_ctx =
-                                            ProcessContext::new(TraceeProcess::new(child_pid));
+                                            SupervisedProcess::new(TraceeProcess::new(child_pid));
 
                                         child_ctx.tgid = child_tgid;
 
                                         // Re-initialize scratch area for the child using the child's process handle
                                         // but preserving the parent's address/size (since fork duplicates address space)
-                                        if let Some(parent_scratch) = &ctx.scratch_area {
-                                            child_ctx.scratch_area = Some(TracerScratchArea::new(
-                                                child_ctx.tracee,
-                                                parent_scratch.address,
-                                                parent_scratch.size,
-                                            ));
+                                        if let Some(parent_scratch) = &ctx.env.borrow().scratch_area
+                                        {
+                                            child_ctx.env.borrow_mut().scratch_area =
+                                                Some(TracerScratchArea::new(
+                                                    child_ctx.tracee,
+                                                    parent_scratch.address,
+                                                    parent_scratch.size,
+                                                ));
                                         }
 
                                         child_ctx.env = child_env;
@@ -624,40 +357,53 @@ impl Hypervisor {
                                             child = %child_pid,
                                             tgid = child_tgid,
                                             is_thread = is_thread,
-                                            scratch_inherited = ctx.scratch_area.is_some(),
+                                            scratch_inherited = ctx.env.borrow().scratch_area.is_some(),
                                             "Child process registered with inherited state"
                                         );
                                         slot.insert(child_ctx);
                                     }
                                     Entry::Occupied(mut slot) => {
                                         // Race case: child arrived first and got a default
-                                        // ProcessContext. Merge inheritable state from parent
+                                        // SupervisedProcess. Merge inheritable state from parent
                                         // (CWD, fd_paths) if the child hasn't modified them.
                                         let child_ctx = slot.get_mut();
 
                                         child_ctx.tgid = child_tgid;
 
-                                        // Only inherit CWD if child hasn't changed it yet
-                                        if !child_ctx.env.cwd_dirty {
-                                            child_ctx.env.cwd = ctx.env.cwd.clone();
-                                        }
+                                        if is_thread {
+                                            // For threads, replace the entire environment to ensure it's shared.
+                                            child_ctx.env = child_env;
+                                        } else {
+                                            // For processes, merge if not dirty.
+                                            let parent_env = ctx.env.borrow();
+                                            let mut child_env = child_ctx.env.borrow_mut();
 
-                                        // Merge FD paths: only add parent FDs that child hasn't already modified (opened/closed)
-                                        for (fd, path) in &ctx.env.fd_paths {
-                                            if !child_ctx.env.is_fd_dirty(*fd) {
-                                                child_ctx
-                                                    .env
-                                                    .fd_paths
-                                                    .entry(*fd)
-                                                    .or_insert_with(|| path.clone());
+                                            // Only inherit CWD if child hasn't changed it yet
+                                            if !child_env.cwd_dirty {
+                                                child_env.cwd = parent_env.cwd.clone();
+                                            }
+
+                                            // Merge FD paths: only add parent FDs that child hasn't already modified (opened/closed)
+                                            for (fd, path) in &parent_env.fd_paths {
+                                                if !child_env.is_fd_dirty(*fd) {
+                                                    child_env
+                                                        .fd_paths
+                                                        .entry(*fd)
+                                                        .or_insert_with(|| path.clone());
+                                                }
                                             }
                                         }
+
+                                        let (cwd_display, fd_count) = {
+                                            let env = child_ctx.env.borrow();
+                                            (env.cwd.display().to_string(), env.fd_paths.len())
+                                        };
 
                                         info!(
                                             parent = %ctx.pid,
                                             child = %child_pid,
-                                            cwd = %child_ctx.env.cwd.display(),
-                                            fd_count = child_ctx.env.fd_paths.len(),
+                                            cwd = %cwd_display,
+                                            fd_count = fd_count,
                                             "Late parent event: merged inherited state into existing child"
                                         );
                                     }
@@ -708,7 +454,7 @@ impl Hypervisor {
                 // SIGSYS might be internal depending on usage.
                 if sig != Signal::SIGTRAP && sig != Signal::SIGSTOP {
                     debug!(?sig, "Queueing external signal for injection");
-                    ctx.pending_signals.push_back(sig);
+                    ctx.state.pending_signals.push_back(sig);
                 }
                 Ok(ProcessStatus::Alive)
             }
@@ -734,12 +480,12 @@ impl Hypervisor {
         }
     }
 
-    fn handle_syscall_entry(vfs: &VFS, ctx: &mut ProcessContext, sysno: Sysno) -> Result<()> {
+    fn handle_syscall_entry(vfs: &VFS, ctx: &mut SupervisedProcess, sysno: Sysno) -> Result<()> {
         let span = tracing::trace_span!("pre-entry");
         let _enter = span.enter();
 
         // Clear per-syscall state from previous syscall
-        ctx.env.pending_path_rewrite = None;
+        ctx.state.pending_path_rewrite = None;
 
         // --- 0. SCRATCH AREA AUTO-ALLOCATION ---
         // Greedily allocate a scratch area as soon as possible, to prevent us ending up in
@@ -748,7 +494,8 @@ impl Hypervisor {
         // We allocate scratch unconditionally right now because relying solely on path-resolving
         // syscalls misses corner cases like execve after fork.
         let needs_scratch = true;
-        if needs_scratch && ctx.scratch_area.is_none() && ctx.env.pending_mmap_injection.is_none() {
+        let has_pending_mmap = ctx.state.pending_mmap_injection.is_some();
+        if needs_scratch && ctx.env.borrow().scratch_area.is_none() && !has_pending_mmap {
             info!(%sysno, "No scratch area allocated yet, greedily injecting mmap.");
             ctx.inject_mmap(TracerScratchArea::DEFAULT_SIZE, SyscallBoundary::Entry)?;
             return Ok(());
@@ -757,7 +504,7 @@ impl Hypervisor {
         // --- 0.5. CLONE FLAG CAPTURE ---
         if sysno == clone {
             let flags = ctx.tracee.registers.entry.load()?.syscall.args[0];
-            ctx.pending_clone_flags = Some(flags);
+            ctx.state.pending_clone_flags = Some(flags);
             trace!(flags = flags, "Captured clone flags at entry");
         }
 
@@ -783,7 +530,7 @@ impl Hypervisor {
             {
                 match Self::resolve_guest_path(vfs, ctx, &path_str, None) {
                     Ok(guest_path) => {
-                        ctx.env.pending_chdir_path = Some(guest_path);
+                        ctx.state.pending_chdir_path = Some(guest_path);
                     }
                     Err(e) => {
                         tracing::warn!(
@@ -811,7 +558,8 @@ impl Hypervisor {
                 let fd = registers.syscall.args[0];
 
                 // Check if this is a synthetic fd for a virtual path
-                if let Some(virtual_path) = ctx.env.fd_paths.get(&fd) {
+                let virtual_path = ctx.env.borrow().fd_paths.get(&fd).cloned();
+                if let Some(virtual_path) = virtual_path {
                     let buf_ptr = registers.syscall.args[1];
                     if buf_ptr != 0 {
                         // Compute a stable inode from the virtual path
@@ -883,9 +631,11 @@ impl Hypervisor {
                 // Check if this path is a virtual ancestor
                 if vfs.is_virtual_ancestor(path) {
                     // Suppress with success and update CWD
-                    ctx.env.cwd = path.to_path_buf();
-                    ctx.env.cwd_dirty = true;
-                    ctx.env.pending_chdir_path = None;
+                    let mut env = ctx.env.borrow_mut();
+                    env.cwd = path.to_path_buf();
+                    env.cwd_dirty = true;
+                    drop(env);
+                    ctx.state.pending_chdir_path = None;
 
                     debug!(path = ?path, "CHDIR: Suppressing chdir to virtual ancestor");
 
@@ -951,7 +701,7 @@ impl Hypervisor {
             let registers = ctx.tracee.registers.entry.load()?;
             let buf_addr = registers.syscall.args[0];
             let size = registers.syscall.args[1];
-            ctx.env.getcwd_state = Some((buf_addr, size));
+            ctx.state.getcwd_state = Some((buf_addr, size));
         }
 
         // --- 5. DIRECTORY LISTING ---
@@ -960,7 +710,7 @@ impl Hypervisor {
             let fd = registers.syscall.args[0];
             let buf_addr = registers.syscall.args[1];
             let count = registers.syscall.args[2];
-            ctx.env.getdents_state = Some((fd, buf_addr, count));
+            ctx.state.getdents_state = Some((fd, buf_addr, count));
         }
 
         // --- 6. RENAME VIRTUALIZATION ---
@@ -987,8 +737,9 @@ impl Hypervisor {
             false
         };
 
+        let pending_path_rewrite = ctx.state.pending_path_rewrite.clone();
         if (is_rmdir || is_unlinkat_dir)
-            && let Some(rewrite) = &ctx.env.pending_path_rewrite
+            && let Some(rewrite) = &pending_path_rewrite
         {
             // Check if this is a virtual rmdir OR a directory in an overlay
             // that exists in the upper layer with an opaque marker
@@ -1037,7 +788,8 @@ impl Hypervisor {
         if is_dup_op {
             let regs = ctx.tracee.registers.entry.load()?;
             let old_fd = regs.syscall.args[0];
-            if ctx.env.synthetic_fds.contains(&old_fd) {
+            let is_synthetic = ctx.env.borrow().synthetic_fds.contains(&old_fd);
+            if is_synthetic {
                 let target_fd = match sysno {
                     #[cfg(target_arch = "x86_64")]
                     dup2 | dup3 => Some(regs.syscall.args[1]),
@@ -1046,19 +798,21 @@ impl Hypervisor {
                     _ => None,
                 };
 
+                let mut env = ctx.env.borrow_mut();
                 let new_fd = if let Some(fd) = target_fd {
                     fd
                 } else {
                     // Find lowest unused fd for the new one
                     (3..)
-                        .find(|&fd| !ctx.env.fd_paths.contains_key(&(fd as u64)))
+                        .find(|&fd| !env.fd_paths.contains_key(&(fd as u64)))
                         .unwrap_or(3) as u64
                 };
 
                 // Propagate synthetic state
-                if let Some(path) = ctx.env.fd_paths.get(&old_fd).cloned() {
-                    ctx.env.fd_paths.insert(new_fd, path);
-                    ctx.env.synthetic_fds.insert(new_fd);
+                if let Some(path) = env.fd_paths.get(&old_fd).cloned() {
+                    env.fd_paths.insert(new_fd, path);
+                    env.synthetic_fds.insert(new_fd);
+                    drop(env);
                     info!(old_fd, new_fd, %sysno, "DUP: Virtualizing synthetic FD duplication");
                     ctx.suppress_syscall(sysno, Ok(new_fd))?;
                     return Ok(());
@@ -1072,15 +826,18 @@ impl Hypervisor {
             let cmd = regs.syscall.args[1] as i32;
             let is_dup = cmd == libc::F_DUPFD || cmd == libc::F_DUPFD_CLOEXEC;
 
-            if is_dup && ctx.env.synthetic_fds.contains(&old_fd) {
+            let is_synthetic = ctx.env.borrow().synthetic_fds.contains(&old_fd);
+            if is_dup && is_synthetic {
                 let min_fd = regs.syscall.args[2];
+                let mut env = ctx.env.borrow_mut();
                 let new_fd = (min_fd..)
-                    .find(|&fd| !ctx.env.fd_paths.contains_key(&fd))
+                    .find(|&fd| !env.fd_paths.contains_key(&fd))
                     .unwrap_or(min_fd);
 
-                if let Some(path) = ctx.env.fd_paths.get(&old_fd).cloned() {
-                    ctx.env.fd_paths.insert(new_fd, path);
-                    ctx.env.synthetic_fds.insert(new_fd);
+                if let Some(path) = env.fd_paths.get(&old_fd).cloned() {
+                    env.fd_paths.insert(new_fd, path);
+                    env.synthetic_fds.insert(new_fd);
+                    drop(env);
                     info!(
                         old_fd,
                         new_fd, "FCNTL: Virtualizing synthetic FD duplication"
@@ -1095,14 +852,17 @@ impl Hypervisor {
         if sysno == close {
             let regs = ctx.tracee.registers.entry.load()?;
             let fd = regs.syscall.args[0];
-            if ctx.env.synthetic_fds.contains(&fd) {
+            let is_synthetic = ctx.env.borrow().synthetic_fds.contains(&fd);
+            if is_synthetic {
                 debug!(fd, "CLOSE: Suppressing close for synthetic FD");
                 // Clean up state immediately for synthetic FDs since they are suppressed
-                ctx.env.fd_dirty.insert(fd);
-                if ctx.env.fd_paths.remove(&fd).is_some() {
+                let mut env = ctx.env.borrow_mut();
+                env.fd_dirty.insert(fd);
+                if env.fd_paths.remove(&fd).is_some() {
                     vfs.close_readdir_session(ctx.pid, fd);
                 }
-                ctx.env.synthetic_fds.remove(&fd);
+                env.synthetic_fds.remove(&fd);
+                drop(env);
 
                 ctx.suppress_syscall(sysno, Ok(0))?;
                 return Ok(());
@@ -1125,14 +885,14 @@ impl Hypervisor {
             } else {
                 registers.syscall.args[1]
             };
-            ctx.env.pending_stat_ptr = Some(buf_ptr);
+            ctx.state.pending_stat_ptr = Some(buf_ptr);
         }
 
         // statx is common on modern Linux/Android
         // statx(dirfd, path, flags, mask, statxbuf)
         if sysno == statx {
             let registers = ctx.tracee.registers.entry.load()?;
-            ctx.env.pending_statx_ptr = Some(registers.syscall.args[4]);
+            ctx.state.pending_statx_ptr = Some(registers.syscall.args[4]);
         }
 
         Ok(())
@@ -1140,14 +900,14 @@ impl Hypervisor {
 
     fn handle_syscall_exit(
         vfs: &VFS,
-        ctx: &mut ProcessContext,
+        ctx: &mut SupervisedProcess,
         sysno: Sysno,
         info_result: Result<u64, u64>,
     ) -> Result<()> {
         let span = tracing::trace_span!("post-exit");
         let _enter = span.enter();
 
-        let entry_args = match ctx.last_syscall_entry.as_ref() {
+        let entry_args = match ctx.state.last_syscall_entry.as_ref() {
             Some(s) => s.args,
             None => {
                 warn!(%sysno, "Syscall exit without entry arguments");
@@ -1157,11 +917,12 @@ impl Hypervisor {
 
         // CLONE EXIT: clear pending clone flags
         if sysno == clone {
-            ctx.pending_clone_flags = None;
+            ctx.state.pending_clone_flags = None;
         }
 
         // PENDING SUPPRESSION
-        if let Some((original_sysno, res)) = ctx.env.pending_suppression.take() {
+        let pending_suppression = ctx.state.pending_suppression.take();
+        if let Some((original_sysno, res)) = pending_suppression {
             ctx.tracee.registers.exit.with(|r| {
                 r.result = res;
                 // Restore the original syscall number to complete the illusion for any
@@ -1172,7 +933,8 @@ impl Hypervisor {
         }
 
         // PENDING MMAP INJECTION: if we previously scheduled an mmap, handle it now.
-        if let Some(pending) = ctx.env.pending_mmap_injection.take() {
+        let pending_mmap_injection = ctx.state.pending_mmap_injection.take();
+        if let Some(pending) = pending_mmap_injection {
             let instruction_pointer = match pending.injected_at {
                 SyscallBoundary::Entry => InstructionPointer::Rewind,
                 SyscallBoundary::Exit => InstructionPointer::Restore,
@@ -1186,7 +948,7 @@ impl Hypervisor {
                 Ok(mmap_address) => {
                     let scratch_area =
                         TracerScratchArea::new(ctx.tracee, mmap_address, pending.size);
-                    ctx.scratch_area = Some(scratch_area);
+                    ctx.env.borrow_mut().scratch_area = Some(scratch_area);
                     info!(?scratch_area, "mmap injection succeeded");
                 }
                 Err(error_code) => {
@@ -1202,9 +964,9 @@ impl Hypervisor {
 
             // Also cleared by PTRACE_EVENT_EXEC, but exec-exit can arrive
             // without the event on some kernels. Defensive clear.
-            ctx.scratch_area = None;
-            ctx.env.pending_mmap_injection = None;
-            ctx.env.pending_chdir_path = None;
+            ctx.env.borrow_mut().scratch_area = None;
+            ctx.state.pending_mmap_injection = None;
+            ctx.state.pending_chdir_path = None;
 
             match result {
                 Ok(_) => {
@@ -1218,28 +980,38 @@ impl Hypervisor {
 
         // PATH TRACKING (If an open was pending, record the FD -> GuestPath mapping)
         // Only track DIRECTORY FDs - non-directory FDs should never be used as dirfd
-        if match sysno {
+        let is_open_op = match sysno {
             openat | openat2 => true,
             #[cfg(target_arch = "x86_64")]
             open => true,
             _ => false,
-        } && let Some((guest_path, host_path)) = ctx.env.pending_open_path.take()
-        {
+        };
+
+        let pending_open_path = if is_open_op {
+            ctx.state.pending_open_path.take()
+        } else {
+            None
+        };
+
+        if let Some((guest_path, host_path)) = pending_open_path {
             let result = ctx.tracee.registers.exit.load()?.nix_result();
             match result {
                 Ok(fd) => {
-                    ctx.env.fd_dirty.insert(fd);
+                    let mut env = ctx.env.borrow_mut();
+                    env.fd_dirty.insert(fd);
                     // Only track directories - non-directory FDs can never be valid dirfds
                     // and tracking them causes path resolution bugs (e.g., /dev/pts/1)
                     // TODO: host_path.is_dir() is a blocking I/O operation. Consider caching or using fstat.
                     if host_path.is_dir() {
-                        ctx.env.fd_paths.insert(fd, guest_path.clone());
+                        env.fd_paths.insert(fd, guest_path.clone());
+                        drop(env);
                         info!(
                             fd,
                             path = %guest_path.to_string_lossy(),
                             "OPEN SUCCESS (directory tracked)"
                         );
                     } else {
+                        drop(env);
                         info!(
                             fd,
                             path = %guest_path.to_string_lossy(),
@@ -1258,9 +1030,13 @@ impl Hypervisor {
         }
 
         // GETCWD REWRITE
-        if sysno == getcwd
-            && let Some((buf_addr, _size)) = ctx.env.getcwd_state.take()
-        {
+        let getcwd_state = if sysno == getcwd {
+            ctx.state.getcwd_state.take()
+        } else {
+            None
+        };
+
+        if let Some((buf_addr, _size)) = getcwd_state {
             let result = ctx.tracee.registers.exit.load()?.nix_result();
             if let Ok(_len) = result
                 && let Ok(host_path) = ctx.tracee.memory.peek_string(buf_addr)
@@ -1279,20 +1055,26 @@ impl Hypervisor {
         }
 
         // GETDENTS64 MERGING
-        if sysno == getdents64
-            && let Some((fd, buf_addr, count)) = ctx.env.getdents_state.take()
-        {
+        let getdents_state = if sysno == getdents64 {
+            ctx.state.getdents_state.take()
+        } else {
+            None
+        };
+
+        if let Some((fd, buf_addr, count)) = getdents_state {
             // Ensure we have a valid readdir session for this FD
-            if let Some(path) = ctx.env.fd_paths.get(&fd) {
+            let path = ctx.env.borrow().fd_paths.get(&fd).cloned();
+            if let Some(path) = path {
                 debug!(fd, path = %path.display(), count, "getdents64: ensuring readdir session");
-                if let Err(e) = vfs.ensure_readdir_session(ctx.pid, fd, path) {
+                if let Err(e) = vfs.ensure_readdir_session(ctx.pid, fd, &path) {
                     warn!(%e, fd, "Failed to ensure readdir session (not a directory?)");
                 }
             } else {
                 debug!(fd, "getdents64: FD not tracked, bypassing VFS");
             }
 
-            if ctx.env.fd_paths.contains_key(&fd) {
+            let is_tracked = ctx.env.borrow().fd_paths.contains_key(&fd);
+            if is_tracked {
                 match vfs.read_readdir_session(ctx.pid, fd, count) {
                     Ok((merged_buf, eof)) => {
                         debug!(
@@ -1332,13 +1114,15 @@ impl Hypervisor {
         if sysno == chdir {
             if let Ok(0) = info_result {
                 // Use the guest path saved at entry time (before path rewriting)
-                if let Some(guest_path) = ctx.env.pending_chdir_path.take() {
+                let pending_chdir_path = ctx.state.pending_chdir_path.take();
+                if let Some(guest_path) = pending_chdir_path {
                     info!(?guest_path, "CHDIR: Updating CWD from saved guest path");
-                    ctx.env.cwd = guest_path;
-                    ctx.env.cwd_dirty = true;
+                    let mut env = ctx.env.borrow_mut();
+                    env.cwd = guest_path;
+                    env.cwd_dirty = true;
                 }
             } else {
-                ctx.env.pending_chdir_path = None;
+                ctx.state.pending_chdir_path = None;
             }
         }
         if sysno == fchdir
@@ -1348,8 +1132,9 @@ impl Hypervisor {
             if let Some(path) = Self::resolve_fd(vfs, ctx, fd) {
                 let new_cwd = path.clone();
                 info!(?new_cwd, "FCHDIR: Updating CWD");
-                ctx.env.cwd = new_cwd;
-                ctx.env.cwd_dirty = true;
+                let mut env = ctx.env.borrow_mut();
+                env.cwd = new_cwd;
+                env.cwd_dirty = true;
             } else {
                 warn!(fd, "FCHDIR: Unknown FD path, ignoring CWD update");
             }
@@ -1359,11 +1144,12 @@ impl Hypervisor {
         if sysno == close {
             let fd = entry_args[0];
             if let Ok(0) = info_result {
-                ctx.env.fd_dirty.insert(fd);
-                if ctx.env.fd_paths.remove(&fd).is_some() {
+                let mut env = ctx.env.borrow_mut();
+                env.fd_dirty.insert(fd);
+                if env.fd_paths.remove(&fd).is_some() {
                     vfs.close_readdir_session(ctx.pid, fd);
                 }
-                ctx.env.synthetic_fds.remove(&fd);
+                env.synthetic_fds.remove(&fd);
             }
         }
 
@@ -1405,19 +1191,19 @@ impl Hypervisor {
 
             if !is_cloexec {
                 info!(first, last, "CLOSE_RANGE: Marking range as dirty");
-                ctx.env.add_dirty_range(first, last);
+                let mut env = ctx.env.borrow_mut();
+                env.add_dirty_range(first, last);
 
                 // Also clear our tracked paths in this range
-                let to_remove: Vec<u64> = ctx
-                    .env
+                let to_remove: Vec<u64> = env
                     .fd_paths
                     .keys()
                     .filter(|&&fd| fd >= first && fd <= last)
                     .cloned()
                     .collect();
                 for fd in to_remove {
-                    ctx.env.fd_paths.remove(&fd);
-                    ctx.env.synthetic_fds.remove(&fd);
+                    env.fd_paths.remove(&fd);
+                    env.synthetic_fds.remove(&fd);
                     vfs.close_readdir_session(ctx.pid, fd);
                 }
             }
@@ -1431,22 +1217,26 @@ impl Hypervisor {
         let is_dup_op = sysno == dup || sysno == dup3;
 
         if is_dup_op && let Ok(new_fd) = info_result {
-            ctx.env.fd_dirty.insert(new_fd);
+            let mut env = ctx.env.borrow_mut();
+            env.fd_dirty.insert(new_fd);
             let old_fd = entry_args[0];
+            drop(env); // drop before resolve_fd
             if let Some(path) = Self::resolve_fd(vfs, ctx, old_fd) {
                 info!(old_fd, new_fd, ?path, "DUP: Tracking duplicated FD");
-                ctx.env.fd_paths.insert(new_fd, path);
+                ctx.env.borrow_mut().fd_paths.insert(new_fd, path);
             }
         }
 
         // STAT VIRTUALIZATION (Inode Rewriting)
-        if let Some(buf_ptr) = ctx.env.pending_stat_ptr.take()
+        let pending_stat_ptr = ctx.state.pending_stat_ptr.take();
+        if let Some(buf_ptr) = pending_stat_ptr
             && let Ok(0) = info_result
         {
             Self::handle_stat_exit(vfs, ctx, buf_ptr)?;
         }
 
-        if let Some(buf_ptr) = ctx.env.pending_statx_ptr.take()
+        let pending_statx_ptr = ctx.state.pending_statx_ptr.take();
+        if let Some(buf_ptr) = pending_statx_ptr
             && let Ok(0) = info_result
         {
             Self::handle_statx_exit(vfs, ctx, buf_ptr)?;
@@ -1467,10 +1257,12 @@ impl Hypervisor {
             let is_dup = cmd == libc::F_DUPFD || cmd == libc::F_DUPFD_CLOEXEC;
 
             if is_dup {
-                ctx.env.fd_dirty.insert(new_fd);
+                let mut env = ctx.env.borrow_mut();
+                env.fd_dirty.insert(new_fd);
+                drop(env); // drop before resolve_fd
                 if let Some(path) = Self::resolve_fd(vfs, ctx, old_fd) {
                     info!(old_fd, new_fd, ?path, "FCNTL DUP: Tracking duplicated FD");
-                    ctx.env.fd_paths.insert(new_fd, path);
+                    ctx.env.borrow_mut().fd_paths.insert(new_fd, path);
                 }
             }
         }
@@ -1480,8 +1272,8 @@ impl Hypervisor {
 
     /// Lazily resolves an FD to a path, checking cache first then procfs.
     /// Updates the cache if found in procfs.
-    fn resolve_fd(vfs: &VFS, ctx: &mut ProcessContext, fd: u64) -> Option<PathBuf> {
-        if let Some(path) = ctx.env.fd_paths.get(&fd) {
+    fn resolve_fd(vfs: &VFS, ctx: &mut SupervisedProcess, fd: u64) -> Option<PathBuf> {
+        if let Some(path) = ctx.env.borrow().fd_paths.get(&fd) {
             return Some(path.clone());
         }
 
@@ -1491,7 +1283,7 @@ impl Hypervisor {
             && let Some(guest_path) = vfs.mask_path(&host_path)
         {
             // Update cache
-            ctx.env.fd_paths.insert(fd, guest_path.clone());
+            ctx.env.borrow_mut().fd_paths.insert(fd, guest_path.clone());
             return Some(guest_path);
         }
 
@@ -1500,7 +1292,7 @@ impl Hypervisor {
 
     fn resolve_guest_path(
         vfs: &VFS,
-        ctx: &mut ProcessContext,
+        ctx: &mut SupervisedProcess,
         raw_path: &str,
         dirfd: Option<i32>,
     ) -> Result<PathBuf> {
@@ -1513,7 +1305,7 @@ impl Hypervisor {
         } else {
             // Relative
             match dirfd {
-                Some(libc::AT_FDCWD) | None => ctx.env.cwd.clone(),
+                Some(libc::AT_FDCWD) | None => ctx.env.borrow().cwd.clone(),
                 Some(fd) => Self::resolve_fd(vfs, ctx, fd as u64)
                     .ok_or_else(|| anyhow::anyhow!("Invalid dirfd {}", fd))?,
             }
@@ -1543,7 +1335,7 @@ impl Hypervisor {
 
     fn auto_resolve_path_args(
         vfs: &VFS,
-        ctx: &mut ProcessContext,
+        ctx: &mut SupervisedProcess,
         sysno: Sysno,
         mut rule: AutoResolveRule,
     ) -> Result<()> {
@@ -1721,15 +1513,17 @@ impl Hypervisor {
 
             if is_open {
                 // Find lowest unused fd (start from 3 to avoid 0,1,2)
+                let mut env = ctx.env.borrow_mut();
                 let new_fd = (3..)
-                    .find(|&fd| !ctx.env.fd_paths.contains_key(&(fd as u64)))
+                    .find(|&fd| !env.fd_paths.contains_key(&(fd as u64)))
                     .unwrap_or(3) as u64;
 
                 debug!(guest_path = ?guest_path, new_fd = new_fd, "Allocating synthetic FD for virtual directory");
 
                 // Track the virtual path
-                ctx.env.fd_paths.insert(new_fd, guest_path.clone());
-                ctx.env.synthetic_fds.insert(new_fd);
+                env.fd_paths.insert(new_fd, guest_path.clone());
+                env.synthetic_fds.insert(new_fd);
+                drop(env);
 
                 ctx.suppress_syscall(sysno, Ok(new_fd))?;
                 return Ok(());
@@ -1753,8 +1547,10 @@ impl Hypervisor {
                 // Update CWD to reflect that this virtual directory "exists" now.
                 // The kernel updates CWD on chdir (not mkdir), so we must emulate that
                 // behavior here for virtual ancestors.
-                ctx.env.cwd = resolved.guest_path.clone();
-                ctx.env.cwd_dirty = true;
+                let mut env = ctx.env.borrow_mut();
+                env.cwd = resolved.guest_path.clone();
+                env.cwd_dirty = true;
+                drop(env);
                 info!(guest_path = ?resolved.guest_path, "Virtual: Updating CWD for virtual ancestor");
             }
 
@@ -1781,7 +1577,7 @@ impl Hypervisor {
             let is_virtualized = resolved.is_mount_transformed;
 
             // Record the rewrite for exit handlers to reference
-            ctx.env.pending_path_rewrite = Some(PathRewrite {
+            ctx.state.pending_path_rewrite = Some(PathRewrite {
                 arg_idx: rule.arg_idx,
                 original_guest_path: PathBuf::from(&original_path),
                 resolved_guest_path: guest_path.clone(),
@@ -1804,7 +1600,8 @@ impl Hypervisor {
             let relevant = sysno == open || sysno == openat || sysno == openat2;
 
             if relevant {
-                ctx.env.pending_open_path = Some((guest_path.clone(), resolved.host_path.clone()));
+                ctx.state.pending_open_path =
+                    Some((guest_path.clone(), resolved.host_path.clone()));
                 info!(
                     syscall = %sysno,
                     original_path = ?original_path,
@@ -1818,7 +1615,7 @@ impl Hypervisor {
 
     fn synthesize_stat_data(
         vfs: &VFS,
-        ctx: &mut ProcessContext,
+        ctx: &mut SupervisedProcess,
         sysno: Sysno,
         guest_path: &PathBuf,
         resolved_path: &ResolutionResult,
@@ -1929,7 +1726,7 @@ impl Hypervisor {
         Ok(())
     }
 
-    fn handle_execve(vfs: &VFS, ctx: &mut ProcessContext, sysno: Sysno) -> Result<()> {
+    fn handle_execve(vfs: &VFS, ctx: &mut SupervisedProcess, sysno: Sysno) -> Result<()> {
         let span = tracing::info_span!("execve", pid = %ctx.pid);
         let _enter = span.enter();
 
@@ -2082,7 +1879,7 @@ impl Hypervisor {
         Ok(())
     }
 
-    fn handle_rename(vfs: &VFS, ctx: &mut ProcessContext, sys_nr: Sysno) -> Result<()> {
+    fn handle_rename(vfs: &VFS, ctx: &mut SupervisedProcess, sys_nr: Sysno) -> Result<()> {
         // renameat and renameat2 are universal. Legacy 'rename' (x86_64 only) is the only one
         // where is_at_variant would be false.
         let is_at_variant = sys_nr == renameat || sys_nr == renameat2;
@@ -2134,7 +1931,7 @@ impl Hypervisor {
         Ok(())
     }
 
-    fn handle_stat_exit(vfs: &VFS, ctx: &mut ProcessContext, buf_ptr: u64) -> Result<()> {
+    fn handle_stat_exit(vfs: &VFS, ctx: &mut SupervisedProcess, buf_ptr: u64) -> Result<()> {
         // Dynamically determine offsets to avoid fragility
         let (dev_offset, ino_offset) = {
             let st: libc::stat = unsafe { std::mem::zeroed() };
@@ -2156,7 +1953,7 @@ impl Hypervisor {
         Ok(())
     }
 
-    fn handle_statx_exit(vfs: &VFS, ctx: &mut ProcessContext, buf_ptr: u64) -> Result<()> {
+    fn handle_statx_exit(vfs: &VFS, ctx: &mut SupervisedProcess, buf_ptr: u64) -> Result<()> {
         // stx_dev_major is at offset 144 (u32), stx_dev_minor at 148 (u32)
         let dev_combined = ctx.tracee.memory.peek_word(buf_ptr + 144)?;
         let major = (dev_combined & 0xFFFFFFFF) as u32;
@@ -2176,10 +1973,10 @@ impl Hypervisor {
     }
 
     pub fn allocate_scratch_memory(
-        ctx: &mut ProcessContext,
+        ctx: &mut SupervisedProcess,
         required_size: usize,
     ) -> Result<TracerScratchArea> {
-        if let Some(scratch_area) = ctx.scratch_area {
+        if let Some(scratch_area) = ctx.env.borrow().scratch_area {
             if scratch_area.can_accommodate(required_size) {
                 Ok(scratch_area)
             } else {
@@ -2359,7 +2156,7 @@ mod tests {
     /// This verifies the fix for race conditions where child events arrive before parent fork events.
     #[test]
     fn test_inheritance_safety_respects_dirty_flags() {
-        let mut parent_env = VirtualEnvironment::new();
+        let mut parent_env = ProcessEnvironment::new();
         parent_env.cwd = PathBuf::from("/work/parent");
         parent_env.cwd_dirty = true;
         parent_env
@@ -2367,7 +2164,7 @@ mod tests {
             .insert(3, PathBuf::from("/work/inherited"));
 
         // Case 1: Child is clean, should inherit everything
-        let mut child_clean = VirtualEnvironment::new();
+        let mut child_clean = ProcessEnvironment::new();
         assert!(!child_clean.cwd_dirty);
 
         // Simulate inheritance logic from dispatch_wait_status
@@ -2387,7 +2184,7 @@ mod tests {
         );
 
         // Case 2: Child already modified CWD and FDs (the race condition)
-        let mut child_dirty = VirtualEnvironment::new();
+        let mut child_dirty = ProcessEnvironment::new();
         child_dirty.cwd = PathBuf::from("/work/child_changed");
         child_dirty.cwd_dirty = true;
         child_dirty.fd_dirty.insert(3); // Child already closed or reused FD 3

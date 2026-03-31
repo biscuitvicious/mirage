@@ -20,7 +20,7 @@ use crate::{
     Data, Order, Serde,
     tracee::process::TraceeProcess,
     tracer::{
-        hypervisor::ProcessContext,
+        process::SupervisedProcess,
         vfs::{FsOp, Symlinks, VFS},
     },
 };
@@ -98,7 +98,7 @@ pub struct BootstrapForkParent {
 #[derive(Debug)]
 pub struct BootstrapHandover {
     pub vfs: VFS,
-    pub root_child: ProcessContext,
+    pub root_child: SupervisedProcess,
 }
 
 #[derive(Debug)]
@@ -404,10 +404,11 @@ impl BootstrapForkParent {
             })?;
 
             // Initialize VFS state
-            let mut root_ctx = ProcessContext::new(self.tracee);
-            root_ctx.env.cwd = self.guest_workdir.clone();
+            let root_ctx = SupervisedProcess::new(self.tracee);
+            root_ctx.env.borrow_mut().cwd = self.guest_workdir.clone();
 
             // Populate initial file descriptors (inherited ones like stdin/stdout/stderr)
+            let mut root_ctx = root_ctx;
             self.populate_initial_fds(&mut root_ctx)?;
 
             Ok(BootstrapHandover {
@@ -419,7 +420,7 @@ impl BootstrapForkParent {
         }
     }
 
-    fn populate_initial_fds(&self, ctx: &mut ProcessContext) -> Result<()> {
+    fn populate_initial_fds(&self, ctx: &mut SupervisedProcess) -> Result<()> {
         // Only track directory FDs for path resolution.
         // Standard streams (0, 1, 2) and other non-directory FDs should NOT be tracked
         // because they can never be valid dirfd arguments for *at syscalls.
@@ -452,7 +453,7 @@ impl BootstrapForkParent {
                                     // Only track if it's a directory
                                     if path.is_dir() {
                                         let guest_path = self.vfs.mask_path(&path).unwrap_or(path);
-                                        ctx.env.fd_paths.insert(raw_fd, guest_path);
+                                        ctx.env.borrow_mut().fd_paths.insert(raw_fd, guest_path);
                                     }
                                 }
                                 _ => {
