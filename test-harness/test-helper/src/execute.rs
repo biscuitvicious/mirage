@@ -3,7 +3,7 @@ use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::thread::{Builder, JoinHandle};
 
-use anyhow::{Result, bail};
+use anyhow::Result;
 use util::format::quote_shell_arg;
 
 use crate::plan::{Exec, Group, Plan};
