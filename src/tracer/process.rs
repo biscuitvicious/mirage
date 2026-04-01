@@ -18,7 +18,7 @@ use tracing::debug;
 use crate::tracee::arch::native::NativeRegistersBackup;
 use crate::tracee::get_syscall_info::SyscallDefinition;
 use crate::tracee::process::TraceeProcess;
-use crate::tracee::registers::{SyscallEntry, SyscallExit};
+use crate::tracee::registers::{Registers, SyscallEntry, SyscallExit};
 use crate::tracer::memory::track::TracerScratchArea;
 
 // ==========================================
@@ -413,6 +413,21 @@ impl SupervisedProcess {
             .registers
             .entry
             .with(|r| r.syscall.set_sysno(getpid))?;
+        self.state.pending_suppression = Some((sysno, result));
+        Ok(())
+    }
+
+    pub fn suppress_syscall_with_loaded(
+        &mut self,
+        sysno: Sysno,
+        result: Result<u64, u64>,
+        entry_regs: Registers<SyscallEntry>,
+    ) -> Result<()> {
+        debug!(?sysno, ?result, "Mocking syscall with getpid (preloaded)");
+        self.tracee
+            .registers
+            .entry
+            .with_loaded(entry_regs, |r| r.syscall.set_sysno(getpid))?;
         self.state.pending_suppression = Some((sysno, result));
         Ok(())
     }

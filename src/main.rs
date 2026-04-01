@@ -1,7 +1,11 @@
 use std::{fs::File, io::stderr, time::Instant};
 
+use mimalloc::MiMalloc;
 use tracing::info;
 use tracing_subscriber::{EnvFilter, filter::LevelFilter};
+
+#[global_allocator]
+static GLOBAL: MiMalloc = MiMalloc;
 
 fn main() -> anyhow::Result<()> {
     let total_start = Instant::now();

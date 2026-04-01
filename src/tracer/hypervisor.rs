@@ -23,7 +23,10 @@ use util::format::Hex;
 
 use crate::{
     tracee::{
-        arch::native::InstructionPointer, get_syscall_info::SyscallInfo, process::TraceeProcess,
+        arch::native::InstructionPointer,
+        get_syscall_info::SyscallInfo,
+        process::TraceeProcess,
+        registers::{Registers, SyscallEntry},
     },
     tracer::{
         bootstrap::BootstrapHandover,
@@ -654,14 +657,20 @@ impl Hypervisor {
             trace!(status, "Captured exit_group status at entry");
         }
 
+        // --- 0.7. LOAD REGISTERS ONCE ---
+        // All subsequent path/symlink/flag reads use this pre-loaded snapshot.
+        // The tracee is stopped so registers are immutable between loads —
+        // re-loading would waste ptrace round-trips.
+        let entry_regs = process.tracee.registers.entry.load()?;
+
         // --- 1. MOCKING (Security Bypass) ---
         if sysno == setgid || sysno == setuid {
-            process.suppress_syscall(sysno, Ok(0))?;
+            process.suppress_syscall_with_loaded(sysno, Ok(0), entry_regs)?;
         }
 
         // --- 2. EXECVE HIJACKING ---
         if sysno == execve {
-            Self::handle_execve(vfs, process, sysno)?;
+            Self::handle_execve(vfs, process, sysno, &entry_regs)?;
             return Ok(());
         }
 
@@ -670,7 +679,7 @@ impl Hypervisor {
         if sysno == chdir
             && let Some(rule) = AutoResolveConfig::get(sysno)
         {
-            let path_ptr = process.tracee.registers.entry.load()?.syscall.args[rule.arg_idx];
+            let path_ptr = entry_regs.syscall.args[rule.arg_idx];
             if path_ptr != 0
                 && let Ok(path_str) = process.tracee.memory.peek_string(path_ptr)
             {
@@ -700,13 +709,12 @@ impl Hypervisor {
             let is_fstat = sysno == fstat;
 
             if is_fstat {
-                let registers = process.tracee.registers.entry.load()?;
-                let fd = registers.syscall.args[0];
+                let fd = entry_regs.syscall.args[0];
 
                 // Check if this is a synthetic fd for a virtual path
                 let virtual_path = process.env.borrow().fd_paths.get(&fd).cloned();
                 if let Some(virtual_path) = virtual_path {
-                    let buf_ptr = registers.syscall.args[1];
+                    let buf_ptr = entry_regs.syscall.args[1];
                     if buf_ptr != 0 {
                         // Compute a stable inode from the virtual path
                         use std::collections::hash_map::DefaultHasher;
@@ -753,7 +761,7 @@ impl Hypervisor {
                         );
 
                         // Suppress the syscall (return 0 = success)
-                        process.suppress_syscall(sysno, Ok(0))?;
+                        process.suppress_syscall_with_loaded(sysno, Ok(0), entry_regs)?;
                         return Ok(());
                     }
                 }
@@ -766,8 +774,7 @@ impl Hypervisor {
         // update the CWD tracking. From the guest's perspective, the directory
         // "exists" as part of the VFS namespace.
         if sysno == chdir {
-            let registers = process.tracee.registers.entry.load()?;
-            let path_ptr = registers.syscall.args[0];
+            let path_ptr = entry_regs.syscall.args[0];
 
             if path_ptr != 0
                 && let Ok(path_str) = process.tracee.memory.peek_string(path_ptr)
@@ -785,7 +792,7 @@ impl Hypervisor {
 
                     debug!(path = ?path, "CHDIR: Suppressing chdir to virtual ancestor");
 
-                    process.suppress_syscall(sysno, Ok(0))?;
+                    process.suppress_syscall_with_loaded(sysno, Ok(0), entry_regs)?;
                     return Ok(());
                 }
             }
@@ -800,7 +807,7 @@ impl Hypervisor {
                 if rule.access == FsOp::Read {
                     // openat2(dirfd, path, *how, size)
                     // The flags are inside the open_how struct pointed to by args[2]
-                    let how_ptr = process.tracee.registers.entry.load()?.syscall.args[2];
+                    let how_ptr = entry_regs.syscall.args[2];
                     // struct open_how starts with u64 flags
                     if let Ok(flags) = process.tracee.memory.peek_word(how_ptr) {
                         let write_intent = flags
@@ -822,7 +829,7 @@ impl Hypervisor {
                 };
 
                 if is_open && rule.access == FsOp::Read {
-                    let flags = process.tracee.registers.entry.load()?.syscall.args[flags_idx];
+                    let flags = entry_regs.syscall.args[flags_idx];
                     let write_intent = flags
                         & (libc::O_WRONLY | libc::O_RDWR | libc::O_CREAT | libc::O_TRUNC) as u64;
                     if write_intent != 0 {
@@ -833,29 +840,25 @@ impl Hypervisor {
 
             // --- 4. PATH RESOLUTION ---
             // Get the rule for this syscall (if it has path arguments)
-            if let Some(symlinks) =
-                determine_symlink_rule(sysno, &process.tracee.registers.entry.load()?.syscall.args)
-            {
+            if let Some(symlinks) = determine_symlink_rule(sysno, &entry_regs.syscall.args) {
                 rule.symlinks = symlinks;
             }
 
-            Self::auto_resolve_path_args(vfs, process, sysno, rule)?;
+            Self::auto_resolve_path_args(vfs, process, sysno, rule, &entry_regs)?;
         }
 
         // --- 4. GETCWD MAPPING ---
         if sysno == getcwd {
-            let registers = process.tracee.registers.entry.load()?;
-            let buf_addr = registers.syscall.args[0];
-            let size = registers.syscall.args[1];
+            let buf_addr = entry_regs.syscall.args[0];
+            let size = entry_regs.syscall.args[1];
             process.state.getcwd_state = Some((buf_addr, size));
         }
 
         // --- 5. DIRECTORY LISTING ---
         if sysno == getdents64 {
-            let registers = process.tracee.registers.entry.load()?;
-            let fd = registers.syscall.args[0];
-            let buf_addr = registers.syscall.args[1];
-            let count = registers.syscall.args[2];
+            let fd = entry_regs.syscall.args[0];
+            let buf_addr = entry_regs.syscall.args[1];
+            let count = entry_regs.syscall.args[2];
             process.state.getdents_state = Some((fd, buf_addr, count));
         }
 
@@ -866,7 +869,7 @@ impl Hypervisor {
         let is_rename = sysno == renameat || sysno == renameat2;
 
         if is_rename {
-            Self::handle_rename(vfs, process, sysno)?;
+            Self::handle_rename(vfs, process, sysno, &entry_regs)?;
         }
 
         // --- 7. RMDIR VIRTUALIZATION ---
@@ -876,8 +879,7 @@ impl Hypervisor {
         let is_rmdir = false;
 
         let is_unlinkat_dir = if sysno == unlinkat {
-            let registers = process.tracee.registers.entry.load()?;
-            let flags = registers.syscall.args[2];
+            let flags = entry_regs.syscall.args[2];
             (flags & libc::AT_REMOVEDIR as u64) != 0
         } else {
             false
@@ -903,7 +905,11 @@ impl Hypervisor {
                             path = ?rewrite.resolved_guest_path,
                             "Blocking rmdir: directory not logically empty"
                         );
-                        process.suppress_syscall(sysno, Err(libc::ENOTEMPTY as u64))?;
+                        process.suppress_syscall_with_loaded(
+                            sysno,
+                            Err(libc::ENOTEMPTY as u64),
+                            entry_regs,
+                        )?;
                     }
                     Ok(_) => {
                         let cwd = process.env.borrow().cwd.clone();
@@ -913,17 +919,25 @@ impl Hypervisor {
                                     path = ?rewrite.resolved_guest_path,
                                     "Virtual rmdir success"
                                 );
-                                process.suppress_syscall(sysno, Ok(0))?;
+                                process.suppress_syscall_with_loaded(sysno, Ok(0), entry_regs)?;
                             }
                             Err(e) => {
                                 let errno = Self::map_vfs_error(&e);
-                                process.suppress_syscall(sysno, Err(errno as u64))?;
+                                process.suppress_syscall_with_loaded(
+                                    sysno,
+                                    Err(errno as u64),
+                                    entry_regs,
+                                )?;
                             }
                         }
                     }
                     Err(e) => {
                         let errno = Self::map_vfs_error(&e);
-                        process.suppress_syscall(sysno, Err(errno as u64))?;
+                        process.suppress_syscall_with_loaded(
+                            sysno,
+                            Err(errno as u64),
+                            entry_regs,
+                        )?;
                     }
                 }
             }
@@ -936,15 +950,14 @@ impl Hypervisor {
         let is_dup_op = sysno == dup || sysno == dup3;
 
         if is_dup_op {
-            let regs = process.tracee.registers.entry.load()?;
-            let old_fd = regs.syscall.args[0];
+            let old_fd = entry_regs.syscall.args[0];
             let is_synthetic = process.env.borrow().synthetic_fds.contains(&old_fd);
             if is_synthetic {
                 let target_fd = match sysno {
                     #[cfg(target_arch = "x86_64")]
-                    dup2 | dup3 => Some(regs.syscall.args[1]),
+                    dup2 | dup3 => Some(entry_regs.syscall.args[1]),
                     #[cfg(target_arch = "aarch64")]
-                    dup3 => Some(regs.syscall.args[1]),
+                    dup3 => Some(entry_regs.syscall.args[1]),
                     _ => None,
                 };
 
@@ -964,21 +977,20 @@ impl Hypervisor {
                     env.synthetic_fds.insert(new_fd);
                     drop(env);
                     info!(old_fd, new_fd, %sysno, "DUP: Virtualizing synthetic FD duplication");
-                    process.suppress_syscall(sysno, Ok(new_fd))?;
+                    process.suppress_syscall_with_loaded(sysno, Ok(new_fd), entry_regs)?;
                     return Ok(());
                 }
             }
         }
 
         if sysno == fcntl {
-            let regs = process.tracee.registers.entry.load()?;
-            let old_fd = regs.syscall.args[0];
-            let cmd = regs.syscall.args[1] as i32;
+            let old_fd = entry_regs.syscall.args[0];
+            let cmd = entry_regs.syscall.args[1] as i32;
             let is_dup = cmd == libc::F_DUPFD || cmd == libc::F_DUPFD_CLOEXEC;
 
             let is_synthetic = process.env.borrow().synthetic_fds.contains(&old_fd);
             if is_dup && is_synthetic {
-                let min_fd = regs.syscall.args[2];
+                let min_fd = entry_regs.syscall.args[2];
                 let mut env = process.env.borrow_mut();
                 let new_fd = (min_fd..)
                     .find(|&fd| !env.fd_paths.contains_key(&fd))
@@ -992,7 +1004,7 @@ impl Hypervisor {
                         old_fd,
                         new_fd, "FCNTL: Virtualizing synthetic FD duplication"
                     );
-                    process.suppress_syscall(sysno, Ok(new_fd))?;
+                    process.suppress_syscall_with_loaded(sysno, Ok(new_fd), entry_regs)?;
                     return Ok(());
                 }
             }
@@ -1000,8 +1012,7 @@ impl Hypervisor {
 
         // --- 8b. CLOSE VIRTUALIZATION ---
         if sysno == close {
-            let regs = process.tracee.registers.entry.load()?;
-            let fd = regs.syscall.args[0];
+            let fd = entry_regs.syscall.args[0];
             let is_synthetic = process.env.borrow().synthetic_fds.contains(&fd);
             if is_synthetic {
                 debug!(fd, "CLOSE: Suppressing close for synthetic FD");
@@ -1017,7 +1028,7 @@ impl Hypervisor {
                 env.synthetic_fds.remove(&fd);
                 drop(env);
 
-                process.suppress_syscall(sysno, Ok(0))?;
+                process.suppress_syscall_with_loaded(sysno, Ok(0), entry_regs)?;
                 return Ok(());
             }
         }
@@ -1032,11 +1043,10 @@ impl Hypervisor {
         let (is_stat, fstatat_nr) = (sysno == fstat || sysno == fstatat, fstatat);
 
         if is_stat {
-            let registers = process.tracee.registers.entry.load()?;
             let buf_ptr = if sysno == fstatat_nr {
-                registers.syscall.args[2]
+                entry_regs.syscall.args[2]
             } else {
-                registers.syscall.args[1]
+                entry_regs.syscall.args[1]
             };
             process.state.pending_stat_ptr = Some(buf_ptr);
         }
@@ -1044,8 +1054,7 @@ impl Hypervisor {
         // statx is common on modern Linux/Android
         // statx(dirfd, path, flags, mask, statxbuf)
         if sysno == statx {
-            let registers = process.tracee.registers.entry.load()?;
-            process.state.pending_statx_ptr = Some(registers.syscall.args[4]);
+            process.state.pending_statx_ptr = Some(entry_regs.syscall.args[4]);
         }
 
         Ok(())
@@ -1517,9 +1526,9 @@ impl Hypervisor {
         process: &mut SupervisedProcess,
         sysno: Sysno,
         mut rule: AutoResolveRule,
+        entry_regs: &Registers<SyscallEntry>,
     ) -> Result<()> {
-        let regs = process.tracee.registers.entry.load()?;
-        let path_ptr = regs.syscall.args[rule.arg_idx];
+        let path_ptr = entry_regs.syscall.args[rule.arg_idx];
         if path_ptr == 0 {
             debug!(
                 rule.arg_idx,
@@ -1551,12 +1560,12 @@ impl Hypervisor {
             // - access (x86_64 only): arg[1]
             #[cfg(target_arch = "x86_64")]
             let mode = if sysno == access {
-                regs.syscall.args[1]
+                entry_regs.syscall.args[1]
             } else {
-                regs.syscall.args[2]
+                entry_regs.syscall.args[2]
             };
             #[cfg(target_arch = "aarch64")]
-            let mode = regs.syscall.args[2];
+            let mode = entry_regs.syscall.args[2];
             if (mode & libc::W_OK as u64) != 0 {
                 debug!("Using CheckWrite for {} W_OK check", sysno);
                 rule.access = FsOp::CheckWrite;
@@ -1570,7 +1579,9 @@ impl Hypervisor {
             rule.arg_idx
         );
 
-        let dirfd = rule.dirfd_idx.map(|idx| regs.syscall.args[idx] as i32);
+        let dirfd = rule
+            .dirfd_idx
+            .map(|idx| entry_regs.syscall.args[idx] as i32);
 
         let guest_path = match Self::resolve_guest_path(vfs, process, &original_path, dirfd) {
             Ok(p) => p,
@@ -1581,7 +1592,11 @@ impl Hypervisor {
                     "Failed to resolve guest path: {}",
                     e
                 );
-                process.suppress_syscall(sysno, Err(libc::EBADF as u64))?;
+                process.suppress_syscall_with_loaded(
+                    sysno,
+                    Err(libc::EBADF as u64),
+                    *entry_regs,
+                )?;
                 return Ok(());
             }
         };
@@ -1597,7 +1612,7 @@ impl Hypervisor {
                 ?guest_path,
                 "Blocking delete operation on mount point or ancestor (EBUSY)"
             );
-            process.suppress_syscall(sysno, Err(libc::EBUSY as u64))?;
+            process.suppress_syscall_with_loaded(sysno, Err(libc::EBUSY as u64), *entry_regs)?;
             return Ok(());
         }
 
@@ -1612,7 +1627,7 @@ impl Hypervisor {
                 // the guest process via the ptrace error handler.
                 let errno = Self::map_vfs_error(&e);
                 debug!(?guest_path, errno, error = ?e, "VFS resolve error, suppressing with errno");
-                process.suppress_syscall(sysno, Err(errno as u64))?;
+                process.suppress_syscall_with_loaded(sysno, Err(errno as u64), *entry_regs)?;
                 return Ok(());
             }
         };
@@ -1620,12 +1635,12 @@ impl Hypervisor {
         if rule.access == FsOp::CheckWrite {
             #[cfg(target_arch = "x86_64")]
             let mode = if sysno == access {
-                regs.syscall.args[1]
+                entry_regs.syscall.args[1]
             } else {
-                regs.syscall.args[2]
+                entry_regs.syscall.args[2]
             } as i32;
             #[cfg(target_arch = "aarch64")]
-            let mode = regs.syscall.args[2] as i32;
+            let mode = entry_regs.syscall.args[2] as i32;
 
             // Validate mode: should only contain R_OK | W_OK | X_OK | F_OK (0-7).
             // libc::faccessat returns EINVAL if invalid bits are set in mode.
@@ -1634,19 +1649,23 @@ impl Hypervisor {
                     ?mode,
                     "faccessat called with invalid mode bits, suppressing with EINVAL"
                 );
-                process.suppress_syscall(sysno, Err(libc::EINVAL as u64))?;
+                process.suppress_syscall_with_loaded(
+                    sysno,
+                    Err(libc::EINVAL as u64),
+                    *entry_regs,
+                )?;
                 return Ok(());
             }
 
             #[cfg(target_arch = "x86_64")]
             let flags = if sysno == faccessat || sysno == faccessat2 {
-                regs.syscall.args[3] as i32
+                entry_regs.syscall.args[3] as i32
             } else {
                 0
             };
             #[cfg(target_arch = "aarch64")]
             let flags = if sysno == faccessat || sysno == faccessat2 {
-                regs.syscall.args[3] as i32
+                entry_regs.syscall.args[3] as i32
             } else {
                 0
             };
@@ -1654,19 +1673,23 @@ impl Hypervisor {
             let c_path = match CString::new(resolved.host_path.as_os_str().as_bytes()) {
                 Ok(p) => p,
                 Err(_) => {
-                    process.suppress_syscall(sysno, Err(libc::EINVAL as u64))?;
+                    process.suppress_syscall_with_loaded(
+                        sysno,
+                        Err(libc::EINVAL as u64),
+                        *entry_regs,
+                    )?;
                     return Ok(());
                 }
             };
 
             let result = unsafe { libc::faccessat(libc::AT_FDCWD, c_path.as_ptr(), mode, flags) };
             if result == 0 {
-                process.suppress_syscall(sysno, Ok(0))?;
+                process.suppress_syscall_with_loaded(sysno, Ok(0), *entry_regs)?;
             } else {
                 let errno = std::io::Error::last_os_error()
                     .raw_os_error()
                     .unwrap_or(libc::EACCES);
-                process.suppress_syscall(sysno, Err(errno as u64))?;
+                process.suppress_syscall_with_loaded(sysno, Err(errno as u64), *entry_regs)?;
             }
             return Ok(());
         }
@@ -1681,7 +1704,14 @@ impl Hypervisor {
             let is_stat = matches!(sysno, fstat | fstatat | statx);
 
             if is_stat {
-                Self::synthesize_stat_data(vfs, process, sysno, &guest_path, &resolved)?;
+                Self::synthesize_stat_data(
+                    vfs,
+                    process,
+                    sysno,
+                    &guest_path,
+                    &resolved,
+                    entry_regs,
+                )?;
                 return Ok(());
             }
 
@@ -1705,7 +1735,7 @@ impl Hypervisor {
                 env.synthetic_fds.insert(new_fd);
                 drop(env);
 
-                process.suppress_syscall(sysno, Ok(new_fd))?;
+                process.suppress_syscall_with_loaded(sysno, Ok(new_fd), *entry_regs)?;
                 return Ok(());
             }
 
@@ -1735,7 +1765,7 @@ impl Hypervisor {
             }
 
             info!(?original_path, "Path suppressed by auto-resolve");
-            process.suppress_syscall(sysno, Ok(0))?;
+            process.suppress_syscall_with_loaded(sysno, Ok(0), *entry_regs)?;
         } else {
             let mut bytes = resolved
                 .host_path
@@ -1800,9 +1830,8 @@ impl Hypervisor {
         sysno: Sysno,
         guest_path: &PathBuf,
         resolved_path: &ResolutionResult,
+        entry_regs: &Registers<SyscallEntry>,
     ) -> Result<()> {
-        let registers = process.tracee.registers.entry.load()?;
-
         let stat_buf_ptr_arg_idx = match sysno {
             statx => 4,
             #[cfg(target_arch = "x86_64")]
@@ -1816,7 +1845,7 @@ impl Hypervisor {
             _ => bail!("Invalid stat syscall: {}", sysno),
         };
 
-        let stat_buf_ptr = registers.syscall.args[stat_buf_ptr_arg_idx];
+        let stat_buf_ptr = entry_regs.syscall.args[stat_buf_ptr_arg_idx];
         if stat_buf_ptr != 0 {
             use std::collections::hash_map::DefaultHasher;
             use std::hash::{Hash, Hasher};
@@ -1902,20 +1931,23 @@ impl Hypervisor {
             );
         }
 
-        process.suppress_syscall(sysno, Ok(0))?;
+        process.suppress_syscall_with_loaded(sysno, Ok(0), *entry_regs)?;
 
         Ok(())
     }
 
-    fn handle_execve(vfs: &VFS, process: &mut SupervisedProcess, sysno: Sysno) -> Result<()> {
+    fn handle_execve(
+        vfs: &VFS,
+        process: &mut SupervisedProcess,
+        sysno: Sysno,
+        entry_regs: &Registers<SyscallEntry>,
+    ) -> Result<()> {
         let span = tracing::info_span!("execve", pid = %process.pid);
         let _enter = span.enter();
 
-        let registers = process.tracee.registers.entry.load()?;
-
-        let command_path_ptr = registers.syscall.args[0];
-        let argv_ptr = registers.syscall.args[1];
-        let envp_ptr = registers.syscall.args[2];
+        let command_path_ptr = entry_regs.syscall.args[0];
+        let argv_ptr = entry_regs.syscall.args[1];
+        let envp_ptr = entry_regs.syscall.args[2];
 
         let command_path = process.tracee.memory.peek_string(command_path_ptr)?;
         info!(%command_path, "Original execve command path");
@@ -1927,7 +1959,7 @@ impl Hypervisor {
                 Err(e) => {
                     let errno = Self::map_vfs_error(&e);
                     debug!(?command_path, errno, "Failed to resolve execve path");
-                    process.suppress_syscall(sysno, Err(errno as u64))?;
+                    process.suppress_syscall_with_loaded(sysno, Err(errno as u64), *entry_regs)?;
                     return Ok(());
                 }
             };
@@ -1935,7 +1967,11 @@ impl Hypervisor {
 
         if resolved_command_path.suppress_syscall {
             info!("execve path suppressed by VFS (virtual ancestor/directory)");
-            process.suppress_syscall(sysno, Err(Errno::EACCES as u32 as u64))?;
+            process.suppress_syscall_with_loaded(
+                sysno,
+                Err(Errno::EACCES as u32 as u64),
+                *entry_regs,
+            )?;
             return Ok(());
         }
 
@@ -2055,21 +2091,25 @@ impl Hypervisor {
         Ok(())
     }
 
-    fn handle_rename(vfs: &VFS, process: &mut SupervisedProcess, sys_nr: Sysno) -> Result<()> {
+    fn handle_rename(
+        vfs: &VFS,
+        process: &mut SupervisedProcess,
+        sys_nr: Sysno,
+        entry_regs: &Registers<SyscallEntry>,
+    ) -> Result<()> {
         // renameat and renameat2 are universal. Legacy 'rename' (x86_64 only) is the only one
         // where is_at_variant would be false.
         let is_at_variant = sys_nr == renameat || sys_nr == renameat2;
         let old_idx = if is_at_variant { 1 } else { 0 };
         let new_idx = if is_at_variant { 3 } else { 1 };
 
-        let regs = process.tracee.registers.entry.load()?;
-        let old_ptr = regs.syscall.args[old_idx];
-        let new_ptr = regs.syscall.args[new_idx];
+        let old_ptr = entry_regs.syscall.args[old_idx];
+        let new_ptr = entry_regs.syscall.args[new_idx];
 
         let dfds = if is_at_variant {
             (
-                Some(regs.syscall.args[0] as i32),
-                Some(regs.syscall.args[2] as i32),
+                Some(entry_regs.syscall.args[0] as i32),
+                Some(entry_regs.syscall.args[2] as i32),
             )
         } else {
             (None, None)
@@ -2082,14 +2122,22 @@ impl Hypervisor {
             let old_guest = match Self::resolve_guest_path(vfs, process, &old_path, dfds.0) {
                 Ok(p) => p,
                 Err(_) => {
-                    process.suppress_syscall(sys_nr, Err(libc::EBADF as u64))?;
+                    process.suppress_syscall_with_loaded(
+                        sys_nr,
+                        Err(libc::EBADF as u64),
+                        *entry_regs,
+                    )?;
                     return Ok(());
                 }
             };
             let new_guest = match Self::resolve_guest_path(vfs, process, &new_path, dfds.1) {
                 Ok(p) => p,
                 Err(_) => {
-                    process.suppress_syscall(sys_nr, Err(libc::EBADF as u64))?;
+                    process.suppress_syscall_with_loaded(
+                        sys_nr,
+                        Err(libc::EBADF as u64),
+                        *entry_regs,
+                    )?;
                     return Ok(());
                 }
             };
@@ -2097,11 +2145,11 @@ impl Hypervisor {
             let cwd = process.env.borrow().cwd.clone();
             match vfs.rename(&cwd, &old_guest, &new_guest) {
                 Ok(()) => {
-                    process.suppress_syscall(sys_nr, Ok(0))?;
+                    process.suppress_syscall_with_loaded(sys_nr, Ok(0), *entry_regs)?;
                 }
                 Err(e) => {
                     let errno = Self::map_vfs_error(&e);
-                    process.suppress_syscall(sys_nr, Err(errno as u64))?;
+                    process.suppress_syscall_with_loaded(sys_nr, Err(errno as u64), *entry_regs)?;
                 }
             }
         }

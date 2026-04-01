@@ -77,7 +77,7 @@ impl SyscallBoundary for SyscallExit {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 pub struct Registers<S: SyscallBoundary> {
     pub syscall: SyscallDefinition,
     pub state: ProgramState,
@@ -124,6 +124,19 @@ impl SyscallEntryRegistersLoader {
         Ok(saved_native.into_entry())
     }
 
+    pub fn save_preloaded(
+        &self,
+        loaded: Registers<SyscallEntry>,
+    ) -> nix::Result<Registers<SyscallEntry>> {
+        let mut native_regs = loaded.native;
+
+        native_regs.sync_entry(loaded);
+
+        let saved_native = self.native.save(native_regs)?;
+
+        Ok(saved_native.into_entry())
+    }
+
     pub fn with<F>(&self, mut mutator: F) -> nix::Result<Registers<SyscallEntry>>
     where
         F: FnMut(&mut Registers<SyscallEntry>),
@@ -133,6 +146,19 @@ impl SyscallEntryRegistersLoader {
         mutator(&mut regs);
 
         self.save(regs)
+    }
+
+    pub fn with_loaded<F>(
+        &self,
+        loaded: Registers<SyscallEntry>,
+        mut mutator: F,
+    ) -> nix::Result<Registers<SyscallEntry>>
+    where
+        F: FnMut(&mut Registers<SyscallEntry>),
+    {
+        let mut regs = loaded;
+        mutator(&mut regs);
+        self.save_preloaded(regs)
     }
 }
 
@@ -156,6 +182,19 @@ impl ExitRegistersLoader {
         Ok(saved_native.into_exit())
     }
 
+    pub fn save_preloaded(
+        &self,
+        loaded: Registers<SyscallExit>,
+    ) -> nix::Result<Registers<SyscallExit>> {
+        let mut native_regs = loaded.native;
+
+        native_regs.sync_exit(loaded);
+
+        let saved_native = self.native.save(native_regs)?;
+
+        Ok(saved_native.into_exit())
+    }
+
     pub fn with<F>(&self, mut mutator: F) -> nix::Result<Registers<SyscallExit>>
     where
         F: FnMut(&mut Registers<SyscallExit>),
@@ -165,6 +204,19 @@ impl ExitRegistersLoader {
         mutator(&mut regs);
 
         self.save(regs)
+    }
+
+    pub fn with_loaded<F>(
+        &self,
+        loaded: Registers<SyscallExit>,
+        mut mutator: F,
+    ) -> nix::Result<Registers<SyscallExit>>
+    where
+        F: FnMut(&mut Registers<SyscallExit>),
+    {
+        let mut regs = loaded;
+        mutator(&mut regs);
+        self.save_preloaded(regs)
     }
 }
 

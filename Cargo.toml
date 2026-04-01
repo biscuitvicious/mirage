@@ -12,6 +12,7 @@ min_sdk_version = 35
 
 [dependencies]
 util = { path = "util" }
+mimalloc = { version = "0.1", default-features = false }
 nix = { version = "0.31.2", features = ["ptrace", "uio", "user", "process", "signal", "fs"] }
 libc = "0.2"
 clap = { version = "4.6.0", features = ["derive"] }

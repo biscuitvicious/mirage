@@ -737,7 +737,6 @@ stress_worker() {
         mkdir "$LOCK_DIR" 2>/dev/null || mkdir_exit=$?
         if [ $mkdir_exit -eq 0 ]; then
             echo "$ID" > "$LOCK_DIR/owner" 2>/dev/null
-            sleep 0.01
             actual_owner=$(cat "$LOCK_DIR/owner" 2>/dev/null)
             if [ "$actual_owner" != "$ID" ]; then
                 echo "P11 DOUBLE-ACQUIRE BUG: Worker $ID acquired lock but owner is $actual_owner!" >&2
@@ -747,7 +746,6 @@ stress_worker() {
             rmdir "$LOCK_DIR" 2>/dev/null
             break
         fi
-        sleep 0.01
     done
 
     ln -s "$BASE/loop2" "$BASE/loop1" 2>/dev/null
@@ -759,7 +757,7 @@ stress_worker() {
 }
 
 while true; do
-    mkdir /work/.id_lock 2>/dev/null || { sleep 0.001; continue; }
+    mkdir /work/.id_lock 2>/dev/null || continue
     ID=$(cat /work/.next_id)
     ID=$((ID + 1))
     echo $ID > /work/.next_id

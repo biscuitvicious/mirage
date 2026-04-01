@@ -312,10 +312,6 @@ stress_worker() {
             # Immediately write our ID to detect double-acquire
             echo "$ID" > "$LOCK_DIR/owner" 2>/dev/null
 
-            # Small delay to increase contention window - another worker might
-            # also succeed at mkdir while we hold the lock
-            sleep 0.01
-
             # Read back the owner - if it's not us, someone else acquired the lock too!
             actual_owner=$(cat "$LOCK_DIR/owner" 2>/dev/null)
             if [ "$actual_owner" != "$ID" ]; then
@@ -333,8 +329,6 @@ stress_worker() {
 
             break
         fi
-
-        sleep 0.01
     done
 
     # ── Phase 12: Symlink Loop ──
