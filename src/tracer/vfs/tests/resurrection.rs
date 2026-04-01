@@ -35,7 +35,7 @@ fn test_atomic_file_resurrection() {
         std::path::Path::new("/foo"),
         FsOp::Write,
         Symlinks::Follow,
-        None,
+        std::path::Path::new("/"),
     )
     .unwrap();
 

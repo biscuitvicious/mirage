@@ -35,7 +35,7 @@ fn test_resolve_write_idempotency() {
             std::path::Path::new("/foo"),
             FsOp::Write,
             Symlinks::Follow,
-            None,
+            std::path::Path::new("/"),
         )
         .unwrap();
 
@@ -54,7 +54,7 @@ fn test_resolve_write_idempotency() {
             std::path::Path::new("/foo"),
             FsOp::Write,
             Symlinks::Follow,
-            None,
+            std::path::Path::new("/"),
         )
         .unwrap();
 

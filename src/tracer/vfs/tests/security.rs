@@ -21,7 +21,12 @@ fn test_vfs_file_binding_safety() -> io::Result<()> {
     );
 
     // Exact match
-    let res = vfs.resolve(Path::new("/passwd"), FsOp::Read, Symlinks::Leave, None)?;
+    let res = vfs.resolve(
+        Path::new("/passwd"),
+        FsOp::Read,
+        Symlinks::Leave,
+        Path::new("/"),
+    )?;
     assert_eq!(res.host_path, host_file);
 
     // Sub-path should fail
@@ -29,7 +34,7 @@ fn test_vfs_file_binding_safety() -> io::Result<()> {
         Path::new("/passwd/shadow"),
         FsOp::Read,
         Symlinks::Leave,
-        None,
+        Path::new("/"),
     );
     assert!(res_sub.is_err());
     Ok(())
@@ -62,7 +67,11 @@ fn test_destructo_long_name_overflow() -> io::Result<()> {
     );
 
     File::create(lower.path().join("a"))?; // 1 byte name
-    vfs.open_readdir_session(ReaddirSessionKey { tgid: 1, fd: 1 }, Path::new("/work"))?;
+    vfs.open_readdir_session(
+        ReaddirSessionKey { tgid: 1, fd: 1 },
+        Path::new("/work"),
+        Path::new("/"),
+    )?;
 
     // Header(19) + "a\0"(2) = 21 -> Aligned 24 (8-byte) or 32 (16-byte).
     // "." and ".." are also there!
@@ -115,7 +124,11 @@ fn test_destructo_buffer_torture_too_small() -> io::Result<()> {
     );
 
     File::create(lower.path().join("long_filename_to_test_limits.txt"))?;
-    vfs.open_readdir_session(ReaddirSessionKey { tgid: 1, fd: 1 }, Path::new("/work"))?;
+    vfs.open_readdir_session(
+        ReaddirSessionKey { tgid: 1, fd: 1 },
+        Path::new("/work"),
+        Path::new("/"),
+    )?;
 
     // Attack: Pass a buffer size of 1 byte.
     // Our logic now returns Err!
@@ -166,7 +179,7 @@ fn test_destructo_symlink_wormhole() -> io::Result<()> {
         Path::new("/work/escape"),
         FsOp::Read,
         Symlinks::Follow,
-        None,
+        Path::new("/"),
     )?;
 
     // Since we mounted 'jail' at '/', it should map to jail/etc/passwd
@@ -207,7 +220,12 @@ fn test_destructo_infinite_symlink_loop() -> io::Result<()> {
     }
 
     // Wait, loop limit is 40.
-    let res = vfs.resolve(Path::new("/work/a"), FsOp::Read, Symlinks::Follow, None);
+    let res = vfs.resolve(
+        Path::new("/work/a"),
+        FsOp::Read,
+        Symlinks::Follow,
+        Path::new("/"),
+    );
     assert!(
         res.is_err(),
         "Infinite loop should trigger an error, but was: {:?}",
@@ -248,7 +266,7 @@ fn test_destructo_null_byte_injection() -> io::Result<()> {
     // Rust Path handles null bytes but OS might not.
     // Our resolve shouldn't choke or let it pass if unsafe.
     let evil_path = Path::new("/work/base.txt\0/etc/passwd");
-    let res = vfs.resolve(evil_path, FsOp::Read, Symlinks::Follow, None);
+    let res = vfs.resolve(evil_path, FsOp::Read, Symlinks::Follow, Path::new("/"));
 
     if let Ok(r) = res {
         // If it resolved, it better be inside the jail
@@ -283,7 +301,7 @@ fn test_destructo_depth_charge() -> io::Result<()> {
         fs::create_dir(&host_deep)?;
     }
 
-    let res = vfs.resolve(&deep_path, FsOp::Read, Symlinks::Follow, None);
+    let res = vfs.resolve(&deep_path, FsOp::Read, Symlinks::Follow, Path::new("/"));
     assert!(
         res.is_ok(),
         "Iterative VFS should handle deep paths without crashing"
@@ -316,7 +334,7 @@ fn test_vfs_rename_ro_security() -> io::Result<()> {
 
     // This should fail because the target resolves to a RO mount with no upper layer
     let res = vfs.rename(
-        Pid::from_raw(1),
+        Path::new("/"),
         Path::new("/src.txt"),
         Path::new("/work/dst.txt"),
     );
@@ -346,7 +364,7 @@ fn test_malicious_jailbreak_parent_dir() -> io::Result<()> {
         Path::new("/../../../../../../../../../../etc"),
         FsOp::Read,
         Symlinks::Follow,
-        None,
+        Path::new("/"),
     )?;
 
     // If it didn't fail or stay in jail, it's a jailbreak
@@ -375,7 +393,12 @@ fn test_malicious_symlink_wormhole() -> io::Result<()> {
     std::os::unix::fs::symlink("/etc", &evil_link)?;
 
     // Resolve the link through the VFS
-    let res = vfs.resolve(Path::new("/evil_link"), FsOp::Read, Symlinks::Follow, None)?;
+    let res = vfs.resolve(
+        Path::new("/evil_link"),
+        FsOp::Read,
+        Symlinks::Follow,
+        Path::new("/"),
+    )?;
 
     // It should resolve to jail/etc, NOT host /etc
     let expected = jail.path().join("etc");
@@ -411,7 +434,12 @@ fn test_destructo_symlink_depth_limit() -> io::Result<()> {
         }
     }
 
-    let res = vfs.resolve(Path::new("/link40"), FsOp::Read, Symlinks::Follow, None);
+    let res = vfs.resolve(
+        Path::new("/link40"),
+        FsOp::Read,
+        Symlinks::Follow,
+        Path::new("/"),
+    );
     assert!(res.is_err());
     assert_eq!(res.unwrap_err().raw_os_error(), Some(libc::ELOOP));
 
@@ -425,7 +453,12 @@ fn test_destructo_path_length_limit() -> io::Result<()> {
     for _ in 0..4097 {
         long_name.push('a');
     }
-    let res = vfs.resolve(Path::new(&long_name), FsOp::Read, Symlinks::Follow, None);
+    let res = vfs.resolve(
+        Path::new(&long_name),
+        FsOp::Read,
+        Symlinks::Follow,
+        Path::new("/"),
+    );
     assert!(res.is_err());
     assert_eq!(res.unwrap_err().raw_os_error(), Some(libc::ENAMETOOLONG));
     Ok(())

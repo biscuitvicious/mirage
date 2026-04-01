@@ -191,7 +191,11 @@ impl Hypervisor {
             Some(process) => process,
             None => {
                 let new_process = SupervisedProcess::new(TraceeProcess::new(pid));
-                new_process.env.borrow_mut().cwd = self.vfs.get_virtual_cwd(pid);
+                let guest_cwd = std::fs::read_link(format!("/proc/{}/cwd", pid.as_raw()))
+                    .ok()
+                    .and_then(|p| self.vfs.mask_path(&p))
+                    .unwrap_or_else(|| PathBuf::from("/"));
+                new_process.env.borrow_mut().cwd = guest_cwd;
                 new_process
             }
         };
@@ -450,7 +454,8 @@ impl Hypervisor {
 
                                         // Re-initialize scratch area for the child using the child's process handle
                                         // but preserving the parent's address/size (since fork duplicates address space)
-                                        if let Some(parent_scratch) = &process.env.borrow().scratch_area
+                                        if let Some(parent_scratch) =
+                                            &process.env.borrow().scratch_area
                                         {
                                             child_process.env.borrow_mut().scratch_area =
                                                 Some(TracerScratchArea::new(
@@ -609,7 +614,11 @@ impl Hypervisor {
         }
     }
 
-    fn handle_syscall_entry(vfs: &VFS, process: &mut SupervisedProcess, sysno: Sysno) -> Result<()> {
+    fn handle_syscall_entry(
+        vfs: &VFS,
+        process: &mut SupervisedProcess,
+        sysno: Sysno,
+    ) -> Result<()> {
         let span = tracing::trace_span!("pre-entry");
         let _enter = span.enter();
 
@@ -880,6 +889,7 @@ impl Hypervisor {
         {
             // Check if this is a virtual rmdir OR a directory in an overlay
             // that exists in the upper layer with an opaque marker
+            let cwd = process.env.borrow().cwd.clone();
             let is_virtual = rewrite.is_virtualized;
             let is_overlay_dir = rewrite.host_path.exists()
                 && rewrite.host_path.is_dir()
@@ -887,7 +897,7 @@ impl Hypervisor {
 
             if is_virtual || is_overlay_dir {
                 // Verify logical emptiness
-                match vfs.readdir(&rewrite.resolved_guest_path) {
+                match vfs.readdir(&rewrite.resolved_guest_path, &cwd) {
                     Ok(entries) if entries.len() > 2 => {
                         debug!(
                             path = ?rewrite.resolved_guest_path,
@@ -895,19 +905,22 @@ impl Hypervisor {
                         );
                         process.suppress_syscall(sysno, Err(libc::ENOTEMPTY as u64))?;
                     }
-                    Ok(_) => match vfs.rmdir_virtual(process.pid, &rewrite.resolved_guest_path) {
-                        Ok(()) => {
-                            info!(
-                                path = ?rewrite.resolved_guest_path,
-                                "Virtual rmdir success"
-                            );
-                            process.suppress_syscall(sysno, Ok(0))?;
+                    Ok(_) => {
+                        let cwd = process.env.borrow().cwd.clone();
+                        match vfs.rmdir_virtual(&cwd, &rewrite.resolved_guest_path) {
+                            Ok(()) => {
+                                info!(
+                                    path = ?rewrite.resolved_guest_path,
+                                    "Virtual rmdir success"
+                                );
+                                process.suppress_syscall(sysno, Ok(0))?;
+                            }
+                            Err(e) => {
+                                let errno = Self::map_vfs_error(&e);
+                                process.suppress_syscall(sysno, Err(errno as u64))?;
+                            }
                         }
-                        Err(e) => {
-                            let errno = Self::map_vfs_error(&e);
-                            process.suppress_syscall(sysno, Err(errno as u64))?;
-                        }
-                    },
+                    }
                     Err(e) => {
                         let errno = Self::map_vfs_error(&e);
                         process.suppress_syscall(sysno, Err(errno as u64))?;
@@ -996,7 +1009,10 @@ impl Hypervisor {
                 let mut env = process.env.borrow_mut();
                 env.fd_dirty.insert(fd);
                 if env.fd_paths.remove(&fd).is_some() {
-                    vfs.close_readdir_session(ReaddirSessionKey { tgid: process.tgid, fd });
+                    vfs.close_readdir_session(ReaddirSessionKey {
+                        tgid: process.tgid,
+                        fd,
+                    });
                 }
                 env.synthetic_fds.remove(&fd);
                 drop(env);
@@ -1184,7 +1200,8 @@ impl Hypervisor {
 
                 process.tracee.memory.poke_bytes(buf_addr, &bytes)?;
 
-                process.tracee
+                process
+                    .tracee
                     .registers
                     .exit
                     .with(|r| r.result = Ok(bytes.len() as u64))?;
@@ -1203,9 +1220,14 @@ impl Hypervisor {
             let path = process.env.borrow().fd_paths.get(&fd).cloned();
             if let Some(path) = path {
                 debug!(fd, path = %path.display(), count, "getdents64: ensuring readdir session");
-                if let Err(e) =
-                    vfs.ensure_readdir_session(ReaddirSessionKey { tgid: process.tgid, fd }, &path)
-                {
+                if let Err(e) = vfs.ensure_readdir_session(
+                    ReaddirSessionKey {
+                        tgid: process.tgid,
+                        fd,
+                    },
+                    &path,
+                    &process.env.borrow().cwd,
+                ) {
                     warn!(%e, fd, "Failed to ensure readdir session (not a directory?)");
                 }
             } else {
@@ -1214,7 +1236,13 @@ impl Hypervisor {
 
             let is_tracked = process.env.borrow().fd_paths.contains_key(&fd);
             if is_tracked {
-                match vfs.read_readdir_session(ReaddirSessionKey { tgid: process.tgid, fd }, count) {
+                match vfs.read_readdir_session(
+                    ReaddirSessionKey {
+                        tgid: process.tgid,
+                        fd,
+                    },
+                    count,
+                ) {
                     Ok((merged_buf, eof)) => {
                         debug!(
                             fd,
@@ -1224,7 +1252,8 @@ impl Hypervisor {
                         );
                         if !merged_buf.is_empty() {
                             process.tracee.memory.poke_bytes(buf_addr, &merged_buf)?;
-                            process.tracee
+                            process
+                                .tracee
                                 .registers
                                 .exit
                                 .with(|r| r.result = Ok(merged_buf.len() as u64))?;
@@ -1240,7 +1269,8 @@ impl Hypervisor {
                     }
                     Err(e) => {
                         warn!(%e, "read_readdir_session returned error");
-                        process.tracee
+                        process
+                            .tracee
                             .registers
                             .exit
                             .with(|r| r.result = Err(-(Errno::EINVAL as i32) as u64))?;
@@ -1286,7 +1316,10 @@ impl Hypervisor {
                 let mut env = process.env.borrow_mut();
                 env.fd_dirty.insert(fd);
                 if env.fd_paths.remove(&fd).is_some() {
-                    vfs.close_readdir_session(ReaddirSessionKey { tgid: process.tgid, fd });
+                    vfs.close_readdir_session(ReaddirSessionKey {
+                        tgid: process.tgid,
+                        fd,
+                    });
                 }
                 env.synthetic_fds.remove(&fd);
             }
@@ -1343,7 +1376,10 @@ impl Hypervisor {
                 for fd in to_remove {
                     env.fd_paths.remove(&fd);
                     env.synthetic_fds.remove(&fd);
-                    vfs.close_readdir_session(ReaddirSessionKey { tgid: process.tgid, fd });
+                    vfs.close_readdir_session(ReaddirSessionKey {
+                        tgid: process.tgid,
+                        fd,
+                    });
                 }
             }
         }
@@ -1422,7 +1458,11 @@ impl Hypervisor {
             && let Some(guest_path) = vfs.mask_path(&host_path)
         {
             // Update cache
-            process.env.borrow_mut().fd_paths.insert(fd, guest_path.clone());
+            process
+                .env
+                .borrow_mut()
+                .fd_paths
+                .insert(fd, guest_path.clone());
             return Some(guest_path);
         }
 
@@ -1561,7 +1601,8 @@ impl Hypervisor {
             return Ok(());
         }
 
-        let res = vfs.resolve(&guest_path, rule.access, rule.symlinks, Some(process.pid));
+        let cwd = process.env.borrow().cwd.clone();
+        let res = vfs.resolve(&guest_path, rule.access, rule.symlinks, &cwd);
 
         let resolved = match res {
             Ok(p) => p,
@@ -1706,7 +1747,8 @@ impl Hypervisor {
             let alloc = Self::allocate_scratch_memory(process, bytes.len())?;
 
             process.tracee.memory.poke_bytes(alloc.address, &bytes)?;
-            process.tracee
+            process
+                .tracee
                 .registers
                 .entry
                 .with(|r| r.syscall.args[rule.arg_idx] = alloc.address)?;
@@ -1878,20 +1920,17 @@ impl Hypervisor {
         let command_path = process.tracee.memory.peek_string(command_path_ptr)?;
         info!(%command_path, "Original execve command path");
 
-        let resolved_command_path = match vfs.resolve(
-            Path::new(&command_path),
-            FsOp::Read,
-            Symlinks::Follow,
-            Some(process.pid),
-        ) {
-            Ok(p) => p,
-            Err(e) => {
-                let errno = Self::map_vfs_error(&e);
-                debug!(?command_path, errno, "Failed to resolve execve path");
-                process.suppress_syscall(sysno, Err(errno as u64))?;
-                return Ok(());
-            }
-        };
+        let cwd = process.env.borrow().cwd.clone();
+        let resolved_command_path =
+            match vfs.resolve(Path::new(&command_path), FsOp::Read, Symlinks::Follow, &cwd) {
+                Ok(p) => p,
+                Err(e) => {
+                    let errno = Self::map_vfs_error(&e);
+                    debug!(?command_path, errno, "Failed to resolve execve path");
+                    process.suppress_syscall(sysno, Err(errno as u64))?;
+                    return Ok(());
+                }
+            };
         info!(?resolved_command_path, "Resolved execve command path");
 
         if resolved_command_path.suppress_syscall {
@@ -1908,12 +1947,8 @@ impl Hypervisor {
                 info!(?interp_path, "Found PT_INTERP in virtualized ELF binary");
 
                 // Resolve the interpreter path through VFS
-                let resolved_interp = vfs.resolve(
-                    Path::new(&interp_path),
-                    FsOp::Read,
-                    Symlinks::Follow,
-                    Some(process.pid),
-                );
+                let resolved_interp =
+                    vfs.resolve(Path::new(&interp_path), FsOp::Read, Symlinks::Follow, &cwd);
 
                 match resolved_interp {
                     Ok(interp_res) => {
@@ -2003,11 +2038,13 @@ impl Hypervisor {
             let alloc = Self::allocate_scratch_memory(process, c_new_cmd_bytes_with_nul.len())?;
             let buffer_ptr = alloc.address;
 
-            process.tracee
+            process
+                .tracee
                 .memory
                 .poke_bytes(buffer_ptr, c_new_cmd_bytes_with_nul)?;
 
-            process.tracee
+            process
+                .tracee
                 .registers
                 .entry
                 .with(|regs| regs.syscall.args[0] = buffer_ptr)?;
@@ -2057,7 +2094,8 @@ impl Hypervisor {
                 }
             };
 
-            match vfs.rename(process.pid, &old_guest, &new_guest) {
+            let cwd = process.env.borrow().cwd.clone();
+            match vfs.rename(&cwd, &old_guest, &new_guest) {
                 Ok(()) => {
                     process.suppress_syscall(sys_nr, Ok(0))?;
                 }
@@ -2085,7 +2123,8 @@ impl Hypervisor {
 
         let guest_ino = vfs.get_guest_inode(host_dev, host_ino);
 
-        process.tracee
+        process
+            .tracee
             .memory
             .poke_word(buf_ptr + ino_offset, guest_ino)?;
         debug!(host_ino, guest_ino, "Virtualized stat inode");

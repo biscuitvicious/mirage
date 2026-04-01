@@ -120,7 +120,7 @@ impl Bootstrap {
         let (c_cmd, c_argv, c_envp) = Self::build_execv_arguments(cmd, args, keep_env)?;
 
         let resolved_workdir = vfs
-            .resolve(&workdir, FsOp::Read, Symlinks::Leave, None)
+            .resolve(&workdir, FsOp::Read, Symlinks::Leave, &workdir)
             .with_context(|| format!("Failed to resolve workdir {:?}", workdir))?
             .host_path;
 
@@ -129,7 +129,7 @@ impl Bootstrap {
                 Path::new(&*c_cmd.to_string_lossy()),
                 FsOp::Read,
                 Symlinks::Follow,
-                None,
+                &workdir,
             )
             .with_context(|| format!("Failed to resolve command {:?}", c_cmd))?
             .host_path;

@@ -2,9 +2,10 @@
 
 ## TODO
 
-- [ ] **Optimization 1**: Fix `is_ancestor_of_mount` to use the `mount_ancestors` cache
-- [ ] **Optimization 2**: Eliminate redundant `fs::symlink_metadata()` calls
-- [ ] **Optimization 3**: Cache virtual CWD per-PID
+- [x] **Optimization 1**: Fix `is_ancestor_of_mount` to use the `mount_ancestors` cache
+- [x] **Optimization 2**: Eliminate redundant `fs::symlink_metadata()` calls
+- [x] **Optimization 3**: Cache virtual CWD per-PID (replaced `pid: Option<Pid>` with `cwd: &Path` on all VFS methods; removed `get_virtual_cwd` entirely)
+- [ ] **Optimization 4**: Add cwd to Gauntlet and pass it to mirage via `--workdir`, or default to the actual current directory back-resolved to a guest path
 
 ---
 

@@ -1,5 +1,4 @@
 use super::super::*;
-use nix::unistd::Pid;
 use std::fs::{self};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -30,7 +29,7 @@ fn test_vfs_delta_root() -> io::Result<()> {
         Path::new("/existing.txt"),
         FsOp::Read,
         Symlinks::Leave,
-        None,
+        Path::new("/"),
     )?;
     assert_eq!(res.host_path, jail.path().join("existing.txt"));
 
@@ -39,13 +38,18 @@ fn test_vfs_delta_root() -> io::Result<()> {
         Path::new("/existing.txt"),
         FsOp::Write,
         Symlinks::Leave,
-        None,
+        Path::new("/"),
     )?;
     assert_eq!(res_w.host_path, delta.path().join("existing.txt"));
     assert!(delta.path().join("existing.txt").exists());
 
     // 3. New file in delta
-    let res_new = vfs.resolve(Path::new("/new.txt"), FsOp::Write, Symlinks::Leave, None)?;
+    let res_new = vfs.resolve(
+        Path::new("/new.txt"),
+        FsOp::Write,
+        Symlinks::Leave,
+        Path::new("/"),
+    )?;
     assert_eq!(res_new.host_path, delta.path().join("new.txt"));
 
     Ok(())
@@ -75,7 +79,7 @@ fn test_vfs_nested_ro_rw() -> io::Result<()> {
         Path::new("/work/base.txt"),
         FsOp::Read,
         Symlinks::Leave,
-        None,
+        Path::new("/"),
     )?;
     assert_eq!(res1.host_path, low.path().join("base.txt"));
 
@@ -83,7 +87,7 @@ fn test_vfs_nested_ro_rw() -> io::Result<()> {
         Path::new("/work/new.txt"),
         FsOp::Write,
         Symlinks::Leave,
-        None,
+        Path::new("/"),
     );
     assert!(res_fail.is_err()); // Parent is RO
 
@@ -92,7 +96,7 @@ fn test_vfs_nested_ro_rw() -> io::Result<()> {
         Path::new("/work/sub/new.txt"),
         FsOp::Write,
         Symlinks::Leave,
-        None,
+        Path::new("/"),
     )?;
     assert_eq!(res2.host_path, sub.path().join("new.txt"));
 
@@ -129,10 +133,20 @@ fn test_vfs_multi_lower_overlay() -> io::Result<()> {
     );
 
     // Should see both files (low1 has priority if same name, but here distinct)
-    let res1 = vfs.resolve(Path::new("/work/f1.txt"), FsOp::Read, Symlinks::Leave, None)?;
+    let res1 = vfs.resolve(
+        Path::new("/work/f1.txt"),
+        FsOp::Read,
+        Symlinks::Leave,
+        Path::new("/"),
+    )?;
     assert_eq!(res1.host_path, low1.path().join("f1.txt"));
 
-    let res2 = vfs.resolve(Path::new("/work/f2.txt"), FsOp::Read, Symlinks::Leave, None)?;
+    let res2 = vfs.resolve(
+        Path::new("/work/f2.txt"),
+        FsOp::Read,
+        Symlinks::Leave,
+        Path::new("/"),
+    )?;
     assert_eq!(res2.host_path, low2.path().join("f2.txt"));
 
     // Copy up of f2 should go to up
@@ -140,7 +154,7 @@ fn test_vfs_multi_lower_overlay() -> io::Result<()> {
         Path::new("/work/f2.txt"),
         FsOp::Write,
         Symlinks::Leave,
-        None,
+        Path::new("/"),
     )?;
     assert_eq!(res_up.host_path, up.path().join("f2.txt"));
 
@@ -179,7 +193,7 @@ fn test_vfs_atomic_copy_up_wk() -> io::Result<()> {
         Path::new("/work/big.txt"),
         FsOp::Write,
         Symlinks::Leave,
-        None,
+        Path::new("/"),
     )?;
     assert_eq!(res.host_path, up.path().join("big.txt"));
 
@@ -211,7 +225,7 @@ fn test_vfs_scenario_whiteout() -> io::Result<()> {
         Path::new("/work/dead.txt"),
         FsOp::Delete,
         Symlinks::Leave,
-        None,
+        Path::new("/"),
     )?;
     assert!(res.suppress_syscall);
     assert!(up.path().join(".wh.dead.txt").exists());
@@ -221,12 +235,12 @@ fn test_vfs_scenario_whiteout() -> io::Result<()> {
         Path::new("/work/dead.txt"),
         FsOp::Read,
         Symlinks::Leave,
-        None,
+        Path::new("/"),
     );
     assert!(res_read.is_err());
 
     // 3. readdir should not show it
-    let entries = vfs.readdir(Path::new("/work"))?;
+    let entries = vfs.readdir(Path::new("/work"), Path::new("/"))?;
     let names: std::collections::HashSet<_> = entries.into_iter().map(|e| e.name).collect();
     assert!(!names.contains("dead.txt"));
     Ok(())
@@ -257,7 +271,7 @@ fn test_vfs_atomic_copy_up_no_wk() -> io::Result<()> {
         Path::new("/work/base.txt"),
         FsOp::Write,
         Symlinks::Leave,
-        None,
+        Path::new("/"),
     )?;
     assert_eq!(res.host_path, up.path().join("base.txt"));
     assert!(up.path().join("base.txt").exists());
@@ -291,7 +305,12 @@ fn test_vfs_deep_nested_whiteout() -> io::Result<()> {
 
     // 2. Whiteout the middle directory 'b'
     // This simulates: 'rm -rf /work/a/b'
-    let res_del = vfs.resolve(Path::new("/work/a/b"), FsOp::Delete, Symlinks::Leave, None)?;
+    let res_del = vfs.resolve(
+        Path::new("/work/a/b"),
+        FsOp::Delete,
+        Symlinks::Leave,
+        Path::new("/"),
+    )?;
     assert!(res_del.suppress_syscall);
     assert!(up.path().join("a/.wh.b").exists());
 
@@ -300,13 +319,13 @@ fn test_vfs_deep_nested_whiteout() -> io::Result<()> {
         Path::new("/work/a/b/c/file.txt"),
         FsOp::Read,
         Symlinks::Leave,
-        None,
+        Path::new("/"),
     );
     assert!(res_file.is_err());
     assert_eq!(res_file.unwrap_err().kind(), io::ErrorKind::NotFound);
 
     // 4. readdir on 'a' should NOT see 'b'
-    let entries = vfs.readdir(Path::new("/work/a"))?;
+    let entries = vfs.readdir(Path::new("/work/a"), Path::new("/"))?;
     let names: std::collections::HashSet<_> = entries.into_iter().map(|e| e.name).collect();
     assert!(!names.contains("b"));
 
@@ -338,7 +357,7 @@ fn test_vfs_whiteout_resurrection() -> io::Result<()> {
         Path::new("/work/ghost.txt"),
         FsOp::Delete,
         Symlinks::Leave,
-        None,
+        Path::new("/"),
     )?;
     assert!(up.path().join(".wh.ghost.txt").exists());
 
@@ -347,7 +366,7 @@ fn test_vfs_whiteout_resurrection() -> io::Result<()> {
         Path::new("/work/ghost.txt"),
         FsOp::Write,
         Symlinks::Leave,
-        None,
+        Path::new("/"),
     )?;
 
     // 3. Marker should be gone
@@ -386,7 +405,7 @@ fn test_vfs_recursive_directory_rename() -> io::Result<()> {
 
     // Rename across virtual namespace
     vfs.rename(
-        Pid::from_raw(1),
+        Path::new("/"),
         Path::new("/work/source_dir"),
         Path::new("/work/target_dir"),
     )?;
@@ -428,11 +447,21 @@ fn test_vfs_opaque_directory_resurrection() -> io::Result<()> {
     );
 
     // 2. Delete 'dir' (creates whiteout)
-    vfs.resolve(Path::new("/work/dir"), FsOp::Delete, Symlinks::Leave, None)?;
+    vfs.resolve(
+        Path::new("/work/dir"),
+        FsOp::Delete,
+        Symlinks::Leave,
+        Path::new("/"),
+    )?;
     assert!(up.path().join(".wh.dir").exists());
 
     // 3. Recreate 'dir' (should resolve whiteout -> create opaque dir)
-    vfs.resolve(Path::new("/work/dir"), FsOp::Mkdir, Symlinks::Leave, None)?;
+    vfs.resolve(
+        Path::new("/work/dir"),
+        FsOp::Mkdir,
+        Symlinks::Leave,
+        Path::new("/"),
+    )?;
 
     // 4. Verify Opaque Marker exists
     assert!(
@@ -441,7 +470,7 @@ fn test_vfs_opaque_directory_resurrection() -> io::Result<()> {
     );
 
     // 5. Verify Content is hidden (Ghosting prevention)
-    let entries = vfs.readdir(Path::new("/work/dir"))?;
+    let entries = vfs.readdir(Path::new("/work/dir"), Path::new("/"))?;
     let names: std::collections::HashSet<_> = entries.into_iter().map(|e| e.name).collect();
     assert!(
         !names.contains("ghost.txt"),
@@ -485,7 +514,7 @@ fn test_vfs_readdir_opaque_clearing() -> io::Result<()> {
         None,
     );
 
-    let entries = vfs.readdir(Path::new("/work"))?;
+    let entries = vfs.readdir(Path::new("/work"), Path::new("/"))?;
     let names: std::collections::HashSet<_> = entries.into_iter().map(|e| e.name).collect();
 
     assert!(names.contains("file3"));
@@ -502,7 +531,6 @@ fn test_vfs_resolve_resurrection_file_vs_dir() -> io::Result<()> {
     let mut vfs = VFS::new();
     let low = TempDir::new()?;
     let up = TempDir::new()?;
-    let pid = Pid::from_raw(1);
 
     fs::write(low.path().join("file"), "f")?;
     fs::create_dir(low.path().join("dir"))?;
@@ -525,14 +553,14 @@ fn test_vfs_resolve_resurrection_file_vs_dir() -> io::Result<()> {
         Path::new("/work/file"),
         FsOp::Delete,
         Symlinks::Leave,
-        Some(pid),
+        Path::new("/"),
     )?;
     assert!(up.path().join(".wh.file").exists());
     vfs.resolve(
         Path::new("/work/file"),
         FsOp::Mkdir,
         Symlinks::Leave,
-        Some(pid),
+        Path::new("/"),
     )?;
     assert!(up.path().join("file").is_dir());
     assert!(up.path().join("file/.wh..wh..opq").exists());
@@ -543,14 +571,14 @@ fn test_vfs_resolve_resurrection_file_vs_dir() -> io::Result<()> {
         Path::new("/work/dir"),
         FsOp::Delete,
         Symlinks::Leave,
-        Some(pid),
+        Path::new("/"),
     )?;
     assert!(up.path().join(".wh.dir").exists());
     vfs.resolve(
         Path::new("/work/dir"),
         FsOp::Write,
         Symlinks::Leave,
-        Some(pid),
+        Path::new("/"),
     )?;
     assert!(up.path().join("dir").is_file());
     assert!(!up.path().join(".wh.dir").exists());
@@ -563,7 +591,6 @@ fn test_vfs_rmdir_virtual_internal_cleanup() -> io::Result<()> {
     let mut vfs = VFS::new();
     let lo = TempDir::new()?;
     let up = TempDir::new()?;
-    let pid = Pid::from_raw(1);
 
     // Add a read-only lower layer with the directory (so whiteout is needed)
     vfs.add_mount(
@@ -591,7 +618,7 @@ fn test_vfs_rmdir_virtual_internal_cleanup() -> io::Result<()> {
     fs::write(target.join(".mirage_staging.tmp.123"), "")?;
 
     // Should succeed because it only contains virtual files
-    vfs.rmdir_virtual(pid, Path::new("/work/dir"))?;
+    vfs.rmdir_virtual(Path::new("/"), Path::new("/work/dir"))?;
     assert!(!target.exists());
     // Whiteout needed because dir existed in lower
     assert!(up.path().join(".wh.dir").exists());
@@ -644,7 +671,7 @@ fn test_rmdir_virtual_deepest_match() -> io::Result<()> {
     fs::create_dir(&target_host_inner)?;
 
     // rmdir_virtual should use inner upper mount.
-    vfs.rmdir_virtual(Pid::from_raw(123), target_guest)?;
+    vfs.rmdir_virtual(Path::new("/"), target_guest)?;
 
     // Verify it was deleted from inner upper
     assert!(!target_host_inner.exists());
@@ -698,7 +725,7 @@ fn test_vfs_nested_mounts_deep() -> io::Result<()> {
         Path::new("/work/outer/inner/file.txt"),
         FsOp::Read,
         Symlinks::Leave,
-        None,
+        Path::new("/"),
     )?;
     assert!(res.is_mount_transformed, "Should be mount transformed");
     assert_eq!(res.host_path, upper2.path().join("file.txt"));

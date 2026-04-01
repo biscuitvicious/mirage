@@ -12,6 +12,7 @@ pub use util::FixedWidthCounter;
 
 use anyhow::{Context, Result};
 use std::{
+    env,
     fs::create_dir_all,
     path::{Path, PathBuf},
     thread::panicking,
@@ -74,7 +75,7 @@ pub struct GauntletTemp {
 
 impl Drop for GauntletTemp {
     fn drop(&mut self) {
-        if self.keep || panicking() {
+        if self.keep || env::var("KEEP_GAUNTLET_TMP").is_ok() || panicking() {
             self.tmp_dir.disable_cleanup(true);
 
             eprintln!(

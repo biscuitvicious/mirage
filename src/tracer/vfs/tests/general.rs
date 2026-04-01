@@ -1,5 +1,4 @@
 use super::super::*;
-use nix::unistd::Pid;
 use std::fs::{self};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -15,7 +14,7 @@ fn test_vfs_transparent_passthrough() -> io::Result<()> {
     // Canonicalize to resolve any symlinks in the temp path (common on Android/macOS)
     let canonical_path = fs::canonicalize(&file_path)?;
 
-    let res = vfs.resolve(&canonical_path, FsOp::Read, Symlinks::Leave, None)?;
+    let res = vfs.resolve(&canonical_path, FsOp::Read, Symlinks::Leave, Path::new("/"))?;
     assert_eq!(res.host_path, canonical_path);
     Ok(())
 }
@@ -32,16 +31,21 @@ fn test_vfs_virtual_appearance() -> io::Result<()> {
     );
 
     // /work should virtually exist
-    let res = vfs.resolve(Path::new("/work"), FsOp::Read, Symlinks::Leave, None)?;
+    let res = vfs.resolve(
+        Path::new("/work"),
+        FsOp::Read,
+        Symlinks::Leave,
+        Path::new("/"),
+    )?;
     assert!(res.is_virtual);
 
     // readdir on / should see work
-    let entries = vfs.readdir(Path::new("/"))?;
+    let entries = vfs.readdir(Path::new("/"), Path::new("/"))?;
     let names: std::collections::HashSet<_> = entries.into_iter().map(|e| e.name).collect();
     assert!(names.contains("work"));
 
     // readdir on /work should see mount
-    let entries2 = vfs.readdir(Path::new("/work"))?;
+    let entries2 = vfs.readdir(Path::new("/work"), Path::new("/"))?;
     let names2: std::collections::HashSet<_> = entries2.into_iter().map(|e| e.name).collect();
     assert!(names2.contains("mount"));
 
@@ -62,7 +66,12 @@ fn test_vfs_nested_virtual_ancestor_resolution() -> io::Result<()> {
     );
 
     // /work/a should be a virtual ancestor (prefix resolution)
-    let res_a = vfs.resolve(Path::new("/work/a"), FsOp::Read, Symlinks::Follow, None)?;
+    let res_a = vfs.resolve(
+        Path::new("/work/a"),
+        FsOp::Read,
+        Symlinks::Follow,
+        Path::new("/"),
+    )?;
     assert!(res_a.suppress_syscall);
     assert!(res_a.is_virtual);
 
@@ -70,7 +79,12 @@ fn test_vfs_nested_virtual_ancestor_resolution() -> io::Result<()> {
     // Wait, /work/a/b is NOT within the /work/a/b/c stack.
     // find_mount_stack("/work/a/b") will return None because no mount is a prefix of /work/a/b.
     // So it falls through to is_virtual_ancestor("/work/a/b"), which returns true.
-    let res_b = vfs.resolve(Path::new("/work/a/b"), FsOp::Read, Symlinks::Follow, None)?;
+    let res_b = vfs.resolve(
+        Path::new("/work/a/b"),
+        FsOp::Read,
+        Symlinks::Follow,
+        Path::new("/"),
+    )?;
     assert!(res_b.suppress_syscall);
     assert!(res_b.is_virtual);
 
@@ -96,7 +110,12 @@ fn test_vfs_nested_virtual_ancestor_resolution() -> io::Result<()> {
     // /mount should be a virtual ancestor even though it's within the "/" mount stack
     // (assuming /mount doesn't exist on host_root)
     // For reads, we suppress the syscall and let the hypervisor inject fake stat/readdir
-    let res_mount = vfs.resolve(Path::new("/mount"), FsOp::Read, Symlinks::Follow, None)?;
+    let res_mount = vfs.resolve(
+        Path::new("/mount"),
+        FsOp::Read,
+        Symlinks::Follow,
+        Path::new("/"),
+    )?;
     assert!(res_mount.suppress_syscall);
     assert!(res_mount.is_virtual);
     assert_eq!(res_mount.host_path, host_root.path().join("mount"));
@@ -123,7 +142,7 @@ fn test_vfs_relative_mount_normalization() -> io::Result<()> {
         Path::new("/home/user/work/rel/file.txt"),
         FsOp::Read,
         Symlinks::Leave,
-        None,
+        Path::new("/"),
     )?;
     assert_eq!(res.host_path, host.path().join("file.txt"));
     Ok(())
@@ -157,7 +176,7 @@ fn test_vfs_scenario_mixed_hierarchy() -> io::Result<()> {
         Path::new("/work/app.bin"),
         FsOp::Read,
         Symlinks::Leave,
-        None,
+        Path::new("/"),
     )?;
     assert_eq!(res1.host_path, host_root.path().join("app.bin"));
 
@@ -166,7 +185,7 @@ fn test_vfs_scenario_mixed_hierarchy() -> io::Result<()> {
         Path::new("/work/etc/config"),
         FsOp::Read,
         Symlinks::Leave,
-        None,
+        Path::new("/"),
     )?;
     assert_eq!(res2.host_path, host_etc.path().join("config"));
 
@@ -175,12 +194,17 @@ fn test_vfs_scenario_mixed_hierarchy() -> io::Result<()> {
         Path::new("/work/etc/new.log"),
         FsOp::Write,
         Symlinks::Leave,
-        None,
+        Path::new("/"),
     )?;
     assert_eq!(res_w.host_path, host_etc.path().join("new.log"));
 
     // 4. Write to /work fails
-    let res_fail = vfs.resolve(Path::new("/work/oops"), FsOp::Write, Symlinks::Leave, None);
+    let res_fail = vfs.resolve(
+        Path::new("/work/oops"),
+        FsOp::Write,
+        Symlinks::Leave,
+        Path::new("/"),
+    );
     assert!(res_fail.is_err());
 
     Ok(())
@@ -204,15 +228,15 @@ fn test_vfs_transparent_relative_mount() -> io::Result<()> {
     );
 
     // Guest is at /home/user, does 'ls work'
-    // resolve("work") with pid contextual CWD
+    // resolve("work") with cwd contextual CWD
     let _res = vfs.resolve(
         Path::new("work/file.txt"),
         FsOp::Read,
         Symlinks::Leave,
-        None,
+        Path::new("/"),
     )?; // Contextless default is /
-    // Without pid context, resolve defaults to / as base directory.
-    // Let's simulate pid context
+    // Without cwd context, resolve defaults to / as base directory.
+    // Let's simulate cwd context
 
     // We'll mock mask_path/get_virtual_cwd behavior in a real run,
     // but here we just check if the absolute resolution works.
@@ -220,7 +244,7 @@ fn test_vfs_transparent_relative_mount() -> io::Result<()> {
         &guest_target.join("file.txt"),
         FsOp::Read,
         Symlinks::Leave,
-        None,
+        Path::new("/"),
     )?;
     assert_eq!(res_abs.host_path, host_src.path().join("file.txt"));
 
@@ -254,7 +278,7 @@ fn test_vfs_cli_precedence() -> io::Result<()> {
         Path::new("/work/precedence.txt"),
         FsOp::Read,
         Symlinks::Leave,
-        None,
+        Path::new("/"),
     )?;
 
     // "second" should win because it was specified last
@@ -291,13 +315,13 @@ fn test_vfs_relative_symlink_move() -> io::Result<()> {
         Path::new("/work/new_dir"),
         FsOp::Mkdir,
         Symlinks::Leave,
-        None,
+        Path::new("/"),
     )?;
     fs::create_dir_all(res_dir.host_path)?;
 
     // 2. Move the link to a new virtual location
     vfs.rename(
-        Pid::from_raw(1),
+        Path::new("/"),
         Path::new("/work/my_link"),
         Path::new("/work/new_dir/link_copy"),
     )?;
@@ -332,11 +356,7 @@ fn test_vfs_rename_exdev() -> io::Result<()> {
         None,
     );
 
-    let res = vfs.rename(
-        Pid::from_raw(1),
-        Path::new("/a/a.txt"),
-        Path::new("/b/a.txt"),
-    );
+    let res = vfs.rename(Path::new("/"), Path::new("/a/a.txt"), Path::new("/b/a.txt"));
     assert!(res.is_err());
     assert_eq!(res.unwrap_err().raw_os_error(), Some(libc::EXDEV));
 
@@ -424,30 +444,32 @@ fn test_vfs_mask_path_overlapping() {
 #[test]
 fn test_proc_self_resolution() -> io::Result<()> {
     let vfs = VFS::new();
-    let guest_pid = Pid::from_raw(12345);
 
-    // Case 1: With Guest PID context
+    // Case 1: With Guest PID context (now uses cwd instead)
     let res = vfs.resolve(
         Path::new("/proc/self/status"),
         FsOp::Read,
         Symlinks::Follow,
-        Some(guest_pid),
+        Path::new("/"),
     )?;
-    assert_eq!(res.host_path, PathBuf::from("/proc/12345/status"));
+    // With cwd-based resolution, /proc/self resolves to host PID (tracer's PID)
+    let host_pid = std::process::id();
+    assert_eq!(
+        res.host_path,
+        PathBuf::from(format!("/proc/{}/status", host_pid))
+    );
 
-    // Case 2: Without Guest PID context
+    // Case 2: Same result without any special context
     let res_no_pid = vfs.resolve(
         Path::new("/proc/self/status"),
         FsOp::Read,
         Symlinks::Follow,
-        None,
+        Path::new("/"),
     )?;
-    // It resolves to the host PID (tracer's PID) because /proc/self is a symlink on the host
-    // and we are using Symlinks::Follow.
-    let host_pid = std::process::id();
+    let host_pid2 = std::process::id();
     assert_eq!(
         res_no_pid.host_path,
-        PathBuf::from(format!("/proc/{}/status", host_pid))
+        PathBuf::from(format!("/proc/{}/status", host_pid2))
     );
 
     Ok(())

@@ -1,5 +1,4 @@
 use lru::LruCache;
-use nix::unistd::Pid;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
@@ -10,9 +9,16 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use tracing::{debug, error, trace, warn};
 
 use util::arch_word_align;
+
+static STAGING_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+fn next_staging_id() -> u64 {
+    STAGING_COUNTER.fetch_add(1, Ordering::Relaxed)
+}
 
 /// Key for identifying a readdir session: (thread_group_id, file_descriptor).
 ///
@@ -101,6 +107,7 @@ pub struct ReaddirSession {
     pub is_exhausted: bool,
     pub is_populated: bool,
     pub guest_path: PathBuf,
+    pub cwd: PathBuf,
 }
 
 pub fn normalize_path(path: &Path) -> PathBuf {
@@ -214,6 +221,10 @@ impl VFS {
         // A path is only a proper ancestor of a mount if it's strictly shorter
         // than the mount point. For example, /home is an ancestor of /home/user,
         // but /home/user is NOT an ancestor of /home/user (it's the mount point itself).
+        if self.mount_ancestors.contains(guest_path) {
+            return true;
+        }
+
         for m in &self.mounts {
             if m.guest_path.starts_with(guest_path)
                 && m.guest_path.components().count() > guest_path.components().count()
@@ -403,9 +414,9 @@ impl VFS {
         guest_path: &Path,
         op: FsOp,
         symlinks: Symlinks,
-        pid: Option<Pid>,
+        cwd: &Path,
     ) -> io::Result<ResolutionResult> {
-        self.resolve_impl(guest_path, op, symlinks, pid, &mut 0, &mut 0)
+        self.resolve_impl(guest_path, op, symlinks, cwd, &mut 0, &mut 0)
     }
 
     fn resolve_impl(
@@ -413,9 +424,9 @@ impl VFS {
         guest_path: &Path,
         op: FsOp,
         symlinks: Symlinks,
-        pid: Option<Pid>,
-        symlink_count: &mut usize,     // Max 40 (standard Unix limit)
-        total_depth_count: &mut usize, // Max 255/1024 to prevent infinite loops in deep hierarchies
+        cwd: &Path,
+        symlink_count: &mut usize,
+        total_depth_count: &mut usize,
     ) -> io::Result<ResolutionResult> {
         let span = tracing::debug_span!("resolve", path = %guest_path.display(), op = ?op, symlinks = ?symlinks);
         let _enter = span.enter();
@@ -427,11 +438,7 @@ impl VFS {
         let current_guest = if guest_path.is_absolute() {
             normalize_path(guest_path)
         } else {
-            let base = if let Some(p) = pid {
-                self.get_virtual_cwd(p)
-            } else {
-                PathBuf::from("/")
-            };
+            let base = cwd.to_path_buf();
             normalize_path(&base.join(guest_path))
         };
 
@@ -466,7 +473,7 @@ impl VFS {
                     FsOp::Read
                 };
 
-                let mut res = self.resolve_prefix(&resolved_guest, guest_path, first_op, pid);
+                let mut res = self.resolve_prefix(&resolved_guest, guest_path, first_op);
 
                 // If we used Read but needed Write/Delete/etc, check if we need to upgrade
                 if is_last && symlinks == Symlinks::Follow && op != FsOp::Read {
@@ -488,25 +495,21 @@ impl VFS {
                     };
 
                     if needs_upgrade {
-                        res = self.resolve_prefix(&resolved_guest, guest_path, op, pid);
+                        res = self.resolve_prefix(&resolved_guest, guest_path, op);
                     }
                 }
 
                 let res = res?;
 
-                // If it's a virtual ancestor or doesn't exist on host, we can't check for symlinks
-                // Note: use symlink_metadata to check existence because exists() follows symlinks
-                // and returns false for broken symlinks (which we need to handle!)
-                let exists = fs::symlink_metadata(&res.host_path).is_ok();
-                if res.is_virtual || res.host_path.as_os_str().is_empty() || !exists {
+                let meta = fs::symlink_metadata(&res.host_path).ok();
+                if res.is_virtual || res.host_path.as_os_str().is_empty() || meta.is_none() {
                     if is_last {
                         return Ok(res);
                     }
                     break;
                 }
 
-                // Check if this component is a symlink
-                let meta = fs::symlink_metadata(&res.host_path)?;
+                let meta = meta.unwrap();
                 if meta.file_type().is_symlink() {
                     *symlink_count += 1;
                     if *symlink_count > MAX_SYMLINKS {
@@ -518,15 +521,7 @@ impl VFS {
                         return Ok(res);
                     }
 
-                    let target = if res.host_path == Path::new("/proc/self") {
-                        if let Some(p) = pid {
-                            PathBuf::from(p.as_raw().to_string())
-                        } else {
-                            fs::read_link(&res.host_path)?
-                        }
-                    } else {
-                        fs::read_link(&res.host_path)?
-                    };
+                    let target = fs::read_link(&res.host_path)?;
                     if target.is_absolute() {
                         // Absolute symlink: restart resolution from the new absolute path
                         let mut new_path = normalize_path(&target);
@@ -539,7 +534,7 @@ impl VFS {
                             &new_path,
                             op,
                             symlinks,
-                            pid,
+                            cwd,
                             symlink_count,
                             total_depth_count,
                         );
@@ -561,7 +556,7 @@ impl VFS {
         }
 
         // Final resolution of the fully expanded path
-        self.resolve_prefix(&resolved_guest, guest_path, op, pid)
+        self.resolve_prefix(&resolved_guest, guest_path, op)
     }
 
     /// Internal helper to resolve a path prefix without symlink following
@@ -570,11 +565,10 @@ impl VFS {
         guest_path: &Path,
         original_path: &Path,
         op: FsOp,
-        pid: Option<Pid>,
     ) -> io::Result<ResolutionResult> {
         if let Some((prefix, stack)) = self.find_mount_stack(guest_path) {
             let sub_path = guest_path.strip_prefix(&prefix).unwrap();
-            self.resolve_stack(pid, original_path, stack, sub_path, op)
+            self.resolve_stack(original_path, stack, sub_path, op)
         } else if self.is_virtual_ancestor(guest_path) {
             if op == FsOp::Read {
                 let host_path = guest_path.to_path_buf();
@@ -649,7 +643,6 @@ impl VFS {
     /// Implements the core OverlayFS behavior: searching from top (RW) to bottom (RO) layers, respecting whiteouts (`.wh.prefix`), and handling Copy-On-Write (CoW) for modifications.
     fn resolve_stack(
         &self,
-        pid: Option<Pid>,
         original_path: &Path,
         stack: Vec<&MountEntry>,
         sub_path: &Path,
@@ -719,9 +712,7 @@ impl VFS {
         let mut found_lower_path = PathBuf::new();
         let mut lower_blocked = false;
 
-        let pid_str = pid
-            .map(|p| p.as_raw().to_string())
-            .unwrap_or_else(|| "0".to_string());
+        let pid_str = next_staging_id().to_string();
 
         let mut current_guest_path = stack[0].guest_path.clone();
 
@@ -801,7 +792,7 @@ impl VFS {
                     let sub = sub_path_slice(&sub_components[..i + 1]);
                     let candidate = low.host_path.join(&sub);
                     debug!(?candidate, "Checking lower layer");
-                    if candidate.exists() || candidate.is_symlink() {
+                    if candidate.symlink_metadata().is_ok() {
                         next_lower = candidate;
                         debug!(host_path = ?next_lower, "Found in lower layer");
                         break;
@@ -809,9 +800,7 @@ impl VFS {
                 }
             }
 
-            if !next_upper.as_os_str().is_empty()
-                && (next_upper.exists() || next_upper.is_symlink())
-            {
+            if !next_upper.as_os_str().is_empty() && next_upper.symlink_metadata().is_ok() {
                 debug!(?next_upper, "Found in upper");
                 current_top = next_upper.clone();
                 current_upper_dir = next_upper;
@@ -1146,17 +1135,7 @@ impl VFS {
         best_match.map(|(_, guest)| normalize_path(&guest))
     }
 
-    pub fn get_virtual_cwd(&self, pid: Pid) -> PathBuf {
-        let cwd_link = format!("/proc/{}/cwd", pid);
-        if let Ok(real_cwd) = fs::read_link(cwd_link)
-            && let Some(guest) = self.mask_path(&real_cwd)
-        {
-            return guest;
-        }
-        PathBuf::from("/")
-    }
-
-    pub fn readdir(&self, guest_path: &Path) -> io::Result<Vec<DirEntry>> {
+    pub fn readdir(&self, guest_path: &Path, cwd: &Path) -> io::Result<Vec<DirEntry>> {
         let span = tracing::debug_span!("readdir", path = %guest_path.display());
         let _enter = span.enter();
 
@@ -1165,15 +1144,13 @@ impl VFS {
         let mut whiteouts = std::collections::HashSet::new();
 
         // First resolve the guest_path to get host paths for . and ..
-        let dir_host_path = match self.resolve(&guest_path, FsOp::Read, Symlinks::Follow, None) {
+        let dir_host_path = match self.resolve(&guest_path, FsOp::Read, Symlinks::Follow, cwd) {
             Ok(res) if !res.host_path.as_os_str().is_empty() => Some(res.host_path.clone()),
             _ => None,
         };
 
-        // Resolve ".." by doing a full path resolution of guest_path/..
-        // This handles mount point crossings correctly (e.g., .. from /work points to the host path of /work's parent)
         let dotdot_host_path =
-            match self.resolve(&guest_path.join(".."), FsOp::Read, Symlinks::Follow, None) {
+            match self.resolve(&guest_path.join(".."), FsOp::Read, Symlinks::Follow, cwd) {
                 Ok(res) if !res.host_path.as_os_str().is_empty() => res.host_path.clone(),
                 _ => PathBuf::from("/"),
             };
@@ -1354,7 +1331,7 @@ impl VFS {
         Ok(entries.into_values().collect())
     }
 
-    pub fn rename(&self, pid: Pid, old_guest: &Path, new_guest: &Path) -> io::Result<()> {
+    pub fn rename(&self, cwd: &Path, old_guest: &Path, new_guest: &Path) -> io::Result<()> {
         // 1. Block rename on mount points or their ancestors FIRST.
         // This matches Linux EBUSY semantics and works even for non-existent paths.
         let old_is_mount =
@@ -1367,9 +1344,9 @@ impl VFS {
 
         // 2. Resolve both paths.
         // Resolve for old_guest with Read (we don't want to whiteout it yet!)
-        let old_res = self.resolve(old_guest, FsOp::Read, Symlinks::Leave, Some(pid))?;
+        let old_res = self.resolve(old_guest, FsOp::Read, Symlinks::Leave, cwd)?;
         // Resolve for new_guest with Write (triggers copy-up of parent if needed)
-        let new_res = self.resolve(new_guest, FsOp::Write, Symlinks::Leave, Some(pid))?;
+        let new_res = self.resolve(new_guest, FsOp::Write, Symlinks::Leave, cwd)?;
 
         let old_stack = self.find_mount_stack(old_guest);
         let new_stack = self.find_mount_stack(new_guest);
@@ -1422,7 +1399,7 @@ impl VFS {
                 }
             }
             // Create whiteout for the old name if it was shadowing a lower layer.
-            let _ = self.resolve(old_guest, FsOp::Delete, Symlinks::Leave, Some(pid))?;
+            let _ = self.resolve(old_guest, FsOp::Delete, Symlinks::Leave, cwd)?;
             return Ok(());
         }
 
@@ -1444,7 +1421,7 @@ impl VFS {
                 .host_path
                 .parent()
                 .ok_or_else(|| io::Error::from_raw_os_error(libc::EINVAL))?;
-            let staging_name = format!(".mirage_tmp_rename_{}", pid);
+            let staging_name = format!(".mirage_tmp_rename_{}", next_staging_id());
             let staging_path = parent.join(staging_name);
 
             let meta = fs::symlink_metadata(&old_res.host_path)?;
@@ -1529,7 +1506,7 @@ impl VFS {
 
         // 4. Create whiteout for the old name if it was shadowing a lower layer
         // We call resolve with Delete to trigger whiteout creation.
-        let _ = self.resolve(old_guest, FsOp::Delete, Symlinks::Leave, Some(pid))?;
+        let _ = self.resolve(old_guest, FsOp::Delete, Symlinks::Leave, cwd)?;
 
         Ok(())
     }
@@ -1560,13 +1537,13 @@ impl VFS {
     /// 3. Removing the upper directory.
     /// 4. Creating a whiteout in the parent to hide the directory from lower layers.
     ///    Returns Ok(()) if successful, or Err(ENOTEMPTY) if real files exist.
-    pub fn rmdir_virtual(&self, pid: Pid, guest_path: &Path) -> io::Result<()> {
+    pub fn rmdir_virtual(&self, cwd: &Path, guest_path: &Path) -> io::Result<()> {
         let span = tracing::debug_span!("rmdir_virtual", path = %guest_path.display());
         let _enter = span.enter();
 
         #[allow(clippy::io_other_error)]
         let resolved = self
-            .resolve(guest_path, FsOp::Write, Symlinks::Follow, Some(pid))
+            .resolve(guest_path, FsOp::Write, Symlinks::Follow, cwd)
             .map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
 
         if !resolved.is_mount_transformed {
@@ -1659,8 +1636,7 @@ impl VFS {
         // If the directory was created entirely in upper (never existed in lower), no whiteout is needed.
         if let Some(parent_guest) = guest_path.parent() {
             // Resolve parent with Write intent to trigger copy-up if needed
-            let parent_res =
-                self.resolve(parent_guest, FsOp::Write, Symlinks::Follow, Some(pid))?;
+            let parent_res = self.resolve(parent_guest, FsOp::Write, Symlinks::Follow, cwd)?;
 
             if let Some(dirname) = guest_path.file_name() {
                 // Check if this directory existed in any lower layer (any mount that
@@ -1690,7 +1666,7 @@ impl VFS {
                     let _ = Self::atomic_create_in_upper(
                         &parent_res.host_path,
                         &wh_name(dirname),
-                        &pid.as_raw().to_string(),
+                        &next_staging_id().to_string(),
                         |staging_path| {
                             File::create(staging_path)?;
                             Ok(())
@@ -1721,6 +1697,7 @@ impl VFS {
         &self,
         key: ReaddirSessionKey,
         guest_path: &Path,
+        cwd: &Path,
     ) -> io::Result<()> {
         debug!(
             tgid = key.tgid,
@@ -1737,6 +1714,7 @@ impl VFS {
                 is_exhausted: false,
                 is_populated: false,
                 guest_path: guest_path.to_path_buf(),
+                cwd: cwd.to_path_buf(),
             },
         );
         Ok(())
@@ -1746,9 +1724,10 @@ impl VFS {
         &self,
         key: ReaddirSessionKey,
         guest_path: &Path,
+        cwd: &Path,
     ) -> io::Result<()> {
         if !self.readdir_sessions.borrow().contains_key(&key) {
-            self.open_readdir_session(key, guest_path)?;
+            self.open_readdir_session(key, guest_path, cwd)?;
         }
         Ok(())
     }
@@ -1760,6 +1739,7 @@ impl VFS {
     ) -> io::Result<(Vec<u8>, bool)> {
         let needs_population;
         let guest_path;
+        let session_cwd;
         {
             let mut sessions = self.readdir_sessions.borrow_mut();
             if let Some(session) = sessions.get_mut(&key) {
@@ -1772,13 +1752,14 @@ impl VFS {
                 } else {
                     None
                 };
+                session_cwd = session.cwd.clone();
             } else {
                 return Ok((Vec::new(), true));
             }
         }
 
         if needs_population && let Some(path) = guest_path {
-            let entries = self.readdir(&path).map_err(|e| {
+            let entries = self.readdir(&path, &session_cwd).map_err(|e| {
                 error!(
                     tgid = key.tgid,
                     fd = key.fd,
