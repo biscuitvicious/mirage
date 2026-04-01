@@ -6,13 +6,7 @@ target = [ "x86_64-unknown-linux-musl", "x86_64-unknown-linux-gnu" ]
 
 [target.x86_64-unknown-linux-musl]
 linker = "clang"
-rustflags = [
-  "-C", "target-feature=+crt-static",
-  "-C", "link-arg=-Wl,--defsym=malloc=mi_malloc",
-  "-C", "link-arg=-Wl,--defsym=calloc=mi_calloc",
-  "-C", "link-arg=-Wl,--defsym=realloc=mi_realloc",
-  "-C", "link-arg=-Wl,--defsym=free=mi_free",
-] # force static linking + redirect malloc to mimalloc
+rustflags = [ "-C", "target-feature=+crt-static" ] # force static linking
 runner = ["sh", "-c", 'if [ "$(uname -m)" = "x86_64" ]; then "$@"; fi', "--"]
 
 [target.x86_64-unknown-linux-gnu]
