@@ -41,6 +41,28 @@ use crate::{
 // Hypervisor
 // ==========================================
 
+#[derive(Default, Debug)]
+struct StopCounts {
+    total: u64,
+    syscall: u64,
+    event: u64,
+    signal: u64,
+    exit: u64,
+}
+
+impl StopCounts {
+    fn record(&mut self, status: &WaitStatus) {
+        self.total += 1;
+        match status {
+            WaitStatus::PtraceSyscall(_) => self.syscall += 1,
+            WaitStatus::PtraceEvent(_, _, _) => self.event += 1,
+            WaitStatus::Stopped(_, _) => self.signal += 1,
+            WaitStatus::Exited(_, _) | WaitStatus::Signaled(_, _, _) => self.exit += 1,
+            _ => {}
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Hypervisor {
     vfs: VFS,
@@ -79,6 +101,8 @@ impl Hypervisor {
 
         info!("Active.");
 
+        let mut stop_counts = StopCounts::default();
+
         loop {
             let span = tracing::trace_span!("loop");
             let _enter = span.enter();
@@ -93,6 +117,7 @@ impl Hypervisor {
             };
 
             trace!(?wait_status, "Woken up by waitpid");
+            stop_counts.record(&wait_status);
 
             if let Some(pid) = wait_status.pid() {
                 if pid == self.root_pid {
@@ -113,7 +138,7 @@ impl Hypervisor {
             }
         }
 
-        info!("All processes exited.");
+        info!(?stop_counts, "All processes exited.");
 
         Ok(self.root_exit_code.unwrap_or(0))
     }

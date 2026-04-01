@@ -1,5 +1,6 @@
 use anyhow::{Context, Result, bail};
 use clap::{ArgAction, CommandFactory, FromArgMatches, Parser};
+use std::time::Duration;
 
 use crate::plan::{Exec, Group, Plan};
 use crate::routines::Routine;
@@ -36,6 +37,10 @@ pub struct AppArgs {
     /// Prefix all output lines with the thread name.
     #[arg(short = 'p', long = "prefix-output")]
     pub prefix_output: bool,
+
+    /// Per-command timeout in seconds. Default: 60.
+    #[arg(short = 'T', long = "timeout", default_value = "60")]
+    pub timeout_secs: u64,
 
     #[command(flatten)]
     pub plan_args: PlanArgs,
@@ -333,6 +338,7 @@ mod tests {
                 output: None,
                 dry_run: false,
                 prefix_output: false,
+                timeout_secs: 60,
                 help_subcommand: None,
                 plan_args: PlanArgs {
                     args: vec!["fstat".to_string(), "/tmp/test.txt".to_string()],
@@ -356,6 +362,7 @@ mod tests {
                 output: None,
                 dry_run: false,
                 prefix_output: false,
+                timeout_secs: 60,
                 help_subcommand: None,
                 plan_args: PlanArgs {
                     args: vec!["fstat".to_string(), "/tmp/test.txt".to_string()],
@@ -379,6 +386,7 @@ mod tests {
                 output: None,
                 dry_run: false,
                 prefix_output: false,
+                timeout_secs: 60,
                 help_subcommand: None,
                 plan_args: PlanArgs {
                     routines: vec!["fstat /tmp/test.txt".to_string()],
@@ -402,6 +410,7 @@ mod tests {
                 output: None,
                 dry_run: false,
                 prefix_output: false,
+                timeout_secs: 60,
                 help_subcommand: None,
                 plan_args: PlanArgs {
                     routines: vec!["access /tmp/test.txt 4".to_string()],
@@ -425,6 +434,7 @@ mod tests {
                 output: None,
                 dry_run: false,
                 prefix_output: false,
+                timeout_secs: 60,
                 help_subcommand: None,
                 plan_args: PlanArgs {
                     routines: vec!["ebadf openat".to_string(), "ebadf unlinkat".to_string()],
@@ -457,6 +467,7 @@ mod tests {
                 output: None,
                 dry_run: false,
                 prefix_output: false,
+                timeout_secs: 60,
                 help_subcommand: None,
                 plan_args: PlanArgs {
                     threads: vec![7],
@@ -497,6 +508,7 @@ mod tests {
                 output: None,
                 dry_run: false,
                 prefix_output: false,
+                timeout_secs: 60,
                 help_subcommand: None,
                 plan_args: PlanArgs {
                     threads: vec![7],
@@ -553,6 +565,7 @@ mod tests {
                 output: None,
                 dry_run: false,
                 prefix_output: false,
+                timeout_secs: 60,
                 help_subcommand: None,
                 plan_args: PlanArgs {
                     threads: vec![7, 3],

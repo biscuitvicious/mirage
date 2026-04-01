@@ -62,11 +62,15 @@ fn build_out(app_args: &parse::AppArgs) -> Result<Box<dyn Write + Send + 'static
     Ok(out)
 }
 
+use std::time::Duration;
+
 fn build_dispatch(app_args: &parse::AppArgs) -> ThreadingDispatch {
     let executor = if app_args.dry_run {
         Executor::DryRun
     } else {
-        Executor::Live
+        Executor::Live {
+            timeout: Duration::from_secs(app_args.timeout_secs),
+        }
     };
 
     ThreadingDispatch { executor }

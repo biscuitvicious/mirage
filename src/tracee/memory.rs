@@ -1,4 +1,3 @@
-use libc;
 use nix::sys::uio::RemoteIoVec;
 use nix::sys::uio::process_vm_readv;
 use nix::sys::uio::process_vm_writev;
@@ -92,10 +91,6 @@ impl TraceeMemory {
 
             buffer.extend_from_slice(&chunk);
             current_addr += chunk.len() as u64;
-
-            if buffer.len() > libc::PATH_MAX as usize {
-                break;
-            }
         }
         Ok(String::from_utf8_lossy(&buffer).into_owned())
     }

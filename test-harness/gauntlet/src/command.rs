@@ -186,6 +186,18 @@ impl Run {
         Self::shell_script(&script).with_mounts(vec![mount])
     }
 
+    pub fn test_helper_cmd(test_helper: &TestHelper, args: &[impl AsRef<str>]) -> Self {
+        let mount = test_helper
+            .mount()
+            .context("Should have test helper mount")
+            .unwrap();
+
+        let cmd_args: Vec<String> = args.iter().map(|a| a.as_ref().to_string()).collect();
+
+        Self::command(mount.mount_point.to_string_lossy().as_ref(), cmd_args)
+            .with_mounts(vec![mount])
+    }
+
     pub fn with_mounts(mut self, mounts: Vec<Mount>) -> Self {
         self.mounts.extend(mounts);
         self

@@ -591,6 +591,10 @@ impl<'a> Gauntlet<'a> {
         self.run(Run::test_helper(&self.env.test_helper, args.as_ref()))
     }
 
+    pub fn run_test_helper_cmd(&'a self, args: &[impl AsRef<str>]) -> CommandStatusInspector<'a> {
+        self.run(Run::test_helper_cmd(&self.env.test_helper, args))
+    }
+
     pub fn run_command(
         &'a self,
         cmd: impl AsRef<str>,

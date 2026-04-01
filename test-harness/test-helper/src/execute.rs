@@ -11,7 +11,7 @@ use tokio::{
     process::Command as TokioCommand,
     sync::mpsc,
     task::JoinSet,
-    time::{Duration, timeout},
+    time::{Duration, timeout as tokio_timeout},
 };
 
 use util::format::quote_shell_arg;
@@ -205,7 +205,7 @@ pub enum Executor {
     /// Dry-run mode: simulates execution without running actual commands.
     DryRun,
     /// Live mode: executes commands and routines normally.
-    Live,
+    Live { timeout: Duration },
 }
 
 impl Executor {
@@ -233,7 +233,10 @@ impl Executor {
                 .await?;
                 Ok(0)
             }
-            Executor::Live => self.run_live_streaming(thread_name, exec, tx).await,
+            Executor::Live { timeout } => {
+                self.run_live_streaming(thread_name, exec, tx, *timeout)
+                    .await
+            }
         }
     }
 
@@ -242,6 +245,7 @@ impl Executor {
         thread_name: impl AsRef<str>,
         exec: &Exec,
         tx: mpsc::Sender<LogMessage>,
+        timeout: Duration,
     ) -> Result<i32> {
         match exec {
             Exec::Shell { script } => {
@@ -258,8 +262,7 @@ impl Executor {
                 let mut out_reader = BufReader::new(stdout).lines();
                 let mut err_reader = BufReader::new(stderr).lines();
 
-                // 60 sekunders timeout för hela körningen
-                let run_res = timeout(Duration::from_secs(60), async {
+                let run_res = tokio_timeout(timeout, async {
                     loop {
                         tokio::select! {
                             // Här mappar vi om io::Error till anyhow::Error med .map_err(...)
@@ -295,7 +298,7 @@ impl Executor {
                         child.kill().await?;
                         tx.send(LogMessage::Stderr {
                             thread: thread_name.as_ref().to_string(),
-                            line: "TIMEOUT: Process killed after 60s".to_string(),
+                            line: format!("TIMEOUT: Process killed after {}s", timeout.as_secs()),
                         })
                         .await?;
                         Err(anyhow::anyhow!("Command timed out"))
