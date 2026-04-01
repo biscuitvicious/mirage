@@ -1080,6 +1080,7 @@ dependencies = [
  "clap",
  "duct",
  "libc",
+ "mimalloc",
  "shlex",
  "tempfile",
  "tokio",

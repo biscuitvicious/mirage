@@ -8,6 +8,13 @@ use execute::{Executor, ThreadingDispatch};
 use std::io::{self, Write};
 use std::sync::{Arc, Mutex};
 
+#[cfg(not(target_os = "android"))]
+use mimalloc::MiMalloc;
+
+#[cfg(not(target_os = "android"))]
+#[global_allocator]
+static GLOBAL: MiMalloc = MiMalloc;
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let raw_args: Vec<String> = std::env::args().collect();
