@@ -3,19 +3,18 @@ use crate::mount::Mount;
 use crate::output::{CommandResultInspector, CommandStatusInspector, OutputInspector};
 
 use anyhow::Context;
+use duct::cmd;
 use std::{
     collections::HashMap,
     env,
-    fs::{read_to_string, write},
     iter::chain,
     path::{Path, PathBuf},
-    process::{Command, Output},
 };
 
 pub struct CommandInvocation<'a> {
     pub run_tmp_dir: PathBuf,
     pub mirage_cmd_path: PathBuf,
-    pub run: Run,
+    pub exec: Exec,
     pub mounts: Vec<&'a Mount>,
 }
 
@@ -23,48 +22,69 @@ impl<'a> CommandInvocation<'a> {
     pub fn new(
         run_tmp_dir: PathBuf,
         mirage_cmd_path: PathBuf,
-        run: Run,
+        exec: Exec,
         mounts: Vec<&'a Mount>,
     ) -> Self {
         Self {
             run_tmp_dir,
             mirage_cmd_path,
-            run,
+            exec,
             mounts,
         }
     }
 
     pub fn run(self) -> CommandStatusInspector<'a> {
-        let mut cmd = Command::new(&self.mirage_cmd_path);
+        let bin_path = self.mirage_cmd_path.to_owned();
+        let args = self.build_cmd_args();
 
-        let log_path = self.run_tmp_dir.join("mirage.log");
+        let stdout_path = self.run_tmp_dir.join("stdout.txt");
+        let stderr_path = self.run_tmp_dir.join("stderr.txt");
 
-        let env_vars = self.build_env_vars(log_path);
-        cmd.env_clear();
-        cmd.envs(env_vars.clone());
+        let default_log_path = self.run_tmp_dir.join("mirage.log");
 
-        let mount_specs =
-            chain(self.mounts.clone(), &self.run.mounts).flat_map(|mnt| mnt.cmd_mnt_arg_specs());
+        let env = self.build_cmd_env_vars(default_log_path);
 
-        for mount_spec in mount_specs {
-            cmd.arg("-b");
-            cmd.arg(mount_spec);
-        }
-
-        cmd.arg(&self.run.cmd);
-        for arg in &self.run.args {
-            cmd.arg(arg);
-        }
+        let cmd = cmd(&bin_path, &args)
+            .full_env(&env)
+            .stdout_path(&stdout_path)
+            .stderr_path(&stderr_path);
 
         let output = cmd
-            .output()
-            .with_context(|| format!("Failed to execute {}", cmd.get_program().display()))
+            .unchecked()
+            .run()
+            .with_context(|| format!("Failed to start {}", bin_path.display()))
             .unwrap();
 
-        self.build_cmd_run_result(cmd, output)
+        self.build_cmd_run_result(
+            bin_path,
+            args,
+            env,
+            stdout_path,
+            stderr_path,
+            output.status.code(),
+        )
     }
 
-    fn build_env_vars(&self, log_path: PathBuf) -> HashMap<String, String> {
+    fn build_cmd_args(&self) -> Vec<String> {
+        let mut args = Vec::new();
+
+        let mount_specs =
+            chain(self.mounts.clone(), &self.exec.mounts).flat_map(|mnt| mnt.cmd_mnt_arg_specs());
+
+        for mount_spec in mount_specs {
+            args.push("-b".to_string());
+            args.push(mount_spec);
+        }
+
+        args.push(self.exec.cmd.to_owned());
+        for arg in &self.exec.args {
+            args.push(arg.to_owned());
+        }
+
+        args
+    }
+
+    fn build_cmd_env_vars(&self, default_log_path: PathBuf) -> HashMap<String, String> {
         let mut env_vars = env::vars()
             .filter(|(k, v)| {
                 !v.trim().is_empty() && (k == RUST_LOG || k == LOG_FILE || k == RUST_BACKTRACE)
@@ -77,76 +97,43 @@ impl<'a> CommandInvocation<'a> {
 
         env_vars
             .entry(LOG_FILE.into())
-            .or_insert_with(|| log_path.to_string_lossy().into());
+            .or_insert_with(|| default_log_path.to_string_lossy().into());
 
         env_vars.entry(RUST_BACKTRACE.into()).or_insert("1".into());
 
         env_vars
     }
 
-    fn build_cmd_run_result(self, cmd: Command, output: Output) -> CommandStatusInspector<'a> {
-        let command = Path::new(cmd.get_program())
+    fn build_cmd_run_result(
+        self,
+        bin: PathBuf,
+        args: Vec<String>,
+        envs: HashMap<String, String>,
+        stdout_path: PathBuf,
+        stderr_path: PathBuf,
+        exit_code: Option<i32>,
+    ) -> CommandStatusInspector<'a> {
+        let bin_filename = Path::new(&bin)
             .file_name()
             .expect("Command should have a filename")
             .to_string_lossy()
             .to_string();
 
-        let args = cmd
-            .get_args()
-            .map(|arg| arg.to_string_lossy().to_string())
-            .collect::<Vec<_>>();
-
-        let envs = cmd
-            .get_envs()
-            .flat_map(|(k, v)| v.map(|v| (k, v)))
-            .map(|(k, v)| {
-                (
-                    k.to_string_lossy().to_string(),
-                    v.to_string_lossy().to_string(),
-                )
-            })
-            .collect::<HashMap<_, _>>();
-
-        let stdout_str = String::from_utf8_lossy(&output.stdout);
-        let stderr_str = String::from_utf8_lossy(&output.stderr);
-
         let log_path = PathBuf::from(envs[LOG_FILE].clone());
 
-        let log_str = read_to_string(&log_path)
-            .with_context(|| format!("Failed to read log file: {:?}", log_path))
-            .unwrap();
-
-        let stdout_path = self.run_tmp_dir.join("stdout.txt");
-        write(&stdout_path, &output.stdout)
-            .with_context(|| format!("Should write stdout to: '{}'", stdout_path.display()))
-            .unwrap();
-
-        let stderr_path = self.run_tmp_dir.join("stderr.txt");
-        write(&stderr_path, &output.stderr)
-            .with_context(|| format!("Should write stderr to: '{}'", stderr_path.display()))
-            .unwrap();
-
         let result = CommandResultInspector {
-            options: self.run,
+            exec: self.exec,
             mounts: self.mounts,
             envs,
-            command,
+            command: bin_filename,
             args,
-            exit_code: output.status.code(),
-            stdout: OutputInspector::new("STDOUT", stdout_str, stdout_path),
-            stderr: OutputInspector::new("STDERR", stderr_str, stderr_path),
-            log: OutputInspector::new("LOG", log_str, log_path),
+            exit_code,
+            stdout: OutputInspector::new("STDOUT", stdout_path),
+            stderr: OutputInspector::new("STDERR", stderr_path),
+            log: OutputInspector::new("LOG", log_path),
         };
 
-        let summary_path = self.run_tmp_dir.join("summary.txt");
-        write(summary_path.clone(), result.to_string())
-            .with_context(|| format!("Failed to write summary to: {}", summary_path.display()))
-            .unwrap();
-
-        CommandStatusInspector {
-            exit_code: output.status.code(),
-            result,
-        }
+        CommandStatusInspector { exit_code, result }
     }
 }
 
@@ -156,46 +143,51 @@ const LOG_FILE: &str = "LOG_FILE";
 const RUST_BACKTRACE: &str = "RUST_BACKTRACE";
 
 #[derive(Clone, Debug)]
-pub struct Run {
+pub struct Exec {
     pub cmd: String,
     pub args: Vec<String>,
     pub mounts: Vec<Mount>,
 }
 
-impl Run {
-    pub fn command(cmd: impl AsRef<str>, args: Vec<impl AsRef<str>>) -> Self {
+impl Exec {
+    pub fn cmd(bin: impl AsRef<str>, args: Vec<impl AsRef<str>>) -> Self {
         Self {
             mounts: Vec::new(),
-            cmd: cmd.as_ref().into(),
+            cmd: bin.as_ref().into(),
             args: args.into_iter().map(|a| a.as_ref().to_string()).collect(),
         }
     }
 
-    pub fn shell_script(script: impl AsRef<str>) -> Self {
-        Self::command("/bin/sh", vec!["-c", script.as_ref()])
+    pub fn sh(script: impl AsRef<str>) -> Self {
+        Self::cmd("/bin/sh", vec!["-c", script.as_ref()])
     }
 
-    pub fn test_helper(test_helper: &TestHelper, args: impl AsRef<str>) -> Self {
+    pub fn helper_sh(test_helper: &TestHelper, args: impl AsRef<str>) -> Self {
         let mount = test_helper
             .mount()
             .context("Should have test helper mount")
             .unwrap();
 
-        let script = format!("{} {}", mount.mount_point.display(), args.as_ref());
+        let script = format!(
+            "{} {}",
+            mount.mount_point.to_string_lossy().as_ref(),
+            args.as_ref()
+        );
 
-        Self::shell_script(&script).with_mounts(vec![mount])
+        Self::sh(&script).with_mounts(vec![mount])
     }
 
-    pub fn test_helper_cmd(test_helper: &TestHelper, args: &[impl AsRef<str>]) -> Self {
+    pub fn helper_cmd(test_helper: &TestHelper, args: &[impl AsRef<str>]) -> Self {
         let mount = test_helper
             .mount()
             .context("Should have test helper mount")
             .unwrap();
 
-        let cmd_args: Vec<String> = args.iter().map(|a| a.as_ref().to_string()).collect();
-
-        Self::command(mount.mount_point.to_string_lossy().as_ref(), cmd_args)
-            .with_mounts(vec![mount])
+        Self::cmd(
+            mount.mount_point.to_string_lossy().as_ref(),
+            args.iter().map(|a| a.as_ref()).collect(),
+        )
+        .with_mounts(vec![mount])
     }
 
     pub fn with_mounts(mut self, mounts: Vec<Mount>) -> Self {

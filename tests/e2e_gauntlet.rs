@@ -59,9 +59,7 @@ fn test_cow_workflow(#[case] gauntlet: Gauntlet) -> Result<()> {
     let work = gauntlet.overlay("/work");
 
     // 1. Create a new file in the virtual guest root
-    gauntlet
-        .run_shell_script("touch /work/created_in_guest.txt")
-        .ok();
+    gauntlet.sh("touch /work/created_in_guest.txt").ok();
 
     assert!(
         work.upper("created_in_guest.txt").exists(),
@@ -70,7 +68,7 @@ fn test_cow_workflow(#[case] gauntlet: Gauntlet) -> Result<()> {
 
     // 2. Modify an existing file from the read-only lower layer (triggers atomic copy-up)
     gauntlet
-        .run_shell_script("echo 'modified content' > /work/read_only.txt")
+        .sh("echo 'modified content' > /work/read_only.txt")
         .ok();
 
     assert!(
@@ -99,12 +97,10 @@ fn test_whiteout_semantics(#[case] gauntlet: Gauntlet) -> Result<()> {
     });
 
     // 1. Delete a file that exists in the lower layer
-    gauntlet.run_shell_script("rm /work/to_be_deleted.txt").ok();
+    gauntlet.sh("rm /work/to_be_deleted.txt").ok();
 
     // 2. Verify it is gone from the guest's perspective
-    gauntlet
-        .run_shell_script("! ls /work/to_be_deleted.txt")
-        .ok();
+    gauntlet.sh("! ls /work/to_be_deleted.txt").ok();
 
     let work = gauntlet.overlay("/work");
 
@@ -126,19 +122,15 @@ fn test_directory_ops(#[case] gauntlet: Gauntlet) -> Result<()> {
     let work = gauntlet.overlay("/work");
 
     // 1. mkdir in guest
-    gauntlet.run_shell_script("mkdir -p /work/new_dir/sub").ok();
+    gauntlet.sh("mkdir -p /work/new_dir/sub").ok();
     assert!(work.upper("new_dir/sub").exists());
 
     // 2. touch inside new dir
-    gauntlet
-        .run_shell_script("touch /work/new_dir/sub/file.txt")
-        .ok();
+    gauntlet.sh("touch /work/new_dir/sub/file.txt").ok();
     assert!(work.upper("new_dir/sub/file.txt").exists());
 
     // 3. Verify nested stat
-    gauntlet
-        .run_shell_script("ls /work/new_dir/sub/file.txt")
-        .ok();
+    gauntlet.sh("ls /work/new_dir/sub/file.txt").ok();
 
     Ok(())
 }
@@ -149,7 +141,7 @@ fn test_complex_shell_piping(#[case] gauntlet: Gauntlet) -> Result<()> {
 
     // Challenge the tracer with a fork/pipe/exec chain
     gauntlet
-        .run_shell_script("echo 'hello' | grep 'h' | cat > /work/out.txt")
+        .sh("echo 'hello' | grep 'h' | cat > /work/out.txt")
         .ok();
 
     let content = read_to_string(gauntlet.upper("/work", "out.txt"))?;
@@ -167,13 +159,11 @@ fn test_symlink_traversal(#[case] gauntlet: Gauntlet) -> Result<()> {
     });
 
     // Create a relative symlink in the guest pointing to another guest path
-    gauntlet
-        .run_shell_script("ln -s read_only.txt /work/link_to_file")
-        .ok();
+    gauntlet.sh("ln -s read_only.txt /work/link_to_file").ok();
 
     // Verify shell can resolve and read through the link
     gauntlet
-        .run_shell_script("cat /work/link_to_file | grep 'immutable'")
+        .sh("cat /work/link_to_file | grep 'immutable'")
         .ok();
 
     let host_link = gauntlet.upper("/work", "link_to_file");
@@ -190,12 +180,10 @@ fn test_symlink_traversal(#[case] gauntlet: Gauntlet) -> Result<()> {
 #[case::alpine_bind(Gauntlet::alpine_bind(&GAUNTLET_ENV))]
 fn test_root_readonly_integrity_bind(#[case] gauntlet: Gauntlet) -> Result<()> {
     // Verify we can read os-release via the guest view
-    gauntlet
-        .run_shell_script("grep -q ^PRETTY_NAME= /etc/os-release")
-        .ok();
+    gauntlet.sh("grep -q ^PRETTY_NAME= /etc/os-release").ok();
 
     // Verify that attempting to delete a system file fails (for readonly mounts)
-    gauntlet.run_shell_script("rm /etc/os-release").exit(1);
+    gauntlet.sh("rm /etc/os-release").exit(1);
 
     // Verify that the file still exists after the failed delete
     assert!(gauntlet.root().join("etc/os-release").exists());
@@ -210,16 +198,14 @@ fn test_root_readonly_integrity_bind(#[case] gauntlet: Gauntlet) -> Result<()> {
 #[case::alpine_overlay(Gauntlet::alpine_overlay(&GAUNTLET_ENV))]
 fn test_root_readonly_integrity_overlay(#[case] gauntlet: Gauntlet) -> Result<()> {
     // Verify we can read os-release via the guest view
-    gauntlet
-        .run_shell_script("grep -q ^PRETTY_NAME= /etc/os-release")
-        .ok();
+    gauntlet.sh("grep -q ^PRETTY_NAME= /etc/os-release").ok();
 
     // For overlays, deleting a file in the lower layer creates a whiteout.
     // The delete command succeeds (exit 0) because whiteout is created.
-    gauntlet.run_shell_script("rm /etc/os-release").ok();
+    gauntlet.sh("rm /etc/os-release").ok();
 
     // The file appears deleted to the guest (whiteout hides it)
-    gauntlet.run_shell_script("test -e /etc/os-release").exit(1);
+    gauntlet.sh("test -e /etc/os-release").exit(1);
 
     // But the file still exists on the host (in the lower layer)
     assert!(gauntlet.root().join("etc/os-release").exists());
@@ -233,13 +219,11 @@ fn test_alpine_overlay_nesting(#[case] gauntlet: Gauntlet) -> Result<()> {
 
     // Create a directory inside the work directory
     gauntlet
-        .run_shell_script("mkdir -p /work/mirage/jail && touch /work/mirage/jail/anchor")
+        .sh("mkdir -p /work/mirage/jail && touch /work/mirage/jail/anchor")
         .ok();
 
     // Verify full path resolution
-    gauntlet
-        .run_shell_script("ls -la /work/mirage/jail/anchor")
-        .ok();
+    gauntlet.sh("ls -la /work/mirage/jail/anchor").ok();
 
     Ok(())
 }
@@ -272,7 +256,7 @@ fn test_complex_symlink_chain(#[case] gauntlet: Gauntlet) -> Result<()> {
 
     // Verify mirage can follow the chain
     gauntlet
-        .run_shell_script(format!("grep 'NAME={}' /work/os-link-3", expected_os))
+        .sh(format!("grep 'NAME={}' /work/os-link-3", expected_os))
         .ok();
 
     Ok(())
@@ -291,7 +275,7 @@ fn test_rmdir_transparent_fallback(mut gauntlet: Gauntlet) -> Result<()> {
 
     // rmdir on the subdir should succeed
     gauntlet
-        .run_shell_script(format!("rmdir {}", host_path.join("subdir").display()))
+        .sh(format!("rmdir {}", host_path.join("subdir").display()))
         .ok();
 
     // Verify it was actually removed from host
@@ -324,7 +308,7 @@ fn test_inheritance_safety(#[case] gauntlet: Gauntlet) -> Result<()> {
             wait
         "#;
 
-    gauntlet.run_shell_script(script).ok();
+    gauntlet.sh(script).ok();
 
     let work = gauntlet.overlay("/work");
     assert_eq!(
@@ -345,14 +329,14 @@ fn test_faccessat_copy_up(#[case] gauntlet: Gauntlet) -> Result<()> {
     let work = gauntlet.overlay("/work");
 
     // 1. Check access with W_OK
-    gauntlet.run_shell_script("[ -w /work/read_only.txt ]").ok();
+    gauntlet.sh("[ -w /work/read_only.txt ]").ok();
 
     // 2. Verify copy-up did NOT happen yet
     assert!(!work.upper("read_only.txt").exists());
 
     // 5. Actually write
     gauntlet
-        .run_shell_script("echo -n ': append' >> /work/read_only.txt")
+        .sh("echo -n ': append' >> /work/read_only.txt")
         .ok();
 
     // 6. Verify copy-up
@@ -381,9 +365,7 @@ fn test_faccessat_x_ok_no_exec_permission(#[case] gauntlet: Gauntlet) -> Result<
 
     // File is NOT executable, so [ -x ... ] returns 1 (false)
     // Exit code 1 means the test condition failed (file not executable)
-    gauntlet
-        .run_shell_script("[ -x /work/not_executable.txt ]")
-        .exit(1);
+    gauntlet.sh("[ -x /work/not_executable.txt ]").exit(1);
 
     Ok(())
 }
@@ -399,13 +381,13 @@ fn test_faccessat_valid_permissions(#[case] gauntlet: Gauntlet) -> Result<()> {
 
     // Test write access (W_OK = 2) - should return 0 (access granted)
     gauntlet
-        .run_test_helper("access /work/writable_file.txt 2")
+        .helper_sh("access /work/writable_file.txt 2")
         .ok()
         .stdout(|o| o.contains("access"));
 
     // Test read access (R_OK = 4) - should return 0 (access granted)
     gauntlet
-        .run_test_helper("access /work/writable_file.txt 4")
+        .helper_sh("access /work/writable_file.txt 4")
         .ok()
         .stdout(|o| o.contains("access"));
 
@@ -424,7 +406,7 @@ fn test_openat2_copy_up(#[case] gauntlet: Gauntlet) -> Result<()> {
     // 2. Invoke openat2 via mirage internal test helper
     // O_RDWR = 2
     gauntlet
-        .run_test_helper("openat2 /work/openat2_victim.txt 66")
+        .helper_sh("openat2 /work/openat2_victim.txt 66")
         .ok()
         .overlay("/work", |work| {
             let content = read_to_string(work.upper("openat2_victim.txt"))?;
@@ -445,11 +427,9 @@ fn test_stat_symlinks(#[case] gauntlet: Gauntlet) -> Result<()> {
         Ok(())
     });
 
-    gauntlet.run_shell_script("ls -l /work/link_to_target").ok();
+    gauntlet.sh("ls -l /work/link_to_target").ok();
 
-    gauntlet
-        .run_shell_script("[ -L /work/link_to_target ]")
-        .ok();
+    gauntlet.sh("[ -L /work/link_to_target ]").ok();
 
     Ok(())
 }
@@ -466,7 +446,7 @@ fn test_utimensat_nofollow(#[case] gauntlet: Gauntlet) -> Result<()> {
     // Use mirage test helper to invoke utimensat with AT_SYMLINK_NOFOLLOW
     // This sets mtime to 2000000000 seconds (Feb 18, 2033)
     gauntlet
-        .run_test_helper("utime /work/link_to_target 2000000000")
+        .helper_sh("utime /work/link_to_target 2000000000")
         .ok();
 
     // Verify symlink mtime was changed (but not target)
@@ -506,7 +486,7 @@ fn test_utimensat_nofollow(#[case] gauntlet: Gauntlet) -> Result<()> {
 #[apply(gauntlet_test)]
 fn test_close_range_basic(#[case] gauntlet: Gauntlet) -> Result<()> {
     gauntlet
-        .run_test_helper("close_range 100 110 0")
+        .helper_sh("close_range 100 110 0")
         .ok()
         .stdout(|o| o.line("close_range(100, 110, 0) = 0"));
 
@@ -526,7 +506,7 @@ fn test_close_range_fd_tracking(#[case] gauntlet: Gauntlet) -> Result<()> {
     // Open the file via mirage to get an FD that mirage tracks
     // O_RDWR = 2, O_CREAT = 64
     let result = gauntlet
-        .run_test_helper("openat2 /work/close_range_test.txt 66")
+        .helper_sh("openat2 /work/close_range_test.txt 66")
         .ok();
 
     let fd = result
@@ -536,7 +516,7 @@ fn test_close_range_fd_tracking(#[case] gauntlet: Gauntlet) -> Result<()> {
 
     // Now use close_range to close that specific FD
     gauntlet
-        .run_test_helper(format!("close_range {} {} 0", fd, fd))
+        .helper_sh(format!("close_range {} {} 0", fd, fd))
         .ok();
 
     // FIXME: This only checks a hardcoded FD / file in the test_helper,
@@ -546,7 +526,7 @@ fn test_close_range_fd_tracking(#[case] gauntlet: Gauntlet) -> Result<()> {
     // Attempting to use the closed FD should return EBADF
     // This verifies that Mirage's internal FD tracking was updated
     gauntlet
-        .run_test_helper("ebadf openat")
+        .helper_sh("ebadf openat")
         .ok()
         .stdout(|o| o.line("openat EBADF: success"));
 
@@ -556,7 +536,7 @@ fn test_close_range_fd_tracking(#[case] gauntlet: Gauntlet) -> Result<()> {
 #[apply(gauntlet_test)]
 fn test_close_range_cloexec_flag(#[case] gauntlet: Gauntlet) -> Result<()> {
     gauntlet
-        .run_test_helper("close_range 100 110 4")
+        .helper_sh("close_range 100 110 4")
         .ok()
         .stdout(|o| o.line("close_range(100, 110, 4) = 0"));
 
@@ -566,7 +546,7 @@ fn test_close_range_cloexec_flag(#[case] gauntlet: Gauntlet) -> Result<()> {
 #[apply(gauntlet_test)]
 fn test_close_range_unshare_flag(#[case] gauntlet: Gauntlet) -> Result<()> {
     gauntlet
-        .run_test_helper("close_range 100 110 2")
+        .helper_sh("close_range 100 110 2")
         .ok()
         .stdout(|o| o.line("close_range(100, 110, 2) = 0"));
 
@@ -581,9 +561,7 @@ fn test_exec_virtual_ancestor_forbidden(#[case] gauntlet: Gauntlet) -> Result<()
 
     // Verify that attempting to execute a virtual ancestor (e.g. virtually a directory)
     // fails with exit code 126 (POSIX shell exit code for "file found but not executable")
-    gauntlet
-        .run_shell_script("/work/a")
-        .exit(EXIT_SHELL_NOT_EXECUTABLE);
+    gauntlet.sh("/work/a").exit(EXIT_SHELL_NOT_EXECUTABLE);
 
     Ok(())
 }
@@ -601,24 +579,16 @@ fn test_rmdir_partial_virtualization(#[case] gauntlet: Gauntlet) -> Result<()> {
         .with_basic_tmp_overlay_mount("/work/outer/inner", |_| Ok(()));
 
     // Create a directory in the inner mount (fully virtualized)
-    gauntlet
-        .run_shell_script("mkdir -p /work/outer/inner/subdir")
-        .ok();
+    gauntlet.sh("mkdir -p /work/outer/inner/subdir").ok();
 
     // Create a file inside
-    gauntlet
-        .run_shell_script("touch /work/outer/inner/subdir/file.txt")
-        .ok();
+    gauntlet.sh("touch /work/outer/inner/subdir/file.txt").ok();
 
     // Remove the file (creates whiteout in inner mount's upper)
-    gauntlet
-        .run_shell_script("rm /work/outer/inner/subdir/file.txt")
-        .ok();
+    gauntlet.sh("rm /work/outer/inner/subdir/file.txt").ok();
 
     // rmdir on the now-empty directory should succeed via virtual rmdir
-    gauntlet
-        .run_shell_script("rmdir /work/outer/inner/subdir")
-        .ok();
+    gauntlet.sh("rmdir /work/outer/inner/subdir").ok();
 
     Ok(())
 }
@@ -633,7 +603,7 @@ fn test_rmdir_fully_virtualized(#[case] gauntlet: Gauntlet) -> Result<()> {
     });
 
     gauntlet
-        .run_shell_script("rm /work/test_dir/file.txt && rmdir /work/test_dir")
+        .sh("rm /work/test_dir/file.txt && rmdir /work/test_dir")
         .ok();
 
     assert!(!gauntlet.upper("/work", "test_dir").exists());
@@ -648,7 +618,7 @@ fn test_rmdir_mount_point_forbidden(#[case] gauntlet: Gauntlet) -> Result<()> {
         gauntlet.with_tmp_bind_mount("/work/mymount", MountMode::DefaultReadWrite, |_| Ok(()));
 
     gauntlet
-        .run_shell_script("rmdir /work/mymount")
+        .sh("rmdir /work/mymount")
         .exit(1)
         .stderr(|e| e.matches("(?i:resource busy)"));
 
@@ -666,7 +636,7 @@ fn test_rmdir_ancestor_of_mount_forbidden(#[case] gauntlet: Gauntlet) -> Result<
     // /work/parent is a virtual ancestor of the /work/parent/child mount
     // rmdir on it should fail with EBUSY
     gauntlet
-        .run_shell_script("rmdir /work/parent")
+        .sh("rmdir /work/parent")
         .exit(1)
         .stderr(|e| e.matches("(?i)resource busy"));
 
@@ -681,13 +651,11 @@ fn test_rename_from_mount_point_forbidden(#[case] gauntlet: Gauntlet) -> Result<
         .with_basic_tmp_overlay_mount("/work/mymount", |_| Ok(()));
 
     // Create a file inside the mount
-    gauntlet
-        .run_shell_script("touch /work/mymount/file.txt")
-        .ok();
+    gauntlet.sh("touch /work/mymount/file.txt").ok();
 
     // Try to rename the mount point itself - should fail with EBUSY
     gauntlet
-        .run_shell_script("mv /work/mymount /work/mymount_renamed")
+        .sh("mv /work/mymount /work/mymount_renamed")
         .exit(1)
         .stderr(|e| e.matches("(?i)resource busy"));
 
@@ -703,11 +671,11 @@ fn test_rename_to_mount_point_allowed(#[case] gauntlet: Gauntlet) -> Result<()> 
         .with_basic_tmp_overlay_mount("/work/mymount", |_| Ok(()));
 
     // Create a file outside the mount
-    gauntlet.run_shell_script("touch /work/other.txt").ok();
+    gauntlet.sh("touch /work/other.txt").ok();
 
     // Renaming INTO a mount point should work (it's just a directory)
     gauntlet
-        .run_shell_script("mv /work/other.txt /work/mymount/other.txt")
+        .sh("mv /work/other.txt /work/mymount/other.txt")
         .ok();
 
     // Verify file is now in the inner mount, and not in the outer mount
@@ -731,11 +699,11 @@ fn test_rename_ancestor_of_mount_forbidden(#[case] gauntlet: Gauntlet) -> Result
         .with_basic_tmp_overlay_mount("/work/parent/child", |_| Ok(()));
 
     // First create the parent directory
-    gauntlet.run_shell_script("mkdir -p /work/parent").ok();
+    gauntlet.sh("mkdir -p /work/parent").ok();
 
     // Try to rename /work/parent (ancestor of mount) - should fail with EBUSY
     gauntlet
-        .run_shell_script("mv /work/parent /work/parent_renamed")
+        .sh("mv /work/parent /work/parent_renamed")
         .exit(1)
         .stderr(|e| e.matches("(?i)resource busy"));
 
@@ -755,7 +723,7 @@ fn test_rename_nonexistent_ancestor_of_mount_forbidden(#[case] gauntlet: Gauntle
     // Try to rename it anyway. Mirage mocks stat() for mount ancestors,
     // so 'mv' will think it exists and proceed to call rename().
     gauntlet
-        .run_shell_script("mv /work/parent /work/parent_renamed")
+        .sh("mv /work/parent /work/parent_renamed")
         .exit(1)
         .stderr(|e| e.matches("(?i)resource busy"));
 
@@ -774,9 +742,7 @@ fn test_unlink_transparent_fallback(mut gauntlet: Gauntlet) -> Result<()> {
     let host_file = host_path.join("file.txt");
     write(&host_file, "content")?;
 
-    gauntlet
-        .run_shell_script(format!("rm {}", host_file.display()))
-        .ok();
+    gauntlet.sh(format!("rm {}", host_file.display())).ok();
 
     assert!(!host_file.exists(), "File should be removed from host");
 
@@ -796,12 +762,10 @@ fn test_unlink_fully_virtualized(#[case] gauntlet: Gauntlet) -> Result<()> {
     // Unlinking a file from lower should create whiteout, not delete from lower
 
     // First verify we can read the file from lower
-    gauntlet
-        .run_shell_script("cat /work/to_be_deleted.txt")
-        .ok();
+    gauntlet.sh("cat /work/to_be_deleted.txt").ok();
 
     // Unlink should create whiteout (hide lower file)
-    gauntlet.run_shell_script("rm /work/to_be_deleted.txt").ok();
+    gauntlet.sh("rm /work/to_be_deleted.txt").ok();
 
     // Verify whiteout was created in upper
     assert!(
@@ -816,9 +780,7 @@ fn test_unlink_fully_virtualized(#[case] gauntlet: Gauntlet) -> Result<()> {
     );
 
     // Verify file is now hidden from guest
-    gauntlet
-        .run_shell_script("cat /work/to_be_deleted.txt")
-        .exit(1);
+    gauntlet.sh("cat /work/to_be_deleted.txt").exit(1);
 
     Ok(())
 }
@@ -835,9 +797,7 @@ fn test_unlink_partial_virtualization(#[case] gauntlet: Gauntlet) -> Result<()> 
         });
 
     // Unlink from guest should create whiteout in INNER mount's upper
-    gauntlet
-        .run_shell_script("rm /work/outer/inner/lower_file.txt")
-        .ok();
+    gauntlet.sh("rm /work/outer/inner/lower_file.txt").ok();
 
     // Verify whiteout was created in inner mount's upper (not main upper)
     assert_eq!(
@@ -869,9 +829,7 @@ fn test_unlink_no_whiteout_for_upper_only_file(#[case] gauntlet: Gauntlet) -> Re
 
     // Create a file in parent_dir via guest (goes to upper)
     let file_path = "/work/parent_dir/upper_file.txt";
-    gauntlet
-        .run_shell_script(format!("echo 'content' > {}", file_path))
-        .ok();
+    gauntlet.sh(format!("echo 'content' > {}", file_path)).ok();
 
     // Verify file exists in upper
     assert!(
@@ -882,7 +840,7 @@ fn test_unlink_no_whiteout_for_upper_only_file(#[case] gauntlet: Gauntlet) -> Re
     );
 
     // Unlink the file
-    gauntlet.run_shell_script(format!("rm {}", file_path)).ok();
+    gauntlet.sh(format!("rm {}", file_path)).ok();
 
     // Verify file is gone
     assert!(
@@ -917,7 +875,7 @@ fn test_unlink_whiteout_across_multiple_lower_layers(#[case] gauntlet: Gauntlet)
     write(gauntlet.upper("/work", "shadowed_file.txt"), "from upper")?;
 
     // Unlink should create whiteout because file exists in lower
-    gauntlet.run_shell_script("rm /work/shadowed_file.txt").ok();
+    gauntlet.sh("rm /work/shadowed_file.txt").ok();
 
     // Whiteout MUST exist because file was shadowing something in lower
     assert!(
@@ -955,7 +913,7 @@ fn test_unlink_whiteout_checks_all_lower_layers(#[case] gauntlet: Gauntlet) -> R
     write(gauntlet.upper("/work", "deep_file.txt"), "from upper")?;
 
     // Unlink should create whiteout because file exists in lower1
-    gauntlet.run_shell_script("rm /work/deep_file.txt").ok();
+    gauntlet.sh("rm /work/deep_file.txt").ok();
 
     // Whiteout MUST exist even though file doesn't exist in lower2 (the "last" lower)
     assert!(
@@ -987,7 +945,7 @@ fn test_write_new_file_in_lower_parent(#[case] gauntlet: Gauntlet) -> Result<()>
     // Create a NEW file in the parent (file doesn't exist in lower)
     let file_path = "/work/parent/new_file.txt";
     gauntlet
-        .run_shell_script(format!("echo 'file content' > {}", file_path))
+        .sh(format!("echo 'file content' > {}", file_path))
         .ok();
 
     // Verify the file was created as a FILE (not a directory) in upper
@@ -1022,23 +980,23 @@ fn test_readdir_whiteout_filtering(#[case] gauntlet: Gauntlet) -> Result<()> {
     write(gauntlet.upper("/work", ".wh.will_be_whiteout.txt"), "")?;
 
     // List directory from guest
-    let result = gauntlet.run_shell_script("ls /work").ok();
+    let result = gauntlet.sh("ls /work").ok();
 
     // visible.txt should appear (from lower, not whiteouted)
     assert!(
-        result.stdout.text.contains("visible.txt"),
+        result.stdout.text().contains("visible.txt"),
         "visible.txt should appear in readdir"
     );
 
     // will_be_whiteout.txt should NOT appear (whiteouted)
     assert!(
-        !result.stdout.text.contains("will_be_whiteout.txt"),
+        !result.stdout.text().contains("will_be_whiteout.txt"),
         "will_be_whiteout.txt should be hidden by whiteout"
     );
 
     // Whiteout marker itself should NOT appear
     assert!(
-        !result.stdout.text.contains(".wh."),
+        !result.stdout.text().contains(".wh."),
         "Whiteout markers should not appear in readdir"
     );
 
@@ -1065,17 +1023,17 @@ fn test_readdir_opaque_directory(#[case] gauntlet: Gauntlet) -> Result<()> {
     )?;
 
     // List directory from guest
-    let result = gauntlet.run_shell_script("ls /work/opaque_dir").ok();
+    let result = gauntlet.sh("ls /work/opaque_dir").ok();
 
     // upper_file.txt should appear
     assert!(
-        result.stdout.text.contains("upper_file.txt"),
+        result.stdout.text().contains("upper_file.txt"),
         "upper_file.txt should appear in opaque dir"
     );
 
     // lower_file.txt should NOT appear (hidden by opaque marker)
     assert!(
-        !result.stdout.text.contains("lower_file.txt"),
+        !result.stdout.text().contains("lower_file.txt"),
         "lower_file.txt should be hidden by opaque marker"
     );
 
@@ -1092,13 +1050,11 @@ fn test_rename_no_whiteout_for_upper_only(#[case] gauntlet: Gauntlet) -> Result<
     });
 
     // Create a file in parent via guest (triggers copy-up of parent to upper)
-    gauntlet
-        .run_shell_script("echo 'content' > /work/parent/file.txt")
-        .ok();
+    gauntlet.sh("echo 'content' > /work/parent/file.txt").ok();
 
     // Rename the file within upper
     gauntlet
-        .run_shell_script("mv /work/parent/file.txt /work/parent/renamed.txt")
+        .sh("mv /work/parent/file.txt /work/parent/renamed.txt")
         .ok();
 
     // Verify rename worked
@@ -1133,9 +1089,7 @@ fn test_rename_whiteout_for_shadowed_file(#[case] gauntlet: Gauntlet) -> Result<
     write(gauntlet.upper("/work", "file.txt"), "upper content")?;
 
     // Rename the file
-    gauntlet
-        .run_shell_script("mv /work/file.txt /work/renamed.txt")
-        .ok();
+    gauntlet.sh("mv /work/file.txt /work/renamed.txt").ok();
 
     // Verify rename worked
     assert!(
@@ -1177,7 +1131,7 @@ fn test_mkdir_transparent_fallback(#[case] gauntlet: Gauntlet) -> Result<()> {
 
     // mkdir in the host path should create on host
     gauntlet
-        .run_shell_script(format!("mkdir -p {}", target_mkdir_path.display()))
+        .sh(format!("mkdir -p {}", target_mkdir_path.display()))
         .ok();
 
     // Verify created on host
@@ -1192,9 +1146,7 @@ fn test_mkdir_fully_virtualized(#[case] gauntlet: Gauntlet) -> Result<()> {
     let gauntlet = gauntlet.with_basic_tmp_overlay_mount("/work", |_| Ok(()));
 
     // mkdir in virtualized space should create in upper
-    gauntlet
-        .run_shell_script("mkdir -p /work/virtual_dir/sub")
-        .ok();
+    gauntlet.sh("mkdir -p /work/virtual_dir/sub").ok();
 
     // Verify created in upper (not host root)
     assert!(
@@ -1226,9 +1178,7 @@ fn test_mkdir_partial_virtualization(#[case] gauntlet: Gauntlet) -> Result<()> {
         .with_basic_tmp_overlay_mount("/work/outer/inner", |_| Ok(()));
 
     // mkdir in inner mount should create in inner mount's upper
-    gauntlet
-        .run_shell_script("mkdir -p /work/outer/inner/nested")
-        .ok();
+    gauntlet.sh("mkdir -p /work/outer/inner/nested").ok();
 
     let expected_path = gauntlet.upper("/work/outer/inner", "nested");
 
@@ -1246,7 +1196,7 @@ fn test_mkdir_partial_virtualization(#[case] gauntlet: Gauntlet) -> Result<()> {
 fn test_nested_fork_chain(#[case] gauntlet: Gauntlet) -> Result<()> {
     // Nested shell with command substitution and pipes
     gauntlet
-        .run_shell_script("sh -c \"sh -c 'echo nested_fork | cat' | grep nested\"")
+        .sh("sh -c \"sh -c 'echo nested_fork | cat' | grep nested\"")
         .ok();
 
     Ok(())
@@ -1260,12 +1210,12 @@ fn test_rename_cross_mount(#[case] gauntlet: Gauntlet) -> Result<()> {
         .with_basic_tmp_overlay_mount("/work/extra", |_| Ok(()));
 
     // Create file in first location
-    gauntlet.run_shell_script("touch /work/source.txt").ok();
+    gauntlet.sh("touch /work/source.txt").ok();
 
     // Rename to different mount (in same parent)
     // /work/source.txt -> /work/extra/target.txt
     gauntlet
-        .run_shell_script("mv /work/source.txt /work/extra/target.txt")
+        .sh("mv /work/source.txt /work/extra/target.txt")
         .ok();
 
     // Verify file moved to extra mount's upper
@@ -1297,7 +1247,7 @@ fn test_rename_transparent_to_virtual(mut gauntlet: Gauntlet) -> Result<()> {
 
     // Rename from transparent passthrough to virtualized overlay
     gauntlet
-        .run_shell_script(format!("mv {} /work/target.txt", source_path.display()))
+        .sh(format!("mv {} /work/target.txt", source_path.display()))
         .ok();
 
     // Verify file is now in /work's upper layer
@@ -1326,9 +1276,7 @@ fn test_stat_transparent_fallback(mut gauntlet: Gauntlet) -> Result<()> {
     write(&host_file, "content")?;
 
     // stat on transparent path should work (host handles it)
-    gauntlet
-        .run_shell_script(format!("stat {}", host_file.display()))
-        .ok();
+    gauntlet.sh(format!("stat {}", host_file.display())).ok();
 
     Ok(())
 }
@@ -1339,10 +1287,10 @@ fn test_stat_fully_virtualized(#[case] gauntlet: Gauntlet) -> Result<()> {
     let gauntlet = gauntlet.with_basic_tmp_overlay_mount("/work", |_| Ok(()));
 
     // Create file in virtualized space
-    gauntlet.run_shell_script("touch /work/stat_test.txt").ok();
+    gauntlet.sh("touch /work/stat_test.txt").ok();
 
     // stat should work on virtualized path (use ls -l as portable alternative)
-    gauntlet.run_shell_script("ls -l /work/stat_test.txt").ok();
+    gauntlet.sh("ls -l /work/stat_test.txt").ok();
 
     Ok(())
 }
@@ -1355,14 +1303,10 @@ fn test_stat_partial_virtualization(#[case] gauntlet: Gauntlet) -> Result<()> {
         .with_basic_tmp_overlay_mount("/work/outer/inner", |_| Ok(()));
 
     // Create file in inner mount
-    gauntlet
-        .run_shell_script("touch /work/outer/inner/file.txt")
-        .ok();
+    gauntlet.sh("touch /work/outer/inner/file.txt").ok();
 
     // ls -l should work
-    gauntlet
-        .run_shell_script("ls -l /work/outer/inner/file.txt")
-        .ok();
+    gauntlet.sh("ls -l /work/outer/inner/file.txt").ok();
 
     Ok(())
 }
@@ -1384,7 +1328,7 @@ fn test_readdir_partial_virtualization(#[case] gauntlet: Gauntlet) -> Result<()>
 
     // readdir should show merged contents from both layers
     gauntlet
-        .run_shell_script("ls /work/mount1/")
+        .sh("ls /work/mount1/")
         .ok()
         .stdout(|o| o.contains_all(&["lower_file.txt", "upper_file.txt"]));
 
@@ -1399,7 +1343,7 @@ fn test_readdir_transparent_fallback(#[case] mut gauntlet: Gauntlet) -> Result<(
     write(host_path.join("host_file.txt"), "host")?;
 
     gauntlet
-        .run_shell_script(format!("ls {}", host_path.display()))
+        .sh(format!("ls {}", host_path.display()))
         .ok()
         .stdout(|o| o.contains("host_file.txt"));
 
@@ -1414,9 +1358,7 @@ fn test_chmod_on_lower_file(#[case] gauntlet: Gauntlet) -> Result<()> {
         Ok(())
     });
 
-    gauntlet
-        .run_shell_script("chmod 600 /work/read_only.txt")
-        .ok();
+    gauntlet.sh("chmod 600 /work/read_only.txt").ok();
 
     assert_eq!(
         gauntlet.upper("/work", "read_only.txt").metadata()?.mode(),
@@ -1443,13 +1385,11 @@ fn test_recursive_rm(#[case] gauntlet: Gauntlet) -> Result<()> {
     });
 
     // Use absolute paths to bypass CWD issues in nested tools
-    gauntlet
-        .run_shell_script("rm /work/existing_dir/file.txt")
-        .ok();
+    gauntlet.sh("rm /work/existing_dir/file.txt").ok();
 
     // Test rmdir on directory containing only a whiteout
     // Use rm -r which uses unlinkat with AT_REMOVEDIR
-    gauntlet.run_shell_script("rm -r /work/existing_dir").ok();
+    gauntlet.sh("rm -r /work/existing_dir").ok();
 
     assert!(!gauntlet.upper("/work", "existing_dir/file.txt").is_file());
     assert!(!gauntlet.upper("/work", "existing_dir").is_dir());
@@ -1470,9 +1410,7 @@ fn test_append_mode(#[case] gauntlet: Gauntlet) -> Result<()> {
         Ok(())
     });
 
-    gauntlet
-        .run_shell_script("echo ' - append' >> /work/read_only.txt")
-        .ok();
+    gauntlet.sh("echo ' - append' >> /work/read_only.txt").ok();
 
     assert_eq!(
         read_to_string(gauntlet.upper("/work", "read_only.txt"))?,
@@ -1497,11 +1435,11 @@ fn test_whiteout_resurrection(#[case] gauntlet: Gauntlet) -> Result<()> {
         Ok(())
     });
 
-    gauntlet.run_shell_script("rm /work/read_only.txt").ok();
+    gauntlet.sh("rm /work/read_only.txt").ok();
     assert!(gauntlet.upper("/work", ".wh.read_only.txt").is_file());
 
     gauntlet
-        .run_shell_script("echo -n 'resurrected' > /work/read_only.txt")
+        .sh("echo -n 'resurrected' > /work/read_only.txt")
         .ok();
 
     assert!(!gauntlet.upper("/work", ".wh.read_only.txt").exists());
@@ -1529,15 +1467,13 @@ fn test_stat_consistency(#[case] gauntlet: Gauntlet) -> Result<()> {
 
     // Read size from lower
     gauntlet
-        .run_shell_script("test $(stat -c %s /work/read_only.txt) -eq 14")
+        .sh("test $(stat -c %s /work/read_only.txt) -eq 14")
         .ok();
 
     // Modify and check new size
+    gauntlet.sh("echo 'new content' > /work/read_only.txt").ok();
     gauntlet
-        .run_shell_script("echo 'new content' > /work/read_only.txt")
-        .ok();
-    gauntlet
-        .run_shell_script("test $(stat -c %s /work/read_only.txt) -eq 12")
+        .sh("test $(stat -c %s /work/read_only.txt) -eq 12")
         .ok();
 
     Ok(())
@@ -1547,13 +1483,9 @@ fn test_stat_consistency(#[case] gauntlet: Gauntlet) -> Result<()> {
 fn test_deep_nesting(#[case] gauntlet: Gauntlet) -> Result<()> {
     let gauntlet = gauntlet.with_basic_tmp_overlay_mount("/work", |_| Ok(()));
 
-    gauntlet.run_shell_script("mkdir -p /work/a/b/c/d/e").ok();
-    gauntlet
-        .run_shell_script("touch /work/a/b/c/d/e/anchor")
-        .ok();
-    gauntlet
-        .run_shell_script("stat -c %n /work/a/b/c/d/e/anchor")
-        .ok();
+    gauntlet.sh("mkdir -p /work/a/b/c/d/e").ok();
+    gauntlet.sh("touch /work/a/b/c/d/e/anchor").ok();
+    gauntlet.sh("stat -c %n /work/a/b/c/d/e/anchor").ok();
 
     assert!(gauntlet.upper("/work", "a/b/c/d/e/anchor").is_file());
 
@@ -1565,7 +1497,7 @@ fn test_batch_operations(#[case] gauntlet: Gauntlet) -> Result<()> {
     let gauntlet = gauntlet.with_basic_tmp_overlay_mount("/work", |_| Ok(()));
 
     gauntlet
-        .run_shell_script("for i in $(seq 1 20); do touch /work/file_$i.txt; done")
+        .sh("for i in $(seq 1 20); do touch /work/file_$i.txt; done")
         .ok();
 
     for i in 1..=20 {
@@ -1578,9 +1510,7 @@ fn test_batch_operations(#[case] gauntlet: Gauntlet) -> Result<()> {
     }
 
     gauntlet
-        .run_shell_script(
-            "for i in $(seq 1 10); do echo -n \"mutation_$i\" > /work/file_$i.txt; done",
-        )
+        .sh("for i in $(seq 1 10); do echo -n \"mutation_$i\" > /work/file_$i.txt; done")
         .ok();
 
     for i in 1..=10 {
@@ -1612,7 +1542,7 @@ fn test_command_substitution(#[case] gauntlet: Gauntlet) -> Result<()> {
     let gauntlet = gauntlet.with_basic_tmp_overlay_mount("/work", |_| Ok(()));
 
     gauntlet
-        .run_shell_script("echo -n $(echo -n hello | tr a-z A-Z) > /work/caps.txt")
+        .sh("echo -n $(echo -n hello | tr a-z A-Z) > /work/caps.txt")
         .ok();
 
     let content = read_to_string(gauntlet.upper("/work", "caps.txt"))?;
@@ -1634,10 +1564,8 @@ fn test_cross_layer_symlink(#[case] gauntlet: Gauntlet) -> Result<()> {
         Ok(())
     });
 
-    gauntlet
-        .run_shell_script("ln -s /work/read_only.txt /work/link")
-        .ok();
-    gauntlet.run_shell_script("grep immutable /work/link").ok();
+    gauntlet.sh("ln -s /work/read_only.txt /work/link").ok();
+    gauntlet.sh("grep immutable /work/link").ok();
 
     let target = read_link(gauntlet.upper("/work", "link"))?;
     assert_eq!(&*target.to_string_lossy(), "/work/read_only.txt");
@@ -1649,13 +1577,9 @@ fn test_cross_layer_symlink(#[case] gauntlet: Gauntlet) -> Result<()> {
 fn test_rename_between_upper_dirs(#[case] gauntlet: Gauntlet) -> Result<()> {
     let gauntlet = gauntlet.with_basic_tmp_overlay_mount("/work", |_| Ok(()));
 
-    gauntlet
-        .run_shell_script("mkdir /work/dir1 /work/dir2")
-        .ok();
-    gauntlet.run_shell_script("touch /work/dir1/item").ok();
-    gauntlet
-        .run_shell_script("mv /work/dir1/item /work/dir2/item_moved")
-        .ok();
+    gauntlet.sh("mkdir /work/dir1 /work/dir2").ok();
+    gauntlet.sh("touch /work/dir1/item").ok();
+    gauntlet.sh("mv /work/dir1/item /work/dir2/item_moved").ok();
 
     assert!(!gauntlet.upper("/work", "dir1/item").exists());
     assert!(gauntlet.upper("/work", "dir1").is_dir());
@@ -1672,7 +1596,7 @@ fn test_env_propagation(#[case] gauntlet: Gauntlet) -> Result<()> {
     let gauntlet = gauntlet.with_basic_tmp_overlay_mount("/work", |_| Ok(()));
 
     gauntlet
-        .run_shell_script("export TEST_VAR=mirage; echo $TEST_VAR > /work/env.txt")
+        .sh("export TEST_VAR=mirage; echo $TEST_VAR > /work/env.txt")
         .ok();
 
     let content = read_to_string(gauntlet.upper("/work", "env.txt"))?;
@@ -1683,9 +1607,9 @@ fn test_env_propagation(#[case] gauntlet: Gauntlet) -> Result<()> {
 
 #[apply(gauntlet_test)]
 fn test_conditional_execution(#[case] gauntlet: Gauntlet) -> Result<()> {
-    gauntlet.run_shell_script("true && ! false").ok();
+    gauntlet.sh("true && ! false").ok();
 
-    gauntlet.run_shell_script("false").exit(1);
+    gauntlet.sh("false").exit(1);
 
     Ok(())
 }
@@ -1701,9 +1625,7 @@ fn test_cwd_priority(#[case] gauntlet: Gauntlet) -> Result<()> {
 
     // sh does: chdir("/work/existing_dir"), then open("file.txt").
     // Mirage must resolve "file.txt" relative to "/work/existing_dir".
-    gauntlet
-        .run_shell_script("cd /work/existing_dir && cat file.txt")
-        .ok();
+    gauntlet.sh("cd /work/existing_dir && cat file.txt").ok();
 
     Ok(())
 }
@@ -1722,7 +1644,7 @@ fn test_read_only_enforcement(#[case] gauntlet: Gauntlet) -> Result<()> {
     // We expect "Read-only file system" (EROFS) or "Permission denied" (EACCES) depending on how VFS handles it.
     // Mirage VFS likely returns EROFS for write on RO mount.
     gauntlet
-        .run_shell_script("cp /etc/os-release /work/ro_mount/ro_file.txt")
+        .sh("cp /etc/os-release /work/ro_mount/ro_file.txt")
         .exit(1)
         // FIXME: Actually test for exactly the output we expect,
         // FIXME: possibly parameterizing per OS standard behaviour,
@@ -1741,10 +1663,8 @@ fn test_rmdir_logical_empty(#[case] gauntlet: Gauntlet) -> Result<()> {
     let gauntlet = gauntlet.with_basic_tmp_overlay_mount("/work", |_| Ok(()));
 
     // 1. Create a dir with a file
-    gauntlet.run_shell_script("mkdir /work/logical_empty").ok();
-    gauntlet
-        .run_shell_script("touch /work/logical_empty/victim")
-        .ok();
+    gauntlet.sh("mkdir /work/logical_empty").ok();
+    gauntlet.sh("touch /work/logical_empty/victim").ok();
 
     // FIXME: Given the above initialization, the file obviously
     // FIXME: starts its life in the upper layer, hence this does NOT
@@ -1752,12 +1672,10 @@ fn test_rmdir_logical_empty(#[case] gauntlet: Gauntlet) -> Result<()> {
     // FIXME: is creation and then immediate removal of a file in upper.
     // FIXME: Rewrite test to actually correctly verify "logical empty" behavior.
     // 2. Delete the file (creates a physical entry in upper)
-    gauntlet
-        .run_shell_script("rm /work/logical_empty/victim")
-        .ok();
+    gauntlet.sh("rm /work/logical_empty/victim").ok();
 
     // 3. rmdir the parent. Physically it contains "victim", but logically it's empty.
-    gauntlet.run_shell_script("rmdir /work/logical_empty").ok();
+    gauntlet.sh("rmdir /work/logical_empty").ok();
 
     assert!(!gauntlet.upper("/work", "logical_empty").exists());
 
@@ -1773,13 +1691,11 @@ fn test_rmdir_fails_on_truly_nonempty(#[case] gauntlet: Gauntlet) -> Result<()> 
     let gauntlet = gauntlet.with_basic_tmp_overlay_mount("/work", |_| Ok(()));
 
     // Create a directory with real files (not whiteouts)
-    gauntlet.run_shell_script("mkdir /work/real_dir").ok();
-    gauntlet
-        .run_shell_script("touch /work/real_dir/real_file.txt")
-        .ok();
+    gauntlet.sh("mkdir /work/real_dir").ok();
+    gauntlet.sh("touch /work/real_dir/real_file.txt").ok();
 
     // Try to rmdir without deleting the file first - should fail with ENOTEMPTY
-    gauntlet.run_shell_script("rmdir /work/real_dir").exit(1);
+    gauntlet.sh("rmdir /work/real_dir").exit(1);
 
     // Directory should still exist
     assert!(gauntlet.upper("/work", "real_dir").is_dir());
@@ -1798,22 +1714,18 @@ fn test_virtual_rmdir_success_path(#[case] gauntlet: Gauntlet) -> Result<()> {
     // Create a directory in lower layer
     // FIXME: No it does not, it creates it in the upper layer (obviously).
     // FIXME: Use overlay initializer on an empty overlay mount above instead
-    gauntlet.run_shell_script("mkdir /work/lower_only_dir").ok();
+    gauntlet.sh("mkdir /work/lower_only_dir").ok();
 
     // Create a file inside it (this goes to upper since it's a new file)
-    gauntlet
-        .run_shell_script("touch /work/lower_only_dir/file.txt")
-        .ok();
+    gauntlet.sh("touch /work/lower_only_dir/file.txt").ok();
 
     // Remove the file (creates whiteout)
     // FIXME: Does not create a whiteout since the file is in the upper layer only
     // FIXME: Obviously just removes the file from upper so the rmdir below tests nothing
-    gauntlet
-        .run_shell_script("rm /work/lower_only_dir/file.txt")
-        .ok();
+    gauntlet.sh("rm /work/lower_only_dir/file.txt").ok();
 
     // Now rmdir should succeed via virtual rmdir (cleans whiteout)
-    gauntlet.run_shell_script("rmdir /work/lower_only_dir").ok();
+    gauntlet.sh("rmdir /work/lower_only_dir").ok();
 
     // FIXME: Add more verifications for actual exact state expected
 
@@ -1823,12 +1735,12 @@ fn test_virtual_rmdir_success_path(#[case] gauntlet: Gauntlet) -> Result<()> {
 #[apply(gauntlet_test)]
 fn test_invalid_fd_returns_ebadf(#[case] gauntlet: Gauntlet) -> Result<()> {
     gauntlet
-        .run_test_helper("ebadf openat")
+        .helper_sh("ebadf openat")
         .ok()
         .stdout(|o| o.contains("openat EBADF: success"));
 
     gauntlet
-        .run_test_helper("ebadf unlinkat")
+        .helper_sh("ebadf unlinkat")
         .ok()
         .stdout(|o| o.contains("unlinkat EBADF: success"));
 
@@ -1846,24 +1758,24 @@ fn test_stat_bind_mount_ancestors(#[case] gauntlet: Gauntlet) -> Result<()> {
 
     // File should exist
     gauntlet
-        .run_shell_script("ls -l /work/child_a/grandchild_b/file.txt")
+        .sh("ls -l /work/child_a/grandchild_b/file.txt")
         .ok()
         .stdout(|o| o.contains("file.txt"));
 
     // Directory listing should work (virtual ancestors)
     gauntlet
-        .run_shell_script("ls -ld /work/child_a/grandchild_b")
+        .sh("ls -ld /work/child_a/grandchild_b")
         .ok()
         .stdout(|o| o.contains("grandchild_b"));
 
     gauntlet
-        .run_shell_script("ls -ld /work/child_a")
+        .sh("ls -ld /work/child_a")
         .ok()
         .stdout(|o| o.contains("child_a"));
 
     // /work is also a virtual ancestor - should be listable
     gauntlet
-        .run_shell_script("ls -ld /work")
+        .sh("ls -ld /work")
         .ok()
         .stdout(|o| o.contains("work"));
 
@@ -1880,24 +1792,24 @@ fn test_stat_overlay_mount_ancestors(#[case] gauntlet: Gauntlet) -> Result<()> {
 
     // File should exist
     gauntlet
-        .run_shell_script("ls -l /work/child_a/grandchild_b/file.txt")
+        .sh("ls -l /work/child_a/grandchild_b/file.txt")
         .ok()
         .stdout(|o| o.contains("file.txt"));
 
     // Directory listing should work (virtual ancestors)
     gauntlet
-        .run_shell_script("ls -ld /work/child_a/grandchild_b")
+        .sh("ls -ld /work/child_a/grandchild_b")
         .ok()
         .stdout(|o| o.contains("grandchild_b"));
 
     gauntlet
-        .run_shell_script("ls -ld /work/child_a")
+        .sh("ls -ld /work/child_a")
         .ok()
         .stdout(|o| o.contains("child_a"));
 
     // /work is also a virtual ancestor - should be listable
     gauntlet
-        .run_shell_script("ls -ld /work")
+        .sh("ls -ld /work")
         .ok()
         .stdout(|o| o.contains("work"));
 
@@ -1907,7 +1819,7 @@ fn test_stat_overlay_mount_ancestors(#[case] gauntlet: Gauntlet) -> Result<()> {
 #[apply(gauntlet_test)]
 fn test_direct_command(#[case] gauntlet: Gauntlet) -> Result<()> {
     gauntlet
-        .run_command("/bin/ls", vec!["-la", "/"])
+        .cmd("/bin/ls", vec!["-la", "/"])
         .ok()
         .stdout(|o| o.contains_all(&["bin", "etc"]));
 
@@ -1921,26 +1833,24 @@ fn test_ls_root_with_extra_mount(#[case] gauntlet: Gauntlet) -> Result<()> {
 
     // 1. Verify ls / sees the virtual ancestor .mirage
     gauntlet
-        .run_command("/bin/ls", vec!["-1a", "/"])
+        .cmd("/bin/ls", vec!["-1a", "/"])
         .ok()
         .stdout(|o| o.contains_all(&[".mirage", "bin", "etc"]));
 
     // 2. Verify ls /.mirage sees the mount point etc
     gauntlet
-        .run_command("/bin/ls", vec!["-1", "/.mirage"])
+        .cmd("/bin/ls", vec!["-1", "/.mirage"])
         .ok()
         .stdout(|o| o.contains("etc"));
 
     // 3. Verify ls /.mirage/etc sees the contents of etc
     gauntlet
-        .run_command("/bin/ls", vec!["-1", "/.mirage/etc"])
+        .cmd("/bin/ls", vec!["-1", "/.mirage/etc"])
         .ok()
         .stdout(|o| o.contains("hostname"));
 
     // 4. Verify cat /.mirage/etc/hostname reads a regular file through the mount
-    gauntlet
-        .run_command("/bin/cat", vec!["/.mirage/etc/hostname"])
-        .ok();
+    gauntlet.cmd("/bin/cat", vec!["/.mirage/etc/hostname"]).ok();
 
     Ok(())
 }
@@ -1957,9 +1867,7 @@ fn test_fstat_on_overlay_file(#[case] gauntlet: Gauntlet) -> Result<()> {
     });
 
     // fstat should work - opens the file via openat, then calls fstat on the fd
-    let result = gauntlet
-        .run_test_helper("fstat /work/fstat_target.txt")
-        .ok();
+    let result = gauntlet.helper_sh("fstat /work/fstat_target.txt").ok();
 
     // Verify the stat output shows the correct file
     result.stdout(|o| o.contains("fstat").contains("mode="));
@@ -1976,12 +1884,10 @@ fn test_fstat_after_copy_up(#[case] gauntlet: Gauntlet) -> Result<()> {
     });
 
     // Modify the file to trigger copy-up
-    gauntlet
-        .run_shell_script("echo 'modified' > /work/to_copy_up.txt")
-        .ok();
+    gauntlet.sh("echo 'modified' > /work/to_copy_up.txt").ok();
 
     // fstat should still work on the copied-up file
-    let result = gauntlet.run_test_helper("fstat /work/to_copy_up.txt").ok();
+    let result = gauntlet.helper_sh("fstat /work/to_copy_up.txt").ok();
 
     result.stdout(|o| o.contains("fstat").contains("mode="));
 
@@ -2001,7 +1907,7 @@ fn test_fstat_on_virtual_ancestor(#[case] gauntlet: Gauntlet) -> Result<()> {
 
     // /work/child_a is a virtual ancestor - open returns synthetic fd
     // fstat on that fd should return synthetic stat data
-    let result = gauntlet.run_test_helper("fstat /work/child_a").ok();
+    let result = gauntlet.helper_sh("fstat /work/child_a").ok();
 
     result.stdout(|o| o.contains("fstat").contains("mode="));
 
@@ -2036,9 +1942,7 @@ fn test_mkdir_rmdir_cycle(#[case] gauntlet: Gauntlet) -> Result<()> {
     for iteration in 1..=3 {
         // mkdir should trigger copy-up of test_cycle_parent to upper,
         // then create test_lock inside it in upper layer
-        gauntlet
-            .run_shell_script(format!("mkdir {}", lock_dir))
-            .ok();
+        gauntlet.sh(format!("mkdir {}", lock_dir)).ok();
 
         // Verify the lock directory was created in upper layer
         assert!(
@@ -2053,7 +1957,7 @@ fn test_mkdir_rmdir_cycle(#[case] gauntlet: Gauntlet) -> Result<()> {
         let owner_file = format!("{}/owner", lock_dir);
         let expected_content = format!("content{}", iteration);
         gauntlet
-            .run_shell_script(format!("echo '{}' > {}", expected_content, owner_file))
+            .sh(format!("echo '{}' > {}", expected_content, owner_file))
             .ok();
         let owner_path = gauntlet.upper("/work", "test_cycle_parent/test_lock/owner");
         assert!(
@@ -2071,7 +1975,7 @@ fn test_mkdir_rmdir_cycle(#[case] gauntlet: Gauntlet) -> Result<()> {
         );
 
         // Remove the file from inside test_lock
-        gauntlet.run_shell_script(format!("rm {}", owner_file)).ok();
+        gauntlet.sh(format!("rm {}", owner_file)).ok();
         assert!(
             !gauntlet
                 .upper("/work", "test_cycle_parent/test_lock/owner")
@@ -2089,9 +1993,7 @@ fn test_mkdir_rmdir_cycle(#[case] gauntlet: Gauntlet) -> Result<()> {
         );
 
         // rmdir should succeed
-        gauntlet
-            .run_shell_script(format!("rmdir {}", lock_dir))
-            .ok();
+        gauntlet.sh(format!("rmdir {}", lock_dir)).ok();
 
         // Verify the directory was removed
         assert!(

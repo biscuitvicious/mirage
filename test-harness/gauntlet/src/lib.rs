@@ -1,5 +1,5 @@
 pub use alpine::{Alpine, AlpineTar};
-pub use command::{CommandInvocation, Run};
+pub use command::{CommandInvocation, Exec};
 pub use mount::{
     AutoTmpOverlayLayerSpec, Mount, MountImplementation, MountMode, OverlayInspector, OverlayLayer,
     OverlayLayerImplementation, OverlayLayerKind,
@@ -583,33 +583,33 @@ impl<'a> Gauntlet<'a> {
             .expect("Should have an Alpine root dir")
     }
 
-    pub fn run_shell_script(&'a self, script: impl AsRef<str>) -> CommandStatusInspector<'a> {
-        self.run(Run::shell_script(script.as_ref()))
+    pub fn sh(&'a self, script: impl AsRef<str>) -> CommandStatusInspector<'a> {
+        self.run(Exec::sh(script))
     }
 
-    pub fn run_test_helper(&'a self, args: impl AsRef<str>) -> CommandStatusInspector<'a> {
-        self.run(Run::test_helper(&self.env.test_helper, args.as_ref()))
-    }
-
-    pub fn run_test_helper_cmd(&'a self, args: &[impl AsRef<str>]) -> CommandStatusInspector<'a> {
-        self.run(Run::test_helper_cmd(&self.env.test_helper, args))
-    }
-
-    pub fn run_command(
+    pub fn cmd(
         &'a self,
         cmd: impl AsRef<str>,
         args: Vec<impl AsRef<str>>,
     ) -> CommandStatusInspector<'a> {
-        self.run(Run::command(cmd, args))
+        self.run(Exec::cmd(cmd, args))
     }
 
-    pub fn run(&'a self, run: Run) -> CommandStatusInspector<'a> {
+    pub fn helper_sh(&'a self, args: impl AsRef<str>) -> CommandStatusInspector<'a> {
+        self.run(Exec::helper_sh(&self.env.test_helper, args))
+    }
+
+    pub fn helper_cmd(&'a self, args: &[impl AsRef<str>]) -> CommandStatusInspector<'a> {
+        self.run(Exec::helper_cmd(&self.env.test_helper, args))
+    }
+
+    pub fn run(&'a self, exec: Exec) -> CommandStatusInspector<'a> {
         let run_tmp_dir = self.tmp.create_run_dir();
 
         let invocation = CommandInvocation {
             run_tmp_dir,
             mirage_cmd_path: self.env.mirage_cmd_path.clone(),
-            run,
+            exec,
             mounts: self.mounts.iter().collect(),
         };
 

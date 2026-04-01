@@ -100,7 +100,7 @@ fn test_stress_heavy_filesystem(#[case] gauntlet: Gauntlet) -> Result<()> {
         .replace("{STRESS_WORKERS}", &STRESS_WORKERS.to_string())
         .replace("{NUM_BASE_FILES}", &NUM_BASE_FILES.to_string());
 
-    gauntlet.run_shell_script(&script).ok();
+    gauntlet.sh(&script).ok();
 
     let overlay = gauntlet.overlay("/work");
 

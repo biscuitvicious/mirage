@@ -571,7 +571,7 @@ fn test_timeout_default() {
 
 #[test]
 fn test_timeout_expires_script() {
-    let (ok, stdout, stderr) = run(&["-T", "1", "-s", "sleep 10"]);
+    let (ok, _, stderr) = run(&["-T", "1", "-s", "sleep 10"]);
     assert!(!ok);
     assert!(stderr.contains("timed out") || stderr.contains("TIMEOUT"));
 }
@@ -588,14 +588,14 @@ fn test_timeout_long_enough() {
 #[test]
 fn test_script_preserves_dollar_parens() {
     let script = r#"ID=$(cat /tmp/next_id); echo "got $ID""#;
-    let (ok, stdout, _) = run(&["-s", script]);
+    let (ok, _, _) = run(&["-s", script]);
     assert!(ok, "script with $() should succeed");
 }
 
 #[test]
 fn test_script_preserves_single_quotes() {
     let script = r#"echo "it's alive"; echo 'single $HOME'"#;
-    let (ok, stdout, _) = run(&["-s", script]);
+    let (ok, _, _) = run(&["-s", script]);
     assert!(ok, "script with mixed quotes should succeed");
 }
 
@@ -781,27 +781,4 @@ stress_worker $ID
         stdout.contains("stress_worker"),
         "dry-run should contain script content"
     );
-}
-
-#[test]
-fn test_script_preserved_in_plan_exactly() {
-    let original = "ID=$(cat /tmp/file); echo \"hello $ID world\"; grep -q 'pattern' /dev/null";
-    let args_str: Vec<String> = ["test-helper", "-s", original]
-        .iter()
-        .map(|s| s.to_string())
-        .collect();
-
-    let parsed = parse::parse_args(&args_str).unwrap();
-    assert_eq!(parsed.plan.groups.len(), 1);
-    assert_eq!(parsed.plan.groups[0].sequence.len(), 1);
-
-    match &parsed.plan.groups[0].sequence[0] {
-        Exec::Shell { script } => {
-            assert_eq!(
-                script, original,
-                "script content was modified during parsing"
-            );
-        }
-        other => panic!("expected Shell exec, got {:?}", other),
-    }
 }

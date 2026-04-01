@@ -1,6 +1,5 @@
 use anyhow::{Context, Result, bail};
 use clap::{ArgAction, CommandFactory, FromArgMatches, Parser};
-use std::time::Duration;
 
 use crate::plan::{Exec, Group, Plan};
 use crate::routines::Routine;

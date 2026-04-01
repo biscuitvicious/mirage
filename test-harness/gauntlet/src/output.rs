@@ -1,15 +1,17 @@
-use crate::{Mount, MountImplementation, OverlayInspector, command::Run};
-
-use anyhow::Result;
+use anyhow::{Context, Result};
 use regex::Regex;
 use std::{
     collections::HashMap,
     fmt::Display,
+    fs::read_to_string,
     iter::chain,
     path::{Path, PathBuf},
+    sync::OnceLock,
 };
 
 use util::format::{quote_shell_arg, quote_shell_args, truncate, truncating_join};
+
+use crate::{Mount, MountImplementation, OverlayInspector, command::Exec};
 
 #[must_use = "Command exit status must be verified with .ok(), .err(), or .exit()"]
 #[derive(Clone, Debug)]
@@ -160,7 +162,7 @@ impl<'a> OutputContent<'a> {
 
 #[derive(Clone, Debug)]
 pub struct CommandResultInspector<'a> {
-    pub options: Run,
+    pub exec: Exec,
     pub mounts: Vec<&'a Mount>,
     pub envs: HashMap<String, String>,
     pub command: String,
@@ -192,8 +194,8 @@ impl<'a> CommandResultInspector<'a> {
     fn format_run(&self) -> String {
         let formatted_run = truncating_join(
             chain(
-                Some(self.options.cmd.clone()),
-                self.options.args.iter().map(quote_shell_arg),
+                Some(self.exec.cmd.clone()),
+                self.exec.args.iter().map(quote_shell_arg),
             ),
             " ",
             Self::MAX_RUN_LENGTH,
@@ -316,13 +318,13 @@ impl<'a> CommandResultInspector<'a> {
     fn mounts(&'a self) -> Vec<&'a Mount> {
         chain(
             self.mounts.clone(),
-            self.options.mounts.iter().collect::<Vec<_>>(),
+            self.exec.mounts.iter().collect::<Vec<_>>(),
         )
         .collect::<Vec<_>>()
     }
 
     pub fn contains(self, substring: &str) -> Self {
-        if !(self.stdout.text.contains(substring) || self.stderr.text.contains(substring)) {
+        if !(self.stdout.text().contains(substring) || self.stderr.text().contains(substring)) {
             panic!(
                 "Expected output to contain {:?}, but neither stdout nor stderr contained it\n{}",
                 substring, self,
@@ -336,7 +338,7 @@ impl<'a> CommandResultInspector<'a> {
         let missing = substrings
             .iter()
             .filter(|&&value| {
-                !(self.stdout.text.contains(value) || self.stderr.text.contains(value))
+                !(self.stdout.text().contains(value) || self.stderr.text().contains(value))
             })
             .collect::<Vec<_>>();
 
@@ -353,7 +355,9 @@ impl<'a> CommandResultInspector<'a> {
     pub fn contains_any(self, substrings: &[&str]) -> Self {
         let found = substrings
             .iter()
-            .filter(|&&value| self.stdout.text.contains(value) || self.stderr.text.contains(value))
+            .filter(|&&value| {
+                self.stdout.text().contains(value) || self.stderr.text().contains(value)
+            })
             .collect::<Vec<_>>();
 
         if found.is_empty() {
@@ -367,10 +371,10 @@ impl<'a> CommandResultInspector<'a> {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct OutputInspector {
     pub label: String,
-    pub text: String,
+    pub text: OnceLock<String>,
     pub path: PathBuf,
 }
 
@@ -381,21 +385,30 @@ impl Display for OutputInspector {
 }
 
 impl OutputInspector {
-    pub fn new(
-        label: impl Into<String>,
-        text: impl Into<String>,
-        path: impl Into<PathBuf>,
-    ) -> Self {
+    pub fn new(label: impl Into<String>, path: impl Into<PathBuf>) -> Self {
         Self {
             label: label.into(),
-            text: text.into(),
+            text: OnceLock::new(),
             path: path.into(),
         }
     }
 
+    pub fn text(&self) -> &str {
+        &self.text.get_or_init(|| {
+            read_to_string(&self.path)
+                .with_context(|| {
+                    format!(
+                        "Should be able to read output file: {}",
+                        self.path.display()
+                    )
+                })
+                .unwrap()
+        })
+    }
+
     /// Provides a categorized view of the output content.
     pub fn content(&self) -> OutputContent<'_> {
-        OutputContent::new(&self.text)
+        OutputContent::new(&self.text())
     }
 
     pub fn line(&self) -> &str {
@@ -424,7 +437,7 @@ impl OutputInspector {
     pub fn captures(&self, regex: &str) -> Vec<Vec<&str>> {
         Regex::new(regex)
             .unwrap_or_else(|_| panic!("Invalid regex: {:?}", regex))
-            .captures_iter(&self.text)
+            .captures_iter(self.text())
             .map(|c| c.iter().skip(1).flatten().map(|m| m.as_str()).collect())
             .collect()
     }
@@ -481,7 +494,7 @@ impl<'a> OutputCheck<'a> {
     where
         F: FnOnce(&str) -> bool,
     {
-        if self.failure.is_none() && !check(&self.output.text) {
+        if self.failure.is_none() && !check(&self.output.text()) {
             self.failure = Some(format!(
                 "Validation of {} failed: {}",
                 self.output.label, description,
@@ -513,7 +526,7 @@ impl<'a> OutputCheck<'a> {
             return self;
         }
 
-        let actual_lines: Vec<&str> = self.output.text.lines().collect();
+        let actual_lines: Vec<&str> = self.output.text().lines().collect();
 
         if actual_lines != expected_lines {
             self.failure = Some(format!(
@@ -533,7 +546,7 @@ impl<'a> OutputCheck<'a> {
         let rex =
             Regex::new(pattern).unwrap_or_else(|_| panic!("Invalid regex pattern: {:?}", pattern));
 
-        if !rex.is_match(&self.output.text) {
+        if !rex.is_match(&self.output.text()) {
             self.failure = Some(format!(
                 "Expected {} to match regex {:?}",
                 self.output.label, pattern,
@@ -548,7 +561,7 @@ impl<'a> OutputCheck<'a> {
             return self;
         }
 
-        if !self.output.text.contains(substring) {
+        if !self.output.text().contains(substring) {
             self.failure = Some(format!(
                 "Expected {} to contain {:?}",
                 self.output.label, substring
@@ -565,7 +578,7 @@ impl<'a> OutputCheck<'a> {
 
         let missing = substrings
             .iter()
-            .filter(|&value| !self.output.text.contains(value))
+            .filter(|&value| !self.output.text().contains(value))
             .collect::<Vec<_>>();
 
         if !missing.is_empty() {
@@ -585,7 +598,7 @@ impl<'a> OutputCheck<'a> {
 
         let found_count = substrings
             .iter()
-            .filter(|&value| self.output.text.contains(value))
+            .filter(|&value| self.output.text().contains(value))
             .count();
 
         if found_count == 0 {

@@ -46,7 +46,7 @@ fn gauntlet_test(#[case] gauntlet: Gauntlet) -> Result<()> {
 #[apply(gauntlet_test)]
 fn test_simple_single_threaded_with_prefix(#[case] gauntlet: Gauntlet) -> Result<()> {
     gauntlet
-        .run_test_helper("--prefix-output --threads 1 --routine \"access / 0\"")
+        .helper_sh("--prefix-output --threads 1 --routine \"access / 0\"")
         .ok()
         .stdout(|o| o.contains("group-1|thread-1: access(/, 0) = 0"));
 
@@ -56,7 +56,7 @@ fn test_simple_single_threaded_with_prefix(#[case] gauntlet: Gauntlet) -> Result
 #[apply(gauntlet_test)]
 fn test_simple_no_prefix(#[case] gauntlet: Gauntlet) -> Result<()> {
     gauntlet
-        .run_test_helper("--threads 1 --routine \"access / 0\"")
+        .helper_sh("--threads 1 --routine \"access / 0\"")
         .ok()
         .stdout(|o| o.contains("access(/, 0) = 0"))
         .stdout(|o| {
@@ -71,7 +71,7 @@ fn test_simple_no_prefix(#[case] gauntlet: Gauntlet) -> Result<()> {
 #[apply(gauntlet_test)]
 fn test_ls_root(#[case] gauntlet: Gauntlet) -> Result<()> {
     gauntlet
-        .run_test_helper("-p --threads 1 --script \"ls /\"")
+        .helper_sh("-p --threads 1 --script \"ls /\"")
         .ok()
         .stdout(|o| o.contains("group-1|thread-1:"));
 
@@ -81,7 +81,7 @@ fn test_ls_root(#[case] gauntlet: Gauntlet) -> Result<()> {
 #[apply(gauntlet_test)]
 fn test_two_threads_parallel(#[case] gauntlet: Gauntlet) -> Result<()> {
     gauntlet
-        .run_test_helper("-p --threads 2 --routine \"access / 0\"")
+        .helper_sh("-p --threads 2 --routine \"access / 0\"")
         .ok()
         .stdout(|o| o.contains("group-1|thread-1: access(/, 0) = 0"))
         .stdout(|o| o.contains("group-1|thread-2: access(/, 0) = 0"));
@@ -92,7 +92,7 @@ fn test_two_threads_parallel(#[case] gauntlet: Gauntlet) -> Result<()> {
 #[apply(gauntlet_test)]
 fn test_shell_spawn_threaded(#[case] gauntlet: Gauntlet) -> Result<()> {
     gauntlet
-        .run_test_helper("-p --threads 2 --script \"echo hello\"")
+        .helper_sh("-p --threads 2 --script \"echo hello\"")
         .ok()
         .stdout(|o| o.contains("group-1|thread-1: hello"))
         .stdout(|o| o.contains("group-1|thread-2: hello"));
@@ -105,12 +105,12 @@ fn test_threading_stress(#[case] gauntlet: Gauntlet) -> Result<()> {
     let n_threads = 10;
 
     let result = gauntlet
-        .run_test_helper(format!(
+        .helper_sh(format!(
             "-p --threads {n_threads} --script \"ls -a1d /.mirage /bin /etc\""
         ))
         .ok();
 
-    assert_eq!(result.stderr.text, "");
+    assert_eq!(result.stderr.text(), "");
 
     let mut lines = result.stdout.lines();
     lines.sort_by_key(|&l| l.splitn(2, ':').next().unwrap());
@@ -296,7 +296,7 @@ fn test_threading_stress_heavy_filesystem(#[case] gauntlet: Gauntlet) -> Result<
         .replace("{NUM_BASE_FILES}", &THREADING_STRESS_BASE_FILES.to_string());
 
     gauntlet
-        .run_test_helper_cmd(&[
+        .helper_cmd(&[
             "--threads",
             &n_threads.to_string(),
             "-T",
