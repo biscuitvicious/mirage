@@ -314,16 +314,20 @@ impl Hypervisor {
                             .map(|(pid, _)| *pid)
                             .collect();
 
-                        for sibling_pid in sibling_pids {
+                        for sibling_pid in &sibling_pids {
                             info!(
                                 pid = %sibling_pid,
                                 tgid,
                                 executor = %exec_pid,
                                 "Cleaning up sibling thread after exec"
                             );
-                            vfs.close_all_sessions_for_tgid(tgid);
-                            processes.remove(&sibling_pid);
+                            processes.remove(sibling_pid);
                         }
+                        vfs.close_all_sessions_for_tgid(tgid);
+
+                        ctx.state.pending_mmap_injection = None;
+                        ctx.state.pending_chdir_path = None;
+                        ctx.state.pending_path_rewrite = None;
                     }
                     Some(Event::PTRACE_EVENT_EXIT) => {
                         info!("Process exiting");
