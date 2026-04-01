@@ -12,7 +12,6 @@ min_sdk_version = 35
 
 [dependencies]
 util = { path = "util" }
-mimalloc = { version = "0.1", default-features = false }
 nix = { version = "0.31.2", features = ["ptrace", "uio", "user", "process", "signal", "fs"] }
 libc = "0.2"
 clap = { version = "4.6.0", features = ["derive"] }
@@ -23,6 +22,9 @@ tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 procfs = "0.18.0"
 lru = "0.16.3"
+
+[target.'cfg(not(target_os = "android"))'.dependencies]
+mimalloc = { version = "0.1", default-features = false }
 
 [dev-dependencies]
 gauntlet = { path = "test-harness/gauntlet" }
