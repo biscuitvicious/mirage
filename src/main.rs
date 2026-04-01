@@ -1,11 +1,23 @@
-use std::{fs::File, io::stderr};
+use std::{fs::File, io::stderr, time::Instant};
 
+use tracing::info;
 use tracing_subscriber::{EnvFilter, filter::LevelFilter};
 
 fn main() -> anyhow::Result<()> {
+    let total_start = Instant::now();
     init_tracing_subscriber();
 
-    mirage::app::run_iter(std::env::args())
+    let result = mirage::app::run_iter(std::env::args());
+
+    let total_time = total_start.elapsed();
+    if total_time.as_secs_f64() > 0.01 {
+        info!(
+            "Main exiting, total execution: {:.2}s",
+            total_time.as_secs_f64()
+        );
+    }
+
+    result
 }
 
 // TODO: Configure tracing subscriber with Registry and Layers -- this is the idiomatic way as opposed to using legacy Subscriber

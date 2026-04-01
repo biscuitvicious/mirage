@@ -11,7 +11,7 @@ use std::fmt::Display;
 use std::iter::once;
 use std::path::{Path, PathBuf};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use util::into_c_strings;
 
 use tracing::info;
@@ -342,6 +342,7 @@ impl BootstrapForkParent {
 
     fn dispatch(self) -> anyhow::Result<BootstrapHandover> {
         let child_pid = self.tracee.pid;
+        let total_start = Instant::now();
 
         // 1. Catch raise(SIGSTOP) from the child
         let status = waitpid(child_pid, None).context("Failed initial waitpid")?;
@@ -351,14 +352,14 @@ impl BootstrapForkParent {
         }
 
         // 2. Set minimal flags. TRACEEXEC is key. EXITKILL for safety.
-        let minimal_bootstrap_ptrace_opts = ptrace::Options::PTRACE_O_EXITKILL
+        let minimal_opts = ptrace::Options::PTRACE_O_EXITKILL
             | ptrace::Options::PTRACE_O_TRACESYSGOOD
             | ptrace::Options::PTRACE_O_TRACEEXEC;
 
-        ptrace::setoptions(child_pid, minimal_bootstrap_ptrace_opts).with_context(|| {
+        ptrace::setoptions(child_pid, minimal_opts).with_context(|| {
             format!(
                 "Failed to set ptrace options for child {:?}: {:?}",
-                child_pid, minimal_bootstrap_ptrace_opts,
+                child_pid, minimal_opts,
             )
         })?;
 
@@ -384,9 +385,8 @@ impl BootstrapForkParent {
                 ptrace::Event::PTRACE_EVENT_EXEC as i32,
             )
         {
-            // --- THE SWEET SPOT ---
-
-            // Set FULL options for the hypervisor (moved from Hypervisor::run)
+            // Enable fork/vfork/clone/exit tracing so the hypervisor can
+            // supervise the entire process tree, not just the root child.
             let full_opts = ptrace::Options::PTRACE_O_EXITKILL
                 | ptrace::Options::PTRACE_O_TRACESYSGOOD
                 | ptrace::Options::PTRACE_O_TRACEEXEC
@@ -402,13 +402,17 @@ impl BootstrapForkParent {
                 )
             })?;
 
-            // Initialize VFS state
+            // Create the root process context with the guest's intended cwd,
+            // so that relative paths resolve correctly from the start.
             let root_ctx = SupervisedProcess::new(self.tracee);
             root_ctx.env.borrow_mut().cwd = self.guest_workdir.clone();
 
-            // Populate initial file descriptors (inherited ones like stdin/stdout/stderr)
+            // Snapshot inherited directory FDs so *at syscalls can resolve
+            // relative paths against them.
             let mut root_ctx = root_ctx;
             self.populate_initial_fds(&mut root_ctx)?;
+
+            info!(elapsed = ?total_start.elapsed(), "Bootstrap complete");
 
             Ok(BootstrapHandover {
                 vfs: self.vfs,

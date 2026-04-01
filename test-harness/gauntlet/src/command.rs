@@ -1,7 +1,3 @@
-use crate::TestHelper;
-use crate::mount::Mount;
-use crate::output::{CommandResultInspector, CommandStatusInspector, OutputInspector};
-
 use anyhow::Context;
 use duct::cmd;
 use std::{
@@ -9,6 +5,12 @@ use std::{
     env,
     iter::chain,
     path::{Path, PathBuf},
+};
+
+use crate::{
+    TestHelper,
+    mount::Mount,
+    output::{CommandResultInspector, CommandStatusInspector, OutputInspector},
 };
 
 pub struct CommandInvocation<'a> {
