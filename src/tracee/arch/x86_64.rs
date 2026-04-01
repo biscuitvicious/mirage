@@ -1,12 +1,9 @@
 use nix::{errno::Errno, unistd::Pid};
 use std::{marker::PhantomData, mem};
 
-use crate::{
-    Data, Serde,
-    tracee::{
-        get_syscall_info::{ProgramState, SyscallDefinition},
-        registers::{Registers, SyscallEntry, SyscallExit},
-    },
+use crate::tracee::{
+    get_syscall_info::{ProgramState, SyscallDefinition},
+    registers::{Registers, SyscallEntry, SyscallExit},
 };
 
 pub const SYSCALL_INSTRUCTION_WIDTH: usize = 2;
@@ -26,7 +23,7 @@ pub fn save_native_regs(pid: Pid, regs: NativeRegisters) -> nix::Result<NativeRe
 }
 
 #[repr(C)]
-#[derive(Data!, Serde!, Default, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Default, Debug)]
 pub struct NativeRegisters {
     pub r15: u64,
     pub r14: u64,

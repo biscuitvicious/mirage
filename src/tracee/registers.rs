@@ -2,15 +2,12 @@ use std::marker::PhantomData;
 
 use nix::{errno::Errno, unistd::Pid};
 
-use crate::{
-    Data, Serde, Service,
-    tracee::{
-        arch::{
-            NativeRegisters,
-            native::{NativeRegistersBackup, NativeRegistersLoader},
-        },
-        get_syscall_info::{ProgramState, SyscallDefinition},
+use crate::tracee::{
+    arch::{
+        NativeRegisters,
+        native::{NativeRegistersBackup, NativeRegistersLoader},
     },
+    get_syscall_info::{ProgramState, SyscallDefinition},
 };
 
 pub trait SyscallBoundary: Sized {
@@ -28,9 +25,9 @@ pub trait SyscallBoundary: Sized {
     fn is_exit(&self) -> bool;
 }
 
-#[derive(Data!, Serde!, Debug, Default)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
 pub struct SyscallEntry;
-#[derive(Data!, Serde!, Debug, Default)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
 pub struct SyscallExit;
 
 impl SyscallBoundary for SyscallEntry {
@@ -80,7 +77,7 @@ impl SyscallBoundary for SyscallExit {
     }
 }
 
-#[derive(Service!, Debug)]
+#[derive(Clone, Debug)]
 pub struct Registers<S: SyscallBoundary> {
     pub syscall: SyscallDefinition,
     pub state: ProgramState,
@@ -107,7 +104,7 @@ impl<S: SyscallBoundary> Default for Registers<S> {
     }
 }
 
-#[derive(Data!, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct SyscallEntryRegistersLoader {
     pub native: NativeRegistersLoader,
 }
@@ -139,7 +136,7 @@ impl SyscallEntryRegistersLoader {
     }
 }
 
-#[derive(Data!, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct ExitRegistersLoader {
     pub native: NativeRegistersLoader,
 }
@@ -171,7 +168,7 @@ impl ExitRegistersLoader {
     }
 }
 
-#[derive(Data!, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct RegistersLoader {
     pub pid: Pid,
     pub native: NativeRegistersLoader,

@@ -1,12 +1,11 @@
 use nix::unistd::Pid;
-use serde::{Deserialize, Serialize};
 
 use crate::tracee::{
     arch::{NativeRegisters, SYSCALL_INSTRUCTION_WIDTH, load_native_regs, save_native_regs},
     registers::SyscallBoundary,
 };
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum InstructionPointer {
     Rewind,
     Restore,

@@ -7,27 +7,6 @@ pub mod config;
 pub mod tracee;
 pub mod tracer;
 
-#[macro_use]
-extern crate macro_rules_attribute;
-
-derive_alias! {
-    #[derive(Service!)] = #[derive(
-        Clone,
-    )];
-
-    #[derive(Data!)] = #[derive(
-        Clone, Copy, PartialEq, Eq, Hash,
-    )];
-
-    #[derive(Order!)] = #[derive(
-        Ord, PartialOrd,
-    )];
-
-    #[derive(Serde!)] = #[derive(
-        ::serde::Serialize, ::serde::Deserialize,
-    )];
-}
-
 pub fn init_test_logging() {
     if let Ok(log_path) = std::env::var("LOG_FILE") {
         let file = File::options()

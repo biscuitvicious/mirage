@@ -17,7 +17,6 @@ use util::into_c_strings;
 use tracing::info;
 
 use crate::{
-    Data, Order, Serde,
     tracee::process::TraceeProcess,
     tracer::{
         process::SupervisedProcess,
@@ -28,7 +27,7 @@ use crate::{
 use util::{format::truncating_join, into_c_string};
 
 #[repr(i32)]
-#[derive(Data!, Order!, Serde!, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Ord, PartialOrd, Debug)]
 pub enum StartupStage {
     Traceme = 1,
     RaiseStop,

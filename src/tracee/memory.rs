@@ -6,9 +6,7 @@ use nix::unistd::Pid;
 use std::io::IoSlice;
 use std::io::IoSliceMut;
 
-use crate::Data;
-
-#[derive(Data!, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct TraceeMemory {
     pub pid: Pid,
 }

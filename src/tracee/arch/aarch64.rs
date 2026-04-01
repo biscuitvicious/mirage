@@ -62,7 +62,7 @@ pub fn save_native_regs(pid: Pid, regs: NativeRegisters) -> nix::Result<NativeRe
 }
 
 #[repr(C)]
-#[derive(Data!, Serde!, Default, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Default, Debug)]
 pub struct NativeRegisters {
     pub regs: [u64; 31],
     pub sp: u64,

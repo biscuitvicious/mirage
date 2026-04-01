@@ -3,9 +3,9 @@ use std::sync::{Arc, Mutex};
 use util::{Bounds, KB, MB};
 
 use crate::tracee::process::TraceeProcess;
-use crate::{Data, tracer::process::InjectionError};
+use crate::tracer::process::InjectionError;
 
-#[derive(Data!, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct ScratchAllocation {
     pub address: u64,
     pub size: usize,

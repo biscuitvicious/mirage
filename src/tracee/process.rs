@@ -3,17 +3,14 @@ use std::fmt::{self, Debug, Formatter};
 use anyhow::Context;
 use nix::unistd::Pid;
 
-use crate::{
-    Data,
-    tracee::{
-        arch::native::NativeRegistersLoader,
-        get_syscall_info::{SyscallInfo, get_syscall_info},
-        memory::TraceeMemory,
-        registers::{ExitRegistersLoader, RegistersLoader, SyscallEntryRegistersLoader},
-    },
+use crate::tracee::{
+    arch::native::NativeRegistersLoader,
+    get_syscall_info::{SyscallInfo, get_syscall_info},
+    memory::TraceeMemory,
+    registers::{ExitRegistersLoader, RegistersLoader, SyscallEntryRegistersLoader},
 };
 
-#[derive(Data!)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct TraceeProcess {
     pub pid: Pid,
     pub registers: RegistersLoader,

@@ -7,8 +7,6 @@ use std::mem::MaybeUninit;
 
 use util::format::{Hex, Naked};
 
-use crate::{Data, Serde};
-
 #[cfg(any(target_arch = "aarch64", target_env = "musl"))]
 const PTRACE_GET_SYSCALL_INFO: i32 = 0x420e;
 
@@ -21,7 +19,7 @@ pub const PTRACE_SYSCALL_INFO_ENTRY: u8 = 1;
 pub const PTRACE_SYSCALL_INFO_EXIT: u8 = 2;
 pub const PTRACE_SYSCALL_INFO_SECCOMP: u8 = 3;
 
-#[derive(Data!, Serde!, Default)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct ProgramState {
     pub pc: u64,
     pub sp: u64,
@@ -45,7 +43,7 @@ impl From<ptrace_syscall_info> for ProgramState {
     }
 }
 
-#[derive(Data!, Serde!, Default)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct SyscallDefinition {
     pub nr: u64,
     pub args: [u64; 6],

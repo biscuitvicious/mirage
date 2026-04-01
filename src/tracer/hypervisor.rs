@@ -21,7 +21,6 @@ use tracing::{debug, debug_span, error, info, trace, warn};
 use util::format::Hex;
 
 use crate::{
-    Service,
     tracee::{
         arch::native::InstructionPointer, get_syscall_info::SyscallInfo, process::TraceeProcess,
     },
@@ -42,7 +41,7 @@ use crate::{
 // Hypervisor
 // ==========================================
 
-#[derive(Service!, Debug)]
+#[derive(Clone, Debug)]
 pub struct Hypervisor {
     vfs: VFS,
     processes: HashMap<Pid, SupervisedProcess>,

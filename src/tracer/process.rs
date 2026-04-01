@@ -15,8 +15,6 @@ use syscalls::Sysno;
 use syscalls::Sysno::{getpid, mmap};
 use tracing::debug;
 
-use crate::Data;
-use crate::Service;
 use crate::tracee::arch::native::NativeRegistersBackup;
 use crate::tracee::get_syscall_info::SyscallDefinition;
 use crate::tracee::process::TraceeProcess;
@@ -45,7 +43,7 @@ impl Display for InjectionError {
 impl Error for InjectionError {}
 
 /// Lifecycle state of a supervised process as seen by the hypervisor.
-#[derive(Data!, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum ProcessStatus {
     Alive,
     Exited,
@@ -320,7 +318,7 @@ impl ProcessEnvironment {
 /// to clearly distinguish from `TraceeProcess` which lives on the "tracee" side of the
 /// codebase (low-level ptrace register/memory access). This struct lives on the "tracer"
 /// side — the hypervisor supervises the tracee.
-#[derive(Service!, Debug)]
+#[derive(Clone, Debug)]
 pub struct SupervisedProcess {
     /// Process ID as seen by ptrace.
     pub pid: Pid,

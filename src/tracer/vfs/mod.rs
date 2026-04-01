@@ -14,8 +14,6 @@ use tracing::{debug, error, trace, warn};
 
 use util::arch_word_align;
 
-use crate::Service;
-
 /// Key for identifying a readdir session: (thread_group_id, file_descriptor).
 ///
 /// All threads in the same thread group (same tgid) share the same FD table,
@@ -75,7 +73,7 @@ pub struct ResolutionResult {
     pub is_mount_transformed: bool,
 }
 
-#[derive(Service!, Debug)]
+#[derive(Clone, Debug)]
 pub struct VFS {
     pub mounts: Vec<MountEntry>,
     pub mount_ancestors: HashSet<PathBuf>,
@@ -85,7 +83,7 @@ pub struct VFS {
     pub next_inode: RefCell<u64>,
 }
 
-#[derive(Service!, Debug)]
+#[derive(Clone, Debug)]
 pub struct DirEntry {
     pub name: String,
     pub d_type: u8,
@@ -95,7 +93,7 @@ pub struct DirEntry {
     pub host_path: PathBuf,
 }
 
-#[derive(Service!, Debug)]
+#[derive(Clone, Debug)]
 pub struct ReaddirSession {
     pub entries: Vec<DirEntry>,
     pub cursor: usize,
