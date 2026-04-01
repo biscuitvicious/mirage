@@ -47,6 +47,7 @@ pub struct Hypervisor {
     vfs: VFS,
     processes: HashMap<Pid, SupervisedProcess>,
     root_pid: Pid,
+    root_exit_code: Option<i32>,
 }
 // Hypervisor
 // ==========================================
@@ -62,6 +63,7 @@ impl Hypervisor {
             vfs,
             processes,
             root_pid,
+            root_exit_code: None,
         }
     }
 
@@ -72,14 +74,11 @@ impl Hypervisor {
         info!("Bootstrapping...");
 
         // Kickstart all initial processes (currently just the root)
-        let root_pid = self.root_pid;
         for ctx in self.processes.values_mut() {
             ctx.resume()?;
         }
 
         info!("Active.");
-
-        let mut root_exit_code = 0;
 
         loop {
             let span = tracing::trace_span!("loop");
@@ -97,10 +96,14 @@ impl Hypervisor {
             trace!(?wait_status, "Woken up by waitpid");
 
             if let Some(pid) = wait_status.pid() {
-                if pid == root_pid {
+                if pid == self.root_pid {
                     match wait_status {
-                        WaitStatus::Exited(_, code) => root_exit_code = code,
-                        WaitStatus::Signaled(_, sig, _) => root_exit_code = 128 + sig as i32,
+                        WaitStatus::Exited(_, code) => {
+                            self.root_exit_code.get_or_insert(code);
+                        }
+                        WaitStatus::Signaled(_, sig, _) => {
+                            self.root_exit_code.get_or_insert(128 + sig as i32);
+                        }
                         _ => {}
                     }
                 }
@@ -113,7 +116,7 @@ impl Hypervisor {
 
         info!("All processes exited.");
 
-        Ok(root_exit_code)
+        Ok(self.root_exit_code.unwrap_or(0))
     }
 
     fn dispatch_wait_status(&mut self, pid: Pid, status: WaitStatus) -> Result<()> {
@@ -135,25 +138,35 @@ impl Hypervisor {
         let process_retention = Self::handle_wait_status(vfs, processes, &mut ctx, status);
 
         match process_retention {
-            Ok(ProcessStatus::Alive) => match ctx.resume() {
-                Ok(_) => {
-                    self.processes.insert(pid, ctx);
+            Ok(ProcessStatus::Alive) => {
+                // Check for exit_group status captured at syscall entry.
+                // If present, use it as the process exit code — this overrides
+                // whatever we'd get from the root_pid's exit event.
+                if let Some(status) = ctx.state.pending_exit_group_status.take() {
+                    debug!(status, "exit_group detected, setting process exit code");
+                    self.root_exit_code = Some(status);
                 }
-                Err(e) => {
-                    // If ESRCH, the process is already gone — no action needed.
-                    if e.downcast_ref::<nix::Error>()
-                        .is_some_and(|err| *err == nix::Error::ESRCH)
-                    {
-                        debug!(?pid, "Resume failed with ESRCH. Process already gone.");
-                    } else {
-                        error!(error = ?e, "Failed to resume process. Force-resuming with SIGKILL.");
-                        // ptrace::cont delivers the signal AND resumes execution
-                        if let Err(e) = ptrace::cont(pid, Signal::SIGKILL) {
-                            tracing::warn!("Failed to deliver SIGKILL to {}: {}", pid, e);
+
+                match ctx.resume() {
+                    Ok(_) => {
+                        self.processes.insert(pid, ctx);
+                    }
+                    Err(e) => {
+                        // If ESRCH, the process is already gone — no action needed.
+                        if e.downcast_ref::<nix::Error>()
+                            .is_some_and(|err| *err == nix::Error::ESRCH)
+                        {
+                            debug!(?pid, "Resume failed with ESRCH. Process already gone.");
+                        } else {
+                            error!(error = ?e, "Failed to resume process. Force-resuming with SIGKILL.");
+                            // ptrace::cont delivers the signal AND resumes execution
+                            if let Err(e) = ptrace::cont(pid, Signal::SIGKILL) {
+                                tracing::warn!("Failed to deliver SIGKILL to {}: {}", pid, e);
+                            }
                         }
                     }
                 }
-            },
+            }
             Ok(ProcessStatus::Exited) => {
                 info!("Process exited, detaching");
                 self.vfs.close_all_sessions_for_tgid(ctx.tgid);
@@ -290,6 +303,27 @@ impl Hypervisor {
                     Some(Event::PTRACE_EVENT_EXEC) => {
                         info!("Exec event detected, resetting process state");
                         ctx.env.borrow_mut().scratch_area = None;
+
+                        // The kernel kills all other threads in the thread group on exec.
+                        // Clean up their ProcessContext entries.
+                        let tgid = ctx.tgid;
+                        let exec_pid = ctx.pid;
+                        let sibling_pids: Vec<Pid> = processes
+                            .iter()
+                            .filter(|(_, c)| c.tgid == tgid && c.pid != exec_pid)
+                            .map(|(pid, _)| *pid)
+                            .collect();
+
+                        for sibling_pid in sibling_pids {
+                            info!(
+                                pid = %sibling_pid,
+                                tgid,
+                                executor = %exec_pid,
+                                "Cleaning up sibling thread after exec"
+                            );
+                            vfs.close_all_sessions_for_tgid(tgid);
+                            processes.remove(&sibling_pid);
+                        }
                     }
                     Some(Event::PTRACE_EVENT_EXIT) => {
                         info!("Process exiting");
@@ -506,6 +540,13 @@ impl Hypervisor {
             let flags = ctx.tracee.registers.entry.load()?.syscall.args[0];
             ctx.state.pending_clone_flags = Some(flags);
             trace!(flags = flags, "Captured clone flags at entry");
+        }
+
+        // --- 0.6. EXIT_GROUP STATUS CAPTURE ---
+        if sysno == exit_group {
+            let status = ctx.tracee.registers.entry.load()?.syscall.args[0] as i32;
+            ctx.state.pending_exit_group_status = Some(status);
+            trace!(status, "Captured exit_group status at entry");
         }
 
         // --- 1. MOCKING (Security Bypass) ---

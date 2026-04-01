@@ -140,6 +140,9 @@ pub struct TransientState {
     /// Clone flags captured at clone() syscall entry. Used at PTRACE_EVENT_CLONE to
     /// determine if the child is a thread (CLONE_THREAD) or a new process.
     pub pending_clone_flags: Option<u64>,
+    /// Exit status captured when a thread calls exit_group().
+    /// The kernel terminates all threads in the group with this status.
+    pub pending_exit_group_status: Option<i32>,
 }
 
 /// Per-process environment shared by all threads in a thread group.
