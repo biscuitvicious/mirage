@@ -3,12 +3,9 @@ use nix::unistd::Pid;
 use std::marker::PhantomData;
 use std::mem;
 
-use crate::{
-    Data, Serde,
-    tracee::{
-        get_syscall_info::{ProgramState, SyscallDefinition},
-        registers::{Registers, SyscallEntry, SyscallExit},
-    },
+use crate::tracee::{
+    get_syscall_info::{ProgramState, SyscallDefinition},
+    registers::{Registers, SyscallEntry, SyscallExit},
 };
 
 pub const SYSCALL_INSTRUCTION_WIDTH: usize = 4;
