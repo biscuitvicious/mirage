@@ -110,10 +110,10 @@ fn test_threading_stress(#[case] gauntlet: Gauntlet) -> Result<()> {
         ))
         .ok();
 
-    assert_eq!(result.stderr.text(), "");
+    assert!(matches!(result.stderr.content(), OutputContent::Empty));
 
-    let mut lines = result.stdout.lines();
-    lines.sort_by_key(|&l| l.splitn(2, ':').next().unwrap());
+    let mut lines = result.stdout.read_lines_ok().collect::<Vec<_>>();
+    lines.sort_by_key(|l| l.split(':').next().unwrap().to_string());
 
     let mut expected_lines = Vec::new();
     for i in 1..=n_threads {

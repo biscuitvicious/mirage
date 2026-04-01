@@ -984,19 +984,19 @@ fn test_readdir_whiteout_filtering(#[case] gauntlet: Gauntlet) -> Result<()> {
 
     // visible.txt should appear (from lower, not whiteouted)
     assert!(
-        result.stdout.text().contains("visible.txt"),
+        result.stdout.contains("visible.txt"),
         "visible.txt should appear in readdir"
     );
 
     // will_be_whiteout.txt should NOT appear (whiteouted)
     assert!(
-        !result.stdout.text().contains("will_be_whiteout.txt"),
+        !result.stdout.contains("will_be_whiteout.txt"),
         "will_be_whiteout.txt should be hidden by whiteout"
     );
 
     // Whiteout marker itself should NOT appear
     assert!(
-        !result.stdout.text().contains(".wh."),
+        !result.stdout.contains(".wh."),
         "Whiteout markers should not appear in readdir"
     );
 
@@ -1027,13 +1027,13 @@ fn test_readdir_opaque_directory(#[case] gauntlet: Gauntlet) -> Result<()> {
 
     // upper_file.txt should appear
     assert!(
-        result.stdout.text().contains("upper_file.txt"),
+        result.stdout.contains("upper_file.txt"),
         "upper_file.txt should appear in opaque dir"
     );
 
     // lower_file.txt should NOT appear (hidden by opaque marker)
     assert!(
-        !result.stdout.text().contains("lower_file.txt"),
+        !result.stdout.contains("lower_file.txt"),
         "lower_file.txt should be hidden by opaque marker"
     );
 

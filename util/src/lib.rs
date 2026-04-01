@@ -1,4 +1,5 @@
 pub mod format;
+pub mod fs;
 
 use std::{
     ffi::{CString, NulError},

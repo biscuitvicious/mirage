@@ -421,9 +421,9 @@ mod tests {
 
         // sorting only on the group prefix keeps internal ordering per thread
         // so we can check that the sequence is preserved within each thread
-        thread_lines.sort_by_key(|l| l.splitn(2, ':').next().unwrap().to_string());
+        thread_lines.sort_by_key(|l| l.split(':').next().unwrap().to_string());
 
-        let expected_thread_lines: Vec<String> = vec![
+        let expected_thread_lines: Vec<String> = [
             "group-1|thread-1: @fstat /tmp/test.txt",
             "group-1|thread-1: sh -c 'sh 1'",
         ]
@@ -487,7 +487,7 @@ mod tests {
 
         // sorting only on the group prefix keeps internal ordering per thread
         // so we can check that the sequence is preserved within each thread
-        thread_lines.sort_by_key(|l| l.splitn(2, ':').next().unwrap().to_string());
+        thread_lines.sort_by_key(|l| l.split(':').next().unwrap().to_string());
 
         let mut expected_thread_lines = Vec::new();
         for i in 1..=7 {
