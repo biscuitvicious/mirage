@@ -15,13 +15,13 @@ use syscalls::Sysno;
 use syscalls::Sysno::{getpid, mmap};
 use tracing::debug;
 
-use crate::Data;
-use crate::Service;
 use crate::tracee::arch::native::NativeRegistersBackup;
 use crate::tracee::get_syscall_info::SyscallDefinition;
 use crate::tracee::process::TraceeProcess;
 use crate::tracee::registers::{SyscallEntry, SyscallExit};
 use crate::tracer::memory::track::TracerScratchArea;
+use crate::Data;
+use crate::Service;
 
 // ==========================================
 // State & Context Management
@@ -143,6 +143,12 @@ pub struct TransientState {
     /// Exit status captured when a thread calls exit_group().
     /// The kernel terminates all threads in the group with this status.
     pub pending_exit_group_status: Option<i32>,
+    /// Set to `true` when a new process/thread is created via fork/clone.
+    /// The kernel delivers an initial SIGSTOP to the new child; this flag
+    /// lets the SIGSTOP handler distinguish that internal stop from an
+    /// external SIGSTOP (e.g., `kill -STOP`, Ctrl+Z) which must be forwarded.
+    /// Cleared on the first syscall entry after creation.
+    pub just_created: bool,
 }
 
 /// Per-process environment shared by all threads in a thread group.

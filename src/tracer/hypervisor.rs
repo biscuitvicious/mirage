@@ -374,6 +374,7 @@ impl Hypervisor {
                                         let mut child_ctx =
                                             SupervisedProcess::new(TraceeProcess::new(child_pid));
 
+                                        child_ctx.state.just_created = true;
                                         child_ctx.tgid = child_tgid;
 
                                         // Re-initialize scratch area for the child using the child's process handle
@@ -406,6 +407,7 @@ impl Hypervisor {
                                         // (CWD, fd_paths) if the child hasn't modified them.
                                         let child_ctx = slot.get_mut();
 
+                                        child_ctx.state.just_created = true;
                                         child_ctx.tgid = child_tgid;
 
                                         if is_thread {
@@ -455,6 +457,16 @@ impl Hypervisor {
                             }
                         }
                     }
+                    Some(Event::PTRACE_EVENT_STOP) => {
+                        // PTRACE_EVENT_STOP fires for group-stops (SIGSTOP, SIGTSTP, SIGTTIN,
+                        // SIGTTOU) when PTRACE_O_TRACECLONE is set. The signal in the
+                        // WaitStatus indicates which signal caused the group-stop.
+                        // We must forward it to maintain correct job control semantics.
+                        if _sig != Signal::SIGTRAP && _sig != Signal::SIGSTOP {
+                            debug!(?_sig, "Forwarding group-stop signal from PTRACE_EVENT_STOP");
+                            ctx.state.pending_signals.push_back(_sig);
+                        }
+                    }
                     _ => {
                         warn!(
                             ?event,
@@ -468,8 +480,10 @@ impl Hypervisor {
             }
 
             WaitStatus::Stopped(_, Signal::SIGSYS) => {
-                // Treat SIGSYS as internal? Or crash? Assuming internal/handled by syscall logic elsewhere
-                // If not handled, we resume without signal (suppress)
+                // SIGSYS is raised by seccomp-bpf when a syscall is blocked. Mirage handles
+                // seccomp internally (via PTRACE_O_TRACESECCOMP events and syscall
+                // suppression), so the SIGSYS stop itself is purely an internal ptrace
+                // notification — safe to swallow.
                 Ok(ProcessStatus::Alive)
             }
 
@@ -479,18 +493,24 @@ impl Hypervisor {
             }
 
             WaitStatus::Stopped(_, Signal::SIGSTOP) => {
-                // This is the initial stop after a fork/clone, which must be swallowed.
-                // The parent process (e.g. the shell) should not see this, otherwise it
-                // will assume the child process has been suspended.
-                debug!("Swallowing initial SIGSTOP for new child process");
+                if ctx.state.just_created {
+                    // This is the initial stop after a fork/clone, which must be swallowed.
+                    // The parent process (e.g. the shell) should not see this, otherwise it
+                    // will assume the child process has been suspended.
+                    debug!("Swallowing initial SIGSTOP for new child process");
+                } else {
+                    // External SIGSTOP (e.g., kill -STOP, Ctrl+Z) — forward to tracee.
+                    debug!("Forwarding external SIGSTOP to tracee");
+                    ctx.state.pending_signals.push_back(Signal::SIGSTOP);
+                }
                 Ok(ProcessStatus::Alive)
             }
 
             WaitStatus::Stopped(_, sig) => {
                 // Only queue signals that are NOT internal ptrace stops.
-                // SIGTRAP and SIGSTOP (handled above) are internal.
-                // SIGSYS might be internal depending on usage.
-                if sig != Signal::SIGTRAP && sig != Signal::SIGSTOP {
+                // SIGTRAP (handled above) is internal. SIGSTOP is now handled
+                // conditionally by its own arm above.
+                if sig != Signal::SIGTRAP {
                     debug!(?sig, "Queueing external signal for injection");
                     ctx.state.pending_signals.push_back(sig);
                 }
@@ -524,6 +544,7 @@ impl Hypervisor {
 
         // Clear per-syscall state from previous syscall
         ctx.state.pending_path_rewrite = None;
+        ctx.state.just_created = false;
 
         // --- 0. SCRATCH AREA AUTO-ALLOCATION ---
         // Greedily allocate a scratch area as soon as possible, to prevent us ending up in

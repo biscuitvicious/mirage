@@ -19,7 +19,7 @@
 - [ ] **P1: Bump-offset allocator for shared scratch area**
 - [x] **P1: `exit_group` interception and thread group cleanup**
 - [x] **P1: `PTRACE_EVENT_EXEC` thread group cleanup**
-- [ ] **P2: Signal handling audit**
+- [x] **P2: Signal handling audit**
 
 ---
 
