@@ -28,7 +28,7 @@ use crate::{
     tracer::{
         bootstrap::BootstrapHandover,
         elf::read_elf_interp,
-        memory::{access::ProcessInitPacker, track::TracerScratchArea},
+        memory::{access::ProcessInitPacker, track::ScratchAllocation, track::TracerScratchArea},
         process::{
             InjectionError, PathRewrite, ProcessEnvironment, ProcessStatus, SupervisedProcess,
             SyscallBoundary,
@@ -1014,8 +1014,8 @@ impl Hypervisor {
                 Ok(mmap_address) => {
                     let scratch_area =
                         TracerScratchArea::new(ctx.tracee, mmap_address, pending.size);
-                    ctx.env.borrow_mut().scratch_area = Some(scratch_area);
                     info!(?scratch_area, "mmap injection succeeded");
+                    ctx.env.borrow_mut().scratch_area = Some(scratch_area);
                 }
                 Err(error_code) => {
                     error!(error_code, "mmap injection failed");
@@ -1632,13 +1632,13 @@ impl Hypervisor {
                 .into_bytes();
             bytes.push(0);
 
-            let scratch_area = Self::allocate_scratch_memory(ctx, bytes.len())?;
+            let alloc = Self::allocate_scratch_memory(ctx, bytes.len())?;
 
-            ctx.tracee.memory.poke_bytes(scratch_area.address, &bytes)?;
+            ctx.tracee.memory.poke_bytes(alloc.address, &bytes)?;
             ctx.tracee
                 .registers
                 .entry
-                .with(|r| r.syscall.args[rule.arg_idx] = scratch_area.address)?;
+                .with(|r| r.syscall.args[rule.arg_idx] = alloc.address)?;
 
             // Use the explicit is_mount_transformed flag from VFS resolution.
             // This is authoritative - the VFS knows definitively whether the path was transformed.
@@ -1650,14 +1650,14 @@ impl Hypervisor {
                 original_guest_path: PathBuf::from(&original_path),
                 resolved_guest_path: guest_path.clone(),
                 host_path: resolved.host_path.clone(),
-                scratch_address: scratch_area.address,
+                scratch_address: alloc.address,
                 is_virtualized,
             });
 
             info!(
                 syscall = %sysno,
                 resolved_path = ?resolved.host_path,
-                address = %Hex(scratch_area.address),
+                address = %Hex(alloc.address),
                 "Path rewritten"
             );
 
@@ -1909,9 +1909,9 @@ impl Hypervisor {
             let packer = ProcessInitPacker::new(loader_host_path, new_argv, original_envp)?;
 
             let required_size = packer.required_size();
-            let scratch_area = Self::allocate_scratch_memory(ctx, required_size)?;
+            let alloc = Self::allocate_scratch_memory(ctx, required_size)?;
 
-            let packed = packer.pack_into(scratch_area.address, ctx.tracee)?;
+            let packed = packer.pack_into(alloc.address, ctx.tracee)?;
 
             // Update syscall registers to point to packed data
             ctx.tracee.registers.entry.with(|regs| {
@@ -1929,8 +1929,8 @@ impl Hypervisor {
                 CString::new(new_cmd_path.as_bytes()).context("Failed to create CString")?;
             let c_new_cmd_bytes_with_nul = c_new_cmd_path.as_bytes_with_nul();
 
-            let scratch_area = Self::allocate_scratch_memory(ctx, c_new_cmd_bytes_with_nul.len())?;
-            let buffer_ptr = scratch_area.address;
+            let alloc = Self::allocate_scratch_memory(ctx, c_new_cmd_bytes_with_nul.len())?;
+            let buffer_ptr = alloc.address;
 
             ctx.tracee
                 .memory
@@ -2043,25 +2043,18 @@ impl Hypervisor {
     pub fn allocate_scratch_memory(
         ctx: &mut SupervisedProcess,
         required_size: usize,
-    ) -> Result<TracerScratchArea> {
-        if let Some(scratch_area) = ctx.env.borrow().scratch_area {
-            if scratch_area.can_accommodate(required_size) {
-                Ok(scratch_area)
-            } else {
-                Err(InjectionError::InsufficientAllocationSize {
-                    required: required_size,
-                    available: scratch_area.size,
-                })
-                .with_context(|| {
-                    format!(
-                        "Required scratch area size ({}) exceeds allocated size ({})",
-                        required_size, scratch_area.size
-                    )
-                })
-            }
-        } else {
-            Err(format_err!(InjectionError::ScratchAreaNotInitialized))
-        }
+    ) -> Result<ScratchAllocation> {
+        let env = ctx.env.borrow();
+        let scratch_area = env
+            .scratch_area
+            .as_ref()
+            .ok_or(format_err!(InjectionError::ScratchAreaNotInitialized))?;
+        scratch_area.allocate(required_size).with_context(|| {
+            format!(
+                "Failed to allocate {} bytes from scratch area (size={})",
+                required_size, scratch_area.size
+            )
+        })
     }
 }
 

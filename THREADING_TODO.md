@@ -16,7 +16,7 @@
 - [x] **P0: Clone flag detection**
 - [x] **P0: VirtualEnvironment sharing via Arc**
 - [x] **P1: Readdir session keying by (tgid, fd)**
-- [ ] **P1: Bump-offset allocator for shared scratch area**
+- [x] **P1: Bump-offset allocator for shared scratch area**
 - [x] **P1: `exit_group` interception and thread group cleanup**
 - [x] **P1: `PTRACE_EVENT_EXEC` thread group cleanup**
 - [x] **P2: Signal handling audit**

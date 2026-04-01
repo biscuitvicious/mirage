@@ -15,13 +15,13 @@ use syscalls::Sysno;
 use syscalls::Sysno::{getpid, mmap};
 use tracing::debug;
 
+use crate::Data;
+use crate::Service;
 use crate::tracee::arch::native::NativeRegistersBackup;
 use crate::tracee::get_syscall_info::SyscallDefinition;
 use crate::tracee::process::TraceeProcess;
 use crate::tracee::registers::{SyscallEntry, SyscallExit};
 use crate::tracer::memory::track::TracerScratchArea;
-use crate::Data;
-use crate::Service;
 
 // ==========================================
 // State & Context Management
@@ -292,7 +292,7 @@ impl ProcessEnvironment {
             cwd: parent.cwd.clone(),
             fd_paths: parent.fd_paths.clone(),
             synthetic_fds: parent.synthetic_fds.clone(),
-            scratch_area: parent.scratch_area,
+            scratch_area: parent.scratch_area.clone(),
             cwd_dirty: false,
             fd_dirty: HashSet::new(),
             fd_dirty_ranges: Vec::new(),
