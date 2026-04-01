@@ -3,7 +3,7 @@ use std::{fs::File, io::stderr, time::Instant};
 #[cfg(not(target_os = "android"))]
 use mimalloc::MiMalloc;
 use tracing::info;
-use tracing_subscriber::{filter::LevelFilter, EnvFilter};
+use tracing_subscriber::{EnvFilter, filter::LevelFilter};
 
 #[cfg(not(target_os = "android"))]
 #[global_allocator]
