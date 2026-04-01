@@ -12,7 +12,7 @@ rustflags = [
   "-C", "link-arg=-Wl,--defsym=calloc=mi_calloc",
   "-C", "link-arg=-Wl,--defsym=realloc=mi_realloc",
   "-C", "link-arg=-Wl,--defsym=free=mi_free",
-]  # force static linking + redirect malloc to mimalloc
+] # force static linking + redirect malloc to mimalloc
 runner = ["sh", "-c", 'if [ "$(uname -m)" = "x86_64" ]; then "$@"; fi', "--"]
 
 [target.x86_64-unknown-linux-gnu]
