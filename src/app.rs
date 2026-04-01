@@ -160,13 +160,8 @@ fn parse_mounts(args: &[String]) -> Result<Vec<(PathBuf, PathBuf, MountMode, Opt
                             std::fs::canonicalize(&host).unwrap_or(host)
                         };
 
-                        let guest_abs = if guest.is_absolute() {
-                            guest
-                        } else {
-                            let cwd =
-                                std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
-                            vfs::normalize_path(&cwd.join(guest))
-                        };
+                        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
+                        let guest_abs = vfs::normalize_path(&cwd.join(guest));
 
                         // --- IMMEDIATE LOCKING ---
                         let anchor = match File::open(&canonical_host) {

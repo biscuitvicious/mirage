@@ -183,6 +183,18 @@ impl Hypervisor {
 
         info!(?stop_counts, "All processes exited.");
 
+        let (hits, misses) = self.vfs.cache_stats();
+        let total = hits + misses;
+        if total > 0 {
+            let pct = (hits as f64 / total as f64) * 100.0;
+            info!(
+                hits,
+                misses,
+                pct = format_args!("{:.1}%", pct),
+                "Resolution cache stats"
+            );
+        }
+
         Ok(self.root_exit_code.unwrap_or(0))
     }
 
@@ -1486,24 +1498,16 @@ impl Hypervisor {
     ) -> Result<PathBuf> {
         let path = Path::new(raw_path);
 
-        // 1. Determine base
-        let base = if path.is_absolute() {
-            // Already absolute, but we still normalize it later to remove ..
-            PathBuf::from("/")
-        } else {
-            // Relative
-            match dirfd {
-                Some(libc::AT_FDCWD) | None => process.env.borrow().cwd.clone(),
-                Some(fd) => Self::resolve_fd(vfs, process, fd as u64)
-                    .ok_or_else(|| anyhow::anyhow!("Invalid dirfd {}", fd))?,
-            }
+        // Determine base directory: cwd for AT_FDCWD, or resolve the specific fd.
+        // For absolute paths, base.join(path) returns path regardless, so this works correctly.
+        let base = match dirfd {
+            Some(libc::AT_FDCWD) | None => process.env.borrow().cwd.clone(),
+            Some(fd) => Self::resolve_fd(vfs, process, fd as u64)
+                .ok_or_else(|| anyhow::anyhow!("Invalid dirfd {}", fd))?,
         };
 
-        // 2. Join
-        let combined = base.join(path);
-
-        // 3. Normalize
-        Ok(crate::tracer::vfs::normalize_path(&combined))
+        // Join and normalize
+        Ok(crate::tracer::vfs::normalize_path(&base.join(path)))
     }
 
     fn map_vfs_error(e: &std::io::Error) -> i32 {

@@ -1,3 +1,6 @@
+mod cache;
+
+use cache::{CacheKey, ResolutionCache, ResolutionFingerprint};
 use lru::LruCache;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -13,6 +16,16 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use tracing::{debug, error, trace, warn};
 
 use util::arch_word_align;
+
+/// Bundles mutable state threaded through the recursive resolution loop.
+/// Keeps function signatures manageable while allowing the resolver to
+/// track symlink depth, total depth, and the fingerprint for caching.
+#[derive(Default)]
+struct ResolveContext {
+    symlink_count: usize,
+    total_depth_count: usize,
+    fingerprint: ResolutionFingerprint,
+}
 
 static STAGING_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -90,6 +103,7 @@ pub struct VFS {
     /// Maps (host_dev, host_ino) pairs to stable guest inode numbers. Essential for maintaining inode consistency across VFS operations.
     pub inode_map: RefCell<LruCache<(u64, u64), u64>>,
     pub next_inode: RefCell<u64>,
+    resolution_cache: ResolutionCache,
 }
 
 #[derive(Clone, Debug)]
@@ -148,7 +162,12 @@ impl VFS {
             readdir_sessions: RefCell::new(HashMap::new()),
             inode_map: RefCell::new(LruCache::new(NonZeroUsize::new(100_000).unwrap())),
             next_inode: RefCell::new(1000), // Start guest inodes at 1000
+            resolution_cache: ResolutionCache::new(),
         }
+    }
+
+    pub fn cache_stats(&self) -> (u64, u64) {
+        self.resolution_cache.stats()
     }
 
     pub fn get_guest_inode(&self, host_dev: u64, host_ino: u64) -> u64 {
@@ -419,7 +438,26 @@ impl VFS {
         symlinks: Symlinks,
         cwd: &Path,
     ) -> io::Result<ResolutionResult> {
-        self.resolve_impl(guest_path, op, symlinks, cwd, &mut 0, &mut 0)
+        let normalized = normalize_path(&cwd.join(guest_path));
+
+        let key = CacheKey {
+            guest_path: normalized.clone(),
+            op,
+            symlinks,
+        };
+
+        if let Some(result) = self.resolution_cache.lookup(&key) {
+            trace!(path = %normalized.display(), "Cache HIT");
+            return Ok(result);
+        }
+
+        let mut ctx = ResolveContext::default();
+        let result = self.resolve_impl(&normalized, op, symlinks, cwd, &mut ctx)?;
+
+        self.resolution_cache
+            .insert(key, result.clone(), ctx.fingerprint);
+        trace!(path = %normalized.display(), "Cache MISS");
+        Ok(result)
     }
 
     fn resolve_impl(
@@ -428,8 +466,7 @@ impl VFS {
         op: FsOp,
         symlinks: Symlinks,
         cwd: &Path,
-        symlink_count: &mut usize,
-        total_depth_count: &mut usize,
+        ctx: &mut ResolveContext,
     ) -> io::Result<ResolutionResult> {
         let span = tracing::debug_span!("resolve", path = %guest_path.display(), op = ?op, symlinks = ?symlinks);
         let _enter = span.enter();
@@ -438,12 +475,7 @@ impl VFS {
             return Err(io::Error::from_raw_os_error(libc::ENAMETOOLONG));
         }
 
-        let current_guest = if guest_path.is_absolute() {
-            normalize_path(guest_path)
-        } else {
-            let base = cwd.to_path_buf();
-            normalize_path(&base.join(guest_path))
-        };
+        let current_guest = normalize_path(&cwd.join(guest_path));
 
         const MAX_SYMLINKS: usize = 40;
         const MAX_DEPTH: usize = 255;
@@ -458,8 +490,8 @@ impl VFS {
             .collect();
 
         for (i, comp) in components.iter().enumerate() {
-            *total_depth_count += 1;
-            if *total_depth_count > MAX_DEPTH {
+            ctx.total_depth_count += 1;
+            if ctx.total_depth_count > MAX_DEPTH {
                 return Err(io::Error::from_raw_os_error(libc::ELOOP));
             }
 
@@ -476,7 +508,7 @@ impl VFS {
                     FsOp::Read
                 };
 
-                let mut res = self.resolve_prefix(&resolved_guest, guest_path, first_op);
+                let mut res = self.resolve_prefix(&resolved_guest, guest_path, first_op, ctx);
 
                 // If we used Read but needed Write/Delete/etc, check if we need to upgrade.
                 // We capture the metadata here to avoid re-stating below.
@@ -497,7 +529,7 @@ impl VFS {
 
                     if needs_upgrade {
                         pre_meta = None;
-                        res = self.resolve_prefix(&resolved_guest, guest_path, op);
+                        res = self.resolve_prefix(&resolved_guest, guest_path, op, ctx);
                     }
                 }
 
@@ -511,10 +543,13 @@ impl VFS {
                     break;
                 }
 
+                // Record the resolved host path in the fingerprint for validation.
+                ctx.fingerprint.record(&res.host_path);
+
                 let meta = meta.unwrap();
                 if meta.file_type().is_symlink() {
-                    *symlink_count += 1;
-                    if *symlink_count > MAX_SYMLINKS {
+                    ctx.symlink_count += 1;
+                    if ctx.symlink_count > MAX_SYMLINKS {
                         return Err(io::Error::from_raw_os_error(libc::ELOOP));
                     }
 
@@ -532,14 +567,7 @@ impl VFS {
                             new_path.push(next_comp);
                         }
                         // Tail call optimization: restart the whole resolve with the new path
-                        return self.resolve_impl(
-                            &new_path,
-                            op,
-                            symlinks,
-                            cwd,
-                            symlink_count,
-                            total_depth_count,
-                        );
+                        return self.resolve_impl(&new_path, op, symlinks, cwd, ctx);
                     } else {
                         // Relative symlink: replace current component and continue
                         resolved_guest.pop();
@@ -558,7 +586,7 @@ impl VFS {
         }
 
         // Final resolution of the fully expanded path
-        self.resolve_prefix(&resolved_guest, guest_path, op)
+        self.resolve_prefix(&resolved_guest, guest_path, op, ctx)
     }
 
     /// Internal helper to resolve a path prefix without symlink following
@@ -567,10 +595,11 @@ impl VFS {
         guest_path: &Path,
         original_path: &Path,
         op: FsOp,
+        ctx: &mut ResolveContext,
     ) -> io::Result<ResolutionResult> {
         if let Some((prefix, stack)) = self.find_mount_stack(guest_path) {
             let sub_path = guest_path.strip_prefix(&prefix).unwrap();
-            self.resolve_stack(original_path, stack, sub_path, op)
+            self.resolve_stack(original_path, stack, sub_path, op, ctx)
         } else if self.is_virtual_ancestor(guest_path) {
             if op == FsOp::Read {
                 let host_path = guest_path.to_path_buf();
@@ -653,6 +682,7 @@ impl VFS {
         stack: Vec<&MountEntry>,
         sub_path: &Path,
         op: FsOp,
+        ctx: &mut ResolveContext,
     ) -> io::Result<ResolutionResult> {
         if let Some(first_mount) = stack.first()
             && first_mount.host_path.is_file()
@@ -800,7 +830,8 @@ impl VFS {
                     let candidate = low.host_path.join(&sub);
                     debug!(?candidate, "Checking lower layer");
                     if candidate.symlink_metadata().is_ok() {
-                        next_lower = candidate;
+                        next_lower = candidate.clone();
+                        ctx.fingerprint.record(&candidate);
                         debug!(host_path = ?next_lower, "Found in lower layer");
                         break;
                     }
@@ -808,6 +839,7 @@ impl VFS {
             }
 
             if !next_upper.as_os_str().is_empty() && next_upper.symlink_metadata().is_ok() {
+                ctx.fingerprint.record(&next_upper);
                 debug!(?next_upper, "Found in upper");
                 current_top = next_upper.clone();
                 current_upper_dir = next_upper;
