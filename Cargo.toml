@@ -35,7 +35,7 @@ opt-level = 1
 
 # Ensure test-helper is always optimized even in dev/test profiles
 [profile.dev.package.test-helper]
-opt-level = 3
+opt-level = 2
 
 [profile.test.package.test-helper]
-opt-level = 3
+opt-level = 2
