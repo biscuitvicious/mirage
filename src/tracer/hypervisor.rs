@@ -37,7 +37,8 @@ use crate::{
             scratch::{ScratchAllocation, ScratchAllocationError, TracerScratchArea},
         },
         process::{
-            PathRewrite, ProcessEnvironment, ProcessStatus, SupervisedProcess, SyscallBoundary,
+            PathRewrite, ProcessEnvironment, ProcessStatus, ResumeMode, SupervisedProcess,
+            SyscallBoundary,
         },
         syscalls::{AutoResolveConfig, AutoResolveRule},
         vfs::{FsOp, ReaddirSessionKey, ResolutionResult, Symlinks, VFS},
@@ -549,13 +550,34 @@ impl Hypervisor {
                         }
                     }
                     Some(Event::PTRACE_EVENT_STOP) => {
-                        // PTRACE_EVENT_STOP fires for group-stops (SIGSTOP, SIGTSTP, SIGTTIN,
-                        // SIGTTOU) when PTRACE_O_TRACECLONE is set. The signal in the
-                        // WaitStatus indicates which signal caused the group-stop.
-                        // We must forward it to maintain correct job control semantics.
-                        if _sig != Signal::SIGTRAP && _sig != Signal::SIGSTOP {
-                            debug!(?_sig, "Forwarding group-stop signal from PTRACE_EVENT_STOP");
+                        // In SEIZE mode, group-stops (SIGSTOP, SIGTSTP, SIGTTIN, SIGTTOU) arrive
+                        // as PTRACE_EVENT_STOP instead of WaitStatus::Stopped.
+                        // Resuming with PTRACE_SYSCALL would bypass the group-stop
+                        // (tracee continues executing). Instead, use PTRACE_LISTEN
+                        // to keep the tracee stopped while still receiving ptrace events.
+                        //
+                        // Note: The bootstrap child never sets just_created (it blocks on the
+                        // sync pipe, not SIGSTOP). This path only applies to fork/clone children,
+                        // which the kernel stops with SIGSTOP before their first instruction.
+                        if _sig == Signal::SIGSTOP {
+                            if process.state.just_created {
+                                // Initial SIGSTOP from kernel for a new fork/clone child — swallow.
+                                // The shell/parent must not see this, or it'll think the child
+                                // was suspended.
+                                debug!(
+                                    "Swallowing initial kernel SIGSTOP for new fork/clone child"
+                                );
+                                process.state.just_created = false;
+                            } else {
+                                // External SIGSTOP (Ctrl+Z, kill -STOP) — keep tracee stopped
+                                debug!("Group-stop: external SIGSTOP, using PTRACE_LISTEN");
+                                process.state.resume_mode = ResumeMode::Listen;
+                            }
+                        } else if _sig != Signal::SIGTRAP {
+                            // SIGTSTP, SIGTTIN, SIGTTOU — keep stopped, forward signal
+                            debug!(?_sig, "Group-stop, using PTRACE_LISTEN");
                             process.state.pending_signals.push_back(_sig);
+                            process.state.resume_mode = ResumeMode::Listen;
                         }
                     }
                     _ => {

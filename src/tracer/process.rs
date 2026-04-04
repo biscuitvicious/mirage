@@ -1,23 +1,42 @@
-use std::cell::RefCell;
-use std::collections::{HashMap, HashSet, VecDeque};
-use std::fmt::Debug;
-use std::ops::RangeInclusive;
-use std::path::PathBuf;
-use std::sync::Arc;
+use std::{
+    cell::RefCell,
+    collections::{HashMap, HashSet, VecDeque},
+    fmt::Debug,
+    ops::RangeInclusive,
+    path::PathBuf,
+    sync::Arc,
+};
 
 use anyhow::{Context, Result};
-use nix::sys::ptrace;
-use nix::sys::signal::Signal;
-use nix::unistd::Pid;
-use syscalls::Sysno;
-use syscalls::Sysno::{getpid, mmap};
+use nix::{
+    errno::Errno,
+    sys::{ptrace, signal::Signal},
+    unistd::Pid,
+};
+use syscalls::Sysno::{self, getpid, mmap};
 use tracing::debug;
 
-use crate::tracee::arch::native::NativeRegistersBackup;
-use crate::tracee::get_syscall_info::SyscallDefinition;
-use crate::tracee::process::TraceeProcess;
-use crate::tracee::registers::{Registers, SyscallEntry, SyscallExit};
-use crate::tracer::memory::scratch::{ScratchAllocation, TracerScratchArea};
+use super::memory::scratch::{ScratchAllocation, TracerScratchArea};
+
+use crate::tracee::{
+    arch::native::NativeRegistersBackup,
+    get_syscall_info::SyscallDefinition,
+    process::TraceeProcess,
+    registers::{Registers, SyscallEntry, SyscallExit},
+};
+
+fn ptrace_listen(pid: Pid, signal: Option<Signal>) -> nix::Result<()> {
+    let sig = signal.map_or(0, |s| s as i32);
+    Errno::result(unsafe {
+        libc::ptrace(
+            libc::PTRACE_LISTEN,
+            pid.as_raw() as libc::c_ulong,
+            std::ptr::null_mut::<libc::c_void>(),
+            sig as libc::c_ulong,
+        )
+    })
+    .map(|_| ())
+}
 
 // ==========================================
 // State & Context Management
@@ -35,6 +54,24 @@ pub enum ProcessStatus {
 pub enum SyscallBoundary {
     Entry,
     Exit,
+}
+
+/// How to resume a tracee after processing a ptrace stop.
+///
+/// In SEIZE mode, group-stops (SIGSTOP, SIGTSTP, etc.) arrive as
+/// `PTRACE_EVENT_STOP` instead of `WaitStatus::Stopped`. Resuming with
+/// `PTRACE_SYSCALL` would bypass the group-stop (tracee continues executing).
+/// `PTRACE_LISTEN` keeps the tracee stopped while still receiving ptrace events
+/// for its children.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ResumeMode {
+    /// Resume with `PTRACE_SYSCALL` — normal syscall-tracing mode.
+    #[default]
+    Syscall,
+    /// Resume with `PTRACE_LISTEN` — keep tracee in group-stop but notify on events.
+    Listen,
+    /// Resume with `PTRACE_CONT` — continue without syscall tracing.
+    Cont,
 }
 
 /// Metadata for an injected mmap syscall used to allocate tracer scratch space.
@@ -131,6 +168,10 @@ pub struct TransientState {
     /// external SIGSTOP (e.g., `kill -STOP`, Ctrl+Z) which must be forwarded.
     /// Cleared on the first syscall entry after creation.
     pub just_created: bool,
+    /// How to resume this tracee after the current ptrace stop is processed.
+    /// Defaults to `ResumeMode::Syscall`. Set to `ResumeMode::Listen` when
+    /// a group-stop must be preserved (SEIZE mode), then auto-resets to `Syscall`.
+    pub resume_mode: ResumeMode,
 }
 
 /// Per-process environment shared by all threads in a thread group.
@@ -375,10 +416,27 @@ impl SupervisedProcess {
         Ok(())
     }
 
-    /// Resumes the tracee, delivering any pending signals in FIFO order.
+    /// Resumes the tracee using the current `resume_mode`, delivering any
+    /// pending signals in FIFO order.
+    ///
+    /// After resuming with `Listen` or `Cont`, the mode auto-resets to `Syscall`
+    /// so the next stop defaults to normal syscall tracing.
     pub fn resume(&mut self) -> Result<()> {
         let signal = self.state.pending_signals.pop_front();
-        ptrace::syscall(self.pid, signal).with_context(|| {
+        match self.state.resume_mode {
+            ResumeMode::Syscall => ptrace::syscall(self.pid, signal),
+            ResumeMode::Listen => {
+                let result = ptrace_listen(self.pid, signal);
+                self.state.resume_mode = ResumeMode::Syscall;
+                return result.with_context(|| format!("Failed to PTRACE_LISTEN {:?}", self.pid));
+            }
+            ResumeMode::Cont => {
+                let result = ptrace::cont(self.pid, signal);
+                self.state.resume_mode = ResumeMode::Syscall;
+                return result.with_context(|| format!("Failed to PTRACE_CONT {:?}", self.pid));
+            }
+        }
+        .with_context(|| {
             format!(
                 "Failed to resume {:?} (with signal: {:?})",
                 self.pid, signal
