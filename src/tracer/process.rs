@@ -1,13 +1,11 @@
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::error::Error;
-use std::fmt::{Debug, Display};
+use std::fmt::Debug;
 use std::ops::RangeInclusive;
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
-use nix::errno::Errno;
 use nix::sys::ptrace;
 use nix::sys::signal::Signal;
 use nix::unistd::Pid;
@@ -19,28 +17,11 @@ use crate::tracee::arch::native::NativeRegistersBackup;
 use crate::tracee::get_syscall_info::SyscallDefinition;
 use crate::tracee::process::TraceeProcess;
 use crate::tracee::registers::{Registers, SyscallEntry, SyscallExit};
-use crate::tracer::memory::track::TracerScratchArea;
+use crate::tracer::memory::scratch::TracerScratchArea;
 
 // ==========================================
 // State & Context Management
 // ==========================================
-
-/// Errors that can occur during scratch area memory injection.
-#[derive(Debug)]
-pub enum InjectionError {
-    MmapFailed(Errno),
-    RegisterAccessFailed(Errno),
-    InsufficientAllocationSize { required: usize, available: usize },
-    ScratchAreaNotInitialized,
-}
-
-impl Display for InjectionError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{:?}", self)
-    }
-}
-
-impl Error for InjectionError {}
 
 /// Lifecycle state of a supervised process as seen by the hypervisor.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]

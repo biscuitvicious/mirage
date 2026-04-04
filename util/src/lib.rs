@@ -10,6 +10,11 @@ use std::{
 pub const KB: usize = 1024;
 pub const MB: usize = 1024 * KB;
 
+#[cfg(target_arch = "aarch64")]
+pub const ARCH_WORD_SIZE: usize = 16;
+#[cfg(not(target_arch = "aarch64"))]
+pub const ARCH_WORD_SIZE: usize = 8;
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Copy)]
 pub struct Bounds<T: Ord + Copy> {
     pub min: T,
@@ -48,14 +53,8 @@ pub fn double_word_align(size: usize) -> usize {
 
 /// Architecture-specific word alignment (16-byte on aarch64, 8-byte elsewhere)
 pub fn arch_word_align(size: usize) -> usize {
-    #[cfg(target_arch = "aarch64")]
-    {
-        double_word_align(size)
-    }
-    #[cfg(not(target_arch = "aarch64"))]
-    {
-        word_align(size)
-    }
+    let alignment = ARCH_WORD_SIZE;
+    (size + (alignment - 1)) & !(alignment - 1)
 }
 
 pub fn into_c_strings<J>(vals: J) -> Result<Vec<CString>, NulError>

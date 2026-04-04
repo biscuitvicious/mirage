@@ -90,9 +90,6 @@ pub struct ResolutionResult {
     /// Explicitly tracks whether the path was transformed by a mount (overlayfs).
     /// This is authoritative - entry handlers should use this, not compare paths.
     pub is_mount_transformed: bool,
-    /// File type of the resolved host path, populated when `resolve_stack` already
-    /// obtained it during traversal. Used by `resolve_impl` to avoid redundant stat calls.
-    pub file_type: Option<std::fs::FileType>,
 }
 
 #[derive(Clone, Debug)]
@@ -610,7 +607,6 @@ impl VFS {
                         suppress_syscall: false,
                         is_virtual: false,
                         is_mount_transformed: true,
-                        file_type: None,
                     });
                 }
                 return Ok(ResolutionResult {
@@ -619,7 +615,6 @@ impl VFS {
                     suppress_syscall: true,
                     is_virtual: true,
                     is_mount_transformed: true,
-                    file_type: None,
                 });
             }
 
@@ -655,7 +650,6 @@ impl VFS {
                         suppress_syscall: false,
                         is_virtual: true,
                         is_mount_transformed: true,
-                        file_type: None,
                     });
                 }
             }
@@ -670,7 +664,6 @@ impl VFS {
                 suppress_syscall: false,
                 is_virtual: false,
                 is_mount_transformed: false,
-                file_type: None,
             })
         }
     }
@@ -709,7 +702,6 @@ impl VFS {
                 suppress_syscall: false,
                 is_virtual: false,
                 is_mount_transformed: true, // Mount transformation
-                file_type: None,
             });
         }
 
@@ -883,7 +875,6 @@ impl VFS {
                                     suppress_syscall: false,
                                     is_virtual: false,
                                     is_mount_transformed: true,
-                                    file_type: None,
                                 });
                             }
                             return Ok(ResolutionResult {
@@ -892,7 +883,6 @@ impl VFS {
                                 suppress_syscall: true,
                                 is_virtual: true,
                                 is_mount_transformed: true,
-                                file_type: None,
                             });
                         }
 
@@ -931,7 +921,6 @@ impl VFS {
                                     suppress_syscall: false,
                                     is_virtual: true,
                                     is_mount_transformed: true,
-                                    file_type: None,
                                 });
                             }
                         }
@@ -965,7 +954,6 @@ impl VFS {
                         suppress_syscall: false,
                         is_virtual: false,
                         is_mount_transformed: true, // Mount transformation
-                        file_type: None,
                     });
                 }
                 return Err(io::Error::from(io::ErrorKind::NotFound));
@@ -1007,7 +995,6 @@ impl VFS {
                         suppress_syscall: false,
                         is_virtual: false,
                         is_mount_transformed: true,
-                        file_type: None,
                     });
                 }
 
@@ -1044,7 +1031,6 @@ impl VFS {
                     suppress_syscall: op == FsOp::CopyUp,
                     is_virtual: false,
                     is_mount_transformed: true, // Mount transformation
-                    file_type: None,
                 })
             } else if op == FsOp::Delete {
                 // For ReadOnly mounts (no upper layer), delete should fail entirely.
@@ -1078,7 +1064,6 @@ impl VFS {
                     suppress_syscall: true, // MUST suppress because host path is in RO layer
                     is_virtual: false,
                     is_mount_transformed: true, // Mount transformation
-                    file_type: None,
                 })
             } else {
                 Ok(ResolutionResult {
@@ -1087,7 +1072,6 @@ impl VFS {
                     suppress_syscall: false,
                     is_virtual: false,
                     is_mount_transformed: true, // Mount transformation
-                    file_type: None,
                 })
             }
         } else {
@@ -1100,7 +1084,6 @@ impl VFS {
                     suppress_syscall: true,
                     is_virtual: true,
                     is_mount_transformed: true,
-                    file_type: None,
                 });
             }
 
@@ -1147,7 +1130,6 @@ impl VFS {
                     suppress_syscall: true,
                     is_virtual: true,
                     is_mount_transformed: true,
-                    file_type: None,
                 });
             }
 
@@ -1157,7 +1139,6 @@ impl VFS {
                 suppress_syscall: false,
                 is_virtual: false,
                 is_mount_transformed: true, // Mount transformation
-                file_type: None,
             })
         }
     }

@@ -31,10 +31,12 @@ use crate::{
     tracer::{
         bootstrap::BootstrapHandover,
         elf::read_elf_interp,
-        memory::{access::ProcessInitPacker, track::ScratchAllocation, track::TracerScratchArea},
+        memory::{
+            pack::CommandInvocationPacker,
+            scratch::{ScratchAllocation, ScratchAllocationError, TracerScratchArea},
+        },
         process::{
-            InjectionError, PathRewrite, ProcessEnvironment, ProcessStatus, SupervisedProcess,
-            SyscallBoundary,
+            PathRewrite, ProcessEnvironment, ProcessStatus, SupervisedProcess, SyscallBoundary,
         },
         syscalls::{AutoResolveConfig, AutoResolveRule},
         vfs::{FsOp, ReaddirSessionKey, ResolutionResult, Symlinks, VFS},
@@ -647,9 +649,13 @@ impl Hypervisor {
         // This happens, for example, when handling an execve syscall after a fork.
         // We allocate scratch unconditionally right now because relying solely on path-resolving
         // syscalls misses corner cases like execve after fork.
-        let needs_scratch = true;
+        let scratch_allocation_allowed =
+            !matches!(sysno, execve | execveat | exit | exit_group | rt_sigreturn);
         let has_pending_mmap = process.state.pending_mmap_injection.is_some();
-        if needs_scratch && process.env.borrow().scratch_area.is_none() && !has_pending_mmap {
+        if scratch_allocation_allowed
+            && process.env.borrow().scratch_area.is_none()
+            && !has_pending_mmap
+        {
             info!(%sysno, "No scratch area allocated yet, greedily injecting mmap.");
             process.inject_mmap(TracerScratchArea::DEFAULT_SIZE, SyscallBoundary::Entry)?;
             return Ok(());
@@ -693,7 +699,7 @@ impl Hypervisor {
         {
             let path_ptr = entry_regs.syscall.args[rule.arg_idx];
             if path_ptr != 0
-                && let Ok(path_str) = process.tracee.memory.peek_string(path_ptr)
+                && let Ok(path_str) = process.tracee.memory.read_string(path_ptr)
             {
                 match Self::resolve_guest_path(vfs, process, &path_str, None) {
                     Ok(guest_path) => {
@@ -763,7 +769,7 @@ impl Hypervisor {
                         };
 
                         // Inject the stat data into the tracee's memory at buf_ptr
-                        process.tracee.memory.poke_bytes(buf_ptr, &stat_data)?;
+                        process.tracee.memory.write_bytes(buf_ptr, &stat_data)?;
 
                         debug!(
                             fd,
@@ -789,7 +795,7 @@ impl Hypervisor {
             let path_ptr = entry_regs.syscall.args[0];
 
             if path_ptr != 0
-                && let Ok(path_str) = process.tracee.memory.peek_string(path_ptr)
+                && let Ok(path_str) = process.tracee.memory.read_string(path_ptr)
             {
                 let path = Path::new(&path_str);
 
@@ -821,7 +827,7 @@ impl Hypervisor {
                     // The flags are inside the open_how struct pointed to by args[2]
                     let how_ptr = entry_regs.syscall.args[2];
                     // struct open_how starts with u64 flags
-                    if let Ok(flags) = process.tracee.memory.peek_word(how_ptr) {
+                    if let Ok(flags) = process.tracee.memory.read_word(how_ptr) {
                         let write_intent = flags
                             & (libc::O_WRONLY | libc::O_RDWR | libc::O_CREAT | libc::O_TRUNC)
                                 as u64;
@@ -1213,13 +1219,13 @@ impl Hypervisor {
         if let Some((buf_addr, _size)) = getcwd_state {
             let result = process.tracee.registers.exit.load()?.nix_result();
             if let Ok(_len) = result
-                && let Ok(host_path) = process.tracee.memory.peek_string(buf_addr)
+                && let Ok(host_path) = process.tracee.memory.read_string(buf_addr)
                 && let Some(guest_path) = vfs.mask_path(Path::new(&host_path))
             {
                 let mut bytes = guest_path.to_string_lossy().into_owned().into_bytes();
                 bytes.push(0);
 
-                process.tracee.memory.poke_bytes(buf_addr, &bytes)?;
+                process.tracee.memory.write_bytes(buf_addr, &bytes)?;
 
                 process
                     .tracee
@@ -1272,7 +1278,7 @@ impl Hypervisor {
                             "getdents64: readdir session result"
                         );
                         if !merged_buf.is_empty() {
-                            process.tracee.memory.poke_bytes(buf_addr, &merged_buf)?;
+                            process.tracee.memory.write_bytes(buf_addr, &merged_buf)?;
                             process
                                 .tracee
                                 .registers
@@ -1541,7 +1547,7 @@ impl Hypervisor {
             return Ok(());
         }
 
-        let original_path = process.tracee.memory.peek_string(path_ptr)?;
+        let original_path = process.tracee.memory.read_string(path_ptr)?;
         if original_path.is_empty() {
             debug!(
                 rule.arg_idx,
@@ -1780,7 +1786,7 @@ impl Hypervisor {
 
             let alloc = Self::allocate_scratch_memory(process, bytes.len())?;
 
-            process.tracee.memory.poke_bytes(alloc.address, &bytes)?;
+            process.tracee.memory.write_bytes(alloc.address, &bytes)?;
             process
                 .tracee
                 .registers
@@ -1925,7 +1931,10 @@ impl Hypervisor {
                 _ => bail!("Invalid stat syscall for aarch64: {}", sysno),
             };
 
-            process.tracee.memory.poke_bytes(stat_buf_ptr, &stat_data)?;
+            process
+                .tracee
+                .memory
+                .write_bytes(stat_buf_ptr, &stat_data)?;
 
             debug!(
                 stat_buf_ptr,
@@ -1953,7 +1962,7 @@ impl Hypervisor {
         let argv_ptr = entry_regs.syscall.args[1];
         let envp_ptr = entry_regs.syscall.args[2];
 
-        let command_path = process.tracee.memory.peek_string(command_path_ptr)?;
+        let command_path = process.tracee.memory.read_string(command_path_ptr)?;
         info!(%command_path, "Original execve command path");
 
         let cwd = process.env.borrow().cwd.clone();
@@ -2033,8 +2042,8 @@ impl Hypervisor {
             needs_interp_rewrite
         {
             // Read original argv/envp from tracee memory
-            let original_argv = process.tracee.memory.read_remote_str_array(argv_ptr)?;
-            let original_envp = process.tracee.memory.read_remote_str_array(envp_ptr)?;
+            let original_argv = process.tracee.memory.read_string_array(argv_ptr)?;
+            let original_envp = process.tracee.memory.read_string_array(envp_ptr)?;
 
             info!(?original_argv, ?original_envp, "Original execve arguments");
 
@@ -2052,7 +2061,7 @@ impl Hypervisor {
 
             // Pack into scratch area. The actual command executed by the kernel is the *host* path
             // to the loader.
-            let packer = ProcessInitPacker::new(loader_host_path, new_argv, original_envp)?;
+            let packer = CommandInvocationPacker::new(loader_host_path, new_argv, original_envp)?;
 
             let required_size = packer.required_size();
             let alloc = Self::allocate_scratch_memory(process, required_size)?;
@@ -2081,7 +2090,7 @@ impl Hypervisor {
             process
                 .tracee
                 .memory
-                .poke_bytes(buffer_ptr, c_new_cmd_bytes_with_nul)?;
+                .write_bytes(buffer_ptr, c_new_cmd_bytes_with_nul)?;
 
             process
                 .tracee
@@ -2120,8 +2129,8 @@ impl Hypervisor {
         };
 
         if let (Ok(old_path), Ok(new_path)) = (
-            process.tracee.memory.peek_string(old_ptr),
-            process.tracee.memory.peek_string(new_ptr),
+            process.tracee.memory.read_string(old_ptr),
+            process.tracee.memory.read_string(new_ptr),
         ) {
             let old_guest = match Self::resolve_guest_path(vfs, process, &old_path, dfds.0) {
                 Ok(p) => p,
@@ -2170,34 +2179,34 @@ impl Hypervisor {
             (dev as u64, ino as u64)
         };
 
-        let host_dev = process.tracee.memory.peek_word(buf_ptr + dev_offset)?;
-        let host_ino = process.tracee.memory.peek_word(buf_ptr + ino_offset)?;
+        let host_dev = process.tracee.memory.read_word(buf_ptr + dev_offset)?;
+        let host_ino = process.tracee.memory.read_word(buf_ptr + ino_offset)?;
 
         let guest_ino = vfs.get_guest_inode(host_dev, host_ino);
 
         process
             .tracee
             .memory
-            .poke_word(buf_ptr + ino_offset, guest_ino)?;
+            .write_word(buf_ptr + ino_offset, guest_ino)?;
         debug!(host_ino, guest_ino, "Virtualized stat inode");
         Ok(())
     }
 
     fn handle_statx_exit(vfs: &VFS, process: &mut SupervisedProcess, buf_ptr: u64) -> Result<()> {
         // stx_dev_major is at offset 144 (u32), stx_dev_minor at 148 (u32)
-        let dev_combined = process.tracee.memory.peek_word(buf_ptr + 144)?;
+        let dev_combined = process.tracee.memory.read_word(buf_ptr + 144)?;
         let major = (dev_combined & 0xFFFFFFFF) as u32;
         let minor = (dev_combined >> 32) as u32;
 
         // stx_ino is at offset 32 (u64)
-        let host_ino = process.tracee.memory.peek_word(buf_ptr + 32)?;
+        let host_ino = process.tracee.memory.read_word(buf_ptr + 32)?;
 
         // Use a combined dev key for stable mapping
         let host_dev = (major as u64) << 32 | (minor as u64);
 
         let guest_ino = vfs.get_guest_inode(host_dev, host_ino);
 
-        process.tracee.memory.poke_word(buf_ptr + 32, guest_ino)?;
+        process.tracee.memory.write_word(buf_ptr + 32, guest_ino)?;
         debug!(host_ino, guest_ino, "Virtualized statx inode");
         Ok(())
     }
@@ -2207,10 +2216,9 @@ impl Hypervisor {
         required_size: usize,
     ) -> Result<ScratchAllocation> {
         let env = process.env.borrow();
-        let scratch_area = env
-            .scratch_area
-            .as_ref()
-            .ok_or(format_err!(InjectionError::ScratchAreaNotInitialized))?;
+        let scratch_area = env.scratch_area.as_ref().ok_or(format_err!(
+            ScratchAllocationError::ScratchAreaNotInitialized
+        ))?;
         scratch_area.allocate(required_size).with_context(|| {
             format!(
                 "Failed to allocate {} bytes from scratch area (size={})",
