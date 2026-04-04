@@ -1,16 +1,13 @@
 use nix::sys::uio::RemoteIoVec;
-use std::ops::{Add, AddAssign, Deref, DerefMut};
+use std::ops::{Add, AddAssign, Deref};
 
 /// Represents a specific region of memory in a traced process.
 ///
-/// A `RemoteBuffer` encapsulates a starting virtual address and a total length.
-/// It maintains a `curr` pointer which acts as an offset-aware cursor into the region.
+/// A `RemoteBuffer` encapsulates a virtual address and a length.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct RemoteBuffer {
-    /// The base virtual address of the memory region.
-    base: u64,
-    /// The current absolute virtual address (the cursor).
-    curr: u64,
+    /// The virtual address of the memory region.
+    addr: u64,
     /// The total capacity of the memory region in bytes.
     len: usize,
 }
@@ -19,15 +16,14 @@ impl RemoteBuffer {
     /// Creates a new `RemoteBuffer` starting at `address` with the given `length`.
     pub fn new(address: u64, length: usize) -> Self {
         Self {
-            base: address,
-            curr: address,
+            addr: address,
             len: length,
         }
     }
 
-    /// Returns the base virtual address of the memory region.
-    pub fn base(&self) -> u64 {
-        self.base
+    /// Returns the virtual address of the memory region.
+    pub fn addr(&self) -> u64 {
+        self.addr
     }
 
     /// Returns the total capacity of the memory region in bytes.
@@ -35,29 +31,12 @@ impl RemoteBuffer {
         self.len
     }
 
-    /// Returns the number of bytes remaining in the buffer from the current offset.
-    pub fn remaining_length(&self) -> usize {
-        let offset = (self.curr - self.base) as usize;
-        self.len.saturating_sub(offset)
-    }
-
-    /// Sets the cursor to a specific absolute address.
-    ///
-    /// ### Preconditions
-    /// - `addr` must be within the bounds of the buffer: `[base, base + len]`.
-    pub fn set(&mut self, addr: u64) {
-        self.check_bounds(addr);
-        self.curr = addr;
-    }
-
-    fn check_bounds(&self, addr: u64) {
-        let end = self.base + self.len as u64;
+    fn check_add(&self, offset: usize) {
         assert!(
-            addr >= self.base && addr <= end,
-            "address 0x{:x} is out of buffer bounds [0x{:x}, 0x{:x}]",
-            addr,
-            self.base,
-            end
+            offset <= self.len,
+            "offset 0x{:x} is out of buffer bounds [0x{:x}]",
+            offset,
+            self.len,
         );
     }
 }
@@ -67,25 +46,14 @@ impl Deref for RemoteBuffer {
 
     /// Dereferences the buffer to its current absolute virtual address.
     fn deref(&self) -> &Self::Target {
-        &self.curr
-    }
-}
-
-impl DerefMut for RemoteBuffer {
-    /// Returns a mutable reference to the cursor.
-    ///
-    /// ### Warning
-    /// Assignments made directly through this reference are **not** bounds-checked.
-    /// Use [`Self::set`] or [`AddAssign`] for validated mutations.
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.curr
+        &self.addr
     }
 }
 
 impl From<RemoteBuffer> for u64 {
     /// Converts the buffer to its current absolute virtual address.
     fn from(rb: RemoteBuffer) -> Self {
-        rb.curr
+        rb.addr
     }
 }
 
@@ -93,8 +61,8 @@ impl From<RemoteBuffer> for RemoteIoVec {
     /// Converts the remaining part of the `RemoteBuffer` into a `RemoteIoVec`.
     fn from(rb: RemoteBuffer) -> Self {
         RemoteIoVec {
-            base: rb.curr as usize,
-            len: rb.remaining_length(),
+            base: rb.addr as usize,
+            len: rb.len,
         }
     }
 }
@@ -107,12 +75,10 @@ impl Add<usize> for RemoteBuffer {
     /// ### Preconditions
     /// - The resulting address must be within the bounds of the buffer.
     fn add(self, rhs: usize) -> Self::Output {
-        let new_curr = self.curr + rhs as u64;
-        self.check_bounds(new_curr);
+        self.check_add(rhs);
         Self {
-            base: self.base,
-            curr: new_curr,
-            len: self.len,
+            addr: self.addr + rhs as u64,
+            len: self.len - rhs,
         }
     }
 }
@@ -123,8 +89,8 @@ impl AddAssign<usize> for RemoteBuffer {
     /// ### Preconditions
     /// - The resulting address must be within the bounds of the buffer.
     fn add_assign(&mut self, rhs: usize) {
-        let new_curr = self.curr + rhs as u64;
-        self.check_bounds(new_curr);
-        self.curr = new_curr;
+        self.check_add(rhs);
+        self.addr = self.addr + rhs as u64;
+        self.len -= rhs;
     }
 }

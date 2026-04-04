@@ -26,7 +26,7 @@ impl Write for TraceeMemoryWriter {
     /// It strictly adheres to the `remote_buffer` capacity; if a write would exceed this limit,
     /// it is truncated, and subsequent writes will return `Ok(0)`.
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        let remaining_total = self.remote_buffer.remaining_length();
+        let remaining_total = self.remote_buffer.len();
         if remaining_total == 0 {
             return Ok(0);
         }
