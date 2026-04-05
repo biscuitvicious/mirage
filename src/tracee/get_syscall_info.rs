@@ -5,12 +5,12 @@ use std::fmt::Debug;
 use std::fmt::Formatter;
 use std::mem::MaybeUninit;
 
-use util::format::{Hex, Naked};
+use util::fmt::{Hex, Naked};
 
-#[cfg(any(target_arch = "aarch64", target_env = "musl"))]
+#[cfg(any(target_os = "android", target_env = "musl"))]
 const PTRACE_GET_SYSCALL_INFO: i32 = 0x420e;
 
-#[cfg(all(target_arch = "x86_64", not(target_env = "musl")))]
+#[cfg(all(not(target_os = "android"), not(target_env = "musl")))]
 const PTRACE_GET_SYSCALL_INFO: u32 = 0x420e;
 
 // Operation constants

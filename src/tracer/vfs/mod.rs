@@ -14,8 +14,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use tracing::{debug, error, trace, warn};
-
-use util::arch_word_align;
+use util::mem::word_align;
 
 /// Bundles mutable state threaded through the recursive resolution loop.
 /// Keeps function signatures manageable while allowing the resolver to
@@ -1831,7 +1830,7 @@ impl VFS {
                 name_bytes.push(0);
 
                 let raw_reclen = 8 + 8 + 2 + 1 + name_bytes.len();
-                let reclen = arch_word_align(raw_reclen);
+                let reclen = word_align(raw_reclen);
 
                 if (buf.len() + reclen) as u64 <= max_bytes {
                     let guest_ino = entry.guest_ino;
@@ -1849,7 +1848,7 @@ impl VFS {
                     buf.extend_from_slice(&name_bytes); // d_name
 
                     let current_len = buf.len();
-                    buf.resize(arch_word_align(current_len), 0);
+                    buf.resize(word_align(current_len), 0);
 
                     consumed += 1;
                 } else {

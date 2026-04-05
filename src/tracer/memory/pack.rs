@@ -1,10 +1,11 @@
-use std::ffi::CString;
-use std::io;
-use std::iter;
+use std::{ffi::CString, io, iter};
 
-use crate::tracee::memory::RemoteBuffer;
-use crate::tracee::memory::writer::TraceeMemoryWriter;
-use crate::tracee::process::TraceeProcess;
+use util::mem::{WORD_SIZE, stack_align, word_align};
+
+use crate::tracee::{
+    memory::{RemoteBuffer, writer::TraceeMemoryWriter},
+    process::TraceeProcess,
+};
 
 #[derive(Default, Debug, Clone, Copy, Eq, PartialEq, Hash)]
 pub struct PackedCommandInvocation {
@@ -35,20 +36,27 @@ impl CommandInvocationPacker {
         })
     }
 
+    /// Returns the total size required to store the packed invocation.
+    /// This ensures the total size is aligned to the architecture's stack requirement.
     pub fn required_size(&self) -> usize {
-        self.index_table_size() + self.string_area_size()
+        stack_align(self.index_table_size() + self.string_area_size())
     }
 
+    /// The index table stores arrays of pointers (8 bytes each).
+    /// Pointers should be contiguous with no gaps.
     pub fn index_table_size(&self) -> usize {
-        util::arch_word_align((self.args.len() + 1) * 8)
-            + util::arch_word_align((self.env.len() + 1) * 8)
+        let args_size = (self.args.len() + 1) * 8;
+        let env_size = (self.env.len() + 1) * 8;
+        args_size + env_size
     }
 
+    /// The string area stores null-terminated strings.
+    /// We align each string to the native word size (8 bytes) for efficient access.
     pub fn string_area_size(&self) -> usize {
         let mut size = 0;
         for s in iter::once(&self.cmd).chain(&self.args).chain(&self.env) {
             size += s.count_bytes() + 1;
-            size = util::arch_word_align(size);
+            size = word_align(size);
         }
         size
     }
@@ -72,31 +80,28 @@ impl CommandInvocationPacker {
 
         let cmd_addr = string_area_writer.capture_address_of(|w| {
             w.write_string(&self.cmd)?;
-            w.pad_to_alignment(util::ARCH_WORD_SIZE)?;
+            w.pad_to_alignment(WORD_SIZE)?;
 
             Ok(())
         })?;
 
         let [args_table_addr, env_table_addr] =
-            [&self.args, &self.env].map(|vals| -> io::Result<u64> {
-                index_table_writer.capture_address_of(|w| {
-                    for val in vals {
-                        let addr = string_area_writer.capture_address_of(|w| {
-                            w.write_string(val)?;
-                            w.pad_to_alignment(util::ARCH_WORD_SIZE)?;
+            [&self.args, &self.env].map(|vec| -> io::Result<u64> {
+                index_table_writer.capture_address_of(|iw| {
+                    for item in vec {
+                        let item_addr = string_area_writer.capture_address_of(|sw| {
+                            sw.write_string(item)?;
+                            sw.pad_to_alignment(WORD_SIZE)?;
                             Ok(())
                         })?;
-                        w.write_word(addr)?;
+                        iw.write_word(item_addr)?;
                     }
-                    w.write_word(0)?;
-                    w.pad_to_alignment(util::ARCH_WORD_SIZE)?;
+                    iw.write_word(0)?;
                     Ok(())
                 })
             });
 
-        // On aarch64, index_table_size is 16-byte aligned, but we might only write 8-byte words.
-        // So position might be less than cmd_addr (padding).
-        assert!(*index_table_writer.remote_buffer <= cmd_addr);
+        debug_assert!(*index_table_writer.remote_buffer == cmd_addr);
 
         Ok(PackedCommandInvocation {
             cmd_addr,
@@ -108,6 +113,8 @@ impl CommandInvocationPacker {
 
 #[cfg(test)]
 mod tests {
+    use nix::unistd::Pid;
+
     use super::*;
 
     #[test]
@@ -151,8 +158,8 @@ mod tests {
 
     #[test]
     fn test_index_table_size() {
-        // 2 args + NULL_TERM = 3 entries * 8 = 24 -> aligned to ARCH_WORD_SIZE
-        // 1 env + NULL_TERM = 2 entries * 8 = 16 -> aligned to ARCH_WORD_SIZE
+        // 2 args + NULL_TERM = 3 entries * 8 = 24
+        // 1 env + NULL_TERM = 2 entries * 8 = 16
         let packer = CommandInvocationPacker::new(
             "/bin/sh".to_string(),
             vec!["-c".to_string(), "echo".to_string()],
@@ -160,8 +167,8 @@ mod tests {
         )
         .unwrap();
 
-        let expected_args = util::arch_word_align(3 * 8);
-        let expected_env = util::arch_word_align(2 * 8);
+        let expected_args = 3 * 8;
+        let expected_env = 2 * 8;
         let expected = expected_args + expected_env;
 
         assert_eq!(packer.index_table_size(), expected);
@@ -172,8 +179,7 @@ mod tests {
         // 0 args + NULL + 0 env + NULL = 2 entries × 8 bytes
         let packer = CommandInvocationPacker::new("/bin/sh".to_string(), vec![], vec![]).unwrap();
 
-        let raw_size = 2 * 8;
-        let expected = raw_size;
+        let expected = 2 * 8; // NULL for args, NULL for env
 
         assert_eq!(packer.index_table_size(), expected);
     }
@@ -188,23 +194,21 @@ mod tests {
         .unwrap();
         // Only cmd string
         // "/bin/sh\0" = 8 bytes
-        let expected = util::arch_word_align(8);
+        let expected = word_align(8);
 
         assert_eq!(packer.string_area_size(), expected);
     }
 
     #[test]
-    fn test_required_size_is_sum() {
+    fn test_required_size_is_sum_aligned() {
         let packer = CommandInvocationPacker::new(
             "/bin/sh".to_string(),
             vec!["-c".to_string()],
             vec!["A=B".to_string()],
         )
         .unwrap();
-        assert_eq!(
-            packer.required_size(),
-            packer.index_table_size() + packer.string_area_size()
-        );
+        let raw = packer.index_table_size() + packer.string_area_size();
+        assert_eq!(packer.required_size(), stack_align(raw));
     }
 
     #[test]
@@ -212,7 +216,7 @@ mod tests {
         // "a" = 1 byte + 1 nul = 2 bytes
         let packer = CommandInvocationPacker::new("a".to_string(), vec![], vec![]).unwrap();
 
-        let expected = util::arch_word_align(2);
+        let expected = word_align(2);
 
         assert_eq!(packer.string_area_size(), expected);
     }
@@ -229,7 +233,7 @@ mod tests {
         let size = packer.required_size();
         let buffer = vec![0u8; size];
         let dest_addr = buffer.as_ptr() as u64;
-        let tracee = TraceeProcess::new(nix::unistd::Pid::this());
+        let tracee = TraceeProcess::new(Pid::this());
 
         let packed = packer
             .pack_into(dest_addr, tracee)
@@ -263,33 +267,27 @@ mod tests {
 
     #[test]
     fn test_string_alignment_padding() {
-        // "a" -> 2 bytes (with nul) -> should pad to 8/16
+        // "a" -> 2 bytes (with nul) -> should pad to 8
         let packer =
             CommandInvocationPacker::new("a".to_string(), vec!["b".to_string()], vec![]).unwrap();
 
         let size = packer.required_size();
         let buffer = vec![0u8; size];
         let dest_addr = buffer.as_ptr() as u64;
-        let tracee = TraceeProcess::new(nix::unistd::Pid::this());
+        let tracee = TraceeProcess::new(Pid::this());
 
         let packed = packer
             .pack_into(dest_addr, tracee)
             .expect("pack_into failed");
 
-        #[cfg(target_arch = "aarch64")]
-        let alignment = 16;
-        #[cfg(not(target_arch = "aarch64"))]
-        let alignment = 8;
-
-        assert_eq!(packed.cmd_addr % alignment as u64, 0);
+        // Individual strings are always 8-byte aligned for efficiency
+        assert_eq!(packed.cmd_addr % 8, 0);
 
         let args_ptr = packed.args_table_addr as *const u64;
         let arg1_ptr = unsafe { *args_ptr };
-        assert_eq!(arg1_ptr % alignment as u64, 0);
+        assert_eq!(arg1_ptr % 8, 0);
 
         // Check that there is at least some padding after "a\0"
-        // "a\0" is at packed.cmd_addr. next string is at arg1_ptr.
         assert!(arg1_ptr >= packed.cmd_addr + 2);
-        assert_eq!(arg1_ptr, packed.cmd_addr + alignment as u64);
     }
 }

@@ -16,7 +16,7 @@ use crate::{
     verbose,
 };
 
-use util::format::quote_shell_args;
+use util::fmt::quote_shell_args;
 
 #[derive(Parser, Debug)]
 #[command(author, version, about, long_about = None)]
@@ -376,7 +376,7 @@ mod tests {
     use tempfile::tempdir;
 
     use super::*;
-    use crate::{init_test_logging, tracer::vfs::MountMode};
+    use crate::tracer::vfs::MountMode;
 
     #[test]
     fn test_real_world_command_line() {
@@ -462,7 +462,6 @@ mod tests {
 
     #[test]
     fn test_resolve_initial_workdir_snap() -> anyhow::Result<()> {
-        init_test_logging();
         let mut vfs = VFS::new();
         let tmp = tempdir()?;
         let host_a = tmp.path().join("a");
@@ -498,8 +497,6 @@ mod tests {
 
     #[test]
     fn test_resolve_initial_workdir_orphan() -> anyhow::Result<()> {
-        init_test_logging();
-
         // Host CWD is outside /jail
         let tmp = tempdir()?;
         let other = tmp.path().join("other");

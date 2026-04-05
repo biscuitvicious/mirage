@@ -23,7 +23,7 @@ tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 procfs = "0.18.0"
 lru = "0.16.3"
 
-[target.'cfg(not(target_os = "android"))'.dependencies]
+[target.'cfg(all(not(target_os = "android"), target_arch = "x86_64"))'.dependencies]
 mimalloc = { version = "0.1", default-features = false }
 
 [dev-dependencies]
@@ -33,7 +33,7 @@ tempfile = "3.27"
 rstest = "0.26.1"
 rstest_reuse = "0.7.0"
 
-[target.'cfg(not(target_os = "android"))'.dev-dependencies]
+[target.'cfg(all(not(target_os = "android"), target_arch = "x86_64"))'.dev-dependencies]
 mimalloc = { version = "0.1", default-features = false }
 
 [profile.test]

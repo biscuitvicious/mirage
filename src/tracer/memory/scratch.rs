@@ -1,10 +1,10 @@
+use nix::errno::Errno;
 use std::collections::BTreeMap;
 use std::error::Error;
 use std::fmt::Display;
 use std::sync::{Arc, Mutex};
 
-use nix::errno::Errno;
-use util::KB;
+use util::mem::KB;
 
 use crate::tracee::memory::buffer::RemoteBuffer;
 

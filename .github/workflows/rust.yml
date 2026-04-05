@@ -22,7 +22,7 @@ jobs:
     - name: Install system dependencies
       run: |
         sudo apt-get update
-        sudo apt-get install -y musl-tools clang gcc-aarch64-linux-gnu cmake
+        sudo apt-get install -y musl-tools clang gcc-aarch64-linux-gnu cmake qemu-user-static mold
 
     - uses: dtolnay/rust-toolchain@stable
       with:
@@ -34,7 +34,8 @@ jobs:
 
     - name: Set Android Linker Env
       run: |
-        echo "CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android26-clang" >> $GITHUB_ENV
+        # Use API 34/35 which are standard on latest GHA runners
+        echo "CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android34-clang" >> $GITHUB_ENV
 
     - name: Set AArch64 Musl Linker
       run: |
@@ -45,19 +46,27 @@ jobs:
         cargo build --verbose \
           --target x86_64-unknown-linux-gnu \
           --target x86_64-unknown-linux-musl \
+          --target aarch64-unknown-linux-musl \
           --target aarch64-linux-android
 
     - name: Test
-      run: cargo test --verbose --target x86_64-unknown-linux-gnu --target x86_64-unknown-linux-musl
-
-    - name: Run rustfmt
       run: |
-        cargo fmt --all -- --check
+        cargo test --workspace --verbose --target x86_64-unknown-linux-gnu
+        cargo test --workspace --verbose --target x86_64-unknown-linux-musl
+        # Run aarch64 unit tests under QEMU (using the runner defined in .cargo/config.toml)
+        # Integration tests are skipped here as QEMU user emulation does not support ptrace.
+        cargo test --workspace --lib --verbose --target aarch64-unknown-linux-musl
+        cargo test --workspace --no-run --verbose --target aarch64-linux-android
 
     - name: Run clippy
       run: |
         cargo clippy --no-deps \
           --target x86_64-unknown-linux-gnu \
           --target x86_64-unknown-linux-musl \
+          --target aarch64-unknown-linux-musl \
           --target aarch64-linux-android \
           -- -D warnings
+
+    - name: Run rustfmt
+      run: |
+        cargo fmt --all -- --check

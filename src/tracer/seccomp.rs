@@ -363,8 +363,18 @@ mod tests {
         assert_eq!(simulate(openat as u32), SECCOMP_RET_TRACE);
         assert_eq!(simulate(execve as u32), SECCOMP_RET_TRACE);
         assert_eq!(simulate(close as u32), SECCOMP_RET_TRACE);
-        assert_eq!(simulate(newfstatat as u32), SECCOMP_RET_TRACE);
-        assert_eq!(simulate(access as u32), SECCOMP_RET_TRACE);
+
+        #[cfg(target_arch = "x86_64")]
+        {
+            assert_eq!(simulate(newfstatat as u32), SECCOMP_RET_TRACE);
+            assert_eq!(simulate(access as u32), SECCOMP_RET_TRACE);
+        }
+
+        #[cfg(target_arch = "aarch64")]
+        {
+            assert_eq!(simulate(fstatat as u32), SECCOMP_RET_TRACE);
+            assert_eq!(simulate(faccessat as u32), SECCOMP_RET_TRACE);
+        }
     }
 
     #[test]

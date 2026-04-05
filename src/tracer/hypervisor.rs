@@ -22,7 +22,7 @@ use nix::{
 use syscalls::Sysno::{self, *};
 use tracing::{debug, debug_span, error, field, info, trace, warn};
 
-use util::format::Hex;
+use util::fmt::Hex;
 
 use crate::tracee::{
     arch::native::InstructionPointer,

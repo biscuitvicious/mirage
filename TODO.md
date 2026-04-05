@@ -155,7 +155,35 @@ Symlinks MUST be deeply virtualized by Mirage and rewritten "on the fly" so they
 * **Namespace Virtualization**: Limited namespace emulation for better isolation
 * **Performance Optimization**: Reduce syscall interception overhead
 * **Enhanced Error Handling**: Better recovery from injection failures
-* **Testing Infrastructure**: Comprehensive syscall interception tests
+### Testing Infrastructure
+* **Android E2E Infrastructure**
+  * [ ] Implement full E2E Gauntlet tests on a real Android emulator/device.
+  * [ ] Draft GitHub Action (`.github/workflows/android-e2e.yml`):
+    ```yaml
+    name: Android E2E
+    on: workflow_dispatch
+    jobs:
+      android-test:
+        runs-on: ubuntu-latest
+        steps:
+          - uses: actions/checkout@v4
+          - name: Setup Android SDK
+            uses: android-actions/setup-android@v3
+          - name: Build Mirage & Helper (Android)
+            run: |
+              cargo build --target aarch64-linux-android --release
+              cargo build -p test-helper --target aarch64-linux-android --release
+          - name: Run Android Emulator
+            uses: reactivecircus/android-emulator-runner@v2
+            with:
+              api-level: 34
+              arch: arm64-v8a
+              script: |
+                adb push target/aarch64-linux-android/release/mirage /data/local/tmp/
+                adb push target/aarch64-linux-android/release/test-helper /data/local/tmp/
+                adb shell "cd /data/local/tmp && chmod +x mirage test-helper && ./mirage ..."
+    ```
+* **Namespace Virtualization**: Limited namespace emulation for better isolation
 
 ### Cross-Platform Compatibility
 * **ARM32 Support**: Extend to 32-bit ARM for older Android devices

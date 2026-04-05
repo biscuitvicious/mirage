@@ -12,7 +12,7 @@ libc = "0.2"
 clap = { version = "4.6.0", features = ["derive"] }
 shlex = "1"
 
-[target.'cfg(not(target_os = "android"))'.dependencies]
+[target.'cfg(all(not(target_os = "android"), target_arch = "x86_64"))'.dependencies]
 mimalloc = { version = "0.1", default-features = false }
 
 [dev-dependencies]

@@ -2,6 +2,7 @@ use nix::unistd::Pid;
 
 pub mod buffer;
 pub mod read;
+pub mod uio;
 pub mod write;
 pub mod writer;
 
@@ -26,4 +27,14 @@ mod tests;
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct TraceeMemory {
     pub pid: Pid,
+}
+
+impl TraceeMemory {
+    pub fn my() -> Self {
+        Self::new(Pid::this())
+    }
+
+    pub fn new(pid: Pid) -> Self {
+        TraceeMemory { pid }
+    }
 }

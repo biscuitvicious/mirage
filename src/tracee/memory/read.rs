@@ -1,6 +1,6 @@
 use super::TraceeMemory;
+use super::uio::process_vm_readv;
 use nix::sys::uio::RemoteIoVec;
-use nix::sys::uio::process_vm_readv;
 use std::ffi::CString;
 use std::io::IoSliceMut;
 

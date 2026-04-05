@@ -8,10 +8,10 @@ use execute::{Executor, ThreadingDispatch};
 use std::io::{self, Write};
 use std::sync::{Arc, Mutex};
 
-#[cfg(not(target_os = "android"))]
+#[cfg(all(not(target_os = "android"), target_arch = "x86_64"))]
 use mimalloc::MiMalloc;
 
-#[cfg(not(target_os = "android"))]
+#[cfg(all(not(target_os = "android"), target_arch = "x86_64"))]
 #[global_allocator]
 static GLOBAL: MiMalloc = MiMalloc;
 

@@ -37,7 +37,12 @@ pub async fn run(
 
 #[cfg(test)]
 mod tests {
+    use libc::c_uint;
+
     use super::*;
+
+    const CLOSE_RANGE_UNSHARE: c_uint = 1 << 1;
+    const CLOSE_RANGE_CLOEXEC: c_uint = 1 << 2;
 
     #[tokio::test]
     async fn test_success() {
@@ -49,7 +54,7 @@ mod tests {
     #[tokio::test]
     async fn test_cloexec() {
         let (tx, _rx) = mpsc::channel(100);
-        let result = run(1000, 1100, libc::CLOSE_RANGE_CLOEXEC, "test-thread", tx).await;
+        let result = run(1000, 1100, CLOSE_RANGE_CLOEXEC, "test-thread", tx).await;
         assert!(
             result.is_ok(),
             "close_range with CLOEXEC failed: {:?}",
@@ -60,7 +65,7 @@ mod tests {
     #[tokio::test]
     async fn test_unshare() {
         let (tx, _rx) = mpsc::channel(100);
-        let result = run(1000, 1100, libc::CLOSE_RANGE_UNSHARE, "test-thread", tx).await;
+        let result = run(1000, 1100, CLOSE_RANGE_UNSHARE, "test-thread", tx).await;
         assert!(
             result.is_ok(),
             "close_range with UNSHARE failed: {:?}",

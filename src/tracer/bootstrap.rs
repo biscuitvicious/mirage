@@ -20,14 +20,14 @@ use util::into_c_strings;
 use tracing::{debug, info};
 
 use crate::{
-    tracee::process::TraceeProcess,
+    tracee::{process::TraceeProcess, ptrace_ext},
     tracer::{
         process::{ResumeMode, SupervisedProcess},
         vfs::{FsOp, Symlinks, VFS},
     },
 };
 
-use util::{format::truncating_join, into_c_string};
+use util::{fmt::truncating_join, into_c_string};
 
 #[repr(i32)]
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Ord, PartialOrd, Debug)]
@@ -379,7 +379,7 @@ impl BootstrapForkParent {
                 | ptrace::Options::PTRACE_O_TRACEEXIT
                 | ptrace::Options::PTRACE_O_TRACESECCOMP;
 
-            ptrace::seize(child_pid, full_opts).with_context(|| {
+            ptrace_ext::seize(child_pid, full_opts).with_context(|| {
                 format!(
                     "Failed to seize child {:?} with options {:?}",
                     child_pid, full_opts,
@@ -389,7 +389,7 @@ impl BootstrapForkParent {
             // 2. Interrupt the child so it stops (it's currently blocked on the pipe).
             //    PTRACE_INTERRUPT is race-free since the child is genuinely stopped
             //    on the pipe read, not executing any syscalls.
-            ptrace::interrupt(child_pid).context("Failed to interrupt child after seize")?;
+            ptrace_ext::interrupt(child_pid).context("Failed to interrupt child after seize")?;
 
             // 3. Wait for the interrupt stop, draining any intermediate events.
             loop {

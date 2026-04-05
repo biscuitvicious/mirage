@@ -11,7 +11,7 @@ use std::{
 };
 
 use util::{
-    format::{quote_shell_arg, quote_shell_args, truncate, truncating_join},
+    fmt::{quote_shell_arg, quote_shell_args, truncate, truncating_join},
     fs::ReadLines,
 };
 
@@ -678,19 +678,13 @@ impl OutputInspector {
 
         let mut result = Vec::new();
         for line in self.read_lines_ok() {
-            result.push(
-                regex
-                    .captures_iter(&line)
-                    .map(|captures| {
-                        captures
-                            .iter()
-                            .skip(1)
-                            .flatten()
-                            .map(|m| m.as_str().to_string())
-                            .collect()
-                    })
-                    .collect::<Vec<_>>(),
-            );
+            for non_overlapping_match in regex.captures_iter(&line) {
+                let mut captured_groups = Vec::new();
+                for match_capture in non_overlapping_match.iter().skip(1).flatten() {
+                    captured_groups.push(match_capture.as_str().to_string());
+                }
+                result.push(captured_groups);
+            }
         }
         result
     }
@@ -1115,11 +1109,20 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "Should be able to read output file")]
     fn test_output_inspector_missing_file() {
         let path = Path::new("/tmp/definitely_not_a_real_file_12345");
         let inspector = OutputInspector::new("test", path);
-        let _ = inspector.content();
+        let content = inspector.content();
+        assert_eq!(
+            content,
+            OutputContent::ReadError {
+                path: path.to_path_buf(),
+                message:
+                    "failed to open file '\"/tmp/definitely_not_a_real_file_12345\"' for reading"
+                        .to_string(),
+                source: Some("No such file or directory (os error 2)".to_string())
+            }
+        );
     }
 
     #[test]

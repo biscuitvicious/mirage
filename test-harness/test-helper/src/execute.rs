@@ -14,7 +14,7 @@ use tokio::{
     time::{Duration, timeout as tokio_timeout},
 };
 
-use util::format::quote_shell_arg;
+use util::fmt::quote_shell_arg;
 
 use crate::plan::{Exec, Group, Plan};
 

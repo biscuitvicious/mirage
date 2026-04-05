@@ -5,7 +5,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use tempfile::TempDir;
 
-use util::arch_word_align;
+use util::mem::word_align;
 
 #[test]
 fn test_vfs_file_binding_safety() -> io::Result<()> {
@@ -73,26 +73,23 @@ fn test_destructo_long_name_overflow() -> io::Result<()> {
         Path::new("/"),
     )?;
 
-    // Header(19) + "a\0"(2) = 21 -> Aligned 24 (8-byte) or 32 (16-byte).
+    // Header(19) + "a\0"(2) = 21 -> Aligned 24.
     // "." and ".." are also there!
     // "." -> 19 + 2 = 21
     // ".." -> 19 + 3 = 22
     // "a" -> 19 + 2 = 21
-    let expected_size = arch_word_align(21) + arch_word_align(22) + arch_word_align(21);
+    let expected_size = word_align(21) + word_align(22) + word_align(21);
 
     let (buf, _) = vfs
         .read_readdir_session(ReaddirSessionKey { tgid: 1, fd: 1 }, 1024)
         .unwrap();
     assert_eq!(buf.len(), expected_size, "Should have 3 entries (., .., a)");
 
-    #[cfg(not(target_arch = "aarch64"))]
     assert_eq!(buf.len() % 8, 0, "Buffer MUST be 8-byte aligned");
-    #[cfg(target_arch = "aarch64")]
-    assert_eq!(buf.len() % 16, 0, "Buffer MUST be 16-byte aligned");
 
     // Check alignment of individual entries
     let reclen1 = u16::from_ne_bytes([buf[16], buf[17]]);
-    let reclen_val = arch_word_align(21) as u16;
+    let reclen_val = word_align(21) as u16;
     assert_eq!(reclen1, reclen_val);
     Ok(())
 }

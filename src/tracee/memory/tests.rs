@@ -1,15 +1,9 @@
 use super::TraceeMemory;
-use nix::unistd::Pid;
 use std::ffi::CString;
-
-// Helper to get a TraceeMemory for the current process
-fn self_memory() -> TraceeMemory {
-    TraceeMemory { pid: Pid::this() }
-}
 
 #[test]
 fn test_read_write_word() {
-    let memory = self_memory();
+    let memory = TraceeMemory::my();
     let mut data: u64 = 0xDEADBEEFCAFEBABE;
     let addr = &mut data as *mut _ as u64;
 
@@ -24,7 +18,7 @@ fn test_read_write_word() {
 
 #[test]
 fn test_read_write_bytes() {
-    let memory = self_memory();
+    let memory = TraceeMemory::my();
     let mut buffer = [0u8; 16];
     let addr = buffer.as_mut_ptr() as u64;
 
@@ -39,7 +33,7 @@ fn test_read_write_bytes() {
 
 #[test]
 fn test_read_write_string() {
-    let memory = self_memory();
+    let memory = TraceeMemory::my();
     // Pre-allocate a buffer large enough for our string + null terminator
     let mut buffer = [0xFFu8; 32];
     let addr = buffer.as_mut_ptr() as u64;
@@ -63,7 +57,7 @@ fn test_read_write_string() {
 
 #[test]
 fn test_read_string_array() {
-    let memory = self_memory();
+    let memory = TraceeMemory::my();
 
     // Set up 3 strings in memory
     let str1 = CString::new("first").unwrap();
@@ -93,7 +87,7 @@ fn test_read_string_array() {
 fn test_writer_pad_to_alignment() {
     use super::RemoteBuffer;
     use std::io::Write;
-    let memory = self_memory();
+    let memory = TraceeMemory::my();
     let mut buffer = [0xFFu8; 32];
     let addr = buffer.as_mut_ptr() as u64;
 
@@ -119,7 +113,7 @@ fn test_writer_pad_to_alignment() {
 #[should_panic(expected = "alignment must be a power of two")]
 fn test_writer_pad_to_alignment_invalid_power_of_two() {
     use super::RemoteBuffer;
-    let memory = self_memory();
+    let memory = TraceeMemory::my();
     let mut buffer = [0u8; 16];
     let mut writer = super::writer::TraceeMemoryWriter::new(
         memory,
@@ -132,7 +126,7 @@ fn test_writer_pad_to_alignment_invalid_power_of_two() {
 #[should_panic(expected = "alignment must be at least 2")]
 fn test_writer_pad_to_alignment_one() {
     use super::RemoteBuffer;
-    let memory = self_memory();
+    let memory = TraceeMemory::my();
     let mut buffer = [0u8; 16];
     let mut writer = super::writer::TraceeMemoryWriter::new(
         memory,
@@ -145,7 +139,7 @@ fn test_writer_pad_to_alignment_one() {
 #[should_panic(expected = "alignment must be at least 2")]
 fn test_writer_pad_to_alignment_zero() {
     use super::RemoteBuffer;
-    let memory = self_memory();
+    let memory = TraceeMemory::my();
     let mut buffer = [0u8; 16];
     let mut writer = super::writer::TraceeMemoryWriter::new(
         memory,
