@@ -17,7 +17,7 @@ use crate::tracee::arch::native::NativeRegistersBackup;
 use crate::tracee::get_syscall_info::SyscallDefinition;
 use crate::tracee::process::TraceeProcess;
 use crate::tracee::registers::{Registers, SyscallEntry, SyscallExit};
-use crate::tracer::memory::scratch::TracerScratchArea;
+use crate::tracer::memory::scratch::{ScratchAllocation, TracerScratchArea};
 
 // ==========================================
 // State & Context Management
@@ -87,6 +87,9 @@ pub struct TransientState {
     /// Records path argument rewrites from syscall entry for use by exit handlers.
     /// Exit instrumentation should check this instead of making assumptions.
     pub pending_path_rewrite: Option<PathRewrite>,
+    /// Any scratch allocations made for the current syscall. Held here to keep them
+    /// alive until the syscall completes.
+    pub scratch_allocations: HashSet<ScratchAllocation>,
     /// Pending open tracking: (guest_path, host_path) — stores both to check if directory at exit.
     pub pending_open_path: Option<(PathBuf, PathBuf)>,
     /// Guest path saved at entry time for chdir, used at exit to update CWD tracking.

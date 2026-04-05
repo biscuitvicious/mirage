@@ -1,11 +1,12 @@
+use std::collections::BTreeMap;
 use std::error::Error;
 use std::fmt::Display;
 use std::sync::{Arc, Mutex};
 
 use nix::errno::Errno;
-use util::{KB, arch_word_align};
+use util::KB;
 
-use crate::tracee::process::TraceeProcess;
+use crate::tracee::memory::buffer::RemoteBuffer;
 
 /// Errors that can occur during scratch area memory allocation.
 #[derive(Debug)]
@@ -24,98 +25,187 @@ impl Display for ScratchAllocationError {
 
 impl Error for ScratchAllocationError {}
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub struct ScratchAllocation {
-    pub address: u64,
-    pub size: usize,
+#[derive(Debug)]
+struct ScratchAllocationInner {
+    buffer: RemoteBuffer,
+    area: TracerScratchArea,
+}
+
+impl Drop for ScratchAllocationInner {
+    fn drop(&mut self) {
+        self.area.release(self.buffer);
+    }
+}
+
+use std::hash::{Hash, Hasher};
+
+#[derive(Debug, Clone)]
+pub struct ScratchAllocation(Arc<ScratchAllocationInner>);
+
+impl ScratchAllocation {
+    pub fn addr(&self) -> u64 {
+        self.0.buffer.addr()
+    }
+
+    pub fn size(&self) -> usize {
+        self.0.buffer.len()
+    }
+}
+
+impl From<ScratchAllocation> for u64 {
+    fn from(allocation: ScratchAllocation) -> Self {
+        allocation.addr()
+    }
+}
+
+impl PartialEq for ScratchAllocation {
+    fn eq(&self, other: &Self) -> bool {
+        self.addr() == other.addr()
+    }
+}
+
+impl Eq for ScratchAllocation {}
+
+impl Hash for ScratchAllocation {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.addr().hash(state);
+    }
+}
+
+#[derive(Debug)]
+struct Inner {
+    remain: RemoteBuffer,
+    ready: BTreeMap<usize, Vec<RemoteBuffer>>,
 }
 
 #[derive(Debug, Clone)]
 pub struct TracerScratchArea {
-    pub tracee: TraceeProcess,
-    pub address: u64,
-    pub size: usize,
-    bump_offset: Arc<Mutex<usize>>,
+    pub orig: RemoteBuffer,
+    inner: Arc<Mutex<Inner>>,
 }
 
 impl TracerScratchArea {
     pub const DEFAULT_SIZE: usize = 256 * KB;
+    pub const MIN_ALLOC_SIZE: usize = 256;
 
-    pub fn new(tracee: TraceeProcess, address: u64, size: usize) -> Self {
+    pub fn new(buffer: RemoteBuffer) -> Self {
         Self {
-            tracee,
-            address,
-            size,
-            bump_offset: Arc::new(Mutex::new(0)),
+            orig: buffer,
+            inner: Arc::new(Mutex::new(Inner {
+                remain: buffer,
+                ready: BTreeMap::new(),
+            })),
         }
     }
 
     pub fn allocate(&self, required: usize) -> Result<ScratchAllocation, ScratchAllocationError> {
-        let alloc_size = arch_word_align(required);
+        let alloc_size = required
+            .next_power_of_two()
+            .max(TracerScratchArea::MIN_ALLOC_SIZE);
 
-        let mut offset = self.bump_offset.lock().unwrap();
-        if *offset + alloc_size > self.size {
-            // wrap around without checking
-            *offset = 0;
+        let mut inner = self.inner.lock().unwrap();
+
+        // 1. Search for matching allocation in free list
+        // We look for the smallest bucket that is >= alloc_size and not empty.
+        let found = inner
+            .ready
+            .range_mut(alloc_size..)
+            .find(|(_, v)| !v.is_empty())
+            .map(|(_, v)| v.pop().unwrap());
+
+        if let Some(buffer) = found {
+            return Ok(ScratchAllocation(Arc::new(ScratchAllocationInner {
+                buffer,
+                area: self.clone(),
+            })));
         }
-        if *offset + alloc_size > self.size {
-            // not enough space even in the entire scratch
+
+        // 2. Bump allocate if no pooled buffer fits
+        if alloc_size > inner.remain.len() {
             return Err(ScratchAllocationError::InsufficientAllocationSize {
-                required,
-                available: self.size,
+                required: alloc_size,
+                available: inner.remain.len(),
             });
         }
 
-        let address = self.address + *offset as u64;
-        *offset += alloc_size;
-        Ok(ScratchAllocation {
-            address,
-            size: alloc_size,
-        })
+        let buffer = RemoteBuffer::new(inner.remain.addr(), alloc_size);
+        inner.remain += alloc_size;
+
+        Ok(ScratchAllocation(Arc::new(ScratchAllocationInner {
+            buffer,
+            area: self.clone(),
+        })))
+    }
+
+    fn release(&self, buffer: RemoteBuffer) {
+        let mut inner = self.inner.lock().unwrap();
+        inner.ready.entry(buffer.len()).or_default().push(buffer);
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use nix::unistd::Pid;
 
     use super::*;
 
     fn make_scratch(size: usize) -> TracerScratchArea {
-        TracerScratchArea::new(TraceeProcess::new(Pid::from_raw(1234)), 0x10000, size)
+        TracerScratchArea::new(RemoteBuffer::new(0x10000, size))
+    }
+
+    #[test]
+    fn test_pooling_reuses_same_size() {
+        let scratch = make_scratch(1024);
+        let addr_a;
+        {
+            let a = scratch.allocate(10).unwrap();
+            addr_a = a.addr();
+            assert_eq!(a.size(), 256); // 10.next_power_of_two() is 16, but MIN_ALLOC_SIZE is 256
+        }
+        // a is dropped here, so it should be in the free list
+
+        let b = scratch.allocate(10).unwrap();
+        assert_eq!(b.addr(), addr_a);
+        assert_eq!(b.size(), 256);
+    }
+
+    #[test]
+    fn test_pooling_prefers_exact_or_larger() {
+        let scratch = make_scratch(1024);
+        let addr_256;
+        let addr_512;
+
+        {
+            let a = scratch.allocate(100).unwrap(); // MIN_ALLOC_SIZE = 256
+            addr_256 = a.addr();
+        }
+        {
+            let b = scratch.allocate(512).unwrap();
+            addr_512 = b.addr();
+        }
+
+        // Both 256 and 512 are in free list now.
+        // If we ask for 10, it should take 256 (the smallest that fits).
+        let c = scratch.allocate(10).unwrap();
+        assert_eq!(c.addr(), addr_256);
+        assert_eq!(c.size(), 256);
+
+        // If we ask for 300, it should take 512.
+        let d = scratch.allocate(300).unwrap();
+        assert_eq!(d.addr(), addr_512);
+        assert_eq!(d.size(), 512);
     }
 
     #[test]
     fn test_bump_allocates_sequential_regions() {
         let scratch = make_scratch(1024);
         let a = scratch.allocate(10).unwrap();
-        let b = scratch.allocate(20).unwrap();
+        let b = scratch.allocate(512).unwrap();
 
-        assert_eq!(a.size, arch_word_align(10));
-        assert_eq!(a.address, 0x10000);
+        assert_eq!(a.size(), 256);
+        assert_eq!(a.addr(), 0x10000);
 
-        assert_eq!(b.size, arch_word_align(20));
-        assert_eq!(b.address, 0x10000 + arch_word_align(10) as u64);
-    }
-
-    #[test]
-    fn test_bump_wraps_around() {
-        let scratch = make_scratch(128);
-        let requested = 16;
-
-        let mut offset = 0u64;
-        loop {
-            let alloc = scratch.allocate(requested).unwrap();
-            assert_eq!(alloc.address, 0x10000 + offset);
-            offset += requested as u64;
-            if offset + requested as u64 > 128 {
-                break;
-            }
-        }
-
-        let c = scratch.allocate(8).unwrap();
-        assert_eq!(c.size, arch_word_align(8));
-        assert_eq!(c.address, 0x10000);
+        assert_eq!(b.size(), 512);
+        assert_eq!(b.addr(), 0x10000 + 256);
     }
 
     #[test]
@@ -129,7 +219,7 @@ mod tests {
                 required,
                 available,
             } => {
-                assert_eq!(required, 65);
+                assert_eq!(required, 256); // 65.next_power_of_two() is 128, but MIN_ALLOC_SIZE is 256
                 assert_eq!(available, 64);
             }
             other => panic!("unexpected error: {:?}", other),
@@ -137,24 +227,18 @@ mod tests {
     }
 
     #[test]
-    fn test_alloc_size_rounds_to_word_boundary() {
-        let scratch = make_scratch(1024);
-        let alloc = scratch.allocate(5).unwrap();
-        assert_eq!(alloc.size, arch_word_align(5));
-    }
-
-    #[test]
     fn test_alloc_one_byte() {
         let scratch = make_scratch(1024);
         let alloc = scratch.allocate(1).unwrap();
-        assert_eq!(alloc.size, arch_word_align(1));
-        assert_eq!(alloc.address, 0x10000);
+        assert_eq!(alloc.size(), 256);
+        assert_eq!(alloc.addr(), 0x10000);
     }
 
     #[test]
     fn test_alloc_zero() {
         let scratch = make_scratch(1024);
         let alloc = scratch.allocate(0).unwrap();
-        assert_eq!(alloc.size, arch_word_align(0));
+        // 0.next_power_of_two() is 1, but MIN_ALLOC_SIZE is 256
+        assert_eq!(alloc.size(), 256);
     }
 }

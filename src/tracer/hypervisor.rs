@@ -21,6 +21,7 @@ use tracing::{debug, debug_span, error, info, trace, warn};
 
 use util::format::Hex;
 
+use crate::tracee::memory::RemoteBuffer;
 use crate::{
     tracee::{
         arch::native::InstructionPointer,
@@ -420,6 +421,7 @@ impl Hypervisor {
                         process.state.pending_mmap_injection = None;
                         process.state.pending_chdir_path = None;
                         process.state.pending_path_rewrite = None;
+                        process.state.scratch_allocations.clear();
                     }
                     Some(Event::PTRACE_EVENT_EXIT) => {
                         info!("Process exiting");
@@ -475,11 +477,7 @@ impl Hypervisor {
                                             &process.env.borrow().scratch_area
                                         {
                                             child_process.env.borrow_mut().scratch_area =
-                                                Some(TracerScratchArea::new(
-                                                    child_process.tracee,
-                                                    parent_scratch.address,
-                                                    parent_scratch.size,
-                                                ));
+                                                Some(TracerScratchArea::new(parent_scratch.orig));
                                         }
 
                                         child_process.env = child_env;
@@ -641,6 +639,7 @@ impl Hypervisor {
 
         // Clear per-syscall state from previous syscall
         process.state.pending_path_rewrite = None;
+        process.state.scratch_allocations.clear();
         process.state.just_created = false;
 
         // --- 0. SCRATCH AREA AUTO-ALLOCATION ---
@@ -1127,7 +1126,7 @@ impl Hypervisor {
             match info_result {
                 Ok(mmap_address) => {
                     let scratch_area =
-                        TracerScratchArea::new(process.tracee, mmap_address, pending.size);
+                        TracerScratchArea::new(RemoteBuffer::new(mmap_address, pending.size));
                     info!(?scratch_area, "mmap injection succeeded");
                     process.env.borrow_mut().scratch_area = Some(scratch_area);
                 }
@@ -1786,13 +1785,12 @@ impl Hypervisor {
 
             let alloc = Self::allocate_scratch_memory(process, bytes.len())?;
 
-            process.tracee.memory.write_bytes(alloc.address, &bytes)?;
+            process.tracee.memory.write_bytes(alloc.addr(), &bytes)?;
             process
                 .tracee
                 .registers
                 .entry
-                .with(|r| r.syscall.args[rule.arg_idx] = alloc.address)?;
-
+                .with(|r| r.syscall.args[rule.arg_idx] = alloc.addr())?;
             // Use the explicit is_mount_transformed flag from VFS resolution.
             // This is authoritative - the VFS knows definitively whether the path was transformed.
             let is_virtualized = resolved.is_mount_transformed;
@@ -1803,14 +1801,14 @@ impl Hypervisor {
                 original_guest_path: PathBuf::from(&original_path),
                 resolved_guest_path: guest_path.clone(),
                 host_path: resolved.host_path.clone(),
-                scratch_address: alloc.address,
+                scratch_address: alloc.addr(),
                 is_virtualized,
             });
 
             info!(
                 syscall = %sysno,
                 resolved_path = ?resolved.host_path,
-                address = %Hex(alloc.address),
+                address = %Hex(alloc.addr()),
                 "Path rewritten"
             );
 
@@ -2066,7 +2064,7 @@ impl Hypervisor {
             let required_size = packer.required_size();
             let alloc = Self::allocate_scratch_memory(process, required_size)?;
 
-            let packed = packer.pack_into(alloc.address, process.tracee)?;
+            let packed = packer.pack_into(alloc.addr(), process.tracee)?;
 
             // Update syscall registers to point to packed data
             process.tracee.registers.entry.with(|regs| {
@@ -2080,12 +2078,11 @@ impl Hypervisor {
             // Standard path rewrite (no loader needed)
             let new_cmd_path = host_binary_path.to_string_lossy();
 
-            let c_new_cmd_path =
-                CString::new(new_cmd_path.as_bytes()).context("Failed to create CString")?;
+            let c_new_cmd_path = CString::new(new_cmd_path.as_bytes())?;
             let c_new_cmd_bytes_with_nul = c_new_cmd_path.as_bytes_with_nul();
 
             let alloc = Self::allocate_scratch_memory(process, c_new_cmd_bytes_with_nul.len())?;
-            let buffer_ptr = alloc.address;
+            let buffer_ptr = alloc.addr();
 
             process
                 .tracee
@@ -2219,12 +2216,14 @@ impl Hypervisor {
         let scratch_area = env.scratch_area.as_ref().ok_or(format_err!(
             ScratchAllocationError::ScratchAreaNotInitialized
         ))?;
-        scratch_area.allocate(required_size).with_context(|| {
+        let alloc = scratch_area.allocate(required_size).with_context(|| {
             format!(
-                "Failed to allocate {} bytes from scratch area (size={})",
-                required_size, scratch_area.size
+                "Failed to allocate {} bytes from scratch area",
+                required_size
             )
-        })
+        })?;
+        process.state.scratch_allocations.insert(alloc.clone());
+        Ok(alloc)
     }
 }
 
