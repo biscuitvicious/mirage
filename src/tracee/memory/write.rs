@@ -41,7 +41,7 @@ impl TraceeMemory {
     fn write_cstring(&self, address: u64, cstring: impl AsRef<CStr>) -> nix::Result<()> {
         let bytes = cstring.as_ref().to_bytes_with_nul();
 
-        self.write_bytes(address, &bytes)?;
+        self.write_bytes(address, bytes)?;
 
         Ok(())
     }

@@ -31,6 +31,11 @@ impl RemoteBuffer {
         self.len
     }
 
+    /// Returns `true` if the buffer is empty (i.e., `len()` is 0).
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
     fn check_add(&self, offset: usize) {
         assert!(
             offset <= self.len,
@@ -73,7 +78,7 @@ impl Add<usize> for RemoteBuffer {
     /// Advances the buffer cursor by `rhs` bytes.
     ///
     /// ### Preconditions
-    /// - The resulting address must be within the bounds of the buffer.
+    /// - `rhs` must be <= [`Self::len()`]
     fn add(self, rhs: usize) -> Self::Output {
         self.check_add(rhs);
         Self {
@@ -87,7 +92,7 @@ impl AddAssign<usize> for RemoteBuffer {
     /// Advances the buffer cursor by `rhs` bytes in place.
     ///
     /// ### Preconditions
-    /// - The resulting address must be within the bounds of the buffer.
+    /// - `rhs` must be <= [`Self::len()`]
     fn add_assign(&mut self, rhs: usize) {
         self.check_add(rhs);
         self.addr = self.addr + rhs as u64;
