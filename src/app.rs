@@ -66,39 +66,41 @@ pub fn global_config() -> &'static Config {
     CONFIG.get_or_init(Config::default)
 }
 
-pub fn run_iter(args_itr: impl Iterator<Item = String>) -> Result<()> {
-    run_vec(args_itr.collect::<Vec<_>>())
-}
-
-pub fn run_vec(args_vec: Vec<String>) -> Result<()> {
-    let pretty_argv = quote_shell_args(&args_vec);
+pub fn run<A, I>(args: A) -> Result<()>
+where
+    A: Fn() -> I,
+    I: IntoIterator<Item = String>,
+{
+    let pretty_argv = quote_shell_args(args());
     info!("Initializing Mirage: {}", pretty_argv);
 
-    let args = Args::parse_from(&args_vec);
-    info!(?args, "Parsed app args");
+    let app_args = Args::parse_from(args());
+    info!(?app_args, "Parsed app args");
 
     let config = init_config(|c| {
-        if args.verbose {
+        if app_args.verbose {
             c.verbose = Verbose::On;
         }
     });
     info!(config = ?config, "Initialized config");
 
-    let mount_specs = parse_mounts(&args_vec)?;
+    let mount_specs = parse_mounts(args())?;
     info!(mount_specs = ?mount_specs, "Parsed mounts");
 
     let vfs = build_vfs(mount_specs);
 
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
-    let workdir = resolve_workdir(&vfs, args.work_dir.as_deref(), cwd);
+    let workdir = resolve_workdir(&vfs, app_args.work_dir.as_deref(), cwd);
     info!(?workdir, "Selected working directory");
 
     let result = Bootstrap::new(
         vfs,
         workdir,
-        args.cmd.ok_or_else(|| anyhow::anyhow!("cmd is required"))?,
-        args.args,
-        args.keep_env,
+        app_args
+            .cmd
+            .ok_or_else(|| anyhow::anyhow!("cmd is required"))?,
+        app_args.args,
+        app_args.keep_env,
         false,
     )?
     .dispatch();
@@ -120,19 +122,20 @@ pub fn run_vec(args_vec: Vec<String>) -> Result<()> {
 }
 
 #[allow(clippy::type_complexity)]
-fn parse_mounts(args: &[String]) -> Result<Vec<(PathBuf, PathBuf, MountMode, Option<Arc<File>>)>> {
+fn parse_mounts(
+    args: impl IntoIterator<Item = String>,
+) -> Result<Vec<(PathBuf, PathBuf, MountMode, Option<Arc<File>>)>> {
     let mut raw_sequence = Vec::new();
 
-    let mut i = 1;
-    while i < args.len() {
-        let arg = &args[i];
+    let mut args = args.into_iter();
+    while let Some(arg) = args.next() {
         if arg == "-s" || arg == "--system" {
             raw_sequence.push(("system".to_string(), true));
-        } else if (arg == "-b" || arg == "--bind") && i + 1 < args.len() {
-            raw_sequence.push((args[i + 1].clone(), false));
-            i += 1;
+        } else if (arg == "-b" || arg == "--bind")
+            && let Some(spec) = args.next()
+        {
+            raw_sequence.push((spec, false));
         }
-        i += 1;
     }
 
     let mut mount_specs: Vec<(PathBuf, PathBuf, MountMode, Option<Arc<File>>)> = Vec::new();
@@ -397,7 +400,7 @@ mod tests {
             "-al".to_string(),
         ];
 
-        let result = parse_mounts(&args);
+        let result = parse_mounts(args);
 
         result.expect("Error parsing mounts");
     }
