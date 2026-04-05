@@ -344,7 +344,6 @@ impl Hypervisor {
                     SyscallInfo::SyscallEntry { syscall, .. } => {
                         process.state.last_syscall_entry = Some(syscall);
                         process.state.boundary = Some(SyscallBoundary::Entry);
-                        process.state.resume_mode = ResumeMode::Syscall;
 
                         let Some(sysno) = syscall.try_sysno() else {
                             debug!(nr = syscall.nr, "Passthrough for unknown syscall");
@@ -363,7 +362,6 @@ impl Hypervisor {
                     }
                     SyscallInfo::SyscallExit { result, .. } => {
                         process.state.boundary = Some(SyscallBoundary::Exit);
-                        process.state.resume_mode = ResumeMode::Cont;
 
                         let Some(sysno) = process
                             .state
@@ -473,7 +471,6 @@ impl Hypervisor {
 
                                         child_process.state.pending_sigstop_suppression = true;
                                         child_process.tgid = child_tgid;
-                                        child_process.state.resume_mode = ResumeMode::Cont;
 
                                         // Re-initialize scratch area for the child using the child's process handle
                                         // but preserving the parent's address/size (since fork duplicates address space)
@@ -504,7 +501,6 @@ impl Hypervisor {
 
                                         child_process.state.pending_sigstop_suppression = true;
                                         child_process.tgid = child_tgid;
-                                        child_process.state.resume_mode = ResumeMode::Cont;
 
                                         if is_thread {
                                             // For threads, replace the entire environment to ensure it's shared.
@@ -558,22 +554,7 @@ impl Hypervisor {
                             let syscall_info = process.tracee.get_syscall_info()?;
                             match syscall_info {
                                 SyscallInfo::SyscallSeccomp { syscall, .. } => {
-                                    // process.state.last_syscall_entry = Some(syscall);
-                                    // process.state.boundary = Some(SyscallBoundary::Entry);
-                                    // process.state.resume_mode = ResumeMode::Syscall;
-
-                                    let Some(_sysno) = syscall.try_sysno() else {
-                                        debug!(
-                                            nr = syscall.nr,
-                                            "Passthrough for unknown syscall (seccomp)"
-                                        );
-                                        return Ok(ProcessStatus::Alive);
-                                    };
-
-                                    // let t = Instant::now();
-                                    // Self::handle_syscall_entry(vfs, process, sysno)?;
-                                    // *syscall_time.entry(sysno).or_insert(0) += t.elapsed().as_micros() as u64;
-
+                                    debug!(?syscall, "Passthrough for seccomp syscall stop");
                                     return Ok(ProcessStatus::Alive);
                                 }
                                 _ => {
@@ -603,7 +584,7 @@ impl Hypervisor {
                                     // The shell/parent must not see this, or it'll think the child
                                     // was suspended.
                                     debug!(
-                                        "Swallowing initial kernel SIGSTOP for new fork/clone child"
+                                        "Suppressing initial kernel SIGSTOP for new fork/clone child"
                                     );
                                     process.state.pending_sigstop_suppression = false;
                                 } else {

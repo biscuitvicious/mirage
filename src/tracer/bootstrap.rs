@@ -7,13 +7,14 @@ use nix::sys::signal::{Signal, kill};
 use nix::sys::wait::{WaitPidFlag, WaitStatus, waitpid};
 use nix::unistd::{ForkResult, Pid, chdir, execve, fork};
 use std::collections::HashMap;
+use std::env;
 use std::ffi::CString;
 use std::fmt::Display;
 use std::fs::File;
 use std::iter::once;
 use std::path::{Path, PathBuf};
+use std::thread;
 use std::time::{Duration, Instant};
-use std::{env, thread};
 use tracing::warn;
 use util::into_c_strings;
 
@@ -22,7 +23,7 @@ use tracing::{debug, info};
 use crate::{
     tracee::{process::TraceeProcess, ptrace_ext},
     tracer::{
-        process::{ResumeMode, SupervisedProcess},
+        process::SupervisedProcess,
         vfs::{FsOp, Symlinks, VFS},
     },
 };
@@ -222,7 +223,8 @@ impl BootstrapInit {
 
         info!(host_workdir = ?self.host_workdir, host_cmd = ?self.c_host_cmd, argv = ?self.argv, envp = env_preview, "Forking and executing command under tracing hypervisor");
 
-        let seccomp = env::var("MIRAGE_SECCOMP").is_ok();
+        let seccomp = !(env::var("MIRAGE_SECCOMP") == Ok("0".to_string()));
+
         debug!("Seccomp: {}", if seccomp { "enabled" } else { "disabled" });
 
         match unsafe { fork() } {
@@ -526,7 +528,7 @@ impl BootstrapForkParent {
 
             // Fast Path: if seccomp is active, start with PTRACE_CONT to only
             // stop at filtered syscalls.
-            root_ctx.state.resume_mode = ResumeMode::Cont;
+            //root_ctx.state.resume_mode = ResumeMode::Cont;
 
             info!(elapsed = ?total_start.elapsed(), "Bootstrap complete");
 
