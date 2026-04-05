@@ -57,9 +57,9 @@ pub fn arch_word_align(size: usize) -> usize {
     (size + (alignment - 1)) & !(alignment - 1)
 }
 
-pub fn into_c_strings<J>(vals: J) -> Result<Vec<CString>, NulError>
+pub fn into_c_strings<I>(vals: I) -> Result<Vec<CString>, NulError>
 where
-    J: Iterator<Item = String>,
+    I: IntoIterator<Item = String>,
 {
     vals.into_iter()
         .map(into_c_string)

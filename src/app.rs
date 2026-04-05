@@ -33,9 +33,12 @@ pub struct Args {
     #[arg(short, long)]
     system: bool,
 
-    /// Pass-through environment variables to the guest
+    /// Pass through environment variables to the guest
     #[arg(long)]
     keep_env: bool,
+
+    #[arg(short, long)]
+    quiet: bool,
 
     #[arg(short, long)]
     verbose: bool,
@@ -101,7 +104,7 @@ where
             .ok_or_else(|| anyhow::anyhow!("cmd is required"))?,
         app_args.args,
         app_args.keep_env,
-        false,
+        app_args.quiet,
     )?
     .dispatch();
 

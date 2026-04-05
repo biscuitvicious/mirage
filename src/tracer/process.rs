@@ -16,8 +16,6 @@ use nix::{
 use syscalls::Sysno::{self, getpid, mmap};
 use tracing::debug;
 
-use super::memory::scratch::{ScratchAllocation, TracerScratchArea};
-
 use crate::tracee::{
     arch::native::NativeRegistersBackup,
     get_syscall_info::SyscallDefinition,
@@ -25,11 +23,19 @@ use crate::tracee::{
     registers::{Registers, SyscallEntry, SyscallExit},
 };
 
+use super::memory::scratch::{ScratchAllocation, TracerScratchArea};
+
+#[cfg(target_os = "android")]
+const PTRACE_LISTEN: libc::c_int = 0x4208;
+
+#[cfg(not(target_os = "android"))]
+use libc::PTRACE_LISTEN;
+
 fn ptrace_listen(pid: Pid, signal: Option<Signal>) -> nix::Result<()> {
     let sig = signal.map_or(0, |s| s as i32);
     Errno::result(unsafe {
         libc::ptrace(
-            libc::PTRACE_LISTEN,
+            PTRACE_LISTEN,
             pid.as_raw() as libc::c_ulong,
             std::ptr::null_mut::<libc::c_void>(),
             sig as libc::c_ulong,
@@ -167,7 +173,7 @@ pub struct TransientState {
     /// lets the SIGSTOP handler distinguish that internal stop from an
     /// external SIGSTOP (e.g., `kill -STOP`, Ctrl+Z) which must be forwarded.
     /// Cleared on the first syscall entry after creation.
-    pub just_created: bool,
+    pub pending_sigstop_suppression: bool,
     /// How to resume this tracee after the current ptrace stop is processed.
     /// Defaults to `ResumeMode::Syscall`. Set to `ResumeMode::Listen` when
     /// a group-stop must be preserved (SEIZE mode), then auto-resets to `Syscall`.
@@ -421,20 +427,25 @@ impl SupervisedProcess {
     ///
     /// After resuming with `Listen` or `Cont`, the mode auto-resets to `Syscall`
     /// so the next stop defaults to normal syscall tracing.
-    pub fn resume(&mut self) -> Result<()> {
+    pub fn resume(&mut self, seccomp: bool) -> Result<()> {
         let signal = self.state.pending_signals.pop_front();
-        match self.state.resume_mode {
-            ResumeMode::Syscall => ptrace::syscall(self.pid, signal),
-            ResumeMode::Listen => {
-                let result = ptrace_listen(self.pid, signal);
-                self.state.resume_mode = ResumeMode::Syscall;
-                return result.with_context(|| format!("Failed to PTRACE_LISTEN {:?}", self.pid));
+        if seccomp {
+            match self.state.resume_mode {
+                ResumeMode::Syscall => ptrace::syscall(self.pid, signal),
+                ResumeMode::Listen => {
+                    let result = ptrace_listen(self.pid, signal);
+                    self.state.resume_mode = ResumeMode::Syscall;
+                    return result
+                        .with_context(|| format!("Failed to PTRACE_LISTEN {:?}", self.pid));
+                }
+                ResumeMode::Cont => {
+                    let result = ptrace::cont(self.pid, signal);
+                    self.state.resume_mode = ResumeMode::Syscall;
+                    return result.with_context(|| format!("Failed to PTRACE_CONT {:?}", self.pid));
+                }
             }
-            ResumeMode::Cont => {
-                let result = ptrace::cont(self.pid, signal);
-                self.state.resume_mode = ResumeMode::Syscall;
-                return result.with_context(|| format!("Failed to PTRACE_CONT {:?}", self.pid));
-            }
+        } else {
+            ptrace::syscall(self.pid, signal)
         }
         .with_context(|| {
             format!(

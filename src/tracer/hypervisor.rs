@@ -1,48 +1,50 @@
-use anyhow::{Context, Result, bail, format_err};
-
-use libc::CLONE_THREAD;
-use nix::errno::Errno;
-use nix::sys::{
-    ptrace,
-    signal::{Signal, kill},
-    wait::{WaitStatus, waitpid},
+use std::{
+    collections::HashMap,
+    ffi::CString,
+    fmt::Debug,
+    io, mem,
+    os::unix::ffi::OsStrExt,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Instant,
 };
-use nix::unistd::Pid;
-use std::collections::HashMap;
-use std::ffi::CString;
-use std::fmt::Debug;
-use std::os::unix::ffi::OsStrExt;
-use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::time::Instant;
-use std::{io, mem};
+
+use anyhow::{Context, Result, bail, format_err};
+use nix::{
+    errno::Errno,
+    sys::{
+        ptrace::{self, Event},
+        signal::{Signal, kill},
+        wait::{WaitStatus, waitpid},
+    },
+    unistd::Pid,
+};
 use syscalls::Sysno::{self, *};
-use tracing::{debug, debug_span, error, info, trace, warn};
+use tracing::{debug, debug_span, error, field, info, trace, warn};
 
 use util::format::Hex;
 
-use crate::tracee::memory::RemoteBuffer;
-use crate::{
-    tracee::{
-        arch::native::InstructionPointer,
-        get_syscall_info::SyscallInfo,
-        process::TraceeProcess,
-        registers::{Registers, SyscallEntry},
+use crate::tracee::{
+    arch::native::InstructionPointer,
+    get_syscall_info::SyscallInfo,
+    memory::RemoteBuffer,
+    process::TraceeProcess,
+    registers::{Registers, SyscallEntry},
+};
+
+use super::{
+    bootstrap::BootstrapHandover,
+    elf::read_elf_interp,
+    memory::{
+        pack::CommandInvocationPacker,
+        scratch::{ScratchAllocation, ScratchAllocationError, TracerScratchArea},
     },
-    tracer::{
-        bootstrap::BootstrapHandover,
-        elf::read_elf_interp,
-        memory::{
-            pack::CommandInvocationPacker,
-            scratch::{ScratchAllocation, ScratchAllocationError, TracerScratchArea},
-        },
-        process::{
-            PathRewrite, ProcessEnvironment, ProcessStatus, ResumeMode, SupervisedProcess,
-            SyscallBoundary,
-        },
-        syscalls::{AutoResolveConfig, AutoResolveRule},
-        vfs::{FsOp, ReaddirSessionKey, ResolutionResult, Symlinks, VFS},
+    process::{
+        PathRewrite, ProcessEnvironment, ProcessStatus, ResumeMode, SupervisedProcess,
+        SyscallBoundary,
     },
+    syscalls::{AutoResolveConfig, AutoResolveRule},
+    vfs::{FsOp, ReaddirSessionKey, ResolutionResult, Symlinks, VFS},
 };
 
 // ==========================================
@@ -78,13 +80,18 @@ pub struct Hypervisor {
     root_pid: Pid,
     root_exit_code: Option<i32>,
     syscall_time: HashMap<Sysno, u64>,
+    seccomp: bool,
 }
 // Hypervisor
 // ==========================================
 
 impl Hypervisor {
     pub fn new(handover: BootstrapHandover) -> Self {
-        let BootstrapHandover { vfs, root_child } = handover;
+        let BootstrapHandover {
+            vfs,
+            root_child,
+            seccomp: seccomp_mode,
+        } = handover;
         let root_pid = root_child.pid;
 
         let processes = HashMap::from([(root_child.pid, root_child)]);
@@ -95,6 +102,7 @@ impl Hypervisor {
             root_pid,
             root_exit_code: None,
             syscall_time: HashMap::new(),
+            seccomp: seccomp_mode,
         }
     }
 
@@ -108,7 +116,7 @@ impl Hypervisor {
 
         // Kickstart all initial processes (currently just the root)
         for process in self.processes.values_mut() {
-            process.resume()?;
+            process.resume(self.seccomp)?;
         }
 
         info!("Active.");
@@ -168,13 +176,13 @@ impl Hypervisor {
 
             let top_str = syscall_times
                 .iter()
-                .take(15)
+                .take(5)
                 .map(|(sysno, time_us)| format!("{}={:.2}ms", sysno, **time_us as f64 / 1000.0))
                 .collect::<Vec<_>>()
                 .join(", ");
 
             info!(
-                "Exit Total: {:.2}s | Loop: {:.2}s ({} iterations, {} syscalls) | Wait: {:.2}s | Dispatch: {:.2}s | Top: {}",
+                "Final Total: Timings: {:.2}s | Loop: {:.2}s ({} iterations, {} syscalls) | Wait: {:.2}s | Dispatch: {:.2}s | Top: {}",
                 total_time.as_secs_f64(),
                 loop_time.as_secs_f64(),
                 loop_count,
@@ -231,7 +239,7 @@ impl Hypervisor {
                     self.root_exit_code = Some(status);
                 }
 
-                match process.resume() {
+                match process.resume(self.seccomp) {
                     Ok(_) => {
                         self.processes.insert(pid, process);
                     }
@@ -327,72 +335,66 @@ impl Hypervisor {
         let syscall_time = &mut self.syscall_time;
         match status {
             WaitStatus::PtraceSyscall(_) => {
-                let span = debug_span!("syscall");
+                let span = debug_span!("syscall", "sysno" = field::Empty);
                 let _enter = span.enter();
 
                 let syscall_info = process.tracee.get_syscall_info()?;
 
-                let (sysno, result) = match syscall_info {
+                match syscall_info {
                     SyscallInfo::SyscallEntry { syscall, .. } => {
                         process.state.last_syscall_entry = Some(syscall);
                         process.state.boundary = Some(SyscallBoundary::Entry);
-                        let no = match syscall.try_sysno() {
-                            Some(no) => no,
-                            None => {
-                                debug!(nr = syscall.nr, "Passthrough for unknown syscall");
-                                return Ok(ProcessStatus::Alive);
-                            }
+                        process.state.resume_mode = ResumeMode::Syscall;
+
+                        let Some(sysno) = syscall.try_sysno() else {
+                            debug!(nr = syscall.nr, "Passthrough for unknown syscall");
+                            return Ok(ProcessStatus::Alive);
                         };
-                        (no, None)
+
+                        span.record("sysno", sysno.to_string());
+
+                        debug!(?syscall_info, "Syscall entry triggered");
+
+                        let t = Instant::now();
+                        Self::handle_syscall_entry(vfs, process, sysno)?;
+                        *syscall_time.entry(sysno).or_insert(0) += t.elapsed().as_micros() as u64;
+
+                        Ok(ProcessStatus::Alive)
                     }
                     SyscallInfo::SyscallExit { result, .. } => {
                         process.state.boundary = Some(SyscallBoundary::Exit);
-                        let no = match process
+                        process.state.resume_mode = ResumeMode::Cont;
+
+                        let Some(sysno) = process
                             .state
                             .last_syscall_entry
                             .as_ref()
                             .and_then(|s| s.try_sysno())
-                        {
-                            Some(no) => no,
-                            None => {
-                                debug!("Passthrough for syscall exit without entry record");
-                                return Ok(ProcessStatus::Alive);
-                            }
+                        else {
+                            debug!(
+                                "Passthrough for unknown syscall or syscall exit without entry record"
+                            );
+                            return Ok(ProcessStatus::Alive);
                         };
-                        (no, Some(result))
+
+                        span.record("sysno", sysno.to_string());
+
+                        debug!(?syscall_info, "Syscall exit triggered");
+
+                        let t = Instant::now();
+                        Self::handle_syscall_exit(vfs, process, sysno, result)?;
+                        *syscall_time.entry(sysno).or_insert(0) += t.elapsed().as_micros() as u64;
+
+                        Ok(ProcessStatus::Alive)
                     }
                     _ => {
                         debug!(?syscall_info, "Passthrough for non-entry/exit syscall stop");
-                        return Ok(ProcessStatus::Alive);
+                        Ok(ProcessStatus::Alive)
                     }
-                };
-
-                drop(_enter);
-
-                let span = debug_span!("syscall", %sysno);
-                let _enter = span.enter();
-
-                debug!(?syscall_info, "Syscall detected");
-
-                match (sysno, result) {
-                    (sysno, None) => {
-                        let t = Instant::now();
-                        Self::handle_syscall_entry(vfs, process, sysno)?;
-                        *syscall_time.entry(sysno).or_insert(0) += t.elapsed().as_micros() as u64;
-                    }
-                    (sysno, Some(res)) => {
-                        let t = Instant::now();
-                        Self::handle_syscall_exit(vfs, process, sysno, res)?;
-                        *syscall_time.entry(sysno).or_insert(0) += t.elapsed().as_micros() as u64;
-                    }
-                };
-
-                trace!("Finished processing syscall");
-                Ok(ProcessStatus::Alive)
+                }
             }
 
             WaitStatus::PtraceEvent(_pid, _sig, event) => {
-                use ptrace::Event;
                 match Self::ptrace_event_from_i32(event) {
                     Some(Event::PTRACE_EVENT_EXEC) => {
                         info!("Exec event detected, resetting process state");
@@ -445,7 +447,7 @@ impl Hypervisor {
                                 let is_thread = process
                                     .state
                                     .pending_clone_flags
-                                    .map(|flags| (flags as i32) & CLONE_THREAD != 0)
+                                    .map(|flags| (flags as i32) & libc::CLONE_THREAD != 0)
                                     .unwrap_or(false);
 
                                 let (child_tgid, child_env) = if is_thread {
@@ -469,8 +471,9 @@ impl Hypervisor {
                                         let mut child_process =
                                             SupervisedProcess::new(TraceeProcess::new(child_pid));
 
-                                        child_process.state.just_created = true;
+                                        child_process.state.pending_sigstop_suppression = true;
                                         child_process.tgid = child_tgid;
+                                        child_process.state.resume_mode = ResumeMode::Cont;
 
                                         // Re-initialize scratch area for the child using the child's process handle
                                         // but preserving the parent's address/size (since fork duplicates address space)
@@ -499,8 +502,9 @@ impl Hypervisor {
                                         // (CWD, fd_paths) if the child hasn't modified them.
                                         let child_process = slot.get_mut();
 
-                                        child_process.state.just_created = true;
+                                        child_process.state.pending_sigstop_suppression = true;
                                         child_process.tgid = child_tgid;
+                                        child_process.state.resume_mode = ResumeMode::Cont;
 
                                         if is_thread {
                                             // For threads, replace the entire environment to ensure it's shared.
@@ -549,35 +553,82 @@ impl Hypervisor {
                             }
                         }
                     }
+                    Some(Event::PTRACE_EVENT_SECCOMP) => {
+                        if self.seccomp {
+                            let syscall_info = process.tracee.get_syscall_info()?;
+                            match syscall_info {
+                                SyscallInfo::SyscallSeccomp { syscall, .. } => {
+                                    // process.state.last_syscall_entry = Some(syscall);
+                                    // process.state.boundary = Some(SyscallBoundary::Entry);
+                                    // process.state.resume_mode = ResumeMode::Syscall;
+
+                                    let Some(_sysno) = syscall.try_sysno() else {
+                                        debug!(
+                                            nr = syscall.nr,
+                                            "Passthrough for unknown syscall (seccomp)"
+                                        );
+                                        return Ok(ProcessStatus::Alive);
+                                    };
+
+                                    // let t = Instant::now();
+                                    // Self::handle_syscall_entry(vfs, process, sysno)?;
+                                    // *syscall_time.entry(sysno).or_insert(0) += t.elapsed().as_micros() as u64;
+
+                                    return Ok(ProcessStatus::Alive);
+                                }
+                                _ => {
+                                    debug!(
+                                        ?syscall_info,
+                                        "Passthrough for non-seccomp syscall stop"
+                                    );
+                                    return Ok(ProcessStatus::Alive);
+                                }
+                            }
+                        }
+                    }
                     Some(Event::PTRACE_EVENT_STOP) => {
-                        // In SEIZE mode, group-stops (SIGSTOP, SIGTSTP, SIGTTIN, SIGTTOU) arrive
-                        // as PTRACE_EVENT_STOP instead of WaitStatus::Stopped.
-                        // Resuming with PTRACE_SYSCALL would bypass the group-stop
-                        // (tracee continues executing). Instead, use PTRACE_LISTEN
-                        // to keep the tracee stopped while still receiving ptrace events.
-                        //
-                        // Note: The bootstrap child never sets just_created (it blocks on the
-                        // sync pipe, not SIGSTOP). This path only applies to fork/clone children,
-                        // which the kernel stops with SIGSTOP before their first instruction.
-                        if _sig == Signal::SIGSTOP {
-                            if process.state.just_created {
-                                // Initial SIGSTOP from kernel for a new fork/clone child — swallow.
-                                // The shell/parent must not see this, or it'll think the child
-                                // was suspended.
-                                debug!(
-                                    "Swallowing initial kernel SIGSTOP for new fork/clone child"
-                                );
-                                process.state.just_created = false;
-                            } else {
-                                // External SIGSTOP (Ctrl+Z, kill -STOP) — keep tracee stopped
-                                debug!("Group-stop: external SIGSTOP, using PTRACE_LISTEN");
+                        if self.seccomp {
+                            // In SEIZE mode, group-stops (SIGSTOP, SIGTSTP, SIGTTIN, SIGTTOU) arrive
+                            // as PTRACE_EVENT_STOP instead of WaitStatus::Stopped.
+                            // Resuming with PTRACE_SYSCALL would bypass the group-stop
+                            // (tracee continues executing). Instead, use PTRACE_LISTEN
+                            // to keep the tracee stopped while still receiving ptrace events.
+                            //
+                            // Note: The bootstrap child never sets just_created (it blocks on the
+                            // sync pipe, not SIGSTOP). This path only applies to fork/clone children,
+                            // which the kernel stops with SIGSTOP before their first instruction.
+                            if _sig == Signal::SIGSTOP {
+                                if process.state.pending_sigstop_suppression {
+                                    // Initial SIGSTOP from kernel for a new fork/clone child — swallow.
+                                    // The shell/parent must not see this, or it'll think the child
+                                    // was suspended.
+                                    debug!(
+                                        "Swallowing initial kernel SIGSTOP for new fork/clone child"
+                                    );
+                                    process.state.pending_sigstop_suppression = false;
+                                } else {
+                                    // External SIGSTOP (Ctrl+Z, kill -STOP) — keep tracee stopped
+                                    debug!("Group-stop: external SIGSTOP, using PTRACE_LISTEN");
+                                    process.state.resume_mode = ResumeMode::Listen;
+                                }
+                            } else if _sig != Signal::SIGTRAP {
+                                // SIGTSTP, SIGTTIN, SIGTTOU — keep stopped, forward signal
+                                debug!(?_sig, "Group-stop, using PTRACE_LISTEN");
+                                process.state.pending_signals.push_back(_sig);
                                 process.state.resume_mode = ResumeMode::Listen;
                             }
-                        } else if _sig != Signal::SIGTRAP {
-                            // SIGTSTP, SIGTTIN, SIGTTOU — keep stopped, forward signal
-                            debug!(?_sig, "Group-stop, using PTRACE_LISTEN");
-                            process.state.pending_signals.push_back(_sig);
-                            process.state.resume_mode = ResumeMode::Listen;
+                        } else {
+                            // PTRACE_EVENT_STOP fires for group-stops (SIGSTOP, SIGTSTP, SIGTTIN,
+                            // SIGTTOU) when PTRACE_O_TRACECLONE is set. The signal in the
+                            // WaitStatus indicates which signal caused the group-stop.
+                            // We must forward it to maintain correct job control semantics.
+                            if _sig != Signal::SIGTRAP && _sig != Signal::SIGSTOP {
+                                debug!(
+                                    ?_sig,
+                                    "Forwarding group-stop signal from PTRACE_EVENT_STOP"
+                                );
+                                process.state.pending_signals.push_back(_sig);
+                            }
                         }
                     }
                     _ => {
@@ -606,11 +657,11 @@ impl Hypervisor {
             }
 
             WaitStatus::Stopped(_, Signal::SIGSTOP) => {
-                if process.state.just_created {
+                if process.state.pending_sigstop_suppression {
                     // This is the initial stop after a fork/clone, which must be swallowed.
                     // The parent process (e.g. the shell) should not see this, otherwise it
                     // will assume the child process has been suspended.
-                    debug!("Swallowing initial SIGSTOP for new child process");
+                    info!("Swallowing initial SIGSTOP for new child process");
                 } else {
                     // External SIGSTOP (e.g., kill -STOP, Ctrl+Z) — forward to tracee.
                     debug!("Forwarding external SIGSTOP to tracee");
@@ -623,10 +674,9 @@ impl Hypervisor {
                 // Only queue signals that are NOT internal ptrace stops.
                 // SIGTRAP (handled above) is internal. SIGSTOP is now handled
                 // conditionally by its own arm above.
-                if sig != Signal::SIGTRAP {
-                    debug!(?sig, "Queueing external signal for injection");
-                    process.state.pending_signals.push_back(sig);
-                }
+                debug!(?sig, "Queueing external signal for injection");
+                process.state.pending_signals.push_back(sig);
+
                 Ok(ProcessStatus::Alive)
             }
 
@@ -656,13 +706,13 @@ impl Hypervisor {
         process: &mut SupervisedProcess,
         sysno: Sysno,
     ) -> Result<()> {
-        let span = tracing::trace_span!("pre-entry");
+        let span = tracing::trace_span!("entry");
         let _enter = span.enter();
 
         // Clear per-syscall state from previous syscall
         process.state.pending_path_rewrite = None;
         process.state.scratch_allocations.clear();
-        process.state.just_created = false;
+        process.state.pending_sigstop_suppression = false;
 
         // --- 0. SCRATCH AREA AUTO-ALLOCATION ---
         // Greedily allocate a scratch area as soon as possible, to prevent us ending up in
@@ -1105,7 +1155,7 @@ impl Hypervisor {
         sysno: Sysno,
         info_result: Result<u64, u64>,
     ) -> Result<()> {
-        let span = tracing::trace_span!("post-exit");
+        let span = tracing::trace_span!("exit");
         let _enter = span.enter();
 
         let entry_args = match process.state.last_syscall_entry.as_ref() {
@@ -1899,21 +1949,13 @@ impl Hypervisor {
             #[cfg(target_arch = "x86_64")]
             let stat_data: Vec<u8> = match sysno {
                 statx => {
-                    // statx structure for x86_64:
-                    // stx_mask(4,0), stx_blksize(4,4), stx_attributes(8,8),
-                    // stx_nlink(4,16), stx_uid(4,20), stx_gid(4,24),
-                    // stx_mode(2,28), __statx_pad1(2,30),
-                    // stx_ino(8,32), stx_size(8,40), stx_blocks(8,48), ...
                     let mut data = vec![0u8; 256];
-                    // stx_mask = STATX_TYPE | STATX_MODE | STATX_SIZE | STATX_BLOCKS | STATX_NLINK
-                    data[0..4].copy_from_slice(&0x8DFFu32.to_le_bytes());
+                    // stx_mask = STATX_BASIC_STATS (0x7ff)
+                    data[0..4].copy_from_slice(&0x07FFu32.to_le_bytes());
                     // stx_blksize = 4096
                     data[4..8].copy_from_slice(&4096u32.to_le_bytes());
-                    // stx_attributes = 0
-                    // stx_nlink = 2 (. and ..)
+                    // stx_nlink = 2
                     data[16..20].copy_from_slice(&2u32.to_le_bytes());
-                    // stx_uid = 0
-                    // stx_gid = 0
                     // stx_mode = directory mode - uint16_t at offset 28
                     data[28..30].copy_from_slice(&(mode as u16).to_le_bytes());
                     // stx_ino (8 bytes) at offset 32
@@ -1922,6 +1964,17 @@ impl Hypervisor {
                     data[40..48].copy_from_slice(&4096i64.to_le_bytes());
                     // stx_blocks = 8 at offset 48
                     data[48..56].copy_from_slice(&8i64.to_le_bytes());
+
+                    let now = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap_or_default();
+                    let sec = now.as_secs() as i64;
+                    let nsec = now.subsec_nanos() as i32;
+
+                    for &offset in &[72, 88, 104] {
+                        data[offset..offset + 8].copy_from_slice(&sec.to_le_bytes());
+                        data[offset + 8..offset + 12].copy_from_slice(&nsec.to_le_bytes());
+                    }
                     data
                 }
                 stat | lstat | fstat | newfstatat => {
@@ -1939,13 +1992,36 @@ impl Hypervisor {
 
             #[cfg(target_arch = "aarch64")]
             let stat_data: Vec<u8> = match sysno {
-                statx | fstatat | fstat => {
-                    let mut data = vec![0u8; 128];
-                    data[0..8].copy_from_slice(&ino.to_le_bytes());
-                    data[8..16].copy_from_slice(&2u64.to_le_bytes());
-                    data[16..20].copy_from_slice(&mode.to_le_bytes());
-                    data[32..40].copy_from_slice(&4096i64.to_le_bytes());
+                statx => {
+                    let mut data = vec![0u8; 256];
+                    data[0..4].copy_from_slice(&0x07FFu32.to_le_bytes());
+                    data[4..8].copy_from_slice(&4096u32.to_le_bytes());
+                    data[16..20].copy_from_slice(&2u32.to_le_bytes());
+                    data[28..30].copy_from_slice(&(mode as u16).to_le_bytes());
+                    data[32..40].copy_from_slice(&ino.to_le_bytes());
+                    data[40..48].copy_from_slice(&4096i64.to_le_bytes());
                     data[48..56].copy_from_slice(&8i64.to_le_bytes());
+
+                    let now = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap_or_default();
+                    let sec = now.as_secs() as i64;
+                    let nsec = now.subsec_nanos() as i32;
+
+                    for &offset in &[72, 88, 104] {
+                        data[offset..offset + 8].copy_from_slice(&sec.to_le_bytes());
+                        data[offset + 8..offset + 12].copy_from_slice(&nsec.to_le_bytes());
+                    }
+                    data
+                }
+                fstatat | fstat => {
+                    let mut data = vec![0u8; 128];
+                    data[8..16].copy_from_slice(&ino.to_le_bytes());
+                    data[16..20].copy_from_slice(&mode.to_le_bytes());
+                    data[20..24].copy_from_slice(&2u32.to_le_bytes());
+                    data[48..56].copy_from_slice(&4096i64.to_le_bytes());
+                    data[56..60].copy_from_slice(&4096u32.to_le_bytes());
+                    data[64..72].copy_from_slice(&8i64.to_le_bytes());
                     data
                 }
                 _ => bail!("Invalid stat syscall for aarch64: {}", sysno),
@@ -2195,6 +2271,7 @@ impl Hypervisor {
             let base = &st as *const _ as usize;
             let dev = (&st.st_dev as *const _ as usize) - base;
             let ino = (&st.st_ino as *const _ as usize) - base;
+            debug!(dev, ino, "STAT: Calculated offsets");
             (dev as u64, ino as u64)
         };
 

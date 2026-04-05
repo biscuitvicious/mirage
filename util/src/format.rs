@@ -54,25 +54,25 @@ pub fn truncate(str: impl AsRef<str>, max_length: usize, ellipsis: impl AsRef<st
 ///
 /// Postcondition:
 /// - The returned string will have at most `max_length` Unicode characters.
-pub fn truncating_join<'a, T>(
-    items: T,
+pub fn truncating_join<'a, I>(
+    items: I,
     delimiter: &'a str,
     max_length: usize,
     ellipsis: &'a str,
 ) -> String
 where
-    T: IntoIterator,
-    T::Item: Into<String>,
+    I: IntoIterator,
+    I::Item: AsRef<str>,
 {
     let mut result = String::new();
     let mut current_char_count = 0;
     let delimiter_char_count = delimiter.chars().count();
     let ellipsis_char_count = ellipsis.chars().count();
 
-    let items_vec: Vec<String> = items.into_iter().map(Into::into).collect();
+    for (i, item) in items.into_iter().enumerate() {
+        let item = item.as_ref();
 
-    for (i, item_str) in items_vec.iter().enumerate() {
-        let item_char_count = item_str.chars().count();
+        let item_char_count = item.chars().count();
         let added_chars = if i > 0 {
             delimiter_char_count + item_char_count
         } else {
@@ -94,7 +94,7 @@ where
             if current_char_count < target_content_chars {
                 let remaining = target_content_chars - current_char_count;
                 let take = remaining.min(item_char_count);
-                result.extend(item_str.chars().take(take));
+                result.extend(item.chars().take(take));
                 current_char_count += take;
             }
 
@@ -117,7 +117,7 @@ where
             result.push_str(delimiter);
             current_char_count += delimiter_char_count;
         }
-        result.push_str(item_str);
+        result.push_str(item);
         current_char_count += item_char_count;
     }
 

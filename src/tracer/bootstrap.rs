@@ -2,24 +2,27 @@ use anyhow::{Context, Result, anyhow, bail};
 use libc::{O_CLOEXEC, O_NONBLOCK, pipe2};
 use nix::errno::Errno;
 use nix::sys::ptrace;
+use nix::sys::signal;
 use nix::sys::signal::{Signal, kill};
 use nix::sys::wait::{WaitPidFlag, WaitStatus, waitpid};
 use nix::unistd::{ForkResult, Pid, chdir, execve, fork};
 use std::collections::HashMap;
 use std::ffi::CString;
 use std::fmt::Display;
+use std::fs::File;
 use std::iter::once;
 use std::path::{Path, PathBuf};
-use std::thread;
 use std::time::{Duration, Instant};
+use std::{env, thread};
+use tracing::warn;
 use util::into_c_strings;
 
-use tracing::info;
+use tracing::{debug, info};
 
 use crate::{
     tracee::process::TraceeProcess,
     tracer::{
-        process::SupervisedProcess,
+        process::{ResumeMode, SupervisedProcess},
         vfs::{FsOp, Symlinks, VFS},
     },
 };
@@ -29,8 +32,11 @@ use util::{format::truncating_join, into_c_string};
 #[repr(i32)]
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Ord, PartialOrd, Debug)]
 pub enum StartupStage {
-    SyncPipeRead = 1,
+    Traceme = 1,
+    RaiseStop,
+    AwaitParent,
     Silence,
+    Seccomp,
     Chdir,
     Execve,
     ICantEven,
@@ -39,11 +45,14 @@ pub enum StartupStage {
 impl StartupStage {
     pub fn from(i: i32) -> Self {
         match i {
-            1 => StartupStage::SyncPipeRead,
-            2 => StartupStage::Silence,
-            3 => StartupStage::Chdir,
-            4 => StartupStage::Execve,
-            5 => StartupStage::ICantEven,
+            1 => StartupStage::Traceme,
+            2 => StartupStage::RaiseStop,
+            3 => StartupStage::AwaitParent,
+            4 => StartupStage::Silence,
+            5 => StartupStage::Seccomp,
+            6 => StartupStage::Chdir,
+            7 => StartupStage::Execve,
+            8 => StartupStage::ICantEven,
             invalid => panic!("Invalid startup stage: {}", invalid),
         }
     }
@@ -56,8 +65,11 @@ impl StartupStage {
 impl Display for StartupStage {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            StartupStage::SyncPipeRead => write!(f, "SyncPipeRead"),
+            StartupStage::Traceme => write!(f, "Traceme"),
+            StartupStage::RaiseStop => write!(f, "RaiseStop"),
+            StartupStage::AwaitParent => write!(f, "AwaitParent"),
             StartupStage::Silence => write!(f, "Silence"),
+            StartupStage::Seccomp => write!(f, "Seccomp"),
             StartupStage::Chdir => write!(f, "Chdir"),
             StartupStage::Execve => write!(f, "Execve"),
             StartupStage::ICantEven => write!(f, "ICantEven"),
@@ -85,6 +97,7 @@ pub struct BootstrapForkChild {
     pub argv: Vec<CString>,
     pub envp: Vec<CString>,
     pub quiet: bool,
+    pub seccomp: bool,
 }
 
 #[derive(Debug)]
@@ -94,12 +107,15 @@ pub struct BootstrapForkParent {
     pub sync_pipe_write: i32,
     pub vfs: VFS,
     pub guest_workdir: PathBuf,
+    pub quiet: bool,
+    pub seccomp: bool,
 }
 
 #[derive(Debug)]
 pub struct BootstrapHandover {
     pub vfs: VFS,
     pub root_child: SupervisedProcess,
+    pub seccomp: bool,
 }
 
 #[derive(Debug)]
@@ -198,13 +214,16 @@ impl BootstrapInit {
         let (sync_pipe_read, sync_pipe_write) = Self::create_pipe(O_CLOEXEC)?;
 
         let env_preview = truncating_join(
-            self.envp.iter().map(|cs| cs.to_str().unwrap()),
+            self.envp.iter().map(|cs| cs.to_string_lossy()),
             " ",
-            250,
+            200,
             "...",
         );
 
         info!(host_workdir = ?self.host_workdir, host_cmd = ?self.c_host_cmd, argv = ?self.argv, envp = env_preview, "Forking and executing command under tracing hypervisor");
+
+        let seccomp = env::var("MIRAGE_SECCOMP").is_ok();
+        debug!("Seccomp: {}", if seccomp { "enabled" } else { "disabled" });
 
         match unsafe { fork() } {
             Ok(ForkResult::Child) => {
@@ -218,6 +237,7 @@ impl BootstrapInit {
                     argv: self.argv,
                     envp: self.envp,
                     quiet: self.quiet,
+                    seccomp,
                 })
                 .dispatch()
             }
@@ -230,6 +250,8 @@ impl BootstrapInit {
                     sync_pipe_write,
                     vfs: self.vfs,
                     guest_workdir: self.guest_workdir,
+                    quiet: self.quiet,
+                    seccomp,
                 })
                 .dispatch()
             }
@@ -239,10 +261,79 @@ impl BootstrapInit {
 }
 
 impl BootstrapForkChild {
+    pub fn dispatch(self) -> Result<Bootstrap> {
+        let result = (|| -> std::result::Result<(), (StartupStage, Errno)> {
+            if self.seccomp {
+                self.await_parent_seize()
+                    .map_err(StartupStage::AwaitParent.errno_decorator())?;
+            } else {
+                ptrace::traceme().map_err(StartupStage::Traceme.errno_decorator())?;
+                signal::raise(Signal::SIGSTOP)
+                    .map_err(StartupStage::RaiseStop.errno_decorator())?;
+            }
+
+            if self.quiet {
+                Self::silence().map_err(StartupStage::Silence.errno_decorator())?;
+            }
+
+            if self.seccomp {
+                // Install seccomp-bpf filter to reduce ptrace stops.
+                // PR_SET_NO_NEW_PRIVS is required before installing a filter without CAP_SYS_ADMIN.
+                super::seccomp::set_no_new_privs().map_err(|e| (StartupStage::Seccomp, e))?;
+                super::seccomp::install_filter().map_err(|e| (StartupStage::Seccomp, e))?;
+            }
+
+            if !self.host_workdir.as_os_str().is_empty() {
+                chdir(self.host_workdir.as_path())
+                    .map_err(StartupStage::Chdir.errno_decorator())?;
+            }
+
+            execve(&self.host_cmd, &self.argv, &self.envp)
+                .map(|_| ())
+                .map_err(StartupStage::Execve.errno_decorator())?;
+
+            // we should never reach this but let's keep the compiler happy
+            Err((StartupStage::ICantEven, Errno::last()))
+        })();
+
+        if let Err((stage, errno)) = result {
+            let err_data = [stage as i32, errno as i32];
+            unsafe {
+                libc::write(self.write_error_fd, err_data.as_ptr() as *const _, 8);
+                libc::_exit(1);
+            }
+        }
+        unsafe { libc::_exit(0) };
+    }
+
+    fn await_parent_seize(&self) -> nix::Result<()> {
+        let mut buf = [0u8; 1];
+
+        // Pipe barrier: block reading from sync_pipe_read until the parent
+        // has SEIZEd us. The parent closes sync_pipe_write after seizing,
+        // which makes this read return 0 and unblocks us.
+        loop {
+            let n = unsafe { libc::read(self.sync_pipe_read, buf.as_mut_ptr() as *mut _, 1) };
+            if n == 0 {
+                break;
+            }
+            if n == -1 {
+                let err = Errno::last();
+                if err == Errno::EINTR {
+                    continue;
+                }
+                return Err(err);
+            }
+        }
+
+        Ok(())
+    }
+
     fn silence() -> nix::Result<()> {
         use std::os::unix::io::IntoRawFd;
-        let dev_null_read = std::fs::File::open("/dev/null").map_err(|_| Errno::last())?;
-        let dev_null_write = std::fs::File::create("/dev/null").map_err(|_| Errno::last())?;
+
+        let dev_null_read = File::open("/dev/null").map_err(|_| Errno::last())?;
+        let dev_null_write = File::create("/dev/null").map_err(|_| Errno::last())?;
 
         let read_fd = dev_null_read.into_raw_fd();
         if unsafe { libc::dup2(read_fd, 0) } == -1 {
@@ -262,58 +353,193 @@ impl BootstrapForkChild {
         if write_fd > 2 {
             unsafe { libc::close(write_fd) };
         }
+
         Ok(())
-    }
-
-    pub fn dispatch(self) -> Result<Bootstrap> {
-        let result = (|| -> std::result::Result<(), (StartupStage, Errno)> {
-            // Pipe barrier: block reading from sync_pipe_read until the parent
-            // has SEIZEd us. The parent closes sync_pipe_write after seizing,
-            // which makes this read return 0 and unblocks us.
-            let mut buf = [0u8; 1];
-            loop {
-                let n = unsafe { libc::read(self.sync_pipe_read, buf.as_mut_ptr() as *mut _, 1) };
-                if n == 0 {
-                    break;
-                }
-                if n == -1 {
-                    let err = Errno::last();
-                    if err == Errno::EINTR {
-                        continue;
-                    }
-                    return Err((StartupStage::SyncPipeRead, err));
-                }
-            }
-
-            if self.quiet {
-                Self::silence().map_err(StartupStage::Silence.errno_decorator())?;
-            }
-
-            if !self.host_workdir.as_os_str().is_empty() {
-                chdir(self.host_workdir.as_path())
-                    .map_err(StartupStage::Chdir.errno_decorator())?;
-            }
-
-            execve(&self.host_cmd, &self.argv, &self.envp)
-                .map(|_| ())
-                .map_err(StartupStage::Execve.errno_decorator())?;
-
-            // we should never reach here but let's keep the compiler happy
-            Err((StartupStage::ICantEven, Errno::last()))
-        })();
-
-        if let Err((stage, errno)) = result {
-            let err_data = [stage as i32, errno as i32];
-            unsafe {
-                libc::write(self.write_error_fd, err_data.as_ptr() as *const _, 8);
-                libc::_exit(1);
-            }
-        }
-        unsafe { libc::_exit(0) };
     }
 }
 
 impl BootstrapForkParent {
+    fn dispatch(self) -> anyhow::Result<BootstrapHandover> {
+        let child_pid = self.tracee.pid;
+        let total_start = Instant::now();
+
+        let status = if self.seccomp {
+            // 1. SEIZE the child with all ptrace options at once.
+            //    Unlike TRACEME + setoptions, SEIZE sets options atomically.
+            //    It also enables PTRACE_EVENT_SECCOMP for future BPF integration.
+            //
+            //    The child is blocked on the sync pipe and won't run until we
+            //    close sync_pipe_write below, so there's no race.
+            let full_opts = ptrace::Options::PTRACE_O_EXITKILL
+                | ptrace::Options::PTRACE_O_TRACESYSGOOD
+                | ptrace::Options::PTRACE_O_TRACEEXEC
+                | ptrace::Options::PTRACE_O_TRACEFORK
+                | ptrace::Options::PTRACE_O_TRACEVFORK
+                | ptrace::Options::PTRACE_O_TRACECLONE
+                | ptrace::Options::PTRACE_O_TRACEEXIT
+                | ptrace::Options::PTRACE_O_TRACESECCOMP;
+
+            ptrace::seize(child_pid, full_opts).with_context(|| {
+                format!(
+                    "Failed to seize child {:?} with options {:?}",
+                    child_pid, full_opts,
+                )
+            })?;
+
+            // 2. Interrupt the child so it stops (it's currently blocked on the pipe).
+            //    PTRACE_INTERRUPT is race-free since the child is genuinely stopped
+            //    on the pipe read, not executing any syscalls.
+            ptrace::interrupt(child_pid).context("Failed to interrupt child after seize")?;
+
+            // 3. Wait for the interrupt stop, draining any intermediate events.
+            loop {
+                let status = waitpid(child_pid, None).context("Failed initial waitpid")?;
+                match status {
+                    WaitStatus::PtraceEvent(_, Signal::SIGTRAP, event)
+                        if event == ptrace::Event::PTRACE_EVENT_STOP as i32 =>
+                    {
+                        break;
+                    }
+                    WaitStatus::PtraceEvent(_, _, _) => {
+                        ptrace::cont(child_pid, None).with_context(|| {
+                            format!("Failed to cont after early event {:?}", status)
+                        })?;
+                    }
+                    other => {
+                        bail!("Unexpected status waiting for interrupt: {:?}", other);
+                    }
+                }
+            }
+
+            // 4. Release the sync pipe barrier so the child can proceed to execve.
+            //    The child is now in a ptrace stop, so closing the pipe here is safe.
+            unsafe { libc::close(self.sync_pipe_write) };
+
+            // 5. Let the child continue until execve completes.
+            ptrace::cont(child_pid, None).context("Failed to continue child after interrupt")?;
+
+            // 6. WAIT FOR EXECVE STOP.
+            //    The kernel stops the child before the first instruction of the new binary.
+            //    Drain any intermediate events (e.g., CLONE from bash spawning subshells).
+            loop {
+                let status = waitpid(child_pid, None).context("Failed waiting for execve stop")?;
+                match status {
+                    WaitStatus::PtraceEvent(_, Signal::SIGTRAP, event)
+                        if event == ptrace::Event::PTRACE_EVENT_EXEC as i32 =>
+                    {
+                        break status;
+                    }
+                    WaitStatus::PtraceEvent(_, _, _) => {
+                        ptrace::cont(child_pid, None).with_context(|| {
+                            format!("Failed to cont after intermediate event {:?}", status)
+                        })?;
+                    }
+                    WaitStatus::Exited(_, code) => {
+                        if let Ok(Some((stage, errno))) =
+                            Self::read_child_status_pipe(self.read_error_fd, child_pid)
+                        {
+                            bail!(
+                                "Child exited with code {}. Startup failed at [{:?}]: {}",
+                                code,
+                                stage,
+                                errno
+                            );
+                        }
+                        bail!("Child exited with code {} before execve stop", code);
+                    }
+                    other => {
+                        bail!("Unexpected status waiting for execve: {:?}", other);
+                    }
+                }
+            }
+        } else {
+            // 1. Catch raise(SIGSTOP) from the child
+            let status = waitpid(child_pid, None).context("Failed initial waitpid")?;
+            match status {
+                WaitStatus::Stopped(_, Signal::SIGSTOP) => {}
+                _ => bail!("Unexpected status waiting for SIGSTOP: {:?}", status),
+            }
+
+            // 2. Set minimal flags. TRACEEXEC is key. EXITKILL for safety.
+            let minimal_opts = ptrace::Options::PTRACE_O_EXITKILL
+                | ptrace::Options::PTRACE_O_TRACESYSGOOD
+                | ptrace::Options::PTRACE_O_TRACEEXEC;
+
+            ptrace::setoptions(child_pid, minimal_opts).with_context(|| {
+                format!(
+                    "Failed to set ptrace options for child {:?}: {:?}",
+                    child_pid, minimal_opts,
+                )
+            })?;
+
+            // 3. Let the child continue until EXECVE is done.
+            // We use CONT to skip the old address space's dying breaths.
+            ptrace::cont(child_pid, None).context("Failed to continue child")?;
+
+            // 4. WAIT FOR EXECVE STOP
+            // The kernel stops the child exactly before the first instruction of the new binary.
+            waitpid(child_pid, None).context("Failed waiting for execve stop")?
+        };
+
+        // Check error pipe to see if execve (or previous steps) failed
+        if let Ok(Some((stage, errno))) =
+            Self::read_child_status_pipe(self.read_error_fd, child_pid)
+        {
+            return Err(errno).context(format!("Child startup failed at stage [{:?}]", stage));
+        }
+
+        if status
+            == WaitStatus::PtraceEvent(
+                child_pid,
+                Signal::SIGTRAP,
+                ptrace::Event::PTRACE_EVENT_EXEC as i32,
+            )
+        {
+            if !self.seccomp {
+                // Enable fork/vfork/clone/exit tracing so the hypervisor can
+                // supervise the entire process tree, not just the root child.
+                let full_opts = ptrace::Options::PTRACE_O_EXITKILL
+                    | ptrace::Options::PTRACE_O_TRACESYSGOOD
+                    | ptrace::Options::PTRACE_O_TRACEEXEC
+                    | ptrace::Options::PTRACE_O_TRACEFORK
+                    | ptrace::Options::PTRACE_O_TRACEVFORK
+                    | ptrace::Options::PTRACE_O_TRACECLONE
+                    | ptrace::Options::PTRACE_O_TRACEEXIT;
+
+                ptrace::setoptions(child_pid, full_opts).with_context(|| {
+                    format!(
+                        "Failed to set full ptrace options for child {:?}",
+                        child_pid
+                    )
+                })?;
+            }
+
+            // Create the root process context with the guest's intended cwd,
+            // so that relative paths resolve correctly from the start.
+            let root_ctx = SupervisedProcess::new(self.tracee);
+            root_ctx.env.borrow_mut().cwd = self.guest_workdir.clone();
+
+            // Snapshot inherited directory FDs so *at syscalls can resolve
+            // relative paths against them.
+            let mut root_ctx = root_ctx;
+            self.populate_initial_fds(&mut root_ctx)?;
+
+            // Fast Path: if seccomp is active, start with PTRACE_CONT to only
+            // stop at filtered syscalls.
+            root_ctx.state.resume_mode = ResumeMode::Cont;
+
+            info!(elapsed = ?total_start.elapsed(), "Bootstrap complete");
+
+            Ok(BootstrapHandover {
+                vfs: self.vfs,
+                root_child: root_ctx,
+                seccomp: self.seccomp,
+            })
+        } else {
+            bail!("Child did not reach execve. Status: {:?}", status);
+        }
+    }
+
     fn read_child_status_pipe(
         read_fd: i32,
         child: Pid,
@@ -364,134 +590,6 @@ impl BootstrapForkParent {
         Ok(startup_err)
     }
 
-    fn dispatch(self) -> anyhow::Result<BootstrapHandover> {
-        let child_pid = self.tracee.pid;
-        let total_start = Instant::now();
-
-        // 1. SEIZE the child with all ptrace options at once.
-        //    Unlike TRACEME + setoptions, SEIZE sets options atomically.
-        //    It also enables PTRACE_EVENT_SECCOMP for future BPF integration.
-        //
-        //    The child is blocked on the sync pipe and won't run until we
-        //    close sync_pipe_write below, so there's no race.
-        let full_opts = ptrace::Options::PTRACE_O_EXITKILL
-            | ptrace::Options::PTRACE_O_TRACESYSGOOD
-            | ptrace::Options::PTRACE_O_TRACEEXEC
-            | ptrace::Options::PTRACE_O_TRACEFORK
-            | ptrace::Options::PTRACE_O_TRACEVFORK
-            | ptrace::Options::PTRACE_O_TRACECLONE
-            | ptrace::Options::PTRACE_O_TRACEEXIT
-            | ptrace::Options::PTRACE_O_TRACESECCOMP;
-
-        ptrace::seize(child_pid, full_opts).with_context(|| {
-            format!(
-                "Failed to seize child {:?} with options {:?}",
-                child_pid, full_opts,
-            )
-        })?;
-
-        // 2. Interrupt the child so it stops (it's currently blocked on the pipe).
-        //    PTRACE_INTERRUPT is race-free since the child is genuinely stopped
-        //    on the pipe read, not executing any syscalls.
-        ptrace::interrupt(child_pid).context("Failed to interrupt child after seize")?;
-
-        // 3. Wait for the interrupt stop, draining any intermediate events.
-        loop {
-            let status = waitpid(child_pid, None).context("Failed initial waitpid")?;
-            match status {
-                WaitStatus::PtraceEvent(_, Signal::SIGTRAP, event)
-                    if event == ptrace::Event::PTRACE_EVENT_STOP as i32 =>
-                {
-                    break;
-                }
-                WaitStatus::PtraceEvent(_, _, _) => {
-                    ptrace::cont(child_pid, None).with_context(|| {
-                        format!("Failed to cont after early event {:?}", status)
-                    })?;
-                }
-                other => {
-                    bail!("Unexpected status waiting for interrupt: {:?}", other);
-                }
-            }
-        }
-
-        // 4. Release the sync pipe barrier so the child can proceed to execve.
-        //    The child is now in a ptrace stop, so closing the pipe here is safe.
-        unsafe { libc::close(self.sync_pipe_write) };
-
-        // 5. Let the child continue until execve completes.
-        ptrace::cont(child_pid, None).context("Failed to continue child after interrupt")?;
-
-        // 6. WAIT FOR EXECVE STOP.
-        //    The kernel stops the child before the first instruction of the new binary.
-        //    Drain any intermediate events (e.g., CLONE from bash spawning subshells).
-        let status = loop {
-            let status = waitpid(child_pid, None).context("Failed waiting for execve stop")?;
-            match status {
-                WaitStatus::PtraceEvent(_, Signal::SIGTRAP, event)
-                    if event == ptrace::Event::PTRACE_EVENT_EXEC as i32 =>
-                {
-                    break status;
-                }
-                WaitStatus::PtraceEvent(_, _, _) => {
-                    ptrace::cont(child_pid, None).with_context(|| {
-                        format!("Failed to cont after intermediate event {:?}", status)
-                    })?;
-                }
-                WaitStatus::Exited(_, code) => {
-                    if let Ok(Some((stage, errno))) =
-                        Self::read_child_status_pipe(self.read_error_fd, child_pid)
-                    {
-                        bail!(
-                            "Child exited with code {}. Startup failed at [{:?}]: {}",
-                            code,
-                            stage,
-                            errno
-                        );
-                    }
-                    bail!("Child exited with code {} before execve stop", code);
-                }
-                other => {
-                    bail!("Unexpected status waiting for execve: {:?}", other);
-                }
-            }
-        };
-
-        // Check error pipe to see if execve (or previous steps) failed
-        if let Ok(Some((stage, errno))) =
-            Self::read_child_status_pipe(self.read_error_fd, child_pid)
-        {
-            return Err(errno).context(format!("Child startup failed at stage [{:?}]", stage));
-        }
-
-        if status
-            == WaitStatus::PtraceEvent(
-                child_pid,
-                Signal::SIGTRAP,
-                ptrace::Event::PTRACE_EVENT_EXEC as i32,
-            )
-        {
-            // Create the root process context with the guest's intended cwd,
-            // so that relative paths resolve correctly from the start.
-            let root_ctx = SupervisedProcess::new(self.tracee);
-            root_ctx.env.borrow_mut().cwd = self.guest_workdir.clone();
-
-            // Snapshot inherited directory FDs so *at syscalls can resolve
-            // relative paths against them.
-            let mut root_ctx = root_ctx;
-            self.populate_initial_fds(&mut root_ctx)?;
-
-            info!(elapsed = ?total_start.elapsed(), "Bootstrap complete");
-
-            Ok(BootstrapHandover {
-                vfs: self.vfs,
-                root_child: root_ctx,
-            })
-        } else {
-            bail!("Child did not reach execve. Status: {:?}", status);
-        }
-    }
-
     fn populate_initial_fds(&self, ctx: &mut SupervisedProcess) -> Result<()> {
         // Only track directory FDs for path resolution.
         // Standard streams (0, 1, 2) and other non-directory FDs should NOT be tracked
@@ -500,7 +598,7 @@ impl BootstrapForkParent {
         let process = match procfs::process::Process::new(ctx.pid.as_raw()) {
             Ok(p) => p,
             Err(e) => {
-                tracing::warn!(
+                warn!(
                     ?e,
                     "Failed to open process info via procfs during bootstrap"
                 );
@@ -512,7 +610,6 @@ impl BootstrapForkParent {
             Ok(fds) => {
                 for fd in fds.flatten() {
                     let raw_fd = fd.fd as u64;
-
                     if raw_fd <= 2 {
                         continue;
                     }
@@ -526,7 +623,7 @@ impl BootstrapForkParent {
                 }
             }
             Err(e) => {
-                tracing::warn!(?e, "Failed to read FDs from procfs");
+                warn!(?e, "Failed to read FDs from procfs");
             }
         }
         Ok(())

@@ -147,6 +147,10 @@ Symlinks MUST be deeply virtualized by Mirage and rewritten "on the fly" so they
 
 ## Medium Priority
 
+### CLI & Usability
+* [ ] Implement `--env KEY=VALUE` for granular environment variable passthrough.
+* [ ] Define a "Minimal Sane" default environment when `--keep-env` is false (e.g., standard `PATH`, `HOME`, `TERM`, `container=mirage`).
+
 ### Advanced Features
 * **Namespace Virtualization**: Limited namespace emulation for better isolation
 * **Performance Optimization**: Reduce syscall interception overhead
