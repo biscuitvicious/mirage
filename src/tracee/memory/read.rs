@@ -40,8 +40,9 @@ impl TraceeMemory {
             let num_pointers = bytes_read / 8;
             for i in 0..num_pointers {
                 let start = i * 8;
-                // Safely convert the 8-byte slice into an array
-                let ptr_bytes: [u8; 8] = pointer_buffer[start..start + 8].try_into().unwrap();
+                let ptr_bytes: [u8; 8] = pointer_buffer[start..start + 8]
+                    .try_into()
+                    .map_err(|_| nix::errno::Errno::EFAULT)?;
                 let next_string_address = u64::from_ne_bytes(ptr_bytes);
 
                 if next_string_address == 0 {

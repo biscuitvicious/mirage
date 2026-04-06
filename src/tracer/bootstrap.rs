@@ -526,10 +526,6 @@ impl BootstrapForkParent {
             let mut root_ctx = root_ctx;
             self.populate_initial_fds(&mut root_ctx)?;
 
-            // Fast Path: if seccomp is active, start with PTRACE_CONT to only
-            // stop at filtered syscalls.
-            //root_ctx.state.resume_mode = ResumeMode::Cont;
-
             info!(elapsed = ?total_start.elapsed(), "Bootstrap complete");
 
             Ok(BootstrapHandover {

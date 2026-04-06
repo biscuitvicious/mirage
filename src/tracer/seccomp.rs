@@ -195,10 +195,6 @@ pub fn bpf_program() -> Vec<sock_filter> {
         symlinkat as u32,
         unlinkat as u32,
         utimensat as u32,
-        write as u32,
-        writev as u32,
-        pwrite64 as u32,
-        pwritev2 as u32,
     ] {
         prog.push(jeq(nr, 0, 1));
         prog.push(ret_val(SECCOMP_RET_TRACE));
