@@ -8,6 +8,8 @@ env:
   CARGO_TERM_COLOR: always
   SCCACHE_GHA_ENABLED: "true"
   RUSTC_WRAPPER: "sccache"
+  RUST_BACKTRACE: "1"
+#  QEMU_STRACE: "1"
 
 jobs:
   build-and-test:
@@ -51,12 +53,12 @@ jobs:
 
     - name: Test
       run: |
-        cargo test --workspace --verbose --target x86_64-unknown-linux-gnu
-        cargo test --workspace --verbose --target x86_64-unknown-linux-musl
+        cargo test --workspace --verbose --target x86_64-unknown-linux-gnu -- --nocapture --format json
+        cargo test --workspace --verbose --target x86_64-unknown-linux-musl -- --nocapture --format json
         # Run aarch64 unit tests under QEMU (using the runner defined in .cargo/config.toml)
         # Integration tests are skipped here as QEMU user emulation does not support ptrace.
-        cargo test --workspace --lib --verbose --target aarch64-unknown-linux-musl
-        cargo test --workspace --no-run --verbose --target aarch64-linux-android
+        cargo test --workspace --lib --verbose --target aarch64-unknown-linux-musl -- --nocapture --format json
+        cargo test --workspace --no-run --verbose --target aarch64-linux-android -- --nocapture --format json
 
     - name: Run clippy
       run: |
