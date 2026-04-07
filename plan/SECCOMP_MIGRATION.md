@@ -3,8 +3,9 @@
 ## Phase Checklist
 
 - [x] **Phase 1: PTRACE_SEIZE Migration** — Swap TRACEME for SEIZE, handle group-stop semantics. No BPF filter. No behavior change. All tests pass. (Committed: a52741c)
-- [x] **Phase 2: BPF Filter Infrastructure** — BPF program generation, simulation tests, install logic, and `PTRACE_EVENT_SECCOMP` handler skeleton. Filter installation implemented but gated behind `seccomp` flag (disabled by default via `MIRAGE_SECCOMP=0`). Seccomp event handler is currently a passthrough; all handling goes through the regular `PtraceSyscall` path.
+- [x] **Phase 2: BPF Filter Infrastructure** — BPF program generation, simulation tests, install logic, and `PTRACE_EVENT_SECCOMP` handler. Filter installation implemented and enabled by default (disable with `MIRAGE_SECCOMP=0`). Seccomp event handler is currently a passthrough; all handling goes through the regular `PtraceSyscall` path.
   - **Divergence from plan**: The seccomp event handler was originally intended to dispatch entry logic directly. In practice, when the filter is active, `PTRACE_EVENT_SECCOMP` replaces the regular syscall-entry stop (the kernel does not deliver both for the same syscall). The current passthrough handler works because the filter is disabled by default, so all syscalls arrive via `PtraceSyscall`. When the filter is re-enabled, the seccomp handler must be updated to perform entry handling (set `last_syscall_entry`, call `handle_syscall_entry`) so the exit handler can correlate correctly.
+  - **Note**: Filter is enabled by default. The `PTRACE_EVENT_SECCOMP` handler is a passthrough because entry handling currently goes through `PtraceSyscall`. Once the filter is confirmed working (via `test_getpid_bpf_filter_passthrough`), the seccomp handler must be activated to dispatch entry logic.
   - **Android**: Uses `PTRACE_ATTACH` instead of `PTRACE_SEIZE`. No seccomp filter. All syscalls via `PtraceSyscall`.
 - [ ] **Phase 3: Register Read Optimization** — Skip redundant `PTRACE_GETREGS` for syscalls that only read arguments. All tests pass.
 - [ ] **Phase 4: Benchmark & Validate** — Before/after comparison. Android validation if available.
