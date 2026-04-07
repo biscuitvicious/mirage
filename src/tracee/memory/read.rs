@@ -18,8 +18,10 @@ impl TraceeMemory {
     /// ```
     ///
     /// ### Error Conditions
-    /// The following is an **example** of a condition under which this method may fail.
-    /// - `EFAULT`: Any of the pointers in the array cannot be read.
+    /// The following are **examples** of conditions under which this method may fail.
+    /// - `EFAULT`: An address range is invalid in the tracee's memory (e.g., an incomplete
+    ///   read of a pointer or reaching unmapped memory before finding a null-terminator).
+    /// - `EIO`: An internal consistency error occurred while processing read data.
     ///
     /// Because this relies on underlying read operations, consult the documentation for
     /// [`nix::sys::uio::process_vm_readv`]
@@ -42,7 +44,7 @@ impl TraceeMemory {
                 let start = i * 8;
                 let ptr_bytes: [u8; 8] = pointer_buffer[start..start + 8]
                     .try_into()
-                    .map_err(|_| nix::errno::Errno::EFAULT)?;
+                    .map_err(|_| nix::errno::Errno::EIO)?;
                 let next_string_address = u64::from_ne_bytes(ptr_bytes);
 
                 if next_string_address == 0 {
