@@ -1,4 +1,4 @@
-use anyhow::{Result, anyhow};
+use anyhow::{anyhow, Result};
 use rstest::rstest;
 use rstest_reuse::{self, *};
 use std::{
@@ -258,6 +258,214 @@ fn test_complex_symlink_chain(#[case] gauntlet: Gauntlet) -> Result<()> {
     gauntlet
         .sh(format!("grep 'NAME={}' /work/os-link-3", expected_os))
         .ok();
+
+    Ok(())
+}
+
+/// Symlink pre-existing in lower layer, target also in lower.
+/// This is the core real-world scenario (Alpine: /bin/sh -> /bin/busybox).
+#[apply(gauntlet_test)]
+fn test_lower_symlink_readthrough(#[case] gauntlet: Gauntlet) -> Result<()> {
+    let gauntlet = gauntlet.with_basic_tmp_overlay_mount("/work", |overlay| {
+        write(overlay.lower("target.txt"), "lower layer content")?;
+        symlink("target.txt", overlay.lower("link_to_target"))?;
+        Ok(())
+    });
+
+    gauntlet
+        .sh("cat /work/link_to_target")
+        .ok()
+        .stdout(|o| o.contains("lower layer content"));
+
+    assert!(
+        gauntlet.lower("/work", "target.txt").exists(),
+        "Target should remain in lower layer after read"
+    );
+    assert!(
+        !gauntlet.upper("/work", "target.txt").exists(),
+        "Target should NOT be copied up for read"
+    );
+
+    Ok(())
+}
+
+/// Absolute guest-path symlink in lower layer (e.g., /bin/sh -> /bin/busybox).
+/// The symlink target is an absolute guest path, resolved through VFS.
+#[apply(gauntlet_test)]
+fn test_lower_symlink_absolute_guest_path(#[case] gauntlet: Gauntlet) -> Result<()> {
+    let gauntlet = gauntlet.with_basic_tmp_overlay_mount("/work", |overlay| {
+        write(
+            overlay.lower("real_binary"),
+            "#!/bin/sh\necho I am the real binary",
+        )?;
+        symlink("/work/real_binary", overlay.lower("sh"))?;
+        Ok(())
+    });
+
+    gauntlet
+        .sh("cat /work/sh")
+        .ok()
+        .stdout(|o| o.contains("I am the real binary"));
+
+    assert!(
+        gauntlet.lower("/work", "sh").is_symlink(),
+        "Symlink should remain in lower layer"
+    );
+
+    Ok(())
+}
+
+/// Chain of symlinks all pre-existing in the lower layer.
+#[apply(gauntlet_test)]
+fn test_lower_symlink_chain(#[case] gauntlet: Gauntlet) -> Result<()> {
+    let gauntlet = gauntlet.with_basic_tmp_overlay_mount("/work", |overlay| {
+        write(overlay.lower("final.txt"), "end of the chain")?;
+        symlink("final.txt", overlay.lower("link3"))?;
+        symlink("link3", overlay.lower("link2"))?;
+        symlink("link2", overlay.lower("link1"))?;
+        Ok(())
+    });
+
+    gauntlet
+        .sh("cat /work/link1")
+        .ok()
+        .stdout(|o| o.contains("end of the chain"));
+
+    Ok(())
+}
+
+/// Unlink a symlink in lower layer should create a whiteout for the symlink,
+/// not affect the target file.
+#[apply(gauntlet_test)]
+fn test_unlink_lower_symlink_preserves_target(#[case] gauntlet: Gauntlet) -> Result<()> {
+    let gauntlet = gauntlet.with_basic_tmp_overlay_mount("/work", |overlay| {
+        write(overlay.lower("target.txt"), "I should survive")?;
+        symlink("target.txt", overlay.lower("link"))?;
+        Ok(())
+    });
+
+    gauntlet.sh("rm /work/link").ok();
+
+    assert!(
+        gauntlet.upper("/work", ".wh.link").exists(),
+        "Whiteout should hide the symlink"
+    );
+
+    gauntlet
+        .sh("cat /work/target.txt")
+        .ok()
+        .stdout(|o| o.contains("I should survive"));
+
+    assert!(gauntlet.lower("/work", "target.txt").exists());
+    assert!(
+        !gauntlet.upper("/work", "target.txt").exists(),
+        "Target should not be copied up"
+    );
+
+    Ok(())
+}
+
+/// readlink on a lower-layer symlink should return the raw target string.
+#[apply(gauntlet_test)]
+fn test_readlink_lower_symlink(#[case] gauntlet: Gauntlet) -> Result<()> {
+    let gauntlet = gauntlet.with_basic_tmp_overlay_mount("/work", |overlay| {
+        write(overlay.lower("target.txt"), "content")?;
+        symlink("target.txt", overlay.lower("mylink"))?;
+        Ok(())
+    });
+
+    gauntlet
+        .sh("readlink /work/mylink")
+        .ok()
+        .stdout(|o| o.contains("target.txt"));
+
+    Ok(())
+}
+
+/// Broken symlink in lower layer: readlink succeeds, stat/cat fails.
+#[apply(gauntlet_test)]
+fn test_broken_symlink_in_lower(#[case] gauntlet: Gauntlet) -> Result<()> {
+    let gauntlet = gauntlet.with_basic_tmp_overlay_mount("/work", |overlay| {
+        symlink("does_not_exist", overlay.lower("broken_link"))?;
+        Ok(())
+    });
+
+    gauntlet
+        .sh("readlink /work/broken_link")
+        .ok()
+        .stdout(|o| o.contains("does_not_exist"));
+
+    gauntlet.sh("cat /work/broken_link").exit(1);
+    gauntlet.sh("test -e /work/broken_link").exit(1);
+    gauntlet.sh("test -L /work/broken_link").ok();
+
+    Ok(())
+}
+
+/// Writing through a lower-layer symlink should copy up the TARGET, not the symlink.
+#[apply(gauntlet_test)]
+fn test_write_through_lower_symlink_copies_up_target(#[case] gauntlet: Gauntlet) -> Result<()> {
+    let gauntlet = gauntlet.with_basic_tmp_overlay_mount("/work", |overlay| {
+        write(overlay.lower("data.txt"), "original")?;
+        symlink("data.txt", overlay.lower("link_to_data"))?;
+        Ok(())
+    });
+
+    gauntlet.sh("echo 'modified' > /work/link_to_data").ok();
+
+    assert_eq!(
+        read_to_string(gauntlet.upper("/work", "data.txt"))?,
+        "modified\n",
+        "Target should be copied up with modified content"
+    );
+
+    assert_eq!(
+        read_to_string(gauntlet.lower("/work", "data.txt"))?,
+        "original",
+        "Lower target should be unchanged"
+    );
+
+    assert!(
+        gauntlet.lower("/work", "link_to_data").is_symlink(),
+        "Symlink should remain in lower layer"
+    );
+    assert!(
+        !gauntlet.upper("/work", "link_to_data").exists(),
+        "Symlink should NOT be copied to upper"
+    );
+
+    gauntlet
+        .sh("cat /work/link_to_data")
+        .ok()
+        .stdout(|o| o.contains("modified"));
+
+    Ok(())
+}
+
+/// Symlink to directory in lower: cd through it and list/read contents.
+#[apply(gauntlet_test)]
+fn test_symlink_to_directory_in_lower(#[case] gauntlet: Gauntlet) -> Result<()> {
+    let gauntlet = gauntlet.with_basic_tmp_overlay_mount("/work", |overlay| {
+        create_dir(overlay.lower("real_dir"))?;
+        write(overlay.lower("real_dir/file.txt"), "inside dir")?;
+        symlink("real_dir", overlay.lower("dir_link"))?;
+        Ok(())
+    });
+
+    gauntlet
+        .sh("ls /work/dir_link")
+        .ok()
+        .stdout(|o| o.contains("file.txt"));
+
+    gauntlet
+        .sh("cat /work/dir_link/file.txt")
+        .ok()
+        .stdout(|o| o.contains("inside dir"));
+
+    gauntlet
+        .sh("cd /work/dir_link && cat file.txt")
+        .ok()
+        .stdout(|o| o.contains("inside dir"));
 
     Ok(())
 }

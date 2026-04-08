@@ -14,9 +14,6 @@
 
 ## Active
 
-### Cross-Layer Symlink Virtualization
-Symlink targets in read-only lower layers are resolved against the host directly, not through the overlay. Breaks Alpine-at-root (`/bin/sh -> /bin/busybox`). Needs symlink target rewriting through the VFS mount stack.
-
 ### process_vm_writev Fallback
 `process_vm_readv`/`writev` are called directly with no fallback to `PTRACE_PEEKDATA`/`POKEDATA`. Will fail on Android devices with hardened allocators that restrict cross-process VM ops.
 
@@ -65,6 +62,7 @@ Signals are forwarded generically with no container boundary awareness. Need sig
 - **mmap injection** for scratch area (replaces sp-1024 stack strategy)
 - **Deep virtual existence** — mount ancestors appear as real directories for stat/readdir/access/chdir
 - **Signal propagation** — SIGINT/SIGTSTP/SIGCONT/SIGSTOP with proper SEIZE-mode group-stop handling (PTRACE_LISTEN)
+- **Cross-layer symlink virtualization** — symlink targets in lower layers resolved through VFS mount stack (absolute and relative)
 
 ---
 
