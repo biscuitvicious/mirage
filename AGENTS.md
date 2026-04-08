@@ -1,4 +1,4 @@
-# LLM Context: Mirage
+# Mirage
 
 Modular Rust userspace container runtime for Android (Termux). Uses `ptrace` (SEIZE mode) + seccomp-bpf to virtualize the filesystem and intercept syscalls — no root required.
 
@@ -49,6 +49,8 @@ src/main.rs → src/app.rs (CLI via clap)
 - Atomic copy-up via staging file + rename. Opaque dirs via `.wh..wh..opq`.
 - Resolution limits: 40 symlinks, 255 path components.
 - Readdir sessions keyed by `(tgid, fd)` with LRU inode remapping.
+- Whiteout files: `.wh.<name>` in upper layer. Unlink must check ALL lower layers before deciding whether to create a whiteout.
+- `EXDEV` enforced for cross-virtual-mount renames.
 
 ### Bootstrap
 
@@ -59,6 +61,7 @@ src/main.rs → src/app.rs (CLI via clap)
 - `syscalls.rs` defines `AutoResolveRule` per syscall (architecture-conditional x86_64 vs aarch64).
 - Path syscalls resolved at entry, rewritten in scratch memory, host path injected.
 - `setuid`/`setgid` mocked to `getpid` to bypass Android seccomp filters.
+- Ghost stack injection: strings injected at `sp - 1024` to avoid Android's hardened allocator.
 
 ## Critical Invariants
 
@@ -67,32 +70,64 @@ src/main.rs → src/app.rs (CLI via clap)
 3. SIGSTOP on fork/clone suppressed (shell must not see child suspended).
 4. `ESRCH` from ptrace resume silently ignored (process already exited — race condition).
 5. Never operate on paths blindly — always resolve via VFS mount stack.
+6. Mount ordering matters: args processed sequentially. `-b /path:/` shadows everything before it. Always put `-s` and sub-mounts *after* the root mount.
 
 ## Build & Test
 
 ```bash
-cargo build                        # host (x86_64)
-cargo build --release              # release
-cargo build --target aarch64-linux-android  # Android (NDK in PATH)
+./check_all_the_things.sh                           # full CI: fmt + clippy + test all targets
 
-cargo test                        # all tests
-cargo test --test e2e_gauntlet     # E2E only
-cargo test --lib                  # unit tests only
-RUST_LOG=debug cargo test -- --nocapture
+cargo test --workspace --lib                         # quick unit-only loop
+cargo test --workspace --target x86_64-unknown-linux-gnu  # e2e (x86_64 only — ptrace fails under QEMU)
+cargo test test_cow_workflow -- --nocapture          # single test
 
-cargo fmt                         # format
-cargo clippy -- -D warnings       # lint
+cargo fmt --all -- --check
+cargo clippy --no-deps --target x86_64-unknown-linux-gnu -- -D warnings
 ```
 
-E2E tests use workspace crate `test-harness/gauntlet/` with `rstest` templates (`#[apply(gauntlet_test)]`) running against multiple mount configs. Native C `test-helper` binary for direct syscall tests.
+CI runs clippy/fmt across all 4 targets. Unit tests on x86_64-gnu, x86_64-musl, aarch64-musl (QEMU). Android compiles only.
+
+### Build quirks
+
+- **Linkers**: x86_64 uses `clang` + `mold` (`.cargo/config.toml`). aarch64-musl uses `aarch64-linux-gnu-gcc`. Android linker via `CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER` env var.
+- **mimalloc**: Global allocator on x86_64 only (not Android/musl). Configured in `main.rs`.
+- **test-helper**: Force-optimized (`opt-level = 2`) in dev and test profiles — it's spawned as a subprocess.
+- **`CARGO_WORKSPACE_DIR`**: Set to project root by `.cargo/config.toml`. E2e tests use `env!("CARGO_WORKSPACE_DIR")` and `env!("CARGO_BIN_EXE_mirage")`.
+- **Logging**: Default level OFF. Use `RUST_LOG=debug` or `LOG_FILE=<path>` env var.
+
+## Workspace
+
+```
+mirage/              # main crate (binary)
+util/                # shared utilities (fmt, fs, mem)
+test-harness/
+  gauntlet/          # test harness: Gauntlet, GauntletEnv, mount builders
+  test-helper/       # binary run inside the jail for raw syscall tests
+tests/
+  e2e_gauntlet.rs    # CoW, whiteout, rename, mount semantics
+  e2e_stress.rs      # deep nesting, batch ops, stress tests
+  e2e_threading.rs   # multi-threaded fork/clone scenarios
+```
+
+All crates use edition 2024, Rust 1.94.1 (pinned in `rust-toolchain.toml`).
+
+## E2e Test Harness (Gauntlet)
+
+Tests use `rstest` + `rstest_reuse` with `#[apply(gauntlet_test)]` template generating 5 variants (host_passthru, host_bind, host_overlay, alpine_bind, alpine_overlay).
+
+- `gauntlet.sh("cmd")` — run shell command inside mirage; `.ok()`, `.exit(n)`, `.stdout(|o| ...)`, `.stderr(|e| ...)`
+- `gauntlet.helper_sh("syscall_name args")` — raw syscall via test-helper binary
+- `gauntlet.upper("/mount", "file")` / `.lower(...)` — access overlay layer paths
+- `gauntlet.with_basic_tmp_overlay_mount("/work", |overlay| ...)` — set up temp overlay
+
+Alpine tests need a rootfs at the path in `Alpine::new()` (defaults to `/dev/shm`). Missing rootfs = those cases are skipped.
 
 ## Code Style
 
 - **Imports**: std → external → local (crate::).
-- **Errors**: `anyhow::Result` + `.with_context()`. No `thiserror` (dep exists but unused).
+- **Errors**: `anyhow::Result` + `.with_context()`. `thiserror` exists as dep but prefer anyhow.
 - **Logging**: `tracing::{debug, info, warn, error}`.
 - **Sync**: No async. Single-threaded event loop. `RefCell` over `Mutex`.
-- **Naming**: snake_case vars/fns, PascalCase types, SCREAMING_SNAKE consts, `is_`/`has_`/`can_` bools.
 - **Tests**: `#[cfg(test)] mod tests` inline. E2E in `tests/e2e_*.rs`.
 
 ## Common Tasks
