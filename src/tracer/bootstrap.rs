@@ -184,22 +184,25 @@ impl Bootstrap {
     ) -> Result<(CString, Vec<CString>, Vec<CString>), anyhow::Error> {
         let c_cmd = into_c_string(cmd.clone())?;
 
-        let c_argv: Vec<CString> = into_c_strings(
-            once(cmd.clone())
-                .chain(args),
-        )?;
+        let c_argv: Vec<CString> = into_c_strings(once(cmd.clone()).chain(args))?;
 
         let mut env_map: HashMap<String, String> = if keep_env {
             std::env::vars().collect()
         } else {
             let mut defaults = HashMap::with_capacity(16);
             for (key, fallback) in [
-                ("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"),
+                (
+                    "PATH",
+                    "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+                ),
                 ("HOME", "/root"),
                 ("TERM", "xterm"),
                 ("HOSTNAME", "mirage"),
             ] {
-                defaults.insert(key.to_string(), std::env::var(key).unwrap_or_else(|_| fallback.to_string()));
+                defaults.insert(
+                    key.to_string(),
+                    std::env::var(key).unwrap_or_else(|_| fallback.to_string()),
+                );
             }
             defaults
         };
@@ -404,7 +407,8 @@ mod tests {
             std::env::set_var("MIRAGE_TEST_KEEP_1", "hello");
             std::env::set_var("MIRAGE_TEST_KEEP_2", "world");
         }
-        let (_, _, envp) = Bootstrap::build_execv_arguments("cmd".into(), vec![], true, vec![]).unwrap();
+        let (_, _, envp) =
+            Bootstrap::build_execv_arguments("cmd".into(), vec![], true, vec![]).unwrap();
         let map = env_map(&envp);
         assert_eq!(map.get("MIRAGE_TEST_KEEP_1").copied(), Some("hello"));
         assert_eq!(map.get("MIRAGE_TEST_KEEP_2").copied(), Some("world"));
@@ -416,37 +420,64 @@ mod tests {
 
     #[test]
     fn test_no_keep_env_has_sane_defaults() {
-        unsafe { std::env::remove_var("MIRAGE_TEST_UNSET_XYZ"); }
-        let (_, _, envp) = Bootstrap::build_execv_arguments("cmd".into(), vec![], false, vec![]).unwrap();
+        unsafe {
+            std::env::remove_var("MIRAGE_TEST_UNSET_XYZ");
+        }
+        let (_, _, envp) =
+            Bootstrap::build_execv_arguments("cmd".into(), vec![], false, vec![]).unwrap();
         let map = env_map(&envp);
         assert!(map.contains_key("PATH"), "PATH should be set");
         assert!(map.contains_key("HOME"), "HOME should be set");
         assert!(map.contains_key("TERM"), "TERM should be set");
-        assert!(map.contains_key("HOSTNAME"), "HOSTNAME should be set (from host or fallback)");
-        assert!(!map.contains_key("MIRAGE_TEST_UNSET_XYZ"), "arbitrary host vars should not leak");
+        assert!(
+            map.contains_key("HOSTNAME"),
+            "HOSTNAME should be set (from host or fallback)"
+        );
+        assert!(
+            !map.contains_key("MIRAGE_TEST_UNSET_XYZ"),
+            "arbitrary host vars should not leak"
+        );
     }
 
     #[test]
     fn test_no_keep_env_defaults_fall_back_when_host_has_value() {
-        unsafe { std::env::set_var("HOME", "/home/testuser"); }
-        let (_, _, envp) = Bootstrap::build_execv_arguments("cmd".into(), vec![], false, vec![]).unwrap();
+        unsafe {
+            std::env::set_var("HOME", "/home/testuser");
+        }
+        let (_, _, envp) =
+            Bootstrap::build_execv_arguments("cmd".into(), vec![], false, vec![]).unwrap();
         let map = env_map(&envp);
-        assert_eq!(map.get("HOME").copied(), Some("/home/testuser"), "should inherit host value when present");
-        unsafe { std::env::remove_var("HOME"); }
+        assert_eq!(
+            map.get("HOME").copied(),
+            Some("/home/testuser"),
+            "should inherit host value when present"
+        );
+        unsafe {
+            std::env::remove_var("HOME");
+        }
     }
 
     #[test]
     fn test_no_keep_env_defaults_use_fallback_when_host_missing() {
-        unsafe { std::env::remove_var("MIRAGE_TEST_HOSTNAME_FALLBACK"); }
+        unsafe {
+            std::env::remove_var("MIRAGE_TEST_HOSTNAME_FALLBACK");
+        }
         let (_, _, envp) = Bootstrap::build_execv_arguments(
             "cmd".into(),
             vec![],
             false,
             vec!["MIRAGE_TEST_HOSTNAME_FALLBACK=mirage".into()],
-        ).unwrap();
+        )
+        .unwrap();
         let map = env_map(&envp);
-        assert_eq!(map.get("MIRAGE_TEST_HOSTNAME_FALLBACK").copied(), Some("mirage"), "explicit -e should set value");
-        unsafe { std::env::remove_var("MIRAGE_TEST_HOSTNAME_FALLBACK"); }
+        assert_eq!(
+            map.get("MIRAGE_TEST_HOSTNAME_FALLBACK").copied(),
+            Some("mirage"),
+            "explicit -e should set value"
+        );
+        unsafe {
+            std::env::remove_var("MIRAGE_TEST_HOSTNAME_FALLBACK");
+        }
     }
 
     #[test]
@@ -456,7 +487,8 @@ mod tests {
             vec![],
             false,
             vec!["HOME=/jail".into()],
-        ).unwrap();
+        )
+        .unwrap();
         let map = env_map(&envp);
         assert_eq!(map.get("HOME").copied(), Some("/jail"));
     }
@@ -468,34 +500,46 @@ mod tests {
             vec![],
             false,
             vec!["CUSTOM_VAR=custom_value".into()],
-        ).unwrap();
+        )
+        .unwrap();
         let map = env_map(&envp);
         assert_eq!(map.get("CUSTOM_VAR").copied(), Some("custom_value"));
     }
 
     #[test]
     fn test_env_key_only_inherits_from_host() {
-        unsafe { std::env::set_var("MIRAGE_TEST_INHERIT", "inherited_val"); }
+        unsafe {
+            std::env::set_var("MIRAGE_TEST_INHERIT", "inherited_val");
+        }
         let (_, _, envp) = Bootstrap::build_execv_arguments(
             "cmd".into(),
             vec![],
             false,
             vec!["MIRAGE_TEST_INHERIT".into()],
-        ).unwrap();
+        )
+        .unwrap();
         let map = env_map(&envp);
-        assert_eq!(map.get("MIRAGE_TEST_INHERIT").copied(), Some("inherited_val"));
-        unsafe { std::env::remove_var("MIRAGE_TEST_INHERIT"); }
+        assert_eq!(
+            map.get("MIRAGE_TEST_INHERIT").copied(),
+            Some("inherited_val")
+        );
+        unsafe {
+            std::env::remove_var("MIRAGE_TEST_INHERIT");
+        }
     }
 
     #[test]
     fn test_env_key_only_missing_from_host_is_skipped() {
-        unsafe { std::env::remove_var("MIRAGE_TEST_NOEXIST_12345"); }
+        unsafe {
+            std::env::remove_var("MIRAGE_TEST_NOEXIST_12345");
+        }
         let (_, _, envp) = Bootstrap::build_execv_arguments(
             "cmd".into(),
             vec![],
             false,
             vec!["MIRAGE_TEST_NOEXIST_12345".into()],
-        ).unwrap();
+        )
+        .unwrap();
         let map = env_map(&envp);
         assert!(
             !map.contains_key("MIRAGE_TEST_NOEXIST_12345"),
@@ -505,21 +549,28 @@ mod tests {
 
     #[test]
     fn test_env_overrides_keep_env() {
-        unsafe { std::env::set_var("MIRAGE_TEST_OVERRIDE", "original"); }
+        unsafe {
+            std::env::set_var("MIRAGE_TEST_OVERRIDE", "original");
+        }
         let (_, _, envp) = Bootstrap::build_execv_arguments(
             "cmd".into(),
             vec![],
             true,
             vec!["MIRAGE_TEST_OVERRIDE=replaced".into()],
-        ).unwrap();
+        )
+        .unwrap();
         let map = env_map(&envp);
         assert_eq!(map.get("MIRAGE_TEST_OVERRIDE").copied(), Some("replaced"));
-        unsafe { std::env::remove_var("MIRAGE_TEST_OVERRIDE"); }
+        unsafe {
+            std::env::remove_var("MIRAGE_TEST_OVERRIDE");
+        }
     }
 
     #[test]
     fn test_multiple_env_vars() {
-        unsafe { std::env::set_var("MIRAGE_TEST_A", "a_host"); }
+        unsafe {
+            std::env::set_var("MIRAGE_TEST_A", "a_host");
+        }
         let (_, _, envp) = Bootstrap::build_execv_arguments(
             "cmd".into(),
             vec![],
@@ -529,12 +580,27 @@ mod tests {
                 "MIRAGE_TEST_A".into(),
                 "MIRAGE_TEST_C=another".into(),
             ],
-        ).unwrap();
+        )
+        .unwrap();
         let map = env_map(&envp);
-        assert_eq!(map.get("MIRAGE_TEST_A").copied(), Some("a_host"), "inherit from host");
-        assert_eq!(map.get("MIRAGE_TEST_B").copied(), Some("explicit"), "explicit set");
-        assert_eq!(map.get("MIRAGE_TEST_C").copied(), Some("another"), "explicit set");
-        unsafe { std::env::remove_var("MIRAGE_TEST_A"); }
+        assert_eq!(
+            map.get("MIRAGE_TEST_A").copied(),
+            Some("a_host"),
+            "inherit from host"
+        );
+        assert_eq!(
+            map.get("MIRAGE_TEST_B").copied(),
+            Some("explicit"),
+            "explicit set"
+        );
+        assert_eq!(
+            map.get("MIRAGE_TEST_C").copied(),
+            Some("another"),
+            "explicit set"
+        );
+        unsafe {
+            std::env::remove_var("MIRAGE_TEST_A");
+        }
     }
 
     #[test]
@@ -544,7 +610,8 @@ mod tests {
             vec!["--flag".into(), "arg1".into()],
             false,
             vec![],
-        ).unwrap();
+        )
+        .unwrap();
         assert_eq!(CStr::to_str(&c_cmd).unwrap(), "mycmd");
         let args: Vec<&str> = c_argv.iter().map(|cs| CStr::to_str(cs).unwrap()).collect();
         assert_eq!(args, vec!["mycmd", "--flag", "arg1"]);

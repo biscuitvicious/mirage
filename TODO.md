@@ -14,9 +14,6 @@
 
 ## Active
 
-### process_vm_writev Fallback
-`process_vm_readv`/`writev` are called directly with no fallback to `PTRACE_PEEKDATA`/`POKEDATA`. Will fail on Android devices with hardened allocators that restrict cross-process VM ops.
-
 ### Signal Isolation
 Signals are forwarded generically with no container boundary awareness. Need signal isolation between container processes and proper cross-tree propagation.
 
@@ -61,6 +58,7 @@ Signals are forwarded generically with no container boundary awareness. Need sig
 
 - **Deep virtual existence** — mount ancestors appear as real directories for stat/readdir/access/chdir
 - **Signal propagation** — SIGINT/SIGTSTP/SIGCONT/SIGSTOP with proper SEIZE-mode group-stop handling (PTRACE_LISTEN)
+- **process_vm_readv/writev fallback** — automatic PTRACE_PEEKDATA/POKEDATA fallback on EPERM for Android hardened allocators
 - **Cross-layer symlink virtualization** — symlink targets in lower layers resolved through VFS mount stack (absolute and relative)
 
 ---

@@ -2,11 +2,11 @@ use std::{env, fs::File, io, sync::Arc, time::Instant};
 
 use anyhow::Context;
 use tracing::info;
-use tracing_subscriber::fmt::{format::Writer, FormatFields, FormattedFields};
+use tracing_subscriber::fmt::{FormatFields, FormattedFields, format::Writer};
 use tracing_subscriber::registry::LookupSpan;
 use tracing_subscriber::{
-    filter::LevelFilter, layer::SubscriberExt, registry::Registry, util::SubscriberInitExt,
-    EnvFilter,
+    EnvFilter, filter::LevelFilter, layer::SubscriberExt, registry::Registry,
+    util::SubscriberInitExt,
 };
 
 #[cfg(all(not(target_os = "android"), target_arch = "x86_64"))]
@@ -96,22 +96,22 @@ where
 
         if let Some(span) = ctx.current_span().id().and_then(|id| ctx.span(id)) {
             write!(writer, "{}", span.name())?;
-            if let Some(fields) = span.extensions().get::<FormattedFields<N>>() {
-                if !fields.is_empty() {
-                    let pretty: String = fields
-                        .as_str()
-                        .split(' ')
-                        .map(|pair| {
-                            if let Some((k, v)) = pair.split_once('=') {
-                                format!("{}:{}", k, v)
-                            } else {
-                                pair.to_string()
-                            }
-                        })
-                        .collect::<Vec<_>>()
-                        .join(", ");
-                    write!(writer, "[{}]", pretty)?;
-                }
+            if let Some(fields) = span.extensions().get::<FormattedFields<N>>()
+                && !fields.is_empty()
+            {
+                let pretty: String = fields
+                    .as_str()
+                    .split(' ')
+                    .map(|pair| {
+                        if let Some((k, v)) = pair.split_once('=') {
+                            format!("{}:{}", k, v)
+                        } else {
+                            pair.to_string()
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                write!(writer, "[{}]", pretty)?;
             }
             write!(writer, ": ")?;
         }

@@ -1,4 +1,4 @@
-use anyhow::{anyhow, Result};
+use anyhow::{Result, anyhow};
 use rstest::rstest;
 use rstest_reuse::{self, *};
 use std::{
