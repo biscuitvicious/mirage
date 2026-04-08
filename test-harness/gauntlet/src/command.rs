@@ -89,7 +89,8 @@ impl<'a> CommandInvocation<'a> {
     fn build_cmd_env_vars(&self, default_log_path: PathBuf) -> HashMap<String, String> {
         let mut env_vars = env::vars()
             .filter(|(k, v)| {
-                !v.trim().is_empty() && (k == RUST_LOG || k == LOG_FILE || k == RUST_BACKTRACE)
+                !v.trim().is_empty()
+                    && (k == RUST_LOG || k == MIRAGE_LOG_FILE || k == RUST_BACKTRACE)
             })
             .collect::<HashMap<_, _>>();
 
@@ -98,7 +99,7 @@ impl<'a> CommandInvocation<'a> {
             .or_insert(DEFAULT_RUST_LOG.into());
 
         env_vars
-            .entry(LOG_FILE.into())
+            .entry(MIRAGE_LOG_FILE.into())
             .or_insert_with(|| default_log_path.to_string_lossy().into());
 
         env_vars.entry(RUST_BACKTRACE.into()).or_insert("1".into());
@@ -121,7 +122,7 @@ impl<'a> CommandInvocation<'a> {
             .to_string_lossy()
             .to_string();
 
-        let log_path = PathBuf::from(envs[LOG_FILE].clone());
+        let log_path = PathBuf::from(envs[MIRAGE_LOG_FILE].clone());
 
         let result = CommandResultInspector {
             exec: self.exec,
@@ -141,7 +142,7 @@ impl<'a> CommandInvocation<'a> {
 
 const RUST_LOG: &str = "RUST_LOG";
 const DEFAULT_RUST_LOG: &str = "info";
-const LOG_FILE: &str = "LOG_FILE";
+const MIRAGE_LOG_FILE: &str = "MIRAGE_LOG_FILE";
 const RUST_BACKTRACE: &str = "RUST_BACKTRACE";
 
 #[derive(Clone, Debug)]

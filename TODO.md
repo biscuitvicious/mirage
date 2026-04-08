@@ -59,7 +59,6 @@ Signals are forwarded generically with no container boundary awareness. Need sig
 
 ## Completed
 
-- **mmap injection** for scratch area (replaces sp-1024 stack strategy)
 - **Deep virtual existence** — mount ancestors appear as real directories for stat/readdir/access/chdir
 - **Signal propagation** — SIGINT/SIGTSTP/SIGCONT/SIGSTOP with proper SEIZE-mode group-stop handling (PTRACE_LISTEN)
 - **Cross-layer symlink virtualization** — symlink targets in lower layers resolved through VFS mount stack (absolute and relative)
@@ -67,10 +66,6 @@ Signals are forwarded generically with no container boundary awareness. Need sig
 ---
 
 ## Future
-
-### CLI
-- `--env KEY=VALUE` for granular environment passthrough
-- Sane default environment when `--keep-env` is off
 
 ### Testing
 - Android E2E on real device/emulator (GitHub Actions workflow)
