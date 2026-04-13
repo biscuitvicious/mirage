@@ -5,6 +5,7 @@ use std::{
     fs::read_link,
     hash::{Hash, Hasher},
     io, mem,
+    ops::ControlFlow,
     os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
     sync::Arc,
@@ -340,7 +341,7 @@ impl TracedThread {
                 let result = self.handle_syscall_entry_stop(&mut syscall);
                 self.work.last_entry_stop = Some(syscall);
                 self.syscall_time.borrow_mut().record(sysno, t.elapsed());
-                result
+                result.map(|()| ThreadAction::Resume)
             }
             SyscallStage::Exit { ret } => {
                 let Some(last_entry_stop) = self.work.last_entry_stop.take() else {
@@ -368,7 +369,7 @@ impl TracedThread {
                 let t = Instant::now();
                 let result = self.handle_syscall_exit_stop(last_entry_stop, ret);
                 self.syscall_time.borrow_mut().record(sysno, t.elapsed());
-                result
+                result.map(|()| ThreadAction::Resume)
             }
             SyscallStage::Seccomp { .. } => {
                 warn!(
@@ -428,19 +429,16 @@ impl TracedThread {
         let result = self.handle_syscall_entry_stop(&mut syscall);
         self.work.last_entry_stop = Some(syscall);
         self.syscall_time.borrow_mut().record(sysno, t.elapsed());
-        result
+        result.map(|()| ThreadAction::Resume)
     }
 
     #[instrument(level = Level::DEBUG, skip(self, syscall), fields(%self.pid, %syscall.no), err)]
-    pub fn handle_syscall_entry_stop(
-        &mut self,
-        syscall: &mut LastEntryStop,
-    ) -> anyhow::Result<ThreadAction> {
+    pub fn handle_syscall_entry_stop(&mut self, syscall: &mut LastEntryStop) -> anyhow::Result<()> {
         let span = trace_span!("entry stop");
         let _ = span.enter();
 
-        if let Some(action) = self.try_scratch_alloc(syscall)? {
-            return Ok(action);
+        if self.try_scratch_alloc(syscall)?.is_break() {
+            return Ok(());
         }
 
         if syscall.no == clone {
@@ -459,7 +457,7 @@ impl TracedThread {
         if syscall.no == setgid || syscall.no == setuid {
             let regs = self.tracee.registers.load::<EntryStop>()?;
             syscall.suppress(Ok(0), &regs)?;
-            return Ok(ThreadAction::Resume);
+            return Ok(());
         }
 
         if syscall.no == execve {
@@ -469,50 +467,50 @@ impl TracedThread {
 
         self.try_chdir_tracking(syscall);
 
-        if let Some(action) = self.try_fstat_synthetic(syscall)? {
-            return Ok(action);
+        if self.try_fstat_synthetic(syscall)?.is_break() {
+            return Ok(());
         }
 
-        if let Some(action) = self.try_chdir_virtual_ancestor(syscall)? {
-            return Ok(action);
+        if self.try_chdir_virtual_ancestor(syscall)?.is_break() {
+            return Ok(());
         }
 
-        if let Some(action) = self.try_path_virtualization(syscall)? {
-            return Ok(action);
+        if self.try_path_virtualization(syscall)?.is_break() {
+            return Ok(());
         }
 
-        if let Some(action) = self.try_rename(syscall)? {
-            return Ok(action);
+        if self.try_rename(syscall)?.is_break() {
+            return Ok(());
         }
 
-        if let Some(action) = self.try_rmdir(syscall)? {
-            return Ok(action);
+        if self.try_rmdir(syscall)?.is_break() {
+            return Ok(());
         }
 
-        if let Some(action) = self.try_dup_virtualization(syscall)? {
-            return Ok(action);
+        if self.try_dup_virtualization(syscall)?.is_break() {
+            return Ok(());
         }
 
-        if let Some(action) = self.try_fcntl_dup(syscall)? {
-            return Ok(action);
+        if self.try_fcntl_dup(syscall)?.is_break() {
+            return Ok(());
         }
 
-        if let Some(action) = self.try_close_synthetic(syscall)? {
-            return Ok(action);
+        if self.try_close_synthetic(syscall)?.is_break() {
+            return Ok(());
         }
 
-        Ok(ThreadAction::Resume)
+        Ok(())
     }
 
     fn try_scratch_alloc(
         &mut self,
         syscall: &mut LastEntryStop,
-    ) -> anyhow::Result<Option<ThreadAction>> {
+    ) -> anyhow::Result<ControlFlow<()>> {
         const INJECT_MMAP_SYSCALL_BLACKLIST: &[Sysno] =
             &[/* execve, execveat, */ exit, exit_group, rt_sigreturn];
 
         if INJECT_MMAP_SYSCALL_BLACKLIST.contains(&syscall.no) {
-            return Ok(None);
+            return Ok(ControlFlow::Continue(()));
         }
 
         let pending_mmap_injection = self
@@ -525,7 +523,7 @@ impl TracedThread {
             || env.pending_scratch_area.is_some()
             || pending_mmap_injection.is_some()
         {
-            return Ok(None);
+            return Ok(ControlFlow::Continue(()));
         }
         drop(env);
 
@@ -541,7 +539,7 @@ impl TracedThread {
         self.env.borrow_mut().pending_scratch_area = Some(self.pid);
 
         syscall.suppress(Ok(0), &regs)?;
-        Ok(Some(ThreadAction::Resume))
+        Ok(ControlFlow::Break(()))
     }
 
     fn try_chdir_tracking(&self, syscall: &mut LastEntryStop) {
@@ -574,19 +572,19 @@ impl TracedThread {
     fn try_fstat_synthetic(
         &mut self,
         syscall: &mut LastEntryStop,
-    ) -> anyhow::Result<Option<ThreadAction>> {
+    ) -> anyhow::Result<ControlFlow<()>> {
         if syscall.no != fstat {
-            return Ok(None);
+            return Ok(ControlFlow::Continue(()));
         }
 
         let fd = syscall.args[0];
         let Some(virtual_path) = self.env.borrow().fd_paths.get(&fd).cloned() else {
-            return Ok(None);
+            return Ok(ControlFlow::Continue(()));
         };
 
         let buf_ptr = syscall.args[1];
         if buf_ptr == 0 {
-            return Ok(None);
+            return Ok(ControlFlow::Continue(()));
         }
 
         let mut hasher = DefaultHasher::new();
@@ -629,29 +627,29 @@ impl TracedThread {
 
         let regs = self.tracee.registers.load::<EntryStop>()?;
         syscall.suppress(Ok(0), &regs)?;
-        Ok(Some(ThreadAction::Resume))
+        Ok(ControlFlow::Break(()))
     }
 
     fn try_chdir_virtual_ancestor(
         &mut self,
         syscall: &mut LastEntryStop,
-    ) -> anyhow::Result<Option<ThreadAction>> {
+    ) -> anyhow::Result<ControlFlow<()>> {
         if syscall.no != chdir {
-            return Ok(None);
+            return Ok(ControlFlow::Continue(()));
         }
 
         let path_ptr = syscall.args[0];
         if path_ptr == 0 {
-            return Ok(None);
+            return Ok(ControlFlow::Continue(()));
         }
 
         let Ok(path_str) = self.tracee.memory.read_string(path_ptr) else {
-            return Ok(None);
+            return Ok(ControlFlow::Continue(()));
         };
 
         let path = Path::new(&path_str);
         if !self.vfs.is_virtual_ancestor(path) {
-            return Ok(None);
+            return Ok(ControlFlow::Continue(()));
         }
 
         let mut env = self.env.borrow_mut();
@@ -664,15 +662,15 @@ impl TracedThread {
 
         let regs = self.tracee.registers.load::<EntryStop>()?;
         syscall.suppress(Ok(0), &regs)?;
-        Ok(Some(ThreadAction::Resume))
+        Ok(ControlFlow::Break(()))
     }
 
     fn try_path_virtualization(
         &mut self,
         syscall: &mut LastEntryStop,
-    ) -> anyhow::Result<Option<ThreadAction>> {
+    ) -> anyhow::Result<ControlFlow<()>> {
         let Some(mut rule) = AutoResolveConfig::get(syscall.no) else {
-            return Ok(None);
+            return Ok(ControlFlow::Continue(()));
         };
 
         if syscall.no == openat2 {
@@ -712,25 +710,25 @@ impl TracedThread {
 
         let regs = self.tracee.registers.load::<EntryStop>()?;
         self.auto_resolve_path_arg(syscall, rule, &regs)?;
-        Ok(None)
+        Ok(ControlFlow::Continue(()))
     }
 
-    fn try_rename(&mut self, syscall: &mut LastEntryStop) -> anyhow::Result<Option<ThreadAction>> {
+    fn try_rename(&mut self, syscall: &mut LastEntryStop) -> anyhow::Result<ControlFlow<()>> {
         #[cfg(target_arch = "x86_64")]
         let is_rename = syscall.no == rename || syscall.no == renameat || syscall.no == renameat2;
         #[cfg(target_arch = "aarch64")]
         let is_rename = syscall.no == renameat || syscall.no == renameat2;
 
         if !is_rename {
-            return Ok(None);
+            return Ok(ControlFlow::Continue(()));
         }
 
         let regs = self.tracee.registers.load::<EntryStop>()?;
         self.handle_rename(syscall, &regs)?;
-        Ok(None)
+        Ok(ControlFlow::Continue(()))
     }
 
-    fn try_rmdir(&mut self, syscall: &mut LastEntryStop) -> anyhow::Result<Option<ThreadAction>> {
+    fn try_rmdir(&mut self, syscall: &mut LastEntryStop) -> anyhow::Result<ControlFlow<()>> {
         #[cfg(target_arch = "x86_64")]
         let is_rmdir = syscall.no == rmdir;
         #[cfg(target_arch = "aarch64")]
@@ -743,11 +741,11 @@ impl TracedThread {
         };
 
         if !is_rmdir && !is_unlinkat_dir {
-            return Ok(None);
+            return Ok(ControlFlow::Continue(()));
         }
 
         let Some(rewrite) = &syscall.pending_path_rewrite else {
-            return Ok(None);
+            return Ok(ControlFlow::Continue(()));
         };
 
         let cwd = self.env.borrow().cwd.clone();
@@ -757,7 +755,7 @@ impl TracedThread {
             && rewrite.host_path.join(".wh..wh..opq").exists();
 
         if !is_virtual && !is_overlay_dir {
-            return Ok(None);
+            return Ok(ControlFlow::Continue(()));
         }
 
         let regs = self.tracee.registers.load::<EntryStop>()?;
@@ -790,25 +788,25 @@ impl TracedThread {
             }
         }
 
-        Ok(None)
+        Ok(ControlFlow::Continue(()))
     }
 
     fn try_dup_virtualization(
         &mut self,
         syscall: &mut LastEntryStop,
-    ) -> anyhow::Result<Option<ThreadAction>> {
+    ) -> anyhow::Result<ControlFlow<()>> {
         #[cfg(target_arch = "x86_64")]
         let is_dup_op = syscall.no == dup || syscall.no == dup2 || syscall.no == dup3;
         #[cfg(target_arch = "aarch64")]
         let is_dup_op = syscall.no == dup || syscall.no == dup3;
 
         if !is_dup_op {
-            return Ok(None);
+            return Ok(ControlFlow::Continue(()));
         }
 
         let old_fd = syscall.args[0];
         if !self.env.borrow().synthetic_fds.contains(&old_fd) {
-            return Ok(None);
+            return Ok(ControlFlow::Continue(()));
         }
 
         let target_fd = match syscall.no {
@@ -835,18 +833,15 @@ impl TracedThread {
             info!(old_fd, new_fd, %syscall.no, "DUP: Virtualizing synthetic FD duplication");
             let regs = self.tracee.registers.load::<EntryStop>()?;
             syscall.suppress(Ok(new_fd), &regs)?;
-            return Ok(Some(ThreadAction::Resume));
+            return Ok(ControlFlow::Break(()));
         }
 
-        Ok(None)
+        Ok(ControlFlow::Continue(()))
     }
 
-    fn try_fcntl_dup(
-        &mut self,
-        syscall: &mut LastEntryStop,
-    ) -> anyhow::Result<Option<ThreadAction>> {
+    fn try_fcntl_dup(&mut self, syscall: &mut LastEntryStop) -> anyhow::Result<ControlFlow<()>> {
         if syscall.no != fcntl {
-            return Ok(None);
+            return Ok(ControlFlow::Continue(()));
         }
 
         let old_fd = syscall.args[0];
@@ -854,7 +849,7 @@ impl TracedThread {
         let is_dup = cmd == libc::F_DUPFD || cmd == libc::F_DUPFD_CLOEXEC;
 
         if !is_dup || !self.env.borrow().synthetic_fds.contains(&old_fd) {
-            return Ok(None);
+            return Ok(ControlFlow::Continue(()));
         }
 
         let min_fd = syscall.args[2];
@@ -873,23 +868,23 @@ impl TracedThread {
             );
             let regs = self.tracee.registers.load::<EntryStop>()?;
             syscall.suppress(Ok(new_fd), &regs)?;
-            return Ok(Some(ThreadAction::Resume));
+            return Ok(ControlFlow::Break(()));
         }
 
-        Ok(None)
+        Ok(ControlFlow::Continue(()))
     }
 
     fn try_close_synthetic(
         &mut self,
         syscall: &mut LastEntryStop,
-    ) -> anyhow::Result<Option<ThreadAction>> {
+    ) -> anyhow::Result<ControlFlow<()>> {
         if syscall.no != close {
-            return Ok(None);
+            return Ok(ControlFlow::Continue(()));
         }
 
         let fd = syscall.args[0];
         if !self.env.borrow().synthetic_fds.contains(&fd) {
-            return Ok(None);
+            return Ok(ControlFlow::Continue(()));
         }
 
         debug!(fd, "CLOSE: Suppressing close for synthetic FD");
@@ -906,7 +901,7 @@ impl TracedThread {
 
         let regs = self.tracee.registers.load::<EntryStop>()?;
         syscall.suppress(Ok(0), &regs)?;
-        Ok(Some(ThreadAction::Resume))
+        Ok(ControlFlow::Break(()))
     }
 
     #[instrument(level = Level::DEBUG, skip(self), fields(%self.pid), err)]
@@ -914,20 +909,20 @@ impl TracedThread {
         &mut self,
         mut syscall: LastEntryStop,
         ret: SyscallResult,
-    ) -> anyhow::Result<ThreadAction> {
+    ) -> anyhow::Result<()> {
         let span = trace_span!("exit stop");
         let _ = span.enter();
 
-        if let Some(action) = self.try_mmap_injection(&mut syscall, ret)? {
-            return Ok(action);
+        if self.try_mmap_injection(&mut syscall, ret)?.is_break() {
+            return Ok(());
         }
 
-        if let Some(action) = self.try_suppression_injection(&mut syscall)? {
-            return Ok(action);
+        if self.try_suppression_injection(&mut syscall)?.is_break() {
+            return Ok(());
         }
 
         if syscall.no == execve {
-            return Ok(ThreadAction::Resume);
+            return Ok(());
         }
 
         if syscall.no == clone {
@@ -936,12 +931,12 @@ impl TracedThread {
 
         self.try_open_path_tracking(&mut syscall, ret);
 
-        if let Some(action) = self.try_getcwd_rewrite(&syscall, ret)? {
-            return Ok(action);
+        if self.try_getcwd_rewrite(&syscall, ret)?.is_break() {
+            return Ok(());
         }
 
-        if let Some(action) = self.try_getdents64_merge(&syscall)? {
-            return Ok(action);
+        if self.try_getdents64_merge(&syscall)?.is_break() {
+            return Ok(());
         }
 
         self.try_chdir_exit(&mut syscall, ret);
@@ -951,14 +946,14 @@ impl TracedThread {
         self.try_stat_inode_rewrite(&syscall, ret);
         self.try_fcntl_dup_tracking(&syscall, ret);
 
-        Ok(ThreadAction::Resume)
+        Ok(())
     }
 
     fn try_mmap_injection(
         &mut self,
         _syscall: &mut LastEntryStop,
         ret: SyscallResult,
-    ) -> anyhow::Result<Option<ThreadAction>> {
+    ) -> anyhow::Result<ControlFlow<()>> {
         let mmap_injection = self.work.pending_mmap_injection.take();
 
         if let Some(MmapInjection::PendingAtExit {
@@ -983,7 +978,7 @@ impl TracedThread {
                 original_registers,
             });
 
-            return Ok(Some(ThreadAction::Resume));
+            return Ok(ControlFlow::Break(()));
         }
 
         if let Some(MmapInjection::WaitingForResult {
@@ -1016,7 +1011,7 @@ impl TracedThread {
                     let mut env = self.env.borrow_mut();
                     env.scratch_area = Some(scratch_area);
                     env.pending_scratch_area = None;
-                    return Ok(Some(ThreadAction::Resume));
+                    return Ok(ControlFlow::Break(()));
                 }
                 Err(error_code) => {
                     bail!("mmap injection failed: {:?}", error_code);
@@ -1024,16 +1019,16 @@ impl TracedThread {
             }
         }
 
-        Ok(None)
+        Ok(ControlFlow::Continue(()))
     }
 
     fn try_suppression_injection(
         &mut self,
         syscall: &mut LastEntryStop,
-    ) -> anyhow::Result<Option<ThreadAction>> {
+    ) -> anyhow::Result<ControlFlow<()>> {
         let Some(SyscallSuppression { injected_result }) = syscall.pending_suppression.take()
         else {
-            return Ok(None);
+            return Ok(ControlFlow::Continue(()));
         };
 
         let regs = self.tracee.registers.load::<ExitStop>()?;
@@ -1042,7 +1037,7 @@ impl TracedThread {
             r.syscall.set_sysno(syscall.no);
         })?;
 
-        Ok(Some(ThreadAction::Resume))
+        Ok(ControlFlow::Break(()))
     }
 
     fn try_open_path_tracking(&mut self, syscall: &mut LastEntryStop, ret: SyscallResult) {
@@ -1100,13 +1095,13 @@ impl TracedThread {
         &mut self,
         syscall: &LastEntryStop,
         ret: SyscallResult,
-    ) -> anyhow::Result<Option<ThreadAction>> {
+    ) -> anyhow::Result<ControlFlow<()>> {
         if syscall.no != getcwd {
-            return Ok(None);
+            return Ok(ControlFlow::Continue(()));
         }
 
         let Ok(_) = ret else {
-            return Ok(None);
+            return Ok(ControlFlow::Continue(()));
         };
 
         let buf_addr = syscall.args[0];
@@ -1117,7 +1112,7 @@ impl TracedThread {
                 error!(?e, "GETCWD: Failed to read path from tracee memory");
                 let regs = self.tracee.registers.load::<ExitStop>()?;
                 regs.with(|r| r.result = Err(Errno::EPROTO))?;
-                return Ok(Some(ThreadAction::Resume));
+                return Ok(ControlFlow::Break(()));
             }
         };
 
@@ -1131,15 +1126,12 @@ impl TracedThread {
 
         let regs = self.tracee.registers.load::<ExitStop>()?;
         regs.with(|r| r.result = Ok(bytes.len() as u64))?;
-        Ok(Some(ThreadAction::Resume))
+        Ok(ControlFlow::Break(()))
     }
 
-    fn try_getdents64_merge(
-        &mut self,
-        syscall: &LastEntryStop,
-    ) -> anyhow::Result<Option<ThreadAction>> {
+    fn try_getdents64_merge(&mut self, syscall: &LastEntryStop) -> anyhow::Result<ControlFlow<()>> {
         if syscall.no != getdents64 {
-            return Ok(None);
+            return Ok(ControlFlow::Continue(()));
         }
 
         let regs = self.tracee.registers.load::<ExitStop>()?;
@@ -1159,7 +1151,7 @@ impl TracedThread {
             ) {
                 error!(%e, fd, "Failed to ensure readdir session (not a directory?), returning error");
                 regs.with(|r| r.result = Err(map_to_nix_errno(&e as &io::Error)))?;
-                return Ok(Some(ThreadAction::Resume));
+                return Ok(ControlFlow::Break(()));
             }
 
             match self.vfs.read_readdir_session(
@@ -1194,7 +1186,7 @@ impl TracedThread {
             debug!(fd, "getdents64: FD not tracked, bypassing VFS");
         }
 
-        Ok(Some(ThreadAction::Resume))
+        Ok(ControlFlow::Break(()))
     }
 
     fn try_chdir_exit(&mut self, syscall: &mut LastEntryStop, ret: SyscallResult) {
@@ -1809,7 +1801,7 @@ impl TracedThread {
         &self,
         syscall: &mut LastEntryStop,
         entry_regs: &Registers<EntryStop>,
-    ) -> anyhow::Result<ThreadAction> {
+    ) -> anyhow::Result<()> {
         let span = info_span!("execve", pid = %self.pid);
         let _enter = span.enter();
 
@@ -1831,7 +1823,7 @@ impl TracedThread {
                     let errno = map_to_nix_errno(&e);
                     debug!(?command_path, ?errno, "Failed to resolve execve path");
                     syscall.suppress(Err(errno), entry_regs)?;
-                    return Ok(ThreadAction::Resume);
+                    return Ok(());
                 }
             };
         info!(?resolved_command_path, "Resolved execve command path");
@@ -1839,7 +1831,7 @@ impl TracedThread {
         if resolved_command_path.suppress_syscall {
             info!("execve path suppressed by VFS (virtual ancestor/directory)");
             syscall.suppress(Err(Errno::EACCES), entry_regs)?;
-            return Ok(ThreadAction::Resume);
+            return Ok(());
         }
 
         let host_binary_path = &resolved_command_path.host_path;
@@ -1926,14 +1918,14 @@ impl TracedThread {
             info!("execve path rewritten (no loader needed)");
         }
 
-        Ok(ThreadAction::Resume)
+        Ok(())
     }
 
     pub fn handle_rename(
         &mut self,
         syscall: &mut LastEntryStop,
         regs: &Registers<EntryStop>,
-    ) -> anyhow::Result<ThreadAction> {
+    ) -> anyhow::Result<()> {
         let is_at_variant = syscall.no == renameat || syscall.no == renameat2;
         let old_idx = if is_at_variant { 1 } else { 0 };
         let new_idx = if is_at_variant { 3 } else { 1 };
@@ -1958,14 +1950,14 @@ impl TracedThread {
                 Ok(p) => p,
                 Err(_) => {
                     syscall.suppress(Err(Errno::EBADF), regs)?;
-                    return Ok(ThreadAction::Resume);
+                    return Ok(());
                 }
             };
             let new_guest = match self.resolve_guest_path(&new_path, dfds.1) {
                 Ok(p) => p,
                 Err(_) => {
                     syscall.suppress(Err(Errno::EBADF), regs)?;
-                    return Ok(ThreadAction::Resume);
+                    return Ok(());
                 }
             };
 
@@ -1979,7 +1971,7 @@ impl TracedThread {
                 }
             }
         }
-        Ok(ThreadAction::Resume)
+        Ok(())
     }
 
     pub fn handle_stat_exit(&mut self, buf_ptr: u64) -> nix::Result<()> {
