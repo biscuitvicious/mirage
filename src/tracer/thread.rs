@@ -295,6 +295,90 @@ impl TracedThread {
     }
 
     #[instrument(level = Level::DEBUG, skip(self, syscall_time), fields(%self.pid), err)]
+    pub fn handle_syscall_stop(
+        &mut self,
+        syscall_time: &mut SyscallTime,
+    ) -> anyhow::Result<ThreadAction> {
+        let span = debug_span!("syscall stop", "sysno" = Empty);
+        let _ = span.enter();
+
+        let syscall_info = self.tracee.syscall_info.load()?;
+        info!(?syscall_info, last_entry_stop = ?self.work.last_entry_stop, "Syscall stop triggered");
+
+        match syscall_info.stage {
+            SyscallStage::Entry { sys } => {
+                if let Some(last_entry_stop) = self.work.last_entry_stop.as_ref() {
+                    if syscall_info.state != last_entry_stop.state {
+                        bail!(
+                            "Syscall entry state has diverged from last entry stop state: expected: {:?}, but was: {:?}",
+                            last_entry_stop.state,
+                            syscall_info.state
+                        );
+                    }
+
+                    debug!(
+                        ?last_entry_stop,
+                        "Syscall entry already recorded at this state, skipping syscall entry stop."
+                    );
+                    return Ok(ThreadAction::Resume);
+                }
+
+                let sysno = sys.sysno();
+
+                span.record("sysno", sysno.name());
+
+                syscall_time.measure(sysno, || {
+                    let mut syscall = LastEntryStop::new(sysno, sys.args, syscall_info.state);
+
+                    let result = self.handle_syscall_entry_stop(&mut syscall);
+
+                    self.work.last_entry_stop = Some(syscall);
+
+                    result
+                })
+            }
+            SyscallStage::Exit { ret } => {
+                let Some(last_entry_stop) = self.work.last_entry_stop.take() else {
+                    bail!(
+                        "Syscall exit stop triggered without current syscall set: {:?}",
+                        syscall_info
+                    );
+                };
+
+                let sysno = last_entry_stop.no;
+
+                span.record("sysno", sysno.to_string());
+
+                if sysno != execve
+                    && sysno != rt_sigreturn
+                    && syscall_info.state != last_entry_stop.state
+                {
+                    bail!(
+                        "Syscall entry state has diverged from last entry stop state: expected: {:?}, but was: {:?}",
+                        last_entry_stop.state,
+                        syscall_info.state
+                    );
+                }
+
+                syscall_time.measure(sysno, || {
+                    self.handle_syscall_exit_stop(last_entry_stop, ret)
+                })
+            }
+            SyscallStage::Seccomp { .. } => {
+                warn!(
+                    ?syscall_info,
+                    "Syscall stop triggered with Seccomp SyscallInfo, routing to seccomp handler"
+                );
+                self.handle_seccomp_event_stop(syscall_time, &syscall_info)
+            }
+            _ => {
+                warn!(?syscall_info, "Non-entry/exit syscall stop, ignoring");
+                Ok(ThreadAction::Resume)
+            }
+        }
+    }
+
+    #[instrument(level = Level::DEBUG, skip(self, syscall_time), fields(%self.pid), err)]
     pub fn handle_seccomp_event_stop(
         &mut self,
         syscall_time: &mut SyscallTime,
@@ -554,9 +638,7 @@ impl TracedThread {
                 }
             }
 
-            if let Some(symlinks) =
-                super::hypervisor::determine_symlink_rule(syscall.no, &regs.syscall.args)
-            {
+            if let Some(symlinks) = determine_symlink_rule(syscall.no, &regs.syscall.args) {
                 rule.symlinks = symlinks;
             }
 
@@ -1865,5 +1947,40 @@ impl TracedThread {
             debug!(?signal, "Group-stop signal received in PTRACE_EVENT_STOP");
             Ok(process_retention)
         }
+    }
+}
+
+pub(super) fn determine_symlink_rule(sysno: Sysno, args: &[u64; 6]) -> Option<Symlinks> {
+    #[cfg(target_arch = "aarch64")]
+    let is_fstatat = sysno == fstatat;
+    #[cfg(target_arch = "x86_64")]
+    let is_fstatat = sysno == newfstatat;
+
+    let is_statx = sysno == statx;
+    let is_utimensat = sysno == utimensat;
+
+    if is_fstatat {
+        let flags = args[3];
+        if (flags & libc::AT_SYMLINK_NOFOLLOW as u64) == 0 {
+            Some(Symlinks::Follow)
+        } else {
+            Some(Symlinks::Leave)
+        }
+    } else if is_statx {
+        let flags = args[2];
+        if (flags & libc::AT_SYMLINK_NOFOLLOW as u64) == 0 {
+            Some(Symlinks::Follow)
+        } else {
+            Some(Symlinks::Leave)
+        }
+    } else if is_utimensat {
+        let flags = args[3];
+        if (flags & libc::AT_SYMLINK_NOFOLLOW as u64) != 0 {
+            Some(Symlinks::Leave)
+        } else {
+            Some(Symlinks::Follow)
+        }
+    } else {
+        None
     }
 }

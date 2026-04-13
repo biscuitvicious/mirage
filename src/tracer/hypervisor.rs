@@ -16,19 +16,16 @@ use nix::{
     },
     unistd::Pid,
 };
-use syscalls::Sysno::{self, *};
-use tracing::{Level, debug, debug_span, error, field, info, instrument, trace, warn};
+use syscalls::Sysno;
+use tracing::{Level, debug, debug_span, error, info, instrument, trace, warn};
 
-use crate::{
-    tracee::{syscall_info::SyscallStage, thread::TraceeThread},
-    tracer::work_state::LastEntryStop,
-};
+use crate::tracee::thread::TraceeThread;
 
 use super::{
     ThreadAction,
     bootstrap::BootstrapHandover,
     thread::TracedThread,
-    vfs::{Symlinks, VFS, VfsRef},
+    vfs::{VFS, VfsRef},
 };
 
 // ==========================================
@@ -333,86 +330,7 @@ impl Hypervisor {
         let threads = &mut self.threads;
         let syscall_time = &mut self.syscall_time;
         match status {
-            WaitStatus::PtraceSyscall(_) => {
-                let span = debug_span!("syscall stop", "sysno" = field::Empty);
-                let _ = span.enter();
-
-                let syscall_info = thread.tracee.syscall_info.load()?;
-                info!(?syscall_info, last_entry_stop = ?thread.work.last_entry_stop, "Syscall stop triggered");
-
-                match syscall_info.stage {
-                    SyscallStage::Entry { sys } => {
-                        if let Some(last_entry_stop) = thread.work.last_entry_stop.as_ref() {
-                            if syscall_info.state != last_entry_stop.state {
-                                bail!(
-                                    "Syscall entry state has diverged from last entry stop state: expected: {:?}, but was: {:?}",
-                                    last_entry_stop.state,
-                                    syscall_info.state
-                                );
-                            }
-
-                            debug!(
-                                ?last_entry_stop,
-                                "Syscall entry already recorded at this state, skipping syscall entry stop."
-                            );
-                            return Ok(ThreadAction::Resume);
-                        }
-
-                        let sysno = sys.sysno();
-
-                        span.record("sysno", sysno.name());
-
-                        syscall_time.measure(sysno, || {
-                            let mut syscall =
-                                LastEntryStop::new(sysno, sys.args, syscall_info.state);
-
-                            let result = thread.handle_syscall_entry_stop(&mut syscall);
-
-                            thread.work.last_entry_stop = Some(syscall);
-
-                            result
-                        })
-                    }
-                    SyscallStage::Exit { ret } => {
-                        let Some(last_entry_stop) = thread.work.last_entry_stop.take() else {
-                            bail!(
-                                "Syscall exit stop triggered without current syscall set: {:?}",
-                                syscall_info
-                            );
-                        };
-
-                        let sysno = last_entry_stop.no;
-
-                        span.record("sysno", sysno.to_string());
-
-                        if sysno != execve
-                            && sysno != rt_sigreturn
-                            && syscall_info.state != last_entry_stop.state
-                        {
-                            bail!(
-                                "Syscall entry state has diverged from last entry stop state: expected: {:?}, but was: {:?}",
-                                last_entry_stop.state,
-                                syscall_info.state
-                            );
-                        }
-
-                        self.syscall_time.measure(sysno, || {
-                            thread.handle_syscall_exit_stop(last_entry_stop, ret)
-                        })
-                    }
-                    SyscallStage::Seccomp { .. } => {
-                        warn!(
-                            ?syscall_info,
-                            "Syscall stop triggered with Seccomp SyscallInfo, routing to seccomp handler"
-                        );
-                        thread.handle_seccomp_event_stop(syscall_time, &syscall_info)
-                    }
-                    _ => {
-                        warn!(?syscall_info, "Non-entry/exit syscall stop, ignoring");
-                        Ok(ThreadAction::Resume)
-                    }
-                }
-            }
+            WaitStatus::PtraceSyscall(_) => thread.handle_syscall_stop(syscall_time),
 
             WaitStatus::PtraceEvent(_pid, signal, event_raw_id) => {
                 match event_raw_id {
@@ -521,41 +439,6 @@ impl Hypervisor {
                 Ok(ThreadAction::Resume)
             }
         }
-    }
-}
-
-pub(super) fn determine_symlink_rule(sysno: Sysno, args: &[u64; 6]) -> Option<Symlinks> {
-    #[cfg(target_arch = "aarch64")]
-    let is_fstatat = sysno == fstatat;
-    #[cfg(target_arch = "x86_64")]
-    let is_fstatat = sysno == newfstatat;
-
-    let is_statx = sysno == statx;
-    let is_utimensat = sysno == utimensat;
-
-    if is_fstatat {
-        let flags = args[3];
-        if (flags & libc::AT_SYMLINK_NOFOLLOW as u64) == 0 {
-            Some(Symlinks::Follow)
-        } else {
-            Some(Symlinks::Leave)
-        }
-    } else if is_statx {
-        let flags = args[2];
-        if (flags & libc::AT_SYMLINK_NOFOLLOW as u64) == 0 {
-            Some(Symlinks::Follow)
-        } else {
-            Some(Symlinks::Leave)
-        }
-    } else if is_utimensat {
-        let flags = args[3];
-        if (flags & libc::AT_SYMLINK_NOFOLLOW as u64) != 0 {
-            Some(Symlinks::Leave)
-        } else {
-            Some(Symlinks::Follow)
-        }
-    } else {
-        None
     }
 }
 
