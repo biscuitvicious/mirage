@@ -4,7 +4,7 @@
 
 - [x] **Optimization 5**: Collapse redundant `entry.load()` calls — load registers once, pass `Registers` through call chain
 - [x] **Optimization 6**: Fix `with()` pattern — eliminate redundant re-read in `save()`
-- [ ] **Optimization 7**: Stack-allocate `read_mem` buffer — replace `Vec<u8>` with `[u8; 256]`
+- [x] **Optimization 7**: Stack-allocate `read_mem` buffer — replace `Vec<u8>` with `[u8; 256]`
 - [ ] **Optimization 8**: Return symlink info from resolve — avoid re-stat in `resolve_impl`
 - [x] **Optimization 9**: Path resolution cache with modtime validation
 - [x] **Optimization 10**: Swap global allocator — `mimalloc` or `tikv-jemallocator` to address musl gap

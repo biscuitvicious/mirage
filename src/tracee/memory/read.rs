@@ -115,13 +115,25 @@ impl TraceeMemory {
     /// Consult the documentation for [`nix::sys::uio::process_vm_readv`]
     /// for examples of such underlying errors.
     pub fn read_cstring(&self, address: u64) -> nix::Result<CString> {
-        let mut current_address = address;
-        let mut buffer = Vec::new();
+        const CHUNK: usize = 256;
 
+        let mut stack_buf = [0u8; CHUNK];
+        let bytes_read = self.read_bytes_into(address, &mut stack_buf)?;
+        if bytes_read == 0 {
+            return Err(nix::Error::EFAULT);
+        }
+
+        if let Some(pos) = stack_buf[..bytes_read].iter().position(|&b| b == 0) {
+            return CString::new(stack_buf[..pos].to_vec()).map_err(|_| nix::errno::Errno::EINVAL);
+        }
+
+        let mut buffer = Vec::with_capacity(CHUNK * 2);
+        buffer.extend_from_slice(&stack_buf[..bytes_read]);
+
+        let mut current_address = address + bytes_read as u64;
         loop {
             let start_len = buffer.len();
-            // Extend the buffer with 256 zeroed bytes to read into
-            buffer.resize(start_len + 256, 0);
+            buffer.resize(start_len + CHUNK, 0);
 
             let bytes_read = self.read_bytes_into(current_address, &mut buffer[start_len..])?;
             if bytes_read == 0 {
@@ -130,12 +142,10 @@ impl TraceeMemory {
 
             let new_bytes = &buffer[start_len..start_len + bytes_read];
             if let Some(pos) = new_bytes.iter().position(|&b| b == 0) {
-                // Truncate at the null terminator
                 buffer.truncate(start_len + pos);
                 return buffer.into_c_string_nix();
             }
 
-            // Truncate any unread capacity from the resize
             buffer.truncate(start_len + bytes_read);
             current_address += bytes_read as u64;
         }
@@ -143,7 +153,8 @@ impl TraceeMemory {
 
     /// Reads a null-terminated string from the tracee's memory and performs a lossy UTF-8 conversion.
     ///
-    /// This method internally calls `read_cstring`.
+    /// Uses a stack-allocated buffer for the common case (strings shorter than 256 bytes),
+    /// falling back to heap allocation only for longer strings.
     ///
     /// ### Example
     /// ```ignore
@@ -151,17 +162,46 @@ impl TraceeMemory {
     /// ```
     ///
     /// ### Error Conditions
-    /// The following is an **example** of a condition under which this method may fail.
+    /// The following is **an example** of a condition under which this method may fail.
     /// - `EFAULT`: The read crosses into unmapped memory before a null terminator is found.
     ///
     /// Consult the documentation for [`nix::sys::uio::process_vm_readv`]
     /// for examples of such underlying errors.
     pub fn read_string(&self, address: u64) -> nix::Result<String> {
-        self.read_cstring(address).map(|cstring| {
-            cstring.into_string().unwrap_or_else(|e| {
-                String::from_utf8_lossy(e.into_cstring().as_bytes()).into_owned()
-            })
-        })
+        const CHUNK: usize = 256;
+
+        let mut stack_buf = [0u8; CHUNK];
+        let bytes_read = self.read_bytes_into(address, &mut stack_buf)?;
+        if bytes_read == 0 {
+            return Err(nix::Error::EFAULT);
+        }
+
+        if let Some(pos) = stack_buf[..bytes_read].iter().position(|&b| b == 0) {
+            return Ok(String::from_utf8_lossy(&stack_buf[..pos]).into_owned());
+        }
+
+        let mut buffer = Vec::with_capacity(CHUNK * 2);
+        buffer.extend_from_slice(&stack_buf[..bytes_read]);
+
+        let mut current_address = address + bytes_read as u64;
+        loop {
+            let start_len = buffer.len();
+            buffer.resize(start_len + CHUNK, 0);
+
+            let bytes_read = self.read_bytes_into(current_address, &mut buffer[start_len..])?;
+            if bytes_read == 0 {
+                return Err(nix::Error::EFAULT);
+            }
+
+            let new_bytes = &buffer[start_len..start_len + bytes_read];
+            if let Some(pos) = new_bytes.iter().position(|&b| b == 0) {
+                buffer.truncate(start_len + pos);
+                return Ok(String::from_utf8_lossy(&buffer).into_owned());
+            }
+
+            buffer.truncate(start_len + bytes_read);
+            current_address += bytes_read as u64;
+        }
     }
 
     /// Reads a single 64-bit word from the tracee's memory.
@@ -206,13 +246,20 @@ impl TraceeMemory {
     /// than the requested `len`. See [`nix::sys::uio::process_vm_readv`]
     /// for more examples of underlying errors.
     pub fn read_bytes(&self, address: u64, len: usize) -> nix::Result<Vec<u8>> {
-        let mut buf = vec![0u8; len];
+        if len <= 256 {
+            let mut stack_buf = [0u8; 256];
+            let bytes_read = self.read_bytes_into(address, &mut stack_buf[..len])?;
+            if bytes_read == 0 {
+                return Ok(Vec::new());
+            }
+            return Ok(stack_buf[..bytes_read].to_vec());
+        }
 
+        let mut buf = vec![0u8; len];
         let bytes_read = self.read_bytes_into(address, &mut buf)?;
         if bytes_read != len {
             buf.truncate(bytes_read);
         }
-
         Ok(buf)
     }
 
