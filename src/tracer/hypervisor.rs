@@ -1,9 +1,11 @@
 use std::{
+    cell::RefCell,
     cmp::Reverse,
     collections::HashMap,
     fmt::Debug,
     fs::read_link,
     path::PathBuf,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -54,16 +56,14 @@ impl StopCounts {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct SyscallTime {
     syscall_time: HashMap<Sysno, Duration>,
 }
 
 impl SyscallTime {
-    fn new() -> Self {
-        Self {
-            syscall_time: HashMap::new(),
-        }
+    pub fn new() -> Self {
+        Self::default()
     }
 
     pub fn measure<R>(&mut self, sysno: Sysno, f: impl FnOnce() -> R) -> R {
@@ -74,6 +74,10 @@ impl SyscallTime {
         *self.syscall_time.entry(sysno).or_default() += t.elapsed();
 
         ret
+    }
+
+    pub fn record(&mut self, sysno: Sysno, elapsed: Duration) {
+        *self.syscall_time.entry(sysno).or_default() += elapsed;
     }
 
     pub fn top(&self, n: usize) -> impl Iterator<Item = (&Sysno, &Duration)> {
@@ -89,7 +93,7 @@ pub struct Hypervisor {
     threads: HashMap<Pid, TracedThread>,
     root_pid: Pid,
     root_exit_code: Option<i32>,
-    syscall_time: SyscallTime,
+    syscall_time: Arc<RefCell<SyscallTime>>,
     seccomp: bool,
 }
 // Hypervisor
@@ -106,12 +110,15 @@ impl Hypervisor {
 
         let threads = HashMap::from([(root_child.pid, root_child)]);
 
+        #[allow(clippy::arc_with_non_send_sync)]
+        let syscall_time = Arc::new(RefCell::new(SyscallTime::new()));
+
         Self {
             vfs,
             threads,
             root_pid,
             root_exit_code: None,
-            syscall_time: SyscallTime::new(),
+            syscall_time,
             seccomp: seccomp_mode,
         }
     }
@@ -126,9 +133,12 @@ impl Hypervisor {
 
         // Fix up VFS pointers because VFS moved into this struct by value
         // The root thread was initialized against a stack-local VFS instance earlier.
+        // Also inject the shared syscall_time Arc.
         let vfs_ref = VfsRef::new(&mut self.vfs);
+        let syscall_time = Arc::clone(&self.syscall_time);
         for thread in self.threads.values_mut() {
             thread.vfs = vfs_ref.clone();
+            thread.syscall_time = Arc::clone(&syscall_time);
         }
 
         // Kickstart all initial threads (currently just the root)
@@ -193,6 +203,7 @@ impl Hypervisor {
         if total_time.as_secs_f64() > 0.01 {
             let top_str = self
                 .syscall_time
+                .borrow()
                 .top(5)
                 .map(|(sysno, dur)| format!("{}={:.2}ms", sysno, dur.as_micros() as f64 / 1000.0))
                 .collect::<Vec<_>>()
@@ -235,7 +246,11 @@ impl Hypervisor {
         let mut thread = match self.threads.remove(&pid) {
             Some(thread) => thread,
             None => {
-                let new_thread = TracedThread::new(TraceeThread::new(pid), &mut self.vfs);
+                let new_thread = TracedThread::new(
+                    TraceeThread::new(pid),
+                    &mut self.vfs,
+                    Arc::clone(&self.syscall_time),
+                );
                 let guest_cwd = read_link(format!("/proc/{}/cwd", pid.as_raw()))
                     .ok()
                     .and_then(|p| self.vfs.mask_path(&p))
@@ -328,9 +343,8 @@ impl Hypervisor {
         status: WaitStatus,
     ) -> anyhow::Result<ThreadAction> {
         let threads = &mut self.threads;
-        let syscall_time = &mut self.syscall_time;
         match status {
-            WaitStatus::PtraceSyscall(_) => thread.handle_syscall_stop(syscall_time),
+            WaitStatus::PtraceSyscall(_) => thread.handle_syscall_stop(),
 
             WaitStatus::PtraceEvent(_pid, signal, event_raw_id) => {
                 match event_raw_id {
@@ -352,7 +366,7 @@ impl Hypervisor {
                             let syscall_info = thread.tracee.syscall_info.load()?;
                             info!(?syscall_info, last_entry_stop = ?thread.work.last_entry_stop, "Seccomp event stop triggered");
 
-                            thread.handle_seccomp_event_stop(&mut self.syscall_time, &syscall_info)
+                            thread.handle_seccomp_event_stop(&syscall_info)
                         } else {
                             warn!("Seccomp event with seccomp disabled, ignoring");
                             Ok(ThreadAction::Resume)

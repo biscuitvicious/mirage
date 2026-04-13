@@ -8,6 +8,7 @@ use std::{
     os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
     sync::Arc,
+    time::Instant,
 };
 
 use anyhow::{Context, Result, anyhow, bail, format_err};
@@ -84,6 +85,8 @@ pub struct TracedThread {
     /// Direct mutable reference to the shared VFS mount stack.
     /// Safe because the tracer is single-threaded and the hypervisor owns the `VFS`.
     pub vfs: VfsRef,
+    /// Shared syscall timing accumulator. One instance shared across all threads.
+    pub syscall_time: Arc<RefCell<SyscallTime>>,
 }
 
 impl TracedThread {
@@ -97,7 +100,11 @@ impl TracedThread {
     /// between parent and child threads of the *tracee* (via `CLONE_THREAD`), not across
     /// tracer threads.
     #[allow(clippy::arc_with_non_send_sync)]
-    pub fn new(tracee: TraceeThread, vfs: &mut VFS) -> Self {
+    pub fn new(
+        tracee: TraceeThread,
+        vfs: &mut VFS,
+        syscall_time: Arc<RefCell<SyscallTime>>,
+    ) -> Self {
         Self {
             pid: tracee.pid,
             tgid: tracee.pid.as_raw(),
@@ -105,6 +112,7 @@ impl TracedThread {
             env: Arc::new(RefCell::new(ProcessEnvironment::new())),
             work: WorkState::default(),
             vfs: VfsRef::new(vfs),
+            syscall_time,
         }
     }
 
@@ -219,8 +227,11 @@ impl TracedThread {
                 use std::collections::hash_map::Entry;
                 match threads.entry(child_pid) {
                     Entry::Vacant(slot) => {
-                        let mut child_thread =
-                            TracedThread::new(TraceeThread::new(child_pid), &mut self.vfs);
+                        let mut child_thread = TracedThread::new(
+                            TraceeThread::new(child_pid),
+                            &mut self.vfs,
+                            Arc::clone(&self.syscall_time),
+                        );
 
                         child_thread.work.pending_sigstop_suppression = true;
                         child_thread.tgid = child_tgid;
@@ -294,11 +305,8 @@ impl TracedThread {
         Ok(ThreadAction::Resume)
     }
 
-    #[instrument(level = Level::DEBUG, skip(self, syscall_time), fields(%self.pid), err)]
-    pub fn handle_syscall_stop(
-        &mut self,
-        syscall_time: &mut SyscallTime,
-    ) -> anyhow::Result<ThreadAction> {
+    #[instrument(level = Level::DEBUG, skip(self), fields(%self.pid), err)]
+    pub fn handle_syscall_stop(&mut self) -> anyhow::Result<ThreadAction> {
         let span = debug_span!("syscall stop", "sysno" = Empty);
         let _ = span.enter();
 
@@ -327,15 +335,12 @@ impl TracedThread {
 
                 span.record("sysno", sysno.name());
 
-                syscall_time.measure(sysno, || {
-                    let mut syscall = LastEntryStop::new(sysno, sys.args, syscall_info.state);
-
-                    let result = self.handle_syscall_entry_stop(&mut syscall);
-
-                    self.work.last_entry_stop = Some(syscall);
-
-                    result
-                })
+                let t = Instant::now();
+                let mut syscall = LastEntryStop::new(sysno, sys.args, syscall_info.state);
+                let result = self.handle_syscall_entry_stop(&mut syscall);
+                self.work.last_entry_stop = Some(syscall);
+                self.syscall_time.borrow_mut().record(sysno, t.elapsed());
+                result
             }
             SyscallStage::Exit { ret } => {
                 let Some(last_entry_stop) = self.work.last_entry_stop.take() else {
@@ -360,16 +365,17 @@ impl TracedThread {
                     );
                 }
 
-                syscall_time.measure(sysno, || {
-                    self.handle_syscall_exit_stop(last_entry_stop, ret)
-                })
+                let t = Instant::now();
+                let result = self.handle_syscall_exit_stop(last_entry_stop, ret);
+                self.syscall_time.borrow_mut().record(sysno, t.elapsed());
+                result
             }
             SyscallStage::Seccomp { .. } => {
                 warn!(
                     ?syscall_info,
                     "Syscall stop triggered with Seccomp SyscallInfo, routing to seccomp handler"
                 );
-                self.handle_seccomp_event_stop(syscall_time, &syscall_info)
+                self.handle_seccomp_event_stop(&syscall_info)
             }
             _ => {
                 warn!(?syscall_info, "Non-entry/exit syscall stop, ignoring");
@@ -378,10 +384,9 @@ impl TracedThread {
         }
     }
 
-    #[instrument(level = Level::DEBUG, skip(self, syscall_time), fields(%self.pid), err)]
+    #[instrument(level = Level::DEBUG, skip(self), fields(%self.pid), err)]
     pub fn handle_seccomp_event_stop(
         &mut self,
-        syscall_time: &mut SyscallTime,
         syscall_info: &SyscallInfo,
     ) -> anyhow::Result<ThreadAction> {
         let span = debug_span!("seccomp stop", sysno = Empty);
@@ -418,15 +423,12 @@ impl TracedThread {
 
         span.record("sysno", sysno.name());
 
-        syscall_time.measure(sysno, || {
-            let mut syscall = LastEntryStop::new(sysno, sys.args, syscall_info.state);
-
-            let result = self.handle_syscall_entry_stop(&mut syscall);
-
-            self.work.last_entry_stop = Some(syscall);
-
-            result
-        })
+        let t = Instant::now();
+        let mut syscall = LastEntryStop::new(sysno, sys.args, syscall_info.state);
+        let result = self.handle_syscall_entry_stop(&mut syscall);
+        self.work.last_entry_stop = Some(syscall);
+        self.syscall_time.borrow_mut().record(sysno, t.elapsed());
+        result
     }
 
     #[instrument(level = Level::DEBUG, skip(self, syscall), fields(%self.pid, %syscall.no), err)]

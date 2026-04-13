@@ -7,6 +7,7 @@ use nix::sys::signal::{Signal, kill};
 use nix::sys::wait::{WaitPidFlag, WaitStatus, waitpid};
 use nix::unistd::{ForkResult, Pid, chdir, execve, fork};
 use std::{
+    cell::RefCell,
     collections::HashMap,
     env,
     ffi::CString,
@@ -14,6 +15,7 @@ use std::{
     fs::File,
     iter::once,
     path::{Path, PathBuf},
+    sync::Arc,
     thread,
     time::{Duration, Instant},
 };
@@ -29,6 +31,7 @@ use util::{
 use crate::{
     tracee::{syscall_info::ProgramState, thread::TraceeThread},
     tracer::{
+        hypervisor::SyscallTime,
         ptrace_ext,
         thread::TracedThread,
         vfs::{FsOp, Symlinks, VFS},
@@ -548,7 +551,12 @@ impl BootstrapForkParent {
             }
 
             // Create the root thread supervisor
-            let mut root_thread = TracedThread::new(self.tracee, &mut self.vfs);
+            #[allow(clippy::arc_with_non_send_sync)]
+            let mut root_thread = TracedThread::new(
+                self.tracee,
+                &mut self.vfs,
+                Arc::new(RefCell::new(SyscallTime::new())),
+            );
 
             if !self.seccomp {
                 // When seccomp is disabled, we resume from PTRACE_EVENT_EXEC using
