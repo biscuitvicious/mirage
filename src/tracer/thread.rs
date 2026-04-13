@@ -918,13 +918,47 @@ impl TracedThread {
         let span = trace_span!("exit stop");
         let _ = span.enter();
 
-        // Load exit registers once and reuse
-        let regs = self.tracee.registers.load::<ExitStop>()?;
+        if let Some(action) = self.try_mmap_injection(&mut syscall, ret)? {
+            return Ok(action);
+        }
 
-        // --- PENDING MMAP INJECTION ---
-        // CRITICAL: If we don't have a scratch area (e.g., after exec cleared it),
-        // inject mmap on THIS exit stop. We'll re-execute the original syscall
-        // after our mmap completes.
+        if let Some(action) = self.try_suppression_injection(&mut syscall)? {
+            return Ok(action);
+        }
+
+        if syscall.no == execve {
+            return Ok(ThreadAction::Resume);
+        }
+
+        if syscall.no == clone {
+            self.work.pending_clone_flags = None;
+        }
+
+        self.try_open_path_tracking(&mut syscall, ret);
+
+        if let Some(action) = self.try_getcwd_rewrite(&syscall, ret)? {
+            return Ok(action);
+        }
+
+        if let Some(action) = self.try_getdents64_merge(&syscall)? {
+            return Ok(action);
+        }
+
+        self.try_chdir_exit(&mut syscall, ret);
+        self.try_close_cleanup(&syscall, ret);
+        self.try_close_range_cleanup(&mut syscall, ret)?;
+        self.try_dup_tracking(&syscall, ret);
+        self.try_stat_inode_rewrite(&syscall, ret);
+        self.try_fcntl_dup_tracking(&syscall, ret);
+
+        Ok(ThreadAction::Resume)
+    }
+
+    fn try_mmap_injection(
+        &mut self,
+        _syscall: &mut LastEntryStop,
+        ret: SyscallResult,
+    ) -> anyhow::Result<Option<ThreadAction>> {
         let mmap_injection = self.work.pending_mmap_injection.take();
 
         if let Some(MmapInjection::PendingAtExit {
@@ -936,7 +970,7 @@ impl TracedThread {
             if pending_scratch_area != Some(self.pid) {
                 bail!(
                     "MMAP injection is active in thread work state ({:?}) but pending_scratch_area ({:?}) is not set to this thread's PID in shared environment ({:?})",
-                    mmap_injection,
+                    self.work.pending_mmap_injection,
                     pending_scratch_area,
                     self.pid
                 )
@@ -949,7 +983,7 @@ impl TracedThread {
                 original_registers,
             });
 
-            return Ok(ThreadAction::Resume);
+            return Ok(Some(ThreadAction::Resume));
         }
 
         if let Some(MmapInjection::WaitingForResult {
@@ -961,7 +995,7 @@ impl TracedThread {
             if pending_scratch_area != Some(self.pid) {
                 bail!(
                     "MMAP injection is active in thread work state ({:?}) but pending_scratch_area ({:?}) is not set to this thread's PID in shared environment ({:?})",
-                    mmap_injection,
+                    self.work.pending_mmap_injection,
                     pending_scratch_area,
                     self.pid
                 )
@@ -982,7 +1016,7 @@ impl TracedThread {
                     let mut env = self.env.borrow_mut();
                     env.scratch_area = Some(scratch_area);
                     env.pending_scratch_area = None;
-                    return Ok(ThreadAction::Resume);
+                    return Ok(Some(ThreadAction::Resume));
                 }
                 Err(error_code) => {
                     bail!("mmap injection failed: {:?}", error_code);
@@ -990,27 +1024,28 @@ impl TracedThread {
             }
         }
 
-        // PENDING SYSCALL SUPPRESSION
-        if let Some(SyscallSuppression { injected_result }) = syscall.pending_suppression.take() {
-            regs.with(|r| {
-                r.result = injected_result;
-                r.syscall.set_sysno(syscall.no);
-            })?;
+        Ok(None)
+    }
 
-            return Ok(ThreadAction::Resume);
-        }
+    fn try_suppression_injection(
+        &mut self,
+        syscall: &mut LastEntryStop,
+    ) -> anyhow::Result<Option<ThreadAction>> {
+        let Some(SyscallSuppression { injected_result }) = syscall.pending_suppression.take()
+        else {
+            return Ok(None);
+        };
 
-        if syscall.no == execve {
-            return Ok(ThreadAction::Resume);
-        }
+        let regs = self.tracee.registers.load::<ExitStop>()?;
+        regs.with(|r| {
+            r.result = injected_result;
+            r.syscall.set_sysno(syscall.no);
+        })?;
 
-        // CLONE EXIT: clear pending clone flags
-        // TODO: Should this be done at PTRACE_EVENT_CLONE instead?
-        if syscall.no == clone {
-            self.work.pending_clone_flags = None;
-        }
+        Ok(Some(ThreadAction::Resume))
+    }
 
-        // PATH TRACKING
+    fn try_open_path_tracking(&mut self, syscall: &mut LastEntryStop, ret: SyscallResult) {
         let is_open_op = match syscall.no {
             openat | openat2 => true,
             #[cfg(target_arch = "x86_64")]
@@ -1024,127 +1059,145 @@ impl TracedThread {
             None
         };
 
-        if let Some(PendingOpenPath {
+        let Some(PendingOpenPath {
             guest_path,
             host_path,
         }) = pending_open_path
-        {
-            match ret {
-                Ok(fd) => {
-                    let mut env = self.env.borrow_mut();
-                    env.fd_dirty.insert(fd);
-                    if host_path.is_dir() {
-                        env.fd_paths.insert(fd, guest_path.clone());
+        else {
+            return;
+        };
 
-                        debug!(
-                            fd,
-                            path = %guest_path.to_string_lossy(),
-                            "open success (directory - tracked)"
-                        );
-                    } else {
-                        debug!(
-                            fd,
-                            path = %guest_path.to_string_lossy(),
-                            "open success (file - not tracked)"
-                        );
-                    }
-                }
-                Err(errno) => {
-                    error!(
-                        %errno,
+        match ret {
+            Ok(fd) => {
+                let mut env = self.env.borrow_mut();
+                env.fd_dirty.insert(fd);
+                if host_path.is_dir() {
+                    env.fd_paths.insert(fd, guest_path.clone());
+                    debug!(
+                        fd,
                         path = %guest_path.to_string_lossy(),
-                        "open failed"
+                        "open success (directory - tracked)"
+                    );
+                } else {
+                    debug!(
+                        fd,
+                        path = %guest_path.to_string_lossy(),
+                        "open success (file - not tracked)"
                     );
                 }
             }
+            Err(errno) => {
+                error!(
+                    %errno,
+                    path = %guest_path.to_string_lossy(),
+                    "open failed"
+                );
+            }
+        }
+    }
+
+    fn try_getcwd_rewrite(
+        &mut self,
+        syscall: &LastEntryStop,
+        ret: SyscallResult,
+    ) -> anyhow::Result<Option<ThreadAction>> {
+        if syscall.no != getcwd {
+            return Ok(None);
         }
 
-        // GETCWD REWRITE
-        if syscall.no == getcwd
-            && let Ok(_) = ret
-        {
-            let buf_addr = syscall.args[0];
+        let Ok(_) = ret else {
+            return Ok(None);
+        };
 
-            let host_path = match self.tracee.memory.read_string(buf_addr) {
-                Ok(p) => p,
-                Err(e) => {
-                    error!(?e, "GETCWD: Failed to read path from tracee memory");
-                    regs.with(|r| r.result = Err(Errno::EPROTO))?;
-                    return Ok(ThreadAction::Resume);
-                }
-            };
+        let buf_addr = syscall.args[0];
 
-            let guest_path = self
-                .vfs
-                .mask_path(Path::new(&host_path))
-                .unwrap_or_else(|| PathBuf::from(&host_path));
+        let host_path = match self.tracee.memory.read_string(buf_addr) {
+            Ok(p) => p,
+            Err(e) => {
+                error!(?e, "GETCWD: Failed to read path from tracee memory");
+                let regs = self.tracee.registers.load::<ExitStop>()?;
+                regs.with(|r| r.result = Err(Errno::EPROTO))?;
+                return Ok(Some(ThreadAction::Resume));
+            }
+        };
 
-            let bytes = guest_path.into_c_string_nix()?.into_bytes_with_nul();
+        let guest_path = self
+            .vfs
+            .mask_path(Path::new(&host_path))
+            .unwrap_or_else(|| PathBuf::from(&host_path));
 
-            self.tracee.memory.write_bytes(buf_addr, &bytes)?;
+        let bytes = guest_path.into_c_string_nix()?.into_bytes_with_nul();
+        self.tracee.memory.write_bytes(buf_addr, &bytes)?;
 
-            regs.with(|r| r.result = Ok(bytes.len() as u64))?;
-            return Ok(ThreadAction::Resume);
+        let regs = self.tracee.registers.load::<ExitStop>()?;
+        regs.with(|r| r.result = Ok(bytes.len() as u64))?;
+        Ok(Some(ThreadAction::Resume))
+    }
+
+    fn try_getdents64_merge(
+        &mut self,
+        syscall: &LastEntryStop,
+    ) -> anyhow::Result<Option<ThreadAction>> {
+        if syscall.no != getdents64 {
+            return Ok(None);
         }
 
-        // GETDENTS64 MERGING
-        if syscall.no == getdents64 {
-            let fd = regs.syscall.args[0];
-            let buf_addr = regs.syscall.args[1];
-            let count = regs.syscall.args[2];
+        let regs = self.tracee.registers.load::<ExitStop>()?;
+        let fd = regs.syscall.args[0];
+        let buf_addr = regs.syscall.args[1];
+        let count = regs.syscall.args[2];
 
-            if let Some(path) = self.env.borrow().fd_paths.get(&fd).cloned() {
-                debug!(fd, path = %path.display(), count, "getdents64: ensuring readdir session");
-                if let Err(e) = self.vfs.ensure_readdir_session(
-                    ReaddirSessionKey {
-                        tgid: self.tgid,
-                        fd,
-                    },
-                    &path,
-                    &self.env.borrow().cwd,
-                ) {
-                    error!(%e, fd, "Failed to ensure readdir session (not a directory?), returning error");
-
-                    regs.with(|r| r.result = Err(map_to_nix_errno(&e as &io::Error)))?;
-                    return Ok(ThreadAction::Resume);
-                }
-
-                match self.vfs.read_readdir_session(
-                    ReaddirSessionKey {
-                        tgid: self.tgid,
-                        fd,
-                    },
-                    count,
-                ) {
-                    Ok((merged_buf, eof)) => {
-                        debug!(
-                            fd,
-                            buf_size = merged_buf.len(),
-                            eof,
-                            "getdents64: readdir session result"
-                        );
-                        if !merged_buf.is_empty() {
-                            self.tracee.memory.write_bytes(buf_addr, &merged_buf)?;
-                            regs.with(|r| r.result = Ok(merged_buf.len() as u64))?;
-                        } else if eof {
-                            regs.with(|r| r.result = Ok(0))?;
-                        } else {
-                            regs.with(|r| r.result = Ok(0))?;
-                        }
-                    }
-                    Err(e) => {
-                        warn!(?e, "read_readdir_session returned error, returning error");
-                        regs.with(|r| r.result = Err(map_to_nix_errno(&e as &io::Error)))?;
-                    }
-                }
-            } else {
-                debug!(fd, "getdents64: FD not tracked, bypassing VFS");
+        if let Some(path) = self.env.borrow().fd_paths.get(&fd).cloned() {
+            debug!(fd, path = %path.display(), count, "getdents64: ensuring readdir session");
+            if let Err(e) = self.vfs.ensure_readdir_session(
+                ReaddirSessionKey {
+                    tgid: self.tgid,
+                    fd,
+                },
+                &path,
+                &self.env.borrow().cwd,
+            ) {
+                error!(%e, fd, "Failed to ensure readdir session (not a directory?), returning error");
+                regs.with(|r| r.result = Err(map_to_nix_errno(&e as &io::Error)))?;
+                return Ok(Some(ThreadAction::Resume));
             }
 
-            return Ok(ThreadAction::Resume);
+            match self.vfs.read_readdir_session(
+                ReaddirSessionKey {
+                    tgid: self.tgid,
+                    fd,
+                },
+                count,
+            ) {
+                Ok((merged_buf, eof)) => {
+                    debug!(
+                        fd,
+                        buf_size = merged_buf.len(),
+                        eof,
+                        "getdents64: readdir session result"
+                    );
+                    if !merged_buf.is_empty() {
+                        self.tracee.memory.write_bytes(buf_addr, &merged_buf)?;
+                        regs.with(|r| r.result = Ok(merged_buf.len() as u64))?;
+                    } else if eof {
+                        regs.with(|r| r.result = Ok(0))?;
+                    } else {
+                        regs.with(|r| r.result = Ok(0))?;
+                    }
+                }
+                Err(e) => {
+                    warn!(?e, "read_readdir_session returned error, returning error");
+                    regs.with(|r| r.result = Err(map_to_nix_errno(&e as &io::Error)))?;
+                }
+            }
+        } else {
+            debug!(fd, "getdents64: FD not tracked, bypassing VFS");
         }
 
-        // CHDIR/FCHDIR TRACKING
+        Ok(Some(ThreadAction::Resume))
+    }
+
+    fn try_chdir_exit(&mut self, syscall: &mut LastEntryStop, ret: SyscallResult) {
         if syscall.no == chdir
             && let Some(guest_path) = syscall.pending_chdir_path.take()
             && let Ok(0) = ret
@@ -1169,90 +1222,109 @@ impl TracedThread {
                 warn!(fd, "FCHDIR: Unknown FD path, ignoring CWD update");
             }
         }
+    }
 
-        // FD TRACKING (Cleanup)
-        if syscall.no == close {
-            let fd = syscall.args[0];
-            if let Ok(0) = ret {
-                let mut env = self.env.borrow_mut();
-                env.fd_dirty.insert(fd);
-                if env.fd_paths.remove(&fd).is_some() {
-                    self.vfs.close_readdir_session(ReaddirSessionKey {
-                        tgid: self.tgid,
-                        fd,
-                    });
-                }
+    fn try_close_cleanup(&mut self, syscall: &LastEntryStop, ret: SyscallResult) {
+        if syscall.no != close {
+            return;
+        }
+
+        let fd = syscall.args[0];
+        if let Ok(0) = ret {
+            let mut env = self.env.borrow_mut();
+            env.fd_dirty.insert(fd);
+            if env.fd_paths.remove(&fd).is_some() {
+                self.vfs.close_readdir_session(ReaddirSessionKey {
+                    tgid: self.tgid,
+                    fd,
+                });
+            }
+            env.synthetic_fds.remove(&fd);
+        }
+    }
+
+    fn try_close_range_cleanup(
+        &mut self,
+        syscall: &mut LastEntryStop,
+        ret: SyscallResult,
+    ) -> anyhow::Result<()> {
+        if syscall.no != close_range || !matches!(ret, Ok(0)) {
+            return Ok(());
+        }
+
+        let first = syscall.args[0];
+        let last = syscall.args[1];
+        let flags = syscall.args[2] as u32;
+
+        #[cfg(target_arch = "aarch64")]
+        const CLOSE_RANGE_CLOEXEC: u32 = 1 << 2;
+        #[cfg(not(target_arch = "aarch64"))]
+        const CLOSE_RANGE_CLOEXEC: u32 = libc::CLOSE_RANGE_CLOEXEC;
+
+        const CLOSE_RANGE_UNSHARE: u32 = 1 << 1;
+
+        let is_cloexec = (flags & CLOSE_RANGE_CLOEXEC) != 0;
+
+        let valid_flags = CLOSE_RANGE_CLOEXEC | CLOSE_RANGE_UNSHARE;
+        if (flags & !valid_flags) != 0 {
+            debug!(
+                flags = flags,
+                "close_range called with unknown flags, returning EINVAL"
+            );
+            let regs = self.tracee.registers.load::<ExitStop>()?;
+            regs.with(|r| r.result = Err(Errno::EINVAL))?;
+            return Ok(());
+        }
+
+        if !is_cloexec {
+            info!(first, last, "CLOSE_RANGE: Marking range as dirty");
+            let mut env = self.env.borrow_mut();
+            env.add_dirty_range(first, last);
+
+            let to_remove: Vec<u64> = env
+                .fd_paths
+                .keys()
+                .filter(|&&fd| fd >= first && fd <= last)
+                .cloned()
+                .collect();
+            for fd in to_remove {
+                env.fd_paths.remove(&fd);
                 env.synthetic_fds.remove(&fd);
+                self.vfs.close_readdir_session(ReaddirSessionKey {
+                    tgid: self.tgid,
+                    fd,
+                });
             }
         }
 
-        // FD TRACKING (Bulk cleanup)
-        if syscall.no == close_range
-            && let Ok(0) = ret
-        {
-            let first = syscall.args[0];
-            let last = syscall.args[1];
-            let flags = syscall.args[2] as u32;
+        Ok(())
+    }
 
-            #[cfg(target_arch = "aarch64")]
-            const CLOSE_RANGE_CLOEXEC: u32 = 1 << 2;
-            #[cfg(not(target_arch = "aarch64"))]
-            const CLOSE_RANGE_CLOEXEC: u32 = libc::CLOSE_RANGE_CLOEXEC;
-
-            const CLOSE_RANGE_UNSHARE: u32 = 1 << 1;
-
-            let is_cloexec = (flags & CLOSE_RANGE_CLOEXEC) != 0;
-
-            let valid_flags = CLOSE_RANGE_CLOEXEC | CLOSE_RANGE_UNSHARE;
-            if (flags & !valid_flags) != 0 {
-                debug!(
-                    flags = flags,
-                    "close_range called with unknown flags, returning EINVAL"
-                );
-                regs.with(|r| r.result = Err(Errno::EINVAL))?;
-                return Ok(ThreadAction::Resume);
-            }
-
-            if !is_cloexec {
-                info!(first, last, "CLOSE_RANGE: Marking range as dirty");
-                let mut env = self.env.borrow_mut();
-                env.add_dirty_range(first, last);
-
-                let to_remove: Vec<u64> = env
-                    .fd_paths
-                    .keys()
-                    .filter(|&&fd| fd >= first && fd <= last)
-                    .cloned()
-                    .collect();
-                for fd in to_remove {
-                    env.fd_paths.remove(&fd);
-                    env.synthetic_fds.remove(&fd);
-                    self.vfs.close_readdir_session(ReaddirSessionKey {
-                        tgid: self.tgid,
-                        fd,
-                    });
-                }
-            }
-        }
-
-        // FD DUPLICATION TRACKING
+    fn try_dup_tracking(&mut self, syscall: &LastEntryStop, ret: SyscallResult) {
         #[cfg(target_arch = "x86_64")]
         let is_dup_op = syscall.no == dup || syscall.no == dup2 || syscall.no == dup3;
         #[cfg(target_arch = "aarch64")]
         let is_dup_op = syscall.no == dup || syscall.no == dup3;
 
-        if is_dup_op && let Ok(new_fd) = ret {
-            let mut env = self.env.borrow_mut();
-            env.fd_dirty.insert(new_fd);
-            let old_fd = syscall.args[0];
-            drop(env);
-            if let Some(path) = self.resolve_fd(old_fd) {
-                info!(old_fd, new_fd, ?path, "DUP: Tracking duplicated FD");
-                self.env.borrow_mut().fd_paths.insert(new_fd, path);
-            }
+        if !is_dup_op {
+            return;
         }
 
-        // STAT VIRTUALIZATION (Inode Rewriting)
+        let Ok(new_fd) = ret else {
+            return;
+        };
+
+        let mut env = self.env.borrow_mut();
+        env.fd_dirty.insert(new_fd);
+        let old_fd = syscall.args[0];
+        drop(env);
+        if let Some(path) = self.resolve_fd(old_fd) {
+            info!(old_fd, new_fd, ?path, "DUP: Tracking duplicated FD");
+            self.env.borrow_mut().fd_paths.insert(new_fd, path);
+        }
+    }
+
+    fn try_stat_inode_rewrite(&mut self, syscall: &LastEntryStop, ret: SyscallResult) {
         #[cfg(target_arch = "x86_64")]
         let (is_stat, fstatat_nr) = (
             syscall.no == stat
@@ -1270,37 +1342,43 @@ impl TracedThread {
             } else {
                 syscall.args[1]
             };
-            self.handle_stat_exit(buf_ptr)?;
+            if let Err(e) = self.handle_stat_exit(buf_ptr) {
+                warn!(?e, "stat inode rewrite failed");
+            }
         }
 
         if syscall.no == statx
             && let Ok(0) = ret
         {
             let buf_ptr = syscall.args[4];
-            self.handle_statx_exit(buf_ptr)?;
-        }
-
-        // fcntl (F_DUPFD, F_DUPFD_CLOEXEC)
-        if syscall.no == fcntl
-            && let Ok(new_fd) = ret
-        {
-            let old_fd = syscall.args[0];
-            let cmd = syscall.args[1] as i32;
-
-            let is_dup = cmd == libc::F_DUPFD || cmd == libc::F_DUPFD_CLOEXEC;
-
-            if is_dup {
-                let mut env = self.env.borrow_mut();
-                env.fd_dirty.insert(new_fd);
-                drop(env);
-                if let Some(path) = self.resolve_fd(old_fd) {
-                    info!(old_fd, new_fd, ?path, "FCNTL DUP: Tracking duplicated FD");
-                    self.env.borrow_mut().fd_paths.insert(new_fd, path);
-                }
+            if let Err(e) = self.handle_statx_exit(buf_ptr) {
+                warn!(?e, "statx inode rewrite failed");
             }
         }
+    }
 
-        Ok(ThreadAction::Resume)
+    fn try_fcntl_dup_tracking(&mut self, syscall: &LastEntryStop, ret: SyscallResult) {
+        if syscall.no != fcntl {
+            return;
+        }
+
+        let Ok(new_fd) = ret else {
+            return;
+        };
+
+        let old_fd = syscall.args[0];
+        let cmd = syscall.args[1] as i32;
+        let is_dup = cmd == libc::F_DUPFD || cmd == libc::F_DUPFD_CLOEXEC;
+
+        if is_dup {
+            let mut env = self.env.borrow_mut();
+            env.fd_dirty.insert(new_fd);
+            drop(env);
+            if let Some(path) = self.resolve_fd(old_fd) {
+                info!(old_fd, new_fd, ?path, "FCNTL DUP: Tracking duplicated FD");
+                self.env.borrow_mut().fd_paths.insert(new_fd, path);
+            }
+        }
     }
 
     pub fn resolve_fd(&self, fd: u64) -> Option<PathBuf> {
