@@ -3,10 +3,8 @@
 ## Phase Checklist
 
 - [x] **Phase 1: PTRACE_SEIZE Migration** — Swap TRACEME for SEIZE, handle group-stop semantics. No BPF filter. No behavior change. All tests pass. (Committed: a52741c)
-- [x] **Phase 2: BPF Filter Infrastructure** — BPF program generation, simulation tests, install logic, and `PTRACE_EVENT_SECCOMP` handler. Filter installation implemented and enabled by default (disable with `MIRAGE_SECCOMP=0`). Seccomp event handler is currently a passthrough; all handling goes through the regular `PtraceSyscall` path.
-  - **Divergence from plan**: The seccomp event handler was originally intended to dispatch entry logic directly. In practice, when the filter is active, `PTRACE_EVENT_SECCOMP` replaces the regular syscall-entry stop (the kernel does not deliver both for the same syscall). The current passthrough handler works because the filter is disabled by default, so all syscalls arrive via `PtraceSyscall`. When the filter is re-enabled, the seccomp handler must be updated to perform entry handling (set `last_syscall_entry`, call `handle_syscall_entry`) so the exit handler can correlate correctly.
-  - **Note**: Filter is enabled by default. The `PTRACE_EVENT_SECCOMP` handler is a passthrough because entry handling currently goes through `PtraceSyscall`. Once the filter is confirmed working (via `test_getpid_bpf_filter_passthrough`), the seccomp handler must be activated to dispatch entry logic.
-  - **Android**: Uses `PTRACE_ATTACH` instead of `PTRACE_SEIZE`. No seccomp filter. All syscalls via `PtraceSyscall`.
+- [x] **Phase 2: BPF Filter Infrastructure** — BPF program generation, simulation tests, install logic, and `PTRACE_EVENT_SECCOMP` handler. Filter is enabled by default (disable with `MIRAGE_SECCOMP=0`). Seccomp event handler performs full entry dispatch (deduplication, `LastEntryStop` tracking, `handle_syscall_entry_stop()`). Resume logic uses `PTRACE_CONT` when seccomp is active and no entry stop is pending. Merged to mainline.
+  - **Android**: Uses `PTRACE_TRACEME` when `MIRAGE_SECCOMP=0`. When seccomp is enabled (default), uses `PTRACE_SEIZE` via custom `ptrace_ext::seize()` (nix's built-in seize doesn't work on aarch64/musl/Android). If the kernel rejects seccomp filter installation, the child fails at the `Seccomp` startup stage.
 - [ ] **Phase 3: Register Read Optimization** — Skip redundant `PTRACE_GETREGS` for syscalls that only read arguments. All tests pass.
 - [ ] **Phase 4: Benchmark & Validate** — Before/after comparison. Android validation if available.
 
@@ -41,27 +39,36 @@ These principles are noted as a comment block at the head of `src/tracer/seccomp
 
 Understanding how `PTRACE_CONT` vs `PTRACE_SYSCALL` interact with seccomp is critical for optimization decisions.
 
-### Without seccomp (current Android path)
+### Without seccomp (`MIRAGE_SECCOMP=0`)
 ```
 PtraceSyscall (entry) → resume PTRACE_SYSCALL → PtraceSyscall (exit) → resume PTRACE_SYSCALL → ...
 ```
 - `PTRACE_SYSCALL` arranges a stop at the next syscall-entry or syscall-exit.
 - `PTRACE_CONT` does NOT arrange a syscall stop. It continues until a signal or ptrace event fires.
-- Using `PTRACE_CONT` after entry would cause the tracee to run freely until the next signal/event, losing all syscall tracing. **This is why PTRACE_CONT caused integration test regressions.**
+- Using `PTRACE_CONT` after entry would cause the tracee to run freely until the next signal/event, losing all syscall tracing.
 
-### With seccomp (when BPF filter is active)
+### With seccomp (default, BPF filter active)
 ```
 PTRACE_EVENT_SECCOMP (entry, replaces PtraceSyscall entry)
   → resume PTRACE_SYSCALL → PtraceSyscall (exit)
-  → resume PTRACE_SYSCALL → next seccomp event ...
+  → resume PTRACE_CONT → next seccomp event (unfiltered syscalls run freely) ...
 ```
 - The seccomp event replaces the regular entry stop. The kernel does NOT deliver both for the same syscall.
-- `PTRACE_CONT` after a seccomp event: the current syscall executes, then the next seccomp-traced syscall triggers `PTRACE_EVENT_SECCOMP`. Unfiltered syscalls run freely (desired behavior).
+- After the exit stop is processed, `PTRACE_CONT` resumes the tracee until the next seccomp-traced syscall triggers `PTRACE_EVENT_SECCOMP`. Unfiltered syscalls run freely (desired behavior).
 - **PTRACE_CONT is only safe when the BPF filter is active**, because the filter re-establishes stops for the next traced syscall. Without the filter, PTRACE_CONT loses syscall visibility.
+
+### Actual Resume Logic
+
+No `ResumeMode` enum exists. The resume logic is inline in `TracedThread::resume()` (`src/tracer/thread.rs`) with four paths:
+
+1. **Seccomp disabled** → always `PTRACE_SYSCALL`
+2. **Pending entry stop or mmap injection** → `PTRACE_SYSCALL` (to catch exit stop)
+3. **Group-stop with no pending signals** → `PTRACE_LISTEN` (tracee stays stopped, tracer receives events for other children)
+4. **Default (seccomp active, no pending work)** → `PTRACE_CONT` (next seccomp-traced syscall triggers `PTRACE_EVENT_SECCOMP`)
 
 ### Implications
 - PTRACE_CONT optimization for suppressed syscalls requires an active seccomp filter.
-- Without seccomp (Android), all resumes must use `PTRACE_SYSCALL`.
+- Without seccomp, all resumes must use `PTRACE_SYSCALL`.
 - The exit handler must always run (to finalize suppression, write return values, etc.). The question is only whether we can skip the *stop* for syscalls that are fully suppressed at entry.
 
 ---
@@ -86,7 +93,7 @@ Replace `PTRACE_TRACEME` with `PTRACE_SEIZE`. No seccomp filter yet. Zero behavi
 - Child does NOT call any ptrace function — it just stops itself
 
 **Parent side (`BootstrapForkParent::dispatch()`):**
-- After `waitpid` sees the child's `SIGSTOP`, call `ptrace::seize(child_pid, options)` with the full options set:
+- After `waitpid` sees the child's `SIGSTOP`, call `ptrce::seize(child_pid, options)` with the full options set:
   ```rust
   ptrace::Options::PTRACE_O_EXITKILL
     | ptrace::Options::PTRACE_O_TRACESYSGOOD
@@ -111,20 +118,14 @@ Replace `PTRACE_TRACEME` with `PTRACE_SEIZE`. No seccomp filter yet. Zero behavi
 - In SEIZE mode, the initial SIGSTOP after fork/clone may arrive differently. The `just_created` flag handles this. Verify behavior matches.
 - External SIGSTOP (Ctrl+Z, `kill -STOP`) still arrives as `WaitStatus::Stopped`. No change needed.
 
-#### `src/tracer/process.rs`
+#### `src/tracer/thread.rs`
 
-**`resume()` — add resume mode support:**
-- Add `ResumeMode` enum to `TransientState`:
-  ```rust
-  pub enum ResumeMode {
-      Syscall,  // PTRACE_SYSCALL — stop at next syscall entry/exit
-      Listen,   // PTRACE_LISTEN — enter group-stop, receive ptrace events
-      Cont,     // PTRACE_CONT — run freely (requires active seccomp filter)
-  }
-  ```
-- Default: `Syscall` (current behavior).
-- `Listen` mode: When the tracee is in a group-stop (e.g., SIGSTOP from Ctrl+Z), resume with `PTRACE_LISTEN` instead of `PTRACE_SYSCALL`. This allows the tracee to remain stopped from its perspective while the tracer continues to receive ptrace events for other children.
-- In Phase 1, `Listen` is only used when resuming from a `PTRACE_EVENT_STOP` group-stop that was caused by an external signal.
+**`resume()` — inline resume mode logic:**
+- No separate `ResumeMode` enum. Resume logic is inline in `TracedThread::resume()`:
+  1. Seccomp disabled → `PTRACE_SYSCALL`
+  2. Pending entry stop or mmap injection → `PTRACE_SYSCALL`
+  3. Group-stop with no pending signals → `PTRACE_LISTEN`
+  4. Default when seccomp active → `PTRACE_CONT`
 
 ### What Does NOT Change
 - Syscall interception still works via `PtraceSyscall` stops exactly as before.
@@ -143,27 +144,21 @@ Replace `PTRACE_TRACEME` with `PTRACE_SEIZE`. No seccomp filter yet. Zero behavi
 ## Phase 2: BPF Filter Infrastructure
 
 ### Goal
-Create the BPF program generation, installation logic, simulation tests, and seccomp event handler skeleton. The filter is installed but can be disabled via `MIRAGE_SECCOMP=0`.
+Create the BPF program generation, installation logic, simulation tests, and seccomp event handler. The filter is installed by default (disable with `MIRAGE_SECCOMP=0`).
 
 ### Status
-**Implemented but filter disabled by default.**
+**Complete and merged to mainline.**
 
-The BPF program, simulation tests, and install logic are complete in `src/tracer/seccomp.rs`. The seccomp event handler in the hypervisor is a passthrough. The `seccomp` flag controls whether the filter is installed and which bootstrap path is used (SEIZE vs ATTACH).
+The BPF program, simulation tests, install logic, and seccomp event handler are fully implemented and working. The filter is enabled by default.
 
-**What works:**
+**What was built:**
 - `src/tracer/seccomp.rs` with architecture-specific BPF programs (43 x86_64, 29 aarch64 syscalls)
 - Simulation tests verifying correct filter behavior
 - `install_filter()` and `set_no_new_privs()` functions
-- Conditional bootstrap: SEIZE + filter (Linux) vs ATTACH (Android)
-- `PTRACE_EVENT_SECCOMP` handler skeleton in hypervisor
-
-**What needs debugging:**
-- When the filter is enabled, not all expected syscalls trigger seccomp events. The BPF program passes simulation tests but doesn't match kernel behavior. Needs investigation with `strace -e trace=seccomp` or BPF logging.
-
-**Divergence from original plan:**
-- Original plan: seccomp event handler performs entry logic, calls `handle_syscall_entry`.
-- Current state: seccomp event handler is a passthrough. All handling via `PtraceSyscall`.
-- When filter is re-enabled, the seccomp handler must be updated to set `last_syscall_entry` and call `handle_syscall_entry` (since the seccomp event replaces the regular entry stop).
+- Dual bootstrap: SEIZE + filter (default) vs TRACEME (when `MIRAGE_SECCOMP=0`)
+- Full `PTRACE_EVENT_SECCOMP` entry dispatch in `TracedThread::handle_seccomp_event_stop()`
+- Deduplication via `LastEntryStop` tracking (prevents double-processing when both seccomp and PtraceSyscall stops arrive)
+- Inline resume mode logic in `TracedThread::resume()` using `PTRACE_CONT` when seccomp is active and no entry stop is pending
 
 ### New File: `src/tracer/seccomp.rs`
 
@@ -219,33 +214,32 @@ statx(291), symlinkat(37), unlinkat(35), utimensat(88)
 **Dual bootstrap path:**
 - `seccomp` flag (default true, disabled via `MIRAGE_SECCOMP=0`)
 - When `seccomp=true`: child installs BPF filter, parent uses `PTRACE_SEIZE` with `PTRACE_O_TRACESECCOMP`
-- When `seccomp=false`: child skips filter, parent uses `PTRACE_ATTACH` (no SEIZE, no seccomp events)
+- When `seccomp=false`: child uses `PTRACE_TRACEME` + `SIGSTOP`, parent uses `setoptions()` and upgrades after execve (no seccomp events)
 
 **`BootstrapForkChild::dispatch()`:**
 - If `seccomp`: call `set_no_new_privs()` then `install_filter()` before execve
-- If not `seccomp`: skip filter installation
+- If not `seccomp`: call `ptrace::traceme()` + `signal::raise(SIGSTOP)`
 
 **`BootstrapForkParent::dispatch()`:**
-- If `seccomp`: SEIZE with full options including `PTRACE_O_TRACESECCOMP`, interrupt, wait for stop
-- If not `seccomp`: ATTACH, cont, wait for stop; upgrade options after execve
+- If `seccomp`: SEIZE with full options including `PTRACE_O_TRACESECCOMP`, sync pipe barrier + interrupt, wait for execve stop
+- If not `seccomp`: wait for child SIGSTOP, set minimal options, wait for execve, upgrade options (minus `PTRACE_O_TRACESECCOMP`)
 
-#### `src/tracer/hypervisor.rs`
+#### `src/tracer/thread.rs`
 
-**`handle_wait_status()` — `PTRACE_EVENT_SECCOMP` handling:**
-- Currently a passthrough (returns `Ok(ProcessStatus::Alive)`)
-- When filter is re-enabled, must be updated to:
-  1. Call `get_syscall_info()` → `SyscallInfo::SyscallSeccomp { syscall, .. }`
-  2. Set `last_syscall_entry = Some(syscall)`
-  3. Set `boundary = Some(SyscallBoundary::Entry)`
-  4. Call `handle_syscall_entry()`
-  5. Resume with `PTRACE_SYSCALL` (to catch exit stop)
+**`handle_seccomp_event_stop()` — full entry dispatch:**
+1. Call `get_syscall_info()` → extract `SyscallStage::Seccomp { sys, .. }`
+2. Deduplication check: compare `syscall_info.state` against `last_entry_stop.state`. If they match, skip (return `Resume`) to avoid double-processing.
+3. Create `LastEntryStop::new(sysno, sys.args, syscall_info.state)`
+4. Call `handle_syscall_entry_stop()` — same handler used for regular `PtraceSyscall` entry stops
+5. Store `last_entry_stop` for exit handler correlation
 
-**`handle_wait_status()` — `PtraceSyscall` handling:**
-- Unchanged. Handles entry/exit stops. When seccomp is active, only exit stops arrive via this path (entry is the seccomp event).
+**`PtraceSyscall` handler:**
+- When `SyscallStage::Seccomp` arrives via this path (fallback), routes to `handle_seccomp_event_stop()`
+- When `SyscallStage::Entry` arrives but `last_entry_stop` is already set with the same state, skips processing
 
-**`resume()` — conditional on `seccomp` flag:**
-- When `seccomp=true`: dispatches on `ResumeMode` (Syscall/Listen/Cont)
-- When `seccomp=false`: always uses `PTRACE_SYSCALL`
+**`resume()` — inline mode dispatch:**
+- When `seccomp=false`: always `PTRACE_SYSCALL`
+- When `seccomp=true`: four-path logic as described in Resume Mechanics section
 
 ### Test Criteria
 - `cargo test` — all tests pass
@@ -261,29 +255,29 @@ statx(291), symlinkat(37), unlinkat(35), utimensat(88)
 Skip redundant `PTRACE_GETREGS` for syscalls that only read arguments (no register modification needed).
 
 ### Current State
-`handle_syscall_entry()` unconditionally calls `entry_regs = process.tracee.registers.entry.load()?` at line 734 of `hypervisor.rs`. This is a full `PTRACE_GETREGS` round-trip on every syscall entry, even when the handler only reads args and never modifies registers.
+`handle_syscall_entry_stop()` unconditionally calls `registers.load::<EntryStop>()`. This is a full `PTRACE_GETREGS` round-trip on every syscall entry, even when the handler only reads args and never modifies registers.
 
-The exit handler already short-circuits for suppressed syscalls: when `pending_suppression` is set, it writes the result via `registers.exit.with()` and returns immediately (line 1157-1164), skipping all VFS/FD work. This is already cheap.
+The exit handler already short-circuits for suppressed syscalls: when `pending_suppression` is set, it writes the result via `registers.exit.with()` and returns immediately, skipping all VFS/FD work. This is already cheap.
 
 ### Optimization: Skip `PTRACE_GETREGS` for read-only syscalls
 
-For syscalls that only need to read arguments (not modify registers), the args from `SyscallInfo::SyscallEntry` (via `PTRACE_GET_SYSCALL_INFO`) are sufficient.
+For syscalls that only need to read arguments (not modify registers), the args from `SyscallInfo::SyscallEntry` or `SyscallStage::Seccomp { sys.args }` (via `PTRACE_GET_SYSCALL_INFO`) are sufficient.
 
 Syscalls that don't need register modification at entry:
 - `close`: reads fd, no register write needed
 - `getdents64`: reads fd/buf/count, no register write at entry
 - `fchdir`: reads fd, no register write at entry
-- `clone`: reads flags (already captured separately before the general `entry.load()`)
-- `exit_group`: reads status (already captured separately before the general `entry.load()`)
+- `clone`: reads flags (already captured separately before the general `registers.load()`)
+- `exit_group`: reads status (already captured separately before the general `registers.load()`)
 
-**Note:** `clone` and `exit_group` already do their register reads *before* the general `entry.load()` call (lines 717-728). They could be refactored to use `SyscallEntry.args[]` instead.
+**Note:** `clone` and `exit_group` already do their register reads *before* the general `registers.load()` call. They could be refactored to use `args[]` from `PTRACE_GET_SYSCALL_INFO` instead.
 
 For syscalls that DO need register modification (path rewriting, syscall suppression via getpid, stat buffer writes), `PTRACE_GETREGS` is still required.
 
 **Implementation:**
-- `handle_syscall_entry()` receives the `SyscallInfo::SyscallEntry` (already available from `get_syscall_info()`)
-- For read-only syscalls, use `entry.args[]` directly instead of calling `entry.load()`
-- For syscalls needing register modification, call `entry.load()` as before
+- `handle_syscall_entry_stop()` receives the args from `LastEntryStop` (which already has `sys.args` from `PTRACE_GET_SYSCALL_INFO`)
+- For read-only syscalls, use those args directly instead of calling `registers.load()`
+- For syscalls needing register modification, call `registers.load()` as before
 - The handler decides which path to take based on the syscall number
 
 ### What Does NOT Change
@@ -325,20 +319,15 @@ Measure performance improvement. Validate on Android if device available.
 Eliminate exit stops for syscalls that are fully suppressed at entry by resuming with `PTRACE_CONT`.
 
 ### Why Deferred
-PTRACE_CONT after a suppressed syscall entry only works when the BPF seccomp filter is active. Without the filter, `PTRACE_CONT` loses all syscall tracing until the next signal or ptrace event — the tracee runs completely unobserved. This caused integration test regressions when attempted.
+Currently, `PTRACE_CONT` is used after the exit stop is processed (path 4 in resume logic). The "exit skip" optimization would use `PTRACE_CONT` *instead* of `PTRACE_SYSCALL` after a suppressed syscall's seccomp entry event — skipping the exit stop entirely.
 
-With an active seccomp filter, `PTRACE_CONT` after a `PTRACE_EVENT_SECCOMP` works correctly:
-- The current syscall executes (e.g., getpid after suppression)
-- The next seccomp-traced syscall triggers `PTRACE_EVENT_SECCOMP`
-- Unfiltered syscalls run freely (desired behavior — they don't need tracing)
+This is deferred because it requires careful tracking of which suppressed syscalls need exit-side finalization (writing return values, clearing state) vs which are truly complete at entry. Getting this wrong would leak state.
 
-**Prerequisite:** Phase 2 BPF filter must be working correctly (currently disabled pending kernel-level debugging).
-
-### Implementation (when filter is working)
-- After handling a suppressed syscall at the seccomp event, set `resume_mode = ResumeMode::Cont`
-- `resume()` auto-resets to `Syscall` after each `Cont` resume
+### Implementation (when ready)
+- After handling a fully-suppressed syscall at the seccomp entry event, clear `last_entry_stop` and resume with `PTRACE_CONT`
+- The `PtraceSyscall` exit stop never arrives for these syscalls
 - Only applies when `seccomp=true`
-- The `PtraceSyscall` exit handler becomes a no-op for these syscalls (the exit stop never arrives)
+- Must ensure all exit-side side effects (return value writes, work state cleanup) are performed at entry
 
 ### Affected Syscalls
 | Syscall | Why entry-only |
@@ -363,6 +352,5 @@ With an active seccomp filter, `PTRACE_CONT` after a `PTRACE_EVENT_SECCOMP` work
 - `fstatat` serves the same role as `fstat` on x86_64.
 
 ### Android
-- Uses `PTRACE_ATTACH` (not SEIZE). No seccomp filter. All syscalls via `PtraceSyscall`.
-- `PTRACE_CONT` must never be used — it would lose syscall tracing entirely.
-- `ResumeMode` dispatch is gated behind the `seccomp` flag; Android always uses `PTRACE_SYSCALL`.
+- When `MIRAGE_SECCOMP=0`: uses `PTRACE_TRACEME` + SIGSTOP. No seccomp filter. All syscalls via `PtraceSyscall`. `PTRACE_CONT` must never be used.
+- When seccomp enabled (default): uses `PTRACE_SEIZE` via custom `ptrace_ext::seize()`. BPF filter installed. If kernel rejects filter installation, child fails at `Seccomp` startup stage.
