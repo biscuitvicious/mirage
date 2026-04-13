@@ -439,199 +439,246 @@ impl TracedThread {
         let span = trace_span!("entry stop");
         let _ = span.enter();
 
-        // Load registers once and reuse
-        let regs = self.tracee.registers.load::<EntryStop>()?;
-
-        // --- 0. SCRATCH AREA AUTO-ALLOCATION ---
-        {
-            // All syscalls that might need path rewriting or other scratch memory
-            // must be able to trigger auto-allocation. We only blacklist a very
-            // small set of syscalls that are either handled specially or cannot
-            // be suppressed/resumed safely.
-            const INJECT_MMAP_SYSCALL_BLACKLIST: &[Sysno] =
-                &[/* execve, execveat, */ exit, exit_group, rt_sigreturn];
-
-            let syscall_blacklisted_for_mmap_injection =
-                INJECT_MMAP_SYSCALL_BLACKLIST.contains(&syscall.no);
-
-            let pending_mmap_injection = self
-                .work
-                .pending_mmap_injection
-                .filter(|&pending| pending != MmapInjection::Required);
-
-            let mut env = self.env.borrow_mut();
-            if env.scratch_area.is_none()
-                && env.pending_scratch_area.is_none()
-                && pending_mmap_injection.is_none()
-                && !syscall_blacklisted_for_mmap_injection
-            {
-                info!(%syscall.no, "No scratch area allocated yet, scheduling mmap injection for exit stop");
-
-                self.work.pending_mmap_injection = Some(MmapInjection::PendingAtExit {
-                    size: TracerScratchArea::DEFAULT_SIZE,
-                    original_registers: regs.backup(InstructionPointer::Rewind),
-                });
-
-                // prevent other threads from "stealing" the mmap injection flow by taking ownership of it
-                env.pending_scratch_area = Some(self.pid);
-
-                syscall.suppress(Ok(0), &regs)?;
-                return Ok(ThreadAction::Resume);
-            }
+        if let Some(action) = self.try_scratch_alloc(syscall)? {
+            return Ok(action);
         }
 
-        // --- 0.5. CLONE FLAG CAPTURE ---
         if syscall.no == clone {
-            let flags = regs.syscall.args[0];
-            self.work.pending_clone_flags = Some(flags);
-            trace!(flags = flags, "Captured clone flags at entry");
+            self.work.pending_clone_flags = Some(syscall.args[0]);
+            trace!(flags = syscall.args[0], "Captured clone flags at entry");
         }
 
-        // --- 0.6. EXIT_GROUP STATUS CAPTURE ---
         if syscall.no == exit_group {
-            let status = regs.syscall.args[0] as i32;
-            self.work.pending_exit_group_status = Some(status);
-            trace!(status, "Captured exit_group status at entry");
+            self.work.pending_exit_group_status = Some(syscall.args[0] as i32);
+            trace!(
+                status = syscall.args[0],
+                "Captured exit_group status at entry"
+            );
         }
 
-        // --- 1. MOCKING (Security Bypass) ---
         if syscall.no == setgid || syscall.no == setuid {
+            let regs = self.tracee.registers.load::<EntryStop>()?;
             syscall.suppress(Ok(0), &regs)?;
+            return Ok(ThreadAction::Resume);
         }
 
-        // --- 2. EXECVE HIJACKING ---
         if syscall.no == execve {
+            let regs = self.tracee.registers.load::<EntryStop>()?;
             return self.handle_execve_entry_stop(syscall, &regs);
         }
 
-        // --- 3. CHDIR TRACKING ---
-        if syscall.no == chdir
-            && let Some(rule) = AutoResolveConfig::get(syscall.no)
+        self.try_chdir_tracking(syscall);
+
+        if let Some(action) = self.try_fstat_synthetic(syscall)? {
+            return Ok(action);
+        }
+
+        if let Some(action) = self.try_chdir_virtual_ancestor(syscall)? {
+            return Ok(action);
+        }
+
+        if let Some(action) = self.try_path_virtualization(syscall)? {
+            return Ok(action);
+        }
+
+        if let Some(action) = self.try_rename(syscall)? {
+            return Ok(action);
+        }
+
+        if let Some(action) = self.try_rmdir(syscall)? {
+            return Ok(action);
+        }
+
+        if let Some(action) = self.try_dup_virtualization(syscall)? {
+            return Ok(action);
+        }
+
+        if let Some(action) = self.try_fcntl_dup(syscall)? {
+            return Ok(action);
+        }
+
+        if let Some(action) = self.try_close_synthetic(syscall)? {
+            return Ok(action);
+        }
+
+        Ok(ThreadAction::Resume)
+    }
+
+    fn try_scratch_alloc(
+        &mut self,
+        syscall: &mut LastEntryStop,
+    ) -> anyhow::Result<Option<ThreadAction>> {
+        const INJECT_MMAP_SYSCALL_BLACKLIST: &[Sysno] =
+            &[/* execve, execveat, */ exit, exit_group, rt_sigreturn];
+
+        if INJECT_MMAP_SYSCALL_BLACKLIST.contains(&syscall.no) {
+            return Ok(None);
+        }
+
+        let pending_mmap_injection = self
+            .work
+            .pending_mmap_injection
+            .filter(|&pending| pending != MmapInjection::Required);
+
+        let env = self.env.borrow();
+        if env.scratch_area.is_some()
+            || env.pending_scratch_area.is_some()
+            || pending_mmap_injection.is_some()
         {
-            let path_ptr = regs.syscall.args[rule.arg_idx];
-            if path_ptr != 0
-                && let Ok(path_str) = self.tracee.memory.read_string(path_ptr)
-            {
-                match self.resolve_guest_path(&path_str, None) {
-                    Ok(guest_path) => {
-                        syscall.pending_chdir_path = Some(guest_path);
-                    }
-                    Err(e) => {
-                        warn!(
-                            "Failed to resolve guest path for chdir ({}): {}",
-                            path_str, e
-                        );
-                    }
-                }
-            }
+            return Ok(None);
+        }
+        drop(env);
+
+        let regs = self.tracee.registers.load::<EntryStop>()?;
+
+        info!(%syscall.no, "No scratch area allocated yet, scheduling mmap injection for exit stop");
+
+        self.work.pending_mmap_injection = Some(MmapInjection::PendingAtExit {
+            size: TracerScratchArea::DEFAULT_SIZE,
+            original_registers: regs.backup(InstructionPointer::Rewind),
+        });
+
+        self.env.borrow_mut().pending_scratch_area = Some(self.pid);
+
+        syscall.suppress(Ok(0), &regs)?;
+        Ok(Some(ThreadAction::Resume))
+    }
+
+    fn try_chdir_tracking(&self, syscall: &mut LastEntryStop) {
+        if syscall.no != chdir {
+            return;
         }
 
-        // --- 3b. FSTAT ON SYNTHETIC FDS ---
+        let Some(rule) = AutoResolveConfig::get(syscall.no) else {
+            return;
+        };
+
+        let path_ptr = syscall.args[rule.arg_idx];
+        if path_ptr != 0
+            && let Ok(path_str) = self.tracee.memory.read_string(path_ptr)
         {
-            if syscall.no == fstat {
-                let fd = regs.syscall.args[0];
-
-                let virtual_path = self.env.borrow().fd_paths.get(&fd).cloned();
-                if let Some(virtual_path) = virtual_path {
-                    let buf_ptr = regs.syscall.args[1];
-                    if buf_ptr != 0 {
-                        use std::collections::hash_map::DefaultHasher;
-                        use std::hash::{Hash, Hasher};
-                        let mut hasher = DefaultHasher::new();
-                        virtual_path.hash(&mut hasher);
-                        let ino = (hasher.finish() % 0xFFFFFFFFFFFFF) | 0x80000000000;
-
-                        let mode = 0o40777u32;
-
-                        #[cfg(target_arch = "x86_64")]
-                        let stat_data: Vec<u8> = {
-                            let mut data = vec![0u8; 144];
-                            data[8..16].copy_from_slice(&ino.to_le_bytes());
-                            data[16..24].copy_from_slice(&2u64.to_le_bytes());
-                            data[24..28].copy_from_slice(&mode.to_le_bytes());
-                            data[48..56].copy_from_slice(&4096i64.to_le_bytes());
-                            data[56..64].copy_from_slice(&4096i64.to_le_bytes());
-                            data[64..72].copy_from_slice(&8i64.to_le_bytes());
-                            data
-                        };
-
-                        #[cfg(target_arch = "aarch64")]
-                        let stat_data: Vec<u8> = {
-                            let mut data = vec![0u8; 128];
-                            data[0..8].copy_from_slice(&ino.to_le_bytes());
-                            data[8..16].copy_from_slice(&2u64.to_le_bytes());
-                            data[16..20].copy_from_slice(&mode.to_le_bytes());
-                            data[32..40].copy_from_slice(&4096i64.to_le_bytes());
-                            data[48..56].copy_from_slice(&8i64.to_le_bytes());
-                            data
-                        };
-
-                        self.tracee.memory.write_bytes(buf_ptr, &stat_data)?;
-
-                        debug!(
-                            fd,
-                            virtual_path = ?virtual_path,
-                            ino,
-                            "FSTAT: Returning synthetic stat for virtual fd"
-                        );
-
-                        syscall.suppress(Ok(0), &regs)?;
-                        return Ok(ThreadAction::Resume);
-                    }
+            match self.resolve_guest_path(&path_str, None) {
+                Ok(guest_path) => {
+                    syscall.pending_chdir_path = Some(guest_path);
+                }
+                Err(e) => {
+                    warn!(
+                        "Failed to resolve guest path for chdir ({}): {}",
+                        path_str, e
+                    );
                 }
             }
         }
+    }
 
-        // --- 3c. CHDIR TO VIRTUAL ANCESTORS ---
-        if syscall.no == chdir {
-            let path_ptr = regs.syscall.args[0];
-
-            if path_ptr != 0
-                && let Ok(path_str) = self.tracee.memory.read_string(path_ptr)
-            {
-                let path = Path::new(&path_str);
-
-                if self.vfs.is_virtual_ancestor(path) {
-                    let mut env = self.env.borrow_mut();
-                    env.cwd = path.to_path_buf();
-                    env.cwd_dirty = true;
-                    drop(env);
-                    syscall.pending_chdir_path = None;
-
-                    debug!(path = ?path, "CHDIR: Suppressing chdir to virtual ancestor");
-
-                    syscall.suppress(Ok(0), &regs)?;
-                    return Ok(ThreadAction::Resume);
-                }
-            }
+    fn try_fstat_synthetic(
+        &mut self,
+        syscall: &mut LastEntryStop,
+    ) -> anyhow::Result<Option<ThreadAction>> {
+        if syscall.no != fstat {
+            return Ok(None);
         }
 
-        // --- 4. PATH VIRTUALIZATION ---
-        if let Some(mut rule) = AutoResolveConfig::get(syscall.no) {
-            if syscall.no == openat2 {
-                if rule.access == FsOp::Read {
-                    let how_ptr = regs.syscall.args[2];
-                    if let Ok(flags) = self.tracee.memory.read_word(how_ptr) {
-                        let write_intent = flags
-                            & (libc::O_WRONLY | libc::O_RDWR | libc::O_CREAT | libc::O_TRUNC)
-                                as u64;
-                        if write_intent != 0 {
-                            rule.access = FsOp::Write;
-                        }
-                    }
-                }
-            } else {
-                #[cfg(target_arch = "aarch64")]
-                let (is_open, flags_idx) = (syscall.no == openat, 2);
-                #[cfg(target_arch = "x86_64")]
-                let (is_open, flags_idx) = if syscall.no == open {
-                    (true, 1)
-                } else {
-                    (syscall.no == openat, 2)
-                };
+        let fd = syscall.args[0];
+        let Some(virtual_path) = self.env.borrow().fd_paths.get(&fd).cloned() else {
+            return Ok(None);
+        };
 
-                if is_open && rule.access == FsOp::Read {
-                    let flags = regs.syscall.args[flags_idx];
+        let buf_ptr = syscall.args[1];
+        if buf_ptr == 0 {
+            return Ok(None);
+        }
+
+        let mut hasher = DefaultHasher::new();
+        virtual_path.hash(&mut hasher);
+        let ino = (hasher.finish() % 0xFFFFFFFFFFFFF) | 0x80000000000;
+
+        let mode = 0o40777u32;
+
+        #[cfg(target_arch = "x86_64")]
+        let stat_data: Vec<u8> = {
+            let mut data = vec![0u8; 144];
+            data[8..16].copy_from_slice(&ino.to_le_bytes());
+            data[16..24].copy_from_slice(&2u64.to_le_bytes());
+            data[24..28].copy_from_slice(&mode.to_le_bytes());
+            data[48..56].copy_from_slice(&4096i64.to_le_bytes());
+            data[56..64].copy_from_slice(&4096i64.to_le_bytes());
+            data[64..72].copy_from_slice(&8i64.to_le_bytes());
+            data
+        };
+
+        #[cfg(target_arch = "aarch64")]
+        let stat_data: Vec<u8> = {
+            let mut data = vec![0u8; 128];
+            data[0..8].copy_from_slice(&ino.to_le_bytes());
+            data[8..16].copy_from_slice(&2u64.to_le_bytes());
+            data[16..20].copy_from_slice(&mode.to_le_bytes());
+            data[32..40].copy_from_slice(&4096i64.to_le_bytes());
+            data[48..56].copy_from_slice(&8i64.to_le_bytes());
+            data
+        };
+
+        self.tracee.memory.write_bytes(buf_ptr, &stat_data)?;
+
+        debug!(
+            fd,
+            virtual_path = ?virtual_path,
+            ino,
+            "FSTAT: Returning synthetic stat for virtual fd"
+        );
+
+        let regs = self.tracee.registers.load::<EntryStop>()?;
+        syscall.suppress(Ok(0), &regs)?;
+        Ok(Some(ThreadAction::Resume))
+    }
+
+    fn try_chdir_virtual_ancestor(
+        &mut self,
+        syscall: &mut LastEntryStop,
+    ) -> anyhow::Result<Option<ThreadAction>> {
+        if syscall.no != chdir {
+            return Ok(None);
+        }
+
+        let path_ptr = syscall.args[0];
+        if path_ptr == 0 {
+            return Ok(None);
+        }
+
+        let Ok(path_str) = self.tracee.memory.read_string(path_ptr) else {
+            return Ok(None);
+        };
+
+        let path = Path::new(&path_str);
+        if !self.vfs.is_virtual_ancestor(path) {
+            return Ok(None);
+        }
+
+        let mut env = self.env.borrow_mut();
+        env.cwd = path.to_path_buf();
+        env.cwd_dirty = true;
+        drop(env);
+        syscall.pending_chdir_path = None;
+
+        debug!(path = ?path, "CHDIR: Suppressing chdir to virtual ancestor");
+
+        let regs = self.tracee.registers.load::<EntryStop>()?;
+        syscall.suppress(Ok(0), &regs)?;
+        Ok(Some(ThreadAction::Resume))
+    }
+
+    fn try_path_virtualization(
+        &mut self,
+        syscall: &mut LastEntryStop,
+    ) -> anyhow::Result<Option<ThreadAction>> {
+        let Some(mut rule) = AutoResolveConfig::get(syscall.no) else {
+            return Ok(None);
+        };
+
+        if syscall.no == openat2 {
+            if rule.access == FsOp::Read {
+                let how_ptr = syscall.args[2];
+                if let Ok(flags) = self.tracee.memory.read_word(how_ptr) {
                     let write_intent = flags
                         & (libc::O_WRONLY | libc::O_RDWR | libc::O_CREAT | libc::O_TRUNC) as u64;
                     if write_intent != 0 {
@@ -639,166 +686,227 @@ impl TracedThread {
                     }
                 }
             }
+        } else {
+            #[cfg(target_arch = "aarch64")]
+            let (is_open, flags_idx) = (syscall.no == openat, 2);
+            #[cfg(target_arch = "x86_64")]
+            let (is_open, flags_idx) = if syscall.no == open {
+                (true, 1)
+            } else {
+                (syscall.no == openat, 2)
+            };
 
-            if let Some(symlinks) = determine_symlink_rule(syscall.no, &regs.syscall.args) {
-                rule.symlinks = symlinks;
+            if is_open && rule.access == FsOp::Read {
+                let flags = syscall.args[flags_idx];
+                let write_intent =
+                    flags & (libc::O_WRONLY | libc::O_RDWR | libc::O_CREAT | libc::O_TRUNC) as u64;
+                if write_intent != 0 {
+                    rule.access = FsOp::Write;
+                }
             }
-
-            self.auto_resolve_path_arg(syscall, rule, &regs)?;
         }
 
-        // --- 6. RENAME VIRTUALIZATION ---
+        if let Some(symlinks) = determine_symlink_rule(syscall.no, &syscall.args) {
+            rule.symlinks = symlinks;
+        }
+
+        let regs = self.tracee.registers.load::<EntryStop>()?;
+        self.auto_resolve_path_arg(syscall, rule, &regs)?;
+        Ok(None)
+    }
+
+    fn try_rename(&mut self, syscall: &mut LastEntryStop) -> anyhow::Result<Option<ThreadAction>> {
         #[cfg(target_arch = "x86_64")]
         let is_rename = syscall.no == rename || syscall.no == renameat || syscall.no == renameat2;
         #[cfg(target_arch = "aarch64")]
         let is_rename = syscall.no == renameat || syscall.no == renameat2;
 
-        if is_rename {
-            self.handle_rename(syscall, &regs)?;
+        if !is_rename {
+            return Ok(None);
         }
 
-        // --- 7. RMDIR VIRTUALIZATION ---
+        let regs = self.tracee.registers.load::<EntryStop>()?;
+        self.handle_rename(syscall, &regs)?;
+        Ok(None)
+    }
+
+    fn try_rmdir(&mut self, syscall: &mut LastEntryStop) -> anyhow::Result<Option<ThreadAction>> {
         #[cfg(target_arch = "x86_64")]
         let is_rmdir = syscall.no == rmdir;
         #[cfg(target_arch = "aarch64")]
         let is_rmdir = false;
 
         let is_unlinkat_dir = if syscall.no == unlinkat {
-            let flags = regs.syscall.args[2];
-            (flags & libc::AT_REMOVEDIR as u64) != 0
+            (syscall.args[2] & libc::AT_REMOVEDIR as u64) != 0
         } else {
             false
         };
 
-        let pending_path_rewrite = syscall.pending_path_rewrite.clone();
-        if (is_rmdir || is_unlinkat_dir)
-            && let Some(rewrite) = &pending_path_rewrite
-        {
-            let cwd = self.env.borrow().cwd.clone();
-            let is_virtual = rewrite.is_virtualized;
-            let is_overlay_dir = rewrite.host_path.exists()
-                && rewrite.host_path.is_dir()
-                && rewrite.host_path.join(".wh..wh..opq").exists();
+        if !is_rmdir && !is_unlinkat_dir {
+            return Ok(None);
+        }
 
-            if is_virtual || is_overlay_dir {
-                match self.vfs.readdir(&rewrite.resolved_guest_path, &cwd) {
-                    Ok(entries) if entries.len() > 2 => {
-                        debug!(
+        let Some(rewrite) = &syscall.pending_path_rewrite else {
+            return Ok(None);
+        };
+
+        let cwd = self.env.borrow().cwd.clone();
+        let is_virtual = rewrite.is_virtualized;
+        let is_overlay_dir = rewrite.host_path.exists()
+            && rewrite.host_path.is_dir()
+            && rewrite.host_path.join(".wh..wh..opq").exists();
+
+        if !is_virtual && !is_overlay_dir {
+            return Ok(None);
+        }
+
+        let regs = self.tracee.registers.load::<EntryStop>()?;
+
+        match self.vfs.readdir(&rewrite.resolved_guest_path, &cwd) {
+            Ok(entries) if entries.len() > 2 => {
+                debug!(
+                    path = ?rewrite.resolved_guest_path,
+                    "Blocking rmdir: directory not logically empty"
+                );
+                syscall.suppress(Err(Errno::ENOTEMPTY), &regs)?;
+            }
+            Ok(_) => {
+                let cwd = self.env.borrow().cwd.clone();
+                match self.vfs.rmdir_virtual(&cwd, &rewrite.resolved_guest_path) {
+                    Ok(()) => {
+                        info!(
                             path = ?rewrite.resolved_guest_path,
-                            "Blocking rmdir: directory not logically empty"
+                            "Virtual rmdir success"
                         );
-                        syscall.suppress(Err(Errno::ENOTEMPTY), &regs)?;
-                    }
-                    Ok(_) => {
-                        let cwd = self.env.borrow().cwd.clone();
-                        match self.vfs.rmdir_virtual(&cwd, &rewrite.resolved_guest_path) {
-                            Ok(()) => {
-                                info!(
-                                    path = ?rewrite.resolved_guest_path,
-                                    "Virtual rmdir success"
-                                );
-                                syscall.suppress(Ok(0), &regs)?;
-                            }
-                            Err(e) => {
-                                syscall.suppress(Err(map_to_nix_errno(&e)), &regs)?;
-                            }
-                        }
+                        syscall.suppress(Ok(0), &regs)?;
                     }
                     Err(e) => {
                         syscall.suppress(Err(map_to_nix_errno(&e)), &regs)?;
                     }
                 }
             }
+            Err(e) => {
+                syscall.suppress(Err(map_to_nix_errno(&e)), &regs)?;
+            }
         }
 
-        // --- 8. DUP VIRTUALIZATION ---
+        Ok(None)
+    }
+
+    fn try_dup_virtualization(
+        &mut self,
+        syscall: &mut LastEntryStop,
+    ) -> anyhow::Result<Option<ThreadAction>> {
         #[cfg(target_arch = "x86_64")]
         let is_dup_op = syscall.no == dup || syscall.no == dup2 || syscall.no == dup3;
         #[cfg(target_arch = "aarch64")]
         let is_dup_op = syscall.no == dup || syscall.no == dup3;
 
-        if is_dup_op {
-            let old_fd = regs.syscall.args[0];
-            let is_synthetic = self.env.borrow().synthetic_fds.contains(&old_fd);
-            if is_synthetic {
-                let target_fd = match syscall.no {
-                    #[cfg(target_arch = "x86_64")]
-                    dup2 | dup3 => Some(regs.syscall.args[1]),
-                    #[cfg(target_arch = "aarch64")]
-                    dup3 => Some(regs.syscall.args[1]),
-                    _ => None,
-                };
-
-                let mut env = self.env.borrow_mut();
-                let new_fd = if let Some(fd) = target_fd {
-                    fd
-                } else {
-                    (3..)
-                        .find(|&fd| !env.fd_paths.contains_key(&(fd as u64)))
-                        .unwrap_or(3) as u64
-                };
-
-                if let Some(path) = env.fd_paths.get(&old_fd).cloned() {
-                    env.fd_paths.insert(new_fd, path);
-                    env.synthetic_fds.insert(new_fd);
-                    drop(env);
-                    info!(old_fd, new_fd, %syscall.no, "DUP: Virtualizing synthetic FD duplication");
-                    syscall.suppress(Ok(new_fd), &regs)?;
-                    return Ok(ThreadAction::Resume);
-                }
-            }
+        if !is_dup_op {
+            return Ok(None);
         }
 
-        if syscall.no == fcntl {
-            let old_fd = regs.syscall.args[0];
-            let cmd = regs.syscall.args[1] as i32;
-            let is_dup = cmd == libc::F_DUPFD || cmd == libc::F_DUPFD_CLOEXEC;
-
-            let is_synthetic = self.env.borrow().synthetic_fds.contains(&old_fd);
-            if is_dup && is_synthetic {
-                let min_fd = regs.syscall.args[2];
-                let mut env = self.env.borrow_mut();
-                let new_fd = (min_fd..)
-                    .find(|&fd| !env.fd_paths.contains_key(&fd))
-                    .unwrap_or(min_fd);
-
-                if let Some(path) = env.fd_paths.get(&old_fd).cloned() {
-                    env.fd_paths.insert(new_fd, path);
-                    env.synthetic_fds.insert(new_fd);
-                    drop(env);
-                    info!(
-                        old_fd,
-                        new_fd, "FCNTL: Virtualizing synthetic FD duplication"
-                    );
-                    syscall.suppress(Ok(new_fd), &regs)?;
-                    return Ok(ThreadAction::Resume);
-                }
-            }
+        let old_fd = syscall.args[0];
+        if !self.env.borrow().synthetic_fds.contains(&old_fd) {
+            return Ok(None);
         }
 
-        // --- 8b. CLOSE VIRTUALIZATION ---
-        if syscall.no == close {
-            let fd = regs.syscall.args[0];
-            let is_synthetic = self.env.borrow().synthetic_fds.contains(&fd);
-            if is_synthetic {
-                debug!(fd, "CLOSE: Suppressing close for synthetic FD");
-                let mut env = self.env.borrow_mut();
-                env.fd_dirty.insert(fd);
-                if env.fd_paths.remove(&fd).is_some() {
-                    self.vfs.close_readdir_session(ReaddirSessionKey {
-                        tgid: self.tgid,
-                        fd,
-                    });
-                }
-                env.synthetic_fds.remove(&fd);
-                drop(env);
+        let target_fd = match syscall.no {
+            #[cfg(target_arch = "x86_64")]
+            dup2 | dup3 => Some(syscall.args[1]),
+            #[cfg(target_arch = "aarch64")]
+            dup3 => Some(syscall.args[1]),
+            _ => None,
+        };
 
-                syscall.suppress(Ok(0), &regs)?;
-                return Ok(ThreadAction::Resume);
-            }
+        let mut env = self.env.borrow_mut();
+        let new_fd = if let Some(fd) = target_fd {
+            fd
+        } else {
+            (3..)
+                .find(|&fd| !env.fd_paths.contains_key(&(fd as u64)))
+                .unwrap_or(3) as u64
+        };
+
+        if let Some(path) = env.fd_paths.get(&old_fd).cloned() {
+            env.fd_paths.insert(new_fd, path);
+            env.synthetic_fds.insert(new_fd);
+            drop(env);
+            info!(old_fd, new_fd, %syscall.no, "DUP: Virtualizing synthetic FD duplication");
+            let regs = self.tracee.registers.load::<EntryStop>()?;
+            syscall.suppress(Ok(new_fd), &regs)?;
+            return Ok(Some(ThreadAction::Resume));
         }
 
-        Ok(ThreadAction::Resume)
+        Ok(None)
+    }
+
+    fn try_fcntl_dup(
+        &mut self,
+        syscall: &mut LastEntryStop,
+    ) -> anyhow::Result<Option<ThreadAction>> {
+        if syscall.no != fcntl {
+            return Ok(None);
+        }
+
+        let old_fd = syscall.args[0];
+        let cmd = syscall.args[1] as i32;
+        let is_dup = cmd == libc::F_DUPFD || cmd == libc::F_DUPFD_CLOEXEC;
+
+        if !is_dup || !self.env.borrow().synthetic_fds.contains(&old_fd) {
+            return Ok(None);
+        }
+
+        let min_fd = syscall.args[2];
+        let mut env = self.env.borrow_mut();
+        let new_fd = (min_fd..)
+            .find(|&fd| !env.fd_paths.contains_key(&fd))
+            .unwrap_or(min_fd);
+
+        if let Some(path) = env.fd_paths.get(&old_fd).cloned() {
+            env.fd_paths.insert(new_fd, path);
+            env.synthetic_fds.insert(new_fd);
+            drop(env);
+            info!(
+                old_fd,
+                new_fd, "FCNTL: Virtualizing synthetic FD duplication"
+            );
+            let regs = self.tracee.registers.load::<EntryStop>()?;
+            syscall.suppress(Ok(new_fd), &regs)?;
+            return Ok(Some(ThreadAction::Resume));
+        }
+
+        Ok(None)
+    }
+
+    fn try_close_synthetic(
+        &mut self,
+        syscall: &mut LastEntryStop,
+    ) -> anyhow::Result<Option<ThreadAction>> {
+        if syscall.no != close {
+            return Ok(None);
+        }
+
+        let fd = syscall.args[0];
+        if !self.env.borrow().synthetic_fds.contains(&fd) {
+            return Ok(None);
+        }
+
+        debug!(fd, "CLOSE: Suppressing close for synthetic FD");
+        let mut env = self.env.borrow_mut();
+        env.fd_dirty.insert(fd);
+        if env.fd_paths.remove(&fd).is_some() {
+            self.vfs.close_readdir_session(ReaddirSessionKey {
+                tgid: self.tgid,
+                fd,
+            });
+        }
+        env.synthetic_fds.remove(&fd);
+        drop(env);
+
+        let regs = self.tracee.registers.load::<EntryStop>()?;
+        syscall.suppress(Ok(0), &regs)?;
+        Ok(Some(ThreadAction::Resume))
     }
 
     #[instrument(level = Level::DEBUG, skip(self), fields(%self.pid), err)]

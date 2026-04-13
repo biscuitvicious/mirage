@@ -5,7 +5,8 @@
 - [x] **Phase 1: PTRACE_SEIZE Migration** — Swap TRACEME for SEIZE, handle group-stop semantics. No BPF filter. No behavior change. All tests pass. (Committed: a52741c)
 - [x] **Phase 2: BPF Filter Infrastructure** — BPF program generation, simulation tests, install logic, and `PTRACE_EVENT_SECCOMP` handler. Filter is enabled by default (disable with `MIRAGE_SECCOMP=0`). Seccomp event handler performs full entry dispatch (deduplication, `LastEntryStop` tracking, `handle_syscall_entry_stop()`). Resume logic uses `PTRACE_CONT` when seccomp is active and no entry stop is pending. Merged to mainline.
   - **Android**: Uses `PTRACE_TRACEME` when `MIRAGE_SECCOMP=0`. When seccomp is enabled (default), uses `PTRACE_SEIZE` via custom `ptrace_ext::seize()` (nix's built-in seize doesn't work on aarch64/musl/Android). If the kernel rejects seccomp filter installation, the child fails at the `Seccomp` startup stage.
-- [ ] **Phase 3: Register Read Optimization** — Skip redundant `PTRACE_GETREGS` for syscalls that only read arguments. All tests pass.
+- [x] **Phase 3a: Lazy PTRACE_GETREGS — Entry Stop** — Restructured `handle_syscall_entry_stop` into per-concern methods (`try_scratch_alloc`, `try_fstat_synthetic`, `try_close_synthetic`, etc.) with lazy register loading. `clone`/`exit_group` use `syscall.args` from `SyscallInfo` directly. ~200+ unhandled syscalls skip `PTRACE_GETREGS` entirely. All tests pass.
+- [ ] **Phase 3b: Lazy PTRACE_GETREGS — Exit Stop** — Same analysis and restructuring for `handle_syscall_exit_stop`. Identify which exit handlers actually need registers vs can use `SyscallInfo` exit data (`ret` value from `SyscallStage::Exit`). Extract per-concern methods with lazy loading.
 - [ ] **Phase 4: Benchmark & Validate** — Before/after comparison. Android validation if available.
 
 ---
