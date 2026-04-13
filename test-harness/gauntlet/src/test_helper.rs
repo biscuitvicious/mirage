@@ -1,4 +1,3 @@
-use anyhow::{Result, format_err};
 use std::{
     env,
     io::Write,
@@ -6,9 +5,11 @@ use std::{
     path::{Path, PathBuf},
     sync::Mutex,
 };
+
+use anyhow::{Context, Result, format_err};
 use tempfile::{NamedTempFile, TempPath};
 
-use crate::{Mount, MountImplementation, MountMode};
+use crate::{Exec, Gauntlet, Mount, MountImplementation, MountMode};
 
 // Automatically embedded binary from the build script.
 const TEST_HELPER_BYTES: &[u8] = include_bytes!(env!("TEST_HELPER_BIN_PATH"));
@@ -26,46 +27,78 @@ const MOUNT_POINT: &str = "/.mirage/bin/test-helper";
 #[derive(Debug)]
 pub struct TestHelper {
     pub tmp_dir: PathBuf,
-    pub cmd_path_sync: Mutex<Option<TempPath>>,
+    pub host_cmd_sync: Mutex<Option<TempPath>>,
+    pub guest_cmd: PathBuf,
 }
 
 impl TestHelper {
     pub fn new(tmp_dir: impl AsRef<Path>) -> Self {
         Self {
             tmp_dir: tmp_dir.as_ref().to_path_buf(),
-            cmd_path_sync: Mutex::new(None),
+            host_cmd_sync: Mutex::new(None),
+            guest_cmd: PathBuf::from(MOUNT_POINT),
         }
     }
 
-    pub fn mount(&self) -> Result<Mount> {
-        Ok(Mount {
-            mount_point: MOUNT_POINT.into(),
-            implementation: MountImplementation::Bind {
-                path: self.cmd_path()?,
-                mode: MountMode::ReadOnly,
-            },
-        })
+    pub fn sh<'a>(&'a self, runner: &'a Gauntlet, inline_helper_args: impl AsRef<str>) -> Exec<'a> {
+        let script = format!(
+            "{} {}",
+            self.guest_cmd.to_string_lossy(),
+            inline_helper_args.as_ref()
+        );
+
+        Exec::sh(runner, &script).mount(self.mount())
     }
 
-    pub fn cmd_path(&self) -> Result<PathBuf> {
+    pub fn cmd<'a>(&'a self, runner: &'a Gauntlet) -> Exec<'a> {
+        Exec::cmd(runner, self.guest_cmd.to_string_lossy()).mount(self.mount())
+    }
+
+    pub fn mount(&self) -> Mount {
+        Mount {
+            mount_point: self.guest_cmd.clone(),
+            implementation: MountImplementation::Bind {
+                path: self.host_cmd_path(),
+                mode: MountMode::ReadOnly,
+            },
+        }
+    }
+
+    pub fn try_mount(&self) -> Mount {
+        Mount {
+            mount_point: self.guest_cmd.clone(),
+            implementation: MountImplementation::Bind {
+                path: self.host_cmd_path(),
+                mode: MountMode::ReadOnly,
+            },
+        }
+    }
+
+    pub fn host_cmd_path(&self) -> PathBuf {
+        self.try_host_cmd_path()
+            .with_context(|| "Failed to get host cmd path")
+            .unwrap()
+    }
+
+    pub fn try_host_cmd_path(&self) -> Result<PathBuf> {
         let mut guard = self
-            .cmd_path_sync
+            .host_cmd_sync
             .lock()
             .map_err(|e| format_err!("Mutex poisoned: {}", e))?;
 
-        if let Some(cmd_path) = &*guard {
-            return Ok(cmd_path.to_path_buf());
+        if let Some(host_cmd_handle) = &*guard {
+            return Ok(host_cmd_handle.to_path_buf());
         }
 
-        let cmd_temp_path = self.create()?;
+        let host_cmd_handle = self.create()?;
 
-        let path = cmd_temp_path.to_path_buf();
-        *guard = Some(cmd_temp_path);
+        let path = host_cmd_handle.to_path_buf();
+        *guard = Some(host_cmd_handle);
         Ok(path)
     }
 
     pub fn release(&self) {
-        if let Ok(mut guard) = self.cmd_path_sync.lock() {
+        if let Ok(mut guard) = self.host_cmd_sync.lock() {
             guard.take();
         }
     }

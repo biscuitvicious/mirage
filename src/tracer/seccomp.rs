@@ -74,6 +74,92 @@ const fn ld_abs(offset: u32) -> sock_filter {
     insn(BPF_LD | BPF_W | BPF_ABS, 0, 0, offset)
 }
 
+/// Syscalls traced via SECCOMP_RET_TRACE — the set the hypervisor needs to intercept.
+///
+/// Also used by the hypervisor to determine whether a `PtraceSyscall` stop
+/// is expected (trace-listed) or spurious (SECCOMP_RET_ALLOW leaked through).
+use syscalls::Sysno;
+
+#[cfg(target_arch = "x86_64")]
+pub const SECCOMP_TRACE_SYSCALLS: &[Sysno] = &[
+    Sysno::access,      // path permission check
+    Sysno::chdir,       // working directory change
+    Sysno::chmod,       // file mode change
+    Sysno::chown,       // file ownership change
+    Sysno::clone,       // process/thread creation
+    Sysno::close,       // fd closure (synthetic fd cleanup)
+    Sysno::close_range, // bulk fd closure
+    Sysno::dup,         // fd duplication
+    Sysno::dup2,        // fd duplication
+    Sysno::dup3,        // fd duplication with flags
+    Sysno::execve,      // program execution
+    Sysno::execveat,    // program execution with fd
+    Sysno::exit_group,  // process exit
+    Sysno::faccessat,   // path permission check (dirfd variant)
+    Sysno::faccessat2,  // path permission check (with flags)
+    Sysno::fchdir,      // working directory change via fd
+    Sysno::fchmodat,    // file mode change (dirfd variant)
+    Sysno::fchownat,    // file ownership change (dirfd variant)
+    Sysno::fcntl,       // fd control operations
+    Sysno::fstat,       // fd stat (for synthetic fd virtualization)
+    Sysno::getcwd,      // get working directory (path rewrite)
+    Sysno::getdents64,  // directory listing (VFS entry merging)
+    Sysno::lstat,       // stat without symlink follow
+    Sysno::mkdir,       // directory creation
+    Sysno::mkdirat,     // directory creation (dirfd variant)
+    Sysno::newfstatat,  // stat (dirfd variant)
+    Sysno::open,        // file open (path rewrite)
+    Sysno::openat,      // file open (dirfd variant, path rewrite)
+    Sysno::openat2,     // file open with resolve flags (path rewrite)
+    Sysno::readlink,    // read symlink target
+    Sysno::readlinkat,  // read symlink target (dirfd variant)
+    Sysno::rename,      // file rename
+    Sysno::renameat,    // file rename (dirfd variant)
+    Sysno::renameat2,   // file rename with flags (dirfd variant)
+    Sysno::rmdir,       // directory removal
+    Sysno::stat,        // file stat
+    Sysno::statfs,      // filesystem stat
+    Sysno::statx,       // extended file stat
+    Sysno::symlink,     // symlink creation
+    Sysno::symlinkat,   // symlink creation (dirfd variant)
+    Sysno::unlink,      // file removal
+    Sysno::unlinkat,    // file removal (dirfd variant)
+    Sysno::utimensat,   // file timestamp update
+];
+
+#[cfg(target_arch = "aarch64")]
+pub const SECCOMP_TRACE_SYSCALLS: &[Sysno] = &[
+    Sysno::chdir,       // working directory change
+    Sysno::clone,       // process/thread creation
+    Sysno::close,       // fd closure (synthetic fd cleanup)
+    Sysno::close_range, // bulk fd closure
+    Sysno::dup,         // fd duplication
+    Sysno::dup3,        // fd duplication with flags
+    Sysno::execve,      // program execution
+    Sysno::execveat,    // program execution with fd
+    Sysno::exit_group,  // process exit
+    Sysno::faccessat,   // path permission check (dirfd variant)
+    Sysno::faccessat2,  // path permission check (with flags)
+    Sysno::fchdir,      // working directory change via fd
+    Sysno::fchmodat,    // file mode change (dirfd variant)
+    Sysno::fchownat,    // file ownership change (dirfd variant)
+    Sysno::fcntl,       // fd control operations
+    Sysno::fstatat,     // stat (dirfd variant)
+    Sysno::getcwd,      // get working directory (path rewrite)
+    Sysno::getdents64,  // directory listing (VFS entry merging)
+    Sysno::mkdirat,     // directory creation (dirfd variant)
+    Sysno::openat,      // file open (path rewrite)
+    Sysno::openat2,     // file open with resolve flags (path rewrite)
+    Sysno::readlinkat,  // read symlink target (dirfd variant)
+    Sysno::renameat,    // file rename (dirfd variant)
+    Sysno::renameat2,   // file rename with flags (dirfd variant)
+    Sysno::statfs,      // filesystem stat
+    Sysno::statx,       // extended file stat
+    Sysno::symlinkat,   // symlink creation (dirfd variant)
+    Sysno::unlinkat,    // file removal (dirfd variant)
+    Sysno::utimensat,   // file timestamp update
+];
+
 /// Build the BPF filter program for the current architecture.
 ///
 /// Pattern for each traced syscall: `JEQ nr, 0, 1; RET_TRACE`
@@ -96,53 +182,8 @@ pub fn bpf_program() -> Vec<sock_filter> {
         ret_val(SECCOMP_RET_ERRNO),
     ];
 
-    // Traced syscalls.
-    for &nr in &[
-        access as u32,
-        chdir as u32,
-        chmod as u32,
-        chown as u32,
-        clone as u32,
-        close as u32,
-        close_range as u32,
-        dup as u32,
-        dup2 as u32,
-        dup3 as u32,
-        execve as u32,
-        execveat as u32,
-        exit_group as u32,
-        faccessat as u32,
-        faccessat2 as u32,
-        fchdir as u32,
-        fchmodat as u32,
-        fchownat as u32,
-        fcntl as u32,
-        fstat as u32,
-        getcwd as u32,
-        getdents64 as u32,
-        lstat as u32,
-        mkdir as u32,
-        mkdirat as u32,
-        newfstatat as u32,
-        open as u32,
-        openat as u32,
-        openat2 as u32,
-        readlink as u32,
-        readlinkat as u32,
-        rename as u32,
-        renameat as u32,
-        renameat2 as u32,
-        rmdir as u32,
-        stat as u32,
-        statfs as u32,
-        statx as u32,
-        symlink as u32,
-        symlinkat as u32,
-        unlink as u32,
-        unlinkat as u32,
-        utimensat as u32,
-    ] {
-        prog.push(jeq(nr, 0, 1));
+    for sysno in SECCOMP_TRACE_SYSCALLS {
+        prog.push(jeq(sysno.id() as u32, 0, 1));
         prog.push(ret_val(SECCOMP_RET_TRACE));
     }
 
@@ -165,38 +206,8 @@ pub fn bpf_program() -> Vec<sock_filter> {
         ret_val(SECCOMP_RET_ERRNO),
     ];
 
-    for &nr in &[
-        chdir as u32,
-        clone as u32,
-        close as u32,
-        close_range as u32,
-        dup as u32,
-        dup3 as u32,
-        execve as u32,
-        execveat as u32,
-        exit_group as u32,
-        faccessat as u32,
-        faccessat2 as u32,
-        fchdir as u32,
-        fchmodat as u32,
-        fchownat as u32,
-        fcntl as u32,
-        fstatat as u32,
-        getcwd as u32,
-        getdents64 as u32,
-        mkdirat as u32,
-        openat as u32,
-        openat2 as u32,
-        readlinkat as u32,
-        renameat as u32,
-        renameat2 as u32,
-        statfs as u32,
-        statx as u32,
-        symlinkat as u32,
-        unlinkat as u32,
-        utimensat as u32,
-    ] {
-        prog.push(jeq(nr, 0, 1));
+    for sysno in SECCOMP_TRACE_SYSCALLS {
+        prog.push(jeq(sysno.id() as u32, 0, 1));
         prog.push(ret_val(SECCOMP_RET_TRACE));
     }
 

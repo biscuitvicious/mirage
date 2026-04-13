@@ -1,10 +1,17 @@
-use nix::errno::Errno;
-use std::collections::BTreeMap;
-use std::error::Error;
-use std::fmt::Display;
-use std::sync::{Arc, Mutex};
+use std::{
+    collections::BTreeMap,
+    error::Error,
+    fmt::{Debug, Display},
+    hash::{Hash, Hasher},
+    sync::{Arc, Mutex},
+};
 
-use util::mem::KB;
+use nix::errno::Errno;
+
+use util::{
+    fmt::{ByteSize, Hex, Raw},
+    mem::KB,
+};
 
 use crate::tracee::memory::buffer::RemoteBuffer;
 
@@ -25,7 +32,6 @@ impl Display for ScratchAllocationError {
 
 impl Error for ScratchAllocationError {}
 
-#[derive(Debug)]
 struct ScratchAllocationInner {
     buffer: RemoteBuffer,
     area: TracerScratchArea,
@@ -37,9 +43,7 @@ impl Drop for ScratchAllocationInner {
     }
 }
 
-use std::hash::{Hash, Hasher};
-
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ScratchAllocation(Arc<ScratchAllocationInner>);
 
 impl ScratchAllocation {
@@ -48,7 +52,27 @@ impl ScratchAllocation {
     }
 
     pub fn size(&self) -> usize {
-        self.0.buffer.len()
+        self.0.buffer.size()
+    }
+}
+
+impl Debug for ScratchAllocation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ScratchAllocation")
+            .field("addr", &Hex(self.0.buffer.addr()))
+            .field("size", &ByteSize(self.0.buffer.size()).to_string())
+            .finish()
+    }
+}
+
+impl Display for ScratchAllocation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "@{}: {}",
+            &Hex(self.0.buffer.addr()),
+            &ByteSize(self.0.buffer.size())
+        )
     }
 }
 
@@ -72,20 +96,19 @@ impl Hash for ScratchAllocation {
     }
 }
 
-#[derive(Debug)]
 struct Inner {
     remain: RemoteBuffer,
     ready: BTreeMap<usize, Vec<RemoteBuffer>>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct TracerScratchArea {
     pub orig: RemoteBuffer,
     inner: Arc<Mutex<Inner>>,
 }
 
 impl TracerScratchArea {
-    pub const DEFAULT_SIZE: usize = 256 * KB;
+    pub const DEFAULT_SIZE: usize = 64 * KB;
     pub const MIN_ALLOC_SIZE: usize = 256;
 
     pub fn new(buffer: RemoteBuffer) -> Self {
@@ -121,10 +144,10 @@ impl TracerScratchArea {
         }
 
         // 2. Bump allocate if no pooled buffer fits
-        if alloc_size > inner.remain.len() {
+        if alloc_size > inner.remain.size() {
             return Err(ScratchAllocationError::InsufficientAllocationSize {
                 required: alloc_size,
-                available: inner.remain.len(),
+                available: inner.remain.size(),
             });
         }
 
@@ -139,7 +162,39 @@ impl TracerScratchArea {
 
     fn release(&self, buffer: RemoteBuffer) {
         let mut inner = self.inner.lock().unwrap();
-        inner.ready.entry(buffer.len()).or_default().push(buffer);
+        inner.ready.entry(buffer.size()).or_default().push(buffer);
+    }
+}
+
+impl Debug for TracerScratchArea {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let inner = self.inner.lock().unwrap();
+
+        f.debug_struct("TracerScratchArea")
+            .field("addr", &Hex(self.orig.addr()))
+            .field("size", &ByteSize(self.orig.size()))
+            .field("remain", &ByteSize(inner.remain.size()))
+            .field(
+                "pool",
+                &Raw(format!(
+                    "{}/{}:{{{}}}",
+                    inner.ready.values().map(|bufs| bufs.len()).sum::<usize>(),
+                    ByteSize(
+                        inner
+                            .ready
+                            .iter()
+                            .map(|(size, bufs)| size * bufs.len())
+                            .sum::<usize>()
+                    ),
+                    inner
+                        .ready
+                        .iter()
+                        .map(|(size, bufs)| format!("{}x{}", bufs.len(), ByteSize(*size)))
+                        .collect::<Vec<_>>()
+                        .join("+")
+                )),
+            )
+            .finish()
     }
 }
 

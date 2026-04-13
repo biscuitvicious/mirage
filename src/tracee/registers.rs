@@ -1,340 +1,238 @@
 use std::marker::PhantomData;
 
-use nix::{errno::Errno, unistd::Pid};
-
 use crate::tracee::{
-    arch::{
-        NativeRegisters,
-        native::{NativeRegistersBackup, NativeRegistersLoader},
-    },
-    get_syscall_info::{ProgramState, SyscallDefinition},
+    SyscallResult,
+    arch::NativeRegisters,
+    native::{InstructionPointer, NativeRegistersBackup, NativeRegistersLoader},
+    syscall_info::{ProgramState, SyscallDef},
 };
 
-pub trait SyscallBoundary: Sized {
-    // How to create the view from native regs
-    fn from_native(native: NativeRegisters) -> Registers<Self>;
+/// Architecture-independent register view for a ptrace syscall stop.
+///
+/// Fields map to hardware registers via `SyscallBoundary::sync_to_native`:
+/// - `syscall.nr`  → `orig_rax` (x86_64) / `regs[8]` (aarch64)
+/// - `syscall.args`→ argument registers (`rdi,rsi,rdx,r10,r8,r9` / `x0..x5`)
+/// - `state.pc`   → `rip` (x86_64) / `pc` (aarch64) — the instruction pointer
+/// - `state.sp`   → `rsp` (x86_64) / `sp` (aarch64)
+/// - `result`     → `rax` (x86_64) / `regs[0]` (aarch64)
+///
+/// **`result` semantics differ by boundary:**
+/// - At **entry**: a placeholder (`Ok(orig_rax)` on x86_64, `Ok(x0)` on aarch64).
+///   Writing to `result` before `sync_entry` sets `rax`/`x0` in the tracee, which
+///   is how syscall suppression forces a return value (the kernel re-reads these
+///   registers at entry-stop to decide what to execute).
+/// - At **exit**: the actual kernel return value (Ok(..) = success, Err(..) = errno).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Registers<S: StopKind> {
+    pub syscall: SyscallDef,
+    pub state: ProgramState,
+    pub result: SyscallResult,
+    pub native: NativeRegisters,
+    pub loader: NativeRegistersLoader,
+    pub _marker: PhantomData<S>,
+}
 
-    // How to sync the view back to native regs
-    fn sync_to_native(regs: Registers<Self>, native: &mut NativeRegisters);
+impl<S> Registers<S>
+where
+    S: StopKind,
+{
+    pub fn with(mut self, mut mutate: impl FnMut(&mut Registers<S>)) -> nix::Result<Registers<S>> {
+        mutate(&mut self);
 
-    // Apply boundary-specific fixups to native registers (e.g. fix rax/orig_rax at entry on x86_64)
-    fn fixup_native(native: &mut NativeRegisters);
+        self.save()
+    }
 
-    fn is_entry(&self) -> bool;
+    pub fn save(&self) -> nix::Result<Registers<S>> {
+        let mut native = self.native;
 
-    fn is_exit(&self) -> bool;
+        S::sync_to_native(self, &mut native);
+
+        let saved_native = self.loader.save(native)?;
+
+        let saved_regs = S::from_native(saved_native, self.loader);
+
+        Ok(saved_regs)
+    }
+
+    pub fn backup(&self, instruction_pointer: InstructionPointer) -> NativeRegistersBackup {
+        let mut backup = self.native.to_backup(&self.loader);
+
+        match instruction_pointer {
+            InstructionPointer::Rewind => backup.snapshot.rewind(),
+            InstructionPointer::Retain => {}
+        }
+
+        backup
+    }
+}
+
+pub trait StopKind: Sized {
+    fn from_native(native: NativeRegisters, loader: NativeRegistersLoader) -> Registers<Self>;
+
+    fn sync_to_native(regs: &Registers<Self>, native: &mut NativeRegisters);
+
+    /// Architecture-specific fixes applied immediately after PTRACE_GETREGS.
+    ///
+    /// On x86_64, the kernel clobbers `rax` at syscall-entry stop (it holds the return
+    /// value of the *previous* syscall), while `orig_rax` contains the current syscall
+    /// number. This copies `orig_rax → rax` so the `Registers` view sees the correct
+    /// number without an extra indirection.
+    fn post_load_hook(_native: &mut NativeRegisters) {}
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
-pub struct SyscallEntry;
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
-pub struct SyscallExit;
+pub struct SeccompStop;
 
-impl SyscallBoundary for SyscallEntry {
-    fn from_native(native: NativeRegisters) -> Registers<Self> {
-        native.into_entry()
+impl StopKind for SeccompStop {
+    fn from_native(native: NativeRegisters, loader: NativeRegistersLoader) -> Registers<Self> {
+        native.into_seccomp(loader)
     }
 
-    fn sync_to_native(regs: Registers<Self>, native: &mut NativeRegisters) {
-        native.sync_entry(regs);
-    }
-
-    fn fixup_native(#[allow(unused_variables)] native: &mut NativeRegisters) {
+    fn post_load_hook(native: &mut NativeRegisters) {
         #[cfg(target_arch = "x86_64")]
         {
             native.rax = native.orig_rax;
         }
-    }
 
-    fn is_entry(&self) -> bool {
-        true
-    }
-
-    fn is_exit(&self) -> bool {
-        false
-    }
-}
-
-impl SyscallBoundary for SyscallExit {
-    fn from_native(native: NativeRegisters) -> Registers<Self> {
-        native.into_exit()
-    }
-
-    fn sync_to_native(regs: Registers<Self>, native: &mut NativeRegisters) {
-        native.sync_exit(regs);
-    }
-
-    fn fixup_native(_native: &mut NativeRegisters) {
-        // No fixup needed on exit
-    }
-
-    fn is_entry(&self) -> bool {
-        false
-    }
-
-    fn is_exit(&self) -> bool {
-        true
-    }
-}
-
-#[derive(Clone, Copy, Debug)]
-pub struct Registers<S: SyscallBoundary> {
-    pub syscall: SyscallDefinition,
-    pub state: ProgramState,
-    pub result: Result<u64, u64>,
-    pub native: NativeRegisters,
-    pub _marker: PhantomData<S>, // Keeps track of Entry/Exit
-}
-
-impl<S: SyscallBoundary> Registers<S> {
-    pub fn nix_result(&self) -> nix::Result<u64> {
-        self.result.map_err(|errno| Errno::from_raw(errno as i32))
-    }
-}
-
-impl<S: SyscallBoundary> Default for Registers<S> {
-    fn default() -> Self {
-        Self {
-            syscall: SyscallDefinition::default(),
-            state: ProgramState::default(),
-            result: Ok(0),
-            native: NativeRegisters::default(),
-            _marker: PhantomData,
+        #[cfg(target_arch = "aarch64")]
+        {
+            native.regs[0] = native.regs[8];
         }
     }
-}
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub struct SyscallEntryRegistersLoader {
-    pub native: NativeRegistersLoader,
-}
-
-impl SyscallEntryRegistersLoader {
-    pub fn load(&self) -> nix::Result<Registers<SyscallEntry>> {
-        Ok(self.native.load::<SyscallEntry>()?.into_entry())
-    }
-
-    pub fn save(&self, regs: Registers<SyscallEntry>) -> nix::Result<Registers<SyscallEntry>> {
-        let mut native_regs = self.native.load::<SyscallEntry>()?;
-
-        native_regs.sync_entry(regs);
-
-        let saved_native = self.native.save(native_regs)?;
-
-        Ok(saved_native.into_entry())
-    }
-
-    pub fn save_preloaded(
-        &self,
-        loaded: Registers<SyscallEntry>,
-    ) -> nix::Result<Registers<SyscallEntry>> {
-        let mut native_regs = loaded.native;
-
-        native_regs.sync_entry(loaded);
-
-        let saved_native = self.native.save(native_regs)?;
-
-        Ok(saved_native.into_entry())
-    }
-
-    pub fn with<F>(&self, mut mutator: F) -> nix::Result<Registers<SyscallEntry>>
-    where
-        F: FnMut(&mut Registers<SyscallEntry>),
-    {
-        let mut regs = self.load()?;
-
-        mutator(&mut regs);
-
-        self.save(regs)
-    }
-
-    pub fn with_loaded<F>(
-        &self,
-        loaded: Registers<SyscallEntry>,
-        mut mutator: F,
-    ) -> nix::Result<Registers<SyscallEntry>>
-    where
-        F: FnMut(&mut Registers<SyscallEntry>),
-    {
-        let mut regs = loaded;
-        mutator(&mut regs);
-        self.save_preloaded(regs)
+    fn sync_to_native(regs: &Registers<Self>, native: &mut NativeRegisters) {
+        native.sync_seccomp(regs);
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub struct ExitRegistersLoader {
-    pub native: NativeRegistersLoader,
-}
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
+pub struct EntryStop;
 
-impl ExitRegistersLoader {
-    pub fn load(&self) -> nix::Result<Registers<SyscallExit>> {
-        Ok(self.native.load::<SyscallExit>()?.into_exit())
+impl StopKind for EntryStop {
+    fn from_native(native: NativeRegisters, loader: NativeRegistersLoader) -> Registers<Self> {
+        native.into_entry(loader)
     }
 
-    pub fn save(&self, regs: Registers<SyscallExit>) -> nix::Result<Registers<SyscallExit>> {
-        let mut native_regs = self.native.load::<SyscallExit>()?;
+    fn post_load_hook(native: &mut NativeRegisters) {
+        #[cfg(target_arch = "x86_64")]
+        {
+            native.rax = native.orig_rax;
+        }
 
-        native_regs.sync_exit(regs);
-
-        let saved_native = self.native.save(native_regs)?;
-
-        Ok(saved_native.into_exit())
+        #[cfg(target_arch = "aarch64")]
+        {
+            native.regs[0] = native.regs[8];
+        }
     }
 
-    pub fn save_preloaded(
-        &self,
-        loaded: Registers<SyscallExit>,
-    ) -> nix::Result<Registers<SyscallExit>> {
-        let mut native_regs = loaded.native;
-
-        native_regs.sync_exit(loaded);
-
-        let saved_native = self.native.save(native_regs)?;
-
-        Ok(saved_native.into_exit())
-    }
-
-    pub fn with<F>(&self, mut mutator: F) -> nix::Result<Registers<SyscallExit>>
-    where
-        F: FnMut(&mut Registers<SyscallExit>),
-    {
-        let mut regs = self.load()?;
-
-        mutator(&mut regs);
-
-        self.save(regs)
-    }
-
-    pub fn with_loaded<F>(
-        &self,
-        loaded: Registers<SyscallExit>,
-        mut mutator: F,
-    ) -> nix::Result<Registers<SyscallExit>>
-    where
-        F: FnMut(&mut Registers<SyscallExit>),
-    {
-        let mut regs = loaded;
-        mutator(&mut regs);
-        self.save_preloaded(regs)
+    fn sync_to_native(regs: &Registers<Self>, native: &mut NativeRegisters) {
+        native.sync_entry(regs);
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub struct RegistersLoader {
-    pub pid: Pid,
-    pub native: NativeRegistersLoader,
-    pub entry: SyscallEntryRegistersLoader,
-    pub exit: ExitRegistersLoader,
-}
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
+pub struct ExitStop;
 
-impl RegistersLoader {
-    pub fn load<S: SyscallBoundary>(&self) -> nix::Result<Registers<S>> {
-        Ok(S::from_native(self.native.load::<S>()?))
+impl StopKind for ExitStop {
+    fn from_native(native: NativeRegisters, loader: NativeRegistersLoader) -> Registers<Self> {
+        native.into_exit(loader)
     }
 
-    pub fn save<S: SyscallBoundary>(&self, regs: Registers<S>) -> nix::Result<Registers<S>> {
-        let mut native_regs = self.native.load::<S>()?;
-
-        S::sync_to_native(regs, &mut native_regs);
-
-        let saved_native = self.native.save(native_regs)?;
-
-        Ok(S::from_native(saved_native))
-    }
-
-    pub fn backup<S: SyscallBoundary>(&self) -> nix::Result<NativeRegistersBackup> {
-        self.native.backup::<S>()
-    }
-
-    pub fn with<S: SyscallBoundary, F>(&self, mut mutator: F) -> nix::Result<Registers<S>>
-    where
-        F: FnMut(&mut Registers<S>),
-    {
-        let mut regs = self.load::<S>()?;
-
-        mutator(&mut regs);
-
-        self.save::<S>(regs)
+    fn sync_to_native(regs: &Registers<Self>, native: &mut NativeRegisters) {
+        native.sync_exit(regs);
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-
-    #[test]
-    fn test_default_values() {
-        let entry_regs = Registers::<SyscallEntry>::default();
-        assert_eq!(entry_regs.result, Ok(0));
-
-        let exit_regs = Registers::<SyscallExit>::default();
-        assert_eq!(exit_regs.result, Ok(0));
-    }
-
     #[cfg(target_arch = "x86_64")]
     mod x86_64_tests {
-        use super::*;
+        use nix::unistd::Pid;
+
+        use crate::tracee::{
+            arch::NativeRegisters,
+            native::NativeRegistersLoader,
+            registers::{EntryStop, ExitStop, StopKind},
+        };
 
         fn create_mock_native_regs() -> NativeRegisters {
             NativeRegisters {
-                orig_rax: 1, // write syscall
-                rdi: 2,      // fd
-                rsi: 0x1000, // buf
-                rdx: 10,     // count
+                orig_rax: 1,
+                rdi: 2,
+                rsi: 0x1000,
+                rdx: 10,
                 r10: 0,
                 r8: 0,
                 r9: 0,
-                rax: 1, // return value (same as nr on entry usually)
+                rax: 1,
                 rip: 0x2000,
                 rsp: 0x3000,
                 ..Default::default()
             }
         }
 
-        #[test]
-        fn test_entry_roundtrip() {
-            let native = create_mock_native_regs();
+        fn dummy_loader() -> NativeRegistersLoader {
+            NativeRegistersLoader {
+                pid: Pid::from_raw(1),
+            }
+        }
 
-            // From Native -> Entry
-            let mut entry_regs = <SyscallEntry as SyscallBoundary>::from_native(native);
+        #[test]
+        fn test_from_native_entry() {
+            let native = create_mock_native_regs();
+            let entry_regs = native.into_entry(dummy_loader());
+
             assert_eq!(entry_regs.syscall.nr, 1);
             assert_eq!(entry_regs.syscall.args[0], 2);
             assert_eq!(entry_regs.syscall.args[1], 0x1000);
+            assert_eq!(entry_regs.syscall.args[2], 10);
             assert_eq!(entry_regs.state.pc, 0x2000);
+            assert_eq!(entry_regs.state.sp, 0x3000);
+        }
 
-            // Modify Entry
-            entry_regs.syscall.nr = 2; // open
-            entry_regs.syscall.args[0] = 0x4000; // path
-            entry_regs.state.pc = 0x2002;
+        #[test]
+        fn test_from_native_exit() {
+            let mut native = create_mock_native_regs();
+            native.rax = 50;
 
-            // Sync back -> Native
+            let exit_regs = native.into_exit(dummy_loader());
+
+            assert_eq!(exit_regs.result, Ok(50));
+            assert_eq!(exit_regs.syscall.nr, 1);
+            assert_eq!(exit_regs.state.pc, 0x2000);
+        }
+
+        #[test]
+        fn test_entry_sync_roundtrip() {
+            let native = create_mock_native_regs();
+            let entry_regs = native.into_entry(dummy_loader());
+
+            let mut modified = entry_regs;
+            modified.syscall.nr = 2;
+            modified.syscall.args[0] = 0x4000;
+            modified.state.pc = 0x2002;
+
             let mut synced_native = create_mock_native_regs();
-            <SyscallEntry as SyscallBoundary>::sync_to_native(entry_regs, &mut synced_native);
+            EntryStop::sync_to_native(&modified, &mut synced_native);
 
             assert_eq!(synced_native.orig_rax, 2);
             assert_eq!(synced_native.rdi, 0x4000);
             assert_eq!(synced_native.rip, 0x2002);
-            // rsi should be preserved from entry_regs (which carried over 0x1000)
             assert_eq!(synced_native.rsi, 0x1000);
         }
 
         #[test]
-        fn test_exit_roundtrip() {
+        fn test_exit_sync_roundtrip() {
             let mut native = create_mock_native_regs();
-            native.rax = 50; // Return value
+            native.rax = 50;
 
-            // From Native -> Exit
-            let mut exit_regs = <SyscallExit as SyscallBoundary>::from_native(native);
-            assert_eq!(exit_regs.result, Ok(50));
+            let exit_regs = native.into_exit(dummy_loader());
+            let mut modified = exit_regs;
+            modified.result = Ok(0);
+            modified.state.pc = 0x2005;
 
-            // Modify Exit
-            exit_regs.result = Ok(0); // Success
-            exit_regs.state.pc = 0x2005;
-
-            // Sync back -> Native
             let mut synced_native = create_mock_native_regs();
-            <SyscallExit as SyscallBoundary>::sync_to_native(exit_regs, &mut synced_native);
+            ExitStop::sync_to_native(&modified, &mut synced_native);
 
             assert_eq!(synced_native.rax, 0);
             assert_eq!(synced_native.rip, 0x2005);
@@ -343,65 +241,88 @@ mod tests {
 
     #[cfg(target_arch = "aarch64")]
     mod aarch64_tests {
-        use super::*;
+        use nix::unistd::Pid;
+
+        use crate::tracee::{
+            arch::NativeRegisters,
+            native::NativeRegistersLoader,
+            registers::{EntryStop, ExitStop, StopKind},
+        };
 
         fn create_mock_native_regs() -> NativeRegisters {
             let mut native = NativeRegisters::default();
-            native.regs[8] = 64; // write syscall
-            native.regs[0] = 2; // fd (arg0)
-            native.regs[1] = 0x1000; // buf
-            native.regs[2] = 10; // count
+            native.regs[8] = 64;
+            native.regs[0] = 2;
+            native.regs[1] = 0x1000;
+            native.regs[2] = 10;
             native.pc = 0x2000;
             native.sp = 0x3000;
-            native.orig_x0 = 2; // saved arg0
+            native.orig_x0 = 2;
             native
         }
 
-        #[test]
-        fn test_entry_roundtrip() {
-            let native = create_mock_native_regs();
+        fn dummy_loader() -> NativeRegistersLoader {
+            NativeRegistersLoader {
+                pid: Pid::from_raw(1),
+            }
+        }
 
-            // From Native -> Entry
-            let mut entry_regs = <SyscallEntry as SyscallBoundary>::from_native(native);
+        #[test]
+        fn test_from_native_entry() {
+            let native = create_mock_native_regs();
+            let entry_regs = native.into_entry(dummy_loader());
+
             assert_eq!(entry_regs.syscall.nr, 64);
             assert_eq!(entry_regs.syscall.args[0], 2);
             assert_eq!(entry_regs.syscall.args[1], 0x1000);
+            assert_eq!(entry_regs.syscall.args[2], 10);
+            assert_eq!(entry_regs.state.pc, 0x2000);
+            assert_eq!(entry_regs.state.sp, 0x3000);
+        }
 
-            // Modify Entry
-            entry_regs.syscall.nr = 56; // openat
-            entry_regs.syscall.args[0] = 0; // dirfd
-            entry_regs.state.pc = 0x2004;
+        #[test]
+        fn test_from_native_exit() {
+            let mut native = create_mock_native_regs();
+            native.regs[0] = 50;
 
-            // Sync back -> Native
+            let exit_regs = native.into_exit(dummy_loader());
+
+            assert_eq!(exit_regs.result, Ok(50));
+            assert_eq!(exit_regs.syscall.args[0], native.orig_x0);
+            assert_eq!(exit_regs.state.pc, 0x2000);
+        }
+
+        #[test]
+        fn test_entry_sync_roundtrip() {
+            let native = create_mock_native_regs();
+            let entry_regs = native.into_entry(dummy_loader());
+
+            let mut modified = entry_regs;
+            modified.syscall.nr = 56;
+            modified.syscall.args[0] = 0;
+            modified.state.pc = 0x2004;
+
             let mut synced_native = create_mock_native_regs();
-            <SyscallEntry as SyscallBoundary>::sync_to_native(entry_regs, &mut synced_native);
+            EntryStop::sync_to_native(&modified, &mut synced_native);
 
             assert_eq!(synced_native.regs[8], 56);
             assert_eq!(synced_native.regs[0], 0);
             assert_eq!(synced_native.pc, 0x2004);
-            // Check if orig_x0 was updated on entry sync
             assert_eq!(synced_native.orig_x0, 0);
         }
 
         #[test]
-        fn test_exit_roundtrip() {
+        fn test_exit_sync_roundtrip() {
             let mut native = create_mock_native_regs();
-            native.regs[0] = 50; // Return value in x0
+            native.regs[0] = 50;
 
-            // From Native -> Exit
-            let mut exit_regs = <SyscallExit as SyscallBoundary>::from_native(native);
-            assert_eq!(exit_regs.result, Ok(50));
+            let exit_regs = native.into_exit(dummy_loader());
+            let mut modified = exit_regs;
+            modified.result = Ok(0);
+            modified.state.pc = 0x2005;
 
-            // In AArch64 implementation, args[0] is restored from orig_x0 in into_exit
-            assert_eq!(exit_regs.syscall.args[0], native.orig_x0);
-
-            // Modify Exit
-            exit_regs.result = Ok(0); // Success
-            exit_regs.state.pc = 0x2005;
-
-            // Sync back -> Native
             let mut synced_native = create_mock_native_regs();
-            <SyscallExit as SyscallBoundary>::sync_to_native(exit_regs, &mut synced_native);
+            ExitStop::sync_to_native(&modified, &mut synced_native);
 
             assert_eq!(synced_native.regs[0], 0);
             assert_eq!(synced_native.pc, 0x2005);

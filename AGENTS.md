@@ -8,11 +8,13 @@ Modular Rust userspace container runtime for Android (Termux). Uses `ptrace` (SE
 src/main.rs → src/app.rs (CLI via clap)
              src/tracer/bootstrap.rs (fork, seize, execve)
              src/tracer/hypervisor.rs (ptrace event loop)
-             src/tracer/process.rs (SupervisedProcess, per-thread state)
+             src/tracer/thread.rs (TracedThread, per-thread state)
+             src/tracer/work_state.rs (WorkState, PathRewrite, PendingMmapInjection)
+             src/tracer/process_env.rs (ProcessEnvironment, shared across threads)
              src/tracer/vfs/ (path resolution, CoW overlay)
              src/tracer/syscalls.rs (auto-resolve rule table per Sysno)
              src/tracer/seccomp.rs (BPF filter generation)
-             src/tracee/process.rs (low-level ptrace: regs, memory)
+             src/tracee/thread.rs (low-level ptrace: regs, memory)
              src/tracee/memory/ (process_vm_readv/writev, buffer mgmt)
              src/tracee/arch/ (x86_64, aarch64 register layouts)
              src/config/ (Config, Verbose)
@@ -22,14 +24,11 @@ src/main.rs → src/app.rs (CLI via clap)
 
 | Type | File | Role |
 |------|------|------|
-| `Hypervisor` | `tracer/hypervisor.rs` | Event loop. `HashMap<Pid, SupervisedProcess>`. |
-| `SupervisedProcess` | `tracer/process.rs` | One per thread. Holds `TraceeProcess`, `Arc<RefCell<ProcessEnvironment>>`, `WorkState`. |
-| `ProcessEnvironment` | `tracer/process.rs` | Per-process (shared across threads): cwd, fd table, scratch area, `in_group_stop`. |
-| `WorkState` | `tracer/process.rs` | Per-thread transient state: pending rewrites, mmap injections, signals, `ResumeMode`. |
-| `ResumeMode` | `tracer/process.rs` | `Cont` / `Syscall` / `Listen` (PTRACE_LISTEN for group-stop). |
-| `ProcessRetention` | `tracer/process.rs` | `Resume(mode, signal)` or `Exited`. |
-| `SyscallStopKind` | `tracer/process.rs` | `Seccomp` / `Entry` / `Exit`. |
-| `TraceeProcess` | `tracee/process.rs` | Low-level: pid, registers, memory, syscall info. |
+| `Hypervisor` | `tracer/hypervisor.rs` | Event loop. `HashMap<Pid, TracedThread>`. |
+| `TracedThread` | `tracer/thread.rs` | One per thread. Holds `TraceeThread`, `Arc<RefCell<ProcessEnvironment>>`, `WorkState`. |
+| `ProcessEnvironment` | `tracer/process_env.rs` | Per-process (shared across threads): cwd, fd table, scratch area. |
+| `WorkState` | `tracer/work_state.rs` | Per-thread transient state: pending rewrites, mmap injections, signals, group-stop/tracing flags. |
+| `TraceeThread` | `tracee/thread.rs` | Low-level: pid, registers, memory, syscall info. |
 | `VFS` | `tracer/vfs/mod.rs` | Mount stack (`Vec<MountEntry>`), path resolution, CoW. |
 | `MountEntry` | `tracer/vfs/mod.rs` | `host_path`, `guest_path`, `MountMode` (ReadOnly/ReadWrite/WorkDir), `anchor`. |
 | `FsOp` | `tracer/vfs/mod.rs` | Read/Write/Delete/Mkdir/CopyUp/CheckWrite. |

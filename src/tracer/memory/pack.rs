@@ -1,11 +1,9 @@
 use std::{ffi::CString, io, iter};
 
+use util::ffi::{IntoCString, IntoCStrings};
 use util::mem::{WORD_SIZE, stack_align, word_align};
 
-use crate::tracee::{
-    memory::{RemoteBuffer, writer::TraceeMemoryWriter},
-    process::TraceeProcess,
-};
+use crate::tracee::memory::{RemoteBuffer, TraceeMemory, writer::TraceeMemoryWriter};
 
 #[derive(Default, Debug, Clone, Copy, Eq, PartialEq, Hash)]
 pub struct PackedCommandInvocation {
@@ -24,15 +22,9 @@ pub struct CommandInvocationPacker {
 impl CommandInvocationPacker {
     pub fn new(cmd: String, args: Vec<String>, env: Vec<String>) -> io::Result<Self> {
         Ok(Self {
-            cmd: CString::new(cmd)?,
-            args: args
-                .into_iter()
-                .map(CString::new)
-                .collect::<Result<Vec<_>, _>>()?,
-            env: env
-                .into_iter()
-                .map(CString::new)
-                .collect::<Result<Vec<_>, _>>()?,
+            cmd: cmd.into_c_string_io()?,
+            args: args.into_c_strings_io()?,
+            env: env.into_c_strings_io()?,
         })
     }
 
@@ -64,14 +56,14 @@ impl CommandInvocationPacker {
     pub fn pack_into(
         &self,
         dest_addr: u64,
-        tracee: TraceeProcess,
+        memory: TraceeMemory,
     ) -> io::Result<PackedCommandInvocation> {
         let mut index_table_writer = TraceeMemoryWriter::new(
-            tracee.memory,
+            memory,
             RemoteBuffer::new(dest_addr, self.index_table_size()),
         );
         let mut string_area_writer = TraceeMemoryWriter::new(
-            tracee.memory,
+            memory,
             RemoteBuffer::new(
                 dest_addr + self.index_table_size() as u64,
                 self.string_area_size(),
@@ -113,8 +105,6 @@ impl CommandInvocationPacker {
 
 #[cfg(test)]
 mod tests {
-    use nix::unistd::Pid;
-
     use super::*;
 
     #[test]
@@ -233,10 +223,10 @@ mod tests {
         let size = packer.required_size();
         let buffer = vec![0u8; size];
         let dest_addr = buffer.as_ptr() as u64;
-        let tracee = TraceeProcess::new(Pid::this());
+        let tracee_memory = TraceeMemory::my();
 
         let packed = packer
-            .pack_into(dest_addr, tracee)
+            .pack_into(dest_addr, tracee_memory)
             .expect("pack_into failed");
 
         // Verify cmd
@@ -274,10 +264,10 @@ mod tests {
         let size = packer.required_size();
         let buffer = vec![0u8; size];
         let dest_addr = buffer.as_ptr() as u64;
-        let tracee = TraceeProcess::new(Pid::this());
+        let tracee_memory = TraceeMemory::my();
 
         let packed = packer
-            .pack_into(dest_addr, tracee)
+            .pack_into(dest_addr, tracee_memory)
             .expect("pack_into failed");
 
         // Individual strings are always 8-byte aligned for efficiency

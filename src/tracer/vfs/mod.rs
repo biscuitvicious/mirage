@@ -1,20 +1,28 @@
 mod cache;
 
-use cache::{CacheKey, ResolutionCache, ResolutionFingerprint};
 use lru::LruCache;
-use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
-use std::ffi::{OsStr, OsString};
-use std::fs::{self, File, OpenOptions, create_dir, read_dir, remove_file};
-use std::io;
-use std::num::NonZeroUsize;
-use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::MetadataExt;
-use std::path::{Component, Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
-use tracing::{debug, error, trace, warn};
+use std::{
+    cell::RefCell,
+    collections::{HashMap, HashSet},
+    ffi::{OsStr, OsString},
+    fmt::Debug,
+    fs::{self, File, OpenOptions, create_dir, read_dir, remove_file},
+    io,
+    num::NonZeroUsize,
+    ops::{Deref, DerefMut},
+    os::unix::{ffi::OsStrExt, fs::MetadataExt},
+    path::{Component, Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+};
+use tracing::{Level, debug, error, instrument, trace, warn};
+
+use util::ffi::IntoCString;
 use util::mem::word_align;
+
+use cache::{CacheKey, ResolutionCache, ResolutionFingerprint};
 
 /// Bundles mutable state threaded through the recursive resolution loop.
 /// Keeps function signatures manageable while allowing the resolver to
@@ -91,6 +99,44 @@ pub struct ResolutionResult {
     pub is_mount_transformed: bool,
 }
 
+/// A raw pointer wrapper that provides `Deref`/`DerefMut` access to a `VFS`.
+///
+/// Safe because the tracer is strictly single-threaded — the `VFS` is owned by the
+/// `Hypervisor` and outlives all `TracedThread`s. The pointer is created at
+/// `TracedThread` construction and never stored beyond the hypervisor's lifetime.
+pub struct VfsRef(*mut VFS);
+
+impl VfsRef {
+    pub fn new(vfs: &mut VFS) -> Self {
+        Self(vfs as *mut VFS)
+    }
+}
+
+impl Deref for VfsRef {
+    type Target = VFS;
+    fn deref(&self) -> &Self::Target {
+        unsafe { &*self.0 }
+    }
+}
+
+impl DerefMut for VfsRef {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        unsafe { &mut *self.0 }
+    }
+}
+
+impl Clone for VfsRef {
+    fn clone(&self) -> Self {
+        Self(self.0)
+    }
+}
+
+impl Debug for VfsRef {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VfsRef").finish_non_exhaustive()
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct VFS {
     pub mounts: Vec<MountEntry>,
@@ -123,9 +169,9 @@ pub struct ReaddirSession {
     pub cwd: PathBuf,
 }
 
-pub fn normalize_path(path: &Path) -> PathBuf {
+pub fn normalize_path(path: impl AsRef<Path>) -> PathBuf {
     let mut components = Vec::new();
-    for component in path.components() {
+    for component in path.as_ref().components() {
         match component {
             Component::Prefix(_) => {}
             Component::RootDir => components.clear(),
@@ -189,8 +235,10 @@ impl VFS {
         let normalized_host = normalize_path(&host_path);
         let normalized_guest = normalize_path(&guest_path);
         debug!(
-            host_path = ?normalized_host,
-            guest_path = ?normalized_guest,
+            ?host_path,
+            ?normalized_host,
+            ?guest_path,
+            ?normalized_guest,
             mode = ?mode,
             "Adding mount"
         );
@@ -208,10 +256,9 @@ impl VFS {
             if ancestor == Path::new("/") || ancestor.as_os_str().is_empty() {
                 break;
             }
+
             self.mount_ancestors.insert(ancestor.clone());
         }
-
-        debug!(total_mounts = self.mounts.len(), "Total mounts after add");
     }
 
     /// Check if a guest path is within any mount stack (i.e., it's a virtualized path)
@@ -253,8 +300,8 @@ impl VFS {
         false
     }
 
+    #[instrument(level = Level::TRACE, skip(self))]
     fn find_mount_stack(&self, guest_path: &Path) -> Option<(PathBuf, Vec<&MountEntry>)> {
-        debug!(guest_path = ?guest_path, "find_mount_stack called");
         trace!(available_mounts = self.mounts.len(), "Available mounts");
         for (i, m) in self.mounts.iter().enumerate() {
             trace!(mount_index = i, guest_path = ?m.guest_path, "Mount info");
@@ -309,14 +356,14 @@ impl VFS {
                 .iter()
                 .filter(|m| m.guest_path == prefix)
                 .collect();
-            debug!(
+            trace!(
                 prefix = ?prefix,
                 stack_len = stack.len(),
                 "Mount stack matches"
             );
             Some((prefix, stack))
         } else {
-            debug!(guest_path = ?guest_path, "No mount stack matches");
+            debug!(?guest_path, "No mount stack matches");
             None
         }
     }
@@ -427,6 +474,7 @@ impl VFS {
     /// TODO: Refactor `resolve` to be side-effect free. Currently, it performs CoW and resurrection
     /// during resolution if `op` implies mutation. This can lead to unintended filesystem changes
     /// if resolution is called speculatively or fails later.
+    #[instrument(level = Level::DEBUG, skip(self))]
     pub fn resolve(
         &self,
         guest_path: &Path,
@@ -434,7 +482,7 @@ impl VFS {
         symlinks: Symlinks,
         cwd: &Path,
     ) -> io::Result<ResolutionResult> {
-        let normalized = normalize_path(&cwd.join(guest_path));
+        let normalized = normalize_path(cwd.join(guest_path));
 
         let key = CacheKey {
             guest_path: normalized.clone(),
@@ -471,7 +519,7 @@ impl VFS {
             return Err(io::Error::from_raw_os_error(libc::ENAMETOOLONG));
         }
 
-        let current_guest = normalize_path(&cwd.join(guest_path));
+        let current_guest = normalize_path(cwd.join(guest_path));
 
         const MAX_SYMLINKS: usize = 40;
         const MAX_DEPTH: usize = 255;
@@ -819,11 +867,11 @@ impl VFS {
                 for low in lowers.iter().rev() {
                     let sub = sub_path_slice(&sub_components[..i + 1]);
                     let candidate = low.host_path.join(&sub);
-                    debug!(?candidate, "Checking lower layer");
+                    trace!(?candidate, "Checking lower layer");
                     if candidate.symlink_metadata().is_ok() {
                         next_lower = candidate.clone();
                         ctx.fingerprint.record(&candidate);
-                        debug!(host_path = ?next_lower, "Found in lower layer");
+                        trace!(host_path = ?next_lower, "Found in lower layer");
                         break;
                     }
                 }
@@ -1142,7 +1190,7 @@ impl VFS {
         }
     }
 
-    pub fn mask_path(&self, host_path: &Path) -> Option<PathBuf> {
+    pub fn mask_path(&self, host_path: impl AsRef<Path>) -> Option<PathBuf> {
         let mut best_match: Option<(&MountEntry, PathBuf)> = None;
         let host_path = normalize_path(host_path);
 
@@ -1826,8 +1874,7 @@ impl VFS {
                 // reconcile changes that happened after the directory was opened.
                 // This matches the semantics of readdir on any filesystem.
 
-                let mut name_bytes = entry.name.clone().into_bytes();
-                name_bytes.push(0);
+                let name_bytes = entry.name.into_c_string_io()?.into_bytes_with_nul();
 
                 let raw_reclen = 8 + 8 + 2 + 1 + name_bytes.len();
                 let reclen = word_align(raw_reclen);
@@ -1887,10 +1934,27 @@ impl VFS {
         self.readdir_sessions.borrow_mut().remove(&key);
     }
 
-    pub fn close_all_sessions_for_tgid(&self, tgid: i32) {
+    pub fn close_readdir_sessions_for_tgid(&self, tgid: i32) {
         self.readdir_sessions
             .borrow_mut()
             .retain(|key, _| key.tgid != tgid);
+    }
+}
+
+pub fn map_to_nix_errno(e: &std::io::Error) -> nix::errno::Errno {
+    nix::errno::Errno::from_raw(map_vfs_error(e))
+}
+
+pub fn map_vfs_error(e: &std::io::Error) -> i32 {
+    match e.kind() {
+        io::ErrorKind::NotFound => libc::ENOENT,
+        io::ErrorKind::PermissionDenied => libc::EACCES,
+        io::ErrorKind::AlreadyExists => libc::EEXIST,
+        io::ErrorKind::ReadOnlyFilesystem => libc::EROFS,
+        _ => e.raw_os_error().unwrap_or_else(|| {
+            warn!("VFS error without raw OS error: {}", e);
+            libc::EIO
+        }),
     }
 }
 

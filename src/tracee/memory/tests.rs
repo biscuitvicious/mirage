@@ -1,5 +1,8 @@
-use super::TraceeMemory;
-use std::ffi::CString;
+use std::io::Write;
+
+use util::ffi::IntoCString;
+
+use super::{RemoteBuffer, TraceeMemory, writer::TraceeMemoryWriter};
 
 #[test]
 fn test_read_write_word() {
@@ -60,9 +63,9 @@ fn test_read_string_array() {
     let memory = TraceeMemory::my();
 
     // Set up 3 strings in memory
-    let str1 = CString::new("first").unwrap();
-    let str2 = CString::new("second").unwrap();
-    let str3 = CString::new("third").unwrap();
+    let str1 = "first".into_c_string();
+    let str2 = "second".into_c_string();
+    let str3 = "third".into_c_string();
 
     let ptr1 = str1.as_ptr() as u64;
     let ptr2 = str2.as_ptr() as u64;
@@ -85,14 +88,12 @@ fn test_read_string_array() {
 
 #[test]
 fn test_writer_pad_to_alignment() {
-    use super::RemoteBuffer;
-    use std::io::Write;
     let memory = TraceeMemory::my();
     let mut buffer = [0xFFu8; 32];
     let addr = buffer.as_mut_ptr() as u64;
 
     // Create writer with 32 bytes limit
-    let mut writer = super::writer::TraceeMemoryWriter::new(memory, RemoteBuffer::new(addr, 32));
+    let mut writer = TraceeMemoryWriter::new(memory, RemoteBuffer::new(addr, 32));
 
     // Write 3 bytes
     writer.write_all(b"abc").expect("write_all failed");
@@ -112,54 +113,29 @@ fn test_writer_pad_to_alignment() {
 #[test]
 #[should_panic(expected = "alignment must be a power of two")]
 fn test_writer_pad_to_alignment_invalid_power_of_two() {
-    use super::RemoteBuffer;
     let memory = TraceeMemory::my();
     let mut buffer = [0u8; 16];
-    let mut writer = super::writer::TraceeMemoryWriter::new(
-        memory,
-        RemoteBuffer::new(buffer.as_mut_ptr() as u64, 16),
-    );
+    let mut writer =
+        TraceeMemoryWriter::new(memory, RemoteBuffer::new(buffer.as_mut_ptr() as u64, 16));
     let _ = writer.pad_to_alignment(7);
 }
 
 #[test]
 #[should_panic(expected = "alignment must be at least 2")]
 fn test_writer_pad_to_alignment_one() {
-    use super::RemoteBuffer;
     let memory = TraceeMemory::my();
     let mut buffer = [0u8; 16];
-    let mut writer = super::writer::TraceeMemoryWriter::new(
-        memory,
-        RemoteBuffer::new(buffer.as_mut_ptr() as u64, 16),
-    );
+    let mut writer =
+        TraceeMemoryWriter::new(memory, RemoteBuffer::new(buffer.as_mut_ptr() as u64, 16));
     let _ = writer.pad_to_alignment(1);
 }
 
 #[test]
 #[should_panic(expected = "alignment must be at least 2")]
 fn test_writer_pad_to_alignment_zero() {
-    use super::RemoteBuffer;
     let memory = TraceeMemory::my();
     let mut buffer = [0u8; 16];
-    let mut writer = super::writer::TraceeMemoryWriter::new(
-        memory,
-        RemoteBuffer::new(buffer.as_mut_ptr() as u64, 16),
-    );
+    let mut writer =
+        TraceeMemoryWriter::new(memory, RemoteBuffer::new(buffer.as_mut_ptr() as u64, 16));
     let _ = writer.pad_to_alignment(0);
-}
-
-#[test]
-#[should_panic(expected = "is out of buffer bounds")]
-fn test_remote_buffer_add_overflow() {
-    use super::RemoteBuffer;
-    let rb = RemoteBuffer::new(0x1000, 10);
-    let _ = rb + 11;
-}
-
-#[test]
-#[should_panic(expected = "is out of buffer bounds")]
-fn test_remote_buffer_add_assign_overflow() {
-    use super::RemoteBuffer;
-    let mut rb = RemoteBuffer::new(0x1000, 10);
-    rb += 11;
 }

@@ -3,94 +3,118 @@ use duct::cmd;
 use std::{
     collections::HashMap,
     env,
+    fs::File,
+    io::Write,
     iter::chain,
     path::{Path, PathBuf},
 };
 
 use crate::{
-    TestHelper,
+    Gauntlet, GauntletTemp,
     mount::Mount,
     output::{CommandResultInspector, CommandStatusInspector, OutputInspector},
 };
 
 pub struct CommandInvocation<'a> {
-    pub run_tmp_dir: PathBuf,
+    pub tmp_dir: &'a GauntletTemp,
     pub mirage_cmd_path: PathBuf,
-    pub exec: Exec,
-    pub mounts: Vec<&'a Mount>,
+    pub mounts: Vec<Mount>,
+    pub lazytail_name: Option<String>,
+    pub envs: HashMap<String, String>,
 }
 
 impl<'a> CommandInvocation<'a> {
-    pub fn new(
-        run_tmp_dir: PathBuf,
-        mirage_cmd_path: PathBuf,
-        exec: Exec,
-        mounts: Vec<&'a Mount>,
-    ) -> Self {
-        Self {
-            run_tmp_dir,
-            mirage_cmd_path,
-            exec,
-            mounts,
-        }
-    }
+    pub fn run(self, exec: Exec<'a>) -> CommandStatusInspector<'a> {
+        let run_tmp_dir = self.tmp_dir.create_run_dir();
 
-    pub fn run(self) -> CommandStatusInspector<'a> {
         let bin_path = self.mirage_cmd_path.to_owned();
-        let args = self.build_cmd_args();
 
-        let stdout_path = self.run_tmp_dir.join("stdout.txt");
-        let stderr_path = self.run_tmp_dir.join("stderr.txt");
+        let args = self.build_cmd_args(&exec);
 
-        let default_log_path = self.run_tmp_dir.join("mirage.log");
+        let default_log_path = run_tmp_dir.join("mirage.log");
 
-        let env = self.build_cmd_env_vars(default_log_path);
+        let env = self.build_cmd_env_vars(&exec, default_log_path);
 
-        let cmd = cmd(&bin_path, &args)
+        /*
+        // WIP lazytail integration:
+        if let Some(lazytail_name) = self.lazytail_name.as_ref() {
+            let log_path = PathBuf::from(&env[MIRAGE_LOG_FILE]);
+
+            // Pre-create the log file so tail -f can find it immediately
+            OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&log_path)
+                .expect("Failed to pre-create log file");
+
+            let _lazytail_handle = cmd!("tail", "-f", &log_path)
+                .pipe(cmd!("lazytail", "-n", lazytail_name))
+                .start()
+                .expect("Failed to start lazytail piping");
+        }
+        */
+
+        let output = cmd(&bin_path, &args)
             .full_env(&env)
-            .stdout_path(&stdout_path)
-            .stderr_path(&stderr_path);
-
-        let output = cmd
+            .stdout_capture()
+            .stderr_capture()
             .unchecked()
             .run()
             .with_context(|| format!("Failed to start {}", bin_path.display()))
             .unwrap();
 
+        let stdout_path = run_tmp_dir.join("stdout.txt");
+        File::create(&stdout_path)
+            .expect("Should create stdout file")
+            .write_all(&output.stdout)
+            .expect("Should write stdout contents");
+
+        let stderr_path = run_tmp_dir.join("stderr.txt");
+        File::create(&stderr_path)
+            .expect("Should create stderr file")
+            .write_all(&output.stderr)
+            .expect("Should write stderr contents");
+
         self.build_cmd_run_result(
             bin_path,
             args,
             env,
+            exec,
             stdout_path,
             stderr_path,
             output.status.code(),
         )
     }
 
-    fn build_cmd_args(&self) -> Vec<String> {
+    fn build_cmd_args(&self, exec: &'a Exec<'a>) -> Vec<String> {
         let mut args = Vec::new();
 
-        let mount_specs =
-            chain(self.mounts.clone(), &self.exec.mounts).flat_map(|mnt| mnt.cmd_mnt_arg_specs());
+        let mount_specs_args =
+            chain(&self.mounts, &exec.mounts).flat_map(|mnt| mnt.cmd_mnt_arg_specs());
 
-        for mount_spec in mount_specs {
+        for mount_spec in mount_specs_args {
             args.push("-b".to_string());
             args.push(mount_spec);
         }
 
-        args.push(self.exec.cmd.to_owned());
-        for arg in &self.exec.args {
-            args.push(arg.to_owned());
-        }
+        args.push(exec.cmd.to_owned());
+        args.extend(exec.args.to_owned());
 
         args
     }
 
-    fn build_cmd_env_vars(&self, default_log_path: PathBuf) -> HashMap<String, String> {
+    fn build_cmd_env_vars(
+        &self,
+        exec: &'a Exec<'a>,
+        default_log_path: PathBuf,
+    ) -> HashMap<String, String> {
         let mut env_vars = env::vars()
             .filter(|(k, v)| {
                 !v.trim().is_empty()
-                    && (k == RUST_LOG || k == MIRAGE_LOG_FILE || k == RUST_BACKTRACE)
+                    && (k == RUST_LOG
+                        || k == MIRAGE_LOG_FILE
+                        || k == RUST_BACKTRACE
+                        || k == MIRAGE_SECCOMP)
             })
             .collect::<HashMap<_, _>>();
 
@@ -104,6 +128,9 @@ impl<'a> CommandInvocation<'a> {
 
         env_vars.entry(RUST_BACKTRACE.into()).or_insert("1".into());
 
+        env_vars.extend(self.envs.to_owned());
+        env_vars.extend(exec.envs.to_owned());
+
         env_vars
     }
 
@@ -112,6 +139,7 @@ impl<'a> CommandInvocation<'a> {
         bin: PathBuf,
         args: Vec<String>,
         envs: HashMap<String, String>,
+        exec: Exec<'a>,
         stdout_path: PathBuf,
         stderr_path: PathBuf,
         exit_code: Option<i32>,
@@ -125,11 +153,11 @@ impl<'a> CommandInvocation<'a> {
         let log_path = PathBuf::from(envs[MIRAGE_LOG_FILE].clone());
 
         let result = CommandResultInspector {
-            exec: self.exec,
             mounts: self.mounts,
             envs,
             command: bin_filename,
             args,
+            exec: exec,
             exit_code,
             stdout: OutputInspector::new("STDOUT", stdout_path),
             stderr: OutputInspector::new("STDERR", stderr_path),
@@ -143,58 +171,77 @@ impl<'a> CommandInvocation<'a> {
 const RUST_LOG: &str = "RUST_LOG";
 const DEFAULT_RUST_LOG: &str = "info";
 const MIRAGE_LOG_FILE: &str = "MIRAGE_LOG_FILE";
+const MIRAGE_SECCOMP: &str = "MIRAGE_SECCOMP";
 const RUST_BACKTRACE: &str = "RUST_BACKTRACE";
 
 #[derive(Clone, Debug)]
-pub struct Exec {
+pub struct Exec<'a> {
+    pub runner: &'a Gauntlet<'a>,
     pub cmd: String,
     pub args: Vec<String>,
     pub mounts: Vec<Mount>,
+    pub envs: HashMap<String, String>,
 }
 
-impl Exec {
-    pub fn cmd(bin: impl AsRef<str>, args: Vec<impl AsRef<str>>) -> Self {
+impl<'a> Exec<'a> {
+    pub fn cmd(runner: &'a Gauntlet, bin: impl AsRef<str>) -> Self {
         Self {
-            mounts: Vec::new(),
+            runner,
             cmd: bin.as_ref().into(),
-            args: args.into_iter().map(|a| a.as_ref().to_string()).collect(),
+            args: Vec::new(),
+            mounts: Vec::new(),
+            envs: HashMap::new(),
         }
     }
 
-    pub fn sh(script: impl AsRef<str>) -> Self {
-        Self::cmd("/bin/sh", vec!["-c", script.as_ref()])
+    pub fn sh(runner: &'a Gauntlet, script: impl AsRef<str>) -> Self {
+        Self::cmd(runner, "/bin/sh").args(&["-c", script.as_ref()])
     }
 
-    pub fn helper_sh(test_helper: &TestHelper, args: impl AsRef<str>) -> Self {
-        let mount = test_helper
-            .mount()
-            .context("Should have test helper mount")
-            .unwrap();
-
-        let script = format!(
-            "{} {}",
-            mount.mount_point.to_string_lossy().as_ref(),
-            args.as_ref()
-        );
-
-        Self::sh(&script).with_mounts(vec![mount])
+    pub fn arg(mut self, arg: impl AsRef<str>) -> Self {
+        self.args.push(arg.as_ref().to_string());
+        self
     }
 
-    pub fn helper_cmd(test_helper: &TestHelper, args: &[impl AsRef<str>]) -> Self {
-        let mount = test_helper
-            .mount()
-            .context("Should have test helper mount")
-            .unwrap();
-
-        Self::cmd(
-            mount.mount_point.to_string_lossy().as_ref(),
-            args.iter().map(|a| a.as_ref()).collect(),
-        )
-        .with_mounts(vec![mount])
+    pub fn arg_pair(self, arg: impl AsRef<str>, val: impl AsRef<str>) -> Self {
+        self.arg(arg).arg(val)
     }
 
-    pub fn with_mounts(mut self, mounts: Vec<Mount>) -> Self {
+    pub fn args(mut self, args: &[impl AsRef<str>]) -> Self {
+        self.args
+            .extend(args.into_iter().map(|s| s.as_ref().to_string()));
+        self
+    }
+
+    pub fn mount(mut self, mount: Mount) -> Self {
+        self.mounts.push(mount);
+        self
+    }
+
+    pub fn mounts(mut self, mounts: Vec<Mount>) -> Self {
         self.mounts.extend(mounts);
         self
+    }
+
+    pub fn env(mut self, key: impl Into<String>, val: impl Into<String>) -> Self {
+        self.envs.insert(key.into(), val.into());
+        self
+    }
+
+    pub fn envs(
+        mut self,
+        envs: impl IntoIterator<Item = (impl Into<String>, impl Into<String>)>,
+    ) -> Self {
+        self.envs
+            .extend(envs.into_iter().map(|(k, v)| (k.into(), v.into())));
+        self
+    }
+
+    pub fn disable_seccomp(self) -> Exec<'a> {
+        self.env("MIRAGE_SECCOMP", "0")
+    }
+
+    pub fn run(self) -> CommandStatusInspector<'a> {
+        self.runner.mirage().run(self)
     }
 }

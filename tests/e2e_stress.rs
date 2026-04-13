@@ -38,6 +38,11 @@ static GAUNTLET_ENV: LazyLock<GauntletEnv> = LazyLock::new(|| {
 #[case::host_overlay(Gauntlet::host_overlay(&GAUNTLET_ENV))]
 #[case::alpine_bind(Gauntlet::alpine_bind(&GAUNTLET_ENV))]
 #[case::alpine_overlay(Gauntlet::alpine_overlay(&GAUNTLET_ENV))]
+#[case::host_passthru_no_seccomp(Gauntlet::host_passthru(&GAUNTLET_ENV).without_seccomp())]
+#[case::host_bind_no_seccomp(Gauntlet::host_bind(&GAUNTLET_ENV).without_seccomp())]
+#[case::host_overlay_no_seccomp(Gauntlet::host_overlay(&GAUNTLET_ENV).without_seccomp())]
+#[case::alpine_bind_no_seccomp(Gauntlet::alpine_bind(&GAUNTLET_ENV).without_seccomp())]
+#[case::alpine_overlay_no_seccomp(Gauntlet::alpine_overlay(&GAUNTLET_ENV).without_seccomp())]
 fn gauntlet_test(#[case] gauntlet: Gauntlet) {}
 
 /// Number of concurrent workers for stress testing.
@@ -100,7 +105,7 @@ fn test_stress_heavy_filesystem(#[case] gauntlet: Gauntlet) -> Result<()> {
         .replace("{STRESS_WORKERS}", &STRESS_WORKERS.to_string())
         .replace("{NUM_BASE_FILES}", &NUM_BASE_FILES.to_string());
 
-    gauntlet.sh(&script).ok();
+    gauntlet.sh(&script).run().ok();
 
     let overlay = gauntlet.overlay("/work");
 

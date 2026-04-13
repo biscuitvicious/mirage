@@ -1,0 +1,160 @@
+use std::{
+    cell::RefCell,
+    collections::{HashMap, HashSet},
+    ops::RangeInclusive,
+    path::PathBuf,
+    sync::Arc,
+};
+
+use nix::unistd::Pid;
+
+use super::memory::scratch::TracerScratchArea;
+
+/// Per-process environment shared by all threads in a thread group.
+///
+/// Holds persistent state that is shared across threads via `Arc<RefCell<ProcessEnvironment>>`.
+/// This mirrors Linux semantics where `CLONE_FS` shares CWD and `CLONE_FILES` shares the
+/// FD table.
+///
+/// # Design Decisions
+///
+/// - **`Arc<RefCell<...>>`**: The tracer is single-threaded, so `RefCell` is sufficient
+///   (no `Mutex` needed). `Arc` enables shared ownership between parent and child threads.
+/// - **Fork vs thread**: On fork, a deep copy is created via `inherit_from()`. On thread
+///   clone (`CLONE_THREAD`), the same `Arc` is cloned — all threads share the same env.
+/// - **What's NOT here**: Per-syscall working state lives in `WorkState`, not here.
+#[derive(Debug)]
+pub struct ProcessEnvironment {
+    /// Current working directory from the guest's perspective.
+    pub cwd: PathBuf,
+    /// Maps FD numbers to guest paths for directory FDs. Used to resolve dirfd arguments
+    /// in `*at` syscalls without hitting procfs.
+    pub fd_paths: HashMap<u64, PathBuf>,
+    /// Set of FDs that are synthetic (created by Mirage for virtual ancestors).
+    /// These FDs don't correspond to real kernel FDs and must be handled specially.
+    pub synthetic_fds: HashSet<u64>,
+    /// Tracer scratch area: an mmap'd region in the tracee's address space used for
+    /// path rewriting and other memory operations. Shared across threads because
+    /// `CLONE_VM` means they share the same address space.
+    pub scratch_area: Option<TracerScratchArea>,
+    pub pending_scratch_area: Option<Pid>,
+    /// Whether the CWD has been explicitly modified by this process.
+    /// Used to prevent late parent state inheritance from overwriting a child's changes
+    /// in the fork/clone race condition.
+    pub cwd_dirty: bool,
+    /// Tracks FDs that have been modified (opened, closed, duped) by this process.
+    /// Used to prevent late parent state inheritance from overwriting a child's changes.
+    pub fd_dirty: HashSet<u64>,
+    /// Merged ranges of dirty FDs for efficient close_range handling.
+    pub fd_dirty_ranges: Vec<RangeInclusive<u64>>,
+}
+
+impl Default for ProcessEnvironment {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ProcessEnvironment {
+    pub fn new() -> Self {
+        ProcessEnvironment {
+            cwd: PathBuf::from("/"),
+            fd_paths: HashMap::new(),
+            synthetic_fds: HashSet::new(),
+            scratch_area: None,
+            pending_scratch_area: None,
+            cwd_dirty: false,
+            fd_dirty: HashSet::new(),
+            fd_dirty_ranges: Vec::new(),
+        }
+    }
+
+    pub fn is_fd_dirty(&self, fd: u64) -> bool {
+        self.fd_dirty.contains(&fd) || self.fd_dirty_ranges.iter().any(|r| r.contains(&fd))
+    }
+
+    pub fn add_dirty_range(&mut self, first: u64, last: u64) {
+        if first > last {
+            return;
+        }
+
+        if last == u64::MAX {
+            return;
+        }
+
+        let mut new_range = first..=last;
+
+        let mut i = 0;
+        while i < self.fd_dirty_ranges.len() {
+            let r = &self.fd_dirty_ranges[i];
+
+            let r_end_plus_1 = r.end().checked_add(1);
+            let new_range_end_plus_1 = new_range.end().checked_add(1);
+
+            let ranges_overlap = *new_range.start() <= *r.end() && *new_range.end() >= *r.start();
+
+            let overlap_or_adjacent = ranges_overlap
+                || r_end_plus_1.is_some_and(|val| *new_range.start() == val)
+                || new_range_end_plus_1.is_some_and(|val| *r.start() == val);
+
+            if overlap_or_adjacent {
+                let start = std::cmp::min(*new_range.start(), *r.start());
+                let end = std::cmp::max(*new_range.end(), *r.end());
+                new_range = start..=end;
+                self.fd_dirty_ranges.remove(i);
+            } else {
+                i += 1;
+            }
+        }
+
+        self.fd_dirty_ranges.push(new_range);
+
+        if self.fd_dirty_ranges.len() > 16 {
+            self.fd_dirty_ranges.sort_by_key(|r| *r.start());
+            let mut new_ranges = Vec::with_capacity(self.fd_dirty_ranges.len());
+            if let Some(first_r) = self.fd_dirty_ranges.first().cloned() {
+                let mut current = first_r;
+                for next in self.fd_dirty_ranges.iter().skip(1) {
+                    let current_end_plus_1 = current.end().checked_add(1);
+                    if current_end_plus_1.is_some_and(|val| *next.start() <= val) {
+                        current = *current.start()..=std::cmp::max(*current.end(), *next.end());
+                    } else {
+                        new_ranges.push(current);
+                        current = next.clone();
+                    }
+                }
+                new_ranges.push(current);
+            }
+            self.fd_dirty_ranges = new_ranges;
+        }
+    }
+
+    /// Creates a deep copy of the environment for a forked child.
+    ///
+    /// Only persistent state (CWD, FD paths, synthetic FDs, scratch area) is inherited.
+    /// Dirty tracking is reset so the child can establish its own modification history.
+    ///
+    /// Returns an `Arc<RefCell<Self>>` ready to be assigned to the child's
+    /// `TracedThread.env` field — or shared via `Arc::clone()` for threads.
+    ///
+    /// # Safety Note
+    ///
+    /// `Arc<RefCell<Self>>` is not `Send + Sync` because `RefCell` is not thread-safe.
+    /// This is intentional: the **tracer** is strictly single-threaded (all events are
+    /// processed sequentially in the `waitpid` loop), so `RefCell` is sufficient.
+    /// The `Arc` is used for shared ownership between parent and child threads of the
+    /// *tracee*, not for sharing across tracer threads.
+    #[allow(clippy::arc_with_non_send_sync)]
+    pub fn inherit_from(parent: &Self) -> Arc<RefCell<Self>> {
+        Arc::new(RefCell::new(Self {
+            cwd: parent.cwd.clone(),
+            fd_paths: parent.fd_paths.clone(),
+            synthetic_fds: parent.synthetic_fds.clone(),
+            scratch_area: parent.scratch_area.clone(),
+            pending_scratch_area: parent.pending_scratch_area,
+            cwd_dirty: false,
+            fd_dirty: HashSet::new(),
+            fd_dirty_ranges: Vec::new(),
+        }))
+    }
+}

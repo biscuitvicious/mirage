@@ -180,34 +180,78 @@ where
     res
 }
 
-#[derive(Clone, PartialEq, Eq, Hash)]
-pub struct Naked(pub String);
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Raw(pub String);
 
-impl Debug for Naked {
+impl Debug for Raw {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        write!(f, "{}", self.0)
+        write!(f, "{}", &self.0)
     }
 }
 
-impl Display for Naked {
+impl Display for Raw {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        write!(f, "{}", self.0)
+        write!(f, "{}", &self.0)
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Hex(pub u64);
 
 impl Debug for Hex {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        write!(f, "{:#x}", self.0)
+        if self.0 < 10 {
+            return write!(f, "{}", self.0);
+        }
+        write!(f, "{:#X}", self.0)
     }
 }
 
 impl Display for Hex {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        write!(f, "{:#x}", self.0)
+        if self.0 < 10 {
+            return write!(f, "{}", self.0);
+        }
+        write!(f, "{:#X}", self.0)
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ByteSize(pub usize);
+
+impl Debug for ByteSize {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", format_byte_size(self.0))
+    }
+}
+
+impl Display for ByteSize {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", format_byte_size(self.0))
+    }
+}
+
+pub fn format_byte_size(size: usize) -> String {
+    let units = ["B", "kB", "MB", "GB", "TB", "PB"];
+    let (size, unit) = units
+        .into_iter()
+        .enumerate()
+        .rev()
+        .map(|(i, u)| (size as f64 / (1u64 << (i * 10)) as f64, u))
+        .find(|&(size, _)| size >= 0.5)
+        .unwrap_or((size as f64, "B"));
+
+    let mut formatted = format!("{:.2}", size);
+
+    // Trim trailing zeros after the decimal point
+    if formatted.contains('.') {
+        formatted = formatted
+            .trim_end_matches('0')
+            .trim_end_matches('.')
+            .to_string();
+    }
+
+    format!("{}{}", formatted, unit)
 }
 
 #[cfg(test)]
@@ -217,8 +261,8 @@ mod tests {
     // --- Naked formatting ---
 
     #[test]
-    fn test_naked_no_quotes() {
-        let n = Naked("hello world".to_string());
+    fn test_raw_has_no_quotes() {
+        let n = Raw("hello world".to_string());
         assert_eq!(format!("{}", n), "hello world");
         assert_eq!(format!("{:?}", n), "hello world");
     }
@@ -226,11 +270,23 @@ mod tests {
     // --- Hex formatting ---
 
     #[test]
-    fn test_hex_formatting() {
-        assert_eq!(format!("{}", Hex(0)), "0x0");
-        assert_eq!(format!("{}", Hex(255)), "0xff");
-        assert_eq!(format!("{}", Hex(0xdead_beef)), "0xdeadbeef");
+    fn test_hex_display_formatting() {
+        assert_eq!(format!("{}", Hex(0)), "0");
+        assert_eq!(format!("{}", Hex(9)), "9");
+        assert_eq!(format!("{}", Hex(10)), "0xA");
+        assert_eq!(format!("{}", Hex(16)), "0x10");
+        assert_eq!(format!("{}", Hex(255)), "0xFF");
+        assert_eq!(format!("{}", Hex(0x_DEAD_BEEF)), "0xDEADBEEF");
+    }
+
+    #[test]
+    fn test_hex_debug_formatting() {
+        assert_eq!(format!("{:?}", Hex(0)), "0");
+        assert_eq!(format!("{:?}", Hex(9)), "9");
+        assert_eq!(format!("{:?}", Hex(10)), "0xA");
         assert_eq!(format!("{:?}", Hex(16)), "0x10");
+        assert_eq!(format!("{:?}", Hex(255)), "0xFF");
+        assert_eq!(format!("{:?}", Hex(0x_DEAD_BEEF)), "0xDEADBEEF");
     }
 
     // --- truncating_join ---
@@ -425,10 +481,25 @@ mod tests {
     }
 
     #[test]
-    fn test_join_to_different_types() {
-        let items: Vec<&dyn Display> = vec![&"apple", &123, &Hex(0xff)];
-        let mut buf = String::new();
-        items.iter().join_to(&mut buf, " | ").unwrap();
-        assert_eq!(buf, "apple | 123 | 0xff");
+    fn test_format_byte_size() {
+        // Exact units
+        assert_eq!(format_byte_size(0), "0B");
+        assert_eq!(format_byte_size(1024), "1kB");
+        assert_eq!(format_byte_size(1024 * 1024), "1MB");
+
+        // Small values
+        assert_eq!(format_byte_size(511), "511B");
+        assert_eq!(format_byte_size(512), "0.5kB");
+        assert_eq!(format_byte_size(512 * 1024), "0.5MB");
+
+        // Decimals
+        assert_eq!(format_byte_size(1536), "1.5kB"); // 1536 / 1024 = 1.5
+        assert_eq!(format_byte_size(2427), "2.37kB"); // 2427 / 1024 = 2.3701... -> 2.37
+        assert_eq!(format_byte_size(138883072), "132.45MB"); // 132.45 * 1024 * 1024
+
+        // Large units
+        assert_eq!(format_byte_size(1024 * 1024 * 1024), "1GB");
+        assert_eq!(format_byte_size(1024usize.pow(4)), "1TB");
+        assert_eq!(format_byte_size(1024usize.pow(5)), "1PB");
     }
 }

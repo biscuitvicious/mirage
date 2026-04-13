@@ -1,8 +1,9 @@
 use super::TraceeMemory;
+use super::uio::RemoteIoVec;
 use super::uio::process_vm_readv;
-use nix::sys::uio::RemoteIoVec;
 use std::ffi::CString;
 use std::io::IoSliceMut;
+use util::ffi::IntoCString;
 
 impl TraceeMemory {
     /// Reads a null-terminated array of string pointers (like `argv` or `envp`).
@@ -131,7 +132,7 @@ impl TraceeMemory {
             if let Some(pos) = new_bytes.iter().position(|&b| b == 0) {
                 // Truncate at the null terminator
                 buffer.truncate(start_len + pos);
-                return Ok(CString::new(buffer).unwrap());
+                return buffer.into_c_string_nix();
             }
 
             // Truncate any unread capacity from the resize

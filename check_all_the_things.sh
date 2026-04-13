@@ -1,6 +1,6 @@
 #!/bin/bash
 
-set -ex
+set -ev
 
 cargo fmt --all -- --check
 

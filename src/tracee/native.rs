@@ -1,14 +1,14 @@
 use nix::unistd::Pid;
 
-use crate::tracee::{
-    arch::{NativeRegisters, SYSCALL_INSTRUCTION_WIDTH, load_native_regs, save_native_regs},
-    registers::SyscallBoundary,
+use super::{
+    arch::{NativeRegisters, load_native_regs, save_native_regs},
+    registers::StopKind,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum InstructionPointer {
     Rewind,
-    Restore,
+    Retain,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -18,9 +18,9 @@ pub struct NativeRegistersLoader {
 
 impl NativeRegistersLoader {
     /// Load native registers with boundary-specific fixups applied.
-    pub fn load<S: SyscallBoundary>(&self) -> nix::Result<NativeRegisters> {
+    pub fn load<S: StopKind>(&self) -> nix::Result<NativeRegisters> {
         let mut regs = load_native_regs(self.pid)?;
-        S::fixup_native(&mut regs);
+        S::post_load_hook(&mut regs);
         Ok(regs)
     }
 
@@ -29,42 +29,37 @@ impl NativeRegistersLoader {
     }
 
     /// Create a backup with boundary-specific fixups applied to the snapshot.
-    pub fn backup<S: SyscallBoundary>(&self) -> nix::Result<NativeRegistersBackup> {
-        Ok(NativeRegistersBackup {
-            pid: self.pid,
-            snapshot: self.load::<S>()?,
-            native_registers: *self,
-        })
+    pub fn backup<S: StopKind>(&self) -> nix::Result<NativeRegistersBackup> {
+        Ok(self.load::<S>()?.to_backup(self))
     }
 }
 
+/// Point-in-time snapshot of a tracee's registers, taken at a ptrace stop.
+///
+/// Created by `NativeRegistersLoader::backup()`, which applies boundary-specific
+/// fixups (e.g., `orig_rax → rax` on x86_64 entry) before snapshotting.
+///
+/// `restore()` writes the entire snapshot back via PTRACE_SETREGS, including the
+/// instruction pointer. This effectively "time-travels" the tracee back to the
+/// exact register state at backup time — useful for re-executing a syscall after
+/// hijacking it (e.g., mmap injection for scratch allocation).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct NativeRegistersBackup {
-    pub pid: Pid,
     pub snapshot: NativeRegisters,
-    pub native_registers: NativeRegistersLoader,
+    pub loader: NativeRegistersLoader,
 }
 
 impl NativeRegistersBackup {
     pub fn restore(&self, pc: InstructionPointer) -> nix::Result<NativeRegisters> {
         let regs = self.prepare_restore(pc);
-
-        self.native_registers.save(regs)
+        self.loader.save(regs)
     }
 
     pub fn prepare_restore(&self, pc: InstructionPointer) -> NativeRegisters {
         let mut regs = self.snapshot;
 
         if pc == InstructionPointer::Rewind {
-            #[cfg(target_arch = "aarch64")]
-            {
-                regs.pc -= SYSCALL_INSTRUCTION_WIDTH as u64;
-            }
-
-            #[cfg(target_arch = "x86_64")]
-            {
-                regs.rip -= SYSCALL_INSTRUCTION_WIDTH as u64;
-            }
+            regs.rewind();
         }
 
         regs

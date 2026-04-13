@@ -1,14 +1,10 @@
 #[cfg(test)]
-mod test_shim;
+pub(super) mod test_shim;
 
-#[cfg(not(test))]
-use nix::sys::uio::RemoteIoVec;
-#[cfg(not(test))]
-use nix::unistd::Pid;
-#[cfg(not(test))]
-use std::io::{IoSlice, IoSliceMut};
+pub(crate) use nix::sys::uio::RemoteIoVec;
+pub(crate) use nix::unistd::Pid;
+pub(crate) use std::io::{IoSlice, IoSliceMut};
 
-#[cfg(not(test))]
 mod ptrace_fallback {
     use nix::{errno::Errno, unistd::Pid};
 
@@ -46,7 +42,6 @@ mod ptrace_fallback {
     }
 }
 
-#[cfg(not(test))]
 fn ptrace_read(pid: Pid, remote_addr: usize, buf: &mut [u8]) -> nix::Result<usize> {
     let word_size = std::mem::size_of::<usize>();
     let mut offset = 0;
@@ -66,7 +61,6 @@ fn ptrace_read(pid: Pid, remote_addr: usize, buf: &mut [u8]) -> nix::Result<usiz
     Ok(offset)
 }
 
-#[cfg(not(test))]
 fn ptrace_write(pid: Pid, remote_addr: usize, data: &[u8]) -> nix::Result<usize> {
     let word_size = std::mem::size_of::<usize>();
     let mut offset = 0;
@@ -97,7 +91,6 @@ fn ptrace_write(pid: Pid, remote_addr: usize, data: &[u8]) -> nix::Result<usize>
     Ok(offset)
 }
 
-#[cfg(not(test))]
 pub fn process_vm_readv(
     pid: Pid,
     local_iov: &mut [IoSliceMut<'_>],
@@ -105,15 +98,17 @@ pub fn process_vm_readv(
 ) -> nix::Result<usize> {
     match nix::sys::uio::process_vm_readv(pid, local_iov, remote_iov) {
         Ok(n) => Ok(n),
-        Err(nix::Error::EPERM) => ptrace_readv(pid, local_iov, remote_iov),
+        Err(nix::Error::EPERM) | Err(nix::Error::ENOSYS) => {
+            if pid == Pid::this() {
+                self_readv(local_iov, remote_iov)
+            } else {
+                ptrace_readv(pid, local_iov, remote_iov)
+            }
+        }
         Err(e) => Err(e),
     }
 }
 
-#[cfg(test)]
-pub use test_shim::process_vm_readv;
-
-#[cfg(not(test))]
 pub fn process_vm_writev(
     pid: Pid,
     local_iov: &[IoSlice<'_>],
@@ -121,15 +116,98 @@ pub fn process_vm_writev(
 ) -> nix::Result<usize> {
     match nix::sys::uio::process_vm_writev(pid, local_iov, remote_iov) {
         Ok(n) => Ok(n),
-        Err(nix::Error::EPERM) => ptrace_writev(pid, local_iov, remote_iov),
+        Err(nix::Error::EPERM) | Err(nix::Error::ENOSYS) => {
+            if pid == Pid::this() {
+                self_writev(local_iov, remote_iov)
+            } else {
+                ptrace_writev(pid, local_iov, remote_iov)
+            }
+        }
         Err(e) => Err(e),
     }
 }
 
-#[cfg(test)]
-pub use test_shim::process_vm_writev;
+fn self_readv(local_iov: &mut [IoSliceMut<'_>], remote_iov: &[RemoteIoVec]) -> nix::Result<usize> {
+    use std::os::unix::fs::FileExt;
 
-#[cfg(not(test))]
+    let file = std::fs::File::open("/proc/self/mem").map_err(|_| nix::errno::Errno::EIO)?;
+
+    let mut total = 0;
+    let mut ri = 0;
+    let mut r_off = 0;
+
+    for local in local_iov.iter_mut() {
+        let mut l_off = 0;
+        while l_off < local.len() && ri < remote_iov.len() {
+            let r = &remote_iov[ri];
+            let n = (local.len() - l_off).min(r.len - r_off);
+            let offset = (r.base + r_off) as u64;
+            match file.read_at(&mut local.as_mut()[l_off..l_off + n], offset) {
+                Ok(0) => return Ok(total),
+                Ok(m) => {
+                    l_off += m;
+                    r_off += m;
+                    total += m;
+                    if r_off == r.len {
+                        ri += 1;
+                        r_off = 0;
+                    }
+                }
+                Err(_) => {
+                    return if total > 0 {
+                        Ok(total)
+                    } else {
+                        Err(nix::errno::Errno::EFAULT)
+                    };
+                }
+            }
+        }
+    }
+    Ok(total)
+}
+
+fn self_writev(local_iov: &[IoSlice<'_>], remote_iov: &[RemoteIoVec]) -> nix::Result<usize> {
+    use std::os::unix::fs::FileExt;
+
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .open("/proc/self/mem")
+        .map_err(|_| nix::errno::Errno::EIO)?;
+
+    let mut total = 0;
+    let mut ri = 0;
+    let mut r_off = 0;
+
+    for local in local_iov {
+        let mut l_off = 0;
+        while l_off < local.len() && ri < remote_iov.len() {
+            let r = &remote_iov[ri];
+            let n = (local.len() - l_off).min(r.len - r_off);
+            let offset = (r.base + r_off) as u64;
+            match file.write_at(&local.as_ref()[l_off..l_off + n], offset) {
+                Ok(0) => return Ok(total),
+                Ok(m) => {
+                    l_off += m;
+                    r_off += m;
+                    total += m;
+                    if r_off == r.len {
+                        ri += 1;
+                        r_off = 0;
+                    }
+                }
+                Err(_) => {
+                    return if total > 0 {
+                        Ok(total)
+                    } else {
+                        Err(nix::errno::Errno::EFAULT)
+                    };
+                }
+            }
+        }
+    }
+    Ok(total)
+}
+
 fn ptrace_readv(
     pid: Pid,
     local_iov: &mut [IoSliceMut<'_>],
@@ -163,7 +241,6 @@ fn ptrace_readv(
     Ok(total)
 }
 
-#[cfg(not(test))]
 fn ptrace_writev(
     pid: Pid,
     local_iov: &[IoSlice<'_>],

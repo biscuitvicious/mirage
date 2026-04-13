@@ -414,11 +414,11 @@ impl<'a> OutputContent<'a> {
 
 #[derive(Clone, Debug)]
 pub struct CommandResultInspector<'a> {
-    pub exec: Exec,
-    pub mounts: Vec<&'a Mount>,
+    pub mounts: Vec<Mount>,
     pub envs: HashMap<String, String>,
     pub command: String,
     pub args: Vec<String>,
+    pub exec: Exec<'a>,
     pub exit_code: Option<i32>,
     pub stdout: OutputInspector,
     pub stderr: OutputInspector,
@@ -429,8 +429,8 @@ impl Display for CommandResultInspector<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "RUN: {}\nCMD:\n  $ {}\n{}{}{}",
-            self.format_run(),
+            "SUB CMD: {}\nCMD:\n  $ {}\n{}{}{}",
+            self.format_run_sub_cmd(),
             truncate(self.format_command_line(), Self::MAX_CMD_LENGTH, "..."),
             self.stdout,
             self.stderr,
@@ -440,17 +440,22 @@ impl Display for CommandResultInspector<'_> {
 }
 
 impl<'a> CommandResultInspector<'a> {
-    const MAX_RUN_LENGTH: usize = 100;
-    const MAX_CMD_LENGTH: usize = 1024;
+    const MAX_SUB_CMD_LENGTH: usize = 100;
+    const MAX_SUB_ARG_LENGTH: usize = 50;
+    const MAX_CMD_LENGTH: usize = 1000;
 
-    fn format_run(&self) -> String {
+    fn format_run_sub_cmd(&self) -> String {
         let formatted_run = truncating_join(
             chain(
                 Some(self.exec.cmd.clone()),
-                self.exec.args.iter().map(quote_shell_arg),
+                self.exec
+                    .args
+                    .iter()
+                    .map(|arg| truncate(arg, Self::MAX_SUB_ARG_LENGTH, "..."))
+                    .map(quote_shell_arg),
             ),
             " ",
-            Self::MAX_RUN_LENGTH,
+            Self::MAX_SUB_CMD_LENGTH,
             "...",
         );
 
@@ -567,12 +572,8 @@ impl<'a> CommandResultInspector<'a> {
         self
     }
 
-    fn mounts(&'a self) -> Vec<&'a Mount> {
-        chain(
-            self.mounts.clone(),
-            self.exec.mounts.iter().collect::<Vec<_>>(),
-        )
-        .collect::<Vec<_>>()
+    fn mounts(&'a self) -> Vec<Mount> {
+        chain(self.mounts.clone(), self.exec.mounts.clone()).collect::<Vec<_>>()
     }
 
     pub fn contains(self, substring: &str) -> Self {

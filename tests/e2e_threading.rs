@@ -39,6 +39,11 @@ static GAUNTLET_ENV: LazyLock<GauntletEnv> = LazyLock::new(|| -> GauntletEnv {
 #[case::host_overlay(Gauntlet::host_overlay(&GAUNTLET_ENV))]
 #[case::alpine_bind(Gauntlet::alpine_bind(&GAUNTLET_ENV))]
 #[case::alpine_overlay(Gauntlet::alpine_overlay(&GAUNTLET_ENV))]
+#[case::host_passthru_no_seccomp(Gauntlet::host_passthru(&GAUNTLET_ENV).without_seccomp())]
+#[case::host_bind_no_seccomp(Gauntlet::host_bind(&GAUNTLET_ENV).without_seccomp())]
+#[case::host_overlay_no_seccomp(Gauntlet::host_overlay(&GAUNTLET_ENV).without_seccomp())]
+#[case::alpine_bind_no_seccomp(Gauntlet::alpine_bind(&GAUNTLET_ENV).without_seccomp())]
+#[case::alpine_overlay_no_seccomp(Gauntlet::alpine_overlay(&GAUNTLET_ENV).without_seccomp())]
 fn gauntlet_test(#[case] gauntlet: Gauntlet) -> Result<()> {
     Ok(())
 }
@@ -47,6 +52,7 @@ fn gauntlet_test(#[case] gauntlet: Gauntlet) -> Result<()> {
 fn test_simple_single_threaded_with_prefix(#[case] gauntlet: Gauntlet) -> Result<()> {
     gauntlet
         .helper_sh("--prefix-output --threads 1 --routine \"access / 0\"")
+        .run()
         .ok()
         .stdout(|o| o.contains("group-1|thread-1: access(/, 0) = 0"));
 
@@ -57,6 +63,7 @@ fn test_simple_single_threaded_with_prefix(#[case] gauntlet: Gauntlet) -> Result
 fn test_simple_no_prefix(#[case] gauntlet: Gauntlet) -> Result<()> {
     gauntlet
         .helper_sh("--threads 1 --routine \"access / 0\"")
+        .run()
         .ok()
         .stdout(|o| o.contains("access(/, 0) = 0"))
         .stdout(|o| {
@@ -72,6 +79,7 @@ fn test_simple_no_prefix(#[case] gauntlet: Gauntlet) -> Result<()> {
 fn test_ls_root(#[case] gauntlet: Gauntlet) -> Result<()> {
     gauntlet
         .helper_sh("-p --threads 1 --script \"ls /\"")
+        .run()
         .ok()
         .stdout(|o| o.contains("group-1|thread-1:"));
 
@@ -82,6 +90,7 @@ fn test_ls_root(#[case] gauntlet: Gauntlet) -> Result<()> {
 fn test_two_threads_parallel(#[case] gauntlet: Gauntlet) -> Result<()> {
     gauntlet
         .helper_sh("-p --threads 2 --routine \"access / 0\"")
+        .run()
         .ok()
         .stdout(|o| o.contains("group-1|thread-1: access(/, 0) = 0"))
         .stdout(|o| o.contains("group-1|thread-2: access(/, 0) = 0"));
@@ -93,6 +102,7 @@ fn test_two_threads_parallel(#[case] gauntlet: Gauntlet) -> Result<()> {
 fn test_shell_spawn_threaded(#[case] gauntlet: Gauntlet) -> Result<()> {
     gauntlet
         .helper_sh("-p --threads 2 --script \"echo hello\"")
+        .run()
         .ok()
         .stdout(|o| o.contains("group-1|thread-1: hello"))
         .stdout(|o| o.contains("group-1|thread-2: hello"));
@@ -119,6 +129,7 @@ fn test_threading_stress(#[case] gauntlet: Gauntlet) -> Result<()> {
             -g -t {n_threads} -s 'mkdir -p /work/dir1 /work/dir2' -s 'touch /work/dir1/item' \
             "#
         ))
+        .run()
         .ok();
 
     assert!(matches!(result.stderr.content(), OutputContent::Empty));
@@ -128,8 +139,7 @@ fn test_threading_stress(#[case] gauntlet: Gauntlet) -> Result<()> {
 
     let ino = lines
         .iter()
-        .rev()
-        .next()
+        .next_back()
         .unwrap()
         .split(' ')
         .nth(3)
@@ -158,8 +168,8 @@ fn test_threading_stress(#[case] gauntlet: Gauntlet) -> Result<()> {
     Ok(())
 }
 
-const THREADING_STRESS_WORKERS: usize = 20;
-const THREADING_STRESS_BASE_FILES: usize = 50;
+const THREADING_STRESS_NUM_WORKERS: usize = 20;
+const THREADING_STRESS_NUM_BASE_FILES: usize = 50;
 
 const THREADING_STRESS_SCRIPT: &str = r#"
 stress_worker() {
@@ -265,6 +275,7 @@ stress_worker() {
             rmdir "$LOCK_DIR" 2>/dev/null
             break
         fi
+        {TEST_HELPER_CMD} sleep 100
     done
 
     ln -s "$BASE/loop2" "$BASE/loop1" 2>/dev/null
@@ -276,19 +287,33 @@ stress_worker() {
 }
 
 while true; do
-    mkdir /work/.id_lock 2>/dev/null || continue
-    ID=$(cat /work/.next_id)
-    ID=$((ID + 1))
-    echo $ID > /work/.next_id
-    rmdir /work/.id_lock
-    break
+    if mkdir /work/.id_lock 2>/dev/null; then
+        ID=$(cat /work/.next_id)
+        ID=$((ID + 1))
+        echo $ID > /work/.next_id
+        rmdir /work/.id_lock
+        break
+    fi
+    # Wait longer between retries to reduce syscall volume significantly.
+    # High ptrace/seccomp overhead makes fast retry loops extremely expensive.
+    {TEST_HELPER_CMD} sleep 100
 done
 stress_worker $ID
 "#;
 
 #[apply(gauntlet_test)]
 fn test_threading_stress_heavy_filesystem(#[case] gauntlet: Gauntlet) -> Result<()> {
-    let n_threads = THREADING_STRESS_WORKERS;
+    let seccomp = gauntlet
+        .envs
+        .get("MIRAGE_SECCOMP")
+        .map(|v| v != "0")
+        .unwrap_or(true);
+
+    let n_threads = if seccomp {
+        THREADING_STRESS_NUM_WORKERS
+    } else {
+        THREADING_STRESS_NUM_WORKERS / 2
+    };
 
     let gauntlet = gauntlet.with_basic_tmp_overlay_mount("/work", |overlay| {
         write(overlay.lower(".next_id"), "0")?;
@@ -302,7 +327,7 @@ fn test_threading_stress_heavy_filesystem(#[case] gauntlet: Gauntlet) -> Result<
         let shared_arena = overlay.lower("shared_arena");
         create_dir(&shared_arena)?;
 
-        for i in 1..=THREADING_STRESS_BASE_FILES {
+        for i in 1..=THREADING_STRESS_NUM_BASE_FILES {
             write(
                 shared_arena.join(format!("base_{}.txt", i)),
                 format!("base_data_{}", i),
@@ -322,17 +347,22 @@ fn test_threading_stress_heavy_filesystem(#[case] gauntlet: Gauntlet) -> Result<
     });
 
     let script = THREADING_STRESS_SCRIPT
-        .replace("{NUM_BASE_FILES}", &THREADING_STRESS_BASE_FILES.to_string());
+        .replace(
+            "{NUM_BASE_FILES}",
+            &THREADING_STRESS_NUM_BASE_FILES.to_string(),
+        )
+        .replace(
+            "{TEST_HELPER_CMD}",
+            &gauntlet.env.test_helper.guest_cmd.to_string_lossy(),
+        );
+
+    //let gauntlet = gauntlet.with_keep_tmp_dir().with_lazytail("threading_e2e");
 
     gauntlet
-        .helper_cmd(&[
-            "--threads",
-            &n_threads.to_string(),
-            "-T",
-            "300",
-            "--script",
-            &script,
-        ])
+        .helper_cmd()
+        .arg_pair("--threads", &n_threads.to_string())
+        .arg_pair("--script", &script)
+        .run()
         .ok();
 
     let overlay = gauntlet.overlay("/work");

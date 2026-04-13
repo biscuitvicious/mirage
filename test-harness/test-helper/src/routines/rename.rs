@@ -1,23 +1,15 @@
-use anyhow::{Context, Result};
-use tokio::sync::mpsc;
-
-use crate::execute::LogMessage;
+use crate::execute::Logger;
+use anyhow::Result;
 use std::path::Path;
+use util::ffi::IntoCString;
 
 /// Runs rename(2) to move a file from source to destination.
 ///
-/// Sends the result as a LogMessage via the tx channel.
+/// Sends the result as a log message via the logger.
 /// Returns Ok(0) on success, or Err on failure.
-pub async fn run(
-    src: &Path,
-    dst: &Path,
-    thread_name: impl AsRef<str>,
-    tx: mpsc::Sender<LogMessage>,
-) -> Result<i32> {
-    let src_cstr = std::ffi::CString::new(src.to_string_lossy().as_ref())
-        .context("Source path contains null byte")?;
-    let dst_cstr = std::ffi::CString::new(dst.to_string_lossy().as_ref())
-        .context("Destination path contains null byte")?;
+pub async fn run(src: &Path, dst: &Path, thread_name: &str, logger: &dyn Logger) -> Result<i32> {
+    let src_cstr = src.try_into_c_string()?;
+    let dst_cstr = dst.try_into_c_string()?;
     unsafe {
         let res = libc::rename(src_cstr.as_ptr(), dst_cstr.as_ptr());
         if res < 0 {
@@ -25,55 +17,56 @@ pub async fn run(
             anyhow::bail!("rename failed: {}", err);
         }
     }
-    tx.send(LogMessage::Stdout {
-        thread: thread_name.as_ref().to_string(),
-        line: format!("rename({} -> {}) = 0", src.display(), dst.display()),
-    })
-    .await?;
+    logger
+        .log_stdout(
+            thread_name,
+            format!("rename({} -> {}) = 0", src.display(), dst.display()),
+        )
+        .await?;
     Ok(0)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::execute::ChannelLogger;
     use std::fs;
+    use tokio::sync::mpsc;
 
     #[tokio::test]
     async fn test_null_byte_in_src() {
         let (tx, _rx) = mpsc::channel(100);
+        let logger = ChannelLogger { tx };
         let result = run(
             Path::new("/tmp/test\x00.txt"),
             Path::new("/tmp/dst.txt"),
             "test-thread",
-            tx,
+            &logger,
         )
         .await;
         assert!(result.is_err());
-        assert!(
-            result
-                .unwrap_err()
-                .to_string()
-                .contains("Source path contains null byte")
-        );
+        assert!(result
+            .unwrap_err()
+            .to_string()
+            .contains("String contains null byte"));
     }
 
     #[tokio::test]
     async fn test_null_byte_in_dst() {
         let (tx, _rx) = mpsc::channel(100);
+        let logger = ChannelLogger { tx };
         let result = run(
             Path::new("/tmp/src.txt"),
             Path::new("/tmp/test\x00.txt"),
             "test-thread",
-            tx,
+            &logger,
         )
         .await;
         assert!(result.is_err());
-        assert!(
-            result
-                .unwrap_err()
-                .to_string()
-                .contains("Destination path contains null byte")
-        );
+        assert!(result
+            .unwrap_err()
+            .to_string()
+            .contains("String contains null byte"));
     }
 
     #[tokio::test]
@@ -85,7 +78,8 @@ mod tests {
         fs::write(&src_path, "test content").expect("Failed to write source file");
 
         let (tx, _rx) = mpsc::channel(100);
-        let result = run(&src_path, &dst_path, "test-thread", tx).await;
+        let logger = ChannelLogger { tx };
+        let result = run(&src_path, &dst_path, "test-thread", &logger).await;
 
         assert!(result.is_ok(), "Rename failed: {:?}", result);
         assert!(

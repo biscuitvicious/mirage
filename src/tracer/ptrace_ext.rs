@@ -1,12 +1,14 @@
+use std::ptr;
+
+use libc::c_void;
+use nix::{errno::Errno, sys::signal::Signal, unistd::Pid};
+
 #[cfg(target_arch = "x86_64")]
 pub use nix::sys::ptrace::{interrupt, seize};
 
 #[cfg(target_arch = "aarch64")]
 mod aarch64_ext {
-    use std::ptr;
-
-    use libc::c_void;
-    use nix::{errno::Errno, sys::ptrace, unistd::Pid};
+    use super::*;
 
     // Musl and Android use i32 (c_int) for the request, while glibc x86_64 uses u32 (c_uint).
     #[cfg(any(target_os = "android", target_env = "musl"))]
@@ -20,7 +22,7 @@ mod aarch64_ext {
     /// Attach to a running process, as with `ptrace(PTRACE_SEIZE, ...)`
     ///
     /// Drop-in replacement for nix::sys::ptrace::seize for aarch64/Android.
-    pub fn seize(pid: Pid, options: ptrace::Options) -> nix::Result<()> {
+    pub fn seize(pid: Pid, options: nix::sys::ptrace::Options) -> nix::Result<()> {
         let ret = unsafe {
             libc::ptrace(
                 PTRACE_SEIZE,
@@ -50,3 +52,29 @@ mod aarch64_ext {
 
 #[cfg(target_arch = "aarch64")]
 pub use aarch64_ext::*;
+
+#[cfg(target_os = "android")]
+const PTRACE_LISTEN: libc::c_int = 0x4208;
+
+#[cfg(not(target_os = "android"))]
+use libc::PTRACE_LISTEN;
+
+/// Issues `PTRACE_LISTEN` to put the tracee into a group-stop.
+///
+/// The `signal` parameter is accepted for API compatibility with the raw
+/// `ptrace` call, but should **always** be `None`. The caller guarantees
+/// (via guards in `resume()`) that no signals are pending when
+/// `PTRACE_LISTEN` is issued — delivering signals during group-stop is
+/// unnecessary and can produce subtle kernel-dependent behavior.
+pub fn listen(pid: Pid, signal: Option<Signal>) -> nix::Result<()> {
+    let sig = signal.map_or(0, |s| s as i32);
+    Errno::result(unsafe {
+        libc::ptrace(
+            PTRACE_LISTEN,
+            pid.as_raw() as libc::c_ulong,
+            ptr::null_mut::<c_void>(),
+            sig as libc::c_ulong,
+        )
+    })
+    .map(|_| ())
+}

@@ -1,9 +1,9 @@
 use super::TraceeMemory;
+use super::uio::RemoteIoVec;
 use super::uio::process_vm_writev;
-use nix::sys::uio::RemoteIoVec;
 use std::ffi::CStr;
-use std::ffi::CString;
 use std::io::IoSlice;
+use util::ffi::IntoCString;
 
 impl TraceeMemory {
     /// Writes a string as a null-terminated C-string into the tracee's memory.
@@ -23,8 +23,8 @@ impl TraceeMemory {
     /// Because this relies on `write_bytes`, consult the documentation for
     /// [`nix::sys::uio::process_vm_writev`]
     /// for other potential underlying errors.
-    pub fn write_string(&self, address: u64, string: impl AsRef<str>) -> nix::Result<()> {
-        let cstring = CString::new(string.as_ref()).map_err(|_| nix::Error::EINVAL)?;
+    pub fn write_string(&self, address: u64, string: impl IntoCString) -> nix::Result<()> {
+        let cstring = string.into_c_string_nix()?;
         self.write_cstring(address, cstring)
     }
 

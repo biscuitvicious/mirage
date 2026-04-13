@@ -12,6 +12,7 @@ pub use util::FixedWidthCounter;
 
 use anyhow::{Context, Result};
 use std::{
+    collections::HashMap,
     env,
     fs::create_dir_all,
     path::{Path, PathBuf},
@@ -79,7 +80,7 @@ impl Drop for GauntletTemp {
             self.tmp_dir.disable_cleanup(true);
 
             eprintln!(
-                "Gauntlet temp dir preserved at: {}",
+                "\nGauntlet temp dir preserved at: {}",
                 self.base_dir.relativize(self.tmp_dir.path()).display()
             );
         }
@@ -166,6 +167,8 @@ pub struct Gauntlet<'a> {
     pub mounts: Vec<Mount>,
     pub tmp: GauntletTemp,
     pub env: &'a GauntletEnv,
+    pub lazytail_name: Option<String>,
+    pub envs: HashMap<String, String>,
 }
 
 impl<'a> Gauntlet<'a> {
@@ -183,7 +186,23 @@ impl<'a> Gauntlet<'a> {
             mounts: Vec::new(),
             tmp,
             env,
+            lazytail_name: None,
+            envs: HashMap::new(),
         }
+    }
+
+    pub fn with_lazytail(mut self, name: impl Into<String>) -> Self {
+        self.lazytail_name = Some(name.into());
+        self
+    }
+
+    pub fn without_seccomp(self) -> Self {
+        self.with_env("MIRAGE_SECCOMP", "0")
+    }
+
+    fn with_env(mut self, k: impl Into<String>, v: impl Into<String>) -> Self {
+        self.envs.insert(k.into(), v.into());
+        self
     }
 
     pub fn host_passthru(env: &'a GauntletEnv) -> Self {
@@ -584,36 +603,29 @@ impl<'a> Gauntlet<'a> {
             .expect("Should have an Alpine root dir")
     }
 
-    pub fn sh(&'a self, script: impl AsRef<str>) -> CommandStatusInspector<'a> {
-        self.run(Exec::sh(script))
+    pub fn helper_cmd(&'a self) -> Exec<'a> {
+        self.env.test_helper.cmd(self)
     }
 
-    pub fn cmd(
-        &'a self,
-        cmd: impl AsRef<str>,
-        args: Vec<impl AsRef<str>>,
-    ) -> CommandStatusInspector<'a> {
-        self.run(Exec::cmd(cmd, args))
+    pub fn helper_sh(&'a self, args: impl AsRef<str>) -> Exec<'a> {
+        self.env.test_helper.sh(self, args)
     }
 
-    pub fn helper_sh(&'a self, args: impl AsRef<str>) -> CommandStatusInspector<'a> {
-        self.run(Exec::helper_sh(&self.env.test_helper, args))
+    pub fn sh(&'a self, script: impl AsRef<str>) -> Exec<'a> {
+        Exec::sh(self, script)
     }
 
-    pub fn helper_cmd(&'a self, args: &[impl AsRef<str>]) -> CommandStatusInspector<'a> {
-        self.run(Exec::helper_cmd(&self.env.test_helper, args))
+    pub fn cmd(&'a self, cmd: impl AsRef<str>) -> Exec<'a> {
+        Exec::cmd(self, cmd)
     }
 
-    pub fn run(&'a self, exec: Exec) -> CommandStatusInspector<'a> {
-        let run_tmp_dir = self.tmp.create_run_dir();
-
-        let invocation = CommandInvocation {
-            run_tmp_dir,
+    pub fn mirage(&'a self) -> CommandInvocation<'a> {
+        CommandInvocation {
+            tmp_dir: &self.tmp,
             mirage_cmd_path: self.env.mirage_cmd_path.clone(),
-            exec,
-            mounts: self.mounts.iter().collect(),
-        };
-
-        invocation.run()
+            mounts: self.mounts.clone(),
+            lazytail_name: self.lazytail_name.clone(),
+            envs: self.envs.clone(),
+        }
     }
 }

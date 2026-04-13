@@ -5,17 +5,18 @@ use std::{
 
 use anyhow::Result;
 use clap::Subcommand;
-use tokio::sync::mpsc;
 
-use crate::execute::LogMessage;
+use crate::execute::Logger;
 use crate::routines::ebadf::EbadfSyscall;
 
 pub mod access;
 pub mod close_range;
 pub mod ebadf;
 pub mod fstat;
+pub mod getpid;
 pub mod openat2;
 pub mod rename;
+pub mod sleep;
 pub mod utime;
 
 /// Test routines that simulate specific system behaviors.
@@ -70,6 +71,9 @@ pub enum Routine {
         /// Path to the file to stat.
         path: PathBuf,
     },
+    /// Get the process ID using getpid(2).
+    #[command(before_help = "Routine: getpid")]
+    Getpid,
     /// Open and write to a file using the modern openat2(2) syscall.
     ///
     /// This routine verifies advanced flags and ensures CoW (Copy-on-Write) works
@@ -92,6 +96,13 @@ pub enum Routine {
         /// The new path for the file.
         dst: PathBuf,
     },
+    /// Sleep for a specified number of milliseconds.
+    #[command(before_help = "Routine: sleep")]
+    Sleep {
+        /// Number of milliseconds to sleep.
+        #[arg(default_value = "100")]
+        millis: u64,
+    },
     /// Update file access and modification timestamps using utimensat(2).
     #[command(before_help = "Routine: utime")]
     Utime {
@@ -111,10 +122,12 @@ impl Display for Routine {
             }
             Self::Ebadf { syscall } => write!(f, "ebadf {}", syscall),
             Self::Fstat { path } => write!(f, "fstat {}", path.display()),
+            Self::Getpid => write!(f, "getpid"),
             Self::Openat2 { path, flags } => write!(f, "openat2 {} {}", path.display(), flags),
             Self::Rename { src, dst } => {
                 write!(f, "rename {} {}", src.display(), dst.display())
             }
+            Self::Sleep { millis } => write!(f, "sleep {}", millis),
             Self::Utime { path, secs } => write!(f, "utime {} {}", path.display(), secs),
         }
     }
@@ -122,21 +135,19 @@ impl Display for Routine {
 
 impl Routine {
     /// Runs the routine and returns an exit code (0 = success, non-zero = failure).
-    pub async fn run(
-        &self,
-        thread_name: impl AsRef<str>,
-        tx: mpsc::Sender<LogMessage>,
-    ) -> Result<i32> {
+    pub async fn execute(&self, thread_name: &str, logger: &dyn Logger) -> Result<i32> {
         match self {
-            Self::Access { path, mode } => access::run(path, *mode, thread_name, tx).await,
+            Self::Access { path, mode } => access::run(path, *mode, thread_name, logger).await,
             Self::CloseRange { first, last, flags } => {
-                close_range::run(*first, *last, *flags, thread_name, tx).await
+                close_range::run(*first, *last, *flags, thread_name, logger).await
             }
-            Self::Ebadf { syscall } => ebadf::run(*syscall, thread_name, tx).await,
-            Self::Fstat { path } => fstat::run(path, thread_name, tx).await,
-            Self::Openat2 { path, flags } => openat2::run(path, *flags, thread_name, tx).await,
-            Self::Rename { src, dst } => rename::run(src, dst, thread_name, tx).await,
-            Self::Utime { path, secs } => utime::run(path, *secs, thread_name, tx).await,
+            Self::Ebadf { syscall } => ebadf::run(*syscall, thread_name, logger).await,
+            Self::Fstat { path } => fstat::run(path, thread_name, logger).await,
+            Self::Getpid => getpid::run(thread_name, logger).await,
+            Self::Openat2 { path, flags } => openat2::run(path, *flags, thread_name, logger).await,
+            Self::Rename { src, dst } => rename::run(src, dst, thread_name, logger).await,
+            Self::Sleep { millis } => sleep::run(*millis, thread_name, logger).await,
+            Self::Utime { path, secs } => utime::run(path, *secs, thread_name, logger).await,
         }
     }
 }

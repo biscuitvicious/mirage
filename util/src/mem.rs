@@ -1,5 +1,7 @@
 pub const KB: usize = 1024;
 pub const MB: usize = 1024 * KB;
+pub const GB: usize = 1024 * MB;
+pub const TB: usize = 1024 * GB;
 
 /// The size of a native pointer/word (8 bytes on 64-bit systems).
 pub const WORD_SIZE: usize = 8;

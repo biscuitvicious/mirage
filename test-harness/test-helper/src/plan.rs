@@ -1,6 +1,6 @@
 use std::fmt::{Display, Formatter};
 
-use util::fmt::{JoinTo, quote_shell_arg};
+use util::fmt::{quote_shell_arg, JoinTo};
 
 use crate::routines::Routine;
 

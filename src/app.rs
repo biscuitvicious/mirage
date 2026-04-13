@@ -3,7 +3,7 @@ use clap::Parser;
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
-use tracing::info;
+use tracing::{info, warn};
 
 use crate::tracer::vfs::MountEntry;
 use crate::{
@@ -98,7 +98,7 @@ where
 
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
     let workdir = resolve_workdir(&vfs, app_args.work_dir.as_deref(), cwd);
-    info!(?workdir, "Selected working directory");
+    info!(?workdir, "Resolved working directory");
 
     let result = Bootstrap::new(
         vfs,
@@ -172,7 +172,7 @@ fn parse_mounts(
                         };
 
                         let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
-                        let guest_abs = vfs::normalize_path(&cwd.join(guest));
+                        let guest_abs = vfs::normalize_path(cwd.join(guest));
 
                         // --- IMMEDIATE LOCKING ---
                         let anchor = match File::open(&canonical_host) {
@@ -183,7 +183,7 @@ fn parse_mounts(
                                         || canonical_host.starts_with("/proc")
                                         || canonical_host.starts_with("/sys"))
                                 {
-                                    tracing::warn!(
+                                    warn!(
                                         ?canonical_host,
                                         error = ?e,
                                         "Failed to anchor system mount point, proceeding without lock"
@@ -223,14 +223,9 @@ fn build_vfs(mount_specs: Vec<(PathBuf, PathBuf, MountMode, Option<Arc<File>>)>)
     let mut vfs = VFS::new();
 
     for (h, g, m, a) in mount_specs {
-        tracing::debug!(
-            host_path = ?h,
-            guest_path = ?g,
-            mode = ?m,
-            "Adding mount to VFS"
-        );
         vfs.add_mount(h, g, m, a);
     }
+
     vfs
 }
 

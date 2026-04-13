@@ -1,4 +1,6 @@
-use anyhow::{Context, Result, bail};
+use std::process::exit;
+
+use anyhow::{bail, Context, Result};
 use clap::{ArgAction, CommandFactory, FromArgMatches, Parser};
 
 use crate::plan::{Exec, Group, Plan};
@@ -88,7 +90,9 @@ struct RoutineParser {
 
 fn get_required_arg_count(routine_name: &str) -> Option<usize> {
     let cmd = RoutineParser::command();
-    cmd.get_subcommands()
+    let subcommands: Vec<_> = cmd.get_subcommands().collect();
+    subcommands
+        .iter()
         .find(|s| s.get_name() == routine_name)
         .map(|sub| sub.get_arguments().filter(|a| a.is_required_set()).count())
 }
@@ -148,7 +152,7 @@ fn parse_exec_script(script_str: &str) -> Result<Exec> {
 /// Parses command-line arguments into a structured execution plan and application settings.
 ///
 /// This handles --help and missing args via Clap's arg_required_else_help.
-pub fn parse_args(args: &[String]) -> Result<AppArgs> {
+pub fn try_parse_args(args: &[String]) -> Result<AppArgs> {
     // 1. Detect if the user is asking for help (via flag or 'help' subcommand)
     let is_help = args.contains(&"--help".to_string())
         || args.contains(&"-h".to_string())
@@ -318,6 +322,18 @@ pub fn parse_args(args: &[String]) -> Result<AppArgs> {
     Ok(app_args)
 }
 
+pub fn parse_args(raw_args: &[String]) -> AppArgs {
+    try_parse_args(raw_args).unwrap_or_else(|e| parse_error(e))
+}
+
+pub fn parse_error(e: anyhow::Error) -> ! {
+    if let Some(clap_err) = e.downcast_ref::<clap::Error>() {
+        clap_err.exit();
+    }
+    eprintln!("Error: {}", e);
+    exit(1);
+}
+
 #[cfg(test)]
 mod tests {
     use crate::plan::tests::{cmd, shell};
@@ -326,7 +342,7 @@ mod tests {
 
     fn parse_args(args: &[&str]) -> Result<AppArgs> {
         let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
-        super::parse_args(&args)
+        super::try_parse_args(&args)
     }
 
     #[test]

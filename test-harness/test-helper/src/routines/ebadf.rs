@@ -1,9 +1,8 @@
-use anyhow::{Context, Result};
+use crate::execute::Logger;
+use anyhow::Result;
 use clap::ValueEnum;
 use std::fmt::{self, Display, Formatter};
-use tokio::sync::mpsc;
-
-use crate::execute::LogMessage;
+use util::ffi::IntoCString;
 
 /// Test syscall behavior with an invalid file descriptor (EBADF).
 ///
@@ -30,13 +29,9 @@ impl Display for EbadfSyscall {
 ///
 /// Opens or unlinks with a deliberately bad fd to verify error handling.
 /// Returns Ok(0) if the syscall correctly returns EBADF, or Err on unexpected behavior.
-pub async fn run(
-    syscall: EbadfSyscall,
-    thread_name: impl AsRef<str>,
-    tx: mpsc::Sender<LogMessage>,
-) -> Result<i32> {
+pub async fn run(syscall: EbadfSyscall, thread_name: &str, logger: &dyn Logger) -> Result<i32> {
     let dir_fd = 12345;
-    let path = std::ffi::CString::new("test.txt").context("Path contains null byte")?;
+    let path = "test.txt".into_c_string();
     unsafe {
         let res = match syscall {
             EbadfSyscall::Openat => libc::syscall(
@@ -52,11 +47,9 @@ pub async fn run(
             let err = std::io::Error::last_os_error();
             let errno = err.raw_os_error();
             if errno == Some(libc::EBADF) {
-                tx.send(LogMessage::Stdout {
-                    thread: thread_name.as_ref().to_string(),
-                    line: format!("{} EBADF: success", syscall),
-                })
-                .await?;
+                logger
+                    .log_stdout(thread_name, format!("{} EBADF: success", syscall))
+                    .await?;
                 Ok(0)
             } else {
                 anyhow::bail!("{} failed with wrong errno: {:?}", syscall, err);
@@ -64,11 +57,9 @@ pub async fn run(
         } else {
             if libc::close(res as i32) < 0 {
                 let err = std::io::Error::last_os_error();
-                tx.send(LogMessage::Stdout {
-                    thread: thread_name.as_ref().to_string(),
-                    line: format!("close failed: {}", err),
-                })
-                .await?;
+                logger
+                    .log_stdout(thread_name, format!("close failed: {}", err))
+                    .await?;
             }
             anyhow::bail!("{} succeeded unexpectedly", syscall);
         }
@@ -78,18 +69,22 @@ pub async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::execute::ChannelLogger;
+    use tokio::sync::mpsc;
 
     #[tokio::test]
     async fn test_openat() {
         let (tx, _rx) = mpsc::channel(100);
-        let result = run(EbadfSyscall::Openat, "test-thread", tx).await;
+        let logger = ChannelLogger { tx };
+        let result = run(EbadfSyscall::Openat, "test-thread", &logger).await;
         assert!(result.is_ok(), "ebadf openat should succeed: {:?}", result);
     }
 
     #[tokio::test]
     async fn test_unlinkat() {
         let (tx, _rx) = mpsc::channel(100);
-        let result = run(EbadfSyscall::Unlinkat, "test-thread", tx).await;
+        let logger = ChannelLogger { tx };
+        let result = run(EbadfSyscall::Unlinkat, "test-thread", &logger).await;
         assert!(
             result.is_ok(),
             "ebadf unlinkat should succeed: {:?}",
