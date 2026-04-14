@@ -26,20 +26,13 @@ use tracing::{
 
 use util::ffi::IntoCString;
 
-use crate::{
-    tracee::{
-        SyscallResult,
-        memory::RemoteBuffer,
-        native::{InstructionPointer, NativeRegistersBackup},
-        registers::{EntryStop, ExitStop, Registers},
-        syscall_info::{SyscallInfo, SyscallStage},
-        thread::TraceeThread,
-    },
-    tracer::{
-        hypervisor::SyscallTime,
-        vfs::map_to_nix_errno,
-        work_state::{LastEntryStop, SyscallSuppression},
-    },
+use crate::tracee::{
+    SyscallResult,
+    memory::RemoteBuffer,
+    native::{InstructionPointer, NativeRegistersBackup},
+    registers::{EntryStop, ExitStop, Registers},
+    syscall_info::{SyscallInfo, SyscallStage, name},
+    thread::TraceeThread,
 };
 
 use super::{
@@ -51,9 +44,13 @@ use super::{
     },
     process_env::ProcessEnvironment,
     ptrace_ext,
+    stats::ProgramStats,
     syscalls::{AutoResolveConfig, AutoResolveRule},
+    vfs::map_to_nix_errno,
     vfs::{FsOp, ReaddirSessionKey, ResolutionResult, Symlinks, VFS, VfsRef},
-    work_state::{MmapInjection, PathRewrite, PendingOpenPath, WorkState},
+    work_state::{
+        LastEntryStop, MmapInjection, PathRewrite, PendingOpenPath, SyscallSuppression, WorkState,
+    },
 };
 
 // ==========================================
@@ -87,7 +84,7 @@ pub struct TracedThread {
     /// Safe because the tracer is single-threaded and the hypervisor owns the `VFS`.
     pub vfs: VfsRef,
     /// Shared syscall timing accumulator. One instance shared across all threads.
-    pub syscall_time: Arc<RefCell<SyscallTime>>,
+    pub stats: Arc<RefCell<ProgramStats>>,
 }
 
 impl TracedThread {
@@ -104,7 +101,7 @@ impl TracedThread {
     pub fn new(
         tracee: TraceeThread,
         vfs: &mut VFS,
-        syscall_time: Arc<RefCell<SyscallTime>>,
+        syscall_time: Arc<RefCell<ProgramStats>>,
     ) -> Self {
         Self {
             pid: tracee.pid,
@@ -113,7 +110,7 @@ impl TracedThread {
             env: Arc::new(RefCell::new(ProcessEnvironment::new())),
             work: WorkState::default(),
             vfs: VfsRef::new(vfs),
-            syscall_time,
+            stats: syscall_time,
         }
     }
 
@@ -231,7 +228,7 @@ impl TracedThread {
                         let mut child_thread = TracedThread::new(
                             TraceeThread::new(child_pid),
                             &mut self.vfs,
-                            Arc::clone(&self.syscall_time),
+                            Arc::clone(&self.stats),
                         );
 
                         child_thread.work.pending_sigstop_suppression = true;
@@ -308,81 +305,82 @@ impl TracedThread {
 
     #[instrument(level = Level::DEBUG, skip(self), fields(%self.pid), err)]
     pub fn handle_syscall_stop(&mut self) -> anyhow::Result<ThreadAction> {
-        let span = debug_span!("syscall stop", "sysno" = Empty);
+        let span = debug_span!("syscall stop", sysno = Empty);
         let _ = span.enter();
 
-        let syscall_info = self.tracee.syscall_info.load()?;
-        info!(?syscall_info, last_entry_stop = ?self.work.last_entry_stop, "Syscall stop triggered");
+        let start_time = Instant::now();
 
-        match syscall_info.stage {
+        let syscall_info = self.tracee.syscall_info.load()?;
+        debug!(?syscall_info, last_entry_stop = ?self.work.last_entry_stop, "Syscall stop triggered");
+        span.record("sysno", name(&syscall_info.try_sysno()));
+
+        let mut sysno: Option<Sysno> = syscall_info.try_sysno();
+
+        let ret = match syscall_info.stage {
             SyscallStage::Entry { sys } => {
                 if let Some(last_entry_stop) = self.work.last_entry_stop.as_ref() {
                     if syscall_info.state != last_entry_stop.state {
-                        bail!(
+                        Err(anyhow!(
                             "Syscall entry state has diverged from last entry stop state: expected: {:?}, but was: {:?}",
                             last_entry_stop.state,
                             syscall_info.state
+                        ))
+                    } else {
+                        debug!(
+                            ?last_entry_stop,
+                            "Syscall entry already recorded at this state, skipping syscall entry stop."
                         );
+
+                        Ok(ThreadAction::Resume)
                     }
+                } else {
+                    let mut syscall = LastEntryStop::new(sys.sysno(), sys.args, syscall_info.state);
+                    self.handle_syscall_entry_stop(&mut syscall)?;
+                    self.work.last_entry_stop = Some(syscall);
 
-                    debug!(
-                        ?last_entry_stop,
-                        "Syscall entry already recorded at this state, skipping syscall entry stop."
-                    );
-                    return Ok(ThreadAction::Resume);
+                    Ok(ThreadAction::Resume)
                 }
-
-                let sysno = sys.sysno();
-
-                span.record("sysno", sysno.name());
-
-                let t = Instant::now();
-                let mut syscall = LastEntryStop::new(sysno, sys.args, syscall_info.state);
-                let result = self.handle_syscall_entry_stop(&mut syscall);
-                self.work.last_entry_stop = Some(syscall);
-                self.syscall_time.borrow_mut().record(sysno, t.elapsed());
-                result.map(|()| ThreadAction::Resume)
             }
-            SyscallStage::Exit { ret } => {
-                let Some(last_entry_stop) = self.work.last_entry_stop.take() else {
-                    bail!(
-                        "Syscall exit stop triggered without current syscall set: {:?}",
-                        syscall_info
-                    );
-                };
+            SyscallStage::Exit { ret } => match self.work.last_entry_stop.take() {
+                Some(last_entry_stop) => {
+                    sysno = Some(last_entry_stop.no);
 
-                let sysno = last_entry_stop.no;
+                    let sysno = last_entry_stop.no;
 
-                span.record("sysno", sysno.to_string());
-
-                if sysno != execve
-                    && sysno != rt_sigreturn
-                    && syscall_info.state != last_entry_stop.state
-                {
-                    bail!(
-                        "Syscall entry state has diverged from last entry stop state: expected: {:?}, but was: {:?}",
-                        last_entry_stop.state,
-                        syscall_info.state
-                    );
+                    if sysno != execve
+                        && sysno != rt_sigreturn
+                        && syscall_info.state != last_entry_stop.state
+                    {
+                        Err(anyhow!(
+                            "Syscall entry state has diverged from last entry stop state: expected: {:?}, but was: {:?}",
+                            last_entry_stop.state,
+                            syscall_info.state
+                        ))
+                    } else {
+                        self.handle_syscall_exit_stop(last_entry_stop, ret)
+                            .map(|_| ThreadAction::Resume)
+                    }
                 }
-
-                let t = Instant::now();
-                let result = self.handle_syscall_exit_stop(last_entry_stop, ret);
-                self.syscall_time.borrow_mut().record(sysno, t.elapsed());
-                result.map(|()| ThreadAction::Resume)
-            }
+                None => Err(anyhow!(
+                    "Syscall exit stop triggered without last entry stop set: {:?}",
+                    syscall_info
+                )),
+            },
             SyscallStage::Seccomp { .. } => {
-                warn!(
+                debug!(
                     ?syscall_info,
                     "Syscall stop triggered with Seccomp SyscallInfo, routing to seccomp handler"
                 );
+
                 self.handle_seccomp_event_stop(&syscall_info)
             }
             _ => {
                 warn!(?syscall_info, "Non-entry/exit syscall stop, ignoring");
                 Ok(ThreadAction::Resume)
             }
-        }
+        };
+
+        self.stats.borrow_mut().record(sysno, ret, start_time)
     }
 
     #[instrument(level = Level::DEBUG, skip(self), fields(%self.pid), err)]
@@ -390,7 +388,10 @@ impl TracedThread {
         &mut self,
         syscall_info: &SyscallInfo,
     ) -> anyhow::Result<ThreadAction> {
-        let span = debug_span!("seccomp stop", sysno = Empty);
+        let span = debug_span!(
+            "seccomp event stop",
+            sysno = name(&syscall_info.try_sysno())
+        );
         let _ = span.enter();
 
         if let Some(last_entry_stop) = &self.work.last_entry_stop {
@@ -420,21 +421,16 @@ impl TracedThread {
             );
         };
 
-        let sysno = sys.sysno();
-
-        span.record("sysno", sysno.name());
-
-        let t = Instant::now();
-        let mut syscall = LastEntryStop::new(sysno, sys.args, syscall_info.state);
-        let result = self.handle_syscall_entry_stop(&mut syscall);
+        let mut syscall = LastEntryStop::new(sys.sysno(), sys.args, syscall_info.state);
+        self.handle_syscall_entry_stop(&mut syscall)?;
         self.work.last_entry_stop = Some(syscall);
-        self.syscall_time.borrow_mut().record(sysno, t.elapsed());
-        result.map(|()| ThreadAction::Resume)
+
+        Ok(ThreadAction::Resume)
     }
 
     #[instrument(level = Level::DEBUG, skip(self, syscall), fields(%self.pid, %syscall.no), err)]
     pub fn handle_syscall_entry_stop(&mut self, syscall: &mut LastEntryStop) -> anyhow::Result<()> {
-        let span = trace_span!("entry stop");
+        let span = trace_span!("entry stop", sysno = syscall.no.name());
         let _ = span.enter();
 
         if self.try_scratch_alloc(syscall)?.is_break() {
@@ -915,7 +911,7 @@ impl TracedThread {
         mut syscall: LastEntryStop,
         ret: SyscallResult,
     ) -> anyhow::Result<()> {
-        let span = trace_span!("exit stop");
+        let span = trace_span!("exit stop", sysno = syscall.no.name());
         let _ = span.enter();
 
         if self.try_mmap_injection(&mut syscall, ret)?.is_break() {
@@ -1807,7 +1803,7 @@ impl TracedThread {
         syscall: &mut LastEntryStop,
         entry_regs: &Registers<EntryStop>,
     ) -> anyhow::Result<()> {
-        let span = info_span!("execve", pid = %self.pid);
+        let span = info_span!("execve entry stop", pid = %self.pid);
         let _enter = span.enter();
 
         let command_path_ptr = entry_regs.syscall.args[0];

@@ -8,6 +8,7 @@ pub mod memory;
 pub mod process_env;
 pub mod ptrace_ext;
 pub mod seccomp;
+pub mod stats;
 pub mod syscalls;
 pub mod thread;
 pub mod vfs;

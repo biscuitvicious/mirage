@@ -8,6 +8,7 @@ use std::{
     io::{BufRead, BufReader},
     iter::chain,
     path::{Path, PathBuf},
+    thread,
 };
 
 use util::{
@@ -574,6 +575,20 @@ impl<'a> CommandResultInspector<'a> {
 
     fn mounts(&'a self) -> Vec<Mount> {
         chain(self.mounts.clone(), self.exec.mounts.clone()).collect::<Vec<_>>()
+    }
+
+    pub fn print_timings(&self) -> &Self {
+        for line in self.log.read_lines_ok() {
+            if let Some(pos) = line.find("[bench] ") {
+                eprintln!(
+                    "  [{}] {}",
+                    thread::current().name().unwrap(),
+                    &line[pos + 8..]
+                );
+            }
+        }
+
+        self
     }
 
     pub fn contains(self, substring: &str) -> Self {

@@ -1,5 +1,3 @@
-use anyhow::Context;
-use duct::cmd;
 use std::{
     collections::HashMap,
     env,
@@ -8,6 +6,9 @@ use std::{
     iter::chain,
     path::{Path, PathBuf},
 };
+
+use anyhow::Context;
+use duct::cmd;
 
 use crate::{
     Gauntlet, GauntletTemp,

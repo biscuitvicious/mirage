@@ -1,11 +1,3 @@
-use anyhow::{Context, Result, anyhow, bail};
-use libc::{O_CLOEXEC, O_NONBLOCK, pipe2};
-use nix::errno::Errno;
-use nix::sys::ptrace;
-use nix::sys::signal;
-use nix::sys::signal::{Signal, kill};
-use nix::sys::wait::{WaitPidFlag, WaitStatus, waitpid};
-use nix::unistd::{ForkResult, Pid, chdir, execve, fork};
 use std::{
     cell::RefCell,
     collections::HashMap,
@@ -20,23 +12,33 @@ use std::{
     time::{Duration, Instant},
 };
 
+use anyhow::{Context, Result, anyhow, bail};
+use libc::{O_CLOEXEC, O_NONBLOCK, pipe2};
+use nix::{
+    errno::Errno,
+    sys::{
+        ptrace,
+        signal::{self, Signal, kill},
+        wait::{WaitPidFlag, WaitStatus, waitpid},
+    },
+    unistd::{ForkResult, Pid, chdir, execve, fork},
+};
 use syscalls::Sysno;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use util::{
     ffi::{IntoCString, IntoCStrings},
     fmt::truncating_join,
 };
 
-use crate::{
-    tracee::{syscall_info::ProgramState, thread::TraceeThread},
-    tracer::{
-        hypervisor::SyscallTime,
-        ptrace_ext,
-        thread::TracedThread,
-        vfs::{FsOp, Symlinks, VFS},
-        work_state::LastEntryStop,
-    },
+use crate::tracee::{syscall_info::ProgramState, thread::TraceeThread};
+
+use super::{
+    ptrace_ext,
+    stats::ProgramStats,
+    thread::TracedThread,
+    vfs::{FsOp, Symlinks, VFS},
+    work_state::LastEntryStop,
 };
 
 #[repr(i32)]
@@ -555,7 +557,7 @@ impl BootstrapForkParent {
             let mut root_thread = TracedThread::new(
                 self.tracee,
                 &mut self.vfs,
-                Arc::new(RefCell::new(SyscallTime::new())),
+                Arc::new(RefCell::new(ProgramStats::default())),
             );
 
             if !self.seccomp {
@@ -579,7 +581,10 @@ impl BootstrapForkParent {
             // relative paths against them
             self.populate_initial_fds(&mut root_thread)?;
 
-            info!(elapsed = ?total_start.elapsed(), "Bootstrap complete");
+            debug!(
+                "[bench] bootstrap: {:.2}ms",
+                total_start.elapsed().as_micros() as f64 / 1000.0
+            );
 
             Ok(BootstrapHandover {
                 vfs: self.vfs,

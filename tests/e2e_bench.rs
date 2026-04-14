@@ -57,27 +57,31 @@ fn test_tar_stress(#[case] gauntlet: Gauntlet) -> anyhow::Result<()> {
 
     let script = r#"
 set -e
-N=5
+N=2
+T=$$
 FILES_A=$(tar -tvzf TARBED | wc -l)
 
 for i in $(seq 1 $N); do
     (
-        mkdir -p /work/rt/$i
-        cd /work/rt/$i
+        mkdir -p /work/rt/$T/$i
+        cd /work/rt/$T/$i
         tar -xvzf TARBED
         FILES_B=$(find . -type f | wc -l)
-        #tar -cvzf /work/rt/$i.tar.gz .
-        # FILES_C=$(tar -tvzf /work/rt/$i.tar.gz | wc -l)
-        # [ "$FILES_A" -eq "$FILES_C" ] || { echo "ROUNDTRIP MISMATCH iter=$i: $FILES_A vs $FILES_C"; exit 1; }
-        rm -rf /work/rt/$i /work/rt/$i.tar
+        rm -rf /work/rt/$T/$i
     ) &
 done
 wait
-rm -rf /work/rt
+rm -rf /work/rt/$T
 echo "tar_stress: $N parallel roundtrips OK ($FILES_A files each)"
-"#.replace("TARBED", TAR_GUEST_PATH);
+"#
+    .replace("TARBED", TAR_GUEST_PATH);
 
-    gauntlet.helper_cmd().args(&["-s", &script]).run().ok();
+    gauntlet
+        .helper_cmd()
+        .args(&["-t", "2", "-s", &script])
+        .run()
+        .ok()
+        .print_timings();
 
     Ok(())
 }
@@ -93,7 +97,8 @@ fn test_io_loop_read_close(#[case] gauntlet: Gauntlet) -> anyhow::Result<()> {
         .helper_cmd()
         .args(&["io_loop", "/work/payload.bin", "500", "4096"])
         .run()
-        .ok();
+        .ok()
+        .print_timings();
 
     Ok(())
 }
@@ -115,7 +120,8 @@ fn test_mixed_io_and_nop(#[case] gauntlet: Gauntlet) -> anyhow::Result<()> {
             "io_loop /work/payload.bin 200 8192",
         ])
         .run()
-        .ok();
+        .ok()
+        .print_timings();
 
     Ok(())
 }

@@ -93,6 +93,15 @@ impl Debug for SyscallInfo {
     }
 }
 
+impl SyscallInfo {
+    pub fn try_sysno(&self) -> Option<Sysno> {
+        match self.stage {
+            SyscallStage::Entry { sys, .. } | SyscallStage::Seccomp { sys, .. } => sys.try_sysno(),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct SyscallDef {
     pub nr: u64,
@@ -138,6 +147,10 @@ impl Debug for SyscallDef {
             .field(&Hex(self.args[5]))
             .finish()
     }
+}
+
+pub fn name(sysno: &Option<Sysno>) -> &'static str {
+    sysno.as_ref().map(|s| s.name()).unwrap_or("<unmapped>")
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Default)]

@@ -1,12 +1,6 @@
 use std::{
-    cell::RefCell,
-    cmp::Reverse,
-    collections::HashMap,
-    fmt::Debug,
-    fs::read_link,
-    path::PathBuf,
-    sync::Arc,
-    time::{Duration, Instant},
+    cell::RefCell, collections::HashMap, fmt::Debug, fs::read_link, path::PathBuf, sync::Arc,
+    time::Instant,
 };
 
 use anyhow::bail;
@@ -18,14 +12,16 @@ use nix::{
     },
     unistd::Pid,
 };
-use syscalls::Sysno;
-use tracing::{Level, debug, debug_span, error, info, instrument, trace, warn};
+use tracing::{
+    Level, debug, debug_span, error, info, info_span, instrument, trace, trace_span, warn,
+};
 
 use crate::tracee::thread::TraceeThread;
 
 use super::{
     ThreadAction,
     bootstrap::BootstrapHandover,
+    stats::ProgramStats,
     thread::TracedThread,
     vfs::{VFS, VfsRef},
 };
@@ -34,66 +30,13 @@ use super::{
 // Hypervisor
 // ==========================================
 
-#[derive(Default, Debug)]
-struct StopCounts {
-    total: u64,
-    syscall: u64,
-    event: u64,
-    signal: u64,
-    exit: u64,
-}
-
-impl StopCounts {
-    fn record(&mut self, status: &WaitStatus) {
-        self.total += 1;
-        match status {
-            WaitStatus::PtraceSyscall(_) => self.syscall += 1,
-            WaitStatus::PtraceEvent(_, _, _) => self.event += 1,
-            WaitStatus::Stopped(_, _) => self.signal += 1,
-            WaitStatus::Exited(_, _) | WaitStatus::Signaled(_, _, _) => self.exit += 1,
-            _ => {}
-        }
-    }
-}
-
-#[derive(Clone, Debug, Default)]
-pub struct SyscallTime {
-    syscall_time: HashMap<Sysno, Duration>,
-}
-
-impl SyscallTime {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    pub fn measure<R>(&mut self, sysno: Sysno, f: impl FnOnce() -> R) -> R {
-        let t = Instant::now();
-
-        let ret = f();
-
-        *self.syscall_time.entry(sysno).or_default() += t.elapsed();
-
-        ret
-    }
-
-    pub fn record(&mut self, sysno: Sysno, elapsed: Duration) {
-        *self.syscall_time.entry(sysno).or_default() += elapsed;
-    }
-
-    pub fn top(&self, n: usize) -> impl Iterator<Item = (&Sysno, &Duration)> {
-        let mut syscall_times: Vec<_> = self.syscall_time.iter().collect();
-        syscall_times.sort_unstable_by_key(|(_, v)| Reverse(*v));
-        syscall_times.into_iter().take(n)
-    }
-}
-
 #[derive(Clone, Debug)]
 pub struct Hypervisor {
     vfs: VFS,
     threads: HashMap<Pid, TracedThread>,
     root_pid: Pid,
     root_exit_code: Option<i32>,
-    syscall_time: Arc<RefCell<SyscallTime>>,
+    stats: Arc<RefCell<ProgramStats>>,
     seccomp: bool,
 }
 // Hypervisor
@@ -111,34 +54,35 @@ impl Hypervisor {
         let threads = HashMap::from([(root_child.pid, root_child)]);
 
         #[allow(clippy::arc_with_non_send_sync)]
-        let syscall_time = Arc::new(RefCell::new(SyscallTime::new()));
+        let stats = Arc::new(RefCell::new(ProgramStats::default()));
 
         Self {
             vfs,
             threads,
             root_pid,
             root_exit_code: None,
-            syscall_time,
+            stats,
             seccomp: seccomp_mode,
         }
     }
 
     pub fn run(&mut self) -> anyhow::Result<i32> {
-        let total_start = Instant::now();
-
-        let span = tracing::info_span!("Hypervisor");
+        let span = info_span!("hypervisor");
         let _enter = span.enter();
 
-        info!("Resuming root process...");
+        info!(
+            "[bench] entering hypervisor [bpf-filtering: {}]",
+            if self.seccomp { "on" } else { "off" }
+        );
 
         // Fix up VFS pointers because VFS moved into this struct by value
         // The root thread was initialized against a stack-local VFS instance earlier.
         // Also inject the shared syscall_time Arc.
         let vfs_ref = VfsRef::new(&mut self.vfs);
-        let syscall_time = Arc::clone(&self.syscall_time);
+        let stats = Arc::clone(&self.stats);
         for thread in self.threads.values_mut() {
             thread.vfs = vfs_ref.clone();
-            thread.syscall_time = Arc::clone(&syscall_time);
+            thread.stats = Arc::clone(&stats);
         }
 
         // Kickstart all initial threads (currently just the root)
@@ -148,92 +92,60 @@ impl Hypervisor {
 
         info!("Done: Entering tracer loop");
 
-        let mut stop_counts = StopCounts::default();
-        let mut loop_count: u64 = 0;
-        let mut wait_time: u64 = 0;
-        let mut dispatch_time: u64 = 0;
-        let loop_start = Instant::now();
-
         loop {
-            let span = tracing::trace_span!("loop");
+            let span = trace_span!("loop");
             let _ = span.enter();
-
-            loop_count += 1;
 
             let wait_start = Instant::now();
             let wait_status = match waitpid(None, None) {
                 Ok(s) => s,
                 Err(nix::Error::ECHILD) => {
-                    info!("No children left (ECHILD). Exiting.");
+                    debug!("No children left (ECHILD). Exiting.");
                     break;
                 }
                 Err(e) => bail!("failure occurred during process tracing: {}", e),
             };
-            wait_time += wait_start.elapsed().as_micros() as u64;
+            self.stats.borrow_mut().wait_time += wait_start.elapsed();
 
+            let busy_start = Instant::now();
             trace!(?wait_status, "Woken up by waitpid");
-            stop_counts.record(&wait_status);
+            self.stats.borrow_mut().stop_counts.record(&wait_status);
 
-            if let Some(pid) = wait_status.pid() {
-                if pid == self.root_pid {
-                    match wait_status {
-                        WaitStatus::Exited(_, code) => {
-                            self.root_exit_code.get_or_insert(code);
-                        }
-                        WaitStatus::Signaled(_, sig, _) => {
-                            self.root_exit_code.get_or_insert(128 + sig as i32);
-                        }
-                        _ => {}
+            let Some(pid) = wait_status.pid() else {
+                warn!(
+                    ?wait_status,
+                    "Woken up by a wait status without a pid, skipping"
+                );
+                continue;
+            };
+
+            if pid == self.root_pid {
+                match wait_status {
+                    WaitStatus::Exited(_, code) => {
+                        self.root_exit_code.get_or_insert(code);
                     }
+                    WaitStatus::Signaled(_, sig, _) => {
+                        self.root_exit_code.get_or_insert(128 + sig as i32);
+                    }
+                    _ => {}
                 }
-
-                let dispatch_start = Instant::now();
-                if let Err(e) = self.dispatch_wait_status(pid, wait_status) {
-                    warn!(?pid, error = ?e, "Error occurred in wait status dispatch");
-                }
-                dispatch_time += dispatch_start.elapsed().as_micros() as u64;
-            } else {
-                warn!(?wait_status, "Woken up by a wait status without a pid!")
             }
-        }
-        let loop_time = loop_start.elapsed();
 
-        let total_time = total_start.elapsed();
+            if let Err(e) = self.dispatch_wait_status(pid, wait_status) {
+                warn!(?pid, error = ?e, "Error occurred in wait status dispatch");
+            }
 
-        if total_time.as_secs_f64() > 0.01 {
-            let top_str = self
-                .syscall_time
-                .borrow()
-                .top(5)
-                .map(|(sysno, dur)| format!("{}={:.2}ms", sysno, dur.as_micros() as f64 / 1000.0))
-                .collect::<Vec<_>>()
-                .join(", ");
-
-            info!(
-                "Final Total: Timings: {:.2}s | Loop: {:.2}s ({} iterations, {} syscalls) | Wait: {:.2}s | Dispatch: {:.2}s | Top: {}",
-                total_time.as_secs_f64(),
-                loop_time.as_secs_f64(),
-                loop_count,
-                stop_counts.syscall,
-                wait_time as f64 / 1_000_000.0,
-                dispatch_time as f64 / 1_000_000.0,
-                top_str,
-            );
+            self.stats.borrow_mut().busy_time += busy_start.elapsed();
         }
 
-        info!(?stop_counts, "All threads exited");
+        info!(
+            "[bench] program done [time: {:.1}s]",
+            self.stats.borrow().total_time().as_secs_f64(),
+        );
 
-        let (hits, misses) = self.vfs.cache_stats();
-        let total = hits + misses;
-        if total > 0 {
-            let pct = (hits as f64 / total as f64) * 100.0;
-            info!(
-                hits,
-                misses,
-                pct = format_args!("{:.1}%", pct),
-                "Resolution cache stats"
-            );
-        }
+        self.stats
+            .borrow()
+            .report_statistics(self.vfs.cache_stats());
 
         Ok(self.root_exit_code.unwrap_or(0))
     }
@@ -249,7 +161,7 @@ impl Hypervisor {
                 let new_thread = TracedThread::new(
                     TraceeThread::new(pid),
                     &mut self.vfs,
-                    Arc::clone(&self.syscall_time),
+                    Arc::clone(&self.stats),
                 );
                 let guest_cwd = read_link(format!("/proc/{}/cwd", pid.as_raw()))
                     .ok()
@@ -294,7 +206,7 @@ impl Hypervisor {
                 }
             }
             Ok(ThreadAction::Reap) => {
-                info!("Process exited, detaching");
+                debug!("Process exited, detaching");
                 self.vfs.close_readdir_sessions_for_tgid(thread.tgid);
             }
             Err(e) => {
@@ -347,13 +259,16 @@ impl Hypervisor {
             WaitStatus::PtraceSyscall(_) => thread.handle_syscall_stop(),
 
             WaitStatus::PtraceEvent(_pid, signal, event_raw_id) => {
+                let start_time = Instant::now();
+
                 match event_raw_id {
                     libc::PTRACE_EVENT_EXEC => {
                         thread.handle_exec_event_stop(threads)?;
+
                         Ok(ThreadAction::Resume)
                     }
                     libc::PTRACE_EVENT_EXIT => {
-                        info!("Process exiting");
+                        debug!("Process exiting");
 
                         // TODO: Use this to clean up readdir sessions, etc.
                         Ok(ThreadAction::Resume)
@@ -364,12 +279,16 @@ impl Hypervisor {
                     libc::PTRACE_EVENT_SECCOMP => {
                         if self.seccomp {
                             let syscall_info = thread.tracee.syscall_info.load()?;
-                            info!(?syscall_info, last_entry_stop = ?thread.work.last_entry_stop, "Seccomp event stop triggered");
+                            debug!(?syscall_info, last_entry_stop = ?thread.work.last_entry_stop, "Seccomp event stop triggered");
 
-                            thread.handle_seccomp_event_stop(&syscall_info)
+                            let ret = thread.handle_seccomp_event_stop(&syscall_info);
+                            self.stats.borrow_mut().record(
+                                syscall_info.try_sysno(),
+                                ret,
+                                start_time,
+                            )
                         } else {
-                            warn!("Seccomp event with seccomp disabled, ignoring");
-                            Ok(ThreadAction::Resume)
+                            bail!("Seccomp event with seccomp disabled");
                         }
                     }
                     libc::PTRACE_EVENT_STOP => {
@@ -415,7 +334,7 @@ impl Hypervisor {
                     // The parent process (e.g. the shell) should not see this, otherwise it
                     // will assume the child process has been suspended.
                     thread.work.pending_sigstop_suppression = false;
-                    info!("Swallowing initial SIGSTOP for new child process");
+                    debug!("Swallowing initial SIGSTOP for new child process");
                 } else {
                     // External SIGSTOP (e.g., kill -STOP, Ctrl+Z) — forward to tracee.
                     debug!("Forwarding external SIGSTOP to tracee");
@@ -435,14 +354,14 @@ impl Hypervisor {
             }
 
             WaitStatus::Exited(_, code) => {
-                let span = tracing::info_span!("exited", pid = %thread.pid, code);
+                let span = info_span!("exited", pid = %thread.pid, code);
                 let _ = span.enter();
-                info!("Process exited");
+                debug!("Process exited");
                 Ok(ThreadAction::Reap)
             }
 
             WaitStatus::Signaled(_, signal, _) => {
-                let span = tracing::info_span!("killed", pid = %thread.pid, %signal);
+                let span = info_span!("killed", pid = %thread.pid, %signal);
                 let _ = span.enter();
                 info!("Process killed, exiting");
                 Ok(ThreadAction::Reap)
@@ -450,6 +369,7 @@ impl Hypervisor {
 
             unexpected_status => {
                 warn!(wait_status = ?unexpected_status, "Unexpected wait status received, ignoring");
+
                 Ok(ThreadAction::Resume)
             }
         }

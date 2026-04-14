@@ -60,6 +60,12 @@ impl ResolutionFingerprint {
         }
     }
 
+    /// Record the mtime of a path using already-obtained metadata.
+    /// Avoids a redundant symlink_metadata syscall.
+    pub fn record_with_meta(&mut self, path: &std::path::Path, meta: &std::fs::Metadata) {
+        self.entries.push((path.to_path_buf(), meta.mtime_nsec()));
+    }
+
     /// Validate that all recorded mtimes still match the filesystem.
     /// Returns true if the fingerprint is still valid (cache hit).
     fn is_valid(&self) -> bool {
@@ -81,8 +87,8 @@ const DEFAULT_CAPACITY: usize = 2048;
 pub(super) struct ResolutionCache {
     cache: RefCell<LruCache<CacheKey, ResolutionFingerprint>>,
     results: RefCell<LruCache<CacheKey, ResolutionResult>>,
-    hits: Cell<u64>,
-    misses: Cell<u64>,
+    hits: Cell<usize>,
+    misses: Cell<usize>,
 }
 
 impl Clone for ResolutionCache {
@@ -133,7 +139,7 @@ impl ResolutionCache {
         self.results.borrow_mut().put(key, result);
     }
 
-    pub fn stats(&self) -> (u64, u64) {
+    pub fn stats(&self) -> (usize, usize) {
         (self.hits.get(), self.misses.get())
     }
 }
