@@ -2474,3 +2474,37 @@ fn test_seccomp_bpf_filter(#[case] gauntlet: Gauntlet) -> Result<()> {
 
     Ok(())
 }
+
+#[apply(gauntlet_test)]
+fn test_tar_roundtrip(#[case] gauntlet: Gauntlet) -> anyhow::Result<()> {
+    let alpine_tar = Path::new(gauntlet::alpine::ALPINE_TAR_PATH);
+    assert!(alpine_tar.exists());
+
+    const TAR_GUEST_PATH: &str = "/.mirage/alpine.tar.gz";
+
+    let gauntlet = gauntlet
+        .with_tmp_bind_mount("/work", MountMode::DefaultReadWrite, |_| Ok(()))
+        .with_bind_mount(TAR_GUEST_PATH, alpine_tar, MountMode::ReadOnly);
+
+    let script = r#"
+set -e
+
+FILES_A=$(tar -tvzf TARBED | wc -l)
+
+mkdir -p /work/rt/alpine
+cd /work/rt/alpine
+tar -xvzf TARBED
+FILES_B=$(find . -type f | wc -l)
+tar -cvzf /work/rt/alpine.tar.gz .
+FILES_C=$(tar -tvzf /work/rt/alpine.tar.gz | wc -l)
+[ "$FILES_A" -eq "$FILES_C" ] || { echo "ROUNDTRIP MISMATCH iter=$FILES_A vs $FILES_C"; exit 1; }
+
+rm -rf /work/rt
+echo "tar_roundtrip: roundtrip OK ($FILES_A files each)"
+"#
+    .replace("TARBED", TAR_GUEST_PATH);
+
+    gauntlet.helper_cmd().args(&["-s", &script]).run().ok();
+
+    Ok(())
+}

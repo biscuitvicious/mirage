@@ -578,6 +578,10 @@ impl TracedThread {
         }
 
         let fd = syscall.args[0];
+        if !self.env.borrow().synthetic_fds.contains(&fd) {
+            return Ok(ControlFlow::Continue(()));
+        }
+
         let Some(virtual_path) = self.env.borrow().fd_paths.get(&fd).cloned() else {
             return Ok(ControlFlow::Continue(()));
         };
@@ -622,6 +626,7 @@ impl TracedThread {
             fd,
             virtual_path = ?virtual_path,
             ino,
+            stat_hex = %stat_data.iter().map(|b| format!("{b:02x}")).collect::<String>(),
             "FSTAT: Returning synthetic stat for virtual fd"
         );
 

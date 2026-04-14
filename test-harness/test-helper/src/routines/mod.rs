@@ -14,6 +14,8 @@ pub mod close_range;
 pub mod ebadf;
 pub mod fstat;
 pub mod getpid;
+pub mod io_loop;
+pub mod nop_loop;
 pub mod openat2;
 pub mod rename;
 pub mod sleep;
@@ -74,6 +76,25 @@ pub enum Routine {
     /// Get the process ID using getpid(2).
     #[command(before_help = "Routine: getpid")]
     Getpid,
+    /// Read a file in a tight loop, hammering open/read/close syscalls.
+    #[command(before_help = "Routine: io_loop")]
+    IoLoop {
+        /// Path to the file to read.
+        path: PathBuf,
+        /// Number of iterations (open+read-all+close per iteration).
+        #[arg(default_value = "1000")]
+        iterations: u64,
+        /// Read block size in bytes.
+        #[arg(default_value = "4096")]
+        block_size: usize,
+    },
+    /// Tight loop of read/write/getpid on /dev/null — minimal syscall overhead benchmark.
+    #[command(before_help = "Routine: nop_loop")]
+    NopLoop {
+        /// Number of iterations (each does read+write+getpid = 3 syscalls).
+        #[arg(default_value = "100000")]
+        iterations: u64,
+    },
     /// Open and write to a file using the modern openat2(2) syscall.
     ///
     /// This routine verifies advanced flags and ensures CoW (Copy-on-Write) works
@@ -123,6 +144,20 @@ impl Display for Routine {
             Self::Ebadf { syscall } => write!(f, "ebadf {}", syscall),
             Self::Fstat { path } => write!(f, "fstat {}", path.display()),
             Self::Getpid => write!(f, "getpid"),
+            Self::IoLoop {
+                path,
+                iterations,
+                block_size,
+            } => {
+                write!(
+                    f,
+                    "io_loop {} {} {}",
+                    path.display(),
+                    iterations,
+                    block_size
+                )
+            }
+            Self::NopLoop { iterations } => write!(f, "nop_loop {}", iterations),
             Self::Openat2 { path, flags } => write!(f, "openat2 {} {}", path.display(), flags),
             Self::Rename { src, dst } => {
                 write!(f, "rename {} {}", src.display(), dst.display())
@@ -144,6 +179,12 @@ impl Routine {
             Self::Ebadf { syscall } => ebadf::run(*syscall, thread_name, logger).await,
             Self::Fstat { path } => fstat::run(path, thread_name, logger).await,
             Self::Getpid => getpid::run(thread_name, logger).await,
+            Self::IoLoop {
+                path,
+                iterations,
+                block_size,
+            } => io_loop::run(path, *iterations, *block_size, thread_name, logger).await,
+            Self::NopLoop { iterations } => nop_loop::run(*iterations, thread_name, logger).await,
             Self::Openat2 { path, flags } => openat2::run(path, *flags, thread_name, logger).await,
             Self::Rename { src, dst } => rename::run(src, dst, thread_name, logger).await,
             Self::Sleep { millis } => sleep::run(*millis, thread_name, logger).await,

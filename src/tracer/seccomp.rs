@@ -89,6 +89,7 @@ pub const SECCOMP_TRACE_SYSCALLS: &[Sysno] = &[
     Sysno::clone,       // process/thread creation
     Sysno::close,       // fd closure (synthetic fd cleanup)
     Sysno::close_range, // bulk fd closure
+    Sysno::creat,       // file create (legacy open with O_CREAT|O_WRONLY|O_TRUNC)
     Sysno::dup,         // fd duplication
     Sysno::dup2,        // fd duplication
     Sysno::dup3,        // fd duplication with flags

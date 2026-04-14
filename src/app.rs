@@ -1,5 +1,6 @@
 use anyhow::{Context, Result, bail};
 use clap::Parser;
+use std::collections::HashSet;
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
@@ -28,10 +29,6 @@ pub struct Args {
     ///   -b /src:/dst      => /src:/dst:rw
     #[arg(short, long)]
     bind: Vec<String>,
-
-    /// Auto-mount system interfaces (/dev, /proc, /sys) in-place
-    #[arg(short, long)]
-    system: bool,
 
     /// Pass through all host environment variables to the guest
     #[arg(long)]
@@ -137,82 +134,55 @@ fn parse_mounts(
 
     let mut args = args.into_iter();
     while let Some(arg) = args.next() {
-        if arg == "-s" || arg == "--system" {
-            raw_sequence.push(("system".to_string(), true));
-        } else if (arg == "-b" || arg == "--bind")
+        if (arg == "-b" || arg == "--bind")
             && let Some(spec) = args.next()
         {
-            raw_sequence.push((spec, false));
+            raw_sequence.push(spec);
         }
     }
 
     let mut mount_specs: Vec<(PathBuf, PathBuf, MountMode, Option<Arc<File>>)> = Vec::new();
-    for (entry, is_system) in &raw_sequence {
-        let specs_to_parse = if entry == "system" {
-            vec![
-                "/dev::rw".to_string(),
-                "/proc::rw".to_string(),
-                "/sys::rw".to_string(),
-            ]
-        } else {
-            vec![entry.clone()]
-        };
+    for spec in &raw_sequence {
+        match parse_bind_mount(spec) {
+            Ok(specs) => {
+                for (host, guest, mode) in specs {
+                    let canonical_host = if host.exists() {
+                        std::fs::canonicalize(&host).unwrap_or(host)
+                    } else {
+                        std::fs::create_dir_all(&host).with_context(|| {
+                            format!("Failed to create host directory {:?}", host)
+                        })?;
+                        std::fs::canonicalize(&host).unwrap_or(host)
+                    };
 
-        for s in specs_to_parse {
-            match parse_bind_mount(&s) {
-                Ok(specs) => {
-                    for (host, guest, mode) in specs {
-                        let canonical_host = if host.exists() {
-                            std::fs::canonicalize(&host).unwrap_or(host)
-                        } else {
-                            std::fs::create_dir_all(&host).with_context(|| {
-                                format!("Failed to create host directory {:?}", host)
-                            })?;
-                            std::fs::canonicalize(&host).unwrap_or(host)
-                        };
+                    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
+                    let guest_abs = vfs::normalize_path(cwd.join(guest));
 
-                        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
-                        let guest_abs = vfs::normalize_path(cwd.join(guest));
+                    // --- IMMEDIATE LOCKING ---
+                    let anchor = match File::open(&canonical_host) {
+                        Ok(f) => Some(Arc::new(f)),
+                        Err(e) => {
+                            warn!(
+                                "Failed to anchor mount point {:?} for guest path {:?}: {:?}",
+                                canonical_host, guest_abs, e
+                            );
 
-                        // --- IMMEDIATE LOCKING ---
-                        let anchor = match File::open(&canonical_host) {
-                            Ok(f) => Some(Arc::new(f)),
-                            Err(e) => {
-                                if *is_system
-                                    && (canonical_host.starts_with("/dev")
-                                        || canonical_host.starts_with("/proc")
-                                        || canonical_host.starts_with("/sys"))
-                                {
-                                    warn!(
-                                        ?canonical_host,
-                                        error = ?e,
-                                        "Failed to anchor system mount point, proceeding without lock"
-                                    );
-                                    None
-                                } else {
-                                    return Err(e).with_context(|| {
-                                        format!(
-                                            "Failed to anchor mount point {:?} for guest path {:?}",
-                                            canonical_host, guest_abs
-                                        )
-                                    });
-                                }
-                            }
-                        };
+                            None
+                        }
+                    };
 
-                        mount_specs.push((canonical_host, guest_abs, mode, anchor));
-                    }
+                    mount_specs.push((canonical_host, guest_abs, mode, anchor));
                 }
-                Err(e) => {
-                    eprintln!("Error: {}", e);
-                    std::process::exit(1);
-                }
+            }
+            Err(e) => {
+                eprintln!("Error: {}", e);
+                std::process::exit(1);
             }
         }
     }
 
     if let Err(e) = validate_mounts(&mount_specs) {
-        eprintln!("{}", e);
+        eprintln!("Error: {}", e);
         std::process::exit(1);
     }
 
@@ -290,13 +260,19 @@ fn validate_mounts(specs: &Vec<(PathBuf, PathBuf, MountMode, Option<Arc<File>>)>
     // (Simplified anchor check here or relying on setup)
 
     // 2. Prevent Multiple RW layers on same path
-    let mut rw_paths = std::collections::HashSet::new();
-    for (_, guest, mode, _) in specs {
+    let mut rw_paths = HashSet::new();
+    for (host, guest, mode, _) in specs {
         if *mode == MountMode::ReadWrite {
             if rw_paths.contains(guest) {
                 bail!(
-                    "multiple read/write layers defined for the same mount point: {}",
-                    guest.display()
+                    "read/write layer already defined for mount point: [{}]:{}:{}",
+                    guest.display(),
+                    host.display(),
+                    match mode {
+                        MountMode::ReadOnly => "ro",
+                        MountMode::ReadWrite => "rw",
+                        MountMode::WorkDir => "wk",
+                    }
                 );
             }
             rw_paths.insert(guest.to_path_buf());

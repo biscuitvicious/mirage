@@ -144,7 +144,7 @@ pub static AUTO_RESOLVE_RULES: LazyLock<AutoResolveConfig> = LazyLock::new(|| {
         rules.push(
             idx_0_read_only_follow_symlinks.assign_to(vec![open, stat, chdir, access, statfs]),
         );
-        rules.push(idx_0_write_follow_symlinks.assign_to(vec![chmod, chown]));
+        rules.push(idx_0_write_follow_symlinks.assign_to(vec![chmod, chown, creat]));
         rules.push(idx_0_read_only_leave_symlinks.assign_to(vec![lstat, readlink]));
         rules.push(
             idx_1_read_only_follow_symlinks
@@ -337,6 +337,14 @@ mod tests {
             assert_eq!(rule.arg_idx, 0);
             assert_eq!(rule.access, FsOp::Delete);
             assert_eq!(rule.symlinks, Symlinks::Leave);
+        }
+
+        #[test]
+        fn test_legacy_creat() {
+            let rule = AutoResolveConfig::get(Sysno::creat).expect("creat should be configured");
+            assert_eq!(rule.arg_idx, 0);
+            assert_eq!(rule.access, FsOp::Write);
+            assert_eq!(rule.symlinks, Symlinks::Follow);
         }
 
         #[test]
