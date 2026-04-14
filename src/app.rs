@@ -1,10 +1,9 @@
 use anyhow::{Context, Result, bail};
 use clap::Parser;
-use std::collections::HashSet;
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
-use tracing::{info, warn};
+use tracing::info;
 
 use crate::tracer::vfs::MountEntry;
 use crate::{
@@ -88,10 +87,7 @@ where
     });
     info!(config = ?config, "Initialized config");
 
-    let mount_specs = parse_mounts(args())?;
-    info!(mount_specs = ?mount_specs, "Parsed mounts");
-
-    let vfs = build_vfs(mount_specs);
+    let vfs = build_vfs(&app_args.bind)?;
 
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
     let workdir = resolve_workdir(&vfs, app_args.work_dir.as_deref(), cwd);
@@ -126,88 +122,57 @@ where
     }
 }
 
-#[allow(clippy::type_complexity)]
-fn parse_mounts(
-    args: impl IntoIterator<Item = String>,
-) -> Result<Vec<(PathBuf, PathBuf, MountMode, Option<Arc<File>>)>> {
-    let mut raw_sequence = Vec::new();
-
-    let mut args = args.into_iter();
-    while let Some(arg) = args.next() {
-        if (arg == "-b" || arg == "--bind")
-            && let Some(spec) = args.next()
-        {
-            raw_sequence.push(spec);
-        }
-    }
-
-    let mut mount_specs: Vec<(PathBuf, PathBuf, MountMode, Option<Arc<File>>)> = Vec::new();
-    for spec in &raw_sequence {
-        match parse_bind_mount(spec) {
-            Ok(specs) => {
-                for (host, guest, mode) in specs {
-                    let canonical_host = if host.exists() {
-                        std::fs::canonicalize(&host).unwrap_or(host)
-                    } else {
-                        std::fs::create_dir_all(&host).with_context(|| {
-                            format!("Failed to create host directory {:?}", host)
-                        })?;
-                        std::fs::canonicalize(&host).unwrap_or(host)
-                    };
-
-                    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
-                    let guest_abs = vfs::normalize_path(cwd.join(guest));
-
-                    // --- IMMEDIATE LOCKING ---
-                    let anchor = match File::open(&canonical_host) {
-                        Ok(f) => Some(Arc::new(f)),
-                        Err(e) => {
-                            warn!(
-                                "Failed to anchor mount point {:?} for guest path {:?}: {:?}",
-                                canonical_host, guest_abs, e
-                            );
-
-                            None
-                        }
-                    };
-
-                    mount_specs.push((canonical_host, guest_abs, mode, anchor));
-                }
-            }
-            Err(e) => {
-                eprintln!("Error: {}", e);
-                std::process::exit(1);
-            }
-        }
-    }
-
-    if let Err(e) = validate_mounts(&mount_specs) {
-        eprintln!("Error: {}", e);
-        std::process::exit(1);
-    }
-
-    Ok(mount_specs)
-}
-
-fn build_vfs(mount_specs: Vec<(PathBuf, PathBuf, MountMode, Option<Arc<File>>)>) -> VFS {
+fn build_vfs(bind_specs: &[String]) -> Result<VFS> {
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
     let mut vfs = VFS::new();
 
-    for (h, g, m, a) in mount_specs {
-        vfs.add_mount(h, g, m, a);
+    for spec in bind_specs {
+        for (host, guest, mode) in parse_bind_mount(spec)? {
+            if host.as_os_str() == "/" && guest != Path::new("/") {
+                verbose!(
+                    "warning: mounting host root ({}) to non-root guest path ({}) creates a recursive filesystem view",
+                    host.display(),
+                    guest.display(),
+                );
+            }
+
+            let canonical_host = if host.exists() {
+                std::fs::canonicalize(&host).unwrap_or(host)
+            } else {
+                std::fs::create_dir_all(&host)
+                    .with_context(|| format!("Failed to create host directory {:?}", host))?;
+                std::fs::canonicalize(&host).unwrap_or(host)
+            };
+
+            let guest_abs = vfs::normalize_path(cwd.join(guest));
+
+            let anchor = match File::open(&canonical_host) {
+                Ok(f) => Some(Arc::new(f)),
+                Err(e) => {
+                    verbose!(
+                        "warning: failed to anchor mount point {:?} for guest path {:?}: {:?}",
+                        canonical_host,
+                        guest_abs,
+                        e
+                    );
+                    None
+                }
+            };
+
+            vfs.add_mount(canonical_host, guest_abs, mode, anchor);
+        }
     }
 
-    vfs
+    Ok(vfs)
 }
 
-fn parse_bind_mount(spec: &str) -> Result<Vec<(PathBuf, PathBuf, MountMode)>, String> {
+fn parse_bind_mount(spec: &str) -> Result<Vec<(PathBuf, PathBuf, MountMode)>> {
     let parts: Vec<&str> = spec.split(':').collect();
-    let mut results = Vec::new();
 
     let (host_str, guest_str, mode_str, scratch_str) = match parts.len() {
-        1 => (parts[0], parts[0], "rw", None), // Identity: /path
-        2 => (parts[0], parts[1], "rw", None), // Std: host:guest
+        1 => (parts[0], parts[0], "rw", None),
+        2 => (parts[0], parts[1], "rw", None),
         3 => {
-            // Check for empty guest slot: host::mode
             let guest = if parts[1].is_empty() {
                 parts[0]
             } else {
@@ -216,21 +181,15 @@ fn parse_bind_mount(spec: &str) -> Result<Vec<(PathBuf, PathBuf, MountMode)>, St
             (parts[0], guest, parts[2], None)
         }
         4 => {
-            if parts[2] == "rw" {
-                (parts[0], parts[1], "rw", Some(parts[3]))
-            } else {
-                return Err(format!(
+            if parts[2] != "rw" {
+                bail!(
                     "Scratch directory can only be specified for 'rw' mounts: {}",
                     spec
-                ));
+                );
             }
+            (parts[0], parts[1], "rw", Some(parts[3]))
         }
-        _ => {
-            return Err(format!(
-                "Invalid bind mount spec (expected 1-4 segments): {}",
-                spec
-            ));
-        }
+        _ => bail!("Invalid bind mount spec (expected 1-4 segments): {}", spec),
     };
 
     let host = PathBuf::from(host_str);
@@ -239,73 +198,15 @@ fn parse_bind_mount(spec: &str) -> Result<Vec<(PathBuf, PathBuf, MountMode)>, St
         "ro" => MountMode::ReadOnly,
         "rw" => MountMode::ReadWrite,
         "wk" => MountMode::WorkDir,
-        _ => {
-            return Err(format!(
-                "Invalid mount mode (expected ro, rw, or wk): {}",
-                mode_str
-            ));
-        }
+        _ => bail!("Invalid mount mode (expected ro, rw, or wk): {}", mode_str),
     };
 
-    results.push((host, guest.clone(), mode));
+    let mut results = vec![(host, guest.clone(), mode)];
     if let Some(s) = scratch_str {
         results.push((PathBuf::from(s), guest, MountMode::WorkDir));
     }
 
     Ok(results)
-}
-
-fn validate_mounts(specs: &Vec<(PathBuf, PathBuf, MountMode, Option<Arc<File>>)>) -> Result<()> {
-    // 1. Cross-device check: WorkDir must be on same device as Upper (RW)
-    // (Simplified anchor check here or relying on setup)
-
-    // 2. Prevent Multiple RW layers on same path
-    let mut rw_paths = HashSet::new();
-    for (host, guest, mode, _) in specs {
-        if *mode == MountMode::ReadWrite {
-            if rw_paths.contains(guest) {
-                bail!(
-                    "read/write layer already defined for mount point: [{}]:{}:{}",
-                    guest.display(),
-                    host.display(),
-                    match mode {
-                        MountMode::ReadOnly => "ro",
-                        MountMode::ReadWrite => "rw",
-                        MountMode::WorkDir => "wk",
-                    }
-                );
-            }
-            rw_paths.insert(guest.to_path_buf());
-        }
-    }
-
-    // 3. Prevent Masking (Parent mount hiding specific child mount)
-    // Check if a later mount overrides an earlier one in a way that hides it?
-    // Actually, stacking logic handles most, but we want to prevent:
-    // -b /a/b -b /a  (Where /a hides /a/b completely if it's opaque or transparent?)
-    // With sequential processing, /a comes LATER, so it sits ON TOP of /a/b.
-    // If /a is transparent, /a/b might shine through?
-    // But physically, Mirage resolves top-down.
-    // ... limiting complexity for restoration:
-
-    // 4. Infinite Recursion & Redundancy Warnings
-    for (host, guest, _, _) in specs {
-        if host == guest {
-            verbose!(
-                "identity mounting (same host and guest path): {}",
-                guest.display(),
-            );
-        }
-        if (host.as_os_str() == "/" || host.as_os_str() == "") && guest.as_os_str() != "/" {
-            verbose!(
-                "mounting host root ({}) to non-root guest path ({}) creates a recursive filesystem view",
-                host.display(),
-                guest.display(),
-            );
-        }
-    }
-
-    Ok(())
 }
 
 pub fn resolve_workdir(vfs: &VFS, args_work_dir: Option<&str>, host_cwd: PathBuf) -> PathBuf {
@@ -366,22 +267,23 @@ mod tests {
         create_dir_all(&work).unwrap();
         create_dir_all(&data).unwrap();
 
-        let args = vec![
-            "mirage".to_string(),
-            "-b".to_string(),
-            format!("{}:/:ro", lower.display()),
-            "-b".to_string(),
-            format!("{}:/:rw:{}", upper.display(), work.display()),
-            "-s".to_string(),
-            "-b".to_string(),
-            format!("{}:/data", data.display()),
-            "/bin/ls".to_string(),
-            "-al".to_string(),
-        ];
+        let args = Args::parse_from([
+            "mirage",
+            "-b",
+            &format!("{}:/:ro", lower.display()),
+            "-b",
+            &format!("{}:/:rw:{}", upper.display(), work.display()),
+            "-b",
+            &format!("{}:/data", data.display()),
+            "/bin/ls",
+            "-al",
+            "-b",
+            "child_arg",
+        ]);
 
-        let result = parse_mounts(args);
-
-        result.expect("Error parsing mounts");
+        assert_eq!(args.cmd.as_deref(), Some("/bin/ls"));
+        assert_eq!(args.args, vec!["-al", "-b", "child_arg"]);
+        assert_eq!(args.bind.len(), 3);
     }
 
     #[test]
@@ -418,22 +320,6 @@ mod tests {
         assert!(parse_bind_mount("src:dst:invalid").is_err());
         assert!(parse_bind_mount("src:dst:ro:scratch").is_err());
         assert!(parse_bind_mount("a:b:c:d:e").is_err());
-    }
-
-    #[test]
-    fn test_validate_hiding_failure() {
-        // This test logic depends on the specific validate_mounts implementation details
-        // which we simplified in restoration. We can re-introduce exact masking checks
-        // if needed, or simply verify that redundant identity mounts don't crash.
-        let f = File::open("/dev/null").unwrap();
-        let a = Arc::new(f);
-        let specs = vec![(
-            PathBuf::from("/a"),
-            PathBuf::from("/a"),
-            MountMode::ReadWrite,
-            Some(a.clone()),
-        )];
-        assert!(validate_mounts(&specs).is_ok());
     }
 
     #[test]
