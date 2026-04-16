@@ -360,7 +360,7 @@ fn test_threading_stress_heavy_filesystem(#[case] gauntlet: Gauntlet) -> Result<
 
     gauntlet
         .helper_cmd()
-        .arg_pair("--threads", &n_threads.to_string())
+        .arg_pair("--threads", n_threads.to_string())
         .arg_pair("--script", &script)
         .run()
         .ok();

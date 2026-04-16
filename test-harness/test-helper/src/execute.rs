@@ -4,7 +4,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use anyhow::{bail, Context, Result};
+use anyhow::{anyhow, Context, Result};
 use async_trait::async_trait;
 
 use tokio::{
@@ -19,14 +19,14 @@ use util::fmt::quote_shell_arg;
 
 use crate::plan::{Exec, Group, Plan};
 
-/// Trait for logging output from execution units.
+pub const INFRA_EXIT_CODE: u8 = 125;
+
 #[async_trait]
 pub trait Logger: Send + Sync {
     async fn log_stdout(&self, thread: &str, line: String) -> Result<()>;
     async fn log_stderr(&self, thread: &str, line: String) -> Result<()>;
 }
 
-/// A logger that sends messages over an mpsc channel to a background writer task.
 pub struct ChannelLogger {
     pub tx: mpsc::Sender<LogMessage>,
 }
@@ -40,7 +40,7 @@ impl Logger for ChannelLogger {
                 line,
             })
             .await
-            .map_err(|e| anyhow::anyhow!("failed to send to channel: {}", e))
+            .map_err(|e| anyhow!("failed to send to channel: {}", e))
     }
 
     async fn log_stderr(&self, thread: &str, line: String) -> Result<()> {
@@ -50,11 +50,10 @@ impl Logger for ChannelLogger {
                 line,
             })
             .await
-            .map_err(|e| anyhow::anyhow!("failed to send to channel: {}", e))
+            .map_err(|e| anyhow!("failed to send to channel: {}", e))
     }
 }
 
-/// A logger that writes directly to stdout/stderr with optional prefixing.
 pub struct DirectLogger<W: Write + Send + Sync, E: Write + Send + Sync> {
     pub out: Arc<Mutex<W>>,
     pub err: Arc<Mutex<E>>,
@@ -84,18 +83,11 @@ impl<W: Write + Send + Sync, E: Write + Send + Sync> Logger for DirectLogger<W, 
     }
 }
 
-/// Message type for passing stdout/stderr output from async tasks.
-///
-/// Used by the threaded dispatch system to route output from
-/// concurrent execution threads back to the main writer task.
 pub enum LogMessage {
-    /// A line of stdout output with its associated thread name.
     Stdout { thread: String, line: String },
-    /// A line of stderr output with its associated thread name.
     Stderr { thread: String, line: String },
 }
 
-/// Orchestrates the execution of a plan across synchronous and asynchronous groups.
 pub struct ThreadingDispatch {
     pub executor: Executor,
 }
@@ -107,19 +99,18 @@ impl ThreadingDispatch {
         out: Arc<Mutex<W>>,
         err: Arc<Mutex<E>>,
         prefix_output: bool,
-    ) -> Result<()>
+    ) -> Result<i32>
     where
         W: Write + Send + Sync + 'static,
         E: Write + Send + Sync + 'static,
     {
         if plan.groups.is_empty() {
-            return Ok(());
+            return Ok(INFRA_EXIT_CODE as i32);
         }
 
         let (tx, mut rx) = mpsc::channel::<LogMessage>(1024);
         let mut background_tasks = JoinSet::new();
 
-        // 1. Writer-task (Started in the background)
         let writer_out = Arc::clone(&out);
         let writer_err = Arc::clone(&err);
 
@@ -148,15 +139,14 @@ impl ThreadingDispatch {
             Ok::<(), std::io::Error>(())
         });
 
-        // 2. Start all threaded groups
         for (i, group) in plan.groups.iter().enumerate() {
             if group.threads >= 1 {
-                self.spawn_tasks(&mut background_tasks, tx.clone(), i + 1, group)
-                    .await?;
+                self.spawn_tasks(&mut background_tasks, tx.clone(), i + 1, group);
             }
         }
 
-        // 3. Run all synchronous (unthreaded) groups
+        let mut first_exit_code: Option<i32> = None;
+
         for (i, group) in plan.groups.iter().enumerate() {
             if group.threads == 0 {
                 let logger = DirectLogger {
@@ -164,16 +154,26 @@ impl ThreadingDispatch {
                     err: Arc::clone(&err),
                     prefix: prefix_output,
                 };
-                self.run_inline(&logger, i + 1, group)
-                    .await
-                    .with_context(|| format!("foreground group {} failed", i + 1))?;
+                match self.run_inline(&logger, i + 1, group).await {
+                    Ok(code) if code != 0 && first_exit_code.is_none() => {
+                        first_exit_code = Some(code);
+                        break;
+                    }
+                    Ok(_) => {}
+                    Err(e) => {
+                        return Err(e).context(format!("foreground group {} failed", i + 1));
+                    }
+                }
             }
         }
 
-        // 4. Wait for background tasks with Fail-Fast logic
         while let Some(res) = background_tasks.join_next().await {
             match res {
-                Ok(Ok(())) => {}
+                Ok(Ok(code)) => {
+                    if code != 0 && first_exit_code.is_none() {
+                        first_exit_code = Some(code);
+                    }
+                }
                 Ok(Err(e)) => {
                     background_tasks.abort_all();
                     drop(tx);
@@ -184,26 +184,25 @@ impl ThreadingDispatch {
                     background_tasks.abort_all();
                     drop(tx);
                     let _ = writer_handle.await;
-                    return Err(anyhow::anyhow!("Task panicked: {}", e));
+                    return Err(anyhow!("Task panicked: {}", e));
                 }
-                Err(_) => {} // Task was cancelled (by us)
+                Err(_) => {}
             }
         }
 
-        // 5. Close the sender and wait for the writer to empty the queue
         drop(tx);
         writer_handle.await??;
 
-        Ok(())
+        Ok(first_exit_code.unwrap_or(0))
     }
 
-    async fn spawn_tasks(
+    fn spawn_tasks(
         &self,
-        set: &mut JoinSet<Result<()>>,
+        set: &mut JoinSet<Result<i32>>,
         tx: mpsc::Sender<LogMessage>,
         group_id: usize,
         group: &Group,
-    ) -> Result<()> {
+    ) {
         let thread_num_width = group.threads.ilog10() as usize + 1;
         let group_prefix = format!("group-{}", group_id);
 
@@ -231,17 +230,17 @@ impl ThreadingDispatch {
                         })?;
 
                     if exit_code != 0 {
-                        bail!("Command failed with exit code: {} ({})", exit_code, exec);
+                        return Ok(exit_code);
                     }
                 }
-                Ok(())
+                Ok(0)
             });
         }
-        Ok(())
     }
 
-    async fn run_inline(&self, logger: &dyn Logger, group_id: usize, group: &Group) -> Result<()> {
+    async fn run_inline(&self, logger: &dyn Logger, group_id: usize, group: &Group) -> Result<i32> {
         let thread_name = format!("group-{}|main", group_id);
+        let mut last_code = 0;
 
         for (idx, exec) in group.sequence.iter().enumerate() {
             let exit_code = self
@@ -253,28 +252,21 @@ impl ThreadingDispatch {
                 })?;
 
             if exit_code != 0 {
-                bail!("Command failed with exit code: {} ({})", exit_code, exec);
+                return Ok(exit_code);
             }
+            last_code = exit_code;
         }
-        Ok(())
+        Ok(last_code)
     }
 }
 
-/// An execution strategy for the plan, either performing live operations or simulating them.
 #[derive(Debug, Clone, Copy)]
 pub enum Executor {
-    /// Dry-run mode: simulates execution without running actual commands.
     DryRun,
-    /// Live mode: executes commands and routines normally.
-    Live {
-        timeout: Duration,
-        /// Whether to spawn a hard watchdog thread that exits the process on hang.
-        watchdog: bool,
-    },
+    Live { timeout: Duration, watchdog: bool },
 }
 
 impl Executor {
-    /// Runs an execution item (shell script or routine) based on the executor strategy.
     pub async fn execute(
         &self,
         thread_name: &str,
@@ -308,9 +300,6 @@ impl Executor {
     ) -> Result<i32> {
         let thread_name_str = thread_name.as_ref().to_string();
 
-        // Optional hard watchdog for sequential/blocking tasks.
-        // On current_thread runtime, tokio_timeout won't fire if the thread
-        // is blocked in a libc call.
         let (done_tx, done_rx) = std::sync::mpsc::channel();
         let watchdog_handle = if watchdog {
             let t_name = thread_name_str.clone();
@@ -322,7 +311,7 @@ impl Executor {
                         t_name,
                         t_out.as_secs_f32()
                     );
-                    std::process::exit(1);
+                    std::process::exit(INFRA_EXIT_CODE as i32);
                 }
             }))
         } else {
@@ -428,7 +417,7 @@ mod tests {
 
     use super::*;
 
-    async fn dry_run(plan: Plan) -> Result<(String, String)> {
+    async fn dry_run(plan: Plan) -> Result<(String, String, i32)> {
         let out = Arc::new(Mutex::new(Vec::new()));
         let err = Arc::new(Mutex::new(Vec::new()));
 
@@ -436,14 +425,14 @@ mod tests {
             executor: Executor::DryRun,
         };
 
-        dispatch
+        let code = dispatch
             .run(&plan, Arc::clone(&out), Arc::clone(&err), true)
             .await?;
 
         let out_txt = String::from_utf8(out.lock().unwrap().clone())?;
         let err_txt = String::from_utf8(err.lock().unwrap().clone())?;
 
-        Ok((out_txt, err_txt))
+        Ok((out_txt, err_txt, code))
     }
 
     #[tokio::test]
@@ -455,12 +444,13 @@ mod tests {
             }],
         };
 
-        let (out, _) = dry_run(plan).await?;
+        let (out, _, code) = dry_run(plan).await?;
 
         assert_eq!(
             out.lines().collect::<Vec<_>>(),
             vec!["group-1|main: @fstat /tmp/test.txt"]
         );
+        assert_eq!(code, 0);
 
         Ok(())
     }
@@ -480,7 +470,7 @@ mod tests {
             ],
         };
 
-        let (out, _) = dry_run(plan).await?;
+        let (out, _, code) = dry_run(plan).await?;
 
         assert_eq!(
             out.lines().collect::<Vec<_>>(),
@@ -490,6 +480,7 @@ mod tests {
                 "group-2|main: sh -c 'sh 2'",
             )
         );
+        assert_eq!(code, 0);
 
         Ok(())
     }
@@ -509,7 +500,8 @@ mod tests {
             ],
         };
 
-        let (out, _) = dry_run(plan).await?;
+        let (out, _, code) = dry_run(plan).await?;
+        assert_eq!(code, 0);
 
         let expected_main_lines = vec!["group-2|main: sh -c 'sh 2'"]
             .into_iter()
@@ -530,8 +522,6 @@ mod tests {
             .map(|l| l.to_string())
             .collect::<Vec<String>>();
 
-        // sorting only on the group prefix keeps internal ordering per thread
-        // so we can check that the sequence is preserved within each thread
         thread_lines.sort_by_key(|l| l.split(':').next().unwrap().to_string());
 
         let expected_thread_lines: Vec<String> = [
@@ -562,7 +552,7 @@ mod tests {
                 },
                 Group {
                     threads: 7,
-                    sequence: vec![cmd("ebadf", &["openat"]), shell("sh 2")],
+                    sequence: vec![cmd("openat", &["/tmp/test.txt"]), shell("sh 2")],
                 },
                 Group {
                     threads: 0,
@@ -571,7 +561,8 @@ mod tests {
             ],
         };
 
-        let (out, _) = dry_run(plan).await?;
+        let (out, _, code) = dry_run(plan).await?;
+        assert_eq!(code, 0);
 
         let expected_main_lines = vec![
             "group-1|main: @fstat /tmp/test.txt",
@@ -596,13 +587,11 @@ mod tests {
             .map(|l| l.to_string())
             .collect::<Vec<String>>();
 
-        // sorting only on the group prefix keeps internal ordering per thread
-        // so we can check that the sequence is preserved within each thread
         thread_lines.sort_by_key(|l| l.split(':').next().unwrap().to_string());
 
         let mut expected_thread_lines = Vec::new();
         for i in 1..=7 {
-            expected_thread_lines.push(format!("group-2|thread-{}: @ebadf openat", i));
+            expected_thread_lines.push(format!("group-2|thread-{}: @openat /tmp/test.txt", i));
             expected_thread_lines.push(format!("group-2|thread-{}: sh -c 'sh 2'", i));
         }
 
@@ -658,7 +647,6 @@ mod tests {
             prefix: false,
         };
 
-        // sleep routine takes millis as argument
         let exec = cmd("sleep", &["200"]);
         let res = executor.execute("test-thread", &exec, &logger).await;
 

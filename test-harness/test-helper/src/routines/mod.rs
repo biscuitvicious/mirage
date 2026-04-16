@@ -7,18 +7,20 @@ use anyhow::Result;
 use clap::Subcommand;
 
 use crate::execute::Logger;
-use crate::routines::ebadf::EbadfSyscall;
+use crate::routines::execve::ExecVariant;
 
 pub mod access;
 pub mod close_range;
-pub mod ebadf;
+pub mod execve;
 pub mod fstat;
 pub mod getpid;
 pub mod io_loop;
 pub mod nop_loop;
+pub mod openat;
 pub mod openat2;
 pub mod rename;
 pub mod sleep;
+pub mod unlinkat;
 pub mod utime;
 
 /// Test routines that simulate specific system behaviors.
@@ -56,14 +58,21 @@ pub enum Routine {
         #[arg(value_parser = validate_close_range_flags, default_value = "0")]
         flags: u32,
     },
-    /// Verify that specific syscalls correctly return EBADF for an invalid FD (12345).
+    /// Execute a binary via fork+execve(2) or fork+execveat(2).
     ///
-    /// This is used to test VFS error handling and hypervisor passthrough.
-    #[command(before_help = "Routine: ebadf")]
-    Ebadf {
-        /// The syscall to test.
+    /// Forks a child process that calls the specified exec variant.
+    /// Reports the child's exit code. Returns 0 on success, 127 if exec fails.
+    /// Extra args are forwarded to the child as argv[1..].
+    #[command(before_help = "Routine: exec")]
+    Exec {
+        /// Which exec syscall variant to use.
         #[arg(value_enum)]
-        syscall: EbadfSyscall,
+        variant: ExecVariant,
+        /// Path to the binary to execute.
+        path: PathBuf,
+        /// Extra arguments forwarded to the executed binary.
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        extra_args: Vec<String>,
     },
     /// Get file status using fstat(2) on a temporary file descriptor.
     ///
@@ -94,6 +103,29 @@ pub enum Routine {
         /// Number of iterations (each does read+write+getpid = 3 syscalls).
         #[arg(default_value = "100000")]
         iterations: u64,
+    },
+    /// Open a file using openat(2).
+    ///
+    /// Opens a file and returns the fd or errno on error.
+    /// Useful for testing FD tracking and error handling.
+    #[command(before_help = "Routine: openat")]
+    Openat {
+        /// Path to the file to open.
+        path: PathBuf,
+        /// Directory file descriptor (default: AT_FDCWD).
+        #[arg(long, short)]
+        dirfd: Option<i32>,
+    },
+    /// Unlink a file using unlinkat(2).
+    ///
+    /// Removes a file and returns errno on error.
+    #[command(before_help = "Routine: unlinkat")]
+    Unlinkat {
+        /// Path to the file to unlink.
+        path: PathBuf,
+        /// Directory file descriptor (default: AT_FDCWD).
+        #[arg(long, short)]
+        dirfd: Option<i32>,
     },
     /// Open and write to a file using the modern openat2(2) syscall.
     ///
@@ -141,7 +173,18 @@ impl Display for Routine {
             Self::CloseRange { first, last, flags } => {
                 write!(f, "close_range {} {} {}", first, last, flags)
             }
-            Self::Ebadf { syscall } => write!(f, "ebadf {}", syscall),
+            Self::Exec {
+                variant,
+                path,
+                extra_args,
+            } => {
+                let args_str = if extra_args.is_empty() {
+                    String::new()
+                } else {
+                    format!(" {}", extra_args.join(" "))
+                };
+                write!(f, "exec {:?} {}{}", variant, path.display(), args_str)
+            }
             Self::Fstat { path } => write!(f, "fstat {}", path.display()),
             Self::Getpid => write!(f, "getpid"),
             Self::IoLoop {
@@ -158,6 +201,20 @@ impl Display for Routine {
                 )
             }
             Self::NopLoop { iterations } => write!(f, "nop_loop {}", iterations),
+            Self::Openat { path, dirfd } => {
+                if let Some(fd) = dirfd {
+                    write!(f, "openat --dirfd {} {}", fd, path.display())
+                } else {
+                    write!(f, "openat {}", path.display())
+                }
+            }
+            Self::Unlinkat { path, dirfd } => {
+                if let Some(fd) = dirfd {
+                    write!(f, "unlinkat --dirfd {} {}", fd, path.display())
+                } else {
+                    write!(f, "unlinkat {}", path.display())
+                }
+            }
             Self::Openat2 { path, flags } => write!(f, "openat2 {} {}", path.display(), flags),
             Self::Rename { src, dst } => {
                 write!(f, "rename {} {}", src.display(), dst.display())
@@ -176,7 +233,11 @@ impl Routine {
             Self::CloseRange { first, last, flags } => {
                 close_range::run(*first, *last, *flags, thread_name, logger).await
             }
-            Self::Ebadf { syscall } => ebadf::run(*syscall, thread_name, logger).await,
+            Self::Exec {
+                variant,
+                path,
+                extra_args,
+            } => execve::run(*variant, path, extra_args, thread_name, logger).await,
             Self::Fstat { path } => fstat::run(path, thread_name, logger).await,
             Self::Getpid => getpid::run(thread_name, logger).await,
             Self::IoLoop {
@@ -185,6 +246,10 @@ impl Routine {
                 block_size,
             } => io_loop::run(path, *iterations, *block_size, thread_name, logger).await,
             Self::NopLoop { iterations } => nop_loop::run(*iterations, thread_name, logger).await,
+            Self::Openat { path, dirfd } => openat::run(path, *dirfd, thread_name, logger).await,
+            Self::Unlinkat { path, dirfd } => {
+                unlinkat::run(path, *dirfd, thread_name, logger).await
+            }
             Self::Openat2 { path, flags } => openat2::run(path, *flags, thread_name, logger).await,
             Self::Rename { src, dst } => rename::run(src, dst, thread_name, logger).await,
             Self::Sleep { millis } => sleep::run(*millis, thread_name, logger).await,

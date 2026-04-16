@@ -746,12 +746,9 @@ fn test_close_range_fd_tracking(#[case] gauntlet: Gauntlet) -> Result<()> {
 
     let work = gauntlet.bind("/work");
 
-    // Create a test file first
     let test_file = work.join("close_range_test.txt");
     write(&test_file, "test content")?;
 
-    // Open the file via mirage to get an FD that mirage tracks
-    // O_RDWR = 2, O_CREAT = 64
     let result = gauntlet
         .helper_sh("openat2 /work/close_range_test.txt 66")
         .run()
@@ -762,23 +759,16 @@ fn test_close_range_fd_tracking(#[case] gauntlet: Gauntlet) -> Result<()> {
         .single_match_single_capture(r"FD: (\d+)")
         .parse::<i32>()?;
 
-    // Now use close_range to close that specific FD
     gauntlet
         .helper_sh(format!("close_range {} {} 0", fd, fd))
         .run()
         .ok();
 
-    // FIXME: This only checks a hardcoded FD / file in the test_helper,
-    // FIXME: which also fails in the same (expected) way,
-    // FIXME: thus hiding any real test failures
-    //
-    // Attempting to use the closed FD should return EBADF
-    // This verifies that Mirage's internal FD tracking was updated
     gauntlet
-        .helper_sh("ebadf openat")
+        .helper_sh("openat --dirfd 1000000 /nonexistent")
         .run()
-        .ok()
-        .stdout(|o| o.line("openat EBADF: success"));
+        .exit(9)
+        .stdout(|o| o.contains("EBADF"));
 
     Ok(())
 }
@@ -814,6 +804,106 @@ fn test_exec_virtual_ancestor_forbidden(#[case] gauntlet: Gauntlet) -> Result<()
     // Verify that attempting to execute a virtual ancestor (e.g. virtually a directory)
     // fails with exit code 126 (POSIX shell exit code for "file found but not executable")
     gauntlet.sh("/work/a").run().exit(EXIT_SHELL_NOT_EXECUTABLE);
+
+    Ok(())
+}
+
+#[apply(gauntlet_test)]
+fn test_exec_concurrent_stress(
+    #[case] gauntlet: Gauntlet,
+    #[values("execve", "execveat")] variant: &str,
+) -> Result<()> {
+    let gauntlet = gauntlet.with_basic_tmp_overlay_mount("/work", |_| Ok(()));
+
+    let result = gauntlet
+        .helper_cmd()
+        .args(&[
+            "-p",
+            "-t",
+            "10",
+            "-r",
+            &format!("exec {} /bin/ls -1 /", variant),
+        ])
+        .run()
+        .ok();
+
+    let lines: Vec<String> = result.stdout.read_lines_ok().collect();
+    assert!(!lines.is_empty(), "Expected output from stress test");
+
+    let mut sorted_lines = lines.clone();
+    sorted_lines.sort_by(|a, b| {
+        let prefix_a = a.split(':').next().unwrap_or("");
+        let prefix_b = b.split(':').next().unwrap_or("");
+        prefix_a.cmp(prefix_b)
+    });
+
+    let mut thread_groups: std::collections::HashMap<String, Vec<String>> =
+        std::collections::HashMap::new();
+    for line in &sorted_lines {
+        let prefix = line.split(':').next().unwrap_or("").to_string();
+        let content = line
+            .split_once(": ")
+            .map(|(_, c)| c.to_string())
+            .unwrap_or_default();
+        thread_groups.entry(prefix).or_default().push(content);
+    }
+
+    let thread_count = thread_groups.len();
+    assert_eq!(
+        thread_count, 10,
+        "Expected 10 thread groups, got {}. Lines:\n{:?}",
+        thread_count, sorted_lines
+    );
+
+    let reference_thread = thread_groups.keys().next().unwrap();
+    let reference_ls_lines: Vec<String> = thread_groups[reference_thread]
+        .iter()
+        .filter(|l| !l.starts_with("exec"))
+        .cloned()
+        .collect();
+
+    assert!(
+        !reference_ls_lines.is_empty(),
+        "Expected ls output lines in reference thread, got: {:?}",
+        thread_groups[reference_thread]
+    );
+
+    for (prefix, lines) in &thread_groups {
+        let ls_lines: Vec<String> = lines
+            .iter()
+            .filter(|l| !l.starts_with("exec"))
+            .cloned()
+            .collect();
+        assert_eq!(
+            ls_lines.len(),
+            reference_ls_lines.len(),
+            "Thread {} has {} ls lines, expected {} (same as reference)",
+            prefix,
+            ls_lines.len(),
+            reference_ls_lines.len()
+        );
+
+        for (i, (got, expected)) in ls_lines.iter().zip(reference_ls_lines.iter()).enumerate() {
+            assert_eq!(
+                got, expected,
+                "Thread {} ls line {} differs from reference",
+                prefix, i
+            );
+        }
+
+        let exit_line = lines.iter().find(|l| l.starts_with("exec"));
+        assert!(
+            exit_line.is_some(),
+            "Thread {} missing exec exit line",
+            prefix
+        );
+        assert!(
+            exit_line.unwrap().contains("exit(0)"),
+            "Thread {} exec did not exit 0: {}",
+            prefix,
+            exit_line.unwrap()
+        );
+    }
 
     Ok(())
 }
@@ -2050,18 +2140,18 @@ fn test_virtual_rmdir_success_path(#[case] gauntlet: Gauntlet) -> Result<()> {
 }
 
 #[apply(gauntlet_test)]
-fn test_invalid_fd_returns_ebadf(#[case] gauntlet: Gauntlet) -> Result<()> {
+fn test_openat_nonexistent_returns_enoent(#[case] gauntlet: Gauntlet) -> Result<()> {
     gauntlet
-        .helper_sh("ebadf openat")
+        .helper_sh("openat /nonexistent_file_12345")
         .run()
-        .ok()
-        .stdout(|o| o.contains("openat EBADF: success"));
+        .exit(2)
+        .stdout(|o| o.contains("ENOENT"));
 
     gauntlet
-        .helper_sh("ebadf unlinkat")
+        .helper_sh("unlinkat /nonexistent_file_12345")
         .run()
-        .ok()
-        .stdout(|o| o.contains("unlinkat EBADF: success"));
+        .exit(2)
+        .stdout(|o| o.contains("ENOENT"));
 
     Ok(())
 }

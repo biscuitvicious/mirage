@@ -1,5 +1,3 @@
-use std::process::exit;
-
 use anyhow::{bail, Context, Result};
 use clap::{ArgAction, CommandFactory, FromArgMatches, Parser};
 
@@ -322,18 +320,6 @@ pub fn try_parse_args(args: &[String]) -> Result<AppArgs> {
     Ok(app_args)
 }
 
-pub fn parse_args(raw_args: &[String]) -> AppArgs {
-    try_parse_args(raw_args).unwrap_or_else(|e| parse_error(e))
-}
-
-pub fn parse_error(e: anyhow::Error) -> ! {
-    if let Some(clap_err) = e.downcast_ref::<clap::Error>() {
-        clap_err.exit();
-    }
-    eprintln!("Error: {}", e);
-    exit(1);
-}
-
 #[cfg(test)]
 mod tests {
     use crate::plan::tests::{cmd, shell};
@@ -444,7 +430,14 @@ mod tests {
     #[test]
     fn test_parse_multiple_routines() {
         assert_eq!(
-            parse_args(&["test-helper", "-r", "ebadf openat", "-r", "ebadf unlinkat"]).unwrap(),
+            parse_args(&[
+                "test-helper",
+                "-r",
+                "openat --dirfd 1000000 test.txt",
+                "-r",
+                "unlinkat --dirfd 1000000 test.txt"
+            ])
+            .unwrap(),
             AppArgs {
                 output: None,
                 dry_run: false,
@@ -452,13 +445,19 @@ mod tests {
                 timeout_secs: 60,
                 help_subcommand: None,
                 plan_args: PlanArgs {
-                    routines: vec!["ebadf openat".to_string(), "ebadf unlinkat".to_string()],
+                    routines: vec![
+                        "openat --dirfd 1000000 test.txt".to_string(),
+                        "unlinkat --dirfd 1000000 test.txt".to_string()
+                    ],
                     ..Default::default()
                 },
                 plan: Plan {
                     groups: vec![Group {
                         threads: 0,
-                        sequence: vec![cmd("ebadf", &["openat"]), cmd("ebadf", &["unlinkat"])],
+                        sequence: vec![
+                            cmd("openat", &["--dirfd", "1000000", "test.txt"]),
+                            cmd("unlinkat", &["--dirfd", "1000000", "test.txt"])
+                        ],
                     }],
                 }
             }
@@ -473,9 +472,9 @@ mod tests {
                 "-t",
                 "7",
                 "-r",
-                "ebadf openat",
+                "openat --dirfd 1000000 test.txt",
                 "-r",
-                "ebadf unlinkat"
+                "unlinkat --dirfd 1000000 test.txt"
             ])
             .unwrap(),
             AppArgs {
@@ -486,13 +485,19 @@ mod tests {
                 help_subcommand: None,
                 plan_args: PlanArgs {
                     threads: vec![7],
-                    routines: vec!["ebadf openat".to_string(), "ebadf unlinkat".to_string()],
+                    routines: vec![
+                        "openat --dirfd 1000000 test.txt".to_string(),
+                        "unlinkat --dirfd 1000000 test.txt".to_string()
+                    ],
                     ..Default::default()
                 },
                 plan: Plan {
                     groups: vec![Group {
                         threads: 7,
-                        sequence: vec![cmd("ebadf", &["openat"]), cmd("ebadf", &["unlinkat"])],
+                        sequence: vec![
+                            cmd("openat", &["--dirfd", "1000000", "test.txt"]),
+                            cmd("unlinkat", &["--dirfd", "1000000", "test.txt"])
+                        ],
                     }],
                 }
             }
@@ -507,14 +512,14 @@ mod tests {
                 "-s",
                 "shell routine",
                 "-r",
-                "ebadf openat",
+                "openat --dirfd 1000000 test.txt",
                 "-g",
                 "-t",
                 "7",
                 "-s",
                 "shell 2",
                 "-r",
-                "ebadf unlinkat",
+                "unlinkat --dirfd 1000000 test.txt",
                 "fstat",
                 "/tmp/test.txt",
             ])
@@ -528,7 +533,10 @@ mod tests {
                 plan_args: PlanArgs {
                     threads: vec![7],
                     group: vec!["group".to_string()],
-                    routines: vec!["ebadf openat".to_string(), "ebadf unlinkat".to_string()],
+                    routines: vec![
+                        "openat --dirfd 1000000 test.txt".to_string(),
+                        "unlinkat --dirfd 1000000 test.txt".to_string()
+                    ],
                     scripts: vec!["shell routine".to_string(), "shell 2".to_string()],
                     args: vec!["fstat".to_string(), "/tmp/test.txt".to_string()],
                 },
@@ -536,11 +544,17 @@ mod tests {
                     groups: vec![
                         Group {
                             threads: 0,
-                            sequence: vec![shell("shell routine"), cmd("ebadf", &["openat"])],
+                            sequence: vec![
+                                shell("shell routine"),
+                                cmd("openat", &["--dirfd", "1000000", "test.txt"])
+                            ],
                         },
                         Group {
                             threads: 7,
-                            sequence: vec![shell("shell 2"), cmd("ebadf", &["unlinkat"])],
+                            sequence: vec![
+                                shell("shell 2"),
+                                cmd("unlinkat", &["--dirfd", "1000000", "test.txt"])
+                            ],
                         },
                         Group {
                             threads: 0,
@@ -561,14 +575,14 @@ mod tests {
                 "-s",
                 "shell routine",
                 "-r",
-                "ebadf openat",
+                "openat --dirfd 1000000 test.txt",
                 "-g",
                 "-t",
                 "7",
                 "-s",
                 "shell 2",
                 "-r",
-                "ebadf unlinkat",
+                "unlinkat --dirfd 1000000 test.txt",
                 "-g",
                 "-t",
                 "3",
@@ -587,9 +601,12 @@ mod tests {
                     group: vec![
                         "group".to_string(),
                         "group".to_string(),
-                        "group".to_string()
+                        "group".to_string(),
                     ],
-                    routines: vec!["ebadf openat".to_string(), "ebadf unlinkat".to_string()],
+                    routines: vec![
+                        "openat --dirfd 1000000 test.txt".to_string(),
+                        "unlinkat --dirfd 1000000 test.txt".to_string()
+                    ],
                     scripts: vec!["shell routine".to_string(), "shell 2".to_string()],
                     args: vec!["fstat".to_string(), "/tmp/test.txt".to_string()],
                 },
@@ -597,14 +614,20 @@ mod tests {
                     groups: vec![
                         Group {
                             threads: 0,
-                            sequence: vec![shell("shell routine"), cmd("ebadf", &["openat"])],
+                            sequence: vec![
+                                shell("shell routine"),
+                                cmd("openat", &["--dirfd", "1000000", "test.txt"])
+                            ],
                         },
                         Group {
                             threads: 7,
-                            sequence: vec![shell("shell 2"), cmd("ebadf", &["unlinkat"])],
+                            sequence: vec![
+                                shell("shell 2"),
+                                cmd("unlinkat", &["--dirfd", "1000000", "test.txt"])
+                            ],
                         },
                         Group {
-                            threads: 0, // wait, j-1 consume fstat /tmp/test.txt
+                            threads: 0,
                             sequence: vec![cmd("fstat", &["/tmp/test.txt"])],
                         },
                     ],

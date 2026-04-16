@@ -348,6 +348,7 @@ impl TracedThread {
                     let sysno = last_entry_stop.no;
 
                     if sysno != execve
+                        && sysno != execveat
                         && sysno != rt_sigreturn
                         && syscall_info.state != last_entry_stop.state
                     {
@@ -456,7 +457,7 @@ impl TracedThread {
             return Ok(());
         }
 
-        if syscall.no == execve {
+        if syscall.no == execve || syscall.no == execveat {
             let regs = self.tracee.registers.load::<EntryStop>()?;
             return self.handle_execve_entry_stop(syscall, &regs);
         }
@@ -922,7 +923,7 @@ impl TracedThread {
             return Ok(());
         }
 
-        if syscall.no == execve {
+        if syscall.no == execve || syscall.no == execveat {
             return Ok(());
         }
 
@@ -1806,12 +1807,25 @@ impl TracedThread {
         let span = info_span!("execve entry stop", pid = %self.pid);
         let _enter = span.enter();
 
-        let command_path_ptr = entry_regs.syscall.args[0];
-        let argv_ptr = entry_regs.syscall.args[1];
-        let envp_ptr = entry_regs.syscall.args[2];
+        let is_execveat = syscall.no == execveat;
+        let path_idx = if is_execveat { 1 } else { 0 };
+        let argv_idx = if is_execveat { 2 } else { 1 };
+        let envp_idx = if is_execveat { 3 } else { 2 };
+
+        let command_path_ptr = entry_regs.syscall.args[path_idx];
+        let argv_ptr = entry_regs.syscall.args[argv_idx];
+        let envp_ptr = entry_regs.syscall.args[envp_idx];
 
         let command_path = self.tracee.memory.read_string(command_path_ptr)?;
-        info!(%command_path, "Original execve command path");
+        info!(%command_path, is_execveat, "Original execve/execveat command path");
+
+        if is_execveat && command_path.is_empty() {
+            let flags = entry_regs.syscall.args[4] as u32;
+            if flags & 0x1000 != 0 {
+                info!("execveat with AT_EMPTY_PATH — passthrough (fd-based exec)");
+                return Ok(());
+            }
+        }
 
         let cwd = self.env.borrow().cwd.clone();
         let resolved_command_path =
@@ -1822,15 +1836,22 @@ impl TracedThread {
                 Ok(p) => p,
                 Err(e) => {
                     let errno = map_to_nix_errno(&e);
-                    debug!(?command_path, ?errno, "Failed to resolve execve path");
+                    debug!(
+                        ?command_path,
+                        ?errno,
+                        "Failed to resolve execve/execveat path"
+                    );
                     syscall.suppress(Err(errno), entry_regs)?;
                     return Ok(());
                 }
             };
-        info!(?resolved_command_path, "Resolved execve command path");
+        info!(
+            ?resolved_command_path,
+            "Resolved execve/execveat command path"
+        );
 
         if resolved_command_path.suppress_syscall {
-            info!("execve path suppressed by VFS (virtual ancestor/directory)");
+            info!("execve/execveat path suppressed by VFS (virtual ancestor/directory)");
             syscall.suppress(Err(Errno::EACCES), entry_regs)?;
             return Ok(());
         }
@@ -1851,7 +1872,7 @@ impl TracedThread {
                             info!(
                                 guest_interp = %interp_path,
                                 host_interp = %interp_res.host_path.display(),
-                                "Interpreter is virtualized, rewriting execve"
+                                "Interpreter is virtualized, rewriting execve/execveat"
                             );
                             Some((
                                 interp_res.host_path.to_string_lossy().to_string(),
@@ -1866,7 +1887,7 @@ impl TracedThread {
                         }
                     }
                     Err(_) => {
-                        info!("Interpreter not found, letting execve fail naturally");
+                        info!("Interpreter not found, letting execve/execveat fail naturally");
                         None
                     }
                 }
@@ -1883,12 +1904,20 @@ impl TracedThread {
             let original_argv = self.tracee.memory.read_string_array(argv_ptr)?;
             let original_envp = self.tracee.memory.read_string_array(envp_ptr)?;
 
-            info!(?original_argv, ?original_envp, "Original execve arguments");
+            info!(
+                ?original_argv,
+                ?original_envp,
+                "Original execve/execveat arguments"
+            );
 
             let mut new_argv = vec![loader_guest_path.clone(), original_binary_guest_path];
             new_argv.extend(original_argv.iter().skip(1).cloned());
 
-            info!(?loader_guest_path, ?new_argv, "Rewriting execve for loader");
+            info!(
+                ?loader_guest_path,
+                ?new_argv,
+                "Rewriting execve/execveat for loader"
+            );
 
             let packer = CommandInvocationPacker::new(loader_host_path, new_argv, original_envp)?;
 
@@ -1898,12 +1927,20 @@ impl TracedThread {
             let packed = packer.pack_into(alloc.addr(), self.tracee.memory)?;
 
             entry_regs.with(|regs| {
-                regs.syscall.args[0] = packed.cmd_addr;
-                regs.syscall.args[1] = packed.args_table_addr;
-                regs.syscall.args[2] = packed.env_table_addr;
+                if is_execveat {
+                    regs.syscall.args[0] = libc::AT_FDCWD as u64;
+                    regs.syscall.args[1] = packed.cmd_addr;
+                    regs.syscall.args[2] = packed.args_table_addr;
+                    regs.syscall.args[3] = packed.env_table_addr;
+                    regs.syscall.args[4] = 0;
+                } else {
+                    regs.syscall.args[0] = packed.cmd_addr;
+                    regs.syscall.args[1] = packed.args_table_addr;
+                    regs.syscall.args[2] = packed.env_table_addr;
+                }
             })?;
 
-            info!("execve rewritten to use virtualized loader");
+            info!("execve/execveat rewritten to use virtualized loader");
         } else {
             let new_cmd_path = host_binary_path.to_string_lossy();
 
@@ -1914,9 +1951,16 @@ impl TracedThread {
 
             self.tracee.memory.write_bytes(buffer_ptr, &bytes)?;
 
-            entry_regs.with(|regs| regs.syscall.args[0] = buffer_ptr)?;
+            if is_execveat {
+                entry_regs.with(|regs| {
+                    regs.syscall.args[0] = libc::AT_FDCWD as u64;
+                    regs.syscall.args[1] = buffer_ptr;
+                })?;
+            } else {
+                entry_regs.with(|regs| regs.syscall.args[0] = buffer_ptr)?;
+            }
 
-            info!("execve path rewritten (no loader needed)");
+            info!("execve/execveat path rewritten (no loader needed)");
         }
 
         Ok(())
@@ -2062,7 +2106,7 @@ impl TracedThread {
             anyhow!("PTRACE_EVENT_EXEC triggered without a preceding execve() entry stop")
         })?;
 
-        if syscall.no != execve {
+        if syscall.no != execve && syscall.no != execveat {
             bail!(
                 "PTRACE_EVENT_EXEC triggered, but last recorded syscall was {:?}",
                 syscall.no
