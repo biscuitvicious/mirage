@@ -20,7 +20,7 @@ fn test_atomic_file_resurrection() {
     // Create whiteout in upper (simulating deletion)
     File::create(upper.join(".wh.foo")).unwrap();
 
-    let mut vfs = VFS::new();
+    let mut vfs = VFS::default();
     vfs.add_mount(lower.clone(), PathBuf::from("/"), MountMode::ReadOnly, None);
     vfs.add_mount(
         upper.clone(),

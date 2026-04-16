@@ -20,7 +20,7 @@ fn test_resolve_write_idempotency() {
     // Create whiteout in upper
     File::create(upper.join(".wh.foo")).unwrap();
 
-    let mut vfs = VFS::new();
+    let mut vfs = VFS::default();
     vfs.add_mount(lower.clone(), PathBuf::from("/"), MountMode::ReadOnly, None);
     vfs.add_mount(
         upper.clone(),

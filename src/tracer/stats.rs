@@ -14,8 +14,10 @@ use crate::tracee::syscall_info::name;
 #[derive(Clone, Debug)]
 pub struct ProgramStats {
     pub start_time: Instant,
+    pub bootstrap_time: Duration,
     pub stop_counts: StopCounts,
-    pub syscall_stats: HashMap<Option<Sysno>, SyscallStats>,
+    pub syscall_stats: HashMap<Option<Sysno>, UsageStats>,
+    pub vfs: VfsStats,
     pub wait_time: Duration,
     pub busy_time: Duration,
 }
@@ -24,8 +26,10 @@ impl Default for ProgramStats {
     fn default() -> Self {
         Self {
             start_time: Instant::now(),
+            bootstrap_time: Duration::default(),
             stop_counts: StopCounts::default(),
             syscall_stats: HashMap::default(),
+            vfs: VfsStats::default(),
             wait_time: Duration::default(),
             busy_time: Duration::default(),
         }
@@ -49,9 +53,9 @@ impl ProgramStats {
         &self,
         n: usize,
         by: F,
-    ) -> impl Iterator<Item = (&Option<Sysno>, &SyscallStats)>
+    ) -> impl Iterator<Item = (&Option<Sysno>, &UsageStats)>
     where
-        F: FnMut(&(&Option<Sysno>, &SyscallStats)) -> K,
+        F: FnMut(&(&Option<Sysno>, &UsageStats)) -> K,
         K: Ord,
     {
         let mut toplist: Vec<_> = self.syscall_stats.iter().collect();
@@ -63,12 +67,32 @@ impl ProgramStats {
         self.start_time.elapsed()
     }
 
-    pub fn report_statistics(&self, vfs_stats: (usize, usize)) {
-        let total_time = self.total_time();
+    pub fn report_statistics(&self) {
+        let total = self.total_time();
+        let t = |d: Duration| d.as_secs_f64();
 
-        info!("[bench] ptrace summary [{}]", self.stop_counts);
+        let overhead_pct = if t(total) > 0.0 {
+            (t(self.busy_time) / t(total) * 100.0).round()
+        } else {
+            0.0
+        };
 
-        if total_time.as_secs_f64() > 0.1 {
+        info!(
+            "[bench] tracer [total: {:.2}s | bootstrap: {:.1}ms | wait: {:.2}s ({:.0}%) | busy: {:.2}s ({:.0}%)]",
+            t(total),
+            t(self.bootstrap_time) * 1000.0,
+            t(self.wait_time),
+            if t(total) > 0.0 {
+                t(self.wait_time) / t(total) * 100.0
+            } else {
+                0.0
+            },
+            t(self.busy_time),
+            overhead_pct,
+        );
+        info!("[bench] {}", self.stop_counts);
+
+        if t(total) > 0.1 {
             let total_syscall_time = self
                 .syscall_stats
                 .values()
@@ -112,14 +136,33 @@ impl ProgramStats {
             }
         }
 
-        let (hits, misses) = vfs_stats;
-        let total = hits + misses;
-        if total > 0 {
+        let vfs = &self.vfs;
+        if vfs.resolve.count > 0 {
+            let total_cache = vfs.cache_hits + vfs.cache_misses;
+
             info!(
-                "[bench] VFS cache efficiency [hits: {} misses: {} ({}%)]",
-                hits,
-                misses,
-                ((hits as f64 / total as f64) * 100.0).round(),
+                "[bench] VFS resolve [{} calls {:.2}s | ok: {} err: {}] cache [hits: {} misses: {} ({}%)]",
+                vfs.resolve.count,
+                vfs.resolve.time.as_secs_f64(),
+                vfs.resolve.ok,
+                vfs.resolve.errors,
+                vfs.cache_hits,
+                vfs.cache_misses,
+                if total_cache > 0 {
+                    ((vfs.cache_hits as f64 / total_cache as f64) * 100.0).round()
+                } else {
+                    0.0
+                },
+            );
+        }
+
+        if vfs.readdir.count > 0 {
+            info!(
+                "[bench] VFS readdir [{} calls {:.2}s | ok: {} err: {}]",
+                vfs.readdir.count,
+                vfs.readdir.time.as_secs_f64(),
+                vfs.readdir.ok,
+                vfs.readdir.errors,
             );
         }
     }
@@ -159,21 +202,44 @@ impl StopCounts {
 }
 
 #[derive(Clone, Debug, Default)]
-pub struct SyscallStats {
+pub struct UsageStats {
     pub time: Duration,
+    pub count: usize,
     pub ok: usize,
     pub errors: usize,
 }
 
-impl SyscallStats {
+impl UsageStats {
     pub fn record<T, E>(&mut self, result: Result<T, E>, since: Instant) -> Result<T, E> {
+        self.count += 1;
         self.time += since.elapsed();
-
         match result {
             Ok(_) => self.ok += 1,
             Err(_) => self.errors += 1,
         }
-
         result
+    }
+
+    pub fn record_time(&mut self, since: Instant) {
+        self.count += 1;
+        self.time += since.elapsed();
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct VfsStats {
+    pub resolve: UsageStats,
+    pub readdir: UsageStats,
+    pub cache_hits: u64,
+    pub cache_misses: u64,
+}
+
+impl VfsStats {
+    pub fn record_cache_hit(&mut self) {
+        self.cache_hits += 1;
+    }
+
+    pub fn record_cache_miss(&mut self) {
+        self.cache_misses += 1;
     }
 }

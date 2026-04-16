@@ -9,7 +9,7 @@ use util::mem::word_align;
 
 #[test]
 fn test_vfs_file_binding_safety() -> io::Result<()> {
-    let mut vfs = VFS::new();
+    let mut vfs = VFS::default();
     let tmp = TempDir::new()?;
     let host_file = tmp.path().join("file.txt");
     File::create(&host_file)?;
@@ -42,7 +42,7 @@ fn test_vfs_file_binding_safety() -> io::Result<()> {
 
 #[test]
 fn test_destructo_long_name_overflow() -> io::Result<()> {
-    let mut vfs = VFS::new();
+    let mut vfs = VFS::default();
     let jail = TempDir::new()?;
     let lower = TempDir::new()?;
     let upper = TempDir::new()?;
@@ -96,7 +96,7 @@ fn test_destructo_long_name_overflow() -> io::Result<()> {
 
 #[test]
 fn test_destructo_buffer_torture_too_small() -> io::Result<()> {
-    let mut vfs = VFS::new();
+    let mut vfs = VFS::default();
     let jail = TempDir::new()?;
     let lower = TempDir::new()?;
     let upper = TempDir::new()?;
@@ -138,7 +138,7 @@ fn test_destructo_buffer_torture_too_small() -> io::Result<()> {
 
 #[test]
 fn test_destructo_symlink_wormhole() -> io::Result<()> {
-    let mut vfs = VFS::new();
+    let mut vfs = VFS::default();
     let jail = TempDir::new()?;
     let lower = TempDir::new()?;
     let upper = TempDir::new()?;
@@ -192,7 +192,7 @@ fn test_destructo_symlink_wormhole() -> io::Result<()> {
 
 #[test]
 fn test_destructo_infinite_symlink_loop() -> io::Result<()> {
-    let mut vfs = VFS::new();
+    let mut vfs = VFS::default();
     let jail = TempDir::new()?;
     let lower = TempDir::new()?;
 
@@ -243,7 +243,7 @@ fn test_destructo_infinite_symlink_loop() -> io::Result<()> {
 
 #[test]
 fn test_destructo_null_byte_injection() -> io::Result<()> {
-    let mut vfs = VFS::new();
+    let mut vfs = VFS::default();
     let jail = TempDir::new()?;
     let lower = TempDir::new()?;
 
@@ -278,7 +278,7 @@ fn test_destructo_null_byte_injection() -> io::Result<()> {
 
 #[test]
 fn test_destructo_depth_charge() -> io::Result<()> {
-    let mut vfs = VFS::new();
+    let mut vfs = VFS::default();
     let jail = TempDir::new()?;
 
     vfs.add_mount(
@@ -308,7 +308,7 @@ fn test_destructo_depth_charge() -> io::Result<()> {
 
 #[test]
 fn test_vfs_rename_ro_security() -> io::Result<()> {
-    let mut vfs = VFS::new();
+    let mut vfs = VFS::default();
     let jail = TempDir::new()?;
     let work = TempDir::new()?;
 
@@ -347,7 +347,7 @@ fn test_vfs_rename_ro_security() -> io::Result<()> {
 
 #[test]
 fn test_malicious_jailbreak_parent_dir() -> io::Result<()> {
-    let mut vfs = VFS::new();
+    let mut vfs = VFS::default();
     let jail = TempDir::new()?;
     vfs.add_mount(
         jail.path().to_path_buf(),
@@ -375,7 +375,7 @@ fn test_malicious_jailbreak_parent_dir() -> io::Result<()> {
 
 #[test]
 fn test_malicious_symlink_wormhole() -> io::Result<()> {
-    let mut vfs = VFS::new();
+    let mut vfs = VFS::default();
     let jail = TempDir::new()?;
     vfs.add_mount(
         jail.path().to_path_buf(),
@@ -409,7 +409,7 @@ fn test_malicious_symlink_wormhole() -> io::Result<()> {
 
 #[test]
 fn test_destructo_symlink_depth_limit() -> io::Result<()> {
-    let mut vfs = VFS::new();
+    let mut vfs = VFS::default();
     let jail = TempDir::new()?;
     vfs.add_mount(
         jail.path().to_path_buf(),
@@ -445,7 +445,7 @@ fn test_destructo_symlink_depth_limit() -> io::Result<()> {
 
 #[test]
 fn test_destructo_path_length_limit() -> io::Result<()> {
-    let vfs = VFS::new();
+    let vfs = VFS::default();
     let mut long_name = String::new();
     for _ in 0..4097 {
         long_name.push('a');

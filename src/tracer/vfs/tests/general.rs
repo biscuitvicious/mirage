@@ -6,7 +6,7 @@ use tempfile::TempDir;
 
 #[test]
 fn test_vfs_transparent_passthrough() -> io::Result<()> {
-    let vfs = VFS::new();
+    let vfs = VFS::default();
     let temp_dir = TempDir::new()?;
     let file_path = temp_dir.path().join("test_file");
     fs::File::create(&file_path)?;
@@ -21,7 +21,7 @@ fn test_vfs_transparent_passthrough() -> io::Result<()> {
 
 #[test]
 fn test_vfs_virtual_appearance() -> io::Result<()> {
-    let mut vfs = VFS::new();
+    let mut vfs = VFS::default();
     let host_dir = TempDir::new()?;
     vfs.add_mount(
         host_dir.path().to_path_buf(),
@@ -54,7 +54,7 @@ fn test_vfs_virtual_appearance() -> io::Result<()> {
 
 #[test]
 fn test_vfs_nested_virtual_ancestor_resolution() -> io::Result<()> {
-    let mut vfs = VFS::new();
+    let mut vfs = VFS::default();
     let host_dir = TempDir::new()?;
 
     // Mount at /work/a/b/c
@@ -125,7 +125,7 @@ fn test_vfs_nested_virtual_ancestor_resolution() -> io::Result<()> {
 
 #[test]
 fn test_vfs_relative_mount_normalization() -> io::Result<()> {
-    let mut vfs = VFS::new();
+    let mut vfs = VFS::default();
     let host = TempDir::new()?;
     // Simulation of main.rs logic
     let guest_rel = PathBuf::from("work/rel");
@@ -150,7 +150,7 @@ fn test_vfs_relative_mount_normalization() -> io::Result<()> {
 
 #[test]
 fn test_vfs_scenario_mixed_hierarchy() -> io::Result<()> {
-    let mut vfs = VFS::new();
+    let mut vfs = VFS::default();
     let host_root = TempDir::new()?;
     let host_etc = TempDir::new()?;
 
@@ -212,7 +212,7 @@ fn test_vfs_scenario_mixed_hierarchy() -> io::Result<()> {
 
 #[test]
 fn test_vfs_transparent_relative_mount() -> io::Result<()> {
-    let mut vfs = VFS::new();
+    let mut vfs = VFS::default();
     let host_src = TempDir::new()?;
 
     // Scenario: mirage -b src:./work:ro
@@ -253,7 +253,7 @@ fn test_vfs_transparent_relative_mount() -> io::Result<()> {
 
 #[test]
 fn test_vfs_cli_precedence() -> io::Result<()> {
-    let mut vfs = VFS::new();
+    let mut vfs = VFS::default();
     let low1 = TempDir::new()?;
     let low2 = TempDir::new()?;
 
@@ -289,7 +289,7 @@ fn test_vfs_cli_precedence() -> io::Result<()> {
 
 #[test]
 fn test_vfs_relative_symlink_move() -> io::Result<()> {
-    let mut vfs = VFS::new();
+    let mut vfs = VFS::default();
     let low = TempDir::new()?;
     let up = TempDir::new()?;
 
@@ -337,7 +337,7 @@ fn test_vfs_relative_symlink_move() -> io::Result<()> {
 
 #[test]
 fn test_vfs_rename_exdev() -> io::Result<()> {
-    let mut vfs = VFS::new();
+    let mut vfs = VFS::default();
     let h1 = TempDir::new()?;
     let h2 = TempDir::new()?;
 
@@ -365,7 +365,7 @@ fn test_vfs_rename_exdev() -> io::Result<()> {
 
 #[test]
 fn test_mask_path_prefix_safety() {
-    let mut vfs = VFS::new();
+    let mut vfs = VFS::default();
     vfs.add_mount(
         PathBuf::from("/host/work"),
         PathBuf::from("/work"),
@@ -393,7 +393,7 @@ fn test_mask_path_prefix_safety() {
 
 #[test]
 fn test_mask_path_best_match() {
-    let mut vfs = VFS::new();
+    let mut vfs = VFS::default();
     vfs.add_mount(
         PathBuf::from("/host"),
         PathBuf::from("/"),
@@ -416,7 +416,7 @@ fn test_mask_path_best_match() {
 
 #[test]
 fn test_vfs_mask_path_overlapping() {
-    let mut vfs = VFS::new();
+    let mut vfs = VFS::default();
     vfs.add_mount(
         PathBuf::from("/host/a"),
         PathBuf::from("/guest/a"),
@@ -443,7 +443,7 @@ fn test_vfs_mask_path_overlapping() {
 
 #[test]
 fn test_proc_self_resolution() -> io::Result<()> {
-    let vfs = VFS::new();
+    let vfs = VFS::default();
 
     // Case 1: With Guest PID context (now uses cwd instead)
     let res = vfs.resolve(

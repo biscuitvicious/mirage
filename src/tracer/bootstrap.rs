@@ -92,6 +92,7 @@ impl Display for StartupStage {
 #[derive(Debug)]
 pub struct BootstrapInit {
     pub vfs: VFS,
+    pub stats: Arc<RefCell<ProgramStats>>,
     pub host_workdir: PathBuf,
     pub guest_workdir: PathBuf,
     pub c_host_cmd: CString,
@@ -118,6 +119,7 @@ pub struct BootstrapForkParent {
     pub read_error_fd: i32,
     pub sync_pipe_write: i32,
     pub vfs: VFS,
+    pub stats: Arc<RefCell<ProgramStats>>,
     pub guest_workdir: PathBuf,
     pub quiet: bool,
     pub seccomp: bool,
@@ -126,6 +128,7 @@ pub struct BootstrapForkParent {
 #[derive(Debug)]
 pub struct BootstrapHandover {
     pub vfs: VFS,
+    pub stats: Arc<RefCell<ProgramStats>>,
     pub root_child: TracedThread,
     pub seccomp: bool,
 }
@@ -139,8 +142,10 @@ pub enum Bootstrap {
 }
 
 impl Bootstrap {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         vfs: VFS,
+        stats: Arc<RefCell<ProgramStats>>,
         workdir: PathBuf,
         cmd: String,
         args: Vec<String>,
@@ -169,6 +174,7 @@ impl Bootstrap {
 
         Ok(Bootstrap::Init(BootstrapInit {
             vfs,
+            stats,
             host_workdir: resolved_workdir,
             guest_workdir: workdir,
             c_host_cmd: c_resolved_command,
@@ -287,6 +293,7 @@ impl BootstrapInit {
                     read_error_fd,
                     sync_pipe_write,
                     vfs: self.vfs,
+                    stats: self.stats,
                     guest_workdir: self.guest_workdir,
                     quiet: self.quiet,
                     seccomp,
@@ -554,11 +561,8 @@ impl BootstrapForkParent {
 
             // Create the root thread supervisor
             #[allow(clippy::arc_with_non_send_sync)]
-            let mut root_thread = TracedThread::new(
-                self.tracee,
-                &mut self.vfs,
-                Arc::new(RefCell::new(ProgramStats::default())),
-            );
+            let mut root_thread =
+                TracedThread::new(self.tracee, &mut self.vfs, Arc::clone(&self.stats));
 
             if !self.seccomp {
                 // When seccomp is disabled, we resume from PTRACE_EVENT_EXEC using
@@ -581,13 +585,16 @@ impl BootstrapForkParent {
             // relative paths against them
             self.populate_initial_fds(&mut root_thread)?;
 
+            let bootstrap_time = total_start.elapsed();
             debug!(
                 "[bench] bootstrap: {:.2}ms",
-                total_start.elapsed().as_micros() as f64 / 1000.0
+                bootstrap_time.as_micros() as f64 / 1000.0
             );
+            self.stats.borrow_mut().bootstrap_time = bootstrap_time;
 
             Ok(BootstrapHandover {
                 vfs: self.vfs,
+                stats: self.stats,
                 root_child: root_thread,
                 seccomp: self.seccomp,
             })

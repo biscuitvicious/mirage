@@ -6,7 +6,7 @@ use tempfile::TempDir;
 
 #[test]
 fn test_vfs_delta_root() -> io::Result<()> {
-    let mut vfs = VFS::new();
+    let mut vfs = VFS::default();
     let jail = TempDir::new()?;
     let delta = TempDir::new()?;
 
@@ -57,7 +57,7 @@ fn test_vfs_delta_root() -> io::Result<()> {
 
 #[test]
 fn test_vfs_nested_ro_rw() -> io::Result<()> {
-    let mut vfs = VFS::new();
+    let mut vfs = VFS::default();
     let low = TempDir::new()?;
     let sub = TempDir::new()?;
 
@@ -105,7 +105,7 @@ fn test_vfs_nested_ro_rw() -> io::Result<()> {
 
 #[test]
 fn test_vfs_multi_lower_overlay() -> io::Result<()> {
-    let mut vfs = VFS::new();
+    let mut vfs = VFS::default();
     let low1 = TempDir::new()?;
     let low2 = TempDir::new()?;
     let up = TempDir::new()?;
@@ -163,7 +163,7 @@ fn test_vfs_multi_lower_overlay() -> io::Result<()> {
 
 #[test]
 fn test_vfs_atomic_copy_up_wk() -> io::Result<()> {
-    let mut vfs = VFS::new();
+    let mut vfs = VFS::default();
     let low = TempDir::new()?;
     let up = TempDir::new()?;
     let wk = TempDir::new()?;
@@ -202,7 +202,7 @@ fn test_vfs_atomic_copy_up_wk() -> io::Result<()> {
 
 #[test]
 fn test_vfs_scenario_whiteout() -> io::Result<()> {
-    let mut vfs = VFS::new();
+    let mut vfs = VFS::default();
     let low = TempDir::new()?;
     let up = TempDir::new()?;
 
@@ -248,7 +248,7 @@ fn test_vfs_scenario_whiteout() -> io::Result<()> {
 
 #[test]
 fn test_vfs_atomic_copy_up_no_wk() -> io::Result<()> {
-    let mut vfs = VFS::new();
+    let mut vfs = VFS::default();
     let low = TempDir::new()?;
     let up = TempDir::new()?;
 
@@ -281,7 +281,7 @@ fn test_vfs_atomic_copy_up_no_wk() -> io::Result<()> {
 
 #[test]
 fn test_vfs_deep_nested_whiteout() -> io::Result<()> {
-    let mut vfs = VFS::new();
+    let mut vfs = VFS::default();
     let low = TempDir::new()?;
     let up = TempDir::new()?;
 
@@ -334,7 +334,7 @@ fn test_vfs_deep_nested_whiteout() -> io::Result<()> {
 
 #[test]
 fn test_vfs_whiteout_resurrection() -> io::Result<()> {
-    let mut vfs = VFS::new();
+    let mut vfs = VFS::default();
     let low = TempDir::new()?;
     let up = TempDir::new()?;
 
@@ -381,7 +381,7 @@ fn test_vfs_whiteout_resurrection() -> io::Result<()> {
 
 #[test]
 fn test_vfs_recursive_directory_rename() -> io::Result<()> {
-    let mut vfs = VFS::new();
+    let mut vfs = VFS::default();
     let low = TempDir::new()?;
     let up = TempDir::new()?;
 
@@ -424,7 +424,7 @@ fn test_vfs_recursive_directory_rename() -> io::Result<()> {
 
 #[test]
 fn test_vfs_opaque_directory_resurrection() -> io::Result<()> {
-    let mut vfs = VFS::new();
+    let mut vfs = VFS::default();
     let low = TempDir::new()?;
     let up = TempDir::new()?;
 
@@ -489,7 +489,7 @@ fn test_vfs_opaque_directory_resurrection() -> io::Result<()> {
 
 #[test]
 fn test_vfs_readdir_opaque_clearing() -> io::Result<()> {
-    let mut vfs = VFS::new();
+    let mut vfs = VFS::default();
     let low = TempDir::new()?;
     let up = TempDir::new()?;
 
@@ -528,7 +528,7 @@ fn test_vfs_readdir_opaque_clearing() -> io::Result<()> {
 
 #[test]
 fn test_vfs_resolve_resurrection_file_vs_dir() -> io::Result<()> {
-    let mut vfs = VFS::new();
+    let mut vfs = VFS::default();
     let low = TempDir::new()?;
     let up = TempDir::new()?;
 
@@ -588,7 +588,7 @@ fn test_vfs_resolve_resurrection_file_vs_dir() -> io::Result<()> {
 
 #[test]
 fn test_vfs_rmdir_virtual_internal_cleanup() -> io::Result<()> {
-    let mut vfs = VFS::new();
+    let mut vfs = VFS::default();
     let lo = TempDir::new()?;
     let up = TempDir::new()?;
 
@@ -628,7 +628,7 @@ fn test_vfs_rmdir_virtual_internal_cleanup() -> io::Result<()> {
 
 #[test]
 fn test_rmdir_virtual_deepest_match() -> io::Result<()> {
-    let mut vfs = VFS::new();
+    let mut vfs = VFS::default();
     let outer_lower = TempDir::new()?;
     let outer_upper = TempDir::new()?;
     let inner_lower = TempDir::new()?;
@@ -686,7 +686,7 @@ fn test_rmdir_virtual_deepest_match() -> io::Result<()> {
 
 #[test]
 fn test_vfs_nested_mounts_deep() -> io::Result<()> {
-    let mut vfs = VFS::new();
+    let mut vfs = VFS::default();
     let lower1 = TempDir::new()?;
     let upper1 = TempDir::new()?;
     let lower2 = TempDir::new()?;

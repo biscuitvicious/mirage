@@ -1,10 +1,12 @@
 use anyhow::{Context, Result, bail};
 use clap::Parser;
+use std::cell::RefCell;
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use tracing::info;
 
+use crate::tracer::stats::ProgramStats;
 use crate::tracer::vfs::MountEntry;
 use crate::{
     config::{Config, verbose::Verbose},
@@ -77,6 +79,9 @@ where
     let pretty_argv = quote_shell_args(args());
     info!("Initializing Mirage: {}", pretty_argv);
 
+    #[allow(clippy::arc_with_non_send_sync)]
+    let stats = Arc::new(RefCell::new(ProgramStats::default()));
+
     let app_args = Args::parse_from(args());
     info!(?app_args, "Parsed app args");
 
@@ -87,7 +92,7 @@ where
     });
     info!(config = ?config, "Initialized config");
 
-    let vfs = build_vfs(&app_args.bind)?;
+    let vfs = build_vfs(&app_args.bind, &stats)?;
 
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
     let workdir = resolve_workdir(&vfs, app_args.work_dir.as_deref(), cwd);
@@ -95,6 +100,7 @@ where
 
     let result = Bootstrap::new(
         vfs,
+        stats,
         workdir,
         app_args
             .cmd
@@ -122,9 +128,9 @@ where
     }
 }
 
-fn build_vfs(bind_specs: &[String]) -> Result<VFS> {
+fn build_vfs(bind_specs: &[String], stats: &Arc<RefCell<ProgramStats>>) -> Result<VFS> {
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
-    let mut vfs = VFS::new();
+    let mut vfs = VFS::new(Arc::clone(stats));
 
     for spec in bind_specs {
         for (host, guest, mode) in parse_bind_mount(spec)? {
@@ -324,7 +330,7 @@ mod tests {
 
     #[test]
     fn test_resolve_initial_workdir_snap() -> anyhow::Result<()> {
-        let mut vfs = VFS::new();
+        let mut vfs = VFS::default();
         let tmp = tempdir()?;
         let host_a = tmp.path().join("a");
         let host_ab = host_a.join("b");
@@ -364,7 +370,7 @@ mod tests {
         let other = tmp.path().join("other");
         create_dir_all(&other)?;
 
-        let mut vfs = VFS::new();
+        let mut vfs = VFS::default();
 
         // Host /jail is mapped to Guest /
         vfs.add_mount(

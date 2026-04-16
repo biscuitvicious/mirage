@@ -1,4 +1,4 @@
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::num::NonZeroUsize;
 use std::os::unix::fs::MetadataExt;
 use std::path::PathBuf;
@@ -87,18 +87,13 @@ const DEFAULT_CAPACITY: usize = 2048;
 pub(super) struct ResolutionCache {
     cache: RefCell<LruCache<CacheKey, ResolutionFingerprint>>,
     results: RefCell<LruCache<CacheKey, ResolutionResult>>,
-    hits: Cell<usize>,
-    misses: Cell<usize>,
 }
 
 impl Clone for ResolutionCache {
     fn clone(&self) -> Self {
-        // Cache contents are discarded on clone (VFS is cloned infrequently).
         Self {
             cache: RefCell::new(LruCache::new(NonZeroUsize::new(DEFAULT_CAPACITY).unwrap())),
             results: RefCell::new(LruCache::new(NonZeroUsize::new(DEFAULT_CAPACITY).unwrap())),
-            hits: Cell::new(self.hits.get()),
-            misses: Cell::new(self.misses.get()),
         }
     }
 }
@@ -108,38 +103,26 @@ impl ResolutionCache {
         Self {
             cache: RefCell::new(LruCache::new(NonZeroUsize::new(DEFAULT_CAPACITY).unwrap())),
             results: RefCell::new(LruCache::new(NonZeroUsize::new(DEFAULT_CAPACITY).unwrap())),
-            hits: Cell::new(0),
-            misses: Cell::new(0),
         }
     }
 
-    /// Look up a cached result. Returns `Some(result)` if the cache entry
-    /// exists and its fingerprint is still valid.
     pub fn lookup(&self, key: &CacheKey) -> Option<ResolutionResult> {
         let fingerprint = self.cache.borrow().peek(key)?.clone();
         if fingerprint.is_valid() {
-            self.hits.set(self.hits.get() + 1);
             return self.results.borrow_mut().get(key).cloned();
         }
-        // Fingerprint invalid — remove stale entry
         self.cache.borrow_mut().pop(key);
         self.results.borrow_mut().pop(key);
         None
     }
 
-    /// Insert a new resolution result with its fingerprint.
     pub fn insert(
         &self,
         key: CacheKey,
         result: ResolutionResult,
         fingerprint: ResolutionFingerprint,
     ) {
-        self.misses.set(self.misses.get() + 1);
         self.cache.borrow_mut().put(key.clone(), fingerprint);
         self.results.borrow_mut().put(key, result);
-    }
-
-    pub fn stats(&self) -> (usize, usize) {
-        (self.hits.get(), self.misses.get())
     }
 }

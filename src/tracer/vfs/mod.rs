@@ -16,6 +16,7 @@ use std::{
         Arc,
         atomic::{AtomicU64, Ordering},
     },
+    time::Instant,
 };
 use tracing::{Level, debug, error, instrument, trace, warn};
 
@@ -23,6 +24,8 @@ use util::ffi::IntoCString;
 use util::mem::word_align;
 
 use cache::{CacheKey, ResolutionCache, ResolutionFingerprint};
+
+use crate::tracer::stats::ProgramStats;
 
 /// Bundles mutable state threaded through the recursive resolution loop.
 /// Keeps function signatures manageable while allowing the resolver to
@@ -149,6 +152,7 @@ pub struct VFS {
     pub inode_map: RefCell<LruCache<(u64, u64), u64>>,
     pub next_inode: RefCell<u64>,
     resolution_cache: ResolutionCache,
+    pub stats: Arc<RefCell<ProgramStats>>,
 }
 
 #[derive(Clone, Debug)]
@@ -195,24 +199,22 @@ pub fn normalize_path(path: impl AsRef<Path>) -> PathBuf {
 
 impl Default for VFS {
     fn default() -> Self {
-        Self::new()
+        #[allow(clippy::arc_with_non_send_sync)]
+        Self::new(Arc::new(RefCell::new(ProgramStats::default())))
     }
 }
 
 impl VFS {
-    pub fn new() -> Self {
+    pub fn new(stats: Arc<RefCell<ProgramStats>>) -> Self {
         Self {
             mounts: Vec::new(),
             mount_ancestors: HashSet::new(),
             readdir_sessions: RefCell::new(HashMap::new()),
             inode_map: RefCell::new(LruCache::new(NonZeroUsize::new(100_000).unwrap())),
-            next_inode: RefCell::new(1000), // Start guest inodes at 1000
+            next_inode: RefCell::new(1000),
             resolution_cache: ResolutionCache::new(),
+            stats,
         }
-    }
-
-    pub fn cache_stats(&self) -> (usize, usize) {
-        self.resolution_cache.stats()
     }
 
     pub fn get_guest_inode(&self, host_dev: u64, host_ino: u64) -> u64 {
@@ -485,6 +487,8 @@ impl VFS {
         symlinks: Symlinks,
         cwd: &Path,
     ) -> io::Result<ResolutionResult> {
+        let start = Instant::now();
+
         let normalized = normalize_path(cwd.join(guest_path));
 
         let key = CacheKey {
@@ -493,18 +497,25 @@ impl VFS {
             symlinks,
         };
 
-        if let Some(result) = self.resolution_cache.lookup(&key) {
+        let result = if let Some(result) = self.resolution_cache.lookup(&key) {
             trace!(path = %normalized.display(), "Cache HIT");
-            return Ok(result);
-        }
+            self.stats.borrow_mut().vfs.record_cache_hit();
+            Ok(result)
+        } else {
+            let mut ctx = ResolveContext::default();
+            let result = self.resolve_impl(&normalized, op, symlinks, cwd, &mut ctx);
 
-        let mut ctx = ResolveContext::default();
-        let result = self.resolve_impl(&normalized, op, symlinks, cwd, &mut ctx)?;
+            if let Ok(res) = &result {
+                self.stats.borrow_mut().vfs.record_cache_miss();
+                self.resolution_cache
+                    .insert(key, res.clone(), ctx.fingerprint);
+                trace!(path = %normalized.display(), "Cache MISS");
+            }
 
-        self.resolution_cache
-            .insert(key, result.clone(), ctx.fingerprint);
-        trace!(path = %normalized.display(), "Cache MISS");
-        Ok(result)
+            result
+        };
+
+        self.stats.borrow_mut().vfs.resolve.record(result, start)
     }
 
     fn resolve_impl(
@@ -1248,6 +1259,7 @@ impl VFS {
     }
 
     pub fn readdir(&self, guest_path: &Path, cwd: &Path) -> io::Result<Vec<DirEntry>> {
+        let start = Instant::now();
         let span = tracing::debug_span!("readdir", path = %guest_path.display());
         let _enter = span.enter();
 
@@ -1440,7 +1452,8 @@ impl VFS {
             }
         }
 
-        Ok(entries.into_values().collect())
+        let result = Ok(entries.into_values().collect());
+        self.stats.borrow_mut().vfs.readdir.record(result, start)
     }
 
     pub fn rename(&self, cwd: &Path, old_guest: &Path, new_guest: &Path) -> io::Result<()> {

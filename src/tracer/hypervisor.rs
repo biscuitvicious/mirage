@@ -46,15 +46,13 @@ impl Hypervisor {
     pub fn new(handover: BootstrapHandover) -> Self {
         let BootstrapHandover {
             vfs,
+            stats,
             root_child,
             seccomp: seccomp_mode,
         } = handover;
         let root_pid = root_child.pid;
 
         let threads = HashMap::from([(root_child.pid, root_child)]);
-
-        #[allow(clippy::arc_with_non_send_sync)]
-        let stats = Arc::new(RefCell::new(ProgramStats::default()));
 
         Self {
             vfs,
@@ -77,7 +75,7 @@ impl Hypervisor {
 
         // Fix up VFS pointers because VFS moved into this struct by value
         // The root thread was initialized against a stack-local VFS instance earlier.
-        // Also inject the shared syscall_time Arc.
+        // Also inject the shared syscall_time Arc and VFS stats Arc.
         let vfs_ref = VfsRef::new(&mut self.vfs);
         let stats = Arc::clone(&self.stats);
         for thread in self.threads.values_mut() {
@@ -143,9 +141,7 @@ impl Hypervisor {
             self.stats.borrow().total_time().as_secs_f64(),
         );
 
-        self.stats
-            .borrow()
-            .report_statistics(self.vfs.cache_stats());
+        self.stats.borrow().report_statistics();
 
         Ok(self.root_exit_code.unwrap_or(0))
     }
@@ -449,7 +445,7 @@ mod tests {
     #[test]
     fn test_mount_point_detection() {
         // Create a minimal VFS with a mount
-        let mut vfs = VFS::new();
+        let mut vfs = VFS::default();
         vfs.add_mount(
             PathBuf::from("/host/lower"),
             PathBuf::from("/work"),
@@ -476,7 +472,7 @@ mod tests {
     #[test]
     fn test_transparent_vs_virtualized_paths() {
         // Create a VFS with a mount
-        let mut vfs = VFS::new();
+        let mut vfs = VFS::default();
         vfs.add_mount(
             PathBuf::from("/host/lower"),
             PathBuf::from("/work"),
