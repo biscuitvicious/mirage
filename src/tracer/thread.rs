@@ -548,7 +548,7 @@ impl TracedThread {
             return;
         };
 
-        let path_ptr = syscall.args[rule.arg_idx];
+        let path_ptr = syscall.args[rule.path];
         if path_ptr != 0
             && let Ok(path_str) = self.tracee.memory.read_string(path_ptr)
         {
@@ -675,44 +675,71 @@ impl TracedThread {
             return Ok(ControlFlow::Continue(()));
         };
 
-        if syscall.no == openat2 {
-            if rule.access == FsOp::Read {
-                let how_ptr = syscall.args[2];
-                if let Ok(flags) = self.tracee.memory.read_word(how_ptr) {
-                    let write_intent = flags
-                        & (libc::O_WRONLY | libc::O_RDWR | libc::O_CREAT | libc::O_TRUNC) as u64;
-                    if write_intent != 0 {
-                        rule.access = FsOp::Write;
-                    }
-                }
-            }
-        } else {
-            #[cfg(target_arch = "aarch64")]
-            let (is_open, flags_idx) = (syscall.no == openat, 2);
-            #[cfg(target_arch = "x86_64")]
-            let (is_open, flags_idx) = if syscall.no == open {
-                (true, 1)
-            } else {
-                (syscall.no == openat, 2)
-            };
-
-            if is_open && rule.access == FsOp::Read {
-                let flags = syscall.args[flags_idx];
-                let write_intent =
-                    flags & (libc::O_WRONLY | libc::O_RDWR | libc::O_CREAT | libc::O_TRUNC) as u64;
-                if write_intent != 0 {
-                    rule.access = FsOp::Write;
-                }
-            }
+        if let Some(intent) = self.get_intent_override(syscall, &rule)? {
+            rule.intent = intent;
         }
 
-        if let Some(symlinks) = determine_symlink_rule(syscall.no, &syscall.args) {
-            rule.symlinks = symlinks;
+        if let Some(symlinks) = Self::get_links_override(syscall) {
+            rule.links = symlinks;
         }
 
         let regs = self.tracee.registers.load::<EntryStop>()?;
         self.auto_resolve_path_arg(syscall, rule, &regs)?;
         Ok(ControlFlow::Continue(()))
+    }
+
+    fn get_intent_override(
+        &self,
+        syscall: &LastEntryStop,
+        rule: &AutoResolveRule,
+    ) -> nix::Result<Option<FsOp>> {
+        if rule.intent != FsOp::Read {
+            return Ok(None);
+        }
+
+        let flags = if syscall.no == openat2 {
+            let how_ptr = syscall.args[2];
+            Some(self.tracee.memory.read_word(how_ptr)?)
+        } else {
+            let flags_arg_at = match syscall.no {
+                openat => Some(2),
+                #[cfg(target_arch = "x86_64")]
+                open => Some(1),
+                _ => None,
+            };
+
+            flags_arg_at.map(|i| syscall.args[i])
+        };
+
+        Ok(flags.and_then(|f| {
+            let write_intent =
+                f & (libc::O_WRONLY | libc::O_RDWR | libc::O_CREAT | libc::O_TRUNC) as u64;
+            if write_intent != 0 {
+                Some(FsOp::Write)
+            } else {
+                None
+            }
+        }))
+    }
+
+    pub fn get_links_override(syscall: &LastEntryStop) -> Option<Symlinks> {
+        let flags_arg_at = match syscall.no {
+            #[cfg(target_arch = "aarch64")]
+            fstatat => Some(3),
+            #[cfg(target_arch = "x86_64")]
+            newfstatat => Some(3),
+            statx => Some(2),
+            utimensat => Some(3),
+            _ => None,
+        };
+
+        flags_arg_at.map(|i| {
+            if (syscall.args[i] & libc::AT_SYMLINK_NOFOLLOW as u64) == 0 {
+                Symlinks::Follow
+            } else {
+                Symlinks::Leave
+            }
+        })
     }
 
     fn try_rename(&mut self, syscall: &mut LastEntryStop) -> anyhow::Result<ControlFlow<()>> {
@@ -1416,10 +1443,10 @@ impl TracedThread {
         mut rule: AutoResolveRule,
         regs: &Registers<EntryStop>,
     ) -> anyhow::Result<()> {
-        let path_ptr = regs.syscall.args[rule.arg_idx];
+        let path_ptr = regs.syscall.args[rule.path];
         if path_ptr == 0 {
             debug!(
-                rule.arg_idx,
+                rule.path,
                 "Null path ptr for auto-resolve; skipping injection"
             );
             return Ok(());
@@ -1428,7 +1455,7 @@ impl TracedThread {
         let original_path = self.tracee.memory.read_string(path_ptr)?;
         if original_path.is_empty() {
             debug!(
-                rule.arg_idx,
+                rule.path,
                 "Empty path ptr for auto-resolve; skipping injection"
             );
             return Ok(());
@@ -1451,13 +1478,13 @@ impl TracedThread {
             let mode = regs.syscall.args[2];
             if (mode & libc::W_OK as u64) != 0 {
                 debug!("Using CheckWrite for {} W_OK check", syscall.no);
-                rule.access = FsOp::CheckWrite;
+                rule.intent = FsOp::CheckWrite;
             }
         }
 
-        info!(?original_path, "Rewriting path of arg[{}]", rule.arg_idx);
+        info!(?original_path, "Rewriting path of arg[{}]", rule.path);
 
-        let dirfd = rule.dirfd_idx.map(|idx| regs.syscall.args[idx] as i32);
+        let dirfd = rule.dirfd.map(|idx| regs.syscall.args[idx] as i32);
 
         let guest_path = match self.resolve_guest_path(&original_path, dirfd) {
             Ok(p) => p,
@@ -1473,7 +1500,7 @@ impl TracedThread {
             }
         };
 
-        if rule.access == FsOp::Delete
+        if rule.intent == FsOp::Delete
             && (self.vfs.is_path_mount_point(&guest_path)
                 || self.vfs.is_ancestor_of_mount(&guest_path))
         {
@@ -1485,12 +1512,9 @@ impl TracedThread {
             return Ok(());
         }
 
-        let resolved = self.vfs.resolve(
-            &guest_path,
-            rule.access,
-            rule.symlinks,
-            &self.env.borrow().cwd,
-        );
+        let resolved =
+            self.vfs
+                .resolve(&guest_path, rule.intent, rule.links, &self.env.borrow().cwd);
 
         let resolved = match resolved {
             Ok(r) => r,
@@ -1502,7 +1526,7 @@ impl TracedThread {
             }
         };
 
-        if rule.access == FsOp::CheckWrite {
+        if rule.intent == FsOp::CheckWrite {
             #[cfg(target_arch = "x86_64")]
             let mode = if syscall.no == access {
                 regs.syscall.args[1]
@@ -1621,10 +1645,10 @@ impl TracedThread {
                 let allocation = self.allocate_scratch_memory(syscall, bytes.len())?;
 
                 self.tracee.memory.write_bytes(allocation.addr(), &bytes)?;
-                regs.with(|r| r.syscall.args[rule.arg_idx] = allocation.addr())?;
+                regs.with(|r| r.syscall.args[rule.path] = allocation.addr())?;
 
                 syscall.pending_path_rewrite = Some(PathRewrite {
-                    arg_idx: rule.arg_idx,
+                    arg_idx: rule.path,
                     original_guest_path: PathBuf::from(&original_path),
                     resolved_guest_path: guest_path.clone(),
                     host_path: resolved.host_path.clone(),
@@ -1637,14 +1661,14 @@ impl TracedThread {
                     resolved_path = ?resolved.host_path,
                     address = %util::fmt::Hex(allocation.addr()),
                     "Path at args[{}] auto-rewritten",
-                    rule.arg_idx
+                    rule.path
                 );
             } else {
                 trace!(
                     syscall = %syscall.no,
                     path = ?resolved.host_path,
                     "Path at args[{}] unchanged, skipping rewrite",
-                    rule.arg_idx
+                    rule.path
                 );
             }
 
@@ -2172,40 +2196,5 @@ impl TracedThread {
             debug!(?signal, "Group-stop signal received in PTRACE_EVENT_STOP");
             Ok(process_retention)
         }
-    }
-}
-
-pub(super) fn determine_symlink_rule(sysno: Sysno, args: &[u64; 6]) -> Option<Symlinks> {
-    #[cfg(target_arch = "aarch64")]
-    let is_fstatat = sysno == fstatat;
-    #[cfg(target_arch = "x86_64")]
-    let is_fstatat = sysno == newfstatat;
-
-    let is_statx = sysno == statx;
-    let is_utimensat = sysno == utimensat;
-
-    if is_fstatat {
-        let flags = args[3];
-        if (flags & libc::AT_SYMLINK_NOFOLLOW as u64) == 0 {
-            Some(Symlinks::Follow)
-        } else {
-            Some(Symlinks::Leave)
-        }
-    } else if is_statx {
-        let flags = args[2];
-        if (flags & libc::AT_SYMLINK_NOFOLLOW as u64) == 0 {
-            Some(Symlinks::Follow)
-        } else {
-            Some(Symlinks::Leave)
-        }
-    } else if is_utimensat {
-        let flags = args[3];
-        if (flags & libc::AT_SYMLINK_NOFOLLOW as u64) != 0 {
-            Some(Symlinks::Leave)
-        } else {
-            Some(Symlinks::Follow)
-        }
-    } else {
-        None
     }
 }
