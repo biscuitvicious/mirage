@@ -64,6 +64,15 @@ pub enum FsOp {
     CheckWrite,
 }
 
+impl FsOp {
+    pub fn is_write(self) -> bool {
+        matches!(
+            self,
+            FsOp::Write | FsOp::Delete | FsOp::Mkdir | FsOp::CopyUp | FsOp::CheckWrite
+        )
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Symlinks {
     Follow,
@@ -269,6 +278,14 @@ impl VFS {
     /// Check if a guest path is within any mount stack (i.e., it's a virtualized path)
     pub fn is_path_in_mount_stack(&self, guest_path: &Path) -> bool {
         self.find_mount_stack(guest_path).is_some()
+    }
+
+    /// Check if a guest path is on a read-only mount (no ReadWrite entry in its mount stack).
+    pub fn is_mount_stack_read_only(&self, guest_path: &Path) -> bool {
+        let Some((_prefix, stack)) = self.find_mount_stack(guest_path) else {
+            return false;
+        };
+        !stack.iter().any(|m| m.mode == MountMode::ReadWrite)
     }
 
     /// Check if a guest path IS a mount point (exact match).

@@ -12,6 +12,7 @@ use crate::routines::execve::ExecVariant;
 pub mod access;
 pub mod close_range;
 pub mod execve;
+pub mod fchmod;
 pub mod fstat;
 pub mod getpid;
 pub mod io_loop;
@@ -73,6 +74,18 @@ pub enum Routine {
         /// Extra arguments forwarded to the executed binary.
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         extra_args: Vec<String>,
+    },
+    /// Change file mode using fchmod(2) via a file descriptor.
+    ///
+    /// Opens the file and calls fchmod on the resulting fd, then closes it.
+    /// Returns 0 on success, or errno on failure.
+    #[command(before_help = "Routine: fchmod")]
+    Fchmod {
+        /// File mode bits in octal (e.g., 755 for rwxr-xr-x, 644 for rw-r--r--).
+        #[arg(value_parser = parse_octal_mode)]
+        mode: u32,
+        /// Path to the file to chmod.
+        path: PathBuf,
     },
     /// Get file status using fstat(2) on a temporary file descriptor.
     ///
@@ -185,6 +198,7 @@ impl Display for Routine {
                 };
                 write!(f, "exec {:?} {}{}", variant, path.display(), args_str)
             }
+            Self::Fchmod { path, mode } => write!(f, "fchmod {:o} {}", mode, path.display()),
             Self::Fstat { path } => write!(f, "fstat {}", path.display()),
             Self::Getpid => write!(f, "getpid"),
             Self::IoLoop {
@@ -238,6 +252,7 @@ impl Routine {
                 path,
                 extra_args,
             } => execve::run(*variant, path, extra_args, thread_name, logger).await,
+            Self::Fchmod { path, mode } => fchmod::run(path, *mode, thread_name, logger).await,
             Self::Fstat { path } => fstat::run(path, thread_name, logger).await,
             Self::Getpid => getpid::run(thread_name, logger).await,
             Self::IoLoop {
@@ -270,4 +285,12 @@ fn validate_close_range_flags(s: &str) -> std::result::Result<u32, String> {
             val
         ))
     }
+}
+
+fn parse_octal_mode(s: &str) -> std::result::Result<u32, String> {
+    let val = u32::from_str_radix(s, 8).map_err(|e| format!("invalid file mode: {}", e))?;
+    if val > 0o7777 {
+        return Err(format!("invalid file mode: 0{:o} (max 0o7777)", val));
+    }
+    Ok(val)
 }

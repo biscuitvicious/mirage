@@ -99,6 +99,7 @@ pub const SECCOMP_TRACE_SYSCALLS: &[Sysno] = &[
     Sysno::faccessat,   // path permission check (dirfd variant)
     Sysno::faccessat2,  // path permission check (with flags)
     Sysno::fchdir,      // working directory change via fd
+    Sysno::fchmod,      // fd mode change (synthetic fd virtualization)
     Sysno::fchmodat,    // file mode change (dirfd variant)
     Sysno::fchownat,    // file ownership change (dirfd variant)
     Sysno::fcntl,       // fd control operations
@@ -142,6 +143,7 @@ pub const SECCOMP_TRACE_SYSCALLS: &[Sysno] = &[
     Sysno::faccessat,   // path permission check (dirfd variant)
     Sysno::faccessat2,  // path permission check (with flags)
     Sysno::fchdir,      // working directory change via fd
+    Sysno::fchmod,      // fd mode change (synthetic fd virtualization)
     Sysno::fchmodat,    // file mode change (dirfd variant)
     Sysno::fchownat,    // file ownership change (dirfd variant)
     Sysno::fcntl,       // fd control operations
@@ -371,6 +373,7 @@ mod tests {
         assert_eq!(simulate(openat as u32), SECCOMP_RET_TRACE);
         assert_eq!(simulate(execve as u32), SECCOMP_RET_TRACE);
         assert_eq!(simulate(close as u32), SECCOMP_RET_TRACE);
+        assert_eq!(simulate(fchmod as u32), SECCOMP_RET_TRACE);
 
         #[cfg(target_arch = "x86_64")]
         {

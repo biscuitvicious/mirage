@@ -37,6 +37,7 @@ use crate::tracee::{
 
 use super::{
     ThreadAction,
+    auto_resolve::{AutoResolveConfig, AutoResolvePathRule},
     elf::read_elf_interp,
     memory::{
         pack::CommandInvocationPacker,
@@ -45,12 +46,9 @@ use super::{
     process_env::ProcessEnvironment,
     ptrace_ext,
     stats::ProgramStats,
-    syscalls::{AutoResolveConfig, AutoResolveRule},
     vfs::map_to_nix_errno,
     vfs::{FsOp, ReaddirSessionKey, ResolutionResult, Symlinks, VFS, VfsRef},
-    work_state::{
-        LastEntryStop, MmapInjection, PathRewrite, PendingOpenPath, SyscallSuppression, WorkState,
-    },
+    work_state::{LastEntryStop, MmapInjection, PathRewrite, SyscallSuppression, WorkState},
 };
 
 // ==========================================
@@ -476,6 +474,10 @@ impl TracedThread {
             return Ok(());
         }
 
+        if self.try_fd_virtualization(syscall)?.is_break() {
+            return Ok(());
+        }
+
         if self.try_rename(syscall)?.is_break() {
             return Ok(());
         }
@@ -544,7 +546,7 @@ impl TracedThread {
             return;
         }
 
-        let Some(rule) = AutoResolveConfig::get(syscall.no) else {
+        let Some(rule) = AutoResolveConfig::get_path_rule(syscall.no) else {
             return;
         };
 
@@ -671,7 +673,7 @@ impl TracedThread {
         &mut self,
         syscall: &mut LastEntryStop,
     ) -> anyhow::Result<ControlFlow<()>> {
-        let Some(mut rule) = AutoResolveConfig::get(syscall.no) else {
+        let Some(mut rule) = AutoResolveConfig::get_path_rule(syscall.no) else {
             return Ok(ControlFlow::Continue(()));
         };
 
@@ -691,7 +693,7 @@ impl TracedThread {
     fn get_intent_override(
         &self,
         syscall: &LastEntryStop,
-        rule: &AutoResolveRule,
+        rule: &AutoResolvePathRule,
     ) -> nix::Result<Option<FsOp>> {
         if rule.intent != FsOp::Read {
             return Ok(None);
@@ -740,6 +742,18 @@ impl TracedThread {
                 Symlinks::Leave
             }
         })
+    }
+
+    fn try_fd_virtualization(
+        &mut self,
+        syscall: &mut LastEntryStop,
+    ) -> anyhow::Result<ControlFlow<()>> {
+        let Some(rule) = AutoResolveConfig::get_fd_rule(syscall.no) else {
+            return Ok(ControlFlow::Continue(()));
+        };
+
+        let regs = self.tracee.registers.load::<EntryStop>()?;
+        self.auto_resolve_fd_arg(syscall, rule, &regs)
     }
 
     fn try_rename(&mut self, syscall: &mut LastEntryStop) -> anyhow::Result<ControlFlow<()>> {
@@ -1083,11 +1097,7 @@ impl TracedThread {
             None
         };
 
-        let Some(PendingOpenPath {
-            guest_path,
-            host_path,
-        }) = pending_open_path
-        else {
+        let Some(guest_path) = pending_open_path else {
             return;
         };
 
@@ -1095,25 +1105,17 @@ impl TracedThread {
             Ok(fd) => {
                 let mut env = self.env.borrow_mut();
                 env.fd_dirty.insert(fd);
-                if host_path.is_dir() {
-                    env.fd_paths.insert(fd, guest_path.clone());
-                    debug!(
-                        fd,
-                        path = %guest_path.to_string_lossy(),
-                        "open success (directory - tracked)"
-                    );
-                } else {
-                    debug!(
-                        fd,
-                        path = %guest_path.to_string_lossy(),
-                        "open success (file - not tracked)"
-                    );
-                }
+                env.fd_paths.insert(fd, guest_path.clone());
+                debug!(
+                    fd,
+                    guest_path = %guest_path.to_string_lossy(),
+                    "open success (fd tracked)"
+                );
             }
             Err(errno) => {
                 error!(
                     %errno,
-                    path = %guest_path.to_string_lossy(),
+                    guest_path = %guest_path.to_string_lossy(),
                     "open failed"
                 );
             }
@@ -1440,7 +1442,7 @@ impl TracedThread {
     pub fn auto_resolve_path_arg(
         &self,
         syscall: &mut LastEntryStop,
-        mut rule: AutoResolveRule,
+        mut rule: AutoResolvePathRule,
         regs: &Registers<EntryStop>,
     ) -> anyhow::Result<()> {
         let path_ptr = regs.syscall.args[rule.path];
@@ -1679,10 +1681,7 @@ impl TracedThread {
             let relevant = syscall.no == open || syscall.no == openat || syscall.no == openat2;
 
             if relevant {
-                syscall.pending_open_path = Some(PendingOpenPath {
-                    guest_path: guest_path.clone(),
-                    host_path: resolved.host_path.clone(),
-                });
+                syscall.pending_open_path = Some(guest_path.clone());
                 info!(
                     syscall = %syscall.no,
                     original_path = ?original_path,
@@ -1692,6 +1691,68 @@ impl TracedThread {
             }
         }
         Ok(())
+    }
+
+    #[instrument(level = Level::DEBUG, skip(self, syscall, regs))]
+    pub fn auto_resolve_fd_arg(
+        &mut self,
+        syscall: &mut LastEntryStop,
+        rule: super::auto_resolve::AutoResolveFdRule,
+        regs: &Registers<EntryStop>,
+    ) -> anyhow::Result<ControlFlow<()>> {
+        let fd = regs.syscall.args[rule.fd];
+
+        let env = self.env.borrow();
+        let guest_path = env.fd_paths.get(&fd).cloned();
+        let is_synthetic = env.synthetic_fds.contains(&fd);
+        drop(env);
+
+        if is_synthetic {
+            debug!(
+                syscall = %syscall.no,
+                fd,
+                virtual_path = ?guest_path,
+                intent = ?rule.intent,
+                "Synthetic FD: suppressing with EBUSY (virtual mount point)"
+            );
+            syscall.suppress(Err(Errno::EBUSY), regs)?;
+            return Ok(ControlFlow::Break(()));
+        }
+
+        if let Some(ref path) = guest_path
+            && self.vfs.is_path_mount_point(path)
+        {
+            debug!(
+                syscall = %syscall.no,
+                fd,
+                ?path,
+                "Real FD on mount point: suppressing with EBUSY"
+            );
+            syscall.suppress(Err(Errno::EBUSY), regs)?;
+            return Ok(ControlFlow::Break(()));
+        }
+
+        if rule.intent.is_write()
+            && let Some(ref path) = guest_path
+            && self.vfs.is_mount_stack_read_only(path)
+        {
+            debug!(
+                syscall = %syscall.no,
+                fd,
+                ?path,
+                intent = ?rule.intent,
+                "Real FD on read-only mount with write intent: suppressing with EROFS"
+            );
+            syscall.suppress(Err(Errno::EROFS), regs)?;
+            return Ok(ControlFlow::Break(()));
+        }
+
+        debug!(
+            syscall = %syscall.no,
+            fd,
+            "FD is real and not on mount point, allowing syscall to pass through to kernel"
+        );
+        Ok(ControlFlow::Continue(()))
     }
 
     pub fn synthesize_stat_data(

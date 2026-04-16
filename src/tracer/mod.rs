@@ -1,5 +1,6 @@
 use nix::sys::signal::Signal;
 
+pub mod auto_resolve;
 pub mod bootstrap;
 pub mod elf;
 pub mod hypervisor;
@@ -9,7 +10,6 @@ pub mod process_env;
 pub mod ptrace_ext;
 pub mod seccomp;
 pub mod stats;
-pub mod syscalls;
 pub mod thread;
 pub mod vfs;
 pub mod work_state;

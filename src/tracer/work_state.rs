@@ -53,12 +53,6 @@ pub struct WorkState {
     pub in_group_stop: bool,
 }
 
-#[derive(Clone, Debug)]
-pub struct PendingOpenPath {
-    pub guest_path: PathBuf,
-    pub host_path: PathBuf,
-}
-
 #[derive(Clone)]
 pub struct LastEntryStop {
     pub no: Sysno,
@@ -70,8 +64,8 @@ pub struct LastEntryStop {
     pub pending_path_rewrite: Option<PathRewrite>,
     /// Scratch allocations made for the current syscall, kept alive until exit.
     pub scratch_allocations: HashSet<ScratchAllocation>,
-    /// Pending open tracking.
-    pub pending_open_path: Option<PendingOpenPath>,
+    /// Pending open guest path for fd tracking at exit.
+    pub pending_open_path: Option<PathBuf>,
     /// Guest path saved at entry time for chdir, used at exit to update CWD.
     pub pending_chdir_path: Option<PathBuf>,
 }

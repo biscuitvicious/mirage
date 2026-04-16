@@ -28,9 +28,9 @@
 - [x] `execve` — path resolve, PT_INTERP rewrite, loader injection
 - [x] `setuid`/`setgid` — mocked (SECCOMP_RET_ERRNO(0))
 - [x] `execveat` — in BPF filter but no handler (should share execve logic)
+- [x] `fchmod` — fd-based, synthetic fd → EBUSY, real fd → passthrough to kernel
 
 ## Partially Covered
-- [ ] `fchmod` — missing fd-based variant (chmod/fchmodat done)
 - [ ] `fchown` — missing fd-based variant (chown/fchownat done)
 - [ ] `lchown` — missing entirely (would need Leave symlinks)
 - [ ] `futimens` — missing fd-based variant (utimensat done)

@@ -113,6 +113,39 @@ fn test_fstat_nonexistent_file_returns_125() {
 }
 
 #[test]
+fn test_fchmod_real_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("test.txt");
+    std::fs::write(&file, "hello").unwrap();
+
+    let (code, stdout, _) = run(&["fchmod", "755", &file.to_string_lossy()]);
+    assert_eq!(code, 0);
+    assert!(stdout.contains("fchmod("));
+    assert!(stdout.contains("ok"));
+}
+
+#[test]
+fn test_fchmod_nonexistent_file() {
+    let (code, stdout, _) = run(&["fchmod", "644", "/tmp/nonexistent_fchmod_test_xyz"]);
+    assert_ne!(code, 0);
+    assert!(stdout.contains("ENOENT"));
+}
+
+#[test]
+fn test_fchmod_negative_mode_returns_125() {
+    let (code, _, stderr) = run(&["fchmod", "-1", "/tmp/test.txt"]);
+    assert_eq!(code, INFRA);
+    assert!(stderr.contains("unrecognized routine") || stderr.contains("invalid"));
+}
+
+#[test]
+fn test_fchmod_random_text_mode_returns_125() {
+    let (code, _, stderr) = run(&["fchmod", "abc", "/tmp/test.txt"]);
+    assert_eq!(code, INFRA);
+    assert!(stderr.contains("invalid file mode"));
+}
+
+#[test]
 fn test_access_real_file() {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("test.txt");

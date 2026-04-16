@@ -1,4 +1,5 @@
 use anyhow::{Result, anyhow};
+use nix::errno::Errno;
 use rstest::rstest;
 use rstest_reuse::{self, *};
 use std::{
@@ -2345,6 +2346,103 @@ fn test_fstat_on_virtual_ancestor(#[case] gauntlet: Gauntlet) -> Result<()> {
     let result = gauntlet.helper_sh("fstat /work/child_a").run().ok();
 
     result.stdout(|o| o.contains("fstat").contains("mode="));
+
+    Ok(())
+}
+
+/// Test fchmod on a real file - passes through to kernel.
+///
+/// fchmod is in the BPF filter, intercepted by the fd virtualization handler.
+/// For real fds (from open), the handler lets the syscall pass through to kernel.
+#[apply(gauntlet_test)]
+fn test_fchmod_real_file(#[case] gauntlet: Gauntlet) -> Result<()> {
+    let gauntlet = gauntlet.with_basic_tmp_overlay_mount("/work", |overlay| {
+        let path = overlay.upper("test_file.txt");
+        write(&path, "test content")?;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644))?;
+        Ok(())
+    });
+
+    gauntlet
+        .helper_sh("fchmod 755 /work/test_file.txt")
+        .run()
+        .ok()
+        .stdout(|o| o.contains("fchmod").contains("ok"));
+
+    assert_eq!(
+        gauntlet.upper("/work", "test_file.txt").metadata()?.mode(),
+        0o100755,
+        "Mode should be 755 after fchmod"
+    );
+
+    Ok(())
+}
+
+/// Test fchmod returns EBUSY on mount points (both virtual ancestors and bind mounts).
+///
+/// /work/child_a is a virtual ancestor — open returns synthetic fd → EBUSY.
+/// /work/child_a/grandchild_b is a real bind-mounted directory → EBUSY (mount point).
+#[apply(gauntlet_test)]
+fn test_fchmod_synthetic_vs_real_fd(#[case] gauntlet: Gauntlet) -> Result<()> {
+    let gauntlet =
+        gauntlet.with_tmp_bind_mount("/work/child_a/grandchild_b", MountMode::ReadOnly, |bind| {
+            write(bind.join("file.txt"), "test content")?;
+            fs::set_permissions(bind, fs::Permissions::from_mode(0o700))?;
+            Ok(())
+        });
+
+    gauntlet
+        .helper_sh("fchmod 755 /work/child_a")
+        .run()
+        .exit(Errno::EBUSY as i32);
+
+    gauntlet
+        .helper_sh("fchmod 755 /work/child_a/grandchild_b")
+        .run()
+        .exit(Errno::EBUSY as i32);
+
+    assert_eq!(
+        gauntlet
+            .bind("/work/child_a/grandchild_b")
+            .metadata()?
+            .mode(),
+        0o40700,
+        "Mount point mode should remain 700 after failed fchmod"
+    );
+
+    Ok(())
+}
+
+/// Test fchmod failure on nonexistent file.
+#[apply(gauntlet_test)]
+fn test_fchmod_nonexistent_file(#[case] gauntlet: Gauntlet) -> Result<()> {
+    gauntlet
+        .helper_sh("fchmod 644 /work/nonexistent.txt")
+        .run()
+        .exit(Errno::ENOENT as i32);
+
+    Ok(())
+}
+
+/// Test fchmod on existing file in read-only bind mount returns EROFS and mode is unchanged.
+#[apply(gauntlet_test)]
+fn test_fchmod_readonly_mount(#[case] gauntlet: Gauntlet) -> Result<()> {
+    let gauntlet = gauntlet.with_tmp_bind_mount("/work", MountMode::ReadOnly, |bind| {
+        write(bind.join("real.txt"), "content")?;
+        fs::set_permissions(bind.join("real.txt"), fs::Permissions::from_mode(0o600))?;
+        Ok(())
+    });
+
+    gauntlet
+        .helper_sh("fchmod 755 /work/real.txt")
+        .run()
+        .exit(Errno::EROFS as i32);
+
+    assert_eq!(
+        gauntlet.bind("/work").join("real.txt").metadata()?.mode(),
+        0o100600,
+        "File mode should remain 600 after failed fchmod on read-only mount"
+    );
 
     Ok(())
 }
