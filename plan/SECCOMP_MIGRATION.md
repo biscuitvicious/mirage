@@ -7,7 +7,8 @@
   - **Android**: Uses `PTRACE_TRACEME` when `MIRAGE_SECCOMP=0`. When seccomp is enabled (default), uses `PTRACE_SEIZE` via custom `ptrace_ext::seize()` (nix's built-in seize doesn't work on aarch64/musl/Android). If the kernel rejects seccomp filter installation, the child fails at the `Seccomp` startup stage.
 - [x] **Phase 3a: Lazy PTRACE_GETREGS — Entry Stop** — Restructured `handle_syscall_entry_stop` into per-concern methods (`try_scratch_alloc`, `try_fstat_synthetic`, `try_close_synthetic`, etc.) with lazy register loading. `clone`/`exit_group` use `syscall.args` from `SyscallInfo` directly. ~200+ unhandled syscalls skip `PTRACE_GETREGS` entirely. All tests pass.
 - [x] **Phase 3b: Lazy PTRACE_GETREGS — Exit Stop** — Restructured `handle_syscall_exit_stop` into per-concern methods. Most exit handlers (open tracking, chdir, close cleanup, dup tracking, stat inode rewrite, fcntl dup) are pure bookkeeping using `ret` and `syscall.args` — no registers needed. Only `try_suppression_injection`, `try_getcwd_rewrite`, `try_getdents64_merge`, and the rare `close_range` EINVAL path load `PTRACE_GETREGS`. All tests pass.
-- [ ] **Phase 4: Benchmark & Validate** — Before/after comparison. Android validation if available.
+- [x] **Phase 4a: Benchmark & Validate** — Before/after comparison using bench test suite. VFS stats, syscall timing, tracer overhead all instrumented and reporting.
+- [ ] **Phase 4b: Android Validation** — Build for `aarch64-linux-android`, test on Termux device, verify basic functionality.
 
 ---
 
@@ -294,10 +295,10 @@ For syscalls that DO need register modification (path rewriting, syscall suppres
 
 ---
 
-## Phase 4: Benchmark & Validate
+## Phase 4a: Benchmark & Validate
 
 ### Goal
-Measure performance improvement. Validate on Android if device available.
+Measure performance improvement.
 
 ### Benchmark
 - Run existing gauntlet tests with timing instrumentation (`RUST_LOG=info cargo test`)
@@ -307,7 +308,12 @@ Measure performance improvement. Validate on Android if device available.
   - Dispatch time
   - Per-syscall dispatch times
 
-### Android Validation
+## Phase 4b: Android Validation
+
+### Goal
+Validate on Android (Termux).
+
+### Steps
 - Build for `aarch64-linux-android`
 - Test on Termux device
 - Verify basic functionality (ls, cat, mkdir, etc.)

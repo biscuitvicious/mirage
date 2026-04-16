@@ -5,7 +5,7 @@
 - [x] **Optimization 5**: Collapse redundant `entry.load()` calls — load registers once, pass `Registers` through call chain
 - [x] **Optimization 6**: Fix `with()` pattern — eliminate redundant re-read in `save()`
 - [x] **Optimization 7**: Stack-allocate `read_mem` buffer — replace `Vec<u8>` with `[u8; 256]`
-- [ ] **Optimization 8**: Return symlink info from resolve — avoid re-stat in `resolve_impl`
+- [x] **Optimization 8**: Return symlink info from resolve — avoid re-stat in `resolve_impl`
 - [x] **Optimization 9**: Path resolution cache with modtime validation
 - [x] **Optimization 10**: Swap global allocator — `mimalloc` or `tikv-jemallocator` to address musl gap
 - [ ] **Optimization 4**: Add cwd to Gauntlet and pass it to mirage via `--workdir`, or default to the actual current directory back-resolved to a guest path
