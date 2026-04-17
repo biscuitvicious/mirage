@@ -2523,6 +2523,92 @@ fn test_fchown_readonly_mount(#[case] gauntlet: Gauntlet) -> Result<()> {
     Ok(())
 }
 
+// --- lchown e2e tests ---
+
+/// Test lchown on a real file — passes through to kernel with Symlinks::Leave.
+#[apply(gauntlet_test)]
+fn test_lchown_real_file(#[case] gauntlet: Gauntlet) -> Result<()> {
+    let uid = nix::unistd::getuid().as_raw();
+    let gid = nix::unistd::getgid().as_raw();
+    let gauntlet = gauntlet.with_basic_tmp_overlay_mount("/work", |overlay| {
+        write(overlay.upper("file.txt"), "content")?;
+        Ok(())
+    });
+
+    gauntlet
+        .helper_sh(&format!("lchown {} {} /work/file.txt", uid, gid))
+        .run()
+        .ok()
+        .stdout(|o| o.contains("lchown").contains("ok"));
+
+    let meta = gauntlet.upper("/work", "file.txt").metadata()?;
+    assert_eq!(meta.uid(), uid, "uid should match after lchown");
+    assert_eq!(meta.gid(), gid, "gid should match after lchown");
+
+    Ok(())
+}
+
+/// Test lchown on a symlink — should change the symlink's ownership, not the target's.
+/// This is the key behavioral difference from chown (which follows symlinks).
+#[apply(gauntlet_test)]
+fn test_lchown_on_symlink(#[case] gauntlet: Gauntlet) -> Result<()> {
+    let uid = nix::unistd::getuid().as_raw();
+    let gid = nix::unistd::getgid().as_raw();
+    let gauntlet = gauntlet.with_basic_tmp_overlay_mount("/work", |overlay| {
+        write(overlay.upper("target.txt"), "content")?;
+        std::os::unix::fs::symlink("target.txt", overlay.upper("link"))?;
+        Ok(())
+    });
+
+    gauntlet
+        .helper_sh(&format!("lchown {} {} /work/link", uid, gid))
+        .run()
+        .ok();
+
+    let link_meta = std::fs::symlink_metadata(gauntlet.upper("/work", "link"))?;
+    assert_eq!(
+        link_meta.uid(),
+        uid,
+        "symlink uid should match after lchown"
+    );
+    assert_eq!(
+        link_meta.gid(),
+        gid,
+        "symlink gid should match after lchown"
+    );
+
+    Ok(())
+}
+
+/// Test lchown on nonexistent file returns ENOENT.
+#[apply(gauntlet_test)]
+fn test_lchown_nonexistent_file(#[case] gauntlet: Gauntlet) -> Result<()> {
+    gauntlet
+        .helper_sh("lchown 0 0 /work/nonexistent.txt")
+        .run()
+        .exit(Errno::ENOENT as i32);
+
+    Ok(())
+}
+
+/// Test lchown on read-only mount returns EROFS.
+#[apply(gauntlet_test)]
+fn test_lchown_readonly_mount(#[case] gauntlet: Gauntlet) -> Result<()> {
+    let uid = nix::unistd::getuid().as_raw();
+    let gid = nix::unistd::getgid().as_raw();
+    let gauntlet = gauntlet.with_tmp_bind_mount("/work", MountMode::ReadOnly, |bind| {
+        write(bind.join("file.txt"), "content")?;
+        Ok(())
+    });
+
+    gauntlet
+        .helper_sh(&format!("lchown {} {} /work/file.txt", uid, gid))
+        .run()
+        .exit(Errno::EROFS as i32);
+
+    Ok(())
+}
+
 // --- ftruncate e2e tests ---
 
 /// Test ftruncate on a real file in a writable overlay — passes through to kernel.

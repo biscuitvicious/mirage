@@ -110,6 +110,7 @@ pub const SECCOMP_TRACE_SYSCALLS: &[Sysno] = &[
     Sysno::getcwd,      // get working directory (path rewrite)
     Sysno::getdents64,  // directory listing (VFS entry merging)
     Sysno::lstat,       // stat without symlink follow
+    Sysno::lchown,      // file ownership change without following symlinks
     Sysno::mkdir,       // directory creation
     Sysno::mkdirat,     // directory creation (dirfd variant)
     Sysno::newfstatat,  // stat (dirfd variant)
@@ -388,6 +389,7 @@ mod tests {
         {
             assert_eq!(simulate(newfstatat as u32), SECCOMP_RET_TRACE);
             assert_eq!(simulate(access as u32), SECCOMP_RET_TRACE);
+            assert_eq!(simulate(lchown as u32), SECCOMP_RET_TRACE);
         }
 
         #[cfg(target_arch = "aarch64")]

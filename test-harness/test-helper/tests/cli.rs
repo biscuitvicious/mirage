@@ -173,6 +173,33 @@ fn test_fchown_nonexistent_file() {
 }
 
 #[test]
+fn test_lchown_real_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("test.txt");
+    std::fs::write(&file, "hello").unwrap();
+
+    let uid = nix::unistd::getuid().as_raw();
+    let gid = nix::unistd::getgid().as_raw();
+
+    let (code, stdout, _) = run(&[
+        "lchown",
+        &uid.to_string(),
+        &gid.to_string(),
+        &file.to_string_lossy(),
+    ]);
+    assert_eq!(code, 0);
+    assert!(stdout.contains("lchown("));
+    assert!(stdout.contains("ok"));
+}
+
+#[test]
+fn test_lchown_nonexistent_file() {
+    let (code, stdout, _) = run(&["lchown", "0", "0", "/tmp/nonexistent_lchown_test_xyz"]);
+    assert_ne!(code, 0);
+    assert!(stdout.contains("ENOENT"));
+}
+
+#[test]
 fn test_ftruncate_real_file() {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("test.txt");

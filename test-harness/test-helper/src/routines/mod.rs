@@ -19,6 +19,7 @@ pub mod fstat;
 pub mod ftruncate;
 pub mod getpid;
 pub mod io_loop;
+pub mod lchown;
 pub mod nop_loop;
 pub mod openat;
 pub mod openat2;
@@ -148,6 +149,18 @@ pub enum Routine {
         #[arg(default_value = "4096")]
         block_size: usize,
     },
+    /// Change file ownership using lchown(2) without following symlinks.
+    ///
+    /// Returns 0 on success, or errno on failure.
+    #[command(before_help = "Routine: lchown")]
+    Lchown {
+        /// Numeric user ID.
+        uid: u32,
+        /// Numeric group ID.
+        gid: u32,
+        /// Path to the file.
+        path: PathBuf,
+    },
     /// Tight loop of read/write/getpid on /dev/null — minimal syscall overhead benchmark.
     #[command(before_help = "Routine: nop_loop")]
     NopLoop {
@@ -261,6 +274,9 @@ impl Display for Routine {
                     block_size
                 )
             }
+            Self::Lchown { uid, gid, path } => {
+                write!(f, "lchown {} {} {}", uid, gid, path.display())
+            }
             Self::NopLoop { iterations } => write!(f, "nop_loop {}", iterations),
             Self::Openat { path, dirfd } => {
                 if let Some(fd) = dirfd {
@@ -316,6 +332,9 @@ impl Routine {
                 iterations,
                 block_size,
             } => io_loop::run(path, *iterations, *block_size, thread_name, logger).await,
+            Self::Lchown { uid, gid, path } => {
+                lchown::run(path, *uid, *gid, thread_name, logger).await
+            }
             Self::NopLoop { iterations } => nop_loop::run(*iterations, thread_name, logger).await,
             Self::Openat { path, dirfd } => openat::run(path, *dirfd, thread_name, logger).await,
             Self::Unlinkat { path, dirfd } => {

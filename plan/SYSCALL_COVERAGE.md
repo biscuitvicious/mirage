@@ -18,6 +18,7 @@
 - [x] `access`/`faccessat`/`faccessat2` — path rewrite, CheckWrite for W_OK
 - [x] `chmod` (x86_64)/`fchmodat` — path rewrite
 - [x] `chown` (x86_64)/`fchownat` — path rewrite
+- [x] `lchown` (x86_64) — path rewrite with Symlinks::Leave
 - [x] `utimensat` — path rewrite, AT_SYMLINK_NOFOLLOW
 - [x] `symlink` (x86_64)/`symlinkat` — link path rewrite
 - [x] `statfs` — path rewrite
@@ -34,7 +35,6 @@
 - [x] `fallocate` — fd-based, synthetic fd → EBUSY, RO mount → EROFS, real fd → passthrough
 
 ## Partially Covered
-- [ ] `lchown` — missing entirely (would need Leave symlinks)
 - [ ] `futimens` — missing fd-based variant (utimensat done; Sysno not in syscalls crate)
 
 ## Filesystem (Not Started)
