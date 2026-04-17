@@ -2,7 +2,7 @@ use crate::execute::Logger;
 use anyhow::Result;
 use nix::errno::Errno;
 use std::path::Path;
-use util::ffi::IntoCString;
+use util::ffi::TryToCString;
 
 pub async fn run(
     path: &Path,
@@ -10,7 +10,7 @@ pub async fn run(
     thread_name: &str,
     logger: &dyn Logger,
 ) -> Result<i32> {
-    let c_path = path.try_into_c_string()?;
+    let c_path = path.try_to_c_string()?;
     let fd = dirfd.unwrap_or(libc::AT_FDCWD);
 
     unsafe {

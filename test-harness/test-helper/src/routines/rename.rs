@@ -1,15 +1,15 @@
 use crate::execute::Logger;
 use anyhow::Result;
 use std::path::Path;
-use util::ffi::IntoCString;
+use util::ffi::TryToCString;
 
 /// Runs rename(2) to move a file from source to destination.
 ///
 /// Sends the result as a log message via the logger.
 /// Returns Ok(0) on success, or Err on failure.
 pub async fn run(src: &Path, dst: &Path, thread_name: &str, logger: &dyn Logger) -> Result<i32> {
-    let src_cstr = src.try_into_c_string()?;
-    let dst_cstr = dst.try_into_c_string()?;
+    let src_cstr = src.try_to_c_string()?;
+    let dst_cstr = dst.try_to_c_string()?;
     unsafe {
         let res = libc::rename(src_cstr.as_ptr(), dst_cstr.as_ptr());
         if res < 0 {

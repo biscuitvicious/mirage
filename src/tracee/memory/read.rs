@@ -3,7 +3,7 @@ use super::uio::RemoteIoVec;
 use super::uio::process_vm_readv;
 use std::ffi::CString;
 use std::io::IoSliceMut;
-use util::ffi::IntoCString;
+use util::ffi::{CStringResultExt, TryIntoCString};
 
 impl TraceeMemory {
     /// Reads a null-terminated array of string pointers (like `argv` or `envp`).
@@ -124,7 +124,7 @@ impl TraceeMemory {
         }
 
         if let Some(pos) = stack_buf[..bytes_read].iter().position(|&b| b == 0) {
-            return CString::new(stack_buf[..pos].to_vec()).map_err(|_| nix::errno::Errno::EINVAL);
+            return stack_buf[..pos].try_into_c_string().nix();
         }
 
         let mut buffer = Vec::with_capacity(CHUNK * 2);
@@ -143,7 +143,7 @@ impl TraceeMemory {
             let new_bytes = &buffer[start_len..start_len + bytes_read];
             if let Some(pos) = new_bytes.iter().position(|&b| b == 0) {
                 buffer.truncate(start_len + pos);
-                return buffer.into_c_string_nix();
+                return buffer.try_into_c_string().nix();
             }
 
             buffer.truncate(start_len + bytes_read);

@@ -3,8 +3,10 @@ use anyhow::Result;
 use clap::ValueEnum;
 use std::ffi::CString;
 use std::io::Read;
+use std::iter::once;
+use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
-use util::ffi::IntoCString;
+use util::ffi::{TryIntoCStrings, TryToCString};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum ExecVariant {
@@ -19,12 +21,10 @@ pub async fn run(
     thread_name: &str,
     logger: &dyn Logger,
 ) -> Result<i32> {
-    let c_path = path.try_into_c_string()?;
-
-    let mut c_argv: Vec<CString> = vec![c_path.clone()];
-    for arg in extra_args {
-        c_argv.push(arg.try_into_c_string()?);
-    }
+    let c_path = path.try_to_c_string()?;
+    let c_argv = once(path.as_os_str().as_bytes())
+        .chain(extra_args.iter().map(|s| s.as_bytes()))
+        .try_into_c_strings()?;
 
     let (exit_code, child_stdout, child_stderr) = {
         let mut stdout_fds = [-1i32; 2];
@@ -44,7 +44,7 @@ pub async fn run(
 
         let argv_ptrs: Vec<*const libc::c_void> = c_argv
             .iter()
-            .map(|s| s.as_ptr() as *const libc::c_void)
+            .map(|s: &CString| s.as_ptr() as *const libc::c_void)
             .chain(std::iter::once(std::ptr::null()))
             .collect();
         let envp_ptrs: Vec<*const libc::c_void> = vec![std::ptr::null()];

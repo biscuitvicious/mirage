@@ -1,7 +1,7 @@
 use crate::execute::Logger;
 use anyhow::Result;
 use std::path::Path;
-use util::ffi::IntoCString;
+use util::ffi::TryToCString;
 
 /// Runs fstat(2) on a file to get its metadata.
 ///
@@ -9,7 +9,7 @@ use util::ffi::IntoCString;
 /// Sends the stat result as a log message via the logger.
 /// Returns Ok(0) on success, or Err on failure.
 pub async fn run(path: &Path, thread_name: &str, logger: &dyn Logger) -> Result<i32> {
-    let c_path = path.try_into_c_string()?;
+    let c_path = path.try_to_c_string()?;
 
     unsafe {
         let fd = libc::open(c_path.as_ptr(), libc::O_RDONLY);

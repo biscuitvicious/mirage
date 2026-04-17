@@ -2,7 +2,7 @@ use anyhow::Result;
 use std::path::Path;
 
 use crate::execute::Logger;
-use util::ffi::IntoCString;
+use util::ffi::TryToCString;
 
 pub async fn run(
     path: &Path,
@@ -11,7 +11,7 @@ pub async fn run(
     thread_name: &str,
     logger: &dyn Logger,
 ) -> Result<i32> {
-    let c_path = path.try_into_c_string()?;
+    let c_path = path.try_to_c_string()?;
     let buf = vec![0u8; block_size];
 
     let mut total_bytes: u64 = 0;

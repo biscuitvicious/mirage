@@ -1,7 +1,7 @@
 use crate::execute::Logger;
 use anyhow::Result;
 use std::path::Path;
-use util::ffi::IntoCString;
+use util::ffi::TryToCString;
 
 /// Runs openat2(2) to open a file with extended flags.
 ///
@@ -17,7 +17,7 @@ pub async fn run(
     if flags_num & 3 == 0 || flags_num & (libc::O_CREAT as u64) == 0 {
         anyhow::bail!("openat2 requires O_RDWR or O_WRONLY with O_CREAT for write test");
     }
-    let c_path = path.try_into_c_string()?;
+    let c_path = path.try_to_c_string()?;
 
     #[repr(C)]
     #[allow(non_camel_case_types)]

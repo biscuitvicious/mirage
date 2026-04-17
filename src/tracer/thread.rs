@@ -23,7 +23,7 @@ use tracing::{
     warn,
 };
 
-use util::ffi::IntoCString;
+use util::ffi::{CStringResultExt, TryToCString};
 use util::mem::word_align;
 
 use crate::tracee::{
@@ -1220,7 +1220,7 @@ impl TracedThread {
             .mask_path(Path::new(&host_path))
             .unwrap_or_else(|| PathBuf::from(&host_path));
 
-        let cstr = guest_path.into_c_string_nix()?;
+        let cstr = guest_path.try_to_c_string().nix()?;
         self.tracee.memory.write_cstring(buf_addr, &cstr)?;
 
         let regs = self.tracee.registers.load::<ExitStop>()?;
@@ -1670,7 +1670,7 @@ impl TracedThread {
                 0
             };
 
-            let c_path = resolved.host_path.into_c_string_nix()?;
+            let c_path = resolved.host_path.try_to_c_string().nix()?;
 
             let result = unsafe { libc::faccessat(libc::AT_FDCWD, c_path.as_ptr(), mode, flags) };
             if result == 0 {
@@ -1744,7 +1744,7 @@ impl TracedThread {
             // (e.g. into an overlay layer) or if it differs from the original guest path.
             // This avoids massive scratch area churn for unvirtualized host paths.
             if is_virtualized || resolved.host_path != original_path {
-                let cstr = resolved.host_path.into_c_string_nix()?;
+                let cstr = resolved.host_path.try_to_c_string().nix()?;
 
                 let allocation = self.allocate_scratch_memory(syscall, cstr.count_bytes() + 1)?;
 
@@ -2133,7 +2133,7 @@ impl TracedThread {
 
             info!("execve/execveat rewritten to use virtualized loader");
         } else {
-            let cstr = host_binary_path.into_c_string_nix()?;
+            let cstr = host_binary_path.try_to_c_string().nix()?;
 
             let alloc = self.allocate_scratch_memory(syscall, cstr.count_bytes() + 1)?;
 
@@ -2290,7 +2290,7 @@ impl TracedThread {
                     return Ok(());
                 }
 
-                let link_cstr = link_resolved.host_path.into_c_string_nix()?;
+                let link_cstr = link_resolved.host_path.try_to_c_string().nix()?;
                 let alloc = self.allocate_scratch_memory(syscall, link_cstr.count_bytes() + 1)?;
                 self.tracee.memory.write_cstring(&alloc, &link_cstr)?;
                 regs.with(|r| r.syscall.args[link_idx] = *alloc)?;
@@ -2349,8 +2349,8 @@ impl TracedThread {
                 return Ok(());
             }
 
-            let src_cstr = src_resolved.host_path.into_c_string_nix()?;
-            let link_cstr = link_resolved.host_path.into_c_string_nix()?;
+            let src_cstr = src_resolved.host_path.try_to_c_string().nix()?;
+            let link_cstr = link_resolved.host_path.try_to_c_string().nix()?;
 
             let src_aligned = word_align(src_cstr.count_bytes() + 1);
             let combined_size = src_aligned + word_align(link_cstr.count_bytes() + 1);

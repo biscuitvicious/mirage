@@ -1,7 +1,7 @@
 use crate::execute::Logger;
 use anyhow::Result;
 use std::path::Path;
-use util::ffi::IntoCString;
+use util::ffi::TryToCString;
 
 /// Runs the faccessat(2) system call to check file access permissions.
 ///
@@ -13,7 +13,7 @@ pub async fn run(
     thread_name: &str,
     logger: &dyn Logger,
 ) -> Result<i32> {
-    let c_path = path.try_into_c_string()?;
+    let c_path = path.try_to_c_string()?;
 
     unsafe {
         let res = libc::faccessat(libc::AT_FDCWD, c_path.as_ptr(), mode_num as i32, 0);

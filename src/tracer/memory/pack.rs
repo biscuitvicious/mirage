@@ -1,6 +1,6 @@
 use std::{ffi::CString, io, iter};
 
-use util::ffi::{IntoCString, IntoCStrings};
+use util::ffi::{CStringResultExt, TryIntoCString, TryIntoCStrings};
 use util::mem::{WORD_SIZE, stack_align, word_align};
 
 use crate::tracee::memory::{RemoteBuffer, TraceeMemory, writer::TraceeMemoryWriter};
@@ -22,9 +22,9 @@ pub struct CommandInvocationPacker {
 impl CommandInvocationPacker {
     pub fn new(cmd: String, args: Vec<String>, env: Vec<String>) -> io::Result<Self> {
         Ok(Self {
-            cmd: cmd.into_c_string_io()?,
-            args: args.into_c_strings_io()?,
-            env: env.into_c_strings_io()?,
+            cmd: cmd.try_into_c_string().io()?,
+            args: args.try_into_c_strings().io()?,
+            env: env.try_into_c_strings().io()?,
         })
     }
 

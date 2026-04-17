@@ -1,6 +1,5 @@
 mod cache;
 
-use lru::LruCache;
 use std::{
     cell::RefCell,
     collections::{HashMap, HashSet},
@@ -18,14 +17,18 @@ use std::{
     },
     time::Instant,
 };
+
+use lru::LruCache;
 use tracing::{Level, debug, error, instrument, trace, warn};
 
-use util::ffi::IntoCString;
-use util::mem::word_align;
+use util::{
+    ffi::{CStringResultExt, TryToCString},
+    mem::word_align,
+};
+
+use super::stats::ProgramStats;
 
 use cache::{CacheKey, ResolutionCache, ResolutionFingerprint};
-
-use crate::tracer::stats::ProgramStats;
 
 /// Bundles mutable state threaded through the recursive resolution loop.
 /// Keeps function signatures manageable while allowing the resolver to
@@ -1938,7 +1941,7 @@ impl VFS {
                 // reconcile changes that happened after the directory was opened.
                 // This matches the semantics of readdir on any filesystem.
 
-                let name_bytes = entry.name.into_c_string_io()?.into_bytes_with_nul();
+                let name_bytes = entry.name.try_to_c_string().io()?.into_bytes_with_nul();
 
                 let raw_reclen = 8 + 8 + 2 + 1 + name_bytes.len();
                 let reclen = word_align(raw_reclen);

@@ -27,7 +27,7 @@ use syscalls::Sysno;
 use tracing::{debug, info, warn};
 
 use util::{
-    ffi::{IntoCString, IntoCStrings},
+    ffi::{CStringResultExt, TryIntoCString, TryIntoCStrings},
     fmt::truncating_join,
 };
 
@@ -170,7 +170,7 @@ impl Bootstrap {
             .with_context(|| format!("Failed to resolve command {:?}", c_cmd))?
             .host_path;
 
-        let c_resolved_command = resolved_command.as_path().into_c_string_nix()?;
+        let c_resolved_command = resolved_command.as_path().try_into_c_string().nix()?;
 
         Ok(Bootstrap::Init(BootstrapInit {
             vfs,
@@ -199,9 +199,9 @@ impl Bootstrap {
         keep_env: bool,
         env_vars: Vec<String>,
     ) -> Result<(CString, Vec<CString>, Vec<CString>), anyhow::Error> {
-        let c_cmd = cmd.clone().into_c_string_nix()?;
+        let c_cmd = cmd.clone().try_into_c_string().nix()?;
 
-        let c_argv: Vec<CString> = once(cmd.clone()).chain(args).into_c_strings_nix()?;
+        let c_argv: Vec<CString> = once(cmd.clone()).chain(args).try_into_c_strings().nix()?;
 
         let mut env_map: HashMap<String, String> = if keep_env {
             std::env::vars().collect()
@@ -235,7 +235,8 @@ impl Bootstrap {
         let c_envp: Vec<CString> = env_map
             .iter()
             .map(|(k, v)| format!("{k}={v}"))
-            .into_c_strings_nix()?;
+            .try_into_c_strings()
+            .nix()?;
 
         Ok((c_cmd, c_argv, c_envp))
     }

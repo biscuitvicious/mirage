@@ -1,3 +1,10 @@
+//! FFI utility traits and types for ergonomic conversion between Rust strings and [`CString`].
+//!
+//! This module provides a set of traits that simplify the conversion of various string-like types
+//! (e.g., [`String`], [`&str`], [`Path`], [`PathBuf`]) into [`CString`], with support for
+//! both borrowing and consuming conversions, as well as fluent error mapping to [`nix::Result`]
+//! and [`std::io::Result`].
+
 use std::{
     borrow::Cow,
     ffi::{CString, NulError},
@@ -5,9 +12,101 @@ use std::{
     path::{Path, PathBuf},
 };
 
+// --- Core Traits ---
+
+/// Base trait for fallible conversion into a [`CString`] by consuming `self`.
+pub trait TryIntoCString: Sized {
+    /// Attempts to convert `self` into a [`CString`].
+    ///
+    /// # Errors
+    /// Returns [`IntoCStringError`] if the input contains a null byte.
+    fn try_into_c_string(self) -> Result<CString, IntoCStringError>;
+}
+
+/// Extension trait providing convenience methods for [`TryIntoCString`].
+///
+/// This trait is automatically implemented for any type that implements [`TryIntoCString`].
+pub trait IntoCString: TryIntoCString {
+    /// Converts `self` into a [`CString`], panicking if the conversion fails.
+    ///
+    /// # Panics
+    /// Panics if the input contains a null byte.
+    fn into_c_string(self) -> CString {
+        self.try_into_c_string().unwrap_or_else(|e| panic!("{}", e))
+    }
+}
+
+impl<T: TryIntoCString> IntoCString for T {}
+
+/// Base trait for fallible conversion into a [`CString`] by borrowing `self`.
+pub trait TryToCString {
+    /// Attempts to convert `&self` into a [`CString`].
+    ///
+    /// # Errors
+    /// Returns [`IntoCStringError`] if the data contains a null byte.
+    fn try_to_c_string(&self) -> Result<CString, IntoCStringError>;
+}
+
+/// Blanket implementation: if `&T` can be converted to [`CString`], then `T` can be
+/// converted to [`CString`] by reference.
+impl<T: ?Sized> TryToCString for T
+where
+    for<'a> &'a T: TryIntoCString,
+{
+    fn try_to_c_string(&self) -> Result<CString, IntoCStringError> {
+        self.try_into_c_string()
+    }
+}
+
+/// Extension trait providing convenience methods for [`TryToCString`].
+///
+/// This trait is automatically implemented for any type that implements [`TryToCString`].
+pub trait ToCString: TryToCString {
+    /// Converts `&self` into a [`CString`], panicking if the conversion fails.
+    ///
+    /// # Panics
+    /// Panics if the data contains a null byte.
+    fn to_c_string(&self) -> CString {
+        self.try_to_c_string().unwrap_or_else(|e| panic!("{}", e))
+    }
+}
+
+impl<T: TryToCString> ToCString for T {}
+
+/// Base trait for fallible conversion of an iterator into a [`Vec<CString>`].
+pub trait TryIntoCStrings: Sized {
+    /// Attempts to convert all items in `self` into [`CString`]s.
+    ///
+    /// # Errors
+    /// Returns [`IntoCStringError`] if any item contains a null byte. The error
+    /// will correspond to the first failure encountered.
+    fn try_into_c_strings(self) -> Result<Vec<CString>, IntoCStringError>;
+}
+
+/// Extension trait providing convenience methods for [`TryIntoCStrings`].
+///
+/// This trait is automatically implemented for any type that implements [`TryIntoCStrings`].
+pub trait IntoCStrings: TryIntoCStrings {
+    /// Converts all items in `self` into [`CString`]s, panicking if any conversion fails.
+    ///
+    /// # Panics
+    /// Panics if any item contains a null byte.
+    fn into_c_strings(self) -> Vec<CString> {
+        self.try_into_c_strings()
+            .unwrap_or_else(|e| panic!("{}", e))
+    }
+}
+
+impl<T: TryIntoCStrings> IntoCStrings for T {}
+
+// --- Error & Result Extensions ---
+
+/// Error returned when a conversion to [`CString`] fails due to an interior null byte.
 #[derive(Debug, thiserror::Error)]
 pub struct IntoCStringError {
+    /// The position of the first null byte found.
     pub position: usize,
+    /// The original bytes that caused the error.
     pub bytes: Vec<u8>,
 }
 
@@ -31,108 +130,110 @@ impl From<NulError> for IntoCStringError {
     }
 }
 
-pub trait IntoCString {
-    fn try_into_c_string(&self) -> Result<CString, IntoCStringError>;
+/// Extension trait for `Result<T, IntoCStringError>` to provide fluent error mapping.
+///
+/// This allows for ergonomic conversion between string types and C-compatible formats
+/// while matching the error handling patterns of the calling code (e.g., [`nix`] or [`std::io`]).
+///
+/// # Example
+/// ```ignore
+/// use util::ffi::{TryToCString, CStringResultExt};
+///
+/// let c_path = "/tmp/file".try_to_c_string().nix()?;
+/// ```
+pub trait CStringResultExt<T> {
+    /// Maps the error to [`nix::Error::EINVAL`].
+    fn nix(self) -> nix::Result<T>;
+    /// Maps the error to [`std::io::Error`] with [`std::io::ErrorKind::InvalidInput`].
+    fn io(self) -> io::Result<T>;
+}
 
-    fn into_c_string(self) -> CString
-    where
-        Self: Sized,
-    {
-        self.try_into_c_string().unwrap_or_else(|e| panic!("{}", e))
+impl<T> CStringResultExt<T> for Result<T, IntoCStringError> {
+    fn nix(self) -> nix::Result<T> {
+        self.map_err(|_| nix::errno::Errno::EINVAL)
     }
 
-    fn into_c_string_nix(&self) -> nix::Result<CString> {
-        self.try_into_c_string()
-            .map_err(|_| nix::errno::Errno::EINVAL)
-    }
-
-    fn into_c_string_io(&self) -> io::Result<CString> {
-        self.try_into_c_string()
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))
+    fn io(self) -> io::Result<T> {
+        self.map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))
     }
 }
 
-// Implement for byte slices and vectors
-impl IntoCString for &[u8] {
-    fn try_into_c_string(&self) -> Result<CString, IntoCStringError> {
-        CString::new(*self).map_err(IntoCStringError::from)
+// --- Implementations ---
+
+impl TryIntoCString for String {
+    fn try_into_c_string(self) -> Result<CString, IntoCStringError> {
+        CString::new(self).map_err(IntoCStringError::from)
     }
 }
 
-impl IntoCString for Vec<u8> {
-    fn try_into_c_string(&self) -> Result<CString, IntoCStringError> {
-        CString::new(self.clone()).map_err(IntoCStringError::from)
+impl TryIntoCString for &String {
+    fn try_into_c_string(self) -> Result<CString, IntoCStringError> {
+        self.as_str().try_into_c_string()
     }
 }
 
-impl<'a> IntoCString for Cow<'a, [u8]> {
-    fn try_into_c_string(&self) -> Result<CString, IntoCStringError> {
-        CString::new(self.clone().into_owned()).map_err(IntoCStringError::from)
+impl TryIntoCString for &str {
+    fn try_into_c_string(self) -> Result<CString, IntoCStringError> {
+        CString::new(self).map_err(IntoCStringError::from)
     }
 }
 
-// Implement for string types
-impl IntoCString for &str {
-    fn try_into_c_string(&self) -> Result<CString, IntoCStringError> {
-        CString::new(*self).map_err(IntoCStringError::from)
+impl TryIntoCString for Vec<u8> {
+    fn try_into_c_string(self) -> Result<CString, IntoCStringError> {
+        CString::new(self).map_err(IntoCStringError::from)
     }
 }
 
-impl IntoCString for String {
-    fn try_into_c_string(&self) -> Result<CString, IntoCStringError> {
-        CString::new(self.clone()).map_err(IntoCStringError::from)
+impl TryIntoCString for &Vec<u8> {
+    fn try_into_c_string(self) -> Result<CString, IntoCStringError> {
+        self.as_slice().try_into_c_string()
     }
 }
 
-impl<'a> IntoCString for Cow<'a, str> {
-    fn try_into_c_string(&self) -> Result<CString, IntoCStringError> {
-        CString::new(self.clone().into_owned()).map_err(IntoCStringError::from)
+impl TryIntoCString for &[u8] {
+    fn try_into_c_string(self) -> Result<CString, IntoCStringError> {
+        CString::new(self).map_err(IntoCStringError::from)
     }
 }
 
-// Implement for path types
-impl IntoCString for &Path {
-    fn try_into_c_string(&self) -> Result<CString, IntoCStringError> {
+impl TryIntoCString for PathBuf {
+    fn try_into_c_string(self) -> Result<CString, IntoCStringError> {
+        CString::new(self.into_os_string().into_encoded_bytes()).map_err(IntoCStringError::from)
+    }
+}
+
+impl TryIntoCString for &PathBuf {
+    fn try_into_c_string(self) -> Result<CString, IntoCStringError> {
+        self.as_path().try_into_c_string()
+    }
+}
+
+impl TryIntoCString for &Path {
+    fn try_into_c_string(self) -> Result<CString, IntoCStringError> {
         use std::os::unix::ffi::OsStrExt;
         CString::new(self.as_os_str().as_bytes()).map_err(IntoCStringError::from)
     }
 }
 
-impl IntoCString for PathBuf {
-    fn try_into_c_string(&self) -> Result<CString, IntoCStringError> {
-        self.as_path().try_into_c_string()
+impl<'a> TryIntoCString for Cow<'a, [u8]> {
+    fn try_into_c_string(self) -> Result<CString, IntoCStringError> {
+        CString::new(self.into_owned()).map_err(IntoCStringError::from)
     }
 }
 
-pub trait IntoCStrings {
-    fn into_c_strings(self) -> Vec<CString>;
-    fn try_into_c_strings(&self) -> Result<Vec<CString>, IntoCStringError>;
-
-    fn into_c_strings_nix(&self) -> nix::Result<Vec<CString>> {
-        self.try_into_c_strings()
-            .map_err(|_| nix::errno::Errno::EINVAL)
-    }
-
-    fn into_c_strings_io(&self) -> io::Result<Vec<CString>> {
-        self.try_into_c_strings()
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))
+impl<'a> TryIntoCString for Cow<'a, str> {
+    fn try_into_c_string(self) -> Result<CString, IntoCStringError> {
+        CString::new(self.into_owned()).map_err(IntoCStringError::from)
     }
 }
 
-impl<I, T> IntoCStrings for I
+impl<I, T> TryIntoCStrings for I
 where
-    I: IntoIterator<Item = T> + Clone,
-    T: IntoCString,
+    I: IntoIterator<Item = T>,
+    T: TryIntoCString,
 {
-    fn into_c_strings(self) -> Vec<CString> {
-        self.into_iter().map(IntoCString::into_c_string).collect()
-    }
-
-    fn try_into_c_strings(&self) -> Result<Vec<CString>, IntoCStringError> {
-        self.clone()
-            .into_iter()
-            .map(|s| s.try_into_c_string())
-            .collect()
+    fn try_into_c_strings(self) -> Result<Vec<CString>, IntoCStringError> {
+        self.into_iter().map(|s| s.try_into_c_string()).collect()
     }
 }
 
@@ -172,7 +273,7 @@ mod tests {
 
     #[test]
     fn test_try_into_c_string_with_null_byte_fails() {
-        let result = "hello\0world".try_into_c_string();
+        let result = "hello\0world".try_to_c_string();
         assert!(result.is_err());
         let err = result.unwrap_err();
         assert_eq!(err.position, 5);
@@ -226,8 +327,8 @@ mod tests {
 
     #[test]
     fn test_into_c_string_null_at_edges() {
-        assert!("\0start".try_into_c_string().is_err());
-        assert!("end\0".try_into_c_string().is_err());
+        assert!("\0start".try_to_c_string().is_err());
+        assert!("end\0".try_to_c_string().is_err());
     }
 
     #[test]
@@ -243,8 +344,8 @@ mod tests {
     }
 
     #[test]
-    fn test_try_into_c_string_nix_errno() {
-        let result = "bad\0apple".into_c_string_nix();
+    fn test_try_to_c_string_nix() {
+        let result = "bad\0apple".try_to_c_string().nix();
         assert!(result.is_err());
         assert_eq!(result.unwrap_err(), nix::Error::EINVAL);
     }
@@ -260,17 +361,17 @@ mod tests {
     }
 
     #[test]
-    fn test_into_c_strings_nix_errno() {
+    fn test_try_into_c_strings_nix() {
         let strs = vec!["good", "ba\0d"];
-        let result = strs.into_c_strings_nix();
+        let result = strs.try_into_c_strings().nix();
         assert!(result.is_err());
         assert_eq!(result.unwrap_err(), nix::Error::EINVAL);
     }
 
     #[test]
-    fn test_into_c_strings_io_error() {
+    fn test_try_into_c_strings_io() {
         let strs = vec!["good", "ba\0d"];
-        let result = strs.into_c_strings_io();
+        let result = strs.try_into_c_strings().io();
         assert!(result.is_err());
         assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::InvalidInput);
     }
@@ -282,34 +383,26 @@ mod tests {
 
         // &str
         assert_eq!(
-            input.try_into_c_string().unwrap_err().to_string(),
+            input.try_to_c_string().unwrap_err().to_string(),
             expected_msg
         );
 
         // String
         assert_eq!(
-            input
-                .to_string()
-                .try_into_c_string()
-                .unwrap_err()
-                .to_string(),
+            input.to_string().try_to_c_string().unwrap_err().to_string(),
             expected_msg
         );
 
         // Cow<'_, str>
         let cow_str: Cow<'_, str> = Cow::Borrowed(input);
         assert_eq!(
-            cow_str.try_into_c_string().unwrap_err().to_string(),
+            cow_str.try_to_c_string().unwrap_err().to_string(),
             expected_msg
         );
 
         // &[u8]
         assert_eq!(
-            input
-                .as_bytes()
-                .try_into_c_string()
-                .unwrap_err()
-                .to_string(),
+            input.as_bytes().try_to_c_string().unwrap_err().to_string(),
             expected_msg
         );
 
@@ -318,7 +411,7 @@ mod tests {
             input
                 .as_bytes()
                 .to_vec()
-                .try_into_c_string()
+                .try_to_c_string()
                 .unwrap_err()
                 .to_string(),
             expected_msg
@@ -327,21 +420,21 @@ mod tests {
         // Cow<'_, [u8]>
         let cow_bytes: Cow<'_, [u8]> = Cow::Borrowed(input.as_bytes());
         assert_eq!(
-            cow_bytes.try_into_c_string().unwrap_err().to_string(),
+            cow_bytes.try_to_c_string().unwrap_err().to_string(),
             expected_msg
         );
 
         // &Path
         let path = Path::new(input);
         assert_eq!(
-            path.try_into_c_string().unwrap_err().to_string(),
+            path.try_to_c_string().unwrap_err().to_string(),
             expected_msg
         );
 
         // PathBuf
         let path_buf = PathBuf::from(input);
         assert_eq!(
-            path_buf.try_into_c_string().unwrap_err().to_string(),
+            path_buf.try_to_c_string().unwrap_err().to_string(),
             expected_msg
         );
     }
