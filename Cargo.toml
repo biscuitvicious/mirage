@@ -14,14 +14,14 @@ min_sdk_version = 35
 util = { path = "util" }
 nix = { version = "0.31.2", features = ["ptrace", "uio", "user", "process", "signal", "fs"] }
 libc = "0.2"
-clap = { version = "4.6.0", features = ["derive"] }
+clap = { version = "4.6.1", features = ["derive"] }
 syscalls = { version = "0.8.1", features = ["aarch64", "x86_64"] }
 anyhow = "1.0.102"
 thiserror = "2.0.18"
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter", "registry"] }
 procfs = "0.18.0"
-lru = "0.16.3"
+lru = "0.17.0"
 
 [target.'cfg(all(not(target_os = "android"), target_arch = "x86_64"))'.dependencies]
 mimalloc = { version = "0.1", default-features = false }
