@@ -151,7 +151,7 @@ impl ProcessEnvironment {
             fd_paths: parent.fd_paths.clone(),
             synthetic_fds: parent.synthetic_fds.clone(),
             scratch_area: parent.scratch_area.clone(),
-            pending_scratch_area: parent.pending_scratch_area,
+            pending_scratch_area: None,
             cwd_dirty: false,
             fd_dirty: HashSet::new(),
             fd_dirty_ranges: Vec::new(),

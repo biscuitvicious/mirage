@@ -255,7 +255,21 @@ impl TracedThread {
                         child_thread.tgid = child_tgid;
 
                         if is_thread {
-                            child_thread.env = child_env;
+                            let parent_env = self.env.borrow();
+                            let mut child_env = child_thread.env.borrow_mut();
+
+                            if !child_env.cwd_dirty {
+                                child_env.cwd = parent_env.cwd.clone();
+                            }
+
+                            for (fd, path) in &parent_env.fd_paths {
+                                if !child_env.is_fd_dirty(*fd) {
+                                    child_env
+                                        .fd_paths
+                                        .entry(*fd)
+                                        .or_insert_with(|| path.clone());
+                                }
+                            }
                         } else {
                             let parent_env = self.env.borrow();
                             let mut child_env = child_thread.env.borrow_mut();

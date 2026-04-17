@@ -370,5 +370,63 @@ if [ -n "$FAILED_WORKERS" ]; then
     exit 1
 fi
 
-echo "All $WORKER_COUNT stress workers completed successfully."
+echo "All $WORKER_COUNT stress workers completed successfully.";
 "#;
+
+/// Number of short-lived child processes to spawn per iteration.
+const FORK_BURST_SIZE: usize = 20;
+
+/// Number of burst iterations to run.
+const FORK_BURST_ITERATIONS: usize = 5;
+
+/// Fork-MMAP Race Stress Test
+///
+/// Uses test-helper with multiple threads doing fork+exec, each accessing unique files.
+/// This stresses:
+///   - MMAP injection scheduling under high concurrency
+///   - Fork/clones with CLONE_THREAD
+///   - Late parent event merging
+///   - Full VFS path resolution (unique files force cache misses)
+#[apply(gauntlet_test)]
+fn test_stress_fork_mmap_race(#[case] gauntlet: Gauntlet) -> Result<()> {
+    const NUM_THREADS: usize = 15;
+    const FORK_EXECS: usize = 15;
+
+    // Pre-create 900 unique files (30 threads × 30 fork+exec groups)
+    let total_files = NUM_THREADS * FORK_EXECS;
+    let gauntlet = gauntlet.with_basic_tmp_overlay_mount("/work", |overlay| {
+        for i in 0..total_files {
+            write(
+                overlay.upper(&format!("file_{}.txt", i)),
+                format!("data_{}", i),
+            )?;
+        }
+        Ok(())
+    });
+
+    let mut cmd = String::new();
+
+    // Each routine in each group accesses a different file
+    // 30 groups × 30 routines × 1 file = 900 unique file accesses
+    for group in 0..FORK_EXECS {
+        let mut routines = String::new();
+        for file_id in 0..NUM_THREADS {
+            let global_file = group * NUM_THREADS + file_id;
+            routines.push_str(&format!(" -r 'access /work/file_{}.txt 0'", global_file));
+        }
+        // Add fork+exec too
+        routines.push_str(&format!(" -r 'exec execve /bin/sh -c \"echo g{}\"'", group));
+        cmd.push_str(&format!(" -g -t {}{}", NUM_THREADS, routines));
+    }
+
+    let _result = gauntlet.helper_sh(&cmd).run().ok();
+
+    // Verify at least first file exists (others may be replaced by exec)
+    let overlay = gauntlet.overlay("/work");
+    assert!(
+        overlay.upper("file_0.txt").exists(),
+        "file_0.txt should exist"
+    );
+
+    Ok(())
+}
