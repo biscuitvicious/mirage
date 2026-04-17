@@ -2864,6 +2864,73 @@ fn test_link_does_not_follow_symlinks(#[case] gauntlet: Gauntlet) -> Result<()> 
     Ok(())
 }
 
+// --- mknod e2e tests ---
+
+/// Test creating a FIFO inside a writable overlay — path rewritten, passes through.
+#[apply(gauntlet_test)]
+fn test_mknod_fifo(#[case] gauntlet: Gauntlet) -> Result<()> {
+    let gauntlet = gauntlet.with_basic_tmp_overlay_mount("/work", |_overlay| Ok(()));
+
+    gauntlet.sh("mkfifo /work/myfifo").run().ok();
+
+    let meta = std::fs::symlink_metadata(gauntlet.upper("/work", "myfifo"))?;
+    assert!(meta.file_type().is_fifo(), "Created file should be a FIFO");
+
+    Ok(())
+}
+
+/// Test mknod char device creation is blocked with EPERM.
+#[apply(gauntlet_test)]
+fn test_mknod_char_device_blocked(#[case] gauntlet: Gauntlet) -> Result<()> {
+    let gauntlet = gauntlet.with_basic_tmp_overlay_mount("/work", |_overlay| Ok(()));
+
+    gauntlet
+        .sh("mknod /work/zero c 1 5")
+        .run()
+        .exit(1)
+        .stderr(|e| e.matches("(?i)denied|permitted"));
+
+    assert!(
+        !gauntlet.upper("/work", "zero").exists(),
+        "Device node should not be created"
+    );
+
+    Ok(())
+}
+
+/// Test mknod block device creation is blocked with EPERM.
+#[apply(gauntlet_test)]
+fn test_mknod_block_device_blocked(#[case] gauntlet: Gauntlet) -> Result<()> {
+    let gauntlet = gauntlet.with_basic_tmp_overlay_mount("/work", |_overlay| Ok(()));
+
+    gauntlet
+        .sh("mknod /work/sda b 8 0")
+        .run()
+        .exit(1)
+        .stderr(|e| e.matches("(?i)denied|permitted"));
+
+    assert!(
+        !gauntlet.upper("/work", "sda").exists(),
+        "Block device should not be created"
+    );
+
+    Ok(())
+}
+
+/// Test mknod on read-only mount returns EROFS.
+#[apply(gauntlet_test)]
+fn test_mknod_readonly_mount(#[case] gauntlet: Gauntlet) -> Result<()> {
+    let gauntlet = gauntlet.with_tmp_bind_mount("/work", MountMode::ReadOnly, |_bind| Ok(()));
+
+    gauntlet
+        .sh("mkfifo /work/myfifo")
+        .run()
+        .exit(1)
+        .stderr(|e| e.matches("(?i)read-only"));
+
+    Ok(())
+}
+
 // --- fallocate e2e tests ---
 
 /// Test fallocate on a real file in a writable overlay — passes through to kernel.

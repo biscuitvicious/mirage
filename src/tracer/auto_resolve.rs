@@ -29,6 +29,20 @@ static AUTO_RESOLVE_MAPPING: LazyLock<AutoResolveMapping> = LazyLock::new(|| {
                 intent: Write,
                 links: Follow,
             }
+        + [openat, openat2, faccessat, faccessat2, statx]
+            * AutoResolvePath {
+                path: 1,
+                dirfd: Some(0),
+                intent: Read,
+                links: Follow,
+            }
+        + [readlinkat]
+            * AutoResolvePath {
+                path: 1,
+                dirfd: Some(0),
+                intent: Read,
+                links: Leave,
+            }
         + [mkdirat]
             * AutoResolvePath {
                 path: 1,
@@ -50,6 +64,20 @@ static AUTO_RESOLVE_MAPPING: LazyLock<AutoResolveMapping> = LazyLock::new(|| {
                 intent: Write,
                 links: Leave,
             }
+        + [mknodat]
+            * AutoResolvePath {
+                path: 1,
+                dirfd: Some(0),
+                intent: Write,
+                links: Leave,
+            }
+        + [chdir, statfs]
+            * AutoResolvePath {
+                path: 0,
+                dirfd: None,
+                intent: Read,
+                links: Follow,
+            }
         + [truncate]
             * AutoResolvePath {
                 path: 0,
@@ -61,7 +89,7 @@ static AUTO_RESOLVE_MAPPING: LazyLock<AutoResolveMapping> = LazyLock::new(|| {
     #[cfg(target_arch = "x86_64")]
     {
         mapping = mapping
-            + [open, stat, chdir, access, statfs]
+            + [open, stat, access]
                 * AutoResolvePath {
                     path: 0,
                     dirfd: None,
@@ -75,7 +103,7 @@ static AUTO_RESOLVE_MAPPING: LazyLock<AutoResolveMapping> = LazyLock::new(|| {
                     intent: Write,
                     links: Follow,
                 }
-            + [lchown]
+            + [mknod, lchown]
                 * AutoResolvePath {
                     path: 0,
                     dirfd: None,
@@ -89,14 +117,7 @@ static AUTO_RESOLVE_MAPPING: LazyLock<AutoResolveMapping> = LazyLock::new(|| {
                     intent: Read,
                     links: Leave,
                 }
-            + [openat, openat2, faccessat, faccessat2, statx]
-                * AutoResolvePath {
-                    path: 1,
-                    dirfd: Some(0),
-                    intent: Read,
-                    links: Follow,
-                }
-            + [newfstatat, readlinkat]
+            + [newfstatat]
                 * AutoResolvePath {
                     path: 1,
                     dirfd: Some(0),
@@ -110,14 +131,7 @@ static AUTO_RESOLVE_MAPPING: LazyLock<AutoResolveMapping> = LazyLock::new(|| {
                     intent: Mkdir,
                     links: Follow,
                 }
-            + [rmdir]
-                * AutoResolvePath {
-                    path: 0,
-                    dirfd: None,
-                    intent: Delete,
-                    links: Leave,
-                }
-            + [unlink]
+            + [rmdir, unlink]
                 * AutoResolvePath {
                     path: 0,
                     dirfd: None,
@@ -136,21 +150,7 @@ static AUTO_RESOLVE_MAPPING: LazyLock<AutoResolveMapping> = LazyLock::new(|| {
     #[cfg(target_arch = "aarch64")]
     {
         mapping = mapping
-            + [chdir, statfs]
-                * AutoResolvePath {
-                    path: 0,
-                    dirfd: None,
-                    intent: Read,
-                    links: Follow,
-                }
-            + [openat, openat2, faccessat, faccessat2]
-                * AutoResolvePath {
-                    path: 1,
-                    dirfd: Some(0),
-                    intent: Read,
-                    links: Follow,
-                }
-            + [readlinkat, fstatat, statx]
+            + [fstatat]
                 * AutoResolvePath {
                     path: 1,
                     dirfd: Some(0),
@@ -418,6 +418,16 @@ mod tests {
         assert_eq!(auto_resolve.links, Follow);
     }
 
+    #[test]
+    fn test_mknodat_is_write() {
+        let auto_resolve =
+            AutoResolvePath::of(Sysno::mknodat).expect("mknodat should be configured");
+        assert_eq!(auto_resolve.path, 1);
+        assert_eq!(auto_resolve.dirfd, Some(0));
+        assert_eq!(auto_resolve.intent, Write);
+        assert_eq!(auto_resolve.links, Leave);
+    }
+
     // x86_64-specific legacy syscalls
     #[cfg(target_arch = "x86_64")]
     mod x86_64_tests {
@@ -503,6 +513,16 @@ mod tests {
             let auto_resolve =
                 AutoResolvePath::of(Sysno::lchown).expect("lchown should be configured");
             assert_eq!(auto_resolve.path, 0);
+            assert_eq!(auto_resolve.intent, Write);
+            assert_eq!(auto_resolve.links, Leave);
+        }
+
+        #[test]
+        fn test_legacy_mknod() {
+            let auto_resolve =
+                AutoResolvePath::of(Sysno::mknod).expect("mknod should be configured");
+            assert_eq!(auto_resolve.path, 0);
+            assert_eq!(auto_resolve.dirfd, None);
             assert_eq!(auto_resolve.intent, Write);
             assert_eq!(auto_resolve.links, Leave);
         }

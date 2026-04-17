@@ -158,7 +158,7 @@ impl<'a> CommandInvocation<'a> {
             envs,
             command: bin_filename,
             args,
-            exec: exec,
+            exec,
             exit_code,
             stdout: OutputInspector::new("STDOUT", stdout_path),
             stderr: OutputInspector::new("STDERR", stderr_path),
@@ -210,7 +210,7 @@ impl<'a> Exec<'a> {
 
     pub fn args(mut self, args: &[impl AsRef<str>]) -> Self {
         self.args
-            .extend(args.into_iter().map(|s| s.as_ref().to_string()));
+            .extend(args.iter().map(|s| s.as_ref().to_string()));
         self
     }
 
