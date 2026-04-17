@@ -88,6 +88,10 @@ mod tests {
         let data = fs::read(&file_path).expect("Failed to read file");
         assert_eq!(data.len(), 10, "File should be extended to 10 bytes");
         assert_eq!(&data[..5], b"hello", "Original content preserved");
-        assert_eq!(&data[5..], &[0u8; 5], "Extended region should be null bytes");
+        assert_eq!(
+            &data[5..],
+            &[0u8; 5],
+            "Extended region should be null bytes"
+        );
     }
 }

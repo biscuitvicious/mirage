@@ -6,7 +6,6 @@ use std::{
     hash::{Hash, Hasher},
     io, mem,
     ops::ControlFlow,
-    os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
     sync::Arc,
     time::Instant,
@@ -25,6 +24,7 @@ use tracing::{
 };
 
 use util::ffi::IntoCString;
+use util::mem::word_align;
 
 use crate::tracee::{
     SyscallResult,
@@ -481,6 +481,10 @@ impl TracedThread {
             return Ok(());
         }
 
+        if self.try_link(syscall)?.is_break() {
+            return Ok(());
+        }
+
         if self.try_rmdir(syscall)?.is_break() {
             return Ok(());
         }
@@ -767,6 +771,21 @@ impl TracedThread {
 
         let regs = self.tracee.registers.load::<EntryStop>()?;
         self.handle_rename(syscall, &regs)?;
+        Ok(ControlFlow::Continue(()))
+    }
+
+    fn try_link(&mut self, syscall: &mut LastEntryStop) -> anyhow::Result<ControlFlow<()>> {
+        #[cfg(target_arch = "x86_64")]
+        let is_link = syscall.no == link || syscall.no == linkat;
+        #[cfg(target_arch = "aarch64")]
+        let is_link = syscall.no == linkat;
+
+        if !is_link {
+            return Ok(ControlFlow::Continue(()));
+        }
+
+        let regs = self.tracee.registers.load::<EntryStop>()?;
+        self.handle_link(syscall, &regs)?;
         Ok(ControlFlow::Continue(()))
     }
 
@@ -1151,11 +1170,11 @@ impl TracedThread {
             .mask_path(Path::new(&host_path))
             .unwrap_or_else(|| PathBuf::from(&host_path));
 
-        let bytes = guest_path.into_c_string_nix()?.into_bytes_with_nul();
-        self.tracee.memory.write_bytes(buf_addr, &bytes)?;
+        let cstr = guest_path.into_c_string_nix()?;
+        self.tracee.memory.write_cstring(buf_addr, &cstr)?;
 
         let regs = self.tracee.registers.load::<ExitStop>()?;
-        regs.with(|r| r.result = Ok(bytes.len() as u64))?;
+        regs.with(|r| r.result = Ok((cstr.count_bytes() + 1) as u64))?;
         Ok(ControlFlow::Break(()))
     }
 
@@ -1568,11 +1587,7 @@ impl TracedThread {
                 0
             };
 
-            let c_path = resolved
-                .host_path
-                .as_os_str()
-                .as_bytes()
-                .into_c_string_nix()?;
+            let c_path = resolved.host_path.into_c_string_nix()?;
 
             let result = unsafe { libc::faccessat(libc::AT_FDCWD, c_path.as_ptr(), mode, flags) };
             if result == 0 {
@@ -1646,30 +1661,26 @@ impl TracedThread {
             // (e.g. into an overlay layer) or if it differs from the original guest path.
             // This avoids massive scratch area churn for unvirtualized host paths.
             if is_virtualized || resolved.host_path != original_path {
-                let bytes = resolved
-                    .host_path
-                    .as_path()
-                    .into_c_string_nix()?
-                    .into_bytes_with_nul();
+                let cstr = resolved.host_path.into_c_string_nix()?;
 
-                let allocation = self.allocate_scratch_memory(syscall, bytes.len())?;
+                let allocation = self.allocate_scratch_memory(syscall, cstr.count_bytes() + 1)?;
 
-                self.tracee.memory.write_bytes(allocation.addr(), &bytes)?;
-                regs.with(|r| r.syscall.args[auto_resolve.path] = allocation.addr())?;
+                self.tracee.memory.write_cstring(&allocation, &cstr)?;
+                regs.with(|r| r.syscall.args[auto_resolve.path] = *allocation)?;
 
                 syscall.pending_path_rewrite = Some(PathRewrite {
                     arg_idx: auto_resolve.path,
                     original_guest_path: PathBuf::from(&original_path),
                     resolved_guest_path: guest_path.clone(),
                     host_path: resolved.host_path.clone(),
-                    scratch_address: allocation.addr(),
+                    scratch_address: *allocation,
                     is_virtualized,
                 });
 
                 debug!(
                     syscall = %syscall.no,
                     resolved_path = ?resolved.host_path,
-                    address = %util::fmt::Hex(allocation.addr()),
+                    address = %util::fmt::Hex(*allocation),
                     "Path at args[{}] auto-rewritten",
                     auto_resolve.path
                 );
@@ -1917,7 +1928,8 @@ impl TracedThread {
 
         if is_execveat && command_path.is_empty() {
             let flags = entry_regs.syscall.args[4] as u32;
-            if flags & 0x1000 != 0 {
+            // AT_EMPTY_PATH requires CAP_DAC_READ_SEARCH — untestable as non-root.
+            if flags & libc::AT_EMPTY_PATH as u32 != 0 {
                 info!("execveat with AT_EMPTY_PATH — passthrough (fd-based exec)");
                 return Ok(());
             }
@@ -2038,22 +2050,19 @@ impl TracedThread {
 
             info!("execve/execveat rewritten to use virtualized loader");
         } else {
-            let new_cmd_path = host_binary_path.to_string_lossy();
+            let cstr = host_binary_path.into_c_string_nix()?;
 
-            let bytes = new_cmd_path.into_c_string_nix()?.into_bytes_with_nul();
+            let alloc = self.allocate_scratch_memory(syscall, cstr.count_bytes() + 1)?;
 
-            let alloc = self.allocate_scratch_memory(syscall, bytes.len())?;
-            let buffer_ptr = alloc.addr();
-
-            self.tracee.memory.write_bytes(buffer_ptr, &bytes)?;
+            self.tracee.memory.write_cstring(&alloc, &cstr)?;
 
             if is_execveat {
                 entry_regs.with(|regs| {
                     regs.syscall.args[0] = libc::AT_FDCWD as u64;
-                    regs.syscall.args[1] = buffer_ptr;
+                    regs.syscall.args[1] = *alloc;
                 })?;
             } else {
-                entry_regs.with(|regs| regs.syscall.args[0] = buffer_ptr)?;
+                entry_regs.with(|regs| regs.syscall.args[0] = *alloc)?;
             }
 
             info!("execve/execveat path rewritten (no loader needed)");
@@ -2089,14 +2098,16 @@ impl TracedThread {
         ) {
             let old_guest = match self.resolve_guest_path(&old_path, dfds.0) {
                 Ok(p) => p,
-                Err(_) => {
+                Err(e) => {
+                    warn!(?old_path, dirfd = ?dfds.0, error = %e, "Failed to resolve old path for rename");
                     syscall.suppress(Err(Errno::EBADF), regs)?;
                     return Ok(());
                 }
             };
             let new_guest = match self.resolve_guest_path(&new_path, dfds.1) {
                 Ok(p) => p,
-                Err(_) => {
+                Err(e) => {
+                    warn!(?new_path, dirfd = ?dfds.1, error = %e, "Failed to resolve new path for rename");
                     syscall.suppress(Err(Errno::EBADF), regs)?;
                     return Ok(());
                 }
@@ -2111,6 +2122,174 @@ impl TracedThread {
                     syscall.suppress(Err(map_to_nix_errno(&e)), regs)?;
                 }
             }
+        }
+        Ok(())
+    }
+
+    pub fn handle_link(
+        &mut self,
+        syscall: &mut LastEntryStop,
+        regs: &Registers<EntryStop>,
+    ) -> anyhow::Result<()> {
+        let is_at_variant = syscall.no == linkat;
+        let src_idx = if is_at_variant { 1 } else { 0 };
+        let link_idx = if is_at_variant { 3 } else { 1 };
+
+        let src_ptr = regs.syscall.args[src_idx];
+        let link_ptr = regs.syscall.args[link_idx];
+
+        let (src_dirfd, link_dirfd, flags) = if is_at_variant {
+            (
+                Some(regs.syscall.args[0] as i32),
+                Some(regs.syscall.args[2] as i32),
+                regs.syscall.args[4] as u32,
+            )
+        } else {
+            (None, None, 0)
+        };
+
+        if let (Ok(src_path), Ok(link_path)) = (
+            self.tracee.memory.read_string(src_ptr),
+            self.tracee.memory.read_string(link_ptr),
+        ) {
+            // AT_EMPTY_PATH requires CAP_DAC_READ_SEARCH — untestable as non-root.
+            if is_at_variant && src_path.is_empty() && (flags & libc::AT_EMPTY_PATH as u32) != 0 {
+                let src_fd = regs.syscall.args[0];
+                let env = self.env.borrow();
+                if env.synthetic_fds.contains(&src_fd) {
+                    debug!(
+                        src_fd,
+                        "linkat AT_EMPTY_PATH on synthetic fd — suppressing with EBUSY"
+                    );
+                    drop(env);
+                    syscall.suppress(Err(Errno::EBUSY), regs)?;
+                    return Ok(());
+                }
+                if let Some(path) = env.fd_paths.get(&src_fd)
+                    && self.vfs.is_path_mount_point(path)
+                {
+                    debug!(
+                        src_fd,
+                        ?path,
+                        "linkat AT_EMPTY_PATH on mount point fd — suppressing with EBUSY"
+                    );
+                    drop(env);
+                    syscall.suppress(Err(Errno::EBUSY), regs)?;
+                    return Ok(());
+                }
+                drop(env);
+
+                let link_guest = match self.resolve_guest_path(&link_path, link_dirfd) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        warn!(?link_path, ?link_dirfd, error = %e, "Failed to resolve link path for link (AT_EMPTY_PATH)");
+                        syscall.suppress(Err(Errno::EBADF), regs)?;
+                        return Ok(());
+                    }
+                };
+
+                let cwd = self.env.borrow().cwd.clone();
+                let link_resolved =
+                    match self
+                        .vfs
+                        .resolve(&link_guest, FsOp::Write, Symlinks::Leave, &cwd)
+                    {
+                        Ok(r) => r,
+                        Err(e) => {
+                            syscall.suppress(Err(map_to_nix_errno(&e)), regs)?;
+                            return Ok(());
+                        }
+                    };
+
+                if self.vfs.is_mount_stack_read_only(&link_guest) {
+                    debug!(?link_guest, "Link target on read-only mount (EROFS)");
+                    syscall.suppress(Err(Errno::EROFS), regs)?;
+                    return Ok(());
+                }
+
+                let link_cstr = link_resolved.host_path.into_c_string_nix()?;
+                let alloc = self.allocate_scratch_memory(syscall, link_cstr.count_bytes() + 1)?;
+                self.tracee.memory.write_cstring(&alloc, &link_cstr)?;
+                regs.with(|r| r.syscall.args[link_idx] = *alloc)?;
+
+                info!(link_guest = ?link_guest, link_host = ?link_resolved.host_path, "linkat AT_EMPTY_PATH — link path rewritten");
+                return Ok(());
+            }
+
+            let src_guest = match self.resolve_guest_path(&src_path, src_dirfd) {
+                Ok(p) => p,
+                Err(e) => {
+                    warn!(?src_path, ?src_dirfd, error = %e, "Failed to resolve source path for link");
+                    syscall.suppress(Err(Errno::EBADF), regs)?;
+                    return Ok(());
+                }
+            };
+            let link_guest = match self.resolve_guest_path(&link_path, link_dirfd) {
+                Ok(p) => p,
+                Err(e) => {
+                    warn!(?link_path, ?link_dirfd, error = %e, "Failed to resolve link path for link");
+                    syscall.suppress(Err(Errno::EBADF), regs)?;
+                    return Ok(());
+                }
+            };
+
+            let cwd = self.env.borrow().cwd.clone();
+
+            let src_links = if (flags & libc::AT_SYMLINK_FOLLOW as u32) != 0 {
+                Symlinks::Follow
+            } else {
+                Symlinks::Leave
+            };
+
+            let src_resolved = match self.vfs.resolve(&src_guest, FsOp::Read, src_links, &cwd) {
+                Ok(r) => r,
+                Err(e) => {
+                    syscall.suppress(Err(map_to_nix_errno(&e)), regs)?;
+                    return Ok(());
+                }
+            };
+            let link_resolved =
+                match self
+                    .vfs
+                    .resolve(&link_guest, FsOp::Write, Symlinks::Leave, &cwd)
+                {
+                    Ok(r) => r,
+                    Err(e) => {
+                        syscall.suppress(Err(map_to_nix_errno(&e)), regs)?;
+                        return Ok(());
+                    }
+                };
+
+            if self.vfs.is_mount_stack_read_only(&link_guest) {
+                debug!(?link_guest, "Link target on read-only mount (EROFS)");
+                syscall.suppress(Err(Errno::EROFS), regs)?;
+                return Ok(());
+            }
+
+            let src_cstr = src_resolved.host_path.into_c_string_nix()?;
+            let link_cstr = link_resolved.host_path.into_c_string_nix()?;
+
+            let src_aligned = word_align(src_cstr.count_bytes() + 1);
+            let combined_size = src_aligned + word_align(link_cstr.count_bytes() + 1);
+            let alloc = self.allocate_scratch_memory(syscall, combined_size)?;
+
+            self.tracee.memory.write_cstring(&alloc, &src_cstr)?;
+            let link_addr = *alloc + src_aligned as u64;
+            self.tracee.memory.write_cstring(link_addr, &link_cstr)?;
+
+            regs.with(|r| {
+                r.syscall.args[src_idx] = *alloc;
+                r.syscall.args[link_idx] = link_addr;
+            })?;
+
+            info!(
+                syscall = %syscall.no,
+                src_guest = ?src_guest,
+                link_guest = ?link_guest,
+                src_host = ?src_resolved.host_path,
+                link_host = ?link_resolved.host_path,
+                "Link paths rewritten"
+            );
         }
         Ok(())
     }

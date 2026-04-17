@@ -2757,6 +2757,113 @@ fn test_truncate_readonly_mount(#[case] gauntlet: Gauntlet) -> Result<()> {
     Ok(())
 }
 
+// --- link e2e tests ---
+
+/// Test creating a hard link within a writable overlay — both paths rewritten.
+#[apply(gauntlet_test)]
+fn test_link_real_file(#[case] gauntlet: Gauntlet) -> Result<()> {
+    let gauntlet = gauntlet.with_basic_tmp_overlay_mount("/work", |overlay| {
+        write(overlay.upper("target.txt"), "hello")?;
+        Ok(())
+    });
+
+    gauntlet.sh("ln /work/target.txt /work/link.txt").run().ok();
+
+    let data = std::fs::read_to_string(gauntlet.upper("/work", "link.txt"))?;
+    assert_eq!(data, "hello", "Link should have same content as target");
+
+    let target_meta = std::fs::metadata(gauntlet.upper("/work", "target.txt"))?;
+    let link_meta = std::fs::metadata(gauntlet.upper("/work", "link.txt"))?;
+    assert_eq!(
+        target_meta.ino(),
+        link_meta.ino(),
+        "Hard link should share inode"
+    );
+
+    Ok(())
+}
+
+/// Test link on nonexistent target returns ENOENT.
+#[apply(gauntlet_test)]
+fn test_link_nonexistent_target(#[case] gauntlet: Gauntlet) -> Result<()> {
+    let gauntlet = gauntlet.with_basic_tmp_overlay_mount("/work", |_overlay| Ok(()));
+
+    gauntlet
+        .sh("ln /work/nonexistent.txt /work/link.txt")
+        .run()
+        .exit(1)
+        .stderr(|e| e.matches("(?i)no such file"));
+
+    Ok(())
+}
+
+/// Test link on read-only mount returns EROFS.
+#[apply(gauntlet_test)]
+fn test_link_readonly_mount(#[case] gauntlet: Gauntlet) -> Result<()> {
+    let gauntlet = gauntlet.with_tmp_bind_mount("/work", MountMode::ReadOnly, |bind| {
+        write(bind.join("target.txt"), "hello")?;
+        Ok(())
+    });
+
+    gauntlet
+        .sh("ln /work/target.txt /work/link.txt")
+        .run()
+        .exit(1)
+        .stderr(|e| e.matches("(?i)read-only"));
+
+    assert!(
+        !gauntlet.bind("/work").join("link.txt").exists(),
+        "Link should not be created on RO mount"
+    );
+
+    Ok(())
+}
+
+/// Test link to existing path fails with EEXIST.
+#[apply(gauntlet_test)]
+fn test_link_existing_target(#[case] gauntlet: Gauntlet) -> Result<()> {
+    let gauntlet = gauntlet.with_basic_tmp_overlay_mount("/work", |overlay| {
+        write(overlay.upper("source.txt"), "hello")?;
+        write(overlay.upper("dest.txt"), "world")?;
+        Ok(())
+    });
+
+    gauntlet
+        .sh("ln /work/source.txt /work/dest.txt")
+        .run()
+        .exit(1)
+        .stderr(|e| e.matches("(?i)(file exists|already)"));
+
+    let dest = std::fs::read_to_string(gauntlet.upper("/work", "dest.txt"))?;
+    assert_eq!(dest, "world", "dest.txt should be unchanged");
+
+    Ok(())
+}
+
+/// Test link does not follow symlinks on source path by default.
+/// link(2) creates a hard link to the symlink itself, not its target.
+#[apply(gauntlet_test)]
+fn test_link_does_not_follow_symlinks(#[case] gauntlet: Gauntlet) -> Result<()> {
+    let gauntlet = gauntlet.with_basic_tmp_overlay_mount("/work", |overlay| {
+        write(overlay.upper("real.txt"), "content")?;
+        Ok(())
+    });
+
+    gauntlet.sh("ln -s /work/real.txt /work/symlink").run().ok();
+    gauntlet.sh("ln /work/symlink /work/hardlink").run().ok();
+
+    let symlink_meta = std::fs::symlink_metadata(gauntlet.upper("/work", "hardlink"))?;
+    assert!(
+        symlink_meta.file_type().is_symlink(),
+        "hardlink should be a symlink (linked to the symlink inode, not the target)"
+    );
+
+    let target = std::fs::read_link(gauntlet.upper("/work", "hardlink"))?;
+    assert_eq!(&*target.to_string_lossy(), "/work/real.txt");
+
+    Ok(())
+}
+
 // --- fallocate e2e tests ---
 
 /// Test fallocate on a real file in a writable overlay — passes through to kernel.

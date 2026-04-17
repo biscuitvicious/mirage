@@ -3,6 +3,7 @@ use std::{
     error::Error,
     fmt::{Debug, Display},
     hash::{Hash, Hasher},
+    ops::Deref,
     sync::{Arc, Mutex},
 };
 
@@ -31,17 +32,6 @@ impl Display for ScratchAllocationError {
 }
 
 impl Error for ScratchAllocationError {}
-
-struct ScratchAllocationInner {
-    buffer: RemoteBuffer,
-    area: TracerScratchArea,
-}
-
-impl Drop for ScratchAllocationInner {
-    fn drop(&mut self) {
-        self.area.release(self.buffer);
-    }
-}
 
 #[derive(Clone)]
 pub struct ScratchAllocation(Arc<ScratchAllocationInner>);
@@ -82,9 +72,23 @@ impl From<ScratchAllocation> for u64 {
     }
 }
 
+impl From<&ScratchAllocation> for u64 {
+    fn from(allocation: &ScratchAllocation) -> Self {
+        allocation.addr()
+    }
+}
+
+impl Deref for ScratchAllocation {
+    type Target = u64;
+
+    fn deref(&self) -> &Self::Target {
+        self.0.buffer.deref()
+    }
+}
+
 impl PartialEq for ScratchAllocation {
     fn eq(&self, other: &Self) -> bool {
-        self.addr() == other.addr()
+        self.0.buffer == other.0.buffer
     }
 }
 
@@ -92,13 +96,19 @@ impl Eq for ScratchAllocation {}
 
 impl Hash for ScratchAllocation {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        self.addr().hash(state);
+        self.0.buffer.hash(state);
     }
 }
 
-struct Inner {
-    remain: RemoteBuffer,
-    ready: BTreeMap<usize, Vec<RemoteBuffer>>,
+struct ScratchAllocationInner {
+    buffer: RemoteBuffer,
+    area: TracerScratchArea,
+}
+
+impl Drop for ScratchAllocationInner {
+    fn drop(&mut self) {
+        self.area.release(self.buffer);
+    }
 }
 
 #[derive(Clone)]
@@ -196,6 +206,11 @@ impl Debug for TracerScratchArea {
             )
             .finish()
     }
+}
+
+struct Inner {
+    remain: RemoteBuffer,
+    ready: BTreeMap<usize, Vec<RemoteBuffer>>,
 }
 
 #[cfg(test)]

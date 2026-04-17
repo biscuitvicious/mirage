@@ -34,12 +34,12 @@
 - [x] `ftruncate` — fd-based, synthetic fd → EBUSY, RO mount → EROFS, real fd → passthrough
 - [x] `fallocate` — fd-based, synthetic fd → EBUSY, RO mount → EROFS, real fd → passthrough
 - [x] `truncate` — path rewrite with Write intent, both architectures
+- [x] `link` (x86_64)/`linkat` — two-path rewrite, EROFS on read-only mount
 
 ## Partially Covered
 - [ ] `futimens` — missing fd-based variant (utimensat done; Sysno not in syscalls crate)
 
 ## Filesystem (Not Started)
-- [ ] `link`/`linkat` — path virtualization, cross-mount validation
 - [ ] `mknod`/`mknodat` — device escape prevention
 
 ## Identity (Not Started)
