@@ -2465,7 +2465,7 @@ fn test_fchown_real_file(#[case] gauntlet: Gauntlet) -> Result<()> {
     });
 
     gauntlet
-        .helper_sh(&format!("fchown {} {} /work/file.txt", uid, gid))
+        .helper_sh(format!("fchown {} {} /work/file.txt", uid, gid))
         .run()
         .ok()
         .stdout(|o| o.contains("fchown").contains("ok"));
@@ -2523,7 +2523,7 @@ fn test_fchown_readonly_mount(#[case] gauntlet: Gauntlet) -> Result<()> {
     });
 
     gauntlet
-        .helper_sh(&format!("fchown {} {} /work/file.txt", uid, gid))
+        .helper_sh(format!("fchown {} {} /work/file.txt", uid, gid))
         .run()
         .exit(Errno::EROFS as i32);
 
@@ -2543,7 +2543,7 @@ fn test_lchown_real_file(#[case] gauntlet: Gauntlet) -> Result<()> {
     });
 
     gauntlet
-        .helper_sh(&format!("lchown {} {} /work/file.txt", uid, gid))
+        .helper_sh(format!("lchown {} {} /work/file.txt", uid, gid))
         .run()
         .ok()
         .stdout(|o| o.contains("lchown").contains("ok"));
@@ -2568,7 +2568,7 @@ fn test_lchown_on_symlink(#[case] gauntlet: Gauntlet) -> Result<()> {
     });
 
     gauntlet
-        .helper_sh(&format!("lchown {} {} /work/link", uid, gid))
+        .helper_sh(format!("lchown {} {} /work/link", uid, gid))
         .run()
         .ok();
 
@@ -2611,7 +2611,7 @@ fn test_lchown_readonly_mount(#[case] gauntlet: Gauntlet) -> Result<()> {
     });
 
     gauntlet
-        .helper_sh(&format!("lchown {} {} /work/file.txt", uid, gid))
+        .helper_sh(format!("lchown {} {} /work/file.txt", uid, gid))
         .run()
         .exit(Errno::EROFS as i32);
 

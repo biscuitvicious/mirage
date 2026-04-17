@@ -290,9 +290,8 @@ mod tests {
 
         let mut lines = Vec::new();
         while let Ok(msg) = rx.try_recv() {
-            match msg {
-                crate::execute::LogMessage::Stdout { line, .. } => lines.push(line),
-                _ => {}
+            if let crate::execute::LogMessage::Stdout { line, .. } = msg {
+                lines.push(line);
             }
         }
 

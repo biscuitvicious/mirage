@@ -1,11 +1,4 @@
-use std::{
-    collections::HashMap,
-    env,
-    fs::File,
-    io::Write,
-    iter::chain,
-    path::{Path, PathBuf},
-};
+use std::{collections::HashMap, env, fs::File, io::Write, iter::chain, path::PathBuf};
 
 use anyhow::Context;
 use duct::cmd;
@@ -24,44 +17,41 @@ pub struct CommandInvocation<'a> {
     pub envs: HashMap<String, String>,
 }
 
+struct ExecutionConfig<'a> {
+    bin: PathBuf,
+    args: Vec<String>,
+    env: HashMap<String, String>,
+    exec: Exec<'a>,
+}
+
+struct ExecutionResult {
+    stdout_path: PathBuf,
+    stderr_path: PathBuf,
+    exit_code: Option<i32>,
+}
+
 impl<'a> CommandInvocation<'a> {
     pub fn run(self, exec: Exec<'a>) -> CommandStatusInspector<'a> {
         let run_tmp_dir = self.tmp_dir.create_run_dir();
-
-        let bin_path = self.mirage_cmd_path.to_owned();
-
+        let bin = self.mirage_cmd_path.to_owned();
         let args = self.build_cmd_args(&exec);
-
         let default_log_path = run_tmp_dir.join("mirage.log");
-
         let env = self.build_cmd_env_vars(&exec, default_log_path);
 
-        /*
-        // WIP lazytail integration:
-        if let Some(lazytail_name) = self.lazytail_name.as_ref() {
-            let log_path = PathBuf::from(&env[MIRAGE_LOG_FILE]);
+        let config = ExecutionConfig {
+            bin,
+            args,
+            env,
+            exec,
+        };
 
-            // Pre-create the log file so tail -f can find it immediately
-            OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&log_path)
-                .expect("Failed to pre-create log file");
-
-            let _lazytail_handle = cmd!("tail", "-f", &log_path)
-                .pipe(cmd!("lazytail", "-n", lazytail_name))
-                .start()
-                .expect("Failed to start lazytail piping");
-        }
-        */
-
-        let output = cmd(&bin_path, &args)
-            .full_env(&env)
+        let output = cmd(&config.bin, &config.args)
+            .full_env(&config.env)
             .stdout_capture()
             .stderr_capture()
             .unchecked()
             .run()
-            .with_context(|| format!("Failed to start {}", bin_path.display()))
+            .with_context(|| format!("Failed to start {}", config.bin.display()))
             .unwrap();
 
         let stdout_path = run_tmp_dir.join("stdout.txt");
@@ -76,15 +66,13 @@ impl<'a> CommandInvocation<'a> {
             .write_all(&output.stderr)
             .expect("Should write stderr contents");
 
-        self.build_cmd_run_result(
-            bin_path,
-            args,
-            env,
-            exec,
+        let result = ExecutionResult {
             stdout_path,
             stderr_path,
-            output.status.code(),
-        )
+            exit_code: output.status.code(),
+        };
+
+        self.build_cmd_run_result(config, result)
     }
 
     fn build_cmd_args(&self, exec: &'a Exec<'a>) -> Vec<String> {
@@ -137,35 +125,24 @@ impl<'a> CommandInvocation<'a> {
 
     fn build_cmd_run_result(
         self,
-        bin: PathBuf,
-        args: Vec<String>,
-        envs: HashMap<String, String>,
-        exec: Exec<'a>,
-        stdout_path: PathBuf,
-        stderr_path: PathBuf,
-        exit_code: Option<i32>,
+        config: ExecutionConfig<'a>,
+        result: ExecutionResult,
     ) -> CommandStatusInspector<'a> {
-        let bin_filename = Path::new(&bin)
-            .file_name()
-            .expect("Command should have a filename")
-            .to_string_lossy()
-            .to_string();
-
-        let log_path = PathBuf::from(envs[MIRAGE_LOG_FILE].clone());
-
-        let result = CommandResultInspector {
+        let result_inspector = CommandResultInspector {
             mounts: self.mounts,
-            envs,
-            command: bin_filename,
-            args,
-            exec,
-            exit_code,
-            stdout: OutputInspector::new("STDOUT", stdout_path),
-            stderr: OutputInspector::new("STDERR", stderr_path),
-            log: OutputInspector::new("LOG", log_path),
+            envs: config.env,
+            bin: config.bin,
+            args: config.args,
+            exec: config.exec,
+            exit_code: result.exit_code,
+            stdout: OutputInspector::new("STDOUT", result.stdout_path),
+            stderr: OutputInspector::new("STDERR", result.stderr_path),
         };
 
-        CommandStatusInspector { exit_code, result }
+        CommandStatusInspector {
+            exit_code: result.exit_code,
+            result: result_inspector,
+        }
     }
 }
 
