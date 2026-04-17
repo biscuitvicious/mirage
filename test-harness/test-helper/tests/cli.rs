@@ -146,6 +146,77 @@ fn test_fchmod_random_text_mode_returns_125() {
 }
 
 #[test]
+fn test_fchown_real_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("test.txt");
+    std::fs::write(&file, "hello").unwrap();
+
+    let uid = nix::unistd::getuid().as_raw();
+    let gid = nix::unistd::getgid().as_raw();
+
+    let (code, stdout, _) = run(&[
+        "fchown",
+        &uid.to_string(),
+        &gid.to_string(),
+        &file.to_string_lossy(),
+    ]);
+    assert_eq!(code, 0);
+    assert!(stdout.contains("fchown("));
+    assert!(stdout.contains("ok"));
+}
+
+#[test]
+fn test_fchown_nonexistent_file() {
+    let (code, stdout, _) = run(&["fchown", "0", "0", "/tmp/nonexistent_fchown_test_xyz"]);
+    assert_ne!(code, 0);
+    assert!(stdout.contains("ENOENT"));
+}
+
+#[test]
+fn test_ftruncate_real_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("test.txt");
+    std::fs::write(&file, "hello world").unwrap();
+
+    let (code, stdout, _) = run(&["ftruncate", "5", &file.to_string_lossy()]);
+    assert_eq!(code, 0);
+    assert!(stdout.contains("ftruncate("));
+    assert!(stdout.contains("ok"));
+
+    let metadata = std::fs::metadata(&file).unwrap();
+    assert_eq!(metadata.len(), 5);
+}
+
+#[test]
+fn test_ftruncate_nonexistent_file() {
+    let (code, stdout, _) = run(&["ftruncate", "100", "/tmp/nonexistent_ftruncate_test_xyz"]);
+    assert_ne!(code, 0);
+    assert!(stdout.contains("ENOENT"));
+}
+
+#[test]
+fn test_fallocate_real_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("test.txt");
+    std::fs::write(&file, "hello").unwrap();
+
+    let (code, stdout, _) = run(&["fallocate", "4096", &file.to_string_lossy()]);
+    assert_eq!(code, 0);
+    assert!(stdout.contains("fallocate("));
+    assert!(stdout.contains("ok"));
+
+    let metadata = std::fs::metadata(&file).unwrap();
+    assert!(metadata.len() >= 4096);
+}
+
+#[test]
+fn test_fallocate_nonexistent_file() {
+    let (code, stdout, _) = run(&["fallocate", "4096", "/tmp/nonexistent_fallocate_test_xyz"]);
+    assert_ne!(code, 0);
+    assert!(stdout.contains("ENOENT"));
+}
+
+#[test]
 fn test_access_real_file() {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("test.txt");

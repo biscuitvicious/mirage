@@ -12,8 +12,11 @@ use crate::routines::execve::ExecVariant;
 pub mod access;
 pub mod close_range;
 pub mod execve;
+pub mod fallocate;
 pub mod fchmod;
+pub mod fchown;
 pub mod fstat;
+pub mod ftruncate;
 pub mod getpid;
 pub mod io_loop;
 pub mod nop_loop;
@@ -85,6 +88,41 @@ pub enum Routine {
         #[arg(value_parser = parse_octal_mode)]
         mode: u32,
         /// Path to the file to chmod.
+        path: PathBuf,
+    },
+    /// Allocate disk space using fallocate(2) via a file descriptor.
+    ///
+    /// Opens the file and calls fallocate on the resulting fd, then closes it.
+    /// Returns 0 on success, or errno on failure.
+    #[command(before_help = "Routine: fallocate")]
+    Fallocate {
+        /// Length of the allocation in bytes.
+        length: i64,
+        /// Path to the file.
+        path: PathBuf,
+    },
+    /// Change file ownership using fchown(2) via a file descriptor.
+    ///
+    /// Opens the file and calls fchown on the resulting fd, then closes it.
+    /// Returns 0 on success, or errno on failure.
+    #[command(before_help = "Routine: fchown")]
+    Fchown {
+        /// Numeric user ID.
+        uid: u32,
+        /// Numeric group ID.
+        gid: u32,
+        /// Path to the file.
+        path: PathBuf,
+    },
+    /// Truncate a file using ftruncate(2) via a file descriptor.
+    ///
+    /// Opens the file and calls ftruncate on the resulting fd, then closes it.
+    /// Returns 0 on success, or errno on failure.
+    #[command(before_help = "Routine: ftruncate")]
+    Ftruncate {
+        /// Desired length in bytes.
+        length: i64,
+        /// Path to the file.
         path: PathBuf,
     },
     /// Get file status using fstat(2) on a temporary file descriptor.
@@ -199,6 +237,15 @@ impl Display for Routine {
                 write!(f, "exec {:?} {}{}", variant, path.display(), args_str)
             }
             Self::Fchmod { path, mode } => write!(f, "fchmod {:o} {}", mode, path.display()),
+            Self::Fallocate { length, path } => {
+                write!(f, "fallocate {} {}", length, path.display())
+            }
+            Self::Fchown { uid, gid, path } => {
+                write!(f, "fchown {} {} {}", uid, gid, path.display())
+            }
+            Self::Ftruncate { length, path } => {
+                write!(f, "ftruncate {} {}", length, path.display())
+            }
             Self::Fstat { path } => write!(f, "fstat {}", path.display()),
             Self::Getpid => write!(f, "getpid"),
             Self::IoLoop {
@@ -253,6 +300,15 @@ impl Routine {
                 extra_args,
             } => execve::run(*variant, path, extra_args, thread_name, logger).await,
             Self::Fchmod { path, mode } => fchmod::run(path, *mode, thread_name, logger).await,
+            Self::Fallocate { length, path } => {
+                fallocate::run(path, *length, thread_name, logger).await
+            }
+            Self::Fchown { uid, gid, path } => {
+                fchown::run(path, *uid, *gid, thread_name, logger).await
+            }
+            Self::Ftruncate { length, path } => {
+                ftruncate::run(path, *length, thread_name, logger).await
+            }
             Self::Fstat { path } => fstat::run(path, thread_name, logger).await,
             Self::Getpid => getpid::run(thread_name, logger).await,
             Self::IoLoop {

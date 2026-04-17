@@ -101,7 +101,10 @@ pub const SECCOMP_TRACE_SYSCALLS: &[Sysno] = &[
     Sysno::fchdir,      // working directory change via fd
     Sysno::fchmod,      // fd mode change (synthetic fd virtualization)
     Sysno::fchmodat,    // file mode change (dirfd variant)
+    Sysno::fchown,      // fd ownership change (synthetic fd virtualization)
     Sysno::fchownat,    // file ownership change (dirfd variant)
+    Sysno::fallocate,   // fd space allocation (synthetic fd virtualization)
+    Sysno::ftruncate,   // fd truncation (synthetic fd virtualization)
     Sysno::fcntl,       // fd control operations
     Sysno::fstat,       // fd stat (for synthetic fd virtualization)
     Sysno::getcwd,      // get working directory (path rewrite)
@@ -145,7 +148,10 @@ pub const SECCOMP_TRACE_SYSCALLS: &[Sysno] = &[
     Sysno::fchdir,      // working directory change via fd
     Sysno::fchmod,      // fd mode change (synthetic fd virtualization)
     Sysno::fchmodat,    // file mode change (dirfd variant)
+    Sysno::fchown,      // fd ownership change (synthetic fd virtualization)
     Sysno::fchownat,    // file ownership change (dirfd variant)
+    Sysno::fallocate,   // fd space allocation (synthetic fd virtualization)
+    Sysno::ftruncate,   // fd truncation (synthetic fd virtualization)
     Sysno::fcntl,       // fd control operations
     Sysno::fstatat,     // stat (dirfd variant)
     Sysno::getcwd,      // get working directory (path rewrite)
@@ -374,6 +380,9 @@ mod tests {
         assert_eq!(simulate(execve as u32), SECCOMP_RET_TRACE);
         assert_eq!(simulate(close as u32), SECCOMP_RET_TRACE);
         assert_eq!(simulate(fchmod as u32), SECCOMP_RET_TRACE);
+        assert_eq!(simulate(fchown as u32), SECCOMP_RET_TRACE);
+        assert_eq!(simulate(ftruncate as u32), SECCOMP_RET_TRACE);
+        assert_eq!(simulate(fallocate as u32), SECCOMP_RET_TRACE);
 
         #[cfg(target_arch = "x86_64")]
         {

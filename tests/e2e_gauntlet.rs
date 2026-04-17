@@ -2447,6 +2447,196 @@ fn test_fchmod_readonly_mount(#[case] gauntlet: Gauntlet) -> Result<()> {
     Ok(())
 }
 
+// --- fchown e2e tests ---
+
+/// Test fchown on a real file — passes through to kernel.
+#[apply(gauntlet_test)]
+fn test_fchown_real_file(#[case] gauntlet: Gauntlet) -> Result<()> {
+    let uid = nix::unistd::getuid().as_raw();
+    let gid = nix::unistd::getgid().as_raw();
+    let gauntlet = gauntlet.with_basic_tmp_overlay_mount("/work", |overlay| {
+        write(overlay.upper("file.txt"), "content")?;
+        Ok(())
+    });
+
+    gauntlet
+        .helper_sh(&format!("fchown {} {} /work/file.txt", uid, gid))
+        .run()
+        .ok()
+        .stdout(|o| o.contains("fchown").contains("ok"));
+
+    let meta = gauntlet.upper("/work", "file.txt").metadata()?;
+    assert_eq!(meta.uid(), uid, "uid should match after fchown");
+    assert_eq!(meta.gid(), gid, "gid should match after fchown");
+
+    Ok(())
+}
+
+/// Test fchown returns EBUSY on mount points (synthetic fd and real bind mount).
+#[apply(gauntlet_test)]
+fn test_fchown_mount_point(#[case] gauntlet: Gauntlet) -> Result<()> {
+    let gauntlet =
+        gauntlet.with_tmp_bind_mount("/work/child_a/grandchild_b", MountMode::ReadWrite, |bind| {
+            write(bind.join("file.txt"), "content")?;
+            Ok(())
+        });
+
+    gauntlet
+        .helper_sh("fchown 0 0 /work/child_a")
+        .run()
+        .exit(Errno::EBUSY as i32);
+
+    gauntlet
+        .helper_sh("fchown 0 0 /work/child_a/grandchild_b")
+        .run()
+        .exit(Errno::EBUSY as i32);
+
+    Ok(())
+}
+
+/// Test fchown on nonexistent file returns ENOENT.
+#[apply(gauntlet_test)]
+fn test_fchown_nonexistent_file(#[case] gauntlet: Gauntlet) -> Result<()> {
+    gauntlet
+        .helper_sh("fchown 0 0 /work/nonexistent.txt")
+        .run()
+        .exit(Errno::ENOENT as i32);
+
+    Ok(())
+}
+
+/// Test fchown on read-only mount returns EROFS.
+#[apply(gauntlet_test)]
+fn test_fchown_readonly_mount(#[case] gauntlet: Gauntlet) -> Result<()> {
+    let uid = nix::unistd::getuid().as_raw();
+    let gid = nix::unistd::getgid().as_raw();
+    let gauntlet = gauntlet.with_tmp_bind_mount("/work", MountMode::ReadOnly, |bind| {
+        write(bind.join("file.txt"), "content")?;
+        Ok(())
+    });
+
+    gauntlet
+        .helper_sh(&format!("fchown {} {} /work/file.txt", uid, gid))
+        .run()
+        .exit(Errno::EROFS as i32);
+
+    Ok(())
+}
+
+// --- ftruncate e2e tests ---
+
+/// Test ftruncate on a real file in a writable overlay — passes through to kernel.
+#[apply(gauntlet_test)]
+fn test_ftruncate_real_file(#[case] gauntlet: Gauntlet) -> Result<()> {
+    let gauntlet = gauntlet.with_basic_tmp_overlay_mount("/work", |overlay| {
+        write(overlay.upper("file.txt"), "hello world")?;
+        Ok(())
+    });
+
+    gauntlet
+        .helper_sh("ftruncate 5 /work/file.txt")
+        .run()
+        .ok()
+        .stdout(|o| o.contains("ftruncate").contains("ok"));
+
+    let data = std::fs::read(gauntlet.upper("/work", "file.txt"))?;
+    assert_eq!(data.len(), 5, "File should be truncated to 5 bytes");
+    assert_eq!(&data, b"hello", "File content should be truncated");
+
+    Ok(())
+}
+
+/// Test ftruncate on nonexistent file returns ENOENT.
+#[apply(gauntlet_test)]
+fn test_ftruncate_nonexistent_file(#[case] gauntlet: Gauntlet) -> Result<()> {
+    gauntlet
+        .helper_sh("ftruncate 100 /work/nonexistent.txt")
+        .run()
+        .exit(Errno::ENOENT as i32);
+
+    Ok(())
+}
+
+/// Test ftruncate on read-only mount returns EROFS.
+#[apply(gauntlet_test)]
+fn test_ftruncate_readonly_mount(#[case] gauntlet: Gauntlet) -> Result<()> {
+    let gauntlet = gauntlet.with_tmp_bind_mount("/work", MountMode::ReadOnly, |bind| {
+        write(bind.join("file.txt"), "hello world")?;
+        Ok(())
+    });
+
+    gauntlet
+        .helper_sh("ftruncate 5 /work/file.txt")
+        .run()
+        .exit(Errno::EROFS as i32);
+
+    assert_eq!(
+        std::fs::read(gauntlet.bind("/work").join("file.txt"))?.len(),
+        11,
+        "File should remain unmodified on RO mount"
+    );
+
+    Ok(())
+}
+
+// --- fallocate e2e tests ---
+
+/// Test fallocate on a real file in a writable overlay — passes through to kernel.
+#[apply(gauntlet_test)]
+fn test_fallocate_real_file(#[case] gauntlet: Gauntlet) -> Result<()> {
+    let gauntlet = gauntlet.with_basic_tmp_overlay_mount("/work", |overlay| {
+        write(overlay.upper("file.txt"), "hello")?;
+        Ok(())
+    });
+
+    gauntlet
+        .helper_sh("fallocate 4096 /work/file.txt")
+        .run()
+        .ok()
+        .stdout(|o| o.contains("fallocate").contains("ok"));
+
+    let meta = gauntlet.upper("/work", "file.txt").metadata()?;
+    assert!(
+        meta.len() >= 4096,
+        "File should be at least 4096 bytes after fallocate"
+    );
+
+    Ok(())
+}
+
+/// Test fallocate on nonexistent file returns ENOENT.
+#[apply(gauntlet_test)]
+fn test_fallocate_nonexistent_file(#[case] gauntlet: Gauntlet) -> Result<()> {
+    gauntlet
+        .helper_sh("fallocate 4096 /work/nonexistent.txt")
+        .run()
+        .exit(Errno::ENOENT as i32);
+
+    Ok(())
+}
+
+/// Test fallocate on read-only mount returns EROFS.
+#[apply(gauntlet_test)]
+fn test_fallocate_readonly_mount(#[case] gauntlet: Gauntlet) -> Result<()> {
+    let gauntlet = gauntlet.with_tmp_bind_mount("/work", MountMode::ReadOnly, |bind| {
+        write(bind.join("file.txt"), "hello")?;
+        Ok(())
+    });
+
+    gauntlet
+        .helper_sh("fallocate 4096 /work/file.txt")
+        .run()
+        .exit(Errno::EROFS as i32);
+
+    assert_eq!(
+        gauntlet.bind("/work").join("file.txt").metadata()?.len(),
+        5,
+        "File should remain 5 bytes on RO mount"
+    );
+
+    Ok(())
+}
+
 /// Test mkdir/rmdir cycle with opaque markers.
 /// This isolates the behavior observed in the stress test where:
 /// 1. Parent directory exists in LOWER layer

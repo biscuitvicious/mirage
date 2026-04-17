@@ -32,7 +32,8 @@ src/main.rs → src/app.rs (CLI via clap)
 | `VFS` | `tracer/vfs/mod.rs` | Mount stack (`Vec<MountEntry>`), path resolution, CoW. |
 | `MountEntry` | `tracer/vfs/mod.rs` | `host_path`, `guest_path`, `MountMode` (ReadOnly/ReadWrite/WorkDir), `anchor`. |
 | `FsOp` | `tracer/vfs/mod.rs` | Read/Write/Delete/Mkdir/CopyUp/CheckWrite. |
-| `AutoResolveRule` | `tracer/syscalls.rs` | Per-sysno path resolution config (arg idx, dirfd, access, symlink strategy). |
+| `AutoResolvePath` | `tracer/auto_resolve.rs` | Per-sysno automatic path resolution config (path arg idx, dirfd arg idx, fs intent, symlink strategy). |
+| `AutoResolveFd` | `tracer/auto_resolve.rs` | Per-sysno automatic fd resolution config (fd arg idx, fs intent). |
 
 ### Ptrace Model
 
@@ -57,7 +58,7 @@ src/main.rs → src/app.rs (CLI via clap)
 
 ### Syscall Interception
 
-- `syscalls.rs` defines `AutoResolveRule` per syscall (architecture-conditional x86_64 vs aarch64).
+- `auto_resolve.rs` defines `AutoResolvePath`/`AutoResolveFd` per syscall (architecture-conditional x86_64 vs aarch64).
 - Path syscalls resolved at entry, rewritten in scratch memory, host path injected.
 - `setuid`/`setgid` mocked to `getpid` to bypass Android seccomp filters.
 - Ghost stack injection: strings injected at `sp - 1024` to avoid Android's hardened allocator.

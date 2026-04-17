@@ -37,7 +37,7 @@ use crate::tracee::{
 
 use super::{
     ThreadAction,
-    auto_resolve::{AutoResolveConfig, AutoResolvePathRule},
+    auto_resolve::{AutoResolveFd, AutoResolvePath},
     elf::read_elf_interp,
     memory::{
         pack::CommandInvocationPacker,
@@ -46,8 +46,7 @@ use super::{
     process_env::ProcessEnvironment,
     ptrace_ext,
     stats::ProgramStats,
-    vfs::map_to_nix_errno,
-    vfs::{FsOp, ReaddirSessionKey, ResolutionResult, Symlinks, VFS, VfsRef},
+    vfs::{FsOp, ReaddirSessionKey, ResolutionResult, Symlinks, VFS, VfsRef, map_to_nix_errno},
     work_state::{LastEntryStop, MmapInjection, PathRewrite, SyscallSuppression, WorkState},
 };
 
@@ -546,11 +545,11 @@ impl TracedThread {
             return;
         }
 
-        let Some(rule) = AutoResolveConfig::get_path_rule(syscall.no) else {
+        let Some(auto_resolve) = AutoResolvePath::of(chdir) else {
             return;
         };
 
-        let path_ptr = syscall.args[rule.path];
+        let path_ptr = syscall.args[auto_resolve.path];
         if path_ptr != 0
             && let Ok(path_str) = self.tracee.memory.read_string(path_ptr)
         {
@@ -673,29 +672,29 @@ impl TracedThread {
         &mut self,
         syscall: &mut LastEntryStop,
     ) -> anyhow::Result<ControlFlow<()>> {
-        let Some(mut rule) = AutoResolveConfig::get_path_rule(syscall.no) else {
+        let Some(mut auto_resolve) = AutoResolvePath::of(syscall.no) else {
             return Ok(ControlFlow::Continue(()));
         };
 
-        if let Some(intent) = self.get_intent_override(syscall, &rule)? {
-            rule.intent = intent;
+        if let Some(intent) = self.get_intent_override(syscall, &auto_resolve)? {
+            auto_resolve.intent = intent;
         }
 
         if let Some(symlinks) = Self::get_links_override(syscall) {
-            rule.links = symlinks;
+            auto_resolve.links = symlinks;
         }
 
         let regs = self.tracee.registers.load::<EntryStop>()?;
-        self.auto_resolve_path_arg(syscall, rule, &regs)?;
+        self.auto_resolve_path_arg(syscall, auto_resolve, &regs)?;
         Ok(ControlFlow::Continue(()))
     }
 
     fn get_intent_override(
         &self,
         syscall: &LastEntryStop,
-        rule: &AutoResolvePathRule,
+        auto_resolve: &AutoResolvePath,
     ) -> nix::Result<Option<FsOp>> {
-        if rule.intent != FsOp::Read {
+        if auto_resolve.intent != FsOp::Read {
             return Ok(None);
         }
 
@@ -748,12 +747,12 @@ impl TracedThread {
         &mut self,
         syscall: &mut LastEntryStop,
     ) -> anyhow::Result<ControlFlow<()>> {
-        let Some(rule) = AutoResolveConfig::get_fd_rule(syscall.no) else {
+        let Some(auto_resolve) = AutoResolveFd::of(syscall.no) else {
             return Ok(ControlFlow::Continue(()));
         };
 
         let regs = self.tracee.registers.load::<EntryStop>()?;
-        self.auto_resolve_fd_arg(syscall, rule, &regs)
+        self.auto_resolve_fd_arg(syscall, auto_resolve, &regs)
     }
 
     fn try_rename(&mut self, syscall: &mut LastEntryStop) -> anyhow::Result<ControlFlow<()>> {
@@ -1442,24 +1441,27 @@ impl TracedThread {
     pub fn auto_resolve_path_arg(
         &self,
         syscall: &mut LastEntryStop,
-        mut rule: AutoResolvePathRule,
+        mut auto_resolve: AutoResolvePath,
         regs: &Registers<EntryStop>,
     ) -> anyhow::Result<()> {
-        let path_ptr = regs.syscall.args[rule.path];
+        let path_ptr = regs.syscall.args[auto_resolve.path];
         if path_ptr == 0 {
             debug!(
-                rule.path,
+                auto_resolve.path,
                 "Null path ptr for auto-resolve; skipping injection"
             );
+
             return Ok(());
         }
 
+        // Empty path: Pass through to the kernel, which will reject it with ENOENT
         let original_path = self.tracee.memory.read_string(path_ptr)?;
         if original_path.is_empty() {
             debug!(
-                rule.path,
+                auto_resolve.path,
                 "Empty path ptr for auto-resolve; skipping injection"
             );
+
             return Ok(());
         }
 
@@ -1480,13 +1482,16 @@ impl TracedThread {
             let mode = regs.syscall.args[2];
             if (mode & libc::W_OK as u64) != 0 {
                 debug!("Using CheckWrite for {} W_OK check", syscall.no);
-                rule.intent = FsOp::CheckWrite;
+                auto_resolve.intent = FsOp::CheckWrite;
             }
         }
 
-        info!(?original_path, "Rewriting path of arg[{}]", rule.path);
+        info!(
+            ?original_path,
+            "Rewriting path of arg[{}]", auto_resolve.path
+        );
 
-        let dirfd = rule.dirfd.map(|idx| regs.syscall.args[idx] as i32);
+        let dirfd = auto_resolve.dirfd.map(|idx| regs.syscall.args[idx] as i32);
 
         let guest_path = match self.resolve_guest_path(&original_path, dirfd) {
             Ok(p) => p,
@@ -1502,7 +1507,7 @@ impl TracedThread {
             }
         };
 
-        if rule.intent == FsOp::Delete
+        if auto_resolve.intent == FsOp::Delete
             && (self.vfs.is_path_mount_point(&guest_path)
                 || self.vfs.is_ancestor_of_mount(&guest_path))
         {
@@ -1514,9 +1519,12 @@ impl TracedThread {
             return Ok(());
         }
 
-        let resolved =
-            self.vfs
-                .resolve(&guest_path, rule.intent, rule.links, &self.env.borrow().cwd);
+        let resolved = self.vfs.resolve(
+            &guest_path,
+            auto_resolve.intent,
+            auto_resolve.links,
+            &self.env.borrow().cwd,
+        );
 
         let resolved = match resolved {
             Ok(r) => r,
@@ -1528,7 +1536,7 @@ impl TracedThread {
             }
         };
 
-        if rule.intent == FsOp::CheckWrite {
+        if auto_resolve.intent == FsOp::CheckWrite {
             #[cfg(target_arch = "x86_64")]
             let mode = if syscall.no == access {
                 regs.syscall.args[1]
@@ -1647,10 +1655,10 @@ impl TracedThread {
                 let allocation = self.allocate_scratch_memory(syscall, bytes.len())?;
 
                 self.tracee.memory.write_bytes(allocation.addr(), &bytes)?;
-                regs.with(|r| r.syscall.args[rule.path] = allocation.addr())?;
+                regs.with(|r| r.syscall.args[auto_resolve.path] = allocation.addr())?;
 
                 syscall.pending_path_rewrite = Some(PathRewrite {
-                    arg_idx: rule.path,
+                    arg_idx: auto_resolve.path,
                     original_guest_path: PathBuf::from(&original_path),
                     resolved_guest_path: guest_path.clone(),
                     host_path: resolved.host_path.clone(),
@@ -1663,14 +1671,14 @@ impl TracedThread {
                     resolved_path = ?resolved.host_path,
                     address = %util::fmt::Hex(allocation.addr()),
                     "Path at args[{}] auto-rewritten",
-                    rule.path
+                    auto_resolve.path
                 );
             } else {
                 trace!(
                     syscall = %syscall.no,
                     path = ?resolved.host_path,
                     "Path at args[{}] unchanged, skipping rewrite",
-                    rule.path
+                    auto_resolve.path
                 );
             }
 
@@ -1697,10 +1705,10 @@ impl TracedThread {
     pub fn auto_resolve_fd_arg(
         &mut self,
         syscall: &mut LastEntryStop,
-        rule: super::auto_resolve::AutoResolveFdRule,
+        auto_resolve: AutoResolveFd,
         regs: &Registers<EntryStop>,
     ) -> anyhow::Result<ControlFlow<()>> {
-        let fd = regs.syscall.args[rule.fd];
+        let fd = regs.syscall.args[auto_resolve.fd];
 
         let env = self.env.borrow();
         let guest_path = env.fd_paths.get(&fd).cloned();
@@ -1712,9 +1720,10 @@ impl TracedThread {
                 syscall = %syscall.no,
                 fd,
                 virtual_path = ?guest_path,
-                intent = ?rule.intent,
+                intent = ?auto_resolve.intent,
                 "Synthetic FD: suppressing with EBUSY (virtual mount point)"
             );
+
             syscall.suppress(Err(Errno::EBUSY), regs)?;
             return Ok(ControlFlow::Break(()));
         }
@@ -1728,11 +1737,12 @@ impl TracedThread {
                 ?path,
                 "Real FD on mount point: suppressing with EBUSY"
             );
+
             syscall.suppress(Err(Errno::EBUSY), regs)?;
             return Ok(ControlFlow::Break(()));
         }
 
-        if rule.intent.is_write()
+        if auto_resolve.intent.is_write()
             && let Some(ref path) = guest_path
             && self.vfs.is_mount_stack_read_only(path)
         {
@@ -1740,9 +1750,10 @@ impl TracedThread {
                 syscall = %syscall.no,
                 fd,
                 ?path,
-                intent = ?rule.intent,
+                intent = ?auto_resolve.intent,
                 "Real FD on read-only mount with write intent: suppressing with EROFS"
             );
+
             syscall.suppress(Err(Errno::EROFS), regs)?;
             return Ok(ControlFlow::Break(()));
         }

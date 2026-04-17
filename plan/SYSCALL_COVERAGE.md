@@ -29,14 +29,16 @@
 - [x] `setuid`/`setgid` — mocked (SECCOMP_RET_ERRNO(0))
 - [x] `execveat` — in BPF filter but no handler (should share execve logic)
 - [x] `fchmod` — fd-based, synthetic fd → EBUSY, real fd → passthrough to kernel
+- [x] `fchown` — fd-based, synthetic fd → EBUSY, mount point → EBUSY, RO mount → EROFS
+- [x] `ftruncate` — fd-based, synthetic fd → EBUSY, RO mount → EROFS, real fd → passthrough
+- [x] `fallocate` — fd-based, synthetic fd → EBUSY, RO mount → EROFS, real fd → passthrough
 
 ## Partially Covered
-- [ ] `fchown` — missing fd-based variant (chown/fchownat done)
 - [ ] `lchown` — missing entirely (would need Leave symlinks)
-- [ ] `futimens` — missing fd-based variant (utimensat done)
+- [ ] `futimens` — missing fd-based variant (utimensat done; Sysno not in syscalls crate)
 
 ## Filesystem (Not Started)
-- [ ] `truncate`/`ftruncate` — CoW semantics, mount boundary enforcement
+- [ ] `truncate` — path-based truncate (ftruncate done)
 - [ ] `link`/`linkat` — path virtualization, cross-mount validation
 - [ ] `mknod`/`mknodat` — device escape prevention
 

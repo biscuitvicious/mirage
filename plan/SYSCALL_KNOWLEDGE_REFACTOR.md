@@ -1,26 +1,26 @@
 # TracedSyscall Refactor Plan
 
-## Status: Deferred (post-seccomp migration)
+## Status: Partially superseded by auto_resolve DSL refactor
 
-This refactor is independent of the seccomp migration and will be implemented after all seccomp phases are complete. It may be pulled forward if it directly aids seccomp handler logic.
+The auto_resolve module (`src/tracer/auto_resolve.rs`) has been restructured with a declarative DSL (`[syscalls] * Rule + [syscalls] * Rule`) that addresses several of this plan's goals (single source of truth, testable in isolation, data-driven configuration). Handler logic has moved from `hypervisor.rs` to `TracedThread` in `thread.rs`. The remaining ideas in this plan (enum-based dispatch, unifying path/fd/special handlers under one `TracedSyscall` type) are still applicable but would build on top of the current DSL rather than replace it.
 
 ---
 
 ## Goal
 
-Move all syscall-specific knowledge out of `src/tracer/hypervisor.rs` into self-describing structs/enums in `src/tracer/syscalls.rs`. Eliminate the `AutoResolveConfig` map. Each intercepted syscall is a `const` that fully describes its structure and behavior.
+Move all syscall-specific knowledge out of handler code into self-describing data structures. Each intercepted syscall should be fully described by its rule configuration, with handlers driven by that data rather than scattered `if sysno == X` branches.
 
 ---
 
 ## Current Problem
 
-`hypervisor.rs` is ~2400 lines. Syscall-specific knowledge is scattered across:
-- `AutoResolveConfig` static map (arg indices, dirfd, access mode, symlink behavior)
-- `handle_syscall_entry()` (open flag checks, symlink rule overrides, per-syscall conditional logic)
-- `handle_syscall_exit()` (FD tracking, stat buffer pointers, getdents state)
-- `determine_symlink_rule()` (AT_SYMLINK_NOFOLLOW flag checks)
+Handler code lives in `src/tracer/thread.rs` (on `TracedThread`). Syscall-specific knowledge is split across:
+- `AutoResolveMapping` in `auto_resolve.rs` — declarative DSL mapping syscalls to path/fd rules (arg indices, dirfd, intent, symlink behavior)
+- `handle_syscall_entry_stop()` in `thread.rs` — the `try_*` method chain dispatches to handlers
+- `auto_resolve_path_arg()` in `thread.rs` — open flag checks, symlink handling overrides (via `get_intent_override()`, `get_links_override()`)
+- `handle_syscall_exit_stop()` in `thread.rs` — FD tracking, stat buffer inode rewriting, getdents merging
 
-Adding a new syscall requires touching 4+ locations. The handler code is full of `if sysno == X` branches that should be data-driven.
+Adding a new path/fd syscall now requires touching fewer locations (rule in `auto_resolve.rs` + BPF filter in `seccomp.rs` + handler if behavior is non-standard), but special-case syscalls (rename, chdir, getdents, execve, fstat) still have dedicated `try_*` methods with inline `sysno` checks.
 
 ---
 
@@ -68,10 +68,13 @@ pub enum WriteIntentCheck {
 
 ### FdOpSyscall — FD-carrying syscalls
 
+Note: The current `AutoResolveFd` includes an `intent: FsOp` field used for mount-point EBUSY and read-only mount EROFS suppression. This plan's `FdOpSyscall` would need to include that field.
+
 ```rust
 #[derive(Clone, Copy, Debug)]
 pub struct FdOpSyscall {
     pub fd_arg: usize,
+    pub intent: FsOp,
     pub needs_exit: bool,
 }
 ```
@@ -99,7 +102,7 @@ pub const OPENAT: SyscallEntry = SyscallEntry {
 
 pub const CLOSE: SyscallEntry = SyscallEntry {
     sysno: Sysno::close,
-    kind: TracedSyscall::FdOp(FdOpSyscall { fd_arg: 0, needs_exit: true }),
+    kind: TracedSyscall::FdOp(FdOpSyscall { fd_arg: 0, intent: FsOp::Read, needs_exit: true }),
 };
 
 // ... etc for all ~45 syscalls
@@ -130,15 +133,18 @@ static SYSCALL_TABLE: LazyLock<HashMap<Sysno, &'static SyscallEntry>> = LazyLock
 
 ### Handler Changes
 
-Instead of:
+The current handler chain in `thread.rs` uses a sequence of `try_*` methods:
+
 ```rust
-if let Some(mut rule) = AutoResolveConfig::get(sysno) {
-    // 20 lines of flag checking and access mode upgrading
-    Self::auto_resolve_path_args(vfs, process, sysno, rule, &entry_regs)?;
-}
+if self.try_chdir_virtual_ancestor(syscall)?.is_break() { return Ok(()); }
+if self.try_path_virtualization(syscall)?.is_break() { return Ok(()); }
+if self.try_fd_virtualization(syscall)?.is_break() { return Ok(()); }
+if self.try_rename(syscall)?.is_break() { return Ok(()); }
+// ... etc
 ```
 
-The handler becomes:
+Under this plan, dispatch would be driven by the `TracedSyscall` enum:
+
 ```rust
 let entry = match SyscallEntry::lookup(sysno) {
     Some(e) => e,
@@ -157,7 +163,7 @@ match &entry.kind {
 }
 ```
 
-The `PathOpSyscall` methods `resolve_access()` and `resolve_symlinks()` encapsulate the dynamic flag checks (O_WRONLY, AT_SYMLINK_NOFOLLOW) that currently live inline in the handler.
+The `PathOpSyscall` methods `resolve_access()` and `resolve_symlinks()` encapsulate the dynamic flag checks (O_WRONLY, AT_SYMLINK_NOFOLLOW) that currently live in `get_intent_override()` and `get_links_override()`.
 
 ---
 
@@ -166,7 +172,7 @@ The `PathOpSyscall` methods `resolve_access()` and `resolve_symlinks()` encapsul
 1. **Single source of truth** for each syscall's structure
 2. **Data-driven dispatch** replaces scattered `if sysno == X` branches
 3. **Easy to add syscalls** — one const + one match arm
-4. **Clear separation** between "what is this syscall" (syscalls.rs) and "how do we handle it" (hypervisor.rs)
+4. **Clear separation** between "what is this syscall" (data) and "how do we handle it" (handlers)
 5. **Testable in isolation** — syscall table entries can be unit-tested
 6. **BPF filter generation** — the same table can drive seccomp-bpf program generation
 
@@ -174,14 +180,13 @@ The `PathOpSyscall` methods `resolve_access()` and `resolve_symlinks()` encapsul
 
 ## What Gets Removed
 
-- `AutoResolveConfig` and `AutoResolveRule` structs
-- `AUTO_RESOLVE_RULES` static
-- `determine_symlink_rule()` function
-- All `if sysno == X` structural checks in hypervisor.rs
-- The two-stage (read flags → upgrade access) pattern in `handle_syscall_entry`
+- `AutoResolveMapping`, `AutoResolvePath` and `AutoResolveFd` structs (replaced by `TracedSyscall` variants)
+- `get_links_override()` and `get_intent_override()` functions (absorbed into `PathOpSyscall` methods)
+- All `if sysno == X` structural checks in handler code
+- The two-stage (read flags → upgrade access) pattern in `auto_resolve_path_arg`
 
 ## What Stays
 
-- `handle_syscall_entry()` and `handle_syscall_exit()` — but significantly slimmer
 - All VFS resolution logic — unchanged
 - All process state management — unchanged
+- The `try_*` handler methods — but simplified by data-driven dispatch

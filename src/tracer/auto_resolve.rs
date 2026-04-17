@@ -1,187 +1,292 @@
-use std::sync::OnceLock;
-use std::{collections::HashMap, iter::repeat};
+use std::{
+    collections::HashMap,
+    ops::{Add, AddAssign, Mul},
+    sync::LazyLock,
+};
 
 use syscalls::Sysno::{self, *};
 
-use crate::tracer::vfs::FsOp;
-use crate::tracer::vfs::Symlinks;
+use crate::tracer::vfs::{FsOp, Symlinks};
 
-#[derive(Debug, Clone)]
-pub struct AutoResolveConfig;
+// allowing this clippy lint so we can maintain a homogenous indentation:
+//
+// mapping = mapping // <- yes, I know, but it keeps everything visually in line below
+//   + [fchmodat] * AutoResolvePath
+//   + [fchownat] * AutoResolvePath
+//   + etc...
+#[allow(clippy::assign_op_pattern)]
+static AUTO_RESOLVE_MAPPING: LazyLock<AutoResolveMapping> = LazyLock::new(|| {
+    let mut mapping: AutoResolveMapping = AutoResolveMapping::new();
 
-impl AutoResolveConfig {
-    pub fn get_path_rule(syscall: Sysno) -> Option<AutoResolvePathRule> {
-        static GLOBAL_PATH_RULE_CONFIG: OnceLock<HashMap<Sysno, AutoResolvePathRule>> =
-            OnceLock::new();
+    mapping = mapping
+        + [fchmodat, fchownat, utimensat]
+            * AutoResolvePath {
+                path: 1,
+                dirfd: Some(0),
+                intent: FsOp::Write,
+                links: Symlinks::Follow,
+            }
+        + [mkdirat]
+            * AutoResolvePath {
+                path: 1,
+                dirfd: Some(0),
+                intent: FsOp::Mkdir,
+                links: Symlinks::Leave,
+            }
+        + [unlinkat]
+            * AutoResolvePath {
+                path: 1,
+                dirfd: Some(0),
+                intent: FsOp::Delete,
+                links: Symlinks::Leave,
+            }
+        + [symlinkat]
+            * AutoResolvePath {
+                path: 2,
+                dirfd: Some(1),
+                intent: FsOp::Write,
+                links: Symlinks::Leave,
+            };
 
-        GLOBAL_PATH_RULE_CONFIG
-            .get_or_init(|| {
-                let mut rules: HashMap<Sysno, AutoResolvePathRule> = HashMap::new();
-
-                rules.extend([fchmodat, fchownat, utimensat].into_iter().zip(repeat(
-                    AutoResolvePathRule {
-                        path: 1,
-                        dirfd: Some(0),
-                        intent: FsOp::Write,
-                        links: Symlinks::Follow,
-                    },
-                )));
-                rules.extend([mkdirat].into_iter().zip(repeat(AutoResolvePathRule {
-                    path: 1,
-                    dirfd: Some(0),
-                    intent: FsOp::Mkdir,
+    #[cfg(target_arch = "x86_64")]
+    {
+        mapping = mapping
+            + [open, stat, chdir, access, statfs]
+                * AutoResolvePath {
+                    path: 0,
+                    dirfd: None,
+                    intent: FsOp::Read,
+                    links: Symlinks::Follow,
+                }
+            + [chmod, chown, creat]
+                * AutoResolvePath {
+                    path: 0,
+                    dirfd: None,
+                    intent: FsOp::Write,
+                    links: Symlinks::Follow,
+                }
+            + [lstat, readlink]
+                * AutoResolvePath {
+                    path: 0,
+                    dirfd: None,
+                    intent: FsOp::Read,
                     links: Symlinks::Leave,
-                })));
-                rules.extend([unlinkat].into_iter().zip(repeat(AutoResolvePathRule {
+                }
+            + [openat, openat2, faccessat, faccessat2, statx]
+                * AutoResolvePath {
                     path: 1,
                     dirfd: Some(0),
+                    intent: FsOp::Read,
+                    links: Symlinks::Follow,
+                }
+            + [newfstatat, readlinkat]
+                * AutoResolvePath {
+                    path: 1,
+                    dirfd: Some(0),
+                    intent: FsOp::Read,
+                    links: Symlinks::Leave,
+                }
+            + [mkdir]
+                * AutoResolvePath {
+                    path: 0,
+                    dirfd: None,
+                    intent: FsOp::Mkdir,
+                    links: Symlinks::Follow,
+                }
+            + [rmdir]
+                * AutoResolvePath {
+                    path: 0,
+                    dirfd: None,
                     intent: FsOp::Delete,
                     links: Symlinks::Leave,
-                })));
-                rules.extend([symlinkat].into_iter().zip(repeat(AutoResolvePathRule {
-                    path: 2,
-                    dirfd: Some(1),
+                }
+            + [unlink]
+                * AutoResolvePath {
+                    path: 0,
+                    dirfd: None,
+                    intent: FsOp::Delete,
+                    links: Symlinks::Leave,
+                }
+            + [symlink]
+                * AutoResolvePath {
+                    path: 1,
+                    dirfd: None,
                     intent: FsOp::Write,
                     links: Symlinks::Leave,
-                })));
-
-                #[cfg(target_arch = "x86_64")]
-                {
-                    rules.extend([open, stat, chdir, access, statfs].into_iter().zip(repeat(
-                        AutoResolvePathRule {
-                            path: 0,
-                            dirfd: None,
-                            intent: FsOp::Read,
-                            links: Symlinks::Follow,
-                        },
-                    )));
-                    rules.extend([chmod, chown, creat].into_iter().zip(repeat(
-                        AutoResolvePathRule {
-                            path: 0,
-                            dirfd: None,
-                            intent: FsOp::Write,
-                            links: Symlinks::Follow,
-                        },
-                    )));
-                    rules.extend(
-                        [lstat, readlink]
-                            .into_iter()
-                            .zip(repeat(AutoResolvePathRule {
-                                path: 0,
-                                dirfd: None,
-                                intent: FsOp::Read,
-                                links: Symlinks::Leave,
-                            })),
-                    );
-                    rules.extend(
-                        [openat, openat2, faccessat, faccessat2, statx]
-                            .into_iter()
-                            .zip(repeat(AutoResolvePathRule {
-                                path: 1,
-                                dirfd: Some(0),
-                                intent: FsOp::Read,
-                                links: Symlinks::Follow,
-                            })),
-                    );
-                    rules.extend([newfstatat, readlinkat].into_iter().zip(repeat(
-                        AutoResolvePathRule {
-                            path: 1,
-                            dirfd: Some(0),
-                            intent: FsOp::Read,
-                            links: Symlinks::Leave,
-                        },
-                    )));
-                    rules.extend([mkdir].into_iter().zip(repeat(AutoResolvePathRule {
-                        path: 0,
-                        dirfd: None,
-                        intent: FsOp::Mkdir,
-                        links: Symlinks::Follow,
-                    })));
-                    rules.extend([rmdir].into_iter().zip(repeat(AutoResolvePathRule {
-                        path: 0,
-                        dirfd: None,
-                        intent: FsOp::Delete,
-                        links: Symlinks::Leave,
-                    })));
-                    rules.extend([unlink].into_iter().zip(repeat(AutoResolvePathRule {
-                        path: 0,
-                        dirfd: None,
-                        intent: FsOp::Delete,
-                        links: Symlinks::Leave,
-                    })));
-                    rules.extend([symlink].into_iter().zip(repeat(AutoResolvePathRule {
-                        path: 1,
-                        dirfd: None,
-                        intent: FsOp::Write,
-                        links: Symlinks::Leave,
-                    })));
-                }
-
-                #[cfg(target_arch = "aarch64")]
-                {
-                    rules.extend([chdir, statfs].into_iter().zip(repeat(AutoResolvePathRule {
-                        path: 0,
-                        dirfd: None,
-                        intent: FsOp::Read,
-                        links: Symlinks::Follow,
-                    })));
-                    rules.extend(
-                        [openat, openat2, faccessat, faccessat2]
-                            .into_iter()
-                            .zip(repeat(AutoResolvePathRule {
-                                path: 1,
-                                dirfd: Some(0),
-                                intent: FsOp::Read,
-                                links: Symlinks::Follow,
-                            })),
-                    );
-                    rules.extend([readlinkat, fstatat, statx].into_iter().zip(repeat(
-                        AutoResolvePathRule {
-                            path: 1,
-                            dirfd: Some(0),
-                            intent: FsOp::Read,
-                            links: Symlinks::Leave,
-                        },
-                    )));
-                }
-
-                rules
-            })
-            .get(&syscall)
-            .cloned()
+                };
     }
 
-    pub fn get_fd_rule(syscall: Sysno) -> Option<AutoResolveFdRule> {
-        static GLOBAL_FD_RULE_CONFIG: OnceLock<HashMap<Sysno, AutoResolveFdRule>> = OnceLock::new();
+    #[cfg(target_arch = "aarch64")]
+    {
+        mapping = mapping
+            + [chdir, statfs]
+                * AutoResolvePath {
+                    path: 0,
+                    dirfd: None,
+                    intent: FsOp::Read,
+                    links: Symlinks::Follow,
+                }
+            + [openat, openat2, faccessat, faccessat2]
+                * AutoResolvePath {
+                    path: 1,
+                    dirfd: Some(0),
+                    intent: FsOp::Read,
+                    links: Symlinks::Follow,
+                }
+            + [readlinkat, fstatat, statx]
+                * AutoResolvePath {
+                    path: 1,
+                    dirfd: Some(0),
+                    intent: FsOp::Read,
+                    links: Symlinks::Leave,
+                };
+    }
 
-        GLOBAL_FD_RULE_CONFIG
-            .get_or_init(|| {
-                let mut rules: HashMap<Sysno, AutoResolveFdRule> = HashMap::new();
+    mapping = mapping
+        + [fchmod, fchown, ftruncate, fallocate]
+            * AutoResolveFd {
+                fd: 0,
+                intent: FsOp::Write,
+            };
 
-                rules.extend([fchmod].into_iter().zip(repeat(AutoResolveFdRule {
-                    fd: 0,
-                    intent: FsOp::Write,
-                })));
+    mapping
+});
 
-                rules
-            })
-            .get(&syscall)
-            .cloned()
+impl<const N: usize> Mul<AutoResolvePath> for [Sysno; N] {
+    type Output = AutoResolveMapping;
+
+    fn mul(self, resolve_path: AutoResolvePath) -> AutoResolveMapping {
+        AutoResolveMapping {
+            path_mapping: self
+                .into_iter()
+                .map(|sysno| (sysno, resolve_path))
+                .collect(),
+            fd_mapping: HashMap::new(),
+        }
+    }
+}
+
+impl<const N: usize> Mul<AutoResolveFd> for [Sysno; N] {
+    type Output = AutoResolveMapping;
+
+    fn mul(self, resolve_fd: AutoResolveFd) -> AutoResolveMapping {
+        AutoResolveMapping {
+            path_mapping: HashMap::new(),
+            fd_mapping: self.into_iter().map(|sysno| (sysno, resolve_fd)).collect(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub struct AutoResolveMapping {
+    path_mapping: HashMap<Sysno, AutoResolvePath>,
+    fd_mapping: HashMap<Sysno, AutoResolveFd>,
+}
+
+impl Add for AutoResolveMapping {
+    type Output = Self;
+
+    fn add(self, rhs: Self) -> Self {
+        let mut config = self;
+        config += rhs;
+        config
+    }
+}
+
+impl AddAssign for AutoResolveMapping {
+    fn add_assign(&mut self, rhs: Self) {
+        self.path_mapping.extend(rhs.path_mapping.clone());
+        self.fd_mapping.extend(rhs.fd_mapping.clone());
+    }
+}
+
+impl AutoResolveMapping {
+    fn new() -> Self {
+        Self {
+            path_mapping: HashMap::new(),
+            fd_mapping: HashMap::new(),
+        }
     }
 }
 
 #[derive(Debug, Copy, Clone, Eq, PartialEq, Hash)]
-pub struct AutoResolvePathRule {
+pub struct AutoResolvePath {
     pub path: usize,
     pub dirfd: Option<usize>,
     pub intent: FsOp,
     pub links: Symlinks,
 }
 
+impl AutoResolvePath {
+    pub fn of(sysno: Sysno) -> Option<Self> {
+        AUTO_RESOLVE_MAPPING.path_mapping.get(&sysno).cloned()
+    }
+
+    pub fn path(&mut self, idx: usize) -> &mut Self {
+        self.path = idx;
+        self
+    }
+
+    pub fn dirfd(&mut self, idx: usize) -> &mut Self {
+        self.dirfd = Some(idx);
+        self
+    }
+
+    pub fn intent(&mut self, op: FsOp) -> &mut Self {
+        self.intent = op;
+        self
+    }
+
+    pub fn read_intent(&mut self) -> &mut Self {
+        self.intent(FsOp::Read)
+    }
+
+    pub fn write_intent(&mut self) -> &mut Self {
+        self.intent(FsOp::Write)
+    }
+
+    pub fn links(&mut self, links: Symlinks) -> &mut Self {
+        self.links = links;
+        self
+    }
+
+    pub fn follow_links(&mut self) -> &mut Self {
+        self.links(Symlinks::Follow)
+    }
+
+    pub fn leave_links(&mut self) -> &mut Self {
+        self.links(Symlinks::Leave)
+    }
+}
+
 #[derive(Debug, Copy, Clone, Eq, PartialEq, Hash)]
-pub struct AutoResolveFdRule {
+pub struct AutoResolveFd {
     pub fd: usize,
     pub intent: FsOp,
+}
+
+impl AutoResolveFd {
+    pub fn of(sysno: Sysno) -> Option<Self> {
+        AUTO_RESOLVE_MAPPING.fd_mapping.get(&sysno).cloned()
+    }
+
+    pub fn fd(&mut self, fd: usize) -> &mut Self {
+        self.fd = fd;
+        self
+    }
+
+    pub fn intent(&mut self, op: FsOp) -> &mut Self {
+        self.intent = op;
+        self
+    }
+
+    pub fn read_intent(&mut self) -> &mut Self {
+        self.intent(FsOp::Read)
+    }
+
+    pub fn write_intent(&mut self) -> &mut Self {
+        self.intent(FsOp::Write)
+    }
 }
 
 #[cfg(test)]
@@ -190,41 +295,40 @@ mod tests {
 
     #[test]
     fn test_auto_resolve_returns_none_for_unhandled_syscalls() {
-        assert!(AutoResolveConfig::get_path_rule(Sysno::write).is_none());
-        assert!(AutoResolveConfig::get_path_rule(Sysno::read).is_none());
-        assert!(AutoResolveConfig::get_path_rule(Sysno::close).is_none());
-        assert!(AutoResolveConfig::get_path_rule(Sysno::mmap).is_none());
-        assert!(AutoResolveConfig::get_path_rule(Sysno::brk).is_none());
-        assert!(AutoResolveConfig::get_path_rule(Sysno::execve).is_none());
-        assert!(AutoResolveConfig::get_path_rule(Sysno::getpid).is_none());
-        assert!(AutoResolveConfig::get_path_rule(Sysno::ioctl).is_none());
+        assert!(AutoResolvePath::of(Sysno::write).is_none());
+        assert!(AutoResolvePath::of(Sysno::read).is_none());
+        assert!(AutoResolvePath::of(Sysno::close).is_none());
+        assert!(AutoResolvePath::of(Sysno::mmap).is_none());
+        assert!(AutoResolvePath::of(Sysno::brk).is_none());
+        assert!(AutoResolvePath::of(Sysno::execve).is_none());
+        assert!(AutoResolvePath::of(Sysno::getpid).is_none());
+        assert!(AutoResolvePath::of(Sysno::ioctl).is_none());
     }
 
     #[test]
     fn test_openat_is_read_by_default() {
-        let rule =
-            AutoResolveConfig::get_path_rule(Sysno::openat).expect("openat should be configured");
-        assert_eq!(rule.path, 1);
-        assert_eq!(rule.intent, FsOp::Read);
-        assert_eq!(rule.links, Symlinks::Follow);
+        let auto_resolve = AutoResolvePath::of(Sysno::openat).expect("openat should be configured");
+        assert_eq!(auto_resolve.path, 1);
+        assert_eq!(auto_resolve.intent, FsOp::Read);
+        assert_eq!(auto_resolve.links, Symlinks::Follow);
     }
 
     #[test]
     fn test_openat2_is_read_by_default() {
-        let rule =
-            AutoResolveConfig::get_path_rule(Sysno::openat2).expect("openat2 should be configured");
-        assert_eq!(rule.path, 1);
-        assert_eq!(rule.intent, FsOp::Read);
+        let auto_resolve =
+            AutoResolvePath::of(Sysno::openat2).expect("openat2 should be configured");
+        assert_eq!(auto_resolve.path, 1);
+        assert_eq!(auto_resolve.intent, FsOp::Read);
     }
 
     #[test]
     fn test_unlinkat_is_delete() {
-        let rule = AutoResolveConfig::get_path_rule(Sysno::unlinkat)
-            .expect("unlinkat should be configured");
-        assert_eq!(rule.path, 1);
-        assert_eq!(rule.intent, FsOp::Delete);
+        let auto_resolve =
+            AutoResolvePath::of(Sysno::unlinkat).expect("unlinkat should be configured");
+        assert_eq!(auto_resolve.path, 1);
+        assert_eq!(auto_resolve.intent, FsOp::Delete);
         assert_eq!(
-            rule.links,
+            auto_resolve.links,
             Symlinks::Leave,
             "unlinkat should not follow symlinks"
         );
@@ -232,12 +336,12 @@ mod tests {
 
     #[test]
     fn test_symlinkat_targets_arg_2_with_write() {
-        let rule = AutoResolveConfig::get_path_rule(Sysno::symlinkat)
-            .expect("symlinkat should be configured");
-        assert_eq!(rule.path, 2, "symlinkat link path is arg[2]");
-        assert_eq!(rule.intent, FsOp::Write);
+        let auto_resolve =
+            AutoResolvePath::of(Sysno::symlinkat).expect("symlinkat should be configured");
+        assert_eq!(auto_resolve.path, 2, "symlinkat link path is arg[2]");
+        assert_eq!(auto_resolve.intent, FsOp::Write);
         assert_eq!(
-            rule.links,
+            auto_resolve.links,
             Symlinks::Leave,
             "symlinkat creates a link, don't follow"
         );
@@ -245,21 +349,21 @@ mod tests {
 
     #[test]
     fn test_mkdirat_is_mkdir() {
-        let rule =
-            AutoResolveConfig::get_path_rule(Sysno::mkdirat).expect("mkdirat should be configured");
-        assert_eq!(rule.path, 1);
-        assert_eq!(rule.intent, FsOp::Mkdir);
-        assert_eq!(rule.links, Symlinks::Leave);
+        let auto_resolve =
+            AutoResolvePath::of(Sysno::mkdirat).expect("mkdirat should be configured");
+        assert_eq!(auto_resolve.path, 1);
+        assert_eq!(auto_resolve.intent, FsOp::Mkdir);
+        assert_eq!(auto_resolve.links, Symlinks::Leave);
     }
 
     #[test]
     fn test_readlinkat_leaves_symlinks() {
-        let rule = AutoResolveConfig::get_path_rule(Sysno::readlinkat)
-            .expect("readlinkat should be configured");
-        assert_eq!(rule.path, 1);
-        assert_eq!(rule.intent, FsOp::Read);
+        let auto_resolve =
+            AutoResolvePath::of(Sysno::readlinkat).expect("readlinkat should be configured");
+        assert_eq!(auto_resolve.path, 1);
+        assert_eq!(auto_resolve.intent, FsOp::Read);
         assert_eq!(
-            rule.links,
+            auto_resolve.links,
             Symlinks::Leave,
             "readlinkat reads the link itself"
         );
@@ -267,38 +371,36 @@ mod tests {
 
     #[test]
     fn test_chdir_follows_symlinks() {
-        let rule =
-            AutoResolveConfig::get_path_rule(Sysno::chdir).expect("chdir should be configured");
-        assert_eq!(rule.path, 0);
-        assert_eq!(rule.intent, FsOp::Read);
-        assert_eq!(rule.links, Symlinks::Follow);
+        let auto_resolve = AutoResolvePath::of(Sysno::chdir).expect("chdir should be configured");
+        assert_eq!(auto_resolve.path, 0);
+        assert_eq!(auto_resolve.intent, FsOp::Read);
+        assert_eq!(auto_resolve.links, Symlinks::Follow);
     }
 
     #[test]
     fn test_statx_is_read() {
-        let rule =
-            AutoResolveConfig::get_path_rule(Sysno::statx).expect("statx should be configured");
-        assert_eq!(rule.path, 1);
-        assert_eq!(rule.intent, FsOp::Read);
+        let auto_resolve = AutoResolvePath::of(Sysno::statx).expect("statx should be configured");
+        assert_eq!(auto_resolve.path, 1);
+        assert_eq!(auto_resolve.intent, FsOp::Read);
     }
 
     #[test]
     fn test_faccessat_variants() {
         for sysno in [Sysno::faccessat, Sysno::faccessat2] {
-            let rule = AutoResolveConfig::get_path_rule(sysno)
+            let auto_resolve = AutoResolvePath::of(sysno)
                 .unwrap_or_else(|| panic!("{:?} should be configured", sysno));
-            assert_eq!(rule.path, 1);
-            assert_eq!(rule.intent, FsOp::Read);
-            assert_eq!(rule.links, Symlinks::Follow);
+            assert_eq!(auto_resolve.path, 1);
+            assert_eq!(auto_resolve.intent, FsOp::Read);
+            assert_eq!(auto_resolve.links, Symlinks::Follow);
         }
     }
 
     #[test]
     fn test_fchmodat_is_write() {
-        let rule = AutoResolveConfig::get_path_rule(Sysno::fchmodat)
-            .expect("fchmodat should be configured");
-        assert_eq!(rule.path, 1);
-        assert_eq!(rule.intent, FsOp::Write);
+        let auto_resolve =
+            AutoResolvePath::of(Sysno::fchmodat).expect("fchmodat should be configured");
+        assert_eq!(auto_resolve.path, 1);
+        assert_eq!(auto_resolve.intent, FsOp::Write);
     }
 
     // x86_64-specific legacy syscalls
@@ -308,95 +410,117 @@ mod tests {
 
         #[test]
         fn test_legacy_open() {
-            let rule =
-                AutoResolveConfig::get_path_rule(Sysno::open).expect("open should be configured");
-            assert_eq!(rule.path, 0);
-            assert_eq!(rule.intent, FsOp::Read);
+            let auto_resolve = AutoResolvePath::of(Sysno::open).expect("open should be configured");
+            assert_eq!(auto_resolve.path, 0);
+            assert_eq!(auto_resolve.intent, FsOp::Read);
         }
 
         #[test]
         fn test_legacy_stat() {
-            let rule =
-                AutoResolveConfig::get_path_rule(Sysno::stat).expect("stat should be configured");
-            assert_eq!(rule.path, 0);
-            assert_eq!(rule.intent, FsOp::Read);
-            assert_eq!(rule.links, Symlinks::Follow);
+            let auto_resolve = AutoResolvePath::of(Sysno::stat).expect("stat should be configured");
+            assert_eq!(auto_resolve.path, 0);
+            assert_eq!(auto_resolve.intent, FsOp::Read);
+            assert_eq!(auto_resolve.links, Symlinks::Follow);
         }
 
         #[test]
         fn test_legacy_lstat_leaves_symlinks() {
-            let rule =
-                AutoResolveConfig::get_path_rule(Sysno::lstat).expect("lstat should be configured");
-            assert_eq!(rule.path, 0);
-            assert_eq!(rule.intent, FsOp::Read);
-            assert_eq!(rule.links, Symlinks::Leave);
+            let auto_resolve =
+                AutoResolvePath::of(Sysno::lstat).expect("lstat should be configured");
+            assert_eq!(auto_resolve.path, 0);
+            assert_eq!(auto_resolve.intent, FsOp::Read);
+            assert_eq!(auto_resolve.links, Symlinks::Leave);
         }
 
         #[test]
         fn test_legacy_access() {
-            let rule = AutoResolveConfig::get_path_rule(Sysno::access)
-                .expect("access should be configured");
-            assert_eq!(rule.path, 0);
-            assert_eq!(rule.intent, FsOp::Read);
+            let auto_resolve =
+                AutoResolvePath::of(Sysno::access).expect("access should be configured");
+            assert_eq!(auto_resolve.path, 0);
+            assert_eq!(auto_resolve.intent, FsOp::Read);
         }
 
         #[test]
         fn test_legacy_readlink_leaves_symlinks() {
-            let rule = AutoResolveConfig::get_path_rule(Sysno::readlink)
-                .expect("readlink should be configured");
-            assert_eq!(rule.path, 0);
-            assert_eq!(rule.links, Symlinks::Leave);
+            let auto_resolve =
+                AutoResolvePath::of(Sysno::readlink).expect("readlink should be configured");
+            assert_eq!(auto_resolve.path, 0);
+            assert_eq!(auto_resolve.links, Symlinks::Leave);
         }
 
         #[test]
         fn test_legacy_mkdir() {
-            let rule =
-                AutoResolveConfig::get_path_rule(Sysno::mkdir).expect("mkdir should be configured");
-            assert_eq!(rule.path, 0);
-            assert_eq!(rule.intent, FsOp::Mkdir);
+            let auto_resolve =
+                AutoResolvePath::of(Sysno::mkdir).expect("mkdir should be configured");
+            assert_eq!(auto_resolve.path, 0);
+            assert_eq!(auto_resolve.intent, FsOp::Mkdir);
         }
 
         #[test]
         fn test_legacy_rmdir() {
-            let rule =
-                AutoResolveConfig::get_path_rule(Sysno::rmdir).expect("rmdir should be configured");
-            assert_eq!(rule.path, 0);
-            assert_eq!(rule.intent, FsOp::Delete);
-            assert_eq!(rule.links, Symlinks::Leave);
+            let auto_resolve =
+                AutoResolvePath::of(Sysno::rmdir).expect("rmdir should be configured");
+            assert_eq!(auto_resolve.path, 0);
+            assert_eq!(auto_resolve.intent, FsOp::Delete);
+            assert_eq!(auto_resolve.links, Symlinks::Leave);
         }
 
         #[test]
         fn test_legacy_creat() {
-            let rule =
-                AutoResolveConfig::get_path_rule(Sysno::creat).expect("creat should be configured");
-            assert_eq!(rule.path, 0);
-            assert_eq!(rule.intent, FsOp::Write);
-            assert_eq!(rule.links, Symlinks::Follow);
+            let auto_resolve =
+                AutoResolvePath::of(Sysno::creat).expect("creat should be configured");
+            assert_eq!(auto_resolve.path, 0);
+            assert_eq!(auto_resolve.intent, FsOp::Write);
+            assert_eq!(auto_resolve.links, Symlinks::Follow);
         }
 
         #[test]
         fn test_newfstatat() {
-            let rule = AutoResolveConfig::get_path_rule(Sysno::newfstatat)
-                .expect("newfstatat should be configured");
-            assert_eq!(rule.path, 1);
-            assert_eq!(rule.intent, FsOp::Read);
-            assert_eq!(rule.links, Symlinks::Leave);
+            let auto_resolve =
+                AutoResolvePath::of(Sysno::newfstatat).expect("newfstatat should be configured");
+            assert_eq!(auto_resolve.path, 1);
+            assert_eq!(auto_resolve.intent, FsOp::Read);
+            assert_eq!(auto_resolve.links, Symlinks::Leave);
         }
     }
 
     #[test]
-    fn test_fd_rule_fchmod_configured() {
-        let rule =
-            AutoResolveConfig::get_fd_rule(Sysno::fchmod).expect("fchmod should have an fd rule");
-        assert_eq!(rule.fd, 0);
-        assert_eq!(rule.intent, FsOp::Write);
+    fn test_fd_auto_resolve_fchmod_configured() {
+        let auto_resolve =
+            AutoResolveFd::of(Sysno::fchmod).expect("fchmod should have an fd auto resolve");
+        assert_eq!(auto_resolve.fd, 0);
+        assert_eq!(auto_resolve.intent, FsOp::Write);
     }
 
     #[test]
-    fn test_fd_rule_unhandled_syscalls_return_none() {
-        assert!(AutoResolveConfig::get_fd_rule(Sysno::fstat).is_none());
-        assert!(AutoResolveConfig::get_fd_rule(Sysno::write).is_none());
-        assert!(AutoResolveConfig::get_fd_rule(Sysno::read).is_none());
-        assert!(AutoResolveConfig::get_fd_rule(Sysno::close).is_none());
+    fn test_fd_auto_resolve_fchown_configured() {
+        let auto_resolve =
+            AutoResolveFd::of(Sysno::fchown).expect("fchown should have an fd auto resolve");
+        assert_eq!(auto_resolve.fd, 0);
+        assert_eq!(auto_resolve.intent, FsOp::Write);
+    }
+
+    #[test]
+    fn test_fd_auto_resolve_ftruncate_configured() {
+        let auto_resolve =
+            AutoResolveFd::of(Sysno::ftruncate).expect("ftruncate should have an fd auto resolve");
+        assert_eq!(auto_resolve.fd, 0);
+        assert_eq!(auto_resolve.intent, FsOp::Write);
+    }
+
+    #[test]
+    fn test_fd_auto_resolve_fallocate_configured() {
+        let auto_resolve =
+            AutoResolveFd::of(Sysno::fallocate).expect("fallocate should have an fd auto resolve");
+        assert_eq!(auto_resolve.fd, 0);
+        assert_eq!(auto_resolve.intent, FsOp::Write);
+    }
+
+    #[test]
+    fn test_fd_auto_resolve_unhandled_syscalls_return_none() {
+        assert!(AutoResolveFd::of(Sysno::fstat).is_none());
+        assert!(AutoResolveFd::of(Sysno::write).is_none());
+        assert!(AutoResolveFd::of(Sysno::read).is_none());
+        assert!(AutoResolveFd::of(Sysno::close).is_none());
     }
 }
