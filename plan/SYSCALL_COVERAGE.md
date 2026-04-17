@@ -43,7 +43,8 @@
 ## Filesystem (Not Started)
 
 ## Identity (Not Started)
-- [ ] `uname` — hostname/kernel version virtualization
+- [x] `uname` — hostname virtualization (nodename → "localhost", rest passthrough)
+- [ ] `getuid`/`geteuid`/`getgid`/`getegid` — user/group identity
 - [ ] `getuid`/`geteuid`/`getgid`/`getegid` — user/group identity
 - [ ] `getpid`/`getppid`/`gettid` — PID namespace virtualization
 

@@ -133,6 +133,7 @@ pub const SECCOMP_TRACE_SYSCALLS: &[Sysno] = &[
     Sysno::symlink,     // symlink creation
     Sysno::symlinkat,   // symlink creation (dirfd variant)
     Sysno::truncate,    // file truncation by path
+    Sysno::uname,       // system name (nodename virtualization)
     Sysno::unlink,      // file removal
     Sysno::unlinkat,    // file removal (dirfd variant)
     Sysno::utimensat,   // file timestamp update
@@ -174,6 +175,7 @@ pub const SECCOMP_TRACE_SYSCALLS: &[Sysno] = &[
     Sysno::statx,       // extended file stat
     Sysno::symlinkat,   // symlink creation (dirfd variant)
     Sysno::truncate,    // file truncation by path
+    Sysno::uname,       // system name (nodename virtualization)
     Sysno::unlinkat,    // file removal (dirfd variant)
     Sysno::utimensat,   // file timestamp update
 ];

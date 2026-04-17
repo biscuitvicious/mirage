@@ -1,13 +1,16 @@
 use anyhow::{Result, anyhow};
+use libc::utsname;
 use nix::errno::Errno;
 use rstest::rstest;
 use rstest_reuse::{self, *};
 use std::{
+    ffi::CStr,
     fs::{self, create_dir, read_link, read_to_string, write},
     os::unix::{fs::symlink, prelude::*},
     path::Path,
     sync::LazyLock,
 };
+
 use tempfile::TempDir;
 
 use gauntlet::{BaseDir, *};
@@ -3237,6 +3240,57 @@ echo "tar_roundtrip: roundtrip OK ($FILES_A files each)"
     .replace("TARBED", TAR_GUEST_PATH);
 
     gauntlet.helper_cmd().args(&["-s", &script]).run().ok();
+
+    Ok(())
+}
+
+fn get_host_uname() -> Vec<String> {
+    let mut uts: utsname = unsafe { std::mem::zeroed() };
+    unsafe { libc::uname(&mut uts) };
+
+    let mut parts: Vec<String> = [
+        uts.sysname,
+        uts.release,
+        uts.version,
+        uts.machine,
+        uts.domainname,
+    ]
+    .into_iter()
+    .map(|data| {
+        unsafe { CStr::from_ptr(data.as_ptr()) }
+            .to_string_lossy()
+            .into_owned()
+    })
+    .collect();
+
+    parts.insert(1, "localhost".into());
+
+    parts
+}
+
+#[apply(gauntlet_test)]
+fn test_uname_nodename_virtualization(#[case] gauntlet: Gauntlet) -> Result<()> {
+    let host_parts = get_host_uname();
+
+    let output = gauntlet.sh("uname -a").run().ok().stdout.line();
+    assert!(
+        output.starts_with("Linux localhost"),
+        "nodename should be virtualized to localhost"
+    );
+    assert!(
+        output.contains(&host_parts[2]),
+        "release ({}) should be passthrough",
+        host_parts[2]
+    );
+    assert!(
+        output.contains(&host_parts[4]),
+        "machine ({}) should be passthrough",
+        host_parts[4]
+    );
+    assert!(
+        output.contains("SMP PREEMPT"),
+        "version should contain kernel build info (date/time may vary)"
+    );
 
     Ok(())
 }
