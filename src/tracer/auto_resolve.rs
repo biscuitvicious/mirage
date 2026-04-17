@@ -49,6 +49,13 @@ static AUTO_RESOLVE_MAPPING: LazyLock<AutoResolveMapping> = LazyLock::new(|| {
                 dirfd: Some(1),
                 intent: Write,
                 links: Leave,
+            }
+        + [truncate]
+            * AutoResolvePath {
+                path: 0,
+                dirfd: None,
+                intent: Write,
+                links: Follow,
             };
 
     #[cfg(target_arch = "x86_64")]
@@ -399,6 +406,16 @@ mod tests {
             AutoResolvePath::of(Sysno::fchmodat).expect("fchmodat should be configured");
         assert_eq!(auto_resolve.path, 1);
         assert_eq!(auto_resolve.intent, Write);
+    }
+
+    #[test]
+    fn test_truncate_is_write() {
+        let auto_resolve =
+            AutoResolvePath::of(Sysno::truncate).expect("truncate should be configured");
+        assert_eq!(auto_resolve.path, 0);
+        assert_eq!(auto_resolve.dirfd, None);
+        assert_eq!(auto_resolve.intent, Write);
+        assert_eq!(auto_resolve.links, Follow);
     }
 
     // x86_64-specific legacy syscalls

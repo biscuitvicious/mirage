@@ -1001,3 +1001,25 @@ fn test_shell_custom_exit_code_forwarded() {
     let (code, _, _) = run(&["-s", "exit 99"]);
     assert_eq!(code, 99);
 }
+
+#[test]
+fn test_truncate_real_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("test.txt");
+    std::fs::write(&file, "hello world").unwrap();
+
+    let (code, stdout, _) = run(&["truncate", "5", &file.to_string_lossy()]);
+    assert_eq!(code, 0);
+    assert!(stdout.contains("truncate("));
+    assert!(stdout.contains("ok"));
+
+    let metadata = std::fs::metadata(&file).unwrap();
+    assert_eq!(metadata.len(), 5);
+}
+
+#[test]
+fn test_truncate_nonexistent_file() {
+    let (code, stdout, _) = run(&["truncate", "100", "/tmp/nonexistent_truncate_test_xyz"]);
+    assert_ne!(code, 0);
+    assert!(stdout.contains("ENOENT"));
+}

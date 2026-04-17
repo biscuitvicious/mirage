@@ -25,6 +25,7 @@ pub mod openat;
 pub mod openat2;
 pub mod rename;
 pub mod sleep;
+pub mod truncate;
 pub mod unlinkat;
 pub mod utime;
 
@@ -228,6 +229,16 @@ pub enum Routine {
         /// Seconds since the Unix epoch to set for both atime and mtime.
         secs: i64,
     },
+    /// Truncate a file using truncate(2) by path.
+    ///
+    /// Returns 0 on success, or errno on failure.
+    #[command(before_help = "Routine: truncate")]
+    Truncate {
+        /// Desired length in bytes.
+        length: i64,
+        /// Path to the file.
+        path: PathBuf,
+    },
 }
 
 impl Display for Routine {
@@ -298,6 +309,9 @@ impl Display for Routine {
             }
             Self::Sleep { millis } => write!(f, "sleep {}", millis),
             Self::Utime { path, secs } => write!(f, "utime {} {}", path.display(), secs),
+            Self::Truncate { length, path } => {
+                write!(f, "truncate {} {}", length, path.display())
+            }
         }
     }
 }
@@ -344,6 +358,9 @@ impl Routine {
             Self::Rename { src, dst } => rename::run(src, dst, thread_name, logger).await,
             Self::Sleep { millis } => sleep::run(*millis, thread_name, logger).await,
             Self::Utime { path, secs } => utime::run(path, *secs, thread_name, logger).await,
+            Self::Truncate { length, path } => {
+                truncate::run(path, *length, thread_name, logger).await
+            }
         }
     }
 }

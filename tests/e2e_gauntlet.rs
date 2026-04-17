@@ -2416,6 +2416,8 @@ fn test_fchmod_synthetic_vs_real_fd(#[case] gauntlet: Gauntlet) -> Result<()> {
 /// Test fchmod failure on nonexistent file.
 #[apply(gauntlet_test)]
 fn test_fchmod_nonexistent_file(#[case] gauntlet: Gauntlet) -> Result<()> {
+    let gauntlet = gauntlet.with_basic_tmp_overlay_mount("/work", |_overlay| Ok(()));
+
     gauntlet
         .helper_sh("fchmod 644 /work/nonexistent.txt")
         .run()
@@ -2497,6 +2499,8 @@ fn test_fchown_mount_point(#[case] gauntlet: Gauntlet) -> Result<()> {
 /// Test fchown on nonexistent file returns ENOENT.
 #[apply(gauntlet_test)]
 fn test_fchown_nonexistent_file(#[case] gauntlet: Gauntlet) -> Result<()> {
+    let gauntlet = gauntlet.with_basic_tmp_overlay_mount("/work", |_overlay| Ok(()));
+
     gauntlet
         .helper_sh("fchown 0 0 /work/nonexistent.txt")
         .run()
@@ -2583,6 +2587,8 @@ fn test_lchown_on_symlink(#[case] gauntlet: Gauntlet) -> Result<()> {
 /// Test lchown on nonexistent file returns ENOENT.
 #[apply(gauntlet_test)]
 fn test_lchown_nonexistent_file(#[case] gauntlet: Gauntlet) -> Result<()> {
+    let gauntlet = gauntlet.with_basic_tmp_overlay_mount("/work", |_overlay| Ok(()));
+
     gauntlet
         .helper_sh("lchown 0 0 /work/nonexistent.txt")
         .run()
@@ -2635,6 +2641,8 @@ fn test_ftruncate_real_file(#[case] gauntlet: Gauntlet) -> Result<()> {
 /// Test ftruncate on nonexistent file returns ENOENT.
 #[apply(gauntlet_test)]
 fn test_ftruncate_nonexistent_file(#[case] gauntlet: Gauntlet) -> Result<()> {
+    let gauntlet = gauntlet.with_basic_tmp_overlay_mount("/work", |_overlay| Ok(()));
+
     gauntlet
         .helper_sh("ftruncate 100 /work/nonexistent.txt")
         .run()
@@ -2653,6 +2661,90 @@ fn test_ftruncate_readonly_mount(#[case] gauntlet: Gauntlet) -> Result<()> {
 
     gauntlet
         .helper_sh("ftruncate 5 /work/file.txt")
+        .run()
+        .exit(Errno::EROFS as i32);
+
+    assert_eq!(
+        std::fs::read(gauntlet.bind("/work").join("file.txt"))?.len(),
+        11,
+        "File should remain unmodified on RO mount"
+    );
+
+    Ok(())
+}
+
+// --- truncate e2e tests ---
+
+/// Test truncate on a real file in a writable overlay — path rewrite, passes through to kernel.
+#[apply(gauntlet_test)]
+fn test_truncate_real_file(#[case] gauntlet: Gauntlet) -> Result<()> {
+    let gauntlet = gauntlet.with_basic_tmp_overlay_mount("/work", |overlay| {
+        write(overlay.upper("file.txt"), "hello world")?;
+        Ok(())
+    });
+
+    gauntlet
+        .helper_sh("truncate 5 /work/file.txt")
+        .run()
+        .ok()
+        .stdout(|o| o.contains("truncate").contains("ok"));
+
+    let data = std::fs::read(gauntlet.upper("/work", "file.txt"))?;
+    assert_eq!(data.len(), 5, "File should be truncated to 5 bytes");
+    assert_eq!(&data, b"hello", "File content should be truncated");
+
+    Ok(())
+}
+
+/// Test truncate on nonexistent file returns ENOENT.
+#[apply(gauntlet_test)]
+fn test_truncate_nonexistent_file(#[case] gauntlet: Gauntlet) -> Result<()> {
+    let gauntlet = gauntlet.with_basic_tmp_overlay_mount("/work", |_overlay| Ok(()));
+
+    gauntlet
+        .helper_sh("truncate 100 /work/nonexistent.txt")
+        .run()
+        .exit(Errno::ENOENT as i32);
+
+    Ok(())
+}
+
+/// Test truncate extending a file (larger than current size) — kernel fills with null bytes.
+#[apply(gauntlet_test)]
+fn test_truncate_extend_file(#[case] gauntlet: Gauntlet) -> Result<()> {
+    let gauntlet = gauntlet.with_basic_tmp_overlay_mount("/work", |overlay| {
+        write(overlay.upper("file.txt"), "hello")?;
+        Ok(())
+    });
+
+    gauntlet
+        .helper_sh("truncate 10 /work/file.txt")
+        .run()
+        .ok()
+        .stdout(|o| o.contains("truncate").contains("ok"));
+
+    let data = std::fs::read(gauntlet.upper("/work", "file.txt"))?;
+    assert_eq!(data.len(), 10, "File should be extended to 10 bytes");
+    assert_eq!(&data[..5], b"hello", "Original content preserved");
+    assert_eq!(
+        &data[5..],
+        &[0u8; 5],
+        "Extended region should be null bytes"
+    );
+
+    Ok(())
+}
+
+/// Test truncate on read-only mount returns EROFS.
+#[apply(gauntlet_test)]
+fn test_truncate_readonly_mount(#[case] gauntlet: Gauntlet) -> Result<()> {
+    let gauntlet = gauntlet.with_tmp_bind_mount("/work", MountMode::ReadOnly, |bind| {
+        write(bind.join("file.txt"), "hello world")?;
+        Ok(())
+    });
+
+    gauntlet
+        .helper_sh("truncate 5 /work/file.txt")
         .run()
         .exit(Errno::EROFS as i32);
 
@@ -2693,6 +2785,8 @@ fn test_fallocate_real_file(#[case] gauntlet: Gauntlet) -> Result<()> {
 /// Test fallocate on nonexistent file returns ENOENT.
 #[apply(gauntlet_test)]
 fn test_fallocate_nonexistent_file(#[case] gauntlet: Gauntlet) -> Result<()> {
+    let gauntlet = gauntlet.with_basic_tmp_overlay_mount("/work", |_overlay| Ok(()));
+
     gauntlet
         .helper_sh("fallocate 4096 /work/nonexistent.txt")
         .run()

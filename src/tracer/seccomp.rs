@@ -128,6 +128,7 @@ pub const SECCOMP_TRACE_SYSCALLS: &[Sysno] = &[
     Sysno::statx,       // extended file stat
     Sysno::symlink,     // symlink creation
     Sysno::symlinkat,   // symlink creation (dirfd variant)
+    Sysno::truncate,    // file truncation by path
     Sysno::unlink,      // file removal
     Sysno::unlinkat,    // file removal (dirfd variant)
     Sysno::utimensat,   // file timestamp update
@@ -166,6 +167,7 @@ pub const SECCOMP_TRACE_SYSCALLS: &[Sysno] = &[
     Sysno::statfs,      // filesystem stat
     Sysno::statx,       // extended file stat
     Sysno::symlinkat,   // symlink creation (dirfd variant)
+    Sysno::truncate,    // file truncation by path
     Sysno::unlinkat,    // file removal (dirfd variant)
     Sysno::utimensat,   // file timestamp update
 ];
@@ -384,6 +386,7 @@ mod tests {
         assert_eq!(simulate(fchown as u32), SECCOMP_RET_TRACE);
         assert_eq!(simulate(ftruncate as u32), SECCOMP_RET_TRACE);
         assert_eq!(simulate(fallocate as u32), SECCOMP_RET_TRACE);
+        assert_eq!(simulate(truncate as u32), SECCOMP_RET_TRACE);
 
         #[cfg(target_arch = "x86_64")]
         {

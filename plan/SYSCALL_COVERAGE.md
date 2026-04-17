@@ -33,12 +33,12 @@
 - [x] `fchown` — fd-based, synthetic fd → EBUSY, mount point → EBUSY, RO mount → EROFS
 - [x] `ftruncate` — fd-based, synthetic fd → EBUSY, RO mount → EROFS, real fd → passthrough
 - [x] `fallocate` — fd-based, synthetic fd → EBUSY, RO mount → EROFS, real fd → passthrough
+- [x] `truncate` — path rewrite with Write intent, both architectures
 
 ## Partially Covered
 - [ ] `futimens` — missing fd-based variant (utimensat done; Sysno not in syscalls crate)
 
 ## Filesystem (Not Started)
-- [ ] `truncate` — path-based truncate (ftruncate done)
 - [ ] `link`/`linkat` — path virtualization, cross-mount validation
 - [ ] `mknod`/`mknodat` — device escape prevention
 
