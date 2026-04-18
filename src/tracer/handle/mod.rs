@@ -1,5 +1,6 @@
 mod chdir;
 mod close;
+mod dup;
 mod identity;
 mod scratch;
 
@@ -51,6 +52,23 @@ pub fn syscall_entry_stop(thread: &mut TracedThread, syscall: &mut LastEntryStop
                 return Ok(());
             }
         }
+        #[cfg(target_arch = "x86_64")]
+        dup | dup2 | dup3 => {
+            if dup::virtualize_entry(thread, syscall)?.is_break() {
+                return Ok(());
+            }
+        }
+        #[cfg(target_arch = "aarch64")]
+        dup | dup3 => {
+            if dup::virtualize_entry(thread, syscall)?.is_break() {
+                return Ok(());
+            }
+        }
+        fcntl => {
+            if dup::fcntl_entry(thread, syscall)?.is_break() {
+                return Ok(());
+            }
+        }
         _ => {}
     }
 
@@ -79,14 +97,6 @@ pub fn syscall_entry_stop(thread: &mut TracedThread, syscall: &mut LastEntryStop
     }
 
     if thread.try_rmdir(syscall)?.is_break() {
-        return Ok(());
-    }
-
-    if thread.try_dup_virtualization(syscall)?.is_break() {
-        return Ok(());
-    }
-
-    if thread.try_fcntl_dup(syscall)?.is_break() {
         return Ok(());
     }
 
@@ -126,6 +136,17 @@ pub fn syscall_exit_stop(
         close_range => {
             close::range_cleanup_exit(thread, &mut syscall, ret)?;
         }
+        #[cfg(target_arch = "x86_64")]
+        dup | dup2 | dup3 => {
+            dup::track_exit(thread, &syscall, ret);
+        }
+        #[cfg(target_arch = "aarch64")]
+        dup | dup3 => {
+            dup::track_exit(thread, &syscall, ret);
+        }
+        fcntl => {
+            dup::fcntl_track_exit(thread, &syscall, ret);
+        }
         _ => {}
     }
 
@@ -139,9 +160,7 @@ pub fn syscall_exit_stop(
         return Ok(());
     }
 
-    thread.try_dup_tracking(&syscall, ret);
     thread.try_stat_inode_rewrite(&syscall, ret);
-    thread.try_fcntl_dup_tracking(&syscall, ret);
 
     Ok(())
 }
