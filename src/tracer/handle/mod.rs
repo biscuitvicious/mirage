@@ -1,4 +1,5 @@
 mod chdir;
+mod close;
 mod identity;
 mod scratch;
 
@@ -45,6 +46,11 @@ pub fn syscall_entry_stop(thread: &mut TracedThread, syscall: &mut LastEntryStop
                 return Ok(());
             }
         }
+        close => {
+            if close::synthetic_entry(thread, syscall)?.is_break() {
+                return Ok(());
+            }
+        }
         _ => {}
     }
 
@@ -84,10 +90,6 @@ pub fn syscall_entry_stop(thread: &mut TracedThread, syscall: &mut LastEntryStop
         return Ok(());
     }
 
-    if thread.try_close_synthetic(syscall)?.is_break() {
-        return Ok(());
-    }
-
     Ok(())
 }
 
@@ -118,6 +120,12 @@ pub fn syscall_exit_stop(
         chdir | fchdir => {
             chdir::exit_stop(thread, &mut syscall, ret);
         }
+        close => {
+            close::cleanup_exit(thread, &syscall, ret);
+        }
+        close_range => {
+            close::range_cleanup_exit(thread, &mut syscall, ret)?;
+        }
         _ => {}
     }
 
@@ -131,8 +139,6 @@ pub fn syscall_exit_stop(
         return Ok(());
     }
 
-    thread.try_close_cleanup(&syscall, ret);
-    thread.try_close_range_cleanup(&mut syscall, ret)?;
     thread.try_dup_tracking(&syscall, ret);
     thread.try_stat_inode_rewrite(&syscall, ret);
     thread.try_fcntl_dup_tracking(&syscall, ret);

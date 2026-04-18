@@ -808,36 +808,6 @@ impl TracedThread {
         Ok(ControlFlow::Continue(()))
     }
 
-    pub fn try_close_synthetic(
-        &mut self,
-        syscall: &mut LastEntryStop,
-    ) -> anyhow::Result<ControlFlow<()>> {
-        if syscall.no != close {
-            return Ok(ControlFlow::Continue(()));
-        }
-
-        let fd = syscall.args[0];
-        if !self.env.borrow().synthetic_fds.contains(&fd) {
-            return Ok(ControlFlow::Continue(()));
-        }
-
-        debug!(fd, "CLOSE: Suppressing close for synthetic FD");
-        let mut env = self.env.borrow_mut();
-        env.fd_dirty.insert(fd);
-        if env.fd_paths.remove(&fd).is_some() {
-            self.vfs.close_readdir_session(ReaddirSessionKey {
-                tgid: self.tgid,
-                fd,
-            });
-        }
-        env.synthetic_fds.remove(&fd);
-        drop(env);
-
-        let regs = self.tracee.registers.load::<EntryStop>()?;
-        syscall.suppress(Ok(0), &regs)?;
-        Ok(ControlFlow::Break(()))
-    }
-
     #[instrument(level = Level::DEBUG, skip(self), fields(%self.pid), err)]
     pub fn handle_syscall_exit_stop(
         &mut self,
@@ -985,82 +955,6 @@ impl TracedThread {
         }
 
         Ok(ControlFlow::Break(()))
-    }
-
-    pub fn try_close_cleanup(&mut self, syscall: &LastEntryStop, ret: SyscallResult) {
-        if syscall.no != close {
-            return;
-        }
-
-        let fd = syscall.args[0];
-        if let Ok(0) = ret {
-            let mut env = self.env.borrow_mut();
-            env.fd_dirty.insert(fd);
-            if env.fd_paths.remove(&fd).is_some() {
-                self.vfs.close_readdir_session(ReaddirSessionKey {
-                    tgid: self.tgid,
-                    fd,
-                });
-            }
-            env.synthetic_fds.remove(&fd);
-        }
-    }
-
-    pub fn try_close_range_cleanup(
-        &mut self,
-        syscall: &mut LastEntryStop,
-        ret: SyscallResult,
-    ) -> anyhow::Result<()> {
-        if syscall.no != close_range || !matches!(ret, Ok(0)) {
-            return Ok(());
-        }
-
-        let first = syscall.args[0];
-        let last = syscall.args[1];
-        let flags = syscall.args[2] as u32;
-
-        #[cfg(target_arch = "aarch64")]
-        const CLOSE_RANGE_CLOEXEC: u32 = 1 << 2;
-        #[cfg(not(target_arch = "aarch64"))]
-        const CLOSE_RANGE_CLOEXEC: u32 = libc::CLOSE_RANGE_CLOEXEC;
-
-        const CLOSE_RANGE_UNSHARE: u32 = 1 << 1;
-
-        let is_cloexec = (flags & CLOSE_RANGE_CLOEXEC) != 0;
-
-        let valid_flags = CLOSE_RANGE_CLOEXEC | CLOSE_RANGE_UNSHARE;
-        if (flags & !valid_flags) != 0 {
-            debug!(
-                flags = flags,
-                "close_range called with unknown flags, returning EINVAL"
-            );
-            let regs = self.tracee.registers.load::<ExitStop>()?;
-            regs.with(|r| r.result = Err(Errno::EINVAL))?;
-            return Ok(());
-        }
-
-        if !is_cloexec {
-            info!(first, last, "CLOSE_RANGE: Marking range as dirty");
-            let mut env = self.env.borrow_mut();
-            env.add_dirty_range(first, last);
-
-            let to_remove: Vec<u64> = env
-                .fd_paths
-                .keys()
-                .filter(|&&fd| fd >= first && fd <= last)
-                .cloned()
-                .collect();
-            for fd in to_remove {
-                env.fd_paths.remove(&fd);
-                env.synthetic_fds.remove(&fd);
-                self.vfs.close_readdir_session(ReaddirSessionKey {
-                    tgid: self.tgid,
-                    fd,
-                });
-            }
-        }
-
-        Ok(())
     }
 
     pub fn try_dup_tracking(&mut self, syscall: &LastEntryStop, ret: SyscallResult) {
