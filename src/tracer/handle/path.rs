@@ -363,6 +363,7 @@ fn auto_resolve_path_arg(
     Ok(())
 }
 
+#[tracing::instrument(level = tracing::Level::DEBUG, skip(thread, syscall, entry_regs))]
 fn synthesize_stat_data(
     thread: &TracedThread,
     syscall: &mut LastEntryStop,

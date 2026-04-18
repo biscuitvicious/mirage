@@ -1,17 +1,17 @@
 use std::{
-    collections::{HashMap, hash_map::Entry},
+    collections::{hash_map::Entry, HashMap},
     sync::Arc,
 };
 
 use anyhow::Result;
 use nix::{sys::ptrace, unistd::Pid};
-use tracing::{Level, debug, error, info, instrument};
+use tracing::{debug, error, info, instrument, Level};
 
 use crate::tracee::thread::TraceeThread;
 
 use crate::tracer::{
-    ThreadAction, memory::scratch::TracerScratchArea, process_env::ProcessEnvironment,
-    thread::TracedThread,
+    memory::scratch::TracerScratchArea, process_env::ProcessEnvironment, thread::TracedThread,
+    ThreadAction,
 };
 
 #[instrument(level = Level::INFO, skip(thread, threads), fields(%thread.pid), err)]
@@ -75,21 +75,7 @@ pub fn clone_fork_event_stop(
                     child_thread.tgid = child_tgid;
 
                     if is_thread {
-                        let parent_env = thread.env.borrow();
-                        let mut child_env = child_thread.env.borrow_mut();
-
-                        if !child_env.cwd_dirty {
-                            child_env.cwd = parent_env.cwd.clone();
-                        }
-
-                        for (fd, path) in &parent_env.fd_paths {
-                            if !child_env.is_fd_dirty(*fd) {
-                                child_env
-                                    .fd_paths
-                                    .entry(*fd)
-                                    .or_insert_with(|| path.clone());
-                            }
-                        }
+                        child_thread.env = child_env;
                     } else {
                         let parent_env = thread.env.borrow();
                         let mut child_env = child_thread.env.borrow_mut();

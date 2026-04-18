@@ -29,21 +29,18 @@ pub fn handle_rmdir(thread: &mut TracedThread, syscall: &mut LastEntryStop) -> R
             );
             syscall.suppress(Err(Errno::ENOTEMPTY), &regs)?;
         }
-        Ok(_) => {
-            let cwd = thread.env.borrow().cwd.clone();
-            match thread.vfs.rmdir_virtual(&cwd, &rewrite.resolved_guest_path) {
-                Ok(()) => {
-                    info!(
-                        path = ?rewrite.resolved_guest_path,
-                        "Virtual rmdir success"
-                    );
-                    syscall.suppress(Ok(0), &regs)?;
-                }
-                Err(e) => {
-                    syscall.suppress(Err(map_to_nix_errno(&e)), &regs)?;
-                }
+        Ok(_) => match thread.vfs.rmdir_virtual(&cwd, &rewrite.resolved_guest_path) {
+            Ok(()) => {
+                info!(
+                    path = ?rewrite.resolved_guest_path,
+                    "Virtual rmdir success"
+                );
+                syscall.suppress(Ok(0), &regs)?;
             }
-        }
+            Err(e) => {
+                syscall.suppress(Err(map_to_nix_errno(&e)), &regs)?;
+            }
+        },
         Err(e) => {
             syscall.suppress(Err(map_to_nix_errno(&e)), &regs)?;
         }

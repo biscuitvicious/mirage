@@ -20,7 +20,7 @@ use std::ops::ControlFlow;
 
 use anyhow::Result;
 use syscalls::Sysno::*;
-use tracing::trace_span;
+use tracing::debug_span;
 
 use crate::tracee::{
     SyscallResult,
@@ -34,7 +34,7 @@ use super::{
 };
 
 pub fn syscall_entry_stop(thread: &mut TracedThread, syscall: &mut LastEntryStop) -> Result<()> {
-    let span = trace_span!("entry stop", sysno = syscall.no.name());
+    let span = debug_span!("entry stop", pid = %thread.pid, sysno = syscall.no.name());
     let _ = span.enter();
 
     if scratch::scratch_alloc(thread, syscall)?.is_break() {
@@ -134,7 +134,7 @@ pub fn syscall_exit_stop(
     mut syscall: LastEntryStop,
     ret: SyscallResult,
 ) -> Result<()> {
-    let span = trace_span!("exit stop", sysno = syscall.no.name());
+    let span = debug_span!("exit stop", pid = %thread.pid, sysno = syscall.no.name());
     let _ = span.enter();
 
     if scratch::mmap_injection(thread, &mut syscall, ret)?.is_break() {

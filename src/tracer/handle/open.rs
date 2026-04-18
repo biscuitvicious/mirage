@@ -11,7 +11,7 @@ pub fn track_exit(thread: &mut TracedThread, syscall: &mut LastEntryStop, ret: S
     let Ok(fd) = ret else {
         error!(
             errno = %ret.unwrap_err(),
-            guest_path = %guest_path.to_string_lossy(),
+            guest_path = %guest_path.display(),
             "open failed"
         );
 
@@ -24,7 +24,7 @@ pub fn track_exit(thread: &mut TracedThread, syscall: &mut LastEntryStop, ret: S
 
     debug!(
         fd,
-        guest_path = %guest_path.to_string_lossy(),
+        guest_path = %guest_path.display(),
         "open success (fd tracked)"
     );
 }
