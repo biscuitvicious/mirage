@@ -1,0 +1,60 @@
+use anyhow::Result;
+use nix::errno::Errno;
+use syscalls::Sysno::*;
+use tracing::warn;
+
+use crate::tracee::registers::EntryStop;
+use crate::tracer::{thread::TracedThread, vfs::map_to_nix_errno, work_state::LastEntryStop};
+
+pub fn handle_rename(thread: &mut TracedThread, syscall: &mut LastEntryStop) -> Result<()> {
+    let regs = thread.tracee.registers.load::<EntryStop>()?;
+
+    let is_at_variant = syscall.no == renameat || syscall.no == renameat2;
+    let old_idx = if is_at_variant { 1 } else { 0 };
+    let new_idx = if is_at_variant { 3 } else { 1 };
+
+    let old_ptr = regs.syscall.args[old_idx];
+    let new_ptr = regs.syscall.args[new_idx];
+
+    let dfds = if is_at_variant {
+        (
+            Some(regs.syscall.args[0] as i32),
+            Some(regs.syscall.args[2] as i32),
+        )
+    } else {
+        (None, None)
+    };
+
+    if let (Ok(old_path), Ok(new_path)) = (
+        thread.tracee.memory.read_string(old_ptr),
+        thread.tracee.memory.read_string(new_ptr),
+    ) {
+        let old_guest = match thread.resolve_guest_path(&old_path, dfds.0) {
+            Ok(p) => p,
+            Err(e) => {
+                warn!(?old_path, dirfd = ?dfds.0, error = %e, "Failed to resolve old path for rename");
+                syscall.suppress(Err(Errno::EBADF), &regs)?;
+                return Ok(());
+            }
+        };
+        let new_guest = match thread.resolve_guest_path(&new_path, dfds.1) {
+            Ok(p) => p,
+            Err(e) => {
+                warn!(?new_path, dirfd = ?dfds.1, error = %e, "Failed to resolve new path for rename");
+                syscall.suppress(Err(Errno::EBADF), &regs)?;
+                return Ok(());
+            }
+        };
+
+        let cwd = thread.env.borrow().cwd.clone();
+        match thread.vfs.rename(&cwd, &old_guest, &new_guest) {
+            Ok(()) => {
+                syscall.suppress(Ok(0), &regs)?;
+            }
+            Err(e) => {
+                syscall.suppress(Err(map_to_nix_errno(&e)), &regs)?;
+            }
+        }
+    }
+    Ok(())
+}

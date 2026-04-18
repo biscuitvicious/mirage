@@ -526,21 +526,6 @@ impl TracedThread {
         self.auto_resolve_fd_arg(syscall, auto_resolve, &regs)
     }
 
-    pub fn try_rename(&mut self, syscall: &mut LastEntryStop) -> anyhow::Result<ControlFlow<()>> {
-        #[cfg(target_arch = "x86_64")]
-        let is_rename = syscall.no == rename || syscall.no == renameat || syscall.no == renameat2;
-        #[cfg(target_arch = "aarch64")]
-        let is_rename = syscall.no == renameat || syscall.no == renameat2;
-
-        if !is_rename {
-            return Ok(ControlFlow::Continue(()));
-        }
-
-        let regs = self.tracee.registers.load::<EntryStop>()?;
-        self.handle_rename(syscall, &regs)?;
-        Ok(ControlFlow::Continue(()))
-    }
-
     pub fn try_link(&mut self, syscall: &mut LastEntryStop) -> anyhow::Result<ControlFlow<()>> {
         #[cfg(target_arch = "x86_64")]
         let is_link = syscall.no == link || syscall.no == linkat;
@@ -1279,61 +1264,6 @@ impl TracedThread {
 
         syscall.suppress(Ok(0), entry_regs)?;
 
-        Ok(())
-    }
-
-    pub fn handle_rename(
-        &mut self,
-        syscall: &mut LastEntryStop,
-        regs: &Registers<EntryStop>,
-    ) -> anyhow::Result<()> {
-        let is_at_variant = syscall.no == renameat || syscall.no == renameat2;
-        let old_idx = if is_at_variant { 1 } else { 0 };
-        let new_idx = if is_at_variant { 3 } else { 1 };
-
-        let old_ptr = regs.syscall.args[old_idx];
-        let new_ptr = regs.syscall.args[new_idx];
-
-        let dfds = if is_at_variant {
-            (
-                Some(regs.syscall.args[0] as i32),
-                Some(regs.syscall.args[2] as i32),
-            )
-        } else {
-            (None, None)
-        };
-
-        if let (Ok(old_path), Ok(new_path)) = (
-            self.tracee.memory.read_string(old_ptr),
-            self.tracee.memory.read_string(new_ptr),
-        ) {
-            let old_guest = match self.resolve_guest_path(&old_path, dfds.0) {
-                Ok(p) => p,
-                Err(e) => {
-                    warn!(?old_path, dirfd = ?dfds.0, error = %e, "Failed to resolve old path for rename");
-                    syscall.suppress(Err(Errno::EBADF), regs)?;
-                    return Ok(());
-                }
-            };
-            let new_guest = match self.resolve_guest_path(&new_path, dfds.1) {
-                Ok(p) => p,
-                Err(e) => {
-                    warn!(?new_path, dirfd = ?dfds.1, error = %e, "Failed to resolve new path for rename");
-                    syscall.suppress(Err(Errno::EBADF), regs)?;
-                    return Ok(());
-                }
-            };
-
-            let cwd = self.env.borrow().cwd.clone();
-            match self.vfs.rename(&cwd, &old_guest, &new_guest) {
-                Ok(()) => {
-                    syscall.suppress(Ok(0), regs)?;
-                }
-                Err(e) => {
-                    syscall.suppress(Err(map_to_nix_errno(&e)), regs)?;
-                }
-            }
-        }
         Ok(())
     }
 
