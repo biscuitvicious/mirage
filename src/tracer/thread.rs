@@ -445,33 +445,6 @@ impl TracedThread {
         super::handle::syscall_entry_stop(self, syscall)
     }
 
-    pub fn try_chdir_tracking(&self, syscall: &mut LastEntryStop) {
-        if syscall.no != chdir {
-            return;
-        }
-
-        let Some(auto_resolve) = AutoResolvePath::of(chdir) else {
-            return;
-        };
-
-        let path_ptr = syscall.args[auto_resolve.path];
-        if path_ptr != 0
-            && let Ok(path_str) = self.tracee.memory.read_string(path_ptr)
-        {
-            match self.resolve_guest_path(&path_str, None) {
-                Ok(guest_path) => {
-                    syscall.pending_chdir_path = Some(guest_path);
-                }
-                Err(e) => {
-                    warn!(
-                        "Failed to resolve guest path for chdir ({}): {}",
-                        path_str, e
-                    );
-                }
-            }
-        }
-    }
-
     pub fn try_fstat_synthetic(
         &mut self,
         syscall: &mut LastEntryStop,
@@ -532,41 +505,6 @@ impl TracedThread {
             stat_hex = %stat_data.iter().map(|b| format!("{b:02x}")).collect::<String>(),
             "FSTAT: Returning synthetic stat for virtual fd"
         );
-
-        let regs = self.tracee.registers.load::<EntryStop>()?;
-        syscall.suppress(Ok(0), &regs)?;
-        Ok(ControlFlow::Break(()))
-    }
-
-    pub fn try_chdir_virtual_ancestor(
-        &mut self,
-        syscall: &mut LastEntryStop,
-    ) -> anyhow::Result<ControlFlow<()>> {
-        if syscall.no != chdir {
-            return Ok(ControlFlow::Continue(()));
-        }
-
-        let path_ptr = syscall.args[0];
-        if path_ptr == 0 {
-            return Ok(ControlFlow::Continue(()));
-        }
-
-        let Ok(path_str) = self.tracee.memory.read_string(path_ptr) else {
-            return Ok(ControlFlow::Continue(()));
-        };
-
-        let path = Path::new(&path_str);
-        if !self.vfs.is_virtual_ancestor(path) {
-            return Ok(ControlFlow::Continue(()));
-        }
-
-        let mut env = self.env.borrow_mut();
-        env.cwd = path.to_path_buf();
-        env.cwd_dirty = true;
-        drop(env);
-        syscall.pending_chdir_path = None;
-
-        debug!(path = ?path, "CHDIR: Suppressing chdir to virtual ancestor");
 
         let regs = self.tracee.registers.load::<EntryStop>()?;
         syscall.suppress(Ok(0), &regs)?;
@@ -1047,33 +985,6 @@ impl TracedThread {
         }
 
         Ok(ControlFlow::Break(()))
-    }
-
-    pub fn try_chdir_exit(&mut self, syscall: &mut LastEntryStop, ret: SyscallResult) {
-        if syscall.no == chdir
-            && let Some(guest_path) = syscall.pending_chdir_path.take()
-            && let Ok(0) = ret
-        {
-            info!(?guest_path, "CHDIR: Updating CWD from saved guest path");
-            let mut env = self.env.borrow_mut();
-            env.cwd = guest_path;
-            env.cwd_dirty = true;
-        }
-
-        if syscall.no == fchdir
-            && let Ok(0) = ret
-        {
-            let fd = syscall.args[0];
-            if let Some(path) = self.resolve_fd(fd) {
-                let new_cwd = path.clone();
-                info!(?new_cwd, "FCHDIR: Updating CWD");
-                let mut env = self.env.borrow_mut();
-                env.cwd = new_cwd;
-                env.cwd_dirty = true;
-            } else {
-                warn!(fd, "FCHDIR: Unknown FD path, ignoring CWD update");
-            }
-        }
     }
 
     pub fn try_close_cleanup(&mut self, syscall: &LastEntryStop, ret: SyscallResult) {

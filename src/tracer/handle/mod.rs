@@ -1,3 +1,4 @@
+mod chdir;
 mod identity;
 mod scratch;
 
@@ -38,16 +39,16 @@ pub fn syscall_entry_stop(thread: &mut TracedThread, syscall: &mut LastEntryStop
             let regs = thread.tracee.registers.load::<EntryStop>()?;
             return thread.handle_execve_entry_stop(syscall, &regs);
         }
+        chdir => {
+            chdir::track_entry(thread, syscall);
+            if chdir::virtual_ancestor_entry(thread, syscall)?.is_break() {
+                return Ok(());
+            }
+        }
         _ => {}
     }
 
-    thread.try_chdir_tracking(syscall);
-
     if thread.try_fstat_synthetic(syscall)?.is_break() {
-        return Ok(());
-    }
-
-    if thread.try_chdir_virtual_ancestor(syscall)?.is_break() {
         return Ok(());
     }
 
@@ -114,6 +115,9 @@ pub fn syscall_exit_stop(
         execve | execveat => return Ok(()),
         clone => identity::clear_clone_flags(thread),
         uname => return identity::uname_nodename_rewrite(thread, &syscall, ret),
+        chdir | fchdir => {
+            chdir::exit_stop(thread, &mut syscall, ret);
+        }
         _ => {}
     }
 
@@ -127,7 +131,6 @@ pub fn syscall_exit_stop(
         return Ok(());
     }
 
-    thread.try_chdir_exit(&mut syscall, ret);
     thread.try_close_cleanup(&syscall, ret);
     thread.try_close_range_cleanup(&mut syscall, ret)?;
     thread.try_dup_tracking(&syscall, ret);
