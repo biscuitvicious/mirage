@@ -13,7 +13,7 @@
 //   syscalls (setuid/setgid) — a pure optimization with no behavioral impact
 //   (the handler was already suppressing these with Ok(0)).
 
-use libc::{sock_filter, PR_SET_NO_NEW_PRIVS, PR_SET_SECCOMP, SECCOMP_MODE_FILTER};
+use libc::{PR_SET_NO_NEW_PRIVS, PR_SET_SECCOMP, SECCOMP_MODE_FILTER, sock_filter};
 
 #[cfg(not(target_os = "android"))]
 use libc::{

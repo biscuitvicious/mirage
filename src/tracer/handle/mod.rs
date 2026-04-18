@@ -1,15 +1,26 @@
+mod scratch;
+
+use std::ops::ControlFlow;
+
 use anyhow::Result;
 use syscalls::Sysno;
 use tracing::{trace, trace_span};
 
-use super::{seccomp::is_seccomp_traced_syscall, thread::TracedThread, work_state::LastEntryStop};
-use crate::tracee::{SyscallResult, registers::EntryStop};
+use super::{
+    seccomp::is_seccomp_traced_syscall,
+    thread::TracedThread,
+    work_state::{LastEntryStop, SyscallSuppression},
+};
+use crate::tracee::{
+    SyscallResult,
+    registers::{EntryStop, ExitStop},
+};
 
 pub fn syscall_entry_stop(thread: &mut TracedThread, syscall: &mut LastEntryStop) -> Result<()> {
     let span = trace_span!("entry stop", sysno = syscall.no.name());
     let _ = span.enter();
 
-    if thread.try_scratch_alloc(syscall)?.is_break() {
+    if scratch::scratch_alloc(thread, syscall)?.is_break() {
         return Ok(());
     }
 
@@ -98,11 +109,11 @@ pub fn syscall_exit_stop(
     let span = trace_span!("exit stop", sysno = syscall.no.name());
     let _ = span.enter();
 
-    if thread.try_mmap_injection(&mut syscall, ret)?.is_break() {
+    if scratch::mmap_injection(thread, &mut syscall, ret)?.is_break() {
         return Ok(());
     }
 
-    if thread.try_suppression_injection(&mut syscall)?.is_break() {
+    if suppression_injection(thread, &mut syscall)?.is_break() {
         return Ok(());
     }
 
@@ -137,4 +148,21 @@ pub fn syscall_exit_stop(
     thread.try_uname_nodename_rewrite(&syscall, ret)?;
 
     Ok(())
+}
+
+fn suppression_injection(
+    thread: &mut TracedThread,
+    syscall: &mut LastEntryStop,
+) -> Result<ControlFlow<()>> {
+    let Some(SyscallSuppression { injected_result }) = syscall.pending_suppression.take() else {
+        return Ok(ControlFlow::Continue(()));
+    };
+
+    let regs = thread.tracee.registers.load::<ExitStop>()?;
+    regs.with(|r| {
+        r.result = injected_result;
+        r.syscall.set_sysno(syscall.no);
+    })?;
+
+    Ok(ControlFlow::Break(()))
 }
