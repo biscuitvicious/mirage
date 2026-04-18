@@ -80,7 +80,7 @@ if [ "$no_build" = true ]; then
     exit 0
 fi
 
-# 3. Standard build and test suite (always fatal on error)
+# 3. Standard check, build and test suite (always fatal on error)
 cargo check --workspace "${TARGETS[@]}"
 
 cargo build --workspace "${TARGETS[@]}"
@@ -90,6 +90,11 @@ cargo test --timings --quiet --workspace --lib --bins \
     --target x86_64-unknown-linux-musl \
     --target aarch64-unknown-linux-musl
 
+# Best effort Android "tests"; compile and link the test suite but don't actually run it (only possible on Android device or emulator)
 cargo test --timings --quiet --workspace --lib --bins --no-run --target aarch64-linux-android
 
-cargo test --timings --quiet --workspace --tests --target x86_64-unknown-linux-gnu --target x86_64-unknown-linux-musl
+# 4a. Primary end-to-end test suite (x86_64-gnu)
+cargo test --timings --quiet --workspace --tests --target x86_64-unknown-linux-gnu
+
+# 4b. Secondary end-to-end test suite (x86_64-musl)
+cargo test --timings --quiet --workspace --tests --target x86_64-unknown-linux-musl
