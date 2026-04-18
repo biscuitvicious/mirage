@@ -3,6 +3,7 @@ mod close;
 mod dup;
 pub(super) mod execve;
 mod identity;
+mod link;
 mod rename;
 mod scratch;
 mod stat;
@@ -81,6 +82,10 @@ pub fn syscall_entry_stop(thread: &mut TracedThread, syscall: &mut LastEntryStop
         rename | renameat | renameat2 => return rename::handle_rename(thread, syscall),
         #[cfg(target_arch = "aarch64")]
         renameat | renameat2 => return rename::handle_rename(thread, syscall),
+        #[cfg(target_arch = "x86_64")]
+        link | linkat => return link::handle_link(thread, syscall),
+        #[cfg(target_arch = "aarch64")]
+        linkat => return link::handle_link(thread, syscall),
         _ => {}
     }
 
@@ -93,10 +98,6 @@ pub fn syscall_entry_stop(thread: &mut TracedThread, syscall: &mut LastEntryStop
     }
 
     if thread.try_fd_virtualization(syscall)?.is_break() {
-        return Ok(());
-    }
-
-    if thread.try_link(syscall)?.is_break() {
         return Ok(());
     }
 
