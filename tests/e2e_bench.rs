@@ -30,16 +30,16 @@ static GAUNTLET_ENV: LazyLock<GauntletEnv> = LazyLock::new(|| -> GauntletEnv {
 
 #[template]
 #[rstest]
-#[case::host_passthru(Gauntlet::host_passthru(&GAUNTLET_ENV))]
-#[case::host_bind(Gauntlet::host_bind(&GAUNTLET_ENV))]
-#[case::host_overlay(Gauntlet::host_overlay(&GAUNTLET_ENV))]
-#[case::host_passthru_no_seccomp(Gauntlet::host_passthru(&GAUNTLET_ENV).without_seccomp())]
-#[case::host_bind_no_seccomp(Gauntlet::host_bind(&GAUNTLET_ENV).without_seccomp())]
-#[case::host_overlay_no_seccomp(Gauntlet::host_overlay(&GAUNTLET_ENV).without_seccomp())]
-#[case::alpine_bind(Gauntlet::alpine_bind(&GAUNTLET_ENV))]
-#[case::alpine_overlay(Gauntlet::alpine_overlay(&GAUNTLET_ENV))]
-#[case::alpine_bind_no_seccomp(Gauntlet::alpine_bind(&GAUNTLET_ENV).without_seccomp())]
-#[case::alpine_overlay_no_seccomp(Gauntlet::alpine_overlay(&GAUNTLET_ENV).without_seccomp())]
+#[case::host_passthru_w_sc(Gauntlet::host_passthru(&GAUNTLET_ENV))]
+#[case::host_bind_w_sc(Gauntlet::host_bind(&GAUNTLET_ENV))]
+#[case::host_overlay_w_sc(Gauntlet::host_overlay(&GAUNTLET_ENV))]
+#[case::host_passthru_no_seccomp_w_sc(Gauntlet::host_passthru(&GAUNTLET_ENV).without_seccomp())]
+#[case::host_bind_no_seccomp_w_sc(Gauntlet::host_bind(&GAUNTLET_ENV).without_seccomp())]
+#[case::host_overlay_no_seccomp_wo_sc(Gauntlet::host_overlay(&GAUNTLET_ENV).without_seccomp())]
+#[case::alpine_bind_wo_sc(Gauntlet::alpine_bind(&GAUNTLET_ENV))]
+#[case::alpine_overlay_wo_sc(Gauntlet::alpine_overlay(&GAUNTLET_ENV))]
+#[case::alpine_bind_no_seccomp_wo_sc(Gauntlet::alpine_bind(&GAUNTLET_ENV).without_seccomp())]
+#[case::alpine_overlay_no_seccomp_wo_sc(Gauntlet::alpine_overlay(&GAUNTLET_ENV).without_seccomp())]
 fn gauntlet_test(#[case] gauntlet: Gauntlet) -> Result<(), anyhow::Error> {
     Ok(())
 }

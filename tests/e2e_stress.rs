@@ -33,16 +33,16 @@ static GAUNTLET_ENV: LazyLock<GauntletEnv> = LazyLock::new(|| {
 
 #[template]
 #[rstest]
-#[case::host_passthru(Gauntlet::host_passthru(&GAUNTLET_ENV))]
-#[case::host_bind(Gauntlet::host_bind(&GAUNTLET_ENV))]
-#[case::host_overlay(Gauntlet::host_overlay(&GAUNTLET_ENV))]
-#[case::alpine_bind(Gauntlet::alpine_bind(&GAUNTLET_ENV))]
-#[case::alpine_overlay(Gauntlet::alpine_overlay(&GAUNTLET_ENV))]
-#[case::host_passthru_no_seccomp(Gauntlet::host_passthru(&GAUNTLET_ENV).without_seccomp())]
-#[case::host_bind_no_seccomp(Gauntlet::host_bind(&GAUNTLET_ENV).without_seccomp())]
-#[case::host_overlay_no_seccomp(Gauntlet::host_overlay(&GAUNTLET_ENV).without_seccomp())]
-#[case::alpine_bind_no_seccomp(Gauntlet::alpine_bind(&GAUNTLET_ENV).without_seccomp())]
-#[case::alpine_overlay_no_seccomp(Gauntlet::alpine_overlay(&GAUNTLET_ENV).without_seccomp())]
+#[case::host_passthru_w_sc(Gauntlet::host_passthru(&GAUNTLET_ENV))]
+#[case::host_bind_w_sc(Gauntlet::host_bind(&GAUNTLET_ENV))]
+#[case::host_overlay_w_sc(Gauntlet::host_overlay(&GAUNTLET_ENV))]
+#[case::alpine_bind_w_sc(Gauntlet::alpine_bind(&GAUNTLET_ENV))]
+#[case::alpine_overlay_w_sc(Gauntlet::alpine_overlay(&GAUNTLET_ENV))]
+#[case::host_passthru_wo_sc(Gauntlet::host_passthru(&GAUNTLET_ENV).without_seccomp())]
+#[case::host_bind_wo_sc(Gauntlet::host_bind(&GAUNTLET_ENV).without_seccomp())]
+#[case::host_overlay_wo_sc(Gauntlet::host_overlay(&GAUNTLET_ENV).without_seccomp())]
+#[case::alpine_bind_wo_sc(Gauntlet::alpine_bind(&GAUNTLET_ENV).without_seccomp())]
+#[case::alpine_overlay_wo_sc(Gauntlet::alpine_overlay(&GAUNTLET_ENV).without_seccomp())]
 fn gauntlet_test(#[case] gauntlet: Gauntlet) {}
 
 /// Number of concurrent workers for stress testing.
@@ -286,7 +286,7 @@ stress_worker() {
 
     # Verify content of sample base files
     grep -q "base_data_1" /work/shared_arena/base_1.txt 2>&1 || { echo "P8 content fail: base_1.txt wrong"; exit 1; }
-    grep -q "base_data_50" /work/shared_arena/base_50.txt 2>&1 || { echo "P8 content fail: base_50.txt wrong"; exit 1; }
+    grep -q "base_data_{NUM_BASE_FILES}" /work/shared_arena/base_{NUM_BASE_FILES}.txt 2>&1 || { echo "P8 content fail: base_{NUM_BASE_FILES}.txt wrong"; exit 1; }
 
     # Verify our CoW'd base_cow file has the new content
     grep -q "I am modified $ID" "/work/shared_arena/base_cow_$ID.txt" 2>&1 || { echo "P8 content fail: base_cow_$ID.txt wrong"; exit 1; }

@@ -1,5 +1,8 @@
 use std::{
-    cell::RefCell, collections::HashMap, fmt::Debug, fs::read_link, path::PathBuf, sync::Arc,
+    cell::RefCell,
+    collections::{HashMap, HashSet},
+    fmt::Debug,
+    sync::Arc,
     time::Instant,
 };
 
@@ -16,11 +19,10 @@ use tracing::{
     Level, debug, debug_span, error, info, info_span, instrument, trace, trace_span, warn,
 };
 
-use crate::tracee::thread::TraceeThread;
-
 use super::{
     ThreadAction,
     bootstrap::BootstrapHandover,
+    handle,
     stats::ProgramStats,
     thread::TracedThread,
     vfs::{VFS, VfsRef},
@@ -34,6 +36,7 @@ use super::{
 pub struct Hypervisor {
     vfs: VFS,
     threads: HashMap<Pid, TracedThread>,
+    pending_children: HashSet<Pid>,
     root_pid: Pid,
     root_exit_code: Option<i32>,
     stats: Arc<RefCell<ProgramStats>>,
@@ -57,6 +60,7 @@ impl Hypervisor {
         Self {
             vfs,
             threads,
+            pending_children: HashSet::new(),
             root_pid,
             root_exit_code: None,
             stats,
@@ -154,17 +158,19 @@ impl Hypervisor {
         let mut thread = match self.threads.remove(&pid) {
             Some(thread) => thread,
             None => {
-                let new_thread = TracedThread::new(
-                    TraceeThread::new(pid),
-                    &mut self.vfs,
-                    Arc::clone(&self.stats),
+                if self.pending_children.insert(pid) {
+                    debug!(
+                        ?pid,
+                        "Unknown child stopped — stashing in pending_children until parent clone/fork event"
+                    );
+                    return Ok(());
+                }
+
+                debug!(
+                    ?pid,
+                    "Unknown child already in pending_children — waiting for parent clone/fork event"
                 );
-                let guest_cwd = read_link(format!("/proc/{}/cwd", pid.as_raw()))
-                    .ok()
-                    .and_then(|p| self.vfs.mask_path(&p))
-                    .unwrap_or_else(|| PathBuf::from("/"));
-                new_thread.env.borrow_mut().cwd = guest_cwd;
-                new_thread
+                return Ok(());
             }
         };
 
@@ -251,6 +257,7 @@ impl Hypervisor {
         status: WaitStatus,
     ) -> anyhow::Result<ThreadAction> {
         let threads = &mut self.threads;
+        let pending_children = &mut self.pending_children;
         match status {
             WaitStatus::PtraceSyscall(_) => thread.handle_syscall_stop(),
 
@@ -259,7 +266,7 @@ impl Hypervisor {
 
                 match event_raw_id {
                     libc::PTRACE_EVENT_EXEC => {
-                        super::handle::execve::exec_event_stop(thread, threads)?;
+                        handle::execve::exec_event_stop(thread, threads)?;
 
                         Ok(ThreadAction::Resume)
                     }
@@ -271,23 +278,24 @@ impl Hypervisor {
                     }
                     libc::PTRACE_EVENT_FORK
                     | libc::PTRACE_EVENT_VFORK
-                    | libc::PTRACE_EVENT_CLONE => {
-                        super::handle::clone::clone_fork_event_stop(thread, threads)
-                    }
+                    | libc::PTRACE_EVENT_CLONE => handle::clone::clone_fork_event_stop(
+                        thread,
+                        threads,
+                        pending_children,
+                        self.seccomp,
+                    ),
                     libc::PTRACE_EVENT_SECCOMP => {
-                        if self.seccomp {
-                            let syscall_info = thread.tracee.syscall_info.load()?;
-                            debug!(?syscall_info, last_entry_stop = ?thread.work.last_entry_stop, "Seccomp event stop triggered");
-
-                            let ret = thread.handle_seccomp_event_stop(&syscall_info);
-                            self.stats.borrow_mut().record(
-                                syscall_info.try_sysno(),
-                                ret,
-                                start_time,
-                            )
-                        } else {
+                        if !self.seccomp {
                             bail!("Seccomp event with seccomp disabled");
                         }
+
+                        let syscall_info = thread.tracee.syscall_info.load()?;
+                        debug!(?syscall_info, last_entry_stop = ?thread.work.last_entry_stop, "Seccomp event stop triggered");
+
+                        let ret = thread.handle_seccomp_event_stop(&syscall_info);
+                        self.stats
+                            .borrow_mut()
+                            .record(syscall_info.try_sysno(), ret, start_time)
                     }
                     libc::PTRACE_EVENT_STOP => {
                         if self.seccomp {
