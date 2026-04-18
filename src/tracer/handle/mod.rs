@@ -3,6 +3,7 @@ mod close;
 mod dup;
 pub(super) mod execve;
 mod getcwd;
+mod getdents64;
 mod identity;
 mod link;
 mod mknod;
@@ -176,14 +177,14 @@ pub fn syscall_exit_stop(
                 return Ok(());
             }
         }
+        getdents64 => {
+            getdents64::try_getdents64_merge(thread)?;
+            return Ok(());
+        }
         _ => {}
     }
 
     thread.try_open_path_tracking(&mut syscall, ret);
-
-    if thread.try_getdents64_merge(&syscall)?.is_break() {
-        return Ok(());
-    }
 
     Ok(())
 }

@@ -4,7 +4,6 @@ use std::{
     fmt::Debug,
     fs::read_link,
     hash::{Hash, Hasher},
-    io,
     ops::ControlFlow,
     path::{Path, PathBuf},
     sync::Arc,
@@ -25,7 +24,7 @@ use util::ffi::{CStringResultExt, TryToCString};
 use crate::tracee::{
     SyscallResult,
     native::NativeRegistersBackup,
-    registers::{EntryStop, ExitStop, Registers},
+    registers::{EntryStop, Registers},
     syscall_info::{SyscallInfo, SyscallStage, name},
     thread::TraceeThread,
 };
@@ -37,7 +36,7 @@ use super::{
     process_env::ProcessEnvironment,
     ptrace_ext,
     stats::ProgramStats,
-    vfs::{FsOp, ReaddirSessionKey, ResolutionResult, Symlinks, VFS, VfsRef, map_to_nix_errno},
+    vfs::{FsOp, ResolutionResult, Symlinks, VFS, VfsRef, map_to_nix_errno},
     work_state::{LastEntryStop, PathRewrite, WorkState},
 };
 
@@ -569,69 +568,6 @@ impl TracedThread {
                 );
             }
         }
-    }
-
-    pub fn try_getdents64_merge(
-        &mut self,
-        syscall: &LastEntryStop,
-    ) -> anyhow::Result<ControlFlow<()>> {
-        if syscall.no != getdents64 {
-            return Ok(ControlFlow::Continue(()));
-        }
-
-        let regs = self.tracee.registers.load::<ExitStop>()?;
-        let fd = regs.syscall.args[0];
-        let buf_addr = regs.syscall.args[1];
-        let count = regs.syscall.args[2];
-
-        if let Some(path) = self.env.borrow().fd_paths.get(&fd).cloned() {
-            debug!(fd, path = %path.display(), count, "getdents64: ensuring readdir session");
-            if let Err(e) = self.vfs.ensure_readdir_session(
-                ReaddirSessionKey {
-                    tgid: self.tgid,
-                    fd,
-                },
-                &path,
-                &self.env.borrow().cwd,
-            ) {
-                error!(%e, fd, "Failed to ensure readdir session (not a directory?), returning error");
-                regs.with(|r| r.result = Err(map_to_nix_errno(&e as &io::Error)))?;
-                return Ok(ControlFlow::Break(()));
-            }
-
-            match self.vfs.read_readdir_session(
-                ReaddirSessionKey {
-                    tgid: self.tgid,
-                    fd,
-                },
-                count,
-            ) {
-                Ok((merged_buf, eof)) => {
-                    debug!(
-                        fd,
-                        buf_size = merged_buf.len(),
-                        eof,
-                        "getdents64: readdir session result"
-                    );
-                    if !merged_buf.is_empty() {
-                        self.tracee.memory.write_bytes(buf_addr, &merged_buf)?;
-                        regs.with(|r| r.result = Ok(merged_buf.len() as u64))?;
-                    } else if eof {
-                        regs.with(|r| r.result = Ok(0))?;
-                    } else {
-                        regs.with(|r| r.result = Ok(0))?;
-                    }
-                }
-                Err(e) => {
-                    warn!(?e, "read_readdir_session returned error, returning error");
-                    regs.with(|r| r.result = Err(map_to_nix_errno(&e as &io::Error)))?;
-                }
-            }
-        } else {
-            debug!(fd, "getdents64: FD not tracked, bypassing VFS");
-        }
-
-        Ok(ControlFlow::Break(()))
     }
 
     pub fn resolve_fd(&self, fd: u64) -> Option<PathBuf> {
