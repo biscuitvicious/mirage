@@ -5,6 +5,7 @@ pub(super) mod execve;
 mod identity;
 mod link;
 mod rename;
+mod rmdir;
 mod scratch;
 mod stat;
 
@@ -101,7 +102,7 @@ pub fn syscall_entry_stop(thread: &mut TracedThread, syscall: &mut LastEntryStop
         return Ok(());
     }
 
-    if thread.try_rmdir(syscall)?.is_break() {
+    if rmdir::try_rmdir(thread, syscall)?.is_break() {
         return Ok(());
     }
 
