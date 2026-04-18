@@ -1,0 +1,31 @@
+use std::ops::ControlFlow;
+
+use anyhow::Result;
+use nix::errno::Errno;
+use syscalls::Sysno::*;
+use tracing::info;
+
+use crate::tracee::registers::EntryStop;
+use crate::tracer::{thread::TracedThread, work_state::LastEntryStop};
+
+pub fn device_guard(
+    thread: &mut TracedThread,
+    syscall: &mut LastEntryStop,
+) -> Result<ControlFlow<()>> {
+    let mode_arg_idx = if syscall.no == mknodat { 2 } else { 1 };
+    let mode = syscall.args[mode_arg_idx] as u32;
+    let file_type = mode & libc::S_IFMT;
+
+    if file_type == libc::S_IFCHR || file_type == libc::S_IFBLK {
+        let regs = thread.tracee.registers.load::<EntryStop>()?;
+        info!(
+            syscall = %syscall.no,
+            mode = format!("{:#o}", mode),
+            "mknod device creation blocked (EPERM)"
+        );
+        syscall.suppress(Err(Errno::EPERM), &regs)?;
+        return Ok(ControlFlow::Break(()));
+    }
+
+    Ok(ControlFlow::Continue(()))
+}

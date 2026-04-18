@@ -523,37 +523,6 @@ impl TracedThread {
         self.auto_resolve_fd_arg(syscall, auto_resolve, &regs)
     }
 
-    pub fn try_mknod_device_guard(
-        &mut self,
-        syscall: &mut LastEntryStop,
-    ) -> anyhow::Result<ControlFlow<()>> {
-        #[cfg(target_arch = "x86_64")]
-        let is_mknod = syscall.no == mknod || syscall.no == mknodat;
-        #[cfg(target_arch = "aarch64")]
-        let is_mknod = syscall.no == mknodat;
-
-        if !is_mknod {
-            return Ok(ControlFlow::Continue(()));
-        }
-
-        let mode_arg_idx = if syscall.no == mknodat { 2 } else { 1 };
-        let mode = syscall.args[mode_arg_idx] as u32;
-        let file_type = mode & libc::S_IFMT;
-
-        if file_type == libc::S_IFCHR || file_type == libc::S_IFBLK {
-            let regs = self.tracee.registers.load::<EntryStop>()?;
-            info!(
-                syscall = %syscall.no,
-                mode = format!("{:#o}", mode),
-                "mknod device creation blocked (EPERM)"
-            );
-            syscall.suppress(Err(Errno::EPERM), &regs)?;
-            return Ok(ControlFlow::Break(()));
-        }
-
-        Ok(ControlFlow::Continue(()))
-    }
-
     #[instrument(level = Level::DEBUG, skip(self), fields(%self.pid), err)]
     pub fn handle_syscall_exit_stop(
         &mut self,

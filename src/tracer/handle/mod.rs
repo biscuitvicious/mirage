@@ -4,6 +4,7 @@ mod dup;
 pub(super) mod execve;
 mod identity;
 mod link;
+mod mknod;
 mod rename;
 mod rmdir;
 mod scratch;
@@ -87,11 +88,19 @@ pub fn syscall_entry_stop(thread: &mut TracedThread, syscall: &mut LastEntryStop
         link | linkat => return link::handle_link(thread, syscall),
         #[cfg(target_arch = "aarch64")]
         linkat => return link::handle_link(thread, syscall),
+        #[cfg(target_arch = "x86_64")]
+        mknod | mknodat => {
+            if mknod::device_guard(thread, syscall)?.is_break() {
+                return Ok(());
+            }
+        }
+        #[cfg(target_arch = "aarch64")]
+        mknodat => {
+            if mknod::device_guard(thread, syscall)?.is_break() {
+                return Ok(());
+            }
+        }
         _ => {}
-    }
-
-    if thread.try_mknod_device_guard(syscall)?.is_break() {
-        return Ok(());
     }
 
     if thread.try_path_virtualization(syscall)?.is_break() {
