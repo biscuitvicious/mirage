@@ -1,4 +1,5 @@
 mod chdir;
+pub(super) mod clone;
 mod close;
 mod dup;
 pub(super) mod execve;

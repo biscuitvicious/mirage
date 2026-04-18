@@ -1,6 +1,5 @@
 use std::{
     cell::RefCell,
-    collections::HashMap,
     fmt::Debug,
     fs::read_link,
     path::{Path, PathBuf},
@@ -14,7 +13,7 @@ use nix::{
     unistd::Pid,
 };
 use syscalls::Sysno::{self, *};
-use tracing::{Level, debug, debug_span, error, field::Empty, info, instrument, trace, warn};
+use tracing::{Level, debug, debug_span, field::Empty, instrument, trace, warn};
 
 use crate::tracee::{
     SyscallResult,
@@ -25,7 +24,7 @@ use crate::tracee::{
 
 use super::{
     ThreadAction,
-    memory::scratch::{ScratchAllocation, ScratchAllocationError, TracerScratchArea},
+    memory::scratch::{ScratchAllocation, ScratchAllocationError},
     process_env::ProcessEnvironment,
     ptrace_ext,
     stats::ProgramStats,
@@ -175,126 +174,6 @@ impl TracedThread {
                 self.pid, pending_signal
             )
         })
-    }
-
-    pub fn handle_clone_fork_event_stop(
-        &mut self,
-        threads: &mut HashMap<Pid, TracedThread>,
-    ) -> anyhow::Result<ThreadAction> {
-        match ptrace::getevent(self.pid) {
-            Ok(child_raw_pid) => {
-                let child_pid = Pid::from_raw(child_raw_pid as i32);
-
-                let is_thread = self
-                    .work
-                    .pending_clone_flags
-                    .map(|flags| (flags as i32) & libc::CLONE_THREAD != 0)
-                    .unwrap_or(false);
-
-                let (child_tgid, child_env) = if is_thread {
-                    debug!(parent = %self.pid, child = %child_pid, "Thread created (CLONE_THREAD)");
-                    (self.tgid, Arc::clone(&self.env))
-                } else {
-                    debug!(parent = %self.pid, child = %child_pid, "Process forked");
-                    (
-                        child_pid.as_raw(),
-                        ProcessEnvironment::inherit_from(&self.env.borrow()),
-                    )
-                };
-
-                use std::collections::hash_map::Entry;
-                match threads.entry(child_pid) {
-                    Entry::Vacant(slot) => {
-                        let mut child_thread = TracedThread::new(
-                            TraceeThread::new(child_pid),
-                            &mut self.vfs,
-                            Arc::clone(&self.stats),
-                        );
-
-                        child_thread.work.pending_sigstop_suppression = true;
-                        child_thread.tgid = child_tgid;
-
-                        if let Some(parent_scratch) = &self.env.borrow().scratch_area {
-                            child_thread.env.borrow_mut().scratch_area =
-                                Some(TracerScratchArea::new(parent_scratch.orig));
-                        }
-
-                        child_thread.env = child_env;
-
-                        info!(
-                            parent = %self.pid,
-                            child = %child_pid,
-                            tgid = child_tgid,
-                            is_thread = is_thread,
-                            scratch_inherited = self.env.borrow().scratch_area.is_some(),
-                            "Child process registered with inherited state"
-                        );
-                        slot.insert(child_thread);
-                    }
-                    Entry::Occupied(mut slot) => {
-                        let child_thread = slot.get_mut();
-
-                        child_thread.work.pending_sigstop_suppression = true;
-                        child_thread.tgid = child_tgid;
-
-                        if is_thread {
-                            let parent_env = self.env.borrow();
-                            let mut child_env = child_thread.env.borrow_mut();
-
-                            if !child_env.cwd_dirty {
-                                child_env.cwd = parent_env.cwd.clone();
-                            }
-
-                            for (fd, path) in &parent_env.fd_paths {
-                                if !child_env.is_fd_dirty(*fd) {
-                                    child_env
-                                        .fd_paths
-                                        .entry(*fd)
-                                        .or_insert_with(|| path.clone());
-                                }
-                            }
-                        } else {
-                            let parent_env = self.env.borrow();
-                            let mut child_env = child_thread.env.borrow_mut();
-
-                            if !child_env.cwd_dirty {
-                                child_env.cwd = parent_env.cwd.clone();
-                            }
-
-                            for (fd, path) in &parent_env.fd_paths {
-                                if !child_env.is_fd_dirty(*fd) {
-                                    child_env
-                                        .fd_paths
-                                        .entry(*fd)
-                                        .or_insert_with(|| path.clone());
-                                }
-                            }
-                        }
-
-                        let (cwd_display, fd_count) = {
-                            let env = child_thread.env.borrow();
-                            (env.cwd.display().to_string(), env.fd_paths.len())
-                        };
-
-                        info!(
-                            parent = %self.pid,
-                            child = %child_pid,
-                            cwd = %cwd_display,
-                            fd_count = fd_count,
-                            "Late parent event: merged inherited state into existing child"
-                        );
-                    }
-                }
-            }
-            Err(e) => {
-                error!(
-                    error = ?e,
-                    "Failed to get child PID from ptrace event!"
-                );
-            }
-        }
-
-        Ok(ThreadAction::Resume)
     }
 
     #[instrument(level = Level::DEBUG, skip(self), fields(%self.pid), err)]

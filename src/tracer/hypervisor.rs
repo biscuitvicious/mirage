@@ -271,7 +271,9 @@ impl Hypervisor {
                     }
                     libc::PTRACE_EVENT_FORK
                     | libc::PTRACE_EVENT_VFORK
-                    | libc::PTRACE_EVENT_CLONE => thread.handle_clone_fork_event_stop(threads),
+                    | libc::PTRACE_EVENT_CLONE => {
+                        super::handle::clone::clone_fork_event_stop(thread, threads)
+                    }
                     libc::PTRACE_EVENT_SECCOMP => {
                         if self.seccomp {
                             let syscall_info = thread.tracee.syscall_info.load()?;
