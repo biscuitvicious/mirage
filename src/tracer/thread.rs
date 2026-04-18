@@ -23,8 +23,10 @@ use tracing::{
     warn,
 };
 
-use util::ffi::{CStringResultExt, TryToCString};
-use util::mem::word_align;
+use util::{
+    ffi::{CStringResultExt, TryToCString},
+    mem::word_align,
+};
 
 use crate::tracee::{
     SyscallResult,
@@ -45,6 +47,7 @@ use super::{
     },
     process_env::ProcessEnvironment,
     ptrace_ext,
+    seccomp::is_seccomp_traced_syscall,
     stats::ProgramStats,
     vfs::{FsOp, ReaddirSessionKey, ResolutionResult, Symlinks, VFS, VfsRef, map_to_nix_errno},
     work_state::{LastEntryStop, MmapInjection, PathRewrite, SyscallSuppression, WorkState},
@@ -446,6 +449,11 @@ impl TracedThread {
         let _ = span.enter();
 
         if self.try_scratch_alloc(syscall)?.is_break() {
+            return Ok(());
+        }
+
+        // Early exit for syscalls not in seccomp filter (after mmap injection)
+        if !is_seccomp_traced_syscall(syscall.no) {
             return Ok(());
         }
 
