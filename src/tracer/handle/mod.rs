@@ -7,6 +7,7 @@ mod getdents64;
 mod identity;
 mod link;
 mod mknod;
+mod open;
 mod rename;
 mod rmdir;
 mod scratch;
@@ -184,7 +185,7 @@ pub fn syscall_exit_stop(
         _ => {}
     }
 
-    thread.try_open_path_tracking(&mut syscall, ret);
+    open::track_exit(thread, &mut syscall, ret);
 
     Ok(())
 }

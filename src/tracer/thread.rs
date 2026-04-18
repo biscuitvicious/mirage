@@ -531,45 +531,6 @@ impl TracedThread {
         super::handle::syscall_exit_stop(self, syscall, ret)
     }
 
-    pub fn try_open_path_tracking(&mut self, syscall: &mut LastEntryStop, ret: SyscallResult) {
-        let is_open_op = match syscall.no {
-            openat | openat2 => true,
-            #[cfg(target_arch = "x86_64")]
-            open => true,
-            _ => false,
-        };
-
-        let pending_open_path = if is_open_op {
-            syscall.pending_open_path.take()
-        } else {
-            None
-        };
-
-        let Some(guest_path) = pending_open_path else {
-            return;
-        };
-
-        match ret {
-            Ok(fd) => {
-                let mut env = self.env.borrow_mut();
-                env.fd_dirty.insert(fd);
-                env.fd_paths.insert(fd, guest_path.clone());
-                debug!(
-                    fd,
-                    guest_path = %guest_path.to_string_lossy(),
-                    "open success (fd tracked)"
-                );
-            }
-            Err(errno) => {
-                error!(
-                    %errno,
-                    guest_path = %guest_path.to_string_lossy(),
-                    "open failed"
-                );
-            }
-        }
-    }
-
     pub fn resolve_fd(&self, fd: u64) -> Option<PathBuf> {
         if let Some(path) = self.env.borrow().fd_paths.get(&fd) {
             return Some(path.clone());
