@@ -2,12 +2,14 @@ mod chdir;
 mod close;
 mod dup;
 pub(super) mod execve;
+mod fd;
 mod getcwd;
 mod getdents64;
 mod identity;
 mod link;
 mod mknod;
 mod open;
+mod path;
 mod rename;
 mod rmdir;
 mod scratch;
@@ -106,11 +108,11 @@ pub fn syscall_entry_stop(thread: &mut TracedThread, syscall: &mut LastEntryStop
         _ => {}
     }
 
-    if thread.try_path_virtualization(syscall)?.is_break() {
+    if path::try_path_virtualization(thread, syscall)?.is_break() {
         return Ok(());
     }
 
-    if thread.try_fd_virtualization(syscall)?.is_break() {
+    if fd::try_fd_virtualization(thread, syscall)?.is_break() {
         return Ok(());
     }
 
