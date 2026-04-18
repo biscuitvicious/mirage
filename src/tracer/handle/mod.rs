@@ -2,6 +2,7 @@ mod chdir;
 mod close;
 mod dup;
 pub(super) mod execve;
+mod getcwd;
 mod identity;
 mod link;
 mod mknod;
@@ -170,14 +171,15 @@ pub fn syscall_exit_stop(
         fstat | fstatat | statx => {
             stat::inode_rewrite_exit(thread, &syscall, ret);
         }
+        getcwd => {
+            if getcwd::try_getcwd_rewrite(thread, &syscall, ret)?.is_break() {
+                return Ok(());
+            }
+        }
         _ => {}
     }
 
     thread.try_open_path_tracking(&mut syscall, ret);
-
-    if thread.try_getcwd_rewrite(&syscall, ret)?.is_break() {
-        return Ok(());
-    }
 
     if thread.try_getdents64_merge(&syscall)?.is_break() {
         return Ok(());

@@ -571,44 +571,6 @@ impl TracedThread {
         }
     }
 
-    pub fn try_getcwd_rewrite(
-        &mut self,
-        syscall: &LastEntryStop,
-        ret: SyscallResult,
-    ) -> anyhow::Result<ControlFlow<()>> {
-        if syscall.no != getcwd {
-            return Ok(ControlFlow::Continue(()));
-        }
-
-        let Ok(_) = ret else {
-            return Ok(ControlFlow::Continue(()));
-        };
-
-        let buf_addr = syscall.args[0];
-
-        let host_path = match self.tracee.memory.read_string(buf_addr) {
-            Ok(p) => p,
-            Err(e) => {
-                error!(?e, "GETCWD: Failed to read path from tracee memory");
-                let regs = self.tracee.registers.load::<ExitStop>()?;
-                regs.with(|r| r.result = Err(Errno::EPROTO))?;
-                return Ok(ControlFlow::Break(()));
-            }
-        };
-
-        let guest_path = self
-            .vfs
-            .mask_path(Path::new(&host_path))
-            .unwrap_or_else(|| PathBuf::from(&host_path));
-
-        let cstr = guest_path.try_to_c_string().nix()?;
-        self.tracee.memory.write_cstring(buf_addr, &cstr)?;
-
-        let regs = self.tracee.registers.load::<ExitStop>()?;
-        regs.with(|r| r.result = Ok((cstr.count_bytes() + 1) as u64))?;
-        Ok(ControlFlow::Break(()))
-    }
-
     pub fn try_getdents64_merge(
         &mut self,
         syscall: &LastEntryStop,
