@@ -1,6 +1,7 @@
 mod chdir;
 mod close;
 mod dup;
+pub(super) mod execve;
 mod identity;
 mod scratch;
 mod stat;
@@ -40,7 +41,7 @@ pub fn syscall_entry_stop(thread: &mut TracedThread, syscall: &mut LastEntryStop
         setuid | setgid => return suppress(thread, syscall, Ok(0)),
         execve | execveat => {
             let regs = thread.tracee.registers.load::<EntryStop>()?;
-            return thread.handle_execve_entry_stop(syscall, &regs);
+            return execve::entry_stop(thread, syscall, &regs);
         }
         chdir => {
             chdir::track_entry(thread, syscall);

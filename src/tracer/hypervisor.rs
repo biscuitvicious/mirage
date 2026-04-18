@@ -259,7 +259,7 @@ impl Hypervisor {
 
                 match event_raw_id {
                     libc::PTRACE_EVENT_EXEC => {
-                        thread.handle_exec_event_stop(threads)?;
+                        super::handle::execve::exec_event_stop(thread, threads)?;
 
                         Ok(ThreadAction::Resume)
                     }
