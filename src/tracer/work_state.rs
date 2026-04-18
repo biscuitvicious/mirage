@@ -105,9 +105,7 @@ impl LastEntryStop {
             r.syscall.nr = -1_i64 as u64;
         })?;
 
-        self.pending_suppression = Some(SyscallSuppression {
-            injected_result: inject_result,
-        });
+        self.pending_suppression = Some(SyscallSuppression { inject_result });
 
         Ok(())
     }
@@ -139,7 +137,7 @@ impl Debug for LastEntryStop {
 
 #[derive(Clone, Debug)]
 pub struct SyscallSuppression {
-    pub injected_result: SyscallResult,
+    pub inject_result: SyscallResult,
 }
 
 /// Metadata for an injected mmap syscall used to allocate tracer scratch space.

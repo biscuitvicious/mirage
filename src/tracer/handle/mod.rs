@@ -1,19 +1,21 @@
+mod identity;
 mod scratch;
 
 use std::ops::ControlFlow;
 
 use anyhow::Result;
-use syscalls::Sysno;
-use tracing::{trace, trace_span};
+use syscalls::Sysno::*;
+use tracing::trace_span;
+
+use crate::tracee::{
+    SyscallResult,
+    registers::{EntryStop, ExitStop},
+};
 
 use super::{
     seccomp::is_seccomp_traced_syscall,
     thread::TracedThread,
     work_state::{LastEntryStop, SyscallSuppression},
-};
-use crate::tracee::{
-    SyscallResult,
-    registers::{EntryStop, ExitStop},
 };
 
 pub fn syscall_entry_stop(thread: &mut TracedThread, syscall: &mut LastEntryStop) -> Result<()> {
@@ -28,28 +30,15 @@ pub fn syscall_entry_stop(thread: &mut TracedThread, syscall: &mut LastEntryStop
         return Ok(());
     }
 
-    if syscall.no == Sysno::clone {
-        thread.work.pending_clone_flags = Some(syscall.args[0]);
-        trace!(flags = syscall.args[0], "Captured clone flags at entry");
-    }
-
-    if syscall.no == Sysno::exit_group {
-        thread.work.pending_exit_group_status = Some(syscall.args[0] as i32);
-        trace!(
-            status = syscall.args[0],
-            "Captured exit_group status at entry"
-        );
-    }
-
-    if syscall.no == Sysno::setgid || syscall.no == Sysno::setuid {
-        let regs = thread.tracee.registers.load::<EntryStop>()?;
-        syscall.suppress(Ok(0), &regs)?;
-        return Ok(());
-    }
-
-    if syscall.no == Sysno::execve || syscall.no == Sysno::execveat {
-        let regs = thread.tracee.registers.load::<EntryStop>()?;
-        return thread.handle_execve_entry_stop(syscall, &regs);
+    match syscall.no {
+        clone => identity::capture_clone_flags(thread, syscall),
+        exit_group => identity::capture_exit_status(thread, syscall),
+        setuid | setgid => return suppress(thread, syscall, Ok(0)),
+        execve | execveat => {
+            let regs = thread.tracee.registers.load::<EntryStop>()?;
+            return thread.handle_execve_entry_stop(syscall, &regs);
+        }
+        _ => {}
     }
 
     thread.try_chdir_tracking(syscall);
@@ -113,7 +102,7 @@ pub fn syscall_exit_stop(
         return Ok(());
     }
 
-    if suppression_injection(thread, &mut syscall)?.is_break() {
+    if inject_suppression(thread, &mut syscall)?.is_break() {
         return Ok(());
     }
 
@@ -121,12 +110,11 @@ pub fn syscall_exit_stop(
         return Ok(());
     }
 
-    if syscall.no == Sysno::execve || syscall.no == Sysno::execveat {
-        return Ok(());
-    }
-
-    if syscall.no == Sysno::clone {
-        thread.work.pending_clone_flags = None;
+    match syscall.no {
+        execve | execveat => return Ok(()),
+        clone => identity::clear_clone_flags(thread),
+        uname => return identity::uname_nodename_rewrite(thread, &syscall, ret),
+        _ => {}
     }
 
     thread.try_open_path_tracking(&mut syscall, ret);
@@ -145,22 +133,31 @@ pub fn syscall_exit_stop(
     thread.try_dup_tracking(&syscall, ret);
     thread.try_stat_inode_rewrite(&syscall, ret);
     thread.try_fcntl_dup_tracking(&syscall, ret);
-    thread.try_uname_nodename_rewrite(&syscall, ret)?;
 
     Ok(())
 }
 
-fn suppression_injection(
+pub(super) fn suppress(
+    thread: &mut TracedThread,
+    syscall: &mut LastEntryStop,
+    result: SyscallResult,
+) -> Result<()> {
+    let regs = thread.tracee.registers.load::<EntryStop>()?;
+    syscall.suppress(result, &regs)?;
+    Ok(())
+}
+
+fn inject_suppression(
     thread: &mut TracedThread,
     syscall: &mut LastEntryStop,
 ) -> Result<ControlFlow<()>> {
-    let Some(SyscallSuppression { injected_result }) = syscall.pending_suppression.take() else {
+    let Some(SyscallSuppression { inject_result }) = syscall.pending_suppression.take() else {
         return Ok(ControlFlow::Continue(()));
     };
 
     let regs = thread.tracee.registers.load::<ExitStop>()?;
     regs.with(|r| {
-        r.result = injected_result;
+        r.result = inject_result;
         r.syscall.set_sysno(syscall.no);
     })?;
 

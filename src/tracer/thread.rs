@@ -1076,39 +1076,6 @@ impl TracedThread {
         }
     }
 
-    const UTSNAME_NODENAME_OFFSET: usize = 65;
-    const VIRTUAL_HOSTNAME: &str = "localhost";
-
-    pub fn try_uname_nodename_rewrite(
-        &mut self,
-        syscall: &LastEntryStop,
-        ret: SyscallResult,
-    ) -> anyhow::Result<()> {
-        if syscall.no != uname {
-            return Ok(());
-        }
-
-        let Ok(_) = ret else {
-            return Ok(());
-        };
-
-        let buf_addr = syscall.args[0];
-        if buf_addr == 0 {
-            let regs = self.tracee.registers.load::<ExitStop>()?;
-            regs.with(|r| r.result = Err(Errno::EINVAL))?;
-            return Ok(());
-        }
-
-        let nodename_addr = buf_addr + Self::UTSNAME_NODENAME_OFFSET as u64;
-
-        self.tracee
-            .memory
-            .write_string(nodename_addr, Self::VIRTUAL_HOSTNAME)
-            .with_context(|| format!("UNAME: Failed to write nodename at {:#x}", nodename_addr))?;
-
-        Ok(())
-    }
-
     pub fn try_close_cleanup(&mut self, syscall: &LastEntryStop, ret: SyscallResult) {
         if syscall.no != close {
             return;
