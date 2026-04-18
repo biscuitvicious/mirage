@@ -62,7 +62,7 @@ pub fn handle_link(thread: &mut TracedThread, syscall: &mut LastEntryStop) -> Re
             }
             drop(env);
 
-            let link_guest = match thread.resolve_guest_path(&link_path, link_dirfd) {
+            let link_guest = match super::path::resolve_guest_path(thread, &link_path, link_dirfd) {
                 Ok(p) => p,
                 Err(e) => {
                     warn!(?link_path, ?link_dirfd, error = %e, "Failed to resolve link path for link (AT_EMPTY_PATH)");
@@ -91,7 +91,11 @@ pub fn handle_link(thread: &mut TracedThread, syscall: &mut LastEntryStop) -> Re
             }
 
             let link_cstr = link_resolved.host_path.try_to_c_string().nix()?;
-            let alloc = thread.allocate_scratch_memory(syscall, link_cstr.count_bytes() + 1)?;
+            let alloc = super::scratch::allocate_scratch_memory(
+                thread,
+                syscall,
+                link_cstr.count_bytes() + 1,
+            )?;
             thread.tracee.memory.write_cstring(&alloc, &link_cstr)?;
             regs.with(|r| r.syscall.args[link_idx] = *alloc)?;
 
@@ -99,7 +103,7 @@ pub fn handle_link(thread: &mut TracedThread, syscall: &mut LastEntryStop) -> Re
             return Ok(());
         }
 
-        let src_guest = match thread.resolve_guest_path(&src_path, src_dirfd) {
+        let src_guest = match super::path::resolve_guest_path(thread, &src_path, src_dirfd) {
             Ok(p) => p,
             Err(e) => {
                 warn!(?src_path, ?src_dirfd, error = %e, "Failed to resolve source path for link");
@@ -107,7 +111,7 @@ pub fn handle_link(thread: &mut TracedThread, syscall: &mut LastEntryStop) -> Re
                 return Ok(());
             }
         };
-        let link_guest = match thread.resolve_guest_path(&link_path, link_dirfd) {
+        let link_guest = match super::path::resolve_guest_path(thread, &link_path, link_dirfd) {
             Ok(p) => p,
             Err(e) => {
                 warn!(?link_path, ?link_dirfd, error = %e, "Failed to resolve link path for link");
@@ -154,7 +158,7 @@ pub fn handle_link(thread: &mut TracedThread, syscall: &mut LastEntryStop) -> Re
 
         let src_aligned = word_align(src_cstr.count_bytes() + 1);
         let combined_size = src_aligned + word_align(link_cstr.count_bytes() + 1);
-        let alloc = thread.allocate_scratch_memory(syscall, combined_size)?;
+        let alloc = super::scratch::allocate_scratch_memory(thread, syscall, combined_size)?;
 
         thread.tracee.memory.write_cstring(&alloc, &src_cstr)?;
         let link_addr = *alloc + src_aligned as u64;

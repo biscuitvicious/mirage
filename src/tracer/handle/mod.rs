@@ -117,8 +117,13 @@ pub fn syscall_entry_stop(thread: &mut TracedThread, syscall: &mut LastEntryStop
         return Ok(());
     }
 
-    if rmdir::try_rmdir(thread, syscall)?.is_break() {
-        return Ok(());
+    match syscall.no {
+        #[cfg(target_arch = "x86_64")]
+        rmdir => rmdir::handle_rmdir(thread, syscall)?,
+        unlinkat if (syscall.args[2] & libc::AT_REMOVEDIR as u64) != 0 => {
+            rmdir::handle_rmdir(thread, syscall)?;
+        }
+        _ => {}
     }
 
     Ok(())

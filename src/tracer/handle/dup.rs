@@ -110,7 +110,7 @@ pub fn track_exit(thread: &mut TracedThread, syscall: &LastEntryStop, ret: Sysca
     env.fd_dirty.insert(new_fd);
     let old_fd = syscall.args[0];
     drop(env);
-    if let Some(path) = thread.resolve_fd(old_fd) {
+    if let Some(path) = super::fd::resolve_fd(thread, old_fd) {
         info!(old_fd, new_fd, ?path, "DUP: Tracking duplicated FD");
         thread.env.borrow_mut().fd_paths.insert(new_fd, path);
     }
@@ -133,7 +133,7 @@ pub fn fcntl_track_exit(thread: &mut TracedThread, syscall: &LastEntryStop, ret:
         let mut env = thread.env.borrow_mut();
         env.fd_dirty.insert(new_fd);
         drop(env);
-        if let Some(path) = thread.resolve_fd(old_fd) {
+        if let Some(path) = super::fd::resolve_fd(thread, old_fd) {
             info!(old_fd, new_fd, ?path, "FCNTL DUP: Tracking duplicated FD");
             thread.env.borrow_mut().fd_paths.insert(new_fd, path);
         }

@@ -1,17 +1,82 @@
 use std::ops::ControlFlow;
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail, format_err};
 use syscalls::Sysno;
 use tracing::info;
 
 use crate::tracee::{
-    SyscallResult, memory::RemoteBuffer, native::InstructionPointer, registers::EntryStop,
+    SyscallResult,
+    memory::RemoteBuffer,
+    native::{InstructionPointer, NativeRegistersBackup},
+    registers::EntryStop,
 };
 use crate::tracer::thread::TracedThread;
 use crate::tracer::{
-    memory::scratch::TracerScratchArea,
+    memory::scratch::{ScratchAllocation, ScratchAllocationError, TracerScratchArea},
     work_state::{LastEntryStop, MmapInjection},
 };
+
+pub fn execute_mmap_injection(
+    thread: &mut TracedThread,
+    backup: NativeRegistersBackup,
+    size: usize,
+) -> Result<()> {
+    let mut native = backup.snapshot;
+
+    let args = [
+        0,
+        size as u64,
+        (libc::PROT_READ | libc::PROT_WRITE) as u64,
+        (libc::MAP_PRIVATE | libc::MAP_ANONYMOUS) as u64,
+        !0u64,
+        0,
+    ];
+
+    #[cfg(target_arch = "x86_64")]
+    {
+        use syscalls::Sysno::*;
+        native.rax = mmap as u64;
+        native.orig_rax = mmap as u64;
+        [
+            native.rdi, native.rsi, native.rdx, native.r10, native.r8, native.r9,
+        ] = args;
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    {
+        use syscalls::Sysno::*;
+        native.regs[8] = mmap as u64;
+        native.regs[0..6].copy_from_slice(&args);
+        native.orig_x0 = 0;
+    }
+
+    thread.tracee.registers.native.save(native)?;
+
+    Ok(())
+}
+
+pub fn allocate_scratch_memory(
+    thread: &TracedThread,
+    syscall: &mut LastEntryStop,
+    required_size: usize,
+) -> Result<ScratchAllocation> {
+    let env = thread.env.borrow();
+
+    let scratch_area = env.scratch_area.as_ref().ok_or(format_err!(
+        ScratchAllocationError::ScratchAreaNotInitialized
+    ))?;
+
+    let allocation = scratch_area.allocate(required_size).with_context(|| {
+        format!(
+            "Failed to allocate {} bytes from scratch area",
+            required_size
+        )
+    })?;
+
+    syscall.scratch_allocations.insert(allocation.clone());
+
+    Ok(allocation)
+}
 
 pub fn scratch_alloc(
     thread: &mut TracedThread,
@@ -78,7 +143,7 @@ pub fn mmap_injection(
             )
         }
 
-        thread.execute_mmap_injection(original_registers, size)?;
+        execute_mmap_injection(thread, original_registers, size)?;
 
         thread.work.pending_mmap_injection = Some(MmapInjection::WaitingForResult {
             size,

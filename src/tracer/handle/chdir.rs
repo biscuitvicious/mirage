@@ -18,7 +18,7 @@ pub fn track_entry(thread: &TracedThread, syscall: &mut LastEntryStop) {
     if path_ptr != 0
         && let Ok(path_str) = thread.tracee.memory.read_string(path_ptr)
     {
-        match thread.resolve_guest_path(&path_str, None) {
+        match super::path::resolve_guest_path(thread, &path_str, None) {
             Ok(guest_path) => {
                 syscall.pending_chdir_path = Some(guest_path);
             }
@@ -77,7 +77,7 @@ pub fn exit_stop(thread: &mut TracedThread, syscall: &mut LastEntryStop, ret: Sy
         && let Ok(0) = ret
     {
         let fd = syscall.args[0];
-        if let Some(path) = thread.resolve_fd(fd) {
+        if let Some(path) = super::fd::resolve_fd(thread, fd) {
             let new_cwd = path.clone();
             info!(?new_cwd, "FCHDIR: Updating CWD");
             let mut env = thread.env.borrow_mut();

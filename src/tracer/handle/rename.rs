@@ -29,7 +29,7 @@ pub fn handle_rename(thread: &mut TracedThread, syscall: &mut LastEntryStop) -> 
         thread.tracee.memory.read_string(old_ptr),
         thread.tracee.memory.read_string(new_ptr),
     ) {
-        let old_guest = match thread.resolve_guest_path(&old_path, dfds.0) {
+        let old_guest = match super::path::resolve_guest_path(thread, &old_path, dfds.0) {
             Ok(p) => p,
             Err(e) => {
                 warn!(?old_path, dirfd = ?dfds.0, error = %e, "Failed to resolve old path for rename");
@@ -37,7 +37,7 @@ pub fn handle_rename(thread: &mut TracedThread, syscall: &mut LastEntryStop) -> 
                 return Ok(());
             }
         };
-        let new_guest = match thread.resolve_guest_path(&new_path, dfds.1) {
+        let new_guest = match super::path::resolve_guest_path(thread, &new_path, dfds.1) {
             Ok(p) => p,
             Err(e) => {
                 warn!(?new_path, dirfd = ?dfds.1, error = %e, "Failed to resolve new path for rename");

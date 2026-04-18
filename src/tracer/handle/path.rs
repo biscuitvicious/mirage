@@ -1,10 +1,10 @@
 use std::{
     collections::hash_map::DefaultHasher,
     hash::{Hash, Hasher},
-    path::PathBuf,
+    path::{Path, PathBuf},
 };
 
-use anyhow::bail;
+use anyhow::{Result, bail};
 use nix::errno::Errno;
 use syscalls::Sysno::*;
 use tracing::{debug, info, trace};
@@ -19,6 +19,22 @@ use crate::tracer::{
     vfs::{FsOp, Symlinks, map_to_nix_errno},
     work_state::{LastEntryStop, PathRewrite},
 };
+
+use super::fd;
+
+pub fn resolve_guest_path(
+    thread: &TracedThread,
+    path: impl AsRef<Path>,
+    dirfd: Option<i32>,
+) -> Result<PathBuf> {
+    let base = match dirfd {
+        Some(libc::AT_FDCWD) | None => thread.env.borrow().cwd.clone(),
+        Some(fd) => fd::resolve_fd(thread, fd as u64)
+            .ok_or_else(|| anyhow::anyhow!("Invalid dirfd {}", fd))?,
+    };
+
+    Ok(crate::tracer::vfs::normalize_path(base.join(path)))
+}
 
 pub fn try_path_virtualization(
     thread: &mut TracedThread,
@@ -149,7 +165,7 @@ fn auto_resolve_path_arg(
 
     let dirfd = auto_resolve.dirfd.map(|idx| regs.syscall.args[idx] as i32);
 
-    let guest_path = match thread.resolve_guest_path(&original_path, dirfd) {
+    let guest_path = match resolve_guest_path(thread, &original_path, dirfd) {
         Ok(p) => p,
         Err(e) => {
             debug!(
@@ -297,7 +313,8 @@ fn auto_resolve_path_arg(
         if is_virtualized || resolved.host_path != original_path {
             let cstr = resolved.host_path.try_to_c_string().nix()?;
 
-            let allocation = thread.allocate_scratch_memory(syscall, cstr.count_bytes() + 1)?;
+            let allocation =
+                super::scratch::allocate_scratch_memory(thread, syscall, cstr.count_bytes() + 1)?;
 
             thread.tracee.memory.write_cstring(&allocation, &cstr)?;
             regs.with(|r| r.syscall.args[auto_resolve.path] = *allocation)?;

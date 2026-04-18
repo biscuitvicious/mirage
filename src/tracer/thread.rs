@@ -1,13 +1,6 @@
-use std::{
-    cell::RefCell,
-    fmt::Debug,
-    fs::read_link,
-    path::{Path, PathBuf},
-    sync::Arc,
-    time::Instant,
-};
+use std::{cell::RefCell, fmt::Debug, sync::Arc, time::Instant};
 
-use anyhow::{Context, Result, anyhow, bail, format_err};
+use anyhow::{Context, Result, anyhow, bail};
 use nix::{
     sys::{ptrace, signal::Signal},
     unistd::Pid,
@@ -16,15 +9,12 @@ use syscalls::Sysno::{self, *};
 use tracing::{Level, debug, debug_span, field::Empty, instrument, trace, warn};
 
 use crate::tracee::{
-    SyscallResult,
-    native::NativeRegistersBackup,
     syscall_info::{SyscallInfo, SyscallStage, name},
     thread::TraceeThread,
 };
 
 use super::{
     ThreadAction,
-    memory::scratch::{ScratchAllocation, ScratchAllocationError},
     process_env::ProcessEnvironment,
     ptrace_ext,
     stats::ProgramStats,
@@ -91,45 +81,6 @@ impl TracedThread {
             vfs: VfsRef::new(vfs),
             stats: syscall_time,
         }
-    }
-
-    /// Immediately mutates the given exact Native registers to execute an mmap syscall.
-    /// The PC is implicitly rewound so the kernel re-runs the `syscall` instruction.
-    pub fn execute_mmap_injection(
-        &mut self,
-        backup: NativeRegistersBackup,
-        size: usize,
-    ) -> Result<()> {
-        let mut native = backup.snapshot;
-
-        let args = [
-            0,
-            size as u64,
-            (libc::PROT_READ | libc::PROT_WRITE) as u64,
-            (libc::MAP_PRIVATE | libc::MAP_ANONYMOUS) as u64,
-            !0u64,
-            0,
-        ];
-
-        #[cfg(target_arch = "x86_64")]
-        {
-            native.rax = mmap as u64; // instruction evaluates this
-            native.orig_rax = mmap as u64;
-            [
-                native.rdi, native.rsi, native.rdx, native.r10, native.r8, native.r9,
-            ] = args;
-        }
-
-        #[cfg(target_arch = "aarch64")]
-        {
-            native.regs[8] = mmap as u64;
-            native.regs[0..6].copy_from_slice(&args);
-            native.orig_x0 = 0;
-        }
-
-        self.tracee.registers.native.save(native)?;
-
-        Ok(())
     }
 
     /// Resumes the tracee, delivering the first of any pending signals (FIFO order).
@@ -208,7 +159,7 @@ impl TracedThread {
                     }
                 } else {
                     let mut syscall = LastEntryStop::new(sys.sysno(), sys.args, syscall_info.state);
-                    self.handle_syscall_entry_stop(&mut syscall)?;
+                    super::handle::syscall_entry_stop(self, &mut syscall)?;
                     self.work.last_entry_stop = Some(syscall);
 
                     Ok(ThreadAction::Resume)
@@ -231,7 +182,7 @@ impl TracedThread {
                             syscall_info.state
                         ))
                     } else {
-                        self.handle_syscall_exit_stop(last_entry_stop, ret)
+                        super::handle::syscall_exit_stop(self, last_entry_stop, ret)
                             .map(|_| ThreadAction::Resume)
                     }
                 }
@@ -296,81 +247,10 @@ impl TracedThread {
         };
 
         let mut syscall = LastEntryStop::new(sys.sysno(), sys.args, syscall_info.state);
-        self.handle_syscall_entry_stop(&mut syscall)?;
+        super::handle::syscall_entry_stop(self, &mut syscall)?;
         self.work.last_entry_stop = Some(syscall);
 
         Ok(ThreadAction::Resume)
-    }
-
-    #[instrument(level = Level::DEBUG, skip(self, syscall), fields(%self.pid, %syscall.no), err)]
-    pub fn handle_syscall_entry_stop(&mut self, syscall: &mut LastEntryStop) -> anyhow::Result<()> {
-        super::handle::syscall_entry_stop(self, syscall)
-    }
-
-    #[instrument(level = Level::DEBUG, skip(self), fields(%self.pid), err)]
-    pub fn handle_syscall_exit_stop(
-        &mut self,
-        syscall: LastEntryStop,
-        ret: SyscallResult,
-    ) -> anyhow::Result<()> {
-        super::handle::syscall_exit_stop(self, syscall, ret)
-    }
-
-    pub fn resolve_fd(&self, fd: u64) -> Option<PathBuf> {
-        if let Some(path) = self.env.borrow().fd_paths.get(&fd) {
-            return Some(path.clone());
-        }
-
-        let fd_link = format!("/proc/{}/fd/{}", self.pid, fd);
-        if let Ok(host_path) = read_link(fd_link)
-            && let Some(guest_path) = self.vfs.mask_path(&host_path)
-        {
-            self.env
-                .borrow_mut()
-                .fd_paths
-                .insert(fd, guest_path.clone());
-            return Some(guest_path);
-        }
-
-        None
-    }
-
-    pub fn resolve_guest_path(
-        &self,
-        path: impl AsRef<Path>,
-        dirfd: Option<i32>,
-    ) -> anyhow::Result<PathBuf> {
-        let base = match dirfd {
-            Some(libc::AT_FDCWD) | None => self.env.borrow().cwd.clone(),
-            Some(fd) => self
-                .resolve_fd(fd as u64)
-                .ok_or_else(|| anyhow::anyhow!("Invalid dirfd {}", fd))?,
-        };
-
-        Ok(crate::tracer::vfs::normalize_path(base.join(path)))
-    }
-
-    pub fn allocate_scratch_memory(
-        &self,
-        syscall: &mut LastEntryStop,
-        required_size: usize,
-    ) -> anyhow::Result<ScratchAllocation> {
-        let env = self.env.borrow();
-
-        let scratch_area = env.scratch_area.as_ref().ok_or(format_err!(
-            ScratchAllocationError::ScratchAreaNotInitialized
-        ))?;
-
-        let allocation = scratch_area.allocate(required_size).with_context(|| {
-            format!(
-                "Failed to allocate {} bytes from scratch area",
-                required_size
-            )
-        })?;
-
-        syscall.scratch_allocations.insert(allocation.clone());
-
-        Ok(allocation)
     }
 
     #[instrument(level = Level::TRACE, skip(self, seccomp_mode), fields(%self.pid), err)]

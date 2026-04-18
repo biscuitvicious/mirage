@@ -144,7 +144,7 @@ pub fn entry_stop(
         let packer = CommandInvocationPacker::new(loader_host_path, new_argv, original_envp)?;
 
         let required_size = packer.required_size();
-        let alloc = thread.allocate_scratch_memory(syscall, required_size)?;
+        let alloc = super::scratch::allocate_scratch_memory(thread, syscall, required_size)?;
 
         let packed = packer.pack_into(alloc.addr(), thread.tracee.memory)?;
 
@@ -166,7 +166,8 @@ pub fn entry_stop(
     } else {
         let cstr = host_binary_path.try_to_c_string().nix()?;
 
-        let alloc = thread.allocate_scratch_memory(syscall, cstr.count_bytes() + 1)?;
+        let alloc =
+            super::scratch::allocate_scratch_memory(thread, syscall, cstr.count_bytes() + 1)?;
 
         thread.tracee.memory.write_cstring(&alloc, &cstr)?;
 
