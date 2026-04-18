@@ -3,6 +3,7 @@ use nix::sys::signal::Signal;
 pub mod auto_resolve;
 pub mod bootstrap;
 pub mod elf;
+pub mod handle;
 pub mod hypervisor;
 pub mod inject_mmap;
 pub mod memory;
