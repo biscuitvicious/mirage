@@ -521,4 +521,46 @@ mod tests {
     fn test_simulate_unknown_syscall_returns_allow() {
         assert_eq!(simulate(99999), SECCOMP_RET_ALLOW);
     }
+
+    #[test]
+    fn test_is_seccomp_traced_syscall() {
+        use syscalls::Sysno::*;
+
+        assert!(is_seccomp_traced_syscall(openat));
+        assert!(is_seccomp_traced_syscall(execve));
+        assert!(is_seccomp_traced_syscall(close));
+        assert!(is_seccomp_traced_syscall(fchmod));
+        assert!(is_seccomp_traced_syscall(fchown));
+        assert!(is_seccomp_traced_syscall(ftruncate));
+        assert!(is_seccomp_traced_syscall(fallocate));
+        assert!(is_seccomp_traced_syscall(truncate));
+        assert!(is_seccomp_traced_syscall(linkat));
+        assert!(is_seccomp_traced_syscall(mknodat));
+        assert!(is_seccomp_traced_syscall(rename));
+        assert!(is_seccomp_traced_syscall(mkdir));
+        assert!(is_seccomp_traced_syscall(unlink));
+        assert!(is_seccomp_traced_syscall(readlink));
+        assert!(is_seccomp_traced_syscall(symlink));
+    }
+
+    #[test]
+    fn test_is_seccomp_traced_syscall_untraced() {
+        use syscalls::Sysno::*;
+
+        #[cfg(target_arch = "x86_64")]
+        {
+            assert!(!is_seccomp_traced_syscall(read));
+            assert!(!is_seccomp_traced_syscall(write));
+        }
+
+        assert!(!is_seccomp_traced_syscall(brk));
+        assert!(!is_seccomp_traced_syscall(mmap));
+        assert!(!is_seccomp_traced_syscall(munmap));
+        assert!(!is_seccomp_traced_syscall(mprotect));
+        assert!(!is_seccomp_traced_syscall(rt_sigaction));
+        assert!(!is_seccomp_traced_syscall(rt_sigprocmask));
+        assert!(!is_seccomp_traced_syscall(rt_sigreturn));
+        assert!(!is_seccomp_traced_syscall(nanosleep));
+        assert!(!is_seccomp_traced_syscall(getpid));
+    }
 }
