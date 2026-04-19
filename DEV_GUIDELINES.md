@@ -13,14 +13,14 @@
 From most public at the top to most private at the bottom.
 
 #### Error Handling
-Use `Result`s and `?`-shortcuts whenever possible, avoiding `panic`s. `Result` type relevant to current context, but generally prefer `anyhow` over `std`. **Examples:**
+Use `Result`s and `?`-shortcuts whenever possible, avoiding `panic`s. `Result` type relevant to current context, but generally prefer `anyhow::Result` over `Box<dyn Error>` or manual `Result` types where context is needed. **Examples:**
   - Tracer: `anyhow::Result` + `.with_context()`.
   - VFS: `io::Result`.
   - Handlers + Tracee: `nix::Result`.
   - Utils/Libraries: `thiserror`.
     
 #### Logging
-`tokio-tracing`, configured in [src/logging.rs] mod. Use #[instrument(...)] on key methods. Use spans for key workflows. Use `debug` for debugging messages, `info` level for key state tracking, `warn` for recoverable errors, `error` for invalid state or critical errors.
+`tracing`, configured in `src/logging.rs`. Use `#[instrument(...)]` on key methods. Use spans for key workflows. Use `debug` for debugging messages, `info` level for key state tracking, `warn` for recoverable errors, `error` for invalid state or critical errors.
 
 #### Comments
 Code should be self-documenting. No code comments unless explicitly asked. Use idiomatic doc-comments for APIs / libraries / public methods.
@@ -43,7 +43,7 @@ Taking `&mut TracedThread` as first arg.
 #### Dispatcher in `handle/mod.rs`
 Uses `match syscall.no { ... }` with explicit arms for handler delegation. Generally syscall nr should not need to be checked in handlers.
 
-#### Syscal Suppression/Mocking
+#### Syscall Suppression/Mocking
 `Syscall::suppress()`: Generic entry-time suppression (load regs + suppress).
 
 #### Pre-resolve vs Post-resolve
@@ -84,7 +84,7 @@ Runs after mmap injection but before handler dispatch.
 
 ## Testing
 
-#### Full CI "check everything` Script
+#### Full CI "check everything" Script
 `./check_all_the_things.sh`: fmt + clippy + check + build + test + e2e x all targets.
 
 #### Unit Tests
