@@ -6,6 +6,7 @@ use std::{
 
 use nix::sys::signal::Signal;
 use syscalls::Sysno;
+use tempfile::TempPath;
 use tracing::{Level, instrument};
 use util::fmt::Hex;
 
@@ -26,11 +27,15 @@ use super::memory::scratch::ScratchAllocation;
 /// Fields fall into two categories:
 /// - **Per-syscall** (entry → exit): cleared at the start of each `handle_syscall_entry`.
 /// - **Cross-stop** (signal queues, resume mode): persist across ptrace stops until consumed.
-#[derive(Clone, Default, Debug)]
+#[derive(Default, Debug)]
 pub struct WorkState {
     /// The syscall currently being processed.
     /// Consumed via `.take()` at syscall exit.
     pub last_entry_stop: Option<LastEntryStop>,
+
+    /// Tracks temporary host paths created for reified magic links during execve,
+    /// to be deleted on exit/success.
+    pub pending_reified_paths: Vec<TempPath>,
 
     /// Pending mmap injection. Set when registers are overwritten with mmap, cleared at exit.
     pub pending_mmap_injection: Option<MmapInjection>,
@@ -88,9 +93,9 @@ impl LastEntryStop {
     /// Resets all per-syscall pending state.
     /// Useful when the process image changes (execve) and old allocations/pointers are invalid.
     pub fn reset(&mut self) {
+        self.scratch_allocations.clear();
         self.pending_suppression = None;
         self.pending_path_rewrite = None;
-        self.scratch_allocations.clear();
         self.pending_open_path = None;
         self.pending_chdir_path = None;
     }

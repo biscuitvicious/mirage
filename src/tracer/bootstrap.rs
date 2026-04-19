@@ -674,7 +674,7 @@ impl BootstrapForkParent {
                     if let procfs::process::FDTarget::Path(path) = fd.target
                         && path.is_dir()
                     {
-                        let guest_path = self.vfs.mask_path(&path).unwrap_or(path);
+                        let guest_path = self.vfs.mask_host_path(&path);
                         thread.env.borrow_mut().fd_paths.insert(raw_fd, guest_path);
                     }
                 }

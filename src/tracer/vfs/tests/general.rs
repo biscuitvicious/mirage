@@ -376,17 +376,17 @@ fn test_mask_path_prefix_safety() {
     // Exact match
     assert_eq!(
         vfs.mask_path(Path::new("/host/work")),
-        Some(PathBuf::from("/work"))
+        PathBuf::from("/work")
     );
     // Sub-path match
     assert_eq!(
         vfs.mask_path(Path::new("/host/work/file")),
-        Some(PathBuf::from("/work/file"))
+        PathBuf::from("/work/file")
     );
-    // Sibling path match (prefix but not component boundary) - SHOULD BE NONE
+    // Sibling path match (prefix but not component boundary) - SHOULD RETURN HOST PATH
     assert_eq!(
         vfs.mask_path(Path::new("/host/workspace")),
-        None,
+        PathBuf::from("/host/workspace"),
         "Should not match partial component prefix '/host/work' to '/host/workspace'"
     );
 }
@@ -410,7 +410,7 @@ fn test_mask_path_best_match() {
     // Should pick /host/sub mapping over /host mapping
     assert_eq!(
         vfs.mask_path(Path::new("/host/sub/file")),
-        Some(PathBuf::from("/sub/file"))
+        PathBuf::from("/sub/file")
     );
 }
 
@@ -433,11 +433,11 @@ fn test_vfs_mask_path_overlapping() {
     // Should pick the longest host prefix
     assert_eq!(
         vfs.mask_path(Path::new("/host/a/b/c")),
-        Some(PathBuf::from("/guest/a/b/c"))
+        PathBuf::from("/guest/a/b/c")
     );
     assert_eq!(
         vfs.mask_path(Path::new("/host/a/x")),
-        Some(PathBuf::from("/guest/a/x"))
+        PathBuf::from("/guest/a/x")
     );
 }
 

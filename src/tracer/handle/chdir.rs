@@ -1,13 +1,14 @@
-use std::ops::ControlFlow;
-use std::path::Path;
+use std::{ops::ControlFlow, path::Path};
 
-use anyhow::Result;
-use syscalls::Sysno::{self, *};
+use anyhow::{Context, Result};
+use syscalls::Sysno;
 use tracing::{debug, info, warn};
 
 use crate::tracee::SyscallResult;
-use crate::tracer::thread::TracedThread;
-use crate::tracer::{auto_resolve::AutoResolvePath, work_state::LastEntryStop};
+
+use crate::tracer::{
+    auto_resolve::AutoResolvePath, thread::TracedThread, work_state::LastEntryStop,
+};
 
 pub fn track_entry(thread: &TracedThread, syscall: &mut LastEntryStop) {
     let Some(auto_resolve) = AutoResolvePath::of(Sysno::chdir) else {
@@ -62,9 +63,12 @@ pub fn virtual_ancestor_entry(
     Ok(ControlFlow::Break(()))
 }
 
-pub fn exit_stop(thread: &mut TracedThread, syscall: &mut LastEntryStop, ret: SyscallResult) {
-    if syscall.no == chdir
-        && let Some(guest_path) = syscall.pending_chdir_path.take()
+pub fn chdir_exit(
+    thread: &mut TracedThread,
+    syscall: &mut LastEntryStop,
+    ret: SyscallResult,
+) -> Result<()> {
+    if let Some(guest_path) = syscall.pending_chdir_path.take()
         && let Ok(0) = ret
     {
         info!(?guest_path, "CHDIR: Updating CWD from saved guest path");
@@ -73,18 +77,29 @@ pub fn exit_stop(thread: &mut TracedThread, syscall: &mut LastEntryStop, ret: Sy
         env.cwd_dirty = true;
     }
 
-    if syscall.no == fchdir
-        && let Ok(0) = ret
-    {
+    Ok(())
+}
+
+pub fn fchdir_exit(
+    thread: &mut TracedThread,
+    syscall: &LastEntryStop,
+    ret: SyscallResult,
+) -> Result<()> {
+    if let Ok(0) = ret {
         let fd = syscall.args[0];
-        if let Some(path) = super::fd::resolve_fd(thread, fd) {
-            let new_cwd = path.clone();
-            info!(?new_cwd, "FCHDIR: Updating CWD");
-            let mut env = thread.env.borrow_mut();
-            env.cwd = new_cwd;
-            env.cwd_dirty = true;
-        } else {
-            warn!(fd, "FCHDIR: Unknown FD path, ignoring CWD update");
-        }
+        let path = super::fd::resolve_fd(thread, fd).with_context(|| {
+            format!(
+                "Failed to update working directory state: could not resolve path for file descriptor {}. This is an internal error.",
+                fd
+            )
+        })?;
+
+        let new_cwd = path.clone();
+        info!(?new_cwd, "FCHDIR: Updating CWD");
+        let mut env = thread.env.borrow_mut();
+        env.cwd = new_cwd;
+        env.cwd_dirty = true;
     }
+
+    Ok(())
 }

@@ -533,7 +533,7 @@ fn test_rmdir_transparent_fallback(mut gauntlet: Gauntlet) -> Result<()> {
 fn test_inheritance_safety(#[case] gauntlet: Gauntlet) -> Result<()> {
     let gauntlet = gauntlet.with_basic_tmp_overlay_mount("/work", |overlay| {
         create_dir(overlay.lower("existing_dir"))?;
-        write(overlay.lower("inherited_fd.txt"), "parent data")?;
+        write(overlay.lower("inherited_fd.txt"), "parent data\n")?;
 
         Ok(())
     });
@@ -3211,35 +3211,28 @@ fn test_seccomp_bpf_filter(#[case] gauntlet: Gauntlet) -> Result<()> {
 }
 
 #[apply(gauntlet_test)]
-fn test_tar_roundtrip(#[case] gauntlet: Gauntlet) -> anyhow::Result<()> {
-    let alpine_tar = Path::new(gauntlet::alpine::ALPINE_TAR_PATH);
-    assert!(alpine_tar.exists());
+fn test_uname_nodename_virtualization(#[case] gauntlet: Gauntlet) -> Result<()> {
+    let host_parts = get_host_uname();
 
-    const TAR_GUEST_PATH: &str = "/.mirage/alpine.tar.gz";
-
-    let gauntlet = gauntlet
-        .with_tmp_bind_mount("/work", MountMode::DefaultReadWrite, |_| Ok(()))
-        .with_bind_mount(TAR_GUEST_PATH, alpine_tar, MountMode::ReadOnly);
-
-    let script = r#"
-set -e
-
-FILES_A=$(tar -tvzf TARBED | wc -l)
-
-mkdir -p /work/rt/alpine
-cd /work/rt/alpine
-tar -xvzf TARBED
-FILES_B=$(find . -type f | wc -l)
-tar -cvzf /work/rt/alpine.tar.gz .
-FILES_C=$(tar -tvzf /work/rt/alpine.tar.gz | wc -l)
-[ "$FILES_A" -eq "$FILES_C" ] || { echo "ROUNDTRIP MISMATCH iter=$FILES_A vs $FILES_C"; exit 1; }
-
-rm -rf /work/rt
-echo "tar_roundtrip: roundtrip OK ($FILES_A files each)"
-"#
-    .replace("TARBED", TAR_GUEST_PATH);
-
-    gauntlet.helper_cmd().args(&["-s", &script]).run().ok();
+    let output = gauntlet.sh("uname -a").run().ok().stdout.line();
+    assert!(
+        output.starts_with("Linux localhost"),
+        "nodename should be virtualized to localhost"
+    );
+    assert!(
+        output.contains(&host_parts[2]),
+        "release ({}) should be passthrough",
+        host_parts[2]
+    );
+    assert!(
+        output.contains(&host_parts[4]),
+        "machine ({}) should be passthrough",
+        host_parts[4]
+    );
+    assert!(
+        output.contains("SMP PREEMPT"),
+        "version should contain kernel build info (date/time may vary)"
+    );
 
     Ok(())
 }
@@ -3269,27 +3262,54 @@ fn get_host_uname() -> Vec<String> {
 }
 
 #[apply(gauntlet_test)]
-fn test_uname_nodename_virtualization(#[case] gauntlet: Gauntlet) -> Result<()> {
-    let host_parts = get_host_uname();
+fn test_close_range_error_isolation(#[case] gauntlet: Gauntlet) -> Result<()> {
+    let gauntlet = gauntlet.with_basic_tmp_overlay_mount("/work", |overlay| {
+        write(overlay.lower("keep_me.txt"), "data\n")?;
+        Ok(())
+    });
 
-    let output = gauntlet.sh("uname -a").run().ok().stdout.line();
-    assert!(
-        output.starts_with("Linux localhost"),
-        "nodename should be virtualized to localhost"
+    // Bind mount test-helper into the jail
+    let helper_host_path = gauntlet.env.test_helper.host_cmd_path();
+    let gauntlet = gauntlet.with_bind_mount(
+        "/.mirage/bin/test-helper",
+        helper_host_path,
+        MountMode::ReadOnly,
     );
-    assert!(
-        output.contains(&host_parts[2]),
-        "release ({}) should be passthrough",
-        host_parts[2]
-    );
-    assert!(
-        output.contains(&host_parts[4]),
-        "machine ({}) should be passthrough",
-        host_parts[4]
-    );
-    assert!(
-        output.contains("SMP PREEMPT"),
-        "version should contain kernel build info (date/time may vary)"
+
+    // 1. Open a file and get its FD.
+    // 2. Call close_range with invalid flags (0x80000000), which should return EINVAL.
+    // 3. Verify that we can still read from the FD (metadata was not purged).
+
+    let script = r#"
+        # Open FD 3
+        exec 3< /work/keep_me.txt
+
+        # Call close_range with invalid flags (0x80000000) using test-helper
+        # We use || true because test-helper will exit with 22 (EINVAL), which would trip set -e
+        /.mirage/bin/test-helper close_range 3 3 2147483648 > /work/cr_result.txt 2>&1 || true
+
+        # Verify cr_result.txt contains EINVAL (22)
+        grep -q "errno 22" /work/cr_result.txt || {
+            echo "FAIL: close_range did not return EINVAL"
+            cat /work/cr_result.txt
+            exit 1
+        }
+
+        # If the bug is present, Mirage will have purged metadata for FD 3.
+        read line <&3
+        if [ "$line" = "data" ]; then
+            echo "metadata_preserved" > /work/final_result.txt
+        else
+            echo "data_mismatch: '$line'" > /work/final_result.txt
+            exit 1
+        fi
+    "#;
+    gauntlet.sh(script).run().ok();
+
+    let work = gauntlet.overlay("/work");
+    assert_eq!(
+        fs::read_to_string(work.upper("final_result.txt"))?,
+        "metadata_preserved\n"
     );
 
     Ok(())

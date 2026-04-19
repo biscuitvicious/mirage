@@ -8,6 +8,8 @@ use crate::tracee::SyscallResult;
 use crate::tracer::thread::TracedThread;
 use crate::tracer::work_state::LastEntryStop;
 
+use super::fd;
+
 pub fn virtualize_entry(
     thread: &mut TracedThread,
     syscall: &mut LastEntryStop,
@@ -92,37 +94,46 @@ pub fn fcntl_entry(
     Ok(ControlFlow::Continue(()))
 }
 
-pub fn track_exit(thread: &mut TracedThread, syscall: &LastEntryStop, ret: SyscallResult) {
+pub fn track_exit(
+    thread: &mut TracedThread,
+    syscall: &LastEntryStop,
+    ret: SyscallResult,
+) -> Result<()> {
     #[cfg(target_arch = "x86_64")]
     let is_dup_op = syscall.no == dup || syscall.no == dup2 || syscall.no == dup3;
     #[cfg(target_arch = "aarch64")]
     let is_dup_op = syscall.no == dup || syscall.no == dup3;
 
     if !is_dup_op {
-        return;
+        return Ok(());
     }
 
     let Ok(new_fd) = ret else {
-        return;
+        return Ok(());
     };
 
     let mut env = thread.env.borrow_mut();
     env.fd_dirty.insert(new_fd);
     let old_fd = syscall.args[0];
     drop(env);
-    if let Some(path) = super::fd::resolve_fd(thread, old_fd) {
-        info!(old_fd, new_fd, ?path, "DUP: Tracking duplicated FD");
-        thread.env.borrow_mut().fd_paths.insert(new_fd, path);
-    }
+    let path = fd::resolve_fd(thread, old_fd)?;
+    info!(old_fd, new_fd, ?path, "DUP: Tracking duplicated FD");
+    thread.env.borrow_mut().fd_paths.insert(new_fd, path);
+
+    Ok(())
 }
 
-pub fn fcntl_track_exit(thread: &mut TracedThread, syscall: &LastEntryStop, ret: SyscallResult) {
+pub fn fcntl_track_exit(
+    thread: &mut TracedThread,
+    syscall: &LastEntryStop,
+    ret: SyscallResult,
+) -> Result<()> {
     if syscall.no != fcntl {
-        return;
+        return Ok(());
     }
 
     let Ok(new_fd) = ret else {
-        return;
+        return Ok(());
     };
 
     let old_fd = syscall.args[0];
@@ -133,9 +144,10 @@ pub fn fcntl_track_exit(thread: &mut TracedThread, syscall: &LastEntryStop, ret:
         let mut env = thread.env.borrow_mut();
         env.fd_dirty.insert(new_fd);
         drop(env);
-        if let Some(path) = super::fd::resolve_fd(thread, old_fd) {
-            info!(old_fd, new_fd, ?path, "FCNTL DUP: Tracking duplicated FD");
-            thread.env.borrow_mut().fd_paths.insert(new_fd, path);
-        }
+        let path = fd::resolve_fd(thread, old_fd)?;
+        info!(old_fd, new_fd, ?path, "FCNTL DUP: Tracking duplicated FD");
+        thread.env.borrow_mut().fd_paths.insert(new_fd, path);
     }
+
+    Ok(())
 }

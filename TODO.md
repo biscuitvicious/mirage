@@ -24,6 +24,14 @@ Signals are forwarded generically with no container boundary awareness. Need sig
 - ARM32 support for older Android devices
 - Handle musl vs glibc behavioral differences
 
+### Resource Management
+- **Magic link temporary file cleanup**: Currently, reified magic links (`/proc/self/fd/X`) are stored as temporary files that are automatically cleaned up when the thread exits. For long-running processes, this could accumulate temporary files. Need a proper cleanup strategy that doesn't break execve functionality.
+  - **Idea 1**: Transfer ownership of temp files to child process during exec event stop
+  - **Idea 2**: Add cleanup to thread exit handling
+  - **Idea 3**: Implement reference counting or lifetime tracking for reified files
+  - **Current state**: Working but suboptimal (relies on thread exit for cleanup)
+=======
+
 ---
 
 ## Completed

@@ -50,6 +50,13 @@ static AUTO_RESOLVE_MAPPING: LazyLock<AutoResolveMapping> = LazyLock::new(|| {
                 intent: Mkdir,
                 links: Leave,
             }
+        + [linkat]
+            * AutoResolvePath {
+                path: 3,
+                dirfd: Some(2),
+                intent: Write,
+                links: Leave,
+            }
         + [unlinkat]
             * AutoResolvePath {
                 path: 1,
@@ -138,7 +145,7 @@ static AUTO_RESOLVE_MAPPING: LazyLock<AutoResolveMapping> = LazyLock::new(|| {
                     intent: Delete,
                     links: Leave,
                 }
-            + [symlink]
+            + [symlink, link]
                 * AutoResolvePath {
                     path: 1,
                     dirfd: None,
@@ -354,6 +361,15 @@ mod tests {
     }
 
     #[test]
+    fn test_linkat_configuration() {
+        let auto_resolve = AutoResolvePath::of(Sysno::linkat).expect("linkat should be configured");
+        assert_eq!(auto_resolve.path, 3, "linkat newpath is arg[3]");
+        assert_eq!(auto_resolve.dirfd, Some(2), "linkat newdirfd is arg[2]");
+        assert_eq!(auto_resolve.intent, Write);
+        assert_eq!(auto_resolve.links, Leave);
+    }
+
+    #[test]
     fn test_mkdirat_is_mkdir() {
         let auto_resolve =
             AutoResolvePath::of(Sysno::mkdirat).expect("mkdirat should be configured");
@@ -398,6 +414,14 @@ mod tests {
             assert_eq!(auto_resolve.intent, Read);
             assert_eq!(auto_resolve.links, Follow);
         }
+    }
+
+    #[test]
+    fn test_fchownat_is_write() {
+        let auto_resolve =
+            AutoResolvePath::of(Sysno::fchownat).expect("fchownat should be configured");
+        assert_eq!(auto_resolve.path, 1);
+        assert_eq!(auto_resolve.intent, Write);
     }
 
     #[test]

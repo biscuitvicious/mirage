@@ -277,7 +277,7 @@ impl Executor {
             Executor::DryRun => {
                 let exec_spec = match exec {
                     Exec::Routine(routine) => format!("@{}", routine),
-                    Exec::Shell { script } => format!("sh -c {}", quote_shell_arg(script)),
+                    Exec::Shell { script } => format!("sh -ec {}", quote_shell_arg(script)),
                 };
 
                 logger.log_stdout(thread_name, exec_spec).await?;
@@ -321,7 +321,7 @@ impl Executor {
         let res = match exec {
             Exec::Shell { script } => {
                 let mut child = TokioCommand::new("/bin/sh")
-                    .arg("-c")
+                    .arg("-ec")
                     .arg(script)
                     .stdout(Stdio::piped())
                     .stderr(Stdio::piped())
@@ -476,8 +476,8 @@ mod tests {
             out.lines().collect::<Vec<_>>(),
             vec!(
                 "group-1|main: @fstat /tmp/test.txt",
-                "group-1|main: sh -c 'sh 1'",
-                "group-2|main: sh -c 'sh 2'",
+                "group-1|main: sh -ec 'sh 1'",
+                "group-2|main: sh -ec 'sh 2'",
             )
         );
         assert_eq!(code, 0);
@@ -503,7 +503,7 @@ mod tests {
         let (out, _, code) = dry_run(plan).await?;
         assert_eq!(code, 0);
 
-        let expected_main_lines = vec!["group-2|main: sh -c 'sh 2'"]
+        let expected_main_lines = vec!["group-2|main: sh -ec 'sh 2'"]
             .into_iter()
             .map(|s| s.to_string())
             .collect::<Vec<_>>();
@@ -526,7 +526,7 @@ mod tests {
 
         let expected_thread_lines: Vec<String> = [
             "group-1|thread-1: @fstat /tmp/test.txt",
-            "group-1|thread-1: sh -c 'sh 1'",
+            "group-1|thread-1: sh -ec 'sh 1'",
         ]
         .iter()
         .map(|s| s.to_string())
@@ -566,8 +566,8 @@ mod tests {
 
         let expected_main_lines = vec![
             "group-1|main: @fstat /tmp/test.txt",
-            "group-1|main: sh -c 'sh 1'",
-            "group-3|main: sh -c 'sh 3'",
+            "group-1|main: sh -ec 'sh 1'",
+            "group-3|main: sh -ec 'sh 3'",
         ]
         .into_iter()
         .map(|s| s.to_string())
@@ -592,7 +592,7 @@ mod tests {
         let mut expected_thread_lines = Vec::new();
         for i in 1..=7 {
             expected_thread_lines.push(format!("group-2|thread-{}: @openat /tmp/test.txt", i));
-            expected_thread_lines.push(format!("group-2|thread-{}: sh -c 'sh 2'", i));
+            expected_thread_lines.push(format!("group-2|thread-{}: sh -ec 'sh 2'", i));
         }
 
         assert_eq!(thread_lines, expected_thread_lines);

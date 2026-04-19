@@ -1,10 +1,9 @@
 use std::ops::ControlFlow;
 
 use anyhow::Result;
-use nix::errno::Errno;
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 
-use crate::tracee::{SyscallResult, registers::ExitStop};
+use crate::tracee::SyscallResult;
 use crate::tracer::thread::TracedThread;
 use crate::tracer::vfs::ReaddirSessionKey;
 use crate::tracer::work_state::LastEntryStop;
@@ -73,20 +72,21 @@ pub fn range_cleanup_exit(
 
     let valid_flags = CLOSE_RANGE_CLOEXEC | CLOSE_RANGE_UNSHARE;
     if (flags & !valid_flags) != 0 {
-        debug!(
+        warn!(
             flags = flags,
-            "close_range called with unknown flags, returning EINVAL"
+            "close_range called with unknown flags, allowing kernel result to stand"
         );
-        let regs = thread.tracee.registers.load::<ExitStop>()?;
-        regs.with(|r| r.result = Err(Errno::EINVAL))?;
-        return Ok(());
     }
 
-    if !is_cloexec {
-        info!(first, last, "CLOSE_RANGE: Marking range as dirty");
-        let mut env = thread.env.borrow_mut();
-        env.add_dirty_range(first, last);
+    // Even if it's CLOEXEC, the FD state has mutated, so we mark it dirty.
+    info!(
+        first,
+        last, is_cloexec, "CLOSE_RANGE: Marking range as dirty"
+    );
+    let mut env = thread.env.borrow_mut();
+    env.add_dirty_range(first, last);
 
+    if !is_cloexec && ret.is_ok() {
         let to_remove: Vec<u64> = env
             .fd_paths
             .keys()
@@ -94,6 +94,7 @@ pub fn range_cleanup_exit(
             .cloned()
             .collect();
         for fd in to_remove {
+            info!(fd, "CLOSE_RANGE: Removing metadata for FD in range");
             env.fd_paths.remove(&fd);
             env.synthetic_fds.remove(&fd);
             thread.vfs.close_readdir_session(ReaddirSessionKey {

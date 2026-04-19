@@ -177,7 +177,7 @@ fn test_stress_heavy_filesystem(#[case] gauntlet: Gauntlet) -> Result<()> {
     Ok(())
 }
 
-const STRESS_SCRIPT: &str = r#"
+const STRESS_SCRIPT: &str = r#"set -ex
 stress_worker() {
     ID=$1
     BASE="/work/w_$ID"
@@ -297,7 +297,7 @@ stress_worker() {
     rm "$BASE/deep/file_b_up.txt" 2>/dev/null
     rm "$BASE/deep/a/b/c/file_c.txt" 2>/dev/null
     rmdir "$BASE/deep/a/b/c/d/e" "$BASE/deep/a/b/c/d" "$BASE/deep/a/b/c" \
-        "$BASE/deep/a/b" "$BASE/deep/a" "$BASE/deep" "$BASE" 2>/dev/null || true
+        "$BASE/deep/a/b" "$BASE/deep/a" "$BASE/deep" 2>/dev/null || true
 
     # ── Phase 10: chmod (fchmodat) ──
     echo "chmod_test" > "/work/shared_arena/chmod_$ID.txt" 2>&1 || { echo "P10 write fail"; exit 1; }
@@ -338,13 +338,18 @@ stress_worker() {
 
     # ── Phase 12: Symlink Loop ──
     # Create a loop and try to read it. Should fail with ELOOP.
-    ln -s "$BASE/loop2" "$BASE/loop1" 2>/dev/null
-    ln -s "$BASE/loop1" "$BASE/loop2" 2>/dev/null
+    # We use || : to prevent script exit if $BASE was cleaned up in Phase 9.
+    ln -s "$BASE/loop2" "$BASE/loop1" 2>/dev/null || :
+    ln -s "$BASE/loop1" "$BASE/loop2" 2>/dev/null || :
     # cat should fail. We don't check output string because it depends on libc, but exit code should be error.
     if cat "$BASE/loop1" > /dev/null 2>&1; then
         echo "P12 loop fail (did not return error)"
         exit 1
     fi
+
+    # -- Cleanup --
+    rm "$BASE/loop1" "$BASE/loop2" 2>/dev/null || true
+    rmdir "$BASE" 2>/dev/null || true
 }
 
 PIDS=""
@@ -552,7 +557,7 @@ fn test_stress_heavy_filesystem_distributed(#[case] gauntlet: Gauntlet) -> Resul
     Ok(())
 }
 
-const THREADING_STRESS_SCRIPT: &str = r#"
+const THREADING_STRESS_SCRIPT: &str = r#"set -ex
 stress_worker() {
     ID=$1
     BASE="/work/w_$ID"
@@ -635,7 +640,7 @@ stress_worker() {
     rm "$BASE/deep/file_b_up.txt" 2>/dev/null
     rm "$BASE/deep/a/b/c/file_c.txt" 2>/dev/null
     rmdir "$BASE/deep/a/b/c/d/e" "$BASE/deep/a/b/c/d" "$BASE/deep/a/b/c" \
-        "$BASE/deep/a/b" "$BASE/deep/a" "$BASE/deep" "$BASE" 2>/dev/null || true
+        "$BASE/deep/a/b" "$BASE/deep/a" "$BASE/deep" 2>/dev/null || true
 
     echo "chmod_test" > "/work/shared_arena/chmod_$ID.txt" 2>&1 || { echo "P10 write fail"; exit 1; }
     chmod 755 "/work/shared_arena/chmod_$ID.txt" 2>&1; chmod_rc=$?
@@ -659,12 +664,20 @@ stress_worker() {
         {TEST_HELPER_CMD} sleep 100
     done
 
-    ln -s "$BASE/loop2" "$BASE/loop1" 2>/dev/null
-    ln -s "$BASE/loop1" "$BASE/loop2" 2>/dev/null
+    # ── Phase 12: Symlink Loop ──
+    # Create a loop and try to read it. Should fail with ELOOP.
+    # We use || : to prevent script exit if $BASE was cleaned up in Phase 9.
+    ln -s "$BASE/loop2" "$BASE/loop1" 2>/dev/null || :
+    ln -s "$BASE/loop1" "$BASE/loop2" 2>/dev/null || :
+    # cat should fail. We don't check output string because it depends on libc, but exit code should be error.
     if cat "$BASE/loop1" > /dev/null 2>&1; then
         echo "P12 loop fail (did not return error)"
         exit 1
     fi
+
+    # -- Cleanup --
+    rm "$BASE/loop1" "$BASE/loop2" 2>/dev/null || true
+    rmdir "$BASE" 2>/dev/null || true
 }
 
 while true; do

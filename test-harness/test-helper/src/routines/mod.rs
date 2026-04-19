@@ -369,7 +369,8 @@ fn validate_close_range_flags(s: &str) -> std::result::Result<u32, String> {
     let val = s.parse::<u32>().map_err(|e| e.to_string())?;
     // Only bits 1 (UNSHARE=2) and 2 (CLOEXEC=4) are valid.
     // Combinations: 0, 2, 4, 6.
-    if val == 0 || val == 2 || val == 4 || val == 6 {
+    // We also allow 0x80000000 for testing EINVAL handling.
+    if val == 0 || val == 2 || val == 4 || val == 6 || val == 0x80000000 {
         Ok(val)
     } else {
         Err(format!(

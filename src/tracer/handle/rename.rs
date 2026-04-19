@@ -1,7 +1,7 @@
 use anyhow::Result;
 use nix::errno::Errno;
 use syscalls::Sysno::*;
-use tracing::warn;
+use tracing::{debug, info, warn};
 
 use crate::tracee::registers::EntryStop;
 use crate::tracer::{thread::TracedThread, vfs::map_to_nix_errno, work_state::LastEntryStop};
@@ -47,12 +47,16 @@ pub fn handle_rename(thread: &mut TracedThread, syscall: &mut LastEntryStop) -> 
         };
 
         let cwd = thread.env.borrow().cwd.clone();
+        debug!(?old_guest, ?new_guest, "Handling rename");
         match thread.vfs.rename(&cwd, &old_guest, &new_guest) {
             Ok(()) => {
+                info!(?old_guest, ?new_guest, "Rename succeeded");
                 syscall.suppress(Ok(0), &regs)?;
             }
             Err(e) => {
-                syscall.suppress(Err(map_to_nix_errno(&e)), &regs)?;
+                let errno = map_to_nix_errno(&e);
+                info!(?old_guest, ?new_guest, ?errno, "Rename failed");
+                syscall.suppress(Err(errno), &regs)?;
             }
         }
     }

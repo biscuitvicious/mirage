@@ -597,9 +597,9 @@ fn test_dry_run_threaded() {
     ]);
     assert_eq!(code, 0);
     assert!(stdout.contains("group-1|thread-1: @openat --dirfd 1000000 test.txt"));
-    assert!(stdout.contains("group-1|thread-1: sh -c 'echo hello'"));
+    assert!(stdout.contains("group-1|thread-1: sh -ec 'echo hello'"));
     assert!(stdout.contains("group-1|thread-2: @openat --dirfd 1000000 test.txt"));
-    assert!(stdout.contains("group-1|thread-2: sh -c 'echo hello'"));
+    assert!(stdout.contains("group-1|thread-2: sh -ec 'echo hello'"));
     assert!(!stdout.contains("EBADF"));
     assert!(!stdout.contains("hello\n"));
 }
@@ -705,9 +705,10 @@ fn test_timeout_long_enough() {
 
 #[test]
 fn test_script_preserves_dollar_parens() {
-    let script = r#"ID=$(cat /tmp/next_id); echo "got $ID""#;
-    let (code, _, _) = run(&["-s", script]);
+    let script = r#"echo "ABC123" >/tmp/next_id && ID=$(cat /tmp/next_id) && echo "got $ID""#;
+    let (code, out, _) = run(&["-s", script]);
     assert_eq!(code, 0);
+    assert_eq!(out, "got ABC123\n");
 }
 
 #[test]

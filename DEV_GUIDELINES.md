@@ -91,7 +91,8 @@ Runs after mmap injection but before handler dispatch.
 `cargo test --workspace --lib`: Quick unit-only loop.
 
 #### End-to-End Tests (e.g. Integration Tests)
-`cargo test --tests --target x86_64-unknown-linux-gnu` (ptrace doesn't work under QEMU).
+  - `cargo test --tests --target x86_64-unknown-linux-gnu` (ptrace doesn't work under QEMU).
+  - Logs are stored in the gauntlet tmp directory (see test output) under `run-xxx/mirage.log` -- turn on debug logging with `RUST_LOG=debug cargo test --test e2e_the_test`.
 
 #### Gauntlet E2E Harness
 Generates 10 variants per test (host_passthru, host_bind, host_overlay, alpine_bind, alpine_overlay x no seccomp variants).

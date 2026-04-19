@@ -34,7 +34,7 @@ use super::{
 ///   Cloned via `Arc::clone()` for threads, deep-copied for forks.
 /// - **`work: WorkState`** — Per-thread working state (pending syscall data, signal queues).
 ///   Never shared. Fresh `Default` for threads.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct TracedThread {
     /// Process ID as seen by ptrace.
     pub pid: Pid,

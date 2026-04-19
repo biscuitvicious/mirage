@@ -32,7 +32,7 @@ use super::{
 // Hypervisor
 // ==========================================
 
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct Hypervisor {
     vfs: VFS,
     threads: HashMap<Pid, TracedThread>,
@@ -163,13 +163,13 @@ impl Hypervisor {
                         ?pid,
                         "Unknown child stopped — stashing in pending_children until parent clone/fork event"
                     );
-                    return Ok(());
+                } else {
+                    debug!(
+                        ?pid,
+                        "Unknown child already in pending_children — waiting for parent clone/fork event"
+                    );
                 }
 
-                debug!(
-                    ?pid,
-                    "Unknown child already in pending_children — waiting for parent clone/fork event"
-                );
                 return Ok(());
             }
         };

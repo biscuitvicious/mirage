@@ -36,73 +36,6 @@ pub fn handle_link(thread: &mut TracedThread, syscall: &mut LastEntryStop) -> Re
         thread.tracee.memory.read_string(src_ptr),
         thread.tracee.memory.read_string(link_ptr),
     ) {
-        if is_at_variant && src_path.is_empty() && (flags & libc::AT_EMPTY_PATH as u32) != 0 {
-            let src_fd = regs.syscall.args[0];
-            let env = thread.env.borrow();
-            if env.synthetic_fds.contains(&src_fd) {
-                debug!(
-                    src_fd,
-                    "linkat AT_EMPTY_PATH on synthetic fd — suppressing with EBUSY"
-                );
-                drop(env);
-                syscall.suppress(Err(Errno::EBUSY), &regs)?;
-                return Ok(());
-            }
-            if let Some(path) = env.fd_paths.get(&src_fd)
-                && thread.vfs.is_path_mount_point(path)
-            {
-                debug!(
-                    src_fd,
-                    ?path,
-                    "linkat AT_EMPTY_PATH on mount point fd — suppressing with EBUSY"
-                );
-                drop(env);
-                syscall.suppress(Err(Errno::EBUSY), &regs)?;
-                return Ok(());
-            }
-            drop(env);
-
-            let link_guest = match super::path::resolve_guest_path(thread, &link_path, link_dirfd) {
-                Ok(p) => p,
-                Err(e) => {
-                    warn!(?link_path, ?link_dirfd, error = %e, "Failed to resolve link path for link (AT_EMPTY_PATH)");
-                    syscall.suppress(Err(Errno::EBADF), &regs)?;
-                    return Ok(());
-                }
-            };
-
-            let cwd = thread.env.borrow().cwd.clone();
-            let link_resolved =
-                match thread
-                    .vfs
-                    .resolve(&link_guest, FsOp::Write, Symlinks::Leave, &cwd)
-                {
-                    Ok(r) => r,
-                    Err(e) => {
-                        syscall.suppress(Err(map_to_nix_errno(&e)), &regs)?;
-                        return Ok(());
-                    }
-                };
-
-            if thread.vfs.is_mount_stack_read_only(&link_guest) {
-                debug!(?link_guest, "Link target on read-only mount (EROFS)");
-                syscall.suppress(Err(Errno::EROFS), &regs)?;
-                return Ok(());
-            }
-
-            let link_cstr = link_resolved.host_path.try_to_c_string().nix()?;
-            let alloc = super::scratch::allocate_scratch_memory(
-                thread,
-                syscall,
-                link_cstr.count_bytes() + 1,
-            )?;
-            thread.tracee.memory.write_cstring(&alloc, &link_cstr)?;
-            regs.with(|r| r.syscall.args[link_idx] = *alloc)?;
-
-            info!(link_guest = ?link_guest, link_host = ?link_resolved.host_path, "linkat AT_EMPTY_PATH — link path rewritten");
-            return Ok(());
-        }
-
         let src_guest = match super::path::resolve_guest_path(thread, &src_path, src_dirfd) {
             Ok(p) => p,
             Err(e) => {
@@ -120,13 +53,40 @@ pub fn handle_link(thread: &mut TracedThread, syscall: &mut LastEntryStop) -> Re
             }
         };
 
+        if is_at_variant && src_path.is_empty() && (flags & libc::AT_EMPTY_PATH as u32) != 0 {
+            let src_fd = regs.syscall.args[0];
+
+            let env = thread.env.borrow();
+            if env.synthetic_fds.contains(&src_fd) {
+                debug!(
+                    src_fd,
+                    "linkat AT_EMPTY_PATH on synthetic fd — suppressing with EBUSY"
+                );
+                drop(env);
+                syscall.suppress(Err(Errno::EBUSY), &regs)?;
+                return Ok(());
+            }
+            drop(env);
+        }
+
         let cwd = thread.env.borrow().cwd.clone();
 
-        let src_links = if (flags & libc::AT_SYMLINK_FOLLOW as u32) != 0 {
+        let mut src_links = if (flags & libc::AT_SYMLINK_FOLLOW as u32) != 0 {
             Symlinks::Follow
         } else {
             Symlinks::Leave
         };
+
+        // Magic links (/proc/self/fd/N) must NOT be followed during resolution if we
+        // want linkat to work across filesystem boundaries (e.g. O_TMPFILE reification).
+        // The kernel will follow them for us when it receives the host /proc path.
+        if src_guest.starts_with("/proc/") && src_guest.to_string_lossy().contains("/fd/") {
+            debug!(
+                ?src_guest,
+                "Source is a magic link, leaving symlink as-is for kernel magic"
+            );
+            src_links = Symlinks::Leave;
+        }
 
         let src_resolved = match thread.vfs.resolve(&src_guest, FsOp::Read, src_links, &cwd) {
             Ok(r) => r,
@@ -135,6 +95,7 @@ pub fn handle_link(thread: &mut TracedThread, syscall: &mut LastEntryStop) -> Re
                 return Ok(());
             }
         };
+
         let link_resolved =
             match thread
                 .vfs
@@ -167,6 +128,10 @@ pub fn handle_link(thread: &mut TracedThread, syscall: &mut LastEntryStop) -> Re
         regs.with(|r| {
             r.syscall.args[src_idx] = *alloc;
             r.syscall.args[link_idx] = link_addr;
+            if is_at_variant {
+                r.syscall.args[0] = libc::AT_FDCWD as u64; // olddirfd
+                r.syscall.args[2] = libc::AT_FDCWD as u64; // newdirfd
+            }
         })?;
 
         info!(

@@ -31,14 +31,20 @@ impl AlpineTar {
         }
     }
 
-    pub fn install_in_tmp_dir_of(&self, tmp_dir: impl AsRef<Path>) -> Result<TempDir> {
+    pub fn install_in_tmp_dir_in(&self, tmp_dir: impl AsRef<Path>) -> Result<TempDir> {
         let new_tmp_dir = tempfile::Builder::new()
             .prefix("alpine-")
             .tempdir_in(tmp_dir)?;
 
-        self.tar_archive.extract(&new_tmp_dir)?;
+        self.install_in(new_tmp_dir.path())?;
 
         Ok(new_tmp_dir)
+    }
+
+    pub fn install_in(&self, dir: impl AsRef<Path>) -> Result<()> {
+        self.tar_archive.extract(dir)?;
+
+        Ok(())
     }
 }
 
@@ -80,6 +86,6 @@ impl Alpine {
     }
 
     fn init(&self) -> Result<TempDir> {
-        AlpineTar::new(ALPINE_TAR_PATH).install_in_tmp_dir_of(&self.tmp_dir)
+        AlpineTar::new(ALPINE_TAR_PATH).install_in_tmp_dir_in(&self.tmp_dir)
     }
 }

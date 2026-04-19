@@ -16,13 +16,19 @@ pub async fn run(
         let res = libc::syscall(libc::SYS_close_range, first, last, flags);
         if res < 0 {
             let err = std::io::Error::last_os_error();
-            anyhow::bail!(
-                "close_range({}, {}, {}) failed: {}",
-                first,
-                last,
-                flags,
-                err
-            );
+            logger
+                .log_stdout(
+                    thread_name,
+                    format!(
+                        "close_range({}, {}, {}) = -1 (errno {})",
+                        first,
+                        last,
+                        flags,
+                        err.raw_os_error().unwrap_or(0)
+                    ),
+                )
+                .await?;
+            return Ok(err.raw_os_error().unwrap_or(1));
         }
         logger
             .log_stdout(

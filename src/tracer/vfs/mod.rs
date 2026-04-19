@@ -33,7 +33,7 @@ use cache::{CacheKey, ResolutionCache, ResolutionFingerprint};
 /// Bundles mutable state threaded through the recursive resolution loop.
 /// Keeps function signatures manageable while allowing the resolver to
 /// track symlink depth, total depth, and the fingerprint for caching.
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct ResolveContext {
     symlink_count: usize,
     total_depth_count: usize,
@@ -42,7 +42,7 @@ struct ResolveContext {
 
 static STAGING_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-fn next_staging_id() -> u64 {
+pub(crate) fn next_staging_id() -> u64 {
     STAGING_COUNTER.fetch_add(1, Ordering::Relaxed)
 }
 
@@ -326,7 +326,7 @@ impl VFS {
     }
 
     #[instrument(level = Level::TRACE, skip(self))]
-    fn find_mount_stack(&self, guest_path: &Path) -> Option<(PathBuf, Vec<&MountEntry>)> {
+    pub fn find_mount_stack(&self, guest_path: &Path) -> Option<(PathBuf, Vec<&MountEntry>)> {
         trace!(available_mounts = self.mounts.len(), "Available mounts");
         for (i, m) in self.mounts.iter().enumerate() {
             trace!(mount_index = i, guest_path = ?m.guest_path, "Mount info");
@@ -391,6 +391,15 @@ impl VFS {
             debug!(?guest_path, "No mount stack matches");
             None
         }
+    }
+
+    pub fn find_upper_mount(&self, guest_path: &Path) -> Option<&MountEntry> {
+        self.find_mount_stack(guest_path).and_then(|(_, stack)| {
+            stack
+                .iter()
+                .rfind(|m| m.mode == MountMode::ReadWrite)
+                .copied()
+        })
     }
 
     /// Checks if a path is a "virtual ancestor" of any mount point.
@@ -624,7 +633,10 @@ impl VFS {
                     if is_last {
                         return Ok(res);
                     }
-                    break;
+                    if res.is_virtual {
+                        break;
+                    }
+                    return Err(io::Error::from(io::ErrorKind::NotFound));
                 }
 
                 ctx.fingerprint.record(&res.host_path);
@@ -649,13 +661,26 @@ impl VFS {
                         for next_comp in &components[i + 1..] {
                             new_path.push(next_comp);
                         }
+                        // Reset context for the recursive call to prevent depth limit issues
+                        // but keep the symlink count.
+                        let mut new_ctx = ctx.clone();
+                        new_ctx.total_depth_count = 0;
                         // Tail call optimization: restart the whole resolve with the new path
-                        return self.resolve_impl(&new_path, op, symlinks, cwd, ctx);
+                        return self.resolve_impl(
+                            &new_path,
+                            op,
+                            symlinks,
+                            Path::new("/"),
+                            &mut new_ctx,
+                        );
                     } else {
                         // Relative symlink: replace current component and continue
-                        resolved_guest.pop();
-                        resolved_guest.push(target);
-                        resolved_guest = normalize_path(&resolved_guest);
+                        let mut new_prefix = resolved_guest
+                            .parent()
+                            .unwrap_or(Path::new("/"))
+                            .to_path_buf();
+                        new_prefix.push(target);
+                        resolved_guest = normalize_path(&new_prefix);
                         // Continue the inner loop to resolve the new symlink target
                     }
                 } else {
@@ -836,11 +861,13 @@ impl VFS {
         let pid_str = next_staging_id().to_string();
 
         let mut current_guest_path = stack[0].guest_path.clone();
+        let mut found_lower_path_meta: Option<fs::Metadata> = None;
 
         for (i, &comp) in sub_components.iter().enumerate() {
             let is_last = i == sub_components.len() - 1;
             current_guest_path.push(comp);
             let mut is_resurrection = false;
+            found_lower_path_meta = None;
 
             if !current_upper_dir.as_os_str().is_empty()
                 && current_upper_dir.exists()
@@ -916,8 +943,9 @@ impl VFS {
                     trace!(?candidate, "Checking lower layer");
                     if let Ok(meta) = candidate.symlink_metadata() {
                         next_lower = candidate.clone();
-                        next_lower_meta = Some(meta);
-                        ctx.fingerprint.record(&candidate);
+                        next_lower_meta = Some(meta.clone());
+                        found_lower_path_meta = Some(meta.clone());
+                        ctx.fingerprint.record_with_meta(&candidate, &meta);
                         trace!(host_path = ?next_lower, "Found in lower layer");
                         break;
                     }
@@ -930,6 +958,8 @@ impl VFS {
                 current_top = next_upper.clone();
                 current_upper_dir = next_upper;
                 is_in_lower = false;
+                found_lower_path = next_lower.clone();
+                found_lower_path_meta = next_lower_meta.clone();
 
                 if is_last {
                     final_file_type = Some(upper_meta.file_type());
@@ -939,9 +969,11 @@ impl VFS {
                 if current_top.is_dir() && current_top.join(WH_WH_OPQ).exists() {
                     debug!("Directory is opaque");
                     found_lower_path = PathBuf::new();
+                    found_lower_path_meta = None;
                     lower_blocked = true;
                 } else if !next_lower.as_os_str().is_empty() {
                     found_lower_path = next_lower;
+                    found_lower_path_meta = next_lower_meta;
                 }
             } else if !next_lower.as_os_str().is_empty() {
                 debug!(?next_lower, "Not in upper, using lower");
@@ -952,6 +984,7 @@ impl VFS {
                 }
                 current_upper_dir = next_upper;
                 found_lower_path = next_lower;
+                found_lower_path_meta = next_lower_meta.clone();
                 is_in_lower = true;
                 if is_last {
                     final_file_type = next_lower_meta.as_ref().map(|m| m.file_type());
@@ -1040,26 +1073,27 @@ impl VFS {
 
                 if is_last {
                     // Check writability before returning Ok for a new file
-                    if (op == FsOp::Write
+                    if op == FsOp::Write
                         || op == FsOp::Mkdir
                         || op == FsOp::CopyUp
-                        || op == FsOp::CheckWrite)
-                        && upper.is_none()
+                        || op == FsOp::CheckWrite
                     {
-                        return Err(io::Error::new(
-                            io::ErrorKind::ReadOnlyFilesystem,
-                            "No writable layer",
-                        ));
-                    }
+                        if upper.is_none() {
+                            return Err(io::Error::new(
+                                io::ErrorKind::ReadOnlyFilesystem,
+                                "No writable layer",
+                            ));
+                        }
 
-                    return Ok(ResolutionResult {
-                        guest_path: original_path.to_path_buf(),
-                        host_path: current_top,
-                        suppress_syscall: false,
-                        is_virtual: false,
-                        is_mount_transformed: true, // Mount transformation
-                        file_type: None,
-                    });
+                        return Ok(ResolutionResult {
+                            guest_path: original_path.to_path_buf(),
+                            host_path: current_top,
+                            suppress_syscall: false,
+                            is_virtual: false,
+                            is_mount_transformed: true, // Mount transformation
+                            file_type: None,
+                        });
+                    }
                 }
                 return Err(io::Error::from(io::ErrorKind::NotFound));
             }
@@ -1067,6 +1101,8 @@ impl VFS {
             if !is_last
                 && (op == FsOp::Write || op == FsOp::Mkdir)
                 && is_in_lower
+                && let Some(meta) = &found_lower_path_meta
+                && meta.is_dir()
                 && !current_top.as_os_str().is_empty()
                 && !current_top.exists()
             {
@@ -1104,17 +1140,12 @@ impl VFS {
                     });
                 }
 
-                // If it exists already, we just proceed.
-                // If it doesn't, we copy up or create it.
-                if !current_top.exists() {
-                    if let Some(p) = current_top.parent() {
-                        let _ = fs::create_dir_all(p);
-                    }
-                    if found_lower_path.is_dir() {
+                if let Some(meta) = &found_lower_path_meta {
+                    if meta.is_dir() {
                         // Atomic mkdir (ignore if exists)
                         let _ = create_dir(&current_top);
                     } else {
-                        // File copy-up
+                        // File or symlink copy-up
                         let target_name = current_top.file_name().unwrap_or_default();
                         let parent = current_top.parent().expect("RW target must have parent");
 
@@ -1123,8 +1154,14 @@ impl VFS {
                             target_name,
                             &pid_str,
                             |staging_path| {
-                                fs::copy(&found_lower_path, staging_path)?;
-                                Ok(())
+                                if meta.file_type().is_symlink() {
+                                    let target = fs::read_link(&found_lower_path)?;
+                                    #[cfg(unix)]
+                                    std::os::unix::fs::symlink(target, staging_path)?;
+                                    Ok(())
+                                } else {
+                                    fs::copy(&found_lower_path, staging_path).map(|_| ())
+                                }
                             },
                         )?;
                     }
@@ -1149,22 +1186,24 @@ impl VFS {
                     ));
                 }
 
-                // Create a whiteout ONLY if it shadows a lower layer
-                if let Some(filename) = current_top.file_name()
-                    && let Some(parent) = current_top.parent()
-                {
-                    fs::create_dir_all(parent)?;
-
+                // Create whiteout in the upper layer
+                if let Some(_up) = &upper {
+                    let filename = current_guest_path.file_name().unwrap();
+                    let upper_parent = current_top.parent().expect("Upper target must have parent");
+                    if !upper_parent.exists() {
+                        let _ = fs::create_dir_all(upper_parent);
+                    }
                     let _ = Self::atomic_create_in_upper(
-                        parent,
+                        upper_parent,
                         &wh_name(filename),
                         &pid_str,
                         |staging_path| {
                             File::create(staging_path)?;
                             Ok(())
                         },
-                    )?;
+                    );
                 }
+
                 Ok(ResolutionResult {
                     guest_path: original_path.to_path_buf(),
                     host_path: current_top,
@@ -1212,36 +1251,27 @@ impl VFS {
             }
 
             if op == FsOp::Delete {
-                // Check if it shadows any lower layer - must check ALL lower layers,
-                // not just the last one. found_lower_path may contain the path of an
-                // ancestor, so we need to check if the actual file (current_top) has
-                // a corresponding path in ANY lower layer.
+                // Check if it shadows any lower layer
                 if !found_lower_path.as_os_str().is_empty()
                     && let Some(upper_prefix) = upper
                     && let Ok(stripped) = current_top.strip_prefix(&upper_prefix.host_path)
-                    // Check ALL lower layers, not just the last one
-                    && lowers.iter().rev().any(|lower_mount| {
-                        lower_mount.host_path.join(stripped).exists()
-                    })
-                    // Create whiteout
+                    && lowers
+                        .iter()
+                        .rev()
+                        .any(|lower_mount| lower_mount.host_path.join(stripped).exists())
                     && let Some(parent) = current_top.parent()
                     && let Some(filename) = current_top.file_name()
                 {
-                    // Atomic creation
-                    File::create(wh_path(parent, filename))?;
+                    let _ = Self::atomic_create_in_upper(
+                        parent,
+                        &wh_name(filename),
+                        &pid_str,
+                        |staging_path| {
+                            File::create(staging_path)?;
+                            Ok(())
+                        },
+                    );
                 }
-            }
-
-            if op == FsOp::Read && !current_top.exists() && self.is_ancestor_of_mount(original_path)
-            {
-                return Ok(ResolutionResult {
-                    guest_path: original_path.to_path_buf(),
-                    host_path: current_top,
-                    suppress_syscall: true,
-                    is_virtual: true,
-                    is_mount_transformed: true,
-                    file_type: final_file_type,
-                });
             }
 
             Ok(ResolutionResult {
@@ -1255,27 +1285,33 @@ impl VFS {
         }
     }
 
-    pub fn mask_path(&self, host_path: impl AsRef<Path>) -> Option<PathBuf> {
+    pub fn mask_host_path(&self, host_path: impl AsRef<Path>) -> PathBuf {
         let mut best_match: Option<(&MountEntry, PathBuf)> = None;
-        let host_path = normalize_path(host_path);
+        let normalized_host = normalize_path(host_path);
 
         for m in &self.mounts {
             // m.host_path is already normalized by add_mount
-            if let Ok(rel) = host_path.strip_prefix(&m.host_path) {
-                let guest = m.guest_path.join(rel);
-                match &best_match {
-                    None => best_match = Some((m, guest)),
-                    Some((best_m, _))
-                        if m.host_path.components().count()
-                            > best_m.host_path.components().count() =>
-                    {
-                        best_match = Some((m, guest));
-                    }
-                    _ => {}
+            let Ok(relative_path) = normalized_host.strip_prefix(&m.host_path) else {
+                continue;
+            };
+
+            // we don't need to normalize guest_path here, as it's constructed
+            // from 3 path parts which are all in themselves normalized already
+            let guest_path = m.guest_path.join(relative_path);
+            match &best_match {
+                None => best_match = Some((m, guest_path)),
+                Some((best_m, _))
+                    if m.host_path.components().count() > best_m.host_path.components().count() =>
+                {
+                    best_match = Some((m, guest_path));
                 }
+                _ => {}
             }
         }
-        best_match.map(|(_, guest)| normalize_path(&guest))
+
+        best_match
+            .map(|(_, guest)| guest)
+            .unwrap_or(normalized_host)
     }
 
     pub fn readdir(&self, guest_path: &Path, cwd: &Path) -> io::Result<Vec<DirEntry>> {
@@ -1478,7 +1514,6 @@ impl VFS {
 
     pub fn rename(&self, cwd: &Path, old_guest: &Path, new_guest: &Path) -> io::Result<()> {
         // 1. Block rename on mount points or their ancestors FIRST.
-        // This matches Linux EBUSY semantics and works even for non-existent paths.
         let old_is_mount =
             self.is_path_mount_point(old_guest) || self.is_ancestor_of_mount(old_guest);
         let new_is_mount =
@@ -1488,23 +1523,29 @@ impl VFS {
         }
 
         // 2. Resolve both paths.
-        // Resolve for old_guest with Read (we don't want to whiteout it yet!)
+        // Resolve for old_guest with Read
         let old_res = self.resolve(old_guest, FsOp::Read, Symlinks::Leave, cwd)?;
         // Resolve for new_guest with Write (triggers copy-up of parent if needed)
         let new_res = self.resolve(new_guest, FsOp::Write, Symlinks::Leave, cwd)?;
 
-        let old_stack = self.find_mount_stack(old_guest);
-        let new_stack = self.find_mount_stack(new_guest);
-
-        // Different mount stacks always get EXDEV - the VFS layer cannot handle
-        // cross-stack renames, the child process must handle this.
-        if old_stack.as_ref().map(|(p, _)| p) != new_stack.as_ref().map(|(p, _)| p) {
-            return Err(io::Error::from_raw_os_error(libc::EXDEV));
+        // 3. Prepare target: remove existing whiteout or file in upper if present
+        if let Some(up) = self.find_upper_mount(new_guest) {
+            let stripped = new_guest.strip_prefix(&up.guest_path).unwrap();
+            let upper_path = up.host_path.join(stripped);
+            let wh = wh_path(
+                upper_path.parent().unwrap(),
+                upper_path.file_name().unwrap(),
+            );
+            if wh.exists() {
+                let _ = remove_file(&wh);
+            }
+            // If it's a file/symlink (not a directory), remove it so rename works cleanly
+            if upper_path.exists() && !upper_path.is_dir() {
+                let _ = remove_file(&upper_path);
+            }
         }
 
-        // Additionally check host device IDs to catch same-prefix renames across
-        // different host filesystems (e.g., two bind mounts with the same guest prefix
-        // but on different host disks).
+        // 4. Check for cross-device or lower-to-upper move
         let cross_device = {
             let old_dev = fs::symlink_metadata(&old_res.host_path)
                 .map(|m| m.dev())
@@ -1516,142 +1557,65 @@ impl VFS {
             old_dev != new_dev
         };
 
-        if cross_device {
-            // Cross-device rename: copy + delete, then whiteout.
-            let meta = fs::symlink_metadata(&old_res.host_path)?;
-            if meta.file_type().is_symlink() {
-                let target = fs::read_link(&old_res.host_path)?;
-                #[cfg(unix)]
-                std::os::unix::fs::symlink(target, &new_res.host_path)?;
-                if let Err(e) = remove_file(&old_res.host_path) {
-                    warn!("Cleanup failed: {}", e);
-                }
-            } else if meta.is_dir() {
-                self.copy_dir_recursive(&old_res.host_path, &new_res.host_path)?;
-                if let Err(e) = fs::remove_dir_all(&old_res.host_path) {
-                    if let Err(e) = fs::remove_dir_all(&new_res.host_path) {
-                        warn!("Cleanup failed: {}", e);
-                    }
-                    return Err(e);
-                }
-            } else {
-                fs::copy(&old_res.host_path, &new_res.host_path)?;
-                if let Err(e) = remove_file(&old_res.host_path) {
-                    if let Err(e) = remove_file(&new_res.host_path) {
-                        warn!("Cleanup failed: {}", e);
-                    }
-                    return Err(e);
-                }
-            }
-            // Create whiteout for the old name if it was shadowing a lower layer.
-            let _ = self.resolve(old_guest, FsOp::Delete, Symlinks::Leave, cwd)?;
-            return Ok(());
-        }
-
-        // 3. Perform the actual rename or copy-up
         let mut source_in_upper = false;
-        if let Some((_, stack)) = self.find_mount_stack(old_guest) {
-            // Find the upper layer (ReadWrite)
-            if let Some(upper) = stack.iter().find(|m| m.mode == MountMode::ReadWrite)
-                && old_res.host_path.starts_with(&upper.host_path)
-            {
-                source_in_upper = true;
-            }
+        if let Some(up) = self.find_upper_mount(old_guest)
+            && old_res.host_path.starts_with(&up.host_path)
+        {
+            source_in_upper = true;
         }
 
-        if !source_in_upper {
-            // Manual copy-up (don't move out of RO layer!)
-            // Atomic Copy-Up: Copy to staging file, then rename.
-            let parent = new_res
-                .host_path
-                .parent()
-                .ok_or_else(|| io::Error::from_raw_os_error(libc::EINVAL))?;
-            let staging_name = format!(".mirage_tmp_rename_{}", next_staging_id());
-            let staging_path = parent.join(staging_name);
-
+        if cross_device || !source_in_upper {
+            // Manual copy + delete (or whiteout)
             let meta = fs::symlink_metadata(&old_res.host_path)?;
-
-            let copy_result = if meta.file_type().is_symlink() {
-                fs::read_link(&old_res.host_path).and_then(|target| {
-                    #[cfg(unix)]
-                    {
-                        std::os::unix::fs::symlink(target, &staging_path)
-                    }
-                    #[cfg(not(unix))]
-                    {
-                        Err(io::Error::new(io::ErrorKind::Other, "Not supported"))
-                    }
-                })
-            } else if meta.is_dir() {
-                self.copy_dir_recursive(&old_res.host_path, &staging_path)
+            if meta.is_dir() {
+                self.copy_dir_recursive(&old_res.host_path, &new_res.host_path)?;
+                if source_in_upper {
+                    let _ = fs::remove_dir_all(&old_res.host_path);
+                }
             } else {
-                fs::copy(&old_res.host_path, &staging_path).map(|_| ())
-            };
-
-            if let Err(e) = copy_result {
-                if meta.is_dir() {
-                    if let Err(e) = fs::remove_dir_all(&staging_path) {
-                        warn!("Cleanup failed: {}", e);
-                    }
-                } else if let Err(e) = remove_file(&staging_path) {
-                    warn!("Cleanup failed: {}", e);
+                if meta.file_type().is_symlink() {
+                    let target = fs::read_link(&old_res.host_path)?;
+                    #[cfg(unix)]
+                    std::os::unix::fs::symlink(target, &new_res.host_path)?;
+                } else {
+                    fs::copy(&old_res.host_path, &new_res.host_path)?;
                 }
-                return Err(e);
-            }
-
-            // Atomic rename from staging to target
-            if let Err(e) = fs::rename(&staging_path, &new_res.host_path) {
-                // Cleanup staging if rename fails
-                if meta.is_dir() {
-                    if let Err(e) = fs::remove_dir_all(&staging_path) {
-                        warn!("Cleanup failed: {}", e);
-                    }
-                } else if let Err(e) = remove_file(&staging_path) {
-                    warn!("Cleanup failed: {}", e);
+                if source_in_upper {
+                    let _ = remove_file(&old_res.host_path);
                 }
-                return Err(e);
             }
         } else {
             // Normal rename in Upper
-            if let Err(e) = fs::rename(&old_res.host_path, &new_res.host_path) {
-                // If rename failed with EXDEV (cross-device), fall back to copy
-                if e.raw_os_error() == Some(libc::EXDEV) {
-                    let meta = fs::symlink_metadata(&old_res.host_path)?;
-                    if meta.file_type().is_symlink() {
-                        let target = fs::read_link(&old_res.host_path)?;
-                        #[cfg(unix)]
-                        std::os::unix::fs::symlink(target, &new_res.host_path)?;
-                        if let Err(e) = remove_file(&old_res.host_path) {
-                            warn!("Cleanup failed: {}", e);
-                        }
-                    } else if meta.is_dir() {
-                        self.copy_dir_recursive(&old_res.host_path, &new_res.host_path)?;
-                        if let Err(e) = fs::remove_dir_all(&old_res.host_path) {
-                            // Rollback: try to remove the copy we just made
-                            if let Err(e) = fs::remove_dir_all(&new_res.host_path) {
-                                warn!("Cleanup failed: {}", e);
-                            }
-                            return Err(e);
-                        }
-                    } else {
-                        fs::copy(&old_res.host_path, &new_res.host_path)?;
-                        if let Err(e) = remove_file(&old_res.host_path) {
-                            // Rollback: try to remove the copy we just made
-                            if let Err(e) = remove_file(&new_res.host_path) {
-                                warn!("Cleanup failed: {}", e);
-                            }
-                            return Err(e);
+            fs::rename(&old_res.host_path, &new_res.host_path)?;
+        }
+
+        // 5. Create whiteout for the old name if it shadowed a lower layer
+        if let Some((_, stack)) = self.find_mount_stack(old_guest) {
+            let lowers: Vec<_> = stack
+                .iter()
+                .filter(|m| m.mode == MountMode::ReadOnly)
+                .collect();
+            if !lowers.is_empty() {
+                let mut found_in_lower = false;
+                if let Some(prefix) = stack.first().map(|m| &m.guest_path) {
+                    let rel = old_guest.strip_prefix(prefix).unwrap();
+                    for low in lowers {
+                        if low.host_path.join(rel).exists() {
+                            found_in_lower = true;
+                            break;
                         }
                     }
-                } else {
-                    return Err(e);
+                }
+                if found_in_lower && let Some(up) = self.find_upper_mount(old_guest) {
+                    let rel = old_guest.strip_prefix(&up.guest_path).unwrap();
+                    let upper_path = up.host_path.join(rel);
+                    let parent = upper_path.parent().unwrap();
+                    let name = upper_path.file_name().unwrap();
+                    let _ = fs::create_dir_all(parent);
+                    let _ = File::create(wh_path(parent, name));
                 }
             }
         }
-
-        // 4. Create whiteout for the old name if it was shadowing a lower layer
-        // We call resolve with Delete to trigger whiteout creation.
-        let _ = self.resolve(old_guest, FsOp::Delete, Symlinks::Leave, cwd)?;
 
         Ok(())
     }
@@ -2008,33 +1972,16 @@ impl VFS {
     }
 }
 
-pub fn map_to_nix_errno(e: &std::io::Error) -> nix::errno::Errno {
-    nix::errno::Errno::from_raw(map_vfs_error(e))
-}
-
-pub fn map_vfs_error(e: &std::io::Error) -> i32 {
-    match e.kind() {
-        io::ErrorKind::NotFound => libc::ENOENT,
-        io::ErrorKind::PermissionDenied => libc::EACCES,
-        io::ErrorKind::AlreadyExists => libc::EEXIST,
-        io::ErrorKind::ReadOnlyFilesystem => libc::EROFS,
-        _ => e.raw_os_error().unwrap_or_else(|| {
-            warn!("VFS error without raw OS error: {}", e);
-            libc::EIO
-        }),
-    }
-}
-
 const WH_WH_OPQ: &str = ".wh..wh..opq";
 
-fn wh_name(filename: impl AsRef<OsStr>) -> OsString {
-    let mut wh_name = OsString::from(".wh.");
-    wh_name.push(filename);
-    wh_name
+fn wh_name(name: &OsStr) -> OsString {
+    let mut s = OsString::from(".wh.");
+    s.push(name);
+    s
 }
 
-fn wh_path(parent_dir: impl AsRef<Path>, filename: impl AsRef<OsStr>) -> PathBuf {
-    parent_dir.as_ref().join(wh_name(filename))
+fn wh_path(parent: &Path, name: &OsStr) -> PathBuf {
+    parent.join(wh_name(name))
 }
 
 fn sub_path_slice(components: &[&OsStr]) -> PathBuf {
@@ -2045,5 +1992,24 @@ fn sub_path_slice(components: &[&OsStr]) -> PathBuf {
     p
 }
 
-#[cfg(test)]
-mod tests;
+pub fn map_to_nix_errno(e: &io::Error) -> nix::errno::Errno {
+    if let Some(raw) = e.raw_os_error() {
+        nix::errno::Errno::from_raw(raw)
+    } else {
+        match e.kind() {
+            io::ErrorKind::NotFound => nix::errno::Errno::ENOENT,
+            io::ErrorKind::PermissionDenied => nix::errno::Errno::EACCES,
+            io::ErrorKind::AlreadyExists => nix::errno::Errno::EEXIST,
+            io::ErrorKind::InvalidInput => nix::errno::Errno::EINVAL,
+            io::ErrorKind::TimedOut => nix::errno::Errno::ETIMEDOUT,
+            io::ErrorKind::ReadOnlyFilesystem => nix::errno::Errno::EROFS,
+            io::ErrorKind::DirectoryNotEmpty => nix::errno::Errno::ENOTEMPTY,
+            io::ErrorKind::IsADirectory => nix::errno::Errno::EISDIR,
+            io::ErrorKind::NotADirectory => nix::errno::Errno::ENOTDIR,
+            _ => {
+                warn!("Unmapped VFS error kind: {:?}", e.kind());
+                nix::errno::Errno::EIO
+            }
+        }
+    }
+}

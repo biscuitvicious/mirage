@@ -3,6 +3,29 @@ use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
+/// Read shebang interpreter from a script
+pub fn read_shebang(binary_path: &Path) -> Result<Option<String>> {
+    let mut file = match File::open(binary_path) {
+        Ok(f) => f,
+        Err(_) => return Ok(None),
+    };
+
+    let mut buf = [0u8; 256];
+    let n = file.read(&mut buf)?;
+    if n < 3 || buf[0] != b'#' || buf[1] != b'!' {
+        return Ok(None);
+    }
+
+    let line = String::from_utf8_lossy(&buf[2..n]);
+    let first_line = line.lines().next().unwrap_or("");
+    let interp = first_line.trim();
+    if interp.is_empty() {
+        return Ok(None);
+    }
+
+    Ok(Some(interp.to_string()))
+}
+
 /// Read PT_INTERP from an ELF binary
 pub fn read_elf_interp(binary_path: &Path) -> Result<Option<String>> {
     let mut file = match File::open(binary_path) {

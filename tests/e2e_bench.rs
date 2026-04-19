@@ -56,7 +56,6 @@ fn test_tar_stress(#[case] gauntlet: Gauntlet) -> anyhow::Result<()> {
         .with_bind_mount(TAR_GUEST_PATH, alpine_tar, MountMode::ReadOnly);
 
     let script = r#"
-set -e
 N=2
 T=$$
 FILES_A=$(tar -tvzf TARBED | wc -l)

@@ -1,5 +1,8 @@
 #!/bin/bash
 
+# Exit on error
+set -e
+
 # Default modes: "check" (fail on error), "fix" (apply changes), "no" (run but don't fail)
 fmt_mode="check"
 clippy_mode="check"
@@ -35,10 +38,10 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
-# Exit on error and print commands
-set -ev
 
 # 1. Format handling
+echo "============> FORMAT <============"
+
 if [ "$fmt_mode" == "fix" ]; then
     cargo fmt --all
 elif [ "$fmt_mode" == "no" ]; then
@@ -47,7 +50,13 @@ else
     cargo fmt --all -- --check
 fi
 
-# Shared target list for cross-compilation checks
+echo "FMT OK!"
+
+
+# 2. Clippy handling
+echo "============> CLIPPY (ALL TARGETS) <============"
+
+# Shared target list for clippy checks
 TARGETS=(
     --target x86_64-unknown-linux-gnu
     --target x86_64-unknown-linux-musl
@@ -55,7 +64,6 @@ TARGETS=(
     --target aarch64-linux-android
 )
 
-# 2. Clippy handling
 if [ "$clippy_mode" == "fix" ]; then
     cargo clippy --fix --allow-dirty \
         --workspace \
@@ -80,21 +88,32 @@ if [ "$no_build" = true ]; then
     exit 0
 fi
 
-# 3. Standard check, build and test suite (always fatal on error)
-cargo check --workspace "${TARGETS[@]}"
 
-cargo build --workspace "${TARGETS[@]}"
+# 3. Standard check, build and test suite (always fatal on error) -- per target
+echo "============> CHECK / BUILD / TEST <============"
 
-cargo test --timings --quiet --workspace --lib --bins \
-    --target x86_64-unknown-linux-gnu \
-    --target x86_64-unknown-linux-musl \
-    --target aarch64-unknown-linux-musl
+echo "============> X86_64_GNU <============"
+cargo check --workspace --target x86_64-unknown-linux-gnu
+cargo build --workspace --target x86_64-unknown-linux-gnu
+cargo test --workspace --lib --bins --target x86_64-unknown-linux-gnu
+cargo test --workspace --tests --target x86_64-unknown-linux-gnu
 
-# Best effort Android "tests"; compile and link the test suite but don't actually run it (only possible on Android device or emulator)
-cargo test --timings --quiet --workspace --lib --bins --no-run --target aarch64-linux-android
+echo "============> AARCH64_MUSL <============"
+cargo check --workspace --target aarch64-unknown-linux-musl
+cargo build --workspace --target aarch64-unknown-linux-musl
+cargo test --workspace --lib --bins --target aarch64-unknown-linux-musl
 
-# 4a. Primary end-to-end test suite (x86_64-gnu)
-cargo test --timings --quiet --workspace --tests --target x86_64-unknown-linux-gnu
+echo "============> AARCH64_ANDROID <============"
+cargo check --workspace --target aarch64-linux-android
+cargo build --workspace --target aarch64-linux-android
+cargo test --workspace --no-run --target aarch64-linux-android
 
-# 4b. Secondary end-to-end test suite (x86_64-musl)
-cargo test --timings --quiet --workspace --tests --target x86_64-unknown-linux-musl
+echo "============> X86_64_MUSL <============"
+cargo check --workspace --target x86_64-unknown-linux-musl
+cargo build --workspace --target x86_64-unknown-linux-musl
+cargo test --workspace --lib --bins --target x86_64-unknown-linux-musl
+cargo test --workspace --tests --target x86_64-unknown-linux-musl
+
+
+# All clear!
+echo "============> DONE (ALL CLEAR!) <============"

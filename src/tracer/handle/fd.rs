@@ -2,7 +2,7 @@ use std::fs::read_link;
 use std::ops::ControlFlow;
 use std::path::PathBuf;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use nix::errno::Errno;
 use tracing::debug;
 
@@ -10,24 +10,24 @@ use crate::tracee::registers::EntryStop;
 
 use crate::tracer::{auto_resolve::AutoResolveFd, thread::TracedThread, work_state::LastEntryStop};
 
-pub fn resolve_fd(thread: &TracedThread, fd: u64) -> Option<PathBuf> {
+pub fn resolve_fd(thread: &TracedThread, fd: u64) -> Result<PathBuf> {
     if let Some(path) = thread.env.borrow().fd_paths.get(&fd) {
-        return Some(path.clone());
+        debug!(fd, ?path, pid = %thread.pid, "Resolved FD from env cache");
+        return Ok(path.clone());
     }
 
     let fd_link = format!("/proc/{}/fd/{}", thread.pid, fd);
-    if let Ok(host_path) = read_link(fd_link)
-        && let Some(guest_path) = thread.vfs.mask_path(&host_path)
-    {
-        thread
-            .env
-            .borrow_mut()
-            .fd_paths
-            .insert(fd, guest_path.clone());
-        return Some(guest_path);
-    }
+    let host_path = read_link(&fd_link)
+        .with_context(|| format!("Failed to resolve FD {} (magic link: {})", fd, fd_link))?;
 
-    None
+    let guest_path = thread.vfs.mask_host_path(&host_path);
+    thread
+        .env
+        .borrow_mut()
+        .fd_paths
+        .insert(fd, guest_path.clone());
+    debug!(fd, ?guest_path, pid = %thread.pid, "Resolved FD from magic link");
+    Ok(guest_path)
 }
 
 pub fn try_fd_virtualization(
@@ -95,6 +95,12 @@ fn auto_resolve_fd_arg(
         );
 
         syscall.suppress(Err(Errno::EROFS), regs)?;
+        return Ok(ControlFlow::Break(()));
+    }
+
+    if syscall.no == syscalls::Sysno::fchown {
+        debug!(syscall = %syscall.no, fd, "Mocking fchown in rootless mode");
+        syscall.suppress(Ok(0), regs)?;
         return Ok(ControlFlow::Break(()));
     }
 

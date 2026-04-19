@@ -22,6 +22,7 @@ tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter", "registry"] }
 procfs = "0.18.0"
 lru = "0.17.0"
+tempfile = "3.27"
 
 [target.'cfg(all(not(target_os = "android"), target_arch = "x86_64"))'.dependencies]
 mimalloc = { version = "0.1", default-features = false }
@@ -29,7 +30,6 @@ mimalloc = { version = "0.1", default-features = false }
 [dev-dependencies]
 gauntlet = { path = "test-harness/gauntlet" }
 test-helper = { path = "test-harness/test-helper" }
-tempfile = "3.27"
 rstest = "0.26.1"
 rstest_reuse = "0.7.0"
 

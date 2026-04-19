@@ -29,7 +29,7 @@ impl OverlayInspector {
         self.layer(OverlayLayerKind::Upper, 0).join(sub_path)
     }
 
-    pub(crate) fn layer(&self, kind: OverlayLayerKind, idx: usize) -> PathBuf {
+    pub fn layer(&self, kind: OverlayLayerKind, idx: usize) -> PathBuf {
         let matches = self
             .layers
             .iter()

@@ -20,7 +20,7 @@ use std::ops::ControlFlow;
 
 use anyhow::Result;
 use syscalls::Sysno::*;
-use tracing::debug_span;
+use tracing::{debug, debug_span};
 
 use crate::tracee::{
     SyscallResult,
@@ -153,8 +153,11 @@ pub fn syscall_exit_stop(
         execve | execveat => return Ok(()),
         clone => identity::clear_clone_flags(thread),
         uname => return identity::uname_nodename_rewrite(thread, &syscall, ret),
-        chdir | fchdir => {
-            chdir::exit_stop(thread, &mut syscall, ret);
+        chdir => {
+            chdir::chdir_exit(thread, &mut syscall, ret)?;
+        }
+        fchdir => {
+            chdir::fchdir_exit(thread, &syscall, ret)?;
         }
         close => {
             close::cleanup_exit(thread, &syscall, ret);
@@ -164,15 +167,16 @@ pub fn syscall_exit_stop(
         }
         #[cfg(target_arch = "x86_64")]
         dup | dup2 | dup3 => {
-            dup::track_exit(thread, &syscall, ret);
+            dup::track_exit(thread, &syscall, ret)?;
         }
         #[cfg(target_arch = "aarch64")]
         dup | dup3 => {
-            dup::track_exit(thread, &syscall, ret);
+            dup::track_exit(thread, &syscall, ret)?;
         }
         fcntl => {
-            dup::fcntl_track_exit(thread, &syscall, ret);
+            dup::fcntl_track_exit(thread, &syscall, ret)?;
         }
+
         #[cfg(target_arch = "x86_64")]
         stat | lstat | fstat | newfstatat | statx => {
             stat::inode_rewrite_exit(thread, &syscall, ret);
@@ -185,6 +189,14 @@ pub fn syscall_exit_stop(
             if getcwd::try_getcwd_rewrite(thread, &syscall, ret)?.is_break() {
                 return Ok(());
             }
+        }
+        #[cfg(target_arch = "x86_64")]
+        readlink | readlinkat => {
+            path::readlink_rewrite_exit(thread, &syscall, ret)?;
+        }
+        #[cfg(target_arch = "aarch64")]
+        readlinkat => {
+            path::readlink_rewrite_exit(thread, &syscall, ret)?;
         }
         getdents64 => {
             getdents64::try_getdents64_merge(thread)?;
@@ -215,6 +227,10 @@ fn inject_suppression(
     let Some(SyscallSuppression { inject_result }) = syscall.pending_suppression.take() else {
         return Ok(ControlFlow::Continue(()));
     };
+
+    if let Err(e) = &inject_result {
+        debug!(syscall = %syscall.no, errno = ?e, "Syscall suppressed with error");
+    }
 
     let regs = thread.tracee.registers.load::<ExitStop>()?;
     regs.with(|r| {

@@ -1,9 +1,8 @@
 use std::ops::ControlFlow;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use anyhow::Result;
 use nix::errno::Errno;
-use tracing::error;
 use util::ffi::{CStringResultExt, TryToCString};
 
 use crate::tracee::{SyscallResult, registers::ExitStop};
@@ -19,26 +18,24 @@ pub fn try_getcwd_rewrite(
     };
 
     let buf_addr = syscall.args[0];
+    let max_size = syscall.args[1];
 
-    let host_path = match thread.tracee.memory.read_string(buf_addr) {
-        Ok(p) => p,
-        Err(e) => {
-            error!(?e, "GETCWD: Failed to read path from tracee memory");
-            let regs = thread.tracee.registers.load::<ExitStop>()?;
-            regs.with(|r| r.result = Err(Errno::EPROTO))?;
-            return Ok(ControlFlow::Break(()));
-        }
-    };
+    let host_path = thread.tracee.memory.read_string(buf_addr)?;
 
-    let guest_path = thread
-        .vfs
-        .mask_path(Path::new(&host_path))
-        .unwrap_or_else(|| PathBuf::from(&host_path));
-
+    let guest_path = thread.vfs.mask_host_path(Path::new(&host_path));
     let cstr = guest_path.try_to_c_string().nix()?;
-    thread.tracee.memory.write_cstring(buf_addr, &cstr)?;
+    let required_size = (cstr.count_bytes() + 1) as u64;
 
     let regs = thread.tracee.registers.load::<ExitStop>()?;
-    regs.with(|r| r.result = Ok((cstr.count_bytes() + 1) as u64))?;
+
+    // Logical error: reported to the user per getcwd(2) spec.
+    if required_size > max_size {
+        regs.with(|r| r.result = Err(Errno::ERANGE))?;
+        return Ok(ControlFlow::Break(()));
+    }
+
+    thread.tracee.memory.write_cstring(buf_addr, &cstr)?;
+
+    regs.with(|r| r.result = Ok(required_size))?;
     Ok(ControlFlow::Break(()))
 }

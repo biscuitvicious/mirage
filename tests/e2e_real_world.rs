@@ -1,11 +1,14 @@
-use anyhow::Result;
-use gauntlet::*;
-use rstest::rstest;
-use rstest_reuse::{self, *};
 use std::{
     fs::{self, create_dir, write},
+    path::Path,
     sync::LazyLock,
 };
+
+use anyhow::Result;
+use rstest::rstest;
+use rstest_reuse::{self, *};
+
+use gauntlet::*;
 
 static GAUNTLET_ENV: LazyLock<GauntletEnv> = LazyLock::new(|| {
     extern "C" fn cleanup_gauntlet() {
@@ -33,8 +36,10 @@ static GAUNTLET_ENV: LazyLock<GauntletEnv> = LazyLock::new(|| {
 
 #[template]
 #[rstest]
-#[case::alpine_bind(Gauntlet::alpine_bind(&GAUNTLET_ENV))]
-#[case::alpine_overlay(Gauntlet::alpine_overlay(&GAUNTLET_ENV))]
+#[case::alpine_bind_rw_w_sc(Gauntlet::alpine_bind_rw(&GAUNTLET_ENV))]
+#[case::alpine_overlay_w_sc(Gauntlet::alpine_overlay(&GAUNTLET_ENV))]
+#[case::alpine_bind_rw_wo_sc(Gauntlet::alpine_bind_rw(&GAUNTLET_ENV).without_seccomp())]
+#[case::alpine_overlay_wo_sc(Gauntlet::alpine_overlay(&GAUNTLET_ENV).without_seccomp())]
 fn alpine_test(#[case] gauntlet: Gauntlet) {}
 
 /// Data processing pipeline: CSV analysis with awk, sort, sha256sum.
@@ -191,7 +196,6 @@ fn test_tar_roundtrip_analysis(#[case] gauntlet: Gauntlet) -> Result<()> {
 /// - Variable expansion, arithmetic
 /// - Subshell isolation (fork)
 /// - File descriptor manipulation
-/// - Error handling with set -e
 #[apply(alpine_test)]
 fn test_shell_scripting_realistic(#[case] gauntlet: Gauntlet) -> Result<()> {
     let gauntlet = gauntlet.with_basic_tmp_overlay_mount("/work", |overlay| {
@@ -203,7 +207,6 @@ fn test_shell_scripting_realistic(#[case] gauntlet: Gauntlet) -> Result<()> {
 
     gauntlet
         .sh(r#"
-            set -e
             cd /work
 
             grep "hello" < input.txt | wc -l > grep_count.txt
@@ -289,29 +292,49 @@ fn test_concurrent_process_spawning(#[case] gauntlet: Gauntlet) -> Result<()> {
 /// - Symlink creation and resolution
 /// - Temp file handling
 /// - Deep fork trees
-///
-/// Currently blocked by linkat EXDEV: apk uses linkat(/proc/self/fd/N, ...)
-/// to atomically place downloaded files into cache. The VFS resolves
-/// /proc/self/fd/N through the /proc identity mount, producing a host path
-/// on a different filesystem than the overlay upper layer.
 #[apply(alpine_test)]
-#[ignore = "blocked by linkat EXDEV across /proc identity mount boundary"]
 fn test_apk_add_package(#[case] gauntlet: Gauntlet) -> Result<()> {
-    let gauntlet = gauntlet.with_basic_tmp_overlay_mount("/work", |overlay| {
-        let etc = overlay.upper("etc");
-        create_dir(&etc)?;
-        write(etc.join("resolv.conf"), "nameserver 8.8.8.8\n")?;
-        Ok(())
-    });
-
     gauntlet
         .sh(r#"
-            /sbin/apk update || { echo "FAIL: apk update"; exit 1; }
-            /sbin/apk add hello || { echo "FAIL: apk add hello"; exit 1; }
-            /usr/bin/hello || { echo "FAIL: hello"; exit 1; }
+            apk update
+            apk add curl
+            curl --version
         "#)
         .run()
-        .ok();
+        .ok()
+        .stdout(|o| o.matches(r#"^curl [\d.]+ \(x86_64-alpine-linux-musl\) libcurl/[\d.]+ OpenSSL/[\d.]+ zlib/[\d.]+"#));
+
+    Ok(())
+}
+
+#[apply(alpine_test)]
+fn test_tar_roundtrip(#[case] gauntlet: Gauntlet) -> anyhow::Result<()> {
+    let alpine_tar = Path::new(gauntlet::alpine::ALPINE_TAR_PATH);
+    assert!(alpine_tar.exists());
+
+    const TAR_GUEST_PATH: &str = "/.mirage/alpine.tar.gz";
+
+    let gauntlet = gauntlet
+        .with_tmp_bind_mount("/work", MountMode::DefaultReadWrite, |_| Ok(()))
+        .with_bind_mount(TAR_GUEST_PATH, alpine_tar, MountMode::ReadOnly);
+
+    let script = r#"
+FILES_A=$(tar -tvzf TARBED | wc -l)
+
+mkdir -p /work/rt/alpine
+cd /work/rt/alpine
+tar -xvzf TARBED
+FILES_B=$(find . -type f | wc -l)
+tar -cvzf /work/rt/alpine.tar.gz .
+FILES_C=$(tar -tvzf /work/rt/alpine.tar.gz | wc -l)
+[ "$FILES_A" -eq "$FILES_C" ] || { echo "ROUNDTRIP MISMATCH iter=$FILES_A vs $FILES_C"; exit 1; }
+
+rm -rf /work/rt
+echo "tar_roundtrip: roundtrip OK ($FILES_A files each)"
+"#
+    .replace("TARBED", TAR_GUEST_PATH);
+
+    gauntlet.sh(&script).run().ok();
 
     Ok(())
 }

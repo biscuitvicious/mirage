@@ -173,7 +173,7 @@ impl<'a> Exec<'a> {
     }
 
     pub fn sh(runner: &'a Gauntlet, script: impl AsRef<str>) -> Self {
-        Self::cmd(runner, "/bin/sh").args(&["-c", script.as_ref()])
+        Self::cmd(runner, "/bin/sh").args(&["-ec", script.as_ref()])
     }
 
     pub fn arg(mut self, arg: impl AsRef<str>) -> Self {

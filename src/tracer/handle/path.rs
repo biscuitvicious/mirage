@@ -1,7 +1,8 @@
 use std::{
     collections::hash_map::DefaultHasher,
+    fs,
     hash::{Hash, Hasher},
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
 };
 
 use anyhow::{Result, bail};
@@ -11,7 +12,13 @@ use tracing::{debug, info, trace};
 
 use util::ffi::{CStringResultExt, TryToCString};
 
-use crate::tracee::registers::{EntryStop, Registers};
+use crate::{
+    tracee::{
+        SyscallResult,
+        registers::{EntryStop, ExitStop, Registers},
+    },
+    tracer::vfs,
+};
 
 use crate::tracer::{
     auto_resolve::AutoResolvePath,
@@ -27,13 +34,70 @@ pub fn resolve_guest_path(
     path: impl AsRef<Path>,
     dirfd: Option<i32>,
 ) -> Result<PathBuf> {
-    let base = match dirfd {
-        Some(libc::AT_FDCWD) | None => thread.env.borrow().cwd.clone(),
-        Some(fd) => fd::resolve_fd(thread, fd as u64)
-            .ok_or_else(|| anyhow::anyhow!("Invalid dirfd {}", fd))?,
+    let path = path.as_ref();
+
+    let path = if path.is_absolute()
+        && let Ok(relative) = path.strip_prefix("/proc/self")
+    {
+        let mut proc_path = PathBuf::from("/proc");
+        proc_path.push(thread.pid.as_raw().to_string());
+        proc_path.push(relative);
+        proc_path
+    } else {
+        path.to_path_buf()
     };
 
-    Ok(crate::tracer::vfs::normalize_path(base.join(path)))
+    let base = match dirfd {
+        Some(libc::AT_FDCWD) | None => thread.env.borrow().cwd.clone(),
+        Some(fd) => fd::resolve_fd(thread, fd as u64)?,
+    };
+
+    if path.is_absolute() {
+        if !path.starts_with("/proc/") {
+            return Ok(vfs::normalize_path(path));
+        }
+
+        let mut components = path.components();
+        let _root = components.next(); // /
+        let _proc = components.next(); // proc
+        let pid_comp = components.next(); // <pid>
+        let fd_comp = components.next(); // fd
+        if let Some(Component::Normal(pid_os)) = pid_comp
+            && let Ok(pid) = pid_os.to_string_lossy().parse::<i32>()
+            && pid == thread.pid.as_raw()
+            && let Some(Component::Normal(fd_str)) = fd_comp
+            && fd_str == "fd"
+            && let Some(Component::Normal(fd_os)) = components.next()
+            && let Ok(fd) = fd_os.to_string_lossy().parse::<u64>()
+        {
+            // If it's a synthetic Mirage FD, we MUST resolve it to a guest path.
+            if thread.env.borrow().synthetic_fds.contains(&fd) {
+                let mut resolved_fd_path = fd::resolve_fd(thread, fd)?;
+                for comp in components {
+                    resolved_fd_path.push(comp);
+                }
+                debug!(
+                    ?path,
+                    ?resolved_fd_path,
+                    "Resolved synthetic /proc/self/fd path"
+                );
+                return Ok(vfs::normalize_path(resolved_fd_path));
+            } else {
+                // If it's a real host FD, we MUST NOT resolve it to a path string
+                // for syscalls that support magic links (like linkat). We return
+                // the magic path as-is, and the VFS resolution will handle it.
+                debug!(?path, "Preserving real /proc/self/fd magic link");
+                return Ok(path.to_path_buf());
+            }
+        }
+        return Ok(vfs::normalize_path(path));
+    }
+
+    if path.as_os_str().is_empty() {
+        return Ok(base);
+    }
+
+    Ok(vfs::normalize_path(base.join(path)))
 }
 
 pub fn try_path_virtualization(
@@ -344,6 +408,38 @@ fn auto_resolve_path_arg(
             );
         }
 
+        let is_chown = match syscall.no {
+            fchownat => true,
+            #[cfg(target_arch = "x86_64")]
+            chown | lchown => true,
+            _ => false,
+        };
+
+        if is_chown {
+            // Check if the file exists (it could be in upper or lower)
+            // resolve() with Write intent returns Ok even if it doesn't exist yet.
+            // We use lstat on the host path to check if it exists.
+            // But wait, it could be a virtual ancestor!
+            if !resolved.is_virtual && fs::symlink_metadata(&resolved.host_path).is_err() {
+                debug!(
+                    syscall = %syscall.no,
+                    ?guest_path,
+                    "Chown on non-existent file; letting it proceed to kernel for ENOENT"
+                );
+                // We don't suppress, we let it proceed so the kernel returns ENOENT.
+                // Wait! If it's rewritten to upper/nonexistent, the kernel WILL return ENOENT.
+                // That's exactly what we want.
+            } else {
+                debug!(
+                    syscall = %syscall.no,
+                    ?guest_path,
+                    "Mocking ownership change in rootless mode"
+                );
+                syscall.suppress(Ok(0), regs)?;
+                return Ok(());
+            }
+        }
+
         #[cfg(target_arch = "aarch64")]
         let relevant = syscall.no == openat || syscall.no == openat2;
 
@@ -351,7 +447,8 @@ fn auto_resolve_path_arg(
         let relevant = syscall.no == open || syscall.no == openat || syscall.no == openat2;
 
         if relevant {
-            syscall.pending_open_path = Some(guest_path.clone());
+            syscall.pending_open_path = Some(resolved.guest_path.clone());
+
             info!(
                 syscall = %syscall.no,
                 original_path = ?original_path,
@@ -368,7 +465,7 @@ fn synthesize_stat_data(
     thread: &TracedThread,
     syscall: &mut LastEntryStop,
     guest_path: &PathBuf,
-    resolved_path: &crate::tracer::vfs::ResolutionResult,
+    resolved_path: &vfs::ResolutionResult,
     entry_regs: &Registers<EntryStop>,
 ) -> anyhow::Result<()> {
     let stat_buf_ptr_arg_idx = match syscall.no {
@@ -488,6 +585,62 @@ fn synthesize_stat_data(
     }
 
     syscall.suppress(Ok(0), entry_regs)?;
+
+    Ok(())
+}
+
+pub fn readlink_rewrite_exit(
+    thread: &mut TracedThread,
+    syscall: &LastEntryStop,
+    ret: SyscallResult,
+) -> Result<()> {
+    let Ok(len) = ret else {
+        return Ok(());
+    };
+
+    let len = len as usize;
+    if len == 0 {
+        return Ok(());
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    let buf_ptr = syscall.args[2];
+    #[cfg(target_arch = "x86_64")]
+    let buf_ptr = if syscall.no == readlink {
+        syscall.args[1]
+    } else {
+        syscall.args[2]
+    };
+
+    let host_path_bytes = thread.tracee.memory.read_bytes(buf_ptr, len)?;
+    let host_path_str = String::from_utf8_lossy(&host_path_bytes);
+    let host_path = Path::new(host_path_str.as_ref());
+
+    if !host_path.is_absolute() {
+        return Ok(());
+    }
+
+    let guest_path = thread.vfs.mask_host_path(host_path);
+    let guest_path_str = guest_path.to_string_lossy();
+    let guest_bytes = guest_path_str.as_bytes();
+
+    if guest_bytes != host_path_bytes {
+        let write_len = std::cmp::min(guest_bytes.len(), len);
+        thread
+            .tracee
+            .memory
+            .write_bytes(buf_ptr, &guest_bytes[..write_len])?;
+
+        let regs = thread.tracee.registers.load::<ExitStop>()?;
+        regs.with(|r| r.result = Ok(write_len as u64))?;
+
+        debug!(
+            ?host_path,
+            ?guest_path,
+            write_len,
+            "READLINK: Masked host path in result"
+        );
+    }
 
     Ok(())
 }

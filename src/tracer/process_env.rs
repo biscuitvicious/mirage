@@ -78,10 +78,6 @@ impl ProcessEnvironment {
             return;
         }
 
-        if last == u64::MAX {
-            return;
-        }
-
         let mut new_range = first..=last;
 
         let mut i = 0;
@@ -156,5 +152,44 @@ impl ProcessEnvironment {
             fd_dirty: HashSet::new(),
             fd_dirty_ranges: Vec::new(),
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_add_dirty_range_max() {
+        let mut env = ProcessEnvironment::new();
+        env.add_dirty_range(100, u64::MAX);
+        assert!(env.is_fd_dirty(100));
+        assert!(env.is_fd_dirty(1000));
+        assert!(env.is_fd_dirty(u64::MAX));
+        assert!(!env.is_fd_dirty(99));
+    }
+
+    #[test]
+    fn test_is_fd_dirty_ranges() {
+        let mut env = ProcessEnvironment::new();
+        env.add_dirty_range(10, 20);
+        assert!(env.is_fd_dirty(10));
+        assert!(env.is_fd_dirty(15));
+        assert!(env.is_fd_dirty(20));
+        assert!(!env.is_fd_dirty(9));
+        assert!(!env.is_fd_dirty(21));
+    }
+
+    #[test]
+    fn test_add_dirty_range_merging() {
+        let mut env = ProcessEnvironment::new();
+        env.add_dirty_range(10, 20);
+        env.add_dirty_range(21, 30);
+        assert_eq!(env.fd_dirty_ranges.len(), 1);
+        assert_eq!(env.fd_dirty_ranges[0], 10..=30);
+
+        env.add_dirty_range(5, 9);
+        assert_eq!(env.fd_dirty_ranges.len(), 1);
+        assert_eq!(env.fd_dirty_ranges[0], 5..=30);
     }
 }

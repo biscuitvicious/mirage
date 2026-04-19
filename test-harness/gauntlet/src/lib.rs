@@ -14,11 +14,13 @@ use anyhow::{Context, Result};
 use std::{
     collections::HashMap,
     env,
-    fs::create_dir_all,
+    fs::{create_dir_all, write},
     path::{Path, PathBuf},
     thread::panicking,
 };
 use tempfile::TempDir;
+
+use crate::alpine::ALPINE_TAR_PATH;
 
 pub mod alpine;
 pub mod command;
@@ -221,6 +223,10 @@ impl<'a> Gauntlet<'a> {
         Self::new(env).with_alpine_bind_root()
     }
 
+    pub fn alpine_bind_rw(env: &'a GauntletEnv) -> Self {
+        Self::new(env).with_alpine_bind_rw_root()
+    }
+
     pub fn alpine_overlay(env: &'a GauntletEnv) -> Self {
         Self::new(env).with_alpine_overlay_root()
     }
@@ -312,7 +318,7 @@ impl<'a> Gauntlet<'a> {
             },
         });
 
-        for sys_mnt in ["/proc", "/dev", "/sys", "/tmp"] {
+        for sys_mnt in ["/proc", "/dev", "/sys"] {
             self.mounts.push(Mount {
                 mount_point: PathBuf::from(sys_mnt),
                 implementation: MountImplementation::Identity {
@@ -320,6 +326,15 @@ impl<'a> Gauntlet<'a> {
                 },
             })
         }
+
+        let tmp_host_path = self.tmp.create_mnt_pt_dir("/tmp", "bind");
+        self.mounts.push(Mount {
+            mount_point: PathBuf::from("/tmp"),
+            implementation: MountImplementation::Bind {
+                path: tmp_host_path,
+                mode: MountMode::DefaultReadWrite,
+            },
+        });
 
         self
     }
@@ -362,7 +377,7 @@ impl<'a> Gauntlet<'a> {
             },
         });
 
-        for sys_mnt in ["/proc", "/dev", "/sys", "/tmp"] {
+        for sys_mnt in ["/proc", "/dev", "/sys"] {
             self.mounts.push(Mount {
                 mount_point: PathBuf::from(sys_mnt),
                 implementation: MountImplementation::Identity {
@@ -370,6 +385,15 @@ impl<'a> Gauntlet<'a> {
                 },
             })
         }
+
+        let tmp_host_path = self.tmp.create_mnt_pt_dir("/tmp", "bind");
+        self.mounts.push(Mount {
+            mount_point: PathBuf::from("/tmp"),
+            implementation: MountImplementation::Bind {
+                path: tmp_host_path,
+                mode: MountMode::DefaultReadWrite,
+            },
+        });
 
         self
     }
@@ -383,7 +407,7 @@ impl<'a> Gauntlet<'a> {
             },
         });
 
-        for sys_mnt in ["/proc", "/dev", "/sys", "/tmp"] {
+        for sys_mnt in ["/proc", "/dev", "/sys"] {
             self.mounts.push(Mount {
                 mount_point: PathBuf::from(sys_mnt),
                 implementation: MountImplementation::Identity {
@@ -391,6 +415,59 @@ impl<'a> Gauntlet<'a> {
                 },
             })
         }
+
+        let tmp_host_path = self.tmp.create_mnt_pt_dir("/tmp", "bind");
+        self.mounts.push(Mount {
+            mount_point: PathBuf::from("/tmp"),
+            implementation: MountImplementation::Bind {
+                path: tmp_host_path,
+                mode: MountMode::DefaultReadWrite,
+            },
+        });
+
+        self
+    }
+
+    pub fn with_alpine_bind_rw_root(mut self) -> Self {
+        let alpine_root_dir = self.tmp.create_dir("alpine");
+
+        let alpine_tar = AlpineTar::new(ALPINE_TAR_PATH);
+        alpine_tar.install_in(&alpine_root_dir).unwrap_or_else(|e| {
+            panic!(
+                "Should install Alpine in '{}': {}",
+                alpine_root_dir.display(),
+                e
+            )
+        });
+
+        self.mounts.push(Mount {
+            mount_point: PathBuf::from("/"),
+            implementation: MountImplementation::Bind {
+                path: alpine_root_dir.clone(),
+                mode: MountMode::DefaultReadWrite,
+            },
+        });
+
+        self.config_alpine(&alpine_root_dir)
+            .expect("Should configure Alpine");
+
+        for sys_mnt in ["/proc", "/dev", "/sys"] {
+            self.mounts.push(Mount {
+                mount_point: PathBuf::from(sys_mnt),
+                implementation: MountImplementation::Identity {
+                    mode: MountMode::DefaultReadWrite,
+                },
+            })
+        }
+
+        let tmp_host_path = self.tmp.create_mnt_pt_dir("/tmp", "bind");
+        self.mounts.push(Mount {
+            mount_point: PathBuf::from("/tmp"),
+            implementation: MountImplementation::Bind {
+                path: tmp_host_path,
+                mode: MountMode::DefaultReadWrite,
+            },
+        });
 
         self
     }
@@ -415,6 +492,8 @@ impl<'a> Gauntlet<'a> {
             path
         };
 
+        let alpine_upper_dir = create_overlay_dir("upper");
+
         self.mounts.push(Mount {
             mount_point: PathBuf::from("/"),
             implementation: MountImplementation::Overlay {
@@ -424,7 +503,7 @@ impl<'a> Gauntlet<'a> {
                         implementation: OverlayLayerImplementation::Lower,
                     },
                     OverlayLayer {
-                        path: create_overlay_dir("upper"),
+                        path: alpine_upper_dir.clone(),
                         implementation: OverlayLayerImplementation::Upper {
                             work: Some(create_overlay_dir("upper-work")),
                         },
@@ -433,7 +512,10 @@ impl<'a> Gauntlet<'a> {
             },
         });
 
-        for sys_mnt in ["/proc", "/dev", "/sys", "/tmp"] {
+        self.config_alpine(&alpine_upper_dir)
+            .expect("Should configure Alpine");
+
+        for sys_mnt in ["/proc", "/dev", "/sys"] {
             self.mounts.push(Mount {
                 mount_point: PathBuf::from(sys_mnt),
                 implementation: MountImplementation::Identity {
@@ -442,7 +524,43 @@ impl<'a> Gauntlet<'a> {
             })
         }
 
+        let tmp_host_path = self.tmp.create_mnt_pt_dir("/tmp", "bind");
+        self.mounts.push(Mount {
+            mount_point: PathBuf::from("/tmp"),
+            implementation: MountImplementation::Bind {
+                path: tmp_host_path,
+                mode: MountMode::DefaultReadWrite,
+            },
+        });
+
         self
+    }
+
+    fn config_alpine(&self, alpine_root_dir: impl AsRef<Path>) -> anyhow::Result<()> {
+        let create_nested_file = |path: &Path, content: &str| -> anyhow::Result<()> {
+            let relative_path = path.strip_prefix("/")?;
+            let resolved_path = alpine_root_dir.as_ref().join(relative_path);
+
+            let parent_dir = resolved_path.parent().unwrap();
+            create_dir_all(parent_dir)?;
+
+            write(resolved_path, content)?;
+
+            Ok(())
+        };
+
+        create_nested_file(Path::new("/lib/apk/db/installed"), "")?;
+
+        create_nested_file(Path::new("/etc/resolv.conf"), "nameserver 8.8.8.8\n")?;
+
+        create_nested_file(
+            Path::new("/etc/repositories"),
+            r#"https://dl-cdn.alpinelinux.org/alpine/v3.23/main
+https://dl-cdn.alpinelinux.org/alpine/v3.23/community
+"#,
+        )?;
+
+        Ok(())
     }
 
     pub fn with_basic_tmp_overlay_mount<F>(self, mount_point: &str, init: F) -> Self
