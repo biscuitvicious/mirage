@@ -2,6 +2,8 @@
 
 Modular Rust userspace container runtime for Android (Termux). Uses `ptrace` (SEIZE mode) + seccomp-bpf to virtualize the filesystem and intercept syscalls — no root required.
 
+See [DEV_GUIDELINES.md](DEV_GUIDELINES.md) for code conventions and development patterns.
+
 ## Architecture
 
 ```
