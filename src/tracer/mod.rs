@@ -5,7 +5,6 @@ pub mod bootstrap;
 pub mod elf;
 pub mod handle;
 pub mod hypervisor;
-pub mod inject_mmap;
 pub mod memory;
 pub mod process_env;
 pub mod ptrace_ext;
