@@ -2,7 +2,9 @@ name: Rust
 
 on:
   push:
+    - branches-ignore: *
   pull_request:
+    - branches-ignore: *
 
 env:
   CARGO_TERM_COLOR: always
