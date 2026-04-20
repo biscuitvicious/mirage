@@ -297,8 +297,16 @@ fn test_apk_add_package(#[case] gauntlet: Gauntlet) -> Result<()> {
     gauntlet
         .sh(r#"
             apk update
+            apk upgrade
+
             apk add curl
             curl --version
+
+            # FIXME: Enabling this hangs the test
+            # Install npm and then Gemini CLI
+            # apk add npm
+            # npm install -g gemini
+            # gemini --version
         "#)
         .run()
         .ok()
