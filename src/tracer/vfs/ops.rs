@@ -1,12 +1,109 @@
-use std::fs::{self, File, read_dir, remove_file};
+use std::fs::{self, File, OpenOptions, create_dir, read_dir, remove_file};
 use std::io;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use tracing::debug;
 
-use super::{FsOp, MountEntry, MountMode, Symlinks, VFS, wh_name, wh_path};
+use super::{FsOp, MountEntry, MountMode, Symlinks, VFS, VfsMutation, wh_name, wh_path};
 
 impl VFS {
+    /// Commits a list of planned mutations to the host filesystem.
+    /// Mutations are applied in order.
+    pub fn commit(&self, mutations: &[VfsMutation]) -> io::Result<()> {
+        let pid_str = super::resolve::next_staging_id().to_string();
+
+        for mutation in mutations {
+            match mutation {
+                VfsMutation::CreateDir { path, is_opaque } => {
+                    if path.exists() {
+                        if *is_opaque && !path.join(super::WH_WH_OPQ).exists() {
+                            File::create(path.join(super::WH_WH_OPQ))?;
+                        }
+                        continue;
+                    }
+
+                    Self::atomic_create_in_upper(
+                        path.parent().unwrap(),
+                        path.file_name().unwrap(),
+                        &pid_str,
+                        |staging_path| {
+                            create_dir(staging_path)?;
+                            if *is_opaque {
+                                File::create(staging_path.join(super::WH_WH_OPQ))?;
+                            }
+                            Ok(())
+                        },
+                    )?;
+                }
+                VfsMutation::CopyUp {
+                    from,
+                    to,
+                    metadata_mode,
+                } => {
+                    if to.exists() {
+                        continue;
+                    }
+
+                    Self::atomic_create_in_upper(
+                        to.parent().unwrap(),
+                        to.file_name().unwrap(),
+                        &pid_str,
+                        |staging_path| {
+                            let file_type_mode = *metadata_mode & libc::S_IFMT;
+                            if file_type_mode == libc::S_IFLNK {
+                                let target = fs::read_link(from)?;
+                                #[cfg(unix)]
+                                std::os::unix::fs::symlink(target, staging_path)?;
+                            } else {
+                                fs::copy(from, staging_path)?;
+                            }
+                            Ok(())
+                        },
+                    )?;
+                }
+                VfsMutation::CreateFile { path } => {
+                    if path.exists() {
+                        continue;
+                    }
+
+                    Self::atomic_create_in_upper(
+                        path.parent().unwrap(),
+                        path.file_name().unwrap(),
+                        &pid_str,
+                        |staging_path| {
+                            OpenOptions::new()
+                                .write(true)
+                                .create_new(true)
+                                .open(staging_path)?;
+                            Ok(())
+                        },
+                    )?;
+                }
+                VfsMutation::CreateWhiteout { path } => {
+                    if path.exists() {
+                        continue;
+                    }
+
+                    Self::atomic_create_in_upper(
+                        path.parent().unwrap(),
+                        path.file_name().unwrap(),
+                        &pid_str,
+                        |staging_path| {
+                            File::create(staging_path)?;
+                            Ok(())
+                        },
+                    )?;
+                }
+                VfsMutation::RemoveWhiteout { path } => {
+                    if path.exists() {
+                        let _ = remove_file(path);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub fn rename(&self, cwd: &Path, old_guest: &Path, new_guest: &Path) -> io::Result<()> {
         // 1. Block rename on mount points or their ancestors FIRST.
         let old_is_mount =
@@ -20,8 +117,11 @@ impl VFS {
         // 2. Resolve both paths.
         // Resolve for old_guest with Read
         let old_res = self.resolve(old_guest, FsOp::Read, Symlinks::Leave, cwd)?;
+        self.commit(&old_res.mutations)?;
+
         // Resolve for new_guest with Write (triggers copy-up of parent if needed)
         let new_res = self.resolve(new_guest, FsOp::Write, Symlinks::Leave, cwd)?;
+        self.commit(&new_res.mutations)?;
 
         // 3. Prepare target: remove existing whiteout or file in upper if present
         if let Some(up) = self.find_upper_mount(new_guest) {
@@ -149,6 +249,8 @@ impl VFS {
         let resolved = self
             .resolve(guest_path, FsOp::Write, Symlinks::Follow, cwd)
             .map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
+
+        self.commit(&resolved.mutations)?;
 
         if !resolved.is_mount_transformed {
             // Not in VFS, let the kernel handle it

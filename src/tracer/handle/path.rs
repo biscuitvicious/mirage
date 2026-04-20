@@ -273,6 +273,7 @@ fn auto_resolve_path_arg(
     };
 
     if auto_resolve.intent == FsOp::CheckWrite {
+        // ... (CheckWrite logic remains same) ...
         #[cfg(target_arch = "x86_64")]
         let mode = if syscall.no == access {
             regs.syscall.args[1]
@@ -315,7 +316,10 @@ fn auto_resolve_path_arg(
         return Ok(());
     }
 
-    info!(syscall = %syscall.no, ?resolved, "Path resolved");
+    // Apply planned mutations (Copy-Up, Whiteout, etc.)
+    thread.vfs.commit(&resolved.mutations)?;
+
+    info!(syscall = %syscall.no, ?resolved, "Path resolved and committed");
 
     if resolved.suppress_syscall {
         #[cfg(target_arch = "x86_64")]

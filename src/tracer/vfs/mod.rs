@@ -77,6 +77,30 @@ pub struct MountEntry {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum VfsMutation {
+    /// Create a directory in the upper layer.
+    /// Used for parent directory copy-up or virtual ancestors.
+    CreateDir {
+        path: PathBuf,
+        is_opaque: bool, // If true, add .wh..wh..opq
+    },
+    /// Copy a file or symlink from lower to upper.
+    CopyUp {
+        from: PathBuf,
+        to: PathBuf,
+        metadata_mode: u32, // Cached mode to avoid re-statting
+    },
+    /// Create a brand new file (e.g. during resurrection).
+    CreateFile { path: PathBuf },
+    /// Create a whiteout file to hide a lower entry.
+    CreateWhiteout {
+        path: PathBuf, // Path to the .wh.<name> file
+    },
+    /// Remove an existing whiteout (Resurrection).
+    RemoveWhiteout { path: PathBuf },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ResolutionResult {
     pub guest_path: PathBuf,
     pub host_path: PathBuf,
@@ -93,6 +117,9 @@ pub struct ResolutionResult {
     /// Cached file type from the last symlink_metadata call during resolution.
     /// Avoids redundant stat syscalls in resolve_impl when checking for symlinks.
     pub file_type: Option<fs::FileType>,
+    /// Planned mutations to the host filesystem to prepare the layers for the requested operation.
+    /// These must be applied via `VFS::commit` before executing the host syscall.
+    pub mutations: Vec<VfsMutation>,
 }
 
 /// A raw pointer wrapper that provides `Deref`/`DerefMut` access to a `VFS`.

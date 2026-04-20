@@ -32,6 +32,7 @@ fn reify_magic_link(thread: &mut TracedThread, magic_path: &Path) -> Result<Path
         Symlinks::Follow,
         Path::new("/"),
     )?;
+    thread.vfs.commit(&resolved_guest_tmp.mutations)?;
 
     let temp_file = NamedTempFile::new_in(resolved_guest_tmp.host_path)?;
     fs::copy(magic_path, temp_file.path())?;

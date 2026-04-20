@@ -1,6 +1,8 @@
+use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
-use std::fs::{self, File, OpenOptions, create_dir, remove_file};
+use std::fs::{self, remove_file};
 use std::io;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use tracing::{Level, debug, instrument, trace, warn};
@@ -9,7 +11,7 @@ use crate::tracer::vfs::cache::{CacheKey, ResolutionFingerprint};
 
 use super::{
     FsOp, MountEntry, MountMode, ResolutionResult, Symlinks, VFS, WH_WH_OPQ, sub_path_slice,
-    wh_name, wh_path,
+    wh_path,
 };
 
 /// Bundles mutable state threaded through the recursive resolution loop.
@@ -20,6 +22,12 @@ struct ResolveContext {
     symlink_count: usize,
     total_depth_count: usize,
     fingerprint: ResolutionFingerprint,
+    /// Tracks directories that we have planned to create in the upper layer
+    /// but haven't physically created yet. Key is the host path.
+    /// Boolean value indicates if it's an opaque directory.
+    virtual_upper: HashMap<PathBuf, bool>,
+    /// Accumulated plan of mutations required to prepare the filesystem.
+    mutations: Vec<super::VfsMutation>,
 }
 
 static STAGING_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -29,6 +37,22 @@ pub(super) fn next_staging_id() -> u64 {
 }
 
 impl VFS {
+    /// Checks if a path exists in the upper layer, either physically or planned.
+    fn is_in_upper(&self, host_path: &Path, ctx: &ResolveContext) -> bool {
+        ctx.virtual_upper.contains_key(host_path) || host_path.symlink_metadata().is_ok()
+    }
+
+    /// Checks if a path is an opaque directory in the upper layer, either physically or planned.
+    fn is_opaque_in_upper(&self, host_path: &Path, ctx: &ResolveContext) -> bool {
+        if let Some(&opaque) = ctx.virtual_upper.get(host_path) {
+            opaque
+        } else if let Ok(meta) = host_path.symlink_metadata() {
+            meta.is_dir() && host_path.join(WH_WH_OPQ).exists()
+        } else {
+            false
+        }
+    }
+
     fn generate_staging_name(prefix: &str, name: &OsStr, pid: &str) -> OsString {
         let mut staging = OsString::from(prefix);
         staging.push(name);
@@ -37,7 +61,7 @@ impl VFS {
         staging
     }
 
-    fn atomic_install(staging_path: &Path, target_path: &Path) -> io::Result<()> {
+    pub(super) fn atomic_install(staging_path: &Path, target_path: &Path) -> io::Result<()> {
         if let Err(e) = fs::rename(staging_path, target_path) {
             if e.raw_os_error() == Some(libc::EXDEV) {
                 // EXDEV: Fallback to copy-and-delete for files
@@ -131,14 +155,18 @@ impl VFS {
             let mut ctx = ResolveContext::default();
             let result = self.resolve_impl(&normalized, op, symlinks, cwd, &mut ctx);
 
-            if let Ok(res) = &result {
+            if let Ok(mut res) = result {
                 self.stats.borrow_mut().vfs.record_cache_miss();
+                // Move accumulated mutations from context to the final result
+                res.mutations = ctx.mutations.clone();
+
                 self.resolution_cache
                     .insert(key, res.clone(), ctx.fingerprint);
                 trace!(path = %normalized.display(), "Cache MISS");
+                Ok(res)
+            } else {
+                result
             }
-
-            result
         };
 
         self.stats.borrow_mut().vfs.resolve.record(result, start)
@@ -183,6 +211,7 @@ impl VFS {
             resolved_guest.push(comp);
 
             loop {
+                trace!(?resolved_guest, ?comp, "Resolving component");
                 // Resolve the current prefix
                 // Strategy: Use Read first to avoid side effects (copy-up) on symlinks if we are following them.
                 // If it turns out to be a non-symlink (or doesn't exist) and we needed Write, we re-resolve.
@@ -220,6 +249,7 @@ impl VFS {
                 }
 
                 let res = res?;
+                trace!(?res, "Component resolved");
 
                 let file_type = cached_file_type.or(res.file_type).or_else(|| {
                     fs::symlink_metadata(&res.host_path)
@@ -251,7 +281,15 @@ impl VFS {
                         return Ok(res);
                     }
 
-                    let target = fs::read_link(&res.host_path)?;
+                    // Read the link target. If it's a planned CopyUp, read from the source.
+                    let target = if let Some(super::VfsMutation::CopyUp { from, .. }) = ctx.mutations.iter().rev().find(|m| {
+                        matches!(m, super::VfsMutation::CopyUp { to, .. } if to == &res.host_path)
+                    }) {
+                        fs::read_link(from)?
+                    } else {
+                        fs::read_link(&res.host_path)?
+                    };
+
                     if target.is_absolute() {
                         // Absolute symlink: restart resolution from the new absolute path
                         let mut new_path = super::normalize_path(&target);
@@ -259,18 +297,9 @@ impl VFS {
                         for next_comp in &components[i + 1..] {
                             new_path.push(next_comp);
                         }
-                        // Reset context for the recursive call to prevent depth limit issues
-                        // but keep the symlink count.
-                        let mut new_ctx = ctx.clone();
-                        new_ctx.total_depth_count = 0;
-                        // Tail call optimization: restart the whole resolve with the new path
-                        return self.resolve_impl(
-                            &new_path,
-                            op,
-                            symlinks,
-                            Path::new("/"),
-                            &mut new_ctx,
-                        );
+                        // Tail call optimization: restart the whole resolve with the new path.
+                        // We keep the same ctx to accumulate mutations and track depth/symlink counts globally.
+                        return self.resolve_impl(&new_path, op, symlinks, Path::new("/"), ctx);
                     } else {
                         // Relative symlink: replace current component and continue
                         let mut new_prefix = resolved_guest
@@ -311,6 +340,7 @@ impl VFS {
                 let host_path = guest_path.to_path_buf();
                 if host_path.is_dir() {
                     return Ok(ResolutionResult {
+                        mutations: Vec::new(),
                         guest_path: original_path.to_path_buf(),
                         host_path,
                         suppress_syscall: false,
@@ -320,6 +350,7 @@ impl VFS {
                     });
                 }
                 return Ok(ResolutionResult {
+                    mutations: Vec::new(),
                     guest_path: original_path.to_path_buf(),
                     host_path,
                     suppress_syscall: true,
@@ -355,7 +386,17 @@ impl VFS {
                         .unwrap_or(std::path::Path::new(""));
                     let host_path = host_ancestor.join(target_relative);
 
+                    // Plan directory creation instead of doing it immediately
+                    if !self.is_in_upper(&host_path, ctx) {
+                        ctx.mutations.push(super::VfsMutation::CreateDir {
+                            path: host_path.clone(),
+                            is_opaque: false,
+                        });
+                        ctx.virtual_upper.insert(host_path.clone(), false);
+                    }
+
                     return Ok(ResolutionResult {
+                        mutations: Vec::new(), // Mutations are in ctx
                         guest_path: original_path.to_path_buf(),
                         host_path,
                         suppress_syscall: false,
@@ -371,6 +412,7 @@ impl VFS {
         } else {
             // Transparent fallback
             Ok(ResolutionResult {
+                mutations: Vec::new(),
                 guest_path: original_path.to_path_buf(),
                 host_path: guest_path.to_path_buf(),
                 suppress_syscall: false,
@@ -410,6 +452,7 @@ impl VFS {
                     .clone()
             };
             return Ok(ResolutionResult {
+                mutations: Vec::new(),
                 guest_path: original_path.to_path_buf(),
                 host_path: path,
                 suppress_syscall: false,
@@ -456,8 +499,6 @@ impl VFS {
         let mut lower_blocked = false;
         let mut final_file_type: Option<fs::FileType> = None;
 
-        let pid_str = next_staging_id().to_string();
-
         let mut current_guest_path = stack[0].guest_path.clone();
         let mut found_lower_path_meta: Option<fs::Metadata> = None;
 
@@ -468,53 +509,30 @@ impl VFS {
             found_lower_path_meta = None;
 
             if !current_upper_dir.as_os_str().is_empty()
-                && current_upper_dir.exists()
+                && self.is_in_upper(&current_upper_dir, ctx)
                 && let wh_path = wh_path(&current_upper_dir, comp)
                 && wh_path.exists()
             {
                 debug!(wh_path = %wh_path.display(), "Found whiteout");
 
                 if is_last && op == FsOp::Mkdir {
-                    // PLANT-THEN-REVEAL RESURRECTION
-                    Self::atomic_create_in_upper(
-                        &current_upper_dir,
-                        comp,
-                        &pid_str,
-                        |staging_path| {
-                            create_dir(staging_path)?;
-                            File::create(staging_path.join(WH_WH_OPQ))?;
-
-                            Ok(())
-                        },
-                    )?;
-
-                    // 4. Reveal (Remove Whiteout)
-                    if let Err(e) = remove_file(&wh_path) {
-                        warn!("Cleanup failed: {}", e);
-                    }
-
+                    let target_path = current_upper_dir.join(comp);
+                    ctx.mutations.push(super::VfsMutation::CreateDir {
+                        path: target_path.clone(),
+                        is_opaque: true,
+                    });
+                    ctx.mutations
+                        .push(super::VfsMutation::RemoveWhiteout { path: wh_path });
+                    ctx.virtual_upper.insert(target_path, true);
                     is_resurrection = true;
                 } else if is_last && op == FsOp::Write {
-                    // File resurrection
-                    Self::atomic_create_in_upper(
-                        &current_upper_dir,
-                        comp,
-                        &pid_str,
-                        |staging_path| {
-                            OpenOptions::new()
-                                .write(true)
-                                .create_new(true)
-                                .open(staging_path)?;
-
-                            Ok(())
-                        },
-                    )?;
-
-                    // 3. Reveal (Remove Whiteout)
-                    if let Err(e) = remove_file(&wh_path) {
-                        warn!("Cleanup failed: {}", e);
-                    }
-
+                    let target_path = current_upper_dir.join(comp);
+                    ctx.mutations.push(super::VfsMutation::CreateFile {
+                        path: target_path.clone(),
+                    });
+                    ctx.mutations
+                        .push(super::VfsMutation::RemoveWhiteout { path: wh_path });
+                    ctx.virtual_upper.insert(target_path, false);
                     is_resurrection = true;
                 } else {
                     debug!(
@@ -550,8 +568,14 @@ impl VFS {
                 }
             }
 
-            if let Ok(upper_meta) = next_upper.symlink_metadata() {
-                ctx.fingerprint.record_with_meta(&next_upper, &upper_meta);
+            if self.is_in_upper(&next_upper, ctx) {
+                if let Ok(meta) = next_upper.symlink_metadata() {
+                    ctx.fingerprint.record_with_meta(&next_upper, &meta);
+                    if is_last {
+                        final_file_type = Some(meta.file_type());
+                    }
+                }
+
                 debug!(?next_upper, "Found in upper");
                 current_top = next_upper.clone();
                 current_upper_dir = next_upper;
@@ -559,12 +583,8 @@ impl VFS {
                 found_lower_path = next_lower.clone();
                 found_lower_path_meta = next_lower_meta.clone();
 
-                if is_last {
-                    final_file_type = Some(upper_meta.file_type());
-                }
-
                 // Opaque Directory Check
-                if current_top.is_dir() && current_top.join(WH_WH_OPQ).exists() {
+                if self.is_opaque_in_upper(&current_top, ctx) {
                     debug!("Directory is opaque");
                     found_lower_path = PathBuf::new();
                     found_lower_path_meta = None;
@@ -602,6 +622,7 @@ impl VFS {
                         if op == FsOp::Read {
                             if current_top.is_dir() {
                                 return Ok(ResolutionResult {
+                                    mutations: Vec::new(),
                                     guest_path: original_path.to_path_buf(),
                                     host_path: current_top,
                                     suppress_syscall: false,
@@ -611,6 +632,7 @@ impl VFS {
                                 });
                             }
                             return Ok(ResolutionResult {
+                                mutations: Vec::new(),
                                 guest_path: original_path.to_path_buf(),
                                 host_path: current_top,
                                 suppress_syscall: true,
@@ -649,7 +671,17 @@ impl VFS {
                                     .unwrap_or(Path::new(""));
                                 let host_path = parent_mount.host_path.join(mount_relative);
 
+                                // Plan directory creation instead of doing it immediately
+                                if !self.is_in_upper(&host_path, ctx) {
+                                    ctx.mutations.push(super::VfsMutation::CreateDir {
+                                        path: host_path.clone(),
+                                        is_opaque: false,
+                                    });
+                                    ctx.virtual_upper.insert(host_path.clone(), false);
+                                }
+
                                 return Ok(ResolutionResult {
+                                    mutations: Vec::new(),
                                     guest_path: original_path.to_path_buf(),
                                     host_path,
                                     suppress_syscall: false,
@@ -684,6 +716,7 @@ impl VFS {
                         }
 
                         return Ok(ResolutionResult {
+                            mutations: Vec::new(),
                             guest_path: original_path.to_path_buf(),
                             host_path: current_top,
                             suppress_syscall: false,
@@ -701,11 +734,14 @@ impl VFS {
                 && is_in_lower
                 && let Some(meta) = &found_lower_path_meta
                 && meta.is_dir()
-                && !current_top.as_os_str().is_empty()
-                && !current_top.exists()
+                && !self.is_in_upper(&current_top, ctx)
             {
-                // Atomic directory creation (ignore if already exists)
-                let _ = create_dir(&current_top);
+                // Plan atomic directory creation instead of doing it immediately
+                ctx.mutations.push(super::VfsMutation::CreateDir {
+                    path: current_top.clone(),
+                    is_opaque: false,
+                });
+                ctx.virtual_upper.insert(current_top.clone(), false);
             }
         }
 
@@ -729,6 +765,7 @@ impl VFS {
                         current_top
                     };
                     return Ok(ResolutionResult {
+                        mutations: Vec::new(),
                         guest_path: original_path.to_path_buf(),
                         host_path: path,
                         suppress_syscall: false,
@@ -740,39 +777,35 @@ impl VFS {
 
                 if let Some(meta) = &found_lower_path_meta {
                     if meta.is_dir() {
-                        // Atomic mkdir (ignore if exists)
-                        let _ = create_dir(&current_top);
+                        // Plan atomic mkdir
+                        if !self.is_in_upper(&current_top, ctx) {
+                            ctx.mutations.push(super::VfsMutation::CreateDir {
+                                path: current_top.clone(),
+                                is_opaque: false,
+                            });
+                            ctx.virtual_upper.insert(current_top.clone(), false);
+                        }
                     } else {
-                        // File or symlink copy-up
-                        let target_name = current_top.file_name().unwrap_or_default();
-                        let parent = current_top.parent().expect("RW target must have parent");
-
-                        let _ = Self::atomic_create_in_upper(
-                            parent,
-                            target_name,
-                            &pid_str,
-                            |staging_path| {
-                                if meta.file_type().is_symlink() {
-                                    let target = fs::read_link(&found_lower_path)?;
-                                    #[cfg(unix)]
-                                    std::os::unix::fs::symlink(target, staging_path)?;
-                                    Ok(())
-                                } else {
-                                    fs::copy(&found_lower_path, staging_path).map(|_| ())
-                                }
-                            },
-                        )?;
+                        // Plan file or symlink copy-up
+                        ctx.mutations.push(super::VfsMutation::CopyUp {
+                            from: found_lower_path,
+                            to: current_top.clone(),
+                            metadata_mode: meta.mode(),
+                        });
+                        ctx.virtual_upper.insert(current_top.clone(), false);
                     }
                 }
 
                 // For CopyUp, we are done. For others, we proceed to host syscall.
                 Ok(ResolutionResult {
+                    mutations: Vec::new(),
                     guest_path: original_path.to_path_buf(),
                     host_path: current_top,
                     suppress_syscall: op == FsOp::CopyUp,
                     is_virtual: false,
                     is_mount_transformed: true, // Mount transformation
-                    file_type: final_file_type,
+                    file_type: final_file_type
+                        .or_else(|| found_lower_path_meta.as_ref().map(|m| m.file_type())),
                 })
             } else if op == FsOp::Delete {
                 // For ReadOnly mounts (no upper layer), delete should fail entirely.
@@ -784,25 +817,27 @@ impl VFS {
                     ));
                 }
 
-                // Create whiteout in the upper layer
+                // Plan whiteout in the upper layer
                 if let Some(_up) = &upper {
                     let filename = current_guest_path.file_name().unwrap();
                     let upper_parent = current_top.parent().expect("Upper target must have parent");
-                    if !upper_parent.exists() {
-                        let _ = fs::create_dir_all(upper_parent);
+
+                    // Ensure parent exists in plan
+                    if !self.is_in_upper(upper_parent, ctx) {
+                        ctx.mutations.push(super::VfsMutation::CreateDir {
+                            path: upper_parent.to_path_buf(),
+                            is_opaque: false,
+                        });
+                        ctx.virtual_upper.insert(upper_parent.to_path_buf(), false);
                     }
-                    let _ = Self::atomic_create_in_upper(
-                        upper_parent,
-                        &wh_name(filename),
-                        &pid_str,
-                        |staging_path| {
-                            File::create(staging_path)?;
-                            Ok(())
-                        },
-                    );
+
+                    ctx.mutations.push(super::VfsMutation::CreateWhiteout {
+                        path: wh_path(upper_parent, filename),
+                    });
                 }
 
                 Ok(ResolutionResult {
+                    mutations: Vec::new(),
                     guest_path: original_path.to_path_buf(),
                     host_path: current_top,
                     suppress_syscall: true, // MUST suppress because host path is in RO layer
@@ -812,6 +847,7 @@ impl VFS {
                 })
             } else {
                 Ok(ResolutionResult {
+                    mutations: Vec::new(),
                     guest_path: original_path.to_path_buf(),
                     host_path: found_lower_path,
                     suppress_syscall: false,
@@ -825,6 +861,7 @@ impl VFS {
             if op == FsOp::Read && !current_top.exists() && self.is_ancestor_of_mount(original_path)
             {
                 return Ok(ResolutionResult {
+                    mutations: Vec::new(),
                     guest_path: original_path.to_path_buf(),
                     host_path: current_top,
                     suppress_syscall: true,
@@ -860,19 +897,15 @@ impl VFS {
                     && let Some(parent) = current_top.parent()
                     && let Some(filename) = current_top.file_name()
                 {
-                    let _ = Self::atomic_create_in_upper(
-                        parent,
-                        &wh_name(filename),
-                        &pid_str,
-                        |staging_path| {
-                            File::create(staging_path)?;
-                            Ok(())
-                        },
-                    );
+                    // Plan whiteout
+                    ctx.mutations.push(super::VfsMutation::CreateWhiteout {
+                        path: wh_path(parent, filename),
+                    });
                 }
             }
 
             Ok(ResolutionResult {
+                mutations: Vec::new(),
                 guest_path: original_path.to_path_buf(),
                 host_path: current_top,
                 suppress_syscall: false,
