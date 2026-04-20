@@ -306,7 +306,16 @@ impl<'a> Gauntlet<'a> {
             .any(|m| m.mount_point == std::path::Path::new("/"))
     }
 
-    pub fn with_host_passthrough_root(self) -> Self {
+    pub fn with_host_passthrough_root(mut self) -> Self {
+        let tmp_host_path = self.tmp.create_mnt_pt_dir("/tmp", "bind");
+        self.mounts.push(Mount {
+            mount_point: PathBuf::from("/tmp"),
+            implementation: MountImplementation::Bind {
+                path: tmp_host_path,
+                mode: MountMode::DefaultReadWrite,
+            },
+        });
+
         self
     }
 

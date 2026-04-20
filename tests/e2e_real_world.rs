@@ -173,8 +173,8 @@ fn test_tar_roundtrip_analysis(#[case] gauntlet: Gauntlet) -> Result<()> {
             LIB_COUNT=$(find ./lib ./usr/lib -name "*.so*" -type f | wc -l)
             [ "$LIB_COUNT" -ge 5 ] || { echo "FAIL: expected >= 5 libs, got $LIB_COUNT"; exit 1; }
 
-            find ./lib ./usr/lib -name "*.so*" -type f -exec sha256sum {} \; > /tmp/checksums.txt
-            sha256sum -c /tmp/checksums.txt 2>&1 | grep -c "OK" || { echo "FAIL: lib checksum"; exit 1; }
+            find ./lib ./usr/lib -name "*.so*" -type f -exec sha256sum {} \; > checksums.txt
+            sha256sum -c checksums.txt 2>&1 | grep -c "OK" || { echo "FAIL: lib checksum"; exit 1; }
 
             tar cf - . | gzip > re-packed.tar.gz
             ORIG=$(wc -c < alpine.tar.gz)
@@ -219,9 +219,9 @@ fn test_shell_scripting_realistic(#[case] gauntlet: Gauntlet) -> Result<()> {
             TOTAL=$(wc -c < input.txt)
             expr "$TOTAL" ">" 0 || { echo "FAIL: byte count"; exit 1; }
 
-            echo "test_content" > /tmp/mirror_test.txt
-            cat /tmp/mirror_test.txt | tee /tmp/mirror_copy.txt > /dev/null
-            diff /tmp/mirror_test.txt /tmp/mirror_copy.txt || { echo "FAIL: tee mirror"; exit 1; }
+            echo "test_content" > mirror_test.txt
+            cat mirror_test.txt | tee mirror_copy.txt > /dev/null
+            diff mirror_test.txt mirror_copy.txt || { echo "FAIL: tee mirror"; exit 1; }
 
             for i in 1 2 3 4 5; do
                 echo "line_$i"
@@ -232,8 +232,8 @@ fn test_shell_scripting_realistic(#[case] gauntlet: Gauntlet) -> Result<()> {
             (
                 INNER="subshell"
                 echo "$INNER"
-            ) > /tmp/subshell_out.txt
-            grep -q "subshell" /tmp/subshell_out.txt || { echo "FAIL: subshell"; exit 1; }
+            ) > subshell_out.txt
+            grep -q "subshell" subshell_out.txt || { echo "FAIL: subshell"; exit 1; }
 
             echo "All shell tests passed"
         "#)
