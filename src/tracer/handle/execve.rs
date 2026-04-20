@@ -13,10 +13,10 @@ use tracing::{debug, info, info_span, warn};
 use util::ffi::{CStringResultExt, TryToCString};
 
 use crate::tracee::registers::{EntryStop, Registers};
+use util::elf::{read_elf_interp, read_shebang};
 
 use crate::tracer::{
     ThreadAction,
-    elf::{read_elf_interp, read_shebang},
     memory::pack::CommandInvocationPacker,
     thread::TracedThread,
     vfs::{FsOp, Symlinks, map_to_nix_errno, normalize_path},

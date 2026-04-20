@@ -1,3 +1,4 @@
+pub mod elf;
 pub mod ffi;
 pub mod fmt;
 pub mod fs;
