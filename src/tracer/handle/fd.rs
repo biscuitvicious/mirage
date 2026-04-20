@@ -8,7 +8,9 @@ use tracing::debug;
 
 use crate::tracee::registers::EntryStop;
 
-use crate::tracer::{auto_resolve::AutoResolveFd, thread::TracedThread, work_state::LastEntryStop};
+use crate::tracer::{
+    handle::auto_resolve::AutoResolveFd, thread::TracedThread, work_state::LastEntryStop,
+};
 
 pub fn resolve_fd(thread: &TracedThread, fd: u64) -> Result<PathBuf> {
     if let Some(path) = thread.env.borrow().fd_paths.get(&fd) {

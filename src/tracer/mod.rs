@@ -1,8 +1,6 @@
 use nix::sys::signal::Signal;
 
-pub mod auto_resolve;
 pub mod bootstrap;
-
 pub mod handle;
 pub mod hypervisor;
 pub mod memory;

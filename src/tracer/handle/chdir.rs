@@ -7,7 +7,7 @@ use tracing::{debug, info, warn};
 use crate::tracee::SyscallResult;
 
 use crate::tracer::{
-    auto_resolve::AutoResolvePath, thread::TracedThread, work_state::LastEntryStop,
+    handle::auto_resolve::AutoResolvePath, thread::TracedThread, work_state::LastEntryStop,
 };
 
 pub fn track_entry(thread: &TracedThread, syscall: &mut LastEntryStop) {

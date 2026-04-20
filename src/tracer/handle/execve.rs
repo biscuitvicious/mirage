@@ -177,8 +177,8 @@ pub fn entry_stop(
         if let Some(shebang) = read_shebang(&host_path)? {
             info!(?shebang, "Found shebang in script");
             let mut parts = shebang.split_whitespace();
-            let interp_path = parts.next().unwrap().to_string();
-            let interp_args: Vec<String> = parts.map(|s| s.to_string()).collect();
+            let interp_path: String = parts.next().unwrap().to_string();
+            let interp_args: Vec<String> = parts.map(|s: &str| s.to_string()).collect();
 
             let mut new_argv = vec![interp_path.clone()];
             new_argv.extend(interp_args);

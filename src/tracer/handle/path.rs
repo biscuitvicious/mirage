@@ -21,7 +21,7 @@ use crate::{
 };
 
 use crate::tracer::{
-    auto_resolve::AutoResolvePath,
+    handle::auto_resolve::AutoResolvePath,
     thread::TracedThread,
     vfs::{FsOp, Symlinks, map_to_nix_errno},
     work_state::{LastEntryStop, PathRewrite},

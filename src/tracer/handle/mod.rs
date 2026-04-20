@@ -1,3 +1,4 @@
+pub mod auto_resolve;
 mod chdir;
 pub(super) mod clone;
 mod close;
