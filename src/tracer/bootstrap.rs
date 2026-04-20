@@ -451,6 +451,12 @@ impl BootstrapForkParent {
                             format!("Failed to cont after early event {:?}", status)
                         })?;
                     }
+                    // Signals (e.g. SIGWINCH) can arrive here too — forward and keep waiting.
+                    WaitStatus::Stopped(pid, sig) => {
+                        ptrace::cont(pid, sig).with_context(|| {
+                            format!("Failed to forward signal {:?} during interrupt wait", sig)
+                        })?;
+                    }
                     other => {
                         bail!("Unexpected status waiting for interrupt: {:?}", other);
                     }
@@ -531,7 +537,26 @@ impl BootstrapForkParent {
 
             // 4. WAIT FOR EXECVE STOP
             // The kernel stops the child exactly before the first instruction of the new binary.
-            waitpid(child_pid, None).context("Failed waiting for execve stop")?
+            // Drain signals (e.g. SIGWINCH from terminal resize under high parallelism) by
+            // forwarding them and looping, same as the seccomp path above.
+            loop {
+                let status = waitpid(child_pid, None).context("Failed waiting for execve stop")?;
+                match status {
+                    WaitStatus::PtraceEvent(_, Signal::SIGTRAP, event)
+                        if event == ptrace::Event::PTRACE_EVENT_EXEC as i32 =>
+                    {
+                        break status;
+                    }
+                    WaitStatus::Stopped(pid, sig) => {
+                        ptrace::cont(pid, sig).with_context(|| {
+                            format!("Failed to forward signal {:?} during execve wait", sig)
+                        })?;
+                    }
+                    other => {
+                        bail!("Unexpected status waiting for execve stop: {:?}", other);
+                    }
+                }
+            }
         };
 
         // Check error pipe to see if execve (or previous steps) failed
