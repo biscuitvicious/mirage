@@ -192,7 +192,7 @@ mod tests {
         // Test that unstable error kinds map to EIO (safe fallback)
         // Note: We can't directly test unstable kinds, but we can verify the catch-all works
         // by creating a custom error with a kind that would match the catch-all
-        let custom_err = Error::new(ErrorKind::Other, "test");
+        let custom_err = Error::other("test");
         assert_eq!(custom_err.into_nix(), nix::errno::Errno::EIO);
     }
 
