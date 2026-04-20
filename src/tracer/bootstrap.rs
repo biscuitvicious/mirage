@@ -493,6 +493,13 @@ impl BootstrapForkParent {
                         }
                         bail!("Child exited with code {} before execve stop", code);
                     }
+                    // Signals (e.g. SIGWINCH from terminal resize) can arrive during bootstrap
+                    // under high parallelism. Forward them and keep waiting rather than bailing.
+                    WaitStatus::Stopped(pid, sig) => {
+                        ptrace::cont(pid, sig).with_context(|| {
+                            format!("Failed to forward signal {:?} during execve wait", sig)
+                        })?;
+                    }
                     other => {
                         bail!("Unexpected status waiting for execve: {:?}", other);
                     }
