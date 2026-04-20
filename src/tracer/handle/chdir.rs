@@ -4,13 +4,11 @@ use anyhow::{Context, Result};
 use syscalls::Sysno;
 use tracing::{debug, info, warn};
 
-use crate::tracee::SyscallResult;
-
 use crate::tracer::{
-    handle::auto_resolve::AutoResolvePath, thread::TracedThread, work_state::LastEntryStop,
+    handle::auto_resolve::AutoResolvePath, thread::TracedThread, work_state::CurrentSyscall,
 };
 
-pub fn track_entry(thread: &TracedThread, syscall: &mut LastEntryStop) {
+pub fn track_entry(thread: &TracedThread, syscall: &mut CurrentSyscall) {
     let Some(auto_resolve) = AutoResolvePath::of(Sysno::chdir) else {
         return;
     };
@@ -21,7 +19,7 @@ pub fn track_entry(thread: &TracedThread, syscall: &mut LastEntryStop) {
     {
         match super::path::resolve_guest_path(thread, &path_str, None) {
             Ok(guest_path) => {
-                syscall.pending_chdir_path = Some(guest_path);
+                syscall.tracked.chdir_guest_path = Some(guest_path);
             }
             Err(e) => {
                 warn!(
@@ -35,7 +33,7 @@ pub fn track_entry(thread: &TracedThread, syscall: &mut LastEntryStop) {
 
 pub fn virtual_ancestor_entry(
     thread: &mut TracedThread,
-    syscall: &mut LastEntryStop,
+    syscall: &mut CurrentSyscall,
 ) -> Result<ControlFlow<()>> {
     let path_ptr = syscall.args[0];
     if path_ptr == 0 {
@@ -55,7 +53,7 @@ pub fn virtual_ancestor_entry(
     env.cwd = path.to_path_buf();
     env.cwd_dirty = true;
     drop(env);
-    syscall.pending_chdir_path = None;
+    syscall.tracked.chdir_guest_path = None;
 
     debug!(path = ?path, "CHDIR: Suppressing chdir to virtual ancestor");
 
@@ -63,13 +61,9 @@ pub fn virtual_ancestor_entry(
     Ok(ControlFlow::Break(()))
 }
 
-pub fn chdir_exit(
-    thread: &mut TracedThread,
-    syscall: &mut LastEntryStop,
-    ret: SyscallResult,
-) -> Result<()> {
-    if let Some(guest_path) = syscall.pending_chdir_path.take()
-        && let Ok(0) = ret
+pub fn chdir_exit(thread: &mut TracedThread, syscall: &mut CurrentSyscall) -> Result<()> {
+    if let Some(guest_path) = syscall.tracked.chdir_guest_path.take()
+        && let Ok(0) = syscall.result
     {
         info!(?guest_path, "CHDIR: Updating CWD from saved guest path");
         let mut env = thread.env.borrow_mut();
@@ -80,12 +74,8 @@ pub fn chdir_exit(
     Ok(())
 }
 
-pub fn fchdir_exit(
-    thread: &mut TracedThread,
-    syscall: &LastEntryStop,
-    ret: SyscallResult,
-) -> Result<()> {
-    if let Ok(0) = ret {
+pub fn fchdir_exit(thread: &mut TracedThread, syscall: &CurrentSyscall) -> Result<()> {
+    if let Ok(0) = syscall.result {
         let fd = syscall.args[0];
         let path = super::fd::resolve_fd(thread, fd).with_context(|| {
             format!(

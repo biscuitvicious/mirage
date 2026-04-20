@@ -10,7 +10,6 @@ use std::{
     ffi::{OsStr, OsString},
     fmt::Debug,
     fs::{self, File},
-    io,
     num::NonZeroUsize,
     ops::{Deref, DerefMut},
     path::{Component, Path, PathBuf},
@@ -18,7 +17,6 @@ use std::{
 };
 
 use lru::LruCache;
-use tracing::warn;
 
 use super::stats::ProgramStats;
 
@@ -36,7 +34,7 @@ pub struct ReaddirSessionKey {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum FsOp {
+pub enum Intent {
     Read,
     Write,
     Delete,
@@ -45,32 +43,35 @@ pub enum FsOp {
     CheckWrite,
 }
 
-impl FsOp {
+impl Intent {
     pub fn is_write(self) -> bool {
         matches!(
             self,
-            FsOp::Write | FsOp::Delete | FsOp::Mkdir | FsOp::CopyUp | FsOp::CheckWrite
+            Intent::Write | Intent::Delete | Intent::Mkdir | Intent::CopyUp | Intent::CheckWrite
         )
     }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum Symlinks {
+pub enum Links {
     Follow,
-    Leave,
+    Stay,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum MountMode {
     ReadOnly,
+
+    #[default]
     ReadWrite,
+
     WorkDir,
 }
 
 #[derive(Debug, Clone)]
 pub struct MountEntry {
-    pub host_path: PathBuf,
-    pub guest_path: PathBuf,
+    pub guest_mount_point_path: PathBuf,
+    pub host_mount_target_path: PathBuf,
     pub mode: MountMode,
     /// An open file handle to the host path. Used to anchor operations and prevent TOCTOU (Time-of-Check Time-of-Use) attacks where the mount point might be moved or replaced on the host.
     pub anchor: Option<Arc<File>>,
@@ -231,28 +232,6 @@ impl VFS {
             next_inode: RefCell::new(1000),
             resolution_cache: ResolutionCache::new(),
             stats,
-        }
-    }
-}
-
-pub fn map_to_nix_errno(e: &io::Error) -> nix::errno::Errno {
-    if let Some(raw) = e.raw_os_error() {
-        nix::errno::Errno::from_raw(raw)
-    } else {
-        match e.kind() {
-            io::ErrorKind::NotFound => nix::errno::Errno::ENOENT,
-            io::ErrorKind::PermissionDenied => nix::errno::Errno::EACCES,
-            io::ErrorKind::AlreadyExists => nix::errno::Errno::EEXIST,
-            io::ErrorKind::InvalidInput => nix::errno::Errno::EINVAL,
-            io::ErrorKind::TimedOut => nix::errno::Errno::ETIMEDOUT,
-            io::ErrorKind::ReadOnlyFilesystem => nix::errno::Errno::EROFS,
-            io::ErrorKind::DirectoryNotEmpty => nix::errno::Errno::ENOTEMPTY,
-            io::ErrorKind::IsADirectory => nix::errno::Errno::EISDIR,
-            io::ErrorKind::NotADirectory => nix::errno::Errno::ENOTDIR,
-            _ => {
-                warn!("Unmapped VFS error kind: {:?}", e.kind());
-                nix::errno::Errno::EIO
-            }
         }
     }
 }

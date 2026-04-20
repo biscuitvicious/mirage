@@ -157,5 +157,5 @@ Named after syscall domain (`chdir.rs`, `dup.rs`, `rename.rs`).
 #### Handler functions
 `entry_stop` / `exit_stop` or descriptive (`track_entry`, `virtual_ancestor_entry`).
 
-#### `LastEntryStop`
+#### `CurrentSyscall`
 The syscall context passed between entry and exit handlers.

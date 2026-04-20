@@ -8,6 +8,7 @@
 use std::{
     borrow::Cow,
     ffi::{CString, NulError},
+    fmt::Display,
     io,
     path::{Path, PathBuf},
 };
@@ -110,7 +111,7 @@ pub struct IntoCStringError {
     pub bytes: Vec<u8>,
 }
 
-impl std::fmt::Display for IntoCStringError {
+impl Display for IntoCStringError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
@@ -144,6 +145,7 @@ impl From<NulError> for IntoCStringError {
 pub trait CStringResultExt<T> {
     /// Maps the error to [`nix::Error::EINVAL`].
     fn nix(self) -> nix::Result<T>;
+
     /// Maps the error to [`std::io::Error`] with [`std::io::ErrorKind::InvalidInput`].
     fn io(self) -> io::Result<T>;
 }

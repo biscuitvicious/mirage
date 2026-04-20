@@ -3,10 +3,13 @@ use nix::errno::Errno;
 use syscalls::Sysno::*;
 use tracing::{debug, info, warn};
 
-use crate::tracee::registers::EntryStop;
-use crate::tracer::{thread::TracedThread, vfs::map_to_nix_errno, work_state::LastEntryStop};
+use util::err::IntoNixErrno;
 
-pub fn handle_rename(thread: &mut TracedThread, syscall: &mut LastEntryStop) -> Result<()> {
+use crate::tracee::registers::EntryStop;
+
+use crate::tracer::{thread::TracedThread, work_state::CurrentSyscall};
+
+pub fn handle_rename(thread: &mut TracedThread, syscall: &mut CurrentSyscall) -> Result<()> {
     let regs = thread.tracee.registers.load::<EntryStop>()?;
 
     let is_at_variant = syscall.no == renameat || syscall.no == renameat2;
@@ -54,7 +57,7 @@ pub fn handle_rename(thread: &mut TracedThread, syscall: &mut LastEntryStop) -> 
                 syscall.suppress(Ok(0), &regs)?;
             }
             Err(e) => {
-                let errno = map_to_nix_errno(&e);
+                let errno = e.into_nix();
                 info!(?old_guest, ?new_guest, ?errno, "Rename failed");
                 syscall.suppress(Err(errno), &regs)?;
             }

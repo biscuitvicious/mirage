@@ -1,10 +1,13 @@
-use std::fs::{self, File, OpenOptions, create_dir, read_dir, remove_file};
-use std::io;
-use std::os::unix::fs::MetadataExt;
-use std::path::{Path, PathBuf};
+use std::{
+    fs::{self, File, OpenOptions, create_dir, read_dir, remove_file},
+    io,
+    os::unix::fs::MetadataExt,
+    path::{Path, PathBuf},
+};
+
 use tracing::debug;
 
-use super::{FsOp, MountEntry, MountMode, Symlinks, VFS, VfsMutation, wh_name, wh_path};
+use super::{Intent, Links, MountEntry, MountMode, VFS, VfsMutation, wh_name, wh_path};
 
 impl VFS {
     /// Commits a list of planned mutations to the host filesystem.
@@ -116,17 +119,17 @@ impl VFS {
 
         // 2. Resolve both paths.
         // Resolve for old_guest with Read
-        let old_res = self.resolve(old_guest, FsOp::Read, Symlinks::Leave, cwd)?;
+        let old_res = self.resolve(old_guest, Intent::Read, Links::Stay, cwd)?;
         self.commit(&old_res.mutations)?;
 
         // Resolve for new_guest with Write (triggers copy-up of parent if needed)
-        let new_res = self.resolve(new_guest, FsOp::Write, Symlinks::Leave, cwd)?;
+        let new_res = self.resolve(new_guest, Intent::Write, Links::Stay, cwd)?;
         self.commit(&new_res.mutations)?;
 
         // 3. Prepare target: remove existing whiteout or file in upper if present
         if let Some(up) = self.find_upper_mount(new_guest) {
-            let stripped = new_guest.strip_prefix(&up.guest_path).unwrap();
-            let upper_path = up.host_path.join(stripped);
+            let stripped = new_guest.strip_prefix(&up.guest_mount_point_path).unwrap();
+            let upper_path = up.host_mount_target_path.join(stripped);
             let wh = wh_path(
                 upper_path.parent().unwrap(),
                 upper_path.file_name().unwrap(),
@@ -154,7 +157,7 @@ impl VFS {
 
         let mut source_in_upper = false;
         if let Some(up) = self.find_upper_mount(old_guest)
-            && old_res.host_path.starts_with(&up.host_path)
+            && old_res.host_path.starts_with(&up.host_mount_target_path)
         {
             source_in_upper = true;
         }
@@ -192,18 +195,18 @@ impl VFS {
                 .collect();
             if !lowers.is_empty() {
                 let mut found_in_lower = false;
-                if let Some(prefix) = stack.first().map(|m| &m.guest_path) {
+                if let Some(prefix) = stack.first().map(|m| &m.guest_mount_point_path) {
                     let rel = old_guest.strip_prefix(prefix).unwrap();
                     for low in lowers {
-                        if low.host_path.join(rel).exists() {
+                        if low.host_mount_target_path.join(rel).exists() {
                             found_in_lower = true;
                             break;
                         }
                     }
                 }
                 if found_in_lower && let Some(up) = self.find_upper_mount(old_guest) {
-                    let rel = old_guest.strip_prefix(&up.guest_path).unwrap();
-                    let upper_path = up.host_path.join(rel);
+                    let rel = old_guest.strip_prefix(&up.guest_mount_point_path).unwrap();
+                    let upper_path = up.host_mount_target_path.join(rel);
                     let parent = upper_path.parent().unwrap();
                     let name = upper_path.file_name().unwrap();
                     let _ = fs::create_dir_all(parent);
@@ -247,7 +250,7 @@ impl VFS {
 
         #[allow(clippy::io_other_error)]
         let resolved = self
-            .resolve(guest_path, FsOp::Write, Symlinks::Follow, cwd)
+            .resolve(guest_path, Intent::Write, Links::Follow, cwd)
             .map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
 
         self.commit(&resolved.mutations)?;
@@ -268,15 +271,15 @@ impl VFS {
 
         for m in &self.mounts {
             if m.mode == MountMode::ReadWrite
-                && let Ok(sub) = guest_path.strip_prefix(&m.guest_path)
+                && let Ok(sub) = guest_path.strip_prefix(&m.guest_mount_point_path)
             {
-                let candidate = m.host_path.join(sub);
+                let candidate = m.host_mount_target_path.join(sub);
                 match &best_match {
                     None => best_match = Some((m, candidate)),
                     Some((best_m, _)) => {
                         // Select deepest match
-                        if m.guest_path.components().count()
-                            > best_m.guest_path.components().count()
+                        if m.guest_mount_point_path.components().count()
+                            > best_m.guest_mount_point_path.components().count()
                         {
                             best_match = Some((m, candidate));
                         }
@@ -342,7 +345,7 @@ impl VFS {
         // If the directory was created entirely in upper (never existed in lower), no whiteout is needed.
         if let Some(parent_guest) = guest_path.parent() {
             // Resolve parent with Write intent to trigger copy-up if needed
-            let parent_res = self.resolve(parent_guest, FsOp::Write, Symlinks::Follow, cwd)?;
+            let parent_res = self.resolve(parent_guest, Intent::Write, Links::Follow, cwd)?;
 
             if let Some(dirname) = guest_path.file_name() {
                 // Check if this directory existed in any lower layer (any mount that
@@ -354,8 +357,8 @@ impl VFS {
                     if std::ptr::eq(m, best_mount) {
                         break;
                     }
-                    if let Ok(sub) = guest_path.strip_prefix(&m.guest_path) {
-                        let lower_path = m.host_path.join(sub);
+                    if let Ok(sub) = guest_path.strip_prefix(&m.guest_mount_point_path) {
+                        let lower_path = m.host_mount_target_path.join(sub);
                         if lower_path.is_dir() {
                             exists_in_lower = true;
                             debug!(

@@ -10,16 +10,19 @@ use syscalls::Sysno::*;
 use tempfile::NamedTempFile;
 use tracing::{debug, info, info_span, warn};
 
-use util::ffi::{CStringResultExt, TryToCString};
-
 use crate::tracee::registers::{EntryStop, Registers};
-use util::elf::{read_elf_interp, read_shebang};
+
+use util::{
+    err::IntoNixErrno,
+    ffi::{CStringResultExt, TryToCString},
+    interp::{read_elf_interp, read_shebang},
+};
 
 use crate::tracer::{
     ThreadAction,
     memory::pack::CommandInvocationPacker,
     thread::TracedThread,
-    vfs::{FsOp, Symlinks, map_to_nix_errno, normalize_path},
+    vfs::{Intent, Links, normalize_path},
     work_state::MmapInjection,
 };
 
@@ -28,8 +31,8 @@ fn reify_magic_link(thread: &mut TracedThread, magic_path: &Path) -> Result<Path
     // We use Write intent to ensure it goes to an upper layer.
     let resolved_guest_tmp = thread.vfs.resolve(
         Path::new("/tmp"),
-        FsOp::Write,
-        Symlinks::Follow,
+        Intent::Write,
+        Links::Follow,
         Path::new("/"),
     )?;
     thread.vfs.commit(&resolved_guest_tmp.mutations)?;
@@ -42,7 +45,7 @@ fn reify_magic_link(thread: &mut TracedThread, magic_path: &Path) -> Result<Path
     let reified_guest_path = thread.vfs.mask_host_path(&reified_host_path);
 
     // Track for cleanup
-    thread.work.pending_reified_paths.push(temp_path);
+    thread.work.tracked_reified_magic_links.push(temp_path);
 
     // Ensure it's executable
     #[cfg(unix)]
@@ -64,7 +67,7 @@ fn reify_magic_link(thread: &mut TracedThread, magic_path: &Path) -> Result<Path
 
 pub fn entry_stop(
     thread: &mut TracedThread,
-    syscall: &mut crate::tracer::work_state::LastEntryStop,
+    syscall: &mut crate::tracer::work_state::CurrentSyscall,
     entry_regs: &Registers<EntryStop>,
 ) -> Result<()> {
     let span = info_span!("execve entry stop", pid = %thread.pid);
@@ -121,11 +124,11 @@ pub fn entry_stop(
 
         let res = match thread
             .vfs
-            .resolve(&current_cmd_guest, FsOp::Read, Symlinks::Leave, &cwd)
+            .resolve(&current_cmd_guest, Intent::Read, Links::Stay, &cwd)
         {
             Ok(p) => p,
             Err(e) => {
-                let errno = map_to_nix_errno(&e);
+                let errno = e.into_nix();
                 debug!(
                     ?current_cmd_guest,
                     ?errno,
@@ -155,24 +158,27 @@ pub fn entry_stop(
             if is_magic_link {
                 current_cmd_guest = reify_magic_link(thread, &host_path)?;
                 final_bin_guest_path = current_cmd_guest.clone();
+
                 // Resolution loop continues to check content of reified file
                 continue;
-            } else {
-                let target = fs::read_link(&host_path)?;
-                let new_cmd_guest = if target.is_absolute() {
-                    normalize_path(&target)
-                } else {
-                    let mut new_prefix = current_cmd_guest
-                        .parent()
-                        .unwrap_or(Path::new("/"))
-                        .to_path_buf();
-                    new_prefix.push(target);
-                    normalize_path(&new_prefix)
-                };
-                final_bin_guest_path = current_cmd_guest.clone();
-                current_cmd_guest = new_cmd_guest;
-                continue;
             }
+
+            let target = fs::read_link(&host_path)?;
+            let new_cmd_guest = if target.is_absolute() {
+                normalize_path(&target)
+            } else {
+                let mut new_prefix = current_cmd_guest
+                    .parent()
+                    .unwrap_or(Path::new("/"))
+                    .to_path_buf();
+                new_prefix.push(target);
+                normalize_path(&new_prefix)
+            };
+
+            final_bin_guest_path = current_cmd_guest.clone();
+            current_cmd_guest = new_cmd_guest;
+
+            continue;
         }
 
         if let Some(shebang) = read_shebang(&host_path)? {
@@ -196,7 +202,7 @@ pub fn entry_stop(
             let resolved_interp =
                 thread
                     .vfs
-                    .resolve(Path::new(&interp_path), FsOp::Read, Symlinks::Follow, &cwd);
+                    .resolve(Path::new(&interp_path), Intent::Read, Links::Follow, &cwd);
 
             match resolved_interp {
                 Ok(interp_res) => {
@@ -306,15 +312,15 @@ pub fn exec_event_stop(
     env.scratch_area = None;
     env.pending_scratch_area = None;
 
-    if thread.work.pending_mmap_injection.is_some() {
+    if thread.work.pending.mmap_injection.is_some() {
         warn!(
-            "Exec event stop triggered, but pending_mmap_injection is still set: {:?}",
-            thread.work.pending_mmap_injection
+            "Exec event stop triggered, but work.tracked.mmap_injection is still set: {:?}",
+            thread.work.pending.mmap_injection
         );
     }
-    thread.work.pending_mmap_injection = Some(MmapInjection::Required);
+    thread.work.pending.mmap_injection = Some(MmapInjection::Required);
 
-    let syscall = thread.work.last_entry_stop.as_mut().ok_or_else(|| {
+    let syscall = thread.work.current_syscall.as_mut().ok_or_else(|| {
         anyhow!("PTRACE_EVENT_EXEC triggered without a preceding execve() entry stop")
     })?;
 

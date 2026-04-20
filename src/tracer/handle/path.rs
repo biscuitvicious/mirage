@@ -10,21 +10,18 @@ use nix::errno::Errno;
 use syscalls::Sysno::*;
 use tracing::{debug, info, trace};
 
-use util::ffi::{CStringResultExt, TryToCString};
-
-use crate::{
-    tracee::{
-        SyscallResult,
-        registers::{EntryStop, ExitStop, Registers},
-    },
-    tracer::vfs,
+use util::{
+    err::IntoNixErrno,
+    ffi::{CStringResultExt, TryToCString},
 };
+
+use crate::tracee::registers::{EntryStop, ExitStop, Registers};
 
 use crate::tracer::{
     handle::auto_resolve::AutoResolvePath,
     thread::TracedThread,
-    vfs::{FsOp, Symlinks, map_to_nix_errno},
-    work_state::{LastEntryStop, PathRewrite},
+    vfs::{self, Intent, Links},
+    work_state::{CurrentSyscall, PathRewrite},
 };
 
 use super::fd;
@@ -82,13 +79,13 @@ pub fn resolve_guest_path(
                     "Resolved synthetic /proc/self/fd path"
                 );
                 return Ok(vfs::normalize_path(resolved_fd_path));
-            } else {
-                // If it's a real host FD, we MUST NOT resolve it to a path string
-                // for syscalls that support magic links (like linkat). We return
-                // the magic path as-is, and the VFS resolution will handle it.
-                debug!(?path, "Preserving real /proc/self/fd magic link");
-                return Ok(path.to_path_buf());
             }
+
+            // If it's a real host FD, we MUST NOT resolve it to a path string
+            // for syscalls that support magic links (like linkat). We return
+            // the magic path as-is, and the VFS resolution will handle it.
+            debug!(?path, "Preserving real /proc/self/fd magic link");
+            return Ok(path.to_path_buf());
         }
         return Ok(vfs::normalize_path(path));
     }
@@ -102,7 +99,7 @@ pub fn resolve_guest_path(
 
 pub fn try_path_virtualization(
     thread: &mut TracedThread,
-    syscall: &mut LastEntryStop,
+    syscall: &mut CurrentSyscall,
 ) -> anyhow::Result<std::ops::ControlFlow<()>> {
     let Some(mut auto_resolve) = AutoResolvePath::of(syscall.no) else {
         return Ok(std::ops::ControlFlow::Continue(()));
@@ -123,10 +120,10 @@ pub fn try_path_virtualization(
 
 fn get_intent_override(
     thread: &TracedThread,
-    syscall: &LastEntryStop,
+    syscall: &CurrentSyscall,
     auto_resolve: &AutoResolvePath,
-) -> nix::Result<Option<FsOp>> {
-    if auto_resolve.intent != FsOp::Read {
+) -> nix::Result<Option<Intent>> {
+    if auto_resolve.intent != Intent::Read {
         return Ok(None);
     }
 
@@ -148,14 +145,14 @@ fn get_intent_override(
         let write_intent =
             f & (libc::O_WRONLY | libc::O_RDWR | libc::O_CREAT | libc::O_TRUNC) as u64;
         if write_intent != 0 {
-            Some(FsOp::Write)
+            Some(Intent::Write)
         } else {
             None
         }
     }))
 }
 
-pub fn get_links_override(syscall: &LastEntryStop) -> Option<Symlinks> {
+pub fn get_links_override(syscall: &CurrentSyscall) -> Option<Links> {
     let flags_arg_at = match syscall.no {
         #[cfg(target_arch = "aarch64")]
         fstatat => Some(3),
@@ -168,9 +165,9 @@ pub fn get_links_override(syscall: &LastEntryStop) -> Option<Symlinks> {
 
     flags_arg_at.map(|i| {
         if (syscall.args[i] & libc::AT_SYMLINK_NOFOLLOW as u64) == 0 {
-            Symlinks::Follow
+            Links::Follow
         } else {
-            Symlinks::Leave
+            Links::Stay
         }
     })
 }
@@ -178,7 +175,7 @@ pub fn get_links_override(syscall: &LastEntryStop) -> Option<Symlinks> {
 #[tracing::instrument(level = tracing::Level::DEBUG, skip(thread, syscall, regs))]
 fn auto_resolve_path_arg(
     thread: &TracedThread,
-    syscall: &mut LastEntryStop,
+    syscall: &mut CurrentSyscall,
     mut auto_resolve: AutoResolvePath,
     regs: &Registers<EntryStop>,
 ) -> anyhow::Result<()> {
@@ -218,7 +215,7 @@ fn auto_resolve_path_arg(
         let mode = regs.syscall.args[2];
         if (mode & libc::W_OK as u64) != 0 {
             debug!("Using CheckWrite for {} W_OK check", syscall.no);
-            auto_resolve.intent = FsOp::CheckWrite;
+            auto_resolve.intent = Intent::CheckWrite;
         }
     }
 
@@ -243,7 +240,7 @@ fn auto_resolve_path_arg(
         }
     };
 
-    if auto_resolve.intent == FsOp::Delete
+    if auto_resolve.intent == Intent::Delete
         && (thread.vfs.is_path_mount_point(&guest_path)
             || thread.vfs.is_ancestor_of_mount(&guest_path))
     {
@@ -265,14 +262,13 @@ fn auto_resolve_path_arg(
     let resolved = match resolved {
         Ok(r) => r,
         Err(e) => {
-            let errno = map_to_nix_errno(&e);
-            debug!(?guest_path, ?errno, error = ?e, "VFS resolve error, suppressing with errno");
-            syscall.suppress(Err(errno), regs)?;
+            debug!(?guest_path, error = ?e, "VFS resolve error, suppressing with errno");
+            syscall.suppress(Err(e.into_nix()), regs)?;
             return Ok(());
         }
     };
 
-    if auto_resolve.intent == FsOp::CheckWrite {
+    if auto_resolve.intent == Intent::CheckWrite {
         // ... (CheckWrite logic remains same) ...
         #[cfg(target_arch = "x86_64")]
         let mode = if syscall.no == access {
@@ -387,7 +383,7 @@ fn auto_resolve_path_arg(
             thread.tracee.memory.write_cstring(&allocation, &cstr)?;
             regs.with(|r| r.syscall.args[auto_resolve.path] = *allocation)?;
 
-            syscall.pending_path_rewrite = Some(PathRewrite {
+            syscall.tracked.path_rewrite = Some(PathRewrite {
                 arg_idx: auto_resolve.path,
                 original_guest_path: PathBuf::from(&original_path),
                 resolved_guest_path: guest_path.clone(),
@@ -451,7 +447,7 @@ fn auto_resolve_path_arg(
         let relevant = syscall.no == open || syscall.no == openat || syscall.no == openat2;
 
         if relevant {
-            syscall.pending_open_path = Some(resolved.guest_path.clone());
+            syscall.tracked.open_guest_path = Some(resolved.guest_path.clone());
 
             info!(
                 syscall = %syscall.no,
@@ -467,7 +463,7 @@ fn auto_resolve_path_arg(
 #[tracing::instrument(level = tracing::Level::DEBUG, skip(thread, syscall, entry_regs))]
 fn synthesize_stat_data(
     thread: &TracedThread,
-    syscall: &mut LastEntryStop,
+    syscall: &mut CurrentSyscall,
     guest_path: &PathBuf,
     resolved_path: &vfs::ResolutionResult,
     entry_regs: &Registers<EntryStop>,
@@ -593,12 +589,8 @@ fn synthesize_stat_data(
     Ok(())
 }
 
-pub fn readlink_rewrite_exit(
-    thread: &mut TracedThread,
-    syscall: &LastEntryStop,
-    ret: SyscallResult,
-) -> Result<()> {
-    let Ok(len) = ret else {
+pub fn readlink_rewrite_exit(thread: &mut TracedThread, syscall: &CurrentSyscall) -> Result<()> {
+    let Ok(len) = syscall.result else {
         return Ok(());
     };
 

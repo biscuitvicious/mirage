@@ -1,13 +1,11 @@
-use std::io;
-
 use anyhow::Result;
 use tracing::{debug, error, warn};
 
+use util::err::IntoNixErrno;
+
 use crate::tracee::registers::ExitStop;
-use crate::tracer::{
-    thread::TracedThread,
-    vfs::{ReaddirSessionKey, map_to_nix_errno},
-};
+
+use crate::tracer::{thread::TracedThread, vfs::ReaddirSessionKey};
 
 pub fn try_getdents64_merge(thread: &mut TracedThread) -> Result<()> {
     let regs = thread.tracee.registers.load::<ExitStop>()?;
@@ -25,8 +23,14 @@ pub fn try_getdents64_merge(thread: &mut TracedThread) -> Result<()> {
             &path,
             &thread.env.borrow().cwd,
         ) {
-            error!(%e, fd, "Failed to ensure readdir session (not a directory?), returning error");
-            regs.with(|r| r.result = Err(map_to_nix_errno(&e as &io::Error)))?;
+            error!(
+                ?e,
+                fd, "Failed to ensure readdir session (not a directory?), returning error"
+            );
+            let errno = e.into_nix();
+            regs.with(move |r| {
+                r.result = Err(errno);
+            })?;
             return Ok(());
         }
 
@@ -55,7 +59,8 @@ pub fn try_getdents64_merge(thread: &mut TracedThread) -> Result<()> {
             }
             Err(e) => {
                 warn!(?e, "read_readdir_session returned error, returning error");
-                regs.with(|r| r.result = Err(map_to_nix_errno(&e as &io::Error)))?;
+                let errno = e.into_nix();
+                regs.with(|r| r.result = Err(errno))?;
             }
         }
     } else {

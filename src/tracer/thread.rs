@@ -19,7 +19,7 @@ use super::{
     ptrace_ext,
     stats::ProgramStats,
     vfs::{VFS, VfsRef},
-    work_state::{LastEntryStop, WorkState},
+    work_state::{CurrentSyscall, WorkState},
 };
 
 // ==========================================
@@ -91,10 +91,10 @@ impl TracedThread {
     /// 3. Otherwise → `PTRACE_CONT` (deliver signal if pending, or continue normally)
     pub fn resume(&mut self, seccomp_mode: bool, action: ThreadAction) -> Result<()> {
         if let ThreadAction::Signal(new_signal) = action {
-            self.work.pending_signals.push_back(new_signal);
+            self.work.pending.signals.push_back(new_signal);
         }
 
-        let pending_signal = self.work.pending_signals.pop_front();
+        let pending_signal = self.work.pending.signals.pop_front();
 
         if !seccomp_mode {
             return ptrace::syscall(self.pid, pending_signal).with_context(|| {
@@ -105,7 +105,7 @@ impl TracedThread {
             });
         }
 
-        if self.work.last_entry_stop.is_some() || self.work.pending_mmap_injection.is_some() {
+        if self.work.current_syscall.is_some() || self.work.pending.mmap_injection.is_some() {
             return ptrace::syscall(self.pid, pending_signal).with_context(|| {
                 format!(
                     "Failed to resume {:?} with PTRACE_SYSCALL (signal delivery: {:?})",
@@ -135,59 +135,62 @@ impl TracedThread {
         let start_time = Instant::now();
 
         let syscall_info = self.tracee.syscall_info.load()?;
-        debug!(?syscall_info, last_entry_stop = ?self.work.last_entry_stop, "Syscall stop triggered");
+        debug!(?syscall_info, current_syscall = ?self.work.current_syscall, "Syscall stop triggered");
         span.record("sysno", name(&syscall_info.try_sysno()));
 
         let mut sysno: Option<Sysno> = syscall_info.try_sysno();
 
         let ret = match syscall_info.stage {
             SyscallStage::Entry { sys } => {
-                if let Some(last_entry_stop) = self.work.last_entry_stop.as_ref() {
-                    if syscall_info.state != last_entry_stop.state {
+                if let Some(current_syscall) = self.work.current_syscall.as_ref() {
+                    if syscall_info.state != current_syscall.state {
                         Err(anyhow!(
-                            "Syscall entry state has diverged from last entry stop state: expected: {:?}, but was: {:?}",
-                            last_entry_stop.state,
+                            "Syscall entry state has diverged from current systemm state: expected: {:?}, but was: {:?}",
+                            current_syscall.state,
                             syscall_info.state
                         ))
                     } else {
                         debug!(
-                            ?last_entry_stop,
+                            ?current_syscall,
                             "Syscall entry already recorded at this state, skipping syscall entry stop."
                         );
 
                         Ok(ThreadAction::Resume)
                     }
                 } else {
-                    let mut syscall = LastEntryStop::new(sys.sysno(), sys.args, syscall_info.state);
+                    let mut syscall =
+                        CurrentSyscall::new(sys.sysno(), sys.args, syscall_info.state);
                     super::handle::syscall_entry_stop(self, &mut syscall)?;
-                    self.work.last_entry_stop = Some(syscall);
+                    self.work.current_syscall = Some(syscall);
 
                     Ok(ThreadAction::Resume)
                 }
             }
-            SyscallStage::Exit { ret } => match self.work.last_entry_stop.take() {
-                Some(last_entry_stop) => {
-                    sysno = Some(last_entry_stop.no);
+            SyscallStage::Exit { ret } => match self.work.current_syscall.take() {
+                Some(mut current_syscall) => {
+                    sysno = Some(current_syscall.no);
 
-                    let sysno = last_entry_stop.no;
+                    current_syscall.result = ret;
+
+                    let sysno = current_syscall.no;
 
                     if sysno != execve
                         && sysno != execveat
                         && sysno != rt_sigreturn
-                        && syscall_info.state != last_entry_stop.state
+                        && syscall_info.state != current_syscall.state
                     {
                         Err(anyhow!(
-                            "Syscall entry state has diverged from last entry stop state: expected: {:?}, but was: {:?}",
-                            last_entry_stop.state,
+                            "Syscall exit stop state has diverged from syscall entry stop state: expected: {:?}, but was: {:?}",
+                            current_syscall.state,
                             syscall_info.state
                         ))
                     } else {
-                        super::handle::syscall_exit_stop(self, last_entry_stop, ret)
+                        super::handle::syscall_exit_stop(self, current_syscall)
                             .map(|_| ThreadAction::Resume)
                     }
                 }
                 None => Err(anyhow!(
-                    "Syscall exit stop triggered without last entry stop set: {:?}",
+                    "Syscall exit stop triggered without current systemm set: {:?}",
                     syscall_info
                 )),
             },
@@ -219,17 +222,17 @@ impl TracedThread {
         );
         let _ = span.enter();
 
-        if let Some(last_entry_stop) = &self.work.last_entry_stop {
-            if syscall_info.state != last_entry_stop.state {
+        if let Some(current_syscall) = &self.work.current_syscall {
+            if syscall_info.state != current_syscall.state {
                 bail!(
-                    "Seccomp event state has diverged from last entry stop state: expected: {:?}, but was: {:?}",
-                    last_entry_stop.state,
+                    "Seccomp event state has diverged from current systemm state: expected: {:?}, but was: {:?}",
+                    current_syscall.state,
                     syscall_info.state
                 );
             }
 
             debug!(
-                ?last_entry_stop,
+                ?current_syscall,
                 "Syscall entry already recorded at this program state, skipping seccomp event stop handler",
             );
             return Ok(ThreadAction::Resume);
@@ -246,9 +249,9 @@ impl TracedThread {
             );
         };
 
-        let mut syscall = LastEntryStop::new(sys.sysno(), sys.args, syscall_info.state);
+        let mut syscall = CurrentSyscall::new(sys.sysno(), sys.args, syscall_info.state);
         super::handle::syscall_entry_stop(self, &mut syscall)?;
-        self.work.last_entry_stop = Some(syscall);
+        self.work.current_syscall = Some(syscall);
 
         Ok(ThreadAction::Resume)
     }
@@ -270,9 +273,9 @@ impl TracedThread {
             return Ok(ThreadAction::Signal(signal));
         }
 
-        if signal == Signal::SIGSTOP && self.work.pending_sigstop_suppression {
+        if signal == Signal::SIGSTOP && self.work.pending.sigstop_suppression {
             debug!("Suppressing initial kernel SIGSTOP for new fork/clone child");
-            self.work.pending_sigstop_suppression = false;
+            self.work.pending.sigstop_suppression = false;
             return Ok(ThreadAction::Resume);
         }
 

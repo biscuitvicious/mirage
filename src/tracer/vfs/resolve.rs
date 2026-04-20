@@ -10,8 +10,7 @@ use tracing::{Level, debug, instrument, trace, warn};
 use crate::tracer::vfs::cache::{CacheKey, ResolutionFingerprint};
 
 use super::{
-    FsOp, MountEntry, MountMode, ResolutionResult, Symlinks, VFS, WH_WH_OPQ, sub_path_slice,
-    wh_path,
+    Intent, Links, MountEntry, MountMode, ResolutionResult, VFS, WH_WH_OPQ, sub_path_slice, wh_path,
 };
 
 /// Bundles mutable state threaded through the recursive resolution loop.
@@ -133,8 +132,8 @@ impl VFS {
     pub fn resolve(
         &self,
         guest_path: &Path,
-        op: FsOp,
-        symlinks: Symlinks,
+        op: Intent,
+        symlinks: Links,
         cwd: &Path,
     ) -> io::Result<ResolutionResult> {
         let start = std::time::Instant::now();
@@ -175,8 +174,8 @@ impl VFS {
     fn resolve_impl(
         &self,
         guest_path: &Path,
-        op: FsOp,
-        symlinks: Symlinks,
+        op: Intent,
+        symlinks: Links,
         cwd: &Path,
         ctx: &mut ResolveContext,
     ) -> io::Result<ResolutionResult> {
@@ -215,10 +214,10 @@ impl VFS {
                 // Resolve the current prefix
                 // Strategy: Use Read first to avoid side effects (copy-up) on symlinks if we are following them.
                 // If it turns out to be a non-symlink (or doesn't exist) and we needed Write, we re-resolve.
-                let first_op = if is_last && symlinks == Symlinks::Leave {
+                let first_op = if is_last && symlinks == Links::Stay {
                     op
                 } else {
-                    FsOp::Read
+                    Intent::Read
                 };
 
                 let mut res = self.resolve_prefix(&resolved_guest, guest_path, first_op, ctx);
@@ -226,7 +225,7 @@ impl VFS {
                 // If we used Read but needed Write/Delete/etc, check if we need to upgrade.
                 let mut cached_file_type: Option<fs::FileType> =
                     res.as_ref().ok().and_then(|r| r.file_type);
-                if is_last && symlinks == Symlinks::Follow && op != FsOp::Read {
+                if is_last && symlinks == Links::Follow && op != Intent::Read {
                     let needs_upgrade = match &res {
                         Ok(r) => match cached_file_type {
                             Some(ft) => !ft.is_symlink(),
@@ -277,7 +276,7 @@ impl VFS {
                     }
 
                     // If we are at the last component and Symlinks::Leave is requested, we are done.
-                    if is_last && symlinks == Symlinks::Leave {
+                    if is_last && symlinks == Links::Stay {
                         return Ok(res);
                     }
 
@@ -329,14 +328,14 @@ impl VFS {
         &self,
         guest_path: &Path,
         original_path: &Path,
-        op: FsOp,
+        op: Intent,
         ctx: &mut ResolveContext,
     ) -> io::Result<ResolutionResult> {
         if let Some((prefix, stack)) = self.find_mount_stack(guest_path) {
             let sub_path = guest_path.strip_prefix(&prefix).unwrap();
             self.resolve_stack(original_path, stack, sub_path, op, ctx)
         } else if self.is_virtual_ancestor(guest_path) {
-            if op == FsOp::Read {
+            if op == Intent::Read {
                 let host_path = guest_path.to_path_buf();
                 if host_path.is_dir() {
                     return Ok(ResolutionResult {
@@ -366,8 +365,10 @@ impl VFS {
                 let mut best_mount: Option<&MountEntry> = None;
                 let mut best_depth = 0;
                 for m in &self.mounts {
-                    if m.mode == MountMode::ReadWrite && m.guest_path.starts_with(guest_path) {
-                        let depth = m.guest_path.components().count();
+                    if m.mode == MountMode::ReadWrite
+                        && m.guest_mount_point_path.starts_with(guest_path)
+                    {
+                        let depth = m.guest_mount_point_path.components().count();
                         if depth > best_depth {
                             best_depth = depth;
                             best_mount = Some(m);
@@ -379,8 +380,12 @@ impl VFS {
                     // Compute the host path for the virtual ancestor write
                     // If mount is at /guest/a/b mapping to /host/x/b,
                     // then /guest/a maps to /host/x, and /guest/a/file maps to /host/x/file
-                    let mount_relative = mount.guest_path.strip_prefix(guest_path).unwrap();
-                    let host_ancestor = Self::strip_suffix_path(&mount.host_path, mount_relative);
+                    let mount_relative = mount
+                        .guest_mount_point_path
+                        .strip_prefix(guest_path)
+                        .unwrap();
+                    let host_ancestor =
+                        Self::strip_suffix_path(&mount.host_mount_target_path, mount_relative);
                     let target_relative = original_path
                         .strip_prefix(guest_path)
                         .unwrap_or(std::path::Path::new(""));
@@ -429,11 +434,11 @@ impl VFS {
         original_path: &Path,
         stack: Vec<&MountEntry>,
         sub_path: &Path,
-        op: FsOp,
+        op: Intent,
         ctx: &mut ResolveContext,
     ) -> io::Result<ResolutionResult> {
         if let Some(first_mount) = stack.first()
-            && first_mount.host_path.is_file()
+            && first_mount.host_mount_target_path.is_file()
             && !sub_path.as_os_str().is_empty()
         {
             return Err(io::Error::from_raw_os_error(libc::ENOTDIR));
@@ -442,13 +447,13 @@ impl VFS {
         let sub_components: Vec<_> = sub_path.components().map(|c| c.as_os_str()).collect();
         if sub_components.is_empty() {
             let path = if let Some(up) = stack.iter().rfind(|m| m.mode == MountMode::ReadWrite) {
-                up.host_path.clone()
+                up.host_mount_target_path.clone()
             } else {
                 stack
                     .iter()
                     .rfind(|m| m.mode == MountMode::ReadOnly)
                     .unwrap()
-                    .host_path
+                    .host_mount_target_path
                     .clone()
             };
             return Ok(ResolutionResult {
@@ -478,20 +483,20 @@ impl VFS {
         let upper = uppers.last().cloned();
 
         let mut current_upper_dir = if let Some(up) = &upper {
-            up.host_path.clone()
+            up.host_mount_target_path.clone()
         } else {
             PathBuf::new()
         };
 
         let mut current_top = if let Some(up) = upper {
-            up.host_path.clone()
+            up.host_mount_target_path.clone()
         } else {
             // If no RW layer, use the topmost RO layer to track the path.
             // This ensures we return a valid host path even if the file doesn't exist.
             lowers
                 .last()
                 .expect("Mount stack must have at least one layer")
-                .host_path
+                .host_mount_target_path
                 .clone()
         };
         let mut is_in_lower = false;
@@ -499,7 +504,7 @@ impl VFS {
         let mut lower_blocked = false;
         let mut final_file_type: Option<fs::FileType> = None;
 
-        let mut current_guest_path = stack[0].guest_path.clone();
+        let mut current_guest_path = stack[0].guest_mount_point_path.clone();
         let mut found_lower_path_meta: Option<fs::Metadata> = None;
 
         for (i, &comp) in sub_components.iter().enumerate() {
@@ -515,7 +520,7 @@ impl VFS {
             {
                 debug!(wh_path = %wh_path.display(), "Found whiteout");
 
-                if is_last && op == FsOp::Mkdir {
+                if is_last && op == Intent::Mkdir {
                     let target_path = current_upper_dir.join(comp);
                     ctx.mutations.push(super::VfsMutation::CreateDir {
                         path: target_path.clone(),
@@ -525,7 +530,7 @@ impl VFS {
                         .push(super::VfsMutation::RemoveWhiteout { path: wh_path });
                     ctx.virtual_upper.insert(target_path, true);
                     is_resurrection = true;
-                } else if is_last && op == FsOp::Write {
+                } else if is_last && op == Intent::Write {
                     let target_path = current_upper_dir.join(comp);
                     ctx.mutations.push(super::VfsMutation::CreateFile {
                         path: target_path.clone(),
@@ -555,7 +560,7 @@ impl VFS {
             if !is_resurrection && !lower_blocked {
                 for low in lowers.iter().rev() {
                     let sub = sub_path_slice(&sub_components[..i + 1]);
-                    let candidate = low.host_path.join(&sub);
+                    let candidate = low.host_mount_target_path.join(&sub);
                     trace!(?candidate, "Checking lower layer");
                     if let Ok(meta) = candidate.symlink_metadata() {
                         next_lower = candidate.clone();
@@ -619,7 +624,7 @@ impl VFS {
                 // it logically exists as a virtual directory.
                 if self.is_ancestor_of_mount(&current_guest_path) {
                     if is_last {
-                        if op == FsOp::Read {
+                        if op == Intent::Read {
                             if current_top.is_dir() {
                                 return Ok(ResolutionResult {
                                     mutations: Vec::new(),
@@ -644,14 +649,14 @@ impl VFS {
 
                         // For destructive writes (Delete), block with EBUSY.
                         // You cannot remove a mount ancestor (matches Linux semantics).
-                        if op == FsOp::Delete {
+                        if op == Intent::Delete {
                             return Err(io::Error::from_raw_os_error(libc::EBUSY));
                         }
 
                         // For non-destructive writes (Mkdir, Write, etc.), allow.
                         // The directory should be created so the mount point can be used.
                         // This allows `mkdir -p /work/parent` when /work/parent/child is a mount.
-                        if op == FsOp::Mkdir {
+                        if op == Intent::Mkdir {
                             // "mkdir on demand" - find the PARENT mount (the mount whose
                             // guest_path is the longest prefix of current_guest_path) and
                             // compute host path relative to it.
@@ -661,15 +666,17 @@ impl VFS {
                                     .iter()
                                     .filter(|m| {
                                         m.mode == MountMode::ReadWrite
-                                            && current_guest_path.starts_with(&m.guest_path)
-                                            && m.guest_path != current_guest_path
+                                            && current_guest_path
+                                                .starts_with(&m.guest_mount_point_path)
+                                            && m.guest_mount_point_path != current_guest_path
                                     })
-                                    .max_by_key(|m| m.guest_path.components().count())
+                                    .max_by_key(|m| m.guest_mount_point_path.components().count())
                             {
                                 let mount_relative = current_guest_path
-                                    .strip_prefix(&parent_mount.guest_path)
+                                    .strip_prefix(&parent_mount.guest_mount_point_path)
                                     .unwrap_or(Path::new(""));
-                                let host_path = parent_mount.host_path.join(mount_relative);
+                                let host_path =
+                                    parent_mount.host_mount_target_path.join(mount_relative);
 
                                 // Plan directory creation instead of doing it immediately
                                 if !self.is_in_upper(&host_path, ctx) {
@@ -703,10 +710,10 @@ impl VFS {
 
                 if is_last {
                     // Check writability before returning Ok for a new file
-                    if op == FsOp::Write
-                        || op == FsOp::Mkdir
-                        || op == FsOp::CopyUp
-                        || op == FsOp::CheckWrite
+                    if op == Intent::Write
+                        || op == Intent::Mkdir
+                        || op == Intent::CopyUp
+                        || op == Intent::CheckWrite
                     {
                         if upper.is_none() {
                             return Err(io::Error::new(
@@ -730,7 +737,7 @@ impl VFS {
             }
 
             if !is_last
-                && (op == FsOp::Write || op == FsOp::Mkdir)
+                && (op == Intent::Write || op == Intent::Mkdir)
                 && is_in_lower
                 && let Some(meta) = &found_lower_path_meta
                 && meta.is_dir()
@@ -746,10 +753,10 @@ impl VFS {
         }
 
         if is_in_lower {
-            if op == FsOp::Write
-                || op == FsOp::Mkdir
-                || op == FsOp::CopyUp
-                || op == FsOp::CheckWrite
+            if op == Intent::Write
+                || op == Intent::Mkdir
+                || op == Intent::CopyUp
+                || op == Intent::CheckWrite
             {
                 if upper.is_none() {
                     return Err(io::Error::new(
@@ -758,7 +765,7 @@ impl VFS {
                     ));
                 }
 
-                if op == FsOp::CheckWrite {
+                if op == Intent::CheckWrite {
                     let path = if !found_lower_path.as_os_str().is_empty() {
                         found_lower_path
                     } else {
@@ -801,13 +808,13 @@ impl VFS {
                     mutations: Vec::new(),
                     guest_path: original_path.to_path_buf(),
                     host_path: current_top,
-                    suppress_syscall: op == FsOp::CopyUp,
+                    suppress_syscall: op == Intent::CopyUp,
                     is_virtual: false,
                     is_mount_transformed: true, // Mount transformation
                     file_type: final_file_type
                         .or_else(|| found_lower_path_meta.as_ref().map(|m| m.file_type())),
                 })
-            } else if op == FsOp::Delete {
+            } else if op == Intent::Delete {
                 // For ReadOnly mounts (no upper layer), delete should fail entirely.
                 // For overlays with writable upper, allow whiteout creation.
                 if upper.is_none() {
@@ -858,7 +865,9 @@ impl VFS {
             }
         } else {
             // Path is fully in upper (or doesn't exist in lower).
-            if op == FsOp::Read && !current_top.exists() && self.is_ancestor_of_mount(original_path)
+            if op == Intent::Read
+                && !current_top.exists()
+                && self.is_ancestor_of_mount(original_path)
             {
                 return Ok(ResolutionResult {
                     mutations: Vec::new(),
@@ -871,10 +880,10 @@ impl VFS {
                 });
             }
 
-            if op == FsOp::Write
-                || op == FsOp::Mkdir
-                || op == FsOp::CopyUp
-                || op == FsOp::CheckWrite
+            if op == Intent::Write
+                || op == Intent::Mkdir
+                || op == Intent::CopyUp
+                || op == Intent::CheckWrite
             {
                 // Check if the topmost layer is actually writable
                 if upper.is_none() {
@@ -885,15 +894,15 @@ impl VFS {
                 }
             }
 
-            if op == FsOp::Delete {
+            if op == Intent::Delete {
                 // Check if it shadows any lower layer
                 if !found_lower_path.as_os_str().is_empty()
                     && let Some(upper_prefix) = upper
-                    && let Ok(stripped) = current_top.strip_prefix(&upper_prefix.host_path)
-                    && lowers
-                        .iter()
-                        .rev()
-                        .any(|lower_mount| lower_mount.host_path.join(stripped).exists())
+                    && let Ok(stripped) =
+                        current_top.strip_prefix(&upper_prefix.host_mount_target_path)
+                    && lowers.iter().rev().any(|lower_mount| {
+                        lower_mount.host_mount_target_path.join(stripped).exists()
+                    })
                     && let Some(parent) = current_top.parent()
                     && let Some(filename) = current_top.file_name()
                 {
@@ -922,17 +931,18 @@ impl VFS {
 
         for m in &self.mounts {
             // m.host_path is already normalized by add_mount
-            let Ok(relative_path) = normalized_host.strip_prefix(&m.host_path) else {
+            let Ok(relative_path) = normalized_host.strip_prefix(&m.host_mount_target_path) else {
                 continue;
             };
 
             // we don't need to normalize guest_path here, as it's constructed
             // from 3 path parts which are all in themselves normalized already
-            let guest_path = m.guest_path.join(relative_path);
+            let guest_path = m.guest_mount_point_path.join(relative_path);
             match &best_match {
                 None => best_match = Some((m, guest_path)),
                 Some((best_m, _))
-                    if m.host_path.components().count() > best_m.host_path.components().count() =>
+                    if m.host_mount_target_path.components().count()
+                        > best_m.host_mount_target_path.components().count() =>
                 {
                     best_match = Some((m, guest_path));
                 }

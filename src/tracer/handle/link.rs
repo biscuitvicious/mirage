@@ -2,17 +2,22 @@ use anyhow::Result;
 use nix::errno::Errno;
 use syscalls::Sysno::*;
 use tracing::{debug, info, warn};
-use util::ffi::{CStringResultExt, TryToCString};
-use util::mem::word_align;
 
-use crate::tracee::registers::EntryStop;
-use crate::tracer::{
-    thread::TracedThread,
-    vfs::{FsOp, Symlinks, map_to_nix_errno},
-    work_state::LastEntryStop,
+use util::{
+    err::IntoNixErrno,
+    ffi::{CStringResultExt, TryToCString},
+    mem::word_align,
 };
 
-pub fn handle_link(thread: &mut TracedThread, syscall: &mut LastEntryStop) -> Result<()> {
+use crate::tracee::registers::EntryStop;
+
+use crate::tracer::{
+    thread::TracedThread,
+    vfs::{Intent, Links},
+    work_state::CurrentSyscall,
+};
+
+pub fn handle_link(thread: &mut TracedThread, syscall: &mut CurrentSyscall) -> Result<()> {
     let regs = thread.tracee.registers.load::<EntryStop>()?;
 
     let is_at_variant = syscall.no == linkat;
@@ -72,9 +77,9 @@ pub fn handle_link(thread: &mut TracedThread, syscall: &mut LastEntryStop) -> Re
         let cwd = thread.env.borrow().cwd.clone();
 
         let mut src_links = if (flags & libc::AT_SYMLINK_FOLLOW as u32) != 0 {
-            Symlinks::Follow
+            Links::Follow
         } else {
-            Symlinks::Leave
+            Links::Stay
         };
 
         // Magic links (/proc/self/fd/N) must NOT be followed during resolution if we
@@ -85,28 +90,30 @@ pub fn handle_link(thread: &mut TracedThread, syscall: &mut LastEntryStop) -> Re
                 ?src_guest,
                 "Source is a magic link, leaving symlink as-is for kernel magic"
             );
-            src_links = Symlinks::Leave;
+            src_links = Links::Stay;
         }
 
-        let src_resolved = match thread.vfs.resolve(&src_guest, FsOp::Read, src_links, &cwd) {
+        let src_resolved = match thread
+            .vfs
+            .resolve(&src_guest, Intent::Read, src_links, &cwd)
+        {
             Ok(r) => r,
             Err(e) => {
-                syscall.suppress(Err(map_to_nix_errno(&e)), &regs)?;
+                syscall.suppress(Err(e.into_nix()), &regs)?;
                 return Ok(());
             }
         };
 
-        let link_resolved =
-            match thread
-                .vfs
-                .resolve(&link_guest, FsOp::Write, Symlinks::Leave, &cwd)
-            {
-                Ok(r) => r,
-                Err(e) => {
-                    syscall.suppress(Err(map_to_nix_errno(&e)), &regs)?;
-                    return Ok(());
-                }
-            };
+        let link_resolved = match thread
+            .vfs
+            .resolve(&link_guest, Intent::Write, Links::Stay, &cwd)
+        {
+            Ok(r) => r,
+            Err(e) => {
+                syscall.suppress(Err(e.into_nix()), &regs)?;
+                return Ok(());
+            }
+        };
 
         if thread.vfs.is_mount_stack_read_only(&link_guest) {
             debug!(?link_guest, "Link target on read-only mount (EROFS)");

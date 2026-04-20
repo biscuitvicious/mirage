@@ -3,14 +3,11 @@ use std::ops::ControlFlow;
 use anyhow::Result;
 use tracing::{debug, info, warn};
 
-use crate::tracee::SyscallResult;
-use crate::tracer::thread::TracedThread;
-use crate::tracer::vfs::ReaddirSessionKey;
-use crate::tracer::work_state::LastEntryStop;
+use crate::tracer::{thread::TracedThread, vfs::ReaddirSessionKey, work_state::CurrentSyscall};
 
 pub fn synthetic_entry(
     thread: &mut TracedThread,
-    syscall: &mut LastEntryStop,
+    syscall: &mut CurrentSyscall,
 ) -> Result<ControlFlow<()>> {
     let fd = syscall.args[0];
     if !thread.env.borrow().synthetic_fds.contains(&fd) {
@@ -33,9 +30,9 @@ pub fn synthetic_entry(
     Ok(ControlFlow::Break(()))
 }
 
-pub fn cleanup_exit(thread: &mut TracedThread, syscall: &LastEntryStop, ret: SyscallResult) {
+pub fn cleanup_exit(thread: &mut TracedThread, syscall: &CurrentSyscall) {
     let fd = syscall.args[0];
-    if let Ok(0) = ret {
+    if let Ok(0) = syscall.result {
         let mut env = thread.env.borrow_mut();
         env.fd_dirty.insert(fd);
         if env.fd_paths.remove(&fd).is_some() {
@@ -48,14 +45,10 @@ pub fn cleanup_exit(thread: &mut TracedThread, syscall: &LastEntryStop, ret: Sys
     }
 }
 
-pub fn range_cleanup_exit(
-    thread: &mut TracedThread,
-    syscall: &mut LastEntryStop,
-    ret: SyscallResult,
-) -> Result<()> {
-    if !matches!(ret, Ok(0)) {
+pub fn range_cleanup_exit(thread: &mut TracedThread, syscall: &mut CurrentSyscall) -> Result<()> {
+    let Ok(_) = syscall.result else {
         return Ok(());
-    }
+    };
 
     let first = syscall.args[0];
     let last = syscall.args[1];
@@ -86,7 +79,7 @@ pub fn range_cleanup_exit(
     let mut env = thread.env.borrow_mut();
     env.add_dirty_range(first, last);
 
-    if !is_cloexec && ret.is_ok() {
+    if !is_cloexec && syscall.result.is_ok() {
         let to_remove: Vec<u64> = env
             .fd_paths
             .keys()

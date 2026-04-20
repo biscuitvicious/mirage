@@ -1,22 +1,21 @@
 use anyhow::{Context, Result};
+use nix::errno::Errno;
 use tracing::trace;
 
-use crate::tracee::SyscallResult;
 use crate::tracee::registers::ExitStop;
-use crate::tracer::thread::TracedThread;
-use crate::tracer::work_state::LastEntryStop;
-use nix::errno::Errno;
+
+use crate::tracer::{thread::TracedThread, work_state::CurrentSyscall};
 
 const UTSNAME_NODENAME_OFFSET: usize = 65;
 const VIRTUAL_HOSTNAME: &str = "localhost";
 
-pub fn capture_clone_flags(thread: &mut TracedThread, syscall: &LastEntryStop) {
-    thread.work.pending_clone_flags = Some(syscall.args[0]);
+pub fn capture_clone_flags(thread: &mut TracedThread, syscall: &CurrentSyscall) {
+    thread.work.pending.clone_flags = Some(syscall.args[0]);
     trace!(flags = syscall.args[0], "Captured clone flags at entry");
 }
 
-pub fn capture_exit_status(thread: &mut TracedThread, syscall: &LastEntryStop) {
-    thread.work.pending_exit_group_status = Some(syscall.args[0] as i32);
+pub fn capture_exit_status(thread: &mut TracedThread, syscall: &CurrentSyscall) {
+    thread.work.pending.exit_group_status = Some(syscall.args[0] as i32);
     trace!(
         status = syscall.args[0],
         "Captured exit_group status at entry"
@@ -24,15 +23,11 @@ pub fn capture_exit_status(thread: &mut TracedThread, syscall: &LastEntryStop) {
 }
 
 pub fn clear_clone_flags(thread: &mut TracedThread) {
-    thread.work.pending_clone_flags = None;
+    thread.work.pending.clone_flags = None;
 }
 
-pub fn uname_nodename_rewrite(
-    thread: &mut TracedThread,
-    syscall: &LastEntryStop,
-    ret: SyscallResult,
-) -> Result<()> {
-    let Ok(_) = ret else {
+pub fn uname_nodename_rewrite(thread: &mut TracedThread, syscall: &CurrentSyscall) -> Result<()> {
+    let Ok(_) = syscall.result else {
         return Ok(());
     };
 

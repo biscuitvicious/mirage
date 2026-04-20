@@ -6,7 +6,10 @@ use std::{
 
 use syscalls::Sysno::{self, *};
 
-use crate::tracer::vfs::{FsOp, FsOp::*, Symlinks, Symlinks::*};
+use crate::tracer::vfs::{
+    Intent::{self, *},
+    Links::{self, *},
+};
 
 // allowing this clippy lint so we can maintain a homogenous indentation:
 //
@@ -41,42 +44,42 @@ static AUTO_RESOLVE_MAPPING: LazyLock<AutoResolveMapping> = LazyLock::new(|| {
                 path: 1,
                 dirfd: Some(0),
                 intent: Read,
-                links: Leave,
+                links: Stay,
             }
         + [mkdirat]
             * AutoResolvePath {
                 path: 1,
                 dirfd: Some(0),
                 intent: Mkdir,
-                links: Leave,
+                links: Stay,
             }
         + [linkat]
             * AutoResolvePath {
                 path: 3,
                 dirfd: Some(2),
                 intent: Write,
-                links: Leave,
+                links: Stay,
             }
         + [unlinkat]
             * AutoResolvePath {
                 path: 1,
                 dirfd: Some(0),
                 intent: Delete,
-                links: Leave,
+                links: Stay,
             }
         + [symlinkat]
             * AutoResolvePath {
                 path: 2,
                 dirfd: Some(1),
                 intent: Write,
-                links: Leave,
+                links: Stay,
             }
         + [mknodat]
             * AutoResolvePath {
                 path: 1,
                 dirfd: Some(0),
                 intent: Write,
-                links: Leave,
+                links: Stay,
             }
         + [chdir, statfs]
             * AutoResolvePath {
@@ -115,21 +118,21 @@ static AUTO_RESOLVE_MAPPING: LazyLock<AutoResolveMapping> = LazyLock::new(|| {
                     path: 0,
                     dirfd: None,
                     intent: Write,
-                    links: Leave,
+                    links: Stay,
                 }
             + [lstat, readlink]
                 * AutoResolvePath {
                     path: 0,
                     dirfd: None,
                     intent: Read,
-                    links: Leave,
+                    links: Stay,
                 }
             + [newfstatat]
                 * AutoResolvePath {
                     path: 1,
                     dirfd: Some(0),
                     intent: Read,
-                    links: Leave,
+                    links: Stay,
                 }
             + [mkdir]
                 * AutoResolvePath {
@@ -143,14 +146,14 @@ static AUTO_RESOLVE_MAPPING: LazyLock<AutoResolveMapping> = LazyLock::new(|| {
                     path: 0,
                     dirfd: None,
                     intent: Delete,
-                    links: Leave,
+                    links: Stay,
                 }
             + [symlink, link]
                 * AutoResolvePath {
                     path: 1,
                     dirfd: None,
                     intent: Write,
-                    links: Leave,
+                    links: Stay,
                 };
     }
 
@@ -162,7 +165,7 @@ static AUTO_RESOLVE_MAPPING: LazyLock<AutoResolveMapping> = LazyLock::new(|| {
                     path: 1,
                     dirfd: Some(0),
                     intent: Read,
-                    links: Leave,
+                    links: Stay,
                 };
     }
 
@@ -228,8 +231,8 @@ impl AddAssign for AutoResolveMapping {
 pub struct AutoResolvePath {
     pub path: usize,
     pub dirfd: Option<usize>,
-    pub intent: FsOp,
-    pub links: Symlinks,
+    pub intent: Intent,
+    pub links: Links,
 }
 
 impl AutoResolvePath {
@@ -247,7 +250,7 @@ impl AutoResolvePath {
         self
     }
 
-    pub fn intent(&mut self, op: FsOp) -> &mut Self {
+    pub fn intent(&mut self, op: Intent) -> &mut Self {
         self.intent = op;
         self
     }
@@ -260,7 +263,7 @@ impl AutoResolvePath {
         self.intent(Write)
     }
 
-    pub fn links(&mut self, links: Symlinks) -> &mut Self {
+    pub fn links(&mut self, links: Links) -> &mut Self {
         self.links = links;
         self
     }
@@ -270,14 +273,14 @@ impl AutoResolvePath {
     }
 
     pub fn leave_links(&mut self) -> &mut Self {
-        self.links(Leave)
+        self.links(Stay)
     }
 }
 
 #[derive(Debug, Copy, Clone, Eq, PartialEq, Hash)]
 pub struct AutoResolveFd {
     pub fd: usize,
-    pub intent: FsOp,
+    pub intent: Intent,
 }
 
 impl AutoResolveFd {
@@ -290,7 +293,7 @@ impl AutoResolveFd {
         self
     }
 
-    pub fn intent(&mut self, op: FsOp) -> &mut Self {
+    pub fn intent(&mut self, op: Intent) -> &mut Self {
         self.intent = op;
         self
     }
@@ -343,7 +346,7 @@ mod tests {
         assert_eq!(auto_resolve.path, 1);
         assert_eq!(auto_resolve.intent, Delete);
         assert_eq!(
-            auto_resolve.links, Leave,
+            auto_resolve.links, Stay,
             "unlinkat should not follow symlinks"
         );
     }
@@ -355,7 +358,7 @@ mod tests {
         assert_eq!(auto_resolve.path, 2, "symlinkat link path is arg[2]");
         assert_eq!(auto_resolve.intent, Write);
         assert_eq!(
-            auto_resolve.links, Leave,
+            auto_resolve.links, Stay,
             "symlinkat creates a link, don't follow"
         );
     }
@@ -366,7 +369,7 @@ mod tests {
         assert_eq!(auto_resolve.path, 3, "linkat newpath is arg[3]");
         assert_eq!(auto_resolve.dirfd, Some(2), "linkat newdirfd is arg[2]");
         assert_eq!(auto_resolve.intent, Write);
-        assert_eq!(auto_resolve.links, Leave);
+        assert_eq!(auto_resolve.links, Stay);
     }
 
     #[test]
@@ -375,7 +378,7 @@ mod tests {
             AutoResolvePath::of(Sysno::mkdirat).expect("mkdirat should be configured");
         assert_eq!(auto_resolve.path, 1);
         assert_eq!(auto_resolve.intent, Mkdir);
-        assert_eq!(auto_resolve.links, Leave);
+        assert_eq!(auto_resolve.links, Stay);
     }
 
     #[test]
@@ -384,10 +387,7 @@ mod tests {
             AutoResolvePath::of(Sysno::readlinkat).expect("readlinkat should be configured");
         assert_eq!(auto_resolve.path, 1);
         assert_eq!(auto_resolve.intent, Read);
-        assert_eq!(
-            auto_resolve.links, Leave,
-            "readlinkat reads the link itself"
-        );
+        assert_eq!(auto_resolve.links, Stay, "readlinkat reads the link itself");
     }
 
     #[test]
@@ -449,7 +449,7 @@ mod tests {
         assert_eq!(auto_resolve.path, 1);
         assert_eq!(auto_resolve.dirfd, Some(0));
         assert_eq!(auto_resolve.intent, Write);
-        assert_eq!(auto_resolve.links, Leave);
+        assert_eq!(auto_resolve.links, Stay);
     }
 
     // x86_64-specific legacy syscalls
@@ -478,7 +478,7 @@ mod tests {
                 AutoResolvePath::of(Sysno::lstat).expect("lstat should be configured");
             assert_eq!(auto_resolve.path, 0);
             assert_eq!(auto_resolve.intent, Read);
-            assert_eq!(auto_resolve.links, Leave);
+            assert_eq!(auto_resolve.links, Stay);
         }
 
         #[test]
@@ -494,7 +494,7 @@ mod tests {
             let auto_resolve =
                 AutoResolvePath::of(Sysno::readlink).expect("readlink should be configured");
             assert_eq!(auto_resolve.path, 0);
-            assert_eq!(auto_resolve.links, Leave);
+            assert_eq!(auto_resolve.links, Stay);
         }
 
         #[test]
@@ -511,7 +511,7 @@ mod tests {
                 AutoResolvePath::of(Sysno::rmdir).expect("rmdir should be configured");
             assert_eq!(auto_resolve.path, 0);
             assert_eq!(auto_resolve.intent, Delete);
-            assert_eq!(auto_resolve.links, Leave);
+            assert_eq!(auto_resolve.links, Stay);
         }
 
         #[test]
@@ -529,7 +529,7 @@ mod tests {
                 AutoResolvePath::of(Sysno::newfstatat).expect("newfstatat should be configured");
             assert_eq!(auto_resolve.path, 1);
             assert_eq!(auto_resolve.intent, Read);
-            assert_eq!(auto_resolve.links, Leave);
+            assert_eq!(auto_resolve.links, Stay);
         }
 
         #[test]
@@ -538,7 +538,7 @@ mod tests {
                 AutoResolvePath::of(Sysno::lchown).expect("lchown should be configured");
             assert_eq!(auto_resolve.path, 0);
             assert_eq!(auto_resolve.intent, Write);
-            assert_eq!(auto_resolve.links, Leave);
+            assert_eq!(auto_resolve.links, Stay);
         }
 
         #[test]
@@ -548,7 +548,7 @@ mod tests {
             assert_eq!(auto_resolve.path, 0);
             assert_eq!(auto_resolve.dirfd, None);
             assert_eq!(auto_resolve.intent, Write);
-            assert_eq!(auto_resolve.links, Leave);
+            assert_eq!(auto_resolve.links, Stay);
         }
     }
 

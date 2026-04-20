@@ -4,7 +4,7 @@
 This project uses Rust and ptrace/seccomp to build a CoW virtual filesystem jail. You are assumed to know Rust, ptrace, and general VFS concepts. Adhere strictly to the following project-specific constraints:
 
 1. **Seccomp-BPF Driven:** Syscalls are intercepted via `PTRACE_EVENT_SECCOMP`, not just pure `PTRACE_SYSCALL` stepping. Entry handling occurs primarily in `handle_seccomp_event_stop`.
-2. **State Management (`LastEntryStop`):** State passed between syscall entry and exit must be stored in `LastEntryStop`. 
+2. **State Management (`CurrentSyscall`):** State passed between syscall entry and exit must be stored in `CurrentSyscall`. 
    - **Do not** shadow original register arguments (e.g., buffer pointers) into this struct; read them directly from `syscall.args` in the exit handler.
    - Ensure you use `syscall.reset()` to clear state when the process image changes (e.g., during `PTRACE_EVENT_EXEC`).
 3. **Data Injection:** Do not modify the tracee's stack (`sp - 1024`) to inject strings/data. Use the established `TracerScratchArea` which automatically injects an `mmap` syscall to allocate remote memory.

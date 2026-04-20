@@ -182,7 +182,7 @@ impl Hypervisor {
                 // Check for exit_group status captured at syscall entry.
                 // If present, use it as the process exit code — this overrides
                 // whatever we'd get from the root_pid's exit event.
-                if let Some(status) = thread.work.pending_exit_group_status.take() {
+                if let Some(status) = thread.work.pending.exit_group_status.take() {
                     debug!(status, "exit_group detected, setting process exit code");
                     self.root_exit_code = Some(status);
                 }
@@ -294,7 +294,7 @@ impl Hypervisor {
                         }
 
                         let syscall_info = thread.tracee.syscall_info.load()?;
-                        debug!(?syscall_info, last_entry_stop = ?thread.work.last_entry_stop, "Seccomp event stop triggered");
+                        debug!(?syscall_info, current_syscall = ?thread.work.current_syscall, "Seccomp event stop triggered");
 
                         let ret = thread.handle_seccomp_event_stop(&syscall_info);
                         self.stats
@@ -341,16 +341,16 @@ impl Hypervisor {
             }
 
             WaitStatus::Stopped(_, Signal::SIGSTOP) => {
-                if thread.work.pending_sigstop_suppression {
+                if thread.work.pending.sigstop_suppression {
                     // This is the initial stop after a fork/clone, which must be swallowed.
                     // The parent process (e.g. the shell) should not see this, otherwise it
                     // will assume the child process has been suspended.
-                    thread.work.pending_sigstop_suppression = false;
+                    thread.work.pending.sigstop_suppression = false;
                     debug!("Swallowing initial SIGSTOP for new child process");
                 } else {
                     // External SIGSTOP (e.g., kill -STOP, Ctrl+Z) — forward to tracee.
                     debug!("Forwarding external SIGSTOP to tracee");
-                    thread.work.pending_signals.push_back(Signal::SIGSTOP);
+                    thread.work.pending.signals.push_back(Signal::SIGSTOP);
                 }
                 Ok(ThreadAction::Resume)
             }
@@ -360,7 +360,7 @@ impl Hypervisor {
                 // SIGTRAP (handled above) is internal. SIGSTOP is now handled
                 // conditionally by its own arm above.
                 debug!(?sig, "Queueing external signal for injection");
-                thread.work.pending_signals.push_back(sig);
+                thread.work.pending.signals.push_back(sig);
 
                 Ok(ThreadAction::Resume)
             }
@@ -463,8 +463,8 @@ mod tests {
         // Create a minimal VFS with a mount
         let mut vfs = VFS::default();
         vfs.add_mount(
-            PathBuf::from("/host/lower"),
             PathBuf::from("/work"),
+            PathBuf::from("/host/lower"),
             MountMode::ReadOnly,
             None,
         );
@@ -490,8 +490,8 @@ mod tests {
         // Create a VFS with a mount
         let mut vfs = VFS::default();
         vfs.add_mount(
-            PathBuf::from("/host/lower"),
             PathBuf::from("/work"),
+            PathBuf::from("/host/lower"),
             MountMode::ReadOnly,
             None,
         );

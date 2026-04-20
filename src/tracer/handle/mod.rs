@@ -31,10 +31,10 @@ use crate::tracee::{
 use super::{
     seccomp::is_seccomp_traced_syscall,
     thread::TracedThread,
-    work_state::{LastEntryStop, SyscallSuppression},
+    work_state::{CurrentSyscall, SyscallSuppression},
 };
 
-pub fn syscall_entry_stop(thread: &mut TracedThread, syscall: &mut LastEntryStop) -> Result<()> {
+pub fn syscall_entry_stop(thread: &mut TracedThread, syscall: &mut CurrentSyscall) -> Result<()> {
     let span = debug_span!("entry stop", pid = %thread.pid, sysno = syscall.no.name());
     let _ = span.enter();
 
@@ -130,15 +130,11 @@ pub fn syscall_entry_stop(thread: &mut TracedThread, syscall: &mut LastEntryStop
     Ok(())
 }
 
-pub fn syscall_exit_stop(
-    thread: &mut TracedThread,
-    mut syscall: LastEntryStop,
-    ret: SyscallResult,
-) -> Result<()> {
+pub fn syscall_exit_stop(thread: &mut TracedThread, mut syscall: CurrentSyscall) -> Result<()> {
     let span = debug_span!("exit stop", pid = %thread.pid, sysno = syscall.no.name());
     let _ = span.enter();
 
-    if scratch::mmap_injection(thread, &mut syscall, ret)?.is_break() {
+    if scratch::mmap_injection(thread, &mut syscall)?.is_break() {
         return Ok(());
     }
 
@@ -153,51 +149,51 @@ pub fn syscall_exit_stop(
     match syscall.no {
         execve | execveat => return Ok(()),
         clone => identity::clear_clone_flags(thread),
-        uname => return identity::uname_nodename_rewrite(thread, &syscall, ret),
+        uname => return identity::uname_nodename_rewrite(thread, &syscall),
         chdir => {
-            chdir::chdir_exit(thread, &mut syscall, ret)?;
+            chdir::chdir_exit(thread, &mut syscall)?;
         }
         fchdir => {
-            chdir::fchdir_exit(thread, &syscall, ret)?;
+            chdir::fchdir_exit(thread, &syscall)?;
         }
         close => {
-            close::cleanup_exit(thread, &syscall, ret);
+            close::cleanup_exit(thread, &syscall);
         }
         close_range => {
-            close::range_cleanup_exit(thread, &mut syscall, ret)?;
+            close::range_cleanup_exit(thread, &mut syscall)?;
         }
         #[cfg(target_arch = "x86_64")]
         dup | dup2 | dup3 => {
-            dup::track_exit(thread, &syscall, ret)?;
+            dup::track_exit(thread, &syscall)?;
         }
         #[cfg(target_arch = "aarch64")]
         dup | dup3 => {
-            dup::track_exit(thread, &syscall, ret)?;
+            dup::track_exit(thread, &syscall)?;
         }
         fcntl => {
-            dup::fcntl_track_exit(thread, &syscall, ret)?;
+            dup::fcntl_track_exit(thread, &syscall)?;
         }
 
         #[cfg(target_arch = "x86_64")]
         stat | lstat | fstat | newfstatat | statx => {
-            stat::inode_rewrite_exit(thread, &syscall, ret);
+            stat::inode_rewrite_exit(thread, &syscall);
         }
         #[cfg(target_arch = "aarch64")]
         fstat | fstatat | statx => {
-            stat::inode_rewrite_exit(thread, &syscall, ret);
+            stat::inode_rewrite_exit(thread, &syscall);
         }
         getcwd => {
-            if getcwd::try_getcwd_rewrite(thread, &syscall, ret)?.is_break() {
+            if getcwd::try_getcwd_rewrite(thread, &syscall)?.is_break() {
                 return Ok(());
             }
         }
         #[cfg(target_arch = "x86_64")]
         readlink | readlinkat => {
-            path::readlink_rewrite_exit(thread, &syscall, ret)?;
+            path::readlink_rewrite_exit(thread, &syscall)?;
         }
         #[cfg(target_arch = "aarch64")]
         readlinkat => {
-            path::readlink_rewrite_exit(thread, &syscall, ret)?;
+            path::readlink_rewrite_exit(thread, &syscall)?;
         }
         getdents64 => {
             getdents64::try_getdents64_merge(thread)?;
@@ -206,14 +202,14 @@ pub fn syscall_exit_stop(
         _ => {}
     }
 
-    open::track_exit(thread, &mut syscall, ret);
+    open::track_exit(thread, &mut syscall);
 
     Ok(())
 }
 
 pub(super) fn suppress(
     thread: &mut TracedThread,
-    syscall: &mut LastEntryStop,
+    syscall: &mut CurrentSyscall,
     result: SyscallResult,
 ) -> Result<()> {
     let regs = thread.tracee.registers.load::<EntryStop>()?;
@@ -223,9 +219,9 @@ pub(super) fn suppress(
 
 fn inject_suppression(
     thread: &mut TracedThread,
-    syscall: &mut LastEntryStop,
+    syscall: &mut CurrentSyscall,
 ) -> Result<ControlFlow<()>> {
-    let Some(SyscallSuppression { inject_result }) = syscall.pending_suppression.take() else {
+    let Some(SyscallSuppression { inject_result }) = syscall.tracked.suppression.take() else {
         return Ok(ControlFlow::Continue(()));
     };
 

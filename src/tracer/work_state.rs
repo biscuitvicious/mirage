@@ -8,6 +8,7 @@ use nix::sys::signal::Signal;
 use syscalls::Sysno;
 use tempfile::TempPath;
 use tracing::{Level, instrument};
+
 use util::fmt::Hex;
 
 use crate::tracee::{
@@ -31,75 +32,67 @@ use super::memory::scratch::ScratchAllocation;
 pub struct WorkState {
     /// The syscall currently being processed.
     /// Consumed via `.take()` at syscall exit.
-    pub last_entry_stop: Option<LastEntryStop>,
+    pub current_syscall: Option<CurrentSyscall>,
 
     /// Temporary host-side copies of magic-link targets (e.g. `/proc/PID/fd/N`) created
     /// during execve so the kernel has a real path to execute. Kept for the lifetime of the
     /// thread: ELF binaries are already mapped by `PTRACE_EVENT_EXEC`, but script interpreters
     /// open the file *after* exec returns, so there is no safe earlier drop point.
-    pub pending_reified_paths: Vec<TempPath>,
-
-    /// Pending mmap injection. Set when registers are overwritten with mmap, cleared at exit.
-    pub pending_mmap_injection: Option<MmapInjection>,
-
-    /// Clone flags captured at clone() entry. Used at PTRACE_EVENT_CLONE.
-    pub pending_clone_flags: Option<u64>,
-    /// Exit status captured when exit_group() is called.
-    pub pending_exit_group_status: Option<i32>,
-
-    // --- Cross-stop (persists until consumed) ---
-    /// Signal queue for delivery on resume. Drained one-at-a-time.
-    pub pending_signals: VecDeque<Signal>,
-    /// Set when a new fork/clone child is created. Cleared when its SIGSTOP is swallowed.
-    pub pending_sigstop_suppression: bool,
+    pub tracked_reified_magic_links: Vec<TempPath>,
 
     /// Whether this thread has been put in a group-stop (SIGSTOP/SIGTSTP/SIGTTIN/SIGTTOU)
     /// and needs to resume via PTRACE_LISTEN. Per-thread because each thread receives its
     /// own PTRACE_EVENT_STOP independently, and resume decisions must be based on what
     /// this specific thread has experienced.
     pub in_group_stop: bool,
+
+    pub pending: PendingWorkState,
+}
+
+#[derive(Default, Debug)]
+pub struct PendingWorkState {
+    /// Pending mmap injection. Set when registers are overwritten with mmap, cleared at exit.
+    pub mmap_injection: Option<MmapInjection>,
+
+    // --- Cross-stop (persists until consumed) ---
+    /// Signal queue for delivery on resume. Drained one-at-a-time.
+    pub signals: VecDeque<Signal>,
+
+    /// Clone flags captured at clone() entry. Used at PTRACE_EVENT_CLONE.
+    pub clone_flags: Option<u64>,
+
+    /// Exit status captured when exit_group() is called.
+    pub exit_group_status: Option<i32>,
+
+    /// Set when a new fork/clone child is created. Cleared when its SIGSTOP is swallowed.
+    pub sigstop_suppression: bool,
 }
 
 #[derive(Clone)]
-pub struct LastEntryStop {
+pub struct CurrentSyscall {
     pub no: Sysno,
     pub args: [u64; 6],
     pub state: ProgramState,
-    // --- Per-syscall (entry → exit, released after exit) ---
-    pub pending_suppression: Option<SyscallSuppression>,
-    /// Records path argument rewrites from syscall entry for use by exit handlers.
-    pub pending_path_rewrite: Option<PathRewrite>,
-    /// Scratch allocations made for the current syscall, kept alive until exit.
-    pub scratch_allocations: HashSet<ScratchAllocation>,
-    /// Pending open guest path for fd tracking at exit.
-    pub pending_open_path: Option<PathBuf>,
-    /// Guest path saved at entry time for chdir, used at exit to update CWD.
-    pub pending_chdir_path: Option<PathBuf>,
+    pub result: SyscallResult,
+    pub tracked: TrackedSyscallState,
 }
 
-impl LastEntryStop {
-    /// Creates a new `LastEntryStop` with default (empty) pending state.
+impl CurrentSyscall {
+    /// Creates a new `CurrentSyscall` with default (empty) tracked state.
     pub fn new(no: Sysno, args: [u64; 6], state: ProgramState) -> Self {
         Self {
             no,
             args,
             state,
-            pending_suppression: None,
-            pending_path_rewrite: None,
-            scratch_allocations: HashSet::new(),
-            pending_open_path: None,
-            pending_chdir_path: None,
+            result: Ok(0),
+            tracked: TrackedSyscallState::default(),
         }
     }
 
-    /// Resets all per-syscall pending state.
+    /// Resets all per-syscall tracked state.
     /// Useful when the process image changes (execve) and old allocations/pointers are invalid.
     pub fn reset(&mut self) {
-        self.scratch_allocations.clear();
-        self.pending_suppression = None;
-        self.pending_path_rewrite = None;
-        self.pending_open_path = None;
-        self.pending_chdir_path = None;
+        self.tracked = TrackedSyscallState::default();
     }
 
     #[instrument(level = Level::DEBUG, skip(self, entry_regs), fields(%self.no), err)]
@@ -112,19 +105,19 @@ impl LastEntryStop {
             r.syscall.nr = -1_i64 as u64;
         })?;
 
-        self.pending_suppression = Some(SyscallSuppression { inject_result });
+        self.tracked.suppression = Some(SyscallSuppression { inject_result });
 
         Ok(())
     }
 
     pub fn is_suppressed(&self) -> bool {
-        self.pending_suppression.is_some()
+        self.tracked.suppression.is_some()
     }
 }
 
-impl Debug for LastEntryStop {
+impl Debug for CurrentSyscall {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("LastEntryStop")
+        f.debug_struct("CurrentSyscall")
             .field(
                 "syscall",
                 &SyscallDef {
@@ -133,16 +126,31 @@ impl Debug for LastEntryStop {
                 },
             )
             .field("program_state", &self.state)
-            .field("pending_suppression", &self.pending_suppression)
-            .field("pending_path_rewrite", &self.pending_path_rewrite)
-            .field("scratch_allocations", &self.scratch_allocations)
-            .field("pending_open_path", &self.pending_open_path)
-            .field("pending_chdir_path", &self.pending_chdir_path)
+            .field("result", &self.result)
+            .field("tracked", &self.tracked)
             .finish()
     }
 }
 
-#[derive(Clone, Debug)]
+// --- Per-syscall tracked state (entry → exit, released at exit) ---
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct TrackedSyscallState {
+    pub suppression: Option<SyscallSuppression>,
+
+    /// Records path argument rewrites from syscall entry for use by exit handlers.
+    pub path_rewrite: Option<PathRewrite>,
+
+    /// Scratch allocations made for the current syscall, kept alive until exit.
+    pub scratch_allocations: HashSet<ScratchAllocation>,
+
+    /// Tracked open guest path for fd tracking at exit.
+    pub open_guest_path: Option<PathBuf>,
+
+    /// Guest path saved at entry time for chdir, used at exit to update CWD.
+    pub chdir_guest_path: Option<PathBuf>,
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct SyscallSuppression {
     pub inject_result: SyscallResult,
 }
@@ -153,11 +161,11 @@ pub enum MmapInjection {
     /// Signals that a scratch area is required and should be scheduled for injection
     /// at the next syscall entry stop.
     Required,
-    PendingAtExit {
+    PreparedForInjectAtExit {
         size: usize,
         original_registers: NativeRegistersBackup,
     },
-    WaitingForResult {
+    InjectedWaitingForResult {
         size: usize,
         original_registers: NativeRegistersBackup,
     },
@@ -167,7 +175,7 @@ pub enum MmapInjection {
 ///
 /// This allows exit handlers to know exactly what was changed without
 /// making assumptions about memory locations or argument indices.
-#[derive(Clone)]
+#[derive(Clone, Eq, PartialEq)]
 pub struct PathRewrite {
     /// Which syscall argument index was rewritten (0-5)
     pub arg_idx: usize,

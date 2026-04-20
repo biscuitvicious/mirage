@@ -142,21 +142,21 @@ impl Mount {
         match &self.implementation {
             MountImplementation::Bind { path, mode } => vec![format!(
                 "{}:{}{}",
-                path.display(),
                 mount_point,
+                path.display(),
                 mode.spec().map_or("".into(), |s| format!(":{}", s))
             )],
             MountImplementation::Overlay { layers } => layers
                 .iter()
                 .map(|layer| match &layer.implementation {
                     OverlayLayerImplementation::Lower => {
-                        format!("{}:{}:ro", layer.path.display(), mount_point)
+                        format!("{}:{}:ro", mount_point, layer.path.display())
                     }
                     OverlayLayerImplementation::Upper { work } => {
                         format!(
                             "{}:{}:rw{}",
-                            layer.path.display(),
                             mount_point,
+                            layer.path.display(),
                             work.clone()
                                 .map_or("".into(), |wk| format!(":{}", wk.display())),
                         )

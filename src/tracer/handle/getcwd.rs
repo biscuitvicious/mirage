@@ -1,19 +1,19 @@
-use std::ops::ControlFlow;
-use std::path::Path;
+use std::{ops::ControlFlow, path::Path};
 
 use anyhow::Result;
 use nix::errno::Errno;
+
 use util::ffi::{CStringResultExt, TryToCString};
 
-use crate::tracee::{SyscallResult, registers::ExitStop};
-use crate::tracer::{thread::TracedThread, work_state::LastEntryStop};
+use crate::tracee::registers::ExitStop;
+
+use crate::tracer::{thread::TracedThread, work_state::CurrentSyscall};
 
 pub fn try_getcwd_rewrite(
     thread: &mut TracedThread,
-    syscall: &LastEntryStop,
-    ret: SyscallResult,
+    syscall: &CurrentSyscall,
 ) -> Result<ControlFlow<()>> {
-    let Ok(_) = ret else {
+    let Ok(_) = syscall.result else {
         return Ok(ControlFlow::Continue(()));
     };
 

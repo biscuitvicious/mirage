@@ -1,7 +1,8 @@
-pub mod elf;
+pub mod err;
 pub mod ffi;
 pub mod fmt;
 pub mod fs;
+pub mod interp;
 pub mod mem;
 
 use std::{fmt::Debug, ops::RangeInclusive};

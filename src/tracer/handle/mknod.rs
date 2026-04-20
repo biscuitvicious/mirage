@@ -6,11 +6,11 @@ use syscalls::Sysno::*;
 use tracing::info;
 
 use crate::tracee::registers::EntryStop;
-use crate::tracer::{thread::TracedThread, work_state::LastEntryStop};
+use crate::tracer::{thread::TracedThread, work_state::CurrentSyscall};
 
 pub fn device_guard(
     thread: &mut TracedThread,
-    syscall: &mut LastEntryStop,
+    syscall: &mut CurrentSyscall,
 ) -> Result<ControlFlow<()>> {
     let mode_arg_idx = if syscall.no == mknodat { 2 } else { 1 };
     let mode = syscall.args[mode_arg_idx] as u32;

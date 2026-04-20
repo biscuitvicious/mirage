@@ -36,7 +36,8 @@ pub fn clone_fork_event_stop(
 
             let is_thread = thread
                 .work
-                .pending_clone_flags
+                .pending
+                .clone_flags
                 .map(|flags| (flags as i32) & libc::CLONE_THREAD != 0)
                 .unwrap_or(false);
 
@@ -57,7 +58,7 @@ pub fn clone_fork_event_stop(
                 Arc::clone(&thread.stats),
             );
 
-            child_thread.work.pending_sigstop_suppression = true;
+            child_thread.work.pending.sigstop_suppression = true;
             child_thread.tgid = child_tgid;
 
             if let Some(parent_scratch) = &thread.env.borrow().scratch_area {

@@ -2,11 +2,14 @@ use anyhow::Result;
 use nix::errno::Errno;
 use tracing::{debug, info};
 
-use crate::tracee::registers::EntryStop;
-use crate::tracer::{thread::TracedThread, vfs::map_to_nix_errno, work_state::LastEntryStop};
+use util::err::IntoNixErrno;
 
-pub fn handle_rmdir(thread: &mut TracedThread, syscall: &mut LastEntryStop) -> Result<()> {
-    let Some(rewrite) = &syscall.pending_path_rewrite else {
+use crate::tracee::registers::EntryStop;
+
+use crate::tracer::{thread::TracedThread, work_state::CurrentSyscall};
+
+pub fn handle_rmdir(thread: &mut TracedThread, syscall: &mut CurrentSyscall) -> Result<()> {
+    let Some(rewrite) = &syscall.tracked.path_rewrite else {
         return Ok(());
     };
 
@@ -38,11 +41,11 @@ pub fn handle_rmdir(thread: &mut TracedThread, syscall: &mut LastEntryStop) -> R
                 syscall.suppress(Ok(0), &regs)?;
             }
             Err(e) => {
-                syscall.suppress(Err(map_to_nix_errno(&e)), &regs)?;
+                syscall.suppress(Err(e.into_nix()), &regs)?;
             }
         },
         Err(e) => {
-            syscall.suppress(Err(map_to_nix_errno(&e)), &regs)?;
+            syscall.suppress(Err(e.into_nix()), &regs)?;
         }
     }
 

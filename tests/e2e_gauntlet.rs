@@ -2114,7 +2114,7 @@ fn test_rmdir_fails_on_truly_nonempty(#[case] gauntlet: Gauntlet) -> Result<()> 
 
 /// Verifies the virtual rmdir success path: when a directory contains only
 /// whiteouts (deleted files from lower layer), rmdir should succeed by cleaning
-/// them up. Tests that pending_path_rewrite state is correctly used at exit.
+/// them up. Tests that tracked_path_rewrite state is correctly used at exit.
 #[apply(gauntlet_test)]
 fn test_virtual_rmdir_success_path(#[case] gauntlet: Gauntlet) -> Result<()> {
     let gauntlet = gauntlet.with_basic_tmp_overlay_mount("/work", |_| Ok(()));

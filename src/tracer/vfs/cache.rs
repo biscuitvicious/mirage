@@ -5,7 +5,7 @@ use std::path::PathBuf;
 
 use lru::LruCache;
 
-use super::{FsOp, ResolutionResult, Symlinks};
+use super::{Intent, Links, ResolutionResult};
 
 // ── Cache Key ─────────────────────────────────────────────────────────────────
 
@@ -15,8 +15,8 @@ use super::{FsOp, ResolutionResult, Symlinks};
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(super) struct CacheKey {
     pub guest_path: PathBuf,
-    pub op: FsOp,
-    pub symlinks: Symlinks,
+    pub op: Intent,
+    pub symlinks: Links,
 }
 
 // ── Resolution Fingerprint ───────────────────────────────────────────────────

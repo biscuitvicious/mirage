@@ -8,7 +8,7 @@ use util::ffi::{CStringResultExt, TryToCString};
 use util::mem::word_align;
 
 use super::{
-    DirEntry, FsOp, MountMode, ReaddirSession, ReaddirSessionKey, Symlinks, VFS, WH_WH_OPQ,
+    DirEntry, Intent, Links, MountMode, ReaddirSession, ReaddirSessionKey, VFS, WH_WH_OPQ,
 };
 
 impl VFS {
@@ -35,13 +35,13 @@ impl VFS {
         let mut whiteouts = std::collections::HashSet::new();
 
         // First resolve the guest_path to get host paths for . and ..
-        let dir_host_path = match self.resolve(&guest_path, FsOp::Read, Symlinks::Follow, cwd) {
+        let dir_host_path = match self.resolve(&guest_path, Intent::Read, Links::Follow, cwd) {
             Ok(res) if !res.host_path.as_os_str().is_empty() => Some(res.host_path.clone()),
             _ => None,
         };
 
         let dotdot_host_path =
-            match self.resolve(&guest_path.join(".."), FsOp::Read, Symlinks::Follow, cwd) {
+            match self.resolve(&guest_path.join(".."), Intent::Read, Links::Follow, cwd) {
                 Ok(res) if !res.host_path.as_os_str().is_empty() => res.host_path.clone(),
                 _ => PathBuf::from("/"),
             };
@@ -131,7 +131,7 @@ impl VFS {
                     continue;
                 }
 
-                let layer_path = m.host_path.join(sub);
+                let layer_path = m.host_mount_target_path.join(sub);
                 if let Ok(dir) = std::fs::read_dir(&layer_path) {
                     let entry_dir_path = layer_path.clone();
                     // Check for opaque marker in THIS layer
@@ -191,7 +191,7 @@ impl VFS {
 
         // Virtual mount point appearance
         for m in &self.mounts {
-            if let Ok(rel) = m.guest_path.strip_prefix(&guest_path) {
+            if let Ok(rel) = m.guest_mount_point_path.strip_prefix(&guest_path) {
                 // Ensure it's a child mount, not the directory itself
                 if !rel.as_os_str().is_empty()
                     && let Some(comp) = rel.components().next()

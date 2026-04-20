@@ -1,17 +1,16 @@
 use tracing::{debug, error};
 
-use crate::tracee::SyscallResult;
-use crate::tracer::{thread::TracedThread, work_state::LastEntryStop};
+use crate::tracer::{thread::TracedThread, work_state::CurrentSyscall};
 
-pub fn track_exit(thread: &mut TracedThread, syscall: &mut LastEntryStop, ret: SyscallResult) {
-    let Some(guest_path) = syscall.pending_open_path.take() else {
+pub fn track_exit(thread: &mut TracedThread, syscall: &mut CurrentSyscall) {
+    let Some(open_guest_path) = syscall.tracked.open_guest_path.take() else {
         return;
     };
 
-    let Ok(fd) = ret else {
+    let Ok(fd) = syscall.result else {
         error!(
-            errno = %ret.unwrap_err(),
-            guest_path = %guest_path.display(),
+            errno = %syscall.result.unwrap_err(),
+            open_guest_path = %open_guest_path.display(),
             "open failed"
         );
 
@@ -20,11 +19,11 @@ pub fn track_exit(thread: &mut TracedThread, syscall: &mut LastEntryStop, ret: S
 
     let mut env = thread.env.borrow_mut();
     env.fd_dirty.insert(fd);
-    env.fd_paths.insert(fd, guest_path.clone());
+    env.fd_paths.insert(fd, open_guest_path.clone());
 
     debug!(
         fd,
-        guest_path = %guest_path.display(),
+        open_guest_path = %open_guest_path.display(),
         "open success (fd tracked)"
     );
 }

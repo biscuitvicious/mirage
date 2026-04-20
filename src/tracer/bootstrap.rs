@@ -37,8 +37,8 @@ use super::{
     ptrace_ext,
     stats::ProgramStats,
     thread::TracedThread,
-    vfs::{FsOp, Symlinks, VFS},
-    work_state::LastEntryStop,
+    vfs::{Intent, Links, VFS},
+    work_state::CurrentSyscall,
 };
 
 #[repr(i32)]
@@ -156,15 +156,15 @@ impl Bootstrap {
         let (c_cmd, c_argv, c_envp) = Self::build_execv_arguments(cmd, args, keep_env, env_vars)?;
 
         let resolved_workdir = vfs
-            .resolve(&workdir, FsOp::Read, Symlinks::Leave, &workdir)
+            .resolve(&workdir, Intent::Read, Links::Stay, &workdir)
             .with_context(|| format!("Failed to resolve workdir {:?}", workdir))?
             .host_path;
 
         let resolved_command = &vfs
             .resolve(
                 Path::new(&*c_cmd.to_string_lossy()),
-                FsOp::Read,
-                Symlinks::Follow,
+                Intent::Read,
+                Links::Follow,
                 &workdir,
             )
             .with_context(|| format!("Failed to resolve command {:?}", c_cmd))?
@@ -602,9 +602,9 @@ impl BootstrapForkParent {
                 // PTRACE_SYSCALL. The kernel skips the entry stop of the currently
                 // executing execve() and stops at its exit stop.
                 //
-                // We seed last_entry_stop so the hypervisor knows we are in the
+                // We seed current_syscall so the hypervisor knows we are in the
                 // exit path of the initial execve().
-                root_thread.work.last_entry_stop = Some(LastEntryStop::new(
+                root_thread.work.current_syscall = Some(CurrentSyscall::new(
                     Sysno::execve,
                     [0; 6],
                     ProgramState::default(),

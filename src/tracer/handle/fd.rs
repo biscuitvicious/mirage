@@ -9,7 +9,7 @@ use tracing::debug;
 use crate::tracee::registers::EntryStop;
 
 use crate::tracer::{
-    handle::auto_resolve::AutoResolveFd, thread::TracedThread, work_state::LastEntryStop,
+    handle::auto_resolve::AutoResolveFd, thread::TracedThread, work_state::CurrentSyscall,
 };
 
 pub fn resolve_fd(thread: &TracedThread, fd: u64) -> Result<PathBuf> {
@@ -34,7 +34,7 @@ pub fn resolve_fd(thread: &TracedThread, fd: u64) -> Result<PathBuf> {
 
 pub fn try_fd_virtualization(
     thread: &mut TracedThread,
-    syscall: &mut LastEntryStop,
+    syscall: &mut CurrentSyscall,
 ) -> Result<ControlFlow<()>> {
     let Some(auto_resolve) = AutoResolveFd::of(syscall.no) else {
         return Ok(ControlFlow::Continue(()));
@@ -46,7 +46,7 @@ pub fn try_fd_virtualization(
 
 fn auto_resolve_fd_arg(
     thread: &mut TracedThread,
-    syscall: &mut LastEntryStop,
+    syscall: &mut CurrentSyscall,
     auto_resolve: AutoResolveFd,
     regs: &crate::tracee::registers::Registers<EntryStop>,
 ) -> Result<ControlFlow<()>> {

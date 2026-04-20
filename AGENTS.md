@@ -29,7 +29,7 @@ src/main.rs → src/app.rs (CLI via clap)
 | `Hypervisor` | `tracer/hypervisor.rs` | Event loop. `HashMap<Pid, TracedThread>`. |
 | `TracedThread` | `tracer/thread.rs` | One per thread. Holds `TraceeThread`, `Arc<RefCell<ProcessEnvironment>>`, `WorkState`. |
 | `ProcessEnvironment` | `tracer/process_env.rs` | Per-process (shared across threads): cwd, fd table, scratch area. |
-| `WorkState` | `tracer/work_state.rs` | Per-thread transient state: pending rewrites, mmap injections, signals, group-stop/tracing flags. |
+| `WorkState` | `tracer/work_state.rs` | Per-thread transient state: tracked rewrites, mmap injections, signals, group-stop/tracing flags. |
 | `TraceeThread` | `tracee/thread.rs` | Low-level: pid, registers, memory, syscall info. |
 | `VFS` | `tracer/vfs/mod.rs` | Mount stack (`Vec<MountEntry>`), path resolution, CoW. |
 | `MountEntry` | `tracer/vfs/mod.rs` | `host_path`, `guest_path`, `MountMode` (ReadOnly/ReadWrite/WorkDir), `anchor`. |
@@ -43,7 +43,7 @@ src/main.rs → src/app.rs (CLI via clap)
 - Seccomp mode is default; legacy mode available via `MIRAGE_SECCOMP=0`.
 - Group-stops (SIGSTOP/SIGTSTP/SIGTTIN/SIGTTOU) arrive as `PTRACE_EVENT_STOP` in SEIZE mode → resume with `PTRACE_LISTEN`.
 - SIGCONT arrives as `PTRACE_EVENT_STOP` → clears `in_group_stop`, resumes with `Cont`.
-- `PTRACE_LISTEN` must never be called with pending signals (guard in `resume()`).
+- `PTRACE_LISTEN` must never be called with tracked signals (guard in `resume()`).
 
 ### VFS
 

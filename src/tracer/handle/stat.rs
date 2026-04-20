@@ -6,16 +6,15 @@ use nix::Result as NixResult;
 use syscalls::Sysno::*;
 use tracing::{debug, warn};
 
-use crate::tracee::SyscallResult;
 use crate::tracer::thread::TracedThread;
-use crate::tracer::work_state::LastEntryStop;
+use crate::tracer::work_state::CurrentSyscall;
 
 use std::mem;
 use std::ops::ControlFlow;
 
 pub fn fstat_synthetic_entry(
     thread: &mut TracedThread,
-    syscall: &mut LastEntryStop,
+    syscall: &mut CurrentSyscall,
 ) -> Result<ControlFlow<()>> {
     let fd = syscall.args[0];
     if !thread.env.borrow().synthetic_fds.contains(&fd) {
@@ -74,7 +73,7 @@ pub fn fstat_synthetic_entry(
     Ok(ControlFlow::Break(()))
 }
 
-pub fn inode_rewrite_exit(thread: &mut TracedThread, syscall: &LastEntryStop, ret: SyscallResult) {
+pub fn inode_rewrite_exit(thread: &mut TracedThread, syscall: &CurrentSyscall) {
     #[cfg(target_arch = "x86_64")]
     let (is_stat, fstatat_nr) = (
         syscall.no == stat
@@ -86,7 +85,7 @@ pub fn inode_rewrite_exit(thread: &mut TracedThread, syscall: &LastEntryStop, re
     #[cfg(target_arch = "aarch64")]
     let (is_stat, fstatat_nr) = (syscall.no == fstat || syscall.no == fstatat, fstatat);
 
-    if is_stat && let Ok(0) = ret {
+    if is_stat && let Ok(0) = syscall.result {
         let buf_ptr = if syscall.no == fstatat_nr {
             syscall.args[2]
         } else {
@@ -98,7 +97,7 @@ pub fn inode_rewrite_exit(thread: &mut TracedThread, syscall: &LastEntryStop, re
     }
 
     if syscall.no == statx
-        && let Ok(0) = ret
+        && let Ok(0) = syscall.result
     {
         let buf_ptr = syscall.args[4];
         if let Err(e) = statx_exit(thread, buf_ptr) {

@@ -4,15 +4,13 @@ use anyhow::Result;
 use syscalls::Sysno::*;
 use tracing::info;
 
-use crate::tracee::SyscallResult;
-use crate::tracer::thread::TracedThread;
-use crate::tracer::work_state::LastEntryStop;
+use crate::tracer::{thread::TracedThread, work_state::CurrentSyscall};
 
 use super::fd;
 
 pub fn virtualize_entry(
     thread: &mut TracedThread,
-    syscall: &mut LastEntryStop,
+    syscall: &mut CurrentSyscall,
 ) -> Result<ControlFlow<()>> {
     #[cfg(target_arch = "x86_64")]
     let is_dup_op = syscall.no == dup || syscall.no == dup2 || syscall.no == dup3;
@@ -59,7 +57,7 @@ pub fn virtualize_entry(
 
 pub fn fcntl_entry(
     thread: &mut TracedThread,
-    syscall: &mut LastEntryStop,
+    syscall: &mut CurrentSyscall,
 ) -> Result<ControlFlow<()>> {
     if syscall.no != fcntl {
         return Ok(ControlFlow::Continue(()));
@@ -94,11 +92,7 @@ pub fn fcntl_entry(
     Ok(ControlFlow::Continue(()))
 }
 
-pub fn track_exit(
-    thread: &mut TracedThread,
-    syscall: &LastEntryStop,
-    ret: SyscallResult,
-) -> Result<()> {
+pub fn track_exit(thread: &mut TracedThread, syscall: &CurrentSyscall) -> Result<()> {
     #[cfg(target_arch = "x86_64")]
     let is_dup_op = syscall.no == dup || syscall.no == dup2 || syscall.no == dup3;
     #[cfg(target_arch = "aarch64")]
@@ -108,7 +102,7 @@ pub fn track_exit(
         return Ok(());
     }
 
-    let Ok(new_fd) = ret else {
+    let Ok(new_fd) = syscall.result else {
         return Ok(());
     };
 
@@ -123,16 +117,12 @@ pub fn track_exit(
     Ok(())
 }
 
-pub fn fcntl_track_exit(
-    thread: &mut TracedThread,
-    syscall: &LastEntryStop,
-    ret: SyscallResult,
-) -> Result<()> {
+pub fn fcntl_track_exit(thread: &mut TracedThread, syscall: &CurrentSyscall) -> Result<()> {
     if syscall.no != fcntl {
         return Ok(());
     }
 
-    let Ok(new_fd) = ret else {
+    let Ok(new_fd) = syscall.result else {
         return Ok(());
     };
 
