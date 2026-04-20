@@ -92,10 +92,48 @@ Runs after mmap injection but before handler dispatch.
 
 #### End-to-End Tests (e.g. Integration Tests)
   - `cargo test --tests --target x86_64-unknown-linux-gnu` (ptrace doesn't work under QEMU).
-  - Logs are stored in the gauntlet tmp directory (see test output) under `run-xxx/mirage.log` -- turn on debug logging with `RUST_LOG=debug cargo test --test e2e_the_test`.
+  - Run a single e2e test file: `cargo test --test e2e_gauntlet --target x86_64-unknown-linux-gnu`.
+  - Run a single test by name (all variants): `cargo test --test e2e_gauntlet test_cow_workflow --target x86_64-unknown-linux-gnu`.
+  - Run a single specific variant: `cargo test --test e2e_gauntlet "test_cow_workflow::host_overlay" --target x86_64-unknown-linux-gnu`.
+
+#### Benchmark Tests
+Benchmark tests live in `tests/e2e_bench.rs` and are tagged `#[ignore = "benchmark"]` so they are skipped during normal test runs. Run them explicitly:
+  - All benchmarks: `cargo test --test e2e_bench --target x86_64-unknown-linux-gnu -- --ignored`.
+  - Single benchmark: `cargo test --test e2e_bench test_tar_stress --target x86_64-unknown-linux-gnu -- --ignored`.
+  - Timings are printed via `.print_timings()` on the result inspector and appear in the test output.
 
 #### Gauntlet E2E Harness
-Generates 10 variants per test (host_passthru, host_bind, host_overlay, alpine_bind, alpine_overlay x no seccomp variants).
+Generates 10 variants per test (host_passthru, host_bind, host_overlay, alpine_bind, alpine_overlay × seccomp and no-seccomp variants).
+
+#### Gauntlet Tmp Dirs
+Each test run creates a timestamped temp directory under `CARGO_TARGET_TMPDIR` (typically `target/tmp/` for the test target), e.g.:
+
+```
+target/tmp/gauntlet-241130-153042-123/
+  mounts/
+    root-lower/       ← lower layer for overlay root
+    root-upper/       ← upper layer (CoW writes land here)
+    root-workdir/     ← overlay workdir
+    work-rw/          ← any extra tmp bind mounts
+  run-001/
+    mirage.log        ← mirage daemon log for this invocation
+    stdout.txt        ← captured stdout of the guest command
+    stderr.txt        ← captured stderr of the guest command
+  run-002/            ← next invocation within the same test
+    ...
+```
+
+Tmp dirs are deleted on test exit unless you call `gauntlet.with_keep_tmp_dir()` (or set `keep = true` on `GauntletTemp`). To keep them for inspection, either add that call in the test or just kill the test process mid-run.
+
+#### Logs and Debug Output
+  - Log level defaults to `info` inside the gauntlet harness. To raise it: `RUST_LOG=debug cargo test --test e2e_gauntlet`.
+  - `RUST_LOG=trace` gives full syscall-level tracing — very verbose.
+  - Each invocation writes its log to `run-NNN/mirage.log` inside the gauntlet tmp dir. The path is printed in test failure output.
+  - `stdout.txt` and `stderr.txt` (also in `run-NNN/`) capture the guest process output for every invocation.
+  - The full mirage command line (binary + all `-b` mount args) is included in failure output via `CommandResultInspector`.
+  - `RUST_BACKTRACE=1` is always set by the harness; set `RUST_BACKTRACE=full` in your shell for full backtraces.
+  - To write logs to a custom file instead: `MIRAGE_LOG_FILE=/tmp/mirage.log cargo test ...`.
+  - To disable seccomp for an entire test run: `MIRAGE_SECCOMP=0 cargo test ...`.
 
 #### Test Helper
 Binary is force-optimized (`opt-level = 2`) — spawned as subprocess.

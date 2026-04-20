@@ -45,6 +45,7 @@ fn gauntlet_test(#[case] gauntlet: Gauntlet) -> Result<(), anyhow::Error> {
 }
 
 #[apply(gauntlet_test)]
+#[ignore = "benchmark"]
 fn test_tar_stress(#[case] gauntlet: Gauntlet) -> anyhow::Result<()> {
     let alpine_tar = Path::new(gauntlet::alpine::ALPINE_TAR_PATH);
     assert!(alpine_tar.exists());
@@ -86,6 +87,7 @@ echo "tar_stress: $N parallel roundtrips OK ($FILES_A files each)"
 }
 
 #[apply(gauntlet_test)]
+#[ignore = "benchmark"]
 fn test_io_loop_read_close(#[case] gauntlet: Gauntlet) -> anyhow::Result<()> {
     let gauntlet = gauntlet.with_tmp_bind_mount("/work", MountMode::DefaultReadWrite, |bind| {
         write(bind.join("payload.bin"), vec![0u8; 1024 * 1024])?;
@@ -103,6 +105,7 @@ fn test_io_loop_read_close(#[case] gauntlet: Gauntlet) -> anyhow::Result<()> {
 }
 
 #[apply(gauntlet_test)]
+#[ignore = "benchmark"]
 fn test_mixed_io_and_nop(#[case] gauntlet: Gauntlet) -> anyhow::Result<()> {
     let gauntlet = gauntlet.with_tmp_bind_mount("/work", MountMode::DefaultReadWrite, |bind| {
         write(bind.join("payload.bin"), vec![0u8; 512 * 1024])?;
