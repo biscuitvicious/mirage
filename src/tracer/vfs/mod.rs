@@ -104,11 +104,11 @@ pub struct ResolutionResult {
     pub host_path: PathBuf,
     /// If true, the hypervisor must NOT execute the actual system call on the host. This occurs when the VFS has fully handled the operation (e.g., creating a whiteout) or when the operation targets a purely virtual path.
     pub suppress_syscall: bool,
-    /// Indicates the path exists only in the VFS's logical view (e.g., a mount point directory that doesn't exist on the host). Host syscalls on this path will inevitably fail.
-    ///
-    /// TODO: This field is only used internally by VFS for path resolution logic (symlink checking, rename blocking).
-    /// Consider making it internal-only rather than exposing it in the public ResolutionResult.
-    pub is_virtual: bool, // Path only exists in Mirage imagination
+    /// Indicates the path exists only in the VFS's logical view (e.g., a virtual ancestor mount
+    /// point directory that doesn't physically exist on the host). Host syscalls on this path will
+    /// inevitably fail. Used both internally by the VFS (symlink checking, rename blocking) and by
+    /// handlers (mkdir/chdir cwd update, stat synthesis, chown existence checks).
+    pub is_virtual: bool,
     /// Explicitly tracks whether the path was transformed by a mount (overlayfs).
     /// This is authoritative - entry handlers should use this, not compare paths.
     pub is_mount_transformed: bool,

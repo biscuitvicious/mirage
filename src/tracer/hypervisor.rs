@@ -273,7 +273,11 @@ impl Hypervisor {
                     libc::PTRACE_EVENT_EXIT => {
                         debug!("Process exiting");
 
-                        // TODO: Use this to clean up readdir sessions, etc.
+                        // Clean up readdir sessions early. They will also be cleaned up at
+                        // Reap (WaitStatus::Exited/Signaled) as a safety net, but doing it
+                        // here releases resources before the process fully exits.
+                        thread.vfs.close_readdir_sessions_for_tgid(thread.tgid);
+
                         Ok(ThreadAction::Resume)
                     }
                     libc::PTRACE_EVENT_FORK
@@ -306,7 +310,9 @@ impl Hypervisor {
                         }
                     }
                     libc::PTRACE_EVENT_VFORK_DONE => {
-                        // TODO: Does this need to be trapped?
+                        // Fires on the parent when the vforked child has exec'd or exited,
+                        // releasing the parent's suspension. No special handling needed —
+                        // the child's exec is handled separately via PTRACE_EVENT_EXEC.
                         Ok(ThreadAction::Resume)
                     }
                     _ => {

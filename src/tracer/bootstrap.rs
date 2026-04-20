@@ -640,45 +640,63 @@ impl BootstrapForkParent {
         read_fd: i32,
         child: Pid,
     ) -> Result<Option<(StartupStage, Errno)>, anyhow::Error> {
-        let mut err_buf = [0i32; 2];
+        // The pipe is O_NONBLOCK. Protocol: child writes exactly 8 bytes ([stage: i32, errno: i32])
+        // on failure before calling _exit(1). On successful execve, the write end is closed by
+        // CLOEXEC, making read() return 0.
+        //
+        // Failure modes:
+        // - bytes == 8:  startup error; decode and return it.
+        // - bytes == 0:  EOF via CLOEXEC on execve — success.
+        // - EAGAIN:      child still starting up; poll until ready or child exits.
+        // - EINTR:       signal interrupted the read; retry immediately.
+        // - 0 < bytes < 8: partial read — should not occur since 8-byte pipe writes are atomic
+        //                  (well under PIPE_BUF), but handled defensively by bailing.
+        // - other errno: unexpected fd error; bail immediately.
         let mut attempts = 0;
-
-        // TODO: Reason around the possible failure modes of this read loop;
-        // 1. Do the caught errors propagate correctly?
-        // 2. Does success propagate correctly?
-        // 3. Are there error conditions which aren't caught?
-        // 4. Are there valid workflows which are handled incorrectly?
         let startup_err = loop {
+            let mut err_buf = [0i32; 2];
             let bytes = unsafe { libc::read(read_fd, err_buf.as_mut_ptr() as *mut _, 8) };
 
             if bytes == 8 {
                 let [stage, errno] = err_buf;
-
-                let stage = StartupStage::from(stage);
-                let errno = Errno::from_raw(errno);
-
-                break Some((stage, errno));
+                break Some((StartupStage::from(stage), Errno::from_raw(errno)));
             } else if bytes == 0 {
-                break None; // SUCCESS: Pipe closed by CLOEXEC
-            } else if bytes == -1
-                && Errno::last() == Errno::EAGAIN
-                && let Ok(WaitStatus::Exited(_, _)) | Ok(WaitStatus::Signaled(_, _, _)) =
-                    waitpid(child, Some(WaitPidFlag::WNOHANG))
-            {
-                return Err(anyhow!(Errno::last()).context("Child died during startup"));
+                break None; // SUCCESS: pipe closed by CLOEXEC on execve
+            } else if bytes == -1 {
+                match Errno::last() {
+                    Errno::EINTR => continue, // interrupted by signal, retry immediately
+                    Errno::EAGAIN => {
+                        // Child still starting up. Check if it died unexpectedly.
+                        if let Ok(WaitStatus::Exited(_, _)) | Ok(WaitStatus::Signaled(_, _, _)) =
+                            waitpid(child, Some(WaitPidFlag::WNOHANG))
+                        {
+                            return Err(anyhow!("Child died during startup"));
+                        }
+
+                        attempts += 1;
+                        if attempts > 100 {
+                            let _ = kill(child, Signal::SIGKILL);
+                            let _ = waitpid(child, None); // reap to avoid zombie
+                            return Err(anyhow!("No response from child (startup timeout)"));
+                        }
+
+                        thread::sleep(Duration::from_millis(2));
+                    }
+                    other => {
+                        return Err(anyhow!(
+                            "Unexpected error reading child status pipe: {}",
+                            other
+                        ));
+                    }
+                }
+            } else {
+                // Partial read (0 < bytes < 8): shouldn't happen with atomic pipe writes,
+                // but bail rather than silently corrupt the error message.
+                return Err(anyhow!(
+                    "Partial read from child status pipe: {} of 8 bytes",
+                    bytes
+                ));
             }
-
-            attempts += 1;
-            if attempts > 100 {
-                let _ = kill(child, Signal::SIGKILL);
-
-                // Await the process so it doesn't become a zombie
-                let _ = waitpid(child, None);
-
-                return Err(anyhow!(Errno::last()).context("No response from child (timeout)"));
-            }
-
-            thread::sleep(Duration::from_millis(2));
         };
 
         unsafe { libc::close(read_fd) };
