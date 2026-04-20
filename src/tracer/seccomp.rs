@@ -536,11 +536,14 @@ mod tests {
         assert!(is_seccomp_traced_syscall(truncate));
         assert!(is_seccomp_traced_syscall(linkat));
         assert!(is_seccomp_traced_syscall(mknodat));
-        assert!(is_seccomp_traced_syscall(rename));
-        assert!(is_seccomp_traced_syscall(mkdir));
-        assert!(is_seccomp_traced_syscall(unlink));
-        assert!(is_seccomp_traced_syscall(readlink));
-        assert!(is_seccomp_traced_syscall(symlink));
+        #[cfg(target_arch = "x86_64")]
+        {
+            assert!(is_seccomp_traced_syscall(rename));
+            assert!(is_seccomp_traced_syscall(mkdir));
+            assert!(is_seccomp_traced_syscall(unlink));
+            assert!(is_seccomp_traced_syscall(readlink));
+            assert!(is_seccomp_traced_syscall(symlink));
+        }
     }
 
     #[test]
