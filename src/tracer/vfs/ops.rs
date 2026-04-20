@@ -1,0 +1,290 @@
+use std::fs::{self, File, read_dir, remove_file};
+use std::io;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+use tracing::debug;
+
+use super::{FsOp, MountEntry, MountMode, Symlinks, VFS, wh_name, wh_path};
+
+impl VFS {
+    pub fn rename(&self, cwd: &Path, old_guest: &Path, new_guest: &Path) -> io::Result<()> {
+        // 1. Block rename on mount points or their ancestors FIRST.
+        let old_is_mount =
+            self.is_path_mount_point(old_guest) || self.is_ancestor_of_mount(old_guest);
+        let new_is_mount =
+            self.is_path_mount_point(new_guest) || self.is_ancestor_of_mount(new_guest);
+        if old_is_mount || new_is_mount {
+            return Err(io::Error::from_raw_os_error(libc::EBUSY));
+        }
+
+        // 2. Resolve both paths.
+        // Resolve for old_guest with Read
+        let old_res = self.resolve(old_guest, FsOp::Read, Symlinks::Leave, cwd)?;
+        // Resolve for new_guest with Write (triggers copy-up of parent if needed)
+        let new_res = self.resolve(new_guest, FsOp::Write, Symlinks::Leave, cwd)?;
+
+        // 3. Prepare target: remove existing whiteout or file in upper if present
+        if let Some(up) = self.find_upper_mount(new_guest) {
+            let stripped = new_guest.strip_prefix(&up.guest_path).unwrap();
+            let upper_path = up.host_path.join(stripped);
+            let wh = wh_path(
+                upper_path.parent().unwrap(),
+                upper_path.file_name().unwrap(),
+            );
+            if wh.exists() {
+                let _ = remove_file(&wh);
+            }
+            // If it's a file/symlink (not a directory), remove it so rename works cleanly
+            if upper_path.exists() && !upper_path.is_dir() {
+                let _ = remove_file(&upper_path);
+            }
+        }
+
+        // 4. Check for cross-device or lower-to-upper move
+        let cross_device = {
+            let old_dev = fs::symlink_metadata(&old_res.host_path)
+                .map(|m| m.dev())
+                .unwrap_or(0);
+            let new_parent = new_res.host_path.parent().unwrap_or(&new_res.host_path);
+            let new_dev = fs::symlink_metadata(new_parent)
+                .map(|m| m.dev())
+                .unwrap_or(old_dev);
+            old_dev != new_dev
+        };
+
+        let mut source_in_upper = false;
+        if let Some(up) = self.find_upper_mount(old_guest)
+            && old_res.host_path.starts_with(&up.host_path)
+        {
+            source_in_upper = true;
+        }
+
+        if cross_device || !source_in_upper {
+            // Manual copy + delete (or whiteout)
+            let meta = fs::symlink_metadata(&old_res.host_path)?;
+            if meta.is_dir() {
+                self.copy_dir_recursive(&old_res.host_path, &new_res.host_path)?;
+                if source_in_upper {
+                    let _ = fs::remove_dir_all(&old_res.host_path);
+                }
+            } else {
+                if meta.file_type().is_symlink() {
+                    let target = fs::read_link(&old_res.host_path)?;
+                    #[cfg(unix)]
+                    std::os::unix::fs::symlink(target, &new_res.host_path)?;
+                } else {
+                    fs::copy(&old_res.host_path, &new_res.host_path)?;
+                }
+                if source_in_upper {
+                    let _ = remove_file(&old_res.host_path);
+                }
+            }
+        } else {
+            // Normal rename in Upper
+            fs::rename(&old_res.host_path, &new_res.host_path)?;
+        }
+
+        // 5. Create whiteout for the old name if it shadowed a lower layer
+        if let Some((_, stack)) = self.find_mount_stack(old_guest) {
+            let lowers: Vec<_> = stack
+                .iter()
+                .filter(|m| m.mode == MountMode::ReadOnly)
+                .collect();
+            if !lowers.is_empty() {
+                let mut found_in_lower = false;
+                if let Some(prefix) = stack.first().map(|m| &m.guest_path) {
+                    let rel = old_guest.strip_prefix(prefix).unwrap();
+                    for low in lowers {
+                        if low.host_path.join(rel).exists() {
+                            found_in_lower = true;
+                            break;
+                        }
+                    }
+                }
+                if found_in_lower && let Some(up) = self.find_upper_mount(old_guest) {
+                    let rel = old_guest.strip_prefix(&up.guest_path).unwrap();
+                    let upper_path = up.host_path.join(rel);
+                    let parent = upper_path.parent().unwrap();
+                    let name = upper_path.file_name().unwrap();
+                    let _ = fs::create_dir_all(parent);
+                    let _ = File::create(wh_path(parent, name));
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    fn copy_dir_recursive(&self, from: &Path, to: &Path) -> io::Result<()> {
+        if !to.exists() {
+            fs::create_dir_all(to)?;
+        }
+
+        for entry in read_dir(from)? {
+            let entry = entry?;
+            let file_type = entry.file_type()?;
+            let dest_path = to.join(entry.file_name());
+
+            if file_type.is_dir() {
+                self.copy_dir_recursive(&entry.path(), &dest_path)?;
+            } else {
+                fs::copy(entry.path(), &dest_path)?;
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Performs a virtual directory removal. This involves:
+    /// 1. Verifying the upper directory contains only whiteouts (is logically empty).
+    /// 2. Deleting those whiteouts.
+    /// 3. Removing the upper directory.
+    /// 4. Creating a whiteout in the parent to hide the directory from lower layers.
+    ///    Returns Ok(()) if successful, or Err(ENOTEMPTY) if real files exist.
+    pub fn rmdir_virtual(&self, cwd: &Path, guest_path: &Path) -> io::Result<()> {
+        let span = tracing::debug_span!("rmdir_virtual", path = %guest_path.display());
+        let _enter = span.enter();
+
+        #[allow(clippy::io_other_error)]
+        let resolved = self
+            .resolve(guest_path, FsOp::Write, Symlinks::Follow, cwd)
+            .map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
+
+        if !resolved.is_mount_transformed {
+            // Not in VFS, let the kernel handle it
+            #[allow(clippy::io_other_error)]
+            return Err(io::Error::new(io::ErrorKind::Other, "pass through"));
+        }
+
+        if self.is_path_mount_point(guest_path) {
+            debug!(?guest_path, "Cannot rmdir: path is a mount point");
+            return Err(io::Error::from_raw_os_error(libc::EBUSY));
+        }
+
+        // 1. Find the upper layer path (deepest matching RW mount)
+        let mut best_match: Option<(&MountEntry, PathBuf)> = None;
+
+        for m in &self.mounts {
+            if m.mode == MountMode::ReadWrite
+                && let Ok(sub) = guest_path.strip_prefix(&m.guest_path)
+            {
+                let candidate = m.host_path.join(sub);
+                match &best_match {
+                    None => best_match = Some((m, candidate)),
+                    Some((best_m, _)) => {
+                        // Select deepest match
+                        if m.guest_path.components().count()
+                            > best_m.guest_path.components().count()
+                        {
+                            best_match = Some((m, candidate));
+                        }
+                    }
+                }
+            }
+        }
+
+        let (best_mount, upper_path) = if let Some((m, path)) = best_match {
+            (m, path)
+        } else {
+            return Err(io::Error::from_raw_os_error(libc::EACCES));
+        };
+
+        if !upper_path.exists() {
+            // If it doesn't exist in upper, we can just jump to whiteout creation
+            debug!(
+                ?upper_path,
+                "rmdir_virtual: upper path doesn't exist, skipping scan"
+            );
+        } else if !upper_path.is_dir() {
+            debug!(?upper_path, "rmdir_virtual: upper path is not a directory");
+            return Err(io::Error::from_raw_os_error(libc::ENOTDIR));
+        } else {
+            // 2. Scan upper directory to fail if real files exist
+            //    and collect whiteouts to delete.
+            let mut whiteouts_to_delete = Vec::new();
+
+            for entry in read_dir(&upper_path)? {
+                let entry = entry?;
+                let name = entry.file_name().to_string_lossy().into_owned();
+
+                if name == "." || name == ".." {
+                    continue;
+                }
+
+                if let Some(_stripped) = name.strip_prefix(".wh.") {
+                    // This includes standard whiteouts and .wh..wh..opq
+                    whiteouts_to_delete.push(entry.path());
+                } else if name.starts_with(".mirage_") {
+                    // Internal transient files should also be cleaned up
+                    whiteouts_to_delete.push(entry.path());
+                } else {
+                    // Start of non-whiteout file -> Directory not empty!
+                    debug!(?name, path = ?upper_path, "rmdir_virtual: directory not empty (found real file)");
+                    return Err(io::Error::from_raw_os_error(libc::ENOTEMPTY));
+                }
+            }
+
+            // 3. Delete all whiteouts / internal files
+            for wh in whiteouts_to_delete {
+                debug!(?wh, "rmdir_virtual: cleaning up internal/whiteout file");
+                remove_file(wh)?;
+            }
+
+            // 4. Remove the now-empty upper directory
+            debug!(path = ?upper_path, "rmdir_virtual: removing upper directory");
+            fs::remove_dir(&upper_path)?;
+        }
+
+        // 5. Create whiteout for the directory itself in the parent
+        // Only create whiteout if the directory existed in the lower layer (i.e., it was shadowing something).
+        // If the directory was created entirely in upper (never existed in lower), no whiteout is needed.
+        if let Some(parent_guest) = guest_path.parent() {
+            // Resolve parent with Write intent to trigger copy-up if needed
+            let parent_res = self.resolve(parent_guest, FsOp::Write, Symlinks::Follow, cwd)?;
+
+            if let Some(dirname) = guest_path.file_name() {
+                // Check if this directory existed in any lower layer (any mount that
+                // appears before the best match in the stack). If it shadows something
+                // in a lower layer, a whiteout must be created.
+                let mut exists_in_lower = false;
+                for m in &self.mounts {
+                    // Skip the best match itself and any mounts after it
+                    if std::ptr::eq(m, best_mount) {
+                        break;
+                    }
+                    if let Ok(sub) = guest_path.strip_prefix(&m.guest_path) {
+                        let lower_path = m.host_path.join(sub);
+                        if lower_path.is_dir() {
+                            exists_in_lower = true;
+                            debug!(
+                                ?guest_path,
+                                ?lower_path,
+                                "rmdir_virtual: directory exists in lower, will create whiteout"
+                            );
+                            break;
+                        }
+                    }
+                }
+
+                if exists_in_lower {
+                    let _ = Self::atomic_create_in_upper(
+                        &parent_res.host_path,
+                        &wh_name(dirname),
+                        &super::resolve::next_staging_id().to_string(),
+                        |staging_path| {
+                            File::create(staging_path)?;
+                            Ok(())
+                        },
+                    )?;
+                } else {
+                    debug!(
+                        ?guest_path,
+                        "rmdir_virtual: directory never existed in lower, skipping whiteout"
+                    );
+                }
+            }
+        }
+
+        Ok(())
+    }
+}

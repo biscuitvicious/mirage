@@ -195,7 +195,8 @@ impl VFS {
                 let mut res = self.resolve_prefix(&resolved_guest, guest_path, first_op, ctx);
 
                 // If we used Read but needed Write/Delete/etc, check if we need to upgrade.
-                let mut cached_file_type = res.as_ref().ok().and_then(|r| r.file_type);
+                let mut cached_file_type: Option<fs::FileType> =
+                    res.as_ref().ok().and_then(|r| r.file_type);
                 if is_last && symlinks == Symlinks::Follow && op != FsOp::Read {
                     let needs_upgrade = match &res {
                         Ok(r) => match cached_file_type {
