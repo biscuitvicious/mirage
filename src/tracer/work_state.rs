@@ -33,8 +33,10 @@ pub struct WorkState {
     /// Consumed via `.take()` at syscall exit.
     pub last_entry_stop: Option<LastEntryStop>,
 
-    /// Tracks temporary host paths created for reified magic links during execve,
-    /// to be deleted on exit/success.
+    /// Temporary host-side copies of magic-link targets (e.g. `/proc/PID/fd/N`) created
+    /// during execve so the kernel has a real path to execute. Kept for the lifetime of the
+    /// thread: ELF binaries are already mapped by `PTRACE_EVENT_EXEC`, but script interpreters
+    /// open the file *after* exec returns, so there is no safe earlier drop point.
     pub pending_reified_paths: Vec<TempPath>,
 
     /// Pending mmap injection. Set when registers are overwritten with mmap, cleared at exit.
