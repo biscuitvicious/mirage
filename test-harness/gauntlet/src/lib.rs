@@ -73,7 +73,7 @@ pub struct GauntletTemp {
     keep: bool,
     tmp_dir: TempDir,
     identity_mnt_dir_name_builder: FixedWidthCounter,
-    run_dir_name_builder: FixedWidthCounter,
+    run_name_builder: FixedWidthCounter,
 }
 
 impl Drop for GauntletTemp {
@@ -103,7 +103,7 @@ impl GauntletTemp {
                 format!("Failed to create temp dir in '{}'", &env.tmp_dir.display())
             })?;
 
-        let run_dir_name_builder = FixedWidthCounter::new("run", "", 3);
+        let run_name_builder = FixedWidthCounter::new("run", "", 3);
 
         let identity_mnt_dir_name_builder = FixedWidthCounter::new("identity", "", 3);
 
@@ -114,7 +114,7 @@ impl GauntletTemp {
             keep: false,
             tmp_dir,
             identity_mnt_dir_name_builder,
-            run_dir_name_builder,
+            run_name_builder,
         })
     }
 
@@ -157,10 +157,10 @@ impl GauntletTemp {
         self.create_mnt_dir(self.identity_mnt_dir_name_builder.next())
     }
 
-    fn create_run_dir(&self) -> PathBuf {
-        let run_dir = &self.create_dir(self.run_dir_name_builder.next());
+    fn run_file_base_path(&self) -> PathBuf {
+        let path = self.tmp_dir.path().join(self.run_name_builder.next());
 
-        self.base_dir.relativize(run_dir)
+        self.base_dir.relativize(path)
     }
 }
 

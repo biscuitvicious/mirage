@@ -32,10 +32,11 @@ struct ExecutionResult {
 
 impl<'a> CommandInvocation<'a> {
     pub fn run(self, exec: Exec<'a>) -> CommandStatusInspector<'a> {
-        let run_tmp_dir = self.tmp_dir.create_run_dir();
+        let run_file_base_path = self.tmp_dir.run_file_base_path();
+
         let bin = self.mirage_cmd_path.to_owned();
         let args = self.build_cmd_args(&exec);
-        let default_log_path = run_tmp_dir.join("mirage.log");
+        let default_log_path = run_file_base_path.with_added_extension("log");
         let env = self.build_cmd_env_vars(&exec, default_log_path);
 
         let config = ExecutionConfig {
@@ -54,13 +55,13 @@ impl<'a> CommandInvocation<'a> {
             .with_context(|| format!("Failed to start {}", config.bin.display()))
             .unwrap();
 
-        let stdout_path = run_tmp_dir.join("stdout.txt");
+        let stdout_path = run_file_base_path.with_added_extension("out");
         File::create(&stdout_path)
             .expect("Should create stdout file")
             .write_all(&output.stdout)
             .expect("Should write stdout contents");
 
-        let stderr_path = run_tmp_dir.join("stderr.txt");
+        let stderr_path = run_file_base_path.with_added_extension("err");
         File::create(&stderr_path)
             .expect("Should create stderr file")
             .write_all(&output.stderr)
