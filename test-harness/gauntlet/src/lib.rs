@@ -169,7 +169,6 @@ pub struct Gauntlet<'a> {
     pub mounts: Vec<Mount>,
     pub tmp: GauntletTemp,
     pub env: &'a GauntletEnv,
-    pub lazytail_name: Option<String>,
     pub envs: HashMap<String, String>,
 }
 
@@ -188,14 +187,8 @@ impl<'a> Gauntlet<'a> {
             mounts: Vec::new(),
             tmp,
             env,
-            lazytail_name: None,
             envs: HashMap::new(),
         }
-    }
-
-    pub fn with_lazytail(mut self, name: impl Into<String>) -> Self {
-        self.lazytail_name = Some(name.into());
-        self
     }
 
     pub fn without_seccomp(self) -> Self {
@@ -751,7 +744,6 @@ https://dl-cdn.alpinelinux.org/alpine/v3.23/community
             tmp_dir: &self.tmp,
             mirage_cmd_path: self.env.mirage_cmd_path.clone(),
             mounts: self.mounts.clone(),
-            lazytail_name: self.lazytail_name.clone(),
             envs: self.envs.clone(),
         }
     }

@@ -13,7 +13,6 @@ pub struct CommandInvocation<'a> {
     pub tmp_dir: &'a GauntletTemp,
     pub mirage_cmd_path: PathBuf,
     pub mounts: Vec<Mount>,
-    pub lazytail_name: Option<String>,
     pub envs: HashMap<String, String>,
 }
 
