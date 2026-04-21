@@ -215,16 +215,18 @@ impl<'a> OutputContent<'a> {
                     let available = reader
                         .fill_buf()
                         .with_context(|| "failed to fill discard buffer")?;
+
                     if available.is_empty() {
                         break;
                     }
+
                     if let Some(pos) = available.iter().position(|&b| b == b'\n') {
                         reader.consume(pos + 1);
                         break;
-                    } else {
-                        let len = available.len();
-                        reader.consume(len);
                     }
+
+                    let len = available.len();
+                    reader.consume(len);
                 }
             }
 
@@ -423,6 +425,7 @@ pub struct CommandResultInspector<'a> {
     pub exit_code: Option<i32>,
     pub stdout: OutputInspector,
     pub stderr: OutputInspector,
+    pub log: OutputInspector,
 }
 
 impl Display for CommandResultInspector<'_> {
@@ -434,7 +437,7 @@ impl Display for CommandResultInspector<'_> {
             truncate(self.format_command_line(), Self::MAX_CMD_LENGTH, "..."),
             self.stdout,
             self.stderr,
-            self.log_inspector(),
+            self.log,
         )
     }
 }
@@ -443,15 +446,6 @@ impl<'a> CommandResultInspector<'a> {
     const MAX_SUB_CMD_LENGTH: usize = 100;
     const MAX_SUB_ARG_LENGTH: usize = 50;
     const MAX_CMD_LENGTH: usize = 1000;
-
-    fn log_inspector(&self) -> OutputInspector {
-        let log_path = self
-            .envs
-            .get("MIRAGE_LOG_FILE")
-            .map(PathBuf::from)
-            .expect("MIRAGE_LOG_FILE should be present in envs");
-        OutputInspector::new("LOG", log_path)
-    }
 
     fn bin_filename(&self) -> String {
         self.bin
@@ -540,9 +534,8 @@ impl<'a> CommandResultInspector<'a> {
     where
         F: for<'b> FnOnce(OutputCheck<'b>) -> OutputCheck<'b>,
     {
-        let inspector = self.log_inspector();
         let check = OutputCheck {
-            output: &inspector,
+            output: &self.log,
             failure: None,
         };
 
@@ -595,7 +588,7 @@ impl<'a> CommandResultInspector<'a> {
     }
 
     pub fn print_timings(&self) -> &Self {
-        for line in self.log_inspector().read_lines_ok() {
+        for line in self.log.read_lines_ok() {
             if let Some(pos) = line.find("[bench] ") {
                 eprintln!(
                     "  [{}] {}",
@@ -665,8 +658,8 @@ impl Display for OutputInspector {
 }
 
 impl OutputInspector {
-    pub const PAGE_SIZE: usize = 30;
-    pub const MAX_LINE_LENGTH: usize = 1024;
+    pub const PAGE_SIZE: usize = 20;
+    pub const MAX_LINE_LENGTH: usize = 512;
 
     pub fn new(label: impl Into<String>, path: impl Into<PathBuf>) -> Self {
         Self {

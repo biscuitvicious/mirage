@@ -24,8 +24,9 @@ struct ExecutionConfig<'a> {
 }
 
 struct ExecutionResult {
-    stdout_path: PathBuf,
-    stderr_path: PathBuf,
+    out_path: PathBuf,
+    err_path: PathBuf,
+    log_path: PathBuf,
     exit_code: Option<i32>,
 }
 
@@ -54,21 +55,28 @@ impl<'a> CommandInvocation<'a> {
             .with_context(|| format!("Failed to start {}", config.bin.display()))
             .unwrap();
 
-        let stdout_path = run_file_base_path.with_added_extension("out");
-        File::create(&stdout_path)
+        let out_path = run_file_base_path.with_added_extension("stdout");
+        File::create(&out_path)
             .expect("Should create stdout file")
             .write_all(&output.stdout)
             .expect("Should write stdout contents");
 
-        let stderr_path = run_file_base_path.with_added_extension("err");
-        File::create(&stderr_path)
+        let err_path = run_file_base_path.with_added_extension("stderr");
+        File::create(&err_path)
             .expect("Should create stderr file")
             .write_all(&output.stderr)
             .expect("Should write stderr contents");
 
+        let log_path = config
+            .env
+            .get("MIRAGE_LOG_FILE")
+            .map(PathBuf::from)
+            .expect("MIRAGE_LOG_FILE should be present in envs");
+
         let result = ExecutionResult {
-            stdout_path,
-            stderr_path,
+            out_path,
+            err_path,
+            log_path,
             exit_code: output.status.code(),
         };
 
@@ -135,8 +143,9 @@ impl<'a> CommandInvocation<'a> {
             args: config.args,
             exec: config.exec,
             exit_code: result.exit_code,
-            stdout: OutputInspector::new("STDOUT", result.stdout_path),
-            stderr: OutputInspector::new("STDERR", result.stderr_path),
+            stdout: OutputInspector::new("OUT", result.out_path),
+            stderr: OutputInspector::new("ERR", result.err_path),
+            log: OutputInspector::new("LOG", result.log_path),
         };
 
         CommandStatusInspector {
