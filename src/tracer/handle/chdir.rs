@@ -1,5 +1,6 @@
-use std::{ops::ControlFlow, path::Path};
+use std::ops::ControlFlow;
 
+use crate::registry::SyscallPaths;
 use crate::registry::generated::Sysnr;
 use anyhow::{Context, Result};
 use tracing::{debug, info, warn};
@@ -9,23 +10,20 @@ use crate::tracer::{
 };
 
 pub fn track_entry(thread: &TracedThread, syscall: &mut CurrentSyscall) {
-    let Some(auto_resolve) = AutoResolvePath::of(Sysnr::chdir) else {
+    if AutoResolvePath::of(Sysnr::chdir).is_none() {
         return;
-    };
+    }
 
-    let path_ptr = syscall.args[auto_resolve.path];
-    if path_ptr != 0
-        && let Ok(path_str) = thread.tracee.memory.read_string(path_ptr)
+    if let Ok(SyscallPaths::Single(p)) =
+        crate::registry::GLOBAL_REGISTRY.paths(syscall.no, &syscall.args, &thread.tracee)
+        && let Some(path_str) = p.path
     {
-        match super::path::resolve_guest_path(thread, &path_str, None) {
+        match super::path::resolve_guest_path(thread, &path_str, p.dirfd) {
             Ok(guest_path) => {
                 syscall.tracked.chdir_guest_path = Some(guest_path);
             }
             Err(e) => {
-                warn!(
-                    "Failed to resolve guest path for chdir ({}): {}",
-                    path_str, e
-                );
+                warn!(path = ?path_str, dirfd = ?p.dirfd, error = %e, "Failed to resolve guest path for chdir");
             }
         }
     }
@@ -35,17 +33,17 @@ pub fn virtual_ancestor_entry(
     thread: &mut TracedThread,
     syscall: &mut CurrentSyscall,
 ) -> Result<ControlFlow<()>> {
-    let path_ptr = syscall.args[0];
-    if path_ptr == 0 {
-        return Ok(ControlFlow::Continue(()));
-    }
-
-    let Ok(path_str) = thread.tracee.memory.read_string(path_ptr) else {
-        return Ok(ControlFlow::Continue(()));
+    let paths =
+        crate::registry::GLOBAL_REGISTRY.paths(syscall.no, &syscall.args, &thread.tracee)?;
+    let path = match paths {
+        SyscallPaths::Single(p) => match p.path {
+            Some(path) => path,
+            None => return Ok(ControlFlow::Continue(())),
+        },
+        _ => return Ok(ControlFlow::Continue(())),
     };
 
-    let path = Path::new(&path_str);
-    if !thread.vfs.is_virtual_ancestor(path) {
+    if !thread.vfs.is_virtual_ancestor(&path) {
         return Ok(ControlFlow::Continue(()));
     }
 
@@ -55,7 +53,7 @@ pub fn virtual_ancestor_entry(
     drop(env);
     syscall.tracked.chdir_guest_path = None;
 
-    debug!(path = ?path, "CHDIR: Suppressing chdir to virtual ancestor");
+    debug!(?path, "CHDIR: Suppressing chdir to virtual ancestor");
 
     super::suppress(thread, syscall, Ok(0))?;
     Ok(ControlFlow::Break(()))

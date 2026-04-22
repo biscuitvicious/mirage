@@ -38,13 +38,12 @@ pub fn syscall_entry_stop(thread: &mut TracedThread, syscall: &mut CurrentSyscal
     let span = debug_span!("entry stop", pid = %thread.pid, sysno = %syscall.no);
     let _ = span.enter();
 
-    // TODO: re-enable once registry-based path resolution is wired up incrementally
-    // Perform universal decoding
-    // if let Ok(decoded) =
-    //     crate::registry::GLOBAL_REGISTRY.decode(syscall.no, &syscall.args, &thread.tracee)
-    // {
-    //     syscall.decoded = decoded;
-    // }
+    // Perform universal decoding (uses syscall.args from PTRACE_GET_SYSCALL_INFO)
+    if let Ok(decoded) =
+        crate::registry::GLOBAL_REGISTRY.decode(syscall.no, &syscall.args, &thread.tracee)
+    {
+        syscall.decoded = decoded;
+    }
 
     if scratch::scratch_alloc(thread, syscall)?.is_break() {
         return Ok(());

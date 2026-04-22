@@ -1,5 +1,3 @@
-use std::path::PathBuf;
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Direction {
     In,
@@ -21,7 +19,11 @@ pub enum ArgKind {
     Fd { kind: FdKind, optional: bool },
 
     /// A pointer to a string (usually a path).
-    PathPtr { direction: Direction },
+    PathPtr {
+        direction: Direction,
+        /// Index of the argument that specifies the directory FD for this path, if any.
+        dirfd_arg_idx: Option<usize>,
+    },
 
     /// A pointer to a data buffer.
     Buffer {
@@ -59,17 +61,77 @@ pub enum RetType {
     Void,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SyscallPathDef {
+    pub path_idx: usize,
+    pub dirfd_idx: Option<usize>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PathRelation {
+    None,
+    Single(SyscallPathDef),
+    SourceTarget {
+        src: SyscallPathDef,
+        dst: SyscallPathDef,
+    },
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct SyscallDef {
     pub name: &'static str,
     pub args: &'static [ArgDef],
     pub ret: RetType,
+    pub paths: PathRelation,
+}
+
+impl SyscallDef {
+    /// Returns the index of the first argument that is a path pointer.
+    pub fn path_arg_find(&self) -> Option<usize> {
+        match self.paths {
+            PathRelation::None => None,
+            PathRelation::Single(p) => Some(p.path_idx),
+            PathRelation::SourceTarget { src, .. } => Some(src.path_idx),
+        }
+    }
+
+    /// Returns the index of the first argument that is a directory file descriptor.
+    pub fn dirfd_arg_find(&self) -> Option<usize> {
+        match self.paths {
+            PathRelation::None => None,
+            PathRelation::Single(p) => p.dirfd_idx,
+            PathRelation::SourceTarget { src, .. } => src.dirfd_idx,
+        }
+    }
+}
+
+/// A structured representation of a syscall path argument and its associated directory FD.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SyscallPath {
+    pub path: Option<std::path::PathBuf>,
+    pub dirfd: Option<i32>,
+    pub arg_idx: usize,
+}
+
+impl AsRef<std::path::Path> for SyscallPath {
+    fn as_ref(&self) -> &std::path::Path {
+        self.path
+            .as_deref()
+            .expect("AsRef called on NULL SyscallPath")
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SyscallPaths {
+    None,
+    Single(SyscallPath),
+    SourceTarget { src: SyscallPath, dst: SyscallPath },
 }
 
 #[derive(Debug, Clone)]
 pub enum DecodedArg {
     Fd(i32),
-    Path(PathBuf),
+    Path(SyscallPath),
     Buffer {
         direction: Direction,
         data: Vec<u8>,

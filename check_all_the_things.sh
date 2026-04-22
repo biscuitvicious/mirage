@@ -44,13 +44,15 @@ echo "============> FORMAT <============"
 
 if [ "$fmt_mode" == "fix" ]; then
     cargo fmt --all
-elif [ "$fmt_mode" == "no" ]; then
+fi
+
+if [ "$fmt_mode" == "no" ]; then
     cargo fmt --all -- --check || true
 else
     cargo fmt --all -- --check
 fi
 
-echo "FMT OK!"
+echo "============> FORMAT: OK! <============"
 
 
 # 2. Clippy handling
@@ -69,7 +71,9 @@ if [ "$clippy_mode" == "fix" ]; then
         --workspace \
         "${TARGETS[@]}" \
         -- -D warnings
-elif [ "$clippy_mode" == "no" ]; then
+fi
+
+if [ "$clippy_mode" == "no" ]; then
     # Run without -D warnings and use || true so it doesn't halt the script
     cargo clippy --no-deps \
         --all-targets \
@@ -84,6 +88,8 @@ else
         -- -D warnings
 fi
 
+echo "============> CLIPPY: OK! <============"
+
 if [ "$no_build" = true ]; then
     exit 0
 fi
@@ -92,23 +98,23 @@ fi
 # 3. Standard check, build and test suite (always fatal on error) -- per target
 echo "============> CHECK / BUILD / TEST <============"
 
-echo "============> X86_64_GNU <============"
+echo "============> X86_64_LINUX_GNU <============"
 cargo check --workspace --target x86_64-unknown-linux-gnu
 cargo build --workspace --target x86_64-unknown-linux-gnu
 cargo test --workspace --lib --bins --target x86_64-unknown-linux-gnu
 cargo test --workspace --tests --target x86_64-unknown-linux-gnu
 
-echo "============> AARCH64_MUSL <============"
+echo "============> AARCH64_LINUX_MUSL <============"
 cargo check --workspace --target aarch64-unknown-linux-musl
 cargo build --workspace --target aarch64-unknown-linux-musl
 cargo test --workspace --lib --bins --target aarch64-unknown-linux-musl
 
-echo "============> AARCH64_ANDROID <============"
+echo "============> AARCH64_LINUX_ANDROID <============"
 cargo check --workspace --target aarch64-linux-android
 cargo build --workspace --target aarch64-linux-android
 cargo test --workspace --no-run --target aarch64-linux-android
 
-echo "============> X86_64_MUSL <============"
+echo "============> X86_64_LINUX_MUSL <============"
 cargo check --workspace --target x86_64-unknown-linux-musl
 cargo build --workspace --target x86_64-unknown-linux-musl
 cargo test --workspace --lib --bins --target x86_64-unknown-linux-musl

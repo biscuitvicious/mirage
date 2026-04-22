@@ -9,7 +9,7 @@ use crate::tracee::registers::EntryStop;
 use crate::tracer::{thread::TracedThread, work_state::CurrentSyscall};
 
 pub fn handle_rmdir(thread: &mut TracedThread, syscall: &mut CurrentSyscall) -> Result<()> {
-    let Some(rewrite) = &syscall.tracked.path_rewrite else {
+    let Some(rewrite) = syscall.tracked.path_rewrites.first() else {
         return Ok(());
     };
 

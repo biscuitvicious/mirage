@@ -143,7 +143,7 @@ pub struct TrackedSyscallState {
     pub suppression: Option<SyscallSuppression>,
 
     /// Records path argument rewrites from syscall entry for use by exit handlers.
-    pub path_rewrite: Option<PathRewrite>,
+    pub path_rewrites: Vec<PathRewrite>,
 
     /// Scratch allocations made for the current syscall, kept alive until exit.
     pub scratch_allocations: HashSet<ScratchAllocation>,

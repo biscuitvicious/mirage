@@ -517,12 +517,21 @@ fn emit_rust_def(out: &mut String, sys: &SyzSyscall) -> Result<()> {
     writeln!(out, "    name: \"{}\",", sys.name)?;
     writeln!(out, "    args: &[")?;
 
-    for arg in &sys.args {
-        let kind = map_kind(arg, &sys.args);
+    let mut path_indices = Vec::new();
+    for (i, _) in sys.args.iter().enumerate() {
+        let kind = map_kind(i, &sys.args);
+        if kind.contains("ArgKind::PathPtr") {
+            let dirfd_idx = if i > 0 && sys.args[i - 1].base_type == "fd_dir" {
+                Some(i - 1)
+            } else {
+                None
+            };
+            path_indices.push((i, dirfd_idx));
+        }
         writeln!(
             out,
             "        ArgDef {{ name: \"{}\", kind: {} }},",
-            arg.name, kind
+            sys.args[i].name, kind
         )?;
     }
 
@@ -533,12 +542,27 @@ fn emit_rust_def(out: &mut String, sys: &SyzSyscall) -> Result<()> {
         _ => "RetType::Int",
     };
     writeln!(out, "    ret: {},", ret)?;
+
+    let paths_str = match path_indices.len() {
+        0 => "PathRelation::None".to_string(),
+        1 => format!(
+            "PathRelation::Single(SyscallPathDef {{ path_idx: {}, dirfd_idx: {:?} }})",
+            path_indices[0].0, path_indices[0].1
+        ),
+        _ => format!(
+            "PathRelation::SourceTarget {{ src: SyscallPathDef {{ path_idx: {}, dirfd_idx: {:?} }}, dst: SyscallPathDef {{ path_idx: {}, dirfd_idx: {:?} }} }}",
+            path_indices[0].0, path_indices[0].1,
+            path_indices[1].0, path_indices[1].1
+        ),
+    };
+    writeln!(out, "    paths: {},", paths_str)?;
     writeln!(out, "}};")?;
     writeln!(out)?;
     Ok(())
 }
 
-fn map_kind(arg: &SyzArg, all_args: &[SyzArg]) -> String {
+fn map_kind(arg_idx: usize, all_args: &[SyzArg]) -> String {
+    let arg = &all_args[arg_idx];
     match arg.base_type.as_str() {
         "fd" | "fd_dir" => {
             let kind = if arg.base_type == "fd_dir" {
@@ -563,7 +587,15 @@ fn map_kind(arg: &SyzArg, all_args: &[SyzArg]) -> String {
                 arg.base_type == "string" || arg.sub_types.iter().any(|s| s.starts_with("string["));
 
             if is_path || is_string_base {
-                format!("ArgKind::PathPtr {{ direction: {} }}", dir)
+                let dirfd_arg_idx = if arg_idx > 0 && all_args[arg_idx - 1].base_type == "fd_dir" {
+                    format!("Some({})", arg_idx - 1)
+                } else {
+                    "None".to_string()
+                };
+                format!(
+                    "ArgKind::PathPtr {{ direction: {}, dirfd_arg_idx: {} }}",
+                    dir, dirfd_arg_idx
+                )
             } else {
                 let struct_name = arg
                     .sub_types

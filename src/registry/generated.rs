@@ -2358,6 +2358,7 @@ pub static OPEN: SyscallDef = SyscallDef {
             name: "file",
             kind: ArgKind::PathPtr {
                 direction: Direction::In,
+                dirfd_arg_idx: None,
             },
         },
         ArgDef {
@@ -2374,6 +2375,10 @@ pub static OPEN: SyscallDef = SyscallDef {
         },
     ],
     ret: RetType::Void,
+    paths: PathRelation::Single(SyscallPathDef {
+        path_idx: 0,
+        dirfd_idx: None,
+    }),
 };
 
 pub static OPENAT: SyscallDef = SyscallDef {
@@ -2390,6 +2395,7 @@ pub static OPENAT: SyscallDef = SyscallDef {
             name: "file",
             kind: ArgKind::PathPtr {
                 direction: Direction::In,
+                dirfd_arg_idx: Some(0),
             },
         },
         ArgDef {
@@ -2406,6 +2412,10 @@ pub static OPENAT: SyscallDef = SyscallDef {
         },
     ],
     ret: RetType::Fd,
+    paths: PathRelation::Single(SyscallPathDef {
+        path_idx: 1,
+        dirfd_idx: Some(0),
+    }),
 };
 
 pub static OPENAT2: SyscallDef = SyscallDef {
@@ -2422,6 +2432,7 @@ pub static OPENAT2: SyscallDef = SyscallDef {
             name: "file",
             kind: ArgKind::PathPtr {
                 direction: Direction::In,
+                dirfd_arg_idx: Some(0),
             },
         },
         ArgDef {
@@ -2437,6 +2448,10 @@ pub static OPENAT2: SyscallDef = SyscallDef {
         },
     ],
     ret: RetType::Fd,
+    paths: PathRelation::Single(SyscallPathDef {
+        path_idx: 1,
+        dirfd_idx: Some(0),
+    }),
 };
 
 pub static CREAT: SyscallDef = SyscallDef {
@@ -2446,6 +2461,7 @@ pub static CREAT: SyscallDef = SyscallDef {
             name: "file",
             kind: ArgKind::PathPtr {
                 direction: Direction::In,
+                dirfd_arg_idx: None,
             },
         },
         ArgDef {
@@ -2456,6 +2472,10 @@ pub static CREAT: SyscallDef = SyscallDef {
         },
     ],
     ret: RetType::Fd,
+    paths: PathRelation::Single(SyscallPathDef {
+        path_idx: 0,
+        dirfd_idx: None,
+    }),
 };
 
 pub static CLOSE: SyscallDef = SyscallDef {
@@ -2468,6 +2488,7 @@ pub static CLOSE: SyscallDef = SyscallDef {
         },
     }],
     ret: RetType::Void,
+    paths: PathRelation::None,
 };
 
 pub static READ: SyscallDef = SyscallDef {
@@ -2493,6 +2514,7 @@ pub static READ: SyscallDef = SyscallDef {
         },
     ],
     ret: RetType::Void,
+    paths: PathRelation::None,
 };
 
 pub static PREAD64: SyscallDef = SyscallDef {
@@ -2522,6 +2544,7 @@ pub static PREAD64: SyscallDef = SyscallDef {
         },
     ],
     ret: RetType::Void,
+    paths: PathRelation::None,
 };
 
 pub static READV: SyscallDef = SyscallDef {
@@ -2547,6 +2570,7 @@ pub static READV: SyscallDef = SyscallDef {
         },
     ],
     ret: RetType::Void,
+    paths: PathRelation::None,
 };
 
 pub static PREADV: SyscallDef = SyscallDef {
@@ -2580,6 +2604,7 @@ pub static PREADV: SyscallDef = SyscallDef {
         },
     ],
     ret: RetType::Void,
+    paths: PathRelation::None,
 };
 
 pub static PREADV2: SyscallDef = SyscallDef {
@@ -2619,6 +2644,7 @@ pub static PREADV2: SyscallDef = SyscallDef {
         },
     ],
     ret: RetType::Void,
+    paths: PathRelation::None,
 };
 
 pub static WRITE: SyscallDef = SyscallDef {
@@ -2644,6 +2670,7 @@ pub static WRITE: SyscallDef = SyscallDef {
         },
     ],
     ret: RetType::Void,
+    paths: PathRelation::None,
 };
 
 pub static PWRITE64: SyscallDef = SyscallDef {
@@ -2673,6 +2700,7 @@ pub static PWRITE64: SyscallDef = SyscallDef {
         },
     ],
     ret: RetType::Void,
+    paths: PathRelation::None,
 };
 
 pub static WRITEV: SyscallDef = SyscallDef {
@@ -2698,6 +2726,7 @@ pub static WRITEV: SyscallDef = SyscallDef {
         },
     ],
     ret: RetType::Void,
+    paths: PathRelation::None,
 };
 
 pub static PWRITEV: SyscallDef = SyscallDef {
@@ -2731,6 +2760,7 @@ pub static PWRITEV: SyscallDef = SyscallDef {
         },
     ],
     ret: RetType::Void,
+    paths: PathRelation::None,
 };
 
 pub static PWRITEV2: SyscallDef = SyscallDef {
@@ -2770,6 +2800,7 @@ pub static PWRITEV2: SyscallDef = SyscallDef {
         },
     ],
     ret: RetType::Void,
+    paths: PathRelation::None,
 };
 
 pub static LSEEK: SyscallDef = SyscallDef {
@@ -2794,6 +2825,7 @@ pub static LSEEK: SyscallDef = SyscallDef {
         },
     ],
     ret: RetType::Void,
+    paths: PathRelation::None,
 };
 
 pub static COPY_FILE_RANGE: SyscallDef = SyscallDef {
@@ -2839,6 +2871,7 @@ pub static COPY_FILE_RANGE: SyscallDef = SyscallDef {
         },
     ],
     ret: RetType::Void,
+    paths: PathRelation::None,
 };
 
 pub static DUP: SyscallDef = SyscallDef {
@@ -2851,6 +2884,7 @@ pub static DUP: SyscallDef = SyscallDef {
         },
     }],
     ret: RetType::Fd,
+    paths: PathRelation::None,
 };
 
 pub static DUP2: SyscallDef = SyscallDef {
@@ -2872,6 +2906,7 @@ pub static DUP2: SyscallDef = SyscallDef {
         },
     ],
     ret: RetType::Fd,
+    paths: PathRelation::None,
 };
 
 pub static DUP3: SyscallDef = SyscallDef {
@@ -2899,6 +2934,7 @@ pub static DUP3: SyscallDef = SyscallDef {
         },
     ],
     ret: RetType::Fd,
+    paths: PathRelation::None,
 };
 
 pub static PIPE: SyscallDef = SyscallDef {
@@ -2911,6 +2947,7 @@ pub static PIPE: SyscallDef = SyscallDef {
         },
     }],
     ret: RetType::Void,
+    paths: PathRelation::None,
 };
 
 pub static PIPE2: SyscallDef = SyscallDef {
@@ -2931,6 +2968,7 @@ pub static PIPE2: SyscallDef = SyscallDef {
         },
     ],
     ret: RetType::Void,
+    paths: PathRelation::None,
 };
 
 pub static TEE: SyscallDef = SyscallDef {
@@ -2962,6 +3000,7 @@ pub static TEE: SyscallDef = SyscallDef {
         },
     ],
     ret: RetType::Void,
+    paths: PathRelation::None,
 };
 
 pub static SPLICE: SyscallDef = SyscallDef {
@@ -3007,6 +3046,7 @@ pub static SPLICE: SyscallDef = SyscallDef {
         },
     ],
     ret: RetType::Void,
+    paths: PathRelation::None,
 };
 
 pub static VMSPLICE: SyscallDef = SyscallDef {
@@ -3038,6 +3078,7 @@ pub static VMSPLICE: SyscallDef = SyscallDef {
         },
     ],
     ret: RetType::Void,
+    paths: PathRelation::None,
 };
 
 pub static SENDFILE: SyscallDef = SyscallDef {
@@ -3070,6 +3111,7 @@ pub static SENDFILE: SyscallDef = SyscallDef {
         },
     ],
     ret: RetType::Void,
+    paths: PathRelation::None,
 };
 
 pub static STAT: SyscallDef = SyscallDef {
@@ -3079,6 +3121,7 @@ pub static STAT: SyscallDef = SyscallDef {
             name: "file",
             kind: ArgKind::PathPtr {
                 direction: Direction::In,
+                dirfd_arg_idx: None,
             },
         },
         ArgDef {
@@ -3090,6 +3133,10 @@ pub static STAT: SyscallDef = SyscallDef {
         },
     ],
     ret: RetType::Void,
+    paths: PathRelation::Single(SyscallPathDef {
+        path_idx: 0,
+        dirfd_idx: None,
+    }),
 };
 
 pub static LSTAT: SyscallDef = SyscallDef {
@@ -3099,6 +3146,7 @@ pub static LSTAT: SyscallDef = SyscallDef {
             name: "file",
             kind: ArgKind::PathPtr {
                 direction: Direction::In,
+                dirfd_arg_idx: None,
             },
         },
         ArgDef {
@@ -3110,6 +3158,10 @@ pub static LSTAT: SyscallDef = SyscallDef {
         },
     ],
     ret: RetType::Void,
+    paths: PathRelation::Single(SyscallPathDef {
+        path_idx: 0,
+        dirfd_idx: None,
+    }),
 };
 
 pub static FSTAT: SyscallDef = SyscallDef {
@@ -3131,6 +3183,7 @@ pub static FSTAT: SyscallDef = SyscallDef {
         },
     ],
     ret: RetType::Void,
+    paths: PathRelation::None,
 };
 
 pub static NEWFSTATAT: SyscallDef = SyscallDef {
@@ -3147,6 +3200,7 @@ pub static NEWFSTATAT: SyscallDef = SyscallDef {
             name: "file",
             kind: ArgKind::PathPtr {
                 direction: Direction::In,
+                dirfd_arg_idx: Some(0),
             },
         },
         ArgDef {
@@ -3164,6 +3218,10 @@ pub static NEWFSTATAT: SyscallDef = SyscallDef {
         },
     ],
     ret: RetType::Int,
+    paths: PathRelation::Single(SyscallPathDef {
+        path_idx: 1,
+        dirfd_idx: Some(0),
+    }),
 };
 
 pub static STATX: SyscallDef = SyscallDef {
@@ -3180,6 +3238,7 @@ pub static STATX: SyscallDef = SyscallDef {
             name: "file",
             kind: ArgKind::PathPtr {
                 direction: Direction::In,
+                dirfd_arg_idx: Some(0),
             },
         },
         ArgDef {
@@ -3203,6 +3262,10 @@ pub static STATX: SyscallDef = SyscallDef {
         },
     ],
     ret: RetType::Void,
+    paths: PathRelation::Single(SyscallPathDef {
+        path_idx: 1,
+        dirfd_idx: Some(0),
+    }),
 };
 
 pub static CACHESTAT: SyscallDef = SyscallDef {
@@ -3235,6 +3298,7 @@ pub static CACHESTAT: SyscallDef = SyscallDef {
         },
     ],
     ret: RetType::Void,
+    paths: PathRelation::None,
 };
 
 pub static POLL: SyscallDef = SyscallDef {
@@ -3257,6 +3321,7 @@ pub static POLL: SyscallDef = SyscallDef {
         },
     ],
     ret: RetType::Void,
+    paths: PathRelation::None,
 };
 
 pub static PPOLL: SyscallDef = SyscallDef {
@@ -3293,6 +3358,7 @@ pub static PPOLL: SyscallDef = SyscallDef {
         },
     ],
     ret: RetType::Void,
+    paths: PathRelation::None,
 };
 
 pub static SELECT: SyscallDef = SyscallDef {
@@ -3332,6 +3398,7 @@ pub static SELECT: SyscallDef = SyscallDef {
         },
     ],
     ret: RetType::Void,
+    paths: PathRelation::None,
 };
 
 pub static PSELECT6: SyscallDef = SyscallDef {
@@ -3378,6 +3445,7 @@ pub static PSELECT6: SyscallDef = SyscallDef {
         },
     ],
     ret: RetType::Void,
+    paths: PathRelation::None,
 };
 
 pub static EPOLL_CREATE: SyscallDef = SyscallDef {
@@ -3387,6 +3455,7 @@ pub static EPOLL_CREATE: SyscallDef = SyscallDef {
         kind: ArgKind::Int,
     }],
     ret: RetType::Int,
+    paths: PathRelation::None,
 };
 
 pub static EPOLL_CREATE1: SyscallDef = SyscallDef {
@@ -3398,6 +3467,7 @@ pub static EPOLL_CREATE1: SyscallDef = SyscallDef {
         },
     }],
     ret: RetType::Int,
+    paths: PathRelation::None,
 };
 
 pub static EPOLL_WAIT: SyscallDef = SyscallDef {
@@ -3424,6 +3494,7 @@ pub static EPOLL_WAIT: SyscallDef = SyscallDef {
         },
     ],
     ret: RetType::Void,
+    paths: PathRelation::None,
 };
 
 pub static EPOLL_PWAIT: SyscallDef = SyscallDef {
@@ -3461,6 +3532,7 @@ pub static EPOLL_PWAIT: SyscallDef = SyscallDef {
         },
     ],
     ret: RetType::Void,
+    paths: PathRelation::None,
 };
 
 pub static EPOLL_PWAIT2: SyscallDef = SyscallDef {
@@ -3501,6 +3573,7 @@ pub static EPOLL_PWAIT2: SyscallDef = SyscallDef {
         },
     ],
     ret: RetType::Void,
+    paths: PathRelation::None,
 };
 
 pub static SIGNALFD: SyscallDef = SyscallDef {
@@ -3526,6 +3599,7 @@ pub static SIGNALFD: SyscallDef = SyscallDef {
         },
     ],
     ret: RetType::Fd,
+    paths: PathRelation::None,
 };
 
 pub static SIGNALFD4: SyscallDef = SyscallDef {
@@ -3557,6 +3631,7 @@ pub static SIGNALFD4: SyscallDef = SyscallDef {
         },
     ],
     ret: RetType::Fd,
+    paths: PathRelation::None,
 };
 
 pub static TIMERFD_CREATE: SyscallDef = SyscallDef {
@@ -3576,6 +3651,7 @@ pub static TIMERFD_CREATE: SyscallDef = SyscallDef {
         },
     ],
     ret: RetType::Int,
+    paths: PathRelation::None,
 };
 
 pub static TIMERFD_SETTIME: SyscallDef = SyscallDef {
@@ -3607,6 +3683,7 @@ pub static TIMERFD_SETTIME: SyscallDef = SyscallDef {
         },
     ],
     ret: RetType::Void,
+    paths: PathRelation::None,
 };
 
 pub static TIMERFD_GETTIME: SyscallDef = SyscallDef {
@@ -3625,6 +3702,7 @@ pub static TIMERFD_GETTIME: SyscallDef = SyscallDef {
         },
     ],
     ret: RetType::Void,
+    paths: PathRelation::None,
 };
 
 pub static EVENTFD: SyscallDef = SyscallDef {
@@ -3634,6 +3712,7 @@ pub static EVENTFD: SyscallDef = SyscallDef {
         kind: ArgKind::Int,
     }],
     ret: RetType::Int,
+    paths: PathRelation::None,
 };
 
 pub static EVENTFD2: SyscallDef = SyscallDef {
@@ -3651,6 +3730,7 @@ pub static EVENTFD2: SyscallDef = SyscallDef {
         },
     ],
     ret: RetType::Int,
+    paths: PathRelation::None,
 };
 
 pub static BRK: SyscallDef = SyscallDef {
@@ -3660,6 +3740,7 @@ pub static BRK: SyscallDef = SyscallDef {
         kind: ArgKind::Int,
     }],
     ret: RetType::Void,
+    paths: PathRelation::None,
 };
 
 pub static MMAP: SyscallDef = SyscallDef {
@@ -3698,6 +3779,7 @@ pub static MMAP: SyscallDef = SyscallDef {
         },
     ],
     ret: RetType::Void,
+    paths: PathRelation::None,
 };
 
 pub static MUNMAP: SyscallDef = SyscallDef {
@@ -3713,6 +3795,7 @@ pub static MUNMAP: SyscallDef = SyscallDef {
         },
     ],
     ret: RetType::Void,
+    paths: PathRelation::None,
 };
 
 pub static MREMAP: SyscallDef = SyscallDef {
@@ -3742,6 +3825,7 @@ pub static MREMAP: SyscallDef = SyscallDef {
         },
     ],
     ret: RetType::Void,
+    paths: PathRelation::None,
 };
 
 pub static REMAP_FILE_PAGES: SyscallDef = SyscallDef {
@@ -3773,6 +3857,7 @@ pub static REMAP_FILE_PAGES: SyscallDef = SyscallDef {
         },
     ],
     ret: RetType::Void,
+    paths: PathRelation::None,
 };
 
 pub static MPROTECT: SyscallDef = SyscallDef {
@@ -3794,6 +3879,7 @@ pub static MPROTECT: SyscallDef = SyscallDef {
         },
     ],
     ret: RetType::Void,
+    paths: PathRelation::None,
 };
 
 pub static MSYNC: SyscallDef = SyscallDef {
@@ -3815,6 +3901,7 @@ pub static MSYNC: SyscallDef = SyscallDef {
         },
     ],
     ret: RetType::Void,
+    paths: PathRelation::None,
 };
 
 pub static MADVISE: SyscallDef = SyscallDef {
@@ -3836,6 +3923,7 @@ pub static MADVISE: SyscallDef = SyscallDef {
         },
     ],
     ret: RetType::Void,
+    paths: PathRelation::None,
 };
 
 pub static PROCESS_MADVISE: SyscallDef = SyscallDef {
@@ -3868,6 +3956,7 @@ pub static PROCESS_MADVISE: SyscallDef = SyscallDef {
         },
     ],
     ret: RetType::Void,
+    paths: PathRelation::None,
 };
 
 pub static PROCESS_MRELEASE: SyscallDef = SyscallDef {
@@ -3883,6 +3972,7 @@ pub static PROCESS_MRELEASE: SyscallDef = SyscallDef {
         },
     ],
     ret: RetType::Void,
+    paths: PathRelation::None,
 };
 
 pub static FADVISE64: SyscallDef = SyscallDef {
@@ -3911,6 +4001,7 @@ pub static FADVISE64: SyscallDef = SyscallDef {
         },
     ],
     ret: RetType::Void,
+    paths: PathRelation::None,
 };
 
 pub static READAHEAD: SyscallDef = SyscallDef {
@@ -3933,6 +4024,7 @@ pub static READAHEAD: SyscallDef = SyscallDef {
         },
     ],
     ret: RetType::Void,
+    paths: PathRelation::None,
 };
 
 pub static MBIND: SyscallDef = SyscallDef {
@@ -3971,6 +4063,7 @@ pub static MBIND: SyscallDef = SyscallDef {
         },
     ],
     ret: RetType::Void,
+    paths: PathRelation::None,
 };
 
 pub static MOVE_PAGES: SyscallDef = SyscallDef {
@@ -4013,6 +4106,7 @@ pub static MOVE_PAGES: SyscallDef = SyscallDef {
         },
     ],
     ret: RetType::Void,
+    paths: PathRelation::None,
 };
 
 pub static MIGRATE_PAGES: SyscallDef = SyscallDef {
@@ -4042,6 +4136,7 @@ pub static MIGRATE_PAGES: SyscallDef = SyscallDef {
         },
     ],
     ret: RetType::Void,
+    paths: PathRelation::None,
 };
 
 pub static SET_MEMPOLICY: SyscallDef = SyscallDef {
@@ -4066,6 +4161,7 @@ pub static SET_MEMPOLICY: SyscallDef = SyscallDef {
         },
     ],
     ret: RetType::Void,
+    paths: PathRelation::None,
 };
 
 pub static GET_MEMPOLICY: SyscallDef = SyscallDef {
@@ -4101,6 +4197,7 @@ pub static GET_MEMPOLICY: SyscallDef = SyscallDef {
         },
     ],
     ret: RetType::Void,
+    paths: PathRelation::None,
 };
 
 pub static SET_MEMPOLICY_HOME_NODE: SyscallDef = SyscallDef {
@@ -4124,6 +4221,7 @@ pub static SET_MEMPOLICY_HOME_NODE: SyscallDef = SyscallDef {
         },
     ],
     ret: RetType::Void,
+    paths: PathRelation::None,
 };
 
 pub static MINCORE: SyscallDef = SyscallDef {
@@ -4146,6 +4244,7 @@ pub static MINCORE: SyscallDef = SyscallDef {
         },
     ],
     ret: RetType::Void,
+    paths: PathRelation::None,
 };
 
 pub static MLOCK: SyscallDef = SyscallDef {
@@ -4161,6 +4260,7 @@ pub static MLOCK: SyscallDef = SyscallDef {
         },
     ],
     ret: RetType::Void,
+    paths: PathRelation::None,
 };
 
 pub static MLOCK2: SyscallDef = SyscallDef {
@@ -4182,6 +4282,7 @@ pub static MLOCK2: SyscallDef = SyscallDef {
         },
     ],
     ret: RetType::Void,
+    paths: PathRelation::None,
 };
 
 pub static MUNLOCK: SyscallDef = SyscallDef {
@@ -4197,6 +4298,7 @@ pub static MUNLOCK: SyscallDef = SyscallDef {
         },
     ],
     ret: RetType::Void,
+    paths: PathRelation::None,
 };
 
 pub static MLOCKALL: SyscallDef = SyscallDef {
@@ -4208,12 +4310,14 @@ pub static MLOCKALL: SyscallDef = SyscallDef {
         },
     }],
     ret: RetType::Void,
+    paths: PathRelation::None,
 };
 
 pub static MUNLOCKALL: SyscallDef = SyscallDef {
     name: "munlockall",
     args: &[],
     ret: RetType::Void,
+    paths: PathRelation::None,
 };
 
 pub static KCMP: SyscallDef = SyscallDef {
@@ -4249,6 +4353,7 @@ pub static KCMP: SyscallDef = SyscallDef {
         },
     ],
     ret: RetType::Void,
+    paths: PathRelation::None,
 };
 
 pub static MEMFD_CREATE: SyscallDef = SyscallDef {
@@ -4258,6 +4363,7 @@ pub static MEMFD_CREATE: SyscallDef = SyscallDef {
             name: "name",
             kind: ArgKind::PathPtr {
                 direction: Direction::In,
+                dirfd_arg_idx: None,
             },
         },
         ArgDef {
@@ -4268,6 +4374,10 @@ pub static MEMFD_CREATE: SyscallDef = SyscallDef {
         },
     ],
     ret: RetType::Int,
+    paths: PathRelation::Single(SyscallPathDef {
+        path_idx: 0,
+        dirfd_idx: None,
+    }),
 };
 
 pub static MEMFD_SECRET: SyscallDef = SyscallDef {
@@ -4279,6 +4389,7 @@ pub static MEMFD_SECRET: SyscallDef = SyscallDef {
         },
     }],
     ret: RetType::Fd,
+    paths: PathRelation::None,
 };
 
 pub static PKEY_ALLOC: SyscallDef = SyscallDef {
@@ -4296,6 +4407,7 @@ pub static PKEY_ALLOC: SyscallDef = SyscallDef {
         },
     ],
     ret: RetType::Int,
+    paths: PathRelation::None,
 };
 
 pub static PKEY_FREE: SyscallDef = SyscallDef {
@@ -4305,6 +4417,7 @@ pub static PKEY_FREE: SyscallDef = SyscallDef {
         kind: ArgKind::Int,
     }],
     ret: RetType::Void,
+    paths: PathRelation::None,
 };
 
 pub static PKEY_MPROTECT: SyscallDef = SyscallDef {
@@ -4330,12 +4443,14 @@ pub static PKEY_MPROTECT: SyscallDef = SyscallDef {
         },
     ],
     ret: RetType::Void,
+    paths: PathRelation::None,
 };
 
 pub static RESTART_SYSCALL: SyscallDef = SyscallDef {
     name: "restart_syscall",
     args: &[],
     ret: RetType::Void,
+    paths: PathRelation::None,
 };
 
 pub static IOCTL: SyscallDef = SyscallDef {
@@ -4361,6 +4476,7 @@ pub static IOCTL: SyscallDef = SyscallDef {
         },
     ],
     ret: RetType::Void,
+    paths: PathRelation::None,
 };
 
 pub static PTRACE: SyscallDef = SyscallDef {
@@ -4378,6 +4494,7 @@ pub static PTRACE: SyscallDef = SyscallDef {
         },
     ],
     ret: RetType::Void,
+    paths: PathRelation::None,
 };
 
 pub static MAP_SHADOW_STACK: SyscallDef = SyscallDef {
@@ -4397,6 +4514,7 @@ pub static MAP_SHADOW_STACK: SyscallDef = SyscallDef {
         },
     ],
     ret: RetType::Void,
+    paths: PathRelation::None,
 };
 
 pub static CAPGET: SyscallDef = SyscallDef {
@@ -4418,6 +4536,7 @@ pub static CAPGET: SyscallDef = SyscallDef {
         },
     ],
     ret: RetType::Void,
+    paths: PathRelation::None,
 };
 
 pub static CAPSET: SyscallDef = SyscallDef {
@@ -4439,6 +4558,7 @@ pub static CAPSET: SyscallDef = SyscallDef {
         },
     ],
     ret: RetType::Void,
+    paths: PathRelation::None,
 };
 
 pub static MQ_OPEN: SyscallDef = SyscallDef {
@@ -4448,6 +4568,7 @@ pub static MQ_OPEN: SyscallDef = SyscallDef {
             name: "name",
             kind: ArgKind::PathPtr {
                 direction: Direction::In,
+                dirfd_arg_idx: None,
             },
         },
         ArgDef {
@@ -4471,6 +4592,10 @@ pub static MQ_OPEN: SyscallDef = SyscallDef {
         },
     ],
     ret: RetType::Int,
+    paths: PathRelation::Single(SyscallPathDef {
+        path_idx: 0,
+        dirfd_idx: None,
+    }),
 };
 
 pub static MQ_TIMEDSEND: SyscallDef = SyscallDef {
@@ -4504,6 +4629,7 @@ pub static MQ_TIMEDSEND: SyscallDef = SyscallDef {
         },
     ],
     ret: RetType::Void,
+    paths: PathRelation::None,
 };
 
 pub static MQ_TIMEDRECEIVE: SyscallDef = SyscallDef {
@@ -4537,6 +4663,7 @@ pub static MQ_TIMEDRECEIVE: SyscallDef = SyscallDef {
         },
     ],
     ret: RetType::Void,
+    paths: PathRelation::None,
 };
 
 pub static MQ_NOTIFY: SyscallDef = SyscallDef {
@@ -4555,6 +4682,7 @@ pub static MQ_NOTIFY: SyscallDef = SyscallDef {
         },
     ],
     ret: RetType::Void,
+    paths: PathRelation::None,
 };
 
 pub static MQ_GETSETATTR: SyscallDef = SyscallDef {
@@ -4580,6 +4708,7 @@ pub static MQ_GETSETATTR: SyscallDef = SyscallDef {
         },
     ],
     ret: RetType::Void,
+    paths: PathRelation::None,
 };
 
 pub static MQ_UNLINK: SyscallDef = SyscallDef {
@@ -4588,9 +4717,14 @@ pub static MQ_UNLINK: SyscallDef = SyscallDef {
         name: "name",
         kind: ArgKind::PathPtr {
             direction: Direction::In,
+            dirfd_arg_idx: None,
         },
     }],
     ret: RetType::Void,
+    paths: PathRelation::Single(SyscallPathDef {
+        path_idx: 0,
+        dirfd_idx: None,
+    }),
 };
 
 pub static MKNOD: SyscallDef = SyscallDef {
@@ -4600,6 +4734,7 @@ pub static MKNOD: SyscallDef = SyscallDef {
             name: "file",
             kind: ArgKind::PathPtr {
                 direction: Direction::In,
+                dirfd_arg_idx: None,
             },
         },
         ArgDef {
@@ -4614,6 +4749,10 @@ pub static MKNOD: SyscallDef = SyscallDef {
         },
     ],
     ret: RetType::Void,
+    paths: PathRelation::Single(SyscallPathDef {
+        path_idx: 0,
+        dirfd_idx: None,
+    }),
 };
 
 pub static MKNODAT: SyscallDef = SyscallDef {
@@ -4630,6 +4769,7 @@ pub static MKNODAT: SyscallDef = SyscallDef {
             name: "file",
             kind: ArgKind::PathPtr {
                 direction: Direction::In,
+                dirfd_arg_idx: Some(0),
             },
         },
         ArgDef {
@@ -4644,6 +4784,10 @@ pub static MKNODAT: SyscallDef = SyscallDef {
         },
     ],
     ret: RetType::Void,
+    paths: PathRelation::Single(SyscallPathDef {
+        path_idx: 1,
+        dirfd_idx: Some(0),
+    }),
 };
 
 pub static CHMOD: SyscallDef = SyscallDef {
@@ -4653,6 +4797,7 @@ pub static CHMOD: SyscallDef = SyscallDef {
             name: "file",
             kind: ArgKind::PathPtr {
                 direction: Direction::In,
+                dirfd_arg_idx: None,
             },
         },
         ArgDef {
@@ -4663,6 +4808,10 @@ pub static CHMOD: SyscallDef = SyscallDef {
         },
     ],
     ret: RetType::Void,
+    paths: PathRelation::Single(SyscallPathDef {
+        path_idx: 0,
+        dirfd_idx: None,
+    }),
 };
 
 pub static FCHMOD: SyscallDef = SyscallDef {
@@ -4683,6 +4832,7 @@ pub static FCHMOD: SyscallDef = SyscallDef {
         },
     ],
     ret: RetType::Void,
+    paths: PathRelation::None,
 };
 
 pub static FCHMODAT: SyscallDef = SyscallDef {
@@ -4699,6 +4849,7 @@ pub static FCHMODAT: SyscallDef = SyscallDef {
             name: "file",
             kind: ArgKind::PathPtr {
                 direction: Direction::In,
+                dirfd_arg_idx: Some(0),
             },
         },
         ArgDef {
@@ -4709,6 +4860,10 @@ pub static FCHMODAT: SyscallDef = SyscallDef {
         },
     ],
     ret: RetType::Void,
+    paths: PathRelation::Single(SyscallPathDef {
+        path_idx: 1,
+        dirfd_idx: Some(0),
+    }),
 };
 
 pub static CHOWN: SyscallDef = SyscallDef {
@@ -4718,6 +4873,7 @@ pub static CHOWN: SyscallDef = SyscallDef {
             name: "file",
             kind: ArgKind::PathPtr {
                 direction: Direction::In,
+                dirfd_arg_idx: None,
             },
         },
         ArgDef {
@@ -4730,6 +4886,10 @@ pub static CHOWN: SyscallDef = SyscallDef {
         },
     ],
     ret: RetType::Void,
+    paths: PathRelation::Single(SyscallPathDef {
+        path_idx: 0,
+        dirfd_idx: None,
+    }),
 };
 
 pub static LCHOWN: SyscallDef = SyscallDef {
@@ -4739,6 +4899,7 @@ pub static LCHOWN: SyscallDef = SyscallDef {
             name: "file",
             kind: ArgKind::PathPtr {
                 direction: Direction::In,
+                dirfd_arg_idx: None,
             },
         },
         ArgDef {
@@ -4751,6 +4912,10 @@ pub static LCHOWN: SyscallDef = SyscallDef {
         },
     ],
     ret: RetType::Void,
+    paths: PathRelation::Single(SyscallPathDef {
+        path_idx: 0,
+        dirfd_idx: None,
+    }),
 };
 
 pub static FCHOWN: SyscallDef = SyscallDef {
@@ -4773,6 +4938,7 @@ pub static FCHOWN: SyscallDef = SyscallDef {
         },
     ],
     ret: RetType::Void,
+    paths: PathRelation::None,
 };
 
 pub static FCHOWNAT: SyscallDef = SyscallDef {
@@ -4789,6 +4955,7 @@ pub static FCHOWNAT: SyscallDef = SyscallDef {
             name: "file",
             kind: ArgKind::PathPtr {
                 direction: Direction::In,
+                dirfd_arg_idx: Some(0),
             },
         },
         ArgDef {
@@ -4807,6 +4974,10 @@ pub static FCHOWNAT: SyscallDef = SyscallDef {
         },
     ],
     ret: RetType::Void,
+    paths: PathRelation::Single(SyscallPathDef {
+        path_idx: 1,
+        dirfd_idx: Some(0),
+    }),
 };
 
 pub static FALLOCATE: SyscallDef = SyscallDef {
@@ -4835,6 +5006,7 @@ pub static FALLOCATE: SyscallDef = SyscallDef {
         },
     ],
     ret: RetType::Void,
+    paths: PathRelation::None,
 };
 
 pub static FACCESSAT: SyscallDef = SyscallDef {
@@ -4851,6 +5023,7 @@ pub static FACCESSAT: SyscallDef = SyscallDef {
             name: "pathname",
             kind: ArgKind::PathPtr {
                 direction: Direction::In,
+                dirfd_arg_idx: Some(0),
             },
         },
         ArgDef {
@@ -4861,6 +5034,10 @@ pub static FACCESSAT: SyscallDef = SyscallDef {
         },
     ],
     ret: RetType::Void,
+    paths: PathRelation::Single(SyscallPathDef {
+        path_idx: 1,
+        dirfd_idx: Some(0),
+    }),
 };
 
 pub static FACCESSAT2: SyscallDef = SyscallDef {
@@ -4877,6 +5054,7 @@ pub static FACCESSAT2: SyscallDef = SyscallDef {
             name: "pathname",
             kind: ArgKind::PathPtr {
                 direction: Direction::In,
+                dirfd_arg_idx: Some(0),
             },
         },
         ArgDef {
@@ -4893,6 +5071,10 @@ pub static FACCESSAT2: SyscallDef = SyscallDef {
         },
     ],
     ret: RetType::Void,
+    paths: PathRelation::Single(SyscallPathDef {
+        path_idx: 1,
+        dirfd_idx: Some(0),
+    }),
 };
 
 pub static UTIME: SyscallDef = SyscallDef {
@@ -4902,6 +5084,7 @@ pub static UTIME: SyscallDef = SyscallDef {
             name: "filename",
             kind: ArgKind::PathPtr {
                 direction: Direction::In,
+                dirfd_arg_idx: None,
             },
         },
         ArgDef {
@@ -4913,6 +5096,10 @@ pub static UTIME: SyscallDef = SyscallDef {
         },
     ],
     ret: RetType::Void,
+    paths: PathRelation::Single(SyscallPathDef {
+        path_idx: 0,
+        dirfd_idx: None,
+    }),
 };
 
 pub static UTIMES: SyscallDef = SyscallDef {
@@ -4922,6 +5109,7 @@ pub static UTIMES: SyscallDef = SyscallDef {
             name: "filename",
             kind: ArgKind::PathPtr {
                 direction: Direction::In,
+                dirfd_arg_idx: None,
             },
         },
         ArgDef {
@@ -4933,6 +5121,10 @@ pub static UTIMES: SyscallDef = SyscallDef {
         },
     ],
     ret: RetType::Void,
+    paths: PathRelation::Single(SyscallPathDef {
+        path_idx: 0,
+        dirfd_idx: None,
+    }),
 };
 
 pub static FUTIMESAT: SyscallDef = SyscallDef {
@@ -4949,6 +5141,7 @@ pub static FUTIMESAT: SyscallDef = SyscallDef {
             name: "pathname",
             kind: ArgKind::PathPtr {
                 direction: Direction::In,
+                dirfd_arg_idx: Some(0),
             },
         },
         ArgDef {
@@ -4960,6 +5153,10 @@ pub static FUTIMESAT: SyscallDef = SyscallDef {
         },
     ],
     ret: RetType::Void,
+    paths: PathRelation::Single(SyscallPathDef {
+        path_idx: 1,
+        dirfd_idx: Some(0),
+    }),
 };
 
 pub static UTIMENSAT: SyscallDef = SyscallDef {
@@ -4976,6 +5173,7 @@ pub static UTIMENSAT: SyscallDef = SyscallDef {
             name: "pathname",
             kind: ArgKind::PathPtr {
                 direction: Direction::In,
+                dirfd_arg_idx: Some(0),
             },
         },
         ArgDef {
@@ -4993,6 +5191,10 @@ pub static UTIMENSAT: SyscallDef = SyscallDef {
         },
     ],
     ret: RetType::Void,
+    paths: PathRelation::Single(SyscallPathDef {
+        path_idx: 1,
+        dirfd_idx: Some(0),
+    }),
 };
 
 pub static CLONE: SyscallDef = SyscallDef {
@@ -5034,6 +5236,7 @@ pub static CLONE: SyscallDef = SyscallDef {
         },
     ],
     ret: RetType::Void,
+    paths: PathRelation::None,
 };
 
 pub static CLONE3: SyscallDef = SyscallDef {
@@ -5052,18 +5255,21 @@ pub static CLONE3: SyscallDef = SyscallDef {
         },
     ],
     ret: RetType::Void,
+    paths: PathRelation::None,
 };
 
 pub static GETGID: SyscallDef = SyscallDef {
     name: "getgid",
     args: &[],
     ret: RetType::Void,
+    paths: PathRelation::None,
 };
 
 pub static GETEGID: SyscallDef = SyscallDef {
     name: "getegid",
     args: &[],
     ret: RetType::Void,
+    paths: PathRelation::None,
 };
 
 pub static SETUID: SyscallDef = SyscallDef {
@@ -5073,6 +5279,7 @@ pub static SETUID: SyscallDef = SyscallDef {
         kind: ArgKind::Int,
     }],
     ret: RetType::Void,
+    paths: PathRelation::None,
 };
 
 pub static SETGID: SyscallDef = SyscallDef {
@@ -5082,18 +5289,21 @@ pub static SETGID: SyscallDef = SyscallDef {
         kind: ArgKind::Int,
     }],
     ret: RetType::Void,
+    paths: PathRelation::None,
 };
 
 pub static GETUID: SyscallDef = SyscallDef {
     name: "getuid",
     args: &[],
     ret: RetType::Void,
+    paths: PathRelation::None,
 };
 
 pub static GETEUID: SyscallDef = SyscallDef {
     name: "geteuid",
     args: &[],
     ret: RetType::Void,
+    paths: PathRelation::None,
 };
 
 pub static SETPGID: SyscallDef = SyscallDef {
@@ -5109,6 +5319,7 @@ pub static SETPGID: SyscallDef = SyscallDef {
         },
     ],
     ret: RetType::Void,
+    paths: PathRelation::None,
 };
 
 pub static GETPGID: SyscallDef = SyscallDef {
@@ -5118,6 +5329,7 @@ pub static GETPGID: SyscallDef = SyscallDef {
         kind: ArgKind::Int,
     }],
     ret: RetType::Void,
+    paths: PathRelation::None,
 };
 
 pub static GETPGRP: SyscallDef = SyscallDef {
@@ -5127,18 +5339,21 @@ pub static GETPGRP: SyscallDef = SyscallDef {
         kind: ArgKind::Int,
     }],
     ret: RetType::Void,
+    paths: PathRelation::None,
 };
 
 pub static GETPID: SyscallDef = SyscallDef {
     name: "getpid",
     args: &[],
     ret: RetType::Void,
+    paths: PathRelation::None,
 };
 
 pub static GETTID: SyscallDef = SyscallDef {
     name: "gettid",
     args: &[],
     ret: RetType::Void,
+    paths: PathRelation::None,
 };
 
 pub static SETREUID: SyscallDef = SyscallDef {
@@ -5154,6 +5369,7 @@ pub static SETREUID: SyscallDef = SyscallDef {
         },
     ],
     ret: RetType::Void,
+    paths: PathRelation::None,
 };
 
 pub static SETREGID: SyscallDef = SyscallDef {
@@ -5169,6 +5385,7 @@ pub static SETREGID: SyscallDef = SyscallDef {
         },
     ],
     ret: RetType::Void,
+    paths: PathRelation::None,
 };
 
 pub static SETRESUID: SyscallDef = SyscallDef {
@@ -5188,6 +5405,7 @@ pub static SETRESUID: SyscallDef = SyscallDef {
         },
     ],
     ret: RetType::Void,
+    paths: PathRelation::None,
 };
 
 pub static SETRESGID: SyscallDef = SyscallDef {
@@ -5207,6 +5425,7 @@ pub static SETRESGID: SyscallDef = SyscallDef {
         },
     ],
     ret: RetType::Void,
+    paths: PathRelation::None,
 };
 
 pub static GETRESUID: SyscallDef = SyscallDef {
@@ -5235,6 +5454,7 @@ pub static GETRESUID: SyscallDef = SyscallDef {
         },
     ],
     ret: RetType::Void,
+    paths: PathRelation::None,
 };
 
 pub static GETRESGID: SyscallDef = SyscallDef {
@@ -5263,6 +5483,7 @@ pub static GETRESGID: SyscallDef = SyscallDef {
         },
     ],
     ret: RetType::Void,
+    paths: PathRelation::None,
 };
 
 pub static SETFSUID: SyscallDef = SyscallDef {
@@ -5272,6 +5493,7 @@ pub static SETFSUID: SyscallDef = SyscallDef {
         kind: ArgKind::Int,
     }],
     ret: RetType::Void,
+    paths: PathRelation::None,
 };
 
 pub static SETFSGID: SyscallDef = SyscallDef {
@@ -5281,6 +5503,7 @@ pub static SETFSGID: SyscallDef = SyscallDef {
         kind: ArgKind::Int,
     }],
     ret: RetType::Void,
+    paths: PathRelation::None,
 };
 
 pub static GETGROUPS: SyscallDef = SyscallDef {
@@ -5299,6 +5522,7 @@ pub static GETGROUPS: SyscallDef = SyscallDef {
         },
     ],
     ret: RetType::Void,
+    paths: PathRelation::None,
 };
 
 pub static SETGROUPS: SyscallDef = SyscallDef {
@@ -5317,6 +5541,7 @@ pub static SETGROUPS: SyscallDef = SyscallDef {
         },
     ],
     ret: RetType::Void,
+    paths: PathRelation::None,
 };
 
 pub static PERSONALITY: SyscallDef = SyscallDef {
@@ -5328,6 +5553,7 @@ pub static PERSONALITY: SyscallDef = SyscallDef {
         },
     }],
     ret: RetType::Void,
+    paths: PathRelation::None,
 };
 
 pub static LINK: SyscallDef = SyscallDef {
@@ -5337,16 +5563,28 @@ pub static LINK: SyscallDef = SyscallDef {
             name: "old",
             kind: ArgKind::PathPtr {
                 direction: Direction::In,
+                dirfd_arg_idx: None,
             },
         },
         ArgDef {
             name: "new",
             kind: ArgKind::PathPtr {
                 direction: Direction::In,
+                dirfd_arg_idx: None,
             },
         },
     ],
     ret: RetType::Void,
+    paths: PathRelation::SourceTarget {
+        src: SyscallPathDef {
+            path_idx: 0,
+            dirfd_idx: None,
+        },
+        dst: SyscallPathDef {
+            path_idx: 1,
+            dirfd_idx: None,
+        },
+    },
 };
 
 pub static LINKAT: SyscallDef = SyscallDef {
@@ -5363,6 +5601,7 @@ pub static LINKAT: SyscallDef = SyscallDef {
             name: "old",
             kind: ArgKind::PathPtr {
                 direction: Direction::In,
+                dirfd_arg_idx: Some(0),
             },
         },
         ArgDef {
@@ -5376,6 +5615,7 @@ pub static LINKAT: SyscallDef = SyscallDef {
             name: "new",
             kind: ArgKind::PathPtr {
                 direction: Direction::In,
+                dirfd_arg_idx: Some(2),
             },
         },
         ArgDef {
@@ -5386,6 +5626,16 @@ pub static LINKAT: SyscallDef = SyscallDef {
         },
     ],
     ret: RetType::Void,
+    paths: PathRelation::SourceTarget {
+        src: SyscallPathDef {
+            path_idx: 1,
+            dirfd_idx: Some(0),
+        },
+        dst: SyscallPathDef {
+            path_idx: 3,
+            dirfd_idx: Some(2),
+        },
+    },
 };
 
 pub static SYMLINKAT: SyscallDef = SyscallDef {
@@ -5395,6 +5645,7 @@ pub static SYMLINKAT: SyscallDef = SyscallDef {
             name: "old",
             kind: ArgKind::PathPtr {
                 direction: Direction::In,
+                dirfd_arg_idx: None,
             },
         },
         ArgDef {
@@ -5408,10 +5659,21 @@ pub static SYMLINKAT: SyscallDef = SyscallDef {
             name: "new",
             kind: ArgKind::PathPtr {
                 direction: Direction::In,
+                dirfd_arg_idx: Some(1),
             },
         },
     ],
     ret: RetType::Void,
+    paths: PathRelation::SourceTarget {
+        src: SyscallPathDef {
+            path_idx: 0,
+            dirfd_idx: None,
+        },
+        dst: SyscallPathDef {
+            path_idx: 2,
+            dirfd_idx: Some(1),
+        },
+    },
 };
 
 pub static SYMLINK: SyscallDef = SyscallDef {
@@ -5421,16 +5683,28 @@ pub static SYMLINK: SyscallDef = SyscallDef {
             name: "old",
             kind: ArgKind::PathPtr {
                 direction: Direction::In,
+                dirfd_arg_idx: None,
             },
         },
         ArgDef {
             name: "new",
             kind: ArgKind::PathPtr {
                 direction: Direction::In,
+                dirfd_arg_idx: None,
             },
         },
     ],
     ret: RetType::Void,
+    paths: PathRelation::SourceTarget {
+        src: SyscallPathDef {
+            path_idx: 0,
+            dirfd_idx: None,
+        },
+        dst: SyscallPathDef {
+            path_idx: 1,
+            dirfd_idx: None,
+        },
+    },
 };
 
 pub static UNLINK: SyscallDef = SyscallDef {
@@ -5439,9 +5713,14 @@ pub static UNLINK: SyscallDef = SyscallDef {
         name: "path",
         kind: ArgKind::PathPtr {
             direction: Direction::In,
+            dirfd_arg_idx: None,
         },
     }],
     ret: RetType::Void,
+    paths: PathRelation::Single(SyscallPathDef {
+        path_idx: 0,
+        dirfd_idx: None,
+    }),
 };
 
 pub static UNLINKAT: SyscallDef = SyscallDef {
@@ -5458,6 +5737,7 @@ pub static UNLINKAT: SyscallDef = SyscallDef {
             name: "path",
             kind: ArgKind::PathPtr {
                 direction: Direction::In,
+                dirfd_arg_idx: Some(0),
             },
         },
         ArgDef {
@@ -5468,6 +5748,10 @@ pub static UNLINKAT: SyscallDef = SyscallDef {
         },
     ],
     ret: RetType::Void,
+    paths: PathRelation::Single(SyscallPathDef {
+        path_idx: 1,
+        dirfd_idx: Some(0),
+    }),
 };
 
 pub static READLINK: SyscallDef = SyscallDef {
@@ -5477,6 +5761,7 @@ pub static READLINK: SyscallDef = SyscallDef {
             name: "path",
             kind: ArgKind::PathPtr {
                 direction: Direction::In,
+                dirfd_arg_idx: None,
             },
         },
         ArgDef {
@@ -5492,6 +5777,10 @@ pub static READLINK: SyscallDef = SyscallDef {
         },
     ],
     ret: RetType::Void,
+    paths: PathRelation::Single(SyscallPathDef {
+        path_idx: 0,
+        dirfd_idx: None,
+    }),
 };
 
 pub static READLINKAT: SyscallDef = SyscallDef {
@@ -5508,6 +5797,7 @@ pub static READLINKAT: SyscallDef = SyscallDef {
             name: "path",
             kind: ArgKind::PathPtr {
                 direction: Direction::In,
+                dirfd_arg_idx: Some(0),
             },
         },
         ArgDef {
@@ -5523,6 +5813,10 @@ pub static READLINKAT: SyscallDef = SyscallDef {
         },
     ],
     ret: RetType::Void,
+    paths: PathRelation::Single(SyscallPathDef {
+        path_idx: 1,
+        dirfd_idx: Some(0),
+    }),
 };
 
 pub static RENAME: SyscallDef = SyscallDef {
@@ -5532,16 +5826,28 @@ pub static RENAME: SyscallDef = SyscallDef {
             name: "old",
             kind: ArgKind::PathPtr {
                 direction: Direction::In,
+                dirfd_arg_idx: None,
             },
         },
         ArgDef {
             name: "new",
             kind: ArgKind::PathPtr {
                 direction: Direction::In,
+                dirfd_arg_idx: None,
             },
         },
     ],
     ret: RetType::Void,
+    paths: PathRelation::SourceTarget {
+        src: SyscallPathDef {
+            path_idx: 0,
+            dirfd_idx: None,
+        },
+        dst: SyscallPathDef {
+            path_idx: 1,
+            dirfd_idx: None,
+        },
+    },
 };
 
 pub static RENAMEAT: SyscallDef = SyscallDef {
@@ -5558,6 +5864,7 @@ pub static RENAMEAT: SyscallDef = SyscallDef {
             name: "old",
             kind: ArgKind::PathPtr {
                 direction: Direction::In,
+                dirfd_arg_idx: Some(0),
             },
         },
         ArgDef {
@@ -5571,10 +5878,21 @@ pub static RENAMEAT: SyscallDef = SyscallDef {
             name: "new",
             kind: ArgKind::PathPtr {
                 direction: Direction::In,
+                dirfd_arg_idx: Some(2),
             },
         },
     ],
     ret: RetType::Void,
+    paths: PathRelation::SourceTarget {
+        src: SyscallPathDef {
+            path_idx: 1,
+            dirfd_idx: Some(0),
+        },
+        dst: SyscallPathDef {
+            path_idx: 3,
+            dirfd_idx: Some(2),
+        },
+    },
 };
 
 pub static RENAMEAT2: SyscallDef = SyscallDef {
@@ -5591,6 +5909,7 @@ pub static RENAMEAT2: SyscallDef = SyscallDef {
             name: "old",
             kind: ArgKind::PathPtr {
                 direction: Direction::In,
+                dirfd_arg_idx: Some(0),
             },
         },
         ArgDef {
@@ -5604,6 +5923,7 @@ pub static RENAMEAT2: SyscallDef = SyscallDef {
             name: "new",
             kind: ArgKind::PathPtr {
                 direction: Direction::In,
+                dirfd_arg_idx: Some(2),
             },
         },
         ArgDef {
@@ -5614,6 +5934,16 @@ pub static RENAMEAT2: SyscallDef = SyscallDef {
         },
     ],
     ret: RetType::Void,
+    paths: PathRelation::SourceTarget {
+        src: SyscallPathDef {
+            path_idx: 1,
+            dirfd_idx: Some(0),
+        },
+        dst: SyscallPathDef {
+            path_idx: 3,
+            dirfd_idx: Some(2),
+        },
+    },
 };
 
 pub static MKDIR: SyscallDef = SyscallDef {
@@ -5623,6 +5953,7 @@ pub static MKDIR: SyscallDef = SyscallDef {
             name: "path",
             kind: ArgKind::PathPtr {
                 direction: Direction::In,
+                dirfd_arg_idx: None,
             },
         },
         ArgDef {
@@ -5633,6 +5964,10 @@ pub static MKDIR: SyscallDef = SyscallDef {
         },
     ],
     ret: RetType::Void,
+    paths: PathRelation::Single(SyscallPathDef {
+        path_idx: 0,
+        dirfd_idx: None,
+    }),
 };
 
 pub static MKDIRAT: SyscallDef = SyscallDef {
@@ -5649,6 +5984,7 @@ pub static MKDIRAT: SyscallDef = SyscallDef {
             name: "path",
             kind: ArgKind::PathPtr {
                 direction: Direction::In,
+                dirfd_arg_idx: Some(0),
             },
         },
         ArgDef {
@@ -5659,6 +5995,10 @@ pub static MKDIRAT: SyscallDef = SyscallDef {
         },
     ],
     ret: RetType::Void,
+    paths: PathRelation::Single(SyscallPathDef {
+        path_idx: 1,
+        dirfd_idx: Some(0),
+    }),
 };
 
 pub static RMDIR: SyscallDef = SyscallDef {
@@ -5667,9 +6007,14 @@ pub static RMDIR: SyscallDef = SyscallDef {
         name: "path",
         kind: ArgKind::PathPtr {
             direction: Direction::In,
+            dirfd_arg_idx: None,
         },
     }],
     ret: RetType::Void,
+    paths: PathRelation::Single(SyscallPathDef {
+        path_idx: 0,
+        dirfd_idx: None,
+    }),
 };
 
 pub static TRUNCATE: SyscallDef = SyscallDef {
@@ -5679,6 +6024,7 @@ pub static TRUNCATE: SyscallDef = SyscallDef {
             name: "file",
             kind: ArgKind::PathPtr {
                 direction: Direction::In,
+                dirfd_arg_idx: None,
             },
         },
         ArgDef {
@@ -5687,6 +6033,10 @@ pub static TRUNCATE: SyscallDef = SyscallDef {
         },
     ],
     ret: RetType::Void,
+    paths: PathRelation::Single(SyscallPathDef {
+        path_idx: 0,
+        dirfd_idx: None,
+    }),
 };
 
 pub static FTRUNCATE: SyscallDef = SyscallDef {
@@ -5705,6 +6055,7 @@ pub static FTRUNCATE: SyscallDef = SyscallDef {
         },
     ],
     ret: RetType::Void,
+    paths: PathRelation::None,
 };
 
 pub static FLOCK: SyscallDef = SyscallDef {
@@ -5725,6 +6076,7 @@ pub static FLOCK: SyscallDef = SyscallDef {
         },
     ],
     ret: RetType::Void,
+    paths: PathRelation::None,
 };
 
 pub static FSYNC: SyscallDef = SyscallDef {
@@ -5737,6 +6089,7 @@ pub static FSYNC: SyscallDef = SyscallDef {
         },
     }],
     ret: RetType::Void,
+    paths: PathRelation::None,
 };
 
 pub static FDATASYNC: SyscallDef = SyscallDef {
@@ -5749,12 +6102,14 @@ pub static FDATASYNC: SyscallDef = SyscallDef {
         },
     }],
     ret: RetType::Void,
+    paths: PathRelation::None,
 };
 
 pub static SYNC: SyscallDef = SyscallDef {
     name: "sync",
     args: &[],
     ret: RetType::Void,
+    paths: PathRelation::None,
 };
 
 pub static SYNCFS: SyscallDef = SyscallDef {
@@ -5767,6 +6122,7 @@ pub static SYNCFS: SyscallDef = SyscallDef {
         },
     }],
     ret: RetType::Void,
+    paths: PathRelation::None,
 };
 
 pub static SYNC_FILE_RANGE: SyscallDef = SyscallDef {
@@ -5795,6 +6151,7 @@ pub static SYNC_FILE_RANGE: SyscallDef = SyscallDef {
         },
     ],
     ret: RetType::Void,
+    paths: PathRelation::None,
 };
 
 pub static LOOKUP_DCOOKIE: SyscallDef = SyscallDef {
@@ -5817,6 +6174,7 @@ pub static LOOKUP_DCOOKIE: SyscallDef = SyscallDef {
         },
     ],
     ret: RetType::Void,
+    paths: PathRelation::None,
 };
 
 pub static GETDENTS: SyscallDef = SyscallDef {
@@ -5842,6 +6200,7 @@ pub static GETDENTS: SyscallDef = SyscallDef {
         },
     ],
     ret: RetType::Void,
+    paths: PathRelation::None,
 };
 
 pub static GETDENTS64: SyscallDef = SyscallDef {
@@ -5867,6 +6226,7 @@ pub static GETDENTS64: SyscallDef = SyscallDef {
         },
     ],
     ret: RetType::Void,
+    paths: PathRelation::None,
 };
 
 pub static NAME_TO_HANDLE_AT: SyscallDef = SyscallDef {
@@ -5883,6 +6243,7 @@ pub static NAME_TO_HANDLE_AT: SyscallDef = SyscallDef {
             name: "file",
             kind: ArgKind::PathPtr {
                 direction: Direction::In,
+                dirfd_arg_idx: Some(0),
             },
         },
         ArgDef {
@@ -5907,6 +6268,10 @@ pub static NAME_TO_HANDLE_AT: SyscallDef = SyscallDef {
         },
     ],
     ret: RetType::Void,
+    paths: PathRelation::Single(SyscallPathDef {
+        path_idx: 1,
+        dirfd_idx: Some(0),
+    }),
 };
 
 pub static OPEN_BY_HANDLE_AT: SyscallDef = SyscallDef {
@@ -5934,6 +6299,7 @@ pub static OPEN_BY_HANDLE_AT: SyscallDef = SyscallDef {
         },
     ],
     ret: RetType::Void,
+    paths: PathRelation::None,
 };
 
 pub static CHROOT: SyscallDef = SyscallDef {
@@ -5942,9 +6308,14 @@ pub static CHROOT: SyscallDef = SyscallDef {
         name: "dir",
         kind: ArgKind::PathPtr {
             direction: Direction::In,
+            dirfd_arg_idx: None,
         },
     }],
     ret: RetType::Void,
+    paths: PathRelation::Single(SyscallPathDef {
+        path_idx: 0,
+        dirfd_idx: None,
+    }),
 };
 
 pub static GETCWD: SyscallDef = SyscallDef {
@@ -5963,6 +6334,7 @@ pub static GETCWD: SyscallDef = SyscallDef {
         },
     ],
     ret: RetType::Void,
+    paths: PathRelation::None,
 };
 
 pub static CHDIR: SyscallDef = SyscallDef {
@@ -5971,9 +6343,14 @@ pub static CHDIR: SyscallDef = SyscallDef {
         name: "dir",
         kind: ArgKind::PathPtr {
             direction: Direction::In,
+            dirfd_arg_idx: None,
         },
     }],
     ret: RetType::Void,
+    paths: PathRelation::Single(SyscallPathDef {
+        path_idx: 0,
+        dirfd_idx: None,
+    }),
 };
 
 pub static FCHDIR: SyscallDef = SyscallDef {
@@ -5986,6 +6363,7 @@ pub static FCHDIR: SyscallDef = SyscallDef {
         },
     }],
     ret: RetType::Void,
+    paths: PathRelation::None,
 };
 
 pub static PIVOT_ROOT: SyscallDef = SyscallDef {
@@ -5995,16 +6373,28 @@ pub static PIVOT_ROOT: SyscallDef = SyscallDef {
             name: "new_root",
             kind: ArgKind::PathPtr {
                 direction: Direction::In,
+                dirfd_arg_idx: None,
             },
         },
         ArgDef {
             name: "put_old",
             kind: ArgKind::PathPtr {
                 direction: Direction::In,
+                dirfd_arg_idx: None,
             },
         },
     ],
     ret: RetType::Void,
+    paths: PathRelation::SourceTarget {
+        src: SyscallPathDef {
+            path_idx: 0,
+            dirfd_idx: None,
+        },
+        dst: SyscallPathDef {
+            path_idx: 1,
+            dirfd_idx: None,
+        },
+    },
 };
 
 pub static STATFS: SyscallDef = SyscallDef {
@@ -6014,6 +6404,7 @@ pub static STATFS: SyscallDef = SyscallDef {
             name: "path",
             kind: ArgKind::PathPtr {
                 direction: Direction::In,
+                dirfd_arg_idx: None,
             },
         },
         ArgDef {
@@ -6025,6 +6416,10 @@ pub static STATFS: SyscallDef = SyscallDef {
         },
     ],
     ret: RetType::Void,
+    paths: PathRelation::Single(SyscallPathDef {
+        path_idx: 0,
+        dirfd_idx: None,
+    }),
 };
 
 pub static FSTATFS: SyscallDef = SyscallDef {
@@ -6046,6 +6441,7 @@ pub static FSTATFS: SyscallDef = SyscallDef {
         },
     ],
     ret: RetType::Void,
+    paths: PathRelation::None,
 };
 
 pub static INIT_MODULE: SyscallDef = SyscallDef {
@@ -6066,10 +6462,15 @@ pub static INIT_MODULE: SyscallDef = SyscallDef {
             name: "args",
             kind: ArgKind::PathPtr {
                 direction: Direction::In,
+                dirfd_arg_idx: None,
             },
         },
     ],
     ret: RetType::Void,
+    paths: PathRelation::Single(SyscallPathDef {
+        path_idx: 2,
+        dirfd_idx: None,
+    }),
 };
 
 pub static FINIT_MODULE: SyscallDef = SyscallDef {
@@ -6083,6 +6484,7 @@ pub static FINIT_MODULE: SyscallDef = SyscallDef {
             name: "args",
             kind: ArgKind::PathPtr {
                 direction: Direction::In,
+                dirfd_arg_idx: None,
             },
         },
         ArgDef {
@@ -6093,6 +6495,10 @@ pub static FINIT_MODULE: SyscallDef = SyscallDef {
         },
     ],
     ret: RetType::Void,
+    paths: PathRelation::Single(SyscallPathDef {
+        path_idx: 1,
+        dirfd_idx: None,
+    }),
 };
 
 pub static DELETE_MODULE: SyscallDef = SyscallDef {
@@ -6102,6 +6508,7 @@ pub static DELETE_MODULE: SyscallDef = SyscallDef {
             name: "name",
             kind: ArgKind::PathPtr {
                 direction: Direction::In,
+                dirfd_arg_idx: None,
             },
         },
         ArgDef {
@@ -6112,6 +6519,10 @@ pub static DELETE_MODULE: SyscallDef = SyscallDef {
         },
     ],
     ret: RetType::Void,
+    paths: PathRelation::Single(SyscallPathDef {
+        path_idx: 0,
+        dirfd_idx: None,
+    }),
 };
 
 pub static KEXEC_LOAD: SyscallDef = SyscallDef {
@@ -6140,6 +6551,7 @@ pub static KEXEC_LOAD: SyscallDef = SyscallDef {
         },
     ],
     ret: RetType::Void,
+    paths: PathRelation::None,
 };
 
 pub static SYSLOG: SyscallDef = SyscallDef {
@@ -6164,6 +6576,7 @@ pub static SYSLOG: SyscallDef = SyscallDef {
         },
     ],
     ret: RetType::Void,
+    paths: PathRelation::None,
 };
 
 pub static UNAME: SyscallDef = SyscallDef {
@@ -6176,6 +6589,7 @@ pub static UNAME: SyscallDef = SyscallDef {
         },
     }],
     ret: RetType::Void,
+    paths: PathRelation::None,
 };
 
 pub static SYSINFO: SyscallDef = SyscallDef {
@@ -6188,6 +6602,7 @@ pub static SYSINFO: SyscallDef = SyscallDef {
         },
     }],
     ret: RetType::Void,
+    paths: PathRelation::None,
 };
 
 pub static USTAT: SyscallDef = SyscallDef {
@@ -6206,6 +6621,7 @@ pub static USTAT: SyscallDef = SyscallDef {
         },
     ],
     ret: RetType::Void,
+    paths: PathRelation::None,
 };
 
 pub static ACCT: SyscallDef = SyscallDef {
@@ -6214,9 +6630,14 @@ pub static ACCT: SyscallDef = SyscallDef {
         name: "filename",
         kind: ArgKind::PathPtr {
             direction: Direction::In,
+            dirfd_arg_idx: None,
         },
     }],
     ret: RetType::Void,
+    paths: PathRelation::Single(SyscallPathDef {
+        path_idx: 0,
+        dirfd_idx: None,
+    }),
 };
 
 pub static GETRUSAGE: SyscallDef = SyscallDef {
@@ -6237,6 +6658,7 @@ pub static GETRUSAGE: SyscallDef = SyscallDef {
         },
     ],
     ret: RetType::Void,
+    paths: PathRelation::None,
 };
 
 pub static GETRLIMIT: SyscallDef = SyscallDef {
@@ -6257,6 +6679,7 @@ pub static GETRLIMIT: SyscallDef = SyscallDef {
         },
     ],
     ret: RetType::Void,
+    paths: PathRelation::None,
 };
 
 pub static SETRLIMIT: SyscallDef = SyscallDef {
@@ -6277,6 +6700,7 @@ pub static SETRLIMIT: SyscallDef = SyscallDef {
         },
     ],
     ret: RetType::Void,
+    paths: PathRelation::None,
 };
 
 pub static PRLIMIT64: SyscallDef = SyscallDef {
@@ -6308,6 +6732,7 @@ pub static PRLIMIT64: SyscallDef = SyscallDef {
         },
     ],
     ret: RetType::Void,
+    paths: PathRelation::None,
 };
 
 pub static IOPL: SyscallDef = SyscallDef {
@@ -6317,6 +6742,7 @@ pub static IOPL: SyscallDef = SyscallDef {
         kind: ArgKind::Int,
     }],
     ret: RetType::Void,
+    paths: PathRelation::None,
 };
 
 pub static IOPERM: SyscallDef = SyscallDef {
@@ -6336,6 +6762,7 @@ pub static IOPERM: SyscallDef = SyscallDef {
         },
     ],
     ret: RetType::Void,
+    paths: PathRelation::None,
 };
 
 pub static TIMER_CREATE: SyscallDef = SyscallDef {
@@ -6363,6 +6790,7 @@ pub static TIMER_CREATE: SyscallDef = SyscallDef {
         },
     ],
     ret: RetType::Void,
+    paths: PathRelation::None,
 };
 
 pub static TIMER_GETTIME: SyscallDef = SyscallDef {
@@ -6381,6 +6809,7 @@ pub static TIMER_GETTIME: SyscallDef = SyscallDef {
         },
     ],
     ret: RetType::Void,
+    paths: PathRelation::None,
 };
 
 pub static TIMER_GETOVERRUN: SyscallDef = SyscallDef {
@@ -6390,6 +6819,7 @@ pub static TIMER_GETOVERRUN: SyscallDef = SyscallDef {
         kind: ArgKind::Int,
     }],
     ret: RetType::Void,
+    paths: PathRelation::None,
 };
 
 pub static TIMER_SETTIME: SyscallDef = SyscallDef {
@@ -6421,6 +6851,7 @@ pub static TIMER_SETTIME: SyscallDef = SyscallDef {
         },
     ],
     ret: RetType::Void,
+    paths: PathRelation::None,
 };
 
 pub static TIMER_DELETE: SyscallDef = SyscallDef {
@@ -6430,6 +6861,7 @@ pub static TIMER_DELETE: SyscallDef = SyscallDef {
         kind: ArgKind::Int,
     }],
     ret: RetType::Void,
+    paths: PathRelation::None,
 };
 
 pub static TIME: SyscallDef = SyscallDef {
@@ -6442,6 +6874,7 @@ pub static TIME: SyscallDef = SyscallDef {
         },
     }],
     ret: RetType::Void,
+    paths: PathRelation::None,
 };
 
 pub static CLOCK_GETTIME: SyscallDef = SyscallDef {
@@ -6462,6 +6895,7 @@ pub static CLOCK_GETTIME: SyscallDef = SyscallDef {
         },
     ],
     ret: RetType::Void,
+    paths: PathRelation::None,
 };
 
 pub static CLOCK_SETTIME: SyscallDef = SyscallDef {
@@ -6482,6 +6916,7 @@ pub static CLOCK_SETTIME: SyscallDef = SyscallDef {
         },
     ],
     ret: RetType::Void,
+    paths: PathRelation::None,
 };
 
 pub static CLOCK_ADJTIME: SyscallDef = SyscallDef {
@@ -6502,6 +6937,7 @@ pub static CLOCK_ADJTIME: SyscallDef = SyscallDef {
         },
     ],
     ret: RetType::Void,
+    paths: PathRelation::None,
 };
 
 pub static CLOCK_GETRES: SyscallDef = SyscallDef {
@@ -6522,6 +6958,7 @@ pub static CLOCK_GETRES: SyscallDef = SyscallDef {
         },
     ],
     ret: RetType::Void,
+    paths: PathRelation::None,
 };
 
 pub static CLOCK_NANOSLEEP: SyscallDef = SyscallDef {
@@ -6555,6 +6992,7 @@ pub static CLOCK_NANOSLEEP: SyscallDef = SyscallDef {
         },
     ],
     ret: RetType::Void,
+    paths: PathRelation::None,
 };
 
 pub static RT_SIGACTION: SyscallDef = SyscallDef {
@@ -6591,6 +7029,7 @@ pub static RT_SIGACTION: SyscallDef = SyscallDef {
         },
     ],
     ret: RetType::Void,
+    paths: PathRelation::None,
 };
 
 pub static RT_SIGPROCMASK: SyscallDef = SyscallDef {
@@ -6622,12 +7061,14 @@ pub static RT_SIGPROCMASK: SyscallDef = SyscallDef {
         },
     ],
     ret: RetType::Void,
+    paths: PathRelation::None,
 };
 
 pub static RT_SIGRETURN: SyscallDef = SyscallDef {
     name: "rt_sigreturn",
     args: &[],
     ret: RetType::Void,
+    paths: PathRelation::None,
 };
 
 pub static RT_SIGPENDING: SyscallDef = SyscallDef {
@@ -6646,6 +7087,7 @@ pub static RT_SIGPENDING: SyscallDef = SyscallDef {
         },
     ],
     ret: RetType::Void,
+    paths: PathRelation::None,
 };
 
 pub static RT_SIGTIMEDWAIT: SyscallDef = SyscallDef {
@@ -6678,6 +7120,7 @@ pub static RT_SIGTIMEDWAIT: SyscallDef = SyscallDef {
         },
     ],
     ret: RetType::Void,
+    paths: PathRelation::None,
 };
 
 pub static RT_SIGSUSPEND: SyscallDef = SyscallDef {
@@ -6696,6 +7139,7 @@ pub static RT_SIGSUSPEND: SyscallDef = SyscallDef {
         },
     ],
     ret: RetType::Void,
+    paths: PathRelation::None,
 };
 
 pub static RT_SIGQUEUEINFO: SyscallDef = SyscallDef {
@@ -6718,6 +7162,7 @@ pub static RT_SIGQUEUEINFO: SyscallDef = SyscallDef {
         },
     ],
     ret: RetType::Void,
+    paths: PathRelation::None,
 };
 
 pub static RT_TGSIGQUEUEINFO: SyscallDef = SyscallDef {
@@ -6744,6 +7189,7 @@ pub static RT_TGSIGQUEUEINFO: SyscallDef = SyscallDef {
         },
     ],
     ret: RetType::Void,
+    paths: PathRelation::None,
 };
 
 pub static SIGALTSTACK: SyscallDef = SyscallDef {
@@ -6765,6 +7211,7 @@ pub static SIGALTSTACK: SyscallDef = SyscallDef {
         },
     ],
     ret: RetType::Void,
+    paths: PathRelation::None,
 };
 
 pub static TGKILL: SyscallDef = SyscallDef {
@@ -6784,6 +7231,7 @@ pub static TGKILL: SyscallDef = SyscallDef {
         },
     ],
     ret: RetType::Void,
+    paths: PathRelation::None,
 };
 
 pub static TKILL: SyscallDef = SyscallDef {
@@ -6799,12 +7247,14 @@ pub static TKILL: SyscallDef = SyscallDef {
         },
     ],
     ret: RetType::Void,
+    paths: PathRelation::None,
 };
 
 pub static PAUSE: SyscallDef = SyscallDef {
     name: "pause",
     args: &[],
     ret: RetType::Void,
+    paths: PathRelation::None,
 };
 
 pub static ALARM: SyscallDef = SyscallDef {
@@ -6814,6 +7264,7 @@ pub static ALARM: SyscallDef = SyscallDef {
         kind: ArgKind::Int,
     }],
     ret: RetType::Void,
+    paths: PathRelation::None,
 };
 
 pub static NANOSLEEP: SyscallDef = SyscallDef {
@@ -6835,6 +7286,7 @@ pub static NANOSLEEP: SyscallDef = SyscallDef {
         },
     ],
     ret: RetType::Void,
+    paths: PathRelation::None,
 };
 
 pub static GETITIMER: SyscallDef = SyscallDef {
@@ -6855,6 +7307,7 @@ pub static GETITIMER: SyscallDef = SyscallDef {
         },
     ],
     ret: RetType::Void,
+    paths: PathRelation::None,
 };
 
 pub static SETITIMER: SyscallDef = SyscallDef {
@@ -6882,6 +7335,7 @@ pub static SETITIMER: SyscallDef = SyscallDef {
         },
     ],
     ret: RetType::Void,
+    paths: PathRelation::None,
 };
 
 pub static EXIT: SyscallDef = SyscallDef {
@@ -6891,6 +7345,7 @@ pub static EXIT: SyscallDef = SyscallDef {
         kind: ArgKind::Int,
     }],
     ret: RetType::Void,
+    paths: PathRelation::None,
 };
 
 pub static EXIT_GROUP: SyscallDef = SyscallDef {
@@ -6900,6 +7355,7 @@ pub static EXIT_GROUP: SyscallDef = SyscallDef {
         kind: ArgKind::Int,
     }],
     ret: RetType::Void,
+    paths: PathRelation::None,
 };
 
 pub static WAITID: SyscallDef = SyscallDef {
@@ -6937,6 +7393,7 @@ pub static WAITID: SyscallDef = SyscallDef {
         },
     ],
     ret: RetType::Void,
+    paths: PathRelation::None,
 };
 
 pub static WAIT4: SyscallDef = SyscallDef {
@@ -6968,6 +7425,7 @@ pub static WAIT4: SyscallDef = SyscallDef {
         },
     ],
     ret: RetType::Void,
+    paths: PathRelation::None,
 };
 
 pub static TIMES: SyscallDef = SyscallDef {
@@ -6980,6 +7438,7 @@ pub static TIMES: SyscallDef = SyscallDef {
         },
     }],
     ret: RetType::Void,
+    paths: PathRelation::None,
 };
 
 pub static KILL: SyscallDef = SyscallDef {
@@ -6995,6 +7454,7 @@ pub static KILL: SyscallDef = SyscallDef {
         },
     ],
     ret: RetType::Void,
+    paths: PathRelation::None,
 };
 
 pub static SET_THREAD_AREA: SyscallDef = SyscallDef {
@@ -7007,6 +7467,7 @@ pub static SET_THREAD_AREA: SyscallDef = SyscallDef {
         },
     }],
     ret: RetType::Void,
+    paths: PathRelation::None,
 };
 
 pub static GET_THREAD_AREA: SyscallDef = SyscallDef {
@@ -7019,6 +7480,7 @@ pub static GET_THREAD_AREA: SyscallDef = SyscallDef {
         },
     }],
     ret: RetType::Void,
+    paths: PathRelation::None,
 };
 
 pub static PROCESS_VM_READV: SyscallDef = SyscallDef {
@@ -7056,6 +7518,7 @@ pub static PROCESS_VM_READV: SyscallDef = SyscallDef {
         },
     ],
     ret: RetType::Void,
+    paths: PathRelation::None,
 };
 
 pub static PROCESS_VM_WRITEV: SyscallDef = SyscallDef {
@@ -7093,6 +7556,7 @@ pub static PROCESS_VM_WRITEV: SyscallDef = SyscallDef {
         },
     ],
     ret: RetType::Void,
+    paths: PathRelation::None,
 };
 
 pub static SET_TID_ADDRESS: SyscallDef = SyscallDef {
@@ -7105,6 +7569,7 @@ pub static SET_TID_ADDRESS: SyscallDef = SyscallDef {
         },
     }],
     ret: RetType::Void,
+    paths: PathRelation::None,
 };
 
 pub static GETPRIORITY: SyscallDef = SyscallDef {
@@ -7122,6 +7587,7 @@ pub static GETPRIORITY: SyscallDef = SyscallDef {
         },
     ],
     ret: RetType::Void,
+    paths: PathRelation::None,
 };
 
 pub static SETPRIORITY: SyscallDef = SyscallDef {
@@ -7143,6 +7609,7 @@ pub static SETPRIORITY: SyscallDef = SyscallDef {
         },
     ],
     ret: RetType::Void,
+    paths: PathRelation::None,
 };
 
 pub static SCHED_GETSCHEDULER: SyscallDef = SyscallDef {
@@ -7152,6 +7619,7 @@ pub static SCHED_GETSCHEDULER: SyscallDef = SyscallDef {
         kind: ArgKind::Int,
     }],
     ret: RetType::Void,
+    paths: PathRelation::None,
 };
 
 pub static SCHED_SETSCHEDULER: SyscallDef = SyscallDef {
@@ -7176,6 +7644,7 @@ pub static SCHED_SETSCHEDULER: SyscallDef = SyscallDef {
         },
     ],
     ret: RetType::Void,
+    paths: PathRelation::None,
 };
 
 pub static SCHED_RR_GET_INTERVAL: SyscallDef = SyscallDef {
@@ -7194,6 +7663,7 @@ pub static SCHED_RR_GET_INTERVAL: SyscallDef = SyscallDef {
         },
     ],
     ret: RetType::Void,
+    paths: PathRelation::None,
 };
 
 pub static SCHED_GETPARAM: SyscallDef = SyscallDef {
@@ -7212,6 +7682,7 @@ pub static SCHED_GETPARAM: SyscallDef = SyscallDef {
         },
     ],
     ret: RetType::Void,
+    paths: PathRelation::None,
 };
 
 pub static SCHED_SETPARAM: SyscallDef = SyscallDef {
@@ -7230,6 +7701,7 @@ pub static SCHED_SETPARAM: SyscallDef = SyscallDef {
         },
     ],
     ret: RetType::Void,
+    paths: PathRelation::None,
 };
 
 pub static SCHED_GETAFFINITY: SyscallDef = SyscallDef {
@@ -7252,6 +7724,7 @@ pub static SCHED_GETAFFINITY: SyscallDef = SyscallDef {
         },
     ],
     ret: RetType::Void,
+    paths: PathRelation::None,
 };
 
 pub static SCHED_SETAFFINITY: SyscallDef = SyscallDef {
@@ -7274,6 +7747,7 @@ pub static SCHED_SETAFFINITY: SyscallDef = SyscallDef {
         },
     ],
     ret: RetType::Void,
+    paths: PathRelation::None,
 };
 
 pub static SCHED_GETATTR: SyscallDef = SyscallDef {
@@ -7300,6 +7774,7 @@ pub static SCHED_GETATTR: SyscallDef = SyscallDef {
         },
     ],
     ret: RetType::Void,
+    paths: PathRelation::None,
 };
 
 pub static SCHED_SETATTR: SyscallDef = SyscallDef {
@@ -7322,12 +7797,14 @@ pub static SCHED_SETATTR: SyscallDef = SyscallDef {
         },
     ],
     ret: RetType::Void,
+    paths: PathRelation::None,
 };
 
 pub static SCHED_YIELD: SyscallDef = SyscallDef {
     name: "sched_yield",
     args: &[],
     ret: RetType::Void,
+    paths: PathRelation::None,
 };
 
 pub static GETRANDOM: SyscallDef = SyscallDef {
@@ -7352,6 +7829,7 @@ pub static GETRANDOM: SyscallDef = SyscallDef {
         },
     ],
     ret: RetType::Void,
+    paths: PathRelation::None,
 };
 
 pub static REBOOT: SyscallDef = SyscallDef {
@@ -7377,6 +7855,7 @@ pub static REBOOT: SyscallDef = SyscallDef {
         },
     ],
     ret: RetType::Void,
+    paths: PathRelation::None,
 };
 
 pub static SWAPON: SyscallDef = SyscallDef {
@@ -7386,6 +7865,7 @@ pub static SWAPON: SyscallDef = SyscallDef {
             name: "specialfile",
             kind: ArgKind::PathPtr {
                 direction: Direction::In,
+                dirfd_arg_idx: None,
             },
         },
         ArgDef {
@@ -7396,6 +7876,10 @@ pub static SWAPON: SyscallDef = SyscallDef {
         },
     ],
     ret: RetType::Void,
+    paths: PathRelation::Single(SyscallPathDef {
+        path_idx: 0,
+        dirfd_idx: None,
+    }),
 };
 
 pub static SWAPOFF: SyscallDef = SyscallDef {
@@ -7404,9 +7888,14 @@ pub static SWAPOFF: SyscallDef = SyscallDef {
         name: "specialfile",
         kind: ArgKind::PathPtr {
             direction: Direction::In,
+            dirfd_arg_idx: None,
         },
     }],
     ret: RetType::Void,
+    paths: PathRelation::Single(SyscallPathDef {
+        path_idx: 0,
+        dirfd_idx: None,
+    }),
 };
 
 pub static SETHOSTNAME: SyscallDef = SyscallDef {
@@ -7425,6 +7914,7 @@ pub static SETHOSTNAME: SyscallDef = SyscallDef {
         },
     ],
     ret: RetType::Void,
+    paths: PathRelation::None,
 };
 
 pub static SETDOMAINNAME: SyscallDef = SyscallDef {
@@ -7443,6 +7933,7 @@ pub static SETDOMAINNAME: SyscallDef = SyscallDef {
         },
     ],
     ret: RetType::Void,
+    paths: PathRelation::None,
 };
 
 pub static GETTIMEOFDAY: SyscallDef = SyscallDef {
@@ -7464,6 +7955,7 @@ pub static GETTIMEOFDAY: SyscallDef = SyscallDef {
         },
     ],
     ret: RetType::Void,
+    paths: PathRelation::None,
 };
 
 pub static SETTIMEOFDAY: SyscallDef = SyscallDef {
@@ -7485,6 +7977,7 @@ pub static SETTIMEOFDAY: SyscallDef = SyscallDef {
         },
     ],
     ret: RetType::Void,
+    paths: PathRelation::None,
 };
 
 pub static ADJTIMEX: SyscallDef = SyscallDef {
@@ -7497,6 +7990,7 @@ pub static ADJTIMEX: SyscallDef = SyscallDef {
         },
     }],
     ret: RetType::Void,
+    paths: PathRelation::None,
 };
 
 pub static MEMBARRIER: SyscallDef = SyscallDef {
@@ -7514,6 +8008,7 @@ pub static MEMBARRIER: SyscallDef = SyscallDef {
         },
     ],
     ret: RetType::Void,
+    paths: PathRelation::None,
 };
 
 pub static RSEQ: SyscallDef = SyscallDef {
@@ -7540,6 +8035,7 @@ pub static RSEQ: SyscallDef = SyscallDef {
         },
     ],
     ret: RetType::Void,
+    paths: PathRelation::None,
 };
 
 pub static PIDFD_SEND_SIGNAL: SyscallDef = SyscallDef {
@@ -7566,6 +8062,7 @@ pub static PIDFD_SEND_SIGNAL: SyscallDef = SyscallDef {
         },
     ],
     ret: RetType::Void,
+    paths: PathRelation::None,
 };
 
 pub static PIDFD_OPEN: SyscallDef = SyscallDef {
@@ -7581,6 +8078,7 @@ pub static PIDFD_OPEN: SyscallDef = SyscallDef {
         },
     ],
     ret: RetType::Void,
+    paths: PathRelation::None,
 };
 
 pub static PIDFD_GETFD: SyscallDef = SyscallDef {
@@ -7603,6 +8101,7 @@ pub static PIDFD_GETFD: SyscallDef = SyscallDef {
         },
     ],
     ret: RetType::Fd,
+    paths: PathRelation::None,
 };
 
 pub static CLOSE_RANGE: SyscallDef = SyscallDef {
@@ -7630,6 +8129,7 @@ pub static CLOSE_RANGE: SyscallDef = SyscallDef {
         },
     ],
     ret: RetType::Void,
+    paths: PathRelation::None,
 };
 
 pub static ACCESS: SyscallDef = SyscallDef {
@@ -7639,6 +8139,7 @@ pub static ACCESS: SyscallDef = SyscallDef {
             name: "path",
             kind: ArgKind::PathPtr {
                 direction: Direction::In,
+                dirfd_arg_idx: None,
             },
         },
         ArgDef {
@@ -7649,6 +8150,10 @@ pub static ACCESS: SyscallDef = SyscallDef {
         },
     ],
     ret: RetType::Int,
+    paths: PathRelation::Single(SyscallPathDef {
+        path_idx: 0,
+        dirfd_idx: None,
+    }),
 };
 
 pub static FSTATAT: SyscallDef = SyscallDef {
@@ -7665,6 +8170,7 @@ pub static FSTATAT: SyscallDef = SyscallDef {
             name: "file",
             kind: ArgKind::PathPtr {
                 direction: Direction::In,
+                dirfd_arg_idx: Some(0),
             },
         },
         ArgDef {
@@ -7682,12 +8188,17 @@ pub static FSTATAT: SyscallDef = SyscallDef {
         },
     ],
     ret: RetType::Int,
+    paths: PathRelation::Single(SyscallPathDef {
+        path_idx: 1,
+        dirfd_idx: Some(0),
+    }),
 };
 
 pub static AFS_SYSCALL: SyscallDef = SyscallDef {
     name: "afs_syscall",
     args: &[],
     ret: RetType::Void,
+    paths: PathRelation::None,
 };
 
 pub static CREATE_MODULE: SyscallDef = SyscallDef {
@@ -7697,6 +8208,7 @@ pub static CREATE_MODULE: SyscallDef = SyscallDef {
             name: "name",
             kind: ArgKind::PathPtr {
                 direction: Direction::In,
+                dirfd_arg_idx: None,
             },
         },
         ArgDef {
@@ -7705,6 +8217,10 @@ pub static CREATE_MODULE: SyscallDef = SyscallDef {
         },
     ],
     ret: RetType::Void,
+    paths: PathRelation::Single(SyscallPathDef {
+        path_idx: 0,
+        dirfd_idx: None,
+    }),
 };
 
 pub static GET_KERNEL_SYMS: SyscallDef = SyscallDef {
@@ -7717,6 +8233,7 @@ pub static GET_KERNEL_SYMS: SyscallDef = SyscallDef {
         },
     }],
     ret: RetType::Void,
+    paths: PathRelation::None,
 };
 
 pub static GETPMSG: SyscallDef = SyscallDef {
@@ -7759,6 +8276,7 @@ pub static GETPMSG: SyscallDef = SyscallDef {
         },
     ],
     ret: RetType::Void,
+    paths: PathRelation::None,
 };
 
 pub static NFSSERVCTL: SyscallDef = SyscallDef {
@@ -7784,6 +8302,7 @@ pub static NFSSERVCTL: SyscallDef = SyscallDef {
         },
     ],
     ret: RetType::Void,
+    paths: PathRelation::None,
 };
 
 pub static PUTPMSG: SyscallDef = SyscallDef {
@@ -7820,6 +8339,7 @@ pub static PUTPMSG: SyscallDef = SyscallDef {
         },
     ],
     ret: RetType::Void,
+    paths: PathRelation::None,
 };
 
 pub static QUERY_MODULE: SyscallDef = SyscallDef {
@@ -7829,6 +8349,7 @@ pub static QUERY_MODULE: SyscallDef = SyscallDef {
             name: "name",
             kind: ArgKind::PathPtr {
                 direction: Direction::In,
+                dirfd_arg_idx: None,
             },
         },
         ArgDef {
@@ -7855,12 +8376,17 @@ pub static QUERY_MODULE: SyscallDef = SyscallDef {
         },
     ],
     ret: RetType::Void,
+    paths: PathRelation::Single(SyscallPathDef {
+        path_idx: 0,
+        dirfd_idx: None,
+    }),
 };
 
 pub static SECURITY: SyscallDef = SyscallDef {
     name: "security",
     args: &[],
     ret: RetType::Void,
+    paths: PathRelation::None,
 };
 
 pub static _SYSCTL: SyscallDef = SyscallDef {
@@ -7873,12 +8399,14 @@ pub static _SYSCTL: SyscallDef = SyscallDef {
         },
     }],
     ret: RetType::Void,
+    paths: PathRelation::None,
 };
 
 pub static TUXCALL: SyscallDef = SyscallDef {
     name: "tuxcall",
     args: &[],
     ret: RetType::Void,
+    paths: PathRelation::None,
 };
 
 pub static USELIB: SyscallDef = SyscallDef {
@@ -7887,15 +8415,21 @@ pub static USELIB: SyscallDef = SyscallDef {
         name: "library",
         kind: ArgKind::PathPtr {
             direction: Direction::In,
+            dirfd_arg_idx: None,
         },
     }],
     ret: RetType::Void,
+    paths: PathRelation::Single(SyscallPathDef {
+        path_idx: 0,
+        dirfd_idx: None,
+    }),
 };
 
 pub static VSERVER: SyscallDef = SyscallDef {
     name: "vserver",
     args: &[],
     ret: RetType::Void,
+    paths: PathRelation::None,
 };
 
 pub static REGISTRY: Lazy<HashMap<Sysnr, &'static SyscallDef>> = Lazy::new(|| {

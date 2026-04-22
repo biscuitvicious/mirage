@@ -32,6 +32,41 @@ impl Registry {
         self.defs.get(&no).copied()
     }
 
+    pub fn paths(
+        &self,
+        no: Sysnr,
+        args: &[u64; 6],
+        tracee: &crate::tracee::thread::TraceeThread,
+    ) -> anyhow::Result<SyscallPaths> {
+        let def = self
+            .lookup(no)
+            .ok_or_else(|| anyhow::anyhow!("Syscall not in registry: {}", no))?;
+
+        let decode_path = |p: &SyscallPathDef| -> anyhow::Result<SyscallPath> {
+            let ptr = args[p.path_idx];
+            let path = if ptr != 0 {
+                Some(tracee.memory.read_string(ptr)?.into())
+            } else {
+                None
+            };
+            let dirfd = p.dirfd_idx.map(|idx| args[idx] as i32);
+            Ok(SyscallPath {
+                path,
+                dirfd,
+                arg_idx: p.path_idx,
+            })
+        };
+
+        match def.paths {
+            PathRelation::None => Ok(SyscallPaths::None),
+            PathRelation::Single(p) => Ok(SyscallPaths::Single(decode_path(&p)?)),
+            PathRelation::SourceTarget { src, dst } => Ok(SyscallPaths::SourceTarget {
+                src: decode_path(&src)?,
+                dst: decode_path(&dst)?,
+            }),
+        }
+    }
+
     pub fn decode(
         &self,
         no: Sysnr,
@@ -47,9 +82,22 @@ impl Registry {
             let val = args[i];
             let arg = match &arg_def.kind {
                 ArgKind::Fd { .. } => DecodedArg::Fd(val as i32),
-                ArgKind::PathPtr { direction } => {
-                    if *direction == Direction::In && val != 0 {
-                        DecodedArg::Path(tracee.memory.read_string(val)?.into())
+                ArgKind::PathPtr {
+                    direction,
+                    dirfd_arg_idx,
+                } => {
+                    if *direction == Direction::In {
+                        let path = if val != 0 {
+                            Some(tracee.memory.read_string(val)?.into())
+                        } else {
+                            None
+                        };
+                        let dirfd = dirfd_arg_idx.map(|idx| args[idx] as i32);
+                        DecodedArg::Path(SyscallPath {
+                            path,
+                            dirfd,
+                            arg_idx: i,
+                        })
                     } else {
                         DecodedArg::Addr(val)
                     }
