@@ -464,7 +464,6 @@ sysfs$3(option const[3])
 statfs(path ptr[in, filename], buf buffer[out])
 fstatfs(fd fd, buf buffer[out])
 
-uselib(lib ptr_binfmt_file)
 init_module(mod ptr[in, binfmt_elf64], len len[mod], args ptr[in, string])
 finit_module(fd fd_binfmt, args ptr[in, string], flags flags[finit_module_flags])
 delete_module(name ptr[in, string], flags flags[delete_module_flags])
@@ -1463,3 +1462,17 @@ define KCOV_REMOTE_ENABLE	1075340134
 # Also affect system-wide state, so not reproducible anyway.
 # sched_get_priority_max
 # sched_get_priority_min
+
+# Parity with 'syscalls' crate
+afs_syscall()
+create_module(name ptr[in, string], size intptr)
+get_kernel_syms(table ptr[out, array[int8]])
+getpmsg(fd fd, hdr ptr[inout, array[int8]], dat ptr[inout, array[int8]], band ptr[inout, int32], flag ptr[inout, int32])
+nfsservctl(cmd int32, argp ptr[inout, array[int8]], resp ptr[inout, array[int8]])
+putpmsg(fd fd, hdr ptr[in, array[int8]], dat ptr[in, array[int8]], band int32, flag int32)
+query_module(name ptr[in, string], which int32, buf ptr[out, array[int8]], bufsize len[buf], retptr ptr[out, intptr])
+security()
+_sysctl(args ptr[inout, array[int8]])
+tuxcall()
+uselib(library ptr[in, filename])
+vserver()

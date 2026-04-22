@@ -1,7 +1,7 @@
 use std::ops::ControlFlow;
 
+use crate::registry::generated::Sysnr;
 use anyhow::{Context, Result, bail, format_err};
-use syscalls::Sysno;
 use tracing::info;
 
 use crate::tracee::{
@@ -34,9 +34,9 @@ pub fn execute_mmap_injection(
 
     #[cfg(target_arch = "x86_64")]
     {
-        use syscalls::Sysno::*;
-        native.rax = mmap as u64;
-        native.orig_rax = mmap as u64;
+        use crate::registry::generated::Sysnr::*;
+        native.rax = mmap.kernel_nr();
+        native.orig_rax = mmap.kernel_nr();
         [
             native.rdi, native.rsi, native.rdx, native.r10, native.r8, native.r9,
         ] = args;
@@ -44,8 +44,8 @@ pub fn execute_mmap_injection(
 
     #[cfg(target_arch = "aarch64")]
     {
-        use syscalls::Sysno::*;
-        native.regs[8] = mmap as u64;
+        use crate::registry::generated::Sysnr::*;
+        native.regs[8] = mmap.kernel_nr();
         native.regs[0..6].copy_from_slice(&args);
         native.orig_x0 = 0;
     }
@@ -85,10 +85,10 @@ pub fn scratch_alloc(
     thread: &mut TracedThread,
     syscall: &mut CurrentSyscall,
 ) -> Result<ControlFlow<()>> {
-    const INJECT_MMAP_SYSCALL_BLACKLIST: &[Sysno] = &[
-        /* execve, execveat, */ Sysno::exit,
-        Sysno::exit_group,
-        Sysno::rt_sigreturn,
+    const INJECT_MMAP_SYSCALL_BLACKLIST: &[Sysnr] = &[
+        /* execve, execveat, */ Sysnr::exit,
+        Sysnr::exit_group,
+        Sysnr::rt_sigreturn,
     ];
 
     if INJECT_MMAP_SYSCALL_BLACKLIST.contains(&syscall.no) {

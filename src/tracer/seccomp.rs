@@ -78,109 +78,109 @@ const fn ld_abs(offset: u32) -> sock_filter {
 ///
 /// Also used by the hypervisor to determine whether a `PtraceSyscall` stop should
 /// be short-circuited with minimal processing after allowing for mmap injection.
-use syscalls::Sysno;
+use crate::registry::generated::Sysnr;
 
 #[cfg(target_arch = "x86_64")]
-pub const SECCOMP_TRACE_SYSCALLS: &[Sysno] = &[
-    Sysno::access,      // path permission check
-    Sysno::chdir,       // working directory change
-    Sysno::chmod,       // file mode change
-    Sysno::chown,       // file ownership change
-    Sysno::clone,       // process/thread creation
-    Sysno::close,       // fd closure (synthetic fd cleanup)
-    Sysno::close_range, // bulk fd closure
-    Sysno::creat,       // file create (legacy open with O_CREAT|O_WRONLY|O_TRUNC)
-    Sysno::dup,         // fd duplication
-    Sysno::dup2,        // fd duplication
-    Sysno::dup3,        // fd duplication with flags
-    Sysno::execve,      // program execution
-    Sysno::execveat,    // program execution with fd
-    Sysno::exit_group,  // process exit
-    Sysno::faccessat,   // path permission check (dirfd variant)
-    Sysno::faccessat2,  // path permission check (with flags)
-    Sysno::fchdir,      // working directory change via fd
-    Sysno::fchmod,      // fd mode change (synthetic fd virtualization)
-    Sysno::fchmodat,    // file mode change (dirfd variant)
-    Sysno::fchown,      // fd ownership change (synthetic fd virtualization)
-    Sysno::fchownat,    // file ownership change (dirfd variant)
-    Sysno::fallocate,   // fd space allocation (synthetic fd virtualization)
-    Sysno::ftruncate,   // fd truncation (synthetic fd virtualization)
-    Sysno::ioctl,       // I/O control (debug)
-    Sysno::socket,      // socket creation (debug)
-    Sysno::connect,     // socket connection (debug)
-    Sysno::link,        // hard link creation (x86_64 legacy)
-    Sysno::linkat,      // hard link creation (dirfd variant)
-    Sysno::mknod,       // device/node creation (x86_64 legacy, device escape guard)
-    Sysno::mknodat,     // device/node creation (dirfd variant, device escape guard)
-    Sysno::fcntl,       // fd control operations
-    Sysno::fstat,       // fd stat (for synthetic fd virtualization)
-    Sysno::getcwd,      // get working directory (path rewrite)
-    Sysno::getdents64,  // directory listing (VFS entry merging)
-    Sysno::lstat,       // stat without symlink follow
-    Sysno::lchown,      // file ownership change without following symlinks
-    Sysno::mkdir,       // directory creation
-    Sysno::mkdirat,     // directory creation (dirfd variant)
-    Sysno::newfstatat,  // stat (dirfd variant)
-    Sysno::open,        // file open (path rewrite)
-    Sysno::openat,      // file open (dirfd variant, path rewrite)
-    Sysno::openat2,     // file open with resolve flags (path rewrite)
-    Sysno::readlink,    // read symlink target
-    Sysno::readlinkat,  // read symlink target (dirfd variant)
-    Sysno::rename,      // file rename
-    Sysno::renameat,    // file rename (dirfd variant)
-    Sysno::renameat2,   // file rename with flags (dirfd variant)
-    Sysno::rmdir,       // directory removal
-    Sysno::stat,        // file stat
-    Sysno::statfs,      // filesystem stat
-    Sysno::statx,       // extended file stat
-    Sysno::symlink,     // symlink creation
-    Sysno::symlinkat,   // symlink creation (dirfd variant)
-    Sysno::truncate,    // file truncation by path
-    Sysno::uname,       // system name (nodename virtualization)
-    Sysno::unlink,      // file removal
-    Sysno::unlinkat,    // file removal (dirfd variant)
-    Sysno::utimensat,   // file timestamp update
+pub const SECCOMP_TRACE_SYSCALLS: &[Sysnr] = &[
+    Sysnr::access,      // path permission check
+    Sysnr::chdir,       // working directory change
+    Sysnr::chmod,       // file mode change
+    Sysnr::chown,       // file ownership change
+    Sysnr::clone,       // process/thread creation
+    Sysnr::close,       // fd closure (synthetic fd cleanup)
+    Sysnr::close_range, // bulk fd closure
+    Sysnr::creat,       // file create (legacy open with O_CREAT|O_WRONLY|O_TRUNC)
+    Sysnr::dup,         // fd duplication
+    Sysnr::dup2,        // fd duplication
+    Sysnr::dup3,        // fd duplication with flags
+    Sysnr::execve,      // program execution
+    Sysnr::execveat,    // program execution with fd
+    Sysnr::exit_group,  // process exit
+    Sysnr::faccessat,   // path permission check (dirfd variant)
+    Sysnr::faccessat2,  // path permission check (with flags)
+    Sysnr::fchdir,      // working directory change via fd
+    Sysnr::fchmod,      // fd mode change (synthetic fd virtualization)
+    Sysnr::fchmodat,    // file mode change (dirfd variant)
+    Sysnr::fchown,      // fd ownership change (synthetic fd virtualization)
+    Sysnr::fchownat,    // file ownership change (dirfd variant)
+    Sysnr::fallocate,   // fd space allocation (synthetic fd virtualization)
+    Sysnr::ftruncate,   // fd truncation (synthetic fd virtualization)
+    Sysnr::ioctl,       // I/O control (debug)
+    Sysnr::socket,      // socket creation (debug)
+    Sysnr::connect,     // socket connection (debug)
+    Sysnr::link,        // hard link creation (x86_64 legacy)
+    Sysnr::linkat,      // hard link creation (dirfd variant)
+    Sysnr::mknod,       // device/node creation (x86_64 legacy, device escape guard)
+    Sysnr::mknodat,     // device/node creation (dirfd variant, device escape guard)
+    Sysnr::fcntl,       // fd control operations
+    Sysnr::fstat,       // fd stat (for synthetic fd virtualization)
+    Sysnr::getcwd,      // get working directory (path rewrite)
+    Sysnr::getdents64,  // directory listing (VFS entry merging)
+    Sysnr::lstat,       // stat without symlink follow
+    Sysnr::lchown,      // file ownership change without following symlinks
+    Sysnr::mkdir,       // directory creation
+    Sysnr::mkdirat,     // directory creation (dirfd variant)
+    Sysnr::newfstatat,  // stat (dirfd variant)
+    Sysnr::open,        // file open (path rewrite)
+    Sysnr::openat,      // file open (dirfd variant, path rewrite)
+    Sysnr::openat2,     // file open with resolve flags (path rewrite)
+    Sysnr::readlink,    // read symlink target
+    Sysnr::readlinkat,  // read symlink target (dirfd variant)
+    Sysnr::rename,      // file rename
+    Sysnr::renameat,    // file rename (dirfd variant)
+    Sysnr::renameat2,   // file rename with flags (dirfd variant)
+    Sysnr::rmdir,       // directory removal
+    Sysnr::stat,        // file stat
+    Sysnr::statfs,      // filesystem stat
+    Sysnr::statx,       // extended file stat
+    Sysnr::symlink,     // symlink creation
+    Sysnr::symlinkat,   // symlink creation (dirfd variant)
+    Sysnr::truncate,    // file truncation by path
+    Sysnr::uname,       // system name (nodename virtualization)
+    Sysnr::unlink,      // file removal
+    Sysnr::unlinkat,    // file removal (dirfd variant)
+    Sysnr::utimensat,   // file timestamp update
 ];
 
 #[cfg(target_arch = "aarch64")]
-pub const SECCOMP_TRACE_SYSCALLS: &[Sysno] = &[
-    Sysno::chdir,       // working directory change
-    Sysno::clone,       // process/thread creation
-    Sysno::close,       // fd closure (synthetic fd cleanup)
-    Sysno::close_range, // bulk fd closure
-    Sysno::dup,         // fd duplication
-    Sysno::dup3,        // fd duplication with flags
-    Sysno::execve,      // program execution
-    Sysno::execveat,    // program execution with fd
-    Sysno::exit_group,  // process exit
-    Sysno::faccessat,   // path permission check (dirfd variant)
-    Sysno::faccessat2,  // path permission check (with flags)
-    Sysno::fchdir,      // working directory change via fd
-    Sysno::fchmod,      // fd mode change (synthetic fd virtualization)
-    Sysno::fchmodat,    // file mode change (dirfd variant)
-    Sysno::fchown,      // fd ownership change (synthetic fd virtualization)
-    Sysno::fchownat,    // file ownership change (dirfd variant)
-    Sysno::fallocate,   // fd space allocation (synthetic fd virtualization)
-    Sysno::ftruncate,   // fd truncation (synthetic fd virtualization)
-    Sysno::linkat,      // hard link creation (dirfd variant)
-    Sysno::mknodat,     // device/node creation (dirfd variant, device escape guard)
-    Sysno::fcntl,       // fd control operations
-    Sysno::fstatat,     // stat (dirfd variant)
-    Sysno::getcwd,      // get working directory (path rewrite)
-    Sysno::getdents64,  // directory listing (VFS entry merging)
-    Sysno::mkdirat,     // directory creation (dirfd variant)
-    Sysno::openat,      // file open (path rewrite)
-    Sysno::openat2,     // file open with resolve flags (path rewrite)
-    Sysno::readlinkat,  // read symlink target (dirfd variant)
-    Sysno::renameat,    // file rename (dirfd variant)
-    Sysno::renameat2,   // file rename with flags (dirfd variant)
-    Sysno::statfs,      // filesystem stat
-    Sysno::statx,       // extended file stat
-    Sysno::symlinkat,   // symlink creation (dirfd variant)
-    Sysno::truncate,    // file truncation by path
-    Sysno::uname,       // system name (nodename virtualization)
-    Sysno::unlinkat,    // file removal (dirfd variant)
-    Sysno::utimensat,   // file timestamp update
+pub const SECCOMP_TRACE_SYSCALLS: &[Sysnr] = &[
+    Sysnr::chdir,       // working directory change
+    Sysnr::clone,       // process/thread creation
+    Sysnr::close,       // fd closure (synthetic fd cleanup)
+    Sysnr::close_range, // bulk fd closure
+    Sysnr::dup,         // fd duplication
+    Sysnr::dup3,        // fd duplication with flags
+    Sysnr::execve,      // program execution
+    Sysnr::execveat,    // program execution with fd
+    Sysnr::exit_group,  // process exit
+    Sysnr::faccessat,   // path permission check (dirfd variant)
+    Sysnr::faccessat2,  // path permission check (with flags)
+    Sysnr::fchdir,      // working directory change via fd
+    Sysnr::fchmod,      // fd mode change (synthetic fd virtualization)
+    Sysnr::fchmodat,    // file mode change (dirfd variant)
+    Sysnr::fchown,      // fd ownership change (synthetic fd virtualization)
+    Sysnr::fchownat,    // file ownership change (dirfd variant)
+    Sysnr::fallocate,   // fd space allocation (synthetic fd virtualization)
+    Sysnr::ftruncate,   // fd truncation (synthetic fd virtualization)
+    Sysnr::linkat,      // hard link creation (dirfd variant)
+    Sysnr::mknodat,     // device/node creation (dirfd variant, device escape guard)
+    Sysnr::fcntl,       // fd control operations
+    Sysnr::newfstatat,  // stat (dirfd variant)
+    Sysnr::getcwd,      // get working directory (path rewrite)
+    Sysnr::getdents64,  // directory listing (VFS entry merging)
+    Sysnr::mkdirat,     // directory creation (dirfd variant)
+    Sysnr::openat,      // file open (path rewrite)
+    Sysnr::openat2,     // file open with resolve flags (path rewrite)
+    Sysnr::readlinkat,  // read symlink target (dirfd variant)
+    Sysnr::renameat,    // file rename (dirfd variant)
+    Sysnr::renameat2,   // file rename with flags (dirfd variant)
+    Sysnr::statfs,      // filesystem stat
+    Sysnr::statx,       // extended file stat
+    Sysnr::symlinkat,   // symlink creation (dirfd variant)
+    Sysnr::truncate,    // file truncation by path
+    Sysnr::uname,       // system name (nodename virtualization)
+    Sysnr::unlinkat,    // file removal (dirfd variant)
+    Sysnr::utimensat,   // file timestamp update
 ];
 
 /// Check if a syscall number is in the seccomp trace list.
@@ -220,14 +220,14 @@ pub const SECCOMP_TRACE_SYSCALLS: &[Sysno] = &[
 /// # Examples
 ///
 /// ```ignore
-/// use syscalls::Sysno;
+/// use crate::registry::generated::Sysnr;
 /// use crate::tracer::seccomp::is_seccomp_traced_syscall;
 ///
-/// if !is_seccomp_traced_syscall(Sysno::getpid) {
+/// if !is_seccomp_traced_syscall(Sysnr::getpid) {
 ///     return Ok(());  // Skip handler for untraced syscalls
 /// }
 /// ```
-pub fn is_seccomp_traced_syscall(sysno: Sysno) -> bool {
+pub fn is_seccomp_traced_syscall(sysno: Sysnr) -> bool {
     SECCOMP_TRACE_SYSCALLS.contains(&sysno)
 }
 
@@ -238,7 +238,7 @@ pub fn is_seccomp_traced_syscall(sysno: Sysno) -> bool {
 /// - If no match: jf=1, skip RET_TRACE, fall through to next check
 #[cfg(target_arch = "x86_64")]
 pub fn bpf_program() -> Vec<sock_filter> {
-    use syscalls::Sysno::*;
+    use crate::registry::generated::Sysnr::*;
 
     let mut prog = vec![
         // Prologue: arch check + load syscall number.
@@ -247,14 +247,14 @@ pub fn bpf_program() -> Vec<sock_filter> {
         ret_val(SECCOMP_RET_ALLOW),
         ld_abs(OFF_NR),
         // Mock syscalls: setuid/setgid → ERRNO(0).
-        jeq(setuid as u32, 0, 1),
+        jeq(setuid.kernel_nr() as u32, 0, 1),
         ret_val(SECCOMP_RET_ERRNO),
-        jeq(setgid as u32, 0, 1),
+        jeq(setgid.kernel_nr() as u32, 0, 1),
         ret_val(SECCOMP_RET_ERRNO),
     ];
 
     for sysno in SECCOMP_TRACE_SYSCALLS {
-        prog.push(jeq(sysno.id() as u32, 0, 1));
+        prog.push(jeq(sysno.kernel_nr() as u32, 0, 1));
         prog.push(ret_val(SECCOMP_RET_TRACE));
     }
 
@@ -264,21 +264,21 @@ pub fn bpf_program() -> Vec<sock_filter> {
 
 #[cfg(target_arch = "aarch64")]
 pub fn bpf_program() -> Vec<sock_filter> {
-    use syscalls::Sysno::*;
+    use crate::registry::generated::Sysnr::*;
 
     let mut prog = vec![
         ld_abs(OFF_ARCH),
         jeq(AUDIT_ARCH, 1, 0),
         ret_val(SECCOMP_RET_ALLOW),
         ld_abs(OFF_NR),
-        jeq(setuid as u32, 0, 1),
+        jeq(setuid.kernel_nr() as u32, 0, 1),
         ret_val(SECCOMP_RET_ERRNO),
-        jeq(setgid as u32, 0, 1),
+        jeq(setgid.kernel_nr() as u32, 0, 1),
         ret_val(SECCOMP_RET_ERRNO),
     ];
 
     for sysno in SECCOMP_TRACE_SYSCALLS {
-        prog.push(jeq(sysno.id() as u32, 0, 1));
+        prog.push(jeq(sysno.kernel_nr() as u32, 0, 1));
         prog.push(ret_val(SECCOMP_RET_TRACE));
     }
 
@@ -482,38 +482,38 @@ mod tests {
 
     #[test]
     fn test_simulate_mock_syscall_returns_errno() {
-        use syscalls::Sysno::*;
-        assert_eq!(simulate(setuid as u32), SECCOMP_RET_ERRNO);
-        assert_eq!(simulate(setgid as u32), SECCOMP_RET_ERRNO);
+        use crate::registry::generated::Sysnr::*;
+        assert_eq!(simulate(setuid.kernel_nr() as u32), SECCOMP_RET_ERRNO);
+        assert_eq!(simulate(setgid.kernel_nr() as u32), SECCOMP_RET_ERRNO);
     }
 
     #[test]
     fn test_simulate_traced_syscall_returns_trace() {
-        use syscalls::Sysno::*;
-        assert_eq!(simulate(openat as u32), SECCOMP_RET_TRACE);
-        assert_eq!(simulate(execve as u32), SECCOMP_RET_TRACE);
-        assert_eq!(simulate(close as u32), SECCOMP_RET_TRACE);
-        assert_eq!(simulate(fchmod as u32), SECCOMP_RET_TRACE);
-        assert_eq!(simulate(fchown as u32), SECCOMP_RET_TRACE);
-        assert_eq!(simulate(ftruncate as u32), SECCOMP_RET_TRACE);
-        assert_eq!(simulate(fallocate as u32), SECCOMP_RET_TRACE);
-        assert_eq!(simulate(truncate as u32), SECCOMP_RET_TRACE);
-        assert_eq!(simulate(linkat as u32), SECCOMP_RET_TRACE);
-        assert_eq!(simulate(mknodat as u32), SECCOMP_RET_TRACE);
+        use crate::registry::generated::Sysnr::*;
+        assert_eq!(simulate(openat.kernel_nr() as u32), SECCOMP_RET_TRACE);
+        assert_eq!(simulate(execve.kernel_nr() as u32), SECCOMP_RET_TRACE);
+        assert_eq!(simulate(close.kernel_nr() as u32), SECCOMP_RET_TRACE);
+        assert_eq!(simulate(fchmod.kernel_nr() as u32), SECCOMP_RET_TRACE);
+        assert_eq!(simulate(fchown.kernel_nr() as u32), SECCOMP_RET_TRACE);
+        assert_eq!(simulate(ftruncate.kernel_nr() as u32), SECCOMP_RET_TRACE);
+        assert_eq!(simulate(fallocate.kernel_nr() as u32), SECCOMP_RET_TRACE);
+        assert_eq!(simulate(truncate.kernel_nr() as u32), SECCOMP_RET_TRACE);
+        assert_eq!(simulate(linkat.kernel_nr() as u32), SECCOMP_RET_TRACE);
+        assert_eq!(simulate(mknodat.kernel_nr() as u32), SECCOMP_RET_TRACE);
 
         #[cfg(target_arch = "x86_64")]
         {
-            assert_eq!(simulate(link as u32), SECCOMP_RET_TRACE);
-            assert_eq!(simulate(mknod as u32), SECCOMP_RET_TRACE);
-            assert_eq!(simulate(newfstatat as u32), SECCOMP_RET_TRACE);
-            assert_eq!(simulate(access as u32), SECCOMP_RET_TRACE);
-            assert_eq!(simulate(lchown as u32), SECCOMP_RET_TRACE);
+            assert_eq!(simulate(link.kernel_nr() as u32), SECCOMP_RET_TRACE);
+            assert_eq!(simulate(mknod.kernel_nr() as u32), SECCOMP_RET_TRACE);
+            assert_eq!(simulate(newfstatat.kernel_nr() as u32), SECCOMP_RET_TRACE);
+            assert_eq!(simulate(access.kernel_nr() as u32), SECCOMP_RET_TRACE);
+            assert_eq!(simulate(lchown.kernel_nr() as u32), SECCOMP_RET_TRACE);
         }
 
         #[cfg(target_arch = "aarch64")]
         {
-            assert_eq!(simulate(fstatat as u32), SECCOMP_RET_TRACE);
-            assert_eq!(simulate(faccessat as u32), SECCOMP_RET_TRACE);
+            assert_eq!(simulate(newfstatat.kernel_nr() as u32), SECCOMP_RET_TRACE);
+            assert_eq!(simulate(faccessat.kernel_nr() as u32), SECCOMP_RET_TRACE);
         }
     }
 
@@ -524,7 +524,7 @@ mod tests {
 
     #[test]
     fn test_is_seccomp_traced_syscall() {
-        use syscalls::Sysno::*;
+        use crate::registry::generated::Sysnr::*;
 
         assert!(is_seccomp_traced_syscall(openat));
         assert!(is_seccomp_traced_syscall(execve));
@@ -548,7 +548,7 @@ mod tests {
 
     #[test]
     fn test_is_seccomp_traced_syscall_untraced() {
-        use syscalls::Sysno::*;
+        use crate::registry::generated::Sysnr::*;
 
         #[cfg(target_arch = "x86_64")]
         {

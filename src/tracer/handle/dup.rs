@@ -1,7 +1,7 @@
 use std::ops::ControlFlow;
 
+use crate::registry::generated::Sysnr::*;
 use anyhow::Result;
-use syscalls::Sysno::*;
 use tracing::info;
 
 use crate::tracer::{thread::TracedThread, work_state::CurrentSyscall};

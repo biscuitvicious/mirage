@@ -3,13 +3,21 @@ use super::types::*;
 use once_cell::sync::Lazy;
 use std::collections::HashMap;
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Default)]
 #[allow(non_camel_case_types)]
 pub enum Sysnr {
+    r#_sysctl,
+    r#accept,
+    r#accept4,
     r#access,
     r#acct,
+    r#add_key,
     r#adjtimex,
+    r#afs_syscall,
     r#alarm,
+    r#arch_prctl,
+    r#bind,
+    r#bpf,
     r#brk,
     r#cachestat,
     r#capget,
@@ -27,8 +35,10 @@ pub enum Sysnr {
     r#clone3,
     r#close,
     r#close_range,
+    r#connect,
     r#copy_file_range,
     r#creat,
+    r#create_module,
     r#delete_module,
     r#dup,
     r#dup2,
@@ -36,33 +46,60 @@ pub enum Sysnr {
     r#epoll_create,
     r#epoll_create1,
     r#epoll_ctl,
+    r#epoll_ctl_old,
     r#epoll_pwait,
     r#epoll_pwait2,
     r#epoll_wait,
+    r#epoll_wait_old,
     r#eventfd,
     r#eventfd2,
+    r#execve,
+    r#execveat,
     r#exit,
     r#exit_group,
     r#faccessat,
     r#faccessat2,
     r#fadvise64,
     r#fallocate,
+    r#fanotify_init,
+    r#fanotify_mark,
     r#fchdir,
     r#fchmod,
     r#fchmodat,
+    r#fchmodat2,
     r#fchown,
     r#fchownat,
     r#fcntl,
     r#fdatasync,
+    r#fgetxattr,
+    r#file_getattr,
+    r#file_setattr,
     r#finit_module,
+    r#flistxattr,
     r#flock,
+    r#fork,
+    r#fremovexattr,
+    r#fsconfig,
+    r#fsetxattr,
+    r#fsmount,
+    r#fsopen,
+    r#fspick,
     r#fstat,
+    r#fstatat,
     r#fstatfs,
     r#fsync,
     r#ftruncate,
+    r#futex,
+    r#futex_requeue,
+    r#futex_wait,
+    r#futex_waitv,
+    r#futex_wake,
     r#futimesat,
+    r#get_kernel_syms,
     r#get_mempolicy,
+    r#get_robust_list,
     r#get_thread_area,
+    r#getcpu,
     r#getcwd,
     r#getdents,
     r#getdents64,
@@ -71,32 +108,70 @@ pub enum Sysnr {
     r#getgid,
     r#getgroups,
     r#getitimer,
+    r#getpeername,
     r#getpgid,
     r#getpgrp,
     r#getpid,
+    r#getpmsg,
+    r#getppid,
     r#getpriority,
     r#getrandom,
     r#getresgid,
     r#getresuid,
     r#getrlimit,
     r#getrusage,
+    r#getsid,
+    r#getsockname,
+    r#getsockopt,
     r#gettid,
     r#gettimeofday,
     r#getuid,
+    r#getxattr,
+    r#getxattrat,
     r#init_module,
+    r#inotify_add_watch,
+    r#inotify_init,
+    r#inotify_init1,
+    r#inotify_rm_watch,
+    r#io_cancel,
+    r#io_destroy,
+    r#io_getevents,
+    r#io_pgetevents,
+    r#io_setup,
+    r#io_submit,
+    r#io_uring_enter,
+    r#io_uring_register,
+    r#io_uring_setup,
     r#ioctl,
     r#ioperm,
     r#iopl,
     r#ioprio_get,
     r#ioprio_set,
     r#kcmp,
+    r#kexec_file_load,
     r#kexec_load,
+    r#keyctl,
     r#kill,
+    r#landlock_add_rule,
+    r#landlock_create_ruleset,
+    r#landlock_restrict_self,
     r#lchown,
+    r#lgetxattr,
     r#link,
     r#linkat,
+    r#listen,
+    r#listmount,
+    r#listns,
+    r#listxattr,
+    r#listxattrat,
+    r#llistxattr,
     r#lookup_dcookie,
+    r#lremovexattr,
     r#lseek,
+    r#lsetxattr,
+    r#lsm_get_self_attr,
+    r#lsm_list_modules,
+    r#lsm_set_self_attr,
     r#lstat,
     r#madvise,
     r#map_shadow_stack,
@@ -115,6 +190,9 @@ pub enum Sysnr {
     r#mlockall,
     r#mmap,
     r#modify_ldt,
+    r#mount,
+    r#mount_setattr,
+    r#move_mount,
     r#move_pages,
     r#mprotect,
     r#mq_getsetattr,
@@ -124,6 +202,11 @@ pub enum Sysnr {
     r#mq_timedsend,
     r#mq_unlink,
     r#mremap,
+    r#mseal,
+    r#msgctl,
+    r#msgget,
+    r#msgrcv,
+    r#msgsnd,
     r#msync,
     r#munlock,
     r#munlockall,
@@ -131,11 +214,15 @@ pub enum Sysnr {
     r#name_to_handle_at,
     r#nanosleep,
     r#newfstatat,
+    r#nfsservctl,
     r#open,
     r#open_by_handle_at,
+    r#open_tree,
+    r#open_tree_attr,
     r#openat,
     r#openat2,
     r#pause,
+    r#perf_event_open,
     r#personality,
     r#pidfd_getfd,
     r#pidfd_open,
@@ -148,6 +235,7 @@ pub enum Sysnr {
     r#pkey_mprotect,
     r#poll,
     r#ppoll,
+    r#prctl,
     r#pread64,
     r#preadv,
     r#preadv2,
@@ -158,19 +246,29 @@ pub enum Sysnr {
     r#process_vm_writev,
     r#pselect6,
     r#ptrace,
+    r#putpmsg,
     r#pwrite64,
     r#pwritev,
     r#pwritev2,
+    r#query_module,
+    r#quotactl,
+    r#quotactl_fd,
     r#read,
     r#readahead,
     r#readlink,
     r#readlinkat,
     r#readv,
     r#reboot,
+    r#recvfrom,
+    r#recvmmsg,
+    r#recvmsg,
     r#remap_file_pages,
+    r#removexattr,
+    r#removexattrat,
     r#rename,
     r#renameat,
     r#renameat2,
+    r#request_key,
     r#restart_syscall,
     r#rmdir,
     r#rseq,
@@ -182,6 +280,8 @@ pub enum Sysnr {
     r#rt_sigsuspend,
     r#rt_sigtimedwait,
     r#rt_tgsigqueueinfo,
+    r#sched_get_priority_max,
+    r#sched_get_priority_min,
     r#sched_getaffinity,
     r#sched_getattr,
     r#sched_getparam,
@@ -192,10 +292,20 @@ pub enum Sysnr {
     r#sched_setparam,
     r#sched_setscheduler,
     r#sched_yield,
+    r#seccomp,
+    r#security,
     r#select,
+    r#semctl,
+    r#semget,
+    r#semop,
+    r#semtimedop,
     r#sendfile,
+    r#sendmmsg,
+    r#sendmsg,
+    r#sendto,
     r#set_mempolicy,
     r#set_mempolicy_home_node,
+    r#set_robust_list,
     r#set_thread_area,
     r#set_tid_address,
     r#setdomainname,
@@ -205,6 +315,7 @@ pub enum Sysnr {
     r#setgroups,
     r#sethostname,
     r#setitimer,
+    r#setns,
     r#setpgid,
     r#setpriority,
     r#setregid,
@@ -212,14 +323,26 @@ pub enum Sysnr {
     r#setresuid,
     r#setreuid,
     r#setrlimit,
+    r#setsid,
+    r#setsockopt,
     r#settimeofday,
     r#setuid,
+    r#setxattr,
+    r#setxattrat,
+    r#shmat,
+    r#shmctl,
+    r#shmdt,
+    r#shmget,
+    r#shutdown,
     r#sigaltstack,
     r#signalfd,
     r#signalfd4,
+    r#socket,
+    r#socketpair,
     r#splice,
     r#stat,
     r#statfs,
+    r#statmount,
     r#statx,
     r#swapoff,
     r#swapon,
@@ -245,41 +368,135 @@ pub enum Sysnr {
     r#times,
     r#tkill,
     r#truncate,
+    r#tuxcall,
+    r#umask,
+    r#umount2,
     r#uname,
     r#unlink,
     r#unlinkat,
+    r#unshare,
+    r#uprobe,
+    r#uretprobe,
+    r#uselib,
+    r#userfaultfd,
     r#ustat,
     r#utime,
     r#utimensat,
     r#utimes,
+    r#vfork,
+    r#vhangup,
     r#vmsplice,
+    r#vserver,
     r#wait4,
     r#waitid,
     r#write,
     r#writev,
-    raw(u64),
+    __raw(u64),
+    r#suppressed,
+    #[default]
+    r#undefined,
 }
 
 impl Sysnr {
+    /// Canonicalize a `raw(n)` into a named variant if the number
+    /// maps to a known syscall on this architecture.
+    /// Named variants and sentinels are returned unchanged.
     pub fn canonical(self) -> Self {
         match self {
-            Self::raw(nr) => SYSNR_MAP.get(&nr).copied().unwrap_or(Self::raw(nr)),
+            Self::__raw(nr) => SYSNR_MAP.get(&nr).copied().unwrap_or(Self::__raw(nr)),
             other => other,
         }
     }
 
+    /// Construct from a raw kernel number. Canonicalizes through the
+    /// arch-specific map, falling back to `raw(n)` for unknown numbers.
+    pub fn raw(nr: u64) -> Self {
+        Self::from_nr(nr)
+    }
+
+    /// Alias for [`raw`](Self::raw).
     pub fn from_nr(nr: u64) -> Self {
-        SYSNR_MAP.get(&nr).copied().unwrap_or(Self::raw(nr))
+        SYSNR_MAP.get(&nr).copied().unwrap_or(Self::__raw(nr))
+    }
+
+    /// Returns the raw kernel syscall number.
+    ///
+    /// # Panics
+    /// Panics if this variant has no mapping on the current architecture
+    /// (e.g. `undefined`, or a named syscall that only exists on another arch).
+    /// Use [`try_kernel_nr`] for a non-panicking alternative.
+    pub fn kernel_nr(self) -> u64 {
+        match self {
+            Self::__raw(n) => n,
+            Self::r#undefined => panic!("kernel_nr() called on undefined"),
+            other => match NR_MAP.get(&other).copied() {
+                Some(n) => n,
+                None => panic!(
+                    "kernel_nr() called on {:?} which has no mapping on this arch",
+                    other
+                ),
+            },
+        }
+    }
+
+    /// Returns the raw kernel syscall number, or an error explaining why
+    /// this variant has no mapping on the current architecture.
+    pub fn try_kernel_nr(self) -> Result<u64, TryFromSysnrError> {
+        match self {
+            Self::__raw(n) => Ok(n),
+            Self::r#undefined => Err(TryFromSysnrError::Undefined),
+            other => NR_MAP
+                .get(&other)
+                .copied()
+                .ok_or(TryFromSysnrError::UnimplementedOnThisArch),
+        }
+    }
+}
+
+/// Error returned when a [`Sysnr`] cannot be converted to a raw kernel number.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TryFromSysnrError {
+    /// The variant is `undefined` and has no kernel number.
+    Undefined,
+    /// The named syscall does not exist on the current architecture.
+    UnimplementedOnThisArch,
+}
+
+impl std::fmt::Display for TryFromSysnrError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Undefined => write!(f, "syscall number is undefined"),
+            Self::UnimplementedOnThisArch => {
+                write!(f, "syscall not implemented on this architecture")
+            }
+        }
+    }
+}
+
+impl std::error::Error for TryFromSysnrError {}
+
+impl TryFrom<Sysnr> for u64 {
+    type Error = TryFromSysnrError;
+    fn try_from(sysnr: Sysnr) -> Result<u64, TryFromSysnrError> {
+        sysnr.try_kernel_nr()
     }
 }
 
 impl std::fmt::Display for Sysnr {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self.canonical() {
+            Self::r#_sysctl => write!(f, "_sysctl"),
+            Self::r#accept => write!(f, "accept"),
+            Self::r#accept4 => write!(f, "accept4"),
             Self::r#access => write!(f, "access"),
             Self::r#acct => write!(f, "acct"),
+            Self::r#add_key => write!(f, "add_key"),
             Self::r#adjtimex => write!(f, "adjtimex"),
+            Self::r#afs_syscall => write!(f, "afs_syscall"),
             Self::r#alarm => write!(f, "alarm"),
+            Self::r#arch_prctl => write!(f, "arch_prctl"),
+            Self::r#bind => write!(f, "bind"),
+            Self::r#bpf => write!(f, "bpf"),
             Self::r#brk => write!(f, "brk"),
             Self::r#cachestat => write!(f, "cachestat"),
             Self::r#capget => write!(f, "capget"),
@@ -297,8 +514,10 @@ impl std::fmt::Display for Sysnr {
             Self::r#clone3 => write!(f, "clone3"),
             Self::r#close => write!(f, "close"),
             Self::r#close_range => write!(f, "close_range"),
+            Self::r#connect => write!(f, "connect"),
             Self::r#copy_file_range => write!(f, "copy_file_range"),
             Self::r#creat => write!(f, "creat"),
+            Self::r#create_module => write!(f, "create_module"),
             Self::r#delete_module => write!(f, "delete_module"),
             Self::r#dup => write!(f, "dup"),
             Self::r#dup2 => write!(f, "dup2"),
@@ -306,33 +525,60 @@ impl std::fmt::Display for Sysnr {
             Self::r#epoll_create => write!(f, "epoll_create"),
             Self::r#epoll_create1 => write!(f, "epoll_create1"),
             Self::r#epoll_ctl => write!(f, "epoll_ctl"),
+            Self::r#epoll_ctl_old => write!(f, "epoll_ctl_old"),
             Self::r#epoll_pwait => write!(f, "epoll_pwait"),
             Self::r#epoll_pwait2 => write!(f, "epoll_pwait2"),
             Self::r#epoll_wait => write!(f, "epoll_wait"),
+            Self::r#epoll_wait_old => write!(f, "epoll_wait_old"),
             Self::r#eventfd => write!(f, "eventfd"),
             Self::r#eventfd2 => write!(f, "eventfd2"),
+            Self::r#execve => write!(f, "execve"),
+            Self::r#execveat => write!(f, "execveat"),
             Self::r#exit => write!(f, "exit"),
             Self::r#exit_group => write!(f, "exit_group"),
             Self::r#faccessat => write!(f, "faccessat"),
             Self::r#faccessat2 => write!(f, "faccessat2"),
             Self::r#fadvise64 => write!(f, "fadvise64"),
             Self::r#fallocate => write!(f, "fallocate"),
+            Self::r#fanotify_init => write!(f, "fanotify_init"),
+            Self::r#fanotify_mark => write!(f, "fanotify_mark"),
             Self::r#fchdir => write!(f, "fchdir"),
             Self::r#fchmod => write!(f, "fchmod"),
             Self::r#fchmodat => write!(f, "fchmodat"),
+            Self::r#fchmodat2 => write!(f, "fchmodat2"),
             Self::r#fchown => write!(f, "fchown"),
             Self::r#fchownat => write!(f, "fchownat"),
             Self::r#fcntl => write!(f, "fcntl"),
             Self::r#fdatasync => write!(f, "fdatasync"),
+            Self::r#fgetxattr => write!(f, "fgetxattr"),
+            Self::r#file_getattr => write!(f, "file_getattr"),
+            Self::r#file_setattr => write!(f, "file_setattr"),
             Self::r#finit_module => write!(f, "finit_module"),
+            Self::r#flistxattr => write!(f, "flistxattr"),
             Self::r#flock => write!(f, "flock"),
+            Self::r#fork => write!(f, "fork"),
+            Self::r#fremovexattr => write!(f, "fremovexattr"),
+            Self::r#fsconfig => write!(f, "fsconfig"),
+            Self::r#fsetxattr => write!(f, "fsetxattr"),
+            Self::r#fsmount => write!(f, "fsmount"),
+            Self::r#fsopen => write!(f, "fsopen"),
+            Self::r#fspick => write!(f, "fspick"),
             Self::r#fstat => write!(f, "fstat"),
+            Self::r#fstatat => write!(f, "fstatat"),
             Self::r#fstatfs => write!(f, "fstatfs"),
             Self::r#fsync => write!(f, "fsync"),
             Self::r#ftruncate => write!(f, "ftruncate"),
+            Self::r#futex => write!(f, "futex"),
+            Self::r#futex_requeue => write!(f, "futex_requeue"),
+            Self::r#futex_wait => write!(f, "futex_wait"),
+            Self::r#futex_waitv => write!(f, "futex_waitv"),
+            Self::r#futex_wake => write!(f, "futex_wake"),
             Self::r#futimesat => write!(f, "futimesat"),
+            Self::r#get_kernel_syms => write!(f, "get_kernel_syms"),
             Self::r#get_mempolicy => write!(f, "get_mempolicy"),
+            Self::r#get_robust_list => write!(f, "get_robust_list"),
             Self::r#get_thread_area => write!(f, "get_thread_area"),
+            Self::r#getcpu => write!(f, "getcpu"),
             Self::r#getcwd => write!(f, "getcwd"),
             Self::r#getdents => write!(f, "getdents"),
             Self::r#getdents64 => write!(f, "getdents64"),
@@ -341,32 +587,70 @@ impl std::fmt::Display for Sysnr {
             Self::r#getgid => write!(f, "getgid"),
             Self::r#getgroups => write!(f, "getgroups"),
             Self::r#getitimer => write!(f, "getitimer"),
+            Self::r#getpeername => write!(f, "getpeername"),
             Self::r#getpgid => write!(f, "getpgid"),
             Self::r#getpgrp => write!(f, "getpgrp"),
             Self::r#getpid => write!(f, "getpid"),
+            Self::r#getpmsg => write!(f, "getpmsg"),
+            Self::r#getppid => write!(f, "getppid"),
             Self::r#getpriority => write!(f, "getpriority"),
             Self::r#getrandom => write!(f, "getrandom"),
             Self::r#getresgid => write!(f, "getresgid"),
             Self::r#getresuid => write!(f, "getresuid"),
             Self::r#getrlimit => write!(f, "getrlimit"),
             Self::r#getrusage => write!(f, "getrusage"),
+            Self::r#getsid => write!(f, "getsid"),
+            Self::r#getsockname => write!(f, "getsockname"),
+            Self::r#getsockopt => write!(f, "getsockopt"),
             Self::r#gettid => write!(f, "gettid"),
             Self::r#gettimeofday => write!(f, "gettimeofday"),
             Self::r#getuid => write!(f, "getuid"),
+            Self::r#getxattr => write!(f, "getxattr"),
+            Self::r#getxattrat => write!(f, "getxattrat"),
             Self::r#init_module => write!(f, "init_module"),
+            Self::r#inotify_add_watch => write!(f, "inotify_add_watch"),
+            Self::r#inotify_init => write!(f, "inotify_init"),
+            Self::r#inotify_init1 => write!(f, "inotify_init1"),
+            Self::r#inotify_rm_watch => write!(f, "inotify_rm_watch"),
+            Self::r#io_cancel => write!(f, "io_cancel"),
+            Self::r#io_destroy => write!(f, "io_destroy"),
+            Self::r#io_getevents => write!(f, "io_getevents"),
+            Self::r#io_pgetevents => write!(f, "io_pgetevents"),
+            Self::r#io_setup => write!(f, "io_setup"),
+            Self::r#io_submit => write!(f, "io_submit"),
+            Self::r#io_uring_enter => write!(f, "io_uring_enter"),
+            Self::r#io_uring_register => write!(f, "io_uring_register"),
+            Self::r#io_uring_setup => write!(f, "io_uring_setup"),
             Self::r#ioctl => write!(f, "ioctl"),
             Self::r#ioperm => write!(f, "ioperm"),
             Self::r#iopl => write!(f, "iopl"),
             Self::r#ioprio_get => write!(f, "ioprio_get"),
             Self::r#ioprio_set => write!(f, "ioprio_set"),
             Self::r#kcmp => write!(f, "kcmp"),
+            Self::r#kexec_file_load => write!(f, "kexec_file_load"),
             Self::r#kexec_load => write!(f, "kexec_load"),
+            Self::r#keyctl => write!(f, "keyctl"),
             Self::r#kill => write!(f, "kill"),
+            Self::r#landlock_add_rule => write!(f, "landlock_add_rule"),
+            Self::r#landlock_create_ruleset => write!(f, "landlock_create_ruleset"),
+            Self::r#landlock_restrict_self => write!(f, "landlock_restrict_self"),
             Self::r#lchown => write!(f, "lchown"),
+            Self::r#lgetxattr => write!(f, "lgetxattr"),
             Self::r#link => write!(f, "link"),
             Self::r#linkat => write!(f, "linkat"),
+            Self::r#listen => write!(f, "listen"),
+            Self::r#listmount => write!(f, "listmount"),
+            Self::r#listns => write!(f, "listns"),
+            Self::r#listxattr => write!(f, "listxattr"),
+            Self::r#listxattrat => write!(f, "listxattrat"),
+            Self::r#llistxattr => write!(f, "llistxattr"),
             Self::r#lookup_dcookie => write!(f, "lookup_dcookie"),
+            Self::r#lremovexattr => write!(f, "lremovexattr"),
             Self::r#lseek => write!(f, "lseek"),
+            Self::r#lsetxattr => write!(f, "lsetxattr"),
+            Self::r#lsm_get_self_attr => write!(f, "lsm_get_self_attr"),
+            Self::r#lsm_list_modules => write!(f, "lsm_list_modules"),
+            Self::r#lsm_set_self_attr => write!(f, "lsm_set_self_attr"),
             Self::r#lstat => write!(f, "lstat"),
             Self::r#madvise => write!(f, "madvise"),
             Self::r#map_shadow_stack => write!(f, "map_shadow_stack"),
@@ -385,6 +669,9 @@ impl std::fmt::Display for Sysnr {
             Self::r#mlockall => write!(f, "mlockall"),
             Self::r#mmap => write!(f, "mmap"),
             Self::r#modify_ldt => write!(f, "modify_ldt"),
+            Self::r#mount => write!(f, "mount"),
+            Self::r#mount_setattr => write!(f, "mount_setattr"),
+            Self::r#move_mount => write!(f, "move_mount"),
             Self::r#move_pages => write!(f, "move_pages"),
             Self::r#mprotect => write!(f, "mprotect"),
             Self::r#mq_getsetattr => write!(f, "mq_getsetattr"),
@@ -394,6 +681,11 @@ impl std::fmt::Display for Sysnr {
             Self::r#mq_timedsend => write!(f, "mq_timedsend"),
             Self::r#mq_unlink => write!(f, "mq_unlink"),
             Self::r#mremap => write!(f, "mremap"),
+            Self::r#mseal => write!(f, "mseal"),
+            Self::r#msgctl => write!(f, "msgctl"),
+            Self::r#msgget => write!(f, "msgget"),
+            Self::r#msgrcv => write!(f, "msgrcv"),
+            Self::r#msgsnd => write!(f, "msgsnd"),
             Self::r#msync => write!(f, "msync"),
             Self::r#munlock => write!(f, "munlock"),
             Self::r#munlockall => write!(f, "munlockall"),
@@ -401,11 +693,15 @@ impl std::fmt::Display for Sysnr {
             Self::r#name_to_handle_at => write!(f, "name_to_handle_at"),
             Self::r#nanosleep => write!(f, "nanosleep"),
             Self::r#newfstatat => write!(f, "newfstatat"),
+            Self::r#nfsservctl => write!(f, "nfsservctl"),
             Self::r#open => write!(f, "open"),
             Self::r#open_by_handle_at => write!(f, "open_by_handle_at"),
+            Self::r#open_tree => write!(f, "open_tree"),
+            Self::r#open_tree_attr => write!(f, "open_tree_attr"),
             Self::r#openat => write!(f, "openat"),
             Self::r#openat2 => write!(f, "openat2"),
             Self::r#pause => write!(f, "pause"),
+            Self::r#perf_event_open => write!(f, "perf_event_open"),
             Self::r#personality => write!(f, "personality"),
             Self::r#pidfd_getfd => write!(f, "pidfd_getfd"),
             Self::r#pidfd_open => write!(f, "pidfd_open"),
@@ -418,6 +714,7 @@ impl std::fmt::Display for Sysnr {
             Self::r#pkey_mprotect => write!(f, "pkey_mprotect"),
             Self::r#poll => write!(f, "poll"),
             Self::r#ppoll => write!(f, "ppoll"),
+            Self::r#prctl => write!(f, "prctl"),
             Self::r#pread64 => write!(f, "pread64"),
             Self::r#preadv => write!(f, "preadv"),
             Self::r#preadv2 => write!(f, "preadv2"),
@@ -428,19 +725,29 @@ impl std::fmt::Display for Sysnr {
             Self::r#process_vm_writev => write!(f, "process_vm_writev"),
             Self::r#pselect6 => write!(f, "pselect6"),
             Self::r#ptrace => write!(f, "ptrace"),
+            Self::r#putpmsg => write!(f, "putpmsg"),
             Self::r#pwrite64 => write!(f, "pwrite64"),
             Self::r#pwritev => write!(f, "pwritev"),
             Self::r#pwritev2 => write!(f, "pwritev2"),
+            Self::r#query_module => write!(f, "query_module"),
+            Self::r#quotactl => write!(f, "quotactl"),
+            Self::r#quotactl_fd => write!(f, "quotactl_fd"),
             Self::r#read => write!(f, "read"),
             Self::r#readahead => write!(f, "readahead"),
             Self::r#readlink => write!(f, "readlink"),
             Self::r#readlinkat => write!(f, "readlinkat"),
             Self::r#readv => write!(f, "readv"),
             Self::r#reboot => write!(f, "reboot"),
+            Self::r#recvfrom => write!(f, "recvfrom"),
+            Self::r#recvmmsg => write!(f, "recvmmsg"),
+            Self::r#recvmsg => write!(f, "recvmsg"),
             Self::r#remap_file_pages => write!(f, "remap_file_pages"),
+            Self::r#removexattr => write!(f, "removexattr"),
+            Self::r#removexattrat => write!(f, "removexattrat"),
             Self::r#rename => write!(f, "rename"),
             Self::r#renameat => write!(f, "renameat"),
             Self::r#renameat2 => write!(f, "renameat2"),
+            Self::r#request_key => write!(f, "request_key"),
             Self::r#restart_syscall => write!(f, "restart_syscall"),
             Self::r#rmdir => write!(f, "rmdir"),
             Self::r#rseq => write!(f, "rseq"),
@@ -452,6 +759,8 @@ impl std::fmt::Display for Sysnr {
             Self::r#rt_sigsuspend => write!(f, "rt_sigsuspend"),
             Self::r#rt_sigtimedwait => write!(f, "rt_sigtimedwait"),
             Self::r#rt_tgsigqueueinfo => write!(f, "rt_tgsigqueueinfo"),
+            Self::r#sched_get_priority_max => write!(f, "sched_get_priority_max"),
+            Self::r#sched_get_priority_min => write!(f, "sched_get_priority_min"),
             Self::r#sched_getaffinity => write!(f, "sched_getaffinity"),
             Self::r#sched_getattr => write!(f, "sched_getattr"),
             Self::r#sched_getparam => write!(f, "sched_getparam"),
@@ -462,10 +771,20 @@ impl std::fmt::Display for Sysnr {
             Self::r#sched_setparam => write!(f, "sched_setparam"),
             Self::r#sched_setscheduler => write!(f, "sched_setscheduler"),
             Self::r#sched_yield => write!(f, "sched_yield"),
+            Self::r#seccomp => write!(f, "seccomp"),
+            Self::r#security => write!(f, "security"),
             Self::r#select => write!(f, "select"),
+            Self::r#semctl => write!(f, "semctl"),
+            Self::r#semget => write!(f, "semget"),
+            Self::r#semop => write!(f, "semop"),
+            Self::r#semtimedop => write!(f, "semtimedop"),
             Self::r#sendfile => write!(f, "sendfile"),
+            Self::r#sendmmsg => write!(f, "sendmmsg"),
+            Self::r#sendmsg => write!(f, "sendmsg"),
+            Self::r#sendto => write!(f, "sendto"),
             Self::r#set_mempolicy => write!(f, "set_mempolicy"),
             Self::r#set_mempolicy_home_node => write!(f, "set_mempolicy_home_node"),
+            Self::r#set_robust_list => write!(f, "set_robust_list"),
             Self::r#set_thread_area => write!(f, "set_thread_area"),
             Self::r#set_tid_address => write!(f, "set_tid_address"),
             Self::r#setdomainname => write!(f, "setdomainname"),
@@ -475,6 +794,7 @@ impl std::fmt::Display for Sysnr {
             Self::r#setgroups => write!(f, "setgroups"),
             Self::r#sethostname => write!(f, "sethostname"),
             Self::r#setitimer => write!(f, "setitimer"),
+            Self::r#setns => write!(f, "setns"),
             Self::r#setpgid => write!(f, "setpgid"),
             Self::r#setpriority => write!(f, "setpriority"),
             Self::r#setregid => write!(f, "setregid"),
@@ -482,14 +802,26 @@ impl std::fmt::Display for Sysnr {
             Self::r#setresuid => write!(f, "setresuid"),
             Self::r#setreuid => write!(f, "setreuid"),
             Self::r#setrlimit => write!(f, "setrlimit"),
+            Self::r#setsid => write!(f, "setsid"),
+            Self::r#setsockopt => write!(f, "setsockopt"),
             Self::r#settimeofday => write!(f, "settimeofday"),
             Self::r#setuid => write!(f, "setuid"),
+            Self::r#setxattr => write!(f, "setxattr"),
+            Self::r#setxattrat => write!(f, "setxattrat"),
+            Self::r#shmat => write!(f, "shmat"),
+            Self::r#shmctl => write!(f, "shmctl"),
+            Self::r#shmdt => write!(f, "shmdt"),
+            Self::r#shmget => write!(f, "shmget"),
+            Self::r#shutdown => write!(f, "shutdown"),
             Self::r#sigaltstack => write!(f, "sigaltstack"),
             Self::r#signalfd => write!(f, "signalfd"),
             Self::r#signalfd4 => write!(f, "signalfd4"),
+            Self::r#socket => write!(f, "socket"),
+            Self::r#socketpair => write!(f, "socketpair"),
             Self::r#splice => write!(f, "splice"),
             Self::r#stat => write!(f, "stat"),
             Self::r#statfs => write!(f, "statfs"),
+            Self::r#statmount => write!(f, "statmount"),
             Self::r#statx => write!(f, "statx"),
             Self::r#swapoff => write!(f, "swapoff"),
             Self::r#swapon => write!(f, "swapon"),
@@ -515,19 +847,32 @@ impl std::fmt::Display for Sysnr {
             Self::r#times => write!(f, "times"),
             Self::r#tkill => write!(f, "tkill"),
             Self::r#truncate => write!(f, "truncate"),
+            Self::r#tuxcall => write!(f, "tuxcall"),
+            Self::r#umask => write!(f, "umask"),
+            Self::r#umount2 => write!(f, "umount2"),
             Self::r#uname => write!(f, "uname"),
             Self::r#unlink => write!(f, "unlink"),
             Self::r#unlinkat => write!(f, "unlinkat"),
+            Self::r#unshare => write!(f, "unshare"),
+            Self::r#uprobe => write!(f, "uprobe"),
+            Self::r#uretprobe => write!(f, "uretprobe"),
+            Self::r#uselib => write!(f, "uselib"),
+            Self::r#userfaultfd => write!(f, "userfaultfd"),
             Self::r#ustat => write!(f, "ustat"),
             Self::r#utime => write!(f, "utime"),
             Self::r#utimensat => write!(f, "utimensat"),
             Self::r#utimes => write!(f, "utimes"),
+            Self::r#vfork => write!(f, "vfork"),
+            Self::r#vhangup => write!(f, "vhangup"),
             Self::r#vmsplice => write!(f, "vmsplice"),
+            Self::r#vserver => write!(f, "vserver"),
             Self::r#wait4 => write!(f, "wait4"),
             Self::r#waitid => write!(f, "waitid"),
             Self::r#write => write!(f, "write"),
             Self::r#writev => write!(f, "writev"),
-            Self::raw(nr) => write!(f, "raw({})", nr),
+            Self::__raw(nr) => write!(f, "<raw({})>", nr),
+            Self::r#suppressed => write!(f, "<suppressed>"),
+            Self::r#undefined => write!(f, "<undefined>"),
         }
     }
 }
@@ -538,7 +883,7 @@ impl PartialEq for Sysnr {
         let b = other.canonical();
         core::mem::discriminant(&a) == core::mem::discriminant(&b)
             && match (&a, &b) {
-                (Self::raw(x), Self::raw(y)) => x == y,
+                (Self::__raw(x), Self::__raw(y)) => x == y,
                 _ => true,
             }
     }
@@ -550,7 +895,7 @@ impl std::hash::Hash for Sysnr {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
         let c = self.canonical();
         core::mem::discriminant(&c).hash(state);
-        if let Self::raw(nr) = c {
+        if let Self::__raw(nr) = c {
             nr.hash(state);
         }
     }
@@ -559,10 +904,18 @@ impl std::hash::Hash for Sysnr {
 #[cfg(target_arch = "x86_64")]
 pub static SYSNR_MAP: Lazy<HashMap<u64, Sysnr>> = Lazy::new(|| {
     let mut m = HashMap::new();
+    m.insert(156, Sysnr::r#_sysctl);
+    m.insert(43, Sysnr::r#accept);
+    m.insert(288, Sysnr::r#accept4);
     m.insert(21, Sysnr::r#access);
     m.insert(163, Sysnr::r#acct);
+    m.insert(248, Sysnr::r#add_key);
     m.insert(159, Sysnr::r#adjtimex);
+    m.insert(183, Sysnr::r#afs_syscall);
     m.insert(37, Sysnr::r#alarm);
+    m.insert(158, Sysnr::r#arch_prctl);
+    m.insert(49, Sysnr::r#bind);
+    m.insert(321, Sysnr::r#bpf);
     m.insert(12, Sysnr::r#brk);
     m.insert(451, Sysnr::r#cachestat);
     m.insert(125, Sysnr::r#capget);
@@ -580,8 +933,10 @@ pub static SYSNR_MAP: Lazy<HashMap<u64, Sysnr>> = Lazy::new(|| {
     m.insert(435, Sysnr::r#clone3);
     m.insert(3, Sysnr::r#close);
     m.insert(436, Sysnr::r#close_range);
+    m.insert(42, Sysnr::r#connect);
     m.insert(326, Sysnr::r#copy_file_range);
     m.insert(85, Sysnr::r#creat);
+    m.insert(174, Sysnr::r#create_module);
     m.insert(176, Sysnr::r#delete_module);
     m.insert(32, Sysnr::r#dup);
     m.insert(33, Sysnr::r#dup2);
@@ -589,33 +944,59 @@ pub static SYSNR_MAP: Lazy<HashMap<u64, Sysnr>> = Lazy::new(|| {
     m.insert(213, Sysnr::r#epoll_create);
     m.insert(291, Sysnr::r#epoll_create1);
     m.insert(233, Sysnr::r#epoll_ctl);
+    m.insert(214, Sysnr::r#epoll_ctl_old);
     m.insert(281, Sysnr::r#epoll_pwait);
     m.insert(441, Sysnr::r#epoll_pwait2);
     m.insert(232, Sysnr::r#epoll_wait);
+    m.insert(215, Sysnr::r#epoll_wait_old);
     m.insert(284, Sysnr::r#eventfd);
     m.insert(290, Sysnr::r#eventfd2);
+    m.insert(59, Sysnr::r#execve);
+    m.insert(322, Sysnr::r#execveat);
     m.insert(60, Sysnr::r#exit);
     m.insert(231, Sysnr::r#exit_group);
     m.insert(269, Sysnr::r#faccessat);
     m.insert(439, Sysnr::r#faccessat2);
     m.insert(221, Sysnr::r#fadvise64);
     m.insert(285, Sysnr::r#fallocate);
+    m.insert(300, Sysnr::r#fanotify_init);
+    m.insert(301, Sysnr::r#fanotify_mark);
     m.insert(81, Sysnr::r#fchdir);
     m.insert(91, Sysnr::r#fchmod);
     m.insert(268, Sysnr::r#fchmodat);
+    m.insert(452, Sysnr::r#fchmodat2);
     m.insert(93, Sysnr::r#fchown);
     m.insert(260, Sysnr::r#fchownat);
     m.insert(72, Sysnr::r#fcntl);
     m.insert(75, Sysnr::r#fdatasync);
+    m.insert(193, Sysnr::r#fgetxattr);
+    m.insert(468, Sysnr::r#file_getattr);
+    m.insert(469, Sysnr::r#file_setattr);
     m.insert(313, Sysnr::r#finit_module);
+    m.insert(196, Sysnr::r#flistxattr);
     m.insert(73, Sysnr::r#flock);
+    m.insert(57, Sysnr::r#fork);
+    m.insert(199, Sysnr::r#fremovexattr);
+    m.insert(431, Sysnr::r#fsconfig);
+    m.insert(190, Sysnr::r#fsetxattr);
+    m.insert(432, Sysnr::r#fsmount);
+    m.insert(430, Sysnr::r#fsopen);
+    m.insert(433, Sysnr::r#fspick);
     m.insert(5, Sysnr::r#fstat);
     m.insert(138, Sysnr::r#fstatfs);
     m.insert(74, Sysnr::r#fsync);
     m.insert(77, Sysnr::r#ftruncate);
+    m.insert(202, Sysnr::r#futex);
+    m.insert(456, Sysnr::r#futex_requeue);
+    m.insert(455, Sysnr::r#futex_wait);
+    m.insert(449, Sysnr::r#futex_waitv);
+    m.insert(454, Sysnr::r#futex_wake);
     m.insert(261, Sysnr::r#futimesat);
+    m.insert(177, Sysnr::r#get_kernel_syms);
     m.insert(239, Sysnr::r#get_mempolicy);
+    m.insert(274, Sysnr::r#get_robust_list);
     m.insert(211, Sysnr::r#get_thread_area);
+    m.insert(309, Sysnr::r#getcpu);
     m.insert(79, Sysnr::r#getcwd);
     m.insert(78, Sysnr::r#getdents);
     m.insert(217, Sysnr::r#getdents64);
@@ -624,32 +1005,70 @@ pub static SYSNR_MAP: Lazy<HashMap<u64, Sysnr>> = Lazy::new(|| {
     m.insert(104, Sysnr::r#getgid);
     m.insert(115, Sysnr::r#getgroups);
     m.insert(36, Sysnr::r#getitimer);
+    m.insert(52, Sysnr::r#getpeername);
     m.insert(121, Sysnr::r#getpgid);
     m.insert(111, Sysnr::r#getpgrp);
     m.insert(39, Sysnr::r#getpid);
+    m.insert(181, Sysnr::r#getpmsg);
+    m.insert(110, Sysnr::r#getppid);
     m.insert(140, Sysnr::r#getpriority);
     m.insert(318, Sysnr::r#getrandom);
     m.insert(120, Sysnr::r#getresgid);
     m.insert(118, Sysnr::r#getresuid);
     m.insert(97, Sysnr::r#getrlimit);
     m.insert(98, Sysnr::r#getrusage);
+    m.insert(124, Sysnr::r#getsid);
+    m.insert(51, Sysnr::r#getsockname);
+    m.insert(55, Sysnr::r#getsockopt);
     m.insert(186, Sysnr::r#gettid);
     m.insert(96, Sysnr::r#gettimeofday);
     m.insert(102, Sysnr::r#getuid);
+    m.insert(191, Sysnr::r#getxattr);
+    m.insert(464, Sysnr::r#getxattrat);
     m.insert(175, Sysnr::r#init_module);
+    m.insert(254, Sysnr::r#inotify_add_watch);
+    m.insert(253, Sysnr::r#inotify_init);
+    m.insert(294, Sysnr::r#inotify_init1);
+    m.insert(255, Sysnr::r#inotify_rm_watch);
+    m.insert(210, Sysnr::r#io_cancel);
+    m.insert(207, Sysnr::r#io_destroy);
+    m.insert(208, Sysnr::r#io_getevents);
+    m.insert(333, Sysnr::r#io_pgetevents);
+    m.insert(206, Sysnr::r#io_setup);
+    m.insert(209, Sysnr::r#io_submit);
+    m.insert(426, Sysnr::r#io_uring_enter);
+    m.insert(427, Sysnr::r#io_uring_register);
+    m.insert(425, Sysnr::r#io_uring_setup);
     m.insert(16, Sysnr::r#ioctl);
     m.insert(173, Sysnr::r#ioperm);
     m.insert(172, Sysnr::r#iopl);
     m.insert(252, Sysnr::r#ioprio_get);
     m.insert(251, Sysnr::r#ioprio_set);
     m.insert(312, Sysnr::r#kcmp);
+    m.insert(320, Sysnr::r#kexec_file_load);
     m.insert(246, Sysnr::r#kexec_load);
+    m.insert(250, Sysnr::r#keyctl);
     m.insert(62, Sysnr::r#kill);
+    m.insert(445, Sysnr::r#landlock_add_rule);
+    m.insert(444, Sysnr::r#landlock_create_ruleset);
+    m.insert(446, Sysnr::r#landlock_restrict_self);
     m.insert(94, Sysnr::r#lchown);
+    m.insert(192, Sysnr::r#lgetxattr);
     m.insert(86, Sysnr::r#link);
     m.insert(265, Sysnr::r#linkat);
+    m.insert(50, Sysnr::r#listen);
+    m.insert(458, Sysnr::r#listmount);
+    m.insert(470, Sysnr::r#listns);
+    m.insert(194, Sysnr::r#listxattr);
+    m.insert(465, Sysnr::r#listxattrat);
+    m.insert(195, Sysnr::r#llistxattr);
     m.insert(212, Sysnr::r#lookup_dcookie);
+    m.insert(198, Sysnr::r#lremovexattr);
     m.insert(8, Sysnr::r#lseek);
+    m.insert(189, Sysnr::r#lsetxattr);
+    m.insert(459, Sysnr::r#lsm_get_self_attr);
+    m.insert(461, Sysnr::r#lsm_list_modules);
+    m.insert(460, Sysnr::r#lsm_set_self_attr);
     m.insert(6, Sysnr::r#lstat);
     m.insert(28, Sysnr::r#madvise);
     m.insert(453, Sysnr::r#map_shadow_stack);
@@ -668,6 +1087,9 @@ pub static SYSNR_MAP: Lazy<HashMap<u64, Sysnr>> = Lazy::new(|| {
     m.insert(151, Sysnr::r#mlockall);
     m.insert(9, Sysnr::r#mmap);
     m.insert(154, Sysnr::r#modify_ldt);
+    m.insert(165, Sysnr::r#mount);
+    m.insert(442, Sysnr::r#mount_setattr);
+    m.insert(429, Sysnr::r#move_mount);
     m.insert(279, Sysnr::r#move_pages);
     m.insert(10, Sysnr::r#mprotect);
     m.insert(245, Sysnr::r#mq_getsetattr);
@@ -677,6 +1099,11 @@ pub static SYSNR_MAP: Lazy<HashMap<u64, Sysnr>> = Lazy::new(|| {
     m.insert(242, Sysnr::r#mq_timedsend);
     m.insert(241, Sysnr::r#mq_unlink);
     m.insert(25, Sysnr::r#mremap);
+    m.insert(462, Sysnr::r#mseal);
+    m.insert(71, Sysnr::r#msgctl);
+    m.insert(68, Sysnr::r#msgget);
+    m.insert(70, Sysnr::r#msgrcv);
+    m.insert(69, Sysnr::r#msgsnd);
     m.insert(26, Sysnr::r#msync);
     m.insert(150, Sysnr::r#munlock);
     m.insert(152, Sysnr::r#munlockall);
@@ -684,11 +1111,15 @@ pub static SYSNR_MAP: Lazy<HashMap<u64, Sysnr>> = Lazy::new(|| {
     m.insert(303, Sysnr::r#name_to_handle_at);
     m.insert(35, Sysnr::r#nanosleep);
     m.insert(262, Sysnr::r#newfstatat);
+    m.insert(180, Sysnr::r#nfsservctl);
     m.insert(2, Sysnr::r#open);
     m.insert(304, Sysnr::r#open_by_handle_at);
+    m.insert(428, Sysnr::r#open_tree);
+    m.insert(467, Sysnr::r#open_tree_attr);
     m.insert(257, Sysnr::r#openat);
     m.insert(437, Sysnr::r#openat2);
     m.insert(34, Sysnr::r#pause);
+    m.insert(298, Sysnr::r#perf_event_open);
     m.insert(135, Sysnr::r#personality);
     m.insert(438, Sysnr::r#pidfd_getfd);
     m.insert(434, Sysnr::r#pidfd_open);
@@ -701,6 +1132,7 @@ pub static SYSNR_MAP: Lazy<HashMap<u64, Sysnr>> = Lazy::new(|| {
     m.insert(329, Sysnr::r#pkey_mprotect);
     m.insert(7, Sysnr::r#poll);
     m.insert(271, Sysnr::r#ppoll);
+    m.insert(157, Sysnr::r#prctl);
     m.insert(17, Sysnr::r#pread64);
     m.insert(295, Sysnr::r#preadv);
     m.insert(327, Sysnr::r#preadv2);
@@ -711,19 +1143,29 @@ pub static SYSNR_MAP: Lazy<HashMap<u64, Sysnr>> = Lazy::new(|| {
     m.insert(311, Sysnr::r#process_vm_writev);
     m.insert(270, Sysnr::r#pselect6);
     m.insert(101, Sysnr::r#ptrace);
+    m.insert(182, Sysnr::r#putpmsg);
     m.insert(18, Sysnr::r#pwrite64);
     m.insert(296, Sysnr::r#pwritev);
     m.insert(328, Sysnr::r#pwritev2);
+    m.insert(178, Sysnr::r#query_module);
+    m.insert(179, Sysnr::r#quotactl);
+    m.insert(443, Sysnr::r#quotactl_fd);
     m.insert(0, Sysnr::r#read);
     m.insert(187, Sysnr::r#readahead);
     m.insert(89, Sysnr::r#readlink);
     m.insert(267, Sysnr::r#readlinkat);
     m.insert(19, Sysnr::r#readv);
     m.insert(169, Sysnr::r#reboot);
+    m.insert(45, Sysnr::r#recvfrom);
+    m.insert(299, Sysnr::r#recvmmsg);
+    m.insert(47, Sysnr::r#recvmsg);
     m.insert(216, Sysnr::r#remap_file_pages);
+    m.insert(197, Sysnr::r#removexattr);
+    m.insert(466, Sysnr::r#removexattrat);
     m.insert(82, Sysnr::r#rename);
     m.insert(264, Sysnr::r#renameat);
     m.insert(316, Sysnr::r#renameat2);
+    m.insert(249, Sysnr::r#request_key);
     m.insert(219, Sysnr::r#restart_syscall);
     m.insert(84, Sysnr::r#rmdir);
     m.insert(334, Sysnr::r#rseq);
@@ -735,6 +1177,8 @@ pub static SYSNR_MAP: Lazy<HashMap<u64, Sysnr>> = Lazy::new(|| {
     m.insert(130, Sysnr::r#rt_sigsuspend);
     m.insert(128, Sysnr::r#rt_sigtimedwait);
     m.insert(297, Sysnr::r#rt_tgsigqueueinfo);
+    m.insert(146, Sysnr::r#sched_get_priority_max);
+    m.insert(147, Sysnr::r#sched_get_priority_min);
     m.insert(204, Sysnr::r#sched_getaffinity);
     m.insert(315, Sysnr::r#sched_getattr);
     m.insert(143, Sysnr::r#sched_getparam);
@@ -745,10 +1189,20 @@ pub static SYSNR_MAP: Lazy<HashMap<u64, Sysnr>> = Lazy::new(|| {
     m.insert(142, Sysnr::r#sched_setparam);
     m.insert(144, Sysnr::r#sched_setscheduler);
     m.insert(24, Sysnr::r#sched_yield);
+    m.insert(317, Sysnr::r#seccomp);
+    m.insert(185, Sysnr::r#security);
     m.insert(23, Sysnr::r#select);
+    m.insert(66, Sysnr::r#semctl);
+    m.insert(64, Sysnr::r#semget);
+    m.insert(65, Sysnr::r#semop);
+    m.insert(220, Sysnr::r#semtimedop);
     m.insert(40, Sysnr::r#sendfile);
+    m.insert(307, Sysnr::r#sendmmsg);
+    m.insert(46, Sysnr::r#sendmsg);
+    m.insert(44, Sysnr::r#sendto);
     m.insert(238, Sysnr::r#set_mempolicy);
     m.insert(450, Sysnr::r#set_mempolicy_home_node);
+    m.insert(273, Sysnr::r#set_robust_list);
     m.insert(205, Sysnr::r#set_thread_area);
     m.insert(218, Sysnr::r#set_tid_address);
     m.insert(171, Sysnr::r#setdomainname);
@@ -758,6 +1212,7 @@ pub static SYSNR_MAP: Lazy<HashMap<u64, Sysnr>> = Lazy::new(|| {
     m.insert(116, Sysnr::r#setgroups);
     m.insert(170, Sysnr::r#sethostname);
     m.insert(38, Sysnr::r#setitimer);
+    m.insert(308, Sysnr::r#setns);
     m.insert(109, Sysnr::r#setpgid);
     m.insert(141, Sysnr::r#setpriority);
     m.insert(114, Sysnr::r#setregid);
@@ -765,14 +1220,26 @@ pub static SYSNR_MAP: Lazy<HashMap<u64, Sysnr>> = Lazy::new(|| {
     m.insert(117, Sysnr::r#setresuid);
     m.insert(113, Sysnr::r#setreuid);
     m.insert(160, Sysnr::r#setrlimit);
+    m.insert(112, Sysnr::r#setsid);
+    m.insert(54, Sysnr::r#setsockopt);
     m.insert(164, Sysnr::r#settimeofday);
     m.insert(105, Sysnr::r#setuid);
+    m.insert(188, Sysnr::r#setxattr);
+    m.insert(463, Sysnr::r#setxattrat);
+    m.insert(30, Sysnr::r#shmat);
+    m.insert(31, Sysnr::r#shmctl);
+    m.insert(67, Sysnr::r#shmdt);
+    m.insert(29, Sysnr::r#shmget);
+    m.insert(48, Sysnr::r#shutdown);
     m.insert(131, Sysnr::r#sigaltstack);
     m.insert(282, Sysnr::r#signalfd);
     m.insert(289, Sysnr::r#signalfd4);
+    m.insert(41, Sysnr::r#socket);
+    m.insert(53, Sysnr::r#socketpair);
     m.insert(275, Sysnr::r#splice);
     m.insert(4, Sysnr::r#stat);
     m.insert(137, Sysnr::r#statfs);
+    m.insert(457, Sysnr::r#statmount);
     m.insert(332, Sysnr::r#statx);
     m.insert(168, Sysnr::r#swapoff);
     m.insert(167, Sysnr::r#swapon);
@@ -798,26 +1265,434 @@ pub static SYSNR_MAP: Lazy<HashMap<u64, Sysnr>> = Lazy::new(|| {
     m.insert(100, Sysnr::r#times);
     m.insert(200, Sysnr::r#tkill);
     m.insert(76, Sysnr::r#truncate);
+    m.insert(184, Sysnr::r#tuxcall);
+    m.insert(95, Sysnr::r#umask);
+    m.insert(166, Sysnr::r#umount2);
     m.insert(63, Sysnr::r#uname);
     m.insert(87, Sysnr::r#unlink);
     m.insert(263, Sysnr::r#unlinkat);
+    m.insert(272, Sysnr::r#unshare);
+    m.insert(336, Sysnr::r#uprobe);
+    m.insert(335, Sysnr::r#uretprobe);
+    m.insert(134, Sysnr::r#uselib);
+    m.insert(323, Sysnr::r#userfaultfd);
     m.insert(136, Sysnr::r#ustat);
     m.insert(132, Sysnr::r#utime);
     m.insert(280, Sysnr::r#utimensat);
     m.insert(235, Sysnr::r#utimes);
+    m.insert(58, Sysnr::r#vfork);
+    m.insert(153, Sysnr::r#vhangup);
     m.insert(278, Sysnr::r#vmsplice);
+    m.insert(236, Sysnr::r#vserver);
     m.insert(61, Sysnr::r#wait4);
     m.insert(247, Sysnr::r#waitid);
     m.insert(1, Sysnr::r#write);
     m.insert(20, Sysnr::r#writev);
+    m.insert(18446744073709551615, Sysnr::r#suppressed);
+    m
+});
+
+#[cfg(target_arch = "x86_64")]
+pub static NR_MAP: Lazy<HashMap<Sysnr, u64>> = Lazy::new(|| {
+    let mut m = HashMap::new();
+    m.insert(Sysnr::r#_sysctl, 156);
+    m.insert(Sysnr::r#accept, 43);
+    m.insert(Sysnr::r#accept4, 288);
+    m.insert(Sysnr::r#access, 21);
+    m.insert(Sysnr::r#acct, 163);
+    m.insert(Sysnr::r#add_key, 248);
+    m.insert(Sysnr::r#adjtimex, 159);
+    m.insert(Sysnr::r#afs_syscall, 183);
+    m.insert(Sysnr::r#alarm, 37);
+    m.insert(Sysnr::r#arch_prctl, 158);
+    m.insert(Sysnr::r#bind, 49);
+    m.insert(Sysnr::r#bpf, 321);
+    m.insert(Sysnr::r#brk, 12);
+    m.insert(Sysnr::r#cachestat, 451);
+    m.insert(Sysnr::r#capget, 125);
+    m.insert(Sysnr::r#capset, 126);
+    m.insert(Sysnr::r#chdir, 80);
+    m.insert(Sysnr::r#chmod, 90);
+    m.insert(Sysnr::r#chown, 92);
+    m.insert(Sysnr::r#chroot, 161);
+    m.insert(Sysnr::r#clock_adjtime, 305);
+    m.insert(Sysnr::r#clock_getres, 229);
+    m.insert(Sysnr::r#clock_gettime, 228);
+    m.insert(Sysnr::r#clock_nanosleep, 230);
+    m.insert(Sysnr::r#clock_settime, 227);
+    m.insert(Sysnr::r#clone, 56);
+    m.insert(Sysnr::r#clone3, 435);
+    m.insert(Sysnr::r#close, 3);
+    m.insert(Sysnr::r#close_range, 436);
+    m.insert(Sysnr::r#connect, 42);
+    m.insert(Sysnr::r#copy_file_range, 326);
+    m.insert(Sysnr::r#creat, 85);
+    m.insert(Sysnr::r#create_module, 174);
+    m.insert(Sysnr::r#delete_module, 176);
+    m.insert(Sysnr::r#dup, 32);
+    m.insert(Sysnr::r#dup2, 33);
+    m.insert(Sysnr::r#dup3, 292);
+    m.insert(Sysnr::r#epoll_create, 213);
+    m.insert(Sysnr::r#epoll_create1, 291);
+    m.insert(Sysnr::r#epoll_ctl, 233);
+    m.insert(Sysnr::r#epoll_ctl_old, 214);
+    m.insert(Sysnr::r#epoll_pwait, 281);
+    m.insert(Sysnr::r#epoll_pwait2, 441);
+    m.insert(Sysnr::r#epoll_wait, 232);
+    m.insert(Sysnr::r#epoll_wait_old, 215);
+    m.insert(Sysnr::r#eventfd, 284);
+    m.insert(Sysnr::r#eventfd2, 290);
+    m.insert(Sysnr::r#execve, 59);
+    m.insert(Sysnr::r#execveat, 322);
+    m.insert(Sysnr::r#exit, 60);
+    m.insert(Sysnr::r#exit_group, 231);
+    m.insert(Sysnr::r#faccessat, 269);
+    m.insert(Sysnr::r#faccessat2, 439);
+    m.insert(Sysnr::r#fadvise64, 221);
+    m.insert(Sysnr::r#fallocate, 285);
+    m.insert(Sysnr::r#fanotify_init, 300);
+    m.insert(Sysnr::r#fanotify_mark, 301);
+    m.insert(Sysnr::r#fchdir, 81);
+    m.insert(Sysnr::r#fchmod, 91);
+    m.insert(Sysnr::r#fchmodat, 268);
+    m.insert(Sysnr::r#fchmodat2, 452);
+    m.insert(Sysnr::r#fchown, 93);
+    m.insert(Sysnr::r#fchownat, 260);
+    m.insert(Sysnr::r#fcntl, 72);
+    m.insert(Sysnr::r#fdatasync, 75);
+    m.insert(Sysnr::r#fgetxattr, 193);
+    m.insert(Sysnr::r#file_getattr, 468);
+    m.insert(Sysnr::r#file_setattr, 469);
+    m.insert(Sysnr::r#finit_module, 313);
+    m.insert(Sysnr::r#flistxattr, 196);
+    m.insert(Sysnr::r#flock, 73);
+    m.insert(Sysnr::r#fork, 57);
+    m.insert(Sysnr::r#fremovexattr, 199);
+    m.insert(Sysnr::r#fsconfig, 431);
+    m.insert(Sysnr::r#fsetxattr, 190);
+    m.insert(Sysnr::r#fsmount, 432);
+    m.insert(Sysnr::r#fsopen, 430);
+    m.insert(Sysnr::r#fspick, 433);
+    m.insert(Sysnr::r#fstat, 5);
+    m.insert(Sysnr::r#fstatfs, 138);
+    m.insert(Sysnr::r#fsync, 74);
+    m.insert(Sysnr::r#ftruncate, 77);
+    m.insert(Sysnr::r#futex, 202);
+    m.insert(Sysnr::r#futex_requeue, 456);
+    m.insert(Sysnr::r#futex_wait, 455);
+    m.insert(Sysnr::r#futex_waitv, 449);
+    m.insert(Sysnr::r#futex_wake, 454);
+    m.insert(Sysnr::r#futimesat, 261);
+    m.insert(Sysnr::r#get_kernel_syms, 177);
+    m.insert(Sysnr::r#get_mempolicy, 239);
+    m.insert(Sysnr::r#get_robust_list, 274);
+    m.insert(Sysnr::r#get_thread_area, 211);
+    m.insert(Sysnr::r#getcpu, 309);
+    m.insert(Sysnr::r#getcwd, 79);
+    m.insert(Sysnr::r#getdents, 78);
+    m.insert(Sysnr::r#getdents64, 217);
+    m.insert(Sysnr::r#getegid, 108);
+    m.insert(Sysnr::r#geteuid, 107);
+    m.insert(Sysnr::r#getgid, 104);
+    m.insert(Sysnr::r#getgroups, 115);
+    m.insert(Sysnr::r#getitimer, 36);
+    m.insert(Sysnr::r#getpeername, 52);
+    m.insert(Sysnr::r#getpgid, 121);
+    m.insert(Sysnr::r#getpgrp, 111);
+    m.insert(Sysnr::r#getpid, 39);
+    m.insert(Sysnr::r#getpmsg, 181);
+    m.insert(Sysnr::r#getppid, 110);
+    m.insert(Sysnr::r#getpriority, 140);
+    m.insert(Sysnr::r#getrandom, 318);
+    m.insert(Sysnr::r#getresgid, 120);
+    m.insert(Sysnr::r#getresuid, 118);
+    m.insert(Sysnr::r#getrlimit, 97);
+    m.insert(Sysnr::r#getrusage, 98);
+    m.insert(Sysnr::r#getsid, 124);
+    m.insert(Sysnr::r#getsockname, 51);
+    m.insert(Sysnr::r#getsockopt, 55);
+    m.insert(Sysnr::r#gettid, 186);
+    m.insert(Sysnr::r#gettimeofday, 96);
+    m.insert(Sysnr::r#getuid, 102);
+    m.insert(Sysnr::r#getxattr, 191);
+    m.insert(Sysnr::r#getxattrat, 464);
+    m.insert(Sysnr::r#init_module, 175);
+    m.insert(Sysnr::r#inotify_add_watch, 254);
+    m.insert(Sysnr::r#inotify_init, 253);
+    m.insert(Sysnr::r#inotify_init1, 294);
+    m.insert(Sysnr::r#inotify_rm_watch, 255);
+    m.insert(Sysnr::r#io_cancel, 210);
+    m.insert(Sysnr::r#io_destroy, 207);
+    m.insert(Sysnr::r#io_getevents, 208);
+    m.insert(Sysnr::r#io_pgetevents, 333);
+    m.insert(Sysnr::r#io_setup, 206);
+    m.insert(Sysnr::r#io_submit, 209);
+    m.insert(Sysnr::r#io_uring_enter, 426);
+    m.insert(Sysnr::r#io_uring_register, 427);
+    m.insert(Sysnr::r#io_uring_setup, 425);
+    m.insert(Sysnr::r#ioctl, 16);
+    m.insert(Sysnr::r#ioperm, 173);
+    m.insert(Sysnr::r#iopl, 172);
+    m.insert(Sysnr::r#ioprio_get, 252);
+    m.insert(Sysnr::r#ioprio_set, 251);
+    m.insert(Sysnr::r#kcmp, 312);
+    m.insert(Sysnr::r#kexec_file_load, 320);
+    m.insert(Sysnr::r#kexec_load, 246);
+    m.insert(Sysnr::r#keyctl, 250);
+    m.insert(Sysnr::r#kill, 62);
+    m.insert(Sysnr::r#landlock_add_rule, 445);
+    m.insert(Sysnr::r#landlock_create_ruleset, 444);
+    m.insert(Sysnr::r#landlock_restrict_self, 446);
+    m.insert(Sysnr::r#lchown, 94);
+    m.insert(Sysnr::r#lgetxattr, 192);
+    m.insert(Sysnr::r#link, 86);
+    m.insert(Sysnr::r#linkat, 265);
+    m.insert(Sysnr::r#listen, 50);
+    m.insert(Sysnr::r#listmount, 458);
+    m.insert(Sysnr::r#listns, 470);
+    m.insert(Sysnr::r#listxattr, 194);
+    m.insert(Sysnr::r#listxattrat, 465);
+    m.insert(Sysnr::r#llistxattr, 195);
+    m.insert(Sysnr::r#lookup_dcookie, 212);
+    m.insert(Sysnr::r#lremovexattr, 198);
+    m.insert(Sysnr::r#lseek, 8);
+    m.insert(Sysnr::r#lsetxattr, 189);
+    m.insert(Sysnr::r#lsm_get_self_attr, 459);
+    m.insert(Sysnr::r#lsm_list_modules, 461);
+    m.insert(Sysnr::r#lsm_set_self_attr, 460);
+    m.insert(Sysnr::r#lstat, 6);
+    m.insert(Sysnr::r#madvise, 28);
+    m.insert(Sysnr::r#map_shadow_stack, 453);
+    m.insert(Sysnr::r#mbind, 237);
+    m.insert(Sysnr::r#membarrier, 324);
+    m.insert(Sysnr::r#memfd_create, 319);
+    m.insert(Sysnr::r#memfd_secret, 447);
+    m.insert(Sysnr::r#migrate_pages, 256);
+    m.insert(Sysnr::r#mincore, 27);
+    m.insert(Sysnr::r#mkdir, 83);
+    m.insert(Sysnr::r#mkdirat, 258);
+    m.insert(Sysnr::r#mknod, 133);
+    m.insert(Sysnr::r#mknodat, 259);
+    m.insert(Sysnr::r#mlock, 149);
+    m.insert(Sysnr::r#mlock2, 325);
+    m.insert(Sysnr::r#mlockall, 151);
+    m.insert(Sysnr::r#mmap, 9);
+    m.insert(Sysnr::r#modify_ldt, 154);
+    m.insert(Sysnr::r#mount, 165);
+    m.insert(Sysnr::r#mount_setattr, 442);
+    m.insert(Sysnr::r#move_mount, 429);
+    m.insert(Sysnr::r#move_pages, 279);
+    m.insert(Sysnr::r#mprotect, 10);
+    m.insert(Sysnr::r#mq_getsetattr, 245);
+    m.insert(Sysnr::r#mq_notify, 244);
+    m.insert(Sysnr::r#mq_open, 240);
+    m.insert(Sysnr::r#mq_timedreceive, 243);
+    m.insert(Sysnr::r#mq_timedsend, 242);
+    m.insert(Sysnr::r#mq_unlink, 241);
+    m.insert(Sysnr::r#mremap, 25);
+    m.insert(Sysnr::r#mseal, 462);
+    m.insert(Sysnr::r#msgctl, 71);
+    m.insert(Sysnr::r#msgget, 68);
+    m.insert(Sysnr::r#msgrcv, 70);
+    m.insert(Sysnr::r#msgsnd, 69);
+    m.insert(Sysnr::r#msync, 26);
+    m.insert(Sysnr::r#munlock, 150);
+    m.insert(Sysnr::r#munlockall, 152);
+    m.insert(Sysnr::r#munmap, 11);
+    m.insert(Sysnr::r#name_to_handle_at, 303);
+    m.insert(Sysnr::r#nanosleep, 35);
+    m.insert(Sysnr::r#newfstatat, 262);
+    m.insert(Sysnr::r#nfsservctl, 180);
+    m.insert(Sysnr::r#open, 2);
+    m.insert(Sysnr::r#open_by_handle_at, 304);
+    m.insert(Sysnr::r#open_tree, 428);
+    m.insert(Sysnr::r#open_tree_attr, 467);
+    m.insert(Sysnr::r#openat, 257);
+    m.insert(Sysnr::r#openat2, 437);
+    m.insert(Sysnr::r#pause, 34);
+    m.insert(Sysnr::r#perf_event_open, 298);
+    m.insert(Sysnr::r#personality, 135);
+    m.insert(Sysnr::r#pidfd_getfd, 438);
+    m.insert(Sysnr::r#pidfd_open, 434);
+    m.insert(Sysnr::r#pidfd_send_signal, 424);
+    m.insert(Sysnr::r#pipe, 22);
+    m.insert(Sysnr::r#pipe2, 293);
+    m.insert(Sysnr::r#pivot_root, 155);
+    m.insert(Sysnr::r#pkey_alloc, 330);
+    m.insert(Sysnr::r#pkey_free, 331);
+    m.insert(Sysnr::r#pkey_mprotect, 329);
+    m.insert(Sysnr::r#poll, 7);
+    m.insert(Sysnr::r#ppoll, 271);
+    m.insert(Sysnr::r#prctl, 157);
+    m.insert(Sysnr::r#pread64, 17);
+    m.insert(Sysnr::r#preadv, 295);
+    m.insert(Sysnr::r#preadv2, 327);
+    m.insert(Sysnr::r#prlimit64, 302);
+    m.insert(Sysnr::r#process_madvise, 440);
+    m.insert(Sysnr::r#process_mrelease, 448);
+    m.insert(Sysnr::r#process_vm_readv, 310);
+    m.insert(Sysnr::r#process_vm_writev, 311);
+    m.insert(Sysnr::r#pselect6, 270);
+    m.insert(Sysnr::r#ptrace, 101);
+    m.insert(Sysnr::r#putpmsg, 182);
+    m.insert(Sysnr::r#pwrite64, 18);
+    m.insert(Sysnr::r#pwritev, 296);
+    m.insert(Sysnr::r#pwritev2, 328);
+    m.insert(Sysnr::r#query_module, 178);
+    m.insert(Sysnr::r#quotactl, 179);
+    m.insert(Sysnr::r#quotactl_fd, 443);
+    m.insert(Sysnr::r#read, 0);
+    m.insert(Sysnr::r#readahead, 187);
+    m.insert(Sysnr::r#readlink, 89);
+    m.insert(Sysnr::r#readlinkat, 267);
+    m.insert(Sysnr::r#readv, 19);
+    m.insert(Sysnr::r#reboot, 169);
+    m.insert(Sysnr::r#recvfrom, 45);
+    m.insert(Sysnr::r#recvmmsg, 299);
+    m.insert(Sysnr::r#recvmsg, 47);
+    m.insert(Sysnr::r#remap_file_pages, 216);
+    m.insert(Sysnr::r#removexattr, 197);
+    m.insert(Sysnr::r#removexattrat, 466);
+    m.insert(Sysnr::r#rename, 82);
+    m.insert(Sysnr::r#renameat, 264);
+    m.insert(Sysnr::r#renameat2, 316);
+    m.insert(Sysnr::r#request_key, 249);
+    m.insert(Sysnr::r#restart_syscall, 219);
+    m.insert(Sysnr::r#rmdir, 84);
+    m.insert(Sysnr::r#rseq, 334);
+    m.insert(Sysnr::r#rt_sigaction, 13);
+    m.insert(Sysnr::r#rt_sigpending, 127);
+    m.insert(Sysnr::r#rt_sigprocmask, 14);
+    m.insert(Sysnr::r#rt_sigqueueinfo, 129);
+    m.insert(Sysnr::r#rt_sigreturn, 15);
+    m.insert(Sysnr::r#rt_sigsuspend, 130);
+    m.insert(Sysnr::r#rt_sigtimedwait, 128);
+    m.insert(Sysnr::r#rt_tgsigqueueinfo, 297);
+    m.insert(Sysnr::r#sched_get_priority_max, 146);
+    m.insert(Sysnr::r#sched_get_priority_min, 147);
+    m.insert(Sysnr::r#sched_getaffinity, 204);
+    m.insert(Sysnr::r#sched_getattr, 315);
+    m.insert(Sysnr::r#sched_getparam, 143);
+    m.insert(Sysnr::r#sched_getscheduler, 145);
+    m.insert(Sysnr::r#sched_rr_get_interval, 148);
+    m.insert(Sysnr::r#sched_setaffinity, 203);
+    m.insert(Sysnr::r#sched_setattr, 314);
+    m.insert(Sysnr::r#sched_setparam, 142);
+    m.insert(Sysnr::r#sched_setscheduler, 144);
+    m.insert(Sysnr::r#sched_yield, 24);
+    m.insert(Sysnr::r#seccomp, 317);
+    m.insert(Sysnr::r#security, 185);
+    m.insert(Sysnr::r#select, 23);
+    m.insert(Sysnr::r#semctl, 66);
+    m.insert(Sysnr::r#semget, 64);
+    m.insert(Sysnr::r#semop, 65);
+    m.insert(Sysnr::r#semtimedop, 220);
+    m.insert(Sysnr::r#sendfile, 40);
+    m.insert(Sysnr::r#sendmmsg, 307);
+    m.insert(Sysnr::r#sendmsg, 46);
+    m.insert(Sysnr::r#sendto, 44);
+    m.insert(Sysnr::r#set_mempolicy, 238);
+    m.insert(Sysnr::r#set_mempolicy_home_node, 450);
+    m.insert(Sysnr::r#set_robust_list, 273);
+    m.insert(Sysnr::r#set_thread_area, 205);
+    m.insert(Sysnr::r#set_tid_address, 218);
+    m.insert(Sysnr::r#setdomainname, 171);
+    m.insert(Sysnr::r#setfsgid, 123);
+    m.insert(Sysnr::r#setfsuid, 122);
+    m.insert(Sysnr::r#setgid, 106);
+    m.insert(Sysnr::r#setgroups, 116);
+    m.insert(Sysnr::r#sethostname, 170);
+    m.insert(Sysnr::r#setitimer, 38);
+    m.insert(Sysnr::r#setns, 308);
+    m.insert(Sysnr::r#setpgid, 109);
+    m.insert(Sysnr::r#setpriority, 141);
+    m.insert(Sysnr::r#setregid, 114);
+    m.insert(Sysnr::r#setresgid, 119);
+    m.insert(Sysnr::r#setresuid, 117);
+    m.insert(Sysnr::r#setreuid, 113);
+    m.insert(Sysnr::r#setrlimit, 160);
+    m.insert(Sysnr::r#setsid, 112);
+    m.insert(Sysnr::r#setsockopt, 54);
+    m.insert(Sysnr::r#settimeofday, 164);
+    m.insert(Sysnr::r#setuid, 105);
+    m.insert(Sysnr::r#setxattr, 188);
+    m.insert(Sysnr::r#setxattrat, 463);
+    m.insert(Sysnr::r#shmat, 30);
+    m.insert(Sysnr::r#shmctl, 31);
+    m.insert(Sysnr::r#shmdt, 67);
+    m.insert(Sysnr::r#shmget, 29);
+    m.insert(Sysnr::r#shutdown, 48);
+    m.insert(Sysnr::r#sigaltstack, 131);
+    m.insert(Sysnr::r#signalfd, 282);
+    m.insert(Sysnr::r#signalfd4, 289);
+    m.insert(Sysnr::r#socket, 41);
+    m.insert(Sysnr::r#socketpair, 53);
+    m.insert(Sysnr::r#splice, 275);
+    m.insert(Sysnr::r#stat, 4);
+    m.insert(Sysnr::r#statfs, 137);
+    m.insert(Sysnr::r#statmount, 457);
+    m.insert(Sysnr::r#statx, 332);
+    m.insert(Sysnr::r#swapoff, 168);
+    m.insert(Sysnr::r#swapon, 167);
+    m.insert(Sysnr::r#symlink, 88);
+    m.insert(Sysnr::r#symlinkat, 266);
+    m.insert(Sysnr::r#sync, 162);
+    m.insert(Sysnr::r#sync_file_range, 277);
+    m.insert(Sysnr::r#syncfs, 306);
+    m.insert(Sysnr::r#sysfs, 139);
+    m.insert(Sysnr::r#sysinfo, 99);
+    m.insert(Sysnr::r#syslog, 103);
+    m.insert(Sysnr::r#tee, 276);
+    m.insert(Sysnr::r#tgkill, 234);
+    m.insert(Sysnr::r#time, 201);
+    m.insert(Sysnr::r#timer_create, 222);
+    m.insert(Sysnr::r#timer_delete, 226);
+    m.insert(Sysnr::r#timer_getoverrun, 225);
+    m.insert(Sysnr::r#timer_gettime, 224);
+    m.insert(Sysnr::r#timer_settime, 223);
+    m.insert(Sysnr::r#timerfd_create, 283);
+    m.insert(Sysnr::r#timerfd_gettime, 287);
+    m.insert(Sysnr::r#timerfd_settime, 286);
+    m.insert(Sysnr::r#times, 100);
+    m.insert(Sysnr::r#tkill, 200);
+    m.insert(Sysnr::r#truncate, 76);
+    m.insert(Sysnr::r#tuxcall, 184);
+    m.insert(Sysnr::r#umask, 95);
+    m.insert(Sysnr::r#umount2, 166);
+    m.insert(Sysnr::r#uname, 63);
+    m.insert(Sysnr::r#unlink, 87);
+    m.insert(Sysnr::r#unlinkat, 263);
+    m.insert(Sysnr::r#unshare, 272);
+    m.insert(Sysnr::r#uprobe, 336);
+    m.insert(Sysnr::r#uretprobe, 335);
+    m.insert(Sysnr::r#uselib, 134);
+    m.insert(Sysnr::r#userfaultfd, 323);
+    m.insert(Sysnr::r#ustat, 136);
+    m.insert(Sysnr::r#utime, 132);
+    m.insert(Sysnr::r#utimensat, 280);
+    m.insert(Sysnr::r#utimes, 235);
+    m.insert(Sysnr::r#vfork, 58);
+    m.insert(Sysnr::r#vhangup, 153);
+    m.insert(Sysnr::r#vmsplice, 278);
+    m.insert(Sysnr::r#vserver, 236);
+    m.insert(Sysnr::r#wait4, 61);
+    m.insert(Sysnr::r#waitid, 247);
+    m.insert(Sysnr::r#write, 1);
+    m.insert(Sysnr::r#writev, 20);
+    m.insert(Sysnr::r#suppressed, 18446744073709551615);
     m
 });
 
 #[cfg(target_arch = "aarch64")]
 pub static SYSNR_MAP: Lazy<HashMap<u64, Sysnr>> = Lazy::new(|| {
     let mut m = HashMap::new();
+    m.insert(202, Sysnr::r#accept);
+    m.insert(242, Sysnr::r#accept4);
     m.insert(89, Sysnr::r#acct);
+    m.insert(217, Sysnr::r#add_key);
     m.insert(171, Sysnr::r#adjtimex);
+    m.insert(200, Sysnr::r#bind);
+    m.insert(280, Sysnr::r#bpf);
     m.insert(214, Sysnr::r#brk);
     m.insert(451, Sysnr::r#cachestat);
     m.insert(90, Sysnr::r#capget);
@@ -833,6 +1708,7 @@ pub static SYSNR_MAP: Lazy<HashMap<u64, Sysnr>> = Lazy::new(|| {
     m.insert(435, Sysnr::r#clone3);
     m.insert(57, Sysnr::r#close);
     m.insert(436, Sysnr::r#close_range);
+    m.insert(203, Sysnr::r#connect);
     m.insert(285, Sysnr::r#copy_file_range);
     m.insert(106, Sysnr::r#delete_module);
     m.insert(23, Sysnr::r#dup);
@@ -842,26 +1718,49 @@ pub static SYSNR_MAP: Lazy<HashMap<u64, Sysnr>> = Lazy::new(|| {
     m.insert(22, Sysnr::r#epoll_pwait);
     m.insert(441, Sysnr::r#epoll_pwait2);
     m.insert(19, Sysnr::r#eventfd2);
+    m.insert(221, Sysnr::r#execve);
+    m.insert(281, Sysnr::r#execveat);
     m.insert(93, Sysnr::r#exit);
     m.insert(94, Sysnr::r#exit_group);
     m.insert(48, Sysnr::r#faccessat);
     m.insert(439, Sysnr::r#faccessat2);
     m.insert(223, Sysnr::r#fadvise64);
     m.insert(47, Sysnr::r#fallocate);
+    m.insert(262, Sysnr::r#fanotify_init);
+    m.insert(263, Sysnr::r#fanotify_mark);
     m.insert(50, Sysnr::r#fchdir);
     m.insert(52, Sysnr::r#fchmod);
     m.insert(53, Sysnr::r#fchmodat);
+    m.insert(452, Sysnr::r#fchmodat2);
     m.insert(55, Sysnr::r#fchown);
     m.insert(54, Sysnr::r#fchownat);
     m.insert(25, Sysnr::r#fcntl);
     m.insert(83, Sysnr::r#fdatasync);
+    m.insert(10, Sysnr::r#fgetxattr);
+    m.insert(468, Sysnr::r#file_getattr);
+    m.insert(469, Sysnr::r#file_setattr);
     m.insert(273, Sysnr::r#finit_module);
+    m.insert(13, Sysnr::r#flistxattr);
     m.insert(32, Sysnr::r#flock);
+    m.insert(16, Sysnr::r#fremovexattr);
+    m.insert(431, Sysnr::r#fsconfig);
+    m.insert(7, Sysnr::r#fsetxattr);
+    m.insert(432, Sysnr::r#fsmount);
+    m.insert(430, Sysnr::r#fsopen);
+    m.insert(433, Sysnr::r#fspick);
     m.insert(80, Sysnr::r#fstat);
+    m.insert(79, Sysnr::r#fstatat);
     m.insert(44, Sysnr::r#fstatfs);
     m.insert(82, Sysnr::r#fsync);
     m.insert(46, Sysnr::r#ftruncate);
+    m.insert(98, Sysnr::r#futex);
+    m.insert(456, Sysnr::r#futex_requeue);
+    m.insert(455, Sysnr::r#futex_wait);
+    m.insert(449, Sysnr::r#futex_waitv);
+    m.insert(454, Sysnr::r#futex_wake);
     m.insert(236, Sysnr::r#get_mempolicy);
+    m.insert(100, Sysnr::r#get_robust_list);
+    m.insert(168, Sysnr::r#getcpu);
     m.insert(17, Sysnr::r#getcwd);
     m.insert(61, Sysnr::r#getdents64);
     m.insert(177, Sysnr::r#getegid);
@@ -869,27 +1768,63 @@ pub static SYSNR_MAP: Lazy<HashMap<u64, Sysnr>> = Lazy::new(|| {
     m.insert(176, Sysnr::r#getgid);
     m.insert(158, Sysnr::r#getgroups);
     m.insert(102, Sysnr::r#getitimer);
+    m.insert(205, Sysnr::r#getpeername);
     m.insert(155, Sysnr::r#getpgid);
     m.insert(172, Sysnr::r#getpid);
+    m.insert(173, Sysnr::r#getppid);
     m.insert(141, Sysnr::r#getpriority);
     m.insert(278, Sysnr::r#getrandom);
     m.insert(150, Sysnr::r#getresgid);
     m.insert(148, Sysnr::r#getresuid);
     m.insert(163, Sysnr::r#getrlimit);
     m.insert(165, Sysnr::r#getrusage);
+    m.insert(156, Sysnr::r#getsid);
+    m.insert(204, Sysnr::r#getsockname);
+    m.insert(209, Sysnr::r#getsockopt);
     m.insert(178, Sysnr::r#gettid);
     m.insert(169, Sysnr::r#gettimeofday);
     m.insert(174, Sysnr::r#getuid);
+    m.insert(8, Sysnr::r#getxattr);
+    m.insert(464, Sysnr::r#getxattrat);
     m.insert(105, Sysnr::r#init_module);
+    m.insert(27, Sysnr::r#inotify_add_watch);
+    m.insert(26, Sysnr::r#inotify_init1);
+    m.insert(28, Sysnr::r#inotify_rm_watch);
+    m.insert(3, Sysnr::r#io_cancel);
+    m.insert(1, Sysnr::r#io_destroy);
+    m.insert(4, Sysnr::r#io_getevents);
+    m.insert(292, Sysnr::r#io_pgetevents);
+    m.insert(0, Sysnr::r#io_setup);
+    m.insert(2, Sysnr::r#io_submit);
+    m.insert(426, Sysnr::r#io_uring_enter);
+    m.insert(427, Sysnr::r#io_uring_register);
+    m.insert(425, Sysnr::r#io_uring_setup);
     m.insert(29, Sysnr::r#ioctl);
     m.insert(31, Sysnr::r#ioprio_get);
     m.insert(30, Sysnr::r#ioprio_set);
     m.insert(272, Sysnr::r#kcmp);
+    m.insert(294, Sysnr::r#kexec_file_load);
     m.insert(104, Sysnr::r#kexec_load);
+    m.insert(219, Sysnr::r#keyctl);
     m.insert(129, Sysnr::r#kill);
+    m.insert(445, Sysnr::r#landlock_add_rule);
+    m.insert(444, Sysnr::r#landlock_create_ruleset);
+    m.insert(446, Sysnr::r#landlock_restrict_self);
+    m.insert(9, Sysnr::r#lgetxattr);
     m.insert(37, Sysnr::r#linkat);
+    m.insert(201, Sysnr::r#listen);
+    m.insert(458, Sysnr::r#listmount);
+    m.insert(470, Sysnr::r#listns);
+    m.insert(11, Sysnr::r#listxattr);
+    m.insert(465, Sysnr::r#listxattrat);
+    m.insert(12, Sysnr::r#llistxattr);
     m.insert(18, Sysnr::r#lookup_dcookie);
+    m.insert(15, Sysnr::r#lremovexattr);
     m.insert(62, Sysnr::r#lseek);
+    m.insert(6, Sysnr::r#lsetxattr);
+    m.insert(459, Sysnr::r#lsm_get_self_attr);
+    m.insert(461, Sysnr::r#lsm_list_modules);
+    m.insert(460, Sysnr::r#lsm_set_self_attr);
     m.insert(233, Sysnr::r#madvise);
     m.insert(453, Sysnr::r#map_shadow_stack);
     m.insert(235, Sysnr::r#mbind);
@@ -904,6 +1839,9 @@ pub static SYSNR_MAP: Lazy<HashMap<u64, Sysnr>> = Lazy::new(|| {
     m.insert(284, Sysnr::r#mlock2);
     m.insert(230, Sysnr::r#mlockall);
     m.insert(222, Sysnr::r#mmap);
+    m.insert(40, Sysnr::r#mount);
+    m.insert(442, Sysnr::r#mount_setattr);
+    m.insert(429, Sysnr::r#move_mount);
     m.insert(239, Sysnr::r#move_pages);
     m.insert(226, Sysnr::r#mprotect);
     m.insert(185, Sysnr::r#mq_getsetattr);
@@ -913,6 +1851,11 @@ pub static SYSNR_MAP: Lazy<HashMap<u64, Sysnr>> = Lazy::new(|| {
     m.insert(182, Sysnr::r#mq_timedsend);
     m.insert(181, Sysnr::r#mq_unlink);
     m.insert(216, Sysnr::r#mremap);
+    m.insert(462, Sysnr::r#mseal);
+    m.insert(187, Sysnr::r#msgctl);
+    m.insert(186, Sysnr::r#msgget);
+    m.insert(188, Sysnr::r#msgrcv);
+    m.insert(189, Sysnr::r#msgsnd);
     m.insert(227, Sysnr::r#msync);
     m.insert(229, Sysnr::r#munlock);
     m.insert(231, Sysnr::r#munlockall);
@@ -920,9 +1863,13 @@ pub static SYSNR_MAP: Lazy<HashMap<u64, Sysnr>> = Lazy::new(|| {
     m.insert(264, Sysnr::r#name_to_handle_at);
     m.insert(101, Sysnr::r#nanosleep);
     m.insert(79, Sysnr::r#newfstatat);
+    m.insert(42, Sysnr::r#nfsservctl);
     m.insert(265, Sysnr::r#open_by_handle_at);
+    m.insert(428, Sysnr::r#open_tree);
+    m.insert(467, Sysnr::r#open_tree_attr);
     m.insert(56, Sysnr::r#openat);
     m.insert(437, Sysnr::r#openat2);
+    m.insert(241, Sysnr::r#perf_event_open);
     m.insert(92, Sysnr::r#personality);
     m.insert(438, Sysnr::r#pidfd_getfd);
     m.insert(434, Sysnr::r#pidfd_open);
@@ -933,6 +1880,7 @@ pub static SYSNR_MAP: Lazy<HashMap<u64, Sysnr>> = Lazy::new(|| {
     m.insert(290, Sysnr::r#pkey_free);
     m.insert(288, Sysnr::r#pkey_mprotect);
     m.insert(73, Sysnr::r#ppoll);
+    m.insert(167, Sysnr::r#prctl);
     m.insert(67, Sysnr::r#pread64);
     m.insert(69, Sysnr::r#preadv);
     m.insert(286, Sysnr::r#preadv2);
@@ -946,14 +1894,22 @@ pub static SYSNR_MAP: Lazy<HashMap<u64, Sysnr>> = Lazy::new(|| {
     m.insert(68, Sysnr::r#pwrite64);
     m.insert(70, Sysnr::r#pwritev);
     m.insert(287, Sysnr::r#pwritev2);
+    m.insert(60, Sysnr::r#quotactl);
+    m.insert(443, Sysnr::r#quotactl_fd);
     m.insert(63, Sysnr::r#read);
     m.insert(213, Sysnr::r#readahead);
     m.insert(78, Sysnr::r#readlinkat);
     m.insert(65, Sysnr::r#readv);
     m.insert(142, Sysnr::r#reboot);
+    m.insert(207, Sysnr::r#recvfrom);
+    m.insert(243, Sysnr::r#recvmmsg);
+    m.insert(212, Sysnr::r#recvmsg);
     m.insert(234, Sysnr::r#remap_file_pages);
+    m.insert(14, Sysnr::r#removexattr);
+    m.insert(466, Sysnr::r#removexattrat);
     m.insert(38, Sysnr::r#renameat);
     m.insert(276, Sysnr::r#renameat2);
+    m.insert(218, Sysnr::r#request_key);
     m.insert(128, Sysnr::r#restart_syscall);
     m.insert(293, Sysnr::r#rseq);
     m.insert(134, Sysnr::r#rt_sigaction);
@@ -964,6 +1920,8 @@ pub static SYSNR_MAP: Lazy<HashMap<u64, Sysnr>> = Lazy::new(|| {
     m.insert(133, Sysnr::r#rt_sigsuspend);
     m.insert(137, Sysnr::r#rt_sigtimedwait);
     m.insert(240, Sysnr::r#rt_tgsigqueueinfo);
+    m.insert(125, Sysnr::r#sched_get_priority_max);
+    m.insert(126, Sysnr::r#sched_get_priority_min);
     m.insert(123, Sysnr::r#sched_getaffinity);
     m.insert(275, Sysnr::r#sched_getattr);
     m.insert(121, Sysnr::r#sched_getparam);
@@ -974,9 +1932,18 @@ pub static SYSNR_MAP: Lazy<HashMap<u64, Sysnr>> = Lazy::new(|| {
     m.insert(118, Sysnr::r#sched_setparam);
     m.insert(119, Sysnr::r#sched_setscheduler);
     m.insert(124, Sysnr::r#sched_yield);
+    m.insert(277, Sysnr::r#seccomp);
+    m.insert(191, Sysnr::r#semctl);
+    m.insert(190, Sysnr::r#semget);
+    m.insert(193, Sysnr::r#semop);
+    m.insert(192, Sysnr::r#semtimedop);
     m.insert(71, Sysnr::r#sendfile);
+    m.insert(269, Sysnr::r#sendmmsg);
+    m.insert(211, Sysnr::r#sendmsg);
+    m.insert(206, Sysnr::r#sendto);
     m.insert(237, Sysnr::r#set_mempolicy);
     m.insert(450, Sysnr::r#set_mempolicy_home_node);
+    m.insert(99, Sysnr::r#set_robust_list);
     m.insert(96, Sysnr::r#set_tid_address);
     m.insert(162, Sysnr::r#setdomainname);
     m.insert(152, Sysnr::r#setfsgid);
@@ -985,6 +1952,7 @@ pub static SYSNR_MAP: Lazy<HashMap<u64, Sysnr>> = Lazy::new(|| {
     m.insert(159, Sysnr::r#setgroups);
     m.insert(161, Sysnr::r#sethostname);
     m.insert(103, Sysnr::r#setitimer);
+    m.insert(268, Sysnr::r#setns);
     m.insert(154, Sysnr::r#setpgid);
     m.insert(140, Sysnr::r#setpriority);
     m.insert(143, Sysnr::r#setregid);
@@ -992,12 +1960,24 @@ pub static SYSNR_MAP: Lazy<HashMap<u64, Sysnr>> = Lazy::new(|| {
     m.insert(147, Sysnr::r#setresuid);
     m.insert(145, Sysnr::r#setreuid);
     m.insert(164, Sysnr::r#setrlimit);
+    m.insert(157, Sysnr::r#setsid);
+    m.insert(208, Sysnr::r#setsockopt);
     m.insert(170, Sysnr::r#settimeofday);
     m.insert(146, Sysnr::r#setuid);
+    m.insert(5, Sysnr::r#setxattr);
+    m.insert(463, Sysnr::r#setxattrat);
+    m.insert(196, Sysnr::r#shmat);
+    m.insert(195, Sysnr::r#shmctl);
+    m.insert(197, Sysnr::r#shmdt);
+    m.insert(194, Sysnr::r#shmget);
+    m.insert(210, Sysnr::r#shutdown);
     m.insert(132, Sysnr::r#sigaltstack);
     m.insert(74, Sysnr::r#signalfd4);
+    m.insert(198, Sysnr::r#socket);
+    m.insert(199, Sysnr::r#socketpair);
     m.insert(76, Sysnr::r#splice);
     m.insert(43, Sysnr::r#statfs);
+    m.insert(457, Sysnr::r#statmount);
     m.insert(291, Sysnr::r#statx);
     m.insert(225, Sysnr::r#swapoff);
     m.insert(224, Sysnr::r#swapon);
@@ -1020,14 +2000,354 @@ pub static SYSNR_MAP: Lazy<HashMap<u64, Sysnr>> = Lazy::new(|| {
     m.insert(153, Sysnr::r#times);
     m.insert(130, Sysnr::r#tkill);
     m.insert(45, Sysnr::r#truncate);
+    m.insert(166, Sysnr::r#umask);
+    m.insert(39, Sysnr::r#umount2);
     m.insert(160, Sysnr::r#uname);
     m.insert(35, Sysnr::r#unlinkat);
+    m.insert(97, Sysnr::r#unshare);
+    m.insert(282, Sysnr::r#userfaultfd);
     m.insert(88, Sysnr::r#utimensat);
+    m.insert(58, Sysnr::r#vhangup);
     m.insert(75, Sysnr::r#vmsplice);
     m.insert(260, Sysnr::r#wait4);
     m.insert(95, Sysnr::r#waitid);
     m.insert(64, Sysnr::r#write);
     m.insert(66, Sysnr::r#writev);
+    m.insert(18446744073709551615, Sysnr::r#suppressed);
+    m
+});
+
+#[cfg(target_arch = "aarch64")]
+pub static NR_MAP: Lazy<HashMap<Sysnr, u64>> = Lazy::new(|| {
+    let mut m = HashMap::new();
+    m.insert(Sysnr::r#accept, 202);
+    m.insert(Sysnr::r#accept4, 242);
+    m.insert(Sysnr::r#acct, 89);
+    m.insert(Sysnr::r#add_key, 217);
+    m.insert(Sysnr::r#adjtimex, 171);
+    m.insert(Sysnr::r#bind, 200);
+    m.insert(Sysnr::r#bpf, 280);
+    m.insert(Sysnr::r#brk, 214);
+    m.insert(Sysnr::r#cachestat, 451);
+    m.insert(Sysnr::r#capget, 90);
+    m.insert(Sysnr::r#capset, 91);
+    m.insert(Sysnr::r#chdir, 49);
+    m.insert(Sysnr::r#chroot, 51);
+    m.insert(Sysnr::r#clock_adjtime, 266);
+    m.insert(Sysnr::r#clock_getres, 114);
+    m.insert(Sysnr::r#clock_gettime, 113);
+    m.insert(Sysnr::r#clock_nanosleep, 115);
+    m.insert(Sysnr::r#clock_settime, 112);
+    m.insert(Sysnr::r#clone, 220);
+    m.insert(Sysnr::r#clone3, 435);
+    m.insert(Sysnr::r#close, 57);
+    m.insert(Sysnr::r#close_range, 436);
+    m.insert(Sysnr::r#connect, 203);
+    m.insert(Sysnr::r#copy_file_range, 285);
+    m.insert(Sysnr::r#delete_module, 106);
+    m.insert(Sysnr::r#dup, 23);
+    m.insert(Sysnr::r#dup3, 24);
+    m.insert(Sysnr::r#epoll_create1, 20);
+    m.insert(Sysnr::r#epoll_ctl, 21);
+    m.insert(Sysnr::r#epoll_pwait, 22);
+    m.insert(Sysnr::r#epoll_pwait2, 441);
+    m.insert(Sysnr::r#eventfd2, 19);
+    m.insert(Sysnr::r#execve, 221);
+    m.insert(Sysnr::r#execveat, 281);
+    m.insert(Sysnr::r#exit, 93);
+    m.insert(Sysnr::r#exit_group, 94);
+    m.insert(Sysnr::r#faccessat, 48);
+    m.insert(Sysnr::r#faccessat2, 439);
+    m.insert(Sysnr::r#fadvise64, 223);
+    m.insert(Sysnr::r#fallocate, 47);
+    m.insert(Sysnr::r#fanotify_init, 262);
+    m.insert(Sysnr::r#fanotify_mark, 263);
+    m.insert(Sysnr::r#fchdir, 50);
+    m.insert(Sysnr::r#fchmod, 52);
+    m.insert(Sysnr::r#fchmodat, 53);
+    m.insert(Sysnr::r#fchmodat2, 452);
+    m.insert(Sysnr::r#fchown, 55);
+    m.insert(Sysnr::r#fchownat, 54);
+    m.insert(Sysnr::r#fcntl, 25);
+    m.insert(Sysnr::r#fdatasync, 83);
+    m.insert(Sysnr::r#fgetxattr, 10);
+    m.insert(Sysnr::r#file_getattr, 468);
+    m.insert(Sysnr::r#file_setattr, 469);
+    m.insert(Sysnr::r#finit_module, 273);
+    m.insert(Sysnr::r#flistxattr, 13);
+    m.insert(Sysnr::r#flock, 32);
+    m.insert(Sysnr::r#fremovexattr, 16);
+    m.insert(Sysnr::r#fsconfig, 431);
+    m.insert(Sysnr::r#fsetxattr, 7);
+    m.insert(Sysnr::r#fsmount, 432);
+    m.insert(Sysnr::r#fsopen, 430);
+    m.insert(Sysnr::r#fspick, 433);
+    m.insert(Sysnr::r#fstat, 80);
+    m.insert(Sysnr::r#fstatat, 79);
+    m.insert(Sysnr::r#fstatfs, 44);
+    m.insert(Sysnr::r#fsync, 82);
+    m.insert(Sysnr::r#ftruncate, 46);
+    m.insert(Sysnr::r#futex, 98);
+    m.insert(Sysnr::r#futex_requeue, 456);
+    m.insert(Sysnr::r#futex_wait, 455);
+    m.insert(Sysnr::r#futex_waitv, 449);
+    m.insert(Sysnr::r#futex_wake, 454);
+    m.insert(Sysnr::r#get_mempolicy, 236);
+    m.insert(Sysnr::r#get_robust_list, 100);
+    m.insert(Sysnr::r#getcpu, 168);
+    m.insert(Sysnr::r#getcwd, 17);
+    m.insert(Sysnr::r#getdents64, 61);
+    m.insert(Sysnr::r#getegid, 177);
+    m.insert(Sysnr::r#geteuid, 175);
+    m.insert(Sysnr::r#getgid, 176);
+    m.insert(Sysnr::r#getgroups, 158);
+    m.insert(Sysnr::r#getitimer, 102);
+    m.insert(Sysnr::r#getpeername, 205);
+    m.insert(Sysnr::r#getpgid, 155);
+    m.insert(Sysnr::r#getpid, 172);
+    m.insert(Sysnr::r#getppid, 173);
+    m.insert(Sysnr::r#getpriority, 141);
+    m.insert(Sysnr::r#getrandom, 278);
+    m.insert(Sysnr::r#getresgid, 150);
+    m.insert(Sysnr::r#getresuid, 148);
+    m.insert(Sysnr::r#getrlimit, 163);
+    m.insert(Sysnr::r#getrusage, 165);
+    m.insert(Sysnr::r#getsid, 156);
+    m.insert(Sysnr::r#getsockname, 204);
+    m.insert(Sysnr::r#getsockopt, 209);
+    m.insert(Sysnr::r#gettid, 178);
+    m.insert(Sysnr::r#gettimeofday, 169);
+    m.insert(Sysnr::r#getuid, 174);
+    m.insert(Sysnr::r#getxattr, 8);
+    m.insert(Sysnr::r#getxattrat, 464);
+    m.insert(Sysnr::r#init_module, 105);
+    m.insert(Sysnr::r#inotify_add_watch, 27);
+    m.insert(Sysnr::r#inotify_init1, 26);
+    m.insert(Sysnr::r#inotify_rm_watch, 28);
+    m.insert(Sysnr::r#io_cancel, 3);
+    m.insert(Sysnr::r#io_destroy, 1);
+    m.insert(Sysnr::r#io_getevents, 4);
+    m.insert(Sysnr::r#io_pgetevents, 292);
+    m.insert(Sysnr::r#io_setup, 0);
+    m.insert(Sysnr::r#io_submit, 2);
+    m.insert(Sysnr::r#io_uring_enter, 426);
+    m.insert(Sysnr::r#io_uring_register, 427);
+    m.insert(Sysnr::r#io_uring_setup, 425);
+    m.insert(Sysnr::r#ioctl, 29);
+    m.insert(Sysnr::r#ioprio_get, 31);
+    m.insert(Sysnr::r#ioprio_set, 30);
+    m.insert(Sysnr::r#kcmp, 272);
+    m.insert(Sysnr::r#kexec_file_load, 294);
+    m.insert(Sysnr::r#kexec_load, 104);
+    m.insert(Sysnr::r#keyctl, 219);
+    m.insert(Sysnr::r#kill, 129);
+    m.insert(Sysnr::r#landlock_add_rule, 445);
+    m.insert(Sysnr::r#landlock_create_ruleset, 444);
+    m.insert(Sysnr::r#landlock_restrict_self, 446);
+    m.insert(Sysnr::r#lgetxattr, 9);
+    m.insert(Sysnr::r#linkat, 37);
+    m.insert(Sysnr::r#listen, 201);
+    m.insert(Sysnr::r#listmount, 458);
+    m.insert(Sysnr::r#listns, 470);
+    m.insert(Sysnr::r#listxattr, 11);
+    m.insert(Sysnr::r#listxattrat, 465);
+    m.insert(Sysnr::r#llistxattr, 12);
+    m.insert(Sysnr::r#lookup_dcookie, 18);
+    m.insert(Sysnr::r#lremovexattr, 15);
+    m.insert(Sysnr::r#lseek, 62);
+    m.insert(Sysnr::r#lsetxattr, 6);
+    m.insert(Sysnr::r#lsm_get_self_attr, 459);
+    m.insert(Sysnr::r#lsm_list_modules, 461);
+    m.insert(Sysnr::r#lsm_set_self_attr, 460);
+    m.insert(Sysnr::r#madvise, 233);
+    m.insert(Sysnr::r#map_shadow_stack, 453);
+    m.insert(Sysnr::r#mbind, 235);
+    m.insert(Sysnr::r#membarrier, 283);
+    m.insert(Sysnr::r#memfd_create, 279);
+    m.insert(Sysnr::r#memfd_secret, 447);
+    m.insert(Sysnr::r#migrate_pages, 238);
+    m.insert(Sysnr::r#mincore, 232);
+    m.insert(Sysnr::r#mkdirat, 34);
+    m.insert(Sysnr::r#mknodat, 33);
+    m.insert(Sysnr::r#mlock, 228);
+    m.insert(Sysnr::r#mlock2, 284);
+    m.insert(Sysnr::r#mlockall, 230);
+    m.insert(Sysnr::r#mmap, 222);
+    m.insert(Sysnr::r#mount, 40);
+    m.insert(Sysnr::r#mount_setattr, 442);
+    m.insert(Sysnr::r#move_mount, 429);
+    m.insert(Sysnr::r#move_pages, 239);
+    m.insert(Sysnr::r#mprotect, 226);
+    m.insert(Sysnr::r#mq_getsetattr, 185);
+    m.insert(Sysnr::r#mq_notify, 184);
+    m.insert(Sysnr::r#mq_open, 180);
+    m.insert(Sysnr::r#mq_timedreceive, 183);
+    m.insert(Sysnr::r#mq_timedsend, 182);
+    m.insert(Sysnr::r#mq_unlink, 181);
+    m.insert(Sysnr::r#mremap, 216);
+    m.insert(Sysnr::r#mseal, 462);
+    m.insert(Sysnr::r#msgctl, 187);
+    m.insert(Sysnr::r#msgget, 186);
+    m.insert(Sysnr::r#msgrcv, 188);
+    m.insert(Sysnr::r#msgsnd, 189);
+    m.insert(Sysnr::r#msync, 227);
+    m.insert(Sysnr::r#munlock, 229);
+    m.insert(Sysnr::r#munlockall, 231);
+    m.insert(Sysnr::r#munmap, 215);
+    m.insert(Sysnr::r#name_to_handle_at, 264);
+    m.insert(Sysnr::r#nanosleep, 101);
+    m.insert(Sysnr::r#newfstatat, 79);
+    m.insert(Sysnr::r#nfsservctl, 42);
+    m.insert(Sysnr::r#open_by_handle_at, 265);
+    m.insert(Sysnr::r#open_tree, 428);
+    m.insert(Sysnr::r#open_tree_attr, 467);
+    m.insert(Sysnr::r#openat, 56);
+    m.insert(Sysnr::r#openat2, 437);
+    m.insert(Sysnr::r#perf_event_open, 241);
+    m.insert(Sysnr::r#personality, 92);
+    m.insert(Sysnr::r#pidfd_getfd, 438);
+    m.insert(Sysnr::r#pidfd_open, 434);
+    m.insert(Sysnr::r#pidfd_send_signal, 424);
+    m.insert(Sysnr::r#pipe2, 59);
+    m.insert(Sysnr::r#pivot_root, 41);
+    m.insert(Sysnr::r#pkey_alloc, 289);
+    m.insert(Sysnr::r#pkey_free, 290);
+    m.insert(Sysnr::r#pkey_mprotect, 288);
+    m.insert(Sysnr::r#ppoll, 73);
+    m.insert(Sysnr::r#prctl, 167);
+    m.insert(Sysnr::r#pread64, 67);
+    m.insert(Sysnr::r#preadv, 69);
+    m.insert(Sysnr::r#preadv2, 286);
+    m.insert(Sysnr::r#prlimit64, 261);
+    m.insert(Sysnr::r#process_madvise, 440);
+    m.insert(Sysnr::r#process_mrelease, 448);
+    m.insert(Sysnr::r#process_vm_readv, 270);
+    m.insert(Sysnr::r#process_vm_writev, 271);
+    m.insert(Sysnr::r#pselect6, 72);
+    m.insert(Sysnr::r#ptrace, 117);
+    m.insert(Sysnr::r#pwrite64, 68);
+    m.insert(Sysnr::r#pwritev, 70);
+    m.insert(Sysnr::r#pwritev2, 287);
+    m.insert(Sysnr::r#quotactl, 60);
+    m.insert(Sysnr::r#quotactl_fd, 443);
+    m.insert(Sysnr::r#read, 63);
+    m.insert(Sysnr::r#readahead, 213);
+    m.insert(Sysnr::r#readlinkat, 78);
+    m.insert(Sysnr::r#readv, 65);
+    m.insert(Sysnr::r#reboot, 142);
+    m.insert(Sysnr::r#recvfrom, 207);
+    m.insert(Sysnr::r#recvmmsg, 243);
+    m.insert(Sysnr::r#recvmsg, 212);
+    m.insert(Sysnr::r#remap_file_pages, 234);
+    m.insert(Sysnr::r#removexattr, 14);
+    m.insert(Sysnr::r#removexattrat, 466);
+    m.insert(Sysnr::r#renameat, 38);
+    m.insert(Sysnr::r#renameat2, 276);
+    m.insert(Sysnr::r#request_key, 218);
+    m.insert(Sysnr::r#restart_syscall, 128);
+    m.insert(Sysnr::r#rseq, 293);
+    m.insert(Sysnr::r#rt_sigaction, 134);
+    m.insert(Sysnr::r#rt_sigpending, 136);
+    m.insert(Sysnr::r#rt_sigprocmask, 135);
+    m.insert(Sysnr::r#rt_sigqueueinfo, 138);
+    m.insert(Sysnr::r#rt_sigreturn, 139);
+    m.insert(Sysnr::r#rt_sigsuspend, 133);
+    m.insert(Sysnr::r#rt_sigtimedwait, 137);
+    m.insert(Sysnr::r#rt_tgsigqueueinfo, 240);
+    m.insert(Sysnr::r#sched_get_priority_max, 125);
+    m.insert(Sysnr::r#sched_get_priority_min, 126);
+    m.insert(Sysnr::r#sched_getaffinity, 123);
+    m.insert(Sysnr::r#sched_getattr, 275);
+    m.insert(Sysnr::r#sched_getparam, 121);
+    m.insert(Sysnr::r#sched_getscheduler, 120);
+    m.insert(Sysnr::r#sched_rr_get_interval, 127);
+    m.insert(Sysnr::r#sched_setaffinity, 122);
+    m.insert(Sysnr::r#sched_setattr, 274);
+    m.insert(Sysnr::r#sched_setparam, 118);
+    m.insert(Sysnr::r#sched_setscheduler, 119);
+    m.insert(Sysnr::r#sched_yield, 124);
+    m.insert(Sysnr::r#seccomp, 277);
+    m.insert(Sysnr::r#semctl, 191);
+    m.insert(Sysnr::r#semget, 190);
+    m.insert(Sysnr::r#semop, 193);
+    m.insert(Sysnr::r#semtimedop, 192);
+    m.insert(Sysnr::r#sendfile, 71);
+    m.insert(Sysnr::r#sendmmsg, 269);
+    m.insert(Sysnr::r#sendmsg, 211);
+    m.insert(Sysnr::r#sendto, 206);
+    m.insert(Sysnr::r#set_mempolicy, 237);
+    m.insert(Sysnr::r#set_mempolicy_home_node, 450);
+    m.insert(Sysnr::r#set_robust_list, 99);
+    m.insert(Sysnr::r#set_tid_address, 96);
+    m.insert(Sysnr::r#setdomainname, 162);
+    m.insert(Sysnr::r#setfsgid, 152);
+    m.insert(Sysnr::r#setfsuid, 151);
+    m.insert(Sysnr::r#setgid, 144);
+    m.insert(Sysnr::r#setgroups, 159);
+    m.insert(Sysnr::r#sethostname, 161);
+    m.insert(Sysnr::r#setitimer, 103);
+    m.insert(Sysnr::r#setns, 268);
+    m.insert(Sysnr::r#setpgid, 154);
+    m.insert(Sysnr::r#setpriority, 140);
+    m.insert(Sysnr::r#setregid, 143);
+    m.insert(Sysnr::r#setresgid, 149);
+    m.insert(Sysnr::r#setresuid, 147);
+    m.insert(Sysnr::r#setreuid, 145);
+    m.insert(Sysnr::r#setrlimit, 164);
+    m.insert(Sysnr::r#setsid, 157);
+    m.insert(Sysnr::r#setsockopt, 208);
+    m.insert(Sysnr::r#settimeofday, 170);
+    m.insert(Sysnr::r#setuid, 146);
+    m.insert(Sysnr::r#setxattr, 5);
+    m.insert(Sysnr::r#setxattrat, 463);
+    m.insert(Sysnr::r#shmat, 196);
+    m.insert(Sysnr::r#shmctl, 195);
+    m.insert(Sysnr::r#shmdt, 197);
+    m.insert(Sysnr::r#shmget, 194);
+    m.insert(Sysnr::r#shutdown, 210);
+    m.insert(Sysnr::r#sigaltstack, 132);
+    m.insert(Sysnr::r#signalfd4, 74);
+    m.insert(Sysnr::r#socket, 198);
+    m.insert(Sysnr::r#socketpair, 199);
+    m.insert(Sysnr::r#splice, 76);
+    m.insert(Sysnr::r#statfs, 43);
+    m.insert(Sysnr::r#statmount, 457);
+    m.insert(Sysnr::r#statx, 291);
+    m.insert(Sysnr::r#swapoff, 225);
+    m.insert(Sysnr::r#swapon, 224);
+    m.insert(Sysnr::r#symlinkat, 36);
+    m.insert(Sysnr::r#sync, 81);
+    m.insert(Sysnr::r#sync_file_range, 84);
+    m.insert(Sysnr::r#syncfs, 267);
+    m.insert(Sysnr::r#sysinfo, 179);
+    m.insert(Sysnr::r#syslog, 116);
+    m.insert(Sysnr::r#tee, 77);
+    m.insert(Sysnr::r#tgkill, 131);
+    m.insert(Sysnr::r#timer_create, 107);
+    m.insert(Sysnr::r#timer_delete, 111);
+    m.insert(Sysnr::r#timer_getoverrun, 109);
+    m.insert(Sysnr::r#timer_gettime, 108);
+    m.insert(Sysnr::r#timer_settime, 110);
+    m.insert(Sysnr::r#timerfd_create, 85);
+    m.insert(Sysnr::r#timerfd_gettime, 87);
+    m.insert(Sysnr::r#timerfd_settime, 86);
+    m.insert(Sysnr::r#times, 153);
+    m.insert(Sysnr::r#tkill, 130);
+    m.insert(Sysnr::r#truncate, 45);
+    m.insert(Sysnr::r#umask, 166);
+    m.insert(Sysnr::r#umount2, 39);
+    m.insert(Sysnr::r#uname, 160);
+    m.insert(Sysnr::r#unlinkat, 35);
+    m.insert(Sysnr::r#unshare, 97);
+    m.insert(Sysnr::r#userfaultfd, 282);
+    m.insert(Sysnr::r#utimensat, 88);
+    m.insert(Sysnr::r#vhangup, 58);
+    m.insert(Sysnr::r#vmsplice, 75);
+    m.insert(Sysnr::r#wait4, 260);
+    m.insert(Sysnr::r#waitid, 95);
+    m.insert(Sysnr::r#write, 64);
+    m.insert(Sysnr::r#writev, 66);
+    m.insert(Sysnr::r#suppressed, 18446744073709551615);
     m
 });
 
@@ -6312,6 +7632,220 @@ pub static CLOSE_RANGE: SyscallDef = SyscallDef {
     ret: RetType::Void,
 };
 
+pub static AFS_SYSCALL: SyscallDef = SyscallDef {
+    name: "afs_syscall",
+    args: &[],
+    ret: RetType::Void,
+};
+
+pub static CREATE_MODULE: SyscallDef = SyscallDef {
+    name: "create_module",
+    args: &[
+        ArgDef {
+            name: "name",
+            kind: ArgKind::PathPtr {
+                direction: Direction::In,
+            },
+        },
+        ArgDef {
+            name: "size",
+            kind: ArgKind::Int,
+        },
+    ],
+    ret: RetType::Void,
+};
+
+pub static GET_KERNEL_SYMS: SyscallDef = SyscallDef {
+    name: "get_kernel_syms",
+    args: &[ArgDef {
+        name: "table",
+        kind: ArgKind::StructPtr {
+            direction: Direction::Out,
+            struct_name: "array[int8",
+        },
+    }],
+    ret: RetType::Void,
+};
+
+pub static GETPMSG: SyscallDef = SyscallDef {
+    name: "getpmsg",
+    args: &[
+        ArgDef {
+            name: "fd",
+            kind: ArgKind::Fd {
+                kind: FdKind::Generic,
+                optional: false,
+            },
+        },
+        ArgDef {
+            name: "hdr",
+            kind: ArgKind::StructPtr {
+                direction: Direction::In,
+                struct_name: "inout",
+            },
+        },
+        ArgDef {
+            name: "dat",
+            kind: ArgKind::StructPtr {
+                direction: Direction::In,
+                struct_name: "inout",
+            },
+        },
+        ArgDef {
+            name: "band",
+            kind: ArgKind::StructPtr {
+                direction: Direction::In,
+                struct_name: "inout",
+            },
+        },
+        ArgDef {
+            name: "flag",
+            kind: ArgKind::StructPtr {
+                direction: Direction::In,
+                struct_name: "inout",
+            },
+        },
+    ],
+    ret: RetType::Void,
+};
+
+pub static NFSSERVCTL: SyscallDef = SyscallDef {
+    name: "nfsservctl",
+    args: &[
+        ArgDef {
+            name: "cmd",
+            kind: ArgKind::Int,
+        },
+        ArgDef {
+            name: "argp",
+            kind: ArgKind::StructPtr {
+                direction: Direction::In,
+                struct_name: "inout",
+            },
+        },
+        ArgDef {
+            name: "resp",
+            kind: ArgKind::StructPtr {
+                direction: Direction::In,
+                struct_name: "inout",
+            },
+        },
+    ],
+    ret: RetType::Void,
+};
+
+pub static PUTPMSG: SyscallDef = SyscallDef {
+    name: "putpmsg",
+    args: &[
+        ArgDef {
+            name: "fd",
+            kind: ArgKind::Fd {
+                kind: FdKind::Generic,
+                optional: false,
+            },
+        },
+        ArgDef {
+            name: "hdr",
+            kind: ArgKind::StructPtr {
+                direction: Direction::In,
+                struct_name: "array[int8",
+            },
+        },
+        ArgDef {
+            name: "dat",
+            kind: ArgKind::StructPtr {
+                direction: Direction::In,
+                struct_name: "array[int8",
+            },
+        },
+        ArgDef {
+            name: "band",
+            kind: ArgKind::Int,
+        },
+        ArgDef {
+            name: "flag",
+            kind: ArgKind::Int,
+        },
+    ],
+    ret: RetType::Void,
+};
+
+pub static QUERY_MODULE: SyscallDef = SyscallDef {
+    name: "query_module",
+    args: &[
+        ArgDef {
+            name: "name",
+            kind: ArgKind::PathPtr {
+                direction: Direction::In,
+            },
+        },
+        ArgDef {
+            name: "which",
+            kind: ArgKind::Int,
+        },
+        ArgDef {
+            name: "buf",
+            kind: ArgKind::StructPtr {
+                direction: Direction::Out,
+                struct_name: "array[int8",
+            },
+        },
+        ArgDef {
+            name: "bufsize",
+            kind: ArgKind::Int,
+        },
+        ArgDef {
+            name: "retptr",
+            kind: ArgKind::StructPtr {
+                direction: Direction::Out,
+                struct_name: "intptr",
+            },
+        },
+    ],
+    ret: RetType::Void,
+};
+
+pub static SECURITY: SyscallDef = SyscallDef {
+    name: "security",
+    args: &[],
+    ret: RetType::Void,
+};
+
+pub static _SYSCTL: SyscallDef = SyscallDef {
+    name: "_sysctl",
+    args: &[ArgDef {
+        name: "args",
+        kind: ArgKind::StructPtr {
+            direction: Direction::In,
+            struct_name: "inout",
+        },
+    }],
+    ret: RetType::Void,
+};
+
+pub static TUXCALL: SyscallDef = SyscallDef {
+    name: "tuxcall",
+    args: &[],
+    ret: RetType::Void,
+};
+
+pub static USELIB: SyscallDef = SyscallDef {
+    name: "uselib",
+    args: &[ArgDef {
+        name: "library",
+        kind: ArgKind::PathPtr {
+            direction: Direction::In,
+        },
+    }],
+    ret: RetType::Void,
+};
+
+pub static VSERVER: SyscallDef = SyscallDef {
+    name: "vserver",
+    args: &[],
+    ret: RetType::Void,
+};
+
 pub static ACCESS: SyscallDef = SyscallDef {
     name: "access",
     args: &[
@@ -6325,6 +7859,39 @@ pub static ACCESS: SyscallDef = SyscallDef {
             name: "mode",
             kind: ArgKind::Flags {
                 collection: "open_mode",
+            },
+        },
+    ],
+    ret: RetType::Int,
+};
+
+pub static FSTATAT: SyscallDef = SyscallDef {
+    name: "fstatat",
+    args: &[
+        ArgDef {
+            name: "dirfd",
+            kind: ArgKind::Fd {
+                kind: FdKind::Directory,
+                optional: false,
+            },
+        },
+        ArgDef {
+            name: "file",
+            kind: ArgKind::PathPtr {
+                direction: Direction::In,
+            },
+        },
+        ArgDef {
+            name: "statbuf",
+            kind: ArgKind::StructPtr {
+                direction: Direction::Out,
+                struct_name: "stat",
+            },
+        },
+        ArgDef {
+            name: "flag",
+            kind: ArgKind::Flags {
+                collection: "statx_flags",
             },
         },
     ],
@@ -6577,6 +8144,19 @@ pub static REGISTRY: Lazy<HashMap<Sysnr, &'static SyscallDef>> = Lazy::new(|| {
     m.insert(Sysnr::r#pidfd_open, &PIDFD_OPEN);
     m.insert(Sysnr::r#pidfd_getfd, &PIDFD_GETFD);
     m.insert(Sysnr::r#close_range, &CLOSE_RANGE);
+    m.insert(Sysnr::r#afs_syscall, &AFS_SYSCALL);
+    m.insert(Sysnr::r#create_module, &CREATE_MODULE);
+    m.insert(Sysnr::r#get_kernel_syms, &GET_KERNEL_SYMS);
+    m.insert(Sysnr::r#getpmsg, &GETPMSG);
+    m.insert(Sysnr::r#nfsservctl, &NFSSERVCTL);
+    m.insert(Sysnr::r#putpmsg, &PUTPMSG);
+    m.insert(Sysnr::r#query_module, &QUERY_MODULE);
+    m.insert(Sysnr::r#security, &SECURITY);
+    m.insert(Sysnr::r#_sysctl, &_SYSCTL);
+    m.insert(Sysnr::r#tuxcall, &TUXCALL);
+    m.insert(Sysnr::r#uselib, &USELIB);
+    m.insert(Sysnr::r#vserver, &VSERVER);
     m.insert(Sysnr::r#access, &ACCESS);
+    m.insert(Sysnr::r#fstatat, &FSTATAT);
     m
 });

@@ -5,7 +5,6 @@ use std::{
 };
 
 use nix::sys::signal::Signal;
-use syscalls::Sysno;
 use tempfile::TempPath;
 use tracing::{Level, instrument};
 
@@ -69,10 +68,11 @@ pub struct PendingWorkState {
 }
 
 use crate::registry::DecodedArg;
+use crate::registry::generated::Sysnr;
 
 #[derive(Clone)]
 pub struct CurrentSyscall {
-    pub no: Sysno,
+    pub no: Sysnr,
     pub args: [u64; 6],
     pub state: ProgramState,
     pub result: SyscallResult,
@@ -82,7 +82,7 @@ pub struct CurrentSyscall {
 
 impl CurrentSyscall {
     /// Creates a new `CurrentSyscall` with default (empty) tracked state.
-    pub fn new(no: Sysno, args: [u64; 6], state: ProgramState) -> Self {
+    pub fn new(no: Sysnr, args: [u64; 6], state: ProgramState) -> Self {
         Self {
             no,
             args,
@@ -106,7 +106,7 @@ impl CurrentSyscall {
         entry_regs: &Registers<EntryStop>,
     ) -> nix::Result<()> {
         entry_regs.with(|r| {
-            r.syscall.nr = -1_i64 as u64;
+            r.syscall.nr = Sysnr::r#suppressed;
         })?;
 
         self.tracked.suppression = Some(SyscallSuppression { inject_result });
@@ -125,7 +125,7 @@ impl Debug for CurrentSyscall {
             .field(
                 "syscall",
                 &SyscallDef {
-                    nr: self.no as u64,
+                    nr: self.no,
                     args: self.args,
                 },
             )

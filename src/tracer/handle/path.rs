@@ -5,9 +5,9 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
+use crate::registry::generated::Sysnr::*;
 use anyhow::{Result, bail};
 use nix::errno::Errno;
-use syscalls::Sysno::*;
 use tracing::{debug, info};
 
 use util::{
@@ -155,7 +155,7 @@ fn get_intent_override(
 pub fn get_links_override(syscall: &CurrentSyscall) -> Option<Links> {
     let flags_arg_at = match syscall.no {
         #[cfg(target_arch = "aarch64")]
-        fstatat => Some(3),
+        newfstatat => Some(3),
         #[cfg(target_arch = "x86_64")]
         newfstatat => Some(3),
         statx => Some(2),
@@ -286,7 +286,7 @@ fn auto_resolve_path_arg_new(
         #[cfg(target_arch = "x86_64")]
         let is_stat = matches!(syscall.no, stat | lstat | fstat | newfstatat | statx);
         #[cfg(target_arch = "aarch64")]
-        let is_stat = matches!(syscall.no, fstat | fstatat | statx);
+        let is_stat = matches!(syscall.no, fstat | newfstatat | statx);
 
         if is_stat {
             synthesize_stat_data(thread, syscall, &guest_path, &resolved, regs)?;
@@ -541,7 +541,7 @@ fn auto_resolve_path_arg(
         #[cfg(target_arch = "x86_64")]
         let is_stat = matches!(syscall.no, stat | lstat | fstat | newfstatat | statx);
         #[cfg(target_arch = "aarch64")]
-        let is_stat = matches!(syscall.no, fstat | fstatat | statx);
+        let is_stat = matches!(syscall.no, fstat | newfstatat | statx);
 
         if is_stat {
             synthesize_stat_data(thread, syscall, &guest_path, &resolved, regs)?;
@@ -663,7 +663,7 @@ fn synthesize_stat_data(
         #[cfg(target_arch = "x86_64")]
         stat | lstat | fstat => 1,
         #[cfg(target_arch = "aarch64")]
-        fstatat => 2,
+        newfstatat => 2,
         #[cfg(target_arch = "aarch64")]
         fstat => 1,
         _ => bail!("Invalid stat syscall: {}", syscall.no),
@@ -749,7 +749,7 @@ fn synthesize_stat_data(
                 }
                 data
             }
-            fstatat | fstat => {
+            newfstatat | fstat => {
                 let mut data = vec![0u8; 128];
                 data[8..16].copy_from_slice(&ino.to_le_bytes());
                 data[16..20].copy_from_slice(&mode.to_le_bytes());

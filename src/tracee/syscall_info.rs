@@ -5,7 +5,7 @@ use std::{
 
 use nix::{errno::Errno, unistd::Pid};
 
-use syscalls::Sysno;
+use crate::registry::generated::Sysnr;
 use util::fmt::{Hex, Raw};
 
 use crate::tracee::{SyscallResult, arch::SYSCALL_INSTRUCTION_WIDTH, into_syscall_result};
@@ -16,7 +16,6 @@ const PTRACE_GET_SYSCALL_INFO: i32 = 0x420e;
 #[cfg(all(not(target_os = "android"), not(target_env = "musl")))]
 const PTRACE_GET_SYSCALL_INFO: u32 = 0x420e;
 
-// Operation constants
 pub const PTRACE_SYSCALL_INFO_NONE: u8 = 0;
 pub const PTRACE_SYSCALL_INFO_ENTRY: u8 = 1;
 pub const PTRACE_SYSCALL_INFO_EXIT: u8 = 2;
@@ -94,45 +93,23 @@ impl Debug for SyscallInfo {
 }
 
 impl SyscallInfo {
-    pub fn try_sysno(&self) -> Option<Sysno> {
+    pub fn sysnr(&self) -> Sysnr {
         match self.stage {
-            SyscallStage::Entry { sys, .. } | SyscallStage::Seccomp { sys, .. } => sys.try_sysno(),
-            _ => None,
+            SyscallStage::Entry { sys } | SyscallStage::Seccomp { sys, .. } => sys.nr,
+            SyscallStage::Exit { .. } | SyscallStage::None => Sysnr::r#undefined,
         }
     }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct SyscallDef {
-    pub nr: u64,
+    pub nr: Sysnr,
     pub args: [u64; 6],
 }
 
 impl SyscallDef {
     pub fn name(&self) -> String {
-        self.try_sysno().map_or_else(
-            || {
-                if self.nr == -1_i64 as u64 {
-                    "(suppressed)".to_string()
-                } else {
-                    format!("({})", self.nr)
-                }
-            },
-            |no| no.name().to_string(),
-        )
-    }
-
-    pub fn sysno(&self) -> Sysno {
-        self.try_sysno()
-            .unwrap_or_else(|| panic!("Expected a valid sysno, but was: {}", self.nr))
-    }
-
-    pub fn try_sysno(&self) -> Option<Sysno> {
-        Sysno::new(self.nr as usize)
-    }
-
-    pub fn set_sysno(&mut self, sysno: Sysno) {
-        self.nr = sysno as u64;
+        format!("{}", self.nr)
     }
 }
 
@@ -147,10 +124,6 @@ impl Debug for SyscallDef {
             .field(&Hex(self.args[5]))
             .finish()
     }
-}
-
-pub fn name(sysno: &Option<Sysno>) -> &'static str {
-    sysno.as_ref().map(|s| s.name()).unwrap_or("<unmapped>")
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -187,12 +160,12 @@ impl From<ptrace_syscall_info> for SyscallInfo {
     fn from(sys_info: ptrace_syscall_info) -> Self {
         match sys_info.op {
             PTRACE_SYSCALL_INFO_ENTRY => {
-                let syscall_info_entry = unsafe { sys_info.u.entry }; // union is unsafe
+                let syscall_info_entry = unsafe { sys_info.u.entry };
 
                 SyscallInfo {
                     stage: SyscallStage::Entry {
                         sys: SyscallDef {
-                            nr: syscall_info_entry.nr,
+                            nr: Sysnr::from_nr(syscall_info_entry.nr),
                             args: syscall_info_entry.args,
                         },
                     },
@@ -200,7 +173,7 @@ impl From<ptrace_syscall_info> for SyscallInfo {
                 }
             }
             PTRACE_SYSCALL_INFO_EXIT => {
-                let syscall_info_exit = unsafe { sys_info.u.exit }; // union is unsafe
+                let syscall_info_exit = unsafe { sys_info.u.exit };
 
                 SyscallInfo {
                     stage: SyscallStage::Exit {
@@ -214,12 +187,12 @@ impl From<ptrace_syscall_info> for SyscallInfo {
                 }
             }
             PTRACE_SYSCALL_INFO_SECCOMP => {
-                let syscall_info_seccomp = unsafe { sys_info.u.seccomp }; // union is unsafe
+                let syscall_info_seccomp = unsafe { sys_info.u.seccomp };
 
                 SyscallInfo {
                     stage: SyscallStage::Seccomp {
                         sys: SyscallDef {
-                            nr: syscall_info_seccomp.nr,
+                            nr: Sysnr::from_nr(syscall_info_seccomp.nr),
                             args: syscall_info_seccomp.args,
                         },
                         tag: syscall_info_seccomp.ret_data,
@@ -293,16 +266,12 @@ pub struct ptrace_syscall_info_seccomp {
 
 #[cfg(test)]
 mod tests {
-    use syscalls::Sysno;
-
     use super::*;
-
-    // --- SyscallDefinition ---
 
     #[test]
     fn test_syscall_definition_name_known() {
         let def = SyscallDef {
-            nr: Sysno::openat as u64,
+            nr: Sysnr::openat,
             args: [0; 6],
         };
         assert_eq!(def.name(), "openat");
@@ -311,63 +280,20 @@ mod tests {
     #[test]
     fn test_syscall_definition_name_unknown() {
         let def = SyscallDef {
-            nr: 99999,
+            nr: Sysnr::raw(99999),
             args: [0; 6],
         };
-        // Unknown syscalls show their number in parens
-        assert_eq!(def.name(), "(99999)");
+        assert_eq!(def.name(), "<raw(99999)>");
     }
-
-    #[test]
-    fn test_syscall_definition_sysno() {
-        let def = SyscallDef {
-            nr: Sysno::write as u64,
-            args: [0; 6],
-        };
-        assert_eq!(def.try_sysno(), Some(syscalls::Sysno::write));
-    }
-
-    #[test]
-    fn test_syscall_definition_try_sysno_invalid() {
-        let def = SyscallDef {
-            nr: u64::MAX,
-            args: [0; 6],
-        };
-        assert_eq!(def.try_sysno(), None);
-    }
-
-    #[test]
-    fn test_syscall_definition_set_sysno() {
-        let mut def = SyscallDef {
-            nr: Sysno::read as u64,
-            args: [0; 6],
-        };
-        def.set_sysno(Sysno::getpid);
-        assert_eq!(def.nr, syscalls::Sysno::getpid as u64);
-        assert_eq!(def.name(), "getpid");
-    }
-
-    // --- From<ptrace_syscall_info> ---
-
-    fn make_raw_info(op: u8) -> ptrace_syscall_info {
-        unsafe { std::mem::zeroed::<ptrace_syscall_info>() }.apply(|i| i.op = op)
-    }
-
-    trait Apply: Sized {
-        fn apply<F: FnOnce(&mut Self)>(mut self, f: F) -> Self {
-            f(&mut self);
-            self
-        }
-    }
-    impl Apply for ptrace_syscall_info {}
 
     #[test]
     fn test_from_entry() {
-        let mut raw = make_raw_info(PTRACE_SYSCALL_INFO_ENTRY);
+        let mut raw = unsafe { std::mem::zeroed::<ptrace_syscall_info>() };
+        raw.op = PTRACE_SYSCALL_INFO_ENTRY;
         raw.instruction_pointer = 0x1234;
         raw.stack_pointer = 0x5678;
         unsafe {
-            raw.u.entry.nr = Sysno::openat as u64;
+            raw.u.entry.nr = Sysnr::openat.kernel_nr();
             raw.u.entry.args[0] = 42;
         }
 
@@ -377,7 +303,7 @@ mod tests {
                 stage: SyscallStage::Entry { sys },
                 state,
             } => {
-                assert_eq!(sys.nr, syscalls::Sysno::openat as u64);
+                assert_eq!(sys.nr, Sysnr::openat);
                 assert_eq!(sys.args[0], 42);
                 assert_eq!(state.pc, 0x1234);
                 assert_eq!(state.sp, 0x5678);
@@ -388,7 +314,8 @@ mod tests {
 
     #[test]
     fn test_from_exit_success() {
-        let mut raw = make_raw_info(PTRACE_SYSCALL_INFO_EXIT);
+        let mut raw = unsafe { std::mem::zeroed::<ptrace_syscall_info>() };
+        raw.op = PTRACE_SYSCALL_INFO_EXIT;
         raw.u.exit.rval = 42;
         raw.u.exit.is_error = 0;
 
@@ -406,8 +333,9 @@ mod tests {
 
     #[test]
     fn test_from_exit_error() {
-        let mut raw = make_raw_info(PTRACE_SYSCALL_INFO_EXIT);
-        raw.u.exit.rval = -2; // ENOENT
+        let mut raw = unsafe { std::mem::zeroed::<ptrace_syscall_info>() };
+        raw.op = PTRACE_SYSCALL_INFO_EXIT;
+        raw.u.exit.rval = -2;
         raw.u.exit.is_error = 1;
 
         let info: SyscallInfo = raw.into();
@@ -416,7 +344,7 @@ mod tests {
                 stage: SyscallStage::Exit { ret },
                 ..
             } => {
-                assert_eq!(ret, Err(Errno::ENOENT)); // negated
+                assert_eq!(ret, Err(Errno::ENOENT));
             }
             _ => panic!("Expected SyscallExit"),
         }
@@ -424,8 +352,9 @@ mod tests {
 
     #[test]
     fn test_from_seccomp() {
-        let mut raw = make_raw_info(PTRACE_SYSCALL_INFO_SECCOMP);
-        raw.u.seccomp.nr = Sysno::write as u64;
+        let mut raw = unsafe { std::mem::zeroed::<ptrace_syscall_info>() };
+        raw.op = PTRACE_SYSCALL_INFO_SECCOMP;
+        raw.u.seccomp.nr = Sysnr::write.kernel_nr();
         raw.u.seccomp.ret_data = 0xBEEF;
 
         let info: SyscallInfo = raw.into();
@@ -434,7 +363,7 @@ mod tests {
                 stage: SyscallStage::Seccomp { sys, tag },
                 ..
             } => {
-                assert_eq!(sys.nr, syscalls::Sysno::write as u64);
+                assert_eq!(sys.nr, Sysnr::write);
                 assert_eq!(tag, 0xBEEF);
             }
             _ => panic!("Expected SyscallSeccomp"),
@@ -443,7 +372,11 @@ mod tests {
 
     #[test]
     fn test_from_none() {
-        let raw = make_raw_info(PTRACE_SYSCALL_INFO_NONE);
+        let raw = unsafe {
+            let mut r = std::mem::zeroed::<ptrace_syscall_info>();
+            r.op = PTRACE_SYSCALL_INFO_NONE;
+            r
+        };
         let info: SyscallInfo = raw.into();
         match info {
             SyscallInfo {
@@ -457,11 +390,10 @@ mod tests {
     #[test]
     #[should_panic(expected = "Illegal state: Unexpected syscall info op")]
     fn test_from_invalid_op_panics() {
-        let raw = make_raw_info(255);
+        let mut raw = unsafe { std::mem::zeroed::<ptrace_syscall_info>() };
+        raw.op = 255;
         let _: SyscallInfo = raw.into();
     }
-
-    // --- ProgramState ---
 
     #[test]
     fn test_program_state_debug_uses_hex() {
@@ -477,7 +409,7 @@ mod tests {
     #[test]
     fn test_syscall_def_debug() {
         let def = SyscallDef {
-            nr: Sysno::read as u64,
+            nr: Sysnr::read,
             args: [0, 10, 20, 0, 0, 0],
         };
         let dbg = format!("{:?}", def);
@@ -489,7 +421,7 @@ mod tests {
         let info = SyscallInfo {
             stage: SyscallStage::Entry {
                 sys: SyscallDef {
-                    nr: Sysno::read as u64,
+                    nr: Sysnr::read,
                     args: [0, 0, 0, 0, 0, 0],
                 },
             },
@@ -510,7 +442,7 @@ mod tests {
         let info = SyscallInfo {
             stage: SyscallStage::Seccomp {
                 sys: SyscallDef {
-                    nr: Sysno::write as u64,
+                    nr: Sysnr::write,
                     args: [0, 0, 0, 0, 0, 0],
                 },
                 tag: 0x123,
@@ -537,7 +469,7 @@ mod tests {
         };
         let dbg = format!("{:?}", info);
         assert!(dbg.contains("ExitStop"));
-        assert!(dbg.contains("ret: 0x2A")); // 42 is 0x2A
+        assert!(dbg.contains("ret: 0x2A"));
     }
 
     #[test]

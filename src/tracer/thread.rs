@@ -1,15 +1,16 @@
 use std::{cell::RefCell, fmt::Debug, sync::Arc, time::Instant};
 
+use crate::registry::generated::Sysnr;
+use crate::registry::generated::Sysnr::*;
 use anyhow::{Context, Result, anyhow, bail};
 use nix::{
     sys::{ptrace, signal::Signal},
     unistd::Pid,
 };
-use syscalls::Sysno::{self, *};
 use tracing::{Level, debug, debug_span, field::Empty, instrument, trace, warn};
 
 use crate::tracee::{
-    syscall_info::{SyscallInfo, SyscallStage, name},
+    syscall_info::{SyscallInfo, SyscallStage},
     thread::TraceeThread,
 };
 
@@ -136,9 +137,9 @@ impl TracedThread {
 
         let syscall_info = self.tracee.syscall_info.load()?;
         debug!(?syscall_info, current_syscall = ?self.work.current_syscall, "Syscall stop triggered");
-        span.record("sysno", name(&syscall_info.try_sysno()));
+        span.record("sysno", format!("{}", syscall_info.sysnr()));
 
-        let mut sysno: Option<Sysno> = syscall_info.try_sysno();
+        let mut sysnr = Sysnr::r#undefined;
 
         let ret = match syscall_info.stage {
             SyscallStage::Entry { sys } => {
@@ -158,8 +159,7 @@ impl TracedThread {
                         Ok(ThreadAction::Resume)
                     }
                 } else {
-                    let mut syscall =
-                        CurrentSyscall::new(sys.sysno(), sys.args, syscall_info.state);
+                    let mut syscall = CurrentSyscall::new(sys.nr, sys.args, syscall_info.state);
                     super::handle::syscall_entry_stop(self, &mut syscall)?;
                     self.work.current_syscall = Some(syscall);
 
@@ -168,15 +168,15 @@ impl TracedThread {
             }
             SyscallStage::Exit { ret } => match self.work.current_syscall.take() {
                 Some(mut current_syscall) => {
-                    sysno = Some(current_syscall.no);
+                    sysnr = current_syscall.no;
 
                     current_syscall.result = ret;
 
-                    let sysno = current_syscall.no;
+                    let sysnr = current_syscall.no;
 
-                    if sysno != execve
-                        && sysno != execveat
-                        && sysno != rt_sigreturn
+                    if sysnr != execve
+                        && sysnr != execveat
+                        && sysnr != rt_sigreturn
                         && syscall_info.state != current_syscall.state
                     {
                         Err(anyhow!(
@@ -208,7 +208,7 @@ impl TracedThread {
             }
         };
 
-        self.stats.borrow_mut().record(sysno, ret, start_time)
+        self.stats.borrow_mut().record(sysnr, ret, start_time)
     }
 
     #[instrument(level = Level::DEBUG, skip(self), fields(%self.pid), err)]
@@ -218,7 +218,7 @@ impl TracedThread {
     ) -> anyhow::Result<ThreadAction> {
         let span = debug_span!(
             "seccomp event stop",
-            sysno = name(&syscall_info.try_sysno())
+            sysno = format!("{}", syscall_info.sysnr())
         );
         let _ = span.enter();
 
@@ -249,7 +249,7 @@ impl TracedThread {
             );
         };
 
-        let mut syscall = CurrentSyscall::new(sys.sysno(), sys.args, syscall_info.state);
+        let mut syscall = CurrentSyscall::new(sys.nr, sys.args, syscall_info.state);
         super::handle::syscall_entry_stop(self, &mut syscall)?;
         self.work.current_syscall = Some(syscall);
 

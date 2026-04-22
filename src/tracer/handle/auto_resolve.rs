@@ -4,7 +4,8 @@ use std::{
     sync::LazyLock,
 };
 
-use syscalls::Sysno::{self, *};
+use crate::registry::generated::Sysnr;
+use crate::registry::generated::Sysnr::*;
 
 use crate::tracer::vfs::{
     Intent::{self, *},
@@ -160,7 +161,7 @@ static AUTO_RESOLVE_MAPPING: LazyLock<AutoResolveMapping> = LazyLock::new(|| {
     #[cfg(target_arch = "aarch64")]
     {
         mapping = mapping
-            + [fstatat]
+            + [newfstatat]
                 * AutoResolvePath {
                     path: 1,
                     dirfd: Some(0),
@@ -179,7 +180,7 @@ static AUTO_RESOLVE_MAPPING: LazyLock<AutoResolveMapping> = LazyLock::new(|| {
     mapping
 });
 
-impl<const N: usize> Mul<AutoResolvePath> for [Sysno; N] {
+impl<const N: usize> Mul<AutoResolvePath> for [Sysnr; N] {
     type Output = AutoResolveMapping;
 
     fn mul(self, resolve_path: AutoResolvePath) -> AutoResolveMapping {
@@ -193,7 +194,7 @@ impl<const N: usize> Mul<AutoResolvePath> for [Sysno; N] {
     }
 }
 
-impl<const N: usize> Mul<AutoResolveFd> for [Sysno; N] {
+impl<const N: usize> Mul<AutoResolveFd> for [Sysnr; N] {
     type Output = AutoResolveMapping;
 
     fn mul(self, resolve_fd: AutoResolveFd) -> AutoResolveMapping {
@@ -206,8 +207,8 @@ impl<const N: usize> Mul<AutoResolveFd> for [Sysno; N] {
 
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub struct AutoResolveMapping {
-    path_mapping: HashMap<Sysno, AutoResolvePath>,
-    fd_mapping: HashMap<Sysno, AutoResolveFd>,
+    path_mapping: HashMap<Sysnr, AutoResolvePath>,
+    fd_mapping: HashMap<Sysnr, AutoResolveFd>,
 }
 
 impl Add for AutoResolveMapping {
@@ -236,7 +237,7 @@ pub struct AutoResolvePath {
 }
 
 impl AutoResolvePath {
-    pub fn of(sysno: Sysno) -> Option<Self> {
+    pub fn of(sysno: Sysnr) -> Option<Self> {
         AUTO_RESOLVE_MAPPING.path_mapping.get(&sysno).cloned()
     }
 
@@ -284,7 +285,7 @@ pub struct AutoResolveFd {
 }
 
 impl AutoResolveFd {
-    pub fn of(sysno: Sysno) -> Option<Self> {
+    pub fn of(sysno: Sysnr) -> Option<Self> {
         AUTO_RESOLVE_MAPPING.fd_mapping.get(&sysno).cloned()
     }
 
@@ -313,19 +314,19 @@ mod tests {
 
     #[test]
     fn test_auto_resolve_returns_none_for_unhandled_syscalls() {
-        assert!(AutoResolvePath::of(Sysno::write).is_none());
-        assert!(AutoResolvePath::of(Sysno::read).is_none());
-        assert!(AutoResolvePath::of(Sysno::close).is_none());
-        assert!(AutoResolvePath::of(Sysno::mmap).is_none());
-        assert!(AutoResolvePath::of(Sysno::brk).is_none());
-        assert!(AutoResolvePath::of(Sysno::execve).is_none());
-        assert!(AutoResolvePath::of(Sysno::getpid).is_none());
-        assert!(AutoResolvePath::of(Sysno::ioctl).is_none());
+        assert!(AutoResolvePath::of(Sysnr::write).is_none());
+        assert!(AutoResolvePath::of(Sysnr::read).is_none());
+        assert!(AutoResolvePath::of(Sysnr::close).is_none());
+        assert!(AutoResolvePath::of(Sysnr::mmap).is_none());
+        assert!(AutoResolvePath::of(Sysnr::brk).is_none());
+        assert!(AutoResolvePath::of(Sysnr::execve).is_none());
+        assert!(AutoResolvePath::of(Sysnr::getpid).is_none());
+        assert!(AutoResolvePath::of(Sysnr::ioctl).is_none());
     }
 
     #[test]
     fn test_openat_is_read_by_default() {
-        let auto_resolve = AutoResolvePath::of(Sysno::openat).expect("openat should be configured");
+        let auto_resolve = AutoResolvePath::of(Sysnr::openat).expect("openat should be configured");
         assert_eq!(auto_resolve.path, 1);
         assert_eq!(auto_resolve.intent, Read);
         assert_eq!(auto_resolve.links, Follow);
@@ -334,7 +335,7 @@ mod tests {
     #[test]
     fn test_openat2_is_read_by_default() {
         let auto_resolve =
-            AutoResolvePath::of(Sysno::openat2).expect("openat2 should be configured");
+            AutoResolvePath::of(Sysnr::openat2).expect("openat2 should be configured");
         assert_eq!(auto_resolve.path, 1);
         assert_eq!(auto_resolve.intent, Read);
     }
@@ -342,7 +343,7 @@ mod tests {
     #[test]
     fn test_unlinkat_is_delete() {
         let auto_resolve =
-            AutoResolvePath::of(Sysno::unlinkat).expect("unlinkat should be configured");
+            AutoResolvePath::of(Sysnr::unlinkat).expect("unlinkat should be configured");
         assert_eq!(auto_resolve.path, 1);
         assert_eq!(auto_resolve.intent, Delete);
         assert_eq!(
@@ -354,7 +355,7 @@ mod tests {
     #[test]
     fn test_symlinkat_targets_arg_2_with_write() {
         let auto_resolve =
-            AutoResolvePath::of(Sysno::symlinkat).expect("symlinkat should be configured");
+            AutoResolvePath::of(Sysnr::symlinkat).expect("symlinkat should be configured");
         assert_eq!(auto_resolve.path, 2, "symlinkat link path is arg[2]");
         assert_eq!(auto_resolve.intent, Write);
         assert_eq!(
@@ -365,7 +366,7 @@ mod tests {
 
     #[test]
     fn test_linkat_configuration() {
-        let auto_resolve = AutoResolvePath::of(Sysno::linkat).expect("linkat should be configured");
+        let auto_resolve = AutoResolvePath::of(Sysnr::linkat).expect("linkat should be configured");
         assert_eq!(auto_resolve.path, 3, "linkat newpath is arg[3]");
         assert_eq!(auto_resolve.dirfd, Some(2), "linkat newdirfd is arg[2]");
         assert_eq!(auto_resolve.intent, Write);
@@ -375,7 +376,7 @@ mod tests {
     #[test]
     fn test_mkdirat_is_mkdir() {
         let auto_resolve =
-            AutoResolvePath::of(Sysno::mkdirat).expect("mkdirat should be configured");
+            AutoResolvePath::of(Sysnr::mkdirat).expect("mkdirat should be configured");
         assert_eq!(auto_resolve.path, 1);
         assert_eq!(auto_resolve.intent, Mkdir);
         assert_eq!(auto_resolve.links, Stay);
@@ -384,7 +385,7 @@ mod tests {
     #[test]
     fn test_readlinkat_leaves_symlinks() {
         let auto_resolve =
-            AutoResolvePath::of(Sysno::readlinkat).expect("readlinkat should be configured");
+            AutoResolvePath::of(Sysnr::readlinkat).expect("readlinkat should be configured");
         assert_eq!(auto_resolve.path, 1);
         assert_eq!(auto_resolve.intent, Read);
         assert_eq!(auto_resolve.links, Stay, "readlinkat reads the link itself");
@@ -392,7 +393,7 @@ mod tests {
 
     #[test]
     fn test_chdir_follows_symlinks() {
-        let auto_resolve = AutoResolvePath::of(Sysno::chdir).expect("chdir should be configured");
+        let auto_resolve = AutoResolvePath::of(Sysnr::chdir).expect("chdir should be configured");
         assert_eq!(auto_resolve.path, 0);
         assert_eq!(auto_resolve.intent, Read);
         assert_eq!(auto_resolve.links, Follow);
@@ -400,14 +401,14 @@ mod tests {
 
     #[test]
     fn test_statx_is_read() {
-        let auto_resolve = AutoResolvePath::of(Sysno::statx).expect("statx should be configured");
+        let auto_resolve = AutoResolvePath::of(Sysnr::statx).expect("statx should be configured");
         assert_eq!(auto_resolve.path, 1);
         assert_eq!(auto_resolve.intent, Read);
     }
 
     #[test]
     fn test_faccessat_variants() {
-        for sysno in [Sysno::faccessat, Sysno::faccessat2] {
+        for sysno in [Sysnr::faccessat, Sysnr::faccessat2] {
             let auto_resolve = AutoResolvePath::of(sysno)
                 .unwrap_or_else(|| panic!("{:?} should be configured", sysno));
             assert_eq!(auto_resolve.path, 1);
@@ -419,7 +420,7 @@ mod tests {
     #[test]
     fn test_fchownat_is_write() {
         let auto_resolve =
-            AutoResolvePath::of(Sysno::fchownat).expect("fchownat should be configured");
+            AutoResolvePath::of(Sysnr::fchownat).expect("fchownat should be configured");
         assert_eq!(auto_resolve.path, 1);
         assert_eq!(auto_resolve.intent, Write);
     }
@@ -427,7 +428,7 @@ mod tests {
     #[test]
     fn test_fchmodat_is_write() {
         let auto_resolve =
-            AutoResolvePath::of(Sysno::fchmodat).expect("fchmodat should be configured");
+            AutoResolvePath::of(Sysnr::fchmodat).expect("fchmodat should be configured");
         assert_eq!(auto_resolve.path, 1);
         assert_eq!(auto_resolve.intent, Write);
     }
@@ -435,7 +436,7 @@ mod tests {
     #[test]
     fn test_truncate_is_write() {
         let auto_resolve =
-            AutoResolvePath::of(Sysno::truncate).expect("truncate should be configured");
+            AutoResolvePath::of(Sysnr::truncate).expect("truncate should be configured");
         assert_eq!(auto_resolve.path, 0);
         assert_eq!(auto_resolve.dirfd, None);
         assert_eq!(auto_resolve.intent, Write);
@@ -445,7 +446,7 @@ mod tests {
     #[test]
     fn test_mknodat_is_write() {
         let auto_resolve =
-            AutoResolvePath::of(Sysno::mknodat).expect("mknodat should be configured");
+            AutoResolvePath::of(Sysnr::mknodat).expect("mknodat should be configured");
         assert_eq!(auto_resolve.path, 1);
         assert_eq!(auto_resolve.dirfd, Some(0));
         assert_eq!(auto_resolve.intent, Write);
@@ -459,14 +460,14 @@ mod tests {
 
         #[test]
         fn test_legacy_open() {
-            let auto_resolve = AutoResolvePath::of(Sysno::open).expect("open should be configured");
+            let auto_resolve = AutoResolvePath::of(Sysnr::open).expect("open should be configured");
             assert_eq!(auto_resolve.path, 0);
             assert_eq!(auto_resolve.intent, Read);
         }
 
         #[test]
         fn test_legacy_stat() {
-            let auto_resolve = AutoResolvePath::of(Sysno::stat).expect("stat should be configured");
+            let auto_resolve = AutoResolvePath::of(Sysnr::stat).expect("stat should be configured");
             assert_eq!(auto_resolve.path, 0);
             assert_eq!(auto_resolve.intent, Read);
             assert_eq!(auto_resolve.links, Follow);
@@ -475,7 +476,7 @@ mod tests {
         #[test]
         fn test_legacy_lstat_leaves_symlinks() {
             let auto_resolve =
-                AutoResolvePath::of(Sysno::lstat).expect("lstat should be configured");
+                AutoResolvePath::of(Sysnr::lstat).expect("lstat should be configured");
             assert_eq!(auto_resolve.path, 0);
             assert_eq!(auto_resolve.intent, Read);
             assert_eq!(auto_resolve.links, Stay);
@@ -484,7 +485,7 @@ mod tests {
         #[test]
         fn test_legacy_access() {
             let auto_resolve =
-                AutoResolvePath::of(Sysno::access).expect("access should be configured");
+                AutoResolvePath::of(Sysnr::access).expect("access should be configured");
             assert_eq!(auto_resolve.path, 0);
             assert_eq!(auto_resolve.intent, Read);
         }
@@ -492,7 +493,7 @@ mod tests {
         #[test]
         fn test_legacy_readlink_leaves_symlinks() {
             let auto_resolve =
-                AutoResolvePath::of(Sysno::readlink).expect("readlink should be configured");
+                AutoResolvePath::of(Sysnr::readlink).expect("readlink should be configured");
             assert_eq!(auto_resolve.path, 0);
             assert_eq!(auto_resolve.links, Stay);
         }
@@ -500,7 +501,7 @@ mod tests {
         #[test]
         fn test_legacy_mkdir() {
             let auto_resolve =
-                AutoResolvePath::of(Sysno::mkdir).expect("mkdir should be configured");
+                AutoResolvePath::of(Sysnr::mkdir).expect("mkdir should be configured");
             assert_eq!(auto_resolve.path, 0);
             assert_eq!(auto_resolve.intent, Mkdir);
         }
@@ -508,7 +509,7 @@ mod tests {
         #[test]
         fn test_legacy_rmdir() {
             let auto_resolve =
-                AutoResolvePath::of(Sysno::rmdir).expect("rmdir should be configured");
+                AutoResolvePath::of(Sysnr::rmdir).expect("rmdir should be configured");
             assert_eq!(auto_resolve.path, 0);
             assert_eq!(auto_resolve.intent, Delete);
             assert_eq!(auto_resolve.links, Stay);
@@ -517,7 +518,7 @@ mod tests {
         #[test]
         fn test_legacy_creat() {
             let auto_resolve =
-                AutoResolvePath::of(Sysno::creat).expect("creat should be configured");
+                AutoResolvePath::of(Sysnr::creat).expect("creat should be configured");
             assert_eq!(auto_resolve.path, 0);
             assert_eq!(auto_resolve.intent, Write);
             assert_eq!(auto_resolve.links, Follow);
@@ -526,7 +527,7 @@ mod tests {
         #[test]
         fn test_newfstatat() {
             let auto_resolve =
-                AutoResolvePath::of(Sysno::newfstatat).expect("newfstatat should be configured");
+                AutoResolvePath::of(Sysnr::newfstatat).expect("newfstatat should be configured");
             assert_eq!(auto_resolve.path, 1);
             assert_eq!(auto_resolve.intent, Read);
             assert_eq!(auto_resolve.links, Stay);
@@ -535,7 +536,7 @@ mod tests {
         #[test]
         fn test_legacy_lchown_leaves_symlinks() {
             let auto_resolve =
-                AutoResolvePath::of(Sysno::lchown).expect("lchown should be configured");
+                AutoResolvePath::of(Sysnr::lchown).expect("lchown should be configured");
             assert_eq!(auto_resolve.path, 0);
             assert_eq!(auto_resolve.intent, Write);
             assert_eq!(auto_resolve.links, Stay);
@@ -544,7 +545,7 @@ mod tests {
         #[test]
         fn test_legacy_mknod() {
             let auto_resolve =
-                AutoResolvePath::of(Sysno::mknod).expect("mknod should be configured");
+                AutoResolvePath::of(Sysnr::mknod).expect("mknod should be configured");
             assert_eq!(auto_resolve.path, 0);
             assert_eq!(auto_resolve.dirfd, None);
             assert_eq!(auto_resolve.intent, Write);
@@ -555,7 +556,7 @@ mod tests {
     #[test]
     fn test_fd_auto_resolve_fchmod_configured() {
         let auto_resolve =
-            AutoResolveFd::of(Sysno::fchmod).expect("fchmod should have an fd auto resolve");
+            AutoResolveFd::of(Sysnr::fchmod).expect("fchmod should have an fd auto resolve");
         assert_eq!(auto_resolve.fd, 0);
         assert_eq!(auto_resolve.intent, Write);
     }
@@ -563,7 +564,7 @@ mod tests {
     #[test]
     fn test_fd_auto_resolve_fchown_configured() {
         let auto_resolve =
-            AutoResolveFd::of(Sysno::fchown).expect("fchown should have an fd auto resolve");
+            AutoResolveFd::of(Sysnr::fchown).expect("fchown should have an fd auto resolve");
         assert_eq!(auto_resolve.fd, 0);
         assert_eq!(auto_resolve.intent, Write);
     }
@@ -571,7 +572,7 @@ mod tests {
     #[test]
     fn test_fd_auto_resolve_ftruncate_configured() {
         let auto_resolve =
-            AutoResolveFd::of(Sysno::ftruncate).expect("ftruncate should have an fd auto resolve");
+            AutoResolveFd::of(Sysnr::ftruncate).expect("ftruncate should have an fd auto resolve");
         assert_eq!(auto_resolve.fd, 0);
         assert_eq!(auto_resolve.intent, Write);
     }
@@ -579,16 +580,16 @@ mod tests {
     #[test]
     fn test_fd_auto_resolve_fallocate_configured() {
         let auto_resolve =
-            AutoResolveFd::of(Sysno::fallocate).expect("fallocate should have an fd auto resolve");
+            AutoResolveFd::of(Sysnr::fallocate).expect("fallocate should have an fd auto resolve");
         assert_eq!(auto_resolve.fd, 0);
         assert_eq!(auto_resolve.intent, Write);
     }
 
     #[test]
     fn test_fd_auto_resolve_unhandled_syscalls_return_none() {
-        assert!(AutoResolveFd::of(Sysno::fstat).is_none());
-        assert!(AutoResolveFd::of(Sysno::write).is_none());
-        assert!(AutoResolveFd::of(Sysno::read).is_none());
-        assert!(AutoResolveFd::of(Sysno::close).is_none());
+        assert!(AutoResolveFd::of(Sysnr::fstat).is_none());
+        assert!(AutoResolveFd::of(Sysnr::write).is_none());
+        assert!(AutoResolveFd::of(Sysnr::read).is_none());
+        assert!(AutoResolveFd::of(Sysnr::close).is_none());
     }
 }

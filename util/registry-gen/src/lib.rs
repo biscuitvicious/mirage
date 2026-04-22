@@ -41,6 +41,11 @@ pub fn generate(
     for sys in &syscalls {
         base_names.insert(sys.base_name.clone());
     }
+    for name in x86_64_map.keys().chain(arm64_map.keys()) {
+        base_names.insert(name.clone());
+    }
+
+    let suppressed_nr = (-1_i64 as u64).to_string();
 
     let mut out = String::new();
 
@@ -51,7 +56,7 @@ pub fn generate(
     writeln!(out)?;
 
     // 1. Sysnr enum — no derived PartialEq/Eq/Hash (custom impls below)
-    writeln!(out, "#[derive(Debug, Clone, Copy)]")?;
+    writeln!(out, "#[derive(Debug, Clone, Copy, Default)]")?;
     writeln!(out, "#[allow(non_camel_case_types)]")?;
     writeln!(out, "pub enum Sysnr {{")?;
     let mut sorted_bases: Vec<_> = base_names.into_iter().collect();
@@ -59,34 +64,179 @@ pub fn generate(
     for base in &sorted_bases {
         writeln!(out, "    r#{},", base)?;
     }
-    writeln!(out, "    raw(u64),")?;
+    writeln!(out, "    __raw(u64),")?;
+    writeln!(out, "    r#suppressed,")?;
+    writeln!(out, "    #[default]")?;
+    writeln!(out, "    r#undefined,")?;
     writeln!(out, "}}")?;
     writeln!(out)?;
 
-    // 2. canonical(), name(), from_nr()
+    // 2. canonical(), raw(), from_nr(), nr(), try_nr()
     writeln!(out, "impl Sysnr {{")?;
+    writeln!(
+        out,
+        "    /// Canonicalize a `raw(n)` into a named variant if the number"
+    )?;
+    writeln!(out, "    /// maps to a known syscall on this architecture.")?;
+    writeln!(
+        out,
+        "    /// Named variants and sentinels are returned unchanged."
+    )?;
     writeln!(out, "    pub fn canonical(self) -> Self {{")?;
     writeln!(out, "        match self {{")?;
     writeln!(
         out,
-        "            Self::raw(nr) => SYSNR_MAP.get(&nr).copied().unwrap_or(Self::raw(nr)),"
+        "            Self::__raw(nr) => SYSNR_MAP.get(&nr).copied().unwrap_or(Self::__raw(nr)),"
     )?;
     writeln!(out, "            other => other,")?;
     writeln!(out, "        }}")?;
     writeln!(out, "    }}")?;
     writeln!(out)?;
+    writeln!(
+        out,
+        "    /// Construct from a raw kernel number. Canonicalizes through the"
+    )?;
+    writeln!(
+        out,
+        "    /// arch-specific map, falling back to `raw(n)` for unknown numbers."
+    )?;
+    writeln!(out, "    pub fn raw(nr: u64) -> Self {{")?;
+    writeln!(out, "        Self::from_nr(nr)")?;
+    writeln!(out, "    }}")?;
+    writeln!(out)?;
+    writeln!(out, "    /// Alias for [`raw`](Self::raw).")?;
     writeln!(out, "    pub fn from_nr(nr: u64) -> Self {{")?;
-    writeln!(out, "        SYSNR_MAP.get(&nr).copied().unwrap_or(Self::raw(nr))")?;
+    writeln!(
+        out,
+        "        SYSNR_MAP.get(&nr).copied().unwrap_or(Self::__raw(nr))"
+    )?;
+    writeln!(out, "    }}")?;
+    writeln!(out)?;
+    writeln!(out, "    /// Returns the raw kernel syscall number.")?;
+    writeln!(out, "    ///")?;
+    writeln!(out, "    /// # Panics")?;
+    writeln!(
+        out,
+        "    /// Panics if this variant has no mapping on the current architecture"
+    )?;
+    writeln!(
+        out,
+        "    /// (e.g. `undefined`, or a named syscall that only exists on another arch)."
+    )?;
+    writeln!(
+        out,
+        "    /// Use [`try_kernel_nr`] for a non-panicking alternative."
+    )?;
+    writeln!(out, "    pub fn kernel_nr(self) -> u64 {{")?;
+    writeln!(out, "        match self {{")?;
+    writeln!(out, "            Self::__raw(n) => n,")?;
+    writeln!(
+        out,
+        "            Self::r#undefined => panic!(\"kernel_nr() called on undefined\"),"
+    )?;
+    writeln!(
+        out,
+        "            other => match NR_MAP.get(&other).copied() {{"
+    )?;
+    writeln!(out, "                Some(n) => n,")?;
+    writeln!(out, "                None => panic!(\"kernel_nr() called on {{:?}} which has no mapping on this arch\", other),")?;
+    writeln!(out, "            }},")?;
+    writeln!(out, "        }}")?;
+    writeln!(out, "    }}")?;
+    writeln!(out)?;
+    writeln!(
+        out,
+        "    /// Returns the raw kernel syscall number, or an error explaining why"
+    )?;
+    writeln!(
+        out,
+        "    /// this variant has no mapping on the current architecture."
+    )?;
+    writeln!(
+        out,
+        "    pub fn try_kernel_nr(self) -> Result<u64, TryFromSysnrError> {{"
+    )?;
+    writeln!(out, "        match self {{")?;
+    writeln!(out, "            Self::__raw(n) => Ok(n),")?;
+    writeln!(
+        out,
+        "            Self::r#undefined => Err(TryFromSysnrError::Undefined),"
+    )?;
+    writeln!(out, "            other => NR_MAP.get(&other).copied().ok_or(TryFromSysnrError::UnimplementedOnThisArch),")?;
+    writeln!(out, "        }}")?;
+    writeln!(out, "    }}")?;
+    writeln!(out, "}}")?;
+    writeln!(out)?;
+    writeln!(
+        out,
+        "/// Error returned when a [`Sysnr`] cannot be converted to a raw kernel number."
+    )?;
+    writeln!(out, "#[derive(Debug, Clone, Copy, PartialEq, Eq)]")?;
+    writeln!(out, "pub enum TryFromSysnrError {{")?;
+    writeln!(
+        out,
+        "    /// The variant is `undefined` and has no kernel number."
+    )?;
+    writeln!(out, "    Undefined,")?;
+    writeln!(
+        out,
+        "    /// The named syscall does not exist on the current architecture."
+    )?;
+    writeln!(out, "    UnimplementedOnThisArch,")?;
+    writeln!(out, "}}")?;
+    writeln!(out)?;
+    writeln!(out, "impl std::fmt::Display for TryFromSysnrError {{")?;
+    writeln!(
+        out,
+        "    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {{"
+    )?;
+    writeln!(out, "        match self {{")?;
+    writeln!(
+        out,
+        "            Self::Undefined => write!(f, \"syscall number is undefined\"),"
+    )?;
+    writeln!(out, "            Self::UnimplementedOnThisArch => write!(f, \"syscall not implemented on this architecture\"),")?;
+    writeln!(out, "        }}")?;
+    writeln!(out, "    }}")?;
+    writeln!(out, "}}")?;
+    writeln!(out)?;
+    writeln!(out, "impl std::error::Error for TryFromSysnrError {{}}")?;
+    writeln!(out)?;
+    writeln!(out, "impl TryFrom<Sysnr> for u64 {{")?;
+    writeln!(out, "    type Error = TryFromSysnrError;")?;
+    writeln!(
+        out,
+        "    fn try_from(sysnr: Sysnr) -> Result<u64, TryFromSysnrError> {{"
+    )?;
+    writeln!(out, "        sysnr.try_kernel_nr()")?;
     writeln!(out, "    }}")?;
     writeln!(out, "}}")?;
     writeln!(out)?;
     writeln!(out, "impl std::fmt::Display for Sysnr {{")?;
-    writeln!(out, "    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {{")?;
+    writeln!(
+        out,
+        "    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {{"
+    )?;
     writeln!(out, "        match self.canonical() {{")?;
     for base in &sorted_bases {
-        writeln!(out, "            Self::r#{} => write!(f, \"{}\"),", base, base)?;
+        writeln!(
+            out,
+            "            Self::r#{} => write!(f, \"{}\"),",
+            base, base
+        )?;
     }
-    writeln!(out, "            Self::raw(nr) => write!(f, \"raw({{}})\", nr),")?;
+    writeln!(
+        out,
+        "            Self::__raw(nr) => write!(f, \"<raw({{}})>\", nr),"
+    )?;
+    writeln!(
+        out,
+        "            Self::r#suppressed => write!(f, \"<suppressed>\"),"
+    )?;
+    writeln!(
+        out,
+        "            Self::r#undefined => write!(f, \"<undefined>\"),"
+    )?;
     writeln!(out, "        }}")?;
     writeln!(out, "    }}")?;
     writeln!(out, "}}")?;
@@ -102,7 +252,10 @@ pub fn generate(
         "        core::mem::discriminant(&a) == core::mem::discriminant(&b)"
     )?;
     writeln!(out, "            && match (&a, &b) {{")?;
-    writeln!(out, "                (Self::raw(x), Self::raw(y)) => x == y,")?;
+    writeln!(
+        out,
+        "                (Self::__raw(x), Self::__raw(y)) => x == y,"
+    )?;
     writeln!(out, "                _ => true,")?;
     writeln!(out, "            }}")?;
     writeln!(out, "    }}")?;
@@ -113,17 +266,20 @@ pub fn generate(
 
     // 4. Custom Hash: canonicalize then hash discriminant + data
     writeln!(out, "impl std::hash::Hash for Sysnr {{")?;
-    writeln!(out, "    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {{")?;
+    writeln!(
+        out,
+        "    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {{"
+    )?;
     writeln!(out, "        let c = self.canonical();")?;
     writeln!(out, "        core::mem::discriminant(&c).hash(state);")?;
-    writeln!(out, "        if let Self::raw(nr) = c {{")?;
+    writeln!(out, "        if let Self::__raw(nr) = c {{")?;
     writeln!(out, "            nr.hash(state);")?;
     writeln!(out, "        }}")?;
     writeln!(out, "    }}")?;
     writeln!(out, "}}")?;
     writeln!(out)?;
 
-    // 3. SYSNR_MAP for x86_64
+    // 5. SYSNR_MAP + NR_MAP for x86_64
     writeln!(out, "#[cfg(target_arch = \"x86_64\")]")?;
     writeln!(
         out,
@@ -135,11 +291,27 @@ pub fn generate(
             writeln!(out, "    m.insert({}, Sysnr::r#{});", no, base)?;
         }
     }
+    writeln!(out, "    m.insert({suppressed_nr}, Sysnr::r#suppressed);")?;
+    writeln!(out, "    m")?;
+    writeln!(out, "}});")?;
+    writeln!(out)?;
+    writeln!(out, "#[cfg(target_arch = \"x86_64\")]")?;
+    writeln!(
+        out,
+        "pub static NR_MAP: Lazy<HashMap<Sysnr, u64>> = Lazy::new(|| {{"
+    )?;
+    writeln!(out, "    let mut m = HashMap::new();")?;
+    for base in &sorted_bases {
+        if let Some(no) = x86_64_map.get(base) {
+            writeln!(out, "    m.insert(Sysnr::r#{}, {});", base, no)?;
+        }
+    }
+    writeln!(out, "    m.insert(Sysnr::r#suppressed, {suppressed_nr});")?;
     writeln!(out, "    m")?;
     writeln!(out, "}});")?;
     writeln!(out)?;
 
-    // 3b. SYSNR_MAP for aarch64
+    // 5b. SYSNR_MAP + NR_MAP for aarch64
     writeln!(out, "#[cfg(target_arch = \"aarch64\")]")?;
     writeln!(
         out,
@@ -151,6 +323,22 @@ pub fn generate(
             writeln!(out, "    m.insert({}, Sysnr::r#{});", no, base)?;
         }
     }
+    writeln!(out, "    m.insert({suppressed_nr}, Sysnr::r#suppressed);")?;
+    writeln!(out, "    m")?;
+    writeln!(out, "}});")?;
+    writeln!(out)?;
+    writeln!(out, "#[cfg(target_arch = \"aarch64\")]")?;
+    writeln!(
+        out,
+        "pub static NR_MAP: Lazy<HashMap<Sysnr, u64>> = Lazy::new(|| {{"
+    )?;
+    writeln!(out, "    let mut m = HashMap::new();")?;
+    for base in &sorted_bases {
+        if let Some(no) = arm64_map.get(base) {
+            writeln!(out, "    m.insert(Sysnr::r#{}, {});", base, no)?;
+        }
+    }
+    writeln!(out, "    m.insert(Sysnr::r#suppressed, {suppressed_nr});")?;
     writeln!(out, "    m")?;
     writeln!(out, "}});")?;
     writeln!(out)?;
@@ -331,7 +519,11 @@ fn emit_rust_def(out: &mut String, sys: &SyzSyscall) -> Result<()> {
 
     for arg in &sys.args {
         let kind = map_kind(arg, &sys.args);
-        writeln!(out, "        ArgDef {{ name: \"{}\", kind: {} }},", arg.name, kind)?;
+        writeln!(
+            out,
+            "        ArgDef {{ name: \"{}\", kind: {} }},",
+            arg.name, kind
+        )?;
     }
 
     writeln!(out, "    ],")?;
@@ -363,9 +555,10 @@ fn map_kind(arg: &SyzArg, all_args: &[SyzArg]) -> String {
             } else {
                 "Direction::In"
             };
-            let is_path = arg.sub_types.iter().any(|s| {
-                s == "filename" || s == "string" || s == "vma" || s.starts_with("\"/")
-            });
+            let is_path = arg
+                .sub_types
+                .iter()
+                .any(|s| s == "filename" || s == "string" || s == "vma" || s.starts_with("\"/"));
             let is_string_base =
                 arg.base_type == "string" || arg.sub_types.iter().any(|s| s.starts_with("string["));
 

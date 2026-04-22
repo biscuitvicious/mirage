@@ -19,8 +19,8 @@ mod stat;
 
 use std::ops::ControlFlow;
 
+use crate::registry::generated::Sysnr::*;
 use anyhow::Result;
-use syscalls::Sysno::*;
 use tracing::{debug, debug_span};
 
 use crate::tracee::{
@@ -35,7 +35,7 @@ use super::{
 };
 
 pub fn syscall_entry_stop(thread: &mut TracedThread, syscall: &mut CurrentSyscall) -> Result<()> {
-    let span = debug_span!("entry stop", pid = %thread.pid, sysno = syscall.no.name());
+    let span = debug_span!("entry stop", pid = %thread.pid, sysno = %syscall.no);
     let _ = span.enter();
 
     // TODO: re-enable once registry-based path resolution is wired up incrementally
@@ -139,7 +139,7 @@ pub fn syscall_entry_stop(thread: &mut TracedThread, syscall: &mut CurrentSyscal
 }
 
 pub fn syscall_exit_stop(thread: &mut TracedThread, mut syscall: CurrentSyscall) -> Result<()> {
-    let span = debug_span!("exit stop", pid = %thread.pid, sysno = syscall.no.name());
+    let span = debug_span!("exit stop", pid = %thread.pid, sysno = %syscall.no);
     let _ = span.enter();
 
     if scratch::mmap_injection(thread, &mut syscall)?.is_break() {
@@ -187,7 +187,7 @@ pub fn syscall_exit_stop(thread: &mut TracedThread, mut syscall: CurrentSyscall)
             stat::inode_rewrite_exit(thread, &syscall);
         }
         #[cfg(target_arch = "aarch64")]
-        fstat | fstatat | statx => {
+        fstat | newfstatat | statx => {
             stat::inode_rewrite_exit(thread, &syscall);
         }
         getcwd => {
@@ -240,7 +240,7 @@ fn inject_suppression(
     let regs = thread.tracee.registers.load::<ExitStop>()?;
     regs.with(|r| {
         r.result = inject_result;
-        r.syscall.set_sysno(syscall.no);
+        r.syscall.nr = syscall.no;
     })?;
 
     Ok(ControlFlow::Break(()))

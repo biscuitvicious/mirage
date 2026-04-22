@@ -1,8 +1,8 @@
 use std::ops::ControlFlow;
 
+use crate::registry::generated::Sysnr::*;
 use anyhow::Result;
 use nix::errno::Errno;
-use syscalls::Sysno::*;
 use tracing::info;
 
 use crate::tracee::registers::EntryStop;

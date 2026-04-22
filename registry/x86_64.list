@@ -1,16 +1,15 @@
-_llseek
-_newselect
-accept	43
 accept4	288
+accept	43
 access	21
 acct	163
 add_key	248
 adjtimex	159
+afs_syscall 183
 alarm	37
 arc_gettls
+arch_prctl	158
 arc_settls
 arc_usr_cmpxchg
-arch_prctl	158
 arm_fadvise64_64
 atomic_barrier
 atomic_cmpxchg_32
@@ -25,8 +24,8 @@ capget	125
 capset	126
 chdir	80
 chmod	90
-chown	92
 chown32
+chown	92
 chroot	161
 clock_adjtime	305
 clock_adjtime64
@@ -38,36 +37,37 @@ clock_nanosleep	230
 clock_nanosleep_time64
 clock_settime	227
 clock_settime64
-clone	56
 clone3	435
+clone	56
 close	3
 close_range	436
 connect	42
 copy_file_range	326
 creat	85
+create_module 174
 delete_module	176
 dipc
-dup	32
 dup2	33
+dup	32
 dup3	292
-epoll_create	213
 epoll_create1	291
+epoll_create	213
 epoll_ctl	233
 epoll_ctl_old	214
-epoll_pwait	281
 epoll_pwait2	441
+epoll_pwait	281
 epoll_wait	232
 epoll_wait_old	215
-eventfd	284
 eventfd2	290
-exec_with_loader
+eventfd	284
 execv
 execve	59
 execveat	322
+exec_with_loader
 exit	60
 exit_group	231
-faccessat	269
 faccessat2	439
+faccessat	269
 fadvise64	221
 fadvise64_64
 fallocate	285
@@ -75,13 +75,13 @@ fanotify_init	300
 fanotify_mark	301
 fchdir	81
 fchmod	91
-fchmodat	268
 fchmodat2	452
-fchown	93
+fchmodat	268
 fchown32
+fchown	93
 fchownat	260
-fcntl	72
 fcntl64
+fcntl	72
 fdatasync	75
 fgetxattr	193
 file_getattr	468
@@ -102,8 +102,8 @@ fstatat64
 fstatfs	138
 fstatfs64
 fsync	74
-ftruncate	77
 ftruncate64
+ftruncate	77
 futex	202
 futex_requeue	456
 futex_time64
@@ -111,14 +111,10 @@ futex_wait	455
 futex_waitv	449
 futex_wake	454
 futimesat	261
-get_mempolicy	239
-get_robust_list	274
-get_thread_area	211
-get_tls
 getcpu	309
 getcwd	79
-getdents	78
 getdents64	217
+getdents	78
 getdomainname
 getdtablesize
 getegid	108
@@ -131,11 +127,14 @@ getgroups	115
 getgroups32
 gethostname
 getitimer	36
+get_kernel_syms 177
+get_mempolicy	239
 getpagesize
 getpeername	52
 getpgid	121
 getpgrp	111
 getpid	39
+getpmsg 181
 getppid	110
 getpriority	140
 getrandom	318
@@ -144,12 +143,15 @@ getresgid32
 getresuid	118
 getresuid32
 getrlimit	97
+get_robust_list	274
 getrusage	98
 getsid	124
 getsockname	51
 getsockopt	55
+get_thread_area	211
 gettid	186
 gettimeofday	96
+get_tls
 getuid	102
 getuid32
 getxattr	191
@@ -159,24 +161,24 @@ getxpid
 getxuid
 init_module	175
 inotify_add_watch	254
-inotify_init	253
 inotify_init1	294
+inotify_init	253
 inotify_rm_watch	255
 io_cancel	210
+ioctl	16
 io_destroy	207
 io_getevents	208
+ioperm	173
 io_pgetevents	333
 io_pgetevents_time64
+iopl	172
+ioprio_get	252
+ioprio_set	251
 io_setup	206
 io_submit	209
 io_uring_enter	426
 io_uring_register	427
 io_uring_setup	425
-ioctl	16
-ioperm	173
-iopl	172
-ioprio_get	252
-ioprio_set	251
 ipc
 kcmp	312
 kern_features
@@ -187,8 +189,8 @@ kill	62
 landlock_add_rule	445
 landlock_create_ruleset	444
 landlock_restrict_self	446
-lchown	94
 lchown32
+lchown	94
 lgetxattr	192
 link	86
 linkat	265
@@ -198,6 +200,7 @@ listns	470
 listxattr	194
 listxattrat	465
 llistxattr	195
+_llseek
 llseek
 lookup_dcookie	212
 lremovexattr	198
@@ -224,8 +227,8 @@ mknodat	259
 mlock	149
 mlock2	325
 mlockall	151
-mmap	9
 mmap2
+mmap	9
 modify_ldt	154
 mount	165
 mount_setattr	442
@@ -254,6 +257,8 @@ munmap	11
 name_to_handle_at	303
 nanosleep	35
 newfstatat	262
+_newselect
+nfsservctl 180
 nice
 old_adjtimex
 oldfstat
@@ -263,11 +268,11 @@ oldstat
 oldumount
 olduname
 open	2
+openat2	437
+openat	257
 open_by_handle_at	304
 open_tree	428
 open_tree_attr	467
-openat	257
-openat2	437
 or1k_atomic
 osf_fstat
 osf_fstatfs
@@ -282,8 +287,8 @@ osf_lstat
 osf_mount
 osf_proplist_syscall
 osf_select
-osf_set_program_attributes
 osf_setitimer
+osf_set_program_attributes
 osf_setsysinfo
 osf_settimeofday
 osf_shmat
@@ -303,8 +308,8 @@ pause	34
 pciconfig_iobase
 pciconfig_read
 pciconfig_write
-perf_event_open	298
 perfctr
+perf_event_open	298
 personality	135
 pidfd_getfd	438
 pidfd_open	434
@@ -320,8 +325,8 @@ ppoll	271
 ppoll_time64
 prctl	157
 pread64	17
-preadv	295
 preadv2	327
+preadv	295
 prlimit64	302
 process_madvise	440
 process_mrelease	448
@@ -330,9 +335,11 @@ process_vm_writev	311
 pselect6	270
 pselect6_time64
 ptrace	101
+putpmsg 182
 pwrite64	18
-pwritev	296
 pwritev2	328
+pwritev	296
+query_module 178
 quotactl	179
 quotactl_fd	443
 read	0
@@ -351,14 +358,15 @@ remap_file_pages	216
 removexattr	197
 removexattrat	466
 rename	82
-renameat	264
 renameat2	316
+renameat	264
 request_key	249
 restart_syscall	219
 riscv_flush_icache
 riscv_hwprobe
 rmdir	84
 rseq	334
+rtas
 rt_sigaction	13
 rt_sigpending	127
 rt_sigprocmask	14
@@ -368,18 +376,17 @@ rt_sigsuspend	130
 rt_sigtimedwait	128
 rt_sigtimedwait_time64
 rt_tgsigqueueinfo	297
-rtas
 s390_guarded_storage
 s390_pci_mmio_read
 s390_pci_mmio_write
 s390_runtime_instr
 s390_sthyi
 sched_get_affinity
-sched_get_priority_max	146
-sched_get_priority_min	147
 sched_getaffinity	204
 sched_getattr	315
 sched_getparam	143
+sched_get_priority_max	146
+sched_get_priority_min	147
 sched_getscheduler	145
 sched_rr_get_interval	148
 sched_rr_get_interval_time64
@@ -390,6 +397,7 @@ sched_setparam	142
 sched_setscheduler	144
 sched_yield	24
 seccomp	317
+security 185
 select	23
 semctl	66
 semget	64
@@ -402,12 +410,6 @@ sendfile64
 sendmmsg	307
 sendmsg	46
 sendto	44
-set_mempolicy	238
-set_mempolicy_home_node	450
-set_robust_list	273
-set_thread_area	205
-set_tid_address	218
-set_tls
 setdomainname	171
 setfsgid	123
 setfsgid32
@@ -420,6 +422,8 @@ setgroups32
 sethae
 sethostname	170
 setitimer	38
+set_mempolicy	238
+set_mempolicy_home_node	450
 setns	308
 setpgid	109
 setpgrp
@@ -433,9 +437,13 @@ setresuid32
 setreuid	113
 setreuid32
 setrlimit	160
+set_robust_list	273
 setsid	112
 setsockopt	54
+set_thread_area	205
+set_tid_address	218
 settimeofday	164
+set_tls
 setuid	105
 setuid32
 setxattr	188
@@ -477,11 +485,12 @@ switch_endian
 symlink	88
 symlinkat	266
 sync	162
-sync_file_range	277
 sync_file_range2
+sync_file_range	277
 syncfs	306
-sys_debug_setcontext
 syscall
+_sysctl 156
+sys_debug_setcontext
 sysfs	139
 sysinfo	99
 syslog	103
@@ -491,21 +500,22 @@ tgkill	234
 time	201
 timer_create	222
 timer_delete	226
-timer_getoverrun	225
-timer_gettime	224
-timer_gettime64
-timer_settime	223
-timer_settime64
 timerfd
 timerfd_create	283
 timerfd_gettime	287
 timerfd_gettime64
 timerfd_settime	286
 timerfd_settime64
+timer_getoverrun	225
+timer_gettime	224
+timer_gettime64
+timer_settime	223
+timer_settime64
 times	100
 tkill	200
-truncate	76
 truncate64
+truncate	76
+tuxcall 184
 ugetrlimit
 umask	95
 umount
@@ -516,6 +526,7 @@ unlinkat	263
 unshare	272
 uprobe	336
 uretprobe	335
+uselib 134
 userfaultfd	323
 usr26
 usr32
@@ -530,6 +541,7 @@ vhangup	153
 vm86
 vm86old
 vmsplice	278
+vserver 236
 wait4	61
 waitid	247
 waitpid

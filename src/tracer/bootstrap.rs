@@ -12,6 +12,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use crate::registry::generated::Sysnr;
 use anyhow::{Context, Result, anyhow, bail};
 use libc::{O_CLOEXEC, O_NONBLOCK, pipe2};
 use nix::{
@@ -23,7 +24,6 @@ use nix::{
     },
     unistd::{ForkResult, Pid, chdir, execve, fork},
 };
-use syscalls::Sysno;
 use tracing::{debug, info, warn};
 
 use util::{
@@ -605,7 +605,7 @@ impl BootstrapForkParent {
                 // We seed current_syscall so the hypervisor knows we are in the
                 // exit path of the initial execve().
                 root_thread.work.current_syscall = Some(CurrentSyscall::new(
-                    Sysno::execve,
+                    Sysnr::execve,
                     [0; 6],
                     ProgramState::default(),
                 ));

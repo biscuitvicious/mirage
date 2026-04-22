@@ -1,9 +1,9 @@
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 
+use crate::registry::generated::Sysnr::*;
 use anyhow::Result;
 use nix::Result as NixResult;
-use syscalls::Sysno::*;
 use tracing::{debug, warn};
 
 use crate::tracer::thread::TracedThread;
@@ -83,7 +83,7 @@ pub fn inode_rewrite_exit(thread: &mut TracedThread, syscall: &CurrentSyscall) {
         newfstatat,
     );
     #[cfg(target_arch = "aarch64")]
-    let (is_stat, fstatat_nr) = (syscall.no == fstat || syscall.no == fstatat, fstatat);
+    let (is_stat, fstatat_nr) = (syscall.no == fstat || syscall.no == newfstatat, newfstatat);
 
     if is_stat && let Ok(0) = syscall.result {
         let buf_ptr = if syscall.no == fstatat_nr {

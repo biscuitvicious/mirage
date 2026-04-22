@@ -1,7 +1,7 @@
 use std::{ops::ControlFlow, path::Path};
 
+use crate::registry::generated::Sysnr;
 use anyhow::{Context, Result};
-use syscalls::Sysno;
 use tracing::{debug, info, warn};
 
 use crate::tracer::{
@@ -9,7 +9,7 @@ use crate::tracer::{
 };
 
 pub fn track_entry(thread: &TracedThread, syscall: &mut CurrentSyscall) {
-    let Some(auto_resolve) = AutoResolvePath::of(Sysno::chdir) else {
+    let Some(auto_resolve) = AutoResolvePath::of(Sysnr::chdir) else {
         return;
     };
 

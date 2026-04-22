@@ -5,25 +5,22 @@ pub use types::*;
 #[allow(dead_code, unused_imports, non_upper_case_globals, non_snake_case)]
 pub mod generated;
 
+use generated::Sysnr;
 use once_cell::sync::Lazy;
 use std::collections::HashMap;
-use syscalls::Sysno;
 
 pub static GLOBAL_REGISTRY: Lazy<Registry> = Lazy::new(Registry::default);
 
-/// The central point of truth for looking up syscall semantics.
 pub struct Registry {
-    defs: HashMap<Sysno, &'static SyscallDef>,
+    defs: HashMap<Sysnr, &'static SyscallDef>,
 }
 
 impl Default for Registry {
     fn default() -> Self {
         let mut defs = HashMap::new();
-        for (raw_no, sysnr) in generated::SYSNR_MAP.iter() {
-            if let Some(sysno) = Sysno::new(*raw_no as usize)
-                && let Some(def) = generated::REGISTRY.get(sysnr)
-            {
-                defs.insert(sysno, *def);
+        for (_, sysnr) in generated::SYSNR_MAP.iter() {
+            if let Some(def) = generated::REGISTRY.get(sysnr) {
+                defs.insert(*sysnr, *def);
             }
         }
         Self { defs }
@@ -31,19 +28,19 @@ impl Default for Registry {
 }
 
 impl Registry {
-    pub fn lookup(&self, no: Sysno) -> Option<&'static SyscallDef> {
+    pub fn lookup(&self, no: Sysnr) -> Option<&'static SyscallDef> {
         self.defs.get(&no).copied()
     }
 
     pub fn decode(
         &self,
-        no: Sysno,
+        no: Sysnr,
         args: &[u64; 6],
         tracee: &crate::tracee::thread::TraceeThread,
     ) -> anyhow::Result<Vec<DecodedArg>> {
         let def = self
             .lookup(no)
-            .ok_or_else(|| anyhow::anyhow!("Syscall not in registry: {:?}", no))?;
+            .ok_or_else(|| anyhow::anyhow!("Syscall not in registry: {}", no))?;
         let mut decoded = Vec::new();
 
         for (i, arg_def) in def.args.iter().enumerate() {

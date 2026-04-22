@@ -1,6 +1,6 @@
+use crate::registry::generated::Sysnr::*;
 use anyhow::Result;
 use nix::errno::Errno;
-use syscalls::Sysno::*;
 use tracing::{debug, info, warn};
 
 use util::err::IntoNixErrno;

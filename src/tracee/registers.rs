@@ -149,6 +149,7 @@ mod tests {
     mod x86_64_tests {
         use nix::unistd::Pid;
 
+        use crate::registry::generated::Sysnr;
         use crate::tracee::{
             arch::NativeRegisters,
             native::NativeRegistersLoader,
@@ -182,7 +183,7 @@ mod tests {
             let native = create_mock_native_regs();
             let entry_regs = native.into_entry(dummy_loader());
 
-            assert_eq!(entry_regs.syscall.nr, 1);
+            assert_eq!(entry_regs.syscall.nr, Sysnr::raw(1));
             assert_eq!(entry_regs.syscall.args[0], 2);
             assert_eq!(entry_regs.syscall.args[1], 0x1000);
             assert_eq!(entry_regs.syscall.args[2], 10);
@@ -198,7 +199,7 @@ mod tests {
             let exit_regs = native.into_exit(dummy_loader());
 
             assert_eq!(exit_regs.result, Ok(50));
-            assert_eq!(exit_regs.syscall.nr, 1);
+            assert_eq!(exit_regs.syscall.nr, Sysnr::raw(1));
             assert_eq!(exit_regs.state.pc, 0x2000);
         }
 
@@ -208,7 +209,7 @@ mod tests {
             let entry_regs = native.into_entry(dummy_loader());
 
             let mut modified = entry_regs;
-            modified.syscall.nr = 2;
+            modified.syscall.nr = Sysnr::raw(2);
             modified.syscall.args[0] = 0x4000;
             modified.state.pc = 0x2002;
 
@@ -243,6 +244,7 @@ mod tests {
     mod aarch64_tests {
         use nix::unistd::Pid;
 
+        use crate::registry::generated::Sysnr;
         use crate::tracee::{
             arch::NativeRegisters,
             native::NativeRegistersLoader,
@@ -272,7 +274,7 @@ mod tests {
             let native = create_mock_native_regs();
             let entry_regs = native.into_entry(dummy_loader());
 
-            assert_eq!(entry_regs.syscall.nr, 64);
+            assert_eq!(entry_regs.syscall.nr, Sysnr::raw(64));
             assert_eq!(entry_regs.syscall.args[0], 2);
             assert_eq!(entry_regs.syscall.args[1], 0x1000);
             assert_eq!(entry_regs.syscall.args[2], 10);
@@ -298,7 +300,7 @@ mod tests {
             let entry_regs = native.into_entry(dummy_loader());
 
             let mut modified = entry_regs;
-            modified.syscall.nr = 56;
+            modified.syscall.nr = Sysnr::raw(56);
             modified.syscall.args[0] = 0;
             modified.state.pc = 0x2004;
 

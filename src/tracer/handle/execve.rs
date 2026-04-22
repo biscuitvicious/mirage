@@ -4,9 +4,9 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use crate::registry::generated::Sysnr::*;
 use anyhow::{Result, anyhow, bail};
 use nix::{errno::Errno, unistd::Pid};
-use syscalls::Sysno::*;
 use tempfile::NamedTempFile;
 use tracing::{debug, info, info_span, warn};
 

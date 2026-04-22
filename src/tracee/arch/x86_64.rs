@@ -46,7 +46,7 @@ impl NativeRegisters {
     pub fn into_seccomp(self, loader: NativeRegistersLoader) -> Registers<SeccompStop> {
         Registers {
             syscall: SyscallDef {
-                nr: self.orig_rax,
+                nr: crate::registry::generated::Sysnr::from_nr(self.orig_rax),
                 args: [self.rdi, self.rsi, self.rdx, self.r10, self.r8, self.r9],
             },
             result: into_syscall_result(self.rax),
@@ -63,7 +63,7 @@ impl NativeRegisters {
     pub fn into_entry(self, loader: NativeRegistersLoader) -> Registers<EntryStop> {
         Registers {
             syscall: SyscallDef {
-                nr: self.orig_rax,
+                nr: crate::registry::generated::Sysnr::from_nr(self.orig_rax),
                 args: [self.rdi, self.rsi, self.rdx, self.r10, self.r8, self.r9],
             },
             result: into_syscall_result(self.rax),
@@ -80,7 +80,7 @@ impl NativeRegisters {
     pub fn into_exit(self, loader: NativeRegistersLoader) -> Registers<ExitStop> {
         Registers {
             syscall: SyscallDef {
-                nr: self.orig_rax,
+                nr: crate::registry::generated::Sysnr::from_nr(self.orig_rax),
                 args: [self.rdi, self.rsi, self.rdx, self.r10, self.r8, self.r9],
             },
             // At exit, rax is the actual result
@@ -96,7 +96,7 @@ impl NativeRegisters {
     }
 
     pub fn sync_seccomp(&mut self, regs: &Registers<SeccompStop>) {
-        self.orig_rax = regs.syscall.nr;
+        self.orig_rax = regs.syscall.nr.kernel_nr();
         self.rdi = regs.syscall.args[0];
         self.rsi = regs.syscall.args[1];
         self.rdx = regs.syscall.args[2];
@@ -115,7 +115,7 @@ impl NativeRegisters {
     }
 
     pub fn sync_entry(&mut self, regs: &Registers<EntryStop>) {
-        self.orig_rax = regs.syscall.nr;
+        self.orig_rax = regs.syscall.nr.kernel_nr();
         self.rdi = regs.syscall.args[0];
         self.rsi = regs.syscall.args[1];
         self.rdx = regs.syscall.args[2];
@@ -136,7 +136,7 @@ impl NativeRegisters {
     pub fn sync_exit(&mut self, regs: &Registers<ExitStop>) {
         // At exit, we only care about the return value and potential PC/SP changes
         self.rax = into_raw_native(regs.result);
-        self.orig_rax = regs.syscall.nr;
+        self.orig_rax = regs.syscall.nr.kernel_nr();
 
         self.rip = regs.state.pc;
         self.rsp = regs.state.sp;

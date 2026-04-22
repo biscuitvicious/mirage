@@ -5,18 +5,16 @@ use std::{
     time::{Duration, Instant},
 };
 
+use crate::registry::generated::Sysnr;
 use nix::sys::wait::WaitStatus;
-use syscalls::Sysno;
 use tracing::{info, warn};
-
-use crate::tracee::syscall_info::name;
 
 #[derive(Clone, Debug)]
 pub struct ProgramStats {
     pub start_time: Instant,
     pub bootstrap_time: Duration,
     pub stop_counts: StopCounts,
-    pub syscall_stats: HashMap<Option<Sysno>, UsageStats>,
+    pub syscall_stats: HashMap<Sysnr, UsageStats>,
     pub vfs: VfsStats,
     pub wait_time: Duration,
     pub busy_time: Duration,
@@ -39,7 +37,7 @@ impl Default for ProgramStats {
 impl ProgramStats {
     pub fn record<T, E>(
         &mut self,
-        sysno: Option<Sysno>,
+        sysno: Sysnr,
         result: Result<T, E>,
         since: Instant,
     ) -> Result<T, E> {
@@ -49,13 +47,9 @@ impl ProgramStats {
             .record(result, since)
     }
 
-    pub fn syscall_top<K, F>(
-        &self,
-        n: usize,
-        by: F,
-    ) -> impl Iterator<Item = (&Option<Sysno>, &UsageStats)>
+    pub fn syscall_top<K, F>(&self, n: usize, by: F) -> impl Iterator<Item = (&Sysnr, &UsageStats)>
     where
-        F: FnMut(&(&Option<Sysno>, &UsageStats)) -> K,
+        F: FnMut(&(&Sysnr, &UsageStats)) -> K,
         K: Ord,
     {
         let mut toplist: Vec<_> = self.syscall_stats.iter().collect();
@@ -104,7 +98,7 @@ impl ProgramStats {
                 self.syscall_top(3, |(_, v)| Reverse(v.time))
                     .map(|(sysno, stats)| format!(
                         "{}: {:.2}s ({}%)",
-                        name(sysno),
+                        sysno,
                         stats.time.as_secs_f64(),
                         ((stats.time.as_secs_f64() / total_syscall_time.as_secs_f64()) * 100.0)
                             .round()
@@ -126,7 +120,7 @@ impl ProgramStats {
                         .filter(|(_, stats)| stats.errors > 0)
                         .map(|(sysno, stats)| format!(
                             "{}: {} ({}%)",
-                            name(sysno),
+                            sysno,
                             stats.errors,
                             ((stats.errors as f64 / total_syscall_errors as f64) * 100.0)
                         ))

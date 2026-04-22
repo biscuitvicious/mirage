@@ -299,7 +299,7 @@ impl Hypervisor {
                         let ret = thread.handle_seccomp_event_stop(&syscall_info);
                         self.stats
                             .borrow_mut()
-                            .record(syscall_info.try_sysno(), ret, start_time)
+                            .record(syscall_info.sysnr(), ret, start_time)
                     }
                     libc::PTRACE_EVENT_STOP => {
                         if self.seccomp {
