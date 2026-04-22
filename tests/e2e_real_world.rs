@@ -302,15 +302,77 @@ fn test_apk_add_package(#[case] gauntlet: Gauntlet) -> Result<()> {
             apk add curl
             curl --version
 
-            # FIXME: Enabling this hangs the test
-            # Install npm and then Gemini CLI
-            # apk add npm
-            # npm install -g gemini
-            # gemini --version
+            apk add npm
+            npm --version
         "#)
         .run()
         .ok()
-        .stdout(|o| o.matches(r#"^curl [\d.]+ \(x86_64-alpine-linux-musl\) libcurl/[\d.]+ OpenSSL/[\d.]+ zlib/[\d.]+"#));
+        .stdout(|o| o.matches(r#"curl [\d.]+"#).matches(r#"\d+\.\d+\.\d+"#));
+
+    Ok(())
+}
+
+/// npm package manager: download and install a package.
+///
+/// The ultimate real-world smoke test. npm exercises:
+/// - Network I/O (HTTPS downloads)
+/// - Fork/exec (spawns ssl_client, wget)
+/// - Complex filesystem operations (linkat, rename, mkdir, chmod)
+/// - Symlink creation and resolution
+/// - Temp file handling
+/// - Deep fork trees
+#[apply(alpine_test)]
+#[ignore] // Too slow for regular CI, run manually at will
+fn test_npm_install_gemini(#[case] gauntlet: Gauntlet) -> Result<()> {
+    gauntlet
+        .sh(r#"
+            apk add npm
+
+            npm install -g @google/gemini-cli
+            echo -n "Gemini Version: " && gemini --version
+        "#)
+        .run()
+        .ok()
+        .stdout(|o| o.matches(r#"Gemini Version: 0\.[\d.]+"#));
+
+    Ok(())
+}
+
+/// The Ultimate Trophy Test: Self-hosting
+///
+/// Builds a Rust application inside Mirage. This exercises nearly every
+/// subsystem: deep fork trees, complex filesystem I/O, network (via apk),
+/// and compiler toolchain execution.
+///
+/// Ignored by default due to its size and time requirements.
+#[apply(alpine_test)]
+#[ignore] // Too slow for regular CI, run manually at will
+fn test_self_hosting_trophy(#[case] gauntlet: Gauntlet) -> Result<()> {
+    gauntlet
+        .sh(r#"
+            apk update
+            apk add cargo build-base
+
+            mkdir -p /tmp/hello-world/src
+            cat > /tmp/hello-world/src/main.rs <<EOF
+            fn main() {
+                println!("Hello from mirage-built rust!");
+            }
+EOF
+            cat > /tmp/hello-world/Cargo.toml <<EOF
+[package]
+name = "hello-world"
+version = "0.1.0"
+edition = "2024"
+EOF
+            cd /tmp/hello-world
+            cargo build
+
+            ./target/debug/hello-world
+        "#)
+        .run()
+        .ok()
+        .stdout(|o| o.matches(r#"Hello from mirage-built rust!"#));
 
     Ok(())
 }

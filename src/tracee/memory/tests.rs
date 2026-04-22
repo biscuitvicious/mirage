@@ -87,6 +87,15 @@ fn test_read_string_array() {
 }
 
 #[test]
+fn test_read_string_array_null() {
+    let memory = TraceeMemory::my();
+    let result = memory
+        .read_string_array(0)
+        .expect("read_string_array(0) failed");
+    assert!(result.is_empty());
+}
+
+#[test]
 fn test_writer_pad_to_alignment() {
     let memory = TraceeMemory::my();
     let mut buffer = [0xFFu8; 32];

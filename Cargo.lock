@@ -328,6 +328,7 @@ dependencies = [
  "anyhow",
  "duct",
  "libc",
+ "os_pipe",
  "regex",
  "tempfile",
  "test-helper",

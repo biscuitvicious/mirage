@@ -1,7 +1,16 @@
-use std::{collections::HashMap, env, fs::File, io::Write, iter::chain, path::PathBuf};
+use std::{
+    collections::HashMap,
+    env,
+    fs::File,
+    io::{Read, Write},
+    iter::chain,
+    path::PathBuf,
+    thread,
+};
 
 use anyhow::Context;
 use duct::cmd;
+use os_pipe::pipe;
 
 use crate::{
     Gauntlet, GauntletTemp,
@@ -46,26 +55,70 @@ impl<'a> CommandInvocation<'a> {
             exec,
         };
 
-        let output = cmd(&config.bin, &config.args)
+        let out_path = run_file_base_path.with_added_extension("stdout");
+        let err_path = run_file_base_path.with_added_extension("stderr");
+
+        let (stdout_read, stdout_write) = pipe().expect("Should create stdout pipe");
+        let (stderr_read, stderr_write) = pipe().expect("Should create stderr pipe");
+
+        let handle = cmd(&config.bin, &config.args)
             .full_env(&config.env)
-            .stdout_capture()
-            .stderr_capture()
+            .stdout_file(stdout_write)
+            .stderr_file(stderr_write)
             .unchecked()
-            .run()
+            .start()
             .with_context(|| format!("Failed to start {}", config.bin.display()))
             .unwrap();
 
-        let out_path = run_file_base_path.with_added_extension("stdout");
-        File::create(&out_path)
-            .expect("Should create stdout file")
-            .write_all(&output.stdout)
-            .expect("Should write stdout contents");
+        let (tx, rx) = std::sync::mpsc::channel::<(StreamType, Vec<u8>)>();
 
-        let err_path = run_file_base_path.with_added_extension("stderr");
-        File::create(&err_path)
-            .expect("Should create stderr file")
-            .write_all(&output.stderr)
-            .expect("Should write stderr contents");
+        let tee_out = thread::spawn({
+            let out_path = out_path.clone();
+            let tx = tx.clone();
+            move || {
+                tee(
+                    stdout_read,
+                    File::create(out_path).expect("Should create stdout file"),
+                    tx,
+                    StreamType::Stdout,
+                )
+            }
+        });
+        let tee_err = thread::spawn({
+            let err_path = err_path.clone();
+            let tx = tx.clone();
+            move || {
+                tee(
+                    stderr_read,
+                    File::create(err_path).expect("Should create stderr file"),
+                    tx,
+                    StreamType::Stderr,
+                )
+            }
+        });
+
+        // Drop our own sender so the receiver closes when background threads exit
+        drop(tx);
+
+        while let Ok((stream_type, data)) = rx.recv() {
+            let text = String::from_utf8_lossy(&data);
+            match stream_type {
+                StreamType::Stdout => {
+                    print!("{}", text);
+                }
+                StreamType::Stderr => {
+                    eprint!("{}", text);
+                }
+            }
+        }
+
+        let output = handle
+            .wait()
+            .with_context(|| format!("Failed to wait for {}", config.bin.display()))
+            .unwrap();
+
+        tee_out.join().expect("stdout tee thread panicked");
+        tee_err.join().expect("stderr tee thread panicked");
 
         let log_path = config
             .env
@@ -151,6 +204,33 @@ impl<'a> CommandInvocation<'a> {
         CommandStatusInspector {
             exit_code: result.exit_code,
             result: result_inspector,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum StreamType {
+    Stdout,
+    Stderr,
+}
+
+fn tee(
+    mut src: impl Read,
+    mut file: impl Write,
+    tx: std::sync::mpsc::Sender<(StreamType, Vec<u8>)>,
+    stream_type: StreamType,
+) {
+    let mut buf = [0u8; 8192];
+    loop {
+        match src.read(&mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                let data = buf[..n].to_vec();
+                file.write_all(&data).expect("Should write to capture file");
+                if tx.send((stream_type, data)).is_err() {
+                    break;
+                }
+            }
         }
     }
 }

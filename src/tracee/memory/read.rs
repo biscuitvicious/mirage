@@ -27,6 +27,10 @@ impl TraceeMemory {
     /// Because this relies on underlying read operations, consult the documentation for
     /// [`nix::sys::uio::process_vm_readv`]
     pub fn read_string_array(&self, address: u64) -> nix::Result<Vec<String>> {
+        if address == 0 {
+            return Ok(Vec::new());
+        }
+
         let mut result = Vec::new();
         let mut next_cell_address = address;
         let mut pointer_buffer = [0u8; 256]; // Read up to 32 pointers at a time
