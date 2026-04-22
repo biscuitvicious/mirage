@@ -7632,6 +7632,58 @@ pub static CLOSE_RANGE: SyscallDef = SyscallDef {
     ret: RetType::Void,
 };
 
+pub static ACCESS: SyscallDef = SyscallDef {
+    name: "access",
+    args: &[
+        ArgDef {
+            name: "path",
+            kind: ArgKind::PathPtr {
+                direction: Direction::In,
+            },
+        },
+        ArgDef {
+            name: "mode",
+            kind: ArgKind::Flags {
+                collection: "open_mode",
+            },
+        },
+    ],
+    ret: RetType::Int,
+};
+
+pub static FSTATAT: SyscallDef = SyscallDef {
+    name: "fstatat",
+    args: &[
+        ArgDef {
+            name: "dirfd",
+            kind: ArgKind::Fd {
+                kind: FdKind::Directory,
+                optional: false,
+            },
+        },
+        ArgDef {
+            name: "file",
+            kind: ArgKind::PathPtr {
+                direction: Direction::In,
+            },
+        },
+        ArgDef {
+            name: "statbuf",
+            kind: ArgKind::StructPtr {
+                direction: Direction::Out,
+                struct_name: "stat",
+            },
+        },
+        ArgDef {
+            name: "flag",
+            kind: ArgKind::Flags {
+                collection: "statx_flags",
+            },
+        },
+    ],
+    ret: RetType::Int,
+};
+
 pub static AFS_SYSCALL: SyscallDef = SyscallDef {
     name: "afs_syscall",
     args: &[],
@@ -7844,58 +7896,6 @@ pub static VSERVER: SyscallDef = SyscallDef {
     name: "vserver",
     args: &[],
     ret: RetType::Void,
-};
-
-pub static ACCESS: SyscallDef = SyscallDef {
-    name: "access",
-    args: &[
-        ArgDef {
-            name: "path",
-            kind: ArgKind::PathPtr {
-                direction: Direction::In,
-            },
-        },
-        ArgDef {
-            name: "mode",
-            kind: ArgKind::Flags {
-                collection: "open_mode",
-            },
-        },
-    ],
-    ret: RetType::Int,
-};
-
-pub static FSTATAT: SyscallDef = SyscallDef {
-    name: "fstatat",
-    args: &[
-        ArgDef {
-            name: "dirfd",
-            kind: ArgKind::Fd {
-                kind: FdKind::Directory,
-                optional: false,
-            },
-        },
-        ArgDef {
-            name: "file",
-            kind: ArgKind::PathPtr {
-                direction: Direction::In,
-            },
-        },
-        ArgDef {
-            name: "statbuf",
-            kind: ArgKind::StructPtr {
-                direction: Direction::Out,
-                struct_name: "stat",
-            },
-        },
-        ArgDef {
-            name: "flag",
-            kind: ArgKind::Flags {
-                collection: "statx_flags",
-            },
-        },
-    ],
-    ret: RetType::Int,
 };
 
 pub static REGISTRY: Lazy<HashMap<Sysnr, &'static SyscallDef>> = Lazy::new(|| {
@@ -8144,6 +8144,8 @@ pub static REGISTRY: Lazy<HashMap<Sysnr, &'static SyscallDef>> = Lazy::new(|| {
     m.insert(Sysnr::r#pidfd_open, &PIDFD_OPEN);
     m.insert(Sysnr::r#pidfd_getfd, &PIDFD_GETFD);
     m.insert(Sysnr::r#close_range, &CLOSE_RANGE);
+    m.insert(Sysnr::r#access, &ACCESS);
+    m.insert(Sysnr::r#fstatat, &FSTATAT);
     m.insert(Sysnr::r#afs_syscall, &AFS_SYSCALL);
     m.insert(Sysnr::r#create_module, &CREATE_MODULE);
     m.insert(Sysnr::r#get_kernel_syms, &GET_KERNEL_SYMS);
@@ -8156,7 +8158,5 @@ pub static REGISTRY: Lazy<HashMap<Sysnr, &'static SyscallDef>> = Lazy::new(|| {
     m.insert(Sysnr::r#tuxcall, &TUXCALL);
     m.insert(Sysnr::r#uselib, &USELIB);
     m.insert(Sysnr::r#vserver, &VSERVER);
-    m.insert(Sysnr::r#access, &ACCESS);
-    m.insert(Sysnr::r#fstatat, &FSTATAT);
     m
 });

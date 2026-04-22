@@ -13,3 +13,17 @@ access(path ptr[in, filename], mode flags[open_mode]) r1
 # Note: not in any arch list under this name, so won't be emitted by the
 # generator's arch filter. Kept here as documentation / future reference.
 fstatat(dirfd fd_dir[file], file ptr[in, filename], statbuf ptr[out, stat], flag flags[statx_flags]) r1
+
+# Parity with 'syscalls' crate (mostly obsolete/arch-specific)
+afs_syscall()
+create_module(name ptr[in, string], size intptr)
+get_kernel_syms(table ptr[out, array[int8]])
+getpmsg(fd fd, hdr ptr[inout, array[int8]], dat ptr[inout, array[int8]], band ptr[inout, int32], flag ptr[inout, int32])
+nfsservctl(cmd int32, argp ptr[inout, array[int8]], resp ptr[inout, array[int8]])
+putpmsg(fd fd, hdr ptr[in, array[int8]], dat ptr[in, array[int8]], band int32, flag int32)
+query_module(name ptr[in, string], which int32, buf ptr[out, array[int8]], bufsize len[buf], retptr ptr[out, intptr])
+security()
+_sysctl(args ptr[inout, array[int8]])
+tuxcall()
+uselib(library ptr[in, filename])
+vserver()
