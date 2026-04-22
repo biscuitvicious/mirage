@@ -3,10 +3,9 @@ name = "mirage-registry-gen"
 version = "0.1.0"
 edition = "2021"
 
-[workspace]
+[lib]
+name = "mirage_registry_gen"
 
 [dependencies]
 regex = "1.10"
 anyhow = "1.0"
-lazy_static = "1.4"
-once_cell = "1.18"

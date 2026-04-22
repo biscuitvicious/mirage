@@ -3,1866 +3,1037 @@ use super::types::*;
 use once_cell::sync::Lazy;
 use std::collections::HashMap;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum MirageSysno {
-    Acct,
-    Adjtimex,
-    Alarm,
-    Brk,
-    Cachestat,
-    Capget,
-    Capset,
-    Chdir,
-    Chmod,
-    Chown,
-    Chroot,
-    ClockAdjtime,
-    ClockGetres,
-    ClockGettime,
-    ClockNanosleep,
-    ClockSettime,
-    Clone,
-    Clone3,
-    Close,
-    CloseRange,
-    CopyFileRange,
-    Creat,
-    DeleteModule,
-    Dup,
-    Dup2,
-    Dup3,
-    EpollCreate,
-    EpollCreate1,
-    EpollCtl,
-    EpollPwait,
-    EpollPwait2,
-    EpollWait,
-    Eventfd,
-    Eventfd2,
-    Exit,
-    ExitGroup,
-    Faccessat,
-    Faccessat2,
-    Fadvise64,
-    Fallocate,
-    Fchdir,
-    Fchmod,
-    Fchmodat,
-    Fchown,
-    Fchownat,
-    Fcntl,
-    Fdatasync,
-    FinitModule,
-    Flock,
-    Fstat,
-    Fstatfs,
-    Fsync,
-    Ftruncate,
-    Futimesat,
-    GetMempolicy,
-    GetThreadArea,
-    Getcwd,
-    Getdents,
-    Getdents64,
-    Getegid,
-    Geteuid,
-    Getgid,
-    Getgroups,
-    Getitimer,
-    Getpgid,
-    Getpgrp,
-    Getpid,
-    Getpriority,
-    Getrandom,
-    Getresgid,
-    Getresuid,
-    Getrlimit,
-    Getrusage,
-    Gettid,
-    Gettimeofday,
-    Getuid,
-    InitModule,
-    Ioctl,
-    Ioperm,
-    Iopl,
-    IoprioGet,
-    IoprioSet,
-    Kcmp,
-    KexecLoad,
-    Kill,
-    Lchown,
-    Link,
-    Linkat,
-    LookupDcookie,
-    Lseek,
-    Lstat,
-    Madvise,
-    MapShadowStack,
-    Mbind,
-    Membarrier,
-    MemfdCreate,
-    MemfdSecret,
-    MigratePages,
-    Mincore,
-    Mkdir,
-    Mkdirat,
-    Mknod,
-    Mknodat,
-    Mlock,
-    Mlock2,
-    Mlockall,
-    Mmap,
-    ModifyLdt,
-    MovePages,
-    Mprotect,
-    MqGetsetattr,
-    MqNotify,
-    MqOpen,
-    MqTimedreceive,
-    MqTimedsend,
-    MqUnlink,
-    Mremap,
-    Msync,
-    Munlock,
-    Munlockall,
-    Munmap,
-    NameToHandleAt,
-    Nanosleep,
-    Newfstatat,
-    Open,
-    OpenByHandleAt,
-    Openat,
-    Openat2,
-    Pause,
-    Personality,
-    PidfdGetfd,
-    PidfdOpen,
-    PidfdSendSignal,
-    Pipe,
-    Pipe2,
-    PivotRoot,
-    PkeyAlloc,
-    PkeyFree,
-    PkeyMprotect,
-    Poll,
-    Ppoll,
-    Pread64,
-    Preadv,
-    Preadv2,
-    Prlimit64,
-    ProcessMadvise,
-    ProcessMrelease,
-    ProcessVmReadv,
-    ProcessVmWritev,
-    Pselect6,
-    Ptrace,
-    Pwrite64,
-    Pwritev,
-    Pwritev2,
-    Read,
-    Readahead,
-    Readlink,
-    Readlinkat,
-    Readv,
-    Reboot,
-    RemapFilePages,
-    Rename,
-    Renameat,
-    Renameat2,
-    RestartSyscall,
-    Rmdir,
-    Rseq,
-    RtSigaction,
-    RtSigpending,
-    RtSigprocmask,
-    RtSigqueueinfo,
-    RtSigreturn,
-    RtSigsuspend,
-    RtSigtimedwait,
-    RtTgsigqueueinfo,
-    SchedGetaffinity,
-    SchedGetattr,
-    SchedGetparam,
-    SchedGetscheduler,
-    SchedRrGetInterval,
-    SchedSetaffinity,
-    SchedSetattr,
-    SchedSetparam,
-    SchedSetscheduler,
-    SchedYield,
-    Select,
-    Sendfile,
-    SetMempolicy,
-    SetMempolicyHomeNode,
-    SetThreadArea,
-    SetTidAddress,
-    Setdomainname,
-    Setfsgid,
-    Setfsuid,
-    Setgid,
-    Setgroups,
-    Sethostname,
-    Setitimer,
-    Setpgid,
-    Setpriority,
-    Setregid,
-    Setresgid,
-    Setresuid,
-    Setreuid,
-    Setrlimit,
-    Settimeofday,
-    Setuid,
-    Sigaltstack,
-    Signalfd,
-    Signalfd4,
-    Splice,
-    Stat,
-    Statfs,
-    Statx,
-    Swapoff,
-    Swapon,
-    Symlink,
-    Symlinkat,
-    Sync,
-    SyncFileRange,
-    Syncfs,
-    Sysfs,
-    Sysinfo,
-    Syslog,
-    Tee,
-    Tgkill,
-    Time,
-    TimerCreate,
-    TimerDelete,
-    TimerGetoverrun,
-    TimerGettime,
-    TimerSettime,
-    TimerfdCreate,
-    TimerfdGettime,
-    TimerfdSettime,
-    Times,
-    Tkill,
-    Truncate,
-    Uname,
-    Unlink,
-    Unlinkat,
-    Ustat,
-    Utime,
-    Utimensat,
-    Utimes,
-    Vmsplice,
-    Wait4,
-    Waitid,
-    Write,
-    Writev,
+#[derive(Debug, Clone, Copy)]
+#[allow(non_camel_case_types)]
+pub enum Sysnr {
+    r#access,
+    r#acct,
+    r#adjtimex,
+    r#alarm,
+    r#brk,
+    r#cachestat,
+    r#capget,
+    r#capset,
+    r#chdir,
+    r#chmod,
+    r#chown,
+    r#chroot,
+    r#clock_adjtime,
+    r#clock_getres,
+    r#clock_gettime,
+    r#clock_nanosleep,
+    r#clock_settime,
+    r#clone,
+    r#clone3,
+    r#close,
+    r#close_range,
+    r#copy_file_range,
+    r#creat,
+    r#delete_module,
+    r#dup,
+    r#dup2,
+    r#dup3,
+    r#epoll_create,
+    r#epoll_create1,
+    r#epoll_ctl,
+    r#epoll_pwait,
+    r#epoll_pwait2,
+    r#epoll_wait,
+    r#eventfd,
+    r#eventfd2,
+    r#exit,
+    r#exit_group,
+    r#faccessat,
+    r#faccessat2,
+    r#fadvise64,
+    r#fallocate,
+    r#fchdir,
+    r#fchmod,
+    r#fchmodat,
+    r#fchown,
+    r#fchownat,
+    r#fcntl,
+    r#fdatasync,
+    r#finit_module,
+    r#flock,
+    r#fstat,
+    r#fstatfs,
+    r#fsync,
+    r#ftruncate,
+    r#futimesat,
+    r#get_mempolicy,
+    r#get_thread_area,
+    r#getcwd,
+    r#getdents,
+    r#getdents64,
+    r#getegid,
+    r#geteuid,
+    r#getgid,
+    r#getgroups,
+    r#getitimer,
+    r#getpgid,
+    r#getpgrp,
+    r#getpid,
+    r#getpriority,
+    r#getrandom,
+    r#getresgid,
+    r#getresuid,
+    r#getrlimit,
+    r#getrusage,
+    r#gettid,
+    r#gettimeofday,
+    r#getuid,
+    r#init_module,
+    r#ioctl,
+    r#ioperm,
+    r#iopl,
+    r#ioprio_get,
+    r#ioprio_set,
+    r#kcmp,
+    r#kexec_load,
+    r#kill,
+    r#lchown,
+    r#link,
+    r#linkat,
+    r#lookup_dcookie,
+    r#lseek,
+    r#lstat,
+    r#madvise,
+    r#map_shadow_stack,
+    r#mbind,
+    r#membarrier,
+    r#memfd_create,
+    r#memfd_secret,
+    r#migrate_pages,
+    r#mincore,
+    r#mkdir,
+    r#mkdirat,
+    r#mknod,
+    r#mknodat,
+    r#mlock,
+    r#mlock2,
+    r#mlockall,
+    r#mmap,
+    r#modify_ldt,
+    r#move_pages,
+    r#mprotect,
+    r#mq_getsetattr,
+    r#mq_notify,
+    r#mq_open,
+    r#mq_timedreceive,
+    r#mq_timedsend,
+    r#mq_unlink,
+    r#mremap,
+    r#msync,
+    r#munlock,
+    r#munlockall,
+    r#munmap,
+    r#name_to_handle_at,
+    r#nanosleep,
+    r#newfstatat,
+    r#open,
+    r#open_by_handle_at,
+    r#openat,
+    r#openat2,
+    r#pause,
+    r#personality,
+    r#pidfd_getfd,
+    r#pidfd_open,
+    r#pidfd_send_signal,
+    r#pipe,
+    r#pipe2,
+    r#pivot_root,
+    r#pkey_alloc,
+    r#pkey_free,
+    r#pkey_mprotect,
+    r#poll,
+    r#ppoll,
+    r#pread64,
+    r#preadv,
+    r#preadv2,
+    r#prlimit64,
+    r#process_madvise,
+    r#process_mrelease,
+    r#process_vm_readv,
+    r#process_vm_writev,
+    r#pselect6,
+    r#ptrace,
+    r#pwrite64,
+    r#pwritev,
+    r#pwritev2,
+    r#read,
+    r#readahead,
+    r#readlink,
+    r#readlinkat,
+    r#readv,
+    r#reboot,
+    r#remap_file_pages,
+    r#rename,
+    r#renameat,
+    r#renameat2,
+    r#restart_syscall,
+    r#rmdir,
+    r#rseq,
+    r#rt_sigaction,
+    r#rt_sigpending,
+    r#rt_sigprocmask,
+    r#rt_sigqueueinfo,
+    r#rt_sigreturn,
+    r#rt_sigsuspend,
+    r#rt_sigtimedwait,
+    r#rt_tgsigqueueinfo,
+    r#sched_getaffinity,
+    r#sched_getattr,
+    r#sched_getparam,
+    r#sched_getscheduler,
+    r#sched_rr_get_interval,
+    r#sched_setaffinity,
+    r#sched_setattr,
+    r#sched_setparam,
+    r#sched_setscheduler,
+    r#sched_yield,
+    r#select,
+    r#sendfile,
+    r#set_mempolicy,
+    r#set_mempolicy_home_node,
+    r#set_thread_area,
+    r#set_tid_address,
+    r#setdomainname,
+    r#setfsgid,
+    r#setfsuid,
+    r#setgid,
+    r#setgroups,
+    r#sethostname,
+    r#setitimer,
+    r#setpgid,
+    r#setpriority,
+    r#setregid,
+    r#setresgid,
+    r#setresuid,
+    r#setreuid,
+    r#setrlimit,
+    r#settimeofday,
+    r#setuid,
+    r#sigaltstack,
+    r#signalfd,
+    r#signalfd4,
+    r#splice,
+    r#stat,
+    r#statfs,
+    r#statx,
+    r#swapoff,
+    r#swapon,
+    r#symlink,
+    r#symlinkat,
+    r#sync,
+    r#sync_file_range,
+    r#syncfs,
+    r#sysfs,
+    r#sysinfo,
+    r#syslog,
+    r#tee,
+    r#tgkill,
+    r#time,
+    r#timer_create,
+    r#timer_delete,
+    r#timer_getoverrun,
+    r#timer_gettime,
+    r#timer_settime,
+    r#timerfd_create,
+    r#timerfd_gettime,
+    r#timerfd_settime,
+    r#times,
+    r#tkill,
+    r#truncate,
+    r#uname,
+    r#unlink,
+    r#unlinkat,
+    r#ustat,
+    r#utime,
+    r#utimensat,
+    r#utimes,
+    r#vmsplice,
+    r#wait4,
+    r#waitid,
+    r#write,
+    r#writev,
+    raw(u64),
 }
 
-pub struct SysnoMetadata {
-    pub name: &'static str,
-    pub x86_64: Option<u64>,
-    pub aarch64: Option<u64>,
-}
-
-impl MirageSysno {
-    pub fn metadata(&self) -> &'static SysnoMetadata {
+impl Sysnr {
+    pub fn canonical(self) -> Self {
         match self {
-            Self::Acct => &SysnoMetadata {
-                name: "acct",
-                x86_64: Some(163),
-                aarch64: Some(89),
-            },
-            Self::Adjtimex => &SysnoMetadata {
-                name: "adjtimex",
-                x86_64: Some(159),
-                aarch64: Some(171),
-            },
-            Self::Alarm => &SysnoMetadata {
-                name: "alarm",
-                x86_64: Some(37),
-                aarch64: None,
-            },
-            Self::Brk => &SysnoMetadata {
-                name: "brk",
-                x86_64: Some(12),
-                aarch64: Some(214),
-            },
-            Self::Cachestat => &SysnoMetadata {
-                name: "cachestat",
-                x86_64: Some(451),
-                aarch64: Some(451),
-            },
-            Self::Capget => &SysnoMetadata {
-                name: "capget",
-                x86_64: Some(125),
-                aarch64: Some(90),
-            },
-            Self::Capset => &SysnoMetadata {
-                name: "capset",
-                x86_64: Some(126),
-                aarch64: Some(91),
-            },
-            Self::Chdir => &SysnoMetadata {
-                name: "chdir",
-                x86_64: Some(80),
-                aarch64: Some(49),
-            },
-            Self::Chmod => &SysnoMetadata {
-                name: "chmod",
-                x86_64: Some(90),
-                aarch64: None,
-            },
-            Self::Chown => &SysnoMetadata {
-                name: "chown",
-                x86_64: Some(92),
-                aarch64: None,
-            },
-            Self::Chroot => &SysnoMetadata {
-                name: "chroot",
-                x86_64: Some(161),
-                aarch64: Some(51),
-            },
-            Self::ClockAdjtime => &SysnoMetadata {
-                name: "clock_adjtime",
-                x86_64: Some(305),
-                aarch64: Some(266),
-            },
-            Self::ClockGetres => &SysnoMetadata {
-                name: "clock_getres",
-                x86_64: Some(229),
-                aarch64: Some(114),
-            },
-            Self::ClockGettime => &SysnoMetadata {
-                name: "clock_gettime",
-                x86_64: Some(228),
-                aarch64: Some(113),
-            },
-            Self::ClockNanosleep => &SysnoMetadata {
-                name: "clock_nanosleep",
-                x86_64: Some(230),
-                aarch64: Some(115),
-            },
-            Self::ClockSettime => &SysnoMetadata {
-                name: "clock_settime",
-                x86_64: Some(227),
-                aarch64: Some(112),
-            },
-            Self::Clone => &SysnoMetadata {
-                name: "clone",
-                x86_64: Some(56),
-                aarch64: Some(220),
-            },
-            Self::Clone3 => &SysnoMetadata {
-                name: "clone3",
-                x86_64: Some(435),
-                aarch64: Some(435),
-            },
-            Self::Close => &SysnoMetadata {
-                name: "close",
-                x86_64: Some(3),
-                aarch64: Some(57),
-            },
-            Self::CloseRange => &SysnoMetadata {
-                name: "close_range",
-                x86_64: Some(436),
-                aarch64: Some(436),
-            },
-            Self::CopyFileRange => &SysnoMetadata {
-                name: "copy_file_range",
-                x86_64: Some(326),
-                aarch64: Some(285),
-            },
-            Self::Creat => &SysnoMetadata {
-                name: "creat",
-                x86_64: Some(85),
-                aarch64: None,
-            },
-            Self::DeleteModule => &SysnoMetadata {
-                name: "delete_module",
-                x86_64: Some(176),
-                aarch64: Some(106),
-            },
-            Self::Dup => &SysnoMetadata {
-                name: "dup",
-                x86_64: Some(32),
-                aarch64: Some(23),
-            },
-            Self::Dup2 => &SysnoMetadata {
-                name: "dup2",
-                x86_64: Some(33),
-                aarch64: None,
-            },
-            Self::Dup3 => &SysnoMetadata {
-                name: "dup3",
-                x86_64: Some(292),
-                aarch64: Some(24),
-            },
-            Self::EpollCreate => &SysnoMetadata {
-                name: "epoll_create",
-                x86_64: Some(213),
-                aarch64: None,
-            },
-            Self::EpollCreate1 => &SysnoMetadata {
-                name: "epoll_create1",
-                x86_64: Some(291),
-                aarch64: Some(20),
-            },
-            Self::EpollCtl => &SysnoMetadata {
-                name: "epoll_ctl",
-                x86_64: Some(233),
-                aarch64: Some(21),
-            },
-            Self::EpollPwait => &SysnoMetadata {
-                name: "epoll_pwait",
-                x86_64: Some(281),
-                aarch64: Some(22),
-            },
-            Self::EpollPwait2 => &SysnoMetadata {
-                name: "epoll_pwait2",
-                x86_64: Some(441),
-                aarch64: Some(441),
-            },
-            Self::EpollWait => &SysnoMetadata {
-                name: "epoll_wait",
-                x86_64: Some(232),
-                aarch64: None,
-            },
-            Self::Eventfd => &SysnoMetadata {
-                name: "eventfd",
-                x86_64: Some(284),
-                aarch64: None,
-            },
-            Self::Eventfd2 => &SysnoMetadata {
-                name: "eventfd2",
-                x86_64: Some(290),
-                aarch64: Some(19),
-            },
-            Self::Exit => &SysnoMetadata {
-                name: "exit",
-                x86_64: Some(60),
-                aarch64: Some(93),
-            },
-            Self::ExitGroup => &SysnoMetadata {
-                name: "exit_group",
-                x86_64: Some(231),
-                aarch64: Some(94),
-            },
-            Self::Faccessat => &SysnoMetadata {
-                name: "faccessat",
-                x86_64: Some(269),
-                aarch64: Some(48),
-            },
-            Self::Faccessat2 => &SysnoMetadata {
-                name: "faccessat2",
-                x86_64: Some(439),
-                aarch64: Some(439),
-            },
-            Self::Fadvise64 => &SysnoMetadata {
-                name: "fadvise64",
-                x86_64: Some(221),
-                aarch64: Some(223),
-            },
-            Self::Fallocate => &SysnoMetadata {
-                name: "fallocate",
-                x86_64: Some(285),
-                aarch64: Some(47),
-            },
-            Self::Fchdir => &SysnoMetadata {
-                name: "fchdir",
-                x86_64: Some(81),
-                aarch64: Some(50),
-            },
-            Self::Fchmod => &SysnoMetadata {
-                name: "fchmod",
-                x86_64: Some(91),
-                aarch64: Some(52),
-            },
-            Self::Fchmodat => &SysnoMetadata {
-                name: "fchmodat",
-                x86_64: Some(268),
-                aarch64: Some(53),
-            },
-            Self::Fchown => &SysnoMetadata {
-                name: "fchown",
-                x86_64: Some(93),
-                aarch64: Some(55),
-            },
-            Self::Fchownat => &SysnoMetadata {
-                name: "fchownat",
-                x86_64: Some(260),
-                aarch64: Some(54),
-            },
-            Self::Fcntl => &SysnoMetadata {
-                name: "fcntl",
-                x86_64: Some(72),
-                aarch64: Some(25),
-            },
-            Self::Fdatasync => &SysnoMetadata {
-                name: "fdatasync",
-                x86_64: Some(75),
-                aarch64: Some(83),
-            },
-            Self::FinitModule => &SysnoMetadata {
-                name: "finit_module",
-                x86_64: Some(313),
-                aarch64: Some(273),
-            },
-            Self::Flock => &SysnoMetadata {
-                name: "flock",
-                x86_64: Some(73),
-                aarch64: Some(32),
-            },
-            Self::Fstat => &SysnoMetadata {
-                name: "fstat",
-                x86_64: Some(5),
-                aarch64: Some(80),
-            },
-            Self::Fstatfs => &SysnoMetadata {
-                name: "fstatfs",
-                x86_64: Some(138),
-                aarch64: Some(44),
-            },
-            Self::Fsync => &SysnoMetadata {
-                name: "fsync",
-                x86_64: Some(74),
-                aarch64: Some(82),
-            },
-            Self::Ftruncate => &SysnoMetadata {
-                name: "ftruncate",
-                x86_64: Some(77),
-                aarch64: Some(46),
-            },
-            Self::Futimesat => &SysnoMetadata {
-                name: "futimesat",
-                x86_64: Some(261),
-                aarch64: None,
-            },
-            Self::GetMempolicy => &SysnoMetadata {
-                name: "get_mempolicy",
-                x86_64: Some(239),
-                aarch64: Some(236),
-            },
-            Self::GetThreadArea => &SysnoMetadata {
-                name: "get_thread_area",
-                x86_64: Some(211),
-                aarch64: None,
-            },
-            Self::Getcwd => &SysnoMetadata {
-                name: "getcwd",
-                x86_64: Some(79),
-                aarch64: Some(17),
-            },
-            Self::Getdents => &SysnoMetadata {
-                name: "getdents",
-                x86_64: Some(78),
-                aarch64: None,
-            },
-            Self::Getdents64 => &SysnoMetadata {
-                name: "getdents64",
-                x86_64: Some(217),
-                aarch64: Some(61),
-            },
-            Self::Getegid => &SysnoMetadata {
-                name: "getegid",
-                x86_64: Some(108),
-                aarch64: Some(177),
-            },
-            Self::Geteuid => &SysnoMetadata {
-                name: "geteuid",
-                x86_64: Some(107),
-                aarch64: Some(175),
-            },
-            Self::Getgid => &SysnoMetadata {
-                name: "getgid",
-                x86_64: Some(104),
-                aarch64: Some(176),
-            },
-            Self::Getgroups => &SysnoMetadata {
-                name: "getgroups",
-                x86_64: Some(115),
-                aarch64: Some(158),
-            },
-            Self::Getitimer => &SysnoMetadata {
-                name: "getitimer",
-                x86_64: Some(36),
-                aarch64: Some(102),
-            },
-            Self::Getpgid => &SysnoMetadata {
-                name: "getpgid",
-                x86_64: Some(121),
-                aarch64: Some(155),
-            },
-            Self::Getpgrp => &SysnoMetadata {
-                name: "getpgrp",
-                x86_64: Some(111),
-                aarch64: None,
-            },
-            Self::Getpid => &SysnoMetadata {
-                name: "getpid",
-                x86_64: Some(39),
-                aarch64: Some(172),
-            },
-            Self::Getpriority => &SysnoMetadata {
-                name: "getpriority",
-                x86_64: Some(140),
-                aarch64: Some(141),
-            },
-            Self::Getrandom => &SysnoMetadata {
-                name: "getrandom",
-                x86_64: Some(318),
-                aarch64: Some(278),
-            },
-            Self::Getresgid => &SysnoMetadata {
-                name: "getresgid",
-                x86_64: Some(120),
-                aarch64: Some(150),
-            },
-            Self::Getresuid => &SysnoMetadata {
-                name: "getresuid",
-                x86_64: Some(118),
-                aarch64: Some(148),
-            },
-            Self::Getrlimit => &SysnoMetadata {
-                name: "getrlimit",
-                x86_64: Some(97),
-                aarch64: Some(163),
-            },
-            Self::Getrusage => &SysnoMetadata {
-                name: "getrusage",
-                x86_64: Some(98),
-                aarch64: Some(165),
-            },
-            Self::Gettid => &SysnoMetadata {
-                name: "gettid",
-                x86_64: Some(186),
-                aarch64: Some(178),
-            },
-            Self::Gettimeofday => &SysnoMetadata {
-                name: "gettimeofday",
-                x86_64: Some(96),
-                aarch64: Some(169),
-            },
-            Self::Getuid => &SysnoMetadata {
-                name: "getuid",
-                x86_64: Some(102),
-                aarch64: Some(174),
-            },
-            Self::InitModule => &SysnoMetadata {
-                name: "init_module",
-                x86_64: Some(175),
-                aarch64: Some(105),
-            },
-            Self::Ioctl => &SysnoMetadata {
-                name: "ioctl",
-                x86_64: Some(16),
-                aarch64: Some(29),
-            },
-            Self::Ioperm => &SysnoMetadata {
-                name: "ioperm",
-                x86_64: Some(173),
-                aarch64: None,
-            },
-            Self::Iopl => &SysnoMetadata {
-                name: "iopl",
-                x86_64: Some(172),
-                aarch64: None,
-            },
-            Self::IoprioGet => &SysnoMetadata {
-                name: "ioprio_get",
-                x86_64: Some(252),
-                aarch64: Some(31),
-            },
-            Self::IoprioSet => &SysnoMetadata {
-                name: "ioprio_set",
-                x86_64: Some(251),
-                aarch64: Some(30),
-            },
-            Self::Kcmp => &SysnoMetadata {
-                name: "kcmp",
-                x86_64: Some(312),
-                aarch64: Some(272),
-            },
-            Self::KexecLoad => &SysnoMetadata {
-                name: "kexec_load",
-                x86_64: Some(246),
-                aarch64: Some(104),
-            },
-            Self::Kill => &SysnoMetadata {
-                name: "kill",
-                x86_64: Some(62),
-                aarch64: Some(129),
-            },
-            Self::Lchown => &SysnoMetadata {
-                name: "lchown",
-                x86_64: Some(94),
-                aarch64: None,
-            },
-            Self::Link => &SysnoMetadata {
-                name: "link",
-                x86_64: Some(86),
-                aarch64: None,
-            },
-            Self::Linkat => &SysnoMetadata {
-                name: "linkat",
-                x86_64: Some(265),
-                aarch64: Some(37),
-            },
-            Self::LookupDcookie => &SysnoMetadata {
-                name: "lookup_dcookie",
-                x86_64: Some(212),
-                aarch64: Some(18),
-            },
-            Self::Lseek => &SysnoMetadata {
-                name: "lseek",
-                x86_64: Some(8),
-                aarch64: Some(62),
-            },
-            Self::Lstat => &SysnoMetadata {
-                name: "lstat",
-                x86_64: Some(6),
-                aarch64: None,
-            },
-            Self::Madvise => &SysnoMetadata {
-                name: "madvise",
-                x86_64: Some(28),
-                aarch64: Some(233),
-            },
-            Self::MapShadowStack => &SysnoMetadata {
-                name: "map_shadow_stack",
-                x86_64: Some(453),
-                aarch64: Some(453),
-            },
-            Self::Mbind => &SysnoMetadata {
-                name: "mbind",
-                x86_64: Some(237),
-                aarch64: Some(235),
-            },
-            Self::Membarrier => &SysnoMetadata {
-                name: "membarrier",
-                x86_64: Some(324),
-                aarch64: Some(283),
-            },
-            Self::MemfdCreate => &SysnoMetadata {
-                name: "memfd_create",
-                x86_64: Some(319),
-                aarch64: Some(279),
-            },
-            Self::MemfdSecret => &SysnoMetadata {
-                name: "memfd_secret",
-                x86_64: Some(447),
-                aarch64: Some(447),
-            },
-            Self::MigratePages => &SysnoMetadata {
-                name: "migrate_pages",
-                x86_64: Some(256),
-                aarch64: Some(238),
-            },
-            Self::Mincore => &SysnoMetadata {
-                name: "mincore",
-                x86_64: Some(27),
-                aarch64: Some(232),
-            },
-            Self::Mkdir => &SysnoMetadata {
-                name: "mkdir",
-                x86_64: Some(83),
-                aarch64: None,
-            },
-            Self::Mkdirat => &SysnoMetadata {
-                name: "mkdirat",
-                x86_64: Some(258),
-                aarch64: Some(34),
-            },
-            Self::Mknod => &SysnoMetadata {
-                name: "mknod",
-                x86_64: Some(133),
-                aarch64: None,
-            },
-            Self::Mknodat => &SysnoMetadata {
-                name: "mknodat",
-                x86_64: Some(259),
-                aarch64: Some(33),
-            },
-            Self::Mlock => &SysnoMetadata {
-                name: "mlock",
-                x86_64: Some(149),
-                aarch64: Some(228),
-            },
-            Self::Mlock2 => &SysnoMetadata {
-                name: "mlock2",
-                x86_64: Some(325),
-                aarch64: Some(284),
-            },
-            Self::Mlockall => &SysnoMetadata {
-                name: "mlockall",
-                x86_64: Some(151),
-                aarch64: Some(230),
-            },
-            Self::Mmap => &SysnoMetadata {
-                name: "mmap",
-                x86_64: Some(9),
-                aarch64: Some(222),
-            },
-            Self::ModifyLdt => &SysnoMetadata {
-                name: "modify_ldt",
-                x86_64: Some(154),
-                aarch64: None,
-            },
-            Self::MovePages => &SysnoMetadata {
-                name: "move_pages",
-                x86_64: Some(279),
-                aarch64: Some(239),
-            },
-            Self::Mprotect => &SysnoMetadata {
-                name: "mprotect",
-                x86_64: Some(10),
-                aarch64: Some(226),
-            },
-            Self::MqGetsetattr => &SysnoMetadata {
-                name: "mq_getsetattr",
-                x86_64: Some(245),
-                aarch64: Some(185),
-            },
-            Self::MqNotify => &SysnoMetadata {
-                name: "mq_notify",
-                x86_64: Some(244),
-                aarch64: Some(184),
-            },
-            Self::MqOpen => &SysnoMetadata {
-                name: "mq_open",
-                x86_64: Some(240),
-                aarch64: Some(180),
-            },
-            Self::MqTimedreceive => &SysnoMetadata {
-                name: "mq_timedreceive",
-                x86_64: Some(243),
-                aarch64: Some(183),
-            },
-            Self::MqTimedsend => &SysnoMetadata {
-                name: "mq_timedsend",
-                x86_64: Some(242),
-                aarch64: Some(182),
-            },
-            Self::MqUnlink => &SysnoMetadata {
-                name: "mq_unlink",
-                x86_64: Some(241),
-                aarch64: Some(181),
-            },
-            Self::Mremap => &SysnoMetadata {
-                name: "mremap",
-                x86_64: Some(25),
-                aarch64: Some(216),
-            },
-            Self::Msync => &SysnoMetadata {
-                name: "msync",
-                x86_64: Some(26),
-                aarch64: Some(227),
-            },
-            Self::Munlock => &SysnoMetadata {
-                name: "munlock",
-                x86_64: Some(150),
-                aarch64: Some(229),
-            },
-            Self::Munlockall => &SysnoMetadata {
-                name: "munlockall",
-                x86_64: Some(152),
-                aarch64: Some(231),
-            },
-            Self::Munmap => &SysnoMetadata {
-                name: "munmap",
-                x86_64: Some(11),
-                aarch64: Some(215),
-            },
-            Self::NameToHandleAt => &SysnoMetadata {
-                name: "name_to_handle_at",
-                x86_64: Some(303),
-                aarch64: Some(264),
-            },
-            Self::Nanosleep => &SysnoMetadata {
-                name: "nanosleep",
-                x86_64: Some(35),
-                aarch64: Some(101),
-            },
-            Self::Newfstatat => &SysnoMetadata {
-                name: "newfstatat",
-                x86_64: Some(262),
-                aarch64: Some(79),
-            },
-            Self::Open => &SysnoMetadata {
-                name: "open",
-                x86_64: Some(2),
-                aarch64: None,
-            },
-            Self::OpenByHandleAt => &SysnoMetadata {
-                name: "open_by_handle_at",
-                x86_64: Some(304),
-                aarch64: Some(265),
-            },
-            Self::Openat => &SysnoMetadata {
-                name: "openat",
-                x86_64: Some(257),
-                aarch64: Some(56),
-            },
-            Self::Openat2 => &SysnoMetadata {
-                name: "openat2",
-                x86_64: Some(437),
-                aarch64: Some(437),
-            },
-            Self::Pause => &SysnoMetadata {
-                name: "pause",
-                x86_64: Some(34),
-                aarch64: None,
-            },
-            Self::Personality => &SysnoMetadata {
-                name: "personality",
-                x86_64: Some(135),
-                aarch64: Some(92),
-            },
-            Self::PidfdGetfd => &SysnoMetadata {
-                name: "pidfd_getfd",
-                x86_64: Some(438),
-                aarch64: Some(438),
-            },
-            Self::PidfdOpen => &SysnoMetadata {
-                name: "pidfd_open",
-                x86_64: Some(434),
-                aarch64: Some(434),
-            },
-            Self::PidfdSendSignal => &SysnoMetadata {
-                name: "pidfd_send_signal",
-                x86_64: Some(424),
-                aarch64: Some(424),
-            },
-            Self::Pipe => &SysnoMetadata {
-                name: "pipe",
-                x86_64: Some(22),
-                aarch64: None,
-            },
-            Self::Pipe2 => &SysnoMetadata {
-                name: "pipe2",
-                x86_64: Some(293),
-                aarch64: Some(59),
-            },
-            Self::PivotRoot => &SysnoMetadata {
-                name: "pivot_root",
-                x86_64: Some(155),
-                aarch64: Some(41),
-            },
-            Self::PkeyAlloc => &SysnoMetadata {
-                name: "pkey_alloc",
-                x86_64: Some(330),
-                aarch64: Some(289),
-            },
-            Self::PkeyFree => &SysnoMetadata {
-                name: "pkey_free",
-                x86_64: Some(331),
-                aarch64: Some(290),
-            },
-            Self::PkeyMprotect => &SysnoMetadata {
-                name: "pkey_mprotect",
-                x86_64: Some(329),
-                aarch64: Some(288),
-            },
-            Self::Poll => &SysnoMetadata {
-                name: "poll",
-                x86_64: Some(7),
-                aarch64: None,
-            },
-            Self::Ppoll => &SysnoMetadata {
-                name: "ppoll",
-                x86_64: Some(271),
-                aarch64: Some(73),
-            },
-            Self::Pread64 => &SysnoMetadata {
-                name: "pread64",
-                x86_64: Some(17),
-                aarch64: Some(67),
-            },
-            Self::Preadv => &SysnoMetadata {
-                name: "preadv",
-                x86_64: Some(295),
-                aarch64: Some(69),
-            },
-            Self::Preadv2 => &SysnoMetadata {
-                name: "preadv2",
-                x86_64: Some(327),
-                aarch64: Some(286),
-            },
-            Self::Prlimit64 => &SysnoMetadata {
-                name: "prlimit64",
-                x86_64: Some(302),
-                aarch64: Some(261),
-            },
-            Self::ProcessMadvise => &SysnoMetadata {
-                name: "process_madvise",
-                x86_64: Some(440),
-                aarch64: Some(440),
-            },
-            Self::ProcessMrelease => &SysnoMetadata {
-                name: "process_mrelease",
-                x86_64: Some(448),
-                aarch64: Some(448),
-            },
-            Self::ProcessVmReadv => &SysnoMetadata {
-                name: "process_vm_readv",
-                x86_64: Some(310),
-                aarch64: Some(270),
-            },
-            Self::ProcessVmWritev => &SysnoMetadata {
-                name: "process_vm_writev",
-                x86_64: Some(311),
-                aarch64: Some(271),
-            },
-            Self::Pselect6 => &SysnoMetadata {
-                name: "pselect6",
-                x86_64: Some(270),
-                aarch64: Some(72),
-            },
-            Self::Ptrace => &SysnoMetadata {
-                name: "ptrace",
-                x86_64: Some(101),
-                aarch64: Some(117),
-            },
-            Self::Pwrite64 => &SysnoMetadata {
-                name: "pwrite64",
-                x86_64: Some(18),
-                aarch64: Some(68),
-            },
-            Self::Pwritev => &SysnoMetadata {
-                name: "pwritev",
-                x86_64: Some(296),
-                aarch64: Some(70),
-            },
-            Self::Pwritev2 => &SysnoMetadata {
-                name: "pwritev2",
-                x86_64: Some(328),
-                aarch64: Some(287),
-            },
-            Self::Read => &SysnoMetadata {
-                name: "read",
-                x86_64: Some(0),
-                aarch64: Some(63),
-            },
-            Self::Readahead => &SysnoMetadata {
-                name: "readahead",
-                x86_64: Some(187),
-                aarch64: Some(213),
-            },
-            Self::Readlink => &SysnoMetadata {
-                name: "readlink",
-                x86_64: Some(89),
-                aarch64: None,
-            },
-            Self::Readlinkat => &SysnoMetadata {
-                name: "readlinkat",
-                x86_64: Some(267),
-                aarch64: Some(78),
-            },
-            Self::Readv => &SysnoMetadata {
-                name: "readv",
-                x86_64: Some(19),
-                aarch64: Some(65),
-            },
-            Self::Reboot => &SysnoMetadata {
-                name: "reboot",
-                x86_64: Some(169),
-                aarch64: Some(142),
-            },
-            Self::RemapFilePages => &SysnoMetadata {
-                name: "remap_file_pages",
-                x86_64: Some(216),
-                aarch64: Some(234),
-            },
-            Self::Rename => &SysnoMetadata {
-                name: "rename",
-                x86_64: Some(82),
-                aarch64: None,
-            },
-            Self::Renameat => &SysnoMetadata {
-                name: "renameat",
-                x86_64: Some(264),
-                aarch64: Some(38),
-            },
-            Self::Renameat2 => &SysnoMetadata {
-                name: "renameat2",
-                x86_64: Some(316),
-                aarch64: Some(276),
-            },
-            Self::RestartSyscall => &SysnoMetadata {
-                name: "restart_syscall",
-                x86_64: Some(219),
-                aarch64: Some(128),
-            },
-            Self::Rmdir => &SysnoMetadata {
-                name: "rmdir",
-                x86_64: Some(84),
-                aarch64: None,
-            },
-            Self::Rseq => &SysnoMetadata {
-                name: "rseq",
-                x86_64: Some(334),
-                aarch64: Some(293),
-            },
-            Self::RtSigaction => &SysnoMetadata {
-                name: "rt_sigaction",
-                x86_64: Some(13),
-                aarch64: Some(134),
-            },
-            Self::RtSigpending => &SysnoMetadata {
-                name: "rt_sigpending",
-                x86_64: Some(127),
-                aarch64: Some(136),
-            },
-            Self::RtSigprocmask => &SysnoMetadata {
-                name: "rt_sigprocmask",
-                x86_64: Some(14),
-                aarch64: Some(135),
-            },
-            Self::RtSigqueueinfo => &SysnoMetadata {
-                name: "rt_sigqueueinfo",
-                x86_64: Some(129),
-                aarch64: Some(138),
-            },
-            Self::RtSigreturn => &SysnoMetadata {
-                name: "rt_sigreturn",
-                x86_64: Some(15),
-                aarch64: Some(139),
-            },
-            Self::RtSigsuspend => &SysnoMetadata {
-                name: "rt_sigsuspend",
-                x86_64: Some(130),
-                aarch64: Some(133),
-            },
-            Self::RtSigtimedwait => &SysnoMetadata {
-                name: "rt_sigtimedwait",
-                x86_64: Some(128),
-                aarch64: Some(137),
-            },
-            Self::RtTgsigqueueinfo => &SysnoMetadata {
-                name: "rt_tgsigqueueinfo",
-                x86_64: Some(297),
-                aarch64: Some(240),
-            },
-            Self::SchedGetaffinity => &SysnoMetadata {
-                name: "sched_getaffinity",
-                x86_64: Some(204),
-                aarch64: Some(123),
-            },
-            Self::SchedGetattr => &SysnoMetadata {
-                name: "sched_getattr",
-                x86_64: Some(315),
-                aarch64: Some(275),
-            },
-            Self::SchedGetparam => &SysnoMetadata {
-                name: "sched_getparam",
-                x86_64: Some(143),
-                aarch64: Some(121),
-            },
-            Self::SchedGetscheduler => &SysnoMetadata {
-                name: "sched_getscheduler",
-                x86_64: Some(145),
-                aarch64: Some(120),
-            },
-            Self::SchedRrGetInterval => &SysnoMetadata {
-                name: "sched_rr_get_interval",
-                x86_64: Some(148),
-                aarch64: Some(127),
-            },
-            Self::SchedSetaffinity => &SysnoMetadata {
-                name: "sched_setaffinity",
-                x86_64: Some(203),
-                aarch64: Some(122),
-            },
-            Self::SchedSetattr => &SysnoMetadata {
-                name: "sched_setattr",
-                x86_64: Some(314),
-                aarch64: Some(274),
-            },
-            Self::SchedSetparam => &SysnoMetadata {
-                name: "sched_setparam",
-                x86_64: Some(142),
-                aarch64: Some(118),
-            },
-            Self::SchedSetscheduler => &SysnoMetadata {
-                name: "sched_setscheduler",
-                x86_64: Some(144),
-                aarch64: Some(119),
-            },
-            Self::SchedYield => &SysnoMetadata {
-                name: "sched_yield",
-                x86_64: Some(24),
-                aarch64: Some(124),
-            },
-            Self::Select => &SysnoMetadata {
-                name: "select",
-                x86_64: Some(23),
-                aarch64: None,
-            },
-            Self::Sendfile => &SysnoMetadata {
-                name: "sendfile",
-                x86_64: Some(40),
-                aarch64: Some(71),
-            },
-            Self::SetMempolicy => &SysnoMetadata {
-                name: "set_mempolicy",
-                x86_64: Some(238),
-                aarch64: Some(237),
-            },
-            Self::SetMempolicyHomeNode => &SysnoMetadata {
-                name: "set_mempolicy_home_node",
-                x86_64: Some(450),
-                aarch64: Some(450),
-            },
-            Self::SetThreadArea => &SysnoMetadata {
-                name: "set_thread_area",
-                x86_64: Some(205),
-                aarch64: None,
-            },
-            Self::SetTidAddress => &SysnoMetadata {
-                name: "set_tid_address",
-                x86_64: Some(218),
-                aarch64: Some(96),
-            },
-            Self::Setdomainname => &SysnoMetadata {
-                name: "setdomainname",
-                x86_64: Some(171),
-                aarch64: Some(162),
-            },
-            Self::Setfsgid => &SysnoMetadata {
-                name: "setfsgid",
-                x86_64: Some(123),
-                aarch64: Some(152),
-            },
-            Self::Setfsuid => &SysnoMetadata {
-                name: "setfsuid",
-                x86_64: Some(122),
-                aarch64: Some(151),
-            },
-            Self::Setgid => &SysnoMetadata {
-                name: "setgid",
-                x86_64: Some(106),
-                aarch64: Some(144),
-            },
-            Self::Setgroups => &SysnoMetadata {
-                name: "setgroups",
-                x86_64: Some(116),
-                aarch64: Some(159),
-            },
-            Self::Sethostname => &SysnoMetadata {
-                name: "sethostname",
-                x86_64: Some(170),
-                aarch64: Some(161),
-            },
-            Self::Setitimer => &SysnoMetadata {
-                name: "setitimer",
-                x86_64: Some(38),
-                aarch64: Some(103),
-            },
-            Self::Setpgid => &SysnoMetadata {
-                name: "setpgid",
-                x86_64: Some(109),
-                aarch64: Some(154),
-            },
-            Self::Setpriority => &SysnoMetadata {
-                name: "setpriority",
-                x86_64: Some(141),
-                aarch64: Some(140),
-            },
-            Self::Setregid => &SysnoMetadata {
-                name: "setregid",
-                x86_64: Some(114),
-                aarch64: Some(143),
-            },
-            Self::Setresgid => &SysnoMetadata {
-                name: "setresgid",
-                x86_64: Some(119),
-                aarch64: Some(149),
-            },
-            Self::Setresuid => &SysnoMetadata {
-                name: "setresuid",
-                x86_64: Some(117),
-                aarch64: Some(147),
-            },
-            Self::Setreuid => &SysnoMetadata {
-                name: "setreuid",
-                x86_64: Some(113),
-                aarch64: Some(145),
-            },
-            Self::Setrlimit => &SysnoMetadata {
-                name: "setrlimit",
-                x86_64: Some(160),
-                aarch64: Some(164),
-            },
-            Self::Settimeofday => &SysnoMetadata {
-                name: "settimeofday",
-                x86_64: Some(164),
-                aarch64: Some(170),
-            },
-            Self::Setuid => &SysnoMetadata {
-                name: "setuid",
-                x86_64: Some(105),
-                aarch64: Some(146),
-            },
-            Self::Sigaltstack => &SysnoMetadata {
-                name: "sigaltstack",
-                x86_64: Some(131),
-                aarch64: Some(132),
-            },
-            Self::Signalfd => &SysnoMetadata {
-                name: "signalfd",
-                x86_64: Some(282),
-                aarch64: None,
-            },
-            Self::Signalfd4 => &SysnoMetadata {
-                name: "signalfd4",
-                x86_64: Some(289),
-                aarch64: Some(74),
-            },
-            Self::Splice => &SysnoMetadata {
-                name: "splice",
-                x86_64: Some(275),
-                aarch64: Some(76),
-            },
-            Self::Stat => &SysnoMetadata {
-                name: "stat",
-                x86_64: Some(4),
-                aarch64: None,
-            },
-            Self::Statfs => &SysnoMetadata {
-                name: "statfs",
-                x86_64: Some(137),
-                aarch64: Some(43),
-            },
-            Self::Statx => &SysnoMetadata {
-                name: "statx",
-                x86_64: Some(332),
-                aarch64: Some(291),
-            },
-            Self::Swapoff => &SysnoMetadata {
-                name: "swapoff",
-                x86_64: Some(168),
-                aarch64: Some(225),
-            },
-            Self::Swapon => &SysnoMetadata {
-                name: "swapon",
-                x86_64: Some(167),
-                aarch64: Some(224),
-            },
-            Self::Symlink => &SysnoMetadata {
-                name: "symlink",
-                x86_64: Some(88),
-                aarch64: None,
-            },
-            Self::Symlinkat => &SysnoMetadata {
-                name: "symlinkat",
-                x86_64: Some(266),
-                aarch64: Some(36),
-            },
-            Self::Sync => &SysnoMetadata {
-                name: "sync",
-                x86_64: Some(162),
-                aarch64: Some(81),
-            },
-            Self::SyncFileRange => &SysnoMetadata {
-                name: "sync_file_range",
-                x86_64: Some(277),
-                aarch64: Some(84),
-            },
-            Self::Syncfs => &SysnoMetadata {
-                name: "syncfs",
-                x86_64: Some(306),
-                aarch64: Some(267),
-            },
-            Self::Sysfs => &SysnoMetadata {
-                name: "sysfs",
-                x86_64: Some(139),
-                aarch64: None,
-            },
-            Self::Sysinfo => &SysnoMetadata {
-                name: "sysinfo",
-                x86_64: Some(99),
-                aarch64: Some(179),
-            },
-            Self::Syslog => &SysnoMetadata {
-                name: "syslog",
-                x86_64: Some(103),
-                aarch64: Some(116),
-            },
-            Self::Tee => &SysnoMetadata {
-                name: "tee",
-                x86_64: Some(276),
-                aarch64: Some(77),
-            },
-            Self::Tgkill => &SysnoMetadata {
-                name: "tgkill",
-                x86_64: Some(234),
-                aarch64: Some(131),
-            },
-            Self::Time => &SysnoMetadata {
-                name: "time",
-                x86_64: Some(201),
-                aarch64: None,
-            },
-            Self::TimerCreate => &SysnoMetadata {
-                name: "timer_create",
-                x86_64: Some(222),
-                aarch64: Some(107),
-            },
-            Self::TimerDelete => &SysnoMetadata {
-                name: "timer_delete",
-                x86_64: Some(226),
-                aarch64: Some(111),
-            },
-            Self::TimerGetoverrun => &SysnoMetadata {
-                name: "timer_getoverrun",
-                x86_64: Some(225),
-                aarch64: Some(109),
-            },
-            Self::TimerGettime => &SysnoMetadata {
-                name: "timer_gettime",
-                x86_64: Some(224),
-                aarch64: Some(108),
-            },
-            Self::TimerSettime => &SysnoMetadata {
-                name: "timer_settime",
-                x86_64: Some(223),
-                aarch64: Some(110),
-            },
-            Self::TimerfdCreate => &SysnoMetadata {
-                name: "timerfd_create",
-                x86_64: Some(283),
-                aarch64: Some(85),
-            },
-            Self::TimerfdGettime => &SysnoMetadata {
-                name: "timerfd_gettime",
-                x86_64: Some(287),
-                aarch64: Some(87),
-            },
-            Self::TimerfdSettime => &SysnoMetadata {
-                name: "timerfd_settime",
-                x86_64: Some(286),
-                aarch64: Some(86),
-            },
-            Self::Times => &SysnoMetadata {
-                name: "times",
-                x86_64: Some(100),
-                aarch64: Some(153),
-            },
-            Self::Tkill => &SysnoMetadata {
-                name: "tkill",
-                x86_64: Some(200),
-                aarch64: Some(130),
-            },
-            Self::Truncate => &SysnoMetadata {
-                name: "truncate",
-                x86_64: Some(76),
-                aarch64: Some(45),
-            },
-            Self::Uname => &SysnoMetadata {
-                name: "uname",
-                x86_64: Some(63),
-                aarch64: Some(160),
-            },
-            Self::Unlink => &SysnoMetadata {
-                name: "unlink",
-                x86_64: Some(87),
-                aarch64: None,
-            },
-            Self::Unlinkat => &SysnoMetadata {
-                name: "unlinkat",
-                x86_64: Some(263),
-                aarch64: Some(35),
-            },
-            Self::Ustat => &SysnoMetadata {
-                name: "ustat",
-                x86_64: Some(136),
-                aarch64: None,
-            },
-            Self::Utime => &SysnoMetadata {
-                name: "utime",
-                x86_64: Some(132),
-                aarch64: None,
-            },
-            Self::Utimensat => &SysnoMetadata {
-                name: "utimensat",
-                x86_64: Some(280),
-                aarch64: Some(88),
-            },
-            Self::Utimes => &SysnoMetadata {
-                name: "utimes",
-                x86_64: Some(235),
-                aarch64: None,
-            },
-            Self::Vmsplice => &SysnoMetadata {
-                name: "vmsplice",
-                x86_64: Some(278),
-                aarch64: Some(75),
-            },
-            Self::Wait4 => &SysnoMetadata {
-                name: "wait4",
-                x86_64: Some(61),
-                aarch64: Some(260),
-            },
-            Self::Waitid => &SysnoMetadata {
-                name: "waitid",
-                x86_64: Some(247),
-                aarch64: Some(95),
-            },
-            Self::Write => &SysnoMetadata {
-                name: "write",
-                x86_64: Some(1),
-                aarch64: Some(64),
-            },
-            Self::Writev => &SysnoMetadata {
-                name: "writev",
-                x86_64: Some(20),
-                aarch64: Some(66),
-            },
+            Self::raw(nr) => SYSNR_MAP.get(&nr).copied().unwrap_or(Self::raw(nr)),
+            other => other,
         }
     }
 
-    pub fn from_name(name: &str) -> Option<Self> {
-        match name {
-            "acct" => Some(Self::Acct),
-            "adjtimex" => Some(Self::Adjtimex),
-            "alarm" => Some(Self::Alarm),
-            "brk" => Some(Self::Brk),
-            "cachestat" => Some(Self::Cachestat),
-            "capget" => Some(Self::Capget),
-            "capset" => Some(Self::Capset),
-            "chdir" => Some(Self::Chdir),
-            "chmod" => Some(Self::Chmod),
-            "chown" => Some(Self::Chown),
-            "chroot" => Some(Self::Chroot),
-            "clock_adjtime" => Some(Self::ClockAdjtime),
-            "clock_getres" => Some(Self::ClockGetres),
-            "clock_gettime" => Some(Self::ClockGettime),
-            "clock_nanosleep" => Some(Self::ClockNanosleep),
-            "clock_settime" => Some(Self::ClockSettime),
-            "clone" => Some(Self::Clone),
-            "clone3" => Some(Self::Clone3),
-            "close" => Some(Self::Close),
-            "close_range" => Some(Self::CloseRange),
-            "copy_file_range" => Some(Self::CopyFileRange),
-            "creat" => Some(Self::Creat),
-            "delete_module" => Some(Self::DeleteModule),
-            "dup" => Some(Self::Dup),
-            "dup2" => Some(Self::Dup2),
-            "dup3" => Some(Self::Dup3),
-            "epoll_create" => Some(Self::EpollCreate),
-            "epoll_create1" => Some(Self::EpollCreate1),
-            "epoll_ctl" => Some(Self::EpollCtl),
-            "epoll_pwait" => Some(Self::EpollPwait),
-            "epoll_pwait2" => Some(Self::EpollPwait2),
-            "epoll_wait" => Some(Self::EpollWait),
-            "eventfd" => Some(Self::Eventfd),
-            "eventfd2" => Some(Self::Eventfd2),
-            "exit" => Some(Self::Exit),
-            "exit_group" => Some(Self::ExitGroup),
-            "faccessat" => Some(Self::Faccessat),
-            "faccessat2" => Some(Self::Faccessat2),
-            "fadvise64" => Some(Self::Fadvise64),
-            "fallocate" => Some(Self::Fallocate),
-            "fchdir" => Some(Self::Fchdir),
-            "fchmod" => Some(Self::Fchmod),
-            "fchmodat" => Some(Self::Fchmodat),
-            "fchown" => Some(Self::Fchown),
-            "fchownat" => Some(Self::Fchownat),
-            "fcntl" => Some(Self::Fcntl),
-            "fdatasync" => Some(Self::Fdatasync),
-            "finit_module" => Some(Self::FinitModule),
-            "flock" => Some(Self::Flock),
-            "fstat" => Some(Self::Fstat),
-            "fstatfs" => Some(Self::Fstatfs),
-            "fsync" => Some(Self::Fsync),
-            "ftruncate" => Some(Self::Ftruncate),
-            "futimesat" => Some(Self::Futimesat),
-            "get_mempolicy" => Some(Self::GetMempolicy),
-            "get_thread_area" => Some(Self::GetThreadArea),
-            "getcwd" => Some(Self::Getcwd),
-            "getdents" => Some(Self::Getdents),
-            "getdents64" => Some(Self::Getdents64),
-            "getegid" => Some(Self::Getegid),
-            "geteuid" => Some(Self::Geteuid),
-            "getgid" => Some(Self::Getgid),
-            "getgroups" => Some(Self::Getgroups),
-            "getitimer" => Some(Self::Getitimer),
-            "getpgid" => Some(Self::Getpgid),
-            "getpgrp" => Some(Self::Getpgrp),
-            "getpid" => Some(Self::Getpid),
-            "getpriority" => Some(Self::Getpriority),
-            "getrandom" => Some(Self::Getrandom),
-            "getresgid" => Some(Self::Getresgid),
-            "getresuid" => Some(Self::Getresuid),
-            "getrlimit" => Some(Self::Getrlimit),
-            "getrusage" => Some(Self::Getrusage),
-            "gettid" => Some(Self::Gettid),
-            "gettimeofday" => Some(Self::Gettimeofday),
-            "getuid" => Some(Self::Getuid),
-            "init_module" => Some(Self::InitModule),
-            "ioctl" => Some(Self::Ioctl),
-            "ioperm" => Some(Self::Ioperm),
-            "iopl" => Some(Self::Iopl),
-            "ioprio_get" => Some(Self::IoprioGet),
-            "ioprio_set" => Some(Self::IoprioSet),
-            "kcmp" => Some(Self::Kcmp),
-            "kexec_load" => Some(Self::KexecLoad),
-            "kill" => Some(Self::Kill),
-            "lchown" => Some(Self::Lchown),
-            "link" => Some(Self::Link),
-            "linkat" => Some(Self::Linkat),
-            "lookup_dcookie" => Some(Self::LookupDcookie),
-            "lseek" => Some(Self::Lseek),
-            "lstat" => Some(Self::Lstat),
-            "madvise" => Some(Self::Madvise),
-            "map_shadow_stack" => Some(Self::MapShadowStack),
-            "mbind" => Some(Self::Mbind),
-            "membarrier" => Some(Self::Membarrier),
-            "memfd_create" => Some(Self::MemfdCreate),
-            "memfd_secret" => Some(Self::MemfdSecret),
-            "migrate_pages" => Some(Self::MigratePages),
-            "mincore" => Some(Self::Mincore),
-            "mkdir" => Some(Self::Mkdir),
-            "mkdirat" => Some(Self::Mkdirat),
-            "mknod" => Some(Self::Mknod),
-            "mknodat" => Some(Self::Mknodat),
-            "mlock" => Some(Self::Mlock),
-            "mlock2" => Some(Self::Mlock2),
-            "mlockall" => Some(Self::Mlockall),
-            "mmap" => Some(Self::Mmap),
-            "modify_ldt" => Some(Self::ModifyLdt),
-            "move_pages" => Some(Self::MovePages),
-            "mprotect" => Some(Self::Mprotect),
-            "mq_getsetattr" => Some(Self::MqGetsetattr),
-            "mq_notify" => Some(Self::MqNotify),
-            "mq_open" => Some(Self::MqOpen),
-            "mq_timedreceive" => Some(Self::MqTimedreceive),
-            "mq_timedsend" => Some(Self::MqTimedsend),
-            "mq_unlink" => Some(Self::MqUnlink),
-            "mremap" => Some(Self::Mremap),
-            "msync" => Some(Self::Msync),
-            "munlock" => Some(Self::Munlock),
-            "munlockall" => Some(Self::Munlockall),
-            "munmap" => Some(Self::Munmap),
-            "name_to_handle_at" => Some(Self::NameToHandleAt),
-            "nanosleep" => Some(Self::Nanosleep),
-            "newfstatat" => Some(Self::Newfstatat),
-            "open" => Some(Self::Open),
-            "open_by_handle_at" => Some(Self::OpenByHandleAt),
-            "openat" => Some(Self::Openat),
-            "openat2" => Some(Self::Openat2),
-            "pause" => Some(Self::Pause),
-            "personality" => Some(Self::Personality),
-            "pidfd_getfd" => Some(Self::PidfdGetfd),
-            "pidfd_open" => Some(Self::PidfdOpen),
-            "pidfd_send_signal" => Some(Self::PidfdSendSignal),
-            "pipe" => Some(Self::Pipe),
-            "pipe2" => Some(Self::Pipe2),
-            "pivot_root" => Some(Self::PivotRoot),
-            "pkey_alloc" => Some(Self::PkeyAlloc),
-            "pkey_free" => Some(Self::PkeyFree),
-            "pkey_mprotect" => Some(Self::PkeyMprotect),
-            "poll" => Some(Self::Poll),
-            "ppoll" => Some(Self::Ppoll),
-            "pread64" => Some(Self::Pread64),
-            "preadv" => Some(Self::Preadv),
-            "preadv2" => Some(Self::Preadv2),
-            "prlimit64" => Some(Self::Prlimit64),
-            "process_madvise" => Some(Self::ProcessMadvise),
-            "process_mrelease" => Some(Self::ProcessMrelease),
-            "process_vm_readv" => Some(Self::ProcessVmReadv),
-            "process_vm_writev" => Some(Self::ProcessVmWritev),
-            "pselect6" => Some(Self::Pselect6),
-            "ptrace" => Some(Self::Ptrace),
-            "pwrite64" => Some(Self::Pwrite64),
-            "pwritev" => Some(Self::Pwritev),
-            "pwritev2" => Some(Self::Pwritev2),
-            "read" => Some(Self::Read),
-            "readahead" => Some(Self::Readahead),
-            "readlink" => Some(Self::Readlink),
-            "readlinkat" => Some(Self::Readlinkat),
-            "readv" => Some(Self::Readv),
-            "reboot" => Some(Self::Reboot),
-            "remap_file_pages" => Some(Self::RemapFilePages),
-            "rename" => Some(Self::Rename),
-            "renameat" => Some(Self::Renameat),
-            "renameat2" => Some(Self::Renameat2),
-            "restart_syscall" => Some(Self::RestartSyscall),
-            "rmdir" => Some(Self::Rmdir),
-            "rseq" => Some(Self::Rseq),
-            "rt_sigaction" => Some(Self::RtSigaction),
-            "rt_sigpending" => Some(Self::RtSigpending),
-            "rt_sigprocmask" => Some(Self::RtSigprocmask),
-            "rt_sigqueueinfo" => Some(Self::RtSigqueueinfo),
-            "rt_sigreturn" => Some(Self::RtSigreturn),
-            "rt_sigsuspend" => Some(Self::RtSigsuspend),
-            "rt_sigtimedwait" => Some(Self::RtSigtimedwait),
-            "rt_tgsigqueueinfo" => Some(Self::RtTgsigqueueinfo),
-            "sched_getaffinity" => Some(Self::SchedGetaffinity),
-            "sched_getattr" => Some(Self::SchedGetattr),
-            "sched_getparam" => Some(Self::SchedGetparam),
-            "sched_getscheduler" => Some(Self::SchedGetscheduler),
-            "sched_rr_get_interval" => Some(Self::SchedRrGetInterval),
-            "sched_setaffinity" => Some(Self::SchedSetaffinity),
-            "sched_setattr" => Some(Self::SchedSetattr),
-            "sched_setparam" => Some(Self::SchedSetparam),
-            "sched_setscheduler" => Some(Self::SchedSetscheduler),
-            "sched_yield" => Some(Self::SchedYield),
-            "select" => Some(Self::Select),
-            "sendfile" => Some(Self::Sendfile),
-            "set_mempolicy" => Some(Self::SetMempolicy),
-            "set_mempolicy_home_node" => Some(Self::SetMempolicyHomeNode),
-            "set_thread_area" => Some(Self::SetThreadArea),
-            "set_tid_address" => Some(Self::SetTidAddress),
-            "setdomainname" => Some(Self::Setdomainname),
-            "setfsgid" => Some(Self::Setfsgid),
-            "setfsuid" => Some(Self::Setfsuid),
-            "setgid" => Some(Self::Setgid),
-            "setgroups" => Some(Self::Setgroups),
-            "sethostname" => Some(Self::Sethostname),
-            "setitimer" => Some(Self::Setitimer),
-            "setpgid" => Some(Self::Setpgid),
-            "setpriority" => Some(Self::Setpriority),
-            "setregid" => Some(Self::Setregid),
-            "setresgid" => Some(Self::Setresgid),
-            "setresuid" => Some(Self::Setresuid),
-            "setreuid" => Some(Self::Setreuid),
-            "setrlimit" => Some(Self::Setrlimit),
-            "settimeofday" => Some(Self::Settimeofday),
-            "setuid" => Some(Self::Setuid),
-            "sigaltstack" => Some(Self::Sigaltstack),
-            "signalfd" => Some(Self::Signalfd),
-            "signalfd4" => Some(Self::Signalfd4),
-            "splice" => Some(Self::Splice),
-            "stat" => Some(Self::Stat),
-            "statfs" => Some(Self::Statfs),
-            "statx" => Some(Self::Statx),
-            "swapoff" => Some(Self::Swapoff),
-            "swapon" => Some(Self::Swapon),
-            "symlink" => Some(Self::Symlink),
-            "symlinkat" => Some(Self::Symlinkat),
-            "sync" => Some(Self::Sync),
-            "sync_file_range" => Some(Self::SyncFileRange),
-            "syncfs" => Some(Self::Syncfs),
-            "sysfs" => Some(Self::Sysfs),
-            "sysinfo" => Some(Self::Sysinfo),
-            "syslog" => Some(Self::Syslog),
-            "tee" => Some(Self::Tee),
-            "tgkill" => Some(Self::Tgkill),
-            "time" => Some(Self::Time),
-            "timer_create" => Some(Self::TimerCreate),
-            "timer_delete" => Some(Self::TimerDelete),
-            "timer_getoverrun" => Some(Self::TimerGetoverrun),
-            "timer_gettime" => Some(Self::TimerGettime),
-            "timer_settime" => Some(Self::TimerSettime),
-            "timerfd_create" => Some(Self::TimerfdCreate),
-            "timerfd_gettime" => Some(Self::TimerfdGettime),
-            "timerfd_settime" => Some(Self::TimerfdSettime),
-            "times" => Some(Self::Times),
-            "tkill" => Some(Self::Tkill),
-            "truncate" => Some(Self::Truncate),
-            "uname" => Some(Self::Uname),
-            "unlink" => Some(Self::Unlink),
-            "unlinkat" => Some(Self::Unlinkat),
-            "ustat" => Some(Self::Ustat),
-            "utime" => Some(Self::Utime),
-            "utimensat" => Some(Self::Utimensat),
-            "utimes" => Some(Self::Utimes),
-            "vmsplice" => Some(Self::Vmsplice),
-            "wait4" => Some(Self::Wait4),
-            "waitid" => Some(Self::Waitid),
-            "write" => Some(Self::Write),
-            "writev" => Some(Self::Writev),
-            _ => None,
+    pub fn from_nr(nr: u64) -> Self {
+        SYSNR_MAP.get(&nr).copied().unwrap_or(Self::raw(nr))
+    }
+}
+
+impl std::fmt::Display for Sysnr {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.canonical() {
+            Self::r#access => write!(f, "access"),
+            Self::r#acct => write!(f, "acct"),
+            Self::r#adjtimex => write!(f, "adjtimex"),
+            Self::r#alarm => write!(f, "alarm"),
+            Self::r#brk => write!(f, "brk"),
+            Self::r#cachestat => write!(f, "cachestat"),
+            Self::r#capget => write!(f, "capget"),
+            Self::r#capset => write!(f, "capset"),
+            Self::r#chdir => write!(f, "chdir"),
+            Self::r#chmod => write!(f, "chmod"),
+            Self::r#chown => write!(f, "chown"),
+            Self::r#chroot => write!(f, "chroot"),
+            Self::r#clock_adjtime => write!(f, "clock_adjtime"),
+            Self::r#clock_getres => write!(f, "clock_getres"),
+            Self::r#clock_gettime => write!(f, "clock_gettime"),
+            Self::r#clock_nanosleep => write!(f, "clock_nanosleep"),
+            Self::r#clock_settime => write!(f, "clock_settime"),
+            Self::r#clone => write!(f, "clone"),
+            Self::r#clone3 => write!(f, "clone3"),
+            Self::r#close => write!(f, "close"),
+            Self::r#close_range => write!(f, "close_range"),
+            Self::r#copy_file_range => write!(f, "copy_file_range"),
+            Self::r#creat => write!(f, "creat"),
+            Self::r#delete_module => write!(f, "delete_module"),
+            Self::r#dup => write!(f, "dup"),
+            Self::r#dup2 => write!(f, "dup2"),
+            Self::r#dup3 => write!(f, "dup3"),
+            Self::r#epoll_create => write!(f, "epoll_create"),
+            Self::r#epoll_create1 => write!(f, "epoll_create1"),
+            Self::r#epoll_ctl => write!(f, "epoll_ctl"),
+            Self::r#epoll_pwait => write!(f, "epoll_pwait"),
+            Self::r#epoll_pwait2 => write!(f, "epoll_pwait2"),
+            Self::r#epoll_wait => write!(f, "epoll_wait"),
+            Self::r#eventfd => write!(f, "eventfd"),
+            Self::r#eventfd2 => write!(f, "eventfd2"),
+            Self::r#exit => write!(f, "exit"),
+            Self::r#exit_group => write!(f, "exit_group"),
+            Self::r#faccessat => write!(f, "faccessat"),
+            Self::r#faccessat2 => write!(f, "faccessat2"),
+            Self::r#fadvise64 => write!(f, "fadvise64"),
+            Self::r#fallocate => write!(f, "fallocate"),
+            Self::r#fchdir => write!(f, "fchdir"),
+            Self::r#fchmod => write!(f, "fchmod"),
+            Self::r#fchmodat => write!(f, "fchmodat"),
+            Self::r#fchown => write!(f, "fchown"),
+            Self::r#fchownat => write!(f, "fchownat"),
+            Self::r#fcntl => write!(f, "fcntl"),
+            Self::r#fdatasync => write!(f, "fdatasync"),
+            Self::r#finit_module => write!(f, "finit_module"),
+            Self::r#flock => write!(f, "flock"),
+            Self::r#fstat => write!(f, "fstat"),
+            Self::r#fstatfs => write!(f, "fstatfs"),
+            Self::r#fsync => write!(f, "fsync"),
+            Self::r#ftruncate => write!(f, "ftruncate"),
+            Self::r#futimesat => write!(f, "futimesat"),
+            Self::r#get_mempolicy => write!(f, "get_mempolicy"),
+            Self::r#get_thread_area => write!(f, "get_thread_area"),
+            Self::r#getcwd => write!(f, "getcwd"),
+            Self::r#getdents => write!(f, "getdents"),
+            Self::r#getdents64 => write!(f, "getdents64"),
+            Self::r#getegid => write!(f, "getegid"),
+            Self::r#geteuid => write!(f, "geteuid"),
+            Self::r#getgid => write!(f, "getgid"),
+            Self::r#getgroups => write!(f, "getgroups"),
+            Self::r#getitimer => write!(f, "getitimer"),
+            Self::r#getpgid => write!(f, "getpgid"),
+            Self::r#getpgrp => write!(f, "getpgrp"),
+            Self::r#getpid => write!(f, "getpid"),
+            Self::r#getpriority => write!(f, "getpriority"),
+            Self::r#getrandom => write!(f, "getrandom"),
+            Self::r#getresgid => write!(f, "getresgid"),
+            Self::r#getresuid => write!(f, "getresuid"),
+            Self::r#getrlimit => write!(f, "getrlimit"),
+            Self::r#getrusage => write!(f, "getrusage"),
+            Self::r#gettid => write!(f, "gettid"),
+            Self::r#gettimeofday => write!(f, "gettimeofday"),
+            Self::r#getuid => write!(f, "getuid"),
+            Self::r#init_module => write!(f, "init_module"),
+            Self::r#ioctl => write!(f, "ioctl"),
+            Self::r#ioperm => write!(f, "ioperm"),
+            Self::r#iopl => write!(f, "iopl"),
+            Self::r#ioprio_get => write!(f, "ioprio_get"),
+            Self::r#ioprio_set => write!(f, "ioprio_set"),
+            Self::r#kcmp => write!(f, "kcmp"),
+            Self::r#kexec_load => write!(f, "kexec_load"),
+            Self::r#kill => write!(f, "kill"),
+            Self::r#lchown => write!(f, "lchown"),
+            Self::r#link => write!(f, "link"),
+            Self::r#linkat => write!(f, "linkat"),
+            Self::r#lookup_dcookie => write!(f, "lookup_dcookie"),
+            Self::r#lseek => write!(f, "lseek"),
+            Self::r#lstat => write!(f, "lstat"),
+            Self::r#madvise => write!(f, "madvise"),
+            Self::r#map_shadow_stack => write!(f, "map_shadow_stack"),
+            Self::r#mbind => write!(f, "mbind"),
+            Self::r#membarrier => write!(f, "membarrier"),
+            Self::r#memfd_create => write!(f, "memfd_create"),
+            Self::r#memfd_secret => write!(f, "memfd_secret"),
+            Self::r#migrate_pages => write!(f, "migrate_pages"),
+            Self::r#mincore => write!(f, "mincore"),
+            Self::r#mkdir => write!(f, "mkdir"),
+            Self::r#mkdirat => write!(f, "mkdirat"),
+            Self::r#mknod => write!(f, "mknod"),
+            Self::r#mknodat => write!(f, "mknodat"),
+            Self::r#mlock => write!(f, "mlock"),
+            Self::r#mlock2 => write!(f, "mlock2"),
+            Self::r#mlockall => write!(f, "mlockall"),
+            Self::r#mmap => write!(f, "mmap"),
+            Self::r#modify_ldt => write!(f, "modify_ldt"),
+            Self::r#move_pages => write!(f, "move_pages"),
+            Self::r#mprotect => write!(f, "mprotect"),
+            Self::r#mq_getsetattr => write!(f, "mq_getsetattr"),
+            Self::r#mq_notify => write!(f, "mq_notify"),
+            Self::r#mq_open => write!(f, "mq_open"),
+            Self::r#mq_timedreceive => write!(f, "mq_timedreceive"),
+            Self::r#mq_timedsend => write!(f, "mq_timedsend"),
+            Self::r#mq_unlink => write!(f, "mq_unlink"),
+            Self::r#mremap => write!(f, "mremap"),
+            Self::r#msync => write!(f, "msync"),
+            Self::r#munlock => write!(f, "munlock"),
+            Self::r#munlockall => write!(f, "munlockall"),
+            Self::r#munmap => write!(f, "munmap"),
+            Self::r#name_to_handle_at => write!(f, "name_to_handle_at"),
+            Self::r#nanosleep => write!(f, "nanosleep"),
+            Self::r#newfstatat => write!(f, "newfstatat"),
+            Self::r#open => write!(f, "open"),
+            Self::r#open_by_handle_at => write!(f, "open_by_handle_at"),
+            Self::r#openat => write!(f, "openat"),
+            Self::r#openat2 => write!(f, "openat2"),
+            Self::r#pause => write!(f, "pause"),
+            Self::r#personality => write!(f, "personality"),
+            Self::r#pidfd_getfd => write!(f, "pidfd_getfd"),
+            Self::r#pidfd_open => write!(f, "pidfd_open"),
+            Self::r#pidfd_send_signal => write!(f, "pidfd_send_signal"),
+            Self::r#pipe => write!(f, "pipe"),
+            Self::r#pipe2 => write!(f, "pipe2"),
+            Self::r#pivot_root => write!(f, "pivot_root"),
+            Self::r#pkey_alloc => write!(f, "pkey_alloc"),
+            Self::r#pkey_free => write!(f, "pkey_free"),
+            Self::r#pkey_mprotect => write!(f, "pkey_mprotect"),
+            Self::r#poll => write!(f, "poll"),
+            Self::r#ppoll => write!(f, "ppoll"),
+            Self::r#pread64 => write!(f, "pread64"),
+            Self::r#preadv => write!(f, "preadv"),
+            Self::r#preadv2 => write!(f, "preadv2"),
+            Self::r#prlimit64 => write!(f, "prlimit64"),
+            Self::r#process_madvise => write!(f, "process_madvise"),
+            Self::r#process_mrelease => write!(f, "process_mrelease"),
+            Self::r#process_vm_readv => write!(f, "process_vm_readv"),
+            Self::r#process_vm_writev => write!(f, "process_vm_writev"),
+            Self::r#pselect6 => write!(f, "pselect6"),
+            Self::r#ptrace => write!(f, "ptrace"),
+            Self::r#pwrite64 => write!(f, "pwrite64"),
+            Self::r#pwritev => write!(f, "pwritev"),
+            Self::r#pwritev2 => write!(f, "pwritev2"),
+            Self::r#read => write!(f, "read"),
+            Self::r#readahead => write!(f, "readahead"),
+            Self::r#readlink => write!(f, "readlink"),
+            Self::r#readlinkat => write!(f, "readlinkat"),
+            Self::r#readv => write!(f, "readv"),
+            Self::r#reboot => write!(f, "reboot"),
+            Self::r#remap_file_pages => write!(f, "remap_file_pages"),
+            Self::r#rename => write!(f, "rename"),
+            Self::r#renameat => write!(f, "renameat"),
+            Self::r#renameat2 => write!(f, "renameat2"),
+            Self::r#restart_syscall => write!(f, "restart_syscall"),
+            Self::r#rmdir => write!(f, "rmdir"),
+            Self::r#rseq => write!(f, "rseq"),
+            Self::r#rt_sigaction => write!(f, "rt_sigaction"),
+            Self::r#rt_sigpending => write!(f, "rt_sigpending"),
+            Self::r#rt_sigprocmask => write!(f, "rt_sigprocmask"),
+            Self::r#rt_sigqueueinfo => write!(f, "rt_sigqueueinfo"),
+            Self::r#rt_sigreturn => write!(f, "rt_sigreturn"),
+            Self::r#rt_sigsuspend => write!(f, "rt_sigsuspend"),
+            Self::r#rt_sigtimedwait => write!(f, "rt_sigtimedwait"),
+            Self::r#rt_tgsigqueueinfo => write!(f, "rt_tgsigqueueinfo"),
+            Self::r#sched_getaffinity => write!(f, "sched_getaffinity"),
+            Self::r#sched_getattr => write!(f, "sched_getattr"),
+            Self::r#sched_getparam => write!(f, "sched_getparam"),
+            Self::r#sched_getscheduler => write!(f, "sched_getscheduler"),
+            Self::r#sched_rr_get_interval => write!(f, "sched_rr_get_interval"),
+            Self::r#sched_setaffinity => write!(f, "sched_setaffinity"),
+            Self::r#sched_setattr => write!(f, "sched_setattr"),
+            Self::r#sched_setparam => write!(f, "sched_setparam"),
+            Self::r#sched_setscheduler => write!(f, "sched_setscheduler"),
+            Self::r#sched_yield => write!(f, "sched_yield"),
+            Self::r#select => write!(f, "select"),
+            Self::r#sendfile => write!(f, "sendfile"),
+            Self::r#set_mempolicy => write!(f, "set_mempolicy"),
+            Self::r#set_mempolicy_home_node => write!(f, "set_mempolicy_home_node"),
+            Self::r#set_thread_area => write!(f, "set_thread_area"),
+            Self::r#set_tid_address => write!(f, "set_tid_address"),
+            Self::r#setdomainname => write!(f, "setdomainname"),
+            Self::r#setfsgid => write!(f, "setfsgid"),
+            Self::r#setfsuid => write!(f, "setfsuid"),
+            Self::r#setgid => write!(f, "setgid"),
+            Self::r#setgroups => write!(f, "setgroups"),
+            Self::r#sethostname => write!(f, "sethostname"),
+            Self::r#setitimer => write!(f, "setitimer"),
+            Self::r#setpgid => write!(f, "setpgid"),
+            Self::r#setpriority => write!(f, "setpriority"),
+            Self::r#setregid => write!(f, "setregid"),
+            Self::r#setresgid => write!(f, "setresgid"),
+            Self::r#setresuid => write!(f, "setresuid"),
+            Self::r#setreuid => write!(f, "setreuid"),
+            Self::r#setrlimit => write!(f, "setrlimit"),
+            Self::r#settimeofday => write!(f, "settimeofday"),
+            Self::r#setuid => write!(f, "setuid"),
+            Self::r#sigaltstack => write!(f, "sigaltstack"),
+            Self::r#signalfd => write!(f, "signalfd"),
+            Self::r#signalfd4 => write!(f, "signalfd4"),
+            Self::r#splice => write!(f, "splice"),
+            Self::r#stat => write!(f, "stat"),
+            Self::r#statfs => write!(f, "statfs"),
+            Self::r#statx => write!(f, "statx"),
+            Self::r#swapoff => write!(f, "swapoff"),
+            Self::r#swapon => write!(f, "swapon"),
+            Self::r#symlink => write!(f, "symlink"),
+            Self::r#symlinkat => write!(f, "symlinkat"),
+            Self::r#sync => write!(f, "sync"),
+            Self::r#sync_file_range => write!(f, "sync_file_range"),
+            Self::r#syncfs => write!(f, "syncfs"),
+            Self::r#sysfs => write!(f, "sysfs"),
+            Self::r#sysinfo => write!(f, "sysinfo"),
+            Self::r#syslog => write!(f, "syslog"),
+            Self::r#tee => write!(f, "tee"),
+            Self::r#tgkill => write!(f, "tgkill"),
+            Self::r#time => write!(f, "time"),
+            Self::r#timer_create => write!(f, "timer_create"),
+            Self::r#timer_delete => write!(f, "timer_delete"),
+            Self::r#timer_getoverrun => write!(f, "timer_getoverrun"),
+            Self::r#timer_gettime => write!(f, "timer_gettime"),
+            Self::r#timer_settime => write!(f, "timer_settime"),
+            Self::r#timerfd_create => write!(f, "timerfd_create"),
+            Self::r#timerfd_gettime => write!(f, "timerfd_gettime"),
+            Self::r#timerfd_settime => write!(f, "timerfd_settime"),
+            Self::r#times => write!(f, "times"),
+            Self::r#tkill => write!(f, "tkill"),
+            Self::r#truncate => write!(f, "truncate"),
+            Self::r#uname => write!(f, "uname"),
+            Self::r#unlink => write!(f, "unlink"),
+            Self::r#unlinkat => write!(f, "unlinkat"),
+            Self::r#ustat => write!(f, "ustat"),
+            Self::r#utime => write!(f, "utime"),
+            Self::r#utimensat => write!(f, "utimensat"),
+            Self::r#utimes => write!(f, "utimes"),
+            Self::r#vmsplice => write!(f, "vmsplice"),
+            Self::r#wait4 => write!(f, "wait4"),
+            Self::r#waitid => write!(f, "waitid"),
+            Self::r#write => write!(f, "write"),
+            Self::r#writev => write!(f, "writev"),
+            Self::raw(nr) => write!(f, "raw({})", nr),
         }
     }
 }
 
-pub static OPENAT_SYSFS: SyscallDef = SyscallDef {
-    name: "openat$sysfs",
-    args: &[
-        ArgDef {
-            name: "fd",
-            kind: ArgKind::Int,
-        },
-        ArgDef {
-            name: "dir",
-            kind: ArgKind::StructPtr {
-                direction: Direction::In,
-                struct_name: "glob[/sys/**/*:-/sys/power/state",
-            },
-        },
-        ArgDef {
-            name: "flags",
-            kind: ArgKind::Flags {
-                collection: "open_flags",
-            },
-        },
-        ArgDef {
-            name: "mode",
-            kind: ArgKind::Flags {
-                collection: "open_mode",
-            },
-        },
-    ],
-    ret: RetType::Fd,
-};
+impl PartialEq for Sysnr {
+    fn eq(&self, other: &Self) -> bool {
+        let a = self.canonical();
+        let b = other.canonical();
+        core::mem::discriminant(&a) == core::mem::discriminant(&b)
+            && match (&a, &b) {
+                (Self::raw(x), Self::raw(y)) => x == y,
+                _ => true,
+            }
+    }
+}
+
+impl Eq for Sysnr {}
+
+impl std::hash::Hash for Sysnr {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        let c = self.canonical();
+        core::mem::discriminant(&c).hash(state);
+        if let Self::raw(nr) = c {
+            nr.hash(state);
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+pub static SYSNR_MAP: Lazy<HashMap<u64, Sysnr>> = Lazy::new(|| {
+    let mut m = HashMap::new();
+    m.insert(21, Sysnr::r#access);
+    m.insert(163, Sysnr::r#acct);
+    m.insert(159, Sysnr::r#adjtimex);
+    m.insert(37, Sysnr::r#alarm);
+    m.insert(12, Sysnr::r#brk);
+    m.insert(451, Sysnr::r#cachestat);
+    m.insert(125, Sysnr::r#capget);
+    m.insert(126, Sysnr::r#capset);
+    m.insert(80, Sysnr::r#chdir);
+    m.insert(90, Sysnr::r#chmod);
+    m.insert(92, Sysnr::r#chown);
+    m.insert(161, Sysnr::r#chroot);
+    m.insert(305, Sysnr::r#clock_adjtime);
+    m.insert(229, Sysnr::r#clock_getres);
+    m.insert(228, Sysnr::r#clock_gettime);
+    m.insert(230, Sysnr::r#clock_nanosleep);
+    m.insert(227, Sysnr::r#clock_settime);
+    m.insert(56, Sysnr::r#clone);
+    m.insert(435, Sysnr::r#clone3);
+    m.insert(3, Sysnr::r#close);
+    m.insert(436, Sysnr::r#close_range);
+    m.insert(326, Sysnr::r#copy_file_range);
+    m.insert(85, Sysnr::r#creat);
+    m.insert(176, Sysnr::r#delete_module);
+    m.insert(32, Sysnr::r#dup);
+    m.insert(33, Sysnr::r#dup2);
+    m.insert(292, Sysnr::r#dup3);
+    m.insert(213, Sysnr::r#epoll_create);
+    m.insert(291, Sysnr::r#epoll_create1);
+    m.insert(233, Sysnr::r#epoll_ctl);
+    m.insert(281, Sysnr::r#epoll_pwait);
+    m.insert(441, Sysnr::r#epoll_pwait2);
+    m.insert(232, Sysnr::r#epoll_wait);
+    m.insert(284, Sysnr::r#eventfd);
+    m.insert(290, Sysnr::r#eventfd2);
+    m.insert(60, Sysnr::r#exit);
+    m.insert(231, Sysnr::r#exit_group);
+    m.insert(269, Sysnr::r#faccessat);
+    m.insert(439, Sysnr::r#faccessat2);
+    m.insert(221, Sysnr::r#fadvise64);
+    m.insert(285, Sysnr::r#fallocate);
+    m.insert(81, Sysnr::r#fchdir);
+    m.insert(91, Sysnr::r#fchmod);
+    m.insert(268, Sysnr::r#fchmodat);
+    m.insert(93, Sysnr::r#fchown);
+    m.insert(260, Sysnr::r#fchownat);
+    m.insert(72, Sysnr::r#fcntl);
+    m.insert(75, Sysnr::r#fdatasync);
+    m.insert(313, Sysnr::r#finit_module);
+    m.insert(73, Sysnr::r#flock);
+    m.insert(5, Sysnr::r#fstat);
+    m.insert(138, Sysnr::r#fstatfs);
+    m.insert(74, Sysnr::r#fsync);
+    m.insert(77, Sysnr::r#ftruncate);
+    m.insert(261, Sysnr::r#futimesat);
+    m.insert(239, Sysnr::r#get_mempolicy);
+    m.insert(211, Sysnr::r#get_thread_area);
+    m.insert(79, Sysnr::r#getcwd);
+    m.insert(78, Sysnr::r#getdents);
+    m.insert(217, Sysnr::r#getdents64);
+    m.insert(108, Sysnr::r#getegid);
+    m.insert(107, Sysnr::r#geteuid);
+    m.insert(104, Sysnr::r#getgid);
+    m.insert(115, Sysnr::r#getgroups);
+    m.insert(36, Sysnr::r#getitimer);
+    m.insert(121, Sysnr::r#getpgid);
+    m.insert(111, Sysnr::r#getpgrp);
+    m.insert(39, Sysnr::r#getpid);
+    m.insert(140, Sysnr::r#getpriority);
+    m.insert(318, Sysnr::r#getrandom);
+    m.insert(120, Sysnr::r#getresgid);
+    m.insert(118, Sysnr::r#getresuid);
+    m.insert(97, Sysnr::r#getrlimit);
+    m.insert(98, Sysnr::r#getrusage);
+    m.insert(186, Sysnr::r#gettid);
+    m.insert(96, Sysnr::r#gettimeofday);
+    m.insert(102, Sysnr::r#getuid);
+    m.insert(175, Sysnr::r#init_module);
+    m.insert(16, Sysnr::r#ioctl);
+    m.insert(173, Sysnr::r#ioperm);
+    m.insert(172, Sysnr::r#iopl);
+    m.insert(252, Sysnr::r#ioprio_get);
+    m.insert(251, Sysnr::r#ioprio_set);
+    m.insert(312, Sysnr::r#kcmp);
+    m.insert(246, Sysnr::r#kexec_load);
+    m.insert(62, Sysnr::r#kill);
+    m.insert(94, Sysnr::r#lchown);
+    m.insert(86, Sysnr::r#link);
+    m.insert(265, Sysnr::r#linkat);
+    m.insert(212, Sysnr::r#lookup_dcookie);
+    m.insert(8, Sysnr::r#lseek);
+    m.insert(6, Sysnr::r#lstat);
+    m.insert(28, Sysnr::r#madvise);
+    m.insert(453, Sysnr::r#map_shadow_stack);
+    m.insert(237, Sysnr::r#mbind);
+    m.insert(324, Sysnr::r#membarrier);
+    m.insert(319, Sysnr::r#memfd_create);
+    m.insert(447, Sysnr::r#memfd_secret);
+    m.insert(256, Sysnr::r#migrate_pages);
+    m.insert(27, Sysnr::r#mincore);
+    m.insert(83, Sysnr::r#mkdir);
+    m.insert(258, Sysnr::r#mkdirat);
+    m.insert(133, Sysnr::r#mknod);
+    m.insert(259, Sysnr::r#mknodat);
+    m.insert(149, Sysnr::r#mlock);
+    m.insert(325, Sysnr::r#mlock2);
+    m.insert(151, Sysnr::r#mlockall);
+    m.insert(9, Sysnr::r#mmap);
+    m.insert(154, Sysnr::r#modify_ldt);
+    m.insert(279, Sysnr::r#move_pages);
+    m.insert(10, Sysnr::r#mprotect);
+    m.insert(245, Sysnr::r#mq_getsetattr);
+    m.insert(244, Sysnr::r#mq_notify);
+    m.insert(240, Sysnr::r#mq_open);
+    m.insert(243, Sysnr::r#mq_timedreceive);
+    m.insert(242, Sysnr::r#mq_timedsend);
+    m.insert(241, Sysnr::r#mq_unlink);
+    m.insert(25, Sysnr::r#mremap);
+    m.insert(26, Sysnr::r#msync);
+    m.insert(150, Sysnr::r#munlock);
+    m.insert(152, Sysnr::r#munlockall);
+    m.insert(11, Sysnr::r#munmap);
+    m.insert(303, Sysnr::r#name_to_handle_at);
+    m.insert(35, Sysnr::r#nanosleep);
+    m.insert(262, Sysnr::r#newfstatat);
+    m.insert(2, Sysnr::r#open);
+    m.insert(304, Sysnr::r#open_by_handle_at);
+    m.insert(257, Sysnr::r#openat);
+    m.insert(437, Sysnr::r#openat2);
+    m.insert(34, Sysnr::r#pause);
+    m.insert(135, Sysnr::r#personality);
+    m.insert(438, Sysnr::r#pidfd_getfd);
+    m.insert(434, Sysnr::r#pidfd_open);
+    m.insert(424, Sysnr::r#pidfd_send_signal);
+    m.insert(22, Sysnr::r#pipe);
+    m.insert(293, Sysnr::r#pipe2);
+    m.insert(155, Sysnr::r#pivot_root);
+    m.insert(330, Sysnr::r#pkey_alloc);
+    m.insert(331, Sysnr::r#pkey_free);
+    m.insert(329, Sysnr::r#pkey_mprotect);
+    m.insert(7, Sysnr::r#poll);
+    m.insert(271, Sysnr::r#ppoll);
+    m.insert(17, Sysnr::r#pread64);
+    m.insert(295, Sysnr::r#preadv);
+    m.insert(327, Sysnr::r#preadv2);
+    m.insert(302, Sysnr::r#prlimit64);
+    m.insert(440, Sysnr::r#process_madvise);
+    m.insert(448, Sysnr::r#process_mrelease);
+    m.insert(310, Sysnr::r#process_vm_readv);
+    m.insert(311, Sysnr::r#process_vm_writev);
+    m.insert(270, Sysnr::r#pselect6);
+    m.insert(101, Sysnr::r#ptrace);
+    m.insert(18, Sysnr::r#pwrite64);
+    m.insert(296, Sysnr::r#pwritev);
+    m.insert(328, Sysnr::r#pwritev2);
+    m.insert(0, Sysnr::r#read);
+    m.insert(187, Sysnr::r#readahead);
+    m.insert(89, Sysnr::r#readlink);
+    m.insert(267, Sysnr::r#readlinkat);
+    m.insert(19, Sysnr::r#readv);
+    m.insert(169, Sysnr::r#reboot);
+    m.insert(216, Sysnr::r#remap_file_pages);
+    m.insert(82, Sysnr::r#rename);
+    m.insert(264, Sysnr::r#renameat);
+    m.insert(316, Sysnr::r#renameat2);
+    m.insert(219, Sysnr::r#restart_syscall);
+    m.insert(84, Sysnr::r#rmdir);
+    m.insert(334, Sysnr::r#rseq);
+    m.insert(13, Sysnr::r#rt_sigaction);
+    m.insert(127, Sysnr::r#rt_sigpending);
+    m.insert(14, Sysnr::r#rt_sigprocmask);
+    m.insert(129, Sysnr::r#rt_sigqueueinfo);
+    m.insert(15, Sysnr::r#rt_sigreturn);
+    m.insert(130, Sysnr::r#rt_sigsuspend);
+    m.insert(128, Sysnr::r#rt_sigtimedwait);
+    m.insert(297, Sysnr::r#rt_tgsigqueueinfo);
+    m.insert(204, Sysnr::r#sched_getaffinity);
+    m.insert(315, Sysnr::r#sched_getattr);
+    m.insert(143, Sysnr::r#sched_getparam);
+    m.insert(145, Sysnr::r#sched_getscheduler);
+    m.insert(148, Sysnr::r#sched_rr_get_interval);
+    m.insert(203, Sysnr::r#sched_setaffinity);
+    m.insert(314, Sysnr::r#sched_setattr);
+    m.insert(142, Sysnr::r#sched_setparam);
+    m.insert(144, Sysnr::r#sched_setscheduler);
+    m.insert(24, Sysnr::r#sched_yield);
+    m.insert(23, Sysnr::r#select);
+    m.insert(40, Sysnr::r#sendfile);
+    m.insert(238, Sysnr::r#set_mempolicy);
+    m.insert(450, Sysnr::r#set_mempolicy_home_node);
+    m.insert(205, Sysnr::r#set_thread_area);
+    m.insert(218, Sysnr::r#set_tid_address);
+    m.insert(171, Sysnr::r#setdomainname);
+    m.insert(123, Sysnr::r#setfsgid);
+    m.insert(122, Sysnr::r#setfsuid);
+    m.insert(106, Sysnr::r#setgid);
+    m.insert(116, Sysnr::r#setgroups);
+    m.insert(170, Sysnr::r#sethostname);
+    m.insert(38, Sysnr::r#setitimer);
+    m.insert(109, Sysnr::r#setpgid);
+    m.insert(141, Sysnr::r#setpriority);
+    m.insert(114, Sysnr::r#setregid);
+    m.insert(119, Sysnr::r#setresgid);
+    m.insert(117, Sysnr::r#setresuid);
+    m.insert(113, Sysnr::r#setreuid);
+    m.insert(160, Sysnr::r#setrlimit);
+    m.insert(164, Sysnr::r#settimeofday);
+    m.insert(105, Sysnr::r#setuid);
+    m.insert(131, Sysnr::r#sigaltstack);
+    m.insert(282, Sysnr::r#signalfd);
+    m.insert(289, Sysnr::r#signalfd4);
+    m.insert(275, Sysnr::r#splice);
+    m.insert(4, Sysnr::r#stat);
+    m.insert(137, Sysnr::r#statfs);
+    m.insert(332, Sysnr::r#statx);
+    m.insert(168, Sysnr::r#swapoff);
+    m.insert(167, Sysnr::r#swapon);
+    m.insert(88, Sysnr::r#symlink);
+    m.insert(266, Sysnr::r#symlinkat);
+    m.insert(162, Sysnr::r#sync);
+    m.insert(277, Sysnr::r#sync_file_range);
+    m.insert(306, Sysnr::r#syncfs);
+    m.insert(139, Sysnr::r#sysfs);
+    m.insert(99, Sysnr::r#sysinfo);
+    m.insert(103, Sysnr::r#syslog);
+    m.insert(276, Sysnr::r#tee);
+    m.insert(234, Sysnr::r#tgkill);
+    m.insert(201, Sysnr::r#time);
+    m.insert(222, Sysnr::r#timer_create);
+    m.insert(226, Sysnr::r#timer_delete);
+    m.insert(225, Sysnr::r#timer_getoverrun);
+    m.insert(224, Sysnr::r#timer_gettime);
+    m.insert(223, Sysnr::r#timer_settime);
+    m.insert(283, Sysnr::r#timerfd_create);
+    m.insert(287, Sysnr::r#timerfd_gettime);
+    m.insert(286, Sysnr::r#timerfd_settime);
+    m.insert(100, Sysnr::r#times);
+    m.insert(200, Sysnr::r#tkill);
+    m.insert(76, Sysnr::r#truncate);
+    m.insert(63, Sysnr::r#uname);
+    m.insert(87, Sysnr::r#unlink);
+    m.insert(263, Sysnr::r#unlinkat);
+    m.insert(136, Sysnr::r#ustat);
+    m.insert(132, Sysnr::r#utime);
+    m.insert(280, Sysnr::r#utimensat);
+    m.insert(235, Sysnr::r#utimes);
+    m.insert(278, Sysnr::r#vmsplice);
+    m.insert(61, Sysnr::r#wait4);
+    m.insert(247, Sysnr::r#waitid);
+    m.insert(1, Sysnr::r#write);
+    m.insert(20, Sysnr::r#writev);
+    m
+});
+
+#[cfg(target_arch = "aarch64")]
+pub static SYSNR_MAP: Lazy<HashMap<u64, Sysnr>> = Lazy::new(|| {
+    let mut m = HashMap::new();
+    m.insert(89, Sysnr::r#acct);
+    m.insert(171, Sysnr::r#adjtimex);
+    m.insert(214, Sysnr::r#brk);
+    m.insert(451, Sysnr::r#cachestat);
+    m.insert(90, Sysnr::r#capget);
+    m.insert(91, Sysnr::r#capset);
+    m.insert(49, Sysnr::r#chdir);
+    m.insert(51, Sysnr::r#chroot);
+    m.insert(266, Sysnr::r#clock_adjtime);
+    m.insert(114, Sysnr::r#clock_getres);
+    m.insert(113, Sysnr::r#clock_gettime);
+    m.insert(115, Sysnr::r#clock_nanosleep);
+    m.insert(112, Sysnr::r#clock_settime);
+    m.insert(220, Sysnr::r#clone);
+    m.insert(435, Sysnr::r#clone3);
+    m.insert(57, Sysnr::r#close);
+    m.insert(436, Sysnr::r#close_range);
+    m.insert(285, Sysnr::r#copy_file_range);
+    m.insert(106, Sysnr::r#delete_module);
+    m.insert(23, Sysnr::r#dup);
+    m.insert(24, Sysnr::r#dup3);
+    m.insert(20, Sysnr::r#epoll_create1);
+    m.insert(21, Sysnr::r#epoll_ctl);
+    m.insert(22, Sysnr::r#epoll_pwait);
+    m.insert(441, Sysnr::r#epoll_pwait2);
+    m.insert(19, Sysnr::r#eventfd2);
+    m.insert(93, Sysnr::r#exit);
+    m.insert(94, Sysnr::r#exit_group);
+    m.insert(48, Sysnr::r#faccessat);
+    m.insert(439, Sysnr::r#faccessat2);
+    m.insert(223, Sysnr::r#fadvise64);
+    m.insert(47, Sysnr::r#fallocate);
+    m.insert(50, Sysnr::r#fchdir);
+    m.insert(52, Sysnr::r#fchmod);
+    m.insert(53, Sysnr::r#fchmodat);
+    m.insert(55, Sysnr::r#fchown);
+    m.insert(54, Sysnr::r#fchownat);
+    m.insert(25, Sysnr::r#fcntl);
+    m.insert(83, Sysnr::r#fdatasync);
+    m.insert(273, Sysnr::r#finit_module);
+    m.insert(32, Sysnr::r#flock);
+    m.insert(80, Sysnr::r#fstat);
+    m.insert(44, Sysnr::r#fstatfs);
+    m.insert(82, Sysnr::r#fsync);
+    m.insert(46, Sysnr::r#ftruncate);
+    m.insert(236, Sysnr::r#get_mempolicy);
+    m.insert(17, Sysnr::r#getcwd);
+    m.insert(61, Sysnr::r#getdents64);
+    m.insert(177, Sysnr::r#getegid);
+    m.insert(175, Sysnr::r#geteuid);
+    m.insert(176, Sysnr::r#getgid);
+    m.insert(158, Sysnr::r#getgroups);
+    m.insert(102, Sysnr::r#getitimer);
+    m.insert(155, Sysnr::r#getpgid);
+    m.insert(172, Sysnr::r#getpid);
+    m.insert(141, Sysnr::r#getpriority);
+    m.insert(278, Sysnr::r#getrandom);
+    m.insert(150, Sysnr::r#getresgid);
+    m.insert(148, Sysnr::r#getresuid);
+    m.insert(163, Sysnr::r#getrlimit);
+    m.insert(165, Sysnr::r#getrusage);
+    m.insert(178, Sysnr::r#gettid);
+    m.insert(169, Sysnr::r#gettimeofday);
+    m.insert(174, Sysnr::r#getuid);
+    m.insert(105, Sysnr::r#init_module);
+    m.insert(29, Sysnr::r#ioctl);
+    m.insert(31, Sysnr::r#ioprio_get);
+    m.insert(30, Sysnr::r#ioprio_set);
+    m.insert(272, Sysnr::r#kcmp);
+    m.insert(104, Sysnr::r#kexec_load);
+    m.insert(129, Sysnr::r#kill);
+    m.insert(37, Sysnr::r#linkat);
+    m.insert(18, Sysnr::r#lookup_dcookie);
+    m.insert(62, Sysnr::r#lseek);
+    m.insert(233, Sysnr::r#madvise);
+    m.insert(453, Sysnr::r#map_shadow_stack);
+    m.insert(235, Sysnr::r#mbind);
+    m.insert(283, Sysnr::r#membarrier);
+    m.insert(279, Sysnr::r#memfd_create);
+    m.insert(447, Sysnr::r#memfd_secret);
+    m.insert(238, Sysnr::r#migrate_pages);
+    m.insert(232, Sysnr::r#mincore);
+    m.insert(34, Sysnr::r#mkdirat);
+    m.insert(33, Sysnr::r#mknodat);
+    m.insert(228, Sysnr::r#mlock);
+    m.insert(284, Sysnr::r#mlock2);
+    m.insert(230, Sysnr::r#mlockall);
+    m.insert(222, Sysnr::r#mmap);
+    m.insert(239, Sysnr::r#move_pages);
+    m.insert(226, Sysnr::r#mprotect);
+    m.insert(185, Sysnr::r#mq_getsetattr);
+    m.insert(184, Sysnr::r#mq_notify);
+    m.insert(180, Sysnr::r#mq_open);
+    m.insert(183, Sysnr::r#mq_timedreceive);
+    m.insert(182, Sysnr::r#mq_timedsend);
+    m.insert(181, Sysnr::r#mq_unlink);
+    m.insert(216, Sysnr::r#mremap);
+    m.insert(227, Sysnr::r#msync);
+    m.insert(229, Sysnr::r#munlock);
+    m.insert(231, Sysnr::r#munlockall);
+    m.insert(215, Sysnr::r#munmap);
+    m.insert(264, Sysnr::r#name_to_handle_at);
+    m.insert(101, Sysnr::r#nanosleep);
+    m.insert(79, Sysnr::r#newfstatat);
+    m.insert(265, Sysnr::r#open_by_handle_at);
+    m.insert(56, Sysnr::r#openat);
+    m.insert(437, Sysnr::r#openat2);
+    m.insert(92, Sysnr::r#personality);
+    m.insert(438, Sysnr::r#pidfd_getfd);
+    m.insert(434, Sysnr::r#pidfd_open);
+    m.insert(424, Sysnr::r#pidfd_send_signal);
+    m.insert(59, Sysnr::r#pipe2);
+    m.insert(41, Sysnr::r#pivot_root);
+    m.insert(289, Sysnr::r#pkey_alloc);
+    m.insert(290, Sysnr::r#pkey_free);
+    m.insert(288, Sysnr::r#pkey_mprotect);
+    m.insert(73, Sysnr::r#ppoll);
+    m.insert(67, Sysnr::r#pread64);
+    m.insert(69, Sysnr::r#preadv);
+    m.insert(286, Sysnr::r#preadv2);
+    m.insert(261, Sysnr::r#prlimit64);
+    m.insert(440, Sysnr::r#process_madvise);
+    m.insert(448, Sysnr::r#process_mrelease);
+    m.insert(270, Sysnr::r#process_vm_readv);
+    m.insert(271, Sysnr::r#process_vm_writev);
+    m.insert(72, Sysnr::r#pselect6);
+    m.insert(117, Sysnr::r#ptrace);
+    m.insert(68, Sysnr::r#pwrite64);
+    m.insert(70, Sysnr::r#pwritev);
+    m.insert(287, Sysnr::r#pwritev2);
+    m.insert(63, Sysnr::r#read);
+    m.insert(213, Sysnr::r#readahead);
+    m.insert(78, Sysnr::r#readlinkat);
+    m.insert(65, Sysnr::r#readv);
+    m.insert(142, Sysnr::r#reboot);
+    m.insert(234, Sysnr::r#remap_file_pages);
+    m.insert(38, Sysnr::r#renameat);
+    m.insert(276, Sysnr::r#renameat2);
+    m.insert(128, Sysnr::r#restart_syscall);
+    m.insert(293, Sysnr::r#rseq);
+    m.insert(134, Sysnr::r#rt_sigaction);
+    m.insert(136, Sysnr::r#rt_sigpending);
+    m.insert(135, Sysnr::r#rt_sigprocmask);
+    m.insert(138, Sysnr::r#rt_sigqueueinfo);
+    m.insert(139, Sysnr::r#rt_sigreturn);
+    m.insert(133, Sysnr::r#rt_sigsuspend);
+    m.insert(137, Sysnr::r#rt_sigtimedwait);
+    m.insert(240, Sysnr::r#rt_tgsigqueueinfo);
+    m.insert(123, Sysnr::r#sched_getaffinity);
+    m.insert(275, Sysnr::r#sched_getattr);
+    m.insert(121, Sysnr::r#sched_getparam);
+    m.insert(120, Sysnr::r#sched_getscheduler);
+    m.insert(127, Sysnr::r#sched_rr_get_interval);
+    m.insert(122, Sysnr::r#sched_setaffinity);
+    m.insert(274, Sysnr::r#sched_setattr);
+    m.insert(118, Sysnr::r#sched_setparam);
+    m.insert(119, Sysnr::r#sched_setscheduler);
+    m.insert(124, Sysnr::r#sched_yield);
+    m.insert(71, Sysnr::r#sendfile);
+    m.insert(237, Sysnr::r#set_mempolicy);
+    m.insert(450, Sysnr::r#set_mempolicy_home_node);
+    m.insert(96, Sysnr::r#set_tid_address);
+    m.insert(162, Sysnr::r#setdomainname);
+    m.insert(152, Sysnr::r#setfsgid);
+    m.insert(151, Sysnr::r#setfsuid);
+    m.insert(144, Sysnr::r#setgid);
+    m.insert(159, Sysnr::r#setgroups);
+    m.insert(161, Sysnr::r#sethostname);
+    m.insert(103, Sysnr::r#setitimer);
+    m.insert(154, Sysnr::r#setpgid);
+    m.insert(140, Sysnr::r#setpriority);
+    m.insert(143, Sysnr::r#setregid);
+    m.insert(149, Sysnr::r#setresgid);
+    m.insert(147, Sysnr::r#setresuid);
+    m.insert(145, Sysnr::r#setreuid);
+    m.insert(164, Sysnr::r#setrlimit);
+    m.insert(170, Sysnr::r#settimeofday);
+    m.insert(146, Sysnr::r#setuid);
+    m.insert(132, Sysnr::r#sigaltstack);
+    m.insert(74, Sysnr::r#signalfd4);
+    m.insert(76, Sysnr::r#splice);
+    m.insert(43, Sysnr::r#statfs);
+    m.insert(291, Sysnr::r#statx);
+    m.insert(225, Sysnr::r#swapoff);
+    m.insert(224, Sysnr::r#swapon);
+    m.insert(36, Sysnr::r#symlinkat);
+    m.insert(81, Sysnr::r#sync);
+    m.insert(84, Sysnr::r#sync_file_range);
+    m.insert(267, Sysnr::r#syncfs);
+    m.insert(179, Sysnr::r#sysinfo);
+    m.insert(116, Sysnr::r#syslog);
+    m.insert(77, Sysnr::r#tee);
+    m.insert(131, Sysnr::r#tgkill);
+    m.insert(107, Sysnr::r#timer_create);
+    m.insert(111, Sysnr::r#timer_delete);
+    m.insert(109, Sysnr::r#timer_getoverrun);
+    m.insert(108, Sysnr::r#timer_gettime);
+    m.insert(110, Sysnr::r#timer_settime);
+    m.insert(85, Sysnr::r#timerfd_create);
+    m.insert(87, Sysnr::r#timerfd_gettime);
+    m.insert(86, Sysnr::r#timerfd_settime);
+    m.insert(153, Sysnr::r#times);
+    m.insert(130, Sysnr::r#tkill);
+    m.insert(45, Sysnr::r#truncate);
+    m.insert(160, Sysnr::r#uname);
+    m.insert(35, Sysnr::r#unlinkat);
+    m.insert(88, Sysnr::r#utimensat);
+    m.insert(75, Sysnr::r#vmsplice);
+    m.insert(260, Sysnr::r#wait4);
+    m.insert(95, Sysnr::r#waitid);
+    m.insert(64, Sysnr::r#write);
+    m.insert(66, Sysnr::r#writev);
+    m
+});
 
 pub static OPEN: SyscallDef = SyscallDef {
     name: "open",
     args: &[
-        ArgDef {
-            name: "file",
-            kind: ArgKind::PathPtr {
-                direction: Direction::In,
-            },
-        },
-        ArgDef {
-            name: "flags",
-            kind: ArgKind::Flags {
-                collection: "open_flags",
-            },
-        },
-        ArgDef {
-            name: "mode",
-            kind: ArgKind::Flags {
-                collection: "open_mode",
-            },
-        },
-    ],
-    ret: RetType::Void,
-};
-
-pub static OPEN_DIR: SyscallDef = SyscallDef {
-    name: "open$dir",
-    args: &[
-        ArgDef {
-            name: "file",
-            kind: ArgKind::PathPtr {
-                direction: Direction::In,
-            },
-        },
-        ArgDef {
-            name: "flags",
-            kind: ArgKind::Flags {
-                collection: "open_flags",
-            },
-        },
-        ArgDef {
-            name: "mode",
-            kind: ArgKind::Flags {
-                collection: "open_mode",
-            },
-        },
-    ],
-    ret: RetType::Void,
-};
-
-pub static OPENAT_DIR: SyscallDef = SyscallDef {
-    name: "openat$dir",
-    args: &[
-        ArgDef {
-            name: "fd",
-            kind: ArgKind::Int,
-        },
         ArgDef {
             name: "file",
             kind: ArgKind::PathPtr {
@@ -1915,34 +1086,6 @@ pub static OPENAT: SyscallDef = SyscallDef {
         },
     ],
     ret: RetType::Fd,
-};
-
-pub static OPENAT2_DIR: SyscallDef = SyscallDef {
-    name: "openat2$dir",
-    args: &[
-        ArgDef {
-            name: "fd",
-            kind: ArgKind::Int,
-        },
-        ArgDef {
-            name: "file",
-            kind: ArgKind::PathPtr {
-                direction: Direction::In,
-            },
-        },
-        ArgDef {
-            name: "how",
-            kind: ArgKind::StructPtr {
-                direction: Direction::In,
-                struct_name: "open_how",
-            },
-        },
-        ArgDef {
-            name: "size",
-            kind: ArgKind::Int,
-        },
-    ],
-    ret: RetType::Void,
 };
 
 pub static OPENAT2: SyscallDef = SyscallDef {
@@ -2675,7 +1818,10 @@ pub static NEWFSTATAT: SyscallDef = SyscallDef {
     args: &[
         ArgDef {
             name: "dfd",
-            kind: ArgKind::Int,
+            kind: ArgKind::Fd {
+                kind: FdKind::Directory,
+                optional: false,
+            },
         },
         ArgDef {
             name: "file",
@@ -2697,7 +1843,7 @@ pub static NEWFSTATAT: SyscallDef = SyscallDef {
             },
         },
     ],
-    ret: RetType::Void,
+    ret: RetType::Int,
 };
 
 pub static STATX: SyscallDef = SyscallDef {
@@ -2934,86 +2080,6 @@ pub static EPOLL_CREATE1: SyscallDef = SyscallDef {
     ret: RetType::Int,
 };
 
-pub static EPOLL_CTL_EPOLL_CTL_ADD: SyscallDef = SyscallDef {
-    name: "epoll_ctl$EPOLL_CTL_ADD",
-    args: &[
-        ArgDef {
-            name: "epfd",
-            kind: ArgKind::Int,
-        },
-        ArgDef {
-            name: "op",
-            kind: ArgKind::Int,
-        },
-        ArgDef {
-            name: "fd",
-            kind: ArgKind::Fd {
-                kind: FdKind::Generic,
-                optional: false,
-            },
-        },
-        ArgDef {
-            name: "ev",
-            kind: ArgKind::StructPtr {
-                direction: Direction::In,
-                struct_name: "epoll_event",
-            },
-        },
-    ],
-    ret: RetType::Void,
-};
-
-pub static EPOLL_CTL_EPOLL_CTL_MOD: SyscallDef = SyscallDef {
-    name: "epoll_ctl$EPOLL_CTL_MOD",
-    args: &[
-        ArgDef {
-            name: "epfd",
-            kind: ArgKind::Int,
-        },
-        ArgDef {
-            name: "op",
-            kind: ArgKind::Int,
-        },
-        ArgDef {
-            name: "fd",
-            kind: ArgKind::Fd {
-                kind: FdKind::Generic,
-                optional: false,
-            },
-        },
-        ArgDef {
-            name: "ev",
-            kind: ArgKind::StructPtr {
-                direction: Direction::In,
-                struct_name: "epoll_event",
-            },
-        },
-    ],
-    ret: RetType::Void,
-};
-
-pub static EPOLL_CTL_EPOLL_CTL_DEL: SyscallDef = SyscallDef {
-    name: "epoll_ctl$EPOLL_CTL_DEL",
-    args: &[
-        ArgDef {
-            name: "epfd",
-            kind: ArgKind::Int,
-        },
-        ArgDef {
-            name: "op",
-            kind: ArgKind::Int,
-        },
-        ArgDef {
-            name: "fd",
-            kind: ArgKind::Fd {
-                kind: FdKind::Generic,
-                optional: false,
-            },
-        },
-    ],
-    ret: RetType::Void,
-};
-
 pub static EPOLL_WAIT: SyscallDef = SyscallDef {
     name: "epoll_wait",
     args: &[
@@ -3241,28 +2307,6 @@ pub static TIMERFD_GETTIME: SyscallDef = SyscallDef {
     ret: RetType::Void,
 };
 
-pub static IOCTL_TFD_IOC_SET_TICKS: SyscallDef = SyscallDef {
-    name: "ioctl$TFD_IOC_SET_TICKS",
-    args: &[
-        ArgDef {
-            name: "fd",
-            kind: ArgKind::Int,
-        },
-        ArgDef {
-            name: "cmd",
-            kind: ArgKind::Int,
-        },
-        ArgDef {
-            name: "arg",
-            kind: ArgKind::StructPtr {
-                direction: Direction::In,
-                struct_name: "int64",
-            },
-        },
-    ],
-    ret: RetType::Void,
-};
-
 pub static EVENTFD: SyscallDef = SyscallDef {
     name: "eventfd",
     args: &[ArgDef {
@@ -3287,50 +2331,6 @@ pub static EVENTFD2: SyscallDef = SyscallDef {
         },
     ],
     ret: RetType::Int,
-};
-
-pub static READ_EVENTFD: SyscallDef = SyscallDef {
-    name: "read$eventfd",
-    args: &[
-        ArgDef {
-            name: "fd",
-            kind: ArgKind::Int,
-        },
-        ArgDef {
-            name: "val",
-            kind: ArgKind::StructPtr {
-                direction: Direction::Out,
-                struct_name: "int64",
-            },
-        },
-        ArgDef {
-            name: "len",
-            kind: ArgKind::Int,
-        },
-    ],
-    ret: RetType::Void,
-};
-
-pub static WRITE_EVENTFD: SyscallDef = SyscallDef {
-    name: "write$eventfd",
-    args: &[
-        ArgDef {
-            name: "fd",
-            kind: ArgKind::Int,
-        },
-        ArgDef {
-            name: "val",
-            kind: ArgKind::StructPtr {
-                direction: Direction::In,
-                struct_name: "int64",
-            },
-        },
-        ArgDef {
-            name: "len",
-            kind: ArgKind::Int,
-        },
-    ],
-    ret: RetType::Void,
 };
 
 pub static BRK: SyscallDef = SyscallDef {
@@ -3931,39 +2931,6 @@ pub static KCMP: SyscallDef = SyscallDef {
     ret: RetType::Void,
 };
 
-pub static KCMP_KCMP_EPOLL_TFD: SyscallDef = SyscallDef {
-    name: "kcmp$KCMP_EPOLL_TFD",
-    args: &[
-        ArgDef {
-            name: "pid1",
-            kind: ArgKind::Int,
-        },
-        ArgDef {
-            name: "pid2",
-            kind: ArgKind::Int,
-        },
-        ArgDef {
-            name: "type",
-            kind: ArgKind::Int,
-        },
-        ArgDef {
-            name: "fd1",
-            kind: ArgKind::Fd {
-                kind: FdKind::Generic,
-                optional: false,
-            },
-        },
-        ArgDef {
-            name: "idx2",
-            kind: ArgKind::StructPtr {
-                direction: Direction::In,
-                struct_name: "kcmp_epoll_slot",
-            },
-        },
-    ],
-    ret: RetType::Void,
-};
-
 pub static MEMFD_CREATE: SyscallDef = SyscallDef {
     name: "memfd_create",
     args: &[
@@ -4076,560 +3043,6 @@ pub static IOCTL: SyscallDef = SyscallDef {
     ret: RetType::Void,
 };
 
-pub static IOCTL_INT_IN: SyscallDef = SyscallDef {
-    name: "ioctl$int_in",
-    args: &[
-        ArgDef {
-            name: "fd",
-            kind: ArgKind::Fd {
-                kind: FdKind::Generic,
-                optional: false,
-            },
-        },
-        ArgDef {
-            name: "cmd",
-            kind: ArgKind::Flags {
-                collection: "ioctl_int_in",
-            },
-        },
-        ArgDef {
-            name: "v",
-            kind: ArgKind::StructPtr {
-                direction: Direction::In,
-                struct_name: "int64",
-            },
-        },
-    ],
-    ret: RetType::Void,
-};
-
-pub static IOCTL_INT_OUT: SyscallDef = SyscallDef {
-    name: "ioctl$int_out",
-    args: &[
-        ArgDef {
-            name: "fd",
-            kind: ArgKind::Fd {
-                kind: FdKind::Generic,
-                optional: false,
-            },
-        },
-        ArgDef {
-            name: "cmd",
-            kind: ArgKind::Flags {
-                collection: "ioctl_int_out",
-            },
-        },
-        ArgDef {
-            name: "v",
-            kind: ArgKind::StructPtr {
-                direction: Direction::Out,
-                struct_name: "intptr",
-            },
-        },
-    ],
-    ret: RetType::Void,
-};
-
-pub static IOCTL_FIOCLEX: SyscallDef = SyscallDef {
-    name: "ioctl$FIOCLEX",
-    args: &[
-        ArgDef {
-            name: "fd",
-            kind: ArgKind::Fd {
-                kind: FdKind::Generic,
-                optional: false,
-            },
-        },
-        ArgDef {
-            name: "cmd",
-            kind: ArgKind::Int,
-        },
-    ],
-    ret: RetType::Void,
-};
-
-pub static IOCTL_FIONCLEX: SyscallDef = SyscallDef {
-    name: "ioctl$FIONCLEX",
-    args: &[
-        ArgDef {
-            name: "fd",
-            kind: ArgKind::Fd {
-                kind: FdKind::Generic,
-                optional: false,
-            },
-        },
-        ArgDef {
-            name: "cmd",
-            kind: ArgKind::Int,
-        },
-    ],
-    ret: RetType::Void,
-};
-
-pub static IOCTL_FITHAW: SyscallDef = SyscallDef {
-    name: "ioctl$FITHAW",
-    args: &[
-        ArgDef {
-            name: "fd",
-            kind: ArgKind::Fd {
-                kind: FdKind::Generic,
-                optional: false,
-            },
-        },
-        ArgDef {
-            name: "cmd",
-            kind: ArgKind::Int,
-        },
-    ],
-    ret: RetType::Void,
-};
-
-pub static IOCTL_FIFREEZE: SyscallDef = SyscallDef {
-    name: "ioctl$FIFREEZE",
-    args: &[
-        ArgDef {
-            name: "fd",
-            kind: ArgKind::Fd {
-                kind: FdKind::Generic,
-                optional: false,
-            },
-        },
-        ArgDef {
-            name: "cmd",
-            kind: ArgKind::Int,
-        },
-    ],
-    ret: RetType::Void,
-};
-
-pub static FCNTL_DUPFD: SyscallDef = SyscallDef {
-    name: "fcntl$dupfd",
-    args: &[
-        ArgDef {
-            name: "fd",
-            kind: ArgKind::Fd {
-                kind: FdKind::Generic,
-                optional: false,
-            },
-        },
-        ArgDef {
-            name: "cmd",
-            kind: ArgKind::Flags {
-                collection: "fcntl_dupfd",
-            },
-        },
-        ArgDef {
-            name: "arg",
-            kind: ArgKind::Fd {
-                kind: FdKind::Generic,
-                optional: false,
-            },
-        },
-    ],
-    ret: RetType::Fd,
-};
-
-pub static FCNTL_GETFLAGS: SyscallDef = SyscallDef {
-    name: "fcntl$getflags",
-    args: &[
-        ArgDef {
-            name: "fd",
-            kind: ArgKind::Fd {
-                kind: FdKind::Generic,
-                optional: false,
-            },
-        },
-        ArgDef {
-            name: "cmd",
-            kind: ArgKind::Flags {
-                collection: "fcntl_getflags",
-            },
-        },
-    ],
-    ret: RetType::Void,
-};
-
-pub static FCNTL_SETFLAGS: SyscallDef = SyscallDef {
-    name: "fcntl$setflags",
-    args: &[
-        ArgDef {
-            name: "fd",
-            kind: ArgKind::Fd {
-                kind: FdKind::Generic,
-                optional: false,
-            },
-        },
-        ArgDef {
-            name: "cmd",
-            kind: ArgKind::Int,
-        },
-        ArgDef {
-            name: "flags",
-            kind: ArgKind::Flags {
-                collection: "fcntl_flags",
-            },
-        },
-    ],
-    ret: RetType::Void,
-};
-
-pub static FCNTL_SETSTATUS: SyscallDef = SyscallDef {
-    name: "fcntl$setstatus",
-    args: &[
-        ArgDef {
-            name: "fd",
-            kind: ArgKind::Fd {
-                kind: FdKind::Generic,
-                optional: false,
-            },
-        },
-        ArgDef {
-            name: "cmd",
-            kind: ArgKind::Int,
-        },
-        ArgDef {
-            name: "flags",
-            kind: ArgKind::Flags {
-                collection: "fcntl_status",
-            },
-        },
-    ],
-    ret: RetType::Void,
-};
-
-pub static FCNTL_LOCK: SyscallDef = SyscallDef {
-    name: "fcntl$lock",
-    args: &[
-        ArgDef {
-            name: "fd",
-            kind: ArgKind::Fd {
-                kind: FdKind::Generic,
-                optional: false,
-            },
-        },
-        ArgDef {
-            name: "cmd",
-            kind: ArgKind::Flags {
-                collection: "fcntl_lock",
-            },
-        },
-        ArgDef {
-            name: "lock",
-            kind: ArgKind::StructPtr {
-                direction: Direction::In,
-                struct_name: "flock",
-            },
-        },
-    ],
-    ret: RetType::Void,
-};
-
-pub static FCNTL_GETOWN: SyscallDef = SyscallDef {
-    name: "fcntl$getown",
-    args: &[
-        ArgDef {
-            name: "fd",
-            kind: ArgKind::Fd {
-                kind: FdKind::Generic,
-                optional: false,
-            },
-        },
-        ArgDef {
-            name: "cmd",
-            kind: ArgKind::Int,
-        },
-    ],
-    ret: RetType::Void,
-};
-
-pub static FCNTL_SETOWN: SyscallDef = SyscallDef {
-    name: "fcntl$setown",
-    args: &[
-        ArgDef {
-            name: "fd",
-            kind: ArgKind::Fd {
-                kind: FdKind::Generic,
-                optional: false,
-            },
-        },
-        ArgDef {
-            name: "cmd",
-            kind: ArgKind::Int,
-        },
-        ArgDef {
-            name: "pid",
-            kind: ArgKind::Int,
-        },
-    ],
-    ret: RetType::Void,
-};
-
-pub static FCNTL_GETOWNEX: SyscallDef = SyscallDef {
-    name: "fcntl$getownex",
-    args: &[
-        ArgDef {
-            name: "fd",
-            kind: ArgKind::Fd {
-                kind: FdKind::Generic,
-                optional: false,
-            },
-        },
-        ArgDef {
-            name: "cmd",
-            kind: ArgKind::Int,
-        },
-        ArgDef {
-            name: "arg",
-            kind: ArgKind::StructPtr {
-                direction: Direction::Out,
-                struct_name: "f_owner_ex",
-            },
-        },
-    ],
-    ret: RetType::Void,
-};
-
-pub static FCNTL_SETOWNEX: SyscallDef = SyscallDef {
-    name: "fcntl$setownex",
-    args: &[
-        ArgDef {
-            name: "fd",
-            kind: ArgKind::Fd {
-                kind: FdKind::Generic,
-                optional: false,
-            },
-        },
-        ArgDef {
-            name: "cmd",
-            kind: ArgKind::Int,
-        },
-        ArgDef {
-            name: "arg",
-            kind: ArgKind::StructPtr {
-                direction: Direction::In,
-                struct_name: "f_owner_ex",
-            },
-        },
-    ],
-    ret: RetType::Void,
-};
-
-pub static FCNTL_SETSIG: SyscallDef = SyscallDef {
-    name: "fcntl$setsig",
-    args: &[
-        ArgDef {
-            name: "fd",
-            kind: ArgKind::Fd {
-                kind: FdKind::Generic,
-                optional: false,
-            },
-        },
-        ArgDef {
-            name: "cmd",
-            kind: ArgKind::Int,
-        },
-        ArgDef {
-            name: "sig",
-            kind: ArgKind::Int,
-        },
-    ],
-    ret: RetType::Void,
-};
-
-pub static FCNTL_SETLEASE: SyscallDef = SyscallDef {
-    name: "fcntl$setlease",
-    args: &[
-        ArgDef {
-            name: "fd",
-            kind: ArgKind::Fd {
-                kind: FdKind::Generic,
-                optional: false,
-            },
-        },
-        ArgDef {
-            name: "cmd",
-            kind: ArgKind::Int,
-        },
-        ArgDef {
-            name: "typ",
-            kind: ArgKind::Flags {
-                collection: "flock_type",
-            },
-        },
-    ],
-    ret: RetType::Void,
-};
-
-pub static FCNTL_NOTIFY: SyscallDef = SyscallDef {
-    name: "fcntl$notify",
-    args: &[
-        ArgDef {
-            name: "fd",
-            kind: ArgKind::Fd {
-                kind: FdKind::Generic,
-                optional: false,
-            },
-        },
-        ArgDef {
-            name: "cmd",
-            kind: ArgKind::Int,
-        },
-        ArgDef {
-            name: "typ",
-            kind: ArgKind::Flags {
-                collection: "fcntl_notify",
-            },
-        },
-    ],
-    ret: RetType::Void,
-};
-
-pub static FCNTL_SETPIPE: SyscallDef = SyscallDef {
-    name: "fcntl$setpipe",
-    args: &[
-        ArgDef {
-            name: "fd",
-            kind: ArgKind::Fd {
-                kind: FdKind::Generic,
-                optional: false,
-            },
-        },
-        ArgDef {
-            name: "cmd",
-            kind: ArgKind::Int,
-        },
-        ArgDef {
-            name: "sz",
-            kind: ArgKind::Int,
-        },
-    ],
-    ret: RetType::Void,
-};
-
-pub static FCNTL_ADDSEALS: SyscallDef = SyscallDef {
-    name: "fcntl$addseals",
-    args: &[
-        ArgDef {
-            name: "fd",
-            kind: ArgKind::Fd {
-                kind: FdKind::Generic,
-                optional: false,
-            },
-        },
-        ArgDef {
-            name: "cmd",
-            kind: ArgKind::Int,
-        },
-        ArgDef {
-            name: "seals",
-            kind: ArgKind::Flags {
-                collection: "seal_types",
-            },
-        },
-    ],
-    ret: RetType::Void,
-};
-
-pub static FCNTL_F_GET_RW_HINT: SyscallDef = SyscallDef {
-    name: "fcntl$F_GET_RW_HINT",
-    args: &[
-        ArgDef {
-            name: "fd",
-            kind: ArgKind::Fd {
-                kind: FdKind::Generic,
-                optional: false,
-            },
-        },
-        ArgDef {
-            name: "cmd",
-            kind: ArgKind::Int,
-        },
-        ArgDef {
-            name: "hint",
-            kind: ArgKind::StructPtr {
-                direction: Direction::Out,
-                struct_name: "int64",
-            },
-        },
-    ],
-    ret: RetType::Void,
-};
-
-pub static FCNTL_F_GET_FILE_RW_HINT: SyscallDef = SyscallDef {
-    name: "fcntl$F_GET_FILE_RW_HINT",
-    args: &[
-        ArgDef {
-            name: "fd",
-            kind: ArgKind::Fd {
-                kind: FdKind::Generic,
-                optional: false,
-            },
-        },
-        ArgDef {
-            name: "cmd",
-            kind: ArgKind::Int,
-        },
-        ArgDef {
-            name: "hint",
-            kind: ArgKind::StructPtr {
-                direction: Direction::Out,
-                struct_name: "int64",
-            },
-        },
-    ],
-    ret: RetType::Void,
-};
-
-pub static FCNTL_F_SET_RW_HINT: SyscallDef = SyscallDef {
-    name: "fcntl$F_SET_RW_HINT",
-    args: &[
-        ArgDef {
-            name: "fd",
-            kind: ArgKind::Fd {
-                kind: FdKind::Generic,
-                optional: false,
-            },
-        },
-        ArgDef {
-            name: "cmd",
-            kind: ArgKind::Int,
-        },
-        ArgDef {
-            name: "hint",
-            kind: ArgKind::StructPtr {
-                direction: Direction::In,
-                struct_name: "flags[fcntl_rw_hint",
-            },
-        },
-    ],
-    ret: RetType::Void,
-};
-
-pub static FCNTL_F_SET_FILE_RW_HINT: SyscallDef = SyscallDef {
-    name: "fcntl$F_SET_FILE_RW_HINT",
-    args: &[
-        ArgDef {
-            name: "fd",
-            kind: ArgKind::Fd {
-                kind: FdKind::Generic,
-                optional: false,
-            },
-        },
-        ArgDef {
-            name: "cmd",
-            kind: ArgKind::Int,
-        },
-        ArgDef {
-            name: "hint",
-            kind: ArgKind::StructPtr {
-                direction: Direction::In,
-                struct_name: "flags[fcntl_rw_hint",
-            },
-        },
-    ],
-    ret: RetType::Void,
-};
-
 pub static PTRACE: SyscallDef = SyscallDef {
     name: "ptrace",
     args: &[
@@ -4641,863 +3054,6 @@ pub static PTRACE: SyscallDef = SyscallDef {
         },
         ArgDef {
             name: "pid",
-            kind: ArgKind::Int,
-        },
-    ],
-    ret: RetType::Void,
-};
-
-pub static PTRACE_PEEK: SyscallDef = SyscallDef {
-    name: "ptrace$peek",
-    args: &[
-        ArgDef {
-            name: "req",
-            kind: ArgKind::Flags {
-                collection: "ptrace_req_peek",
-            },
-        },
-        ArgDef {
-            name: "pid",
-            kind: ArgKind::Int,
-        },
-        ArgDef {
-            name: "addr",
-            kind: ArgKind::StructPtr {
-                direction: Direction::Out,
-                struct_name: "intptr",
-            },
-        },
-    ],
-    ret: RetType::Void,
-};
-
-pub static PTRACE_POKE: SyscallDef = SyscallDef {
-    name: "ptrace$poke",
-    args: &[
-        ArgDef {
-            name: "req",
-            kind: ArgKind::Flags {
-                collection: "ptrace_req_poke",
-            },
-        },
-        ArgDef {
-            name: "pid",
-            kind: ArgKind::Int,
-        },
-        ArgDef {
-            name: "addr",
-            kind: ArgKind::StructPtr {
-                direction: Direction::Out,
-                struct_name: "intptr",
-            },
-        },
-        ArgDef {
-            name: "data",
-            kind: ArgKind::Int,
-        },
-    ],
-    ret: RetType::Void,
-};
-
-pub static PTRACE_PEEKUSER: SyscallDef = SyscallDef {
-    name: "ptrace$peekuser",
-    args: &[
-        ArgDef {
-            name: "req",
-            kind: ArgKind::Int,
-        },
-        ArgDef {
-            name: "pid",
-            kind: ArgKind::Int,
-        },
-        ArgDef {
-            name: "addr",
-            kind: ArgKind::Int,
-        },
-    ],
-    ret: RetType::Void,
-};
-
-pub static PTRACE_POKEUSER: SyscallDef = SyscallDef {
-    name: "ptrace$pokeuser",
-    args: &[
-        ArgDef {
-            name: "req",
-            kind: ArgKind::Int,
-        },
-        ArgDef {
-            name: "pid",
-            kind: ArgKind::Int,
-        },
-        ArgDef {
-            name: "addr",
-            kind: ArgKind::Int,
-        },
-        ArgDef {
-            name: "data",
-            kind: ArgKind::Int,
-        },
-    ],
-    ret: RetType::Void,
-};
-
-pub static PTRACE_GETREGS: SyscallDef = SyscallDef {
-    name: "ptrace$getregs",
-    args: &[
-        ArgDef {
-            name: "req",
-            kind: ArgKind::Flags {
-                collection: "ptrace_req_getregs",
-            },
-        },
-        ArgDef {
-            name: "pid",
-            kind: ArgKind::Int,
-        },
-        ArgDef {
-            name: "ignored",
-            kind: ArgKind::Int,
-        },
-        ArgDef {
-            name: "data",
-            kind: ArgKind::Buffer {
-                direction: Direction::Out,
-                len_arg_idx: None,
-            },
-        },
-    ],
-    ret: RetType::Void,
-};
-
-pub static PTRACE_GETREGSET: SyscallDef = SyscallDef {
-    name: "ptrace$getregset",
-    args: &[
-        ArgDef {
-            name: "req",
-            kind: ArgKind::Int,
-        },
-        ArgDef {
-            name: "pid",
-            kind: ArgKind::Int,
-        },
-        ArgDef {
-            name: "what",
-            kind: ArgKind::Flags {
-                collection: "pthread_regset",
-            },
-        },
-        ArgDef {
-            name: "data",
-            kind: ArgKind::StructPtr {
-                direction: Direction::In,
-                struct_name: "iovec_out",
-            },
-        },
-    ],
-    ret: RetType::Void,
-};
-
-pub static PTRACE_SETREGS: SyscallDef = SyscallDef {
-    name: "ptrace$setregs",
-    args: &[
-        ArgDef {
-            name: "req",
-            kind: ArgKind::Flags {
-                collection: "ptrace_req_setregs",
-            },
-        },
-        ArgDef {
-            name: "pid",
-            kind: ArgKind::Int,
-        },
-        ArgDef {
-            name: "ignored",
-            kind: ArgKind::Int,
-        },
-        ArgDef {
-            name: "data",
-            kind: ArgKind::Buffer {
-                direction: Direction::In,
-                len_arg_idx: None,
-            },
-        },
-    ],
-    ret: RetType::Void,
-};
-
-pub static PTRACE_SETREGSET: SyscallDef = SyscallDef {
-    name: "ptrace$setregset",
-    args: &[
-        ArgDef {
-            name: "req",
-            kind: ArgKind::Int,
-        },
-        ArgDef {
-            name: "pid",
-            kind: ArgKind::Int,
-        },
-        ArgDef {
-            name: "what",
-            kind: ArgKind::Flags {
-                collection: "pthread_regset",
-            },
-        },
-        ArgDef {
-            name: "data",
-            kind: ArgKind::StructPtr {
-                direction: Direction::In,
-                struct_name: "iovec_in",
-            },
-        },
-    ],
-    ret: RetType::Void,
-};
-
-pub static PTRACE_GETSIG: SyscallDef = SyscallDef {
-    name: "ptrace$getsig",
-    args: &[
-        ArgDef {
-            name: "req",
-            kind: ArgKind::Int,
-        },
-        ArgDef {
-            name: "pid",
-            kind: ArgKind::Int,
-        },
-        ArgDef {
-            name: "ignored",
-            kind: ArgKind::Int,
-        },
-        ArgDef {
-            name: "data",
-            kind: ArgKind::StructPtr {
-                direction: Direction::Out,
-                struct_name: "siginfo",
-            },
-        },
-    ],
-    ret: RetType::Void,
-};
-
-pub static PTRACE_SETSIG: SyscallDef = SyscallDef {
-    name: "ptrace$setsig",
-    args: &[
-        ArgDef {
-            name: "req",
-            kind: ArgKind::Int,
-        },
-        ArgDef {
-            name: "pid",
-            kind: ArgKind::Int,
-        },
-        ArgDef {
-            name: "ignored",
-            kind: ArgKind::Int,
-        },
-        ArgDef {
-            name: "data",
-            kind: ArgKind::StructPtr {
-                direction: Direction::In,
-                struct_name: "siginfo",
-            },
-        },
-    ],
-    ret: RetType::Void,
-};
-
-pub static PTRACE_SETOPTS: SyscallDef = SyscallDef {
-    name: "ptrace$setopts",
-    args: &[
-        ArgDef {
-            name: "req",
-            kind: ArgKind::Flags {
-                collection: "ptrace_req_setopts",
-            },
-        },
-        ArgDef {
-            name: "pid",
-            kind: ArgKind::Int,
-        },
-        ArgDef {
-            name: "ignored",
-            kind: ArgKind::Int,
-        },
-        ArgDef {
-            name: "flags",
-            kind: ArgKind::Flags {
-                collection: "ptrace_options",
-            },
-        },
-    ],
-    ret: RetType::Void,
-};
-
-pub static PTRACE_GETENV: SyscallDef = SyscallDef {
-    name: "ptrace$getenv",
-    args: &[
-        ArgDef {
-            name: "req",
-            kind: ArgKind::Int,
-        },
-        ArgDef {
-            name: "pid",
-            kind: ArgKind::Int,
-        },
-        ArgDef {
-            name: "ignored",
-            kind: ArgKind::Int,
-        },
-        ArgDef {
-            name: "data",
-            kind: ArgKind::StructPtr {
-                direction: Direction::Out,
-                struct_name: "intptr",
-            },
-        },
-    ],
-    ret: RetType::Void,
-};
-
-pub static PTRACE_CONT: SyscallDef = SyscallDef {
-    name: "ptrace$cont",
-    args: &[
-        ArgDef {
-            name: "req",
-            kind: ArgKind::Flags {
-                collection: "ptrace_req_cont",
-            },
-        },
-        ArgDef {
-            name: "pid",
-            kind: ArgKind::Int,
-        },
-        ArgDef {
-            name: "ignored",
-            kind: ArgKind::Int,
-        },
-        ArgDef {
-            name: "data",
-            kind: ArgKind::Int,
-        },
-    ],
-    ret: RetType::Void,
-};
-
-pub static PTRACE_PTRACE_SECCOMP_GET_FILTER: SyscallDef = SyscallDef {
-    name: "ptrace$PTRACE_SECCOMP_GET_FILTER",
-    args: &[
-        ArgDef {
-            name: "req",
-            kind: ArgKind::Int,
-        },
-        ArgDef {
-            name: "pid",
-            kind: ArgKind::Int,
-        },
-        ArgDef {
-            name: "addr",
-            kind: ArgKind::Int,
-        },
-        ArgDef {
-            name: "data",
-            kind: ArgKind::StructPtr {
-                direction: Direction::Out,
-                struct_name: "array[int8",
-            },
-        },
-    ],
-    ret: RetType::Void,
-};
-
-pub static PTRACE_PTRACE_SECCOMP_GET_METADATA: SyscallDef = SyscallDef {
-    name: "ptrace$PTRACE_SECCOMP_GET_METADATA",
-    args: &[
-        ArgDef {
-            name: "req",
-            kind: ArgKind::Int,
-        },
-        ArgDef {
-            name: "pid",
-            kind: ArgKind::Int,
-        },
-        ArgDef {
-            name: "addr",
-            kind: ArgKind::Int,
-        },
-        ArgDef {
-            name: "data",
-            kind: ArgKind::StructPtr {
-                direction: Direction::In,
-                struct_name: "seccomp_metadata",
-            },
-        },
-    ],
-    ret: RetType::Void,
-};
-
-pub static PTRACE_PTRACE_SETSIGMASK: SyscallDef = SyscallDef {
-    name: "ptrace$PTRACE_SETSIGMASK",
-    args: &[
-        ArgDef {
-            name: "req",
-            kind: ArgKind::Int,
-        },
-        ArgDef {
-            name: "pid",
-            kind: ArgKind::Int,
-        },
-        ArgDef {
-            name: "size",
-            kind: ArgKind::Int,
-        },
-        ArgDef {
-            name: "data",
-            kind: ArgKind::StructPtr {
-                direction: Direction::In,
-                struct_name: "sigset_t",
-            },
-        },
-    ],
-    ret: RetType::Void,
-};
-
-pub static PTRACE_PTRACE_GETSIGMASK: SyscallDef = SyscallDef {
-    name: "ptrace$PTRACE_GETSIGMASK",
-    args: &[
-        ArgDef {
-            name: "req",
-            kind: ArgKind::Int,
-        },
-        ArgDef {
-            name: "pid",
-            kind: ArgKind::Int,
-        },
-        ArgDef {
-            name: "size",
-            kind: ArgKind::Int,
-        },
-        ArgDef {
-            name: "data",
-            kind: ArgKind::StructPtr {
-                direction: Direction::Out,
-                struct_name: "sigset_t",
-            },
-        },
-    ],
-    ret: RetType::Void,
-};
-
-pub static PTRACE_ARCH_GET_FS: SyscallDef = SyscallDef {
-    name: "ptrace$ARCH_GET_FS",
-    args: &[
-        ArgDef {
-            name: "req",
-            kind: ArgKind::Int,
-        },
-        ArgDef {
-            name: "pid",
-            kind: ArgKind::Int,
-        },
-        ArgDef {
-            name: "arg",
-            kind: ArgKind::StructPtr {
-                direction: Direction::Out,
-                struct_name: "intptr",
-            },
-        },
-        ArgDef {
-            name: "code",
-            kind: ArgKind::Int,
-        },
-    ],
-    ret: RetType::Void,
-};
-
-pub static PTRACE_ARCH_GET_GS: SyscallDef = SyscallDef {
-    name: "ptrace$ARCH_GET_GS",
-    args: &[
-        ArgDef {
-            name: "req",
-            kind: ArgKind::Int,
-        },
-        ArgDef {
-            name: "pid",
-            kind: ArgKind::Int,
-        },
-        ArgDef {
-            name: "arg",
-            kind: ArgKind::StructPtr {
-                direction: Direction::Out,
-                struct_name: "intptr",
-            },
-        },
-        ArgDef {
-            name: "code",
-            kind: ArgKind::Int,
-        },
-    ],
-    ret: RetType::Void,
-};
-
-pub static PTRACE_ARCH_SET_GS: SyscallDef = SyscallDef {
-    name: "ptrace$ARCH_SET_GS",
-    args: &[
-        ArgDef {
-            name: "req",
-            kind: ArgKind::Int,
-        },
-        ArgDef {
-            name: "pid",
-            kind: ArgKind::Int,
-        },
-        ArgDef {
-            name: "arg",
-            kind: ArgKind::StructPtr {
-                direction: Direction::Out,
-                struct_name: "intptr",
-            },
-        },
-        ArgDef {
-            name: "code",
-            kind: ArgKind::Int,
-        },
-    ],
-    ret: RetType::Void,
-};
-
-pub static PTRACE_ARCH_GET_CPUID: SyscallDef = SyscallDef {
-    name: "ptrace$ARCH_GET_CPUID",
-    args: &[
-        ArgDef {
-            name: "req",
-            kind: ArgKind::Int,
-        },
-        ArgDef {
-            name: "pid",
-            kind: ArgKind::Int,
-        },
-        ArgDef {
-            name: "arg",
-            kind: ArgKind::Int,
-        },
-        ArgDef {
-            name: "code",
-            kind: ArgKind::Int,
-        },
-    ],
-    ret: RetType::Void,
-};
-
-pub static PTRACE_ARCH_SET_CPUID: SyscallDef = SyscallDef {
-    name: "ptrace$ARCH_SET_CPUID",
-    args: &[
-        ArgDef {
-            name: "req",
-            kind: ArgKind::Int,
-        },
-        ArgDef {
-            name: "pid",
-            kind: ArgKind::Int,
-        },
-        ArgDef {
-            name: "arg",
-            kind: ArgKind::Int,
-        },
-        ArgDef {
-            name: "code",
-            kind: ArgKind::Int,
-        },
-    ],
-    ret: RetType::Void,
-};
-
-pub static PTRACE_ARCH_MAP_VDSO_X32: SyscallDef = SyscallDef {
-    name: "ptrace$ARCH_MAP_VDSO_X32",
-    args: &[
-        ArgDef {
-            name: "req",
-            kind: ArgKind::Int,
-        },
-        ArgDef {
-            name: "pid",
-            kind: ArgKind::Int,
-        },
-        ArgDef {
-            name: "arg",
-            kind: ArgKind::Int,
-        },
-        ArgDef {
-            name: "code",
-            kind: ArgKind::Int,
-        },
-    ],
-    ret: RetType::Void,
-};
-
-pub static PTRACE_ARCH_MAP_VDSO_32: SyscallDef = SyscallDef {
-    name: "ptrace$ARCH_MAP_VDSO_32",
-    args: &[
-        ArgDef {
-            name: "req",
-            kind: ArgKind::Int,
-        },
-        ArgDef {
-            name: "pid",
-            kind: ArgKind::Int,
-        },
-        ArgDef {
-            name: "arg",
-            kind: ArgKind::Int,
-        },
-        ArgDef {
-            name: "code",
-            kind: ArgKind::Int,
-        },
-    ],
-    ret: RetType::Void,
-};
-
-pub static PTRACE_ARCH_MAP_VDSO_64: SyscallDef = SyscallDef {
-    name: "ptrace$ARCH_MAP_VDSO_64",
-    args: &[
-        ArgDef {
-            name: "req",
-            kind: ArgKind::Int,
-        },
-        ArgDef {
-            name: "pid",
-            kind: ArgKind::Int,
-        },
-        ArgDef {
-            name: "arg",
-            kind: ArgKind::Int,
-        },
-        ArgDef {
-            name: "code",
-            kind: ArgKind::Int,
-        },
-    ],
-    ret: RetType::Void,
-};
-
-pub static PTRACE_ARCH_SHSTK_STATUS: SyscallDef = SyscallDef {
-    name: "ptrace$ARCH_SHSTK_STATUS",
-    args: &[
-        ArgDef {
-            name: "req",
-            kind: ArgKind::Int,
-        },
-        ArgDef {
-            name: "pid",
-            kind: ArgKind::Int,
-        },
-        ArgDef {
-            name: "res",
-            kind: ArgKind::StructPtr {
-                direction: Direction::Out,
-                struct_name: "intptr",
-            },
-        },
-        ArgDef {
-            name: "cmd",
-            kind: ArgKind::Int,
-        },
-    ],
-    ret: RetType::Void,
-};
-
-pub static PTRACE_ARCH_SHSTK_LOCK: SyscallDef = SyscallDef {
-    name: "ptrace$ARCH_SHSTK_LOCK",
-    args: &[
-        ArgDef {
-            name: "req",
-            kind: ArgKind::Int,
-        },
-        ArgDef {
-            name: "pid",
-            kind: ArgKind::Int,
-        },
-        ArgDef {
-            name: "features",
-            kind: ArgKind::Flags {
-                collection: "shadow_stack_features",
-            },
-        },
-        ArgDef {
-            name: "cmd",
-            kind: ArgKind::Int,
-        },
-    ],
-    ret: RetType::Void,
-};
-
-pub static PTRACE_ARCH_SHSTK_UNLOCK: SyscallDef = SyscallDef {
-    name: "ptrace$ARCH_SHSTK_UNLOCK",
-    args: &[
-        ArgDef {
-            name: "req",
-            kind: ArgKind::Int,
-        },
-        ArgDef {
-            name: "pid",
-            kind: ArgKind::Int,
-        },
-        ArgDef {
-            name: "features",
-            kind: ArgKind::Flags {
-                collection: "shadow_stack_features",
-            },
-        },
-        ArgDef {
-            name: "cmd",
-            kind: ArgKind::Int,
-        },
-    ],
-    ret: RetType::Void,
-};
-
-pub static PTRACE_ARCH_SHSTK_ENABLE: SyscallDef = SyscallDef {
-    name: "ptrace$ARCH_SHSTK_ENABLE",
-    args: &[
-        ArgDef {
-            name: "req",
-            kind: ArgKind::Int,
-        },
-        ArgDef {
-            name: "pid",
-            kind: ArgKind::Int,
-        },
-        ArgDef {
-            name: "features",
-            kind: ArgKind::Flags {
-                collection: "shadow_stack_features",
-            },
-        },
-        ArgDef {
-            name: "cmd",
-            kind: ArgKind::Int,
-        },
-    ],
-    ret: RetType::Void,
-};
-
-pub static PTRACE_ARCH_SHSTK_DISABLE: SyscallDef = SyscallDef {
-    name: "ptrace$ARCH_SHSTK_DISABLE",
-    args: &[
-        ArgDef {
-            name: "req",
-            kind: ArgKind::Int,
-        },
-        ArgDef {
-            name: "pid",
-            kind: ArgKind::Int,
-        },
-        ArgDef {
-            name: "features",
-            kind: ArgKind::Flags {
-                collection: "shadow_stack_features",
-            },
-        },
-        ArgDef {
-            name: "cmd",
-            kind: ArgKind::Int,
-        },
-    ],
-    ret: RetType::Void,
-};
-
-pub static PTRACE_ARCH_GET_UNTAG_MASK: SyscallDef = SyscallDef {
-    name: "ptrace$ARCH_GET_UNTAG_MASK",
-    args: &[
-        ArgDef {
-            name: "req",
-            kind: ArgKind::Int,
-        },
-        ArgDef {
-            name: "pid",
-            kind: ArgKind::Int,
-        },
-        ArgDef {
-            name: "arg",
-            kind: ArgKind::StructPtr {
-                direction: Direction::Out,
-                struct_name: "intptr",
-            },
-        },
-        ArgDef {
-            name: "cmd",
-            kind: ArgKind::Int,
-        },
-    ],
-    ret: RetType::Void,
-};
-
-pub static PTRACE_ARCH_GET_MAX_TAG_BITS: SyscallDef = SyscallDef {
-    name: "ptrace$ARCH_GET_MAX_TAG_BITS",
-    args: &[
-        ArgDef {
-            name: "req",
-            kind: ArgKind::Int,
-        },
-        ArgDef {
-            name: "pid",
-            kind: ArgKind::Int,
-        },
-        ArgDef {
-            name: "arg",
-            kind: ArgKind::StructPtr {
-                direction: Direction::Out,
-                struct_name: "intptr",
-            },
-        },
-        ArgDef {
-            name: "cmd",
-            kind: ArgKind::Int,
-        },
-    ],
-    ret: RetType::Void,
-};
-
-pub static PTRACE_ARCH_ENABLE_TAGGED_ADDR: SyscallDef = SyscallDef {
-    name: "ptrace$ARCH_ENABLE_TAGGED_ADDR",
-    args: &[
-        ArgDef {
-            name: "req",
-            kind: ArgKind::Int,
-        },
-        ArgDef {
-            name: "pid",
-            kind: ArgKind::Int,
-        },
-        ArgDef {
-            name: "arg",
-            kind: ArgKind::Int,
-        },
-        ArgDef {
-            name: "cmd",
-            kind: ArgKind::Int,
-        },
-    ],
-    ret: RetType::Void,
-};
-
-pub static PTRACE_ARCH_FORCE_TAGGED_SVA: SyscallDef = SyscallDef {
-    name: "ptrace$ARCH_FORCE_TAGGED_SVA",
-    args: &[
-        ArgDef {
-            name: "req",
-            kind: ArgKind::Int,
-        },
-        ArgDef {
-            name: "pid",
-            kind: ArgKind::Int,
-        },
-        ArgDef {
-            name: "arg",
-            kind: ArgKind::Int,
-        },
-        ArgDef {
-            name: "cmd",
             kind: ArgKind::Int,
         },
     ],
@@ -5518,35 +3074,6 @@ pub static MAP_SHADOW_STACK: SyscallDef = SyscallDef {
         ArgDef {
             name: "flags",
             kind: ArgKind::Int,
-        },
-    ],
-    ret: RetType::Void,
-};
-
-pub static PTRACE_PEEKSIG: SyscallDef = SyscallDef {
-    name: "ptrace$peeksig",
-    args: &[
-        ArgDef {
-            name: "req",
-            kind: ArgKind::Int,
-        },
-        ArgDef {
-            name: "pid",
-            kind: ArgKind::Int,
-        },
-        ArgDef {
-            name: "args",
-            kind: ArgKind::StructPtr {
-                direction: Direction::In,
-                struct_name: "ptrace_peeksiginfo_args",
-            },
-        },
-        ArgDef {
-            name: "data",
-            kind: ArgKind::StructPtr {
-                direction: Direction::Out,
-                struct_name: "array[siginfo",
-            },
         },
     ],
     ret: RetType::Void,
@@ -5749,89 +3276,6 @@ pub static MQ_UNLINK: SyscallDef = SyscallDef {
 pub static MKNOD: SyscallDef = SyscallDef {
     name: "mknod",
     args: &[
-        ArgDef {
-            name: "file",
-            kind: ArgKind::PathPtr {
-                direction: Direction::In,
-            },
-        },
-        ArgDef {
-            name: "mode",
-            kind: ArgKind::Flags {
-                collection: "mknod_mode",
-            },
-        },
-        ArgDef {
-            name: "dev",
-            kind: ArgKind::Int,
-        },
-    ],
-    ret: RetType::Void,
-};
-
-pub static MKNOD_LOOP: SyscallDef = SyscallDef {
-    name: "mknod$loop",
-    args: &[
-        ArgDef {
-            name: "file",
-            kind: ArgKind::PathPtr {
-                direction: Direction::In,
-            },
-        },
-        ArgDef {
-            name: "mode",
-            kind: ArgKind::Flags {
-                collection: "mknod_mode",
-            },
-        },
-        ArgDef {
-            name: "dev",
-            kind: ArgKind::Int,
-        },
-    ],
-    ret: RetType::Void,
-};
-
-pub static MKNODAT_LOOP: SyscallDef = SyscallDef {
-    name: "mknodat$loop",
-    args: &[
-        ArgDef {
-            name: "dirfd",
-            kind: ArgKind::Fd {
-                kind: FdKind::Directory,
-                optional: false,
-            },
-        },
-        ArgDef {
-            name: "file",
-            kind: ArgKind::PathPtr {
-                direction: Direction::In,
-            },
-        },
-        ArgDef {
-            name: "mode",
-            kind: ArgKind::Flags {
-                collection: "mknod_mode",
-            },
-        },
-        ArgDef {
-            name: "dev",
-            kind: ArgKind::Int,
-        },
-    ],
-    ret: RetType::Void,
-};
-
-pub static MKNODAT_NULL: SyscallDef = SyscallDef {
-    name: "mknodat$null",
-    args: &[
-        ArgDef {
-            name: "dirfd",
-            kind: ArgKind::Fd {
-                kind: FdKind::Directory,
-                optional: false,
-            },
-        },
         ArgDef {
             name: "file",
             kind: ArgKind::PathPtr {
@@ -7243,54 +4687,6 @@ pub static PIVOT_ROOT: SyscallDef = SyscallDef {
     ret: RetType::Void,
 };
 
-pub static SYSFS_1: SyscallDef = SyscallDef {
-    name: "sysfs$1",
-    args: &[
-        ArgDef {
-            name: "option",
-            kind: ArgKind::Int,
-        },
-        ArgDef {
-            name: "fsname",
-            kind: ArgKind::PathPtr {
-                direction: Direction::In,
-            },
-        },
-    ],
-    ret: RetType::Void,
-};
-
-pub static SYSFS_2: SyscallDef = SyscallDef {
-    name: "sysfs$2",
-    args: &[
-        ArgDef {
-            name: "option",
-            kind: ArgKind::Int,
-        },
-        ArgDef {
-            name: "fsindex",
-            kind: ArgKind::Int,
-        },
-        ArgDef {
-            name: "fsname",
-            kind: ArgKind::Buffer {
-                direction: Direction::Out,
-                len_arg_idx: None,
-            },
-        },
-    ],
-    ret: RetType::Void,
-};
-
-pub static SYSFS_3: SyscallDef = SyscallDef {
-    name: "sysfs$3",
-    args: &[ArgDef {
-        name: "option",
-        kind: ArgKind::Int,
-    }],
-    ret: RetType::Void,
-};
-
 pub static STATFS: SyscallDef = SyscallDef {
     name: "statfs",
     args: &[
@@ -7617,86 +5013,6 @@ pub static IOPERM: SyscallDef = SyscallDef {
         ArgDef {
             name: "on",
             kind: ArgKind::Int,
-        },
-    ],
-    ret: RetType::Void,
-};
-
-pub static IOPRIO_GET_PID: SyscallDef = SyscallDef {
-    name: "ioprio_get$pid",
-    args: &[
-        ArgDef {
-            name: "which",
-            kind: ArgKind::Flags {
-                collection: "ioprio_which_pid",
-            },
-        },
-        ArgDef {
-            name: "who",
-            kind: ArgKind::Int,
-        },
-    ],
-    ret: RetType::Void,
-};
-
-pub static IOPRIO_GET_UID: SyscallDef = SyscallDef {
-    name: "ioprio_get$uid",
-    args: &[
-        ArgDef {
-            name: "which",
-            kind: ArgKind::Flags {
-                collection: "ioprio_which_uid",
-            },
-        },
-        ArgDef {
-            name: "who",
-            kind: ArgKind::Int,
-        },
-    ],
-    ret: RetType::Void,
-};
-
-pub static IOPRIO_SET_PID: SyscallDef = SyscallDef {
-    name: "ioprio_set$pid",
-    args: &[
-        ArgDef {
-            name: "which",
-            kind: ArgKind::Flags {
-                collection: "ioprio_which_pid",
-            },
-        },
-        ArgDef {
-            name: "who",
-            kind: ArgKind::Int,
-        },
-        ArgDef {
-            name: "ioprio",
-            kind: ArgKind::Flags {
-                collection: "ioprio_priorities",
-            },
-        },
-    ],
-    ret: RetType::Void,
-};
-
-pub static IOPRIO_SET_UID: SyscallDef = SyscallDef {
-    name: "ioprio_set$uid",
-    args: &[
-        ArgDef {
-            name: "which",
-            kind: ArgKind::Flags {
-                collection: "ioprio_which_uid",
-            },
-        },
-        ArgDef {
-            name: "who",
-            kind: ArgKind::Int,
-        },
-        ArgDef {
-            name: "ioprio",
-            kind: ArgKind::Flags {
-                collection: "ioprio_priorities",
-            },
         },
     ],
     ret: RetType::Void,
@@ -8303,41 +5619,6 @@ pub static WAITID: SyscallDef = SyscallDef {
     ret: RetType::Void,
 };
 
-pub static WAITID_P_PIDFD: SyscallDef = SyscallDef {
-    name: "waitid$P_PIDFD",
-    args: &[
-        ArgDef {
-            name: "which",
-            kind: ArgKind::Int,
-        },
-        ArgDef {
-            name: "pidfd",
-            kind: ArgKind::Int,
-        },
-        ArgDef {
-            name: "infop",
-            kind: ArgKind::StructPtr {
-                direction: Direction::Out,
-                struct_name: "siginfo",
-            },
-        },
-        ArgDef {
-            name: "options",
-            kind: ArgKind::Flags {
-                collection: "wait_options",
-            },
-        },
-        ArgDef {
-            name: "ru",
-            kind: ArgKind::StructPtr {
-                direction: Direction::Out,
-                struct_name: "rusage",
-            },
-        },
-    ],
-    ret: RetType::Void,
-};
-
 pub static WAIT4: SyscallDef = SyscallDef {
     name: "wait4",
     args: &[
@@ -8417,94 +5698,6 @@ pub static GET_THREAD_AREA: SyscallDef = SyscallDef {
             struct_name: "user_desc",
         },
     }],
-    ret: RetType::Void,
-};
-
-pub static MODIFY_LDT_READ: SyscallDef = SyscallDef {
-    name: "modify_ldt$read",
-    args: &[
-        ArgDef {
-            name: "func",
-            kind: ArgKind::Int,
-        },
-        ArgDef {
-            name: "buf",
-            kind: ArgKind::Buffer {
-                direction: Direction::Out,
-                len_arg_idx: Some(2),
-            },
-        },
-        ArgDef {
-            name: "len",
-            kind: ArgKind::Int,
-        },
-    ],
-    ret: RetType::Void,
-};
-
-pub static MODIFY_LDT_WRITE: SyscallDef = SyscallDef {
-    name: "modify_ldt$write",
-    args: &[
-        ArgDef {
-            name: "func",
-            kind: ArgKind::Int,
-        },
-        ArgDef {
-            name: "buf",
-            kind: ArgKind::StructPtr {
-                direction: Direction::In,
-                struct_name: "user_desc",
-            },
-        },
-        ArgDef {
-            name: "len",
-            kind: ArgKind::Int,
-        },
-    ],
-    ret: RetType::Void,
-};
-
-pub static MODIFY_LDT_READ_DEFAULT: SyscallDef = SyscallDef {
-    name: "modify_ldt$read_default",
-    args: &[
-        ArgDef {
-            name: "func",
-            kind: ArgKind::Int,
-        },
-        ArgDef {
-            name: "buf",
-            kind: ArgKind::Buffer {
-                direction: Direction::Out,
-                len_arg_idx: Some(2),
-            },
-        },
-        ArgDef {
-            name: "len",
-            kind: ArgKind::Int,
-        },
-    ],
-    ret: RetType::Void,
-};
-
-pub static MODIFY_LDT_WRITE2: SyscallDef = SyscallDef {
-    name: "modify_ldt$write2",
-    args: &[
-        ArgDef {
-            name: "func",
-            kind: ArgKind::Int,
-        },
-        ArgDef {
-            name: "buf",
-            kind: ArgKind::StructPtr {
-                direction: Direction::In,
-                struct_name: "user_desc",
-            },
-        },
-        ArgDef {
-            name: "len",
-            kind: ArgKind::Int,
-        },
-    ],
     ret: RetType::Void,
 };
 
@@ -9029,362 +6222,6 @@ pub static RSEQ: SyscallDef = SyscallDef {
     ret: RetType::Void,
 };
 
-pub static OPENAT_PROCFS: SyscallDef = SyscallDef {
-    name: "openat$procfs",
-    args: &[
-        ArgDef {
-            name: "fd",
-            kind: ArgKind::Int,
-        },
-        ArgDef {
-            name: "file",
-            kind: ArgKind::PathPtr {
-                direction: Direction::In,
-            },
-        },
-        ArgDef {
-            name: "flags",
-            kind: ArgKind::Int,
-        },
-        ArgDef {
-            name: "mode",
-            kind: ArgKind::Int,
-        },
-    ],
-    ret: RetType::Fd,
-};
-
-pub static OPENAT_YAMA_PTRACE_SCOPE: SyscallDef = SyscallDef {
-    name: "openat$yama_ptrace_scope",
-    args: &[
-        ArgDef {
-            name: "fd",
-            kind: ArgKind::Int,
-        },
-        ArgDef {
-            name: "file",
-            kind: ArgKind::PathPtr {
-                direction: Direction::In,
-            },
-        },
-        ArgDef {
-            name: "flags",
-            kind: ArgKind::Int,
-        },
-        ArgDef {
-            name: "mode",
-            kind: ArgKind::Int,
-        },
-    ],
-    ret: RetType::Int,
-};
-
-pub static WRITE_YAMA_PTRACE_SCOPE: SyscallDef = SyscallDef {
-    name: "write$yama_ptrace_scope",
-    args: &[
-        ArgDef {
-            name: "fd",
-            kind: ArgKind::Int,
-        },
-        ArgDef {
-            name: "data",
-            kind: ArgKind::PathPtr {
-                direction: Direction::In,
-            },
-        },
-        ArgDef {
-            name: "count",
-            kind: ArgKind::Int,
-        },
-    ],
-    ret: RetType::Void,
-};
-
-pub static OPENAT_SYSCTL: SyscallDef = SyscallDef {
-    name: "openat$sysctl",
-    args: &[
-        ArgDef {
-            name: "fd",
-            kind: ArgKind::Int,
-        },
-        ArgDef {
-            name: "file",
-            kind: ArgKind::PathPtr {
-                direction: Direction::In,
-            },
-        },
-        ArgDef {
-            name: "flags",
-            kind: ArgKind::Int,
-        },
-        ArgDef {
-            name: "mode",
-            kind: ArgKind::Int,
-        },
-    ],
-    ret: RetType::Int,
-};
-
-pub static WRITE_SYSCTL: SyscallDef = SyscallDef {
-    name: "write$sysctl",
-    args: &[
-        ArgDef {
-            name: "fd",
-            kind: ArgKind::Int,
-        },
-        ArgDef {
-            name: "val",
-            kind: ArgKind::PathPtr {
-                direction: Direction::In,
-            },
-        },
-        ArgDef {
-            name: "len",
-            kind: ArgKind::Int,
-        },
-    ],
-    ret: RetType::Void,
-};
-
-pub static OPENAT_KHUGEPAGED_SCAN: SyscallDef = SyscallDef {
-    name: "openat$khugepaged_scan",
-    args: &[
-        ArgDef {
-            name: "fd",
-            kind: ArgKind::Int,
-        },
-        ArgDef {
-            name: "file",
-            kind: ArgKind::PathPtr {
-                direction: Direction::In,
-            },
-        },
-        ArgDef {
-            name: "flags",
-            kind: ArgKind::Int,
-        },
-        ArgDef {
-            name: "mode",
-            kind: ArgKind::Int,
-        },
-    ],
-    ret: RetType::Int,
-};
-
-pub static WRITE_KHUGEPAGED_SCAN: SyscallDef = SyscallDef {
-    name: "write$khugepaged_scan",
-    args: &[
-        ArgDef {
-            name: "fd",
-            kind: ArgKind::Int,
-        },
-        ArgDef {
-            name: "val",
-            kind: ArgKind::PathPtr {
-                direction: Direction::In,
-            },
-        },
-        ArgDef {
-            name: "len",
-            kind: ArgKind::Int,
-        },
-    ],
-    ret: RetType::Void,
-};
-
-pub static OPENAT_TCP_CONGESTION: SyscallDef = SyscallDef {
-    name: "openat$tcp_congestion",
-    args: &[
-        ArgDef {
-            name: "fd",
-            kind: ArgKind::Int,
-        },
-        ArgDef {
-            name: "file",
-            kind: ArgKind::PathPtr {
-                direction: Direction::In,
-            },
-        },
-        ArgDef {
-            name: "flags",
-            kind: ArgKind::Int,
-        },
-        ArgDef {
-            name: "mode",
-            kind: ArgKind::Int,
-        },
-    ],
-    ret: RetType::Int,
-};
-
-pub static WRITE_TCP_CONGESTION: SyscallDef = SyscallDef {
-    name: "write$tcp_congestion",
-    args: &[
-        ArgDef {
-            name: "fd",
-            kind: ArgKind::Int,
-        },
-        ArgDef {
-            name: "val",
-            kind: ArgKind::PathPtr {
-                direction: Direction::In,
-            },
-        },
-        ArgDef {
-            name: "len",
-            kind: ArgKind::Int,
-        },
-    ],
-    ret: RetType::Void,
-};
-
-pub static OPENAT_TCP_MEM: SyscallDef = SyscallDef {
-    name: "openat$tcp_mem",
-    args: &[
-        ArgDef {
-            name: "fd",
-            kind: ArgKind::Int,
-        },
-        ArgDef {
-            name: "file",
-            kind: ArgKind::PathPtr {
-                direction: Direction::In,
-            },
-        },
-        ArgDef {
-            name: "flags",
-            kind: ArgKind::Int,
-        },
-        ArgDef {
-            name: "mode",
-            kind: ArgKind::Int,
-        },
-    ],
-    ret: RetType::Int,
-};
-
-pub static WRITE_TCP_MEM: SyscallDef = SyscallDef {
-    name: "write$tcp_mem",
-    args: &[
-        ArgDef {
-            name: "fd",
-            kind: ArgKind::Int,
-        },
-        ArgDef {
-            name: "val",
-            kind: ArgKind::StructPtr {
-                direction: Direction::In,
-                struct_name: "tcp_mem_values",
-            },
-        },
-        ArgDef {
-            name: "len",
-            kind: ArgKind::Int,
-        },
-    ],
-    ret: RetType::Void,
-};
-
-pub static OPENAT_PROC_RECLAIM: SyscallDef = SyscallDef {
-    name: "openat$proc_reclaim",
-    args: &[
-        ArgDef {
-            name: "fd",
-            kind: ArgKind::Int,
-        },
-        ArgDef {
-            name: "file",
-            kind: ArgKind::PathPtr {
-                direction: Direction::In,
-            },
-        },
-        ArgDef {
-            name: "flags",
-            kind: ArgKind::Int,
-        },
-        ArgDef {
-            name: "mode",
-            kind: ArgKind::Int,
-        },
-    ],
-    ret: RetType::Int,
-};
-
-pub static WRITE_PROC_RECLAIM: SyscallDef = SyscallDef {
-    name: "write$proc_reclaim",
-    args: &[
-        ArgDef {
-            name: "fd",
-            kind: ArgKind::Int,
-        },
-        ArgDef {
-            name: "val",
-            kind: ArgKind::PathPtr {
-                direction: Direction::In,
-            },
-        },
-        ArgDef {
-            name: "len",
-            kind: ArgKind::Int,
-        },
-    ],
-    ret: RetType::Void,
-};
-
-pub static OPENAT_PIDFD: SyscallDef = SyscallDef {
-    name: "openat$pidfd",
-    args: &[
-        ArgDef {
-            name: "fd",
-            kind: ArgKind::Int,
-        },
-        ArgDef {
-            name: "file",
-            kind: ArgKind::PathPtr {
-                direction: Direction::In,
-            },
-        },
-        ArgDef {
-            name: "flags",
-            kind: ArgKind::Flags {
-                collection: "open_flags",
-            },
-        },
-        ArgDef {
-            name: "mode",
-            kind: ArgKind::Int,
-        },
-    ],
-    ret: RetType::Int,
-};
-
-pub static OPENAT_THREAD_PIDFD: SyscallDef = SyscallDef {
-    name: "openat$thread_pidfd",
-    args: &[
-        ArgDef {
-            name: "fd",
-            kind: ArgKind::Int,
-        },
-        ArgDef {
-            name: "file",
-            kind: ArgKind::PathPtr {
-                direction: Direction::In,
-            },
-        },
-        ArgDef {
-            name: "flags",
-            kind: ArgKind::Flags {
-                collection: "open_flags",
-            },
-        },
-        ArgDef {
-            name: "mode",
-            kind: ArgKind::Int,
-        },
-    ],
-    ret: RetType::Int,
-};
-
 pub static PIDFD_SEND_SIGNAL: SyscallDef = SyscallDef {
     name: "pidfd_send_signal",
     args: &[
@@ -9475,963 +6312,271 @@ pub static CLOSE_RANGE: SyscallDef = SyscallDef {
     ret: RetType::Void,
 };
 
-pub static OPENAT_VCS: SyscallDef = SyscallDef {
-    name: "openat$vcs",
+pub static ACCESS: SyscallDef = SyscallDef {
+    name: "access",
     args: &[
         ArgDef {
-            name: "fd",
-            kind: ArgKind::Int,
-        },
-        ArgDef {
-            name: "file",
+            name: "path",
             kind: ArgKind::PathPtr {
                 direction: Direction::In,
             },
         },
         ArgDef {
-            name: "flags",
-            kind: ArgKind::Flags {
-                collection: "open_flags",
-            },
-        },
-        ArgDef {
             name: "mode",
-            kind: ArgKind::Int,
-        },
-    ],
-    ret: RetType::Fd,
-};
-
-pub static OPENAT_VCSA: SyscallDef = SyscallDef {
-    name: "openat$vcsa",
-    args: &[
-        ArgDef {
-            name: "fd",
-            kind: ArgKind::Int,
-        },
-        ArgDef {
-            name: "file",
-            kind: ArgKind::PathPtr {
-                direction: Direction::In,
-            },
-        },
-        ArgDef {
-            name: "flags",
             kind: ArgKind::Flags {
-                collection: "open_flags",
+                collection: "open_mode",
             },
-        },
-        ArgDef {
-            name: "mode",
-            kind: ArgKind::Int,
-        },
-    ],
-    ret: RetType::Fd,
-};
-
-pub static OPENAT_VCSU: SyscallDef = SyscallDef {
-    name: "openat$vcsu",
-    args: &[
-        ArgDef {
-            name: "fd",
-            kind: ArgKind::Int,
-        },
-        ArgDef {
-            name: "file",
-            kind: ArgKind::PathPtr {
-                direction: Direction::In,
-            },
-        },
-        ArgDef {
-            name: "flags",
-            kind: ArgKind::Flags {
-                collection: "open_flags",
-            },
-        },
-        ArgDef {
-            name: "mode",
-            kind: ArgKind::Int,
-        },
-    ],
-    ret: RetType::Fd,
-};
-
-pub static OPENAT_NULL: SyscallDef = SyscallDef {
-    name: "openat$null",
-    args: &[
-        ArgDef {
-            name: "fd",
-            kind: ArgKind::Int,
-        },
-        ArgDef {
-            name: "file",
-            kind: ArgKind::PathPtr {
-                direction: Direction::In,
-            },
-        },
-        ArgDef {
-            name: "flags",
-            kind: ArgKind::Flags {
-                collection: "open_flags",
-            },
-        },
-        ArgDef {
-            name: "mode",
-            kind: ArgKind::Int,
-        },
-    ],
-    ret: RetType::Fd,
-};
-
-pub static OPENAT_ZERO: SyscallDef = SyscallDef {
-    name: "openat$zero",
-    args: &[
-        ArgDef {
-            name: "fd",
-            kind: ArgKind::Int,
-        },
-        ArgDef {
-            name: "file",
-            kind: ArgKind::PathPtr {
-                direction: Direction::In,
-            },
-        },
-        ArgDef {
-            name: "flags",
-            kind: ArgKind::Flags {
-                collection: "open_flags",
-            },
-        },
-        ArgDef {
-            name: "mode",
-            kind: ArgKind::Int,
-        },
-    ],
-    ret: RetType::Fd,
-};
-
-pub static OPENAT_FULL: SyscallDef = SyscallDef {
-    name: "openat$full",
-    args: &[
-        ArgDef {
-            name: "fd",
-            kind: ArgKind::Int,
-        },
-        ArgDef {
-            name: "file",
-            kind: ArgKind::PathPtr {
-                direction: Direction::In,
-            },
-        },
-        ArgDef {
-            name: "flags",
-            kind: ArgKind::Flags {
-                collection: "open_flags",
-            },
-        },
-        ArgDef {
-            name: "mode",
-            kind: ArgKind::Int,
-        },
-    ],
-    ret: RetType::Fd,
-};
-
-pub static OPENAT_IRNET: SyscallDef = SyscallDef {
-    name: "openat$irnet",
-    args: &[
-        ArgDef {
-            name: "fd",
-            kind: ArgKind::Int,
-        },
-        ArgDef {
-            name: "file",
-            kind: ArgKind::PathPtr {
-                direction: Direction::In,
-            },
-        },
-        ArgDef {
-            name: "flags",
-            kind: ArgKind::Flags {
-                collection: "open_flags",
-            },
-        },
-        ArgDef {
-            name: "mode",
-            kind: ArgKind::Int,
-        },
-    ],
-    ret: RetType::Fd,
-};
-
-pub static OPENAT_HWRNG: SyscallDef = SyscallDef {
-    name: "openat$hwrng",
-    args: &[
-        ArgDef {
-            name: "fd",
-            kind: ArgKind::Int,
-        },
-        ArgDef {
-            name: "file",
-            kind: ArgKind::PathPtr {
-                direction: Direction::In,
-            },
-        },
-        ArgDef {
-            name: "flags",
-            kind: ArgKind::Flags {
-                collection: "open_flags",
-            },
-        },
-        ArgDef {
-            name: "mode",
-            kind: ArgKind::Int,
-        },
-    ],
-    ret: RetType::Fd,
-};
-
-pub static OPENAT_HPET: SyscallDef = SyscallDef {
-    name: "openat$hpet",
-    args: &[
-        ArgDef {
-            name: "fd",
-            kind: ArgKind::Int,
-        },
-        ArgDef {
-            name: "file",
-            kind: ArgKind::PathPtr {
-                direction: Direction::In,
-            },
-        },
-        ArgDef {
-            name: "flags",
-            kind: ArgKind::Flags {
-                collection: "open_flags",
-            },
-        },
-        ArgDef {
-            name: "mode",
-            kind: ArgKind::Int,
-        },
-    ],
-    ret: RetType::Fd,
-};
-
-pub static OPENAT_AUTOFS: SyscallDef = SyscallDef {
-    name: "openat$autofs",
-    args: &[
-        ArgDef {
-            name: "fd",
-            kind: ArgKind::Int,
-        },
-        ArgDef {
-            name: "file",
-            kind: ArgKind::PathPtr {
-                direction: Direction::In,
-            },
-        },
-        ArgDef {
-            name: "flags",
-            kind: ArgKind::Flags {
-                collection: "open_flags",
-            },
-        },
-        ArgDef {
-            name: "mode",
-            kind: ArgKind::Int,
         },
     ],
     ret: RetType::Int,
 };
 
-pub static OPENAT_KEYCHORD: SyscallDef = SyscallDef {
-    name: "openat$keychord",
-    args: &[
-        ArgDef {
-            name: "fd",
-            kind: ArgKind::Int,
-        },
-        ArgDef {
-            name: "file",
-            kind: ArgKind::PathPtr {
-                direction: Direction::In,
-            },
-        },
-        ArgDef {
-            name: "flags",
-            kind: ArgKind::Flags {
-                collection: "open_flags",
-            },
-        },
-        ArgDef {
-            name: "mode",
-            kind: ArgKind::Int,
-        },
-    ],
-    ret: RetType::Fd,
-};
-
-pub static OPENAT_ZYGOTE: SyscallDef = SyscallDef {
-    name: "openat$zygote",
-    args: &[
-        ArgDef {
-            name: "fd",
-            kind: ArgKind::Int,
-        },
-        ArgDef {
-            name: "file",
-            kind: ArgKind::PathPtr {
-                direction: Direction::In,
-            },
-        },
-        ArgDef {
-            name: "flags",
-            kind: ArgKind::Flags {
-                collection: "open_flags",
-            },
-        },
-        ArgDef {
-            name: "mode",
-            kind: ArgKind::Int,
-        },
-    ],
-    ret: RetType::Fd,
-};
-
-pub static OPENAT_PKTCDVD: SyscallDef = SyscallDef {
-    name: "openat$pktcdvd",
-    args: &[
-        ArgDef {
-            name: "fd",
-            kind: ArgKind::Int,
-        },
-        ArgDef {
-            name: "file",
-            kind: ArgKind::PathPtr {
-                direction: Direction::In,
-            },
-        },
-        ArgDef {
-            name: "flags",
-            kind: ArgKind::Flags {
-                collection: "open_flags",
-            },
-        },
-        ArgDef {
-            name: "mode",
-            kind: ArgKind::Int,
-        },
-    ],
-    ret: RetType::Fd,
-};
-
-pub static OPENAT_LIGHTNVM: SyscallDef = SyscallDef {
-    name: "openat$lightnvm",
-    args: &[
-        ArgDef {
-            name: "fd",
-            kind: ArgKind::Int,
-        },
-        ArgDef {
-            name: "file",
-            kind: ArgKind::PathPtr {
-                direction: Direction::In,
-            },
-        },
-        ArgDef {
-            name: "flags",
-            kind: ArgKind::Flags {
-                collection: "open_flags",
-            },
-        },
-        ArgDef {
-            name: "mode",
-            kind: ArgKind::Int,
-        },
-    ],
-    ret: RetType::Fd,
-};
-
-pub static OPENAT_XENEVTCHN: SyscallDef = SyscallDef {
-    name: "openat$xenevtchn",
-    args: &[
-        ArgDef {
-            name: "fd",
-            kind: ArgKind::Int,
-        },
-        ArgDef {
-            name: "file",
-            kind: ArgKind::PathPtr {
-                direction: Direction::In,
-            },
-        },
-        ArgDef {
-            name: "flags",
-            kind: ArgKind::Flags {
-                collection: "open_flags",
-            },
-        },
-        ArgDef {
-            name: "mode",
-            kind: ArgKind::Int,
-        },
-    ],
-    ret: RetType::Fd,
-};
-
-pub static OPENAT_DLM_CONTROL: SyscallDef = SyscallDef {
-    name: "openat$dlm_control",
-    args: &[
-        ArgDef {
-            name: "fd",
-            kind: ArgKind::Int,
-        },
-        ArgDef {
-            name: "file",
-            kind: ArgKind::PathPtr {
-                direction: Direction::In,
-            },
-        },
-        ArgDef {
-            name: "flags",
-            kind: ArgKind::Flags {
-                collection: "open_flags",
-            },
-        },
-        ArgDef {
-            name: "mode",
-            kind: ArgKind::Int,
-        },
-    ],
-    ret: RetType::Fd,
-};
-
-pub static OPENAT_DLM_MONITOR: SyscallDef = SyscallDef {
-    name: "openat$dlm_monitor",
-    args: &[
-        ArgDef {
-            name: "fd",
-            kind: ArgKind::Int,
-        },
-        ArgDef {
-            name: "file",
-            kind: ArgKind::PathPtr {
-                direction: Direction::In,
-            },
-        },
-        ArgDef {
-            name: "flags",
-            kind: ArgKind::Flags {
-                collection: "open_flags",
-            },
-        },
-        ArgDef {
-            name: "mode",
-            kind: ArgKind::Int,
-        },
-    ],
-    ret: RetType::Fd,
-};
-
-pub static OPENAT_DLM_PLOCK: SyscallDef = SyscallDef {
-    name: "openat$dlm_plock",
-    args: &[
-        ArgDef {
-            name: "fd",
-            kind: ArgKind::Int,
-        },
-        ArgDef {
-            name: "file",
-            kind: ArgKind::PathPtr {
-                direction: Direction::In,
-            },
-        },
-        ArgDef {
-            name: "flags",
-            kind: ArgKind::Flags {
-                collection: "open_flags",
-            },
-        },
-        ArgDef {
-            name: "mode",
-            kind: ArgKind::Int,
-        },
-    ],
-    ret: RetType::Fd,
-};
-
-pub static OPENAT_BTRFS_CONTROL: SyscallDef = SyscallDef {
-    name: "openat$btrfs_control",
-    args: &[
-        ArgDef {
-            name: "fd",
-            kind: ArgKind::Int,
-        },
-        ArgDef {
-            name: "file",
-            kind: ArgKind::PathPtr {
-                direction: Direction::In,
-            },
-        },
-        ArgDef {
-            name: "flags",
-            kind: ArgKind::Flags {
-                collection: "open_flags",
-            },
-        },
-        ArgDef {
-            name: "mode",
-            kind: ArgKind::Int,
-        },
-    ],
-    ret: RetType::Fd,
-};
-
-pub static OPENAT_UBI_CTRL: SyscallDef = SyscallDef {
-    name: "openat$ubi_ctrl",
-    args: &[
-        ArgDef {
-            name: "fd",
-            kind: ArgKind::Int,
-        },
-        ArgDef {
-            name: "file",
-            kind: ArgKind::PathPtr {
-                direction: Direction::In,
-            },
-        },
-        ArgDef {
-            name: "flags",
-            kind: ArgKind::Flags {
-                collection: "open_flags",
-            },
-        },
-        ArgDef {
-            name: "mode",
-            kind: ArgKind::Int,
-        },
-    ],
-    ret: RetType::Fd,
-};
-
-pub static OPENAT_CACHEFILES: SyscallDef = SyscallDef {
-    name: "openat$cachefiles",
-    args: &[
-        ArgDef {
-            name: "fd",
-            kind: ArgKind::Int,
-        },
-        ArgDef {
-            name: "file",
-            kind: ArgKind::PathPtr {
-                direction: Direction::In,
-            },
-        },
-        ArgDef {
-            name: "flags",
-            kind: ArgKind::Flags {
-                collection: "open_flags",
-            },
-        },
-        ArgDef {
-            name: "mode",
-            kind: ArgKind::Int,
-        },
-    ],
-    ret: RetType::Fd,
-};
-
-pub static OPENAT_NDCTL0: SyscallDef = SyscallDef {
-    name: "openat$ndctl0",
-    args: &[
-        ArgDef {
-            name: "fd",
-            kind: ArgKind::Int,
-        },
-        ArgDef {
-            name: "file",
-            kind: ArgKind::PathPtr {
-                direction: Direction::In,
-            },
-        },
-        ArgDef {
-            name: "flags",
-            kind: ArgKind::Flags {
-                collection: "open_flags",
-            },
-        },
-        ArgDef {
-            name: "mode",
-            kind: ArgKind::Int,
-        },
-    ],
-    ret: RetType::Fd,
-};
-
-pub static OPENAT_NMEM0: SyscallDef = SyscallDef {
-    name: "openat$nmem0",
-    args: &[
-        ArgDef {
-            name: "fd",
-            kind: ArgKind::Int,
-        },
-        ArgDef {
-            name: "file",
-            kind: ArgKind::PathPtr {
-                direction: Direction::In,
-            },
-        },
-        ArgDef {
-            name: "flags",
-            kind: ArgKind::Flags {
-                collection: "open_flags",
-            },
-        },
-        ArgDef {
-            name: "mode",
-            kind: ArgKind::Int,
-        },
-    ],
-    ret: RetType::Fd,
-};
-
-pub static OPENAT_NVRAM: SyscallDef = SyscallDef {
-    name: "openat$nvram",
-    args: &[
-        ArgDef {
-            name: "fd",
-            kind: ArgKind::Int,
-        },
-        ArgDef {
-            name: "file",
-            kind: ArgKind::PathPtr {
-                direction: Direction::In,
-            },
-        },
-        ArgDef {
-            name: "flags",
-            kind: ArgKind::Flags {
-                collection: "open_flags",
-            },
-        },
-        ArgDef {
-            name: "mode",
-            kind: ArgKind::Int,
-        },
-    ],
-    ret: RetType::Fd,
-};
-
-pub static OPENAT_OCFS2_CONTROL: SyscallDef = SyscallDef {
-    name: "openat$ocfs2_control",
-    args: &[
-        ArgDef {
-            name: "fd",
-            kind: ArgKind::Int,
-        },
-        ArgDef {
-            name: "file",
-            kind: ArgKind::PathPtr {
-                direction: Direction::In,
-            },
-        },
-        ArgDef {
-            name: "flags",
-            kind: ArgKind::Flags {
-                collection: "open_flags",
-            },
-        },
-        ArgDef {
-            name: "mode",
-            kind: ArgKind::Int,
-        },
-    ],
-    ret: RetType::Fd,
-};
-
-pub static OPENAT_NVME_FABRICS: SyscallDef = SyscallDef {
-    name: "openat$nvme_fabrics",
-    args: &[
-        ArgDef {
-            name: "fd",
-            kind: ArgKind::Int,
-        },
-        ArgDef {
-            name: "file",
-            kind: ArgKind::PathPtr {
-                direction: Direction::In,
-            },
-        },
-        ArgDef {
-            name: "flags",
-            kind: ArgKind::Flags {
-                collection: "open_flags",
-            },
-        },
-        ArgDef {
-            name: "mode",
-            kind: ArgKind::Int,
-        },
-    ],
-    ret: RetType::Fd,
-};
-
-pub static REGISTRY: Lazy<HashMap<MirageSysno, &'static SyscallDef>> = Lazy::new(|| {
+pub static REGISTRY: Lazy<HashMap<Sysnr, &'static SyscallDef>> = Lazy::new(|| {
     let mut m = HashMap::new();
-    m.insert(MirageSysno::Openat, &OPENAT_SYSFS);
-    m.insert(MirageSysno::Open, &OPEN);
-    m.insert(MirageSysno::Openat, &OPENAT);
-    m.insert(MirageSysno::Openat2, &OPENAT2_DIR);
-    m.insert(MirageSysno::Openat2, &OPENAT2);
-    m.insert(MirageSysno::Creat, &CREAT);
-    m.insert(MirageSysno::Close, &CLOSE);
-    m.insert(MirageSysno::Read, &READ);
-    m.insert(MirageSysno::Pread64, &PREAD64);
-    m.insert(MirageSysno::Readv, &READV);
-    m.insert(MirageSysno::Preadv, &PREADV);
-    m.insert(MirageSysno::Preadv2, &PREADV2);
-    m.insert(MirageSysno::Write, &WRITE);
-    m.insert(MirageSysno::Pwrite64, &PWRITE64);
-    m.insert(MirageSysno::Writev, &WRITEV);
-    m.insert(MirageSysno::Pwritev, &PWRITEV);
-    m.insert(MirageSysno::Pwritev2, &PWRITEV2);
-    m.insert(MirageSysno::Lseek, &LSEEK);
-    m.insert(MirageSysno::CopyFileRange, &COPY_FILE_RANGE);
-    m.insert(MirageSysno::Dup, &DUP);
-    m.insert(MirageSysno::Dup2, &DUP2);
-    m.insert(MirageSysno::Dup3, &DUP3);
-    m.insert(MirageSysno::Pipe, &PIPE);
-    m.insert(MirageSysno::Pipe2, &PIPE2);
-    m.insert(MirageSysno::Tee, &TEE);
-    m.insert(MirageSysno::Splice, &SPLICE);
-    m.insert(MirageSysno::Vmsplice, &VMSPLICE);
-    m.insert(MirageSysno::Sendfile, &SENDFILE);
-    m.insert(MirageSysno::Stat, &STAT);
-    m.insert(MirageSysno::Lstat, &LSTAT);
-    m.insert(MirageSysno::Fstat, &FSTAT);
-    m.insert(MirageSysno::Newfstatat, &NEWFSTATAT);
-    m.insert(MirageSysno::Statx, &STATX);
-    m.insert(MirageSysno::Cachestat, &CACHESTAT);
-    m.insert(MirageSysno::Poll, &POLL);
-    m.insert(MirageSysno::Ppoll, &PPOLL);
-    m.insert(MirageSysno::Select, &SELECT);
-    m.insert(MirageSysno::Pselect6, &PSELECT6);
-    m.insert(MirageSysno::EpollCreate, &EPOLL_CREATE);
-    m.insert(MirageSysno::EpollCreate1, &EPOLL_CREATE1);
-    m.insert(MirageSysno::EpollCtl, &EPOLL_CTL_EPOLL_CTL_ADD);
-    m.insert(MirageSysno::EpollWait, &EPOLL_WAIT);
-    m.insert(MirageSysno::EpollPwait, &EPOLL_PWAIT);
-    m.insert(MirageSysno::EpollPwait2, &EPOLL_PWAIT2);
-    m.insert(MirageSysno::Signalfd, &SIGNALFD);
-    m.insert(MirageSysno::Signalfd4, &SIGNALFD4);
-    m.insert(MirageSysno::TimerfdCreate, &TIMERFD_CREATE);
-    m.insert(MirageSysno::TimerfdSettime, &TIMERFD_SETTIME);
-    m.insert(MirageSysno::TimerfdGettime, &TIMERFD_GETTIME);
-    m.insert(MirageSysno::Ioctl, &IOCTL_TFD_IOC_SET_TICKS);
-    m.insert(MirageSysno::Eventfd, &EVENTFD);
-    m.insert(MirageSysno::Eventfd2, &EVENTFD2);
-    m.insert(MirageSysno::Brk, &BRK);
-    m.insert(MirageSysno::Mmap, &MMAP);
-    m.insert(MirageSysno::Munmap, &MUNMAP);
-    m.insert(MirageSysno::Mremap, &MREMAP);
-    m.insert(MirageSysno::RemapFilePages, &REMAP_FILE_PAGES);
-    m.insert(MirageSysno::Mprotect, &MPROTECT);
-    m.insert(MirageSysno::Msync, &MSYNC);
-    m.insert(MirageSysno::Madvise, &MADVISE);
-    m.insert(MirageSysno::ProcessMadvise, &PROCESS_MADVISE);
-    m.insert(MirageSysno::ProcessMrelease, &PROCESS_MRELEASE);
-    m.insert(MirageSysno::Fadvise64, &FADVISE64);
-    m.insert(MirageSysno::Readahead, &READAHEAD);
-    m.insert(MirageSysno::Mbind, &MBIND);
-    m.insert(MirageSysno::MovePages, &MOVE_PAGES);
-    m.insert(MirageSysno::MigratePages, &MIGRATE_PAGES);
-    m.insert(MirageSysno::SetMempolicy, &SET_MEMPOLICY);
-    m.insert(MirageSysno::GetMempolicy, &GET_MEMPOLICY);
-    m.insert(MirageSysno::SetMempolicyHomeNode, &SET_MEMPOLICY_HOME_NODE);
-    m.insert(MirageSysno::Mincore, &MINCORE);
-    m.insert(MirageSysno::Mlock, &MLOCK);
-    m.insert(MirageSysno::Mlock2, &MLOCK2);
-    m.insert(MirageSysno::Munlock, &MUNLOCK);
-    m.insert(MirageSysno::Mlockall, &MLOCKALL);
-    m.insert(MirageSysno::Munlockall, &MUNLOCKALL);
-    m.insert(MirageSysno::Kcmp, &KCMP);
-    m.insert(MirageSysno::MemfdCreate, &MEMFD_CREATE);
-    m.insert(MirageSysno::MemfdSecret, &MEMFD_SECRET);
-    m.insert(MirageSysno::PkeyAlloc, &PKEY_ALLOC);
-    m.insert(MirageSysno::PkeyFree, &PKEY_FREE);
-    m.insert(MirageSysno::PkeyMprotect, &PKEY_MPROTECT);
-    m.insert(MirageSysno::RestartSyscall, &RESTART_SYSCALL);
-    m.insert(MirageSysno::Ioctl, &IOCTL);
-    m.insert(MirageSysno::Fcntl, &FCNTL_DUPFD);
-    m.insert(MirageSysno::Ptrace, &PTRACE);
-    m.insert(MirageSysno::MapShadowStack, &MAP_SHADOW_STACK);
-    m.insert(MirageSysno::Capget, &CAPGET);
-    m.insert(MirageSysno::Capset, &CAPSET);
-    m.insert(MirageSysno::MqOpen, &MQ_OPEN);
-    m.insert(MirageSysno::MqTimedsend, &MQ_TIMEDSEND);
-    m.insert(MirageSysno::MqTimedreceive, &MQ_TIMEDRECEIVE);
-    m.insert(MirageSysno::MqNotify, &MQ_NOTIFY);
-    m.insert(MirageSysno::MqGetsetattr, &MQ_GETSETATTR);
-    m.insert(MirageSysno::MqUnlink, &MQ_UNLINK);
-    m.insert(MirageSysno::Mknod, &MKNOD);
-    m.insert(MirageSysno::Mknodat, &MKNODAT_LOOP);
-    m.insert(MirageSysno::Mknodat, &MKNODAT);
-    m.insert(MirageSysno::Chmod, &CHMOD);
-    m.insert(MirageSysno::Fchmod, &FCHMOD);
-    m.insert(MirageSysno::Fchmodat, &FCHMODAT);
-    m.insert(MirageSysno::Chown, &CHOWN);
-    m.insert(MirageSysno::Lchown, &LCHOWN);
-    m.insert(MirageSysno::Fchown, &FCHOWN);
-    m.insert(MirageSysno::Fchownat, &FCHOWNAT);
-    m.insert(MirageSysno::Fallocate, &FALLOCATE);
-    m.insert(MirageSysno::Faccessat, &FACCESSAT);
-    m.insert(MirageSysno::Faccessat2, &FACCESSAT2);
-    m.insert(MirageSysno::Utime, &UTIME);
-    m.insert(MirageSysno::Utimes, &UTIMES);
-    m.insert(MirageSysno::Futimesat, &FUTIMESAT);
-    m.insert(MirageSysno::Utimensat, &UTIMENSAT);
-    m.insert(MirageSysno::Clone, &CLONE);
-    m.insert(MirageSysno::Clone3, &CLONE3);
-    m.insert(MirageSysno::Getgid, &GETGID);
-    m.insert(MirageSysno::Getegid, &GETEGID);
-    m.insert(MirageSysno::Setuid, &SETUID);
-    m.insert(MirageSysno::Setgid, &SETGID);
-    m.insert(MirageSysno::Getuid, &GETUID);
-    m.insert(MirageSysno::Geteuid, &GETEUID);
-    m.insert(MirageSysno::Setpgid, &SETPGID);
-    m.insert(MirageSysno::Getpgid, &GETPGID);
-    m.insert(MirageSysno::Getpgrp, &GETPGRP);
-    m.insert(MirageSysno::Getpid, &GETPID);
-    m.insert(MirageSysno::Gettid, &GETTID);
-    m.insert(MirageSysno::Setreuid, &SETREUID);
-    m.insert(MirageSysno::Setregid, &SETREGID);
-    m.insert(MirageSysno::Setresuid, &SETRESUID);
-    m.insert(MirageSysno::Setresgid, &SETRESGID);
-    m.insert(MirageSysno::Getresuid, &GETRESUID);
-    m.insert(MirageSysno::Getresgid, &GETRESGID);
-    m.insert(MirageSysno::Setfsuid, &SETFSUID);
-    m.insert(MirageSysno::Setfsgid, &SETFSGID);
-    m.insert(MirageSysno::Getgroups, &GETGROUPS);
-    m.insert(MirageSysno::Setgroups, &SETGROUPS);
-    m.insert(MirageSysno::Personality, &PERSONALITY);
-    m.insert(MirageSysno::Link, &LINK);
-    m.insert(MirageSysno::Linkat, &LINKAT);
-    m.insert(MirageSysno::Symlinkat, &SYMLINKAT);
-    m.insert(MirageSysno::Symlink, &SYMLINK);
-    m.insert(MirageSysno::Unlink, &UNLINK);
-    m.insert(MirageSysno::Unlinkat, &UNLINKAT);
-    m.insert(MirageSysno::Readlink, &READLINK);
-    m.insert(MirageSysno::Readlinkat, &READLINKAT);
-    m.insert(MirageSysno::Rename, &RENAME);
-    m.insert(MirageSysno::Renameat, &RENAMEAT);
-    m.insert(MirageSysno::Renameat2, &RENAMEAT2);
-    m.insert(MirageSysno::Mkdir, &MKDIR);
-    m.insert(MirageSysno::Mkdirat, &MKDIRAT);
-    m.insert(MirageSysno::Rmdir, &RMDIR);
-    m.insert(MirageSysno::Truncate, &TRUNCATE);
-    m.insert(MirageSysno::Ftruncate, &FTRUNCATE);
-    m.insert(MirageSysno::Flock, &FLOCK);
-    m.insert(MirageSysno::Fsync, &FSYNC);
-    m.insert(MirageSysno::Fdatasync, &FDATASYNC);
-    m.insert(MirageSysno::Sync, &SYNC);
-    m.insert(MirageSysno::Syncfs, &SYNCFS);
-    m.insert(MirageSysno::SyncFileRange, &SYNC_FILE_RANGE);
-    m.insert(MirageSysno::LookupDcookie, &LOOKUP_DCOOKIE);
-    m.insert(MirageSysno::Getdents, &GETDENTS);
-    m.insert(MirageSysno::Getdents64, &GETDENTS64);
-    m.insert(MirageSysno::NameToHandleAt, &NAME_TO_HANDLE_AT);
-    m.insert(MirageSysno::OpenByHandleAt, &OPEN_BY_HANDLE_AT);
-    m.insert(MirageSysno::Chroot, &CHROOT);
-    m.insert(MirageSysno::Getcwd, &GETCWD);
-    m.insert(MirageSysno::Chdir, &CHDIR);
-    m.insert(MirageSysno::Fchdir, &FCHDIR);
-    m.insert(MirageSysno::PivotRoot, &PIVOT_ROOT);
-    m.insert(MirageSysno::Sysfs, &SYSFS_1);
-    m.insert(MirageSysno::Statfs, &STATFS);
-    m.insert(MirageSysno::Fstatfs, &FSTATFS);
-    m.insert(MirageSysno::InitModule, &INIT_MODULE);
-    m.insert(MirageSysno::FinitModule, &FINIT_MODULE);
-    m.insert(MirageSysno::DeleteModule, &DELETE_MODULE);
-    m.insert(MirageSysno::KexecLoad, &KEXEC_LOAD);
-    m.insert(MirageSysno::Syslog, &SYSLOG);
-    m.insert(MirageSysno::Uname, &UNAME);
-    m.insert(MirageSysno::Sysinfo, &SYSINFO);
-    m.insert(MirageSysno::Ustat, &USTAT);
-    m.insert(MirageSysno::Acct, &ACCT);
-    m.insert(MirageSysno::Getrusage, &GETRUSAGE);
-    m.insert(MirageSysno::Getrlimit, &GETRLIMIT);
-    m.insert(MirageSysno::Setrlimit, &SETRLIMIT);
-    m.insert(MirageSysno::Prlimit64, &PRLIMIT64);
-    m.insert(MirageSysno::Iopl, &IOPL);
-    m.insert(MirageSysno::Ioperm, &IOPERM);
-    m.insert(MirageSysno::IoprioGet, &IOPRIO_GET_PID);
-    m.insert(MirageSysno::IoprioSet, &IOPRIO_SET_PID);
-    m.insert(MirageSysno::TimerCreate, &TIMER_CREATE);
-    m.insert(MirageSysno::TimerGettime, &TIMER_GETTIME);
-    m.insert(MirageSysno::TimerGetoverrun, &TIMER_GETOVERRUN);
-    m.insert(MirageSysno::TimerSettime, &TIMER_SETTIME);
-    m.insert(MirageSysno::TimerDelete, &TIMER_DELETE);
-    m.insert(MirageSysno::Time, &TIME);
-    m.insert(MirageSysno::ClockGettime, &CLOCK_GETTIME);
-    m.insert(MirageSysno::ClockSettime, &CLOCK_SETTIME);
-    m.insert(MirageSysno::ClockAdjtime, &CLOCK_ADJTIME);
-    m.insert(MirageSysno::ClockGetres, &CLOCK_GETRES);
-    m.insert(MirageSysno::ClockNanosleep, &CLOCK_NANOSLEEP);
-    m.insert(MirageSysno::RtSigaction, &RT_SIGACTION);
-    m.insert(MirageSysno::RtSigprocmask, &RT_SIGPROCMASK);
-    m.insert(MirageSysno::RtSigreturn, &RT_SIGRETURN);
-    m.insert(MirageSysno::RtSigpending, &RT_SIGPENDING);
-    m.insert(MirageSysno::RtSigtimedwait, &RT_SIGTIMEDWAIT);
-    m.insert(MirageSysno::RtSigsuspend, &RT_SIGSUSPEND);
-    m.insert(MirageSysno::RtSigqueueinfo, &RT_SIGQUEUEINFO);
-    m.insert(MirageSysno::RtTgsigqueueinfo, &RT_TGSIGQUEUEINFO);
-    m.insert(MirageSysno::Sigaltstack, &SIGALTSTACK);
-    m.insert(MirageSysno::Tgkill, &TGKILL);
-    m.insert(MirageSysno::Tkill, &TKILL);
-    m.insert(MirageSysno::Pause, &PAUSE);
-    m.insert(MirageSysno::Alarm, &ALARM);
-    m.insert(MirageSysno::Nanosleep, &NANOSLEEP);
-    m.insert(MirageSysno::Getitimer, &GETITIMER);
-    m.insert(MirageSysno::Setitimer, &SETITIMER);
-    m.insert(MirageSysno::Exit, &EXIT);
-    m.insert(MirageSysno::ExitGroup, &EXIT_GROUP);
-    m.insert(MirageSysno::Waitid, &WAITID);
-    m.insert(MirageSysno::Wait4, &WAIT4);
-    m.insert(MirageSysno::Times, &TIMES);
-    m.insert(MirageSysno::Kill, &KILL);
-    m.insert(MirageSysno::SetThreadArea, &SET_THREAD_AREA);
-    m.insert(MirageSysno::GetThreadArea, &GET_THREAD_AREA);
-    m.insert(MirageSysno::ModifyLdt, &MODIFY_LDT_READ);
-    m.insert(MirageSysno::ProcessVmReadv, &PROCESS_VM_READV);
-    m.insert(MirageSysno::ProcessVmWritev, &PROCESS_VM_WRITEV);
-    m.insert(MirageSysno::SetTidAddress, &SET_TID_ADDRESS);
-    m.insert(MirageSysno::Getpriority, &GETPRIORITY);
-    m.insert(MirageSysno::Setpriority, &SETPRIORITY);
-    m.insert(MirageSysno::SchedGetscheduler, &SCHED_GETSCHEDULER);
-    m.insert(MirageSysno::SchedSetscheduler, &SCHED_SETSCHEDULER);
-    m.insert(MirageSysno::SchedRrGetInterval, &SCHED_RR_GET_INTERVAL);
-    m.insert(MirageSysno::SchedGetparam, &SCHED_GETPARAM);
-    m.insert(MirageSysno::SchedSetparam, &SCHED_SETPARAM);
-    m.insert(MirageSysno::SchedGetaffinity, &SCHED_GETAFFINITY);
-    m.insert(MirageSysno::SchedSetaffinity, &SCHED_SETAFFINITY);
-    m.insert(MirageSysno::SchedGetattr, &SCHED_GETATTR);
-    m.insert(MirageSysno::SchedSetattr, &SCHED_SETATTR);
-    m.insert(MirageSysno::SchedYield, &SCHED_YIELD);
-    m.insert(MirageSysno::Getrandom, &GETRANDOM);
-    m.insert(MirageSysno::Reboot, &REBOOT);
-    m.insert(MirageSysno::Swapon, &SWAPON);
-    m.insert(MirageSysno::Swapoff, &SWAPOFF);
-    m.insert(MirageSysno::Sethostname, &SETHOSTNAME);
-    m.insert(MirageSysno::Setdomainname, &SETDOMAINNAME);
-    m.insert(MirageSysno::Gettimeofday, &GETTIMEOFDAY);
-    m.insert(MirageSysno::Settimeofday, &SETTIMEOFDAY);
-    m.insert(MirageSysno::Adjtimex, &ADJTIMEX);
-    m.insert(MirageSysno::Membarrier, &MEMBARRIER);
-    m.insert(MirageSysno::Rseq, &RSEQ);
-    m.insert(MirageSysno::PidfdSendSignal, &PIDFD_SEND_SIGNAL);
-    m.insert(MirageSysno::PidfdOpen, &PIDFD_OPEN);
-    m.insert(MirageSysno::PidfdGetfd, &PIDFD_GETFD);
-    m.insert(MirageSysno::CloseRange, &CLOSE_RANGE);
+    m.insert(Sysnr::r#open, &OPEN);
+    m.insert(Sysnr::r#openat, &OPENAT);
+    m.insert(Sysnr::r#openat2, &OPENAT2);
+    m.insert(Sysnr::r#creat, &CREAT);
+    m.insert(Sysnr::r#close, &CLOSE);
+    m.insert(Sysnr::r#read, &READ);
+    m.insert(Sysnr::r#pread64, &PREAD64);
+    m.insert(Sysnr::r#readv, &READV);
+    m.insert(Sysnr::r#preadv, &PREADV);
+    m.insert(Sysnr::r#preadv2, &PREADV2);
+    m.insert(Sysnr::r#write, &WRITE);
+    m.insert(Sysnr::r#pwrite64, &PWRITE64);
+    m.insert(Sysnr::r#writev, &WRITEV);
+    m.insert(Sysnr::r#pwritev, &PWRITEV);
+    m.insert(Sysnr::r#pwritev2, &PWRITEV2);
+    m.insert(Sysnr::r#lseek, &LSEEK);
+    m.insert(Sysnr::r#copy_file_range, &COPY_FILE_RANGE);
+    m.insert(Sysnr::r#dup, &DUP);
+    m.insert(Sysnr::r#dup2, &DUP2);
+    m.insert(Sysnr::r#dup3, &DUP3);
+    m.insert(Sysnr::r#pipe, &PIPE);
+    m.insert(Sysnr::r#pipe2, &PIPE2);
+    m.insert(Sysnr::r#tee, &TEE);
+    m.insert(Sysnr::r#splice, &SPLICE);
+    m.insert(Sysnr::r#vmsplice, &VMSPLICE);
+    m.insert(Sysnr::r#sendfile, &SENDFILE);
+    m.insert(Sysnr::r#stat, &STAT);
+    m.insert(Sysnr::r#lstat, &LSTAT);
+    m.insert(Sysnr::r#fstat, &FSTAT);
+    m.insert(Sysnr::r#newfstatat, &NEWFSTATAT);
+    m.insert(Sysnr::r#statx, &STATX);
+    m.insert(Sysnr::r#cachestat, &CACHESTAT);
+    m.insert(Sysnr::r#poll, &POLL);
+    m.insert(Sysnr::r#ppoll, &PPOLL);
+    m.insert(Sysnr::r#select, &SELECT);
+    m.insert(Sysnr::r#pselect6, &PSELECT6);
+    m.insert(Sysnr::r#epoll_create, &EPOLL_CREATE);
+    m.insert(Sysnr::r#epoll_create1, &EPOLL_CREATE1);
+    m.insert(Sysnr::r#epoll_wait, &EPOLL_WAIT);
+    m.insert(Sysnr::r#epoll_pwait, &EPOLL_PWAIT);
+    m.insert(Sysnr::r#epoll_pwait2, &EPOLL_PWAIT2);
+    m.insert(Sysnr::r#signalfd, &SIGNALFD);
+    m.insert(Sysnr::r#signalfd4, &SIGNALFD4);
+    m.insert(Sysnr::r#timerfd_create, &TIMERFD_CREATE);
+    m.insert(Sysnr::r#timerfd_settime, &TIMERFD_SETTIME);
+    m.insert(Sysnr::r#timerfd_gettime, &TIMERFD_GETTIME);
+    m.insert(Sysnr::r#eventfd, &EVENTFD);
+    m.insert(Sysnr::r#eventfd2, &EVENTFD2);
+    m.insert(Sysnr::r#brk, &BRK);
+    m.insert(Sysnr::r#mmap, &MMAP);
+    m.insert(Sysnr::r#munmap, &MUNMAP);
+    m.insert(Sysnr::r#mremap, &MREMAP);
+    m.insert(Sysnr::r#remap_file_pages, &REMAP_FILE_PAGES);
+    m.insert(Sysnr::r#mprotect, &MPROTECT);
+    m.insert(Sysnr::r#msync, &MSYNC);
+    m.insert(Sysnr::r#madvise, &MADVISE);
+    m.insert(Sysnr::r#process_madvise, &PROCESS_MADVISE);
+    m.insert(Sysnr::r#process_mrelease, &PROCESS_MRELEASE);
+    m.insert(Sysnr::r#fadvise64, &FADVISE64);
+    m.insert(Sysnr::r#readahead, &READAHEAD);
+    m.insert(Sysnr::r#mbind, &MBIND);
+    m.insert(Sysnr::r#move_pages, &MOVE_PAGES);
+    m.insert(Sysnr::r#migrate_pages, &MIGRATE_PAGES);
+    m.insert(Sysnr::r#set_mempolicy, &SET_MEMPOLICY);
+    m.insert(Sysnr::r#get_mempolicy, &GET_MEMPOLICY);
+    m.insert(Sysnr::r#set_mempolicy_home_node, &SET_MEMPOLICY_HOME_NODE);
+    m.insert(Sysnr::r#mincore, &MINCORE);
+    m.insert(Sysnr::r#mlock, &MLOCK);
+    m.insert(Sysnr::r#mlock2, &MLOCK2);
+    m.insert(Sysnr::r#munlock, &MUNLOCK);
+    m.insert(Sysnr::r#mlockall, &MLOCKALL);
+    m.insert(Sysnr::r#munlockall, &MUNLOCKALL);
+    m.insert(Sysnr::r#kcmp, &KCMP);
+    m.insert(Sysnr::r#memfd_create, &MEMFD_CREATE);
+    m.insert(Sysnr::r#memfd_secret, &MEMFD_SECRET);
+    m.insert(Sysnr::r#pkey_alloc, &PKEY_ALLOC);
+    m.insert(Sysnr::r#pkey_free, &PKEY_FREE);
+    m.insert(Sysnr::r#pkey_mprotect, &PKEY_MPROTECT);
+    m.insert(Sysnr::r#restart_syscall, &RESTART_SYSCALL);
+    m.insert(Sysnr::r#ioctl, &IOCTL);
+    m.insert(Sysnr::r#ptrace, &PTRACE);
+    m.insert(Sysnr::r#map_shadow_stack, &MAP_SHADOW_STACK);
+    m.insert(Sysnr::r#capget, &CAPGET);
+    m.insert(Sysnr::r#capset, &CAPSET);
+    m.insert(Sysnr::r#mq_open, &MQ_OPEN);
+    m.insert(Sysnr::r#mq_timedsend, &MQ_TIMEDSEND);
+    m.insert(Sysnr::r#mq_timedreceive, &MQ_TIMEDRECEIVE);
+    m.insert(Sysnr::r#mq_notify, &MQ_NOTIFY);
+    m.insert(Sysnr::r#mq_getsetattr, &MQ_GETSETATTR);
+    m.insert(Sysnr::r#mq_unlink, &MQ_UNLINK);
+    m.insert(Sysnr::r#mknod, &MKNOD);
+    m.insert(Sysnr::r#mknodat, &MKNODAT);
+    m.insert(Sysnr::r#chmod, &CHMOD);
+    m.insert(Sysnr::r#fchmod, &FCHMOD);
+    m.insert(Sysnr::r#fchmodat, &FCHMODAT);
+    m.insert(Sysnr::r#chown, &CHOWN);
+    m.insert(Sysnr::r#lchown, &LCHOWN);
+    m.insert(Sysnr::r#fchown, &FCHOWN);
+    m.insert(Sysnr::r#fchownat, &FCHOWNAT);
+    m.insert(Sysnr::r#fallocate, &FALLOCATE);
+    m.insert(Sysnr::r#faccessat, &FACCESSAT);
+    m.insert(Sysnr::r#faccessat2, &FACCESSAT2);
+    m.insert(Sysnr::r#utime, &UTIME);
+    m.insert(Sysnr::r#utimes, &UTIMES);
+    m.insert(Sysnr::r#futimesat, &FUTIMESAT);
+    m.insert(Sysnr::r#utimensat, &UTIMENSAT);
+    m.insert(Sysnr::r#clone, &CLONE);
+    m.insert(Sysnr::r#clone3, &CLONE3);
+    m.insert(Sysnr::r#getgid, &GETGID);
+    m.insert(Sysnr::r#getegid, &GETEGID);
+    m.insert(Sysnr::r#setuid, &SETUID);
+    m.insert(Sysnr::r#setgid, &SETGID);
+    m.insert(Sysnr::r#getuid, &GETUID);
+    m.insert(Sysnr::r#geteuid, &GETEUID);
+    m.insert(Sysnr::r#setpgid, &SETPGID);
+    m.insert(Sysnr::r#getpgid, &GETPGID);
+    m.insert(Sysnr::r#getpgrp, &GETPGRP);
+    m.insert(Sysnr::r#getpid, &GETPID);
+    m.insert(Sysnr::r#gettid, &GETTID);
+    m.insert(Sysnr::r#setreuid, &SETREUID);
+    m.insert(Sysnr::r#setregid, &SETREGID);
+    m.insert(Sysnr::r#setresuid, &SETRESUID);
+    m.insert(Sysnr::r#setresgid, &SETRESGID);
+    m.insert(Sysnr::r#getresuid, &GETRESUID);
+    m.insert(Sysnr::r#getresgid, &GETRESGID);
+    m.insert(Sysnr::r#setfsuid, &SETFSUID);
+    m.insert(Sysnr::r#setfsgid, &SETFSGID);
+    m.insert(Sysnr::r#getgroups, &GETGROUPS);
+    m.insert(Sysnr::r#setgroups, &SETGROUPS);
+    m.insert(Sysnr::r#personality, &PERSONALITY);
+    m.insert(Sysnr::r#link, &LINK);
+    m.insert(Sysnr::r#linkat, &LINKAT);
+    m.insert(Sysnr::r#symlinkat, &SYMLINKAT);
+    m.insert(Sysnr::r#symlink, &SYMLINK);
+    m.insert(Sysnr::r#unlink, &UNLINK);
+    m.insert(Sysnr::r#unlinkat, &UNLINKAT);
+    m.insert(Sysnr::r#readlink, &READLINK);
+    m.insert(Sysnr::r#readlinkat, &READLINKAT);
+    m.insert(Sysnr::r#rename, &RENAME);
+    m.insert(Sysnr::r#renameat, &RENAMEAT);
+    m.insert(Sysnr::r#renameat2, &RENAMEAT2);
+    m.insert(Sysnr::r#mkdir, &MKDIR);
+    m.insert(Sysnr::r#mkdirat, &MKDIRAT);
+    m.insert(Sysnr::r#rmdir, &RMDIR);
+    m.insert(Sysnr::r#truncate, &TRUNCATE);
+    m.insert(Sysnr::r#ftruncate, &FTRUNCATE);
+    m.insert(Sysnr::r#flock, &FLOCK);
+    m.insert(Sysnr::r#fsync, &FSYNC);
+    m.insert(Sysnr::r#fdatasync, &FDATASYNC);
+    m.insert(Sysnr::r#sync, &SYNC);
+    m.insert(Sysnr::r#syncfs, &SYNCFS);
+    m.insert(Sysnr::r#sync_file_range, &SYNC_FILE_RANGE);
+    m.insert(Sysnr::r#lookup_dcookie, &LOOKUP_DCOOKIE);
+    m.insert(Sysnr::r#getdents, &GETDENTS);
+    m.insert(Sysnr::r#getdents64, &GETDENTS64);
+    m.insert(Sysnr::r#name_to_handle_at, &NAME_TO_HANDLE_AT);
+    m.insert(Sysnr::r#open_by_handle_at, &OPEN_BY_HANDLE_AT);
+    m.insert(Sysnr::r#chroot, &CHROOT);
+    m.insert(Sysnr::r#getcwd, &GETCWD);
+    m.insert(Sysnr::r#chdir, &CHDIR);
+    m.insert(Sysnr::r#fchdir, &FCHDIR);
+    m.insert(Sysnr::r#pivot_root, &PIVOT_ROOT);
+    m.insert(Sysnr::r#statfs, &STATFS);
+    m.insert(Sysnr::r#fstatfs, &FSTATFS);
+    m.insert(Sysnr::r#init_module, &INIT_MODULE);
+    m.insert(Sysnr::r#finit_module, &FINIT_MODULE);
+    m.insert(Sysnr::r#delete_module, &DELETE_MODULE);
+    m.insert(Sysnr::r#kexec_load, &KEXEC_LOAD);
+    m.insert(Sysnr::r#syslog, &SYSLOG);
+    m.insert(Sysnr::r#uname, &UNAME);
+    m.insert(Sysnr::r#sysinfo, &SYSINFO);
+    m.insert(Sysnr::r#ustat, &USTAT);
+    m.insert(Sysnr::r#acct, &ACCT);
+    m.insert(Sysnr::r#getrusage, &GETRUSAGE);
+    m.insert(Sysnr::r#getrlimit, &GETRLIMIT);
+    m.insert(Sysnr::r#setrlimit, &SETRLIMIT);
+    m.insert(Sysnr::r#prlimit64, &PRLIMIT64);
+    m.insert(Sysnr::r#iopl, &IOPL);
+    m.insert(Sysnr::r#ioperm, &IOPERM);
+    m.insert(Sysnr::r#timer_create, &TIMER_CREATE);
+    m.insert(Sysnr::r#timer_gettime, &TIMER_GETTIME);
+    m.insert(Sysnr::r#timer_getoverrun, &TIMER_GETOVERRUN);
+    m.insert(Sysnr::r#timer_settime, &TIMER_SETTIME);
+    m.insert(Sysnr::r#timer_delete, &TIMER_DELETE);
+    m.insert(Sysnr::r#time, &TIME);
+    m.insert(Sysnr::r#clock_gettime, &CLOCK_GETTIME);
+    m.insert(Sysnr::r#clock_settime, &CLOCK_SETTIME);
+    m.insert(Sysnr::r#clock_adjtime, &CLOCK_ADJTIME);
+    m.insert(Sysnr::r#clock_getres, &CLOCK_GETRES);
+    m.insert(Sysnr::r#clock_nanosleep, &CLOCK_NANOSLEEP);
+    m.insert(Sysnr::r#rt_sigaction, &RT_SIGACTION);
+    m.insert(Sysnr::r#rt_sigprocmask, &RT_SIGPROCMASK);
+    m.insert(Sysnr::r#rt_sigreturn, &RT_SIGRETURN);
+    m.insert(Sysnr::r#rt_sigpending, &RT_SIGPENDING);
+    m.insert(Sysnr::r#rt_sigtimedwait, &RT_SIGTIMEDWAIT);
+    m.insert(Sysnr::r#rt_sigsuspend, &RT_SIGSUSPEND);
+    m.insert(Sysnr::r#rt_sigqueueinfo, &RT_SIGQUEUEINFO);
+    m.insert(Sysnr::r#rt_tgsigqueueinfo, &RT_TGSIGQUEUEINFO);
+    m.insert(Sysnr::r#sigaltstack, &SIGALTSTACK);
+    m.insert(Sysnr::r#tgkill, &TGKILL);
+    m.insert(Sysnr::r#tkill, &TKILL);
+    m.insert(Sysnr::r#pause, &PAUSE);
+    m.insert(Sysnr::r#alarm, &ALARM);
+    m.insert(Sysnr::r#nanosleep, &NANOSLEEP);
+    m.insert(Sysnr::r#getitimer, &GETITIMER);
+    m.insert(Sysnr::r#setitimer, &SETITIMER);
+    m.insert(Sysnr::r#exit, &EXIT);
+    m.insert(Sysnr::r#exit_group, &EXIT_GROUP);
+    m.insert(Sysnr::r#waitid, &WAITID);
+    m.insert(Sysnr::r#wait4, &WAIT4);
+    m.insert(Sysnr::r#times, &TIMES);
+    m.insert(Sysnr::r#kill, &KILL);
+    m.insert(Sysnr::r#set_thread_area, &SET_THREAD_AREA);
+    m.insert(Sysnr::r#get_thread_area, &GET_THREAD_AREA);
+    m.insert(Sysnr::r#process_vm_readv, &PROCESS_VM_READV);
+    m.insert(Sysnr::r#process_vm_writev, &PROCESS_VM_WRITEV);
+    m.insert(Sysnr::r#set_tid_address, &SET_TID_ADDRESS);
+    m.insert(Sysnr::r#getpriority, &GETPRIORITY);
+    m.insert(Sysnr::r#setpriority, &SETPRIORITY);
+    m.insert(Sysnr::r#sched_getscheduler, &SCHED_GETSCHEDULER);
+    m.insert(Sysnr::r#sched_setscheduler, &SCHED_SETSCHEDULER);
+    m.insert(Sysnr::r#sched_rr_get_interval, &SCHED_RR_GET_INTERVAL);
+    m.insert(Sysnr::r#sched_getparam, &SCHED_GETPARAM);
+    m.insert(Sysnr::r#sched_setparam, &SCHED_SETPARAM);
+    m.insert(Sysnr::r#sched_getaffinity, &SCHED_GETAFFINITY);
+    m.insert(Sysnr::r#sched_setaffinity, &SCHED_SETAFFINITY);
+    m.insert(Sysnr::r#sched_getattr, &SCHED_GETATTR);
+    m.insert(Sysnr::r#sched_setattr, &SCHED_SETATTR);
+    m.insert(Sysnr::r#sched_yield, &SCHED_YIELD);
+    m.insert(Sysnr::r#getrandom, &GETRANDOM);
+    m.insert(Sysnr::r#reboot, &REBOOT);
+    m.insert(Sysnr::r#swapon, &SWAPON);
+    m.insert(Sysnr::r#swapoff, &SWAPOFF);
+    m.insert(Sysnr::r#sethostname, &SETHOSTNAME);
+    m.insert(Sysnr::r#setdomainname, &SETDOMAINNAME);
+    m.insert(Sysnr::r#gettimeofday, &GETTIMEOFDAY);
+    m.insert(Sysnr::r#settimeofday, &SETTIMEOFDAY);
+    m.insert(Sysnr::r#adjtimex, &ADJTIMEX);
+    m.insert(Sysnr::r#membarrier, &MEMBARRIER);
+    m.insert(Sysnr::r#rseq, &RSEQ);
+    m.insert(Sysnr::r#pidfd_send_signal, &PIDFD_SEND_SIGNAL);
+    m.insert(Sysnr::r#pidfd_open, &PIDFD_OPEN);
+    m.insert(Sysnr::r#pidfd_getfd, &PIDFD_GETFD);
+    m.insert(Sysnr::r#close_range, &CLOSE_RANGE);
+    m.insert(Sysnr::r#access, &ACCESS);
     m
 });

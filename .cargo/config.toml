@@ -2,6 +2,9 @@
 CARGO_WORKSPACE_DIR = { value = "", relative = true }
 RUST_TEST_THREADS = { value = "4" }
 
+[alias]
+regen = "run -p mirage-registry-gen --target x86_64-unknown-linux-gnu -- src/registry/generated.rs"
+
 [build]
 target = [ "x86_64-unknown-linux-musl", "x86_64-unknown-linux-gnu" ]
 

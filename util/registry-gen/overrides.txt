@@ -1,0 +1,15 @@
+# Mirage-specific overrides for syzkaller syscall descriptions.
+# These replace or augment definitions from sys.txt.
+#
+# newfstatat: syzkaller describes the dirfd as "int" but it's semantically
+# an fd_dir (AT_FDCWD-relative). Also, the file arg uses "filename" sub-type
+# to indicate it's a path.
+newfstatat(dfd fd_dir[file], file ptr[in, filename], statbuf ptr[out, stat], flag flags[statx_flags]) r1
+
+# access: x86_64 legacy syscall, absent from syzkaller.
+access(path ptr[in, filename], mode flags[open_mode]) r1
+
+# fstatat: aarch64 alias for newfstatat, absent from syzkaller.
+# Note: not in any arch list under this name, so won't be emitted by the
+# generator's arch filter. Kept here as documentation / future reference.
+fstatat(dirfd fd_dir[file], file ptr[in, filename], statbuf ptr[out, stat], flag flags[statx_flags]) r1

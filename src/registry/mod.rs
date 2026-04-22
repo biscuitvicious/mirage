@@ -2,7 +2,7 @@ pub mod types;
 
 pub use types::*;
 
-// This will be populated by the generator
+#[allow(dead_code, unused_imports, non_upper_case_globals, non_snake_case)]
 pub mod generated;
 
 use once_cell::sync::Lazy;
@@ -19,25 +19,9 @@ pub struct Registry {
 impl Default for Registry {
     fn default() -> Self {
         let mut defs = HashMap::new();
-        for (mirage_no, def) in generated::REGISTRY.iter() {
-            let metadata = mirage_no.metadata();
-            let raw_no = {
-                #[cfg(target_arch = "x86_64")]
-                {
-                    metadata.x86_64
-                }
-                #[cfg(target_arch = "aarch64")]
-                {
-                    metadata.aarch64
-                }
-                #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-                {
-                    None
-                }
-            };
-
-            if let Some(no) = raw_no
-                && let Some(sysno) = Sysno::new(no as usize)
+        for (raw_no, sysnr) in generated::SYSNR_MAP.iter() {
+            if let Some(sysno) = Sysno::new(*raw_no as usize)
+                && let Some(def) = generated::REGISTRY.get(sysnr)
             {
                 defs.insert(sysno, *def);
             }

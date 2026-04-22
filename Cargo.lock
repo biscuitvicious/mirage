@@ -590,6 +590,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "mirage-registry-gen"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "regex",
+]
+
+[[package]]
 name = "nix"
 version = "0.31.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"

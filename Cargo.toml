@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2024"
 
 [workspace]
-members = [".", "util", "test-harness/gauntlet", "test-harness/test-helper"]
+members = [".", "util", "util/registry-gen", "test-harness/gauntlet", "test-harness/test-helper"]
 
 [package.metadata.android]
 build_targets = ["aarch64-linux-android"]
