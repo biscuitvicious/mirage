@@ -17,6 +17,7 @@ libc = "0.2"
 clap = { version = "4.6.1", features = ["derive"] }
 syscalls = { version = "0.8.1", features = ["aarch64", "x86_64"] }
 anyhow = "1.0.102"
+once_cell = "1.18"
 thiserror = "2.0.18"
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter", "registry"] }

@@ -576,6 +576,7 @@ dependencies = [
  "lru",
  "mimalloc",
  "nix",
+ "once_cell",
  "procfs",
  "rstest",
  "rstest_reuse",

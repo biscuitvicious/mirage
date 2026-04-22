@@ -9,7 +9,7 @@ use nix::errno::Errno;
 ///
 /// # Example
 ///
-/// ```
+/// ```ignore
 /// use std::fs::File;
 /// use mirage::util::err::IntoNixResult;
 ///

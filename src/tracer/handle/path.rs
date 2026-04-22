@@ -8,7 +8,7 @@ use std::{
 use anyhow::{Result, bail};
 use nix::errno::Errno;
 use syscalls::Sysno::*;
-use tracing::{debug, info, trace};
+use tracing::{debug, info};
 
 use util::{
     err::IntoNixErrno,
@@ -172,6 +172,227 @@ pub fn get_links_override(syscall: &CurrentSyscall) -> Option<Links> {
     })
 }
 
+#[allow(dead_code)]
+fn auto_resolve_path_arg_new(
+    thread: &TracedThread,
+    syscall: &mut CurrentSyscall,
+    path_idx: usize,
+    dirfd: Option<i32>,
+    intent: Intent,
+    links: Links,
+    regs: &Registers<EntryStop>,
+) -> anyhow::Result<()> {
+    let original_path = if let crate::registry::DecodedArg::Path(p) = &syscall.decoded[path_idx] {
+        p.clone()
+    } else {
+        return Ok(());
+    };
+
+    info!(
+        ?original_path,
+        ?intent,
+        ?links,
+        "Auto-resolving path via registry"
+    );
+
+    let guest_path = match resolve_guest_path(thread, &original_path, dirfd) {
+        Ok(p) => p,
+        Err(e) => {
+            debug!(
+                ?original_path,
+                ?dirfd,
+                "Failed to resolve guest path: {}",
+                e
+            );
+            syscall.suppress(Err(Errno::EBADF), regs)?;
+            return Ok(());
+        }
+    };
+
+    if intent == Intent::Delete
+        && (thread.vfs.is_path_mount_point(&guest_path)
+            || thread.vfs.is_ancestor_of_mount(&guest_path))
+    {
+        debug!(
+            ?guest_path,
+            "Blocking delete operation on mount point or ancestor (EBUSY)"
+        );
+        syscall.suppress(Err(Errno::EBUSY), regs)?;
+        return Ok(());
+    }
+
+    let resolved = thread
+        .vfs
+        .resolve(&guest_path, intent, links, &thread.env.borrow().cwd);
+
+    let resolved = match resolved {
+        Ok(r) => r,
+        Err(e) => {
+            debug!(?guest_path, error = ?e, "VFS resolve error, suppressing with errno");
+            syscall.suppress(Err(e.into_nix()), regs)?;
+            return Ok(());
+        }
+    };
+
+    if intent == Intent::CheckWrite {
+        #[cfg(target_arch = "x86_64")]
+        let mode = if syscall.no == access {
+            syscall.args[1]
+        } else {
+            syscall.args[2]
+        } as i32;
+        #[cfg(target_arch = "aarch64")]
+        let mode = syscall.args[2] as i32;
+
+        if (mode & !0x7) != 0 {
+            debug!(
+                ?mode,
+                "faccessat called with invalid mode bits, suppressing with EINVAL"
+            );
+            syscall.suppress(Err(Errno::EINVAL), regs)?;
+            return Ok(());
+        }
+
+        #[cfg(target_arch = "x86_64")]
+        let flags = if syscall.no == faccessat || syscall.no == faccessat2 {
+            syscall.args[3] as i32
+        } else {
+            0
+        };
+        #[cfg(target_arch = "aarch64")]
+        let flags = if syscall.no == faccessat || syscall.no == faccessat2 {
+            syscall.args[3] as i32
+        } else {
+            0
+        };
+
+        let c_path = resolved.host_path.try_to_c_string().nix()?;
+
+        let result = unsafe { libc::faccessat(libc::AT_FDCWD, c_path.as_ptr(), mode, flags) };
+        if result == 0 {
+            syscall.suppress(Ok(0), regs)?;
+        } else {
+            syscall.suppress(Err(Errno::last()), regs)?;
+        }
+        return Ok(());
+    }
+
+    // Apply planned mutations (Copy-Up, Whiteout, etc.)
+    thread.vfs.commit(&resolved.mutations)?;
+
+    info!(syscall = %syscall.no, ?resolved, "Path resolved and committed (Registry)");
+
+    if resolved.suppress_syscall {
+        #[cfg(target_arch = "x86_64")]
+        let is_stat = matches!(syscall.no, stat | lstat | fstat | newfstatat | statx);
+        #[cfg(target_arch = "aarch64")]
+        let is_stat = matches!(syscall.no, fstat | fstatat | statx);
+
+        if is_stat {
+            synthesize_stat_data(thread, syscall, &guest_path, &resolved, regs)?;
+            return Ok(());
+        }
+
+        #[cfg(target_arch = "x86_64")]
+        let is_open = matches!(syscall.no, open | openat | openat2);
+        #[cfg(target_arch = "aarch64")]
+        let is_open = matches!(syscall.no, openat | openat2);
+
+        if is_open {
+            let mut env = thread.env.borrow_mut();
+            let new_fd = (3..)
+                .find(|&fd| !env.fd_paths.contains_key(&(fd as u64)))
+                .unwrap_or(3) as u64;
+
+            debug!(guest_path = ?guest_path, new_fd = new_fd, "Allocating synthetic FD for virtual directory");
+
+            env.fd_paths.insert(new_fd, guest_path.clone());
+            env.synthetic_fds.insert(new_fd);
+            drop(env);
+
+            syscall.suppress(Ok(new_fd), regs)?;
+            return Ok(());
+        }
+
+        #[cfg(target_arch = "x86_64")]
+        let is_mkdir = syscall.no == mkdir;
+        #[cfg(target_arch = "aarch64")]
+        let is_mkdir = syscall.no == mkdirat;
+
+        if (is_mkdir || syscall.no == chdir) && resolved.is_virtual {
+            let mut env = thread.env.borrow_mut();
+            env.cwd = resolved.guest_path.clone();
+            env.cwd_dirty = true;
+            drop(env);
+            info!(guest_path = ?resolved.guest_path, "Virtual: Updating CWD for virtual ancestor");
+        }
+
+        info!(?original_path, "Path suppressed by registry auto-resolve");
+        syscall.suppress(Ok(0), regs)?;
+    } else {
+        let is_virtualized = resolved.is_mount_transformed;
+
+        if is_virtualized || resolved.host_path != original_path {
+            let cstr = resolved.host_path.try_to_c_string().nix()?;
+
+            let allocation =
+                super::scratch::allocate_scratch_memory(thread, syscall, cstr.count_bytes() + 1)?;
+
+            thread.tracee.memory.write_cstring(&allocation, &cstr)?;
+            regs.with(|r| r.syscall.args[path_idx] = *allocation)?;
+
+            syscall.tracked.path_rewrite = Some(PathRewrite {
+                arg_idx: path_idx,
+                original_guest_path: original_path.clone(),
+                resolved_guest_path: guest_path.clone(),
+                host_path: resolved.host_path.clone(),
+                scratch_address: *allocation,
+                is_virtualized,
+            });
+
+            debug!(
+                syscall = %syscall.no,
+                resolved_path = ?resolved.host_path,
+                address = %util::fmt::Hex(*allocation),
+                "Path at args[{}] auto-rewritten (Registry)",
+                path_idx
+            );
+        }
+
+        let is_chown = match syscall.no {
+            fchownat => true,
+            #[cfg(target_arch = "x86_64")]
+            chown | lchown => true,
+            _ => false,
+        };
+
+        if is_chown {
+            if !resolved.is_virtual && fs::symlink_metadata(&resolved.host_path).is_err() {
+                // Let it proceed to kernel for ENOENT
+            } else {
+                debug!(
+                    syscall = %syscall.no,
+                    ?guest_path,
+                    "Mocking ownership change in rootless mode"
+                );
+                syscall.suppress(Ok(0), regs)?;
+                return Ok(());
+            }
+        }
+
+        #[cfg(target_arch = "aarch64")]
+        let relevant = syscall.no == openat || syscall.no == openat2;
+
+        #[cfg(target_arch = "x86_64")]
+        let relevant = syscall.no == open || syscall.no == openat || syscall.no == openat2;
+
+        if relevant {
+            syscall.tracked.open_guest_path = Some(resolved.guest_path.clone());
+        }
+    }
+    Ok(())
+}
+
 #[tracing::instrument(level = tracing::Level::DEBUG, skip(thread, syscall, regs))]
 fn auto_resolve_path_arg(
     thread: &TracedThread,
@@ -269,7 +490,6 @@ fn auto_resolve_path_arg(
     };
 
     if auto_resolve.intent == Intent::CheckWrite {
-        // ... (CheckWrite logic remains same) ...
         #[cfg(target_arch = "x86_64")]
         let mode = if syscall.no == access {
             regs.syscall.args[1]
@@ -354,13 +574,6 @@ fn auto_resolve_path_arg(
         #[cfg(target_arch = "aarch64")]
         let is_mkdir = syscall.no == mkdirat;
 
-        debug!(
-            is_mkdir,
-            is_virtual = resolved.is_virtual,
-            suppress = resolved.suppress_syscall,
-            "mkdir check"
-        );
-
         if (is_mkdir || syscall.no == chdir) && resolved.is_virtual {
             let mut env = thread.env.borrow_mut();
             env.cwd = resolved.guest_path.clone();
@@ -385,7 +598,7 @@ fn auto_resolve_path_arg(
 
             syscall.tracked.path_rewrite = Some(PathRewrite {
                 arg_idx: auto_resolve.path,
-                original_guest_path: PathBuf::from(&original_path),
+                original_guest_path: original_path.clone().into(),
                 resolved_guest_path: guest_path.clone(),
                 host_path: resolved.host_path.clone(),
                 scratch_address: *allocation,
@@ -399,13 +612,6 @@ fn auto_resolve_path_arg(
                 "Path at args[{}] auto-rewritten",
                 auto_resolve.path
             );
-        } else {
-            trace!(
-                syscall = %syscall.no,
-                path = ?resolved.host_path,
-                "Path at args[{}] unchanged, skipping rewrite",
-                auto_resolve.path
-            );
         }
 
         let is_chown = match syscall.no {
@@ -416,19 +622,8 @@ fn auto_resolve_path_arg(
         };
 
         if is_chown {
-            // Check if the file exists (it could be in upper or lower)
-            // resolve() with Write intent returns Ok even if it doesn't exist yet.
-            // We use lstat on the host path to check if it exists.
-            // But wait, it could be a virtual ancestor!
             if !resolved.is_virtual && fs::symlink_metadata(&resolved.host_path).is_err() {
-                debug!(
-                    syscall = %syscall.no,
-                    ?guest_path,
-                    "Chown on non-existent file; letting it proceed to kernel for ENOENT"
-                );
-                // We don't suppress, we let it proceed so the kernel returns ENOENT.
-                // Wait! If it's rewritten to upper/nonexistent, the kernel WILL return ENOENT.
-                // That's exactly what we want.
+                // Let it proceed to kernel for ENOENT
             } else {
                 debug!(
                     syscall = %syscall.no,
@@ -448,13 +643,6 @@ fn auto_resolve_path_arg(
 
         if relevant {
             syscall.tracked.open_guest_path = Some(resolved.guest_path.clone());
-
-            info!(
-                syscall = %syscall.no,
-                original_path = ?original_path,
-                host_path = ?resolved.host_path,
-                "Tracking open for fd tracking"
-            );
         }
     }
     Ok(())

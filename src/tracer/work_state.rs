@@ -68,6 +68,8 @@ pub struct PendingWorkState {
     pub sigstop_suppression: bool,
 }
 
+use crate::registry::DecodedArg;
+
 #[derive(Clone)]
 pub struct CurrentSyscall {
     pub no: Sysno,
@@ -75,6 +77,7 @@ pub struct CurrentSyscall {
     pub state: ProgramState,
     pub result: SyscallResult,
     pub tracked: TrackedSyscallState,
+    pub decoded: Vec<DecodedArg>,
 }
 
 impl CurrentSyscall {
@@ -86,6 +89,7 @@ impl CurrentSyscall {
             state,
             result: Ok(0),
             tracked: TrackedSyscallState::default(),
+            decoded: Vec::new(),
         }
     }
 
@@ -125,6 +129,7 @@ impl Debug for CurrentSyscall {
                     args: self.args,
                 },
             )
+            .field("decoded", &self.decoded)
             .field("program_state", &self.state)
             .field("result", &self.result)
             .field("tracked", &self.tracked)
