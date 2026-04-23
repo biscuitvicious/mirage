@@ -103,6 +103,64 @@ impl SyscallDef {
             PathRelation::SourceTarget { src, .. } => src.dirfd_idx,
         }
     }
+
+    /// Returns `(arg_idx, collection)` for the first Flags arg matching a collection name.
+    pub fn flags_arg_find(&self, collection: &str) -> Option<(usize, &'static str)> {
+        self.args
+            .iter()
+            .enumerate()
+            .find(|(_, arg)| {
+                if let ArgKind::Flags { collection: c, .. } = &arg.kind {
+                    *c == collection
+                } else {
+                    false
+                }
+            })
+            .map(|(i, arg)| {
+                if let ArgKind::Flags { collection, .. } = arg.kind {
+                    (i, collection)
+                } else {
+                    unreachable!()
+                }
+            })
+    }
+
+    /// Returns `(arg_idx, struct_name)` for the first StructPtr arg matching a struct name.
+    pub fn struct_arg_find(&self, name: &str) -> Option<(usize, &'static str)> {
+        self.args
+            .iter()
+            .enumerate()
+            .find(|(_, arg)| {
+                if let ArgKind::StructPtr { struct_name, .. } = &arg.kind {
+                    *struct_name == name
+                } else {
+                    false
+                }
+            })
+            .map(|(i, arg)| {
+                if let ArgKind::StructPtr { struct_name, .. } = arg.kind {
+                    (i, struct_name)
+                } else {
+                    unreachable!()
+                }
+            })
+    }
+
+    /// Returns true if any arg is an output StructPtr matching a stat-like struct name.
+    pub fn has_stat_output(&self) -> bool {
+        const STAT_STRUCTS: &[&str] = &["stat", "statx", "stat64"];
+        self.args.iter().any(|arg| {
+            if let ArgKind::StructPtr {
+                direction: Direction::Out,
+                struct_name,
+            } = &arg.kind
+            {
+                STAT_STRUCTS.contains(struct_name)
+            } else {
+                false
+            }
+        })
+    }
 }
 
 /// A structured representation of a syscall path argument and its associated directory FD.

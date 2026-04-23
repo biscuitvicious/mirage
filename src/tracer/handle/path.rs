@@ -111,11 +111,16 @@ pub fn try_path_virtualization(
 
     debug!(syscall = %syscall.no, "try_path_virtualization: policy={:?}", policy);
 
-    if let Some(intent) = get_intent_override(thread, syscall, &policy, &syscall.args)? {
+    let def = match crate::registry::GLOBAL_REGISTRY.lookup(syscall.no) {
+        Some(d) => d,
+        None => return Ok(std::ops::ControlFlow::Continue(())),
+    };
+
+    if let Some(intent) = get_intent_override(thread, &policy, &syscall.args, def)? {
         policy = policy.with_intent(intent);
     }
 
-    if let Some(symlinks) = get_links_override(syscall, &syscall.args) {
+    if let Some(symlinks) = get_links_override(def, &syscall.args) {
         policy = policy.with_links(symlinks);
     }
 
@@ -149,26 +154,21 @@ pub fn try_path_virtualization(
 
 fn get_intent_override(
     thread: &TracedThread,
-    syscall: &CurrentSyscall,
     policy: &AutoResolvePath,
     args: &[u64; 6],
+    def: &crate::registry::types::SyscallDef,
 ) -> nix::Result<Option<Intent>> {
     if policy.intent() != Some(Intent::Read) {
         return Ok(None);
     }
 
-    let flags = if syscall.no == openat2 {
-        let how_ptr = args[2];
+    let flags = if let Some((idx, _)) = def.flags_arg_find("open_flags") {
+        Some(args[idx])
+    } else if let Some((idx, _)) = def.struct_arg_find("open_how") {
+        let how_ptr = args[idx];
         Some(thread.tracee.memory.read_word(how_ptr)?)
     } else {
-        let flags_arg_at = match syscall.no {
-            openat => Some(2),
-            #[cfg(target_arch = "x86_64")]
-            open => Some(1),
-            _ => None,
-        };
-
-        flags_arg_at.map(|i| args[i])
+        None
     };
 
     Ok(flags.and_then(|f| {
@@ -182,24 +182,19 @@ fn get_intent_override(
     }))
 }
 
-pub fn get_links_override(syscall: &CurrentSyscall, args: &[u64; 6]) -> Option<Links> {
-    let flags_arg_at = match syscall.no {
-        #[cfg(target_arch = "aarch64")]
-        newfstatat => Some(3),
-        #[cfg(target_arch = "x86_64")]
-        newfstatat => Some(3),
-        statx => Some(2),
-        utimensat => Some(3),
-        _ => None,
-    };
+const NOFOLLOW_COLLECTIONS: &[&str] = &["statx_flags", "utimensat_flags", "linkat_flags"];
 
-    flags_arg_at.map(|i| {
-        if (args[i] & libc::AT_SYMLINK_NOFOLLOW as u64) == 0 {
-            Links::Follow
-        } else {
-            Links::Stay
+fn get_links_override(def: &crate::registry::types::SyscallDef, args: &[u64; 6]) -> Option<Links> {
+    for &collection in NOFOLLOW_COLLECTIONS {
+        if let Some((idx, _)) = def.flags_arg_find(collection) {
+            return Some(if args[idx] & libc::AT_SYMLINK_NOFOLLOW as u64 == 0 {
+                Links::Follow
+            } else {
+                Links::Stay
+            });
         }
-    })
+    }
+    None
 }
 
 #[tracing::instrument(level = tracing::Level::DEBUG, skip(thread, syscall))]
