@@ -156,7 +156,7 @@ impl Bootstrap {
         let (c_cmd, c_argv, c_envp) = Self::build_execv_arguments(cmd, args, keep_env, env_vars)?;
 
         let resolved_workdir = vfs
-            .resolve(&workdir, Intent::Read, Links::Stay, &workdir)
+            .resolve(&workdir, Intent::Read, Links::Remain, &workdir)
             .with_context(|| format!("Failed to resolve workdir {:?}", workdir))?
             .host_path;
 

@@ -15,7 +15,7 @@ pub fn track_entry(thread: &TracedThread, syscall: &mut CurrentSyscall) {
     }
 
     if let Ok(SyscallPaths::Single(p)) =
-        crate::registry::GLOBAL_REGISTRY.paths(syscall.no, &syscall.args, &thread.tracee)
+        crate::registry::GLOBAL_REGISTRY.paths(syscall.nr, &syscall.args, &thread.tracee)
         && let Some(path_str) = p.path
     {
         match super::path::resolve_guest_path(thread, &path_str, p.dirfd) {
@@ -34,7 +34,7 @@ pub fn virtual_ancestor_entry(
     syscall: &mut CurrentSyscall,
 ) -> Result<ControlFlow<()>> {
     let paths =
-        crate::registry::GLOBAL_REGISTRY.paths(syscall.no, &syscall.args, &thread.tracee)?;
+        crate::registry::GLOBAL_REGISTRY.paths(syscall.nr, &syscall.args, &thread.tracee)?;
     let path = match paths {
         SyscallPaths::Single(p) => match p.path {
             Some(path) => path,

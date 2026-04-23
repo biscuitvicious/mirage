@@ -12,14 +12,14 @@ pub fn device_guard(
     thread: &mut TracedThread,
     syscall: &mut CurrentSyscall,
 ) -> Result<ControlFlow<()>> {
-    let mode_arg_idx = if syscall.no == mknodat { 2 } else { 1 };
+    let mode_arg_idx = if syscall.nr == mknodat { 2 } else { 1 };
     let mode = syscall.args[mode_arg_idx] as u32;
     let file_type = mode & libc::S_IFMT;
 
     if file_type == libc::S_IFCHR || file_type == libc::S_IFBLK {
         let regs = thread.tracee.registers.load::<EntryStop>()?;
         info!(
-            syscall = %syscall.no,
+            syscall = %syscall.nr,
             mode = format!("{:#o}", mode),
             "mknod device creation blocked (EPERM)"
         );

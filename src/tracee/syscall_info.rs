@@ -111,15 +111,9 @@ pub struct Syscall {
     pub args: [u64; 6],
 }
 
-impl Syscall {
-    pub fn name(&self) -> String {
-        format!("{}", self.nr)
-    }
-}
-
 impl Debug for Syscall {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        f.debug_tuple(&self.name())
+        f.debug_tuple(&self.nr.name())
             .field(&Hex(self.args[0]))
             .field(&Hex(self.args[1]))
             .field(&Hex(self.args[2]))
@@ -273,38 +267,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_syscall_name_known() {
-        let syscall = Syscall {
-            nr: Sysnr::openat,
-            args: [0; 6],
-        };
-        assert_eq!(syscall.name(), "openat");
+    fn test_sysnr_name_known() {
+        assert_eq!(Sysnr::openat.name(), "openat");
     }
 
     #[test]
-    fn test_syscall_name_unknown() {
-        let syscall = Syscall {
-            nr: Sysnr::raw(99999),
-            args: [0; 6],
-        };
-        assert_eq!(syscall.name(), "<raw[99999]>");
+    fn test_sysnr_name_unknown() {
+        assert_eq!(Sysnr::raw(99999).name(), "<raw[99999]>");
     }
 
     #[test]
-    fn test_syscall_name_suppressed() {
-        let syscall = Syscall {
-            nr: Sysnr::suppressed,
-            args: [0; 6],
-        };
-        assert_eq!(syscall.name(), "<suppressed>");
+    fn test_sysnr_name_suppressed() {
+        assert_eq!(Sysnr::suppressed.name(), "<suppressed>");
     }
     #[test]
-    fn test_syscall_name_undefined() {
-        let syscall = Syscall {
-            nr: Sysnr::undefined,
-            args: [0; 6],
-        };
-        assert_eq!(syscall.name(), "<undefined>");
+    fn test_sysnr_name_undefined() {
+        assert_eq!(Sysnr::undefined.name(), "<undefined>");
     }
 
     #[test]
@@ -314,7 +292,7 @@ mod tests {
         raw.instruction_pointer = 0x1234;
         raw.stack_pointer = 0x5678;
         unsafe {
-            raw.u.entry.nr = Sysnr::openat.kernel_nr();
+            raw.u.entry.nr = Sysnr::openat.id();
             raw.u.entry.args[0] = 42;
         }
 
@@ -375,7 +353,7 @@ mod tests {
     fn test_from_seccomp() {
         let mut raw = unsafe { std::mem::zeroed::<ptrace_syscall_info>() };
         raw.op = PTRACE_SYSCALL_INFO_SECCOMP;
-        raw.u.seccomp.nr = Sysnr::write.kernel_nr();
+        raw.u.seccomp.nr = Sysnr::write.id();
         raw.u.seccomp.ret_data = 0xBEEF;
 
         let info: SyscallInfo = raw.into();

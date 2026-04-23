@@ -213,7 +213,7 @@ impl VFS {
             // Resolve the current prefix
             // Strategy: Use Read first to avoid side effects (copy-up) on symlinks if we are following them.
             // If it turns out to be a non-symlink (or doesn't exist) and we needed Write, we re-resolve.
-            let first_op = if is_last && symlinks == Links::Stay {
+            let first_op = if is_last && symlinks == Links::Remain {
                 op
             } else {
                 Intent::Read
@@ -275,7 +275,7 @@ impl VFS {
                 }
 
                 // If we are at the last component and Symlinks::Leave is requested, we are done.
-                if is_last && symlinks == Links::Stay {
+                if is_last && symlinks == Links::Remain {
                     return Ok(res);
                 }
 

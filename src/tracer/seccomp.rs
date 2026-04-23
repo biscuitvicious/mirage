@@ -187,7 +187,7 @@ pub const SECCOMP_TRACE_SYSCALLS: &[Sysnr] = &[
 ///
 /// # Arguments
 ///
-/// * `sysno` - The syscall number to check.
+/// * `sysnr` - The syscall number to check.
 ///
 /// # Returns
 ///
@@ -227,8 +227,8 @@ pub const SECCOMP_TRACE_SYSCALLS: &[Sysnr] = &[
 ///     return Ok(());  // Skip handler for untraced syscalls
 /// }
 /// ```
-pub fn is_seccomp_traced_syscall(sysno: Sysnr) -> bool {
-    SECCOMP_TRACE_SYSCALLS.contains(&sysno)
+pub fn is_seccomp_traced_syscall(sysnr: Sysnr) -> bool {
+    SECCOMP_TRACE_SYSCALLS.contains(&sysnr)
 }
 
 /// Build the BPF filter program for the current architecture.
@@ -247,14 +247,14 @@ pub fn bpf_program() -> Vec<sock_filter> {
         ret_val(SECCOMP_RET_ALLOW),
         ld_abs(OFF_NR),
         // Mock syscalls: setuid/setgid → ERRNO(0).
-        jeq(setuid.kernel_nr() as u32, 0, 1),
+        jeq(setuid.id() as u32, 0, 1),
         ret_val(SECCOMP_RET_ERRNO),
-        jeq(setgid.kernel_nr() as u32, 0, 1),
+        jeq(setgid.id() as u32, 0, 1),
         ret_val(SECCOMP_RET_ERRNO),
     ];
 
-    for sysno in SECCOMP_TRACE_SYSCALLS {
-        prog.push(jeq(sysno.kernel_nr() as u32, 0, 1));
+    for sysnr in SECCOMP_TRACE_SYSCALLS {
+        prog.push(jeq(sysnr.id() as u32, 0, 1));
         prog.push(ret_val(SECCOMP_RET_TRACE));
     }
 
@@ -271,14 +271,14 @@ pub fn bpf_program() -> Vec<sock_filter> {
         jeq(AUDIT_ARCH, 1, 0),
         ret_val(SECCOMP_RET_ALLOW),
         ld_abs(OFF_NR),
-        jeq(setuid.kernel_nr() as u32, 0, 1),
+        jeq(setuid.id() as u32, 0, 1),
         ret_val(SECCOMP_RET_ERRNO),
-        jeq(setgid.kernel_nr() as u32, 0, 1),
+        jeq(setgid.id() as u32, 0, 1),
         ret_val(SECCOMP_RET_ERRNO),
     ];
 
-    for sysno in SECCOMP_TRACE_SYSCALLS {
-        prog.push(jeq(sysno.kernel_nr() as u32, 0, 1));
+    for sysnr in SECCOMP_TRACE_SYSCALLS {
+        prog.push(jeq(sysnr.id() as u32, 0, 1));
         prog.push(ret_val(SECCOMP_RET_TRACE));
     }
 
@@ -483,37 +483,37 @@ mod tests {
     #[test]
     fn test_simulate_mock_syscall_returns_errno() {
         use crate::registry::generated::Sysnr::*;
-        assert_eq!(simulate(setuid.kernel_nr() as u32), SECCOMP_RET_ERRNO);
-        assert_eq!(simulate(setgid.kernel_nr() as u32), SECCOMP_RET_ERRNO);
+        assert_eq!(simulate(setuid.id() as u32), SECCOMP_RET_ERRNO);
+        assert_eq!(simulate(setgid.id() as u32), SECCOMP_RET_ERRNO);
     }
 
     #[test]
     fn test_simulate_traced_syscall_returns_trace() {
         use crate::registry::generated::Sysnr::*;
-        assert_eq!(simulate(openat.kernel_nr() as u32), SECCOMP_RET_TRACE);
-        assert_eq!(simulate(execve.kernel_nr() as u32), SECCOMP_RET_TRACE);
-        assert_eq!(simulate(close.kernel_nr() as u32), SECCOMP_RET_TRACE);
-        assert_eq!(simulate(fchmod.kernel_nr() as u32), SECCOMP_RET_TRACE);
-        assert_eq!(simulate(fchown.kernel_nr() as u32), SECCOMP_RET_TRACE);
-        assert_eq!(simulate(ftruncate.kernel_nr() as u32), SECCOMP_RET_TRACE);
-        assert_eq!(simulate(fallocate.kernel_nr() as u32), SECCOMP_RET_TRACE);
-        assert_eq!(simulate(truncate.kernel_nr() as u32), SECCOMP_RET_TRACE);
-        assert_eq!(simulate(linkat.kernel_nr() as u32), SECCOMP_RET_TRACE);
-        assert_eq!(simulate(mknodat.kernel_nr() as u32), SECCOMP_RET_TRACE);
+        assert_eq!(simulate(openat.id() as u32), SECCOMP_RET_TRACE);
+        assert_eq!(simulate(execve.id() as u32), SECCOMP_RET_TRACE);
+        assert_eq!(simulate(close.id() as u32), SECCOMP_RET_TRACE);
+        assert_eq!(simulate(fchmod.id() as u32), SECCOMP_RET_TRACE);
+        assert_eq!(simulate(fchown.id() as u32), SECCOMP_RET_TRACE);
+        assert_eq!(simulate(ftruncate.id() as u32), SECCOMP_RET_TRACE);
+        assert_eq!(simulate(fallocate.id() as u32), SECCOMP_RET_TRACE);
+        assert_eq!(simulate(truncate.id() as u32), SECCOMP_RET_TRACE);
+        assert_eq!(simulate(linkat.id() as u32), SECCOMP_RET_TRACE);
+        assert_eq!(simulate(mknodat.id() as u32), SECCOMP_RET_TRACE);
 
         #[cfg(target_arch = "x86_64")]
         {
-            assert_eq!(simulate(link.kernel_nr() as u32), SECCOMP_RET_TRACE);
-            assert_eq!(simulate(mknod.kernel_nr() as u32), SECCOMP_RET_TRACE);
-            assert_eq!(simulate(newfstatat.kernel_nr() as u32), SECCOMP_RET_TRACE);
-            assert_eq!(simulate(access.kernel_nr() as u32), SECCOMP_RET_TRACE);
-            assert_eq!(simulate(lchown.kernel_nr() as u32), SECCOMP_RET_TRACE);
+            assert_eq!(simulate(link.id() as u32), SECCOMP_RET_TRACE);
+            assert_eq!(simulate(mknod.id() as u32), SECCOMP_RET_TRACE);
+            assert_eq!(simulate(newfstatat.id() as u32), SECCOMP_RET_TRACE);
+            assert_eq!(simulate(access.id() as u32), SECCOMP_RET_TRACE);
+            assert_eq!(simulate(lchown.id() as u32), SECCOMP_RET_TRACE);
         }
 
         #[cfg(target_arch = "aarch64")]
         {
-            assert_eq!(simulate(newfstatat.kernel_nr() as u32), SECCOMP_RET_TRACE);
-            assert_eq!(simulate(faccessat.kernel_nr() as u32), SECCOMP_RET_TRACE);
+            assert_eq!(simulate(newfstatat.id() as u32), SECCOMP_RET_TRACE);
+            assert_eq!(simulate(faccessat.id() as u32), SECCOMP_RET_TRACE);
         }
     }
 

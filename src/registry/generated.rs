@@ -429,16 +429,17 @@ impl Sysnr {
     /// # Panics
     /// Panics if this variant has no mapping on the current architecture
     /// (e.g. `undefined`, or a named syscall that only exists on another arch).
-    /// Use [`try_kernel_nr`] for a non-panicking alternative.
-    pub fn kernel_nr(self) -> u64 {
+    /// Use [`try_id`] for a non-panicking alternative.
+    pub fn id(self) -> u64 {
         match self {
             Self::__raw(n) => n,
-            Self::undefined => panic!("kernel_nr() called on undefined"),
+            Self::undefined => panic!("id() called on {}", Self::undefined),
             other => match NR_MAP.get(&other).copied() {
                 Some(n) => n,
                 None => panic!(
-                    "kernel_nr() called on {:?} which has no mapping on this arch",
-                    other
+                    "id() called on {} which has no mapping on arch '{}'",
+                    other,
+                    std::env::consts::ARCH
                 ),
             },
         }
@@ -446,44 +447,42 @@ impl Sysnr {
 
     /// Returns the raw kernel syscall number, or an error explaining why
     /// this variant has no mapping on the current architecture.
-    pub fn try_kernel_nr(self) -> Result<u64, TryFromSysnrError> {
+    pub fn try_id(self) -> Result<u64, TryIdFromSysnrError> {
         match self {
             Self::__raw(n) => Ok(n),
-            Self::undefined => Err(TryFromSysnrError::Undefined),
+            Self::undefined => Err(TryIdFromSysnrError::Undefined),
             other => NR_MAP
                 .get(&other)
                 .copied()
-                .ok_or(TryFromSysnrError::UnimplementedOnThisArch),
+                .ok_or(TryIdFromSysnrError::Unimplemented),
         }
     }
 }
 
 /// Error returned when a [`Sysnr`] cannot be converted to a raw kernel number.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TryFromSysnrError {
+pub enum TryIdFromSysnrError {
     /// The variant is `undefined` and has no kernel number.
     Undefined,
     /// The named syscall does not exist on the current architecture.
-    UnimplementedOnThisArch,
+    Unimplemented,
 }
 
-impl std::fmt::Display for TryFromSysnrError {
+impl std::fmt::Display for TryIdFromSysnrError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Undefined => write!(f, "syscall number is undefined"),
-            Self::UnimplementedOnThisArch => {
-                write!(f, "syscall not implemented on this architecture")
-            }
+            Self::Unimplemented => write!(f, "syscall not implemented on this architecture"),
         }
     }
 }
 
-impl std::error::Error for TryFromSysnrError {}
+impl std::error::Error for TryIdFromSysnrError {}
 
 impl TryFrom<Sysnr> for u64 {
-    type Error = TryFromSysnrError;
-    fn try_from(sysnr: Sysnr) -> Result<u64, TryFromSysnrError> {
-        sysnr.try_kernel_nr()
+    type Error = TryIdFromSysnrError;
+    fn try_from(sysnr: Sysnr) -> Result<u64, TryIdFromSysnrError> {
+        sysnr.try_id()
     }
 }
 

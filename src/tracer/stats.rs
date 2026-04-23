@@ -37,12 +37,12 @@ impl Default for ProgramStats {
 impl ProgramStats {
     pub fn record<T, E>(
         &mut self,
-        sysno: Sysnr,
+        sysnr: Sysnr,
         result: Result<T, E>,
         since: Instant,
     ) -> Result<T, E> {
         self.syscall_stats
-            .entry(sysno)
+            .entry(sysnr)
             .or_default()
             .record(result, since)
     }
@@ -96,9 +96,9 @@ impl ProgramStats {
                 "[bench] syscall handler [time: {:.2}s | top 3: {}]",
                 total_syscall_time.as_secs_f64(),
                 self.syscall_top(3, |(_, v)| Reverse(v.time))
-                    .map(|(sysno, stats)| format!(
+                    .map(|(sysnr, stats)| format!(
                         "{}: {:.2}s ({}%)",
-                        sysno,
+                        sysnr,
                         stats.time.as_secs_f64(),
                         ((stats.time.as_secs_f64() / total_syscall_time.as_secs_f64()) * 100.0)
                             .round()
@@ -118,9 +118,9 @@ impl ProgramStats {
                     total_syscall_errors,
                     self.syscall_top(3, |(_, v)| Reverse(v.errors))
                         .filter(|(_, stats)| stats.errors > 0)
-                        .map(|(sysno, stats)| format!(
+                        .map(|(sysnr, stats)| format!(
                             "{}: {} ({}%)",
-                            sysno,
+                            sysnr,
                             stats.errors,
                             ((stats.errors as f64 / total_syscall_errors as f64) * 100.0)
                         ))

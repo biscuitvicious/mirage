@@ -12,7 +12,7 @@ use crate::tracer::{thread::TracedThread, work_state::CurrentSyscall};
 pub fn handle_rename(thread: &mut TracedThread, syscall: &mut CurrentSyscall) -> Result<()> {
     let regs = thread.tracee.registers.load::<EntryStop>()?;
 
-    let is_at_variant = syscall.no == renameat || syscall.no == renameat2;
+    let is_at_variant = syscall.nr == renameat || syscall.nr == renameat2;
     let old_idx = if is_at_variant { 1 } else { 0 };
     let new_idx = if is_at_variant { 3 } else { 1 };
 

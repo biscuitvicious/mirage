@@ -119,11 +119,11 @@ impl VFS {
 
         // 2. Resolve both paths.
         // Resolve for old_guest with Read
-        let old_res = self.resolve(old_guest, Intent::Read, Links::Stay, cwd)?;
+        let old_res = self.resolve(old_guest, Intent::Read, Links::Remain, cwd)?;
         self.commit(&old_res.mutations)?;
 
         // Resolve for new_guest with Write (triggers copy-up of parent if needed)
-        let new_res = self.resolve(new_guest, Intent::Write, Links::Stay, cwd)?;
+        let new_res = self.resolve(new_guest, Intent::Write, Links::Remain, cwd)?;
         self.commit(&new_res.mutations)?;
 
         // 3. Prepare target: remove existing whiteout or file in upper if present

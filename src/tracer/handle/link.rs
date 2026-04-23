@@ -20,7 +20,7 @@ use crate::tracer::{
 pub fn handle_link(thread: &mut TracedThread, syscall: &mut CurrentSyscall) -> Result<()> {
     let regs = thread.tracee.registers.load::<EntryStop>()?;
 
-    let is_at_variant = syscall.no == linkat;
+    let is_at_variant = syscall.nr == linkat;
     let src_idx = if is_at_variant { 1 } else { 0 };
     let link_idx = if is_at_variant { 3 } else { 1 };
 
@@ -79,7 +79,7 @@ pub fn handle_link(thread: &mut TracedThread, syscall: &mut CurrentSyscall) -> R
         let mut src_links = if (flags & libc::AT_SYMLINK_FOLLOW as u32) != 0 {
             Links::Follow
         } else {
-            Links::Stay
+            Links::Remain
         };
 
         // Magic links (/proc/self/fd/N) must NOT be followed during resolution if we
@@ -90,7 +90,7 @@ pub fn handle_link(thread: &mut TracedThread, syscall: &mut CurrentSyscall) -> R
                 ?src_guest,
                 "Source is a magic link, leaving symlink as-is for kernel magic"
             );
-            src_links = Links::Stay;
+            src_links = Links::Remain;
         }
 
         let src_resolved = match thread
@@ -104,16 +104,17 @@ pub fn handle_link(thread: &mut TracedThread, syscall: &mut CurrentSyscall) -> R
             }
         };
 
-        let link_resolved = match thread
-            .vfs
-            .resolve(&link_guest, Intent::Write, Links::Stay, &cwd)
-        {
-            Ok(r) => r,
-            Err(e) => {
-                syscall.suppress(Err(e.into_nix()), &regs)?;
-                return Ok(());
-            }
-        };
+        let link_resolved =
+            match thread
+                .vfs
+                .resolve(&link_guest, Intent::Write, Links::Remain, &cwd)
+            {
+                Ok(r) => r,
+                Err(e) => {
+                    syscall.suppress(Err(e.into_nix()), &regs)?;
+                    return Ok(());
+                }
+            };
 
         if thread.vfs.is_mount_stack_read_only(&link_guest) {
             debug!(?link_guest, "Link target on read-only mount (EROFS)");
@@ -142,7 +143,7 @@ pub fn handle_link(thread: &mut TracedThread, syscall: &mut CurrentSyscall) -> R
         })?;
 
         info!(
-            syscall = %syscall.no,
+            syscall = %syscall.nr,
             src_guest = ?src_guest,
             link_guest = ?link_guest,
             src_host = ?src_resolved.host_path,

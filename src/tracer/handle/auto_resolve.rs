@@ -19,41 +19,40 @@ pub enum PathArgPolicy {
 }
 
 impl PathArgPolicy {
-    pub fn read_follow() -> Self {
+    pub fn read() -> Self {
         Self::Resolve {
             intent: Read,
-            links: Follow,
+            links: Remain,
         }
     }
-    pub fn read_stay() -> Self {
-        Self::Resolve {
-            intent: Read,
-            links: Stay,
-        }
-    }
-    pub fn write_follow() -> Self {
+
+    pub fn write() -> Self {
         Self::Resolve {
             intent: Write,
-            links: Follow,
+            links: Remain,
         }
     }
-    pub fn write_stay() -> Self {
-        Self::Resolve {
-            intent: Write,
-            links: Stay,
-        }
-    }
-    pub fn mkdir_stay() -> Self {
+
+    pub fn mkdir() -> Self {
         Self::Resolve {
             intent: Mkdir,
-            links: Stay,
+            links: Remain,
         }
     }
-    pub fn delete_stay() -> Self {
+
+    pub fn delete() -> Self {
         Self::Resolve {
             intent: Delete,
-            links: Stay,
+            links: Remain,
         }
+    }
+
+    pub fn follow(self) -> Self {
+        self.with_links(Follow)
+    }
+
+    pub fn remain(self) -> Self {
+        self.with_links(Remain)
     }
 
     pub fn with_intent(self, intent: Intent) -> Self {
@@ -78,8 +77,8 @@ pub enum AutoResolvePath {
 }
 
 impl AutoResolvePath {
-    pub fn of(sysno: Sysnr) -> Option<Self> {
-        AUTO_RESOLVE_MAPPING.path_mapping.get(&sysno).cloned()
+    pub fn of(sysnr: Sysnr) -> Option<Self> {
+        AUTO_RESOLVE_MAPPING.path_mapping.get(&sysnr).cloned()
     }
 
     /// Returns the primary intent.
@@ -112,8 +111,8 @@ pub struct AutoResolveFd {
 }
 
 impl AutoResolveFd {
-    pub fn of(sysno: Sysnr) -> Option<Self> {
-        AUTO_RESOLVE_MAPPING.fd_mapping.get(&sysno).cloned()
+    pub fn of(sysnr: Sysnr) -> Option<Self> {
+        AUTO_RESOLVE_MAPPING.fd_mapping.get(&sysnr).cloned()
     }
 
     pub fn fd(&mut self, fd: usize) -> &mut Self {
@@ -165,7 +164,7 @@ impl<const N: usize> Mul<PathArgPolicy> for [Sysnr; N] {
         AutoResolveMapping {
             path_mapping: self
                 .into_iter()
-                .map(|sysno| (sysno, AutoResolvePath::Single(policy)))
+                .map(|sysnr| (sysnr, AutoResolvePath::Single(policy)))
                 .collect(),
             fd_mapping: HashMap::new(),
         }
@@ -179,7 +178,7 @@ impl<const N: usize> Mul<AutoResolvePath> for [Sysnr; N] {
         AutoResolveMapping {
             path_mapping: self
                 .into_iter()
-                .map(|sysno| (sysno, resolve_path))
+                .map(|sysnr| (sysnr, resolve_path))
                 .collect(),
             fd_mapping: HashMap::new(),
         }
@@ -192,7 +191,7 @@ impl<const N: usize> Mul<AutoResolveFd> for [Sysnr; N] {
     fn mul(self, resolve_fd: AutoResolveFd) -> AutoResolveMapping {
         AutoResolveMapping {
             path_mapping: HashMap::new(),
-            fd_mapping: self.into_iter().map(|sysno| (sysno, resolve_fd)).collect(),
+            fd_mapping: self.into_iter().map(|sysnr| (sysnr, resolve_fd)).collect(),
         }
     }
 }
@@ -205,45 +204,21 @@ static AUTO_RESOLVE_MAPPING: LazyLock<AutoResolveMapping> = LazyLock::new(|| {
         fd_mapping: HashMap::new(),
     };
 
-    let rf = PathArgPolicy::read_follow();
-    let rs = PathArgPolicy::read_stay();
-    let wf = PathArgPolicy::write_follow();
-    let ws = PathArgPolicy::write_stay();
-    let ms = PathArgPolicy::mkdir_stay();
-    let ds = PathArgPolicy::delete_stay();
-
     mapping = mapping
-        + [fchmodat, fchownat, utimensat] * wf
-        + [openat, openat2, faccessat, faccessat2, statx] * rf
-        + [readlinkat] * rs
-        + [mkdirat] * ms
-        + [unlinkat] * ds
-        + [chdir, statfs] * rf
-        + [truncate] * wf;
-
-    mapping = mapping + [symlinkat] * ws + [mknodat] * ws;
-
-    #[cfg(target_arch = "x86_64")]
-    {
-        mapping = mapping
-            + [open, stat, access] * rf
-            + [chmod, chown, creat] * wf
-            + [mknod, lchown] * ws
-            + [lstat, readlink] * rs
-            + [newfstatat] * rs
-            + [mkdir]
-                * PathArgPolicy::Resolve {
-                    intent: Mkdir,
-                    links: Follow,
-                }
-            + [rmdir, unlink] * ds
-            + [symlink] * ws;
-    }
-
-    #[cfg(target_arch = "aarch64")]
-    {
-        mapping = mapping + [newfstatat] * rs;
-    }
+        + [fchmodat, fchownat, utimensat, chmod, chown, creat, truncate]
+            * PathArgPolicy::write().follow()
+        + [
+            openat, openat2, faccessat, faccessat2, statx, open, stat, access, chdir, statfs,
+        ] * PathArgPolicy::read().follow()
+        + [readlinkat, lstat, readlink, newfstatat] * PathArgPolicy::read()
+        + [symlinkat, mknodat, mknod, lchown, symlink] * PathArgPolicy::write()
+        + [unlinkat, rmdir, unlink] * PathArgPolicy::delete()
+        + [mkdirat] * PathArgPolicy::mkdir()
+        + [mkdir]
+            * PathArgPolicy::Resolve {
+                intent: Mkdir,
+                links: Follow,
+            };
 
     mapping = mapping
         + [fchmod, fchown, ftruncate, fallocate]
@@ -288,7 +263,7 @@ mod tests {
             AutoResolvePath::of(Sysnr::symlinkat).expect("symlinkat should be configured");
         if let AutoResolvePath::Single(PathArgPolicy::Resolve { intent, links }) = auto_resolve {
             assert_eq!(intent, Write);
-            assert_eq!(links, Stay);
+            assert_eq!(links, Remain);
         } else {
             panic!("Expected Single Resolve policy");
         }

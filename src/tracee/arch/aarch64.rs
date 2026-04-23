@@ -97,7 +97,7 @@ impl NativeRegisters {
     }
 
     pub fn sync_seccomp(&mut self, regs: &Registers<SeccompStop>) {
-        self.regs[8] = regs.syscall.nr.kernel_nr();
+        self.regs[8] = regs.syscall.nr.id();
         self.regs[0..6].copy_from_slice(&regs.syscall.args);
 
         // Update orig_x0 so the kernel can restart the syscall correctly
@@ -109,7 +109,7 @@ impl NativeRegisters {
     }
 
     pub fn sync_entry(&mut self, regs: &Registers<EntryStop>) {
-        self.regs[8] = regs.syscall.nr.kernel_nr();
+        self.regs[8] = regs.syscall.nr.id();
         self.regs[0..6].copy_from_slice(&regs.syscall.args);
 
         // Update orig_x0 so the kernel can restart the syscall correctly
@@ -122,7 +122,7 @@ impl NativeRegisters {
 
     pub fn sync_exit(&mut self, regs: &Registers<ExitStop>) {
         self.regs[0] = into_raw_native(regs.result);
-        self.regs[8] = regs.syscall.nr.kernel_nr();
+        self.regs[8] = regs.syscall.nr.id();
         self.pc = regs.state.pc;
         self.sp = regs.state.sp;
     }

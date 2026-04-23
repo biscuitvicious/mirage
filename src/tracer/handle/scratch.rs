@@ -35,8 +35,8 @@ pub fn execute_mmap_injection(
     #[cfg(target_arch = "x86_64")]
     {
         use crate::registry::generated::Sysnr::*;
-        native.rax = mmap.kernel_nr();
-        native.orig_rax = mmap.kernel_nr();
+        native.rax = mmap.id();
+        native.orig_rax = mmap.id();
         [
             native.rdi, native.rsi, native.rdx, native.r10, native.r8, native.r9,
         ] = args;
@@ -45,7 +45,7 @@ pub fn execute_mmap_injection(
     #[cfg(target_arch = "aarch64")]
     {
         use crate::registry::generated::Sysnr::*;
-        native.regs[8] = mmap.kernel_nr();
+        native.regs[8] = mmap.id();
         native.regs[0..6].copy_from_slice(&args);
         native.orig_x0 = 0;
     }
@@ -91,7 +91,7 @@ pub fn scratch_alloc(
         Sysnr::rt_sigreturn,
     ];
 
-    if INJECT_MMAP_SYSCALL_BLACKLIST.contains(&syscall.no) {
+    if INJECT_MMAP_SYSCALL_BLACKLIST.contains(&syscall.nr) {
         return Ok(ControlFlow::Continue(()));
     }
 
@@ -112,7 +112,7 @@ pub fn scratch_alloc(
 
     let regs = thread.tracee.registers.load::<EntryStop>()?;
 
-    info!(%syscall.no, "No scratch area allocated yet, scheduling mmap injection for exit stop");
+    info!(%syscall.nr, "No scratch area allocated yet, scheduling mmap injection for exit stop");
 
     thread.work.pending.mmap_injection = Some(MmapInjection::PreparedForInjectAtExit {
         size: TracerScratchArea::DEFAULT_SIZE,

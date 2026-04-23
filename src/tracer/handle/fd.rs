@@ -37,7 +37,7 @@ pub fn try_fd_virtualization(
     thread: &mut TracedThread,
     syscall: &mut CurrentSyscall,
 ) -> Result<ControlFlow<()>> {
-    let Some(auto_resolve) = AutoResolveFd::of(syscall.no) else {
+    let Some(auto_resolve) = AutoResolveFd::of(syscall.nr) else {
         return Ok(ControlFlow::Continue(()));
     };
 
@@ -60,7 +60,7 @@ fn auto_resolve_fd_arg(
 
     if is_synthetic {
         debug!(
-            syscall = %syscall.no,
+            syscall = %syscall.nr,
             fd,
             virtual_path = ?guest_path,
             intent = ?auto_resolve.intent,
@@ -75,7 +75,7 @@ fn auto_resolve_fd_arg(
         && thread.vfs.is_path_mount_point(path)
     {
         debug!(
-            syscall = %syscall.no,
+            syscall = %syscall.nr,
             fd,
             ?path,
             "Real FD on mount point: suppressing with EBUSY"
@@ -90,7 +90,7 @@ fn auto_resolve_fd_arg(
         && thread.vfs.is_mount_stack_read_only(path)
     {
         debug!(
-            syscall = %syscall.no,
+            syscall = %syscall.nr,
             fd,
             ?path,
             intent = ?auto_resolve.intent,
@@ -101,14 +101,14 @@ fn auto_resolve_fd_arg(
         return Ok(ControlFlow::Break(()));
     }
 
-    if syscall.no == Sysnr::fchown {
-        debug!(syscall = %syscall.no, fd, "Mocking fchown in rootless mode");
+    if syscall.nr == Sysnr::fchown {
+        debug!(syscall = %syscall.nr, fd, "Mocking fchown in rootless mode");
         syscall.suppress(Ok(0), regs)?;
         return Ok(ControlFlow::Break(()));
     }
 
     debug!(
-        syscall = %syscall.no,
+        syscall = %syscall.nr,
         fd,
         "FD is real and not on mount point, allowing syscall to pass through to kernel"
     );

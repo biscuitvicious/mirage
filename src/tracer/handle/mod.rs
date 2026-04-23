@@ -35,12 +35,12 @@ use super::{
 };
 
 pub fn syscall_entry_stop(thread: &mut TracedThread, syscall: &mut CurrentSyscall) -> Result<()> {
-    let span = debug_span!("entry stop", pid = %thread.pid, sysno = %syscall.no);
+    let span = debug_span!("entry stop", pid = %thread.pid, sysnr = %syscall.nr);
     let _ = span.enter();
 
     // Perform universal decoding (uses syscall.args from PTRACE_GET_SYSCALL_INFO)
     if let Ok(decoded) =
-        crate::registry::GLOBAL_REGISTRY.decode(syscall.no, &syscall.args, &thread.tracee)
+        crate::registry::GLOBAL_REGISTRY.decode(syscall.nr, &syscall.args, &thread.tracee)
     {
         syscall.decoded = decoded;
     }
@@ -49,11 +49,11 @@ pub fn syscall_entry_stop(thread: &mut TracedThread, syscall: &mut CurrentSyscal
         return Ok(());
     }
 
-    if !is_seccomp_traced_syscall(syscall.no) {
+    if !is_seccomp_traced_syscall(syscall.nr) {
         return Ok(());
     }
 
-    match syscall.no {
+    match syscall.nr {
         clone => identity::capture_clone_flags(thread, syscall),
         exit_group => identity::capture_exit_status(thread, syscall),
         setuid | setgid => return suppress(thread, syscall, Ok(0)),
@@ -77,14 +77,7 @@ pub fn syscall_entry_stop(thread: &mut TracedThread, syscall: &mut CurrentSyscal
                 return Ok(());
             }
         }
-        #[cfg(target_arch = "x86_64")]
         dup | dup2 | dup3 => {
-            if dup::virtualize_entry(thread, syscall)?.is_break() {
-                return Ok(());
-            }
-        }
-        #[cfg(target_arch = "aarch64")]
-        dup | dup3 => {
             if dup::virtualize_entry(thread, syscall)?.is_break() {
                 return Ok(());
             }
@@ -94,22 +87,9 @@ pub fn syscall_entry_stop(thread: &mut TracedThread, syscall: &mut CurrentSyscal
                 return Ok(());
             }
         }
-        #[cfg(target_arch = "x86_64")]
         rename | renameat | renameat2 => return rename::handle_rename(thread, syscall),
-        #[cfg(target_arch = "aarch64")]
-        renameat | renameat2 => return rename::handle_rename(thread, syscall),
-        #[cfg(target_arch = "x86_64")]
         link | linkat => return link::handle_link(thread, syscall),
-        #[cfg(target_arch = "aarch64")]
-        linkat => return link::handle_link(thread, syscall),
-        #[cfg(target_arch = "x86_64")]
         mknod | mknodat => {
-            if mknod::device_guard(thread, syscall)?.is_break() {
-                return Ok(());
-            }
-        }
-        #[cfg(target_arch = "aarch64")]
-        mknodat => {
             if mknod::device_guard(thread, syscall)?.is_break() {
                 return Ok(());
             }
@@ -125,8 +105,7 @@ pub fn syscall_entry_stop(thread: &mut TracedThread, syscall: &mut CurrentSyscal
         return Ok(());
     }
 
-    match syscall.no {
-        #[cfg(target_arch = "x86_64")]
+    match syscall.nr {
         rmdir => rmdir::handle_rmdir(thread, syscall)?,
         unlinkat if (syscall.args[2] & libc::AT_REMOVEDIR as u64) != 0 => {
             rmdir::handle_rmdir(thread, syscall)?;
@@ -138,7 +117,7 @@ pub fn syscall_entry_stop(thread: &mut TracedThread, syscall: &mut CurrentSyscal
 }
 
 pub fn syscall_exit_stop(thread: &mut TracedThread, mut syscall: CurrentSyscall) -> Result<()> {
-    let span = debug_span!("exit stop", pid = %thread.pid, sysno = %syscall.no);
+    let span = debug_span!("exit stop", pid = %thread.pid, sysnr = %syscall.nr);
     let _ = span.enter();
 
     if scratch::mmap_injection(thread, &mut syscall)?.is_break() {
@@ -149,11 +128,11 @@ pub fn syscall_exit_stop(thread: &mut TracedThread, mut syscall: CurrentSyscall)
         return Ok(());
     }
 
-    if !is_seccomp_traced_syscall(syscall.no) {
+    if !is_seccomp_traced_syscall(syscall.nr) {
         return Ok(());
     }
 
-    match syscall.no {
+    match syscall.nr {
         execve | execveat => return Ok(()),
         clone => identity::clear_clone_flags(thread),
         uname => return identity::uname_nodename_rewrite(thread, &syscall),
@@ -169,24 +148,14 @@ pub fn syscall_exit_stop(thread: &mut TracedThread, mut syscall: CurrentSyscall)
         close_range => {
             close::range_cleanup_exit(thread, &mut syscall)?;
         }
-        #[cfg(target_arch = "x86_64")]
         dup | dup2 | dup3 => {
-            dup::track_exit(thread, &syscall)?;
-        }
-        #[cfg(target_arch = "aarch64")]
-        dup | dup3 => {
             dup::track_exit(thread, &syscall)?;
         }
         fcntl => {
             dup::fcntl_track_exit(thread, &syscall)?;
         }
 
-        #[cfg(target_arch = "x86_64")]
         stat | lstat | fstat | newfstatat | statx => {
-            stat::inode_rewrite_exit(thread, &syscall);
-        }
-        #[cfg(target_arch = "aarch64")]
-        fstat | newfstatat | statx => {
             stat::inode_rewrite_exit(thread, &syscall);
         }
         getcwd => {
@@ -194,12 +163,7 @@ pub fn syscall_exit_stop(thread: &mut TracedThread, mut syscall: CurrentSyscall)
                 return Ok(());
             }
         }
-        #[cfg(target_arch = "x86_64")]
         readlink | readlinkat => {
-            path::readlink_rewrite_exit(thread, &syscall)?;
-        }
-        #[cfg(target_arch = "aarch64")]
-        readlinkat => {
             path::readlink_rewrite_exit(thread, &syscall)?;
         }
         getdents64 => {
@@ -233,13 +197,13 @@ fn inject_suppression(
     };
 
     if let Err(e) = &inject_result {
-        debug!(syscall = %syscall.no, errno = ?e, "Syscall suppressed with error");
+        debug!(syscall = %syscall.nr, errno = ?e, "Syscall suppressed with error");
     }
 
     let regs = thread.tracee.registers.load::<ExitStop>()?;
     regs.with(|r| {
         r.result = inject_result;
-        r.syscall.nr = syscall.no;
+        r.syscall.nr = syscall.nr;
     })?;
 
     Ok(ControlFlow::Break(()))

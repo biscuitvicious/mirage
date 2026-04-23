@@ -108,13 +108,13 @@ pub fn try_path_virtualization(
     thread: &mut TracedThread,
     syscall: &mut CurrentSyscall,
 ) -> anyhow::Result<std::ops::ControlFlow<()>> {
-    let Some(mut policy) = AutoResolvePath::of(syscall.no) else {
+    let Some(mut policy) = AutoResolvePath::of(syscall.nr) else {
         return Ok(std::ops::ControlFlow::Continue(()));
     };
 
-    debug!(syscall = %syscall.no, "try_path_virtualization: policy={:?}", policy);
+    debug!(syscall = %syscall.nr, "try_path_virtualization: policy={:?}", policy);
 
-    let def = match crate::registry::GLOBAL_REGISTRY.lookup(syscall.no) {
+    let def = match crate::registry::GLOBAL_REGISTRY.lookup(syscall.nr) {
         Some(d) => d,
         None => return Ok(std::ops::ControlFlow::Continue(())),
     };
@@ -128,9 +128,9 @@ pub fn try_path_virtualization(
     }
 
     let paths =
-        crate::registry::GLOBAL_REGISTRY.paths(syscall.no, &syscall.args, &thread.tracee)?;
+        crate::registry::GLOBAL_REGISTRY.paths(syscall.nr, &syscall.args, &thread.tracee)?;
 
-    debug!(syscall = %syscall.no, "try_path_virtualization: paths={:?}", paths);
+    debug!(syscall = %syscall.nr, "try_path_virtualization: paths={:?}", paths);
 
     match (paths, policy) {
         (SyscallPaths::Single(path), AutoResolvePath::Single(p)) => {
@@ -146,7 +146,7 @@ pub fn try_path_virtualization(
         (paths, policy) => {
             warn!(
                 "Policy mismatch for {}: Policy was {:?}, but registry found {:?}",
-                syscall.no, policy, paths
+                syscall.nr, policy, paths
             );
         }
     }
@@ -192,7 +192,7 @@ fn get_links_override(def: &SyscallDef, args: &[u64; 6]) -> Option<Links> {
             return Some(if args[idx] & libc::AT_SYMLINK_NOFOLLOW as u64 == 0 {
                 Links::Follow
             } else {
-                Links::Stay
+                Links::Remain
             });
         }
     }
@@ -218,7 +218,7 @@ fn auto_resolve_path_arg(
         Some(p) => p,
         None => {
             debug!(
-                syscall = %syscall.no,
+                syscall = %syscall.nr,
                 arg_idx = path_idx,
                 "Null path ptr for auto-resolve; skipping injection"
             );
@@ -243,7 +243,7 @@ fn auto_resolve_path_arg(
     {
         let mode = syscall.args[mode_idx];
         if (mode & libc::W_OK as u64) != 0 {
-            debug!("Using CheckWrite for {} W_OK check", syscall.no);
+            debug!("Using CheckWrite for {} W_OK check", syscall.nr);
             effective_intent = Intent::CheckWrite;
         }
     }
@@ -331,7 +331,7 @@ fn auto_resolve_path_arg(
     // Apply planned mutations (Copy-Up, Whiteout, etc.)
     thread.vfs.commit(&resolved.mutations)?;
 
-    info!(syscall = %syscall.no, ?resolved, "Path resolved and committed");
+    info!(syscall = %syscall.nr, ?resolved, "Path resolved and committed");
 
     if resolved.suppress_syscall {
         let regs = thread.tracee.registers.load::<EntryStop>()?;
@@ -391,7 +391,7 @@ fn auto_resolve_path_arg(
             });
 
             debug!(
-                syscall = %syscall.no,
+                syscall = %syscall.nr,
                 resolved_path = ?resolved.host_path,
                 address = %util::fmt::Hex(*allocation),
                 "Path at args[{}] auto-rewritten",
@@ -404,7 +404,7 @@ fn auto_resolve_path_arg(
                 // Let it proceed to kernel for ENOENT
             } else {
                 debug!(
-                    syscall = %syscall.no,
+                    syscall = %syscall.nr,
                     ?guest_path,
                     "Mocking ownership change in rootless mode"
                 );
@@ -558,8 +558,8 @@ pub fn readlink_rewrite_exit(thread: &mut TracedThread, syscall: &CurrentSyscall
     }
 
     let def = crate::registry::GLOBAL_REGISTRY
-        .lookup(syscall.no)
-        .ok_or_else(|| anyhow!("Missing syscall def for {}", syscall.no))?;
+        .lookup(syscall.nr)
+        .ok_or_else(|| anyhow!("Missing syscall def for {}", syscall.nr))?;
 
     let (buf_idx, _) = def
         .args
@@ -604,7 +604,7 @@ pub fn readlink_rewrite_exit(thread: &mut TracedThread, syscall: &CurrentSyscall
         } else {
             // If no rewrite was recorded (e.g. host passthru), we have to resolve it ourselves.
             let path_info = crate::registry::GLOBAL_REGISTRY
-                .paths(syscall.no, &syscall.args, &thread.tracee)?
+                .paths(syscall.nr, &syscall.args, &thread.tracee)?
                 .source_or_single()
                 .ok_or_else(|| anyhow!("readlink syscall must have a path argument"))?;
 
@@ -613,7 +613,7 @@ pub fn readlink_rewrite_exit(thread: &mut TracedThread, syscall: &CurrentSyscall
             let resolved = thread.vfs.resolve(
                 &abs_guest_path,
                 Intent::Read,
-                Links::Stay,
+                Links::Remain,
                 &thread.env.borrow().cwd,
             )?;
 
@@ -641,7 +641,7 @@ pub fn readlink_rewrite_exit(thread: &mut TracedThread, syscall: &CurrentSyscall
             // If no rewrite was recorded (e.g. host passthru), we need to resolve
             // the absolute guest path of the symlink ourselves.
             let path_info = crate::registry::GLOBAL_REGISTRY
-                .paths(syscall.no, &syscall.args, &thread.tracee)
+                .paths(syscall.nr, &syscall.args, &thread.tracee)
                 .ok()
                 .and_then(|p| p.source_or_single());
 

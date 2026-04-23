@@ -130,14 +130,14 @@ impl TracedThread {
 
     #[instrument(level = Level::DEBUG, skip(self), fields(%self.pid), err)]
     pub fn handle_syscall_stop(&mut self) -> anyhow::Result<ThreadAction> {
-        let span = debug_span!("syscall stop", sysno = Empty);
+        let span = debug_span!("syscall stop", sysnr = Empty);
         let _ = span.enter();
 
         let start_time = Instant::now();
 
         let syscall_info = self.tracee.syscall_info.load()?;
         debug!(?syscall_info, current_syscall = ?self.work.current_syscall, "Syscall stop triggered");
-        span.record("sysno", format!("{}", syscall_info.sysnr()));
+        span.record("sysnr", syscall_info.sysnr().name());
 
         let mut sysnr = Sysnr::undefined;
 
@@ -168,11 +168,11 @@ impl TracedThread {
             }
             SyscallStage::Exit { ret } => match self.work.current_syscall.take() {
                 Some(mut current_syscall) => {
-                    sysnr = current_syscall.no;
+                    sysnr = current_syscall.nr;
 
                     current_syscall.result = ret;
 
-                    let sysnr = current_syscall.no;
+                    let sysnr = current_syscall.nr;
 
                     if sysnr != execve
                         && sysnr != execveat
@@ -216,10 +216,7 @@ impl TracedThread {
         &mut self,
         syscall_info: &SyscallInfo,
     ) -> anyhow::Result<ThreadAction> {
-        let span = debug_span!(
-            "seccomp event stop",
-            sysno = format!("{}", syscall_info.sysnr())
-        );
+        let span = debug_span!("seccomp event stop", sysnr = syscall_info.sysnr().name());
         let _ = span.enter();
 
         if let Some(current_syscall) = &self.work.current_syscall {

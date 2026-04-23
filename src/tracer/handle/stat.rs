@@ -74,19 +74,16 @@ pub fn fstat_synthetic_entry(
 }
 
 pub fn inode_rewrite_exit(thread: &mut TracedThread, syscall: &CurrentSyscall) {
-    #[cfg(target_arch = "x86_64")]
     let (is_stat, fstatat_nr) = (
-        syscall.no == stat
-            || syscall.no == lstat
-            || syscall.no == fstat
-            || syscall.no == newfstatat,
+        syscall.nr == stat
+            || syscall.nr == lstat
+            || syscall.nr == fstat
+            || syscall.nr == newfstatat,
         newfstatat,
     );
-    #[cfg(target_arch = "aarch64")]
-    let (is_stat, fstatat_nr) = (syscall.no == fstat || syscall.no == newfstatat, newfstatat);
 
     if is_stat && let Ok(0) = syscall.result {
-        let buf_ptr = if syscall.no == fstatat_nr {
+        let buf_ptr = if syscall.nr == fstatat_nr {
             syscall.args[2]
         } else {
             syscall.args[1]
@@ -96,7 +93,7 @@ pub fn inode_rewrite_exit(thread: &mut TracedThread, syscall: &CurrentSyscall) {
         }
     }
 
-    if syscall.no == statx
+    if syscall.nr == statx
         && let Ok(0) = syscall.result
     {
         let buf_ptr = syscall.args[4];

@@ -12,10 +12,7 @@ pub fn virtualize_entry(
     thread: &mut TracedThread,
     syscall: &mut CurrentSyscall,
 ) -> Result<ControlFlow<()>> {
-    #[cfg(target_arch = "x86_64")]
-    let is_dup_op = syscall.no == dup || syscall.no == dup2 || syscall.no == dup3;
-    #[cfg(target_arch = "aarch64")]
-    let is_dup_op = syscall.no == dup || syscall.no == dup3;
+    let is_dup_op = syscall.nr == dup || syscall.nr == dup2 || syscall.nr == dup3;
 
     if !is_dup_op {
         return Ok(ControlFlow::Continue(()));
@@ -26,11 +23,8 @@ pub fn virtualize_entry(
         return Ok(ControlFlow::Continue(()));
     }
 
-    let target_fd = match syscall.no {
-        #[cfg(target_arch = "x86_64")]
+    let target_fd = match syscall.nr {
         dup2 | dup3 => Some(syscall.args[1]),
-        #[cfg(target_arch = "aarch64")]
-        dup3 => Some(syscall.args[1]),
         _ => None,
     };
 
@@ -47,7 +41,7 @@ pub fn virtualize_entry(
         env.fd_paths.insert(new_fd, path);
         env.synthetic_fds.insert(new_fd);
         drop(env);
-        info!(old_fd, new_fd, %syscall.no, "DUP: Virtualizing synthetic FD duplication");
+        info!(old_fd, new_fd, %syscall.nr, "DUP: Virtualizing synthetic FD duplication");
         super::suppress(thread, syscall, Ok(new_fd))?;
         return Ok(ControlFlow::Break(()));
     }
@@ -59,7 +53,7 @@ pub fn fcntl_entry(
     thread: &mut TracedThread,
     syscall: &mut CurrentSyscall,
 ) -> Result<ControlFlow<()>> {
-    if syscall.no != fcntl {
+    if syscall.nr != fcntl {
         return Ok(ControlFlow::Continue(()));
     }
 
@@ -93,10 +87,7 @@ pub fn fcntl_entry(
 }
 
 pub fn track_exit(thread: &mut TracedThread, syscall: &CurrentSyscall) -> Result<()> {
-    #[cfg(target_arch = "x86_64")]
-    let is_dup_op = syscall.no == dup || syscall.no == dup2 || syscall.no == dup3;
-    #[cfg(target_arch = "aarch64")]
-    let is_dup_op = syscall.no == dup || syscall.no == dup3;
+    let is_dup_op = syscall.nr == dup || syscall.nr == dup2 || syscall.nr == dup3;
 
     if !is_dup_op {
         return Ok(());
@@ -118,7 +109,7 @@ pub fn track_exit(thread: &mut TracedThread, syscall: &CurrentSyscall) -> Result
 }
 
 pub fn fcntl_track_exit(thread: &mut TracedThread, syscall: &CurrentSyscall) -> Result<()> {
-    if syscall.no != fcntl {
+    if syscall.nr != fcntl {
         return Ok(());
     }
 

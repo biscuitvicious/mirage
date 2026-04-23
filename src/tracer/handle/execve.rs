@@ -73,7 +73,7 @@ pub fn entry_stop(
     let span = info_span!("execve entry stop", pid = %thread.pid);
     let _enter = span.enter();
 
-    let is_execveat = syscall.no == execveat;
+    let is_execveat = syscall.nr == execveat;
     let path_idx = if is_execveat { 1 } else { 0 };
     let argv_idx = if is_execveat { 2 } else { 1 };
     let envp_idx = if is_execveat { 3 } else { 2 };
@@ -124,7 +124,7 @@ pub fn entry_stop(
 
         let res = match thread
             .vfs
-            .resolve(&current_cmd_guest, Intent::Read, Links::Stay, &cwd)
+            .resolve(&current_cmd_guest, Intent::Read, Links::Remain, &cwd)
         {
             Ok(p) => p,
             Err(e) => {
@@ -324,10 +324,10 @@ pub fn exec_event_stop(
         anyhow!("PTRACE_EVENT_EXEC triggered without a preceding execve() entry stop")
     })?;
 
-    if syscall.no != execve && syscall.no != execveat {
+    if syscall.nr != execve && syscall.nr != execveat {
         bail!(
             "PTRACE_EVENT_EXEC triggered, but last recorded syscall was {:?}",
-            syscall.no
+            syscall.nr
         );
     }
 

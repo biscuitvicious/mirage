@@ -130,21 +130,21 @@ pub fn generate(
     )?;
     writeln!(
         out,
-        "    /// Use [`try_kernel_nr`] for a non-panicking alternative."
+        "    /// Use [`try_id`] for a non-panicking alternative."
     )?;
-    writeln!(out, "    pub fn kernel_nr(self) -> u64 {{")?;
+    writeln!(out, "    pub fn id(self) -> u64 {{")?;
     writeln!(out, "        match self {{")?;
     writeln!(out, "            Self::__raw(n) => n,")?;
     writeln!(
         out,
-        "            Self::undefined => panic!(\"kernel_nr() called on undefined\"),"
+        "            Self::undefined => panic!(\"id() called on {{}}\", Self::undefined),"
     )?;
     writeln!(
         out,
         "            other => match NR_MAP.get(&other).copied() {{"
     )?;
     writeln!(out, "                Some(n) => n,")?;
-    writeln!(out, "                None => panic!(\"kernel_nr() called on {{:?}} which has no mapping on this arch\", other),")?;
+    writeln!(out, "                None => panic!(\"id() called on {{}} which has no mapping on arch '{{}}'\", other, std::env::consts::ARCH),")?;
     writeln!(out, "            }},")?;
     writeln!(out, "        }}")?;
     writeln!(out, "    }}")?;
@@ -160,15 +160,15 @@ pub fn generate(
     )?;
     writeln!(
         out,
-        "    pub fn try_kernel_nr(self) -> Result<u64, TryFromSysnrError> {{"
+        "    pub fn try_id(self) -> Result<u64, TryIdFromSysnrError> {{"
     )?;
     writeln!(out, "        match self {{")?;
     writeln!(out, "            Self::__raw(n) => Ok(n),")?;
     writeln!(
         out,
-        "            Self::undefined => Err(TryFromSysnrError::Undefined),"
+        "            Self::undefined => Err(TryIdFromSysnrError::Undefined),"
     )?;
-    writeln!(out, "            other => NR_MAP.get(&other).copied().ok_or(TryFromSysnrError::UnimplementedOnThisArch),")?;
+    writeln!(out, "            other => NR_MAP.get(&other).copied().ok_or(TryIdFromSysnrError::Unimplemented),")?;
     writeln!(out, "        }}")?;
     writeln!(out, "    }}")?;
 
@@ -179,7 +179,7 @@ pub fn generate(
         "/// Error returned when a [`Sysnr`] cannot be converted to a raw kernel number."
     )?;
     writeln!(out, "#[derive(Debug, Clone, Copy, PartialEq, Eq)]")?;
-    writeln!(out, "pub enum TryFromSysnrError {{")?;
+    writeln!(out, "pub enum TryIdFromSysnrError {{")?;
     writeln!(
         out,
         "    /// The variant is `undefined` and has no kernel number."
@@ -189,10 +189,10 @@ pub fn generate(
         out,
         "    /// The named syscall does not exist on the current architecture."
     )?;
-    writeln!(out, "    UnimplementedOnThisArch,")?;
+    writeln!(out, "    Unimplemented,")?;
     writeln!(out, "}}")?;
     writeln!(out)?;
-    writeln!(out, "impl std::fmt::Display for TryFromSysnrError {{")?;
+    writeln!(out, "impl std::fmt::Display for TryIdFromSysnrError {{")?;
     writeln!(
         out,
         "    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {{"
@@ -202,20 +202,20 @@ pub fn generate(
         out,
         "            Self::Undefined => write!(f, \"syscall number is undefined\"),"
     )?;
-    writeln!(out, "            Self::UnimplementedOnThisArch => write!(f, \"syscall not implemented on this architecture\"),")?;
+    writeln!(out, "            Self::Unimplemented => write!(f, \"syscall not implemented on this architecture\"),")?;
     writeln!(out, "        }}")?;
     writeln!(out, "    }}")?;
     writeln!(out, "}}")?;
     writeln!(out)?;
-    writeln!(out, "impl std::error::Error for TryFromSysnrError {{}}")?;
+    writeln!(out, "impl std::error::Error for TryIdFromSysnrError {{}}")?;
     writeln!(out)?;
     writeln!(out, "impl TryFrom<Sysnr> for u64 {{")?;
-    writeln!(out, "    type Error = TryFromSysnrError;")?;
+    writeln!(out, "    type Error = TryIdFromSysnrError;")?;
     writeln!(
         out,
-        "    fn try_from(sysnr: Sysnr) -> Result<u64, TryFromSysnrError> {{"
+        "    fn try_from(sysnr: Sysnr) -> Result<u64, TryIdFromSysnrError> {{"
     )?;
-    writeln!(out, "        sysnr.try_kernel_nr()")?;
+    writeln!(out, "        sysnr.try_id()")?;
     writeln!(out, "    }}")?;
     writeln!(out, "}}")?;
     writeln!(out)?;

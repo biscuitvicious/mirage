@@ -72,7 +72,7 @@ use crate::registry::generated::Sysnr;
 
 #[derive(Clone)]
 pub struct CurrentSyscall {
-    pub no: Sysnr,
+    pub nr: Sysnr,
     pub args: [u64; 6],
     pub state: ProgramState,
     pub result: SyscallResult,
@@ -82,9 +82,9 @@ pub struct CurrentSyscall {
 
 impl CurrentSyscall {
     /// Creates a new `CurrentSyscall` with default (empty) tracked state.
-    pub fn new(no: Sysnr, args: [u64; 6], state: ProgramState) -> Self {
+    pub fn new(nr: Sysnr, args: [u64; 6], state: ProgramState) -> Self {
         Self {
-            no,
+            nr,
             args,
             state,
             result: Ok(0), // will get overwritten by actual syscall result
@@ -99,7 +99,7 @@ impl CurrentSyscall {
         self.tracked = TrackedSyscallState::default();
     }
 
-    #[instrument(level = Level::DEBUG, skip(self, entry_regs), fields(%self.no), err)]
+    #[instrument(level = Level::DEBUG, skip(self, entry_regs), fields(%self.nr), err)]
     pub fn suppress(
         &mut self,
         inject_result: SyscallResult,
@@ -125,7 +125,7 @@ impl Debug for CurrentSyscall {
             .field(
                 "syscall",
                 &Syscall {
-                    nr: self.no,
+                    nr: self.nr,
                     args: self.args,
                 },
             )
