@@ -75,10 +75,6 @@ impl PathArgPolicy {
 pub enum AutoResolvePath {
     None,
     Single(PathArgPolicy),
-    SourceTarget {
-        src: PathArgPolicy,
-        dst: PathArgPolicy,
-    },
 }
 
 impl AutoResolvePath {
@@ -86,14 +82,10 @@ impl AutoResolvePath {
         AUTO_RESOLVE_MAPPING.path_mapping.get(&sysno).cloned()
     }
 
-    /// Returns the primary intent (for Single) or the source intent (for SourceTarget).
+    /// Returns the primary intent.
     pub fn intent(&self) -> Option<Intent> {
         match self {
             Self::Single(PathArgPolicy::Resolve { intent, .. }) => Some(*intent),
-            Self::SourceTarget {
-                src: PathArgPolicy::Resolve { intent, .. },
-                ..
-            } => Some(*intent),
             _ => None,
         }
     }
@@ -101,10 +93,6 @@ impl AutoResolvePath {
     pub fn with_intent(self, intent: Intent) -> Self {
         match self {
             Self::Single(p) => Self::Single(p.with_intent(intent)),
-            Self::SourceTarget { src, dst } => Self::SourceTarget {
-                src: src.with_intent(intent),
-                dst,
-            },
             other => other,
         }
     }
@@ -112,10 +100,6 @@ impl AutoResolvePath {
     pub fn with_links(self, links: Links) -> Self {
         match self {
             Self::Single(p) => Self::Single(p.with_links(links)),
-            Self::SourceTarget { src, dst } => Self::SourceTarget {
-                src: src.with_links(links),
-                dst,
-            },
             other => other,
         }
     }
@@ -237,13 +221,7 @@ static AUTO_RESOLVE_MAPPING: LazyLock<AutoResolveMapping> = LazyLock::new(|| {
         + [chdir, statfs] * rf
         + [truncate] * wf;
 
-    mapping = mapping
-        + [symlinkat]
-            * AutoResolvePath::SourceTarget {
-                src: PathArgPolicy::Ignore,
-                dst: ws,
-            }
-        + [mknodat] * ws;
+    mapping = mapping + [symlinkat] * ws + [mknodat] * ws;
 
     #[cfg(target_arch = "x86_64")]
     {
@@ -259,11 +237,7 @@ static AUTO_RESOLVE_MAPPING: LazyLock<AutoResolveMapping> = LazyLock::new(|| {
                     links: Follow,
                 }
             + [rmdir, unlink] * ds
-            + [symlink]
-                * AutoResolvePath::SourceTarget {
-                    src: PathArgPolicy::Ignore,
-                    dst: ws,
-                };
+            + [symlink] * ws;
     }
 
     #[cfg(target_arch = "aarch64")]
@@ -309,19 +283,14 @@ mod tests {
     }
 
     #[test]
-    fn test_symlinkat_is_source_target_with_ignore() {
+    fn test_symlinkat_is_write_stay() {
         let auto_resolve =
             AutoResolvePath::of(Sysnr::symlinkat).expect("symlinkat should be configured");
-        if let AutoResolvePath::SourceTarget { src, dst } = auto_resolve {
-            assert_eq!(src, PathArgPolicy::Ignore);
-            if let PathArgPolicy::Resolve { intent, links } = dst {
-                assert_eq!(intent, Write);
-                assert_eq!(links, Stay);
-            } else {
-                panic!("Expected Resolve policy for dst");
-            }
+        if let AutoResolvePath::Single(PathArgPolicy::Resolve { intent, links }) = auto_resolve {
+            assert_eq!(intent, Write);
+            assert_eq!(links, Stay);
         } else {
-            panic!("Expected SourceTarget policy");
+            panic!("Expected Single Resolve policy");
         }
     }
 

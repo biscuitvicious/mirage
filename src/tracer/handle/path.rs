@@ -132,12 +132,11 @@ pub fn try_path_virtualization(
         (SyscallPaths::Single(path), AutoResolvePath::Single(p)) => {
             auto_resolve_path_arg(thread, syscall, path, p, def)?;
         }
-        (
-            SyscallPaths::SourceTarget { src, dst },
-            AutoResolvePath::SourceTarget { src: ps, dst: pd },
-        ) => {
-            auto_resolve_path_arg(thread, syscall, src, ps, def)?;
-            auto_resolve_path_arg(thread, syscall, dst, pd, def)?;
+        (SyscallPaths::SourceTarget { dst, .. }, AutoResolvePath::Single(p)) => {
+            // For syscalls like symlink/symlinkat, the "src" is a literal string payload
+            // while the "dst" is the actual host path to be resolved. We apply the single
+            // configured policy to the destination path.
+            auto_resolve_path_arg(thread, syscall, dst, p, def)?;
         }
         (SyscallPaths::None, _) => {}
         (paths, policy) => {
