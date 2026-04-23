@@ -209,6 +209,16 @@ pub enum SyscallPaths {
     SourceTarget { src: SyscallPath, dst: SyscallPath },
 }
 
+impl SyscallPaths {
+    pub fn source_or_single(self) -> Option<SyscallPath> {
+        match self {
+            SyscallPaths::None => None,
+            SyscallPaths::Single(p) => Some(p),
+            SyscallPaths::SourceTarget { src, .. } => Some(src),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum DecodedArg {
     Fd(i32),

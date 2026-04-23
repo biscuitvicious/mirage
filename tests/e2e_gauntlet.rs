@@ -3314,3 +3314,85 @@ fn test_close_range_error_isolation(#[case] gauntlet: Gauntlet) -> Result<()> {
 
     Ok(())
 }
+
+#[apply(gauntlet_test)]
+fn test_readlink_relative_virtualization_leak(#[case] gauntlet: Gauntlet) -> Result<()> {
+    let gauntlet = gauntlet.with_tmp_bind_mount("/guest_dst", MountMode::ReadWrite, |host_path| {
+        write(host_path.join("file"), "hello")?;
+        Ok(())
+    });
+
+    let dst_host_path = gauntlet.mount("/guest_dst").host_path();
+    let gauntlet =
+        gauntlet.with_tmp_bind_mount("/guest_src", MountMode::ReadWrite, move |host_path| {
+            let rel_target =
+                mirage::tracer::vfs::diff_paths(host_path, dst_host_path.join("file")).unwrap();
+            symlink(rel_target, host_path.join("link"))?;
+            Ok(())
+        });
+
+    let stdout = gauntlet
+        .sh("readlink /guest_src/link")
+        .env("RUST_LOG", "debug")
+        .run()
+        .ok()
+        .stdout
+        .line();
+
+    // We expect it to be virtualized to the guest relative path
+    assert_eq!(stdout.trim(), "../guest_dst/file");
+    Ok(())
+}
+
+#[apply(gauntlet_test)]
+fn test_readlink_relative_call_virtualization(#[case] gauntlet: Gauntlet) -> Result<()> {
+    let gauntlet = gauntlet.with_tmp_bind_mount("/guest_dst", MountMode::ReadWrite, |host_path| {
+        write(host_path.join("file"), "hello")?;
+        Ok(())
+    });
+
+    let dst_host_path = gauntlet.mount("/guest_dst").host_path();
+    let gauntlet =
+        gauntlet.with_tmp_bind_mount("/guest_src", MountMode::ReadWrite, move |host_path| {
+            let rel_target =
+                mirage::tracer::vfs::diff_paths(host_path, dst_host_path.join("file")).unwrap();
+            symlink(rel_target, host_path.join("link"))?;
+            Ok(())
+        });
+
+    // Call readlink with a relative path
+    let stdout = gauntlet
+        .sh("cd /guest_src && readlink link")
+        .run()
+        .ok()
+        .stdout
+        .line();
+
+    // We expect it to be virtualized to the guest relative path, NOT absolute /guest_dst/file
+    assert_eq!(stdout.trim(), "../guest_dst/file");
+    Ok(())
+}
+
+#[apply(gauntlet_test)]
+fn test_readlink_relative_resolution_works(#[case] gauntlet: Gauntlet) -> Result<()> {
+    let gauntlet = gauntlet.with_tmp_bind_mount("/guest_dst", MountMode::ReadWrite, |host_path| {
+        write(host_path.join("file"), "hello")?;
+        Ok(())
+    });
+
+    let dst_host_path = gauntlet.mount("/guest_dst").host_path();
+    let gauntlet =
+        gauntlet.with_tmp_bind_mount("/guest_src", MountMode::ReadWrite, move |host_path| {
+            let rel_target =
+                mirage::tracer::vfs::diff_paths(host_path, dst_host_path.join("file")).unwrap();
+            symlink(rel_target, host_path.join("link"))?;
+            Ok(())
+        });
+
+    // cat will try to open /guest_src/link, which readlink might return as something
+    // that doesn't resolve to /guest_dst/file in guest space.
+    let result = gauntlet.sh("cat /guest_src/link").run().ok();
+    assert_eq!(result.stdout.line().trim(), "hello");
+
+    Ok(())
+}

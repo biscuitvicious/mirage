@@ -209,112 +209,108 @@ impl VFS {
             let is_last = i == components.len() - 1;
             resolved_guest.push(comp);
 
-            loop {
-                trace!(?resolved_guest, ?comp, "Resolving component");
-                // Resolve the current prefix
-                // Strategy: Use Read first to avoid side effects (copy-up) on symlinks if we are following them.
-                // If it turns out to be a non-symlink (or doesn't exist) and we needed Write, we re-resolve.
-                let first_op = if is_last && symlinks == Links::Stay {
-                    op
-                } else {
-                    Intent::Read
+            trace!(?resolved_guest, ?comp, "Resolving component");
+            // Resolve the current prefix
+            // Strategy: Use Read first to avoid side effects (copy-up) on symlinks if we are following them.
+            // If it turns out to be a non-symlink (or doesn't exist) and we needed Write, we re-resolve.
+            let first_op = if is_last && symlinks == Links::Stay {
+                op
+            } else {
+                Intent::Read
+            };
+
+            let mut res = self.resolve_prefix(&resolved_guest, guest_path, first_op, ctx);
+
+            // If we used Read but needed Write/Delete/etc, check if we need to upgrade.
+            let mut cached_file_type: Option<fs::FileType> =
+                res.as_ref().ok().and_then(|r| r.file_type);
+            if is_last && symlinks == Links::Follow && op != Intent::Read {
+                let needs_upgrade = match &res {
+                    Ok(r) => match cached_file_type {
+                        Some(ft) => !ft.is_symlink(),
+                        None => match fs::symlink_metadata(&r.host_path) {
+                            Ok(meta) => {
+                                cached_file_type = Some(meta.file_type());
+                                !meta.file_type().is_symlink()
+                            }
+                            Err(_) => true,
+                        },
+                    },
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => true,
+                    _ => false,
                 };
 
-                let mut res = self.resolve_prefix(&resolved_guest, guest_path, first_op, ctx);
+                if needs_upgrade {
+                    cached_file_type = None;
+                    res = self.resolve_prefix(&resolved_guest, guest_path, op, ctx);
+                }
+            }
 
-                // If we used Read but needed Write/Delete/etc, check if we need to upgrade.
-                let mut cached_file_type: Option<fs::FileType> =
-                    res.as_ref().ok().and_then(|r| r.file_type);
-                if is_last && symlinks == Links::Follow && op != Intent::Read {
-                    let needs_upgrade = match &res {
-                        Ok(r) => match cached_file_type {
-                            Some(ft) => !ft.is_symlink(),
-                            None => match fs::symlink_metadata(&r.host_path) {
-                                Ok(meta) => {
-                                    cached_file_type = Some(meta.file_type());
-                                    !meta.file_type().is_symlink()
-                                }
-                                Err(_) => true,
-                            },
-                        },
-                        Err(e) if e.kind() == io::ErrorKind::NotFound => true,
-                        _ => false,
-                    };
+            let res = res?;
+            trace!(?res, "Component resolved");
 
-                    if needs_upgrade {
-                        cached_file_type = None;
-                        res = self.resolve_prefix(&resolved_guest, guest_path, op, ctx);
-                    }
+            let file_type = cached_file_type.or(res.file_type).or_else(|| {
+                fs::symlink_metadata(&res.host_path)
+                    .ok()
+                    .map(|m| m.file_type())
+            });
+
+            if res.is_virtual || res.host_path.as_os_str().is_empty() || file_type.is_none() {
+                if is_last {
+                    return Ok(res);
+                }
+                if res.is_virtual {
+                    continue;
+                }
+                return Err(io::Error::from(io::ErrorKind::NotFound));
+            }
+
+            ctx.fingerprint.record(&res.host_path);
+
+            let file_type = file_type.unwrap();
+            if file_type.is_symlink() {
+                ctx.symlink_count += 1;
+                if ctx.symlink_count > MAX_SYMLINKS {
+                    return Err(io::Error::from_raw_os_error(libc::ELOOP));
                 }
 
-                let res = res?;
-                trace!(?res, "Component resolved");
-
-                let file_type = cached_file_type.or(res.file_type).or_else(|| {
-                    fs::symlink_metadata(&res.host_path)
-                        .ok()
-                        .map(|m| m.file_type())
-                });
-
-                if res.is_virtual || res.host_path.as_os_str().is_empty() || file_type.is_none() {
-                    if is_last {
-                        return Ok(res);
-                    }
-                    if res.is_virtual {
-                        break;
-                    }
-                    return Err(io::Error::from(io::ErrorKind::NotFound));
+                // If we are at the last component and Symlinks::Leave is requested, we are done.
+                if is_last && symlinks == Links::Stay {
+                    return Ok(res);
                 }
 
-                ctx.fingerprint.record(&res.host_path);
-
-                let file_type = file_type.unwrap();
-                if file_type.is_symlink() {
-                    ctx.symlink_count += 1;
-                    if ctx.symlink_count > MAX_SYMLINKS {
-                        return Err(io::Error::from_raw_os_error(libc::ELOOP));
-                    }
-
-                    // If we are at the last component and Symlinks::Leave is requested, we are done.
-                    if is_last && symlinks == Links::Stay {
-                        return Ok(res);
-                    }
-
-                    // Read the link target. If it's a planned CopyUp, read from the source.
-                    let target = if let Some(super::VfsMutation::CopyUp { from, .. }) = ctx.mutations.iter().rev().find(|m| {
-                        matches!(m, super::VfsMutation::CopyUp { to, .. } if to == &res.host_path)
-                    }) {
-                        fs::read_link(from)?
-                    } else {
-                        fs::read_link(&res.host_path)?
-                    };
-
-                    if target.is_absolute() {
-                        // Absolute symlink: restart resolution from the new absolute path
-                        let mut new_path = super::normalize_path(&target);
-                        // Append remaining components
-                        for next_comp in &components[i + 1..] {
-                            new_path.push(next_comp);
-                        }
-                        // Tail call optimization: restart the whole resolve with the new path.
-                        // We keep the same ctx to accumulate mutations and track depth/symlink counts globally.
-                        return self.resolve_impl(&new_path, op, symlinks, Path::new("/"), ctx);
-                    } else {
-                        // Relative symlink: replace current component and continue
-                        let mut new_prefix = resolved_guest
-                            .parent()
-                            .unwrap_or(Path::new("/"))
-                            .to_path_buf();
-                        new_prefix.push(target);
-                        resolved_guest = super::normalize_path(&new_prefix);
-                        // Continue the inner loop to resolve the new symlink target
-                    }
+                // Read the link target. If it's a planned CopyUp, read from the source.
+                let target = if let Some(super::VfsMutation::CopyUp { from, .. }) = ctx.mutations.iter().rev().find(|m| {
+                    matches!(m, super::VfsMutation::CopyUp { to, .. } if to == &res.host_path)
+                }) {
+                    fs::read_link(from)?
                 } else {
-                    // Not a symlink, proceed to next component
-                    if is_last {
-                        return Ok(res);
-                    }
-                    break;
+                    fs::read_link(&res.host_path)?
+                };
+
+                // Calculate the absolute HOST target
+                let host_target = if target.is_absolute() {
+                    target.to_path_buf()
+                } else {
+                    let parent = res.host_path.parent().unwrap_or(Path::new("/"));
+                    parent.join(&target)
+                };
+
+                // Convert back to absolute GUEST target
+                let mut new_path = self.mask_host_path(&host_target);
+
+                // Append remaining components
+                for next_comp in &components[i + 1..] {
+                    new_path.push(next_comp);
+                }
+
+                // Tail call optimization: restart the whole resolve with the new path.
+                // We keep the same ctx to accumulate mutations and track depth/symlink counts globally.
+                return self.resolve_impl(&new_path, op, symlinks, Path::new("/"), ctx);
+            } else {
+                // Not a symlink, proceed to next component
+                if is_last {
+                    return Ok(res);
                 }
             }
         }
@@ -929,7 +925,10 @@ impl VFS {
         let mut best_match: Option<(&MountEntry, PathBuf)> = None;
         let normalized_host = super::normalize_path(host_path);
 
+        debug!(?normalized_host, "mask_host_path: checking against mounts");
+
         for m in &self.mounts {
+            debug!(?m.host_mount_target_path, "Checking mount");
             // m.host_path is already normalized by add_mount
             let Ok(relative_path) = normalized_host.strip_prefix(&m.host_mount_target_path) else {
                 continue;

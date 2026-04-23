@@ -87,7 +87,7 @@ impl CurrentSyscall {
             no,
             args,
             state,
-            result: Ok(0),
+            result: Ok(0), // will get overwritten by actual syscall result
             tracked: TrackedSyscallState::default(),
             decoded: Vec::new(),
         }

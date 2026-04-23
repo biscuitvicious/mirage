@@ -543,6 +543,7 @@ fn synthesize_stat_data(
     Ok(())
 }
 
+#[tracing::instrument(level = tracing::Level::DEBUG, skip(thread, syscall))]
 pub fn readlink_rewrite_exit(thread: &mut TracedThread, syscall: &CurrentSyscall) -> Result<()> {
     let Ok(len) = syscall.result else {
         return Ok(());
@@ -575,18 +576,119 @@ pub fn readlink_rewrite_exit(thread: &mut TracedThread, syscall: &CurrentSyscall
 
     let host_path_bytes = thread.tracee.memory.read_bytes(buf_ptr, len)?;
     let host_path_str = String::from_utf8_lossy(&host_path_bytes);
-    let host_path = Path::new(host_path_str.as_ref());
+    let symlink_target = Path::new(host_path_str.as_ref());
 
-    if !host_path.is_absolute() {
-        return Ok(());
+    debug!(?symlink_target, "READLINK: Original target from host");
+
+    let host_path = if symlink_target.is_absolute() {
+        symlink_target.to_path_buf()
+    } else {
+        // For relative paths, we need to resolve them against the symlink's parent directory
+        // on the host. We find the host path from the path_rewrites recorded at entry.
+        let rewrite = syscall.tracked.path_rewrites.iter().find(|r| {
+            // readlink/readlinkat only have one path argument at index 0 or 1.
+            // We just find any rewrite that matches.
+            r.arg_idx == 0 || r.arg_idx == 1
+        });
+
+        if let Some(rewrite) = rewrite {
+            let symlink_host_path = &rewrite.host_path;
+            let parent = symlink_host_path.parent().ok_or_else(|| {
+                anyhow!("Symlink host path has no parent: {:?}", symlink_host_path)
+            })?;
+
+            vfs::normalize_path(parent.join(symlink_target))
+        } else {
+            // If no rewrite was recorded (e.g. host passthru), we have to resolve it ourselves.
+            let path_info = crate::registry::GLOBAL_REGISTRY
+                .paths(syscall.no, &syscall.args, &thread.tracee)?
+                .source_or_single()
+                .ok_or_else(|| anyhow!("readlink syscall must have a path argument"))?;
+
+            let abs_guest_path =
+                resolve_guest_path(thread, path_info.path.unwrap(), path_info.dirfd)?;
+            let resolved = thread.vfs.resolve(
+                &abs_guest_path,
+                Intent::Read,
+                Links::Stay,
+                &thread.env.borrow().cwd,
+            )?;
+
+            let parent = resolved.host_path.parent().ok_or_else(|| {
+                anyhow!("Symlink host path has no parent: {:?}", resolved.host_path)
+            })?;
+
+            vfs::normalize_path(parent.join(symlink_target))
+        }
+    };
+
+    let mut guest_path = thread.vfs.mask_host_path(&host_path);
+
+    // If the original symlink was relative, we should return a relative path in guest space too.
+    if symlink_target.is_relative() {
+        let rewrite = syscall
+            .tracked
+            .path_rewrites
+            .iter()
+            .find(|r| r.arg_idx == 0 || r.arg_idx == 1);
+
+        let guest_parent = if let Some(rewrite) = rewrite {
+            Some(rewrite.resolved_guest_path.clone())
+        } else {
+            // If no rewrite was recorded (e.g. host passthru), we need to resolve
+            // the absolute guest path of the symlink ourselves.
+            let path_info = crate::registry::GLOBAL_REGISTRY
+                .paths(syscall.no, &syscall.args, &thread.tracee)
+                .ok()
+                .and_then(|p| p.source_or_single());
+
+            if let Some(path_info) = path_info
+                && let Some(original_path) = path_info.path
+                && let Ok(abs_guest_path) =
+                    resolve_guest_path(thread, original_path, path_info.dirfd)
+            {
+                Some(abs_guest_path)
+            } else {
+                None
+            }
+        };
+
+        let guest_parent_path = guest_parent
+            .as_ref()
+            .and_then(|p| p.parent())
+            .unwrap_or_else(|| Path::new("/"));
+
+        if let Some(rel_guest_path) = vfs::diff_paths(guest_parent_path, &guest_path) {
+            guest_path = rel_guest_path;
+        }
     }
 
-    let guest_path = thread.vfs.mask_host_path(host_path);
     let guest_path_str = guest_path.to_string_lossy();
     let guest_bytes = guest_path_str.as_bytes();
 
+    debug!(?host_path, ?guest_path, "READLINK: Virtualized target");
+
     if guest_bytes != host_path_bytes {
-        let write_len = std::cmp::min(guest_bytes.len(), len);
+        // Find the bufsiz argument index
+        let bufsiz_idx = def
+            .args
+            .iter()
+            .find_map(|arg| {
+                if let ArgKind::Buffer {
+                    len_arg_idx: Some(idx),
+                    ..
+                } = arg.kind
+                {
+                    Some(idx)
+                } else {
+                    None
+                }
+            })
+            .unwrap_or(2); // Fallback to 2 for readlink
+
+        let buf_size = syscall.args[bufsiz_idx] as usize;
+        let write_len = std::cmp::min(guest_bytes.len(), buf_size);
+
         thread
             .tracee
             .memory

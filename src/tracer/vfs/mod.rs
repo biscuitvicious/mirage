@@ -5,6 +5,7 @@ pub mod readdir;
 pub mod resolve;
 
 use std::{
+    borrow::Cow,
     cell::RefCell,
     collections::{HashMap, HashSet},
     ffi::{OsStr, OsString},
@@ -194,25 +195,81 @@ pub struct ReaddirSession {
     pub cwd: PathBuf,
 }
 
+use tracing::debug;
+
 pub fn normalize_path(path: impl AsRef<Path>) -> PathBuf {
-    let mut components = Vec::new();
-    for component in path.as_ref().components() {
+    let path = path.as_ref();
+    let is_absolute = path.is_absolute();
+    let mut components: Vec<Cow<'_, OsStr>> = Vec::new();
+
+    for component in path.components() {
         match component {
             Component::Prefix(_) => {}
-            Component::RootDir => components.clear(),
+            Component::RootDir => {}
             Component::CurDir => {}
             Component::ParentDir => {
-                // Never go above root
-                components.pop();
+                if !components.is_empty() {
+                    if &**components.last().unwrap() == OsStr::new("..") {
+                        if !is_absolute {
+                            components.push(Cow::Borrowed(OsStr::new("..")));
+                        }
+                    } else {
+                        components.pop();
+                    }
+                } else if !is_absolute {
+                    components.push(Cow::Borrowed(OsStr::new("..")));
+                }
             }
-            Component::Normal(c) => components.push(c),
+            Component::Normal(c) => components.push(Cow::Borrowed(c)),
         }
     }
-    let mut result = PathBuf::from("/");
+
+    let mut result = if is_absolute {
+        PathBuf::from("/")
+    } else {
+        PathBuf::new()
+    };
+
     for c in components {
         result.push(c);
     }
+
+    debug!(?path, ?result, "Normalized path");
     result
+}
+
+pub fn diff_paths(from: impl AsRef<Path>, to: impl AsRef<Path>) -> Option<PathBuf> {
+    let from = from.as_ref();
+    let to = to.as_ref();
+
+    if from.is_absolute() != to.is_absolute() {
+        return None;
+    }
+
+    let from_comps: Vec<_> = from.components().collect();
+    let to_comps: Vec<_> = to.components().collect();
+
+    let mut common_idx = 0;
+    while common_idx < from_comps.len()
+        && common_idx < to_comps.len()
+        && from_comps[common_idx] == to_comps[common_idx]
+    {
+        common_idx += 1;
+    }
+
+    let mut rel_path = PathBuf::new();
+    for _ in 0..(from_comps.len() - common_idx) {
+        rel_path.push("..");
+    }
+    for comp in &to_comps[common_idx..] {
+        rel_path.push(comp);
+    }
+
+    if rel_path.as_os_str().is_empty() {
+        rel_path.push(".");
+    }
+
+    Some(rel_path)
 }
 
 impl Default for VFS {
