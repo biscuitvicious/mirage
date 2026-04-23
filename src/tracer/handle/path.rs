@@ -468,53 +468,59 @@ fn synthesize_stat_data(
                 struct_name: "statx",
                 ..
             } => {
-                let mut data = vec![0u8; 256];
-                data[0..4].copy_from_slice(&0x07FFu32.to_le_bytes());
-                data[4..8].copy_from_slice(&4096u32.to_le_bytes());
-                data[16..20].copy_from_slice(&2u32.to_le_bytes());
-                data[28..30].copy_from_slice(&(mode as u16).to_le_bytes());
-                data[32..40].copy_from_slice(&ino.to_le_bytes());
-                data[40..48].copy_from_slice(&4096i64.to_le_bytes());
-                data[48..56].copy_from_slice(&8i64.to_le_bytes());
-
                 let now = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .unwrap_or_default();
-                let sec = now.as_secs() as i64;
-                let nsec = now.subsec_nanos() as i32;
 
-                for &offset in &[72, 88, 104] {
-                    data[offset..offset + 8].copy_from_slice(&sec.to_le_bytes());
-                    data[offset + 8..offset + 12].copy_from_slice(&nsec.to_le_bytes());
-                }
-                data
+                let timestamp = crate::registry::statx_timestamp {
+                    tv_sec: now.as_secs() as i64,
+                    tv_nsec: now.subsec_nanos(),
+                    __reserved: 0,
+                };
+
+                let stx = crate::registry::statx {
+                    stx_mask: 0x07FF, // Basic stats
+                    stx_blksize: 4096,
+                    stx_nlink: 2,
+                    stx_mode: mode as u16,
+                    stx_ino: ino,
+                    stx_size: 4096,
+                    stx_blocks: 8,
+                    stx_atime: timestamp,
+                    stx_btime: timestamp,
+                    stx_ctime: timestamp,
+                    stx_mtime: timestamp,
+                    ..Default::default()
+                };
+
+                stx.as_bytes().to_vec()
             }
             ArgKind::StructPtr {
                 struct_name: "stat",
                 ..
             } => {
-                #[cfg(target_arch = "x86_64")]
-                {
-                    let mut data = vec![0u8; 144];
-                    data[8..16].copy_from_slice(&ino.to_le_bytes());
-                    data[16..24].copy_from_slice(&2u64.to_le_bytes());
-                    data[24..28].copy_from_slice(&mode.to_le_bytes());
-                    data[48..56].copy_from_slice(&4096i64.to_le_bytes());
-                    data[56..64].copy_from_slice(&4096i64.to_le_bytes());
-                    data[64..72].copy_from_slice(&8i64.to_le_bytes());
-                    data
-                }
-                #[cfg(target_arch = "aarch64")]
-                {
-                    let mut data = vec![0u8; 128];
-                    data[8..16].copy_from_slice(&ino.to_le_bytes());
-                    data[16..20].copy_from_slice(&mode.to_le_bytes());
-                    data[20..24].copy_from_slice(&2u32.to_le_bytes());
-                    data[48..56].copy_from_slice(&4096i64.to_le_bytes());
-                    data[56..60].copy_from_slice(&4096u32.to_le_bytes());
-                    data[64..72].copy_from_slice(&8i64.to_le_bytes());
-                    data
-                }
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default();
+
+                let st = crate::registry::stat {
+                    st_dev: 0, // Mocked
+                    st_ino: ino,
+                    st_nlink: 2,
+                    st_mode: mode,
+                    st_size: 4096,
+                    st_blksize: 4096,
+                    st_blocks: 8,
+                    st_atime: now.as_secs(),
+                    st_atime_nsec: now.subsec_nanos() as u64,
+                    st_mtime: now.as_secs(),
+                    st_mtime_nsec: now.subsec_nanos() as u64,
+                    st_ctime: now.as_secs(),
+                    st_ctime_nsec: now.subsec_nanos() as u64,
+                    ..Default::default()
+                };
+
+                st.as_bytes().to_vec()
             }
             _ => bail!(
                 "Unsupported stat struct for synthesize: {:?}",
