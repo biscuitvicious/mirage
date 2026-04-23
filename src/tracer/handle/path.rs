@@ -5,9 +5,8 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
-use crate::registry::generated::Sysnr::*;
-use crate::registry::{SyscallPath, SyscallPaths};
-use anyhow::{Result, bail};
+use crate::registry::{ArgKind, Direction, SyscallPath, SyscallPaths};
+use anyhow::{Result, anyhow, bail};
 use nix::errno::Errno;
 use tracing::{debug, info, warn};
 
@@ -131,14 +130,14 @@ pub fn try_path_virtualization(
 
     match (paths, policy) {
         (SyscallPaths::Single(path), AutoResolvePath::Single(p)) => {
-            auto_resolve_path_arg(thread, syscall, path, p)?;
+            auto_resolve_path_arg(thread, syscall, path, p, def)?;
         }
         (
             SyscallPaths::SourceTarget { src, dst },
             AutoResolvePath::SourceTarget { src: ps, dst: pd },
         ) => {
-            auto_resolve_path_arg(thread, syscall, src, ps)?;
-            auto_resolve_path_arg(thread, syscall, dst, pd)?;
+            auto_resolve_path_arg(thread, syscall, src, ps, def)?;
+            auto_resolve_path_arg(thread, syscall, dst, pd, def)?;
         }
         (SyscallPaths::None, _) => {}
         (paths, policy) => {
@@ -203,6 +202,7 @@ fn auto_resolve_path_arg(
     syscall: &mut CurrentSyscall,
     path_info: SyscallPath,
     policy: PathArgPolicy,
+    def: &crate::registry::types::SyscallDef,
 ) -> anyhow::Result<()> {
     let (intent, links) = match policy {
         PathArgPolicy::Resolve { intent, links } => (intent, links),
@@ -233,21 +233,12 @@ fn auto_resolve_path_arg(
         return Ok(());
     }
 
-    #[cfg(target_arch = "x86_64")]
-    let is_faccessat = syscall.no == faccessat || syscall.no == faccessat2 || syscall.no == access;
-    #[cfg(target_arch = "aarch64")]
-    let is_faccessat = syscall.no == faccessat || syscall.no == faccessat2;
-
     let mut effective_intent = intent;
-    if is_faccessat {
-        #[cfg(target_arch = "x86_64")]
-        let mode = if syscall.no == access {
-            syscall.args[1]
-        } else {
-            syscall.args[2]
-        };
-        #[cfg(target_arch = "aarch64")]
-        let mode = syscall.args[2];
+    if intent == Intent::Read
+        && def.is_access()
+        && let Some((mode_idx, _)) = def.flags_arg_find("open_mode")
+    {
+        let mode = syscall.args[mode_idx];
         if (mode & libc::W_OK as u64) != 0 {
             debug!("Using CheckWrite for {} W_OK check", syscall.no);
             effective_intent = Intent::CheckWrite;
@@ -302,14 +293,10 @@ fn auto_resolve_path_arg(
     };
 
     if effective_intent == Intent::CheckWrite {
-        #[cfg(target_arch = "x86_64")]
-        let mode = if syscall.no == access {
-            syscall.args[1]
-        } else {
-            syscall.args[2]
-        } as i32;
-        #[cfg(target_arch = "aarch64")]
-        let mode = syscall.args[2] as i32;
+        let (mode_idx, _) = def
+            .flags_arg_find("open_mode")
+            .expect("CheckWrite intent requires open_mode flags in registry");
+        let mode = syscall.args[mode_idx] as i32;
 
         if (mode & !0x7) != 0 {
             debug!(
@@ -321,18 +308,10 @@ fn auto_resolve_path_arg(
             return Ok(());
         }
 
-        #[cfg(target_arch = "x86_64")]
-        let flags = if syscall.no == faccessat || syscall.no == faccessat2 {
-            syscall.args[3] as i32
-        } else {
-            0
-        };
-        #[cfg(target_arch = "aarch64")]
-        let flags = if syscall.no == faccessat || syscall.no == faccessat2 {
-            syscall.args[3] as i32
-        } else {
-            0
-        };
+        let flags = def
+            .flags_arg_find("faccessat_flags")
+            .map(|(i, _)| syscall.args[i] as i32)
+            .unwrap_or(0);
 
         let c_path = resolved.host_path.try_to_c_string().nix()?;
 
@@ -354,22 +333,12 @@ fn auto_resolve_path_arg(
     if resolved.suppress_syscall {
         let regs = thread.tracee.registers.load::<EntryStop>()?;
 
-        #[cfg(target_arch = "x86_64")]
-        let is_stat = matches!(syscall.no, stat | lstat | fstat | newfstatat | statx);
-        #[cfg(target_arch = "aarch64")]
-        let is_stat = matches!(syscall.no, fstat | newfstatat | statx);
-
-        if is_stat {
-            synthesize_stat_data(thread, syscall, &guest_path, &resolved, &regs)?;
+        if def.is_stat() {
+            synthesize_stat_data(thread, syscall, &guest_path, &resolved, &regs, def)?;
             return Ok(());
         }
 
-        #[cfg(target_arch = "x86_64")]
-        let is_open = matches!(syscall.no, open | openat | openat2);
-        #[cfg(target_arch = "aarch64")]
-        let is_open = matches!(syscall.no, openat | openat2);
-
-        if is_open {
+        if def.is_open() {
             let mut env = thread.env.borrow_mut();
             let new_fd = (3..)
                 .find(|&fd| !env.fd_paths.contains_key(&(fd as u64)))
@@ -385,12 +354,7 @@ fn auto_resolve_path_arg(
             return Ok(());
         }
 
-        #[cfg(target_arch = "x86_64")]
-        let is_mkdir = syscall.no == mkdir;
-        #[cfg(target_arch = "aarch64")]
-        let is_mkdir = syscall.no == mkdirat;
-
-        if (is_mkdir || syscall.no == chdir) && resolved.is_virtual {
+        if (intent == Intent::Mkdir || def.name == "chdir") && resolved.is_virtual {
             let mut env = thread.env.borrow_mut();
             env.cwd = resolved.guest_path.clone();
             env.cwd_dirty = true;
@@ -432,14 +396,7 @@ fn auto_resolve_path_arg(
             );
         }
 
-        let is_chown = match syscall.no {
-            fchownat => true,
-            #[cfg(target_arch = "x86_64")]
-            chown | lchown => true,
-            _ => false,
-        };
-
-        if is_chown {
+        if def.is_chown() {
             if !resolved.is_virtual && fs::symlink_metadata(&resolved.host_path).is_err() {
                 // Let it proceed to kernel for ENOENT
             } else {
@@ -454,39 +411,38 @@ fn auto_resolve_path_arg(
             }
         }
 
-        #[cfg(target_arch = "aarch64")]
-        let relevant = syscall.no == openat || syscall.no == openat2;
-
-        #[cfg(target_arch = "x86_64")]
-        let relevant = syscall.no == open || syscall.no == openat || syscall.no == openat2;
-
-        if relevant {
+        if def.is_open() {
             syscall.tracked.open_guest_path = Some(resolved.guest_path.clone());
         }
     }
     Ok(())
 }
 
-#[tracing::instrument(level = tracing::Level::DEBUG, skip(thread, syscall, entry_regs))]
+#[tracing::instrument(level = tracing::Level::DEBUG, skip(thread, syscall, entry_regs, def))]
 fn synthesize_stat_data(
     thread: &TracedThread,
     syscall: &mut CurrentSyscall,
     guest_path: &PathBuf,
     resolved_path: &vfs::ResolutionResult,
     entry_regs: &Registers<EntryStop>,
+    def: &crate::registry::types::SyscallDef,
 ) -> anyhow::Result<()> {
-    let stat_buf_ptr_arg_idx = match syscall.no {
-        statx => 4,
-        #[cfg(target_arch = "x86_64")]
-        newfstatat => 2,
-        #[cfg(target_arch = "x86_64")]
-        stat | lstat | fstat => 1,
-        #[cfg(target_arch = "aarch64")]
-        newfstatat => 2,
-        #[cfg(target_arch = "aarch64")]
-        fstat => 1,
-        _ => bail!("Invalid stat syscall: {}", syscall.no),
-    };
+    let (stat_buf_ptr_arg_idx, _) = def
+        .args
+        .iter()
+        .enumerate()
+        .find(|(_, arg)| {
+            if let ArgKind::StructPtr {
+                direction: Direction::Out,
+                struct_name,
+            } = &arg.kind
+            {
+                matches!(*struct_name, "stat" | "statx" | "stat64")
+            } else {
+                false
+            }
+        })
+        .ok_or_else(|| anyhow!("Stat syscall must have an output stat struct in registry"))?;
 
     let stat_buf_ptr = entry_regs.syscall.args[stat_buf_ptr_arg_idx];
     if stat_buf_ptr != 0 {
@@ -507,9 +463,11 @@ fn synthesize_stat_data(
             0o40755u32
         };
 
-        #[cfg(target_arch = "x86_64")]
-        let stat_data: Vec<u8> = match syscall.no {
-            statx => {
+        let stat_data: Vec<u8> = match def.args[stat_buf_ptr_arg_idx].kind {
+            ArgKind::StructPtr {
+                struct_name: "statx",
+                ..
+            } => {
                 let mut data = vec![0u8; 256];
                 data[0..4].copy_from_slice(&0x07FFu32.to_le_bytes());
                 data[4..8].copy_from_slice(&4096u32.to_le_bytes());
@@ -531,54 +489,37 @@ fn synthesize_stat_data(
                 }
                 data
             }
-            stat | lstat | fstat | newfstatat => {
-                let mut data = vec![0u8; 144];
-                data[8..16].copy_from_slice(&ino.to_le_bytes());
-                data[16..24].copy_from_slice(&2u64.to_le_bytes());
-                data[24..28].copy_from_slice(&mode.to_le_bytes());
-                data[48..56].copy_from_slice(&4096i64.to_le_bytes());
-                data[56..64].copy_from_slice(&4096i64.to_le_bytes());
-                data[64..72].copy_from_slice(&8i64.to_le_bytes());
-                data
-            }
-            _ => bail!("Invalid stat syscall for x86_64: {}", syscall.no),
-        };
-
-        #[cfg(target_arch = "aarch64")]
-        let stat_data: Vec<u8> = match syscall.no {
-            statx => {
-                let mut data = vec![0u8; 256];
-                data[0..4].copy_from_slice(&0x07FFu32.to_le_bytes());
-                data[4..8].copy_from_slice(&4096u32.to_le_bytes());
-                data[16..20].copy_from_slice(&2u32.to_le_bytes());
-                data[28..30].copy_from_slice(&(mode as u16).to_le_bytes());
-                data[32..40].copy_from_slice(&ino.to_le_bytes());
-                data[40..48].copy_from_slice(&4096i64.to_le_bytes());
-                data[48..56].copy_from_slice(&8i64.to_le_bytes());
-
-                let now = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap_or_default();
-                let sec = now.as_secs() as i64;
-                let nsec = now.subsec_nanos() as i32;
-
-                for &offset in &[72, 88, 104] {
-                    data[offset..offset + 8].copy_from_slice(&sec.to_le_bytes());
-                    data[offset + 8..offset + 12].copy_from_slice(&nsec.to_le_bytes());
+            ArgKind::StructPtr {
+                struct_name: "stat",
+                ..
+            } => {
+                #[cfg(target_arch = "x86_64")]
+                {
+                    let mut data = vec![0u8; 144];
+                    data[8..16].copy_from_slice(&ino.to_le_bytes());
+                    data[16..24].copy_from_slice(&2u64.to_le_bytes());
+                    data[24..28].copy_from_slice(&mode.to_le_bytes());
+                    data[48..56].copy_from_slice(&4096i64.to_le_bytes());
+                    data[56..64].copy_from_slice(&4096i64.to_le_bytes());
+                    data[64..72].copy_from_slice(&8i64.to_le_bytes());
+                    data
                 }
-                data
+                #[cfg(target_arch = "aarch64")]
+                {
+                    let mut data = vec![0u8; 128];
+                    data[8..16].copy_from_slice(&ino.to_le_bytes());
+                    data[16..20].copy_from_slice(&mode.to_le_bytes());
+                    data[20..24].copy_from_slice(&2u32.to_le_bytes());
+                    data[48..56].copy_from_slice(&4096i64.to_le_bytes());
+                    data[56..60].copy_from_slice(&4096u32.to_le_bytes());
+                    data[64..72].copy_from_slice(&8i64.to_le_bytes());
+                    data
+                }
             }
-            newfstatat | fstat => {
-                let mut data = vec![0u8; 128];
-                data[8..16].copy_from_slice(&ino.to_le_bytes());
-                data[16..20].copy_from_slice(&mode.to_le_bytes());
-                data[20..24].copy_from_slice(&2u32.to_le_bytes());
-                data[48..56].copy_from_slice(&4096i64.to_le_bytes());
-                data[56..60].copy_from_slice(&4096u32.to_le_bytes());
-                data[64..72].copy_from_slice(&8i64.to_le_bytes());
-                data
-            }
-            _ => bail!("Invalid stat syscall for aarch64: {}", syscall.no),
+            _ => bail!(
+                "Unsupported stat struct for synthesize: {:?}",
+                def.args[stat_buf_ptr_arg_idx].kind
+            ),
         };
 
         thread.tracee.memory.write_bytes(stat_buf_ptr, &stat_data)?;
@@ -606,14 +547,25 @@ pub fn readlink_rewrite_exit(thread: &mut TracedThread, syscall: &CurrentSyscall
         return Ok(());
     }
 
-    #[cfg(target_arch = "aarch64")]
-    let buf_ptr = syscall.args[2];
-    #[cfg(target_arch = "x86_64")]
-    let buf_ptr = if syscall.no == readlink {
-        syscall.args[1]
-    } else {
-        syscall.args[2]
-    };
+    let def = crate::registry::GLOBAL_REGISTRY
+        .lookup(syscall.no)
+        .ok_or_else(|| anyhow!("Missing syscall def for {}", syscall.no))?;
+
+    let (buf_idx, _) = def
+        .args
+        .iter()
+        .enumerate()
+        .find(|(_, arg)| {
+            matches!(
+                arg.kind,
+                ArgKind::Buffer {
+                    direction: Direction::Out,
+                    ..
+                }
+            )
+        })
+        .ok_or_else(|| anyhow!("readlink syscall must have output buffer in registry"))?;
+    let buf_ptr = syscall.args[buf_idx];
 
     let host_path_bytes = thread.tracee.memory.read_bytes(buf_ptr, len)?;
     let host_path_str = String::from_utf8_lossy(&host_path_bytes);

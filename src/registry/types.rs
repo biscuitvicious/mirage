@@ -161,6 +161,29 @@ impl SyscallDef {
             }
         })
     }
+
+    /// Returns true if the syscall belongs to the 'stat' family.
+    pub fn is_stat(&self) -> bool {
+        self.has_stat_output()
+    }
+
+    /// Returns true if the syscall belongs to the 'open' family (open, openat, openat2, etc).
+    pub fn is_open(&self) -> bool {
+        self.flags_arg_find("open_flags").is_some() || self.struct_arg_find("open_how").is_some()
+    }
+
+    /// Returns true if the syscall belongs to the 'chown' family (chown, lchown, fchownat, etc).
+    pub fn is_chown(&self) -> bool {
+        self.args
+            .iter()
+            .any(|arg| arg.name == "uid" || arg.name == "gid")
+    }
+
+    /// Returns true if the syscall belongs to the 'access' family (access, faccessat, etc).
+    pub fn is_access(&self) -> bool {
+        // The access family uses 'open_mode' flags but is not an 'open' operation.
+        self.flags_arg_find("open_mode").is_some() && !self.is_open()
+    }
 }
 
 /// A structured representation of a syscall path argument and its associated directory FD.
