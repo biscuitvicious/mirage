@@ -287,7 +287,24 @@ mod tests {
             nr: Sysnr::raw(99999),
             args: [0; 6],
         };
-        assert_eq!(syscall.name(), "<raw(99999)>");
+        assert_eq!(syscall.name(), "<raw[99999]>");
+    }
+
+    #[test]
+    fn test_syscall_name_suppressed() {
+        let syscall = Syscall {
+            nr: Sysnr::suppressed,
+            args: [0; 6],
+        };
+        assert_eq!(syscall.name(), "<suppressed>");
+    }
+    #[test]
+    fn test_syscall_name_undefined() {
+        let syscall = Syscall {
+            nr: Sysnr::undefined,
+            args: [0; 6],
+        };
+        assert_eq!(syscall.name(), "<undefined>");
     }
 
     #[test]

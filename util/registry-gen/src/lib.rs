@@ -62,12 +62,12 @@ pub fn generate(
     let mut sorted_bases: Vec<_> = base_names.into_iter().collect();
     sorted_bases.sort();
     for base in &sorted_bases {
-        writeln!(out, "    r#{},", base)?;
+        writeln!(out, "    {},", base)?;
     }
     writeln!(out, "    __raw(u64),")?;
-    writeln!(out, "    r#suppressed,")?;
+    writeln!(out, "    suppressed,")?;
     writeln!(out, "    #[default]")?;
-    writeln!(out, "    r#undefined,")?;
+    writeln!(out, "    undefined,")?;
     writeln!(out, "}}")?;
     writeln!(out)?;
 
@@ -112,6 +112,11 @@ pub fn generate(
     )?;
     writeln!(out, "    }}")?;
     writeln!(out)?;
+    writeln!(out, "    /// Returns the name of this syscall as a string.")?;
+    writeln!(out, "    pub fn name(&self) -> String {{")?;
+    writeln!(out, "        self.to_string()")?;
+    writeln!(out, "    }}")?;
+    writeln!(out)?;
     writeln!(out, "    /// Returns the raw kernel syscall number.")?;
     writeln!(out, "    ///")?;
     writeln!(out, "    /// # Panics")?;
@@ -132,7 +137,7 @@ pub fn generate(
     writeln!(out, "            Self::__raw(n) => n,")?;
     writeln!(
         out,
-        "            Self::r#undefined => panic!(\"kernel_nr() called on undefined\"),"
+        "            Self::undefined => panic!(\"kernel_nr() called on undefined\"),"
     )?;
     writeln!(
         out,
@@ -143,6 +148,7 @@ pub fn generate(
     writeln!(out, "            }},")?;
     writeln!(out, "        }}")?;
     writeln!(out, "    }}")?;
+
     writeln!(out)?;
     writeln!(
         out,
@@ -160,11 +166,12 @@ pub fn generate(
     writeln!(out, "            Self::__raw(n) => Ok(n),")?;
     writeln!(
         out,
-        "            Self::r#undefined => Err(TryFromSysnrError::Undefined),"
+        "            Self::undefined => Err(TryFromSysnrError::Undefined),"
     )?;
     writeln!(out, "            other => NR_MAP.get(&other).copied().ok_or(TryFromSysnrError::UnimplementedOnThisArch),")?;
     writeln!(out, "        }}")?;
     writeln!(out, "    }}")?;
+
     writeln!(out, "}}")?;
     writeln!(out)?;
     writeln!(
@@ -221,21 +228,21 @@ pub fn generate(
     for base in &sorted_bases {
         writeln!(
             out,
-            "            Self::r#{} => write!(f, \"{}\"),",
+            "            Self::{} => write!(f, \"{}\"),",
             base, base
         )?;
     }
     writeln!(
         out,
-        "            Self::__raw(nr) => write!(f, \"<raw({{}})>\", nr),"
+        "            Self::__raw(nr) => write!(f, \"<raw[{{}}]>\", nr),"
     )?;
     writeln!(
         out,
-        "            Self::r#suppressed => write!(f, \"<suppressed>\"),"
+        "            Self::suppressed => write!(f, \"<suppressed>\"),"
     )?;
     writeln!(
         out,
-        "            Self::r#undefined => write!(f, \"<undefined>\"),"
+        "            Self::undefined => write!(f, \"<undefined>\"),"
     )?;
     writeln!(out, "        }}")?;
     writeln!(out, "    }}")?;
@@ -288,10 +295,10 @@ pub fn generate(
     writeln!(out, "    let mut m = HashMap::new();")?;
     for base in &sorted_bases {
         if let Some(no) = x86_64_map.get(base) {
-            writeln!(out, "    m.insert({}, Sysnr::r#{});", no, base)?;
+            writeln!(out, "    m.insert({}, Sysnr::{});", no, base)?;
         }
     }
-    writeln!(out, "    m.insert({suppressed_nr}, Sysnr::r#suppressed);")?;
+    writeln!(out, "    m.insert({suppressed_nr}, Sysnr::suppressed);")?;
     writeln!(out, "    m")?;
     writeln!(out, "}});")?;
     writeln!(out)?;
@@ -303,10 +310,10 @@ pub fn generate(
     writeln!(out, "    let mut m = HashMap::new();")?;
     for base in &sorted_bases {
         if let Some(no) = x86_64_map.get(base) {
-            writeln!(out, "    m.insert(Sysnr::r#{}, {});", base, no)?;
+            writeln!(out, "    m.insert(Sysnr::{}, {});", base, no)?;
         }
     }
-    writeln!(out, "    m.insert(Sysnr::r#suppressed, {suppressed_nr});")?;
+    writeln!(out, "    m.insert(Sysnr::suppressed, {suppressed_nr});")?;
     writeln!(out, "    m")?;
     writeln!(out, "}});")?;
     writeln!(out)?;
@@ -320,10 +327,10 @@ pub fn generate(
     writeln!(out, "    let mut m = HashMap::new();")?;
     for base in &sorted_bases {
         if let Some(no) = arm64_map.get(base) {
-            writeln!(out, "    m.insert({}, Sysnr::r#{});", no, base)?;
+            writeln!(out, "    m.insert({}, Sysnr::{});", no, base)?;
         }
     }
-    writeln!(out, "    m.insert({suppressed_nr}, Sysnr::r#suppressed);")?;
+    writeln!(out, "    m.insert({suppressed_nr}, Sysnr::suppressed);")?;
     writeln!(out, "    m")?;
     writeln!(out, "}});")?;
     writeln!(out)?;
@@ -335,10 +342,10 @@ pub fn generate(
     writeln!(out, "    let mut m = HashMap::new();")?;
     for base in &sorted_bases {
         if let Some(no) = arm64_map.get(base) {
-            writeln!(out, "    m.insert(Sysnr::r#{}, {});", base, no)?;
+            writeln!(out, "    m.insert(Sysnr::{}, {});", base, no)?;
         }
     }
-    writeln!(out, "    m.insert(Sysnr::r#suppressed, {suppressed_nr});")?;
+    writeln!(out, "    m.insert(Sysnr::suppressed, {suppressed_nr});")?;
     writeln!(out, "    m")?;
     writeln!(out, "}});")?;
     writeln!(out)?;
@@ -360,7 +367,7 @@ pub fn generate(
         if sys.name == sys.base_name {
             writeln!(
                 out,
-                "    m.insert(Sysnr::r#{}, &{});",
+                "    m.insert(Sysnr::{}, &{});",
                 sys.base_name,
                 to_safe_ident(&sys.name)
             )?;

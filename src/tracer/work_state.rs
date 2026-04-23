@@ -106,7 +106,7 @@ impl CurrentSyscall {
         entry_regs: &Registers<EntryStop>,
     ) -> nix::Result<()> {
         entry_regs.with(|r| {
-            r.syscall.nr = Sysnr::r#suppressed;
+            r.syscall.nr = Sysnr::suppressed;
         })?;
 
         self.tracked.suppression = Some(SyscallSuppression { inject_result });

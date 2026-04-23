@@ -139,7 +139,7 @@ impl TracedThread {
         debug!(?syscall_info, current_syscall = ?self.work.current_syscall, "Syscall stop triggered");
         span.record("sysno", format!("{}", syscall_info.sysnr()));
 
-        let mut sysnr = Sysnr::r#undefined;
+        let mut sysnr = Sysnr::undefined;
 
         let ret = match syscall_info.stage {
             SyscallStage::Entry { sys } => {

@@ -149,6 +149,13 @@ Global allocator on x86_64 only (not Android/musl). Configured in `main.rs`.
 #### `CARGO_WORKSPACE_DIR`
 Set by `.cargo/config.toml`. E2E tests use `env!("CARGO_WORKSPACE_DIR")` and `env!("CARGO_BIN_EXE_mirage")`.
 
+#### Registry Generator
+When modifying syscall definitions in `registry/` or changing the generator in `util/registry-gen/`, regenerate the syscall registry:
+```bash
+cargo regen
+```
+This runs the `mirage-registry-gen` binary and outputs to `src/registry/generated.rs`. Must be run from workspace root.
+
 ## Naming Conventions
 
 #### Handler files
