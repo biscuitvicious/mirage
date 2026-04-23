@@ -14,7 +14,7 @@ use crate::tracee::{
     SyscallResult,
     native::NativeRegistersBackup,
     registers::{EntryStop, Registers},
-    syscall_info::{ProgramState, SyscallDef},
+    syscall_info::{ProgramState, Syscall},
 };
 
 use super::memory::scratch::ScratchAllocation;
@@ -124,7 +124,7 @@ impl Debug for CurrentSyscall {
         f.debug_struct("CurrentSyscall")
             .field(
                 "syscall",
-                &SyscallDef {
+                &Syscall {
                     nr: self.no,
                     args: self.args,
                 },

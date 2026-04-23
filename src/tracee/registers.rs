@@ -4,7 +4,7 @@ use crate::tracee::{
     SyscallResult,
     arch::NativeRegisters,
     native::{InstructionPointer, NativeRegistersBackup, NativeRegistersLoader},
-    syscall_info::{ProgramState, SyscallDef},
+    syscall_info::{ProgramState, Syscall},
 };
 
 /// Architecture-independent register view for a ptrace syscall stop.
@@ -24,7 +24,7 @@ use crate::tracee::{
 /// - At **exit**: the actual kernel return value (Ok(..) = success, Err(..) = errno).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Registers<S: StopKind> {
-    pub syscall: SyscallDef,
+    pub syscall: Syscall,
     pub state: ProgramState,
     pub result: SyscallResult,
     pub native: NativeRegisters,

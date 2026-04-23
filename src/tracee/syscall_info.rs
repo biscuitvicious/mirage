@@ -49,8 +49,8 @@ pub struct SyscallInfo {
 
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
 pub enum SyscallStage {
-    Entry { sys: SyscallDef },
-    Seccomp { sys: SyscallDef, tag: u32 },
+    Entry { sys: Syscall },
+    Seccomp { sys: Syscall, tag: u32 },
     Exit { ret: SyscallResult },
     None,
 }
@@ -93,27 +93,31 @@ impl Debug for SyscallInfo {
 }
 
 impl SyscallInfo {
-    pub fn sysnr(&self) -> Sysnr {
+    pub fn syscall(&self) -> Option<Syscall> {
         match self.stage {
-            SyscallStage::Entry { sys } | SyscallStage::Seccomp { sys, .. } => sys.nr,
-            SyscallStage::Exit { .. } | SyscallStage::None => Sysnr::r#undefined,
+            SyscallStage::Entry { sys } | SyscallStage::Seccomp { sys, .. } => Some(sys),
+            SyscallStage::Exit { .. } | SyscallStage::None => None,
         }
+    }
+
+    pub fn sysnr(&self) -> Sysnr {
+        self.syscall().map(|s| s.nr).unwrap_or(Sysnr::undefined)
     }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Default)]
-pub struct SyscallDef {
+pub struct Syscall {
     pub nr: Sysnr,
     pub args: [u64; 6],
 }
 
-impl SyscallDef {
+impl Syscall {
     pub fn name(&self) -> String {
         format!("{}", self.nr)
     }
 }
 
-impl Debug for SyscallDef {
+impl Debug for Syscall {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         f.debug_tuple(&self.name())
             .field(&Hex(self.args[0]))
@@ -164,7 +168,7 @@ impl From<ptrace_syscall_info> for SyscallInfo {
 
                 SyscallInfo {
                     stage: SyscallStage::Entry {
-                        sys: SyscallDef {
+                        sys: Syscall {
                             nr: Sysnr::from_nr(syscall_info_entry.nr),
                             args: syscall_info_entry.args,
                         },
@@ -191,7 +195,7 @@ impl From<ptrace_syscall_info> for SyscallInfo {
 
                 SyscallInfo {
                     stage: SyscallStage::Seccomp {
-                        sys: SyscallDef {
+                        sys: Syscall {
                             nr: Sysnr::from_nr(syscall_info_seccomp.nr),
                             args: syscall_info_seccomp.args,
                         },
@@ -269,21 +273,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_syscall_definition_name_known() {
-        let def = SyscallDef {
+    fn test_syscall_name_known() {
+        let syscall = Syscall {
             nr: Sysnr::openat,
             args: [0; 6],
         };
-        assert_eq!(def.name(), "openat");
+        assert_eq!(syscall.name(), "openat");
     }
 
     #[test]
-    fn test_syscall_definition_name_unknown() {
-        let def = SyscallDef {
+    fn test_syscall_name_unknown() {
+        let syscall = Syscall {
             nr: Sysnr::raw(99999),
             args: [0; 6],
         };
-        assert_eq!(def.name(), "<raw(99999)>");
+        assert_eq!(syscall.name(), "<raw(99999)>");
     }
 
     #[test]
@@ -407,20 +411,20 @@ mod tests {
     }
 
     #[test]
-    fn test_syscall_def_debug() {
-        let def = SyscallDef {
+    fn test_syscall_debug() {
+        let syscall = Syscall {
             nr: Sysnr::read,
-            args: [0, 10, 20, 0, 0, 0],
+            args: [9, 10, 20, 0, 0, 0],
         };
-        let dbg = format!("{:?}", def);
-        assert_eq!(dbg, "read(0, 0xA, 0x14, 0, 0, 0)");
+        let dbg = format!("{:?}", syscall);
+        assert_eq!(dbg, "read(9, 0xA, 0x14, 0, 0, 0)");
     }
 
     #[test]
     fn test_syscall_info_entry_debug() {
         let info = SyscallInfo {
             stage: SyscallStage::Entry {
-                sys: SyscallDef {
+                sys: Syscall {
                     nr: Sysnr::read,
                     args: [0, 0, 0, 0, 0, 0],
                 },
@@ -431,17 +435,17 @@ mod tests {
             },
         };
         let dbg = format!("{:?}", info);
-        assert!(dbg.contains("EntryStop"));
-        assert!(dbg.contains("sys: read(0, 0, 0, 0, 0, 0)"));
-        assert!(dbg.contains("pc: 0x1000"));
-        assert!(dbg.contains("sp: 0x2000"));
+        assert_eq!(
+            dbg,
+            "EntryStop { sys: read(0, 0, 0, 0, 0, 0), pc: 0x1000, sp: 0x2000 }"
+        );
     }
 
     #[test]
     fn test_syscall_info_seccomp_debug() {
         let info = SyscallInfo {
             stage: SyscallStage::Seccomp {
-                sys: SyscallDef {
+                sys: Syscall {
                     nr: Sysnr::write,
                     args: [0, 0, 0, 0, 0, 0],
                 },

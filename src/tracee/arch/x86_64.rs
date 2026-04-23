@@ -5,7 +5,7 @@ use crate::tracee::{
     into_raw_native, into_syscall_result,
     native::NativeRegistersLoader,
     registers::{EntryStop, ExitStop, Registers, SeccompStop},
-    syscall_info::{ProgramState, SyscallDef},
+    syscall_info::{ProgramState, Syscall},
 };
 
 pub const SYSCALL_INSTRUCTION_WIDTH: usize = 2;
@@ -45,7 +45,7 @@ pub struct NativeRegisters {
 impl NativeRegisters {
     pub fn into_seccomp(self, loader: NativeRegistersLoader) -> Registers<SeccompStop> {
         Registers {
-            syscall: SyscallDef {
+            syscall: Syscall {
                 nr: crate::registry::generated::Sysnr::from_nr(self.orig_rax),
                 args: [self.rdi, self.rsi, self.rdx, self.r10, self.r8, self.r9],
             },
@@ -62,7 +62,7 @@ impl NativeRegisters {
 
     pub fn into_entry(self, loader: NativeRegistersLoader) -> Registers<EntryStop> {
         Registers {
-            syscall: SyscallDef {
+            syscall: Syscall {
                 nr: crate::registry::generated::Sysnr::from_nr(self.orig_rax),
                 args: [self.rdi, self.rsi, self.rdx, self.r10, self.r8, self.r9],
             },
@@ -79,7 +79,7 @@ impl NativeRegisters {
 
     pub fn into_exit(self, loader: NativeRegistersLoader) -> Registers<ExitStop> {
         Registers {
-            syscall: SyscallDef {
+            syscall: Syscall {
                 nr: crate::registry::generated::Sysnr::from_nr(self.orig_rax),
                 args: [self.rdi, self.rsi, self.rdx, self.r10, self.r8, self.r9],
             },

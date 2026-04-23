@@ -128,8 +128,8 @@ Tmp dirs are deleted on test exit unless you call `gauntlet.with_keep_tmp_dir()`
 #### Logs and Debug Output
   - Log level defaults to `info` inside the gauntlet harness. To raise it: `RUST_LOG=debug cargo test --test e2e_gauntlet`.
   - `RUST_LOG=trace` gives full syscall-level tracing — very verbose.
-  - Each invocation writes its log to `run-NNN/mirage.log` inside the gauntlet tmp dir. The path is printed in test failure output.
-  - `stdout.txt` and `stderr.txt` (also in `run-NNN/`) capture the guest process output for every invocation.
+  - Each Gauntlet run() invocation writes its log to `run-NNN.log` inside the gauntlet tmp dir. The path is printed in test failure output.
+  - `run-NNN.stdout` and `run-NNN.stderr` (also in the Gauntlet tmp dir) capture the guest process output for every invocation.
   - The full mirage command line (binary + all `-b` mount args) is included in failure output via `CommandResultInspector`.
   - `RUST_BACKTRACE=1` is always set by the harness; set `RUST_BACKTRACE=full` in your shell for full backtraces.
   - To write logs to a custom file instead: `MIRAGE_LOG_FILE=/tmp/mirage.log cargo test ...`.

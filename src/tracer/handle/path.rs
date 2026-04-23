@@ -5,17 +5,21 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
-use crate::registry::{ArgKind, Direction, SyscallPath, SyscallPaths};
 use anyhow::{Result, anyhow, bail};
 use nix::errno::Errno;
-use tracing::{debug, info, warn};
+use tracing::{Level, debug, info, warn};
 
 use util::{
     err::IntoNixErrno,
     ffi::{CStringResultExt, TryToCString},
 };
 
-use crate::tracee::registers::{EntryStop, ExitStop, Registers};
+use crate::{
+    registry::types::SyscallDef,
+    tracee::registers::{EntryStop, ExitStop, Registers},
+};
+
+use crate::registry::{ArgKind, Direction, SyscallPath, SyscallPaths};
 
 use crate::tracer::{
     handle::auto_resolve::{AutoResolvePath, PathArgPolicy},
@@ -119,8 +123,8 @@ pub fn try_path_virtualization(
         policy = policy.with_intent(intent);
     }
 
-    if let Some(symlinks) = get_links_override(def, &syscall.args) {
-        policy = policy.with_links(symlinks);
+    if let Some(links) = get_links_override(def, &syscall.args) {
+        policy = policy.with_links(links);
     }
 
     let paths =
@@ -154,7 +158,7 @@ fn get_intent_override(
     thread: &TracedThread,
     policy: &AutoResolvePath,
     args: &[u64; 6],
-    def: &crate::registry::types::SyscallDef,
+    def: &SyscallDef,
 ) -> nix::Result<Option<Intent>> {
     if policy.intent() != Some(Intent::Read) {
         return Ok(None);
@@ -182,7 +186,7 @@ fn get_intent_override(
 
 const NOFOLLOW_COLLECTIONS: &[&str] = &["statx_flags", "utimensat_flags", "linkat_flags"];
 
-fn get_links_override(def: &crate::registry::types::SyscallDef, args: &[u64; 6]) -> Option<Links> {
+fn get_links_override(def: &SyscallDef, args: &[u64; 6]) -> Option<Links> {
     for &collection in NOFOLLOW_COLLECTIONS {
         if let Some((idx, _)) = def.flags_arg_find(collection) {
             return Some(if args[idx] & libc::AT_SYMLINK_NOFOLLOW as u64 == 0 {
@@ -195,13 +199,13 @@ fn get_links_override(def: &crate::registry::types::SyscallDef, args: &[u64; 6])
     None
 }
 
-#[tracing::instrument(level = tracing::Level::DEBUG, skip(thread, syscall))]
+#[tracing::instrument(level = Level::DEBUG, skip(thread, syscall, def), err)]
 fn auto_resolve_path_arg(
     thread: &TracedThread,
     syscall: &mut CurrentSyscall,
     path_info: SyscallPath,
     policy: PathArgPolicy,
-    def: &crate::registry::types::SyscallDef,
+    def: &SyscallDef,
 ) -> anyhow::Result<()> {
     let (intent, links) = match policy {
         PathArgPolicy::Resolve { intent, links } => (intent, links),
@@ -417,14 +421,14 @@ fn auto_resolve_path_arg(
     Ok(())
 }
 
-#[tracing::instrument(level = tracing::Level::DEBUG, skip(thread, syscall, entry_regs, def))]
+#[tracing::instrument(level = Level::DEBUG, skip(thread, syscall, entry_regs, def), err)]
 fn synthesize_stat_data(
     thread: &TracedThread,
     syscall: &mut CurrentSyscall,
     guest_path: &PathBuf,
     resolved_path: &vfs::ResolutionResult,
     entry_regs: &Registers<EntryStop>,
-    def: &crate::registry::types::SyscallDef,
+    def: &SyscallDef,
 ) -> anyhow::Result<()> {
     let (stat_buf_ptr_arg_idx, _) = def
         .args
@@ -542,7 +546,7 @@ fn synthesize_stat_data(
     Ok(())
 }
 
-#[tracing::instrument(level = tracing::Level::DEBUG, skip(thread, syscall))]
+#[tracing::instrument(level = Level::DEBUG, skip(thread, syscall), err)]
 pub fn readlink_rewrite_exit(thread: &mut TracedThread, syscall: &CurrentSyscall) -> Result<()> {
     let Ok(len) = syscall.result else {
         return Ok(());

@@ -6,7 +6,7 @@ use crate::tracee::{
     into_raw_native, into_syscall_result,
     native::NativeRegistersLoader,
     registers::{EntryStop, ExitStop, Registers, SeccompStop},
-    syscall_info::{ProgramState, SyscallDef},
+    syscall_info::{ProgramState, Syscall},
 };
 
 pub const SYSCALL_INSTRUCTION_WIDTH: usize = 4;
@@ -33,7 +33,7 @@ pub struct NativeRegisters {
 impl NativeRegisters {
     pub fn into_seccomp(self, loader: NativeRegistersLoader) -> Registers<SeccompStop> {
         Registers {
-            syscall: SyscallDef {
+            syscall: Syscall {
                 nr: crate::registry::generated::Sysnr::from_nr(self.regs[8]), // x8 is syscall number on ARM
                 args: {
                     let mut args = [0u64; 6];
@@ -54,7 +54,7 @@ impl NativeRegisters {
 
     pub fn into_entry(self, loader: NativeRegistersLoader) -> Registers<EntryStop> {
         Registers {
-            syscall: SyscallDef {
+            syscall: Syscall {
                 nr: crate::registry::generated::Sysnr::from_nr(self.regs[8]), // x8 is syscall number on ARM
                 args: {
                     let mut args = [0u64; 6];
@@ -75,7 +75,7 @@ impl NativeRegisters {
 
     pub fn into_exit(self, loader: NativeRegistersLoader) -> Registers<ExitStop> {
         Registers {
-            syscall: SyscallDef {
+            syscall: Syscall {
                 nr: crate::registry::generated::Sysnr::from_nr(self.regs[8]),
                 args: {
                     let mut args = [0u64; 6];
