@@ -472,13 +472,13 @@ fn synthesize_stat_data(
                     .duration_since(std::time::UNIX_EPOCH)
                     .unwrap_or_default();
 
-                let timestamp = crate::registry::statx_timestamp {
+                let timestamp = crate::registry::ffi::statx_timestamp {
                     tv_sec: now.as_secs() as i64,
                     tv_nsec: now.subsec_nanos(),
                     __reserved: 0,
                 };
 
-                let stx = crate::registry::statx {
+                let stx = crate::registry::ffi::statx {
                     stx_mask: 0x07FF, // Basic stats
                     stx_blksize: 4096,
                     stx_nlink: 2,
@@ -503,7 +503,7 @@ fn synthesize_stat_data(
                     .duration_since(std::time::UNIX_EPOCH)
                     .unwrap_or_default();
 
-                let st = crate::registry::stat {
+                let st = crate::registry::ffi::stat {
                     st_dev: 0, // Mocked
                     st_ino: ino,
                     st_nlink: 2,
