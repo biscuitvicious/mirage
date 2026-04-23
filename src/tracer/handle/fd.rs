@@ -1,17 +1,19 @@
-use std::fs::read_link;
-use std::ops::ControlFlow;
-use std::path::PathBuf;
+use std::{fs::read_link, ops::ControlFlow, path::PathBuf};
 
-use crate::registry::generated::Sysnr;
 use anyhow::{Context, Result};
 use nix::errno::Errno;
 use tracing::debug;
 
 use crate::tracee::registers::EntryStop;
 
-use crate::tracer::{
-    handle::auto_resolve::AutoResolveFd, thread::TracedThread, work_state::CurrentSyscall,
+use crate::registry::{
+    generated::Sysnr,
+    generated::Sysnr::*,
+    types::{ArgKind, FdKind},
 };
+use crate::tracer::vfs::Intent;
+
+use crate::tracer::{thread::TracedThread, work_state::CurrentSyscall};
 
 pub fn resolve_fd(thread: &TracedThread, fd: u64) -> Result<PathBuf> {
     if let Some(path) = thread.env.borrow().fd_paths.get(&fd) {
@@ -33,25 +35,40 @@ pub fn resolve_fd(thread: &TracedThread, fd: u64) -> Result<PathBuf> {
     Ok(guest_path)
 }
 
+fn fd_virtualize_intent(nr: Sysnr) -> Option<Intent> {
+    match nr {
+        fchmod | fchown | ftruncate | fallocate => Some(Intent::Write),
+        _ => None,
+    }
+}
+
+fn find_fd_arg_index(def: &crate::registry::SyscallDef) -> Option<usize> {
+    def.args.iter().position(|a| {
+        matches!(
+            &a.kind,
+            ArgKind::Fd {
+                kind: FdKind::Generic,
+                ..
+            }
+        )
+    })
+}
+
 pub fn try_fd_virtualization(
     thread: &mut TracedThread,
     syscall: &mut CurrentSyscall,
 ) -> Result<ControlFlow<()>> {
-    let Some(auto_resolve) = AutoResolveFd::of(syscall.nr) else {
+    let Some(intent) = fd_virtualize_intent(syscall.nr) else {
         return Ok(ControlFlow::Continue(()));
     };
 
-    let regs = thread.tracee.registers.load::<EntryStop>()?;
-    auto_resolve_fd_arg(thread, syscall, auto_resolve, &regs)
-}
+    let def = crate::registry::GLOBAL_REGISTRY
+        .lookup(syscall.nr)
+        .expect("fd virtualize sysnr must have a registry entry");
+    let fd_idx = find_fd_arg_index(def).expect("fd virtualize syscall must have a Generic fd arg");
 
-fn auto_resolve_fd_arg(
-    thread: &mut TracedThread,
-    syscall: &mut CurrentSyscall,
-    auto_resolve: AutoResolveFd,
-    regs: &crate::tracee::registers::Registers<EntryStop>,
-) -> Result<ControlFlow<()>> {
-    let fd = regs.syscall.args[auto_resolve.fd];
+    let regs = thread.tracee.registers.load::<EntryStop>()?;
+    let fd = regs.syscall.args[fd_idx];
 
     let env = thread.env.borrow();
     let guest_path = env.fd_paths.get(&fd).cloned();
@@ -63,11 +80,11 @@ fn auto_resolve_fd_arg(
             syscall = %syscall.nr,
             fd,
             virtual_path = ?guest_path,
-            intent = ?auto_resolve.intent,
+            ?intent,
             "Synthetic FD: suppressing with EBUSY (virtual mount point)"
         );
 
-        syscall.suppress(Err(Errno::EBUSY), regs)?;
+        syscall.suppress(Err(Errno::EBUSY), &regs)?;
         return Ok(ControlFlow::Break(()));
     }
 
@@ -81,11 +98,11 @@ fn auto_resolve_fd_arg(
             "Real FD on mount point: suppressing with EBUSY"
         );
 
-        syscall.suppress(Err(Errno::EBUSY), regs)?;
+        syscall.suppress(Err(Errno::EBUSY), &regs)?;
         return Ok(ControlFlow::Break(()));
     }
 
-    if auto_resolve.intent.is_write()
+    if intent.is_write()
         && let Some(ref path) = guest_path
         && thread.vfs.is_mount_stack_read_only(path)
     {
@@ -93,17 +110,17 @@ fn auto_resolve_fd_arg(
             syscall = %syscall.nr,
             fd,
             ?path,
-            intent = ?auto_resolve.intent,
+            ?intent,
             "Real FD on read-only mount with write intent: suppressing with EROFS"
         );
 
-        syscall.suppress(Err(Errno::EROFS), regs)?;
+        syscall.suppress(Err(Errno::EROFS), &regs)?;
         return Ok(ControlFlow::Break(()));
     }
 
-    if syscall.nr == Sysnr::fchown {
+    if syscall.nr == fchown {
         debug!(syscall = %syscall.nr, fd, "Mocking fchown in rootless mode");
-        syscall.suppress(Ok(0), regs)?;
+        syscall.suppress(Ok(0), &regs)?;
         return Ok(ControlFlow::Break(()));
     }
 

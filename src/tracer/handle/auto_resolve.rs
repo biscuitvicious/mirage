@@ -104,40 +104,9 @@ impl AutoResolvePath {
     }
 }
 
-#[derive(Debug, Copy, Clone, Eq, PartialEq, Hash)]
-pub struct AutoResolveFd {
-    pub fd: usize,
-    pub intent: Intent,
-}
-
-impl AutoResolveFd {
-    pub fn of(sysnr: Sysnr) -> Option<Self> {
-        AUTO_RESOLVE_MAPPING.fd_mapping.get(&sysnr).cloned()
-    }
-
-    pub fn fd(&mut self, fd: usize) -> &mut Self {
-        self.fd = fd;
-        self
-    }
-
-    pub fn intent(&mut self, op: Intent) -> &mut Self {
-        self.intent = op;
-        self
-    }
-
-    pub fn read_intent(&mut self) -> &mut Self {
-        self.intent(Read)
-    }
-
-    pub fn write_intent(&mut self) -> &mut Self {
-        self.intent(Write)
-    }
-}
-
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub struct AutoResolveMapping {
     pub path_mapping: HashMap<Sysnr, AutoResolvePath>,
-    pub fd_mapping: HashMap<Sysnr, AutoResolveFd>,
 }
 
 impl Add for AutoResolveMapping {
@@ -153,7 +122,6 @@ impl Add for AutoResolveMapping {
 impl AddAssign for AutoResolveMapping {
     fn add_assign(&mut self, rhs: Self) {
         self.path_mapping.extend(rhs.path_mapping.clone());
-        self.fd_mapping.extend(rhs.fd_mapping.clone());
     }
 }
 
@@ -166,7 +134,6 @@ impl<const N: usize> Mul<PathArgPolicy> for [Sysnr; N] {
                 .into_iter()
                 .map(|sysnr| (sysnr, AutoResolvePath::Single(policy)))
                 .collect(),
-            fd_mapping: HashMap::new(),
         }
     }
 }
@@ -180,28 +147,13 @@ impl<const N: usize> Mul<AutoResolvePath> for [Sysnr; N] {
                 .into_iter()
                 .map(|sysnr| (sysnr, resolve_path))
                 .collect(),
-            fd_mapping: HashMap::new(),
         }
     }
 }
 
-impl<const N: usize> Mul<AutoResolveFd> for [Sysnr; N] {
-    type Output = AutoResolveMapping;
-
-    fn mul(self, resolve_fd: AutoResolveFd) -> AutoResolveMapping {
-        AutoResolveMapping {
-            path_mapping: HashMap::new(),
-            fd_mapping: self.into_iter().map(|sysnr| (sysnr, resolve_fd)).collect(),
-        }
-    }
-}
-
-// allowing this clippy lint so we can maintain a homogenous indentation:
-#[allow(clippy::assign_op_pattern)]
 static AUTO_RESOLVE_MAPPING: LazyLock<AutoResolveMapping> = LazyLock::new(|| {
     let mut mapping: AutoResolveMapping = AutoResolveMapping {
         path_mapping: HashMap::new(),
-        fd_mapping: HashMap::new(),
     };
 
     mapping = mapping
@@ -218,13 +170,6 @@ static AUTO_RESOLVE_MAPPING: LazyLock<AutoResolveMapping> = LazyLock::new(|| {
             * PathArgPolicy::Resolve {
                 intent: Mkdir,
                 links: Follow,
-            };
-
-    mapping = mapping
-        + [fchmod, fchown, ftruncate, fallocate]
-            * AutoResolveFd {
-                fd: 0,
-                intent: Write,
             };
 
     mapping
@@ -267,13 +212,5 @@ mod tests {
         } else {
             panic!("Expected Single Resolve policy");
         }
-    }
-
-    #[test]
-    fn test_fd_auto_resolve_fchmod_configured() {
-        let auto_resolve =
-            AutoResolveFd::of(Sysnr::fchmod).expect("fchmod should have an fd auto resolve");
-        assert_eq!(auto_resolve.fd, 0);
-        assert_eq!(auto_resolve.intent, Write);
     }
 }
