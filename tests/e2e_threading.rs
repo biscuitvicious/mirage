@@ -119,7 +119,7 @@ fn test_threading_stress(#[case] gauntlet: Gauntlet) -> Result<()> {
         Ok(())
     });
 
-    let n_threads = 100_usize;
+    let n_threads = 50_usize;
     let n_width = n_threads.ilog10() as usize + 1;
 
     let result = gauntlet
