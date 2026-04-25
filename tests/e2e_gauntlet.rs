@@ -8,52 +8,14 @@ use std::{
     fs::{self, create_dir, read_link, read_to_string, write},
     os::unix::{fs::symlink, prelude::*},
     path::Path,
-    sync::LazyLock,
 };
 
 use tempfile::TempDir;
 
-use gauntlet::{BaseDir, *};
+use gauntlet::*;
 
-static GAUNTLET_ENV: LazyLock<GauntletEnv> = LazyLock::new(|| -> GauntletEnv {
-    extern "C" fn cleanup_gauntlet() {
-        GAUNTLET_ENV.cleanup();
-    }
-
-    unsafe {
-        libc::atexit(cleanup_gauntlet);
-    }
-
-    const BASE_DIR: &str = env!("CARGO_WORKSPACE_DIR");
-    const TMP_DIR: &str = env!("CARGO_TARGET_TMPDIR");
-    const MIRAGE_CMD_PATH: &str = env!("CARGO_BIN_EXE_mirage");
-    const SCOUT_TMP_DIR: &str = "/dev/shm";
-    const ALPINE_ROOTFS_TMP_DIR: &str = "/dev/shm";
-
-    GauntletEnv {
-        base_dir: BaseDir::new(BASE_DIR),
-        tmp_dir: TMP_DIR.into(),
-        mirage_cmd_path: MIRAGE_CMD_PATH.into(),
-        scout: Scout::new(SCOUT_TMP_DIR),
-        alpine: Alpine::new(ALPINE_ROOTFS_TMP_DIR),
-    }
-});
-
-#[template]
-#[rstest]
-#[case::host_passthru_w_sc(Gauntlet::host_passthru(&GAUNTLET_ENV))]
-#[case::host_bind_w_sc(Gauntlet::host_bind(&GAUNTLET_ENV))]
-#[case::host_overlay_w_sc(Gauntlet::host_overlay(&GAUNTLET_ENV))]
-#[case::alpine_bind_w_sc(Gauntlet::alpine_bind(&GAUNTLET_ENV))]
-#[case::alpine_overlay_w_sc(Gauntlet::alpine_overlay(&GAUNTLET_ENV))]
-#[case::host_passthru_wo_sc(Gauntlet::host_passthru(&GAUNTLET_ENV).without_seccomp())]
-#[case::host_bind_wo_sc(Gauntlet::host_bind(&GAUNTLET_ENV).without_seccomp())]
-#[case::host_overlay_wo_sc(Gauntlet::host_overlay(&GAUNTLET_ENV).without_seccomp())]
-#[case::alpine_bind_wo_sc(Gauntlet::alpine_bind(&GAUNTLET_ENV).without_seccomp())]
-#[case::alpine_overlay_wo_sc(Gauntlet::alpine_overlay(&GAUNTLET_ENV).without_seccomp())]
-fn gauntlet_test(#[case] gauntlet: Gauntlet) -> Result<()> {
-    Ok(())
-}
+define_gauntlet_env!();
+define_gauntlet_test_template!();
 
 /// POSIX shell exit code for "Command found but not executable" (e.g., EACCES)
 const EXIT_SHELL_NOT_EXECUTABLE: i32 = 126;
@@ -509,9 +471,8 @@ fn test_symlink_to_directory_in_lower(#[case] gauntlet: Gauntlet) -> Result<()> 
 /// Test transparent fallback - paths outside mounts go to host.
 /// For Alpine (where / is bind-mounted), we use a host passthrough directory.
 #[apply(gauntlet_test)]
-fn test_rmdir_transparent_fallback(mut gauntlet: Gauntlet) -> Result<()> {
-    // Create a host directory and identity-mount it for true host passthrough
-    let host_path = gauntlet.add_tmp_identity_mount(MountMode::ReadWrite);
+fn test_rmdir_transparent_fallback(#[case] gauntlet: Gauntlet) -> Result<()> {
+    let (gauntlet, host_path) = gauntlet.with_tmp_identity_mount(MountMode::ReadWrite);
 
     // Create a subdir
     let host_subdir = host_path.join("subdir");
@@ -1095,8 +1056,8 @@ fn test_rename_nonexistent_ancestor_of_mount_forbidden(#[case] gauntlet: Gauntle
 
 /// Test unlink on transparent fallback (path outside mounts, needs identity mount)
 #[apply(gauntlet_test)]
-fn test_unlink_transparent_fallback(mut gauntlet: Gauntlet) -> Result<()> {
-    let host_path = gauntlet.add_tmp_identity_mount(MountMode::ReadWrite);
+fn test_unlink_transparent_fallback(#[case] gauntlet: Gauntlet) -> Result<()> {
+    let (gauntlet, host_path) = gauntlet.with_tmp_identity_mount(MountMode::ReadWrite);
 
     let host_file = host_path.join("file.txt");
     write(&host_file, "content")?;
@@ -1613,9 +1574,8 @@ fn test_rename_cross_mount(#[case] gauntlet: Gauntlet) -> Result<()> {
 /// Test rename from transparent passthrough to virtualized overlay.
 /// Uses identity mount so the source file is accessed via transparent passthrough.
 #[apply(gauntlet_test)]
-fn test_rename_transparent_to_virtual(mut gauntlet: Gauntlet) -> Result<()> {
-    // Create a host directory and identity-mount it for true host passthrough
-    let host_path = gauntlet.add_tmp_identity_mount(MountMode::ReadWrite);
+fn test_rename_transparent_to_virtual(#[case] gauntlet: Gauntlet) -> Result<()> {
+    let (gauntlet, host_path) = gauntlet.with_tmp_identity_mount(MountMode::ReadWrite);
 
     // Then add overlay mount
     let gauntlet = gauntlet.with_basic_tmp_overlay_mount("/work", |_| Ok(()));
@@ -1648,9 +1608,8 @@ fn test_rename_transparent_to_virtual(mut gauntlet: Gauntlet) -> Result<()> {
 
 /// Test stat on transparent path
 #[apply(gauntlet_test)]
-fn test_stat_transparent_fallback(mut gauntlet: Gauntlet) -> Result<()> {
-    // Create a host directory and identity-mount it for true host passthrough
-    let host_path = gauntlet.add_tmp_identity_mount(MountMode::ReadWrite);
+fn test_stat_transparent_fallback(#[case] gauntlet: Gauntlet) -> Result<()> {
+    let (gauntlet, host_path) = gauntlet.with_tmp_identity_mount(MountMode::ReadWrite);
 
     let host_file = host_path.join("file.txt");
     write(&host_file, "content")?;
@@ -1721,8 +1680,8 @@ fn test_readdir_partial_virtualization(#[case] gauntlet: Gauntlet) -> Result<()>
 
 /// Test readdir with transparent fallback - should show host contents
 #[apply(gauntlet_test)]
-fn test_readdir_transparent_fallback(#[case] mut gauntlet: Gauntlet) -> Result<()> {
-    let host_path = gauntlet.add_tmp_identity_mount(MountMode::ReadWrite);
+fn test_readdir_transparent_fallback(#[case] gauntlet: Gauntlet) -> Result<()> {
+    let (gauntlet, host_path) = gauntlet.with_tmp_identity_mount(MountMode::ReadWrite);
 
     write(host_path.join("host_file.txt"), "host")?;
 

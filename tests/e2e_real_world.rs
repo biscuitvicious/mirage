@@ -1,7 +1,6 @@
 use std::{
     fs::{self, create_dir, write},
     path::Path,
-    sync::LazyLock,
 };
 
 use anyhow::Result;
@@ -10,37 +9,8 @@ use rstest_reuse::{self, *};
 
 use gauntlet::*;
 
-static GAUNTLET_ENV: LazyLock<GauntletEnv> = LazyLock::new(|| {
-    extern "C" fn cleanup_gauntlet() {
-        GAUNTLET_ENV.cleanup();
-    }
-
-    unsafe {
-        libc::atexit(cleanup_gauntlet);
-    }
-
-    const BASE_DIR: &str = env!("CARGO_WORKSPACE_DIR");
-    const TMP_DIR: &str = env!("CARGO_TARGET_TMPDIR");
-    const MIRAGE_CMD_PATH: &str = env!("CARGO_BIN_EXE_mirage");
-    const SCOUT_TMP_DIR: &str = "/dev/shm";
-    const ALPINE_ROOTFS_TMP_DIR: &str = "/dev/shm";
-
-    GauntletEnv {
-        base_dir: BaseDir::new(BASE_DIR),
-        tmp_dir: TMP_DIR.into(),
-        mirage_cmd_path: MIRAGE_CMD_PATH.into(),
-        scout: Scout::new(SCOUT_TMP_DIR),
-        alpine: Alpine::new(ALPINE_ROOTFS_TMP_DIR),
-    }
-});
-
-#[template]
-#[rstest]
-#[case::alpine_bind_rw_w_sc(Gauntlet::alpine_bind_rw(&GAUNTLET_ENV))]
-#[case::alpine_overlay_w_sc(Gauntlet::alpine_overlay(&GAUNTLET_ENV))]
-#[case::alpine_bind_rw_wo_sc(Gauntlet::alpine_bind_rw(&GAUNTLET_ENV).without_seccomp())]
-#[case::alpine_overlay_wo_sc(Gauntlet::alpine_overlay(&GAUNTLET_ENV).without_seccomp())]
-fn alpine_test(#[case] gauntlet: Gauntlet) {}
+define_gauntlet_env!();
+define_alpine_test_template!();
 
 /// Data processing pipeline: CSV analysis with awk, sort, sha256sum.
 ///

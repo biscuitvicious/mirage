@@ -1,48 +1,11 @@
-use std::{fs::write, path::Path, sync::LazyLock};
+use std::{fs::write, path::Path};
 
 use gauntlet::*;
 use rstest::rstest;
 use rstest_reuse::{self, *};
 
-static GAUNTLET_ENV: LazyLock<GauntletEnv> = LazyLock::new(|| -> GauntletEnv {
-    extern "C" fn cleanup_gauntlet() {
-        GAUNTLET_ENV.cleanup();
-    }
-
-    unsafe {
-        libc::atexit(cleanup_gauntlet);
-    }
-
-    const BASE_DIR: &str = env!("CARGO_WORKSPACE_DIR");
-    const TMP_DIR: &str = env!("CARGO_TARGET_TMPDIR");
-    const MIRAGE_CMD_PATH: &str = env!("CARGO_BIN_EXE_mirage");
-    const SCOUT_TMP_DIR: &str = "/dev/shm";
-    const ALPINE_ROOTFS_TMP_DIR: &str = "/dev/shm";
-
-    GauntletEnv {
-        base_dir: BaseDir::new(BASE_DIR),
-        tmp_dir: TMP_DIR.into(),
-        mirage_cmd_path: MIRAGE_CMD_PATH.into(),
-        scout: Scout::new(SCOUT_TMP_DIR),
-        alpine: Alpine::new(ALPINE_ROOTFS_TMP_DIR),
-    }
-});
-
-#[template]
-#[rstest]
-#[case::host_passthru_w_sc(Gauntlet::host_passthru(&GAUNTLET_ENV))]
-#[case::host_bind_w_sc(Gauntlet::host_bind(&GAUNTLET_ENV))]
-#[case::host_overlay_w_sc(Gauntlet::host_overlay(&GAUNTLET_ENV))]
-#[case::host_passthru_no_seccomp_w_sc(Gauntlet::host_passthru(&GAUNTLET_ENV).without_seccomp())]
-#[case::host_bind_no_seccomp_w_sc(Gauntlet::host_bind(&GAUNTLET_ENV).without_seccomp())]
-#[case::host_overlay_no_seccomp_wo_sc(Gauntlet::host_overlay(&GAUNTLET_ENV).without_seccomp())]
-#[case::alpine_bind_wo_sc(Gauntlet::alpine_bind(&GAUNTLET_ENV))]
-#[case::alpine_overlay_wo_sc(Gauntlet::alpine_overlay(&GAUNTLET_ENV))]
-#[case::alpine_bind_no_seccomp_wo_sc(Gauntlet::alpine_bind(&GAUNTLET_ENV).without_seccomp())]
-#[case::alpine_overlay_no_seccomp_wo_sc(Gauntlet::alpine_overlay(&GAUNTLET_ENV).without_seccomp())]
-fn gauntlet_test(#[case] gauntlet: Gauntlet) -> Result<(), anyhow::Error> {
-    Ok(())
-}
+define_gauntlet_env!();
+define_gauntlet_test_template!();
 
 #[apply(gauntlet_test)]
 #[ignore = "benchmark"]

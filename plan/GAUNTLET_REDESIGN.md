@@ -3,7 +3,7 @@
 ## TODO
 
 - [x] **Phase 1: Scout Rename** (owner: maintainer)
-- [ ] **Phase 2: DRY Infrastructure** (owner: assistant)
+- [x] **Phase 2: DRY Infrastructure** (owner: assistant)
 - [ ] **Phase 3: Type-State Gauntlet + Self-Contained Command** (owner: assistant)
 - [ ] **Phase 4: IntoArgs + Refined API** (owner: assistant)
 - [ ] **Phase 5: Cleanup & Documentation** (owner: assistant)

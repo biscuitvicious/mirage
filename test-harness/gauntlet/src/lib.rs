@@ -24,6 +24,7 @@ use crate::alpine::ALPINE_TAR_PATH;
 
 pub mod alpine;
 pub mod command;
+pub mod fixtures;
 pub mod mount;
 pub mod output;
 pub mod scout;
@@ -306,7 +307,16 @@ impl<'a> Gauntlet<'a> {
             .any(|m| m.mount_point == std::path::Path::new("/"))
     }
 
-    pub fn with_host_passthrough_root(mut self) -> Self {
+    fn add_root_jail_system_mounts(&mut self) {
+        for sys_mnt in ["/proc", "/dev", "/sys"] {
+            self.mounts.push(Mount {
+                mount_point: PathBuf::from(sys_mnt),
+                implementation: MountImplementation::Identity {
+                    mode: MountMode::DefaultReadWrite,
+                },
+            });
+        }
+
         let tmp_host_path = self.tmp.create_mnt_pt_dir("/tmp", "bind");
         self.mounts.push(Mount {
             mount_point: PathBuf::from("/tmp"),
@@ -315,7 +325,10 @@ impl<'a> Gauntlet<'a> {
                 mode: MountMode::DefaultReadWrite,
             },
         });
+    }
 
+    pub fn with_host_passthrough_root(mut self) -> Self {
+        self.add_root_jail_system_mounts();
         self
     }
 
@@ -327,24 +340,7 @@ impl<'a> Gauntlet<'a> {
             },
         });
 
-        for sys_mnt in ["/proc", "/dev", "/sys"] {
-            self.mounts.push(Mount {
-                mount_point: PathBuf::from(sys_mnt),
-                implementation: MountImplementation::Identity {
-                    mode: MountMode::DefaultReadWrite,
-                },
-            })
-        }
-
-        let tmp_host_path = self.tmp.create_mnt_pt_dir("/tmp", "bind");
-        self.mounts.push(Mount {
-            mount_point: PathBuf::from("/tmp"),
-            implementation: MountImplementation::Bind {
-                path: tmp_host_path,
-                mode: MountMode::DefaultReadWrite,
-            },
-        });
-
+        self.add_root_jail_system_mounts();
         self
     }
 
@@ -386,23 +382,7 @@ impl<'a> Gauntlet<'a> {
             },
         });
 
-        for sys_mnt in ["/proc", "/dev", "/sys"] {
-            self.mounts.push(Mount {
-                mount_point: PathBuf::from(sys_mnt),
-                implementation: MountImplementation::Identity {
-                    mode: MountMode::DefaultReadWrite,
-                },
-            })
-        }
-
-        let tmp_host_path = self.tmp.create_mnt_pt_dir("/tmp", "bind");
-        self.mounts.push(Mount {
-            mount_point: PathBuf::from("/tmp"),
-            implementation: MountImplementation::Bind {
-                path: tmp_host_path,
-                mode: MountMode::DefaultReadWrite,
-            },
-        });
+        self.add_root_jail_system_mounts();
 
         self
     }
@@ -416,24 +396,7 @@ impl<'a> Gauntlet<'a> {
             },
         });
 
-        for sys_mnt in ["/proc", "/dev", "/sys"] {
-            self.mounts.push(Mount {
-                mount_point: PathBuf::from(sys_mnt),
-                implementation: MountImplementation::Identity {
-                    mode: MountMode::DefaultReadWrite,
-                },
-            })
-        }
-
-        let tmp_host_path = self.tmp.create_mnt_pt_dir("/tmp", "bind");
-        self.mounts.push(Mount {
-            mount_point: PathBuf::from("/tmp"),
-            implementation: MountImplementation::Bind {
-                path: tmp_host_path,
-                mode: MountMode::DefaultReadWrite,
-            },
-        });
-
+        self.add_root_jail_system_mounts();
         self
     }
 
@@ -460,24 +423,7 @@ impl<'a> Gauntlet<'a> {
         self.config_alpine(&alpine_root_dir)
             .expect("Should configure Alpine");
 
-        for sys_mnt in ["/proc", "/dev", "/sys"] {
-            self.mounts.push(Mount {
-                mount_point: PathBuf::from(sys_mnt),
-                implementation: MountImplementation::Identity {
-                    mode: MountMode::DefaultReadWrite,
-                },
-            })
-        }
-
-        let tmp_host_path = self.tmp.create_mnt_pt_dir("/tmp", "bind");
-        self.mounts.push(Mount {
-            mount_point: PathBuf::from("/tmp"),
-            implementation: MountImplementation::Bind {
-                path: tmp_host_path,
-                mode: MountMode::DefaultReadWrite,
-            },
-        });
-
+        self.add_root_jail_system_mounts();
         self
     }
 
@@ -524,23 +470,7 @@ impl<'a> Gauntlet<'a> {
         self.config_alpine(&alpine_upper_dir)
             .expect("Should configure Alpine");
 
-        for sys_mnt in ["/proc", "/dev", "/sys"] {
-            self.mounts.push(Mount {
-                mount_point: PathBuf::from(sys_mnt),
-                implementation: MountImplementation::Identity {
-                    mode: MountMode::DefaultReadWrite,
-                },
-            })
-        }
-
-        let tmp_host_path = self.tmp.create_mnt_pt_dir("/tmp", "bind");
-        self.mounts.push(Mount {
-            mount_point: PathBuf::from("/tmp"),
-            implementation: MountImplementation::Bind {
-                path: tmp_host_path,
-                mode: MountMode::DefaultReadWrite,
-            },
-        });
+        self.add_root_jail_system_mounts();
 
         self
     }
@@ -651,8 +581,11 @@ https://dl-cdn.alpinelinux.org/alpine/v3.23/community
 
         let inspector = OverlayInspector::new(mount_layers.clone());
 
-        init(&inspector).unwrap_or_else(|_| {
-            panic!("Initializer failed for tmp overlay mount: {:?}", &inspector,)
+        init(&inspector).unwrap_or_else(|e| {
+            panic!(
+                "Initializer failed for tmp overlay mount: {:?}: {:?}",
+                &inspector, e
+            )
         });
 
         self.mounts.push(Mount {
@@ -703,7 +636,7 @@ https://dl-cdn.alpinelinux.org/alpine/v3.23/community
     /// Creates a temp directory on the host filesystem and identity-mounts it.
     /// Returns the host path to the created directory.
     /// This is useful for testing transparent fallback behavior.
-    pub fn add_tmp_identity_mount(&mut self, mode: MountMode) -> PathBuf {
+    pub fn with_tmp_identity_mount(mut self, mode: MountMode) -> (Self, PathBuf) {
         let path = self.tmp.create_identity_mnt_dir();
 
         self.mounts.push(Mount {
@@ -711,7 +644,7 @@ https://dl-cdn.alpinelinux.org/alpine/v3.23/community
             implementation: MountImplementation::Identity { mode },
         });
 
-        path
+        (self, path)
     }
 
     pub fn with_identity_mount(mut self, path: impl AsRef<Path>, mode: MountMode) -> Self {
