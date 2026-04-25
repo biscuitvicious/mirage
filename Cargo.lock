@@ -330,8 +330,8 @@ dependencies = [
  "libc",
  "os_pipe",
  "regex",
+ "scout",
  "tempfile",
- "test-helper",
  "time-format",
  "util",
 ]
@@ -580,8 +580,8 @@ dependencies = [
  "procfs",
  "rstest",
  "rstest_reuse",
+ "scout",
  "tempfile",
- "test-helper",
  "thiserror",
  "tracing",
  "tracing-subscriber",
@@ -902,6 +902,23 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "94143f37725109f92c262ed2cf5e59bce7498c01bcc1502d7b9afe439a4e9f49"
 
 [[package]]
+name = "scout"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "clap",
+ "duct",
+ "libc",
+ "mimalloc",
+ "nix",
+ "shlex",
+ "tempfile",
+ "tokio",
+ "util",
+]
+
+[[package]]
 name = "semver"
 version = "1.0.28"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1068,23 +1085,6 @@ dependencies = [
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",
-]
-
-[[package]]
-name = "test-helper"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "async-trait",
- "clap",
- "duct",
- "libc",
- "mimalloc",
- "nix",
- "shlex",
- "tempfile",
- "tokio",
- "util",
 ]
 
 [[package]]

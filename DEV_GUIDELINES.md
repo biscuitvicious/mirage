@@ -135,7 +135,7 @@ Tmp dirs are deleted on test exit unless you call `gauntlet.with_keep_tmp_dir()`
   - To write logs to a custom file instead: `MIRAGE_LOG_FILE=/tmp/mirage.log cargo test ...`.
   - To disable seccomp for an entire test run: `MIRAGE_SECCOMP=0 cargo test ...`.
 
-#### Test Helper
+#### Test Scout
 Binary is force-optimized (`opt-level = 2`) — spawned as subprocess.
 
 ## Build

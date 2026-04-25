@@ -33,10 +33,10 @@ pub mod utime;
 ///
 /// Each routine corresponds to a specific syscall or test scenario.
 /// They can be invoked directly as a subcommand:
-///   test-helper fstat /path/to/file
+///   scout fstat /path/to/file
 ///
 /// Or as part of an interleaved sequence using the --routine flag:
-///   test-helper --script "echo start" --routine "fstat /path/to/file"
+///   scout --script "echo start" --routine "fstat /path/to/file"
 #[derive(Subcommand, Debug, Clone, PartialEq)]
 #[command(rename_all = "snake_case")]
 pub enum Routine {

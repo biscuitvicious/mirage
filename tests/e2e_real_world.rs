@@ -22,14 +22,14 @@ static GAUNTLET_ENV: LazyLock<GauntletEnv> = LazyLock::new(|| {
     const BASE_DIR: &str = env!("CARGO_WORKSPACE_DIR");
     const TMP_DIR: &str = env!("CARGO_TARGET_TMPDIR");
     const MIRAGE_CMD_PATH: &str = env!("CARGO_BIN_EXE_mirage");
-    const TEST_HELPER_TMP_DIR: &str = "/dev/shm";
+    const SCOUT_TMP_DIR: &str = "/dev/shm";
     const ALPINE_ROOTFS_TMP_DIR: &str = "/dev/shm";
 
     GauntletEnv {
         base_dir: BaseDir::new(BASE_DIR),
         tmp_dir: TMP_DIR.into(),
         mirage_cmd_path: MIRAGE_CMD_PATH.into(),
-        test_helper: TestHelper::new(TEST_HELPER_TMP_DIR),
+        scout: Scout::new(SCOUT_TMP_DIR),
         alpine: Alpine::new(ALPINE_ROOTFS_TMP_DIR),
     }
 });

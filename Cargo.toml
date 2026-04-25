@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2024"
 
 [workspace]
-members = [".", "util", "util/registry-gen", "test-harness/gauntlet", "test-harness/test-helper"]
+members = [".", "util", "util/registry-gen", "test-harness/gauntlet", "test-harness/scout"]
 
 [package.metadata.android]
 build_targets = ["aarch64-linux-android"]
@@ -29,7 +29,7 @@ mimalloc = { version = "0.1", default-features = false }
 
 [dev-dependencies]
 gauntlet = { path = "test-harness/gauntlet" }
-test-helper = { path = "test-harness/test-helper" }
+scout = { path = "test-harness/scout" }
 rstest = "0.26.1"
 rstest_reuse = "0.7.0"
 
@@ -39,9 +39,9 @@ mimalloc = { version = "0.1", default-features = false }
 [profile.test]
 opt-level = 1
 
-# Ensure test-helper is always optimized even in dev/test profiles
-[profile.dev.package.test-helper]
+# Ensure scout is always optimized even in dev/test profiles
+[profile.dev.package.scout]
 opt-level = 2
 
-[profile.test.package.test-helper]
+[profile.test.package.scout]
 opt-level = 2

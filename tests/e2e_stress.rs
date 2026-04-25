@@ -19,14 +19,14 @@ static GAUNTLET_ENV: LazyLock<GauntletEnv> = LazyLock::new(|| {
     const BASE_DIR: &str = env!("CARGO_WORKSPACE_DIR");
     const TMP_DIR: &str = env!("CARGO_TARGET_TMPDIR");
     const MIRAGE_CMD_PATH: &str = env!("CARGO_BIN_EXE_mirage");
-    const TEST_HELPER_TMP_DIR: &str = "/dev/shm";
+    const SCOUT_TMP_DIR: &str = "/dev/shm";
     const ALPINE_ROOTFS_TMP_DIR: &str = "/dev/shm";
 
     GauntletEnv {
         base_dir: BaseDir::new(BASE_DIR),
         tmp_dir: TMP_DIR.into(),
         mirage_cmd_path: MIRAGE_CMD_PATH.into(),
-        test_helper: TestHelper::new(TEST_HELPER_TMP_DIR),
+        scout: Scout::new(SCOUT_TMP_DIR),
         alpine: Alpine::new(ALPINE_ROOTFS_TMP_DIR),
     }
 });
@@ -380,7 +380,7 @@ echo "All $WORKER_COUNT stress workers completed successfully.";
 
 /// Fork-MMAP Race Stress Test
 ///
-/// Uses test-helper with multiple threads doing fork+exec, each accessing unique files.
+/// Uses scout with multiple threads doing fork+exec, each accessing unique files.
 /// This stresses:
 ///   - MMAP injection scheduling under high concurrency
 ///   - Fork/clones with CLONE_THREAD
@@ -418,7 +418,7 @@ fn test_stress_fork_mmap_race(#[case] gauntlet: Gauntlet) -> Result<()> {
         cmd.push_str(&format!(" -g -t {}{}", NUM_THREADS, routines));
     }
 
-    let _result = gauntlet.helper_sh(&cmd).run().ok();
+    let _result = gauntlet.scout_sh(&cmd).run().ok();
 
     // Verify at least first file exists (others may be replaced by exec)
     let overlay = gauntlet.overlay("/work");
@@ -430,9 +430,9 @@ fn test_stress_fork_mmap_race(#[case] gauntlet: Gauntlet) -> Result<()> {
     Ok(())
 }
 
-/// Heavy filesystem stress test using test-helper (distributed ID version)
+/// Heavy filesystem stress test using scout (distributed ID version)
 ///
-/// This is an alternative to test_stress_heavy_filesystem that uses test-helper's
+/// This is an alternative to test_stress_heavy_filesystem that uses scout's
 /// distributed ID mechanism rather than shell parallel workers.
 /// Exercises same VFS features with a different concurrency model.
 #[apply(gauntlet_test)]
@@ -483,12 +483,12 @@ fn test_stress_heavy_filesystem_distributed(#[case] gauntlet: Gauntlet) -> Resul
     let script = THREADING_STRESS_SCRIPT
         .replace("{NUM_BASE_FILES}", &NUM_BASE_FILES.to_string())
         .replace(
-            "{TEST_HELPER_CMD}",
-            &gauntlet.env.test_helper.guest_cmd.to_string_lossy(),
+            "{SCOUT_CMD}",
+            &gauntlet.env.scout.guest_cmd.to_string_lossy(),
         );
 
     gauntlet
-        .helper_cmd()
+        .scout_cmd()
         .arg_pair("--threads", n_threads.to_string())
         .arg_pair("--script", &script)
         .run()
@@ -661,7 +661,7 @@ stress_worker() {
             rmdir "$LOCK_DIR" 2>/dev/null
             break
         fi
-        {TEST_HELPER_CMD} sleep 100
+        {SCOUT_CMD} sleep 100
     done
 
     # ── Phase 12: Symlink Loop ──
@@ -688,7 +688,7 @@ while true; do
         rmdir /work/.id_lock
         break
     fi
-    {TEST_HELPER_CMD} sleep 100
+    {SCOUT_CMD} sleep 100
 done
 stress_worker $ID
 "#;

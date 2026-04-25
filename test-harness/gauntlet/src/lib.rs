@@ -7,7 +7,7 @@ pub use mount::{
 pub use output::{
     CommandResultInspector, CommandStatusInspector, OutputCheck, OutputContent, OutputInspector,
 };
-pub use test_helper::TestHelper;
+pub use scout::Scout;
 pub use util::FixedWidthCounter;
 
 use anyhow::{Context, Result};
@@ -26,7 +26,7 @@ pub mod alpine;
 pub mod command;
 pub mod mount;
 pub mod output;
-pub mod test_helper;
+pub mod scout;
 pub mod util;
 
 #[derive(Debug, Clone)]
@@ -56,13 +56,13 @@ pub struct GauntletEnv {
     pub base_dir: BaseDir,
     pub tmp_dir: PathBuf,
     pub mirage_cmd_path: PathBuf,
-    pub test_helper: TestHelper,
+    pub scout: Scout,
     pub alpine: Alpine,
 }
 
 impl GauntletEnv {
     pub fn cleanup(&self) {
-        self.test_helper.release();
+        self.scout.release();
         self.alpine.release();
     }
 }
@@ -730,12 +730,12 @@ https://dl-cdn.alpinelinux.org/alpine/v3.23/community
             .expect("Should have an Alpine root dir")
     }
 
-    pub fn helper_cmd(&'a self) -> Exec<'a> {
-        self.env.test_helper.cmd(self)
+    pub fn scout_cmd(&'a self) -> Exec<'a> {
+        self.env.scout.cmd(self)
     }
 
-    pub fn helper_sh(&'a self, args: impl AsRef<str>) -> Exec<'a> {
-        self.env.test_helper.sh(self, args)
+    pub fn scout_sh(&'a self, args: impl AsRef<str>) -> Exec<'a> {
+        self.env.scout.sh(self, args)
     }
 
     pub fn sh(&'a self, script: impl AsRef<str>) -> Exec<'a> {

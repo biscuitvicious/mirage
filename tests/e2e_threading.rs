@@ -21,14 +21,14 @@ static GAUNTLET_ENV: LazyLock<GauntletEnv> = LazyLock::new(|| -> GauntletEnv {
     const BASE_DIR: &str = env!("CARGO_WORKSPACE_DIR");
     const TMP_DIR: &str = env!("CARGO_TARGET_TMPDIR");
     const MIRAGE_CMD_PATH: &str = env!("CARGO_BIN_EXE_mirage");
-    const TEST_HELPER_TMP_DIR: &str = "/dev/shm";
+    const SCOUT_TMP_DIR: &str = "/dev/shm";
     const ALPINE_ROOTFS_TMP_DIR: &str = "/dev/shm";
 
     GauntletEnv {
         base_dir: BaseDir::new(BASE_DIR),
         tmp_dir: TMP_DIR.into(),
         mirage_cmd_path: MIRAGE_CMD_PATH.into(),
-        test_helper: TestHelper::new(TEST_HELPER_TMP_DIR),
+        scout: Scout::new(SCOUT_TMP_DIR),
         alpine: Alpine::new(ALPINE_ROOTFS_TMP_DIR),
     }
 });
@@ -52,7 +52,7 @@ fn gauntlet_test(#[case] gauntlet: Gauntlet) -> Result<()> {
 #[apply(gauntlet_test)]
 fn test_simple_single_threaded_with_prefix(#[case] gauntlet: Gauntlet) -> Result<()> {
     gauntlet
-        .helper_sh("--prefix-output --threads 1 --routine \"access / 0\"")
+        .scout_sh("--prefix-output --threads 1 --routine \"access / 0\"")
         .run()
         .ok()
         .stdout(|o| o.contains("group-1|thread-1: access(/, 0) = 0"));
@@ -63,7 +63,7 @@ fn test_simple_single_threaded_with_prefix(#[case] gauntlet: Gauntlet) -> Result
 #[apply(gauntlet_test)]
 fn test_simple_no_prefix(#[case] gauntlet: Gauntlet) -> Result<()> {
     gauntlet
-        .helper_sh("--threads 1 --routine \"access / 0\"")
+        .scout_sh("--threads 1 --routine \"access / 0\"")
         .run()
         .ok()
         .stdout(|o| o.contains("access(/, 0) = 0"))
@@ -79,7 +79,7 @@ fn test_simple_no_prefix(#[case] gauntlet: Gauntlet) -> Result<()> {
 #[apply(gauntlet_test)]
 fn test_ls_root(#[case] gauntlet: Gauntlet) -> Result<()> {
     gauntlet
-        .helper_sh("-p --threads 1 --script \"ls /\"")
+        .scout_sh("-p --threads 1 --script \"ls /\"")
         .run()
         .ok()
         .stdout(|o| o.contains("group-1|thread-1:"));
@@ -90,7 +90,7 @@ fn test_ls_root(#[case] gauntlet: Gauntlet) -> Result<()> {
 #[apply(gauntlet_test)]
 fn test_two_threads_parallel(#[case] gauntlet: Gauntlet) -> Result<()> {
     gauntlet
-        .helper_sh("-p --threads 2 --routine \"access / 0\"")
+        .scout_sh("-p --threads 2 --routine \"access / 0\"")
         .run()
         .ok()
         .stdout(|o| o.contains("group-1|thread-1: access(/, 0) = 0"))
@@ -102,7 +102,7 @@ fn test_two_threads_parallel(#[case] gauntlet: Gauntlet) -> Result<()> {
 #[apply(gauntlet_test)]
 fn test_shell_spawn_threaded(#[case] gauntlet: Gauntlet) -> Result<()> {
     gauntlet
-        .helper_sh("-p --threads 2 --script \"echo hello\"")
+        .scout_sh("-p --threads 2 --script \"echo hello\"")
         .run()
         .ok()
         .stdout(|o| o.contains("group-1|thread-1: hello"))
@@ -123,7 +123,7 @@ fn test_threading_stress(#[case] gauntlet: Gauntlet) -> Result<()> {
     let n_width = n_threads.ilog10() as usize + 1;
 
     let result = gauntlet
-        .helper_sh(format!(
+        .scout_sh(format!(
             r#"-p \
             -g -t {n_threads} -s 'ls -a1d /.mirage /bin /etc /work' \
             -g -t {n_threads} -s 'touch /work/child_a' -r 'fstat /work/child_a' \

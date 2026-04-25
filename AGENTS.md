@@ -93,7 +93,7 @@ CI runs clippy/fmt across all 4 targets. Unit tests on x86_64-gnu, x86_64-musl, 
 
 - **Linkers**: x86_64 uses `clang` + `mold` (`.cargo/config.toml`). aarch64-musl uses `aarch64-linux-gnu-gcc`. Android linker via `CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER` env var.
 - **mimalloc**: Global allocator on x86_64 only (not Android/musl). Configured in `main.rs`.
-- **test-helper**: Force-optimized (`opt-level = 2`) in dev and test profiles — it's spawned as a subprocess.
+- **scout**: Force-optimized (`opt-level = 2`) in dev and test profiles — it's spawned as a subprocess.
 - **`CARGO_WORKSPACE_DIR`**: Set to project root by `.cargo/config.toml`. E2e tests use `env!("CARGO_WORKSPACE_DIR")` and `env!("CARGO_BIN_EXE_mirage")`.
 - **Logging**: Default level OFF. Use `RUST_LOG=debug` or `LOG_FILE=<path>` env var.
 
@@ -104,7 +104,7 @@ mirage/              # main crate (binary)
 util/                # shared utilities (fmt, fs, mem)
 test-harness/
   gauntlet/          # test harness: Gauntlet, GauntletEnv, mount builders
-  test-helper/       # binary run inside the jail for raw syscall tests
+  scout/       # binary run inside the jail for raw syscall tests
 tests/
   e2e_gauntlet.rs    # CoW, whiteout, rename, mount semantics
   e2e_stress.rs      # deep nesting, batch ops, stress tests
@@ -118,7 +118,7 @@ All crates use edition 2024, Rust 1.94.1 (pinned in `rust-toolchain.toml`).
 Tests use `rstest` + `rstest_reuse` with `#[apply(gauntlet_test)]` template generating 5 variants (host_passthru, host_bind, host_overlay, alpine_bind, alpine_overlay).
 
 - `gauntlet.sh("cmd")` — run shell command inside mirage; `.ok()`, `.exit(n)`, `.stdout(|o| ...)`, `.stderr(|e| ...)`
-- `gauntlet.helper_sh("syscall_name args")` — raw syscall via test-helper binary
+- `gauntlet.scout_sh("syscall_name args")` — raw syscall via scout binary
 - `gauntlet.upper("/mount", "file")` / `.lower(...)` — access overlay layer paths
 - `gauntlet.with_basic_tmp_overlay_mount("/work", |overlay| ...)` — set up temp overlay
 

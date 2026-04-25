@@ -12,7 +12,7 @@ use tempfile::{NamedTempFile, TempPath};
 use crate::{Exec, Gauntlet, Mount, MountImplementation, MountMode};
 
 // Automatically embedded binary from the build script.
-const TEST_HELPER_BYTES: &[u8] = include_bytes!(env!("TEST_HELPER_BIN_PATH"));
+const SCOUT_BYTES: &[u8] = include_bytes!(env!("SCOUT_BIN_PATH"));
 
 // NOTE ON PATH SELECTION (ANDROID/TERMUX COMPATIBILITY):
 // We MUST NOT use standard Linux paths like `/usr/bin/mirage`, `/bin/mirage`, `/etc`, etc.
@@ -22,16 +22,16 @@ const TEST_HELPER_BYTES: &[u8] = include_bytes!(env!("TEST_HELPER_BIN_PATH"));
 // VFS mounts, and passes it through to the host where it doesn't exist (ENOENT).
 // By using a custom, non-standard root directory (`/.mirage/...`), we bypass Termux's
 // translation hooks completely and keep our test tooling cleanly separated from the `/work` area.
-const MOUNT_POINT: &str = "/.mirage/bin/test-helper";
+const MOUNT_POINT: &str = "/.mirage/bin/scout";
 
 #[derive(Debug)]
-pub struct TestHelper {
+pub struct Scout {
     pub tmp_dir: PathBuf,
     pub host_cmd_sync: Mutex<Option<TempPath>>,
     pub guest_cmd: PathBuf,
 }
 
-impl TestHelper {
+impl Scout {
     pub fn new(tmp_dir: impl AsRef<Path>) -> Self {
         Self {
             tmp_dir: tmp_dir.as_ref().to_path_buf(),
@@ -40,11 +40,11 @@ impl TestHelper {
         }
     }
 
-    pub fn sh<'a>(&'a self, runner: &'a Gauntlet, inline_helper_args: impl AsRef<str>) -> Exec<'a> {
+    pub fn sh<'a>(&'a self, runner: &'a Gauntlet, inline_scout_args: impl AsRef<str>) -> Exec<'a> {
         let script = format!(
             "{} {}",
             self.guest_cmd.to_string_lossy(),
-            inline_helper_args.as_ref()
+            inline_scout_args.as_ref()
         );
 
         Exec::sh(runner, &script).mount(self.mount())
@@ -104,11 +104,11 @@ impl TestHelper {
     }
 
     fn create(&self) -> Result<TempPath> {
-        let mut named_temp_file = NamedTempFile::with_prefix_in("test-helper-", &self.tmp_dir)?;
+        let mut named_temp_file = NamedTempFile::with_prefix_in("scout-", &self.tmp_dir)?;
 
         let file = named_temp_file.as_file_mut();
 
-        file.write_all(TEST_HELPER_BYTES)?;
+        file.write_all(SCOUT_BYTES)?;
 
         let mut permissions = file.metadata()?.permissions();
         permissions.set_mode(0o755);

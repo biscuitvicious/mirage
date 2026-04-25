@@ -6,7 +6,7 @@ publish = false
 
 [dependencies]
 util = { path = "../../util" }
-test-helper = { path = "../test-helper" }
+scout = { path = "../scout" }
 anyhow = "1.0.102"
 regex = "1"
 tempfile = "3.27"

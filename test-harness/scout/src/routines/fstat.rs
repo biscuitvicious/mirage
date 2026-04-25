@@ -73,7 +73,7 @@ mod tests {
         let (tx, _rx) = mpsc::channel(100);
         let logger = ChannelLogger { tx };
         let result = run(
-            Path::new("/tmp/nonexistent_file_test_helper_12345.txt"),
+            Path::new("/tmp/nonexistent_file_scout_12345.txt"),
             "test-thread",
             &logger,
         )

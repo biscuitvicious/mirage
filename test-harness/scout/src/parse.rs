@@ -4,24 +4,24 @@ use clap::{ArgAction, CommandFactory, FromArgMatches, Parser};
 use crate::plan::{Exec, Group, Plan};
 use crate::routines::Routine;
 
-/// Test helper for simulating special syscalls and high-concurrency threaded loads.
+/// Test scout for simulating special syscalls and high-concurrency threaded loads.
 ///
 /// This tool allows building a 'Plan' of interleaved shell scripts and native
 /// syscall routines, which can then be executed sequentially or in parallel.
 #[derive(Parser, Debug, Clone, PartialEq)]
 #[command(
-    name = "test-helper",
-    about = "Test helper for simulating special syscalls & threaded loads",
-    override_usage = "test-helper [OPTIONS] [ROUTINE] [ARGS]...",
+    name = "scout",
+    about = "Test scout for simulating special syscalls & threaded loads",
+    override_usage = "scout [OPTIONS] [ROUTINE] [ARGS]...",
     after_help = "EXAMPLES:
   # Run fstat directly
-  test-helper fstat /tmp/file.txt
+  scout fstat /tmp/file.txt
 
   # Run interleaved scripts and routines with thread prefixing
-  test-helper --prefix-output --script \"echo start\" --routine \"fstat /tmp/file.txt\"
+  scout --prefix-output --script \"echo start\" --routine \"fstat /tmp/file.txt\"
 
   # Run routines in parallel (7 threads) with thread prefixing
-  test-helper -p --threads 7 --routine \"access /tmp/data 4\"",
+  scout -p --threads 7 --routine \"access /tmp/data 4\"",
     arg_required_else_help = true
 )]
 pub struct AppArgs {
@@ -334,7 +334,7 @@ mod tests {
     #[test]
     fn test_parse_single_argument() {
         assert_eq!(
-            parse_args(&["test-helper", "fstat", "/tmp/test.txt"]).unwrap(),
+            parse_args(&["scout", "fstat", "/tmp/test.txt"]).unwrap(),
             AppArgs {
                 output: None,
                 dry_run: false,
@@ -358,7 +358,7 @@ mod tests {
     #[test]
     fn test_parse_multiple_arguments() {
         assert_eq!(
-            parse_args(&["test-helper", "fstat", "/tmp/test.txt"]).unwrap(),
+            parse_args(&["scout", "fstat", "/tmp/test.txt"]).unwrap(),
             AppArgs {
                 output: None,
                 dry_run: false,
@@ -382,7 +382,7 @@ mod tests {
     #[test]
     fn test_parse_routine_single_argument() {
         assert_eq!(
-            parse_args(&["test-helper", "-r", "fstat /tmp/test.txt"]).unwrap(),
+            parse_args(&["scout", "-r", "fstat /tmp/test.txt"]).unwrap(),
             AppArgs {
                 output: None,
                 dry_run: false,
@@ -406,7 +406,7 @@ mod tests {
     #[test]
     fn test_parse_routine_multiple_arguments() {
         assert_eq!(
-            parse_args(&["test-helper", "-r", "access /tmp/test.txt 4"]).unwrap(),
+            parse_args(&["scout", "-r", "access /tmp/test.txt 4"]).unwrap(),
             AppArgs {
                 output: None,
                 dry_run: false,
@@ -431,7 +431,7 @@ mod tests {
     fn test_parse_multiple_routines() {
         assert_eq!(
             parse_args(&[
-                "test-helper",
+                "scout",
                 "-r",
                 "openat --dirfd 1000000 test.txt",
                 "-r",
@@ -468,7 +468,7 @@ mod tests {
     fn test_parse_threads_and_routines() {
         assert_eq!(
             parse_args(&[
-                "test-helper",
+                "scout",
                 "-t",
                 "7",
                 "-r",
@@ -508,7 +508,7 @@ mod tests {
     fn test_parse_advanced_with_implicit_groups() {
         assert_eq!(
             parse_args(&[
-                "test-helper",
+                "scout",
                 "-s",
                 "shell routine",
                 "-r",
@@ -570,7 +570,7 @@ mod tests {
     fn test_parse_advanced_with_explicit_and_empty_groups() {
         assert_eq!(
             parse_args(&[
-                "test-helper",
+                "scout",
                 "-g",
                 "-s",
                 "shell routine",

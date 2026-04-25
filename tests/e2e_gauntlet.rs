@@ -27,14 +27,14 @@ static GAUNTLET_ENV: LazyLock<GauntletEnv> = LazyLock::new(|| -> GauntletEnv {
     const BASE_DIR: &str = env!("CARGO_WORKSPACE_DIR");
     const TMP_DIR: &str = env!("CARGO_TARGET_TMPDIR");
     const MIRAGE_CMD_PATH: &str = env!("CARGO_BIN_EXE_mirage");
-    const TEST_HELPER_TMP_DIR: &str = "/dev/shm";
+    const SCOUT_TMP_DIR: &str = "/dev/shm";
     const ALPINE_ROOTFS_TMP_DIR: &str = "/dev/shm";
 
     GauntletEnv {
         base_dir: BaseDir::new(BASE_DIR),
         tmp_dir: TMP_DIR.into(),
         mirage_cmd_path: MIRAGE_CMD_PATH.into(),
-        test_helper: TestHelper::new(TEST_HELPER_TMP_DIR),
+        scout: Scout::new(SCOUT_TMP_DIR),
         alpine: Alpine::new(ALPINE_ROOTFS_TMP_DIR),
     }
 });
@@ -627,14 +627,14 @@ fn test_faccessat_valid_permissions(#[case] gauntlet: Gauntlet) -> Result<()> {
 
     // Test write access (W_OK = 2) - should return 0 (access granted)
     gauntlet
-        .helper_sh("access /work/writable_file.txt 2")
+        .scout_sh("access /work/writable_file.txt 2")
         .run()
         .ok()
         .stdout(|o| o.contains("access"));
 
     // Test read access (R_OK = 4) - should return 0 (access granted)
     gauntlet
-        .helper_sh("access /work/writable_file.txt 4")
+        .scout_sh("access /work/writable_file.txt 4")
         .run()
         .ok()
         .stdout(|o| o.contains("access"));
@@ -651,10 +651,10 @@ fn test_openat2_copy_up(#[case] gauntlet: Gauntlet) -> Result<()> {
     });
 
     // FIXME: "O_RDWR = 2" -- figure out meaning and possibly correct test conditions
-    // 2. Invoke openat2 via mirage internal test helper
+    // 2. Invoke openat2 via mirage internal test scout
     // O_RDWR = 2
     gauntlet
-        .helper_sh("openat2 /work/openat2_victim.txt 66")
+        .scout_sh("openat2 /work/openat2_victim.txt 66")
         .run()
         .ok()
         .overlay("/work", |work| {
@@ -692,10 +692,10 @@ fn test_utimensat_nofollow(#[case] gauntlet: Gauntlet) -> Result<()> {
         Ok(())
     });
 
-    // Use mirage test helper to invoke utimensat with AT_SYMLINK_NOFOLLOW
+    // Use mirage test scout to invoke utimensat with AT_SYMLINK_NOFOLLOW
     // This sets mtime to 2000000000 seconds (Feb 18, 2033)
     gauntlet
-        .helper_sh("utime /work/link_to_target 2000000000")
+        .scout_sh("utime /work/link_to_target 2000000000")
         .run()
         .ok();
 
@@ -736,7 +736,7 @@ fn test_utimensat_nofollow(#[case] gauntlet: Gauntlet) -> Result<()> {
 #[apply(gauntlet_test)]
 fn test_close_range_basic(#[case] gauntlet: Gauntlet) -> Result<()> {
     gauntlet
-        .helper_sh("close_range 100 110 0")
+        .scout_sh("close_range 100 110 0")
         .run()
         .ok()
         .stdout(|o| o.line("close_range(100, 110, 0) = 0"));
@@ -754,7 +754,7 @@ fn test_close_range_fd_tracking(#[case] gauntlet: Gauntlet) -> Result<()> {
     write(&test_file, "test content")?;
 
     let result = gauntlet
-        .helper_sh("openat2 /work/close_range_test.txt 66")
+        .scout_sh("openat2 /work/close_range_test.txt 66")
         .run()
         .ok();
 
@@ -764,12 +764,12 @@ fn test_close_range_fd_tracking(#[case] gauntlet: Gauntlet) -> Result<()> {
         .parse::<i32>()?;
 
     gauntlet
-        .helper_sh(format!("close_range {} {} 0", fd, fd))
+        .scout_sh(format!("close_range {} {} 0", fd, fd))
         .run()
         .ok();
 
     gauntlet
-        .helper_sh("openat --dirfd 1000000 /nonexistent")
+        .scout_sh("openat --dirfd 1000000 /nonexistent")
         .run()
         .exit(9)
         .stdout(|o| o.contains("EBADF"));
@@ -780,7 +780,7 @@ fn test_close_range_fd_tracking(#[case] gauntlet: Gauntlet) -> Result<()> {
 #[apply(gauntlet_test)]
 fn test_close_range_cloexec_flag(#[case] gauntlet: Gauntlet) -> Result<()> {
     gauntlet
-        .helper_sh("close_range 100 110 4")
+        .scout_sh("close_range 100 110 4")
         .run()
         .ok()
         .stdout(|o| o.line("close_range(100, 110, 4) = 0"));
@@ -791,7 +791,7 @@ fn test_close_range_cloexec_flag(#[case] gauntlet: Gauntlet) -> Result<()> {
 #[apply(gauntlet_test)]
 fn test_close_range_unshare_flag(#[case] gauntlet: Gauntlet) -> Result<()> {
     gauntlet
-        .helper_sh("close_range 100 110 2")
+        .scout_sh("close_range 100 110 2")
         .run()
         .ok()
         .stdout(|o| o.line("close_range(100, 110, 2) = 0"));
@@ -820,7 +820,7 @@ fn test_exec_concurrent_stress(
     let gauntlet = gauntlet.with_basic_tmp_overlay_mount("/work", |_| Ok(()));
 
     let result = gauntlet
-        .helper_cmd()
+        .scout_cmd()
         .args(&[
             "-p",
             "-t",
@@ -2146,13 +2146,13 @@ fn test_virtual_rmdir_success_path(#[case] gauntlet: Gauntlet) -> Result<()> {
 #[apply(gauntlet_test)]
 fn test_openat_nonexistent_returns_enoent(#[case] gauntlet: Gauntlet) -> Result<()> {
     gauntlet
-        .helper_sh("openat /nonexistent_file_12345")
+        .scout_sh("openat /nonexistent_file_12345")
         .run()
         .exit(2)
         .stdout(|o| o.contains("ENOENT"));
 
     gauntlet
-        .helper_sh("unlinkat /nonexistent_file_12345")
+        .scout_sh("unlinkat /nonexistent_file_12345")
         .run()
         .exit(2)
         .stdout(|o| o.contains("ENOENT"));
@@ -2300,10 +2300,7 @@ fn test_fstat_on_overlay_file(#[case] gauntlet: Gauntlet) -> Result<()> {
     });
 
     // fstat should work - opens the file via openat, then calls fstat on the fd
-    let result = gauntlet
-        .helper_sh("fstat /work/fstat_target.txt")
-        .run()
-        .ok();
+    let result = gauntlet.scout_sh("fstat /work/fstat_target.txt").run().ok();
 
     // Verify the stat output shows the correct file
     result.stdout(|o| o.contains("fstat").contains("mode="));
@@ -2326,7 +2323,7 @@ fn test_fstat_after_copy_up(#[case] gauntlet: Gauntlet) -> Result<()> {
         .ok();
 
     // fstat should still work on the copied-up file
-    let result = gauntlet.helper_sh("fstat /work/to_copy_up.txt").run().ok();
+    let result = gauntlet.scout_sh("fstat /work/to_copy_up.txt").run().ok();
 
     result.stdout(|o| o.contains("fstat").contains("mode="));
 
@@ -2346,7 +2343,7 @@ fn test_fstat_on_virtual_ancestor(#[case] gauntlet: Gauntlet) -> Result<()> {
 
     // /work/child_a is a virtual ancestor - open returns synthetic fd
     // fstat on that fd should return synthetic stat data
-    let result = gauntlet.helper_sh("fstat /work/child_a").run().ok();
+    let result = gauntlet.scout_sh("fstat /work/child_a").run().ok();
 
     result.stdout(|o| o.contains("fstat").contains("mode="));
 
@@ -2367,7 +2364,7 @@ fn test_fchmod_real_file(#[case] gauntlet: Gauntlet) -> Result<()> {
     });
 
     gauntlet
-        .helper_sh("fchmod 755 /work/test_file.txt")
+        .scout_sh("fchmod 755 /work/test_file.txt")
         .run()
         .ok()
         .stdout(|o| o.contains("fchmod").contains("ok"));
@@ -2395,12 +2392,12 @@ fn test_fchmod_synthetic_vs_real_fd(#[case] gauntlet: Gauntlet) -> Result<()> {
         });
 
     gauntlet
-        .helper_sh("fchmod 755 /work/child_a")
+        .scout_sh("fchmod 755 /work/child_a")
         .run()
         .exit(Errno::EBUSY as i32);
 
     gauntlet
-        .helper_sh("fchmod 755 /work/child_a/grandchild_b")
+        .scout_sh("fchmod 755 /work/child_a/grandchild_b")
         .run()
         .exit(Errno::EBUSY as i32);
 
@@ -2422,7 +2419,7 @@ fn test_fchmod_nonexistent_file(#[case] gauntlet: Gauntlet) -> Result<()> {
     let gauntlet = gauntlet.with_basic_tmp_overlay_mount("/work", |_overlay| Ok(()));
 
     gauntlet
-        .helper_sh("fchmod 644 /work/nonexistent.txt")
+        .scout_sh("fchmod 644 /work/nonexistent.txt")
         .run()
         .exit(Errno::ENOENT as i32);
 
@@ -2439,7 +2436,7 @@ fn test_fchmod_readonly_mount(#[case] gauntlet: Gauntlet) -> Result<()> {
     });
 
     gauntlet
-        .helper_sh("fchmod 755 /work/real.txt")
+        .scout_sh("fchmod 755 /work/real.txt")
         .run()
         .exit(Errno::EROFS as i32);
 
@@ -2465,7 +2462,7 @@ fn test_fchown_real_file(#[case] gauntlet: Gauntlet) -> Result<()> {
     });
 
     gauntlet
-        .helper_sh(format!("fchown {} {} /work/file.txt", uid, gid))
+        .scout_sh(format!("fchown {} {} /work/file.txt", uid, gid))
         .run()
         .ok()
         .stdout(|o| o.contains("fchown").contains("ok"));
@@ -2487,12 +2484,12 @@ fn test_fchown_mount_point(#[case] gauntlet: Gauntlet) -> Result<()> {
         });
 
     gauntlet
-        .helper_sh("fchown 0 0 /work/child_a")
+        .scout_sh("fchown 0 0 /work/child_a")
         .run()
         .exit(Errno::EBUSY as i32);
 
     gauntlet
-        .helper_sh("fchown 0 0 /work/child_a/grandchild_b")
+        .scout_sh("fchown 0 0 /work/child_a/grandchild_b")
         .run()
         .exit(Errno::EBUSY as i32);
 
@@ -2505,7 +2502,7 @@ fn test_fchown_nonexistent_file(#[case] gauntlet: Gauntlet) -> Result<()> {
     let gauntlet = gauntlet.with_basic_tmp_overlay_mount("/work", |_overlay| Ok(()));
 
     gauntlet
-        .helper_sh("fchown 0 0 /work/nonexistent.txt")
+        .scout_sh("fchown 0 0 /work/nonexistent.txt")
         .run()
         .exit(Errno::ENOENT as i32);
 
@@ -2523,7 +2520,7 @@ fn test_fchown_readonly_mount(#[case] gauntlet: Gauntlet) -> Result<()> {
     });
 
     gauntlet
-        .helper_sh(format!("fchown {} {} /work/file.txt", uid, gid))
+        .scout_sh(format!("fchown {} {} /work/file.txt", uid, gid))
         .run()
         .exit(Errno::EROFS as i32);
 
@@ -2543,7 +2540,7 @@ fn test_lchown_real_file(#[case] gauntlet: Gauntlet) -> Result<()> {
     });
 
     gauntlet
-        .helper_sh(format!("lchown {} {} /work/file.txt", uid, gid))
+        .scout_sh(format!("lchown {} {} /work/file.txt", uid, gid))
         .run()
         .ok()
         .stdout(|o| o.contains("lchown").contains("ok"));
@@ -2568,7 +2565,7 @@ fn test_lchown_on_symlink(#[case] gauntlet: Gauntlet) -> Result<()> {
     });
 
     gauntlet
-        .helper_sh(format!("lchown {} {} /work/link", uid, gid))
+        .scout_sh(format!("lchown {} {} /work/link", uid, gid))
         .run()
         .ok();
 
@@ -2593,7 +2590,7 @@ fn test_lchown_nonexistent_file(#[case] gauntlet: Gauntlet) -> Result<()> {
     let gauntlet = gauntlet.with_basic_tmp_overlay_mount("/work", |_overlay| Ok(()));
 
     gauntlet
-        .helper_sh("lchown 0 0 /work/nonexistent.txt")
+        .scout_sh("lchown 0 0 /work/nonexistent.txt")
         .run()
         .exit(Errno::ENOENT as i32);
 
@@ -2611,7 +2608,7 @@ fn test_lchown_readonly_mount(#[case] gauntlet: Gauntlet) -> Result<()> {
     });
 
     gauntlet
-        .helper_sh(format!("lchown {} {} /work/file.txt", uid, gid))
+        .scout_sh(format!("lchown {} {} /work/file.txt", uid, gid))
         .run()
         .exit(Errno::EROFS as i32);
 
@@ -2629,7 +2626,7 @@ fn test_ftruncate_real_file(#[case] gauntlet: Gauntlet) -> Result<()> {
     });
 
     gauntlet
-        .helper_sh("ftruncate 5 /work/file.txt")
+        .scout_sh("ftruncate 5 /work/file.txt")
         .run()
         .ok()
         .stdout(|o| o.contains("ftruncate").contains("ok"));
@@ -2647,7 +2644,7 @@ fn test_ftruncate_nonexistent_file(#[case] gauntlet: Gauntlet) -> Result<()> {
     let gauntlet = gauntlet.with_basic_tmp_overlay_mount("/work", |_overlay| Ok(()));
 
     gauntlet
-        .helper_sh("ftruncate 100 /work/nonexistent.txt")
+        .scout_sh("ftruncate 100 /work/nonexistent.txt")
         .run()
         .exit(Errno::ENOENT as i32);
 
@@ -2663,7 +2660,7 @@ fn test_ftruncate_readonly_mount(#[case] gauntlet: Gauntlet) -> Result<()> {
     });
 
     gauntlet
-        .helper_sh("ftruncate 5 /work/file.txt")
+        .scout_sh("ftruncate 5 /work/file.txt")
         .run()
         .exit(Errno::EROFS as i32);
 
@@ -2687,7 +2684,7 @@ fn test_truncate_real_file(#[case] gauntlet: Gauntlet) -> Result<()> {
     });
 
     gauntlet
-        .helper_sh("truncate 5 /work/file.txt")
+        .scout_sh("truncate 5 /work/file.txt")
         .run()
         .ok()
         .stdout(|o| o.contains("truncate").contains("ok"));
@@ -2705,7 +2702,7 @@ fn test_truncate_nonexistent_file(#[case] gauntlet: Gauntlet) -> Result<()> {
     let gauntlet = gauntlet.with_basic_tmp_overlay_mount("/work", |_overlay| Ok(()));
 
     gauntlet
-        .helper_sh("truncate 100 /work/nonexistent.txt")
+        .scout_sh("truncate 100 /work/nonexistent.txt")
         .run()
         .exit(Errno::ENOENT as i32);
 
@@ -2721,7 +2718,7 @@ fn test_truncate_extend_file(#[case] gauntlet: Gauntlet) -> Result<()> {
     });
 
     gauntlet
-        .helper_sh("truncate 10 /work/file.txt")
+        .scout_sh("truncate 10 /work/file.txt")
         .run()
         .ok()
         .stdout(|o| o.contains("truncate").contains("ok"));
@@ -2747,7 +2744,7 @@ fn test_truncate_readonly_mount(#[case] gauntlet: Gauntlet) -> Result<()> {
     });
 
     gauntlet
-        .helper_sh("truncate 5 /work/file.txt")
+        .scout_sh("truncate 5 /work/file.txt")
         .run()
         .exit(Errno::EROFS as i32);
 
@@ -2945,7 +2942,7 @@ fn test_fallocate_real_file(#[case] gauntlet: Gauntlet) -> Result<()> {
     });
 
     gauntlet
-        .helper_sh("fallocate 4096 /work/file.txt")
+        .scout_sh("fallocate 4096 /work/file.txt")
         .run()
         .ok()
         .stdout(|o| o.contains("fallocate").contains("ok"));
@@ -2965,7 +2962,7 @@ fn test_fallocate_nonexistent_file(#[case] gauntlet: Gauntlet) -> Result<()> {
     let gauntlet = gauntlet.with_basic_tmp_overlay_mount("/work", |_overlay| Ok(()));
 
     gauntlet
-        .helper_sh("fallocate 4096 /work/nonexistent.txt")
+        .scout_sh("fallocate 4096 /work/nonexistent.txt")
         .run()
         .exit(Errno::ENOENT as i32);
 
@@ -2981,7 +2978,7 @@ fn test_fallocate_readonly_mount(#[case] gauntlet: Gauntlet) -> Result<()> {
     });
 
     gauntlet
-        .helper_sh("fallocate 4096 /work/file.txt")
+        .scout_sh("fallocate 4096 /work/file.txt")
         .run()
         .exit(Errno::EROFS as i32);
 
@@ -3112,7 +3109,7 @@ fn test_mkdir_rmdir_cycle(#[case] gauntlet: Gauntlet) -> Result<()> {
 ///   - getpid should NOT trigger any ptrace stop (TODO: currently buggy)
 ///   - close_range returns SECCOMP_RET_TRACE → arrives via SECCOMP_EVENT
 ///
-/// Uses helper_cmd (not helper_sh) to avoid shell startup noise that may
+/// Uses scout_cmd (not scout_sh) to avoid shell startup noise that may
 /// trigger unrelated syscalls. Runs with RUST_LOG=mirage=debug to capture
 /// debug-level log lines from the hypervisor.
 #[rstest]
@@ -3123,12 +3120,12 @@ fn test_mkdir_rmdir_cycle(#[case] gauntlet: Gauntlet) -> Result<()> {
 #[case::alpine_overlay(Gauntlet::alpine_overlay(&GAUNTLET_ENV))]
 fn test_seccomp_bpf_filter(#[case] gauntlet: Gauntlet) -> Result<()> {
     let getpid = gauntlet
-        .helper_cmd()
+        .scout_cmd()
         .args(&["getpid"])
         .env("RUST_LOG", "mirage=debug");
 
     let close_range = gauntlet
-        .helper_cmd()
+        .scout_cmd()
         .args(&["close_range", "100", "110", "0"])
         .env("RUST_LOG", "mirage=debug");
 
@@ -3268,13 +3265,10 @@ fn test_close_range_error_isolation(#[case] gauntlet: Gauntlet) -> Result<()> {
         Ok(())
     });
 
-    // Bind mount test-helper into the jail
-    let helper_host_path = gauntlet.env.test_helper.host_cmd_path();
-    let gauntlet = gauntlet.with_bind_mount(
-        "/.mirage/bin/test-helper",
-        helper_host_path,
-        MountMode::ReadOnly,
-    );
+    // Bind mount scout into the jail
+    let scout_host_path = gauntlet.env.scout.host_cmd_path();
+    let gauntlet =
+        gauntlet.with_bind_mount("/.mirage/bin/scout", scout_host_path, MountMode::ReadOnly);
 
     // 1. Open a file and get its FD.
     // 2. Call close_range with invalid flags (0x80000000), which should return EINVAL.
@@ -3284,9 +3278,9 @@ fn test_close_range_error_isolation(#[case] gauntlet: Gauntlet) -> Result<()> {
         # Open FD 3
         exec 3< /work/keep_me.txt
 
-        # Call close_range with invalid flags (0x80000000) using test-helper
-        # We use || true because test-helper will exit with 22 (EINVAL), which would trip set -e
-        /.mirage/bin/test-helper close_range 3 3 2147483648 > /work/cr_result.txt 2>&1 || true
+        # Call close_range with invalid flags (0x80000000) using scout
+        # We use || true because scout will exit with 22 (EINVAL), which would trip set -e
+        /.mirage/bin/scout close_range 3 3 2147483648 > /work/cr_result.txt 2>&1 || true
 
         # Verify cr_result.txt contains EINVAL (22)
         grep -q "errno 22" /work/cr_result.txt || {

@@ -1,16 +1,16 @@
 use duct::cmd;
 
-fn helper(args: &[&str]) -> duct::Expression {
-    cmd(env!("CARGO_BIN_EXE_test-helper"), args)
+fn scout(args: &[&str]) -> duct::Expression {
+    cmd(env!("CARGO_BIN_EXE_scout"), args)
 }
 
 fn run(args: &[&str]) -> (i32, String, String) {
-    let out = helper(args)
+    let out = scout(args)
         .stdout_capture()
         .stderr_capture()
         .unchecked()
         .run()
-        .expect("failed to spawn test-helper");
+        .expect("failed to spawn scout");
 
     let code = out.status.code().unwrap_or(-1);
     let stdout = String::from_utf8_lossy(&out.stdout).to_string();
@@ -51,7 +51,7 @@ fn test_missing_required_args_returns_125() {
 fn test_help_returns_0() {
     let (code, stdout, _) = run(&["--help"]);
     assert_eq!(code, 0);
-    assert!(stdout.contains("Usage: test-helper"));
+    assert!(stdout.contains("Usage: scout"));
     assert!(stdout.contains("--routine"));
     assert!(stdout.contains("--script"));
 }
@@ -107,7 +107,7 @@ fn test_fstat_real_file() {
 
 #[test]
 fn test_fstat_nonexistent_file_returns_125() {
-    let (code, _, stderr) = run(&["fstat", "/tmp/nonexistent_test_helper_xyz"]);
+    let (code, _, stderr) = run(&["fstat", "/tmp/nonexistent_scout_xyz"]);
     assert_eq!(code, INFRA);
     assert!(stderr.contains("open"));
 }
@@ -307,7 +307,7 @@ fn test_utime_real_file() {
 
 #[test]
 fn test_utime_nonexistent_file_returns_125() {
-    let (code, _, stderr) = run(&["utime", "/tmp/nonexistent_test_helper_xyz", "1234567890"]);
+    let (code, _, stderr) = run(&["utime", "/tmp/nonexistent_scout_xyz", "1234567890"]);
     assert_eq!(code, INFRA);
     assert!(stderr.contains("utimensat failed"));
 }
