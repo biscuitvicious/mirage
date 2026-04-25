@@ -170,6 +170,7 @@ pub struct Gauntlet<'a> {
     pub tmp: GauntletTemp,
     pub env: &'a GauntletEnv,
     pub envs: HashMap<String, String>,
+    pub workdir: Option<String>,
 }
 
 impl<'a> Gauntlet<'a> {
@@ -188,6 +189,7 @@ impl<'a> Gauntlet<'a> {
             tmp,
             env,
             envs: HashMap::new(),
+            workdir: None,
         }
     }
 
@@ -226,6 +228,11 @@ impl<'a> Gauntlet<'a> {
 
     pub fn with_keep_tmp_dir(mut self) -> Self {
         self.tmp.keep();
+        self
+    }
+
+    pub fn with_workdir(mut self, dir: impl Into<String>) -> Self {
+        self.workdir = Some(dir.into());
         self
     }
 
@@ -745,6 +752,7 @@ https://dl-cdn.alpinelinux.org/alpine/v3.23/community
             mirage_cmd_path: self.env.mirage_cmd_path.clone(),
             mounts: self.mounts.clone(),
             envs: self.envs.clone(),
+            workdir: self.workdir.clone(),
         }
     }
 }

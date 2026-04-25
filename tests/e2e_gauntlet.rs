@@ -3396,3 +3396,345 @@ fn test_readlink_relative_resolution_works(#[case] gauntlet: Gauntlet) -> Result
 
     Ok(())
 }
+
+/// Comprehensive test for relative directory handling with non-root workdir.
+///
+/// Sets up a /work bind mount with a seeded directory tree and starts mirage
+/// with `-w /work`, then exercises every major path-based syscall through
+/// relative paths to verify correct VFS resolution from the CWD.
+#[apply(gauntlet_test)]
+fn test_relative_workdir(#[case] gauntlet: Gauntlet) -> Result<()> {
+    let gauntlet = gauntlet
+        .with_tmp_bind_mount("/work", MountMode::ReadWrite, |host_path| {
+            let sub = host_path.join("sub");
+            create_dir(&sub)?;
+            create_dir(sub.join("deep"))?;
+            create_dir(sub.join("deep").join("nested"))?;
+            create_dir(host_path.join("other"))?;
+
+            write(host_path.join("root_file.txt"), "root_data")?;
+            write(sub.join("sub_file.txt"), "sub_data")?;
+            write(sub.join("deep").join("deep_file.txt"), "deep_data")?;
+            write(
+                sub.join("deep").join("nested").join("leaf.txt"),
+                "leaf_data",
+            )?;
+            write(host_path.join("other").join("sibling.txt"), "sibling_data")?;
+
+            Ok(())
+        })
+        .with_workdir("/work");
+
+    gauntlet.sh(RELATIVE_WORKDIR_SCRIPT).run().ok();
+
+    gauntlet.sh(RELATIVE_WORKDIR_VERIFY_SCRIPT).run().ok();
+
+    Ok(())
+}
+
+const RELATIVE_WORKDIR_SCRIPT: &str = r#"set -ex
+
+# ── Phase 1: Verify initial CWD is /work ──
+CWD=$(pwd)
+echo "CWD=$CWD"
+echo "$CWD" | grep -q "^/work/\?$" || { echo "P1: expected CWD=/work, got $CWD"; exit 1; }
+
+# ── Phase 2: Relative file create/read/write ──
+echo "hello_rel" > created.txt 2>&1 || { echo "P2a: relative create failed"; exit 1; }
+test -f created.txt 2>&1 || { echo "P2b: relative test -f failed"; exit 1; }
+CONTENT=$(cat created.txt)
+echo "$CONTENT" | grep -q "hello_rel" || { echo "P2c: relative read failed: $CONTENT"; exit 1; }
+
+# Append via relative path
+echo "appended" >> created.txt 2>&1 || { echo "P2d: relative append failed"; exit 1; }
+grep -q "appended" created.txt 2>&1 || { echo "P2e: relative append verify failed"; exit 1; }
+
+# ── Phase 3: Relative mkdir ──
+mkdir newdir 2>&1 || { echo "P3a: mkdir newdir failed"; exit 1; }
+mkdir newdir/child 2>&1 || { echo "P3b: mkdir newdir/child failed"; exit 1; }
+test -d newdir/child 2>&1 || { echo "P3c: test -d newdir/child failed"; exit 1; }
+mkdir -p newdir/a/b/c 2>&1 || { echo "P3d: mkdir -p newdir/a/b/c failed"; exit 1; }
+test -d newdir/a/b/c 2>&1 || { echo "P3e: test -d newdir/a/b/c failed"; exit 1; }
+
+# ── Phase 4: Relative path with ./ prefix ──
+echo "dot_data" > ./dot_file.txt 2>&1 || { echo "P4a: ./ create failed"; exit 1; }
+test -f ./dot_file.txt 2>&1 || { echo "P4b: ./ test -f failed"; exit 1; }
+cat ./dot_file.txt | grep -q "dot_data" 2>&1 || { echo "P4c: ./ read failed"; exit 1; }
+
+# ── Phase 5: Relative path traversal with .. ──
+# From /work, ../work should bring us back
+echo "traverse_data" > traverse.txt 2>&1
+cat ../work/traverse.txt | grep -q "traverse_data" 2>&1 || { echo "P5a: ../work traversal failed"; exit 1; }
+
+# Navigate into sub and back via ..
+cat sub/../root_file.txt | grep -q "root_data" 2>&1 || { echo "P5b: sub/.. traversal failed"; exit 1; }
+cat sub/deep/../../root_file.txt | grep -q "root_data" 2>&1 || { echo "P5c: sub/deep/../.. traversal failed"; exit 1; }
+cat sub/deep/nested/../../../root_file.txt | grep -q "root_data" 2>&1 || { echo "P5d: deep ../.. traversal failed"; exit 1; }
+
+# ── Phase 6: Relative access to sibling directories ──
+cat other/sibling.txt | grep -q "sibling_data" 2>&1 || { echo "P6a: sibling read failed"; exit 1; }
+cp other/sibling.txt newdir/sibling_copy.txt 2>&1 || { echo "P6b: sibling copy failed"; exit 1; }
+test -f newdir/sibling_copy.txt 2>&1 || { echo "P6c: sibling copy verify failed"; exit 1; }
+
+# ── Phase 7: Relative stat checks ──
+test -f root_file.txt 2>&1 || { echo "P7a: test -f root_file.txt failed"; exit 1; }
+test -d sub 2>&1 || { echo "P7b: test -d sub failed"; exit 1; }
+test -d sub/deep/nested 2>&1 || { echo "P7c: test -d sub/deep/nested failed"; exit 1; }
+test -r root_file.txt 2>&1 || { echo "P7d: test -r failed"; exit 1; }
+test -w root_file.txt 2>&1 || { echo "P7e: test -w failed"; exit 1; }
+test -s root_file.txt 2>&1 || { echo "P7f: test -s (non-empty) failed"; exit 1; }
+test ! -s nonexistent 2>&1 || { echo "P7g: test -s on nonexistent wrong"; exit 1; }
+
+# ── Phase 8: Relative symlink create + readlink + resolve ──
+ln -s root_file.txt link_to_root 2>&1 || { echo "P8a: symlink create failed"; exit 1; }
+test -L link_to_root 2>&1 || { echo "P8b: test -L failed"; exit 1; }
+cat link_to_root | grep -q "root_data" 2>&1 || { echo "P8c: symlink read failed"; exit 1; }
+LINK_TARGET=$(readlink link_to_root) 2>&1 || { echo "P8d: readlink failed"; exit 1; }
+echo "link_target=$LINK_TARGET"
+echo "$LINK_TARGET" | grep -q "root_file.txt" || { echo "P8e: readlink target wrong: $LINK_TARGET"; exit 1; }
+
+# Symlink to directory
+ln -s sub link_to_sub 2>&1 || { echo "P8f: dir symlink create failed"; exit 1; }
+cat link_to_sub/sub_file.txt | grep -q "sub_data" 2>&1 || { echo "P8g: dir symlink read failed"; exit 1; }
+test -d link_to_sub 2>&1 || { echo "P8h: dir symlink test -d failed"; exit 1; }
+
+# Chained symlinks with relative targets
+ln -s link_to_root link_chain_2 2>&1 || { echo "P8i: chain symlink 2 failed"; exit 1; }
+cat link_chain_2 | grep -q "root_data" 2>&1 || { echo "P8j: chain read failed"; exit 1; }
+ln -s link_chain_2 link_chain_3 2>&1 || { echo "P8k: chain symlink 3 failed"; exit 1; }
+cat link_chain_3 | grep -q "root_data" 2>&1 || { echo "P8l: chain read 3 failed"; exit 1; }
+
+# Symlink with relative path into subdirectory
+ln -s sub/deep/deep_file.txt link_deep 2>&1 || { echo "P8m: deep symlink failed"; exit 1; }
+cat link_deep | grep -q "deep_data" 2>&1 || { echo "P8n: deep symlink read failed"; exit 1; }
+
+# Symlink pointing upward via ..
+(cd sub && ln -s ../root_file.txt upward_link 2>&1) || { echo "P8o: upward symlink failed"; exit 1; }
+cat sub/upward_link | grep -q "root_data" 2>&1 || { echo "P8p: upward symlink read failed"; exit 1; }
+
+# ── Phase 9: Relative rename ──
+echo "rename_me" > before_rename.txt 2>&1 || { echo "P9a: create failed"; exit 1; }
+mv before_rename.txt after_rename.txt 2>&1 || { echo "P9b: rename failed"; exit 1; }
+test -f after_rename.txt 2>&1 || { echo "P9c: renamed file missing"; exit 1; }
+test ! -f before_rename.txt 2>&1 || { echo "P9d: old file still exists"; exit 1; }
+
+# Rename across relative subdirectories
+echo "move_me" > move_src.txt 2>&1 || { echo "P9e: create move_src failed"; exit 1; }
+mv move_src.txt sub/moved_here.txt 2>&1 || { echo "P9f: cross-dir rename failed"; exit 1; }
+test -f sub/moved_here.txt 2>&1 || { echo "P9g: cross-dir target missing"; exit 1; }
+test ! -f move_src.txt 2>&1 || { echo "P9h: cross-dir src still exists"; exit 1; }
+
+# Rename with .. in path
+echo "up_me" > sub/up_me.txt 2>&1 || { echo "P9i: create up_me failed"; exit 1; }
+mv sub/up_me.txt ../work/up_renamed.txt 2>&1 || { echo "P9j: upward rename failed"; exit 1; }
+test -f ../work/up_renamed.txt 2>&1 || { echo "P9k: upward target missing"; exit 1; }
+
+# ── Phase 10: Relative unlink/rmdir ──
+echo "delete_me" > to_delete.txt 2>&1 || { echo "P10a: create to_delete failed"; exit 1; }
+rm to_delete.txt 2>&1 || { echo "P10b: rm failed"; exit 1; }
+test ! -f to_delete.txt 2>&1 || { echo "P10c: file still exists"; exit 1; }
+
+# rmdir with relative path
+mkdir empty_dir 2>&1 || { echo "P10d: mkdir empty_dir failed"; exit 1; }
+rmdir empty_dir 2>&1 || { echo "P10e: rmdir failed"; exit 1; }
+test ! -d empty_dir 2>&1 || { echo "P10f: dir still exists"; exit 1; }
+
+# rm with relative path into subdir
+echo "sub_delete" > sub/to_del.txt 2>&1 || { echo "P10g: create sub/to_del failed"; exit 1; }
+rm sub/to_del.txt 2>&1 || { echo "P10h: rm sub failed"; exit 1; }
+test ! -f sub/to_del.txt 2>&1 || { echo "P10i: sub file still exists"; exit 1; }
+
+# ── Phase 11: chdir + relative operations from new CWD ──
+(
+    cd sub 2>&1 || { echo "P11a: cd sub failed"; exit 1; }
+    CWD=$(pwd)
+    echo "$CWD" | grep -q "/work/sub$" 2>&1 || { echo "P11b: cd CWD wrong: $CWD"; exit 1; }
+
+    # Create file relative to new CWD
+    echo "in_sub" > in_sub.txt 2>&1 || { echo "P11c: relative write in sub failed"; exit 1; }
+    cat in_sub.txt | grep -q "in_sub" 2>&1 || { echo "P11d: relative read in sub failed"; exit 1; }
+
+    # Access file in deeper dir relative to new CWD
+    cat deep/deep_file.txt | grep -q "deep_data" 2>&1 || { echo "P11e: deep relative read failed"; exit 1; }
+
+    # Access parent dir via ..
+    cat ../root_file.txt | grep -q "root_data" 2>&1 || { echo "P11f: ../ from sub failed"; exit 1; }
+
+    # Symlink + readlink from sub CWD
+    ln -s ../root_file.txt from_parent 2>&1 || { echo "P11g: symlink from sub failed"; exit 1; }
+    cat from_parent | grep -q "root_data" 2>&1 || { echo "P11h: symlink read from sub failed"; exit 1; }
+    LINK=$(readlink from_parent) 2>&1 || { echo "P11i: readlink from sub failed"; exit 1; }
+    echo "$LINK" | grep -q "root_file.txt" || { echo "P11j: readlink target wrong: $LINK"; exit 1; }
+
+    # mkdir relative to new CWD
+    mkdir new_in_sub 2>&1 || { echo "P11k: mkdir in sub failed"; exit 1; }
+    test -d new_in_sub 2>&1 || { echo "P11l: test -d new_in_sub failed"; exit 1; }
+
+    # Rename within sub CWD
+    echo "mv_in_sub" > mv_src.txt 2>&1 || { echo "P11m: create in sub failed"; exit 1; }
+    mv mv_src.txt mv_dst.txt 2>&1 || { echo "P11n: rename in sub failed"; exit 1; }
+    test -f mv_dst.txt 2>&1 || { echo "P11o: renamed file missing in sub"; exit 1; }
+) || exit 1
+
+# ── Phase 12: Deep chdir + nested relative operations ──
+(
+    cd sub/deep/nested 2>&1 || { echo "P12a: cd deep/nested failed"; exit 1; }
+    CWD=$(pwd)
+    echo "$CWD" | grep -q "/work/sub/deep/nested$" 2>&1 || { echo "P12b: deep CWD wrong: $CWD"; exit 1; }
+
+    # Read the leaf
+    cat leaf.txt | grep -q "leaf_data" 2>&1 || { echo "P12c: leaf read failed"; exit 1; }
+
+    # Create file deep and read it with a relative path that goes up and down
+    echo "deep_new" > deep_new.txt 2>&1 || { echo "P12d: deep create failed"; exit 1; }
+    cat ../../deep/nested/deep_new.txt | grep -q "deep_new" 2>&1 || { echo "P12e: zigzag read failed"; exit 1; }
+
+    # Access root via multiple ..
+    cat ../../../root_file.txt | grep -q "root_data" 2>&1 || { echo "P12f: ../../../ traversal failed"; exit 1; }
+
+    # Access sibling via ../../other
+    cat ../../../other/sibling.txt | grep -q "sibling_data" 2>&1 || { echo "P12g: sibling via ../.. failed"; exit 1; }
+
+    # mkdir + rmdir deep via relative
+    mkdir rel_deep_dir 2>&1 || { echo "P12h: mkdir in nested failed"; exit 1; }
+    rmdir rel_deep_dir 2>&1 || { echo "P12i: rmdir in nested failed"; exit 1; }
+
+    # Symlink upward from deep CWD
+    ln -s ../../../root_file.txt deep_up_link 2>&1 || { echo "P12j: deep upward symlink failed"; exit 1; }
+    cat deep_up_link | grep -q "root_data" 2>&1 || { echo "P12k: deep upward read failed"; exit 1; }
+) || exit 1
+
+# ── Phase 13: ls (getdents64) with relative paths ──
+LISTING=$(ls sub/) 2>&1 || { echo "P13a: ls sub/ failed"; exit 1; }
+echo "$LISTING" | grep -q "sub_file.txt" || { echo "P13b: ls missing sub_file.txt"; exit 1; }
+echo "$LISTING" | grep -q "deep" || { echo "P13c: ls missing deep dir"; exit 1; }
+
+LISTING2=$(ls .) 2>&1 || { echo "P13d: ls . failed"; exit 1; }
+echo "$LISTING2" | grep -q "root_file.txt" || { echo "P13e: ls . missing root_file"; exit 1; }
+echo "$LISTING2" | grep -q "sub" || { echo "P13f: ls . missing sub"; exit 1; }
+
+# ls with .. path
+LISTING3=$(ls ../work/) 2>&1 || { echo "P13g: ls ../work/ failed"; exit 1; }
+echo "$LISTING3" | grep -q "root_file.txt" || { echo "P13h: ls ../work/ missing root_file"; exit 1; }
+
+# ── Phase 14: chmod with relative path ──
+echo "chmod_target" > chmod_me.txt 2>&1 || { echo "P14a: create chmod target failed"; exit 1; }
+chmod 755 chmod_me.txt 2>&1 || { echo "P14b: chmod failed"; exit 1; }
+
+# ── Phase 15: Edge cases ──
+
+# . as path argument
+test -d . 2>&1 || { echo "P15a: test -d . failed"; exit 1; }
+
+# .. as path argument
+test -d .. 2>&1 || { echo "P15b: test -d .. failed"; exit 1; }
+
+# path with trailing slash on directory
+test -d sub/ 2>&1 || { echo "P15c: test -d sub/ failed"; exit 1; }
+
+# path with double slash
+cat sub//sub_file.txt | grep -q "sub_data" 2>&1 || { echo "P15d: double slash failed"; exit 1; }
+
+# path with ./././ prefix
+cat ./././root_file.txt | grep -q "root_data" 2>&1 || { echo "P15e: ./././ prefix failed"; exit 1; }
+
+# path that normalizes via . and ..
+cat sub/./../sub/deep/../sub_file.txt | grep -q "sub_data" 2>&1 || { echo "P15f: mixed ./.. normalization failed"; exit 1; }
+
+# create and read file with spaces in relative path
+mkdir "space dir" 2>&1 || { echo "P15g: mkdir with spaces failed"; exit 1; }
+echo "space data" > "space dir/space file.txt" 2>&1 || { echo "P15h: write with spaces failed"; exit 1; }
+cat "space dir/space file.txt" | grep -q "space data" 2>&1 || { echo "P15i: read with spaces failed"; exit 1; }
+
+# symlink to . and ..
+ln -s . dot_link 2>&1 || { echo "P15j: symlink to . failed"; exit 1; }
+cat dot_link/root_file.txt | grep -q "root_data" 2>&1 || { echo "P15k: symlink-to-. traversal failed"; exit 1; }
+
+# Absolute path should still work from non-root CWD
+(
+    cd sub 2>&1 || { echo "P15l: cd sub failed"; exit 1; }
+    cat /work/root_file.txt | grep -q "root_data" 2>&1 || { echo "P15m: absolute from sub CWD failed"; exit 1; }
+    test -f /work/sub/sub_file.txt 2>&1 || { echo "P15n: absolute test -f from sub failed"; exit 1; }
+) || exit 1
+
+# ── Phase 16: chdir to .. and operations from parent ──
+(
+    cd .. 2>&1 || { echo "P16a: cd .. failed"; exit 1; }
+    CWD=$(pwd)
+    echo "$CWD" | grep -q "^/$" 2>&1 || { echo "P16b: CWD after cd .. wrong: $CWD"; exit 1; }
+    cat work/root_file.txt | grep -q "root_data" 2>&1 || { echo "P16c: read from parent failed"; exit 1; }
+    cd work 2>&1 || { echo "P16d: cd back to work failed"; exit 1; }
+    cat root_file.txt | grep -q "root_data" 2>&1 || { echo "P16e: read after cd back failed"; exit 1; }
+) || exit 1
+
+# ── Phase 17: cp and mv with relative paths ──
+cp root_file.txt copy_of_root.txt 2>&1 || { echo "P17a: cp relative failed"; exit 1; }
+test -f copy_of_root.txt 2>&1 || { echo "P17b: cp result missing"; exit 1; }
+cat copy_of_root.txt | grep -q "root_data" 2>&1 || { echo "P17c: cp content wrong"; exit 1; }
+
+cp root_file.txt sub/copy_in_sub.txt 2>&1 || { echo "P17d: cp to sub failed"; exit 1; }
+cat sub/copy_in_sub.txt | grep -q "root_data" 2>&1 || { echo "P17e: cp to sub content wrong"; exit 1; }
+
+echo "mv_src" > mv_rel_src.txt 2>&1
+mv mv_rel_src.txt sub/ 2>&1 || { echo "P17f: mv into dir failed"; exit 1; }
+test -f sub/mv_rel_src.txt 2>&1 || { echo "P17g: mv result missing in dir"; exit 1; }
+test ! -f mv_rel_src.txt 2>&1 || { echo "P17h: mv src still exists"; exit 1; }
+
+# ── Phase 18: touch + find + grep with relative paths ──
+touch newdir/touched.txt 2>&1 || { echo "P18a: touch failed"; exit 1; }
+test -f newdir/touched.txt 2>&1 || { echo "P18b: touch result missing"; exit 1; }
+
+# find with relative start path
+FOUND=$(find sub -name "sub_file.txt" 2>&1) || { echo "P18c: find failed"; exit 1; }
+echo "$FOUND" | grep -q "sub_file.txt" || { echo "P18d: find did not locate sub_file.txt"; exit 1; }
+
+# grep -r with relative path
+grep -r "sub_data" sub/ > /dev/null 2>&1 || { echo "P18e: grep -r failed"; exit 1; }
+
+echo "All relative workdir phases passed."
+"#;
+
+const RELATIVE_WORKDIR_VERIFY_SCRIPT: &str = r#"set -ex
+
+# Post-run verification: check that key files created during the script exist on the host mount
+
+test -f created.txt 2>&1 || { echo "VERIFY: created.txt missing"; exit 1; }
+grep -q "hello_rel" created.txt 2>&1 || { echo "VERIFY: created.txt content wrong"; exit 1; }
+grep -q "appended" created.txt 2>&1 || { echo "VERIFY: append missing"; exit 1; }
+
+test -f after_rename.txt 2>&1 || { echo "VERIFY: after_rename.txt missing"; exit 1; }
+test ! -f before_rename.txt 2>&1 || { echo "VERIFY: before_rename.txt still exists"; exit 1; }
+
+test -f sub/moved_here.txt 2>&1 || { echo "VERIFY: sub/moved_here.txt missing"; exit 1; }
+test -f up_renamed.txt 2>&1 || { echo "VERIFY: up_renamed.txt missing"; exit 1; }
+
+test -f link_to_root 2>&1 || { echo "VERIFY: link_to_root missing"; exit 1; }
+test -L link_to_root 2>&1 || { echo "VERIFY: link_to_root not a symlink"; exit 1; }
+test -L link_to_sub 2>&1 || { echo "VERIFY: link_to_sub missing"; exit 1; }
+test -L link_chain_3 2>&1 || { echo "VERIFY: link_chain_3 missing"; exit 1; }
+test -L link_deep 2>&1 || { echo "VERIFY: link_deep missing"; exit 1; }
+test -L sub/upward_link 2>&1 || { echo "VERIFY: sub/upward_link missing"; exit 1; }
+
+test -f sub/in_sub.txt 2>&1 || { echo "VERIFY: sub/in_sub.txt missing"; exit 1; }
+test -f sub/mv_dst.txt 2>&1 || { echo "VERIFY: sub/mv_dst.txt missing"; exit 1; }
+
+test -f sub/deep/nested/deep_new.txt 2>&1 || { echo "VERIFY: deep_new.txt missing"; exit 1; }
+test -L sub/deep/nested/deep_up_link 2>&1 || { echo "VERIFY: deep_up_link missing"; exit 1; }
+
+test -f "space dir/space file.txt" 2>&1 || { echo "VERIFY: space file missing"; exit 1; }
+test -L dot_link 2>&1 || { echo "VERIFY: dot_link missing"; exit 1; }
+
+test -f copy_of_root.txt 2>&1 || { echo "VERIFY: copy_of_root.txt missing"; exit 1; }
+test -f sub/copy_in_sub.txt 2>&1 || { echo "VERIFY: sub/copy_in_sub.txt missing"; exit 1; }
+test -f sub/mv_rel_src.txt 2>&1 || { echo "VERIFY: sub/mv_rel_src.txt missing"; exit 1; }
+
+test -d newdir 2>&1 || { echo "VERIFY: newdir missing"; exit 1; }
+test -d newdir/child 2>&1 || { echo "VERIFY: newdir/child missing"; exit 1; }
+test -d newdir/a/b/c 2>&1 || { echo "VERIFY: newdir/a/b/c missing"; exit 1; }
+test -d sub/new_in_sub 2>&1 || { echo "VERIFY: sub/new_in_sub missing"; exit 1; }
+
+test -f chmod_me.txt 2>&1 || { echo "VERIFY: chmod_me.txt missing"; exit 1; }
+test -f newdir/touched.txt 2>&1 || { echo "VERIFY: newdir/touched.txt missing"; exit 1; }
+
+echo "All verification checks passed."
+"#;

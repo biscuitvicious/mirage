@@ -23,6 +23,7 @@ pub struct CommandInvocation<'a> {
     pub mirage_cmd_path: PathBuf,
     pub mounts: Vec<Mount>,
     pub envs: HashMap<String, String>,
+    pub workdir: Option<String>,
 }
 
 struct ExecutionConfig<'a> {
@@ -147,6 +148,11 @@ impl<'a> CommandInvocation<'a> {
             args.push(mount_spec);
         }
 
+        if let Some(workdir) = exec.workdir.as_ref().or(self.workdir.as_ref()) {
+            args.push("-w".to_string());
+            args.push(workdir.clone());
+        }
+
         args.push(exec.cmd.to_owned());
         args.extend(exec.args.to_owned());
 
@@ -248,6 +254,7 @@ pub struct Exec<'a> {
     pub args: Vec<String>,
     pub mounts: Vec<Mount>,
     pub envs: HashMap<String, String>,
+    pub workdir: Option<String>,
 }
 
 impl<'a> Exec<'a> {
@@ -258,6 +265,7 @@ impl<'a> Exec<'a> {
             args: Vec::new(),
             mounts: Vec::new(),
             envs: HashMap::new(),
+            workdir: None,
         }
     }
 
@@ -306,6 +314,11 @@ impl<'a> Exec<'a> {
 
     pub fn disable_seccomp(self) -> Exec<'a> {
         self.env("MIRAGE_SECCOMP", "0")
+    }
+
+    pub fn workdir(mut self, dir: impl Into<String>) -> Self {
+        self.workdir = Some(dir.into());
+        self
     }
 
     pub fn run(self) -> CommandStatusInspector<'a> {
