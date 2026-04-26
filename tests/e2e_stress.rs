@@ -289,19 +289,21 @@ fn test_stress_fork_mmap_race(#[case] gauntlet: Gauntlet) -> Result<()> {
         })
         .freeze();
 
-    let mut cmd = String::new();
+    let mut cmd: Vec<String> = Vec::new();
 
     for group in 0..FORK_EXECS {
-        let mut routines = String::new();
+        cmd.extend(["-g", "-t"].map(String::from));
+        cmd.push(NUM_THREADS.to_string());
         for file_id in 0..NUM_THREADS {
             let global_file = group * NUM_THREADS + file_id;
-            routines.push_str(&format!(" -r 'access /work/file_{}.txt 0'", global_file));
+            cmd.push("-r".to_string());
+            cmd.push(format!("access /work/file_{}.txt 0", global_file));
         }
-        routines.push_str(&format!(" -r 'exec execve /bin/sh -c \"echo g{}\"'", group));
-        cmd.push_str(&format!(" -g -t {}{}", NUM_THREADS, routines));
+        cmd.push("-r".to_string());
+        cmd.push(format!("exec execve /bin/sh -c \"echo g{}\"", group));
     }
 
-    let _result = gauntlet.scout_sh(&cmd).ok();
+    let _result = gauntlet.scout(cmd).ok();
 
     let overlay = gauntlet.overlay("/work");
     assert!(
@@ -367,9 +369,7 @@ fn test_stress_heavy_filesystem_distributed(#[case] gauntlet: Gauntlet) -> Resul
         );
 
     gauntlet
-        .scout_cmd()
-        .arg_pair("--threads", n_threads.to_string())
-        .arg_pair("--script", &script)
+        .scout(["--threads", &n_threads.to_string(), "--script", &script])
         .ok();
 
     let overlay = gauntlet.overlay("/work");

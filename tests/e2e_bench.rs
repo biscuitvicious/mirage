@@ -41,8 +41,7 @@ echo "tar_stress: $N parallel roundtrips OK ($FILES_A files each)"
     .replace("TARBED", TAR_GUEST_PATH);
 
     gauntlet
-        .scout_cmd()
-        .args(&["-t", "2", "-s", &script])
+        .scout(["-t", "2", "-s", &script])
         .ok()
         .print_timings();
 
@@ -60,8 +59,7 @@ fn test_io_loop_read_close(#[case] gauntlet: Gauntlet) -> anyhow::Result<()> {
         .freeze();
 
     gauntlet
-        .scout_cmd()
-        .args(&["io_loop", "/work/payload.bin", "500", "4096"])
+        .scout("io_loop /work/payload.bin 500 4096")
         .ok()
         .print_timings();
 
@@ -79,8 +77,7 @@ fn test_mixed_io_and_nop(#[case] gauntlet: Gauntlet) -> anyhow::Result<()> {
         .freeze();
 
     gauntlet
-        .scout_cmd()
-        .args(&[
+        .scout([
             "-r",
             "nop_loop 20000",
             "-g",

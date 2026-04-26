@@ -1,4 +1,5 @@
 pub use alpine::{Alpine, AlpineTar};
+pub use args::{IntoArgs, NoArgs};
 pub use command::Command;
 pub use mount::{
     AutoTmpOverlayLayerSpec, Mount, MountImplementation, MountMode, OverlayInspector, OverlayLayer,
@@ -23,6 +24,7 @@ use tempfile::TempDir;
 use crate::alpine::ALPINE_TAR_PATH;
 
 pub mod alpine;
+pub mod args;
 pub mod command;
 pub mod fixtures;
 pub mod mount;
@@ -633,12 +635,8 @@ impl<'a> Gauntlet<'a, Frozen> {
         Command::cmd(self, program)
     }
 
-    pub fn scout_cmd(&self) -> Command {
-        self.env.scout.cmd(self)
-    }
-
-    pub fn scout_sh(&self, args: impl AsRef<str>) -> Command {
-        self.env.scout.sh(self, args)
+    pub fn scout(&self, args: impl IntoArgs) -> Command {
+        self.env.scout.scout(self, args)
     }
 }
 

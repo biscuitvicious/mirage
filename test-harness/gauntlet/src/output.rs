@@ -472,6 +472,7 @@ impl Report {
         )
     }
 
+    #[track_caller]
     pub fn stdout<F>(self, block: F) -> Self
     where
         F: for<'b> FnOnce(OutputCheck<'b>) -> OutputCheck<'b>,
@@ -490,6 +491,7 @@ impl Report {
         self
     }
 
+    #[track_caller]
     pub fn stderr<F>(self, block: F) -> Self
     where
         F: for<'b> FnOnce(OutputCheck<'b>) -> OutputCheck<'b>,
@@ -508,6 +510,7 @@ impl Report {
         self
     }
 
+    #[track_caller]
     pub fn log<F>(self, block: F) -> Self
     where
         F: for<'b> FnOnce(OutputCheck<'b>) -> OutputCheck<'b>,
@@ -526,6 +529,7 @@ impl Report {
         self
     }
 
+    #[track_caller]
     pub fn overlay<F>(self, mount_point: &str, block: F) -> Self
     where
         F: FnOnce(OverlayInspector) -> Result<()>,
@@ -575,6 +579,7 @@ impl Report {
         self
     }
 
+    #[track_caller]
     pub fn contains(self, substring: &str) -> Self {
         if !(self.capture.stdout.contains(substring) || self.capture.stderr.contains(substring)) {
             panic!(
@@ -586,6 +591,7 @@ impl Report {
         self
     }
 
+    #[track_caller]
     pub fn contains_all(self, substrings: &[&str]) -> Self {
         let missing = substrings
             .iter()
@@ -604,6 +610,7 @@ impl Report {
         self
     }
 
+    #[track_caller]
     pub fn contains_any(self, substrings: &[&str]) -> Self {
         let found = substrings
             .iter()
@@ -650,6 +657,7 @@ impl OutputInspector {
         self.path.as_path().read_lines_ok()
     }
 
+    #[track_caller]
     pub fn line(&self) -> String {
         match self.content() {
             OutputContent::SingleLine { line } => line.to_string(),
@@ -677,6 +685,7 @@ impl OutputInspector {
         }
     }
 
+    #[track_caller]
     pub fn captures(&self, regex: &str) -> Vec<Vec<String>> {
         let regex = Regex::new(regex).unwrap_or_else(|_| panic!("Invalid regex: {:?}", regex));
 
@@ -693,6 +702,7 @@ impl OutputInspector {
         result
     }
 
+    #[track_caller]
     pub fn single_match_captures(&self, regex: &str) -> Vec<String> {
         self.captures(regex)
             .into_iter()
@@ -714,6 +724,7 @@ impl OutputInspector {
             .collect()
     }
 
+    #[track_caller]
     pub fn single_match_single_capture(&self, regex: &str) -> String {
         let capture_matches = self.single_match_captures(regex);
 
@@ -798,6 +809,7 @@ impl<'a> OutputCheck<'a> {
         self
     }
 
+    #[track_caller]
     pub fn matches(mut self, pattern: &str) -> Self {
         if self.failure.is_some() {
             return self;

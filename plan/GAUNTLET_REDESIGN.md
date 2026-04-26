@@ -5,7 +5,7 @@
 - [x] **Phase 1: Scout Rename** (owner: maintainer)
 - [x] **Phase 2: DRY Infrastructure** (owner: assistant)
 - [x] **Phase 3: Type-State Gauntlet + Self-Contained Command** (owner: assistant)
-- [ ] **Phase 4: IntoArgs + Refined API** (owner: assistant)
+- [x] **Phase 4: IntoArgs + Refined API** (owner: assistant)
 - [ ] **Phase 5: Gauntlet Unit Test Suite** (owner: assistant)
 - [ ] **Phase 6: Cleanup & Documentation** (owner: assistant)
 

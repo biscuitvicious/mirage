@@ -13,7 +13,13 @@ define_gauntlet_test_template!();
 fn test_simple_single_threaded_with_prefix(#[case] gauntlet: Gauntlet) -> Result<()> {
     let gauntlet = gauntlet.freeze();
     gauntlet
-        .scout_sh("--prefix-output --threads 1 --routine \"access / 0\"")
+        .scout([
+            "--prefix-output",
+            "--threads",
+            "1",
+            "--routine",
+            "access / 0",
+        ])
         .ok()
         .stdout(|o| o.contains("group-1|thread-1: access(/, 0) = 0"));
 
@@ -24,7 +30,7 @@ fn test_simple_single_threaded_with_prefix(#[case] gauntlet: Gauntlet) -> Result
 fn test_simple_no_prefix(#[case] gauntlet: Gauntlet) -> Result<()> {
     let gauntlet = gauntlet.freeze();
     gauntlet
-        .scout_sh("--threads 1 --routine \"access / 0\"")
+        .scout(["--threads", "1", "--routine", "access / 0"])
         .ok()
         .stdout(|o| o.contains("access(/, 0) = 0"))
         .stdout(|o| {
@@ -40,7 +46,7 @@ fn test_simple_no_prefix(#[case] gauntlet: Gauntlet) -> Result<()> {
 fn test_ls_root(#[case] gauntlet: Gauntlet) -> Result<()> {
     let gauntlet = gauntlet.freeze();
     gauntlet
-        .scout_sh("-p --threads 1 --script \"ls /\"")
+        .scout(["-p", "--threads", "1", "--script", "ls /"])
         .ok()
         .stdout(|o| o.contains("group-1|thread-1:"));
 
@@ -51,7 +57,7 @@ fn test_ls_root(#[case] gauntlet: Gauntlet) -> Result<()> {
 fn test_two_threads_parallel(#[case] gauntlet: Gauntlet) -> Result<()> {
     let gauntlet = gauntlet.freeze();
     gauntlet
-        .scout_sh("-p --threads 2 --routine \"access / 0\"")
+        .scout(["-p", "--threads", "2", "--routine", "access / 0"])
         .ok()
         .stdout(|o| o.contains("group-1|thread-1: access(/, 0) = 0"))
         .stdout(|o| o.contains("group-1|thread-2: access(/, 0) = 0"));
@@ -63,7 +69,7 @@ fn test_two_threads_parallel(#[case] gauntlet: Gauntlet) -> Result<()> {
 fn test_shell_spawn_threaded(#[case] gauntlet: Gauntlet) -> Result<()> {
     let gauntlet = gauntlet.freeze();
     gauntlet
-        .scout_sh("-p --threads 2 --script \"echo hello\"")
+        .scout(["-p", "--threads", "2", "--script", "echo hello"])
         .ok()
         .stdout(|o| o.contains("group-1|thread-1: hello"))
         .stdout(|o| o.contains("group-1|thread-2: hello"));
@@ -85,13 +91,28 @@ fn test_threading_stress(#[case] gauntlet: Gauntlet) -> Result<()> {
     let n_width = n_threads.ilog10() as usize + 1;
 
     let result = gauntlet
-        .scout_sh(format!(
-            r#"-p \
-            -g -t {n_threads} -s 'ls -a1d /.mirage /bin /etc /work' \
-            -g -t {n_threads} -s 'touch /work/child_a' -r 'fstat /work/child_a' \
-            -g -t {n_threads} -s 'mkdir -p /work/dir1 /work/dir2' -s 'touch /work/dir1/item' \
-            "#
-        ))
+        .scout([
+            "-p",
+            "-g",
+            "-t",
+            &n_threads.to_string(),
+            "-s",
+            "ls -a1d /.mirage /bin /etc /work",
+            "-g",
+            "-t",
+            &n_threads.to_string(),
+            "-s",
+            "touch /work/child_a",
+            "-r",
+            "fstat /work/child_a",
+            "-g",
+            "-t",
+            &n_threads.to_string(),
+            "-s",
+            "mkdir -p /work/dir1 /work/dir2",
+            "-s",
+            "touch /work/dir1/item",
+        ])
         .ok();
 
     assert!(matches!(

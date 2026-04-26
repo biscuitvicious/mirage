@@ -14,6 +14,7 @@ use os_pipe::pipe;
 
 use crate::{
     Frozen, Gauntlet,
+    args::IntoArgs,
     mount::Mount,
     output::{Capture, Invocation, OutputInspector, Report},
 };
@@ -26,6 +27,7 @@ pub struct Command {
     gauntlet_mounts: Vec<Mount>,
     gauntlet_envs: HashMap<String, String>,
     gauntlet_workdir: Option<String>,
+    scout_mount: Option<Mount>,
     program: String,
     args: Vec<String>,
     mounts: Vec<Mount>,
@@ -45,6 +47,7 @@ impl Command {
             gauntlet_mounts: gauntlet.mounts.clone(),
             gauntlet_envs: gauntlet.envs.clone(),
             gauntlet_workdir: gauntlet.workdir.clone(),
+            scout_mount: Some(gauntlet.env.scout.mount()),
             program,
             args,
             mounts: Vec::new(),
@@ -65,6 +68,14 @@ impl Command {
         Self::from_gauntlet(gauntlet, program.as_ref().to_string(), Vec::new())
     }
 
+    pub fn cmd_with_args(
+        gauntlet: &Gauntlet<'_, Frozen>,
+        program: impl AsRef<str>,
+        args: impl IntoArgs,
+    ) -> Self {
+        Self::from_gauntlet(gauntlet, program.as_ref().to_string(), args.into_args())
+    }
+
     pub fn arg(mut self, arg: impl AsRef<str>) -> Self {
         self.args.push(arg.as_ref().to_string());
         self
@@ -74,15 +85,21 @@ impl Command {
         self.arg(arg).arg(val)
     }
 
-    pub fn args(mut self, args: &[impl AsRef<str>]) -> Self {
-        self.args
-            .extend(args.iter().map(|s| s.as_ref().to_string()));
+    pub fn args(mut self, args: impl IntoArgs) -> Self {
+        self.args.extend(args.into_args());
         self
     }
 
     pub fn mount(mut self, mount: Mount) -> Self {
         self.mounts.push(mount);
         self
+    }
+
+    pub fn scout(self) -> Self {
+        match self.scout_mount.clone() {
+            Some(mount) => self.mount(mount),
+            None => self,
+        }
     }
 
     pub fn mounts(mut self, mounts: Vec<Mount>) -> Self {
@@ -113,6 +130,7 @@ impl Command {
         self
     }
 
+    #[track_caller]
     pub fn ok(self) -> Report {
         let (report, exit_code) = self.execute();
         match exit_code {
@@ -128,6 +146,7 @@ impl Command {
         }
     }
 
+    #[track_caller]
     pub fn err(self) -> Report {
         let (report, exit_code) = self.execute();
         match exit_code {
@@ -140,6 +159,7 @@ impl Command {
         }
     }
 
+    #[track_caller]
     pub fn exit(self, expected: i32) -> Report {
         assert_ne!(0, expected, "Expected exit code must be nonzero");
         let (report, exit_code) = self.execute();
