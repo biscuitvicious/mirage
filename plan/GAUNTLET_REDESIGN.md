@@ -6,7 +6,7 @@
 - [x] **Phase 2: DRY Infrastructure** (owner: assistant)
 - [x] **Phase 3: Type-State Gauntlet + Self-Contained Command** (owner: assistant)
 - [x] **Phase 4: IntoArgs + Refined API** (owner: assistant)
-- [ ] **Phase 5: Gauntlet Unit Test Suite** (owner: assistant)
+- [x] **Phase 5: Gauntlet Unit Test Suite** (owner: assistant)
 - [ ] **Phase 6: Cleanup & Documentation** (owner: assistant)
 
 ---

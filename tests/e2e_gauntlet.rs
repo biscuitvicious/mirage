@@ -600,13 +600,13 @@ fn test_faccessat_valid_permissions(#[case] gauntlet: Gauntlet) -> Result<()> {
 
     // Test write access (W_OK = 2) - should return 0 (access granted)
     gauntlet
-        .scout("access /work/writable_file.txt 2")
+        .scout("access /work/writable_file.txt 2".args())
         .ok()
         .stdout(|o| o.contains("access"));
 
     // Test read access (R_OK = 4) - should return 0 (access granted)
     gauntlet
-        .scout("access /work/writable_file.txt 4")
+        .scout("access /work/writable_file.txt 4".args())
         .ok()
         .stdout(|o| o.contains("access"));
 
@@ -627,7 +627,7 @@ fn test_openat2_copy_up(#[case] gauntlet: Gauntlet) -> Result<()> {
     // 2. Invoke openat2 via mirage internal test scout
     // O_RDWR = 2
     gauntlet
-        .scout("openat2 /work/openat2_victim.txt 66")
+        .scout("openat2 /work/openat2_victim.txt 66".args())
         .ok()
         .overlay("/work", |work| {
             let content = read_to_string(work.upper("openat2_victim.txt"))?;
@@ -670,7 +670,9 @@ fn test_utimensat_nofollow(#[case] gauntlet: Gauntlet) -> Result<()> {
 
     // Use mirage test scout to invoke utimensat with AT_SYMLINK_NOFOLLOW
     // This sets mtime to 2000000000 seconds (Feb 18, 2033)
-    gauntlet.scout("utime /work/link_to_target 2000000000").ok();
+    gauntlet
+        .scout("utime /work/link_to_target 2000000000".args())
+        .ok();
 
     // Verify symlink mtime was changed (but not target)
     assert_eq!(
@@ -710,7 +712,7 @@ fn test_utimensat_nofollow(#[case] gauntlet: Gauntlet) -> Result<()> {
 fn test_close_range_basic(#[case] gauntlet: Gauntlet) -> Result<()> {
     let gauntlet = gauntlet.freeze();
     gauntlet
-        .scout("close_range 100 110 0")
+        .scout("close_range 100 110 0".args())
         .ok()
         .stdout(|o| o.line("close_range(100, 110, 0) = 0"));
 
@@ -728,7 +730,9 @@ fn test_close_range_fd_tracking(#[case] gauntlet: Gauntlet) -> Result<()> {
     let test_file = work.join("close_range_test.txt");
     write(&test_file, "test content")?;
 
-    let result = gauntlet.scout("openat2 /work/close_range_test.txt 66").ok();
+    let result = gauntlet
+        .scout("openat2 /work/close_range_test.txt 66".args())
+        .ok();
 
     let fd = result
         .capture
@@ -738,7 +742,7 @@ fn test_close_range_fd_tracking(#[case] gauntlet: Gauntlet) -> Result<()> {
     gauntlet.scout(["close_range", &fd, &fd, "0"]).ok();
 
     gauntlet
-        .scout("openat --dirfd 1000000 /nonexistent")
+        .scout("openat --dirfd 1000000 /nonexistent".args())
         .exit(9)
         .stdout(|o| o.contains("EBADF"));
 
@@ -749,7 +753,7 @@ fn test_close_range_fd_tracking(#[case] gauntlet: Gauntlet) -> Result<()> {
 fn test_close_range_cloexec_flag(#[case] gauntlet: Gauntlet) -> Result<()> {
     let gauntlet = gauntlet.freeze();
     gauntlet
-        .scout("close_range 100 110 4")
+        .scout("close_range 100 110 4".args())
         .ok()
         .stdout(|o| o.line("close_range(100, 110, 4) = 0"));
 
@@ -760,7 +764,7 @@ fn test_close_range_cloexec_flag(#[case] gauntlet: Gauntlet) -> Result<()> {
 fn test_close_range_unshare_flag(#[case] gauntlet: Gauntlet) -> Result<()> {
     let gauntlet = gauntlet.freeze();
     gauntlet
-        .scout("close_range 100 110 2")
+        .scout("close_range 100 110 2".args())
         .ok()
         .stdout(|o| o.line("close_range(100, 110, 2) = 0"));
 
@@ -2126,12 +2130,12 @@ fn test_virtual_rmdir_success_path(#[case] gauntlet: Gauntlet) -> Result<()> {
 fn test_openat_nonexistent_returns_enoent(#[case] gauntlet: Gauntlet) -> Result<()> {
     let gauntlet = gauntlet.freeze();
     gauntlet
-        .scout("openat /nonexistent_file_12345")
+        .scout("openat /nonexistent_file_12345".args())
         .exit(2)
         .stdout(|o| o.contains("ENOENT"));
 
     gauntlet
-        .scout("unlinkat /nonexistent_file_12345")
+        .scout("unlinkat /nonexistent_file_12345".args())
         .exit(2)
         .stdout(|o| o.contains("ENOENT"));
 
@@ -2273,7 +2277,7 @@ fn test_fstat_on_overlay_file(#[case] gauntlet: Gauntlet) -> Result<()> {
         .freeze();
 
     // fstat should work - opens the file via openat, then calls fstat on the fd
-    let result = gauntlet.scout("fstat /work/fstat_target.txt").ok();
+    let result = gauntlet.scout("fstat /work/fstat_target.txt".args()).ok();
 
     // Verify the stat output shows the correct file
     result.stdout(|o| o.contains("fstat").contains("mode="));
@@ -2295,7 +2299,7 @@ fn test_fstat_after_copy_up(#[case] gauntlet: Gauntlet) -> Result<()> {
     gauntlet.sh("echo 'modified' > /work/to_copy_up.txt").ok();
 
     // fstat should still work on the copied-up file
-    let result = gauntlet.scout("fstat /work/to_copy_up.txt").ok();
+    let result = gauntlet.scout("fstat /work/to_copy_up.txt".args()).ok();
 
     result.stdout(|o| o.contains("fstat").contains("mode="));
 
@@ -2316,7 +2320,7 @@ fn test_fstat_on_virtual_ancestor(#[case] gauntlet: Gauntlet) -> Result<()> {
 
     // /work/child_a is a virtual ancestor - open returns synthetic fd
     // fstat on that fd should return synthetic stat data
-    let result = gauntlet.scout("fstat /work/child_a").ok();
+    let result = gauntlet.scout("fstat /work/child_a".args()).ok();
 
     result.stdout(|o| o.contains("fstat").contains("mode="));
 
@@ -2339,7 +2343,7 @@ fn test_fchmod_real_file(#[case] gauntlet: Gauntlet) -> Result<()> {
         .freeze();
 
     gauntlet
-        .scout("fchmod 755 /work/test_file.txt")
+        .scout("fchmod 755 /work/test_file.txt".args())
         .ok()
         .stdout(|o| o.contains("fchmod").contains("ok"));
 
@@ -2367,11 +2371,11 @@ fn test_fchmod_synthetic_vs_real_fd(#[case] gauntlet: Gauntlet) -> Result<()> {
         .freeze();
 
     gauntlet
-        .scout("fchmod 755 /work/child_a")
+        .scout("fchmod 755 /work/child_a".args())
         .exit(Errno::EBUSY as i32);
 
     gauntlet
-        .scout("fchmod 755 /work/child_a/grandchild_b")
+        .scout("fchmod 755 /work/child_a/grandchild_b".args())
         .exit(Errno::EBUSY as i32);
 
     assert_eq!(
@@ -2394,7 +2398,7 @@ fn test_fchmod_nonexistent_file(#[case] gauntlet: Gauntlet) -> Result<()> {
         .freeze();
 
     gauntlet
-        .scout("fchmod 644 /work/nonexistent.txt")
+        .scout("fchmod 644 /work/nonexistent.txt".args())
         .exit(Errno::ENOENT as i32);
 
     Ok(())
@@ -2412,7 +2416,7 @@ fn test_fchmod_readonly_mount(#[case] gauntlet: Gauntlet) -> Result<()> {
         .freeze();
 
     gauntlet
-        .scout("fchmod 755 /work/real.txt")
+        .scout("fchmod 755 /work/real.txt".args())
         .exit(Errno::EROFS as i32);
 
     assert_eq!(
@@ -2439,7 +2443,7 @@ fn test_fchown_real_file(#[case] gauntlet: Gauntlet) -> Result<()> {
         .freeze();
 
     gauntlet
-        .scout(format!("fchown {} {} /work/file.txt", uid, gid))
+        .scout(format!("fchown {} {} /work/file.txt", uid, gid).args())
         .ok()
         .stdout(|o| o.contains("fchown").contains("ok"));
 
@@ -2461,11 +2465,11 @@ fn test_fchown_mount_point(#[case] gauntlet: Gauntlet) -> Result<()> {
         .freeze();
 
     gauntlet
-        .scout("fchown 0 0 /work/child_a")
+        .scout("fchown 0 0 /work/child_a".args())
         .exit(Errno::EBUSY as i32);
 
     gauntlet
-        .scout("fchown 0 0 /work/child_a/grandchild_b")
+        .scout("fchown 0 0 /work/child_a/grandchild_b".args())
         .exit(Errno::EBUSY as i32);
 
     Ok(())
@@ -2479,7 +2483,7 @@ fn test_fchown_nonexistent_file(#[case] gauntlet: Gauntlet) -> Result<()> {
         .freeze();
 
     gauntlet
-        .scout("fchown 0 0 /work/nonexistent.txt")
+        .scout("fchown 0 0 /work/nonexistent.txt".args())
         .exit(Errno::ENOENT as i32);
 
     Ok(())
@@ -2498,7 +2502,7 @@ fn test_fchown_readonly_mount(#[case] gauntlet: Gauntlet) -> Result<()> {
         .freeze();
 
     gauntlet
-        .scout(format!("fchown {} {} /work/file.txt", uid, gid))
+        .scout(format!("fchown {} {} /work/file.txt", uid, gid).args())
         .exit(Errno::EROFS as i32);
 
     Ok(())
@@ -2519,7 +2523,7 @@ fn test_lchown_real_file(#[case] gauntlet: Gauntlet) -> Result<()> {
         .freeze();
 
     gauntlet
-        .scout(format!("lchown {} {} /work/file.txt", uid, gid))
+        .scout(format!("lchown {} {} /work/file.txt", uid, gid).args())
         .ok()
         .stdout(|o| o.contains("lchown").contains("ok"));
 
@@ -2545,7 +2549,7 @@ fn test_lchown_on_symlink(#[case] gauntlet: Gauntlet) -> Result<()> {
         .freeze();
 
     gauntlet
-        .scout(format!("lchown {} {} /work/link", uid, gid))
+        .scout(format!("lchown {} {} /work/link", uid, gid).args())
         .ok();
 
     let link_meta = std::fs::symlink_metadata(gauntlet.upper("/work", "link"))?;
@@ -2571,7 +2575,7 @@ fn test_lchown_nonexistent_file(#[case] gauntlet: Gauntlet) -> Result<()> {
         .freeze();
 
     gauntlet
-        .scout("lchown 0 0 /work/nonexistent.txt")
+        .scout("lchown 0 0 /work/nonexistent.txt".args())
         .exit(Errno::ENOENT as i32);
 
     Ok(())
@@ -2590,7 +2594,7 @@ fn test_lchown_readonly_mount(#[case] gauntlet: Gauntlet) -> Result<()> {
         .freeze();
 
     gauntlet
-        .scout(format!("lchown {} {} /work/file.txt", uid, gid))
+        .scout(format!("lchown {} {} /work/file.txt", uid, gid).args())
         .exit(Errno::EROFS as i32);
 
     Ok(())
@@ -2609,7 +2613,7 @@ fn test_ftruncate_real_file(#[case] gauntlet: Gauntlet) -> Result<()> {
         .freeze();
 
     gauntlet
-        .scout("ftruncate 5 /work/file.txt")
+        .scout("ftruncate 5 /work/file.txt".args())
         .ok()
         .stdout(|o| o.contains("ftruncate").contains("ok"));
 
@@ -2628,7 +2632,7 @@ fn test_ftruncate_nonexistent_file(#[case] gauntlet: Gauntlet) -> Result<()> {
         .freeze();
 
     gauntlet
-        .scout("ftruncate 100 /work/nonexistent.txt")
+        .scout("ftruncate 100 /work/nonexistent.txt".args())
         .exit(Errno::ENOENT as i32);
 
     Ok(())
@@ -2645,7 +2649,7 @@ fn test_ftruncate_readonly_mount(#[case] gauntlet: Gauntlet) -> Result<()> {
         .freeze();
 
     gauntlet
-        .scout("ftruncate 5 /work/file.txt")
+        .scout("ftruncate 5 /work/file.txt".args())
         .exit(Errno::EROFS as i32);
 
     assert_eq!(
@@ -2670,7 +2674,7 @@ fn test_truncate_real_file(#[case] gauntlet: Gauntlet) -> Result<()> {
         .freeze();
 
     gauntlet
-        .scout("truncate 5 /work/file.txt")
+        .scout("truncate 5 /work/file.txt".args())
         .ok()
         .stdout(|o| o.contains("truncate").contains("ok"));
 
@@ -2689,7 +2693,7 @@ fn test_truncate_nonexistent_file(#[case] gauntlet: Gauntlet) -> Result<()> {
         .freeze();
 
     gauntlet
-        .scout("truncate 100 /work/nonexistent.txt")
+        .scout("truncate 100 /work/nonexistent.txt".args())
         .exit(Errno::ENOENT as i32);
 
     Ok(())
@@ -2706,7 +2710,7 @@ fn test_truncate_extend_file(#[case] gauntlet: Gauntlet) -> Result<()> {
         .freeze();
 
     gauntlet
-        .scout("truncate 10 /work/file.txt")
+        .scout("truncate 10 /work/file.txt".args())
         .ok()
         .stdout(|o| o.contains("truncate").contains("ok"));
 
@@ -2733,7 +2737,7 @@ fn test_truncate_readonly_mount(#[case] gauntlet: Gauntlet) -> Result<()> {
         .freeze();
 
     gauntlet
-        .scout("truncate 5 /work/file.txt")
+        .scout("truncate 5 /work/file.txt".args())
         .exit(Errno::EROFS as i32);
 
     assert_eq!(
@@ -2944,7 +2948,7 @@ fn test_fallocate_real_file(#[case] gauntlet: Gauntlet) -> Result<()> {
         .freeze();
 
     gauntlet
-        .scout("fallocate 4096 /work/file.txt")
+        .scout("fallocate 4096 /work/file.txt".args())
         .ok()
         .stdout(|o| o.contains("fallocate").contains("ok"));
 
@@ -2965,7 +2969,7 @@ fn test_fallocate_nonexistent_file(#[case] gauntlet: Gauntlet) -> Result<()> {
         .freeze();
 
     gauntlet
-        .scout("fallocate 4096 /work/nonexistent.txt")
+        .scout("fallocate 4096 /work/nonexistent.txt".args())
         .exit(Errno::ENOENT as i32);
 
     Ok(())
@@ -2982,7 +2986,7 @@ fn test_fallocate_readonly_mount(#[case] gauntlet: Gauntlet) -> Result<()> {
         .freeze();
 
     gauntlet
-        .scout("fallocate 4096 /work/file.txt")
+        .scout("fallocate 4096 /work/file.txt".args())
         .exit(Errno::EROFS as i32);
 
     assert_eq!(

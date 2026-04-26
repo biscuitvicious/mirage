@@ -126,3 +126,76 @@ impl TarArchive {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fixed_width_counter_sequential() {
+        let counter = FixedWidthCounter::new("run", "", 3);
+        assert_eq!(counter.next(), "run-001");
+        assert_eq!(counter.next(), "run-002");
+        assert_eq!(counter.next(), "run-003");
+    }
+
+    #[test]
+    fn fixed_width_counter_with_suffix() {
+        let counter = FixedWidthCounter::new("identity", "-mnt", 3);
+        assert_eq!(counter.next(), "identity-001-mnt");
+        assert_eq!(counter.next(), "identity-002-mnt");
+    }
+
+    #[test]
+    fn fixed_width_counter_width_1() {
+        let counter = FixedWidthCounter::new("x", "", 1);
+        assert_eq!(counter.next(), "x-1");
+        assert_eq!(counter.next(), "x-2");
+    }
+
+    #[test]
+    fn time_measurement_begin_end() {
+        let begin = TimeMeasurement::begin();
+        let end = begin.end();
+        match end {
+            TimeMeasurement::End(_, _) => {}
+            _ => panic!("Expected End variant"),
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "end called on a non-Begin state")]
+    fn time_measurement_double_end_panics() {
+        let begin = TimeMeasurement::begin();
+        let end = begin.end();
+        end.end();
+    }
+
+    #[test]
+    fn tar_archive_new() {
+        let tar = TarArchive::new("/tmp/test.tar.gz");
+        assert_eq!(tar.tar_path, PathBuf::from("/tmp/test.tar.gz"));
+    }
+
+    #[test]
+    fn tar_archive_new_from_path_buf() {
+        let tar = TarArchive::new(PathBuf::from("/data/archive.tar"));
+        assert_eq!(tar.tar_path, PathBuf::from("/data/archive.tar"));
+    }
+
+    #[test]
+    fn tar_archive_equality() {
+        let a = TarArchive::new("/tmp/a.tar");
+        let b = TarArchive::new("/tmp/a.tar");
+        let c = TarArchive::new("/tmp/b.tar");
+        assert_eq!(a, b);
+        assert_ne!(a, c);
+    }
+
+    #[test]
+    fn tar_archive_ordering() {
+        let a = TarArchive::new("/tmp/a.tar");
+        let b = TarArchive::new("/tmp/b.tar");
+        assert!(a < b);
+    }
+}

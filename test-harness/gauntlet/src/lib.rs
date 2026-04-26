@@ -1,5 +1,5 @@
 pub use alpine::{Alpine, AlpineTar};
-pub use args::{IntoArgs, NoArgs};
+pub use args::{ArgsExt, IntoArgs, NoArgs, SplitArgs};
 pub use command::Command;
 pub use mount::{
     AutoTmpOverlayLayerSpec, Mount, MountImplementation, MountMode, OverlayInspector, OverlayLayer,

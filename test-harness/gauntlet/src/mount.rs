@@ -171,3 +171,193 @@ impl Mount {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mount_mode_spec() {
+        assert_eq!(MountMode::ReadOnly.spec(), Some("ro"));
+        assert_eq!(MountMode::ReadWrite.spec(), Some("rw"));
+        assert_eq!(MountMode::DefaultReadWrite.spec(), None);
+    }
+
+    #[test]
+    fn mount_mode_display() {
+        assert_eq!(MountMode::ReadOnly.to_string(), "ro");
+        assert_eq!(MountMode::ReadWrite.to_string(), "rw");
+        assert_eq!(MountMode::DefaultReadWrite.to_string(), "");
+    }
+
+    #[test]
+    fn overlay_layer_kind_display() {
+        assert_eq!(OverlayLayerKind::Lower.to_string(), "lower");
+        assert_eq!(OverlayLayerKind::Upper.to_string(), "upper");
+    }
+
+    #[test]
+    fn overlay_layer_kind_from_implementation() {
+        let lower = OverlayLayer {
+            path: PathBuf::from("/l"),
+            implementation: OverlayLayerImplementation::Lower,
+        };
+        assert_eq!(lower.kind(), OverlayLayerKind::Lower);
+
+        let upper = OverlayLayer {
+            path: PathBuf::from("/u"),
+            implementation: OverlayLayerImplementation::Upper { work: None },
+        };
+        assert_eq!(upper.kind(), OverlayLayerKind::Upper);
+
+        let upper_with_work = OverlayLayer {
+            path: PathBuf::from("/u"),
+            implementation: OverlayLayerImplementation::Upper {
+                work: Some(PathBuf::from("/w")),
+            },
+        };
+        assert_eq!(upper_with_work.kind(), OverlayLayerKind::Upper);
+    }
+
+    #[test]
+    fn overlay_inspector_lower_upper() {
+        let layers = vec![
+            OverlayLayer {
+                path: PathBuf::from("/lower"),
+                implementation: OverlayLayerImplementation::Lower,
+            },
+            OverlayLayer {
+                path: PathBuf::from("/upper"),
+                implementation: OverlayLayerImplementation::Upper { work: None },
+            },
+        ];
+        let inspector = OverlayInspector::new(layers);
+        assert_eq!(inspector.lower("foo.txt"), PathBuf::from("/lower/foo.txt"));
+        assert_eq!(inspector.upper("bar.txt"), PathBuf::from("/upper/bar.txt"));
+    }
+
+    #[test]
+    #[should_panic(expected = "No overlay layers provided")]
+    fn overlay_inspector_empty_layers_panics() {
+        OverlayInspector::new(vec![]);
+    }
+
+    #[test]
+    #[should_panic(expected = "Expected upper layer #1")]
+    fn overlay_inspector_missing_upper_panics() {
+        let layers = vec![OverlayLayer {
+            path: PathBuf::from("/lower"),
+            implementation: OverlayLayerImplementation::Lower,
+        }];
+        let inspector = OverlayInspector::new(layers);
+        inspector.layer(OverlayLayerKind::Upper, 0);
+    }
+
+    #[test]
+    fn mount_host_path_bind() {
+        let mount = Mount {
+            mount_point: PathBuf::from("/mnt"),
+            implementation: MountImplementation::Bind {
+                path: PathBuf::from("/host/path"),
+                mode: MountMode::ReadOnly,
+            },
+        };
+        assert_eq!(mount.host_path(), PathBuf::from("/host/path"));
+    }
+
+    #[test]
+    fn mount_host_path_overlay() {
+        let mount = Mount {
+            mount_point: PathBuf::from("/mnt"),
+            implementation: MountImplementation::Overlay {
+                layers: vec![OverlayLayer {
+                    path: PathBuf::from("/lower"),
+                    implementation: OverlayLayerImplementation::Lower,
+                }],
+            },
+        };
+        assert_eq!(mount.host_path(), PathBuf::from("/lower"));
+    }
+
+    #[test]
+    fn mount_host_path_identity() {
+        let mount = Mount {
+            mount_point: PathBuf::from("/proc"),
+            implementation: MountImplementation::Identity {
+                mode: MountMode::ReadOnly,
+            },
+        };
+        assert_eq!(mount.host_path(), PathBuf::from("/proc"));
+    }
+
+    #[test]
+    fn cmd_mnt_arg_specs_bind() {
+        let mount = Mount {
+            mount_point: PathBuf::from("/mnt"),
+            implementation: MountImplementation::Bind {
+                path: PathBuf::from("/host/path"),
+                mode: MountMode::ReadOnly,
+            },
+        };
+        assert_eq!(mount.cmd_mnt_arg_specs(), vec!["/mnt:/host/path:ro"]);
+    }
+
+    #[test]
+    fn cmd_mnt_arg_specs_bind_default_rw() {
+        let mount = Mount {
+            mount_point: PathBuf::from("/mnt"),
+            implementation: MountImplementation::Bind {
+                path: PathBuf::from("/host/path"),
+                mode: MountMode::DefaultReadWrite,
+            },
+        };
+        assert_eq!(mount.cmd_mnt_arg_specs(), vec!["/mnt:/host/path"]);
+    }
+
+    #[test]
+    fn cmd_mnt_arg_specs_overlay() {
+        let mount = Mount {
+            mount_point: PathBuf::from("/work"),
+            implementation: MountImplementation::Overlay {
+                layers: vec![
+                    OverlayLayer {
+                        path: PathBuf::from("/lower"),
+                        implementation: OverlayLayerImplementation::Lower,
+                    },
+                    OverlayLayer {
+                        path: PathBuf::from("/upper"),
+                        implementation: OverlayLayerImplementation::Upper {
+                            work: Some(PathBuf::from("/workdir")),
+                        },
+                    },
+                ],
+            },
+        };
+        let specs = mount.cmd_mnt_arg_specs();
+        assert_eq!(specs.len(), 2);
+        assert_eq!(specs[0], "/work:/lower:ro");
+        assert_eq!(specs[1], "/work:/upper:rw:/workdir");
+    }
+
+    #[test]
+    fn cmd_mnt_arg_specs_identity_readonly() {
+        let mount = Mount {
+            mount_point: PathBuf::from("/proc"),
+            implementation: MountImplementation::Identity {
+                mode: MountMode::ReadOnly,
+            },
+        };
+        assert_eq!(mount.cmd_mnt_arg_specs(), vec!["/proc::ro"]);
+    }
+
+    #[test]
+    fn cmd_mnt_arg_specs_identity_default_rw() {
+        let mount = Mount {
+            mount_point: PathBuf::from("/dev"),
+            implementation: MountImplementation::Identity {
+                mode: MountMode::DefaultReadWrite,
+            },
+        };
+        assert_eq!(mount.cmd_mnt_arg_specs(), vec!["/dev"]);
+    }
+}

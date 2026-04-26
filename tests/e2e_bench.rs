@@ -59,7 +59,7 @@ fn test_io_loop_read_close(#[case] gauntlet: Gauntlet) -> anyhow::Result<()> {
         .freeze();
 
     gauntlet
-        .scout("io_loop /work/payload.bin 500 4096")
+        .scout("io_loop /work/payload.bin 500 4096".args())
         .ok()
         .print_timings();
 

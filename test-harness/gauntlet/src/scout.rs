@@ -112,3 +112,54 @@ impl Scout {
         Ok(named_temp_file.into_temp_path())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scout_new() {
+        let scout = Scout::new("/tmp");
+        assert_eq!(scout.tmp_dir, PathBuf::from("/tmp"));
+        assert_eq!(scout.guest_cmd, PathBuf::from(MOUNT_POINT));
+    }
+
+    #[test]
+    fn scout_mount_guest_path() {
+        let scout = Scout::new(std::env::temp_dir());
+        let mount = scout.mount();
+        assert_eq!(mount.mount_point, PathBuf::from("/.mirage/bin/scout"));
+        match &mount.implementation {
+            MountImplementation::Bind { mode, .. } => {
+                assert_eq!(*mode, MountMode::ReadOnly);
+            }
+            _ => panic!("Expected Bind mount"),
+        }
+    }
+
+    #[test]
+    fn scout_host_cmd_path_creates_file() {
+        let scout = Scout::new(std::env::temp_dir());
+        let path = scout.host_cmd_path();
+        assert!(path.exists());
+        assert!(path.to_string_lossy().contains("scout-"));
+    }
+
+    #[test]
+    fn scout_host_cmd_path_cached() {
+        let scout = Scout::new(std::env::temp_dir());
+        let path1 = scout.host_cmd_path();
+        let path2 = scout.host_cmd_path();
+        assert_eq!(path1, path2);
+    }
+
+    #[test]
+    fn scout_release_clears_cache_and_recreates() {
+        let scout = Scout::new(std::env::temp_dir());
+        let path1 = scout.host_cmd_path();
+        scout.release();
+        let path2 = scout.host_cmd_path();
+        assert_ne!(path1, path2);
+        assert!(path2.exists());
+    }
+}
