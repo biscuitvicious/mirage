@@ -13,7 +13,7 @@ use duct::cmd;
 use os_pipe::pipe;
 
 use crate::{
-    Runner,
+    GauntletTemp, Runner,
     args::IntoArgs,
     mount::Mount,
     output::{Capture, Invocation, OutputInspector, Report},
@@ -33,6 +33,7 @@ pub struct Command {
     mounts: Vec<Mount>,
     envs: HashMap<String, String>,
     workdir: Option<String>,
+    context_store: GauntletTemp,
 }
 
 impl Command {
@@ -49,6 +50,7 @@ impl Command {
             mounts: Vec::new(),
             envs: HashMap::new(),
             workdir: None,
+            context_store: gauntlet.tmp.clone(),
         }
     }
 
@@ -127,14 +129,8 @@ impl Command {
         let (report, exit_code) = self.execute();
         match exit_code {
             Some(0) => report,
-            Some(code) => panic!(
-                "Expected command to succeed, but exit code was: {}\n{}",
-                code, report,
-            ),
-            None => panic!(
-                "Expected command to succeed, but process was killed\n{}",
-                report,
-            ),
+            Some(code) => panic!("Expected command to succeed, but exit code was: {code}"),
+            None => panic!("Expected command to succeed, but process was killed"),
         }
     }
 
@@ -142,12 +138,9 @@ impl Command {
     pub fn err(self) -> Report {
         let (report, exit_code) = self.execute();
         match exit_code {
-            Some(0) => panic!("Expected command to fail, but exit code was: 0\n{}", report,),
+            Some(0) => panic!("Expected command to fail, but exit code was: 0"),
             Some(_) => report,
-            None => panic!(
-                "Expected command to fail, but process was killed\n{}",
-                report,
-            ),
+            None => panic!("Expected command to fail, but process was killed"),
         }
     }
 
@@ -157,14 +150,12 @@ impl Command {
         let (report, exit_code) = self.execute();
         match exit_code {
             Some(code) if code != expected => panic!(
-                "Expected command to exit with exit code {}, but exit code was: {}\n{}",
-                expected, code, report,
+                "Expected command to exit with exit code {expected}, but exit code was: {code}"
             ),
             Some(_) => report,
-            None => panic!(
-                "Expected command to exit with exit code {}, but process was killed\n{}",
-                expected, report,
-            ),
+            None => {
+                panic!("Expected command to exit with exit code {expected}, but process was killed")
+            }
         }
     }
 
@@ -257,6 +248,8 @@ impl Command {
                 log: OutputInspector::new("LOG", log_path),
             },
         );
+
+        self.context_store.store_last_report(report.clone());
 
         (report, exit_code)
     }

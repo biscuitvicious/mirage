@@ -120,7 +120,7 @@ impl<'a> OutputContent<'a> {
             loop {
                 let available = reader
                     .fill_buf()
-                    .with_context(|| format!("failed to read from '{:?}'", path))?;
+                    .with_context(|| format!("failed to read from '{}'", path.display()))?;
                 if available.is_empty() {
                     break;
                 }
@@ -392,7 +392,7 @@ impl Display for Report {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "SUB CMD: {}\nCMD:\n  $ {}\n{}{}{}",
+            "SUB CMD: {}\nFULL CMD:\n  $ {}\n{}{}{}",
             self.format_run_sub_cmd(),
             truncate(self.format_command_line(), Self::MAX_CMD_LENGTH, "..."),
             self.capture.stdout,

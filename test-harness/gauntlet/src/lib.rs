@@ -1,7 +1,8 @@
 use std::{
     collections::HashMap,
-    env,
+    env, fmt,
     fs::{create_dir_all, write},
+    io::{self, Write},
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
@@ -71,6 +72,30 @@ impl GauntletEnv {
     }
 }
 
+/// Wrapper around `Box<dyn Write + Send>` that implements `Debug`.
+struct ReportSink(Box<dyn Write + Send>);
+
+impl fmt::Debug for ReportSink {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "ReportSink(..)")
+    }
+}
+
+impl Write for ReportSink {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0.write(buf)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.0.flush()
+    }
+}
+
+impl ReportSink {
+    fn stderr() -> Self {
+        Self(Box::new(io::stderr()))
+    }
+}
+
 #[derive(Debug)]
 struct GauntletTempInner {
     base_dir: BaseDir,
@@ -78,10 +103,20 @@ struct GauntletTempInner {
     tmp_dir: TempDir,
     identity_mnt_dir_name_builder: Mutex<FixedWidthCounter>,
     run_name_builder: Mutex<FixedWidthCounter>,
+    last_report: Mutex<Option<Report>>,
+    report_sink: Mutex<ReportSink>,
 }
 
 impl Drop for GauntletTempInner {
     fn drop(&mut self) {
+        if panicking()
+            && let Some(report) = self.last_report.lock().unwrap().take()
+        {
+            let mut sink = self.report_sink.lock().unwrap();
+            let _ = writeln!(sink, "\n--- Last command context (test panicked) ---");
+            let _ = write!(sink, "{report}"); // swallow errors -- we're already panicking -- it's not the time to fret over minor failures
+        }
+
         if self.keep.load(Ordering::Relaxed) || env::var("KEEP_GAUNTLET_TMP").is_ok() || panicking()
         {
             self.tmp_dir.disable_cleanup(true);
@@ -90,6 +125,10 @@ impl Drop for GauntletTempInner {
                 "\nGauntlet temp dir preserved at: {}",
                 self.base_dir.relativize(self.tmp_dir.path()).display()
             );
+
+            if let Some(report) = self.last_report.lock().unwrap().take() {
+                eprintln!("\n--- Last command output ---\n{report}");
+            }
         }
     }
 }
@@ -126,12 +165,24 @@ impl GauntletTemp {
                 tmp_dir,
                 identity_mnt_dir_name_builder: Mutex::new(identity_mnt_dir_name_builder),
                 run_name_builder: Mutex::new(run_name_builder),
+                last_report: Mutex::new(None),
+                report_sink: Mutex::new(ReportSink::stderr()),
             }),
         })
     }
 
     pub fn keep(&self) {
         self.inner.keep.store(true, Ordering::Relaxed);
+    }
+
+    pub(crate) fn store_last_report(&self, report: Report) {
+        *self.inner.last_report.lock().unwrap() = Some(report);
+    }
+
+    /// Replace the report sink with a custom writer (for testing).
+    #[allow(dead_code)]
+    pub(crate) fn set_report_sink(&self, sink: Box<dyn Write + Send>) {
+        *self.inner.report_sink.lock().unwrap() = ReportSink(sink);
     }
 
     pub fn create_dir(&self, subdir_path: impl AsRef<Path>) -> PathBuf {
@@ -690,7 +741,7 @@ https://dl-cdn.alpinelinux.org/alpine/v3.23/community
     pub fn root(&self) -> PathBuf {
         self.mounts
             .iter()
-            .rfind(|m| m.mount_point == std::path::Path::new("/"))
+            .rfind(|m| m.mount_point == Path::new("/"))
             .map(|m| m.host_path())
             .unwrap_or_else(|| PathBuf::from("/"))
     }
@@ -752,9 +803,7 @@ https://dl-cdn.alpinelinux.org/alpine/v3.23/community
     }
 
     pub fn is_root_jail(&self) -> bool {
-        self.mounts
-            .iter()
-            .any(|m| m.mount_point == std::path::Path::new("/"))
+        self.mounts.iter().any(|m| m.mount_point == Path::new("/"))
     }
 }
 
@@ -774,7 +823,7 @@ impl Runner {
     pub fn root(&self) -> PathBuf {
         self.mounts
             .iter()
-            .rfind(|m| m.mount_point == std::path::Path::new("/"))
+            .rfind(|m| m.mount_point == Path::new("/"))
             .map(|m| m.host_path())
             .unwrap_or_else(|| PathBuf::from("/"))
     }
@@ -836,8 +885,376 @@ impl Runner {
     }
 
     pub fn is_root_jail(&self) -> bool {
-        self.mounts
-            .iter()
-            .any(|m| m.mount_point == std::path::Path::new("/"))
+        self.mounts.iter().any(|m| m.mount_point == Path::new("/"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        cell::Cell,
+        env,
+        fs::write,
+        io, mem,
+        panic::{self, AssertUnwindSafe},
+    };
+
+    use super::{
+        output::{Capture, Invocation, OutputInspector},
+        *,
+    };
+
+    /// A `Write + Send` that writes to a shared buffer, for capturing panic output in tests.
+    #[derive(Clone)]
+    struct SharedBuffer(Arc<Mutex<Vec<u8>>>);
+
+    impl SharedBuffer {
+        fn new() -> Self {
+            Self(Arc::new(Mutex::new(Vec::new())))
+        }
+
+        fn take_output(&self) -> String {
+            let data = mem::take(&mut *self.0.lock().unwrap());
+            String::from_utf8_lossy(&data).into_owned()
+        }
+    }
+
+    impl io::Write for SharedBuffer {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().write(buf)
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn create_test_env() -> GauntletEnv {
+        let tmp: PathBuf = env::temp_dir();
+        GauntletEnv {
+            base_dir: BaseDir::new("/tmp"),
+            tmp_dir: tmp.clone(),
+            mirage_cmd_path: "/usr/bin/echo".into(),
+            scout: Scout::new(&tmp),
+            alpine: Alpine::new(&tmp),
+        }
+    }
+
+    fn create_test_report(exit_code: Option<i32>) -> Report {
+        Report::new(
+            vec![],
+            HashMap::new(),
+            Invocation {
+                bin: "/usr/bin/mirage".into(),
+                args: vec!["-b".into(), "/host:/guest".into()],
+            },
+            "/bin/sh".to_string(),
+            vec!["-ec".to_string(), "echo hello world".to_string()],
+            exit_code,
+            Capture {
+                stdout: OutputInspector::new("OUT", PathBuf::from("/tmp/test.stdout")),
+                stderr: OutputInspector::new("ERR", PathBuf::from("/tmp/test.stderr")),
+                log: OutputInspector::new("LOG", PathBuf::from("/tmp/test.log")),
+            },
+        )
+    }
+
+    /// Holds temp dir alive so the capture files remain readable.
+    struct TestFiles {
+        _tmp_dir: tempfile::TempDir,
+        stdout_path: PathBuf,
+        stderr_path: PathBuf,
+        log_path: PathBuf,
+    }
+
+    fn create_test_files() -> TestFiles {
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let stdout_path = tmp_dir.path().join("stdout");
+        let stderr_path = tmp_dir.path().join("stderr");
+        let log_path = tmp_dir.path().join("log");
+
+        write(&stdout_path, "hello from stdout\n").unwrap();
+        write(&stderr_path, "").unwrap();
+
+        // 50 lines to trigger MultiPage truncation (PAGE_SIZE = 20 → 10 head + 10 tail)
+        let log_content: String = (1..=50).map(|i| format!("log line {:03}\n", i)).collect();
+        write(&log_path, log_content).unwrap();
+
+        TestFiles {
+            _tmp_dir: tmp_dir,
+            stdout_path,
+            stderr_path,
+            log_path,
+        }
+    }
+
+    fn create_test_report_with_files(exit_code: Option<i32>, files: &TestFiles) -> Report {
+        Report::new(
+            vec![],
+            HashMap::new(),
+            Invocation {
+                bin: "/usr/bin/mirage".into(),
+                args: vec!["-b".into(), "/host:/guest".into()],
+            },
+            "/bin/sh".to_string(),
+            vec!["-ec".to_string(), "echo hello world".to_string()],
+            exit_code,
+            Capture {
+                stdout: OutputInspector::new("OUT", files.stdout_path.clone()),
+                stderr: OutputInspector::new("ERR", files.stderr_path.clone()),
+                log: OutputInspector::new("LOG", files.log_path.clone()),
+            },
+        )
+    }
+
+    // ── Panic with report → context is printed ──────────────────────────
+
+    #[test]
+    fn test_explicit_panic_prints_stored_report() {
+        let buffer = SharedBuffer::new();
+        let sink = buffer.clone();
+
+        let result = panic::catch_unwind(AssertUnwindSafe(|| {
+            let tmp = GauntletTemp::new(&create_test_env()).unwrap();
+            tmp.set_report_sink(Box::new(sink));
+            tmp.store_last_report(create_test_report(Some(0)));
+            panic!("explicit panic for testing");
+        }));
+
+        assert!(result.is_err());
+        let output = buffer.take_output();
+        assert!(output.contains("--- Last command context (test panicked) ---"));
+        assert!(output.contains("SUB CMD:"));
+        assert!(output.contains("CMD:"));
+    }
+
+    #[test]
+    #[allow(clippy::assertions_on_constants)]
+    fn test_assert_failure_prints_stored_report() {
+        let buffer = SharedBuffer::new();
+        let sink = buffer.clone();
+
+        let result = panic::catch_unwind(AssertUnwindSafe(|| {
+            let tmp = GauntletTemp::new(&create_test_env()).unwrap();
+            tmp.set_report_sink(Box::new(sink));
+            tmp.store_last_report(create_test_report(Some(1)));
+            assert!(false, "intentional assertion failure");
+        }));
+
+        assert!(result.is_err());
+        let output = buffer.take_output();
+        assert!(output.contains("--- Last command context (test panicked) ---"));
+    }
+
+    #[test]
+    #[allow(clippy::unnecessary_literal_unwrap)]
+    fn test_expect_failure_prints_stored_report() {
+        let buffer = SharedBuffer::new();
+        let sink = buffer.clone();
+
+        let result = panic::catch_unwind(AssertUnwindSafe(|| {
+            let tmp = GauntletTemp::new(&create_test_env()).unwrap();
+            tmp.set_report_sink(Box::new(sink));
+            tmp.store_last_report(create_test_report(Some(1)));
+            let _: &str = None.expect("intentional expect failure");
+        }));
+
+        assert!(result.is_err());
+        let output = buffer.take_output();
+        assert!(output.contains("--- Last command context (test panicked) ---"));
+    }
+
+    // ── No panic or no report → nothing extra printed ───────────────────
+
+    #[test]
+    fn test_panic_without_report_prints_nothing() {
+        let buffer = SharedBuffer::new();
+        let sink = buffer.clone();
+
+        let result = panic::catch_unwind(AssertUnwindSafe(|| {
+            let tmp = GauntletTemp::new(&create_test_env()).unwrap();
+            tmp.set_report_sink(Box::new(sink));
+            // No report stored
+            panic!("intentional panic");
+        }));
+
+        assert!(result.is_err());
+        let output = buffer.take_output();
+        assert!(!output.contains("--- Last command context"));
+    }
+
+    #[test]
+    fn test_normal_drop_does_not_print_report() {
+        let buffer = SharedBuffer::new();
+        let sink = buffer.clone();
+
+        {
+            let tmp = GauntletTemp::new(&create_test_env()).unwrap();
+            tmp.set_report_sink(Box::new(sink));
+            tmp.store_last_report(create_test_report(Some(0)));
+            // Normal drop — no panic
+        }
+
+        let output = buffer.take_output();
+        assert!(
+            !output.contains("--- Last command context"),
+            "Report should NOT be printed on normal drop"
+        );
+    }
+
+    // ── Temp dir preservation on panic ──────────────────────────────────
+
+    #[test]
+    fn test_panic_preserves_temp_dir() {
+        let buffer = SharedBuffer::new();
+        let sink = buffer.clone();
+        let preserved_path: Cell<Option<PathBuf>> = Cell::new(None);
+
+        let result = panic::catch_unwind(AssertUnwindSafe(|| {
+            let tmp = GauntletTemp::new(&create_test_env()).unwrap();
+            tmp.set_report_sink(Box::new(sink));
+            tmp.store_last_report(create_test_report(Some(0)));
+            preserved_path.set(Some(tmp.inner.tmp_dir.path().to_path_buf()));
+            panic!("intentional panic");
+        }));
+
+        assert!(result.is_err());
+        let path = preserved_path.take().unwrap();
+        assert!(
+            path.exists(),
+            "Temp dir should be preserved on panic: {}",
+            path.display()
+        );
+    }
+
+    #[test]
+    fn test_normal_drop_cleans_up_temp_dir() {
+        let preserved_path: Cell<Option<PathBuf>> = Cell::new(None);
+
+        {
+            let tmp = GauntletTemp::new(&create_test_env()).unwrap();
+            preserved_path.set(Some(tmp.inner.tmp_dir.path().to_path_buf()));
+            // Normal drop — no panic, no keep
+        }
+
+        let path = preserved_path.take().unwrap();
+        assert!(
+            !path.exists(),
+            "Temp dir should be cleaned up on normal drop: {}",
+            path.display()
+        );
+    }
+
+    // ── Output format: exact full-output comparison ─────────────────────
+
+    /// Exact full-output comparison with exit code 0.
+    #[test]
+    fn test_panic_report_exact_output_exit_0() {
+        let files = create_test_files();
+        let buffer = SharedBuffer::new();
+        let sink = buffer.clone();
+
+        let result = panic::catch_unwind(AssertUnwindSafe(|| {
+            let tmp = GauntletTemp::new(&create_test_env()).unwrap();
+            tmp.set_report_sink(Box::new(sink));
+            tmp.store_last_report(create_test_report_with_files(Some(0), &files));
+            panic!("intentional panic");
+        }));
+
+        assert!(result.is_err());
+        let output = buffer.take_output();
+
+        // Run with --nocapture to see actual output if this assertion fails
+        let log_path = files.log_path.display();
+        let expected = format!(
+            r#"
+--- Last command context (test panicked) ---
+SUB CMD: /bin/sh -ec 'echo hello world' # -> exit: 0
+FULL CMD:
+  $  mirage -b /host:/guest
+OUT: <1 line>: hello from stdout
+ERR: <empty>
+LOG: <50 lines>:
+  > log line 001
+  > log line 002
+  > log line 003
+  > log line 004
+  > log line 005
+  > log line 006
+  > log line 007
+  > log line 008
+  > log line 009
+  > log line 010
+----------------------------------------8<----------------------------------------
+... 30 lines omitted, see: {log_path}
+----------------------------------------8<----------------------------------------
+  > log line 041
+  > log line 042
+  > log line 043
+  > log line 044
+  > log line 045
+  > log line 046
+  > log line 047
+  > log line 048
+  > log line 049
+  > log line 050
+"#
+        );
+        assert_eq!(output, expected);
+    }
+
+    /// Exact full-output comparison with exit code 42.
+    #[test]
+    fn test_panic_report_exact_output_exit_42() {
+        let files = create_test_files();
+        let buffer = SharedBuffer::new();
+        let sink = buffer.clone();
+
+        let result = panic::catch_unwind(AssertUnwindSafe(|| {
+            let tmp = GauntletTemp::new(&create_test_env()).unwrap();
+            tmp.set_report_sink(Box::new(sink));
+            tmp.store_last_report(create_test_report_with_files(Some(42), &files));
+            panic!("intentional panic");
+        }));
+
+        assert!(result.is_err());
+        let output = buffer.take_output();
+
+        // Run with --nocapture to see actual output if this assertion fails
+        let log_path = files.log_path.display();
+        let expected = format!(
+            r#"
+--- Last command context (test panicked) ---
+SUB CMD: /bin/sh -ec 'echo hello world' # -> exit: 42
+FULL CMD:
+  $  mirage -b /host:/guest
+OUT: <1 line>: hello from stdout
+ERR: <empty>
+LOG: <50 lines>:
+  > log line 001
+  > log line 002
+  > log line 003
+  > log line 004
+  > log line 005
+  > log line 006
+  > log line 007
+  > log line 008
+  > log line 009
+  > log line 010
+----------------------------------------8<----------------------------------------
+... 30 lines omitted, see: {log_path}
+----------------------------------------8<----------------------------------------
+  > log line 041
+  > log line 042
+  > log line 043
+  > log line 044
+  > log line 045
+  > log line 046
+  > log line 047
+  > log line 048
+  > log line 049
+  > log line 050
+"#
+        );
+        assert_eq!(output, expected);
     }
 }
