@@ -32,30 +32,28 @@ while [[ $# -gt 0 ]]; do
             shift
             ;;
         *)
-            # Ignore unknown flags or legacy positional args
-            shift
+            echo "Unknown flag: $1" >&2
+            exit 1
             ;;
     esac
 done
 
 
-# 1. Format handling
+# 1. Format checking
 echo "============> FORMAT <============"
 
 if [ "$fmt_mode" == "fix" ]; then
-    cargo fmt --all
-fi
-
-if [ "$fmt_mode" == "no" ]; then
+    cargo fmt --all -- --check || cargo fmt --all
+elif [ "$fmt_mode" == "no" ]; then
     cargo fmt --all -- --check || true
 else
     cargo fmt --all -- --check
 fi
 
-echo "============> FORMAT: OK! <============"
+echo "============> FORMAT: DONE! <============"
 
 
-# 2. Clippy handling
+# 2. Clippy checking
 echo "============> CLIPPY (ALL TARGETS) <============"
 
 # Shared target list for clippy checks
@@ -66,26 +64,22 @@ TARGETS=(
     --target aarch64-linux-android
 )
 
-if [ "$clippy_mode" == "fix" ]; then
-    cargo clippy --fix --allow-dirty \
-        --workspace \
-        "${TARGETS[@]}" \
-        -- -D warnings
-fi
-
-if [ "$clippy_mode" == "no" ]; then
-    # Run without -D warnings and use || true so it doesn't halt the script
+check_clippy() {
     cargo clippy --no-deps \
         --all-targets \
         --workspace \
-        "${TARGETS[@]}" || true
+        "${TARGETS[@]}" \
+        -- -D warnings
+}
+
+if [ "$clippy_mode" == "fix" ]; then
+    check_clippy || cargo clippy --fix --allow-dirty --workspace && check_clippy
+elif [ "$clippy_mode" == "no" ]; then
+    # Run with || true so failures don't halt the script
+    check_clippy || true
 else
     # Default: check and fail on warnings
-    cargo clippy --no-deps \
-        --all-targets \
-        --workspace \
-        "${TARGETS[@]}" \
-        -- -D warnings
+    check_clippy
 fi
 
 echo "============> CLIPPY: OK! <============"
