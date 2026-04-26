@@ -10,7 +10,7 @@ use anyhow::{Context, Result, format_err};
 use tempfile::{NamedTempFile, TempPath};
 
 use crate::args::IntoArgs;
-use crate::{Command, Frozen, Gauntlet, Mount, MountImplementation, MountMode};
+use crate::{Command, Mount, MountImplementation, MountMode, Runner};
 
 // Automatically embedded binary from the build script.
 const SCOUT_BYTES: &[u8] = include_bytes!(env!("SCOUT_BIN_PATH"));
@@ -41,7 +41,7 @@ impl Scout {
         }
     }
 
-    pub fn scout(&self, gauntlet: &Gauntlet<'_, Frozen>, args: impl IntoArgs) -> Command {
+    pub fn scout(&self, gauntlet: &Runner, args: impl IntoArgs) -> Command {
         let mut cmd = Command::cmd_with_args(gauntlet, self.guest_cmd.to_string_lossy(), args);
         cmd = cmd.mount(self.mount());
         cmd

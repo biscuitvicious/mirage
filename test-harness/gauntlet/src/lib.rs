@@ -1,4 +1,19 @@
-pub use alpine::{Alpine, AlpineTar};
+use std::{
+    collections::HashMap,
+    env,
+    fs::{create_dir_all, write},
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread::panicking,
+};
+
+use anyhow::{Context, Result};
+use tempfile::TempDir;
+
+pub use alpine::{ALPINE_TAR_PATH, Alpine, AlpineTar};
 pub use args::{ArgsExt, IntoArgs, NoArgs, SplitArgs};
 pub use command::Command;
 pub use mount::{
@@ -9,20 +24,6 @@ pub use output::{Capture, Invocation, OutputCheck, OutputContent, OutputInspecto
 pub use scout::Scout;
 pub use util::FixedWidthCounter;
 
-use anyhow::{Context, Result};
-use std::{
-    cell::RefCell,
-    collections::HashMap,
-    env,
-    fs::{create_dir_all, write},
-    marker::PhantomData,
-    path::{Path, PathBuf},
-    thread::panicking,
-};
-use tempfile::TempDir;
-
-use crate::alpine::ALPINE_TAR_PATH;
-
 pub mod alpine;
 pub mod args;
 pub mod command;
@@ -31,9 +32,6 @@ pub mod mount;
 pub mod output;
 pub mod scout;
 pub mod util;
-
-pub struct Template;
-pub struct Frozen;
 
 #[derive(Debug, Clone)]
 pub struct BaseDir {
@@ -74,17 +72,18 @@ impl GauntletEnv {
 }
 
 #[derive(Debug)]
-pub struct GauntletTemp {
+struct GauntletTempInner {
     base_dir: BaseDir,
-    keep: bool,
+    keep: AtomicBool,
     tmp_dir: TempDir,
-    identity_mnt_dir_name_builder: FixedWidthCounter,
-    run_name_builder: RefCell<FixedWidthCounter>,
+    identity_mnt_dir_name_builder: Mutex<FixedWidthCounter>,
+    run_name_builder: Mutex<FixedWidthCounter>,
 }
 
-impl Drop for GauntletTemp {
+impl Drop for GauntletTempInner {
     fn drop(&mut self) {
-        if self.keep || env::var("KEEP_GAUNTLET_TMP").is_ok() || panicking() {
+        if self.keep.load(Ordering::Relaxed) || env::var("KEEP_GAUNTLET_TMP").is_ok() || panicking()
+        {
             self.tmp_dir.disable_cleanup(true);
 
             eprintln!(
@@ -93,6 +92,11 @@ impl Drop for GauntletTemp {
             );
         }
     }
+}
+
+#[derive(Clone, Debug)]
+pub struct GauntletTemp {
+    inner: Arc<GauntletTempInner>,
 }
 
 impl GauntletTemp {
@@ -109,34 +113,36 @@ impl GauntletTemp {
                 format!("Failed to create temp dir in '{}'", &env.tmp_dir.display())
             })?;
 
-        let run_name_builder = FixedWidthCounter::new("run", "", 3);
+        let run_name_builder = FixedWidthCounter::new("run", "", 2);
 
-        let identity_mnt_dir_name_builder = FixedWidthCounter::new("identity", "", 3);
+        let identity_mnt_dir_name_builder = FixedWidthCounter::new("identity", "", 2);
 
         // FIXME: the idea was to relativize(tmp_dir.path()) for cleaner diagnostic output,
         // FIXME: but relative paths in mirage mount specs don't currently work
         Ok(Self {
-            base_dir: env.base_dir.clone(),
-            keep: false,
-            tmp_dir,
-            identity_mnt_dir_name_builder,
-            run_name_builder: RefCell::new(run_name_builder),
+            inner: Arc::new(GauntletTempInner {
+                base_dir: env.base_dir.clone(),
+                keep: AtomicBool::new(false),
+                tmp_dir,
+                identity_mnt_dir_name_builder: Mutex::new(identity_mnt_dir_name_builder),
+                run_name_builder: Mutex::new(run_name_builder),
+            }),
         })
     }
 
-    pub fn keep(&mut self) {
-        self.keep = true;
+    pub fn keep(&self) {
+        self.inner.keep.store(true, Ordering::Relaxed);
     }
 
     pub fn create_dir(&self, subdir_path: impl AsRef<Path>) -> PathBuf {
-        let path = self.tmp_dir.path().join(subdir_path.as_ref());
+        let path = self.inner.tmp_dir.path().join(subdir_path.as_ref());
 
         create_dir_all(&path)
             .with_context(|| {
                 format!(
                     "Failed to create subdir '{}' in tmp dir '{}'",
                     subdir_path.as_ref().display(),
-                    self.tmp_dir.path().display()
+                    self.inner.tmp_dir.path().display()
                 )
             })
             .unwrap();
@@ -159,32 +165,46 @@ impl GauntletTemp {
         self.create_mnt_dir(&tmp_dir_name)
     }
 
-    fn create_identity_mnt_dir(&mut self) -> PathBuf {
-        self.create_mnt_dir(self.identity_mnt_dir_name_builder.next())
+    fn create_identity_mnt_dir(&self) -> PathBuf {
+        self.create_mnt_dir(
+            self.inner
+                .identity_mnt_dir_name_builder
+                .lock()
+                .unwrap()
+                .next(),
+        )
     }
 
     fn run_file_base_path(&self) -> PathBuf {
         let path = self
+            .inner
             .tmp_dir
             .path()
-            .join(self.run_name_builder.borrow_mut().next());
+            .join(self.inner.run_name_builder.lock().unwrap().next());
 
-        self.base_dir.relativize(path)
+        self.inner.base_dir.relativize(path)
     }
 }
 
 #[derive(Debug)]
-pub struct Gauntlet<'a, State = Template> {
+pub struct Gauntlet {
     pub mounts: Vec<Mount>,
     pub tmp: GauntletTemp,
-    pub env: &'a GauntletEnv,
+    pub env: &'static GauntletEnv,
     pub envs: HashMap<String, String>,
     pub workdir: Option<String>,
-    _state: PhantomData<State>,
 }
 
-impl<'a> Gauntlet<'a, Template> {
-    pub fn new(env: &'a GauntletEnv) -> Self {
+pub struct Runner {
+    pub mounts: Vec<Mount>,
+    pub tmp: GauntletTemp,
+    pub env: &'static GauntletEnv,
+    pub envs: HashMap<String, String>,
+    pub workdir: Option<String>,
+}
+
+impl Gauntlet {
+    pub fn new(env: &'static GauntletEnv) -> Self {
         let tmp = GauntletTemp::new(env)
             .with_context(|| {
                 format!(
@@ -200,56 +220,72 @@ impl<'a> Gauntlet<'a, Template> {
             env,
             envs: HashMap::new(),
             workdir: None,
-            _state: PhantomData,
         }
     }
 
-    pub fn without_seccomp(self) -> Self {
+    fn clone_with(&self, mounts: Vec<Mount>) -> Self {
+        Self {
+            mounts,
+            tmp: self.tmp.clone(),
+            env: self.env,
+            envs: self.envs.clone(),
+            workdir: self.workdir.clone(),
+        }
+    }
+
+    pub fn bpf_off(&self) -> Self {
         self.with_env("MIRAGE_SECCOMP", "0")
     }
 
-    fn with_env(mut self, k: impl Into<String>, v: impl Into<String>) -> Self {
-        self.envs.insert(k.into(), v.into());
-        self
+    fn with_env(&self, k: impl Into<String>, v: impl Into<String>) -> Self {
+        let mut g = self.clone_with(self.mounts.clone());
+        g.envs.insert(k.into(), v.into());
+        g
     }
 
-    pub fn host_passthru(env: &'a GauntletEnv) -> Self {
+    pub fn host_passthru(env: &'static GauntletEnv) -> Self {
         Self::new(env).with_host_passthrough_root()
     }
 
-    pub fn host_bind(env: &'a GauntletEnv) -> Self {
+    pub fn host_bind(env: &'static GauntletEnv) -> Self {
         Self::new(env).with_host_identity_root()
     }
 
-    pub fn host_overlay(env: &'a GauntletEnv) -> Self {
+    pub fn host_overlay(env: &'static GauntletEnv) -> Self {
         Self::new(env).with_host_overlay_root()
     }
 
-    pub fn alpine_bind(env: &'a GauntletEnv) -> Self {
+    pub fn alpine_bind(env: &'static GauntletEnv) -> Self {
         Self::new(env).with_alpine_bind_root()
     }
 
-    pub fn alpine_bind_rw(env: &'a GauntletEnv) -> Self {
+    pub fn alpine_bind_rw(env: &'static GauntletEnv) -> Self {
         Self::new(env).with_alpine_bind_rw_root()
     }
 
-    pub fn alpine_overlay(env: &'a GauntletEnv) -> Self {
+    pub fn alpine_overlay(env: &'static GauntletEnv) -> Self {
         Self::new(env).with_alpine_overlay_root()
     }
 
-    pub fn with_keep_tmp_dir(mut self) -> Self {
+    pub fn with_keep_tmp_dir(&self) -> Self {
         self.tmp.keep();
-        self
+        self.clone_with(self.mounts.clone())
     }
 
-    pub fn with_workdir(mut self, dir: impl Into<String>) -> Self {
-        self.workdir = Some(dir.into());
-        self
+    pub fn with_workdir(&self, dir: impl Into<String>) -> Self {
+        Self {
+            mounts: self.mounts.clone(),
+            tmp: self.tmp.clone(),
+            env: self.env,
+            envs: self.envs.clone(),
+            workdir: Some(dir.into()),
+        }
     }
 
-    fn add_root_jail_system_mounts(&mut self) {
+    fn add_root_jail_system_mounts(&self) -> Vec<Mount> {
+        let mut mounts = self.mounts.clone();
         for sys_mnt in ["/proc", "/dev", "/sys"] {
-            self.mounts.push(Mount {
+            mounts.push(Mount {
                 mount_point: PathBuf::from(sys_mnt),
                 implementation: MountImplementation::Identity {
                     mode: MountMode::DefaultReadWrite,
@@ -258,33 +294,40 @@ impl<'a> Gauntlet<'a, Template> {
         }
 
         let tmp_host_path = self.tmp.create_mnt_pt_dir("/tmp", "bind");
-        self.mounts.push(Mount {
+        mounts.push(Mount {
             mount_point: PathBuf::from("/tmp"),
             implementation: MountImplementation::Bind {
                 path: tmp_host_path,
                 mode: MountMode::DefaultReadWrite,
             },
         });
+        mounts
     }
 
-    pub fn with_host_passthrough_root(mut self) -> Self {
-        self.add_root_jail_system_mounts();
-        self
+    pub fn with_host_passthrough_root(&self) -> Self {
+        self.clone_with(self.add_root_jail_system_mounts())
     }
 
-    pub fn with_host_identity_root(mut self) -> Self {
-        self.mounts.push(Mount {
+    pub fn with_host_identity_root(&self) -> Self {
+        let mut mounts = self.mounts.clone();
+        mounts.push(Mount {
             mount_point: PathBuf::from("/"),
             implementation: MountImplementation::Identity {
                 mode: MountMode::ReadOnly,
             },
         });
-
-        self.add_root_jail_system_mounts();
-        self
+        let mut g = Self {
+            mounts,
+            tmp: self.tmp.clone(),
+            env: self.env,
+            envs: self.envs.clone(),
+            workdir: self.workdir.clone(),
+        };
+        g.mounts = g.add_root_jail_system_mounts();
+        g
     }
 
-    pub fn with_host_overlay_root(mut self) -> Self {
+    pub fn with_host_overlay_root(&self) -> Self {
         let parent_dir = self.tmp.create_mnt_dir("host-overlay");
 
         let create_overlay_dir = |dir_name| {
@@ -304,7 +347,8 @@ impl<'a> Gauntlet<'a, Template> {
             path
         };
 
-        self.mounts.push(Mount {
+        let mut mounts = self.mounts.clone();
+        mounts.push(Mount {
             mount_point: PathBuf::from("/"),
             implementation: MountImplementation::Overlay {
                 layers: vec![
@@ -322,25 +366,38 @@ impl<'a> Gauntlet<'a, Template> {
             },
         });
 
-        self.add_root_jail_system_mounts();
-
-        self
+        let mut g = Self {
+            mounts,
+            tmp: self.tmp.clone(),
+            env: self.env,
+            envs: self.envs.clone(),
+            workdir: self.workdir.clone(),
+        };
+        g.mounts = g.add_root_jail_system_mounts();
+        g
     }
 
-    pub fn with_alpine_bind_root(mut self) -> Self {
-        self.mounts.push(Mount {
+    pub fn with_alpine_bind_root(&self) -> Self {
+        let mut mounts = self.mounts.clone();
+        mounts.push(Mount {
             mount_point: PathBuf::from("/"),
             implementation: MountImplementation::Bind {
                 path: self.alpine_root_dir(),
                 mode: MountMode::ReadOnly,
             },
         });
-
-        self.add_root_jail_system_mounts();
-        self
+        let mut g = Self {
+            mounts,
+            tmp: self.tmp.clone(),
+            env: self.env,
+            envs: self.envs.clone(),
+            workdir: self.workdir.clone(),
+        };
+        g.mounts = g.add_root_jail_system_mounts();
+        g
     }
 
-    pub fn with_alpine_bind_rw_root(mut self) -> Self {
+    pub fn with_alpine_bind_rw_root(&self) -> Self {
         let alpine_root_dir = self.tmp.create_dir("alpine");
 
         let alpine_tar = AlpineTar::new(ALPINE_TAR_PATH);
@@ -352,7 +409,8 @@ impl<'a> Gauntlet<'a, Template> {
             )
         });
 
-        self.mounts.push(Mount {
+        let mut mounts = self.mounts.clone();
+        mounts.push(Mount {
             mount_point: PathBuf::from("/"),
             implementation: MountImplementation::Bind {
                 path: alpine_root_dir.clone(),
@@ -360,14 +418,20 @@ impl<'a> Gauntlet<'a, Template> {
             },
         });
 
-        self.config_alpine(&alpine_root_dir)
+        let mut g = Self {
+            mounts,
+            tmp: self.tmp.clone(),
+            env: self.env,
+            envs: self.envs.clone(),
+            workdir: self.workdir.clone(),
+        };
+        g.config_alpine(&alpine_root_dir)
             .expect("Should configure Alpine");
-
-        self.add_root_jail_system_mounts();
-        self
+        g.mounts = g.add_root_jail_system_mounts();
+        g
     }
 
-    pub fn with_alpine_overlay_root(mut self) -> Self {
+    pub fn with_alpine_overlay_root(&self) -> Self {
         let parent_dir = self.tmp.create_mnt_dir("alpine");
 
         let create_overlay_dir = |dir_name| {
@@ -389,7 +453,8 @@ impl<'a> Gauntlet<'a, Template> {
 
         let alpine_upper_dir = create_overlay_dir("upper");
 
-        self.mounts.push(Mount {
+        let mut mounts = self.mounts.clone();
+        mounts.push(Mount {
             mount_point: PathBuf::from("/"),
             implementation: MountImplementation::Overlay {
                 layers: vec![
@@ -407,12 +472,17 @@ impl<'a> Gauntlet<'a, Template> {
             },
         });
 
-        self.config_alpine(&alpine_upper_dir)
+        let mut g = Self {
+            mounts,
+            tmp: self.tmp.clone(),
+            env: self.env,
+            envs: self.envs.clone(),
+            workdir: self.workdir.clone(),
+        };
+        g.config_alpine(&alpine_upper_dir)
             .expect("Should configure Alpine");
-
-        self.add_root_jail_system_mounts();
-
-        self
+        g.mounts = g.add_root_jail_system_mounts();
+        g
     }
 
     fn config_alpine(&self, alpine_root_dir: impl AsRef<Path>) -> anyhow::Result<()> {
@@ -442,7 +512,7 @@ https://dl-cdn.alpinelinux.org/alpine/v3.23/community
         Ok(())
     }
 
-    pub fn with_basic_tmp_overlay_mount<F>(self, mount_point: &str, init: F) -> Self
+    pub fn with_basic_tmp_overlay_mount<F>(&self, mount_point: &str, init: F) -> Self
     where
         F: FnOnce(&OverlayInspector) -> anyhow::Result<()>,
     {
@@ -455,7 +525,7 @@ https://dl-cdn.alpinelinux.org/alpine/v3.23/community
     }
 
     pub fn with_tmp_overlay_mount<F>(
-        mut self,
+        &self,
         mount_point: &str,
         tmp_layers: &[AutoTmpOverlayLayerSpec],
         init: F,
@@ -528,18 +598,19 @@ https://dl-cdn.alpinelinux.org/alpine/v3.23/community
             )
         });
 
-        self.mounts.push(Mount {
+        let mut mounts = self.mounts.clone();
+        mounts.push(Mount {
             mount_point: PathBuf::from(mount_point),
             implementation: MountImplementation::Overlay {
                 layers: mount_layers.to_owned(),
             },
         });
 
-        self
+        self.clone_with(mounts)
     }
 
     pub fn with_tmp_bind_mount<F>(
-        self,
+        &self,
         mount_point: impl AsRef<str>,
         mode: MountMode,
         init: F,
@@ -557,12 +628,13 @@ https://dl-cdn.alpinelinux.org/alpine/v3.23/community
     }
 
     pub fn with_bind_mount(
-        mut self,
+        &self,
         mount_point: impl AsRef<Path>,
         path: impl AsRef<Path>,
         mode: MountMode,
     ) -> Self {
-        self.mounts.push(Mount {
+        let mut mounts = self.mounts.clone();
+        mounts.push(Mount {
             mount_point: mount_point.as_ref().to_owned(),
             implementation: MountImplementation::Bind {
                 path: path.as_ref().to_owned(),
@@ -570,30 +642,32 @@ https://dl-cdn.alpinelinux.org/alpine/v3.23/community
             },
         });
 
-        self
+        self.clone_with(mounts)
     }
 
     /// Creates a temp directory on the host filesystem and identity-mounts it.
     /// Returns the host path to the created directory.
     /// This is useful for testing transparent fallback behavior.
-    pub fn with_tmp_identity_mount(mut self, mode: MountMode) -> (Self, PathBuf) {
+    pub fn with_tmp_identity_mount(&self, mode: MountMode) -> (Self, PathBuf) {
         let path = self.tmp.create_identity_mnt_dir();
 
-        self.mounts.push(Mount {
+        let mut mounts = self.mounts.clone();
+        mounts.push(Mount {
             mount_point: path.clone(),
             implementation: MountImplementation::Identity { mode },
         });
 
-        (self, path)
+        (self.clone_with(mounts), path)
     }
 
-    pub fn with_identity_mount(mut self, path: impl AsRef<Path>, mode: MountMode) -> Self {
-        self.mounts.push(Mount {
+    pub fn with_identity_mount(&self, path: impl AsRef<Path>, mode: MountMode) -> Self {
+        let mut mounts = self.mounts.clone();
+        mounts.push(Mount {
             mount_point: path.as_ref().to_path_buf(),
             implementation: MountImplementation::Identity { mode },
         });
 
-        self
+        self.clone_with(mounts)
     }
 
     fn alpine_root_dir(&self) -> PathBuf {
@@ -603,30 +677,88 @@ https://dl-cdn.alpinelinux.org/alpine/v3.23/community
             .expect("Should have an Alpine root dir")
     }
 
-    pub fn freeze(self) -> Gauntlet<'a, Frozen> {
-        Gauntlet {
-            mounts: self.mounts,
-            tmp: self.tmp,
+    pub fn runner(&self) -> Runner {
+        Runner {
+            mounts: self.mounts.clone(),
+            tmp: self.tmp.clone(),
             env: self.env,
-            envs: self.envs,
-            workdir: self.workdir,
-            _state: PhantomData,
+            envs: self.envs.clone(),
+            workdir: self.workdir.clone(),
         }
+    }
+
+    pub fn root(&self) -> PathBuf {
+        self.mounts
+            .iter()
+            .rfind(|m| m.mount_point == std::path::Path::new("/"))
+            .map(|m| m.host_path())
+            .unwrap_or_else(|| PathBuf::from("/"))
+    }
+
+    pub fn overlay(&self, mount_point: &str) -> OverlayInspector {
+        let mount = self.mount(mount_point);
+
+        let MountImplementation::Overlay { layers } = &mount.implementation else {
+            panic!(
+                "Expected an overlay mount at '{}', but was a: {:?}",
+                mount_point, mount.implementation
+            );
+        };
+
+        OverlayInspector::new(layers.clone())
+    }
+
+    pub fn lower(&self, mount_point: &str, path: &str) -> PathBuf {
+        self.overlay(mount_point).lower(path)
+    }
+
+    pub fn upper(&self, mount_point: &str, path: &str) -> PathBuf {
+        self.overlay(mount_point).upper(path)
+    }
+
+    pub fn bind(&self, mount_point: &str) -> PathBuf {
+        let mount = self.mount(mount_point);
+
+        let MountImplementation::Bind { path, .. } = &mount.implementation else {
+            panic!(
+                "Expected a bind mount at '{}', but was a: {:?}",
+                mount_point, mount.implementation
+            );
+        };
+
+        path.clone()
+    }
+
+    pub fn identity(&self, mount_point: &str) -> PathBuf {
+        let mount = self.mount(mount_point);
+
+        let MountImplementation::Identity { .. } = &mount.implementation else {
+            panic!(
+                "Expected an identity mount at '{}', but was a: {:?}",
+                mount_point, mount.implementation
+            );
+        };
+
+        mount.mount_point.clone()
+    }
+
+    pub fn mount(&self, mount_point: &str) -> &Mount {
+        let mount_point = Path::new(mount_point);
+
+        self.mounts
+            .iter()
+            .rfind(|mnt| mnt.mount_point == mount_point)
+            .unwrap_or_else(|| panic!("Failed to find mount at: '{}'", mount_point.display()))
+    }
+
+    pub fn is_root_jail(&self) -> bool {
+        self.mounts
+            .iter()
+            .any(|m| m.mount_point == std::path::Path::new("/"))
     }
 }
 
-impl<'a> Gauntlet<'a, Frozen> {
-    pub fn thaw(self) -> Gauntlet<'a, Template> {
-        Gauntlet {
-            mounts: self.mounts,
-            tmp: self.tmp,
-            env: self.env,
-            envs: self.envs,
-            workdir: self.workdir,
-            _state: PhantomData,
-        }
-    }
-
+impl Runner {
     pub fn sh(&self, script: impl AsRef<str>) -> Command {
         Command::sh(self, script)
     }
@@ -638,9 +770,7 @@ impl<'a> Gauntlet<'a, Frozen> {
     pub fn scout(&self, args: impl IntoArgs) -> Command {
         self.env.scout.scout(self, args)
     }
-}
 
-impl<State> Gauntlet<'_, State> {
     pub fn root(&self) -> PathBuf {
         self.mounts
             .iter()

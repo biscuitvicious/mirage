@@ -103,7 +103,43 @@ Benchmark tests live in `tests/e2e_bench.rs` and are tagged `#[ignore = "benchma
   - Timings are printed via `.print_timings()` on the result inspector and appear in the test output.
 
 #### Gauntlet E2E Harness
-Generates 10 variants per test (host_passthru, host_bind, host_overlay, alpine_bind, alpine_overlay × seccomp and no-seccomp variants).
+
+Immutable builder pattern: `Gauntlet` (configuration) → `.runner()` → `Runner` (execution). Builder methods take `&self` and return a new `Gauntlet`, keeping the original alive and preserving the temp dir via `Arc<GauntletTemp>`.
+
+- **Configuration**: `with_basic_tmp_overlay_mount`, `with_bind_mount`, `with_tmp_identity_mount`, `with_workdir`, `bpf_off`, `with_env` (all take `&self`, return new `Gauntlet`)
+- **Execution**: `runner.sh("script")`, `runner.cmd("/bin/ls")`, `runner.scout(args)`
+- **Inspection**: `overlay()`, `lower()`, `upper()`, `bind()`, `root()` (available on both `Gauntlet` and `Runner`)
+
+Generates 10 variants per test (host_passthru, host_bind, host_overlay, alpine_bind, alpine_overlay × seccomp and no-seccomp variants). Setup via macros:
+
+```rust
+define_gauntlet_env!();
+define_gauntlet_test_template!();
+```
+
+`Command` is `#[must_use]` — execution and validation happen in a single `.ok()` / `.err()` / `.exit(n)` call. No `.run()` escape hatch. All validation methods use `#[track_caller]` so panics point to the test line, not harness internals.
+
+#### IntoArgs + ArgsExt
+
+`Command` and `Runner::scout()` accept `impl IntoArgs`:
+
+- `["arg1", "arg2"]` — array, each element is one arg
+- `"arg1 arg2".args()` — explicit whitespace split (via sealed `ArgsExt` trait on `&str`/`String`)
+- `vec!["a", "b"]` — for dynamically built args
+- `NoArgs` — explicit zero-args marker
+
+No implicit string-to-args conversion — splitting must be explicitly opted into via `.args()`.
+
+#### Report + Capture
+
+`Report` is returned by `.ok()` / `.err()` / `.exit(n)` and provides chainable inspection:
+
+- `report.stdout(|o| o.contains("expected"))` — closure-based output validation
+- `report.stderr(|e| ...)` / `report.log(|l| ...)` — same for stderr and log
+- `report.contains("text")` — checks both stdout and stderr
+- `report.overlay("/work", |o| { ... })` — inspect overlay filesystem
+- `report.capture.stdout.line()` — direct field access for ad-hoc inspection
+- `report.capture.stdout.single_match_single_capture(r"FD: (\d+)")` — regex capture
 
 #### Gauntlet Tmp Dirs
 Each test run creates a timestamped temp directory under `CARGO_TARGET_TMPDIR` (typically `target/tmp/` for the test target), e.g.:
@@ -128,9 +164,9 @@ Tmp dirs are deleted on test exit unless you call `gauntlet.with_keep_tmp_dir()`
 #### Logs and Debug Output
   - Log level defaults to `info` inside the gauntlet harness. To raise it: `RUST_LOG=debug cargo test --test e2e_gauntlet`.
   - `RUST_LOG=trace` gives full syscall-level tracing — very verbose.
-  - Each Gauntlet run() invocation writes its log to `run-NNN.log` inside the gauntlet tmp dir. The path is printed in test failure output.
+  - Each Gauntlet runner() invocation writes its log to `run-NNN.log` inside the gauntlet tmp dir. The path is printed in test failure output.
   - `run-NNN.stdout` and `run-NNN.stderr` (also in the Gauntlet tmp dir) capture the guest process output for every invocation.
-  - The full mirage command line (binary + all `-b` mount args) is included in failure output via `CommandResultInspector`.
+  - The full mirage command line (binary + all `-b` mount args) is included in failure output via `Report`.
   - `RUST_BACKTRACE=1` is always set by the harness; set `RUST_BACKTRACE=full` in your shell for full backtraces.
   - To write logs to a custom file instead: `MIRAGE_LOG_FILE=/tmp/mirage.log cargo test ...`.
   - To disable seccomp for an entire test run: `MIRAGE_SECCOMP=0 cargo test ...`.

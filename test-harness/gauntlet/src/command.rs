@@ -13,7 +13,7 @@ use duct::cmd;
 use os_pipe::pipe;
 
 use crate::{
-    Frozen, Gauntlet,
+    Runner,
     args::IntoArgs,
     mount::Mount,
     output::{Capture, Invocation, OutputInspector, Report},
@@ -36,11 +36,7 @@ pub struct Command {
 }
 
 impl Command {
-    pub fn from_gauntlet(
-        gauntlet: &Gauntlet<'_, Frozen>,
-        program: String,
-        args: Vec<String>,
-    ) -> Self {
+    pub fn from_gauntlet(gauntlet: &Runner, program: String, args: Vec<String>) -> Self {
         Self {
             run_file_base_path: gauntlet.tmp.run_file_base_path(),
             mirage_cmd_path: gauntlet.env.mirage_cmd_path.clone(),
@@ -56,7 +52,7 @@ impl Command {
         }
     }
 
-    pub fn sh(gauntlet: &Gauntlet<'_, Frozen>, script: impl AsRef<str>) -> Self {
+    pub fn sh(gauntlet: &Runner, script: impl AsRef<str>) -> Self {
         Self::from_gauntlet(
             gauntlet,
             "/bin/sh".to_string(),
@@ -64,15 +60,11 @@ impl Command {
         )
     }
 
-    pub fn cmd(gauntlet: &Gauntlet<'_, Frozen>, program: impl AsRef<str>) -> Self {
+    pub fn cmd(gauntlet: &Runner, program: impl AsRef<str>) -> Self {
         Self::from_gauntlet(gauntlet, program.as_ref().to_string(), Vec::new())
     }
 
-    pub fn cmd_with_args(
-        gauntlet: &Gauntlet<'_, Frozen>,
-        program: impl AsRef<str>,
-        args: impl IntoArgs,
-    ) -> Self {
+    pub fn cmd_with_args(gauntlet: &Runner, program: impl AsRef<str>, args: impl IntoArgs) -> Self {
         Self::from_gauntlet(gauntlet, program.as_ref().to_string(), args.into_args())
     }
 
@@ -121,7 +113,7 @@ impl Command {
         self
     }
 
-    pub fn disable_seccomp(self) -> Self {
+    pub fn bpf_off(self) -> Self {
         self.env("MIRAGE_SECCOMP", "0")
     }
 

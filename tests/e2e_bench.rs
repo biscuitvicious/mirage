@@ -15,11 +15,6 @@ fn test_tar_stress(#[case] gauntlet: Gauntlet) -> anyhow::Result<()> {
 
     const TAR_GUEST_PATH: &str = "/.mirage/alpine.tar.gz";
 
-    let gauntlet = gauntlet
-        .with_tmp_bind_mount("/work", MountMode::DefaultReadWrite, |_| Ok(()))
-        .with_bind_mount(TAR_GUEST_PATH, alpine_tar, MountMode::ReadOnly)
-        .freeze();
-
     let script = r#"
 N=2
 T=$$
@@ -41,6 +36,9 @@ echo "tar_stress: $N parallel roundtrips OK ($FILES_A files each)"
     .replace("TARBED", TAR_GUEST_PATH);
 
     gauntlet
+        .with_tmp_bind_mount("/work", MountMode::DefaultReadWrite, |_| Ok(()))
+        .with_bind_mount(TAR_GUEST_PATH, alpine_tar, MountMode::ReadOnly)
+        .runner()
         .scout(["-t", "2", "-s", &script])
         .ok()
         .print_timings();
@@ -51,14 +49,12 @@ echo "tar_stress: $N parallel roundtrips OK ($FILES_A files each)"
 #[apply(gauntlet_test)]
 #[ignore = "benchmark"]
 fn test_io_loop_read_close(#[case] gauntlet: Gauntlet) -> anyhow::Result<()> {
-    let gauntlet = gauntlet
+    gauntlet
         .with_tmp_bind_mount("/work", MountMode::DefaultReadWrite, |bind| {
             write(bind.join("payload.bin"), vec![0u8; 1024 * 1024])?;
             Ok(())
         })
-        .freeze();
-
-    gauntlet
+        .runner()
         .scout("io_loop /work/payload.bin 500 4096".args())
         .ok()
         .print_timings();
@@ -69,14 +65,12 @@ fn test_io_loop_read_close(#[case] gauntlet: Gauntlet) -> anyhow::Result<()> {
 #[apply(gauntlet_test)]
 #[ignore = "benchmark"]
 fn test_mixed_io_and_nop(#[case] gauntlet: Gauntlet) -> anyhow::Result<()> {
-    let gauntlet = gauntlet
+    gauntlet
         .with_tmp_bind_mount("/work", MountMode::DefaultReadWrite, |bind| {
             write(bind.join("payload.bin"), vec![0u8; 512 * 1024])?;
             Ok(())
         })
-        .freeze();
-
-    gauntlet
+        .runner()
         .scout([
             "-r",
             "nop_loop 20000",

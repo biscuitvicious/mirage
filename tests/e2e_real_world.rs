@@ -14,7 +14,7 @@ define_alpine_test_template!();
 
 #[apply(alpine_test)]
 fn test_data_processing_pipeline(#[case] gauntlet: Gauntlet) -> Result<()> {
-    let gauntlet = gauntlet
+    gauntlet
         .with_basic_tmp_overlay_mount("/work", |overlay| {
             let rows: Vec<String> = (1..=100)
                 .map(|i| {
@@ -24,9 +24,7 @@ fn test_data_processing_pipeline(#[case] gauntlet: Gauntlet) -> Result<()> {
                 .collect();
             Ok(write(overlay.upper("data.csv"), rows.join("\n"))?)
         })
-        .freeze();
-
-    gauntlet
+        .runner()
         .sh(
             r#"
             cd /work
@@ -49,7 +47,7 @@ fn test_data_processing_pipeline(#[case] gauntlet: Gauntlet) -> Result<()> {
 
 #[apply(alpine_test)]
 fn test_build_simulation(#[case] gauntlet: Gauntlet) -> Result<()> {
-    let gauntlet = gauntlet
+    gauntlet
         .with_basic_tmp_overlay_mount("/work", |overlay| {
             let src = overlay.upper("src");
             create_dir(&src)?;
@@ -59,9 +57,7 @@ fn test_build_simulation(#[case] gauntlet: Gauntlet) -> Result<()> {
             create_dir(overlay.upper("build"))?;
             Ok(())
         })
-        .freeze();
-
-    gauntlet
+        .runner()
         .sh(r#"
             cd /work
 
@@ -101,14 +97,12 @@ fn test_build_simulation(#[case] gauntlet: Gauntlet) -> Result<()> {
 
 #[apply(alpine_test)]
 fn test_tar_roundtrip_analysis(#[case] gauntlet: Gauntlet) -> Result<()> {
-    let gauntlet = gauntlet
+    gauntlet
         .with_basic_tmp_overlay_mount("/work", |overlay| {
             fs::copy(alpine::ALPINE_TAR_PATH, overlay.upper("alpine.tar.gz"))?;
             Ok(())
         })
-        .freeze();
-
-    gauntlet
+        .runner()
         .sh(
             r#"
             cd /work
@@ -141,16 +135,14 @@ fn test_tar_roundtrip_analysis(#[case] gauntlet: Gauntlet) -> Result<()> {
 
 #[apply(alpine_test)]
 fn test_shell_scripting_realistic(#[case] gauntlet: Gauntlet) -> Result<()> {
-    let gauntlet = gauntlet
+    gauntlet
         .with_basic_tmp_overlay_mount("/work", |overlay| {
             Ok(write(
                 overlay.upper("input.txt"),
                 "hello world\nfoo bar\nbaz qux\nhello again\n",
             )?)
         })
-        .freeze();
-
-    gauntlet
+        .runner()
         .sh(r#"
             cd /work
 
@@ -189,14 +181,12 @@ fn test_shell_scripting_realistic(#[case] gauntlet: Gauntlet) -> Result<()> {
 
 #[apply(alpine_test)]
 fn test_concurrent_process_spawning(#[case] gauntlet: Gauntlet) -> Result<()> {
-    let gauntlet = gauntlet
+    gauntlet
         .with_basic_tmp_overlay_mount("/work", |overlay| {
             create_dir(overlay.upper("results"))?;
             Ok(())
         })
-        .freeze();
-
-    gauntlet
+        .runner()
         .sh(
             r#"
             cd /work
@@ -226,8 +216,8 @@ fn test_concurrent_process_spawning(#[case] gauntlet: Gauntlet) -> Result<()> {
 
 #[apply(alpine_test)]
 fn test_apk_add_package(#[case] gauntlet: Gauntlet) -> Result<()> {
-    let gauntlet = gauntlet.freeze();
     gauntlet
+        .runner()
         .sh(r#"
             apk update
             apk upgrade
@@ -247,8 +237,8 @@ fn test_apk_add_package(#[case] gauntlet: Gauntlet) -> Result<()> {
 #[apply(alpine_test)]
 #[ignore] // Too slow for regular CI, run manually at will
 fn test_npm_install_gemini(#[case] gauntlet: Gauntlet) -> Result<()> {
-    let gauntlet = gauntlet.freeze();
     gauntlet
+        .runner()
         .sh(r#"
             apk add npm
 
@@ -264,8 +254,8 @@ fn test_npm_install_gemini(#[case] gauntlet: Gauntlet) -> Result<()> {
 #[apply(alpine_test)]
 #[ignore] // Too slow for regular CI, run manually at will
 fn test_self_hosting_trophy(#[case] gauntlet: Gauntlet) -> Result<()> {
-    let gauntlet = gauntlet.freeze();
     gauntlet
+        .runner()
         .sh(r#"
             apk update
             apk add cargo build-base
@@ -300,11 +290,6 @@ fn test_tar_roundtrip(#[case] gauntlet: Gauntlet) -> anyhow::Result<()> {
 
     const TAR_GUEST_PATH: &str = "/.mirage/alpine.tar.gz";
 
-    let gauntlet = gauntlet
-        .with_tmp_bind_mount("/work", MountMode::DefaultReadWrite, |_| Ok(()))
-        .with_bind_mount(TAR_GUEST_PATH, alpine_tar, MountMode::ReadOnly)
-        .freeze();
-
     let script = r#"
 FILES_A=$(tar -tvzf TARBED | wc -l)
 
@@ -321,7 +306,12 @@ echo "tar_roundtrip: roundtrip OK ($FILES_A files each)"
 "#
     .replace("TARBED", TAR_GUEST_PATH);
 
-    gauntlet.sh(&script).ok();
+    gauntlet
+        .with_tmp_bind_mount("/work", MountMode::DefaultReadWrite, |_| Ok(()))
+        .with_bind_mount(TAR_GUEST_PATH, alpine_tar, MountMode::ReadOnly)
+        .runner()
+        .sh(&script)
+        .ok();
 
     Ok(())
 }

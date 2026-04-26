@@ -7,7 +7,7 @@
 - [x] **Phase 3: Type-State Gauntlet + Self-Contained Command** (owner: assistant)
 - [x] **Phase 4: IntoArgs + Refined API** (owner: assistant)
 - [x] **Phase 5: Gauntlet Unit Test Suite** (owner: assistant)
-- [ ] **Phase 6: Cleanup & Documentation** (owner: assistant)
+- [x] **Phase 6: Cleanup & Documentation** (owner: assistant)
 
 ---
 
@@ -295,7 +295,7 @@ fn cmd(&self, program: impl AsRef<str>, args: impl IntoArgs) -> Command;
 fn scout(&self, args: impl IntoArgs) -> Command;
 ```
 
-Then chain `.env()`, `.mount()`, `.workdir()`, `.disable_seccomp()`,
+Then chain `.env()`, `.mount()`, `.workdir()`, `.bpf_off()`,
 then terminate with `.ok()` / `.err()` / `.exit()`.
 
 ### DRY macros
@@ -490,11 +490,11 @@ static GAUNTLET_ENV: LazyLock<GauntletEnv> = LazyLock::new(|| -> GauntletEnv {
 #[case::host_overlay_w_sc(Gauntlet::host_overlay(&GAUNTLET_ENV))]
 #[case::alpine_bind_w_sc(Gauntlet::alpine_bind(&GAUNTLET_ENV))]
 #[case::alpine_overlay_w_sc(Gauntlet::alpine_overlay(&GAUNTLET_ENV))]
-#[case::host_passthru_wo_sc(Gauntlet::host_passthru(&GAUNTLET_ENV).without_seccomp())]
-#[case::host_bind_wo_sc(Gauntlet::host_bind(&GAUNTLET_ENV).without_seccomp())]
-#[case::host_overlay_wo_sc(Gauntlet::host_overlay(&GAUNTLET_ENV).without_seccomp())]
-#[case::alpine_bind_wo_sc(Gauntlet::alpine_bind(&GAUNTLET_ENV).without_seccomp())]
-#[case::alpine_overlay_wo_sc(Gauntlet::alpine_overlay(&GAUNTLET_ENV).without_seccomp())]
+#[case::host_passthru_wo_sc(Gauntlet::host_passthru(&GAUNTLET_ENV).bpf_off())]
+#[case::host_bind_wo_sc(Gauntlet::host_bind(&GAUNTLET_ENV).bpf_off())]
+#[case::host_overlay_wo_sc(Gauntlet::host_overlay(&GAUNTLET_ENV).bpf_off())]
+#[case::alpine_bind_wo_sc(Gauntlet::alpine_bind(&GAUNTLET_ENV).bpf_off())]
+#[case::alpine_overlay_wo_sc(Gauntlet::alpine_overlay(&GAUNTLET_ENV).bpf_off())]
 fn gauntlet_test(#[case] gauntlet: Gauntlet) -> Result<()> { Ok(()) }
 ```
 
@@ -676,7 +676,7 @@ That's ~15 lines duplicated 5 times = 75 lines → extracted to one 15-line meth
   - `with_alpine_bind_root`, `with_alpine_bind_rw_root`, `with_alpine_overlay_root`
   - `with_basic_tmp_overlay_mount`, `with_tmp_overlay_mount`, `with_tmp_bind_mount`
   - `with_bind_mount`, `with_identity_mount`, `with_tmp_identity_mount`
-  - `without_seccomp`, `with_keep_tmp_dir`, `with_workdir`
+  - `bpf_off`, `with_keep_tmp_dir`, `with_workdir`
   - `with_env`
 - Gate command methods to `impl Gauntlet<'_, Frozen>`:
   - `sh`, `cmd`, `scout_sh`, `scout_cmd`
@@ -762,6 +762,31 @@ use `Cell` or `RefCell` for interior mutability. Single-threaded, no contention.
 - Run full `./check_all_the_things.sh`
 
 **Commit**: `Update documentation and clean up after gauntlet redesign`
+
+---
+
+## Post-Phase 6: Direction Change
+
+After completing phases 1-6, we reassessed the type-state design during a major refactor and changed direction. The original design used `Gauntlet<'a, Template>` / `Gauntlet<'a, Frozen>` with consuming `freeze()`/`thaw()` transitions. While this worked, it had a practical issue: test methods that needed post-execution filesystem inspection (overlay paths) had to bind the `Gauntlet` to a variable anyway, negating much of the type-state benefit.
+
+### What Changed
+
+- **Removed type-state pattern entirely**: `Gauntlet` is now a single struct with no lifetime or state type parameters
+- **Builder methods take `&self`** instead of `self`: They return a new `Gauntlet` with modifications, keeping the original alive
+- **`GauntletTemp` uses `Arc<GauntletTempInner>`**: The temp directory is reference-counted, so it stays alive as long as any `Gauntlet` or `Runner` holds a reference
+- **`Runner` has no lifetime parameter**: It owns a cloned `Arc<GauntletTemp>`, so it's fully self-contained
+- **`runner()` borrows from `Gauntlet`**: But since `Runner` owns its own `Arc`, the borrow is only needed during construction
+
+### Why This Still Honors the Original Spirit
+
+The original goals were:
+1. **Compiler-enforced separation of config vs execution** → Now achieved by the fact that `Runner` (not `Gauntlet`) has `.sh()`, `.cmd()`, `.scout()` methods
+2. **Self-contained `Command`** → Still true; `Command` clones everything it needs
+3. **Terminators for execution + validation** → Still true; `.ok()`/`.err()`/`.exit(n)` pattern unchanged
+4. **Clean test ergonomics** → Improved; simple tests can chain everything, complex tests bind only what they need
+5. **Temp dir lifetime tied to test scope** → Now achieved via `Arc` instead of move semantics
+
+The key insight was that the type-state pattern was solving a lifetime problem that `Arc` solves more elegantly, while still providing clear API separation between configuration and execution.
 
 ---
 

@@ -22,9 +22,9 @@ impl IntoArgs for SplitArgs {
     }
 }
 
-impl<I: IntoIterator<Item = S>, S: AsRef<str>> IntoArgs for I {
+impl<I: IntoIterator<Item = S>, S: Into<String>> IntoArgs for I {
     fn into_args(self) -> Vec<String> {
-        self.into_iter().map(|s| s.as_ref().to_string()).collect()
+        self.into_iter().map(|s| s.into()).collect()
     }
 }
 

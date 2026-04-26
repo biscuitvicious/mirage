@@ -12,44 +12,44 @@ const NUM_BASE_FILES: usize = 50;
 
 #[apply(gauntlet_test)]
 fn test_stress_heavy_filesystem(#[case] gauntlet: Gauntlet) -> Result<()> {
-    let gauntlet = gauntlet
-        .with_basic_tmp_overlay_mount("/work", |overlay| {
-            for i in 1..=STRESS_WORKERS {
-                let dir = overlay.lower(&format!("cow_{}", i));
-                create_dir(&dir)?;
-                write(dir.join("immutable.txt"), format!("original_{}", i))?;
-            }
+    let gauntlet = gauntlet.with_basic_tmp_overlay_mount("/work", |overlay| {
+        for i in 1..=STRESS_WORKERS {
+            let dir = overlay.lower(&format!("cow_{}", i));
+            create_dir(&dir)?;
+            write(dir.join("immutable.txt"), format!("original_{}", i))?;
+        }
 
-            let shared_arena = overlay.lower("shared_arena");
-            create_dir(&shared_arena)?;
+        let shared_arena = overlay.lower("shared_arena");
+        create_dir(&shared_arena)?;
 
-            for i in 1..=NUM_BASE_FILES {
-                write(
-                    shared_arena.join(format!("base_{}.txt", i)),
-                    format!("base_data_{}", i),
-                )?;
-            }
+        for i in 1..=NUM_BASE_FILES {
+            write(
+                shared_arena.join(format!("base_{}.txt", i)),
+                format!("base_data_{}", i),
+            )?;
+        }
 
-            for i in 1..=STRESS_WORKERS {
-                write(
-                    shared_arena.join(format!("base_cow_{}.txt", i)),
-                    format!("I am the original {}", i),
-                )?;
-            }
+        for i in 1..=STRESS_WORKERS {
+            write(
+                shared_arena.join(format!("base_cow_{}.txt", i)),
+                format!("I am the original {}", i),
+            )?;
+        }
 
-            create_dir(shared_arena.join("contention"))?;
+        create_dir(shared_arena.join("contention"))?;
 
-            Ok(())
-        })
-        .freeze();
+        Ok(())
+    });
 
     let script = STRESS_SCRIPT
         .replace("{STRESS_WORKERS}", &STRESS_WORKERS.to_string())
         .replace("{NUM_BASE_FILES}", &NUM_BASE_FILES.to_string());
 
-    gauntlet.sh(&script).ok();
+    let runner = gauntlet.runner();
 
-    let overlay = gauntlet.overlay("/work");
+    runner.sh(&script).ok();
+
+    let overlay = runner.overlay("/work");
 
     for i in 1..=STRESS_WORKERS {
         let upper_file = overlay.upper(&format!("cow_{}/immutable.txt", i));
@@ -277,17 +277,17 @@ fn test_stress_fork_mmap_race(#[case] gauntlet: Gauntlet) -> Result<()> {
     const FORK_EXECS: usize = 15;
 
     let total_files = NUM_THREADS * FORK_EXECS;
-    let gauntlet = gauntlet
-        .with_basic_tmp_overlay_mount("/work", |overlay| {
-            for i in 0..total_files {
-                write(
-                    overlay.upper(&format!("file_{}.txt", i)),
-                    format!("data_{}", i),
-                )?;
-            }
-            Ok(())
-        })
-        .freeze();
+    let gauntlet = gauntlet.with_basic_tmp_overlay_mount("/work", |overlay| {
+        for i in 0..total_files {
+            write(
+                overlay.upper(&format!("file_{}.txt", i)),
+                format!("data_{}", i),
+            )?;
+        }
+        Ok(())
+    });
+
+    let runner = gauntlet.runner();
 
     let mut cmd: Vec<String> = Vec::new();
 
@@ -303,9 +303,9 @@ fn test_stress_fork_mmap_race(#[case] gauntlet: Gauntlet) -> Result<()> {
         cmd.push(format!("exec execve /bin/sh -c \"echo g{}\"", group));
     }
 
-    let _result = gauntlet.scout(cmd).ok();
+    let _result = runner.scout(cmd).ok();
 
-    let overlay = gauntlet.overlay("/work");
+    let overlay = runner.overlay("/work");
     assert!(
         overlay.upper("file_0.txt").exists(),
         "file_0.txt should exist"
@@ -328,38 +328,38 @@ fn test_stress_heavy_filesystem_distributed(#[case] gauntlet: Gauntlet) -> Resul
         STRESS_WORKERS / 2
     };
 
-    let gauntlet = gauntlet
-        .with_basic_tmp_overlay_mount("/work", |overlay| {
-            write(overlay.lower(".next_id"), "0")?;
+    let gauntlet = gauntlet.with_basic_tmp_overlay_mount("/work", |overlay| {
+        write(overlay.lower(".next_id"), "0")?;
 
-            for i in 1..=n_threads {
-                let dir = overlay.lower(&format!("cow_{}", i));
-                create_dir(&dir)?;
-                write(dir.join("immutable.txt"), format!("original_{}", i))?;
-            }
+        for i in 1..=n_threads {
+            let dir = overlay.lower(&format!("cow_{}", i));
+            create_dir(&dir)?;
+            write(dir.join("immutable.txt"), format!("original_{}", i))?;
+        }
 
-            let shared_arena = overlay.lower("shared_arena");
-            create_dir(&shared_arena)?;
+        let shared_arena = overlay.lower("shared_arena");
+        create_dir(&shared_arena)?;
 
-            for i in 1..=NUM_BASE_FILES {
-                write(
-                    shared_arena.join(format!("base_{}.txt", i)),
-                    format!("base_data_{}", i),
-                )?;
-            }
+        for i in 1..=NUM_BASE_FILES {
+            write(
+                shared_arena.join(format!("base_{}.txt", i)),
+                format!("base_data_{}", i),
+            )?;
+        }
 
-            for i in 1..=n_threads {
-                write(
-                    shared_arena.join(format!("base_cow_{}.txt", i)),
-                    format!("I am the original {}", i),
-                )?;
-            }
+        for i in 1..=n_threads {
+            write(
+                shared_arena.join(format!("base_cow_{}.txt", i)),
+                format!("I am the original {}", i),
+            )?;
+        }
 
-            create_dir(shared_arena.join("contention"))?;
+        create_dir(shared_arena.join("contention"))?;
 
-            Ok(())
-        })
-        .freeze();
+        Ok(())
+    });
+
+    let runner = gauntlet.runner();
 
     let script = THREADING_STRESS_SCRIPT
         .replace("{NUM_BASE_FILES}", &NUM_BASE_FILES.to_string())
@@ -368,11 +368,11 @@ fn test_stress_heavy_filesystem_distributed(#[case] gauntlet: Gauntlet) -> Resul
             &gauntlet.env.scout.guest_cmd.to_string_lossy(),
         );
 
-    gauntlet
+    runner
         .scout(["--threads", &n_threads.to_string(), "--script", &script])
         .ok();
 
-    let overlay = gauntlet.overlay("/work");
+    let overlay = runner.overlay("/work");
 
     for i in 1..=n_threads {
         let upper_file = overlay.upper(&format!("cow_{}/immutable.txt", i));

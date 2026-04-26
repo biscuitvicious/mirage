@@ -25,7 +25,7 @@ pub enum Truncation<'a> {
     /// Hard cap at `max_chars` Unicode characters. Extra data is silently discarded.
     At(usize),
     /// Truncate to `max_chars` Unicode characters and append the provided ellipsis
-    /// if the line was longer. The resulting string will have at most `max_chars`
+    /// if the line is longer. The resulting string will have at most `max_chars`
     /// characters (including the ellipsis).
     Ellipsis(usize, Cow<'a, str>),
 }
@@ -80,6 +80,10 @@ pub enum OutputContent<'a> {
 }
 
 impl<'a> OutputContent<'a> {
+    pub fn is_empty(&self) -> bool {
+        matches!(self, OutputContent::Empty)
+    }
+
     /// High-performance file reader that respects the provided Truncation policy.
     /// Only reads necessaryOutputContent bytes from the kernel to fulfill the policy by
     /// surgical scanning of the internal BufReader buffer.
@@ -89,7 +93,7 @@ impl<'a> OutputContent<'a> {
         policy: &Truncation,
     ) -> Result<OutputContent<'static>> {
         let file = File::open(path)
-            .with_context(|| format!("failed to open file '{:?}' for reading", path))?;
+            .with_context(|| format!("failed to open file '{}' for reading", path.display()))?;
         let mut reader = BufReader::new(file);
 
         let head_size = page_size / 2;
@@ -228,23 +232,21 @@ impl<'a> OutputContent<'a> {
         let mut tail_buffer: VecDeque<Cow<'a, str>> = VecDeque::with_capacity(tail_size);
         let mut total_count = 0;
 
-        for raw_line in text.lines() {
-            let trimmed = raw_line.trim_end_matches(['\r', '\n']);
-
+        for line in text.lines() {
             let processed = match policy {
-                Truncation::None => Cow::Borrowed(trimmed),
+                Truncation::None => Cow::Borrowed(line),
                 Truncation::At(max_chars) => {
-                    if trimmed.chars().count() > *max_chars {
-                        Cow::Owned(trimmed.chars().take(*max_chars).collect())
+                    if line.chars().count() > *max_chars {
+                        Cow::Owned(line.chars().take(*max_chars).collect())
                     } else {
-                        Cow::Borrowed(trimmed)
+                        Cow::Borrowed(line)
                     }
                 }
                 Truncation::Ellipsis(max_chars, dots) => {
-                    if trimmed.chars().count() > *max_chars {
-                        Cow::Owned(truncate(trimmed, *max_chars, dots))
+                    if line.chars().count() > *max_chars {
+                        Cow::Owned(truncate(line, *max_chars, dots))
                     } else {
-                        Cow::Borrowed(trimmed)
+                        Cow::Borrowed(line)
                     }
                 }
             };
@@ -1133,9 +1135,8 @@ mod tests {
             content,
             OutputContent::ReadError {
                 path: path.to_path_buf(),
-                message:
-                    "failed to open file '\"/tmp/definitely_not_a_real_file_12345\"' for reading"
-                        .to_string(),
+                message: "failed to open file '/tmp/definitely_not_a_real_file_12345' for reading"
+                    .to_string(),
                 source: Some("No such file or directory (os error 2)".to_string())
             }
         );

@@ -44,7 +44,7 @@ macro_rules! define_gauntlet_env {
 ///
 /// Generates 5 mount strategies × 2 seccomp modes:
 /// - `host_passthru`, `host_bind`, `host_overlay`, `alpine_bind`, `alpine_overlay`
-/// - Each with and without seccomp (`_w_sc` / `_wo_sc`)
+/// - Each with and without seccomp (`_bpf_on` / `_bpf_off`)
 ///
 /// # Usage
 ///
@@ -60,16 +60,16 @@ macro_rules! define_gauntlet_test_template {
     () => {
         #[template]
         #[rstest]
-        #[case::host_passthru_w_sc(::gauntlet::Gauntlet::host_passthru(&GAUNTLET_ENV))]
-        #[case::host_bind_w_sc(::gauntlet::Gauntlet::host_bind(&GAUNTLET_ENV))]
-        #[case::host_overlay_w_sc(::gauntlet::Gauntlet::host_overlay(&GAUNTLET_ENV))]
-        #[case::alpine_bind_w_sc(::gauntlet::Gauntlet::alpine_bind(&GAUNTLET_ENV))]
-        #[case::alpine_overlay_w_sc(::gauntlet::Gauntlet::alpine_overlay(&GAUNTLET_ENV))]
-        #[case::host_passthru_wo_sc(::gauntlet::Gauntlet::host_passthru(&GAUNTLET_ENV).without_seccomp())]
-        #[case::host_bind_wo_sc(::gauntlet::Gauntlet::host_bind(&GAUNTLET_ENV).without_seccomp())]
-        #[case::host_overlay_wo_sc(::gauntlet::Gauntlet::host_overlay(&GAUNTLET_ENV).without_seccomp())]
-        #[case::alpine_bind_wo_sc(::gauntlet::Gauntlet::alpine_bind(&GAUNTLET_ENV).without_seccomp())]
-        #[case::alpine_overlay_wo_sc(::gauntlet::Gauntlet::alpine_overlay(&GAUNTLET_ENV).without_seccomp())]
+        #[case::host_passthru_bpf_on(::gauntlet::Gauntlet::host_passthru(&GAUNTLET_ENV))]
+        #[case::host_bind_bpf_on(::gauntlet::Gauntlet::host_bind(&GAUNTLET_ENV))]
+        #[case::host_overlay_bpf_on(::gauntlet::Gauntlet::host_overlay(&GAUNTLET_ENV))]
+        #[case::alpine_bind_bpf_on(::gauntlet::Gauntlet::alpine_bind(&GAUNTLET_ENV))]
+        #[case::alpine_overlay_bpf_on(::gauntlet::Gauntlet::alpine_overlay(&GAUNTLET_ENV))]
+        #[case::host_passthru_bpf_off(::gauntlet::Gauntlet::host_passthru(&GAUNTLET_ENV).bpf_off())]
+        #[case::host_bind_bpf_off(::gauntlet::Gauntlet::host_bind(&GAUNTLET_ENV).bpf_off())]
+        #[case::host_overlay_bpf_off(::gauntlet::Gauntlet::host_overlay(&GAUNTLET_ENV).bpf_off())]
+        #[case::alpine_bind_bpf_off(::gauntlet::Gauntlet::alpine_bind(&GAUNTLET_ENV).bpf_off())]
+        #[case::alpine_overlay_bpf_off(::gauntlet::Gauntlet::alpine_overlay(&GAUNTLET_ENV).bpf_off())]
         fn gauntlet_test(#[case] gauntlet: ::gauntlet::Gauntlet) {}
     };
 }
@@ -78,7 +78,7 @@ macro_rules! define_gauntlet_test_template {
 ///
 /// Generates 2 Alpine mount strategies × 2 seccomp modes:
 /// - `alpine_bind_rw`, `alpine_overlay`
-/// - Each with and without seccomp (`_w_sc` / `_wo_sc`)
+/// - Each with and without seccomp (`_bpf_on` / `_bpf_off`)
 ///
 /// # Usage
 ///
@@ -94,10 +94,10 @@ macro_rules! define_alpine_test_template {
     () => {
         #[template]
         #[rstest]
-        #[case::alpine_bind_rw_w_sc(::gauntlet::Gauntlet::alpine_bind_rw(&GAUNTLET_ENV))]
-        #[case::alpine_overlay_w_sc(::gauntlet::Gauntlet::alpine_overlay(&GAUNTLET_ENV))]
-        #[case::alpine_bind_rw_wo_sc(::gauntlet::Gauntlet::alpine_bind_rw(&GAUNTLET_ENV).without_seccomp())]
-        #[case::alpine_overlay_wo_sc(::gauntlet::Gauntlet::alpine_overlay(&GAUNTLET_ENV).without_seccomp())]
+        #[case::alpine_bind_rw_bpf_on(::gauntlet::Gauntlet::alpine_bind_rw(&GAUNTLET_ENV))]
+        #[case::alpine_overlay_bpf_on(::gauntlet::Gauntlet::alpine_overlay(&GAUNTLET_ENV))]
+        #[case::alpine_bind_rw_bpf_off(::gauntlet::Gauntlet::alpine_bind_rw(&GAUNTLET_ENV).bpf_off())]
+        #[case::alpine_overlay_bpf_off(::gauntlet::Gauntlet::alpine_overlay(&GAUNTLET_ENV).bpf_off())]
         fn alpine_test(#[case] gauntlet: ::gauntlet::Gauntlet) {}
     };
 }

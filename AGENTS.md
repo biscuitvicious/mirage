@@ -37,6 +37,22 @@ src/main.rs → src/app.rs (CLI via clap)
 | `AutoResolvePath` | `tracer/auto_resolve.rs` | Per-sysno automatic path resolution config (path arg idx, dirfd arg idx, fs intent, symlink strategy). |
 | `AutoResolveFd` | `tracer/auto_resolve.rs` | Per-sysno automatic fd resolution config (fd arg idx, fs intent). |
 
+### Key Types (Gauntlet Test Harness)
+
+| Type | File | Role |
+|------|------|------|
+| `Gauntlet` | `gauntlet/src/lib.rs` | Test configuration: mounts, env vars, workdir. Immutable builder pattern (methods take `&self`). |
+| `Runner` | `gauntlet/src/lib.rs` | Execution phase: creates `Command`s. Holds cloned `Arc<GauntletTemp>` for temp dir lifetime. |
+| `GauntletEnv` | `gauntlet/src/lib.rs` | Shared environment: base dir, tmp dir, mirage binary path, Scout, Alpine rootfs. Lives in a `LazyLock` static. |
+| `GauntletTemp` | `gauntlet/src/lib.rs` | Temp directory management: `Arc<GauntletTempInner>` with `TempDir`, run file naming, mount point dir creation. Thread-safe via `AtomicBool`/`Mutex`. |
+| `Command` | `gauntlet/src/command.rs` | Command builder. Clones state from `Runner`. `#[must_use]` terminators: `.ok()`/`.err()`/`.exit(n)`. |
+| `Report` | `gauntlet/src/output.rs` | Post-execution inspection: exit code, `Capture` (stdout/stderr/log), `Invocation`, merged mounts. Chainable validation. |
+| `Capture` | `gauntlet/src/output.rs` | Groups `OutputInspector` for stdout, stderr, and log streams. |
+| `Invocation` | `gauntlet/src/output.rs` | Groups mirage binary path + full arg list for `Display` formatting. |
+| `IntoArgs` / `ArgsExt` | `gauntlet/src/args.rs` | Trait for command arg conversion. `ArgsExt` sealed on `&str`/`String` for explicit `.args()` splitting. |
+| `Scout` | `gauntlet/src/scout.rs` | Embedded binary manager. Lazy-extracts scout binary to temp file. `.scout()` / `.mount()` convenience methods. |
+| `Mount` | `gauntlet/src/mount.rs` | Mount specification: bind, overlay, or identity. |
+
 ### Ptrace Model
 
 - **SEIZE mode** (not TRACEME). Options: `EXITKILL`, `TRACESYSGOOD`, `TRACEEXEC`, `TRACEFORK`, `TRACEVFORK`, `TRACECLONE`, `TRACEEXIT`, `TRACESECCOMP`.
@@ -95,7 +111,7 @@ CI runs clippy/fmt across all 4 targets. Unit tests on x86_64-gnu, x86_64-musl, 
 - **mimalloc**: Global allocator on x86_64 only (not Android/musl). Configured in `main.rs`.
 - **scout**: Force-optimized (`opt-level = 2`) in dev and test profiles — it's spawned as a subprocess.
 - **`CARGO_WORKSPACE_DIR`**: Set to project root by `.cargo/config.toml`. E2e tests use `env!("CARGO_WORKSPACE_DIR")` and `env!("CARGO_BIN_EXE_mirage")`.
-- **Logging**: Default level OFF. Use `RUST_LOG=debug` or `LOG_FILE=<path>` env var.
+- **Logging**: Default level OFF. Use `RUST_LOG=debug` or `MIRAGE_LOG_FILE=<path>` env var.
 
 ## Workspace
 
@@ -104,23 +120,125 @@ mirage/              # main crate (binary)
 util/                # shared utilities (fmt, fs, mem)
 test-harness/
   gauntlet/          # test harness: Gauntlet, GauntletEnv, mount builders
-  scout/       # binary run inside the jail for raw syscall tests
+  scout/             # binary run inside the jail for raw syscall tests
 tests/
   e2e_gauntlet.rs    # CoW, whiteout, rename, mount semantics
   e2e_stress.rs      # deep nesting, batch ops, stress tests
   e2e_threading.rs   # multi-threaded fork/clone scenarios
+  e2e_real_world.rs  # real-world scenario tests
+  e2e_bench.rs       # benchmark tests (ignored by default)
 ```
 
 All crates use edition 2024, Rust 1.94.1 (pinned in `rust-toolchain.toml`).
 
 ## E2e Test Harness (Gauntlet)
 
-Tests use `rstest` + `rstest_reuse` with `#[apply(gauntlet_test)]` template generating 5 variants (host_passthru, host_bind, host_overlay, alpine_bind, alpine_overlay).
+### Immutable Builder Pattern
 
-- `gauntlet.sh("cmd")` — run shell command inside mirage; `.ok()`, `.exit(n)`, `.stdout(|o| ...)`, `.stderr(|e| ...)`
-- `gauntlet.scout_sh("syscall_name args")` — raw syscall via scout binary
-- `gauntlet.upper("/mount", "file")` / `.lower(...)` — access overlay layer paths
-- `gauntlet.with_basic_tmp_overlay_mount("/work", |overlay| ...)` — set up temp overlay
+`Gauntlet` uses an immutable builder pattern where configuration methods take `&self` and return a new `Gauntlet`:
+
+- **`Gauntlet`** — holds mounts, env vars, workdir, and shared `Arc<GauntletTemp>` for temp dir lifetime
+- **Builder methods** (`with_bind_mount`, `with_overlay_mount`, etc.) — take `&self`, return new `Gauntlet` with modifications
+- **`.runner()`** — returns `Runner` which owns a cloned `Arc<GauntletTemp>`, keeping temp dirs alive
+- **`Runner`** — execution phase: creates `Command`s via `.sh()`, `.cmd()`, `.scout()`
+
+The original `gauntlet` parameter (from test function) stays alive for the entire test, keeping its `Arc<GauntletTemp>` reference and preventing temp dir cleanup until the test returns.
+
+### Command Lifecycle
+
+```
+Gauntlet::host_bind(&env)       // constructor → Gauntlet
+  .with_overlay_mount(...)      // builder → new Gauntlet (&self, original unchanged)
+  .runner()                     // → Runner (owns Arc<GauntletTemp>)
+  .sh("script")                 // → Command (cloned state)
+  .ok()                         // execute + validate exit 0 → Report
+  .stdout(|o| o.contains("x"))  // inspect output → Self
+```
+
+For simple tests, chain everything from the `gauntlet` parameter:
+```rust
+gauntlet
+    .with_basic_tmp_overlay_mount("/work", |o| { ... })
+    .runner()
+    .sh("script")
+    .ok()
+    .stdout(|o| o.contains("expected"));
+```
+
+For tests needing post-execution inspection (e.g., overlay paths), bind the runner:
+```rust
+let gauntlet = gauntlet.with_basic_tmp_overlay_mount("/work", |o| { ... });
+let runner = gauntlet.runner();
+let work = runner.overlay("/work");
+runner.sh("echo x > /work/file").ok();
+assert!(work.upper("file").exists());
+```
+
+`Command` is `#[must_use]` — execution and validation happen in a single `.ok()` / `.err()` / `.exit(n)` call. There is no `.run()` escape hatch. All validation methods use `#[track_caller]` so panics point to the test line, not harness internals.
+
+### IntoArgs + ArgsExt
+
+`Command` and `Runner::scout()` accept `impl IntoArgs`:
+
+- `["arg1", "arg2"]` — array, each element is one arg
+- `"arg1 arg2".args()` — explicit whitespace split (via sealed `ArgsExt` trait)
+- `vec!["a", "b"]` — for dynamically built args
+- `NoArgs` — explicit zero-args marker
+
+There is no implicit string-to-args conversion — splitting must be explicitly opted into via `.args()`.
+
+### API Reference
+
+```rust
+// Configuration (all methods take &self, return new Gauntlet)
+gauntlet.with_basic_tmp_overlay_mount("/work", |overlay| { ... });
+gauntlet.with_bind_mount("/guest", host_path, MountMode::ReadOnly);
+gauntlet.with_tmp_identity_mount(MountMode::ReadWrite);  // → (Gauntlet, PathBuf)
+gauntlet.with_workdir("/work");
+gauntlet.bpf_off();
+
+// Execution (via Runner)
+let runner = gauntlet.runner();
+runner.sh("script body");                      // shell command
+runner.cmd("/bin/ls");                         // binary, chain .args()
+runner.scout(["fstat", "/work/file"]);         // scout binary directly
+runner.scout("fstat /work/file".args());       // same, with split
+runner.scout(vec![...]);                       // dynamic args
+
+// Or chained directly:
+gauntlet.runner().sh("script").ok();
+
+// Command builder chain (from Runner)
+runner.sh("script")
+    .env("KEY", "val")
+    .bpf_off()
+    .workdir("/tmp")
+    .mount(some_mount)
+    .ok();                                     // execute + assert exit 0
+
+// Or fully chained from gauntlet:
+gauntlet.runner()
+    .sh("script")
+    .env("KEY", "val")
+    .ok();
+
+// Inspection
+report.stdout(|o| o.contains("expected"));
+report.stderr(|e| e.contains("error"));
+report.contains("text in either stream");
+report.overlay("/work", |o| { ... });
+report.capture.stdout.line();
+report.capture.stdout.single_match_single_capture(r"FD: (\d+)");
+```
+
+### Test Setup
+
+Tests use `rstest` + `rstest_reuse` with `#[apply(gauntlet_test)]` template generating 5 variants (host_passthru, host_bind, host_overlay, alpine_bind, alpine_overlay). Setup is via macros:
+
+```rust
+define_gauntlet_env!();
+define_gauntlet_test_template!();
+```
 
 Alpine tests need a rootfs at the path in `Alpine::new()` (defaults to `/dev/shm`). Missing rootfs = those cases are skipped.
 
