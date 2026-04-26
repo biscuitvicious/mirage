@@ -1,20 +1,20 @@
 pub use alpine::{Alpine, AlpineTar};
-pub use command::{CommandInvocation, Exec};
+pub use command::Command;
 pub use mount::{
     AutoTmpOverlayLayerSpec, Mount, MountImplementation, MountMode, OverlayInspector, OverlayLayer,
     OverlayLayerImplementation, OverlayLayerKind,
 };
-pub use output::{
-    CommandResultInspector, CommandStatusInspector, OutputCheck, OutputContent, OutputInspector,
-};
+pub use output::{Capture, Invocation, OutputCheck, OutputContent, OutputInspector, Report};
 pub use scout::Scout;
 pub use util::FixedWidthCounter;
 
 use anyhow::{Context, Result};
 use std::{
+    cell::RefCell,
     collections::HashMap,
     env,
     fs::{create_dir_all, write},
+    marker::PhantomData,
     path::{Path, PathBuf},
     thread::panicking,
 };
@@ -29,6 +29,9 @@ pub mod mount;
 pub mod output;
 pub mod scout;
 pub mod util;
+
+pub struct Template;
+pub struct Frozen;
 
 #[derive(Debug, Clone)]
 pub struct BaseDir {
@@ -74,7 +77,7 @@ pub struct GauntletTemp {
     keep: bool,
     tmp_dir: TempDir,
     identity_mnt_dir_name_builder: FixedWidthCounter,
-    run_name_builder: FixedWidthCounter,
+    run_name_builder: RefCell<FixedWidthCounter>,
 }
 
 impl Drop for GauntletTemp {
@@ -115,7 +118,7 @@ impl GauntletTemp {
             keep: false,
             tmp_dir,
             identity_mnt_dir_name_builder,
-            run_name_builder,
+            run_name_builder: RefCell::new(run_name_builder),
         })
     }
 
@@ -159,22 +162,26 @@ impl GauntletTemp {
     }
 
     fn run_file_base_path(&self) -> PathBuf {
-        let path = self.tmp_dir.path().join(self.run_name_builder.next());
+        let path = self
+            .tmp_dir
+            .path()
+            .join(self.run_name_builder.borrow_mut().next());
 
         self.base_dir.relativize(path)
     }
 }
 
 #[derive(Debug)]
-pub struct Gauntlet<'a> {
+pub struct Gauntlet<'a, State = Template> {
     pub mounts: Vec<Mount>,
     pub tmp: GauntletTemp,
     pub env: &'a GauntletEnv,
     pub envs: HashMap<String, String>,
     pub workdir: Option<String>,
+    _state: PhantomData<State>,
 }
 
-impl<'a> Gauntlet<'a> {
+impl<'a> Gauntlet<'a, Template> {
     pub fn new(env: &'a GauntletEnv) -> Self {
         let tmp = GauntletTemp::new(env)
             .with_context(|| {
@@ -191,6 +198,7 @@ impl<'a> Gauntlet<'a> {
             env,
             envs: HashMap::new(),
             workdir: None,
+            _state: PhantomData,
         }
     }
 
@@ -235,76 +243,6 @@ impl<'a> Gauntlet<'a> {
     pub fn with_workdir(mut self, dir: impl Into<String>) -> Self {
         self.workdir = Some(dir.into());
         self
-    }
-
-    pub fn root(&self) -> PathBuf {
-        self.mounts
-            .iter()
-            .rfind(|m| m.mount_point == std::path::Path::new("/"))
-            .map(|m| m.host_path())
-            .unwrap_or_else(|| PathBuf::from("/"))
-    }
-
-    pub fn overlay(&self, mount_point: &str) -> OverlayInspector {
-        let mount = self.mount(mount_point);
-
-        let MountImplementation::Overlay { layers } = &mount.implementation else {
-            panic!(
-                "Expected an overlay mount at '{}', but was a: {:?}",
-                mount_point, mount.implementation
-            );
-        };
-
-        OverlayInspector::new(layers.clone())
-    }
-
-    pub fn lower(&self, mount_point: &str, path: &str) -> PathBuf {
-        self.overlay(mount_point).lower(path)
-    }
-
-    pub fn upper(&self, mount_point: &str, path: &str) -> PathBuf {
-        self.overlay(mount_point).upper(path)
-    }
-
-    pub fn bind(&self, mount_point: &str) -> PathBuf {
-        let mount = self.mount(mount_point);
-
-        let MountImplementation::Bind { path, .. } = &mount.implementation else {
-            panic!(
-                "Expected a bind mount at '{}', but was a: {:?}",
-                mount_point, mount.implementation
-            );
-        };
-
-        path.clone()
-    }
-
-    pub fn identity(&self, mount_point: &str) -> PathBuf {
-        let mount = self.mount(mount_point);
-
-        let MountImplementation::Identity { .. } = &mount.implementation else {
-            panic!(
-                "Expected an identity mount at '{}', but was a: {:?}",
-                mount_point, mount.implementation
-            );
-        };
-
-        mount.mount_point.clone()
-    }
-
-    pub fn mount(&self, mount_point: &str) -> &Mount {
-        let mount_point = Path::new(mount_point);
-
-        self.mounts
-            .iter()
-            .rfind(|mnt| mnt.mount_point == mount_point)
-            .unwrap_or_else(|| panic!("Failed to find mount at: '{}'", mount_point.display()))
-    }
-
-    pub fn is_root_jail(&self) -> bool {
-        self.mounts
-            .iter()
-            .any(|m| m.mount_point == std::path::Path::new("/"))
     }
 
     fn add_root_jail_system_mounts(&mut self) {
@@ -663,29 +601,115 @@ https://dl-cdn.alpinelinux.org/alpine/v3.23/community
             .expect("Should have an Alpine root dir")
     }
 
-    pub fn scout_cmd(&'a self) -> Exec<'a> {
+    pub fn freeze(self) -> Gauntlet<'a, Frozen> {
+        Gauntlet {
+            mounts: self.mounts,
+            tmp: self.tmp,
+            env: self.env,
+            envs: self.envs,
+            workdir: self.workdir,
+            _state: PhantomData,
+        }
+    }
+}
+
+impl<'a> Gauntlet<'a, Frozen> {
+    pub fn thaw(self) -> Gauntlet<'a, Template> {
+        Gauntlet {
+            mounts: self.mounts,
+            tmp: self.tmp,
+            env: self.env,
+            envs: self.envs,
+            workdir: self.workdir,
+            _state: PhantomData,
+        }
+    }
+
+    pub fn sh(&self, script: impl AsRef<str>) -> Command {
+        Command::sh(self, script)
+    }
+
+    pub fn cmd(&self, program: impl AsRef<str>) -> Command {
+        Command::cmd(self, program)
+    }
+
+    pub fn scout_cmd(&self) -> Command {
         self.env.scout.cmd(self)
     }
 
-    pub fn scout_sh(&'a self, args: impl AsRef<str>) -> Exec<'a> {
+    pub fn scout_sh(&self, args: impl AsRef<str>) -> Command {
         self.env.scout.sh(self, args)
     }
+}
 
-    pub fn sh(&'a self, script: impl AsRef<str>) -> Exec<'a> {
-        Exec::sh(self, script)
+impl<State> Gauntlet<'_, State> {
+    pub fn root(&self) -> PathBuf {
+        self.mounts
+            .iter()
+            .rfind(|m| m.mount_point == std::path::Path::new("/"))
+            .map(|m| m.host_path())
+            .unwrap_or_else(|| PathBuf::from("/"))
     }
 
-    pub fn cmd(&'a self, cmd: impl AsRef<str>) -> Exec<'a> {
-        Exec::cmd(self, cmd)
+    pub fn overlay(&self, mount_point: &str) -> OverlayInspector {
+        let mount = self.mount(mount_point);
+
+        let MountImplementation::Overlay { layers } = &mount.implementation else {
+            panic!(
+                "Expected an overlay mount at '{}', but was a: {:?}",
+                mount_point, mount.implementation
+            );
+        };
+
+        OverlayInspector::new(layers.clone())
     }
 
-    pub fn mirage(&'a self) -> CommandInvocation<'a> {
-        CommandInvocation {
-            tmp_dir: &self.tmp,
-            mirage_cmd_path: self.env.mirage_cmd_path.clone(),
-            mounts: self.mounts.clone(),
-            envs: self.envs.clone(),
-            workdir: self.workdir.clone(),
-        }
+    pub fn lower(&self, mount_point: &str, path: &str) -> PathBuf {
+        self.overlay(mount_point).lower(path)
+    }
+
+    pub fn upper(&self, mount_point: &str, path: &str) -> PathBuf {
+        self.overlay(mount_point).upper(path)
+    }
+
+    pub fn bind(&self, mount_point: &str) -> PathBuf {
+        let mount = self.mount(mount_point);
+
+        let MountImplementation::Bind { path, .. } = &mount.implementation else {
+            panic!(
+                "Expected a bind mount at '{}', but was a: {:?}",
+                mount_point, mount.implementation
+            );
+        };
+
+        path.clone()
+    }
+
+    pub fn identity(&self, mount_point: &str) -> PathBuf {
+        let mount = self.mount(mount_point);
+
+        let MountImplementation::Identity { .. } = &mount.implementation else {
+            panic!(
+                "Expected an identity mount at '{}', but was a: {:?}",
+                mount_point, mount.implementation
+            );
+        };
+
+        mount.mount_point.clone()
+    }
+
+    pub fn mount(&self, mount_point: &str) -> &Mount {
+        let mount_point = Path::new(mount_point);
+
+        self.mounts
+            .iter()
+            .rfind(|mnt| mnt.mount_point == mount_point)
+            .unwrap_or_else(|| panic!("Failed to find mount at: '{}'", mount_point.display()))
+    }
+
+    pub fn is_root_jail(&self) -> bool {
+        self.mounts
+            .iter()
+            .any(|m| m.mount_point == std::path::Path::new("/"))
     }
 }

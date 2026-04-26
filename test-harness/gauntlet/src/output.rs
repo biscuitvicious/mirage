@@ -16,60 +16,7 @@ use util::{
     fs::ReadLines,
 };
 
-use crate::{Mount, MountImplementation, OverlayInspector, command::Exec};
-
-#[must_use = "Command exit status must be verified with .ok(), .err(), or .exit()"]
-#[derive(Clone, Debug)]
-pub struct CommandStatusInspector<'a> {
-    pub exit_code: Option<i32>,
-    pub result: CommandResultInspector<'a>,
-}
-
-impl<'a> CommandStatusInspector<'a> {
-    pub fn ok(self) -> CommandResultInspector<'a> {
-        match self.exit_code {
-            Some(0) => self.result,
-            Some(exit_code) => panic!(
-                "Expected command to succeed, but exit code was: {}\n{}",
-                exit_code, self.result,
-            ),
-            None => panic!(
-                "Expected command to succeed, but process was killed\n{}",
-                self.result,
-            ),
-        }
-    }
-
-    pub fn err(self) -> CommandResultInspector<'a> {
-        match self.exit_code {
-            Some(0) => panic!(
-                "Expected command to fail, but exit code was: 0\n{}",
-                self.result,
-            ),
-            Some(_) => self.result,
-            None => panic!(
-                "Expected command to fail, but process was killed\n{}",
-                self.result,
-            ),
-        }
-    }
-
-    pub fn exit(self, expected_exit_code: i32) -> CommandResultInspector<'a> {
-        assert_ne!(0, expected_exit_code, "Expected exit code must be nonzero");
-
-        match self.exit_code {
-            Some(exit_code) if exit_code != expected_exit_code => panic!(
-                "Expected command to exit with exit code {}, but exit code was: {}\n{}",
-                expected_exit_code, exit_code, self.result,
-            ),
-            Some(_) => self.result,
-            None => panic!(
-                "Expected command to exit with exit code {}, but process was killed\n{}",
-                expected_exit_code, self.result,
-            ),
-        }
-    }
-}
+use crate::{Mount, MountImplementation, OverlayInspector};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Truncation<'a> {
@@ -416,39 +363,71 @@ impl<'a> OutputContent<'a> {
 }
 
 #[derive(Clone, Debug)]
-pub struct CommandResultInspector<'a> {
-    pub mounts: Vec<Mount>,
-    pub envs: HashMap<String, String>,
+pub struct Invocation {
     pub bin: PathBuf,
     pub args: Vec<String>,
-    pub exec: Exec<'a>,
-    pub exit_code: Option<i32>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Capture {
     pub stdout: OutputInspector,
     pub stderr: OutputInspector,
     pub log: OutputInspector,
 }
 
-impl Display for CommandResultInspector<'_> {
+#[derive(Clone, Debug)]
+pub struct Report {
+    pub merged_mounts: Vec<Mount>,
+    pub envs: HashMap<String, String>,
+    pub invocation: Invocation,
+    pub program: String,
+    pub program_args: Vec<String>,
+    pub exit_code: Option<i32>,
+    pub capture: Capture,
+}
+
+impl Display for Report {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
             "SUB CMD: {}\nCMD:\n  $ {}\n{}{}{}",
             self.format_run_sub_cmd(),
             truncate(self.format_command_line(), Self::MAX_CMD_LENGTH, "..."),
-            self.stdout,
-            self.stderr,
-            self.log,
+            self.capture.stdout,
+            self.capture.stderr,
+            self.capture.log,
         )
     }
 }
 
-impl<'a> CommandResultInspector<'a> {
+impl Report {
     const MAX_SUB_CMD_LENGTH: usize = 100;
     const MAX_SUB_ARG_LENGTH: usize = 50;
     const MAX_CMD_LENGTH: usize = 1000;
 
+    pub fn new(
+        merged_mounts: Vec<Mount>,
+        envs: HashMap<String, String>,
+        invocation: Invocation,
+        program: String,
+        program_args: Vec<String>,
+        exit_code: Option<i32>,
+        capture: Capture,
+    ) -> Self {
+        Self {
+            merged_mounts,
+            envs,
+            invocation,
+            program,
+            program_args,
+            exit_code,
+            capture,
+        }
+    }
+
     fn bin_filename(&self) -> String {
-        self.bin
+        self.invocation
+            .bin
             .file_name()
             .expect("Command should have a filename")
             .to_string_lossy()
@@ -458,9 +437,8 @@ impl<'a> CommandResultInspector<'a> {
     fn format_run_sub_cmd(&self) -> String {
         let formatted_run = truncating_join(
             chain(
-                Some(self.exec.cmd.clone()),
-                self.exec
-                    .args
+                Some(self.program.clone()),
+                self.program_args
                     .iter()
                     .map(|arg| truncate(arg, Self::MAX_SUB_ARG_LENGTH, "..."))
                     .map(quote_shell_arg),
@@ -490,7 +468,7 @@ impl<'a> CommandResultInspector<'a> {
             "{} {} {}",
             formatted_envs,
             self.bin_filename(),
-            quote_shell_args(&self.args)
+            quote_shell_args(&self.invocation.args)
         )
     }
 
@@ -499,7 +477,7 @@ impl<'a> CommandResultInspector<'a> {
         F: for<'b> FnOnce(OutputCheck<'b>) -> OutputCheck<'b>,
     {
         let check = OutputCheck {
-            output: &self.stdout,
+            output: &self.capture.stdout,
             failure: None,
         };
 
@@ -517,7 +495,7 @@ impl<'a> CommandResultInspector<'a> {
         F: for<'b> FnOnce(OutputCheck<'b>) -> OutputCheck<'b>,
     {
         let check = OutputCheck {
-            output: &self.stderr,
+            output: &self.capture.stderr,
             failure: None,
         };
 
@@ -535,7 +513,7 @@ impl<'a> CommandResultInspector<'a> {
         F: for<'b> FnOnce(OutputCheck<'b>) -> OutputCheck<'b>,
     {
         let check = OutputCheck {
-            output: &self.log,
+            output: &self.capture.log,
             failure: None,
         };
 
@@ -554,8 +532,8 @@ impl<'a> CommandResultInspector<'a> {
     {
         let mount_point_path = Path::new(mount_point);
 
-        let mounts = self.mounts();
-        let mount = mounts
+        let mount = self
+            .merged_mounts
             .iter()
             .find(|m| m.mount_point == mount_point_path)
             .unwrap_or_else(|| {
@@ -583,12 +561,8 @@ impl<'a> CommandResultInspector<'a> {
         self
     }
 
-    fn mounts(&'a self) -> Vec<Mount> {
-        chain(self.mounts.clone(), self.exec.mounts.clone()).collect::<Vec<_>>()
-    }
-
     pub fn print_timings(&self) -> &Self {
-        for line in self.log.read_lines_ok() {
+        for line in self.capture.log.read_lines_ok() {
             if let Some(pos) = line.find("[bench] ") {
                 eprintln!(
                     "  [{}] {}",
@@ -602,7 +576,7 @@ impl<'a> CommandResultInspector<'a> {
     }
 
     pub fn contains(self, substring: &str) -> Self {
-        if !(self.stdout.contains(substring) || self.stderr.contains(substring)) {
+        if !(self.capture.stdout.contains(substring) || self.capture.stderr.contains(substring)) {
             panic!(
                 "Expected output to contain {:?}, but neither stdout nor stderr contained it\n{}",
                 substring, self,
@@ -615,7 +589,9 @@ impl<'a> CommandResultInspector<'a> {
     pub fn contains_all(self, substrings: &[&str]) -> Self {
         let missing = substrings
             .iter()
-            .filter(|&&value| !(self.stdout.contains(value) || self.stderr.contains(value)))
+            .filter(|&&value| {
+                !(self.capture.stdout.contains(value) || self.capture.stderr.contains(value))
+            })
             .collect::<Vec<_>>();
 
         if !missing.is_empty() {
@@ -631,7 +607,9 @@ impl<'a> CommandResultInspector<'a> {
     pub fn contains_any(self, substrings: &[&str]) -> Self {
         let found = substrings
             .iter()
-            .filter(|&&value| self.stdout.contains(value) || self.stderr.contains(value))
+            .filter(|&&value| {
+                self.capture.stdout.contains(value) || self.capture.stderr.contains(value)
+            })
             .collect::<Vec<_>>();
 
         if found.is_empty() {

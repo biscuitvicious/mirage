@@ -12,25 +12,19 @@ use gauntlet::*;
 define_gauntlet_env!();
 define_alpine_test_template!();
 
-/// Data processing pipeline: CSV analysis with awk, sort, sha256sum.
-///
-/// Simulates a real ETL-style workload inside the container:
-/// - Generate CSV data
-/// - AWK aggregation (sum, average)
-/// - Sort + frequency analysis
-/// - SHA256 integrity verification
-/// - find-based file inventory
 #[apply(alpine_test)]
 fn test_data_processing_pipeline(#[case] gauntlet: Gauntlet) -> Result<()> {
-    let gauntlet = gauntlet.with_basic_tmp_overlay_mount("/work", |overlay| {
-        let rows: Vec<String> = (1..=100)
-            .map(|i| {
-                let day = i % 28 + 1;
-                format!("user_{i},{},2025-01-{day:02}", i * 7 % 1000)
-            })
-            .collect();
-        Ok(write(overlay.upper("data.csv"), rows.join("\n"))?)
-    });
+    let gauntlet = gauntlet
+        .with_basic_tmp_overlay_mount("/work", |overlay| {
+            let rows: Vec<String> = (1..=100)
+                .map(|i| {
+                    let day = i % 28 + 1;
+                    format!("user_{i},{},2025-01-{day:02}", i * 7 % 1000)
+                })
+                .collect();
+            Ok(write(overlay.upper("data.csv"), rows.join("\n"))?)
+        })
+        .freeze();
 
     gauntlet
         .sh(
@@ -48,31 +42,24 @@ fn test_data_processing_pipeline(#[case] gauntlet: Gauntlet) -> Result<()> {
             echo "Files: $FILE_COUNT"
         "#,
         )
-        .run()
         .ok();
 
     Ok(())
 }
 
-/// Multi-process build simulation: parallel "compilation" with dependency tracking.
-///
-/// Simulates what a build system does:
-/// - Scan source tree (find)
-/// - Compute dependency hashes (sha256sum)
-/// - Fork workers to "compile" each source (subshells with &)
-/// - Verify all artifacts produced
-/// - Integrity check the output
 #[apply(alpine_test)]
 fn test_build_simulation(#[case] gauntlet: Gauntlet) -> Result<()> {
-    let gauntlet = gauntlet.with_basic_tmp_overlay_mount("/work", |overlay| {
-        let src = overlay.upper("src");
-        create_dir(&src)?;
-        write(src.join("main.c"), "function main() { return 0; }")?;
-        write(src.join("helper.c"), "function helper() { return 42; }")?;
-        write(src.join("util.c"), "function util() { return 1; }")?;
-        create_dir(overlay.upper("build"))?;
-        Ok(())
-    });
+    let gauntlet = gauntlet
+        .with_basic_tmp_overlay_mount("/work", |overlay| {
+            let src = overlay.upper("src");
+            create_dir(&src)?;
+            write(src.join("main.c"), "function main() { return 0; }")?;
+            write(src.join("helper.c"), "function helper() { return 42; }")?;
+            write(src.join("util.c"), "function util() { return 1; }")?;
+            create_dir(overlay.upper("build"))?;
+            Ok(())
+        })
+        .freeze();
 
     gauntlet
         .sh(r#"
@@ -107,25 +94,19 @@ fn test_build_simulation(#[case] gauntlet: Gauntlet) -> Result<()> {
 
             echo "Build OK"
         "#)
-        .run()
         .ok();
 
     Ok(())
 }
 
-/// Full tar roundtrip: extract a real rootfs, analyze it, re-archive.
-///
-/// This is one of the heaviest local workloads:
-/// - Extract a ~3.7MB gzip-compressed tarball (517 files)
-/// - Walk the extracted tree (find + stat)
-/// - Compute integrity checksums for all shared libraries
-/// - Re-archive and compare sizes
 #[apply(alpine_test)]
 fn test_tar_roundtrip_analysis(#[case] gauntlet: Gauntlet) -> Result<()> {
-    let gauntlet = gauntlet.with_basic_tmp_overlay_mount("/work", |overlay| {
-        fs::copy(alpine::ALPINE_TAR_PATH, overlay.upper("alpine.tar.gz"))?;
-        Ok(())
-    });
+    let gauntlet = gauntlet
+        .with_basic_tmp_overlay_mount("/work", |overlay| {
+            fs::copy(alpine::ALPINE_TAR_PATH, overlay.upper("alpine.tar.gz"))?;
+            Ok(())
+        })
+        .freeze();
 
     gauntlet
         .sh(
@@ -153,27 +134,21 @@ fn test_tar_roundtrip_analysis(#[case] gauntlet: Gauntlet) -> Result<()> {
             echo "Original: $ORIG bytes  Re-packed: $NEW bytes"
         "#,
         )
-        .run()
         .ok();
 
     Ok(())
 }
 
-/// Shell scripting: realistic script with pipes, redirects, subshells, and control flow.
-///
-/// Exercises the POSIX shell runtime heavily:
-/// - Pipes and redirections
-/// - Variable expansion, arithmetic
-/// - Subshell isolation (fork)
-/// - File descriptor manipulation
 #[apply(alpine_test)]
 fn test_shell_scripting_realistic(#[case] gauntlet: Gauntlet) -> Result<()> {
-    let gauntlet = gauntlet.with_basic_tmp_overlay_mount("/work", |overlay| {
-        Ok(write(
-            overlay.upper("input.txt"),
-            "hello world\nfoo bar\nbaz qux\nhello again\n",
-        )?)
-    });
+    let gauntlet = gauntlet
+        .with_basic_tmp_overlay_mount("/work", |overlay| {
+            Ok(write(
+                overlay.upper("input.txt"),
+                "hello world\nfoo bar\nbaz qux\nhello again\n",
+            )?)
+        })
+        .freeze();
 
     gauntlet
         .sh(r#"
@@ -207,22 +182,19 @@ fn test_shell_scripting_realistic(#[case] gauntlet: Gauntlet) -> Result<()> {
 
             echo "All shell tests passed"
         "#)
-        .run()
         .ok();
 
     Ok(())
 }
 
-/// Concurrent process spawning: fork bomb lite.
-///
-/// Spawns many concurrent subshells that each perform file I/O,
-/// testing fork/exec under load with correct state inheritance.
 #[apply(alpine_test)]
 fn test_concurrent_process_spawning(#[case] gauntlet: Gauntlet) -> Result<()> {
-    let gauntlet = gauntlet.with_basic_tmp_overlay_mount("/work", |overlay| {
-        create_dir(overlay.upper("results"))?;
-        Ok(())
-    });
+    let gauntlet = gauntlet
+        .with_basic_tmp_overlay_mount("/work", |overlay| {
+            create_dir(overlay.upper("results"))?;
+            Ok(())
+        })
+        .freeze();
 
     gauntlet
         .sh(
@@ -247,23 +219,14 @@ fn test_concurrent_process_spawning(#[case] gauntlet: Gauntlet) -> Result<()> {
             echo "All 10 workers completed"
         "#,
         )
-        .run()
         .ok();
 
     Ok(())
 }
 
-/// apk package manager: download and install a package.
-///
-/// The ultimate real-world smoke test. apk exercises:
-/// - Network I/O (HTTPS downloads)
-/// - Fork/exec (spawns ssl_client, wget)
-/// - Complex filesystem operations (linkat, rename, mkdir, chmod)
-/// - Symlink creation and resolution
-/// - Temp file handling
-/// - Deep fork trees
 #[apply(alpine_test)]
 fn test_apk_add_package(#[case] gauntlet: Gauntlet) -> Result<()> {
+    let gauntlet = gauntlet.freeze();
     gauntlet
         .sh(r#"
             apk update
@@ -275,25 +238,16 @@ fn test_apk_add_package(#[case] gauntlet: Gauntlet) -> Result<()> {
             apk add npm
             npm --version
         "#)
-        .run()
         .ok()
         .stdout(|o| o.matches(r#"curl [\d.]+"#).matches(r#"\d+\.\d+\.\d+"#));
 
     Ok(())
 }
 
-/// npm package manager: download and install a package.
-///
-/// The ultimate real-world smoke test. npm exercises:
-/// - Network I/O (HTTPS downloads)
-/// - Fork/exec (spawns ssl_client, wget)
-/// - Complex filesystem operations (linkat, rename, mkdir, chmod)
-/// - Symlink creation and resolution
-/// - Temp file handling
-/// - Deep fork trees
 #[apply(alpine_test)]
 #[ignore] // Too slow for regular CI, run manually at will
 fn test_npm_install_gemini(#[case] gauntlet: Gauntlet) -> Result<()> {
+    let gauntlet = gauntlet.freeze();
     gauntlet
         .sh(r#"
             apk add npm
@@ -301,23 +255,16 @@ fn test_npm_install_gemini(#[case] gauntlet: Gauntlet) -> Result<()> {
             npm install -g @google/gemini-cli
             echo -n "Gemini Version: " && gemini --version
         "#)
-        .run()
         .ok()
         .stdout(|o| o.matches(r#"Gemini Version: 0\.[\d.]+"#));
 
     Ok(())
 }
 
-/// The Ultimate Trophy Test: Self-hosting
-///
-/// Builds a Rust application inside Mirage. This exercises nearly every
-/// subsystem: deep fork trees, complex filesystem I/O, network (via apk),
-/// and compiler toolchain execution.
-///
-/// Ignored by default due to its size and time requirements.
 #[apply(alpine_test)]
 #[ignore] // Too slow for regular CI, run manually at will
 fn test_self_hosting_trophy(#[case] gauntlet: Gauntlet) -> Result<()> {
+    let gauntlet = gauntlet.freeze();
     gauntlet
         .sh(r#"
             apk update
@@ -340,7 +287,6 @@ EOF
 
             ./target/debug/hello-world
         "#)
-        .run()
         .ok()
         .stdout(|o| o.matches(r#"Hello from mirage-built rust!"#));
 
@@ -356,7 +302,8 @@ fn test_tar_roundtrip(#[case] gauntlet: Gauntlet) -> anyhow::Result<()> {
 
     let gauntlet = gauntlet
         .with_tmp_bind_mount("/work", MountMode::DefaultReadWrite, |_| Ok(()))
-        .with_bind_mount(TAR_GUEST_PATH, alpine_tar, MountMode::ReadOnly);
+        .with_bind_mount(TAR_GUEST_PATH, alpine_tar, MountMode::ReadOnly)
+        .freeze();
 
     let script = r#"
 FILES_A=$(tar -tvzf TARBED | wc -l)
@@ -374,7 +321,7 @@ echo "tar_roundtrip: roundtrip OK ($FILES_A files each)"
 "#
     .replace("TARBED", TAR_GUEST_PATH);
 
-    gauntlet.sh(&script).run().ok();
+    gauntlet.sh(&script).ok();
 
     Ok(())
 }

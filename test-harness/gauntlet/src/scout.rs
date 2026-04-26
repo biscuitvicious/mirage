@@ -9,7 +9,7 @@ use std::{
 use anyhow::{Context, Result, format_err};
 use tempfile::{NamedTempFile, TempPath};
 
-use crate::{Exec, Gauntlet, Mount, MountImplementation, MountMode};
+use crate::{Command, Frozen, Gauntlet, Mount, MountImplementation, MountMode};
 
 // Automatically embedded binary from the build script.
 const SCOUT_BYTES: &[u8] = include_bytes!(env!("SCOUT_BIN_PATH"));
@@ -40,18 +40,22 @@ impl Scout {
         }
     }
 
-    pub fn sh<'a>(&'a self, runner: &'a Gauntlet, inline_scout_args: impl AsRef<str>) -> Exec<'a> {
+    pub fn sh(
+        &self,
+        gauntlet: &Gauntlet<'_, Frozen>,
+        inline_scout_args: impl AsRef<str>,
+    ) -> Command {
         let script = format!(
             "{} {}",
             self.guest_cmd.to_string_lossy(),
             inline_scout_args.as_ref()
         );
 
-        Exec::sh(runner, &script).mount(self.mount())
+        Command::sh(gauntlet, &script).mount(self.mount())
     }
 
-    pub fn cmd<'a>(&'a self, runner: &'a Gauntlet) -> Exec<'a> {
-        Exec::cmd(runner, self.guest_cmd.to_string_lossy()).mount(self.mount())
+    pub fn cmd(&self, gauntlet: &Gauntlet<'_, Frozen>) -> Command {
+        Command::cmd(gauntlet, self.guest_cmd.to_string_lossy()).mount(self.mount())
     }
 
     pub fn mount(&self) -> Mount {

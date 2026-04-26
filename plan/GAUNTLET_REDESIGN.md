@@ -4,9 +4,10 @@
 
 - [x] **Phase 1: Scout Rename** (owner: maintainer)
 - [x] **Phase 2: DRY Infrastructure** (owner: assistant)
-- [ ] **Phase 3: Type-State Gauntlet + Self-Contained Command** (owner: assistant)
+- [x] **Phase 3: Type-State Gauntlet + Self-Contained Command** (owner: assistant)
 - [ ] **Phase 4: IntoArgs + Refined API** (owner: assistant)
-- [ ] **Phase 5: Cleanup & Documentation** (owner: assistant)
+- [ ] **Phase 5: Gauntlet Unit Test Suite** (owner: assistant)
+- [ ] **Phase 6: Cleanup & Documentation** (owner: assistant)
 
 ---
 
@@ -735,7 +736,19 @@ use `Cell` or `RefCell` for interior mutability. Single-threaded, no contention.
 
 **Commit**: `Add IntoArgs trait and refined scout/cmd/sh entry-point API`
 
-### Phase 5: Cleanup & Documentation (owner: assistant)
+### Phase 5: Gauntlet Unit Test Suite (owner: assistant)
+
+**Scope**: Write comprehensive `#[cfg(test)] mod tests` for the gauntlet library itself.
+
+- `lib.rs`: type-state transitions (freeze/thaw), consuming builders, mount accumulation, env/workdir propagation, TempDir cleanup
+- `command.rs`: argument building, env var merging, mount merging, workdir precedence
+- `output.rs`: Truncation policies, OutputContent categorization, OutputInspector line/captures/contains, Report Display formatting, Capture grouping
+- `scout.rs`: binary extraction, mount point construction, sh/cmd method signatures
+- `mount.rs`: Mount types, OverlayInspector, cmd_mnt_arg_specs formatting
+
+**Commit**: `Add comprehensive unit test suite for gauntlet test harness`
+
+### Phase 6: Cleanup & Documentation (owner: assistant)
 
 **Scope**: Remove dead code, update documentation, final verification.
 
@@ -760,6 +773,7 @@ use `Cell` or `RefCell` for interior mutability. Single-threaded, no contention.
 | 2. DRY Infrastructure | Macros + helpers | ~0 logic changes | Low |
 | 3. Type-State + Command | Merged: freeze/thaw + Command + terminators | ~113 (add `.freeze()`, remove `.run()`) | Medium |
 | 4. IntoArgs + Refined API | New arg syntax, scout integration | ~15 scout tests | Low |
-| 5. Cleanup & Docs | Dead code, AGENTS.md | ~0 | Low |
+| 5. Gauntlet Unit Tests | Comprehensive unit test suite for gauntlet lib | ~0 (new tests) | Low |
+| 6. Cleanup & Docs | Dead code, AGENTS.md | ~0 | Low |
 
-Phase 3 is the big migration. Phases 1, 2, 4, and 5 are incremental.
+Phase 3 is the big migration. Phases 1, 2, 4, 5, and 6 are incremental.
