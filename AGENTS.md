@@ -1,5 +1,9 @@
 # Mirage
 
+> **What Mirage is:** A filesystem virtualization tool that lets you present custom mount stacks, overlay directories, and copy-on-write layers to unprivileged programs using only `ptrace` + seccomp-bpf. It is designed to give programs the filesystem layout they expect (e.g. rooted trees, layered package installs) on systems where you cannot create real mounts — most notably Android (Termux) and other restricted environments.
+>
+> **What Mirage is not:** A security sandbox or jail. It does not isolate network access, PIDs, signals, or user identities for the sake of hardening. While it intercepts some syscalls for correctness (e.g. preventing a tracee from calling `mount` and breaking the host mount namespace), the goal is *virtualization convenience*, not *security isolation*. If you need a real sandbox, use a proper container runtime with namespaces and cgroups.
+
 Modular Rust userspace container runtime for Android (Termux). Uses `ptrace` (SEIZE mode) + seccomp-bpf to virtualize the filesystem and intercept syscalls — no root required.
 
 See [DEV_GUIDELINES.md](DEV_GUIDELINES.md) for code conventions and development patterns.
