@@ -33,6 +33,8 @@ pub struct Command {
     mounts: Vec<Mount>,
     envs: HashMap<String, String>,
     workdir: Option<String>,
+    uid: Option<u32>,
+    gid: Option<u32>,
     context_store: GauntletTemp,
 }
 
@@ -50,6 +52,8 @@ impl Command {
             mounts: Vec::new(),
             envs: HashMap::new(),
             workdir: None,
+            uid: None,
+            gid: None,
             context_store: gauntlet.tmp.clone(),
         }
     }
@@ -121,6 +125,16 @@ impl Command {
 
     pub fn workdir(mut self, dir: impl Into<String>) -> Self {
         self.workdir = Some(dir.into());
+        self
+    }
+
+    pub fn uid(mut self, uid: u32) -> Self {
+        self.uid = Some(uid);
+        self
+    }
+
+    pub fn gid(mut self, gid: u32) -> Self {
+        self.gid = Some(gid);
         self
     }
 
@@ -268,6 +282,16 @@ impl Command {
         if let Some(workdir) = self.workdir.as_ref().or(self.gauntlet_workdir.as_ref()) {
             args.push("-w".to_string());
             args.push(workdir.clone());
+        }
+
+        if let Some(uid) = self.uid {
+            args.push("--uid".to_string());
+            args.push(uid.to_string());
+        }
+
+        if let Some(gid) = self.gid {
+            args.push("--gid".to_string());
+            args.push(gid.to_string());
         }
 
         args.push(self.program.clone());

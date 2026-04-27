@@ -114,6 +114,10 @@ pub const SECCOMP_TRACE_SYSCALLS: &[Sysnr] = &[
     Sysnr::fstat,       // fd stat (for synthetic fd virtualization)
     Sysnr::getcwd,      // get working directory (path rewrite)
     Sysnr::getdents64,  // directory listing (VFS entry merging)
+    Sysnr::getegid,     // effective group identity (virtualization)
+    Sysnr::geteuid,     // effective user identity (virtualization)
+    Sysnr::getgid,      // group identity (virtualization)
+    Sysnr::getuid,      // user identity (virtualization)
     Sysnr::lstat,       // stat without symlink follow
     Sysnr::lchown,      // file ownership change without following symlinks
     Sysnr::mkdir,       // directory creation
@@ -156,6 +160,7 @@ pub const SECCOMP_TRACE_SYSCALLS: &[Sysnr] = &[
     Sysnr::fchdir,      // working directory change via fd
     Sysnr::fchmod,      // fd mode change (synthetic fd virtualization)
     Sysnr::fchmodat,    // file mode change (dirfd variant)
+    Sysnr::fchmodat2,   // file mode change (dirfd variant, newer)
     Sysnr::fchown,      // fd ownership change (synthetic fd virtualization)
     Sysnr::fchownat,    // file ownership change (dirfd variant)
     Sysnr::fallocate,   // fd space allocation (synthetic fd virtualization)

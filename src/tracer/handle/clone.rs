@@ -52,10 +52,22 @@ pub fn clone_fork_event_stop(
                 )
             };
 
+            let child_identity = thread.virtual_identity();
             let mut child_thread = TracedThread::new(
                 TraceeThread::new(child_pid),
                 &mut thread.vfs,
                 Arc::clone(&thread.stats),
+                &crate::config::IdentityConfig {
+                    uid: child_identity.uid,
+                    gid: child_identity.gid,
+                    euid: child_identity.euid,
+                    egid: child_identity.egid,
+                    ruid: child_identity.ruid,
+                    rgid: child_identity.rgid,
+                    suid: child_identity.suid,
+                    sgid: child_identity.sgid,
+                    groups: child_identity.groups,
+                },
             );
 
             child_thread.work.pending.sigstop_suppression = true;

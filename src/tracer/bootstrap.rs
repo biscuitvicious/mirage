@@ -31,6 +31,7 @@ use util::{
     fmt::trunc::{Truncate, truncating_join},
 };
 
+use crate::config::IdentityConfig;
 use crate::tracee::{syscall_info::ProgramState, thread::TraceeThread};
 
 use super::{
@@ -99,6 +100,7 @@ pub struct BootstrapInit {
     pub argv: Vec<CString>,
     pub envp: Vec<CString>,
     pub quiet: bool,
+    pub identity: IdentityConfig,
 }
 
 #[derive(Debug)]
@@ -123,6 +125,7 @@ pub struct BootstrapForkParent {
     pub guest_workdir: PathBuf,
     pub quiet: bool,
     pub seccomp: bool,
+    pub identity: IdentityConfig,
 }
 
 #[derive(Debug)]
@@ -131,6 +134,7 @@ pub struct BootstrapHandover {
     pub stats: Arc<RefCell<ProgramStats>>,
     pub root_child: TracedThread,
     pub seccomp: bool,
+    pub identity: IdentityConfig,
 }
 
 #[derive(Debug)]
@@ -152,6 +156,7 @@ impl Bootstrap {
         keep_env: bool,
         env_vars: Vec<String>,
         quiet: bool,
+        identity: IdentityConfig,
     ) -> Result<Self> {
         let (c_cmd, c_argv, c_envp) = Self::build_execv_arguments(cmd, args, keep_env, env_vars)?;
 
@@ -181,6 +186,7 @@ impl Bootstrap {
             argv: c_argv,
             envp: c_envp,
             quiet,
+            identity,
         }))
     }
 
@@ -297,6 +303,7 @@ impl BootstrapInit {
                     guest_workdir: self.guest_workdir,
                     quiet: self.quiet,
                     seccomp,
+                    identity: self.identity,
                 })
                 .dispatch()
             }
@@ -593,8 +600,12 @@ impl BootstrapForkParent {
 
             // Create the root thread supervisor
             #[allow(clippy::arc_with_non_send_sync)]
-            let mut root_thread =
-                TracedThread::new(self.tracee, &mut self.vfs, Arc::clone(&self.stats));
+            let mut root_thread = TracedThread::new(
+                self.tracee,
+                &mut self.vfs,
+                Arc::clone(&self.stats),
+                &self.identity,
+            );
 
             if !self.seccomp {
                 // When seccomp is disabled, we resume from PTRACE_EVENT_EXEC using
@@ -629,6 +640,7 @@ impl BootstrapForkParent {
                 stats: self.stats,
                 root_child: root_thread,
                 seccomp: self.seccomp,
+                identity: self.identity,
             })
         } else {
             bail!("Child did not reach execve. Status: {:?}", status);

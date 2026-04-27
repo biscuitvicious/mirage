@@ -57,6 +57,9 @@ pub fn syscall_entry_stop(thread: &mut TracedThread, syscall: &mut CurrentSyscal
         clone => identity::capture_clone_flags(thread, syscall),
         exit_group => identity::capture_exit_status(thread, syscall),
         setuid | setgid => return suppress(thread, syscall, Ok(0)),
+        getuid | geteuid | getgid | getegid => {
+            return identity::get_identity_entry(thread, syscall);
+        }
         execve | execveat => {
             let regs = thread.tracee.registers.load::<EntryStop>()?;
             return execve::entry_stop(thread, syscall, &regs);

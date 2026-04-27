@@ -19,6 +19,8 @@ use tracing::{
     Level, debug, debug_span, error, info, info_span, instrument, trace, trace_span, warn,
 };
 
+use crate::config::IdentityConfig;
+
 use super::{
     ThreadAction,
     bootstrap::BootstrapHandover,
@@ -41,6 +43,10 @@ pub struct Hypervisor {
     root_exit_code: Option<i32>,
     stats: Arc<RefCell<ProgramStats>>,
     seccomp: bool,
+    /// Virtual identity config. Currently used for `getuid`/`getgid` handlers;
+    /// will be used for `setuid`/`setgroups` mutable identity in Phase 2.
+    #[allow(dead_code)]
+    identity: IdentityConfig,
 }
 // Hypervisor
 // ==========================================
@@ -52,6 +58,7 @@ impl Hypervisor {
             stats,
             root_child,
             seccomp: seccomp_mode,
+            identity,
         } = handover;
         let root_pid = root_child.pid;
 
@@ -65,6 +72,7 @@ impl Hypervisor {
             root_exit_code: None,
             stats,
             seccomp: seccomp_mode,
+            identity,
         }
     }
 
@@ -515,7 +523,8 @@ mod tests {
     /// This verifies the fix for race conditions where child events arrive before parent fork events.
     #[test]
     fn test_inheritance_safety_respects_dirty_flags() {
-        let mut parent_env = ProcessEnvironment::new();
+        let host_identity = crate::config::IdentityConfig::from_host();
+        let mut parent_env = ProcessEnvironment::new(&host_identity);
         parent_env.cwd = PathBuf::from("/work/parent");
         parent_env.cwd_dirty = true;
         parent_env
@@ -523,7 +532,7 @@ mod tests {
             .insert(3, PathBuf::from("/work/inherited"));
 
         // Case 1: Child is clean, should inherit everything
-        let mut child_clean = ProcessEnvironment::new();
+        let mut child_clean = ProcessEnvironment::new(&host_identity);
         assert!(!child_clean.cwd_dirty);
 
         // Simulate inheritance logic from dispatch_wait_status
@@ -543,7 +552,7 @@ mod tests {
         );
 
         // Case 2: Child already modified CWD and FDs (the race condition)
-        let mut child_dirty = ProcessEnvironment::new();
+        let mut child_dirty = ProcessEnvironment::new(&host_identity);
         child_dirty.cwd = PathBuf::from("/work/child_changed");
         child_dirty.cwd_dirty = true;
         child_dirty.fd_dirty.insert(3); // Child already closed or reused FD 3

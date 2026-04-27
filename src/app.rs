@@ -11,7 +11,7 @@ use tracing::info;
 
 use util::fmt::quote_shell_args;
 
-use crate::config::{Config, verbose::Verbose};
+use crate::config::{Config, IdentityConfig, verbose::Verbose};
 
 use crate::{
     tracer::{
@@ -50,6 +50,14 @@ pub struct Args {
 
     #[arg(short = 'w', long)]
     work_dir: Option<String>,
+
+    /// Virtual UID for the tracee (default: host UID)
+    #[arg(long, value_name = "UID")]
+    uid: Option<u32>,
+
+    /// Virtual GID for the tracee (default: host GID)
+    #[arg(long, value_name = "GID")]
+    gid: Option<u32>,
 
     /// Command to run
     #[arg(required = true)]
@@ -101,6 +109,9 @@ where
     let workdir = resolve_workdir(&vfs, app_args.work_dir.as_deref(), cwd);
     info!(?workdir, "Resolved working directory");
 
+    let identity = build_identity(&app_args);
+    info!(?identity, "Resolved virtual identity");
+
     let result = Bootstrap::new(
         vfs,
         stats,
@@ -112,6 +123,7 @@ where
         app_args.keep_env,
         app_args.env_vars,
         app_args.quiet,
+        identity,
     )?
     .dispatch();
 
@@ -129,6 +141,24 @@ where
             result
         ),
     }
+}
+
+fn build_identity(args: &Args) -> IdentityConfig {
+    let mut identity = IdentityConfig::from_host();
+    if let Some(uid) = args.uid {
+        identity.uid = uid;
+        identity.euid = uid;
+        identity.ruid = uid;
+        identity.suid = uid;
+    }
+    if let Some(gid) = args.gid {
+        identity.gid = gid;
+        identity.egid = gid;
+        identity.rgid = gid;
+        identity.sgid = gid;
+        identity.groups = vec![gid];
+    }
+    identity
 }
 
 fn build_vfs(bind_specs: &[String], stats: &Arc<RefCell<ProgramStats>>) -> Result<VFS> {

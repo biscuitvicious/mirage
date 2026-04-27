@@ -8,6 +8,8 @@ use std::{
 
 use nix::unistd::Pid;
 
+use crate::config::IdentityConfig;
+
 use super::memory::scratch::TracerScratchArea;
 
 /// Per-process environment shared by all threads in a thread group.
@@ -23,6 +25,41 @@ use super::memory::scratch::TracerScratchArea;
 /// - **Fork vs thread**: On fork, a deep copy is created via `inherit_from()`. On thread
 ///   clone (`CLONE_THREAD`), the same `Arc` is cloned — all threads share the same env.
 /// - **What's NOT here**: Per-syscall working state lives in `WorkState`, not here.
+///
+/// Mutable virtual identity state for a tracee process.
+///
+/// Initialized from `IdentityConfig` at process creation, but can be mutated
+/// by `setuid`/`setgid`/`setgroups` handlers so that `getuid`/`getgid` return
+/// the *current* virtual identity, not just the startup default.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VirtualIdentity {
+    pub uid: u32,
+    pub gid: u32,
+    pub euid: u32,
+    pub egid: u32,
+    pub ruid: u32,
+    pub rgid: u32,
+    pub suid: u32,
+    pub sgid: u32,
+    pub groups: Vec<u32>,
+}
+
+impl From<&IdentityConfig> for VirtualIdentity {
+    fn from(cfg: &IdentityConfig) -> Self {
+        Self {
+            uid: cfg.uid,
+            gid: cfg.gid,
+            euid: cfg.euid,
+            egid: cfg.egid,
+            ruid: cfg.ruid,
+            rgid: cfg.rgid,
+            suid: cfg.suid,
+            sgid: cfg.sgid,
+            groups: cfg.groups.clone(),
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct ProcessEnvironment {
     /// Current working directory from the guest's perspective.
@@ -47,16 +84,12 @@ pub struct ProcessEnvironment {
     pub fd_dirty: HashSet<u64>,
     /// Merged ranges of dirty FDs for efficient close_range handling.
     pub fd_dirty_ranges: Vec<RangeInclusive<u64>>,
-}
-
-impl Default for ProcessEnvironment {
-    fn default() -> Self {
-        Self::new()
-    }
+    /// Current virtual identity. Mutable via `setuid`/`setgid`/`setgroups` handlers.
+    pub virtual_identity: VirtualIdentity,
 }
 
 impl ProcessEnvironment {
-    pub fn new() -> Self {
+    pub fn new(identity: &IdentityConfig) -> Self {
         ProcessEnvironment {
             cwd: PathBuf::from("/"),
             fd_paths: HashMap::new(),
@@ -66,6 +99,7 @@ impl ProcessEnvironment {
             cwd_dirty: false,
             fd_dirty: HashSet::new(),
             fd_dirty_ranges: Vec::new(),
+            virtual_identity: VirtualIdentity::from(identity),
         }
     }
 
@@ -151,6 +185,7 @@ impl ProcessEnvironment {
             cwd_dirty: false,
             fd_dirty: HashSet::new(),
             fd_dirty_ranges: Vec::new(),
+            virtual_identity: parent.virtual_identity.clone(),
         }))
     }
 }
@@ -159,9 +194,13 @@ impl ProcessEnvironment {
 mod tests {
     use super::*;
 
+    fn test_identity() -> IdentityConfig {
+        IdentityConfig::from_host()
+    }
+
     #[test]
     fn test_add_dirty_range_max() {
-        let mut env = ProcessEnvironment::new();
+        let mut env = ProcessEnvironment::new(&test_identity());
         env.add_dirty_range(100, u64::MAX);
         assert!(env.is_fd_dirty(100));
         assert!(env.is_fd_dirty(1000));
@@ -171,7 +210,7 @@ mod tests {
 
     #[test]
     fn test_is_fd_dirty_ranges() {
-        let mut env = ProcessEnvironment::new();
+        let mut env = ProcessEnvironment::new(&test_identity());
         env.add_dirty_range(10, 20);
         assert!(env.is_fd_dirty(10));
         assert!(env.is_fd_dirty(15));
@@ -182,7 +221,7 @@ mod tests {
 
     #[test]
     fn test_add_dirty_range_merging() {
-        let mut env = ProcessEnvironment::new();
+        let mut env = ProcessEnvironment::new(&test_identity());
         env.add_dirty_range(10, 20);
         env.add_dirty_range(21, 30);
         assert_eq!(env.fd_dirty_ranges.len(), 1);

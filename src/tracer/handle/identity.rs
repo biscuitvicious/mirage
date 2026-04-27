@@ -2,7 +2,8 @@ use anyhow::{Context, Result};
 use nix::errno::Errno;
 use tracing::trace;
 
-use crate::tracee::registers::ExitStop;
+use crate::registry::generated::Sysnr;
+use crate::tracee::registers::{EntryStop, ExitStop};
 
 use crate::tracer::{thread::TracedThread, work_state::CurrentSyscall};
 
@@ -24,6 +25,32 @@ pub fn capture_exit_status(thread: &mut TracedThread, syscall: &CurrentSyscall) 
 
 pub fn clear_clone_flags(thread: &mut TracedThread) {
     thread.work.pending.clone_flags = None;
+}
+
+/// Intercept getuid/geteuid/getgid/getegid and return the virtual identity.
+///
+/// These syscalls take no arguments and return a single integer in the result
+/// register. We suppress the syscall entirely and inject the virtual value at
+/// the entry stop, so the kernel never sees the real call.
+pub fn get_identity_entry(thread: &mut TracedThread, syscall: &mut CurrentSyscall) -> Result<()> {
+    let env = thread.env.borrow();
+    let id = &env.virtual_identity;
+    let value = match syscall.nr {
+        Sysnr::getuid => id.uid,
+        Sysnr::geteuid => id.euid,
+        Sysnr::getgid => id.gid,
+        Sysnr::getegid => id.egid,
+        _ => unreachable!(
+            "get_identity_entry called with non-identity syscall: {}",
+            syscall.nr
+        ),
+    };
+    drop(env);
+
+    let regs = thread.tracee.registers.load::<EntryStop>()?;
+    syscall.suppress(Ok(value as u64), &regs)?;
+    trace!(syscall = %syscall.nr, value, "Injected virtual identity");
+    Ok(())
 }
 
 pub fn uname_nodename_rewrite(thread: &mut TracedThread, syscall: &CurrentSyscall) -> Result<()> {

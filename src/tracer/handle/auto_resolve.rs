@@ -157,8 +157,9 @@ static AUTO_RESOLVE_MAPPING: LazyLock<AutoResolveMapping> = LazyLock::new(|| {
     };
 
     mapping = mapping
-        + [fchmodat, fchmodat2, fchownat, utimensat, chmod, chown, creat, truncate]
-            * PathArgPolicy::write().follow()
+        + [
+            fchmodat, fchmodat2, fchownat, utimensat, chmod, chown, creat, truncate,
+        ] * PathArgPolicy::write().follow()
         + [
             openat, openat2, faccessat, faccessat2, statx, open, stat, access, chdir, statfs,
         ] * PathArgPolicy::read().follow()

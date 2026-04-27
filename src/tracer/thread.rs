@@ -9,6 +9,7 @@ use nix::{
 };
 use tracing::{Level, debug, debug_span, field::Empty, instrument, trace, warn};
 
+use crate::config::IdentityConfig;
 use crate::tracee::{
     syscall_info::{SyscallInfo, SyscallStage},
     thread::TraceeThread,
@@ -72,16 +73,25 @@ impl TracedThread {
         tracee: TraceeThread,
         vfs: &mut VFS,
         syscall_time: Arc<RefCell<ProgramStats>>,
+        identity: &IdentityConfig,
     ) -> Self {
         Self {
             pid: tracee.pid,
             tgid: tracee.pid.as_raw(),
             tracee,
-            env: Arc::new(RefCell::new(ProcessEnvironment::new())),
+            env: Arc::new(RefCell::new(ProcessEnvironment::new(identity))),
             work: WorkState::default(),
             vfs: VfsRef::new(vfs),
             stats: syscall_time,
         }
+    }
+
+    /// Returns the current virtual identity of this thread.
+    ///
+    /// For threads (`CLONE_THREAD`), this reflects the shared process identity.
+    /// For forked children, it reflects the identity at the time of fork.
+    pub fn virtual_identity(&self) -> crate::tracer::process_env::VirtualIdentity {
+        self.env.borrow().virtual_identity.clone()
     }
 
     /// Resumes the tracee, delivering the first of any pending signals (FIFO order).

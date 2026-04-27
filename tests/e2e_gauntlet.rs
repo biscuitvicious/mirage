@@ -3571,3 +3571,66 @@ test -f newdir/touched.txt 2>&1 || { echo "VERIFY: newdir/touched.txt missing"; 
 
 echo "All verification checks passed."
 "#;
+
+// --- Identity virtualization e2e tests ---
+
+/// Verifies that `getuid`/`getgid` return the host's real UID/GID by default
+/// (transparent virtualization — no behavior change unless explicitly configured).
+#[apply(gauntlet_test)]
+fn test_identity_default_transparent(#[case] gauntlet: Gauntlet) -> Result<()> {
+    let runner = gauntlet.runner();
+
+    // Query host UID/GID for comparison
+    let host_uid = nix::unistd::getuid().as_raw().to_string();
+    let host_gid = nix::unistd::getgid().as_raw().to_string();
+
+    runner.sh("id -u").ok().stdout(|o| o.contains(&host_uid));
+
+    runner.sh("id -g").ok().stdout(|o| o.contains(&host_gid));
+
+    Ok(())
+}
+
+/// Verifies that `--uid 0 --gid 0` makes the tracee appear as root.
+#[apply(gauntlet_test)]
+fn test_identity_virtual_root(#[case] gauntlet: Gauntlet) -> Result<()> {
+    let runner = gauntlet.runner();
+
+    runner
+        .sh("id -u")
+        .uid(0)
+        .gid(0)
+        .ok()
+        .stdout(|o| o.contains("0"));
+
+    runner
+        .sh("id -g")
+        .uid(0)
+        .gid(0)
+        .ok()
+        .stdout(|o| o.contains("0"));
+
+    Ok(())
+}
+
+/// Verifies that arbitrary `--uid`/`--gid` values are reflected correctly.
+#[apply(gauntlet_test)]
+fn test_identity_virtual_arbitrary(#[case] gauntlet: Gauntlet) -> Result<()> {
+    let runner = gauntlet.runner();
+
+    runner
+        .sh("id -u")
+        .uid(1234)
+        .gid(5678)
+        .ok()
+        .stdout(|o| o.contains("1234"));
+
+    runner
+        .sh("id -g")
+        .uid(1234)
+        .gid(5678)
+        .ok()
+        .stdout(|o| o.contains("5678"));
+
+    Ok(())
+}
