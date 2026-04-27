@@ -156,8 +156,8 @@ impl GauntletTemp {
 
         let identity_mnt_dir_name_builder = FixedWidthCounter::new("identity", "", 2);
 
-        // FIXME: the idea was to relativize(tmp_dir.path()) for cleaner diagnostic output,
-        // FIXME: but relative paths in mirage mount specs don't currently work
+        // NOTE: relativizing tmp_dir.path() would produce cleaner diagnostic output,
+        // but mirage mount specs currently require absolute paths.
         Ok(Self {
             inner: Arc::new(GauntletTempInner {
                 base_dir: env.base_dir.clone(),
