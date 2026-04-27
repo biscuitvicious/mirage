@@ -172,15 +172,15 @@ This requires storing the original guest PID request somewhere (on `CurrentSysca
 
 ## Implementation Order
 
-### Phase 1: Static Identity (getuid/geteuid/getgid/getegid)
+### Phase 1: Static Identity (getuid/geteuid/getgid/getegid) — ✅ COMPLETED
 
 - Add `--uid`/`--gid` CLI args
 - Add `IdentityConfig` to `Config`
 - Add `getuid`/`geteuid`/`getgid`/`getegid` to BPF filter
-- Implement handlers in `handle/identity.rs` (or new `handle/identity_virtualization.rs`)
+- Implement handlers in `handle/identity.rs`
 - Add gauntlet tests verifying `id` / `whoami` output
 
-### Phase 2: Extended Identity (getresuid/getresgid/getgroups)
+### Phase 2: Extended Identity (getresuid/getresgid/getgroups/setgroups/setfsuid/setfsgid) — ✅ COMPLETED
 
 - Add `VirtualIdentity` to `ProcessEnvironment`
 - Implement scratch-memory write for multi-value identity syscalls
@@ -188,21 +188,19 @@ This requires storing the original guest PID request somewhere (on `CurrentSysca
 - Add `setgroups`/`setfsgid`/`setfsuid` handlers that mutate `VirtualIdentity`
 - Test with `getent group` / `id -G`
 
-### Phase 3: PID Namespace (getpid/getppid/gettid)
+### Phase 3: PID Namespace (getpid/getppid/gettid) — ⏸️ DEFERRED
 
-- Add `PidMap` to `Hypervisor`
-- Assign guest PIDs/TIDs at bootstrap and fork/clone events
-- Add `getpid`/`getppid`/`gettid` to BPF filter
-- Implement handlers returning virtual PIDs
-- Test with `echo $$` / `echo $PPID`
+> **Superseded by `plan/PID_VIRTUALIZATION.md`.**
+>
+> Partial PID virtualization (getpid without /proc, signals, and wait translation) creates dangerous coherence gaps where `getpid()` returns a virtual value but `/proc/self/status`, `si_pid`, and `waitpid()` return host values. This breaks any program that cross-checks these surfaces.
+>
+> Decision: defer until we can implement the full coherent PID namespace (estimated 3–6 months). See `plan/PID_VIRTUALIZATION.md` for the complete surface inventory and phased roadmap.
 
-### Phase 4: Signal & Wait Translation
+### Phase 4: Signal & Wait Translation — ⏸️ DEFERRED
 
-- Add `kill`/`tkill`/`tgkill` to BPF filter
-- Implement PID translation + boundary check
-- Add `wait4`/`waitid` to BPF filter
-- Implement bidirectional translation
-- Test with multi-process shell scripts and signal handlers
+> **Superseded by `plan/PID_VIRTUALIZATION.md`.**
+>
+> Depends on Phase 3. Deferred alongside it.
 
 ---
 

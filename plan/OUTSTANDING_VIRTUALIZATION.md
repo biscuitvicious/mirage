@@ -17,31 +17,26 @@ This document outlines the requirements and strategies for virtualizing the rema
     *   **Objective:** Passthrough with monitoring.
     *   **Implementation:** Allow these to pass to the host kernel. They should be tracked in `ProgramStats` to measure I/O impact.
 
-## 2. Identity Virtualization
-**Syscalls:** `getuid`, `geteuid`, `getgid`, `getegid`, `getresuid`, `getresgid`, `getgroups`, `setgroups`.
+## 2. Identity Virtualization — ✅ COMPLETED
+**Syscalls:** `getuid`, `geteuid`, `getgid`, `getegid`, `getresuid`, `getresgid`, `getgroups`, `setgroups`, `setfsuid`, `setfsgid`.
 
 *   **Objective:** Provide a consistent "root-like" identity for applications that require UID 0 to function (e.g., package managers).
-*   **Implementation:** Suppress these syscalls to return virtualized IDs (defaulting to `0`). This ensures consistency with the existing `setuid`/`setgid` mocks and maintains the illusion of a privileged environment within the jail.
+*   **Implementation:** Suppress these syscalls to return virtualized IDs (defaulting to host UID/GID for transparency, configurable via `--uid`/`--gid`).
+*   **Status:** Fully implemented. See `plan/IDENTITY_VIRTUALIZATION.md` for design details.
 
-## 3. Process & PID Namespace
+## 3. Process & PID Namespace — ⏸️ DEFERRED
 **Syscalls:** `getpid`, `getppid`, `gettid`, `wait4`, `waitid`.
 
-*   **Objective:** Isolate the tracee from the host process tree and provide stable PID numbering.
-*   **Implementation:**
-    *   **State:** Introduce a `PidMap` in the `Hypervisor` to maintain mappings between `HostPID` and `GuestPID`.
-    *   **Getters:** `getpid`, `getppid`, and `gettid` should be suppressed to return the mapped `GuestPID`.
-    *   **Waiters:** `wait4` and `waitid` require bi-directional translation. 
-        *   **Entry:** Translate `GuestPID` arguments to `HostPID`.
-        *   **Exit:** Translate the returned `HostPID` back to the `GuestPID` for the tracee.
+> **Superseded by `plan/PID_VIRTUALIZATION.md`.**
+>
+> Partial PID virtualization creates dangerous coherence gaps (e.g. `getpid()` returns a virtual value but `/proc/self/status`, `si_pid`, and `waitpid()` return host values). Deferred until the full coherent PID namespace can be implemented. See `plan/PID_VIRTUALIZATION.md` for the complete surface inventory, architecture, and phased roadmap (estimated 3–6 months).
 
-## 4. Signal Isolation
+## 4. Signal Isolation — ⏸️ DEFERRED
 **Syscalls:** `kill`, `tkill`, `tgkill`.
 
-*   **Objective:** Restrict signaling to processes within the virtualized process tree.
-*   **Implementation:**
-    *   The handler must validate the target PID against the `PidMap`.
-    *   If the target is outside the mapping (host process), return `ESRCH`.
-    *   If valid, rewrite the `GuestPID` argument to the corresponding `HostPID` before allowing the syscall to proceed.
+> **Superseded by `plan/PID_VIRTUALIZATION.md`.**
+>
+> Depends on PID namespace foundation. Deferred alongside it.
 
 ## 5. Resource Constraints
 **Syscalls:** `prlimit64`, `getrlimit`, `setrlimit`.
@@ -71,12 +66,12 @@ This document outlines the requirements and strategies for virtualizing the rema
 
 ### Implementation Summary Table
 
-| Category | Primary Strategy | Complexity | Priority |
-| :--- | :--- | :--- | :--- |
-| **Identity** | Static Mocking (Return 0) | Low | High |
-| **Process** | Bi-directional PID Mapping | Medium | High |
-| **Signals** | PID Translation + Boundary Check | Medium | High |
-| **VFS (futimens)** | FD Lookup + RO Check | Low | Medium |
-| **Resources** | Limit Masking | Low | Medium |
-| **Memory** | Passthrough + Collision Guard | Low | Low |
-| **Network** | Suppression / Port Rewriting | High | Low |
+| Category | Primary Strategy | Complexity | Priority | Status |
+| :--- | :--- | :--- | :--- | :--- |
+| **Identity** | Static Mocking (Return 0) | Low | High | ✅ Implemented |
+| **Process** | Bi-directional PID Mapping | Medium | — | ⏸️ Deferred (see PID_VIRTUALIZATION.md) |
+| **Signals** | PID Translation + Boundary Check | Medium | — | ⏸️ Deferred (see PID_VIRTUALIZATION.md) |
+| **VFS (futimens)** | FD Lookup + RO Check | Low | Medium | 📋 Open |
+| **Resources** | Limit Masking | Low | Medium | 📋 Open |
+| **Memory** | Passthrough + Collision Guard | Low | Low | 📋 Open |
+| **Network** | Suppression / Port Rewriting | High | Low | 📋 Open |
