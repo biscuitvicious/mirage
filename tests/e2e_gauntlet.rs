@@ -3634,3 +3634,50 @@ fn test_identity_virtual_arbitrary(#[case] gauntlet: Gauntlet) -> Result<()> {
 
     Ok(())
 }
+
+/// Verifies that getresuid/getresgid return the configured virtual identity.
+#[apply(gauntlet_test)]
+fn test_identity_getresuid_getresgid(#[case] gauntlet: Gauntlet) -> Result<()> {
+    let runner = gauntlet.runner();
+
+    // With --uid 0 --gid 0, getresuid should return 0 0 0
+    runner
+        .sh("id -ru")
+        .uid(0)
+        .gid(0)
+        .ok()
+        .stdout(|o| o.contains("0"));
+
+    runner
+        .sh("id -rg")
+        .uid(0)
+        .gid(0)
+        .ok()
+        .stdout(|o| o.contains("0"));
+
+    // With arbitrary UID/GID
+    runner
+        .sh("id -ru")
+        .uid(1234)
+        .gid(5678)
+        .ok()
+        .stdout(|o| o.contains("1234"));
+
+    Ok(())
+}
+
+/// Verifies that getgroups reflects the configured virtual groups.
+#[apply(gauntlet_test)]
+fn test_identity_getgroups(#[case] gauntlet: Gauntlet) -> Result<()> {
+    let runner = gauntlet.runner();
+
+    // Default groups for root should contain 0
+    runner
+        .sh("id -G")
+        .uid(0)
+        .gid(0)
+        .ok()
+        .stdout(|o| o.contains("0"));
+
+    Ok(())
+}

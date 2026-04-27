@@ -60,6 +60,24 @@ pub fn syscall_entry_stop(thread: &mut TracedThread, syscall: &mut CurrentSyscal
         getuid | geteuid | getgid | getegid => {
             return identity::get_identity_entry(thread, syscall);
         }
+        getresuid => {
+            return identity::getresuid_entry(thread, syscall);
+        }
+        getresgid => {
+            return identity::getresgid_entry(thread, syscall);
+        }
+        getgroups => {
+            return identity::getgroups_entry(thread, syscall);
+        }
+        setgroups => {
+            return identity::setgroups_entry(thread, syscall);
+        }
+        setfsuid => {
+            return identity::setfsuid_entry(thread, syscall);
+        }
+        setfsgid => {
+            return identity::setfsgid_entry(thread, syscall);
+        }
         execve | execveat => {
             let regs = thread.tracee.registers.load::<EntryStop>()?;
             return execve::entry_stop(thread, syscall, &regs);

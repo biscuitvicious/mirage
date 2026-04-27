@@ -117,7 +117,13 @@ pub const SECCOMP_TRACE_SYSCALLS: &[Sysnr] = &[
     Sysnr::getegid,     // effective group identity (virtualization)
     Sysnr::geteuid,     // effective user identity (virtualization)
     Sysnr::getgid,      // group identity (virtualization)
+    Sysnr::getgroups,   // group list (virtualization)
+    Sysnr::getresgid,   // real/effective/saved gid (virtualization)
+    Sysnr::getresuid,   // real/effective/saved uid (virtualization)
     Sysnr::getuid,      // user identity (virtualization)
+    Sysnr::setfsgid,    // filesystem gid (virtualization)
+    Sysnr::setfsuid,    // filesystem uid (virtualization)
+    Sysnr::setgroups,   // group list (virtualization)
     Sysnr::lstat,       // stat without symlink follow
     Sysnr::lchown,      // file ownership change without following symlinks
     Sysnr::mkdir,       // directory creation

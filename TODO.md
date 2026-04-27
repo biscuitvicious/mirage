@@ -45,13 +45,14 @@
 
 ## Syscall Coverage Gaps
 
-### Identity (High Priority — Not Started)
+### Identity (High Priority — Phase 1 Done)
 
 | Syscall | Status | Notes |
 |---------|--------|-------|
-| `getuid` / `geteuid` / `getgid` / `getegid` | **Not in BPF filter, no handler** | Should return 0 (root) for package-manager compatibility. Consistent with existing `setuid`/`setgid` mocks. |
-| `getresuid` / `getresgid` | **Not in BPF filter, no handler** | Return virtualized IDs (0, 0, 0). |
-| `getgroups` / `setgroups` | **Not in BPF filter, no handler** | Return empty list or virtual group. |
+| `getuid` / `geteuid` / `getgid` / `getegid` | **Done** | Configurable via `--uid`/`--gid`. Defaults to host UID/GID (transparent). |
+| `getresuid` / `getresgid` | **Not in BPF filter, no handler** | Return virtualized IDs (ruid, euid, suid). Needs scratch memory write. |
+| `getgroups` / `setgroups` | **Not in BPF filter, no handler** | Return configured groups list. Mutable via setgroups. |
+| `setuid` / `setgid` | **Mocked** | SECCOMP_RET_ERRNO(0). Will be made mutable in Phase 2. |
 | `uname` | **Done** | `nodename` → "localhost" already implemented. |
 
 ### Process / PID Namespace (High Priority — Not Started)
@@ -112,8 +113,10 @@
 
 ### Wave 2: Identity Virtualization (High Impact, Low Complexity)
 
-4. **Mock identity syscalls** — Add `getuid`, `geteuid`, `getgid`, `getegid`, `getresuid`, `getresgid`, `getgroups`, `setgroups` to the BPF filter and implement handlers that return 0 (or empty list for `getgroups`). This is the simplest category from `OUTSTANDING_VIRTUALIZATION.md` and unblocks package managers that check for root.
-5. **Mock `getpid` / `getppid` / `gettid`** — Introduce a minimal `PidMap` in the Hypervisor. For a first pass, `getpid` can return a fixed virtual PID (e.g., 1 for init-like behavior). `getppid` returns the same virtual PID if it's the root process. This sets the foundation for full PID namespace later.
+4. **~~Phase 1: Static identity (getuid/geteuid/getgid/getegid)~~** — **Done**. Configurable via `--uid`/`--gid`. Transparent default (host UID/GID). E2e tests pass.
+5. **Phase 2: Extended identity (getresuid/getresgid/getgroups/setgroups)** — Add scratch-memory write handlers for multi-value identity syscalls. Implement mutable identity via setgroups/setfsuid/setfsgid.
+6. **Phase 3: PID namespace (getpid/getppid/gettid)** — Introduce `PidMap` in Hypervisor. Assign guest PIDs at bootstrap/fork/clone.
+7. **Phase 4: Signal & wait translation (kill/wait4)** — Bidirectional PID translation for correctness.
 
 ### Wave 3: Signal & Resource Guards
 
