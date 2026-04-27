@@ -101,13 +101,11 @@ pub const SECCOMP_TRACE_SYSCALLS: &[Sysnr] = &[
     Sysnr::fchdir,      // working directory change via fd
     Sysnr::fchmod,      // fd mode change (synthetic fd virtualization)
     Sysnr::fchmodat,    // file mode change (dirfd variant)
+    Sysnr::fchmodat2,   // file mode change (dirfd variant, newer)
     Sysnr::fchown,      // fd ownership change (synthetic fd virtualization)
     Sysnr::fchownat,    // file ownership change (dirfd variant)
     Sysnr::fallocate,   // fd space allocation (synthetic fd virtualization)
     Sysnr::ftruncate,   // fd truncation (synthetic fd virtualization)
-    Sysnr::ioctl,       // I/O control (debug)
-    Sysnr::socket,      // socket creation (debug)
-    Sysnr::connect,     // socket connection (debug)
     Sysnr::link,        // hard link creation (x86_64 legacy)
     Sysnr::linkat,      // hard link creation (dirfd variant)
     Sysnr::mknod,       // device/node creation (x86_64 legacy, device escape guard)
@@ -500,6 +498,7 @@ mod tests {
         assert_eq!(simulate(truncate.id() as u32), SECCOMP_RET_TRACE);
         assert_eq!(simulate(linkat.id() as u32), SECCOMP_RET_TRACE);
         assert_eq!(simulate(mknodat.id() as u32), SECCOMP_RET_TRACE);
+        assert_eq!(simulate(fchmodat2.id() as u32), SECCOMP_RET_TRACE);
 
         #[cfg(target_arch = "x86_64")]
         {
