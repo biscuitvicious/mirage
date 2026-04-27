@@ -1,5 +1,3 @@
-use anyhow::{Context, Result};
-use regex::Regex;
 use std::{
     borrow::Cow,
     collections::{HashMap, VecDeque},
@@ -8,27 +6,24 @@ use std::{
     io::{BufRead, BufReader},
     iter::chain,
     path::{Path, PathBuf},
+    sync::LazyLock,
     thread,
 };
 
+use anyhow::{Context, Result};
+use regex::Regex;
+
 use util::{
-    fmt::{quote_shell_arg, quote_shell_args, truncate, truncating_join},
+    fmt::trunc::{Truncate, TruncationPolicy, truncating_join},
+    fmt::unicode::Runes,
+    fmt::{quote_shell_arg, quote_shell_args},
     fs::ReadLines,
 };
 
-use crate::{Mount, MountImplementation, OverlayInspector};
+#[cfg(test)]
+use util::fmt::trunc::Overflow;
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum Truncation<'a> {
-    /// No truncation. Read full lines.
-    None,
-    /// Hard cap at `max_chars` Unicode characters. Extra data is silently discarded.
-    At(usize),
-    /// Truncate to `max_chars` Unicode characters and append the provided ellipsis
-    /// if the line is longer. The resulting string will have at most `max_chars`
-    /// characters (including the ellipsis).
-    Ellipsis(usize, Cow<'a, str>),
-}
+use crate::{Mount, MountImplementation, OverlayInspector};
 
 /// Categorized view of the output content, providing different representation
 /// strategies based on the size and structure of the output.
@@ -79,220 +74,113 @@ pub enum OutputContent<'a> {
     },
 }
 
+/// Accumulates lines into a head/tail buffer for page-based display.
+///
+/// The first `page_size / 2` lines go into `head`, subsequent lines go into
+/// `tail` (a sliding window of `page_size / 2` lines). This allows displaying
+/// the beginning and end of large outputs without loading everything into memory.
+struct LineCollector<'a> {
+    head: Vec<Cow<'a, str>>,
+    tail: VecDeque<Cow<'a, str>>,
+    count: usize,
+    head_size: usize,
+    tail_size: usize,
+    page_size: usize,
+}
+
+impl<'a> LineCollector<'a> {
+    fn new(page_size: usize) -> Self {
+        let head_size = page_size / 2;
+        let tail_size = page_size - head_size;
+        Self {
+            head: Vec::with_capacity(head_size),
+            tail: VecDeque::with_capacity(tail_size),
+            count: 0,
+            head_size,
+            tail_size,
+            page_size,
+        }
+    }
+
+    fn push(&mut self, line: Cow<'a, str>) {
+        if self.count < self.head_size {
+            self.head.push(line);
+        } else {
+            if self.tail.len() == self.tail_size {
+                self.tail.pop_front();
+            }
+            self.tail.push_back(line);
+        }
+        self.count += 1;
+    }
+
+    fn build(self, path: &Path) -> OutputContent<'a> {
+        use OutputContent::*;
+
+        if self.count == 0 {
+            Empty
+        } else if self.count == 1 {
+            SingleLine {
+                line: self
+                    .head
+                    .into_iter()
+                    .next()
+                    .expect("count 1 ensures head is non-empty"),
+            }
+        } else if self.count <= self.page_size {
+            let mut lines = self.head;
+            lines.extend(self.tail);
+            SinglePage { lines }
+        } else {
+            MultiPage {
+                head: self.head,
+                tail: self.tail.into_iter().collect(),
+                path: path.to_owned(),
+                total_line_count: self.count,
+                omitted_line_count: self.count - self.page_size,
+            }
+        }
+    }
+}
+
 impl<'a> OutputContent<'a> {
     pub fn is_empty(&self) -> bool {
         matches!(self, OutputContent::Empty)
     }
 
-    /// High-performance file reader that respects the provided Truncation policy.
-    /// Only reads necessaryOutputContent bytes from the kernel to fulfill the policy by
-    /// surgical scanning of the internal BufReader buffer.
+    /// Reads a file line-by-line, applying the truncation policy to each line,
+    /// and assembles the result into a page-based display view.
     fn from_path(
         path: &Path,
         page_size: usize,
-        policy: &Truncation,
+        policy: &Truncate<Runes>,
     ) -> Result<OutputContent<'static>> {
         let file = File::open(path)
             .with_context(|| format!("failed to open file '{}' for reading", path.display()))?;
-        let mut reader = BufReader::new(file);
+        let reader = BufReader::new(file);
+        let mut collector = LineCollector::new(page_size);
 
-        let head_size = page_size / 2;
-        let tail_size = page_size - head_size;
-
-        let mut head = Vec::with_capacity(head_size);
-        let mut tail_buffer: VecDeque<Cow<'static, str>> = VecDeque::with_capacity(tail_size);
-        let mut total_count = 0;
-        let mut byte_buf = Vec::with_capacity(1024);
-
-        let target_chars = match policy {
-            Truncation::None => usize::MAX,
-            Truncation::At(n) => *n,
-            Truncation::Ellipsis(n, _) => *n + 1, // +1 to detect if truncation occurred
-        };
-
-        loop {
-            byte_buf.clear();
-            let mut char_count = 0;
-            let mut line_is_truncated = false;
-            let mut found_newline = false;
-
-            // Step 1: Surgical read until target_chars, newline, or EOF
-            loop {
-                let available = reader
-                    .fill_buf()
-                    .with_context(|| format!("failed to read from '{}'", path.display()))?;
-                if available.is_empty() {
-                    break;
-                }
-
-                let mut bytes_to_consume = 0;
-                let mut limit_reached = false;
-
-                for &b in available {
-                    bytes_to_consume += 1;
-                    if b == b'\n' {
-                        found_newline = true;
-                        break;
-                    }
-                    // UTF-8 lead byte check: 0xxxxxxx or 11xxxxxx
-                    if (b & 0xC0) != 0x80 {
-                        char_count += 1;
-                        if char_count > target_chars {
-                            line_is_truncated = true;
-                            limit_reached = true;
-                            // We don't consume the byte that put us over the limit yet,
-                            // we'll need to discard it and the rest of the line.
-                            bytes_to_consume -= 1;
-                            break;
-                        }
-                    }
-                }
-
-                byte_buf.extend_from_slice(&available[..bytes_to_consume]);
-                reader.consume(bytes_to_consume);
-
-                if found_newline || limit_reached {
-                    break;
-                }
-            }
-
-            if byte_buf.is_empty() && !found_newline {
-                break; // EOF
-            }
-
-            // Step 2: If truncated, discard the remainder of the line efficiently
-            if line_is_truncated {
-                loop {
-                    let available = reader
-                        .fill_buf()
-                        .with_context(|| "failed to fill discard buffer")?;
-
-                    if available.is_empty() {
-                        break;
-                    }
-
-                    if let Some(pos) = available.iter().position(|&b| b == b'\n') {
-                        reader.consume(pos + 1);
-                        break;
-                    }
-
-                    let len = available.len();
-                    reader.consume(len);
-                }
-            }
-
-            let raw_str = String::from_utf8_lossy(&byte_buf);
-            let trimmed = raw_str.trim_end_matches(['\r', '\n']);
-
-            let processed = match policy {
-                Truncation::None => Cow::Owned(trimmed.to_string()),
-                Truncation::At(max) => {
-                    if trimmed.chars().count() > *max || line_is_truncated {
-                        Cow::Owned(trimmed.chars().take(*max).collect())
-                    } else {
-                        Cow::Owned(trimmed.to_string())
-                    }
-                }
-                Truncation::Ellipsis(max, dots) => {
-                    if line_is_truncated || trimmed.chars().count() > *max {
-                        Cow::Owned(truncate(trimmed, *max, dots))
-                    } else {
-                        Cow::Owned(trimmed.to_string())
-                    }
-                }
-            };
-
-            if total_count < head_size {
-                head.push(processed);
-            } else {
-                if tail_buffer.len() == tail_size {
-                    tail_buffer.pop_front();
-                }
-                tail_buffer.push_back(processed);
-            }
-
-            total_count += 1;
+        for line in reader.lines() {
+            let line = line.with_context(|| format!("failed to read from '{}'", path.display()))?;
+            // `lines()` strips newlines, but the returned String is dropped
+            // each iteration, so we must promote to owned.
+            collector.push(Cow::Owned(policy.enforce(&line).into_owned()));
         }
 
-        Ok(Self::from_parts(
-            total_count,
-            head,
-            tail_buffer,
-            path,
-            page_size,
-        ))
+        Ok(collector.build(path))
     }
 
     #[cfg(test)]
-    fn from_text(text: &'a str, path: &Path, page_size: usize, policy: &Truncation<'a>) -> Self {
-        let head_size = page_size / 2;
-        let tail_size = page_size - head_size;
-
-        let mut head = Vec::with_capacity(head_size);
-        let mut tail_buffer: VecDeque<Cow<'a, str>> = VecDeque::with_capacity(tail_size);
-        let mut total_count = 0;
+    fn from_text(text: &'a str, path: &Path, page_size: usize, policy: &Truncate<Runes>) -> Self {
+        let mut collector = LineCollector::new(page_size);
 
         for line in text.lines() {
-            let processed = match policy {
-                Truncation::None => Cow::Borrowed(line),
-                Truncation::At(max_chars) => {
-                    if line.chars().count() > *max_chars {
-                        Cow::Owned(line.chars().take(*max_chars).collect())
-                    } else {
-                        Cow::Borrowed(line)
-                    }
-                }
-                Truncation::Ellipsis(max_chars, dots) => {
-                    if line.chars().count() > *max_chars {
-                        Cow::Owned(truncate(line, *max_chars, dots))
-                    } else {
-                        Cow::Borrowed(line)
-                    }
-                }
-            };
-
-            if total_count < head_size {
-                head.push(processed);
-            } else {
-                if tail_buffer.len() == tail_size {
-                    tail_buffer.pop_front();
-                }
-                tail_buffer.push_back(processed);
-            }
-            total_count += 1;
+            // `line` borrows from `text` which lives for `'a`, so the Cow
+            // can stay borrowed when the policy doesn't truncate.
+            collector.push(policy.enforce(line));
         }
 
-        Self::from_parts(total_count, head, tail_buffer, path, page_size)
-    }
-
-    /// Shared logic to assemble OutputContent from collected head/tail parts.
-    fn from_parts<'b>(
-        total_count: usize,
-        mut head: Vec<Cow<'b, str>>,
-        tail_buffer: VecDeque<Cow<'b, str>>,
-        path: &Path,
-        page_size: usize,
-    ) -> OutputContent<'b> {
-        use OutputContent::*;
-
-        if total_count == 0 {
-            Empty
-        } else if total_count == 1 {
-            SingleLine {
-                line: head.pop().expect("total_count 1 ensures head is not empty"),
-            }
-        } else if total_count <= page_size {
-            head.extend(tail_buffer);
-            SinglePage { lines: head }
-        } else {
-            MultiPage {
-                head,
-                tail: tail_buffer.into_iter().collect(),
-                path: path.to_owned(),
-                total_line_count: total_count,
-                omitted_line_count: total_count - page_size,
-            }
-        }
+        collector.build(path)
     }
 
     fn format(&self, label: &str) -> String {
@@ -394,7 +282,7 @@ impl Display for Report {
             f,
             "SUB CMD: {}\nFULL CMD:\n  $ {}\n{}{}{}",
             self.format_run_sub_cmd(),
-            truncate(self.format_command_line(), Self::MAX_CMD_LENGTH, "..."),
+            MAX_CMD_LENGTH.enforce(&self.format_command_line()),
             self.capture.stdout,
             self.capture.stderr,
             self.capture.log,
@@ -402,10 +290,11 @@ impl Display for Report {
     }
 }
 
+static MAX_CMD_LENGTH: LazyLock<Truncate<Runes>> = LazyLock::new(|| Truncate::at(750));
+
 impl Report {
     const MAX_SUB_CMD_LENGTH: usize = 100;
     const MAX_SUB_ARG_LENGTH: usize = 50;
-    const MAX_CMD_LENGTH: usize = 1000;
 
     pub fn new(
         merged_mounts: Vec<Mount>,
@@ -442,12 +331,15 @@ impl Report {
                 Some(self.program.clone()),
                 self.program_args
                     .iter()
-                    .map(|arg| truncate(arg, Self::MAX_SUB_ARG_LENGTH, "..."))
+                    .map(|arg| {
+                        Truncate::at(Self::MAX_SUB_ARG_LENGTH)
+                            .enforce(arg)
+                            .into_owned()
+                    })
                     .map(quote_shell_arg),
             ),
             " ",
-            Self::MAX_SUB_CMD_LENGTH,
-            "...",
+            Truncate::at(Self::MAX_SUB_CMD_LENGTH),
         );
 
         let formatted_exit_code = self.exit_code.map_or_else(
@@ -644,9 +536,10 @@ impl Display for OutputInspector {
     }
 }
 
+pub static MAX_LINE_LENGTH: LazyLock<Truncate<Runes>> = LazyLock::new(|| Truncate::at(512));
+
 impl OutputInspector {
     pub const PAGE_SIZE: usize = 20;
-    pub const MAX_LINE_LENGTH: usize = 512;
 
     pub fn new(label: impl Into<String>, path: impl Into<PathBuf>) -> Self {
         Self {
@@ -673,11 +566,7 @@ impl OutputInspector {
     /// Provides a categorized view of the output content.
     /// Lazy: only reads head/tail of the file if it's large.
     pub fn content(&self) -> OutputContent<'static> {
-        match OutputContent::from_path(
-            &self.path,
-            Self::PAGE_SIZE,
-            &Truncation::Ellipsis(Self::MAX_LINE_LENGTH, Cow::Borrowed("...")),
-        ) {
+        match OutputContent::from_path(&self.path, Self::PAGE_SIZE, &MAX_LINE_LENGTH) {
             Ok(content) => content,
             Err(e) => OutputContent::ReadError {
                 path: self.path.clone(),
@@ -898,7 +787,7 @@ mod tests {
         let path = file.path();
         let text = std::fs::read_to_string(path).unwrap();
         let content =
-            OutputContent::from_text(&text, path, OutputInspector::PAGE_SIZE, &Truncation::None);
+            OutputContent::from_text(&text, path, OutputInspector::PAGE_SIZE, &Truncate::Never);
         assert_eq!(content, OutputContent::Empty);
     }
 
@@ -909,7 +798,7 @@ mod tests {
         let path = file.path();
         let text = std::fs::read_to_string(path).unwrap();
         let content =
-            OutputContent::from_text(&text, path, OutputInspector::PAGE_SIZE, &Truncation::None);
+            OutputContent::from_text(&text, path, OutputInspector::PAGE_SIZE, &Truncate::Never);
         assert_eq!(
             content,
             OutputContent::SingleLine {
@@ -931,7 +820,7 @@ mod tests {
         let path = file.path();
         let text = std::fs::read_to_string(path).unwrap();
         let content =
-            OutputContent::from_text(&text, path, OutputInspector::PAGE_SIZE, &Truncation::None);
+            OutputContent::from_text(&text, path, OutputInspector::PAGE_SIZE, &Truncate::Never);
         if let OutputContent::SinglePage {
             lines: actual_lines,
         } = content
@@ -956,7 +845,7 @@ mod tests {
         let path = file.path();
         let text = std::fs::read_to_string(path).unwrap();
         let content =
-            OutputContent::from_text(&text, path, OutputInspector::PAGE_SIZE, &Truncation::None);
+            OutputContent::from_text(&text, path, OutputInspector::PAGE_SIZE, &Truncate::Never);
         if let OutputContent::MultiPage {
             head,
             tail,
@@ -986,7 +875,7 @@ mod tests {
         let path = file.path();
         let text = std::fs::read_to_string(path).unwrap();
         // custom page size of 2
-        let content = OutputContent::from_text(&text, path, 2, &Truncation::None);
+        let content = OutputContent::from_text(&text, path, 2, &Truncate::Never);
         if let OutputContent::MultiPage {
             head,
             tail,
@@ -1013,15 +902,10 @@ mod tests {
         let path = file.path();
         let text = std::fs::read_to_string(path).unwrap();
         // truncate to 10 chars
-        let content = OutputContent::from_text(
-            &text,
-            path,
-            10,
-            &Truncation::Ellipsis(10, Cow::Borrowed("...")),
-        );
+        let content = OutputContent::from_text(&text, path, 10, &Truncate::at(10));
         if let OutputContent::SingleLine { line } = content {
             // "this is a " is 10 chars. truncate(s, 10, "...") should produce "this is..."
-            assert_eq!(line, "this is...");
+            assert_eq!(line, "this is a…");
             assert!(line.chars().count() <= 10);
         } else {
             panic!("Expected SingleLine, got {:?}", content);
@@ -1040,12 +924,10 @@ mod tests {
         // 10 - 2 = 8 chars for content.
         // Final string: "🦀🦀🦀🦀🦀🦀🦀🦀.." (Wait, 🦀🦀🦀🦀🦀 is 5 chars).
         // Let's use 3 chars limit with ".." ellipsis -> 1 char + ".."
-        let content =
-            OutputContent::from_path(path, 10, &Truncation::Ellipsis(3, Cow::Borrowed("..")))
-                .unwrap();
+        let content = OutputContent::from_path(path, 10, &Truncate::at(3)).unwrap();
 
         if let OutputContent::SingleLine { line } = content {
-            assert_eq!(line, "🦀..");
+            assert_eq!(line, "🦀🦀…");
             assert_eq!(line.chars().count(), 3);
         } else {
             panic!("Expected SingleLine, got {:?}", content);
@@ -1059,7 +941,7 @@ mod tests {
         file.write_all(b"line1\r\nline2\r\n").unwrap();
 
         let path = file.path();
-        let content = OutputContent::from_path(path, 10, &Truncation::None).unwrap();
+        let content = OutputContent::from_path(path, 10, &Truncate::Never).unwrap();
 
         if let OutputContent::SinglePage { lines } = content {
             assert_eq!(lines, vec![Cow::Borrowed("line1"), Cow::Borrowed("line2")]);
@@ -1227,35 +1109,32 @@ mod tests {
 
         let inspector = OutputInspector::new("test", file.path());
         let formatted = format!("{}", inspector);
-        assert!(formatted.contains("..."));
+        assert_eq!(formatted.trim_end_matches('\n').chars().last(), Some('…'));
         assert!(formatted.len() < 1200); // Should be truncated around 1024 + label overhead
     }
 
     #[test]
     fn test_output_content_evil_unicode() {
         let mut file = NamedTempFile::new().unwrap();
-        // ZWJ sequence: Family emoji 👨‍👩‍👧‍👦 (11 code points, 25 bytes)
+        // ZWJ sequence: 👨‍👩‍👧‍👦 is 1 rune (7 scalar values, 25 bytes)
         let family = "👨‍👩‍👧‍👦";
-        // 4 families = 28 chars, 100 bytes.
+        // 4 families = 4 runes
         writeln!(file, "{}{}{}{}", family, family, family, family).unwrap();
 
         let path = file.path();
+        let four_families = format!("{}{}{}{}", family, family, family, family);
 
-        // Truncate to 10 chars.
-        // A ZWJ sequence is multiple chars in Rust (`chars().count()`).
-        // 👨 (1) + ZWJ (1) + 👩 (1) + ZWJ (1) + 👧 (1) + ZWJ (1) + 👦 (1) = 7 chars per family.
-        let content =
-            OutputContent::from_path(path, 10, &Truncation::Ellipsis(10, Cow::Borrowed("...")))
-                .unwrap();
+        // Budget of 10 runes — all 4 families fit, no truncation.
+        let content = OutputContent::from_path(path, 10, &Truncate::at(10)).unwrap();
 
         if let OutputContent::SingleLine { line } = content {
-            // It will truncate at 7 chars (1 family) + 3 chars of ellipsis.
-            assert_eq!(line, format!("{}...", family));
+            assert_eq!(line, four_families);
 
-            // Let's also test At(10)
-            let content_at = OutputContent::from_path(path, 10, &Truncation::At(10)).unwrap();
-            if let OutputContent::SingleLine { line: line_at } = content_at {
-                assert_eq!(line_at.chars().count(), 10);
+            // Same with Cut — still no truncation.
+            let content_cut =
+                OutputContent::from_path(path, 10, &Truncate::at(10).with(Overflow::Cut)).unwrap();
+            if let OutputContent::SingleLine { line: line_cut } = content_cut {
+                assert_eq!(line_cut, four_families);
             } else {
                 panic!("Expected SingleLine");
             }
@@ -1263,22 +1142,35 @@ mod tests {
             panic!("Expected SingleLine, got {:?}", content);
         }
 
-        // Edge case: byte cut falls mid-character
+        // Budget of 3 runes — truncate to 2 families + ellipsis.
+        let content_truncated = OutputContent::from_path(path, 10, &Truncate::at(3)).unwrap();
+
+        if let OutputContent::SingleLine { line } = content_truncated {
+            assert_eq!(line, format!("{}{}…", family, family));
+        } else {
+            panic!("Expected SingleLine, got {:?}", content_truncated);
+        }
+
+        // Budget of 3 runes with Cut — truncate to 3 families, no marker.
+        let content_cut =
+            OutputContent::from_path(path, 10, &Truncate::at(3).with(Overflow::Cut)).unwrap();
+
+        if let OutputContent::SingleLine { line } = content_cut {
+            assert_eq!(line, format!("{}{}{}", family, family, family));
+        } else {
+            panic!("Expected SingleLine, got {:?}", content_cut);
+        }
+
+        // Simple emoji: 1 rune each.
         let mut file2 = NamedTempFile::new().unwrap();
-        let crab = "🦀"; // 4 bytes, 1 char
+        let crab = "🦀"; // 4 bytes, 1 rune
         writeln!(file2, "{}{}{}", crab, crab, crab).unwrap();
 
-        // Max chars = 2, read limit = (2+1)*4 = 12 bytes. That's exactly 3 crabs.
-        // It'll truncate to 2 chars: 1 char + "."
-        let content2 = OutputContent::from_path(
-            file2.path(),
-            10,
-            &Truncation::Ellipsis(2, Cow::Borrowed(".")),
-        )
-        .unwrap();
+        // Budget of 2 runes — truncate to 1 crab + ellipsis.
+        let content2 = OutputContent::from_path(file2.path(), 10, &Truncate::at(2)).unwrap();
 
         if let OutputContent::SingleLine { line } = content2 {
-            assert_eq!(line, "🦀.");
+            assert_eq!(line, "🦀…");
         } else {
             panic!("Expected SingleLine");
         }

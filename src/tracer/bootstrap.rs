@@ -28,7 +28,7 @@ use tracing::{debug, info, warn};
 
 use util::{
     ffi::{CStringResultExt, TryIntoCString, TryIntoCStrings},
-    fmt::truncating_join,
+    fmt::trunc::{Truncate, truncating_join},
 };
 
 use crate::tracee::{syscall_info::ProgramState, thread::TraceeThread};
@@ -260,8 +260,7 @@ impl BootstrapInit {
         let env_preview = truncating_join(
             self.envp.iter().map(|cs| cs.to_string_lossy()),
             " ",
-            200,
-            "...",
+            Truncate::at(200),
         );
 
         info!(host_workdir = ?self.host_workdir, host_cmd = ?self.c_host_cmd, argv = ?self.argv, envp = env_preview, "Forking and executing command under tracing hypervisor");

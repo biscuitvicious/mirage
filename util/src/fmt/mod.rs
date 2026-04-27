@@ -1,7 +1,11 @@
 use std::{
     borrow::Cow,
     fmt::{self, Debug, Display, Formatter, Write},
+    hash::Hash,
 };
+
+pub mod trunc;
+pub mod unicode;
 
 pub trait JoinTo {
     fn join_to<W: Write>(self, w: &mut W, separator: impl AsRef<str>) -> fmt::Result;
@@ -27,101 +31,6 @@ where
 
         Ok(())
     }
-}
-
-/// Truncate the string if it exceeds a maximum length (in Unicode characters).
-///
-/// Postcondition:
-/// - The returned string will have at most `max_length` Unicode characters.
-pub fn truncate(str: impl AsRef<str>, max_length: usize, ellipsis: impl AsRef<str>) -> String {
-    let s = str.as_ref();
-    let ellipsis = ellipsis.as_ref();
-    let s_char_count = s.chars().count();
-
-    if s_char_count <= max_length {
-        return s.to_string();
-    }
-
-    let ellipsis_char_count = ellipsis.chars().count();
-    let take_chars = max_length.saturating_sub(ellipsis_char_count);
-
-    let mut result: String = s.chars().take(take_chars).collect();
-    result.push_str(ellipsis);
-    result
-}
-
-/// Join items with a delimiter, truncating the result if it exceeds a maximum length (in characters).
-///
-/// Postcondition:
-/// - The returned string will have at most `max_length` Unicode characters.
-pub fn truncating_join<'a, I>(
-    items: I,
-    delimiter: &'a str,
-    max_length: usize,
-    ellipsis: &'a str,
-) -> String
-where
-    I: IntoIterator,
-    I::Item: AsRef<str>,
-{
-    let mut result = String::new();
-    let mut current_char_count = 0;
-    let delimiter_char_count = delimiter.chars().count();
-    let ellipsis_char_count = ellipsis.chars().count();
-
-    for (i, item) in items.into_iter().enumerate() {
-        let item = item.as_ref();
-
-        let item_char_count = item.chars().count();
-        let added_chars = if i > 0 {
-            delimiter_char_count + item_char_count
-        } else {
-            item_char_count
-        };
-
-        if current_char_count + added_chars > max_length {
-            let target_content_chars = max_length.saturating_sub(ellipsis_char_count);
-
-            // 1. Handle delimiter (if it helps fill up to target_content_chars)
-            if i > 0 && current_char_count < target_content_chars {
-                let remaining = target_content_chars - current_char_count;
-                let take = remaining.min(delimiter_char_count);
-                result.extend(delimiter.chars().take(take));
-                current_char_count += take;
-            }
-
-            // 2. Handle item (if it helps fill up to target_content_chars)
-            if current_char_count < target_content_chars {
-                let remaining = target_content_chars - current_char_count;
-                let take = remaining.min(item_char_count);
-                result.extend(item.chars().take(take));
-                current_char_count += take;
-            }
-
-            // 3. If result is already longer than target_content_chars (from previous iterations), truncate it.
-            if current_char_count > target_content_chars {
-                let truncated: String = result.chars().take(target_content_chars).collect();
-                result = truncated;
-                current_char_count = target_content_chars;
-            }
-
-            // 4. Append ellipsis
-            let ellipsis_len_avail = max_length.saturating_sub(current_char_count);
-            let take_ellipsis = ellipsis_len_avail.min(ellipsis_char_count);
-            result.extend(ellipsis.chars().take(take_ellipsis));
-
-            return result;
-        }
-
-        if i > 0 {
-            result.push_str(delimiter);
-            current_char_count += delimiter_char_count;
-        }
-        result.push_str(item);
-        current_char_count += item_char_count;
-    }
-
-    result
 }
 
 /// Replaces illegal shell characters with safe alternatives to ensure data can be quoted.
@@ -287,95 +196,6 @@ mod tests {
         assert_eq!(format!("{:?}", Hex(16)), "0x10");
         assert_eq!(format!("{:?}", Hex(255)), "0xFF");
         assert_eq!(format!("{:?}", Hex(0x_DEAD_BEEF)), "0xDEADBEEF");
-    }
-
-    // --- truncating_join ---
-
-    #[test]
-    fn test_truncating_join_fits() {
-        let result = truncating_join(["a", "b", "c"], ", ", 100, "...");
-        assert_eq!(result, "a, b, c");
-    }
-
-    #[test]
-    fn test_truncating_join_truncates() {
-        let result = truncating_join(["hello", "world", "foo"], ", ", 12, "...");
-        assert!(result.len() <= 12, "Result '{}' exceeds max_length", result);
-        assert!(result.ends_with("..."));
-    }
-
-    #[test]
-    fn test_truncating_join_empty_items() {
-        let items: Vec<&str> = vec![];
-        let result = truncating_join(items, ", ", 100, "...");
-        assert_eq!(result, "");
-    }
-
-    #[test]
-    fn test_truncating_join_single_item_too_long() {
-        let result = truncating_join(["superlongstring"], ", ", 5, "...");
-        assert!(result.len() <= 5, "Result '{}' exceeds max_length", result);
-        assert!(result.ends_with("...") || result.len() <= 5);
-    }
-
-    #[test]
-    fn test_truncating_join_exact_fit() {
-        let result = truncating_join(["abc"], ", ", 3, "...");
-        assert_eq!(result, "abc");
-    }
-
-    #[test]
-    fn test_truncating_join_max_length_zero() {
-        let result = truncating_join(["hello"], ", ", 0, "...");
-        assert!(result.is_empty(), "Result should be empty");
-    }
-
-    #[test]
-    fn test_truncating_join_postcondition_never_exceeds_max() {
-        // Stress test the postcondition with various inputs
-        for max_len in 0..30 {
-            let result = truncating_join(
-                ["alpha", "bravo", "charlie", "delta", "echo"],
-                ", ",
-                max_len,
-                "...",
-            );
-            assert!(
-                result.len() <= max_len,
-                "max_len={}, result='{}' (len={})",
-                max_len,
-                result,
-                result.len()
-            );
-        }
-    }
-
-    #[test]
-    fn test_truncating_join_utf8_boundary_safety() {
-        // "🦀" is 1 char, but 4 bytes.
-        // This test ensures we truncate correctly based on character count.
-        let result = truncating_join(["🦀🦀🦀"], ",", 2, ".");
-        // Max 2 chars. Ellipsis "." is 1 char. Target content is 1 char.
-        // So "🦀" (1 char) + "." (1 char) -> "🦀."
-        assert_eq!(result.chars().count(), 2);
-        assert_eq!(result, "🦀.");
-    }
-
-    #[test]
-    fn test_truncating_join_utf8_truncate_safety() {
-        // Max 4 chars, ellipsis ".", delimiter ","
-        // Items: ["🦀", "🦀", "🦀"]
-        // Item 1: "🦀" (1 char)
-        // Delim: "," (1 char)
-        // Item 2: "🦀" (1 char) -> Total 3 chars.
-        // Delim: "," (1 char) -> Total 4 chars.
-        // Item 3: "🦀" (1 char) -> Total 5 chars > 4 chars.
-        // Target content: 4 - 1 = 3 chars.
-        // Content should be "🦀,🦀" (3 chars)
-        // Then add "." -> "🦀,🦀."
-        let result = truncating_join(["🦀", "🦀", "🦀"], ",", 4, ".");
-        assert_eq!(result.chars().count(), 4);
-        assert_eq!(result, "🦀,🦀.");
     }
 
     // --- quote_shell_arg tests ---
