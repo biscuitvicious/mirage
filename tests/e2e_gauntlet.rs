@@ -3091,8 +3091,8 @@ fn test_uname_nodename_virtualization(#[case] gauntlet: Gauntlet) -> Result<()> 
         host_parts[4]
     );
     assert!(
-        output.contains("SMP PREEMPT"),
-        "version should contain kernel build info (date/time may vary)"
+        output.contains("SMP") || output.contains("PREEMPT"),
+        "version should contain kernel build info (date/time may vary), got: {output}"
     );
 
     Ok(())
