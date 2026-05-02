@@ -3,9 +3,9 @@
 # Exit on error
 set -e
 
-# Default modes: "apply" (show diff then format), "no" (skip)
+# Default modes: "apply" (show preview, fix, verify), "no" (skip)
 fmt_mode="apply"
-clippy_mode="check"
+clippy_mode="apply"
 no_build=false
 
 # Option parsing loop
@@ -20,7 +20,7 @@ while [[ $# -gt 0 ]]; do
             shift
             ;;
         --fix-clippy)
-            clippy_mode="fix"
+            clippy_mode="apply"
             shift
             ;;
         --no-clippy)
@@ -46,6 +46,12 @@ if ! rustup run nightly rustfmt --version &>/dev/null; then
     rustup toolchain install nightly --component rustfmt
 fi
 
+# Ensure nightly clippy is available.
+if ! rustup run nightly cargo clippy -- --version &>/dev/null; then
+    echo "Nightly clippy not found. Installing..."
+    rustup toolchain install nightly --component clippy
+fi
+
 # 1. Format checking / applying
 if [ "$fmt_mode" != "no" ]; then
     echo "============> FORMAT <============"
@@ -62,36 +68,45 @@ if [ "$fmt_mode" != "no" ]; then
 fi
 
 
-# 2. Clippy checking
-echo "============> CLIPPY (ALL TARGETS) <============"
+# 2. Clippy checking / fixing
+if [ "$clippy_mode" != "no" ]; then
+    echo "============> CLIPPY (ALL TARGETS) <============"
 
-# Shared target list for clippy checks
-TARGETS=(
-    --target x86_64-unknown-linux-gnu
-    --target x86_64-unknown-linux-musl
-    --target aarch64-unknown-linux-musl
-    --target aarch64-linux-android
-)
+    # Shared target list for clippy checks
+    TARGETS=(
+        --target x86_64-unknown-linux-gnu
+        --target x86_64-unknown-linux-musl
+        --target aarch64-unknown-linux-musl
+        --target aarch64-linux-android
+    )
 
-check_clippy() {
-    cargo clippy --no-deps \
+    # First pass: show what issues exist (non-fatal)
+    echo "--> Checking clippy (preview)..."
+    cargo +nightly clippy --no-deps \
+        --all-targets \
+        --workspace \
+        "${TARGETS[@]}" \
+        || true
+
+    # Second pass: apply auto-fixes
+    echo "--> Applying clippy fixes..."
+    cargo +nightly clippy --fix --allow-dirty \
+        --all-targets \
+        --workspace \
+        "${TARGETS[@]}" \
+        || true
+
+    # Third pass: verify everything is clean (fatal)
+    echo "--> Verifying clippy is clean..."
+    cargo +nightly clippy --no-deps \
         --all-targets \
         --workspace \
         "${TARGETS[@]}" \
         -- -D warnings
-}
 
-if [ "$clippy_mode" == "fix" ]; then
-    check_clippy || cargo clippy --fix --allow-dirty --workspace && check_clippy
-elif [ "$clippy_mode" == "no" ]; then
-    # Run with || true so failures don't halt the script
-    check_clippy || true
-else
-    # Default: check and fail on warnings
-    check_clippy
+    echo "============> CLIPPY: OK! <============"
 fi
 
-echo "============> CLIPPY: OK! <============"
 
 if [ "$no_build" = true ]; then
     exit 0
