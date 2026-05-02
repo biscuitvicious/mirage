@@ -39,17 +39,32 @@ while [[ $# -gt 0 ]]; do
 done
 
 
-# Ensure nightly rustfmt is available (required for imports_granularity,
-# wrap_comments, format_code_in_doc_comments, blank_lines_upper_bound).
+# Targets we build against (must be installed on both stable and nightly).
+TARGETS=(
+    x86_64-unknown-linux-gnu
+    x86_64-unknown-linux-musl
+    aarch64-unknown-linux-musl
+    aarch64-linux-android
+)
+
+# Ensure stable toolchain has all targets and components.
+if ! rustup target list --installed --toolchain stable | grep -q "aarch64-linux-android"; then
+    echo "Installing stable targets..."
+    rustup target add "${TARGETS[@]}" --toolchain stable
+fi
+
+# Ensure nightly toolchain is available with rustfmt, clippy, and all targets.
 if ! rustup run nightly rustfmt --version &>/dev/null; then
     echo "Nightly rustfmt not found. Installing..."
     rustup toolchain install nightly --component rustfmt
 fi
-
-# Ensure nightly clippy is available.
 if ! rustup run nightly cargo clippy -- --version &>/dev/null; then
     echo "Nightly clippy not found. Installing..."
     rustup toolchain install nightly --component clippy
+fi
+if ! rustup target list --installed --toolchain nightly | grep -q "aarch64-linux-android"; then
+    echo "Installing nightly targets..."
+    rustup target add "${TARGETS[@]}" --toolchain nightly
 fi
 
 # 1. Format checking / applying
@@ -72,8 +87,8 @@ fi
 if [ "$clippy_mode" != "no" ]; then
     echo "============> CLIPPY (ALL TARGETS) <============"
 
-    # Shared target list for clippy checks
-    TARGETS=(
+    # Clippy target flags (with --target prefix for cargo)
+    CLIPPY_TARGETS=(
         --target x86_64-unknown-linux-gnu
         --target x86_64-unknown-linux-musl
         --target aarch64-unknown-linux-musl
@@ -85,7 +100,7 @@ if [ "$clippy_mode" != "no" ]; then
     cargo +nightly clippy --no-deps \
         --all-targets \
         --workspace \
-        "${TARGETS[@]}" \
+        "${CLIPPY_TARGETS[@]}" \
         || true
 
     # Second pass: apply auto-fixes
@@ -93,7 +108,7 @@ if [ "$clippy_mode" != "no" ]; then
     cargo +nightly clippy --fix --allow-dirty \
         --all-targets \
         --workspace \
-        "${TARGETS[@]}" \
+        "${CLIPPY_TARGETS[@]}" \
         || true
 
     # Third pass: verify everything is clean (fatal)
@@ -101,7 +116,7 @@ if [ "$clippy_mode" != "no" ]; then
     cargo +nightly clippy --no-deps \
         --all-targets \
         --workspace \
-        "${TARGETS[@]}" \
+        "${CLIPPY_TARGETS[@]}" \
         -- -D warnings
 
     echo "============> CLIPPY: OK! <============"
