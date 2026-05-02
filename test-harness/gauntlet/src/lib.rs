@@ -36,19 +36,18 @@ pub mod util;
 
 #[derive(Debug, Clone)]
 pub struct BaseDir {
-    pub path: &'static str,
+    pub path: PathBuf,
 }
 
 impl BaseDir {
-    pub fn new(path: &'static str) -> Self {
-        Self { path }
+    pub fn new(path: impl Into<PathBuf>) -> Self {
+        Self { path: path.into() }
     }
 
     pub fn relativize(&self, path: impl AsRef<Path>) -> PathBuf {
-        let base_path = Path::new(self.path);
         let path = path.as_ref();
 
-        match path.strip_prefix(base_path) {
+        match path.strip_prefix(&self.path) {
             Ok(relative_path) => relative_path,
             Err(_) => path,
         }
@@ -935,7 +934,7 @@ mod tests {
             tmp_dir: tmp.clone(),
             mirage_cmd_path: "/usr/bin/echo".into(),
             scout: Scout::new("/tmp/scout"),
-            alpine: Alpine::new(&tmp),
+            alpine: Alpine::new(alpine::ALPINE_TAR_PATH, &tmp),
         }
     }
 

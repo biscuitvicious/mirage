@@ -24,18 +24,40 @@ macro_rules! define_gauntlet_env {
                     ::libc::atexit(cleanup_gauntlet);
                 }
 
-                const BASE_DIR: &str = env!("CARGO_WORKSPACE_DIR");
-                const TMP_DIR: &str = env!("CARGO_TARGET_TMPDIR");
-                const MIRAGE_CMD_PATH: &str = env!("CARGO_BIN_EXE_mirage");
-                const SCOUT_BIN_PATH: &str = env!("SCOUT_BIN_PATH");
-                const ALPINE_ROOTFS_TMP_DIR: &str = "/dev/shm";
+                let base_dir: ::std::path::PathBuf =
+                    ::std::env::var("MIRAGE_BASE_DIR")
+                        .unwrap_or_else(|_| env!("CARGO_WORKSPACE_DIR").into())
+                        .into();
+                let tmp_dir: ::std::path::PathBuf =
+                    ::std::env::var("MIRAGE_TMP_DIR")
+                        .unwrap_or_else(|_| env!("CARGO_TARGET_TMPDIR").into())
+                        .into();
+                let mirage_cmd: ::std::path::PathBuf =
+                    ::std::env::var("MIRAGE_BIN_PATH")
+                        .unwrap_or_else(|_| env!("CARGO_BIN_EXE_mirage").into())
+                        .into();
+                let scout_path: ::std::path::PathBuf =
+                    ::std::env::var("MIRAGE_SCOUT_PATH")
+                        .unwrap_or_else(|_| env!("SCOUT_BIN_PATH").into())
+                        .into();
+                let alpine_tar: ::std::path::PathBuf =
+                    ::std::env::var("MIRAGE_ALPINE_TAR_PATH")
+                        .unwrap_or_else(|_| {
+                            let arch = ::std::env::consts::ARCH;
+                            format!(
+                                "{}/test-harness/gauntlet/assets/alpine-minirootfs-3.23.2-{}.tar.gz",
+                                base_dir.display(),
+                                arch
+                            )
+                        })
+                        .into();
 
                 ::gauntlet::GauntletEnv {
-                    base_dir: ::gauntlet::BaseDir::new(BASE_DIR),
-                    tmp_dir: TMP_DIR.into(),
-                    mirage_cmd_path: MIRAGE_CMD_PATH.into(),
-                    scout: ::gauntlet::Scout::new(SCOUT_BIN_PATH),
-                    alpine: ::gauntlet::Alpine::new(ALPINE_ROOTFS_TMP_DIR),
+                    base_dir: ::gauntlet::BaseDir::new(base_dir),
+                    tmp_dir,
+                    mirage_cmd_path: mirage_cmd,
+                    scout: ::gauntlet::Scout::new(scout_path),
+                    alpine: ::gauntlet::Alpine::new(alpine_tar, tmp_dir.clone()),
                 }
             });
     };

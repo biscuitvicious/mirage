@@ -50,13 +50,15 @@ impl AlpineTar {
 
 #[derive(Debug)]
 pub struct Alpine {
+    tar_path: PathBuf,
     tmp_dir: PathBuf,
     root_dir_sync: Mutex<Option<TempDir>>,
 }
 
 impl Alpine {
-    pub fn new(tmp_dir: impl AsRef<Path>) -> Self {
+    pub fn new(tar_path: impl AsRef<Path>, tmp_dir: impl AsRef<Path>) -> Self {
         Self {
+            tar_path: tar_path.as_ref().to_path_buf(),
             tmp_dir: tmp_dir.as_ref().to_path_buf(),
             root_dir_sync: Mutex::new(None),
         }
@@ -86,6 +88,6 @@ impl Alpine {
     }
 
     fn init(&self) -> Result<TempDir> {
-        AlpineTar::new(ALPINE_TAR_PATH).install_in_tmp_dir_in(&self.tmp_dir)
+        AlpineTar::new(&self.tar_path).install_in_tmp_dir_in(&self.tmp_dir)
     }
 }
