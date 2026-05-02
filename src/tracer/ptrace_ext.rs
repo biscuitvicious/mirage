@@ -3,11 +3,11 @@ use std::ptr;
 use libc::c_void;
 use nix::{errno::Errno, sys::signal::Signal, unistd::Pid};
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", not(target_os = "android")))]
 pub use nix::sys::ptrace::{interrupt, seize};
 
-#[cfg(target_arch = "aarch64")]
-mod aarch64_ext {
+#[cfg(any(target_arch = "aarch64", all(target_arch = "x86_64", target_os = "android")))]
+mod custom_ptrace {
     use super::*;
 
     // Musl and Android use i32 (c_int) for the request, while glibc x86_64 uses u32
@@ -51,8 +51,8 @@ mod aarch64_ext {
     }
 }
 
-#[cfg(target_arch = "aarch64")]
-pub use aarch64_ext::*;
+#[cfg(any(target_arch = "aarch64", all(target_arch = "x86_64", target_os = "android")))]
+pub use custom_ptrace::*;
 
 #[cfg(target_os = "android")]
 const PTRACE_LISTEN: libc::c_int = 0x4208;

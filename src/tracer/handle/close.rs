@@ -54,9 +54,9 @@ pub fn range_cleanup_exit(thread: &mut TracedThread, syscall: &mut CurrentSyscal
     let last = syscall.args[1];
     let flags = syscall.args[2] as u32;
 
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(any(target_arch = "aarch64", all(target_arch = "x86_64", target_os = "android")))]
     const CLOSE_RANGE_CLOEXEC: u32 = 1 << 2;
-    #[cfg(not(target_arch = "aarch64"))]
+    #[cfg(not(any(target_arch = "aarch64", all(target_arch = "x86_64", target_os = "android"))))]
     const CLOSE_RANGE_CLOEXEC: u32 = libc::CLOSE_RANGE_CLOEXEC;
 
     const CLOSE_RANGE_UNSHARE: u32 = 1 << 1;

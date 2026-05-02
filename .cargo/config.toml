@@ -31,3 +31,9 @@ runner = "qemu-aarch64-static"
 # to keep this file agnostic of the local build environment.
 rustflags = ["--cfg", 'remote_exec="adb"']
 runner = "scripts/android-test-helper.sh"
+
+[target.x86_64-linux-android]
+# Linker is provided via CARGO_TARGET_X86_64_LINUX_ANDROID_LINKER in the environment
+# to keep this file agnostic of the local build environment.
+rustflags = ["--cfg", 'remote_exec="adb"']
+runner = "scripts/android-test-helper.sh"
