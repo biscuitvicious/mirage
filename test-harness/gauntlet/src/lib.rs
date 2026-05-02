@@ -67,7 +67,6 @@ pub struct GauntletEnv {
 
 impl GauntletEnv {
     pub fn cleanup(&self) {
-        self.scout.release();
         self.alpine.release();
     }
 }
@@ -935,7 +934,7 @@ mod tests {
             base_dir: BaseDir::new("/tmp"),
             tmp_dir: tmp.clone(),
             mirage_cmd_path: "/usr/bin/echo".into(),
-            scout: Scout::new(&tmp),
+            scout: Scout::new("/tmp/scout"),
             alpine: Alpine::new(&tmp),
         }
     }

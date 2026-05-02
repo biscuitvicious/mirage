@@ -1,10 +1,10 @@
 /// Defines the `GAUNTLET_ENV` `LazyLock` static with `atexit` cleanup.
 ///
 /// Expands to a `static GAUNTLET_ENV: LazyLock<GauntletEnv>` that:
-/// - Registers an `atexit` handler to release scout and alpine resources
-/// - Reads `CARGO_WORKSPACE_DIR`, `CARGO_TARGET_TMPDIR`, `CARGO_BIN_EXE_mirage`
-///   from build env
-/// - Creates `Scout` and `Alpine` instances in `/dev/shm`
+/// - Registers an `atexit` handler to release alpine resources
+/// - Reads `CARGO_WORKSPACE_DIR`, `CARGO_TARGET_TMPDIR`,
+///   `CARGO_BIN_EXE_mirage`, and `SCOUT_BIN_PATH` from build env
+/// - Creates `Scout` and `Alpine` instances
 ///
 /// # Usage
 ///
@@ -27,14 +27,14 @@ macro_rules! define_gauntlet_env {
                 const BASE_DIR: &str = env!("CARGO_WORKSPACE_DIR");
                 const TMP_DIR: &str = env!("CARGO_TARGET_TMPDIR");
                 const MIRAGE_CMD_PATH: &str = env!("CARGO_BIN_EXE_mirage");
-                const SCOUT_TMP_DIR: &str = "/dev/shm";
+                const SCOUT_BIN_PATH: &str = env!("SCOUT_BIN_PATH");
                 const ALPINE_ROOTFS_TMP_DIR: &str = "/dev/shm";
 
                 ::gauntlet::GauntletEnv {
                     base_dir: ::gauntlet::BaseDir::new(BASE_DIR),
                     tmp_dir: TMP_DIR.into(),
                     mirage_cmd_path: MIRAGE_CMD_PATH.into(),
-                    scout: ::gauntlet::Scout::new(SCOUT_TMP_DIR),
+                    scout: ::gauntlet::Scout::new(SCOUT_BIN_PATH),
                     alpine: ::gauntlet::Alpine::new(ALPINE_ROOTFS_TMP_DIR),
                 }
             });
