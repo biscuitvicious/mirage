@@ -73,14 +73,20 @@ jobs:
 
             - name: Test
               run: |
+                  # x86_64 targets: full parallel test suite
                   cargo test --workspace --lib --bins \
                     --target x86_64-unknown-linux-gnu \
-                    --target aarch64-unknown-linux-musl \
                     --target x86_64-unknown-linux-musl
 
                   cargo test --workspace --tests \
                     --target x86_64-unknown-linux-gnu \
                     --target x86_64-unknown-linux-musl
+
+                  # aarch64-musl under QEMU: run single-threaded to avoid
+                  # QEMU user-mode emulation bugs with thread spawning.
+                  cargo test --workspace --lib --bins \
+                    --target aarch64-unknown-linux-musl \
+                    -- --test-threads=1
 
                   cargo test --workspace --no-run --target aarch64-linux-android
 

@@ -140,7 +140,8 @@ cargo test --workspace --tests --target x86_64-unknown-linux-gnu
 echo "============> AARCH64_LINUX_MUSL <============"
 cargo check --workspace --target aarch64-unknown-linux-musl
 cargo build --workspace --target aarch64-unknown-linux-musl
-cargo test --workspace --lib --bins --target aarch64-unknown-linux-musl
+# Single-threaded under QEMU user-mode emulation to avoid thread-spawning bugs.
+cargo test --workspace --lib --bins --target aarch64-unknown-linux-musl -- --test-threads=1
 
 echo "============> AARCH64_LINUX_ANDROID <============"
 cargo check --workspace --target aarch64-linux-android
