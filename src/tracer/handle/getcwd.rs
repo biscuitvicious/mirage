@@ -23,7 +23,7 @@ pub fn try_getcwd_rewrite(
     let host_path = thread.tracee.memory.read_string(buf_addr)?;
 
     let guest_path = thread.vfs.mask_host_path(Path::new(&host_path));
-    let cstr = guest_path.try_to_c_string().nix()?;
+    let cstr = guest_path.try_to_cstring().nix()?;
     let required_size = (cstr.count_bytes() + 1) as u64;
 
     let regs = thread.tracee.registers.load::<ExitStop>()?;

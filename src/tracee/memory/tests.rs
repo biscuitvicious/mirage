@@ -63,9 +63,9 @@ fn test_read_string_array() {
     let memory = TraceeMemory::my();
 
     // Set up 3 strings in memory
-    let str1 = "first".into_c_string();
-    let str2 = "second".into_c_string();
-    let str3 = "third".into_c_string();
+    let str1 = "first".into_cstring();
+    let str2 = "second".into_cstring();
+    let str3 = "third".into_cstring();
 
     let ptr1 = str1.as_ptr() as u64;
     let ptr2 = str2.as_ptr() as u64;

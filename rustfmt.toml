@@ -1,0 +1,25 @@
+# Mirage project rustfmt configuration.
+#
+# We follow rustfmt defaults. This file exists to:
+# 1. Pin the edition for standalone `rustfmt` invocations.
+# 2. Document the project's formatting conventions explicitly.
+# 3. Ensure CI and local `cargo fmt` produce identical output.
+#
+# Import style (enforced manually, not by rustfmt on stable):
+#   1. std
+#   2. dependencies
+#   3. workspace crates (e.g. util::)
+#   4. same crate (crate::)
+#   5. parent module (super::)
+
+edition = "2024"
+max_width = 100
+
+# Reorder import statements alphabetically within each group.
+reorder_imports = true
+
+# Reorder `mod` declarations alphabetically.
+reorder_modules = true
+
+# Use field-init shorthand when possible.
+use_field_init_shorthand = true

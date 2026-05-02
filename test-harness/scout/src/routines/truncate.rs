@@ -5,7 +5,7 @@ use std::path::Path;
 use util::ffi::TryToCString;
 
 pub async fn run(path: &Path, length: i64, thread_name: &str, logger: &dyn Logger) -> Result<i32> {
-    let c_path = path.try_to_c_string()?;
+    let c_path = path.try_to_cstring()?;
 
     unsafe {
         let res = libc::truncate(c_path.as_ptr(), length);

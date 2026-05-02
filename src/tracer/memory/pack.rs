@@ -22,9 +22,9 @@ pub struct CommandInvocationPacker {
 impl CommandInvocationPacker {
     pub fn new(cmd: String, args: Vec<String>, env: Vec<String>) -> io::Result<Self> {
         Ok(Self {
-            cmd: cmd.try_into_c_string().io()?,
-            args: args.try_into_c_strings().io()?,
-            env: env.try_into_c_strings().io()?,
+            cmd: cmd.try_into_cstring().io()?,
+            args: args.try_into_cstrings().io()?,
+            env: env.try_into_cstrings().io()?,
         })
     }
 

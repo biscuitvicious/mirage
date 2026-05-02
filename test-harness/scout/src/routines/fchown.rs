@@ -11,7 +11,7 @@ pub async fn run(
     thread_name: &str,
     logger: &dyn Logger,
 ) -> Result<i32> {
-    let c_path = path.try_to_c_string()?;
+    let c_path = path.try_to_cstring()?;
 
     unsafe {
         let fd = libc::open(c_path.as_ptr(), libc::O_RDONLY);

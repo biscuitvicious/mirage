@@ -335,7 +335,7 @@ impl VFS {
                 // reconcile changes that happened after the directory was opened.
                 // This matches the semantics of readdir on any filesystem.
 
-                let name_bytes = entry.name.try_to_c_string().io()?.into_bytes_with_nul();
+                let name_bytes = entry.name.try_to_cstring().io()?.into_bytes_with_nul();
 
                 let raw_reclen = 8 + 8 + 2 + 1 + name_bytes.len();
                 let reclen = word_align(raw_reclen);

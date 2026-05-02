@@ -56,13 +56,12 @@ impl Hypervisor {
         let BootstrapHandover {
             vfs,
             stats,
-            root_child,
+            root_thread,
             seccomp: seccomp_mode,
             identity,
         } = handover;
-        let root_pid = root_child.pid;
-
-        let threads = HashMap::from([(root_child.pid, root_child)]);
+        let root_pid = root_thread.pid;
+        let threads = HashMap::from([(root_pid, root_thread)]);
 
         Self {
             vfs,

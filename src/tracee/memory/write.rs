@@ -28,7 +28,7 @@ impl TraceeMemory {
         address: impl Into<u64>,
         string: impl TryIntoCString,
     ) -> nix::Result<()> {
-        let cstring = string.try_into_c_string().nix()?;
+        let cstring = string.try_into_cstring().nix()?;
         self.write_cstring(address, cstring)
     }
 

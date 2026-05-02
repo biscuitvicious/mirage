@@ -14,7 +14,7 @@ pub async fn run(
     thread_name: &str,
     logger: &dyn Logger,
 ) -> Result<i32> {
-    let path_cstr = path.try_to_c_string()?;
+    let path_cstr = path.try_to_cstring()?;
     let times = [
         libc::timespec {
             tv_sec: secs_num as _,

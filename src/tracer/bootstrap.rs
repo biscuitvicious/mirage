@@ -134,7 +134,7 @@ pub struct BootstrapForkParent {
 pub struct BootstrapHandover {
     pub vfs: VFS,
     pub stats: Arc<RefCell<ProgramStats>>,
-    pub root_child: TracedThread,
+    pub root_thread: TracedThread,
     pub seccomp: bool,
     pub identity: IdentityConfig,
 }
@@ -177,7 +177,7 @@ impl Bootstrap {
             .with_context(|| format!("Failed to resolve command {:?}", c_cmd))?
             .host_path;
 
-        let c_resolved_command = resolved_command.as_path().try_into_c_string().nix()?;
+        let c_resolved_command = resolved_command.as_path().try_into_cstring().nix()?;
 
         Ok(Bootstrap::Init(BootstrapInit {
             vfs,
@@ -207,9 +207,9 @@ impl Bootstrap {
         keep_env: bool,
         env_vars: Vec<String>,
     ) -> Result<(CString, Vec<CString>, Vec<CString>), anyhow::Error> {
-        let c_cmd = cmd.clone().try_into_c_string().nix()?;
+        let c_cmd = cmd.clone().try_into_cstring().nix()?;
 
-        let c_argv: Vec<CString> = once(cmd.clone()).chain(args).try_into_c_strings().nix()?;
+        let c_argv: Vec<CString> = once(cmd.clone()).chain(args).try_into_cstrings().nix()?;
 
         let mut env_map: HashMap<String, String> = if keep_env {
             std::env::vars().collect()
@@ -243,7 +243,7 @@ impl Bootstrap {
         let c_envp: Vec<CString> = env_map
             .iter()
             .map(|(k, v)| format!("{k}={v}"))
-            .try_into_c_strings()
+            .try_into_cstrings()
             .nix()?;
 
         Ok((c_cmd, c_argv, c_envp))
@@ -655,7 +655,7 @@ impl BootstrapForkParent {
             Ok(BootstrapHandover {
                 vfs: self.vfs,
                 stats: self.stats,
-                root_child: root_thread,
+                root_thread,
                 seccomp: self.seccomp,
                 identity: self.identity,
             })
@@ -1029,8 +1029,14 @@ mod tests {
     }
 
     // --- read_child_status_pipe ---
+    //
+    // These tests fork child processes and exercise pipe-based IPC. They are
+    // gated to x86_64 because QEMU user-mode emulation crashes when handling
+    // fork() + signal delivery on aarch64 (qemu-aarch64-static internal
+    // SIGSEGV at addr 0x20).
 
     /// Helper: create a non-blocking pipe. Returns (read_fd, write_fd).
+    #[cfg(target_arch = "x86_64")]
     fn create_test_pipe() -> (i32, i32) {
         let mut fds = [0; 2];
         Errno::result(unsafe { pipe2(fds.as_mut_ptr(), O_NONBLOCK) }).unwrap();
@@ -1039,6 +1045,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_arch = "x86_64")]
     fn test_read_child_status_pipe_execve_success() {
         let (read_fd, write_fd) = create_test_pipe();
 
@@ -1067,6 +1074,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_arch = "x86_64")]
     fn test_read_child_status_pipe_startup_error() {
         let (read_fd, write_fd) = create_test_pipe();
 
@@ -1094,6 +1102,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_arch = "x86_64")]
     fn test_read_child_status_pipe_child_dies_without_writing() {
         let (read_fd, write_fd) = create_test_pipe();
 
@@ -1130,6 +1139,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_arch = "x86_64")]
     fn test_read_child_status_pipe_timeout() {
         let (read_fd, write_fd) = create_test_pipe();
 
@@ -1158,6 +1168,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_arch = "x86_64")]
     fn test_read_child_status_pipe_fd_always_closed() {
         // Verify the fd is closed even when the function returns an error.
         let (read_fd, _write_fd) = create_test_pipe();

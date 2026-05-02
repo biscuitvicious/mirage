@@ -316,7 +316,7 @@ fn auto_resolve_path_arg(
             .map(|(i, _)| syscall.args[i] as i32)
             .unwrap_or(0);
 
-        let c_path = resolved.host_path.try_to_c_string().nix()?;
+        let c_path = resolved.host_path.try_to_cstring().nix()?;
 
         let result = unsafe { libc::faccessat(libc::AT_FDCWD, c_path.as_ptr(), mode, flags) };
         let regs = thread.tracee.registers.load::<EntryStop>()?;
@@ -371,7 +371,7 @@ fn auto_resolve_path_arg(
         let is_virtualized = resolved.is_mount_transformed;
 
         if is_virtualized || resolved.host_path != original_path {
-            let cstr = resolved.host_path.try_to_c_string().nix()?;
+            let cstr = resolved.host_path.try_to_cstring().nix()?;
 
             let allocation =
                 super::scratch::allocate_scratch_memory(thread, syscall, cstr.count_bytes() + 1)?;

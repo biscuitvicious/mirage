@@ -128,7 +128,7 @@ impl TraceeMemory {
         }
 
         if let Some(pos) = stack_buf[..bytes_read].iter().position(|&b| b == 0) {
-            return stack_buf[..pos].try_into_c_string().nix();
+            return stack_buf[..pos].try_into_cstring().nix();
         }
 
         let mut buffer = Vec::with_capacity(CHUNK * 2);
@@ -147,7 +147,7 @@ impl TraceeMemory {
             let new_bytes = &buffer[start_len..start_len + bytes_read];
             if let Some(pos) = new_bytes.iter().position(|&b| b == 0) {
                 buffer.truncate(start_len + pos);
-                return buffer.try_into_c_string().nix();
+                return buffer.try_into_cstring().nix();
             }
 
             buffer.truncate(start_len + bytes_read);

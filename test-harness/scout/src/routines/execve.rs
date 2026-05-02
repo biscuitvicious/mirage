@@ -21,10 +21,10 @@ pub async fn run(
     thread_name: &str,
     logger: &dyn Logger,
 ) -> Result<i32> {
-    let c_path = path.try_to_c_string()?;
+    let c_path = path.try_to_cstring()?;
     let c_argv = once(path.as_os_str().as_bytes())
         .chain(extra_args.iter().map(|s| s.as_bytes()))
-        .try_into_c_strings()?;
+        .try_into_cstrings()?;
 
     let (exit_code, child_stdout, child_stderr) = {
         let mut stdout_fds = [-1i32; 2];

@@ -122,8 +122,8 @@ pub fn handle_link(thread: &mut TracedThread, syscall: &mut CurrentSyscall) -> R
             return Ok(());
         }
 
-        let src_cstr = src_resolved.host_path.try_to_c_string().nix()?;
-        let link_cstr = link_resolved.host_path.try_to_c_string().nix()?;
+        let src_cstr = src_resolved.host_path.try_to_cstring().nix()?;
+        let link_cstr = link_resolved.host_path.try_to_cstring().nix()?;
 
         let src_aligned = word_align(src_cstr.count_bytes() + 1);
         let combined_size = src_aligned + word_align(link_cstr.count_bytes() + 1);

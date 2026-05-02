@@ -270,7 +270,7 @@ pub fn entry_stop(
             }
         })?;
     } else {
-        let cstr = final_bin_host_path.try_to_c_string().nix()?;
+        let cstr = final_bin_host_path.try_to_cstring().nix()?;
         let alloc =
             super::scratch::allocate_scratch_memory(thread, syscall, cstr.count_bytes() + 1)?;
         thread.tracee.memory.write_cstring(&alloc, &cstr)?;
