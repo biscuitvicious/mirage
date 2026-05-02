@@ -53,7 +53,8 @@ pub fn syscall_entry_stop(thread: &mut TracedThread, syscall: &mut CurrentSyscal
         return Ok(());
     }
 
-    match syscall.nr {
+    let nr = syscall.nr;
+    match nr {
         clone => identity::capture_clone_flags(thread, syscall),
         exit_group => identity::capture_exit_status(thread, syscall),
         setuid | setgid => return suppress(thread, syscall, Ok(0)),
@@ -88,32 +89,16 @@ pub fn syscall_entry_stop(thread: &mut TracedThread, syscall: &mut CurrentSyscal
                 return Ok(());
             }
         }
-        fstat => {
-            if stat::fstat_synthetic_entry(thread, syscall)?.is_break() {
-                return Ok(());
-            }
+        fstat if stat::fstat_synthetic_entry(thread, syscall)?.is_break() => return Ok(()),
+        close if close::synthetic_entry(thread, syscall)?.is_break() => return Ok(()),
+        dup | dup2 | dup3 if dup::virtualize_entry(thread, syscall)?.is_break() => {
+            return Ok(());
         }
-        close => {
-            if close::synthetic_entry(thread, syscall)?.is_break() {
-                return Ok(());
-            }
-        }
-        dup | dup2 | dup3 => {
-            if dup::virtualize_entry(thread, syscall)?.is_break() {
-                return Ok(());
-            }
-        }
-        fcntl => {
-            if dup::fcntl_entry(thread, syscall)?.is_break() {
-                return Ok(());
-            }
-        }
+        fcntl if dup::fcntl_entry(thread, syscall)?.is_break() => return Ok(()),
         rename | renameat | renameat2 => return rename::handle_rename(thread, syscall),
         link | linkat => return link::handle_link(thread, syscall),
-        mknod | mknodat => {
-            if mknod::device_guard(thread, syscall)?.is_break() {
-                return Ok(());
-            }
+        mknod | mknodat if mknod::device_guard(thread, syscall)?.is_break() => {
+            return Ok(());
         }
         _ => {}
     }
@@ -179,11 +164,10 @@ pub fn syscall_exit_stop(thread: &mut TracedThread, mut syscall: CurrentSyscall)
         stat | lstat | fstat | newfstatat | statx => {
             stat::inode_rewrite_exit(thread, &syscall);
         }
-        getcwd => {
-            if getcwd::try_getcwd_rewrite(thread, &syscall)?.is_break() {
-                return Ok(());
-            }
+        getcwd if getcwd::try_getcwd_rewrite(thread, &syscall)?.is_break() => {
+            return Ok(());
         }
+        getcwd => {}
         readlink | readlinkat => {
             path::readlink_rewrite_exit(thread, &syscall)?;
         }
