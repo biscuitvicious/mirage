@@ -38,7 +38,19 @@ macro_rules! define_gauntlet_env {
                         .into();
                 let scout_path: ::std::path::PathBuf =
                     ::std::env::var("MIRAGE_SCOUT_PATH")
-                        .unwrap_or_else(|_| env!("SCOUT_BIN_PATH").into())
+                        .unwrap_or_else(|_| {
+                            let arch = ::std::env::consts::ARCH;
+                            let musl_target = match arch {
+                                "x86_64" => "x86_64-unknown-linux-musl",
+                                "aarch64" => "aarch64-unknown-linux-musl",
+                                other => panic!("Unsupported architecture: {}", other),
+                            };
+                            format!(
+                                "{}/target/scout-release/{}/release/scout",
+                                base_dir.display(),
+                                musl_target
+                            )
+                        })
                         .into();
                 let alpine_tar: ::std::path::PathBuf =
                     ::std::env::var("MIRAGE_ALPINE_TAR_PATH")
@@ -52,23 +64,26 @@ macro_rules! define_gauntlet_env {
                         })
                         .into();
 
+                let alpine_tmp = tmp_dir.clone();
+
                 ::gauntlet::GauntletEnv {
                     base_dir: ::gauntlet::BaseDir::new(base_dir),
                     tmp_dir,
                     mirage_cmd_path: mirage_cmd,
                     scout: ::gauntlet::Scout::new(scout_path),
-                    alpine: ::gauntlet::Alpine::new(alpine_tar, tmp_dir.clone()),
+                    alpine: ::gauntlet::Alpine::new(alpine_tar, alpine_tmp),
                 }
             });
     };
 }
 
-/// Defines the 10-variant `gauntlet_test` rstest template.
+/// Defines the `gauntlet_test` rstest template.
 ///
-/// Generates 5 mount strategies × 2 seccomp modes:
-/// - `host_passthru`, `host_bind`, `host_overlay`, `alpine_bind`,
-///   `alpine_overlay`
-/// - Each with and without seccomp (`_bpf_on` / `_bpf_off`)
+/// Local builds (default): generates 10 variants (5 mount strategies × 2
+/// seccomp modes) including host passthrough, bind, overlay, and alpine.
+///
+/// Remote builds (`cfg(remote_exec)`): generates 4 alpine-only variants
+/// since host mounts are not available on Android.
 ///
 /// # Usage
 ///
@@ -79,6 +94,7 @@ macro_rules! define_gauntlet_env {
 /// #[apply(gauntlet_test)]
 /// fn test_foo(#[case] gauntlet: Gauntlet) { ... }
 /// ```
+#[cfg(not(remote_exec))]
 #[macro_export]
 macro_rules! define_gauntlet_test_template {
     () => {
@@ -92,6 +108,20 @@ macro_rules! define_gauntlet_test_template {
         #[case::host_passthru_bpf_off(::gauntlet::Gauntlet::host_passthru(&GAUNTLET_ENV).bpf_off())]
         #[case::host_bind_bpf_off(::gauntlet::Gauntlet::host_bind(&GAUNTLET_ENV).bpf_off())]
         #[case::host_overlay_bpf_off(::gauntlet::Gauntlet::host_overlay(&GAUNTLET_ENV).bpf_off())]
+        #[case::alpine_bind_bpf_off(::gauntlet::Gauntlet::alpine_bind(&GAUNTLET_ENV).bpf_off())]
+        #[case::alpine_overlay_bpf_off(::gauntlet::Gauntlet::alpine_overlay(&GAUNTLET_ENV).bpf_off())]
+        fn gauntlet_test(#[case] gauntlet: ::gauntlet::Gauntlet) {}
+    };
+}
+
+#[cfg(remote_exec)]
+#[macro_export]
+macro_rules! define_gauntlet_test_template {
+    () => {
+        #[template]
+        #[rstest]
+        #[case::alpine_bind_bpf_on(::gauntlet::Gauntlet::alpine_bind(&GAUNTLET_ENV))]
+        #[case::alpine_overlay_bpf_on(::gauntlet::Gauntlet::alpine_overlay(&GAUNTLET_ENV))]
         #[case::alpine_bind_bpf_off(::gauntlet::Gauntlet::alpine_bind(&GAUNTLET_ENV).bpf_off())]
         #[case::alpine_overlay_bpf_off(::gauntlet::Gauntlet::alpine_overlay(&GAUNTLET_ENV).bpf_off())]
         fn gauntlet_test(#[case] gauntlet: ::gauntlet::Gauntlet) {}

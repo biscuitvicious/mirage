@@ -3130,7 +3130,7 @@ fn test_close_range_error_isolation(#[case] gauntlet: Gauntlet) -> Result<()> {
     });
 
     // Bind mount scout into the jail
-    let scout_host_path = gauntlet.env.scout.host_cmd_path();
+    let scout_host_path = gauntlet.env.scout.host_cmd_path.clone();
     let gauntlet =
         gauntlet.with_bind_mount("/.mirage/bin/scout", scout_host_path, MountMode::ReadOnly);
     let runner = gauntlet.runner();

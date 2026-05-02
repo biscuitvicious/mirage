@@ -4,6 +4,9 @@ version = "0.1.0"
 edition = "2024"
 publish = false
 
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(remote_exec)'] }
+
 [dependencies]
 util = { path = "../../util" }
 scout = { path = "../scout" }
