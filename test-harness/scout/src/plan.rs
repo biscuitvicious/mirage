@@ -1,6 +1,6 @@
 use std::fmt::{Display, Formatter};
 
-use util::fmt::{quote_shell_arg, JoinTo};
+use util::fmt::quote_shell_arg;
 
 use crate::routines::Routine;
 
@@ -40,27 +40,25 @@ impl Group {
 
 impl Display for Group {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-        let mut parts = Vec::new();
-
         if self.threads >= 1 {
-            parts.push("--threads".to_string());
-            parts.push(self.threads.to_string());
+            write!(f, "--threads")?;
+            write!(f, "{}", self.threads)?;
         }
 
         for e in &self.sequence {
             match e {
                 Exec::Routine(r) => {
-                    parts.push("--routine".to_string());
-                    parts.push(format!("\"{}\"", r));
+                    write!(f, "--routine")?;
+                    write!(f, "\"{}\"", r)?;
                 }
-                Exec::Shell { .. } => {
-                    parts.push("--script".to_string());
-                    parts.push(format!("\"{}\"", e));
+                Exec::Shell { script } => {
+                    write!(f, "--script")?;
+                    write!(f, "{}", quote_shell_arg(script))?;
                 }
             }
         }
 
-        parts.join_to(f, " ")
+        Ok(())
     }
 }
 
@@ -78,10 +76,13 @@ impl Plan {
 
 impl Display for Plan {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-        self.groups
-            .iter()
-            .map(|g| g as &dyn Display)
-            .join_to(f, " ")
+        for (i, group) in self.groups.iter().enumerate() {
+            if i > 0 {
+                write!(f, " ")?;
+            }
+            write!(f, "{}", group)?;
+        }
+        Ok(())
     }
 }
 

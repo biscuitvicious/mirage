@@ -8,7 +8,7 @@
 use std::{
     borrow::Cow,
     ffi::{CString, NulError},
-    fmt::Display,
+    fmt::{self, Display},
     io,
     path::{Path, PathBuf},
 };
@@ -112,7 +112,7 @@ pub struct IntoCStringError {
 }
 
 impl Display for IntoCStringError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
             "String contains null byte at position {} in data: '{:?}'",

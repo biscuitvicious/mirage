@@ -12,7 +12,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crate::registry::generated::Sysnr;
 use anyhow::{Context, Result, anyhow, bail};
 use libc::{O_CLOEXEC, O_NONBLOCK, pipe2};
 use nix::{
@@ -28,11 +27,14 @@ use tracing::{debug, info, warn};
 
 use util::{
     ffi::{CStringResultExt, TryIntoCString, TryIntoCStrings},
-    fmt::trunc::{Truncate, truncating_join},
+    fmt::trunc::{JoinTruncate, Truncate},
 };
 
-use crate::config::IdentityConfig;
-use crate::tracee::{syscall_info::ProgramState, thread::TraceeThread};
+use crate::{
+    config::IdentityConfig,
+    registry::generated::Sysnr,
+    tracee::{syscall_info::ProgramState, thread::TraceeThread},
+};
 
 use super::{
     ptrace_ext,
@@ -263,16 +265,25 @@ impl BootstrapInit {
         // closes the write end to release the child.
         let (sync_pipe_read, sync_pipe_write) = Self::create_pipe(O_CLOEXEC)?;
 
-        let env_preview = truncating_join(
-            self.envp.iter().map(|cs| cs.to_string_lossy()),
-            " ",
-            Truncate::at(200),
+        let env_preview = self
+            .envp
+            .iter()
+            .map(|cstring| {
+                cstring
+                    .to_str()
+                    .unwrap_or_else(|e| panic!("Invalid UTF-8 in: {cstring:?}: {e}"))
+            })
+            .join_enforce(" ", &Truncate::at(200));
+
+        info!(
+            host_workdir = ?self.host_workdir,
+            host_cmd = ?self.c_host_cmd,
+            argv = ?self.argv,
+            env_preview,
+            "Forking and executing command under tracing hypervisor",
         );
 
-        info!(host_workdir = ?self.host_workdir, host_cmd = ?self.c_host_cmd, argv = ?self.argv, envp = env_preview, "Forking and executing command under tracing hypervisor");
-
         let seccomp = !(env::var("MIRAGE_SECCOMP") == Ok("0".to_string()));
-
         info!("Seccomp: {}", if seccomp { "enabled" } else { "disabled" });
 
         match unsafe { fork() } {
@@ -418,7 +429,8 @@ impl BootstrapForkParent {
         let status = if self.seccomp {
             // 1. SEIZE the child with all ptrace options at once.
             //    Unlike TRACEME + setoptions, SEIZE sets options atomically.
-            //    It also enables PTRACE_EVENT_SECCOMP for future BPF integration.
+            //    It also enables PTRACE_EVENT_SECCOMP for future BPF
+            //    integration.
             //
             //    The child is blocked on the sync pipe and won't run until we
             //    close sync_pipe_write below, so there's no race.
@@ -438,9 +450,10 @@ impl BootstrapForkParent {
                 )
             })?;
 
-            // 2. Interrupt the child so it stops (it's currently blocked on the pipe).
-            //    PTRACE_INTERRUPT is race-free since the child is genuinely stopped
-            //    on the pipe read, not executing any syscalls.
+            // 2. Interrupt the child so it stops (it's currently blocked on
+            //    the pipe).
+            //    PTRACE_INTERRUPT is race-free since the child is genuinely
+            //    stopped on the pipe read, not executing any syscalls.
             ptrace_ext::interrupt(child_pid).context("Failed to interrupt child after seize")?;
 
             // 3. Wait for the interrupt stop, draining any intermediate events.
@@ -469,16 +482,20 @@ impl BootstrapForkParent {
                 }
             }
 
-            // 4. Release the sync pipe barrier so the child can proceed to execve.
-            //    The child is now in a ptrace stop, so closing the pipe here is safe.
+            // 4. Release the sync pipe barrier so the child can proceed to
+            //    execve.
+            //    The child is now in a ptrace stop, so closing the pipe here
+            //    is safe.
             unsafe { libc::close(self.sync_pipe_write) };
 
             // 5. Let the child continue until execve completes.
             ptrace::cont(child_pid, None).context("Failed to continue child after interrupt")?;
 
             // 6. WAIT FOR EXECVE STOP.
-            //    The kernel stops the child before the first instruction of the new binary.
-            //    Drain any intermediate events (e.g., CLONE from bash spawning subshells).
+            //    The kernel stops the child before the first instruction of
+            //    the new binary.
+            //    Drain any intermediate events (e.g., CLONE from bash spawning
+            //    subshells).
             loop {
                 let status = waitpid(child_pid, None).context("Failed waiting for execve stop")?;
                 match status {
@@ -651,37 +668,71 @@ impl BootstrapForkParent {
         read_fd: i32,
         child: Pid,
     ) -> Result<Option<(StartupStage, Errno)>, anyhow::Error> {
-        // The pipe is O_NONBLOCK. Protocol: child writes exactly 8 bytes ([stage: i32, errno: i32])
-        // on failure before calling _exit(1). On successful execve, the write end is closed by
-        // CLOEXEC, making read() return 0.
+        // The pipe is O_NONBLOCK. Protocol: child writes exactly 8 bytes (
+        // [stage: i32, errno: i32]) on failure before calling _exit(1). On
+        // successful execve, the write end is closed by CLOEXEC, making read()
+        // return 0.
         //
         // Failure modes:
         // - bytes == 8:  startup error; decode and return it.
         // - bytes == 0:  EOF via CLOEXEC on execve — success.
-        // - EAGAIN:      child still starting up; poll until ready or child exits.
+        // - EAGAIN:      child still starting up; poll until ready or child
+        //                exits.
         // - EINTR:       signal interrupted the read; retry immediately.
-        // - 0 < bytes < 8: partial read — should not occur since 8-byte pipe writes are atomic
-        //                  (well under PIPE_BUF), but handled defensively by bailing.
+        // - 0 < bytes < 8: partial read — should not occur since 8-byte pipe
+        //                writes are atomic (well under PIPE_BUF), but handled
+        //                defensively by bailing.
         // - other errno: unexpected fd error; bail immediately.
-        let mut attempts = 0;
-        let startup_err = loop {
-            let mut err_buf = [0i32; 2];
-            let bytes = unsafe { libc::read(read_fd, err_buf.as_mut_ptr() as *mut _, 8) };
+        let result = (|| -> Result<Option<(StartupStage, Errno)>, anyhow::Error> {
+            let mut attempts = 0;
+            let startup_err = loop {
+                let mut err_buf = [0i32; 2];
+                let bytes = unsafe { libc::read(read_fd, err_buf.as_mut_ptr() as *mut _, 8) };
 
-            if bytes == 8 {
-                let [stage, errno] = err_buf;
-                break Some((StartupStage::from(stage), Errno::from_raw(errno)));
-            } else if bytes == 0 {
-                break None; // SUCCESS: pipe closed by CLOEXEC on execve
-            } else if bytes == -1 {
+                if bytes == 8 {
+                    let [stage, errno] = err_buf;
+                    break Some((StartupStage::from(stage), Errno::from_raw(errno)));
+                }
+
+                if bytes == 0 {
+                    break None; // pipe closed — either execve success or child died silently
+                }
+
+                if bytes > 0 && bytes < 8 {
+                    // Partial read (0 < bytes < 8): shouldn't happen with atomic
+                    // pipe writes, but bail rather than silently corrupt the error
+                    // message.
+                    return Err(anyhow!(
+                        "Partial read from child status pipe: {} of 8 bytes",
+                        bytes
+                    ));
+                }
+
+                if bytes != -1 {
+                    return Err(anyhow!(
+                        "Unexpected return value reading child status pipe: {bytes}",
+                    ));
+                }
+
                 match Errno::last() {
-                    Errno::EINTR => continue, // interrupted by signal, retry immediately
+                    // interrupted by signal, retry immediately
+                    Errno::EINTR => {}
                     Errno::EAGAIN => {
                         // Child still starting up. Check if it died unexpectedly.
-                        if let Ok(WaitStatus::Exited(_, _)) | Ok(WaitStatus::Signaled(_, _, _)) =
-                            waitpid(child, Some(WaitPidFlag::WNOHANG))
-                        {
-                            return Err(anyhow!("Child died during startup"));
+                        match waitpid(child, Some(WaitPidFlag::WNOHANG)) {
+                            Ok(WaitStatus::Exited(_, _)) | Ok(WaitStatus::Signaled(_, _, _)) => {
+                                return Err(anyhow!("Child died during startup"));
+                            }
+                            Ok(_) => {
+                                // Still alive (or stopped/continued) — keep polling.
+                            }
+                            Err(e) => {
+                                // waitpid failed (e.g. ECHILD if already reaped, EINTR).
+                                // Treat as fatal to avoid spinning forever on a phantom child.
+                                return Err(anyhow!(
+                                    "waitpid failed while polling child status: {e}"
+                                ));
+                            }
                         }
 
                         attempts += 1;
@@ -700,19 +751,13 @@ impl BootstrapForkParent {
                         ));
                     }
                 }
-            } else {
-                // Partial read (0 < bytes < 8): shouldn't happen with atomic pipe writes,
-                // but bail rather than silently corrupt the error message.
-                return Err(anyhow!(
-                    "Partial read from child status pipe: {} of 8 bytes",
-                    bytes
-                ));
-            }
-        };
+            };
+
+            Ok(startup_err)
+        })();
 
         unsafe { libc::close(read_fd) };
-
-        Ok(startup_err)
+        result
     }
 
     fn populate_initial_fds(&self, thread: &mut TracedThread) -> Result<()> {
@@ -981,5 +1026,152 @@ mod tests {
         assert_eq!(CStr::to_str(&c_cmd).unwrap(), "mycmd");
         let args: Vec<&str> = c_argv.iter().map(|cs| CStr::to_str(cs).unwrap()).collect();
         assert_eq!(args, vec!["mycmd", "--flag", "arg1"]);
+    }
+
+    // --- read_child_status_pipe ---
+
+    /// Helper: create a non-blocking pipe. Returns (read_fd, write_fd).
+    fn create_test_pipe() -> (i32, i32) {
+        let mut fds = [0; 2];
+        Errno::result(unsafe { pipe2(fds.as_mut_ptr(), O_NONBLOCK) }).unwrap();
+        let [read_fd, write_fd] = fds;
+        (read_fd, write_fd)
+    }
+
+    #[test]
+    fn test_read_child_status_pipe_execve_success() {
+        let (read_fd, write_fd) = create_test_pipe();
+
+        match unsafe { fork() }.unwrap() {
+            ForkResult::Child => {
+                unsafe { libc::close(read_fd) };
+                // Simulate execve success: close write end (CLOEXEC would do
+                // this), then stay alive until the parent signals us. In the
+                // real bootstrap the child execve's and never exits with code
+                // 0, so _exit(0) here would race the parent's read().
+                unsafe { libc::close(write_fd) };
+                unsafe { libc::pause() };
+                unsafe { libc::_exit(0) };
+            }
+            ForkResult::Parent { child } => {
+                unsafe { libc::close(write_fd) };
+                let result = BootstrapForkParent::read_child_status_pipe(read_fd, child);
+                assert!(result.is_ok(), "expected Ok, got {result:?}");
+                assert_eq!(result.unwrap(), None);
+
+                // Clean up the child.
+                let _ = kill(child, Signal::SIGKILL);
+                let _ = waitpid(child, None);
+            }
+        }
+    }
+
+    #[test]
+    fn test_read_child_status_pipe_startup_error() {
+        let (read_fd, write_fd) = create_test_pipe();
+
+        match unsafe { fork() }.unwrap() {
+            ForkResult::Child => {
+                unsafe { libc::close(read_fd) };
+                let err_data = [StartupStage::Seccomp as i32, Errno::EPERM as i32];
+                unsafe {
+                    libc::write(write_fd, err_data.as_ptr() as *const _, 8);
+                    libc::close(write_fd);
+                    libc::_exit(1);
+                }
+            }
+            ForkResult::Parent { child } => {
+                unsafe { libc::close(write_fd) };
+                let result = BootstrapForkParent::read_child_status_pipe(read_fd, child);
+                assert!(result.is_ok(), "expected Ok, got {result:?}");
+                let (stage, errno) = result.unwrap().expect("expected Some(error)");
+                assert_eq!(stage, StartupStage::Seccomp);
+                assert_eq!(errno, Errno::EPERM);
+
+                let _ = waitpid(child, None);
+            }
+        }
+    }
+
+    #[test]
+    fn test_read_child_status_pipe_child_dies_without_writing() {
+        let (read_fd, write_fd) = create_test_pipe();
+
+        match unsafe { fork() }.unwrap() {
+            ForkResult::Child => {
+                unsafe { libc::close(read_fd) };
+                // Exit immediately without touching the pipe.
+                unsafe { libc::_exit(42) };
+            }
+            ForkResult::Parent { child } => {
+                unsafe { libc::close(write_fd) };
+                let result = BootstrapForkParent::read_child_status_pipe(read_fd, child);
+                // The child may die before or after our first read, so we can
+                // get either Ok(None) (EOF before we notice death) or
+                // Err("Child died...") (EAGAIN then waitpid sees it). Either is
+                // acceptable as long as we don't hang.
+                match result {
+                    Ok(None) => {}
+                    Err(e) => {
+                        let msg = e.to_string();
+                        assert!(
+                            msg.contains("Child died during startup")
+                                || msg.contains("Unexpected return value")
+                                || msg.contains("Partial read"),
+                            "unexpected error: {msg}"
+                        );
+                    }
+                    Ok(Some(_)) => panic!("unexpected success with error data"),
+                }
+
+                let _ = waitpid(child, None);
+            }
+        }
+    }
+
+    #[test]
+    fn test_read_child_status_pipe_timeout() {
+        let (read_fd, write_fd) = create_test_pipe();
+
+        match unsafe { fork() }.unwrap() {
+            ForkResult::Child => {
+                unsafe { libc::close(read_fd) };
+                // Sleep longer than the parent's timeout (100 × 2ms = 200ms).
+                thread::sleep(Duration::from_millis(500));
+                unsafe { libc::close(write_fd) };
+                unsafe { libc::_exit(0) };
+            }
+            ForkResult::Parent { child } => {
+                unsafe { libc::close(write_fd) };
+                let result = BootstrapForkParent::read_child_status_pipe(read_fd, child);
+                assert!(result.is_err(), "expected timeout error, got {result:?}");
+                let msg = result.unwrap_err().to_string();
+                assert!(
+                    msg.contains("startup timeout"),
+                    "expected timeout message, got: {msg}"
+                );
+
+                // The function SIGKILLs the child on timeout, so reap it.
+                let _ = waitpid(child, None);
+            }
+        }
+    }
+
+    #[test]
+    fn test_read_child_status_pipe_fd_always_closed() {
+        // Verify the fd is closed even when the function returns an error.
+        let (read_fd, _write_fd) = create_test_pipe();
+
+        // Use a bogus PID that doesn't exist. read() will return EAGAIN
+        // (empty pipe), then waitpid on a non-child will fail with ECHILD,
+        // causing an error return. The fd should still be closed.
+        let bogus = Pid::from_raw(999999);
+        let result = BootstrapForkParent::read_child_status_pipe(read_fd, bogus);
+        assert!(result.is_err());
+
+        // read_fd should now be closed. A second close should return EBADF.
+        let rc = unsafe { libc::close(read_fd) };
+        assert_eq!(rc, -1);
+        assert_eq!(Errno::last(), Errno::EBADF);
     }
 }

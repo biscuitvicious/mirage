@@ -14,9 +14,11 @@ use anyhow::{Context, Result};
 use regex::Regex;
 
 use util::{
-    fmt::trunc::{Truncate, TruncationPolicy, truncating_join},
-    fmt::unicode::Runes,
-    fmt::{quote_shell_arg, quote_shell_args},
+    fmt::{
+        quote_shell_arg, quote_shell_args,
+        trunc::{Truncate, TruncateSubject},
+        unicode::Rune,
+    },
     fs::ReadLines,
 };
 
@@ -151,36 +153,47 @@ impl<'a> OutputContent<'a> {
     /// Reads a file line-by-line, applying the truncation policy to each line,
     /// and assembles the result into a page-based display view.
     fn from_path(
-        path: &Path,
+        path: impl AsRef<Path>,
         page_size: usize,
-        policy: &Truncate<Runes>,
+        policy: &Truncate<Rune>,
     ) -> Result<OutputContent<'static>> {
+        let path = path.as_ref();
+
         let file = File::open(path)
             .with_context(|| format!("failed to open file '{}' for reading", path.display()))?;
         let reader = BufReader::new(file);
         let mut collector = LineCollector::new(page_size);
 
         for line in reader.lines() {
-            let line = line.with_context(|| format!("failed to read from '{}'", path.display()))?;
+            let mut line =
+                line.with_context(|| format!("failed to read from '{}'", path.display()))?;
             // `lines()` strips newlines, but the returned String is dropped
             // each iteration, so we must promote to owned.
-            collector.push(Cow::Owned(policy.enforce(&line).into_owned()));
+            policy.curtail_mut(&mut line);
+            collector.push(Cow::Owned(line));
         }
 
         Ok(collector.build(path))
     }
 
-    #[cfg(test)]
-    fn from_text(text: &'a str, path: &Path, page_size: usize, policy: &Truncate<Runes>) -> Self {
+    #[allow(dead_code)]
+    fn from_text(
+        text: &'a str,
+        path: impl AsRef<Path>,
+        page_size: usize,
+        truncate: &Truncate<Rune>,
+    ) -> Self {
+        let path = path.as_ref();
+
         let mut collector = LineCollector::new(page_size);
 
         for line in text.lines() {
             // `line` borrows from `text` which lives for `'a`, so the Cow
             // can stay borrowed when the policy doesn't truncate.
-            collector.push(policy.enforce(line));
+            collector.push(line.enforce(truncate));
         }
 
-        collector.build(path)
+        collector.build(path.as_ref())
     }
 
     fn format(&self, label: &str) -> String {
@@ -282,7 +295,7 @@ impl Display for Report {
             f,
             "SUB CMD: {}\nFULL CMD:\n  $ {}\n{}{}{}",
             self.format_run_sub_cmd(),
-            MAX_CMD_LENGTH.enforce(&self.format_command_line()),
+            MAX_CMD_LENGTH.curtail_str(&self.format_command_line()),
             self.capture.stdout,
             self.capture.stderr,
             self.capture.log,
@@ -290,7 +303,7 @@ impl Display for Report {
     }
 }
 
-static MAX_CMD_LENGTH: LazyLock<Truncate<Runes>> = LazyLock::new(|| Truncate::at(750));
+static MAX_CMD_LENGTH: LazyLock<Truncate<Rune>> = LazyLock::new(|| Truncate::at(750));
 
 impl Report {
     const MAX_SUB_CMD_LENGTH: usize = 100;
@@ -326,28 +339,25 @@ impl Report {
     }
 
     fn format_run_sub_cmd(&self) -> String {
-        let formatted_run = truncating_join(
-            chain(
-                Some(self.program.clone()),
-                self.program_args
-                    .iter()
-                    .map(|arg| {
-                        Truncate::at(Self::MAX_SUB_ARG_LENGTH)
-                            .enforce(arg)
-                            .into_owned()
-                    })
-                    .map(quote_shell_arg),
-            ),
-            " ",
-            Truncate::at(Self::MAX_SUB_CMD_LENGTH),
-        );
+        let mut argv = chain(
+            Some(self.program.clone()),
+            self.program_args.iter().map(quote_shell_arg).map(|arg| {
+                Truncate::at(Self::MAX_SUB_ARG_LENGTH)
+                    .curtail_str(&arg)
+                    .into_owned()
+            }),
+        )
+        .collect::<Vec<_>>()
+        .join(" ");
+
+        Truncate::at(Self::MAX_SUB_CMD_LENGTH).curtail_mut(&mut argv);
 
         let formatted_exit_code = self.exit_code.map_or_else(
             || "<none/killed>".to_string(),
             |exit_code| exit_code.to_string(),
         );
 
-        format!("{} # -> exit: {}", formatted_run, formatted_exit_code)
+        format!("{} # -> exit: {}", argv, formatted_exit_code)
     }
 
     fn format_command_line(&self) -> String {
@@ -536,7 +546,7 @@ impl Display for OutputInspector {
     }
 }
 
-pub static MAX_LINE_LENGTH: LazyLock<Truncate<Runes>> = LazyLock::new(|| Truncate::at(512));
+pub static MAX_LINE_LENGTH: LazyLock<Truncate<Rune>> = LazyLock::new(|| Truncate::at(512));
 
 impl OutputInspector {
     pub const PAGE_SIZE: usize = 20;
@@ -787,7 +797,7 @@ mod tests {
         let path = file.path();
         let text = std::fs::read_to_string(path).unwrap();
         let content =
-            OutputContent::from_text(&text, path, OutputInspector::PAGE_SIZE, &Truncate::Never);
+            OutputContent::from_text(&text, path, OutputInspector::PAGE_SIZE, &Truncate::None);
         assert_eq!(content, OutputContent::Empty);
     }
 
@@ -798,7 +808,7 @@ mod tests {
         let path = file.path();
         let text = std::fs::read_to_string(path).unwrap();
         let content =
-            OutputContent::from_text(&text, path, OutputInspector::PAGE_SIZE, &Truncate::Never);
+            OutputContent::from_text(&text, path, OutputInspector::PAGE_SIZE, &Truncate::None);
         assert_eq!(
             content,
             OutputContent::SingleLine {
@@ -820,7 +830,7 @@ mod tests {
         let path = file.path();
         let text = std::fs::read_to_string(path).unwrap();
         let content =
-            OutputContent::from_text(&text, path, OutputInspector::PAGE_SIZE, &Truncate::Never);
+            OutputContent::from_text(&text, path, OutputInspector::PAGE_SIZE, &Truncate::None);
         if let OutputContent::SinglePage {
             lines: actual_lines,
         } = content
@@ -845,7 +855,7 @@ mod tests {
         let path = file.path();
         let text = std::fs::read_to_string(path).unwrap();
         let content =
-            OutputContent::from_text(&text, path, OutputInspector::PAGE_SIZE, &Truncate::Never);
+            OutputContent::from_text(&text, path, OutputInspector::PAGE_SIZE, &Truncate::None);
         if let OutputContent::MultiPage {
             head,
             tail,
@@ -875,7 +885,7 @@ mod tests {
         let path = file.path();
         let text = std::fs::read_to_string(path).unwrap();
         // custom page size of 2
-        let content = OutputContent::from_text(&text, path, 2, &Truncate::Never);
+        let content = OutputContent::from_text(&text, path, 2, &Truncate::None);
         if let OutputContent::MultiPage {
             head,
             tail,
@@ -941,7 +951,7 @@ mod tests {
         file.write_all(b"line1\r\nline2\r\n").unwrap();
 
         let path = file.path();
-        let content = OutputContent::from_path(path, 10, &Truncate::Never).unwrap();
+        let content = OutputContent::from_path(path, 10, &Truncate::None).unwrap();
 
         if let OutputContent::SinglePage { lines } = content {
             assert_eq!(lines, vec![Cow::Borrowed("line1"), Cow::Borrowed("line2")]);

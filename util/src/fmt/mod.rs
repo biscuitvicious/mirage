@@ -2,31 +2,46 @@ use std::{
     borrow::Cow,
     fmt::{self, Debug, Display, Formatter, Write},
     hash::Hash,
+    iter::once,
 };
 
 pub mod trunc;
 pub mod unicode;
 
-pub trait JoinTo {
-    fn join_to<W: Write>(self, w: &mut W, separator: impl AsRef<str>) -> fmt::Result;
+pub trait Delimit<T> {
+    fn delimit(self, delimiter: T) -> impl Iterator<Item = T>;
 }
 
-impl<I, T> JoinTo for I
+impl<I, T> Delimit<T> for I
 where
     I: IntoIterator<Item = T>,
-    T: Display,
+    T: Copy,
 {
-    fn join_to<W: Write>(self, w: &mut W, separator: impl AsRef<str>) -> fmt::Result {
-        let mut iterator = self.into_iter().map(|s| s.to_string());
-        let separator = separator.as_ref();
+    fn delimit(self, delimiter: T) -> impl Iterator<Item = T> {
+        let mut first = true;
+        self.into_iter().flat_map(move |item| {
+            let prefix = if first {
+                first = false;
+                None
+            } else {
+                Some(delimiter)
+            };
+            prefix.into_iter().chain(once(item))
+        })
+    }
+}
 
-        if let Some(first) = iterator.next() {
-            w.write_str(&first)?;
+pub trait JoinTo<'a, W: Write> {
+    fn join_to(&mut self, w: &mut W, delimiter: &'a str) -> fmt::Result;
+}
 
-            for item in iterator {
-                w.write_str(separator)?;
-                w.write_str(&item)?;
-            }
+impl<'a, I, W: Write> JoinTo<'a, W> for I
+where
+    I: Iterator<Item = &'a str>,
+{
+    fn join_to(&mut self, w: &mut W, delimiter: &'a str) -> fmt::Result {
+        for item in self.delimit(delimiter) {
+            w.write_str(item)?;
         }
 
         Ok(())
@@ -46,7 +61,7 @@ fn sanitize_shell_arg<S: AsRef<str> + ?Sized>(arg: &S) -> Cow<'_, str> {
 /// Formats a single string for safe use as a shell argument.
 pub fn quote_shell_arg<S: AsRef<str>>(arg: S) -> String {
     shlex::try_quote(&sanitize_shell_arg(&arg))
-        .expect("sanitization should have removed null bytes")
+        .expect("sanitization should remove null bytes")
         .to_string()
 }
 
@@ -278,9 +293,9 @@ mod tests {
 
     #[test]
     fn test_join_to_empty() {
-        let items: Vec<String> = vec![];
+        let items: Vec<&str> = vec![];
         let mut buf = String::new();
-        items.join_to(&mut buf, ", ").unwrap();
+        items.into_iter().join_to(&mut buf, ", ").unwrap();
         assert_eq!(buf, "");
     }
 
@@ -288,7 +303,7 @@ mod tests {
     fn test_join_to_single() {
         let items = vec!["apple"];
         let mut buf = String::new();
-        items.join_to(&mut buf, ", ").unwrap();
+        items.into_iter().join_to(&mut buf, ", ").unwrap();
         assert_eq!(buf, "apple");
     }
 
@@ -296,7 +311,7 @@ mod tests {
     fn test_join_to_multiple() {
         let items = vec!["apple", "banana", "cherry"];
         let mut buf = String::new();
-        items.join_to(&mut buf, ", ").unwrap();
+        items.into_iter().join_to(&mut buf, ", ").unwrap();
         assert_eq!(buf, "apple, banana, cherry");
     }
 
