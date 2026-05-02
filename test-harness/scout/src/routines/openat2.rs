@@ -115,6 +115,18 @@ mod tests {
         let flags = (libc::O_RDWR as u64) | (libc::O_CREAT as u64);
         let result = run(&file_path, flags, "test-thread", &logger).await;
 
-        assert!(result.is_ok(), "openat2 failed: {:?}", result);
+        // openat2 was added in Linux 5.6; skip the test on older kernels or
+        // under QEMU user-mode emulation where the syscall is not available.
+        match result {
+            Ok(_) => {}
+            Err(e) => {
+                let msg = e.to_string();
+                if msg.contains("Function not implemented") || msg.contains("os error 38") {
+                    eprintln!("Skipping test_real_file: openat2 not supported on this kernel");
+                    return;
+                }
+                panic!("openat2 failed unexpectedly: {}", e);
+            }
+        }
     }
 }
