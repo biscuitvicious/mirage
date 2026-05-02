@@ -20,6 +20,12 @@ jobs:
 
             - name: Set up QEMU
               uses: docker/setup-qemu-action@v3
+              with:
+                  # Ubuntu 24.04 ships QEMU 8.2 which has poor user-mode
+                  # emulation for fork() + waitpid() on aarch64. Use a
+                  # newer binfmt image with QEMU 9.2 for better syscall
+                  # coverage and stability.
+                  image: tonistiigi/binfmt:qemu-v9.2.0
 
             - name: Install system dependencies
               run: |
