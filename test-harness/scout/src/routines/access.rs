@@ -54,8 +54,10 @@ pub async fn run(
 mod tests {
     use tokio::sync::mpsc;
 
-    use crate::execute::{ChannelLogger, LogMessage};
-    use crate::routines::access;
+    use crate::{
+        execute::{ChannelLogger, LogMessage},
+        routines::access,
+    };
 
     use super::*;
     use std::fs;

@@ -18,15 +18,18 @@ pub struct NativeRegisters {
     pub sp: u64,
     pub pc: u64,
     pub pstate: u64,
-    /// Saved value of x0 from before the kernel clobbered it with the return value.
+    /// Saved value of x0 from before the kernel clobbered it with the return
+    /// value.
     ///
-    /// Read via `PTRACE_GETREGSET(NT_ARM_SYSTEM_CALL)` (regset 0x404), written back
-    /// via `PTRACE_SETREGSET(0x404)` in `save_native_regs`. The kernel uses this
-    /// to restart the syscall correctly if interrupted by a signal.
+    /// Read via `PTRACE_GETREGSET(NT_ARM_SYSTEM_CALL)` (regset 0x404), written
+    /// back via `PTRACE_SETREGSET(0x404)` in `save_native_regs`. The kernel
+    /// uses this to restart the syscall correctly if interrupted by a
+    /// signal.
     ///
     /// At exit, `into_exit()` restores `args[0]` from `orig_x0` so that exit
-    /// handlers can access the original first argument (e.g., the path pointer for
-    /// `openat`) even though the kernel has overwritten x0 with the return value.
+    /// handlers can access the original first argument (e.g., the path pointer
+    /// for `openat`) even though the kernel has overwritten x0 with the
+    /// return value.
     pub orig_x0: u64,
 }
 
@@ -34,7 +37,8 @@ impl NativeRegisters {
     pub fn into_seccomp(self, loader: NativeRegistersLoader) -> Registers<SeccompStop> {
         Registers {
             syscall: Syscall {
-                nr: crate::registry::generated::Sysnr::from_nr(self.regs[8]), // x8 is syscall number on ARM
+                nr: crate::registry::generated::Sysnr::from_nr(self.regs[8]), /* x8 is syscall
+                                                                               * number on ARM */
                 args: {
                     let mut args = [0u64; 6];
                     args.copy_from_slice(&self.regs[0..6]);
@@ -55,7 +59,8 @@ impl NativeRegisters {
     pub fn into_entry(self, loader: NativeRegistersLoader) -> Registers<EntryStop> {
         Registers {
             syscall: Syscall {
-                nr: crate::registry::generated::Sysnr::from_nr(self.regs[8]), // x8 is syscall number on ARM
+                nr: crate::registry::generated::Sysnr::from_nr(self.regs[8]), /* x8 is syscall
+                                                                               * number on ARM */
                 args: {
                     let mut args = [0u64; 6];
                     args.copy_from_slice(&self.regs[0..6]);

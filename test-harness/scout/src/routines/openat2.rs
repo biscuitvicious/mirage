@@ -6,8 +6,8 @@ use util::ffi::TryToCString;
 /// Runs openat2(2) to open a file with extended flags.
 ///
 /// Uses the Linux-specific openat2 syscall which allows fine-grained
-/// control over open behavior. Sends the resulting fd as a log message via the logger.
-/// Returns Ok(0) on success, or Err on failure.
+/// control over open behavior. Sends the resulting fd as a log message via the
+/// logger. Returns Ok(0) on success, or Err on failure.
 pub async fn run(
     path: &Path,
     flags_num: u64,

@@ -36,13 +36,14 @@ impl NativeRegistersLoader {
 
 /// Point-in-time snapshot of a tracee's registers, taken at a ptrace stop.
 ///
-/// Created by `NativeRegistersLoader::backup()`, which applies boundary-specific
-/// fixups (e.g., `orig_rax → rax` on x86_64 entry) before snapshotting.
+/// Created by `NativeRegistersLoader::backup()`, which applies
+/// boundary-specific fixups (e.g., `orig_rax → rax` on x86_64 entry) before
+/// snapshotting.
 ///
-/// `restore()` writes the entire snapshot back via PTRACE_SETREGS, including the
-/// instruction pointer. This effectively "time-travels" the tracee back to the
-/// exact register state at backup time — useful for re-executing a syscall after
-/// hijacking it (e.g., mmap injection for scratch allocation).
+/// `restore()` writes the entire snapshot back via PTRACE_SETREGS, including
+/// the instruction pointer. This effectively "time-travels" the tracee back to
+/// the exact register state at backup time — useful for re-executing a syscall
+/// after hijacking it (e.g., mmap injection for scratch allocation).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct NativeRegistersBackup {
     pub snapshot: NativeRegisters,

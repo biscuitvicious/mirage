@@ -1,7 +1,9 @@
 use anyhow::Result;
-use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
-use std::path::Path;
+use std::{
+    fs::File,
+    io::{Read, Seek, SeekFrom},
+    path::Path,
+};
 
 /// Read shebang interpreter from a script
 pub fn read_shebang(binary_path: &Path) -> Result<Option<String>> {

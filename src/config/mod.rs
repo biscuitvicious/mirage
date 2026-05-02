@@ -9,12 +9,13 @@ pub struct Config {
 
 /// Virtual identity configuration for the tracee.
 ///
-/// By default, the tracee sees the host's real UID/GID (transparent virtualization).
-/// The operator can override this (e.g. `--uid 0 --gid 0`) to simulate root for
-/// compatibility with tools that refuse to run unless `getuid() == 0`.
+/// By default, the tracee sees the host's real UID/GID (transparent
+/// virtualization). The operator can override this (e.g. `--uid 0 --gid 0`) to
+/// simulate root for compatibility with tools that refuse to run unless
+/// `getuid() == 0`.
 ///
-/// This is a *virtualization convenience*, not a security boundary. The host kernel
-/// still knows the real UID/GID of the tracee process.
+/// This is a *virtualization convenience*, not a security boundary. The host
+/// kernel still knows the real UID/GID of the tracee process.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct IdentityConfig {
     pub uid: u32,
@@ -29,7 +30,8 @@ pub struct IdentityConfig {
 }
 
 impl IdentityConfig {
-    /// Create a config from the host's current identity (default, transparent behavior).
+    /// Create a config from the host's current identity (default, transparent
+    /// behavior).
     pub fn from_host() -> Self {
         let uid = nix::unistd::getuid().as_raw();
         let gid = nix::unistd::getgid().as_raw();

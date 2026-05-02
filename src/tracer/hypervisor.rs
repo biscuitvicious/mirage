@@ -398,9 +398,7 @@ impl Hypervisor {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tracer::process_env::ProcessEnvironment;
-    use crate::tracer::vfs::MountMode;
-    use crate::tracer::work_state::PathRewrite;
+    use crate::tracer::{process_env::ProcessEnvironment, vfs::MountMode, work_state::PathRewrite};
     use std::path::{Path, PathBuf};
 
     /// Tests that PathRewrite correctly records virtualization state.
@@ -446,7 +444,8 @@ mod tests {
         );
 
         // Case 3: Edge case - path that coincidentally equals after transformation
-        // This is theoretically possible but rare - the flag should still be authoritative
+        // This is theoretically possible but rare - the flag should still be
+        // authoritative
         let rewrite_edge = PathRewrite {
             arg_idx: 0,
             original_guest_path: PathBuf::from("/work/unchanged"),
@@ -518,8 +517,9 @@ mod tests {
         );
     }
 
-    /// Tests that child context correctly inherits from parent, respecting dirty flags.
-    /// This verifies the fix for race conditions where child events arrive before parent fork events.
+    /// Tests that child context correctly inherits from parent, respecting
+    /// dirty flags. This verifies the fix for race conditions where child
+    /// events arrive before parent fork events.
     #[test]
     fn test_inheritance_safety_respects_dirty_flags() {
         let host_identity = crate::config::IdentityConfig::from_host();

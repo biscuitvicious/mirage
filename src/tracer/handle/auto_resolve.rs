@@ -4,8 +4,7 @@ use std::{
     sync::LazyLock,
 };
 
-use crate::registry::generated::Sysnr;
-use crate::registry::generated::Sysnr::*;
+use crate::registry::generated::{Sysnr, Sysnr::*};
 
 use crate::tracer::vfs::{
     Intent::{self, *},

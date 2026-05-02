@@ -5,8 +5,10 @@ use anyhow::Result;
 use nix::errno::Errno;
 use tracing::info;
 
-use crate::tracee::registers::EntryStop;
-use crate::tracer::{thread::TracedThread, work_state::CurrentSyscall};
+use crate::{
+    tracee::registers::EntryStop,
+    tracer::{thread::TracedThread, work_state::CurrentSyscall},
+};
 
 pub fn device_guard(
     thread: &mut TracedThread,

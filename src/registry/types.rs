@@ -21,7 +21,8 @@ pub enum ArgKind {
     /// A pointer to a string (usually a path).
     PathPtr {
         direction: Direction,
-        /// Index of the argument that specifies the directory FD for this path, if any.
+        /// Index of the argument that specifies the directory FD for this path,
+        /// if any.
         dirfd_arg_idx: Option<usize>,
     },
 
@@ -95,7 +96,8 @@ impl SyscallDef {
         }
     }
 
-    /// Returns the index of the first argument that is a directory file descriptor.
+    /// Returns the index of the first argument that is a directory file
+    /// descriptor.
     pub fn dirfd_arg_find(&self) -> Option<usize> {
         match self.paths {
             PathRelation::None => None,
@@ -104,7 +106,8 @@ impl SyscallDef {
         }
     }
 
-    /// Returns `(arg_idx, collection)` for the first Flags arg matching a collection name.
+    /// Returns `(arg_idx, collection)` for the first Flags arg matching a
+    /// collection name.
     pub fn flags_arg_find(&self, collection: &str) -> Option<(usize, &'static str)> {
         self.args
             .iter()
@@ -125,7 +128,8 @@ impl SyscallDef {
             })
     }
 
-    /// Returns `(arg_idx, struct_name)` for the first StructPtr arg matching a struct name.
+    /// Returns `(arg_idx, struct_name)` for the first StructPtr arg matching a
+    /// struct name.
     pub fn struct_arg_find(&self, name: &str) -> Option<(usize, &'static str)> {
         self.args
             .iter()
@@ -146,7 +150,8 @@ impl SyscallDef {
             })
     }
 
-    /// Returns true if any arg is an output StructPtr matching a stat-like struct name.
+    /// Returns true if any arg is an output StructPtr matching a stat-like
+    /// struct name.
     pub fn has_stat_output(&self) -> bool {
         const STAT_STRUCTS: &[&str] = &["stat", "statx", "stat64"];
         self.args.iter().any(|arg| {
@@ -167,26 +172,30 @@ impl SyscallDef {
         self.has_stat_output()
     }
 
-    /// Returns true if the syscall belongs to the 'open' family (open, openat, openat2, etc).
+    /// Returns true if the syscall belongs to the 'open' family (open, openat,
+    /// openat2, etc).
     pub fn is_open(&self) -> bool {
         self.flags_arg_find("open_flags").is_some() || self.struct_arg_find("open_how").is_some()
     }
 
-    /// Returns true if the syscall belongs to the 'chown' family (chown, lchown, fchownat, etc).
+    /// Returns true if the syscall belongs to the 'chown' family (chown,
+    /// lchown, fchownat, etc).
     pub fn is_chown(&self) -> bool {
         self.args
             .iter()
             .any(|arg| arg.name == "uid" || arg.name == "gid")
     }
 
-    /// Returns true if the syscall belongs to the 'access' family (access, faccessat, etc).
+    /// Returns true if the syscall belongs to the 'access' family (access,
+    /// faccessat, etc).
     pub fn is_access(&self) -> bool {
         // The access family uses 'open_mode' flags but is not an 'open' operation.
         self.flags_arg_find("open_mode").is_some() && !self.is_open()
     }
 }
 
-/// A structured representation of a syscall path argument and its associated directory FD.
+/// A structured representation of a syscall path argument and its associated
+/// directory FD.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SyscallPath {
     pub path: Option<std::path::PathBuf>,

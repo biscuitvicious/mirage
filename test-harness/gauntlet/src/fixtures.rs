@@ -2,7 +2,8 @@
 ///
 /// Expands to a `static GAUNTLET_ENV: LazyLock<GauntletEnv>` that:
 /// - Registers an `atexit` handler to release scout and alpine resources
-/// - Reads `CARGO_WORKSPACE_DIR`, `CARGO_TARGET_TMPDIR`, `CARGO_BIN_EXE_mirage` from build env
+/// - Reads `CARGO_WORKSPACE_DIR`, `CARGO_TARGET_TMPDIR`, `CARGO_BIN_EXE_mirage`
+///   from build env
 /// - Creates `Scout` and `Alpine` instances in `/dev/shm`
 ///
 /// # Usage
@@ -43,7 +44,8 @@ macro_rules! define_gauntlet_env {
 /// Defines the 10-variant `gauntlet_test` rstest template.
 ///
 /// Generates 5 mount strategies × 2 seccomp modes:
-/// - `host_passthru`, `host_bind`, `host_overlay`, `alpine_bind`, `alpine_overlay`
+/// - `host_passthru`, `host_bind`, `host_overlay`, `alpine_bind`,
+///   `alpine_overlay`
 /// - Each with and without seccomp (`_bpf_on` / `_bpf_off`)
 ///
 /// # Usage

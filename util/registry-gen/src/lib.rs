@@ -1,7 +1,9 @@
 use anyhow::Result;
 use regex::Regex;
-use std::collections::{HashMap, HashSet};
-use std::fmt::Write;
+use std::{
+    collections::{HashMap, HashSet},
+    fmt::Write,
+};
 
 #[derive(Debug, Clone)]
 struct SyzArg {

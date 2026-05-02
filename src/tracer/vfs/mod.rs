@@ -74,7 +74,9 @@ pub struct MountEntry {
     pub guest_mount_point_path: PathBuf,
     pub host_mount_target_path: PathBuf,
     pub mode: MountMode,
-    /// An open file handle to the host path. Used to anchor operations and prevent TOCTOU (Time-of-Check Time-of-Use) attacks where the mount point might be moved or replaced on the host.
+    /// An open file handle to the host path. Used to anchor operations and
+    /// prevent TOCTOU (Time-of-Check Time-of-Use) attacks where the mount point
+    /// might be moved or replaced on the host.
     pub anchor: Option<Arc<File>>,
 }
 
@@ -106,29 +108,38 @@ pub enum VfsMutation {
 pub struct ResolutionResult {
     pub guest_path: PathBuf,
     pub host_path: PathBuf,
-    /// If true, the hypervisor must NOT execute the actual system call on the host. This occurs when the VFS has fully handled the operation (e.g., creating a whiteout) or when the operation targets a purely virtual path.
+    /// If true, the hypervisor must NOT execute the actual system call on the
+    /// host. This occurs when the VFS has fully handled the operation (e.g.,
+    /// creating a whiteout) or when the operation targets a purely virtual
+    /// path.
     pub suppress_syscall: bool,
-    /// Indicates the path exists only in the VFS's logical view (e.g., a virtual ancestor mount
-    /// point directory that doesn't physically exist on the host). Host syscalls on this path will
-    /// inevitably fail. Used both internally by the VFS (symlink checking, rename blocking) and by
-    /// handlers (mkdir/chdir cwd update, stat synthesis, chown existence checks).
+    /// Indicates the path exists only in the VFS's logical view (e.g., a
+    /// virtual ancestor mount point directory that doesn't physically exist
+    /// on the host). Host syscalls on this path will inevitably fail. Used
+    /// both internally by the VFS (symlink checking, rename blocking) and by
+    /// handlers (mkdir/chdir cwd update, stat synthesis, chown existence
+    /// checks).
     pub is_virtual: bool,
-    /// Explicitly tracks whether the path was transformed by a mount (overlayfs).
-    /// This is authoritative - entry handlers should use this, not compare paths.
+    /// Explicitly tracks whether the path was transformed by a mount
+    /// (overlayfs). This is authoritative - entry handlers should use this,
+    /// not compare paths.
     pub is_mount_transformed: bool,
     /// Cached file type from the last symlink_metadata call during resolution.
-    /// Avoids redundant stat syscalls in resolve_impl when checking for symlinks.
+    /// Avoids redundant stat syscalls in resolve_impl when checking for
+    /// symlinks.
     pub file_type: Option<fs::FileType>,
-    /// Planned mutations to the host filesystem to prepare the layers for the requested operation.
-    /// These must be applied via `VFS::commit` before executing the host syscall.
+    /// Planned mutations to the host filesystem to prepare the layers for the
+    /// requested operation. These must be applied via `VFS::commit` before
+    /// executing the host syscall.
     pub mutations: Vec<VfsMutation>,
 }
 
 /// A raw pointer wrapper that provides `Deref`/`DerefMut` access to a `VFS`.
 ///
-/// Safe because the tracer is strictly single-threaded — the `VFS` is owned by the
-/// `Hypervisor` and outlives all `TracedThread`s. The pointer is created at
-/// `TracedThread` construction and never stored beyond the hypervisor's lifetime.
+/// Safe because the tracer is strictly single-threaded — the `VFS` is owned by
+/// the `Hypervisor` and outlives all `TracedThread`s. The pointer is created at
+/// `TracedThread` construction and never stored beyond the hypervisor's
+/// lifetime.
 pub struct VfsRef(*mut VFS);
 
 impl VfsRef {
@@ -167,7 +178,8 @@ pub struct VFS {
     pub mounts: Vec<MountEntry>,
     pub mount_ancestors: HashSet<PathBuf>,
     pub readdir_sessions: RefCell<HashMap<ReaddirSessionKey, ReaddirSession>>,
-    /// Maps (host_dev, host_ino) pairs to stable guest inode numbers. Essential for maintaining inode consistency across VFS operations.
+    /// Maps (host_dev, host_ino) pairs to stable guest inode numbers. Essential
+    /// for maintaining inode consistency across VFS operations.
     pub inode_map: RefCell<LruCache<(u64, u64), u64>>,
     pub next_inode: RefCell<u64>,
     resolution_cache: ResolutionCache,

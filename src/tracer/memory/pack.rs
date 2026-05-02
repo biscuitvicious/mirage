@@ -1,7 +1,9 @@
 use std::{ffi::CString, io, iter};
 
-use util::ffi::{CStringResultExt, TryIntoCString, TryIntoCStrings};
-use util::mem::{WORD_SIZE, stack_align, word_align};
+use util::{
+    ffi::{CStringResultExt, TryIntoCString, TryIntoCStrings},
+    mem::{WORD_SIZE, stack_align, word_align},
+};
 
 use crate::tracee::memory::{RemoteBuffer, TraceeMemory, writer::TraceeMemoryWriter};
 
@@ -29,7 +31,8 @@ impl CommandInvocationPacker {
     }
 
     /// Returns the total size required to store the packed invocation.
-    /// This ensures the total size is aligned to the architecture's stack requirement.
+    /// This ensures the total size is aligned to the architecture's stack
+    /// requirement.
     pub fn required_size(&self) -> usize {
         stack_align(self.index_table_size() + self.string_area_size())
     }
@@ -43,7 +46,8 @@ impl CommandInvocationPacker {
     }
 
     /// The string area stores null-terminated strings.
-    /// We align each string to the native word size (8 bytes) for efficient access.
+    /// We align each string to the native word size (8 bytes) for efficient
+    /// access.
     pub fn string_area_size(&self) -> usize {
         let mut size = 0;
         for s in iter::once(&self.cmd).chain(&self.args).chain(&self.env) {

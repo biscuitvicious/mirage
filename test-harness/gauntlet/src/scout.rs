@@ -9,20 +9,21 @@ use std::{
 use anyhow::{Context, Result, format_err};
 use tempfile::{NamedTempFile, TempPath};
 
-use crate::args::IntoArgs;
-use crate::{Command, Mount, MountImplementation, MountMode, Runner};
+use crate::{Command, Mount, MountImplementation, MountMode, Runner, args::IntoArgs};
 
 // Automatically embedded binary from the build script.
 const SCOUT_BYTES: &[u8] = include_bytes!(env!("SCOUT_BIN_PATH"));
 
 // NOTE ON PATH SELECTION (ANDROID/TERMUX COMPATIBILITY):
-// We MUST NOT use standard Linux paths like `/usr/bin/mirage`, `/bin/mirage`, `/etc`, etc.
-// In Termux, the default shell (`sh` / `bash`) automatically intercepts these hardcoded
-// standard paths and rewrites them to the Termux prefix (e.g. `/data/data/.../usr/bin/mirage`)
-// *before* calling execve. Mirage intercepts this translated path, fails to find it in the
-// VFS mounts, and passes it through to the host where it doesn't exist (ENOENT).
-// By using a custom, non-standard root directory (`/.mirage/...`), we bypass Termux's
-// translation hooks completely and keep our test tooling cleanly separated from the `/work` area.
+// We MUST NOT use standard Linux paths like `/usr/bin/mirage`, `/bin/mirage`,
+// `/etc`, etc. In Termux, the default shell (`sh` / `bash`) automatically
+// intercepts these hardcoded standard paths and rewrites them to the Termux
+// prefix (e.g. `/data/data/.../usr/bin/mirage`) *before* calling execve. Mirage
+// intercepts this translated path, fails to find it in the VFS mounts, and
+// passes it through to the host where it doesn't exist (ENOENT). By using a
+// custom, non-standard root directory (`/.mirage/...`), we bypass Termux's
+// translation hooks completely and keep our test tooling cleanly separated from
+// the `/work` area.
 const MOUNT_POINT: &str = "/.mirage/bin/scout";
 
 #[derive(Debug)]

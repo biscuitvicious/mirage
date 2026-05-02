@@ -1,12 +1,13 @@
-use super::TraceeMemory;
-use super::uio::RemoteIoVec;
-use super::uio::process_vm_readv;
-use std::ffi::CString;
-use std::io::IoSliceMut;
+use super::{
+    TraceeMemory,
+    uio::{RemoteIoVec, process_vm_readv},
+};
+use std::{ffi::CString, io::IoSliceMut};
 use util::ffi::{CStringResultExt, TryIntoCString};
 
 impl TraceeMemory {
-    /// Reads a null-terminated array of string pointers (like `argv` or `envp`).
+    /// Reads a null-terminated array of string pointers (like `argv` or
+    /// `envp`).
     ///
     /// It stops when it encounters a null pointer (0).
     ///
@@ -19,13 +20,16 @@ impl TraceeMemory {
     /// ```
     ///
     /// ### Error Conditions
-    /// The following are **examples** of conditions under which this method may fail.
-    /// - `EFAULT`: An address range is invalid in the tracee's memory (e.g., an incomplete
-    ///   read of a pointer or reaching unmapped memory before finding a null-terminator).
-    /// - `EIO`: An internal consistency error occurred while processing read data.
+    /// The following are **examples** of conditions under which this method may
+    /// fail.
+    /// - `EFAULT`: An address range is invalid in the tracee's memory (e.g., an
+    ///   incomplete read of a pointer or reaching unmapped memory before
+    ///   finding a null-terminator).
+    /// - `EIO`: An internal consistency error occurred while processing read
+    ///   data.
     ///
-    /// Because this relies on underlying read operations, consult the documentation for
-    /// [`nix::sys::uio::process_vm_readv`]
+    /// Because this relies on underlying read operations, consult the
+    /// documentation for [`nix::sys::uio::process_vm_readv`]
     pub fn read_string_array(&self, address: u64) -> nix::Result<Vec<String>> {
         if address == 0 {
             return Ok(Vec::new());
@@ -63,7 +67,8 @@ impl TraceeMemory {
 
                 let buffer_end_address = data_buffer_address + data_buffer.len() as u64;
 
-                // If the next string is contiguous with, inside, or slightly after our current buffer, reuse it.
+                // If the next string is contiguous with, inside, or slightly after our current
+                // buffer, reuse it.
                 if next_string_address >= data_buffer_address
                     && next_string_address <= buffer_end_address + max_padding
                 {
@@ -108,13 +113,17 @@ impl TraceeMemory {
 
         Ok(result)
     }
-    /// Reads a null-terminated string from the tracee's memory and returns it as a `CString`.
+    /// Reads a null-terminated string from the tracee's memory and returns it
+    /// as a `CString`.
     ///
-    /// This method reads in chunks of 256 bytes until a null terminator is found.
+    /// This method reads in chunks of 256 bytes until a null terminator is
+    /// found.
     ///
     /// ### Error Conditions
-    /// The following is an **example** of a condition under which this method may fail.
-    /// - `EFAULT`: The read crosses into unmapped memory before a null terminator is found.
+    /// The following is an **example** of a condition under which this method
+    /// may fail.
+    /// - `EFAULT`: The read crosses into unmapped memory before a null
+    ///   terminator is found.
     ///
     /// Consult the documentation for [`nix::sys::uio::process_vm_readv`]
     /// for examples of such underlying errors.
@@ -155,10 +164,11 @@ impl TraceeMemory {
         }
     }
 
-    /// Reads a null-terminated string from the tracee's memory and performs a lossy UTF-8 conversion.
+    /// Reads a null-terminated string from the tracee's memory and performs a
+    /// lossy UTF-8 conversion.
     ///
-    /// Uses a stack-allocated buffer for the common case (strings shorter than 256 bytes),
-    /// falling back to heap allocation only for longer strings.
+    /// Uses a stack-allocated buffer for the common case (strings shorter than
+    /// 256 bytes), falling back to heap allocation only for longer strings.
     ///
     /// ### Example
     /// ```ignore
@@ -166,8 +176,10 @@ impl TraceeMemory {
     /// ```
     ///
     /// ### Error Conditions
-    /// The following is **an example** of a condition under which this method may fail.
-    /// - `EFAULT`: The read crosses into unmapped memory before a null terminator is found.
+    /// The following is **an example** of a condition under which this method
+    /// may fail.
+    /// - `EFAULT`: The read crosses into unmapped memory before a null
+    ///   terminator is found.
     ///
     /// Consult the documentation for [`nix::sys::uio::process_vm_readv`]
     /// for examples of such underlying errors.
@@ -218,7 +230,8 @@ impl TraceeMemory {
     /// ```
     ///
     /// ### Error Conditions
-    /// The following is an **example** of a condition under which this method may fail.
+    /// The following is an **example** of a condition under which this method
+    /// may fail.
     /// - `EFAULT`: 8 bytes could not be read.
     ///
     /// Because this relies on `read_bytes_into`, consult the documentation for
@@ -235,7 +248,8 @@ impl TraceeMemory {
         Ok(u64::from_ne_bytes(buf))
     }
 
-    /// Reads a fixed number of bytes from the tracee's address space and returns them in a `Vec<u8>`.
+    /// Reads a fixed number of bytes from the tracee's address space and
+    /// returns them in a `Vec<u8>`.
     ///
     /// This is a convenience wrapper around `read_bytes_into`.
     ///
@@ -246,9 +260,10 @@ impl TraceeMemory {
     /// ```
     ///
     /// ### Error Conditions
-    /// Similar to `read_bytes_into`. If the read is partial, the returned `Vec` will be shorter
-    /// than the requested `len`. See [`nix::sys::uio::process_vm_readv`]
-    /// for more examples of underlying errors.
+    /// Similar to `read_bytes_into`. If the read is partial, the returned `Vec`
+    /// will be shorter than the requested `len`. See
+    /// [`nix::sys::uio::process_vm_readv`] for more examples of underlying
+    /// errors.
     pub fn read_bytes(&self, address: u64, len: usize) -> nix::Result<Vec<u8>> {
         if len <= 256 {
             let mut stack_buf = [0u8; 256];
@@ -269,7 +284,8 @@ impl TraceeMemory {
 
     /// Reads memory from the tracee's address space into a provided buffer.
     ///
-    /// This method uses `process_vm_readv` for efficient cross-process memory reading.
+    /// This method uses `process_vm_readv` for efficient cross-process memory
+    /// reading.
     ///
     /// ### Example
     /// ```ignore
@@ -279,13 +295,15 @@ impl TraceeMemory {
     /// ```
     ///
     /// ### Partial Reads
-    /// It is common for this method to read fewer bytes than requested (`bytes_read < buf.len()`).
-    /// This typically occurs when:
+    /// It is common for this method to read fewer bytes than requested
+    /// (`bytes_read < buf.len()`). This typically occurs when:
     /// 1. The read crosses a page boundary into unmapped or protected memory.
-    /// 2. The tracee process terminates or its memory mapping changes during the operation.
+    /// 2. The tracee process terminates or its memory mapping changes during
+    ///    the operation.
     ///
-    /// If a partial read occurs, it means only the first `bytes_read` of `buf` are valid.
-    /// You should typically check if the returned length matches your requirements:
+    /// If a partial read occurs, it means only the first `bytes_read` of `buf`
+    /// are valid. You should typically check if the returned length matches
+    /// your requirements:
     /// ```ignore
     /// let mut buf = [0u8; 8];
     /// let n = memory.read_bytes_into(address, &mut buf)?;
@@ -295,8 +313,9 @@ impl TraceeMemory {
     /// ```
     ///
     /// ### Error Conditions
-    /// The following are **examples** of conditions under which this method may fail. For a comprehensive
-    /// list of potential errors, consult the documentation for [`nix::sys::uio::process_vm_readv`].
+    /// The following are **examples** of conditions under which this method may
+    /// fail. For a comprehensive list of potential errors, consult the
+    /// documentation for [`nix::sys::uio::process_vm_readv`].
     /// - `EFAULT`: The address range is invalid in the tracee's address space.
     /// - `ESRCH`: The tracee process no longer exists.
     /// - `EPERM`: Insufficient permissions to read the tracee's memory.

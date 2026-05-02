@@ -83,8 +83,9 @@ pub fn handle_link(thread: &mut TracedThread, syscall: &mut CurrentSyscall) -> R
         };
 
         // Magic links (/proc/self/fd/N) must NOT be followed during resolution if we
-        // want linkat to work across filesystem boundaries (e.g. O_TMPFILE reification).
-        // The kernel will follow them for us when it receives the host /proc path.
+        // want linkat to work across filesystem boundaries (e.g. O_TMPFILE
+        // reification). The kernel will follow them for us when it receives the
+        // host /proc path.
         if src_guest.starts_with("/proc/") && src_guest.to_string_lossy().contains("/fd/") {
             debug!(
                 ?src_guest,

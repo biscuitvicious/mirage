@@ -3,8 +3,8 @@
 # Exit on error
 set -e
 
-# Default modes: "check" (fail on error), "fix" (apply changes), "no" (run but don't fail)
-fmt_mode="check"
+# Default modes: "apply" (show diff then format), "no" (skip)
+fmt_mode="apply"
 clippy_mode="check"
 no_build=false
 
@@ -12,7 +12,7 @@ no_build=false
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --fix-fmt)
-            fmt_mode="fix"
+            fmt_mode="apply"
             shift
             ;;
         --no-fmt)
@@ -39,18 +39,27 @@ while [[ $# -gt 0 ]]; do
 done
 
 
-# 1. Format checking
-echo "============> FORMAT <============"
-
-if [ "$fmt_mode" == "fix" ]; then
-    cargo fmt --all -- --check || cargo fmt --all
-elif [ "$fmt_mode" == "no" ]; then
-    cargo fmt --all -- --check || true
-else
-    cargo fmt --all -- --check
+# Ensure nightly rustfmt is available (required for imports_granularity,
+# wrap_comments, format_code_in_doc_comments, blank_lines_upper_bound).
+if ! rustup run nightly rustfmt --version &>/dev/null; then
+    echo "Nightly rustfmt not found. Installing..."
+    rustup toolchain install nightly --component rustfmt
 fi
 
-echo "============> FORMAT: DONE! <============"
+# 1. Format checking / applying
+if [ "$fmt_mode" != "no" ]; then
+    echo "============> FORMAT <============"
+
+    # First pass: show what would change (non-fatal)
+    echo "--> Checking formatting (diff preview)..."
+    cargo +nightly fmt --all -- --check || true
+
+    # Second pass: apply the fixes
+    echo "--> Applying formatting fixes..."
+    cargo +nightly fmt --all
+
+    echo "============> FORMAT: DONE! <============"
+fi
 
 
 # 2. Clippy checking

@@ -1,9 +1,10 @@
-//! FFI utility traits and types for ergonomic conversion between Rust strings and [`CString`].
+//! FFI utility traits and types for ergonomic conversion between Rust strings
+//! and [`CString`].
 //!
-//! This module provides a set of traits that simplify the conversion of various string-like types
-//! (e.g., [`String`], [`&str`], [`Path`], [`PathBuf`]) into [`CString`], with support for
-//! both borrowing and consuming conversions, as well as fluent error mapping to [`nix::Result`]
-//! and [`std::io::Result`].
+//! This module provides a set of traits that simplify the conversion of various
+//! string-like types (e.g., [`String`], [`&str`], [`Path`], [`PathBuf`]) into
+//! [`CString`], with support for both borrowing and consuming conversions, as
+//! well as fluent error mapping to [`nix::Result`] and [`std::io::Result`].
 
 use std::{
     borrow::Cow,
@@ -27,7 +28,8 @@ pub trait TryIntoCString: Sized {
 
 /// Extension trait providing convenience methods for [`TryIntoCString`].
 ///
-/// This trait is automatically implemented for any type that implements [`TryIntoCString`].
+/// This trait is automatically implemented for any type that implements
+/// [`TryIntoCString`].
 pub trait IntoCString: TryIntoCString {
     /// Converts `self` into a [`CString`], panicking if the conversion fails.
     ///
@@ -49,8 +51,8 @@ pub trait TryToCString {
     fn try_to_cstring(&self) -> Result<CString, IntoCStringError>;
 }
 
-/// Blanket implementation: if `&T` can be converted to [`CString`], then `T` can be
-/// converted to [`CString`] by reference.
+/// Blanket implementation: if `&T` can be converted to [`CString`], then `T`
+/// can be converted to [`CString`] by reference.
 impl<T: ?Sized> TryToCString for T
 where
     for<'a> &'a T: TryIntoCString,
@@ -62,7 +64,8 @@ where
 
 /// Extension trait providing convenience methods for [`TryToCString`].
 ///
-/// This trait is automatically implemented for any type that implements [`TryToCString`].
+/// This trait is automatically implemented for any type that implements
+/// [`TryToCString`].
 pub trait ToCString: TryToCString {
     /// Converts `&self` into a [`CString`], panicking if the conversion fails.
     ///
@@ -87,9 +90,11 @@ pub trait TryIntoCStrings: Sized {
 
 /// Extension trait providing convenience methods for [`TryIntoCStrings`].
 ///
-/// This trait is automatically implemented for any type that implements [`TryIntoCStrings`].
+/// This trait is automatically implemented for any type that implements
+/// [`TryIntoCStrings`].
 pub trait IntoCStrings: TryIntoCStrings {
-    /// Converts all items in `self` into [`CString`]s, panicking if any conversion fails.
+    /// Converts all items in `self` into [`CString`]s, panicking if any
+    /// conversion fails.
     ///
     /// # Panics
     /// Panics if any item contains a null byte.
@@ -102,7 +107,8 @@ impl<T: TryIntoCStrings> IntoCStrings for T {}
 
 // --- Error & Result Extensions ---
 
-/// Error returned when a conversion to [`CString`] fails due to an interior null byte.
+/// Error returned when a conversion to [`CString`] fails due to an interior
+/// null byte.
 #[derive(Debug, thiserror::Error)]
 pub struct IntoCStringError {
     /// The position of the first null byte found.
@@ -131,10 +137,12 @@ impl From<NulError> for IntoCStringError {
     }
 }
 
-/// Extension trait for `Result<T, IntoCStringError>` to provide fluent error mapping.
+/// Extension trait for `Result<T, IntoCStringError>` to provide fluent error
+/// mapping.
 ///
-/// This allows for ergonomic conversion between string types and C-compatible formats
-/// while matching the error handling patterns of the calling code (e.g., [`nix`] or [`std::io`]).
+/// This allows for ergonomic conversion between string types and C-compatible
+/// formats while matching the error handling patterns of the calling code
+/// (e.g., [`nix`] or [`std::io`]).
 ///
 /// # Example
 /// ```ignore
@@ -146,7 +154,8 @@ pub trait CStringResultExt<T> {
     /// Maps the error to [`nix::Error::EINVAL`].
     fn nix(self) -> nix::Result<T>;
 
-    /// Maps the error to [`std::io::Error`] with [`std::io::ErrorKind::InvalidInput`].
+    /// Maps the error to [`std::io::Error`] with
+    /// [`std::io::ErrorKind::InvalidInput`].
     fn io(self) -> io::Result<T>;
 }
 

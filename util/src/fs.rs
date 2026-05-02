@@ -68,8 +68,9 @@ pub trait ReadLines {
     /// Fails immediately if the file cannot be opened.
     fn read_lines(&self) -> Result<LineIterator, FsError>;
 
-    /// Convenience method that opens the file and returns an iterator of Strings.
-    /// Panics if the file cannot be opened or if any line fails to read.
+    /// Convenience method that opens the file and returns an iterator of
+    /// Strings. Panics if the file cannot be opened or if any line fails to
+    /// read.
     ///
     /// Ideal for test code or scenarios where I/O failure is considered fatal.
     fn read_lines_ok(&self) -> impl Iterator<Item = String> {

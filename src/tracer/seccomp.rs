@@ -1,12 +1,12 @@
 // BPF Design Philosophy
 // =====================
-// - BPF is a filter, not a logic layer. It optimizes which syscalls cause ptrace
-//   stops — it does not dictate handler behavior.
+// - BPF is a filter, not a logic layer. It optimizes which syscalls cause
+//   ptrace stops — it does not dictate handler behavior.
 // - Program behavior is identical with or without the BPF filter. If the filter
 //   is removed, every syscall triggers a ptrace stop and the handler processes
 //   them exactly as before.
-// - Trust but verify. Handlers never rely on filtering for correctness. If fcntl
-//   reaches the handler, it still checks the command argument.
+// - Trust but verify. Handlers never rely on filtering for correctness. If
+//   fcntl reaches the handler, it still checks the command argument.
 // - No BPF-sourced flags. All six syscall arguments are already available from
 //   PTRACE_GET_SYSCALL_INFO at the seccomp stop.
 // - The only BPF-side behavior modification is SECCOMP_RET_ERRNO(0) for mock
@@ -74,10 +74,12 @@ const fn ld_abs(offset: u32) -> sock_filter {
     insn(BPF_LD | BPF_W | BPF_ABS, 0, 0, offset)
 }
 
-/// Syscalls traced via SECCOMP_RET_TRACE — the set the hypervisor needs to intercept.
+/// Syscalls traced via SECCOMP_RET_TRACE — the set the hypervisor needs to
+/// intercept.
 ///
-/// Also used by the hypervisor to determine whether a `PtraceSyscall` stop should
-/// be short-circuited with minimal processing after allowing for mmap injection.
+/// Also used by the hypervisor to determine whether a `PtraceSyscall` stop
+/// should be short-circuited with minimal processing after allowing for mmap
+/// injection.
 use crate::registry::generated::Sysnr;
 
 #[cfg(target_arch = "x86_64")]
@@ -206,16 +208,15 @@ pub const SECCOMP_TRACE_SYSCALLS: &[Sysnr] = &[
 ///
 /// The `SECCOMP_TRACE_SYSCALLS` constant serves a dual purpose:
 ///
-/// 1. **BPF Filter Construction** (primary): The list is used to build
-///    the seccomp-BPF filter program that tells the kernel which syscalls
-///    should trigger ptrace `PTRACE_EVENT_SECCOMP` stops. Traced syscalls
-///    return `SECCOMP_RET_TRACE`, while untraced syscalls return
-///    `SECCOMP_RET_ALLOW`.
+/// 1. **BPF Filter Construction** (primary): The list is used to build the
+///    seccomp-BPF filter program that tells the kernel which syscalls should
+///    trigger ptrace `PTRACE_EVENT_SECCOMP` stops. Traced syscalls return
+///    `SECCOMP_RET_TRACE`, while untraced syscalls return `SECCOMP_RET_ALLOW`.
 ///
-/// 2. **Runtime Shortcut Check** (secondary): External modules (e.g., thread.rs)
-///    can use this constant to determine whether a syscall should be
-///    processed by handlers without additional filtering logic. This enables fast-path
-///    shortcuts that skip handler execution for untraced syscalls.
+/// 2. **Runtime Shortcut Check** (secondary): External modules (e.g.,
+///    thread.rs) can use this constant to determine whether a syscall should be
+///    processed by handlers without additional filtering logic. This enables
+///    fast-path shortcuts that skip handler execution for untraced syscalls.
 ///
 /// # Usage
 ///
@@ -223,8 +224,8 @@ pub const SECCOMP_TRACE_SYSCALLS: &[Sysnr] = &[
 /// for syscalls that aren't meant to be traced. This reduces overhead
 /// when:
 /// - Not in seccomp mode (all syscalls cause ptrace stops)
-/// - In seccomp trace-all mode (benefits mmap injection by avoiding
-///   unnecessary handler execution)
+/// - In seccomp trace-all mode (benefits mmap injection by avoiding unnecessary
+///   handler execution)
 ///
 /// # Examples
 ///
@@ -349,15 +350,16 @@ pub fn install_filter() -> std::result::Result<(), nix::errno::Errno> {
 
 /// Set `PR_SET_NO_NEW_PRIVS` on the current process.
 ///
-/// This prevents the process from gaining new Linux capabilities through setuid-like
-/// syscalls or file capability bits. This is typically called before
-/// `prctl(PR_SET_SECCOMP)` to ensure the seccomp filter remains
+/// This prevents the process from gaining new Linux capabilities through
+/// setuid-like syscalls or file capability bits. This is typically called
+/// before `prctl(PR_SET_SECCOMP)` to ensure the seccomp filter remains
 /// effective without privilege escalation bypasses.
 ///
 /// # Errors
 ///
 /// Returns `Err(Errno)` if the `prctl` syscall fails (e.g., if
-/// the process has already created threads or if capability bits are already set).
+/// the process has already created threads or if capability bits are already
+/// set).
 ///
 /// # Safety
 ///

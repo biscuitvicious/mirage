@@ -586,8 +586,9 @@ pub fn readlink_rewrite_exit(thread: &mut TracedThread, syscall: &CurrentSyscall
     let host_path = if symlink_target.is_absolute() {
         symlink_target.to_path_buf()
     } else {
-        // For relative paths, we need to resolve them against the symlink's parent directory
-        // on the host. We find the host path from the path_rewrites recorded at entry.
+        // For relative paths, we need to resolve them against the symlink's parent
+        // directory on the host. We find the host path from the path_rewrites
+        // recorded at entry.
         let rewrite = syscall.tracked.path_rewrites.iter().find(|r| {
             // readlink/readlinkat only have one path argument at index 0 or 1.
             // We just find any rewrite that matches.
@@ -602,7 +603,8 @@ pub fn readlink_rewrite_exit(thread: &mut TracedThread, syscall: &CurrentSyscall
 
             vfs::normalize_path(parent.join(symlink_target))
         } else {
-            // If no rewrite was recorded (e.g. host passthru), we have to resolve it ourselves.
+            // If no rewrite was recorded (e.g. host passthru), we have to resolve it
+            // ourselves.
             let path_info = crate::registry::GLOBAL_REGISTRY
                 .paths(syscall.nr, &syscall.args, &thread.tracee)?
                 .source_or_single()
@@ -627,7 +629,8 @@ pub fn readlink_rewrite_exit(thread: &mut TracedThread, syscall: &CurrentSyscall
 
     let mut guest_path = thread.vfs.mask_host_path(&host_path);
 
-    // If the original symlink was relative, we should return a relative path in guest space too.
+    // If the original symlink was relative, we should return a relative path in
+    // guest space too.
     if symlink_target.is_relative() {
         let rewrite = syscall
             .tracked

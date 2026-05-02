@@ -17,11 +17,12 @@ use crate::tracee::{
 /// - `result`     → `rax` (x86_64) / `regs[0]` (aarch64)
 ///
 /// **`result` semantics differ by boundary:**
-/// - At **entry**: a placeholder (`Ok(orig_rax)` on x86_64, `Ok(x0)` on aarch64).
-///   Writing to `result` before `sync_entry` sets `rax`/`x0` in the tracee, which
-///   is how syscall suppression forces a return value (the kernel re-reads these
-///   registers at entry-stop to decide what to execute).
-/// - At **exit**: the actual kernel return value (Ok(..) = success, Err(..) = errno).
+/// - At **entry**: a placeholder (`Ok(orig_rax)` on x86_64, `Ok(x0)` on
+///   aarch64). Writing to `result` before `sync_entry` sets `rax`/`x0` in the
+///   tracee, which is how syscall suppression forces a return value (the kernel
+///   re-reads these registers at entry-stop to decide what to execute).
+/// - At **exit**: the actual kernel return value (Ok(..) = success, Err(..) =
+///   errno).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Registers<S: StopKind> {
     pub syscall: Syscall,
@@ -73,10 +74,11 @@ pub trait StopKind: Sized {
 
     /// Architecture-specific fixes applied immediately after PTRACE_GETREGS.
     ///
-    /// On x86_64, the kernel clobbers `rax` at syscall-entry stop (it holds the return
-    /// value of the *previous* syscall), while `orig_rax` contains the current syscall
-    /// number. This copies `orig_rax → rax` so the `Registers` view sees the correct
-    /// number without an extra indirection.
+    /// On x86_64, the kernel clobbers `rax` at syscall-entry stop (it holds the
+    /// return value of the *previous* syscall), while `orig_rax` contains
+    /// the current syscall number. This copies `orig_rax → rax` so the
+    /// `Registers` view sees the correct number without an extra
+    /// indirection.
     fn post_load_hook(_native: &mut NativeRegisters) {}
 }
 
@@ -149,11 +151,13 @@ mod tests {
     mod x86_64_tests {
         use nix::unistd::Pid;
 
-        use crate::registry::generated::Sysnr;
-        use crate::tracee::{
-            arch::NativeRegisters,
-            native::NativeRegistersLoader,
-            registers::{EntryStop, ExitStop, StopKind},
+        use crate::{
+            registry::generated::Sysnr,
+            tracee::{
+                arch::NativeRegisters,
+                native::NativeRegistersLoader,
+                registers::{EntryStop, ExitStop, StopKind},
+            },
         };
 
         fn create_mock_native_regs() -> NativeRegisters {
@@ -244,11 +248,13 @@ mod tests {
     mod aarch64_tests {
         use nix::unistd::Pid;
 
-        use crate::registry::generated::Sysnr;
-        use crate::tracee::{
-            arch::NativeRegisters,
-            native::NativeRegistersLoader,
-            registers::{EntryStop, ExitStop, StopKind},
+        use crate::{
+            registry::generated::Sysnr,
+            tracee::{
+                arch::NativeRegisters,
+                native::NativeRegistersLoader,
+                registers::{EntryStop, ExitStop, StopKind},
+            },
         };
 
         fn create_mock_native_regs() -> NativeRegisters {

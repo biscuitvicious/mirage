@@ -341,7 +341,8 @@ impl BootstrapForkChild {
 
             if self.seccomp {
                 // Install seccomp-bpf filter to reduce ptrace stops.
-                // PR_SET_NO_NEW_PRIVS is required before installing a filter without CAP_SYS_ADMIN.
+                // PR_SET_NO_NEW_PRIVS is required before installing a filter without
+                // CAP_SYS_ADMIN.
                 super::seccomp::set_no_new_privs().map_err(|e| (StartupStage::Seccomp, e))?;
                 super::seccomp::install_filter().map_err(|e| (StartupStage::Seccomp, e))?;
             }
@@ -427,10 +428,9 @@ impl BootstrapForkParent {
         let total_start = Instant::now();
 
         let status = if self.seccomp {
-            // 1. SEIZE the child with all ptrace options at once.
-            //    Unlike TRACEME + setoptions, SEIZE sets options atomically.
-            //    It also enables PTRACE_EVENT_SECCOMP for future BPF
-            //    integration.
+            // 1. SEIZE the child with all ptrace options at once. Unlike TRACEME +
+            //    setoptions, SEIZE sets options atomically. It also enables
+            //    PTRACE_EVENT_SECCOMP for future BPF integration.
             //
             //    The child is blocked on the sync pipe and won't run until we
             //    close sync_pipe_write below, so there's no race.
@@ -450,10 +450,9 @@ impl BootstrapForkParent {
                 )
             })?;
 
-            // 2. Interrupt the child so it stops (it's currently blocked on
-            //    the pipe).
-            //    PTRACE_INTERRUPT is race-free since the child is genuinely
-            //    stopped on the pipe read, not executing any syscalls.
+            // 2. Interrupt the child so it stops (it's currently blocked on the pipe).
+            //    PTRACE_INTERRUPT is race-free since the child is genuinely stopped on the
+            //    pipe read, not executing any syscalls.
             ptrace_ext::interrupt(child_pid).context("Failed to interrupt child after seize")?;
 
             // 3. Wait for the interrupt stop, draining any intermediate events.
@@ -482,20 +481,16 @@ impl BootstrapForkParent {
                 }
             }
 
-            // 4. Release the sync pipe barrier so the child can proceed to
-            //    execve.
-            //    The child is now in a ptrace stop, so closing the pipe here
-            //    is safe.
+            // 4. Release the sync pipe barrier so the child can proceed to execve. The
+            //    child is now in a ptrace stop, so closing the pipe here is safe.
             unsafe { libc::close(self.sync_pipe_write) };
 
             // 5. Let the child continue until execve completes.
             ptrace::cont(child_pid, None).context("Failed to continue child after interrupt")?;
 
-            // 6. WAIT FOR EXECVE STOP.
-            //    The kernel stops the child before the first instruction of
-            //    the new binary.
-            //    Drain any intermediate events (e.g., CLONE from bash spawning
-            //    subshells).
+            // 6. WAIT FOR EXECVE STOP. The kernel stops the child before the first
+            //    instruction of the new binary. Drain any intermediate events (e.g., CLONE
+            //    from bash spawning subshells).
             loop {
                 let status = waitpid(child_pid, None).context("Failed waiting for execve stop")?;
                 match status {
@@ -559,9 +554,10 @@ impl BootstrapForkParent {
             ptrace::cont(child_pid, None).context("Failed to continue child")?;
 
             // 4. WAIT FOR EXECVE STOP
-            // The kernel stops the child exactly before the first instruction of the new binary.
-            // Drain signals (e.g. SIGWINCH from terminal resize under high parallelism) by
-            // forwarding them and looping, same as the seccomp path above.
+            // The kernel stops the child exactly before the first instruction of the new
+            // binary. Drain signals (e.g. SIGWINCH from terminal resize under
+            // high parallelism) by forwarding them and looping, same as the
+            // seccomp path above.
             loop {
                 let status = waitpid(child_pid, None).context("Failed waiting for execve stop")?;
                 match status {
@@ -676,12 +672,10 @@ impl BootstrapForkParent {
         // Failure modes:
         // - bytes == 8:  startup error; decode and return it.
         // - bytes == 0:  EOF via CLOEXEC on execve — success.
-        // - EAGAIN:      child still starting up; poll until ready or child
-        //                exits.
+        // - EAGAIN:      child still starting up; poll until ready or child exits.
         // - EINTR:       signal interrupted the read; retry immediately.
-        // - 0 < bytes < 8: partial read — should not occur since 8-byte pipe
-        //                writes are atomic (well under PIPE_BUF), but handled
-        //                defensively by bailing.
+        // - 0 < bytes < 8: partial read — should not occur since 8-byte pipe writes are
+        //   atomic (well under PIPE_BUF), but handled defensively by bailing.
         // - other errno: unexpected fd error; bail immediately.
         let result = (|| -> Result<Option<(StartupStage, Errno)>, anyhow::Error> {
             let mut attempts = 0;
@@ -724,7 +718,8 @@ impl BootstrapForkParent {
                                 return Err(anyhow!("Child died during startup"));
                             }
                             Ok(_) => {
-                                // Still alive (or stopped/continued) — keep polling.
+                                // Still alive (or stopped/continued) — keep
+                                // polling.
                             }
                             Err(e) => {
                                 // waitpid failed (e.g. ECHILD if already reaped, EINTR).

@@ -1,13 +1,11 @@
-use std::cell::RefCell;
-use std::num::NonZeroUsize;
-use std::os::unix::fs::MetadataExt;
-use std::path::PathBuf;
+use std::{cell::RefCell, num::NonZeroUsize, os::unix::fs::MetadataExt, path::PathBuf};
 
 use lru::LruCache;
 
 use super::{Intent, Links, ResolutionResult};
 
-// ── Cache Key ─────────────────────────────────────────────────────────────────
+// ── Cache Key
+// ─────────────────────────────────────────────────────────────────
 
 /// Cache key: uniquely identifies a resolution request.
 /// The combination of guest path, operation mode, and symlink policy
@@ -26,7 +24,8 @@ pub(super) struct CacheKey {
 /// differs (or the path no longer exists), the cache entry is invalidated.
 #[derive(Debug, Clone)]
 pub(super) struct ResolutionFingerprint {
-    /// (host_path, (mtime_sec, mtime_nsec)) for each path stat'd during resolution.
+    /// (host_path, (mtime_sec, mtime_nsec)) for each path stat'd during
+    /// resolution.
     entries: Vec<(PathBuf, (i64, i64))>,
 }
 
@@ -44,7 +43,8 @@ impl ResolutionFingerprint {
     }
 
     /// Record the mtime of a host path that was stat'd during resolution.
-    /// If the path doesn't exist, still record it (existence is part of the fingerprint).
+    /// If the path doesn't exist, still record it (existence is part of the
+    /// fingerprint).
     pub fn record(&mut self, path: &PathBuf) {
         match std::fs::symlink_metadata(path) {
             Ok(meta) => self

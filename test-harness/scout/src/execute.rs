@@ -412,8 +412,10 @@ impl Executor {
 
 #[cfg(test)]
 mod tests {
-    use crate::plan::tests::{cmd, shell};
-    use crate::plan::Group;
+    use crate::plan::{
+        tests::{cmd, shell},
+        Group,
+    };
 
     use super::*;
 

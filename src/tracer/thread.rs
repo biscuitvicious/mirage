@@ -1,7 +1,6 @@
 use std::{cell::RefCell, fmt::Debug, sync::Arc, time::Instant};
 
-use crate::registry::generated::Sysnr;
-use crate::registry::generated::Sysnr::*;
+use crate::registry::generated::{Sysnr, Sysnr::*};
 use anyhow::{Context, Result, anyhow, bail};
 use nix::{
     sys::{ptrace, signal::Signal},
@@ -9,10 +8,12 @@ use nix::{
 };
 use tracing::{Level, debug, debug_span, field::Empty, instrument, trace, warn};
 
-use crate::config::IdentityConfig;
-use crate::tracee::{
-    syscall_info::{SyscallInfo, SyscallStage},
-    thread::TraceeThread,
+use crate::{
+    config::IdentityConfig,
+    tracee::{
+        syscall_info::{SyscallInfo, SyscallStage},
+        thread::TraceeThread,
+    },
 };
 
 use super::{
@@ -32,16 +33,17 @@ use super::{
 ///
 /// Each entry in the hypervisor's `threads` HashMap is one `TracedThread`.
 ///
-/// - **`env: Arc<ProcessEnvironment>`** — Shared, persistent state (CWD, FDs, scratch area).
-///   Cloned via `Arc::clone()` for threads, deep-copied for forks.
-/// - **`work: WorkState`** — Per-thread working state (pending syscall data, signal queues).
-///   Never shared. Fresh `Default` for threads.
+/// - **`env: Arc<ProcessEnvironment>`** — Shared, persistent state (CWD, FDs,
+///   scratch area). Cloned via `Arc::clone()` for threads, deep-copied for
+///   forks.
+/// - **`work: WorkState`** — Per-thread working state (pending syscall data,
+///   signal queues). Never shared. Fresh `Default` for threads.
 #[derive(Debug)]
 pub struct TracedThread {
     /// Process ID as seen by ptrace.
     pub pid: Pid,
-    /// Thread group ID. For the initial thread, `tgid == pid`. For threads created with
-    /// `CLONE_THREAD`, the child inherits the parent's tgid.
+    /// Thread group ID. For the initial thread, `tgid == pid`. For threads
+    /// created with `CLONE_THREAD`, the child inherits the parent's tgid.
     pub tgid: i32,
     /// Low-level ptrace interface for register and memory access.
     pub tracee: TraceeThread,
@@ -52,9 +54,11 @@ pub struct TracedThread {
     /// Never shared — each thread has its own copy.
     pub work: WorkState,
     /// Direct mutable reference to the shared VFS mount stack.
-    /// Safe because the tracer is single-threaded and the hypervisor owns the `VFS`.
+    /// Safe because the tracer is single-threaded and the hypervisor owns the
+    /// `VFS`.
     pub vfs: VfsRef,
-    /// Shared syscall timing accumulator. One instance shared across all threads.
+    /// Shared syscall timing accumulator. One instance shared across all
+    /// threads.
     pub stats: Arc<RefCell<ProgramStats>>,
 }
 
@@ -63,10 +67,11 @@ impl TracedThread {
     ///
     /// # Safety Note
     ///
-    /// The `env` field uses `Arc<RefCell<ProcessEnvironment>>`. This is not `Send + Sync`
-    /// because `RefCell` is not thread-safe. This is intentional: the **tracer** runs
-    /// single-threaded, so `RefCell` is sufficient. The `Arc` enables shared ownership
-    /// between parent and child threads of the *tracee* (via `CLONE_THREAD`), not across
+    /// The `env` field uses `Arc<RefCell<ProcessEnvironment>>`. This is not
+    /// `Send + Sync` because `RefCell` is not thread-safe. This is
+    /// intentional: the **tracer** runs single-threaded, so `RefCell` is
+    /// sufficient. The `Arc` enables shared ownership between parent and
+    /// child threads of the *tracee* (via `CLONE_THREAD`), not across
     /// tracer threads.
     #[allow(clippy::arc_with_non_send_sync)]
     pub fn new(
@@ -94,12 +99,16 @@ impl TracedThread {
         self.env.borrow().virtual_identity.clone()
     }
 
-    /// Resumes the tracee, delivering the first of any pending signals (FIFO order).
+    /// Resumes the tracee, delivering the first of any pending signals (FIFO
+    /// order).
     ///
     /// Resume strategy priority:
-    /// 1. `in_syscall_tracing` → `PTRACE_SYSCALL` (kernel demands it, overrides everything)
-    /// 2. No pending signals && `in_group_stop` → `PTRACE_LISTEN` (enter group-stop)
-    /// 3. Otherwise → `PTRACE_CONT` (deliver signal if pending, or continue normally)
+    /// 1. `in_syscall_tracing` → `PTRACE_SYSCALL` (kernel demands it, overrides
+    ///    everything)
+    /// 2. No pending signals && `in_group_stop` → `PTRACE_LISTEN` (enter
+    ///    group-stop)
+    /// 3. Otherwise → `PTRACE_CONT` (deliver signal if pending, or continue
+    ///    normally)
     pub fn resume(&mut self, seccomp_mode: bool, action: ThreadAction) -> Result<()> {
         if let ThreadAction::Signal(new_signal) = action {
             self.work.pending.signals.push_back(new_signal);

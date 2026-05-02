@@ -1,10 +1,13 @@
 use anyhow::{bail, Context, Result};
 use clap::{ArgAction, CommandFactory, FromArgMatches, Parser};
 
-use crate::plan::{Exec, Group, Plan};
-use crate::routines::Routine;
+use crate::{
+    plan::{Exec, Group, Plan},
+    routines::Routine,
+};
 
-/// Test scout for simulating special syscalls and high-concurrency threaded loads.
+/// Test scout for simulating special syscalls and high-concurrency threaded
+/// loads.
 ///
 /// This tool allows building a 'Plan' of interleaved shell scripts and native
 /// syscall routines, which can then be executed sequentially or in parallel.
@@ -45,7 +48,8 @@ pub struct AppArgs {
     pub plan_args: PlanArgs,
 
     /// Documented subcommands (for help output only).
-    /// Marked as skip to prevent Clap from greedily consuming them during actual parsing.
+    /// Marked as skip to prevent Clap from greedily consuming them during
+    /// actual parsing.
     #[arg(skip)]
     pub help_subcommand: Option<Routine>,
 
@@ -54,7 +58,8 @@ pub struct AppArgs {
     pub plan: Plan,
 }
 
-/// Structured collection of flags used to define command sequences and their concurrency.
+/// Structured collection of flags used to define command sequences and their
+/// concurrency.
 #[derive(Parser, Debug, Clone, PartialEq, Default)]
 pub struct PlanArgs {
     /// Number of concurrent threads for the next group of routines/scripts.
@@ -102,8 +107,9 @@ fn parse_exec_routine(cmd_str: &str) -> Result<Exec> {
     }
     let routine_name = &parts[0];
 
-    // Routine subcommands expect the routine name as the first argument if we use try_parse_from
-    // But since it's a subcommand, we need to prepend a dummy executable name
+    // Routine subcommands expect the routine name as the first argument if we use
+    // try_parse_from But since it's a subcommand, we need to prepend a dummy
+    // executable name
     let mut args = vec!["routine".to_string()];
     args.extend(parts.clone());
 
@@ -147,7 +153,8 @@ fn parse_exec_script(script_str: &str) -> Result<Exec> {
     })
 }
 
-/// Parses command-line arguments into a structured execution plan and application settings.
+/// Parses command-line arguments into a structured execution plan and
+/// application settings.
 ///
 /// This handles --help and missing args via Clap's arg_required_else_help.
 pub fn try_parse_args(args: &[String]) -> Result<AppArgs> {
@@ -256,7 +263,8 @@ pub fn try_parse_args(args: &[String]) -> Result<AppArgs> {
             }
             Step::Free(val) => {
                 // Try to parse the free arg as a routine.
-                // We peek ahead to consume all following free args as arguments to this routine.
+                // We peek ahead to consume all following free args as arguments to this
+                // routine.
                 let mut cmd_parts = vec![val.clone()];
                 let mut j = i + 1;
                 while j < occurrences.len() {

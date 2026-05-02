@@ -1,13 +1,12 @@
-use std::env;
-use std::path::PathBuf;
-use std::process::Command;
+use std::{env, path::PathBuf, process::Command};
 
 fn main() {
     let arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap();
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
 
     // 1. Determine the correct musl target based on current architecture.
-    // This ensures we build a static binary that works on any guest (Android or Linux).
+    // This ensures we build a static binary that works on any guest (Android or
+    // Linux).
     let musl_target = match arch.as_str() {
         "x86_64" => "x86_64-unknown-linux-musl",
         "aarch64" => "aarch64-unknown-linux-musl",
@@ -26,7 +25,8 @@ fn main() {
         .arg("--target")
         .arg(musl_target);
 
-    // To avoid Cargo lock deadlocks, we use a different target directory for this sub-build.
+    // To avoid Cargo lock deadlocks, we use a different target directory for this
+    // sub-build.
     let sub_target_dir = out_dir.join("scout-build");
     cmd.env("CARGO_TARGET_DIR", &sub_target_dir);
 
@@ -48,7 +48,8 @@ fn main() {
         .join("scout");
 
     if !bin_path.exists() {
-        // Fallback for cases where target might be omitted (unlikely with explicit --target)
+        // Fallback for cases where target might be omitted (unlikely with explicit
+        // --target)
         let fallback = sub_target_dir.join("release").join("scout");
         if fallback.exists() {
             copy_binary(&fallback, &out_dir);

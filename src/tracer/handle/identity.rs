@@ -2,8 +2,10 @@ use anyhow::{Context, Result};
 use nix::errno::Errno;
 use tracing::trace;
 
-use crate::registry::generated::Sysnr;
-use crate::tracee::registers::{EntryStop, ExitStop};
+use crate::{
+    registry::generated::Sysnr,
+    tracee::registers::{EntryStop, ExitStop},
+};
 
 use crate::tracer::{thread::TracedThread, work_state::CurrentSyscall};
 

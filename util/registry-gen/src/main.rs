@@ -1,6 +1,8 @@
-use std::fs;
-use std::io::Write;
-use std::process::{Command, Stdio};
+use std::{
+    fs,
+    io::Write,
+    process::{Command, Stdio},
+};
 
 fn format_code(content: &str) -> Option<String> {
     let mut child = Command::new("rustfmt")

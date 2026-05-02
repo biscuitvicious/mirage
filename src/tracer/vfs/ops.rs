@@ -239,11 +239,13 @@ impl VFS {
     }
 
     /// Performs a virtual directory removal. This involves:
-    /// 1. Verifying the upper directory contains only whiteouts (is logically empty).
+    /// 1. Verifying the upper directory contains only whiteouts (is logically
+    ///    empty).
     /// 2. Deleting those whiteouts.
     /// 3. Removing the upper directory.
-    /// 4. Creating a whiteout in the parent to hide the directory from lower layers.
-    ///    Returns Ok(()) if successful, or Err(ENOTEMPTY) if real files exist.
+    /// 4. Creating a whiteout in the parent to hide the directory from lower
+    ///    layers. Returns Ok(()) if successful, or Err(ENOTEMPTY) if real files
+    ///    exist.
     pub fn rmdir_virtual(&self, cwd: &Path, guest_path: &Path) -> io::Result<()> {
         let span = tracing::debug_span!("rmdir_virtual", path = %guest_path.display());
         let _enter = span.enter();
@@ -304,8 +306,8 @@ impl VFS {
             debug!(?upper_path, "rmdir_virtual: upper path is not a directory");
             return Err(io::Error::from_raw_os_error(libc::ENOTDIR));
         } else {
-            // 2. Scan upper directory to fail if real files exist
-            //    and collect whiteouts to delete.
+            // 2. Scan upper directory to fail if real files exist and collect whiteouts to
+            //    delete.
             let mut whiteouts_to_delete = Vec::new();
 
             for entry in read_dir(&upper_path)? {
@@ -341,8 +343,9 @@ impl VFS {
         }
 
         // 5. Create whiteout for the directory itself in the parent
-        // Only create whiteout if the directory existed in the lower layer (i.e., it was shadowing something).
-        // If the directory was created entirely in upper (never existed in lower), no whiteout is needed.
+        // Only create whiteout if the directory existed in the lower layer (i.e., it
+        // was shadowing something). If the directory was created entirely in
+        // upper (never existed in lower), no whiteout is needed.
         if let Some(parent_guest) = guest_path.parent() {
             // Resolve parent with Write intent to trigger copy-up if needed
             let parent_res = self.resolve(parent_guest, Intent::Write, Links::Follow, cwd)?;

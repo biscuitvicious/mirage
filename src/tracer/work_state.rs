@@ -21,28 +21,32 @@ use super::memory::scratch::ScratchAllocation;
 
 /// Per-thread working state for the hypervisor's event loop.
 ///
-/// Holds short-lived, thread-local data that bridges ptrace stops — mostly between
-/// a syscall entry and its exit handler. Never shared across threads.
+/// Holds short-lived, thread-local data that bridges ptrace stops — mostly
+/// between a syscall entry and its exit handler. Never shared across threads.
 ///
 /// Fields fall into two categories:
-/// - **Per-syscall** (entry → exit): cleared at the start of each `handle_syscall_entry`.
-/// - **Cross-stop** (signal queues, resume mode): persist across ptrace stops until consumed.
+/// - **Per-syscall** (entry → exit): cleared at the start of each
+///   `handle_syscall_entry`.
+/// - **Cross-stop** (signal queues, resume mode): persist across ptrace stops
+///   until consumed.
 #[derive(Default, Debug)]
 pub struct WorkState {
     /// The syscall currently being processed.
     /// Consumed via `.take()` at syscall exit.
     pub current_syscall: Option<CurrentSyscall>,
 
-    /// Temporary host-side copies of magic-link targets (e.g. `/proc/PID/fd/N`) created
-    /// during execve so the kernel has a real path to execute. Kept for the lifetime of the
-    /// thread: ELF binaries are already mapped by `PTRACE_EVENT_EXEC`, but script interpreters
-    /// open the file *after* exec returns, so there is no safe earlier drop point.
+    /// Temporary host-side copies of magic-link targets (e.g. `/proc/PID/fd/N`)
+    /// created during execve so the kernel has a real path to execute. Kept
+    /// for the lifetime of the thread: ELF binaries are already mapped by
+    /// `PTRACE_EVENT_EXEC`, but script interpreters open the file *after*
+    /// exec returns, so there is no safe earlier drop point.
     pub tracked_reified_magic_links: Vec<TempPath>,
 
-    /// Whether this thread has been put in a group-stop (SIGSTOP/SIGTSTP/SIGTTIN/SIGTTOU)
-    /// and needs to resume via PTRACE_LISTEN. Per-thread because each thread receives its
-    /// own PTRACE_EVENT_STOP independently, and resume decisions must be based on what
-    /// this specific thread has experienced.
+    /// Whether this thread has been put in a group-stop
+    /// (SIGSTOP/SIGTSTP/SIGTTIN/SIGTTOU) and needs to resume via
+    /// PTRACE_LISTEN. Per-thread because each thread receives its
+    /// own PTRACE_EVENT_STOP independently, and resume decisions must be based
+    /// on what this specific thread has experienced.
     pub in_group_stop: bool,
 
     pub pending: PendingWorkState,
@@ -50,7 +54,8 @@ pub struct WorkState {
 
 #[derive(Default, Debug)]
 pub struct PendingWorkState {
-    /// Pending mmap injection. Set when registers are overwritten with mmap, cleared at exit.
+    /// Pending mmap injection. Set when registers are overwritten with mmap,
+    /// cleared at exit.
     pub mmap_injection: Option<MmapInjection>,
 
     // --- Cross-stop (persists until consumed) ---
@@ -63,12 +68,12 @@ pub struct PendingWorkState {
     /// Exit status captured when exit_group() is called.
     pub exit_group_status: Option<i32>,
 
-    /// Set when a new fork/clone child is created. Cleared when its SIGSTOP is swallowed.
+    /// Set when a new fork/clone child is created. Cleared when its SIGSTOP is
+    /// swallowed.
     pub sigstop_suppression: bool,
 }
 
-use crate::registry::DecodedArg;
-use crate::registry::generated::Sysnr;
+use crate::registry::{DecodedArg, generated::Sysnr};
 
 #[derive(Clone)]
 pub struct CurrentSyscall {
@@ -94,7 +99,8 @@ impl CurrentSyscall {
     }
 
     /// Resets all per-syscall tracked state.
-    /// Useful when the process image changes (execve) and old allocations/pointers are invalid.
+    /// Useful when the process image changes (execve) and old
+    /// allocations/pointers are invalid.
     pub fn reset(&mut self) {
         self.tracked = TrackedSyscallState::default();
     }
@@ -142,7 +148,8 @@ impl Debug for CurrentSyscall {
 pub struct TrackedSyscallState {
     pub suppression: Option<SyscallSuppression>,
 
-    /// Records path argument rewrites from syscall entry for use by exit handlers.
+    /// Records path argument rewrites from syscall entry for use by exit
+    /// handlers.
     pub path_rewrites: Vec<PathRewrite>,
 
     /// Scratch allocations made for the current syscall, kept alive until exit.
@@ -163,8 +170,8 @@ pub struct SyscallSuppression {
 /// Metadata for an injected mmap syscall used to allocate tracer scratch space.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum MmapInjection {
-    /// Signals that a scratch area is required and should be scheduled for injection
-    /// at the next syscall entry stop.
+    /// Signals that a scratch area is required and should be scheduled for
+    /// injection at the next syscall entry stop.
     Required,
     PreparedForInjectAtExit {
         size: usize,
@@ -192,8 +199,9 @@ pub struct PathRewrite {
     pub host_path: PathBuf,
     /// Address in tracee memory where host path is stored
     pub scratch_address: u64,
-    /// Whether the path was transformed by the VFS (in a mount) or passed through unchanged.
-    /// Entry handler knows this definitively - record it explicitly for exit handlers.
+    /// Whether the path was transformed by the VFS (in a mount) or passed
+    /// through unchanged. Entry handler knows this definitively - record it
+    /// explicitly for exit handlers.
     pub is_virtualized: bool,
 }
 

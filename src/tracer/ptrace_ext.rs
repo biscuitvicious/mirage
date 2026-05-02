@@ -10,7 +10,8 @@ pub use nix::sys::ptrace::{interrupt, seize};
 mod aarch64_ext {
     use super::*;
 
-    // Musl and Android use i32 (c_int) for the request, while glibc x86_64 uses u32 (c_uint).
+    // Musl and Android use i32 (c_int) for the request, while glibc x86_64 uses u32
+    // (c_uint).
     #[cfg(any(target_os = "android", target_env = "musl"))]
     type PtraceRequest = i32;
     #[cfg(all(not(target_os = "android"), not(target_env = "musl")))]

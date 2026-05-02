@@ -38,7 +38,8 @@ pub struct Args {
     #[arg(long)]
     keep_env: bool,
 
-    /// Pass through specific environment variables to the guest (KEY=VALUE to set, KEY to inherit from host)
+    /// Pass through specific environment variables to the guest (KEY=VALUE to
+    /// set, KEY to inherit from host)
     #[arg(short, long = "env", value_name = "KEY[=VALUE]")]
     env_vars: Vec<String>,
 
@@ -277,8 +278,9 @@ pub fn resolve_workdir(vfs: &VFS, args_work_dir: Option<&str>, host_cwd: PathBuf
         return m.guest_mount_point_path.clone();
     }
 
-    // 2. If no host-based match found, but we have overmounted the guest root ("/"),
-    //    then logically we are "lost outside the jail" and should snap to "/".
+    // 2. If no host-based match found, but we have overmounted the guest root
+    //    ("/"), then logically we are "lost outside the jail" and should snap to
+    //    "/".
     let has_root_mount = vfs
         .mounts
         .iter()

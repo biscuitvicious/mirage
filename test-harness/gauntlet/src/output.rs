@@ -44,20 +44,23 @@ pub enum OutputContent<'a> {
     /// The output is large and has been truncated for display purposes.
     ///
     /// This variant is used when the total number of lines exceeds `PAGE_SIZE`.
-    /// It provides a "sandwich" view of the output—showing the beginning and end
-    /// of the file while omitting the middle to keep test failures readable
-    /// and prevent terminal overflow.
+    /// It provides a "sandwich" view of the output—showing the beginning and
+    /// end of the file while omitting the middle to keep test failures
+    /// readable and prevent terminal overflow.
     MultiPage {
         /// The first `PAGE_SIZE / 2` lines of the output.
-        /// Useful for identifying the start of an operation or initialization errors.
+        /// Useful for identifying the start of an operation or initialization
+        /// errors.
         head: Vec<Cow<'a, str>>,
 
         /// The last `PAGE_SIZE / 2` lines of the output.
-        /// Essential for seeing the final state, exit messages, or the point of failure.
+        /// Essential for seeing the final state, exit messages, or the point of
+        /// failure.
         tail: Vec<Cow<'a, str>>,
 
         /// The physical path to the full output file on disk.
-        /// Allows the developer to inspect the complete, untruncated log if needed.
+        /// Allows the developer to inspect the complete, untruncated log if
+        /// needed.
         path: PathBuf,
 
         /// The total number of lines in the original, untruncated output.
@@ -80,7 +83,8 @@ pub enum OutputContent<'a> {
 ///
 /// The first `page_size / 2` lines go into `head`, subsequent lines go into
 /// `tail` (a sliding window of `page_size / 2` lines). This allows displaying
-/// the beginning and end of large outputs without loading everything into memory.
+/// the beginning and end of large outputs without loading everything into
+/// memory.
 struct LineCollector<'a> {
     head: Vec<Cow<'a, str>>,
     tail: VecDeque<Cow<'a, str>>,

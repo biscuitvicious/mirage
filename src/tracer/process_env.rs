@@ -14,17 +14,20 @@ use super::memory::scratch::TracerScratchArea;
 
 /// Per-process environment shared by all threads in a thread group.
 ///
-/// Holds persistent state that is shared across threads via `Arc<RefCell<ProcessEnvironment>>`.
-/// This mirrors Linux semantics where `CLONE_FS` shares CWD and `CLONE_FILES` shares the
-/// FD table.
+/// Holds persistent state that is shared across threads via
+/// `Arc<RefCell<ProcessEnvironment>>`. This mirrors Linux semantics where
+/// `CLONE_FS` shares CWD and `CLONE_FILES` shares the FD table.
 ///
 /// # Design Decisions
 ///
-/// - **`Arc<RefCell<...>>`**: The tracer is single-threaded, so `RefCell` is sufficient
-///   (no `Mutex` needed). `Arc` enables shared ownership between parent and child threads.
-/// - **Fork vs thread**: On fork, a deep copy is created via `inherit_from()`. On thread
-///   clone (`CLONE_THREAD`), the same `Arc` is cloned — all threads share the same env.
-/// - **What's NOT here**: Per-syscall working state lives in `WorkState`, not here.
+/// - **`Arc<RefCell<...>>`**: The tracer is single-threaded, so `RefCell` is
+///   sufficient (no `Mutex` needed). `Arc` enables shared ownership between
+///   parent and child threads.
+/// - **Fork vs thread**: On fork, a deep copy is created via `inherit_from()`.
+///   On thread clone (`CLONE_THREAD`), the same `Arc` is cloned — all threads
+///   share the same env.
+/// - **What's NOT here**: Per-syscall working state lives in `WorkState`, not
+///   here.
 ///
 /// Mutable virtual identity state for a tracee process.
 ///
@@ -64,27 +67,30 @@ impl From<&IdentityConfig> for VirtualIdentity {
 pub struct ProcessEnvironment {
     /// Current working directory from the guest's perspective.
     pub cwd: PathBuf,
-    /// Maps FD numbers to guest paths for directory FDs. Used to resolve dirfd arguments
-    /// in `*at` syscalls without hitting procfs.
+    /// Maps FD numbers to guest paths for directory FDs. Used to resolve dirfd
+    /// arguments in `*at` syscalls without hitting procfs.
     pub fd_paths: HashMap<u64, PathBuf>,
     /// Set of FDs that are synthetic (created by Mirage for virtual ancestors).
-    /// These FDs don't correspond to real kernel FDs and must be handled specially.
+    /// These FDs don't correspond to real kernel FDs and must be handled
+    /// specially.
     pub synthetic_fds: HashSet<u64>,
-    /// Tracer scratch area: an mmap'd region in the tracee's address space used for
-    /// path rewriting and other memory operations. Shared across threads because
-    /// `CLONE_VM` means they share the same address space.
+    /// Tracer scratch area: an mmap'd region in the tracee's address space used
+    /// for path rewriting and other memory operations. Shared across
+    /// threads because `CLONE_VM` means they share the same address space.
     pub scratch_area: Option<TracerScratchArea>,
     pub pending_scratch_area: Option<Pid>,
     /// Whether the CWD has been explicitly modified by this process.
-    /// Used to prevent late parent state inheritance from overwriting a child's changes
-    /// in the fork/clone race condition.
+    /// Used to prevent late parent state inheritance from overwriting a child's
+    /// changes in the fork/clone race condition.
     pub cwd_dirty: bool,
-    /// Tracks FDs that have been modified (opened, closed, duped) by this process.
-    /// Used to prevent late parent state inheritance from overwriting a child's changes.
+    /// Tracks FDs that have been modified (opened, closed, duped) by this
+    /// process. Used to prevent late parent state inheritance from
+    /// overwriting a child's changes.
     pub fd_dirty: HashSet<u64>,
     /// Merged ranges of dirty FDs for efficient close_range handling.
     pub fd_dirty_ranges: Vec<RangeInclusive<u64>>,
-    /// Current virtual identity. Mutable via `setuid`/`setgid`/`setgroups` handlers.
+    /// Current virtual identity. Mutable via `setuid`/`setgid`/`setgroups`
+    /// handlers.
     pub virtual_identity: VirtualIdentity,
 }
 
@@ -161,18 +167,20 @@ impl ProcessEnvironment {
 
     /// Creates a deep copy of the environment for a forked child.
     ///
-    /// Only persistent state (CWD, FD paths, synthetic FDs, scratch area) is inherited.
-    /// Dirty tracking is reset so the child can establish its own modification history.
+    /// Only persistent state (CWD, FD paths, synthetic FDs, scratch area) is
+    /// inherited. Dirty tracking is reset so the child can establish its
+    /// own modification history.
     ///
     /// Returns an `Arc<RefCell<Self>>` ready to be assigned to the child's
     /// `TracedThread.env` field — or shared via `Arc::clone()` for threads.
     ///
     /// # Safety Note
     ///
-    /// `Arc<RefCell<Self>>` is not `Send + Sync` because `RefCell` is not thread-safe.
-    /// This is intentional: the **tracer** is strictly single-threaded (all events are
-    /// processed sequentially in the `waitpid` loop), so `RefCell` is sufficient.
-    /// The `Arc` is used for shared ownership between parent and child threads of the
+    /// `Arc<RefCell<Self>>` is not `Send + Sync` because `RefCell` is not
+    /// thread-safe. This is intentional: the **tracer** is strictly
+    /// single-threaded (all events are processed sequentially in the
+    /// `waitpid` loop), so `RefCell` is sufficient. The `Arc` is used for
+    /// shared ownership between parent and child threads of the
     /// *tracee*, not for sharing across tracer threads.
     #[allow(clippy::arc_with_non_send_sync)]
     pub fn inherit_from(parent: &Self) -> Arc<RefCell<Self>> {

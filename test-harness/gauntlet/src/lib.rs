@@ -904,7 +904,8 @@ mod tests {
         *,
     };
 
-    /// A `Write + Send` that writes to a shared buffer, for capturing panic output in tests.
+    /// A `Write + Send` that writes to a shared buffer, for capturing panic
+    /// output in tests.
     #[derive(Clone)]
     struct SharedBuffer(Arc<Mutex<Vec<u8>>>);
 

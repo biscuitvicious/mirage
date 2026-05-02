@@ -22,7 +22,8 @@ impl Display for Exec {
     }
 }
 
-/// A logical grouping of routines and/or shell commands that may be executed with specified concurrency.
+/// A logical grouping of routines and/or shell commands that may be executed
+/// with specified concurrency.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Group {
     pub threads: usize,

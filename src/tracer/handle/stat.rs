@@ -1,16 +1,16 @@
-use std::collections::hash_map::DefaultHasher;
-use std::hash::{Hash, Hasher};
+use std::{
+    collections::hash_map::DefaultHasher,
+    hash::{Hash, Hasher},
+};
 
 use crate::registry::generated::Sysnr::*;
 use anyhow::Result;
 use nix::Result as NixResult;
 use tracing::{debug, warn};
 
-use crate::tracer::thread::TracedThread;
-use crate::tracer::work_state::CurrentSyscall;
+use crate::tracer::{thread::TracedThread, work_state::CurrentSyscall};
 
-use std::mem;
-use std::ops::ControlFlow;
+use std::{mem, ops::ControlFlow};
 
 pub fn fstat_synthetic_entry(
     thread: &mut TracedThread,

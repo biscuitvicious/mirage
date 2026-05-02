@@ -1,11 +1,7 @@
 use crate::execute::Logger;
 use anyhow::Result;
 use clap::ValueEnum;
-use std::ffi::CString;
-use std::io::Read;
-use std::iter::once;
-use std::os::unix::ffi::OsStrExt;
-use std::path::Path;
+use std::{ffi::CString, io::Read, iter::once, os::unix::ffi::OsStrExt, path::Path};
 use util::ffi::{TryIntoCStrings, TryToCString};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]

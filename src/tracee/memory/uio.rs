@@ -1,8 +1,7 @@
 #[cfg(test)]
 pub(super) mod test_shim;
 
-pub(crate) use nix::sys::uio::RemoteIoVec;
-pub(crate) use nix::unistd::Pid;
+pub(crate) use nix::{sys::uio::RemoteIoVec, unistd::Pid};
 pub(crate) use std::io::{IoSlice, IoSliceMut};
 
 mod ptrace_fallback {

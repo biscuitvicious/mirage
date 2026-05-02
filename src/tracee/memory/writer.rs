@@ -7,12 +7,14 @@ use super::{RemoteBuffer, TraceeMemory};
 
 /// A buffered writer for modifying a tracee's memory space.
 ///
-/// `TraceeMemoryWriter` provides an idiomatic [`std::io::Write`] interface for writing data
-/// to a specific memory range in a traced process. It buffers writes locally (default 4KB)
-/// to minimize the number of expensive `process_vm_writev` system calls.
+/// `TraceeMemoryWriter` provides an idiomatic [`std::io::Write`] interface for
+/// writing data to a specific memory range in a traced process. It buffers
+/// writes locally (default 4KB) to minimize the number of expensive
+/// `process_vm_writev` system calls.
 ///
-/// It also strictly enforces a maximum write length via the provided [`RemoteBuffer`] to
-/// prevent accidental memory corruption beyond the intended target range in the tracee.
+/// It also strictly enforces a maximum write length via the provided
+/// [`RemoteBuffer`] to prevent accidental memory corruption beyond the intended
+/// target range in the tracee.
 pub struct TraceeMemoryWriter {
     memory: TraceeMemory,
     pub remote_buffer: RemoteBuffer,
@@ -20,11 +22,13 @@ pub struct TraceeMemoryWriter {
 }
 
 impl Write for TraceeMemoryWriter {
-    /// Writes data into the internal buffer, or directly to the tracee if the write is large.
+    /// Writes data into the internal buffer, or directly to the tracee if the
+    /// write is large.
     ///
-    /// This method will automatically call [`Self::flush`] if the internal buffer is full.
-    /// It strictly adheres to the `remote_buffer` capacity; if a write would exceed this limit,
-    /// it is truncated, and subsequent writes will return `Ok(0)`.
+    /// This method will automatically call [`Self::flush`] if the internal
+    /// buffer is full. It strictly adheres to the `remote_buffer` capacity;
+    /// if a write would exceed this limit, it is truncated, and subsequent
+    /// writes will return `Ok(0)`.
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         let remaining_total = self.remote_buffer.size();
         if remaining_total == 0 {
@@ -52,7 +56,8 @@ impl Write for TraceeMemoryWriter {
         Ok(buf.len())
     }
 
-    /// Flushes the internal buffer by writing all buffered data to the tracee's memory.
+    /// Flushes the internal buffer by writing all buffered data to the tracee's
+    /// memory.
     fn flush(&mut self) -> io::Result<()> {
         if !self.buffer.is_empty() {
             let write_addr = *self.remote_buffer - self.buffer.len() as u64;
@@ -93,22 +98,24 @@ impl TraceeMemoryWriter {
 
     /// Writes a single 64-bit word (native endian) to the tracee's memory.
     ///
-    /// This method ensures the entire 8 bytes are written by looping on partial writes.
+    /// This method ensures the entire 8 bytes are written by looping on partial
+    /// writes.
     ///
     /// ### Error Conditions
-    /// Returns `io::ErrorKind::WriteZero` if the remote buffer is full or if the write
-    /// crosses into an unmapped memory region.
+    /// Returns `io::ErrorKind::WriteZero` if the remote buffer is full or if
+    /// the write crosses into an unmapped memory region.
     pub fn write_word(&mut self, val: u64) -> io::Result<usize> {
         self.write_fully(&val.to_ne_bytes())
     }
 
     /// Writes a null-terminated C-string to the tracee's memory.
     ///
-    /// This method ensures the entire string (including the null terminator) is written.
+    /// This method ensures the entire string (including the null terminator) is
+    /// written.
     ///
     /// ### Error Conditions
-    /// Returns `io::ErrorKind::WriteZero` if the remote buffer is too small to fit the
-    /// full string.
+    /// Returns `io::ErrorKind::WriteZero` if the remote buffer is too small to
+    /// fit the full string.
     pub fn write_string(&mut self, str: &CStr) -> io::Result<usize> {
         self.write_fully(str.to_bytes_with_nul())
     }
@@ -135,7 +142,8 @@ impl TraceeMemoryWriter {
         Ok(total)
     }
 
-    /// Pads the remote address to the specified alignment by writing zero bytes.
+    /// Pads the remote address to the specified alignment by writing zero
+    /// bytes.
     ///
     /// This is typically used to ensure that subsequent structures or strings
     /// start on an architecture-mandated word boundary.
@@ -178,10 +186,11 @@ impl TraceeMemoryWriter {
         }
     }
 
-    /// Records the current remote address, executes a write operation, and returns the address.
+    /// Records the current remote address, executes a write operation, and
+    /// returns the address.
     ///
-    /// This is useful for building pointer tables where you need to know where a
-    /// dynamically-sized payload was just written.
+    /// This is useful for building pointer tables where you need to know where
+    /// a dynamically-sized payload was just written.
     ///
     /// ### Example
     /// ```ignore

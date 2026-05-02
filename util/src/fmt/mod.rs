@@ -48,7 +48,8 @@ where
     }
 }
 
-/// Replaces illegal shell characters with safe alternatives to ensure data can be quoted.
+/// Replaces illegal shell characters with safe alternatives to ensure data can
+/// be quoted.
 fn sanitize_shell_arg<S: AsRef<str> + ?Sized>(arg: &S) -> Cow<'_, str> {
     let s = arg.as_ref();
     if s.contains('\0') {
@@ -65,7 +66,8 @@ pub fn quote_shell_arg<S: AsRef<str>>(arg: S) -> String {
         .to_string()
 }
 
-/// Combines multiple arguments into a single, space-separated shell command string.
+/// Combines multiple arguments into a single, space-separated shell command
+/// string.
 pub fn quote_shell_args<I, S>(args: I) -> String
 where
     I: IntoIterator<Item = S>,

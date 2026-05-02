@@ -19,7 +19,8 @@ pub struct RemoteBuffer {
 }
 
 impl RemoteBuffer {
-    /// Creates a new `RemoteBuffer` starting at `address` with the given `length`.
+    /// Creates a new `RemoteBuffer` starting at `address` with the given
+    /// `length`.
     pub fn new(address: u64, length: usize) -> Self {
         Self {
             addr: address,

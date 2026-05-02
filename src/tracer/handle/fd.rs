@@ -6,12 +6,13 @@ use tracing::debug;
 
 use crate::tracee::registers::EntryStop;
 
-use crate::registry::{
-    generated::Sysnr,
-    generated::Sysnr::*,
-    types::{ArgKind, FdKind},
+use crate::{
+    registry::{
+        generated::{Sysnr, Sysnr::*},
+        types::{ArgKind, FdKind},
+    },
+    tracer::vfs::Intent,
 };
-use crate::tracer::vfs::Intent;
 
 use crate::tracer::{thread::TracedThread, work_state::CurrentSyscall};
 

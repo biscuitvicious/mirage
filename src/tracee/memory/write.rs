@@ -1,8 +1,8 @@
-use super::TraceeMemory;
-use super::uio::RemoteIoVec;
-use super::uio::process_vm_writev;
-use std::ffi::CStr;
-use std::io::IoSlice;
+use super::{
+    TraceeMemory,
+    uio::{RemoteIoVec, process_vm_writev},
+};
+use std::{ffi::CStr, io::IoSlice};
 use util::ffi::{CStringResultExt, TryIntoCString};
 
 impl TraceeMemory {
@@ -14,11 +14,12 @@ impl TraceeMemory {
     /// ```
     ///
     /// ### Error Conditions
-    /// The following are **examples** of conditions under which this method may fail.
+    /// The following are **examples** of conditions under which this method may
+    /// fail.
     /// - `EINVAL`: The input string contains an internal nul byte, making it
     ///   invalid for conversion to a C-style string.
-    /// - `EFAULT`: The write is partial or fails entirely. This ensures
-    ///   that strings are written completely or not at all.
+    /// - `EFAULT`: The write is partial or fails entirely. This ensures that
+    ///   strings are written completely or not at all.
     ///
     /// Because this relies on `write_bytes`, consult the documentation for
     /// [`nix::sys::uio::process_vm_writev`]
@@ -35,9 +36,10 @@ impl TraceeMemory {
     /// Writes a pre-constructed `CStr` into the tracee's memory.
     ///
     /// ### Error Conditions
-    /// The following are **examples** of conditions under which this method may fail.
-    /// - `EFAULT`: The write is partial or fails entirely. This ensures
-    ///   that strings are written completely or not at all.
+    /// The following are **examples** of conditions under which this method may
+    /// fail.
+    /// - `EFAULT`: The write is partial or fails entirely. This ensures that
+    ///   strings are written completely or not at all.
     ///
     /// Because this relies on `write_bytes`, consult the documentation for
     /// [`nix::sys::uio::process_vm_writev`]
@@ -65,7 +67,8 @@ impl TraceeMemory {
         self.write_bytes(address, &bytes)
     }
 
-    /// Writes a byte slice into the tracee's memory and ensures the full length is written.
+    /// Writes a byte slice into the tracee's memory and ensures the full length
+    /// is written.
     ///
     /// Uses `process_vm_writev` for efficient cross-process memory writing.
     ///
@@ -76,9 +79,11 @@ impl TraceeMemory {
     /// ```
     ///
     /// ### Error Conditions
-    /// The following are **examples** of conditions under which this method may fail. For a comprehensive
-    /// list of potential errors, consult the documentation for [`nix::sys::uio::process_vm_writev`].
-    /// - `EFAULT`: Target address range is invalid or read-only in the tracee, or the write is partial.
+    /// The following are **examples** of conditions under which this method may
+    /// fail. For a comprehensive list of potential errors, consult the
+    /// documentation for [`nix::sys::uio::process_vm_writev`].
+    /// - `EFAULT`: Target address range is invalid or read-only in the tracee,
+    ///   or the write is partial.
     /// - `ESRCH`: The tracee process no longer exists.
     /// - `EPERM`: Insufficient permissions to write to the tracee's memory.
     pub fn write_bytes(&self, address: impl Into<u64>, bytes: &[u8]) -> nix::Result<()> {

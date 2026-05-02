@@ -35,7 +35,8 @@ impl VFS {
         });
 
         // Add all ancestors of the guest path to the ancestor cache
-        // Note: we don't cache "/" or empty paths because is_ancestor_of_mount() handles root specially
+        // Note: we don't cache "/" or empty paths because is_ancestor_of_mount()
+        // handles root specially
         let mut ancestor = normalized_guest_mount_point;
         while ancestor.pop() {
             if ancestor == Path::new("/") || ancestor.as_os_str().is_empty() {
@@ -46,12 +47,14 @@ impl VFS {
         }
     }
 
-    /// Check if a guest path is within any mount stack (i.e., it's a virtualized path)
+    /// Check if a guest path is within any mount stack (i.e., it's a
+    /// virtualized path)
     pub fn is_path_in_mount_stack(&self, guest_path: &Path) -> bool {
         self.find_mount_stack(guest_path).is_some()
     }
 
-    /// Check if a guest path is on a read-only mount (no ReadWrite entry in its mount stack).
+    /// Check if a guest path is on a read-only mount (no ReadWrite entry in its
+    /// mount stack).
     pub fn is_mount_stack_read_only(&self, guest_path: &Path) -> bool {
         let Some((_prefix, stack)) = self.find_mount_stack(guest_path) else {
             return false;
@@ -66,11 +69,13 @@ impl VFS {
             .any(|m| m.guest_mount_point_path == guest_path)
     }
 
-    /// Checks if a path is an ancestor of any mount point (regardless of whether the path exists).
-    /// This is used to block operations like rmdir/rename on mount ancestors, matching Linux EBUSY semantics.
+    /// Checks if a path is an ancestor of any mount point (regardless of
+    /// whether the path exists). This is used to block operations like
+    /// rmdir/rename on mount ancestors, matching Linux EBUSY semantics.
     ///
-    /// Note: Root ("/") is handled specially - it returns true explicitly rather than being stored
-    /// in the mount_ancestors set, since we don't add root to avoid polluting the cache.
+    /// Note: Root ("/") is handled specially - it returns true explicitly
+    /// rather than being stored in the mount_ancestors set, since we don't
+    /// add root to avoid polluting the cache.
     pub fn is_ancestor_of_mount(&self, guest_path: &Path) -> bool {
         // Root "/" is only a virtual ancestor if there are actual mounts defined.
         // For transparent passthrough (no mounts), "/" should pass through to host.
@@ -80,7 +85,8 @@ impl VFS {
 
         // A path is only a proper ancestor of a mount if it's strictly shorter
         // than the mount point. For example, /home is an ancestor of /home/user,
-        // but /home/user is NOT an ancestor of /home/user (it's the mount point itself).
+        // but /home/user is NOT an ancestor of /home/user (it's the mount point
+        // itself).
         if self.mount_ancestors.contains(guest_path) {
             return true;
         }
@@ -110,8 +116,8 @@ impl VFS {
                 // Exact match - this path IS the mount point
                 true
             } else if guest_path.starts_with(&m.guest_mount_point_path) {
-                // Subpath match - ensure the next character is "/" to avoid /tmp/a matching /tmp/alice
-                // e.g., /tmp/alice should NOT match /tmp/alice-bob
+                // Subpath match - ensure the next character is "/" to avoid /tmp/a matching
+                // /tmp/alice e.g., /tmp/alice should NOT match /tmp/alice-bob
                 // For root mount ("/"), always match subpaths
                 if m.guest_mount_point_path.as_os_str().len() == 1 {
                     // Mount is root "/", so any path under "/" is under this mount
@@ -178,8 +184,9 @@ impl VFS {
         self.is_ancestor_of_mount(guest_path)
     }
 
-    /// Checks if there's a writable mount point at or below the given guest path.
-    /// This is used to determine if writes to virtual ancestors should be allowed.
+    /// Checks if there's a writable mount point at or below the given guest
+    /// path. This is used to determine if writes to virtual ancestors
+    /// should be allowed.
     pub fn has_writable_mount_below(&self, guest_path: &Path) -> bool {
         for m in &self.mounts {
             if m.mode == MountMode::ReadWrite {
@@ -193,8 +200,9 @@ impl VFS {
         false
     }
 
-    /// Strips a suffix path from a host path by removing the same number of components.
-    /// For example: strip_suffix_path("/host/upper/b", "/b") = "/host/upper"
+    /// Strips a suffix path from a host path by removing the same number of
+    /// components. For example: strip_suffix_path("/host/upper/b", "/b") =
+    /// "/host/upper"
     pub(crate) fn strip_suffix_path(host_path: &Path, suffix: &Path) -> PathBuf {
         let suffix_components = suffix.components().count();
         let mut result = host_path.to_path_buf();

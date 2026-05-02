@@ -1,7 +1,6 @@
 use std::ops::ControlFlow;
 
-use crate::registry::SyscallPaths;
-use crate::registry::generated::Sysnr;
+use crate::registry::{SyscallPaths, generated::Sysnr};
 use anyhow::{Context, Result};
 use tracing::{debug, info, warn};
 

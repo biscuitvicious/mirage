@@ -1,5 +1,4 @@
-use std::mem;
-use std::slice;
+use std::{mem, slice};
 
 #[repr(C)]
 #[derive(Debug, Default, Copy, Clone, PartialEq, Eq)]

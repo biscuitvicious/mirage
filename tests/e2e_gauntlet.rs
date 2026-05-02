@@ -41,7 +41,8 @@ fn test_cow_workflow(#[case] gauntlet: Gauntlet) -> Result<()> {
         "New file should persist in upper layer"
     );
 
-    // 2. Modify an existing file from the read-only lower layer (triggers atomic copy-up)
+    // 2. Modify an existing file from the read-only lower layer (triggers atomic
+    //    copy-up)
     runner
         .sh("echo 'modified content' > /work/read_only.txt")
         .ok();
@@ -382,7 +383,8 @@ fn test_broken_symlink_in_lower(#[case] gauntlet: Gauntlet) -> Result<()> {
     Ok(())
 }
 
-/// Writing through a lower-layer symlink should copy up the TARGET, not the symlink.
+/// Writing through a lower-layer symlink should copy up the TARGET, not the
+/// symlink.
 #[apply(gauntlet_test)]
 fn test_write_through_lower_symlink_copies_up_target(#[case] gauntlet: Gauntlet) -> Result<()> {
     let gauntlet = gauntlet.with_basic_tmp_overlay_mount("/work", |overlay| {
@@ -590,7 +592,8 @@ fn test_faccessat_valid_permissions(#[case] gauntlet: Gauntlet) -> Result<()> {
 #[apply(gauntlet_test)]
 fn test_openat2_copy_up(#[case] gauntlet: Gauntlet) -> Result<()> {
     // Scout openat2 takes flags as a decimal integer.
-    // 66 = O_RDWR (2) | O_CREAT (64), which triggers copy-up on the lower-layer file.
+    // 66 = O_RDWR (2) | O_CREAT (64), which triggers copy-up on the lower-layer
+    // file.
     gauntlet
         .with_basic_tmp_overlay_mount("/work", |work| {
             write(work.lower("openat2_victim.txt"), "original")?;
@@ -661,7 +664,8 @@ fn test_utimensat_nofollow(#[case] gauntlet: Gauntlet) -> Result<()> {
         2000000000_i64
     );
 
-    // Verify target was NOT modified (remains unchanged in lower layer, not copied up)
+    // Verify target was NOT modified (remains unchanged in lower layer, not copied
+    // up)
     assert!(!runner.upper("/work", "target.txt").exists());
     assert_ne!(
         runner
@@ -742,8 +746,9 @@ fn test_close_range_unshare_flag(#[case] gauntlet: Gauntlet) -> Result<()> {
 #[apply(gauntlet_test)]
 fn test_exec_virtual_ancestor_forbidden(#[case] gauntlet: Gauntlet) -> Result<()> {
     // Standard setup plus a nested mount to create a virtual ancestor /work/a
-    // Verify that attempting to execute a virtual ancestor (e.g. virtually a directory)
-    // fails with exit code 126 (POSIX shell exit code for "file found but not executable")
+    // Verify that attempting to execute a virtual ancestor (e.g. virtually a
+    // directory) fails with exit code 126 (POSIX shell exit code for "file
+    // found but not executable")
     gauntlet
         .with_tmp_bind_mount("/work/a/b", MountMode::DefaultReadWrite, |_| Ok(()))
         .runner()
@@ -916,7 +921,8 @@ fn test_rmdir_mount_point_forbidden(#[case] gauntlet: Gauntlet) -> Result<()> {
 
 /// Test rmdir on ancestor of mount point should also fail (EBUSY).
 /// In Linux, you cannot rmdir a directory that is an ancestor of a mount point.
-/// This test verifies that rmdir on /work/parent (ancestor of /work/parent/child mount) fails with EBUSY.
+/// This test verifies that rmdir on /work/parent (ancestor of
+/// /work/parent/child mount) fails with EBUSY.
 #[apply(gauntlet_test)]
 fn test_rmdir_ancestor_of_mount_forbidden(#[case] gauntlet: Gauntlet) -> Result<()> {
     // Create a writable /work mount and a nested mount at /work/parent/child
@@ -952,8 +958,9 @@ fn test_rename_from_mount_point_forbidden(#[case] gauntlet: Gauntlet) -> Result<
     Ok(())
 }
 
-/// Test rename TO a mount point - in Linux this is ALLOWED (you can move files into a mounted directory).
-/// The EBUSY is only for renaming the mount point itself.
+/// Test rename TO a mount point - in Linux this is ALLOWED (you can move files
+/// into a mounted directory). The EBUSY is only for renaming the mount point
+/// itself.
 #[apply(gauntlet_test)]
 fn test_rename_to_mount_point_allowed(#[case] gauntlet: Gauntlet) -> Result<()> {
     let gauntlet = gauntlet
@@ -1000,9 +1007,10 @@ fn test_rename_ancestor_of_mount_forbidden(#[case] gauntlet: Gauntlet) -> Result
     Ok(())
 }
 
-/// Test rename on ancestor of mount point that doesn't physically exist yet should also fail (EBUSY).
-/// From the guest's perspective, /work/parent is an ancestor of /work/parent/child mount
-/// regardless of whether it exists on the host.
+/// Test rename on ancestor of mount point that doesn't physically exist yet
+/// should also fail (EBUSY). From the guest's perspective, /work/parent is an
+/// ancestor of /work/parent/child mount regardless of whether it exists on the
+/// host.
 #[apply(gauntlet_test)]
 fn test_rename_nonexistent_ancestor_of_mount_forbidden(#[case] gauntlet: Gauntlet) -> Result<()> {
     // Do NOT create /work/parent - it doesn't exist yet
@@ -1023,7 +1031,8 @@ fn test_rename_nonexistent_ancestor_of_mount_forbidden(#[case] gauntlet: Gauntle
 // Tests for virtualization state handling across different syscalls
 // ============================================================================
 
-/// Test unlink on transparent fallback (path outside mounts, needs identity mount)
+/// Test unlink on transparent fallback (path outside mounts, needs identity
+/// mount)
 #[apply(gauntlet_test)]
 fn test_unlink_transparent_fallback(#[case] gauntlet: Gauntlet) -> Result<()> {
     let (gauntlet, host_path) = gauntlet.with_tmp_identity_mount(MountMode::ReadWrite);
@@ -1041,7 +1050,8 @@ fn test_unlink_transparent_fallback(#[case] gauntlet: Gauntlet) -> Result<()> {
     Ok(())
 }
 
-/// Test unlink on fully virtualized path (creates whiteout when file exists in lower)
+/// Test unlink on fully virtualized path (creates whiteout when file exists in
+/// lower)
 #[apply(gauntlet_test)]
 fn test_unlink_fully_virtualized(#[case] gauntlet: Gauntlet) -> Result<()> {
     let gauntlet = gauntlet.with_basic_tmp_overlay_mount("/work", |overlay| {
@@ -1110,9 +1120,9 @@ fn test_unlink_partial_virtualization(#[case] gauntlet: Gauntlet) -> Result<()> 
     Ok(())
 }
 
-/// Test unlink where parent directory exists in lower but the file itself doesn't.
-/// This should NOT create a whiteout because the file never existed in lower.
-/// This mirrors the mkdir/rmdir cycle bug but for file deletion.
+/// Test unlink where parent directory exists in lower but the file itself
+/// doesn't. This should NOT create a whiteout because the file never existed in
+/// lower. This mirrors the mkdir/rmdir cycle bug but for file deletion.
 #[apply(gauntlet_test)]
 fn test_unlink_no_whiteout_for_upper_only_file(#[case] gauntlet: Gauntlet) -> Result<()> {
     let gauntlet = gauntlet.with_basic_tmp_overlay_mount("/work", |overlay| {
@@ -1153,7 +1163,8 @@ fn test_unlink_no_whiteout_for_upper_only_file(#[case] gauntlet: Gauntlet) -> Re
 }
 
 /// Test unlink with multiple lower layers - file exists in one lower layer.
-/// Whiteout MUST be created because the file shadows something in a lower layer.
+/// Whiteout MUST be created because the file shadows something in a lower
+/// layer.
 #[apply(gauntlet_test)]
 fn test_unlink_whiteout_across_multiple_lower_layers(#[case] gauntlet: Gauntlet) -> Result<()> {
     let gauntlet = gauntlet.with_basic_tmp_overlay_mount("/work", |overlay| {
@@ -1185,8 +1196,9 @@ fn test_unlink_whiteout_across_multiple_lower_layers(#[case] gauntlet: Gauntlet)
     Ok(())
 }
 
-/// Test unlink with TWO lower layers where file exists only in the FIRST (lowest) layer.
-/// This verifies that the fix checks ALL lower layers, not just the last one.
+/// Test unlink with TWO lower layers where file exists only in the FIRST
+/// (lowest) layer. This verifies that the fix checks ALL lower layers, not just
+/// the last one.
 #[apply(gauntlet_test)]
 fn test_unlink_whiteout_checks_all_lower_layers(#[case] gauntlet: Gauntlet) -> Result<()> {
     use gauntlet::AutoTmpOverlayLayerSpec::{Lower, Upper};
@@ -1208,7 +1220,8 @@ fn test_unlink_whiteout_checks_all_lower_layers(#[case] gauntlet: Gauntlet) -> R
     // Unlink should create whiteout because file exists in lower1
     runner.sh("rm /work/deep_file.txt").ok();
 
-    // Whiteout MUST exist even though file doesn't exist in lower2 (the "last" lower)
+    // Whiteout MUST exist even though file doesn't exist in lower2 (the "last"
+    // lower)
     assert!(
         runner.upper("/work", ".wh.deep_file.txt").exists(),
         "Whiteout should exist (file shadowed something in lower layer 1)"
@@ -1333,7 +1346,8 @@ fn test_readdir_opaque_directory(#[case] gauntlet: Gauntlet) -> Result<()> {
     Ok(())
 }
 
-/// Test rename within upper layer - should NOT create whiteout for file that never existed in lower.
+/// Test rename within upper layer - should NOT create whiteout for file that
+/// never existed in lower.
 #[apply(gauntlet_test)]
 fn test_rename_no_whiteout_for_upper_only(#[case] gauntlet: Gauntlet) -> Result<()> {
     let gauntlet = gauntlet.with_basic_tmp_overlay_mount("/work", |overlay| {
@@ -1464,7 +1478,8 @@ fn test_mkdir_fully_virtualized(#[case] gauntlet: Gauntlet) -> Result<()> {
 ///
 /// NOTE: This test is SKIPPED because nested overlay mounts require:
 /// 1. Updating guest CWD when virtual ancestor mkdir is suppressed
-/// 2. Checking for more-specific nested mounts during component-by-component resolution
+/// 2. Checking for more-specific nested mounts during component-by-component
+///    resolution
 /// Test mkdir on partially virtualized path (nested mount).
 #[apply(gauntlet_test)]
 fn test_mkdir_partial_virtualization(#[case] gauntlet: Gauntlet) -> Result<()> {
@@ -1528,7 +1543,8 @@ fn test_rename_cross_mount(#[case] gauntlet: Gauntlet) -> Result<()> {
 }
 
 /// Test rename from transparent passthrough to virtualized overlay.
-/// Uses identity mount so the source file is accessed via transparent passthrough.
+/// Uses identity mount so the source file is accessed via transparent
+/// passthrough.
 #[apply(gauntlet_test)]
 fn test_rename_transparent_to_virtual(#[case] gauntlet: Gauntlet) -> Result<()> {
     let (gauntlet, host_path) = gauntlet.with_tmp_identity_mount(MountMode::ReadWrite);
@@ -1881,7 +1897,8 @@ fn test_rename_between_upper_dirs(#[case] gauntlet: Gauntlet) -> Result<()> {
 }
 
 /// Verifies basic shell execution and file I/O inside the jail.
-/// The inline `export` exercises the shell, not the gauntlet→tracee env mechanism.
+/// The inline `export` exercises the shell, not the gauntlet→tracee env
+/// mechanism.
 #[apply(gauntlet_test)]
 fn test_shell_basic_execution(#[case] gauntlet: Gauntlet) -> Result<()> {
     let gauntlet = gauntlet.with_basic_tmp_overlay_mount("/work", |_| Ok(()));
@@ -1934,8 +1951,9 @@ fn test_read_only_enforcement(#[case] gauntlet: Gauntlet) -> Result<()> {
     let runner = gauntlet.runner();
 
     // 3. Try to write to the file from within the jail (guest-side)
-    // Since it is a read-only mount, any write attempt (open with O_WRONLY/O_RDWR/O_CREAT) should fail.
-    // We expect "Read-only file system" (EROFS) or "Permission denied" (EACCES) depending on how VFS handles it.
+    // Since it is a read-only mount, any write attempt (open with
+    // O_WRONLY/O_RDWR/O_CREAT) should fail. We expect "Read-only file system"
+    // (EROFS) or "Permission denied" (EACCES) depending on how VFS handles it.
     // Mirage VFS likely returns EROFS for write on RO mount.
     runner
         .sh("cp /etc/os-release /work/ro_mount/ro_file.txt")
@@ -1964,8 +1982,8 @@ fn test_rmdir_logical_empty(#[case] gauntlet: Gauntlet) -> Result<()> {
     // 1. Delete the file from the overlay (creates a whiteout in upper)
     runner.sh("rm /work/logical_empty/victim").ok();
 
-    // 2. rmdir the parent. The lower layer still has the physical file,
-    //    but the overlay is logically empty because of the whiteout.
+    // 2. rmdir the parent. The lower layer still has the physical file, but the
+    //    overlay is logically empty because of the whiteout.
     runner.sh("rmdir /work/logical_empty").ok();
 
     // 3. Verify the directory is gone from the guest view
@@ -1975,9 +1993,9 @@ fn test_rmdir_logical_empty(#[case] gauntlet: Gauntlet) -> Result<()> {
 }
 
 /// Verifies that rmdir correctly fails on directories containing real files.
-/// This tests that we don't falsely claim success when virtual rmdir can't help.
-/// Covers the error propagation path: when rmdir_virtual can't clean the directory,
-/// the original ENOTEMPTY should propagate to the caller.
+/// This tests that we don't falsely claim success when virtual rmdir can't
+/// help. Covers the error propagation path: when rmdir_virtual can't clean the
+/// directory, the original ENOTEMPTY should propagate to the caller.
 #[apply(gauntlet_test)]
 fn test_rmdir_fails_on_truly_nonempty(#[case] gauntlet: Gauntlet) -> Result<()> {
     let gauntlet = gauntlet.with_basic_tmp_overlay_mount("/work", |_| Ok(()));
@@ -2214,7 +2232,8 @@ fn test_fstat_on_virtual_ancestor(#[case] gauntlet: Gauntlet) -> Result<()> {
 /// Test fchmod on a real file - passes through to kernel.
 ///
 /// fchmod is in the BPF filter, intercepted by the fd virtualization handler.
-/// For real fds (from open), the handler lets the syscall pass through to kernel.
+/// For real fds (from open), the handler lets the syscall pass through to
+/// kernel.
 #[apply(gauntlet_test)]
 fn test_fchmod_real_file(#[case] gauntlet: Gauntlet) -> Result<()> {
     let gauntlet = gauntlet.with_basic_tmp_overlay_mount("/work", |overlay| {
@@ -2239,10 +2258,12 @@ fn test_fchmod_real_file(#[case] gauntlet: Gauntlet) -> Result<()> {
     Ok(())
 }
 
-/// Test fchmod returns EBUSY on mount points (both virtual ancestors and bind mounts).
+/// Test fchmod returns EBUSY on mount points (both virtual ancestors and bind
+/// mounts).
 ///
 /// /work/child_a is a virtual ancestor — open returns synthetic fd → EBUSY.
-/// /work/child_a/grandchild_b is a real bind-mounted directory → EBUSY (mount point).
+/// /work/child_a/grandchild_b is a real bind-mounted directory → EBUSY (mount
+/// point).
 #[apply(gauntlet_test)]
 fn test_fchmod_synthetic_vs_real_fd(#[case] gauntlet: Gauntlet) -> Result<()> {
     let gauntlet =
@@ -2282,7 +2303,8 @@ fn test_fchmod_nonexistent_file(#[case] gauntlet: Gauntlet) -> Result<()> {
     Ok(())
 }
 
-/// Test fchmod on existing file in read-only bind mount returns EROFS and mode is unchanged.
+/// Test fchmod on existing file in read-only bind mount returns EROFS and mode
+/// is unchanged.
 #[apply(gauntlet_test)]
 fn test_fchmod_readonly_mount(#[case] gauntlet: Gauntlet) -> Result<()> {
     let gauntlet = gauntlet.with_tmp_bind_mount("/work", MountMode::ReadOnly, |bind| {
@@ -2331,7 +2353,8 @@ fn test_fchown_real_file(#[case] gauntlet: Gauntlet) -> Result<()> {
     Ok(())
 }
 
-/// Test fchown returns EBUSY on mount points (synthetic fd and real bind mount).
+/// Test fchown returns EBUSY on mount points (synthetic fd and real bind
+/// mount).
 #[apply(gauntlet_test)]
 fn test_fchown_mount_point(#[case] gauntlet: Gauntlet) -> Result<()> {
     let gauntlet =
@@ -2406,8 +2429,9 @@ fn test_lchown_real_file(#[case] gauntlet: Gauntlet) -> Result<()> {
     Ok(())
 }
 
-/// Test lchown on a symlink — should change the symlink's ownership, not the target's.
-/// This is the key behavioral difference from chown (which follows symlinks).
+/// Test lchown on a symlink — should change the symlink's ownership, not the
+/// target's. This is the key behavioral difference from chown (which follows
+/// symlinks).
 #[apply(gauntlet_test)]
 fn test_lchown_on_symlink(#[case] gauntlet: Gauntlet) -> Result<()> {
     let uid = getuid().as_raw();
@@ -2470,7 +2494,8 @@ fn test_lchown_readonly_mount(#[case] gauntlet: Gauntlet) -> Result<()> {
 
 // --- ftruncate e2e tests ---
 
-/// Test ftruncate on a real file in a writable overlay — passes through to kernel.
+/// Test ftruncate on a real file in a writable overlay — passes through to
+/// kernel.
 #[apply(gauntlet_test)]
 fn test_ftruncate_real_file(#[case] gauntlet: Gauntlet) -> Result<()> {
     let gauntlet = gauntlet.with_basic_tmp_overlay_mount("/work", |overlay| {
@@ -2527,7 +2552,8 @@ fn test_ftruncate_readonly_mount(#[case] gauntlet: Gauntlet) -> Result<()> {
 
 // --- truncate e2e tests ---
 
-/// Test truncate on a real file in a writable overlay — path rewrite, passes through to kernel.
+/// Test truncate on a real file in a writable overlay — path rewrite, passes
+/// through to kernel.
 #[apply(gauntlet_test)]
 fn test_truncate_real_file(#[case] gauntlet: Gauntlet) -> Result<()> {
     let gauntlet = gauntlet.with_basic_tmp_overlay_mount("/work", |overlay| {
@@ -2560,7 +2586,8 @@ fn test_truncate_nonexistent_file(#[case] gauntlet: Gauntlet) -> Result<()> {
     Ok(())
 }
 
-/// Test truncate extending a file (larger than current size) — kernel fills with null bytes.
+/// Test truncate extending a file (larger than current size) — kernel fills
+/// with null bytes.
 #[apply(gauntlet_test)]
 fn test_truncate_extend_file(#[case] gauntlet: Gauntlet) -> Result<()> {
     let gauntlet = gauntlet.with_basic_tmp_overlay_mount("/work", |overlay| {
@@ -2718,7 +2745,8 @@ fn test_link_does_not_follow_symlinks(#[case] gauntlet: Gauntlet) -> Result<()> 
 
 // --- mknod e2e tests ---
 
-/// Test creating a FIFO inside a writable overlay — path rewritten, passes through.
+/// Test creating a FIFO inside a writable overlay — path rewritten, passes
+/// through.
 #[apply(gauntlet_test)]
 fn test_mknod_fifo(#[case] gauntlet: Gauntlet) -> Result<()> {
     let gauntlet = gauntlet.with_basic_tmp_overlay_mount("/work", |_overlay| Ok(()));
@@ -2785,7 +2813,8 @@ fn test_mknod_readonly_mount(#[case] gauntlet: Gauntlet) -> Result<()> {
 
 // --- fallocate e2e tests ---
 
-/// Test fallocate on a real file in a writable overlay — passes through to kernel.
+/// Test fallocate on a real file in a writable overlay — passes through to
+/// kernel.
 #[apply(gauntlet_test)]
 fn test_fallocate_real_file(#[case] gauntlet: Gauntlet) -> Result<()> {
     let gauntlet = gauntlet.with_basic_tmp_overlay_mount("/work", |overlay| {
@@ -2847,8 +2876,8 @@ fn test_fallocate_readonly_mount(#[case] gauntlet: Gauntlet) -> Result<()> {
 /// 1. Parent directory exists in LOWER layer
 /// 2. mkdir in guest should trigger copy-up of parent to UPPER
 /// 3. Then mkdir lock inside the parent in UPPER should succeed
-/// 4. rmdir on lock should succeed and NOT leave a whiteout for lock
-///    (because lock doesn't exist in lower, so doesn't need whiteout)
+/// 4. rmdir on lock should succeed and NOT leave a whiteout for lock (because
+///    lock doesn't exist in lower, so doesn't need whiteout)
 ///
 /// This test reproduces the Phase 11 stress test failure where mkdir is not
 /// atomic the second time it's called (lock acquired twice).
@@ -3107,7 +3136,8 @@ fn test_close_range_error_isolation(#[case] gauntlet: Gauntlet) -> Result<()> {
     let runner = gauntlet.runner();
 
     // 1. Open a file and get its FD.
-    // 2. Call close_range with invalid flags (0x80000000), which should return EINVAL.
+    // 2. Call close_range with invalid flags (0x80000000), which should return
+    //    EINVAL.
     // 3. Verify that we can still read from the FD (metadata was not purged).
 
     let script = r#"
@@ -3196,7 +3226,8 @@ fn test_readlink_relative_call_virtualization(#[case] gauntlet: Gauntlet) -> Res
         .stdout
         .line();
 
-    // We expect it to be virtualized to the guest relative path, NOT absolute /guest_dst/file
+    // We expect it to be virtualized to the guest relative path, NOT absolute
+    // /guest_dst/file
     assert_eq!(stdout.trim(), "../guest_dst/file");
     Ok(())
 }
@@ -3209,8 +3240,8 @@ fn test_readlink_relative_resolution_works(#[case] gauntlet: Gauntlet) -> Result
     });
 
     let dst_host_path = gauntlet.mount("/guest_dst").host_path();
-    // cat will try to open /guest_src/link, which readlink might return as something
-    // that doesn't resolve to /guest_dst/file in guest space.
+    // cat will try to open /guest_src/link, which readlink might return as
+    // something that doesn't resolve to /guest_dst/file in guest space.
     let line = gauntlet
         .with_tmp_bind_mount("/guest_src", MountMode::ReadWrite, move |host_path| {
             let rel_target =
@@ -3575,7 +3606,8 @@ echo "All verification checks passed."
 // --- Identity virtualization e2e tests ---
 
 /// Verifies that `getuid`/`getgid` return the host's real UID/GID by default
-/// (transparent virtualization — no behavior change unless explicitly configured).
+/// (transparent virtualization — no behavior change unless explicitly
+/// configured).
 #[apply(gauntlet_test)]
 fn test_identity_default_transparent(#[case] gauntlet: Gauntlet) -> Result<()> {
     let runner = gauntlet.runner();

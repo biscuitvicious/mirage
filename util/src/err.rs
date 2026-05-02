@@ -4,8 +4,8 @@ use nix::errno::Errno;
 
 /// Trait for converting `std::io::Result<T>` into `nix::Result<T>`.
 ///
-/// This trait provides a convenient way to convert standard I/O results into Nix results
-/// by mapping I/O errors to their corresponding errno values.
+/// This trait provides a convenient way to convert standard I/O results into
+/// Nix results by mapping I/O errors to their corresponding errno values.
 ///
 /// # Example
 ///
@@ -24,11 +24,11 @@ pub trait IntoNixResult<T> {
 /// Trait for converting `std::io::Error` into `nix::errno::Errno`.
 ///
 /// This trait maps I/O error kinds to their corresponding errno values.
-/// When an OS-specific error is available (via `raw_os_error()`), it is used directly.
-/// Otherwise, the error kind is mapped using predefined conversions.
+/// When an OS-specific error is available (via `raw_os_error()`), it is used
+/// directly. Otherwise, the error kind is mapped using predefined conversions.
 ///
-/// Unstable I/O error kinds (like `FilesystemLoop` and `InProgress`) are mapped to `EIO`
-/// to avoid unstable feature dependencies.
+/// Unstable I/O error kinds (like `FilesystemLoop` and `InProgress`) are mapped
+/// to `EIO` to avoid unstable feature dependencies.
 impl<T> IntoNixResult<T> for io::Result<T> {
     fn into_nix(self) -> nix::Result<T> {
         self.map_err(|e| e.into_nix())
@@ -190,8 +190,9 @@ mod tests {
     #[test]
     fn test_into_nix_errno_unstable_kinds() {
         // Test that unstable error kinds map to EIO (safe fallback)
-        // Note: We can't directly test unstable kinds, but we can verify the catch-all works
-        // by creating a custom error with a kind that would match the catch-all
+        // Note: We can't directly test unstable kinds, but we can verify the catch-all
+        // works by creating a custom error with a kind that would match the
+        // catch-all
         let custom_err = Error::other("test");
         assert_eq!(custom_err.into_nix(), nix::errno::Errno::EIO);
     }

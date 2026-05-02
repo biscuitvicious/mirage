@@ -6,8 +6,7 @@ use std::{
 use anyhow::Result;
 use clap::Subcommand;
 
-use crate::execute::Logger;
-use crate::routines::execve::ExecVariant;
+use crate::{execute::Logger, routines::execve::ExecVariant};
 
 pub mod access;
 pub mod close_range;
@@ -42,7 +41,8 @@ pub mod utime;
 pub enum Routine {
     /// Check file access permissions using faccessat(2).
     ///
-    /// Returns 0 on success, or an error string (e.g. ENOENT, EACCES) on failure.
+    /// Returns 0 on success, or an error string (e.g. ENOENT, EACCES) on
+    /// failure.
     #[command(before_help = "Routine: access")]
     Access {
         /// Path to the file to check.
@@ -86,7 +86,8 @@ pub enum Routine {
     /// Returns 0 on success, or errno on failure.
     #[command(before_help = "Routine: fchmod")]
     Fchmod {
-        /// File mode bits in octal (e.g., 755 for rwxr-xr-x, 644 for rw-r--r--).
+        /// File mode bits in octal (e.g., 755 for rwxr-xr-x, 644 for
+        /// rw-r--r--).
         #[arg(value_parser = parse_octal_mode)]
         mode: u32,
         /// Path to the file to chmod.
@@ -162,7 +163,8 @@ pub enum Routine {
         /// Path to the file.
         path: PathBuf,
     },
-    /// Tight loop of read/write/getpid on /dev/null — minimal syscall overhead benchmark.
+    /// Tight loop of read/write/getpid on /dev/null — minimal syscall overhead
+    /// benchmark.
     #[command(before_help = "Routine: nop_loop")]
     NopLoop {
         /// Number of iterations (each does read+write+getpid = 3 syscalls).
@@ -194,8 +196,9 @@ pub enum Routine {
     },
     /// Open and write to a file using the modern openat2(2) syscall.
     ///
-    /// This routine verifies advanced flags and ensures CoW (Copy-on-Write) works
-    /// correctly by attempting to write "modified" to the file after opening.
+    /// This routine verifies advanced flags and ensures CoW (Copy-on-Write)
+    /// works correctly by attempting to write "modified" to the file after
+    /// opening.
     ///
     /// FLAGS MUST include O_CREAT (64) and either O_WRONLY (1) or O_RDWR (2).
     /// Common values: 65 (WRONLY|CREAT), 66 (RDWR|CREAT).
@@ -317,7 +320,8 @@ impl Display for Routine {
 }
 
 impl Routine {
-    /// Runs the routine and returns an exit code (0 = success, non-zero = failure).
+    /// Runs the routine and returns an exit code (0 = success, non-zero =
+    /// failure).
     pub async fn execute(&self, thread_name: &str, logger: &dyn Logger) -> Result<i32> {
         match self {
             Self::Access { path, mode } => access::run(path, *mode, thread_name, logger).await,

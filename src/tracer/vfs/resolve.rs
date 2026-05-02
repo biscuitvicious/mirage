@@ -1,10 +1,12 @@
-use std::collections::HashMap;
-use std::ffi::{OsStr, OsString};
-use std::fs::{self, remove_file};
-use std::io;
-use std::os::unix::fs::MetadataExt;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::{
+    collections::HashMap,
+    ffi::{OsStr, OsString},
+    fs::{self, remove_file},
+    io,
+    os::unix::fs::MetadataExt,
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
+};
 use tracing::{Level, debug, instrument, trace, warn};
 
 use crate::tracer::vfs::cache::{CacheKey, ResolutionFingerprint};
@@ -36,12 +38,14 @@ pub(super) fn next_staging_id() -> u64 {
 }
 
 impl VFS {
-    /// Checks if a path exists in the upper layer, either physically or planned.
+    /// Checks if a path exists in the upper layer, either physically or
+    /// planned.
     fn is_in_upper(&self, host_path: &Path, ctx: &ResolveContext) -> bool {
         ctx.virtual_upper.contains_key(host_path) || host_path.symlink_metadata().is_ok()
     }
 
-    /// Checks if a path is an opaque directory in the upper layer, either physically or planned.
+    /// Checks if a path is an opaque directory in the upper layer, either
+    /// physically or planned.
     fn is_opaque_in_upper(&self, host_path: &Path, ctx: &ResolveContext) -> bool {
         if let Some(&opaque) = ctx.virtual_upper.get(host_path) {
             opaque
@@ -113,21 +117,27 @@ impl VFS {
         Ok(target_path)
     }
 
-    /// Resolves the path component-by-component to strictly enforce jail boundaries. This prevents "wormhole" attacks where a symlink in the middle of a path points outside the jail.
-    /// Resolves a guest path to a host path, handling layering, copy-up, and whiteouts.
+    /// Resolves the path component-by-component to strictly enforce jail
+    /// boundaries. This prevents "wormhole" attacks where a symlink in the
+    /// middle of a path points outside the jail. Resolves a guest path to a
+    /// host path, handling layering, copy-up, and whiteouts.
     ///
     /// # Side Effects
     ///
-    /// WARNING: This function performs filesystem mutations when `op` implies writing or deleting.
-    /// - `FsOp::Write` / `FsOp::Mkdir`: May trigger copy-up from lower layers to upper layer.
+    /// WARNING: This function performs filesystem mutations when `op` implies
+    /// writing or deleting.
+    /// - `FsOp::Write` / `FsOp::Mkdir`: May trigger copy-up from lower layers
+    ///   to upper layer.
     /// - `FsOp::Delete`: May create whiteout files in the upper layer.
     ///
-    /// Do not call this function with mutating operations unless you intend to perform the mutation.
-    /// For checking existence or permissions without mutation, use `FsOp::Read`.
+    /// Do not call this function with mutating operations unless you intend to
+    /// perform the mutation. For checking existence or permissions without
+    /// mutation, use `FsOp::Read`.
     ///
-    /// TODO: Refactor `resolve` to be side-effect free. Currently, it performs CoW and resurrection
-    /// during resolution if `op` implies mutation. This can lead to unintended filesystem changes
-    /// if resolution is called speculatively or fails later.
+    /// TODO: Refactor `resolve` to be side-effect free. Currently, it performs
+    /// CoW and resurrection during resolution if `op` implies mutation.
+    /// This can lead to unintended filesystem changes if resolution is
+    /// called speculatively or fails later.
     #[instrument(level = Level::DEBUG, skip(self))]
     pub fn resolve(
         &self,
@@ -191,9 +201,9 @@ impl VFS {
         const MAX_SYMLINKS: usize = 40;
         const MAX_DEPTH: usize = 255;
 
-        // We resolve the path component by component to handle intermediate symlinks correctly.
-        // This is the only way to prevent "wormhole" escapes where an intermediate component
-        // is a symlink pointing outside the jail.
+        // We resolve the path component by component to handle intermediate symlinks
+        // correctly. This is the only way to prevent "wormhole" escapes where
+        // an intermediate component is a symlink pointing outside the jail.
         let mut resolved_guest = PathBuf::from("/");
         let components: Vec<_> = current_guest
             .components()
@@ -211,8 +221,9 @@ impl VFS {
 
             trace!(?resolved_guest, ?comp, "Resolving component");
             // Resolve the current prefix
-            // Strategy: Use Read first to avoid side effects (copy-up) on symlinks if we are following them.
-            // If it turns out to be a non-symlink (or doesn't exist) and we needed Write, we re-resolve.
+            // Strategy: Use Read first to avoid side effects (copy-up) on symlinks if we
+            // are following them. If it turns out to be a non-symlink (or
+            // doesn't exist) and we needed Write, we re-resolve.
             let first_op = if is_last && symlinks == Links::Remain {
                 op
             } else {
@@ -274,7 +285,8 @@ impl VFS {
                     return Err(io::Error::from_raw_os_error(libc::ELOOP));
                 }
 
-                // If we are at the last component and Symlinks::Leave is requested, we are done.
+                // If we are at the last component and Symlinks::Leave is requested, we are
+                // done.
                 if is_last && symlinks == Links::Remain {
                     return Ok(res);
                 }
@@ -305,7 +317,8 @@ impl VFS {
                 }
 
                 // Tail call optimization: restart the whole resolve with the new path.
-                // We keep the same ctx to accumulate mutations and track depth/symlink counts globally.
+                // We keep the same ctx to accumulate mutations and track depth/symlink counts
+                // globally.
                 return self.resolve_impl(&new_path, op, symlinks, Path::new("/"), ctx);
             } else {
                 // Not a symlink, proceed to next component
@@ -424,7 +437,9 @@ impl VFS {
         }
     }
 
-    /// Implements the core OverlayFS behavior: searching from top (RW) to bottom (RO) layers, respecting whiteouts (`.wh.prefix`), and handling Copy-On-Write (CoW) for modifications.
+    /// Implements the core OverlayFS behavior: searching from top (RW) to
+    /// bottom (RO) layers, respecting whiteouts (`.wh.prefix`), and handling
+    /// Copy-On-Write (CoW) for modifications.
     fn resolve_stack(
         &self,
         original_path: &Path,

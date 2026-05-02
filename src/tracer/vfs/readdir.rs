@@ -1,11 +1,15 @@
-use std::collections::HashMap;
-use std::io;
-use std::os::unix::fs::MetadataExt;
-use std::path::{Path, PathBuf};
+use std::{
+    collections::HashMap,
+    io,
+    os::unix::fs::MetadataExt,
+    path::{Path, PathBuf},
+};
 use tracing::{debug, error};
 
-use util::ffi::{CStringResultExt, TryToCString};
-use util::mem::word_align;
+use util::{
+    ffi::{CStringResultExt, TryToCString},
+    mem::word_align,
+};
 
 use super::{
     DirEntry, Intent, Links, MountMode, ReaddirSession, ReaddirSessionKey, VFS, WH_WH_OPQ,
@@ -88,7 +92,8 @@ impl VFS {
                     continue;
                 }
 
-                // Get metadata - if this fails (e.g., file was removed between readdir and stat), skip this entry
+                // Get metadata - if this fails (e.g., file was removed between readdir and
+                // stat), skip this entry
                 let meta = match entry.metadata() {
                     Ok(meta) => meta,
                     Err(_) => continue, // Skip entries that disappeared

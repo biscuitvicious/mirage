@@ -194,7 +194,8 @@ impl<G: Glyph> Truncate<G> {
     ///
     /// Postcondition:
     /// - The returned string will have at most the length specified by the
-    ///   [`Truncate`]'s `max_length`: [`Length`]<[`Glyph`]>, measured in the corresponding unit.
+    ///   [`Truncate`]'s `max_length`: [`Length`]<[`Glyph`]>, measured in the
+    ///   corresponding unit.
     pub fn curtail_mut<'a>(&self, subject: &'a mut String) -> &'a mut String {
         match self.new_state().assume(subject) {
             EnsureTruncate::None => {}
@@ -362,7 +363,8 @@ impl<G: Glyph> TruncateState<G> {
     }
 
     /// Update the state with text that is to be appended to the end of the
-    /// current result, returning a [`CheckResult`] advising the required action.
+    /// current result, returning a [`CheckResult`] advising the required
+    /// action.
     ///
     /// Returns `CheckResult::At` if truncation is required, otherwise
     /// `CheckResult::None`.
@@ -689,7 +691,8 @@ mod tests {
 
     #[test]
     fn test_truncate_multiple_combining_marks() {
-        // "e" + combining acute + combining diaeresis = 3 scalar values, 1 extended grapheme.
+        // "e" + combining acute + combining diaeresis = 3 scalar values, 1 extended
+        // grapheme.
         let triple = "e\u{0301}\u{0308}";
         assert_eq!(triple.chars().count(), 3, "3 scalar values");
         assert_eq!(triple.graphemes(true).count(), 1, "1 extended grapheme");
@@ -1186,7 +1189,8 @@ mod tests {
 
     #[test]
     fn test_apply_mut_multiple_combining_marks() {
-        // Budget 1 + Ellipsis = 0 room for content, so use Cut to preserve the grapheme.
+        // Budget 1 + Ellipsis = 0 room for content, so use Cut to preserve the
+        // grapheme.
         let mut s = String::from("e\u{0301}\u{0308}xyz"); // e + acute + diaeresis
         Truncate::at(1).with(Overflow::Cut).curtail_mut(&mut s);
         assert_eq!(s, "e\u{0301}\u{0308}", "all combining marks preserved");
