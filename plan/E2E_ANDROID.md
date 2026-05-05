@@ -23,7 +23,7 @@
   - [x] Verify remote alpine tests pass on emulator
   - [x] Fix x86_64-linux-android compilation
   - [x] Commit
-- [ ] **Phase 6:** Post-run sync back of kept dirs (deferred)
+- [x] **Phase 6:** Post-run sync back of kept dirs (deferred)
 
 ## Goal
 
