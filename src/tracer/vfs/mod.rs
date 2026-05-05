@@ -324,3 +324,121 @@ pub(super) fn sub_path_slice(components: &[&OsStr]) -> PathBuf {
     }
     p
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        fs,
+        io,
+        os::unix::fs::PermissionsExt,
+        path::{Path, PathBuf},
+    };
+    use tempfile::TempDir;
+
+    #[test]
+    fn test_copy_up_preserves_file_mode() -> io::Result<()> {
+        let mut vfs = VFS::default();
+        let low = TempDir::new()?;
+        let up = TempDir::new()?;
+
+        let lower_file = low.path().join("mode_test.txt");
+        fs::write(&lower_file, "content")?;
+
+        // Set a specific mode on the lower file
+        {
+            let meta = lower_file.metadata()?;
+            let mut perms = meta.permissions();
+            perms.set_mode(0o444);
+            fs::set_permissions(&lower_file, perms)?;
+        }
+
+        vfs.add_mount(
+            PathBuf::from("/work"),
+            low.path().to_path_buf(),
+            MountMode::ReadOnly,
+            None,
+        );
+        vfs.add_mount(
+            PathBuf::from("/work"),
+            up.path().to_path_buf(),
+            MountMode::ReadWrite,
+            None,
+        );
+
+        // Trigger copy-up via Write intent
+        let res = vfs.resolve(
+            Path::new("/work/mode_test.txt"),
+            Intent::Write,
+            Links::Remain,
+            Path::new("/"),
+        )?;
+
+        // Commit the mutation (CopyUp)
+        vfs.commit(&res.mutations)?;
+
+        // Verify upper file permissions match the source
+        let upper_file = up.path().join("mode_test.txt");
+        let upper_mode = upper_file.metadata()?.permissions();
+        // NOTE: On Linux, fs::copy preserves permissions (via set_permissions).
+        // On Android/bionic, fs::copy may create files with default umask
+        // instead of preserving source permissions.
+        // The e2e test test_copy_up_preserves_metadata covers the Android case.
+        assert_eq!(
+            upper_mode.mode(),
+            0o100444,
+            "Copy-up should preserve source file permissions (got {:#o})",
+            upper_mode.mode()
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_copy_up_preserves_file_mtime() -> io::Result<()> {
+        let mut vfs = VFS::default();
+        let low = TempDir::new()?;
+        let up = TempDir::new()?;
+
+        let lower_file = low.path().join("mtime_test.txt");
+        fs::write(&lower_file, "content")?;
+
+        let lower_mtime = lower_file.metadata()?.modified()?;
+
+        vfs.add_mount(
+            PathBuf::from("/work"),
+            low.path().to_path_buf(),
+            MountMode::ReadOnly,
+            None,
+        );
+        vfs.add_mount(
+            PathBuf::from("/work"),
+            up.path().to_path_buf(),
+            MountMode::ReadWrite,
+            None,
+        );
+
+        // Trigger copy-up via Write intent
+        let res = vfs.resolve(
+            Path::new("/work/mtime_test.txt"),
+            Intent::Write,
+            Links::Remain,
+            Path::new("/"),
+        )?;
+        vfs.commit(&res.mutations)?;
+
+        let upper_file = up.path().join("mtime_test.txt");
+        assert!(upper_file.exists(), "Upper file should exist after copy-up");
+
+        // BUG: fs::copy does not preserve file timestamps.
+        // The CopyUp handler should apply the captured metadata.
+        let upper_mtime = upper_file.metadata()?.modified()?;
+        assert_eq!(
+            upper_mtime, lower_mtime,
+            "Copy-up should preserve source file mtime (upper={:?}, lower={:?})",
+            upper_mtime, lower_mtime,
+        );
+
+        Ok(())
+    }
+}

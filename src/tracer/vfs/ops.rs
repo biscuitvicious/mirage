@@ -1,7 +1,7 @@
 use std::{
-    fs::{self, File, OpenOptions, create_dir, read_dir, remove_file},
+    fs::{self, File, OpenOptions, Permissions, create_dir, read_dir, remove_file},
     io,
-    os::unix::fs::MetadataExt,
+    os::unix::fs::{MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
 };
 
@@ -59,6 +59,27 @@ impl VFS {
                                 std::os::unix::fs::symlink(target, staging_path)?;
                             } else {
                                 fs::copy(from, staging_path)?;
+
+                                // Preserve file permissions from the source.
+                                // fs::copy may not apply them correctly on
+                                // all platforms (e.g. Android/bionic).
+                                fs::set_permissions(
+                                    staging_path,
+                                    Permissions::from_mode(*metadata_mode & 0o7777),
+                                )?;
+
+                                // Preserve file timestamps from the source.
+                                // fs::copy always sets current time.
+                                if let Ok(source_meta) = fs::metadata(from) {
+                                    let accessed = source_meta.accessed()?;
+                                    let modified = source_meta.modified()?;
+                                    let times = fs::FileTimes::new()
+                                        .set_accessed(accessed)
+                                        .set_modified(modified);
+                                    if let Ok(f) = OpenOptions::new().write(true).open(staging_path) {
+                                        let _ = f.set_times(times);
+                                    }
+                                }
                             }
                             Ok(())
                         },

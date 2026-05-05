@@ -164,8 +164,8 @@ impl Bootstrap {
 
         let resolved_workdir = vfs
             .resolve(&workdir, Intent::Read, Links::Remain, &workdir)
-            .with_context(|| format!("Failed to resolve workdir {:?}", workdir))?
-            .host_path;
+            .map(|r| r.host_path)
+            .unwrap_or_else(|_| workdir.clone());
 
         let resolved_command = &vfs
             .resolve(
