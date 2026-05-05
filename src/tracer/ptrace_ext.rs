@@ -6,7 +6,10 @@ use nix::{errno::Errno, sys::signal::Signal, unistd::Pid};
 #[cfg(all(target_arch = "x86_64", not(target_os = "android")))]
 pub use nix::sys::ptrace::{interrupt, seize};
 
-#[cfg(any(target_arch = "aarch64", all(target_arch = "x86_64", target_os = "android")))]
+#[cfg(any(
+    target_arch = "aarch64",
+    all(target_arch = "x86_64", target_os = "android")
+))]
 mod custom_ptrace {
     use super::*;
 
@@ -51,7 +54,10 @@ mod custom_ptrace {
     }
 }
 
-#[cfg(any(target_arch = "aarch64", all(target_arch = "x86_64", target_os = "android")))]
+#[cfg(any(
+    target_arch = "aarch64",
+    all(target_arch = "x86_64", target_os = "android")
+))]
 pub use custom_ptrace::*;
 
 #[cfg(target_os = "android")]

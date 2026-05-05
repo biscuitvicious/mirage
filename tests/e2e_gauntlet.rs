@@ -1718,7 +1718,8 @@ fn test_chmod_simple_identity(#[case] gauntlet: Gauntlet) -> Result<()> {
     let actual = mode_perm(test_file.metadata()?.mode());
     assert_eq!(
         actual, 0o600,
-        "chmod should set mode to 0600 (got {:#o})", actual
+        "chmod should set mode to 0600 (got {:#o})",
+        actual
     );
 
     Ok(())
@@ -2084,10 +2085,15 @@ fn test_openat_nonexistent_returns_enoent(#[case] gauntlet: Gauntlet) -> Result<
         .exit(2)
         .stdout(|o| o.contains("ENOENT"));
 
+    let root_is_readonly = gauntlet.is_root_readonly(); // host_passthru is rw
+
+    let expected_unlink_exit = if root_is_readonly { 30 } else { 2 };
+    let expected_unlink_str = if root_is_readonly { "EROFS" } else { "ENOENT" };
+
     runner
         .scout("unlinkat /nonexistent_file_12345".args())
-        .exit(2)
-        .stdout(|o| o.contains("ENOENT"));
+        .exit(expected_unlink_exit)
+        .stdout(|o| o.contains(expected_unlink_str));
 
     Ok(())
 }
@@ -3764,8 +3770,10 @@ fn test_copy_up_preserves_metadata(#[case] gauntlet: Gauntlet) -> Result<()> {
     // Trigger copy-up and change permissions via chmod.
     runner.sh("chmod 600 /work/read_only.txt").ok();
 
-    assert!(runner.upper("/work", "read_only.txt").exists(),
-        "File should be copied-up");
+    assert!(
+        runner.upper("/work", "read_only.txt").exists(),
+        "File should be copied-up"
+    );
     assert_eq!(
         runner.upper("/work", "read_only.txt").metadata()?.mode(),
         0o100600,

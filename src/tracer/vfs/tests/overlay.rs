@@ -1,8 +1,12 @@
-use super::super::*;
-use std::fs::{self};
-use std::io;
-use std::path::{Path, PathBuf};
+use std::{
+    fs::{self},
+    io,
+    path::{Path, PathBuf},
+};
+
 use tempfile::TempDir;
+
+use super::super::*;
 
 #[test]
 fn test_vfs_delta_root() -> io::Result<()> {
@@ -12,14 +16,14 @@ fn test_vfs_delta_root() -> io::Result<()> {
 
     fs::write(jail.path().join("existing.txt"), "jail")?;
     vfs.add_mount(
-        jail.path().to_path_buf(),
         PathBuf::from("/"),
+        jail.path().to_path_buf(),
         MountMode::ReadOnly,
         None,
     );
     vfs.add_mount(
-        delta.path().to_path_buf(),
         PathBuf::from("/"),
+        delta.path().to_path_buf(),
         MountMode::ReadWrite,
         None,
     );
@@ -27,8 +31,8 @@ fn test_vfs_delta_root() -> io::Result<()> {
     // 1. Read existing from jail
     let res = vfs.resolve(
         Path::new("/existing.txt"),
-        FsOp::Read,
-        Symlinks::Leave,
+        Intent::Read,
+        Links::Remain,
         Path::new("/"),
     )?;
     assert_eq!(res.host_path, jail.path().join("existing.txt"));
@@ -36,20 +40,22 @@ fn test_vfs_delta_root() -> io::Result<()> {
     // 2. Write (Copy-up) to delta
     let res_w = vfs.resolve(
         Path::new("/existing.txt"),
-        FsOp::Write,
-        Symlinks::Leave,
+        Intent::Write,
+        Links::Remain,
         Path::new("/"),
     )?;
+    vfs.commit(&res_w.mutations)?;
     assert_eq!(res_w.host_path, delta.path().join("existing.txt"));
     assert!(delta.path().join("existing.txt").exists());
 
     // 3. New file in delta
     let res_new = vfs.resolve(
         Path::new("/new.txt"),
-        FsOp::Write,
-        Symlinks::Leave,
+        Intent::Write,
+        Links::Remain,
         Path::new("/"),
     )?;
+    vfs.commit(&res_new.mutations)?;
     assert_eq!(res_new.host_path, delta.path().join("new.txt"));
 
     Ok(())
@@ -62,14 +68,14 @@ fn test_vfs_nested_ro_rw() -> io::Result<()> {
     let sub = TempDir::new()?;
 
     vfs.add_mount(
-        low.path().to_path_buf(),
         PathBuf::from("/work"),
+        low.path().to_path_buf(),
         MountMode::ReadOnly,
         None,
     );
     vfs.add_mount(
-        sub.path().to_path_buf(),
         PathBuf::from("/work/sub"),
+        sub.path().to_path_buf(),
         MountMode::ReadWrite,
         None,
     );
@@ -77,16 +83,16 @@ fn test_vfs_nested_ro_rw() -> io::Result<()> {
     // 1. Read from RO parent
     let res1 = vfs.resolve(
         Path::new("/work/base.txt"),
-        FsOp::Read,
-        Symlinks::Leave,
+        Intent::Read,
+        Links::Remain,
         Path::new("/"),
     )?;
     assert_eq!(res1.host_path, low.path().join("base.txt"));
 
     let res_fail = vfs.resolve(
         Path::new("/work/new.txt"),
-        FsOp::Write,
-        Symlinks::Leave,
+        Intent::Write,
+        Links::Remain,
         Path::new("/"),
     );
     assert!(res_fail.is_err()); // Parent is RO
@@ -94,10 +100,11 @@ fn test_vfs_nested_ro_rw() -> io::Result<()> {
     // 2. Write to RW child
     let res2 = vfs.resolve(
         Path::new("/work/sub/new.txt"),
-        FsOp::Write,
-        Symlinks::Leave,
+        Intent::Write,
+        Links::Remain,
         Path::new("/"),
     )?;
+    vfs.commit(&res2.mutations)?;
     assert_eq!(res2.host_path, sub.path().join("new.txt"));
 
     Ok(())
@@ -114,20 +121,20 @@ fn test_vfs_multi_lower_overlay() -> io::Result<()> {
     fs::write(low2.path().join("f2.txt"), "2")?;
 
     vfs.add_mount(
+        PathBuf::from("/work"),
         low1.path().to_path_buf(),
-        PathBuf::from("/work"),
         MountMode::ReadOnly,
         None,
     );
     vfs.add_mount(
+        PathBuf::from("/work"),
         low2.path().to_path_buf(),
-        PathBuf::from("/work"),
         MountMode::ReadOnly,
         None,
     );
     vfs.add_mount(
-        up.path().to_path_buf(),
         PathBuf::from("/work"),
+        up.path().to_path_buf(),
         MountMode::ReadWrite,
         None,
     );
@@ -135,16 +142,16 @@ fn test_vfs_multi_lower_overlay() -> io::Result<()> {
     // Should see both files (low1 has priority if same name, but here distinct)
     let res1 = vfs.resolve(
         Path::new("/work/f1.txt"),
-        FsOp::Read,
-        Symlinks::Leave,
+        Intent::Read,
+        Links::Remain,
         Path::new("/"),
     )?;
     assert_eq!(res1.host_path, low1.path().join("f1.txt"));
 
     let res2 = vfs.resolve(
         Path::new("/work/f2.txt"),
-        FsOp::Read,
-        Symlinks::Leave,
+        Intent::Read,
+        Links::Remain,
         Path::new("/"),
     )?;
     assert_eq!(res2.host_path, low2.path().join("f2.txt"));
@@ -152,10 +159,11 @@ fn test_vfs_multi_lower_overlay() -> io::Result<()> {
     // Copy up of f2 should go to up
     let res_up = vfs.resolve(
         Path::new("/work/f2.txt"),
-        FsOp::Write,
-        Symlinks::Leave,
+        Intent::Write,
+        Links::Remain,
         Path::new("/"),
     )?;
+    vfs.commit(&res_up.mutations)?;
     assert_eq!(res_up.host_path, up.path().join("f2.txt"));
 
     Ok(())
@@ -171,30 +179,31 @@ fn test_vfs_atomic_copy_up_wk() -> io::Result<()> {
     fs::write(low.path().join("big.txt"), "data")?;
 
     vfs.add_mount(
-        low.path().to_path_buf(),
         PathBuf::from("/work"),
+        low.path().to_path_buf(),
         MountMode::ReadOnly,
         None,
     );
     vfs.add_mount(
-        up.path().to_path_buf(),
         PathBuf::from("/work"),
+        up.path().to_path_buf(),
         MountMode::ReadWrite,
         None,
     );
     vfs.add_mount(
-        wk.path().to_path_buf(),
         PathBuf::from("/work"),
+        wk.path().to_path_buf(),
         MountMode::WorkDir,
         None,
     );
 
     let res = vfs.resolve(
         Path::new("/work/big.txt"),
-        FsOp::Write,
-        Symlinks::Leave,
+        Intent::Write,
+        Links::Remain,
         Path::new("/"),
     )?;
+    vfs.commit(&res.mutations)?;
     assert_eq!(res.host_path, up.path().join("big.txt"));
 
     Ok(())
@@ -208,14 +217,14 @@ fn test_vfs_scenario_whiteout() -> io::Result<()> {
 
     fs::write(low.path().join("dead.txt"), "ghost")?;
     vfs.add_mount(
-        low.path().to_path_buf(),
         PathBuf::from("/work"),
+        low.path().to_path_buf(),
         MountMode::ReadOnly,
         None,
     );
     vfs.add_mount(
-        up.path().to_path_buf(),
         PathBuf::from("/work"),
+        up.path().to_path_buf(),
         MountMode::ReadWrite,
         None,
     );
@@ -223,18 +232,19 @@ fn test_vfs_scenario_whiteout() -> io::Result<()> {
     // 1. Delete the file
     let res = vfs.resolve(
         Path::new("/work/dead.txt"),
-        FsOp::Delete,
-        Symlinks::Leave,
+        Intent::Delete,
+        Links::Remain,
         Path::new("/"),
     )?;
+    vfs.commit(&res.mutations)?;
     assert!(res.suppress_syscall);
     assert!(up.path().join(".wh.dead.txt").exists());
 
     // 2. Read should now fail
     let res_read = vfs.resolve(
         Path::new("/work/dead.txt"),
-        FsOp::Read,
-        Symlinks::Leave,
+        Intent::Read,
+        Links::Remain,
         Path::new("/"),
     );
     assert!(res_read.is_err());
@@ -254,14 +264,14 @@ fn test_vfs_atomic_copy_up_no_wk() -> io::Result<()> {
 
     fs::write(low.path().join("base.txt"), "data")?;
     vfs.add_mount(
-        low.path().to_path_buf(),
         PathBuf::from("/work"),
+        low.path().to_path_buf(),
         MountMode::ReadOnly,
         None,
     );
     vfs.add_mount(
-        up.path().to_path_buf(),
         PathBuf::from("/work"),
+        up.path().to_path_buf(),
         MountMode::ReadWrite,
         None,
     );
@@ -269,10 +279,11 @@ fn test_vfs_atomic_copy_up_no_wk() -> io::Result<()> {
     // This should trigger the "sister-file" logic because no 'wk' is mounted
     let res = vfs.resolve(
         Path::new("/work/base.txt"),
-        FsOp::Write,
-        Symlinks::Leave,
+        Intent::Write,
+        Links::Remain,
         Path::new("/"),
     )?;
+    vfs.commit(&res.mutations)?;
     assert_eq!(res.host_path, up.path().join("base.txt"));
     assert!(up.path().join("base.txt").exists());
 
@@ -291,14 +302,14 @@ fn test_vfs_deep_nested_whiteout() -> io::Result<()> {
     fs::write(deep_path.join("file.txt"), "hidden")?;
 
     vfs.add_mount(
-        low.path().to_path_buf(),
         PathBuf::from("/work"),
+        low.path().to_path_buf(),
         MountMode::ReadOnly,
         None,
     );
     vfs.add_mount(
-        up.path().to_path_buf(),
         PathBuf::from("/work"),
+        up.path().to_path_buf(),
         MountMode::ReadWrite,
         None,
     );
@@ -307,18 +318,20 @@ fn test_vfs_deep_nested_whiteout() -> io::Result<()> {
     // This simulates: 'rm -rf /work/a/b'
     let res_del = vfs.resolve(
         Path::new("/work/a/b"),
-        FsOp::Delete,
-        Symlinks::Leave,
+        Intent::Delete,
+        Links::Remain,
         Path::new("/"),
     )?;
+    vfs.commit(&res_del.mutations)?;
     assert!(res_del.suppress_syscall);
     assert!(up.path().join("a/.wh.b").exists());
 
-    // 3. Resolve the deep file. It should return NotFound because 'b' is whited out.
+    // 3. Resolve the deep file. It should return NotFound because 'b' is whited
+    //    out.
     let res_file = vfs.resolve(
         Path::new("/work/a/b/c/file.txt"),
-        FsOp::Read,
-        Symlinks::Leave,
+        Intent::Read,
+        Links::Remain,
         Path::new("/"),
     );
     assert!(res_file.is_err());
@@ -340,34 +353,36 @@ fn test_vfs_whiteout_resurrection() -> io::Result<()> {
 
     fs::write(low.path().join("ghost.txt"), "I am old")?;
     vfs.add_mount(
-        low.path().to_path_buf(),
         PathBuf::from("/work"),
+        low.path().to_path_buf(),
         MountMode::ReadOnly,
         None,
     );
     vfs.add_mount(
-        up.path().to_path_buf(),
         PathBuf::from("/work"),
+        up.path().to_path_buf(),
         MountMode::ReadWrite,
         None,
     );
 
     // 1. Delete it
-    vfs.resolve(
+    let res_del = vfs.resolve(
         Path::new("/work/ghost.txt"),
-        FsOp::Delete,
-        Symlinks::Leave,
+        Intent::Delete,
+        Links::Remain,
         Path::new("/"),
     )?;
+    vfs.commit(&res_del.mutations)?;
     assert!(up.path().join(".wh.ghost.txt").exists());
 
     // 2. Resurrection: open for Write
     let res = vfs.resolve(
         Path::new("/work/ghost.txt"),
-        FsOp::Write,
-        Symlinks::Leave,
+        Intent::Write,
+        Links::Remain,
         Path::new("/"),
     )?;
+    vfs.commit(&res.mutations)?;
 
     // 3. Marker should be gone
     assert!(
@@ -391,14 +406,14 @@ fn test_vfs_recursive_directory_rename() -> io::Result<()> {
     fs::write(src_dir.join("b.txt"), "B")?;
 
     vfs.add_mount(
-        low.path().to_path_buf(),
         PathBuf::from("/work"),
+        low.path().to_path_buf(),
         MountMode::ReadOnly,
         None,
     );
     vfs.add_mount(
-        up.path().to_path_buf(),
         PathBuf::from("/work"),
+        up.path().to_path_buf(),
         MountMode::ReadWrite,
         None,
     );
@@ -434,34 +449,36 @@ fn test_vfs_opaque_directory_resurrection() -> io::Result<()> {
     fs::write(lower_dir.join("ghost.txt"), "I should disappear")?;
 
     vfs.add_mount(
-        low.path().to_path_buf(),
         PathBuf::from("/work"),
+        low.path().to_path_buf(),
         MountMode::ReadOnly,
         None,
     );
     vfs.add_mount(
-        up.path().to_path_buf(),
         PathBuf::from("/work"),
+        up.path().to_path_buf(),
         MountMode::ReadWrite,
         None,
     );
 
     // 2. Delete 'dir' (creates whiteout)
-    vfs.resolve(
+    let res_del = vfs.resolve(
         Path::new("/work/dir"),
-        FsOp::Delete,
-        Symlinks::Leave,
+        Intent::Delete,
+        Links::Remain,
         Path::new("/"),
     )?;
+    vfs.commit(&res_del.mutations)?;
     assert!(up.path().join(".wh.dir").exists());
 
     // 3. Recreate 'dir' (should resolve whiteout -> create opaque dir)
-    vfs.resolve(
+    let res_mkdir = vfs.resolve(
         Path::new("/work/dir"),
-        FsOp::Mkdir,
-        Symlinks::Leave,
+        Intent::Mkdir,
+        Links::Remain,
         Path::new("/"),
     )?;
+    vfs.commit(&res_mkdir.mutations)?;
 
     // 4. Verify Opaque Marker exists
     assert!(
@@ -502,14 +519,14 @@ fn test_vfs_readdir_opaque_clearing() -> io::Result<()> {
     fs::write(up.path().join("file3"), "3")?;
 
     vfs.add_mount(
-        low.path().to_path_buf(),
         PathBuf::from("/work"),
+        low.path().to_path_buf(),
         MountMode::ReadOnly,
         None,
     );
     vfs.add_mount(
-        up.path().to_path_buf(),
         PathBuf::from("/work"),
+        up.path().to_path_buf(),
         MountMode::ReadWrite,
         None,
     );
@@ -536,50 +553,56 @@ fn test_vfs_resolve_resurrection_file_vs_dir() -> io::Result<()> {
     fs::create_dir(low.path().join("dir"))?;
 
     vfs.add_mount(
-        low.path().to_path_buf(),
         PathBuf::from("/work"),
+        low.path().to_path_buf(),
         MountMode::ReadOnly,
         None,
     );
     vfs.add_mount(
-        up.path().to_path_buf(),
         PathBuf::from("/work"),
+        up.path().to_path_buf(),
         MountMode::ReadWrite,
         None,
     );
 
     // 1. Whiteout the file, then Mkdir it
-    vfs.resolve(
+    let res_del_f = vfs.resolve(
         Path::new("/work/file"),
-        FsOp::Delete,
-        Symlinks::Leave,
+        Intent::Delete,
+        Links::Remain,
         Path::new("/"),
     )?;
+    vfs.commit(&res_del_f.mutations)?;
     assert!(up.path().join(".wh.file").exists());
-    vfs.resolve(
+
+    let res_mkdir_f = vfs.resolve(
         Path::new("/work/file"),
-        FsOp::Mkdir,
-        Symlinks::Leave,
+        Intent::Mkdir,
+        Links::Remain,
         Path::new("/"),
     )?;
+    vfs.commit(&res_mkdir_f.mutations)?;
     assert!(up.path().join("file").is_dir());
     assert!(up.path().join("file/.wh..wh..opq").exists());
     assert!(!up.path().join(".wh.file").exists());
 
     // 2. Whiteout the dir, then Write to it
-    vfs.resolve(
+    let res_del_d = vfs.resolve(
         Path::new("/work/dir"),
-        FsOp::Delete,
-        Symlinks::Leave,
+        Intent::Delete,
+        Links::Remain,
         Path::new("/"),
     )?;
+    vfs.commit(&res_del_d.mutations)?;
     assert!(up.path().join(".wh.dir").exists());
-    vfs.resolve(
+
+    let res_write_d = vfs.resolve(
         Path::new("/work/dir"),
-        FsOp::Write,
-        Symlinks::Leave,
+        Intent::Write,
+        Links::Remain,
         Path::new("/"),
     )?;
+    vfs.commit(&res_write_d.mutations)?;
     assert!(up.path().join("dir").is_file());
     assert!(!up.path().join(".wh.dir").exists());
 
@@ -594,16 +617,16 @@ fn test_vfs_rmdir_virtual_internal_cleanup() -> io::Result<()> {
 
     // Add a read-only lower layer with the directory (so whiteout is needed)
     vfs.add_mount(
-        lo.path().to_path_buf(),
         PathBuf::from("/work"),
+        lo.path().to_path_buf(),
         MountMode::ReadOnly,
         None,
     );
 
     // Add read-only upper layer that will receive modifications
     vfs.add_mount(
-        up.path().to_path_buf(),
         PathBuf::from("/work"),
+        up.path().to_path_buf(),
         MountMode::ReadWrite,
         None,
     );
@@ -636,28 +659,28 @@ fn test_rmdir_virtual_deepest_match() -> io::Result<()> {
 
     // Lower (read-only) mounts - these contain the original directories
     vfs.add_mount(
-        outer_lower.path().to_path_buf(),
         PathBuf::from("/work"),
+        outer_lower.path().to_path_buf(),
         MountMode::ReadOnly,
         None,
     );
     vfs.add_mount(
-        inner_lower.path().to_path_buf(),
         PathBuf::from("/work/inner"),
+        inner_lower.path().to_path_buf(),
         MountMode::ReadOnly,
         None,
     );
 
     // Upper (read-write) mounts - these receive modifications
     vfs.add_mount(
-        outer_upper.path().to_path_buf(),
         PathBuf::from("/work"),
+        outer_upper.path().to_path_buf(),
         MountMode::ReadWrite,
         None,
     );
     vfs.add_mount(
-        inner_upper.path().to_path_buf(),
         PathBuf::from("/work/inner"),
+        inner_upper.path().to_path_buf(),
         MountMode::ReadWrite,
         None,
     );
@@ -694,28 +717,28 @@ fn test_vfs_nested_mounts_deep() -> io::Result<()> {
 
     // Mount at /work (overlay)
     vfs.add_mount(
-        lower1.path().to_path_buf(),
         PathBuf::from("/work"),
+        lower1.path().to_path_buf(),
         MountMode::ReadOnly,
         None,
     );
     vfs.add_mount(
-        upper1.path().to_path_buf(),
         PathBuf::from("/work"),
+        upper1.path().to_path_buf(),
         MountMode::ReadWrite,
         None,
     );
 
     // Mount at /work/outer/inner (overlay)
     vfs.add_mount(
-        lower2.path().to_path_buf(),
         PathBuf::from("/work/outer/inner"),
+        lower2.path().to_path_buf(),
         MountMode::ReadOnly,
         None,
     );
     vfs.add_mount(
-        upper2.path().to_path_buf(),
         PathBuf::from("/work/outer/inner"),
+        upper2.path().to_path_buf(),
         MountMode::ReadWrite,
         None,
     );
@@ -723,8 +746,8 @@ fn test_vfs_nested_mounts_deep() -> io::Result<()> {
     // Resolve /work/outer/inner/file.txt - should use inner mount
     let res = vfs.resolve(
         Path::new("/work/outer/inner/file.txt"),
-        FsOp::Read,
-        Symlinks::Leave,
+        Intent::Read,
+        Links::Remain,
         Path::new("/"),
     )?;
     assert!(res.is_mount_transformed, "Should be mount transformed");

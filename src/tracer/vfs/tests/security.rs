@@ -1,8 +1,11 @@
 use super::super::*;
 
-use std::fs::{self, File};
-use std::io;
-use std::path::{Path, PathBuf};
+use std::{
+    fs::{self, File},
+    io,
+    path::{Path, PathBuf},
+};
+
 use tempfile::TempDir;
 
 use util::mem::word_align;
@@ -14,8 +17,8 @@ fn test_vfs_file_binding_safety() -> io::Result<()> {
     let host_file = tmp.path().join("file.txt");
     File::create(&host_file)?;
     vfs.add_mount(
-        host_file.clone(),
         PathBuf::from("/passwd"),
+        host_file.clone(),
         MountMode::ReadOnly,
         None,
     );
@@ -23,8 +26,8 @@ fn test_vfs_file_binding_safety() -> io::Result<()> {
     // Exact match
     let res = vfs.resolve(
         Path::new("/passwd"),
-        FsOp::Read,
-        Symlinks::Leave,
+        Intent::Read,
+        Links::Remain,
         Path::new("/"),
     )?;
     assert_eq!(res.host_path, host_file);
@@ -32,8 +35,8 @@ fn test_vfs_file_binding_safety() -> io::Result<()> {
     // Sub-path should fail
     let res_sub = vfs.resolve(
         Path::new("/passwd/shadow"),
-        FsOp::Read,
-        Symlinks::Leave,
+        Intent::Read,
+        Links::Remain,
         Path::new("/"),
     );
     assert!(res_sub.is_err());
@@ -48,20 +51,20 @@ fn test_destructo_long_name_overflow() -> io::Result<()> {
     let upper = TempDir::new()?;
 
     vfs.add_mount(
-        jail.path().to_path_buf(),
         PathBuf::from("/"),
+        jail.path().to_path_buf(),
         MountMode::ReadOnly,
         None,
     );
     vfs.add_mount(
+        PathBuf::from("/work"),
         lower.path().to_path_buf(),
-        PathBuf::from("/work"),
         MountMode::ReadOnly,
         None,
     );
     vfs.add_mount(
-        upper.path().to_path_buf(),
         PathBuf::from("/work"),
+        upper.path().to_path_buf(),
         MountMode::ReadWrite,
         None,
     );
@@ -102,20 +105,20 @@ fn test_destructo_buffer_torture_too_small() -> io::Result<()> {
     let upper = TempDir::new()?;
 
     vfs.add_mount(
-        jail.path().to_path_buf(),
         PathBuf::from("/"),
+        jail.path().to_path_buf(),
         MountMode::ReadOnly,
         None,
     );
     vfs.add_mount(
+        PathBuf::from("/work"),
         lower.path().to_path_buf(),
-        PathBuf::from("/work"),
         MountMode::ReadOnly,
         None,
     );
     vfs.add_mount(
-        upper.path().to_path_buf(),
         PathBuf::from("/work"),
+        upper.path().to_path_buf(),
         MountMode::ReadWrite,
         None,
     );
@@ -144,20 +147,20 @@ fn test_destructo_symlink_wormhole() -> io::Result<()> {
     let upper = TempDir::new()?;
 
     vfs.add_mount(
-        jail.path().to_path_buf(),
         PathBuf::from("/"),
+        jail.path().to_path_buf(),
         MountMode::ReadOnly,
         None,
     );
     vfs.add_mount(
+        PathBuf::from("/work"),
         lower.path().to_path_buf(),
-        PathBuf::from("/work"),
         MountMode::ReadOnly,
         None,
     );
     vfs.add_mount(
-        upper.path().to_path_buf(),
         PathBuf::from("/work"),
+        upper.path().to_path_buf(),
         MountMode::ReadWrite,
         None,
     );
@@ -171,17 +174,19 @@ fn test_destructo_symlink_wormhole() -> io::Result<()> {
     }
 
     // resolve should NOT return /etc/passwd on the host.
-    // It should resolve iteratively: /work/escape -> /etc/passwd (guest) -> jail/etc/passwd (host)
+    // It should resolve iteratively: /work/escape -> /etc/passwd (guest) ->
+    // jail/etc/passwd (host)
     let res = vfs.resolve(
         Path::new("/work/escape"),
-        FsOp::Read,
-        Symlinks::Follow,
+        Intent::Read,
+        Links::Follow,
         Path::new("/"),
     )?;
 
     // Since we mounted 'jail' at '/', it should map to jail/etc/passwd
     let expected = jail.path().join("etc/passwd");
-    // Note: 'expected' won't exist physically unless we create it, so we check path string logic.
+    // Note: 'expected' won't exist physically unless we create it, so we check path
+    // string logic.
     assert_eq!(
         res.host_path, expected,
         "WORMHOLE DETECTED! Resovled path escaped jail: {:?}",
@@ -197,14 +202,14 @@ fn test_destructo_infinite_symlink_loop() -> io::Result<()> {
     let lower = TempDir::new()?;
 
     vfs.add_mount(
-        jail.path().to_path_buf(),
         PathBuf::from("/"),
+        jail.path().to_path_buf(),
         MountMode::ReadOnly,
         None,
     );
     vfs.add_mount(
-        lower.path().to_path_buf(),
         PathBuf::from("/work"),
+        lower.path().to_path_buf(),
         MountMode::ReadOnly,
         None,
     );
@@ -219,8 +224,8 @@ fn test_destructo_infinite_symlink_loop() -> io::Result<()> {
     // Wait, loop limit is 40.
     let res = vfs.resolve(
         Path::new("/work/a"),
-        FsOp::Read,
-        Symlinks::Follow,
+        Intent::Read,
+        Links::Follow,
         Path::new("/"),
     );
     assert!(
@@ -248,14 +253,14 @@ fn test_destructo_null_byte_injection() -> io::Result<()> {
     let lower = TempDir::new()?;
 
     vfs.add_mount(
-        jail.path().to_path_buf(),
         PathBuf::from("/"),
+        jail.path().to_path_buf(),
         MountMode::ReadOnly,
         None,
     );
     vfs.add_mount(
-        lower.path().to_path_buf(),
         PathBuf::from("/work"),
+        lower.path().to_path_buf(),
         MountMode::ReadOnly,
         None,
     );
@@ -263,7 +268,7 @@ fn test_destructo_null_byte_injection() -> io::Result<()> {
     // Rust Path handles null bytes but OS might not.
     // Our resolve shouldn't choke or let it pass if unsafe.
     let evil_path = Path::new("/work/base.txt\0/etc/passwd");
-    let res = vfs.resolve(evil_path, FsOp::Read, Symlinks::Follow, Path::new("/"));
+    let res = vfs.resolve(evil_path, Intent::Read, Links::Follow, Path::new("/"));
 
     if let Ok(r) = res {
         // If it resolved, it better be inside the jail
@@ -282,8 +287,8 @@ fn test_destructo_depth_charge() -> io::Result<()> {
     let jail = TempDir::new()?;
 
     vfs.add_mount(
-        jail.path().to_path_buf(),
         PathBuf::from("/"),
+        jail.path().to_path_buf(),
         MountMode::ReadOnly,
         None,
     );
@@ -298,7 +303,7 @@ fn test_destructo_depth_charge() -> io::Result<()> {
         fs::create_dir(&host_deep)?;
     }
 
-    let res = vfs.resolve(&deep_path, FsOp::Read, Symlinks::Follow, Path::new("/"));
+    let res = vfs.resolve(&deep_path, Intent::Read, Links::Follow, Path::new("/"));
     assert!(
         res.is_ok(),
         "Iterative VFS should handle deep paths without crashing"
@@ -314,22 +319,23 @@ fn test_vfs_rename_ro_security() -> io::Result<()> {
 
     // Source is in a RO mount
     vfs.add_mount(
-        jail.path().to_path_buf(),
         PathBuf::from("/"),
+        jail.path().to_path_buf(),
         MountMode::ReadOnly,
         None,
     );
     // Target is ALSO in a RO mount
     vfs.add_mount(
-        work.path().to_path_buf(),
         PathBuf::from("/work"),
+        work.path().to_path_buf(),
         MountMode::ReadOnly,
         None,
     );
 
     fs::write(jail.path().join("src.txt"), "hello")?;
 
-    // This should fail because the target resolves to a RO mount with no upper layer
+    // This should fail because the target resolves to a RO mount with no upper
+    // layer
     let res = vfs.rename(
         Path::new("/"),
         Path::new("/src.txt"),
@@ -350,8 +356,8 @@ fn test_malicious_jailbreak_parent_dir() -> io::Result<()> {
     let mut vfs = VFS::default();
     let jail = TempDir::new()?;
     vfs.add_mount(
-        jail.path().to_path_buf(),
         PathBuf::from("/"),
+        jail.path().to_path_buf(),
         MountMode::ReadOnly,
         None,
     );
@@ -359,8 +365,8 @@ fn test_malicious_jailbreak_parent_dir() -> io::Result<()> {
     // Attempt to escape to host /etc (which exists on most systems)
     let res = vfs.resolve(
         Path::new("/../../../../../../../../../../etc"),
-        FsOp::Read,
-        Symlinks::Follow,
+        Intent::Read,
+        Links::Follow,
         Path::new("/"),
     )?;
 
@@ -378,8 +384,8 @@ fn test_malicious_symlink_wormhole() -> io::Result<()> {
     let mut vfs = VFS::default();
     let jail = TempDir::new()?;
     vfs.add_mount(
-        jail.path().to_path_buf(),
         PathBuf::from("/"),
+        jail.path().to_path_buf(),
         MountMode::ReadOnly,
         None,
     );
@@ -392,8 +398,8 @@ fn test_malicious_symlink_wormhole() -> io::Result<()> {
     // Resolve the link through the VFS
     let res = vfs.resolve(
         Path::new("/evil_link"),
-        FsOp::Read,
-        Symlinks::Follow,
+        Intent::Read,
+        Links::Follow,
         Path::new("/"),
     )?;
 
@@ -412,8 +418,8 @@ fn test_destructo_symlink_depth_limit() -> io::Result<()> {
     let mut vfs = VFS::default();
     let jail = TempDir::new()?;
     vfs.add_mount(
-        jail.path().to_path_buf(),
         PathBuf::from("/"),
+        jail.path().to_path_buf(),
         MountMode::ReadWrite,
         None,
     );
@@ -433,8 +439,8 @@ fn test_destructo_symlink_depth_limit() -> io::Result<()> {
 
     let res = vfs.resolve(
         Path::new("/link40"),
-        FsOp::Read,
-        Symlinks::Follow,
+        Intent::Read,
+        Links::Follow,
         Path::new("/"),
     );
     assert!(res.is_err());
@@ -452,8 +458,8 @@ fn test_destructo_path_length_limit() -> io::Result<()> {
     }
     let res = vfs.resolve(
         Path::new(&long_name),
-        FsOp::Read,
-        Symlinks::Follow,
+        Intent::Read,
+        Links::Follow,
         Path::new("/"),
     );
     assert!(res.is_err());

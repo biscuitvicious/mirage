@@ -76,7 +76,8 @@ impl VFS {
                                     let times = fs::FileTimes::new()
                                         .set_accessed(accessed)
                                         .set_modified(modified);
-                                    if let Ok(f) = OpenOptions::new().write(true).open(staging_path) {
+                                    if let Ok(f) = OpenOptions::new().write(true).open(staging_path)
+                                    {
                                         let _ = f.set_times(times);
                                     }
                                 }

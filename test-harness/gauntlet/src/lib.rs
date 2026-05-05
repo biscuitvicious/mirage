@@ -272,6 +272,20 @@ impl Gauntlet {
         }
     }
 
+    pub fn is_root_readonly(&self) -> bool {
+        self.mounts
+            .iter()
+            .find(|m| m.mount_point == Path::new("/"))
+            .map(|m| match &m.implementation {
+                MountImplementation::Identity { mode } => *mode == MountMode::ReadOnly,
+                MountImplementation::Bind { mode, .. } => *mode == MountMode::ReadOnly,
+                MountImplementation::Overlay { layers } => !layers
+                    .iter()
+                    .any(|l| matches!(l.implementation, OverlayLayerImplementation::Upper { .. })),
+            })
+            .unwrap_or(false)
+    }
+
     fn clone_with(&self, mounts: Vec<Mount>) -> Self {
         Self {
             mounts,

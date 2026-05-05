@@ -1,7 +1,11 @@
-use crate::tracer::vfs::{FsOp, MountMode, Symlinks, VFS};
-use std::fs::{self, File};
-use std::path::PathBuf;
+use std::{
+    fs::{self, File},
+    path::PathBuf,
+};
+
 use tempfile::TempDir;
+
+use super::super::*;
 
 #[test]
 fn test_atomic_file_resurrection() {
@@ -21,23 +25,25 @@ fn test_atomic_file_resurrection() {
     File::create(upper.join(".wh.foo")).unwrap();
 
     let mut vfs = VFS::default();
-    vfs.add_mount(lower.clone(), PathBuf::from("/"), MountMode::ReadOnly, None);
+    vfs.add_mount(PathBuf::from("/"), lower.clone(), MountMode::ReadOnly, None);
     vfs.add_mount(
-        upper.clone(),
         PathBuf::from("/"),
+        upper.clone(),
         MountMode::ReadWrite,
         None,
     );
-    vfs.add_mount(work.clone(), PathBuf::from("/"), MountMode::WorkDir, None);
+    vfs.add_mount(PathBuf::from("/"), work.clone(), MountMode::WorkDir, None);
 
     // Resolve with Write (should trigger resurrection)
-    vfs.resolve(
-        std::path::Path::new("/foo"),
-        FsOp::Write,
-        Symlinks::Follow,
-        std::path::Path::new("/"),
-    )
-    .unwrap();
+    let res = vfs
+        .resolve(
+            std::path::Path::new("/foo"),
+            Intent::Write,
+            Links::Follow,
+            std::path::Path::new("/"),
+        )
+        .unwrap();
+    vfs.commit(&res.mutations).unwrap();
 
     // Verify whiteout is gone
     assert!(!upper.join(".wh.foo").exists());

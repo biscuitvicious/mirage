@@ -7,12 +7,13 @@ use std::{
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
 };
+
 use tracing::{Level, debug, instrument, trace, warn};
 
-use crate::tracer::vfs::cache::{CacheKey, ResolutionFingerprint};
-
 use super::{
-    Intent, Links, MountEntry, MountMode, ResolutionResult, VFS, WH_WH_OPQ, sub_path_slice, wh_path,
+    Intent, Links, MountEntry, MountMode, ResolutionResult, VFS, WH_WH_OPQ,
+    cache::{CacheKey, ResolutionFingerprint},
+    sub_path_slice, wh_path,
 };
 
 /// Bundles mutable state threaded through the recursive resolution loop.
@@ -270,12 +271,8 @@ impl VFS {
                 if is_last {
                     return Ok(res);
                 }
-                if res.is_virtual {
-                    continue;
-                }
-                return Err(io::Error::from(io::ErrorKind::NotFound));
+                continue;
             }
-
             ctx.fingerprint.record(&res.host_path);
 
             let file_type = file_type.unwrap();
@@ -589,6 +586,8 @@ impl VFS {
                     ctx.fingerprint.record_with_meta(&next_upper, &meta);
                     if is_last {
                         final_file_type = Some(meta.file_type());
+                    } else if !meta.is_dir() && !meta.file_type().is_symlink() {
+                        return Err(io::Error::from_raw_os_error(libc::ENOTDIR));
                     }
                 }
 
@@ -611,6 +610,13 @@ impl VFS {
                 }
             } else if !next_lower.as_os_str().is_empty() {
                 debug!(?next_lower, "Not in upper, using lower");
+                if !is_last
+                    && !next_lower_meta.as_ref().unwrap().is_dir()
+                    && !next_lower_meta.as_ref().unwrap().file_type().is_symlink()
+                {
+                    return Err(io::Error::from_raw_os_error(libc::ENOTDIR));
+                }
+
                 if upper.is_some() {
                     current_top = next_upper.clone();
                 } else {
@@ -719,32 +725,23 @@ impl VFS {
                     continue;
                 }
 
+                // Path does not exist physically or virtually.
+                // We allow resolving it logically for all intents, returning file_type: None.
                 if is_last {
-                    // Check writability before returning Ok for a new file
-                    if op == Intent::Write
-                        || op == Intent::Mkdir
-                        || op == Intent::CopyUp
-                        || op == Intent::CheckWrite
-                    {
-                        if upper.is_none() {
-                            return Err(io::Error::new(
-                                io::ErrorKind::ReadOnlyFilesystem,
-                                "No writable layer",
-                            ));
-                        }
-
-                        return Ok(ResolutionResult {
-                            mutations: Vec::new(),
-                            guest_path: original_path.to_path_buf(),
-                            host_path: current_top,
-                            suppress_syscall: false,
-                            is_virtual: false,
-                            is_mount_transformed: true, // Mount transformation
-                            file_type: None,
-                        });
+                    // Check writability for mutating intents.
+                    if op != Intent::Read && op.is_write() && upper.is_none() {
+                        return Err(io::Error::new(
+                            io::ErrorKind::ReadOnlyFilesystem,
+                            "No writable layer",
+                        ));
                     }
                 }
-                return Err(io::Error::from(io::ErrorKind::NotFound));
+
+                is_in_lower = false;
+                found_lower_path = PathBuf::new();
+                found_lower_path_meta = None;
+                final_file_type = None;
+                continue;
             }
 
             if !is_last

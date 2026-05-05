@@ -1,8 +1,12 @@
-use crate::tracer::vfs::{FsOp, MountMode, Symlinks, VFS};
-use std::fs::{self, File};
-use std::io::Write;
-use std::path::PathBuf;
+use std::{
+    fs::{self, File},
+    io::Write,
+    path::PathBuf,
+};
+
 use tempfile::TempDir;
+
+use super::super::*;
 
 #[test]
 fn test_resolve_write_idempotency() {
@@ -21,10 +25,10 @@ fn test_resolve_write_idempotency() {
     File::create(upper.join(".wh.foo")).unwrap();
 
     let mut vfs = VFS::default();
-    vfs.add_mount(lower.clone(), PathBuf::from("/"), MountMode::ReadOnly, None);
+    vfs.add_mount(PathBuf::from("/"), lower.clone(), MountMode::ReadOnly, None);
     vfs.add_mount(
-        upper.clone(),
         PathBuf::from("/"),
+        upper.clone(),
         MountMode::ReadWrite,
         None,
     );
@@ -33,11 +37,12 @@ fn test_resolve_write_idempotency() {
     let res1 = vfs
         .resolve(
             std::path::Path::new("/foo"),
-            FsOp::Write,
-            Symlinks::Follow,
+            Intent::Write,
+            Links::Follow,
             std::path::Path::new("/"),
         )
         .unwrap();
+    vfs.commit(&res1.mutations).unwrap();
 
     // Write some content to the resurrected file
     {
@@ -52,8 +57,8 @@ fn test_resolve_write_idempotency() {
     let res2 = vfs
         .resolve(
             std::path::Path::new("/foo"),
-            FsOp::Write,
-            Symlinks::Follow,
+            Intent::Write,
+            Links::Follow,
             std::path::Path::new("/"),
         )
         .unwrap();
