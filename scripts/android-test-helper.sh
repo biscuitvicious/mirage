@@ -44,7 +44,8 @@ fi
 ADB="adb -s $DEVICE_SERIAL"
 STAGING="${MIRAGE_REMOTE_SYNC_DIR:-/tmp/mirage-deploy}"
 
-DEVICE_BASE="/data/local/tmp/mirage-test"
+# Use tmpfs for test files — the data partition is often near-full on emulators.
+DEVICE_BASE="/tmp/mirage-test"
 DEVICE_TMP="$DEVICE_BASE/tmp"
 DEVICE_TESTS="$DEVICE_BASE/tests"
 
@@ -104,7 +105,7 @@ cleanup() {
 
     # Clean up temp dirs from device
     echo "==> Cleaning up device temp dirs..."
-    ssh "$REMOTE_HOST" "$ADB shell rm -rf $DEVICE_TMP/*" 2>/dev/null || true
+    ssh "$REMOTE_HOST" "$ADB shell rm -rf $DEVICE_TMP/* $DEVICE_TESTS/*" 2>/dev/null || true
 
     # Clean up staging dir on remote host
     echo "==> Cleaning up remote staging dir..."
@@ -140,6 +141,8 @@ echo "    test binary -> $STAGING/test-binary"
 
 # --- Push artifacts to device via remote adb ---
 echo "==> Pushing artifacts to device..."
+# Pre-clean: remove old artifacts to avoid ENOSPC on low-space devices
+ssh "$REMOTE_HOST" "$ADB shell rm -rf $DEVICE_BASE" 2>/dev/null || true
 ssh "$REMOTE_HOST" "$ADB shell mkdir -p $DEVICE_TMP $DEVICE_TESTS"
 
 ssh "$REMOTE_HOST" "$ADB push $STAGING/mirage $DEVICE_BASE/mirage"
@@ -155,13 +158,19 @@ echo "==> Running tests on $REMOTE_HOST..."
 echo ""
 
 TEST_ARGS="$*"
+KEEP_ENV="${KEEP_GAUNTLET_TMP:+export KEEP_GAUNTLET_TMP=$KEEP_GAUNTLET_TMP}"
+RUST_LOG_ENV="${RUST_LOG:+export RUST_LOG=$RUST_LOG}"
+RUST_BACKTRACE_ENV="${RUST_BACKTRACE:+export RUST_BACKTRACE=$RUST_BACKTRACE}"
+SECCOMP_ENV="${MIRAGE_SECCOMP:+export MIRAGE_SECCOMP=$MIRAGE_SECCOMP}"
+LOG_FILE_ENV="${MIRAGE_LOG_FILE:+export MIRAGE_LOG_FILE=$MIRAGE_LOG_FILE}"
+
 ssh "$REMOTE_HOST" -tt "$ADB shell '
     export MIRAGE_BASE_DIR=$DEVICE_BASE
     export MIRAGE_TMP_DIR=$DEVICE_TMP
     export MIRAGE_BIN_PATH=$DEVICE_BASE/mirage
     export MIRAGE_SCOUT_PATH=$DEVICE_BASE/scout
     export MIRAGE_ALPINE_TAR_PATH=$DEVICE_BASE/alpine-rootfs.tar.gz
-    ${KEEP_GAUNTLET_TMP:+export KEEP_GAUNTLET_TMP=$KEEP_GAUNTLET_TMP}
+    '"$KEEP_ENV $RUST_LOG_ENV $RUST_BACKTRACE_ENV $SECCOMP_ENV $LOG_FILE_ENV"'
     cd $DEVICE_BASE
     ./tests/test-binary $TEST_ARGS
     exit \$?
