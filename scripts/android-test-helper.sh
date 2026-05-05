@@ -8,10 +8,14 @@
 # from the remote host via SSH. This avoids emulator auth issues
 # (adb root blocked on production builds).
 #
+# After tests complete, preserved Gauntlet temp dirs are synced back
+# to tests/tmp/ on the local machine for debugging.
+#
 # Environment variables:
 #   MIRAGE_REMOTE_HOST      Host running the Android emulator (required)
 #   MIRAGE_DEVICE_SERIAL    adb device serial on the remote host (optional)
 #   MIRAGE_REMOTE_SYNC_DIR  staging dir on remote host (default: /tmp/mirage-deploy)
+#   KEEP_GAUNTLET_TMP       set to preserve all temp dirs (not just failed tests)
 
 set -euo pipefail
 
@@ -71,6 +75,53 @@ if [ ! -f "$ALPINE_SRC" ]; then
     exit 1
 fi
 
+# --- Post-run cleanup & sync (always runs, even on failure) ---
+cleanup() {
+    local exit_code=$?
+
+    # Sync back any preserved Gauntlet temp dirs for diagnostics
+    echo ""
+    echo "==> Syncing preserved temp dirs from device..."
+
+    # Find gauntlet-* dirs on the device (via remote adb)
+    GAUNTLET_DIRS=$(ssh "$REMOTE_HOST" "$ADB shell 'ls $DEVICE_TMP 2>/dev/null | grep gauntlet || true'")
+
+    if [ -n "$GAUNTLET_DIRS" ]; then
+        LOCAL_SYNC="tests/tmp/android-$(date +%Y%m%d-%H%M%S)"
+        mkdir -p "$LOCAL_SYNC"
+
+        for dir in $GAUNTLET_DIRS; do
+            echo "    pulling $dir..."
+            # Pull from device to remote host staging dir, then scp to local
+            ssh "$REMOTE_HOST" "$ADB pull $DEVICE_TMP/$dir $STAGING/$dir" >/dev/null 2>&1 || true
+            scp -qr "$REMOTE_HOST:$STAGING/$dir" "$LOCAL_SYNC/" 2>/dev/null || true
+        done
+
+        echo "    synced to: $LOCAL_SYNC/"
+    else
+        echo "    (no preserved dirs)"
+    fi
+
+    # Clean up temp dirs from device
+    echo "==> Cleaning up device temp dirs..."
+    ssh "$REMOTE_HOST" "$ADB shell rm -rf $DEVICE_TMP/*" 2>/dev/null || true
+
+    # Clean up staging dir on remote host
+    echo "==> Cleaning up remote staging dir..."
+    ssh "$REMOTE_HOST" "rm -rf $STAGING" 2>/dev/null || true
+
+    if [ "$exit_code" -ne 0 ]; then
+        echo ""
+        echo "ERROR: Tests failed with exit code $exit_code"
+    else
+        echo ""
+        echo "==> Test run complete"
+    fi
+
+    exit $exit_code
+}
+trap cleanup EXIT
+
 # --- Sync artifacts to remote host ---
 echo "==> Syncing artifacts to $REMOTE_HOST..."
 ssh "$REMOTE_HOST" "mkdir -p $STAGING"
@@ -110,20 +161,8 @@ ssh "$REMOTE_HOST" -tt "$ADB shell '
     export MIRAGE_BIN_PATH=$DEVICE_BASE/mirage
     export MIRAGE_SCOUT_PATH=$DEVICE_BASE/scout
     export MIRAGE_ALPINE_TAR_PATH=$DEVICE_BASE/alpine-rootfs.tar.gz
+    ${KEEP_GAUNTLET_TMP:+export KEEP_GAUNTLET_TMP=$KEEP_GAUNTLET_TMP}
     cd $DEVICE_BASE
     ./tests/test-binary $TEST_ARGS
     exit \$?
-'" || {
-    EXIT_CODE=$?
-    # Cleanup staging dir on remote
-    ssh "$REMOTE_HOST" "rm -rf $STAGING" 2>/dev/null || true
-    echo ""
-    echo "ERROR: Tests failed with exit code $EXIT_CODE"
-    exit $EXIT_CODE
-}
-
-# --- Cleanup ---
-echo ""
-echo "==> Cleaning up..."
-ssh "$REMOTE_HOST" "rm -rf $STAGING" 2>/dev/null || true
-echo "==> Test run complete"
+'" || true
