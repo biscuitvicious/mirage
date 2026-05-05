@@ -260,4 +260,47 @@ Alpine tests need a rootfs at the path in `Alpine::new()` (defaults to `/dev/shm
 
 **Add VFS op**: Variant in `FsOp` → implement in relevant handler → consider CoW semantics.
 
-**Android deploy**: `cargo build --target aarch64-linux-android` → `adb push` → run in Termux.
+## Android Testing
+
+### Build
+```bash
+cargo build --release --target aarch64-linux-android --bin mirage
+cargo build --release --target aarch64-linux-android --bin scout
+```
+
+### Deploy to Physical Device
+Use the deployment script:
+```bash
+./scripts/android-deploy.sh [DEVICE_SERIAL]
+```
+
+Or manually:
+```bash
+adb push target/aarch64-linux-android/release/mirage /data/local/tmp/
+adb shell chmod 755 /data/local/tmp/mirage
+adb shell /data/local/tmp/mirage --help
+```
+
+### Emulator Requirements
+The Android Emulator **requires hardware virtualization** (KVM on Linux, HVF on macOS). Running without acceleration produces:
+
+```
+x86_64 emulation currently requires hardware acceleration!
+CPU acceleration status: KVM requires a CPU that supports vmx or svm
+```
+
+**Options:**
+1. **Physical device** — Any Android phone with USB debugging enabled
+2. **KVM-enabled host** — Bare metal or VM with nested virtualization
+3. **ARM64 host** — Apple Silicon Macs run ARM64 emulators natively
+4. **Cloud CI** — Use a runner with KVM (`.metal` instances, GCP nested virt)
+
+The CI workflow uses `tonistiigi/binfmt:qemu-v9.2.0` for aarch64-musl cross-compilation tests, but this is for **Linux user-mode emulation** (running individual binaries), not full Android system emulation.
+
+### Termux
+Mirage is designed for Termux on Android. The Termux environment provides:
+- A Linux-compatible shell
+- Access to `/data/data/com.termux/files/home`
+- Proot for limited chroot capabilities
+
+For Termux-specific builds, you may need to adjust the linker path in `.cargo/config.toml`.

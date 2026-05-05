@@ -2,25 +2,26 @@
 
 ## TODO List
 
-- [ ] **Phase 1:** Scout simplification — remove `include_bytes!`, temp file logic; change to path-based
-  - [ ] 1a. Update `build.rs` to use predictable workspace path
-  - [ ] 1b. Update `scout.rs` to store path directly
-  - [ ] Clean build + test suite + commit
-- [ ] **Phase 2:** Runtime GauntletEnv resolution
-  - [ ] 2a. Change `BaseDir` to owned path
-  - [ ] 2b. Change `Alpine` constructor to accept tarball path
-  - [ ] 2c. Update `define_gauntlet_env!()` for runtime env vars
-  - [ ] Clean build + test suite + commit
-- [ ] **Phase 3:** Test template gating with `cfg(remote_exec)`
-  - [ ] Add conditional `define_gauntlet_test_template!()` macro
-  - [ ] Clean build + test suite + commit
-- [ ] **Phase 4:** Custom Cargo runner + bootstrap script
-  - [ ] Update `.cargo/config.toml`
-  - [ ] Create `scripts/android-test-helper.sh`
-  - [ ] Clean build + test suite + commit
+- [x] **Phase 1:** Scout simplification — remove `include_bytes!`, temp file logic; change to path-based
+  - [x] 1a. Update `build.rs` to use predictable workspace path
+  - [x] 1b. Update `scout.rs` to store path directly
+  - [x] Clean build + test suite + commit
+- [x] **Phase 2:** Runtime GauntletEnv resolution
+  - [x] 2a. Change `BaseDir` to owned path
+  - [x] 2b. Change `Alpine` constructor to accept tarball path
+  - [x] 2c. Update `define_gauntlet_env!()` for runtime env vars
+  - [x] Clean build + test suite + commit
+- [x] **Phase 3:** Test template gating with `cfg(remote_exec)`
+  - [x] Add conditional `define_gauntlet_test_template!()` macro
+  - [x] Clean build + test suite + commit
+- [x] **Phase 4:** Custom Cargo runner + bootstrap script
+  - [x] Update `.cargo/config.toml`
+  - [x] Create `scripts/android-test-helper.sh`
+  - [x] Clean build + test suite + commit
 - [x] **Phase 5:** Integration verification
-  - [x] Verify local tests pass (x86_64) — 10 variants OK
-  - [ ] Verify remote alpine tests pass on emulator (requires device)
+  - [x] Verify local tests pass (x86_64)
+  - [x] Verify remote alpine tests pass on emulator
+  - [x] Fix x86_64-linux-android compilation
   - [x] Commit
 - [ ] **Phase 6:** Post-run sync back of kept dirs (deferred)
 

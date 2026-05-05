@@ -24,45 +24,40 @@ macro_rules! define_gauntlet_env {
                     ::libc::atexit(cleanup_gauntlet);
                 }
 
-                let base_dir: ::std::path::PathBuf =
-                    ::std::env::var("MIRAGE_BASE_DIR")
-                        .unwrap_or_else(|_| env!("CARGO_WORKSPACE_DIR").into())
-                        .into();
-                let tmp_dir: ::std::path::PathBuf =
-                    ::std::env::var("MIRAGE_TMP_DIR")
-                        .unwrap_or_else(|_| env!("CARGO_TARGET_TMPDIR").into())
-                        .into();
-                let mirage_cmd: ::std::path::PathBuf =
-                    ::std::env::var("MIRAGE_BIN_PATH")
-                        .unwrap_or_else(|_| env!("CARGO_BIN_EXE_mirage").into())
-                        .into();
-                let scout_path: ::std::path::PathBuf =
-                    ::std::env::var("MIRAGE_SCOUT_PATH")
-                        .unwrap_or_else(|_| {
-                            let arch = ::std::env::consts::ARCH;
-                            let musl_target = match arch {
-                                "x86_64" => "x86_64-unknown-linux-musl",
-                                "aarch64" => "aarch64-unknown-linux-musl",
-                                other => panic!("Unsupported architecture: {}", other),
-                            };
-                            format!(
-                                "{}/target/scout-release/{}/release/scout",
-                                base_dir.display(),
-                                musl_target
-                            )
-                        })
-                        .into();
-                let alpine_tar: ::std::path::PathBuf =
-                    ::std::env::var("MIRAGE_ALPINE_TAR_PATH")
-                        .unwrap_or_else(|_| {
-                            let arch = ::std::env::consts::ARCH;
-                            format!(
-                                "{}/test-harness/gauntlet/assets/alpine-minirootfs-3.23.2-{}.tar.gz",
-                                base_dir.display(),
-                                arch
-                            )
-                        })
-                        .into();
+                let base_dir: ::std::path::PathBuf = ::std::env::var("MIRAGE_BASE_DIR")
+                    .unwrap_or_else(|_| env!("CARGO_WORKSPACE_DIR").into())
+                    .into();
+                let tmp_dir: ::std::path::PathBuf = ::std::env::var("MIRAGE_TMP_DIR")
+                    .unwrap_or_else(|_| env!("CARGO_TARGET_TMPDIR").into())
+                    .into();
+                let mirage_cmd: ::std::path::PathBuf = ::std::env::var("MIRAGE_BIN_PATH")
+                    .unwrap_or_else(|_| env!("CARGO_BIN_EXE_mirage").into())
+                    .into();
+                let scout_path: ::std::path::PathBuf = ::std::env::var("MIRAGE_SCOUT_PATH")
+                    .unwrap_or_else(|_| {
+                        let arch = ::std::env::consts::ARCH;
+                        let musl_target = match arch {
+                            "x86_64" => "x86_64-unknown-linux-musl",
+                            "aarch64" => "aarch64-unknown-linux-musl",
+                            other => panic!("Unsupported architecture: {}", other),
+                        };
+                        format!(
+                            "{}/target/scout-release/{}/release/scout",
+                            base_dir.display(),
+                            musl_target
+                        )
+                    })
+                    .into();
+                let alpine_tar: ::std::path::PathBuf = ::std::env::var("MIRAGE_ALPINE_TAR_PATH")
+                    .unwrap_or_else(|_| {
+                        let arch = ::std::env::consts::ARCH;
+                        format!(
+                            "{}/test-harness/gauntlet/assets/alpine-minirootfs-3.23.2-{}.tar.gz",
+                            base_dir.display(),
+                            arch
+                        )
+                    })
+                    .into();
 
                 let alpine_tmp = tmp_dir.clone();
 

@@ -22,7 +22,7 @@ fn main() {
         .join("target")
         .join("scout-release");
     let bin_path = sub_target_dir
-        .join(&musl_target)
+        .join(musl_target)
         .join("release")
         .join("scout");
 
@@ -34,7 +34,7 @@ fn main() {
         .arg("scout")
         .arg("--release")
         .arg("--target")
-        .arg(&musl_target)
+        .arg(musl_target)
         .env("CARGO_TARGET_DIR", &sub_target_dir);
 
     println!("cargo:rerun-if-changed=../scout/src");
