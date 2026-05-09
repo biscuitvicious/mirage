@@ -60,8 +60,8 @@ impl Display for ScratchAllocation {
         write!(
             f,
             "@{}: {}",
-            &Hex(self.0.buffer.addr()),
-            &ByteSize(self.0.buffer.size())
+            Hex(self.0.buffer.addr()),
+            ByteSize(self.0.buffer.size())
         )
     }
 }

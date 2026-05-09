@@ -19,7 +19,7 @@ pub struct Registry {
 impl Default for Registry {
     fn default() -> Self {
         let mut defs = HashMap::new();
-        for (_, sysnr) in generated::SYSNR_MAP.iter() {
+        for sysnr in generated::SYSNR_MAP.values() {
             if let Some(def) = generated::REGISTRY.get(sysnr) {
                 defs.insert(*sysnr, *def);
             }

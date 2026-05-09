@@ -46,13 +46,13 @@ impl RemoteBuffer {
 
 impl Debug for RemoteBuffer {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "RemoteBuffer@{}:{}B", &Hex(self.addr), self.size)
+        write!(f, "RemoteBuffer@{}:{}B", Hex(self.addr), self.size)
     }
 }
 
 impl Display for RemoteBuffer {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "@{}:{}", &Hex(self.addr), &ByteSize(self.size))
+        write!(f, "@{}:{}", Hex(self.addr), ByteSize(self.size))
     }
 }
 
