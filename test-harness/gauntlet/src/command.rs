@@ -1,7 +1,6 @@
 use std::{
     collections::HashMap,
     env,
-    fs::File,
     io::{Read, Write},
     iter::chain,
     path::PathBuf,
@@ -12,11 +11,14 @@ use anyhow::Context;
 use duct::cmd;
 use os_pipe::pipe;
 
+use util::io::TieredCapture;
+
 use crate::{
     GauntletTemp, Runner,
     args::IntoArgs,
     mount::Mount,
     output::{Capture, Invocation, OutputInspector, Report},
+    settings::{CAPTURE_COMPRESSED_MEMORY_THRESHOLD, CAPTURE_RAW_MEMORY_THRESHOLD},
 };
 
 #[must_use = "Command must be executed with .ok(), .err(), or .exit()"]
@@ -183,6 +185,17 @@ impl Command {
         let out_path = self.run_file_base_path.with_added_extension("stdout");
         let err_path = self.run_file_base_path.with_added_extension("stderr");
 
+        let out_cap = TieredCapture::new(
+            &out_path,
+            CAPTURE_RAW_MEMORY_THRESHOLD,
+            CAPTURE_COMPRESSED_MEMORY_THRESHOLD,
+        );
+        let err_cap = TieredCapture::new(
+            &err_path,
+            CAPTURE_RAW_MEMORY_THRESHOLD,
+            CAPTURE_COMPRESSED_MEMORY_THRESHOLD,
+        );
+
         let (stdout_read, stdout_write) = pipe().expect("Should create stdout pipe");
         let (stderr_read, stderr_write) = pipe().expect("Should create stderr pipe");
 
@@ -198,30 +211,8 @@ impl Command {
 
         let (tx, rx) = std::sync::mpsc::channel::<(StreamType, Vec<u8>)>();
 
-        let tee_out = thread::spawn({
-            let out_path = out_path.clone();
-            let tx = tx.clone();
-            move || {
-                tee(
-                    stdout_read,
-                    File::create(out_path).expect("Should create stdout file"),
-                    tx,
-                    StreamType::Stdout,
-                )
-            }
-        });
-        let tee_err = thread::spawn({
-            let err_path = err_path.clone();
-            let tx = tx.clone();
-            move || {
-                tee(
-                    stderr_read,
-                    File::create(err_path).expect("Should create stderr file"),
-                    tx,
-                    StreamType::Stderr,
-                )
-            }
-        });
+        let tee_out = tee(stdout_read, out_cap, &tx, StreamType::Stdout);
+        let tee_err = tee(stderr_read, err_cap, &tx, StreamType::Stderr);
 
         // Drop our own sender so the receiver closes when background threads exit
         drop(tx);
@@ -239,8 +230,11 @@ impl Command {
             .with_context(|| format!("Failed to wait for {}", bin.display()))
             .unwrap();
 
-        tee_out.join().expect("stdout tee thread panicked");
-        tee_err.join().expect("stderr tee thread panicked");
+        let out_cap = tee_out.join().expect("stdout tee failed");
+        let err_cap = tee_err.join().expect("stderr tee failed");
+
+        let out_data = out_cap.into_data().expect("stdout capture into data");
+        let err_data = err_cap.into_data().expect("stderr capture into data");
 
         let log_path = env_vars
             .get("MIRAGE_LOG_FILE")
@@ -257,9 +251,9 @@ impl Command {
             self.args,
             exit_code,
             Capture {
-                stdout: OutputInspector::new("OUT", out_path)
+                stdout: OutputInspector::new("OUT", out_data)
                     .with_base_dir(self.context_store.base_dir().clone()),
-                stderr: OutputInspector::new("ERR", err_path)
+                stderr: OutputInspector::new("ERR", err_data)
                     .with_base_dir(self.context_store.base_dir().clone()),
                 log: OutputInspector::new("LOG", log_path)
                     .with_base_dir(self.context_store.base_dir().clone()),
@@ -338,25 +332,29 @@ enum StreamType {
     Stderr,
 }
 
-fn tee(
-    mut src: impl Read,
-    mut file: impl Write,
-    tx: std::sync::mpsc::Sender<(StreamType, Vec<u8>)>,
+fn tee<W: Write + Send + 'static>(
+    mut src: impl Read + Send + 'static,
+    mut dst: W,
+    tx: &std::sync::mpsc::Sender<(StreamType, Vec<u8>)>,
     stream_type: StreamType,
-) {
-    let mut buf = [0u8; 8192];
-    loop {
-        match src.read(&mut buf) {
-            Ok(0) | Err(_) => break,
-            Ok(n) => {
-                let data = buf[..n].to_vec();
-                file.write_all(&data).expect("Should write to capture file");
-                if tx.send((stream_type, data)).is_err() {
-                    break;
+) -> thread::JoinHandle<W> {
+    let tx = tx.clone();
+    thread::spawn(move || {
+        let mut buf = [0u8; 8192];
+        loop {
+            match src.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    let chunk = &buf[..n];
+                    dst.write_all(chunk).expect("Should write to capture");
+                    if tx.send((stream_type, chunk.to_vec())).is_err() {
+                        break;
+                    }
                 }
             }
         }
-    }
+        dst
+    })
 }
 
 const RUST_LOG: &str = "RUST_LOG";

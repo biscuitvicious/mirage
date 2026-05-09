@@ -3,6 +3,7 @@ pub mod ffi;
 pub mod fmt;
 pub mod fs;
 pub mod interp;
+pub mod io;
 pub mod mem;
 
 use std::{fmt::Debug, ops::RangeInclusive};

@@ -777,6 +777,7 @@ fn test_exec_concurrent_stress(
         .capture
         .stdout
         .read_lines_ok()
+        .map(|c| c.into_owned())
         .collect();
     assert!(!lines.is_empty(), "Expected output from stress test");
 

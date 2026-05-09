@@ -327,6 +327,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "duct",
+ "flate2",
  "libc",
  "os_pipe",
  "regex",
@@ -1270,6 +1271,7 @@ name = "util"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "flate2",
  "nix",
  "shlex",
  "tempfile",

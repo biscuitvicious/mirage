@@ -115,14 +115,18 @@ impl Drop for GauntletTempInner {
         if panicking() || self.keep_tmp_dir() {
             self.tmp_dir.disable_cleanup(true);
 
-            let mut sink = self.report_sink.lock().unwrap();
-
+            // Flush any in-memory stdout/stderr to disk so they can be
+            // inspected after the test exits.
             if let Some(report) = self.last_report.lock().unwrap().take() {
-                // let _ to swallow errors in drop/panic situation
+                let _ = report.capture.stdout.flush_to_disk();
+                let _ = report.capture.stderr.flush_to_disk();
+
+                let mut sink = self.report_sink.lock().unwrap();
                 let _ = writeln!(sink, "\n--- Last command output ---\n{report}");
             }
 
             // let _ to swallow errors in drop/panic situation
+            let mut sink = self.report_sink.lock().unwrap();
             let _ = writeln!(
                 sink,
                 "\n--- Gauntlet temp dir preserved at: '{}' ---",
@@ -965,7 +969,7 @@ mod tests {
     };
 
     use super::{
-        output::{Capture, Invocation, OutputInspector},
+        output::{Capture, CaptureData, Invocation, OutputInspector},
         *,
     };
 
@@ -1073,8 +1077,7 @@ mod tests {
                     .with_base_dir(base_dir.clone()),
                 stderr: OutputInspector::new("ERR", files.stderr_path.clone())
                     .with_base_dir(base_dir.clone()),
-                log: OutputInspector::new("LOG", files.log_path.clone())
-                    .with_base_dir(base_dir),
+                log: OutputInspector::new("LOG", files.log_path.clone()).with_base_dir(base_dir),
             },
         )
     }
@@ -1200,6 +1203,54 @@ mod tests {
     }
 
     #[test]
+    fn test_panic_flushes_in_memory_output() {
+        let env = create_test_env();
+        let out_path = env.tmp_dir.join("test.stdout");
+        let err_path = env.tmp_dir.join("test.stderr");
+
+        let result = panic::catch_unwind(AssertUnwindSafe(|| {
+            let tmp = GauntletTemp::new(&env).unwrap();
+            // Create a report with in-memory data
+            let report = Report::new(
+                vec![],
+                HashMap::new(),
+                Invocation {
+                    bin: "/bin/sh".into(),
+                    args: vec![],
+                },
+                "sh".to_string(),
+                vec![],
+                Some(0),
+                Capture {
+                    stdout: OutputInspector::new(
+                        "OUT",
+                        CaptureData::Raw {
+                            path: out_path.clone(),
+                            data: b"hello stdout".to_vec(),
+                        },
+                    ),
+                    stderr: OutputInspector::new(
+                        "ERR",
+                        CaptureData::Raw {
+                            path: err_path.clone(),
+                            data: b"hello stderr".to_vec(),
+                        },
+                    ),
+                    log: OutputInspector::new("LOG", env.tmp_dir.join("test.log")),
+                },
+            );
+            tmp.store_last_report(report);
+            panic!("intentional panic");
+        }));
+
+        assert!(result.is_err());
+        assert!(out_path.exists(), "stdout should be flushed to disk");
+        assert!(err_path.exists(), "stderr should be flushed to disk");
+        assert_eq!(std::fs::read(out_path).unwrap(), b"hello stdout");
+        assert_eq!(std::fs::read(err_path).unwrap(), b"hello stderr");
+    }
+
+    #[test]
     fn test_normal_drop_cleans_up_temp_dir() {
         let preserved_path: Cell<Option<PathBuf>> = Cell::new(None);
 
@@ -1237,8 +1288,7 @@ mod tests {
         let output = buffer.take_output();
 
         // Run with --nocapture to see actual output if this assertion fails
-        let expected = format!(
-            r#"
+        let expected = r#"
 --- Last command output ---
 SUB CMD: /bin/sh -ec 'echo hello world' # -> exit: 0
 
@@ -1277,7 +1327,7 @@ LOG: <20/50 lines shown> (see: log):
 
 --- Gauntlet temp dir preserved at: 'test-test-tests-test_panic_report_exact_output_exit_0' ---
 "#
-        );
+        .to_string();
         assert_eq!(output, expected);
     }
 
@@ -1299,8 +1349,7 @@ LOG: <20/50 lines shown> (see: log):
         let output = buffer.take_output();
 
         // Run with --nocapture to see actual output if this assertion fails
-        let expected = format!(
-            r#"
+        let expected = r#"
 --- Last command output ---
 SUB CMD: /bin/sh -ec 'echo hello world' # -> exit: 42
 
@@ -1339,7 +1388,7 @@ LOG: <20/50 lines shown> (see: log):
 
 --- Gauntlet temp dir preserved at: 'test-test-tests-test_panic_report_exact_output_exit_42' ---
 "#
-        );
+        .to_string();
         assert_eq!(output, expected);
     }
 }

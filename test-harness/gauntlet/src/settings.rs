@@ -33,3 +33,15 @@ pub const MAX_REPORT_SUBCMD_LENGTH: usize = 100;
 /// Maximum length of individual arguments in the sub-command summary (in
 /// runes).
 pub const MAX_REPORT_SUBCMD_ARG_LENGTH: usize = 50;
+
+/// Maximum bytes to keep uncompressed in memory before switching to
+/// in-memory gzip compression.
+///
+/// Typical text compresses ~5-10x, so 128KB raw ≈ 13-26KB compressed.
+pub const CAPTURE_RAW_MEMORY_THRESHOLD: usize = 128 * 1024;
+
+/// Maximum compressed bytes to keep in memory before spilling to disk.
+///
+/// Once the gzip-compressed buffer exceeds this, it is written to a
+/// `.gz` file and all subsequent writes go directly to disk.
+pub const CAPTURE_COMPRESSED_MEMORY_THRESHOLD: usize = 2 * 1024 * 1024;

@@ -1,17 +1,20 @@
 use std::{
     borrow::Cow,
     collections::{HashMap, VecDeque},
+    ffi::OsStr,
     fmt::Display,
-    fs::File,
-    io::{BufRead, BufReader},
+    fs::{File, OpenOptions},
+    io::{self, BufRead, BufReader, Cursor, Write},
     iter::chain,
     path::{Path, PathBuf},
-    thread,
+    str, thread,
 };
 
 use anyhow::{Context, Result};
+use flate2::read::GzDecoder;
 use regex::Regex;
 
+pub use util::io::CaptureData;
 use util::{
     fmt::{
         quote_shell_arg, quote_shell_args,
@@ -159,24 +162,51 @@ impl<'a> OutputContent<'a> {
     ) -> Result<OutputContent<'static>> {
         let path = path.as_ref();
 
+        let is_gz = path.extension() == Some(OsStr::new("gz"));
         let file = File::open(path)
             .with_context(|| format!("failed to open file '{}' for reading", path.display()))?;
-        let reader = BufReader::new(file);
+
+        if is_gz {
+            let decoder = GzDecoder::new(file);
+            Self::from_reader(BufReader::new(decoder), path, page_size, policy)
+        } else {
+            Self::from_reader(BufReader::new(file), path, page_size, policy)
+        }
+    }
+
+    fn from_reader<R: BufRead>(
+        mut reader: R,
+        path: &Path,
+        page_size: usize,
+        policy: &Truncate<Rune>,
+    ) -> Result<OutputContent<'static>> {
         let mut collector = LineCollector::new(page_size);
 
-        for line in reader.lines() {
-            let mut line =
-                line.with_context(|| format!("failed to read from '{}'", path.display()))?;
-            // `lines()` strips newlines, but the returned String is dropped
-            // each iteration, so we must promote to owned.
-            policy.curtail_mut(&mut line);
-            collector.push(Cow::Owned(line));
+        let mut line_buf = String::new();
+        loop {
+            line_buf.clear();
+            match reader.read_line(&mut line_buf) {
+                Ok(0) => break,
+                Ok(_) => {
+                    if line_buf.ends_with('\n') {
+                        line_buf.pop();
+                    }
+                    if line_buf.ends_with('\r') {
+                        line_buf.pop();
+                    }
+                    policy.curtail_mut(&mut line_buf);
+                    collector.push(Cow::Owned(line_buf.clone()));
+                }
+                Err(e) => {
+                    return Err(e)
+                        .with_context(|| format!("failed to read from '{}'", path.display()));
+                }
+            }
         }
 
         Ok(collector.build(path))
     }
 
-    #[allow(dead_code)]
     fn from_text(
         text: &'a str,
         path: impl AsRef<Path>,
@@ -539,10 +569,46 @@ impl Report {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+/// Backing store for an [`OutputInspector`].
+#[derive(Clone, Debug)]
+pub enum OutputSource {
+    /// Read from a file on disk (plain or `.gz`).
+    File(PathBuf),
+    /// Uncompressed bytes held in memory.
+    Raw(PathBuf, Vec<u8>),
+    /// Gzip-compressed bytes held in memory.
+    Compressed(PathBuf, Vec<u8>),
+    /// Uncompressed file already on disk.
+    SpilledRaw(PathBuf),
+}
+
+impl From<PathBuf> for OutputSource {
+    fn from(path: PathBuf) -> Self {
+        OutputSource::File(path)
+    }
+}
+
+impl From<&Path> for OutputSource {
+    fn from(path: &Path) -> Self {
+        OutputSource::File(path.to_path_buf())
+    }
+}
+
+impl From<CaptureData> for OutputSource {
+    fn from(data: CaptureData) -> Self {
+        match data {
+            CaptureData::Raw { path, data } => OutputSource::Raw(path, data),
+            CaptureData::Compressed { path, data } => OutputSource::Compressed(path, data),
+            CaptureData::SpilledRaw { path } => OutputSource::SpilledRaw(path),
+            CaptureData::SpilledToFile { path } => OutputSource::File(path),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
 pub struct OutputInspector {
     pub label: String,
-    pub path: PathBuf,
+    pub source: OutputSource,
     pub base_dir: Option<crate::BaseDir>,
 }
 
@@ -557,10 +623,10 @@ impl Display for OutputInspector {
 }
 
 impl OutputInspector {
-    pub fn new(label: impl Into<String>, path: impl Into<PathBuf>) -> Self {
+    pub fn new(label: impl Into<String>, source: impl Into<OutputSource>) -> Self {
         Self {
             label: label.into(),
-            path: path.into(),
+            source: source.into(),
             base_dir: None,
         }
     }
@@ -570,8 +636,25 @@ impl OutputInspector {
         self
     }
 
-    pub fn read_lines_ok(&self) -> impl Iterator<Item = String> {
-        self.path.as_path().read_lines_ok()
+    pub fn read_lines_ok(&self) -> Box<dyn Iterator<Item = Cow<'_, str>> + '_> {
+        match &self.source {
+            OutputSource::File(path) | OutputSource::SpilledRaw(path) => {
+                Box::new(path.as_path().read_lines_ok().map(Cow::Owned))
+            }
+            OutputSource::Raw(_, vec) => match str::from_utf8(vec) {
+                Ok(text) => Box::new(text.lines().map(Cow::Borrowed)),
+                Err(_) => Box::new(
+                    BufReader::new(Cursor::new(&vec[..]))
+                        .lines()
+                        .map(|l| Cow::Owned(l.unwrap_or_default())),
+                ),
+            },
+            OutputSource::Compressed(_, vec) => Box::new(
+                BufReader::new(GzDecoder::new(Cursor::new(&vec[..])))
+                    .lines()
+                    .map(|l| Cow::Owned(l.unwrap_or_default())),
+            ),
+        }
     }
 
     #[track_caller]
@@ -586,19 +669,73 @@ impl OutputInspector {
     }
 
     /// Provides a categorized view of the output content.
-    /// Lazy: only reads head/tail of the file if it's large.
-    pub fn content(&self) -> OutputContent<'static> {
-        match OutputContent::from_path(
-            &self.path,
-            super::settings::MAX_OUTPUT_LINES_PER_STREAM,
-            &super::settings::MAX_OUTPUT_LINE_LENGTH,
-        ) {
+    ///
+    /// For in-memory raw data that is valid UTF-8, this uses zero-copy
+    /// line parsing.  For file-backed or compressed data it falls back to
+    /// streaming line-by-line reading.
+    pub fn content(&self) -> OutputContent<'_> {
+        let page_size = super::settings::MAX_OUTPUT_LINES_PER_STREAM;
+        let policy = &super::settings::MAX_OUTPUT_LINE_LENGTH;
+        let display_path = self.display_path().to_path_buf();
+        let result = match &self.source {
+            OutputSource::File(path) | OutputSource::SpilledRaw(path) => {
+                OutputContent::from_path(path, page_size, policy)
+            }
+            OutputSource::Raw(_, vec) => match str::from_utf8(vec) {
+                Ok(text) => Ok(OutputContent::from_text(
+                    text,
+                    &display_path,
+                    page_size,
+                    policy,
+                )),
+                Err(_) => OutputContent::from_reader(
+                    BufReader::new(Cursor::new(&vec[..])),
+                    &display_path,
+                    page_size,
+                    policy,
+                ),
+            },
+            OutputSource::Compressed(_, vec) => OutputContent::from_reader(
+                BufReader::new(GzDecoder::new(Cursor::new(&vec[..]))),
+                &display_path,
+                page_size,
+                policy,
+            ),
+        };
+        match result {
             Ok(content) => content,
             Err(e) => OutputContent::ReadError {
-                path: self.path.clone(),
+                path: display_path,
                 message: e.to_string(),
                 source: e.source().map(|s| s.to_string()),
             },
+        }
+    }
+
+    /// Flush in-memory data to disk so it can be inspected after the
+    /// process exits.
+    pub fn flush_to_disk(&self) -> io::Result<()> {
+        match &self.source {
+            OutputSource::File(_) | OutputSource::SpilledRaw(_) => Ok(()),
+            OutputSource::Raw(path, vec) | OutputSource::Compressed(path, vec) => {
+                let mut file = OpenOptions::new()
+                    .create(true)
+                    .truncate(true)
+                    .write(true)
+                    .open(path)?;
+                file.write_all(vec)?;
+                file.sync_all()?;
+                Ok(())
+            }
+        }
+    }
+
+    fn display_path(&self) -> &Path {
+        match &self.source {
+            OutputSource::File(path) => path,
+            OutputSource::Raw(path, _) => path,
+            OutputSource::Compressed(path, _) => path,
+            OutputSource::SpilledRaw(path) => path,
         }
     }
 
@@ -608,7 +745,7 @@ impl OutputInspector {
 
         let mut result = Vec::new();
         for line in self.read_lines_ok() {
-            for non_overlapping_match in regex.captures_iter(&line) {
+            for non_overlapping_match in regex.captures_iter(line.as_ref()) {
                 let mut captured_groups = Vec::new();
                 for match_capture in non_overlapping_match.iter().skip(1).flatten() {
                     captured_groups.push(match_capture.as_str().to_string());
@@ -658,14 +795,6 @@ impl OutputInspector {
         capture_matches.into_iter().next().unwrap()
     }
 
-    pub fn with_label(&self, label: impl Into<String>) -> Self {
-        Self {
-            label: label.into(),
-            path: self.path.to_owned(),
-            base_dir: self.base_dir.clone(),
-        }
-    }
-
     pub fn contains(&self, substring: &str) -> bool {
         self.read_lines_ok().any(|line| line.contains(substring))
     }
@@ -679,9 +808,9 @@ pub struct OutputCheck<'a> {
 impl<'a> OutputCheck<'a> {
     pub fn validate<F>(mut self, description: &str, check: F) -> Self
     where
-        F: Fn(String) -> bool,
+        F: Fn(&str) -> bool,
     {
-        if self.failure.is_none() && !self.output.read_lines_ok().all(check) {
+        if self.failure.is_none() && !self.output.read_lines_ok().all(|l| check(&l)) {
             self.failure = Some(format!(
                 "Validation of {} failed: {}",
                 self.output.label, description,
@@ -713,11 +842,11 @@ impl<'a> OutputCheck<'a> {
             return self;
         }
 
-        let expected_lines: Vec<String> = expected_lines.iter().map(|l| l.to_string()).collect();
+        let actual: Vec<Cow<'_, str>> = self.output.read_lines_ok().collect();
+        let expected: Vec<Cow<'_, str>> =
+            expected_lines.iter().map(|&l| Cow::Borrowed(l)).collect();
 
-        let actual_lines: Vec<String> = self.output.read_lines_ok().collect();
-
-        if actual_lines != expected_lines {
+        if actual != expected {
             self.failure = Some(format!(
                 "Expected {} to have lines: {:?}",
                 self.output.label, expected_lines
@@ -736,7 +865,11 @@ impl<'a> OutputCheck<'a> {
         let rex =
             Regex::new(pattern).unwrap_or_else(|_| panic!("Invalid regex pattern: {:?}", pattern));
 
-        if !self.output.read_lines_ok().any(|l| rex.is_match(&l)) {
+        if !self
+            .output
+            .read_lines_ok()
+            .any(|l| rex.is_match(l.as_ref()))
+        {
             self.failure = Some(format!(
                 "Expected {} to match regex {:?}",
                 self.output.label, pattern,
@@ -1062,6 +1195,42 @@ mod tests {
     }
 
     #[test]
+    fn test_output_inspector_raw_zero_copy() {
+        // Valid UTF-8 raw data uses the zero-copy from_text path.
+        let inspector = OutputInspector::new(
+            "OUT",
+            OutputSource::Raw(PathBuf::from("test.out"), b"line1\nline2\n".to_vec()),
+        );
+        assert_eq!(
+            inspector.read_lines_ok().collect::<Vec<_>>(),
+            vec!["line1", "line2"]
+        );
+
+        let content = inspector.content();
+        match content {
+            OutputContent::SinglePage { lines } => {
+                assert_eq!(lines, vec!["line1", "line2"]);
+            }
+            other => panic!("Expected SinglePage, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn test_output_inspector_raw_invalid_utf8_fallback() {
+        // Invalid UTF-8 falls back to the streaming reader path.
+        let bytes = vec![0x80, 0x81, 0x82]; // invalid UTF-8 sequence
+        let inspector =
+            OutputInspector::new("OUT", OutputSource::Raw(PathBuf::from("test.out"), bytes));
+        let content = inspector.content();
+        // The streaming reader will hit a UTF-8 error and produce ReadError.
+        assert!(
+            matches!(content, OutputContent::ReadError { .. }),
+            "Expected ReadError for invalid UTF-8, got {:?}",
+            content
+        );
+    }
+
+    #[test]
     fn test_output_inspector_missing_file() {
         let path = Path::new("/tmp/definitely_not_a_real_file_12345");
         let inspector = OutputInspector::new("test", path);
@@ -1086,7 +1255,11 @@ mod tests {
             OutputContent::ReadError { path: ref p, .. } => assert_eq!(p, path),
             _ => panic!("Expected ReadError, got {:?}", content),
         }
-        assert!(content.format("STDOUT", None).contains("failed to open file"));
+        assert!(
+            content
+                .format("STDOUT", None)
+                .contains("failed to open file")
+        );
         assert!(
             content
                 .format("STDOUT", None)
