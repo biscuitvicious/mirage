@@ -3841,3 +3841,31 @@ fn test_host_passthrough_workdir_resolution(#[case] gauntlet: Gauntlet) -> Resul
     runner.sh("true").ok();
     Ok(())
 }
+
+/// Test that guest-initiated mount and umount2 syscalls are suppressed with
+/// EPERM.
+#[apply(gauntlet_test)]
+fn test_mount_suppression(#[case] gauntlet: Gauntlet) -> Result<()> {
+    let runner = gauntlet.runner();
+
+    // Ensure we have a valid directory to attempt mounting on
+    runner.sh("mkdir -p /tmp/mnt_target").ok();
+
+    // 1. Test mount suppression (raw syscall)
+    // Using scout to invoke the raw syscall and check the exact errno.
+    runner
+        .scout(["mount", "none", "/tmp/mnt_target", "tmpfs", "0", ""])
+        .exit(1); // EPERM = 1
+
+    // 2. Test mount suppression (OS binary)
+    // Most standard 'mount' binaries will fail when denied by seccomp.
+    runner.sh("mount -t tmpfs none /tmp/mnt_target").err();
+
+    // 3. Test umount2 suppression (raw syscall)
+    runner.scout(["umount", "/tmp/mnt_target", "0"]).exit(1); // EPERM = 1
+
+    // 4. Test umount2 suppression (OS binary)
+    runner.sh("umount /tmp/mnt_target").err();
+
+    Ok(())
+}

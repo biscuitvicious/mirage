@@ -41,6 +41,11 @@ const SECCOMP_RET_ALLOW: u32 = 0x7fff0000;
 const SECCOMP_RET_TRACE: u32 = 0x7ff00000;
 #[cfg(target_os = "android")]
 const SECCOMP_RET_ERRNO: u32 = 0x00050000;
+const EPERM: u32 = 1;
+
+const fn ret_errno(v: u32) -> sock_filter {
+    ret_val(SECCOMP_RET_ERRNO | (v & 0x0000ffff))
+}
 
 // Architecture constants.
 #[cfg(target_arch = "x86_64")]
@@ -130,6 +135,7 @@ pub const SECCOMP_TRACE_SYSCALLS: &[Sysnr] = &[
     Sysnr::lchown,      // file ownership change without following symlinks
     Sysnr::mkdir,       // directory creation
     Sysnr::mkdirat,     // directory creation (dirfd variant)
+    Sysnr::mount,       // filesystem mounting
     Sysnr::newfstatat,  // stat (dirfd variant)
     Sysnr::open,        // file open (path rewrite)
     Sysnr::openat,      // file open (dirfd variant, path rewrite)
@@ -146,6 +152,7 @@ pub const SECCOMP_TRACE_SYSCALLS: &[Sysnr] = &[
     Sysnr::symlink,     // symlink creation
     Sysnr::symlinkat,   // symlink creation (dirfd variant)
     Sysnr::truncate,    // file truncation by path
+    Sysnr::umount2,     // filesystem unmounting
     Sysnr::uname,       // system name (nodename virtualization)
     Sysnr::unlink,      // file removal
     Sysnr::unlinkat,    // file removal (dirfd variant)
@@ -180,6 +187,7 @@ pub const SECCOMP_TRACE_SYSCALLS: &[Sysnr] = &[
     Sysnr::getcwd,      // get working directory (path rewrite)
     Sysnr::getdents64,  // directory listing (VFS entry merging)
     Sysnr::mkdirat,     // directory creation (dirfd variant)
+    Sysnr::mount,       // filesystem mounting
     Sysnr::openat,      // file open (path rewrite)
     Sysnr::openat2,     // file open with resolve flags (path rewrite)
     Sysnr::readlinkat,  // read symlink target (dirfd variant)
@@ -189,6 +197,7 @@ pub const SECCOMP_TRACE_SYSCALLS: &[Sysnr] = &[
     Sysnr::statx,       // extended file stat
     Sysnr::symlinkat,   // symlink creation (dirfd variant)
     Sysnr::truncate,    // file truncation by path
+    Sysnr::umount2,     // filesystem unmounting
     Sysnr::uname,       // system name (nodename virtualization)
     Sysnr::unlinkat,    // file removal (dirfd variant)
     Sysnr::utimensat,   // file timestamp update
@@ -258,9 +267,14 @@ pub fn bpf_program() -> Vec<sock_filter> {
         ld_abs(OFF_NR),
         // Mock syscalls: setuid/setgid → ERRNO(0).
         jeq(setuid.id() as u32, 0, 1),
-        ret_val(SECCOMP_RET_ERRNO),
+        ret_errno(0),
         jeq(setgid.id() as u32, 0, 1),
-        ret_val(SECCOMP_RET_ERRNO),
+        ret_errno(0),
+        // Suppression: mount/umount2 → EPERM.
+        jeq(mount.id() as u32, 0, 1),
+        ret_errno(EPERM),
+        jeq(umount2.id() as u32, 0, 1),
+        ret_errno(EPERM),
     ];
 
     for sysnr in SECCOMP_TRACE_SYSCALLS {
@@ -282,9 +296,14 @@ pub fn bpf_program() -> Vec<sock_filter> {
         ret_val(SECCOMP_RET_ALLOW),
         ld_abs(OFF_NR),
         jeq(setuid.id() as u32, 0, 1),
-        ret_val(SECCOMP_RET_ERRNO),
+        ret_errno(0),
         jeq(setgid.id() as u32, 0, 1),
-        ret_val(SECCOMP_RET_ERRNO),
+        ret_errno(0),
+        // Suppression: mount/umount2 → EPERM.
+        jeq(mount.id() as u32, 0, 1),
+        ret_errno(EPERM),
+        jeq(umount2.id() as u32, 0, 1),
+        ret_errno(EPERM),
     ];
 
     for sysnr in SECCOMP_TRACE_SYSCALLS {
@@ -496,6 +515,8 @@ mod tests {
         use crate::registry::generated::Sysnr::*;
         assert_eq!(simulate(setuid.id() as u32), SECCOMP_RET_ERRNO);
         assert_eq!(simulate(setgid.id() as u32), SECCOMP_RET_ERRNO);
+        assert_eq!(simulate(mount.id() as u32), SECCOMP_RET_ERRNO | EPERM);
+        assert_eq!(simulate(umount2.id() as u32), SECCOMP_RET_ERRNO | EPERM);
     }
 
     #[test]

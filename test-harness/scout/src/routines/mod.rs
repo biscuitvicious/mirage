@@ -19,12 +19,14 @@ pub mod ftruncate;
 pub mod getpid;
 pub mod io_loop;
 pub mod lchown;
+pub mod mount;
 pub mod nop_loop;
 pub mod openat;
 pub mod openat2;
 pub mod rename;
 pub mod sleep;
 pub mod truncate;
+pub mod umount;
 pub mod unlinkat;
 pub mod utime;
 
@@ -163,6 +165,24 @@ pub enum Routine {
         /// Path to the file.
         path: PathBuf,
     },
+    /// Mount a filesystem using mount(2).
+    #[command(before_help = "Routine: mount")]
+    Mount {
+        /// Source path or device.
+        #[arg(allow_hyphen_values = true)]
+        source: PathBuf,
+        /// Target path (mount point).
+        target: PathBuf,
+        /// Filesystem type (e.g., tmpfs).
+        #[arg(default_value = "")]
+        fstype: String,
+        /// Mount flags bitmask.
+        #[arg(default_value = "0")]
+        flags: u64,
+        /// Mount data string.
+        #[arg(default_value = "")]
+        data: String,
+    },
     /// Tight loop of read/write/getpid on /dev/null — minimal syscall overhead
     /// benchmark.
     #[command(before_help = "Routine: nop_loop")]
@@ -232,6 +252,15 @@ pub enum Routine {
         /// Seconds since the Unix epoch to set for both atime and mtime.
         secs: i64,
     },
+    /// Unmount a filesystem using umount2(2).
+    #[command(before_help = "Routine: umount")]
+    Umount {
+        /// Target path (mount point).
+        target: PathBuf,
+        /// Unmount flags (e.g., MNT_FORCE=1, MNT_DETACH=2).
+        #[arg(default_value = "0")]
+        flags: i32,
+    },
     /// Truncate a file using truncate(2) by path.
     ///
     /// Returns 0 on success, or errno on failure.
@@ -291,6 +320,23 @@ impl Display for Routine {
             Self::Lchown { uid, gid, path } => {
                 write!(f, "lchown {} {} {}", uid, gid, path.display())
             }
+            Self::Mount {
+                source,
+                target,
+                fstype,
+                flags,
+                data,
+            } => {
+                write!(
+                    f,
+                    "mount {} {} {} {} {}",
+                    source.display(),
+                    target.display(),
+                    fstype,
+                    flags,
+                    data
+                )
+            }
             Self::NopLoop { iterations } => write!(f, "nop_loop {}", iterations),
             Self::Openat { path, dirfd } => {
                 if let Some(fd) = dirfd {
@@ -312,6 +358,9 @@ impl Display for Routine {
             }
             Self::Sleep { millis } => write!(f, "sleep {}", millis),
             Self::Utime { path, secs } => write!(f, "utime {} {}", path.display(), secs),
+            Self::Umount { target, flags } => {
+                write!(f, "umount {} {}", target.display(), flags)
+            }
             Self::Truncate { length, path } => {
                 write!(f, "truncate {} {}", length, path.display())
             }
@@ -353,6 +402,13 @@ impl Routine {
             Self::Lchown { uid, gid, path } => {
                 lchown::run(path, *uid, *gid, thread_name, logger).await
             }
+            Self::Mount {
+                source,
+                target,
+                fstype,
+                flags,
+                data,
+            } => mount::run(source, target, fstype, *flags, data, thread_name, logger).await,
             Self::NopLoop { iterations } => nop_loop::run(*iterations, thread_name, logger).await,
             Self::Openat { path, dirfd } => openat::run(path, *dirfd, thread_name, logger).await,
             Self::Unlinkat { path, dirfd } => {
@@ -362,6 +418,9 @@ impl Routine {
             Self::Rename { src, dst } => rename::run(src, dst, thread_name, logger).await,
             Self::Sleep { millis } => sleep::run(*millis, thread_name, logger).await,
             Self::Utime { path, secs } => utime::run(path, *secs, thread_name, logger).await,
+            Self::Umount { target, flags } => {
+                umount::run(target, *flags, thread_name, logger).await
+            }
             Self::Truncate { length, path } => {
                 truncate::run(path, *length, thread_name, logger).await
             }

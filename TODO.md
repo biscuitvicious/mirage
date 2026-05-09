@@ -23,6 +23,7 @@
 ### Core Tracer
 
 - [ ] `src/tracer/vfs/resolve.rs:128` — **Outdated TODO**: "Refactor `resolve` to be side-effect free. Currently, it performs CoW and resurrection". The VFS side-effect-free refactor is complete per `plan/VFS_SIDE_EFFECT_FREE.md`. This comment should be removed or updated.
+- [ ] **Mount Virtualization**: Implement safe guest-initiated `mount` and `umount2` virtualization. Currently suppressed with `EPERM`. See `plans/GUEST_MOUNT_VIRTUALIZATION.md` for the analysis and proposed implementation strategy.
 
 ### Gauntlet Harness
 

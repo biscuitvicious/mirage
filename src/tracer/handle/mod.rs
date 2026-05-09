@@ -58,6 +58,7 @@ pub fn syscall_entry_stop(thread: &mut TracedThread, syscall: &mut CurrentSyscal
         clone => identity::capture_clone_flags(thread, syscall),
         exit_group => identity::capture_exit_status(thread, syscall),
         setuid | setgid => return suppress(thread, syscall, Ok(0)),
+        mount | umount2 => return suppress(thread, syscall, Err(nix::errno::Errno::EPERM)),
         getuid | geteuid | getgid | getegid => {
             return identity::get_identity_entry(thread, syscall);
         }
