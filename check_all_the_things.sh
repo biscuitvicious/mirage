@@ -71,13 +71,11 @@ fi
 if [ "$fmt_mode" != "no" ]; then
     echo "============> FORMAT <============"
 
-    # First pass: show what would change (non-fatal)
-    echo "--> Checking formatting (diff preview)..."
-    cargo +nightly fmt --all -- --check || true
-
-    # Second pass: apply the fixes
     echo "--> Applying formatting fixes..."
     cargo +nightly fmt --all
+
+    echo "--> Verifying formatting is clean..."
+    cargo +nightly fmt --all -- --check
 
     echo "============> FORMAT: DONE! <============"
 fi
@@ -95,25 +93,11 @@ if [ "$clippy_mode" != "no" ]; then
         --target aarch64-linux-android
     )
 
-    # First pass: show what issues exist (non-fatal)
-    echo "--> Checking clippy (preview)..."
-    cargo +nightly clippy --no-deps \
-        --all-targets \
-        --workspace \
-        "${CLIPPY_TARGETS[@]}" \
-        || true
-
-    # Second pass: apply auto-fixes
-    echo "--> Applying clippy fixes..."
+    # Single pass: apply auto-fixes and verify cleanliness
+    echo "--> Applying clippy fixes and verifying (all targets)..."
+    # We run without --no-deps to ensure a full check, but use --fix to
+    # handle what we can automatically.
     cargo +nightly clippy --fix --allow-dirty \
-        --all-targets \
-        --workspace \
-        "${CLIPPY_TARGETS[@]}" \
-        || true
-
-    # Third pass: verify everything is clean (fatal)
-    echo "--> Verifying clippy is clean..."
-    cargo +nightly clippy --no-deps \
         --all-targets \
         --workspace \
         "${CLIPPY_TARGETS[@]}" \
