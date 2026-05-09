@@ -1,6 +1,7 @@
 use std::{
     collections::HashMap,
-    env, fmt,
+    env,
+    fmt::{self, Debug},
     fs::{create_dir_all, write},
     io::{self, Write},
     path::{Path, PathBuf},
@@ -8,7 +9,7 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
-    thread::panicking,
+    thread::{self, panicking},
 };
 
 use anyhow::{Context, Result};
@@ -23,6 +24,7 @@ pub use mount::{
 };
 pub use output::{Capture, Invocation, OutputCheck, OutputContent, OutputInspector, Report};
 pub use scout::Scout;
+pub use time_format;
 pub use util::FixedWidthCounter;
 
 pub mod alpine;
@@ -32,9 +34,10 @@ pub mod fixtures;
 pub mod mount;
 pub mod output;
 pub mod scout;
+pub mod settings;
 pub mod util;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BaseDir {
     pub path: PathBuf,
 }
@@ -62,6 +65,8 @@ pub struct GauntletEnv {
     pub mirage_cmd_path: PathBuf,
     pub scout: Scout,
     pub alpine: Alpine,
+    pub source_filename: String,
+    pub created_datetime: String,
 }
 
 impl GauntletEnv {
@@ -107,27 +112,29 @@ struct GauntletTempInner {
 
 impl Drop for GauntletTempInner {
     fn drop(&mut self) {
-        if panicking()
-            && let Some(report) = self.last_report.lock().unwrap().take()
-        {
-            let mut sink = self.report_sink.lock().unwrap();
-            let _ = writeln!(sink, "\n--- Last command context (test panicked) ---");
-            let _ = write!(sink, "{report}"); // swallow errors -- we're already panicking -- it's not the time to fret over minor failures
-        }
-
-        if self.keep.load(Ordering::Relaxed) || env::var("KEEP_GAUNTLET_TMP").is_ok() || panicking()
-        {
+        if panicking() || self.keep_tmp_dir() {
             self.tmp_dir.disable_cleanup(true);
 
-            eprintln!(
-                "\nGauntlet temp dir preserved at: {}",
-                self.base_dir.relativize(self.tmp_dir.path()).display()
-            );
+            let mut sink = self.report_sink.lock().unwrap();
 
             if let Some(report) = self.last_report.lock().unwrap().take() {
-                eprintln!("\n--- Last command output ---\n{report}");
+                // let _ to swallow errors in drop/panic situation
+                let _ = writeln!(sink, "\n--- Last command output ---\n{report}");
             }
+
+            // let _ to swallow errors in drop/panic situation
+            let _ = writeln!(
+                sink,
+                "\n--- Gauntlet temp dir preserved at: '{}' ---",
+                self.base_dir.relativize(self.tmp_dir.path()).display()
+            );
         }
+    }
+}
+
+impl GauntletTempInner {
+    fn keep_tmp_dir(&mut self) -> bool {
+        self.keep.load(Ordering::Relaxed) || env::var("KEEP_GAUNTLET_TMP").is_ok()
     }
 }
 
@@ -138,17 +145,21 @@ pub struct GauntletTemp {
 
 impl GauntletTemp {
     pub fn new(env: &GauntletEnv) -> Result<Self> {
-        let current_time = time_format::now_ms().context("Failed to get current time")?;
-
-        let formatted_time = time_format::strftime_ms_local("%y%m%d-%H%M%S-{ms}", current_time)
-            .context("Failed to format current time")?;
+        let test_name = thread::current()
+            .name()
+            .unwrap_or("unknown")
+            .replace(":", "-")
+            .replace("--", "-");
 
         let tmp_dir = tempfile::Builder::new()
-            .prefix(&format!("gauntlet-{}-", formatted_time))
+            .prefix(&format!(
+                "{}-{}-",
+                env.source_filename, env.created_datetime
+            ))
+            .suffix(&test_name)
+            .rand_bytes(0)
             .tempdir_in(&env.tmp_dir)
-            .with_context(|| {
-                format!("Failed to create temp dir in '{}'", &env.tmp_dir.display())
-            })?;
+            .with_context(|| format!("Failed to create temp dir in '{}'", env.tmp_dir.display()))?;
 
         let run_name_builder = FixedWidthCounter::new("run", "", 2);
 
@@ -201,6 +212,10 @@ impl GauntletTemp {
 
     pub fn create_mnt_dir(&self, mnt_subdir_path: impl AsRef<Path>) -> PathBuf {
         self.create_dir(Path::new("mounts").join(mnt_subdir_path))
+    }
+
+    pub fn base_dir(&self) -> &BaseDir {
+        &self.inner.base_dir
     }
 
     pub fn create_mnt_pt_dir(&self, mount_point: &str, label: &str) -> PathBuf {
@@ -677,7 +692,7 @@ https://dl-cdn.alpinelinux.org/alpine/v3.23/community
                     },
                     Upper { work_dir } => {
                         let work = match *work_dir {
-                            true => Some(create_overlay_tmp_subdir(format!("{}-wk", &dirname))),
+                            true => Some(create_overlay_tmp_subdir(format!("{}-wk", dirname))),
                             false => None,
                         };
 
@@ -695,7 +710,7 @@ https://dl-cdn.alpinelinux.org/alpine/v3.23/community
         init(&inspector).unwrap_or_else(|e| {
             panic!(
                 "Initializer failed for tmp overlay mount: {:?}: {:?}",
-                &inspector, e
+                inspector, e
             )
         });
 
@@ -722,7 +737,7 @@ https://dl-cdn.alpinelinux.org/alpine/v3.23/community
         let host_path = self.tmp.create_mnt_pt_dir(mount_point.as_ref(), "bind");
 
         init(&host_path)
-            .with_context(|| format!("Initializer failed for tmp bind mount: {:?}", &host_path))
+            .with_context(|| format!("Initializer failed for tmp bind mount: {:?}", host_path))
             .unwrap();
 
         self.with_bind_mount(mount_point.as_ref(), host_path, mode)
@@ -980,13 +995,16 @@ mod tests {
     }
 
     fn create_test_env() -> GauntletEnv {
-        let tmp: PathBuf = env::temp_dir();
+        let tmp = env::temp_dir().join(format!("mirage-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&tmp);
         GauntletEnv {
-            base_dir: BaseDir::new("/tmp"),
+            base_dir: BaseDir::new(&tmp),
             tmp_dir: tmp.clone(),
             mirage_cmd_path: "/usr/bin/echo".into(),
             scout: Scout::new("/tmp/scout"),
             alpine: Alpine::new(alpine::ALPINE_TAR_PATH, &tmp),
+            source_filename: "test".to_string(),
+            created_datetime: "test".to_string(),
         }
     }
 
@@ -1039,6 +1057,7 @@ mod tests {
     }
 
     fn create_test_report_with_files(exit_code: Option<i32>, files: &TestFiles) -> Report {
+        let base_dir = BaseDir::new(files.log_path.parent().unwrap());
         Report::new(
             vec![],
             HashMap::new(),
@@ -1050,9 +1069,12 @@ mod tests {
             vec!["-ec".to_string(), "echo hello world".to_string()],
             exit_code,
             Capture {
-                stdout: OutputInspector::new("OUT", files.stdout_path.clone()),
-                stderr: OutputInspector::new("ERR", files.stderr_path.clone()),
-                log: OutputInspector::new("LOG", files.log_path.clone()),
+                stdout: OutputInspector::new("OUT", files.stdout_path.clone())
+                    .with_base_dir(base_dir.clone()),
+                stderr: OutputInspector::new("ERR", files.stderr_path.clone())
+                    .with_base_dir(base_dir.clone()),
+                log: OutputInspector::new("LOG", files.log_path.clone())
+                    .with_base_dir(base_dir),
             },
         )
     }
@@ -1073,7 +1095,7 @@ mod tests {
 
         assert!(result.is_err());
         let output = buffer.take_output();
-        assert!(output.contains("--- Last command context (test panicked) ---"));
+        assert!(output.contains("--- Last command output ---"));
         assert!(output.contains("SUB CMD:"));
         assert!(output.contains("CMD:"));
     }
@@ -1093,7 +1115,7 @@ mod tests {
 
         assert!(result.is_err());
         let output = buffer.take_output();
-        assert!(output.contains("--- Last command context (test panicked) ---"));
+        assert!(output.contains("--- Last command output ---"));
     }
 
     #[test]
@@ -1111,7 +1133,7 @@ mod tests {
 
         assert!(result.is_err());
         let output = buffer.take_output();
-        assert!(output.contains("--- Last command context (test panicked) ---"));
+        assert!(output.contains("--- Last command output ---"));
     }
 
     // ── No panic or no report → nothing extra printed ───────────────────
@@ -1130,7 +1152,7 @@ mod tests {
 
         assert!(result.is_err());
         let output = buffer.take_output();
-        assert!(!output.contains("--- Last command context"));
+        assert!(!output.contains("--- Last command output"));
     }
 
     #[test]
@@ -1147,7 +1169,7 @@ mod tests {
 
         let output = buffer.take_output();
         assert!(
-            !output.contains("--- Last command context"),
+            !output.contains("--- Last command output"),
             "Report should NOT be printed on normal drop"
         );
     }
@@ -1215,16 +1237,19 @@ mod tests {
         let output = buffer.take_output();
 
         // Run with --nocapture to see actual output if this assertion fails
-        let log_path = files.log_path.display();
         let expected = format!(
             r#"
---- Last command context (test panicked) ---
+--- Last command output ---
 SUB CMD: /bin/sh -ec 'echo hello world' # -> exit: 0
+
 FULL CMD:
   $  mirage -b /host:/guest
+
 OUT: <1 line>: hello from stdout
+
 ERR: <empty>
-LOG: <50 lines>:
+
+LOG: <20/50 lines shown> (see: log):
   > log line 001
   > log line 002
   > log line 003
@@ -1236,7 +1261,7 @@ LOG: <50 lines>:
   > log line 009
   > log line 010
 ----------------------------------------8<----------------------------------------
-... 30 lines omitted, see: {log_path}
+... 30 lines omitted, see: log
 ----------------------------------------8<----------------------------------------
   > log line 041
   > log line 042
@@ -1248,6 +1273,9 @@ LOG: <50 lines>:
   > log line 048
   > log line 049
   > log line 050
+
+
+--- Gauntlet temp dir preserved at: 'test-test-tests-test_panic_report_exact_output_exit_0' ---
 "#
         );
         assert_eq!(output, expected);
@@ -1271,16 +1299,19 @@ LOG: <50 lines>:
         let output = buffer.take_output();
 
         // Run with --nocapture to see actual output if this assertion fails
-        let log_path = files.log_path.display();
         let expected = format!(
             r#"
---- Last command context (test panicked) ---
+--- Last command output ---
 SUB CMD: /bin/sh -ec 'echo hello world' # -> exit: 42
+
 FULL CMD:
   $  mirage -b /host:/guest
+
 OUT: <1 line>: hello from stdout
+
 ERR: <empty>
-LOG: <50 lines>:
+
+LOG: <20/50 lines shown> (see: log):
   > log line 001
   > log line 002
   > log line 003
@@ -1292,7 +1323,7 @@ LOG: <50 lines>:
   > log line 009
   > log line 010
 ----------------------------------------8<----------------------------------------
-... 30 lines omitted, see: {log_path}
+... 30 lines omitted, see: log
 ----------------------------------------8<----------------------------------------
   > log line 041
   > log line 042
@@ -1304,6 +1335,9 @@ LOG: <50 lines>:
   > log line 048
   > log line 049
   > log line 050
+
+
+--- Gauntlet temp dir preserved at: 'test-test-tests-test_panic_report_exact_output_exit_42' ---
 "#
         );
         assert_eq!(output, expected);

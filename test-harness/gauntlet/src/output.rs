@@ -6,7 +6,6 @@ use std::{
     io::{BufRead, BufReader},
     iter::chain,
     path::{Path, PathBuf},
-    sync::LazyLock,
     thread,
 };
 
@@ -21,9 +20,6 @@ use util::{
     },
     fs::ReadLines,
 };
-
-#[cfg(test)]
-use util::fmt::trunc::Overflow;
 
 use crate::{Mount, MountImplementation, OverlayInspector};
 
@@ -200,7 +196,7 @@ impl<'a> OutputContent<'a> {
         collector.build(path.as_ref())
     }
 
-    fn format(&self, label: &str) -> String {
+    fn format(&self, label: &str, base_dir: Option<&crate::BaseDir>) -> String {
         match self {
             OutputContent::Empty => format!("{}: <empty>\n", label),
             OutputContent::SingleLine { line } => {
@@ -229,13 +225,17 @@ impl<'a> OutputContent<'a> {
                     .map(|line| format!("  > {}\n", line))
                     .collect::<String>();
 
+                let rel_path = base_dir
+                    .map(|bd| bd.relativize(path))
+                    .unwrap_or_else(|| path.clone());
+
                 let omitted = format!(
                     r#"----------------------------------------8<----------------------------------------
 ... {} lines omitted, see: {}
 ----------------------------------------8<----------------------------------------
 "#,
                     omitted_line_count,
-                    path.display(),
+                    rel_path.display(),
                 );
 
                 let tail_str = tail
@@ -244,8 +244,14 @@ impl<'a> OutputContent<'a> {
                     .collect::<String>();
 
                 format!(
-                    "{}: <{} lines>:\n{}{}{}",
-                    label, total_line_count, head_str, omitted, tail_str,
+                    "{}: <{}/{} lines shown> (see: {}):\n{}{}{}",
+                    label,
+                    head.len() + tail.len(),
+                    total_line_count,
+                    rel_path.display(),
+                    head_str,
+                    omitted,
+                    tail_str,
                 )
             }
             OutputContent::ReadError {
@@ -297,9 +303,9 @@ impl Display for Report {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "SUB CMD: {}\nFULL CMD:\n  $ {}\n{}{}{}",
+            "SUB CMD: {}\n\nFULL CMD:\n  $ {}\n\n{}\n{}\n{}",
             self.format_run_sub_cmd(),
-            MAX_CMD_LENGTH.curtail_str(&self.format_command_line()),
+            super::settings::MAX_REPORT_CMD_LINE_LENGTH.curtail_str(&self.format_command_line()),
             self.capture.stdout,
             self.capture.stderr,
             self.capture.log,
@@ -307,12 +313,7 @@ impl Display for Report {
     }
 }
 
-static MAX_CMD_LENGTH: LazyLock<Truncate<Rune>> = LazyLock::new(|| Truncate::at(750));
-
 impl Report {
-    const MAX_SUB_CMD_LENGTH: usize = 100;
-    const MAX_SUB_ARG_LENGTH: usize = 50;
-
     pub fn new(
         merged_mounts: Vec<Mount>,
         envs: HashMap<String, String>,
@@ -346,7 +347,7 @@ impl Report {
         let mut argv = chain(
             Some(self.program.clone()),
             self.program_args.iter().map(quote_shell_arg).map(|arg| {
-                Truncate::at(Self::MAX_SUB_ARG_LENGTH)
+                Truncate::at(super::settings::MAX_REPORT_SUBCMD_ARG_LENGTH)
                     .curtail_str(&arg)
                     .into_owned()
             }),
@@ -354,7 +355,7 @@ impl Report {
         .collect::<Vec<_>>()
         .join(" ");
 
-        Truncate::at(Self::MAX_SUB_CMD_LENGTH).curtail_mut(&mut argv);
+        Truncate::at(super::settings::MAX_REPORT_SUBCMD_LENGTH).curtail_mut(&mut argv);
 
         let formatted_exit_code = self.exit_code.map_or_else(
             || "<none/killed>".to_string(),
@@ -542,24 +543,31 @@ impl Report {
 pub struct OutputInspector {
     pub label: String,
     pub path: PathBuf,
+    pub base_dir: Option<crate::BaseDir>,
 }
 
 impl Display for OutputInspector {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}", self.content().format(&self.label))
+        write!(
+            f,
+            "{}",
+            self.content().format(&self.label, self.base_dir.as_ref())
+        )
     }
 }
 
-pub static MAX_LINE_LENGTH: LazyLock<Truncate<Rune>> = LazyLock::new(|| Truncate::at(512));
-
 impl OutputInspector {
-    pub const PAGE_SIZE: usize = 20;
-
     pub fn new(label: impl Into<String>, path: impl Into<PathBuf>) -> Self {
         Self {
             label: label.into(),
             path: path.into(),
+            base_dir: None,
         }
+    }
+
+    pub fn with_base_dir(mut self, base_dir: crate::BaseDir) -> Self {
+        self.base_dir = Some(base_dir);
+        self
     }
 
     pub fn read_lines_ok(&self) -> impl Iterator<Item = String> {
@@ -580,7 +588,11 @@ impl OutputInspector {
     /// Provides a categorized view of the output content.
     /// Lazy: only reads head/tail of the file if it's large.
     pub fn content(&self) -> OutputContent<'static> {
-        match OutputContent::from_path(&self.path, Self::PAGE_SIZE, &MAX_LINE_LENGTH) {
+        match OutputContent::from_path(
+            &self.path,
+            super::settings::MAX_OUTPUT_LINES_PER_STREAM,
+            &super::settings::MAX_OUTPUT_LINE_LENGTH,
+        ) {
             Ok(content) => content,
             Err(e) => OutputContent::ReadError {
                 path: self.path.clone(),
@@ -650,6 +662,7 @@ impl OutputInspector {
         Self {
             label: label.into(),
             path: self.path.to_owned(),
+            base_dir: self.base_dir.clone(),
         }
     }
 
@@ -791,17 +804,25 @@ impl<'a> OutputCheck<'a> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use std::io::Write;
+
     use tempfile::NamedTempFile;
+
+    use util::fmt::trunc::Overflow;
+
+    use super::*;
 
     #[test]
     fn test_output_content_empty() {
         let file = NamedTempFile::new().unwrap();
         let path = file.path();
         let text = std::fs::read_to_string(path).unwrap();
-        let content =
-            OutputContent::from_text(&text, path, OutputInspector::PAGE_SIZE, &Truncate::None);
+        let content = OutputContent::from_text(
+            &text,
+            path,
+            super::super::settings::MAX_OUTPUT_LINES_PER_STREAM,
+            &Truncate::None,
+        );
         assert_eq!(content, OutputContent::Empty);
     }
 
@@ -811,8 +832,12 @@ mod tests {
         writeln!(file, "line1").unwrap();
         let path = file.path();
         let text = std::fs::read_to_string(path).unwrap();
-        let content =
-            OutputContent::from_text(&text, path, OutputInspector::PAGE_SIZE, &Truncate::None);
+        let content = OutputContent::from_text(
+            &text,
+            path,
+            super::super::settings::MAX_OUTPUT_LINES_PER_STREAM,
+            &Truncate::None,
+        );
         assert_eq!(
             content,
             OutputContent::SingleLine {
@@ -824,7 +849,7 @@ mod tests {
     #[test]
     fn test_output_content_single_page_boundary() {
         let mut file = NamedTempFile::new().unwrap();
-        let lines: Vec<String> = (1..=OutputInspector::PAGE_SIZE)
+        let lines: Vec<String> = (1..=super::super::settings::MAX_OUTPUT_LINES_PER_STREAM)
             .map(|i| format!("line{}", i))
             .collect();
         for line in &lines {
@@ -833,8 +858,12 @@ mod tests {
 
         let path = file.path();
         let text = std::fs::read_to_string(path).unwrap();
-        let content =
-            OutputContent::from_text(&text, path, OutputInspector::PAGE_SIZE, &Truncate::None);
+        let content = OutputContent::from_text(
+            &text,
+            path,
+            super::super::settings::MAX_OUTPUT_LINES_PER_STREAM,
+            &Truncate::None,
+        );
         if let OutputContent::SinglePage {
             lines: actual_lines,
         } = content
@@ -850,7 +879,7 @@ mod tests {
     #[test]
     fn test_output_content_multi_page_truncation() {
         let mut file = NamedTempFile::new().unwrap();
-        let total_lines = OutputInspector::PAGE_SIZE + 2;
+        let total_lines = super::super::settings::MAX_OUTPUT_LINES_PER_STREAM + 2;
         let lines: Vec<String> = (1..=total_lines).map(|i| format!("line{}", i)).collect();
         for line in &lines {
             writeln!(file, "{}", line).unwrap();
@@ -858,8 +887,12 @@ mod tests {
 
         let path = file.path();
         let text = std::fs::read_to_string(path).unwrap();
-        let content =
-            OutputContent::from_text(&text, path, OutputInspector::PAGE_SIZE, &Truncate::None);
+        let content = OutputContent::from_text(
+            &text,
+            path,
+            super::super::settings::MAX_OUTPUT_LINES_PER_STREAM,
+            &Truncate::None,
+        );
         if let OutputContent::MultiPage {
             head,
             tail,
@@ -870,8 +903,14 @@ mod tests {
         {
             assert_eq!(total_line_count, total_lines);
             assert_eq!(omitted_line_count, 2);
-            assert_eq!(head.len(), OutputInspector::PAGE_SIZE / 2);
-            assert_eq!(tail.len(), OutputInspector::PAGE_SIZE / 2);
+            assert_eq!(
+                head.len(),
+                super::super::settings::MAX_OUTPUT_LINES_PER_STREAM / 2
+            );
+            assert_eq!(
+                tail.len(),
+                super::super::settings::MAX_OUTPUT_LINES_PER_STREAM / 2
+            );
             assert_eq!(head[0], "line1");
             assert_eq!(tail[tail.len() - 1], format!("line{}", total_lines));
         } else {
@@ -970,20 +1009,20 @@ mod tests {
 
         // Empty
         let empty = OutputContent::Empty;
-        assert_eq!(empty.format("STDOUT"), "STDOUT: <empty>\n");
+        assert_eq!(empty.format("STDOUT", None), "STDOUT: <empty>\n");
 
         // SingleLine
         let single = OutputContent::SingleLine {
             line: Cow::Borrowed("hello"),
         };
-        assert_eq!(single.format("STDOUT"), "STDOUT: <1 line>: hello\n");
+        assert_eq!(single.format("STDOUT", None), "STDOUT: <1 line>: hello\n");
 
         // SinglePage
         let page = OutputContent::SinglePage {
             lines: vec![Cow::Borrowed("l1"), Cow::Borrowed("l2")],
         };
         assert_eq!(
-            page.format("STDOUT"),
+            page.format("STDOUT", None),
             "STDOUT: <2 lines>:\n  > l1\n  > l2\n"
         );
 
@@ -995,8 +1034,8 @@ mod tests {
             total_line_count: 10,
             omitted_line_count: 8,
         };
-        let formatted = multi.format("STDOUT");
-        assert!(formatted.contains("STDOUT: <10 lines>:"));
+        let formatted = multi.format("STDOUT", None);
+        assert!(formatted.contains("STDOUT: <2/10 lines shown> (see: /tmp/test.log):"));
         assert!(formatted.contains("  > h1\n"));
         assert!(formatted.contains("... 8 lines omitted, see: /tmp/test.log"));
         assert!(formatted.contains("  > t1\n"));
@@ -1007,7 +1046,7 @@ mod tests {
             message: "access denied".to_string(),
             source: Some("permission denied".to_string()),
         };
-        let formatted = err.format("STDOUT");
+        let formatted = err.format("STDOUT", None);
         assert!(formatted.contains("STDOUT: <read error: access denied"));
         assert!(formatted.contains("(path: /tmp/test.log)"));
         assert!(formatted.contains("source: permission denied"));
@@ -1047,10 +1086,10 @@ mod tests {
             OutputContent::ReadError { path: ref p, .. } => assert_eq!(p, path),
             _ => panic!("Expected ReadError, got {:?}", content),
         }
-        assert!(content.format("STDOUT").contains("failed to open file"));
+        assert!(content.format("STDOUT", None).contains("failed to open file"));
         assert!(
             content
-                .format("STDOUT")
+                .format("STDOUT", None)
                 .contains("/tmp/definitely_not_a_real_file_12345")
         );
     }

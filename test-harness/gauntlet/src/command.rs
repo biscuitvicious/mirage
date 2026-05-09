@@ -257,9 +257,12 @@ impl Command {
             self.args,
             exit_code,
             Capture {
-                stdout: OutputInspector::new("OUT", out_path),
-                stderr: OutputInspector::new("ERR", err_path),
-                log: OutputInspector::new("LOG", log_path),
+                stdout: OutputInspector::new("OUT", out_path)
+                    .with_base_dir(self.context_store.base_dir().clone()),
+                stderr: OutputInspector::new("ERR", err_path)
+                    .with_base_dir(self.context_store.base_dir().clone()),
+                log: OutputInspector::new("LOG", log_path)
+                    .with_base_dir(self.context_store.base_dir().clone()),
             },
         );
 

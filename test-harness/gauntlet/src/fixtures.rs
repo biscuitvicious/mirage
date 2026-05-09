@@ -61,12 +61,26 @@ macro_rules! define_gauntlet_env {
 
                 let alpine_tmp = tmp_dir.clone();
 
+                let source_filename = ::std::path::Path::new(file!())
+                    .file_stem()
+                    .unwrap_or(::std::ffi::OsStr::new("e2e_test"))
+                    .to_string_lossy()
+                    .into_owned();
+
+                let created_datetime = ::gauntlet::time_format::strftime_ms_local(
+                    "%y%m%d-%H%M%S",
+                    ::gauntlet::time_format::now_ms().unwrap(),
+                )
+                .unwrap();
+
                 ::gauntlet::GauntletEnv {
                     base_dir: ::gauntlet::BaseDir::new(base_dir),
                     tmp_dir,
                     mirage_cmd_path: mirage_cmd,
                     scout: ::gauntlet::Scout::new(scout_path),
                     alpine: ::gauntlet::Alpine::new(alpine_tar, alpine_tmp),
+                    source_filename,
+                    created_datetime,
                 }
             });
     };
