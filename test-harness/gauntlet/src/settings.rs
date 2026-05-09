@@ -40,8 +40,14 @@ pub const MAX_REPORT_SUBCMD_ARG_LENGTH: usize = 50;
 /// Typical text compresses ~5-10x, so 128KB raw ≈ 13-26KB compressed.
 pub const CAPTURE_RAW_MEMORY_THRESHOLD: usize = 128 * 1024;
 
+/// Specific threshold for logs (5x larger).
+pub const CAPTURE_LOG_RAW_MEMORY_THRESHOLD: usize = 5 * CAPTURE_RAW_MEMORY_THRESHOLD;
+
 /// Maximum compressed bytes to keep in memory before spilling to disk.
 ///
 /// Once the gzip-compressed buffer exceeds this, it is written to a
 /// `.gz` file and all subsequent writes go directly to disk.
 pub const CAPTURE_COMPRESSED_MEMORY_THRESHOLD: usize = 2 * 1024 * 1024;
+
+/// Specific threshold for logs (5x larger, 10MB).
+pub const CAPTURE_LOG_COMPRESSED_MEMORY_THRESHOLD: usize = 5 * CAPTURE_COMPRESSED_MEMORY_THRESHOLD;

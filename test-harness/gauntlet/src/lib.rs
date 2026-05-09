@@ -22,7 +22,10 @@ pub use mount::{
     AutoTmpOverlayLayerSpec, Mount, MountImplementation, MountMode, OverlayInspector, OverlayLayer,
     OverlayLayerImplementation, OverlayLayerKind,
 };
-pub use output::{Capture, Invocation, OutputCheck, OutputContent, OutputInspector, Report};
+pub use output::{
+    Capture, CaptureState, CaptureStats, Invocation, OutputCheck, OutputContent, OutputInspector,
+    Report,
+};
 pub use scout::Scout;
 pub use time_format;
 pub use util::FixedWidthCounter;
@@ -68,11 +71,86 @@ pub struct GauntletEnv {
     pub alpine: Alpine,
     pub source_filename: String,
     pub created_datetime: String,
+    pub stats_registry: Arc<Mutex<Vec<TestCaptureStats>>>,
+}
+
+#[derive(Debug, Clone)]
+pub struct TestCaptureStats {
+    pub test_name: String,
+    pub stdout: CaptureStats,
+    pub stderr: CaptureStats,
+    pub log: CaptureStats,
 }
 
 impl GauntletEnv {
     pub fn cleanup(&self) {
         self.alpine.release();
+        self.print_capture_stats_summary();
+    }
+
+    fn print_capture_stats_summary(&self) {
+        let stats = self.stats_registry.lock().unwrap();
+        if stats.is_empty() {
+            return;
+        }
+
+        eprintln!(
+            "\n============> GAUNTLET CAPTURE SUMMARY ({} tests) <============",
+            stats.len()
+        );
+
+        fn print_stream_stats(name: &str, data: Vec<CaptureStats>) {
+            if data.is_empty() {
+                return;
+            }
+
+            let mut uncompressed: Vec<usize> = data.iter().map(|s| s.total_uncompressed).collect();
+            uncompressed.sort_unstable();
+
+            let total_uncompressed: usize = uncompressed.iter().sum();
+            let min = uncompressed[0];
+            let max = uncompressed[uncompressed.len() - 1];
+            let mean = total_uncompressed / uncompressed.len();
+            let median = uncompressed[uncompressed.len() / 2];
+
+            let mut states = HashMap::new();
+            for s in data.iter() {
+                *states.entry(s.state).or_insert(0) += 1;
+            }
+
+            let state_str = states
+                .iter()
+                .map(|(state, count)| format!("{}: {} tests", state, count))
+                .collect::<Vec<_>>()
+                .join(", ");
+
+            eprintln!(
+                "{:<8} | unc: {:>8} (min: {:>7}, mean: {:>7}, med: {:>7}, max: {:>7})",
+                name,
+                format_size(total_uncompressed),
+                format_size(min),
+                format_size(mean),
+                format_size(median),
+                format_size(max),
+            );
+            eprintln!("{:8} | states: [{}]", "", state_str);
+        }
+
+        print_stream_stats("Stdout", stats.iter().map(|s| s.stdout).collect());
+        print_stream_stats("Stderr", stats.iter().map(|s| s.stderr).collect());
+        print_stream_stats("Log", stats.iter().map(|s| s.log).collect());
+
+        eprintln!("===============================================================\n");
+    }
+}
+
+fn format_size(bytes: usize) -> String {
+    if bytes < 1024 {
+        format!("{}B", bytes)
+    } else if bytes < 1024 * 1024 {
+        format!("{:.1}K", bytes as f64 / 1024.0)
+    } else {
+        format!("{:.1}M", bytes as f64 / (1024.0 * 1024.0))
     }
 }
 
@@ -103,26 +181,67 @@ impl ReportSink {
 #[derive(Debug)]
 struct GauntletTempInner {
     base_dir: BaseDir,
+    test_name: String,
     keep: AtomicBool,
     tmp_dir: TempDir,
     identity_mnt_dir_name_builder: Mutex<FixedWidthCounter>,
     run_name_builder: Mutex<FixedWidthCounter>,
     last_report: Mutex<Option<Report>>,
     report_sink: Mutex<ReportSink>,
+    stats_registry: Arc<Mutex<Vec<TestCaptureStats>>>,
 }
 
 impl Drop for GauntletTempInner {
     fn drop(&mut self) {
+        let report = self.last_report.lock().unwrap().take();
+
+        // Record stats if we have a report.
+        if let Some(ref report) = report {
+            let (stdout, stderr, log) = report.capture.stats();
+            if let (Some(stdout), Some(stderr), Some(log)) = (stdout, stderr, log) {
+                self.stats_registry.lock().unwrap().push(TestCaptureStats {
+                    test_name: self.test_name.clone(),
+                    stdout,
+                    stderr,
+                    log,
+                });
+            }
+        }
+
         if panicking() || self.keep_tmp_dir() {
             self.tmp_dir.disable_cleanup(true);
 
             // Flush any in-memory stdout/stderr/log to disk so they can be
             // inspected after the test exits.
-            if let Some(report) = self.last_report.lock().unwrap().take() {
+            if let Some(report) = report {
                 let _ = report.capture.flush_to_disk();
 
                 let mut sink = self.report_sink.lock().unwrap();
                 let _ = writeln!(sink, "\n--- Last command output ---\n{report}");
+
+                // Append capture stats to the preservation report.
+                let (stdout, stderr, log) = report.capture.stats();
+                if let (Some(stdout), Some(stderr), Some(log)) = (stdout, stderr, log) {
+                    let _ = writeln!(sink, "\n--- Capture Telemetry ---");
+                    let _ = writeln!(
+                        sink,
+                        "  stdout: {:>8} ({})",
+                        format_size(stdout.total_uncompressed),
+                        stdout.state
+                    );
+                    let _ = writeln!(
+                        sink,
+                        "  stderr: {:>8} ({})",
+                        format_size(stderr.total_uncompressed),
+                        stderr.state
+                    );
+                    let _ = writeln!(
+                        sink,
+                        "     log: {:>8} ({})",
+                        format_size(log.total_uncompressed),
+                        log.state
+                    );
+                }
             }
 
             // let _ to swallow errors in drop/panic situation
@@ -174,12 +293,14 @@ impl GauntletTemp {
         Ok(Self {
             inner: Arc::new(GauntletTempInner {
                 base_dir: env.base_dir.clone(),
+                test_name,
                 keep: AtomicBool::new(false),
                 tmp_dir,
                 identity_mnt_dir_name_builder: Mutex::new(identity_mnt_dir_name_builder),
                 run_name_builder: Mutex::new(run_name_builder),
                 last_report: Mutex::new(None),
                 report_sink: Mutex::new(ReportSink::stderr()),
+                stats_registry: env.stats_registry.clone(),
             }),
         })
     }
@@ -969,7 +1090,7 @@ mod tests {
     };
 
     use super::{
-        output::{Capture, CaptureData, Invocation, OutputInspector},
+        output::{Capture, CaptureData, CaptureState, CaptureStats, Invocation, OutputInspector},
         *,
     };
 
@@ -1009,6 +1130,7 @@ mod tests {
             alpine: Alpine::new(alpine::ALPINE_TAR_PATH, &tmp),
             source_filename: "test".to_string(),
             created_datetime: "test".to_string(),
+            stats_registry: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
@@ -1228,6 +1350,11 @@ mod tests {
                         CaptureData::Raw {
                             path: out_path.clone(),
                             data: b"hello stdout".to_vec(),
+                            stats: CaptureStats {
+                                total_uncompressed: 12,
+                                total_compressed: None,
+                                state: CaptureState::RawMemory,
+                            },
                         },
                     ),
                     stderr: OutputInspector::new(
@@ -1235,6 +1362,11 @@ mod tests {
                         CaptureData::Raw {
                             path: err_path.clone(),
                             data: b"hello stderr".to_vec(),
+                            stats: CaptureStats {
+                                total_uncompressed: 12,
+                                total_compressed: None,
+                                state: CaptureState::RawMemory,
+                            },
                         },
                     ),
                     log: OutputInspector::new(
@@ -1242,6 +1374,11 @@ mod tests {
                         CaptureData::Raw {
                             path: log_path.clone(),
                             data: b"hello log".to_vec(),
+                            stats: CaptureStats {
+                                total_uncompressed: 9,
+                                total_compressed: None,
+                                state: CaptureState::RawMemory,
+                            },
                         },
                     ),
                 },

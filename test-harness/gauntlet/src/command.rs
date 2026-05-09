@@ -23,7 +23,10 @@ use crate::{
     capture::{self, StreamType},
     mount::Mount,
     output::{Capture, Invocation, OutputInspector, Report},
-    settings::{CAPTURE_COMPRESSED_MEMORY_THRESHOLD, CAPTURE_RAW_MEMORY_THRESHOLD},
+    settings::{
+        CAPTURE_COMPRESSED_MEMORY_THRESHOLD, CAPTURE_LOG_COMPRESSED_MEMORY_THRESHOLD,
+        CAPTURE_LOG_RAW_MEMORY_THRESHOLD, CAPTURE_RAW_MEMORY_THRESHOLD,
+    },
 };
 
 #[must_use = "Command must be executed with .ok(), .err(), or .exit()"]
@@ -212,8 +215,8 @@ impl Command {
         );
         let log_cap = TieredCapture::new(
             &log_path,
-            CAPTURE_RAW_MEMORY_THRESHOLD,
-            CAPTURE_COMPRESSED_MEMORY_THRESHOLD,
+            CAPTURE_LOG_RAW_MEMORY_THRESHOLD,
+            CAPTURE_LOG_COMPRESSED_MEMORY_THRESHOLD,
         );
 
         let (stdout_read, stdout_write) = pipe().expect("Should create stdout pipe");

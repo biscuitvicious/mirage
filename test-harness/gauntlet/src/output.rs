@@ -14,7 +14,7 @@ use anyhow::{Context, Result};
 use flate2::read::GzDecoder;
 use regex::Regex;
 
-pub use util::io::CaptureData;
+pub use util::io::{CaptureData, CaptureState, CaptureStats};
 use util::{
     fmt::{
         quote_shell_arg, quote_shell_args,
@@ -325,6 +325,16 @@ impl Capture {
         self.log.flush_to_disk()?;
         Ok(())
     }
+
+    pub fn stats(
+        &self,
+    ) -> (
+        Option<CaptureStats>,
+        Option<CaptureStats>,
+        Option<CaptureStats>,
+    ) {
+        (self.stdout.stats(), self.stderr.stats(), self.log.stats())
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -584,11 +594,13 @@ pub enum OutputSource {
     /// Read from a file on disk (plain or `.gz`).
     File(PathBuf),
     /// Uncompressed bytes held in memory.
-    Raw(PathBuf, Vec<u8>),
+    Raw(PathBuf, Vec<u8>, CaptureStats),
     /// Gzip-compressed bytes held in memory.
-    Compressed(PathBuf, Vec<u8>),
+    Compressed(PathBuf, Vec<u8>, CaptureStats),
     /// Uncompressed file already on disk.
-    SpilledRaw(PathBuf),
+    SpilledRaw(PathBuf, CaptureStats),
+    /// Compressed file already on disk.
+    SpilledCompressed(PathBuf, CaptureStats),
 }
 
 impl From<PathBuf> for OutputSource {
@@ -606,10 +618,14 @@ impl From<&Path> for OutputSource {
 impl From<CaptureData> for OutputSource {
     fn from(data: CaptureData) -> Self {
         match data {
-            CaptureData::Raw { path, data } => OutputSource::Raw(path, data),
-            CaptureData::Compressed { path, data } => OutputSource::Compressed(path, data),
-            CaptureData::SpilledRaw { path } => OutputSource::SpilledRaw(path),
-            CaptureData::SpilledToFile { path } => OutputSource::File(path),
+            CaptureData::Raw { path, data, stats } => OutputSource::Raw(path, data, stats),
+            CaptureData::Compressed { path, data, stats } => {
+                OutputSource::Compressed(path, data, stats)
+            }
+            CaptureData::SpilledRaw { path, stats } => OutputSource::SpilledRaw(path, stats),
+            CaptureData::SpilledToFile { path, stats } => {
+                OutputSource::SpilledCompressed(path, stats)
+            }
         }
     }
 }
@@ -645,12 +661,25 @@ impl OutputInspector {
         self
     }
 
+    /// Returns capture statistics if available.
+    pub fn stats(&self) -> Option<CaptureStats> {
+        match &self.source {
+            OutputSource::File(_) => None,
+            OutputSource::Raw(_, _, stats) => Some(*stats),
+            OutputSource::Compressed(_, _, stats) => Some(*stats),
+            OutputSource::SpilledRaw(_, stats) => Some(*stats),
+            OutputSource::SpilledCompressed(_, stats) => Some(*stats),
+        }
+    }
+
     pub fn read_lines_ok(&self) -> Box<dyn Iterator<Item = Cow<'_, str>> + '_> {
         match &self.source {
-            OutputSource::File(path) | OutputSource::SpilledRaw(path) => {
+            OutputSource::File(path)
+            | OutputSource::SpilledRaw(path, _)
+            | OutputSource::SpilledCompressed(path, _) => {
                 Box::new(path.as_path().read_lines_ok().map(Cow::Owned))
             }
-            OutputSource::Raw(_, vec) => match str::from_utf8(vec) {
+            OutputSource::Raw(_, vec, _) => match str::from_utf8(vec) {
                 Ok(text) => Box::new(text.lines().map(Cow::Borrowed)),
                 Err(_) => Box::new(
                     BufReader::new(Cursor::new(&vec[..]))
@@ -658,7 +687,7 @@ impl OutputInspector {
                         .map(|l| Cow::Owned(l.unwrap_or_default())),
                 ),
             },
-            OutputSource::Compressed(_, vec) => Box::new(
+            OutputSource::Compressed(_, vec, _) => Box::new(
                 BufReader::new(GzDecoder::new(Cursor::new(&vec[..])))
                     .lines()
                     .map(|l| Cow::Owned(l.unwrap_or_default())),
@@ -687,10 +716,12 @@ impl OutputInspector {
         let policy = &super::settings::MAX_OUTPUT_LINE_LENGTH;
         let display_path = self.display_path().to_path_buf();
         let result = match &self.source {
-            OutputSource::File(path) | OutputSource::SpilledRaw(path) => {
+            OutputSource::File(path)
+            | OutputSource::SpilledRaw(path, _)
+            | OutputSource::SpilledCompressed(path, _) => {
                 OutputContent::from_path(path, page_size, policy)
             }
-            OutputSource::Raw(_, vec) => match str::from_utf8(vec) {
+            OutputSource::Raw(_, vec, _) => match str::from_utf8(vec) {
                 Ok(text) => Ok(OutputContent::from_text(
                     text,
                     &display_path,
@@ -704,7 +735,7 @@ impl OutputInspector {
                     policy,
                 ),
             },
-            OutputSource::Compressed(_, vec) => OutputContent::from_reader(
+            OutputSource::Compressed(_, vec, _) => OutputContent::from_reader(
                 BufReader::new(GzDecoder::new(Cursor::new(&vec[..]))),
                 &display_path,
                 page_size,
@@ -725,8 +756,10 @@ impl OutputInspector {
     /// process exits.
     pub fn flush_to_disk(&self) -> io::Result<()> {
         match &self.source {
-            OutputSource::File(_) | OutputSource::SpilledRaw(_) => Ok(()),
-            OutputSource::Raw(path, vec) | OutputSource::Compressed(path, vec) => {
+            OutputSource::File(_)
+            | OutputSource::SpilledRaw(_, _)
+            | OutputSource::SpilledCompressed(_, _) => Ok(()),
+            OutputSource::Raw(path, vec, _) | OutputSource::Compressed(path, vec, _) => {
                 let mut file = OpenOptions::new()
                     .create(true)
                     .truncate(true)
@@ -742,9 +775,10 @@ impl OutputInspector {
     fn display_path(&self) -> &Path {
         match &self.source {
             OutputSource::File(path) => path,
-            OutputSource::Raw(path, _) => path,
-            OutputSource::Compressed(path, _) => path,
-            OutputSource::SpilledRaw(path) => path,
+            OutputSource::Raw(path, _, _) => path,
+            OutputSource::Compressed(path, _, _) => path,
+            OutputSource::SpilledRaw(path, _) => path,
+            OutputSource::SpilledCompressed(path, _) => path,
         }
     }
 
@@ -1206,9 +1240,14 @@ mod tests {
     #[test]
     fn test_output_inspector_raw_zero_copy() {
         // Valid UTF-8 raw data uses the zero-copy from_text path.
+        let stats = CaptureStats {
+            total_uncompressed: 12,
+            total_compressed: None,
+            state: CaptureState::RawMemory,
+        };
         let inspector = OutputInspector::new(
             "OUT",
-            OutputSource::Raw(PathBuf::from("test.out"), b"line1\nline2\n".to_vec()),
+            OutputSource::Raw(PathBuf::from("test.out"), b"line1\nline2\n".to_vec(), stats),
         );
         assert_eq!(
             inspector.read_lines_ok().collect::<Vec<_>>(),
@@ -1230,9 +1269,14 @@ mod tests {
         encoder.write_all(b"line1\nline2\n").unwrap();
         let compressed = encoder.finish().unwrap();
 
+        let stats = CaptureStats {
+            total_uncompressed: 12,
+            total_compressed: Some(compressed.len()),
+            state: CaptureState::CompressedMemory,
+        };
         let inspector = OutputInspector::new(
             "LOG",
-            OutputSource::Compressed(PathBuf::from("test.log.gz"), compressed),
+            OutputSource::Compressed(PathBuf::from("test.log.gz"), compressed, stats),
         );
         assert_eq!(
             inspector.read_lines_ok().collect::<Vec<_>>(),
@@ -1255,16 +1299,24 @@ mod tests {
         let err_path = tmp.path().join("stderr");
         let log_path = tmp.path().join("log");
 
+        let stats = CaptureStats {
+            total_uncompressed: 3,
+            total_compressed: None,
+            state: CaptureState::RawMemory,
+        };
         let capture = Capture {
             stdout: OutputInspector::new(
                 "OUT",
-                OutputSource::Raw(out_path.clone(), b"out".to_vec()),
+                OutputSource::Raw(out_path.clone(), b"out".to_vec(), stats),
             ),
             stderr: OutputInspector::new(
                 "ERR",
-                OutputSource::Raw(err_path.clone(), b"err".to_vec()),
+                OutputSource::Raw(err_path.clone(), b"err".to_vec(), stats),
             ),
-            log: OutputInspector::new("LOG", OutputSource::Raw(log_path.clone(), b"log".to_vec())),
+            log: OutputInspector::new(
+                "LOG",
+                OutputSource::Raw(log_path.clone(), b"log".to_vec(), stats),
+            ),
         };
 
         capture.flush_to_disk().unwrap();

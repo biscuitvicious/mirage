@@ -1,4 +1,5 @@
 use std::{
+    fmt::{self},
     fs::{File, OpenOptions},
     io::{self, BufWriter, Cursor, Read, Write},
     mem,
@@ -33,8 +34,8 @@ pub struct TieredCapture {
     total_uncompressed: usize,
 }
 
-impl std::fmt::Debug for TieredCapture {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Debug for TieredCapture {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("TieredCapture")
             .field("path", &self.path)
             .field("len", &self.total_uncompressed)
@@ -54,6 +55,42 @@ enum State {
     Spilling,
 }
 
+/// Statistics about a finished capture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CaptureStats {
+    /// Total uncompressed bytes written.
+    pub total_uncompressed: usize,
+    /// Total compressed bytes (if compressed in memory or on disk).
+    pub total_compressed: Option<usize>,
+    /// The final storage state.
+    pub state: CaptureState,
+}
+
+/// The final storage state of a capture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CaptureState {
+    /// Data stayed in uncompressed memory.
+    RawMemory,
+    /// Data was compressed in memory.
+    CompressedMemory,
+    /// Data was spilled to disk as uncompressed.
+    SpilledRaw,
+    /// Data was spilled to disk as compressed.
+    SpilledCompressed,
+}
+
+impl fmt::Display for CaptureState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let s = match self {
+            CaptureState::RawMemory => "raw-mem",
+            CaptureState::CompressedMemory => "gz-mem",
+            CaptureState::SpilledRaw => "raw-disk",
+            CaptureState::SpilledCompressed => "gz-disk",
+        };
+        write!(f, "{}", s)
+    }
+}
+
 /// Result of [`TieredCapture::into_data`], describing where the data
 /// currently lives.
 #[derive(Debug)]
@@ -63,22 +100,26 @@ pub enum CaptureData {
         /// Base path (intended for uncompressed file).
         path: PathBuf,
         data: Vec<u8>,
+        stats: CaptureStats,
     },
     /// Gzip-compressed bytes still in memory.
     Compressed {
         /// Path with `.gz` extension.
         path: PathBuf,
         data: Vec<u8>,
+        stats: CaptureStats,
     },
     /// Data has already been spilled to disk as uncompressed.
     SpilledRaw {
         /// Base path.
         path: PathBuf,
+        stats: CaptureStats,
     },
     /// Data has already been spilled to disk as gzip.
     SpilledToFile {
         /// Path with `.gz` extension.
         path: PathBuf,
+        stats: CaptureStats,
     },
 }
 
@@ -107,6 +148,35 @@ impl TieredCapture {
     /// Total uncompressed bytes written so far.
     pub fn len(&self) -> usize {
         self.total_uncompressed
+    }
+
+    /// Returns statistics about the capture.
+    pub fn stats(&self) -> CaptureStats {
+        let mut total_compressed = None;
+        let state = match &self.state {
+            State::Raw(_) => CaptureState::RawMemory,
+            State::Compressing(enc) => {
+                total_compressed = Some(enc.get_ref().len());
+                CaptureState::CompressedMemory
+            }
+            State::RawFile(_) => CaptureState::SpilledRaw,
+            State::File(enc) => {
+                total_compressed = enc
+                    .get_ref()
+                    .get_ref()
+                    .metadata()
+                    .map(|m| m.len() as usize)
+                    .ok();
+                CaptureState::SpilledCompressed
+            }
+            State::Spilling => unreachable!(),
+        };
+
+        CaptureStats {
+            total_uncompressed: self.total_uncompressed,
+            total_compressed,
+            state,
+        }
     }
 
     pub fn is_empty(&self) -> bool {
@@ -204,6 +274,7 @@ impl TieredCapture {
     /// **Does not write to disk.**  Call [`flush_to_disk`](Self::flush_to_disk)
     /// first if you need the data persisted.
     pub fn into_data(mut self) -> io::Result<CaptureData> {
+        let stats = self.stats();
         let old = mem::replace(&mut self.state, State::Spilling);
         match old {
             State::RawFile(mut w) => {
@@ -211,6 +282,7 @@ impl TieredCapture {
                 w.into_inner()?.sync_all()?;
                 Ok(CaptureData::SpilledRaw {
                     path: self.path.clone(),
+                    stats,
                 })
             }
             State::File(enc) => {
@@ -220,15 +292,18 @@ impl TieredCapture {
                 w.into_inner()?.sync_all()?;
                 Ok(CaptureData::SpilledToFile {
                     path: self.gz_path(),
+                    stats,
                 })
             }
             State::Raw(data) => Ok(CaptureData::Raw {
                 path: self.path,
                 data,
+                stats,
             }),
             State::Compressing(enc) => Ok(CaptureData::Compressed {
                 path: self.gz_path(),
                 data: enc.finish()?,
+                stats,
             }),
             State::Spilling => unreachable!(),
         }
@@ -328,10 +403,10 @@ impl CaptureReader {
             CaptureData::Compressed { data, .. } => Ok(Self {
                 inner: Box::new(GzDecoder::new(Cursor::new(data.clone()))),
             }),
-            CaptureData::SpilledRaw { path } => Ok(Self {
+            CaptureData::SpilledRaw { path, .. } => Ok(Self {
                 inner: Box::new(File::open(path)?),
             }),
-            CaptureData::SpilledToFile { path } => Ok(Self {
+            CaptureData::SpilledToFile { path, .. } => Ok(Self {
                 inner: Box::new(GzDecoder::new(File::open(path)?)),
             }),
         }
@@ -406,7 +481,7 @@ mod tests {
 
         let cap_data = cap.into_data().unwrap();
         match cap_data {
-            CaptureData::SpilledToFile { path } => {
+            CaptureData::SpilledToFile { path, .. } => {
                 let mut dec = GzDecoder::new(File::open(&path).unwrap());
                 let mut buf = Vec::new();
                 dec.read_to_end(&mut buf).unwrap();
@@ -540,7 +615,7 @@ mod tests {
 
         let data = cap.into_data().unwrap();
         match data {
-            CaptureData::SpilledToFile { path } => {
+            CaptureData::SpilledToFile { path, .. } => {
                 let mut dec = GzDecoder::new(File::open(&path).unwrap());
                 let mut buf = Vec::new();
                 dec.read_to_end(&mut buf).unwrap();
@@ -561,7 +636,7 @@ mod tests {
 
         let data = cap.into_data().unwrap();
         match data {
-            CaptureData::SpilledToFile { path } => {
+            CaptureData::SpilledToFile { path, .. } => {
                 let mut dec = GzDecoder::new(File::open(&path).unwrap());
                 let mut buf = Vec::new();
                 dec.read_to_end(&mut buf).unwrap();
@@ -582,7 +657,7 @@ mod tests {
 
         let data = cap.into_data().unwrap();
         match data {
-            CaptureData::SpilledRaw { path: ref p } => {
+            CaptureData::SpilledRaw { path: ref p, .. } => {
                 assert_eq!(p, &path);
                 assert_eq!(std::fs::read(p).unwrap(), b"hello world");
             }
@@ -604,7 +679,7 @@ mod tests {
 
         let data = cap.into_data().unwrap();
         match data {
-            CaptureData::SpilledToFile { path } => {
+            CaptureData::SpilledToFile { path, .. } => {
                 let mut dec = GzDecoder::new(File::open(&path).unwrap());
                 let mut buf = Vec::new();
                 dec.read_to_end(&mut buf).unwrap();

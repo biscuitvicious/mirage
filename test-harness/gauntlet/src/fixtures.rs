@@ -81,6 +81,9 @@ macro_rules! define_gauntlet_env {
                     alpine: ::gauntlet::Alpine::new(alpine_tar, alpine_tmp),
                     source_filename,
                     created_datetime,
+                    stats_registry: ::std::sync::Arc::new(::std::sync::Mutex::new(
+                        ::std::vec::Vec::new(),
+                    )),
                 }
             });
     };
