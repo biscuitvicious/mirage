@@ -29,6 +29,7 @@ pub use util::FixedWidthCounter;
 
 pub mod alpine;
 pub mod args;
+pub mod capture;
 pub mod command;
 pub mod fixtures;
 pub mod mount;
@@ -115,11 +116,10 @@ impl Drop for GauntletTempInner {
         if panicking() || self.keep_tmp_dir() {
             self.tmp_dir.disable_cleanup(true);
 
-            // Flush any in-memory stdout/stderr to disk so they can be
+            // Flush any in-memory stdout/stderr/log to disk so they can be
             // inspected after the test exits.
             if let Some(report) = self.last_report.lock().unwrap().take() {
-                let _ = report.capture.stdout.flush_to_disk();
-                let _ = report.capture.stderr.flush_to_disk();
+                let _ = report.capture.flush_to_disk();
 
                 let mut sink = self.report_sink.lock().unwrap();
                 let _ = writeln!(sink, "\n--- Last command output ---\n{report}");
@@ -1207,6 +1207,7 @@ mod tests {
         let env = create_test_env();
         let out_path = env.tmp_dir.join("test.stdout");
         let err_path = env.tmp_dir.join("test.stderr");
+        let log_path = env.tmp_dir.join("test.log");
 
         let result = panic::catch_unwind(AssertUnwindSafe(|| {
             let tmp = GauntletTemp::new(&env).unwrap();
@@ -1236,7 +1237,13 @@ mod tests {
                             data: b"hello stderr".to_vec(),
                         },
                     ),
-                    log: OutputInspector::new("LOG", env.tmp_dir.join("test.log")),
+                    log: OutputInspector::new(
+                        "LOG",
+                        CaptureData::Raw {
+                            path: log_path.clone(),
+                            data: b"hello log".to_vec(),
+                        },
+                    ),
                 },
             );
             tmp.store_last_report(report);
@@ -1246,8 +1253,10 @@ mod tests {
         assert!(result.is_err());
         assert!(out_path.exists(), "stdout should be flushed to disk");
         assert!(err_path.exists(), "stderr should be flushed to disk");
+        assert!(log_path.exists(), "log should be flushed to disk");
         assert_eq!(std::fs::read(out_path).unwrap(), b"hello stdout");
         assert_eq!(std::fs::read(err_path).unwrap(), b"hello stderr");
+        assert_eq!(std::fs::read(log_path).unwrap(), b"hello log");
     }
 
     #[test]

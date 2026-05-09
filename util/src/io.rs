@@ -572,6 +572,25 @@ mod tests {
     }
 
     #[test]
+    fn test_write_after_flush_raw() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("out");
+        let mut cap = TieredCapture::new(&path, 1024, 1024);
+        cap.write_all(b"hello ").unwrap();
+        cap.flush_to_disk().unwrap();
+        cap.write_all(b"world").unwrap();
+
+        let data = cap.into_data().unwrap();
+        match data {
+            CaptureData::SpilledRaw { path: ref p } => {
+                assert_eq!(p, &path);
+                assert_eq!(std::fs::read(p).unwrap(), b"hello world");
+            }
+            other => panic!("Expected SpilledRaw, got {:?}", other),
+        }
+    }
+
+    #[test]
     fn test_tiered_capture_multiple_small_writes_to_spill() {
         // Small writes that accumulate past the raw threshold, then spill
         // immediately because compressed_threshold is zero.

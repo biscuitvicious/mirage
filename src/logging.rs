@@ -16,17 +16,25 @@ pub fn init_tracing_subscriber() -> anyhow::Result<()> {
         .from_env_lossy();
 
     let writer = if let Ok(log_path) = env::var("MIRAGE_LOG_FILE") {
-        let file = File::options()
-            .create(true)
-            .append(true)
-            .open(&log_path)
-            .with_context(|| {
-                format!(
-                    "Failed to open configured MIRAGE_LOG_FILE for writing: '{}'",
-                    log_path
-                )
+        if let Some(socket_path) = log_path.strip_prefix("unix:") {
+            use std::os::unix::net::UnixStream;
+            let stream = UnixStream::connect(socket_path).with_context(|| {
+                format!("Failed to connect to logging socket at: '{}'", socket_path)
             })?;
-        BoxMakeWriter::new(file)
+            BoxMakeWriter::new(Arc::new(stream))
+        } else {
+            let file = File::options()
+                .create(true)
+                .append(true)
+                .open(&log_path)
+                .with_context(|| {
+                    format!(
+                        "Failed to open configured MIRAGE_LOG_FILE for writing: '{}'",
+                        log_path
+                    )
+                })?;
+            BoxMakeWriter::new(file)
+        }
     } else {
         BoxMakeWriter::new(Arc::new(io::stderr()))
     };

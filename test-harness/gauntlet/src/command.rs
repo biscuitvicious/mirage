@@ -1,10 +1,14 @@
 use std::{
     collections::HashMap,
-    env,
-    io::{Read, Write},
+    env, fs,
     iter::chain,
-    path::PathBuf,
-    thread,
+    os::unix::net::UnixListener,
+    path::{Path, PathBuf},
+    process,
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        mpsc,
+    },
 };
 
 use anyhow::Context;
@@ -16,6 +20,7 @@ use util::io::TieredCapture;
 use crate::{
     GauntletTemp, Runner,
     args::IntoArgs,
+    capture::{self, StreamType},
     mount::Mount,
     output::{Capture, Invocation, OutputInspector, Report},
     settings::{CAPTURE_COMPRESSED_MEMORY_THRESHOLD, CAPTURE_RAW_MEMORY_THRESHOLD},
@@ -176,14 +181,24 @@ impl Command {
     }
 
     fn execute(self) -> (Report, Option<i32>) {
-        let args = self.build_args();
-        let env_vars = self.build_env_vars();
         let merged_mounts: Vec<Mount> = chain(self.gauntlet_mounts.iter(), self.mounts.iter())
             .cloned()
             .collect();
 
         let out_path = self.run_file_base_path.with_added_extension("stdout");
         let err_path = self.run_file_base_path.with_added_extension("stderr");
+
+        // Determine log paths upfront.
+        let log_path = self.run_file_base_path.with_added_extension("log");
+
+        // Use a short path in /tmp to avoid SUN_LEN limits for the unix socket.
+        static LOG_SOCK_COUNTER: AtomicUsize = AtomicUsize::new(0);
+        let counter = LOG_SOCK_COUNTER.fetch_add(1, Ordering::SeqCst);
+        let log_socket_path =
+            env::temp_dir().join(format!("m-log-{}-{}.sock", process::id(), counter));
+
+        let args = self.build_args();
+        let env_vars = self.build_env_vars(&log_socket_path);
 
         let out_cap = TieredCapture::new(
             &out_path,
@@ -195,9 +210,26 @@ impl Command {
             CAPTURE_RAW_MEMORY_THRESHOLD,
             CAPTURE_COMPRESSED_MEMORY_THRESHOLD,
         );
+        let log_cap = TieredCapture::new(
+            &log_path,
+            CAPTURE_RAW_MEMORY_THRESHOLD,
+            CAPTURE_COMPRESSED_MEMORY_THRESHOLD,
+        );
 
         let (stdout_read, stdout_write) = pipe().expect("Should create stdout pipe");
         let (stderr_read, stderr_write) = pipe().expect("Should create stderr pipe");
+
+        // Set up Unix socket for logs.
+        // Ensure any stale socket is removed
+        let _ = fs::remove_file(&log_socket_path);
+        let log_listener = UnixListener::bind(&log_socket_path)
+            .with_context(|| {
+                format!(
+                    "Failed to bind logging socket at: '{}'",
+                    log_socket_path.display()
+                )
+            })
+            .unwrap();
 
         let bin = self.mirage_cmd_path.clone();
         let handle = cmd(&bin, &args)
@@ -209,10 +241,11 @@ impl Command {
             .with_context(|| format!("Failed to start {}", bin.display()))
             .unwrap();
 
-        let (tx, rx) = std::sync::mpsc::channel::<(StreamType, Vec<u8>)>();
+        let (tx, rx) = mpsc::channel::<(StreamType, Vec<u8>)>();
 
-        let tee_out = tee(stdout_read, out_cap, &tx, StreamType::Stdout);
-        let tee_err = tee(stderr_read, err_cap, &tx, StreamType::Stderr);
+        let tee_out = capture::tee(stdout_read, out_cap, &tx, StreamType::Stdout);
+        let tee_err = capture::tee(stderr_read, err_cap, &tx, StreamType::Stderr);
+        let copy_log = capture::forward_socket(log_listener, log_cap);
 
         // Drop our own sender so the receiver closes when background threads exit
         drop(tx);
@@ -230,16 +263,19 @@ impl Command {
             .with_context(|| format!("Failed to wait for {}", bin.display()))
             .unwrap();
 
-        let out_cap = tee_out.join().expect("stdout tee failed");
-        let err_cap = tee_err.join().expect("stderr tee failed");
+        let out_cap = tee_out.join().expect("stdout tee thread panicked").unwrap();
+        let err_cap = tee_err.join().expect("stderr tee thread panicked").unwrap();
+        let log_cap = copy_log
+            .join()
+            .expect("log forward thread panicked")
+            .unwrap();
 
         let out_data = out_cap.into_data().expect("stdout capture into data");
         let err_data = err_cap.into_data().expect("stderr capture into data");
+        let log_data = log_cap.into_data().expect("log capture into data");
 
-        let log_path = env_vars
-            .get("MIRAGE_LOG_FILE")
-            .map(PathBuf::from)
-            .expect("MIRAGE_LOG_FILE should be present in envs");
+        // Clean up log socket
+        let _ = fs::remove_file(&log_socket_path);
 
         let exit_code = output.status.code();
 
@@ -255,7 +291,7 @@ impl Command {
                     .with_base_dir(self.context_store.base_dir().clone()),
                 stderr: OutputInspector::new("ERR", err_data)
                     .with_base_dir(self.context_store.base_dir().clone()),
-                log: OutputInspector::new("LOG", log_path)
+                log: OutputInspector::new("LOG", log_data)
                     .with_base_dir(self.context_store.base_dir().clone()),
             },
         );
@@ -297,7 +333,7 @@ impl Command {
         args
     }
 
-    fn build_env_vars(&self) -> HashMap<String, String> {
+    fn build_env_vars(&self, log_socket_path: &Path) -> HashMap<String, String> {
         let mut env_vars = env::vars()
             .filter(|(k, v)| {
                 !v.trim().is_empty()
@@ -312,10 +348,10 @@ impl Command {
             .entry(RUST_LOG.into())
             .or_insert(DEFAULT_RUST_LOG.into());
 
-        let default_log_path = self.run_file_base_path.with_added_extension("log");
-        env_vars
-            .entry(MIRAGE_LOG_FILE.into())
-            .or_insert_with(|| default_log_path.to_string_lossy().into());
+        env_vars.insert(
+            MIRAGE_LOG_FILE.into(),
+            format!("unix:{}", log_socket_path.display()),
+        );
 
         env_vars.entry(RUST_BACKTRACE.into()).or_insert("1".into());
 
@@ -324,37 +360,6 @@ impl Command {
 
         env_vars
     }
-}
-
-#[derive(Clone, Copy, Debug)]
-enum StreamType {
-    Stdout,
-    Stderr,
-}
-
-fn tee<W: Write + Send + 'static>(
-    mut src: impl Read + Send + 'static,
-    mut dst: W,
-    tx: &std::sync::mpsc::Sender<(StreamType, Vec<u8>)>,
-    stream_type: StreamType,
-) -> thread::JoinHandle<W> {
-    let tx = tx.clone();
-    thread::spawn(move || {
-        let mut buf = [0u8; 8192];
-        loop {
-            match src.read(&mut buf) {
-                Ok(0) | Err(_) => break,
-                Ok(n) => {
-                    let chunk = &buf[..n];
-                    dst.write_all(chunk).expect("Should write to capture");
-                    if tx.send((stream_type, chunk.to_vec())).is_err() {
-                        break;
-                    }
-                }
-            }
-        }
-        dst
-    })
 }
 
 const RUST_LOG: &str = "RUST_LOG";

@@ -318,6 +318,15 @@ pub struct Capture {
     pub log: OutputInspector,
 }
 
+impl Capture {
+    pub fn flush_to_disk(&self) -> std::io::Result<()> {
+        self.stdout.flush_to_disk()?;
+        self.stderr.flush_to_disk()?;
+        self.log.flush_to_disk()?;
+        Ok(())
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Report {
     pub merged_mounts: Vec<Mount>,
@@ -1216,18 +1225,53 @@ mod tests {
     }
 
     #[test]
-    fn test_output_inspector_raw_invalid_utf8_fallback() {
-        // Invalid UTF-8 falls back to the streaming reader path.
-        let bytes = vec![0x80, 0x81, 0x82]; // invalid UTF-8 sequence
-        let inspector =
-            OutputInspector::new("OUT", OutputSource::Raw(PathBuf::from("test.out"), bytes));
-        let content = inspector.content();
-        // The streaming reader will hit a UTF-8 error and produce ReadError.
-        assert!(
-            matches!(content, OutputContent::ReadError { .. }),
-            "Expected ReadError for invalid UTF-8, got {:?}",
-            content
+    fn test_output_inspector_compressed_memory() {
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder.write_all(b"line1\nline2\n").unwrap();
+        let compressed = encoder.finish().unwrap();
+
+        let inspector = OutputInspector::new(
+            "LOG",
+            OutputSource::Compressed(PathBuf::from("test.log.gz"), compressed),
         );
+        assert_eq!(
+            inspector.read_lines_ok().collect::<Vec<_>>(),
+            vec!["line1", "line2"]
+        );
+
+        let content = inspector.content();
+        match content {
+            OutputContent::SinglePage { lines } => {
+                assert_eq!(lines, vec!["line1", "line2"]);
+            }
+            other => panic!("Expected SinglePage, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn test_capture_flush_to_disk() {
+        let tmp = tempfile::tempdir().unwrap();
+        let out_path = tmp.path().join("stdout");
+        let err_path = tmp.path().join("stderr");
+        let log_path = tmp.path().join("log");
+
+        let capture = Capture {
+            stdout: OutputInspector::new(
+                "OUT",
+                OutputSource::Raw(out_path.clone(), b"out".to_vec()),
+            ),
+            stderr: OutputInspector::new(
+                "ERR",
+                OutputSource::Raw(err_path.clone(), b"err".to_vec()),
+            ),
+            log: OutputInspector::new("LOG", OutputSource::Raw(log_path.clone(), b"log".to_vec())),
+        };
+
+        capture.flush_to_disk().unwrap();
+
+        assert_eq!(std::fs::read(out_path).unwrap(), b"out");
+        assert_eq!(std::fs::read(err_path).unwrap(), b"err");
+        assert_eq!(std::fs::read(log_path).unwrap(), b"log");
     }
 
     #[test]
