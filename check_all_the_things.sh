@@ -42,17 +42,27 @@ done
 # Targets we build against (must be installed on both stable and nightly).
 TARGETS=(
     x86_64-unknown-linux-gnu
-    x86_64-unknown-linux-musl
     aarch64-unknown-linux-musl
+    x86_64-unknown-linux-musl
     aarch64-linux-android
     x86_64-linux-android
 )
 
+# Helper to ensure all targets are installed for a given toolchain.
+check_and_install_targets() {
+    local toolchain=$1
+    local installed=$(rustup target list --installed --toolchain "$toolchain")
+    for target in "${TARGETS[@]}"; do
+        if ! echo "$installed" | grep -q "$target"; then
+            echo "Installing missing $toolchain targets..."
+            rustup target add "${TARGETS[@]}" --toolchain "$toolchain"
+            break
+        fi
+    done
+}
+
 # Ensure stable toolchain has all targets and components.
-if ! rustup target list --installed --toolchain stable | grep -q "aarch64-linux-android"; then
-    echo "Installing stable targets..."
-    rustup target add "${TARGETS[@]}" --toolchain stable
-fi
+check_and_install_targets stable
 
 # Ensure nightly toolchain is available with rustfmt, clippy, and all targets.
 if ! rustup run nightly rustfmt --version &>/dev/null; then
@@ -63,10 +73,7 @@ if ! rustup run nightly cargo clippy -- --version &>/dev/null; then
     echo "Nightly clippy not found. Installing..."
     rustup toolchain install nightly --component clippy
 fi
-if ! rustup target list --installed --toolchain nightly | grep -q "aarch64-linux-android"; then
-    echo "Installing nightly targets..."
-    rustup target add "${TARGETS[@]}" --toolchain nightly
-fi
+check_and_install_targets nightly
 
 # 1. Format checking / applying
 if [ "$fmt_mode" != "no" ]; then
