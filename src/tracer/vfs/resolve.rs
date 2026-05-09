@@ -123,22 +123,11 @@ impl VFS {
     /// middle of a path points outside the jail. Resolves a guest path to a
     /// host path, handling layering, copy-up, and whiteouts.
     ///
-    /// # Side Effects
-    ///
-    /// WARNING: This function performs filesystem mutations when `op` implies
-    /// writing or deleting.
-    /// - `FsOp::Write` / `FsOp::Mkdir`: May trigger copy-up from lower layers
-    ///   to upper layer.
-    /// - `FsOp::Delete`: May create whiteout files in the upper layer.
-    ///
-    /// Do not call this function with mutating operations unless you intend to
-    /// perform the mutation. For checking existence or permissions without
-    /// mutation, use `FsOp::Read`.
-    ///
-    /// TODO: Refactor `resolve` to be side-effect free. Currently, it performs
-    /// CoW and resurrection during resolution if `op` implies mutation.
-    /// This can lead to unintended filesystem changes if resolution is
-    /// called speculatively or fails later.
+    /// This function is side-effect free; it does not perform filesystem
+    /// mutations (like CoW or whiteout creation). Instead, it returns any
+    /// required mutations in the `ResolutionResult.mutations` vector, which
+    /// must be committed via `VFS::commit` before the host operation is
+    /// performed.
     #[instrument(level = Level::DEBUG, skip(self))]
     pub fn resolve(
         &self,
