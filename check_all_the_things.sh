@@ -45,6 +45,7 @@ TARGETS=(
     x86_64-unknown-linux-musl
     aarch64-unknown-linux-musl
     aarch64-linux-android
+    x86_64-linux-android
 )
 
 # Ensure stable toolchain has all targets and components.
@@ -91,6 +92,7 @@ if [ "$clippy_mode" != "no" ]; then
         --target x86_64-unknown-linux-musl
         --target aarch64-unknown-linux-musl
         --target aarch64-linux-android
+        --target x86_64-linux-android
     )
 
     # Single pass: apply auto-fixes and verify cleanliness
@@ -131,6 +133,11 @@ echo "============> AARCH64_LINUX_ANDROID <============"
 cargo check --workspace --target aarch64-linux-android
 cargo build --workspace --target aarch64-linux-android
 cargo test --workspace --no-run --target aarch64-linux-android
+
+echo "============> X86_64_LINUX_ANDROID <============"
+cargo check --workspace --target x86_64-linux-android
+cargo build --workspace --target x86_64-linux-android
+cargo test --workspace --no-run --target x86_64-linux-android
 
 echo "============> X86_64_LINUX_MUSL <============"
 cargo check --workspace --target x86_64-unknown-linux-musl
