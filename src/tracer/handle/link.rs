@@ -116,6 +116,7 @@ pub fn handle_link(thread: &mut TracedThread, syscall: &mut CurrentSyscall) -> R
                     return Ok(());
                 }
             };
+        thread.vfs.commit(&link_resolved.mutations)?;
 
         if thread.vfs.is_mount_stack_read_only(&link_guest) {
             debug!(?link_guest, "Link target on read-only mount (EROFS)");

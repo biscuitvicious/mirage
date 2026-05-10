@@ -271,7 +271,7 @@ cargo build --release --target aarch64-linux-android --bin scout
 ### Deploy to Physical Device
 Use the deployment script:
 ```bash
-./scripts/android-deploy.sh [DEVICE_SERIAL]
+./scripts/android-test-helper.sh [DEVICE_SERIAL]
 ```
 
 Or manually:
