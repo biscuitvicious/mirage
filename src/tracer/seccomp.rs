@@ -127,10 +127,13 @@ pub const SECCOMP_TRACE_SYSCALLS: &[Sysnr] = &[
     Sysnr::getgroups,   // group list (virtualization)
     Sysnr::getresgid,   // real/effective/saved gid (virtualization)
     Sysnr::getresuid,   // real/effective/saved uid (virtualization)
+    Sysnr::getrlimit,   // resource limit query
     Sysnr::getuid,      // user identity (virtualization)
     Sysnr::setfsgid,    // filesystem gid (virtualization)
     Sysnr::setfsuid,    // filesystem uid (virtualization)
     Sysnr::setgroups,   // group list (virtualization)
+    Sysnr::setrlimit,   // resource limit modification
+    Sysnr::prlimit64,   // flexible resource limit query/modification
     Sysnr::lstat,       // stat without symlink follow
     Sysnr::lchown,      // file ownership change without following symlinks
     Sysnr::mkdir,       // directory creation
@@ -184,6 +187,9 @@ pub const SECCOMP_TRACE_SYSCALLS: &[Sysnr] = &[
     Sysnr::mknodat,     // device/node creation (dirfd variant, device escape guard)
     Sysnr::fcntl,       // fd control operations
     Sysnr::newfstatat,  // stat (dirfd variant)
+    Sysnr::getrlimit,   // resource limit query
+    Sysnr::setrlimit,   // resource limit modification
+    Sysnr::prlimit64,   // flexible resource limit query/modification
     Sysnr::getcwd,      // get working directory (path rewrite)
     Sysnr::getdents64,  // directory listing (VFS entry merging)
     Sysnr::mkdirat,     // directory creation (dirfd variant)
@@ -533,6 +539,9 @@ mod tests {
         assert_eq!(simulate(linkat.id() as u32), SECCOMP_RET_TRACE);
         assert_eq!(simulate(mknodat.id() as u32), SECCOMP_RET_TRACE);
         assert_eq!(simulate(fchmodat2.id() as u32), SECCOMP_RET_TRACE);
+        assert_eq!(simulate(getrlimit.id() as u32), SECCOMP_RET_TRACE);
+        assert_eq!(simulate(setrlimit.id() as u32), SECCOMP_RET_TRACE);
+        assert_eq!(simulate(prlimit64.id() as u32), SECCOMP_RET_TRACE);
 
         #[cfg(target_arch = "x86_64")]
         {
@@ -569,6 +578,9 @@ mod tests {
         assert!(is_seccomp_traced_syscall(truncate));
         assert!(is_seccomp_traced_syscall(linkat));
         assert!(is_seccomp_traced_syscall(mknodat));
+        assert!(is_seccomp_traced_syscall(getrlimit));
+        assert!(is_seccomp_traced_syscall(setrlimit));
+        assert!(is_seccomp_traced_syscall(prlimit64));
         #[cfg(target_arch = "x86_64")]
         {
             assert!(is_seccomp_traced_syscall(rename));

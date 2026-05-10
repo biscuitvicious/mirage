@@ -995,6 +995,11 @@ https://dl-cdn.alpinelinux.org/alpine/v3.23/community
     pub fn is_root_jail(&self) -> bool {
         self.mounts.iter().any(|m| m.mount_point == Path::new("/"))
     }
+
+    /// Returns true if the gauntlet uses the Alpine rootfs.
+    pub fn is_alpine(&self) -> bool {
+        self.root().join("etc/alpine-release").exists()
+    }
 }
 
 impl Runner {
@@ -1076,6 +1081,11 @@ impl Runner {
 
     pub fn is_root_jail(&self) -> bool {
         self.mounts.iter().any(|m| m.mount_point == Path::new("/"))
+    }
+
+    /// Returns true if the gauntlet uses the Alpine rootfs.
+    pub fn is_alpine(&self) -> bool {
+        self.root().join("etc/alpine-release").exists()
     }
 }
 

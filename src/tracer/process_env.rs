@@ -28,41 +28,6 @@ use super::memory::scratch::TracerScratchArea;
 ///   share the same env.
 /// - **What's NOT here**: Per-syscall working state lives in `WorkState`, not
 ///   here.
-///
-/// Mutable virtual identity state for a tracee process.
-///
-/// Initialized from `IdentityConfig` at process creation, but can be mutated
-/// by `setuid`/`setgid`/`setgroups` handlers so that `getuid`/`getgid` return
-/// the *current* virtual identity, not just the startup default.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct VirtualIdentity {
-    pub uid: u32,
-    pub gid: u32,
-    pub euid: u32,
-    pub egid: u32,
-    pub ruid: u32,
-    pub rgid: u32,
-    pub suid: u32,
-    pub sgid: u32,
-    pub groups: Vec<u32>,
-}
-
-impl From<&IdentityConfig> for VirtualIdentity {
-    fn from(cfg: &IdentityConfig) -> Self {
-        Self {
-            uid: cfg.uid,
-            gid: cfg.gid,
-            euid: cfg.euid,
-            egid: cfg.egid,
-            ruid: cfg.ruid,
-            rgid: cfg.rgid,
-            suid: cfg.suid,
-            sgid: cfg.sgid,
-            groups: cfg.groups.clone(),
-        }
-    }
-}
-
 #[derive(Debug)]
 pub struct ProcessEnvironment {
     /// Current working directory from the guest's perspective.
@@ -92,6 +57,9 @@ pub struct ProcessEnvironment {
     /// Current virtual identity. Mutable via `setuid`/`setgid`/`setgroups`
     /// handlers.
     pub virtual_identity: VirtualIdentity,
+    /// Current virtual resource limits. Mutable via `setrlimit`/`prlimit64`
+    /// handlers.
+    pub virtual_resource_limits: VirtualResourceLimits,
 }
 
 impl ProcessEnvironment {
@@ -106,6 +74,7 @@ impl ProcessEnvironment {
             fd_dirty: HashSet::new(),
             fd_dirty_ranges: Vec::new(),
             virtual_identity: VirtualIdentity::from(identity),
+            virtual_resource_limits: VirtualResourceLimits::new(),
         }
     }
 
@@ -194,7 +163,89 @@ impl ProcessEnvironment {
             fd_dirty: HashSet::new(),
             fd_dirty_ranges: Vec::new(),
             virtual_identity: parent.virtual_identity.clone(),
+            virtual_resource_limits: parent.virtual_resource_limits.clone(),
         }))
+    }
+}
+
+impl From<&IdentityConfig> for VirtualIdentity {
+    fn from(cfg: &IdentityConfig) -> Self {
+        Self {
+            uid: cfg.uid,
+            gid: cfg.gid,
+            euid: cfg.euid,
+            egid: cfg.egid,
+            ruid: cfg.ruid,
+            rgid: cfg.rgid,
+            suid: cfg.suid,
+            sgid: cfg.sgid,
+            groups: cfg.groups.clone(),
+        }
+    }
+}
+
+/// Mutable virtual identity state for a tracee process.
+///
+/// Initialized from `IdentityConfig` at process creation, but can be mutated
+/// by `setuid`/`setgid`/`setgroups` handlers so that `getuid`/`getgid` return
+/// the *current* virtual identity, not just the startup default.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VirtualIdentity {
+    /// Real user ID.
+    pub uid: u32,
+    /// Real group ID.
+    pub gid: u32,
+    /// Effective user ID.
+    pub euid: u32,
+    /// Effective group ID.
+    pub egid: u32,
+    /// Real user ID (as seen by setresuid).
+    pub ruid: u32,
+    /// Real group ID (as seen by setresgid).
+    pub rgid: u32,
+    /// Saved set-user-ID.
+    pub suid: u32,
+    /// Saved set-group-ID.
+    pub sgid: u32,
+    /// Supplementary group IDs.
+    pub groups: Vec<u32>,
+}
+
+/// A single virtualized resource limit (soft and hard).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VirtualResourceLimit {
+    /// The current (soft) limit.
+    pub cur: u64,
+    /// The maximum (hard) limit.
+    pub max: u64,
+}
+
+/// Container for all virtualized resource limits.
+///
+/// Limits not present in the map default to `RLIM_INFINITY`.
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct VirtualResourceLimits {
+    /// Map of resource IDs (e.g., `RLIMIT_NOFILE`) to their virtual limits.
+    pub limits: HashMap<i32, VirtualResourceLimit>,
+}
+
+impl VirtualResourceLimits {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn get(&self, resource: i32) -> VirtualResourceLimit {
+        self.limits
+            .get(&resource)
+            .cloned()
+            .unwrap_or(VirtualResourceLimit {
+                cur: libc::RLIM_INFINITY,
+                max: libc::RLIM_INFINITY,
+            })
+    }
+
+    pub fn set(&mut self, resource: i32, limit: VirtualResourceLimit) {
+        self.limits.insert(resource, limit);
     }
 }
 

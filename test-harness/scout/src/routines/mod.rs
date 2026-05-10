@@ -24,6 +24,7 @@ pub mod nop_loop;
 pub mod openat;
 pub mod openat2;
 pub mod rename;
+pub mod rlimit;
 pub mod sleep;
 pub mod truncate;
 pub mod umount;
@@ -237,6 +238,18 @@ pub enum Routine {
         /// The new path for the file.
         dst: PathBuf,
     },
+    /// Get or set resource limits using prlimit64(2).
+    #[command(before_help = "Routine: rlimit")]
+    Rlimit {
+        /// Resource ID (e.g., 7 for RLIMIT_NOFILE).
+        resource: i32,
+        /// New soft limit (optional).
+        #[arg(long = "new-soft")]
+        new_soft: Option<u64>,
+        /// New hard limit (optional).
+        #[arg(long = "new-hard")]
+        new_hard: Option<u64>,
+    },
     /// Sleep for a specified number of milliseconds.
     #[command(before_help = "Routine: sleep")]
     Sleep {
@@ -356,6 +369,20 @@ impl Display for Routine {
             Self::Rename { src, dst } => {
                 write!(f, "rename {} {}", src.display(), dst.display())
             }
+            Self::Rlimit {
+                resource,
+                new_soft,
+                new_hard,
+            } => {
+                let mut s = format!("rlimit {}", resource);
+                if let Some(soft) = new_soft {
+                    s.push_str(&format!(" soft={}", soft));
+                }
+                if let Some(hard) = new_hard {
+                    s.push_str(&format!(" hard={}", hard));
+                }
+                write!(f, "{}", s)
+            }
             Self::Sleep { millis } => write!(f, "sleep {}", millis),
             Self::Utime { path, secs } => write!(f, "utime {} {}", path.display(), secs),
             Self::Umount { target, flags } => {
@@ -416,6 +443,17 @@ impl Routine {
             }
             Self::Openat2 { path, flags } => openat2::run(path, *flags, thread_name, logger).await,
             Self::Rename { src, dst } => rename::run(src, dst, thread_name, logger).await,
+            Self::Rlimit {
+                resource,
+                new_soft,
+                new_hard,
+            } => {
+                let new_limit = match (new_soft, new_hard) {
+                    (Some(s), Some(h)) => Some((*s, *h)),
+                    _ => None,
+                };
+                rlimit::run(*resource, new_limit, thread_name, logger).await
+            }
             Self::Sleep { millis } => sleep::run(*millis, thread_name, logger).await,
             Self::Utime { path, secs } => utime::run(path, *secs, thread_name, logger).await,
             Self::Umount { target, flags } => {

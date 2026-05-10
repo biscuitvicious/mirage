@@ -3869,3 +3869,94 @@ fn test_mount_suppression(#[case] gauntlet: Gauntlet) -> Result<()> {
 
     Ok(())
 }
+
+/// Test that guest-initiated resource limit modifications are virtualized.
+#[apply(gauntlet_test)]
+fn test_rlimit_virtualization(#[case] gauntlet: Gauntlet) -> Result<()> {
+    let runner = gauntlet.runner();
+
+    // 7 is RLIMIT_NOFILE on both x86_64 and aarch64
+    let nofile_res = "7";
+
+    // 1. Initial read should return infinity (default virtual limit)
+    // RLIM_INFINITY is !0u64 = 18446744073709551615
+    runner
+        .scout(["rlimit", nofile_res])
+        .ok()
+        .stdout(|o| o.contains("rlimit: cur=18446744073709551615, max=18446744073709551615"));
+
+    // 2. Set new virtual limits and read them back in a SINGLE scout invocation.
+    // We also verify that prlimit64 returns the *old* limit when setting a new one.
+    runner
+        .scout([
+            "-r",
+            &format!("rlimit {} --new-soft 4096 --new-hard 8192", nofile_res),
+            "-r",
+            &format!("rlimit {} --new-soft 1024 --new-hard 2048", nofile_res),
+            "-r",
+            &format!("rlimit {}", nofile_res),
+        ])
+        .ok()
+        .stdout(|o| {
+            o.contains("rlimit: cur=18446744073709551615, max=18446744073709551615") // Old values from 1st call
+                .contains("rlimit: cur=4096, max=8192") // Old values from 2nd call
+                .contains("rlimit: cur=1024, max=2048") // Current values from 3rd call
+        });
+
+    Ok(())
+}
+
+/// Test that standard OS utilities (ulimit, prlimit) work correctly with
+/// virtualized resource limits.
+#[apply(gauntlet_test)]
+fn test_rlimit_os_utilities(#[case] gauntlet: Gauntlet) -> Result<()> {
+    let runner = gauntlet.runner();
+
+    // 1. Initial state check: Mirage defaults to unlimited.
+    // Shells typically print 'unlimited' for RLIM_INFINITY.
+    runner
+        .sh("ulimit -n")
+        .ok()
+        .stdout(|o| o.contains("unlimited"));
+
+    // 2. Basic modification and persistence in subshells.
+    // We set the soft limit and verify it survives an exec to a child shell.
+    runner
+        .sh("ulimit -n 1234 && /bin/sh -c 'ulimit -n'")
+        .ok()
+        .stdout(|o| o.contains("1234"));
+
+    // 3. Hard limit virtualization.
+    // -H specifies the hard limit.
+    runner
+        .sh("ulimit -H -n 5000 && ulimit -H -n")
+        .ok()
+        .stdout(|o| o.contains("5000"));
+
+    // 4. Multiple resources check (e.g., stack size).
+    // RLIMIT_STACK is usually resource 3.
+    runner
+        .sh("ulimit -s 1024 && ulimit -s")
+        .ok()
+        .stdout(|o| o.contains("1024"));
+
+    // 5. The 'prlimit' utility (external binary using prlimit64 syscall).
+    // Note: prlimit may not be able to set limits for the shell process itself
+    // if it's executed as a separate command, but it can read them.
+    // We'll set via ulimit and read back via prlimit to ensure syscall parity.
+    // Alpine minirootfs lacks prlimit by default, so we gate by logic.
+    if !runner.is_alpine() {
+        runner
+            .sh("ulimit -n 1024 && ulimit -H -n 2048 && prlimit --nofile --output SOFT,HARD --noheadings")
+            .ok()
+            .stdout(|o| o.contains("1024").contains("2048"));
+    }
+
+    // 6. Edge case: Extremely low limits.
+    runner
+        .sh("ulimit -n 10 && ulimit -n")
+        .ok()
+        .stdout(|o| o.contains("10"));
+
+    Ok(())
+}

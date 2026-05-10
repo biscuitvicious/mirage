@@ -183,7 +183,7 @@ impl Command {
         }
     }
 
-    fn execute(self) -> (Report, Option<i32>) {
+    pub fn execute(self) -> (Report, Option<i32>) {
         let merged_mounts: Vec<Mount> = chain(self.gauntlet_mounts.iter(), self.mounts.iter())
             .cloned()
             .collect();

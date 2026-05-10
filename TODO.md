@@ -81,13 +81,13 @@
 | `fchmodat2` | **Not in BPF filter, no auto-resolve rule** | Newer syscall (x86_64 nr 452). Exists in registry. Needs to be added to seccomp filter and auto_resolve mapping. |
 | `getdents` (legacy) | **Not in BPF filter** | Only `getdents64` is intercepted. Legacy 32-bit `getdents` is ignored. |
 
-### Resources (Medium Priority — Not Started)
+### Resources (Completed)
 
 | Syscall | Status | Notes |
 |---------|--------|-------|
-| `getrlimit` | **Not in BPF filter, no handler** | Should return virtual limits from config. |
-| `prlimit64` | **Not in BPF filter, no handler** | Read mode → virtual limits. Write mode → mock success (0) without applying to host. |
-| `setrlimit` | **Not in BPF filter, no handler** | Mock success (0), optionally track requested changes. |
+| `getrlimit` | **Implemented** | Returns virtual limits from `ProcessEnvironment`. |
+| `prlimit64` | **Implemented** | Handles both read and write modes for virtual limits. |
+| `setrlimit` | **Implemented** | Updates virtual limits in `ProcessEnvironment`. |
 
 ### Memory (Low Priority — Not Started)
 
@@ -122,7 +122,7 @@
 ### Wave 3: Signal & Resource Guards
 
 6. **Signal isolation** — Add `kill`, `tkill`, `tgkill` to the filter. Validate target PID against the Hypervisor's thread list. Return `ESRCH` for host PIDs; rewrite GuestPID → HostPID for in-jail targets.
-7. **Resource limit mocking** — Add `getrlimit`, `prlimit64`, `setrlimit` to the filter. Return hard-coded virtual limits (e.g., RLIM_INFINITY) and mock writes.
+7. **~~Resource limit mocking~~** — **Done**. `getrlimit`, `prlimit64`, and `setrlimit` are virtualized. E2E tests pass.
 
 ### Wave 4: VFS Hardening
 

@@ -13,6 +13,7 @@ mod mknod;
 mod open;
 mod path;
 mod rename;
+mod resource;
 mod rmdir;
 mod scratch;
 mod stat;
@@ -79,6 +80,15 @@ pub fn syscall_entry_stop(thread: &mut TracedThread, syscall: &mut CurrentSyscal
         }
         setfsgid => {
             return identity::setfsgid_entry(thread, syscall);
+        }
+        getrlimit => {
+            return resource::getrlimit_entry(thread, syscall);
+        }
+        setrlimit => {
+            return resource::setrlimit_entry(thread, syscall);
+        }
+        prlimit64 => {
+            return resource::prlimit64_entry(thread, syscall);
         }
         execve | execveat => {
             let regs = thread.tracee.registers.load::<EntryStop>()?;
