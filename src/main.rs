@@ -1,4 +1,4 @@
-use std::{env, time::Instant};
+use std::{env, process::ExitCode, time::Instant};
 
 use tracing::info;
 
@@ -11,7 +11,7 @@ use mimalloc::MiMalloc;
 #[global_allocator]
 static GLOBAL: MiMalloc = MiMalloc;
 
-fn main() -> anyhow::Result<()> {
+fn main() -> anyhow::Result<ExitCode> {
     let total_start = Instant::now();
 
     logging::init_tracing_subscriber()?;

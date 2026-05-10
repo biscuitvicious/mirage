@@ -20,7 +20,10 @@ use std::{
     sync::Arc,
 };
 
+use anyhow::{Context, bail};
+
 use lru::LruCache;
+use tracing::Level;
 
 use super::stats::ProgramStats;
 
@@ -70,6 +73,88 @@ pub enum MountMode {
     ReadWrite,
 
     WorkDir,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MountSpec {
+    pub guest_path: PathBuf,
+    pub host_path: PathBuf,
+    pub mode: MountMode,
+}
+
+impl MountSpec {
+    pub fn parse(spec: &str) -> anyhow::Result<Vec<Self>> {
+        let parts: Vec<&str> = spec.split(':').collect();
+
+        let (guest_str, host_str, mode_str, scratch_str) = match parts.len() {
+            1 => (parts[0], parts[0], "rw", None),
+            2 => (parts[0], parts[1], "rw", None),
+            3 => {
+                let guest = parts[0];
+                let host = if parts[1].is_empty() {
+                    parts[0]
+                } else {
+                    parts[1]
+                };
+                (guest, host, parts[2], None)
+            }
+            4 => {
+                if parts[2] != "rw" {
+                    bail!(
+                        "Scratch directory can only be specified for 'rw' mounts: {}",
+                        spec
+                    );
+                }
+                (parts[0], parts[1], "rw", Some(parts[3]))
+            }
+            _ => bail!("Invalid bind mount spec (expected 1-4 segments): {}", spec),
+        };
+
+        let guest_path = PathBuf::from(guest_str);
+        let host_path = PathBuf::from(host_str);
+        let mode = match mode_str {
+            "ro" => MountMode::ReadOnly,
+            "rw" => MountMode::ReadWrite,
+            "wk" => MountMode::WorkDir,
+            _ => bail!("Invalid mount mode (expected ro, rw, or wk): {}", mode_str),
+        };
+
+        let mut results = vec![Self {
+            guest_path: guest_path.clone(),
+            host_path,
+            mode,
+        }];
+
+        if let Some(s) = scratch_str {
+            results.push(Self {
+                guest_path,
+                host_path: PathBuf::from(s),
+                mode: MountMode::WorkDir,
+            });
+        }
+
+        Ok(results)
+    }
+
+    pub fn canonicalize_host(&mut self) -> anyhow::Result<()> {
+        if !self.host_path.exists() {
+            fs::create_dir_all(&self.host_path).with_context(|| {
+                format!(
+                    "Failed to create directory {:?} for mount {:?}",
+                    self.host_path, self.guest_path
+                )
+            })?;
+        }
+
+        self.host_path = fs::canonicalize(&self.host_path).with_context(|| {
+            format!(
+                "Failed to resolve directory {:?} for mount {:?}",
+                self.host_path, self.guest_path
+            )
+        })?;
+
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -210,8 +295,7 @@ pub struct ReaddirSession {
     pub cwd: PathBuf,
 }
 
-use tracing::debug;
-
+#[tracing::instrument(level = Level::TRACE, fields(path = ?path.as_ref()), ret)]
 pub fn normalize_path(path: impl AsRef<Path>) -> PathBuf {
     let path = path.as_ref();
     let is_absolute = path.is_absolute();
@@ -219,23 +303,17 @@ pub fn normalize_path(path: impl AsRef<Path>) -> PathBuf {
 
     for component in path.components() {
         match component {
-            Component::Prefix(_) => {}
-            Component::RootDir => {}
-            Component::CurDir => {}
+            Component::Normal(c) => components.push(Cow::Borrowed(c)),
             Component::ParentDir => {
-                if !components.is_empty() {
-                    if &**components.last().unwrap() == OsStr::new("..") {
-                        if !is_absolute {
-                            components.push(Cow::Borrowed(OsStr::new("..")));
-                        }
-                    } else {
-                        components.pop();
-                    }
+                if let Some(last) = components.last()
+                    && last != OsStr::new("..")
+                {
+                    components.pop();
                 } else if !is_absolute {
                     components.push(Cow::Borrowed(OsStr::new("..")));
                 }
             }
-            Component::Normal(c) => components.push(Cow::Borrowed(c)),
+            Component::Prefix(_) | Component::RootDir | Component::CurDir => {}
         }
     }
 
@@ -245,11 +323,7 @@ pub fn normalize_path(path: impl AsRef<Path>) -> PathBuf {
         PathBuf::new()
     };
 
-    for c in components {
-        result.push(c);
-    }
-
-    debug!(?path, ?result, "Normalized path");
+    result.extend(components);
     result
 }
 
@@ -318,12 +392,4 @@ pub(super) fn wh_name(name: &OsStr) -> OsString {
 
 pub(super) fn wh_path(parent: &Path, name: &OsStr) -> PathBuf {
     parent.join(wh_name(name))
-}
-
-pub(super) fn sub_path_slice(components: &[&OsStr]) -> PathBuf {
-    let mut p = PathBuf::new();
-    for c in components {
-        p.push(c);
-    }
-    p
 }

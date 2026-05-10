@@ -13,7 +13,7 @@ use tracing::{Level, debug, instrument, trace, warn};
 use super::{
     Intent, Links, MountEntry, MountMode, ResolutionResult, VFS, WH_WH_OPQ,
     cache::{CacheKey, ResolutionFingerprint},
-    sub_path_slice, wh_path,
+    wh_path,
 };
 
 /// Bundles mutable state threaded through the recursive resolution loop.
@@ -556,7 +556,7 @@ impl VFS {
             let mut next_lower_meta: Option<fs::Metadata> = None;
             if !is_resurrection && !lower_blocked {
                 for low in lowers.iter().rev() {
-                    let sub = sub_path_slice(&sub_components[..i + 1]);
+                    let sub = PathBuf::from_iter(&sub_components[..i + 1]);
                     let candidate = low.host_mount_target_path.join(&sub);
                     trace!(?candidate, "Checking lower layer");
                     if let Ok(meta) = candidate.symlink_metadata() {

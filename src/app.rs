@@ -1,11 +1,13 @@
 use std::{
     cell::RefCell,
+    env,
     fs::File,
     path::{Path, PathBuf},
+    process::ExitCode,
     sync::{Arc, OnceLock},
 };
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow};
 use clap::Parser;
 use tracing::info;
 
@@ -18,7 +20,7 @@ use crate::{
         bootstrap::Bootstrap,
         hypervisor::Hypervisor,
         stats::ProgramStats,
-        vfs::{self, MountEntry, MountMode, VFS},
+        vfs::{self, MountSpec, VFS},
     },
     verbose,
 };
@@ -26,11 +28,11 @@ use crate::{
 #[derive(Parser, Debug)]
 #[command(author, version, about, long_about = None)]
 pub struct Args {
-    /// Bind mount specification (host_path[:guest_path[:mode[:scratch]]])
+    /// Bind mount specification (guest_path[:host_path[:mode[:scratch]]])
     /// Shorthands:
     ///   -b /path          => /path:/path:rw
     ///   -b /path::ro      => /path:/path:ro
-    ///   -b /src:/dst      => /src:/dst:rw
+    ///   -b /guest:/host   => /guest:/host:rw
     #[arg(short, long)]
     bind: Vec<String>,
 
@@ -83,7 +85,7 @@ pub fn global_config() -> &'static Config {
     CONFIG.get_or_init(Config::default)
 }
 
-pub fn run<A, I>(args: A) -> Result<()>
+pub fn run<A, I>(args: A) -> Result<ExitCode>
 where
     A: Fn() -> I,
     I: IntoIterator<Item = String>,
@@ -102,12 +104,16 @@ where
             c.verbose = Verbose::On;
         }
     });
-    info!(config = ?config, "Initialized config");
+    info!(?config, "Initialized config");
 
-    let vfs = build_vfs(&app_args.bind, &stats)?;
+    let host_cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
 
-    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
-    let workdir = resolve_workdir(&vfs, app_args.work_dir.as_deref(), cwd);
+    let (vfs, workdir) = build_vfs_and_workdir(
+        &app_args.bind,
+        &stats,
+        &host_cwd,
+        app_args.work_dir.as_deref(),
+    )?;
     info!(?workdir, "Resolved working directory");
 
     let identity = build_identity(&app_args);
@@ -117,9 +123,7 @@ where
         vfs,
         stats,
         workdir,
-        app_args
-            .cmd
-            .ok_or_else(|| anyhow::anyhow!("cmd is required"))?,
+        app_args.cmd.ok_or_else(|| anyhow!("cmd is required"))?,
         app_args.args,
         app_args.keep_env,
         app_args.env_vars,
@@ -130,11 +134,9 @@ where
 
     match result {
         Ok(Bootstrap::Handover(success)) => {
-            let mut hyperv = Hypervisor::new(*success);
-            let exit_code = hyperv
-                .run()
-                .context("Unexpected error running command & tracer")?;
-            std::process::exit(exit_code);
+            let mut hypervisor = Hypervisor::new(*success);
+            let exit_code = hypervisor.run().context("error running command tracer")?;
+            Ok(ExitCode::from(exit_code as u8))
         }
         Err(e) => Err(e),
         _ => unreachable!(
@@ -162,135 +164,106 @@ fn build_identity(args: &Args) -> IdentityConfig {
     identity
 }
 
-fn build_vfs(bind_specs: &[String], stats: &Arc<RefCell<ProgramStats>>) -> Result<VFS> {
-    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
-    let mut vfs = VFS::new(Arc::clone(stats));
-
+fn build_vfs_and_workdir(
+    bind_specs: &[String],
+    stats: &Arc<RefCell<ProgramStats>>,
+    host_cwd: &Path,
+    work_dir_arg: Option<&str>,
+) -> Result<(VFS, PathBuf)> {
+    let mut parsed_mounts = Vec::new();
     for spec in bind_specs {
-        for (guest_mount_point, host_mount_target, mode) in parse_bind_mount(spec)? {
-            if host_mount_target.as_os_str() == "/" && guest_mount_point != Path::new("/") {
+        for mut mount_spec in MountSpec::parse(spec)? {
+            mount_spec.canonicalize_host()?;
+            parsed_mounts.push(mount_spec);
+        }
+    }
+
+    let workdir = resolve_workdir(&parsed_mounts, host_cwd, work_dir_arg);
+
+    let mut vfs = VFS::new(Arc::clone(stats));
+    for mount_spec in parsed_mounts {
+        let normalized_guest = vfs::normalize_path(workdir.join(&mount_spec.guest_path));
+
+        if mount_spec.host_path == Path::new("/") && normalized_guest != Path::new("/") {
+            verbose!(
+                "note: mounting host root ({}) to non-root guest path ({}) creates a recursive filesystem view",
+                mount_spec.host_path.display(),
+                normalized_guest.display(),
+            );
+        }
+
+        let anchor = match File::open(&mount_spec.host_path) {
+            Ok(f) => Some(Arc::new(f)),
+            Err(e) => {
                 verbose!(
-                    "warning: mounting host root ({}) to non-root guest path ({}) creates a recursive filesystem view",
-                    host_mount_target.display(),
-                    guest_mount_point.display(),
+                    "warning: failed to anchor mount point {:?} for guest path {:?}: {:?}",
+                    mount_spec.host_path,
+                    normalized_guest,
+                    e
                 );
+                None
             }
+        };
 
-            let canonical_host = if host_mount_target.exists() {
-                std::fs::canonicalize(&host_mount_target).unwrap_or(host_mount_target)
-            } else {
-                std::fs::create_dir_all(&host_mount_target).with_context(|| {
-                    format!("Failed to create host directory {:?}", host_mount_target)
-                })?;
-                std::fs::canonicalize(&host_mount_target).unwrap_or(host_mount_target)
-            };
-
-            let normalized_guest_mount_point = vfs::normalize_path(cwd.join(guest_mount_point));
-
-            let anchor = match File::open(&canonical_host) {
-                Ok(f) => Some(Arc::new(f)),
-                Err(e) => {
-                    verbose!(
-                        "warning: failed to anchor mount point {:?} for guest path {:?}: {:?}",
-                        canonical_host,
-                        normalized_guest_mount_point,
-                        e
-                    );
-                    None
-                }
-            };
-
-            vfs.add_mount(normalized_guest_mount_point, canonical_host, mode, anchor);
-        }
+        vfs.add_mount(
+            normalized_guest,
+            mount_spec.host_path,
+            mount_spec.mode,
+            anchor,
+        );
     }
 
-    Ok(vfs)
+    Ok((vfs, workdir))
 }
 
-fn parse_bind_mount(spec: &str) -> Result<Vec<(PathBuf, PathBuf, MountMode)>> {
-    let parts: Vec<&str> = spec.split(':').collect();
+fn resolve_workdir(
+    parsed_mounts: &[MountSpec],
+    host_cwd: &Path,
+    work_dir_arg: Option<&str>,
+) -> PathBuf {
+    let mut deepest_match: Option<&MountSpec> = None;
+    let normalized_host_cwd = vfs::normalize_path(host_cwd);
 
-    let (guest_str, host_str, mode_str, scratch_str) = match parts.len() {
-        1 => (parts[0], parts[0], "rw", None),
-        2 => (parts[0], parts[1], "rw", None),
-        3 => {
-            let guest = parts[0];
-            let host = if parts[1].is_empty() {
-                parts[0]
-            } else {
-                parts[1]
-            };
-            (guest, host, parts[2], None)
+    for mount_spec in parsed_mounts {
+        if !mount_spec.guest_path.is_absolute() {
+            continue;
         }
-        4 => {
-            if parts[2] != "rw" {
-                bail!(
-                    "Scratch directory can only be specified for 'rw' mounts: {}",
-                    spec
-                );
-            }
-            (parts[0], parts[1], "rw", Some(parts[3]))
-        }
-        _ => bail!("Invalid bind mount spec (expected 1-4 segments): {}", spec),
-    };
 
-    let guest = PathBuf::from(guest_str);
-    let host = PathBuf::from(host_str);
-    let mode = match mode_str {
-        "ro" => MountMode::ReadOnly,
-        "rw" => MountMode::ReadWrite,
-        "wk" => MountMode::WorkDir,
-        _ => bail!("Invalid mount mode (expected ro, rw, or wk): {}", mode_str),
-    };
-
-    let mut results = vec![(guest.clone(), host, mode)];
-    if let Some(s) = scratch_str {
-        results.push((guest, PathBuf::from(s), MountMode::WorkDir));
-    }
-
-    Ok(results)
-}
-
-pub fn resolve_workdir(vfs: &VFS, args_work_dir: Option<&str>, host_cwd: PathBuf) -> PathBuf {
-    if let Some(wd) = args_work_dir {
-        return PathBuf::from(wd);
-    }
-
-    // Snap to the "Best" guest path:
-    // 1. Try to find the deepest host-based mapping.
-    let mut deepest_mount: Option<&MountEntry> = None;
-    for m in &vfs.mounts {
-        if host_cwd.starts_with(&m.host_mount_target_path) {
-            match deepest_mount {
-                None => deepest_mount = Some(m),
-                Some(best)
-                    if m.host_mount_target_path.components().count()
-                        > best.host_mount_target_path.components().count() =>
-                {
-                    deepest_mount = Some(m);
+        if normalized_host_cwd.starts_with(&mount_spec.host_path) {
+            match deepest_match {
+                None => deepest_match = Some(mount_spec),
+                Some(best_match) => {
+                    if mount_spec.host_path.components().count()
+                        > best_match.host_path.components().count()
+                    {
+                        deepest_match = Some(mount_spec);
+                    }
                 }
-                _ => {}
             }
         }
     }
 
-    if let Some(m) = deepest_mount {
-        return m.guest_mount_point_path.clone();
-    }
+    let snapped_cwd = if let Some(mount_spec) = deepest_match {
+        let relative_host_cwd = normalized_host_cwd
+            .strip_prefix(&mount_spec.host_path)
+            .unwrap();
+        vfs::normalize_path(mount_spec.guest_path.join(relative_host_cwd))
+    } else {
+        let has_root_mount = parsed_mounts
+            .iter()
+            .any(|m| vfs::normalize_path(&m.guest_path) == Path::new("/"));
+        if has_root_mount {
+            PathBuf::from("/")
+        } else {
+            host_cwd.to_path_buf()
+        }
+    };
 
-    // 2. If no host-based match found, but we have overmounted the guest root
-    //    ("/"), then logically we are "lost outside the jail" and should snap to
-    //    "/".
-    let has_root_mount = vfs
-        .mounts
-        .iter()
-        .any(|m| m.guest_mount_point_path == Path::new("/"));
-    if has_root_mount {
-        return PathBuf::from("/");
-    }
-
-    // 3. Fallback: Transparent Mode (stay at host CWD).
-    host_cwd
+    vfs::normalize_path(
+        work_dir_arg
+            .map(|w| snapped_cwd.join(w))
+            .unwrap_or(snapped_cwd),
+    )
 }
 
 #[cfg(test)]
@@ -336,43 +309,42 @@ mod tests {
     #[test]
     fn test_parse_bind_mount_valid() {
         // Identity: /path (Implicit RW)
-        let s1 = parse_bind_mount("/home").unwrap();
+        let s1 = MountSpec::parse("/home").unwrap();
         assert_eq!(s1.len(), 1);
-        assert_eq!(s1[0].0, PathBuf::from("/home"));
-        assert_eq!(s1[0].1, PathBuf::from("/home"));
-        assert_eq!(s1[0].2, MountMode::ReadWrite);
+        assert_eq!(s1[0].guest_path, PathBuf::from("/home"));
+        assert_eq!(s1[0].host_path, PathBuf::from("/home"));
+        assert_eq!(s1[0].mode, MountMode::ReadWrite);
 
         // Identity with Mode: /path::ro
-        let s2 = parse_bind_mount("/etc::ro").unwrap();
+        let s2 = MountSpec::parse("/etc::ro").unwrap();
         assert_eq!(s2.len(), 1);
-        assert_eq!(s2[0].0, PathBuf::from("/etc"));
-        assert_eq!(s2[0].1, PathBuf::from("/etc"));
-        assert_eq!(s2[0].2, MountMode::ReadOnly);
+        assert_eq!(s2[0].guest_path, PathBuf::from("/etc"));
+        assert_eq!(s2[0].host_path, PathBuf::from("/etc"));
+        assert_eq!(s2[0].mode, MountMode::ReadOnly);
 
         // Standard: host:guest
-        let s3 = parse_bind_mount("/src:/dst").unwrap();
-        assert_eq!(s3[0].0, PathBuf::from("/src"));
-        assert_eq!(s3[0].1, PathBuf::from("/dst"));
+        let s3 = MountSpec::parse("/src:/dst").unwrap();
+        assert_eq!(s3[0].guest_path, PathBuf::from("/src"));
+        assert_eq!(s3[0].host_path, PathBuf::from("/dst"));
 
         // Full: host:guest:mode
-        assert_eq!(parse_bind_mount("src:dst:ro").unwrap().len(), 1);
+        assert_eq!(MountSpec::parse("src:dst:ro").unwrap().len(), 1);
 
-        let combined = parse_bind_mount("up:work:rw:scratch").unwrap();
+        let combined = MountSpec::parse("up:work:rw:scratch").unwrap();
         assert_eq!(combined.len(), 2);
-        assert_eq!(combined[0].2, MountMode::ReadWrite);
-        assert_eq!(combined[1].2, MountMode::WorkDir);
+        assert_eq!(combined[0].mode, MountMode::ReadWrite);
+        assert_eq!(combined[1].mode, MountMode::WorkDir);
     }
 
     #[test]
     fn test_parse_bind_mount_errors() {
-        assert!(parse_bind_mount("src:dst:invalid").is_err());
-        assert!(parse_bind_mount("src:dst:ro:scratch").is_err());
-        assert!(parse_bind_mount("a:b:c:d:e").is_err());
+        assert!(MountSpec::parse("src:dst:invalid").is_err());
+        assert!(MountSpec::parse("src:dst:ro:scratch").is_err());
+        assert!(MountSpec::parse("a:b:c:d:e").is_err());
     }
 
     #[test]
     fn test_resolve_initial_workdir_snap() -> anyhow::Result<()> {
-        let mut vfs = VFS::default();
         let tmp = tempdir()?;
         let host_a = tmp.path().join("a");
         let host_ab = host_a.join("b");
@@ -380,25 +352,25 @@ mod tests {
 
         create_dir_all(&host_abc).context("Failed to create host_abc")?;
 
-        vfs.add_mount(
-            PathBuf::from("/mnt1"),
-            host_a.clone(),
-            MountMode::ReadOnly,
-            None,
-        );
-        vfs.add_mount(
-            PathBuf::from("/mnt2"),
-            host_ab.clone(),
-            MountMode::ReadOnly,
-            None,
-        );
+        let parsed_mounts = vec![
+            MountSpec {
+                guest_path: PathBuf::from("/mnt1"),
+                host_path: host_a.clone(),
+                mode: MountMode::ReadOnly,
+            },
+            MountSpec {
+                guest_path: PathBuf::from("/mnt2"),
+                host_path: host_ab.clone(),
+                mode: MountMode::ReadOnly,
+            },
+        ];
 
-        let resolved_workdir = resolve_workdir(&vfs, None, host_abc);
+        let resolved_workdir = resolve_workdir(&parsed_mounts, &host_abc, None);
 
         assert_eq!(
             resolved_workdir,
-            PathBuf::from("/mnt2"),
-            "Should snap to the deepest matching mount point"
+            PathBuf::from("/mnt2/c"),
+            "Should snap to the deepest matching mount point and preserve subpath"
         );
 
         let _ = remove_dir_all(&host_a);
@@ -412,17 +384,13 @@ mod tests {
         let other = tmp.path().join("other");
         create_dir_all(&other)?;
 
-        let mut vfs = VFS::default();
+        let parsed_mounts = vec![MountSpec {
+            guest_path: PathBuf::from("/"),
+            host_path: PathBuf::from("/jail"),
+            mode: MountMode::ReadOnly,
+        }];
 
-        // Host /jail is mapped to Guest /
-        vfs.add_mount(
-            PathBuf::from("/"),
-            PathBuf::from("/jail"),
-            MountMode::ReadOnly,
-            None,
-        );
-
-        let resolved_workdir = resolve_workdir(&vfs, None, other.clone());
+        let resolved_workdir = resolve_workdir(&parsed_mounts, &other, None);
 
         assert_eq!(
             resolved_workdir,
