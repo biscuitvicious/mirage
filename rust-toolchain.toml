@@ -1,9 +1,10 @@
 [toolchain]
-channel = "1.94.1"
+channel = "1.95.0"
 components = ["clippy", "rustfmt"]
 targets = [
     "x86_64-unknown-linux-gnu",
-    "x86_64-unknown-linux-musl",
     "aarch64-unknown-linux-musl",
+    "x86_64-unknown-linux-musl",
     "aarch64-linux-android",
+    "x86_64-linux-android",
 ]

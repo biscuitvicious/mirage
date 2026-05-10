@@ -96,8 +96,8 @@ if [ "$clippy_mode" != "no" ]; then
     # Clippy target flags (with --target prefix for cargo)
     CLIPPY_TARGETS=(
         --target x86_64-unknown-linux-gnu
-        --target x86_64-unknown-linux-musl
         --target aarch64-unknown-linux-musl
+        --target x86_64-unknown-linux-musl
         --target aarch64-linux-android
         --target x86_64-linux-android
     )

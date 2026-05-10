@@ -41,7 +41,7 @@ jobs:
             # format_code_in_doc_comments, and blank_lines_upper_bound.
             - uses: dtolnay/rust-toolchain@nightly
               with:
-                  components: rustfmt
+                  components: clippy, rustfmt
 
             - name: Run sccache-cache
               uses: mozilla-actions/sccache-action@v0.0.9
@@ -89,14 +89,15 @@ jobs:
                   # QEMU user-mode emulation bugs with thread spawning.
                   cargo test --workspace --lib --bins \
                     --target aarch64-unknown-linux-musl \
-                    -- --test-threads=1
+                    -- \
+                    --test-threads=1
 
                   cargo test --workspace --no-run --target aarch64-linux-android
                   cargo test --workspace --no-run --target x86_64-linux-android
 
             - name: Run clippy
               run: |
-                  cargo clippy --no-deps \
+                  cargo +nightly clippy --no-deps \
                     --all-targets \
                     --workspace \
                     --target x86_64-unknown-linux-gnu \
