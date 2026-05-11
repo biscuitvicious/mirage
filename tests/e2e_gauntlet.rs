@@ -13,7 +13,6 @@ use nix::{
 };
 use rstest::rstest;
 use rstest_reuse::{self, *};
-use tempfile::TempDir;
 
 use gauntlet::*;
 
@@ -1445,12 +1444,10 @@ fn test_rename_whiteout_for_shadowed_file(#[case] gauntlet: Gauntlet) -> Result<
 /// bind mount shadows identity mounts added inside /tmp.
 #[apply(gauntlet_test)]
 fn test_mkdir_transparent_fallback(#[case] gauntlet: Gauntlet) -> Result<()> {
-    // This test relies on host passthrough semantics — Alpine rootfs is
-    // read-only and shadows identity mounts at common paths like /data/...
-    if gauntlet.is_alpine() {
-        return Ok(());
-    }
-    let tmp_dir = TempDir::new()?;
+    // TempDir::new() uses std::env::temp_dir() which is /data/local/tmp
+    // on Android — that'"'"'s under the read-only root mount. Use /tmp
+    // which the gauntlet mounts as read-write everywhere.
+    let tmp_dir = tempfile::Builder::new().tempdir_in("/tmp")?;
     let target_mkdir_path = tmp_dir.path().join("a/b/c");
 
     // Create a host directory and identity-mount it for true host passthrough
