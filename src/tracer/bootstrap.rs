@@ -257,11 +257,7 @@ impl Bootstrap {
                 "PATH".to_string(),
                 "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".to_string(),
             );
-            for (key, fallback) in [
-                ("HOME", "/root"),
-                ("TERM", "xterm"),
-                ("HOSTNAME", "mirage"),
-            ] {
+            for (key, fallback) in [("HOME", "/root"), ("TERM", "xterm"), ("HOSTNAME", "mirage")] {
                 defaults.insert(
                     key.to_string(),
                     std::env::var(key).unwrap_or_else(|_| fallback.to_string()),

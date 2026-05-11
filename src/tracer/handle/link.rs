@@ -1,4 +1,5 @@
-use crate::registry::generated::Sysnr::*;
+use std::fs;
+
 use anyhow::Result;
 use nix::errno::Errno;
 use tracing::{debug, info, warn};
@@ -8,6 +9,8 @@ use util::{
     ffi::{CStringResultExt, TryToCString},
     mem::word_align,
 };
+
+use crate::registry::generated::Sysnr::*;
 
 use crate::tracee::registers::EntryStop;
 
@@ -124,6 +127,26 @@ pub fn handle_link(thread: &mut TracedThread, syscall: &mut CurrentSyscall) -> R
             return Ok(());
         }
 
+        // On Android, SELinux blocks linkat(2). For magic /proc/self/fd/N
+        // links we emulate by copying the fd contents to the target.
+        // Match exactly /proc/<pid>/fd/<n>
+        let is_magic_src = {
+            let s = src_guest.to_string_lossy();
+            s.starts_with("/proc/")
+                && s.contains("/fd/")
+                && s.split('/').filter(|c| !c.is_empty()).count() == 4
+        };
+        if is_magic_src && cfg!(target_os = "android") {
+            debug!(
+                ?src_guest, link_host = %link_resolved.host_path.display(),
+                "Reifying magic link on Android via copy"
+            );
+            let result = fs::copy(&src_resolved.host_path, &link_resolved.host_path)
+                .map_err(|e| e.into_nix());
+            syscall.suppress(result, &regs)?;
+            return Ok(());
+        }
+
         let src_cstr = src_resolved.host_path.try_to_cstring().nix()?;
         let link_cstr = link_resolved.host_path.try_to_cstring().nix()?;
 
@@ -153,5 +176,6 @@ pub fn handle_link(thread: &mut TracedThread, syscall: &mut CurrentSyscall) -> R
             "Link paths rewritten"
         );
     }
+
     Ok(())
 }
