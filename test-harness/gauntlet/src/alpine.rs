@@ -64,6 +64,10 @@ impl Alpine {
         }
     }
 
+    pub fn tar_path(&self) -> &Path {
+        &self.tar_path
+    }
+
     pub fn root_dir(&self) -> Result<PathBuf> {
         let mut guard = self
             .root_dir_sync

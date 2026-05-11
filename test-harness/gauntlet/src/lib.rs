@@ -611,7 +611,7 @@ impl Gauntlet {
     pub fn with_alpine_bind_rw_root(&self) -> Self {
         let alpine_root_dir = self.tmp.create_dir("alpine");
 
-        let alpine_tar = AlpineTar::new(ALPINE_TAR_PATH);
+        let alpine_tar = AlpineTar::new(self.env.alpine.tar_path());
         alpine_tar.install_in(&alpine_root_dir).unwrap_or_else(|e| {
             panic!(
                 "Should install Alpine in '{}': {}",

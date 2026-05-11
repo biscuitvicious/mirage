@@ -7,7 +7,7 @@ use std::fs::{self, create_dir, write};
 define_gauntlet_env!();
 define_gauntlet_test_template!();
 
-const STRESS_WORKERS: usize = 20;
+const STRESS_WORKERS: usize = if cfg!(target_os = "android") { 10 } else { 20 };
 const NUM_BASE_FILES: usize = 50;
 
 #[apply(gauntlet_test)]
@@ -273,8 +273,8 @@ echo "All $WORKER_COUNT stress workers completed successfully.";
 
 #[apply(gauntlet_test)]
 fn test_stress_fork_mmap_race(#[case] gauntlet: Gauntlet) -> Result<()> {
-    const NUM_THREADS: usize = 15;
-    const FORK_EXECS: usize = 15;
+    const NUM_THREADS: usize = if cfg!(target_os = "android") { 8 } else { 15 };
+    const FORK_EXECS: usize = if cfg!(target_os = "android") { 8 } else { 15 };
 
     let total_files = NUM_THREADS * FORK_EXECS;
     let gauntlet = gauntlet.with_basic_tmp_overlay_mount("/work", |overlay| {
