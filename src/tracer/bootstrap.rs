@@ -251,11 +251,13 @@ impl Bootstrap {
             std::env::vars().collect()
         } else {
             let mut defaults = HashMap::with_capacity(16);
+            // PATH is NOT inherited from the host — the host PATH (e.g.
+            // Android'"'"'s /system/bin) is meaningless inside an Alpine rootfs.
+            defaults.insert(
+                "PATH".to_string(),
+                "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".to_string(),
+            );
             for (key, fallback) in [
-                (
-                    "PATH",
-                    "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
-                ),
                 ("HOME", "/root"),
                 ("TERM", "xterm"),
                 ("HOSTNAME", "mirage"),
