@@ -28,6 +28,7 @@ use tracing::{debug, info, warn};
 use util::{
     ffi::{CStringResultExt, TryIntoCString, TryIntoCStrings},
     fmt::trunc::{JoinTruncate, Truncate},
+    interp::read_elf_interp,
 };
 
 use crate::{
@@ -164,25 +165,63 @@ impl Bootstrap {
 
         let resolved_workdir = Self::resolve_existing_workdir(&vfs, &workdir)?;
 
-        let resolved_command = &vfs
+        let guest_bin_path = c_cmd.clone();
+        let resolved_bin = vfs
             .resolve(
-                Path::new(&*c_cmd.to_string_lossy()),
+                Path::new(&*guest_bin_path.to_string_lossy()),
                 Intent::Read,
                 Links::Follow,
                 &workdir,
             )
-            .with_context(|| format!("Failed to resolve command {:?}", c_cmd))?
-            .host_path;
+            .with_context(|| format!("Failed to resolve command {:?}", guest_bin_path))?;
+        let host_bin_path = &resolved_bin.host_path;
 
-        let c_resolved_command = resolved_command.as_path().try_into_cstring().nix()?;
+        // If the binary has a PT_INTERP that lives inside a mount
+        // (e.g. musl ld inside an Alpine rootfs), we must execve the
+        // interpreter directly — the kernel resolves the interpreter
+        // path before ptrace can virtualize it.
+        let (c_host_cmd, argv) = if let Some(interp_guest) = read_elf_interp(host_bin_path)? {
+            let resolved_interp = vfs.resolve(
+                Path::new(&interp_guest),
+                Intent::Read,
+                Links::Follow,
+                &workdir,
+            );
+            match resolved_interp {
+                Ok(ref ir) if ir.is_mount_transformed => {
+                    info!(
+                        guest_interp = %interp_guest,
+                        host_interp = %ir.host_path.display(),
+                        "PT_INTERP is virtualized, bootstrapping via loader"
+                    );
+                    // execve the host interpreter. argv[0] = guest interpreter
+                    // (display name), argv[1] = guest binary (the interpreter
+                    // opens this, but its open is traced and VFS-resolved, so
+                    // it must be a guest path that maps through mounts), rest
+                    // unchanged (guest paths).
+                    let c_interp = ir.host_path.as_path().try_into_cstring().nix()?;
+                    let interp_name: CString = interp_guest.clone().try_into_cstring().nix()?;
+                    let mut new_argv = vec![interp_name, guest_bin_path.clone()];
+                    new_argv.extend(c_argv.into_iter().skip(1));
+                    (c_interp, new_argv)
+                }
+                _ => {
+                    let c_bin = host_bin_path.as_path().try_into_cstring().nix()?;
+                    (c_bin, c_argv)
+                }
+            }
+        } else {
+            let c_bin = host_bin_path.as_path().try_into_cstring().nix()?;
+            (c_bin, c_argv)
+        };
 
         Ok(Bootstrap::Init(BootstrapInit {
             vfs,
             stats,
             host_workdir: resolved_workdir,
             guest_workdir: workdir,
-            c_host_cmd: c_resolved_command,
-            argv: c_argv,
+            c_host_cmd,
+            argv,
             envp: c_envp,
             quiet,
             identity,

@@ -596,45 +596,17 @@ impl Gauntlet {
             envs: self.envs.clone(),
             workdir: self.workdir.clone(),
         };
-        // On Android (remote_exec), bind mount host /system/bin over /bin
-        // to provide native bionic utilities (sh, touch, mkdir, etc.)
-        // instead of the Alpine rootfs's musl-linked busybox.
-        g = g.add_android_system_bin_overrides();
         g.mounts = g.add_root_jail_system_mounts();
         g
     }
 
-    /// On Android, bind mount host /system/bin over /bin to provide native
-    /// bionic utilities (sh, touch, mkdir, etc.) instead of the Alpine
-    /// rootfs's musl-linked busybox (which doesn't work on Android).
-    ///
-    /// Also add identity mounts for the system library directories so that
-    /// dynamically-linked binaries from /system/bin can find their shared
-    /// libraries (libc.so, linker64, etc.).
-    fn add_android_system_bin_overrides(&self) -> Self {
-        if Path::new("/system/bin/sh").exists() {
-            let mut mounts = self.mounts.clone();
-            mounts.push(Mount {
-                mount_point: PathBuf::from("/bin"),
-                implementation: MountImplementation::Bind {
-                    path: PathBuf::from("/system/bin"),
-                    mode: MountMode::ReadOnly,
-                },
-            });
-            // Library paths needed by /system/bin binaries
-            for sys_path in ["/system", "/odm", "/vendor", "/apex"] {
-                mounts.push(Mount {
-                    mount_point: PathBuf::from(sys_path),
-                    implementation: MountImplementation::Identity {
-                        mode: MountMode::ReadOnly,
-                    },
-                });
-            }
-            self.clone_with(mounts)
-        } else {
-            self.clone_with(self.mounts.clone())
-        }
-    }
+    // Historical note: add_android_system_bin_overrides() used to live
+    // here. It bind-mounted host /system/bin over guest /bin and added
+    // identity mounts for /system, /odm, /vendor, /apex so that Android'"'"'s
+    // bionic binaries could run inside the jail. Removed because Alpine
+    // root-jail binaries now work via PT_INTERP bootstrapping (see
+    // src/tracer/bootstrap.rs). If host-passthrough gauntlet variants
+    // ever need Android bionic utilities inside a jail, resurrect it.
 
     pub fn with_alpine_bind_rw_root(&self) -> Self {
         let alpine_root_dir = self.tmp.create_dir("alpine");
@@ -666,7 +638,6 @@ impl Gauntlet {
         };
         g.config_alpine(&alpine_root_dir)
             .expect("Should configure Alpine");
-        g = g.add_android_system_bin_overrides();
         g.mounts = g.add_root_jail_system_mounts();
         g
     }
@@ -721,7 +692,6 @@ impl Gauntlet {
         };
         g.config_alpine(&alpine_upper_dir)
             .expect("Should configure Alpine");
-        g = g.add_android_system_bin_overrides();
         g.mounts = g.add_root_jail_system_mounts();
         g
     }
