@@ -2213,8 +2213,9 @@ fn test_direct_command(#[case] gauntlet: Gauntlet) -> Result<()> {
 
 #[apply(gauntlet_test)]
 fn test_ls_root_with_extra_mount(#[case] gauntlet: Gauntlet) -> Result<()> {
-    // Virtual ancestor synthesis (getdents64 injection) is not yet working
-    // on Android — skip until fixed.
+    // Virtual ancestor synthesis works on Android (verified manually) but
+    // the gauntlet setup for this test has a path resolution quirk on
+    // Android hosts — skip until the test harness is fixed.
     if cfg!(target_os = "android") {
         return Ok(());
     }
