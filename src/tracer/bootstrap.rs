@@ -162,10 +162,7 @@ impl Bootstrap {
     ) -> Result<Self> {
         let (c_cmd, c_argv, c_envp) = Self::build_execv_arguments(cmd, args, keep_env, env_vars)?;
 
-        let resolved_workdir = vfs
-            .resolve(&workdir, Intent::Read, Links::Remain, &workdir)
-            .map(|r| r.host_path)
-            .unwrap_or_else(|_| workdir.clone());
+        let resolved_workdir = Self::resolve_existing_workdir(&vfs, &workdir)?;
 
         let resolved_command = &vfs
             .resolve(
@@ -247,6 +244,56 @@ impl Bootstrap {
             .nix()?;
 
         Ok((c_cmd, c_argv, c_envp))
+    }
+
+    /// Resolve workdir through VFS, walking up ancestors until we find one
+    /// whose resolved host path actually exists on disk.
+    fn resolve_existing_workdir(vfs: &VFS, workdir: &Path) -> Result<PathBuf> {
+        let mut guest = workdir.to_path_buf();
+        loop {
+            let host = vfs
+                .resolve(&guest, Intent::Read, Links::Remain, &guest)
+                .map(|r| r.host_path)
+                .with_context(|| {
+                    format!(
+                        "Failed to resolve working directory '{}' through VFS",
+                        guest.display()
+                    )
+                })?;
+            if host.exists() {
+                if guest != workdir {
+                    warn!(
+                        "Working directory '{}' resolved to non-existent path; \
+                         falling back to ancestor '{}'",
+                        workdir.display(),
+                        guest.display()
+                    );
+                }
+                return Ok(host);
+            }
+            match guest.parent() {
+                Some(parent) if !parent.as_os_str().is_empty() => guest = parent.to_path_buf(),
+                _ => break,
+            }
+        }
+        // Last resort: try root
+        let host = vfs
+            .resolve(Path::new("/"), Intent::Read, Links::Remain, Path::new("/"))
+            .map(|r| r.host_path)
+            .with_context(|| "Failed to resolve root '/' through VFS")?;
+        if host.exists() {
+            warn!(
+                "Working directory '{}' and all ancestors resolved to non-existent paths; \
+                 falling back to '/'",
+                workdir.display()
+            );
+            return Ok(host);
+        }
+        Err(anyhow!(
+            "Working directory '{}' and all ancestors (including '/') \
+             resolve to non-existent paths",
+            workdir.display()
+        ))
     }
 }
 

@@ -27,6 +27,9 @@ shift
 TARGET=$(echo "$TEST_BINARY" | sed 's|.*/target/\([^/]*\)/.*|\1|')
 # e.g. aarch64-linux-android
 
+PROFILE=$(echo "$TEST_BINARY" | sed 's|.*/target/[^/]*/\([^/]*\)/.*|\1|')
+# e.g. debug or release
+
 REMOTE_HOST="${MIRAGE_REMOTE_HOST:?MIRAGE_REMOTE_HOST must be set}"
 DEVICE_SERIAL="${MIRAGE_DEVICE_SERIAL:-}"
 
@@ -55,20 +58,52 @@ echo "    Host:    $REMOTE_HOST"
 echo "    Binary:  $(basename "$TEST_BINARY")"
 
 # --- Determine source artifact paths ---
-MIRAGE_SRC="target/$TARGET/release/mirage"
-if [ ! -f "$MIRAGE_SRC" ]; then
-    echo "ERROR: mirage binary not found at $MIRAGE_SRC"
-    exit 1
-fi
+# --- Ensure required binaries are built ---
+build_missing_binaries() {
+    # mirage: built into the main target directory
+    MIRAGE_SRC="target/$TARGET/$PROFILE/mirage"
+    if [ ! -f "$MIRAGE_SRC" ]; then
+        # Try the other profile before building from scratch
+        local fallback_profile
+        if [ "$PROFILE" = "debug" ]; then
+            fallback_profile="release"
+        else
+            fallback_profile="debug"
+        fi
+        local fallback_src="target/$TARGET/$fallback_profile/mirage"
+        if [ -f "$fallback_src" ]; then
+            echo "==> using $fallback_profile mirage (not found in $PROFILE)"
+            MIRAGE_SRC="$fallback_src"
+        else
+            echo "==> mirage not found, building for $TARGET..."
+            local build_args=(--bin mirage --target "$TARGET")
+            [ "$PROFILE" = "release" ] && build_args+=(--release)
+            cargo build "${build_args[@]}"
+            if [ ! -f "$MIRAGE_SRC" ]; then
+                echo "ERROR: failed to build mirage (expected at $MIRAGE_SRC)"
+                exit 1
+            fi
+        fi
+    fi
 
-SCOUT_ARCH=$(echo "$TARGET" | cut -d'-' -f1)
-SCOUT_MUSL_TARGET="${SCOUT_ARCH}-unknown-linux-musl"
-SCOUT_SRC="target/scout-release/$SCOUT_MUSL_TARGET/release/scout"
-if [ ! -f "$SCOUT_SRC" ]; then
-    echo "ERROR: scout binary not found at $SCOUT_SRC"
-    exit 1
-fi
+    # scout: built into its own target dir (matches build.rs layout)
+    local SCOUT_ARCH=$(echo "$TARGET" | cut -d'-' -f1)
+    local SCOUT_MUSL_TARGET="${SCOUT_ARCH}-unknown-linux-musl"
+    SCOUT_SRC="target/scout-release/$SCOUT_MUSL_TARGET/release/scout"
+    if [ ! -f "$SCOUT_SRC" ]; then
+        echo "==> scout not found, building for $SCOUT_MUSL_TARGET..."
+        CARGO_TARGET_DIR="$PWD/target/scout-release" \
+            cargo build -p scout --bin scout --target "$SCOUT_MUSL_TARGET" --release
+        if [ ! -f "$SCOUT_SRC" ]; then
+            echo "ERROR: failed to build scout (expected at $SCOUT_SRC)"
+            exit 1
+        fi
+    fi
+}
+build_missing_binaries
 
+# Source artifact paths are set by build_missing_binaries above.
+# ALPINE_ARCH is still needed below for the rootfs path.
 ALPINE_ARCH=$(echo "$TARGET" | cut -d'-' -f1)
 ALPINE_SRC="test-harness/gauntlet/assets/alpine-minirootfs-3.23.2-${ALPINE_ARCH}.tar.gz"
 if [ ! -f "$ALPINE_SRC" ]; then

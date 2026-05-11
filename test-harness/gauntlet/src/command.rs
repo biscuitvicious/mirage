@@ -1,14 +1,10 @@
 use std::{
     collections::HashMap,
-    env, fs,
+    env,
     iter::chain,
-    os::unix::net::UnixListener,
-    path::{Path, PathBuf},
-    process,
-    sync::{
-        atomic::{AtomicUsize, Ordering},
-        mpsc,
-    },
+    net::TcpListener,
+    path::PathBuf,
+    sync::mpsc,
 };
 
 use anyhow::Context;
@@ -194,14 +190,15 @@ impl Command {
         // Determine log paths upfront.
         let log_path = self.run_file_base_path.with_added_extension("log");
 
-        // Use a short path in /tmp to avoid SUN_LEN limits for the unix socket.
-        static LOG_SOCK_COUNTER: AtomicUsize = AtomicUsize::new(0);
-        let counter = LOG_SOCK_COUNTER.fetch_add(1, Ordering::SeqCst);
-        let log_socket_path =
-            env::temp_dir().join(format!("m-log-{}-{}.sock", process::id(), counter));
+        // TCP loopback — avoids filesystem permission issues with Unix
+        // domain sockets (e.g. SELinux on Android blocks socket creation).
+        let log_listener = TcpListener::bind("127.0.0.1:0")
+            .context("Failed to bind TCP log listener")
+            .unwrap();
+        let log_port = log_listener.local_addr().unwrap().port();
 
         let args = self.build_args();
-        let env_vars = self.build_env_vars(&log_socket_path);
+        let env_vars = self.build_env_vars(log_port);
 
         let out_cap = TieredCapture::new(
             &out_path,
@@ -221,18 +218,6 @@ impl Command {
 
         let (stdout_read, stdout_write) = pipe().expect("Should create stdout pipe");
         let (stderr_read, stderr_write) = pipe().expect("Should create stderr pipe");
-
-        // Set up Unix socket for logs.
-        // Ensure any stale socket is removed
-        let _ = fs::remove_file(&log_socket_path);
-        let log_listener = UnixListener::bind(&log_socket_path)
-            .with_context(|| {
-                format!(
-                    "Failed to bind logging socket at: '{}'",
-                    log_socket_path.display()
-                )
-            })
-            .unwrap();
 
         let bin = self.mirage_cmd_path.clone();
         let handle = cmd(&bin, &args)
@@ -277,8 +262,7 @@ impl Command {
         let err_data = err_cap.into_data().expect("stderr capture into data");
         let log_data = log_cap.into_data().expect("log capture into data");
 
-        // Clean up log socket
-        let _ = fs::remove_file(&log_socket_path);
+        // TCP listener cleans up on drop — nothing to remove.
 
         let exit_code = output.status.code();
 
@@ -336,7 +320,7 @@ impl Command {
         args
     }
 
-    fn build_env_vars(&self, log_socket_path: &Path) -> HashMap<String, String> {
+    fn build_env_vars(&self, log_port: u16) -> HashMap<String, String> {
         let mut env_vars = env::vars()
             .filter(|(k, v)| {
                 !v.trim().is_empty()
@@ -353,7 +337,7 @@ impl Command {
 
         env_vars.insert(
             MIRAGE_LOG_FILE.into(),
-            format!("unix:{}", log_socket_path.display()),
+            format!("tcp:127.0.0.1:{}", log_port),
         );
 
         env_vars.entry(RUST_BACKTRACE.into()).or_insert("1".into());

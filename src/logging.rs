@@ -16,7 +16,13 @@ pub fn init_tracing_subscriber() -> anyhow::Result<()> {
         .from_env_lossy();
 
     let writer = if let Ok(log_path) = env::var("MIRAGE_LOG_FILE") {
-        if let Some(socket_path) = log_path.strip_prefix("unix:") {
+        if let Some(tcp_addr) = log_path.strip_prefix("tcp:") {
+            use std::net::TcpStream;
+            let stream = TcpStream::connect(tcp_addr).with_context(|| {
+                format!("Failed to connect to logging TCP address: '{}'", tcp_addr)
+            })?;
+            BoxMakeWriter::new(Arc::new(stream))
+        } else if let Some(socket_path) = log_path.strip_prefix("unix:") {
             use std::os::unix::net::UnixStream;
             let stream = UnixStream::connect(socket_path).with_context(|| {
                 format!("Failed to connect to logging socket at: '{}'", socket_path)

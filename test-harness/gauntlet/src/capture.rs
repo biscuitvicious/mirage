@@ -1,6 +1,6 @@
 use std::{
     io::{self, Read, Write},
-    os::unix::net::UnixListener,
+    net::TcpListener,
     sync::mpsc,
     thread,
 };
@@ -51,15 +51,15 @@ fn tee_worker<W: Write>(
 }
 
 pub fn forward_socket<W: Write + Send + 'static>(
-    listener: UnixListener,
+    listener: TcpListener,
     mut dst: W,
 ) -> thread::JoinHandle<anyhow::Result<W>> {
     thread::spawn(move || {
         let (mut stream, _) = listener
             .accept()
-            .context("Failed to accept socket connection")?;
+            .context("Failed to accept TCP connection")?;
 
-        io::copy(&mut stream, &mut dst).context("Failed to forward socket to destination")?;
+        io::copy(&mut stream, &mut dst).context("Failed to forward TCP stream to destination")?;
 
         Ok(dst)
     })
