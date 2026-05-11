@@ -1,11 +1,4 @@
-use std::{
-    collections::HashMap,
-    env,
-    iter::chain,
-    net::TcpListener,
-    path::PathBuf,
-    sync::mpsc,
-};
+use std::{collections::HashMap, env, iter::chain, net::TcpListener, path::PathBuf, sync::mpsc};
 
 use anyhow::Context;
 use duct::cmd;
