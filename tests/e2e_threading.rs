@@ -113,16 +113,11 @@ fn test_threading_stress(#[case] gauntlet: Gauntlet) -> Result<()> {
     let mut lines = result.capture.stdout.read_lines_ok().collect::<Vec<_>>();
     lines.sort_by_key(|l| l.split(':').next().unwrap().to_string());
 
-    let ino = lines
-        .iter()
-        .next_back()
-        .unwrap()
-        .split(' ')
-        .nth(3)
-        .unwrap()
-        .split('=')
-        .nth(1)
-        .unwrap();
+    // Extract ino and mode from actual output (umask differs per platform)
+    let last_line = lines.iter().next_back().unwrap();
+    let parts: Vec<&str> = last_line.split(' ').collect();
+    let ino = parts[3].split('=').nth(1).unwrap();
+    let mode = parts[4].split('=').nth(1).unwrap();
 
     let mut expected_lines = Vec::new();
     for i in 1..=n_threads {
@@ -134,7 +129,7 @@ fn test_threading_stress(#[case] gauntlet: Gauntlet) -> Result<()> {
 
     for i in 1..=n_threads {
         expected_lines.push(format!(
-            "group-2|thread-{:0n_width$}: fstat(/work/child_a) ok: ino={ino} mode=100644 size=11",
+            "group-2|thread-{:0n_width$}: fstat(/work/child_a) ok: ino={ino} mode={mode} size=11",
             i
         ));
     }

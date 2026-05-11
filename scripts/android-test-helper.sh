@@ -120,7 +120,7 @@ cleanup() {
     echo "==> Syncing preserved temp dirs from device..."
 
     # Find gauntlet-* dirs on the device (via remote adb)
-    GAUNTLET_DIRS=$(ssh "$REMOTE_HOST" "$ADB shell 'ls $DEVICE_TMP 2>/dev/null | grep gauntlet || true'")
+    GAUNTLET_DIRS=$(ssh "$REMOTE_HOST" "$ADB shell 'ls $DEVICE_TMP 2>/dev/null | grep ^e2e_ || true'")
 
     if [ -n "$GAUNTLET_DIRS" ]; then
         LOCAL_SYNC="tests/tmp/android-$(date +%Y%m%d-%H%M%S)"
