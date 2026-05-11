@@ -111,7 +111,10 @@ if [ ! -f "$ALPINE_SRC" ]; then
     exit 1
 fi
 
-# --- Post-run cleanup & sync (always runs, even on failure) ---
+# --- Post-run sync (always runs, even on failure) ---
+# Note: temp dirs are NOT cleaned up after the run so they can be
+# inspected for diagnostics on failed tests. Pre-run cleanup handles
+# removal of old dirs from previous runs.
 cleanup() {
     local exit_code=$?
 
@@ -119,7 +122,7 @@ cleanup() {
     echo ""
     echo "==> Syncing preserved temp dirs from device..."
 
-    # Find gauntlet-* dirs on the device (via remote adb)
+    # Find preserved e2e test dirs on the device (via remote adb)
     GAUNTLET_DIRS=$(ssh "$REMOTE_HOST" "$ADB shell 'ls $DEVICE_TMP 2>/dev/null | grep ^e2e_ || true'")
 
     if [ -n "$GAUNTLET_DIRS" ]; then
@@ -138,12 +141,7 @@ cleanup() {
         echo "    (no preserved dirs)"
     fi
 
-    # Clean up temp dirs from device
-    echo "==> Cleaning up device temp dirs..."
-    ssh "$REMOTE_HOST" "$ADB shell rm -rf $DEVICE_TMP/* $DEVICE_TESTS/*" 2>/dev/null || true
-
     # Clean up staging dir on remote host
-    echo "==> Cleaning up remote staging dir..."
     ssh "$REMOTE_HOST" "rm -rf $STAGING" 2>/dev/null || true
 
     if [ "$exit_code" -ne 0 ]; then
@@ -157,6 +155,10 @@ cleanup() {
     exit $exit_code
 }
 trap cleanup EXIT
+
+# --- Pre-run cleanup: remove temp dirs from previous runs ---
+echo "==> Cleaning up previous run temp dirs..."
+ssh "$REMOTE_HOST" "$ADB shell rm -rf $DEVICE_TMP/* $DEVICE_TESTS/*" 2>/dev/null || true
 
 # --- Sync artifacts to remote host ---
 echo "==> Syncing artifacts to $REMOTE_HOST..."
@@ -173,7 +175,8 @@ sync_if_newer() {
 
     local remote_ts
     remote_ts=$(ssh "$REMOTE_HOST" "$ADB shell 'stat -c %Y $remote_path 2>/dev/null || echo 0'" 2>/dev/null || echo 0)
-    remote_ts=$(echo "$remote_ts" | tr -d '')
+    remote_ts=$(echo "$remote_ts" | tr -d '
+')
 
     if [ "$local_ts" -gt "$remote_ts" ]; then
         scp -q "$local_path" "$REMOTE_HOST:$STAGING/$(basename "$remote_path")"
