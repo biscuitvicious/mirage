@@ -162,27 +162,49 @@ trap cleanup EXIT
 echo "==> Syncing artifacts to $REMOTE_HOST..."
 ssh "$REMOTE_HOST" "mkdir -p $STAGING"
 
-scp -q "$MIRAGE_SRC" "$REMOTE_HOST:$STAGING/mirage"
-echo "    mirage -> $STAGING/mirage"
+# Helper: skip sync if device file already up-to-date (same or newer).
+sync_if_newer() {
+    local local_path="$1"
+    local remote_path="$2"
+    local label="$3"
 
-scp -q "$SCOUT_SRC" "$REMOTE_HOST:$STAGING/scout"
-echo "    scout -> $STAGING/scout"
+    local local_ts
+    local_ts=$(stat -c %Y "$local_path" 2>/dev/null || echo 0)
 
-scp -q "$ALPINE_SRC" "$REMOTE_HOST:$STAGING/alpine-rootfs.tar.gz"
-echo "    alpine rootfs -> $STAGING/alpine-rootfs.tar.gz"
+    local remote_ts
+    remote_ts=$(ssh "$REMOTE_HOST" "$ADB shell 'stat -c %Y $remote_path 2>/dev/null || echo 0'" 2>/dev/null || echo 0)
+    remote_ts=$(echo "$remote_ts" | tr -d '')
 
+    if [ "$local_ts" -gt "$remote_ts" ]; then
+        scp -q "$local_path" "$REMOTE_HOST:$STAGING/$(basename "$remote_path")"
+        echo "    $label -> $STAGING/$(basename "$remote_path")"
+    else
+        echo "    $label: up-to-date, skipping"
+    fi
+}
+
+sync_if_newer "$MIRAGE_SRC" "$DEVICE_BASE/mirage" "mirage"
+sync_if_newer "$SCOUT_SRC" "$DEVICE_BASE/scout" "scout"
+sync_if_newer "$ALPINE_SRC" "$DEVICE_BASE/alpine-rootfs.tar.gz" "alpine rootfs"
+
+# Test binary always changes, always sync
 scp -q "$TEST_BINARY" "$REMOTE_HOST:$STAGING/test-binary"
 echo "    test binary -> $STAGING/test-binary"
 
 # --- Push artifacts to device via remote adb ---
 echo "==> Pushing artifacts to device..."
-# Pre-clean: remove old artifacts to avoid ENOSPC on low-space devices
-ssh "$REMOTE_HOST" "$ADB shell rm -rf $DEVICE_BASE" 2>/dev/null || true
+# Only clean test temp dirs, keep base artifacts
+ssh "$REMOTE_HOST" "$ADB shell rm -rf $DEVICE_TMP/* $DEVICE_TESTS/*" 2>/dev/null || true
 ssh "$REMOTE_HOST" "$ADB shell mkdir -p $DEVICE_TMP $DEVICE_TESTS"
 
-ssh "$REMOTE_HOST" "$ADB push $STAGING/mirage $DEVICE_BASE/mirage"
-ssh "$REMOTE_HOST" "$ADB push $STAGING/scout $DEVICE_BASE/scout"
-ssh "$REMOTE_HOST" "$ADB push $STAGING/alpine-rootfs.tar.gz $DEVICE_BASE/alpine-rootfs.tar.gz"
+# Push artifacts from staging to device (only those that were updated)
+for artifact in mirage scout alpine-rootfs.tar.gz; do
+    if [ -f "$STAGING/$artifact" ]; then
+        ssh "$REMOTE_HOST" "$ADB push $STAGING/$artifact $DEVICE_BASE/$artifact"
+    fi
+done
+
+# Test binary always pushed
 ssh "$REMOTE_HOST" "$ADB push $STAGING/test-binary $DEVICE_TESTS/test-binary"
 
 ssh "$REMOTE_HOST" "$ADB shell chmod 755 $DEVICE_BASE/mirage $DEVICE_BASE/scout $DEVICE_TESTS/test-binary"
