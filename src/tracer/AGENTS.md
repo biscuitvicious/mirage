@@ -1,0 +1,97 @@
+# Tracer
+
+> The tracer is Mirage's core: ptrace event loop, syscall interception, VFS overlay, and per-thread state management.
+
+## Structure
+
+```
+tracer/
+├── bootstrap.rs    # Fork → seize → execve bootstrap sequence
+├── handle/         # Per-syscall handlers (free functions taking &mut TracedThread)
+├── hypervisor.rs   # Event loop: HashMap<Pid, TracedThread>
+├── memory/         # Scratch memory allocation (pack.rs, scratch.rs)
+├── process_env.rs  # Per-process shared state: cwd, fd table, scratch area
+├── ptrace_ext.rs   # Ptrace convenience extensions
+├── seccomp.rs      # BPF filter generation
+├── stats.rs        # Per-program syscall statistics
+├── thread.rs       # TracedThread: per-thread state + ptrace helpers
+├── vfs/            # Virtual filesystem: mounts, CoW, resolution
+└── work_state.rs   # Per-thread transient state: rewrites, mmap injections, signals
+```
+
+## Key Types
+
+| Type | File | Role |
+|------|------|------|
+| `Hypervisor` | `hypervisor.rs` | Event loop. `HashMap<Pid, TracedThread>`. |
+| `TracedThread` | `thread.rs` | One per thread. Holds `TraceeThread`, `Arc<RefCell<ProcessEnvironment>>`, `WorkState`. |
+| `ProcessEnvironment` | `process_env.rs` | Per-process (shared across threads): cwd, fd table, scratch area. |
+| `WorkState` | `work_state.rs` | Per-thread transient state: tracked rewrites, mmap injections, signals, group-stop/tracing flags. |
+| `VFS` | `vfs/mod.rs` | Mount stack (`Vec<MountEntry>`), path resolution, CoW. |
+| `MountEntry` | `vfs/mod.rs` | `host_path`, `guest_path`, `MountMode` (ReadOnly/ReadWrite/WorkDir), `anchor`. |
+| `FsOp` | `vfs/mod.rs` | Read/Write/Delete/Mkdir/CopyUp/CheckWrite. |
+
+## Where to Look
+
+| Task | Location | Notes |
+|------|----------|-------|
+| Add syscall handler | `handle/` + `hypervisor.rs` dispatch | One module per domain. Free functions taking `&mut TracedThread`. |
+| Fix path resolution | `vfs/resolve.rs`, `vfs/mod.rs` | Check `AutoResolvePath` config first. |
+| Fix CoW / overlay | `vfs/ops.rs` | Atomic copy-up via staging + rename. Opaque dirs via `.wh..wh..opq`. |
+| Fix seccomp filter | `seccomp.rs` | BPF generation. `setuid`/`setgid` mocked to `getpid`. |
+| Fix bootstrap hang | `bootstrap.rs` | Check sync pipe, seize options, execve stop. |
+| Add readdir support | `vfs/readdir.rs` | Sessions keyed by `(tgid, fd)` with LRU inode remapping. |
+| Fix Android ptrace | `ptrace_ext.rs`, `thread.rs` | Ghost stack injection at `sp - 1024`. |
+
+## Handler Architecture
+
+- **One module per syscall domain** in `handle/`. Group related syscalls (e.g., `dup`/`dup2`/`dup3`/`fcntl dup`).
+- **Handlers are free functions** taking `&mut TracedThread` as first arg.
+- **Dispatcher in `handle/mod.rs`** uses `match syscall.no { ... }` with explicit arms.
+- **Pre-resolve vs Post-resolve**: Suppress-before-resolution handlers go before path/fd resolution; resolved-path handlers go after.
+- **Helper methods** (`resolve_guest_path`, `allocate_scratch_memory`, `auto_resolve_path_arg`) stay on `TracedThread`.
+
+## Critical Invariants
+
+1. `PTRACE_LISTEN` must never be called with tracked signals — guard exists in `resume()` (thread.rs).
+2. `ESRCH` from ptrace resume silently ignored — process already exited (race condition).
+3. Never operate on paths blindly — always resolve via VFS mount stack.
+4. Mount ordering matters: args processed sequentially. `-b /path:/` shadows everything before it.
+5. SIGSTOP on fork/clone suppressed (shell must not see child suspended).
+
+## Ptrace Model
+
+- **SEIZE mode** (not TRACEME). Options: `EXITKILL`, `TRACESYSGOOD`, `TRACEEXEC`, `TRACEFORK`, `TRACEVFORK`, `TRACECLONE`, `TRACEEXIT`, `TRACESECCOMP`.
+- Group-stops (SIGSTOP/SIGTSTP/SIGTTIN/SIGTTOU) arrive as `PTRACE_EVENT_STOP` → resume with `PTRACE_LISTEN`.
+- SIGCONT arrives as `PTRACE_EVENT_STOP` → clears `in_group_stop`, resumes with `Cont`.
+
+## VFS Semantics
+
+- Overlay stack: lower (RO) → upper (RW) → workdir. CoW on first write.
+- Atomic copy-up via staging file + rename.
+- Resolution limits: 40 symlinks, 255 path components.
+- Whiteout files: `.wh.<name>` in upper layer. Unlink checks ALL lower layers before creating whiteout.
+- `EXDEV` enforced for cross-virtual-mount renames.
+- `/dev`, `/proc`, `/sys` pass through to host untouched.
+
+## Conventions
+
+- Error handling: `anyhow::Result` + `.with_context()` for tracer; `io::Result` for VFS; `nix::Result` for handlers/tracee.
+- No async in ptrace handling. Single-threaded event loop.
+- `#[instrument(...)]` on key methods. Spans for workflows.
+
+## Commands
+
+```bash
+# Add a new syscall handler
+# 1. Add rule in src/tracer/handle/auto_resolve.rs (auto-resolve config)
+# 2. Add handler in src/tracer/handle/<domain>.rs
+# 3. Wire dispatch in src/tracer/handle/mod.rs
+# 4. Add test in tests/e2e_gauntlet.rs
+
+# Run e2e tests (x86_64 only — ptrace fails under QEMU)
+cargo test --workspace --target x86_64-unknown-linux-gnu
+
+# Single test with output
+cargo test test_cow_workflow -- --nocapture
+```

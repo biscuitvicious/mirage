@@ -1,0 +1,71 @@
+# Gauntlet Test Harness
+
+> Immutable builder-pattern test harness for Mirage e2e tests. Provides mount builders, command execution, and post-run validation.
+
+## Key Types
+
+| Type | File | Role |
+|------|------|------|
+| `Gauntlet` | `lib.rs` | Test config: mounts, env vars, workdir. Immutable builder (`&self` methods). |
+| `Runner` | `lib.rs` | Execution phase: creates `Command`s. Holds cloned `Arc<GauntletTemp>`. |
+| `GauntletEnv` | `lib.rs` | Shared environment: base dir, tmp dir, mirage binary path, Scout, Alpine rootfs. `LazyLock` static. |
+| `GauntletTemp` | `lib.rs` | Temp directory management. Thread-safe via `AtomicBool`/`Mutex`. |
+| `Command` | `command.rs` | Command builder. `#[must_use]` terminators: `.ok()` / `.err()` / `.exit(n)`. |
+| `Report` | `output.rs` | Post-execution: exit code, `Capture`, `Invocation`, merged mounts. |
+| `Capture` | `output.rs` | Groups `OutputInspector` for stdout, stderr, log. |
+| `Scout` | `scout.rs` | Embedded binary manager. Lazy-extracts scout to temp file. |
+| `Mount` | `mount.rs` | Mount spec: bind, overlay, or identity. |
+
+## Builder Pattern
+
+```rust
+// Immutable builder — methods take &self, return new Gauntlet
+let gauntlet = Gauntlet::host_bind(&env)
+    .with_overlay_mount("/work", host_lower, host_upper, host_workdir)
+    .with_workdir("/work");
+
+// Runner owns Arc<GauntletTemp> keeping temp dirs alive
+let runner = gauntlet.runner();
+
+// Command cloned from runner state
+runner.sh("echo hello")
+    .env("KEY", "val")
+    .ok()                     // execute + assert exit 0
+    .stdout(|o| o.contains("hello"));
+```
+
+## Test Templates
+
+Tests use `rstest` + `rstest_reuse` with macros in `fixtures.rs`:
+
+```rust
+define_gauntlet_env!();
+define_gauntlet_test_template!();
+
+#[apply(gauntlet_test)]
+fn test_something(#[case] gauntlet: Gauntlet) -> Result<()> {
+    gauntlet.runner().sh("cmd").ok();
+}
+```
+
+Generates 5 variants: `host_passthru`, `host_bind`, `host_overlay`, `alpine_bind`, `alpine_overlay`.
+
+## IntoArgs
+
+`Command` and `Runner::scout()` accept `impl IntoArgs`:
+- `["arg1", "arg2"]` — array, one arg per element
+- `"arg1 arg2".args()` — explicit whitespace split (sealed `ArgsExt`)
+- `vec!["a", "b"]` — dynamic args
+- `NoArgs` — explicit zero-args marker
+
+No implicit string-to-args conversion.
+
+## Commands
+
+```bash
+# Gauntlet is a workspace member — built automatically
+cargo test --workspace --test e2e_gauntlet
+
+# Single test
+cargo test test_cow_workflow -- --nocapture
+```

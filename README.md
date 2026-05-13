@@ -1,22 +1,319 @@
 # Mirage
 
-Rootless container runtime for Android (Termux). Uses `ptrace` + seccomp-bpf to virtualize the filesystem — no root or kernel namespaces required.
+A rootless filesystem virtualization tool that lets you present custom mount stacks, overlay directories, and copy-on-write layers to unprivileged programs using only `ptrace` + seccomp-bpf. Designed for systems where you cannot create real mounts — most notably Android (Termux) and other restricted environments.
+
+> **What Mirage is:** A filesystem virtualization tool that intercepts and rewrites filesystem syscalls to present a custom view of the filesystem to a tracee process.
+>
+> **What Mirage is not:** A security sandbox or jail. It does not isolate network access, PIDs, signals, or user identities. If you need a real sandbox, use a proper container runtime with namespaces and cgroups.
+
+## Table of Contents
+
+- [Quick Start](#quick-start)
+- [How It Works](#how-it-works)
+  - [The Big Picture](#the-big-picture)
+  - [Bootstrap](#bootstrap)
+  - [Syscall Interception](#syscall-interception)
+  - [VFS Overlay](#vfs-overlay)
+- [Architecture](#architecture)
+- [Usage](#usage)
+  - [Mount Syntax](#mount-syntax)
+  - [Examples](#examples)
+- [Building](#building)
+  - [Host (Linux x86_64)](#host-linux-x86_64)
+  - [Android](#android)
+  - [Cross-Compilation](#cross-compilation)
+- [Testing](#testing)
+- [Development](#development)
+  - [Project Structure](#project-structure)
+  - [Key Concepts](#key-concepts)
+  - [Adding a Syscall Handler](#adding-a-syscall-handler)
+- [License](#license)
+
+## Quick Start
+
+```bash
+# Run a shell inside an Alpine rootfs
+mirage -b ./alpine:/ -s -- /bin/ash
+
+# Mount a host directory read-only into the guest
+mirage -b ./data:/data:ro -- ls /data
+
+# Overlay mount: lower (RO) + upper (RW) with copy-on-write
+mirage -b ./lower:/work:ro -b ./upper:/work:rw:/work/.workdir -- /bin/ash
+```
+
+## How It Works
+
+### The Big Picture
+
+Mirage runs a target program (the "tracee") under `ptrace` control. Every time the tracee makes a filesystem-related syscall (open, read, stat, mkdir, etc.), Mirage intercepts it, rewrites the path arguments from guest paths to host paths, and resumes the syscall against the real host filesystem. The tracee sees the virtual filesystem layout; the host sees normal filesystem operations.
+
+```
+Guest view                 Mirage                  Host reality
+───────────                ──────                  ────────────
+/bin/ash        ──────►   path resolution    ──►   ./alpine/bin/ash
+/work/file.txt  ──────►   + CoW copy-up       ──►   ./upper/work/file.txt
+/dev/null       ──────►   pass-through (-s)   ──►   /dev/null
+```
+
+### Bootstrap
+
+The startup sequence is:
+
+1. **Parse CLI** — Mount specs, env vars, identity config
+2. **Build VFS** — Resolve and canonicalize mount points, set up overlay layers
+3. **Fork** — Parent becomes the tracer, child becomes the tracee
+4. **Seize** — Parent attaches to child with `PTRACE_SEIZE` (all trace options: fork, clone, exec, exit, seccomp)
+5. **Synchronize** — Child signals readiness via sync pipe; parent confirms attachment
+6. **Seccomp** — Child installs BPF filter; only "interesting" syscalls cause ptrace stops
+7. **Execve** — Child executes target program; first stop is the execve event
+8. **Handover** — `Bootstrap` completes, `Hypervisor` takes over the event loop
+
+### Syscall Interception
+
+Mirage uses `ptrace` in **SEIZE mode** with `TRACESYSGOOD` and `TRACESECCOMP`. The BPF filter (generated in `src/tracer/seccomp.rs`) optimizes which syscalls cause stops:
+
+- **Allowed syscalls** pass through with zero overhead
+- **Trace syscalls** trigger a seccomp stop; Mirage inspects arguments and decides what to do
+- **Mocked syscalls** (setuid/setgid) return EPERM immediately without a stop
+
+The key insight: **the BPF filter is purely an optimization**. If you remove it, every syscall triggers a ptrace stop and the handlers process them exactly the same way. Handlers never rely on filtering for correctness.
+
+When a traced syscall fires:
+
+1. Hypervisor's event loop wakes on `waitpid`
+2. `dispatch_wait_status` routes to `handle_wait_status`
+3. If it's a seccomp/entry stop, the handler resolves paths (guest → host), injects the host path into scratch memory, and updates the syscall argument registers
+4. The tracee resumes with the rewritten syscall
+5. On exit stop, the handler may post-process results (e.g., CoW copy-up for write operations)
+
+### VFS Overlay
+
+The Virtual File System (VFS) provides the mount stack and path resolution:
+
+- **Mount stack** — Ordered list of `MountEntry` (guest_path, host_path, mode). Later mounts shadow earlier ones.
+- **Overlay mode** — Lower (read-only) + upper (read-write) + workdir. First write to a lower-layer file triggers atomic copy-up to the upper layer.
+- **Whiteout files** — `.wh.<name>` in upper layer marks a file as deleted (visible in union mounts)
+- **Opaque directories** — `.wh..wh..opq` in a directory hides all lower-layer entries
+- **Path resolution** — Follows symlinks (max 40 hops), normalizes components, resolves against mount stack
+- **Readdir sessions** — LRU-cached inode remapping for consistent directory listings across overlay layers
+
+## Architecture
+
+```
+src/main.rs          Entry point, allocator config, tracing init
+src/app.rs           CLI parsing (clap), VFS construction, Bootstrap dispatch
+src/config/          Config, Verbose levels
+
+src/tracer/
+  bootstrap.rs       Fork → seize → execve sequence, startup stage machine
+  hypervisor.rs      Ptrace event loop: HashMap<Pid, TracedThread>
+  thread.rs          TracedThread: per-thread state (pid, tracee, env, work)
+  process_env.rs     ProcessEnvironment: shared across threads (CWD, FD table, scratch)
+  work_state.rs      WorkState: pending syscalls, path rewrites, mmap injections
+  memory/            Scratch memory allocation (pack.rs, scratch.rs)
+  handle/            Per-syscall handlers (free functions taking &mut TracedThread)
+  vfs/               Mount stack, path resolution, CoW overlay, readdir
+  handle/auto_resolve.rs  Auto-resolve rule table: which args are paths/FDs per syscall
+  seccomp.rs         BPF filter generation
+  stats.rs           Timing and syscall statistics
+
+src/tracee/
+  thread.rs          Low-level ptrace: registers, memory, syscall info
+  memory/            process_vm_readv/writev, buffer management
+  arch/              x86_64 and aarch64 register layouts
+
+test-harness/
+  gauntlet/          E2E test harness: immutable builder, Alpine rootfs, Scout
+  scout/             Binary run inside jail for raw syscall tests
+
+tests/
+  e2e_gauntlet.rs    CoW, whiteout, rename, mount semantics
+  e2e_stress.rs      Deep nesting, batch operations
+  e2e_threading.rs   Multi-threaded fork/clone
+  e2e_real_world.rs  Real-world scenario tests
+  e2e_bench.rs       Benchmarks (ignored by default)
+```
+
+### Key Types
+
+| Type | File | Role |
+|------|------|------|
+| `Hypervisor` | `tracer/hypervisor.rs` | Event loop. Owns `HashMap<Pid, TracedThread>` and the `VFS`. |
+| `TracedThread` | `tracer/thread.rs` | One per thread. Holds `TraceeThread`, `Arc<ProcessEnvironment>`, `WorkState`. |
+| `ProcessEnvironment` | `tracer/process_env.rs` | Per-process shared state: CWD, FD table, scratch memory area. |
+| `WorkState` | `tracer/work_state.rs` | Per-thread transient state: tracked rewrites, pending mmap injections, signals. |
+| `TraceeThread` | `tracee/thread.rs` | Low-level: pid, register access, memory read/write. |
+| `VFS` | `tracer/vfs/mod.rs` | Mount stack (`Vec<MountEntry>`), path resolution, CoW. |
+| `MountEntry` | `tracer/vfs/mod.rs` | `host_path`, `guest_path`, `MountMode`, open `anchor` fd. |
 
 ## Usage
 
+```
+Usage: mirage [OPTIONS] <CMD> [ARGS]...
+
+Arguments:
+  <CMD>      Command to run
+  [ARGS]...  Command arguments
+
+Options:
+  -b, --bind <BIND>       Bind mount (guest[:host[:mode[:scratch]]])
+      --keep-env          Pass through all host environment variables
+  -e, --env <KEY[=VALUE]> Pass through/set specific environment variables
+  -q, --quiet             Suppress output
+  -v, --verbose           Verbose output
+  -w, --work-dir <DIR>    Working directory inside the guest
+      --uid <UID>         Virtual UID (default: host UID)
+      --gid <GID>         Virtual GID (default: host GID)
+  -h, --help              Print help
+  -V, --version           Print version
+```
+
+### Mount Syntax
+
+`-b <guest_path>[:<host_path>[:<mode>[:<scratch>]]]`
+
+| Shorthand | Expands to | Meaning |
+|-----------|-----------|---------|
+| `-b /path` | `/path:/path:rw` | Bind mount host `/path` to guest `/path`, read-write |
+| `-b /path::ro` | `/path:/path:ro` | Read-only bind mount |
+| `-b /guest:/host` | `/guest:/host:rw` | Different guest and host paths |
+| `-b /guest:/host:rw:/workdir` | full form | RW mount with separate workdir for overlay |
+
+**Modes:**
+- `ro` — Read-only
+- `rw` — Read-write
+- `wk` — Work directory (internal use for overlay)
+
+**Important:** Mounts are ordered. Later mounts shadow earlier ones. Put `-s` (special dirs pass-through) and sub-mounts *after* the root mount.
+
+### Examples
+
 ```bash
+# Run a shell with an Alpine rootfs
 mirage -b ./alpine:/ -s -- /bin/ash
+
+# Read-only data mount + current working directory
+mirage -b ./data:/data:ro -w /data -- ls -la
+
+# Overlay: lower (RO) + upper (RW) with CoW
+mirage -b ./lower:/work:ro -b ./upper:/work:rw:/work/.workdir -- /bin/ash
+
+# Pass through host environment, set a custom variable
+mirage --keep-env -e MY_VAR=hello -b ./root:/ -- /bin/ash
+
+# Run with a different virtual identity
+mirage --uid 1000 --gid 1000 -b ./root:/ -- id
 ```
 
-Mount syntax: `-b <host>:<guest>:<mode>`. Use `-s` to pass through `/dev`, `/proc`, `/sys`. Mounts are ordered; later shadows earlier.
+## Building
 
-## Build
+### Host (Linux x86_64)
 
 ```bash
-cargo build                                # host
-cargo build --target aarch64-linux-android # Android
-cargo test                                # all tests
+cargo build --release
 ```
+
+Requirements: `clang`, `mold` (linker), Linux kernel with ptrace and seccomp-bpf support.
+
+### Android
+
+```bash
+cargo build --release --target aarch64-linux-android --bin mirage
+cargo build --release --target aarch64-linux-android --bin scout
+```
+
+Set the linker via environment:
+```bash
+export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=<path-to-android-linker>
+```
+
+Deploy to device:
+```bash
+adb push target/aarch64-linux-android/release/mirage /data/local/tmp/
+adb shell chmod 755 /data/local/tmp/mirage
+adb shell /data/local/tmp/mirage --help
+```
+
+### Cross-Compilation
+
+The workspace supports 4 targets:
+- `x86_64-unknown-linux-gnu` (primary dev target)
+- `x86_64-unknown-linux-musl`
+- `aarch64-unknown-linux-musl` (tested under QEMU)
+- `aarch64-linux-android` (compile-only in CI)
+
+Linker configuration is in `.cargo/config.toml`.
+
+## Testing
+
+```bash
+# Full CI: fmt + clippy + all tests
+./check_all_the_things.sh
+
+# Quick unit tests only
+cargo test --workspace --lib
+
+# E2E tests (x86_64 only — ptrace fails under QEMU)
+cargo test --workspace --target x86_64-unknown-linux-gnu
+
+# Single test with output
+cargo test test_cow_workflow -- --nocapture
+
+# Format and clippy checks
+cargo fmt --all -- --check
+cargo clippy --no-deps --target x86_64-unknown-linux-gnu -- -D warnings
+```
+
+**Note:** E2E tests require a real `ptrace` implementation and will fail under QEMU user-mode emulation. Run them on native x86_64 Linux or a physical Android device.
+
+## Development
+
+### Project Structure
+
+| Directory | Purpose |
+|-----------|---------|
+| `src/tracer/` | Ptrace event loop, syscall handlers, VFS overlay |
+| `src/tracee/` | Low-level ptrace: registers, memory, architecture abstraction |
+| `test-harness/gauntlet/` | E2E test harness (immutable builder pattern) |
+| `tests/` | E2E integration tests (CoW, whiteout, threading, stress) |
+
+See subdirectory `AGENTS.md` files for module-specific deep dives.
+
+### Key Concepts
+
+**Ptrace SEIZE Mode:**
+- Uses `PTRACE_SEIZE` (not `TRACEME`). Options: `EXITKILL`, `TRACESYSGOOD`, `TRACEEXEC`, `TRACEFORK`, `TRACEVFORK`, `TRACECLONE`, `TRACEEXIT`, `TRACESECCOMP`.
+- Group-stops (SIGSTOP/SIGTSTP/SIGTTIN/SIGTTOU) arrive as `PTRACE_EVENT_STOP` → resume with `PTRACE_LISTEN`.
+- SIGCONT arrives as `PTRACE_EVENT_STOP` → clear group-stop flag, resume with `Cont`.
+- `PTRACE_LISTEN` must never be called with tracked signals (guarded in `resume()`).
+
+**Path Isolation:**
+- The guest sees `/` as the virtual root. All paths are resolved against the mount stack.
+- `/dev`, `/proc`, `/sys` pass through to host untouched (use `-s` flag).
+- Never operate on paths blindly — always resolve via VFS.
+
+**Copy-on-Write (CoW):**
+- First write to a read-only lower-layer file triggers atomic copy-up: copy to staging file in upper layer → rename to final name.
+- Unlink checks all lower layers before deciding whether to create a whiteout.
+- `EXDEV` is enforced for cross-virtual-mount renames.
+
+### Adding a Syscall Handler
+
+1. **Rule** — Add `AutoResolvePath` or `AutoResolveFd` entry in `src/tracer/handle/auto_resolve.rs` if the syscall takes path/FD arguments.
+2. **Handler** — Add free function in `src/tracer/handle/` (takes `&mut TracedThread`).
+3. **Dispatch** — Add arm in `src/tracer/handle/mod.rs` match expression.
+4. **Tests** — Add E2E test in `tests/e2e_gauntlet.rs` using the Gauntlet harness.
+
+### Code Style
+
+- **Imports:** `std` → external → workspace crates (`util::`) → same crate (`crate::`) → parent (`super::`).
+- **Errors:** `anyhow::Result` + `.with_context()` in tracer; `io::Result` in VFS; `nix::Result` in tracee.
+- **Logging:** `tracing::{debug, info, warn, error}`. Use `#[instrument(...)]` on key methods.
+- **Sync:** No async. Single-threaded event loop. `RefCell` over `Mutex`.
+- **Tests:** Inline `#[cfg(test)] mod tests` for unit tests; E2E in `tests/e2e_*.rs`.
+
+See [DEV_GUIDELINES.md](DEV_GUIDELINES.md) for the full convention reference.
 
 ## License
 

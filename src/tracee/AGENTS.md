@@ -1,0 +1,47 @@
+# Tracee
+
+> Low-level ptrace interface: register manipulation, memory I/O, and architecture abstraction for x86_64 and aarch64.
+
+## Structure
+
+```
+tracee/
+├── arch/           # Architecture-specific register layouts (x86_64, aarch64)
+├── memory/         # process_vm_readv/writev, buffer management
+│   └── uio/        # Safe wrappers for libc::iovec
+├── native.rs       # Architecture dispatch: NativeRegs, NativeSyscallArg
+├── registers.rs    # Register read/write abstraction
+├── syscall_info.rs # Syscall number/argument extraction
+└── thread.rs       # TraceeThread: pid, registers, memory, syscall info
+```
+
+## Key Types
+
+| Type | File | Role |
+|------|------|------|
+| `TraceeThread` | `thread.rs` | Low-level: pid, registers, memory, syscall info. |
+| `NativeRegs` | `native.rs` | Architecture dispatch trait. |
+| `Registers` | `registers.rs` | High-level register read/write. |
+| `SyscallInfo` | `syscall_info.rs` | Syscall number and argument extraction. |
+
+## Where to Look
+
+| Task | Location | Notes |
+|------|----------|-------|
+| Fix register read/write | `registers.rs`, `arch/` | Architecture-specific layouts in `arch/`. |
+| Fix memory injection | `memory/`, `thread.rs` | `process_vm_readv/writev` wrappers. |
+| Add architecture support | `arch/`, `native.rs` | Implement `NativeRegs` for new arch. |
+| Fix syscall arg extraction | `syscall_info.rs` | Check `NativeSyscallArg` implementation. |
+
+## Conventions
+
+- `SyscallResult = nix::Result<u64>` — use `nix` errors, not `anyhow`.
+- `into_syscall_result()` converts raw `u64` to `Result` (negative = errno).
+- Ghost stack injection: strings injected at `sp - 1024` to avoid Android's hardened allocator.
+- Architecture-specific code isolated in `arch/` modules.
+
+## Critical Invariants
+
+1. `process_vm_readv/writev` can fail with `EAGAIN` — handle retries.
+2. Register state is cached — flush after ptrace `setregs`.
+3. Syscall argument indices are architecture-dependent (x86_64: rdi/rsi/rdx/...; aarch64: x0/x1/x2/...).
