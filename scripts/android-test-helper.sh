@@ -200,10 +200,11 @@ echo "==> Pushing artifacts to device..."
 ssh "$REMOTE_HOST" "$ADB shell rm -rf $DEVICE_TMP/* $DEVICE_TESTS/*" 2>/dev/null || true
 ssh "$REMOTE_HOST" "$ADB shell mkdir -p $DEVICE_TMP $DEVICE_TESTS"
 
-# Push artifacts from staging to device (only those that were updated)
+# Push artifacts from remote staging to device
 for artifact in mirage scout alpine-rootfs.tar.gz; do
-    if [ -f "$STAGING/$artifact" ]; then
-        ssh "$REMOTE_HOST" "$ADB push $STAGING/$artifact $DEVICE_BASE/$artifact"
+    if ssh "$REMOTE_HOST" "test -f $STAGING/$artifact"; then
+        ssh "$REMOTE_HOST" "$ADB push $STAGING/$artifact $DEVICE_BASE/$artifact" >/dev/null
+        echo "    $artifact -> device"
     fi
 done
 
