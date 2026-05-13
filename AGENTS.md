@@ -10,6 +10,10 @@ See [DEV_GUIDELINES.md](DEV_GUIDELINES.md) for code conventions.
 
 When making a code change or structural change, update the AGENTS.md file(s) closest to the change. If you add a new syscall handler, update `src/tracer/AGENTS.md`. If you change the test harness API, update `test-harness/gauntlet/AGENTS.md`. Keep docs and code in sync.
 
+## Commit Policy
+
+Do not commit changes. Instead, stop and present a summary of changes made and ask for review. The user will commit explicitly or commit themselves.
+
 ## Subdirectories
 
 | Directory | Purpose | AGENTS.md |

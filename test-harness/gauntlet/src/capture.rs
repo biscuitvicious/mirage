@@ -3,6 +3,7 @@ use std::{
     net::TcpListener,
     sync::mpsc,
     thread,
+    time::Duration,
 };
 
 use anyhow::Context;
@@ -53,13 +54,35 @@ fn tee_worker<W: Write>(
 pub fn forward_socket<W: Write + Send + 'static>(
     listener: TcpListener,
     mut dst: W,
+    shutdown_rx: mpsc::Receiver<()>,
 ) -> thread::JoinHandle<anyhow::Result<W>> {
     thread::spawn(move || {
-        let (mut stream, _) = listener
-            .accept()
-            .context("Failed to accept TCP connection")?;
+        listener
+            .set_nonblocking(true)
+            .context("Failed to set listener to non-blocking")?;
 
-        io::copy(&mut stream, &mut dst).context("Failed to forward TCP stream to destination")?;
+        let mut stream = loop {
+            match listener.accept() {
+                Ok((stream, _)) => break stream,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    match shutdown_rx.try_recv() {
+                        Ok(()) | Err(mpsc::TryRecvError::Disconnected) => return Ok(dst),
+                        Err(mpsc::TryRecvError::Empty) => {
+                            thread::sleep(Duration::from_millis(50));
+                            continue;
+                        }
+                    }
+                }
+                Err(e) => return Err(e).context("Failed to accept TCP connection"),
+            }
+        };
+
+        stream
+            .set_nonblocking(false)
+            .context("Failed to set stream back to blocking")?;
+
+        io::copy(&mut stream, &mut dst)
+            .context("Failed to forward TCP stream to destination")?;
 
         Ok(dst)
     })

@@ -1,4 +1,13 @@
-use std::{collections::HashMap, env, iter::chain, net::TcpListener, path::PathBuf, sync::mpsc};
+use std::{
+    collections::HashMap,
+    env,
+    iter::chain,
+    net::{TcpListener, TcpStream},
+    path::PathBuf,
+    sync::mpsc,
+    thread,
+    time::{Duration, Instant},
+};
 
 use anyhow::Context;
 use duct::cmd;
@@ -35,6 +44,28 @@ pub struct Command {
     uid: Option<u32>,
     gid: Option<u32>,
     context_store: GauntletTemp,
+    timeout: Option<Duration>,
+}
+
+/// The outcome of executing a command.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CommandStatus {
+    /// The process exited normally with the given exit code.
+    Exit(i32),
+    /// The process was killed by a signal (or otherwise terminated
+    /// without an exit code).
+    Signal,
+    Timeout(Duration),
+}
+
+impl CommandStatus {
+    /// Returns the exit code if the process exited normally.
+    pub fn code(&self) -> Option<i32> {
+        match self {
+            CommandStatus::Exit(code) => Some(*code),
+            _ => None,
+        }
+    }
 }
 
 impl Command {
@@ -54,6 +85,7 @@ impl Command {
             uid: None,
             gid: None,
             context_store: gauntlet.tmp.clone(),
+            timeout: None,
         }
     }
 
@@ -137,42 +169,60 @@ impl Command {
         self
     }
 
+    pub fn timeout(mut self, seconds: u64) -> Self {
+        self.timeout = Some(Duration::from_secs(seconds));
+        self
+    }
+
     #[track_caller]
     pub fn ok(self) -> Report {
-        let (report, exit_code) = self.execute();
-        match exit_code {
-            Some(0) => report,
-            Some(code) => panic!("Expected command to succeed, but exit code was: {code}"),
-            None => panic!("Expected command to succeed, but process was killed"),
+        let report = self.execute();
+        match &report.status {
+            CommandStatus::Exit(0) => report,
+            CommandStatus::Exit(code) => {
+                panic!("Expected command to succeed, but exit code was: {code}")
+            }
+            CommandStatus::Signal => {
+                panic!("Expected command to succeed, but process was killed")
+            }
+            CommandStatus::Timeout(duration) => {
+                panic!("Command timed out after {duration:?}")
+            }
         }
     }
 
     #[track_caller]
     pub fn err(self) -> Report {
-        let (report, exit_code) = self.execute();
-        match exit_code {
-            Some(0) => panic!("Expected command to fail, but exit code was: 0"),
-            Some(_) => report,
-            None => panic!("Expected command to fail, but process was killed"),
+        let report = self.execute();
+        match &report.status {
+            CommandStatus::Exit(0) => panic!("Expected command to fail, but exit code was: 0"),
+            CommandStatus::Exit(_) => report,
+            CommandStatus::Signal => panic!("Expected command to fail, but process was killed"),
+            CommandStatus::Timeout(duration) => {
+                panic!("Command timed out after {duration:?}")
+            }
         }
     }
 
     #[track_caller]
     pub fn exit(self, expected: i32) -> Report {
         assert_ne!(0, expected, "Expected exit code must be nonzero");
-        let (report, exit_code) = self.execute();
-        match exit_code {
-            Some(code) if code != expected => panic!(
+        let report = self.execute();
+        match &report.status {
+            CommandStatus::Exit(code) if *code != expected => panic!(
                 "Expected command to exit with exit code {expected}, but exit code was: {code}"
             ),
-            Some(_) => report,
-            None => {
+            CommandStatus::Exit(_) => report,
+            CommandStatus::Signal => {
                 panic!("Expected command to exit with exit code {expected}, but process was killed")
+            }
+            CommandStatus::Timeout(duration) => {
+                panic!("Command timed out after {duration:?}")
             }
         }
     }
 
-    pub fn execute(self) -> (Report, Option<i32>) {
+    pub fn execute(self) -> Report {
         let merged_mounts: Vec<Mount> = chain(self.gauntlet_mounts.iter(), self.mounts.iter())
             .cloned()
             .collect();
@@ -223,20 +273,71 @@ impl Command {
             .unwrap();
 
         let (tx, rx) = mpsc::channel::<(StreamType, Vec<u8>)>();
+        let (log_shutdown_tx, log_shutdown_rx) = mpsc::channel::<()>();
 
         let tee_out = capture::tee(stdout_read, out_cap, &tx, StreamType::Stdout);
         let tee_err = capture::tee(stderr_read, err_cap, &tx, StreamType::Stderr);
-        let copy_log = capture::forward_socket(log_listener, log_cap);
+        let copy_log = capture::forward_socket(log_listener, log_cap, log_shutdown_rx);
 
         // Drop our own sender so the receiver closes when background threads exit
         drop(tx);
 
-        while let Ok((stream_type, data)) = rx.recv() {
-            let text = String::from_utf8_lossy(&data);
+        let timeout = self
+            .timeout
+            .or_else(|| {
+                env::var("GAUNTLET_TIMEOUT_SECONDS")
+                    .ok()
+                    .and_then(|s| s.parse().ok())
+                    .map(Duration::from_secs)
+            })
+            .unwrap_or(Duration::from_secs(60));
+
+        let start = Instant::now();
+        let mut timed_out = false;
+
+        fn print_stream_data(stream_type: StreamType, data: &[u8]) {
+            let text = String::from_utf8_lossy(data);
             match stream_type {
                 StreamType::Stdout => print!("{}", text),
                 StreamType::Stderr => eprint!("{}", text),
             }
+        }
+
+        loop {
+            match rx.recv_timeout(Duration::from_millis(100)) {
+                Ok((stream_type, data)) => print_stream_data(stream_type, &data),
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    if let Ok(Some(_)) = handle.try_wait() {
+                        while let Ok((stream_type, data)) =
+                            rx.recv_timeout(Duration::from_millis(100))
+                        {
+                            print_stream_data(stream_type, &data);
+                        }
+                        break;
+                    }
+                    if start.elapsed() > timeout {
+                        timed_out = true;
+                        break;
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+
+        if timed_out {
+            let _ = handle.kill();
+            let _ = log_shutdown_tx.send(());
+            let _ = TcpStream::connect(format!("127.0.0.1:{}", log_port));
+
+            const KILL_WAIT_ATTEMPTS: u32 = 50;
+            for _ in 0..KILL_WAIT_ATTEMPTS {
+                if let Ok(Some(_)) = handle.try_wait() {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(100));
+            }
+
+            self.context_store.keep();
         }
 
         let output = handle
@@ -255,9 +356,14 @@ impl Command {
         let err_data = err_cap.into_data().expect("stderr capture into data");
         let log_data = log_cap.into_data().expect("log capture into data");
 
-        // TCP listener cleans up on drop — nothing to remove.
-
-        let exit_code = output.status.code();
+        let status = if timed_out {
+            CommandStatus::Timeout(timeout)
+        } else {
+            match output.status.code() {
+                Some(code) => CommandStatus::Exit(code),
+                None => CommandStatus::Signal,
+            }
+        };
 
         let report = Report::new(
             merged_mounts,
@@ -265,7 +371,7 @@ impl Command {
             Invocation { bin, args },
             self.program,
             self.args,
-            exit_code,
+            status,
             Capture {
                 stdout: OutputInspector::new("OUT", out_data)
                     .with_base_dir(self.context_store.base_dir().clone()),
@@ -278,7 +384,7 @@ impl Command {
 
         self.context_store.store_last_report(report.clone());
 
-        (report, exit_code)
+        report
     }
 
     fn build_args(&self) -> Vec<String> {

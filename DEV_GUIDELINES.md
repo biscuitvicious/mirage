@@ -14,9 +14,11 @@
 
 **Logging:** `tracing`. `#[instrument(...)]` on key methods, spans for workflows. `debug` for debugging, `info` for state, `warn` for recoverable, `error` for critical.
 
-**Comments:** Self-documenting code. No inline comments unless asked. Doc-comments for public APIs.
+**Comments:** Self-documenting code. No inline comments unless asked. Doc-comments for public APIs — keep them simple, direct, and to the point. Every major API change or addition must include a doc-comment explaining what it does and why it exists.
 
 **Idiomatic Rust:** Standard naming, structure, and conventions. Prefer `std`/`core` before bespoke.
+
+**Design over hacks:** If in doubt of implementation choices, always prefer the cleanest design over quick fixes or hacks.
 
 **Emojis:** OK in comments/debug/tests. Never in user-facing messages.
 

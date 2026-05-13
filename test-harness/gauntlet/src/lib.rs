@@ -17,7 +17,7 @@ use tempfile::TempDir;
 
 pub use alpine::{ALPINE_TAR_PATH, Alpine, AlpineTar};
 pub use args::{ArgsExt, IntoArgs, NoArgs, SplitArgs};
-pub use command::Command;
+pub use command::{Command, CommandStatus};
 pub use mount::{
     AutoTmpOverlayLayerSpec, Mount, MountImplementation, MountMode, OverlayInspector, OverlayLayer,
     OverlayLayerImplementation, OverlayLayerKind,
@@ -1114,7 +1114,7 @@ mod tests {
         }
     }
 
-    fn create_test_report(exit_code: Option<i32>) -> Report {
+    fn create_test_report(status: CommandStatus) -> Report {
         Report::new(
             vec![],
             HashMap::new(),
@@ -1124,7 +1124,7 @@ mod tests {
             },
             "/bin/sh".to_string(),
             vec!["-ec".to_string(), "echo hello world".to_string()],
-            exit_code,
+            status,
             Capture {
                 stdout: OutputInspector::new("OUT", PathBuf::from("/tmp/test.stdout")),
                 stderr: OutputInspector::new("ERR", PathBuf::from("/tmp/test.stderr")),
@@ -1162,7 +1162,7 @@ mod tests {
         }
     }
 
-    fn create_test_report_with_files(exit_code: Option<i32>, files: &TestFiles) -> Report {
+    fn create_test_report_with_files(status: CommandStatus, files: &TestFiles) -> Report {
         let base_dir = BaseDir::new(files.log_path.parent().unwrap());
         Report::new(
             vec![],
@@ -1173,7 +1173,7 @@ mod tests {
             },
             "/bin/sh".to_string(),
             vec!["-ec".to_string(), "echo hello world".to_string()],
-            exit_code,
+            status,
             Capture {
                 stdout: OutputInspector::new("OUT", files.stdout_path.clone())
                     .with_base_dir(base_dir.clone()),
@@ -1194,7 +1194,7 @@ mod tests {
         let result = panic::catch_unwind(AssertUnwindSafe(|| {
             let tmp = GauntletTemp::new(&create_test_env()).unwrap();
             tmp.set_report_sink(Box::new(sink));
-            tmp.store_last_report(create_test_report(Some(0)));
+            tmp.store_last_report(create_test_report(CommandStatus::Exit(0)));
             panic!("explicit panic for testing");
         }));
 
@@ -1214,7 +1214,7 @@ mod tests {
         let result = panic::catch_unwind(AssertUnwindSafe(|| {
             let tmp = GauntletTemp::new(&create_test_env()).unwrap();
             tmp.set_report_sink(Box::new(sink));
-            tmp.store_last_report(create_test_report(Some(1)));
+            tmp.store_last_report(create_test_report(CommandStatus::Exit(1)));
             assert!(false, "intentional assertion failure");
         }));
 
@@ -1232,7 +1232,7 @@ mod tests {
         let result = panic::catch_unwind(AssertUnwindSafe(|| {
             let tmp = GauntletTemp::new(&create_test_env()).unwrap();
             tmp.set_report_sink(Box::new(sink));
-            tmp.store_last_report(create_test_report(Some(1)));
+            tmp.store_last_report(create_test_report(CommandStatus::Exit(1)));
             let _: &str = None.expect("intentional expect failure");
         }));
 
@@ -1268,7 +1268,7 @@ mod tests {
         {
             let tmp = GauntletTemp::new(&create_test_env()).unwrap();
             tmp.set_report_sink(Box::new(sink));
-            tmp.store_last_report(create_test_report(Some(0)));
+            tmp.store_last_report(create_test_report(CommandStatus::Exit(0)));
             // Normal drop — no panic
         }
 
@@ -1290,7 +1290,7 @@ mod tests {
         let result = panic::catch_unwind(AssertUnwindSafe(|| {
             let tmp = GauntletTemp::new(&create_test_env()).unwrap();
             tmp.set_report_sink(Box::new(sink));
-            tmp.store_last_report(create_test_report(Some(0)));
+            tmp.store_last_report(create_test_report(CommandStatus::Exit(0)));
             preserved_path.set(Some(tmp.inner.tmp_dir.path().to_path_buf()));
             panic!("intentional panic");
         }));
@@ -1323,7 +1323,7 @@ mod tests {
                 },
                 "sh".to_string(),
                 vec![],
-                Some(0),
+                CommandStatus::Exit(0),
                 Capture {
                     stdout: OutputInspector::new(
                         "OUT",
@@ -1406,7 +1406,7 @@ mod tests {
         let result = panic::catch_unwind(AssertUnwindSafe(|| {
             let tmp = GauntletTemp::new(&create_test_env()).unwrap();
             tmp.set_report_sink(Box::new(sink));
-            tmp.store_last_report(create_test_report_with_files(Some(0), &files));
+            tmp.store_last_report(create_test_report_with_files(CommandStatus::Exit(0), &files));
             panic!("intentional panic");
         }));
 
@@ -1467,7 +1467,7 @@ LOG: <20/50 lines shown> (see: log):
         let result = panic::catch_unwind(AssertUnwindSafe(|| {
             let tmp = GauntletTemp::new(&create_test_env()).unwrap();
             tmp.set_report_sink(Box::new(sink));
-            tmp.store_last_report(create_test_report_with_files(Some(42), &files));
+            tmp.store_last_report(create_test_report_with_files(CommandStatus::Exit(42), &files));
             panic!("intentional panic");
         }));
 

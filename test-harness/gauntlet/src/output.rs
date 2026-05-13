@@ -24,7 +24,7 @@ use util::{
     fs::ReadLines,
 };
 
-use crate::{Mount, MountImplementation, OverlayInspector};
+use crate::{CommandStatus, Mount, MountImplementation, OverlayInspector};
 
 /// Categorized view of the output content, providing different representation
 /// strategies based on the size and structure of the output.
@@ -344,7 +344,7 @@ pub struct Report {
     pub invocation: Invocation,
     pub program: String,
     pub program_args: Vec<String>,
-    pub exit_code: Option<i32>,
+    pub status: CommandStatus,
     pub capture: Capture,
 }
 
@@ -369,7 +369,7 @@ impl Report {
         invocation: Invocation,
         program: String,
         program_args: Vec<String>,
-        exit_code: Option<i32>,
+        status: CommandStatus,
         capture: Capture,
     ) -> Self {
         Self {
@@ -378,7 +378,7 @@ impl Report {
             invocation,
             program,
             program_args,
-            exit_code,
+            status,
             capture,
         }
     }
@@ -406,12 +406,13 @@ impl Report {
 
         Truncate::at(super::settings::MAX_REPORT_SUBCMD_LENGTH).curtail_mut(&mut argv);
 
-        let formatted_exit_code = self.exit_code.map_or_else(
-            || "<none/killed>".to_string(),
-            |exit_code| exit_code.to_string(),
-        );
+        let formatted_exit = match &self.status {
+            CommandStatus::Exit(code) => code.to_string(),
+            CommandStatus::Signal => "<killed>".to_string(),
+            CommandStatus::Timeout(duration) => format!("<timed out after {duration:?}>"),
+        };
 
-        format!("{} # -> exit: {}", argv, formatted_exit_code)
+        format!("{} # -> exit: {}", argv, formatted_exit)
     }
 
     fn format_command_line(&self) -> String {
