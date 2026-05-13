@@ -33,7 +33,7 @@ A rootless filesystem virtualization tool that lets you present custom mount sta
 
 ```bash
 # Run a shell inside an Alpine rootfs
-mirage -b ./alpine:/ -s -- /bin/ash
+mirage -b ./alpine:/ -- /bin/ash
 
 # Mount a host directory read-only into the guest
 mirage -b ./data:/data:ro -- ls /data
@@ -53,7 +53,7 @@ Guest view                 Mirage                  Host reality
 ───────────                ──────                  ────────────
 /bin/ash        ──────►   path resolution    ──►   ./alpine/bin/ash
 /work/file.txt  ──────►   + CoW copy-up       ──►   ./upper/work/file.txt
-/dev/null       ──────►   pass-through (-s)   ──►   /dev/null
+/dev/null       ──────►   transparent passthrough  ──►   /dev/null
 ```
 
 ### Bootstrap
@@ -185,13 +185,13 @@ Options:
 - `rw` — Read-write
 - `wk` — Work directory (internal use for overlay)
 
-**Important:** Mounts are ordered. Later mounts shadow earlier ones. Put `-s` (special dirs pass-through) and sub-mounts *after* the root mount.
+**Important:** Mounts are ordered. Later mounts shadow earlier ones. Put sub-mounts *after* the root mount.
 
 ### Examples
 
 ```bash
 # Run a shell with an Alpine rootfs
-mirage -b ./alpine:/ -s -- /bin/ash
+mirage -b ./alpine:/ -b /proc -b /dev -b /sys -- /bin/ash
 
 # Read-only data mount + current working directory
 mirage -b ./data:/data:ro -w /data -- ls -la
@@ -290,7 +290,7 @@ See subdirectory `AGENTS.md` files for module-specific deep dives.
 
 **Path Isolation:**
 - The guest sees `/` as the virtual root. All paths are resolved against the mount stack.
-- `/dev`, `/proc`, `/sys` pass through to host untouched (use `-s` flag).
+- `/dev`, `/proc`, `/sys` are not automatically remapped. Bind-mount them explicitly (`-b /proc -b /dev -b /sys`) when needed.
 - Never operate on paths blindly — always resolve via VFS.
 
 **Copy-on-Write (CoW):**

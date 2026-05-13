@@ -52,7 +52,7 @@ src/main.rs → src/app.rs (CLI)
 3. SIGSTOP on fork/clone suppressed (shell must not see child suspended).
 4. `ESRCH` from ptrace resume silently ignored (process already exited — race condition).
 5. Never operate on paths blindly — always resolve via VFS mount stack.
-6. Mount ordering matters: args processed sequentially. `-b /path:/` shadows everything before it. Always put `-s` and sub-mounts *after* the root mount.
+6. Mount ordering matters: args processed sequentially. `-b /path:/` shadows everything before it. Always put sub-mounts *after* the root mount.
 
 ## Ptrace Invariants
 
