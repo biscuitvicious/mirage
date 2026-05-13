@@ -141,8 +141,19 @@ pub fn handle_link(thread: &mut TracedThread, syscall: &mut CurrentSyscall) -> R
                 ?src_guest, link_host = %link_resolved.host_path.display(),
                 "Reifying magic link on Android via copy"
             );
-            let result = fs::copy(&src_resolved.host_path, &link_resolved.host_path)
-                .map_err(|e| e.into_nix());
+            // Try direct copy first (works on Linux, may fail on Android with EACCES)
+            let result = fs::copy(&src_resolved.host_path, &link_resolved.host_path);
+            let result = match result {
+                Ok(()) => Ok(0u64),
+                Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                    // Fallback: read the symlink target and copy from there
+                    let real_src = fs::read_link(&src_resolved.host_path)
+                        .map_err(|_| Errno::EACCES)?;
+                    fs::copy(&real_src, &link_resolved.host_path).map(|_| 0u64)
+                }
+                Err(e) => Err(e),
+            }
+            .map_err(|e| e.into_nix());
             syscall.suppress(result, &regs)?;
             return Ok(());
         }

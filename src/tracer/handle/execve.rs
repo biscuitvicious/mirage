@@ -38,7 +38,21 @@ fn reify_magic_link(thread: &mut TracedThread, magic_path: &Path) -> Result<Path
     thread.vfs.commit(&resolved_guest_tmp.mutations)?;
 
     let temp_file = NamedTempFile::new_in(resolved_guest_tmp.host_path)?;
-    fs::copy(magic_path, temp_file.path())?;
+
+    // /proc/<pid>/fd/<n> is a magic symlink to the real file. On Linux,
+    // fs::copy works because the kernel serves the open fd. On Android
+    // (SELinux), open() on /proc/<pid>/fd/<n> returns EACCES.
+    let source_path = match fs::copy(magic_path, temp_file.path()) {
+        Ok(_) => magic_path.to_path_buf(),
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+            // On Android, fall back to reading the symlink target
+            let target = fs::read_link(magic_path)
+                .map_err(|e| anyhow::anyhow!("Failed to readlink magic link {:?}: {}", magic_path, e))?;
+            fs::copy(&target, temp_file.path())?;
+            target
+        }
+        Err(e) => return Err(anyhow::anyhow!("Failed to copy magic link {:?}: {}", magic_path, e)),
+    };
 
     let temp_path = temp_file.into_temp_path();
     let reified_host_path = temp_path.to_path_buf();
@@ -58,12 +72,15 @@ fn reify_magic_link(thread: &mut TracedThread, magic_path: &Path) -> Result<Path
 
     debug!(
         ?magic_path,
+        ?source_path,
         ?reified_guest_path,
         ?reified_host_path,
         "Reified magic link for execution"
     );
     Ok(reified_guest_path)
 }
+
+
 
 pub fn entry_stop(
     thread: &mut TracedThread,
