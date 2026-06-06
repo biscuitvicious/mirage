@@ -16,6 +16,7 @@ pub mod fchmod;
 pub mod fchown;
 pub mod fstat;
 pub mod ftruncate;
+pub mod futimens;
 pub mod getpid;
 pub mod io_loop;
 pub mod lchown;
@@ -83,8 +84,6 @@ pub enum Routine {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         extra_args: Vec<String>,
     },
-    /// Change file mode using fchmod(2) via a file descriptor.
-    ///
     /// Opens the file and calls fchmod on the resulting fd, then closes it.
     /// Returns 0 on success, or errno on failure.
     #[command(before_help = "Routine: fchmod")]
@@ -94,6 +93,18 @@ pub enum Routine {
         #[arg(value_parser = parse_octal_mode)]
         mode: u32,
         /// Path to the file to chmod.
+        path: PathBuf,
+    },
+    /// Update file access and modification timestamps using futimens(3) via a
+    /// file descriptor.
+    ///
+    /// Opens the file and calls futimens on the resulting fd, then closes it.
+    /// Returns 0 on success, or errno on failure.
+    #[command(before_help = "Routine: futimens")]
+    Futimens {
+        /// Seconds since the Unix epoch to set for both atime and mtime.
+        secs: i64,
+        /// Path to the file.
         path: PathBuf,
     },
     /// Allocate disk space using fallocate(2) via a file descriptor.
@@ -306,6 +317,9 @@ impl Display for Routine {
                 write!(f, "exec {:?} {}{}", variant, path.display(), args_str)
             }
             Self::Fchmod { path, mode } => write!(f, "fchmod {:o} {}", mode, path.display()),
+            Self::Futimens { secs, path } => {
+                write!(f, "futimens {} {}", secs, path.display())
+            }
             Self::Fallocate { length, path } => {
                 write!(f, "fallocate {} {}", length, path.display())
             }
@@ -410,6 +424,7 @@ impl Routine {
                 extra_args,
             } => execve::run(*variant, path, extra_args, thread_name, logger).await,
             Self::Fchmod { path, mode } => fchmod::run(path, *mode, thread_name, logger).await,
+            Self::Futimens { secs, path } => futimens::run(path, *secs, thread_name, logger).await,
             Self::Fallocate { length, path } => {
                 fallocate::run(path, *length, thread_name, logger).await
             }

@@ -22,7 +22,7 @@
 
 ### Core Tracer
 
-- [ ] `src/tracer/vfs/resolve.rs:128` — **Outdated TODO**: "Refactor `resolve` to be side-effect free. Currently, it performs CoW and resurrection". The VFS side-effect-free refactor is complete per `plan/VFS_SIDE_EFFECT_FREE.md`. This comment should be removed or updated.
+- [x] `src/tracer/vfs/resolve.rs:128` — **Outdated TODO**: "Refactor `resolve` to be side-effect free. Currently, it performs CoW and resurrection". The VFS side-effect-free refactor is complete per `plan/VFS_SIDE_EFFECT_FREE.md`. This comment should be removed or updated.
 - [ ] **Mount Virtualization**: Implement safe guest-initiated `mount` and `umount2` virtualization. Currently suppressed with `EPERM`. See `plans/GUEST_MOUNT_VIRTUALIZATION.md` for the analysis and proposed implementation strategy.
 - [ ] **UTF-8 String Filename Flaw**: Refactor the execution engine and VFS to handle paths, arguments, and environment variables as raw byte sequences (`[u8]` / `OsString` / `PathBuf`) instead of UTF-8 `String`s. Linux allows arbitrary non-UTF-8 bytes in pathnames and arguments, so using `String` is technically a major correctness flaw that could lead to failures when executing binaries or scripts with invalid UTF-8 paths.
 
@@ -52,8 +52,8 @@
 | Syscall | Status | Notes |
 |---------|--------|-------|
 | `getuid` / `geteuid` / `getgid` / `getegid` | **Done** | Configurable via `--uid`/`--gid`. Defaults to host UID/GID (transparent). |
-| `getresuid` / `getresgid` | **Not in BPF filter, no handler** | Return virtualized IDs (ruid, euid, suid). Needs scratch memory write. |
-| `getgroups` / `setgroups` | **Not in BPF filter, no handler** | Return configured groups list. Mutable via setgroups. |
+| `getresuid` / `getresgid` | **Done** | Return virtualized IDs (ruid, euid, suid). Suppressed at entry stop, writes directly to tracee memory. |
+| `getgroups` / `setgroups` | **Done** | Return / update virtualized groups list. Mutable via setgroups, stored on ProcessEnvironment. |
 | `setuid` / `setgid` | **Mocked** | SECCOMP_RET_ERRNO(0). Will be made mutable in Phase 2. |
 | `uname` | **Done** | `nodename` → "localhost" already implemented. |
 
@@ -76,10 +76,10 @@
 
 | Syscall | Status | Notes |
 |---------|--------|-------|
-| `futimens` | **Not in BPF filter, no handler** | `utimensat` is done. `futimens` is the fd-based variant. Needs `ProcessEnvironment.fd_paths` lookup + RO mount check + synthetic FD check (`EBUSY`/`EINVAL`). Note: `Sysnr::futimens` does not exist in the current registry; may need to use `futimesat` or add it. |
-| `mount` / `umount2` | **Not in BPF filter, no handler** | Should be suppressed with `EPERM`. Mirage manages its own mount stack. |
+| `futimens` | **Done** | Intercepted via `utimensat` with NULL path. Performs `ProcessEnvironment.fd_paths` lookup, RO mount check, and synthetic FD check (`EBUSY`). |
+| `mount` / `umount2` | **Done** | Suppressed with `EPERM` via hypervisor handler. |
 | `sync` / `fsync` / `fdatasync` / `syncfs` | **Not in BPF filter** | Currently pass through. Could be tracked in `ProgramStats` but not strictly required. |
-| `fchmodat2` | **Not in BPF filter, no auto-resolve rule** | Newer syscall (x86_64 nr 452). Exists in registry. Needs to be added to seccomp filter and auto_resolve mapping. |
+| `fchmodat2` | **Done** | Included in seccomp filter and auto-resolve mapping. |
 | `getdents` (legacy) | **Not in BPF filter** | Only `getdents64` is intercepted. Legacy 32-bit `getdents` is ignored. |
 
 ### Resources (Completed)

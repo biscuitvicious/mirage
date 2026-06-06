@@ -36,9 +36,10 @@ pub fn resolve_fd(thread: &TracedThread, fd: u64) -> Result<PathBuf> {
     Ok(guest_path)
 }
 
-fn fd_virtualize_intent(nr: Sysnr) -> Option<Intent> {
+fn fd_virtualize_intent(nr: Sysnr, args: &[u64]) -> Option<Intent> {
     match nr {
         fchmod | fchown | ftruncate | fallocate => Some(Intent::Write),
+        utimensat if args[1] == 0 => Some(Intent::Write),
         _ => None,
     }
 }
@@ -59,14 +60,21 @@ pub fn try_fd_virtualization(
     thread: &mut TracedThread,
     syscall: &mut CurrentSyscall,
 ) -> Result<ControlFlow<()>> {
-    let Some(intent) = fd_virtualize_intent(syscall.nr) else {
+    let Some(intent) = fd_virtualize_intent(syscall.nr, &syscall.args) else {
         return Ok(ControlFlow::Continue(()));
     };
 
-    let def = crate::registry::GLOBAL_REGISTRY
-        .lookup(syscall.nr)
-        .expect("fd virtualize sysnr must have a registry entry");
-    let fd_idx = find_fd_arg_index(def).expect("fd virtualize syscall must have a Generic fd arg");
+    let fd_idx = if syscall.nr == utimensat && syscall.args[1] == 0 {
+        0
+    } else {
+        let def = crate::registry::GLOBAL_REGISTRY
+            .lookup(syscall.nr)
+            .expect("fd virtualize sysnr must have a registry entry");
+        let Some(idx) = find_fd_arg_index(def) else {
+            return Ok(ControlFlow::Continue(()));
+        };
+        idx
+    };
 
     let regs = thread.tracee.registers.load::<EntryStop>()?;
     let fd = regs.syscall.args[fd_idx];

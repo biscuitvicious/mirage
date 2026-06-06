@@ -2407,6 +2407,74 @@ fn test_fchmod_readonly_mount(#[case] gauntlet: Gauntlet) -> Result<()> {
     Ok(())
 }
 
+// --- futimens e2e tests ---
+
+/// Test futimens on a real file - passes through to kernel.
+#[apply(gauntlet_test)]
+fn test_futimens_real_file(#[case] gauntlet: Gauntlet) -> Result<()> {
+    let gauntlet = gauntlet.with_basic_tmp_overlay_mount("/work", |overlay| {
+        let path = overlay.upper("test_file.txt");
+        write(&path, "test content")?;
+        Ok(())
+    });
+    let runner = gauntlet.runner();
+
+    runner
+        .scout("futimens 123456789 /work/test_file.txt".args())
+        .ok()
+        .stdout(|o| o.contains("futimens").contains("ok"));
+
+    let mtime = runner
+        .upper("/work", "test_file.txt")
+        .metadata()?
+        .modified()?
+        .duration_since(std::time::SystemTime::UNIX_EPOCH)?
+        .as_secs();
+    assert_eq!(
+        mtime, 123456789,
+        "Modification time should be updated to 123456789"
+    );
+
+    Ok(())
+}
+
+/// Test futimens returns EBUSY on mount points and synthetic fds.
+#[apply(gauntlet_test)]
+fn test_futimens_synthetic_vs_real_fd(#[case] gauntlet: Gauntlet) -> Result<()> {
+    let gauntlet =
+        gauntlet.with_tmp_bind_mount("/work/child_a/grandchild_b", MountMode::ReadOnly, |bind| {
+            write(bind.join("file.txt"), "test content")?;
+            Ok(())
+        });
+    let runner = gauntlet.runner();
+
+    runner
+        .scout("futimens 123456789 /work/child_a".args())
+        .exit(Errno::EBUSY as i32);
+
+    runner
+        .scout("futimens 123456789 /work/child_a/grandchild_b".args())
+        .exit(Errno::EBUSY as i32);
+
+    Ok(())
+}
+
+/// Test futimens on existing file in read-only bind mount returns EROFS.
+#[apply(gauntlet_test)]
+fn test_futimens_readonly_mount(#[case] gauntlet: Gauntlet) -> Result<()> {
+    let gauntlet = gauntlet.with_tmp_bind_mount("/work", MountMode::ReadOnly, |bind| {
+        write(bind.join("real.txt"), "content")?;
+        Ok(())
+    });
+    let runner = gauntlet.runner();
+
+    runner
+        .scout("futimens 123456789 /work/real.txt".args())
+        .exit(Errno::EROFS as i32);
+
+    Ok(())
+}
+
 // --- fchown e2e tests ---
 
 /// Test fchown on a real file — passes through to kernel.

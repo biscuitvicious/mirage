@@ -71,7 +71,7 @@ This document outlines the requirements and strategies for virtualizing the rema
 | **Identity** | Static Mocking (Return 0) | Low | High | ✅ Implemented |
 | **Process** | Bi-directional PID Mapping | Medium | — | ⏸️ Deferred (see PID_VIRTUALIZATION.md) |
 | **Signals** | PID Translation + Boundary Check | Medium | — | ⏸️ Deferred (see PID_VIRTUALIZATION.md) |
-| **VFS (futimens)** | FD Lookup + RO Check | Low | Medium | 📋 Open |
-| **Resources** | Limit Masking | Low | Medium | 📋 Open |
+| **VFS (futimens)** | FD Lookup + RO Check | Low | Medium | ✅ Implemented |
+| **Resources** | Limit Masking | Low | Medium | ✅ Implemented |
 | **Memory** | Passthrough + Collision Guard | Low | Low | 📋 Open |
 | **Network** | Suppression / Port Rewriting | High | Low | 📋 Open |
