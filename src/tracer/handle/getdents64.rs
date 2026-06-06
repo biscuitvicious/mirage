@@ -5,15 +5,19 @@ use util::err::IntoNixErrno;
 
 use crate::tracee::registers::ExitStop;
 
-use crate::tracer::{thread::TracedThread, vfs::ReaddirSessionKey};
+use crate::tracer::{thread::TracedThread, vfs::ReaddirSessionKey, work_state::CurrentSyscall};
 
-pub fn try_getdents64_merge(thread: &mut TracedThread) -> Result<()> {
-    let regs = thread.tracee.registers.load::<ExitStop>()?;
-    let fd = regs.syscall.args[0];
-    let buf_addr = regs.syscall.args[1];
-    let count = regs.syscall.args[2];
+pub fn try_getdents64_merge(thread: &mut TracedThread, syscall: &CurrentSyscall) -> Result<()> {
+    // Read fd and buffer args from the entry-time CurrentSyscall rather than
+    // re-loading exit-stop registers. On aarch64, args[0] at exit stop comes
+    // from orig_x0, which holds the syscall number (61), not the actual fd —
+    // causing the fd_paths lookup to always miss and VFS merge to be bypassed.
+    let fd = syscall.args[0];
+    let buf_addr = syscall.args[1];
+    let count = syscall.args[2];
 
     if let Some(path) = thread.env.borrow().fd_paths.get(&fd).cloned() {
+        let regs = thread.tracee.registers.load::<ExitStop>()?;
         debug!(fd, path = %path.display(), count, "getdents64: ensuring readdir session");
         if let Err(e) = thread.vfs.ensure_readdir_session(
             ReaddirSessionKey {

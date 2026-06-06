@@ -60,44 +60,30 @@ echo "    Binary:  $(basename "$TEST_BINARY")"
 # --- Determine source artifact paths ---
 # --- Ensure required binaries are built ---
 build_missing_binaries() {
-    # mirage: built into the main target directory
+    # mirage: ensure it's up-to-date via cargo's incremental compilation.
+    # We always delegate to cargo build rather than checking file existence,
+    # so that source changes trigger a rebuild of the binary (not just the
+    # library, which cargo test handles silently).
     MIRAGE_SRC="target/$TARGET/$PROFILE/mirage"
+    local build_args=(--bin mirage --target "$TARGET")
+    [ "$PROFILE" = "release" ] && build_args+=(--release)
+    cargo build "${build_args[@]}"
     if [ ! -f "$MIRAGE_SRC" ]; then
-        # Try the other profile before building from scratch
-        local fallback_profile
-        if [ "$PROFILE" = "debug" ]; then
-            fallback_profile="release"
-        else
-            fallback_profile="debug"
-        fi
-        local fallback_src="target/$TARGET/$fallback_profile/mirage"
-        if [ -f "$fallback_src" ]; then
-            echo "==> using $fallback_profile mirage (not found in $PROFILE)"
-            MIRAGE_SRC="$fallback_src"
-        else
-            echo "==> mirage not found, building for $TARGET..."
-            local build_args=(--bin mirage --target "$TARGET")
-            [ "$PROFILE" = "release" ] && build_args+=(--release)
-            cargo build "${build_args[@]}"
-            if [ ! -f "$MIRAGE_SRC" ]; then
-                echo "ERROR: failed to build mirage (expected at $MIRAGE_SRC)"
-                exit 1
-            fi
-        fi
+        echo "ERROR: failed to build mirage (expected at $MIRAGE_SRC)"
+        exit 1
     fi
 
-    # scout: built into its own target dir (matches build.rs layout)
+    # scout: ensure it's up-to-date via cargo's incremental compilation.
+    # Same rationale as mirage — file-existence checks let stale binaries
+    # slip through when source files change.
     local SCOUT_ARCH=$(echo "$TARGET" | cut -d'-' -f1)
     local SCOUT_MUSL_TARGET="${SCOUT_ARCH}-unknown-linux-musl"
     SCOUT_SRC="target/scout-release/$SCOUT_MUSL_TARGET/release/scout"
+    CARGO_TARGET_DIR="$PWD/target/scout-release" \
+        cargo build -p scout --bin scout --target "$SCOUT_MUSL_TARGET" --release
     if [ ! -f "$SCOUT_SRC" ]; then
-        echo "==> scout not found, building for $SCOUT_MUSL_TARGET..."
-        CARGO_TARGET_DIR="$PWD/target/scout-release" \
-            cargo build -p scout --bin scout --target "$SCOUT_MUSL_TARGET" --release
-        if [ ! -f "$SCOUT_SRC" ]; then
-            echo "ERROR: failed to build scout (expected at $SCOUT_SRC)"
-            exit 1
-        fi
+        echo "ERROR: failed to build scout (expected at $SCOUT_SRC)"
+        exit 1
     fi
 }
 build_missing_binaries
@@ -105,7 +91,7 @@ build_missing_binaries
 # Source artifact paths are set by build_missing_binaries above.
 # ALPINE_ARCH is still needed below for the rootfs path.
 ALPINE_ARCH=$(echo "$TARGET" | cut -d'-' -f1)
-ALPINE_SRC="test-harness/gauntlet/assets/alpine-minirootfs-3.23.2-${ALPINE_ARCH}.tar.gz"
+ALPINE_SRC="test-harness/gauntlet/assets/alpine-minirootfs-3.23.4-${ALPINE_ARCH}.tar.gz"
 if [ ! -f "$ALPINE_SRC" ]; then
     echo "ERROR: alpine rootfs not found at $ALPINE_SRC"
     exit 1
@@ -224,6 +210,7 @@ RUST_LOG_ENV="${RUST_LOG:+export RUST_LOG=$RUST_LOG}"
 RUST_BACKTRACE_ENV="${RUST_BACKTRACE:+export RUST_BACKTRACE=$RUST_BACKTRACE}"
 SECCOMP_ENV="${MIRAGE_SECCOMP:+export MIRAGE_SECCOMP=$MIRAGE_SECCOMP}"
 LOG_FILE_ENV="${MIRAGE_LOG_FILE:+export MIRAGE_LOG_FILE=$MIRAGE_LOG_FILE}"
+GAUNTLET_TIMEOUT_ENV="${GAUNTLET_TIMEOUT_SECONDS:+export GAUNTLET_TIMEOUT_SECONDS=$GAUNTLET_TIMEOUT_SECONDS}"
 
 ssh "$REMOTE_HOST" -tt "$ADB shell '
     export MIRAGE_BASE_DIR=$DEVICE_BASE
@@ -231,7 +218,7 @@ ssh "$REMOTE_HOST" -tt "$ADB shell '
     export MIRAGE_BIN_PATH=$DEVICE_BASE/mirage
     export MIRAGE_SCOUT_PATH=$DEVICE_BASE/scout
     export MIRAGE_ALPINE_TAR_PATH=$DEVICE_BASE/alpine-rootfs.tar.gz
-    '"$KEEP_ENV $RUST_LOG_ENV $RUST_BACKTRACE_ENV $SECCOMP_ENV $LOG_FILE_ENV"'
+    '"$KEEP_ENV $RUST_LOG_ENV $RUST_BACKTRACE_ENV $SECCOMP_ENV $LOG_FILE_ENV $GAUNTLET_TIMEOUT_ENV"'
     cd $DEVICE_BASE
     ./tests/test-binary $TEST_ARGS
     exit \$?

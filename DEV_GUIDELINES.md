@@ -48,13 +48,8 @@ See `src/tracer/AGENTS.md` for full VFS semantics. In short: lower (RO) → uppe
 
 ## Testing
 
-```bash
-./check_all_the_things.sh              # full CI
-cargo test --workspace --lib           # unit tests only
-cargo test --test e2e_gauntlet --target x86_64-unknown-linux-gnu  # e2e
-```
-
-Benchmarks: `tests/e2e_bench.rs`, run with `-- --ignored`.
+See [DEV_WORKFLOW.md](DEV_WORKFLOW.md) for the CI script flags, manual test commands,
+and Android e2e testing guide.
 
 ### Gauntlet Harness
 

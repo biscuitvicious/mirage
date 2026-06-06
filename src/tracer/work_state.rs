@@ -35,12 +35,12 @@ pub struct WorkState {
     /// Consumed via `.take()` at syscall exit.
     pub current_syscall: Option<CurrentSyscall>,
 
-    /// Temporary host-side copies of magic-link targets (e.g. `/proc/PID/fd/N`)
+    /// Temporary host-side copies of proc fd link targets (`/proc/PID/fd/N`)
     /// created during execve so the kernel has a real path to execute. Kept
     /// for the lifetime of the thread: ELF binaries are already mapped by
     /// `PTRACE_EVENT_EXEC`, but script interpreters open the file *after*
     /// exec returns, so there is no safe earlier drop point.
-    pub tracked_reified_magic_links: Vec<TempPath>,
+    pub reified_proc_fds: Vec<TempPath>,
 
     /// Whether this thread has been put in a group-stop
     /// (SIGSTOP/SIGTSTP/SIGTTIN/SIGTTOU) and needs to resume via

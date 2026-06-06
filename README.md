@@ -9,6 +9,7 @@ A rootless filesystem virtualization tool that lets you present custom mount sta
 ## Table of Contents
 
 - [Quick Start](#quick-start)
+- [System Requirements](#system-requirements)
 - [How It Works](#how-it-works)
   - [The Big Picture](#the-big-picture)
   - [Bootstrap](#bootstrap)
@@ -41,6 +42,20 @@ mirage -b ./data:/data:ro -- ls /data
 # Overlay mount: lower (RO) + upper (RW) with copy-on-write
 mirage -b ./lower:/work:ro -b ./upper:/work:rw:/work/.workdir -- /bin/ash
 ```
+
+## System Requirements
+
+To run Mirage, the host system must meet the following requirements:
+
+### Kernel Requirements
+- **Linux Kernel 5.6+**: The `pidfd_getfd` system call is used to safely inspect shebangs across SELinux boundaries. This system call was introduced in Linux kernel version **5.6**.
+- **Ptrace & Seccomp**: The host kernel must have `ptrace` enabled and permitted under the active security policy.
+
+### Platform Requirements
+- **Linux**: Any modern distribution running a kernel version of 5.6 or later.
+- **Android**: **Android 12 (API level 31) or later**.
+  - Android 12 introduced Generic Kernel Image (GKI) 2.0, mandating **Linux kernel 5.10+** for launching devices.
+  - Older Android versions (Android 11 or earlier) typically run on older kernels (such as 4.14, 4.19, or 5.4) which lack `pidfd_getfd` support.
 
 ## How It Works
 
@@ -248,8 +263,11 @@ Linker configuration is in `.cargo/config.toml`.
 ## Testing
 
 ```bash
-# Full CI: fmt + clippy + all tests
+# Fast: fmt + check + build + unit tests
 ./check_all_the_things.sh
+
+# Thorough: + clippy + integration tests (before commit)
+./check_all_the_things.sh --pre-commit
 
 # Quick unit tests only
 cargo test --workspace --lib
@@ -313,7 +331,7 @@ See subdirectory `AGENTS.md` files for module-specific deep dives.
 - **Sync:** No async. Single-threaded event loop. `RefCell` over `Mutex`.
 - **Tests:** Inline `#[cfg(test)] mod tests` for unit tests; E2E in `tests/e2e_*.rs`.
 
-See [DEV_GUIDELINES.md](DEV_GUIDELINES.md) for the full convention reference.
+See [DEV_GUIDELINES.md](DEV_GUIDELINES.md) for code conventions and [DEV_WORKFLOW.md](DEV_WORKFLOW.md) for common development workflows and testing guides.
 
 ## License
 

@@ -8,6 +8,7 @@
 tracer/
 ├── bootstrap.rs    # Fork → seize → execve bootstrap sequence
 ├── handle/         # Per-syscall handlers (free functions taking &mut TracedThread)
+│   └── proc_fd.rs     # Magic link (/proc/<pid>/fd/<n>) handling: parse, copy, reify
 ├── hypervisor.rs   # Event loop: HashMap<Pid, TracedThread>
 ├── memory/         # Scratch memory allocation (pack.rs, scratch.rs)
 ├── process_env.rs  # Per-process shared state: cwd, fd table, scratch area
@@ -41,6 +42,7 @@ tracer/
 | Fix seccomp filter | `seccomp.rs` | BPF generation. `setuid`/`setgid` mocked to `getpid`. |
 | Fix bootstrap hang | `bootstrap.rs` | Check sync pipe, seize options, execve stop. |
 | Add readdir support | `vfs/readdir.rs` | Sessions keyed by `(tgid, fd)` with LRU inode remapping. |
+| Fix magic link / proc fd exec | `handle/proc_fd.rs` | Tiered strategy: AT_EMPTY_PATH → pidfd_getfd → readlink. See `doc/Magic Link.md`. |
 | Fix Android ptrace | `ptrace_ext.rs`, `thread.rs` | Ghost stack injection at `sp - 1024`. |
 
 ## Handler Architecture

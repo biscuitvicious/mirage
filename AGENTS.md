@@ -4,7 +4,7 @@
 >
 > **What Mirage is not:** A security sandbox. Does not isolate network, PIDs, signals, or UIDs. Goal is virtualization convenience, not security isolation.
 
-See [DEV_GUIDELINES.md](DEV_GUIDELINES.md) for code conventions.
+See [DEV_GUIDELINES.md](DEV_GUIDELINES.md) for code conventions and [DEV_WORKFLOW.md](DEV_WORKFLOW.md) for common workflows.
 
 ## AGENTS.md Maintenance
 
@@ -94,13 +94,13 @@ All crates use edition 2024; the Rust version is pinned in `rust-toolchain.toml`
 
 ## Build & Test
 
+See [DEV_WORKFLOW.md](DEV_WORKFLOW.md) for check_all_the_things.sh flags, manual test commands, and the Android e2e testing guide.
+
 ```bash
-./check_all_the_things.sh                           # full CI
-cargo test --workspace --lib                         # unit tests
-cargo test --workspace --target x86_64-unknown-linux-gnu  # e2e (x86_64 native only)
+./check_all_the_things.sh              # fast: fmt + check + build + unit tests
+./check_all_the_things.sh --pre-commit # thorough: + clippy + integration tests
 cargo test test_cow_workflow -- --nocapture          # single test
 cargo fmt --all -- --check
-cargo clippy --no-deps --target x86_64-unknown-linux-gnu -- -D warnings
 ```
 
 CI: clippy/fmt across 4 targets. Unit tests on x86_64-gnu, x86_64-musl, aarch64-musl (QEMU). Android compiles only.

@@ -89,9 +89,9 @@ pub fn resolve_guest_path(
             }
 
             // If it's a real host FD, we MUST NOT resolve it to a path string
-            // for syscalls that support magic links (like linkat). We return
-            // the magic path as-is, and the VFS resolution will handle it.
-            debug!(?path, "Preserving real /proc/self/fd magic link");
+            // for syscalls that support proc fd links (like linkat). We return
+            // the proc fd path as-is, and the VFS resolution will handle it.
+            debug!(?path, "Preserving /proc/self/fd proc fd link");
             return Ok(path.to_path_buf());
         }
         return Ok(vfs::normalize_path(path));

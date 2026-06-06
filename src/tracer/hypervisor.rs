@@ -242,15 +242,39 @@ impl Hypervisor {
                 }
 
                 error!(error = ?e, "Error handling wait status. Resuming + killing.");
+
+                // Find all sibling threads belonging to the same thread group (process)
+                let sibling_pids: Vec<Pid> = self
+                    .threads
+                    .iter()
+                    .filter(|(p, t)| **p != pid && t.tgid == thread.tgid)
+                    .map(|(p, _)| *p)
+                    .collect();
+
+                // Resume all sibling threads so they can receive the SIGKILL and terminate
+                for sibling_pid in sibling_pids {
+                    if let Err(err) = ptrace::syscall(sibling_pid, None) {
+                        warn!("Failed to resume sibling process {}: {}", sibling_pid, err);
+                    }
+                }
+
                 // Resume first so the pending SIGKILL is actually delivered.
                 if let Err(e) = ptrace::syscall(pid, None) {
                     warn!("Failed to resume process {}: {}", pid, e);
                 }
-                if let Err(e) = kill(pid, Signal::SIGKILL) {
-                    warn!("Failed to deliver SIGKILL to {}: {}", pid, e);
+
+                // Deliver SIGKILL to the entire process/thread group
+                let tgid_pid = Pid::from_raw(thread.tgid);
+                if let Err(e) = kill(tgid_pid, Signal::SIGKILL) {
+                    warn!("Failed to deliver SIGKILL to TGID {}: {}", thread.tgid, e);
                 }
+
                 // Don't propagate: let the main loop continue to drain other children.
-                warn!(?pid, "Process killed after error. Continuing.");
+                warn!(
+                    ?pid,
+                    tgid = thread.tgid,
+                    "Process group killed after error. Continuing."
+                );
             }
         }
 

@@ -114,9 +114,11 @@ pub fn scratch_alloc(
 
     info!(%syscall.nr, "No scratch area allocated yet, scheduling mmap injection for exit stop");
 
+    let backup = regs.backup(InstructionPointer::Rewind);
+
     thread.work.pending.mmap_injection = Some(MmapInjection::PreparedForInjectAtExit {
         size: TracerScratchArea::DEFAULT_SIZE,
-        original_registers: regs.backup(InstructionPointer::Rewind),
+        original_registers: backup,
     });
 
     thread.env.borrow_mut().pending_scratch_area = Some(thread.pid);

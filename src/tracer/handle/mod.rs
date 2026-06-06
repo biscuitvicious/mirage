@@ -12,6 +12,7 @@ mod link;
 mod mknod;
 mod open;
 mod path;
+pub(super) mod proc_fd;
 mod rename;
 mod resource;
 mod rmdir;
@@ -183,7 +184,7 @@ pub fn syscall_exit_stop(thread: &mut TracedThread, mut syscall: CurrentSyscall)
             path::readlink_rewrite_exit(thread, &syscall)?;
         }
         getdents64 => {
-            getdents64::try_getdents64_merge(thread)?;
+            getdents64::try_getdents64_merge(thread, &syscall)?;
             return Ok(());
         }
         _ => {}

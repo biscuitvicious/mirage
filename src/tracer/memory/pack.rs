@@ -81,28 +81,45 @@ impl CommandInvocationPacker {
             Ok(())
         })?;
 
-        let [args_table_addr, env_table_addr] =
-            [&self.args, &self.env].map(|vec| -> io::Result<u64> {
-                index_table_writer.capture_address_of(|iw| {
-                    for item in vec {
-                        let item_addr = string_area_writer.capture_address_of(|sw| {
-                            sw.write_string(item)?;
-                            sw.pad_to_alignment(WORD_SIZE)?;
-                            Ok(())
-                        })?;
-                        iw.write_word(item_addr)?;
-                    }
-                    iw.write_word(0)?;
+        // Pack args table
+        let args_table_addr = index_table_writer.capture_address_of(|iw| {
+            for item in &self.args {
+                let item_addr = string_area_writer.capture_address_of(|sw| {
+                    sw.write_string(item)?;
+                    sw.pad_to_alignment(WORD_SIZE)?;
                     Ok(())
-                })
-            });
+                })?;
+                iw.write_word(item_addr)?;
+            }
+            iw.write_word(0)?;
+            Ok(())
+        })?;
 
-        debug_assert!(*index_table_writer.remote_buffer == cmd_addr);
+        // Pack env table
+        let env_table_addr = index_table_writer.capture_address_of(|iw| {
+            for item in &self.env {
+                let item_addr = string_area_writer.capture_address_of(|sw| {
+                    sw.write_string(item)?;
+                    sw.pad_to_alignment(WORD_SIZE)?;
+                    Ok(())
+                })?;
+                iw.write_word(item_addr)?;
+            }
+            iw.write_word(0)?;
+            Ok(())
+        })?;
+
+        debug_assert!(
+            *index_table_writer.remote_buffer == cmd_addr,
+            "index table size mismatch: writer at {:#x}, expected {:#x}",
+            *index_table_writer.remote_buffer,
+            cmd_addr,
+        );
 
         Ok(PackedCommandInvocation {
             cmd_addr,
-            args_table_addr: args_table_addr?,
-            env_table_addr: env_table_addr?,
+            args_table_addr,
+            env_table_addr,
         })
     }
 }
@@ -110,6 +127,35 @@ impl CommandInvocationPacker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_packer_empty_cmd() {
+        let packer = CommandInvocationPacker::new(
+            "".to_string(),
+            vec!["-c".to_string(), "echo hi".to_string()],
+            vec![],
+        )
+        .unwrap();
+
+        let size = packer.required_size();
+        let buffer = vec![0u8; size];
+        let dest_addr = buffer.as_ptr() as u64;
+        let tracee_memory = TraceeMemory::my();
+
+        let packed = packer
+            .pack_into(dest_addr, tracee_memory)
+            .expect("pack_into failed");
+
+        // Verify cmd is empty string (just a NULL)
+        let cmd = unsafe { std::ffi::CStr::from_ptr(packed.cmd_addr as *const _) };
+        assert_eq!(cmd.to_str().unwrap(), "");
+
+        // Verify args table still works
+        let args_ptr = packed.args_table_addr as *const u64;
+        let arg1_ptr = unsafe { *args_ptr };
+        let arg1 = unsafe { std::ffi::CStr::from_ptr(arg1_ptr as *const _) };
+        assert_eq!(arg1.to_str().unwrap(), "-c");
+    }
 
     #[test]
     fn test_packer_new_valid() {

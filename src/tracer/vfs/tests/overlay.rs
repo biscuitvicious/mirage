@@ -755,3 +755,71 @@ fn test_vfs_nested_mounts_deep() -> io::Result<()> {
 
     Ok(())
 }
+
+/// Validates that `readdir` correctly merges upper and lower overlay layers
+/// when a directory exists in both.
+///
+/// This is the VFS-level behaviour that `getdents64::try_getdents64_merge`
+/// relies on. The handler was previously broken on aarch64 because it re-read
+/// `args[0]` from exit-stop registers, which on aarch64 yields the syscall
+/// number (61) via `orig_x0` rather than the actual fd — causing the `fd_paths`
+/// lookup to always miss. The handler now reads the fd from the entry-time
+/// `CurrentSyscall` instead.
+///
+/// Scenario: apk's `/etc/apk/keys` directory exists in the RO lower layer (with
+/// key files) and as an empty directory in the RW upper layer (created by CoW
+/// when a sibling write triggered directory copy-up). `readdir` must return the
+/// lower-layer key files even though the upper directory is empty.
+#[test]
+fn test_overlay_dir_merge_readdir() -> io::Result<()> {
+    let mut vfs = VFS::default();
+    let lower = TempDir::new()?;
+    let upper = TempDir::new()?;
+
+    // Lower layer: directory with key files.
+    let lower_keys = lower.path().join("etc/apk/keys");
+    fs::create_dir_all(&lower_keys)?;
+    fs::write(lower_keys.join("alpine-key.rsa.pub"), "key data")?;
+
+    // Upper layer: empty copy of the same directory (CoW'd parent, but keys
+    // subdirectory was never written to so it is empty).
+    let upper_keys = upper.path().join("etc/apk/keys");
+    fs::create_dir_all(&upper_keys)?;
+
+    vfs.add_mount(
+        PathBuf::from("/"),
+        lower.path().to_path_buf(),
+        MountMode::ReadOnly,
+        None,
+    );
+    vfs.add_mount(
+        PathBuf::from("/"),
+        upper.path().to_path_buf(),
+        MountMode::ReadWrite,
+        None,
+    );
+
+    let keys_guest = Path::new("/etc/apk/keys");
+    let cwd = Path::new("/");
+
+    // resolve() returns the upper layer path (the directory exists there).
+    let resolved = vfs.resolve(keys_guest, Intent::Read, Links::Follow, cwd)?;
+    assert_eq!(
+        resolved.host_path, upper_keys,
+        "resolve should return upper layer"
+    );
+    // The upper directory is intentionally empty — direct read gives nothing.
+    assert_eq!(fs::read_dir(&upper_keys)?.count(), 0);
+
+    // readdir() must merge both layers and return the key file from the lower
+    // layer.
+    let merged = vfs.readdir(keys_guest, cwd)?;
+    let names: Vec<_> = merged.iter().map(|e| e.name.as_str()).collect();
+    assert!(
+        names.contains(&"alpine-key.rsa.pub"),
+        "readdir should merge lower-layer files into result: got {:?}",
+        names
+    );
+
+    Ok(())
+}

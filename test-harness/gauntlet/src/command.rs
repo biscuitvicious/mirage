@@ -277,7 +277,9 @@ impl Command {
 
         let tee_out = capture::tee(stdout_read, out_cap, &tx, StreamType::Stdout);
         let tee_err = capture::tee(stderr_read, err_cap, &tx, StreamType::Stderr);
-        let copy_log = capture::forward_socket(log_listener, log_cap, log_shutdown_rx);
+        let log_tx = tx.clone();
+        let copy_log =
+            capture::forward_socket_with_tee(log_listener, log_cap, log_tx, log_shutdown_rx);
 
         // Drop our own sender so the receiver closes when background threads exit
         drop(tx);
@@ -290,7 +292,7 @@ impl Command {
                     .and_then(|s| s.parse().ok())
                     .map(Duration::from_secs)
             })
-            .unwrap_or(Duration::from_secs(60));
+            .unwrap_or(Duration::from_secs(120));
 
         let start = Instant::now();
         let mut timed_out = false;
@@ -300,6 +302,13 @@ impl Command {
             match stream_type {
                 StreamType::Stdout => print!("{}", text),
                 StreamType::Stderr => eprint!("{}", text),
+                StreamType::Log => {
+                    for line in text.lines() {
+                        if line.contains("[bench] ") {
+                            eprintln!("{}", line);
+                        }
+                    }
+                }
             }
         }
 

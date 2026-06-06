@@ -96,10 +96,13 @@ impl StopKind for SeccompStop {
             native.rax = native.orig_rax;
         }
 
-        #[cfg(target_arch = "aarch64")]
-        {
-            native.regs[0] = native.regs[8];
-        }
+        // On aarch64, the kernel puts the syscall number in both x0
+        // (NT_PRSTATUS.regs[0]) AND the first field of NT_ARM_SYSTEM_CALL
+        // at SECCOMP_RET_TRACE event stops, so neither reflects the true
+        // first argument.  The suppress+backup flow in scratch_alloc
+        // handles this explicitly via PTRACE_GET_SYSCALL_INFO.  An empty
+        // hook is correct here.
+        let _ = native;
     }
 
     fn sync_to_native(regs: &Registers<Self>, native: &mut NativeRegisters) {
@@ -121,10 +124,10 @@ impl StopKind for EntryStop {
             native.rax = native.orig_rax;
         }
 
-        #[cfg(target_arch = "aarch64")]
-        {
-            native.regs[0] = native.regs[8];
-        }
+        // On aarch64, same rationale as SeccompStop: the kernel clobbers
+        // both x0 and the NT_ARM_SYSTEM_CALL orig_x0 field at SECCOMP
+        // event stops.  scratch_alloc handles it.
+        let _ = native;
     }
 
     fn sync_to_native(regs: &Registers<Self>, native: &mut NativeRegisters) {

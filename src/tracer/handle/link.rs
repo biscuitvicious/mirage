@@ -85,14 +85,14 @@ pub fn handle_link(thread: &mut TracedThread, syscall: &mut CurrentSyscall) -> R
             Links::Remain
         };
 
-        // Magic links (/proc/self/fd/N) must NOT be followed during resolution if we
+        // Proc fd links (/proc/self/fd/N) must NOT be followed during resolution if we
         // want linkat to work across filesystem boundaries (e.g. O_TMPFILE
         // reification). The kernel will follow them for us when it receives the
         // host /proc path.
         if src_guest.starts_with("/proc/") && src_guest.to_string_lossy().contains("/fd/") {
             debug!(
                 ?src_guest,
-                "Source is a magic link, leaving symlink as-is for kernel magic"
+                "Source is a proc fd link, leaving symlink as-is for kernel magic"
             );
             src_links = Links::Remain;
         }
@@ -127,28 +127,28 @@ pub fn handle_link(thread: &mut TracedThread, syscall: &mut CurrentSyscall) -> R
             return Ok(());
         }
 
-        // On Android, SELinux blocks linkat(2). For magic /proc/self/fd/N
+        // On Android, SELinux blocks linkat(2). For proc fd /proc/self/fd/N
         // links we emulate by copying the fd contents to the target.
         // Match exactly /proc/<pid>/fd/<n>
-        let is_magic_src = {
+        let is_proc_fd_src = {
             let s = src_guest.to_string_lossy();
             s.starts_with("/proc/")
                 && s.contains("/fd/")
                 && s.split('/').filter(|c| !c.is_empty()).count() == 4
         };
-        if is_magic_src && cfg!(target_os = "android") {
+        if is_proc_fd_src && cfg!(target_os = "android") {
             debug!(
                 ?src_guest, link_host = %link_resolved.host_path.display(),
-                "Reifying magic link on Android via copy"
+                "Reifying proc fd link on Android via copy"
             );
             // Try direct copy first (works on Linux, may fail on Android with EACCES)
             let result = fs::copy(&src_resolved.host_path, &link_resolved.host_path);
             let result = match result {
-                Ok(()) => Ok(0u64),
+                Ok(_) => Ok(0u64),
                 Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
                     // Fallback: read the symlink target and copy from there
-                    let real_src = fs::read_link(&src_resolved.host_path)
-                        .map_err(|_| Errno::EACCES)?;
+                    let real_src =
+                        fs::read_link(&src_resolved.host_path).map_err(|_| Errno::EACCES)?;
                     fs::copy(&real_src, &link_resolved.host_path).map(|_| 0u64)
                 }
                 Err(e) => Err(e),

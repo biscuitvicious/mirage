@@ -1,31 +1,61 @@
-use anyhow::Result;
 use std::{
     fs::File,
     io::{Read, Seek, SeekFrom},
     path::Path,
 };
 
-/// Read shebang interpreter from a script
-pub fn read_shebang(binary_path: &Path) -> Result<Option<String>> {
-    let mut file = match File::open(binary_path) {
-        Ok(f) => f,
-        Err(_) => return Ok(None),
+use anyhow::Result;
+
+/// Read shebang interpreter from a reader in chunks, up to libc::PATH_MAX limit
+pub fn read_script_interpreter<R: Read>(mut reader: R) -> Result<Option<String>> {
+    let mut prefix = [0u8; 2];
+    if reader.read_exact(&mut prefix).is_err() || prefix != *b"#!" {
+        return Ok(None);
+    }
+
+    let mut output_bytes = Vec::new();
+    let mut buffer = [0u8; 512];
+    let mut whitespace_skipped = false;
+    let limit = libc::PATH_MAX as usize;
+
+    loop {
+        let n = reader.read(&mut buffer)?;
+        if n == 0 {
+            break;
+        }
+
+        let mut chunk = &buffer[..n];
+
+        if !whitespace_skipped {
+            let Some(first_non_ws_pos) = chunk.iter().position(|b| !b" \t".contains(b)) else {
+                continue;
+            };
+
+            whitespace_skipped = true;
+            chunk = &chunk[first_non_ws_pos..];
+        }
+
+        if let Some(newline_pos) = chunk.iter().position(|b| b"\n\r".contains(b)) {
+            output_bytes.extend_from_slice(&chunk[..newline_pos]);
+            break;
+        }
+
+        if output_bytes.len() + chunk.len() > limit {
+            return Ok(None);
+        }
+        output_bytes.extend_from_slice(chunk);
+    }
+
+    let Some(last_non_ws_pos) = output_bytes.iter().rposition(|b| !b" \t".contains(b)) else {
+        return Ok(None);
     };
+    let trimmed_bytes = &output_bytes[..=last_non_ws_pos];
 
-    let mut buf = [0u8; 256];
-    let n = file.read(&mut buf)?;
-    if n < 3 || buf[0] != b'#' || buf[1] != b'!' {
+    if trimmed_bytes.len() > limit {
         return Ok(None);
     }
 
-    let line = String::from_utf8_lossy(&buf[2..n]);
-    let first_line = line.lines().next().unwrap_or("");
-    let interp = first_line.trim();
-    if interp.is_empty() {
-        return Ok(None);
-    }
-
-    Ok(Some(interp.to_string()))
+    Ok(Some(String::from_utf8_lossy(trimmed_bytes).into_owned()))
 }
 
 /// Read PT_INTERP from an ELF binary
@@ -168,6 +198,86 @@ mod tests {
 
         let interp = read_elf_interp(temp_file.path())?;
         assert_eq!(interp, Some("/lib/ld64.so.1".to_string()));
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_read_shebang_long_path() -> Result<()> {
+        let mut temp_file = NamedTempFile::new()?;
+        let mut long_interp = "/some/very/long/nested/path/to/an/interpreter/that/is/significantly/longer/than/two/hundred/and/fifty/six/bytes/to/ensure/it/does/not/get/truncated/during/parsing/or/reading/from/the/file/system/which/previously/would/fail/due/to/a/small/buffer/size/limit".to_string();
+        for _ in 0..5 {
+            long_interp
+                .push_str("/extra/nesting/level/to/make/it/even/longer/and/prove/robustness");
+        }
+
+        let content = format!("#!{}\n", long_interp);
+        temp_file.write_all(content.as_bytes())?;
+
+        let parsed = read_script_interpreter(File::open(temp_file.path())?)?;
+        assert_eq!(parsed, Some(long_interp));
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_read_shebang_too_long_path() -> Result<()> {
+        let mut temp_file = NamedTempFile::new()?;
+        let limit = libc::PATH_MAX as usize;
+        let mut too_long_interp = "/path".to_string();
+        while too_long_interp.len() <= limit {
+            too_long_interp.push_str("/extra/path/segment");
+        }
+
+        let content = format!("#!{}\n", too_long_interp);
+        temp_file.write_all(content.as_bytes())?;
+
+        let parsed = read_script_interpreter(File::open(temp_file.path())?)?;
+        assert_eq!(parsed, None);
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_read_shebang_leading_whitespace() -> Result<()> {
+        let mut temp_file = NamedTempFile::new()?;
+        let content = "#!  \t  /bin/sh -x  \n";
+        temp_file.write_all(content.as_bytes())?;
+
+        let parsed = read_script_interpreter(File::open(temp_file.path())?)?;
+        assert_eq!(parsed, Some("/bin/sh -x".to_string()));
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_read_shebang_empty_whitespace() -> Result<()> {
+        let mut temp_file = NamedTempFile::new()?;
+        let content = "#!     \t     \n";
+        temp_file.write_all(content.as_bytes())?;
+
+        let parsed = read_script_interpreter(File::open(temp_file.path())?)?;
+        assert_eq!(parsed, None);
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_read_shebang_excessive_whitespace() -> Result<()> {
+        let mut temp_file = NamedTempFile::new()?;
+        // Write 10,000 spaces of leading whitespace, which is larger than
+        // libc::PATH_MAX. The actual interpreter is "/bin/sh".
+        let mut content = "#!".to_string();
+        for _ in 0..10000 {
+            content.push(' ');
+        }
+        content.push_str("/bin/sh\n");
+        temp_file.write_all(content.as_bytes())?;
+
+        let parsed = read_script_interpreter(File::open(temp_file.path())?)?;
+        // The path should be parsed correctly, because skipped leading whitespace does
+        // not count against the libc::PATH_MAX buffer limit!
+        assert_eq!(parsed, Some("/bin/sh".to_string()));
 
         Ok(())
     }

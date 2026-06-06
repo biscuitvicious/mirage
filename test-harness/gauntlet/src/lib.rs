@@ -1406,7 +1406,10 @@ mod tests {
         let result = panic::catch_unwind(AssertUnwindSafe(|| {
             let tmp = GauntletTemp::new(&create_test_env()).unwrap();
             tmp.set_report_sink(Box::new(sink));
-            tmp.store_last_report(create_test_report_with_files(CommandStatus::Exit(0), &files));
+            tmp.store_last_report(create_test_report_with_files(
+                CommandStatus::Exit(0),
+                &files,
+            ));
             panic!("intentional panic");
         }));
 
@@ -1467,7 +1470,10 @@ LOG: <20/50 lines shown> (see: log):
         let result = panic::catch_unwind(AssertUnwindSafe(|| {
             let tmp = GauntletTemp::new(&create_test_env()).unwrap();
             tmp.set_report_sink(Box::new(sink));
-            tmp.store_last_report(create_test_report_with_files(CommandStatus::Exit(42), &files));
+            tmp.store_last_report(create_test_report_with_files(
+                CommandStatus::Exit(42),
+                &files,
+            ));
             panic!("intentional panic");
         }));
 

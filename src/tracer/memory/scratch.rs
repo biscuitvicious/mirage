@@ -8,7 +8,6 @@ use std::{
 };
 
 use nix::errno::Errno;
-
 use util::{
     fmt::{ByteSize, Hex, Raw},
     mem::KB,

@@ -1,6 +1,4 @@
-use std::{marker::PhantomData, mem};
-
-use nix::{errno::Errno, unistd::Pid};
+use std::marker::PhantomData;
 
 use crate::tracee::{
     into_raw_native, into_syscall_result,
@@ -8,6 +6,7 @@ use crate::tracee::{
     registers::{EntryStop, ExitStop, Registers, SeccompStop},
     syscall_info::{ProgramState, Syscall},
 };
+use nix::{errno::Errno, unistd::Pid};
 
 pub const SYSCALL_INSTRUCTION_WIDTH: usize = 4;
 
@@ -138,41 +137,55 @@ impl NativeRegisters {
 }
 
 pub fn load_native_regs(pid: Pid) -> nix::Result<NativeRegisters> {
-    let mut regs: NativeRegisters = unsafe { mem::zeroed() };
-
-    let mut iov = libc::iovec {
-        iov_base: &mut regs as *mut _ as *mut libc::c_void,
-        iov_len: 34 * 8, // 31 (regs) + sp + pc + pstate
+    let mut main_buf = [0u64; 34];
+    let mut iov_main = libc::iovec {
+        iov_base: main_buf.as_mut_ptr() as *mut libc::c_void,
+        iov_len: 34 * 8,
     };
-    Errno::result(unsafe { libc::ptrace(libc::PTRACE_GETREGSET, pid.as_raw(), 1, &mut iov) })?;
+    Errno::result(unsafe { libc::ptrace(libc::PTRACE_GETREGSET, pid.as_raw(), 1, &mut iov_main) })?;
 
-    let mut iov_x0 = libc::iovec {
-        iov_base: &mut regs.orig_x0 as *mut _ as *mut libc::c_void,
-        iov_len: 8,
+    let mut syscall_buf = [0u8; 16];
+    let mut iov_syscall = libc::iovec {
+        iov_base: syscall_buf.as_mut_ptr() as *mut libc::c_void,
+        iov_len: syscall_buf.len(),
     };
     Errno::result(unsafe {
-        libc::ptrace(libc::PTRACE_GETREGSET, pid.as_raw(), 0x404, &mut iov_x0)
+        libc::ptrace(
+            libc::PTRACE_GETREGSET,
+            pid.as_raw(),
+            0x404,
+            &mut iov_syscall,
+        )
     })?;
 
-    Ok(regs)
+    let mut regs = [0u64; 31];
+    regs.copy_from_slice(&main_buf[0..31]);
+
+    Ok(NativeRegisters {
+        regs,
+        sp: main_buf[31],
+        pc: main_buf[32],
+        pstate: main_buf[33],
+        orig_x0: u64::from_ne_bytes(syscall_buf[0..8].try_into().unwrap()),
+    })
 }
 
 pub fn save_native_regs(pid: Pid, regs: NativeRegisters) -> nix::Result<NativeRegisters> {
-    let mut regs_copy = regs;
+    let mut main_buf = [0u64; 34];
+    main_buf[0..31].copy_from_slice(&regs.regs);
+    main_buf[31] = regs.sp;
+    main_buf[32] = regs.pc;
+    main_buf[33] = regs.pstate;
+
     let mut iov_main = libc::iovec {
-        iov_base: &mut regs_copy as *mut _ as *mut libc::c_void,
-        iov_len: 34 * 8, // 31 regs + sp + pc + pstate
+        iov_base: main_buf.as_mut_ptr() as *mut libc::c_void,
+        iov_len: 34 * 8,
     };
     Errno::result(unsafe { libc::ptrace(libc::PTRACE_SETREGSET, pid.as_raw(), 1, &mut iov_main) })?;
 
-    let mut iov_x0 = libc::iovec {
-        iov_base: &regs.orig_x0 as *const _ as *mut libc::c_void,
-        iov_len: 8,
-    };
-    Errno::result(unsafe {
-        libc::ptrace(libc::PTRACE_SETREGSET, pid.as_raw(), 0x404, &mut iov_x0)
-    })?;
-
+    // On aarch64, we must explicitly set the syscall number in NT_ARM_SYSTEM_CALL
+    // (0x404) regset. The kernel re-reads the syscall number from this regset
+    // upon resuming from a syscall/seccomp stop.
     let sys_nr = regs.regs[8] as u32;
     let mut iov_sys = libc::iovec {
         iov_base: &sys_nr as *const _ as *mut libc::c_void,

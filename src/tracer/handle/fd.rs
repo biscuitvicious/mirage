@@ -24,7 +24,7 @@ pub fn resolve_fd(thread: &TracedThread, fd: u64) -> Result<PathBuf> {
 
     let fd_link = format!("/proc/{}/fd/{}", thread.pid, fd);
     let host_path = read_link(&fd_link)
-        .with_context(|| format!("Failed to resolve FD {} (magic link: {})", fd, fd_link))?;
+        .with_context(|| format!("Failed to resolve FD {} (proc fd link: {})", fd, fd_link))?;
 
     let guest_path = thread.vfs.mask_host_path(&host_path);
     thread
@@ -32,7 +32,7 @@ pub fn resolve_fd(thread: &TracedThread, fd: u64) -> Result<PathBuf> {
         .borrow_mut()
         .fd_paths
         .insert(fd, guest_path.clone());
-    debug!(fd, ?guest_path, pid = %thread.pid, "Resolved FD from magic link");
+    debug!(fd, ?guest_path, pid = %thread.pid, "Resolved FD from proc fd link");
     Ok(guest_path)
 }
 

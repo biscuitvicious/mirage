@@ -24,14 +24,14 @@ for i in $(seq 1 $N); do
     (
         mkdir -p /work/rt/$T/$i
         cd /work/rt/$T/$i
-        tar -xvzf TARBED
+        tar -xzf TARBED 2>/dev/null
         FILES_B=$(find . -type f | wc -l)
         rm -rf /work/rt/$T/$i
     ) &
 done
 wait
 rm -rf /work/rt/$T
-echo "tar_stress: $N parallel roundtrips OK ($FILES_A files each)"
+echo "tar_stress: $N parallel roundtrips OK ($FILES_A files each)" >&2
 "#
     .replace("TARBED", TAR_GUEST_PATH);
 
@@ -40,8 +40,7 @@ echo "tar_stress: $N parallel roundtrips OK ($FILES_A files each)"
         .with_bind_mount(TAR_GUEST_PATH, alpine_tar, MountMode::ReadOnly)
         .runner()
         .scout(["-t", "2", "-s", &script])
-        .ok()
-        .print_timings();
+        .ok();
 
     Ok(())
 }
@@ -56,8 +55,7 @@ fn test_io_loop_read_close(#[case] gauntlet: Gauntlet) -> anyhow::Result<()> {
         })
         .runner()
         .scout("io_loop /work/payload.bin 500 4096".args())
-        .ok()
-        .print_timings();
+        .ok();
 
     Ok(())
 }
@@ -78,8 +76,7 @@ fn test_mixed_io_and_nop(#[case] gauntlet: Gauntlet) -> anyhow::Result<()> {
             "-r",
             "io_loop /work/payload.bin 200 8192",
         ])
-        .ok()
-        .print_timings();
+        .ok();
 
     Ok(())
 }
