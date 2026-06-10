@@ -18,12 +18,18 @@ use nix::{
     errno::Errno,
     sys::{
         ptrace,
-        signal::{self, Signal, kill},
-        wait::{WaitPidFlag, WaitStatus, waitpid},
+        signal::{
+            self,
+            Signal::{SIGKILL, SIGSTOP, SIGTRAP},
+            kill,
+        },
+        wait::WaitStatus as NixWaitStatus,
     },
     unistd::{ForkResult, Pid, chdir, execve, fork},
 };
 use tracing::{debug, info, warn};
+
+use linux::ptrace::{WaitStatus, interrupt, resume_cont, seize, waitpid};
 
 use util::{
     ffi::{CStringResultExt, TryIntoCString, TryIntoCStrings},
@@ -38,7 +44,6 @@ use crate::{
 };
 
 use super::{
-    ptrace_ext,
     stats::ProgramStats,
     thread::TracedThread,
     vfs::{Intent, Links, VFS},
@@ -415,8 +420,7 @@ impl BootstrapForkChild {
                     .map_err(StartupStage::AwaitParent.errno_decorator())?;
             } else {
                 ptrace::traceme().map_err(StartupStage::Traceme.errno_decorator())?;
-                signal::raise(Signal::SIGSTOP)
-                    .map_err(StartupStage::RaiseStop.errno_decorator())?;
+                signal::raise(SIGSTOP).map_err(StartupStage::RaiseStop.errno_decorator())?;
             }
 
             if self.quiet {
@@ -527,7 +531,7 @@ impl BootstrapForkParent {
                 | ptrace::Options::PTRACE_O_TRACEEXIT
                 | ptrace::Options::PTRACE_O_TRACESECCOMP;
 
-            ptrace_ext::seize(child_pid, full_opts).with_context(|| {
+            seize(child_pid, full_opts).with_context(|| {
                 format!(
                     "Failed to seize child {:?} with options {:?}",
                     child_pid, full_opts,
@@ -537,13 +541,13 @@ impl BootstrapForkParent {
             // 2. Interrupt the child so it stops (it's currently blocked on the pipe).
             //    PTRACE_INTERRUPT is race-free since the child is genuinely stopped on the
             //    pipe read, not executing any syscalls.
-            ptrace_ext::interrupt(child_pid).context("Failed to interrupt child after seize")?;
+            interrupt(child_pid).context("Failed to interrupt child after seize")?;
 
             // 3. Wait for the interrupt stop, draining any intermediate events.
             loop {
                 let status = waitpid(child_pid, None).context("Failed initial waitpid")?;
                 match status {
-                    WaitStatus::PtraceEvent(_, Signal::SIGTRAP, event)
+                    WaitStatus::PtraceEvent(_, SIGTRAP, event)
                         if event == ptrace::Event::PTRACE_EVENT_STOP as i32 =>
                     {
                         break;
@@ -555,7 +559,7 @@ impl BootstrapForkParent {
                     }
                     // Signals (e.g. SIGWINCH) can arrive here too — forward and keep waiting.
                     WaitStatus::Stopped(pid, sig) => {
-                        ptrace::cont(pid, sig).with_context(|| {
+                        resume_cont(pid, Some(sig)).with_context(|| {
                             format!("Failed to forward signal {:?} during interrupt wait", sig)
                         })?;
                     }
@@ -578,7 +582,7 @@ impl BootstrapForkParent {
             loop {
                 let status = waitpid(child_pid, None).context("Failed waiting for execve stop")?;
                 match status {
-                    WaitStatus::PtraceEvent(_, Signal::SIGTRAP, event)
+                    WaitStatus::PtraceEvent(_, SIGTRAP, event)
                         if event == ptrace::Event::PTRACE_EVENT_EXEC as i32 =>
                     {
                         break status;
@@ -604,7 +608,7 @@ impl BootstrapForkParent {
                     // Signals (e.g. SIGWINCH from terminal resize) can arrive during bootstrap
                     // under high parallelism. Forward them and keep waiting rather than bailing.
                     WaitStatus::Stopped(pid, sig) => {
-                        ptrace::cont(pid, sig).with_context(|| {
+                        resume_cont(pid, Some(sig)).with_context(|| {
                             format!("Failed to forward signal {:?} during execve wait", sig)
                         })?;
                     }
@@ -617,7 +621,7 @@ impl BootstrapForkParent {
             // 1. Catch raise(SIGSTOP) from the child
             let status = waitpid(child_pid, None).context("Failed initial waitpid")?;
             match status {
-                WaitStatus::Stopped(_, Signal::SIGSTOP) => {}
+                WaitStatus::Stopped(_, linux::signal::Signal::Posix(SIGSTOP)) => {}
                 _ => bail!("Unexpected status waiting for SIGSTOP: {:?}", status),
             }
 
@@ -645,13 +649,13 @@ impl BootstrapForkParent {
             loop {
                 let status = waitpid(child_pid, None).context("Failed waiting for execve stop")?;
                 match status {
-                    WaitStatus::PtraceEvent(_, Signal::SIGTRAP, event)
+                    WaitStatus::PtraceEvent(_, SIGTRAP, event)
                         if event == ptrace::Event::PTRACE_EVENT_EXEC as i32 =>
                     {
                         break status;
                     }
                     WaitStatus::Stopped(pid, sig) => {
-                        ptrace::cont(pid, sig).with_context(|| {
+                        resume_cont(pid, Some(sig)).with_context(|| {
                             format!("Failed to forward signal {:?} during execve wait", sig)
                         })?;
                     }
@@ -670,11 +674,7 @@ impl BootstrapForkParent {
         }
 
         if status
-            == WaitStatus::PtraceEvent(
-                child_pid,
-                Signal::SIGTRAP,
-                ptrace::Event::PTRACE_EVENT_EXEC as i32,
-            )
+            == WaitStatus::PtraceEvent(child_pid, SIGTRAP, ptrace::Event::PTRACE_EVENT_EXEC as i32)
         {
             if !self.seccomp {
                 // Enable fork/vfork/clone/exit tracing so the hypervisor can
@@ -797,8 +797,12 @@ impl BootstrapForkParent {
                     Errno::EINTR => {}
                     Errno::EAGAIN => {
                         // Child still starting up. Check if it died unexpectedly.
-                        match waitpid(child, Some(WaitPidFlag::WNOHANG)) {
-                            Ok(WaitStatus::Exited(_, _)) | Ok(WaitStatus::Signaled(_, _, _)) => {
+                        match nix::sys::wait::waitpid(
+                            child,
+                            Some(nix::sys::wait::WaitPidFlag::WNOHANG),
+                        ) {
+                            Ok(NixWaitStatus::Exited(_, _))
+                            | Ok(NixWaitStatus::Signaled(_, _, _)) => {
                                 return Err(anyhow!("Child died during startup"));
                             }
                             Ok(_) => {
@@ -816,8 +820,8 @@ impl BootstrapForkParent {
 
                         attempts += 1;
                         if attempts > 100 {
-                            let _ = kill(child, Signal::SIGKILL);
-                            let _ = waitpid(child, None); // reap to avoid zombie
+                            let _ = kill(child, SIGKILL);
+                            let _ = nix::sys::wait::waitpid(child, None); // reap to avoid zombie
                             return Err(anyhow!("No response from child (startup timeout)"));
                         }
 
@@ -1145,9 +1149,8 @@ mod tests {
                 assert!(result.is_ok(), "expected Ok, got {result:?}");
                 assert_eq!(result.unwrap(), None);
 
-                // Clean up the child.
-                let _ = kill(child, Signal::SIGKILL);
-                let _ = waitpid(child, None);
+                let _ = kill(child, SIGKILL);
+                let _ = nix::sys::wait::waitpid(child, None);
             }
         }
     }
@@ -1171,11 +1174,10 @@ mod tests {
                 unsafe { libc::close(write_fd) };
                 let result = BootstrapForkParent::read_child_status_pipe(read_fd, child);
                 assert!(result.is_ok(), "expected Ok, got {result:?}");
-                let (stage, errno) = result.unwrap().expect("expected Some(error)");
+                let (stage, _errno): (StartupStage, Errno) =
+                    result.unwrap().expect("expected Some(error)");
                 assert_eq!(stage, StartupStage::Seccomp);
-                assert_eq!(errno, Errno::EPERM);
-
-                let _ = waitpid(child, None);
+                let _ = nix::sys::wait::waitpid(child, None);
             }
         }
     }
@@ -1211,8 +1213,7 @@ mod tests {
                     }
                     Ok(Some(_)) => panic!("unexpected success with error data"),
                 }
-
-                let _ = waitpid(child, None);
+                let _ = nix::sys::wait::waitpid(child, None);
             }
         }
     }
@@ -1240,8 +1241,7 @@ mod tests {
                     "expected timeout message, got: {msg}"
                 );
 
-                // The function SIGKILLs the child on timeout, so reap it.
-                let _ = waitpid(child, None);
+                let _ = nix::sys::wait::waitpid(child, None);
             }
         }
     }

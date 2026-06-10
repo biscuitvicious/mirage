@@ -5,7 +5,7 @@ use std::{
 
 use crate::registry::generated::Sysnr::*;
 use anyhow::Result;
-use nix::Result as NixResult;
+
 use tracing::{debug, warn};
 
 use crate::tracer::{thread::TracedThread, work_state::CurrentSyscall};
@@ -103,7 +103,7 @@ pub fn inode_rewrite_exit(thread: &mut TracedThread, syscall: &CurrentSyscall) {
     }
 }
 
-fn stat_exit(thread: &mut TracedThread, buf_ptr: u64) -> NixResult<()> {
+fn stat_exit(thread: &mut TracedThread, buf_ptr: u64) -> nix::Result<()> {
     let (dev_offset, ino_offset) = {
         let st: libc::stat = unsafe { mem::zeroed() };
         let base = &st as *const _ as usize;
@@ -127,7 +127,7 @@ fn stat_exit(thread: &mut TracedThread, buf_ptr: u64) -> NixResult<()> {
     Ok(())
 }
 
-fn statx_exit(thread: &mut TracedThread, buf_ptr: u64) -> NixResult<()> {
+fn statx_exit(thread: &mut TracedThread, buf_ptr: u64) -> nix::Result<()> {
     let dev_combined = thread.tracee.memory.read_word(buf_ptr + 144)?;
     let major = (dev_combined & 0xFFFFFFFF) as u32;
     let minor = (dev_combined >> 32) as u32;

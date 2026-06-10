@@ -1,6 +1,6 @@
 use anyhow::{Context, Result};
 use nix::errno::Errno;
-use tracing::trace;
+use tracing::{info, trace};
 
 use crate::{
     registry::generated::Sysnr,
@@ -203,6 +203,74 @@ pub fn setfsgid_entry(thread: &mut TracedThread, syscall: &mut CurrentSyscall) -
     Ok(())
 }
 
+/// Intercept setuid and update the virtual user identity.
+pub fn setuid_entry(thread: &mut TracedThread, syscall: &mut CurrentSyscall) -> Result<()> {
+    let new_uid = syscall.args[0] as u32;
+    let mut env = thread.env.borrow_mut();
+    let id = &mut env.virtual_identity;
+
+    let success = if id.euid == 0 {
+        // Privileged (simulated via virtual euid == 0): change real, effective, saved,
+        // and default UIDs
+        id.ruid = new_uid;
+        id.euid = new_uid;
+        id.suid = new_uid;
+        id.uid = new_uid;
+        true
+    } else if new_uid == id.ruid || new_uid == id.suid {
+        // Unprivileged: can only change effective UID to real or saved UID
+        id.euid = new_uid;
+        id.uid = new_uid;
+        true
+    } else {
+        false
+    };
+
+    let regs = thread.tracee.registers.load::<EntryStop>()?;
+    if success {
+        syscall.suppress(Ok(0), &regs)?;
+        info!(new_uid, "Accepted virtual setuid");
+    } else {
+        syscall.suppress(Err(Errno::EPERM), &regs)?;
+        info!(new_uid, "Rejected virtual setuid (EPERM)");
+    }
+    Ok(())
+}
+
+/// Intercept setgid and update the virtual group identity.
+pub fn setgid_entry(thread: &mut TracedThread, syscall: &mut CurrentSyscall) -> Result<()> {
+    let new_gid = syscall.args[0] as u32;
+    let mut env = thread.env.borrow_mut();
+    let id = &mut env.virtual_identity;
+
+    let success = if id.euid == 0 {
+        // Privileged (simulated via virtual euid == 0): change real, effective, saved,
+        // and default GIDs
+        id.rgid = new_gid;
+        id.egid = new_gid;
+        id.sgid = new_gid;
+        id.gid = new_gid;
+        true
+    } else if new_gid == id.rgid || new_gid == id.sgid {
+        // Unprivileged: can only change effective GID to real or saved GID
+        id.egid = new_gid;
+        id.gid = new_gid;
+        true
+    } else {
+        false
+    };
+
+    let regs = thread.tracee.registers.load::<EntryStop>()?;
+    if success {
+        syscall.suppress(Ok(0), &regs)?;
+        info!(new_gid, "Accepted virtual setgid");
+    } else {
+        syscall.suppress(Err(Errno::EPERM), &regs)?;
+        info!(new_gid, "Rejected virtual setgid (EPERM)");
+    }
+    Ok(())
+}
+
 pub fn uname_nodename_rewrite(thread: &mut TracedThread, syscall: &CurrentSyscall) -> Result<()> {
     let Ok(_) = syscall.result else {
         return Ok(());
@@ -223,5 +291,219 @@ pub fn uname_nodename_rewrite(thread: &mut TracedThread, syscall: &CurrentSyscal
         .write_string(nodename_addr, VIRTUAL_HOSTNAME)
         .with_context(|| format!("UNAME: Failed to write nodename at {:#x}", nodename_addr))?;
 
+    Ok(())
+}
+
+/// Intercept setresuid and update the virtual user identity.
+pub fn setresuid_entry(thread: &mut TracedThread, syscall: &mut CurrentSyscall) -> Result<()> {
+    let ruid_arg = syscall.args[0] as i32;
+    let euid_arg = syscall.args[1] as i32;
+    let suid_arg = syscall.args[2] as i32;
+
+    let mut env = thread.env.borrow_mut();
+    let id = &mut env.virtual_identity;
+
+    let mut success = true;
+
+    // Helper to check if a value is valid for setresuid/setresgid
+    // An unprivileged process can only set its UIDs to one of:
+    // the current real UID, the current effective UID, or the current saved UID.
+    let is_valid = |val: u32, id: &crate::tracer::process_env::VirtualIdentity| {
+        id.euid == 0 || val == id.ruid || val == id.euid || val == id.suid
+    };
+
+    if ruid_arg != -1 && !is_valid(ruid_arg as u32, id) {
+        success = false;
+    }
+    if euid_arg != -1 && !is_valid(euid_arg as u32, id) {
+        success = false;
+    }
+    if suid_arg != -1 && !is_valid(suid_arg as u32, id) {
+        success = false;
+    }
+
+    let regs = thread.tracee.registers.load::<EntryStop>()?;
+    if success {
+        if ruid_arg != -1 {
+            id.ruid = ruid_arg as u32;
+            id.uid = ruid_arg as u32;
+        }
+        if euid_arg != -1 {
+            id.euid = euid_arg as u32;
+        }
+        if suid_arg != -1 {
+            id.suid = suid_arg as u32;
+        }
+        syscall.suppress(Ok(0), &regs)?;
+        trace!(ruid_arg, euid_arg, suid_arg, "Accepted virtual setresuid");
+    } else {
+        syscall.suppress(Err(Errno::EPERM), &regs)?;
+        trace!(
+            ruid_arg,
+            euid_arg, suid_arg, "Rejected virtual setresuid (EPERM)"
+        );
+    }
+    Ok(())
+}
+
+/// Intercept setresgid and update the virtual group identity.
+pub fn setresgid_entry(thread: &mut TracedThread, syscall: &mut CurrentSyscall) -> Result<()> {
+    let rgid_arg = syscall.args[0] as i32;
+    let egid_arg = syscall.args[1] as i32;
+    let sgid_arg = syscall.args[2] as i32;
+
+    let mut env = thread.env.borrow_mut();
+    let id = &mut env.virtual_identity;
+
+    let mut success = true;
+
+    // Helper to check if a value is valid for setresgid
+    // An unprivileged process can only set its GIDs to one of:
+    // the current real GID, the current effective GID, or the current saved GID.
+    let is_valid = |val: u32, id: &crate::tracer::process_env::VirtualIdentity| {
+        id.euid == 0 || val == id.rgid || val == id.egid || val == id.sgid
+    };
+
+    if rgid_arg != -1 && !is_valid(rgid_arg as u32, id) {
+        success = false;
+    }
+    if egid_arg != -1 && !is_valid(egid_arg as u32, id) {
+        success = false;
+    }
+    if sgid_arg != -1 && !is_valid(sgid_arg as u32, id) {
+        success = false;
+    }
+
+    let regs = thread.tracee.registers.load::<EntryStop>()?;
+    if success {
+        if rgid_arg != -1 {
+            id.rgid = rgid_arg as u32;
+            id.gid = rgid_arg as u32;
+        }
+        if egid_arg != -1 {
+            id.egid = egid_arg as u32;
+        }
+        if sgid_arg != -1 {
+            id.sgid = sgid_arg as u32;
+        }
+        syscall.suppress(Ok(0), &regs)?;
+        trace!(rgid_arg, egid_arg, sgid_arg, "Accepted virtual setresgid");
+    } else {
+        syscall.suppress(Err(Errno::EPERM), &regs)?;
+        trace!(
+            rgid_arg,
+            egid_arg, sgid_arg, "Rejected virtual setresgid (EPERM)"
+        );
+    }
+    Ok(())
+}
+
+/// Intercept setreuid and update the virtual user identity.
+pub fn setreuid_entry(thread: &mut TracedThread, syscall: &mut CurrentSyscall) -> Result<()> {
+    let ruid_arg = syscall.args[0] as i32;
+    let euid_arg = syscall.args[1] as i32;
+
+    let mut env = thread.env.borrow_mut();
+    let id = &mut env.virtual_identity;
+
+    let mut success = true;
+
+    // Unprivileged processes may only set the effective user ID to the real user ID
+    // or the effective user ID, or the saved user ID.
+    // Unprivileged processes may only set the real user ID to the real user ID
+    // or the effective user ID.
+    if ruid_arg != -1 && id.euid != 0 && (ruid_arg as u32 != id.ruid && ruid_arg as u32 != id.euid)
+    {
+        success = false;
+    }
+    if euid_arg != -1
+        && id.euid != 0
+        && (euid_arg as u32 != id.ruid && euid_arg as u32 != id.euid && euid_arg as u32 != id.suid)
+    {
+        success = false;
+    }
+
+    let regs = thread.tracee.registers.load::<EntryStop>()?;
+    if success {
+        let prev_ruid = id.ruid;
+        let mut changed_ruid = false;
+
+        if ruid_arg != -1 {
+            id.ruid = ruid_arg as u32;
+            id.uid = ruid_arg as u32;
+            changed_ruid = true;
+        }
+        if euid_arg != -1 {
+            id.euid = euid_arg as u32;
+        }
+
+        // If the real user ID is set, or the effective user ID is set to a value
+        // not equal to the previous real user ID, the saved set-user-ID will be
+        // set to the new effective user ID.
+        if changed_ruid || (euid_arg != -1 && euid_arg as u32 != prev_ruid) {
+            id.suid = id.euid;
+        }
+
+        syscall.suppress(Ok(0), &regs)?;
+        trace!(ruid_arg, euid_arg, "Accepted virtual setreuid");
+    } else {
+        syscall.suppress(Err(Errno::EPERM), &regs)?;
+        trace!(ruid_arg, euid_arg, "Rejected virtual setreuid (EPERM)");
+    }
+    Ok(())
+}
+
+/// Intercept setregid and update the virtual group identity.
+pub fn setregid_entry(thread: &mut TracedThread, syscall: &mut CurrentSyscall) -> Result<()> {
+    let rgid_arg = syscall.args[0] as i32;
+    let egid_arg = syscall.args[1] as i32;
+
+    let mut env = thread.env.borrow_mut();
+    let id = &mut env.virtual_identity;
+
+    let mut success = true;
+
+    // Unprivileged processes may only set the effective group ID to the real group
+    // ID or the effective group ID, or the saved group ID.
+    // Unprivileged processes may only set the real group ID to the real group ID
+    // or the effective group ID.
+    if rgid_arg != -1 && id.euid != 0 && (rgid_arg as u32 != id.rgid && rgid_arg as u32 != id.egid)
+    {
+        success = false;
+    }
+    if egid_arg != -1
+        && id.euid != 0
+        && (egid_arg as u32 != id.rgid && egid_arg as u32 != id.egid && egid_arg as u32 != id.sgid)
+    {
+        success = false;
+    }
+
+    let regs = thread.tracee.registers.load::<EntryStop>()?;
+    if success {
+        let prev_rgid = id.rgid;
+        let mut changed_rgid = false;
+
+        if rgid_arg != -1 {
+            id.rgid = rgid_arg as u32;
+            id.gid = rgid_arg as u32;
+            changed_rgid = true;
+        }
+        if egid_arg != -1 {
+            id.egid = egid_arg as u32;
+        }
+
+        // If the real group ID is set, or the effective group ID is set to a value
+        // not equal to the previous real group ID, the saved set-group-ID will be
+        // set to the new effective group ID.
+        if changed_rgid || (egid_arg != -1 && egid_arg as u32 != prev_rgid) {
+            id.sgid = id.egid;
+        }
+
+        syscall.suppress(Ok(0), &regs)?;
+        trace!(rgid_arg, egid_arg, "Accepted virtual setregid");
+    } else {
+        syscall.suppress(Err(Errno::EPERM), &regs)?;
+        trace!(rgid_arg, egid_arg, "Rejected virtual setregid (EPERM)");
+    }
     Ok(())
 }

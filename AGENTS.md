@@ -77,6 +77,7 @@ src/main.rs → src/app.rs (CLI)
 
 ```
 mirage/              # main crate (binary)
+linux/               # low-level Linux/ptrace/signal utilities
 util/                # shared utilities (fmt, fs, mem)
 test-harness/
   gauntlet/          # test harness

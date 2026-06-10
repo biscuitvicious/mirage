@@ -2,8 +2,9 @@ use std::{cell::RefCell, fmt::Debug, sync::Arc, time::Instant};
 
 use crate::registry::generated::{Sysnr, Sysnr::*};
 use anyhow::{Context, Result, anyhow, bail};
+use linux::ptrace::{listen, resume_cont, resume_syscall};
 use nix::{
-    sys::{ptrace, signal::Signal},
+    sys::signal::Signal::{self as NixSignal, SIGCONT, SIGSTOP, SIGTRAP},
     unistd::Pid,
 };
 use tracing::{Level, debug, debug_span, field::Empty, instrument, trace, warn};
@@ -19,7 +20,6 @@ use crate::{
 use super::{
     ThreadAction,
     process_env::ProcessEnvironment,
-    ptrace_ext,
     stats::ProgramStats,
     vfs::{VFS, VfsRef},
     work_state::{CurrentSyscall, WorkState},
@@ -117,7 +117,7 @@ impl TracedThread {
         let pending_signal = self.work.pending.signals.pop_front();
 
         if !seccomp_mode {
-            return ptrace::syscall(self.pid, pending_signal).with_context(|| {
+            return resume_syscall(self.pid, pending_signal).with_context(|| {
                 format!(
                     "Failed to resume {:?} with PTRACE_SYSCALL (signal delivery: {:?})",
                     self.pid, pending_signal
@@ -126,7 +126,7 @@ impl TracedThread {
         }
 
         if self.work.current_syscall.is_some() || self.work.pending.mmap_injection.is_some() {
-            return ptrace::syscall(self.pid, pending_signal).with_context(|| {
+            return resume_syscall(self.pid, pending_signal).with_context(|| {
                 format!(
                     "Failed to resume {:?} with PTRACE_SYSCALL (signal delivery: {:?})",
                     self.pid, pending_signal
@@ -135,11 +135,11 @@ impl TracedThread {
         }
 
         if pending_signal.is_none() && self.work.in_group_stop {
-            return ptrace_ext::listen(self.pid, None)
+            return listen(self.pid, None)
                 .with_context(|| format!("Failed to PTRACE_LISTEN {:?}", self.pid));
         }
 
-        ptrace::cont(self.pid, pending_signal).with_context(|| {
+        resume_cont(self.pid, pending_signal).with_context(|| {
             format!(
                 "Failed to resume {:?} with PTRACE_CONT (signal delivery: {:?})",
                 self.pid, pending_signal
@@ -272,33 +272,38 @@ impl TracedThread {
         Ok(ThreadAction::Resume)
     }
 
+    /// Handle a `PTRACE_EVENT_STOP` stop.
+    ///
+    /// `signal` here comes from the `PtraceEvent` wait status, which always
+    /// carries a `nix::Signal` (SIGTRAP for group-stops).  We convert to our
+    /// `Signal` type before queuing so downstream code is uniform.
     #[instrument(level = Level::TRACE, skip(self, seccomp_mode), fields(%self.pid), err)]
     pub fn handle_stop_event_stop(
         &mut self,
-        signal: Signal,
+        signal: NixSignal,
         seccomp_mode: bool,
     ) -> Result<ThreadAction> {
-        if signal == Signal::SIGTRAP {
+        if signal == SIGTRAP {
             trace!("Swallowing ptrace-internal SIGTRAP");
             return Ok(ThreadAction::Resume);
         }
 
-        if signal == Signal::SIGCONT {
+        if signal == SIGCONT {
             self.work.in_group_stop = false;
             debug!("Tracee received SIGCONT, leaving group-stop");
-            return Ok(ThreadAction::Signal(signal));
+            return Ok(ThreadAction::Signal(signal.into()));
         }
 
-        if signal == Signal::SIGSTOP && self.work.pending.sigstop_suppression {
+        if signal == SIGSTOP && self.work.pending.sigstop_suppression {
             debug!("Suppressing initial kernel SIGSTOP for new fork/clone child");
             self.work.pending.sigstop_suppression = false;
             return Ok(ThreadAction::Resume);
         }
 
-        let process_retention = if signal == Signal::SIGSTOP {
+        let process_retention = if signal == SIGSTOP {
             ThreadAction::Resume
         } else {
-            ThreadAction::Signal(signal)
+            ThreadAction::Signal(signal.into())
         };
 
         if seccomp_mode {

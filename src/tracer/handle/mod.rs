@@ -59,38 +59,25 @@ pub fn syscall_entry_stop(thread: &mut TracedThread, syscall: &mut CurrentSyscal
     match nr {
         clone => identity::capture_clone_flags(thread, syscall),
         exit_group => identity::capture_exit_status(thread, syscall),
-        setuid | setgid => return suppress(thread, syscall, Ok(0)),
+        setuid => return identity::setuid_entry(thread, syscall),
+        setgid => return identity::setgid_entry(thread, syscall),
+        setreuid => return identity::setreuid_entry(thread, syscall),
+        setregid => return identity::setregid_entry(thread, syscall),
+        setresuid => return identity::setresuid_entry(thread, syscall),
+        setresgid => return identity::setresgid_entry(thread, syscall),
         mount | umount2 => return suppress(thread, syscall, Err(nix::errno::Errno::EPERM)),
         getuid | geteuid | getgid | getegid => {
             return identity::get_identity_entry(thread, syscall);
         }
-        getresuid => {
-            return identity::getresuid_entry(thread, syscall);
-        }
-        getresgid => {
-            return identity::getresgid_entry(thread, syscall);
-        }
-        getgroups => {
-            return identity::getgroups_entry(thread, syscall);
-        }
-        setgroups => {
-            return identity::setgroups_entry(thread, syscall);
-        }
-        setfsuid => {
-            return identity::setfsuid_entry(thread, syscall);
-        }
-        setfsgid => {
-            return identity::setfsgid_entry(thread, syscall);
-        }
-        getrlimit => {
-            return resource::getrlimit_entry(thread, syscall);
-        }
-        setrlimit => {
-            return resource::setrlimit_entry(thread, syscall);
-        }
-        prlimit64 => {
-            return resource::prlimit64_entry(thread, syscall);
-        }
+        getresuid => return identity::getresuid_entry(thread, syscall),
+        getresgid => return identity::getresgid_entry(thread, syscall),
+        getgroups => return identity::getgroups_entry(thread, syscall),
+        setgroups => return identity::setgroups_entry(thread, syscall),
+        setfsuid => return identity::setfsuid_entry(thread, syscall),
+        setfsgid => return identity::setfsgid_entry(thread, syscall),
+        getrlimit => return resource::getrlimit_entry(thread, syscall),
+        setrlimit => return resource::setrlimit_entry(thread, syscall),
+        prlimit64 => return resource::prlimit64_entry(thread, syscall),
         execve | execveat => {
             let regs = thread.tracee.registers.load::<EntryStop>()?;
             return execve::entry_stop(thread, syscall, &regs);

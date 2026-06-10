@@ -3884,6 +3884,47 @@ fn test_identity_getgroups(#[case] gauntlet: Gauntlet) -> Result<()> {
     Ok(())
 }
 
+/// Verifies that a virtual root process can drop privileges using setuid and
+/// setgid, and future getuid/geteuid/getgid/getegid calls reflect the new
+/// values.
+#[apply(gauntlet_test)]
+fn test_identity_setuid_setgid_privileged(#[case] gauntlet: Gauntlet) -> Result<()> {
+    let runner = gauntlet.runner();
+
+    runner
+        .scout("setuid".args())
+        .uid(0)
+        .gid(0)
+        .ok()
+        .stdout(|o| {
+            o.contains("ok:")
+                .contains("init_uid=0")
+                .contains("init_gid=0")
+                .contains("new_uid=9999")
+                .contains("new_euid=9999")
+                .contains("new_gid=8888")
+                .contains("new_egid=8888")
+        });
+
+    Ok(())
+}
+
+/// Verifies that a virtual unprivileged process cannot set its UID to an
+/// arbitrary value, returning EPERM.
+#[apply(gauntlet_test)]
+fn test_identity_setuid_setgid_unprivileged(#[case] gauntlet: Gauntlet) -> Result<()> {
+    let runner = gauntlet.runner();
+
+    runner
+        .scout("setuid".args())
+        .uid(1000)
+        .gid(1000)
+        .exit(libc::EPERM)
+        .stdout(|o| o.contains("setuid(9999) failed"));
+
+    Ok(())
+}
+
 #[apply(gauntlet_test)]
 fn test_copy_up_preserves_metadata(#[case] gauntlet: Gauntlet) -> Result<()> {
     let gauntlet = gauntlet.with_basic_tmp_overlay_mount("/work", |overlay| {

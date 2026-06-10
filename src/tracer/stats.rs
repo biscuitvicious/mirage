@@ -6,7 +6,7 @@ use std::{
 };
 
 use crate::registry::generated::Sysnr;
-use nix::sys::wait::WaitStatus;
+use linux::ptrace::WaitStatus;
 use tracing::{info, warn};
 
 #[derive(Clone, Debug)]

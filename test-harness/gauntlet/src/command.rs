@@ -269,7 +269,7 @@ impl Command {
             .stderr_file(stderr_write)
             .unchecked()
             .start()
-            .with_context(|| format!("Failed to start {}", bin.display()))
+            .with_context(|| format!("Failed to start mirage: {:?}", bin))
             .unwrap();
 
         let (tx, rx) = mpsc::channel::<(StreamType, Vec<u8>)>();

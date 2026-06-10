@@ -26,6 +26,7 @@ pub mod openat;
 pub mod openat2;
 pub mod rename;
 pub mod rlimit;
+pub mod setuid;
 pub mod sleep;
 pub mod truncate;
 pub mod umount;
@@ -153,6 +154,9 @@ pub enum Routine {
     /// Get the process ID using getpid(2).
     #[command(before_help = "Routine: getpid")]
     Getpid,
+    /// Test setuid/setgid and getuid/getgid mutability.
+    #[command(before_help = "Routine: setuid")]
+    Setuid,
     /// Read a file in a tight loop, hammering open/read/close syscalls.
     #[command(before_help = "Routine: io_loop")]
     IoLoop {
@@ -331,6 +335,7 @@ impl Display for Routine {
             }
             Self::Fstat { path } => write!(f, "fstat {}", path.display()),
             Self::Getpid => write!(f, "getpid"),
+            Self::Setuid => write!(f, "setuid"),
             Self::IoLoop {
                 path,
                 iterations,
@@ -436,6 +441,7 @@ impl Routine {
             }
             Self::Fstat { path } => fstat::run(path, thread_name, logger).await,
             Self::Getpid => getpid::run(thread_name, logger).await,
+            Self::Setuid => setuid::run(thread_name, logger).await,
             Self::IoLoop {
                 path,
                 iterations,

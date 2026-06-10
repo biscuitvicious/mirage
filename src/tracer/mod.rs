@@ -1,11 +1,10 @@
-use nix::sys::signal::Signal;
+use linux::signal::Signal;
 
 pub mod bootstrap;
 pub mod handle;
 pub mod hypervisor;
 pub mod memory;
 pub mod process_env;
-pub mod ptrace_ext;
 pub mod seccomp;
 pub mod stats;
 pub mod thread;

@@ -4,10 +4,10 @@ use std::{
     path::PathBuf,
 };
 
-use nix::sys::signal::Signal;
 use tempfile::TempPath;
 use tracing::{Level, instrument};
 
+use linux::signal::Signal;
 use util::fmt::Hex;
 
 use crate::tracee::{

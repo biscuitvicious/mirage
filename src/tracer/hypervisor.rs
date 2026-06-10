@@ -6,12 +6,17 @@ use std::{
     time::Instant,
 };
 
+use ::nix as real_nix;
 use anyhow::bail;
-use nix::{
+use linux::signal::Signal;
+use nix;
+use real_nix::{
     sys::{
-        ptrace::{self},
-        signal::{Signal, kill},
-        wait::{WaitStatus, waitpid},
+        ptrace,
+        signal::{
+            Signal::{SIGKILL, SIGSTOP, SIGSYS, SIGTRAP},
+            kill,
+        },
     },
     unistd::Pid,
 };
@@ -29,6 +34,7 @@ use super::{
     thread::TracedThread,
     vfs::{VFS, VfsRef},
 };
+use linux::ptrace::{WaitStatus, wait};
 
 // ==========================================
 // Hypervisor
@@ -106,7 +112,7 @@ impl Hypervisor {
             let _ = span.enter();
 
             let wait_start = Instant::now();
-            let wait_status = match waitpid(None, None) {
+            let wait_status = match wait() {
                 Ok(s) => s,
                 Err(nix::Error::ECHILD) => {
                     debug!("No children left (ECHILD). Exiting.");
@@ -134,7 +140,7 @@ impl Hypervisor {
                         self.root_exit_code.get_or_insert(code);
                     }
                     WaitStatus::Signaled(_, sig, _) => {
-                        self.root_exit_code.get_or_insert(128 + sig as i32);
+                        self.root_exit_code.get_or_insert(128 + sig.raw());
                     }
                     _ => {}
                 }
@@ -207,7 +213,7 @@ impl Hypervisor {
                         } else {
                             error!(error = ?e, "Failed to resume process. Force-resuming with SIGKILL.");
                             // ptrace::cont delivers the signal AND resumes execution
-                            if let Err(e) = ptrace::cont(pid, Signal::SIGKILL) {
+                            if let Err(e) = ptrace::cont(pid, SIGKILL) {
                                 warn!("Failed to deliver SIGKILL to {}: {}", pid, e);
                             }
                         }
@@ -265,7 +271,7 @@ impl Hypervisor {
 
                 // Deliver SIGKILL to the entire process/thread group
                 let tgid_pid = Pid::from_raw(thread.tgid);
-                if let Err(e) = kill(tgid_pid, Signal::SIGKILL) {
+                if let Err(e) = kill(tgid_pid, SIGKILL) {
                     warn!("Failed to deliver SIGKILL to TGID {}: {}", thread.tgid, e);
                 }
 
@@ -357,7 +363,7 @@ impl Hypervisor {
                 }
             }
 
-            WaitStatus::Stopped(_, Signal::SIGSYS) => {
+            WaitStatus::Stopped(_, Signal::Posix(SIGSYS)) => {
                 // SIGSYS is raised by seccomp-bpf when a syscall is blocked. Mirage handles
                 // seccomp internally (via PTRACE_O_TRACESECCOMP events and syscall
                 // suppression), so the SIGSYS stop itself is purely an internal ptrace
@@ -366,12 +372,12 @@ impl Hypervisor {
                 Ok(ThreadAction::Resume)
             }
 
-            WaitStatus::Stopped(_, Signal::SIGTRAP) => {
+            WaitStatus::Stopped(_, Signal::Posix(SIGTRAP)) => {
                 // Internal ptrace stop
                 Ok(ThreadAction::Resume)
             }
 
-            WaitStatus::Stopped(_, Signal::SIGSTOP) => {
+            WaitStatus::Stopped(_, Signal::Posix(SIGSTOP)) => {
                 if thread.work.pending.sigstop_suppression {
                     // This is the initial stop after a fork/clone, which must be swallowed.
                     // The parent process (e.g. the shell) should not see this, otherwise it
@@ -381,7 +387,11 @@ impl Hypervisor {
                 } else {
                     // External SIGSTOP (e.g., kill -STOP, Ctrl+Z) — forward to tracee.
                     debug!("Forwarding external SIGSTOP to tracee");
-                    thread.work.pending.signals.push_back(Signal::SIGSTOP);
+                    thread
+                        .work
+                        .pending
+                        .signals
+                        .push_back(Signal::Posix(SIGSTOP));
                 }
                 Ok(ThreadAction::Resume)
             }
@@ -390,6 +400,7 @@ impl Hypervisor {
                 // Only queue signals that are NOT internal ptrace stops.
                 // SIGTRAP (handled above) is internal. SIGSTOP is now handled
                 // conditionally by its own arm above.
+                // This arm now also correctly handles real-time signals (Signal::Realtime).
                 debug!(?sig, "Queueing external signal for injection");
                 thread.work.pending.signals.push_back(sig);
 

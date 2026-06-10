@@ -132,6 +132,12 @@ pub const SECCOMP_TRACE_SYSCALLS: &[Sysnr] = &[
     Sysnr::setfsgid,    // filesystem gid (virtualization)
     Sysnr::setfsuid,    // filesystem uid (virtualization)
     Sysnr::setgroups,   // group list (virtualization)
+    Sysnr::setuid,      // user identity modification (virtualization)
+    Sysnr::setgid,      // group identity modification (virtualization)
+    Sysnr::setreuid,    // user identity modification (virtualization)
+    Sysnr::setregid,    // group identity modification (virtualization)
+    Sysnr::setresuid,   // user identity modification (virtualization)
+    Sysnr::setresgid,   // group identity modification (virtualization)
     Sysnr::setrlimit,   // resource limit modification
     Sysnr::prlimit64,   // flexible resource limit query/modification
     Sysnr::lstat,       // stat without symlink follow
@@ -192,6 +198,22 @@ pub const SECCOMP_TRACE_SYSCALLS: &[Sysnr] = &[
     Sysnr::prlimit64,   // flexible resource limit query/modification
     Sysnr::getcwd,      // get working directory (path rewrite)
     Sysnr::getdents64,  // directory listing (VFS entry merging)
+    Sysnr::getuid,      // user identity (virtualization)
+    Sysnr::geteuid,     // effective user identity (virtualization)
+    Sysnr::getgid,      // group identity (virtualization)
+    Sysnr::getegid,     // effective group identity (virtualization)
+    Sysnr::getresuid,   // real/effective/saved uid (virtualization)
+    Sysnr::getresgid,   // real/effective/saved gid (virtualization)
+    Sysnr::getgroups,   // group list (virtualization)
+    Sysnr::setgroups,   // group list (virtualization)
+    Sysnr::setfsuid,    // filesystem uid (virtualization)
+    Sysnr::setfsgid,    // filesystem gid (virtualization)
+    Sysnr::setuid,      // user identity modification (virtualization)
+    Sysnr::setgid,      // group identity modification (virtualization)
+    Sysnr::setreuid,    // user identity modification (virtualization)
+    Sysnr::setregid,    // group identity modification (virtualization)
+    Sysnr::setresuid,   // user identity modification (virtualization)
+    Sysnr::setresgid,   // group identity modification (virtualization)
     Sysnr::mkdirat,     // directory creation (dirfd variant)
     Sysnr::mount,       // filesystem mounting
     Sysnr::openat,      // file open (path rewrite)
@@ -271,11 +293,6 @@ pub fn bpf_program() -> Vec<sock_filter> {
         jeq(AUDIT_ARCH, 1, 0),
         ret_val(SECCOMP_RET_ALLOW),
         ld_abs(OFF_NR),
-        // Mock syscalls: setuid/setgid → ERRNO(0).
-        jeq(setuid.id() as u32, 0, 1),
-        ret_errno(0),
-        jeq(setgid.id() as u32, 0, 1),
-        ret_errno(0),
         // Suppression: mount/umount2 → EPERM.
         jeq(mount.id() as u32, 0, 1),
         ret_errno(EPERM),
@@ -301,10 +318,6 @@ pub fn bpf_program() -> Vec<sock_filter> {
         jeq(AUDIT_ARCH, 1, 0),
         ret_val(SECCOMP_RET_ALLOW),
         ld_abs(OFF_NR),
-        jeq(setuid.id() as u32, 0, 1),
-        ret_errno(0),
-        jeq(setgid.id() as u32, 0, 1),
-        ret_errno(0),
         // Suppression: mount/umount2 → EPERM.
         jeq(mount.id() as u32, 0, 1),
         ret_errno(EPERM),
@@ -457,9 +470,13 @@ mod tests {
             .iter()
             .filter(|i| i.code == (BPF_RET | BPF_K) as u16 && i.k == SECCOMP_RET_ALLOW)
             .count();
+        // Match any ERRNO-class instruction (high 16 bits == SECCOMP_RET_ERRNO),
+        // regardless of the errno value encoded in the low 16 bits.
         let errno_count = prog
             .iter()
-            .filter(|i| i.code == (BPF_RET | BPF_K) as u16 && i.k == SECCOMP_RET_ERRNO)
+            .filter(|i| {
+                i.code == (BPF_RET | BPF_K) as u16 && (i.k & 0xFFFF0000) == SECCOMP_RET_ERRNO
+            })
             .count();
         assert!(
             trace_count > 10,
@@ -472,7 +489,8 @@ mod tests {
         );
         assert!(
             errno_count >= 1,
-            "BPF program should have at least one ERRNO instruction"
+            "BPF program should have at least one ERRNO instruction (got {})",
+            errno_count
         );
     }
 
@@ -519,8 +537,11 @@ mod tests {
     #[test]
     fn test_simulate_mock_syscall_returns_errno() {
         use crate::registry::generated::Sysnr::*;
-        assert_eq!(simulate(setuid.id() as u32), SECCOMP_RET_ERRNO);
-        assert_eq!(simulate(setgid.id() as u32), SECCOMP_RET_ERRNO);
+        // setuid/setgid are handled via ptrace (they update virtual identity state),
+        // so the BPF program routes them to TRACE, not ERRNO.
+        assert_eq!(simulate(setuid.id() as u32), SECCOMP_RET_TRACE);
+        assert_eq!(simulate(setgid.id() as u32), SECCOMP_RET_TRACE);
+        // mount/umount2 are rejected at BPF level with EPERM.
         assert_eq!(simulate(mount.id() as u32), SECCOMP_RET_ERRNO | EPERM);
         assert_eq!(simulate(umount2.id() as u32), SECCOMP_RET_ERRNO | EPERM);
     }

@@ -39,7 +39,7 @@ tracer/
 | Add syscall handler | `handle/` + `hypervisor.rs` dispatch | One module per domain. Free functions taking `&mut TracedThread`. |
 | Fix path resolution | `vfs/resolve.rs`, `vfs/mod.rs` | Check `AutoResolvePath` config first. |
 | Fix CoW / overlay | `vfs/ops.rs` | Atomic copy-up via staging + rename. Opaque dirs via `.wh..wh..opq`. |
-| Fix seccomp filter | `seccomp.rs` | BPF generation. `setuid`/`setgid` mocked to `getpid`. |
+| Fix seccomp filter | `seccomp.rs` | BPF generation. `setuid`/`setgid`/`setresuid`/etc virtualized/mocked. |
 | Fix bootstrap hang | `bootstrap.rs` | Check sync pipe, seize options, execve stop. |
 | Add readdir support | `vfs/readdir.rs` | Sessions keyed by `(tgid, fd)` with LRU inode remapping. |
 | Fix magic link / proc fd exec | `handle/proc_fd.rs` | Tiered strategy: AT_EMPTY_PATH → pidfd_getfd → readlink. See `doc/Magic Link.md`. |
