@@ -1,4 +1,4 @@
-use std::{fs::write, path::Path};
+use std::fs::write;
 
 use gauntlet::*;
 use rstest::rstest;
@@ -10,7 +10,8 @@ define_gauntlet_test_template!();
 #[apply(gauntlet_test)]
 #[ignore = "benchmark"]
 fn test_tar_stress(#[case] gauntlet: Gauntlet) -> anyhow::Result<()> {
-    let alpine_tar = Path::new(gauntlet::alpine::ALPINE_TAR_PATH);
+    let alpine_tar = gauntlet.env.alpine.tar_path();
+
     assert!(alpine_tar.exists());
 
     const TAR_GUEST_PATH: &str = "/.mirage/alpine.tar.gz";

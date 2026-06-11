@@ -1,7 +1,4 @@
-use std::{
-    fs::{self, create_dir, write},
-    path::Path,
-};
+use std::fs::{self, create_dir, write};
 
 use anyhow::Result;
 use rstest::rstest;
@@ -99,7 +96,7 @@ fn test_build_simulation(#[case] gauntlet: Gauntlet) -> Result<()> {
 fn test_tar_roundtrip_analysis(#[case] gauntlet: Gauntlet) -> Result<()> {
     gauntlet
         .with_basic_tmp_overlay_mount("/work", |overlay| {
-            fs::copy(alpine::ALPINE_TAR_PATH, overlay.upper("alpine.tar.gz"))?;
+            fs::copy(gauntlet.env.alpine.tar_path(), overlay.upper("alpine.tar.gz"))?;
             Ok(())
         })
         .runner()
@@ -285,7 +282,7 @@ EOF
 
 #[apply(alpine_test)]
 fn test_tar_roundtrip(#[case] gauntlet: Gauntlet) -> anyhow::Result<()> {
-    let alpine_tar = Path::new(gauntlet::alpine::ALPINE_TAR_PATH);
+    let alpine_tar = gauntlet.env.alpine.tar_path();
     assert!(alpine_tar.exists());
 
     const TAR_GUEST_PATH: &str = "/.mirage/alpine.tar.gz";
