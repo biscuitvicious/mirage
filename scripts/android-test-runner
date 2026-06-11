@@ -1,8 +1,9 @@
 #!/bin/bash
-# Android Test Helper — Cargo custom runner for remote e2e testing.
+# Android Test Runner — Cargo custom runner for remote e2e testing.
 #
 # Usage (called by Cargo):
-#   android-test-helper.sh <test-binary> [test-args...]
+#   android-test-runner <test-binary> [test-args...]
+
 #
 # Strategy: copy artifacts to the remote host via scp, then run adb
 # from the remote host via SSH. This avoids emulator auth issues

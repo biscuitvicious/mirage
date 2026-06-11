@@ -3,7 +3,7 @@
 > Common tasks and test procedures. For code conventions see
 > [DEV_GUIDELINES.md](DEV_GUIDELINES.md).
 
-## check_all_the_things.sh
+## scripts/check-all-the-things
 
 The main CI script. Run without arguments during active coding; use `--pre-commit`
 for a thorough pass before committing.
@@ -23,13 +23,13 @@ for a thorough pass before committing.
 
 ```bash
 # Fast loop for active coding / review
-./check_all_the_things.sh
+./scripts/check-all-the-things
 
 # Thorough pass before commit
-./check_all_the_things.sh --pre-commit
+./scripts/check-all-the-things --pre-commit
 
 # Lint/format only
-./check_all_the_things.sh --no-build
+./scripts/check-all-the-things --no-build
 
 # Quick unit tests
 cargo test --workspace --lib

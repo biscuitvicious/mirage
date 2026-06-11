@@ -759,7 +759,7 @@ use `Cell` or `RefCell` for interior mutability. Single-threaded, no contention.
   - Updated code examples
 - Update `test-harness/gauntlet/src/lib.rs` public exports
 - Review remaining `FIXME` comments in gauntlet source
-- Run full `./check_all_the_things.sh`
+- Run full `./scripts/check-all-the-things`
 
 **Commit**: `Update documentation and clean up after gauntlet redesign`
 

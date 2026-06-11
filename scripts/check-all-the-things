@@ -183,3 +183,9 @@ fi
 # All clear!
 echo
 echo "-----{ DONE: ALL CLEAR! }-----"
+
+if [[ "$pre_commit" != "true" ]]; then
+    echo
+    echo "Tip: Run with --pre-commit to exercise the complete test suite when ready to do full validation."
+fi
+

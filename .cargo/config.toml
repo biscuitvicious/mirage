@@ -24,16 +24,17 @@ RUST_TEST_THREADS = "1"
 [target.aarch64-unknown-linux-musl]
 linker = "aarch64-linux-gnu-gcc"
 rustflags = ["-C", "target-feature=+crt-static", "--cfg", 'remote_exec="adb"']
-runner = ["sh", "-c", 'BIN=${1##*/}; if [ -n "$MIRAGE_REMOTE_HOST" ] && [ ! "${BIN#e2e-}" = "$BIN" ]; then $CARGO_WORKSPACE_DIR/scripts/android-test-helper.sh "$@"; else qemu-aarch64-static "$@"; fi', "--"]
+runner = ["sh", "-c", 'BIN=${1##*/}; if [ -n "$MIRAGE_REMOTE_HOST" ] && [ ! "${BIN#e2e-}" = "$BIN" ]; then $CARGO_WORKSPACE_DIR/scripts/android-test-runner "$@"; else qemu-aarch64-static "$@"; fi', "--"]
 
 [target.aarch64-linux-android]
 # Linker is provided via CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER in the environment
 # to keep this file agnostic of the local build environment.
 rustflags = ["--cfg", 'remote_exec="adb"']
-runner = "scripts/android-test-helper.sh"
+runner = "scripts/android-test-runner"
 
 [target.x86_64-linux-android]
 # Linker is provided via CARGO_TARGET_X86_64_LINUX_ANDROID_LINKER in the environment
 # to keep this file agnostic of the local build environment.
 rustflags = ["--cfg", 'remote_exec="adb"']
-runner = "scripts/android-test-helper.sh"
+runner = "scripts/android-test-runner"
+

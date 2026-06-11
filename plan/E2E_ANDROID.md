@@ -16,7 +16,7 @@
   - [x] Clean build + test suite + commit
 - [x] **Phase 4:** Custom Cargo runner + bootstrap script
   - [x] Update `.cargo/config.toml`
-  - [x] Create `scripts/android-test-helper.sh`
+  - [x] Create `scripts/android-test-runner`
   - [x] Clean build + test suite + commit
 - [x] **Phase 5:** Integration verification
   - [x] Verify local tests pass (x86_64)
@@ -191,12 +191,12 @@ macro_rules! define_gauntlet_test_template {
 ```toml
 [target.aarch64-linux-android]
 rustflags = ["--cfg", 'remote_exec="adb"']
-runner = "scripts/android-test-helper.sh"
+runner = "scripts/android-test-runner"
 ```
 
 For `aarch64-unknown-linux-musl`, the runner is selected conditionally (either QEMU for CI or the Android helper for device testing). This can be done via an env var override or a separate config profile.
 
-### 4b. `scripts/android-test-helper.sh`
+### 4b. `scripts/android-test-runner`
 
 **New file.**
 
@@ -295,7 +295,7 @@ This only syncs dirs that were preserved (kept by `KEEP_GAUNTLET_TMP` or from pa
 | 2 | `test-harness/gauntlet/src/fixtures.rs` | Runtime env resolution |
 | 3 | `test-harness/gauntlet/src/fixtures.rs` | `cfg(remote_exec)` template gating |
 | 4 | `.cargo/config.toml` | Add runner + rustflags |
-| 4 | `scripts/android-test-helper.sh` | New bootstrap script |
+| 4 | `scripts/android-test-runner` | New bootstrap script |
 | 5 | `tests/e2e_gauntlet.rs` | Verify no changes needed |
 
 ---

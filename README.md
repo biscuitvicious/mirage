@@ -264,10 +264,11 @@ Linker configuration is in `.cargo/config.toml`.
 
 ```bash
 # Fast: fmt + check + build + unit tests
-./check_all_the_things.sh
+./scripts/check-all-the-things
 
 # Thorough: + clippy + integration tests (before commit)
-./check_all_the_things.sh --pre-commit
+./scripts/check-all-the-things --pre-commit
+
 
 # Quick unit tests only
 cargo test --workspace --lib

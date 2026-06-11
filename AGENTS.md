@@ -95,12 +95,13 @@ All crates use edition 2024; the Rust version is pinned in `rust-toolchain.toml`
 
 ## Build & Test
 
-See [DEV_WORKFLOW.md](DEV_WORKFLOW.md) for check_all_the_things.sh flags, manual test commands, and the Android e2e testing guide.
+See [DEV_WORKFLOW.md](DEV_WORKFLOW.md) for scripts/check-all-the-things flags, manual test commands, and the Android e2e testing guide.
 
 ```bash
-./check_all_the_things.sh              # fast: fmt + check + build + unit tests
-./check_all_the_things.sh --pre-commit # thorough: + clippy + integration tests
+./scripts/check-all-the-things              # fast: fmt + check + build + unit tests
+./scripts/check-all-the-things --pre-commit # thorough: + clippy + integration tests
 cargo test test_cow_workflow -- --nocapture          # single test
+
 cargo fmt --all -- --check
 ```
 
