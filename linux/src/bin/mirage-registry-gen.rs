@@ -27,13 +27,13 @@ fn format_code(content: &str) -> Option<String> {
 }
 
 fn main() -> anyhow::Result<()> {
-    let sys_txt = fs::read_to_string("registry/sys.txt")?;
-    let x86_64_txt = fs::read_to_string("registry/x86_64.list")?;
-    let arm64_txt = fs::read_to_string("registry/arm64.list")?;
-    let override_txt = fs::read_to_string("registry/overrides.txt").ok();
+    let sys_txt = fs::read_to_string("linux/registry/sys.txt")?;
+    let x86_64_txt = fs::read_to_string("linux/registry/x86_64.list")?;
+    let arm64_txt = fs::read_to_string("linux/registry/arm64.list")?;
+    let override_txt = fs::read_to_string("linux/registry/overrides.txt").ok();
 
     let output =
-        mirage_registry_gen::generate(&sys_txt, &x86_64_txt, &arm64_txt, override_txt.as_deref())?;
+        linux::registry_gen::generate(&sys_txt, &x86_64_txt, &arm64_txt, override_txt.as_deref())?;
 
     let output = format_code(&output).unwrap_or_else(|| {
         eprintln!("warning: rustfmt failed or not found, using unformatted output");

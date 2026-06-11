@@ -84,7 +84,7 @@ Immutable builder: `Gauntlet` (config) → `.runner()` → `Runner` (exec). Buil
 - **Linkers:** x86_64: `clang` + `mold`. aarch64-musl: `aarch64-linux-gnu-gcc`. Android: env var.
 - **mimalloc:** Global allocator on x86_64 only. Configured in `main.rs`.
 - **`CARGO_WORKSPACE_DIR`:** Set by `.cargo/config.toml`. E2E tests use it.
-- **Registry regen:** `cargo regen` after modifying `registry/` or `util/registry-gen/`.
+- **Registry regen:** `cargo regen` after modifying `linux/registry/` or `linux/src/registry_gen.rs`.
 
 ## Naming
 

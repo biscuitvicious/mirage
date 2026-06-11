@@ -495,8 +495,10 @@ dependencies = [
 name = "linux"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
  "libc",
  "nix",
+ "regex",
 ]
 
 [[package]]
@@ -596,14 +598,6 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "util",
-]
-
-[[package]]
-name = "mirage-registry-gen"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "regex",
 ]
 
 [[package]]

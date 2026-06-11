@@ -7,3 +7,6 @@ publish = false
 [dependencies]
 nix = { version = "0.31.2", features = ["ptrace", "uio", "user", "process", "signal", "fs"] }
 libc = "0.2"
+regex = "1.10"
+anyhow = "1.0"
+

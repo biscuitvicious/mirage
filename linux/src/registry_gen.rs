@@ -146,7 +146,10 @@ pub fn generate(
         "            other => match NR_MAP.get(&other).copied() {{"
     )?;
     writeln!(out, "                Some(n) => n,")?;
-    writeln!(out, "                None => panic!(\"id() called on {{}} which has no mapping on arch '{{}}'\", other, std::env::consts::ARCH),")?;
+    writeln!(
+        out,
+        "                None => panic!(\"id() called on {{}} which has no mapping on arch '{{}}'\", other, std::env::consts::ARCH),"
+    )?;
     writeln!(out, "            }},")?;
     writeln!(out, "        }}")?;
     writeln!(out, "    }}")?;
@@ -170,7 +173,10 @@ pub fn generate(
         out,
         "            Self::undefined => Err(TryIdFromSysnrError::Undefined),"
     )?;
-    writeln!(out, "            other => NR_MAP.get(&other).copied().ok_or(TryIdFromSysnrError::Unimplemented),")?;
+    writeln!(
+        out,
+        "            other => NR_MAP.get(&other).copied().ok_or(TryIdFromSysnrError::Unimplemented),"
+    )?;
     writeln!(out, "        }}")?;
     writeln!(out, "    }}")?;
 
@@ -204,7 +210,10 @@ pub fn generate(
         out,
         "            Self::Undefined => write!(f, \"syscall number is undefined\"),"
     )?;
-    writeln!(out, "            Self::Unimplemented => write!(f, \"syscall not implemented on this architecture\"),")?;
+    writeln!(
+        out,
+        "            Self::Unimplemented => write!(f, \"syscall not implemented on this architecture\"),"
+    )?;
     writeln!(out, "        }}")?;
     writeln!(out, "    }}")?;
     writeln!(out, "}}")?;
@@ -445,22 +454,22 @@ fn parse_args(args_raw: &str, arg_re: &Regex) -> Vec<SyzArg> {
             }
             ',' if bracket_level == 0 => {
                 let arg_raw = current_arg.trim();
-                if !arg_raw.is_empty() {
-                    if let Some(acaps) = arg_re.captures(arg_raw) {
-                        args.push(SyzArg {
-                            name: acaps[1].to_string(),
-                            base_type: acaps[2].to_string(),
-                            sub_types: acaps
-                                .get(3)
-                                .map(|m| {
-                                    m.as_str()
-                                        .split(',')
-                                        .map(|s| s.trim().to_string())
-                                        .collect()
-                                })
-                                .unwrap_or_default(),
-                        });
-                    }
+                if !arg_raw.is_empty()
+                    && let Some(acaps) = arg_re.captures(arg_raw)
+                {
+                    args.push(SyzArg {
+                        name: acaps[1].to_string(),
+                        base_type: acaps[2].to_string(),
+                        sub_types: acaps
+                            .get(3)
+                            .map(|m| {
+                                m.as_str()
+                                    .split(',')
+                                    .map(|s| s.trim().to_string())
+                                    .collect()
+                            })
+                            .unwrap_or_default(),
+                    });
                 }
                 current_arg.clear();
             }
@@ -468,22 +477,22 @@ fn parse_args(args_raw: &str, arg_re: &Regex) -> Vec<SyzArg> {
         }
     }
     let arg_raw = current_arg.trim();
-    if !arg_raw.is_empty() {
-        if let Some(acaps) = arg_re.captures(arg_raw) {
-            args.push(SyzArg {
-                name: acaps[1].to_string(),
-                base_type: acaps[2].to_string(),
-                sub_types: acaps
-                    .get(3)
-                    .map(|m| {
-                        m.as_str()
-                            .split(',')
-                            .map(|s| s.trim().to_string())
-                            .collect()
-                    })
-                    .unwrap_or_default(),
-            });
-        }
+    if !arg_raw.is_empty()
+        && let Some(acaps) = arg_re.captures(arg_raw)
+    {
+        args.push(SyzArg {
+            name: acaps[1].to_string(),
+            base_type: acaps[2].to_string(),
+            sub_types: acaps
+                .get(3)
+                .map(|m| {
+                    m.as_str()
+                        .split(',')
+                        .map(|s| s.trim().to_string())
+                        .collect()
+                })
+                .unwrap_or_default(),
+        });
     }
     args
 }
@@ -560,8 +569,7 @@ fn emit_rust_def(out: &mut String, sys: &SyzSyscall) -> Result<()> {
         ),
         _ => format!(
             "PathRelation::SourceTarget {{ src: SyscallPathDef {{ path_idx: {}, dirfd_idx: {:?} }}, dst: SyscallPathDef {{ path_idx: {}, dirfd_idx: {:?} }} }}",
-            path_indices[0].0, path_indices[0].1,
-            path_indices[1].0, path_indices[1].1
+            path_indices[0].0, path_indices[0].1, path_indices[1].0, path_indices[1].1
         ),
     };
     writeln!(out, "    paths: {},", paths_str)?;
