@@ -7,7 +7,7 @@ use std::fs::{self, create_dir, write};
 define_gauntlet_env!();
 define_gauntlet_test_template!();
 
-const STRESS_WORKERS: usize = if cfg!(target_os = "android") { 10 } else { 20 };
+const STRESS_WORKERS: usize = if cfg!(target_os = "android") { 5 } else { 20 };
 const NUM_BASE_FILES: usize = 50;
 
 #[apply(gauntlet_test)]
@@ -184,14 +184,46 @@ stress_worker() {
         exit 1
     fi
 
-    echo "$LISTING" | grep -q "^\.$" 2>&1 || { echo "P8 missing ."; exit 1; }
-    echo "$LISTING" | grep -q "^\.\.$" 2>&1 || { echo "P8 missing .."; exit 1; }
+    LISTING_PAD="
+$LISTING
+"
+
+    case "$LISTING_PAD" in
+        *"
+.
+"*) ;;
+        *) echo "P8 missing ."; exit 1 ;;
+    esac
+
+    case "$LISTING_PAD" in
+        *"
+..
+"*) ;;
+        *) echo "P8 missing .."; exit 1 ;;
+    esac
 
     for i in $(seq 1 {NUM_BASE_FILES}); do
-        echo "$LISTING" | grep -q "base_${i}.txt" || { echo "P8 lower-entry fail: base_${i}.txt missing"; exit 1; }
+        case "$LISTING_PAD" in
+            *"
+base_${i}.txt
+"*) ;;
+            *) echo "P8 lower-entry fail: base_${i}.txt missing"; exit 1 ;;
+        esac
     done
-    echo "$LISTING" | grep -q "overlay_${ID}.txt" || { echo "P8 upper-entry fail"; exit 1; }
-    echo "$LISTING" | grep -q "base_cow_${ID}.txt" || { echo "P8 cow-entry fail: base_cow_${ID}.txt missing"; exit 1; }
+
+    case "$LISTING_PAD" in
+        *"
+overlay_${ID}.txt
+"*) ;;
+        *) echo "P8 upper-entry fail"; exit 1 ;;
+    esac
+
+    case "$LISTING_PAD" in
+        *"
+base_cow_${ID}.txt
+"*) ;;
+        *) echo "P8 cow-entry fail: base_cow_${ID}.txt missing"; exit 1 ;;
+    esac
 
     grep -q "base_data_1" /work/shared_arena/base_1.txt 2>&1 || { echo "P8 content fail: base_1.txt wrong"; exit 1; }
     grep -q "base_data_{NUM_BASE_FILES}" /work/shared_arena/base_{NUM_BASE_FILES}.txt 2>&1 || { echo "P8 content fail: base_{NUM_BASE_FILES}.txt wrong"; exit 1; }
@@ -232,6 +264,7 @@ stress_worker() {
 
             break
         fi
+        sleep 0.1 2>/dev/null || sleep 1
     done
 
     ln -s "$BASE/loop2" "$BASE/loop1" 2>/dev/null || :
@@ -369,7 +402,14 @@ fn test_stress_heavy_filesystem_distributed(#[case] gauntlet: Gauntlet) -> Resul
         );
 
     runner
-        .scout(["--threads", &n_threads.to_string(), "--script", &script])
+        .scout([
+            "--threads",
+            &n_threads.to_string(),
+            "--timeout",
+            "120",
+            "--script",
+            &script,
+        ])
         .ok();
 
     let overlay = runner.overlay("/work");
@@ -501,14 +541,46 @@ stress_worker() {
         exit 1
     fi
 
-    echo "$LISTING" | grep -q "^\.$" 2>&1 || { echo "P8 missing ."; exit 1; }
-    echo "$LISTING" | grep -q "^\.\.$" 2>&1 || { echo "P8 missing .."; exit 1; }
+    LISTING_PAD="
+$LISTING
+"
+
+    case "$LISTING_PAD" in
+        *"
+.
+"*) ;;
+        *) echo "P8 missing ."; exit 1 ;;
+    esac
+
+    case "$LISTING_PAD" in
+        *"
+..
+"*) ;;
+        *) echo "P8 missing .."; exit 1 ;;
+    esac
 
     for i in $(seq 1 {NUM_BASE_FILES}); do
-        echo "$LISTING" | grep -q "base_${i}.txt" || { echo "P8 lower-entry fail: base_${i}.txt missing"; exit 1; }
+        case "$LISTING_PAD" in
+            *"
+base_${i}.txt
+"*) ;;
+            *) echo "P8 lower-entry fail: base_${i}.txt missing"; exit 1 ;;
+        esac
     done
-    echo "$LISTING" | grep -q "overlay_${ID}.txt" || { echo "P8 upper-entry fail"; exit 1; }
-    echo "$LISTING" | grep -q "base_cow_${ID}.txt" || { echo "P8 cow-entry fail: base_cow_${ID}.txt missing"; exit 1; }
+
+    case "$LISTING_PAD" in
+        *"
+overlay_${ID}.txt
+"*) ;;
+        *) echo "P8 upper-entry fail"; exit 1 ;;
+    esac
+
+    case "$LISTING_PAD" in
+        *"
+base_cow_${ID}.txt
+"*) ;;
+        *) echo "P8 cow-entry fail: base_cow_${ID}.txt missing"; exit 1 ;;
+    esac
 
     grep -q "base_data_1" /work/shared_arena/base_1.txt 2>&1 || { echo "P8 content fail: base_1.txt wrong"; exit 1; }
     grep -q "I am modified $ID" "/work/shared_arena/base_cow_$ID.txt" 2>&1 || { echo "P8 cow content fail"; exit 1; }

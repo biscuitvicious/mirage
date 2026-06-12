@@ -380,6 +380,10 @@ impl VFS {
             stats,
         }
     }
+
+    pub fn clear_cache(&self) {
+        self.resolution_cache.clear();
+    }
 }
 
 pub(super) const WH_WH_OPQ: &str = ".wh..wh..opq";

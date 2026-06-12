@@ -11,6 +11,7 @@
 | `GauntletEnv` | `lib.rs` | Shared environment: base dir, tmp dir, mirage binary path, Scout, Alpine rootfs. `LazyLock` static. |
 | `GauntletTemp` | `lib.rs` | Temp directory management. Thread-safe via `AtomicBool`/`Mutex`. |
 | `Command` | `command.rs` | Command builder. `#[must_use]` terminators: `.ok()` / `.err()` / `.exit(n)`. |
+| `CaptureSession` | `command.rs` | Internally manages stdout/stderr/log setup, background forwarding, timeout-based process termination, and capture completion. |
 | `Report` | `output.rs` | Post-execution: exit code, `Capture`, `Invocation`, merged mounts. |
 | `Capture` | `output.rs` | Groups `OutputInspector` for stdout, stderr, log. |
 | `Scout` | `scout.rs` | Embedded binary manager. Lazy-extracts scout to temp file. |

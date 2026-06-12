@@ -73,7 +73,7 @@ macro_rules! define_gauntlet_env {
                 )
                 .unwrap();
 
-                ::gauntlet::GauntletEnv {
+                let env = ::gauntlet::GauntletEnv {
                     base_dir: ::gauntlet::BaseDir::new(base_dir),
                     tmp_dir,
                     mirage_cmd_path: mirage_cmd,
@@ -84,7 +84,9 @@ macro_rules! define_gauntlet_env {
                     stats_registry: ::std::sync::Arc::new(::std::sync::Mutex::new(
                         ::std::vec::Vec::new(),
                     )),
-                }
+                };
+                env.clean_old_temp_dirs();
+                env
             });
     };
 }

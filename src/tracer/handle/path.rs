@@ -248,6 +248,10 @@ fn auto_resolve_path_arg(
         }
     }
 
+    if effective_intent.is_write() && effective_intent != Intent::CheckWrite {
+        syscall.tracked.is_write = true;
+    }
+
     info!(?original_path, "Rewriting path of arg[{}]", path_idx);
 
     let guest_path = match resolve_guest_path(thread, &original_path, path_info.dirfd) {

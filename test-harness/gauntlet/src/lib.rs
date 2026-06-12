@@ -2,7 +2,7 @@ use std::{
     collections::HashMap,
     env,
     fmt::{self, Debug},
-    fs::{create_dir_all, write},
+    fs::{create_dir_all, read_dir, remove_dir_all, write},
     io::{self, Write},
     path::{Path, PathBuf},
     sync::{
@@ -10,6 +10,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
     thread::{self, panicking},
+    time::Duration,
 };
 
 use anyhow::{Context, Result};
@@ -83,6 +84,24 @@ pub struct TestCaptureStats {
 }
 
 impl GauntletEnv {
+    /// Cleans up any temp directories in `tmp_dir` that are older than a week.
+    pub fn clean_old_temp_dirs(&self) {
+        let max_life = Duration::from_hours(24) * 7; // one week
+        if let Ok(entries) = read_dir(&self.tmp_dir) {
+            for entry in entries.flatten() {
+                if let Ok(meta) = entry.metadata()
+                    && meta.is_dir()
+                    && let Ok(modified) = meta.modified()
+                    && let Ok(elapsed) = modified.elapsed()
+                    && elapsed > max_life
+                {
+                    // Attempt to delete it recursively.
+                    let _ = remove_dir_all(entry.path());
+                }
+            }
+        }
+    }
+
     pub fn cleanup(&self) {
         self.alpine.release();
         self.print_capture_stats_summary();

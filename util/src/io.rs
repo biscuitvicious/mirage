@@ -4,6 +4,7 @@ use std::{
     io::{self, BufWriter, Cursor, Read, Write},
     mem,
     path::{Path, PathBuf},
+    sync::{Arc, Mutex},
 };
 
 use flate2::{Compression, read::GzDecoder, write::GzEncoder};
@@ -53,6 +54,12 @@ enum State {
     File(GzEncoder<BufWriter<File>>),
     // Transitional — never visible outside the struct.
     Spilling,
+    /// The capture has been consumed or closed. Further writes/flushes are
+    /// discarded.
+    Closed {
+        state: CaptureState,
+        total_compressed: Option<usize>,
+    },
 }
 
 /// Statistics about a finished capture.
@@ -169,6 +176,10 @@ impl TieredCapture {
                     .ok();
                 CaptureState::SpilledCompressed
             }
+            State::Closed { state, total_compressed: tc } => {
+                total_compressed = *tc;
+                *state
+            }
             State::Spilling => unreachable!(),
         };
 
@@ -185,7 +196,15 @@ impl TieredCapture {
 
     /// Whether the data has already been spilled to disk.
     pub fn is_spilled(&self) -> bool {
-        matches!(self.state, State::RawFile(_) | State::File(_))
+        matches!(
+            self.state,
+            State::RawFile(_)
+                | State::File(_)
+                | State::Closed {
+                    state: CaptureState::SpilledRaw | CaptureState::SpilledCompressed,
+                    ..
+                }
+        )
     }
 
     /// The base path (without `.gz`).
@@ -242,6 +261,10 @@ impl TieredCapture {
                     State::File(GzEncoder::new(BufWriter::new(file), Compression::default()));
                 Ok(())
             }
+            State::Closed { state, total_compressed } => {
+                self.state = State::Closed { state, total_compressed };
+                Ok(())
+            }
             State::Spilling => unreachable!(),
         }
     }
@@ -273,9 +296,15 @@ impl TieredCapture {
     ///
     /// **Does not write to disk.**  Call [`flush_to_disk`](Self::flush_to_disk)
     /// first if you need the data persisted.
-    pub fn into_data(mut self) -> io::Result<CaptureData> {
+    pub fn into_data(&mut self) -> io::Result<CaptureData> {
         let stats = self.stats();
-        let old = mem::replace(&mut self.state, State::Spilling);
+        let old = mem::replace(
+            &mut self.state,
+            State::Closed {
+                state: stats.state,
+                total_compressed: stats.total_compressed,
+            },
+        );
         match old {
             State::RawFile(mut w) => {
                 w.flush()?;
@@ -296,7 +325,7 @@ impl TieredCapture {
                 })
             }
             State::Raw(data) => Ok(CaptureData::Raw {
-                path: self.path,
+                path: self.path.clone(),
                 data,
                 stats,
             }),
@@ -305,6 +334,7 @@ impl TieredCapture {
                 data: enc.finish()?,
                 stats,
             }),
+            State::Closed { .. } => Err(io::Error::new(io::ErrorKind::Other, "Already closed")),
             State::Spilling => unreachable!(),
         }
     }
@@ -372,6 +402,7 @@ impl Write for TieredCapture {
             State::File(enc) => {
                 enc.write_all(buf)?;
             }
+            State::Closed { .. } => {}
             State::Spilling => unreachable!(),
         }
         Ok(buf.len())
@@ -383,6 +414,7 @@ impl Write for TieredCapture {
             State::Compressing(enc) => enc.flush(),
             State::RawFile(w) => w.flush(),
             State::File(enc) => enc.flush(),
+            State::Closed { .. } => Ok(()),
             State::Spilling => unreachable!(),
         }
     }
@@ -416,6 +448,57 @@ impl CaptureReader {
 impl Read for CaptureReader {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         self.inner.read(buf)
+    }
+}
+
+/// A thread-safe, cloneable wrapper around `TieredCapture` for multi-threaded
+/// recording and out-of-band data extraction.
+#[derive(Clone, Debug)]
+pub struct SharedCapture {
+    inner: Arc<Mutex<TieredCapture>>,
+}
+
+impl SharedCapture {
+    /// Wrap a `TieredCapture` into a `SharedCapture`.
+    pub fn new(capture: TieredCapture) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(capture)),
+        }
+    }
+
+    /// Extract the captured data in its current storage form.
+    pub fn into_data(&self) -> io::Result<CaptureData> {
+        self.inner.lock().unwrap().into_data()
+    }
+
+    /// Returns statistics about the capture.
+    pub fn stats(&self) -> CaptureStats {
+        self.inner.lock().unwrap().stats()
+    }
+
+    /// Whether the capture is empty.
+    pub fn is_empty(&self) -> bool {
+        self.inner.lock().unwrap().is_empty()
+    }
+
+    /// Total uncompressed bytes written so far.
+    pub fn len(&self) -> usize {
+        self.inner.lock().unwrap().len()
+    }
+
+    /// Force any in-memory data to disk now.
+    pub fn flush_to_disk(&self) -> io::Result<()> {
+        self.inner.lock().unwrap().flush_to_disk()
+    }
+}
+
+impl Write for SharedCapture {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.inner.lock().unwrap().write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.lock().unwrap().flush()
     }
 }
 
@@ -553,7 +636,7 @@ mod tests {
     fn test_tiered_capture_empty() {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("out");
-        let cap = TieredCapture::new(&path, 1024, 1024);
+        let mut cap = TieredCapture::new(&path, 1024, 1024);
         assert!(cap.is_empty());
         assert!(!cap.is_spilled());
 

@@ -160,6 +160,9 @@ pub struct TrackedSyscallState {
 
     /// Guest path saved at entry time for chdir, used at exit to update CWD.
     pub chdir_guest_path: Option<PathBuf>,
+
+    /// Tracks whether this syscall had a mutating/write intent.
+    pub is_write: bool,
 }
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]

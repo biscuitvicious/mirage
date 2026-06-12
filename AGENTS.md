@@ -12,7 +12,7 @@ When making a code change or structural change, update the AGENTS.md file(s) clo
 
 ## Commit Policy
 
-Do not commit changes. Instead, stop and present a summary of changes made and ask for review. The user will commit explicitly or commit themselves.
+Do not commit changes without direct instruction. Instead, stop and present a summary of changes made and ask for a code review. The user will explicitly ask you to commit or commit themselves.
 
 ## Subdirectories
 

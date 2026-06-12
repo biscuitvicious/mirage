@@ -40,8 +40,8 @@ pub struct AppArgs {
     #[arg(short = 'p', long = "prefix-output")]
     pub prefix_output: bool,
 
-    /// Per-command timeout in seconds. Default: 60.
-    #[arg(short = 'T', long = "timeout", default_value = "60")]
+    /// Per-command timeout in seconds. Default: 120.
+    #[arg(short = 'T', long = "timeout", default_value = "120")]
     pub timeout_secs: u64,
 
     #[command(flatten)]
@@ -347,7 +347,7 @@ mod tests {
                 output: None,
                 dry_run: false,
                 prefix_output: false,
-                timeout_secs: 60,
+                timeout_secs: 120,
                 help_subcommand: None,
                 plan_args: PlanArgs {
                     args: vec!["fstat".to_string(), "/tmp/test.txt".to_string()],
@@ -371,7 +371,7 @@ mod tests {
                 output: None,
                 dry_run: false,
                 prefix_output: false,
-                timeout_secs: 60,
+                timeout_secs: 120,
                 help_subcommand: None,
                 plan_args: PlanArgs {
                     args: vec!["fstat".to_string(), "/tmp/test.txt".to_string()],
@@ -395,7 +395,7 @@ mod tests {
                 output: None,
                 dry_run: false,
                 prefix_output: false,
-                timeout_secs: 60,
+                timeout_secs: 120,
                 help_subcommand: None,
                 plan_args: PlanArgs {
                     routines: vec!["fstat /tmp/test.txt".to_string()],
@@ -419,7 +419,7 @@ mod tests {
                 output: None,
                 dry_run: false,
                 prefix_output: false,
-                timeout_secs: 60,
+                timeout_secs: 120,
                 help_subcommand: None,
                 plan_args: PlanArgs {
                     routines: vec!["access /tmp/test.txt 4".to_string()],
@@ -450,7 +450,7 @@ mod tests {
                 output: None,
                 dry_run: false,
                 prefix_output: false,
-                timeout_secs: 60,
+                timeout_secs: 120,
                 help_subcommand: None,
                 plan_args: PlanArgs {
                     routines: vec![
@@ -489,7 +489,7 @@ mod tests {
                 output: None,
                 dry_run: false,
                 prefix_output: false,
-                timeout_secs: 60,
+                timeout_secs: 120,
                 help_subcommand: None,
                 plan_args: PlanArgs {
                     threads: vec![7],
@@ -536,7 +536,7 @@ mod tests {
                 output: None,
                 dry_run: false,
                 prefix_output: false,
-                timeout_secs: 60,
+                timeout_secs: 120,
                 help_subcommand: None,
                 plan_args: PlanArgs {
                     threads: vec![7],
@@ -602,7 +602,7 @@ mod tests {
                 output: None,
                 dry_run: false,
                 prefix_output: false,
-                timeout_secs: 60,
+                timeout_secs: 120,
                 help_subcommand: None,
                 plan_args: PlanArgs {
                     threads: vec![7, 3],

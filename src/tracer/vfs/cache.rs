@@ -122,4 +122,9 @@ impl ResolutionCache {
         self.cache.borrow_mut().put(key.clone(), fingerprint);
         self.results.borrow_mut().put(key, result);
     }
+
+    pub fn clear(&self) {
+        self.cache.borrow_mut().clear();
+        self.results.borrow_mut().clear();
+    }
 }

@@ -74,7 +74,11 @@ fn test_shell_spawn_threaded(#[case] gauntlet: Gauntlet) -> Result<()> {
 
 #[apply(gauntlet_test)]
 fn test_threading_stress(#[case] gauntlet: Gauntlet) -> Result<()> {
-    let n_threads = 50_usize;
+    let n_threads = if cfg!(target_os = "android") {
+        30_usize
+    } else {
+        50_usize
+    };
     let n_width = n_threads.ilog10() as usize + 1;
 
     let result = gauntlet

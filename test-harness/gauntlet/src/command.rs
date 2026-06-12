@@ -11,9 +11,9 @@ use std::{
 
 use anyhow::Context;
 use duct::cmd;
-use os_pipe::pipe;
+use os_pipe::{PipeReader, PipeWriter, pipe};
 
-use util::io::TieredCapture;
+use util::io::{CaptureData, SharedCapture, TieredCapture};
 
 use crate::{
     GauntletTemp, Runner,
@@ -222,148 +222,49 @@ impl Command {
         }
     }
 
-    pub fn execute(self) -> Report {
-        let merged_mounts: Vec<Mount> = chain(self.gauntlet_mounts.iter(), self.mounts.iter())
-            .cloned()
-            .collect();
-
-        let out_path = self.run_file_base_path.with_added_extension("stdout");
-        let err_path = self.run_file_base_path.with_added_extension("stderr");
-
-        // Determine log paths upfront.
-        let log_path = self.run_file_base_path.with_added_extension("log");
-
-        // TCP loopback — avoids filesystem permission issues with Unix
-        // domain sockets (e.g. SELinux on Android blocks socket creation).
-        let log_listener = TcpListener::bind("127.0.0.1:0")
-            .context("Failed to bind TCP log listener")
-            .unwrap();
-        let log_port = log_listener.local_addr().unwrap().port();
-
-        let args = self.build_args();
-        let env_vars = self.build_env_vars(log_port);
-
-        let out_cap = TieredCapture::new(
-            &out_path,
-            CAPTURE_RAW_MEMORY_THRESHOLD,
-            CAPTURE_COMPRESSED_MEMORY_THRESHOLD,
-        );
-        let err_cap = TieredCapture::new(
-            &err_path,
-            CAPTURE_RAW_MEMORY_THRESHOLD,
-            CAPTURE_COMPRESSED_MEMORY_THRESHOLD,
-        );
-        let log_cap = TieredCapture::new(
-            &log_path,
-            CAPTURE_LOG_RAW_MEMORY_THRESHOLD,
-            CAPTURE_LOG_COMPRESSED_MEMORY_THRESHOLD,
-        );
-
-        let (stdout_read, stdout_write) = pipe().expect("Should create stdout pipe");
-        let (stderr_read, stderr_write) = pipe().expect("Should create stderr pipe");
-
-        let bin = self.mirage_cmd_path.clone();
-        let handle = cmd(&bin, &args)
-            .full_env(&env_vars)
-            .stdout_file(stdout_write)
-            .stderr_file(stderr_write)
-            .unchecked()
-            .start()
-            .with_context(|| format!("Failed to start mirage: {:?}", bin))
-            .unwrap();
-
-        let (tx, rx) = mpsc::channel::<(StreamType, Vec<u8>)>();
-        let (log_shutdown_tx, log_shutdown_rx) = mpsc::channel::<()>();
-
-        let tee_out = capture::tee(stdout_read, out_cap, &tx, StreamType::Stdout);
-        let tee_err = capture::tee(stderr_read, err_cap, &tx, StreamType::Stderr);
-        let log_tx = tx.clone();
-        let copy_log =
-            capture::forward_socket_with_tee(log_listener, log_cap, log_tx, log_shutdown_rx);
-
-        // Drop our own sender so the receiver closes when background threads exit
-        drop(tx);
-
-        let timeout = self
-            .timeout
+    pub fn resolve_timeout(&self) -> Duration {
+        self.timeout
             .or_else(|| {
                 env::var("GAUNTLET_TIMEOUT_SECONDS")
                     .ok()
                     .and_then(|s| s.parse().ok())
                     .map(Duration::from_secs)
             })
-            .unwrap_or(Duration::from_secs(120));
+            .unwrap_or(Duration::from_secs(120))
+    }
 
-        let start = Instant::now();
-        let mut timed_out = false;
+    pub fn execute(self) -> Report {
+        let merged_mounts: Vec<Mount> = chain(self.gauntlet_mounts.iter(), self.mounts.iter())
+            .cloned()
+            .collect();
 
-        fn print_stream_data(stream_type: StreamType, data: &[u8]) {
-            let text = String::from_utf8_lossy(data);
-            match stream_type {
-                StreamType::Stdout => print!("{}", text),
-                StreamType::Stderr => eprint!("{}", text),
-                StreamType::Log => {
-                    for line in text.lines() {
-                        if line.contains("[bench] ") {
-                            eprintln!("{}", line);
-                        }
-                    }
-                }
-            }
-        }
+        // Initialize output and log capture session
+        let mut session = CaptureSession::new(&self.run_file_base_path);
 
-        loop {
-            match rx.recv_timeout(Duration::from_millis(100)) {
-                Ok((stream_type, data)) => print_stream_data(stream_type, &data),
-                Err(mpsc::RecvTimeoutError::Timeout) => {
-                    if let Ok(Some(_)) = handle.try_wait() {
-                        while let Ok((stream_type, data)) =
-                            rx.recv_timeout(Duration::from_millis(100))
-                        {
-                            print_stream_data(stream_type, &data);
-                        }
-                        break;
-                    }
-                    if start.elapsed() > timeout {
-                        timed_out = true;
-                        break;
-                    }
-                }
-                Err(mpsc::RecvTimeoutError::Disconnected) => break,
-            }
-        }
+        let args = self.build_args();
+        let env_vars = self.build_env_vars(session.log_port());
 
-        if timed_out {
-            let _ = handle.kill();
-            let _ = log_shutdown_tx.send(());
-            let _ = TcpStream::connect(format!("127.0.0.1:{}", log_port));
+        let bin = self.mirage_cmd_path.clone();
+        let mut cmd_handle = cmd(&bin, &args)
+            .full_env(&env_vars)
+            .stdout_file(session.take_stdout_write())
+            .stderr_file(session.take_stderr_write())
+            .unchecked()
+            .start()
+            .with_context(|| format!("Failed to start mirage: {:?}", bin))
+            .unwrap();
 
-            const KILL_WAIT_ATTEMPTS: u32 = 50;
-            for _ in 0..KILL_WAIT_ATTEMPTS {
-                if let Ok(Some(_)) = handle.try_wait() {
-                    break;
-                }
-                thread::sleep(Duration::from_millis(100));
-            }
+        session.start_forwarding();
 
-            self.context_store.keep();
-        }
+        let timeout = self.resolve_timeout();
+        let timed_out = session.pump(&mut cmd_handle, timeout);
 
-        let output = handle
+        let output = cmd_handle
             .wait()
             .with_context(|| format!("Failed to wait for {}", bin.display()))
             .unwrap();
 
-        let out_cap = tee_out.join().expect("stdout tee thread panicked").unwrap();
-        let err_cap = tee_err.join().expect("stderr tee thread panicked").unwrap();
-        let log_cap = copy_log
-            .join()
-            .expect("log forward thread panicked")
-            .unwrap();
-
-        let out_data = out_cap.into_data().expect("stdout capture into data");
-        let err_data = err_cap.into_data().expect("stderr capture into data");
-        let log_data = log_cap.into_data().expect("log capture into data");
+        let (out_data, err_data, log_data) = session.finish(timed_out);
 
         let status = if timed_out {
             CommandStatus::Timeout(timeout)
@@ -373,6 +274,10 @@ impl Command {
                 None => CommandStatus::Signal,
             }
         };
+
+        if timed_out {
+            self.context_store.keep();
+        }
 
         let report = Report::new(
             merged_mounts,
@@ -462,3 +367,241 @@ const DEFAULT_RUST_LOG: &str = "info";
 const MIRAGE_LOG_FILE: &str = "MIRAGE_LOG_FILE";
 const MIRAGE_SECCOMP: &str = "MIRAGE_SECCOMP";
 const RUST_BACKTRACE: &str = "RUST_BACKTRACE";
+
+/// Manages stdout/stderr/log setup, background forwarding, timeout-based
+/// process termination, and capture completion.
+struct CaptureSession {
+    out_cap: SharedCapture,
+    err_cap: SharedCapture,
+    log_cap: SharedCapture,
+
+    log_listener: Option<TcpListener>,
+    log_port: u16,
+
+    stdout_read: Option<PipeReader>,
+    stdout_write: Option<PipeWriter>,
+    stderr_read: Option<PipeReader>,
+    stderr_write: Option<PipeWriter>,
+
+    rx: Option<mpsc::Receiver<(StreamType, Vec<u8>)>>,
+    log_shutdown_tx: Option<mpsc::Sender<()>>,
+
+    tee_out: Option<thread::JoinHandle<anyhow::Result<SharedCapture>>>,
+    tee_err: Option<thread::JoinHandle<anyhow::Result<SharedCapture>>>,
+    copy_log: Option<thread::JoinHandle<anyhow::Result<SharedCapture>>>,
+}
+
+impl CaptureSession {
+    pub fn new(run_file_base_path: &std::path::Path) -> Self {
+        let out_path = run_file_base_path.with_added_extension("stdout");
+        let err_path = run_file_base_path.with_added_extension("stderr");
+        let log_path = run_file_base_path.with_added_extension("log");
+
+        let log_listener = TcpListener::bind("127.0.0.1:0")
+            .context("Failed to bind TCP log listener")
+            .unwrap();
+        let log_port = log_listener.local_addr().unwrap().port();
+
+        let out_cap = TieredCapture::new(
+            &out_path,
+            CAPTURE_RAW_MEMORY_THRESHOLD,
+            CAPTURE_COMPRESSED_MEMORY_THRESHOLD,
+        );
+        let err_cap = TieredCapture::new(
+            &err_path,
+            CAPTURE_RAW_MEMORY_THRESHOLD,
+            CAPTURE_COMPRESSED_MEMORY_THRESHOLD,
+        );
+        let log_cap = TieredCapture::new(
+            &log_path,
+            CAPTURE_LOG_RAW_MEMORY_THRESHOLD,
+            CAPTURE_LOG_COMPRESSED_MEMORY_THRESHOLD,
+        );
+
+        let (stdout_read, stdout_write) = pipe().expect("Should create stdout pipe");
+        let (stderr_read, stderr_write) = pipe().expect("Should create stderr pipe");
+
+        Self {
+            out_cap: SharedCapture::new(out_cap),
+            err_cap: SharedCapture::new(err_cap),
+            log_cap: SharedCapture::new(log_cap),
+            log_listener: Some(log_listener),
+            log_port,
+            stdout_read: Some(stdout_read),
+            stdout_write: Some(stdout_write),
+            stderr_read: Some(stderr_read),
+            stderr_write: Some(stderr_write),
+            rx: None,
+            log_shutdown_tx: None,
+            tee_out: None,
+            tee_err: None,
+            copy_log: None,
+        }
+    }
+
+    pub fn log_port(&self) -> u16 {
+        self.log_port
+    }
+
+    pub fn take_stdout_write(&mut self) -> PipeWriter {
+        self.stdout_write
+            .take()
+            .expect("stdout_write already taken")
+    }
+
+    pub fn take_stderr_write(&mut self) -> PipeWriter {
+        self.stderr_write
+            .take()
+            .expect("stderr_write already taken")
+    }
+
+    pub fn start_forwarding(&mut self) {
+        let (tx, rx) = mpsc::channel::<(StreamType, Vec<u8>)>();
+        let (log_shutdown_tx, log_shutdown_rx) = mpsc::channel::<()>();
+
+        let stdout_read = self.stdout_read.take().expect("stdout_read already taken");
+        let stderr_read = self.stderr_read.take().expect("stderr_read already taken");
+        let log_listener = self
+            .log_listener
+            .take()
+            .expect("log_listener already taken");
+
+        let tee_out = capture::tee(stdout_read, self.out_cap.clone(), &tx, StreamType::Stdout);
+        let tee_err = capture::tee(stderr_read, self.err_cap.clone(), &tx, StreamType::Stderr);
+        let copy_log = capture::forward_socket_with_tee(
+            log_listener,
+            self.log_cap.clone(),
+            tx.clone(),
+            log_shutdown_rx,
+        );
+
+        // Drop our own sender so the receiver closes when background threads exit
+        drop(tx);
+
+        self.rx = Some(rx);
+        self.log_shutdown_tx = Some(log_shutdown_tx);
+        self.tee_out = Some(tee_out);
+        self.tee_err = Some(tee_err);
+        self.copy_log = Some(copy_log);
+    }
+
+    /// Pumps output from the receiver channel until child exits or timeout
+    /// occurs. Returns true if timed out.
+    pub fn pump(&self, handle: &mut duct::Handle, timeout: Duration) -> bool {
+        let rx = self.rx.as_ref().expect("forwarding not started");
+        let start = Instant::now();
+        let mut timed_out = false;
+
+        loop {
+            if start.elapsed() > timeout {
+                timed_out = true;
+                break;
+            }
+            match rx.recv_timeout(Duration::from_millis(100)) {
+                Ok((stream_type, data)) => Self::print_stream_data(stream_type, &data),
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    if let Ok(Some(_)) = handle.try_wait() {
+                        while let Ok((stream_type, data)) =
+                            rx.recv_timeout(Duration::from_millis(100))
+                        {
+                            Self::print_stream_data(stream_type, &data);
+                        }
+                        break;
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+
+        if timed_out {
+            let _ = handle.kill();
+            if let Some(log_shutdown_tx) = &self.log_shutdown_tx {
+                let _ = log_shutdown_tx.send(());
+            }
+            let _ = TcpStream::connect(format!("127.0.0.1:{}", self.log_port));
+
+            const KILL_WAIT_ATTEMPTS: u32 = 50;
+            for _ in 0..KILL_WAIT_ATTEMPTS {
+                if let Ok(Some(_)) = handle.try_wait() {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(100));
+            }
+        }
+
+        timed_out
+    }
+
+    fn print_stream_data(stream_type: StreamType, data: &[u8]) {
+        let text = String::from_utf8_lossy(data);
+        match stream_type {
+            StreamType::Stdout => print!("{}", text),
+            StreamType::Stderr => eprint!("{}", text),
+            StreamType::Log => {
+                for line in text.lines() {
+                    if line.contains("[bench] ") {
+                        eprintln!("{}", line);
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn finish(mut self, timed_out: bool) -> (CaptureData, CaptureData, CaptureData) {
+        if !timed_out {
+            let tee_out = self.tee_out.take().expect("tee_out already taken");
+            let tee_err = self.tee_err.take().expect("tee_err already taken");
+            let copy_log = self.copy_log.take().expect("copy_log already taken");
+
+            let _ = tee_out.join().expect("stdout tee thread panicked").unwrap();
+            let _ = tee_err.join().expect("stderr tee thread panicked").unwrap();
+            let _ = copy_log
+                .join()
+                .expect("log forward thread panicked")
+                .unwrap();
+        }
+
+        let out_data = self.out_cap.into_data().expect("stdout capture into data");
+        let err_data = self.err_cap.into_data().expect("stderr capture into data");
+        let log_data = self.log_cap.into_data().expect("log capture into data");
+
+        (out_data, err_data, log_data)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn test_capture_session_timeout() {
+        let tmp = tempdir().unwrap();
+        let run_base = tmp.path().join("run-001");
+
+        let mut session = CaptureSession::new(&run_base);
+
+        let mut handle = cmd(
+            "sh",
+            &["-c", "echo 'hello stdout'; sleep 5; echo 'goodbye'"],
+        )
+        .stdout_file(session.take_stdout_write())
+        .stderr_file(session.take_stderr_write())
+        .unchecked()
+        .start()
+        .unwrap();
+
+        session.start_forwarding();
+
+        let timed_out = session.pump(&mut handle, Duration::from_secs(1));
+        assert!(timed_out, "Command should have timed out");
+
+        let _ = handle.wait();
+
+        let (out_data, _err_data, _log_data) = session.finish(timed_out);
+
+        let out_inspector = OutputInspector::new("OUT", out_data);
+        assert!(out_inspector.contains("hello stdout"));
+        assert!(!out_inspector.contains("goodbye"));
+    }
+}

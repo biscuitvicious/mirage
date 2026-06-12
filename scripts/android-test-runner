@@ -21,7 +21,13 @@
 set -euo pipefail
 
 TEST_BINARY="$1"
+if [[ "$TEST_BINARY" != /* ]]; then
+    TEST_BINARY="$PWD/$TEST_BINARY"
+fi
 shift
+
+WORKSPACE_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$WORKSPACE_ROOT"
 
 # Extract target triple from path. The binary is at:
 #   <workspace>/target/<triple>/<profile>/deps/<name>
@@ -66,7 +72,7 @@ build_missing_binaries() {
     # so that source changes trigger a rebuild of the binary (not just the
     # library, which cargo test handles silently).
     MIRAGE_SRC="target/$TARGET/$PROFILE/mirage"
-    local build_args=(--bin mirage --target "$TARGET")
+    local build_args=(-p mirage --bin mirage --target "$TARGET")
     [ "$PROFILE" = "release" ] && build_args+=(--release)
     cargo build "${build_args[@]}"
     if [ ! -f "$MIRAGE_SRC" ]; then
@@ -112,6 +118,7 @@ cleanup() {
     # Find preserved e2e test dirs on the device (via remote adb)
     GAUNTLET_DIRS=$(ssh "$REMOTE_HOST" "$ADB shell 'ls $DEVICE_TMP 2>/dev/null | grep ^e2e_ || true'")
 
+    LOCAL_SYNC=""
     if [ -n "$GAUNTLET_DIRS" ]; then
         LOCAL_SYNC="tests/tmp/android-$(date +%Y%m%d-%H%M%S)"
         mkdir -p "$LOCAL_SYNC"
@@ -134,6 +141,9 @@ cleanup() {
     if [ "$exit_code" -ne 0 ]; then
         echo ""
         echo "ERROR: Tests failed with exit code $exit_code"
+        if [ -n "$LOCAL_SYNC" ] && [ -d "$LOCAL_SYNC" ]; then
+            echo "Note: Check the synced directory '$LOCAL_SYNC/' for Gauntlet outputs of failed tests (logs, stdout/err, mounts & files)."
+        fi
     else
         echo ""
         echo "==> Test run complete"
@@ -223,4 +233,4 @@ ssh "$REMOTE_HOST" -tt "$ADB shell '
     cd $DEVICE_BASE
     ./tests/test-binary $TEST_ARGS
     exit \$?
-'" || true
+'"

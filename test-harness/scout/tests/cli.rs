@@ -1,7 +1,16 @@
+use std::{env, path::Path};
+
 use duct::cmd;
 
 fn scout(args: &[&str]) -> duct::Expression {
-    cmd(env!("CARGO_BIN_EXE_scout"), args)
+    let bin = env::var("SCOUT_BIN_PATH").unwrap_or_else(|_| {
+        if Path::new("./scout").exists() {
+            "./scout".to_string()
+        } else {
+            env!("CARGO_BIN_EXE_scout").to_string()
+        }
+    });
+    cmd(bin, args)
 }
 
 fn run(args: &[&str]) -> (i32, String, String) {
