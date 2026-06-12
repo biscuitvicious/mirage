@@ -5,7 +5,8 @@ use std::{
     path::Path,
 };
 
-use anyhow::{Result, anyhow};
+use anyhow::anyhow;
+use gauntlet::Result;
 use libc::utsname;
 use nix::{
     errno::Errno,
@@ -219,12 +220,12 @@ fn test_complex_symlink_chain(#[case] gauntlet: Gauntlet) -> Result<()> {
         return Ok(());
     }
     fn read_os_name(path: &str) -> Result<String> {
-        read_to_string(path)?
+        Ok(read_to_string(path)?
             .lines()
             .find(|l| l.starts_with("NAME="))
             .and_then(|l| l.strip_prefix("NAME="))
             .map(|v| v.to_string())
-            .ok_or_else(|| anyhow!("NAME not found in {}", path))
+            .ok_or_else(|| anyhow!("NAME not found in {}", path))?)
     }
 
     // Create a chain of symlinks in /work

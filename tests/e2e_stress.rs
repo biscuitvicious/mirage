@@ -1,5 +1,4 @@
-use anyhow::Result;
-use gauntlet::*;
+use gauntlet::{Result, *};
 use rstest::rstest;
 use rstest_reuse::{self, *};
 use std::fs::{self, create_dir, write};

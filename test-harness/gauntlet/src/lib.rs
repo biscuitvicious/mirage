@@ -13,7 +13,11 @@ use std::{
     time::Duration,
 };
 
-use anyhow::{Context, Result};
+use anyhow::Context;
+pub mod error;
+pub(crate) use error::CURRENT_TEMP;
+pub use error::{Result, TestError};
+
 use tempfile::TempDir;
 
 pub use alpine::{ALPINE_TAR_PATH, Alpine, AlpineTar};
@@ -198,10 +202,10 @@ impl ReportSink {
 }
 
 #[derive(Debug)]
-struct GauntletTempInner {
+pub(crate) struct GauntletTempInner {
     base_dir: BaseDir,
     test_name: String,
-    keep: AtomicBool,
+    pub(crate) keep: AtomicBool,
     tmp_dir: TempDir,
     identity_mnt_dir_name_builder: Mutex<FixedWidthCounter>,
     run_name_builder: Mutex<FixedWidthCounter>,
@@ -286,7 +290,7 @@ pub struct GauntletTemp {
 }
 
 impl GauntletTemp {
-    pub fn new(env: &GauntletEnv) -> Result<Self> {
+    pub fn new(env: &GauntletEnv) -> anyhow::Result<Self> {
         let test_name = thread::current()
             .name()
             .unwrap_or("unknown")
@@ -309,7 +313,7 @@ impl GauntletTemp {
 
         // NOTE: relativizing tmp_dir.path() would produce cleaner diagnostic output,
         // but mirage mount specs currently require absolute paths.
-        Ok(Self {
+        let tmp = Self {
             inner: Arc::new(GauntletTempInner {
                 base_dir: env.base_dir.clone(),
                 test_name,
@@ -321,7 +325,13 @@ impl GauntletTemp {
                 report_sink: Mutex::new(ReportSink::stderr()),
                 stats_registry: env.stats_registry.clone(),
             }),
-        })
+        };
+
+        CURRENT_TEMP.with(|cell| {
+            *cell.borrow_mut() = Some(Arc::downgrade(&tmp.inner));
+        });
+
+        Ok(tmp)
     }
 
     pub fn keep(&self) {
@@ -1220,6 +1230,35 @@ mod tests {
         assert!(result.is_err());
         let output = buffer.take_output();
         assert!(output.contains("--- Last command output ---"));
+        assert!(output.contains("SUB CMD:"));
+        assert!(output.contains("CMD:"));
+    }
+
+    #[test]
+    fn test_err_return_coercion_preserves_context() {
+        let buffer = SharedBuffer::new();
+        let sink = buffer.clone();
+
+        let test_fn = || -> Result<()> {
+            let tmp = GauntletTemp::new(&create_test_env()).unwrap();
+            tmp.set_report_sink(Box::new(sink));
+            tmp.store_last_report(create_test_report(CommandStatus::Exit(0)));
+
+            let err = anyhow::anyhow!("simulated error");
+            Err(err)?;
+
+            Ok(())
+        };
+
+        let res = test_fn();
+        assert!(res.is_err());
+
+        let output = buffer.take_output();
+        assert!(
+            output.contains("--- Last command output ---"),
+            "Output was: {}",
+            output
+        );
         assert!(output.contains("SUB CMD:"));
         assert!(output.contains("CMD:"));
     }

@@ -329,6 +329,7 @@ dependencies = [
  "duct",
  "flate2",
  "libc",
+ "nix",
  "os_pipe",
  "regex",
  "scout",

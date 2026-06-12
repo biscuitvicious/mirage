@@ -1,6 +1,6 @@
 use std::fs::{self};
 
-use anyhow::Result;
+use gauntlet::Result;
 use rstest::rstest;
 use rstest_reuse::{self, *};
 

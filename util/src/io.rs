@@ -176,7 +176,10 @@ impl TieredCapture {
                     .ok();
                 CaptureState::SpilledCompressed
             }
-            State::Closed { state, total_compressed: tc } => {
+            State::Closed {
+                state,
+                total_compressed: tc,
+            } => {
                 total_compressed = *tc;
                 *state
             }
@@ -261,8 +264,14 @@ impl TieredCapture {
                     State::File(GzEncoder::new(BufWriter::new(file), Compression::default()));
                 Ok(())
             }
-            State::Closed { state, total_compressed } => {
-                self.state = State::Closed { state, total_compressed };
+            State::Closed {
+                state,
+                total_compressed,
+            } => {
+                self.state = State::Closed {
+                    state,
+                    total_compressed,
+                };
                 Ok(())
             }
             State::Spilling => unreachable!(),
@@ -334,7 +343,7 @@ impl TieredCapture {
                 data: enc.finish()?,
                 stats,
             }),
-            State::Closed { .. } => Err(io::Error::new(io::ErrorKind::Other, "Already closed")),
+            State::Closed { .. } => Err(io::Error::other("Already closed")),
             State::Spilling => unreachable!(),
         }
     }

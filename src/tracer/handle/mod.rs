@@ -181,17 +181,17 @@ pub fn syscall_exit_stop(thread: &mut TracedThread, mut syscall: CurrentSyscall)
     // successfully. This is required to maintain cache consistency across
     // concurrent/multithreaded processes, especially on filesystems with low
     // mtime resolution (such as Android).
-    if let Ok(regs) = thread.tracee.registers.load::<ExitStop>() {
-        if regs.result.is_ok() {
-            let should_clear = match syscall.nr {
-                mkdir | mkdirat | rmdir | unlink | unlinkat | rename | renameat | renameat2
-                | link | linkat | symlink | symlinkat | mknod | mknodat | creat => true,
-                open | openat | openat2 => syscall.tracked.is_write,
-                _ => false,
-            };
-            if should_clear {
-                thread.vfs.clear_cache();
-            }
+    if let Ok(regs) = thread.tracee.registers.load::<ExitStop>()
+        && regs.result.is_ok()
+    {
+        let should_clear = match syscall.nr {
+            mkdir | mkdirat | rmdir | unlink | unlinkat | rename | renameat | renameat2 | link
+            | linkat | symlink | symlinkat | mknod | mknodat | creat => true,
+            open | openat | openat2 => syscall.tracked.is_write,
+            _ => false,
+        };
+        if should_clear {
+            thread.vfs.clear_cache();
         }
     }
 

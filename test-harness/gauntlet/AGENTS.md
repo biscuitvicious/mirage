@@ -16,6 +16,8 @@
 | `Capture` | `output.rs` | Groups `OutputInspector` for stdout, stderr, log. |
 | `Scout` | `scout.rs` | Embedded binary manager. Lazy-extracts scout to temp file. |
 | `Mount` | `mount.rs` | Mount spec: bind, overlay, or identity. |
+| `TestError` | `error.rs` | Custom error wrapping `anyhow::Error` that intercepts early exits (via `?`) and marks the context as failed for preservation. |
+| `Result` | `error.rs` | Standard result type alias `Result<T, TestError>` used as the return type in test methods. |
 
 ## Builder Pattern
 
