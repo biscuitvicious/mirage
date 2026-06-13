@@ -46,12 +46,18 @@ fn test_vfs_virtual_appearance() -> io::Result<()> {
 
     // readdir on / should see work
     let entries = vfs.readdir(Path::new("/"), Path::new("/"))?;
-    let names: std::collections::HashSet<_> = entries.into_iter().map(|e| e.name).collect();
+    let names: std::collections::HashSet<_> = entries
+        .into_iter()
+        .map(|e| e.name.to_string_lossy().into_owned())
+        .collect();
     assert!(names.contains("work"));
 
     // readdir on /work should see mount
     let entries2 = vfs.readdir(Path::new("/work"), Path::new("/"))?;
-    let names2: std::collections::HashSet<_> = entries2.into_iter().map(|e| e.name).collect();
+    let names2: std::collections::HashSet<_> = entries2
+        .into_iter()
+        .map(|e| e.name.to_string_lossy().into_owned())
+        .collect();
     assert!(names2.contains("mount"));
 
     Ok(())

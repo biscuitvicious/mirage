@@ -1,7 +1,8 @@
 use std::{
     collections::HashMap,
+    ffi::{OsStr, OsString},
     io,
-    os::unix::fs::MetadataExt,
+    os::unix::{ffi::OsStrExt, fs::MetadataExt},
     path::{Path, PathBuf},
 };
 use tracing::{debug, error};
@@ -51,12 +52,12 @@ impl VFS {
             };
 
         // Use dummy dev/ino for . and ..
-        let dot_ino = Self::fnv1a_hash(".".as_bytes());
+        let dot_ino = Self::fnv1a_hash(b".");
 
         entries.insert(
-            ".".to_string(),
+            OsString::from("."),
             DirEntry {
-                name: ".".to_string(),
+                name: OsString::from("."),
                 d_type: 4,
                 host_dev: 0,
                 host_ino: 0,
@@ -65,12 +66,12 @@ impl VFS {
             },
         );
 
-        let dotdot_ino = Self::fnv1a_hash("..".as_bytes());
+        let dotdot_ino = Self::fnv1a_hash(b"..");
 
         entries.insert(
-            "..".to_string(),
+            OsString::from(".."),
             DirEntry {
-                name: "..".to_string(),
+                name: OsString::from(".."),
                 d_type: 4,
                 host_dev: 0,
                 host_ino: 0,
@@ -85,10 +86,11 @@ impl VFS {
             && let Ok(dir) = std::fs::read_dir(dir_host_path)
         {
             for entry in dir.flatten() {
-                let name = entry.file_name().to_string_lossy().into_owned();
+                let name = entry.file_name();
+                let name_bytes = name.as_bytes();
 
                 // Filter out whiteout markers and internal files from host directory listing
-                if name.starts_with(".wh.") || name.starts_with(".mirage_") {
+                if name_bytes.starts_with(b".wh.") || name_bytes.starts_with(b".mirage_") {
                     continue;
                 }
 
@@ -147,13 +149,15 @@ impl VFS {
                     }
 
                     for entry in dir.flatten() {
-                        let name = entry.file_name().to_string_lossy().into_owned();
-                        if name == WH_WH_OPQ || name.starts_with(".mirage_") {
+                        let name = entry.file_name();
+                        let name_bytes = name.as_bytes();
+                        if name_bytes == WH_WH_OPQ.as_bytes() || name_bytes.starts_with(b".mirage_")
+                        {
                             continue;
                         } // Hide marker and internal files from output
 
-                        if let Some(stripped) = name.strip_prefix(".wh.") {
-                            let target = stripped.to_string();
+                        if name_bytes.starts_with(b".wh.") {
+                            let target = OsStr::from_bytes(&name_bytes[4..]).to_os_string();
                             entries.remove(&target);
                             whiteouts.insert(target);
                         } else {
@@ -202,7 +206,7 @@ impl VFS {
                     && let Some(comp) = rel.components().next()
                     && let std::path::Component::Normal(c) = comp
                 {
-                    let name = c.to_string_lossy().into_owned();
+                    let name = c.to_os_string();
                     // Virtual mount points take precedence over anything in the layers,
                     // including whiteouts. If it's a mount point, we want it to be visible.
                     if !entries.contains_key(&name) {

@@ -2,10 +2,11 @@ use std::{
     cell::RefCell,
     collections::HashMap,
     env,
-    ffi::CString,
+    ffi::{CString, OsStr},
     fmt::Display,
     fs::File,
     iter::once,
+    os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
     sync::Arc,
     thread,
@@ -173,7 +174,7 @@ impl Bootstrap {
         let guest_bin_path = c_cmd.clone();
         let resolved_bin = vfs
             .resolve(
-                Path::new(&*guest_bin_path.to_string_lossy()),
+                Path::new(OsStr::from_bytes(guest_bin_path.as_bytes())),
                 Intent::Read,
                 Links::Follow,
                 &workdir,
@@ -195,7 +196,7 @@ impl Bootstrap {
             match resolved_interp {
                 Ok(ref ir) if ir.is_mount_transformed => {
                     info!(
-                        guest_interp = %interp_guest,
+                        guest_interp = ?interp_guest,
                         host_interp = %ir.host_path.display(),
                         "PT_INTERP is virtualized, bootstrapping via loader"
                     );
@@ -1259,8 +1260,9 @@ mod tests {
         let result = BootstrapForkParent::read_child_status_pipe(read_fd, bogus);
         assert!(result.is_err());
 
-        // read_fd should now be closed. A second close should return EBADF.
-        let rc = unsafe { libc::close(read_fd) };
+        // read_fd should now be closed. Check with fcntl to avoid a double-close race
+        // condition.
+        let rc = unsafe { libc::fcntl(read_fd, libc::F_GETFD) };
         assert_eq!(rc, -1);
         assert_eq!(Errno::last(), Errno::EBADF);
     }

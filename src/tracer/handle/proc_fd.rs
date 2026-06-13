@@ -1,4 +1,5 @@
 use std::{
+    ffi::OsString,
     fs::{self, File},
     io::{self, SeekFrom, prelude::Seek},
     os::{
@@ -127,7 +128,7 @@ fn open_proc_fd(tracee_fd: RawFd, tracee_pid: Pid) -> io::Result<File> {
 pub(crate) fn read_shebang_via_proc_fd(
     host_path: &Path,
     tracee_pid: Pid,
-) -> Result<Option<String>> {
+) -> Result<Option<OsString>> {
     match File::open(host_path) {
         Ok(file) => {
             if let Some(interp) = util::interp::read_script_interpreter(file)? {
@@ -141,7 +142,7 @@ pub(crate) fn read_shebang_via_proc_fd(
     read_shebang_from_proc_fd(host_path, tracee_pid)
 }
 
-fn read_shebang_from_proc_fd(host_path: &Path, tracee_pid: Pid) -> Result<Option<String>> {
+fn read_shebang_from_proc_fd(host_path: &Path, tracee_pid: Pid) -> Result<Option<OsString>> {
     let Some(fd) = parse_proc_fd_path(host_path, tracee_pid) else {
         return Ok(None);
     };

@@ -1,5 +1,6 @@
 use std::{
     fs::{self, File},
+    os::unix::ffi::OsStrExt,
     path::PathBuf,
 };
 
@@ -53,7 +54,7 @@ fn test_atomic_file_resurrection() {
 
     // Verify no staging files left
     for entry in fs::read_dir(&upper).unwrap() {
-        let name = entry.unwrap().file_name().to_string_lossy().into_owned();
-        assert!(!name.starts_with(".mirage_staging"));
+        let name = entry.unwrap().file_name();
+        assert!(!name.as_bytes().starts_with(b".mirage_staging"));
     }
 }

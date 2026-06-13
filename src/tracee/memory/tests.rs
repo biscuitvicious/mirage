@@ -1,4 +1,4 @@
-use std::io::Write;
+use std::{ffi::OsString, io::Write};
 
 use util::ffi::IntoCString;
 
@@ -59,7 +59,7 @@ fn test_read_write_string() {
 }
 
 #[test]
-fn test_read_string_array() {
+fn test_read_os_string_array() {
     let memory = TraceeMemory::my();
 
     // Set up 3 strings in memory
@@ -76,22 +76,22 @@ fn test_read_string_array() {
     let array = [ptr1, ptr2, ptr3, ptr_null];
     let array_addr = array.as_ptr() as u64;
 
-    // Test the read_string_array implementation
+    // Test the read_os_string_array implementation
     let result = memory
-        .read_string_array(array_addr)
-        .expect("read_string_array failed");
+        .read_os_string_array(array_addr)
+        .expect("read_os_string_array failed");
     assert_eq!(result.len(), 3);
-    assert_eq!(result[0], "first");
-    assert_eq!(result[1], "second");
-    assert_eq!(result[2], "third");
+    assert_eq!(result[0], OsString::from("first"));
+    assert_eq!(result[1], OsString::from("second"));
+    assert_eq!(result[2], OsString::from("third"));
 }
 
 #[test]
-fn test_read_string_array_null() {
+fn test_read_os_string_array_null() {
     let memory = TraceeMemory::my();
     let result = memory
-        .read_string_array(0)
-        .expect("read_string_array(0) failed");
+        .read_os_string_array(0)
+        .expect("read_os_string_array(0) failed");
     assert!(result.is_empty());
 }
 

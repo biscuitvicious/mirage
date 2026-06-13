@@ -1,7 +1,9 @@
 use std::{
     collections::hash_map::DefaultHasher,
+    ffi::OsStr,
     fs,
     hash::{Hash, Hasher},
+    os::unix::ffi::OsStrExt,
     path::{Component, Path, PathBuf},
 };
 
@@ -582,8 +584,7 @@ pub fn readlink_rewrite_exit(thread: &mut TracedThread, syscall: &CurrentSyscall
     let buf_ptr = syscall.args[buf_idx];
 
     let host_path_bytes = thread.tracee.memory.read_bytes(buf_ptr, len)?;
-    let host_path_str = String::from_utf8_lossy(&host_path_bytes);
-    let symlink_target = Path::new(host_path_str.as_ref());
+    let symlink_target = Path::new(OsStr::from_bytes(&host_path_bytes));
 
     debug!(?symlink_target, "READLINK: Original target from host");
 
@@ -673,8 +674,7 @@ pub fn readlink_rewrite_exit(thread: &mut TracedThread, syscall: &CurrentSyscall
         }
     }
 
-    let guest_path_str = guest_path.to_string_lossy();
-    let guest_bytes = guest_path_str.as_bytes();
+    let guest_bytes = guest_path.as_os_str().as_bytes();
 
     debug!(?host_path, ?guest_path, "READLINK: Virtualized target");
 

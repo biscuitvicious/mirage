@@ -1,9 +1,6 @@
 use std::{ffi::CString, io, iter};
 
-use util::{
-    ffi::{CStringResultExt, TryIntoCString, TryIntoCStrings},
-    mem::{WORD_SIZE, stack_align, word_align},
-};
+use util::mem::{WORD_SIZE, stack_align, word_align};
 
 use crate::tracee::memory::{RemoteBuffer, TraceeMemory, writer::TraceeMemoryWriter};
 
@@ -22,12 +19,8 @@ pub struct CommandInvocationPacker {
 }
 
 impl CommandInvocationPacker {
-    pub fn new(cmd: String, args: Vec<String>, env: Vec<String>) -> io::Result<Self> {
-        Ok(Self {
-            cmd: cmd.try_into_cstring().io()?,
-            args: args.try_into_cstrings().io()?,
-            env: env.try_into_cstrings().io()?,
-        })
+    pub fn new(cmd: CString, args: Vec<CString>, env: Vec<CString>) -> Self {
+        Self { cmd, args, env }
     }
 
     /// Returns the total size required to store the packed invocation.
@@ -131,11 +124,13 @@ mod tests {
     #[test]
     fn test_packer_empty_cmd() {
         let packer = CommandInvocationPacker::new(
-            "".to_string(),
-            vec!["-c".to_string(), "echo hi".to_string()],
+            CString::new("").unwrap(),
+            vec![
+                CString::new("-c").unwrap(),
+                CString::new("echo hi").unwrap(),
+            ],
             vec![],
-        )
-        .unwrap();
+        );
 
         let size = packer.required_size();
         let buffer = vec![0u8; size];
@@ -160,40 +155,15 @@ mod tests {
     #[test]
     fn test_packer_new_valid() {
         let packer = CommandInvocationPacker::new(
-            "/bin/sh".to_string(),
-            vec!["-c".to_string(), "echo hi".to_string()],
-            vec!["PATH=/usr/bin".to_string()],
+            CString::new("/bin/sh").unwrap(),
+            vec![
+                CString::new("-c").unwrap(),
+                CString::new("echo hi").unwrap(),
+            ],
+            vec![CString::new("PATH=/usr/bin").unwrap()],
         );
-        assert!(packer.is_ok());
-        let packer = packer.unwrap();
         assert_eq!(packer.args.len(), 2);
         assert_eq!(packer.env.len(), 1);
-    }
-
-    #[test]
-    fn test_packer_new_null_in_cmd_fails() {
-        let result = CommandInvocationPacker::new("/bin/\0sh".to_string(), vec![], vec![]);
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn test_packer_new_null_in_args_fails() {
-        let result = CommandInvocationPacker::new(
-            "/bin/sh".to_string(),
-            vec!["ok".to_string(), "ba\0d".to_string()],
-            vec![],
-        );
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn test_packer_new_null_in_env_fails() {
-        let result = CommandInvocationPacker::new(
-            "/bin/sh".to_string(),
-            vec![],
-            vec!["PATH=\0bad".to_string()],
-        );
-        assert!(result.is_err());
     }
 
     #[test]
@@ -201,11 +171,10 @@ mod tests {
         // 2 args + NULL_TERM = 3 entries * 8 = 24
         // 1 env + NULL_TERM = 2 entries * 8 = 16
         let packer = CommandInvocationPacker::new(
-            "/bin/sh".to_string(),
-            vec!["-c".to_string(), "echo".to_string()],
-            vec!["HOME=/root".to_string()],
-        )
-        .unwrap();
+            CString::new("/bin/sh").unwrap(),
+            vec![CString::new("-c").unwrap(), CString::new("echo").unwrap()],
+            vec![CString::new("HOME=/root").unwrap()],
+        );
 
         let expected_args = 3 * 8;
         let expected_env = 2 * 8;
@@ -217,7 +186,7 @@ mod tests {
     #[test]
     fn test_index_table_size_empty() {
         // 0 args + NULL + 0 env + NULL = 2 entries × 8 bytes
-        let packer = CommandInvocationPacker::new("/bin/sh".to_string(), vec![], vec![]).unwrap();
+        let packer = CommandInvocationPacker::new(CString::new("/bin/sh").unwrap(), vec![], vec![]);
 
         let expected = 2 * 8; // NULL for args, NULL for env
 
@@ -227,11 +196,10 @@ mod tests {
     #[test]
     fn test_string_area_size_word_aligned() {
         let packer = CommandInvocationPacker::new(
-            "/bin/sh".to_string(), // 7 + 1 (nul) = 8
+            CString::new("/bin/sh").unwrap(), // 7 + 1 (nul) = 8
             vec![],
             vec![],
-        )
-        .unwrap();
+        );
         // Only cmd string
         // "/bin/sh\0" = 8 bytes
         let expected = word_align(8);
@@ -242,11 +210,10 @@ mod tests {
     #[test]
     fn test_required_size_is_sum_aligned() {
         let packer = CommandInvocationPacker::new(
-            "/bin/sh".to_string(),
-            vec!["-c".to_string()],
-            vec!["A=B".to_string()],
-        )
-        .unwrap();
+            CString::new("/bin/sh").unwrap(),
+            vec![CString::new("-c").unwrap()],
+            vec![CString::new("A=B").unwrap()],
+        );
         let raw = packer.index_table_size() + packer.string_area_size();
         assert_eq!(packer.required_size(), stack_align(raw));
     }
@@ -254,7 +221,7 @@ mod tests {
     #[test]
     fn test_string_area_accounts_for_nul() {
         // "a" = 1 byte + 1 nul = 2 bytes
-        let packer = CommandInvocationPacker::new("a".to_string(), vec![], vec![]).unwrap();
+        let packer = CommandInvocationPacker::new(CString::new("a").unwrap(), vec![], vec![]);
 
         let expected = word_align(2);
 
@@ -264,11 +231,10 @@ mod tests {
     #[test]
     fn test_pack_into() {
         let packer = CommandInvocationPacker::new(
-            "/bin/sh".to_string(),
-            vec!["-c".to_string(), "echo".to_string()],
-            vec!["A=B".to_string()],
-        )
-        .unwrap();
+            CString::new("/bin/sh").unwrap(),
+            vec![CString::new("-c").unwrap(), CString::new("echo").unwrap()],
+            vec![CString::new("A=B").unwrap()],
+        );
 
         let size = packer.required_size();
         let buffer = vec![0u8; size];
@@ -308,8 +274,11 @@ mod tests {
     #[test]
     fn test_string_alignment_padding() {
         // "a" -> 2 bytes (with nul) -> should pad to 8
-        let packer =
-            CommandInvocationPacker::new("a".to_string(), vec!["b".to_string()], vec![]).unwrap();
+        let packer = CommandInvocationPacker::new(
+            CString::new("a").unwrap(),
+            vec![CString::new("b").unwrap()],
+            vec![],
+        );
 
         let size = packer.required_size();
         let buffer = vec![0u8; size];

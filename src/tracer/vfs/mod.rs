@@ -276,7 +276,7 @@ pub struct VFS {
 
 #[derive(Clone, Debug)]
 pub struct DirEntry {
-    pub name: String,
+    pub name: OsString,
     pub d_type: u8,
     pub host_dev: u64,
     pub host_ino: u64,

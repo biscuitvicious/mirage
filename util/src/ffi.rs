@@ -8,9 +8,10 @@
 
 use std::{
     borrow::Cow,
-    ffi::{CString, NulError},
+    ffi::{CString, NulError, OsStr, OsString},
     fmt::{self, Display},
     io,
+    os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
     str,
 };
@@ -221,8 +222,25 @@ impl TryIntoCString for &PathBuf {
 
 impl TryIntoCString for &Path {
     fn try_into_cstring(self) -> Result<CString, IntoCStringError> {
-        use std::os::unix::ffi::OsStrExt;
         CString::new(self.as_os_str().as_bytes()).map_err(IntoCStringError::from)
+    }
+}
+
+impl TryIntoCString for OsString {
+    fn try_into_cstring(self) -> Result<CString, IntoCStringError> {
+        CString::new(self.as_os_str().as_bytes()).map_err(IntoCStringError::from)
+    }
+}
+
+impl TryIntoCString for &OsStr {
+    fn try_into_cstring(self) -> Result<CString, IntoCStringError> {
+        CString::new(self.as_bytes()).map_err(IntoCStringError::from)
+    }
+}
+
+impl TryIntoCString for &OsString {
+    fn try_into_cstring(self) -> Result<CString, IntoCStringError> {
+        self.as_os_str().try_into_cstring()
     }
 }
 

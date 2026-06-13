@@ -1,13 +1,15 @@
 use std::{
+    ffi::OsString,
     fs::File,
     io::{Read, Seek, SeekFrom},
+    os::unix::ffi::OsStringExt,
     path::Path,
 };
 
 use anyhow::Result;
 
 /// Read shebang interpreter from a reader in chunks, up to libc::PATH_MAX limit
-pub fn read_script_interpreter<R: Read>(mut reader: R) -> Result<Option<String>> {
+pub fn read_script_interpreter<R: Read>(mut reader: R) -> Result<Option<OsString>> {
     let mut prefix = [0u8; 2];
     if reader.read_exact(&mut prefix).is_err() || prefix != *b"#!" {
         return Ok(None);
@@ -55,11 +57,11 @@ pub fn read_script_interpreter<R: Read>(mut reader: R) -> Result<Option<String>>
         return Ok(None);
     }
 
-    Ok(Some(String::from_utf8_lossy(trimmed_bytes).into_owned()))
+    Ok(Some(OsString::from_vec(trimmed_bytes.to_vec())))
 }
 
 /// Read PT_INTERP from an ELF binary
-pub fn read_elf_interp(binary_path: &Path) -> Result<Option<String>> {
+pub fn read_elf_interp(binary_path: &Path) -> Result<Option<OsString>> {
     let mut file = match File::open(binary_path) {
         Ok(f) => f,
         Err(_) => return Ok(None),
@@ -145,7 +147,7 @@ pub fn read_elf_interp(binary_path: &Path) -> Result<Option<String>> {
                 .iter()
                 .position(|&b| b == 0)
                 .unwrap_or(interp_buf.len());
-            let interp_path = String::from_utf8_lossy(&interp_buf[..len]).to_string();
+            let interp_path = OsString::from_vec(interp_buf[..len].to_vec());
 
             return Ok(Some(interp_path));
         }
@@ -197,7 +199,7 @@ mod tests {
         temp_file.write_all(interp_str.as_bytes())?;
 
         let interp = read_elf_interp(temp_file.path())?;
-        assert_eq!(interp, Some("/lib/ld64.so.1".to_string()));
+        assert_eq!(interp, Some(OsString::from("/lib/ld64.so.1")));
 
         Ok(())
     }
@@ -215,7 +217,10 @@ mod tests {
         temp_file.write_all(content.as_bytes())?;
 
         let parsed = read_script_interpreter(File::open(temp_file.path())?)?;
-        assert_eq!(parsed, Some(long_interp));
+        assert_eq!(
+            parsed.map(|o| o.to_string_lossy().into_owned()),
+            Some(long_interp)
+        );
 
         Ok(())
     }
@@ -245,7 +250,10 @@ mod tests {
         temp_file.write_all(content.as_bytes())?;
 
         let parsed = read_script_interpreter(File::open(temp_file.path())?)?;
-        assert_eq!(parsed, Some("/bin/sh -x".to_string()));
+        assert_eq!(
+            parsed.map(|o| o.to_string_lossy().into_owned()),
+            Some("/bin/sh -x".to_string())
+        );
 
         Ok(())
     }
@@ -277,7 +285,10 @@ mod tests {
         let parsed = read_script_interpreter(File::open(temp_file.path())?)?;
         // The path should be parsed correctly, because skipped leading whitespace does
         // not count against the libc::PATH_MAX buffer limit!
-        assert_eq!(parsed, Some("/bin/sh".to_string()));
+        assert_eq!(
+            parsed.map(|o| o.to_string_lossy().into_owned()),
+            Some("/bin/sh".to_string())
+        );
 
         Ok(())
     }

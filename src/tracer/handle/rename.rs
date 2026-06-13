@@ -29,8 +29,8 @@ pub fn handle_rename(thread: &mut TracedThread, syscall: &mut CurrentSyscall) ->
     };
 
     if let (Ok(old_path), Ok(new_path)) = (
-        thread.tracee.memory.read_string(old_ptr),
-        thread.tracee.memory.read_string(new_ptr),
+        thread.tracee.memory.read_path(old_ptr),
+        thread.tracee.memory.read_path(new_ptr),
     ) {
         let old_guest = match super::path::resolve_guest_path(thread, &old_path, dfds.0) {
             Ok(p) => p,

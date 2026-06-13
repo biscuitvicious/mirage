@@ -1,9 +1,16 @@
+use std::{
+    ffi::{CString, OsString},
+    io::IoSliceMut,
+    os::unix::ffi::OsStringExt,
+    path::PathBuf,
+};
+
+use util::ffi::{CStringResultExt, TryIntoCString};
+
 use super::{
     TraceeMemory,
     uio::{RemoteIoVec, process_vm_readv},
 };
-use std::{ffi::CString, io::IoSliceMut};
-use util::ffi::{CStringResultExt, TryIntoCString};
 
 impl TraceeMemory {
     /// Reads a null-terminated array of string pointers (like `argv` or
@@ -30,7 +37,7 @@ impl TraceeMemory {
     ///
     /// Because this relies on underlying read operations, consult the
     /// documentation for [`nix::sys::uio::process_vm_readv`]
-    pub fn read_string_array(&self, address: u64) -> nix::Result<Vec<String>> {
+    pub fn read_os_string_array(&self, address: u64) -> nix::Result<Vec<OsString>> {
         if address == 0 {
             return Ok(Vec::new());
         }
@@ -88,7 +95,7 @@ impl TraceeMemory {
 
                     if let Some(null_pos) = data_buffer[offset..].iter().position(|&b| b == 0) {
                         let string_bytes = &data_buffer[offset..offset + null_pos];
-                        result.push(String::from_utf8_lossy(string_bytes).into_owned());
+                        result.push(OsString::from_vec(string_bytes.to_vec()));
                         break;
                     }
 
@@ -113,6 +120,52 @@ impl TraceeMemory {
 
         Ok(result)
     }
+
+    /// Reads a null-terminated string of raw bytes from the tracee's memory.
+    pub fn read_bytes_to_null(&self, address: u64) -> nix::Result<Vec<u8>> {
+        const CHUNK: usize = 256;
+
+        let mut stack_buf = [0u8; CHUNK];
+        let bytes_read = self.read_bytes_into(address, &mut stack_buf)?;
+        if bytes_read == 0 {
+            return Err(nix::Error::EFAULT);
+        }
+
+        if let Some(pos) = stack_buf[..bytes_read].iter().position(|&b| b == 0) {
+            return Ok(stack_buf[..pos].to_vec());
+        }
+
+        let mut buffer = Vec::with_capacity(CHUNK * 2);
+        buffer.extend_from_slice(&stack_buf[..bytes_read]);
+
+        let mut current_address = address + bytes_read as u64;
+        loop {
+            let start_len = buffer.len();
+            buffer.resize(start_len + CHUNK, 0);
+
+            let bytes_read = self.read_bytes_into(current_address, &mut buffer[start_len..])?;
+            if bytes_read == 0 {
+                return Err(nix::Error::EFAULT);
+            }
+
+            let new_bytes = &buffer[start_len..start_len + bytes_read];
+            if let Some(pos) = new_bytes.iter().position(|&b| b == 0) {
+                buffer.truncate(start_len + pos);
+                return Ok(buffer);
+            }
+
+            buffer.truncate(start_len + bytes_read);
+            current_address += bytes_read as u64;
+        }
+    }
+
+    /// Reads a null-terminated string from the tracee's memory and returns it
+    /// as a `PathBuf`.
+    pub fn read_path(&self, address: u64) -> nix::Result<PathBuf> {
+        let bytes = self.read_bytes_to_null(address)?;
+        Ok(PathBuf::from(OsString::from_vec(bytes)))
+    }
+
     /// Reads a null-terminated string from the tracee's memory and returns it
     /// as a `CString`.
     ///

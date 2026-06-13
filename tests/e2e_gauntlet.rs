@@ -2,7 +2,7 @@ use std::{
     ffi::CStr,
     fs::{self, Permissions, create_dir, read_link, read_to_string, write},
     os::unix::{fs::symlink, prelude::*},
-    path::Path,
+    path::{Path, PathBuf},
 };
 
 use anyhow::anyhow;
@@ -4120,6 +4120,288 @@ fn test_rlimit_os_utilities(#[case] gauntlet: Gauntlet) -> Result<()> {
         .sh("ulimit -n 10 && ulimit -n")
         .ok()
         .stdout(|o| o.contains("10"));
+
+    Ok(())
+}
+
+#[apply(gauntlet_test)]
+fn test_non_utf8_path_handling(#[case] gauntlet: Gauntlet) -> Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+
+    let gauntlet = gauntlet.with_tmp_bind_mount("/work", MountMode::DefaultReadWrite, |_| Ok(()));
+    let runner = gauntlet.runner();
+    let work = runner.bind("/work");
+
+    // The name we want is valid on unix, invalid UTF-8.
+    // E.g. [0x68, 0x65, 0x6c, 0x6c, 0x6f, 0xff] => "hello\xff"
+    let invalid_utf8_bytes = b"hello\xff_world.txt";
+    let non_utf8_os_str = std::ffi::OsStr::from_bytes(invalid_utf8_bytes);
+    let target_file = work.join(non_utf8_os_str);
+
+    fs::write(&target_file, "this file has a non-utf8 name")?;
+
+    // Use python since typical shell tools might munge invalid utf-8 if not careful
+    let script = r#"
+import os, sys
+files = os.listdir('/work')
+for f in files:
+    if f.endswith('.txt') and 'hello' in f:
+        with open(os.path.join('/work', f), 'rb') as f_obj:
+            print(f_obj.read().decode('ascii', errors='ignore'))
+        sys.exit(0)
+sys.exit(1)
+"#;
+
+    // Check if python3 is available (some environments may not have it)
+    if runner.sh("which python3").execute().status.code() == Some(0) {
+        runner
+            .sh(format!("python3 -c \"{}\"", script))
+            .ok()
+            .stdout(|o| o.contains("this file has a non-utf8 name"));
+    } else {
+        // Fallback check with ls just to ensure the kernel processed the string
+        // correctly (ls might output 'hello?_world.txt' or similar due to ?
+        // replacement for non-printable chars)
+        runner.sh("ls /work").ok();
+    }
+
+    Ok(())
+}
+
+#[apply(gauntlet_test)]
+fn test_non_utf8_exec_args_env(#[case] gauntlet: Gauntlet) -> Result<()> {
+    let runner = gauntlet.runner();
+
+    if runner.sh("which python3").execute().status.code() != Some(0) {
+        return Ok(());
+    }
+
+    let script = r#"
+import os, sys
+os.execve(
+    sys.executable.encode(),
+    [
+        sys.executable.encode(),
+        b'-c',
+        b'''import sys, os; print('MATCH_ARG:' + sys.argv[1].encode('utf-8', 'surrogateescape').hex() + ' MATCH_ENV:' + os.environ.get('TEST_ENV', '').encode('utf-8', 'surrogateescape').hex())''',
+        b'arg_\xff_value'
+    ],
+    {b'TEST_ENV': b'env_\xff_value'}
+)
+"#;
+
+    runner
+        .sh(format!("python3 -c \"{}\"", script.replace('$', "\\$")))
+        .ok()
+        .stdout(|o| {
+            o.contains("MATCH_ARG:6172675fff5f76616c7565")
+                .contains("MATCH_ENV:656e765fff5f76616c7565")
+        });
+
+    Ok(())
+}
+
+#[apply(gauntlet_test)]
+fn test_shebang_parsing_argument_splitting(#[case] gauntlet: Gauntlet) -> Result<()> {
+    let gauntlet = gauntlet.with_tmp_bind_mount("/work", MountMode::DefaultReadWrite, |_| Ok(()));
+    let runner = gauntlet.runner();
+    let work = runner.bind("/work");
+
+    // Write the interpreter script
+    let interp_path = work.join("my_interp");
+    let interp_content = r#"#!/bin/sh
+echo "1: $1"
+echo "2: $2"
+"#;
+    fs::write(&interp_path, interp_content)?;
+
+    // Make interpreter executable
+    use std::os::unix::fs::PermissionsExt;
+    let mut perms = fs::metadata(&interp_path)?.permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&interp_path, perms)?;
+
+    // Write the test script pointing to the interpreter
+    let script_path = work.join("my_script");
+    let script_content = "#!/work/my_interp arg1 arg2\nsome dummy content\n";
+    fs::write(&script_path, script_content)?;
+
+    let mut perms = fs::metadata(&script_path)?.permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&script_path, perms)?;
+
+    // Execute the test script under Mirage
+    runner
+        .sh("/work/my_script")
+        .ok()
+        .stdout(|o| o.contains("1: arg1 arg2").contains("2: /work/my_script"));
+
+    Ok(())
+}
+
+#[apply(gauntlet_test)]
+fn test_shebang_parsing_whitespace(#[case] gauntlet: Gauntlet) -> Result<()> {
+    let gauntlet = gauntlet.with_tmp_bind_mount("/work", MountMode::DefaultReadWrite, |_| Ok(()));
+    let runner = gauntlet.runner();
+    let work = runner.bind("/work");
+
+    // Write the interpreter script
+    let interp_path = work.join("my_interp");
+    let interp_content = r#"#!/bin/sh
+echo "argc: $#"
+echo "1: $1"
+echo "2: $2"
+"#;
+    fs::write(&interp_path, interp_content)?;
+
+    use std::os::unix::fs::PermissionsExt;
+    let mut perms = fs::metadata(&interp_path)?.permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&interp_path, perms)?;
+
+    // Case 1: Multiple spaces between interp and argument, and trailing spaces/tabs
+    // Shebang: "#!/work/my_interp   arg_with_spaces_and_tabs \t  \n"
+    let script_path = work.join("script_spaces");
+    let script_content = "#!/work/my_interp   arg_with_spaces_and_tabs \t  \ndummy\n";
+    fs::write(&script_path, script_content)?;
+    let mut perms = fs::metadata(&script_path)?.permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&script_path, perms)?;
+
+    runner.sh("/work/script_spaces").ok().stdout(|o| {
+        o.contains("argc: 2")
+            .contains("1: arg_with_spaces_and_tabs")
+            .contains("2: /work/script_spaces")
+    });
+
+    // Case 2: Tab separator and trailing whitespace
+    // Shebang: "#!/work/my_interp\tmy_arg\t\n"
+    let script_path = work.join("script_tab");
+    let script_content = "#!/work/my_interp\tmy_arg\t\ndummy\n";
+    fs::write(&script_path, script_content)?;
+    let mut perms = fs::metadata(&script_path)?.permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&script_path, perms)?;
+
+    runner.sh("/work/script_tab").ok().stdout(|o| {
+        o.contains("argc: 2")
+            .contains("1: my_arg")
+            .contains("2: /work/script_tab")
+    });
+
+    // Case 3: No argument but trailing whitespace
+    // Shebang: "#!/work/my_interp \t  \n"
+    let script_path = work.join("script_no_arg");
+    let script_content = "#!/work/my_interp \t  \ndummy\n";
+    fs::write(&script_path, script_content)?;
+    let mut perms = fs::metadata(&script_path)?.permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&script_path, perms)?;
+
+    runner
+        .sh("/work/script_no_arg")
+        .ok()
+        .stdout(|o| o.contains("argc: 1").contains("1: /work/script_no_arg"));
+
+    Ok(())
+}
+
+#[apply(gauntlet_test)]
+fn test_shebang_parsing_non_utf8(#[case] gauntlet: Gauntlet) -> Result<()> {
+    let gauntlet = gauntlet.with_tmp_bind_mount("/work", MountMode::DefaultReadWrite, |_| Ok(()));
+    let runner = gauntlet.runner();
+    let work = runner.bind("/work");
+
+    if runner.sh("which python3").execute().status.code() != Some(0) {
+        return Ok(());
+    }
+
+    use std::os::unix::{ffi::OsStrExt, fs::PermissionsExt};
+
+    // Define non-UTF-8 paths
+    let interp_path_bytes = b"/work/my_interp_\xff";
+    let interp_os_str = std::ffi::OsStr::from_bytes(interp_path_bytes);
+    let _interp_path = PathBuf::from(interp_os_str);
+
+    let _script_path_bytes = b"/work/my_script_\xff";
+
+    // Host binding path for interpreter and script
+    let host_interp_path = work.join(std::ffi::OsStr::from_bytes(b"my_interp_\xff"));
+    let host_script_path = work.join(std::ffi::OsStr::from_bytes(b"my_script_\xff"));
+
+    // Write interpreter content: Python script that checks its non-UTF-8 arguments
+    let interp_content = r#"#!/usr/bin/env python3
+import sys, os
+arg1 = os.fsencode(sys.argv[1])
+arg2 = os.fsencode(sys.argv[2])
+if arg1 == b'arg_\xff_val' and arg2 == b'/work/my_script_\xff':
+    print('MATCH_NON_UTF8')
+    sys.exit(0)
+else:
+    print(f'MISMATCH: arg1={arg1!r} arg2={arg2!r}')
+    sys.exit(1)
+"#;
+    fs::write(&host_interp_path, interp_content)?;
+
+    let mut perms = fs::metadata(&host_interp_path)?.permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&host_interp_path, perms)?;
+
+    // Write script pointing to the non-UTF-8 interpreter path and non-UTF-8
+    // argument
+    let mut script_content = Vec::new();
+    script_content.extend_from_slice(b"#!");
+    script_content.extend_from_slice(interp_path_bytes);
+    script_content.extend_from_slice(b" arg_\xff_val\ndummy code\n");
+    fs::write(&host_script_path, script_content)?;
+
+    let mut perms = fs::metadata(&host_script_path)?.permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&host_script_path, perms)?;
+
+    // Execute the non-UTF-8 script under Mirage using shell globbing
+    runner
+        .sh("/work/my_script_*")
+        .ok()
+        .stdout(|o| o.contains("MATCH_NON_UTF8"));
+
+    Ok(())
+}
+
+#[apply(gauntlet_test)]
+fn test_non_utf8_readlink(#[case] gauntlet: Gauntlet) -> Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+
+    let gauntlet = gauntlet.with_tmp_bind_mount("/work", MountMode::DefaultReadWrite, |_| Ok(()));
+    let runner = gauntlet.runner();
+    let work = runner.bind("/work");
+
+    // The target path contains a non-UTF-8 byte sequence
+    let invalid_utf8_bytes = b"hello\xff_world.txt";
+    let non_utf8_os_str = std::ffi::OsStr::from_bytes(invalid_utf8_bytes);
+
+    // Create a symlink pointing to the non-UTF-8 filename target
+    let symlink_path = work.join("link");
+    std::os::unix::fs::symlink(non_utf8_os_str, &symlink_path)?;
+
+    // Run python script inside the jail to read the symlink and verify target bytes
+    let script = r#"
+import os, sys
+target = os.readlink('/work/link')
+target_bytes = os.fsencode(target)
+if b'hello\xff_world.txt' in target_bytes:
+    print('readlink_success')
+    sys.exit(0)
+print(f'readlink_failed: {target_bytes}')
+sys.exit(1)
+"#;
+
+    if runner.sh("which python3").execute().status.code() == Some(0) {
+        runner
+            .sh(format!("python3 -c \"{}\"", script))
+            .ok()
+            .stdout(|o| o.contains("readlink_success"));
+    }
 
     Ok(())
 }

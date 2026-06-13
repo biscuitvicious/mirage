@@ -75,6 +75,7 @@ tracer/
 - Whiteout files: `.wh.<name>` in upper layer. Unlink checks ALL lower layers before creating whiteout.
 - `EXDEV` enforced for cross-virtual-mount renames.
 - `/dev`, `/proc`, `/sys` pass through to host untouched.
+- Paths and directory entry names are handled as `OsString`/`&OsStr` to perfectly preserve raw byte-sequences, preventing file lookup failures when a guest operates on non-UTF8 filenames.
 
 ## Conventions
 

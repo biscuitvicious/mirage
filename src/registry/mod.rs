@@ -46,7 +46,7 @@ impl Registry {
         let decode_path = |p: &SyscallPathDef| -> anyhow::Result<SyscallPath> {
             let ptr = args[p.path_idx];
             let path = if ptr != 0 {
-                Some(tracee.memory.read_string(ptr)?.into())
+                Some(tracee.memory.read_path(ptr)?)
             } else {
                 None
             };
@@ -89,7 +89,7 @@ impl Registry {
                 } => {
                     if *direction == Direction::In {
                         let path = if val != 0 {
-                            Some(tracee.memory.read_string(val)?.into())
+                            Some(tracee.memory.read_path(val)?)
                         } else {
                             None
                         };

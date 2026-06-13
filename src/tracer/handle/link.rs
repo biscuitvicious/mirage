@@ -1,4 +1,4 @@
-use std::fs;
+use std::{fs, os::unix::ffi::OsStrExt};
 
 use anyhow::Result;
 use nix::errno::Errno;
@@ -41,8 +41,8 @@ pub fn handle_link(thread: &mut TracedThread, syscall: &mut CurrentSyscall) -> R
     };
 
     if let (Ok(src_path), Ok(link_path)) = (
-        thread.tracee.memory.read_string(src_ptr),
-        thread.tracee.memory.read_string(link_ptr),
+        thread.tracee.memory.read_path(src_ptr),
+        thread.tracee.memory.read_path(link_ptr),
     ) {
         let src_guest = match super::path::resolve_guest_path(thread, &src_path, src_dirfd) {
             Ok(p) => p,
@@ -61,7 +61,10 @@ pub fn handle_link(thread: &mut TracedThread, syscall: &mut CurrentSyscall) -> R
             }
         };
 
-        if is_at_variant && src_path.is_empty() && (flags & libc::AT_EMPTY_PATH as u32) != 0 {
+        if is_at_variant
+            && src_path.as_os_str().is_empty()
+            && (flags & libc::AT_EMPTY_PATH as u32) != 0
+        {
             let src_fd = regs.syscall.args[0];
 
             let env = thread.env.borrow();
@@ -89,7 +92,13 @@ pub fn handle_link(thread: &mut TracedThread, syscall: &mut CurrentSyscall) -> R
         // want linkat to work across filesystem boundaries (e.g. O_TMPFILE
         // reification). The kernel will follow them for us when it receives the
         // host /proc path.
-        if src_guest.starts_with("/proc/") && src_guest.to_string_lossy().contains("/fd/") {
+        if src_guest.starts_with("/proc/")
+            && src_guest
+                .as_os_str()
+                .as_bytes()
+                .windows(4)
+                .any(|w| w == b"/fd/")
+        {
             debug!(
                 ?src_guest,
                 "Source is a proc fd link, leaving symlink as-is for kernel magic"
@@ -131,10 +140,14 @@ pub fn handle_link(thread: &mut TracedThread, syscall: &mut CurrentSyscall) -> R
         // links we emulate by copying the fd contents to the target.
         // Match exactly /proc/<pid>/fd/<n>
         let is_proc_fd_src = {
-            let s = src_guest.to_string_lossy();
-            s.starts_with("/proc/")
-                && s.contains("/fd/")
-                && s.split('/').filter(|c| !c.is_empty()).count() == 4
+            let bytes = src_guest.as_os_str().as_bytes();
+            bytes.starts_with(b"/proc/")
+                && bytes.windows(4).any(|w| w == b"/fd/")
+                && bytes
+                    .split(|&b| b == b'/')
+                    .filter(|c| !c.is_empty())
+                    .count()
+                    == 4
         };
         if is_proc_fd_src && cfg!(target_os = "android") {
             debug!(

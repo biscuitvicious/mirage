@@ -1,6 +1,8 @@
 use std::{
     collections::{HashMap, HashSet},
+    ffi::{CString, OsStr, OsString},
     fs,
+    os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
 };
 
@@ -10,7 +12,7 @@ use tracing::{debug, info, info_span, warn};
 
 use util::{
     err::IntoNixErrno,
-    ffi::{CStringResultExt, TryToCString},
+    ffi::{CStringResultExt, TryIntoCString, TryIntoCStrings, TryToCString},
     interp::read_elf_interp,
 };
 
@@ -21,16 +23,281 @@ use crate::{
         ThreadAction,
         memory::pack::CommandInvocationPacker,
         thread::TracedThread,
-        vfs::{Intent, Links, normalize_path},
-        work_state::MmapInjection,
+        vfs::{Intent, Links, VFS, normalize_path},
+        work_state::{CurrentSyscall, MmapInjection},
     },
 };
 
 use super::proc_fd::{parse_proc_fd_path, read_shebang_via_proc_fd, reify_proc_fd};
 
+enum ResolvedTarget {
+    Suppressed(Errno),
+    ExecveatWithFd {
+        fd: i32,
+        argv: Vec<OsString>,
+    },
+    VirtualizedLoader {
+        loader_host_path: PathBuf,
+        loader_guest_path: PathBuf,
+        final_bin_guest_path: PathBuf,
+        argv: Vec<OsString>,
+    },
+    Direct {
+        final_bin_host_path: PathBuf,
+        argv: Vec<OsString>,
+    },
+}
+
+enum ProcFdResolution {
+    BypassWithFd { fd: i32 },
+    Reified(PathBuf),
+}
+
+fn resolve_proc_fd_link(
+    thread: &mut TracedThread,
+    host_path: &Path,
+    current_cmd_guest: &Path,
+) -> Result<ProcFdResolution> {
+    if let Some(fd) = parse_proc_fd_path(host_path, thread.pid) {
+        // Check for shebang before using the FD bypass. The
+        // kernel's internal shebang resolution loads the
+        // interpreter from the HOST filesystem, bypassing VFS.
+        // For scripts we must fall through to reify_proc_fd
+        // so our shebang handler can resolve the interpreter
+        // through the jail's VFS.
+        let has_shebang = read_shebang_via_proc_fd(host_path, thread.pid)?.is_some();
+        if !has_shebang {
+            info!(
+                ?current_cmd_guest,
+                ?host_path,
+                fd,
+                "Proc fd link detected: extracting FD for execveat bypass"
+            );
+            return Ok(ProcFdResolution::BypassWithFd { fd });
+        }
+
+        info!(
+            ?current_cmd_guest,
+            ?host_path,
+            fd,
+            "Proc fd link has shebang, reifying instead of FD bypass"
+        );
+    } else {
+        info!(
+            ?current_cmd_guest,
+            ?host_path,
+            "Reifying proc fd link for execve (no usable FD)"
+        );
+    }
+
+    let reified = reify_proc_fd(thread, host_path)?;
+    Ok(ProcFdResolution::Reified(reified))
+}
+
+fn resolve_symlink_target(host_path: &Path, current_cmd_guest: &Path) -> Result<PathBuf> {
+    let target = fs::read_link(host_path)?;
+    let new_cmd_guest = if target.is_absolute() {
+        normalize_path(&target)
+    } else {
+        let mut new_prefix = current_cmd_guest
+            .parent()
+            .unwrap_or(Path::new("/"))
+            .to_path_buf();
+        new_prefix.push(target);
+        normalize_path(&new_prefix)
+    };
+    Ok(new_cmd_guest)
+}
+
+fn parse_shebang_and_build_argv(
+    tracee_pid: Pid,
+    host_path: &Path,
+    current_cmd_guest: &Path,
+    argv: &[OsString],
+) -> Result<Option<(PathBuf, Vec<OsString>)>> {
+    if let Some(shebang) = read_shebang_via_proc_fd(host_path, tracee_pid)? {
+        info!(?shebang, "Found shebang in script");
+        let shebang_bytes = shebang.as_bytes();
+        let mut parts = shebang_bytes.splitn(2, |&b| b == b' ' || b == b'\t');
+
+        let interp_path_bytes = parts.next().ok_or_else(|| anyhow!("empty shebang"))?;
+        let interp_path = OsStr::from_bytes(interp_path_bytes).to_os_string();
+
+        let interp_arg = parts.next().and_then(|remaining_bytes| {
+            remaining_bytes
+                .iter()
+                .position(|&b| b != b' ' && b != b'\t')
+                .map(|pos| &remaining_bytes[pos..])
+                .filter(|trimmed| !trimmed.is_empty())
+                .map(|trimmed| OsStr::from_bytes(trimmed).to_os_string())
+        });
+
+        let mut new_argv = vec![interp_path.clone()];
+        new_argv.extend(interp_arg);
+        new_argv.push(current_cmd_guest.to_path_buf().into_os_string());
+        new_argv.extend(argv.iter().skip(1).cloned());
+
+        return Ok(Some((PathBuf::from(interp_path), new_argv)));
+    }
+    Ok(None)
+}
+
+fn resolve_elf_interpreter(
+    vfs: &VFS,
+    cwd: &Path,
+    host_path: &Path,
+    interp_path: OsString,
+    final_bin_guest_path: PathBuf,
+    argv: Vec<OsString>,
+) -> Result<ResolvedTarget> {
+    info!(?interp_path, "Found PT_INTERP in ELF binary");
+
+    let resolved_interp = vfs.resolve(Path::new(&interp_path), Intent::Read, Links::Follow, cwd);
+
+    match resolved_interp {
+        Ok(interp_res) => {
+            if interp_res.is_mount_transformed {
+                info!(
+                    guest_interp = ?interp_path,
+                    host_interp = %interp_res.host_path.display(),
+                    "Interpreter is virtualized, rewriting execve/execveat"
+                );
+                Ok(ResolvedTarget::VirtualizedLoader {
+                    loader_host_path: interp_res.host_path,
+                    loader_guest_path: PathBuf::from(interp_path),
+                    final_bin_guest_path,
+                    argv,
+                })
+            } else {
+                info!("Interpreter exists on host, transparently available, no rewrite needed");
+                Ok(ResolvedTarget::Direct {
+                    final_bin_host_path: host_path.to_path_buf(),
+                    argv,
+                })
+            }
+        }
+        Err(_) => {
+            info!("Interpreter not found, letting execve/execveat fail naturally");
+            Ok(ResolvedTarget::Direct {
+                final_bin_host_path: host_path.to_path_buf(),
+                argv,
+            })
+        }
+    }
+}
+
+fn resolve_exec_target(
+    thread: &mut TracedThread,
+    cmd_guest: PathBuf,
+    argv_ptr: u64,
+) -> Result<ResolvedTarget> {
+    let argv = thread.tracee.memory.read_os_string_array(argv_ptr)?;
+    let cmd_guest_clone = cmd_guest.clone();
+    resolve_exec_target_rec(thread, cmd_guest, cmd_guest_clone, argv, 0)
+}
+
+fn resolve_exec_target_rec(
+    thread: &mut TracedThread,
+    current_cmd_guest: PathBuf,
+    final_bin_guest_path: PathBuf,
+    argv: Vec<OsString>,
+    iterations: usize,
+) -> Result<ResolvedTarget> {
+    const MAX_EXEC_ITERATIONS: usize = 10;
+    if iterations >= MAX_EXEC_ITERATIONS {
+        bail!("Too many levels of symbolic links or interpreters");
+    }
+
+    let resolved = match thread.vfs.resolve(
+        &current_cmd_guest,
+        Intent::Read,
+        Links::Remain,
+        &thread.env.borrow().cwd,
+    ) {
+        Ok(p) => p,
+        Err(e) => {
+            let errno = e.into_nix();
+            debug!(
+                ?current_cmd_guest,
+                ?errno,
+                "Failed to resolve execve/execveat path"
+            );
+            return Ok(ResolvedTarget::Suppressed(errno));
+        }
+    };
+
+    if resolved.suppress_syscall {
+        info!("execve/execveat path suppressed by VFS (virtual ancestor/directory)");
+        return Ok(ResolvedTarget::Suppressed(Errno::EACCES));
+    }
+
+    let host_path = resolved.host_path;
+    let file_type = resolved.file_type;
+
+    if let Some(ft) = file_type
+        && ft.is_symlink()
+    {
+        let is_proc_fd_link = current_cmd_guest.starts_with("/proc/")
+            && current_cmd_guest
+                .as_os_str()
+                .as_bytes()
+                .windows(4)
+                .any(|w| w == b"/fd/");
+
+        if is_proc_fd_link {
+            match resolve_proc_fd_link(thread, &host_path, &current_cmd_guest)? {
+                ProcFdResolution::BypassWithFd { fd } => {
+                    return Ok(ResolvedTarget::ExecveatWithFd { fd, argv });
+                }
+                ProcFdResolution::Reified(reified_path) => {
+                    return resolve_exec_target_rec(
+                        thread,
+                        reified_path.clone(),
+                        reified_path,
+                        argv,
+                        iterations + 1,
+                    );
+                }
+            }
+        }
+
+        let new_cmd_guest = resolve_symlink_target(&host_path, &current_cmd_guest)?;
+        return resolve_exec_target_rec(
+            thread,
+            new_cmd_guest,
+            current_cmd_guest,
+            argv,
+            iterations + 1,
+        );
+    }
+
+    if let Some((interp, new_argv)) =
+        parse_shebang_and_build_argv(thread.pid, &host_path, &current_cmd_guest, &argv)?
+    {
+        return resolve_exec_target_rec(thread, interp.clone(), interp, new_argv, iterations + 1);
+    }
+
+    if let Some(interp_path) = read_elf_interp(&host_path)? {
+        let target = resolve_elf_interpreter(
+            &thread.vfs,
+            &thread.env.borrow().cwd,
+            &host_path,
+            interp_path,
+            final_bin_guest_path,
+            argv,
+        )?;
+        return Ok(target);
+    }
+
+    Ok(ResolvedTarget::Direct {
+        final_bin_host_path: host_path,
+        argv,
+    })
+}
+
 pub fn entry_stop(
     thread: &mut TracedThread,
-    syscall: &mut crate::tracer::work_state::CurrentSyscall,
+    syscall: &mut CurrentSyscall,
     entry_regs: &Registers<EntryStop>,
 ) -> Result<()> {
     let span = info_span!("execve entry stop", pid = %thread.pid);
@@ -45,282 +312,129 @@ pub fn entry_stop(
     let argv_ptr = entry_regs.syscall.args[argv_idx];
     let envp_ptr = entry_regs.syscall.args[envp_idx];
 
-    let command_path_str = thread.tracee.memory.read_string(command_path_ptr)?;
-    info!(%command_path_str, is_execveat, "Original execve/execveat command path");
+    let command_path = thread.tracee.memory.read_path(command_path_ptr)?;
+    info!(
+        ?command_path,
+        is_execveat, "Original execve/execveat command path"
+    );
 
-    let cmd_guest = if is_execveat && command_path_str.is_empty() {
+    let cmd_guest = if is_execveat && command_path.as_os_str().is_empty() {
         let flags = entry_regs.syscall.args[4] as u32;
         if flags & libc::AT_EMPTY_PATH as u32 != 0 {
             let dirfd = entry_regs.syscall.args[0] as i32;
             super::path::resolve_guest_path(thread, "", Some(dirfd))?
         } else {
-            super::path::resolve_guest_path(thread, &command_path_str, None)?
+            super::path::resolve_guest_path(thread, command_path, None)?
         }
     } else if is_execveat {
         let dirfd = entry_regs.syscall.args[0] as i32;
-        super::path::resolve_guest_path(thread, &command_path_str, Some(dirfd))?
+        super::path::resolve_guest_path(thread, command_path, Some(dirfd))?
     } else {
-        super::path::resolve_guest_path(thread, &command_path_str, None)?
+        super::path::resolve_guest_path(thread, command_path, None)?
     };
 
-    let mut current_cmd_guest = cmd_guest;
-    let mut current_argv = thread.tracee.memory.read_string_array(argv_ptr)?;
-    let original_envp = thread.tracee.memory.read_string_array(envp_ptr)?;
-    let cwd = thread.env.borrow().cwd.clone();
+    let original_envp = thread.tracee.memory.read_os_string_array(envp_ptr)?;
 
-    let mut loader_host_path: Option<String> = None;
-    let mut loader_guest_path: Option<String> = None;
-    let mut final_bin_guest_path: PathBuf = current_cmd_guest.clone();
-    let mut final_bin_host_path: Option<PathBuf> = None;
-    let mut use_execveat_with_fd: Option<i32> = None;
+    let resolved = resolve_exec_target(thread, cmd_guest, argv_ptr)?;
 
-    let mut iterations = 0;
-    const MAX_EXEC_ITERATIONS: usize = 10;
-
-    loop {
-        iterations += 1;
-        if iterations > MAX_EXEC_ITERATIONS {
-            bail!("Too many levels of symbolic links or interpreters");
+    match resolved {
+        ResolvedTarget::Suppressed(errno) => {
+            syscall.suppress(Err(errno), entry_regs)?;
         }
+        ResolvedTarget::ExecveatWithFd { fd, argv } => {
+            let c_argv = argv.try_into_cstrings().nix()?;
+            let c_envp = original_envp.try_into_cstrings().nix()?;
+            let packer = CommandInvocationPacker::new(CString::new("").unwrap(), c_argv, c_envp);
+            let required_size = packer.required_size();
+            let alloc = super::scratch::allocate_scratch_memory(thread, syscall, required_size)?;
+            let packed = packer.pack_into(alloc.addr(), thread.tracee.memory)?;
 
-        let is_proc_fd_link = current_cmd_guest.starts_with("/proc/")
-            && current_cmd_guest.to_string_lossy().contains("/fd/");
+            info!(fd, "Rewriting execve to execveat with AT_EMPTY_PATH");
 
-        let res = match thread
-            .vfs
-            .resolve(&current_cmd_guest, Intent::Read, Links::Remain, &cwd)
-        {
-            Ok(p) => p,
-            Err(e) => {
-                let errno = e.into_nix();
-                debug!(
-                    ?current_cmd_guest,
-                    ?errno,
-                    "Failed to resolve execve/execveat path"
-                );
-                syscall.suppress(Err(errno), entry_regs)?;
-                return Ok(());
-            }
-        };
-
-        if res.suppress_syscall {
-            info!("execve/execveat path suppressed by VFS (virtual ancestor/directory)");
-            syscall.suppress(Err(Errno::EACCES), entry_regs)?;
-            return Ok(());
+            entry_regs.with(|regs| {
+                regs.syscall.nr = execveat;
+                regs.syscall.args[0] = fd as u64;
+                regs.syscall.args[1] = packed.cmd_addr;
+                regs.syscall.args[2] = packed.args_table_addr;
+                regs.syscall.args[3] = packed.env_table_addr;
+                regs.syscall.args[4] = libc::AT_EMPTY_PATH as u64;
+            })?;
         }
+        ResolvedTarget::VirtualizedLoader {
+            loader_host_path,
+            loader_guest_path,
+            final_bin_guest_path,
+            argv,
+        } => {
+            let mut final_argv = vec![loader_guest_path.into_os_string()];
+            final_argv.push(final_bin_guest_path.into_os_string());
+            final_argv.extend(argv.into_iter().skip(1));
 
-        let host_path = res.host_path;
-        let file_type = res.file_type.or_else(|| {
-            fs::symlink_metadata(&host_path)
-                .ok()
-                .map(|m: fs::Metadata| m.file_type())
-        });
+            info!(
+                ?loader_host_path,
+                ?final_argv,
+                "Rewriting execve/execveat for virtualized loader"
+            );
 
-        if let Some(ft) = file_type
-            && ft.is_symlink()
-        {
-            if is_proc_fd_link {
-                if let Some(fd) = parse_proc_fd_path(&host_path, thread.pid) {
-                    // Check for shebang before using the FD bypass. The
-                    // kernel's internal shebang resolution loads the
-                    // interpreter from the HOST filesystem, bypassing VFS.
-                    // For scripts we must fall through to reify_proc_fd
-                    // so our shebang handler can resolve the interpreter
-                    // through the jail's VFS.
-                    let has_shebang = read_shebang_via_proc_fd(&host_path, thread.pid)?.is_some();
-                    if !has_shebang {
-                        info!(
-                            ?current_cmd_guest,
-                            ?host_path,
-                            fd,
-                            "Proc fd link detected: extracting FD for execveat bypass"
-                        );
-                        use_execveat_with_fd = Some(fd);
-                        break;
-                    }
+            let c_argv = final_argv.try_into_cstrings().nix()?;
+            let c_envp = original_envp.try_into_cstrings().nix()?;
+            let c_l_host = loader_host_path.try_into_cstring().nix()?;
 
-                    info!(
-                        ?current_cmd_guest,
-                        ?host_path,
-                        fd,
-                        "Proc fd link has shebang, reifying instead of FD bypass"
-                    );
+            let packer = CommandInvocationPacker::new(c_l_host, c_argv, c_envp);
+            let required_size = packer.required_size();
+            let alloc = super::scratch::allocate_scratch_memory(thread, syscall, required_size)?;
+            let packed = packer.pack_into(alloc.addr(), thread.tracee.memory)?;
+
+            entry_regs.with(|regs| {
+                if is_execveat {
+                    regs.syscall.args[0] = libc::AT_FDCWD as u64;
+                    regs.syscall.args[1] = packed.cmd_addr;
+                    regs.syscall.args[2] = packed.args_table_addr;
+                    regs.syscall.args[3] = packed.env_table_addr;
+                    regs.syscall.args[4] = 0;
                 } else {
-                    info!(
-                        ?current_cmd_guest,
-                        ?host_path,
-                        "Reifying proc fd link for execve (no usable FD)"
-                    );
+                    regs.syscall.args[0] = packed.cmd_addr;
+                    regs.syscall.args[1] = packed.args_table_addr;
+                    regs.syscall.args[2] = packed.env_table_addr;
                 }
-                current_cmd_guest = reify_proc_fd(thread, &host_path)?;
-                final_bin_guest_path = current_cmd_guest.clone();
-                continue;
-            }
-
-            let target = fs::read_link(&host_path)?;
-            let new_cmd_guest = if target.is_absolute() {
-                normalize_path(&target)
-            } else {
-                let mut new_prefix = current_cmd_guest
-                    .parent()
-                    .unwrap_or(Path::new("/"))
-                    .to_path_buf();
-                new_prefix.push(target);
-                normalize_path(&new_prefix)
-            };
-
-            final_bin_guest_path = current_cmd_guest.clone();
-            current_cmd_guest = new_cmd_guest;
-
-            continue;
+            })?;
         }
+        ResolvedTarget::Direct {
+            final_bin_host_path,
+            argv,
+        } => {
+            let cstr = final_bin_host_path.try_to_cstring().nix()?;
+            let alloc =
+                super::scratch::allocate_scratch_memory(thread, syscall, cstr.count_bytes() + 1)?;
+            thread.tracee.memory.write_cstring(&alloc, &cstr)?;
 
-        if let Some(shebang) = read_shebang_via_proc_fd(&host_path, thread.pid)? {
-            info!(?shebang, "Found shebang in script");
-            let mut parts = shebang.split_whitespace();
-            let interp_path: String = parts.next().unwrap().to_string();
-            let interp_args: Vec<String> = parts.map(|s: &str| s.to_string()).collect();
+            let c_argv = argv.try_into_cstrings().nix()?;
+            let c_envp = original_envp.try_into_cstrings().nix()?;
+            let packer = CommandInvocationPacker::new(cstr.clone(), c_argv, c_envp);
+            let required_size = packer.required_size();
+            let alloc_argv =
+                super::scratch::allocate_scratch_memory(thread, syscall, required_size)?;
+            let packed = packer.pack_into(alloc_argv.addr(), thread.tracee.memory)?;
 
-            let mut new_argv = vec![interp_path.clone()];
-            new_argv.extend(interp_args);
-            new_argv.push(current_cmd_guest.to_string_lossy().to_string());
-            new_argv.extend(current_argv.iter().skip(1).cloned());
-            current_argv = new_argv;
-            current_cmd_guest = PathBuf::from(interp_path);
-            final_bin_guest_path = current_cmd_guest.clone();
-            continue;
-        }
+            info!(
+                ?final_bin_host_path,
+                is_execveat, "Rewriting path for direct host execution"
+            );
 
-        if let Some(interp_path) = read_elf_interp(&host_path)? {
-            info!(?interp_path, "Found PT_INTERP in ELF binary");
-            let resolved_interp =
-                thread
-                    .vfs
-                    .resolve(Path::new(&interp_path), Intent::Read, Links::Follow, &cwd);
-
-            match resolved_interp {
-                Ok(interp_res) => {
-                    if interp_res.is_mount_transformed {
-                        info!(
-                            guest_interp = %interp_path,
-                            host_interp = %interp_res.host_path.display(),
-                            "Interpreter is virtualized, rewriting execve/execveat"
-                        );
-                        loader_host_path = Some(interp_res.host_path.to_string_lossy().to_string());
-                        loader_guest_path = Some(interp_path);
-                        final_bin_host_path = Some(host_path);
-                        break;
-                    } else {
-                        info!(
-                            "Interpreter exists on host, transparently available, no rewrite needed"
-                        );
-                        final_bin_host_path = Some(host_path);
-                        final_bin_guest_path = current_cmd_guest.clone();
-                        break;
-                    }
+            entry_regs.with(|regs| {
+                if is_execveat {
+                    regs.syscall.args[0] = libc::AT_FDCWD as u64;
+                    regs.syscall.args[1] = packed.cmd_addr;
+                    regs.syscall.args[2] = packed.args_table_addr;
+                    regs.syscall.args[3] = packed.env_table_addr;
+                    regs.syscall.args[4] = 0;
+                } else {
+                    regs.syscall.args[0] = packed.cmd_addr;
+                    regs.syscall.args[1] = packed.args_table_addr;
+                    regs.syscall.args[2] = packed.env_table_addr;
                 }
-                Err(_) => {
-                    info!("Interpreter not found, letting execve/execveat fail naturally");
-                    final_bin_host_path = Some(host_path);
-                    final_bin_guest_path = current_cmd_guest.clone();
-                    break;
-                }
-            }
+            })?;
         }
-
-        final_bin_host_path = Some(host_path);
-        final_bin_guest_path = current_cmd_guest.clone();
-        break;
-    }
-
-    // Handle proc fd links via execveat(fd, "", AT_EMPTY_PATH) on Android.
-    // This bypasses SELinux restrictions on /proc/self/fd/N paths and
-    // works for memfds that don't exist on any filesystem path.
-    if let Some(fd_num) = use_execveat_with_fd {
-        let packer = CommandInvocationPacker::new("".to_string(), current_argv, original_envp)?;
-        let required_size = packer.required_size();
-        let alloc = super::scratch::allocate_scratch_memory(thread, syscall, required_size)?;
-        let packed = packer.pack_into(alloc.addr(), thread.tracee.memory)?;
-
-        info!(fd_num, "Rewriting execve to execveat with AT_EMPTY_PATH");
-
-        entry_regs.with(|regs| {
-            regs.syscall.nr = execveat;
-            regs.syscall.args[0] = fd_num as u64;
-            regs.syscall.args[1] = packed.cmd_addr;
-            regs.syscall.args[2] = packed.args_table_addr;
-            regs.syscall.args[3] = packed.env_table_addr;
-            regs.syscall.args[4] = libc::AT_EMPTY_PATH as u64;
-        })?;
-
-        return Ok(());
-    }
-
-    if let (Some(l_host), Some(l_guest)) = (loader_host_path, loader_guest_path) {
-        // Rewrite using virtualized loader
-        let mut final_argv = vec![l_guest];
-        final_argv.push(final_bin_guest_path.to_string_lossy().to_string());
-        final_argv.extend(current_argv.iter().skip(1).cloned());
-
-        info!(
-            ?l_host,
-            ?final_argv,
-            "Rewriting execve/execveat for virtualized loader"
-        );
-
-        let packer = CommandInvocationPacker::new(l_host, final_argv, original_envp)?;
-        let required_size = packer.required_size();
-        let alloc = super::scratch::allocate_scratch_memory(thread, syscall, required_size)?;
-        let packed = packer.pack_into(alloc.addr(), thread.tracee.memory)?;
-
-        entry_regs.with(|regs| {
-            if is_execveat {
-                regs.syscall.args[0] = libc::AT_FDCWD as u64;
-                regs.syscall.args[1] = packed.cmd_addr;
-                regs.syscall.args[2] = packed.args_table_addr;
-                regs.syscall.args[3] = packed.env_table_addr;
-                regs.syscall.args[4] = 0;
-            } else {
-                regs.syscall.args[0] = packed.cmd_addr;
-                regs.syscall.args[1] = packed.args_table_addr;
-                regs.syscall.args[2] = packed.env_table_addr;
-            }
-        })?;
-    } else {
-        let final_bin_host_path = final_bin_host_path
-            .expect("final_bin_host_path must be set unless the FD bypass path was taken");
-        let cstr = final_bin_host_path.try_to_cstring().nix()?;
-        let alloc =
-            super::scratch::allocate_scratch_memory(thread, syscall, cstr.count_bytes() + 1)?;
-        thread.tracee.memory.write_cstring(&alloc, &cstr)?;
-
-        let packer = CommandInvocationPacker::new(
-            final_bin_host_path.to_string_lossy().to_string(),
-            current_argv,
-            original_envp,
-        )?;
-        let required_size = packer.required_size();
-        let alloc_argv = super::scratch::allocate_scratch_memory(thread, syscall, required_size)?;
-        let packed = packer.pack_into(alloc_argv.addr(), thread.tracee.memory)?;
-
-        info!(
-            ?final_bin_host_path,
-            is_execveat, "Rewriting path for direct host execution"
-        );
-
-        entry_regs.with(|regs| {
-            if is_execveat {
-                regs.syscall.args[0] = libc::AT_FDCWD as u64;
-                regs.syscall.args[1] = packed.cmd_addr;
-                regs.syscall.args[2] = packed.args_table_addr;
-                regs.syscall.args[3] = packed.env_table_addr;
-                regs.syscall.args[4] = 0;
-            } else {
-                regs.syscall.args[0] = packed.cmd_addr;
-                regs.syscall.args[1] = packed.args_table_addr;
-                regs.syscall.args[2] = packed.env_table_addr;
-            }
-        })?;
     }
 
     Ok(())
@@ -375,4 +489,84 @@ pub fn exec_event_stop(
     thread.vfs.close_readdir_sessions_for_tgid(thread.tgid);
 
     Ok(ThreadAction::Resume)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use tempfile::TempDir;
+
+    #[test]
+    fn test_resolve_symlink_target_absolute() -> Result<()> {
+        let temp_dir = TempDir::new()?;
+        let target_path = temp_dir.path().join("target");
+        fs::File::create(&target_path)?;
+
+        let symlink_path = temp_dir.path().join("link");
+        std::os::unix::fs::symlink("/absolute/guest/target", &symlink_path)?;
+
+        let resolved = resolve_symlink_target(&symlink_path, &PathBuf::from("/guest/link"))?;
+        assert_eq!(resolved, PathBuf::from("/absolute/guest/target"));
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_resolve_symlink_target_relative() -> Result<()> {
+        let temp_dir = TempDir::new()?;
+        let target_path = temp_dir.path().join("target");
+        fs::File::create(&target_path)?;
+
+        let symlink_path = temp_dir.path().join("link");
+        std::os::unix::fs::symlink("target", &symlink_path)?;
+
+        let resolved = resolve_symlink_target(&symlink_path, &PathBuf::from("/guest/link"))?;
+        assert_eq!(resolved, PathBuf::from("/guest/target"));
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_parse_shebang_and_build_argv_simple() -> Result<()> {
+        let temp_dir = TempDir::new()?;
+        let script_path = temp_dir.path().join("script.sh");
+        fs::write(&script_path, "#!/bin/sh -x\necho hello\n")?;
+
+        let tracee_pid = Pid::from_raw(1234);
+        let current_cmd_guest = Path::new("/guest/script.sh");
+        let argv = vec![OsString::from("/guest/script.sh"), OsString::from("hello")];
+
+        let res = parse_shebang_and_build_argv(tracee_pid, &script_path, current_cmd_guest, &argv)?;
+        assert!(res.is_some());
+        let (interp, new_argv) = res.unwrap();
+        assert_eq!(interp, PathBuf::from("/bin/sh"));
+        assert_eq!(
+            new_argv,
+            vec![
+                OsString::from("/bin/sh"),
+                OsString::from("-x"),
+                OsString::from("/guest/script.sh"),
+                OsString::from("hello")
+            ]
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_parse_shebang_and_build_argv_no_shebang() -> Result<()> {
+        let temp_dir = TempDir::new()?;
+        let script_path = temp_dir.path().join("script.sh");
+        fs::write(&script_path, "echo hello\n")?;
+
+        let tracee_pid = Pid::from_raw(1234);
+        let current_cmd_guest = Path::new("/guest/script.sh");
+        let argv = vec![OsString::from("/guest/script.sh"), OsString::from("hello")];
+
+        let res = parse_shebang_and_build_argv(tracee_pid, &script_path, current_cmd_guest, &argv)?;
+        assert!(res.is_none());
+
+        Ok(())
+    }
 }

@@ -251,7 +251,10 @@ fn test_vfs_scenario_whiteout() -> io::Result<()> {
 
     // 3. readdir should not show it
     let entries = vfs.readdir(Path::new("/work"), Path::new("/"))?;
-    let names: std::collections::HashSet<_> = entries.into_iter().map(|e| e.name).collect();
+    let names: std::collections::HashSet<_> = entries
+        .into_iter()
+        .map(|e| e.name.to_string_lossy().into_owned())
+        .collect();
     assert!(!names.contains("dead.txt"));
     Ok(())
 }
@@ -339,7 +342,10 @@ fn test_vfs_deep_nested_whiteout() -> io::Result<()> {
 
     // 4. readdir on 'a' should NOT see 'b'
     let entries = vfs.readdir(Path::new("/work/a"), Path::new("/"))?;
-    let names: std::collections::HashSet<_> = entries.into_iter().map(|e| e.name).collect();
+    let names: std::collections::HashSet<_> = entries
+        .into_iter()
+        .map(|e| e.name.to_string_lossy().into_owned())
+        .collect();
     assert!(!names.contains("b"));
 
     Ok(())
@@ -488,7 +494,10 @@ fn test_vfs_opaque_directory_resurrection() -> io::Result<()> {
 
     // 5. Verify Content is hidden (Ghosting prevention)
     let entries = vfs.readdir(Path::new("/work/dir"), Path::new("/"))?;
-    let names: std::collections::HashSet<_> = entries.into_iter().map(|e| e.name).collect();
+    let names: std::collections::HashSet<_> = entries
+        .into_iter()
+        .map(|e| e.name.to_string_lossy().into_owned())
+        .collect();
     assert!(
         !names.contains("ghost.txt"),
         "Ghost file leaked through opaque directory!"
@@ -532,7 +541,10 @@ fn test_vfs_readdir_opaque_clearing() -> io::Result<()> {
     );
 
     let entries = vfs.readdir(Path::new("/work"), Path::new("/"))?;
-    let names: std::collections::HashSet<_> = entries.into_iter().map(|e| e.name).collect();
+    let names: std::collections::HashSet<_> = entries
+        .into_iter()
+        .map(|e| e.name.to_string_lossy().into_owned())
+        .collect();
 
     assert!(names.contains("file3"));
     assert!(!names.contains("file1"));
@@ -814,9 +826,12 @@ fn test_overlay_dir_merge_readdir() -> io::Result<()> {
     // readdir() must merge both layers and return the key file from the lower
     // layer.
     let merged = vfs.readdir(keys_guest, cwd)?;
-    let names: Vec<_> = merged.iter().map(|e| e.name.as_str()).collect();
+    let names: Vec<_> = merged
+        .iter()
+        .map(|e| e.name.to_string_lossy().into_owned())
+        .collect();
     assert!(
-        names.contains(&"alpine-key.rsa.pub"),
+        names.contains(&"alpine-key.rsa.pub".to_string()),
         "readdir should merge lower-layer files into result: got {:?}",
         names
     );

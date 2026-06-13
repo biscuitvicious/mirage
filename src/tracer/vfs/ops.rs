@@ -1,7 +1,10 @@
 use std::{
     fs::{self, File, OpenOptions, Permissions, create_dir, read_dir, remove_file},
     io,
-    os::unix::fs::{MetadataExt, PermissionsExt},
+    os::unix::{
+        ffi::OsStrExt,
+        fs::{MetadataExt, PermissionsExt},
+    },
     path::{Path, PathBuf},
 };
 
@@ -334,16 +337,17 @@ impl VFS {
 
             for entry in read_dir(&upper_path)? {
                 let entry = entry?;
-                let name = entry.file_name().to_string_lossy().into_owned();
+                let name = entry.file_name();
+                let name_bytes = name.as_bytes();
 
-                if name == "." || name == ".." {
+                if name_bytes == b"." || name_bytes == b".." {
                     continue;
                 }
 
-                if let Some(_stripped) = name.strip_prefix(".wh.") {
+                if name_bytes.starts_with(b".wh.") {
                     // This includes standard whiteouts and .wh..wh..opq
                     whiteouts_to_delete.push(entry.path());
-                } else if name.starts_with(".mirage_") {
+                } else if name_bytes.starts_with(b".mirage_") {
                     // Internal transient files should also be cleaned up
                     whiteouts_to_delete.push(entry.path());
                 } else {

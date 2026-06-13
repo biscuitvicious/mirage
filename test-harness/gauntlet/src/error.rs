@@ -3,7 +3,7 @@ use std::{cell::RefCell, fmt, io, sync::Weak};
 use crate::GauntletTempInner;
 
 thread_local! {
-    pub(crate) static CURRENT_TEMP: RefCell<Option<Weak<GauntletTempInner>>> = RefCell::new(None);
+    pub(crate) static CURRENT_TEMP: RefCell<Option<Weak<GauntletTempInner>>> = const { RefCell::new(None) };
 }
 
 #[derive(Debug)]
@@ -20,10 +20,10 @@ impl fmt::Display for TestError {
 
 fn mark_current_temp_failed() {
     CURRENT_TEMP.with(|cell| {
-        if let Some(weak) = cell.borrow().as_ref() {
-            if let Some(inner) = weak.upgrade() {
-                inner.keep.store(true, std::sync::atomic::Ordering::Relaxed);
-            }
+        if let Some(weak) = cell.borrow().as_ref()
+            && let Some(inner) = weak.upgrade()
+        {
+            inner.keep.store(true, std::sync::atomic::Ordering::Relaxed);
         }
     });
 }
