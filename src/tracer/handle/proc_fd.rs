@@ -6,13 +6,15 @@ use std::{
         fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
         unix::fs::PermissionsExt,
     },
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
 };
 
 use anyhow::Result;
 use nix::unistd::Pid;
 use tempfile::NamedTempFile;
 use tracing::{debug, error, info, warn};
+
+use Component::{Normal, RootDir};
 
 use crate::tracer::{
     thread::TracedThread,
@@ -29,51 +31,30 @@ use crate::tracer::{
 /// `/proc/self` is treated as `tracee_pid` since these paths are interpreted
 /// from the guest's perspective, where "self" means the tracee, not the tracer.
 pub(crate) fn parse_proc_fd_path(path: &Path, tracee_pid: Pid) -> Option<RawFd> {
-    let mut components = path.components();
-
-    // 1. root /
-    if !matches!(components.next(), Some(std::path::Component::RootDir)) {
-        return None;
-    }
-
-    // 2. proc
-    match components.next() {
-        Some(std::path::Component::Normal(p)) if p == "proc" => {}
-        _ => return None,
-    }
-
-    // 3. self or PID
-    match components.next() {
-        Some(std::path::Component::Normal(p)) => {
-            let p_str = p.to_str()?;
-            if p_str != "self" && p_str != tracee_pid.as_raw().to_string() {
-                return None;
-            }
+    let mut comps = path.components();
+    match (
+        comps.next(),
+        comps.next(),
+        comps.next(),
+        comps.next(),
+        comps.next(),
+        comps.next(),
+    ) {
+        (
+            Some(RootDir),
+            Some(Normal(proc)),
+            Some(Normal(pid)),
+            Some(Normal(fd)),
+            Some(Normal(fd_num)),
+            None,
+        ) if proc == "proc"
+            && fd == "fd"
+            && (pid == "self" || pid == tracee_pid.as_raw().to_string().as_str()) =>
+        {
+            fd_num.to_str()?.parse().ok()
         }
-        _ => return None,
+        _ => None,
     }
-
-    // 4. fd
-    match components.next() {
-        Some(std::path::Component::Normal(p)) if p == "fd" => {}
-        _ => return None,
-    }
-
-    // 5. fd number
-    let fd = match components.next() {
-        Some(std::path::Component::Normal(p)) => {
-            let p_str = p.to_str()?;
-            p_str.parse::<RawFd>().ok()?
-        }
-        _ => return None,
-    };
-
-    // Ensure there are no more components
-    if components.next().is_some() {
-        return None;
-    }
-
-    Some(fd)
 }
 
 fn copy_proc_fd_to_temp(fd: RawFd, pid: Pid, temp_file: &NamedTempFile) -> Result<bool> {
@@ -272,8 +253,6 @@ pub(crate) fn reify_proc_fd(thread: &mut TracedThread, proc_fd_path: &Path) -> R
 
     let temp_file = NamedTempFile::new_in(resolved_guest_tmp.host_path)?;
 
-    let tracee_cwd = thread.env.borrow().cwd.clone();
-
     // /proc/<pid>|self/fd/<n> is a magic symlink to the real file. On Linux,
     // fs::copy works because the kernel serves the open fd. On Android
     // (SELinux), open() on /proc/<pid>/fd/<n> returns EACCES.
@@ -282,7 +261,7 @@ pub(crate) fn reify_proc_fd(thread: &mut TracedThread, proc_fd_path: &Path) -> R
         Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
             info!(
                 ?proc_fd_path,
-                ?tracee_cwd,
+                cwd = ?thread.env.borrow().cwd,
                 "Direct copy of proc fd link failed with EACCES, trying pidfd_getfd"
             );
 
@@ -294,7 +273,7 @@ pub(crate) fn reify_proc_fd(thread: &mut TracedThread, proc_fd_path: &Path) -> R
                             ?proc_fd_path,
                             "pidfd_getfd failed, falling back to readlink"
                         );
-                        copy_via_readlink(proc_fd_path, &tracee_cwd, &temp_file)?
+                        copy_via_readlink(proc_fd_path, &thread.env.borrow().cwd, &temp_file)?
                     }
                     Err(e) => {
                         error!(?proc_fd_path, %e, "pidfd_getfd error");
@@ -302,7 +281,7 @@ pub(crate) fn reify_proc_fd(thread: &mut TracedThread, proc_fd_path: &Path) -> R
                     }
                 }
             } else {
-                copy_via_readlink(proc_fd_path, &tracee_cwd, &temp_file)?
+                copy_via_readlink(proc_fd_path, &thread.env.borrow().cwd, &temp_file)?
             }
         }
         Err(e) => {

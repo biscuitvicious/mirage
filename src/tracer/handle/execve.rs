@@ -231,10 +231,7 @@ fn resolve_exec_target_rec(
         return Ok(ResolvedTarget::Suppressed(Errno::EACCES));
     }
 
-    let host_path = resolved.host_path;
-    let file_type = resolved.file_type;
-
-    if let Some(ft) = file_type
+    if let Some(ft) = resolved.file_type
         && ft.is_symlink()
     {
         let is_proc_fd_link = current_cmd_guest.starts_with("/proc/")
@@ -245,7 +242,7 @@ fn resolve_exec_target_rec(
                 .any(|w| w == b"/fd/");
 
         if is_proc_fd_link {
-            match resolve_proc_fd_link(thread, &host_path, &current_cmd_guest)? {
+            match resolve_proc_fd_link(thread, &resolved.host_path, &current_cmd_guest)? {
                 ProcFdResolution::BypassWithFd { fd } => {
                     return Ok(ResolvedTarget::ExecveatWithFd { fd, argv });
                 }
@@ -261,7 +258,7 @@ fn resolve_exec_target_rec(
             }
         }
 
-        let new_cmd_guest = resolve_symlink_target(&host_path, &current_cmd_guest)?;
+        let new_cmd_guest = resolve_symlink_target(&resolved.host_path, &current_cmd_guest)?;
         return resolve_exec_target_rec(
             thread,
             new_cmd_guest,
@@ -272,16 +269,16 @@ fn resolve_exec_target_rec(
     }
 
     if let Some((interp, new_argv)) =
-        parse_shebang_and_build_argv(thread.pid, &host_path, &current_cmd_guest, &argv)?
+        parse_shebang_and_build_argv(thread.pid, &resolved.host_path, &current_cmd_guest, &argv)?
     {
         return resolve_exec_target_rec(thread, interp.clone(), interp, new_argv, iterations + 1);
     }
 
-    if let Some(interp_path) = read_elf_interp(&host_path)? {
+    if let Some(interp_path) = read_elf_interp(&resolved.host_path)? {
         let target = resolve_elf_interpreter(
             &thread.vfs,
             &thread.env.borrow().cwd,
-            &host_path,
+            &resolved.host_path,
             interp_path,
             final_bin_guest_path,
             argv,
@@ -290,7 +287,7 @@ fn resolve_exec_target_rec(
     }
 
     Ok(ResolvedTarget::Direct {
-        final_bin_host_path: host_path,
+        final_bin_host_path: resolved.host_path,
         argv,
     })
 }
