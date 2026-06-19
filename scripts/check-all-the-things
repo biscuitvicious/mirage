@@ -11,12 +11,17 @@ no_build=false
 integration_test=
 benchmark_test=
 pre_commit=
+fix_mode=false
 
 # Option parsing loop
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --no-fmt)
             fmt_mode="no"
+            shift
+            ;;
+        --fix)
+            fix_mode=true
             shift
             ;;
         --fix-clippy)
@@ -54,11 +59,15 @@ done
 # Targets we build against (must be installed on both stable and nightly).
 TARGETS=(
     x86_64-unknown-linux-gnu
-    aarch64-unknown-linux-musl
-    x86_64-unknown-linux-musl
     aarch64-linux-android
-    x86_64-linux-android
 )
+if [[ "$pre_commit" == "true" ]]; then
+    TARGETS+=(
+        aarch64-unknown-linux-musl
+        x86_64-unknown-linux-musl
+        x86_64-linux-android
+    )
+fi
 
 # Prepend --target to each entry in TARGETS for cargo.
 TARGET_ARGUMENTS=()
@@ -101,9 +110,14 @@ echo "-----{ STARTING }-----"
 # 1. Format checking / applying
 if [ "$fmt_mode" != "no" ]; then
     echo
-    echo "-----{ FORMAT: APPLY }-----"
+    echo "-----{ FORMAT: CHECK }-----"
 
-    cargo +nightly fmt --all
+    # Show what would change (--check prints a diff and exits non-zero),
+    # then apply. If no changes needed, --check exits 0 and we skip apply.
+    if ! cargo +nightly fmt --all -- --check 2>&1; then
+        echo "-----{ FORMAT: CHANGES DETECTED, APPLYING }-----"
+        cargo +nightly fmt --all
+    fi
 
     echo "-----{ FORMAT: DONE! }-----"
 fi
@@ -116,7 +130,8 @@ if [[ "$clippy_mode" == "apply" || "$clippy_mode" == "" && "$pre_commit" == true
 
     # Single pass: apply auto-fixes and verify cleanliness.
     # --fix implies --no-deps and --all-targets, so both are explicit here.
-    cargo +nightly clippy --quiet --fix --allow-dirty --no-deps --all-targets \
+    # No --quiet: we want to see any warnings that get auto-fixed.
+    cargo +nightly clippy --fix --allow-dirty --no-deps --all-targets \
         --workspace \
         "${TARGET_ARGUMENTS[@]}" \
         -- -D warnings
@@ -124,11 +139,13 @@ if [[ "$clippy_mode" == "apply" || "$clippy_mode" == "" && "$pre_commit" == true
     echo "-----{ CLIPPY: DONE, ALL CLEAR! }-----"
 else
     echo
-    echo "-----{ CHECK (ALL TARGETS) }-----"
-
-    # Single pass: apply auto-fixes and verify cleanliness.
-    # --fix implies --no-deps and --all-targets, so both are explicit here.
-    cargo check --quiet --all-targets --workspace "${TARGET_ARGUMENTS[@]}"
+    if [ "$fix_mode" = true ]; then
+        echo "-----{ CHECK & FIX (ALL TARGETS) }-----"
+        cargo fix --workspace --all-targets --allow-dirty --allow-no-vcs "${TARGET_ARGUMENTS[@]}"
+    else
+        echo "-----{ CHECK (ALL TARGETS) }-----"
+        cargo check --quiet --all-targets --workspace "${TARGET_ARGUMENTS[@]}"
+    fi
 
     echo "-----{ CHECK: DONE, ALL CLEAR! }-----"
 fi
@@ -152,15 +169,25 @@ if [[ "$benchmark_test" != "true" ]]; then
     echo
     echo "-----{ TEST (PER TARGET STRATEGY) }-----"
 
-    echo "-----{ TARGET: X86_64-UNKNOWN-LINUX-GNU/MUSL }-----"
-    cargo test --quiet --workspace --lib --bins --target x86_64-unknown-linux-gnu --target x86_64-unknown-linux-musl
+    if [[ "$pre_commit" == "true" ]]; then
+        echo "-----{ TARGET: X86_64-UNKNOWN-LINUX-GNU/MUSL }-----"
+        cargo test --quiet --workspace --lib --bins --target x86_64-unknown-linux-gnu --target x86_64-unknown-linux-musl
+    else
+        echo "-----{ TARGET: X86_64-UNKNOWN-LINUX-GNU }-----"
+        cargo test --quiet --workspace --lib --bins --target x86_64-unknown-linux-gnu
+    fi
 
-    echo "-----{ TARGET: AARCH64-UNKNOWN-LINUX-MUSL }-----"
-    # Single-threaded under QEMU user-mode emulation to avoid thread-spawning bugs.
-    cargo test --quiet --workspace --lib --bins --target aarch64-unknown-linux-musl -- --test-threads=1
+    if [[ "$pre_commit" == "true" ]]; then
+        echo "-----{ TARGET: AARCH64-UNKNOWN-LINUX-MUSL }-----"
+        # Single-threaded under QEMU user-mode emulation to avoid thread-spawning bugs.
+        cargo test --quiet --workspace --lib --bins --target aarch64-unknown-linux-musl -- --test-threads=1
 
-    echo "-----{ TARGETS: AARCH64-LINUX-ANDROID & X86_64-LINUX-ANDROID }-----"
-    cargo test --quiet --workspace --no-run --target aarch64-linux-android --target x86_64-linux-android
+        echo "-----{ TARGETS: AARCH64-LINUX-ANDROID & X86_64-LINUX-ANDROID }-----"
+        cargo test --quiet --workspace --no-run --target aarch64-linux-android --target x86_64-linux-android
+    else
+        echo "-----{ TARGET: AARCH64-LINUX-ANDROID }-----"
+        cargo test --quiet --workspace --no-run --target aarch64-linux-android
+    fi
 
 
     if [[ "$integration_test" == "true" || "$integration_test" == "" && "$pre_commit" == true ]]; then
@@ -168,6 +195,11 @@ if [[ "$benchmark_test" != "true" ]]; then
         echo "-----{ INTEGRATION TEST (X86_64-UNKNOWN-LINUX-GNU/MUSL TARGETS ONLY) }-----"
 
         cargo test --quiet --workspace --tests --target x86_64-unknown-linux-gnu --target x86_64-unknown-linux-musl
+    else
+        echo
+        echo "-----{ GAUNTLET INTEGRATION TEST (X86_64-UNKNOWN-LINUX-GNU TARGET ONLY) }-----"
+
+        cargo test --quiet --workspace --test e2e_gauntlet --target x86_64-unknown-linux-gnu
     fi
 fi
 
