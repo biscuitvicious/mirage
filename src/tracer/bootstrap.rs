@@ -9,8 +9,7 @@ use std::{
     os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
     sync::Arc,
-    thread,
-    time::{Duration, Instant},
+    time::Instant,
 };
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -21,8 +20,7 @@ use nix::{
         ptrace,
         signal::{
             self,
-            Signal::{SIGKILL, SIGSTOP, SIGTRAP},
-            kill,
+            Signal::{SIGSTOP, SIGTRAP},
         },
         wait::WaitStatus as NixWaitStatus,
     },
@@ -754,17 +752,57 @@ impl BootstrapForkParent {
         // successful execve, the write end is closed by CLOEXEC, making read()
         // return 0.
         //
+        // We use poll(2) to wait for the pipe to become readable rather than
+        // sleep-spinning on EAGAIN. This handles two cases efficiently:
+        // - EOF (POLLHUP): execve succeeded and CLOEXEC closed the write end.
+        // - Data (POLLIN): child wrote its 8-byte error payload.
+        //
+        // If poll times out we check waitpid(WNOHANG) to detect silent child
+        // death (e.g. killed by SIGKILL before reaching the pipe write).
+        //
         // Failure modes:
         // - bytes == 8:  startup error; decode and return it.
         // - bytes == 0:  EOF via CLOEXEC on execve — success.
-        // - EAGAIN:      child still starting up; poll until ready or child exits.
-        // - EINTR:       signal interrupted the read; retry immediately.
+        // - EINTR:       signal interrupted poll or read; retry immediately.
         // - 0 < bytes < 8: partial read — should not occur since 8-byte pipe writes are
-        //   atomic (well under PIPE_BUF), but handled defensively by bailing.
+        //   atomic (well under PIPE_BUF), but handled defensively.
         // - other errno: unexpected fd error; bail immediately.
         let result = (|| -> Result<Option<(StartupStage, Errno)>, anyhow::Error> {
-            let mut attempts = 0;
             let startup_err = loop {
+                // Block until the pipe is readable or a 5s safety timeout fires.
+                // 5s is generous enough that no real startup will hit it; if we
+                // do time out it means the child died without touching the pipe.
+                let mut pfd = libc::pollfd {
+                    fd: read_fd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                let poll_ret = unsafe { libc::poll(&mut pfd, 1, 5_000) };
+
+                if poll_ret == -1 {
+                    if Errno::last() == Errno::EINTR {
+                        continue; // signal interrupted poll, retry
+                    }
+                    return Err(anyhow!(
+                        "poll() on child status pipe failed: {}",
+                        Errno::last()
+                    ));
+                }
+
+                if poll_ret == 0 {
+                    // Timed out — check whether the child died silently.
+                    match nix::sys::wait::waitpid(child, Some(nix::sys::wait::WaitPidFlag::WNOHANG))
+                    {
+                        Ok(NixWaitStatus::Exited(_, _)) | Ok(NixWaitStatus::Signaled(_, _, _)) => {
+                            return Err(anyhow!("Child died during startup"));
+                        }
+                        _ => {
+                            return Err(anyhow!("No response from child (startup timeout)"));
+                        }
+                    }
+                }
+
+                // poll_ret > 0: pipe is readable (POLLIN or POLLHUP).
                 let mut err_buf = [0i32; 2];
                 let bytes = unsafe { libc::read(read_fd, err_buf.as_mut_ptr() as *mut _, 8) };
 
@@ -774,60 +812,20 @@ impl BootstrapForkParent {
                 }
 
                 if bytes == 0 {
-                    break None; // pipe closed — either execve success or child died silently
+                    break None; // EOF — execve success (CLOEXEC closed write end)
                 }
 
                 if bytes > 0 && bytes < 8 {
-                    // Partial read (0 < bytes < 8): shouldn't happen with atomic
-                    // pipe writes, but bail rather than silently corrupt the error
-                    // message.
                     return Err(anyhow!(
                         "Partial read from child status pipe: {} of 8 bytes",
                         bytes
                     ));
                 }
 
-                if bytes != -1 {
-                    return Err(anyhow!(
-                        "Unexpected return value reading child status pipe: {bytes}",
-                    ));
-                }
-
+                // bytes == -1
                 match Errno::last() {
-                    // interrupted by signal, retry immediately
-                    Errno::EINTR => {}
-                    Errno::EAGAIN => {
-                        // Child still starting up. Check if it died unexpectedly.
-                        match nix::sys::wait::waitpid(
-                            child,
-                            Some(nix::sys::wait::WaitPidFlag::WNOHANG),
-                        ) {
-                            Ok(NixWaitStatus::Exited(_, _))
-                            | Ok(NixWaitStatus::Signaled(_, _, _)) => {
-                                return Err(anyhow!("Child died during startup"));
-                            }
-                            Ok(_) => {
-                                // Still alive (or stopped/continued) — keep
-                                // polling.
-                            }
-                            Err(e) => {
-                                // waitpid failed (e.g. ECHILD if already reaped, EINTR).
-                                // Treat as fatal to avoid spinning forever on a phantom child.
-                                return Err(anyhow!(
-                                    "waitpid failed while polling child status: {e}"
-                                ));
-                            }
-                        }
-
-                        attempts += 1;
-                        if attempts > 100 {
-                            let _ = kill(child, SIGKILL);
-                            let _ = nix::sys::wait::waitpid(child, None); // reap to avoid zombie
-                            return Err(anyhow!("No response from child (startup timeout)"));
-                        }
-
-                        thread::sleep(Duration::from_millis(2));
-                    }
+                    Errno::EINTR => continue,  // signal interrupted read, retry poll
+                    Errno::EAGAIN => continue, // defensive: shouldn't happen after poll
                     other => {
                         return Err(anyhow!(
                             "Unexpected error reading child status pipe: {}",
@@ -880,7 +878,11 @@ impl BootstrapForkParent {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(target_arch = "x86_64")]
+    use nix::sys::signal::{SIGKILL, kill};
     use std::ffi::CStr;
+    #[cfg(target_arch = "x86_64")]
+    use std::{thread, time::Duration};
 
     fn parse_envp(envp: &[CString]) -> Vec<(&str, &str)> {
         envp.iter()
@@ -1221,13 +1223,17 @@ mod tests {
 
     #[test]
     #[cfg(target_arch = "x86_64")]
-    fn test_read_child_status_pipe_timeout() {
+    fn test_read_child_status_pipe_slow_child_succeeds() {
+        // With poll(2) and a 5s timeout, a child that takes 500ms to close the
+        // pipe (simulating a slow execve) must now succeed rather than timeout.
+        // Previously with the 200ms spin-loop this would have timed out.
         let (read_fd, write_fd) = create_test_pipe();
 
         match unsafe { fork() }.unwrap() {
             ForkResult::Child => {
                 unsafe { libc::close(read_fd) };
-                // Sleep longer than the parent's timeout (100 × 2ms = 200ms).
+                // Simulate a slow-starting child: sleep 500ms then close write
+                // end to signal execve success.
                 thread::sleep(Duration::from_millis(500));
                 unsafe { libc::close(write_fd) };
                 unsafe { libc::_exit(0) };
@@ -1235,12 +1241,8 @@ mod tests {
             ForkResult::Parent { child } => {
                 unsafe { libc::close(write_fd) };
                 let result = BootstrapForkParent::read_child_status_pipe(read_fd, child);
-                assert!(result.is_err(), "expected timeout error, got {result:?}");
-                let msg = result.unwrap_err().to_string();
-                assert!(
-                    msg.contains("startup timeout"),
-                    "expected timeout message, got: {msg}"
-                );
+                assert!(result.is_ok(), "expected Ok for slow child, got {result:?}");
+                assert_eq!(result.unwrap(), None);
 
                 let _ = nix::sys::wait::waitpid(child, None);
             }
