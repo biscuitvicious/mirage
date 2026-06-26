@@ -1371,6 +1371,7 @@ mod tests {
 
         let result = panic::catch_unwind(AssertUnwindSafe(|| {
             let tmp = GauntletTemp::new(&env).unwrap();
+            tmp.set_report_sink(Box::new(Vec::<u8>::new()));
             // Create a report with in-memory data
             let report = Report::new(
                 vec![],
