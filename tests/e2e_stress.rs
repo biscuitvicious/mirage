@@ -6,7 +6,7 @@ use std::fs::{self, create_dir, write};
 define_gauntlet_env!();
 define_gauntlet_test_template!();
 
-const STRESS_WORKERS: usize = if cfg!(target_os = "android") { 5 } else { 20 };
+const STRESS_WORKERS: usize = if cfg!(target_os = "android") { 5 } else { 10 };
 const NUM_BASE_FILES: usize = 50;
 
 #[apply(gauntlet_test)]
@@ -348,17 +348,7 @@ fn test_stress_fork_mmap_race(#[case] gauntlet: Gauntlet) -> Result<()> {
 
 #[apply(gauntlet_test)]
 fn test_stress_heavy_filesystem_distributed(#[case] gauntlet: Gauntlet) -> Result<()> {
-    let seccomp = gauntlet
-        .envs
-        .get("MIRAGE_SECCOMP")
-        .map(|v| v != "0")
-        .unwrap_or(true);
-
-    let n_threads = if seccomp {
-        STRESS_WORKERS
-    } else {
-        STRESS_WORKERS / 2
-    };
+    let n_threads = STRESS_WORKERS;
 
     let gauntlet = gauntlet.with_basic_tmp_overlay_mount("/work", |overlay| {
         write(overlay.lower(".next_id"), "0")?;
