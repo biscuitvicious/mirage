@@ -1,5 +1,9 @@
 # Mirage Development Guidelines
 
+## Backwards Compatibility
+
+**There are no external users of this codebase.** Backwards compatibility with existing CLI syntax, internal APIs, or type definitions is explicitly *not* a goal — maintaining it would be legacy burden with no benefit. All refactors and redesigns assume a clean break: old types are deleted, old syntax is removed, old shims are inlined and discarded.
+
 ## General
 
 **Import ordering:** `std` → deps → workspace crates (`util::`) → same crate (`crate::`) → parent (`super::`).
@@ -24,6 +28,10 @@
 
 **Tests:** Inline `#[cfg(test)] mod tests` for unit. E2E in `tests/e2e_*.rs` via rstest + gauntlet.
 
+### Design Preferences
+
+- **AsRef conversions:** Prefer using `AsRef<Path>` instead of `&Path` to enable zero-cost conversions and readability shortcuts for paths. More generally, prefer `AsRef` generics (like `AsRef<[T]>`) for any slice or collection that implements similar intelligent `AsRef`-aware mapping.
+
 ## Handler Architecture
 
 - **One module per domain** in `handle/`. Group related syscalls.
@@ -38,7 +46,10 @@
 
 ## VFS
 
-See `src/tracer/AGENTS.md` for full VFS semantics. In short: lower (RO) → upper (RW) → workdir. CoW on first write. Atomic copy-up via staging + rename.
+See `src/tracer/AGENTS.md` for full VFS semantics. 
+
+* **Overlay Stack:** lower (RO) → upper (RW) → workdir. CoW on first write. Atomic copy-up via staging + rename.
+* **Mount Precedence & Resolution:** VFS path resolution employs a **reverse-lookup first-match** scan. Sub-mounts must thus be registered after parent mounts to be accessible. Allows mount shadowing semantics when adding later mounts. (Work in Progress)
 
 ## Seccomp
 
@@ -110,3 +121,19 @@ type(scope): description
 - Breaking change: `feat(vfs)!: remove old API`.
 
 **Examples:** `fix(android): reify linkat fd links`, `perf(vfs): skip copy-up for ro mounts`.
+
+## Project Planning & Documentation
+
+Mirage uses `TODO.md` and `ROADMAP.md` at the project root to manage pending tasks and strategic direction. Detailed technical designs are stored in the `plan/` directory. 
+
+### Plan Creation & Execution Format
+
+To create a plan document according to format, start with an idea or todo-list. Analyze the entire codebase and determine what changes would need to be made to implement the project, separated into logical steps. This is the "plan", the meat of the document. Based on the plan, construct a TODO-list of what would need to be done to implement the plan and place it at the top of the document. The plan is now ready to be executed. Check off each task on the TODO-list at the top of the document as they are completed. When completed, follow the strict lifecycle rules below to archive the document and update project indices.
+
+### Plan Lifecycle
+
+To maintain order and prevent old documents from cluttering active workspaces, adhere to the following strict lifecycle for plan documents:
+
+1. **Active Plans:** Work-in-progress or deferred architectural plans reside directly in `plan/`.
+2. **Completed Plans:** When all action items or phases in a plan document have been fully implemented, it must be migrated to `plan/done/` using `git mv`.
+3. **Status Tracking:** Every document in `plan/` (active or done) must be explicitly listed in the **Plan Document Status** table inside `TODO.md`. When a plan is moved to `done/`, its path in the table must be updated to include the `done/` prefix, and any "dangling" references to the `plan/DOCUMENT.md` path in other `.md` files must also be updated to reflect the `done/` move.

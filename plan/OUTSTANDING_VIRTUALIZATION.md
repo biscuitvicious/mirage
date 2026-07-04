@@ -22,21 +22,21 @@ This document outlines the requirements and strategies for virtualizing the rema
 
 *   **Objective:** Provide a consistent "root-like" identity for applications that require UID 0 to function (e.g., package managers).
 *   **Implementation:** Suppress these syscalls to return virtualized IDs (defaulting to host UID/GID for transparency, configurable via `--uid`/`--gid`).
-*   **Status:** Fully implemented. See `plan/IDENTITY_VIRTUALIZATION.md` for design details.
+*   **Status:** Fully implemented. See `plan/done/IDENTITY_VIRTUALIZATION.md` for design details.
 
-## 3. Process & PID Namespace — ⏸️ DEFERRED
+## 3. Process & PID Namespace — ⏸️ DEFERRED INDEFINITELY
 **Syscalls:** `getpid`, `getppid`, `gettid`, `wait4`, `waitid`.
 
 > **Superseded by `plan/PID_VIRTUALIZATION.md`.**
 >
-> Partial PID virtualization creates dangerous coherence gaps (e.g. `getpid()` returns a virtual value but `/proc/self/status`, `si_pid`, and `waitpid()` return host values). Deferred until the full coherent PID namespace can be implemented. See `plan/PID_VIRTUALIZATION.md` for the complete surface inventory, architecture, and phased roadmap (estimated 3–6 months).
+> Partial PID virtualization creates dangerous coherence gaps (e.g. `getpid()` returns a virtual value but `/proc/self/status`, `si_pid`, and `waitpid()` return host values). Deferred indefinitely per project decision on 2026-06-27 to focus exclusively on VFS overlay correctness and validation. See `plan/PID_VIRTUALIZATION.md` for details.
 
-## 4. Signal Isolation — ⏸️ DEFERRED
+## 4. Signal Isolation — ⏸️ DEFERRED INDEFINITELY
 **Syscalls:** `kill`, `tkill`, `tgkill`.
 
 > **Superseded by `plan/PID_VIRTUALIZATION.md`.**
 >
-> Depends on PID namespace foundation. Deferred alongside it.
+> Depends on PID namespace foundation. Deferred indefinitely alongside it.
 
 ## 5. Resource Constraints
 **Syscalls:** `prlimit64`, `getrlimit`, `setrlimit`.
@@ -69,8 +69,8 @@ This document outlines the requirements and strategies for virtualizing the rema
 | Category | Primary Strategy | Complexity | Priority | Status |
 | :--- | :--- | :--- | :--- | :--- |
 | **Identity** | Static Mocking (Return 0) | Low | High | ✅ Implemented |
-| **Process** | Bi-directional PID Mapping | Medium | — | ⏸️ Deferred (see PID_VIRTUALIZATION.md) |
-| **Signals** | PID Translation + Boundary Check | Medium | — | ⏸️ Deferred (see PID_VIRTUALIZATION.md) |
+| **Process** | Bi-directional PID Mapping | Medium | — | ⏸️ Deferred (Indefinitely) |
+| **Signals** | PID Translation + Boundary Check | Medium | — | ⏸️ Deferred (Indefinitely) |
 | **VFS (futimens)** | FD Lookup + RO Check | Low | Medium | ✅ Implemented |
 | **Resources** | Limit Masking | Low | Medium | ✅ Implemented |
 | **Memory** | Passthrough + Collision Guard | Low | Low | 📋 Open |

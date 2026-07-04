@@ -5,14 +5,19 @@
 | File | Topic | Status | Notes |
 |------|-------|--------|-------|
 | `done/GAUNTLET_REDESIGN.md` | Gauntlet type-state + Command refactor | **Complete** | Migrated to `done/`. Final design uses `Arc<GauntletTemp>` instead of type-state. |
+| `done/E2E_ANDROID.md` | Remote ADB E2E Testing Plan | **Complete** | Migrated to `done/`. All 4 phases implemented. |
 | `done/THREADING_TODO.md` | Pthread tracing (CLONE event semantics, etc.) | **Complete** | Migrated to `done/`. All P0/P1/P2 items implemented: tgid tracking, `Arc<RefCell<ProcessEnvironment>>`, readdir session keying by tgid, bump-offset scratch allocator, exit_group interception, PTRACE_EVENT_EXEC cleanup, signal audit. |
 | `done/VFS_OPTIMIZATIONS_TODO.md` | VFS perf phase 1 (ancestor cache, etc.) | **Complete** | Migrated to `done/`. All 3 optimizations done. |
 | `SECCOMP_MIGRATION.md` | Seccomp-BPF filter integration | **Mostly Complete** | Phases 1-4a done. **Phase 4b (Android Validation) is OPEN.** PTRACE_CONT exit skip is deferred. |
-| `VFS_SIDE_EFFECT_FREE.md` | Decouple path discovery from filesystem mutation | **Complete** | All 5 steps done. 1200+ gauntlet tests green. |
-| `VFS_DIET_PLAN.md` | Break `vfs/mod.rs` into submodules | **Complete** | All 5 steps done. `mod.rs` is now ~150 lines. |
-| `COLOCATE_SYSCALL_HANDLERS.md` | Break handlers out of `thread.rs` into `handle/` | **Complete** | All 18 steps implemented. `handle/` module tree exists with all planned submodules. Dispatcher uses explicit `match` instead of speculative `try_*` chain. |
+| `done/VFS_SIDE_EFFECT_FREE.md` | Decouple path discovery from filesystem mutation | **Complete** | All 5 steps done. 1200+ gauntlet tests green. |
+| `done/VFS_DIET_PLAN.md` | Break `vfs/mod.rs` into submodules | **Complete** | All 5 steps done. `mod.rs` is now ~150 lines. |
+| `done/COLOCATE_SYSCALL_HANDLERS.md` | Break handlers out of `thread.rs` into `handle/` | **Complete** | All 18 steps implemented. `handle/` module tree exists with all planned submodules. Dispatcher uses explicit `match` instead of speculative `try_*` chain. |
+| `GUEST_MOUNT_VIRTUALIZATION.md` | Dynamic runtime mount operations | **Open** | Allows guest to use `mount` and `umount2` to reconfigure the VFS stack at runtime. |
+| `VFS_OVERLAY_REDESIGN.md` | VFS MountStack and reverse-lookup redesign | **Open** | Encapsulates VFS mounts in MountStack and implements reverse-lookup first-match path matching. |
 | `VFS_OPTIMIZATIONS_TODO_2.md` | VFS perf phase 2 | **Mostly Complete** | Optimizations 5-10 done. **Optimization 4 (Gauntlet cwd) is OPEN.** |
 | `SYSCALL_KNOWLEDGE_REFACTOR.md` | TracedSyscall refactor | **Deferred / Superseded** | Auto-resolve DSL refactor addressed most goals. Enum-based dispatch remains a future idea. |
+| `done/IDENTITY_VIRTUALIZATION.md` | Virtual UID/GID simulation (fakeroot) | **Complete** | Migrated to `done/`. Enables root/identity faking via `--uid`/`--gid`. |
+| `PID_VIRTUALIZATION.md` | Coherent PID/signal namespace isolation | **Deferred** | Implementation of `--init`/`--rootfs` and PID virtualization deferred indefinitely to prioritize VFS redesign and validation. |
 | `OUTSTANDING_VIRTUALIZATION.md` | Remaining syscall virtualization gaps | **Open** | See Syscall Coverage Gaps below. |
 | `SYSCALL_COVERAGE.md` | Syscall coverage inventory | **Open** | Reference document; see gaps below. |
 
@@ -23,8 +28,9 @@
 ### Core Tracer
 
 - [x] `src/tracer/vfs/resolve.rs:128` — **Outdated TODO**: "Refactor `resolve` to be side-effect free. Currently, it performs CoW and resurrection". The VFS side-effect-free refactor is complete per `plan/VFS_SIDE_EFFECT_FREE.md`. This comment should be removed or updated.
-- [ ] **Mount Virtualization**: Implement safe guest-initiated `mount` and `umount2` virtualization. Currently suppressed with `EPERM`. See `plans/GUEST_MOUNT_VIRTUALIZATION.md` for the analysis and proposed implementation strategy.
-- [ ] **UTF-8 String Filename Flaw**: Refactor the execution engine and VFS to handle paths, arguments, and environment variables as raw byte sequences (`[u8]` / `OsString` / `PathBuf`) instead of UTF-8 `String`s. Linux allows arbitrary non-UTF-8 bytes in pathnames and arguments, so using `String` is technically a major correctness flaw that could lead to failures when executing binaries or scripts with invalid UTF-8 paths.
+- [ ] **Mount Virtualization**: Implement safe guest-initiated `mount` and `umount2` virtualization. Currently suppressed with `EPERM`.
+- [ ] **Mount Target Validation**: Enforce that the target path's parent directory (and the target itself) must exist in the VFS view prior to mounting, both for CLI-configured mounts (panic at startup) and dynamic guest `mount` syscalls (return `ENOENT`).
+- [x] **UTF-8 String Filename Flaw**: Refactor the execution engine and VFS to handle paths, arguments, and environment variables as raw byte sequences (`[u8]` / `OsString` / `PathBuf`) instead of UTF-8 `String`s. Linux allows arbitrary non-UTF-8 bytes in pathnames and arguments, so using `String` is technically a major correctness flaw that could lead to failures when executing binaries or scripts with invalid UTF-8 paths.
 
 ### Gauntlet Harness
 
@@ -57,20 +63,20 @@
 | `setuid` / `setgid` | **Mocked** | SECCOMP_RET_ERRNO(0). Will be made mutable in Phase 2. |
 | `uname` | **Done** | `nodename` → "localhost" already implemented. |
 
-### Process / PID Namespace (High Priority — Not Started)
+### Process / PID Namespace (High Priority — DEFERRED)
 
 | Syscall | Status | Notes |
 |---------|--------|-------|
-| `getpid` | **Not in BPF filter, no handler** | In seccomp mode it already passes through without stop. In non-seccomp mode it triggers a `PtraceSyscall` stop but is skipped by the handler. Should return virtual PID. |
-| `getppid` / `gettid` | **Not in BPF filter, no handler** | Need `PidMap` in Hypervisor for bi-directional HostPID ↔ GuestPID mapping. |
-| `wait4` / `waitid` | **Not in BPF filter, no handler** | Container-aware reaping. Entry: translate GuestPID → HostPID. Exit: translate HostPID → GuestPID. |
+| `getpid` | **DEFERRED** | Unchanged on host. PID virtualization deferred. |
+| `getppid` / `gettid` | **DEFERRED** | PID virtualization deferred. |
+| `wait4` / `waitid` | **DEFERRED** | PID virtualization deferred. |
 
-### Signals (High Priority — Not Started)
+### Signals (High Priority — DEFERRED)
 
 | Syscall | Status | Notes |
 |---------|--------|-------|
-| `kill` | **Not in BPF filter, no handler** | Exists in registry (x86_64 nr 62). Validate target against `PidMap`; return `ESRCH` for host PIDs. Rewrite GuestPID → HostPID for valid targets. |
-| `tkill` / `tgkill` | **Not in BPF filter, no handler** | Similar to `kill` but thread-directed. |
+| `kill` | **DEFERRED** | Signal virtualization deferred. |
+| `tkill` / `tgkill` | **DEFERRED** | Signal virtualization deferred. |
 
 ### VFS / Filesystem (Medium Priority — Partially Started)
 
@@ -105,41 +111,7 @@
 
 ---
 
-## Recommended Plan of Attack
-
-### Wave 1: Cleanup & Quick Wins
-
-1. **~~Update `TODO.md` and prune outdated comments~~** — **Done**. Test-suite FIXMEs/TODOs cleared. Remaining: stale TODO in `src/tracer/vfs/resolve.rs`.
-2. **Remove debug-only syscalls from BPF filter or add handlers** — `socket`, `connect`, and `ioctl` on x86_64 cause ptrace stops but do nothing. Removing them reduces overhead. Alternatively, implement a minimal `EPERM`/`EAFNOSUPPORT` guard.
-3. **Add `fchmodat2` to the filter + auto-resolve** — It's a real syscall that programs use. Missing it means it bypasses virtualization.
-
-### Wave 2: Identity Virtualization (High Impact, Low Complexity)
-
-4. **~~Phase 1: Static identity (getuid/geteuid/getgid/getegid)~~** — **Done**. Configurable via `--uid`/`--gid`. Transparent default (host UID/GID). E2e tests pass.
-5. **Phase 2: Extended identity (getresuid/getresgid/getgroups/setgroups)** — Add scratch-memory write handlers for multi-value identity syscalls. Implement mutable identity via setgroups/setfsuid/setfsgid.
-6. **Phase 3: PID namespace (getpid/getppid/gettid)** — Introduce `PidMap` in Hypervisor. Assign guest PIDs at bootstrap/fork/clone.
-7. **Phase 4: Signal & wait translation (kill/wait4)** — Bidirectional PID translation for correctness.
-
-### Wave 3: Signal & Resource Guards
-
-6. **Signal isolation** — Add `kill`, `tkill`, `tgkill` to the filter. Validate target PID against the Hypervisor's thread list. Return `ESRCH` for host PIDs; rewrite GuestPID → HostPID for in-jail targets.
-7. **~~Resource limit mocking~~** — **Done**. `getrlimit`, `prlimit64`, and `setrlimit` are virtualized. E2E tests pass.
-
-### Wave 4: VFS Hardening
-
-8. **`futimens` / `mount` / `umount2`** — Add `mount`/`umount2` suppression (`EPERM`). Implement `futimens` using the existing fd-based infrastructure (check `synthetic_fds`, RO mounts).
-9. **`wait4` / `waitid`** — Full PID namespace. Requires bi-directional `PidMap` and is the most complex of the high-priority items. Defer until after identity and signals are solid.
-
-### Wave 5: Deferred / Low Priority
-
-10. **Memory collision guard** — Only if we observe `mmap` colliding with the scratch area.
-11. **Network namespace isolation** — Only if there's a concrete use case.
-12. **Optimization 4 (Gauntlet cwd)** — Add cwd to Gauntlet and pass it to mirage via `--workdir`.
-13. **Phase 4b (Android Validation)** — Build for `aarch64-linux-android` and test on Termux.
-
----
-
-## Completed (from original TODO.md)
+## Completed Features
 
 - **Deep virtual existence** — mount ancestors appear as real directories for stat/readdir/access/chdir
 - **Signal propagation** — SIGINT/SIGTSTP/SIGCONT/SIGSTOP with proper SEIZE-mode group-stop handling (PTRACE_LISTEN)
@@ -149,4 +121,4 @@
 - **Threading support** — CLONE flag detection, shared `ProcessEnvironment`, readdir tgid keying, scratch bump allocator, exit_group, exec cleanup
 - **VFS diet + side-effect-free resolution** — modularization and CoW planning/execution split
 - **Seccomp-BPF migration** — PTRACE_SEIZE, BPF filter, lazy GETREGS
-
+- **Raw byte sequence paths** — execution engine and VFS use raw byte slices/paths instead of UTF-8 Strings

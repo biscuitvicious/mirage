@@ -4,7 +4,7 @@
 >
 > **What Mirage is not:** A security sandbox. Does not isolate network, PIDs, signals, or UIDs. Goal is virtualization convenience, not security isolation.
 
-See [DEV_GUIDELINES.md](DEV_GUIDELINES.md) for code conventions and [DEV_WORKFLOW.md](DEV_WORKFLOW.md) for common workflows.
+See [DEV_GUIDELINES.md](DEV_GUIDELINES.md) for code conventions, [DEV_WORKFLOW.md](DEV_WORKFLOW.md) for common workflows, [TODO.md](TODO.md) for current task lists, and [ROADMAP.md](ROADMAP.md) for the prioritized implementation stages.
 
 ## AGENTS.md Maintenance
 
@@ -52,15 +52,6 @@ src/main.rs → src/app.rs (CLI)
 | `TraceeThread` | `tracee/thread.rs` | Low-level: pid, registers, memory, syscall info. |
 | `VFS` | `tracer/vfs/mod.rs` | Mount stack (`Vec<MountEntry>`), path resolution, CoW. |
 | `MountEntry` | `tracer/vfs/mod.rs` | `host_path`, `guest_path`, `MountMode` (ReadOnly/ReadWrite/WorkDir), `anchor`. |
-
-## Critical Invariants
-
-1. Path isolation: guest sees `/`, physically at jail root.
-2. `/dev`, `/proc`, `/sys` pass through to host untouched.
-3. SIGSTOP on fork/clone suppressed (shell must not see child suspended).
-4. `ESRCH` from ptrace resume silently ignored (process already exited — race condition).
-5. Never operate on paths blindly — always resolve via VFS mount stack.
-6. Mount ordering matters: args processed sequentially. `-b /path:/` shadows everything before it. Always put sub-mounts *after* the root mount.
 
 ## Ptrace Invariants
 

@@ -1,23 +1,59 @@
 # Coherent PID Namespace Virtualization Plan
 
-> **Status:** Design document — not yet implemented.  
-> **Last updated:** 2026-04-27  
+> **Status:** **DEFERRED (Project Decision)**  
+> **Last updated:** 2026-06-27  
 > **Owner:** mirage maintainers  
 > **Estimated effort:** 3–6 months of focused work (full-time equivalent).  
 
-## 1. Executive Summary
+> [!IMPORTANT]
+> **Project Deferral Notice:**  
+> Implementation of this plan—including the `--init` flag and process namespace virtualization—is **deferred indefinitely**.  
+> The project's immediate next focus is a subtle but complete redesign of the **VFS overlay mechanisms**, which do not currently work as required. Replicating `proot`'s container capabilities is a secondary goal; Mirage's primary value is providing robust, out-of-the-box partial filesystem virtualization. Process/namespace isolation will not be implemented until VFS correctness is thoroughly validated.
 
-Mirage's long-term goal is to let users "boot" into a guest Linux distribution (Alpine, CoreOS, etc.) on Android without root — the same use-case `proot` serves today, but with a mount-stack filesystem model instead of chroot. For this to work transparently, the guest OS must see a coherent process tree where `getpid()` returns a stable virtual PID, signals reach the right process, `waitpid()` reports the right child, and `/proc` reflects the guest's view of the world.
+## 1. Design Directive: VFS Mode vs. Init Mode
+
+Mirage supports two distinct, orthogonal operating modes. PID and process namespace virtualization is **strictly opt-in** and does not apply globally:
+
+1.  **VFS Mode (Default):**
+    *   Optimized for partial filesystem virtualization (bind mounts, CoW overlays).
+    *   No process, thread, signal, or `/proc` namespace virtualization is active.
+    *   Processes operate using host-transparent identifiers with native BPF filter execution speed.
+2.  **Init Mode (System Isolation):**
+    *   Explicitly enabled via the **`--init`** flag or implicitly triggered by the **`--rootfs`** macro.
+    *   Triggers the full process, signal, and `/proc` virtualization described in this document.
+    *   Designed for running isolated guest OS distributions (like Alpine or Debian) that expect a clean, independent init-process environment starting at PID 1/2.
+
+Low-level layout controls (`-b`, `--mount`) and identity controls (`--uid`, `--gid`) are strictly layout and security boundaries; they do not automatically trigger PID virtualization.
+
+### 1.1 The `--rootfs` Layout Macro
+
+To simplify booting guest distributions and containers, Mirage exposes a high-level **`--rootfs`** CLI parameter. It acts as an integration macro combining VFS layout, system infrastructure, and process virtualization.
+
+#### A. Mount Specification
+`--rootfs` accepts as a minimum example a simple directory path that becomes the new root, and should ideally support for a mount specification format that exposes the full VFS configuration capabilities through the macro in a transparent way that "builds" from a simple directory path.
+
+#### B. System Infrastructure Automation
+Specifying `--rootfs` automatically mounts key kernel filesystems and virtual devices from the host to the guest context:
+*   Redirection of `/proc` and `/sys` to the host endpoints (subject to content-filtering and path-rewriting when `--init` mode is active).
+*   Passthrough of `/dev` to provide access to pseudo-terminals (`/dev/pts`), loop devices, and host hardware.
+*   As of yet undecided handling of /tmp, but at the very least we should ensure that /tmp is mounted as a rw folder in the guest view.
+
+#### C. Implicit Namespace Promotion
+Using `--rootfs` implicitly enables `--init`. Because the user has explicitly requested to pivot the entire process view to a custom guest distribution root, Mirage automatically activates the PID, signal, and `/proc` compatibility layers to ensure standard distribution utilities execute cleanly.
+
+## 2. Executive Summary
+
+When running in **Init Mode** (triggered by `--init` or `--rootfs`), Mirage's long-term goal is to let users "boot" into a guest Linux distribution (Alpine, CoreOS, etc.) on Android without root — the same use-case `proot` serves today, but with a mount-stack filesystem model instead of chroot. For this to work transparently in this mode, the guest OS must see a coherent process tree where `getpid()` returns a stable virtual PID, signals reach the right process, `waitpid()` reports the right child, and `/proc` reflects the guest's view of the world.
 
 **Partial PID virtualization is worse than no PID virtualization.** If `getpid()` returns `2` but `/proc/self/status` shows `441092`, and `SIGCHLD` carries `441092` in `siginfo_t.si_pid`, programs that cross-check these values will misbehave or crash. The coherence contract is simple but absolute:
 
 > **Coherence Invariant:** For any tracee process, every kernel interface that exposes a process identifier must return the *same* guest identifier. Every interface that consumes a process identifier must accept the *same* guest identifier.
 
-This document inventories every surface that participates in that contract, proposes an implementation architecture, and breaks the work into phased milestones.
+This document inventories every surface that participates in that contract, proposes an implementation architecture, and breaks the work into phased milestones when **Init Mode** is active.
 
-## 2. Coherence Contract — The Complete Surface Inventory
+## 3. Coherence Contract — The Complete Surface Inventory
 
-### 2.1 Syscalls that *return* a PID/TID/PGID/SID
+### 3.1 Syscalls that *return* a PID/TID/PGID/SID
 
 | Syscall | Returns | Current Status | Guest Impact |
 |---|---|---|---|
@@ -29,7 +65,7 @@ This document inventories every surface that participates in that contract, prop
 | `wait4` / `waitid` | Child PID in status | **Not virtualized** | Parent must see child's guest PID, not host PID |
 | `get_robust_list` | TID in list head | **Not virtualized** | Thread cancellation, `pthread_mutex` robustness |
 
-### 2.2 Syscalls that *take* a PID/TID/PGID/SID as argument
+### 3.2 Syscalls that *take* a PID/TID/PGID/SID as argument
 
 | Syscall | Argument | Translation Direction | Guest Impact |
 |---|---|---|---|
@@ -49,7 +85,7 @@ This document inventories every surface that participates in that contract, prop
 | `fcntl(F_GETLK)` | PID of lock holder | Host → Guest | File locking visibility |
 | `ioctl(TIOCGPGRP)` / `TIOCSPGRP` | Foreground PGID | Guest ↔ Host | Terminal foreground process group |
 
-### 2.3 Signals — `siginfo_t` PID fields
+### 3.3 Signals — `siginfo_t` PID fields
 
 | Signal / Mechanism | Field | Translation Direction | Guest Impact |
 |---|---|---|---|
@@ -60,7 +96,7 @@ This document inventories every surface that participates in that contract, prop
 
 **Critical insight:** `si_pid` is populated by the *kernel* at signal delivery time. The tracer cannot rewrite it at `kill()` time because the target hasn't been chosen yet. We must intercept the signal at the *target* side and rewrite `siginfo_t` in the tracee's signal handler frame before the handler runs. This requires inspecting the signal-delivery state via ptrace (`PTRACE_GETSIGINFO` / `PTRACE_SETSIGINFO`) or rewriting the signal frame memory directly.
 
-### 2.4 `/proc` filesystem — the elephant in the room
+### 3.4 `/proc` filesystem — the elephant in the room
 
 `/proc` is a pseudo-filesystem where every directory name is a PID. Programs read it aggressively:
 
@@ -87,7 +123,7 @@ This document inventories every surface that participates in that contract, prop
 2. **Content filtering:** Files like `/proc/self/status` contain multiple PID fields (`Pid:`, `PPid:`, `Tgid:`, `NStgid:`, etc.) that must be rewritten line-by-line as the tracee reads them. This requires intercepting `read()`/`getdents64()` on `/proc` FDs and doing in-flight text replacement.
 3. **Consistency window:** Between fork and the tracer setting up the guest PID mapping, `/proc/<host_pid>` already exists but `/proc/<guest_pid>` does not yet. A fast `ps` scan could see a host PID with no guest mapping. We must either delay fork completion until `/proc` is consistent, or accept a tiny race.
 
-### 2.5 Exit status and zombie reaping
+### 3.5 Exit status and zombie reaping
 
 | Mechanism | Host PID exposure | Strategy |
 |---|---|---|
@@ -95,7 +131,7 @@ This document inventories every surface that participates in that contract, prop
 | `waitpid(WNOHANG)` | Returns child PID | Translate before returning to tracee |
 | `prctl(PR_SET_CHILD_SUBREAPER)` | Subreaper semantics | Pass through (affects host kernel, not guest-visible) |
 
-### 2.6 Unix domain sockets — `SO_PEERCRED`
+### 3.6 Unix domain sockets — `SO_PEERCRED`
 
 When two tracee processes communicate via Unix domain socket, `getsockopt(SO_PEERCRED)` returns the *real* UID, GID, and PID of the peer. This leaks the host PID across the coherence boundary.
 
@@ -103,21 +139,21 @@ When two tracee processes communicate via Unix domain socket, `getsockopt(SO_PEE
 - **Short-term:** Document as known limitation. Most programs don't use `SO_PEERCRED` for PID-sensitive logic.
 - **Long-term:** Intercept `socketpair()` and `accept()` to wrap Unix sockets in a shim that intercepts `getsockopt` and rewrites the returned `ucred`. This is extremely invasive.
 
-### 2.7 File locking — `fcntl(F_GETLK)`
+### 3.7 File locking — `fcntl(F_GETLK)`
 
 `struct flock` contains `l_pid`, the PID of the process holding the lock. If process A holds a lock and process B calls `F_GETLK`, B sees A's *host* PID.
 
 **Mitigation:** Rewrite `l_pid` in the returned `flock` structure. This requires intercepting the `fcntl` exit stop when the command is `F_GETLK` or `F_OFD_GETLK`.
 
-### 2.8 Robust mutex lists — `get_robust_list` / `set_robust_list`
+### 3.8 Robust mutex lists — `get_robust_list` / `set_robust_list`
 
 The robust futex list head contains a TID. If a thread dies while holding a robust mutex, the kernel uses this TID to wake the next waiter. The TID in the list must be the *host* TID for the kernel to work, but if another tracee reads it (e.g., via `process_vm_readv`), it should see the guest TID.
 
 **Mitigation:** This is a read-only leak from tracee→tracee. The kernel operates on host TIDs internally, which is correct. If tracees inspect each other's robust lists, they'll see host TIDs. Document as known limitation unless a real-world breakage is observed.
 
-## 3. Implementation Architecture
+## 4. Implementation Architecture
 
-### 3.1 Core data structures
+### 4.1 Core data structures
 
 ```rust
 /// Bidirectional host↔guest PID mapping.
@@ -145,7 +181,7 @@ pub struct ProcessEnvironment {
 }
 ```
 
-### 3.2 Assignment rules
+### 4.2 Assignment rules
 
 | Event | Guest PID | Guest TID | Guest PGID | Guest SID | Parent Guest PID |
 |---|---|---|---|---|---|
@@ -155,7 +191,7 @@ pub struct ProcessEnvironment {
 | `setsid()` | Unchanged | Unchanged | Becomes own PGID | Becomes own SID | Unchanged |
 | `setpgid(pid, pgid)` | Unchanged | Unchanged | Updated per args | Unchanged | Unchanged |
 
-### 3.3 Signal rewriting architecture
+### 4.3 Signal rewriting architecture
 
 Signal rewriting is the hardest part of PID virtualization because it happens at delivery time, not at send time.
 
@@ -179,13 +215,13 @@ Tracee A (host PID 100, guest PID 2) sends SIGUSR1 to Tracee B (host PID 200, gu
 - If `si_pid` is zero (kernel-generated) or outside the mapping, leave it alone.
 - **Risk:** `PTRACE_SETSIGINFO` support varies across kernels and architectures. Must be tested on Android kernels.
 
-### 3.4 `/proc` virtualization architecture
+### 4.4 `/proc` virtualization architecture
 
 `/proc` is the hardest surface to virtualize because it mixes path-based identity (`/proc/<pid>`), symlink indirection (`/proc/self`), and file content (`Pid:` lines in `status`). There is no single technique that handles all of it well. Mirage's core competency is composing VFS mount stacks that are "real enough that programs never question them" — we should lean on that rather than building a monolithic `/proc` interceptor.
 
 We propose a **three-layer hybrid** where each layer handles the cases it is best suited for:
 
-#### 3.4.1 Layer 1 — VFS path rewriting (directory structure & symlinks)
+#### 4.4.1 Layer 1 — VFS path rewriting (directory structure & symlinks)
 
 The existing VFS path resolution intercepts `openat`, `stat`, `readlink`, etc. We extend it to understand `/proc`:
 
@@ -196,7 +232,7 @@ The existing VFS path resolution intercepts `openat`, `stat`, `readlink`, etc. W
 
 This handles directory traversal, `stat`, and `readlink` correctly with zero ongoing overhead.
 
-#### 3.4.2 Layer 2 — Static synthetic overlay files (deterministic content)
+#### 4.4.2 Layer 2 — Static synthetic overlay files (deterministic content)
 
 For files whose content is small, deterministic, and changes slowly, we pre-generate them in a temp directory and present them via a **synthetic mount entry** in the VFS mount stack:
 
@@ -211,7 +247,7 @@ For files whose content is small, deterministic, and changes slowly, we pre-gene
 
 These are mounted as a **read-only bind mount** or **identity mount** at `/proc` in the VFS stack, shadowing the host files. Because Mirage's VFS already supports overlay semantics, this is a natural fit — we don't need new machinery, just a generator that refreshes these files when the PID mapping changes.
 
-#### 3.4.3 Layer 3 — Runtime content filtering (dynamic process state)
+#### 4.4.3 Layer 3 — Runtime content filtering (dynamic process state)
 
 Some files are too large or too volatile to pre-generate. For these, we intercept `read()` on the FD and rewrite content in flight:
 
@@ -232,7 +268,7 @@ Some files are too large or too volatile to pre-generate. For these, we intercep
 - On `read()`, if the FD is tagged, the tracer reads the real buffer, applies a lightweight line-oriented rewrite, and returns the modified bytes.
 - This is similar to the existing `getdents64` merge logic — we already intercept and mutate buffer content for VFS directory merging.
 
-#### 3.4.4 Layer 4 — `getdents64` directory entry remapping
+#### 4.4.4 Layer 4 — `getdents64` directory entry remapping
 
 `ls /proc` must show guest PIDs, not host PIDs. The existing `getdents64` handler merges directory entries for overlay mounts. We generalize it:
 
@@ -244,7 +280,7 @@ Some files are too large or too volatile to pre-generate. For these, we intercep
 
 This is the same merge logic already used for CoW whiteouts and overlay directory unioning.
 
-#### 3.4.5 Why a hybrid stack beats a monolithic approach
+#### 4.4.5 Why a hybrid stack beats a monolithic approach
 
 | Approach | Pros | Cons | Best for |
 |---|---|---|---|
@@ -255,7 +291,7 @@ This is the same merge logic already used for CoW whiteouts and overlay director
 
 Mirage's VFS mount stack lets us compose all three applicable techniques. The guest sees a unified `/proc` that is internally stitched together from rewritten paths, static overlays, and filtered reads — exactly the same way Mirage already stitches together bind mounts and overlay layers for the rest of the filesystem.
 
-### 3.5 `wait` status translation
+### 4.5 `wait` status translation
 
 `wait4` and `waitid` return the child's PID in the status structure. The tracer must translate this at the exit stop:
 
@@ -264,7 +300,7 @@ Mirage's VFS mount stack lets us compose all three applicable techniques. The gu
 
 **Edge case:** `waitpid(-1, ...)` waits for any child. The kernel returns whichever child exits first. The tracer must translate the returned PID regardless of which child it was.
 
-### 3.6 `setpgid` and `setsid` virtualization
+### 4.6 `setpgid` and `setsid` virtualization
 
 These syscalls modify process-group and session state. The guest PGID/SID must be tracked independently of the host:
 
@@ -275,7 +311,7 @@ These syscalls modify process-group and session state. The guest PGID/SID must b
 1. Signals sent via guest PGIDs are translated correctly (`kill(-pgid, sig)`).
 2. Terminal ioctl (`TIOCGPGRP`, `TIOCSPGRP`) translates between guest and host PGIDs.
 
-## 4. Phased Roadmap
+## 5. Phased Roadmap
 
 ### Phase 0: Foundation (prerequisite)
 **Deliverable:** PidMap, guest_pid/tid assignment, basic handler wiring.  
@@ -391,16 +427,16 @@ These syscalls modify process-group and session state. The guest PGID/SID must b
 - `/proc/loadavg` "last PID" field: Filter or document.
 - `/proc/stat` process counters: Filter or document.
 
-## 5. Testing Strategy
+## 6. Testing Strategy
 
-### 5.1 Unit tests
+### 6.1 Unit tests
 
 - `PidMap` assignment, lookup, dead-PID handling.
 - Guest PID assignment rules (fork vs thread vs setsid).
 - `siginfo_t` rewriting logic (mock signal frame).
 - `/proc` content filtering (inject fake `/proc/status` text, verify output).
 
-### 5.2 E2E tests (Gauntlet)
+### 6.2 E2E tests (Gauntlet)
 
 | Test | Phase | Assertion |
 |---|---|---|
@@ -415,14 +451,14 @@ These syscalls modify process-group and session state. The guest PGID/SID must b
 | Shell job control | 6 | `sleep 10 &`, `Ctrl+Z`, `fg`, `bg` work |
 | `ps` output consistent | 5 | `ps` shows guest PIDs matching `getpid()` |
 
-### 5.3 Real-world workload tests
+### 6.3 Real-world workload tests
 
 - Run `tini` or `dumb-init` as PID 1 inside Mirage.
 - Run `openrc-init` or `s6-svscan` (Alpine init systems).
 - Run a shell script that forks, signals, and waits on children.
 - Run `htop` or `ps aux` and verify PID display.
 
-## 6. Risk Register
+## 7. Risk Register
 
 | Risk | Likelihood | Impact | Mitigation |
 |---|---|---|---|
@@ -434,7 +470,7 @@ These syscalls modify process-group and session state. The guest PGID/SID must b
 | Terminal ioctl divergence (host PGID vs guest PGID) | Medium | High | Thoroughly test shell job control on Phase 6. |
 | ptrace race: signal arrives before guest PID is assigned | Low | High | Ensure fork/clone event stop fully sets up guest mapping before child resumes. |
 
-## 7. Deferral Decisions
+## 8. Deferral Decisions
 
 The following items are explicitly **deferred** and will not be addressed in the initial implementation:
 
@@ -444,7 +480,7 @@ The following items are explicitly **deferred** and will not be addressed in the
 4. **`/proc/<pid>/ns/`:** Namespace links contain inode numbers. No PID translation needed.
 5. **`audit` subsystem:** `auditctl` and kernel audit logs use host PIDs. Mirage does not virtualize the audit subsystem.
 
-## 8. Decision Log
+## 9. Decision Log
 
 | Date | Decision | Rationale |
 |---|---|---|
@@ -453,6 +489,7 @@ The following items are explicitly **deferred** and will not be addressed in the
 | 2026-04-27 | Signal rewriting via `PTRACE_SETSIGINFO` | Cleanest approach, but requires kernel support. Fallback to memory rewriting if needed. |
 | 2026-04-27 | `/proc` virtualization = path rewrite + content filter | Path rewrite alone is insufficient (file content contains PIDs). FUSE is too heavy for Android. Content filtering on known files is the pragmatic middle ground. |
 | 2026-04-27 | Host PGID/SID allowed to diverge from guest PGID/SID | The host kernel needs real PGIDs for signal routing and terminal control. Guest PGIDs are purely for tracee-visible consistency. |
+| 2026-06-27 | PID Virtualization is opt-in via `--init` | Rather than auto-detecting root jails or forcing namespaces globally, PID/proc/signal virtualization is restricted strictly to an opt-in `--init` mode (or `--rootfs` macro) to preserve native speed and complete host transparency in standard VFS overlay mode. |
 
 ---
 
