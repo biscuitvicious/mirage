@@ -62,6 +62,41 @@ See `src/tracer/AGENTS.md` for full VFS semantics.
 See [DEV_WORKFLOW.md](DEV_WORKFLOW.md) for the CI script flags, manual test commands,
 and Android e2e testing guide.
 
+### Coverage Requirements
+
+**All new and changed code must achieve 100% branch coverage at the unit level.**
+Unit tests are inline `#[cfg(test)] mod tests` in the same file as the code they test.
+Every match arm, every `if`/`else` branch, every early-return path, and every error
+path in the new code must be exercised. Tools like `cargo tarpaulin` or `llvm-cov`
+should be run to verify before marking a phase complete.
+
+### Test Pyramid
+
+1. **Unit tests** (inline, in-source) — cover every branch of functions, struct methods,
+   and type conversions. Fast, no external dependencies.
+2. **Integration tests** (in `tests/e2e_*.rs`) — cover feature-level workflows via
+   Gauntlet harness and rstest. Each feature gets a dedicated test file or set of tests.
+   Model new files on `tests/e2e_gauntlet.rs`.
+3. **Gauntlet suite** (1470+ tests, cross-compiled targets) — regression suite that
+   must stay green across all refactors. Run via `./scripts/check-all-the-things --pre-commit`.
+
+### Shared Test Infrastructure
+
+- **Gauntlet harness** (`test-harness/gauntlet/`) — immutable builder for configuring
+  and running Mirage in a subprocess. Used by both integration and unit tests.
+- **Scout binary** (`test-harness/scout/`) — lightweight binary run inside the jail for raw
+  syscall tests.
+- **Temp directories** — Gauntlet creates and cleans up per-test temporary directories.
+  Tests should never write to persistent locations.
+
+### Property-Based Invariants
+
+Types with paired serialization/deserialization (e.g. `FromStr` + `Display`) should
+document their round-trip contract in doc-comments on the implementations. Unit tests
+then verify the invariant for all variant/combination inputs. DEV_GUIDELINES does not
+enumerate individual invariants — they belong in the type's documentation and the
+relevant plan's test requirements.
+
 ### Gauntlet Harness
 
 Immutable builder: `Gauntlet` (config) → `.runner()` → `Runner` (exec). Builder methods take `&self`, return new `Gauntlet`.

@@ -38,6 +38,7 @@ We first replace the flat `MountEntry` struct with a self-describing `Mount` enu
 3. Replace all uses of `MountEntry` throughout `VFS`, handlers, and bootstrap with the new `Mount` enum. Existing `MountMode::WorkDir` usages map to `OverlayLayer::Upper { work: Some(...) }`.
 4. Derive `Clone`, `Debug`, `PartialEq`, `Eq` on `Mount` and all associated types.
 5. **Anchor tracking is VFS-internal.** The current `MountEntry.anchor: Option<Arc<File>>` (for TOCTOU protection) is not part of the serializable `Mount` type. The VFS attaches anchors at `push_last` time and tracks them alongside the `Mount` entry internally.
+6. **Unit tests (100% branch coverage):** Add tests in `src/tracer/vfs/mount.rs` covering all enum variants, `mount_point()` accessor, `OverlayLayer` construction, and `MountMode` semantics. Every branch in the new code must be exercised.
 
 ### Phase 2: Mount Argument Parser
 1. Define the canonical mount argument syntax. One `-m` value = one `Mount`.
@@ -68,11 +69,16 @@ We first replace the flat `MountEntry` struct with a self-describing `Mount` enu
    - First, check for overlay terminal tokens (`:lo`, `:up`, `:wk`). If found, parse as overlay using comma-reassembly.
    - Otherwise, split on unencoded `:` and dispatch by count: 1 part → Identity; 2 parts → Identity-with-mode or Bind; 3 parts → Bind-with-mode; 4+ parts → error.
    - Percent-decode all path components after structural parsing.
-3. Implement `Display for Mount` as the exact inverse of `FromStr`, guaranteeing `s.parse::<Mount>().unwrap().to_string() == s` for all valid inputs. Note: `DefaultReadWrite` must serialise without a mode suffix — `Bind { mode: DefaultReadWrite }` displays as `mount:path`, not `mount:path:rw`. This means `DefaultReadWrite` and `ReadWrite` are distinct values that both behave as read-write at runtime but round-trip differently.
+3. Implement `Display for Mount` as the exact inverse of `FromStr`, guaranteeing `s.parse::<Mount>().unwrap().to_string() == s` for all valid inputs. **Doc-comment this guarantee on both `impl`s** — the round-trip invariant is a contract between the implementations and their callers, and must be stated explicitly. Note: `DefaultReadWrite` must serialise without a mode suffix — `Bind { mode: DefaultReadWrite }` displays as `mount:path`, not `mount:path:rw`. This means `DefaultReadWrite` and `ReadWrite` are distinct values that both behave as read-write at runtime but round-trip differently.
 4. Rename the mount CLI flag from `-b` ("bind") to `-m` ("mount"). The old `-b` name was accurate only for bind mounts; `-m` reflects that the flag now accepts all mount types through a single unified syntax.
 5. Implement `MountValueParser: TypedValueParser` in the CLI crate. `parse_ref()` delegates to `Mount::from_str()` (keeping parsing logic in the VFS crate); `possible_values()` returns representative non-exhaustive example specs with per-example `help` annotations for all mount types, syntax forms, and mode/kind tokens. Clap surfaces these in shell completions and `--help` without restricting valid input. Declare `-m Vec<Mount>` in the Clap `Args` struct using `MountValueParser` as the `value_parser`. Also set `value_name` (e.g. `MOUNT_SPEC`) and concise `help` / `long_help` on the argument itself.
 6. **Migrate gauntlet to use VFS `Mount` types.** Where possible, gauntlet should import `Mount`, `MountMode`, `OverlayLayer`, etc. from the VFS crate rather than maintaining parallel definitions. Gauntlet-specific extensions (e.g. `AutoTmpOverlayLayerSpec`, test-only helpers) remain in gauntlet. Update `cmd_mnt_arg_specs()` to emit the new single-string overlay format.
-7. Add unit tests covering all variants, all mode/kind combinations, and the round-trip invariant.
+7. **Unit tests (100% branch coverage):** Add tests in `src/tracer/vfs/mount.rs` covering all Identity, Bind, and Overlay variants across every mode/kind combination. Must include:
+   - Round-trip invariant: `s.parse::<Mount>().unwrap().to_string() == s` for all valid inputs.
+   - Parse error paths: 3+ unencoded colons, invalid mode tokens, `:wk` after `:lo`, percent-encoding violations.
+   - Bind ambiguity: host path literally named `ro` or `rw` resolves correctly.
+   - Commas embedded in layer paths: reassembly correctly accumulates until terminal token.
+   - Overlay layer stacking: all 6 example syntaxes in step 1 parse to the expected `OverlayLayer` structures.
 
 ### Phase 3: The `MountStack` Struct
 1. Define `MountStack` in `src/tracer/vfs/mount.rs`.
@@ -80,24 +86,53 @@ We first replace the flat `MountEntry` struct with a self-describing `Mount` enu
 3. Implement `remove_last(guest_mount_point: impl AsRef<Path>) -> Option<Mount>` to remove the most recently pushed mount at the given guest path and rebuild the ancestor cache.
 4. Both `push_last` and `remove_last` must call `vfs.resolution_cache.clear()` — cache invalidation belongs here, not deferred to a later phase.
 5. Replace `pub mounts: Vec<MountEntry>` and `pub mount_ancestors: HashSet<PathBuf>` on `VFS` with `pub mount_stack: MountStack`.
+6. **Unit tests (100% branch coverage):** Add tests in `src/tracer/vfs/mount.rs` covering:
+   - `push_last` appends and shadows earlier mounts at the same guest path.
+   - `remove_last` removes only the most recent mount, leaving older ones intact.
+   - `remove_last` on a non-existent mount point returns `None` without panic.
+   - Cache invalidation: ancestor cache is cleared on both push and remove.
+   - Empty stack edge cases: `find_mount` and `remove_last` on empty stack.
 
 ### Phase 4: Reverse-Lookup First-Match Migration
 1. Rename `find_mount_stack` to `find_mount`. Re-implement it using `.iter().rev()` to return the first (most recently added) `Mount` whose `mount_point()` is a prefix of `guest_path`. Return `Option<&Mount>` — there is no second scan to gather multiple entries for the same mount point, because `Mount::Overlay` already carries all its layers internally.
 2. Re-implement `mask_host_path` with the same reverse-order iteration: scan mounts newest-to-oldest, return the guest path from the first mount whose host path is a prefix of the given host path. This ensures symlink expansion (which calls `mask_host_path` to convert host symlink targets back to guest paths) respects the same shadowing order as forward resolution.
+3. **Unit tests (100% branch coverage):** Add tests in `src/tracer/vfs/mod.rs` covering:
+   - `find_mount` returns the newest mount when multiple match the same prefix.
+   - `find_mount` returns `None` when no mount matches.
+   - `mask_host_path` shadows correctly: newer host-prefix match wins over older.
+   - `mask_host_path` with no matching mount returns the original host path unchanged.
+   - Both functions handle exact-match vs. prefix-match boundary cases.
 
 ### Phase 5: Workdir and CWD Resolution
 1. **Resequence `build_vfs_and_workdir` in `app.rs`** — currently `resolve_workdir` runs before the VFS is constructed, operating on raw `MountSpec` slices with its own forward/longest-prefix-count scan. This is a duplicate of `mask_host_path` with the same ordering bug. After Phase 4, restructure `build_vfs_and_workdir` to construct the VFS first (pushing all `Mount` entries via `push_last`), then resolve the initial guest CWD as `vfs.mask_host_path(host_cwd)`. Apply the `-w` offset to the result as before.
 2. **Delete `resolve_workdir`** once step 1 is in place. Also update the unit tests in `app.rs` that test it directly — they should instead test the combined `build_vfs_and_workdir` behaviour.
 3. **Verify `resolve_existing_workdir` in `bootstrap.rs`** — this function already uses `vfs.resolve()` correctly (walking up ancestor directories until one resolves to an existing host path, with a fallback to `/`). Confirm it remains correct under the new `Mount` enum after Phase 1; in particular, verify that overlay `Mount` entries resolve the mount-point host path correctly and that the fallback chain still terminates as expected.
 4. **Audit the `host_workdir` / `guest_workdir` split in `BootstrapInit`** — ensure the boundary between the host path passed to the fork-child `chdir` and the guest path tracked by the tracer remains consistent after the above changes.
+5. **Unit tests (100% branch coverage):** Update existing tests in `src/app.rs` and `src/tracer/bootstrap.rs` to cover:
+   - The resequenced `build_vfs_and_workdir` (replaces `resolve_workdir` tests).
+   - Deepest-mount-point semantics via the new `mask_host_path` delegation.
+   - `-w` offset works correctly on both snapped and non-snapped CWD paths.
+   - `resolve_existing_workdir` fallback chain terminates with overlay mounts.
 
 ### Phase 6: Shadowing Verification
 1. Update `is_path_mount_point` to return `true` if and only if the path exactly matches the `mount_point()` of the *active* (most recently added, non-shadowed) mount at that location — i.e., the mount that `find_mount` would return.
 2. Update `is_ancestor_of_mount` to check if a path is a strict parent of any *active* mount point in the stack, skipping shadowed mounts.
+3. **Unit tests (100% branch coverage):** Add tests covering:
+   - `is_path_mount_point` returns `true` for active mount, `false` for shadowed mount at same path.
+   - `is_path_mount_point` returns `false` for paths that are not mount points.
+   - `is_ancestor_of_mount` correctly identifies ancestors of active mounts only.
+   - Shadowed mounts are transparent to both ancestor and mount-point checks.
 
 ### Phase 7: Integration and Tests
 1. Wire `mount_stack` into `resolve.rs`, `ops.rs`, and `readdir.rs`.
-2. Verify compilation and run the full test suite.
+2. **E2E tests:** Create `tests/e2e_vfs.rs` modeled on `tests/e2e_gauntlet.rs`. Add dedicated integration tests for each major feature:
+   - Identity mount: single `-m /path` bootstraps and is accessible from guest.
+   - Bind mount: `-m /guest:/host` maps host dir to guest path.
+   - Overlay mount: `-m /point:/lower:lo,/upper:up:/work:wk` creates a functional overlay.
+   - Shadowing: two bind mounts at overlapping prefixes; later mount takes priority.
+   - Percent-encoded colons: paths containing `%3A` are decoded correctly.
+   - Workdir resolution: `-w /subdir` offsets from the resolved CWD.
+3. Verify compilation and run the full test suite (unit + integration + Gauntlet). Confirm all 1470+ Gauntlet tests still pass unchanged.
 
 ### Phase 8: Post-Refactor Cleanup
 1. **Remove `VFS::add_mount`** — the backward-compat shim is no longer needed. Update all callsites (bootstrap, handlers, tests) to call `mount_stack.push_last(...)` directly.
