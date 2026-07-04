@@ -37,7 +37,7 @@ We first replace the flat `MountEntry` struct with a self-describing `Mount` enu
 2. Implement `fn mount_point(&self) -> &Path` on `Mount` as a shared accessor across all variants.
 3. Replace all uses of `MountEntry` throughout `VFS`, handlers, and bootstrap with the new `Mount` enum. Existing `MountMode::WorkDir` usages map to `OverlayLayer::Upper { work: Some(...) }`.
 4. Derive `Clone`, `Debug`, `PartialEq`, `Eq` on `Mount` and all associated types.
-5. **Anchor tracking is VFS-internal.** The current `MountEntry.anchor: Option<Arc<File>>` (for TOCTOU protection) is not part of the serializable `Mount` type. The VFS attaches anchors at `push_last` time and tracks them alongside the `Mount` entry internally.
+5. **Anchor tracking is VFS-internal.** The current `MountEntry.anchor: Option<Arc<File>>` (for TOCTOU protection) is not part of the serializable `Mount` type. Define **`pub(crate) struct MountEntry { mount: Mount, anchor: Option<Arc<File>> }`** in `src/tracer/vfs/mount.rs` as the internal wrapper stored in `MountStack`. The stack holds `Vec<MountEntry>`; `find_mount` and other query methods project through to return `&Mount`. Module-pub visibility (`pub(crate)`) is intentional — it allows handlers, bootstrap, and test code to access `MountEntry` during the transition, with visibility tightened in Phase 8.
 6. **Unit tests (100% branch coverage):** Add tests in `src/tracer/vfs/mount.rs` covering all enum variants, `mount_point()` accessor, `OverlayLayer` construction, and `MountMode` semantics. Every branch in the new code must be exercised.
 
 ### Phase 2: Mount Argument Parser
@@ -146,4 +146,5 @@ We first replace the flat `MountEntry` struct with a self-describing `Mount` enu
    - `has_writable_mount_below` → query `mount_stack` instead of raw `self.mounts` iteration
 7. **Update `resolve_stack` signature** — currently takes `Vec<&MountEntry>`; after Phase 4 `find_mount` returns `Option<&Mount>`, so `resolve_stack` (or its replacement) should accept `&Mount` directly.
 8. **Visibility audit** — review all `pub` fields and methods on `VFS` and `MountStack`. Fields that are only accessed through the new `MountStack` API should become private; methods that are now redundant wrappers should be removed.
+   - **`MountEntry`: `pub(crate)` → private.** Once all external access has been migrated to `MountStack` methods, drop the `pub(crate)` on `MountEntry` so it is module-private to `mount.rs`. Handlers, bootstrap, and VFS submodules must go through `find_mount`, `iter()`, or other `MountStack` accessors instead of touching `MountEntry` directly.
 9. **Update all documentation** — update README, all `AGENTS.md` files, and any other user-facing documentation to reflect the new `-m` syntax, mount types, layer stacking semantics, and percent-encoding rules.
