@@ -507,7 +507,6 @@ mod tests {
             PathBuf::from("/work"),
             PathBuf::from("/host/lower"),
             MountMode::ReadOnly,
-            None,
         );
 
         // Test is_path_mount_point - exact match
@@ -534,7 +533,6 @@ mod tests {
             PathBuf::from("/work"),
             PathBuf::from("/host/lower"),
             MountMode::ReadOnly,
-            None,
         );
 
         // Path in mount should be virtualized

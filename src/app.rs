@@ -1,7 +1,7 @@
 use std::{
     cell::RefCell,
+    collections::HashSet,
     env,
-    fs::File,
     path::{Path, PathBuf},
     process::ExitCode,
     sync::{Arc, OnceLock},
@@ -20,7 +20,7 @@ use crate::{
         bootstrap::Bootstrap,
         hypervisor::Hypervisor,
         stats::ProgramStats,
-        vfs::{self, MountSpec, VFS},
+        vfs::{self, MountMode, MountSpec, VFS},
     },
     verbose,
 };
@@ -178,6 +178,34 @@ fn build_vfs_and_workdir(
         }
     }
 
+    // Validate WorkDir ordering: every WorkDir mount must have a preceding
+    // ReadWrite mount on the same guest path.
+    {
+        let mut rw_guests = HashSet::new();
+        for spec in &parsed_mounts {
+            match spec.mode {
+                MountMode::ReadWrite => {
+                    rw_guests.insert(spec.guest_path.clone());
+                }
+                MountMode::WorkDir => {
+                    if !rw_guests.contains(&spec.guest_path) {
+                        anyhow::bail!(
+                            "WorkDir mount for guest path {:?} must be preceded by a \
+                             ReadWrite mount on the same path (e.g. -m {:?}:{:?}:rw \
+                             before -m {:?}:{:?}:wk)",
+                            spec.guest_path,
+                            spec.guest_path,
+                            spec.host_path,
+                            spec.guest_path,
+                            spec.host_path,
+                        );
+                    }
+                }
+                MountMode::ReadOnly => {}
+            }
+        }
+    }
+
     let workdir = resolve_workdir(&parsed_mounts, host_cwd, work_dir_arg);
 
     let mut vfs = VFS::new(Arc::clone(stats));
@@ -192,25 +220,7 @@ fn build_vfs_and_workdir(
             );
         }
 
-        let anchor = match File::open(&mount_spec.host_path) {
-            Ok(f) => Some(Arc::new(f)),
-            Err(e) => {
-                verbose!(
-                    "warning: failed to anchor mount point {:?} for guest path {:?}: {:?}",
-                    mount_spec.host_path,
-                    normalized_guest,
-                    e
-                );
-                None
-            }
-        };
-
-        vfs.add_mount(
-            normalized_guest,
-            mount_spec.host_path,
-            mount_spec.mode,
-            anchor,
-        );
+        vfs.add_mount(normalized_guest, mount_spec.host_path, mount_spec.mode);
     }
 
     Ok((vfs, workdir))

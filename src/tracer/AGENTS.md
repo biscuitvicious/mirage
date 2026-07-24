@@ -29,7 +29,8 @@ tracer/
 | `ProcessEnvironment` | `process_env.rs` | Per-process (shared across threads): cwd, fd table, scratch area. |
 | `WorkState` | `work_state.rs` | Per-thread transient state: tracked rewrites, mmap injections, signals, group-stop/tracing flags. |
 | `VFS` | `vfs/mod.rs` | Mount stack (`Vec<MountEntry>`), path resolution, CoW. |
-| `MountEntry` | `vfs/mod.rs` | `host_path`, `guest_path`, `MountMode` (ReadOnly/ReadWrite/WorkDir), `anchor`. |
+| `MountEntry` | `vfs/mod.rs` | Wraps `mount: Mount` (enum carrying `Identity`, `Bind`, or `Overlay`). Anchor protection deferred to Phase 9 (VFS Overlay Redesign). |
+| `Mount` | `vfs/mount.rs` | Enum carrying `Identity`, `Bind`, or `Overlay` mount definitions. |
 | `FsOp` | `vfs/mod.rs` | Read/Write/Delete/Mkdir/CopyUp/CheckWrite. |
 
 ## Where to Look

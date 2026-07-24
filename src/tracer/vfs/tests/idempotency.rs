@@ -25,13 +25,8 @@ fn test_resolve_write_idempotency() {
     File::create(upper.join(".wh.foo")).unwrap();
 
     let mut vfs = VFS::default();
-    vfs.add_mount(PathBuf::from("/"), lower.clone(), MountMode::ReadOnly, None);
-    vfs.add_mount(
-        PathBuf::from("/"),
-        upper.clone(),
-        MountMode::ReadWrite,
-        None,
-    );
+    vfs.add_mount(PathBuf::from("/"), lower.clone(), MountMode::ReadOnly);
+    vfs.add_mount(PathBuf::from("/"), upper.clone(), MountMode::ReadWrite);
 
     // 1. First Resolve (Resurrection)
     let res1 = vfs

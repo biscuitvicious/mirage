@@ -26,14 +26,9 @@ fn test_atomic_file_resurrection() {
     File::create(upper.join(".wh.foo")).unwrap();
 
     let mut vfs = VFS::default();
-    vfs.add_mount(PathBuf::from("/"), lower.clone(), MountMode::ReadOnly, None);
-    vfs.add_mount(
-        PathBuf::from("/"),
-        upper.clone(),
-        MountMode::ReadWrite,
-        None,
-    );
-    vfs.add_mount(PathBuf::from("/"), work.clone(), MountMode::WorkDir, None);
+    vfs.add_mount(PathBuf::from("/"), lower.clone(), MountMode::ReadOnly);
+    vfs.add_mount(PathBuf::from("/"), upper.clone(), MountMode::ReadWrite);
+    vfs.add_mount(PathBuf::from("/"), work.clone(), MountMode::WorkDir);
 
     // Resolve with Write (should trigger resurrection)
     let res = vfs

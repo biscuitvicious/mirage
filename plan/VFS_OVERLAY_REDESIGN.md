@@ -1,7 +1,7 @@
 # VFS Overlay Architecture Redesign Plan
 
 ## TODO List
-- [ ] **Phase 1: `Mount` Type Refactor** — Replace `MountEntry` with a `Mount` enum (`Identity`, `Bind`, `Overlay`), define `OverlayLayer` and a revised `MountMode` (dropping `WorkDir`) in `src/tracer/vfs/mount.rs`. Update all callsites in VFS, handlers, and bootstrap.
+- [x] **Phase 1: `Mount` Type Refactor** — Replace `MountEntry` with a `Mount` enum (`Identity`, `Bind`, `Overlay`), define `OverlayLayer` and a revised `MountMode` (dropping `WorkDir`) in `src/tracer/vfs/mount.rs`. Update all callsites in VFS, handlers, and bootstrap.
 - [ ] **Phase 2: Mount Argument Parser** — Implement `FromStr` + `Display` for `Mount` with strict 1:1 round-trip fidelity. One argument = one mount. Overlay layers are comma-separated within a single argument (`mount_point:path:lo,path:up`); `lo`/`up` discriminators are unambiguous against `ro`/`rw` used by Bind and Identity. Update gauntlet's `cmd_mnt_arg_specs()` to emit the new format.
 - [ ] **Phase 3: `MountStack` Struct** — Encapsulate `Vec<Mount>` and `HashSet<PathBuf>` ancestor cache into `MountStack` in `src/tracer/vfs/mount.rs`. Cache invalidation on push/remove lives here.
 - [ ] **Phase 4: Reverse-Lookup First-Match** — Replace the forward longest-prefix-count scan in `find_mount` and `mask_host_path` with reverse-order first-match (most recently added wins).
@@ -37,7 +37,7 @@ We first replace the flat `MountEntry` struct with a self-describing `Mount` enu
 2. Implement `fn mount_point(&self) -> &Path` on `Mount` as a shared accessor across all variants.
 3. Replace all uses of `MountEntry` throughout `VFS`, handlers, and bootstrap with the new `Mount` enum. Existing `MountMode::WorkDir` usages map to `OverlayLayer::Upper { work: Some(...) }`.
 4. Derive `Clone`, `Debug`, `PartialEq`, `Eq` on `Mount` and all associated types.
-5. **Anchor tracking is VFS-internal.** The current `MountEntry.anchor: Option<Arc<File>>` (for TOCTOU protection) is not part of the serializable `Mount` type. Define **`pub(crate) struct MountEntry { mount: Mount, anchor: Option<Arc<File>> }`** in `src/tracer/vfs/mount.rs` as the internal wrapper stored in `MountStack`. The stack holds `Vec<MountEntry>`; `find_mount` and other query methods project through to return `&Mount`. Module-pub visibility (`pub(crate)`) is intentional — it allows handlers, bootstrap, and test code to access `MountEntry` during the transition, with visibility tightened in Phase 8.
+5. **Design decision: Remove anchor from `MountEntry`.** The previous `MountEntry.anchor: Option<Arc<File>>` was a placeholder for TOCTOU protection that was never consumed — it was stored and cloned but never used for actual path validation. Rather than carrying dead code through the redesign, we removed `anchor` entirely (and the `File::open` anchor creation in `app.rs`) and added **Phase 9: TOCTOU Anchor Protection** as a dedicated phase to implement this feature properly with real functionality.
 6. **Unit tests (100% branch coverage):** Add tests in `src/tracer/vfs/mount.rs` covering all enum variants, `mount_point()` accessor, `OverlayLayer` construction, and `MountMode` semantics. Every branch in the new code must be exercised.
 
 ### Phase 2: Mount Argument Parser
@@ -148,3 +148,102 @@ We first replace the flat `MountEntry` struct with a self-describing `Mount` enu
 8. **Visibility audit** — review all `pub` fields and methods on `VFS` and `MountStack`. Fields that are only accessed through the new `MountStack` API should become private; methods that are now redundant wrappers should be removed.
    - **`MountEntry`: `pub(crate)` → private.** Once all external access has been migrated to `MountStack` methods, drop the `pub(crate)` on `MountEntry` so it is module-private to `mount.rs`. Handlers, bootstrap, and VFS submodules must go through `find_mount`, `iter()`, or other `MountStack` accessors instead of touching `MountEntry` directly.
 9. **Update all documentation** — update README, all `AGENTS.md` files, and any other user-facing documentation to reflect the new `-m` syntax, mount types, layer stacking semantics, and percent-encoding rules.
+
+### Phase 9: TOCTOU Anchor Protection
+1. **Design anchor storage:** Decide between per-layer anchors (`OverlayLayer.anchor: Option<Arc<File>>`) or mount-level anchors (`MountEntry.anchor: Option<Arc<File>>`). Per-layer is more secure (each layer = different host path); mount-level is simpler. The choice affects the `Mount` derive macros (`PartialEq`, `Eq`, `Hash`) if anchors are added to `OverlayLayer`.
+2. **Implement anchor creation:** In `app.rs`, open file descriptors to host paths and store them on the mount entry or layer. Handle the case where `File::open` fails (log warning, continue without anchor).
+3. **Enforce TOCTOU protection:** Use anchors in path resolution and operations to verify the host path hasn't moved between resolution and access. This is the core functionality that anchors enable.
+4. **Update `add_mount` API:** If using per-layer anchors, update the `add_mount` signature to accept an anchor per layer. If using mount-level anchors, ensure only the first layer's anchor is used and subsequent layers must not provide one.
+5. **Unit tests (100% branch coverage):** Add tests covering:
+   - Anchor creation succeeds for valid paths.
+   - Anchor creation fails gracefully for invalid paths.
+   - TOCTOU protection detects moved directories.
+   - Overlay mounts with multiple layers handle anchors correctly.
+   - Anchor is preserved across mount operations (copy-up, whiteout, etc.).
+
+### Phase 10: `Filesystem` Trait Abstraction
+1. **Define a `Filesystem` trait** in `src/tracer/vfs/mod.rs` representing a mountable filesystem backend. The trait captures the resolution operation that `VFS` currently dispatches via `match mount { ... }`:
+   - `fn resolve(&self, guest_path: &Path, op: Intent, ...) -> io::Result<ResolutionResult>` — resolve a path within this filesystem. Each implementation owns its own resolution logic.
+   - `fn mount_point(&self) -> &Path` — the guest path at which this filesystem is mounted.
+   - Optional lifecycle hooks (`fn on_mount(...)`, `fn on_unmount(...)`) for setup/teardown.
+   - **Note: purely logical filesystems (no host backing) require Phase 12's syscall emulation layer.** Until then, every `ResolutionResult` must return a `host_path` that exists on the real filesystem.
+2. **Implement `Filesystem` for existing mount types:**
+   - **`BindFilesystem`** — maps guest paths to host paths 1:1 via the bind target prefix. Simple pass-through resolution.
+   - **`IdentityFilesystem`** — guest path == host path identity mapping.
+   - **`OverlayFilesystem`** — the current overlay stack logic (lower/upper layers, CoW, whiteouts, copy-up). Migrate `resolve_stack` into this implementation.
+   - **`EmptyFilesystem`** — resolves the mount point to the sentinel empty directory (as currently implemented), and returns `ENOENT`/`EROFS` for sub-paths. Once Phase 12 provides syscall emulation, the sentinel dir can be removed entirely and replaced with logical-only resolution.
+3. **Replace `Mount` enum with `Filesystem` trait object usage:**
+   - Store `Box<dyn Filesystem>` in the mount stack instead of the `Mount` enum.
+   - `MountStack::push_last` accepts `impl Filesystem + 'static`.
+   - Resolution dispatches to `filesystem.resolve(...)` via the trait, removing the `match mount { ... }` dispatch.
+4. **Registration API:** any component can implement `Filesystem` and inject itself into the mount stack, not just the four built-in types. This enables:
+   - A virtual `/proc` filesystem that filters/mutates host `/proc` entries and injects synthetic entries (Phase 11 candidate).
+   - A `tmpfs`-like memory-backed filesystem.
+   - Test/mock filesystems for unit testing.
+   - User-defined FUSE-style filesystems (future).
+5. **Keep `Mount` enum for CLI parsing only:** `FromStr`/`Display` on `Mount` still parse CLI arguments. The parsed `Mount` is converted to the appropriate `Filesystem` impl at construction time via `fn into_filesystem(self) -> Box<dyn Filesystem>`. This separates serialization from runtime dispatch.
+6. **Resolution dispatch becomes trait-based:**
+   ```rust
+   // Before (Phase 4):
+   fn resolve_stack(&self, mount: &Mount, ...) -> io::Result<ResolutionResult> {
+       match mount {
+           Mount::Overlay { layers, .. } => { /* overlay logic */ }
+           Mount::Bind { path, .. } => { /* bind logic */ }
+           Mount::Identity { .. } => { /* identity logic */ }
+       }
+   }
+
+   // After (Phase 10):
+   fn resolve_mount(&self, fs: &dyn Filesystem, ...) -> io::Result<ResolutionResult> {
+       fs.resolve(guest_path, op, ...)
+   }
+   ```
+7. **Backward compatibility:** `Mount` enum continues to exist for CLI parsing and round-trip serialization. All internal VFS operations use the `Filesystem` trait. Conversion is one-way: `Mount` → `Box<dyn Filesystem>` at construction time. No requirement to convert back.
+8. **Unit tests (100% branch coverage):** Add tests for:
+   - Each `Filesystem` implementation resolves paths correctly (edge cases included).
+   - The mount stack correctly dispatches through the trait.
+   - `Mount::into_filesystem()` produces the correct impl for each variant.
+   - Custom/test `Filesystem` impls integrate correctly.
+
+### Phase 11: Virtual `/proc` Filesystem (Stretch)
+1. **Implement `ProcFilesystem: Filesystem`** that wraps the host `/proc` but filters entries to prevent jailbreak (e.g. hiding `/proc/1` from the guest, masking host mounts under `/proc/self/mountinfo`).
+2. **Synthetic entries:** Inject guest-specific entries (`/proc/self/root` → guest root, `/proc/self/mounts` → guest mount list) that don't exist on the host.
+3. **Requires Phase 12** for purely synthetic entries that have no host backing — until then, all injected entries need a real host path, likely served by the sentinel empty dir or a dedicated temp dir.
+
+### Phase 12: Syscall Emulation Layer
+1. **Why this exists:** The current architecture always resolves guest paths to real host paths and passes them through to the kernel. This means every "virtual" file/directory needs a physical host backing (file, dir, FIFO, etc.) — there is no mechanism to fabricate syscall results. A purely logical `EmptyFilesystem` (no sentinel dir), a virtual `/proc` with synthetic entries, or a `tmpfs` all require the ability to intercept syscalls and return fabricated results instead of forwarding to the kernel.
+2. **Extend `ResolutionResult`** with an optional `emulate: Option<EmulatedResponse>` field:
+   ```rust
+   enum EmulatedResponse {
+       /// Return a fabricated stat result (device, inode, mode, etc.).
+       Stat(libc::stat),
+       /// Return a fabricated directory listing.
+       Readdir(Vec<DirEntry>),
+       /// Return a fabricated open fd (must be a real host fd, e.g. /dev/null).
+       Open { fd: i32, flags: i32 },
+       /// Suppress the syscall entirely and return a fabricated errno.
+       Errno(i32),
+   }
+   ```
+   When `emulate` is `Some`, the tracer's syscall handlers skip the normal path-rewrite-and-forward flow and instead fabricate the return value directly into the tracee's registers.
+3. **Update tracer dispatch** in `handle/` modules:
+   - Before executing a syscall, check if the resolved path's `Filesystem` provides an emulated response.
+   - If so, write the fabricated result to the tracee's `rax`/`a0` register and skip the actual syscall.
+   - If not, proceed with the existing path-rewrite-and-forward flow.
+4. **Implement `EmptyFilesystem.resolve` without sentinel dir:**
+   - Mount point → emulate `Stat` (empty directory) and `Open` (fd pointing to `/dev/null` or a real empty dir).
+   - Sub-paths → emulate `Errno(ENOENT)` for reads, `Errno(EROFS)` for writes.
+   - `Readdir` → return an empty `Vec<DirEntry>`.
+   - No host-side temp dir needed. The filesystem is purely logical.
+5. **Gate the emulation path** — Phase 10's `Filesystem` trait gains a method:
+   ```rust
+   fn supports_emulation(&self) -> bool { false }
+   ```
+   Only `EmptyFilesystem` (and future `ProcFilesystem`) override this to `true`. The existing Bind/Identity/Overlay implementations return `false` and continue using the path-rewrite path unchanged.
+6. **Minimal initial scope:** Only `stat`, `openat`, `readdir`, `access`, and `newfstatat` need emulation in Phase 12. Other syscalls (`unlink`, `mkdir`, `rename`, etc.) on purely logical filesystems should return the appropriate emulated errno without full response fabrication.
+7. **Unit tests (100% branch coverage):** Add tests for:
+   - `EmptyFilesystem` without sentinel dir: stat, open, readdir, access all return correct fabricated results.
+   - Emulated `Errno(ENOENT)` for non-existent sub-paths.
+   - Emulated `Errno(EROFS)` for write intents.
+   - Non-emulated filesystems (Bind, Identity, Overlay) are unaffected — their results still have `emulate: None`.
+   - Tracer dispatch correctly routes emulated vs. non-emulated results.

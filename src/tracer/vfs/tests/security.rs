@@ -20,7 +20,6 @@ fn test_vfs_file_binding_safety() -> io::Result<()> {
         PathBuf::from("/passwd"),
         host_file.clone(),
         MountMode::ReadOnly,
-        None,
     );
 
     // Exact match
@@ -54,19 +53,16 @@ fn test_destructo_long_name_overflow() -> io::Result<()> {
         PathBuf::from("/"),
         jail.path().to_path_buf(),
         MountMode::ReadOnly,
-        None,
     );
     vfs.add_mount(
         PathBuf::from("/work"),
         lower.path().to_path_buf(),
         MountMode::ReadOnly,
-        None,
     );
     vfs.add_mount(
         PathBuf::from("/work"),
         upper.path().to_path_buf(),
         MountMode::ReadWrite,
-        None,
     );
 
     File::create(lower.path().join("a"))?; // 1 byte name
@@ -108,19 +104,16 @@ fn test_destructo_buffer_torture_too_small() -> io::Result<()> {
         PathBuf::from("/"),
         jail.path().to_path_buf(),
         MountMode::ReadOnly,
-        None,
     );
     vfs.add_mount(
         PathBuf::from("/work"),
         lower.path().to_path_buf(),
         MountMode::ReadOnly,
-        None,
     );
     vfs.add_mount(
         PathBuf::from("/work"),
         upper.path().to_path_buf(),
         MountMode::ReadWrite,
-        None,
     );
 
     File::create(lower.path().join("long_filename_to_test_limits.txt"))?;
@@ -150,19 +143,16 @@ fn test_destructo_symlink_wormhole() -> io::Result<()> {
         PathBuf::from("/"),
         jail.path().to_path_buf(),
         MountMode::ReadOnly,
-        None,
     );
     vfs.add_mount(
         PathBuf::from("/work"),
         lower.path().to_path_buf(),
         MountMode::ReadOnly,
-        None,
     );
     vfs.add_mount(
         PathBuf::from("/work"),
         upper.path().to_path_buf(),
         MountMode::ReadWrite,
-        None,
     );
 
     // Escape attempt: symlink in lower pointing to host root
@@ -205,13 +195,11 @@ fn test_destructo_infinite_symlink_loop() -> io::Result<()> {
         PathBuf::from("/"),
         jail.path().to_path_buf(),
         MountMode::ReadOnly,
-        None,
     );
     vfs.add_mount(
         PathBuf::from("/work"),
         lower.path().to_path_buf(),
         MountMode::ReadOnly,
-        None,
     );
 
     // Cycle: a -> b, b -> a
@@ -256,13 +244,11 @@ fn test_destructo_null_byte_injection() -> io::Result<()> {
         PathBuf::from("/"),
         jail.path().to_path_buf(),
         MountMode::ReadOnly,
-        None,
     );
     vfs.add_mount(
         PathBuf::from("/work"),
         lower.path().to_path_buf(),
         MountMode::ReadOnly,
-        None,
     );
 
     // Rust Path handles null bytes but OS might not.
@@ -290,7 +276,6 @@ fn test_destructo_depth_charge() -> io::Result<()> {
         PathBuf::from("/"),
         jail.path().to_path_buf(),
         MountMode::ReadOnly,
-        None,
     );
 
     let mut deep_path = PathBuf::from("/work");
@@ -322,14 +307,12 @@ fn test_vfs_rename_ro_security() -> io::Result<()> {
         PathBuf::from("/"),
         jail.path().to_path_buf(),
         MountMode::ReadOnly,
-        None,
     );
     // Target is ALSO in a RO mount
     vfs.add_mount(
         PathBuf::from("/work"),
         work.path().to_path_buf(),
         MountMode::ReadOnly,
-        None,
     );
 
     fs::write(jail.path().join("src.txt"), "hello")?;
@@ -359,7 +342,6 @@ fn test_malicious_jailbreak_parent_dir() -> io::Result<()> {
         PathBuf::from("/"),
         jail.path().to_path_buf(),
         MountMode::ReadOnly,
-        None,
     );
 
     // Attempt to escape to host /etc (which exists on most systems)
@@ -387,7 +369,6 @@ fn test_malicious_symlink_wormhole() -> io::Result<()> {
         PathBuf::from("/"),
         jail.path().to_path_buf(),
         MountMode::ReadOnly,
-        None,
     );
 
     // Create a symlink on the host that points to an absolute host path (/etc)
@@ -421,7 +402,6 @@ fn test_destructo_symlink_depth_limit() -> io::Result<()> {
         PathBuf::from("/"),
         jail.path().to_path_buf(),
         MountMode::ReadWrite,
-        None,
     );
 
     // Create a chain of 41 symlinks: link40 -> link39 -> ... -> link0 -> target

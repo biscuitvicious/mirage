@@ -4,6 +4,8 @@ pub mod ops;
 pub mod readdir;
 pub mod resolve;
 
+pub use mount::{AccessMode, Mount, MountEntry, OverlayLayer, OverlayLayerKind, ResolvedLayer};
+
 #[cfg(test)]
 mod tests;
 
@@ -13,7 +15,7 @@ use std::{
     collections::{HashMap, HashSet},
     ffi::{OsStr, OsString},
     fmt::Debug,
-    fs::{self, File},
+    fs,
     num::NonZeroUsize,
     ops::{Deref, DerefMut},
     path::{Component, Path, PathBuf},
@@ -155,17 +157,6 @@ impl MountSpec {
 
         Ok(())
     }
-}
-
-#[derive(Debug, Clone)]
-pub struct MountEntry {
-    pub guest_mount_point_path: PathBuf,
-    pub host_mount_target_path: PathBuf,
-    pub mode: MountMode,
-    /// An open file handle to the host path. Used to anchor operations and
-    /// prevent TOCTOU (Time-of-Check Time-of-Use) attacks where the mount point
-    /// might be moved or replaced on the host.
-    pub anchor: Option<Arc<File>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]

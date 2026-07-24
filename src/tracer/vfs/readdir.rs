@@ -13,7 +13,7 @@ use util::{
 };
 
 use super::{
-    DirEntry, Intent, Links, MountMode, ReaddirSession, ReaddirSessionKey, VFS, WH_WH_OPQ,
+    DirEntry, Intent, Links, ReaddirSession, ReaddirSessionKey, ResolvedLayer, VFS, WH_WH_OPQ,
 };
 
 impl VFS {
@@ -133,12 +133,10 @@ impl VFS {
 
             // Forward iteration: Lower to Upper.
             // Later layers override earlier ones (OverlayFS behavior).
-            for m in stack {
-                if m.mode == MountMode::WorkDir {
-                    continue;
-                }
-
-                let layer_path = m.host_mount_target_path.join(sub);
+            let layers: Vec<ResolvedLayer<'_>> =
+                stack.iter().flat_map(|m| m.resolve_layers()).collect();
+            for layer in layers {
+                let layer_path = layer.host.join(sub);
                 if let Ok(dir) = std::fs::read_dir(&layer_path) {
                     let entry_dir_path = layer_path.clone();
                     // Check for opaque marker in THIS layer
@@ -200,7 +198,7 @@ impl VFS {
 
         // Virtual mount point appearance
         for m in &self.mounts {
-            if let Ok(rel) = m.guest_mount_point_path.strip_prefix(&guest_path) {
+            if let Ok(rel) = m.mount.mount_point().strip_prefix(&guest_path) {
                 // Ensure it's a child mount, not the directory itself
                 if !rel.as_os_str().is_empty()
                     && let Some(comp) = rel.components().next()

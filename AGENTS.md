@@ -51,7 +51,8 @@ src/main.rs → src/app.rs (CLI)
 | `WorkState` | `tracer/work_state.rs` | Per-thread transient state: tracked rewrites, mmap injections, signals. |
 | `TraceeThread` | `tracee/thread.rs` | Low-level: pid, registers, memory, syscall info. |
 | `VFS` | `tracer/vfs/mod.rs` | Mount stack (`Vec<MountEntry>`), path resolution, CoW. |
-| `MountEntry` | `tracer/vfs/mod.rs` | `host_path`, `guest_path`, `MountMode` (ReadOnly/ReadWrite/WorkDir), `anchor`. |
+| `MountEntry` | `tracer/vfs/mod.rs` | Wraps `mount: Mount` (enum carrying `Identity`, `Bind`, or `Overlay`). Anchor protection deferred to Phase 9 (VFS Overlay Redesign). |
+| `Mount` | `tracer/vfs/mount.rs` | Enum carrying `Identity`, `Bind`, or `Overlay` mount definitions. |
 
 ## Ptrace Invariants
 

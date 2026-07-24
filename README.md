@@ -160,7 +160,7 @@ tests/
 | `WorkState` | `tracer/work_state.rs` | Per-thread transient state: tracked rewrites, pending mmap injections, signals. |
 | `TraceeThread` | `tracee/thread.rs` | Low-level: pid, register access, memory read/write. |
 | `VFS` | `tracer/vfs/mod.rs` | Mount stack (`Vec<MountEntry>`), path resolution, CoW. |
-| `MountEntry` | `tracer/vfs/mod.rs` | `host_path`, `guest_path`, `MountMode`, open `anchor` fd. |
+| `MountEntry` | `tracer/vfs/mod.rs` | Wraps `mount: Mount` (enum carrying `Identity`, `Bind`, or `Overlay`). Anchor protection deferred to Phase 9 (VFS Overlay Redesign). |
 
 ## Usage
 

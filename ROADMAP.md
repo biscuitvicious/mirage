@@ -13,6 +13,7 @@ Before adding further syscall compatibility layers, the core VFS overlay archite
     *   Introduce unified `-m` mount argument syntax with strict 1:1 round-trip serialization (one argument = one mount; overlay layers comma-separated within a single argument).
     *   Encapsulate mount tracking in `MountStack` with reverse-lookup first-match semantics for correct Linux shadowing.
     *   Restructure workdir/CWD resolution to use VFS path resolution instead of duplicate scanning logic.
+    *   Add TOCTOU anchor protection for mount points (open file descriptors to prevent path races).
 *   **Safe Guest Mount Virtualization** (See [GUEST_MOUNT_VIRTUALIZATION.md](plan/GUEST_MOUNT_VIRTUALIZATION.md))
     *   Virtualize guest-initiated `mount` and `umount2` calls. Mirage must prevent guest processes from modifying host mounts while allowing internal virtual mount-stack mutations.
 *   ~~**Raw Byte Sequence Paths (Non-UTF-8 Correctness)**~~ (Completed)

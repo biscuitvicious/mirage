@@ -5,12 +5,12 @@ use std::{
         ffi::OsStrExt,
         fs::{MetadataExt, PermissionsExt},
     },
-    path::{Path, PathBuf},
+    path::Path,
 };
 
 use tracing::debug;
 
-use super::{Intent, Links, MountEntry, MountMode, VFS, VfsMutation, wh_name, wh_path};
+use super::{Intent, Links, Mount, MountEntry, ResolvedLayer, VFS, VfsMutation, wh_name, wh_path};
 
 impl VFS {
     /// Commits a list of planned mutations to the host filesystem.
@@ -152,19 +152,18 @@ impl VFS {
         self.commit(&new_res.mutations)?;
 
         // 3. Prepare target: remove existing whiteout or file in upper if present
-        if let Some(up) = self.find_upper_mount(new_guest) {
-            let stripped = new_guest.strip_prefix(&up.guest_mount_point_path).unwrap();
-            let upper_path = up.host_mount_target_path.join(stripped);
-            let wh = wh_path(
-                upper_path.parent().unwrap(),
-                upper_path.file_name().unwrap(),
-            );
-            if wh.exists() {
-                let _ = remove_file(&wh);
+        if !new_res.host_path.as_os_str().is_empty() {
+            if let (Some(parent), Some(fname)) =
+                (new_res.host_path.parent(), new_res.host_path.file_name())
+            {
+                let wh = wh_path(parent, fname);
+                if wh.exists() {
+                    let _ = remove_file(&wh);
+                }
             }
             // If it's a file/symlink (not a directory), remove it so rename works cleanly
-            if upper_path.exists() && !upper_path.is_dir() {
-                let _ = remove_file(&upper_path);
+            if new_res.host_path.exists() && !new_res.host_path.is_dir() {
+                let _ = remove_file(&new_res.host_path);
             }
         }
 
@@ -180,15 +179,24 @@ impl VFS {
             old_dev != new_dev
         };
 
+        // Cache mount stack (self.mounts does not change during rename)
+        let cached_stack = self.find_mount_stack(old_guest).map(|(p, s)| {
+            let layers: Vec<ResolvedLayer<'_>> =
+                s.iter().flat_map(|m| m.resolve_layers()).collect();
+            (p.to_path_buf(), layers)
+        });
+
         let mut source_in_upper = false;
-        if let Some(up) = self.find_upper_mount(old_guest)
-            && old_res.host_path.starts_with(&up.host_mount_target_path)
-        {
-            source_in_upper = true;
+        if let Some((_, ref layers)) = cached_stack {
+            for layer in layers {
+                if layer.mode.is_writable() && old_res.host_path.starts_with(layer.host) {
+                    source_in_upper = true;
+                    break;
+                }
+            }
         }
 
         if cross_device || !source_in_upper {
-            // Manual copy + delete (or whiteout)
             let meta = fs::symlink_metadata(&old_res.host_path)?;
             if meta.is_dir() {
                 self.copy_dir_recursive(&old_res.host_path, &new_res.host_path)?;
@@ -208,30 +216,30 @@ impl VFS {
                 }
             }
         } else {
-            // Normal rename in Upper
             fs::rename(&old_res.host_path, &new_res.host_path)?;
         }
 
         // 5. Create whiteout for the old name if it shadowed a lower layer
-        if let Some((_, stack)) = self.find_mount_stack(old_guest) {
-            let lowers: Vec<_> = stack
-                .iter()
-                .filter(|m| m.mode == MountMode::ReadOnly)
-                .collect();
+        if let Some((ref prefix, ref layers)) = cached_stack {
+            let lowers: Vec<_> = layers.iter().filter(|l| l.mode.is_readonly()).collect();
             if !lowers.is_empty() {
                 let mut found_in_lower = false;
-                if let Some(prefix) = stack.first().map(|m| &m.guest_mount_point_path) {
-                    let rel = old_guest.strip_prefix(prefix).unwrap();
-                    for low in lowers {
-                        if low.host_mount_target_path.join(rel).exists() {
-                            found_in_lower = true;
-                            break;
-                        }
+                let mut target_low = None;
+                let rel = old_guest.strip_prefix(prefix).unwrap();
+                for low in lowers {
+                    if low.host.join(rel).exists() {
+                        found_in_lower = true;
+                        target_low = Some(low);
+                        break;
                     }
                 }
-                if found_in_lower && let Some(up) = self.find_upper_mount(old_guest) {
-                    let rel = old_guest.strip_prefix(&up.guest_mount_point_path).unwrap();
-                    let upper_path = up.host_mount_target_path.join(rel);
+                if found_in_lower
+                    && let Some(low) = target_low
+                    && let Some(start_idx) = layers.iter().position(|l| l.host == low.host)
+                    && let Some(up) = layers[start_idx..].iter().find(|l| l.mode.is_writable())
+                {
+                    let rel = old_guest.strip_prefix(up.guest).unwrap();
+                    let upper_path = up.host.join(rel);
                     let parent = upper_path.parent().unwrap();
                     let name = upper_path.file_name().unwrap();
                     let _ = fs::create_dir_all(parent);
@@ -293,32 +301,30 @@ impl VFS {
             return Err(io::Error::from_raw_os_error(libc::EBUSY));
         }
 
-        // 1. Find the upper layer path (deepest matching RW mount)
-        let mut best_match: Option<(&MountEntry, PathBuf)> = None;
+        // 1. Find the upper layer path (deepest matching RW mount containing the path)
+        let mut best_match: Option<(&MountEntry, ResolvedLayer<'_>)> = None;
 
         for m in &self.mounts {
-            if m.mode == MountMode::ReadWrite
-                && let Ok(sub) = guest_path.strip_prefix(&m.guest_mount_point_path)
-            {
-                let candidate = m.host_mount_target_path.join(sub);
-                match &best_match {
-                    None => best_match = Some((m, candidate)),
-                    Some((best_m, _)) => {
-                        // Select deepest match
-                        if m.guest_mount_point_path.components().count()
-                            > best_m.guest_mount_point_path.components().count()
-                        {
-                            best_match = Some((m, candidate));
+            for layer in m.resolve_layers() {
+                if layer.mode.is_writable() && resolved.host_path.starts_with(layer.host) {
+                    match &best_match {
+                        None => best_match = Some((m, layer)),
+                        Some((best_m, _)) => {
+                            if m.mount.mount_point().components().count()
+                                > best_m.mount.mount_point().components().count()
+                            {
+                                best_match = Some((m, layer));
+                            }
                         }
                     }
                 }
             }
         }
 
-        let (best_mount, upper_path) = if let Some((m, path)) = best_match {
-            (m, path)
+        let (best_mount, best_layer, upper_path) = if let Some((m, l)) = best_match {
+            (m, l, resolved.host_path.clone())
         } else {
-            return Err(io::Error::from_raw_os_error(libc::EACCES));
+            return Err(io::Error::from_raw_os_error(libc::EROFS));
         };
 
         if !upper_path.exists() {
@@ -381,21 +387,51 @@ impl VFS {
                 // appears before the best match in the stack). If it shadows something
                 // in a lower layer, a whiteout must be created.
                 let mut exists_in_lower = false;
-                for m in &self.mounts {
-                    // Skip the best match itself and any mounts after it
-                    if std::ptr::eq(m, best_mount) {
-                        break;
-                    }
-                    if let Ok(sub) = guest_path.strip_prefix(&m.guest_mount_point_path) {
-                        let lower_path = m.host_mount_target_path.join(sub);
+
+                // 1. Check layers inside `best_mount` itself that are below the active upper
+                //    layer
+                if let Mount::Overlay { layers, .. } = &best_mount.mount
+                    && let Some(pos) = layers.iter().position(|l| l.path() == best_layer.host)
+                {
+                    for layer in &layers[..pos] {
+                        let rel = guest_path
+                            .strip_prefix(best_mount.mount.mount_point())
+                            .unwrap();
+                        let lower_path = layer.path().join(rel);
                         if lower_path.is_dir() {
                             exists_in_lower = true;
                             debug!(
                                 ?guest_path,
                                 ?lower_path,
-                                "rmdir_virtual: directory exists in lower, will create whiteout"
+                                "rmdir_virtual: directory exists in overlay lower layer, will create whiteout"
                             );
                             break;
+                        }
+                    }
+                }
+
+                // 2. Check other mounts in self.mounts that are before `best_mount`
+                if !exists_in_lower {
+                    let best_pos = self.mounts.iter().position(|m| std::ptr::eq(m, best_mount));
+                    if let Some(pos) = best_pos {
+                        for m in &self.mounts[..pos] {
+                            if let Ok(sub) = guest_path.strip_prefix(m.mount.mount_point()) {
+                                for layer in m.resolve_layers() {
+                                    let lower_path = layer.host.join(sub);
+                                    if lower_path.is_dir() {
+                                        exists_in_lower = true;
+                                        debug!(
+                                            ?guest_path,
+                                            ?lower_path,
+                                            "rmdir_virtual: directory exists in lower mount, will create whiteout"
+                                        );
+                                        break;
+                                    }
+                                }
+                                if exists_in_lower {
+                                    break;
+                                }
+                            }
                         }
                     }
                 }
