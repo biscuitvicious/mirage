@@ -227,25 +227,41 @@ pub(crate) fn resolve_guest_workdir(
     )
 }
 
+/// Options for bootstrapping a traced process.
+#[derive(Debug)]
+pub struct BootstrapOptions {
+    pub vfs: VFS,
+    pub stats: Arc<RefCell<ProgramStats>>,
+    pub host_cwd: PathBuf,
+    pub work_dir: Option<OsString>,
+    pub mkdir: bool,
+    pub cmd: OsString,
+    pub args: Vec<OsString>,
+    pub keep_env: bool,
+    pub env_vars: Vec<OsString>,
+    pub quiet: bool,
+    pub identity: IdentityConfig,
+}
+
 impl Bootstrap {
-    #[allow(clippy::too_many_arguments)]
-    pub fn new(
-        vfs: VFS,
-        stats: Arc<RefCell<ProgramStats>>,
-        host_cwd: PathBuf,
-        work_dir_arg: Option<&OsStr>,
-        mkdir: bool,
-        cmd: OsString,
-        args: Vec<OsString>,
-        keep_env: bool,
-        env_vars: Vec<OsString>,
-        quiet: bool,
-        identity: IdentityConfig,
-    ) -> Result<Self> {
+    pub fn new(opts: BootstrapOptions) -> Result<Self> {
+        let BootstrapOptions {
+            vfs,
+            stats,
+            host_cwd,
+            work_dir,
+            mkdir,
+            cmd,
+            args,
+            keep_env,
+            env_vars,
+            quiet,
+            identity,
+        } = opts;
         let (c_cmd, c_argv, c_envp) = Self::build_execv_arguments(cmd, args, keep_env, env_vars)?;
 
         // Resolve the guest workdir from args + host CWD + VFS.
-        let guest_workdir = resolve_guest_workdir(&vfs, &host_cwd, work_dir_arg);
+        let guest_workdir = resolve_guest_workdir(&vfs, &host_cwd, work_dir.as_deref());
 
         // Resolve guest workdir → host path. Create if --mkdir.
         let host_workdir = vfs

@@ -16,7 +16,7 @@ use util::fmt::quote_shell_args_lossy;
 use crate::config::{Config, IdentityConfig, verbose::Verbose};
 
 use crate::tracer::{
-    bootstrap::Bootstrap,
+    bootstrap::{Bootstrap, BootstrapOptions},
     hypervisor::Hypervisor,
     stats::ProgramStats,
     vfs::{Mount, VFS},
@@ -141,24 +141,22 @@ where
     let identity = build_identity(&app_args);
     info!(?identity, "Resolved virtual identity");
 
-    let (cmd, args) = app_args
-        .cmd_and_args
-        .split_first()
-        .ok_or_else(|| anyhow!("cmd is required"))?;
+    let mut cmd_and_args = app_args.cmd_and_args;
+    let cmd = cmd_and_args.drain(..1).next().ok_or_else(|| anyhow!("cmd is required"))?;
 
-    let result = Bootstrap::new(
+    let result = Bootstrap::new(BootstrapOptions {
         vfs,
         stats,
         host_cwd,
-        app_args.work_dir.as_deref(),
-        app_args.mkdir,
-        cmd.clone(),
-        args.to_vec(),
-        app_args.keep_env,
-        app_args.env_vars,
-        app_args.quiet,
+        work_dir: app_args.work_dir,
+        mkdir: app_args.mkdir,
+        cmd,
+        args: cmd_and_args,
+        keep_env: app_args.keep_env,
+        env_vars: app_args.env_vars,
+        quiet: app_args.quiet,
         identity,
-    )?
+    })?
     .dispatch();
 
     match result {
