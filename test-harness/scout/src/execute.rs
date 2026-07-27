@@ -15,7 +15,7 @@ use tokio::{
     time::{timeout as tokio_timeout, Duration},
 };
 
-use util::fmt::quote_shell_arg;
+use util::fmt::quote_shell_arg_lossy;
 
 use crate::plan::{Exec, Group, Plan};
 
@@ -277,7 +277,7 @@ impl Executor {
             Executor::DryRun => {
                 let exec_spec = match exec {
                     Exec::Routine(routine) => format!("@{}", routine),
-                    Exec::Shell { script } => format!("sh -ec {}", quote_shell_arg(script)),
+                    Exec::Shell { script } => format!("sh -ec {}", quote_shell_arg_lossy(script)),
                 };
 
                 logger.log_stdout(thread_name, exec_spec).await?;

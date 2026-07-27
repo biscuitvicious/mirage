@@ -2,10 +2,9 @@ use std::{
     cell::RefCell,
     collections::HashMap,
     env,
-    ffi::{CString, OsStr},
+    ffi::{CString, OsStr, OsString},
     fmt::Display,
     fs::{self, File},
-    iter::once,
     os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
     sync::Arc,
@@ -236,10 +235,10 @@ impl Bootstrap {
         host_cwd: PathBuf,
         work_dir_arg: Option<&OsStr>,
         mkdir: bool,
-        cmd: String,
-        args: Vec<String>,
+        cmd: OsString,
+        args: Vec<OsString>,
         keep_env: bool,
-        env_vars: Vec<String>,
+        env_vars: Vec<OsString>,
         quiet: bool,
         identity: IdentityConfig,
     ) -> Result<Self> {
@@ -346,45 +345,57 @@ impl Bootstrap {
     }
 
     fn build_execv_arguments(
-        cmd: String,
-        args: Vec<String>,
+        cmd: OsString,
+        args: Vec<OsString>,
         keep_env: bool,
-        env_vars: Vec<String>,
+        env_vars: Vec<OsString>,
     ) -> Result<(CString, Vec<CString>, Vec<CString>), anyhow::Error> {
         let c_cmd = cmd.clone().try_into_cstring().nix()?;
 
-        let c_argv: Vec<CString> = once(cmd.clone()).chain(args).try_into_cstrings().nix()?;
+        let mut full_argv = Vec::with_capacity(1 + args.len());
+        full_argv.push(cmd.clone());
+        full_argv.extend(args);
+        let c_argv: Vec<CString> = full_argv.try_into_cstrings().nix()?;
 
-        let mut env_map: HashMap<String, String> = if keep_env {
-            std::env::vars().collect()
+        let mut env_map: HashMap<OsString, OsString> = if keep_env {
+            env::vars_os().collect()
         } else {
             let mut defaults = HashMap::with_capacity(16);
-            // PATH is NOT inherited from the host — the host PATH (e.g.
-            // Android'"'"'s /system/bin) is meaningless inside an Alpine rootfs.
             defaults.insert(
-                "PATH".to_string(),
-                "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".to_string(),
+                OsStr::new("PATH").to_os_string(),
+                OsStr::new("/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin")
+                    .to_os_string(),
             );
-            for (key, fallback) in [("HOME", "/root"), ("TERM", "xterm"), ("HOSTNAME", "mirage")] {
-                defaults.insert(
-                    key.to_string(),
-                    std::env::var(key).unwrap_or_else(|_| fallback.to_string()),
-                );
+            for (key, fallback) in [
+                (OsStr::new("HOME"), OsStr::new("/root")),
+                (OsStr::new("TERM"), OsStr::new("xterm")),
+                (OsStr::new("HOSTNAME"), OsStr::new("mirage")),
+            ] {
+                let value = env::var_os(key).unwrap_or_else(|| fallback.to_os_string());
+                defaults.insert(key.to_os_string(), value);
             }
             defaults
         };
 
         for entry in &env_vars {
-            if let Some((key, value)) = entry.split_once('=') {
-                env_map.insert(key.to_string(), value.to_string());
-            } else if let Ok(value) = std::env::var(entry) {
+            let bytes = entry.as_bytes();
+            if let Some(pos) = bytes.iter().position(|&b| b == b'=') {
+                let key = OsStr::from_bytes(&bytes[..pos]).to_os_string();
+                let value = OsStr::from_bytes(&bytes[pos + 1..]).to_os_string();
+                env_map.insert(key, value);
+            } else if let Some(value) = env::var_os(entry) {
                 env_map.insert(entry.clone(), value);
             }
         }
 
         let c_envp: Vec<CString> = env_map
             .iter()
-            .map(|(k, v)| format!("{k}={v}"))
+            .map(|(k, v)| {
+                let mut entry = k.clone();
+                entry.push("=");
+                entry.push(v);
+                entry
+            })
             .try_into_cstrings()
             .nix()?;
 

@@ -11,7 +11,7 @@ use anyhow::{Context, Result, anyhow};
 use clap::{Parser, builder::TypedValueParser};
 use tracing::info;
 
-use util::fmt::quote_shell_args;
+use util::fmt::quote_shell_args_lossy;
 
 use crate::config::{Config, IdentityConfig, verbose::Verbose};
 
@@ -73,7 +73,7 @@ pub struct Args {
     /// Pass through specific environment variables to the guest (KEY=VALUE to
     /// set, KEY to inherit from host)
     #[arg(short, long = "env", value_name = "KEY[=VALUE]")]
-    env_vars: Vec<String>,
+    env_vars: Vec<OsString>,
 
     #[arg(short, long)]
     quiet: bool,
@@ -96,7 +96,7 @@ pub struct Args {
     /// from consuming flags meant for the traced command (e.g.
     /// `mirage -m /:/:ro -- mycommand -v`).
     #[arg(last = true, required = true, num_args = 1.., allow_hyphen_values = true)]
-    cmd_and_args: Vec<String>,
+    cmd_and_args: Vec<OsString>,
 }
 
 static CONFIG: OnceLock<Config> = OnceLock::new();
@@ -116,9 +116,9 @@ pub fn global_config() -> &'static Config {
 pub fn run<A, I>(args: A) -> Result<ExitCode>
 where
     A: Fn() -> I,
-    I: IntoIterator<Item = String>,
+    I: IntoIterator<Item = OsString>,
 {
-    let pretty_argv = quote_shell_args(args());
+    let pretty_argv = quote_shell_args_lossy(args());
     info!("Initializing Mirage: {}", pretty_argv);
 
     #[allow(clippy::arc_with_non_send_sync)]
@@ -235,7 +235,15 @@ mod tests {
             "child_arg",
         ]);
 
-        assert_eq!(args.cmd_and_args, vec!["/bin/ls", "-al", "-b", "child_arg"]);
+        assert_eq!(
+            args.cmd_and_args,
+            vec![
+                OsString::from("/bin/ls"),
+                OsString::from("-al"),
+                OsString::from("-b"),
+                OsString::from("child_arg"),
+            ]
+        );
         assert_eq!(args.mount.len(), 3);
     }
 

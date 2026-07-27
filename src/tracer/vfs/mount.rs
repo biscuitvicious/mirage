@@ -240,12 +240,14 @@ fn percent_decode_bytes(input: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(input.len());
     let mut i = 0;
     while i < input.len() {
-        if input[i] == b'%' && i + 2 < input.len()
-            && let (Some(hi), Some(lo)) = (hex_val(input[i + 1]), hex_val(input[i + 2])) {
-                out.push((hi << 4) | lo);
-                i += 3;
-                continue;
-            }
+        if input[i] == b'%'
+            && i + 2 < input.len()
+            && let (Some(hi), Some(lo)) = (hex_val(input[i + 1]), hex_val(input[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
         out.push(input[i]);
         i += 1;
     }
@@ -1092,8 +1094,10 @@ impl VFS {
 
 #[cfg(test)]
 mod tests {
+    use crate::tracer::stats::ProgramStats;
+
     use super::*;
-    use std::path::Path;
+    use std::{path::Path, sync::Arc};
 
     // ── AccessMode ──────────────────────────────────────────────
 
@@ -1366,10 +1370,9 @@ mod tests {
 
     // ── FindMountStack ──────────────────────────────────────────
 
+    #[allow(clippy::arc_with_non_send_sync)]
     fn vfs_with(mounts: Vec<MountEntry>) -> VFS {
-        let stats = std::sync::Arc::new(std::cell::RefCell::new(
-            crate::tracer::stats::ProgramStats::default(),
-        ));
+        let stats = Arc::new(std::cell::RefCell::new(ProgramStats::default()));
         let mut vfs = VFS::new(stats);
         vfs.mounts = mounts;
         vfs

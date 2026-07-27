@@ -16,7 +16,7 @@ fn main() -> anyhow::Result<ExitCode> {
 
     logging::init_tracing_subscriber()?;
 
-    let result = mirage::app::run(env::args);
+    let result = mirage::app::run(env::args_os);
 
     let total_time = total_start.elapsed();
     if total_time.as_secs_f64() > 0.01 {

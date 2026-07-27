@@ -1,8 +1,9 @@
 use std::{
-    borrow::Cow,
+    ffi::OsStr,
     fmt::{self, Debug, Display, Formatter, Write},
     hash::Hash,
     iter::once,
+    os::unix::ffi::OsStrExt,
 };
 
 pub mod trunc;
@@ -48,60 +49,73 @@ where
     }
 }
 
-/// Replaces illegal shell characters with safe alternatives to ensure data can
-/// be quoted.
-fn sanitize_shell_arg<S: AsRef<str> + ?Sized>(arg: &S) -> Cow<'_, str> {
-    let s = arg.as_ref();
+/// Replaces NUL bytes in a lossy string with U+FFFD.
+fn replace_nul(s: String) -> String {
     if s.contains('\0') {
-        Cow::Owned(s.replace('\0', "\u{FFFD}"))
+        s.replace('\0', "\u{FFFD}")
     } else {
-        Cow::Borrowed(s)
+        s
     }
 }
 
-/// Formats a single string for safe use as a shell argument.
-pub fn quote_shell_arg<S: AsRef<str>>(arg: S) -> String {
-    shlex::try_quote(&sanitize_shell_arg(&arg))
-        .expect("sanitization should remove null bytes")
-        .to_string()
+/// Formats a single string for safe use as a shell argument (lossy — non-UTF-8
+/// bytes are replaced with U+FFFD, including NUL bytes).
+///
+/// ```rust
+/// # #[cfg(unix)] {
+/// use std::ffi::OsStr;
+/// use std::os::unix::ffi::OsStrExt;
+/// use util::fmt::quote_shell_arg_lossy;
+///
+/// let lossy = quote_shell_arg_lossy(OsStr::from_bytes(b"a\x80b c"));
+/// assert_eq!(lossy, "'a\u{FFFD}b c'");
+///
+/// let nul = quote_shell_arg_lossy(OsStr::from_bytes(b"hello\0world"));
+/// assert_eq!(nul, "'hello\u{FFFD}world'");
+/// # }
+/// ```
+pub fn quote_shell_arg_lossy<S: AsRef<OsStr>>(arg: S) -> String {
+    let bytes = arg.as_ref().as_bytes();
+    let quoted = shlex::bytes::Quoter::new()
+        .allow_nul(true)
+        .quote(bytes)
+        .expect("allow_nul(true) guarantees no errors from shlex");
+    replace_nul(String::from_utf8_lossy(&quoted).to_string())
 }
 
 /// Combines multiple arguments into a single, space-separated shell command
-/// string.
-pub fn quote_shell_args<I, S>(args: I) -> String
+/// string (lossy — non-UTF-8 bytes are replaced with U+FFFD, including NUL
+/// bytes).
+///
+/// ```rust
+/// # #[cfg(unix)] {
+/// use std::ffi::OsStr;
+/// use std::os::unix::ffi::OsStrExt;
+/// use util::fmt::quote_shell_args_lossy;
+///
+/// let lossy = quote_shell_args_lossy([
+///     OsStr::from_bytes(b"echo"),
+///     OsStr::from_bytes(b"hello\xffworld"),
+/// ]);
+/// assert_eq!(lossy, "echo 'hello\u{FFFD}world'");
+/// # }
+/// ```
+pub fn quote_shell_args_lossy<I, S>(args: I) -> String
 where
     I: IntoIterator<Item = S>,
-    S: AsRef<str>,
+    S: AsRef<OsStr>,
 {
-    // Typical shell metacharacters that usually trigger quoting in shlex.
-    const METACHARS: &[char] = &[
-        ' ', '\t', '\n', '\r', '\x0C', '\x0B', ';', '&', '|', '<', '>', '(', ')', '$', '*', '?',
-        '[', ']', '!', '#', '`', '"', '\'',
-    ];
-
-    // Collect handles to allow a pre-allocation pass.
-    // This avoids copying underlying data if S is String or &str.
-    let args: Vec<S> = args.into_iter().collect();
-
-    let capacity = args
-        .iter()
-        .map(|arg| {
-            let s = arg.as_ref();
-            // content len + 1 (space) + 2 (possible quotes)
-            s.len() + if s.contains(METACHARS) { 3 } else { 1 }
-        })
-        .sum();
-
-    let mut res = String::with_capacity(capacity);
+    let mut res = String::new();
     for (i, arg) in args.into_iter().enumerate() {
         if i > 0 {
             res.push(' ');
         }
-        let s = arg.as_ref();
-        let sanitized = sanitize_shell_arg(s);
-        res.push_str(
-            &shlex::try_quote(&sanitized).expect("sanitization should have removed null bytes"),
-        );
+        let bytes = arg.as_ref().as_bytes();
+        let quoted = shlex::bytes::Quoter::new()
+            .allow_nul(true)
+            .quote(bytes)
+            .expect("allow_nul(true) guarantees no errors from shlex");
+        res.push_str(&replace_nul(String::from_utf8_lossy(&quoted).to_string()));
     }
     res
 }
@@ -215,80 +229,111 @@ mod tests {
         assert_eq!(format!("{:?}", Hex(0x_DEAD_BEEF)), "0xDEADBEEF");
     }
 
-    // --- quote_shell_arg tests ---
+    // --- quote_shell_arg_lossy tests ---
 
     #[test]
-    fn test_quote_shell_arg_metacharacters() {
-        assert_eq!(quote_shell_arg("foo;bar"), "'foo;bar'");
-        assert_eq!(quote_shell_arg("foo&bar"), "'foo&bar'");
-        assert_eq!(quote_shell_arg("foo|bar"), "'foo|bar'");
-        assert_eq!(quote_shell_arg("foo$bar"), "'foo$bar'");
+    fn test_quote_shell_arg_lossy_metacharacters() {
+        assert_eq!(quote_shell_arg_lossy("foo;bar"), "'foo;bar'");
+        assert_eq!(quote_shell_arg_lossy("foo&bar"), "'foo&bar'");
+        assert_eq!(quote_shell_arg_lossy("foo|bar"), "'foo|bar'");
+        assert_eq!(quote_shell_arg_lossy("foo$bar"), "'foo$bar'");
     }
 
     #[test]
-    fn test_quote_shell_arg_single_quote_in_double() {
-        assert_eq!(quote_shell_arg("foo'bar"), "\"foo'bar\"");
+    fn test_quote_shell_arg_lossy_single_quote_in_double() {
+        assert_eq!(quote_shell_arg_lossy("foo'bar"), "\"foo'bar\"");
     }
 
     #[test]
-    fn test_quote_shell_arg_already_quoted_naive() {
-        assert_eq!(quote_shell_arg("\"foo\" \"bar\""), "'\"foo\" \"bar\"'");
+    fn test_quote_shell_arg_lossy_already_quoted_naive() {
+        assert_eq!(quote_shell_arg_lossy("\"foo\" \"bar\""), "'\"foo\" \"bar\"'");
     }
 
-    // --- quote_shell_args tests ---
+    // --- quote_shell_args_lossy tests ---
 
     #[test]
-    fn test_quote_shell_args_simple() {
-        let result = quote_shell_args(["ls", "-la", "/tmp"]);
+    fn test_quote_shell_args_lossy_simple() {
+        let result = quote_shell_args_lossy(["ls", "-la", "/tmp"]);
         assert_eq!(result, "ls -la /tmp");
     }
 
     #[test]
-    fn test_quote_shell_args_quotes_spaces() {
-        let result = quote_shell_args(["echo", "hello world"]);
+    fn test_quote_shell_args_lossy_quotes_spaces() {
+        let result = quote_shell_args_lossy(["echo", "hello world"]);
         assert_eq!(result, "echo 'hello world'");
     }
 
     #[test]
-    fn test_quote_shell_args_empty() {
-        let result = quote_shell_args(Vec::<&str>::new());
+    fn test_quote_shell_args_lossy_empty() {
+        let result = quote_shell_args_lossy(Vec::<&str>::new());
         assert_eq!(result, "");
     }
 
     #[test]
-    fn test_quote_shell_args_complex() {
-        let result = quote_shell_args(["echo", "foo;bar", "baz space"]);
+    fn test_quote_shell_args_lossy_complex() {
+        let result = quote_shell_args_lossy(["echo", "foo;bar", "baz space"]);
         assert_eq!(result, "echo 'foo;bar' 'baz space'");
     }
 
+    // --- NUL-byte panic tests ---
+
     #[test]
-    fn test_quote_shell_arg_null_byte_replaced() {
-        // \u{FFFD} is the replacement character. shlex will also quote it.
-        assert_eq!(quote_shell_arg("hello\0world"), "'hello\u{FFFD}world'");
+    fn test_quote_shell_arg_lossy_nul_byte_replaced() {
+        let result = quote_shell_arg_lossy(OsStr::from_bytes(b"hello\0world"));
+        assert_eq!(result, "'hello\u{FFFD}world'");
     }
 
     #[test]
-    fn test_quote_shell_args_null_byte_replaced() {
-        let result = quote_shell_args(["echo", "hello\0world"]);
+    fn test_quote_shell_args_lossy_nul_byte_replaced() {
+        let result = quote_shell_args_lossy([
+            OsStr::from_bytes(b"echo"),
+            OsStr::from_bytes(b"hello\0world"),
+        ]);
         assert_eq!(result, "echo 'hello\u{FFFD}world'");
     }
 
-    // --- sanitize_shell_arg tests ---
+    #[test]
+    fn test_quote_shell_arg_lossy_all_nul_byte() {
+        let result = quote_shell_arg_lossy(OsStr::from_bytes(b"\0\0\0"));
+        assert_eq!(result, "'\u{FFFD}\u{FFFD}\u{FFFD}'");
+    }
+
+    // --- non-UTF-8 lossy tests ---
 
     #[test]
-    fn test_sanitize_shell_arg_no_nuls() {
-        let input = "hello world";
-        let output = sanitize_shell_arg(input);
-        assert_eq!(output, "hello world");
-        assert!(matches!(output, std::borrow::Cow::Borrowed(_)));
+    fn test_quote_shell_arg_lossy_non_utf8() {
+        let input = OsStr::from_bytes(b"a\x80b c");
+        let result = quote_shell_arg_lossy(input);
+        // non-UTF-8 \x80 becomes U+FFFD, spaces get quoted
+        assert_eq!(result, "'a\u{FFFD}b c'");
     }
 
     #[test]
-    fn test_sanitize_shell_arg_with_nuls() {
-        let input = "hello\0world\0";
-        let output = sanitize_shell_arg(input);
-        assert_eq!(output, "hello\u{FFFD}world\u{FFFD}");
-        assert!(matches!(output, std::borrow::Cow::Owned(_)));
+    fn test_quote_shell_arg_lossy_all_non_utf8() {
+        let input = OsStr::from_bytes(b"\xff\xfe");
+        let result = quote_shell_arg_lossy(input);
+        // Both bytes invalid UTF-8, turn into FFFD FFFD, quoted
+        assert_eq!(result, "'\u{FFFD}\u{FFFD}'");
+    }
+
+    #[test]
+    fn test_quote_shell_args_lossy_non_utf8() {
+        let result = quote_shell_args_lossy([
+            OsStr::from_bytes(b"echo"),
+            OsStr::from_bytes(b"hello\xffworld"),
+        ]);
+        assert_eq!(result, "echo 'hello\u{FFFD}world'");
+    }
+
+    #[test]
+    fn test_quote_shell_args_lossy_mixed_utf8_and_binary() {
+        let result = quote_shell_args_lossy([
+            OsStr::from_bytes(b"ls"),
+            OsStr::from_bytes(b"-la"),
+            OsStr::from_bytes(b"\x80\x81\x82"),
+        ]);
+        // All three bytes are invalid UTF-8 → FFFD each, then quoted
+        assert_eq!(result, "ls -la '\u{FFFD}\u{FFFD}\u{FFFD}'");
     }
 
     // --- JoinTo trait ---

@@ -1,6 +1,6 @@
 use std::fmt::{Display, Formatter};
 
-use util::fmt::quote_shell_arg;
+use util::fmt::quote_shell_arg_lossy;
 
 use crate::routines::Routine;
 
@@ -17,7 +17,7 @@ impl Display for Exec {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         match self {
             Exec::Routine(r) => write!(f, "@{}", r),
-            Exec::Shell { script } => f.write_str(&quote_shell_arg(script)),
+            Exec::Shell { script } => f.write_str(&quote_shell_arg_lossy(script)),
         }
     }
 }
@@ -54,7 +54,7 @@ impl Display for Group {
                 }
                 Exec::Shell { script } => {
                     write!(f, "--script")?;
-                    write!(f, "{}", quote_shell_arg(script))?;
+                    write!(f, "{}", quote_shell_arg_lossy(script))?;
                 }
             }
         }

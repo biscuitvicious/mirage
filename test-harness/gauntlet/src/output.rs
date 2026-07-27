@@ -17,7 +17,7 @@ use regex::Regex;
 pub use util::io::{CaptureData, CaptureState, CaptureStats};
 use util::{
     fmt::{
-        quote_shell_arg, quote_shell_args,
+        quote_shell_arg_lossy, quote_shell_args_lossy,
         trunc::{Truncate, TruncateSubject},
         unicode::Rune,
     },
@@ -395,7 +395,7 @@ impl Report {
     fn format_run_sub_cmd(&self) -> String {
         let mut argv = chain(
             Some(self.program.clone()),
-            self.program_args.iter().map(quote_shell_arg).map(|arg| {
+            self.program_args.iter().map(quote_shell_arg_lossy).map(|arg| {
                 Truncate::at(super::settings::MAX_REPORT_SUBCMD_ARG_LENGTH)
                     .curtail_str(&arg)
                     .into_owned()
@@ -419,7 +419,7 @@ impl Report {
         let formatted_envs = self
             .envs
             .iter()
-            .map(|(k, v)| format!("{}={}", k, quote_shell_arg(v)))
+            .map(|(k, v)| format!("{}={}", k, quote_shell_arg_lossy(v)))
             .collect::<Vec<_>>()
             .join(" ");
 
@@ -427,7 +427,7 @@ impl Report {
             "{} {} {}",
             formatted_envs,
             self.bin_filename(),
-            quote_shell_args(&self.invocation.args)
+            quote_shell_args_lossy(&self.invocation.args)
         )
     }
 

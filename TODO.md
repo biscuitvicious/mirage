@@ -27,8 +27,9 @@
 
 ### Core Tracer
 
-- [ ] `src/app.rs:76` — Migrate `env_vars: Vec<String>` to `Vec<OsString>` all the way down: `Args.env_vars`, `Bootstrap::new`, `build_execv_arguments`, `ProcessEnvironment`, and all handler sites. Environment variable names/values are raw byte sequences on Linux and should not assume UTF-8.
-- [ ] `src/app.rs:99` — Migrate `cmd_and_args: Vec<String>` to `Vec<OsString>` all the way down: `Args.cmd_and_args`, `Bootstrap::new`, `build_execv_arguments`, and the `CString` conversion chain. Program names and arguments are raw byte sequences on Linux and should not assume UTF-8.
+- [x] `src/app.rs:76` — Migrate `env_vars: Vec<String>` to `Vec<OsString>` all the way down: `Args.env_vars`, `Bootstrap::new`, `build_execv_arguments`, `ProcessEnvironment`, and all handler sites. Environment variable names/values are raw byte sequences on Linux and should not assume UTF-8.
+- [x] `src/app.rs:99` — Migrate `cmd_and_args: Vec<String>` to `Vec<OsString>` all the way down: `Args.cmd_and_args`, `Bootstrap::new`, `build_execv_arguments`, and the `CString` conversion chain. Program names and arguments are raw byte sequences on Linux and should not assume UTF-8.
+- [ ] `src/tracer/bootstrap.rs` — `Bootstrap::new` takes 11 parameters. Extract them into a `BootstrapOptions` struct (or similar) that `app.rs` constructs from `Args` and passes as a single argument. Keeps the constructor surface stable as options grow and reduces churn between the two modules.
 
 - [x] `src/tracer/vfs/resolve.rs:128` — **Outdated TODO**: "Refactor `resolve` to be side-effect free. Currently, it performs CoW and resurrection". The VFS side-effect-free refactor is complete per `plan/VFS_SIDE_EFFECT_FREE.md`. This comment should be removed or updated.
 - [ ] **Mount Virtualization**: Implement safe guest-initiated `mount` and `umount2` virtualization. Currently suppressed with `EPERM`.
