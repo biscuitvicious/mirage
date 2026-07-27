@@ -304,7 +304,7 @@ impl VFS {
         // 1. Find the upper layer path (deepest matching RW mount containing the path)
         let mut best_match: Option<(&MountEntry, ResolvedLayer<'_>)> = None;
 
-        for m in &self.mounts {
+        for m in &self.mount_stack.mounts {
             for layer in m.resolve_layers() {
                 if layer.mode.is_writable() && resolved.host_path.starts_with(layer.host) {
                     match &best_match {
@@ -410,11 +410,15 @@ impl VFS {
                     }
                 }
 
-                // 2. Check other mounts in self.mounts that are before `best_mount`
+                // 2. Check other mounts that are before `best_mount`
                 if !exists_in_lower {
-                    let best_pos = self.mounts.iter().position(|m| std::ptr::eq(m, best_mount));
+                    let best_pos = self
+                        .mount_stack
+                        .mounts
+                        .iter()
+                        .position(|m| std::ptr::eq(m, best_mount));
                     if let Some(pos) = best_pos {
-                        for m in &self.mounts[..pos] {
+                        for m in &self.mount_stack.mounts[..pos] {
                             if let Ok(sub) = guest_path.strip_prefix(m.mount.mount_point()) {
                                 for layer in m.resolve_layers() {
                                     let lower_path = layer.host.join(sub);

@@ -4,7 +4,9 @@ pub mod ops;
 pub mod readdir;
 pub mod resolve;
 
-pub use mount::{AccessMode, Mount, MountEntry, OverlayLayer, OverlayLayerKind, ResolvedLayer};
+pub use mount::{
+    AccessMode, Mount, MountEntry, MountStack, OverlayLayer, OverlayLayerKind, ResolvedLayer,
+};
 
 #[cfg(test)]
 mod tests;
@@ -12,7 +14,7 @@ mod tests;
 use std::{
     borrow::Cow,
     cell::RefCell,
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     ffi::{OsStr, OsString},
     fmt::Debug,
     fs, io,
@@ -170,8 +172,7 @@ impl Debug for VfsRef {
 
 #[derive(Clone, Debug)]
 pub struct VFS {
-    pub mounts: Vec<MountEntry>,
-    pub mount_ancestors: HashSet<PathBuf>,
+    pub mount_stack: MountStack,
     pub readdir_sessions: RefCell<HashMap<ReaddirSessionKey, ReaddirSession>>,
     /// Maps (host_dev, host_ino) pairs to stable guest inode numbers. Essential
     /// for maintaining inode consistency across VFS operations.
@@ -278,8 +279,7 @@ impl Default for VFS {
 impl VFS {
     pub fn new(stats: Arc<RefCell<ProgramStats>>) -> Self {
         Self {
-            mounts: Vec::new(),
-            mount_ancestors: HashSet::new(),
+            mount_stack: MountStack::new(),
             readdir_sessions: RefCell::new(HashMap::new()),
             inode_map: RefCell::new(LruCache::new(NonZeroUsize::new(100_000).unwrap())),
             next_inode: RefCell::new(1000),

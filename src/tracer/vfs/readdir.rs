@@ -197,7 +197,7 @@ impl VFS {
         }
 
         // Virtual mount point appearance
-        for m in &self.mounts {
+        for m in &self.mount_stack.mounts {
             if let Ok(rel) = m.mount.mount_point().strip_prefix(&guest_path) {
                 // Ensure it's a child mount, not the directory itself
                 if !rel.as_os_str().is_empty()

@@ -28,8 +28,9 @@ tracer/
 | `TracedThread` | `thread.rs` | One per thread. Holds `TraceeThread`, `Arc<RefCell<ProcessEnvironment>>`, `WorkState`. |
 | `ProcessEnvironment` | `process_env.rs` | Per-process (shared across threads): cwd, fd table, scratch area. |
 | `WorkState` | `work_state.rs` | Per-thread transient state: tracked rewrites, mmap injections, signals, group-stop/tracing flags. |
-| `VFS` | `vfs/mod.rs` | Mount stack (`Vec<MountEntry>`), path resolution, CoW. |
-| `MountEntry` | `vfs/mod.rs` | Wraps `mount: Mount` (enum carrying `Identity`, `Bind`, or `Overlay`). Anchor protection deferred to Phase 9 (VFS Overlay Redesign). |
+| `VFS` | `vfs/mod.rs` | Path resolution, CoW, readdir. Holds `mount_stack: MountStack`. |
+| `MountStack` | `vfs/mount.rs` | Encapsulates `Vec<MountEntry>` + ancestor `HashSet`. `push_last`, `remove_last`. |
+| `MountEntry` | `vfs/mount.rs` | Wraps `mount: Mount` (enum carrying `Identity`, `Bind`, or `Overlay`). |
 | `Mount` | `vfs/mount.rs` | Enum carrying `Identity`, `Bind`, or `Overlay` mount definitions. |
 | `FsOp` | `vfs/mod.rs` | Read/Write/Delete/Mkdir/CopyUp/CheckWrite. |
 

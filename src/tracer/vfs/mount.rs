@@ -1,4 +1,5 @@
 use std::{
+    collections::HashSet,
     ffi::{OsStr, OsString},
     fmt, fs, io,
     os::unix::ffi::OsStrExt,
@@ -614,6 +615,87 @@ pub struct ResolvedLayer<'a> {
     pub work: Option<&'a Path>,
 }
 
+/// Encapsulates the ordered mount stack and ancestor cache.
+///
+/// Mounts are stored in insertion order (oldest first). The most recently
+/// pushed mount shadows earlier ones at the same guest path — this is the
+/// invariant that powers reverse-first-match lookups (Phase 4).
+#[derive(Clone, Debug)]
+pub struct MountStack {
+    pub(crate) mounts: Vec<MountEntry>,
+    pub(crate) ancestors: HashSet<PathBuf>,
+}
+
+impl MountStack {
+    pub fn new() -> Self {
+        Self {
+            mounts: Vec::new(),
+            ancestors: HashSet::new(),
+        }
+    }
+
+    /// Append a `Mount` to the end of the stack and update the ancestor cache.
+    ///
+    /// The caller is responsible for clearing any external resolution caches
+    /// (e.g. `VFS::resolution_cache`) after calling this.
+    pub fn push_last(&mut self, mount: Mount) {
+        let mount_point = mount.mount_point().to_path_buf();
+        debug!(?mount_point, ?mount, "MountStack::push_last");
+        self.mounts.push(MountEntry { mount });
+        insert_ancestors(&mut self.ancestors, &mount_point);
+    }
+
+    /// Remove the most recently pushed mount at `guest_mount_point`.
+    ///
+    /// Returns the removed `Mount`, or `None` if no mount at that path exists.
+    /// Rebuilds the ancestor cache from scratch after removal.
+    ///
+    /// The caller is responsible for clearing any external resolution caches.
+    pub fn remove_last(&mut self, guest_mount_point: &Path) -> Option<Mount> {
+        let pos = self
+            .mounts
+            .iter()
+            .rposition(|m| m.mount.mount_point() == guest_mount_point)?;
+        let entry = self.mounts.remove(pos);
+        self.rebuild_ancestors();
+        Some(entry.mount)
+    }
+
+    /// Rebuild the ancestor cache from all current mount points.
+    fn rebuild_ancestors(&mut self) {
+        self.ancestors.clear();
+        for entry in &self.mounts {
+            insert_ancestors(&mut self.ancestors, entry.mount.mount_point());
+        }
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &MountEntry> {
+        self.mounts.iter()
+    }
+
+    pub fn len(&self) -> usize {
+        self.mounts.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.mounts.is_empty()
+    }
+}
+
+impl Default for MountStack {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Insert all parent directories of `mount_point` into `ancestors`.
+fn insert_ancestors(ancestors: &mut HashSet<PathBuf>, mount_point: &Path) {
+    let mut ancestor = mount_point.to_path_buf();
+    while ancestor.pop() && ancestor != Path::new("/") && !ancestor.as_os_str().is_empty() {
+        ancestors.insert(ancestor.clone());
+    }
+}
+
 impl MountEntry {
     /// Returns true if any layer in this mount is writable.
     /// Avoids allocating a `Vec` — use this in hot paths instead of
@@ -683,11 +765,12 @@ impl VFS {
         );
 
         if let Some(pos) = self
+            .mount_stack
             .mounts
             .iter()
             .position(|m| m.mount.mount_point() == normalized_guest)
         {
-            let existing = &mut self.mounts[pos];
+            let existing = &mut self.mount_stack.mounts[pos];
             match (&mut existing.mount, mode) {
                 (Mount::Overlay { layers, .. }, MountMode::ReadOnly) => {
                     layers.push(OverlayLayer::Lower {
@@ -804,7 +887,7 @@ impl VFS {
                     }
                 }
             };
-            self.mounts.push(MountEntry { mount });
+            self.mount_stack.push_last(mount);
         }
 
         // Add all ancestors of the guest path to the ancestor cache
@@ -814,7 +897,7 @@ impl VFS {
                 break;
             }
 
-            self.mount_ancestors.insert(ancestor.clone());
+            self.mount_stack.ancestors.insert(ancestor.clone());
         }
     }
 
@@ -851,7 +934,7 @@ impl VFS {
         // 5. Push and update ancestor cache.
         let mount_point = mount.mount_point().to_path_buf();
         debug!(?mount_point, ?mount, "Pushing mount");
-        self.mounts.push(MountEntry { mount });
+        self.mount_stack.push_last(mount);
 
         let mut ancestor = mount_point;
         let ancestors: Vec<_> = std::iter::from_fn(|| {
@@ -862,7 +945,7 @@ impl VFS {
             }
         })
         .collect();
-        self.mount_ancestors.extend(ancestors);
+        self.mount_stack.ancestors.extend(ancestors);
 
         Ok(())
     }
@@ -879,7 +962,7 @@ impl VFS {
     ///    the path is shadowed and unreachable.
     /// 4. Return guest CWD + raw mount point.
     fn resolve_relative_mount_point(&self, raw: &Path, host_cwd: &Path) -> io::Result<PathBuf> {
-        for mount_entry in self.mounts.iter().rev() {
+        for mount_entry in self.mount_stack.mounts.iter().rev() {
             for layer in mount_entry.resolve_layers() {
                 if host_cwd.starts_with(layer.host) {
                     let suffix = host_cwd.strip_prefix(layer.host).unwrap();
@@ -928,7 +1011,8 @@ impl VFS {
 
     /// Check if a guest path IS a mount point (exact match).
     pub fn is_path_mount_point(&self, guest_path: &Path) -> bool {
-        self.mounts
+        self.mount_stack
+            .mounts
             .iter()
             .any(|m| m.mount.mount_point() == guest_path)
     }
@@ -944,18 +1028,18 @@ impl VFS {
         // Root "/" is only a virtual ancestor if there are actual mounts defined.
         // For transparent passthrough (no mounts), "/" should pass through to host.
         if guest_path == Path::new("/") {
-            return !self.mounts.is_empty();
+            return !self.mount_stack.mounts.is_empty();
         }
 
         // A path is only a proper ancestor of a mount if it's strictly shorter
         // than the mount point. For example, /home is an ancestor of /home/user,
         // but /home/user is NOT an ancestor of /home/user (it's the mount point
         // itself).
-        if self.mount_ancestors.contains(guest_path) {
+        if self.mount_stack.ancestors.contains(guest_path) {
             return true;
         }
 
-        for m in &self.mounts {
+        for m in &self.mount_stack.mounts {
             let mp = m.mount.mount_point();
             if mp.starts_with(guest_path)
                 && mp.components().count() > guest_path.components().count()
@@ -968,8 +1052,11 @@ impl VFS {
 
     #[tracing::instrument(level = tracing::Level::TRACE, skip(self))]
     pub fn find_mount_stack(&self, guest_path: &Path) -> Option<(PathBuf, Vec<&MountEntry>)> {
-        trace!(available_mounts = self.mounts.len(), "Available mounts");
-        for (i, m) in self.mounts.iter().enumerate() {
+        trace!(
+            available_mounts = self.mount_stack.len(),
+            "Available mounts"
+        );
+        for (i, m) in self.mount_stack.mounts.iter().enumerate() {
             trace!(
                 mount_index = i,
                 guest_path = ?m.mount.mount_point(),
@@ -978,20 +1065,12 @@ impl VFS {
         }
 
         let mut best_prefix: Option<PathBuf> = None;
-        for (idx, m) in self.mounts.iter().enumerate() {
-            // Only match if guest_path is AT or UNDER the mount point
-            // (not just sharing a common prefix like /tmp/a vs /tmp/alice)
-
+        for (idx, m) in self.mount_stack.mounts.iter().enumerate() {
             let mp = m.mount.mount_point();
             let is_under_mount = if guest_path == mp {
-                // Exact match - this path IS the mount point
                 true
             } else if guest_path.starts_with(mp) {
-                // Subpath match - ensure the next character is "/" to avoid /tmp/a matching
-                // /tmp/alice e.g., /tmp/alice should NOT match /tmp/alice-bob
-                // For root mount ("/"), always match subpaths
                 if mp.as_os_str().len() == 1 {
-                    // Mount is root "/", so any path under "/" is under this mount
                     true
                 } else {
                     let mount_len = mp.as_os_str().len();
@@ -1032,6 +1111,7 @@ impl VFS {
 
         if let Some(prefix) = best_prefix {
             let stack: Vec<_> = self
+                .mount_stack
                 .mounts
                 .iter()
                 .filter(|m| m.mount.mount_point() == prefix)
@@ -1063,7 +1143,7 @@ impl VFS {
     /// path. This is used to determine if writes to virtual ancestors
     /// should be allowed.
     pub fn has_writable_mount_below(&self, guest_path: &Path) -> bool {
-        for m in &self.mounts {
+        for m in &self.mount_stack.mounts {
             if m.has_writable_layer() {
                 let mp = m.mount.mount_point();
                 if mp.starts_with(guest_path) || guest_path == Path::new("/") {
@@ -1368,13 +1448,185 @@ mod tests {
         assert_eq!(layers[2].work, Some(Path::new("/wk")));
     }
 
+    // ── MountStack ──────────────────────────────────────────────
+
+    #[test]
+    fn test_mount_stack_push_last_appends() {
+        let mut stack = MountStack::new();
+        assert!(stack.is_empty());
+        assert_eq!(stack.len(), 0);
+
+        stack.push_last(Mount::Identity {
+            mount_point: PathBuf::from("/a"),
+            mode: AccessMode::ReadOnly,
+        });
+        assert_eq!(stack.len(), 1);
+        assert!(!stack.is_empty());
+
+        stack.push_last(Mount::Identity {
+            mount_point: PathBuf::from("/b"),
+            mode: AccessMode::ReadWrite,
+        });
+        assert_eq!(stack.len(), 2);
+    }
+
+    #[test]
+    fn test_mount_stack_push_last_populates_ancestors() {
+        let mut stack = MountStack::new();
+        stack.push_last(Mount::Identity {
+            mount_point: PathBuf::from("/a/b/c"),
+            mode: AccessMode::ReadOnly,
+        });
+
+        assert!(stack.ancestors.contains(Path::new("/a/b")));
+        assert!(stack.ancestors.contains(Path::new("/a")));
+        // Root and the mount point itself are not ancestors
+        assert!(!stack.ancestors.contains(Path::new("/")));
+        assert!(!stack.ancestors.contains(Path::new("/a/b/c")));
+    }
+
+    #[test]
+    fn test_mount_stack_push_last_shadows_earlier() {
+        let mut stack = MountStack::new();
+        stack.push_last(Mount::Identity {
+            mount_point: PathBuf::from("/mnt"),
+            mode: AccessMode::ReadOnly,
+        });
+        stack.push_last(Mount::Identity {
+            mount_point: PathBuf::from("/mnt"),
+            mode: AccessMode::ReadWrite,
+        });
+
+        // Both mounts are present; find_mount_stack (longest-prefix) returns
+        // both for the same prefix, but the latest is last in the vec.
+        assert_eq!(stack.len(), 2);
+        let mounts: Vec<_> = stack.iter().map(|e| &e.mount).collect();
+        assert!(matches!(
+            mounts[0],
+            Mount::Identity {
+                mode: AccessMode::ReadOnly,
+                ..
+            }
+        ));
+        assert!(matches!(
+            mounts[1],
+            Mount::Identity {
+                mode: AccessMode::ReadWrite,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn test_mount_stack_remove_last_removes_newest() {
+        let mut stack = MountStack::new();
+        stack.push_last(Mount::Identity {
+            mount_point: PathBuf::from("/mnt"),
+            mode: AccessMode::ReadOnly,
+        });
+        stack.push_last(Mount::Identity {
+            mount_point: PathBuf::from("/mnt"),
+            mode: AccessMode::ReadWrite,
+        });
+
+        let removed = stack.remove_last(Path::new("/mnt"));
+        assert!(removed.is_some());
+        assert!(matches!(
+            removed.unwrap(),
+            Mount::Identity {
+                mode: AccessMode::ReadWrite,
+                ..
+            }
+        ));
+
+        // The older ReadOnly mount remains
+        assert_eq!(stack.len(), 1);
+        let remaining: Vec<_> = stack.iter().map(|e| &e.mount).collect();
+        assert!(matches!(
+            remaining[0],
+            Mount::Identity {
+                mode: AccessMode::ReadOnly,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn test_mount_stack_remove_last_nonexistent() {
+        let mut stack = MountStack::new();
+        stack.push_last(Mount::Identity {
+            mount_point: PathBuf::from("/a"),
+            mode: AccessMode::ReadOnly,
+        });
+
+        let removed = stack.remove_last(Path::new("/b"));
+        assert!(removed.is_none());
+        assert_eq!(stack.len(), 1);
+    }
+
+    #[test]
+    fn test_mount_stack_remove_last_on_empty() {
+        let mut stack = MountStack::new();
+        assert!(stack.remove_last(Path::new("/anything")).is_none());
+    }
+
+    #[test]
+    fn test_mount_stack_remove_last_rebuilds_ancestors() {
+        let mut stack = MountStack::new();
+        stack.push_last(Mount::Identity {
+            mount_point: PathBuf::from("/a/b/c"),
+            mode: AccessMode::ReadOnly,
+        });
+
+        // Ancestors exist after push
+        assert!(stack.ancestors.contains(Path::new("/a/b")));
+        assert!(stack.ancestors.contains(Path::new("/a")));
+
+        // Remove and verify ancestors are gone
+        stack.remove_last(Path::new("/a/b/c"));
+        assert!(!stack.ancestors.contains(Path::new("/a/b")));
+        assert!(!stack.ancestors.contains(Path::new("/a")));
+    }
+
+    #[test]
+    fn test_mount_stack_iter_empty() {
+        let stack = MountStack::new();
+        assert_eq!(stack.iter().count(), 0);
+    }
+
+    #[test]
+    fn test_mount_stack_iter_contains_all() {
+        let mut stack = MountStack::new();
+        stack.push_last(Mount::Identity {
+            mount_point: PathBuf::from("/x"),
+            mode: AccessMode::ReadOnly,
+        });
+        stack.push_last(Mount::Bind {
+            mount_point: PathBuf::from("/y"),
+            path: PathBuf::from("/host/y"),
+            mode: AccessMode::ReadWrite,
+        });
+
+        let pts: Vec<_> = stack
+            .iter()
+            .map(|e| e.mount.mount_point().to_path_buf())
+            .collect();
+        assert_eq!(pts, vec![PathBuf::from("/x"), PathBuf::from("/y")]);
+    }
+
+    #[test]
+    fn test_mount_stack_default_is_empty() {
+        let stack: MountStack = Default::default();
+        assert!(stack.is_empty());
+    }
+
     // ── FindMountStack ──────────────────────────────────────────
 
     #[allow(clippy::arc_with_non_send_sync)]
     fn vfs_with(mounts: Vec<MountEntry>) -> VFS {
         let stats = Arc::new(std::cell::RefCell::new(ProgramStats::default()));
         let mut vfs = VFS::new(stats);
-        vfs.mounts = mounts;
+        vfs.mount_stack.mounts = mounts;
         vfs
     }
 

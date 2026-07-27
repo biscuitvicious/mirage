@@ -395,11 +395,14 @@ impl Report {
     fn format_run_sub_cmd(&self) -> String {
         let mut argv = chain(
             Some(self.program.clone()),
-            self.program_args.iter().map(quote_shell_arg_lossy).map(|arg| {
-                Truncate::at(super::settings::MAX_REPORT_SUBCMD_ARG_LENGTH)
-                    .curtail_str(&arg)
-                    .into_owned()
-            }),
+            self.program_args
+                .iter()
+                .map(quote_shell_arg_lossy)
+                .map(|arg| {
+                    Truncate::at(super::settings::MAX_REPORT_SUBCMD_ARG_LENGTH)
+                        .curtail_str(&arg)
+                        .into_owned()
+                }),
         )
         .collect::<Vec<_>>()
         .join(" ");

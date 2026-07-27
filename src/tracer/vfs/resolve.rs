@@ -380,7 +380,7 @@ impl VFS {
                 // Find the deepest writable mount
                 let mut best_layer: Option<ResolvedLayer> = None;
                 let mut best_depth = 0;
-                for m in &self.mounts {
+                for m in &self.mount_stack.mounts {
                     if let Some(up_layer) = m
                         .resolve_layers()
                         .into_iter()
@@ -688,6 +688,7 @@ impl VFS {
                             // compute host path relative to it.
                             if self.has_writable_mount_below(&current_guest_path)
                                 && let Some((parent_mount, parent_layer)) = self
+                                    .mount_stack
                                     .mounts
                                     .iter()
                                     .filter_map(|m| {
@@ -971,7 +972,7 @@ impl VFS {
 
         debug!(?normalized_host, "mask_host_path: checking against mounts");
 
-        for m in &self.mounts {
+        for m in &self.mount_stack.mounts {
             for layer in m.resolve_layers() {
                 debug!(?layer.host, "Checking mount layer");
                 let Ok(relative_path) = normalized_host.strip_prefix(layer.host) else {

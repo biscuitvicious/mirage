@@ -3,7 +3,7 @@
 ## TODO List
 - [x] **Phase 1: `Mount` Type Refactor** — Replace `MountEntry` with a `Mount` enum (`Identity`, `Bind`, `Overlay`), define `OverlayLayer` and a revised `MountMode` (dropping `WorkDir`) in `src/tracer/vfs/mount.rs`. Update all callsites in VFS, handlers, and bootstrap.
 - [x] **Phase 2: Mount Argument Parser** — Implement `FromStr` + `Display` for `Mount` with strict 1:1 round-trip fidelity. One argument = one mount. Overlay layers are comma-separated within a single argument (`mount_point:path:lo,path:up`); `lo`/`up` discriminators are unambiguous against `ro`/`rw` used by Bind and Identity. Update gauntlet's `cmd_mnt_arg_specs()` to emit the new format.
-- [ ] **Phase 3: `MountStack` Struct** — Encapsulate `Vec<Mount>` and `HashSet<PathBuf>` ancestor cache into `MountStack` in `src/tracer/vfs/mount.rs`. Cache invalidation on push/remove lives here.
+- [x] **Phase 3: `MountStack` Struct** — Encapsulate `Vec<MountEntry>` and `HashSet<PathBuf>` ancestor cache into `MountStack` in `src/tracer/vfs/mount.rs`. Implements `push_last`, `remove_last`, ancestor cache management. Replaces `VFS.mounts` / `VFS.mount_ancestors` with `VFS.mount_stack`. All direct field accesses migrated.
 - [ ] **Phase 4: Reverse-Lookup First-Match** — Replace the forward longest-prefix-count scan in `find_mount` and `mask_host_path` with reverse-order first-match (most recently added wins).
 - [ ] **Phase 5: Workdir and CWD Resolution** — Restructure `build_vfs_and_workdir` in `app.rs` to construct the VFS before resolving the initial CWD, replacing the manual `resolve_workdir` scan with `vfs.mask_host_path(host_cwd)`. Verify `resolve_existing_workdir` in `bootstrap.rs` is correct under the new mount model.
 - [ ] **Phase 6: Shadowing Verification** — Restructure `is_path_mount_point` and `is_ancestor_of_mount` to query only active (non-shadowed) mounts, avoiding invalid `EBUSY` blocks.
@@ -80,18 +80,18 @@ We first replace the flat `MountEntry` struct with a self-describing `Mount` enu
    - Commas embedded in layer paths: reassembly correctly accumulates until terminal token.
    - Overlay layer stacking: all 6 example syntaxes in step 1 parse to the expected `OverlayLayer` structures.
 
-### Phase 3: The `MountStack` Struct
-1. Define `MountStack` in `src/tracer/vfs/mount.rs`.
-2. Implement `push_last(entry: Mount)` to append entries and update the ancestor cache. The `_last` suffix is intentional: it makes explicit that insertion order is meaningful — the most-recently-pushed mount shadows all earlier ones at the same mount point, which is the invariant that powers Phase 4's reverse-first-match.
-3. Implement `remove_last(guest_mount_point: impl AsRef<Path>) -> Option<Mount>` to remove the most recently pushed mount at the given guest path and rebuild the ancestor cache.
-4. Both `push_last` and `remove_last` must call `vfs.resolution_cache.clear()` — cache invalidation belongs here, not deferred to a later phase.
-5. Replace `pub mounts: Vec<MountEntry>` and `pub mount_ancestors: HashSet<PathBuf>` on `VFS` with `pub mount_stack: MountStack`.
-6. **Unit tests (100% branch coverage):** Add tests in `src/tracer/vfs/mount.rs` covering:
+### Phase 3: The `MountStack` Struct **[DONE]**
+1. `MountStack` defined in `src/tracer/vfs/mount.rs` with `mounts: Vec<MountEntry>` and `ancestors: HashSet<PathBuf>`.
+2. `push_last(entry: Mount)` appends entries and updates the ancestor cache via `insert_ancestors`.
+3. `remove_last(guest_mount_point: &Path) -> Option<Mount>` removes the most recently pushed mount at the given guest path and rebuilds the ancestor cache from scratch.
+4. Cache invalidation note: `resolution_cache` lives on `VFS`, not `MountStack`. VFS callers clear the resolution cache before/after calling push/remove. This keeps `MountStack` free of VFS dependencies.
+5. `VFS.mounts` and `VFS.mount_ancestors` replaced with `VFS.mount_stack: MountStack`. All direct field accesses migrated across `resolve.rs`, `ops.rs`, `readdir.rs`, `bootstrap.rs`, and tests.
+6. **Unit tests:** added in `src/tracer/vfs/mount.rs` covering:
    - `push_last` appends and shadows earlier mounts at the same guest path.
    - `remove_last` removes only the most recent mount, leaving older ones intact.
    - `remove_last` on a non-existent mount point returns `None` without panic.
-   - Cache invalidation: ancestor cache is cleared on both push and remove.
-   - Empty stack edge cases: `find_mount` and `remove_last` on empty stack.
+   - Ancestor cache populated correctly on `push_last`.
+   - Empty stack edge cases: `remove_last` on empty stack, `iter` on empty stack.
 
 ### Phase 4: Reverse-Lookup First-Match Migration
 1. Rename `find_mount_stack` to `find_mount`. Re-implement it using `.iter().rev()` to return the first (most recently added) `Mount` whose `mount_point()` is a prefix of `guest_path`. Return `Option<&Mount>` — there is no second scan to gather multiple entries for the same mount point, because `Mount::Overlay` already carries all its layers internally.

@@ -804,7 +804,7 @@ fn test_overlay_dir_merge_readdir() -> io::Result<()> {
 #[test]
 fn test_resolve_empty_overlay_no_layers() {
     let mut vfs = VFS::default();
-    vfs.mounts.push(MountEntry {
+    vfs.mount_stack.mounts.push(MountEntry {
         mount: Mount::Overlay {
             mount_point: PathBuf::from("/"),
             layers: Vec::new(),

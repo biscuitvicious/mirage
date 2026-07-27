@@ -170,6 +170,7 @@ pub(crate) fn resolve_guest_workdir(
 
     // Collect (guest_path, host_path) pairs from all mounts in VFS.
     let pairs: Vec<(PathBuf, PathBuf)> = vfs
+        .mount_stack
         .mounts
         .iter()
         .flat_map(|entry| match &entry.mount {
@@ -210,6 +211,7 @@ pub(crate) fn resolve_guest_workdir(
         vfs::normalize_path(guest.join(relative))
     } else {
         let has_root_mount = vfs
+            .mount_stack
             .mounts
             .iter()
             .any(|m| vfs::normalize_path(m.mount.mount_point()) == Path::new("/"));

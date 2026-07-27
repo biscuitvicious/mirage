@@ -63,8 +63,7 @@ fn replace_nul(s: String) -> String {
 ///
 /// ```rust
 /// # #[cfg(unix)] {
-/// use std::ffi::OsStr;
-/// use std::os::unix::ffi::OsStrExt;
+/// use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
 /// use util::fmt::quote_shell_arg_lossy;
 ///
 /// let lossy = quote_shell_arg_lossy(OsStr::from_bytes(b"a\x80b c"));
@@ -89,8 +88,7 @@ pub fn quote_shell_arg_lossy<S: AsRef<OsStr>>(arg: S) -> String {
 ///
 /// ```rust
 /// # #[cfg(unix)] {
-/// use std::ffi::OsStr;
-/// use std::os::unix::ffi::OsStrExt;
+/// use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
 /// use util::fmt::quote_shell_args_lossy;
 ///
 /// let lossy = quote_shell_args_lossy([
@@ -246,7 +244,10 @@ mod tests {
 
     #[test]
     fn test_quote_shell_arg_lossy_already_quoted_naive() {
-        assert_eq!(quote_shell_arg_lossy("\"foo\" \"bar\""), "'\"foo\" \"bar\"'");
+        assert_eq!(
+            quote_shell_arg_lossy("\"foo\" \"bar\""),
+            "'\"foo\" \"bar\"'"
+        );
     }
 
     // --- quote_shell_args_lossy tests ---

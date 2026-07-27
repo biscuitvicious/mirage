@@ -50,8 +50,9 @@ src/main.rs → src/app.rs (CLI)
 | `ProcessEnvironment` | `tracer/process_env.rs` | Per-process (shared across threads): cwd, fd table, scratch area. |
 | `WorkState` | `tracer/work_state.rs` | Per-thread transient state: tracked rewrites, mmap injections, signals. |
 | `TraceeThread` | `tracee/thread.rs` | Low-level: pid, registers, memory, syscall info. |
-| `VFS` | `tracer/vfs/mod.rs` | Mount stack (`Vec<MountEntry>`), path resolution, CoW. |
-| `MountEntry` | `tracer/vfs/mod.rs` | Wraps `mount: Mount` (enum carrying `Identity`, `Bind`, or `Overlay`). Anchor protection deferred to Phase 9 (VFS Overlay Redesign). |
+| `VFS` | `tracer/vfs/mod.rs` | Path resolution, CoW, readdir. Holds `mount_stack: MountStack`. |
+| `MountStack` | `tracer/vfs/mount.rs` | Encapsulates `Vec<MountEntry>` + ancestor `HashSet`. `push_last`, `remove_last`. |
+| `MountEntry` | `tracer/vfs/mount.rs` | Wraps `mount: Mount` (enum carrying `Identity`, `Bind`, or `Overlay`). |
 | `Mount` | `tracer/vfs/mount.rs` | Enum carrying `Identity`, `Bind`, or `Overlay` mount definitions. |
 
 ## Ptrace Invariants

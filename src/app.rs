@@ -142,7 +142,10 @@ where
     info!(?identity, "Resolved virtual identity");
 
     let mut cmd_and_args = app_args.cmd_and_args;
-    let cmd = cmd_and_args.drain(..1).next().ok_or_else(|| anyhow!("cmd is required"))?;
+    let cmd = cmd_and_args
+        .drain(..1)
+        .next()
+        .ok_or_else(|| anyhow!("cmd is required"))?;
 
     let result = Bootstrap::new(BootstrapOptions {
         vfs,
