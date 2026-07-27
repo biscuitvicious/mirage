@@ -308,7 +308,7 @@ impl Command {
             chain(&self.mounts, &self.gauntlet_mounts).flat_map(|mnt| mnt.cmd_mnt_arg_specs());
 
         for mount_spec in mount_specs_args {
-            args.push("-b".to_string());
+            args.push("-m".to_string());
             args.push(mount_spec);
         }
 
@@ -327,6 +327,10 @@ impl Command {
             args.push(gid.to_string());
         }
 
+        // `--` prevents mirage from consuming short flags meant for the
+        // traced command (clap's `last = true` requires `--` before
+        // the command-and-args positional).
+        args.push("--".to_string());
         args.push(self.program.clone());
         args.extend(self.args.iter().cloned());
 

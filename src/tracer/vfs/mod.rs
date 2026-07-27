@@ -15,14 +15,12 @@ use std::{
     collections::{HashMap, HashSet},
     ffi::{OsStr, OsString},
     fmt::Debug,
-    fs,
+    fs, io,
     num::NonZeroUsize,
     ops::{Deref, DerefMut},
     path::{Component, Path, PathBuf},
     sync::Arc,
 };
-
-use anyhow::{Context, bail};
 
 use lru::LruCache;
 use tracing::Level;
@@ -75,88 +73,6 @@ pub enum MountMode {
     ReadWrite,
 
     WorkDir,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct MountSpec {
-    pub guest_path: PathBuf,
-    pub host_path: PathBuf,
-    pub mode: MountMode,
-}
-
-impl MountSpec {
-    pub fn parse(spec: &str) -> anyhow::Result<Vec<Self>> {
-        let parts: Vec<&str> = spec.split(':').collect();
-
-        let (guest_str, host_str, mode_str, scratch_str) = match parts.len() {
-            1 => (parts[0], parts[0], "rw", None),
-            2 => (parts[0], parts[1], "rw", None),
-            3 => {
-                let guest = parts[0];
-                let host = if parts[1].is_empty() {
-                    parts[0]
-                } else {
-                    parts[1]
-                };
-                (guest, host, parts[2], None)
-            }
-            4 => {
-                if parts[2] != "rw" {
-                    bail!(
-                        "Scratch directory can only be specified for 'rw' mounts: {}",
-                        spec
-                    );
-                }
-                (parts[0], parts[1], "rw", Some(parts[3]))
-            }
-            _ => bail!("Invalid bind mount spec (expected 1-4 segments): {}", spec),
-        };
-
-        let guest_path = PathBuf::from(guest_str);
-        let host_path = PathBuf::from(host_str);
-        let mode = match mode_str {
-            "ro" => MountMode::ReadOnly,
-            "rw" => MountMode::ReadWrite,
-            "wk" => MountMode::WorkDir,
-            _ => bail!("Invalid mount mode (expected ro, rw, or wk): {}", mode_str),
-        };
-
-        let mut results = vec![Self {
-            guest_path: guest_path.clone(),
-            host_path,
-            mode,
-        }];
-
-        if let Some(s) = scratch_str {
-            results.push(Self {
-                guest_path,
-                host_path: PathBuf::from(s),
-                mode: MountMode::WorkDir,
-            });
-        }
-
-        Ok(results)
-    }
-
-    pub fn canonicalize_host(&mut self) -> anyhow::Result<()> {
-        if !self.host_path.exists() {
-            fs::create_dir_all(&self.host_path).with_context(|| {
-                format!(
-                    "Failed to create directory {:?} for mount {:?}",
-                    self.host_path, self.guest_path
-                )
-            })?;
-        }
-
-        self.host_path = fs::canonicalize(&self.host_path).with_context(|| {
-            format!(
-                "Failed to resolve directory {:?} for mount {:?}",
-                self.host_path, self.guest_path
-            )
-        })?;
-
-        Ok(())
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -374,6 +290,24 @@ impl VFS {
 
     pub fn clear_cache(&self) {
         self.resolution_cache.clear();
+    }
+
+    /// Construct a VFS from an iterator of `Mount`s.
+    ///
+    /// Each mount is pushed in sequence with `push_mount`, which resolves
+    /// relative host paths, optionally creates directories, canonicalizes,
+    /// and resolves relative mount points against the state built so far.
+    pub fn from_mounts(
+        mounts: impl IntoIterator<Item = Mount>,
+        stats: Arc<RefCell<ProgramStats>>,
+        host_cwd: &Path,
+        mkdir: bool,
+    ) -> io::Result<Self> {
+        let mut vfs = Self::new(stats);
+        for mount in mounts {
+            vfs.push_mount(mount, host_cwd, mkdir)?;
+        }
+        Ok(vfs)
     }
 }
 

@@ -59,7 +59,7 @@ tracer/
 1. `PTRACE_LISTEN` must never be called with tracked signals — guard exists in `resume()` (thread.rs).
 2. `ESRCH` from ptrace resume silently ignored — process already exited (race condition).
 3. Never operate on paths blindly — always resolve via VFS mount stack.
-4. Mount ordering matters: args processed sequentially. `-b /path:/` shadows everything before it.
+4. Mount ordering matters: args processed sequentially. `-m /:/path` shadows everything before it.
 5. SIGSTOP on fork/clone suppressed (shell must not see child suspended).
 
 ## Ptrace Model

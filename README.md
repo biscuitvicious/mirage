@@ -34,13 +34,13 @@ A rootless filesystem virtualization tool that lets you present custom mount sta
 
 ```bash
 # Run a shell inside an Alpine rootfs
-mirage -b ./alpine:/ -- /bin/ash
+mirage -m ./alpine:/ -- /bin/ash
 
 # Mount a host directory read-only into the guest
-mirage -b ./data:/data:ro -- ls /data
+mirage -m ./data:/data:ro -- ls /data
 
 # Overlay mount: lower (RO) + upper (RW) with copy-on-write
-mirage -b ./lower:/work:ro -b ./upper:/work:rw:/work/.workdir -- /bin/ash
+mirage -m /work:/lower:lo,/upper:up:/work/.workdir:wk -- /bin/ash
 ```
 
 ## System Requirements
@@ -165,60 +165,83 @@ tests/
 ## Usage
 
 ```
-Usage: mirage [OPTIONS] <CMD> [ARGS]...
+Usage: mirage [OPTIONS] -- <CMD_AND_ARGS>...
 
 Arguments:
-  <CMD>      Command to run
-  [ARGS]...  Command arguments
+  <CMD_AND_ARGS>...  Command and its arguments. Use `--` before this to
+                     prevent mirage from consuming flags meant for the
+                     traced command (e.g. `mirage -m /:/:ro -- mycommand -v`)
 
 Options:
-  -b, --bind <BIND>       Bind mount (guest[:host[:mode[:scratch]]])
-      --keep-env          Pass through all host environment variables
-  -e, --env <KEY[=VALUE]> Pass through/set specific environment variables
-  -q, --quiet             Suppress output
-  -v, --verbose           Verbose output
-  -w, --work-dir <DIR>    Working directory inside the guest
-      --uid <UID>         Virtual UID (default: host UID)
-      --gid <GID>         Virtual GID (default: host GID)
-  -h, --help              Print help
-  -V, --version           Print version
+  -m, --mount <MOUNT_SPEC>  Mount specification (see "Mount Syntax" below)
+  -p, --mkdir               Create host mount directories if they don't exist
+      --keep-env            Pass through all host environment variables
+  -e, --env <KEY[=VALUE]>   Pass through/set specific environment variables
+  -q, --quiet               Suppress output
+  -v, --verbose             Verbose output
+  -w, --work-dir <DIR>      Working directory inside the guest
+      --uid <UID>           Virtual UID (default: host UID)
+      --gid <GID>           Virtual GID (default: host GID)
+  -h, --help                Print help
+  -V, --version             Print version
 ```
 
 ### Mount Syntax
 
-`-b <guest_path>[:<host_path>[:<mode>[:<scratch>]]]`
+Each `-m` / `--mount` flag accepts a single mount specification. Three mount types are
+available:
 
-| Shorthand | Expands to | Meaning |
-|-----------|-----------|---------|
-| `-b /path` | `/path:/path:rw` | Bind mount host `/path` to guest `/path`, read-write |
-| `-b /path::ro` | `/path:/path:ro` | Read-only bind mount |
-| `-b /guest:/host` | `/guest:/host:rw` | Different guest and host paths |
-| `-b /guest:/host:rw:/workdir` | full form | RW mount with separate workdir for overlay |
+**Identity mount** — guest and host paths are the same (passthrough, no mapping):
+```
+-m /path          identity mount, read-write
+-m /path:ro       identity mount, read-only
+-m /path:rw       identity mount, read-write (explicit)
+```
 
-**Modes:**
-- `ro` — Read-only
-- `rw` — Read-write
-- `wk` — Work directory (internal use for overlay)
+**Bind mount** — guest path maps to a different host path:
+```
+-m /guest:/host         bind mount, read-write
+-m /guest:/host:ro      bind mount, read-only
+-m /guest:/host:rw      bind mount, read-write (explicit)
+```
 
-**Important:** Mounts are ordered. Later mounts shadow earlier ones. Put sub-mounts *after* the root mount.
+**Overlay mount** — stacks read-only lower layers and a read-write upper layer at a
+single guest path:
+```
+-m /mnt:/lower:lo                          single lower (RO overlay)
+-m /mnt:/lower:lo,/upper:up               lower + upper (no workdir)
+-m /mnt:/lower:lo,/upper:up:/work:wk      standard overlay with CoW workdir
+-m /mnt:/lower_a:lo,/lower_b:lo,/upper:up:/work:wk   multi-layer stacked lowers
+```
+
+Layer tokens:
+- `:lo` — Read-only lower layer (one or more, ordered bottom-up)
+- `:up` — Read-write upper layer (exactly one)
+- `:work:wk` — Work directory for the upper layer (optional, metadata staging)
+
+Percent-encoding: literal colons in paths must be encoded as `%3A` (and `%` as `%25`).
+
+**Important:** Mounts are ordered. Later mounts shadow earlier ones. Put sub-mounts
+*after* the root mount. Use `--` before the command to prevent mirage from consuming
+flags meant for the traced program.
 
 ### Examples
 
 ```bash
 # Run a shell with an Alpine rootfs
-mirage -b ./alpine:/ -b /proc -b /dev -b /sys -- /bin/ash
+mirage -m ./alpine:/ -m /proc -m /dev -m /sys -- /bin/ash
 
-# Read-only data mount + current working directory
-mirage -b ./data:/data:ro -w /data -- ls -la
+# Read-only data mount + working directory
+mirage -m ./data:/data:ro -w /data -- ls -la
 
 # Overlay: lower (RO) + upper (RW) with CoW
-mirage -b ./lower:/work:ro -b ./upper:/work:rw:/work/.workdir -- /bin/ash
+mirage -m /work:/lower:lo,/upper:up:/work/.workdir:wk -- /bin/ash
 
 # Pass through host environment, set a custom variable
-mirage --keep-env -e MY_VAR=hello -b ./root:/ -- /bin/ash
+mirage --keep-env -e MY_VAR=hello -m ./root:/ -- /bin/ash
 
 # Run with a different virtual identity
-mirage --uid 1000 --gid 1000 -b ./root:/ -- id
+mirage --uid 1000 --gid 1000 -m ./root:/ -- id
 ```
 
 ## Building
@@ -309,7 +332,7 @@ See subdirectory `AGENTS.md` files for module-specific deep dives.
 
 **Path Isolation:**
 - The guest sees `/` as the virtual root. All paths are resolved against the mount stack.
-- `/dev`, `/proc`, `/sys` are not automatically remapped. Bind-mount them explicitly (`-b /proc -b /dev -b /sys`) when needed.
+- `/dev`, `/proc`, `/sys` are not automatically remapped. Mount them explicitly (`-m /proc -m /dev -m /sys`) when needed.
 - Never operate on paths blindly — always resolve via VFS.
 
 **Copy-on-Write (CoW):**

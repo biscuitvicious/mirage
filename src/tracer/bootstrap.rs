@@ -4,7 +4,7 @@ use std::{
     env,
     ffi::{CString, OsStr},
     fmt::Display,
-    fs::File,
+    fs::{self, File},
     iter::once,
     os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
@@ -45,7 +45,7 @@ use crate::{
 use super::{
     stats::ProgramStats,
     thread::TracedThread,
-    vfs::{Intent, Links, VFS},
+    vfs::{self, Intent, Links, Mount, VFS},
     work_state::CurrentSyscall,
 };
 
@@ -152,12 +152,90 @@ pub enum Bootstrap {
     Handover(Box<BootstrapHandover>),
 }
 
+/// Resolve the guest working directory from CLI args + host CWD + VFS.
+///
+/// Algorithm:
+/// 1. Walk mounts (latest first preferred by depth) to find the one whose host
+///    path is a prefix of the host CWD.
+/// 2. Compute snapped CWD = mount.guest + suffix (remaining host path after the
+///    matching host prefix).
+/// 3. If orphaned (no mount covers host CWD): snap to guest root if `/` is
+///    overmounted, otherwise use host CWD as-is.
+/// 4. If a `work_dir_arg` is given, join it to the snapped CWD.
+pub(crate) fn resolve_guest_workdir(
+    vfs: &VFS,
+    host_cwd: &Path,
+    work_dir_arg: Option<&OsStr>,
+) -> PathBuf {
+    let normalized_host_cwd = vfs::normalize_path(host_cwd);
+
+    // Collect (guest_path, host_path) pairs from all mounts in VFS.
+    let pairs: Vec<(PathBuf, PathBuf)> = vfs
+        .mounts
+        .iter()
+        .flat_map(|entry| match &entry.mount {
+            Mount::Identity { mount_point, .. } => {
+                vec![(mount_point.clone(), mount_point.clone())]
+            }
+            Mount::Bind {
+                mount_point, path, ..
+            } => vec![(mount_point.clone(), path.clone())],
+            Mount::Overlay {
+                mount_point,
+                layers,
+                ..
+            } => layers
+                .iter()
+                .map(|l| (mount_point.clone(), l.path().to_path_buf()))
+                .collect(),
+        })
+        .collect();
+
+    let mut deepest_match: Option<(PathBuf, PathBuf)> = None;
+
+    for (guest, host) in &pairs {
+        if normalized_host_cwd.starts_with(host) {
+            match &deepest_match {
+                None => deepest_match = Some((guest.clone(), host.clone())),
+                Some((_, best_host)) => {
+                    if host.components().count() > best_host.components().count() {
+                        deepest_match = Some((guest.clone(), host.clone()));
+                    }
+                }
+            }
+        }
+    }
+
+    let snapped_cwd = if let Some((guest, host)) = deepest_match {
+        let relative = normalized_host_cwd.strip_prefix(&host).unwrap();
+        vfs::normalize_path(guest.join(relative))
+    } else {
+        let has_root_mount = vfs
+            .mounts
+            .iter()
+            .any(|m| vfs::normalize_path(m.mount.mount_point()) == Path::new("/"));
+        if has_root_mount {
+            PathBuf::from("/")
+        } else {
+            host_cwd.to_path_buf()
+        }
+    };
+
+    vfs::normalize_path(
+        work_dir_arg
+            .map(|w| snapped_cwd.join(w))
+            .unwrap_or(snapped_cwd),
+    )
+}
+
 impl Bootstrap {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         vfs: VFS,
         stats: Arc<RefCell<ProgramStats>>,
-        workdir: PathBuf,
+        host_cwd: PathBuf,
+        work_dir_arg: Option<&OsStr>,
+        mkdir: bool,
         cmd: String,
         args: Vec<String>,
         keep_env: bool,
@@ -167,7 +245,33 @@ impl Bootstrap {
     ) -> Result<Self> {
         let (c_cmd, c_argv, c_envp) = Self::build_execv_arguments(cmd, args, keep_env, env_vars)?;
 
-        let resolved_workdir = Self::resolve_existing_workdir(&vfs, &workdir)?;
+        // Resolve the guest workdir from args + host CWD + VFS.
+        let guest_workdir = resolve_guest_workdir(&vfs, &host_cwd, work_dir_arg);
+
+        // Resolve guest workdir → host path. Create if --mkdir.
+        let host_workdir = vfs
+            .resolve(&guest_workdir, Intent::Read, Links::Remain, &guest_workdir)
+            .with_context(|| {
+                format!(
+                    "Failed to resolve working directory '{}' through VFS",
+                    guest_workdir.display()
+                )
+            })
+            .map(|r| r.host_path)?;
+
+        if mkdir && !host_workdir.exists() {
+            fs::create_dir_all(&host_workdir).with_context(|| {
+                format!("Failed to create workdir at {}", host_workdir.display())
+            })?;
+        }
+        if !host_workdir.exists() {
+            anyhow::bail!(
+                "Working directory '{}' resolved to '{}' which does not exist on disk. \
+                 Use -p/--mkdir to auto-create missing directories.",
+                guest_workdir.display(),
+                host_workdir.display(),
+            );
+        }
 
         let guest_bin_path = c_cmd.clone();
         let resolved_bin = vfs
@@ -175,7 +279,7 @@ impl Bootstrap {
                 Path::new(OsStr::from_bytes(guest_bin_path.as_bytes())),
                 Intent::Read,
                 Links::Follow,
-                &workdir,
+                &guest_workdir,
             )
             .with_context(|| format!("Failed to resolve command {:?}", guest_bin_path))?;
         let host_bin_path = &resolved_bin.host_path;
@@ -189,7 +293,7 @@ impl Bootstrap {
                 Path::new(&interp_guest),
                 Intent::Read,
                 Links::Follow,
-                &workdir,
+                &guest_workdir,
             );
             match resolved_interp {
                 Ok(ref ir) if ir.is_mount_transformed => {
@@ -222,8 +326,8 @@ impl Bootstrap {
         Ok(Bootstrap::Init(BootstrapInit {
             vfs,
             stats,
-            host_workdir: resolved_workdir,
-            guest_workdir: workdir,
+            host_workdir,
+            guest_workdir,
             c_host_cmd,
             argv,
             envp: c_envp,
@@ -285,56 +389,6 @@ impl Bootstrap {
             .nix()?;
 
         Ok((c_cmd, c_argv, c_envp))
-    }
-
-    /// Resolve workdir through VFS, walking up ancestors until we find one
-    /// whose resolved host path actually exists on disk.
-    fn resolve_existing_workdir(vfs: &VFS, workdir: &Path) -> Result<PathBuf> {
-        let mut guest = workdir.to_path_buf();
-        loop {
-            let host = vfs
-                .resolve(&guest, Intent::Read, Links::Remain, &guest)
-                .map(|r| r.host_path)
-                .with_context(|| {
-                    format!(
-                        "Failed to resolve working directory '{}' through VFS",
-                        guest.display()
-                    )
-                })?;
-            if host.exists() {
-                if guest != workdir {
-                    warn!(
-                        "Working directory '{}' resolved to non-existent path; \
-                         falling back to ancestor '{}'",
-                        workdir.display(),
-                        guest.display()
-                    );
-                }
-                return Ok(host);
-            }
-            match guest.parent() {
-                Some(parent) if !parent.as_os_str().is_empty() => guest = parent.to_path_buf(),
-                _ => break,
-            }
-        }
-        // Last resort: try root
-        let host = vfs
-            .resolve(Path::new("/"), Intent::Read, Links::Remain, Path::new("/"))
-            .map(|r| r.host_path)
-            .with_context(|| "Failed to resolve root '/' through VFS")?;
-        if host.exists() {
-            warn!(
-                "Working directory '{}' and all ancestors resolved to non-existent paths; \
-                 falling back to '/'",
-                workdir.display()
-            );
-            return Ok(host);
-        }
-        Err(anyhow!(
-            "Working directory '{}' and all ancestors (including '/') \
-             resolve to non-existent paths",
-            workdir.display()
-        ))
     }
 }
 
@@ -1267,5 +1321,73 @@ mod tests {
         let rc = unsafe { libc::fcntl(read_fd, libc::F_GETFD) };
         assert_eq!(rc, -1);
         assert_eq!(Errno::last(), Errno::EBADF);
+    }
+
+    // --- resolve_guest_workdir ---
+
+    #[test]
+    fn test_workdir_snap_to_deepest_mount() {
+        let tmp = tempfile::tempdir().unwrap();
+        let host_a = tmp.path().join("a");
+        let host_ab = host_a.join("b");
+        let host_abc = host_ab.join("c");
+        std::fs::create_dir_all(&host_abc).unwrap();
+
+        let mut vfs = VFS::default();
+        vfs.push_mount(
+            Mount::Bind {
+                mount_point: PathBuf::from("/mnt1"),
+                path: host_a.clone(),
+                mode: super::super::vfs::AccessMode::ReadOnly,
+            },
+            Path::new("/"),
+            false,
+        )
+        .unwrap();
+        vfs.push_mount(
+            Mount::Bind {
+                mount_point: PathBuf::from("/mnt2"),
+                path: host_ab.clone(),
+                mode: super::super::vfs::AccessMode::ReadOnly,
+            },
+            Path::new("/"),
+            false,
+        )
+        .unwrap();
+
+        let resolved = resolve_guest_workdir(&vfs, &host_abc, None);
+        assert_eq!(
+            resolved,
+            PathBuf::from("/mnt2/c"),
+            "Should snap to the deepest matching mount point and preserve subpath"
+        );
+    }
+
+    #[test]
+    fn test_workdir_orphan_snaps_to_root() {
+        let tmp = tempfile::tempdir().unwrap();
+        let jail = tmp.path().join("jail");
+        let other = tmp.path().join("other");
+        std::fs::create_dir_all(&jail).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+
+        let mut vfs = VFS::default();
+        vfs.push_mount(
+            Mount::Bind {
+                mount_point: PathBuf::from("/"),
+                path: jail.clone(),
+                mode: super::super::vfs::AccessMode::ReadOnly,
+            },
+            Path::new("/"),
+            false,
+        )
+        .unwrap();
+
+        let resolved = resolve_guest_workdir(&vfs, &other, None);
+        assert_eq!(
+            resolved,
+            PathBuf::from("/"),
+            "Orphaned host CWD should snap to guest root if it's overmounted"
+        );
     }
 }

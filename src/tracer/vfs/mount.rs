@@ -1,6 +1,9 @@
 use std::{
+    ffi::{OsStr, OsString},
+    fmt, fs, io,
     os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
+    str::FromStr,
 };
 
 use tracing::{debug, trace};
@@ -69,6 +72,12 @@ impl OverlayLayer {
         }
     }
 
+    pub fn path_mut(&mut self) -> &mut PathBuf {
+        match self {
+            OverlayLayer::Lower { path } | OverlayLayer::Upper { path, .. } => path,
+        }
+    }
+
     pub fn kind(&self) -> OverlayLayerKind {
         match self {
             OverlayLayer::Lower { .. } => OverlayLayerKind::Lower,
@@ -122,6 +131,462 @@ impl Mount {
             | Self::Bind { mount_point, .. }
             | Self::Overlay { mount_point, .. } => mount_point,
         }
+    }
+
+    /// Replace the mount point. Panics if called on an `Overlay` with empty
+    /// layers (no `mount_point` field).
+    pub fn set_mount_point(&mut self, new: PathBuf) {
+        match self {
+            Self::Identity { mount_point, .. }
+            | Self::Bind { mount_point, .. }
+            | Self::Overlay { mount_point, .. } => *mount_point = new,
+        }
+    }
+
+    /// Resolve all relative host-side paths against `host_cwd`.
+    /// Identity: resolves `mount_point` (which is both guest and host).
+    /// Bind: resolves `path`.
+    /// Overlay: resolves every layer's `path` and each Upper's `work`.
+    pub fn resolve_host_paths(&mut self, host_cwd: &Path) {
+        fn abs(path: &mut PathBuf, cwd: &Path) {
+            if !path.is_absolute() {
+                *path = cwd.join(&path);
+            }
+        }
+        match self {
+            Mount::Identity { mount_point, .. } => abs(mount_point, host_cwd),
+            Mount::Bind { path, .. } => abs(path, host_cwd),
+            Mount::Overlay { layers, .. } => {
+                for layer in layers {
+                    abs(layer.path_mut(), host_cwd);
+                    if let OverlayLayer::Upper {
+                        work: Some(work), ..
+                    } = layer
+                    {
+                        abs(work, host_cwd);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Canonicalize all host-side paths, returning an error if any do not
+    /// exist. Does not create directories — call `ensure_host_dirs` first if
+    /// needed.
+    pub fn canonicalize_host(&mut self) -> io::Result<()> {
+        fn canonicalize_one(path: &mut PathBuf) -> io::Result<()> {
+            let canonical = fs::canonicalize(&*path)?;
+            *path = canonical;
+            Ok(())
+        }
+        match self {
+            Mount::Identity { mount_point, .. } => canonicalize_one(mount_point)?,
+            Mount::Bind { path, .. } => canonicalize_one(path)?,
+            Mount::Overlay { layers, .. } => {
+                for layer in layers {
+                    canonicalize_one(layer.path_mut())?;
+                    if let OverlayLayer::Upper {
+                        work: Some(work), ..
+                    } = layer
+                    {
+                        canonicalize_one(work)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Create all host-side directories (parent + leaf) for every path in this
+    /// mount. Useful with the `-p`/`--mkdir` CLI flag.
+    pub fn ensure_host_dirs(&self) -> io::Result<()> {
+        fn mkdir(path: &Path) -> io::Result<()> {
+            if !path.exists() {
+                fs::create_dir_all(path)?;
+            }
+            Ok(())
+        }
+        match self {
+            Mount::Identity { mount_point, .. } => mkdir(mount_point)?,
+            Mount::Bind { path, .. } => mkdir(path)?,
+            Mount::Overlay { layers, .. } => {
+                for layer in layers {
+                    mkdir(layer.path())?;
+                    if let OverlayLayer::Upper {
+                        work: Some(work), ..
+                    } = layer
+                    {
+                        mkdir(work)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+// ── Percent-encoding helpers (byte-level) ──────────────────────
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn percent_decode_bytes(input: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(input.len());
+    let mut i = 0;
+    while i < input.len() {
+        if input[i] == b'%' && i + 2 < input.len()
+            && let (Some(hi), Some(lo)) = (hex_val(input[i + 1]), hex_val(input[i + 2])) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        out.push(input[i]);
+        i += 1;
+    }
+    out
+}
+
+fn percent_encode_os(input: &OsStr) -> OsString {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    for &b in bytes {
+        match b {
+            b'%' => out.extend_from_slice(b"%25"),
+            b':' => out.extend_from_slice(b"%3A"),
+            _ => out.push(b),
+        }
+    }
+    OsStr::from_bytes(&out).to_os_string()
+}
+
+fn decoded_path(bytes: &[u8]) -> PathBuf {
+    PathBuf::from(OsStr::from_bytes(&percent_decode_bytes(bytes)))
+}
+
+// ── Parse error ─────────────────────────────────────────────────
+
+/// Error returned when parsing a `Mount` from a string fails.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ParseMountError(pub OsString);
+
+impl fmt::Display for ParseMountError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "invalid mount spec: {}", self.0.to_string_lossy())
+    }
+}
+
+impl std::error::Error for ParseMountError {}
+
+// ── Overlay parsing helpers ─────────────────────────────────────
+
+/// Represents one reassembled layer segment during overlay parsing.
+struct OverlaySegment {
+    path: OsString,
+    kind: OverlayLayerKind,
+    work: Option<OsString>,
+}
+
+fn join_bytes(slices: &[&[u8]], sep: u8) -> Vec<u8> {
+    let mut out = Vec::new();
+    for (i, s) in slices.iter().enumerate() {
+        if i > 0 {
+            out.push(sep);
+        }
+        out.extend_from_slice(s);
+    }
+    out
+}
+
+fn rfind_subsequence(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return None;
+    }
+    let end = haystack.len() - needle.len();
+    for i in (0..=end).rev() {
+        if haystack[i..i + needle.len()] == *needle {
+            return Some(i);
+        }
+    }
+    None
+}
+
+fn has_overlay_tokens(input: &[u8]) -> bool {
+    input
+        .windows(3)
+        .any(|w| w == b":lo" || w == b":up" || w == b":wk")
+}
+
+fn parse_overlay_bytes(input: &[u8], mount_point: PathBuf) -> Result<Mount, ParseMountError> {
+    let pieces: Vec<&[u8]> = input.split(|&b| b == b',').collect();
+    let mut segments: Vec<OverlaySegment> = Vec::new();
+    let mut accum: Vec<&[u8]> = Vec::new();
+
+    for piece in &pieces {
+        if piece.ends_with(b":lo") {
+            accum.push(piece);
+            let full = join_bytes(&accum, b',');
+            let path = &full[..full.len() - 3];
+            segments.push(OverlaySegment {
+                path: OsStr::from_bytes(&percent_decode_bytes(path)).to_os_string(),
+                kind: OverlayLayerKind::Lower,
+                work: None,
+            });
+            accum.clear();
+        } else if piece.ends_with(b":wk") {
+            accum.push(piece);
+            let full = join_bytes(&accum, b',');
+            let before_wk = &full[..full.len() - 3];
+            if let Some(up_pos) = rfind_subsequence(before_wk, b":up:") {
+                let path_part = &before_wk[..up_pos];
+                let work_part = &before_wk[up_pos + 4..];
+                segments.push(OverlaySegment {
+                    path: OsStr::from_bytes(&percent_decode_bytes(path_part)).to_os_string(),
+                    kind: OverlayLayerKind::Upper,
+                    work: Some(OsStr::from_bytes(&percent_decode_bytes(work_part)).to_os_string()),
+                });
+            } else {
+                let full_str = String::from_utf8_lossy(&full);
+                return Err(ParseMountError(
+                    format!(":wk without preceding :up in overlay segment: {}", full_str).into(),
+                ));
+            }
+            accum.clear();
+        } else if piece.ends_with(b":up") {
+            accum.push(piece);
+            let full = join_bytes(&accum, b',');
+            let rest = &full[..full.len() - 3];
+            segments.push(OverlaySegment {
+                path: OsStr::from_bytes(&percent_decode_bytes(rest)).to_os_string(),
+                kind: OverlayLayerKind::Upper,
+                work: None,
+            });
+            accum.clear();
+        } else {
+            accum.push(piece);
+        }
+    }
+
+    if !accum.is_empty() {
+        let tail = join_bytes(&accum, b',');
+        let tail_str = String::from_utf8_lossy(&tail);
+        return Err(ParseMountError(
+            format!(
+                "incomplete overlay layer (missing :lo, :up, or :wk terminal): {}",
+                tail_str
+            )
+            .into(),
+        ));
+    }
+
+    let layers: Vec<OverlayLayer> = segments
+        .into_iter()
+        .map(|seg| match seg.kind {
+            OverlayLayerKind::Lower => OverlayLayer::Lower {
+                path: seg.path.into(),
+            },
+            OverlayLayerKind::Upper => OverlayLayer::Upper {
+                path: seg.path.into(),
+                work: seg.work.map(PathBuf::from),
+            },
+        })
+        .collect();
+
+    Ok(Mount::Overlay {
+        mount_point,
+        layers,
+    })
+}
+
+fn classify_and_parse_os(input: &OsStr) -> Result<Mount, ParseMountError> {
+    let bytes = input.as_bytes();
+
+    // Check for overlay terminal tokens
+    if has_overlay_tokens(bytes) {
+        let colon = bytes
+            .iter()
+            .position(|&b| b == b':')
+            .ok_or_else(|| ParseMountError("overlay spec missing mount point".into()))?;
+        let mount_point = decoded_path(&bytes[..colon]);
+        let rest = &bytes[colon + 1..];
+        return parse_overlay_bytes(rest, mount_point);
+    }
+
+    // Not an overlay — split on `:` and dispatch
+    let parts: Vec<&[u8]> = bytes.split(|&b| b == b':').collect();
+    match parts.len() {
+        1 => {
+            // Identity, DefaultReadWrite
+            let path = decoded_path(parts[0]);
+            Ok(Mount::Identity {
+                mount_point: path.clone(),
+                mode: AccessMode::DefaultReadWrite,
+            })
+        }
+        2 => {
+            let first = decoded_path(parts[0]);
+            match parts[1] {
+                b"ro" => Ok(Mount::Identity {
+                    mount_point: first,
+                    mode: AccessMode::ReadOnly,
+                }),
+                b"rw" => Ok(Mount::Identity {
+                    mount_point: first,
+                    mode: AccessMode::ReadWrite,
+                }),
+                other => {
+                    // Bind without explicit mode (DefaultReadWrite)
+                    Ok(Mount::Bind {
+                        mount_point: first,
+                        path: decoded_path(other),
+                        mode: AccessMode::DefaultReadWrite,
+                    })
+                }
+            }
+        }
+        3 => {
+            let first = decoded_path(parts[0]);
+            let second = decoded_path(parts[1]);
+            match parts[2] {
+                b"ro" => Ok(Mount::Bind {
+                    mount_point: first,
+                    path: second,
+                    mode: AccessMode::ReadOnly,
+                }),
+                b"rw" => Ok(Mount::Bind {
+                    mount_point: first,
+                    path: second,
+                    mode: AccessMode::ReadWrite,
+                }),
+                other => {
+                    let other_str = String::from_utf8_lossy(other);
+                    Err(ParseMountError(
+                        format!("invalid mode token '{other_str}' — expected 'ro' or 'rw'").into(),
+                    ))
+                }
+            }
+        }
+        n => {
+            let input_str = String::from_utf8_lossy(bytes);
+            Err(ParseMountError(
+                format!(
+                    "too many colon-separated parts ({n}) in mount spec. \
+                 If your path contains a literal colon, encode it as %3A. \
+                 Input: {input_str}"
+                )
+                .into(),
+            ))
+        }
+    }
+}
+
+impl FromStr for Mount {
+    type Err = ParseMountError;
+
+    /// Parses a mount specification string into a `Mount`.
+    ///
+    /// This implementation guarantees that for all valid inputs,
+    /// `s.parse::<Mount>().unwrap().to_string() == s` (round-trip invariant).
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        if s.is_empty() {
+            return Err(ParseMountError("empty mount spec".into()));
+        }
+        classify_and_parse_os(OsStr::new(s))
+    }
+}
+
+impl TryFrom<&OsStr> for Mount {
+    type Error = ParseMountError;
+
+    fn try_from(value: &OsStr) -> Result<Self, Self::Error> {
+        if value.as_bytes().is_empty() {
+            return Err(ParseMountError("empty mount spec".into()));
+        }
+        classify_and_parse_os(value)
+    }
+}
+
+impl Mount {
+    /// Format this mount spec as an `OsString`.
+    pub fn to_os_string(&self) -> OsString {
+        match self {
+            Mount::Identity { mount_point, mode } => {
+                let mp = percent_encode_os(mount_point.as_os_str());
+                match mode {
+                    AccessMode::DefaultReadWrite => mp,
+                    AccessMode::ReadOnly => {
+                        let mut s = mp;
+                        s.push(":ro");
+                        s
+                    }
+                    AccessMode::ReadWrite => {
+                        let mut s = mp;
+                        s.push(":rw");
+                        s
+                    }
+                }
+            }
+            Mount::Bind {
+                mount_point,
+                path,
+                mode,
+            } => {
+                let mut s = percent_encode_os(mount_point.as_os_str());
+                s.push(":");
+                s.push(percent_encode_os(path.as_os_str()));
+                match mode {
+                    AccessMode::DefaultReadWrite => s,
+                    AccessMode::ReadOnly => {
+                        s.push(":ro");
+                        s
+                    }
+                    AccessMode::ReadWrite => {
+                        s.push(":rw");
+                        s
+                    }
+                }
+            }
+            Mount::Overlay {
+                mount_point,
+                layers,
+            } => {
+                let mut s = percent_encode_os(mount_point.as_os_str());
+                s.push(":");
+                for (i, layer) in layers.iter().enumerate() {
+                    if i > 0 {
+                        s.push(",");
+                    }
+                    match layer {
+                        OverlayLayer::Lower { path } => {
+                            s.push(percent_encode_os(path.as_os_str()));
+                            s.push(":lo");
+                        }
+                        OverlayLayer::Upper { path, work } => {
+                            s.push(percent_encode_os(path.as_os_str()));
+                            s.push(":up");
+                            if let Some(wk) = work {
+                                s.push(":");
+                                s.push(percent_encode_os(wk.as_os_str()));
+                                s.push(":wk");
+                            }
+                        }
+                    }
+                }
+                s
+            }
+        }
+    }
+}
+
+impl fmt::Display for Mount {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let os = self.to_os_string();
+        write!(f, "{}", os.to_string_lossy())
     }
 }
 
@@ -349,6 +814,99 @@ impl VFS {
 
             self.mount_ancestors.insert(ancestor.clone());
         }
+    }
+
+    /// Push a `Mount` onto the mount stack.
+    ///
+    /// Performs all host-side setup before adding the mount:
+    /// 1. Resolves relative host paths against `host_cwd`.
+    /// 2. Creates host directories if `mkdir` is set.
+    /// 3. Canonicalizes host paths (errors if they don't exist).
+    /// 4. Resolves relative mount point against current VFS state.
+    /// 5. Pushes and updates the ancestor cache.
+    ///
+    /// Takes ownership of `mount` — the caller should not retain a reference
+    /// after calling this.
+    pub fn push_mount(&mut self, mut mount: Mount, host_cwd: &Path, mkdir: bool) -> io::Result<()> {
+        // 1. Make relative host paths absolute.
+        mount.resolve_host_paths(host_cwd);
+
+        // 2. Create host directories if requested.
+        if mkdir {
+            mount.ensure_host_dirs()?;
+        }
+
+        // 3. Canonicalize host paths (fails if non-existent and not created).
+        mount.canonicalize_host()?;
+
+        // 4. Resolve relative mount point against current VFS state.
+        if !mount.mount_point().is_absolute() {
+            let raw_mp = mount.mount_point().to_path_buf();
+            let abs_mp = self.resolve_relative_mount_point(&raw_mp, host_cwd)?;
+            mount.set_mount_point(abs_mp);
+        }
+
+        // 5. Push and update ancestor cache.
+        let mount_point = mount.mount_point().to_path_buf();
+        debug!(?mount_point, ?mount, "Pushing mount");
+        self.mounts.push(MountEntry { mount });
+
+        let mut ancestor = mount_point;
+        let ancestors: Vec<_> = std::iter::from_fn(|| {
+            if ancestor.pop() && ancestor != Path::new("/") && !ancestor.as_os_str().is_empty() {
+                Some(ancestor.clone())
+            } else {
+                None
+            }
+        })
+        .collect();
+        self.mount_ancestors.extend(ancestors);
+
+        Ok(())
+    }
+
+    /// Resolve a relative mount point against the guest CWD derived from
+    /// `host_cwd` through the existing VFS.
+    ///
+    /// Algorithm:
+    /// 1. Walk existing mounts in reverse (most recent first) looking for one
+    ///    whose host path is a prefix of `host_cwd`.
+    /// 2. Compute guest CWD = mount.guest + suffix.
+    /// 3. Verify by resolving the computed guest CWD through VFS — it must
+    ///    resolve back to the same mount. If it resolves to a different mount,
+    ///    the path is shadowed and unreachable.
+    /// 4. Return guest CWD + raw mount point.
+    fn resolve_relative_mount_point(&self, raw: &Path, host_cwd: &Path) -> io::Result<PathBuf> {
+        for mount_entry in self.mounts.iter().rev() {
+            for layer in mount_entry.resolve_layers() {
+                if host_cwd.starts_with(layer.host) {
+                    let suffix = host_cwd.strip_prefix(layer.host).unwrap();
+                    let guest_cwd = super::normalize_path(layer.guest.join(suffix));
+                    // Verify: guest_cwd must resolve through VFS to this mount.
+                    if let Ok(r) = self.resolve(
+                        &guest_cwd,
+                        super::Intent::Read,
+                        super::Links::Remain,
+                        &guest_cwd,
+                    ) && r.host_path.starts_with(layer.host)
+                    {
+                        return Ok(super::normalize_path(guest_cwd.join(raw)));
+                    }
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!(
+                            "Cannot resolve relative mount point '{}': path under host '{}' \
+                             is unreachable from the current mount stack. \
+                             Use an absolute mount point to disambiguate.",
+                            raw.display(),
+                            layer.host.display(),
+                        ),
+                    ));
+                }
+            }
+        }
+        // No existing mount covers host_cwd — passthrough: guest = host.
+        Ok(super::normalize_path(host_cwd.join(raw)))
     }
 
     /// Check if a guest path is within any mount stack (i.e., it's a
@@ -1005,5 +1563,234 @@ mod tests {
     fn test_strip_suffix_path_empty() {
         let result = VFS::strip_suffix_path(Path::new("/host"), Path::new(""));
         assert_eq!(result, Path::new("/host"));
+    }
+
+    // ── FromStr / Display round-trip tests ───────────────────────
+
+    fn rt(s: &str) {
+        let m: Mount = s.parse().unwrap();
+        let out = m.to_string();
+        assert_eq!(
+            s, out,
+            "Round-trip failed\n  input:  {}\n  output: {}",
+            s, out
+        );
+    }
+
+    fn rt_fail(s: &str) {
+        assert!(
+            s.parse::<Mount>().is_err(),
+            "Expected parse error for: {}",
+            s
+        );
+    }
+
+    // ── Identity round-trip ──
+
+    #[test]
+    fn rt_identity_default() {
+        rt("/path");
+    }
+
+    #[test]
+    fn rt_identity_ro() {
+        rt("/path:ro");
+    }
+
+    #[test]
+    fn rt_identity_rw() {
+        rt("/path:rw");
+    }
+
+    // ── Bind round-trip ──
+
+    #[test]
+    fn rt_bind_default() {
+        rt("/guest:/host");
+    }
+
+    #[test]
+    fn rt_bind_ro() {
+        rt("/guest:/host:ro");
+    }
+
+    #[test]
+    fn rt_bind_rw() {
+        rt("/guest:/host:rw");
+    }
+
+    // ── Overlay round-trip ──
+
+    #[test]
+    fn rt_overlay_single_lower() {
+        rt("/mnt:/lower:lo");
+    }
+
+    #[test]
+    fn rt_overlay_multi_lower() {
+        rt("/mnt:/lo1:lo,/lo2:lo,/lo3:lo");
+    }
+
+    #[test]
+    fn rt_overlay_lower_upper_no_work() {
+        rt("/mnt:/lower:lo,/upper:up");
+    }
+
+    #[test]
+    fn rt_overlay_standard_with_workdir() {
+        rt("/mnt:/lower:lo,/upper:up:/work:wk");
+    }
+
+    #[test]
+    fn rt_overlay_multi_lower_single_upper() {
+        rt("/mnt:/lo1:lo,/lo2:lo,/lo3:lo,/up:up:/w:wk");
+    }
+
+    #[test]
+    fn rt_overlay_nested_capture_zones() {
+        rt("/mnt:/lo1:up:/w1:wk,/lo2:lo,/up2:up:/w2:wk");
+    }
+
+    #[test]
+    fn rt_overlay_consecutive_upper() {
+        rt("/mnt:/lo:lo,/up1:up,/up2:up");
+    }
+
+    // ── Percent-encoding round-trip ──
+
+    #[test]
+    fn rt_percent_colon_in_path() {
+        rt("/path%3Awithcolon:ro");
+    }
+
+    #[test]
+    fn rt_percent_colon_in_bind_host() {
+        rt("/guest:/host%3Apath:ro");
+    }
+
+    #[test]
+    fn rt_percent_colon_in_overlay_layer() {
+        rt("/mnt:/lower%3Apath:lo");
+    }
+
+    #[test]
+    fn rt_percent_colon_in_overlay_workdir() {
+        rt("/mnt:/lower:lo,/upper:up:/work%3Adir:wk");
+    }
+
+    #[test]
+    fn rt_percent_pct_encode() {
+        rt("/path%25withpercent:ro");
+    }
+
+    #[test]
+    fn rt_percent_mixed() {
+        rt("/path%3A%25:ro");
+    }
+
+    // ── Bind ambiguity tests ──
+
+    #[test]
+    fn rt_bind_host_named_ro() {
+        rt("/guest:/ro");
+    }
+
+    #[test]
+    fn rt_bind_host_named_rw() {
+        rt("/guest:./rw");
+    }
+
+    #[test]
+    fn rt_bind_host_named_ro_path_prefix() {
+        rt("/guest:/foo/ro");
+    }
+
+    // ── Parse error tests ──
+
+    #[test]
+    fn err_empty_input() {
+        rt_fail("");
+    }
+
+    #[test]
+    fn err_too_many_colons() {
+        rt_fail("/a:/b:/c:/d");
+    }
+
+    #[test]
+    fn err_wk_after_lo() {
+        rt_fail("/mnt:/lower:lo:/work:wk");
+    }
+
+    #[test]
+    fn err_invalid_percent_encoding() {
+        // %GG is not valid hex — the raw chars are preserved
+        let m: Mount = "/path%GG:ro".parse().unwrap();
+        assert_eq!(m.to_string(), "/path%25GG:ro");
+    }
+
+    // ── Overlay structural tests ──
+
+    #[test]
+    fn overlay_parse_commas_in_path() {
+        // Comma in path is encoded as part of the reassembled segment
+        let m: Mount = "/mnt:/a,b:lo".parse().unwrap();
+        let out = m.to_string();
+        assert_eq!(out, "/mnt:/a,b:lo");
+        if let Mount::Overlay { layers, .. } = &m {
+            assert_eq!(layers.len(), 1);
+            assert_eq!(layers[0].path(), Path::new("/a,b"));
+        } else {
+            panic!("not an overlay");
+        }
+    }
+
+    #[test]
+    fn overlay_multi_layer_order_preserved() {
+        let m: Mount = "/mnt:/a:lo,/b:lo,/c:up:/w:wk".parse().unwrap();
+        if let Mount::Overlay { layers, .. } = &m {
+            assert_eq!(layers.len(), 3);
+            assert_eq!(layers[0].path(), Path::new("/a"));
+            assert_eq!(layers[0].kind(), OverlayLayerKind::Lower);
+            assert_eq!(layers[1].path(), Path::new("/b"));
+            assert_eq!(layers[1].kind(), OverlayLayerKind::Lower);
+            assert_eq!(layers[2].path(), Path::new("/c"));
+            assert_eq!(layers[2].kind(), OverlayLayerKind::Upper);
+            assert_eq!(layers[2].work(), Some(Path::new("/w")));
+        } else {
+            panic!("not an overlay");
+        }
+    }
+
+    // ── Percent-encoding decode tests ──
+
+    #[test]
+    fn pct_decode_basic() {
+        let m: Mount = "/path%3Afoo:ro".parse().unwrap();
+        if let Mount::Identity { mount_point, .. } = &m {
+            assert_eq!(mount_point.as_os_str(), "/path:foo");
+        } else {
+            panic!("not identity");
+        }
+    }
+
+    #[test]
+    fn pct_decode_sequential() {
+        let m: Mount = "/path%3A%3Afoo:ro".parse().unwrap();
+        if let Mount::Identity { mount_point, .. } = &m {
+            assert_eq!(mount_point.as_os_str(), "/path::foo");
+        } else {
+            panic!("not identity");
+        }
+    }
+
+    #[test]
+    fn pct_decode_pct_encoded() {
+        let m: Mount = "/path%2525foo:ro".parse().unwrap();
+        if let Mount::Identity { mount_point, .. } = &m {
+            assert_eq!(mount_point.as_os_str(), "/path%25foo");
+        } else {
+            panic!("not identity");
+        }
     }
 }

@@ -55,7 +55,7 @@ pub enum MountMode {
     /**
     Prompts mount mode to be omitted in mount argument for brevity,
     which will default the mount mode to ReadWrite,
-    e.g.: `-b /host/path:/mnt` === `-b /host/path:/mnt:rw`, etc
+    e.g.: `-m /host/path:/mnt` === `-m /host/path:/mnt:rw`, etc
     */
     DefaultReadWrite,
 }
@@ -146,27 +146,28 @@ impl Mount {
                 path.display(),
                 mode.spec().map_or("".into(), |s| format!(":{}", s))
             )],
-            MountImplementation::Overlay { layers } => layers
-                .iter()
-                .map(|layer| match &layer.implementation {
-                    OverlayLayerImplementation::Lower => {
-                        format!("{}:{}:ro", mount_point, layer.path.display())
-                    }
-                    OverlayLayerImplementation::Upper { work } => {
-                        format!(
-                            "{}:{}:rw{}",
-                            mount_point,
-                            layer.path.display(),
-                            work.clone()
-                                .map_or("".into(), |wk| format!(":{}", wk.display())),
-                        )
-                    }
-                })
-                .collect(),
+            MountImplementation::Overlay { layers } => {
+                let layer_specs: Vec<String> = layers
+                    .iter()
+                    .map(|layer| match &layer.implementation {
+                        OverlayLayerImplementation::Lower => {
+                            format!("{}:lo", layer.path.display())
+                        }
+                        OverlayLayerImplementation::Upper { work } => {
+                            let mut spec = format!("{}:up", layer.path.display());
+                            if let Some(wk) = work {
+                                spec.push_str(&format!(":{}:wk", wk.display()));
+                            }
+                            spec
+                        }
+                    })
+                    .collect();
+                vec![format!("{}:{}", mount_point, layer_specs.join(","))]
+            }
             MountImplementation::Identity { mode } => vec![format!(
                 "{}{}",
                 mount_point,
-                mode.spec().map_or("".into(), |s| format!("::{}", s))
+                mode.spec().map_or("".into(), |s| format!(":{}", s))
             )],
         }
     }
@@ -334,9 +335,8 @@ mod tests {
             },
         };
         let specs = mount.cmd_mnt_arg_specs();
-        assert_eq!(specs.len(), 2);
-        assert_eq!(specs[0], "/work:/lower:ro");
-        assert_eq!(specs[1], "/work:/upper:rw:/workdir");
+        assert_eq!(specs.len(), 1);
+        assert_eq!(specs[0], "/work:/lower:lo,/upper:up:/workdir:wk");
     }
 
     #[test]
@@ -347,7 +347,7 @@ mod tests {
                 mode: MountMode::ReadOnly,
             },
         };
-        assert_eq!(mount.cmd_mnt_arg_specs(), vec!["/proc::ro"]);
+        assert_eq!(mount.cmd_mnt_arg_specs(), vec!["/proc:ro"]);
     }
 
     #[test]
