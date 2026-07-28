@@ -175,11 +175,11 @@ fn test_vfs_atomic_copy_up_wk() -> io::Result<()> {
         mount_point: PathBuf::from("/work"),
         layers: vec![
             OverlayLayer::Lower {
-                path: low.path().to_path_buf(),
+                path: low.path().to_path_buf().into(),
             },
             OverlayLayer::Upper {
-                path: up.path().to_path_buf(),
-                work: Some(wk.path().to_path_buf()),
+                path: up.path().to_path_buf().into(),
+                work: Some(wk.path().to_path_buf().into()),
             },
         ],
     });
@@ -1103,14 +1103,14 @@ fn test_vfs_rename_multi_lower_topmost_whiteout() -> io::Result<()> {
         mount_point: PathBuf::from("/work"),
         layers: vec![
             OverlayLayer::Lower {
-                path: lower1.path().to_path_buf(),
+                path: lower1.path().to_path_buf().into(),
             },
             OverlayLayer::Lower {
-                path: lower2.path().to_path_buf(),
+                path: lower2.path().to_path_buf().into(),
             },
             OverlayLayer::Upper {
-                path: upper.path().to_path_buf(),
-                work: Some(work.path().to_path_buf()),
+                path: upper.path().to_path_buf().into(),
+                work: Some(work.path().to_path_buf().into()),
             },
         ],
     });
@@ -1149,11 +1149,11 @@ fn test_vfs_rename_dangling_symlink_in_lower_layer_whiteout() -> io::Result<()> 
         mount_point: PathBuf::from("/work"),
         layers: vec![
             OverlayLayer::Lower {
-                path: lower.path().to_path_buf(),
+                path: lower.path().to_path_buf().into(),
             },
             OverlayLayer::Upper {
-                path: upper.path().to_path_buf(),
-                work: Some(work.path().to_path_buf()),
+                path: upper.path().to_path_buf().into(),
+                work: Some(work.path().to_path_buf().into()),
             },
         ],
     });

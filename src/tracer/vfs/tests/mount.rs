@@ -1,4 +1,5 @@
 use std::{
+    io,
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -7,7 +8,7 @@ use crate::tracer::{
     stats::ProgramStats,
     vfs::{
         VFS,
-        mount::{AccessMode, Mount, MountStack, OverlayLayer, OverlayLayerKind},
+        mount::{AccessMode, AnchoredPath, Mount, MountStack, OverlayLayer, OverlayLayerKind},
     },
 };
 
@@ -38,7 +39,7 @@ fn test_overlay_layer_kind_variants() {
 #[test]
 fn test_overlay_layer_lower() {
     let layer = OverlayLayer::Lower {
-        path: PathBuf::from("/lower"),
+        path: PathBuf::from("/lower").into(),
     };
     assert_eq!(layer.path(), Path::new("/lower"));
     assert_eq!(layer.kind(), OverlayLayerKind::Lower);
@@ -48,7 +49,7 @@ fn test_overlay_layer_lower() {
 #[test]
 fn test_overlay_layer_upper_no_work() {
     let layer = OverlayLayer::Upper {
-        path: PathBuf::from("/upper"),
+        path: PathBuf::from("/upper").into(),
         work: None,
     };
     assert_eq!(layer.path(), Path::new("/upper"));
@@ -59,8 +60,8 @@ fn test_overlay_layer_upper_no_work() {
 #[test]
 fn test_overlay_layer_upper_with_work() {
     let layer = OverlayLayer::Upper {
-        path: PathBuf::from("/upper"),
-        work: Some(PathBuf::from("/work")),
+        path: PathBuf::from("/upper").into(),
+        work: Some(PathBuf::from("/work").into()),
     };
     assert_eq!(layer.path(), Path::new("/upper"));
     assert_eq!(layer.kind(), OverlayLayerKind::Upper);
@@ -74,6 +75,7 @@ fn test_mount_identity_mount_point() {
     let m = Mount::Identity {
         mount_point: PathBuf::from("/mnt"),
         mode: Some(AccessMode::ReadOnly),
+        host: AnchoredPath::new("/mnt"),
     };
     assert_eq!(m.mount_point(), Path::new("/mnt"));
 }
@@ -82,7 +84,7 @@ fn test_mount_identity_mount_point() {
 fn test_mount_bind_mount_point() {
     let m = Mount::Bind {
         mount_point: PathBuf::from("/guest"),
-        path: PathBuf::from("/host"),
+        host: AnchoredPath::new("/host"),
         mode: Some(AccessMode::ReadWrite),
     };
     assert_eq!(m.mount_point(), Path::new("/guest"));
@@ -109,6 +111,7 @@ fn test_has_writable_layer_identity_ro() {
         !entry(Mount::Identity {
             mount_point: PathBuf::from("/p"),
             mode: Some(AccessMode::ReadOnly),
+            host: AnchoredPath::new("/p"),
         })
         .has_writable_layer()
     );
@@ -120,6 +123,7 @@ fn test_has_writable_layer_identity_rw() {
         entry(Mount::Identity {
             mount_point: PathBuf::from("/p"),
             mode: Some(AccessMode::ReadWrite),
+            host: AnchoredPath::new("/p"),
         })
         .has_writable_layer()
     );
@@ -131,6 +135,7 @@ fn test_has_writable_layer_identity_default_rw() {
         entry(Mount::Identity {
             mount_point: PathBuf::from("/p"),
             mode: None,
+            host: AnchoredPath::new("/p"),
         })
         .has_writable_layer()
     );
@@ -141,7 +146,7 @@ fn test_has_writable_layer_bind_ro() {
     assert!(
         !entry(Mount::Bind {
             mount_point: PathBuf::from("/p"),
-            path: PathBuf::from("/h"),
+            host: AnchoredPath::new("/h"),
             mode: Some(AccessMode::ReadOnly),
         })
         .has_writable_layer()
@@ -153,7 +158,7 @@ fn test_has_writable_layer_bind_rw() {
     assert!(
         entry(Mount::Bind {
             mount_point: PathBuf::from("/p"),
-            path: PathBuf::from("/h"),
+            host: AnchoredPath::new("/h"),
             mode: Some(AccessMode::ReadWrite),
         })
         .has_writable_layer()
@@ -166,7 +171,7 @@ fn test_has_writable_layer_overlay_only_lower() {
         !entry(Mount::Overlay {
             mount_point: PathBuf::from("/p"),
             layers: vec![OverlayLayer::Lower {
-                path: PathBuf::from("/lo")
+                path: AnchoredPath::new("/lo")
             }],
         })
         .has_writable_layer()
@@ -180,10 +185,10 @@ fn test_has_writable_layer_overlay_with_upper() {
             mount_point: PathBuf::from("/p"),
             layers: vec![
                 OverlayLayer::Lower {
-                    path: PathBuf::from("/lo")
+                    path: AnchoredPath::new("/lo")
                 },
                 OverlayLayer::Upper {
-                    path: PathBuf::from("/up"),
+                    path: AnchoredPath::new("/up"),
                     work: None,
                 },
             ],
@@ -199,6 +204,7 @@ fn test_resolve_layers_identity_rw() {
     let e = entry(Mount::Identity {
         mount_point: PathBuf::from("/id"),
         mode: Some(AccessMode::ReadWrite),
+        host: AnchoredPath::new("/id"),
     });
     let layers = e.resolve_layers();
     assert_eq!(layers.len(), 1);
@@ -213,6 +219,7 @@ fn test_resolve_layers_identity_ro() {
     let e = entry(Mount::Identity {
         mount_point: PathBuf::from("/id"),
         mode: Some(AccessMode::ReadOnly),
+        host: AnchoredPath::new("/id"),
     });
     let layers = e.resolve_layers();
     assert_eq!(layers.len(), 1);
@@ -226,7 +233,7 @@ fn test_resolve_layers_identity_ro() {
 fn test_resolve_layers_bind_rw() {
     let e = entry(Mount::Bind {
         mount_point: PathBuf::from("/g"),
-        path: PathBuf::from("/h"),
+        host: AnchoredPath::new("/h"),
         mode: Some(AccessMode::ReadWrite),
     });
     let layers = e.resolve_layers();
@@ -241,7 +248,7 @@ fn test_resolve_layers_bind_rw() {
 fn test_resolve_layers_bind_ro() {
     let e = entry(Mount::Bind {
         mount_point: PathBuf::from("/g"),
-        path: PathBuf::from("/h"),
+        host: AnchoredPath::new("/h"),
         mode: Some(AccessMode::ReadOnly),
     });
     let layers = e.resolve_layers();
@@ -255,14 +262,14 @@ fn test_resolve_layers_overlay_mixed() {
         mount_point: PathBuf::from("/o"),
         layers: vec![
             OverlayLayer::Lower {
-                path: PathBuf::from("/lo1"),
+                path: AnchoredPath::new("/lo1"),
             },
             OverlayLayer::Lower {
-                path: PathBuf::from("/lo2"),
+                path: AnchoredPath::new("/lo2"),
             },
             OverlayLayer::Upper {
-                path: PathBuf::from("/up"),
-                work: Some(PathBuf::from("/wk")),
+                path: AnchoredPath::new("/up"),
+                work: Some(AnchoredPath::new("/wk")),
             },
         ],
     });
@@ -292,6 +299,7 @@ fn test_mount_stack_push_last_appends() {
     stack.push_last(Mount::Identity {
         mount_point: PathBuf::from("/a"),
         mode: Some(AccessMode::ReadOnly),
+        host: AnchoredPath::new("/a"),
     });
     assert_eq!(stack.len(), 1);
     assert!(!stack.is_empty());
@@ -299,6 +307,7 @@ fn test_mount_stack_push_last_appends() {
     stack.push_last(Mount::Identity {
         mount_point: PathBuf::from("/b"),
         mode: Some(AccessMode::ReadWrite),
+        host: AnchoredPath::new("/b"),
     });
     assert_eq!(stack.len(), 2);
 }
@@ -309,6 +318,7 @@ fn test_mount_stack_push_last_populates_ancestors() {
     stack.push_last(Mount::Identity {
         mount_point: PathBuf::from("/a/b/c"),
         mode: Some(AccessMode::ReadOnly),
+        host: AnchoredPath::new("/a/b/c"),
     });
 
     assert!(stack.ancestors.contains(Path::new("/a/b")));
@@ -324,10 +334,12 @@ fn test_mount_stack_push_last_shadows_earlier() {
     stack.push_last(Mount::Identity {
         mount_point: PathBuf::from("/mnt"),
         mode: Some(AccessMode::ReadOnly),
+        host: AnchoredPath::new("/mnt"),
     });
     stack.push_last(Mount::Identity {
         mount_point: PathBuf::from("/mnt"),
         mode: Some(AccessMode::ReadWrite),
+        host: AnchoredPath::new("/mnt"),
     });
 
     // Both mounts are present; find_mount (reverse search) returns
@@ -356,10 +368,12 @@ fn test_mount_stack_remove_last_removes_newest() {
     stack.push_last(Mount::Identity {
         mount_point: PathBuf::from("/mnt"),
         mode: Some(AccessMode::ReadOnly),
+        host: AnchoredPath::new("/mnt"),
     });
     stack.push_last(Mount::Identity {
         mount_point: PathBuf::from("/mnt"),
         mode: Some(AccessMode::ReadWrite),
+        host: AnchoredPath::new("/mnt"),
     });
 
     let removed = stack.remove_last(Path::new("/mnt"));
@@ -390,6 +404,7 @@ fn test_mount_stack_remove_last_nonexistent() {
     stack.push_last(Mount::Identity {
         mount_point: PathBuf::from("/a"),
         mode: Some(AccessMode::ReadOnly),
+        host: AnchoredPath::new("/a"),
     });
 
     let removed = stack.remove_last(Path::new("/b"));
@@ -409,6 +424,7 @@ fn test_mount_stack_remove_last_rebuilds_ancestors() {
     stack.push_last(Mount::Identity {
         mount_point: PathBuf::from("/a/b/c"),
         mode: Some(AccessMode::ReadOnly),
+        host: AnchoredPath::new("/a/b/c"),
     });
 
     // Ancestors exist after push
@@ -433,10 +449,11 @@ fn test_mount_stack_iter_contains_all() {
     stack.push_last(Mount::Identity {
         mount_point: PathBuf::from("/x"),
         mode: Some(AccessMode::ReadOnly),
+        host: AnchoredPath::new("/x"),
     });
     stack.push_last(Mount::Bind {
         mount_point: PathBuf::from("/y"),
-        path: PathBuf::from("/host/y"),
+        host: AnchoredPath::new("/host/y"),
         mode: Some(AccessMode::ReadWrite),
     });
 
@@ -476,6 +493,7 @@ fn test_find_mount_exact_match() {
     let vfs = vfs_with(vec![entry(Mount::Identity {
         mount_point: PathBuf::from("/mnt"),
         mode: Some(AccessMode::ReadOnly),
+        host: AnchoredPath::new("/mnt"),
     })]);
     let entry = vfs.find_mount(Path::new("/mnt")).unwrap();
     assert_eq!(entry.mount_point(), Path::new("/mnt"));
@@ -486,6 +504,7 @@ fn test_find_mount_subpath_match() {
     let vfs = vfs_with(vec![entry(Mount::Identity {
         mount_point: PathBuf::from("/mnt"),
         mode: Some(AccessMode::ReadOnly),
+        host: AnchoredPath::new("/mnt"),
     })]);
     let entry = vfs.find_mount(Path::new("/mnt/file")).unwrap();
     assert_eq!(entry.mount_point(), Path::new("/mnt"));
@@ -496,6 +515,7 @@ fn test_find_mount_no_match() {
     let vfs = vfs_with(vec![entry(Mount::Identity {
         mount_point: PathBuf::from("/mnt"),
         mode: Some(AccessMode::ReadOnly),
+        host: AnchoredPath::new("/mnt"),
     })]);
     assert!(vfs.find_mount(Path::new("/other")).is_none());
 }
@@ -506,6 +526,7 @@ fn test_find_mount_prefix_mismatch() {
     let vfs = vfs_with(vec![entry(Mount::Identity {
         mount_point: PathBuf::from("/tmp/a"),
         mode: Some(AccessMode::ReadOnly),
+        host: AnchoredPath::new("/tmp/a"),
     })]);
     assert!(vfs.find_mount(Path::new("/tmp/alice")).is_none());
 }
@@ -515,6 +536,7 @@ fn test_find_mount_root_mount() {
     let vfs = vfs_with(vec![entry(Mount::Identity {
         mount_point: PathBuf::from("/"),
         mode: Some(AccessMode::ReadOnly),
+        host: AnchoredPath::new("/"),
     })]);
     let entry = vfs.find_mount(Path::new("/anything")).unwrap();
     assert_eq!(entry.mount_point(), Path::new("/"));
@@ -525,18 +547,18 @@ fn test_find_mount_newest_wins_same_mount_point() {
     let vfs = vfs_with(vec![
         entry(Mount::Bind {
             mount_point: PathBuf::from("/mnt"),
-            path: PathBuf::from("/old"),
+            host: AnchoredPath::new("/old"),
             mode: Some(AccessMode::ReadOnly),
         }),
         entry(Mount::Bind {
             mount_point: PathBuf::from("/mnt"),
-            path: PathBuf::from("/new"),
+            host: AnchoredPath::new("/new"),
             mode: Some(AccessMode::ReadWrite),
         }),
     ]);
     let entry = vfs.find_mount(Path::new("/mnt/file")).unwrap();
     match entry {
-        Mount::Bind { path, .. } => assert_eq!(path, Path::new("/new")),
+        Mount::Bind { host, .. } => assert_eq!(&host.path, Path::new("/new")),
         _ => panic!("Expected Bind mount"),
     }
 }
@@ -547,12 +569,12 @@ fn test_find_mount_shallow_shadows_deep_when_pushed_later() {
     let vfs = vfs_with(vec![
         entry(Mount::Bind {
             mount_point: PathBuf::from("/work"),
-            path: PathBuf::from("/host/work"),
+            host: AnchoredPath::new("/host/work"),
             mode: Some(AccessMode::ReadWrite),
         }),
         entry(Mount::Bind {
             mount_point: PathBuf::from("/"),
-            path: PathBuf::from("/alpine"),
+            host: AnchoredPath::new("/alpine"),
             mode: Some(AccessMode::ReadOnly),
         }),
     ]);
@@ -566,12 +588,12 @@ fn test_find_mount_later_deep_unshadows() {
     let vfs = vfs_with(vec![
         entry(Mount::Bind {
             mount_point: PathBuf::from("/"),
-            path: PathBuf::from("/alpine"),
+            host: AnchoredPath::new("/alpine"),
             mode: Some(AccessMode::ReadOnly),
         }),
         entry(Mount::Bind {
             mount_point: PathBuf::from("/work"),
-            path: PathBuf::from("/host/work"),
+            host: AnchoredPath::new("/host/work"),
             mode: Some(AccessMode::ReadWrite),
         }),
     ]);
@@ -588,6 +610,7 @@ fn test_is_path_mount_point() {
     let vfs = vfs_with(vec![entry(Mount::Identity {
         mount_point: PathBuf::from("/mnt"),
         mode: Some(AccessMode::ReadOnly),
+        host: AnchoredPath::new("/mnt"),
     })]);
     assert!(vfs.is_path_mount_point(Path::new("/mnt")));
     assert!(!vfs.is_path_mount_point(Path::new("/other")));
@@ -598,6 +621,7 @@ fn test_is_virtualized() {
     let vfs = vfs_with(vec![entry(Mount::Identity {
         mount_point: PathBuf::from("/mnt"),
         mode: Some(AccessMode::ReadOnly),
+        host: AnchoredPath::new("/mnt"),
     })]);
     assert!(vfs.is_virtualized(Path::new("/mnt/file")));
     assert!(!vfs.is_virtualized(Path::new("/other")));
@@ -608,6 +632,7 @@ fn test_is_read_only() {
     let vfs_ro = vfs_with(vec![entry(Mount::Identity {
         mount_point: PathBuf::from("/p"),
         mode: Some(AccessMode::ReadOnly),
+        host: AnchoredPath::new("/p"),
     })]);
     assert!(
         vfs_ro
@@ -618,6 +643,7 @@ fn test_is_read_only() {
     let vfs_rw = vfs_with(vec![entry(Mount::Identity {
         mount_point: PathBuf::from("/p"),
         mode: Some(AccessMode::ReadWrite),
+        host: AnchoredPath::new("/p"),
     })]);
     assert!(
         !vfs_rw
@@ -644,7 +670,7 @@ fn test_is_read_only_overlay_lower_only() {
     let vfs = vfs_with(vec![entry(Mount::Overlay {
         mount_point: PathBuf::from("/work"),
         layers: vec![OverlayLayer::Lower {
-            path: PathBuf::from("/tmp/lower"),
+            path: AnchoredPath::new("/tmp/lower"),
         }],
     })]);
     // Overlay with only Lower layers (no Upper layer) is read-only
@@ -666,6 +692,7 @@ fn test_is_ancestor_of_mount_with_mounts() {
     let vfs = vfs_with(vec![entry(Mount::Identity {
         mount_point: PathBuf::from("/mnt/point"),
         mode: Some(AccessMode::ReadOnly),
+        host: AnchoredPath::new("/mnt/point"),
     })]);
     // Root is a virtual ancestor when mounts exist
     assert!(vfs.is_ancestor_of_mount(Path::new("/")));
@@ -683,10 +710,12 @@ fn test_has_writable_mount_below() {
         entry(Mount::Identity {
             mount_point: PathBuf::from("/mnt"),
             mode: Some(AccessMode::ReadOnly),
+            host: AnchoredPath::new("/mnt"),
         }),
         entry(Mount::Identity {
             mount_point: PathBuf::from("/mnt/rw"),
             mode: Some(AccessMode::ReadWrite),
+            host: AnchoredPath::new("/mnt/rw"),
         }),
     ]);
     assert!(vfs.has_writable_mount_below(Path::new("/")));
@@ -977,4 +1006,67 @@ fn test_is_path_mount_point_active_vs_shadowed() {
     // /work remains an active mount point
     assert!(vfs.is_path_mount_point(Path::new("/work")));
     assert!(!vfs.is_path_mount_point(Path::new("/work/file.txt")));
+}
+
+// ── AnchoredPath & TOCTOU Validation Tests ───────────────────
+
+#[test]
+fn test_anchored_path_open_and_validate_success() -> io::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let dir = tmp.path().join("host_dir");
+    std::fs::create_dir_all(&dir)?;
+
+    let mut ap = AnchoredPath::new(&dir);
+    assert!(ap.anchor().is_none());
+    assert!(ap.validate_anchor().is_ok());
+
+    ap.open_anchor(Path::new("/"))?;
+    assert!(ap.anchor().is_some());
+    assert!(ap.validate_anchor().is_ok());
+
+    Ok(())
+}
+
+#[test]
+fn test_anchored_path_toctou_detection_on_swap() -> io::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let host_dir = tmp.path().join("target");
+    std::fs::create_dir_all(&host_dir)?;
+
+    let mut ap = AnchoredPath::new(&host_dir);
+    ap.open_anchor(Path::new("/"))?;
+    assert!(ap.validate_anchor().is_ok());
+
+    // Simulate TOCTOU attack: remove host_dir and recreate it (new inode)
+    std::fs::remove_dir(&host_dir)?;
+    std::fs::create_dir_all(&host_dir)?;
+
+    // validate_anchor must detect inode mismatch and return PermissionDenied
+    let err = ap.validate_anchor().unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+    assert!(err.to_string().contains("TOCTOU violation"));
+
+    Ok(())
+}
+
+#[test]
+fn test_anchored_path_file_mount_anchor_validation() -> io::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let host_file = tmp.path().join("file.txt");
+    std::fs::write(&host_file, "initial")?;
+
+    let mut ap = AnchoredPath::new(&host_file);
+    ap.open_anchor(Path::new("/"))?;
+    assert!(ap.anchor().is_some());
+    assert!(ap.validate_anchor().is_ok());
+
+    // Simulate host file replacement
+    std::fs::remove_file(&host_file)?;
+    std::fs::write(&host_file, "replaced")?;
+
+    let err = ap.validate_anchor().unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+    assert!(err.to_string().contains("TOCTOU violation"));
+
+    Ok(())
 }

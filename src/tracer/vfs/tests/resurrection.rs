@@ -30,11 +30,11 @@ fn test_atomic_file_resurrection() {
         mount_point: PathBuf::from("/"),
         layers: vec![
             OverlayLayer::Lower {
-                path: lower.clone(),
+                path: lower.clone().into(),
             },
             OverlayLayer::Upper {
-                path: upper.clone(),
-                work: Some(work.clone()),
+                path: upper.clone().into(),
+                work: Some(work.clone().into()),
             },
         ],
     });

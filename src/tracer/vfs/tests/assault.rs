@@ -43,10 +43,10 @@ fn test_deep_mount_stack_shadowing_assault() -> io::Result<()> {
         mount_point: PathBuf::from("/work"),
         layers: vec![
             OverlayLayer::Lower {
-                path: lower1.path().to_path_buf(),
+                path: lower1.path().to_path_buf().into(),
             },
             OverlayLayer::Upper {
-                path: upper1.path().to_path_buf(),
+                path: upper1.path().to_path_buf().into(),
                 work: None,
             },
         ],
@@ -64,10 +64,10 @@ fn test_deep_mount_stack_shadowing_assault() -> io::Result<()> {
         mount_point: PathBuf::from("/work/sub/nested"),
         layers: vec![
             OverlayLayer::Lower {
-                path: lower2.path().to_path_buf(),
+                path: lower2.path().to_path_buf().into(),
             },
             OverlayLayer::Upper {
-                path: upper2.path().to_path_buf(),
+                path: upper2.path().to_path_buf().into(),
                 work: None,
             },
         ],
@@ -78,10 +78,10 @@ fn test_deep_mount_stack_shadowing_assault() -> io::Result<()> {
         mount_point: PathBuf::from("/work"),
         layers: vec![
             OverlayLayer::Lower {
-                path: lower3.path().to_path_buf(),
+                path: lower3.path().to_path_buf().into(),
             },
             OverlayLayer::Upper {
-                path: upper3.path().to_path_buf(),
+                path: upper3.path().to_path_buf().into(),
                 work: None,
             },
         ],
@@ -134,10 +134,10 @@ fn test_pathological_symlink_maze() -> io::Result<()> {
         mount_point: PathBuf::from("/work"),
         layers: vec![
             OverlayLayer::Lower {
-                path: lower.path().to_path_buf(),
+                path: lower.path().to_path_buf().into(),
             },
             OverlayLayer::Upper {
-                path: upper.path().to_path_buf(),
+                path: upper.path().to_path_buf().into(),
                 work: None,
             },
         ],
@@ -238,13 +238,13 @@ fn test_rmdir_virtual_opaque_lower_masking_assault() -> io::Result<()> {
         mount_point: PathBuf::from("/work"),
         layers: vec![
             OverlayLayer::Lower {
-                path: lower1.path().to_path_buf(),
+                path: lower1.path().to_path_buf().into(),
             },
             OverlayLayer::Lower {
-                path: lower2.path().to_path_buf(),
+                path: lower2.path().to_path_buf().into(),
             },
             OverlayLayer::Upper {
-                path: upper.path().to_path_buf(),
+                path: upper.path().to_path_buf().into(),
                 work: None,
             },
         ],
@@ -279,10 +279,10 @@ fn test_rename_cross_layer_symlink_preserves_target() -> io::Result<()> {
         mount_point: PathBuf::from("/work"),
         layers: vec![
             OverlayLayer::Lower {
-                path: lower.path().to_path_buf(),
+                path: lower.path().to_path_buf().into(),
             },
             OverlayLayer::Upper {
-                path: upper.path().to_path_buf(),
+                path: upper.path().to_path_buf().into(),
                 work: None,
             },
         ],
@@ -340,10 +340,10 @@ fn test_rapid_vfs_resolution_assault() -> io::Result<()> {
         mount_point: PathBuf::from("/work"),
         layers: vec![
             OverlayLayer::Lower {
-                path: lower.path().to_path_buf(),
+                path: lower.path().to_path_buf().into(),
             },
             OverlayLayer::Upper {
-                path: upper.path().to_path_buf(),
+                path: upper.path().to_path_buf().into(),
                 work: None,
             },
         ],

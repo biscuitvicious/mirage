@@ -259,6 +259,7 @@ mod tests {
             Mount::Identity {
                 mount_point: PathBuf::from("/path"),
                 mode: Some(vfs::AccessMode::ReadOnly),
+                host: PathBuf::from("/path").into(),
             }
         );
     }
@@ -271,7 +272,7 @@ mod tests {
             args.mount[0],
             Mount::Bind {
                 mount_point: PathBuf::from("/guest"),
-                path: PathBuf::from("/host"),
+                host: PathBuf::from("/host").into(),
                 mode: Some(vfs::AccessMode::ReadOnly),
             }
         );

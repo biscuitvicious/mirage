@@ -440,12 +440,12 @@ fn test_mask_host_path_newest_mount_wins() {
     let mut vfs = VFS::default();
     vfs.mount_stack.push_last(Mount::Bind {
         mount_point: "/guest/a".into(),
-        path: "/host/a".into(),
+        host: "/host/a".into(),
         mode: Some(AccessMode::ReadOnly),
     });
     vfs.mount_stack.push_last(Mount::Bind {
         mount_point: "/guest/b".into(),
-        path: "/host/a".into(),
+        host: "/host/a".into(),
         mode: Some(AccessMode::ReadWrite),
     });
     assert_eq!(
@@ -459,12 +459,12 @@ fn test_mask_host_path_shallow_host_shadows_when_pushed_later() {
     let mut vfs = VFS::default();
     vfs.mount_stack.push_last(Mount::Bind {
         mount_point: "/deep".into(),
-        path: "/host/a/b".into(),
+        host: "/host/a/b".into(),
         mode: Some(AccessMode::ReadOnly),
     });
     vfs.mount_stack.push_last(Mount::Bind {
         mount_point: "/root".into(),
-        path: "/host".into(),
+        host: "/host".into(),
         mode: Some(AccessMode::ReadOnly),
     });
     assert_eq!(

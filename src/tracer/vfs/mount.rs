@@ -1,10 +1,14 @@
 use std::{
     collections::HashSet,
     ffi::{OsStr, OsString},
-    fmt, fs, io,
-    os::unix::ffi::OsStrExt,
+    fmt, fs,
+    hash::{Hash, Hasher},
+    io,
+    ops::Deref,
+    os::unix::{ffi::OsStrExt, fs::MetadataExt},
     path::{Path, PathBuf},
     str::FromStr,
+    sync::Arc,
 };
 
 use tracing::debug;
@@ -43,33 +47,179 @@ pub enum OverlayLayerKind {
     Upper,
 }
 
+/// A host filesystem path paired with an optional anchor file descriptor
+/// handle. The anchor handle (`O_PATH` or `O_RDONLY | O_DIRECTORY`) prevents
+/// TOCTOU attacks where the host directory moves or is swapped between
+/// resolution and access.
+#[derive(Clone, Debug)]
+pub struct AnchoredPath {
+    /// Host filesystem path.
+    pub path: PathBuf,
+    /// Open file handle pointing to `path`.
+    pub anchor: Option<Arc<fs::File>>,
+}
+
+impl AnchoredPath {
+    pub fn new(path: impl Into<PathBuf>) -> Self {
+        Self {
+            path: path.into(),
+            anchor: None,
+        }
+    }
+
+    pub fn with_anchor(path: impl Into<PathBuf>, anchor: Arc<fs::File>) -> Self {
+        Self {
+            path: path.into(),
+            anchor: Some(anchor),
+        }
+    }
+
+    pub fn open_anchor(&mut self, host_cwd: &Path) -> io::Result<()> {
+        if self.anchor.is_some() {
+            return Ok(());
+        }
+        let target = if self.path.is_relative() {
+            host_cwd.join(&self.path)
+        } else {
+            self.path.clone()
+        };
+        match fs::File::open(&target) {
+            Ok(file) => {
+                self.anchor = Some(Arc::new(file));
+                Ok(())
+            }
+            Err(e) => {
+                debug!(path = ?target, error = %e, "Failed to open anchor file descriptor");
+                Err(e)
+            }
+        }
+    }
+
+    pub fn anchor(&self) -> Option<&Arc<fs::File>> {
+        self.anchor.as_ref()
+    }
+
+    /// Validates that `self.path` still refers to the same host inode/device
+    /// pinned in `self.anchor`. Returns `Ok(())` if no anchor is set or if
+    /// the current metadata matches `anchor`. Returns an `io::Error`
+    /// (`PermissionDenied`) if the host path has been swapped or moved (TOCTOU
+    /// violation).
+    pub fn validate_anchor(&self) -> io::Result<()> {
+        let Some(anchor) = self.anchor.as_ref() else {
+            return Ok(());
+        };
+        let anchor_meta = anchor.metadata()?;
+        let current_meta = fs::symlink_metadata(&self.path)?;
+        if anchor_meta.dev() == current_meta.dev() && anchor_meta.ino() == current_meta.ino() {
+            Ok(())
+        } else {
+            Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "TOCTOU violation: host path {:?} inode changed (expected dev={}, ino={}, got dev={}, ino={})",
+                    self.path,
+                    anchor_meta.dev(),
+                    anchor_meta.ino(),
+                    current_meta.dev(),
+                    current_meta.ino(),
+                ),
+            ))
+        }
+    }
+}
+
+impl Deref for AnchoredPath {
+    type Target = Path;
+
+    fn deref(&self) -> &Self::Target {
+        &self.path
+    }
+}
+
+impl AsRef<Path> for AnchoredPath {
+    fn as_ref(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl From<PathBuf> for AnchoredPath {
+    fn from(path: PathBuf) -> Self {
+        Self::new(path)
+    }
+}
+
+impl From<&Path> for AnchoredPath {
+    fn from(path: &Path) -> Self {
+        Self::new(path.to_path_buf())
+    }
+}
+
+impl From<String> for AnchoredPath {
+    fn from(path: String) -> Self {
+        Self::new(PathBuf::from(path))
+    }
+}
+
+impl From<&str> for AnchoredPath {
+    fn from(path: &str) -> Self {
+        Self::new(PathBuf::from(path))
+    }
+}
+
+impl PartialEq for AnchoredPath {
+    fn eq(&self, other: &Self) -> bool {
+        self.path == other.path
+    }
+}
+
+impl Eq for AnchoredPath {}
+
+impl Hash for AnchoredPath {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.path.hash(state);
+    }
+}
+
 /// An individual layer configuration inside an Overlay mount.
 ///
-/// Both `path` and `work` specify host-space paths.
+/// Both `path` and `work` specify host-space paths coupled with optional
+/// anchors.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum OverlayLayer {
     /// A read-only base layer.
     Lower {
         /// Host path where this base layer's files reside.
-        path: PathBuf,
+        path: AnchoredPath,
     },
     /// A read-write layer capturing mutations.
     Upper {
         /// Host path where mutations and copy-ups are written.
-        path: PathBuf,
+        path: AnchoredPath,
         /// Host path of the overlay work directory (metadata staging area).
-        work: Option<PathBuf>,
+        work: Option<AnchoredPath>,
     },
 }
 
 impl OverlayLayer {
     pub fn path(&self) -> &Path {
         match self {
-            OverlayLayer::Lower { path } | OverlayLayer::Upper { path, .. } => path,
+            OverlayLayer::Lower { path } | OverlayLayer::Upper { path, .. } => path.as_ref(),
         }
     }
 
     pub fn path_mut(&mut self) -> &mut PathBuf {
+        match self {
+            OverlayLayer::Lower { path } | OverlayLayer::Upper { path, .. } => &mut path.path,
+        }
+    }
+
+    pub fn host(&self) -> &AnchoredPath {
+        match self {
+            OverlayLayer::Lower { path } | OverlayLayer::Upper { path, .. } => path,
+        }
+    }
+
+    pub fn host_mut(&mut self) -> &mut AnchoredPath {
         match self {
             OverlayLayer::Lower { path } | OverlayLayer::Upper { path, .. } => path,
         }
@@ -88,6 +238,20 @@ impl OverlayLayer {
             OverlayLayer::Upper { work, .. } => work.as_deref(),
         }
     }
+
+    pub fn anchor(&self) -> Option<&Arc<fs::File>> {
+        self.host().anchor()
+    }
+
+    pub fn work_anchor(&self) -> Option<&Arc<fs::File>> {
+        match self {
+            OverlayLayer::Lower { .. } => None,
+            OverlayLayer::Upper {
+                work: Some(work), ..
+            } => work.anchor(),
+            OverlayLayer::Upper { work: None, .. } => None,
+        }
+    }
 }
 
 /// A filesystem mount defined in the guest workspace.
@@ -95,18 +259,20 @@ impl OverlayLayer {
 pub enum Mount {
     /// Transparently exposes a host directory at the identical guest path.
     Identity {
-        /// Guest and host path.
+        /// Guest mount point.
         mount_point: PathBuf,
         /// Optional access permissions for this identity mount (`None` =
         /// default `ReadWrite`).
         mode: Option<AccessMode>,
+        /// Host directory path and optional anchor handle.
+        host: AnchoredPath,
     },
     /// Maps a guest path to a different directory or file on the host.
     Bind {
         /// Guest mount point.
         mount_point: PathBuf,
-        /// Host target path to bind.
-        path: PathBuf,
+        /// Host target path and optional anchor handle.
+        host: AnchoredPath,
         /// Optional access permissions for this bind mount (`None` = default
         /// `ReadWrite`).
         mode: Option<AccessMode>,
@@ -143,21 +309,26 @@ impl Mount {
     }
 
     /// Resolve all relative host-side paths against `host_cwd`.
-    /// Identity: resolves `mount_point` (which is both guest and host).
-    /// Bind: resolves `path`.
+    /// Identity: resolves `host.path` (and updates `mount_point`).
+    /// Bind: resolves `host.path`.
     /// Overlay: resolves every layer's `path` and each Upper's `work`.
     pub fn resolve_host_paths(&mut self, host_cwd: &Path) {
-        fn abs(path: &mut PathBuf, cwd: &Path) {
-            if !path.is_absolute() {
-                *path = cwd.join(&path);
+        fn abs(ap: &mut AnchoredPath, cwd: &Path) {
+            if !ap.path.is_absolute() {
+                ap.path = cwd.join(&ap.path);
             }
         }
         match self {
-            Mount::Identity { mount_point, .. } => abs(mount_point, host_cwd),
-            Mount::Bind { path, .. } => abs(path, host_cwd),
+            Mount::Identity {
+                mount_point, host, ..
+            } => {
+                abs(host, host_cwd);
+                *mount_point = host.path.clone();
+            }
+            Mount::Bind { host, .. } => abs(host, host_cwd),
             Mount::Overlay { layers, .. } => {
                 for layer in layers {
-                    abs(layer.path_mut(), host_cwd);
+                    abs(layer.host_mut(), host_cwd);
                     if let OverlayLayer::Upper {
                         work: Some(work), ..
                     } = layer
@@ -173,17 +344,22 @@ impl Mount {
     /// exist. Does not create directories — call `ensure_host_dirs` first if
     /// needed.
     pub fn canonicalize_host(&mut self) -> io::Result<()> {
-        fn canonicalize_one(path: &mut PathBuf) -> io::Result<()> {
-            let canonical = fs::canonicalize(&*path)?;
-            *path = canonical;
+        fn canonicalize_one(ap: &mut AnchoredPath) -> io::Result<()> {
+            let canonical = fs::canonicalize(&ap.path)?;
+            ap.path = canonical;
             Ok(())
         }
         match self {
-            Mount::Identity { mount_point, .. } => canonicalize_one(mount_point)?,
-            Mount::Bind { path, .. } => canonicalize_one(path)?,
+            Mount::Identity {
+                mount_point, host, ..
+            } => {
+                canonicalize_one(host)?;
+                *mount_point = host.path.clone();
+            }
+            Mount::Bind { host, .. } => canonicalize_one(host)?,
             Mount::Overlay { layers, .. } => {
                 for layer in layers {
-                    canonicalize_one(layer.path_mut())?;
+                    canonicalize_one(layer.host_mut())?;
                     if let OverlayLayer::Upper {
                         work: Some(work), ..
                     } = layer
@@ -206,8 +382,8 @@ impl Mount {
             Ok(())
         }
         match self {
-            Mount::Identity { mount_point, .. } => mkdir(mount_point)?,
-            Mount::Bind { path, .. } => mkdir(path)?,
+            Mount::Identity { host, .. } => mkdir(&host.path)?,
+            Mount::Bind { host, .. } => mkdir(&host.path)?,
             Mount::Overlay { layers, .. } => {
                 for layer in layers {
                     mkdir(layer.path())?;
@@ -215,12 +391,40 @@ impl Mount {
                         work: Some(work), ..
                     } = layer
                     {
-                        mkdir(work)?;
+                        mkdir(&work.path)?;
                     }
                 }
             }
         }
         Ok(())
+    }
+
+    /// Opens anchor file handles (`O_PATH` / `O_DIRECTORY`) for all host paths
+    /// in this mount configuration.
+    pub fn open_anchors(&mut self, host_cwd: &Path) {
+        match self {
+            Mount::Identity { host, .. } => {
+                let _ = host.open_anchor(host_cwd);
+            }
+            Mount::Bind { host, .. } => {
+                let _ = host.open_anchor(host_cwd);
+            }
+            Mount::Overlay { layers, .. } => {
+                for layer in layers {
+                    match layer {
+                        OverlayLayer::Lower { path } => {
+                            let _ = path.open_anchor(host_cwd);
+                        }
+                        OverlayLayer::Upper { path, work } => {
+                            let _ = path.open_anchor(host_cwd);
+                            if let Some(work) = work {
+                                let _ = work.open_anchor(host_cwd);
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -389,11 +593,11 @@ fn parse_overlay_bytes(input: &[u8], mount_point: PathBuf) -> Result<Mount, Pars
         .into_iter()
         .map(|seg| match seg.kind {
             OverlayLayerKind::Lower => OverlayLayer::Lower {
-                path: seg.path.into(),
+                path: AnchoredPath::new(seg.path),
             },
             OverlayLayerKind::Upper => OverlayLayer::Upper {
-                path: seg.path.into(),
-                work: seg.work.map(PathBuf::from),
+                path: AnchoredPath::new(seg.path),
+                work: seg.work.map(AnchoredPath::new),
             },
         })
         .collect();
@@ -425,26 +629,29 @@ fn classify_and_parse_os(input: &OsStr) -> Result<Mount, ParseMountError> {
             // Identity, default mode (None)
             let path = decoded_path(parts[0]);
             Ok(Mount::Identity {
-                mount_point: path,
+                mount_point: path.clone(),
                 mode: None,
+                host: AnchoredPath::new(path),
             })
         }
         2 => {
             let first = decoded_path(parts[0]);
             match parts[1] {
                 b"ro" => Ok(Mount::Identity {
-                    mount_point: first,
+                    mount_point: first.clone(),
                     mode: Some(AccessMode::ReadOnly),
+                    host: AnchoredPath::new(first),
                 }),
                 b"rw" => Ok(Mount::Identity {
-                    mount_point: first,
+                    mount_point: first.clone(),
                     mode: Some(AccessMode::ReadWrite),
+                    host: AnchoredPath::new(first),
                 }),
                 other => {
                     // Bind without explicit mode (None)
                     Ok(Mount::Bind {
                         mount_point: first,
-                        path: decoded_path(other),
+                        host: AnchoredPath::new(decoded_path(other)),
                         mode: None,
                     })
                 }
@@ -456,12 +663,12 @@ fn classify_and_parse_os(input: &OsStr) -> Result<Mount, ParseMountError> {
             match parts[2] {
                 b"ro" => Ok(Mount::Bind {
                     mount_point: first,
-                    path: second,
+                    host: AnchoredPath::new(second),
                     mode: Some(AccessMode::ReadOnly),
                 }),
                 b"rw" => Ok(Mount::Bind {
                     mount_point: first,
-                    path: second,
+                    host: AnchoredPath::new(second),
                     mode: Some(AccessMode::ReadWrite),
                 }),
                 other => {
@@ -516,7 +723,9 @@ impl Mount {
     /// Format this mount spec as an `OsString`.
     pub fn to_os_string(&self) -> OsString {
         match self {
-            Mount::Identity { mount_point, mode } => {
+            Mount::Identity {
+                mount_point, mode, ..
+            } => {
                 let mp = percent_encode_os(mount_point.as_os_str());
                 match mode {
                     None => mp,
@@ -534,12 +743,12 @@ impl Mount {
             }
             Mount::Bind {
                 mount_point,
-                path,
+                host,
                 mode,
             } => {
                 let mut s = percent_encode_os(mount_point.as_os_str());
                 s.push(":");
-                s.push(percent_encode_os(path.as_os_str()));
+                s.push(percent_encode_os(host.as_os_str()));
                 match mode {
                     None => s,
                     Some(AccessMode::ReadOnly) => {
@@ -604,6 +813,37 @@ pub struct ResolvedLayer<'a> {
     /// Host work directory path, if this is a writable upper layer of an
     /// overlay.
     pub work: Option<&'a Path>,
+    /// Host anchor file handle pointing to `host` directory.
+    pub anchor: Option<&'a Arc<fs::File>>,
+    /// Host workdir anchor handle, if this is a writable upper layer.
+    pub work_anchor: Option<&'a Arc<fs::File>>,
+}
+
+impl<'a> ResolvedLayer<'a> {
+    /// Validates that `self.host` still refers to the same host inode/device
+    /// pinned in `self.anchor`.
+    pub fn validate_anchor(&self) -> io::Result<()> {
+        let Some(anchor) = self.anchor else {
+            return Ok(());
+        };
+        let anchor_meta = anchor.metadata()?;
+        let current_meta = fs::symlink_metadata(self.host)?;
+        if anchor_meta.dev() == current_meta.dev() && anchor_meta.ino() == current_meta.ino() {
+            Ok(())
+        } else {
+            Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "TOCTOU violation: host path {:?} inode changed (expected dev={}, ino={}, got dev={}, ino={})",
+                    self.host,
+                    anchor_meta.dev(),
+                    anchor_meta.ino(),
+                    current_meta.dev(),
+                    current_meta.ino(),
+                ),
+            ))
+        }
+    }
 }
 
 /// Encapsulates the ordered mount stack and ancestor cache.
@@ -704,21 +944,29 @@ impl Mount {
 
     pub fn resolve_layers(&self) -> Vec<ResolvedLayer<'_>> {
         match self {
-            Mount::Identity { mount_point, mode } => vec![ResolvedLayer {
+            Mount::Identity {
+                mount_point,
+                mode,
+                host,
+            } => vec![ResolvedLayer {
                 guest: mount_point.as_path(),
-                host: mount_point.as_path(),
+                host: host.as_ref(),
                 mode: mode.unwrap_or(AccessMode::ReadWrite),
                 work: None,
+                anchor: host.anchor(),
+                work_anchor: None,
             }],
             Mount::Bind {
                 mount_point,
-                path,
+                host,
                 mode,
             } => vec![ResolvedLayer {
                 guest: mount_point.as_path(),
-                host: path.as_path(),
+                host: host.as_ref(),
                 mode: mode.unwrap_or(AccessMode::ReadWrite),
                 work: None,
+                anchor: host.anchor(),
+                work_anchor: None,
             }],
             Mount::Overlay {
                 mount_point,
@@ -733,6 +981,8 @@ impl Mount {
                         OverlayLayerKind::Lower => AccessMode::ReadOnly,
                     },
                     work: layer.work(),
+                    anchor: layer.anchor(),
+                    work_anchor: layer.work_anchor(),
                 })
                 .collect(),
         }
@@ -760,50 +1010,46 @@ impl VFS {
             match (existing, mode) {
                 (Mount::Overlay { layers, .. }, AccessMode::ReadOnly) => {
                     layers.push(OverlayLayer::Lower {
-                        path: normalized_host,
+                        path: AnchoredPath::new(normalized_host),
                     });
                 }
                 (Mount::Overlay { layers, .. }, AccessMode::ReadWrite) => {
                     layers.push(OverlayLayer::Upper {
-                        path: normalized_host,
+                        path: AnchoredPath::new(normalized_host),
                         work: None,
                     });
                 }
                 (other, legacy_mode) => {
                     let mut layers = match other {
-                        Mount::Identity { mount_point, mode } => {
+                        Mount::Identity { host, mode, .. } => {
                             vec![match mode.unwrap_or(AccessMode::ReadWrite) {
-                                AccessMode::ReadOnly => OverlayLayer::Lower {
-                                    path: mount_point.clone(),
-                                },
+                                AccessMode::ReadOnly => OverlayLayer::Lower { path: host.clone() },
                                 AccessMode::ReadWrite => OverlayLayer::Upper {
-                                    path: mount_point.clone(),
+                                    path: host.clone(),
                                     work: None,
                                 },
                             }]
                         }
-                        Mount::Bind {
-                            mount_point: _,
-                            path,
-                            mode,
-                        } => vec![match mode.unwrap_or(AccessMode::ReadWrite) {
-                            AccessMode::ReadOnly => OverlayLayer::Lower { path: path.clone() },
-                            AccessMode::ReadWrite => OverlayLayer::Upper {
-                                path: path.clone(),
-                                work: None,
-                            },
-                        }],
+                        Mount::Bind { host, mode, .. } => {
+                            vec![match mode.unwrap_or(AccessMode::ReadWrite) {
+                                AccessMode::ReadOnly => OverlayLayer::Lower { path: host.clone() },
+                                AccessMode::ReadWrite => OverlayLayer::Upper {
+                                    path: host.clone(),
+                                    work: None,
+                                },
+                            }]
+                        }
                         Mount::Overlay { .. } => unreachable!(),
                     };
                     match legacy_mode {
                         AccessMode::ReadOnly => {
                             layers.push(OverlayLayer::Lower {
-                                path: normalized_host,
+                                path: AnchoredPath::new(normalized_host),
                             });
                         }
                         AccessMode::ReadWrite => {
                             layers.push(OverlayLayer::Upper {
-                                path: normalized_host,
+                                path: AnchoredPath::new(normalized_host),
                                 work: None,
                             });
                         }
@@ -819,13 +1065,14 @@ impl VFS {
                 AccessMode::ReadOnly => {
                     if normalized_guest == normalized_host {
                         Mount::Identity {
-                            mount_point: normalized_guest,
+                            mount_point: normalized_guest.clone(),
                             mode: Some(AccessMode::ReadOnly),
+                            host: AnchoredPath::new(normalized_guest),
                         }
                     } else {
                         Mount::Bind {
                             mount_point: normalized_guest,
-                            path: normalized_host,
+                            host: AnchoredPath::new(normalized_host),
                             mode: Some(AccessMode::ReadOnly),
                         }
                     }
@@ -833,13 +1080,14 @@ impl VFS {
                 AccessMode::ReadWrite => {
                     if normalized_guest == normalized_host {
                         Mount::Identity {
-                            mount_point: normalized_guest,
+                            mount_point: normalized_guest.clone(),
                             mode: Some(AccessMode::ReadWrite),
+                            host: AnchoredPath::new(normalized_guest),
                         }
                     } else {
                         Mount::Bind {
                             mount_point: normalized_guest,
-                            path: normalized_host,
+                            host: AnchoredPath::new(normalized_host),
                             mode: Some(AccessMode::ReadWrite),
                         }
                     }
@@ -871,7 +1119,10 @@ impl VFS {
         // 3. Canonicalize host paths (fails if non-existent and not created).
         mount.canonicalize_host()?;
 
-        // 4. Resolve relative mount point against current VFS state.
+        // 4. Open anchor file handles for host paths.
+        mount.open_anchors(host_cwd);
+
+        // 5. Resolve relative mount point against current VFS state.
         if !mount.mount_point().is_absolute() {
             let raw_mp = mount.mount_point().to_path_buf();
             let abs_mp = self.resolve_relative_mount_point(&raw_mp, host_cwd)?;

@@ -1326,7 +1326,7 @@ mod tests {
         vfs.push_mount(
             Mount::Bind {
                 mount_point: PathBuf::from("/mnt1"),
-                path: host_a.clone(),
+                host: host_a.clone().into(),
                 mode: Some(super::super::vfs::AccessMode::ReadOnly),
             },
             Path::new("/"),
@@ -1336,7 +1336,7 @@ mod tests {
         vfs.push_mount(
             Mount::Bind {
                 mount_point: PathBuf::from("/mnt2"),
-                path: host_ab.clone(),
+                host: host_ab.clone().into(),
                 mode: Some(super::super::vfs::AccessMode::ReadOnly),
             },
             Path::new("/"),
@@ -1364,7 +1364,7 @@ mod tests {
         vfs.push_mount(
             Mount::Bind {
                 mount_point: PathBuf::from("/"),
-                path: jail.clone(),
+                host: jail.clone().into(),
                 mode: Some(super::super::vfs::AccessMode::ReadOnly),
             },
             Path::new("/"),
@@ -1390,7 +1390,7 @@ mod tests {
         vfs.push_mount(
             Mount::Bind {
                 mount_point: PathBuf::from("/mnt1"),
-                path: host_dir.clone(),
+                host: host_dir.clone().into(),
                 mode: Some(super::super::vfs::AccessMode::ReadOnly),
             },
             Path::new("/"),
@@ -1400,7 +1400,7 @@ mod tests {
         vfs.push_mount(
             Mount::Bind {
                 mount_point: PathBuf::from("/mnt2"),
-                path: host_dir.clone(),
+                host: host_dir.clone().into(),
                 mode: Some(super::super::vfs::AccessMode::ReadOnly),
             },
             Path::new("/"),
@@ -1426,7 +1426,7 @@ mod tests {
         vfs.push_mount(
             Mount::Bind {
                 mount_point: PathBuf::from("/app"),
-                path: host_dir.clone(),
+                host: host_dir.clone().into(),
                 mode: Some(super::super::vfs::AccessMode::ReadWrite),
             },
             Path::new("/"),
