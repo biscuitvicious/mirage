@@ -1,9 +1,13 @@
 mod cache;
+pub mod filesystem;
 pub mod mount;
 pub mod ops;
 pub mod readdir;
 pub mod resolve;
 
+pub use filesystem::{
+    BindFilesystem, EmptyFilesystem, Filesystem, IdentityFilesystem, OverlayFilesystem,
+};
 pub use mount::{AccessMode, Mount, MountStack, OverlayLayer, OverlayLayerKind, ResolvedLayer};
 
 #[cfg(test)]

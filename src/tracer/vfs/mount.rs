@@ -298,20 +298,34 @@ impl Mount {
         }
     }
 
-    /// Replace the mount point. Panics if called on an `Overlay` with empty
-    /// layers (no `mount_point` field).
-    pub fn set_mount_point(&mut self, new: PathBuf) {
+    /// Constructs a new `Mount` identical to `self` but with the guest mount
+    /// point replaced by `new`.
+    ///
+    /// For `Identity` mounts, `host.path` is updated in tandem because the
+    /// host path and mount point are always the same value.
+    ///
+    /// Used exclusively by [`VFS::resolve_mount_to_absolute`] during
+    /// configuration-time relative mount-point resolution.
+    fn with_mount_point(self, new: PathBuf) -> Self {
         match self {
-            Self::Identity { mount_point, .. }
-            | Self::Bind { mount_point, .. }
-            | Self::Overlay { mount_point, .. } => *mount_point = new,
+            Mount::Identity { mode, host, .. } => Mount::Identity {
+                mount_point: new.clone(),
+                mode,
+                host: AnchoredPath { path: new, ..host },
+            },
+            Mount::Bind { host, mode, .. } => Mount::Bind {
+                mount_point: new,
+                host,
+                mode,
+            },
+            Mount::Overlay { layers, .. } => Mount::Overlay {
+                mount_point: new,
+                layers,
+            },
         }
     }
 
     /// Resolve all relative host-side paths against `host_cwd`.
-    /// Identity: resolves `host.path` (and updates `mount_point`).
-    /// Bind: resolves `host.path`.
-    /// Overlay: resolves every layer's `path` and each Upper's `work`.
     pub fn resolve_host_paths(&mut self, host_cwd: &Path) {
         fn abs(ap: &mut AnchoredPath, cwd: &Path) {
             if !ap.path.is_absolute() {
@@ -340,13 +354,10 @@ impl Mount {
         }
     }
 
-    /// Canonicalize all host-side paths, returning an error if any do not
-    /// exist. Does not create directories — call `ensure_host_dirs` first if
-    /// needed.
+    /// Canonicalize all host-side paths.
     pub fn canonicalize_host(&mut self) -> io::Result<()> {
         fn canonicalize_one(ap: &mut AnchoredPath) -> io::Result<()> {
-            let canonical = fs::canonicalize(&ap.path)?;
-            ap.path = canonical;
+            ap.path = fs::canonicalize(&ap.path)?;
             Ok(())
         }
         match self {
@@ -372,8 +383,7 @@ impl Mount {
         Ok(())
     }
 
-    /// Create all host-side directories (parent + leaf) for every path in this
-    /// mount. Useful with the `-p`/`--mkdir` CLI flag.
+    /// Create all host-side directories for every path in this mount.
     pub fn ensure_host_dirs(&self) -> io::Result<()> {
         fn mkdir(path: &Path) -> io::Result<()> {
             if !path.exists() {
@@ -382,8 +392,7 @@ impl Mount {
             Ok(())
         }
         match self {
-            Mount::Identity { host, .. } => mkdir(&host.path)?,
-            Mount::Bind { host, .. } => mkdir(&host.path)?,
+            Mount::Identity { host, .. } | Mount::Bind { host, .. } => mkdir(&host.path)?,
             Mount::Overlay { layers, .. } => {
                 for layer in layers {
                     mkdir(layer.path())?;
@@ -399,28 +408,20 @@ impl Mount {
         Ok(())
     }
 
-    /// Opens anchor file handles (`O_PATH` / `O_DIRECTORY`) for all host paths
-    /// in this mount configuration.
+    /// Opens anchor file handles for all host paths in this mount.
     pub fn open_anchors(&mut self, host_cwd: &Path) {
         match self {
-            Mount::Identity { host, .. } => {
-                let _ = host.open_anchor(host_cwd);
-            }
-            Mount::Bind { host, .. } => {
+            Mount::Identity { host, .. } | Mount::Bind { host, .. } => {
                 let _ = host.open_anchor(host_cwd);
             }
             Mount::Overlay { layers, .. } => {
                 for layer in layers {
-                    match layer {
-                        OverlayLayer::Lower { path } => {
-                            let _ = path.open_anchor(host_cwd);
-                        }
-                        OverlayLayer::Upper { path, work } => {
-                            let _ = path.open_anchor(host_cwd);
-                            if let Some(work) = work {
-                                let _ = work.open_anchor(host_cwd);
-                            }
-                        }
+                    let _ = layer.host_mut().open_anchor(host_cwd);
+                    if let OverlayLayer::Upper {
+                        work: Some(work), ..
+                    } = layer
+                    {
+                        let _ = work.open_anchor(host_cwd);
                     }
                 }
             }
@@ -1102,11 +1103,11 @@ impl VFS {
     /// 1. Resolves relative host paths against `host_cwd`.
     /// 2. Creates host directories if `mkdir` is set.
     /// 3. Canonicalizes host paths (errors if they don't exist).
-    /// 4. Resolves relative mount point against current VFS state.
-    /// 5. Pushes and updates the ancestor cache.
+    /// 4. Opens TOCTOU anchor handles for all host paths.
+    /// 5. Resolves a relative guest mount point to absolute (if needed).
+    /// 6. Pushes onto the mount stack and updates the ancestor cache.
     ///
-    /// Takes ownership of `mount` — the caller should not retain a reference
-    /// after calling this.
+    /// Takes ownership of `mount`.
     pub fn push_mount(&mut self, mut mount: Mount, host_cwd: &Path, mkdir: bool) -> io::Result<()> {
         // 1. Make relative host paths absolute.
         mount.resolve_host_paths(host_cwd);
@@ -1122,14 +1123,10 @@ impl VFS {
         // 4. Open anchor file handles for host paths.
         mount.open_anchors(host_cwd);
 
-        // 5. Resolve relative mount point against current VFS state.
-        if !mount.mount_point().is_absolute() {
-            let raw_mp = mount.mount_point().to_path_buf();
-            let abs_mp = self.resolve_relative_mount_point(&raw_mp, host_cwd)?;
-            mount.set_mount_point(abs_mp);
-        }
+        // 5. Resolve a relative guest mount point to an absolute guest path.
+        let mount = self.resolve_mount_to_absolute(mount, host_cwd)?;
 
-        // 5. Push and update ancestor cache.
+        // 6. Push and update ancestor cache.
         let mount_point = mount.mount_point().to_path_buf();
         debug!(?mount_point, ?mount, "Pushing mount");
         self.mount_stack.push_last(mount);
@@ -1146,6 +1143,20 @@ impl VFS {
         self.mount_stack.ancestors.extend(ancestors);
 
         Ok(())
+    }
+
+    /// If `mount`'s guest mount point is relative, resolve it to an absolute
+    /// guest path using the current VFS state and `host_cwd`, then return a
+    /// new `Mount` with the absolute mount point.
+    ///
+    /// If the mount point is already absolute, returns `mount` unchanged.
+    fn resolve_mount_to_absolute(&self, mount: Mount, host_cwd: &Path) -> io::Result<Mount> {
+        if mount.mount_point().is_absolute() {
+            return Ok(mount);
+        }
+        let raw_mp = mount.mount_point().to_path_buf();
+        let abs_mp = self.resolve_relative_mount_point(&raw_mp, host_cwd)?;
+        Ok(mount.with_mount_point(abs_mp))
     }
 
     /// Resolve a relative mount point against the guest CWD derived from
