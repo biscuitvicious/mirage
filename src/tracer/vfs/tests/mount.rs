@@ -347,18 +347,18 @@ fn test_mount_stack_push_last_shadows_earlier() {
     assert_eq!(stack.len(), 2);
     let mounts: Vec<_> = stack.iter().collect();
     assert!(matches!(
-        mounts[0],
-        Mount::Identity {
+        mounts[0].origin(),
+        Some(Mount::Identity {
             mode: Some(AccessMode::ReadOnly),
             ..
-        }
+        })
     ));
     assert!(matches!(
-        mounts[1],
-        Mount::Identity {
+        mounts[1].origin(),
+        Some(Mount::Identity {
             mode: Some(AccessMode::ReadWrite),
             ..
-        }
+        })
     ));
 }
 
@@ -379,22 +379,22 @@ fn test_mount_stack_remove_last_removes_newest() {
     let removed = stack.remove_last(Path::new("/mnt"));
     assert!(removed.is_some());
     assert!(matches!(
-        removed.unwrap(),
-        Mount::Identity {
+        removed.as_ref().unwrap().origin(),
+        Some(Mount::Identity {
             mode: Some(AccessMode::ReadWrite),
             ..
-        }
+        })
     ));
 
     // The older ReadOnly mount remains
     assert_eq!(stack.len(), 1);
     let remaining: Vec<_> = stack.iter().collect();
     assert!(matches!(
-        remaining[0],
-        Mount::Identity {
+        remaining[0].origin(),
+        Some(Mount::Identity {
             mode: Some(AccessMode::ReadOnly),
             ..
-        }
+        })
     ));
 }
 
@@ -557,8 +557,8 @@ fn test_find_mount_newest_wins_same_mount_point() {
         }),
     ]);
     let entry = vfs.find_mount(Path::new("/mnt/file")).unwrap();
-    match entry {
-        Mount::Bind { host, .. } => assert_eq!(&host.path, Path::new("/new")),
+    match entry.origin() {
+        Some(Mount::Bind { host, .. }) => assert_eq!(&host.path, Path::new("/new")),
         _ => panic!("Expected Bind mount"),
     }
 }

@@ -13,7 +13,7 @@ use std::{
 
 use tracing::debug;
 
-use super::{Intent, Links, Mount, VFS, VfsMutation, wh_name, wh_path};
+use super::{Intent, Links, VFS, VfsMutation, filesystem::Filesystem, wh_name, wh_path};
 
 impl VFS {
     /// Commits a list of planned mutations to the host filesystem.
@@ -404,12 +404,14 @@ impl VFS {
 
                 // 1. Check layers inside `best_mount` itself that are below the active upper
                 //    layer
-                if let Mount::Overlay { layers, .. } = mount_entry
-                    && let Some(pos) = layers.iter().position(|l| l.path() == best_layer.host)
-                {
-                    for layer in &layers[..pos] {
+                let resolved_layers = mount_entry.resolve_layers();
+                let best_pos = resolved_layers
+                    .iter()
+                    .position(|l| l.host == best_layer.host);
+                if let Some(pos) = best_pos {
+                    for layer in &resolved_layers[..pos] {
                         let rel = guest_path.strip_prefix(mount_entry.mount_point()).unwrap();
-                        let lower_path = layer.path().join(rel);
+                        let lower_path = layer.host.join(rel);
                         if lower_path.is_dir() {
                             exists_in_lower = true;
                             debug!(
@@ -424,11 +426,10 @@ impl VFS {
 
                 // 2. Check other mounts that are before `best_mount`
                 if !exists_in_lower {
-                    let best_pos = self
-                        .mount_stack
-                        .mounts
-                        .iter()
-                        .position(|m| std::ptr::eq(m, mount_entry));
+                    let best_pos = self.mount_stack.mounts.iter().position(|m| {
+                        let fs: &dyn Filesystem = m.as_ref();
+                        std::ptr::eq(fs, mount_entry)
+                    });
                     if let Some(pos) = best_pos {
                         for m in &self.mount_stack.mounts[..pos] {
                             if let Ok(sub) = guest_path.strip_prefix(m.mount_point()) {
