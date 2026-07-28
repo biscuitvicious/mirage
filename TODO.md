@@ -34,6 +34,7 @@
 - [x] `src/tracer/vfs/resolve.rs:128` — **Outdated TODO**: "Refactor `resolve` to be side-effect free. Currently, it performs CoW and resurrection". The VFS side-effect-free refactor is complete per `plan/VFS_SIDE_EFFECT_FREE.md`. This comment should be removed or updated.
 - [ ] **Mount Virtualization**: Implement safe guest-initiated `mount` and `umount2` virtualization. Currently suppressed with `EPERM`.
 - [ ] **Mount Target Validation**: Enforce that the target path's parent directory (and the target itself) must exist in the VFS view prior to mounting, both for CLI-configured mounts (panic at startup) and dynamic guest `mount` syscalls (return `ENOENT`).
+- [ ] **ResolutionResult `host_path` Typing**: Refactor `ResolutionResult.host_path` from `PathBuf` (which uses `PathBuf::new()` / empty string as a sentinel for purely virtual / non-existent host paths) to `Option<PathBuf>` (or a `HostBacking` enum). Eliminates in-band sentinel checks like `!= Path::new("")` and `!as_os_str().is_empty()` in favor of type-safe `Option` pattern matching.
 - [x] **UTF-8 String Filename Flaw**: Refactor the execution engine and VFS to handle paths, arguments, and environment variables as raw byte sequences (`[u8]` / `OsString` / `PathBuf`) instead of UTF-8 `String`s. Linux allows arbitrary non-UTF-8 bytes in pathnames and arguments, so using `String` is technically a major correctness flaw that could lead to failures when executing binaries or scripts with invalid UTF-8 paths.
 
 ### Gauntlet Harness

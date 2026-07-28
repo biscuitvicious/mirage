@@ -305,7 +305,7 @@ impl Command {
         let mut args = Vec::new();
 
         let mount_specs_args =
-            chain(&self.mounts, &self.gauntlet_mounts).flat_map(|mnt| mnt.cmd_mnt_arg_specs());
+            chain(&self.gauntlet_mounts, &self.mounts).flat_map(|mnt| mnt.cmd_mnt_arg_specs());
 
         for mount_spec in mount_specs_args {
             args.push("-m".to_string());

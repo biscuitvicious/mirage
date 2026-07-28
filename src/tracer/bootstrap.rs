@@ -44,7 +44,7 @@ use crate::{
 use super::{
     stats::ProgramStats,
     thread::TracedThread,
-    vfs::{self, Intent, Links, Mount, VFS},
+    vfs::{self, Intent, Links, VFS},
     work_state::CurrentSyscall,
 };
 
@@ -166,49 +166,8 @@ pub(crate) fn resolve_guest_workdir(
     host_cwd: &Path,
     work_dir_arg: Option<&OsStr>,
 ) -> PathBuf {
-    let normalized_host_cwd = vfs::normalize_path(host_cwd);
-
-    // Collect (guest_path, host_path) pairs from all mounts in VFS.
-    let pairs: Vec<(PathBuf, PathBuf)> = vfs
-        .mount_stack
-        .mounts
-        .iter()
-        .flat_map(|entry| match &entry.mount {
-            Mount::Identity { mount_point, .. } => {
-                vec![(mount_point.clone(), mount_point.clone())]
-            }
-            Mount::Bind {
-                mount_point, path, ..
-            } => vec![(mount_point.clone(), path.clone())],
-            Mount::Overlay {
-                mount_point,
-                layers,
-                ..
-            } => layers
-                .iter()
-                .map(|l| (mount_point.clone(), l.path().to_path_buf()))
-                .collect(),
-        })
-        .collect();
-
-    let mut deepest_match: Option<(PathBuf, PathBuf)> = None;
-
-    for (guest, host) in &pairs {
-        if normalized_host_cwd.starts_with(host) {
-            match &deepest_match {
-                None => deepest_match = Some((guest.clone(), host.clone())),
-                Some((_, best_host)) => {
-                    if host.components().count() > best_host.components().count() {
-                        deepest_match = Some((guest.clone(), host.clone()));
-                    }
-                }
-            }
-        }
-    }
-
-    let snapped_cwd = if let Some((guest, host)) = deepest_match {
-        let relative = normalized_host_cwd.strip_prefix(&host).unwrap();
-        vfs::normalize_path(guest.join(relative))
+    let snapped_cwd = if let Some(guest) = vfs.try_mask_host_path(host_cwd) {
+        guest
     } else {
         let has_root_mount = vfs
             .mount_stack
@@ -267,7 +226,7 @@ impl Bootstrap {
 
         // Resolve guest workdir → host path. Create if --mkdir.
         let host_workdir = vfs
-            .resolve(&guest_workdir, Intent::Read, Links::Remain, &guest_workdir)
+            .resolve(&guest_workdir, Intent::Read, Links::Remain, Path::new("/"))
             .with_context(|| {
                 format!(
                     "Failed to resolve working directory '{}' through VFS",
@@ -961,6 +920,7 @@ impl BootstrapForkParent {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tracer::vfs::Mount;
     #[cfg(target_arch = "x86_64")]
     use nix::sys::signal::{SIGKILL, kill};
     use std::ffi::CStr;
@@ -1417,6 +1377,68 @@ mod tests {
             resolved,
             PathBuf::from("/"),
             "Orphaned host CWD should snap to guest root if it's overmounted"
+        );
+    }
+
+    #[test]
+    fn test_workdir_reverse_mount_shadowing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let host_dir = tmp.path().join("dir");
+        std::fs::create_dir_all(&host_dir).unwrap();
+
+        let mut vfs = VFS::default();
+        vfs.push_mount(
+            Mount::Bind {
+                mount_point: PathBuf::from("/mnt1"),
+                path: host_dir.clone(),
+                mode: super::super::vfs::AccessMode::ReadOnly,
+            },
+            Path::new("/"),
+            false,
+        )
+        .unwrap();
+        vfs.push_mount(
+            Mount::Bind {
+                mount_point: PathBuf::from("/mnt2"),
+                path: host_dir.clone(),
+                mode: super::super::vfs::AccessMode::ReadOnly,
+            },
+            Path::new("/"),
+            false,
+        )
+        .unwrap();
+
+        let resolved = resolve_guest_workdir(&vfs, &host_dir, None);
+        assert_eq!(
+            resolved,
+            PathBuf::from("/mnt2"),
+            "Most recently pushed mount sharing the same host path should win"
+        );
+    }
+
+    #[test]
+    fn test_workdir_with_offset_arg() {
+        let tmp = tempfile::tempdir().unwrap();
+        let host_dir = tmp.path().join("dir");
+        std::fs::create_dir_all(&host_dir).unwrap();
+
+        let mut vfs = VFS::default();
+        vfs.push_mount(
+            Mount::Bind {
+                mount_point: PathBuf::from("/app"),
+                path: host_dir.clone(),
+                mode: super::super::vfs::AccessMode::ReadWrite,
+            },
+            Path::new("/"),
+            false,
+        )
+        .unwrap();
+
+        let resolved = resolve_guest_workdir(&vfs, &host_dir, Some(OsStr::new("src")));
+        assert_eq!(
+            resolved,
+            PathBuf::from("/app/src"),
+            "Workdir arg should join relative to snapped CWD"
         );
     }
 }

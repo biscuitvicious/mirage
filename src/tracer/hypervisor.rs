@@ -537,15 +537,12 @@ mod tests {
 
         // Path in mount should be virtualized
         let in_mount = PathBuf::from("/work/dir");
-        assert!(
-            vfs.is_path_in_mount_stack(&in_mount),
-            "/work/dir is in mount stack"
-        );
+        assert!(vfs.is_virtualized(&in_mount), "/work/dir is in mount stack");
 
         // Path outside mount should not be virtualized
         let outside = PathBuf::from("/tmp/foo");
         assert!(
-            !vfs.is_path_in_mount_stack(&outside),
+            !vfs.is_virtualized(&outside),
             "/tmp/foo is NOT in mount stack"
         );
     }

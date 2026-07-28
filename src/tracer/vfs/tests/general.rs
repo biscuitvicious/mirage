@@ -84,11 +84,9 @@ fn test_vfs_nested_virtual_ancestor_resolution() -> io::Result<()> {
     assert!(res_a.suppress_syscall);
     assert!(res_a.is_virtual);
 
-    // /work/a/b should be a virtual ancestor (stack resolution - within the
-    // /work/a/b/c stack) Wait, /work/a/b is NOT within the /work/a/b/c stack.
-    // find_mount_stack("/work/a/b") will return None because no mount is a prefix
-    // of /work/a/b. So it falls through to is_virtual_ancestor("/work/a/b"),
-    // which returns true.
+    // /work/a/b is not covered by any mount point (mount is at /work/a/b/c),
+    // so find_mount returns None and resolution falls through to
+    // is_virtual_ancestor.
     let res_b = vfs.resolve(
         Path::new("/work/a/b"),
         Intent::Read,
@@ -298,7 +296,6 @@ fn test_vfs_relative_symlink_move() -> io::Result<()> {
     let up = TempDir::new()?;
 
     let link_src = low.path().join("my_link");
-    #[cfg(unix)]
     std::os::unix::fs::symlink("../outside_dir/target.txt", &link_src)?;
 
     vfs.add_mount(
@@ -435,6 +432,60 @@ fn test_vfs_mask_host_path_overlapping() {
     assert_eq!(
         vfs.mask_host_path(Path::new("/host/a/x")),
         PathBuf::from("/guest/a/x")
+    );
+}
+
+#[test]
+fn test_mask_host_path_newest_mount_wins() {
+    let mut vfs = VFS::default();
+    vfs.mount_stack.push_last(Mount::Bind {
+        mount_point: "/guest/a".into(),
+        path: "/host/a".into(),
+        mode: AccessMode::ReadOnly,
+    });
+    vfs.mount_stack.push_last(Mount::Bind {
+        mount_point: "/guest/b".into(),
+        path: "/host/a".into(),
+        mode: AccessMode::ReadWrite,
+    });
+    assert_eq!(
+        vfs.mask_host_path(Path::new("/host/a/file")),
+        PathBuf::from("/guest/b/file"),
+    );
+}
+
+#[test]
+fn test_mask_host_path_shallow_host_shadows_when_pushed_later() {
+    let mut vfs = VFS::default();
+    vfs.mount_stack.push_last(Mount::Bind {
+        mount_point: "/deep".into(),
+        path: "/host/a/b".into(),
+        mode: AccessMode::ReadOnly, /* /work/a/b should be a virtual ancestor (stack resolution -
+                                     * within the /work/a/b/c
+                                     * stack) Wait, /work/a/b is NOT within the /work/a/b/c
+                                     * stack. find_mount("/
+                                     * work/a/b") will return None because no mount is a prefix
+                                     * of /work/a/b. So it falls through to
+                                     * is_virtual_ancestor("/work/a/b"),
+                                     * which returns true. */
+    });
+    vfs.mount_stack.push_last(Mount::Bind {
+        mount_point: "/root".into(),
+        path: "/host".into(),
+        mode: AccessMode::ReadOnly,
+    });
+    assert_eq!(
+        vfs.mask_host_path(Path::new("/host/a/b/file")),
+        PathBuf::from("/root/a/b/file"),
+    );
+}
+
+#[test]
+fn test_mask_host_path_no_match_returns_original() {
+    let vfs = VFS::default();
+    assert_eq!(
+        vfs.mask_host_path(Path::new("/some/random/path")),
+        PathBuf::from("/some/random/path"),
     );
 }
 

@@ -155,13 +155,9 @@ fn test_destructo_symlink_wormhole() -> io::Result<()> {
         MountMode::ReadWrite,
     );
 
-    // Escape attempt: symlink in lower pointing to host root
-    #[cfg(unix)]
-    {
-        std::os::unix::fs::symlink("/etc/passwd", lower.path().join("escape"))?;
-        // Create intermediate directory so resolution doesn't fail with NotFound
-        fs::create_dir(jail.path().join("etc"))?;
-    }
+    std::os::unix::fs::symlink("/etc/passwd", lower.path().join("escape"))?;
+    // Create intermediate directory so resolution doesn't fail with NotFound
+    fs::create_dir(jail.path().join("etc"))?;
 
     // resolve should NOT return /etc/passwd on the host.
     // It should resolve iteratively: /work/escape -> /etc/passwd (guest) ->
@@ -202,12 +198,8 @@ fn test_destructo_infinite_symlink_loop() -> io::Result<()> {
         MountMode::ReadOnly,
     );
 
-    // Cycle: a -> b, b -> a
-    #[cfg(unix)]
-    {
-        std::os::unix::fs::symlink("/work/b", lower.path().join("a"))?;
-        std::os::unix::fs::symlink("/work/a", lower.path().join("b"))?;
-    }
+    std::os::unix::fs::symlink("/work/b", lower.path().join("a"))?;
+    std::os::unix::fs::symlink("/work/a", lower.path().join("b"))?;
 
     // Wait, loop limit is 40.
     let res = vfs.resolve(
@@ -373,7 +365,6 @@ fn test_malicious_symlink_wormhole() -> io::Result<()> {
 
     // Create a symlink on the host that points to an absolute host path (/etc)
     let evil_link = jail.path().join("evil_link");
-    #[cfg(unix)]
     std::os::unix::fs::symlink("/etc", &evil_link)?;
 
     // Resolve the link through the VFS
@@ -406,15 +397,12 @@ fn test_destructo_symlink_depth_limit() -> io::Result<()> {
 
     // Create a chain of 41 symlinks: link40 -> link39 -> ... -> link0 -> target
     fs::write(jail.path().join("target"), "goal")?;
-    #[cfg(unix)]
-    {
-        std::os::unix::fs::symlink("target", jail.path().join("link0"))?;
-        for i in 1..=40 {
-            std::os::unix::fs::symlink(
-                format!("link{}", i - 1),
-                jail.path().join(format!("link{}", i)),
-            )?;
-        }
+    std::os::unix::fs::symlink("target", jail.path().join("link0"))?;
+    for i in 1..=40 {
+        std::os::unix::fs::symlink(
+            format!("link{}", i - 1),
+            jail.path().join(format!("link{}", i)),
+        )?;
     }
 
     let res = vfs.resolve(

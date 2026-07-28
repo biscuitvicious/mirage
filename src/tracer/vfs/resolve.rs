@@ -1,8 +1,7 @@
 use std::{
     collections::HashMap,
     ffi::{OsStr, OsString},
-    fs::{self, remove_file},
-    io,
+    fs, io,
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     sync::{
@@ -93,7 +92,7 @@ impl VFS {
                     return Err(e);
                 }
                 let copy_result = fs::copy(staging_path, target_path);
-                if let Err(e) = remove_file(staging_path) {
+                if let Err(e) = fs::remove_file(staging_path) {
                     warn!("Cleanup failed: {}", e);
                 }
                 copy_result?;
@@ -107,7 +106,7 @@ impl VFS {
                     if let Err(e) = fs::remove_dir_all(staging_path) {
                         warn!("Cleanup failed: {}", e);
                     }
-                } else if let Err(e) = remove_file(staging_path) {
+                } else if let Err(e) = fs::remove_file(staging_path) {
                     warn!("Cleanup failed: {}", e);
                 }
             }
@@ -130,7 +129,7 @@ impl VFS {
 
         create_fn(&staging_path)?;
         if let Err(e) = Self::atomic_install(&staging_path, &target_path) {
-            if let Err(e) = remove_file(&staging_path) {
+            if let Err(e) = fs::remove_file(&staging_path) {
                 warn!("Cleanup failed: {}", e);
             }
             return Err(e);
@@ -345,11 +344,11 @@ impl VFS {
         op: Intent,
         ctx: &mut ResolveContext,
     ) -> io::Result<ResolutionResult> {
-        if let Some((prefix, stack)) = self.find_mount_stack(guest_path) {
-            let sub_path = guest_path.strip_prefix(&prefix).unwrap();
-            let layers: Vec<ResolvedLayer> =
-                stack.iter().flat_map(|m| m.resolve_layers()).collect();
-            self.resolve_stack(original_path, &prefix, &layers, sub_path, op, ctx)
+        if let Some(entry) = self.find_mount(guest_path) {
+            let prefix = entry.mount.mount_point();
+            let sub_path = guest_path.strip_prefix(prefix).unwrap();
+            let layers = entry.resolve_layers();
+            self.resolve_stack(original_path, prefix, &layers, sub_path, op, ctx)
         } else if self.is_virtual_ancestor(guest_path) {
             if op == Intent::Read {
                 let host_path = guest_path.to_path_buf();
@@ -377,25 +376,17 @@ impl VFS {
 
             // For writes, "mkdir on demand": create ancestor directories in the host
             if self.has_writable_mount_below(guest_path) {
-                // Find the deepest writable mount
-                let mut best_layer: Option<ResolvedLayer> = None;
-                let mut best_depth = 0;
-                for m in &self.mount_stack.mounts {
-                    if let Some(up_layer) = m
-                        .resolve_layers()
-                        .into_iter()
-                        .rfind(|l| l.mode.is_writable())
-                    {
-                        let mp = m.mount.mount_point();
-                        if mp.starts_with(guest_path) {
-                            let depth = mp.components().count();
-                            if depth > best_depth {
-                                best_depth = depth;
-                                best_layer = Some(up_layer);
-                            }
-                        }
+                // Find the most recently pushed writable mount below this ancestor
+                let best_layer = self.mount_stack.mounts.iter().rev().find_map(|m| {
+                    let mp = m.mount.mount_point();
+                    if mp.starts_with(guest_path) {
+                        m.resolve_layers()
+                            .into_iter()
+                            .rfind(|l| l.mode.is_writable())
+                    } else {
+                        None
                     }
-                }
+                });
 
                 if let Some(layer) = best_layer {
                     // Compute the host path for the virtual ancestor write
@@ -683,14 +674,15 @@ impl VFS {
                         // The directory should be created so the mount point can be used.
                         // This allows `mkdir -p /work/parent` when /work/parent/child is a mount.
                         if op == Intent::Mkdir {
-                            // "mkdir on demand" - find the PARENT mount (the mount whose
-                            // guest_path is the longest prefix of current_guest_path) and
+                            // "mkdir on demand" - find the PARENT mount (the most recently pushed
+                            // mount whose guest_path is a prefix of current_guest_path) and
                             // compute host path relative to it.
                             if self.has_writable_mount_below(&current_guest_path)
                                 && let Some((parent_mount, parent_layer)) = self
                                     .mount_stack
                                     .mounts
                                     .iter()
+                                    .rev()
                                     .filter_map(|m| {
                                         let mp = m.mount.mount_point();
                                         if current_guest_path.starts_with(mp)
@@ -704,7 +696,7 @@ impl VFS {
                                             None
                                         }
                                     })
-                                    .max_by_key(|(m, _)| m.mount.mount_point().components().count())
+                                    .next()
                             {
                                 let mp = parent_mount.mount.mount_point();
                                 let mount_relative =
@@ -966,35 +958,56 @@ impl VFS {
         }
     }
 
-    pub fn mask_host_path(&self, host_path: impl AsRef<Path>) -> PathBuf {
-        let mut best_match: Option<(ResolvedLayer<'_>, PathBuf)> = None;
+    /// Validated host→guest path conversion.
+    ///
+    /// Iterates mounts in reverse (most recently pushed first). For each
+    /// Validated host→guest path conversion returning Option<PathBuf>.
+    ///
+    /// Iterates mounts in reverse (most recently pushed first). For each
+    /// matching host layer prefix, it performs a forward resolution
+    /// (`self.resolve(...)`) to verify that the candidate `guest_path`
+    /// resolves back to a host path matching the same layer. If shadowed or
+    /// invalid, iteration continues. Returns None if no mount layer matches.
+    pub fn try_mask_host_path(&self, host_path: impl AsRef<Path>) -> Option<PathBuf> {
         let normalized_host = super::normalize_path(host_path);
 
-        debug!(?normalized_host, "mask_host_path: checking against mounts");
+        debug!(
+            ?normalized_host,
+            "try_mask_host_path: checking against mounts"
+        );
 
-        for m in &self.mount_stack.mounts {
-            for layer in m.resolve_layers() {
-                debug!(?layer.host, "Checking mount layer");
+        for m in self.mount_stack.mounts.iter().rev() {
+            let layers = m.resolve_layers();
+            for layer in &layers {
                 let Ok(relative_path) = normalized_host.strip_prefix(layer.host) else {
                     continue;
                 };
 
-                let guest_path = layer.guest.join(relative_path);
-                match &best_match {
-                    None => best_match = Some((layer.clone(), guest_path)),
-                    Some((best_layer, _))
-                        if layer.host.components().count()
-                            > best_layer.host.components().count() =>
-                    {
-                        best_match = Some((layer.clone(), guest_path));
-                    }
-                    _ => {}
+                let candidate_guest = super::normalize_path(layer.guest.join(relative_path));
+
+                // Double-resolve validation: verify candidate_guest resolves through VFS
+                // back to a host path residing within any layer of this mount.
+                if let Ok(res) = self.resolve(
+                    &candidate_guest,
+                    super::Intent::Read,
+                    super::Links::Remain,
+                    Path::new("/"),
+                ) && layers.iter().any(|l| {
+                    res.host_path.starts_with(l.host) || normalized_host.starts_with(&res.host_path)
+                }) {
+                    return Some(candidate_guest);
                 }
             }
         }
 
-        best_match
-            .map(|(_, guest)| guest)
+        None
+    }
+
+    /// Validated host→guest path conversion falling back to host_path if
+    /// unmapped.
+    pub fn mask_host_path(&self, host_path: impl AsRef<Path>) -> PathBuf {
+        let normalized_host = super::normalize_path(&host_path);
+        self.try_mask_host_path(&host_path)
             .unwrap_or(normalized_host)
     }
 }

@@ -20,9 +20,7 @@ pub fn try_getcwd_rewrite(
     let buf_addr = syscall.args[0];
     let max_size = syscall.args[1];
 
-    let host_path = thread.tracee.memory.read_path(buf_addr)?;
-
-    let guest_path = thread.vfs.mask_host_path(&host_path);
+    let guest_path = thread.env.borrow().cwd.clone();
     let cstr = guest_path.try_to_cstring().nix()?;
     let required_size = (cstr.count_bytes() + 1) as u64;
 

@@ -634,6 +634,49 @@ fn test_vfs_rmdir_virtual_internal_cleanup() -> io::Result<()> {
 }
 
 #[test]
+fn test_rmdir_virtual_lower_layer_not_empty() -> io::Result<()> {
+    let mut vfs = VFS::default();
+    let lo = TempDir::new()?;
+    let up = TempDir::new()?;
+
+    vfs.add_mount(
+        PathBuf::from("/work"),
+        lo.path().to_path_buf(),
+        MountMode::ReadOnly,
+    );
+    vfs.add_mount(
+        PathBuf::from("/work"),
+        up.path().to_path_buf(),
+        MountMode::ReadWrite,
+    );
+
+    // Create dir in lower containing a real file
+    fs::create_dir(lo.path().join("dir"))?;
+    fs::write(lo.path().join("dir/lower_file.txt"), "hello")?;
+
+    // Create empty dir in upper
+    let target = up.path().join("dir");
+    fs::create_dir(&target)?;
+
+    // rmdir_virtual should fail with ENOTEMPTY because lower_file.txt is visible in
+    // lower
+    let res = vfs.rmdir_virtual(Path::new("/"), Path::new("/work/dir"));
+    assert!(res.is_err());
+    let err = res.unwrap_err();
+    assert_eq!(err.raw_os_error(), Some(libc::ENOTEMPTY));
+
+    // Now mask lower_file.txt in upper with a whiteout .wh.lower_file.txt
+    fs::write(target.join(".wh.lower_file.txt"), "")?;
+
+    // Now rmdir_virtual should succeed!
+    vfs.rmdir_virtual(Path::new("/"), Path::new("/work/dir"))?;
+    assert!(!target.exists());
+    assert!(up.path().join(".wh.dir").exists());
+
+    Ok(())
+}
+
+#[test]
 fn test_rmdir_virtual_deepest_match() -> io::Result<()> {
     let mut vfs = VFS::default();
     let outer_lower = TempDir::new()?;
@@ -869,6 +912,274 @@ fn test_resolve_missing_intermediate_upper_not_found() -> io::Result<()> {
         "C1 regression: must not resolve /a/b/c to upper/a/c (stale current_upper_dir) - got {:?}",
         res.host_path,
     );
+
+    Ok(())
+}
+
+#[test]
+fn test_vfs_rename_over_dangling_symlink() -> io::Result<()> {
+    let mut vfs = VFS::default();
+    let lower = TempDir::new()?;
+    let upper = TempDir::new()?;
+
+    vfs.add_mount(
+        PathBuf::from("/work"),
+        lower.path().to_path_buf(),
+        MountMode::ReadOnly,
+    );
+    vfs.add_mount(
+        PathBuf::from("/work"),
+        upper.path().to_path_buf(),
+        MountMode::ReadWrite,
+    );
+
+    fs::write(lower.path().join("src.txt"), "hello")?;
+
+    // Create a dangling symlink in upper pointing to a non-existent path
+    std::os::unix::fs::symlink("/nonexistent_path_xyz", upper.path().join("dangling_link"))?;
+
+    vfs.rename(
+        Path::new("/"),
+        Path::new("/work/src.txt"),
+        Path::new("/work/dangling_link"),
+    )?;
+
+    // Dangling symlink should be overwritten by src.txt
+    let target_host = upper.path().join("dangling_link");
+    assert!(target_host.exists());
+    assert!(!fs::symlink_metadata(&target_host)?.file_type().is_symlink());
+    assert_eq!(fs::read_to_string(&target_host)?, "hello");
+
+    // Whiteout created in upper for lower's src.txt
+    assert!(upper.path().join(".wh.src.txt").exists());
+
+    Ok(())
+}
+
+#[test]
+fn test_vfs_rename_over_symlink_pointing_to_dir() -> io::Result<()> {
+    let mut vfs = VFS::default();
+    let lower = TempDir::new()?;
+    let upper = TempDir::new()?;
+
+    vfs.add_mount(
+        PathBuf::from("/work"),
+        lower.path().to_path_buf(),
+        MountMode::ReadOnly,
+    );
+    vfs.add_mount(
+        PathBuf::from("/work"),
+        upper.path().to_path_buf(),
+        MountMode::ReadWrite,
+    );
+
+    fs::write(upper.path().join("src.txt"), "data")?;
+
+    // Create real_dir with a file
+    let real_dir = upper.path().join("real_dir");
+    fs::create_dir(&real_dir)?;
+    fs::write(real_dir.join("child.txt"), "child data")?;
+
+    // Create symlink link_to_dir pointing to real_dir
+    std::os::unix::fs::symlink("real_dir", upper.path().join("link_to_dir"))?;
+
+    // Rename src.txt over link_to_dir
+    vfs.rename(
+        Path::new("/"),
+        Path::new("/work/src.txt"),
+        Path::new("/work/link_to_dir"),
+    )?;
+
+    // link_to_dir should be replaced by regular file containing "data"
+    let target_host = upper.path().join("link_to_dir");
+    assert!(target_host.exists());
+    assert!(!fs::symlink_metadata(&target_host)?.file_type().is_symlink());
+    assert_eq!(fs::read_to_string(&target_host)?, "data");
+
+    // real_dir and its child must remain intact!
+    assert!(real_dir.exists());
+    assert_eq!(
+        fs::read_to_string(real_dir.join("child.txt"))?,
+        "child data"
+    );
+
+    Ok(())
+}
+
+#[test]
+fn test_vfs_rename_dir_over_symlink_pointing_to_dir() -> io::Result<()> {
+    let mut vfs = VFS::default();
+    let lower = TempDir::new()?;
+    let upper = TempDir::new()?;
+
+    vfs.add_mount(
+        PathBuf::from("/work"),
+        lower.path().to_path_buf(),
+        MountMode::ReadOnly,
+    );
+    vfs.add_mount(
+        PathBuf::from("/work"),
+        upper.path().to_path_buf(),
+        MountMode::ReadWrite,
+    );
+
+    // Create source directory
+    let src_dir = upper.path().join("src_dir");
+    fs::create_dir(&src_dir)?;
+    fs::write(src_dir.join("file.txt"), "payload")?;
+
+    // Create target directory and a symlink to it
+    let other_dir = upper.path().join("other_dir");
+    fs::create_dir(&other_dir)?;
+
+    std::os::unix::fs::symlink("other_dir", upper.path().join("link_to_dir"))?;
+
+    // Rename src_dir over link_to_dir
+    vfs.rename(
+        Path::new("/"),
+        Path::new("/work/src_dir"),
+        Path::new("/work/link_to_dir"),
+    )?;
+
+    // link_to_dir should be replaced by directory containing file.txt
+    let target_host = upper.path().join("link_to_dir");
+    assert!(target_host.is_dir());
+    assert_eq!(fs::read_to_string(target_host.join("file.txt"))?, "payload");
+
+    Ok(())
+}
+
+#[test]
+fn test_vfs_rename_over_whiteout() -> io::Result<()> {
+    let mut vfs = VFS::default();
+    let lower = TempDir::new()?;
+    let upper = TempDir::new()?;
+
+    vfs.add_mount(
+        PathBuf::from("/work"),
+        lower.path().to_path_buf(),
+        MountMode::ReadOnly,
+    );
+    vfs.add_mount(
+        PathBuf::from("/work"),
+        upper.path().to_path_buf(),
+        MountMode::ReadWrite,
+    );
+
+    fs::write(lower.path().join("target.txt"), "old lower content")?;
+
+    // Create whiteout in upper hiding lower target.txt
+    fs::write(upper.path().join(".wh.target.txt"), "")?;
+
+    // Create src.txt in upper
+    fs::write(upper.path().join("src.txt"), "new content")?;
+
+    // Rename src.txt over target.txt
+    vfs.rename(
+        Path::new("/"),
+        Path::new("/work/src.txt"),
+        Path::new("/work/target.txt"),
+    )?;
+
+    // Whiteout .wh.target.txt must be removed, replaced by new file containing "new
+    // content"
+    assert!(!upper.path().join(".wh.target.txt").exists());
+    assert_eq!(
+        fs::read_to_string(upper.path().join("target.txt"))?,
+        "new content"
+    );
+
+    Ok(())
+}
+
+#[test]
+fn test_vfs_rename_multi_lower_topmost_whiteout() -> io::Result<()> {
+    let mut vfs = VFS::default();
+    let lower1 = TempDir::new()?;
+    let lower2 = TempDir::new()?;
+    let upper = TempDir::new()?;
+    let work = TempDir::new()?;
+
+    // Populate file.txt in lower1 and lower2
+    fs::write(lower1.path().join("file.txt"), "bottom lower")?;
+    fs::write(lower2.path().join("file.txt"), "topmost lower")?;
+
+    vfs.mount_stack.mounts.push(MountEntry {
+        mount: Mount::Overlay {
+            mount_point: PathBuf::from("/work"),
+            layers: vec![
+                OverlayLayer::Lower {
+                    path: lower1.path().to_path_buf(),
+                },
+                OverlayLayer::Lower {
+                    path: lower2.path().to_path_buf(),
+                },
+                OverlayLayer::Upper {
+                    path: upper.path().to_path_buf(),
+                    work: Some(work.path().to_path_buf()),
+                },
+            ],
+        },
+    });
+
+    // Rename /work/file.txt to /work/renamed.txt
+    vfs.rename(
+        Path::new("/"),
+        Path::new("/work/file.txt"),
+        Path::new("/work/renamed.txt"),
+    )?;
+
+    // Whiteout .wh.file.txt must be created in upper layer
+    assert!(upper.path().join(".wh.file.txt").exists());
+
+    // Content of renamed.txt in upper must match the topmost lower layer ("topmost
+    // lower")
+    assert_eq!(
+        fs::read_to_string(upper.path().join("renamed.txt"))?,
+        "topmost lower"
+    );
+
+    Ok(())
+}
+
+#[test]
+fn test_vfs_rename_dangling_symlink_in_lower_layer_whiteout() -> io::Result<()> {
+    let mut vfs = VFS::default();
+    let lower = TempDir::new()?;
+    let upper = TempDir::new()?;
+    let work = TempDir::new()?;
+
+    // Create a dangling symlink in lower layer pointing to /nonexistent
+    std::os::unix::fs::symlink("/nonexistent_path_xyz", lower.path().join("dangling_lower"))?;
+
+    vfs.mount_stack.mounts.push(MountEntry {
+        mount: Mount::Overlay {
+            mount_point: PathBuf::from("/work"),
+            layers: vec![
+                OverlayLayer::Lower {
+                    path: lower.path().to_path_buf(),
+                },
+                OverlayLayer::Upper {
+                    path: upper.path().to_path_buf(),
+                    work: Some(work.path().to_path_buf()),
+                },
+            ],
+        },
+    });
+
+    // Rename dangling_lower to new_target
+    vfs.rename(
+        Path::new("/"),
+        Path::new("/work/dangling_lower"),
+        Path::new("/work/new_target"),
+    )?;
+
+    // Whiteout .wh.dangling_lower MUST be created in upper layer
+    assert!(upper.path().join(".wh.dangling_lower").exists());
+
+    // new_target in upper should be a dangling symlink
+    let target_meta = fs::symlink_metadata(upper.path().join("new_target"))?;
+    assert!(target_meta.file_type().is_symlink());
 
     Ok(())
 }

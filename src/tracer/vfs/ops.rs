@@ -1,16 +1,19 @@
 use std::{
-    fs::{self, File, OpenOptions, Permissions, create_dir, read_dir, remove_file},
+    fs::{self, File, OpenOptions, Permissions, create_dir, read_dir},
     io,
-    os::unix::{
-        ffi::OsStrExt,
-        fs::{MetadataExt, PermissionsExt},
+    os::{
+        self,
+        unix::{
+            ffi::OsStrExt,
+            fs::{MetadataExt, PermissionsExt},
+        },
     },
     path::Path,
 };
 
 use tracing::debug;
 
-use super::{Intent, Links, Mount, MountEntry, ResolvedLayer, VFS, VfsMutation, wh_name, wh_path};
+use super::{Intent, Links, Mount, VFS, VfsMutation, wh_name, wh_path};
 
 impl VFS {
     /// Commits a list of planned mutations to the host filesystem.
@@ -58,8 +61,7 @@ impl VFS {
                             let file_type_mode = *metadata_mode & libc::S_IFMT;
                             if file_type_mode == libc::S_IFLNK {
                                 let target = fs::read_link(from)?;
-                                #[cfg(unix)]
-                                std::os::unix::fs::symlink(target, staging_path)?;
+                                os::unix::fs::symlink(target, staging_path)?;
                             } else {
                                 fs::copy(from, staging_path)?;
 
@@ -124,7 +126,7 @@ impl VFS {
                 }
                 VfsMutation::RemoveWhiteout { path } => {
                     if path.exists() {
-                        let _ = remove_file(path);
+                        let _ = fs::remove_file(path);
                     }
                 }
             }
@@ -132,119 +134,118 @@ impl VFS {
         Ok(())
     }
 
-    pub fn rename(&self, cwd: &Path, old_guest: &Path, new_guest: &Path) -> io::Result<()> {
-        // 1. Block rename on mount points or their ancestors FIRST.
-        let old_is_mount =
-            self.is_path_mount_point(old_guest) || self.is_ancestor_of_mount(old_guest);
-        let new_is_mount =
-            self.is_path_mount_point(new_guest) || self.is_ancestor_of_mount(new_guest);
-        if old_is_mount || new_is_mount {
+    pub fn rename(&self, cwd: &Path, source_guest: &Path, target_guest: &Path) -> io::Result<()> {
+        let span = tracing::debug_span!("rename", cwd = %cwd.display(), source = %source_guest.display(), target = %target_guest.display());
+        let _enter = span.enter();
+
+        // 1. Check if either path is a mount point or ancestor of a mount.
+        let source_is_mount =
+            self.is_path_mount_point(source_guest) || self.is_ancestor_of_mount(source_guest);
+        let target_is_mount =
+            self.is_path_mount_point(target_guest) || self.is_ancestor_of_mount(target_guest);
+        if source_is_mount || target_is_mount {
             return Err(io::Error::from_raw_os_error(libc::EBUSY));
         }
 
         // 2. Resolve both paths.
-        // Resolve for old_guest with Read
-        let old_res = self.resolve(old_guest, Intent::Read, Links::Remain, cwd)?;
-        self.commit(&old_res.mutations)?;
+        // Resolve for source_guest with Read
+        let source_res = self.resolve(source_guest, Intent::Read, Links::Remain, cwd)?;
+        self.commit(&source_res.mutations)?;
 
-        // Resolve for new_guest with Write (triggers copy-up of parent if needed)
-        let new_res = self.resolve(new_guest, Intent::Write, Links::Remain, cwd)?;
-        self.commit(&new_res.mutations)?;
+        // Resolve for target_guest with Write (triggers copy-up of parent if needed)
+        let target_res = self.resolve(target_guest, Intent::Write, Links::Remain, cwd)?;
+        self.commit(&target_res.mutations)?;
+
+        let source_host = &source_res.host_path;
+        let target_host = &target_res.host_path;
 
         // 3. Prepare target: remove existing whiteout or file in upper if present
-        if !new_res.host_path.as_os_str().is_empty() {
-            if let (Some(parent), Some(fname)) =
-                (new_res.host_path.parent(), new_res.host_path.file_name())
-            {
+        if target_host != Path::new("") {
+            if let (Some(parent), Some(fname)) = (target_host.parent(), target_host.file_name()) {
                 let wh = wh_path(parent, fname);
-                if wh.exists() {
-                    let _ = remove_file(&wh);
+                match fs::remove_file(&wh) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(e),
                 }
             }
+
             // If it's a file/symlink (not a directory), remove it so rename works cleanly
-            if new_res.host_path.exists() && !new_res.host_path.is_dir() {
-                let _ = remove_file(&new_res.host_path);
+            match fs::symlink_metadata(target_host) {
+                Ok(meta) => {
+                    if !meta.is_dir() {
+                        fs::remove_file(target_host)?;
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
             }
         }
 
         // 4. Check for cross-device or lower-to-upper move
-        let cross_device = {
-            let old_dev = fs::symlink_metadata(&old_res.host_path)
-                .map(|m| m.dev())
-                .unwrap_or(0);
-            let new_parent = new_res.host_path.parent().unwrap_or(&new_res.host_path);
-            let new_dev = fs::symlink_metadata(new_parent)
-                .map(|m| m.dev())
-                .unwrap_or(old_dev);
-            old_dev != new_dev
-        };
+        let source_meta = fs::symlink_metadata(source_host)?;
+        let target_parent = target_host.parent().unwrap_or(target_host);
+        let target_parent_meta = fs::symlink_metadata(target_parent)?;
+        let cross_device = source_meta.dev() != target_parent_meta.dev();
 
-        // Cache mount stack (self.mounts does not change during rename)
-        let cached_stack = self.find_mount_stack(old_guest).map(|(p, s)| {
-            let layers: Vec<ResolvedLayer<'_>> =
-                s.iter().flat_map(|m| m.resolve_layers()).collect();
-            (p.to_path_buf(), layers)
-        });
+        // Find active mount for source path (self.mounts does not change during rename)
+        let source_entry = self.find_mount(source_guest);
+        let source_mount_point = source_entry.map(|e| e.mount.mount_point());
+        let source_layers = source_entry.map(|e| e.resolve_layers());
 
-        let mut source_in_upper = false;
-        if let Some((_, ref layers)) = cached_stack {
-            for layer in layers {
-                if layer.mode.is_writable() && old_res.host_path.starts_with(layer.host) {
-                    source_in_upper = true;
-                    break;
-                }
-            }
-        }
+        let source_in_upper = source_layers
+            .as_ref()
+            .and_then(|layers| {
+                layers
+                    .iter()
+                    .rfind(|l| source_res.host_path.starts_with(l.host) && l.mode.is_writable())
+            })
+            .is_some();
 
         if cross_device || !source_in_upper {
-            let meta = fs::symlink_metadata(&old_res.host_path)?;
-            if meta.is_dir() {
-                self.copy_dir_recursive(&old_res.host_path, &new_res.host_path)?;
-                if source_in_upper {
-                    let _ = fs::remove_dir_all(&old_res.host_path);
+            if source_meta.is_dir() {
+                self.copy_dir_recursive(source_host, target_host)?;
+                if source_in_upper
+                    && let Err(e) = fs::remove_dir_all(source_host)
+                    && e.kind() != io::ErrorKind::NotFound
+                {
+                    return Err(e);
                 }
             } else {
-                if meta.file_type().is_symlink() {
-                    let target = fs::read_link(&old_res.host_path)?;
-                    #[cfg(unix)]
-                    std::os::unix::fs::symlink(target, &new_res.host_path)?;
+                if source_meta.file_type().is_symlink() {
+                    let target = fs::read_link(source_host)?;
+                    os::unix::fs::symlink(target, target_host)?;
                 } else {
-                    fs::copy(&old_res.host_path, &new_res.host_path)?;
+                    fs::copy(source_host, target_host)?;
                 }
-                if source_in_upper {
-                    let _ = remove_file(&old_res.host_path);
+
+                if source_in_upper
+                    && let Err(e) = fs::remove_file(source_host)
+                    && e.kind() != io::ErrorKind::NotFound
+                {
+                    return Err(e);
                 }
             }
         } else {
-            fs::rename(&old_res.host_path, &new_res.host_path)?;
+            fs::rename(source_host, target_host)?;
         }
 
         // 5. Create whiteout for the old name if it shadowed a lower layer
-        if let Some((ref prefix, ref layers)) = cached_stack {
-            let lowers: Vec<_> = layers.iter().filter(|l| l.mode.is_readonly()).collect();
-            if !lowers.is_empty() {
-                let mut found_in_lower = false;
-                let mut target_low = None;
-                let rel = old_guest.strip_prefix(prefix).unwrap();
-                for low in lowers {
-                    if low.host.join(rel).exists() {
-                        found_in_lower = true;
-                        target_low = Some(low);
-                        break;
-                    }
-                }
-                if found_in_lower
-                    && let Some(low) = target_low
-                    && let Some(start_idx) = layers.iter().position(|l| l.host == low.host)
-                    && let Some(up) = layers[start_idx..].iter().find(|l| l.mode.is_writable())
-                {
-                    let rel = old_guest.strip_prefix(up.guest).unwrap();
-                    let upper_path = up.host.join(rel);
-                    let parent = upper_path.parent().unwrap();
-                    let name = upper_path.file_name().unwrap();
-                    let _ = fs::create_dir_all(parent);
-                    let _ = File::create(wh_path(parent, name));
-                }
+        if let (Some(prefix), Some(ref layers)) = (source_mount_point, source_layers) {
+            let source_suffix = source_guest.strip_prefix(prefix).unwrap();
+            let source_shadowed_layer_idx = layers.iter().rposition(|l| {
+                l.mode.is_readonly() && fs::symlink_metadata(l.host.join(source_suffix)).is_ok()
+            });
+            if let Some(start_idx) = source_shadowed_layer_idx
+                && let Some(up) = layers[start_idx + 1..]
+                    .iter()
+                    .find(|l| l.mode.is_writable())
+            {
+                let upper_host = up.host.join(source_suffix);
+                let parent = upper_host.parent().unwrap();
+                let name = upper_host.file_name().unwrap();
+                fs::create_dir_all(parent)?;
+                File::create(wh_path(parent, name))?;
             }
         }
 
@@ -301,44 +302,27 @@ impl VFS {
             return Err(io::Error::from_raw_os_error(libc::EBUSY));
         }
 
-        // 1. Find the upper layer path (deepest matching RW mount containing the path)
-        let mut best_match: Option<(&MountEntry, ResolvedLayer<'_>)> = None;
-
-        for m in &self.mount_stack.mounts {
-            for layer in m.resolve_layers() {
-                if layer.mode.is_writable() && resolved.host_path.starts_with(layer.host) {
-                    match &best_match {
-                        None => best_match = Some((m, layer)),
-                        Some((best_m, _)) => {
-                            if m.mount.mount_point().components().count()
-                                > best_m.mount.mount_point().components().count()
-                            {
-                                best_match = Some((m, layer));
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        let (best_mount, best_layer, upper_path) = if let Some((m, l)) = best_match {
-            (m, l, resolved.host_path.clone())
-        } else {
+        // 1. Find the active mount capturing guest_path and its upper layer
+        let Some(mount_entry) = self.find_mount(guest_path) else {
             return Err(io::Error::from_raw_os_error(libc::EROFS));
         };
+        let layers = mount_entry.resolve_layers();
+        let Some(best_layer) = layers.iter().find(|l| l.mode.is_writable()).cloned() else {
+            return Err(io::Error::from_raw_os_error(libc::EROFS));
+        };
+        let upper_path = resolved.host_path.clone();
 
-        if !upper_path.exists() {
-            // If it doesn't exist in upper, we can just jump to whiteout creation
-            debug!(
-                ?upper_path,
-                "rmdir_virtual: upper path doesn't exist, skipping scan"
-            );
-        } else if !upper_path.is_dir() {
-            debug!(?upper_path, "rmdir_virtual: upper path is not a directory");
-            return Err(io::Error::from_raw_os_error(libc::ENOTDIR));
-        } else {
+        let mut whiteout_names = std::collections::HashSet::new();
+        let mut is_opaque = false;
+
+        if upper_path.exists() {
+            if !upper_path.is_dir() {
+                debug!(?upper_path, "rmdir_virtual: upper path is not a directory");
+                return Err(io::Error::from_raw_os_error(libc::ENOTDIR));
+            }
+
             // 2. Scan upper directory to fail if real files exist and collect whiteouts to
-            //    delete.
+            //    delete
             let mut whiteouts_to_delete = Vec::new();
 
             for entry in read_dir(&upper_path)? {
@@ -350,26 +334,56 @@ impl VFS {
                     continue;
                 }
 
-                if name_bytes.starts_with(b".wh.") {
-                    // This includes standard whiteouts and .wh..wh..opq
+                if name_bytes == b".wh..wh..opq" {
+                    is_opaque = true;
+                    whiteouts_to_delete.push(entry.path());
+                } else if name_bytes.starts_with(b".wh.") {
+                    let real_name = name_bytes[4..].to_vec();
+                    whiteout_names.insert(real_name);
                     whiteouts_to_delete.push(entry.path());
                 } else if name_bytes.starts_with(b".mirage_") {
-                    // Internal transient files should also be cleaned up
                     whiteouts_to_delete.push(entry.path());
                 } else {
-                    // Start of non-whiteout file -> Directory not empty!
-                    debug!(?name, path = ?upper_path, "rmdir_virtual: directory not empty (found real file)");
+                    debug!(?name, path = ?upper_path, "rmdir_virtual: directory not empty (found real file in upper)");
                     return Err(io::Error::from_raw_os_error(libc::ENOTEMPTY));
                 }
             }
 
-            // 3. Delete all whiteouts / internal files
+            // Delete all whiteouts / internal files in upper
             for wh in whiteouts_to_delete {
                 debug!(?wh, "rmdir_virtual: cleaning up internal/whiteout file");
-                remove_file(wh)?;
+                fs::remove_file(wh)?;
             }
+        }
 
-            // 4. Remove the now-empty upper directory
+        // 3. If directory is not opaque, check lower layers for non-whiteout-ed files
+        if !is_opaque {
+            let rel = guest_path
+                .strip_prefix(mount_entry.mount.mount_point())
+                .unwrap_or(Path::new(""));
+            for layer in layers.iter().filter(|l| l.mode.is_readonly()) {
+                let lower_dir = layer.host.join(rel);
+                if lower_dir.is_dir() {
+                    for entry in read_dir(&lower_dir)? {
+                        let entry = entry?;
+                        let name = entry.file_name();
+                        let name_bytes = name.as_bytes();
+
+                        if name_bytes == b"." || name_bytes == b".." {
+                            continue;
+                        }
+
+                        if !whiteout_names.contains(name_bytes) {
+                            debug!(?name, path = ?lower_dir, "rmdir_virtual: directory not empty (found file in lower layer)");
+                            return Err(io::Error::from_raw_os_error(libc::ENOTEMPTY));
+                        }
+                    }
+                }
+            }
+        }
+
+        // 4. Remove the upper directory if it existed
+        if upper_path.exists() {
             debug!(path = ?upper_path, "rmdir_virtual: removing upper directory");
             fs::remove_dir(&upper_path)?;
         }
@@ -390,12 +404,12 @@ impl VFS {
 
                 // 1. Check layers inside `best_mount` itself that are below the active upper
                 //    layer
-                if let Mount::Overlay { layers, .. } = &best_mount.mount
+                if let Mount::Overlay { layers, .. } = &mount_entry.mount
                     && let Some(pos) = layers.iter().position(|l| l.path() == best_layer.host)
                 {
                     for layer in &layers[..pos] {
                         let rel = guest_path
-                            .strip_prefix(best_mount.mount.mount_point())
+                            .strip_prefix(mount_entry.mount.mount_point())
                             .unwrap();
                         let lower_path = layer.path().join(rel);
                         if lower_path.is_dir() {
@@ -416,7 +430,7 @@ impl VFS {
                         .mount_stack
                         .mounts
                         .iter()
-                        .position(|m| std::ptr::eq(m, best_mount));
+                        .position(|m| std::ptr::eq(m, mount_entry));
                     if let Some(pos) = best_pos {
                         for m in &self.mount_stack.mounts[..pos] {
                             if let Ok(sub) = guest_path.strip_prefix(m.mount.mount_point()) {

@@ -41,10 +41,7 @@ pub fn resolve_guest_path(
 
     let base = match dirfd {
         Some(libc::AT_FDCWD) | None => thread.env.borrow().cwd.clone(),
-        Some(fd) => {
-            let p = fd::resolve_fd(thread, fd as u64)?;
-            thread.vfs.mask_host_path(&p)
-        }
+        Some(fd) => fd::resolve_fd(thread, fd as u64)?,
     };
 
     let path = if path.is_absolute()
@@ -708,7 +705,7 @@ pub fn readlink_rewrite_exit(thread: &mut TracedThread, syscall: &CurrentSyscall
         regs.with(|r| r.result = Ok(write_len as u64))?;
 
         debug!(
-            ?host_path,
+            ?symlink_target,
             ?guest_path,
             write_len,
             "READLINK: Masked host path in result"
@@ -716,4 +713,88 @@ pub fn readlink_rewrite_exit(thread: &mut TracedThread, syscall: &CurrentSyscall
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        config::IdentityConfig,
+        tracee::thread::TraceeThread,
+        tracer::{
+            stats::ProgramStats,
+            vfs::{AccessMode, Mount, MountEntry, VFS},
+        },
+    };
+    use nix::unistd::Pid;
+    use std::{cell::RefCell, path::PathBuf, sync::Arc};
+
+    fn make_test_thread(mounts: Vec<MountEntry>) -> (VFS, TracedThread) {
+        #[allow(clippy::arc_with_non_send_sync)]
+        let stats = Arc::new(RefCell::new(ProgramStats::default()));
+        let mut vfs = VFS::new(Arc::clone(&stats));
+        vfs.mount_stack.mounts = mounts;
+        let identity = IdentityConfig::from_host();
+        let tracee = TraceeThread::new(Pid::from_raw(1234));
+
+        let thread = TracedThread::new(tracee, &mut vfs, stats, &identity);
+        (vfs, thread)
+    }
+
+    #[test]
+    fn test_resolve_guest_path_cwd_default() -> Result<()> {
+        let (_vfs, thread) = make_test_thread(vec![]);
+        thread.env.borrow_mut().cwd = PathBuf::from("/home/user");
+
+        // Relative path uses cwd as base
+        let res = resolve_guest_path(&thread, "foo/bar", None)?;
+        assert_eq!(res, PathBuf::from("/home/user/foo/bar"));
+
+        // AT_FDCWD uses cwd as base
+        let res = resolve_guest_path(&thread, "foo/bar", Some(libc::AT_FDCWD))?;
+        assert_eq!(res, PathBuf::from("/home/user/foo/bar"));
+
+        // Empty relative path returns cwd
+        let res = resolve_guest_path(&thread, "", None)?;
+        assert_eq!(res, PathBuf::from("/home/user"));
+
+        // Absolute path ignores cwd
+        let res = resolve_guest_path(&thread, "/etc/passwd", None)?;
+        assert_eq!(res, PathBuf::from("/etc/passwd"));
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_resolve_guest_path_dirfd_no_double_conversion() -> Result<()> {
+        // Setup a bind mount where host_path is /guest_a
+        let mount_entry = MountEntry {
+            mount: Mount::Bind {
+                mount_point: PathBuf::from("/guest_b"),
+                path: PathBuf::from("/guest_a"),
+                mode: AccessMode::ReadOnly,
+            },
+        };
+        let (_vfs, thread) = make_test_thread(vec![mount_entry]);
+
+        // Register dirfd 10 pointing to guest path /guest_a/sub
+        thread
+            .env
+            .borrow_mut()
+            .fd_paths
+            .insert(10, PathBuf::from("/guest_a/sub"));
+
+        // Prior to the fix, mask_host_path("/guest_a/sub") was called on the
+        // already-guest path "/guest_a/sub", which stripped host prefix
+        // "/guest_a" and returned "/guest_b/sub". With the fix,
+        // resolve_guest_path preserves the guest path "/guest_a/sub" directly as base.
+        let res = resolve_guest_path(&thread, "file.txt", Some(10))?;
+        assert_eq!(res, PathBuf::from("/guest_a/sub/file.txt"));
+
+        // Empty relative path under dirfd 10 returns dirfd guest path directly
+        let res = resolve_guest_path(&thread, "", Some(10))?;
+        assert_eq!(res, PathBuf::from("/guest_a/sub"));
+
+        Ok(())
+    }
 }

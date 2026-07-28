@@ -12,9 +12,7 @@ use util::{
     mem::word_align,
 };
 
-use super::{
-    DirEntry, Intent, Links, ReaddirSession, ReaddirSessionKey, ResolvedLayer, VFS, WH_WH_OPQ,
-};
+use super::{DirEntry, Intent, Links, ReaddirSession, ReaddirSessionKey, VFS, WH_WH_OPQ};
 
 impl VFS {
     pub fn get_guest_inode(&self, host_dev: u64, host_ino: u64) -> u64 {
@@ -128,13 +126,13 @@ impl VFS {
         }
 
         // 2. Overlay injection
-        if let Some((prefix, stack)) = self.find_mount_stack(&guest_path) {
-            let sub = guest_path.strip_prefix(&prefix).unwrap();
+        if let Some(entry) = self.find_mount(&guest_path) {
+            let prefix = entry.mount.mount_point();
+            let sub = guest_path.strip_prefix(prefix).unwrap();
 
             // Forward iteration: Lower to Upper.
             // Later layers override earlier ones (OverlayFS behavior).
-            let layers: Vec<ResolvedLayer<'_>> =
-                stack.iter().flat_map(|m| m.resolve_layers()).collect();
+            let layers = entry.resolve_layers();
             for layer in layers {
                 let layer_path = layer.host.join(sub);
                 if let Ok(dir) = std::fs::read_dir(&layer_path) {

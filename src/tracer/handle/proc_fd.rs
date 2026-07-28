@@ -243,12 +243,11 @@ fn copy_via_readlink(
 pub(crate) fn reify_proc_fd(thread: &mut TracedThread, proc_fd_path: &Path) -> Result<PathBuf> {
     // Resolve the guest /tmp to find where to create a temp file on the host.
     // We use Write intent to ensure it goes to an upper layer.
-    let resolved_guest_tmp = thread.vfs.resolve(
-        Path::new("/tmp"),
-        Intent::Write,
-        Links::Follow,
-        Path::new("/"),
-    )?;
+    let guest_tmp = Path::new("/tmp");
+    let resolved_guest_tmp =
+        thread
+            .vfs
+            .resolve(guest_tmp, Intent::Write, Links::Follow, Path::new("/"))?;
     thread.vfs.commit(&resolved_guest_tmp.mutations)?;
 
     let temp_file = NamedTempFile::new_in(resolved_guest_tmp.host_path)?;
@@ -295,7 +294,11 @@ pub(crate) fn reify_proc_fd(thread: &mut TracedThread, proc_fd_path: &Path) -> R
 
     let temp_path = temp_file.into_temp_path();
     let reified_host_path = temp_path.to_path_buf();
-    let reified_guest_path = thread.vfs.mask_host_path(&reified_host_path);
+    let reified_guest_path = guest_tmp.join(
+        temp_path
+            .file_name()
+            .expect("temp file must have a filename"),
+    );
 
     // Track for cleanup
     thread.work.reified_proc_fds.push(temp_path);

@@ -130,10 +130,17 @@ pub fn handle_link(thread: &mut TracedThread, syscall: &mut CurrentSyscall) -> R
             };
         thread.vfs.commit(&link_resolved.mutations)?;
 
-        if thread.vfs.is_mount_stack_read_only(&link_guest) {
-            debug!(?link_guest, "Link target on read-only mount (EROFS)");
-            syscall.suppress(Err(Errno::EROFS), &regs)?;
-            return Ok(());
+        match thread.vfs.is_read_only(&link_guest, &cwd) {
+            Ok(true) => {
+                debug!(?link_guest, "Link target on read-only mount (EROFS)");
+                syscall.suppress(Err(Errno::EROFS), &regs)?;
+                return Ok(());
+            }
+            Err(e) => {
+                syscall.suppress(Err(e.into_nix()), &regs)?;
+                return Ok(());
+            }
+            Ok(false) => {}
         }
 
         // On Android, SELinux blocks linkat(2). For proc fd /proc/self/fd/N

@@ -3,6 +3,7 @@ use std::{fs::read_link, ops::ControlFlow, path::PathBuf};
 use anyhow::{Context, Result};
 use nix::errno::Errno;
 use tracing::debug;
+use util::err::IntoNixErrno;
 
 use crate::tracee::registers::EntryStop;
 
@@ -113,18 +114,25 @@ pub fn try_fd_virtualization(
 
     if intent.is_write()
         && let Some(ref path) = guest_path
-        && thread.vfs.is_mount_stack_read_only(path)
     {
-        debug!(
-            syscall = %syscall.nr,
-            fd,
-            ?path,
-            ?intent,
-            "Real FD on read-only mount with write intent: suppressing with EROFS"
-        );
-
-        syscall.suppress(Err(Errno::EROFS), &regs)?;
-        return Ok(ControlFlow::Break(()));
+        match thread.vfs.is_read_only(path, &thread.env.borrow().cwd) {
+            Ok(true) => {
+                debug!(
+                    syscall = %syscall.nr,
+                    fd,
+                    ?path,
+                    ?intent,
+                    "Real FD on read-only mount with write intent: suppressing with EROFS"
+                );
+                syscall.suppress(Err(Errno::EROFS), &regs)?;
+                return Ok(ControlFlow::Break(()));
+            }
+            Err(e) => {
+                syscall.suppress(Err(e.into_nix()), &regs)?;
+                return Ok(ControlFlow::Break(()));
+            }
+            Ok(false) => {}
+        }
     }
 
     if syscall.nr == fchown {
