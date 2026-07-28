@@ -7,7 +7,7 @@
 - [x] **Phase 4: Reverse-Lookup First-Match** — Replace the forward longest-prefix-count scan in `find_mount` and `mask_host_path` with reverse-order first-match (most recently added wins).
 - [x] **Phase 5: Workdir and CWD Resolution** — Restructure `build_vfs_and_workdir` in `app.rs` to construct the VFS before resolving the initial CWD, replacing the manual `resolve_workdir` scan with `vfs.mask_host_path(host_cwd)`. Verify `resolve_existing_workdir` in `bootstrap.rs` is correct under the new mount model.
 - [x] **Phase 6: Shadowing Verification** — Restructure `is_path_mount_point` and `is_ancestor_of_mount` to query only active (non-shadowed) mounts, avoiding invalid `EBUSY` blocks.
-- [ ] **Phase 7: Integrate and Validate** — Wire `mount_stack` into `resolve.rs`, `ops.rs`, and `readdir.rs`; verify CLI bootstrap entries; ensure all integration and Gauntlet tests pass.
+- [x] **Phase 7: Integrate and Validate** — Wire `mount_stack` into `resolve.rs`, `ops.rs`, and `readdir.rs`; verify CLI bootstrap entries; ensure all integration and Gauntlet tests pass.
 - [ ] **Phase 8: Post-Refactor Cleanup** — Remove the backward-compat `add_mount` shim and all other now-dead types, aliases, and helpers; tighten API visibility; leave the codebase in a clean post-refactor state.
 
 ---
