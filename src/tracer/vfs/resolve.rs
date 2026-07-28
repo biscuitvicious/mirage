@@ -345,11 +345,11 @@ impl VFS {
         ctx: &mut ResolveContext,
     ) -> io::Result<ResolutionResult> {
         if let Some(entry) = self.find_mount(guest_path) {
-            let prefix = entry.mount.mount_point();
+            let prefix = entry.mount_point();
             let sub_path = guest_path.strip_prefix(prefix).unwrap();
             let layers = entry.resolve_layers();
             self.resolve_stack(original_path, prefix, &layers, sub_path, op, ctx)
-        } else if self.is_virtual_ancestor(guest_path) {
+        } else if self.is_ancestor_of_mount(guest_path) {
             if op == Intent::Read {
                 let host_path = guest_path.to_path_buf();
                 if host_path.is_dir() {
@@ -378,7 +378,7 @@ impl VFS {
             if self.has_writable_mount_below(guest_path) {
                 // Find the most recently pushed writable mount below this ancestor
                 let best_layer = self.mount_stack.mounts.iter().rev().find_map(|m| {
-                    let mp = m.mount.mount_point();
+                    let mp = m.mount_point();
                     if mp.starts_with(guest_path) {
                         m.resolve_layers()
                             .into_iter()
@@ -684,7 +684,7 @@ impl VFS {
                                     .iter()
                                     .rev()
                                     .filter_map(|m| {
-                                        let mp = m.mount.mount_point();
+                                        let mp = m.mount_point();
                                         if current_guest_path.starts_with(mp)
                                             && mp != current_guest_path
                                         {
@@ -698,7 +698,7 @@ impl VFS {
                                     })
                                     .next()
                             {
-                                let mp = parent_mount.mount.mount_point();
+                                let mp = parent_mount.mount_point();
                                 let mount_relative =
                                     current_guest_path.strip_prefix(mp).unwrap_or(Path::new(""));
                                 let host_path = parent_layer.host.join(mount_relative);

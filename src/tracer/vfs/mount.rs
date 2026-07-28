@@ -9,9 +9,9 @@ use std::{
 
 use tracing::debug;
 
-use super::{MountMode, VFS};
+use super::VFS;
 
-/// Specifies the access permissions for a VFS mount or overlay layer.
+/// Specifies explicit access permissions for a VFS mount or overlay layer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum AccessMode {
     /// Read-only access; mutations will fail with EROFS or trigger copy-up if
@@ -20,16 +20,12 @@ pub enum AccessMode {
     /// Read-write access; mutations are permitted and applied directly to the
     /// layer.
     ReadWrite,
-    /// Read-write access representing the default configuration. Used for
-    /// round-trip serialization: mounts created without an explicit mode
-    /// suffix (e.g. `/dev` in displays as `/dev` out, not `/dev:rw`).
-    DefaultReadWrite,
 }
 
 impl AccessMode {
     /// Returns true if this mode permits file writes/mutations.
     pub fn is_writable(&self) -> bool {
-        matches!(self, Self::ReadWrite | Self::DefaultReadWrite)
+        matches!(self, Self::ReadWrite)
     }
 
     /// Returns true if this mode is read-only.
@@ -101,8 +97,9 @@ pub enum Mount {
     Identity {
         /// Guest and host path.
         mount_point: PathBuf,
-        /// Access permissions for this identity mount.
-        mode: AccessMode,
+        /// Optional access permissions for this identity mount (`None` =
+        /// default `ReadWrite`).
+        mode: Option<AccessMode>,
     },
     /// Maps a guest path to a different directory or file on the host.
     Bind {
@@ -110,8 +107,9 @@ pub enum Mount {
         mount_point: PathBuf,
         /// Host target path to bind.
         path: PathBuf,
-        /// Access permissions for this bind mount.
-        mode: AccessMode,
+        /// Optional access permissions for this bind mount (`None` = default
+        /// `ReadWrite`).
+        mode: Option<AccessMode>,
     },
     /// Stacks multiple read-only base layers and read-write mutation layers at
     /// a single guest path.
@@ -424,11 +422,11 @@ fn classify_and_parse_os(input: &OsStr) -> Result<Mount, ParseMountError> {
     let parts: Vec<&[u8]> = bytes.split(|&b| b == b':').collect();
     match parts.len() {
         1 => {
-            // Identity, DefaultReadWrite
+            // Identity, default mode (None)
             let path = decoded_path(parts[0]);
             Ok(Mount::Identity {
-                mount_point: path.clone(),
-                mode: AccessMode::DefaultReadWrite,
+                mount_point: path,
+                mode: None,
             })
         }
         2 => {
@@ -436,18 +434,18 @@ fn classify_and_parse_os(input: &OsStr) -> Result<Mount, ParseMountError> {
             match parts[1] {
                 b"ro" => Ok(Mount::Identity {
                     mount_point: first,
-                    mode: AccessMode::ReadOnly,
+                    mode: Some(AccessMode::ReadOnly),
                 }),
                 b"rw" => Ok(Mount::Identity {
                     mount_point: first,
-                    mode: AccessMode::ReadWrite,
+                    mode: Some(AccessMode::ReadWrite),
                 }),
                 other => {
-                    // Bind without explicit mode (DefaultReadWrite)
+                    // Bind without explicit mode (None)
                     Ok(Mount::Bind {
                         mount_point: first,
                         path: decoded_path(other),
-                        mode: AccessMode::DefaultReadWrite,
+                        mode: None,
                     })
                 }
             }
@@ -459,12 +457,12 @@ fn classify_and_parse_os(input: &OsStr) -> Result<Mount, ParseMountError> {
                 b"ro" => Ok(Mount::Bind {
                     mount_point: first,
                     path: second,
-                    mode: AccessMode::ReadOnly,
+                    mode: Some(AccessMode::ReadOnly),
                 }),
                 b"rw" => Ok(Mount::Bind {
                     mount_point: first,
                     path: second,
-                    mode: AccessMode::ReadWrite,
+                    mode: Some(AccessMode::ReadWrite),
                 }),
                 other => {
                     let other_str = String::from_utf8_lossy(other);
@@ -521,13 +519,13 @@ impl Mount {
             Mount::Identity { mount_point, mode } => {
                 let mp = percent_encode_os(mount_point.as_os_str());
                 match mode {
-                    AccessMode::DefaultReadWrite => mp,
-                    AccessMode::ReadOnly => {
+                    None => mp,
+                    Some(AccessMode::ReadOnly) => {
                         let mut s = mp;
                         s.push(":ro");
                         s
                     }
-                    AccessMode::ReadWrite => {
+                    Some(AccessMode::ReadWrite) => {
                         let mut s = mp;
                         s.push(":rw");
                         s
@@ -543,12 +541,12 @@ impl Mount {
                 s.push(":");
                 s.push(percent_encode_os(path.as_os_str()));
                 match mode {
-                    AccessMode::DefaultReadWrite => s,
-                    AccessMode::ReadOnly => {
+                    None => s,
+                    Some(AccessMode::ReadOnly) => {
                         s.push(":ro");
                         s
                     }
-                    AccessMode::ReadWrite => {
+                    Some(AccessMode::ReadWrite) => {
                         s.push(":rw");
                         s
                     }
@@ -593,13 +591,6 @@ impl fmt::Display for Mount {
     }
 }
 
-/// An internal wrapper for a guest mount.
-#[derive(Clone, Debug)]
-pub struct MountEntry {
-    /// The guest mount configuration.
-    pub mount: Mount,
-}
-
 /// A zero-copy resolved view of a single filesystem layer, borrowing path
 /// references for high-performance lookup and translation operations.
 #[derive(Clone, Debug)]
@@ -622,7 +613,7 @@ pub struct ResolvedLayer<'a> {
 /// invariant that powers reverse-first-match lookups (Phase 4).
 #[derive(Clone, Debug)]
 pub struct MountStack {
-    pub(crate) mounts: Vec<MountEntry>,
+    pub(crate) mounts: Vec<Mount>,
     pub(crate) ancestors: HashSet<PathBuf>,
 }
 
@@ -641,7 +632,7 @@ impl MountStack {
     pub fn push_last(&mut self, mount: Mount) {
         let mount_point = mount.mount_point().to_path_buf();
         debug!(?mount_point, ?mount, "MountStack::push_last");
-        self.mounts.push(MountEntry { mount });
+        self.mounts.push(mount);
         insert_ancestors(&mut self.ancestors, &mount_point);
     }
 
@@ -655,21 +646,21 @@ impl MountStack {
         let pos = self
             .mounts
             .iter()
-            .rposition(|m| m.mount.mount_point() == guest_mount_point)?;
-        let entry = self.mounts.remove(pos);
+            .rposition(|m| m.mount_point() == guest_mount_point)?;
+        let mount = self.mounts.remove(pos);
         self.rebuild_ancestors();
-        Some(entry.mount)
+        Some(mount)
     }
 
     /// Rebuild the ancestor cache from all current mount points.
     fn rebuild_ancestors(&mut self) {
         self.ancestors.clear();
-        for entry in &self.mounts {
-            insert_ancestors(&mut self.ancestors, entry.mount.mount_point());
+        for mount in &self.mounts {
+            insert_ancestors(&mut self.ancestors, mount.mount_point());
         }
     }
 
-    pub fn iter(&self) -> impl Iterator<Item = &MountEntry> {
+    pub fn iter(&self) -> impl Iterator<Item = &Mount> {
         self.mounts.iter()
     }
 
@@ -696,13 +687,15 @@ fn insert_ancestors(ancestors: &mut HashSet<PathBuf>, mount_point: &Path) {
     }
 }
 
-impl MountEntry {
+impl Mount {
     /// Returns true if any layer in this mount is writable.
     /// Avoids allocating a `Vec` — use this in hot paths instead of
     /// `resolve_layers().iter().any(...)`.
     pub fn has_writable_layer(&self) -> bool {
-        match &self.mount {
-            Mount::Identity { mode, .. } | Mount::Bind { mode, .. } => mode.is_writable(),
+        match self {
+            Mount::Identity { mode, .. } | Mount::Bind { mode, .. } => {
+                mode.unwrap_or(AccessMode::ReadWrite).is_writable()
+            }
             Mount::Overlay { layers, .. } => layers
                 .iter()
                 .any(|l| matches!(l, OverlayLayer::Upper { .. })),
@@ -710,11 +703,11 @@ impl MountEntry {
     }
 
     pub fn resolve_layers(&self) -> Vec<ResolvedLayer<'_>> {
-        match &self.mount {
+        match self {
             Mount::Identity { mount_point, mode } => vec![ResolvedLayer {
                 guest: mount_point.as_path(),
                 host: mount_point.as_path(),
-                mode: *mode,
+                mode: mode.unwrap_or(AccessMode::ReadWrite),
                 work: None,
             }],
             Mount::Bind {
@@ -724,7 +717,7 @@ impl MountEntry {
             } => vec![ResolvedLayer {
                 guest: mount_point.as_path(),
                 host: path.as_path(),
-                mode: *mode,
+                mode: mode.unwrap_or(AccessMode::ReadWrite),
                 work: None,
             }],
             Mount::Overlay {
@@ -747,75 +740,55 @@ impl MountEntry {
 }
 
 impl VFS {
+    #[cfg(test)]
     pub fn add_mount(
         &mut self,
         guest_mount_point_path: PathBuf,
         host_mount_target_path: PathBuf,
-        mode: MountMode,
+        mode: AccessMode,
     ) {
         let normalized_guest = super::normalize_path(&guest_mount_point_path);
         let normalized_host = super::normalize_path(&host_mount_target_path);
-        debug!(
-            ?guest_mount_point_path,
-            ?normalized_guest,
-            ?host_mount_target_path,
-            ?normalized_host,
-            mode = ?mode,
-            "Adding mount"
-        );
 
         if let Some(pos) = self
             .mount_stack
             .mounts
             .iter()
-            .position(|m| m.mount.mount_point() == normalized_guest)
+            .position(|m| m.mount_point() == normalized_guest)
         {
             let existing = &mut self.mount_stack.mounts[pos];
-            match (&mut existing.mount, mode) {
-                (Mount::Overlay { layers, .. }, MountMode::ReadOnly) => {
+            match (existing, mode) {
+                (Mount::Overlay { layers, .. }, AccessMode::ReadOnly) => {
                     layers.push(OverlayLayer::Lower {
                         path: normalized_host,
                     });
                 }
-                (Mount::Overlay { layers, .. }, MountMode::ReadWrite) => {
+                (Mount::Overlay { layers, .. }, AccessMode::ReadWrite) => {
                     layers.push(OverlayLayer::Upper {
                         path: normalized_host,
                         work: None,
                     });
                 }
-                (Mount::Overlay { layers, .. }, MountMode::WorkDir) => {
-                    if let Some(OverlayLayer::Upper { work, .. }) = layers
-                        .iter_mut()
-                        .rfind(|l| matches!(l, OverlayLayer::Upper { .. }))
-                    {
-                        *work = Some(normalized_host);
-                    } else {
-                        panic!(
-                            "internal invariant violated: WorkDir mount ({:?} -> {:?}) has no \
-                             preceding upper layer. This should have been caught by CLI \
-                             validation in build_vfs_and_workdir.",
-                            normalized_guest, normalized_host,
-                        );
-                    }
-                }
                 (other, legacy_mode) => {
                     let mut layers = match other {
-                        Mount::Identity { mount_point, mode } => vec![match mode {
-                            AccessMode::ReadOnly => OverlayLayer::Lower {
-                                path: mount_point.clone(),
-                            },
-                            _ => OverlayLayer::Upper {
-                                path: mount_point.clone(),
-                                work: None,
-                            },
-                        }],
+                        Mount::Identity { mount_point, mode } => {
+                            vec![match mode.unwrap_or(AccessMode::ReadWrite) {
+                                AccessMode::ReadOnly => OverlayLayer::Lower {
+                                    path: mount_point.clone(),
+                                },
+                                AccessMode::ReadWrite => OverlayLayer::Upper {
+                                    path: mount_point.clone(),
+                                    work: None,
+                                },
+                            }]
+                        }
                         Mount::Bind {
                             mount_point: _,
                             path,
                             mode,
-                        } => vec![match mode {
+                        } => vec![match mode.unwrap_or(AccessMode::ReadWrite) {
                             AccessMode::ReadOnly => OverlayLayer::Lower { path: path.clone() },
-                            _ => OverlayLayer::Upper {
+                            AccessMode::ReadWrite => OverlayLayer::Upper {
                                 path: path.clone(),
                                 work: None,
                             },
@@ -823,84 +796,58 @@ impl VFS {
                         Mount::Overlay { .. } => unreachable!(),
                     };
                     match legacy_mode {
-                        MountMode::ReadOnly => {
+                        AccessMode::ReadOnly => {
                             layers.push(OverlayLayer::Lower {
                                 path: normalized_host,
                             });
                         }
-                        MountMode::ReadWrite => {
+                        AccessMode::ReadWrite => {
                             layers.push(OverlayLayer::Upper {
                                 path: normalized_host,
                                 work: None,
                             });
                         }
-                        MountMode::WorkDir => {
-                            if let Some(OverlayLayer::Upper { work, .. }) = layers
-                                .iter_mut()
-                                .rfind(|l| matches!(l, OverlayLayer::Upper { .. }))
-                            {
-                                *work = Some(normalized_host);
-                            } else {
-                                panic!(
-                                    "internal invariant violated: WorkDir mount ({:?} -> {:?}) \
-                                     has no preceding upper layer. This should have been caught \
-                                     by CLI validation in build_vfs_and_workdir.",
-                                    normalized_guest, normalized_host,
-                                );
-                            }
-                        }
                     }
-                    existing.mount = Mount::Overlay {
-                        mount_point: normalized_guest.clone(),
+                    *other = Mount::Overlay {
+                        mount_point: normalized_guest,
                         layers,
                     };
                 }
             }
         } else {
             let mount = match mode {
-                MountMode::ReadOnly => {
+                AccessMode::ReadOnly => {
                     if normalized_guest == normalized_host {
                         Mount::Identity {
-                            mount_point: normalized_guest.clone(),
-                            mode: AccessMode::ReadOnly,
+                            mount_point: normalized_guest,
+                            mode: Some(AccessMode::ReadOnly),
                         }
                     } else {
                         Mount::Bind {
-                            mount_point: normalized_guest.clone(),
+                            mount_point: normalized_guest,
                             path: normalized_host,
-                            mode: AccessMode::ReadOnly,
+                            mode: Some(AccessMode::ReadOnly),
                         }
                     }
                 }
-                MountMode::ReadWrite | MountMode::WorkDir => {
+                AccessMode::ReadWrite => {
                     if normalized_guest == normalized_host {
                         Mount::Identity {
-                            mount_point: normalized_guest.clone(),
-                            mode: AccessMode::ReadWrite,
+                            mount_point: normalized_guest,
+                            mode: Some(AccessMode::ReadWrite),
                         }
                     } else {
                         Mount::Bind {
-                            mount_point: normalized_guest.clone(),
+                            mount_point: normalized_guest,
                             path: normalized_host,
-                            mode: AccessMode::ReadWrite,
+                            mode: Some(AccessMode::ReadWrite),
                         }
                     }
                 }
             };
             self.mount_stack.push_last(mount);
         }
-
-        // Add all ancestors of the guest path to the ancestor cache
-        let mut ancestor = normalized_guest;
-        while ancestor.pop() {
-            if ancestor == Path::new("/") || ancestor.as_os_str().is_empty() {
-                break;
-            }
-
-            self.mount_stack.ancestors.insert(ancestor.clone());
-        }
     }
-
     /// Push a `Mount` onto the mount stack.
     ///
     /// Performs all host-side setup before adding the mount:
@@ -1007,8 +954,10 @@ impl VFS {
         let Some(entry) = self.find_mount(&abs_path) else {
             return Ok(false);
         };
-        match &entry.mount {
-            Mount::Identity { mode, .. } | Mount::Bind { mode, .. } => Ok(mode.is_readonly()),
+        match entry {
+            Mount::Identity { mode, .. } | Mount::Bind { mode, .. } => {
+                Ok(mode.unwrap_or(AccessMode::ReadWrite).is_readonly())
+            }
             Mount::Overlay { .. } => {
                 // For overlays, check if this specific guest path has a capturing upper layer.
                 match self.resolve(
@@ -1028,7 +977,7 @@ impl VFS {
     /// Check if a guest path IS an active mount point (exact match).
     pub fn is_path_mount_point(&self, guest_path: &Path) -> bool {
         self.find_mount(guest_path)
-            .map(|m| m.mount.mount_point() == guest_path)
+            .map(|m| m.mount_point() == guest_path)
             .unwrap_or(false)
     }
 
@@ -1055,7 +1004,7 @@ impl VFS {
         }
 
         for m in &self.mount_stack.mounts {
-            let mp = m.mount.mount_point();
+            let mp = m.mount_point();
             if mp.starts_with(guest_path)
                 && mp.components().count() > guest_path.components().count()
             {
@@ -1066,23 +1015,11 @@ impl VFS {
     }
 
     #[tracing::instrument(level = tracing::Level::TRACE, skip(self))]
-    pub fn find_mount(&self, guest_path: &Path) -> Option<&MountEntry> {
+    pub fn find_mount(&self, guest_path: &Path) -> Option<&Mount> {
         self.mount_stack
             .mounts
             .iter()
-            .rev()
-            .find(|m| guest_path.starts_with(m.mount.mount_point()))
-    }
-
-    /// Finds the nearest `ReadWrite` upper layer positioned at or above a given
-    /// lower layer target path (`start_host`), scanning forwards (upwards)
-    /// in the mount stack.
-    ///
-    /// This is used to route copy-ups and create whiteouts in the correct
-    /// capturing layer in multi-overlay layer setups.
-    /// Checks if a path is a "virtual ancestor" of any mount point.
-    pub fn is_virtual_ancestor(&self, guest_path: &Path) -> bool {
-        self.is_ancestor_of_mount(guest_path)
+            .rfind(|m| guest_path.starts_with(m.mount_point()))
     }
 
     /// Checks if there's a writable mount point at or below the given guest
@@ -1091,7 +1028,7 @@ impl VFS {
     pub fn has_writable_mount_below(&self, guest_path: &Path) -> bool {
         for m in &self.mount_stack.mounts {
             if m.has_writable_layer() {
-                let mp = m.mount.mount_point();
+                let mp = m.mount_point();
                 if mp.starts_with(guest_path) || guest_path == Path::new("/") {
                     return true;
                 }

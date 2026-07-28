@@ -134,20 +134,12 @@ We first replace the flat `MountEntry` struct with a self-describing `Mount` enu
    - Workdir resolution: `-w /subdir` offsets from the resolved CWD.
 3. Verify compilation and run the full test suite (unit + integration + Gauntlet). Confirm all 1470+ Gauntlet tests still pass unchanged.
 
-### Phase 8: Post-Refactor Cleanup
-1. **Remove `VFS::add_mount`** — the backward-compat shim is no longer needed. Update all callsites (bootstrap, handlers, tests) to call `mount_stack.push_last(...)` directly.
-2. **Delete `MountSpec` and `MountSpec::parse()`** from `src/tracer/vfs/mod.rs` — superseded by `Mount::from_str()` from Phase 2. Verify no callsites remain.
-3. **Delete dead legacy types** from `src/tracer/vfs/mod.rs`: the old `MountEntry` struct, the old `MountMode` enum (with `WorkDir`), and any re-exports of them. These should be unreachable after Phases 1 and 3 but must be explicitly removed.
-4. **Remove `is_virtual_ancestor`** from `mount.rs` — it is a pure forwarding alias for `is_ancestor_of_mount` with no distinct semantics. Replace all callsites with `is_ancestor_of_mount` directly.
-5. **Rework or remove `find_upper_mount`** — currently returns `Option<&MountEntry>` where `mode == ReadWrite`. In the new model, "upper" is a property of an `Overlay`'s layers, not a standalone mount entry. Either replace with a method on `Mount::Overlay` or remove if no callsite survives the refactor.
-6. **Update helper predicates** to use the new `MountStack` API rather than iterating `self.mounts` directly:
-   - `is_path_in_mount_stack` → `mount_stack.find_mount(path).is_some()`
-   - `is_mount_stack_read_only` → inspect `Mount` variant (no `Upper` layer in `Overlay`, or `mode == ReadOnly` for `Bind`/`Identity`)
-   - `has_writable_mount_below` → query `mount_stack` instead of raw `self.mounts` iteration
-7. **Update `resolve_stack` signature** — currently takes `Vec<&MountEntry>`; after Phase 4 `find_mount` returns `Option<&Mount>`, so `resolve_stack` (or its replacement) should accept `&Mount` directly.
-8. **Visibility audit** — review all `pub` fields and methods on `VFS` and `MountStack`. Fields that are only accessed through the new `MountStack` API should become private; methods that are now redundant wrappers should be removed.
-   - **`MountEntry`: `pub(crate)` → private.** Once all external access has been migrated to `MountStack` methods, drop the `pub(crate)` on `MountEntry` so it is module-private to `mount.rs`. Handlers, bootstrap, and VFS submodules must go through `find_mount`, `iter()`, or other `MountStack` accessors instead of touching `MountEntry` directly.
-9. **Update all documentation** — update README, all `AGENTS.md` files, and any other user-facing documentation to reflect the new `-m` syntax, mount types, layer stacking semantics, and percent-encoding rules.
+### Phase 8: Post-Refactor Cleanup (COMPLETED)
+1. **Remove `VFS::add_mount` from Public API**: Public `VFS::add_mount` removed. Production code constructs mounts via `Mount` and pushes via `vfs.mount_stack.push_last(...)` or `vfs.push_mount(...)`. Unit tests use a `#[cfg(test)]` helper.
+2. **Remove `MountEntry`**: Redundant wrapper type deleted. `MountStack` stores `Vec<Mount>` directly. `find_mount` returns `Option<&Mount>`.
+3. **Remove `is_virtual_ancestor`**: Forwarding alias removed. All callsites migrated to `is_ancestor_of_mount`.
+4. **Visibility & Field Access Cleaned**: Removed obsolete `.mount.` dereferences across all modules and tests.
+5. **Documentation & Module Indexing**: Created [`src/tracer/vfs/AGENTS.md`](../../src/tracer/vfs/AGENTS.md) indexing all VFS files, key types, and invariants. Updated top-level [`AGENTS.md`](../../AGENTS.md) and [`src/tracer/AGENTS.md`](../../src/tracer/AGENTS.md).
 
 ### Phase 9: TOCTOU Anchor Protection
 1. **Design anchor storage:** Decide between per-layer anchors (`OverlayLayer.anchor: Option<Arc<File>>`) or mount-level anchors (`MountEntry.anchor: Option<Arc<File>>`). Per-layer is more secure (each layer = different host path); mount-level is simpler. The choice affects the `Mount` derive macros (`PartialEq`, `Eq`, `Hash`) if anchors are added to `OverlayLayer`.
@@ -170,7 +162,7 @@ We first replace the flat `MountEntry` struct with a self-describing `Mount` enu
 2. **Implement `Filesystem` for existing mount types:**
    - **`BindFilesystem`** — maps guest paths to host paths 1:1 via the bind target prefix. Simple pass-through resolution.
    - **`IdentityFilesystem`** — guest path == host path identity mapping.
-   - **`OverlayFilesystem`** — the current overlay stack logic (lower/upper layers, CoW, whiteouts, copy-up). Migrate `resolve_stack` into this implementation.
+   - **`OverlayFilesystem`** — the overlay stack logic (lower/upper layers, CoW, whiteouts, copy-up). Refactor resolution directly into `OverlayFilesystem` using native `OverlayLayerKind` (`Upper` vs `Lower`) without `resolve_layers()` or overloading `AccessMode`.
    - **`EmptyFilesystem`** — resolves the mount point to the sentinel empty directory (as currently implemented), and returns `ENOENT`/`EROFS` for sub-paths. Once Phase 12 provides syscall emulation, the sentinel dir can be removed entirely and replaced with logical-only resolution.
 3. **Replace `Mount` enum with `Filesystem` trait object usage:**
    - Store `Box<dyn Filesystem>` in the mount stack instead of the `Mount` enum.

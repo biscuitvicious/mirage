@@ -19,7 +19,7 @@ fn test_vfs_file_binding_safety() -> io::Result<()> {
     vfs.add_mount(
         PathBuf::from("/passwd"),
         host_file.clone(),
-        MountMode::ReadOnly,
+        AccessMode::ReadOnly,
     );
 
     // Exact match
@@ -52,17 +52,17 @@ fn test_destructo_long_name_overflow() -> io::Result<()> {
     vfs.add_mount(
         PathBuf::from("/"),
         jail.path().to_path_buf(),
-        MountMode::ReadOnly,
+        AccessMode::ReadOnly,
     );
     vfs.add_mount(
         PathBuf::from("/work"),
         lower.path().to_path_buf(),
-        MountMode::ReadOnly,
+        AccessMode::ReadOnly,
     );
     vfs.add_mount(
         PathBuf::from("/work"),
         upper.path().to_path_buf(),
-        MountMode::ReadWrite,
+        AccessMode::ReadWrite,
     );
 
     File::create(lower.path().join("a"))?; // 1 byte name
@@ -103,17 +103,17 @@ fn test_destructo_buffer_torture_too_small() -> io::Result<()> {
     vfs.add_mount(
         PathBuf::from("/"),
         jail.path().to_path_buf(),
-        MountMode::ReadOnly,
+        AccessMode::ReadOnly,
     );
     vfs.add_mount(
         PathBuf::from("/work"),
         lower.path().to_path_buf(),
-        MountMode::ReadOnly,
+        AccessMode::ReadOnly,
     );
     vfs.add_mount(
         PathBuf::from("/work"),
         upper.path().to_path_buf(),
-        MountMode::ReadWrite,
+        AccessMode::ReadWrite,
     );
 
     File::create(lower.path().join("long_filename_to_test_limits.txt"))?;
@@ -142,17 +142,17 @@ fn test_destructo_symlink_wormhole() -> io::Result<()> {
     vfs.add_mount(
         PathBuf::from("/"),
         jail.path().to_path_buf(),
-        MountMode::ReadOnly,
+        AccessMode::ReadOnly,
     );
     vfs.add_mount(
         PathBuf::from("/work"),
         lower.path().to_path_buf(),
-        MountMode::ReadOnly,
+        AccessMode::ReadOnly,
     );
     vfs.add_mount(
         PathBuf::from("/work"),
         upper.path().to_path_buf(),
-        MountMode::ReadWrite,
+        AccessMode::ReadWrite,
     );
 
     std::os::unix::fs::symlink("/etc/passwd", lower.path().join("escape"))?;
@@ -190,12 +190,12 @@ fn test_destructo_infinite_symlink_loop() -> io::Result<()> {
     vfs.add_mount(
         PathBuf::from("/"),
         jail.path().to_path_buf(),
-        MountMode::ReadOnly,
+        AccessMode::ReadOnly,
     );
     vfs.add_mount(
         PathBuf::from("/work"),
         lower.path().to_path_buf(),
-        MountMode::ReadOnly,
+        AccessMode::ReadOnly,
     );
 
     std::os::unix::fs::symlink("/work/b", lower.path().join("a"))?;
@@ -235,12 +235,12 @@ fn test_destructo_null_byte_injection() -> io::Result<()> {
     vfs.add_mount(
         PathBuf::from("/"),
         jail.path().to_path_buf(),
-        MountMode::ReadOnly,
+        AccessMode::ReadOnly,
     );
     vfs.add_mount(
         PathBuf::from("/work"),
         lower.path().to_path_buf(),
-        MountMode::ReadOnly,
+        AccessMode::ReadOnly,
     );
 
     // Rust Path handles null bytes but OS might not.
@@ -267,7 +267,7 @@ fn test_destructo_depth_charge() -> io::Result<()> {
     vfs.add_mount(
         PathBuf::from("/"),
         jail.path().to_path_buf(),
-        MountMode::ReadOnly,
+        AccessMode::ReadOnly,
     );
 
     let mut deep_path = PathBuf::from("/work");
@@ -298,13 +298,13 @@ fn test_vfs_rename_ro_security() -> io::Result<()> {
     vfs.add_mount(
         PathBuf::from("/"),
         jail.path().to_path_buf(),
-        MountMode::ReadOnly,
+        AccessMode::ReadOnly,
     );
     // Target is ALSO in a RO mount
     vfs.add_mount(
         PathBuf::from("/work"),
         work.path().to_path_buf(),
-        MountMode::ReadOnly,
+        AccessMode::ReadOnly,
     );
 
     fs::write(jail.path().join("src.txt"), "hello")?;
@@ -333,7 +333,7 @@ fn test_malicious_jailbreak_parent_dir() -> io::Result<()> {
     vfs.add_mount(
         PathBuf::from("/"),
         jail.path().to_path_buf(),
-        MountMode::ReadOnly,
+        AccessMode::ReadOnly,
     );
 
     // Attempt to escape to host /etc (which exists on most systems)
@@ -360,7 +360,7 @@ fn test_malicious_symlink_wormhole() -> io::Result<()> {
     vfs.add_mount(
         PathBuf::from("/"),
         jail.path().to_path_buf(),
-        MountMode::ReadOnly,
+        AccessMode::ReadOnly,
     );
 
     // Create a symlink on the host that points to an absolute host path (/etc)
@@ -392,7 +392,7 @@ fn test_destructo_symlink_depth_limit() -> io::Result<()> {
     vfs.add_mount(
         PathBuf::from("/"),
         jail.path().to_path_buf(),
-        MountMode::ReadWrite,
+        AccessMode::ReadWrite,
     );
 
     // Create a chain of 41 symlinks: link40 -> link39 -> ... -> link0 -> target

@@ -433,7 +433,9 @@ impl Hypervisor {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tracer::{process_env::ProcessEnvironment, vfs::MountMode, work_state::PathRewrite};
+    use crate::tracer::{
+        process_env::ProcessEnvironment, vfs::AccessMode, work_state::PathRewrite,
+    };
     use std::path::{Path, PathBuf};
 
     /// Tests that PathRewrite correctly records virtualization state.
@@ -506,7 +508,7 @@ mod tests {
         vfs.add_mount(
             PathBuf::from("/work"),
             PathBuf::from("/host/lower"),
-            MountMode::ReadOnly,
+            AccessMode::ReadOnly,
         );
 
         // Test is_path_mount_point - exact match
@@ -532,7 +534,7 @@ mod tests {
         vfs.add_mount(
             PathBuf::from("/work"),
             PathBuf::from("/host/lower"),
-            MountMode::ReadOnly,
+            AccessMode::ReadOnly,
         );
 
         // Path in mount should be virtualized

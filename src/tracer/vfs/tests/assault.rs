@@ -6,8 +6,8 @@ use std::{
 use tempfile::TempDir;
 
 use crate::tracer::vfs::{
-    Intent, Links, MountMode, VFS,
-    mount::{Mount, MountEntry, OverlayLayer},
+    AccessMode, Intent, Links, VFS,
+    mount::{Mount, OverlayLayer},
 };
 
 #[test]
@@ -28,75 +28,69 @@ fn test_deep_mount_stack_shadowing_assault() -> io::Result<()> {
     vfs.add_mount(
         PathBuf::from("/"),
         root_dir.path().to_path_buf(),
-        MountMode::ReadOnly,
+        AccessMode::ReadOnly,
     );
 
     // 2. "/work" Identity RW
     vfs.add_mount(
         PathBuf::from("/work"),
         work1.path().to_path_buf(),
-        MountMode::ReadWrite,
+        AccessMode::ReadWrite,
     );
 
     // 3. "/work" Overlay (Lower1, Upper1) - Shadows Identity RW
-    vfs.mount_stack.mounts.push(MountEntry {
-        mount: Mount::Overlay {
-            mount_point: PathBuf::from("/work"),
-            layers: vec![
-                OverlayLayer::Lower {
-                    path: lower1.path().to_path_buf(),
-                },
-                OverlayLayer::Upper {
-                    path: upper1.path().to_path_buf(),
-                    work: None,
-                },
-            ],
-        },
+    vfs.mount_stack.push_last(Mount::Overlay {
+        mount_point: PathBuf::from("/work"),
+        layers: vec![
+            OverlayLayer::Lower {
+                path: lower1.path().to_path_buf(),
+            },
+            OverlayLayer::Upper {
+                path: upper1.path().to_path_buf(),
+                work: None,
+            },
+        ],
     });
 
     // 4. "/work/sub" Bind RW
     vfs.add_mount(
         PathBuf::from("/work/sub"),
         work_sub.path().to_path_buf(),
-        MountMode::ReadWrite,
+        AccessMode::ReadWrite,
     );
 
     // 5. "/work/sub/nested" Overlay (Lower2, Upper2)
-    vfs.mount_stack.mounts.push(MountEntry {
-        mount: Mount::Overlay {
-            mount_point: PathBuf::from("/work/sub/nested"),
-            layers: vec![
-                OverlayLayer::Lower {
-                    path: lower2.path().to_path_buf(),
-                },
-                OverlayLayer::Upper {
-                    path: upper2.path().to_path_buf(),
-                    work: None,
-                },
-            ],
-        },
+    vfs.mount_stack.push_last(Mount::Overlay {
+        mount_point: PathBuf::from("/work/sub/nested"),
+        layers: vec![
+            OverlayLayer::Lower {
+                path: lower2.path().to_path_buf(),
+            },
+            OverlayLayer::Upper {
+                path: upper2.path().to_path_buf(),
+                work: None,
+            },
+        ],
     });
 
     // 6. "/work" Topmost Overlay (Lower3, Upper3) - Shadows ALL mounts at /work
-    vfs.mount_stack.mounts.push(MountEntry {
-        mount: Mount::Overlay {
-            mount_point: PathBuf::from("/work"),
-            layers: vec![
-                OverlayLayer::Lower {
-                    path: lower3.path().to_path_buf(),
-                },
-                OverlayLayer::Upper {
-                    path: upper3.path().to_path_buf(),
-                    work: None,
-                },
-            ],
-        },
+    vfs.mount_stack.push_last(Mount::Overlay {
+        mount_point: PathBuf::from("/work"),
+        layers: vec![
+            OverlayLayer::Lower {
+                path: lower3.path().to_path_buf(),
+            },
+            OverlayLayer::Upper {
+                path: upper3.path().to_path_buf(),
+                work: None,
+            },
+        ],
     });
 
     // Verify reverse lookup: /work must return the topmost Overlay mount (Lower3,
     // Upper3)
     let active = vfs.find_mount(Path::new("/work")).unwrap();
-    if let Mount::Overlay { layers, .. } = &active.mount {
+    if let Mount::Overlay { layers, .. } = active {
         assert_eq!(layers.len(), 2);
         assert_eq!(layers[0].path(), lower3.path());
         assert_eq!(layers[1].path(), upper3.path());
@@ -134,21 +128,19 @@ fn test_pathological_symlink_maze() -> io::Result<()> {
     vfs.add_mount(
         PathBuf::from("/"),
         root.path().to_path_buf(),
-        MountMode::ReadOnly,
+        AccessMode::ReadOnly,
     );
-    vfs.mount_stack.mounts.push(MountEntry {
-        mount: Mount::Overlay {
-            mount_point: PathBuf::from("/work"),
-            layers: vec![
-                OverlayLayer::Lower {
-                    path: lower.path().to_path_buf(),
-                },
-                OverlayLayer::Upper {
-                    path: upper.path().to_path_buf(),
-                    work: None,
-                },
-            ],
-        },
+    vfs.mount_stack.push_last(Mount::Overlay {
+        mount_point: PathBuf::from("/work"),
+        layers: vec![
+            OverlayLayer::Lower {
+                path: lower.path().to_path_buf(),
+            },
+            OverlayLayer::Upper {
+                path: upper.path().to_path_buf(),
+                work: None,
+            },
+        ],
     });
 
     // Setup symlink maze:
@@ -184,7 +176,7 @@ fn test_symlink_loop_limit_boundary_assault() -> io::Result<()> {
     vfs.add_mount(
         PathBuf::from("/"),
         root.path().to_path_buf(),
-        MountMode::ReadWrite,
+        AccessMode::ReadWrite,
     );
 
     fs::write(root.path().join("target"), "goal")?;
@@ -242,22 +234,20 @@ fn test_rmdir_virtual_opaque_lower_masking_assault() -> io::Result<()> {
     fs::write(upper.path().join("dir/.wh..wh..opq"), "")?;
     fs::write(upper.path().join("dir/active_file.txt"), "active")?;
 
-    vfs.mount_stack.mounts.push(MountEntry {
-        mount: Mount::Overlay {
-            mount_point: PathBuf::from("/work"),
-            layers: vec![
-                OverlayLayer::Lower {
-                    path: lower1.path().to_path_buf(),
-                },
-                OverlayLayer::Lower {
-                    path: lower2.path().to_path_buf(),
-                },
-                OverlayLayer::Upper {
-                    path: upper.path().to_path_buf(),
-                    work: None,
-                },
-            ],
-        },
+    vfs.mount_stack.push_last(Mount::Overlay {
+        mount_point: PathBuf::from("/work"),
+        layers: vec![
+            OverlayLayer::Lower {
+                path: lower1.path().to_path_buf(),
+            },
+            OverlayLayer::Lower {
+                path: lower2.path().to_path_buf(),
+            },
+            OverlayLayer::Upper {
+                path: upper.path().to_path_buf(),
+                work: None,
+            },
+        ],
     });
 
     // 1. rmdir_virtual should fail with ENOTEMPTY because active_file.txt exists
@@ -285,19 +275,17 @@ fn test_rename_cross_layer_symlink_preserves_target() -> io::Result<()> {
     let lower = TempDir::new()?;
     let upper = TempDir::new()?;
 
-    vfs.mount_stack.mounts.push(MountEntry {
-        mount: Mount::Overlay {
-            mount_point: PathBuf::from("/work"),
-            layers: vec![
-                OverlayLayer::Lower {
-                    path: lower.path().to_path_buf(),
-                },
-                OverlayLayer::Upper {
-                    path: upper.path().to_path_buf(),
-                    work: None,
-                },
-            ],
-        },
+    vfs.mount_stack.push_last(Mount::Overlay {
+        mount_point: PathBuf::from("/work"),
+        layers: vec![
+            OverlayLayer::Lower {
+                path: lower.path().to_path_buf(),
+            },
+            OverlayLayer::Upper {
+                path: upper.path().to_path_buf(),
+                work: None,
+            },
+        ],
     });
 
     // Create target file in lower
@@ -346,21 +334,19 @@ fn test_rapid_vfs_resolution_assault() -> io::Result<()> {
     vfs.add_mount(
         PathBuf::from("/"),
         root.path().to_path_buf(),
-        MountMode::ReadOnly,
+        AccessMode::ReadOnly,
     );
-    vfs.mount_stack.mounts.push(MountEntry {
-        mount: Mount::Overlay {
-            mount_point: PathBuf::from("/work"),
-            layers: vec![
-                OverlayLayer::Lower {
-                    path: lower.path().to_path_buf(),
-                },
-                OverlayLayer::Upper {
-                    path: upper.path().to_path_buf(),
-                    work: None,
-                },
-            ],
-        },
+    vfs.mount_stack.push_last(Mount::Overlay {
+        mount_point: PathBuf::from("/work"),
+        layers: vec![
+            OverlayLayer::Lower {
+                path: lower.path().to_path_buf(),
+            },
+            OverlayLayer::Upper {
+                path: upper.path().to_path_buf(),
+                work: None,
+            },
+        ],
     });
 
     for _ in 0..1000 {

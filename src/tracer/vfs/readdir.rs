@@ -127,7 +127,7 @@ impl VFS {
 
         // 2. Overlay injection
         if let Some(entry) = self.find_mount(&guest_path) {
-            let prefix = entry.mount.mount_point();
+            let prefix = entry.mount_point();
             let sub = guest_path.strip_prefix(prefix).unwrap();
 
             // Forward iteration: Lower to Upper.
@@ -196,7 +196,7 @@ impl VFS {
 
         // Virtual mount point appearance
         for m in &self.mount_stack.mounts {
-            if let Ok(rel) = m.mount.mount_point().strip_prefix(&guest_path) {
+            if let Ok(rel) = m.mount_point().strip_prefix(&guest_path) {
                 // Ensure it's a child mount, not the directory itself
                 if !rel.as_os_str().is_empty()
                     && let Some(comp) = rel.components().next()

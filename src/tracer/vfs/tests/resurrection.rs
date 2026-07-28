@@ -26,9 +26,18 @@ fn test_atomic_file_resurrection() {
     File::create(upper.join(".wh.foo")).unwrap();
 
     let mut vfs = VFS::default();
-    vfs.add_mount(PathBuf::from("/"), lower.clone(), MountMode::ReadOnly);
-    vfs.add_mount(PathBuf::from("/"), upper.clone(), MountMode::ReadWrite);
-    vfs.add_mount(PathBuf::from("/"), work.clone(), MountMode::WorkDir);
+    vfs.mount_stack.push_last(Mount::Overlay {
+        mount_point: PathBuf::from("/"),
+        layers: vec![
+            OverlayLayer::Lower {
+                path: lower.clone(),
+            },
+            OverlayLayer::Upper {
+                path: upper.clone(),
+                work: Some(work.clone()),
+            },
+        ],
+    });
 
     // Resolve with Write (should trigger resurrection)
     let res = vfs

@@ -190,7 +190,7 @@ impl VFS {
 
         // Find active mount for source path (self.mounts does not change during rename)
         let source_entry = self.find_mount(source_guest);
-        let source_mount_point = source_entry.map(|e| e.mount.mount_point());
+        let source_mount_point = source_entry.map(|e| e.mount_point());
         let source_layers = source_entry.map(|e| e.resolve_layers());
 
         let source_in_upper = source_layers
@@ -359,7 +359,7 @@ impl VFS {
         // 3. If directory is not opaque, check lower layers for non-whiteout-ed files
         if !is_opaque {
             let rel = guest_path
-                .strip_prefix(mount_entry.mount.mount_point())
+                .strip_prefix(mount_entry.mount_point())
                 .unwrap_or(Path::new(""));
             for layer in layers.iter().filter(|l| l.mode.is_readonly()) {
                 let lower_dir = layer.host.join(rel);
@@ -404,13 +404,11 @@ impl VFS {
 
                 // 1. Check layers inside `best_mount` itself that are below the active upper
                 //    layer
-                if let Mount::Overlay { layers, .. } = &mount_entry.mount
+                if let Mount::Overlay { layers, .. } = mount_entry
                     && let Some(pos) = layers.iter().position(|l| l.path() == best_layer.host)
                 {
                     for layer in &layers[..pos] {
-                        let rel = guest_path
-                            .strip_prefix(mount_entry.mount.mount_point())
-                            .unwrap();
+                        let rel = guest_path.strip_prefix(mount_entry.mount_point()).unwrap();
                         let lower_path = layer.path().join(rel);
                         if lower_path.is_dir() {
                             exists_in_lower = true;
@@ -433,7 +431,7 @@ impl VFS {
                         .position(|m| std::ptr::eq(m, mount_entry));
                     if let Some(pos) = best_pos {
                         for m in &self.mount_stack.mounts[..pos] {
-                            if let Ok(sub) = guest_path.strip_prefix(m.mount.mount_point()) {
+                            if let Ok(sub) = guest_path.strip_prefix(m.mount_point()) {
                                 for layer in m.resolve_layers() {
                                     let lower_path = layer.host.join(sub);
                                     if lower_path.is_dir() {

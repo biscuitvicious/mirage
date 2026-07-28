@@ -31,7 +31,7 @@ fn test_vfs_virtual_appearance() -> io::Result<()> {
     vfs.add_mount(
         PathBuf::from("/work/mount"),
         host_dir.path().to_path_buf(),
-        MountMode::ReadOnly,
+        AccessMode::ReadOnly,
     );
 
     // /work should virtually exist
@@ -71,7 +71,7 @@ fn test_vfs_nested_virtual_ancestor_resolution() -> io::Result<()> {
     vfs.add_mount(
         PathBuf::from("/work/a/b/c"),
         host_dir.path().to_path_buf(),
-        MountMode::ReadOnly,
+        AccessMode::ReadOnly,
     );
 
     // /work/a should be a virtual ancestor (prefix resolution)
@@ -102,7 +102,7 @@ fn test_vfs_nested_virtual_ancestor_resolution() -> io::Result<()> {
     vfs.add_mount(
         PathBuf::from("/"),
         host_root.path().to_path_buf(),
-        MountMode::ReadWrite,
+        AccessMode::ReadWrite,
     );
 
     // Mount something else nested
@@ -110,7 +110,7 @@ fn test_vfs_nested_virtual_ancestor_resolution() -> io::Result<()> {
     vfs.add_mount(
         PathBuf::from("/mount/nested"),
         host_nested.path().to_path_buf(),
-        MountMode::ReadOnly,
+        AccessMode::ReadOnly,
     );
 
     // /mount should be a virtual ancestor even though it's within the "/" mount
@@ -141,7 +141,7 @@ fn test_vfs_relative_mount_normalization() -> io::Result<()> {
     vfs.add_mount(
         guest_abs.clone(),
         host.path().to_path_buf(),
-        MountMode::ReadOnly,
+        AccessMode::ReadOnly,
     );
 
     let res = vfs.resolve(
@@ -167,12 +167,12 @@ fn test_vfs_scenario_mixed_hierarchy() -> io::Result<()> {
     vfs.add_mount(
         PathBuf::from("/work"),
         host_root.path().to_path_buf(),
-        MountMode::ReadOnly,
+        AccessMode::ReadOnly,
     );
     vfs.add_mount(
         PathBuf::from("/work/etc"),
         host_etc.path().to_path_buf(),
-        MountMode::ReadWrite,
+        AccessMode::ReadWrite,
     );
 
     // 1. App should be in /work (RO)
@@ -228,7 +228,7 @@ fn test_vfs_transparent_relative_mount() -> io::Result<()> {
     vfs.add_mount(
         guest_target.clone(),
         host_src.path().to_path_buf(),
-        MountMode::ReadOnly,
+        AccessMode::ReadOnly,
     );
 
     // Guest is at /home/user, does 'ls work'
@@ -268,12 +268,12 @@ fn test_vfs_cli_precedence() -> io::Result<()> {
     vfs.add_mount(
         PathBuf::from("/work"),
         low1.path().to_path_buf(),
-        MountMode::ReadOnly,
+        AccessMode::ReadOnly,
     );
     vfs.add_mount(
         PathBuf::from("/work"),
         low2.path().to_path_buf(),
-        MountMode::ReadOnly,
+        AccessMode::ReadOnly,
     );
 
     let res = vfs.resolve(
@@ -301,12 +301,12 @@ fn test_vfs_relative_symlink_move() -> io::Result<()> {
     vfs.add_mount(
         PathBuf::from("/work"),
         low.path().to_path_buf(),
-        MountMode::ReadOnly,
+        AccessMode::ReadOnly,
     );
     vfs.add_mount(
         PathBuf::from("/work"),
         up.path().to_path_buf(),
-        MountMode::ReadWrite,
+        AccessMode::ReadWrite,
     );
 
     // 1. Create target parent directory first
@@ -346,12 +346,12 @@ fn test_vfs_rename_cross_mount_same_device() -> io::Result<()> {
     vfs.add_mount(
         PathBuf::from("/a"),
         h1.path().to_path_buf(),
-        MountMode::ReadWrite,
+        AccessMode::ReadWrite,
     );
     vfs.add_mount(
         PathBuf::from("/b"),
         h2.path().to_path_buf(),
-        MountMode::ReadWrite,
+        AccessMode::ReadWrite,
     );
 
     let res = vfs.rename(Path::new("/"), Path::new("/a/a.txt"), Path::new("/b/a.txt"));
@@ -367,7 +367,7 @@ fn test_mask_host_path_prefix_safety() {
     vfs.add_mount(
         PathBuf::from("/work"),
         PathBuf::from("/host/work"),
-        MountMode::ReadOnly,
+        AccessMode::ReadOnly,
     );
 
     // Exact match
@@ -395,12 +395,12 @@ fn test_mask_host_path_best_match() {
     vfs.add_mount(
         PathBuf::from("/"),
         PathBuf::from("/host"),
-        MountMode::ReadOnly,
+        AccessMode::ReadOnly,
     );
     vfs.add_mount(
         PathBuf::from("/sub"),
         PathBuf::from("/host/sub"),
-        MountMode::ReadOnly,
+        AccessMode::ReadOnly,
     );
 
     // Should pick /host/sub mapping over /host mapping
@@ -416,12 +416,12 @@ fn test_vfs_mask_host_path_overlapping() {
     vfs.add_mount(
         PathBuf::from("/guest/a"),
         PathBuf::from("/host/a"),
-        MountMode::ReadOnly,
+        AccessMode::ReadOnly,
     );
     vfs.add_mount(
         PathBuf::from("/guest/a/b"),
         PathBuf::from("/host/a/b"),
-        MountMode::ReadOnly,
+        AccessMode::ReadOnly,
     );
 
     // Should pick the longest host prefix
@@ -441,12 +441,12 @@ fn test_mask_host_path_newest_mount_wins() {
     vfs.mount_stack.push_last(Mount::Bind {
         mount_point: "/guest/a".into(),
         path: "/host/a".into(),
-        mode: AccessMode::ReadOnly,
+        mode: Some(AccessMode::ReadOnly),
     });
     vfs.mount_stack.push_last(Mount::Bind {
         mount_point: "/guest/b".into(),
         path: "/host/a".into(),
-        mode: AccessMode::ReadWrite,
+        mode: Some(AccessMode::ReadWrite),
     });
     assert_eq!(
         vfs.mask_host_path(Path::new("/host/a/file")),
@@ -460,19 +460,12 @@ fn test_mask_host_path_shallow_host_shadows_when_pushed_later() {
     vfs.mount_stack.push_last(Mount::Bind {
         mount_point: "/deep".into(),
         path: "/host/a/b".into(),
-        mode: AccessMode::ReadOnly, /* /work/a/b should be a virtual ancestor (stack resolution -
-                                     * within the /work/a/b/c
-                                     * stack) Wait, /work/a/b is NOT within the /work/a/b/c
-                                     * stack. find_mount("/
-                                     * work/a/b") will return None because no mount is a prefix
-                                     * of /work/a/b. So it falls through to
-                                     * is_virtual_ancestor("/work/a/b"),
-                                     * which returns true. */
+        mode: Some(AccessMode::ReadOnly),
     });
     vfs.mount_stack.push_last(Mount::Bind {
         mount_point: "/root".into(),
         path: "/host".into(),
-        mode: AccessMode::ReadOnly,
+        mode: Some(AccessMode::ReadOnly),
     });
     assert_eq!(
         vfs.mask_host_path(Path::new("/host/a/b/file")),
@@ -534,12 +527,12 @@ fn test_vfs_nested_mount_missing_intermediate_dir() -> io::Result<()> {
     vfs.add_mount(
         PathBuf::from("/work"),
         host_work.path().to_path_buf(),
-        MountMode::ReadOnly,
+        AccessMode::ReadOnly,
     );
     vfs.add_mount(
         PathBuf::from("/work/xyz/hello-world"),
         host_nested.path().to_path_buf(),
-        MountMode::ReadOnly,
+        AccessMode::ReadOnly,
     );
 
     // /work/xyz does NOT exist physically, but VFS should logically traverse

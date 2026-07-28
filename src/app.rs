@@ -210,6 +210,7 @@ mod tests {
     use tempfile::tempdir;
 
     use super::*;
+    use crate::tracer::vfs;
 
     #[test]
     fn test_real_world_command_line() {
@@ -257,7 +258,7 @@ mod tests {
             args.mount[0],
             Mount::Identity {
                 mount_point: PathBuf::from("/path"),
-                mode: crate::tracer::vfs::AccessMode::ReadOnly,
+                mode: Some(vfs::AccessMode::ReadOnly),
             }
         );
     }
@@ -271,7 +272,7 @@ mod tests {
             Mount::Bind {
                 mount_point: PathBuf::from("/guest"),
                 path: PathBuf::from("/host"),
-                mode: crate::tracer::vfs::AccessMode::ReadOnly,
+                mode: Some(vfs::AccessMode::ReadOnly),
             }
         );
     }

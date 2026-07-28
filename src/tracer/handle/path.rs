@@ -723,17 +723,19 @@ mod tests {
         tracee::thread::TraceeThread,
         tracer::{
             stats::ProgramStats,
-            vfs::{AccessMode, Mount, MountEntry, VFS},
+            vfs::{AccessMode, Mount, VFS},
         },
     };
     use nix::unistd::Pid;
     use std::{cell::RefCell, path::PathBuf, sync::Arc};
 
-    fn make_test_thread(mounts: Vec<MountEntry>) -> (VFS, TracedThread) {
+    fn make_test_thread(mounts: Vec<Mount>) -> (VFS, TracedThread) {
         #[allow(clippy::arc_with_non_send_sync)]
         let stats = Arc::new(RefCell::new(ProgramStats::default()));
         let mut vfs = VFS::new(Arc::clone(&stats));
-        vfs.mount_stack.mounts = mounts;
+        for m in mounts {
+            vfs.mount_stack.push_last(m);
+        }
         let identity = IdentityConfig::from_host();
         let tracee = TraceeThread::new(Pid::from_raw(1234));
 
@@ -768,14 +770,12 @@ mod tests {
     #[test]
     fn test_resolve_guest_path_dirfd_no_double_conversion() -> Result<()> {
         // Setup a bind mount where host_path is /guest_a
-        let mount_entry = MountEntry {
-            mount: Mount::Bind {
-                mount_point: PathBuf::from("/guest_b"),
-                path: PathBuf::from("/guest_a"),
-                mode: AccessMode::ReadOnly,
-            },
+        let mount = Mount::Bind {
+            mount_point: PathBuf::from("/guest_b"),
+            path: PathBuf::from("/guest_a"),
+            mode: Some(AccessMode::ReadOnly),
         };
-        let (_vfs, thread) = make_test_thread(vec![mount_entry]);
+        let (_vfs, thread) = make_test_thread(vec![mount]);
 
         // Register dirfd 10 pointing to guest path /guest_a/sub
         thread

@@ -4,9 +4,7 @@ pub mod ops;
 pub mod readdir;
 pub mod resolve;
 
-pub use mount::{
-    AccessMode, Mount, MountEntry, MountStack, OverlayLayer, OverlayLayerKind, ResolvedLayer,
-};
+pub use mount::{AccessMode, Mount, MountStack, OverlayLayer, OverlayLayerKind, ResolvedLayer};
 
 #[cfg(test)]
 mod tests;
@@ -65,16 +63,6 @@ impl Intent {
 pub enum Links {
     Follow,
     Remain,
-}
-
-#[derive(Default, Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum MountMode {
-    ReadOnly,
-
-    #[default]
-    ReadWrite,
-
-    WorkDir,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]

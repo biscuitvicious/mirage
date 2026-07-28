@@ -173,7 +173,7 @@ pub(crate) fn resolve_guest_workdir(
             .mount_stack
             .mounts
             .iter()
-            .any(|m| vfs::normalize_path(m.mount.mount_point()) == Path::new("/"));
+            .any(|m| vfs::normalize_path(m.mount_point()) == Path::new("/"));
         if has_root_mount {
             PathBuf::from("/")
         } else {
@@ -1327,7 +1327,7 @@ mod tests {
             Mount::Bind {
                 mount_point: PathBuf::from("/mnt1"),
                 path: host_a.clone(),
-                mode: super::super::vfs::AccessMode::ReadOnly,
+                mode: Some(super::super::vfs::AccessMode::ReadOnly),
             },
             Path::new("/"),
             false,
@@ -1337,7 +1337,7 @@ mod tests {
             Mount::Bind {
                 mount_point: PathBuf::from("/mnt2"),
                 path: host_ab.clone(),
-                mode: super::super::vfs::AccessMode::ReadOnly,
+                mode: Some(super::super::vfs::AccessMode::ReadOnly),
             },
             Path::new("/"),
             false,
@@ -1365,7 +1365,7 @@ mod tests {
             Mount::Bind {
                 mount_point: PathBuf::from("/"),
                 path: jail.clone(),
-                mode: super::super::vfs::AccessMode::ReadOnly,
+                mode: Some(super::super::vfs::AccessMode::ReadOnly),
             },
             Path::new("/"),
             false,
@@ -1391,7 +1391,7 @@ mod tests {
             Mount::Bind {
                 mount_point: PathBuf::from("/mnt1"),
                 path: host_dir.clone(),
-                mode: super::super::vfs::AccessMode::ReadOnly,
+                mode: Some(super::super::vfs::AccessMode::ReadOnly),
             },
             Path::new("/"),
             false,
@@ -1401,7 +1401,7 @@ mod tests {
             Mount::Bind {
                 mount_point: PathBuf::from("/mnt2"),
                 path: host_dir.clone(),
-                mode: super::super::vfs::AccessMode::ReadOnly,
+                mode: Some(super::super::vfs::AccessMode::ReadOnly),
             },
             Path::new("/"),
             false,
@@ -1427,7 +1427,7 @@ mod tests {
             Mount::Bind {
                 mount_point: PathBuf::from("/app"),
                 path: host_dir.clone(),
-                mode: super::super::vfs::AccessMode::ReadWrite,
+                mode: Some(super::super::vfs::AccessMode::ReadWrite),
             },
             Path::new("/"),
             false,

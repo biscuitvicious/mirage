@@ -19,6 +19,7 @@ Do not commit changes without direct instruction. Instead, stop and present a su
 | Directory | Purpose | AGENTS.md |
 |-----------|---------|-----------|
 | `src/tracer/` | Ptrace event loop, syscall handlers, VFS overlay | [src/tracer/AGENTS.md](src/tracer/AGENTS.md) |
+| `src/tracer/vfs/` | Path resolution, mount stack, CoW overlay, readdir | [src/tracer/vfs/AGENTS.md](src/tracer/vfs/AGENTS.md) |
 | `src/tracee/` | Low-level ptrace: registers, memory, architecture abstraction | [src/tracee/AGENTS.md](src/tracee/AGENTS.md) |
 | `test-harness/gauntlet/` | E2E test harness (immutable builder pattern) | [test-harness/gauntlet/AGENTS.md](test-harness/gauntlet/AGENTS.md) |
 | `tests/` | E2E integration tests (CoW, whiteout, threading, stress) | [tests/AGENTS.md](tests/AGENTS.md) |
@@ -51,8 +52,7 @@ src/main.rs → src/app.rs (CLI)
 | `WorkState` | `tracer/work_state.rs` | Per-thread transient state: tracked rewrites, mmap injections, signals. |
 | `TraceeThread` | `tracee/thread.rs` | Low-level: pid, registers, memory, syscall info. |
 | `VFS` | `tracer/vfs/mod.rs` | Path resolution, CoW, readdir. Holds `mount_stack: MountStack`. |
-| `MountStack` | `tracer/vfs/mount.rs` | Encapsulates `Vec<MountEntry>` + ancestor `HashSet`. `push_last`, `remove_last`. |
-| `MountEntry` | `tracer/vfs/mount.rs` | Wraps `mount: Mount` (enum carrying `Identity`, `Bind`, or `Overlay`). |
+| `MountStack` | `tracer/vfs/mount.rs` | Encapsulates `Vec<Mount>` + ancestor `HashSet`. `push_last`, `remove_last`. |
 | `Mount` | `tracer/vfs/mount.rs` | Enum carrying `Identity`, `Bind`, or `Overlay` mount definitions. |
 
 ## Ptrace Invariants
