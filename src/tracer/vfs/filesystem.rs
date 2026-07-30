@@ -81,15 +81,13 @@ pub trait Filesystem: fmt::Debug + Send + Sync {
     /// accumulates planned mutations and virtual-upper state across the
     /// recursive component loop in `VFS::resolve_impl`.
     ///
-    /// The default implementation runs the shared layer-stack resolution
-    /// algorithm (`resolve_layer_stack`) over `self.resolve_layers()`. This
-    /// gives `IdentityFilesystem` and `BindFilesystem` (single-layer stacks)
-    /// and `EmptyFilesystem` (zero-layer stack) the exact same nested-mount,
-    /// whiteout, and CoW handling as `OverlayFilesystem` — matching the
-    /// pre-Phase-10 behavior where every `Mount` variant funneled through one
-    /// `resolve_stack` via `resolve_layers()`. Override only if a filesystem
-    /// needs genuinely different resolution semantics (e.g. a future
-    /// synthetic `/proc`-style filesystem).
+    /// The default implementation runs the overlay layer-stack resolution
+    /// algorithm (`resolve_layer_stack`) over `self.resolve_layers()`.
+    /// `OverlayFilesystem` uses this default; `IdentityFilesystem` and
+    /// `BindFilesystem` override with [`resolve_simple`] (a lighter component
+    /// walk without overlay semantics). `EmptyFilesystem` uses the default
+    /// with its empty layer list, which `resolve_layer_stack` already handles
+    /// (returns the sentinel dir for the mount point, ENOENT for sub-paths).
     fn resolve(
         &self,
         vfs: &VFS,
@@ -177,6 +175,34 @@ impl Filesystem for IdentityFilesystem {
         self.origin.open_anchors(host_cwd);
         Ok(())
     }
+
+    fn resolve(
+        &self,
+        vfs: &VFS,
+        _guest_path: &Path,
+        mount_point: &Path,
+        sub_path: &Path,
+        original_path: &Path,
+        op: Intent,
+        ctx: &mut ResolveContext,
+    ) -> io::Result<ResolutionResult> {
+        // Identity: guest == host, so the host target is the mount point.
+        let host_target = match &self.origin {
+            Mount::Identity { host, .. } => &host.path,
+            _ => unreachable!("IdentityFilesystem must wrap Mount::Identity"),
+        };
+        let writable = self.origin.has_writable_layer();
+        resolve_simple(
+            vfs,
+            host_target,
+            mount_point,
+            sub_path,
+            original_path,
+            op,
+            writable,
+            ctx,
+        )
+    }
 }
 
 // ── BindFilesystem ─────────────────────────────────────────────────────────
@@ -224,6 +250,33 @@ impl Filesystem for BindFilesystem {
         self.origin.canonicalize_host()?;
         self.origin.open_anchors(host_cwd);
         Ok(())
+    }
+
+    fn resolve(
+        &self,
+        vfs: &VFS,
+        _guest_path: &Path,
+        mount_point: &Path,
+        sub_path: &Path,
+        original_path: &Path,
+        op: Intent,
+        ctx: &mut ResolveContext,
+    ) -> io::Result<ResolutionResult> {
+        let host_target = match &self.origin {
+            Mount::Bind { host, .. } => &host.path,
+            _ => unreachable!("BindFilesystem must wrap Mount::Bind"),
+        };
+        let writable = self.origin.has_writable_layer();
+        resolve_simple(
+            vfs,
+            host_target,
+            mount_point,
+            sub_path,
+            original_path,
+            op,
+            writable,
+            ctx,
+        )
     }
 }
 
@@ -795,6 +848,247 @@ pub(super) fn resolve_layer_stack(
             is_mount_transformed: true, // Mount transformation
             file_type: final_file_type,
         })
+    }
+}
+
+// ── Simple (non-overlay) component walk ───────────────────────────────────
+
+/// Resolve a path within a single-host-directory filesystem (Identity or
+/// Bind) by walking the guest sub-path component-by-component against the
+/// host target directory.
+///
+/// Unlike [`resolve_layer_stack`], this does NOT implement overlay semantics
+/// (whiteouts, opaque dirs, lower/upper layer search, CoW copy-up). It only
+/// handles:
+/// - ENOTDIR when an intermediate component is a file (not a directory).
+/// - Nested-mount ancestor detection: when a deeper mount is pushed on top of
+///   this one, intermediate guest prefixes that don't exist on the host but are
+///   ancestors of another mount point are returned as virtual directories.
+/// - mkdir-on-demand for write intents on virtual ancestors.
+/// - Read-only mount enforcement (EROFS for writes on RO mounts).
+///
+/// `host_target` is the single host directory backing this filesystem (the
+/// identity path for `IdentityFilesystem`, the bind target for
+/// `BindFilesystem`). `writable` is whether the mount permits writes.
+pub(super) fn resolve_simple(
+    vfs: &VFS,
+    host_target: &Path,
+    mount_point: &Path,
+    sub_path: &Path,
+    original_path: &Path,
+    op: Intent,
+    writable: bool,
+    ctx: &mut ResolveContext,
+) -> io::Result<ResolutionResult> {
+    let sub_components: Vec<_> = sub_path.components().map(|c| c.as_os_str()).collect();
+
+    // Mount point itself — always resolves to the host target, regardless
+    // of mode. The kernel handles EEXIST for mkdir on existing dirs, etc.
+    if sub_components.is_empty() {
+        return Ok(ResolutionResult {
+            mutations: Vec::new(),
+            guest_path: original_path.to_path_buf(),
+            host_path: host_target.to_path_buf(),
+            suppress_syscall: false,
+            is_virtual: false,
+            is_mount_transformed: true,
+            file_type: None,
+        });
+    }
+
+    // If the host target is a file and we're resolving a sub-path, the
+    // caller is trying to treat a file as a directory — ENOTDIR.
+    if host_target.is_file() {
+        return Err(io::Error::from_raw_os_error(libc::ENOTDIR));
+    }
+
+    let mut current_host = host_target.to_path_buf();
+    let mut current_guest = mount_point.to_path_buf();
+
+    for (i, &comp) in sub_components.iter().enumerate() {
+        let is_last = i == sub_components.len() - 1;
+        current_host.push(comp);
+        current_guest.push(comp);
+
+        match current_host.symlink_metadata() {
+            Ok(meta) => {
+                ctx.fingerprint.record(&current_host);
+                if is_last {
+                    if op.is_write() && !writable {
+                        return Err(io::Error::new(
+                            io::ErrorKind::ReadOnlyFilesystem,
+                            "Read-only mount",
+                        ));
+                    }
+                    return Ok(ResolutionResult {
+                        mutations: Vec::new(),
+                        guest_path: original_path.to_path_buf(),
+                        host_path: current_host,
+                        suppress_syscall: false,
+                        is_virtual: false,
+                        is_mount_transformed: true,
+                        file_type: Some(meta.file_type()),
+                    });
+                }
+                // Intermediate component: must be a dir or symlink to continue.
+                if !meta.is_dir() && !meta.file_type().is_symlink() {
+                    return Err(io::Error::from_raw_os_error(libc::ENOTDIR));
+                }
+            }
+            Err(_) => {
+                // Not found on host — check if it's a virtual ancestor of
+                // another mount point pushed on top of this one.
+                if vfs.is_ancestor_of_mount(&current_guest) {
+                    if is_last {
+                        return handle_virtual_ancestor(
+                            vfs,
+                            &current_guest,
+                            &current_host,
+                            original_path,
+                            op,
+                            writable,
+                            ctx,
+                        );
+                    }
+                    // Not last: continue traversing through the virtual dir.
+                    continue;
+                }
+
+                // Genuinely non-existent path. Allow logical resolution
+                // (return the host path even if it doesn't exist) so the
+                // kernel can return ENOENT, or the handler can create it.
+                if is_last {
+                    if op != Intent::Read && op.is_write() && !writable {
+                        return Err(io::Error::new(
+                            io::ErrorKind::ReadOnlyFilesystem,
+                            "Read-only mount",
+                        ));
+                    }
+                    return Ok(ResolutionResult {
+                        mutations: Vec::new(),
+                        guest_path: original_path.to_path_buf(),
+                        host_path: current_host,
+                        suppress_syscall: false,
+                        is_virtual: false,
+                        is_mount_transformed: true,
+                        file_type: None,
+                    });
+                }
+
+                // Not last and not an ancestor — keep walking so nested
+                // mount detection can fire on deeper components.
+                continue;
+            }
+        }
+    }
+
+    // Reached only if the loop completes without an early return (shouldn't
+    // happen for non-empty sub_components, but guard anyway).
+    Ok(ResolutionResult {
+        mutations: Vec::new(),
+        guest_path: original_path.to_path_buf(),
+        host_path: current_host,
+        suppress_syscall: false,
+        is_virtual: false,
+        is_mount_transformed: true,
+        file_type: None,
+    })
+}
+
+/// Handle resolution of a guest path that is a virtual ancestor of a deeper
+/// mount point (i.e. the path doesn't exist on the host but a child mount is
+/// pushed below it). Shared between [`resolve_simple`] and
+/// [`resolve_layer_stack`].
+///
+/// - Read intent: return a suppressed virtual-directory result.
+/// - Delete intent: EBUSY (cannot remove a mount ancestor).
+/// - Mkdir intent: plan directory creation in the nearest writable parent mount
+///   (mkdir-on-demand).
+/// - Other writes: EBUSY.
+pub(super) fn handle_virtual_ancestor(
+    vfs: &VFS,
+    current_guest: &Path,
+    current_host: &Path,
+    original_path: &Path,
+    op: Intent,
+    _writable: bool,
+    ctx: &mut ResolveContext,
+) -> io::Result<ResolutionResult> {
+    match op {
+        Intent::Read => {
+            if current_host.is_dir() {
+                Ok(ResolutionResult {
+                    mutations: Vec::new(),
+                    guest_path: original_path.to_path_buf(),
+                    host_path: current_host.to_path_buf(),
+                    suppress_syscall: false,
+                    is_virtual: false,
+                    is_mount_transformed: true,
+                    file_type: None,
+                })
+            } else {
+                Ok(ResolutionResult {
+                    mutations: Vec::new(),
+                    guest_path: original_path.to_path_buf(),
+                    host_path: current_host.to_path_buf(),
+                    suppress_syscall: true,
+                    is_virtual: true,
+                    is_mount_transformed: true,
+                    file_type: None,
+                })
+            }
+        }
+
+        Intent::Mkdir if vfs.has_writable_mount_below(current_guest) => {
+            // mkdir-on-demand: find the nearest writable parent mount and plan
+            // a CreateDir in its host path.
+            let parent = vfs
+                .mount_stack
+                .mounts
+                .iter()
+                .rev()
+                .filter_map(|m| {
+                    let mp = m.mount_point();
+                    if current_guest.starts_with(mp) && mp != current_guest {
+                        m.resolve_layers()
+                            .into_iter()
+                            .rfind(|l| l.mode.is_writable())
+                            .map(|l| (m, l))
+                    } else {
+                        None
+                    }
+                })
+                .next();
+
+            if let Some((parent_mount, parent_layer)) = parent {
+                let mp = parent_mount.mount_point();
+                let mount_relative = current_guest.strip_prefix(mp).unwrap_or(Path::new(""));
+                let host_path = parent_layer.host.join(mount_relative);
+
+                if !is_in_upper(&host_path, ctx) {
+                    ctx.mutations.push(VfsMutation::CreateDir {
+                        path: host_path.clone(),
+                        is_opaque: false,
+                    });
+                    ctx.virtual_upper.insert(host_path.clone(), false);
+                }
+
+                Ok(ResolutionResult {
+                    mutations: Vec::new(),
+                    guest_path: original_path.to_path_buf(),
+                    host_path,
+                    suppress_syscall: false,
+                    is_virtual: true,
+                    is_mount_transformed: true,
+                    file_type: None,
+                })
+            } else {
+                Err(io::Error::from_raw_os_error(libc::EBUSY))
+            }
+        }
+
+        // Write, CopyUp, CheckWrite, or Mkdir without a writable parent mount.
+        _ => Err(io::Error::from_raw_os_error(libc::EBUSY)),
     }
 }
 
