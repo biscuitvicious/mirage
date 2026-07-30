@@ -15,16 +15,18 @@ fn test_vfs_delta_root() -> io::Result<()> {
     let delta = TempDir::new()?;
 
     fs::write(jail.path().join("existing.txt"), "jail")?;
-    vfs.add_mount(
-        PathBuf::from("/"),
-        jail.path().to_path_buf(),
-        AccessMode::ReadOnly,
-    );
-    vfs.add_mount(
-        PathBuf::from("/"),
-        delta.path().to_path_buf(),
-        AccessMode::ReadWrite,
-    );
+    vfs.mount_stack.push_last(Mount::Overlay {
+        mount_point: PathBuf::from("/"),
+        layers: vec![
+            OverlayLayer::Lower {
+                path: AnchoredPath::new(jail.path().to_path_buf()),
+            },
+            OverlayLayer::Upper {
+                path: AnchoredPath::new(delta.path().to_path_buf()),
+                work: None,
+            },
+        ],
+    });
 
     // 1. Read existing from jail
     let res = vfs.resolve(
@@ -65,16 +67,16 @@ fn test_vfs_nested_ro_rw() -> io::Result<()> {
     let low = TempDir::new()?;
     let sub = TempDir::new()?;
 
-    vfs.add_mount(
-        PathBuf::from("/work"),
-        low.path().to_path_buf(),
-        AccessMode::ReadOnly,
-    );
-    vfs.add_mount(
-        PathBuf::from("/work/sub"),
-        sub.path().to_path_buf(),
-        AccessMode::ReadWrite,
-    );
+    vfs.mount_stack.push_last(Mount::Bind {
+        mount_point: PathBuf::from("/work"),
+        host: AnchoredPath::new(low.path().to_path_buf()),
+        mode: Some(AccessMode::ReadOnly),
+    });
+    vfs.mount_stack.push_last(Mount::Bind {
+        mount_point: PathBuf::from("/work/sub"),
+        host: AnchoredPath::new(sub.path().to_path_buf()),
+        mode: Some(AccessMode::ReadWrite),
+    });
 
     // 1. Read from RO parent
     let res1 = vfs.resolve(
@@ -116,21 +118,21 @@ fn test_vfs_multi_lower_overlay() -> io::Result<()> {
     fs::write(low1.path().join("f1.txt"), "1")?;
     fs::write(low2.path().join("f2.txt"), "2")?;
 
-    vfs.add_mount(
-        PathBuf::from("/work"),
-        low1.path().to_path_buf(),
-        AccessMode::ReadOnly,
-    );
-    vfs.add_mount(
-        PathBuf::from("/work"),
-        low2.path().to_path_buf(),
-        AccessMode::ReadOnly,
-    );
-    vfs.add_mount(
-        PathBuf::from("/work"),
-        up.path().to_path_buf(),
-        AccessMode::ReadWrite,
-    );
+    vfs.mount_stack.push_last(Mount::Overlay {
+        mount_point: PathBuf::from("/work"),
+        layers: vec![
+            OverlayLayer::Lower {
+                path: AnchoredPath::new(low1.path().to_path_buf()),
+            },
+            OverlayLayer::Lower {
+                path: AnchoredPath::new(low2.path().to_path_buf()),
+            },
+            OverlayLayer::Upper {
+                path: AnchoredPath::new(up.path().to_path_buf()),
+                work: None,
+            },
+        ],
+    });
 
     // Should see both files (low1 has priority if same name, but here distinct)
     let res1 = vfs.resolve(
@@ -203,16 +205,18 @@ fn test_vfs_scenario_whiteout() -> io::Result<()> {
     let up = TempDir::new()?;
 
     fs::write(low.path().join("dead.txt"), "ghost")?;
-    vfs.add_mount(
-        PathBuf::from("/work"),
-        low.path().to_path_buf(),
-        AccessMode::ReadOnly,
-    );
-    vfs.add_mount(
-        PathBuf::from("/work"),
-        up.path().to_path_buf(),
-        AccessMode::ReadWrite,
-    );
+    vfs.mount_stack.push_last(Mount::Overlay {
+        mount_point: PathBuf::from("/work"),
+        layers: vec![
+            OverlayLayer::Lower {
+                path: AnchoredPath::new(low.path().to_path_buf()),
+            },
+            OverlayLayer::Upper {
+                path: AnchoredPath::new(up.path().to_path_buf()),
+                work: None,
+            },
+        ],
+    });
 
     // 1. Delete the file
     let res = vfs.resolve(
@@ -251,16 +255,18 @@ fn test_vfs_atomic_copy_up_no_wk() -> io::Result<()> {
     let up = TempDir::new()?;
 
     fs::write(low.path().join("base.txt"), "data")?;
-    vfs.add_mount(
-        PathBuf::from("/work"),
-        low.path().to_path_buf(),
-        AccessMode::ReadOnly,
-    );
-    vfs.add_mount(
-        PathBuf::from("/work"),
-        up.path().to_path_buf(),
-        AccessMode::ReadWrite,
-    );
+    vfs.mount_stack.push_last(Mount::Overlay {
+        mount_point: PathBuf::from("/work"),
+        layers: vec![
+            OverlayLayer::Lower {
+                path: AnchoredPath::new(low.path().to_path_buf()),
+            },
+            OverlayLayer::Upper {
+                path: AnchoredPath::new(up.path().to_path_buf()),
+                work: None,
+            },
+        ],
+    });
 
     // This should trigger the "sister-file" logic because no 'wk' is mounted
     let res = vfs.resolve(
@@ -287,16 +293,18 @@ fn test_vfs_deep_nested_whiteout() -> io::Result<()> {
     fs::create_dir_all(&deep_path)?;
     fs::write(deep_path.join("file.txt"), "hidden")?;
 
-    vfs.add_mount(
-        PathBuf::from("/work"),
-        low.path().to_path_buf(),
-        AccessMode::ReadOnly,
-    );
-    vfs.add_mount(
-        PathBuf::from("/work"),
-        up.path().to_path_buf(),
-        AccessMode::ReadWrite,
-    );
+    vfs.mount_stack.push_last(Mount::Overlay {
+        mount_point: PathBuf::from("/work"),
+        layers: vec![
+            OverlayLayer::Lower {
+                path: AnchoredPath::new(low.path().to_path_buf()),
+            },
+            OverlayLayer::Upper {
+                path: AnchoredPath::new(up.path().to_path_buf()),
+                work: None,
+            },
+        ],
+    });
 
     // 2. Whiteout the middle directory 'b'
     // This simulates: 'rm -rf /work/a/b'
@@ -339,16 +347,18 @@ fn test_vfs_whiteout_resurrection() -> io::Result<()> {
     let up = TempDir::new()?;
 
     fs::write(low.path().join("ghost.txt"), "I am old")?;
-    vfs.add_mount(
-        PathBuf::from("/work"),
-        low.path().to_path_buf(),
-        AccessMode::ReadOnly,
-    );
-    vfs.add_mount(
-        PathBuf::from("/work"),
-        up.path().to_path_buf(),
-        AccessMode::ReadWrite,
-    );
+    vfs.mount_stack.push_last(Mount::Overlay {
+        mount_point: PathBuf::from("/work"),
+        layers: vec![
+            OverlayLayer::Lower {
+                path: AnchoredPath::new(low.path().to_path_buf()),
+            },
+            OverlayLayer::Upper {
+                path: AnchoredPath::new(up.path().to_path_buf()),
+                work: None,
+            },
+        ],
+    });
 
     // 1. Delete it
     let res_del = vfs.resolve(
@@ -390,16 +400,18 @@ fn test_vfs_recursive_directory_rename() -> io::Result<()> {
     fs::write(src_dir.join("a.txt"), "A")?;
     fs::write(src_dir.join("b.txt"), "B")?;
 
-    vfs.add_mount(
-        PathBuf::from("/work"),
-        low.path().to_path_buf(),
-        AccessMode::ReadOnly,
-    );
-    vfs.add_mount(
-        PathBuf::from("/work"),
-        up.path().to_path_buf(),
-        AccessMode::ReadWrite,
-    );
+    vfs.mount_stack.push_last(Mount::Overlay {
+        mount_point: PathBuf::from("/work"),
+        layers: vec![
+            OverlayLayer::Lower {
+                path: AnchoredPath::new(low.path().to_path_buf()),
+            },
+            OverlayLayer::Upper {
+                path: AnchoredPath::new(up.path().to_path_buf()),
+                work: None,
+            },
+        ],
+    });
 
     // Rename across virtual namespace
     vfs.rename(
@@ -431,16 +443,18 @@ fn test_vfs_opaque_directory_resurrection() -> io::Result<()> {
     fs::create_dir(&lower_dir)?;
     fs::write(lower_dir.join("ghost.txt"), "I should disappear")?;
 
-    vfs.add_mount(
-        PathBuf::from("/work"),
-        low.path().to_path_buf(),
-        AccessMode::ReadOnly,
-    );
-    vfs.add_mount(
-        PathBuf::from("/work"),
-        up.path().to_path_buf(),
-        AccessMode::ReadWrite,
-    );
+    vfs.mount_stack.push_last(Mount::Overlay {
+        mount_point: PathBuf::from("/work"),
+        layers: vec![
+            OverlayLayer::Lower {
+                path: AnchoredPath::new(low.path().to_path_buf()),
+            },
+            OverlayLayer::Upper {
+                path: AnchoredPath::new(up.path().to_path_buf()),
+                work: None,
+            },
+        ],
+    });
 
     // 2. Delete 'dir' (creates whiteout)
     let res_del = vfs.resolve(
@@ -502,16 +516,18 @@ fn test_vfs_readdir_opaque_clearing() -> io::Result<()> {
     fs::write(up.path().join(".wh..wh..opq"), "")?;
     fs::write(up.path().join("file3"), "3")?;
 
-    vfs.add_mount(
-        PathBuf::from("/work"),
-        low.path().to_path_buf(),
-        AccessMode::ReadOnly,
-    );
-    vfs.add_mount(
-        PathBuf::from("/work"),
-        up.path().to_path_buf(),
-        AccessMode::ReadWrite,
-    );
+    vfs.mount_stack.push_last(Mount::Overlay {
+        mount_point: PathBuf::from("/work"),
+        layers: vec![
+            OverlayLayer::Lower {
+                path: AnchoredPath::new(low.path().to_path_buf()),
+            },
+            OverlayLayer::Upper {
+                path: AnchoredPath::new(up.path().to_path_buf()),
+                work: None,
+            },
+        ],
+    });
 
     let entries = vfs.readdir(Path::new("/work"), Path::new("/"))?;
     let names: std::collections::HashSet<_> = entries
@@ -537,16 +553,18 @@ fn test_vfs_resolve_resurrection_file_vs_dir() -> io::Result<()> {
     fs::write(low.path().join("file"), "f")?;
     fs::create_dir(low.path().join("dir"))?;
 
-    vfs.add_mount(
-        PathBuf::from("/work"),
-        low.path().to_path_buf(),
-        AccessMode::ReadOnly,
-    );
-    vfs.add_mount(
-        PathBuf::from("/work"),
-        up.path().to_path_buf(),
-        AccessMode::ReadWrite,
-    );
+    vfs.mount_stack.push_last(Mount::Overlay {
+        mount_point: PathBuf::from("/work"),
+        layers: vec![
+            OverlayLayer::Lower {
+                path: AnchoredPath::new(low.path().to_path_buf()),
+            },
+            OverlayLayer::Upper {
+                path: AnchoredPath::new(up.path().to_path_buf()),
+                work: None,
+            },
+        ],
+    });
 
     // 1. Whiteout the file, then Mkdir it
     let res_del_f = vfs.resolve(
@@ -599,18 +617,18 @@ fn test_vfs_rmdir_virtual_internal_cleanup() -> io::Result<()> {
     let up = TempDir::new()?;
 
     // Add a read-only lower layer with the directory (so whiteout is needed)
-    vfs.add_mount(
-        PathBuf::from("/work"),
-        lo.path().to_path_buf(),
-        AccessMode::ReadOnly,
-    );
-
-    // Add read-only upper layer that will receive modifications
-    vfs.add_mount(
-        PathBuf::from("/work"),
-        up.path().to_path_buf(),
-        AccessMode::ReadWrite,
-    );
+    vfs.mount_stack.push_last(Mount::Overlay {
+        mount_point: PathBuf::from("/work"),
+        layers: vec![
+            OverlayLayer::Lower {
+                path: AnchoredPath::new(lo.path().to_path_buf()),
+            },
+            OverlayLayer::Upper {
+                path: AnchoredPath::new(up.path().to_path_buf()),
+                work: None,
+            },
+        ],
+    });
 
     // Create the directory in the lower layer (so it's shadowed)
     fs::create_dir(lo.path().join("dir"))?;
@@ -636,16 +654,18 @@ fn test_rmdir_virtual_lower_layer_not_empty() -> io::Result<()> {
     let lo = TempDir::new()?;
     let up = TempDir::new()?;
 
-    vfs.add_mount(
-        PathBuf::from("/work"),
-        lo.path().to_path_buf(),
-        AccessMode::ReadOnly,
-    );
-    vfs.add_mount(
-        PathBuf::from("/work"),
-        up.path().to_path_buf(),
-        AccessMode::ReadWrite,
-    );
+    vfs.mount_stack.push_last(Mount::Overlay {
+        mount_point: PathBuf::from("/work"),
+        layers: vec![
+            OverlayLayer::Lower {
+                path: AnchoredPath::new(lo.path().to_path_buf()),
+            },
+            OverlayLayer::Upper {
+                path: AnchoredPath::new(up.path().to_path_buf()),
+                work: None,
+            },
+        ],
+    });
 
     // Create dir in lower containing a real file
     fs::create_dir(lo.path().join("dir"))?;
@@ -682,28 +702,30 @@ fn test_rmdir_virtual_deepest_match() -> io::Result<()> {
     let inner_upper = TempDir::new()?;
 
     // Lower (read-only) mounts - these contain the original directories
-    vfs.add_mount(
-        PathBuf::from("/work"),
-        outer_lower.path().to_path_buf(),
-        AccessMode::ReadOnly,
-    );
-    vfs.add_mount(
-        PathBuf::from("/work/inner"),
-        inner_lower.path().to_path_buf(),
-        AccessMode::ReadOnly,
-    );
-
-    // Upper (read-write) mounts - these receive modifications
-    vfs.add_mount(
-        PathBuf::from("/work"),
-        outer_upper.path().to_path_buf(),
-        AccessMode::ReadWrite,
-    );
-    vfs.add_mount(
-        PathBuf::from("/work/inner"),
-        inner_upper.path().to_path_buf(),
-        AccessMode::ReadWrite,
-    );
+    vfs.mount_stack.push_last(Mount::Overlay {
+        mount_point: PathBuf::from("/work"),
+        layers: vec![
+            OverlayLayer::Lower {
+                path: AnchoredPath::new(outer_lower.path().to_path_buf()),
+            },
+            OverlayLayer::Upper {
+                path: AnchoredPath::new(outer_upper.path().to_path_buf()),
+                work: None,
+            },
+        ],
+    });
+    vfs.mount_stack.push_last(Mount::Overlay {
+        mount_point: PathBuf::from("/work/inner"),
+        layers: vec![
+            OverlayLayer::Lower {
+                path: AnchoredPath::new(inner_lower.path().to_path_buf()),
+            },
+            OverlayLayer::Upper {
+                path: AnchoredPath::new(inner_upper.path().to_path_buf()),
+                work: None,
+            },
+        ],
+    });
 
     // Create target in the inner LOWER mount (so it shadows something)
     let target_guest = Path::new("/work/inner/target");
@@ -736,28 +758,32 @@ fn test_vfs_nested_mounts_deep() -> io::Result<()> {
     let upper2 = TempDir::new()?;
 
     // Mount at /work (overlay)
-    vfs.add_mount(
-        PathBuf::from("/work"),
-        lower1.path().to_path_buf(),
-        AccessMode::ReadOnly,
-    );
-    vfs.add_mount(
-        PathBuf::from("/work"),
-        upper1.path().to_path_buf(),
-        AccessMode::ReadWrite,
-    );
+    vfs.mount_stack.push_last(Mount::Overlay {
+        mount_point: PathBuf::from("/work"),
+        layers: vec![
+            OverlayLayer::Lower {
+                path: AnchoredPath::new(lower1.path().to_path_buf()),
+            },
+            OverlayLayer::Upper {
+                path: AnchoredPath::new(upper1.path().to_path_buf()),
+                work: None,
+            },
+        ],
+    });
 
     // Mount at /work/outer/inner (overlay)
-    vfs.add_mount(
-        PathBuf::from("/work/outer/inner"),
-        lower2.path().to_path_buf(),
-        AccessMode::ReadOnly,
-    );
-    vfs.add_mount(
-        PathBuf::from("/work/outer/inner"),
-        upper2.path().to_path_buf(),
-        AccessMode::ReadWrite,
-    );
+    vfs.mount_stack.push_last(Mount::Overlay {
+        mount_point: PathBuf::from("/work/outer/inner"),
+        layers: vec![
+            OverlayLayer::Lower {
+                path: AnchoredPath::new(lower2.path().to_path_buf()),
+            },
+            OverlayLayer::Upper {
+                path: AnchoredPath::new(upper2.path().to_path_buf()),
+                work: None,
+            },
+        ],
+    });
 
     // Resolve /work/outer/inner/file.txt - should use inner mount
     let res = vfs.resolve(
@@ -802,16 +828,18 @@ fn test_overlay_dir_merge_readdir() -> io::Result<()> {
     let upper_keys = upper.path().join("etc/apk/keys");
     fs::create_dir_all(&upper_keys)?;
 
-    vfs.add_mount(
-        PathBuf::from("/"),
-        lower.path().to_path_buf(),
-        AccessMode::ReadOnly,
-    );
-    vfs.add_mount(
-        PathBuf::from("/"),
-        upper.path().to_path_buf(),
-        AccessMode::ReadWrite,
-    );
+    vfs.mount_stack.push_last(Mount::Overlay {
+        mount_point: PathBuf::from("/"),
+        layers: vec![
+            OverlayLayer::Lower {
+                path: AnchoredPath::new(lower.path().to_path_buf()),
+            },
+            OverlayLayer::Upper {
+                path: AnchoredPath::new(upper.path().to_path_buf()),
+                work: None,
+            },
+        ],
+    });
 
     let keys_guest = Path::new("/etc/apk/keys");
     let cwd = Path::new("/");
@@ -883,16 +911,18 @@ fn test_resolve_missing_intermediate_upper_not_found() -> io::Result<()> {
     fs::create_dir(upper.path().join("a"))?;
     fs::write(upper.path().join("a").join("c"), "bait")?;
 
-    vfs.add_mount(
-        PathBuf::from("/"),
-        lower.path().to_path_buf(),
-        AccessMode::ReadOnly,
-    );
-    vfs.add_mount(
-        PathBuf::from("/"),
-        upper.path().to_path_buf(),
-        AccessMode::ReadWrite,
-    );
+    vfs.mount_stack.push_last(Mount::Overlay {
+        mount_point: PathBuf::from("/"),
+        layers: vec![
+            OverlayLayer::Lower {
+                path: AnchoredPath::new(lower.path().to_path_buf()),
+            },
+            OverlayLayer::Upper {
+                path: AnchoredPath::new(upper.path().to_path_buf()),
+                work: None,
+            },
+        ],
+    });
 
     let res = vfs.resolve(
         Path::new("/a/b/c"),
@@ -917,16 +947,18 @@ fn test_vfs_rename_over_dangling_symlink() -> io::Result<()> {
     let lower = TempDir::new()?;
     let upper = TempDir::new()?;
 
-    vfs.add_mount(
-        PathBuf::from("/work"),
-        lower.path().to_path_buf(),
-        AccessMode::ReadOnly,
-    );
-    vfs.add_mount(
-        PathBuf::from("/work"),
-        upper.path().to_path_buf(),
-        AccessMode::ReadWrite,
-    );
+    vfs.mount_stack.push_last(Mount::Overlay {
+        mount_point: PathBuf::from("/work"),
+        layers: vec![
+            OverlayLayer::Lower {
+                path: AnchoredPath::new(lower.path().to_path_buf()),
+            },
+            OverlayLayer::Upper {
+                path: AnchoredPath::new(upper.path().to_path_buf()),
+                work: None,
+            },
+        ],
+    });
 
     fs::write(lower.path().join("src.txt"), "hello")?;
 
@@ -957,16 +989,18 @@ fn test_vfs_rename_over_symlink_pointing_to_dir() -> io::Result<()> {
     let lower = TempDir::new()?;
     let upper = TempDir::new()?;
 
-    vfs.add_mount(
-        PathBuf::from("/work"),
-        lower.path().to_path_buf(),
-        AccessMode::ReadOnly,
-    );
-    vfs.add_mount(
-        PathBuf::from("/work"),
-        upper.path().to_path_buf(),
-        AccessMode::ReadWrite,
-    );
+    vfs.mount_stack.push_last(Mount::Overlay {
+        mount_point: PathBuf::from("/work"),
+        layers: vec![
+            OverlayLayer::Lower {
+                path: AnchoredPath::new(lower.path().to_path_buf()),
+            },
+            OverlayLayer::Upper {
+                path: AnchoredPath::new(upper.path().to_path_buf()),
+                work: None,
+            },
+        ],
+    });
 
     fs::write(upper.path().join("src.txt"), "data")?;
 
@@ -1007,16 +1041,18 @@ fn test_vfs_rename_dir_over_symlink_pointing_to_dir() -> io::Result<()> {
     let lower = TempDir::new()?;
     let upper = TempDir::new()?;
 
-    vfs.add_mount(
-        PathBuf::from("/work"),
-        lower.path().to_path_buf(),
-        AccessMode::ReadOnly,
-    );
-    vfs.add_mount(
-        PathBuf::from("/work"),
-        upper.path().to_path_buf(),
-        AccessMode::ReadWrite,
-    );
+    vfs.mount_stack.push_last(Mount::Overlay {
+        mount_point: PathBuf::from("/work"),
+        layers: vec![
+            OverlayLayer::Lower {
+                path: AnchoredPath::new(lower.path().to_path_buf()),
+            },
+            OverlayLayer::Upper {
+                path: AnchoredPath::new(upper.path().to_path_buf()),
+                work: None,
+            },
+        ],
+    });
 
     // Create source directory
     let src_dir = upper.path().join("src_dir");
@@ -1050,16 +1086,18 @@ fn test_vfs_rename_over_whiteout() -> io::Result<()> {
     let lower = TempDir::new()?;
     let upper = TempDir::new()?;
 
-    vfs.add_mount(
-        PathBuf::from("/work"),
-        lower.path().to_path_buf(),
-        AccessMode::ReadOnly,
-    );
-    vfs.add_mount(
-        PathBuf::from("/work"),
-        upper.path().to_path_buf(),
-        AccessMode::ReadWrite,
-    );
+    vfs.mount_stack.push_last(Mount::Overlay {
+        mount_point: PathBuf::from("/work"),
+        layers: vec![
+            OverlayLayer::Lower {
+                path: AnchoredPath::new(lower.path().to_path_buf()),
+            },
+            OverlayLayer::Upper {
+                path: AnchoredPath::new(upper.path().to_path_buf()),
+                work: None,
+            },
+        ],
+    });
 
     fs::write(lower.path().join("target.txt"), "old lower content")?;
 
@@ -1171,6 +1209,277 @@ fn test_vfs_rename_dangling_symlink_in_lower_layer_whiteout() -> io::Result<()> 
     // new_target in upper should be a dangling symlink
     let target_meta = fs::symlink_metadata(upper.path().join("new_target"))?;
     assert!(target_meta.file_type().is_symlink());
+
+    Ok(())
+}
+
+// ── File vs directory mount point resolution ──────────────────────────
+
+#[test]
+fn test_overlay_file_layer_sub_path_resolved() -> io::Result<()> {
+    // Lower layer host path is a FILE, upper layer host path is a DIRECTORY.
+    // The topmost existing layer determines mount point type.
+    // With an upper directory, sub-paths should resolve normally.
+    let tmp = TempDir::new()?;
+    let low_file = tmp.path().join("low_file");
+    let up_dir = tmp.path().join("up_dir");
+    fs::write(&low_file, "lower layer is a file")?;
+    fs::create_dir(&up_dir)?;
+
+    let mut vfs = VFS::default();
+    vfs.mount_stack.push_last(Mount::Overlay {
+        mount_point: PathBuf::from("/mnt"),
+        layers: vec![
+            OverlayLayer::Lower {
+                path: AnchoredPath::new(low_file.clone()),
+            },
+            OverlayLayer::Upper {
+                path: AnchoredPath::new(up_dir.clone()),
+                work: None,
+            },
+        ],
+    });
+
+    let res = vfs.resolve(
+        Path::new("/mnt"),
+        Intent::Read,
+        Links::Remain,
+        Path::new("/"),
+    )?;
+    assert_eq!(res.host_path, up_dir, "mount point resolves to upper dir");
+
+    // Sub-paths succeed because the topmost existing layer is a directory
+    let res2 = vfs.resolve(
+        Path::new("/mnt/foo"),
+        Intent::Write,
+        Links::Remain,
+        Path::new("/"),
+    )?;
+    assert_eq!(res2.host_path, up_dir.join("foo"));
+
+    Ok(())
+}
+
+#[test]
+fn test_overlay_file_layer_enotdir() -> io::Result<()> {
+    // Single layer whose host path is a FILE → sub-paths get ENOTDIR.
+    let tmp = TempDir::new()?;
+    let low_file = tmp.path().join("low_file");
+    fs::write(&low_file, "lower layer is a file")?;
+
+    let mut vfs = VFS::default();
+    vfs.mount_stack.push_last(Mount::Overlay {
+        mount_point: PathBuf::from("/mnt"),
+        layers: vec![OverlayLayer::Lower {
+            path: AnchoredPath::new(low_file),
+        }],
+    });
+
+    let res = vfs.resolve(
+        Path::new("/mnt/foo"),
+        Intent::Read,
+        Links::Remain,
+        Path::new("/"),
+    );
+    assert!(res.is_err());
+    assert_eq!(
+        res.unwrap_err().raw_os_error(),
+        Some(libc::ENOTDIR),
+        "sub-path under file mount should get ENOTDIR"
+    );
+
+    Ok(())
+}
+
+#[test]
+fn test_overlay_upper_file_layer_enotdir() -> io::Result<()> {
+    // Lower is a directory, upper is a FILE. Topmost existing layer is
+    // the upper file → sub-paths get ENOTDIR.
+    let tmp = TempDir::new()?;
+    let low_dir = tmp.path().join("low_dir");
+    let up_file = tmp.path().join("up_file");
+    fs::create_dir(&low_dir)?;
+    fs::write(&up_file, "upper layer is a file")?;
+
+    let mut vfs = VFS::default();
+    vfs.mount_stack.push_last(Mount::Overlay {
+        mount_point: PathBuf::from("/mnt"),
+        layers: vec![
+            OverlayLayer::Lower {
+                path: AnchoredPath::new(low_dir),
+            },
+            OverlayLayer::Upper {
+                path: AnchoredPath::new(up_file),
+                work: None,
+            },
+        ],
+    });
+
+    let res = vfs.resolve(
+        Path::new("/mnt/foo"),
+        Intent::Read,
+        Links::Remain,
+        Path::new("/"),
+    );
+    assert!(res.is_err());
+    assert_eq!(
+        res.unwrap_err().raw_os_error(),
+        Some(libc::ENOTDIR),
+        "sub-path under file-in-upper mount should get ENOTDIR"
+    );
+
+    Ok(())
+}
+
+#[test]
+fn test_overlay_whiteout_file_recreated_as_dir() -> io::Result<()> {
+    // File in lower layer → whiteout and recreate as directory in upper.
+    // Resolve the mount point and sub-paths — should work as a directory.
+    let mut vfs = VFS::default();
+    let low = TempDir::new()?;
+    let up = TempDir::new()?;
+
+    fs::write(low.path().join("data"), "lower file")?;
+
+    vfs.mount_stack.push_last(Mount::Overlay {
+        mount_point: PathBuf::from("/work"),
+        layers: vec![
+            OverlayLayer::Lower {
+                path: AnchoredPath::new(low.path().to_path_buf()),
+            },
+            OverlayLayer::Upper {
+                path: AnchoredPath::new(up.path().to_path_buf()),
+                work: None,
+            },
+        ],
+    });
+
+    // Delete the file in the lower layer (creates whiteout in upper)
+    let res_del = vfs.resolve(
+        Path::new("/work/data"),
+        Intent::Delete,
+        Links::Remain,
+        Path::new("/"),
+    )?;
+    vfs.commit(&res_del.mutations)?;
+    assert!(up.path().join(".wh.data").exists());
+
+    // Re-create as a directory
+    let res_mkdir = vfs.resolve(
+        Path::new("/work/data"),
+        Intent::Mkdir,
+        Links::Remain,
+        Path::new("/"),
+    )?;
+    vfs.commit(&res_mkdir.mutations)?;
+    assert!(up.path().join("data").is_dir());
+    assert!(!up.path().join(".wh.data").exists());
+
+    // Now resolve sub-paths under the recreated directory
+    let res_sub = vfs.resolve(
+        Path::new("/work/data/child"),
+        Intent::Write,
+        Links::Remain,
+        Path::new("/"),
+    )?;
+    assert_eq!(
+        res_sub.host_path,
+        up.path().join("data").join("child"),
+        "sub-path under resurrected dir resolves to upper"
+    );
+
+    Ok(())
+}
+
+#[test]
+fn test_overlay_whiteout_file_not_recreated() -> io::Result<()> {
+    // File in lower layer → whiteout, NOT recreated in upper.
+    // Sub-paths should get ENOENT (path is hidden).
+    let mut vfs = VFS::default();
+    let low = TempDir::new()?;
+    let up = TempDir::new()?;
+
+    fs::write(low.path().join("data"), "lower file")?;
+
+    vfs.mount_stack.push_last(Mount::Overlay {
+        mount_point: PathBuf::from("/work"),
+        layers: vec![
+            OverlayLayer::Lower {
+                path: AnchoredPath::new(low.path().to_path_buf()),
+            },
+            OverlayLayer::Upper {
+                path: AnchoredPath::new(up.path().to_path_buf()),
+                work: None,
+            },
+        ],
+    });
+
+    let res_del = vfs.resolve(
+        Path::new("/work/data"),
+        Intent::Delete,
+        Links::Remain,
+        Path::new("/"),
+    )?;
+    vfs.commit(&res_del.mutations)?;
+    assert!(up.path().join(".wh.data").exists());
+
+    // The file is hidden (whiteouted) but not recreated. Accessing
+    // sub-paths under the old file path should fail.
+    // Here "data" was a file, so /work/data/subpath implies "data" is
+    // a directory — which it's not. But since "data" is whiteouted,
+    // it doesn't exist at all, so we get ENOENT (not ENOTDIR).
+    let res_sub = vfs.resolve(
+        Path::new("/work/data/child"),
+        Intent::Read,
+        Links::Remain,
+        Path::new("/"),
+    );
+    assert!(res_sub.is_err());
+    assert_eq!(
+        res_sub.unwrap_err().kind(),
+        io::ErrorKind::NotFound,
+        "whiteouted file sub-path gets ENOENT, not ENOTDIR"
+    );
+
+    Ok(())
+}
+
+#[test]
+fn test_overlay_dir_in_lower_file_in_upper_enotdir() -> io::Result<()> {
+    // Directory in lower, file in upper at the mount point. Since upper
+    // shadows, the mount point appears as a file. Sub-paths get ENOTDIR.
+    let tmp = TempDir::new()?;
+    let low_path = tmp.path().join("lower_dir");
+    let up_path = tmp.path().join("upper_file");
+    fs::create_dir(&low_path)?;
+    fs::write(&up_path, "now it's a file")?;
+
+    let mut vfs = VFS::default();
+    vfs.mount_stack.push_last(Mount::Overlay {
+        mount_point: PathBuf::from("/mnt"),
+        layers: vec![
+            OverlayLayer::Lower {
+                path: AnchoredPath::new(low_path),
+            },
+            OverlayLayer::Upper {
+                path: AnchoredPath::new(up_path),
+                work: None,
+            },
+        ],
+    });
+
+    let res = vfs.resolve(
+        Path::new("/mnt/child"),
+        Intent::Read,
+        Links::Remain,
+        Path::new("/"),
+    );
+    assert!(res.is_err());
+    assert_eq!(
+        res.unwrap_err().raw_os_error(),
+        Some(libc::ENOTDIR),
+        "file in upper shadowing dir in lower → ENOTDIR"
+    );
 
     Ok(())
 }

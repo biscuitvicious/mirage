@@ -19,9 +19,11 @@ use std::{
 
 use tracing::{debug, trace};
 
+use std::collections::{HashMap, HashSet};
+
 use super::{
-    Intent, ResolutionResult, VFS, VfsMutation,
-    mount::{Mount, ResolvedLayer},
+    DirEntry, Intent, ResolutionResult, VFS, VfsMutation, WH_WH_OPQ,
+    mount::{Mount, OverlayLayer},
     resolve::{EMPTY_MOUNT_DIR, ResolveContext, is_in_upper, is_opaque_in_upper},
     wh_path,
 };
@@ -50,10 +52,6 @@ pub trait Filesystem: fmt::Debug + Send + Sync {
     /// Returns `true` if this filesystem has at least one writable layer.
     fn has_writable_layer(&self) -> bool;
 
-    /// Resolves the layers of this filesystem into zero-copy [`ResolvedLayer`]
-    /// views.
-    fn resolve_layers(&self) -> Vec<ResolvedLayer<'_>>;
-
     /// Formats this filesystem as an `OsString` for display or serialization.
     ///
     /// For origin-backed filesystems this delegates to `Mount::to_os_string`,
@@ -80,26 +78,98 @@ pub trait Filesystem: fmt::Debug + Send + Sync {
     /// caller originally requested (preserved for result reporting). `ctx`
     /// accumulates planned mutations and virtual-upper state across the
     /// recursive component loop in `VFS::resolve_impl`.
-    ///
-    /// The default implementation runs the overlay layer-stack resolution
-    /// algorithm (`resolve_layer_stack`) over `self.resolve_layers()`.
-    /// `OverlayFilesystem` uses this default; `IdentityFilesystem` and
-    /// `BindFilesystem` override with [`resolve_simple`] (a lighter component
-    /// walk without overlay semantics). `EmptyFilesystem` uses the default
-    /// with its empty layer list, which `resolve_layer_stack` already handles
-    /// (returns the sentinel dir for the mount point, ENOENT for sub-paths).
     fn resolve(
         &self,
         vfs: &VFS,
-        _guest_path: &Path,
+        guest_path: &Path,
         mount_point: &Path,
         sub_path: &Path,
         original_path: &Path,
         op: Intent,
         ctx: &mut ResolveContext,
-    ) -> io::Result<ResolutionResult> {
-        let layers = self.resolve_layers();
-        resolve_layer_stack(vfs, &layers, mount_point, sub_path, original_path, op, ctx)
+    ) -> io::Result<ResolutionResult>;
+
+    // ── Mkdir-on-demand ──────────────────────────────────────────────────
+
+    /// Returns the host path of the writable layer for the given guest
+    /// sub-path, if this filesystem is writable.
+    ///
+    /// `sub_path` is relative to `mount_point()`. For Identity/Bind this is
+    /// `host_target.join(sub_path)` when writable, `None` when read-only.
+    /// For Overlay this is `upper_host.join(sub_path)` when an upper layer
+    /// exists.
+    fn writable_host_for(&self, sub_path: &Path) -> Option<PathBuf>;
+
+    // ── readdir overlay injection ───────────────────────────────────────
+
+    /// Merge this filesystem's layer entries into the readdir result.
+    ///
+    /// `sub_path` is relative to `mount_point()`. `entries` and `whiteouts`
+    /// are the accumulators from previous layers / host readdir. `get_inode`
+    /// maps `(dev, ino)` to a stable guest inode.
+    ///
+    /// Default: no-op (host readdir already covers Identity/Bind).
+    fn inject_readdir(
+        &self,
+        sub_path: &Path,
+        entries: &mut HashMap<OsString, DirEntry>,
+        whiteouts: &mut HashSet<OsString>,
+        get_inode: &dyn Fn(u64, u64) -> u64,
+    ) {
+        let _ = (sub_path, entries, whiteouts, get_inode);
+    }
+
+    // ── rmdir_virtual lower-layer checks ────────────────────────────────
+
+    /// Returns `true` if any read-only (lower) layer of this filesystem
+    /// contains a directory at `sub_path` (relative to `mount_point()`).
+    ///
+    /// Default: `false` (no lower layers).
+    fn lower_dir_exists(&self, sub_path: &Path) -> bool {
+        let _ = sub_path;
+        false
+    }
+
+    /// Returns `true` if any read-only (lower) layer of this filesystem
+    /// contains a directory at `sub_path` that has an entry named `entry_name`
+    /// which is NOT covered by a whiteout in `unwhiteouted`.
+    ///
+    /// `unwhiteouted` is the set of byte-sequences of names that have whiteouts
+    /// in the upper layer (so they're hidden). We check if any lower layer has
+    /// a non-whiteouted entry.
+    ///
+    /// Default: `false` (no lower layers).
+    fn lower_has_unwhiteouted_entry(
+        &self,
+        sub_path: &Path,
+        unwhiteouted: &HashSet<Vec<u8>>,
+    ) -> bool {
+        let _ = (sub_path, unwhiteouted);
+        false
+    }
+
+    // ── rename whiteout planning ────────────────────────────────────────
+
+    /// If renaming a file away from this filesystem requires creating a
+    /// whiteout (because it existed in a lower layer), return the host path
+    /// where the whiteout file should be created.
+    ///
+    /// `sub_path` is the path relative to `mount_point()`.
+    /// `source_host` is the resolved host path of the source file.
+    ///
+    /// Default: `None` (no whiteout needed — no lower layers to shadow).
+    fn whiteout_host_for_rename(&self, sub_path: &Path, source_host: &Path) -> Option<PathBuf> {
+        let _ = (sub_path, source_host);
+        None
+    }
+
+    /// Returns `true` if `sub_path` (relative to `mount_point()`) exists as a
+    /// directory in any layer (read-only or read-write) of this filesystem.
+    ///
+    /// Default: `false`.
+    fn dir_exists_at(&self, sub_path: &Path) -> bool {
+        let _ = sub_path;
+        false
     }
 }
 
@@ -158,10 +228,6 @@ impl Filesystem for IdentityFilesystem {
         self.origin.has_writable_layer()
     }
 
-    fn resolve_layers(&self) -> Vec<ResolvedLayer<'_>> {
-        self.origin.resolve_layers()
-    }
-
     fn to_os_string(&self) -> OsString {
         self.origin.to_os_string()
     }
@@ -203,6 +269,18 @@ impl Filesystem for IdentityFilesystem {
             ctx,
         )
     }
+
+    fn writable_host_for(&self, sub_path: &Path) -> Option<PathBuf> {
+        if !self.origin.has_writable_layer() {
+            return None;
+        }
+        // Identity: guest == host, so host target == mount point.
+        Some(self.mount_point().join(sub_path))
+    }
+
+    fn dir_exists_at(&self, sub_path: &Path) -> bool {
+        self.mount_point().join(sub_path).is_dir()
+    }
 }
 
 // ── BindFilesystem ─────────────────────────────────────────────────────────
@@ -232,10 +310,6 @@ impl Filesystem for BindFilesystem {
 
     fn has_writable_layer(&self) -> bool {
         self.origin.has_writable_layer()
-    }
-
-    fn resolve_layers(&self) -> Vec<ResolvedLayer<'_>> {
-        self.origin.resolve_layers()
     }
 
     fn to_os_string(&self) -> OsString {
@@ -278,6 +352,24 @@ impl Filesystem for BindFilesystem {
             ctx,
         )
     }
+
+    fn writable_host_for(&self, sub_path: &Path) -> Option<PathBuf> {
+        let host_target = match &self.origin {
+            Mount::Bind { host, .. } => &host.path,
+            _ => unreachable!("BindFilesystem must wrap Mount::Bind"),
+        };
+        if !self.origin.has_writable_layer() {
+            return None;
+        }
+        Some(host_target.join(sub_path))
+    }
+
+    fn dir_exists_at(&self, sub_path: &Path) -> bool {
+        match &self.origin {
+            Mount::Bind { host, .. } => host.path.join(sub_path).is_dir(),
+            _ => unreachable!(),
+        }
+    }
 }
 
 // ── OverlayFilesystem ──────────────────────────────────────────────────────
@@ -310,10 +402,6 @@ impl Filesystem for OverlayFilesystem {
         self.origin.has_writable_layer()
     }
 
-    fn resolve_layers(&self) -> Vec<ResolvedLayer<'_>> {
-        self.origin.resolve_layers()
-    }
-
     fn to_os_string(&self) -> OsString {
         self.origin.to_os_string()
     }
@@ -327,40 +415,213 @@ impl Filesystem for OverlayFilesystem {
         self.origin.open_anchors(host_cwd);
         Ok(())
     }
+
+    fn resolve(
+        &self,
+        vfs: &VFS,
+        _guest_path: &Path,
+        mount_point: &Path,
+        sub_path: &Path,
+        original_path: &Path,
+        op: Intent,
+        ctx: &mut ResolveContext,
+    ) -> io::Result<ResolutionResult> {
+        let layers = match &self.origin {
+            Mount::Overlay { layers, .. } => layers,
+            _ => unreachable!(),
+        };
+        resolve_layer_stack(vfs, layers, mount_point, sub_path, original_path, op, ctx)
+    }
+
+    fn writable_host_for(&self, sub_path: &Path) -> Option<PathBuf> {
+        match &self.origin {
+            Mount::Overlay { layers, .. } => {
+                let upper = layers
+                    .iter()
+                    .rfind(|l| matches!(l, OverlayLayer::Upper { .. }))?;
+                Some(upper.path().join(sub_path))
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    fn inject_readdir(
+        &self,
+        sub_path: &Path,
+        entries: &mut HashMap<OsString, DirEntry>,
+        whiteouts: &mut HashSet<OsString>,
+        get_inode: &dyn Fn(u64, u64) -> u64,
+    ) {
+        use std::os::unix::ffi::OsStrExt;
+        let layers = match &self.origin {
+            Mount::Overlay { layers, .. } => layers,
+            _ => unreachable!(),
+        };
+        for layer in layers {
+            let layer_path = layer.path().join(sub_path);
+            if let Ok(dir) = std::fs::read_dir(&layer_path) {
+                let entry_dir_path = layer_path.clone();
+                if layer_path.join(WH_WH_OPQ).exists() {
+                    entries.retain(|name, _| name == "." || name == "..");
+                    whiteouts.clear();
+                }
+
+                for entry in dir.flatten() {
+                    let name = entry.file_name();
+                    let name_bytes = name.as_bytes();
+                    if name_bytes == WH_WH_OPQ.as_bytes() || name_bytes.starts_with(b".mirage_") {
+                        continue;
+                    }
+
+                    if name_bytes.starts_with(b".wh.") {
+                        let target = std::ffi::OsStr::from_bytes(&name_bytes[4..]).to_os_string();
+                        entries.remove(&target);
+                        whiteouts.insert(target);
+                    } else {
+                        let target = name.clone();
+                        whiteouts.remove(&target);
+
+                        let ft = entry.file_type().ok();
+                        let d_type = if ft.map(|f| f.is_dir()).unwrap_or(false) {
+                            4
+                        } else {
+                            8
+                        };
+                        let meta = entry.metadata().ok();
+                        let host_dev = meta.as_ref().map(|m| m.dev()).unwrap_or(0);
+                        let host_ino = meta.as_ref().map(|m| m.ino()).unwrap_or(0);
+                        let guest_ino = if host_dev == 0 && host_ino == 0 {
+                            super::VFS::fnv1a_hash(target.as_bytes())
+                        } else {
+                            get_inode(host_dev, host_ino)
+                        };
+
+                        entries.insert(
+                            target.clone(),
+                            DirEntry {
+                                name: target,
+                                d_type,
+                                host_dev,
+                                host_ino,
+                                guest_ino,
+                                host_path: entry_dir_path.join(&name),
+                            },
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    fn lower_dir_exists(&self, sub_path: &Path) -> bool {
+        match &self.origin {
+            Mount::Overlay { layers, .. } => layers
+                .iter()
+                .filter(|l| matches!(l, OverlayLayer::Lower { .. }))
+                .any(|l| l.path().join(sub_path).is_dir()),
+            _ => unreachable!(),
+        }
+    }
+
+    fn lower_has_unwhiteouted_entry(
+        &self,
+        sub_path: &Path,
+        unwhiteouted: &HashSet<Vec<u8>>,
+    ) -> bool {
+        use std::os::unix::ffi::OsStrExt;
+        let layers = match &self.origin {
+            Mount::Overlay { layers, .. } => layers,
+            _ => unreachable!(),
+        };
+        for layer in layers
+            .iter()
+            .filter(|l| matches!(l, OverlayLayer::Lower { .. }))
+        {
+            let lower_dir = layer.path().join(sub_path);
+            if lower_dir.is_dir()
+                && let Ok(dir) = std::fs::read_dir(&lower_dir) {
+                    for entry in dir.flatten() {
+                        let name = entry.file_name();
+                        let name_bytes = name.as_bytes();
+                        if name_bytes == b"." || name_bytes == b".." {
+                            continue;
+                        }
+                        if !unwhiteouted.contains(name_bytes) {
+                            return true;
+                        }
+                    }
+                }
+        }
+        false
+    }
+
+    fn whiteout_host_for_rename(&self, sub_path: &Path, _source_host: &Path) -> Option<PathBuf> {
+        let layers = match &self.origin {
+            Mount::Overlay { layers, .. } => layers,
+            _ => unreachable!(),
+        };
+        let ro_match = layers.iter().rposition(|l| {
+            matches!(l, OverlayLayer::Lower { .. })
+                && l.path().join(sub_path).symlink_metadata().is_ok()
+        })?;
+
+        let up = layers[ro_match + 1..]
+            .iter()
+            .find(|l| matches!(l, OverlayLayer::Upper { .. }))?;
+
+        let upper_host = up.path().join(sub_path);
+        let parent = upper_host.parent()?;
+        let name = upper_host.file_name()?;
+        Some(wh_path(parent, name))
+    }
+
+    fn dir_exists_at(&self, sub_path: &Path) -> bool {
+        match &self.origin {
+            Mount::Overlay { layers, .. } => {
+                layers.iter().any(|l| l.path().join(sub_path).is_dir())
+            }
+            _ => unreachable!(),
+        }
+    }
 }
 
 /// Implements the core OverlayFS behavior: searching from top (RW) to
 /// bottom (RO) layers, respecting whiteouts (`.wh.prefix`), and handling
 /// Copy-On-Write (CoW) for modifications.
 ///
-/// Shared by all `Filesystem` impls via the default `Filesystem::resolve`
-/// implementation — `layers` is the result of `self.resolve_layers()`, which
-/// for `IdentityFilesystem`/`BindFilesystem` is a single-element slice and
-/// for `EmptyFilesystem` is empty (both handled by existing branches below).
+/// Operates on the raw `OverlayLayer` vector from a `Mount::Overlay`.
 pub(super) fn resolve_layer_stack(
     vfs: &VFS,
-    layers: &[ResolvedLayer],
+    layers: &[OverlayLayer],
     mount_point: &Path,
     sub_path: &Path,
     original_path: &Path,
     op: Intent,
     ctx: &mut ResolveContext,
 ) -> io::Result<ResolutionResult> {
-    if let Some(first_layer) = layers.first()
-        && first_layer.host.is_file()
-        && !sub_path.as_os_str().is_empty()
+    // Check the topmost layer where the mount point path exists. If it's a
+    // file, sub-paths fail with ENOTDIR. Lower-layer files that have been
+    // whiteouted and replaced by a directory in the upper layer are fine.
+    if !sub_path.as_os_str().is_empty()
+        && let Some(top) = layers.iter().rfind(|l| l.path().exists())
+        && top.path().is_file()
     {
         return Err(io::Error::from_raw_os_error(libc::ENOTDIR));
     }
 
     let sub_components: Vec<_> = sub_path.components().map(|c| c.as_os_str()).collect();
     if sub_components.is_empty() {
-        let path = if let Some(up) = layers.iter().rfind(|l| l.mode.is_writable()) {
-            up.host.to_path_buf()
-        } else if let Some(low) = layers.iter().rfind(|l| l.mode.is_readonly()) {
-            low.host.to_path_buf()
+        let path = if let Some(up) = layers
+            .iter()
+            .rfind(|l| matches!(l, OverlayLayer::Upper { .. }))
+        {
+            up.path().to_path_buf()
+        } else if let Some(low) = layers
+            .iter()
+            .rfind(|l| matches!(l, OverlayLayer::Lower { .. }))
+        {
+            low.path().to_path_buf()
         } else {
-            // Empty overlay — mount point exists as an empty, unwritable dir
             EMPTY_MOUNT_DIR.clone()
         };
         return Ok(ResolutionResult {
@@ -374,7 +635,6 @@ pub(super) fn resolve_layer_stack(
         });
     }
 
-    // Empty overlay with components beyond the mount point — path doesn't exist
     if layers.is_empty() {
         return Err(if op != Intent::Read && op.is_write() {
             io::Error::new(io::ErrorKind::ReadOnlyFilesystem, "No writable layer")
@@ -383,28 +643,36 @@ pub(super) fn resolve_layer_stack(
         });
     }
 
-    let uppers: Vec<&ResolvedLayer<'_>> = layers.iter().filter(|l| l.mode.is_writable()).collect();
-    let lowers: Vec<&ResolvedLayer<'_>> = layers.iter().filter(|l| l.mode.is_readonly()).collect();
+    let uppers: Vec<&OverlayLayer> = layers
+        .iter()
+        .filter(|l| matches!(l, OverlayLayer::Upper { .. }))
+        .collect();
+    let lowers: Vec<&OverlayLayer> = layers
+        .iter()
+        .filter(|l| matches!(l, OverlayLayer::Lower { .. }))
+        .collect();
 
-    debug!(?uppers, ?lowers, "Mount stack for resolution");
+    debug!(
+        "Mount stack for resolution: {} uppers, {} lowers",
+        uppers.len(),
+        lowers.len()
+    );
 
-    let upper = uppers.last().cloned();
+    let upper = uppers.last().copied();
 
     let mut current_upper_dir = if let Some(up) = &upper {
-        up.host.to_path_buf()
+        up.path().to_path_buf()
     } else {
         PathBuf::new()
     };
 
     let mut current_top = if let Some(up) = upper {
-        up.host.to_path_buf()
+        up.path().to_path_buf()
     } else {
-        // If no RW layer, use the topmost RO layer to track the path.
-        // This ensures we return a valid host path even if the file doesn't exist.
         lowers
             .last()
             .expect("Mount stack must have at least one layer")
-            .host
+            .path()
             .to_path_buf()
     };
     let mut is_in_lower = false;
@@ -468,7 +736,7 @@ pub(super) fn resolve_layer_stack(
         if !is_resurrection && !lower_blocked {
             for low in lowers.iter().rev() {
                 let sub = PathBuf::from_iter(&sub_components[..i + 1]);
-                let candidate = low.host.join(&sub);
+                let candidate = low.path().join(&sub);
                 trace!(?candidate, "Checking lower layer");
                 if let Ok(meta) = candidate.symlink_metadata() {
                     next_lower = candidate.clone();
@@ -574,9 +842,9 @@ pub(super) fn resolve_layer_stack(
                         // pushed mount whose guest_path is a prefix of
                         // current_guest_path) and compute host path relative to it.
                         if vfs.has_writable_mount_below(&current_guest_path)
-                            && let Some((parent_mount, parent_layer)) = vfs
+                            && let Some(host_path) = vfs
                                 .mount_stack
-                                .mounts
+                                .filesystems
                                 .iter()
                                 .rev()
                                 .filter_map(|m| {
@@ -584,21 +852,16 @@ pub(super) fn resolve_layer_stack(
                                     if current_guest_path.starts_with(mp)
                                         && mp != current_guest_path
                                     {
-                                        m.resolve_layers()
-                                            .into_iter()
-                                            .rfind(|l| l.mode.is_writable())
-                                            .map(|l| (m, l))
+                                        let mount_relative = current_guest_path
+                                            .strip_prefix(mp)
+                                            .unwrap_or(Path::new(""));
+                                        m.writable_host_for(mount_relative)
                                     } else {
                                         None
                                     }
                                 })
                                 .next()
                         {
-                            let mp = parent_mount.mount_point();
-                            let mount_relative =
-                                current_guest_path.strip_prefix(mp).unwrap_or(Path::new(""));
-                            let host_path = parent_layer.host.join(mount_relative);
-
                             // Plan directory creation instead of doing it immediately
                             if !is_in_upper(&host_path, ctx) {
                                 ctx.mutations.push(VfsMutation::CreateDir {
@@ -668,14 +931,13 @@ pub(super) fn resolve_layer_stack(
     if is_in_lower {
         let target_low = layers
             .iter()
-            .filter(|l| l.mode.is_readonly())
-            .rfind(|l| found_lower_path.starts_with(l.host));
+            .filter(|l| matches!(l, OverlayLayer::Lower { .. }))
+            .rfind(|l| found_lower_path.starts_with(l.path()));
         let active_upper = target_low.and_then(|low| {
-            let start_idx = layers.iter().position(|l| l.host == low.host)?;
+            let start_idx = layers.iter().position(|l| l.path() == low.path())?;
             layers[start_idx..]
                 .iter()
-                .find(|l| l.mode.is_writable())
-                .cloned()
+                .find(|l| matches!(l, OverlayLayer::Upper { .. }))
         });
 
         if op == Intent::Write
@@ -692,7 +954,7 @@ pub(super) fn resolve_layer_stack(
 
             let up = active_upper.unwrap();
             let rel = original_path.strip_prefix(mount_point).unwrap();
-            let target_upper_path = up.host.join(rel);
+            let target_upper_path = up.path().join(rel);
 
             if op == Intent::CheckWrite {
                 let path = if !found_lower_path.as_os_str().is_empty() {
@@ -713,7 +975,6 @@ pub(super) fn resolve_layer_stack(
 
             if let Some(meta) = &found_lower_path_meta {
                 if meta.is_dir() {
-                    // Plan atomic mkdir
                     if !is_in_upper(&target_upper_path, ctx) {
                         ctx.mutations.push(VfsMutation::CreateDir {
                             path: target_upper_path.clone(),
@@ -722,7 +983,6 @@ pub(super) fn resolve_layer_stack(
                         ctx.virtual_upper.insert(target_upper_path.clone(), false);
                     }
                 } else {
-                    // Plan file or symlink copy-up
                     ctx.mutations.push(VfsMutation::CopyUp {
                         from: found_lower_path,
                         to: target_upper_path.clone(),
@@ -732,14 +992,13 @@ pub(super) fn resolve_layer_stack(
                 }
             }
 
-            // For CopyUp, we are done. For others, we proceed to host syscall.
             Ok(ResolutionResult {
                 mutations: Vec::new(),
                 guest_path: original_path.to_path_buf(),
                 host_path: target_upper_path,
                 suppress_syscall: op == Intent::CopyUp,
                 is_virtual: false,
-                is_mount_transformed: true, // Mount transformation
+                is_mount_transformed: true,
                 file_type: final_file_type
                     .or_else(|| found_lower_path_meta.as_ref().map(|m| m.file_type())),
             })
@@ -753,13 +1012,12 @@ pub(super) fn resolve_layer_stack(
 
             let up = active_upper.unwrap();
             let rel = original_path.strip_prefix(mount_point).unwrap();
-            let target_upper_path = up.host.join(rel);
+            let target_upper_path = up.path().join(rel);
             let filename = current_guest_path.file_name().unwrap();
             let upper_parent = target_upper_path
                 .parent()
                 .expect("Upper target must have parent");
 
-            // Ensure parent exists in plan
             if !is_in_upper(upper_parent, ctx) {
                 ctx.mutations.push(VfsMutation::CreateDir {
                     path: upper_parent.to_path_buf(),
@@ -776,9 +1034,9 @@ pub(super) fn resolve_layer_stack(
                 mutations: Vec::new(),
                 guest_path: original_path.to_path_buf(),
                 host_path: target_upper_path,
-                suppress_syscall: true, // MUST suppress because host path is in RO layer
+                suppress_syscall: true,
                 is_virtual: false,
-                is_mount_transformed: true, // Mount transformation
+                is_mount_transformed: true,
                 file_type: final_file_type,
             })
         } else {
@@ -788,12 +1046,11 @@ pub(super) fn resolve_layer_stack(
                 host_path: found_lower_path,
                 suppress_syscall: false,
                 is_virtual: false,
-                is_mount_transformed: true, // Mount transformation
+                is_mount_transformed: true,
                 file_type: final_file_type,
             })
         }
     } else {
-        // Path is fully in upper (or doesn't exist in lower).
         if op == Intent::Read && !current_top.exists() && vfs.is_ancestor_of_mount(original_path) {
             return Ok(ResolutionResult {
                 mutations: Vec::new(),
@@ -824,11 +1081,11 @@ pub(super) fn resolve_layer_stack(
             // Check if it shadows any lower layer
             if !found_lower_path.as_os_str().is_empty()
                 && let Some(upper_prefix) = upper
-                && let Ok(stripped) = current_top.strip_prefix(upper_prefix.host)
+                && let Ok(stripped) = current_top.strip_prefix(upper_prefix.path())
                 && lowers
                     .iter()
                     .rev()
-                    .any(|lower_mount| lower_mount.host.join(stripped).exists())
+                    .any(|lower_mount| lower_mount.path().join(stripped).exists())
                 && let Some(parent) = current_top.parent()
                 && let Some(filename) = current_top.file_name()
             {
@@ -1044,27 +1301,22 @@ pub(super) fn handle_virtual_ancestor(
             // a CreateDir in its host path.
             let parent = vfs
                 .mount_stack
-                .mounts
+                .filesystems
                 .iter()
                 .rev()
                 .filter_map(|m| {
                     let mp = m.mount_point();
                     if current_guest.starts_with(mp) && mp != current_guest {
-                        m.resolve_layers()
-                            .into_iter()
-                            .rfind(|l| l.mode.is_writable())
-                            .map(|l| (m, l))
+                        let mount_relative =
+                            current_guest.strip_prefix(mp).unwrap_or(Path::new(""));
+                        m.writable_host_for(mount_relative)
                     } else {
                         None
                     }
                 })
                 .next();
 
-            if let Some((parent_mount, parent_layer)) = parent {
-                let mp = parent_mount.mount_point();
-                let mount_relative = current_guest.strip_prefix(mp).unwrap_or(Path::new(""));
-                let host_path = parent_layer.host.join(mount_relative);
-
+            if let Some(host_path) = parent {
                 if !is_in_upper(&host_path, ctx) {
                     ctx.mutations.push(VfsMutation::CreateDir {
                         path: host_path.clone(),
@@ -1123,12 +1375,7 @@ impl Filesystem for EmptyFilesystem {
         false
     }
 
-    fn resolve_layers(&self) -> Vec<ResolvedLayer<'_>> {
-        vec![]
-    }
-
     fn to_os_string(&self) -> OsString {
-        // No canonical Mount representation; emit a synthetic form.
         let mut s = OsString::from(self.mount_point.as_os_str());
         s.push(":empty");
         s
@@ -1136,5 +1383,39 @@ impl Filesystem for EmptyFilesystem {
 
     fn prepare(&mut self, _host_cwd: &Path, _mkdir: bool) -> io::Result<()> {
         Ok(())
+    }
+
+    fn writable_host_for(&self, _sub_path: &Path) -> Option<PathBuf> {
+        None
+    }
+
+    fn resolve(
+        &self,
+        _vfs: &VFS,
+        _guest_path: &Path,
+        _mount_point: &Path,
+        sub_path: &Path,
+        original_path: &Path,
+        op: Intent,
+        _ctx: &mut ResolveContext,
+    ) -> io::Result<ResolutionResult> {
+        let sub_components: Vec<_> = sub_path.components().collect();
+        if sub_components.is_empty() {
+            return Ok(ResolutionResult {
+                mutations: Vec::new(),
+                guest_path: original_path.to_path_buf(),
+                host_path: EMPTY_MOUNT_DIR.clone(),
+                suppress_syscall: false,
+                is_virtual: false,
+                is_mount_transformed: true,
+                file_type: None,
+            });
+        }
+        // Empty — no layers, sub-paths don't exist
+        Err(if op != Intent::Read && op.is_write() {
+            io::Error::new(io::ErrorKind::ReadOnlyFilesystem, "No writable layer")
+        } else {
+            io::Error::new(io::ErrorKind::NotFound, "path not found in empty mount")
+        })
     }
 }

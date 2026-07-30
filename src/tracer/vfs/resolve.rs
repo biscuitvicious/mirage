@@ -384,28 +384,22 @@ impl VFS {
             // For writes, "mkdir on demand": create ancestor directories in the host
             if self.has_writable_mount_below(guest_path) {
                 // Find the most recently pushed writable mount below this ancestor
-                let best_layer = self.mount_stack.mounts.iter().rev().find_map(|m| {
+                let best = self.mount_stack.filesystems.iter().rev().find_map(|m| {
                     let mp = m.mount_point();
-                    if mp.starts_with(guest_path) {
-                        m.resolve_layers()
-                            .into_iter()
-                            .rfind(|l| l.mode.is_writable())
+                    if mp.starts_with(guest_path) && mp != guest_path {
+                        let mount_relative = mp.strip_prefix(guest_path).unwrap();
+                        let host_root = m.writable_host_for(Path::new(""))?;
+                        let host_ancestor = Self::strip_suffix_path(&host_root, mount_relative);
+                        let target_relative = original_path
+                            .strip_prefix(guest_path)
+                            .unwrap_or(std::path::Path::new(""));
+                        Some(host_ancestor.join(target_relative))
                     } else {
                         None
                     }
                 });
 
-                if let Some(layer) = best_layer {
-                    // Compute the host path for the virtual ancestor write
-                    // If mount is at /guest/a/b mapping to /host/x/b,
-                    // then /guest/a maps to /host/x, and /guest/a/file maps to /host/x/file
-                    let mount_relative = layer.guest.strip_prefix(guest_path).unwrap();
-                    let host_ancestor = Self::strip_suffix_path(layer.host, mount_relative);
-                    let target_relative = original_path
-                        .strip_prefix(guest_path)
-                        .unwrap_or(std::path::Path::new(""));
-                    let host_path = host_ancestor.join(target_relative);
-
+                if let Some(host_path) = best {
                     // Plan directory creation instead of doing it immediately
                     if !is_in_upper(&host_path, ctx) {
                         ctx.mutations.push(super::VfsMutation::CreateDir {
@@ -461,27 +455,26 @@ impl VFS {
             "try_mask_host_path: checking against mounts"
         );
 
-        for m in self.mount_stack.mounts.iter().rev() {
-            let layers = m.resolve_layers();
-            for layer in &layers {
-                let Ok(relative_path) = normalized_host.strip_prefix(layer.host) else {
-                    continue;
-                };
+        for m in self.mount_stack.filesystems.iter().rev() {
+            let mount = match m.origin() {
+                Some(mo) => mo,
+                None => continue,
+            };
+            let Some(candidate_guest) = mount.try_unmap_host_path(&normalized_host) else {
+                continue;
+            };
 
-                let candidate_guest = super::normalize_path(layer.guest.join(relative_path));
-
-                // Double-resolve validation: verify candidate_guest resolves through VFS
-                // back to a host path residing within any layer of this mount.
-                if let Ok(res) = self.resolve(
-                    &candidate_guest,
-                    super::Intent::Read,
-                    super::Links::Remain,
-                    Path::new("/"),
-                ) && layers.iter().any(|l| {
-                    res.host_path.starts_with(l.host) || normalized_host.starts_with(&res.host_path)
-                }) {
-                    return Some(candidate_guest);
-                }
+            // Double-resolve validation: verify candidate_guest resolves through VFS
+            // back to a host path matching the same mount.
+            if let Ok(res) = self.resolve(
+                &candidate_guest,
+                super::Intent::Read,
+                super::Links::Remain,
+                Path::new("/"),
+            ) && (mount.try_unmap_host_path(&res.host_path).is_some()
+                || normalized_host.starts_with(&res.host_path))
+            {
+                return Some(candidate_guest);
             }
         }
 
@@ -494,5 +487,30 @@ impl VFS {
         let normalized_host = super::normalize_path(&host_path);
         self.try_mask_host_path(&host_path)
             .unwrap_or(normalized_host)
+    }
+
+    /// Resolve the guest working directory from a host path and optional
+    /// `--workdir` argument.
+    pub fn resolve_guest_workdir(&self, host_cwd: &Path, work_dir_arg: Option<&OsStr>) -> PathBuf {
+        let snapped_cwd = if let Some(guest) = self.try_mask_host_path(host_cwd) {
+            guest
+        } else {
+            let has_root_mount = self
+                .mount_stack
+                .filesystems
+                .iter()
+                .any(|m| super::normalize_path(m.mount_point()) == Path::new("/"));
+            if has_root_mount {
+                PathBuf::from("/")
+            } else {
+                host_cwd.to_path_buf()
+            }
+        };
+
+        super::normalize_path(
+            work_dir_arg
+                .map(|w| snapped_cwd.join(w))
+                .unwrap_or(snapped_cwd),
+        )
     }
 }

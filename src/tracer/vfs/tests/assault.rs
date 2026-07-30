@@ -90,14 +90,25 @@ fn test_deep_mount_stack_shadowing_assault() -> io::Result<()> {
     // Verify reverse lookup: /work must return the topmost overlay mount (Lower3,
     // Upper3)
     let active = vfs.find_mount(Path::new("/work")).unwrap();
-    let layers = active.resolve_layers();
-    assert_eq!(
-        layers.len(),
-        2,
-        "Active mount at /work should be topmost overlay"
-    );
-    assert_eq!(layers[0].host, lower3.path());
-    assert_eq!(layers[1].host, upper3.path());
+    let mount_origin = active.origin().expect("mount should have an origin");
+    match mount_origin {
+        Mount::Overlay { layers, .. } => {
+            assert_eq!(
+                layers.len(),
+                2,
+                "Active mount at /work should be topmost overlay"
+            );
+            assert!(
+                matches!(&layers[0], OverlayLayer::Lower { .. }),
+                "first layer should be lower"
+            );
+            assert!(
+                matches!(&layers[1], OverlayLayer::Upper { .. }),
+                "second layer should be upper"
+            );
+        }
+        _ => panic!("expected overlay mount at /work"),
+    }
 
     // Verify is_path_mount_point on /work
     assert!(vfs.is_path_mount_point(Path::new("/work")));

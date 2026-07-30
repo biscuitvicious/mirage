@@ -1,6 +1,6 @@
 use std::{
     collections::HashMap,
-    ffi::{OsStr, OsString},
+    ffi::OsString,
     io,
     os::unix::{ffi::OsStrExt, fs::MetadataExt},
     path::{Path, PathBuf},
@@ -12,7 +12,7 @@ use util::{
     mem::word_align,
 };
 
-use super::{DirEntry, Intent, Links, ReaddirSession, ReaddirSessionKey, VFS, WH_WH_OPQ};
+use super::{DirEntry, Intent, Links, ReaddirSession, ReaddirSessionKey, VFS};
 
 impl VFS {
     pub fn get_guest_inode(&self, host_dev: u64, host_ino: u64) -> u64 {
@@ -125,77 +125,16 @@ impl VFS {
             }
         }
 
-        // 2. Overlay injection
+        // 2. Overlay injection — delegate to the filesystem's own layer-walking logic
         if let Some(entry) = self.find_mount(&guest_path) {
             let prefix = entry.mount_point();
             let sub = guest_path.strip_prefix(prefix).unwrap();
-
-            // Forward iteration: Lower to Upper.
-            // Later layers override earlier ones (OverlayFS behavior).
-            let layers = entry.resolve_layers();
-            for layer in layers {
-                let layer_path = layer.host.join(sub);
-                if let Ok(dir) = std::fs::read_dir(&layer_path) {
-                    let entry_dir_path = layer_path.clone();
-                    // Check for opaque marker in THIS layer
-                    if layer_path.join(WH_WH_OPQ).exists() {
-                        // If opaque, clear previous entries from lower layers/host
-                        entries.retain(|name, _| name == "." || name == "..");
-                        whiteouts.clear();
-                    }
-
-                    for entry in dir.flatten() {
-                        let name = entry.file_name();
-                        let name_bytes = name.as_bytes();
-                        if name_bytes == WH_WH_OPQ.as_bytes() || name_bytes.starts_with(b".mirage_")
-                        {
-                            continue;
-                        } // Hide marker and internal files from output
-
-                        if name_bytes.starts_with(b".wh.") {
-                            let target = OsStr::from_bytes(&name_bytes[4..]).to_os_string();
-                            entries.remove(&target);
-                            whiteouts.insert(target);
-                        } else {
-                            let target = name.clone();
-                            // A real file in a higher layer resurrects a whiteout from a lower one
-                            whiteouts.remove(&target);
-
-                            let ft = entry.file_type().ok();
-                            let d_type = if ft.map(|f| f.is_dir()).unwrap_or(false) {
-                                4
-                            } else {
-                                8
-                            };
-                            let meta = entry.metadata().ok();
-                            let host_dev = meta.as_ref().map(|m| m.dev()).unwrap_or(0);
-                            let host_ino = meta.as_ref().map(|m| m.ino()).unwrap_or(0);
-                            let guest_ino = if host_dev == 0 && host_ino == 0 {
-                                // Dummy inode for virtual entries: stable across calls
-                                Self::fnv1a_hash(target.as_bytes())
-                            } else {
-                                self.get_guest_inode(host_dev, host_ino)
-                            };
-
-                            entries.insert(
-                                target.clone(),
-                                DirEntry {
-                                    name: target,
-                                    d_type,
-                                    host_dev,
-                                    host_ino,
-                                    guest_ino,
-                                    host_path: entry_dir_path.join(&name),
-                                },
-                            );
-                        }
-                    }
-                }
-            }
+            let get_inode = |dev: u64, ino: u64| self.get_guest_inode(dev, ino);
+            entry.inject_readdir(sub, &mut entries, &mut whiteouts, &get_inode);
         }
 
         // Virtual mount point appearance
-        for m in &self.mount_stack.mounts {
+        for m in &self.mount_stack.filesystems {
             if let Ok(rel) = m.mount_point().strip_prefix(&guest_path) {
                 // Ensure it's a child mount, not the directory itself
                 if !rel.as_os_str().is_empty()

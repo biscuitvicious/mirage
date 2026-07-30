@@ -8,7 +8,7 @@ pub mod resolve;
 pub use filesystem::{
     BindFilesystem, EmptyFilesystem, Filesystem, IdentityFilesystem, OverlayFilesystem,
 };
-pub use mount::{AccessMode, Mount, MountStack, OverlayLayer, OverlayLayerKind, ResolvedLayer};
+pub use mount::{AccessMode, AnchoredPath, Mount, MountStack, OverlayLayer, OverlayLayerKind};
 
 #[cfg(test)]
 mod tests;

@@ -434,7 +434,9 @@ impl Hypervisor {
 mod tests {
     use super::*;
     use crate::tracer::{
-        process_env::ProcessEnvironment, vfs::AccessMode, work_state::PathRewrite,
+        process_env::ProcessEnvironment,
+        vfs::{AccessMode, AnchoredPath, Mount},
+        work_state::PathRewrite,
     };
     use std::path::{Path, PathBuf};
 
@@ -505,11 +507,11 @@ mod tests {
     fn test_mount_point_detection() {
         // Create a minimal VFS with a mount
         let mut vfs = VFS::default();
-        vfs.add_mount(
-            PathBuf::from("/work"),
-            PathBuf::from("/host/lower"),
-            AccessMode::ReadOnly,
-        );
+        vfs.mount_stack.push_last(Mount::Bind {
+            mount_point: PathBuf::from("/work"),
+            host: AnchoredPath::new(PathBuf::from("/host/lower")),
+            mode: Some(AccessMode::ReadOnly),
+        });
 
         // Test is_path_mount_point - exact match
         assert!(
@@ -531,11 +533,11 @@ mod tests {
     fn test_transparent_vs_virtualized_paths() {
         // Create a VFS with a mount
         let mut vfs = VFS::default();
-        vfs.add_mount(
-            PathBuf::from("/work"),
-            PathBuf::from("/host/lower"),
-            AccessMode::ReadOnly,
-        );
+        vfs.mount_stack.push_last(Mount::Bind {
+            mount_point: PathBuf::from("/work"),
+            host: AnchoredPath::new(PathBuf::from("/host/lower")),
+            mode: Some(AccessMode::ReadOnly),
+        });
 
         // Path in mount should be virtualized
         let in_mount = PathBuf::from("/work/dir");

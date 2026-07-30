@@ -801,52 +801,6 @@ impl fmt::Display for Mount {
     }
 }
 
-/// A zero-copy resolved view of a single filesystem layer, borrowing path
-/// references for high-performance lookup and translation operations.
-#[derive(Clone, Debug)]
-pub struct ResolvedLayer<'a> {
-    /// Guest mount point path prefix.
-    pub guest: &'a Path,
-    /// Host target path prefix where the physical files are located.
-    pub host: &'a Path,
-    /// Access permissions of this resolved layer.
-    pub mode: AccessMode,
-    /// Host work directory path, if this is a writable upper layer of an
-    /// overlay.
-    pub work: Option<&'a Path>,
-    /// Host anchor file handle pointing to `host` directory.
-    pub anchor: Option<&'a Arc<fs::File>>,
-    /// Host workdir anchor handle, if this is a writable upper layer.
-    pub work_anchor: Option<&'a Arc<fs::File>>,
-}
-
-impl<'a> ResolvedLayer<'a> {
-    /// Validates that `self.host` still refers to the same host inode/device
-    /// pinned in `self.anchor`.
-    pub fn validate_anchor(&self) -> io::Result<()> {
-        let Some(anchor) = self.anchor else {
-            return Ok(());
-        };
-        let anchor_meta = anchor.metadata()?;
-        let current_meta = fs::symlink_metadata(self.host)?;
-        if anchor_meta.dev() == current_meta.dev() && anchor_meta.ino() == current_meta.ino() {
-            Ok(())
-        } else {
-            Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                format!(
-                    "TOCTOU violation: host path {:?} inode changed (expected dev={}, ino={}, got dev={}, ino={})",
-                    self.host,
-                    anchor_meta.dev(),
-                    anchor_meta.ino(),
-                    current_meta.dev(),
-                    current_meta.ino(),
-                ),
-            ))
-        }
-    }
-}
-
 /// Encapsulates the ordered mount stack and ancestor cache.
 ///
 /// Mounts are stored in insertion order (oldest first). The most recently
@@ -854,14 +808,14 @@ impl<'a> ResolvedLayer<'a> {
 /// invariant that powers reverse-first-match lookups (Phase 4).
 #[derive(Clone, Debug)]
 pub struct MountStack {
-    pub(crate) mounts: Vec<Box<dyn Filesystem>>,
+    pub(crate) filesystems: Vec<Box<dyn Filesystem>>,
     pub(crate) ancestors: HashSet<PathBuf>,
 }
 
 impl MountStack {
     pub fn new() -> Self {
         Self {
-            mounts: Vec::new(),
+            filesystems: Vec::new(),
             ancestors: HashSet::new(),
         }
     }
@@ -879,7 +833,7 @@ impl MountStack {
         let fs = fs.into();
         let mount_point = fs.mount_point().to_path_buf();
         debug!(?mount_point, "MountStack::push_last");
-        self.mounts.push(fs);
+        self.filesystems.push(fs);
         insert_ancestors(&mut self.ancestors, &mount_point);
     }
 
@@ -892,10 +846,10 @@ impl MountStack {
     /// The caller is responsible for clearing any external resolution caches.
     pub fn remove_last(&mut self, guest_mount_point: &Path) -> Option<Box<dyn Filesystem>> {
         let pos = self
-            .mounts
+            .filesystems
             .iter()
             .rposition(|fs| fs.mount_point() == guest_mount_point)?;
-        let removed = self.mounts.remove(pos);
+        let removed = self.filesystems.remove(pos);
         self.rebuild_ancestors();
         Some(removed)
     }
@@ -903,21 +857,21 @@ impl MountStack {
     /// Rebuild the ancestor cache from all current mount points.
     fn rebuild_ancestors(&mut self) {
         self.ancestors.clear();
-        for fs in &self.mounts {
+        for fs in &self.filesystems {
             insert_ancestors(&mut self.ancestors, fs.mount_point());
         }
     }
 
     pub fn iter(&self) -> impl Iterator<Item = &Box<dyn Filesystem>> {
-        self.mounts.iter()
+        self.filesystems.iter()
     }
 
     pub fn len(&self) -> usize {
-        self.mounts.len()
+        self.filesystems.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.mounts.is_empty()
+        self.filesystems.is_empty()
     }
 }
 
@@ -937,8 +891,6 @@ fn insert_ancestors(ancestors: &mut HashSet<PathBuf>, mount_point: &Path) {
 
 impl Mount {
     /// Returns true if any layer in this mount is writable.
-    /// Avoids allocating a `Vec` — use this in hot paths instead of
-    /// `resolve_layers().iter().any(...)`.
     pub fn has_writable_layer(&self) -> bool {
         match self {
             Mount::Identity { mode, .. } | Mount::Bind { mode, .. } => {
@@ -950,49 +902,33 @@ impl Mount {
         }
     }
 
-    pub fn resolve_layers(&self) -> Vec<ResolvedLayer<'_>> {
+    /// Try to map a host path back to a guest path through this mount's layers.
+    pub fn try_unmap_host_path(&self, host_path: &Path) -> Option<PathBuf> {
         match self {
-            Mount::Identity {
-                mount_point,
-                mode,
-                host,
-            } => vec![ResolvedLayer {
-                guest: mount_point.as_path(),
-                host: host.as_ref(),
-                mode: mode.unwrap_or(AccessMode::ReadWrite),
-                work: None,
-                anchor: host.anchor(),
-                work_anchor: None,
-            }],
+            Mount::Identity { mount_point, .. } => {
+                // Identity: guest == host
+                host_path
+                    .strip_prefix(mount_point)
+                    .ok()
+                    .map(|_| host_path.to_path_buf())
+            }
             Mount::Bind {
-                mount_point,
-                host,
-                mode,
-            } => vec![ResolvedLayer {
-                guest: mount_point.as_path(),
-                host: host.as_ref(),
-                mode: mode.unwrap_or(AccessMode::ReadWrite),
-                work: None,
-                anchor: host.anchor(),
-                work_anchor: None,
-            }],
+                mount_point, host, ..
+            } => host_path
+                .strip_prefix(host.as_ref())
+                .ok()
+                .map(|suffix| super::normalize_path(mount_point.join(suffix))),
             Mount::Overlay {
                 mount_point,
                 layers,
-            } => layers
-                .iter()
-                .map(|layer| ResolvedLayer {
-                    guest: mount_point.as_path(),
-                    host: layer.path(),
-                    mode: match layer.kind() {
-                        OverlayLayerKind::Upper => AccessMode::ReadWrite,
-                        OverlayLayerKind::Lower => AccessMode::ReadOnly,
-                    },
-                    work: layer.work(),
-                    anchor: layer.anchor(),
-                    work_anchor: layer.work_anchor(),
-                })
-                .collect(),
+            } => {
+                for layer in layers.iter().rev() {
+                    if let Ok(suffix) = host_path.strip_prefix(layer.path()) {
+                        return Some(super::normalize_path(mount_point.join(suffix)));
+                    }
+                }
+                None
+            }
         }
     }
 }
@@ -1011,25 +947,42 @@ impl VFS {
         // Check for existing mount at this guest path.
         if let Some(pos) = self
             .mount_stack
-            .mounts
+            .filesystems
             .iter()
             .position(|fs| fs.mount_point() == normalized_guest)
         {
             // Remove the existing filesystem and extract its layers.
-            let existing = self.mount_stack.mounts.remove(pos);
-            let mut layers: Vec<OverlayLayer> = existing
-                .resolve_layers()
-                .into_iter()
-                .map(|rl| match rl.mode {
-                    AccessMode::ReadOnly => OverlayLayer::Lower {
-                        path: AnchoredPath::new(rl.host.to_path_buf()),
-                    },
-                    AccessMode::ReadWrite => OverlayLayer::Upper {
-                        path: AnchoredPath::new(rl.host.to_path_buf()),
-                        work: rl.work.map(|w| AnchoredPath::new(w.to_path_buf())),
-                    },
-                })
-                .collect();
+            let existing = self.mount_stack.filesystems.remove(pos);
+            let mut layers: Vec<OverlayLayer> = match existing.origin() {
+                Some(Mount::Identity { host, mode, .. }) => {
+                    let ro = mode.unwrap_or(AccessMode::ReadWrite).is_readonly();
+                    vec![if ro {
+                        OverlayLayer::Lower {
+                            path: AnchoredPath::new(host.path.clone()),
+                        }
+                    } else {
+                        OverlayLayer::Upper {
+                            path: AnchoredPath::new(host.path.clone()),
+                            work: None,
+                        }
+                    }]
+                }
+                Some(Mount::Bind { host, mode, .. }) => {
+                    let ro = mode.unwrap_or(AccessMode::ReadWrite).is_readonly();
+                    vec![if ro {
+                        OverlayLayer::Lower {
+                            path: AnchoredPath::new(host.path.clone()),
+                        }
+                    } else {
+                        OverlayLayer::Upper {
+                            path: AnchoredPath::new(host.path.clone()),
+                            work: None,
+                        }
+                    }]
+                }
+                Some(Mount::Overlay { layers, .. }) => layers.clone(),
+                None => Vec::new(),
+            };
 
             // Add the new layer.
             layers.push(match mode {
@@ -1110,46 +1063,12 @@ impl VFS {
 
     /// Resolve a relative mount point against the guest CWD derived from
     /// `host_cwd` through the existing VFS.
-    ///
-    /// Algorithm:
-    /// 1. Walk existing mounts in reverse (most recent first) looking for one
-    ///    whose host path is a prefix of `host_cwd`.
-    /// 2. Compute guest CWD = mount.guest + suffix.
-    /// 3. Verify by resolving the computed guest CWD through VFS — it must
-    ///    resolve back to the same mount. If it resolves to a different mount,
-    ///    the path is shadowed and unreachable.
-    /// 4. Return guest CWD + raw mount point.
     fn resolve_relative_mount_point(&self, raw: &Path, host_cwd: &Path) -> io::Result<PathBuf> {
-        for fs in self.mount_stack.mounts.iter().rev() {
-            for layer in fs.resolve_layers() {
-                if host_cwd.starts_with(layer.host) {
-                    let suffix = host_cwd.strip_prefix(layer.host).unwrap();
-                    let guest_cwd = super::normalize_path(layer.guest.join(suffix));
-                    // Verify: guest_cwd must resolve through VFS to this mount.
-                    if let Ok(r) = self.resolve(
-                        &guest_cwd,
-                        super::Intent::Read,
-                        super::Links::Remain,
-                        &guest_cwd,
-                    ) && r.host_path.starts_with(layer.host)
-                    {
-                        return Ok(super::normalize_path(guest_cwd.join(raw)));
-                    }
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        format!(
-                            "Cannot resolve relative mount point '{}': path under host '{}' \
-                             is unreachable from the current mount stack. \
-                             Use an absolute mount point to disambiguate.",
-                            raw.display(),
-                            layer.host.display(),
-                        ),
-                    ));
-                }
-            }
+        if let Some(guest_cwd) = self.try_mask_host_path(host_cwd) {
+            Ok(super::normalize_path(guest_cwd.join(raw)))
+        } else {
+            Ok(super::normalize_path(host_cwd.join(raw)))
         }
-        // No existing mount covers host_cwd — passthrough: guest = host.
-        Ok(super::normalize_path(host_cwd.join(raw)))
     }
 
     /// Check if a guest path is captured by any mount (i.e. it's a virtualized
@@ -1200,7 +1119,7 @@ impl VFS {
         // Root "/" is only a virtual ancestor if there are actual mounts defined.
         // For transparent passthrough (no mounts), "/" should pass through to host.
         if guest_path == Path::new("/") {
-            return !self.mount_stack.mounts.is_empty();
+            return !self.mount_stack.filesystems.is_empty();
         }
 
         // A path is only a proper ancestor of a mount if it's strictly shorter
@@ -1211,7 +1130,7 @@ impl VFS {
             return true;
         }
 
-        for fs in &self.mount_stack.mounts {
+        for fs in &self.mount_stack.filesystems {
             let mp = fs.mount_point();
             if mp.starts_with(guest_path)
                 && mp.components().count() > guest_path.components().count()
@@ -1225,7 +1144,7 @@ impl VFS {
     #[tracing::instrument(level = tracing::Level::TRACE, skip(self))]
     pub fn find_mount(&self, guest_path: &Path) -> Option<&dyn Filesystem> {
         self.mount_stack
-            .mounts
+            .filesystems
             .iter()
             .rfind(|fs| guest_path.starts_with(fs.mount_point()))
             .map(|fs| fs.as_ref() as &dyn Filesystem)
@@ -1235,7 +1154,7 @@ impl VFS {
     /// path. This is used to determine if writes to virtual ancestors
     /// should be allowed.
     pub fn has_writable_mount_below(&self, guest_path: &Path) -> bool {
-        for fs in &self.mount_stack.mounts {
+        for fs in &self.mount_stack.filesystems {
             if fs.has_writable_layer() {
                 let mp = fs.mount_point();
                 if mp.starts_with(guest_path) || guest_path == Path::new("/") {

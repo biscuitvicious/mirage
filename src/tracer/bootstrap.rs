@@ -44,7 +44,7 @@ use crate::{
 use super::{
     stats::ProgramStats,
     thread::TracedThread,
-    vfs::{self, Intent, Links, VFS},
+    vfs::{Intent, Links, VFS},
     work_state::CurrentSyscall,
 };
 
@@ -161,33 +161,6 @@ pub enum Bootstrap {
 /// 3. If orphaned (no mount covers host CWD): snap to guest root if `/` is
 ///    overmounted, otherwise use host CWD as-is.
 /// 4. If a `work_dir_arg` is given, join it to the snapped CWD.
-pub(crate) fn resolve_guest_workdir(
-    vfs: &VFS,
-    host_cwd: &Path,
-    work_dir_arg: Option<&OsStr>,
-) -> PathBuf {
-    let snapped_cwd = if let Some(guest) = vfs.try_mask_host_path(host_cwd) {
-        guest
-    } else {
-        let has_root_mount = vfs
-            .mount_stack
-            .mounts
-            .iter()
-            .any(|m| vfs::normalize_path(m.mount_point()) == Path::new("/"));
-        if has_root_mount {
-            PathBuf::from("/")
-        } else {
-            host_cwd.to_path_buf()
-        }
-    };
-
-    vfs::normalize_path(
-        work_dir_arg
-            .map(|w| snapped_cwd.join(w))
-            .unwrap_or(snapped_cwd),
-    )
-}
-
 /// Options for bootstrapping a traced process.
 #[derive(Debug)]
 pub struct BootstrapOptions {
@@ -222,7 +195,7 @@ impl Bootstrap {
         let (c_cmd, c_argv, c_envp) = Self::build_execv_arguments(cmd, args, keep_env, env_vars)?;
 
         // Resolve the guest workdir from args + host CWD + VFS.
-        let guest_workdir = resolve_guest_workdir(&vfs, &host_cwd, work_dir.as_deref());
+        let guest_workdir = vfs.resolve_guest_workdir(&host_cwd, work_dir.as_deref());
 
         // Resolve guest workdir → host path. Create if --mkdir.
         let host_workdir = vfs
@@ -1343,8 +1316,7 @@ mod tests {
             false,
         )
         .unwrap();
-
-        let resolved = resolve_guest_workdir(&vfs, &host_abc, None);
+        let resolved = vfs.resolve_guest_workdir(&host_abc, None);
         assert_eq!(
             resolved,
             PathBuf::from("/mnt2/c"),
@@ -1372,7 +1344,7 @@ mod tests {
         )
         .unwrap();
 
-        let resolved = resolve_guest_workdir(&vfs, &other, None);
+        let resolved = vfs.resolve_guest_workdir(&other, None);
         assert_eq!(
             resolved,
             PathBuf::from("/"),
@@ -1408,7 +1380,7 @@ mod tests {
         )
         .unwrap();
 
-        let resolved = resolve_guest_workdir(&vfs, &host_dir, None);
+        let resolved = vfs.resolve_guest_workdir(&host_dir, None);
         assert_eq!(
             resolved,
             PathBuf::from("/mnt2"),
@@ -1434,7 +1406,7 @@ mod tests {
         )
         .unwrap();
 
-        let resolved = resolve_guest_workdir(&vfs, &host_dir, Some(OsStr::new("src")));
+        let resolved = vfs.resolve_guest_workdir(&host_dir, Some(OsStr::new("src")));
         assert_eq!(
             resolved,
             PathBuf::from("/app/src"),

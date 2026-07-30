@@ -188,19 +188,11 @@ impl VFS {
         let target_parent_meta = fs::symlink_metadata(target_parent)?;
         let cross_device = source_meta.dev() != target_parent_meta.dev();
 
-        // Find active mount for source path (self.mounts does not change during rename)
+        // Check whether source exists in a writable layer
         let source_entry = self.find_mount(source_guest);
-        let source_mount_point = source_entry.map(|e| e.mount_point());
-        let source_layers = source_entry.map(|e| e.resolve_layers());
-
-        let source_in_upper = source_layers
-            .as_ref()
-            .and_then(|layers| {
-                layers
-                    .iter()
-                    .rfind(|l| source_res.host_path.starts_with(l.host) && l.mode.is_writable())
-            })
-            .is_some();
+        let source_in_upper = source_entry
+            .and_then(|e| e.writable_host_for(Path::new("")))
+            .is_some_and(|uh| source_res.host_path.starts_with(&uh));
 
         if cross_device || !source_in_upper {
             if source_meta.is_dir() {
@@ -231,21 +223,13 @@ impl VFS {
         }
 
         // 5. Create whiteout for the old name if it shadowed a lower layer
-        if let (Some(prefix), Some(ref layers)) = (source_mount_point, source_layers) {
+        if let Some(entry) = source_entry {
+            let prefix = entry.mount_point();
             let source_suffix = source_guest.strip_prefix(prefix).unwrap();
-            let source_shadowed_layer_idx = layers.iter().rposition(|l| {
-                l.mode.is_readonly() && fs::symlink_metadata(l.host.join(source_suffix)).is_ok()
-            });
-            if let Some(start_idx) = source_shadowed_layer_idx
-                && let Some(up) = layers[start_idx + 1..]
-                    .iter()
-                    .find(|l| l.mode.is_writable())
-            {
-                let upper_host = up.host.join(source_suffix);
-                let parent = upper_host.parent().unwrap();
-                let name = upper_host.file_name().unwrap();
+            if let Some(wh_path) = entry.whiteout_host_for_rename(source_suffix, source_host) {
+                let parent = wh_path.parent().unwrap();
                 fs::create_dir_all(parent)?;
-                File::create(wh_path(parent, name))?;
+                File::create(&wh_path)?;
             }
         }
 
@@ -302,15 +286,19 @@ impl VFS {
             return Err(io::Error::from_raw_os_error(libc::EBUSY));
         }
 
-        // 1. Find the active mount capturing guest_path and its upper layer
+        // 1. Find the active mount capturing guest_path and verify it has a writable
+        //    layer
         let Some(mount_entry) = self.find_mount(guest_path) else {
             return Err(io::Error::from_raw_os_error(libc::EROFS));
         };
-        let layers = mount_entry.resolve_layers();
-        let Some(best_layer) = layers.iter().find(|l| l.mode.is_writable()).cloned() else {
+        if !mount_entry.has_writable_layer() {
             return Err(io::Error::from_raw_os_error(libc::EROFS));
-        };
+        }
         let upper_path = resolved.host_path.clone();
+        let mount_point = mount_entry.mount_point();
+        let rel = guest_path
+            .strip_prefix(mount_point)
+            .unwrap_or(Path::new(""));
 
         let mut whiteout_names = std::collections::HashSet::new();
         let mut is_opaque = false;
@@ -321,8 +309,7 @@ impl VFS {
                 return Err(io::Error::from_raw_os_error(libc::ENOTDIR));
             }
 
-            // 2. Scan upper directory to fail if real files exist and collect whiteouts to
-            //    delete
+            // 2. Scan upper directory to fail if real files exist and collect whiteouts
             let mut whiteouts_to_delete = Vec::new();
 
             for entry in read_dir(&upper_path)? {
@@ -349,37 +336,18 @@ impl VFS {
                 }
             }
 
-            // Delete all whiteouts / internal files in upper
             for wh in whiteouts_to_delete {
-                debug!(?wh, "rmdir_virtual: cleaning up internal/whiteout file");
                 fs::remove_file(wh)?;
             }
         }
 
-        // 3. If directory is not opaque, check lower layers for non-whiteout-ed files
-        if !is_opaque {
-            let rel = guest_path
-                .strip_prefix(mount_entry.mount_point())
-                .unwrap_or(Path::new(""));
-            for layer in layers.iter().filter(|l| l.mode.is_readonly()) {
-                let lower_dir = layer.host.join(rel);
-                if lower_dir.is_dir() {
-                    for entry in read_dir(&lower_dir)? {
-                        let entry = entry?;
-                        let name = entry.file_name();
-                        let name_bytes = name.as_bytes();
-
-                        if name_bytes == b"." || name_bytes == b".." {
-                            continue;
-                        }
-
-                        if !whiteout_names.contains(name_bytes) {
-                            debug!(?name, path = ?lower_dir, "rmdir_virtual: directory not empty (found file in lower layer)");
-                            return Err(io::Error::from_raw_os_error(libc::ENOTEMPTY));
-                        }
-                    }
-                }
-            }
+        // 3. Check lower layers for non-whiteout-ed entries
+        if !is_opaque && mount_entry.lower_has_unwhiteouted_entry(rel, &whiteout_names) {
+            debug!(
+                ?guest_path,
+                "rmdir_virtual: lower layer has a non-whiteouted entry"
+            );
+            return Err(io::Error::from_raw_os_error(libc::ENOTEMPTY));
         }
 
         // 4. Remove the upper directory if it existed
@@ -388,67 +356,32 @@ impl VFS {
             fs::remove_dir(&upper_path)?;
         }
 
-        // 5. Create whiteout for the directory itself in the parent
-        // Only create whiteout if the directory existed in the lower layer (i.e., it
-        // was shadowing something). If the directory was created entirely in
-        // upper (never existed in lower), no whiteout is needed.
+        // 5. Create whiteout for the directory itself in the parent if it shadows a
+        //    directory in a lower layer or earlier mount.
         if let Some(parent_guest) = guest_path.parent() {
-            // Resolve parent with Write intent to trigger copy-up if needed
             let parent_res = self.resolve(parent_guest, Intent::Write, Links::Follow, cwd)?;
 
             if let Some(dirname) = guest_path.file_name() {
-                // Check if this directory existed in any lower layer (any mount that
-                // appears before the best match in the stack). If it shadows something
-                // in a lower layer, a whiteout must be created.
                 let mut exists_in_lower = false;
 
-                // 1. Check layers inside `best_mount` itself that are below the active upper
-                //    layer
-                let resolved_layers = mount_entry.resolve_layers();
-                let best_pos = resolved_layers
-                    .iter()
-                    .position(|l| l.host == best_layer.host);
-                if let Some(pos) = best_pos {
-                    for layer in &resolved_layers[..pos] {
-                        let rel = guest_path.strip_prefix(mount_entry.mount_point()).unwrap();
-                        let lower_path = layer.host.join(rel);
-                        if lower_path.is_dir() {
-                            exists_in_lower = true;
-                            debug!(
-                                ?guest_path,
-                                ?lower_path,
-                                "rmdir_virtual: directory exists in overlay lower layer, will create whiteout"
-                            );
-                            break;
-                        }
-                    }
+                // Check within this mount's read-only layers
+                if mount_entry.lower_dir_exists(rel) {
+                    exists_in_lower = true;
                 }
 
-                // 2. Check other mounts that are before `best_mount`
+                // Check earlier mounts in the stack
                 if !exists_in_lower {
-                    let best_pos = self.mount_stack.mounts.iter().position(|m| {
+                    let best_pos = self.mount_stack.filesystems.iter().position(|m| {
                         let fs: &dyn Filesystem = m.as_ref();
                         std::ptr::eq(fs, mount_entry)
                     });
                     if let Some(pos) = best_pos {
-                        for m in &self.mount_stack.mounts[..pos] {
-                            if let Ok(sub) = guest_path.strip_prefix(m.mount_point()) {
-                                for layer in m.resolve_layers() {
-                                    let lower_path = layer.host.join(sub);
-                                    if lower_path.is_dir() {
-                                        exists_in_lower = true;
-                                        debug!(
-                                            ?guest_path,
-                                            ?lower_path,
-                                            "rmdir_virtual: directory exists in lower mount, will create whiteout"
-                                        );
-                                        break;
-                                    }
-                                }
-                                if exists_in_lower {
+                        for m in &self.mount_stack.filesystems[..pos] {
+                            if let Ok(sub) = guest_path.strip_prefix(m.mount_point())
+                                && m.dir_exists_at(sub) {
+                                    exists_in_lower = true;
                                     break;
                                 }
-                            }
                         }
                     }
                 }
@@ -463,11 +396,6 @@ impl VFS {
                             Ok(())
                         },
                     )?;
-                } else {
-                    debug!(
-                        ?guest_path,
-                        "rmdir_virtual: directory never existed in lower, skipping whiteout"
-                    );
                 }
             }
         }
