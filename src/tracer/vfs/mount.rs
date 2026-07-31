@@ -958,7 +958,7 @@ impl VFS {
         match self.resolve(
             &abs_path,
             super::Intent::CheckWrite,
-            super::Links::Remain,
+            super::Links::Stop,
             cwd,
         ) {
             Ok(_) => Ok(false),

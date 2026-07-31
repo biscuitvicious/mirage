@@ -122,7 +122,7 @@ fn test_deep_mount_stack_shadowing_assault() -> io::Result<()> {
     let res = vfs.resolve(
         Path::new("/work/base.txt"),
         Intent::Read,
-        Links::Remain,
+        Links::Stop,
         Path::new("/"),
     )?;
     assert_eq!(res.host_path, lower3.path().join("base.txt"));

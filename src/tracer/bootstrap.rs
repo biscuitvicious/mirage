@@ -173,8 +173,8 @@ impl Bootstrap {
     /// Resolve the guest working directory from CLI args + host CWD + VFS.
     ///
     /// Algorithm:
-    /// 1. Walk mounts (latest first takes precedence over depth) to find the one whose
-    ///    host path is a prefix of the host CWD.
+    /// 1. Walk mounts (latest first takes precedence over depth) to find the
+    ///    one whose host path is a prefix of the host CWD.
     /// 2. Compute snapped CWD = mount.guest + suffix (remaining host path after
     ///    the matching host prefix).
     /// 3. If orphaned (no mount covers host CWD): snap to guest root if `/` is
@@ -201,7 +201,7 @@ impl Bootstrap {
 
         // Resolve guest workdir → host path. Create if --mkdir.
         let host_workdir = vfs
-            .resolve(&guest_workdir, Intent::Read, Links::Remain, Path::new("/"))
+            .resolve(&guest_workdir, Intent::Read, Links::Stop, Path::new("/"))
             .with_context(|| {
                 format!(
                     "Failed to resolve working directory '{}' through VFS",

@@ -21,28 +21,28 @@ impl PathArgPolicy {
     pub fn read() -> Self {
         Self::Resolve {
             intent: Read,
-            links: Remain,
+            links: Stop,
         }
     }
 
     pub fn write() -> Self {
         Self::Resolve {
             intent: Write,
-            links: Remain,
+            links: Stop,
         }
     }
 
     pub fn mkdir() -> Self {
         Self::Resolve {
             intent: Mkdir,
-            links: Remain,
+            links: Stop,
         }
     }
 
     pub fn delete() -> Self {
         Self::Resolve {
             intent: Delete,
-            links: Remain,
+            links: Stop,
         }
     }
 
@@ -50,8 +50,8 @@ impl PathArgPolicy {
         self.with_links(Follow)
     }
 
-    pub fn remain(self) -> Self {
-        self.with_links(Remain)
+    pub fn stop(self) -> Self {
+        self.with_links(Stop)
     }
 
     pub fn with_intent(self, intent: Intent) -> Self {
@@ -208,7 +208,7 @@ mod tests {
             AutoResolvePath::of(Sysnr::symlinkat).expect("symlinkat should be configured");
         if let AutoResolvePath::Single(PathArgPolicy::Resolve { intent, links }) = auto_resolve {
             assert_eq!(intent, Write);
-            assert_eq!(links, Remain);
+            assert_eq!(links, Stop);
         } else {
             panic!("Expected Single Resolve policy");
         }

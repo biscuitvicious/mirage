@@ -19,7 +19,7 @@ fn test_vfs_transparent_passthrough() -> io::Result<()> {
     // Android/macOS)
     let canonical_path = fs::canonicalize(&file_path)?;
 
-    let res = vfs.resolve(&canonical_path, Intent::Read, Links::Remain, Path::new("/"))?;
+    let res = vfs.resolve(&canonical_path, Intent::Read, Links::Stop, Path::new("/"))?;
     assert_eq!(res.host_path, canonical_path);
     Ok(())
 }
@@ -38,7 +38,7 @@ fn test_vfs_virtual_appearance() -> io::Result<()> {
     let res = vfs.resolve(
         Path::new("/work"),
         Intent::Read,
-        Links::Remain,
+        Links::Stop,
         Path::new("/"),
     )?;
     assert!(res.is_virtual);
@@ -147,7 +147,7 @@ fn test_vfs_relative_mount_normalization() -> io::Result<()> {
     let res = vfs.resolve(
         Path::new("/home/user/work/rel/file.txt"),
         Intent::Read,
-        Links::Remain,
+        Links::Stop,
         Path::new("/"),
     )?;
     assert_eq!(res.host_path, host.path().join("file.txt"));
@@ -179,7 +179,7 @@ fn test_vfs_scenario_mixed_hierarchy() -> io::Result<()> {
     let res1 = vfs.resolve(
         Path::new("/work/app.bin"),
         Intent::Read,
-        Links::Remain,
+        Links::Stop,
         Path::new("/"),
     )?;
     assert_eq!(res1.host_path, host_root.path().join("app.bin"));
@@ -188,7 +188,7 @@ fn test_vfs_scenario_mixed_hierarchy() -> io::Result<()> {
     let res2 = vfs.resolve(
         Path::new("/work/etc/config"),
         Intent::Read,
-        Links::Remain,
+        Links::Stop,
         Path::new("/"),
     )?;
     assert_eq!(res2.host_path, host_etc.path().join("config"));
@@ -197,7 +197,7 @@ fn test_vfs_scenario_mixed_hierarchy() -> io::Result<()> {
     let res_w = vfs.resolve(
         Path::new("/work/etc/new.log"),
         Intent::Write,
-        Links::Remain,
+        Links::Stop,
         Path::new("/"),
     )?;
     vfs.commit(&res_w.mutations)?;
@@ -207,7 +207,7 @@ fn test_vfs_scenario_mixed_hierarchy() -> io::Result<()> {
     let res_fail = vfs.resolve(
         Path::new("/work/oops"),
         Intent::Write,
-        Links::Remain,
+        Links::Stop,
         Path::new("/"),
     );
     assert!(res_fail.is_err());
@@ -236,7 +236,7 @@ fn test_vfs_transparent_relative_mount() -> io::Result<()> {
     let _res = vfs.resolve(
         Path::new("work/file.txt"),
         Intent::Read,
-        Links::Remain,
+        Links::Stop,
         Path::new("/"),
     )?; // Contextless default is /
     // Without cwd context, resolve defaults to / as base directory.
@@ -247,7 +247,7 @@ fn test_vfs_transparent_relative_mount() -> io::Result<()> {
     let res_abs = vfs.resolve(
         &guest_target.join("file.txt"),
         Intent::Read,
-        Links::Remain,
+        Links::Stop,
         Path::new("/"),
     )?;
     assert_eq!(res_abs.host_path, host_src.path().join("file.txt"));
@@ -279,7 +279,7 @@ fn test_vfs_cli_precedence() -> io::Result<()> {
     let res = vfs.resolve(
         Path::new("/work/precedence.txt"),
         Intent::Read,
-        Links::Remain,
+        Links::Stop,
         Path::new("/"),
     )?;
 
@@ -313,7 +313,7 @@ fn test_vfs_relative_symlink_move() -> io::Result<()> {
     let res_dir = vfs.resolve(
         Path::new("/work/new_dir"),
         Intent::Mkdir,
-        Links::Remain,
+        Links::Stop,
         Path::new("/"),
     )?;
     vfs.commit(&res_dir.mutations)?;
@@ -624,7 +624,7 @@ fn test_vfs_nested_mount_missing_intermediate_dir() -> io::Result<()> {
     let res = vfs.resolve(
         Path::new("/work/xyz/hello-world/target.txt"),
         Intent::Read,
-        Links::Remain,
+        Links::Stop,
         Path::new("/"),
     )?;
 

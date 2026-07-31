@@ -32,7 +32,7 @@ fn test_vfs_delta_root() -> io::Result<()> {
     let res = vfs.resolve(
         Path::new("/existing.txt"),
         Intent::Read,
-        Links::Remain,
+        Links::Stop,
         Path::new("/"),
     )?;
     assert_eq!(res.host_path, jail.path().join("existing.txt"));
@@ -41,7 +41,7 @@ fn test_vfs_delta_root() -> io::Result<()> {
     let res_w = vfs.resolve(
         Path::new("/existing.txt"),
         Intent::Write,
-        Links::Remain,
+        Links::Stop,
         Path::new("/"),
     )?;
     vfs.commit(&res_w.mutations)?;
@@ -52,7 +52,7 @@ fn test_vfs_delta_root() -> io::Result<()> {
     let res_new = vfs.resolve(
         Path::new("/new.txt"),
         Intent::Write,
-        Links::Remain,
+        Links::Stop,
         Path::new("/"),
     )?;
     vfs.commit(&res_new.mutations)?;
@@ -82,7 +82,7 @@ fn test_vfs_nested_ro_rw() -> io::Result<()> {
     let res1 = vfs.resolve(
         Path::new("/work/base.txt"),
         Intent::Read,
-        Links::Remain,
+        Links::Stop,
         Path::new("/"),
     )?;
     assert_eq!(res1.host_path, low.path().join("base.txt"));
@@ -90,7 +90,7 @@ fn test_vfs_nested_ro_rw() -> io::Result<()> {
     let res_fail = vfs.resolve(
         Path::new("/work/new.txt"),
         Intent::Write,
-        Links::Remain,
+        Links::Stop,
         Path::new("/"),
     );
     assert!(res_fail.is_err()); // Parent is RO
@@ -99,7 +99,7 @@ fn test_vfs_nested_ro_rw() -> io::Result<()> {
     let res2 = vfs.resolve(
         Path::new("/work/sub/new.txt"),
         Intent::Write,
-        Links::Remain,
+        Links::Stop,
         Path::new("/"),
     )?;
     vfs.commit(&res2.mutations)?;
@@ -138,7 +138,7 @@ fn test_vfs_multi_lower_overlay() -> io::Result<()> {
     let res1 = vfs.resolve(
         Path::new("/work/f1.txt"),
         Intent::Read,
-        Links::Remain,
+        Links::Stop,
         Path::new("/"),
     )?;
     assert_eq!(res1.host_path, low1.path().join("f1.txt"));
@@ -146,7 +146,7 @@ fn test_vfs_multi_lower_overlay() -> io::Result<()> {
     let res2 = vfs.resolve(
         Path::new("/work/f2.txt"),
         Intent::Read,
-        Links::Remain,
+        Links::Stop,
         Path::new("/"),
     )?;
     assert_eq!(res2.host_path, low2.path().join("f2.txt"));
@@ -155,7 +155,7 @@ fn test_vfs_multi_lower_overlay() -> io::Result<()> {
     let res_up = vfs.resolve(
         Path::new("/work/f2.txt"),
         Intent::Write,
-        Links::Remain,
+        Links::Stop,
         Path::new("/"),
     )?;
     vfs.commit(&res_up.mutations)?;
@@ -189,7 +189,7 @@ fn test_vfs_atomic_copy_up_wk() -> io::Result<()> {
     let res = vfs.resolve(
         Path::new("/work/big.txt"),
         Intent::Write,
-        Links::Remain,
+        Links::Stop,
         Path::new("/"),
     )?;
     vfs.commit(&res.mutations)?;
@@ -222,7 +222,7 @@ fn test_vfs_scenario_whiteout() -> io::Result<()> {
     let res = vfs.resolve(
         Path::new("/work/dead.txt"),
         Intent::Delete,
-        Links::Remain,
+        Links::Stop,
         Path::new("/"),
     )?;
     vfs.commit(&res.mutations)?;
@@ -233,7 +233,7 @@ fn test_vfs_scenario_whiteout() -> io::Result<()> {
     let res_read = vfs.resolve(
         Path::new("/work/dead.txt"),
         Intent::Read,
-        Links::Remain,
+        Links::Stop,
         Path::new("/"),
     );
     assert!(res_read.is_err());
@@ -272,7 +272,7 @@ fn test_vfs_atomic_copy_up_no_wk() -> io::Result<()> {
     let res = vfs.resolve(
         Path::new("/work/base.txt"),
         Intent::Write,
-        Links::Remain,
+        Links::Stop,
         Path::new("/"),
     )?;
     vfs.commit(&res.mutations)?;
@@ -311,7 +311,7 @@ fn test_vfs_deep_nested_whiteout() -> io::Result<()> {
     let res_del = vfs.resolve(
         Path::new("/work/a/b"),
         Intent::Delete,
-        Links::Remain,
+        Links::Stop,
         Path::new("/"),
     )?;
     vfs.commit(&res_del.mutations)?;
@@ -323,7 +323,7 @@ fn test_vfs_deep_nested_whiteout() -> io::Result<()> {
     let res_file = vfs.resolve(
         Path::new("/work/a/b/c/file.txt"),
         Intent::Read,
-        Links::Remain,
+        Links::Stop,
         Path::new("/"),
     );
     assert!(res_file.is_err());
@@ -364,7 +364,7 @@ fn test_vfs_whiteout_resurrection() -> io::Result<()> {
     let res_del = vfs.resolve(
         Path::new("/work/ghost.txt"),
         Intent::Delete,
-        Links::Remain,
+        Links::Stop,
         Path::new("/"),
     )?;
     vfs.commit(&res_del.mutations)?;
@@ -374,7 +374,7 @@ fn test_vfs_whiteout_resurrection() -> io::Result<()> {
     let res = vfs.resolve(
         Path::new("/work/ghost.txt"),
         Intent::Write,
-        Links::Remain,
+        Links::Stop,
         Path::new("/"),
     )?;
     vfs.commit(&res.mutations)?;
@@ -460,7 +460,7 @@ fn test_vfs_opaque_directory_resurrection() -> io::Result<()> {
     let res_del = vfs.resolve(
         Path::new("/work/dir"),
         Intent::Delete,
-        Links::Remain,
+        Links::Stop,
         Path::new("/"),
     )?;
     vfs.commit(&res_del.mutations)?;
@@ -470,7 +470,7 @@ fn test_vfs_opaque_directory_resurrection() -> io::Result<()> {
     let res_mkdir = vfs.resolve(
         Path::new("/work/dir"),
         Intent::Mkdir,
-        Links::Remain,
+        Links::Stop,
         Path::new("/"),
     )?;
     vfs.commit(&res_mkdir.mutations)?;
@@ -570,7 +570,7 @@ fn test_vfs_resolve_resurrection_file_vs_dir() -> io::Result<()> {
     let res_del_f = vfs.resolve(
         Path::new("/work/file"),
         Intent::Delete,
-        Links::Remain,
+        Links::Stop,
         Path::new("/"),
     )?;
     vfs.commit(&res_del_f.mutations)?;
@@ -579,7 +579,7 @@ fn test_vfs_resolve_resurrection_file_vs_dir() -> io::Result<()> {
     let res_mkdir_f = vfs.resolve(
         Path::new("/work/file"),
         Intent::Mkdir,
-        Links::Remain,
+        Links::Stop,
         Path::new("/"),
     )?;
     vfs.commit(&res_mkdir_f.mutations)?;
@@ -591,7 +591,7 @@ fn test_vfs_resolve_resurrection_file_vs_dir() -> io::Result<()> {
     let res_del_d = vfs.resolve(
         Path::new("/work/dir"),
         Intent::Delete,
-        Links::Remain,
+        Links::Stop,
         Path::new("/"),
     )?;
     vfs.commit(&res_del_d.mutations)?;
@@ -600,7 +600,7 @@ fn test_vfs_resolve_resurrection_file_vs_dir() -> io::Result<()> {
     let res_write_d = vfs.resolve(
         Path::new("/work/dir"),
         Intent::Write,
-        Links::Remain,
+        Links::Stop,
         Path::new("/"),
     )?;
     vfs.commit(&res_write_d.mutations)?;
@@ -789,7 +789,7 @@ fn test_vfs_nested_mounts_deep() -> io::Result<()> {
     let res = vfs.resolve(
         Path::new("/work/outer/inner/file.txt"),
         Intent::Read,
-        Links::Remain,
+        Links::Stop,
         Path::new("/"),
     )?;
     assert!(res.is_mount_transformed, "Should be mount transformed");
@@ -877,26 +877,21 @@ fn test_resolve_empty_overlay_no_layers() {
         layers: Vec::new(),
     });
 
-    let result = vfs.resolve(Path::new("/"), Intent::Read, Links::Remain, Path::new("/"));
+    let result = vfs.resolve(Path::new("/"), Intent::Read, Links::Stop, Path::new("/"));
     assert!(
         result.is_ok(),
         "empty overlay (no layers) should resolve mount point to empty dir"
     );
 
     // Sub-paths inside empty overlay should not exist
-    let sub = vfs.resolve(
-        Path::new("/foo"),
-        Intent::Read,
-        Links::Remain,
-        Path::new("/"),
-    );
+    let sub = vfs.resolve(Path::new("/foo"), Intent::Read, Links::Stop, Path::new("/"));
     assert!(sub.is_err(), "sub-path in empty overlay should not resolve");
 
     // Writes inside empty overlay should fail with read-only error
     let write = vfs.resolve(
         Path::new("/foo"),
         Intent::Write,
-        Links::Remain,
+        Links::Stop,
         Path::new("/"),
     );
     assert!(write.is_err(), "write in empty overlay should fail");
@@ -927,7 +922,7 @@ fn test_resolve_missing_intermediate_upper_not_found() -> io::Result<()> {
     let res = vfs.resolve(
         Path::new("/a/b/c"),
         Intent::Read,
-        Links::Remain,
+        Links::Stop,
         Path::new("/"),
     )?;
 
@@ -1240,19 +1235,14 @@ fn test_overlay_file_layer_sub_path_resolved() -> io::Result<()> {
         ],
     });
 
-    let res = vfs.resolve(
-        Path::new("/mnt"),
-        Intent::Read,
-        Links::Remain,
-        Path::new("/"),
-    )?;
+    let res = vfs.resolve(Path::new("/mnt"), Intent::Read, Links::Stop, Path::new("/"))?;
     assert_eq!(res.host_path, up_dir, "mount point resolves to upper dir");
 
     // Sub-paths succeed because the topmost existing layer is a directory
     let res2 = vfs.resolve(
         Path::new("/mnt/foo"),
         Intent::Write,
-        Links::Remain,
+        Links::Stop,
         Path::new("/"),
     )?;
     assert_eq!(res2.host_path, up_dir.join("foo"));
@@ -1276,7 +1266,7 @@ fn test_overlay_file_layer_enotdir() -> io::Result<()> {
     let res = vfs.resolve(
         Path::new("/mnt/foo"),
         Intent::Read,
-        Links::Remain,
+        Links::Stop,
         Path::new("/"),
     );
     assert!(res.is_err());
@@ -1314,7 +1304,7 @@ fn test_overlay_upper_file_layer_enotdir() -> io::Result<()> {
     let res = vfs.resolve(
         Path::new("/mnt/foo"),
         Intent::Read,
-        Links::Remain,
+        Links::Stop,
         Path::new("/"),
     );
     assert!(res.is_err());
@@ -1354,7 +1344,7 @@ fn test_overlay_whiteout_file_recreated_as_dir() -> io::Result<()> {
     let res_del = vfs.resolve(
         Path::new("/work/data"),
         Intent::Delete,
-        Links::Remain,
+        Links::Stop,
         Path::new("/"),
     )?;
     vfs.commit(&res_del.mutations)?;
@@ -1364,7 +1354,7 @@ fn test_overlay_whiteout_file_recreated_as_dir() -> io::Result<()> {
     let res_mkdir = vfs.resolve(
         Path::new("/work/data"),
         Intent::Mkdir,
-        Links::Remain,
+        Links::Stop,
         Path::new("/"),
     )?;
     vfs.commit(&res_mkdir.mutations)?;
@@ -1375,7 +1365,7 @@ fn test_overlay_whiteout_file_recreated_as_dir() -> io::Result<()> {
     let res_sub = vfs.resolve(
         Path::new("/work/data/child"),
         Intent::Write,
-        Links::Remain,
+        Links::Stop,
         Path::new("/"),
     )?;
     assert_eq!(
@@ -1413,7 +1403,7 @@ fn test_overlay_whiteout_file_not_recreated() -> io::Result<()> {
     let res_del = vfs.resolve(
         Path::new("/work/data"),
         Intent::Delete,
-        Links::Remain,
+        Links::Stop,
         Path::new("/"),
     )?;
     vfs.commit(&res_del.mutations)?;
@@ -1427,7 +1417,7 @@ fn test_overlay_whiteout_file_not_recreated() -> io::Result<()> {
     let res_sub = vfs.resolve(
         Path::new("/work/data/child"),
         Intent::Read,
-        Links::Remain,
+        Links::Stop,
         Path::new("/"),
     );
     assert!(res_sub.is_err());
@@ -1465,7 +1455,7 @@ fn test_overlay_dir_in_lower_file_in_upper_enotdir() -> io::Result<()> {
     let res = vfs.resolve(
         Path::new("/mnt/child"),
         Intent::Read,
-        Links::Remain,
+        Links::Stop,
         Path::new("/"),
     );
     assert!(res.is_err());

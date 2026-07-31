@@ -214,7 +214,7 @@ fn resolve_exec_target_rec(
     let resolved = match thread.vfs.resolve(
         &current_cmd_guest,
         Intent::Read,
-        Links::Remain,
+        Links::Stop,
         &thread.env.borrow().cwd,
     ) {
         Ok(p) => p,

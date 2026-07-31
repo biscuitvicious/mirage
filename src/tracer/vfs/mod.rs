@@ -66,7 +66,7 @@ impl Intent {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Links {
     Follow,
-    Remain,
+    Stop,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]

@@ -149,11 +149,11 @@ impl VFS {
 
         // 2. Resolve both paths.
         // Resolve for source_guest with Read
-        let source_res = self.resolve(source_guest, Intent::Read, Links::Remain, cwd)?;
+        let source_res = self.resolve(source_guest, Intent::Read, Links::Stop, cwd)?;
         self.commit(&source_res.mutations)?;
 
         // Resolve for target_guest with Write (triggers copy-up of parent if needed)
-        let target_res = self.resolve(target_guest, Intent::Write, Links::Remain, cwd)?;
+        let target_res = self.resolve(target_guest, Intent::Write, Links::Stop, cwd)?;
         self.commit(&target_res.mutations)?;
 
         let source_host = &source_res.host_path;

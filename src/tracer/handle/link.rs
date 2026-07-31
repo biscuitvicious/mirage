@@ -85,7 +85,7 @@ pub fn handle_link(thread: &mut TracedThread, syscall: &mut CurrentSyscall) -> R
         let mut src_links = if (flags & libc::AT_SYMLINK_FOLLOW as u32) != 0 {
             Links::Follow
         } else {
-            Links::Remain
+            Links::Stop
         };
 
         // Proc fd links (/proc/self/fd/N) must NOT be followed during resolution if we
@@ -103,7 +103,7 @@ pub fn handle_link(thread: &mut TracedThread, syscall: &mut CurrentSyscall) -> R
                 ?src_guest,
                 "Source is a proc fd link, leaving symlink as-is for kernel magic"
             );
-            src_links = Links::Remain;
+            src_links = Links::Stop;
         }
 
         let src_resolved = match thread
@@ -117,17 +117,16 @@ pub fn handle_link(thread: &mut TracedThread, syscall: &mut CurrentSyscall) -> R
             }
         };
 
-        let link_resolved =
-            match thread
-                .vfs
-                .resolve(&link_guest, Intent::Write, Links::Remain, &cwd)
-            {
-                Ok(r) => r,
-                Err(e) => {
-                    syscall.suppress(Err(e.into_nix()), &regs)?;
-                    return Ok(());
-                }
-            };
+        let link_resolved = match thread
+            .vfs
+            .resolve(&link_guest, Intent::Write, Links::Stop, &cwd)
+        {
+            Ok(r) => r,
+            Err(e) => {
+                syscall.suppress(Err(e.into_nix()), &regs)?;
+                return Ok(());
+            }
+        };
         thread.vfs.commit(&link_resolved.mutations)?;
 
         match thread.vfs.is_read_only(&link_guest, &cwd) {

@@ -26,7 +26,7 @@ fn test_vfs_file_binding_safety() -> io::Result<()> {
     let res = vfs.resolve(
         Path::new("/passwd"),
         Intent::Read,
-        Links::Remain,
+        Links::Stop,
         Path::new("/"),
     )?;
     assert_eq!(res.host_path, host_file);
@@ -35,7 +35,7 @@ fn test_vfs_file_binding_safety() -> io::Result<()> {
     let res_sub = vfs.resolve(
         Path::new("/passwd/shadow"),
         Intent::Read,
-        Links::Remain,
+        Links::Stop,
         Path::new("/"),
     );
     assert!(res_sub.is_err());

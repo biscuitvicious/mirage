@@ -240,7 +240,7 @@ impl VFS {
             // Strategy: Use Read first to avoid side effects (copy-up) on symlinks if we
             // are following them. If it turns out to be a non-symlink (or
             // doesn't exist) and we needed Write, we re-resolve.
-            let first_op = if is_last && symlinks == Links::Remain {
+            let first_op = if is_last && symlinks == Links::Stop {
                 op
             } else {
                 Intent::Read
@@ -299,7 +299,7 @@ impl VFS {
 
                 // If we are at the last component and Symlinks::Leave is requested, we are
                 // done.
-                if is_last && symlinks == Links::Remain {
+                if is_last && symlinks == Links::Stop {
                     return Ok(res);
                 }
 
@@ -473,13 +473,10 @@ impl VFS {
             // round-trip back to `candidate_guest` rejects that false positive
             // while still accepting legitimate cases (overlay lower candidate
             // resolving to the upper file, intra-mount symlink redirects, etc.).
-            if let Ok(res) = self.resolve(
-                &candidate_guest,
-                super::Intent::Read,
-                super::Links::Remain,
-                Path::new("/"),
-            ) && fs.try_unmap_host_path(&res.host_path).as_deref()
-                == Some(candidate_guest.as_path())
+            if let Ok(res) =
+                self.resolve(&candidate_guest, Intent::Read, Links::Stop, Path::new("/"))
+                && fs.try_unmap_host_path(&res.host_path).as_deref()
+                    == Some(candidate_guest.as_path())
             {
                 return Some(candidate_guest);
             }

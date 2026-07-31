@@ -192,7 +192,7 @@ fn get_links_override(def: &SyscallDef, args: &[u64; 6]) -> Option<Links> {
             return Some(if args[idx] & libc::AT_SYMLINK_NOFOLLOW as u64 == 0 {
                 Links::Follow
             } else {
-                Links::Remain
+                Links::Stop
             });
         }
     }
