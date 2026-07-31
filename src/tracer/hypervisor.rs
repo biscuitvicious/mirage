@@ -435,7 +435,7 @@ mod tests {
     use super::*;
     use crate::tracer::{
         process_env::ProcessEnvironment,
-        vfs::{AccessMode, AnchoredPath, Mount},
+        vfs::{AccessMode, Mount},
         work_state::PathRewrite,
     };
     use std::path::{Path, PathBuf};
@@ -509,7 +509,7 @@ mod tests {
         let mut vfs = VFS::default();
         vfs.mount_stack.push_last(Mount::Bind {
             mount_point: PathBuf::from("/work"),
-            host: AnchoredPath::new(PathBuf::from("/host/lower")),
+            host: PathBuf::from("/host/lower"),
             mode: Some(AccessMode::ReadOnly),
         });
 
@@ -535,7 +535,7 @@ mod tests {
         let mut vfs = VFS::default();
         vfs.mount_stack.push_last(Mount::Bind {
             mount_point: PathBuf::from("/work"),
-            host: AnchoredPath::new(PathBuf::from("/host/lower")),
+            host: PathBuf::from("/host/lower"),
             mode: Some(AccessMode::ReadOnly),
         });
 

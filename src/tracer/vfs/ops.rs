@@ -378,10 +378,11 @@ impl VFS {
                     if let Some(pos) = best_pos {
                         for m in &self.mount_stack.filesystems[..pos] {
                             if let Ok(sub) = guest_path.strip_prefix(m.mount_point())
-                                && m.dir_exists_at(sub) {
-                                    exists_in_lower = true;
-                                    break;
-                                }
+                                && m.dir_exists_at(sub)
+                            {
+                                exists_in_lower = true;
+                                break;
+                            }
                         }
                     }
                 }

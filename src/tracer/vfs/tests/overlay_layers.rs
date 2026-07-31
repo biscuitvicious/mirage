@@ -21,7 +21,7 @@ fn test_layer_stack_l_readonly_only() -> io::Result<()> {
     vfs.mount_stack.push_last(Mount::Overlay {
         mount_point: PathBuf::from("/work"),
         layers: vec![OverlayLayer::Lower {
-            path: lower.path().to_path_buf().into(),
+            path: lower.path().to_path_buf(),
         }],
     });
 
@@ -68,7 +68,7 @@ fn test_layer_stack_h_upper_only() -> io::Result<()> {
     vfs.mount_stack.push_last(Mount::Overlay {
         mount_point: PathBuf::from("/work"),
         layers: vec![OverlayLayer::Upper {
-            path: upper.path().to_path_buf().into(),
+            path: upper.path().to_path_buf(),
             work: None,
         }],
     });
@@ -119,10 +119,10 @@ fn test_layer_stack_ll_dual_lower_shadowing() -> io::Result<()> {
         mount_point: PathBuf::from("/work"),
         layers: vec![
             OverlayLayer::Lower {
-                path: lower1.path().to_path_buf().into(),
+                path: lower1.path().to_path_buf(),
             },
             OverlayLayer::Lower {
-                path: lower2.path().to_path_buf().into(),
+                path: lower2.path().to_path_buf(),
             },
         ],
     });
@@ -182,10 +182,10 @@ fn test_layer_stack_lh_standard_overlay() -> io::Result<()> {
         mount_point: PathBuf::from("/work"),
         layers: vec![
             OverlayLayer::Lower {
-                path: lower.path().to_path_buf().into(),
+                path: lower.path().to_path_buf(),
             },
             OverlayLayer::Upper {
-                path: upper.path().to_path_buf().into(),
+                path: upper.path().to_path_buf(),
                 work: None,
             },
         ],
@@ -229,13 +229,13 @@ fn test_layer_stack_llh_multi_lower_upper() -> io::Result<()> {
         mount_point: PathBuf::from("/work"),
         layers: vec![
             OverlayLayer::Lower {
-                path: lower1.path().to_path_buf().into(),
+                path: lower1.path().to_path_buf(),
             },
             OverlayLayer::Lower {
-                path: lower2.path().to_path_buf().into(),
+                path: lower2.path().to_path_buf(),
             },
             OverlayLayer::Upper {
-                path: upper.path().to_path_buf().into(),
+                path: upper.path().to_path_buf(),
                 work: None,
             },
         ],
@@ -291,11 +291,11 @@ fn test_layer_stack_llllllh_deep_lower_stacking() -> io::Result<()> {
     let mut layers: Vec<OverlayLayer> = lowers
         .iter()
         .map(|l| OverlayLayer::Lower {
-            path: l.path().to_path_buf().into(),
+            path: l.path().to_path_buf(),
         })
         .collect();
     layers.push(OverlayLayer::Upper {
-        path: upper.path().to_path_buf().into(),
+        path: upper.path().to_path_buf(),
         work: None,
     });
 
@@ -368,20 +368,20 @@ fn test_layer_stack_llhlh_interleaved_stacker() -> io::Result<()> {
         mount_point: PathBuf::from("/work"),
         layers: vec![
             OverlayLayer::Lower {
-                path: lower1.path().to_path_buf().into(),
+                path: lower1.path().to_path_buf(),
             },
             OverlayLayer::Lower {
-                path: lower2.path().to_path_buf().into(),
+                path: lower2.path().to_path_buf(),
             },
             OverlayLayer::Upper {
-                path: upper1.path().to_path_buf().into(),
+                path: upper1.path().to_path_buf(),
                 work: None,
             },
             OverlayLayer::Lower {
-                path: lower3.path().to_path_buf().into(),
+                path: lower3.path().to_path_buf(),
             },
             OverlayLayer::Upper {
-                path: upper2.path().to_path_buf().into(),
+                path: upper2.path().to_path_buf(),
                 work: None,
             },
         ],

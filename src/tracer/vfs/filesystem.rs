@@ -1,9 +1,10 @@
 //! Filesystem trait and concrete implementations.
 //!
-//! Each `Filesystem` wraps the `Mount` that produced it as `origin`, keeping a
-//! live (prepared) copy that `prepare()` mutates in-place (path normalization,
-//! directory creation, canonicalization, and anchor opening).  `origin()` gives
-//! callers access to the post-preparation state for display and round-tripping.
+//! Each `Filesystem` wraps the `Mount` that produced it as `origin` — the
+//! immutable, pre-resolve CLI spec. The impl's own resolved-state fields
+//! (canonicalized paths, opened anchors, resolved access mode) are populated
+//! during [`prepare`](Filesystem::prepare).  `origin()` returns the original
+//! pre-resolve `Mount` for display and round-tripping.
 //!
 //! `EmptyFilesystem` is the one exception: it is created programmatically and
 //! has no `Mount` origin.
@@ -22,8 +23,8 @@ use tracing::{debug, trace};
 use std::collections::{HashMap, HashSet};
 
 use super::{
-    DirEntry, Intent, ResolutionResult, VFS, VfsMutation, WH_WH_OPQ,
-    mount::{Mount, OverlayLayer},
+    AccessMode, DirEntry, Intent, ResolutionResult, VFS, VfsMutation, WH_WH_OPQ,
+    mount::{AnchoredPath, Mount, OverlayLayer, OverlayLayerKind},
     resolve::{EMPTY_MOUNT_DIR, ResolveContext, is_in_upper, is_opaque_in_upper},
     wh_path,
 };
@@ -45,6 +46,9 @@ pub trait Filesystem: fmt::Debug + Send + Sync {
     /// Returns `None` for programmatically constructed filesystems such as
     /// [`EmptyFilesystem`].
     fn origin(&self) -> Option<&Mount>;
+
+    /// Try to map a host path back to a guest path through this filesystem.
+    fn try_unmap_host_path(&self, host_path: &Path) -> Option<PathBuf>;
 
     /// Returns the guest mount point path for this filesystem.
     fn mount_point(&self) -> &Path;
@@ -183,12 +187,66 @@ impl Clone for Box<dyn Filesystem> {
 
 impl Mount {
     /// Converts this `Mount` specification into a heap-allocated `Filesystem`
-    /// trait object, taking ownership and embedding it as the `origin`.
+    /// trait object, taking ownership and embedding it as the immutable
+    /// `origin`.
+    ///
+    /// Resolved-state fields are initialised empty; host-side preparation
+    /// (canonicalization, anchor opening) happens in `prepare()`.
     pub fn into_filesystem(self) -> Box<dyn Filesystem> {
-        match &self {
-            Mount::Identity { .. } => Box::new(IdentityFilesystem { origin: self }),
-            Mount::Bind { .. } => Box::new(BindFilesystem { origin: self }),
-            Mount::Overlay { .. } => Box::new(OverlayFilesystem { origin: self }),
+        match self {
+            Mount::Identity { mode, host, .. } => Box::new(IdentityFilesystem {
+                origin: Mount::Identity {
+                    mount_point: host.clone(),
+                    mode,
+                    host: host.clone(),
+                },
+                resolved_host: AnchoredPath::new(host),
+                resolved_mode: mode.unwrap_or(AccessMode::ReadWrite),
+            }),
+            Mount::Bind {
+                mount_point,
+                host,
+                mode,
+            } => Box::new(BindFilesystem {
+                origin: Mount::Bind {
+                    mount_point,
+                    host: host.clone(),
+                    mode,
+                },
+                resolved_host: AnchoredPath::new(host),
+                resolved_mode: mode.unwrap_or(AccessMode::ReadWrite),
+            }),
+            Mount::Overlay {
+                mount_point,
+                layers,
+                ..
+            } => {
+                let unresolved: Vec<ResolvedOverlayLayer> = layers
+                    .iter()
+                    .map(|spec| {
+                        let (path, work, kind) = match spec {
+                            OverlayLayer::Lower { path } => (
+                                AnchoredPath::new(path.clone()),
+                                None,
+                                OverlayLayerKind::Lower,
+                            ),
+                            OverlayLayer::Upper { path, work } => (
+                                AnchoredPath::new(path.clone()),
+                                work.clone().map(AnchoredPath::new),
+                                OverlayLayerKind::Upper,
+                            ),
+                        };
+                        ResolvedOverlayLayer { path, work, kind }
+                    })
+                    .collect();
+                Box::new(OverlayFilesystem {
+                    origin: Mount::Overlay {
+                        mount_point,
+                        layers,
+                    },
+                    resolved_layers: unresolved,
+                })
+            }
         }
     }
 }
@@ -203,12 +261,31 @@ impl From<Mount> for Box<dyn Filesystem> {
 
 /// A filesystem that exposes a host directory at the identical guest path.
 ///
-/// Contains a `Mount::Identity` origin which is updated in-place during
+/// `origin` is the immutable pre-resolve `Mount::Identity` spec.
+/// `resolved_host` and `resolved_mode` are populated during
 /// [`prepare`](Filesystem::prepare).
 #[derive(Clone, Debug)]
 pub struct IdentityFilesystem {
-    /// The `Mount::Identity` that produced this filesystem.
+    /// The immutable `Mount::Identity` that produced this filesystem
+    /// (pre-resolve).
     pub origin: Mount,
+    /// Resolved host path (canonicalized, with TOCTOU anchor).
+    resolved_host: AnchoredPath,
+    /// Resolved access mode (never `None` after construction).
+    resolved_mode: AccessMode,
+}
+
+impl IdentityFilesystem {
+    fn host_target(&self) -> &Path {
+        let resolved = &self.resolved_host.path;
+        if !resolved.as_os_str().is_empty() {
+            resolved
+        } else if let Mount::Identity { host, .. } = &self.origin {
+            host.as_path()
+        } else {
+            unreachable!()
+        }
+    }
 }
 
 impl Filesystem for IdentityFilesystem {
@@ -220,12 +297,21 @@ impl Filesystem for IdentityFilesystem {
         Some(&self.origin)
     }
 
+    fn try_unmap_host_path(&self, host_path: &Path) -> Option<PathBuf> {
+        // Identity: guest == host. Strip mount_point (guest path) — for
+        // Identity this is the same as the host path.
+        host_path
+            .strip_prefix(self.origin.mount_point())
+            .ok()
+            .map(|_| host_path.to_path_buf())
+    }
+
     fn mount_point(&self) -> &Path {
         self.origin.mount_point()
     }
 
     fn has_writable_layer(&self) -> bool {
-        self.origin.has_writable_layer()
+        self.resolved_mode.is_writable()
     }
 
     fn to_os_string(&self) -> OsString {
@@ -233,12 +319,22 @@ impl Filesystem for IdentityFilesystem {
     }
 
     fn prepare(&mut self, host_cwd: &Path, mkdir: bool) -> io::Result<()> {
-        self.origin.resolve_host_paths(host_cwd);
-        if mkdir {
-            self.origin.ensure_host_dirs()?;
-        }
-        self.origin.canonicalize_host()?;
-        self.origin.open_anchors(host_cwd);
+        let raw = match &self.origin {
+            Mount::Identity { host, .. } => host.clone(),
+            _ => unreachable!(),
+        };
+        let mut ap = if raw.is_relative() {
+            AnchoredPath::new(host_cwd.join(&raw))
+        } else {
+            AnchoredPath::new(raw)
+        };
+        if mkdir
+            && !ap.path.exists() {
+                fs::create_dir_all(&ap.path)?;
+            }
+        ap.path = fs::canonicalize(&ap.path)?;
+        let _ = ap.open_anchor(host_cwd);
+        self.resolved_host = ap;
         Ok(())
     }
 
@@ -252,34 +348,27 @@ impl Filesystem for IdentityFilesystem {
         op: Intent,
         ctx: &mut ResolveContext,
     ) -> io::Result<ResolutionResult> {
-        // Identity: guest == host, so the host target is the mount point.
-        let host_target = match &self.origin {
-            Mount::Identity { host, .. } => &host.path,
-            _ => unreachable!("IdentityFilesystem must wrap Mount::Identity"),
-        };
-        let writable = self.origin.has_writable_layer();
         resolve_simple(
             vfs,
-            host_target,
+            self.host_target(),
             mount_point,
             sub_path,
             original_path,
             op,
-            writable,
+            self.resolved_mode.is_writable(),
             ctx,
         )
     }
 
     fn writable_host_for(&self, sub_path: &Path) -> Option<PathBuf> {
-        if !self.origin.has_writable_layer() {
+        if !self.resolved_mode.is_writable() {
             return None;
         }
-        // Identity: guest == host, so host target == mount point.
-        Some(self.mount_point().join(sub_path))
+        self.resolved_host.path.join(sub_path).into()
     }
 
     fn dir_exists_at(&self, sub_path: &Path) -> bool {
-        self.mount_point().join(sub_path).is_dir()
+        self.resolved_host.path.join(sub_path).is_dir()
     }
 }
 
@@ -287,12 +376,29 @@ impl Filesystem for IdentityFilesystem {
 
 /// A filesystem that maps a guest path to a different host path.
 ///
-/// Contains a `Mount::Bind` origin which is updated in-place during
-/// [`prepare`](Filesystem::prepare).
+/// `origin` is the immutable pre-resolve `Mount::Bind` spec. `resolved_host`
+/// and `resolved_mode` are populated during [`prepare`](Filesystem::prepare).
 #[derive(Clone, Debug)]
 pub struct BindFilesystem {
-    /// The `Mount::Bind` that produced this filesystem.
+    /// The immutable `Mount::Bind` that produced this filesystem (pre-resolve).
     pub origin: Mount,
+    /// Resolved host path (canonicalized, with TOCTOU anchor).
+    resolved_host: AnchoredPath,
+    /// Resolved access mode (never `None` after construction).
+    resolved_mode: AccessMode,
+}
+
+impl BindFilesystem {
+    fn host_target(&self) -> &Path {
+        let resolved = &self.resolved_host.path;
+        if !resolved.as_os_str().is_empty() {
+            resolved
+        } else if let Mount::Bind { host, .. } = &self.origin {
+            host.as_path()
+        } else {
+            unreachable!()
+        }
+    }
 }
 
 impl Filesystem for BindFilesystem {
@@ -304,12 +410,20 @@ impl Filesystem for BindFilesystem {
         Some(&self.origin)
     }
 
+    fn try_unmap_host_path(&self, host_path: &Path) -> Option<PathBuf> {
+        let mount_point = self.origin.mount_point();
+        host_path
+            .strip_prefix(self.host_target())
+            .ok()
+            .map(|suffix| super::normalize_path(mount_point.join(suffix)))
+    }
+
     fn mount_point(&self) -> &Path {
         self.origin.mount_point()
     }
 
     fn has_writable_layer(&self) -> bool {
-        self.origin.has_writable_layer()
+        self.resolved_mode.is_writable()
     }
 
     fn to_os_string(&self) -> OsString {
@@ -317,12 +431,22 @@ impl Filesystem for BindFilesystem {
     }
 
     fn prepare(&mut self, host_cwd: &Path, mkdir: bool) -> io::Result<()> {
-        self.origin.resolve_host_paths(host_cwd);
-        if mkdir {
-            self.origin.ensure_host_dirs()?;
-        }
-        self.origin.canonicalize_host()?;
-        self.origin.open_anchors(host_cwd);
+        let raw = match &self.origin {
+            Mount::Bind { host, .. } => host.clone(),
+            _ => unreachable!(),
+        };
+        let mut ap = if raw.is_relative() {
+            AnchoredPath::new(host_cwd.join(&raw))
+        } else {
+            AnchoredPath::new(raw)
+        };
+        if mkdir
+            && !ap.path.exists() {
+                fs::create_dir_all(&ap.path)?;
+            }
+        ap.path = fs::canonicalize(&ap.path)?;
+        let _ = ap.open_anchor(host_cwd);
+        self.resolved_host = ap;
         Ok(())
     }
 
@@ -336,40 +460,93 @@ impl Filesystem for BindFilesystem {
         op: Intent,
         ctx: &mut ResolveContext,
     ) -> io::Result<ResolutionResult> {
-        let host_target = match &self.origin {
-            Mount::Bind { host, .. } => &host.path,
-            _ => unreachable!("BindFilesystem must wrap Mount::Bind"),
-        };
-        let writable = self.origin.has_writable_layer();
         resolve_simple(
             vfs,
-            host_target,
+            self.host_target(),
             mount_point,
             sub_path,
             original_path,
             op,
-            writable,
+            self.resolved_mode.is_writable(),
             ctx,
         )
     }
 
     fn writable_host_for(&self, sub_path: &Path) -> Option<PathBuf> {
-        let host_target = match &self.origin {
-            Mount::Bind { host, .. } => &host.path,
-            _ => unreachable!("BindFilesystem must wrap Mount::Bind"),
-        };
-        if !self.origin.has_writable_layer() {
+        if !self.resolved_mode.is_writable() {
             return None;
         }
-        Some(host_target.join(sub_path))
+        Some(self.host_target().join(sub_path))
     }
 
     fn dir_exists_at(&self, sub_path: &Path) -> bool {
-        match &self.origin {
-            Mount::Bind { host, .. } => host.path.join(sub_path).is_dir(),
-            _ => unreachable!(),
-        }
+        self.host_target().join(sub_path).is_dir()
     }
+}
+
+// ── ResolvedOverlayLayer ───────────────────────────────────────────────────
+
+/// A single overlay layer with resolved (canonicalized, anchored) host paths.
+#[derive(Clone, Debug)]
+pub(super) struct ResolvedOverlayLayer {
+    pub(super) path: AnchoredPath,
+    #[allow(dead_code)]
+    pub(super) work: Option<AnchoredPath>,
+    pub(super) kind: OverlayLayerKind,
+}
+
+impl ResolvedOverlayLayer {
+    pub(super) fn path(&self) -> &Path {
+        &self.path
+    }
+
+    #[allow(dead_code)]
+    pub(super) fn work(&self) -> Option<&Path> {
+        self.work.as_deref()
+    }
+
+    pub(super) fn is_upper(&self) -> bool {
+        matches!(self.kind, OverlayLayerKind::Upper)
+    }
+
+    pub(super) fn is_lower(&self) -> bool {
+        matches!(self.kind, OverlayLayerKind::Lower)
+    }
+
+    /// Prepare a resolved layer from a spec `OverlayLayer`: resolve relative
+    /// paths, create dirs if requested, canonicalize, open anchors.
+    fn prepare_from(spec: &OverlayLayer, host_cwd: &Path, mkdir: bool) -> io::Result<Self> {
+        let (path, work, kind) = match spec {
+            OverlayLayer::Lower { path } => {
+                let ap = resolve_anchored(path, host_cwd, mkdir)?;
+                (ap, None, OverlayLayerKind::Lower)
+            }
+            OverlayLayer::Upper { path, work } => {
+                let ap = resolve_anchored(path, host_cwd, mkdir)?;
+                let wk = work
+                    .as_ref()
+                    .map(|w| resolve_anchored(w, host_cwd, mkdir))
+                    .transpose()?;
+                (ap, wk, OverlayLayerKind::Upper)
+            }
+        };
+        Ok(Self { path, work, kind })
+    }
+}
+
+fn resolve_anchored(raw: &Path, host_cwd: &Path, mkdir: bool) -> io::Result<AnchoredPath> {
+    let mut ap = if raw.is_relative() {
+        AnchoredPath::new(host_cwd.join(raw))
+    } else {
+        AnchoredPath::new(raw.to_path_buf())
+    };
+    if mkdir
+        && !ap.path.exists() {
+            fs::create_dir_all(&ap.path)?;
+        }
+    ap.path = fs::canonicalize(&ap.path)?;
+    let _ = ap.open_anchor(host_cwd);
+    Ok(ap)
 }
 
 // ── OverlayFilesystem ──────────────────────────────────────────────────────
@@ -377,12 +554,15 @@ impl Filesystem for BindFilesystem {
 /// A filesystem that stacks multiple lower (read-only) and upper (read-write)
 /// layers at a single guest path.
 ///
-/// Contains a `Mount::Overlay` origin which is updated in-place during
-/// [`prepare`](Filesystem::prepare).
+/// `origin` is the immutable pre-resolve `Mount::Overlay` spec.
+/// `resolved_layers` is populated during [`prepare`](Filesystem::prepare).
 #[derive(Clone, Debug)]
 pub struct OverlayFilesystem {
-    /// The `Mount::Overlay` that produced this filesystem.
+    /// The immutable `Mount::Overlay` that produced this filesystem
+    /// (pre-resolve).
     pub origin: Mount,
+    /// Resolved overlay layers (canonicalized, with TOCTOU anchors).
+    resolved_layers: Vec<ResolvedOverlayLayer>,
 }
 
 impl Filesystem for OverlayFilesystem {
@@ -394,12 +574,22 @@ impl Filesystem for OverlayFilesystem {
         Some(&self.origin)
     }
 
+    fn try_unmap_host_path(&self, host_path: &Path) -> Option<PathBuf> {
+        let mount_point = self.origin.mount_point();
+        for layer in self.resolved_layers.iter().rev() {
+            if let Ok(suffix) = host_path.strip_prefix(layer.path()) {
+                return Some(super::normalize_path(mount_point.join(suffix)));
+            }
+        }
+        None
+    }
+
     fn mount_point(&self) -> &Path {
         self.origin.mount_point()
     }
 
     fn has_writable_layer(&self) -> bool {
-        self.origin.has_writable_layer()
+        self.resolved_layers.iter().any(|l| l.is_upper())
     }
 
     fn to_os_string(&self) -> OsString {
@@ -407,12 +597,15 @@ impl Filesystem for OverlayFilesystem {
     }
 
     fn prepare(&mut self, host_cwd: &Path, mkdir: bool) -> io::Result<()> {
-        self.origin.resolve_host_paths(host_cwd);
-        if mkdir {
-            self.origin.ensure_host_dirs()?;
-        }
-        self.origin.canonicalize_host()?;
-        self.origin.open_anchors(host_cwd);
+        let layers = match &self.origin {
+            Mount::Overlay { layers, .. } => layers,
+            _ => unreachable!(),
+        };
+        let resolved: Vec<ResolvedOverlayLayer> = layers
+            .iter()
+            .map(|spec| ResolvedOverlayLayer::prepare_from(spec, host_cwd, mkdir))
+            .collect::<io::Result<_>>()?;
+        self.resolved_layers = resolved;
         Ok(())
     }
 
@@ -426,23 +619,20 @@ impl Filesystem for OverlayFilesystem {
         op: Intent,
         ctx: &mut ResolveContext,
     ) -> io::Result<ResolutionResult> {
-        let layers = match &self.origin {
-            Mount::Overlay { layers, .. } => layers,
-            _ => unreachable!(),
-        };
-        resolve_layer_stack(vfs, layers, mount_point, sub_path, original_path, op, ctx)
+        resolve_layer_stack(
+            vfs,
+            &self.resolved_layers,
+            mount_point,
+            sub_path,
+            original_path,
+            op,
+            ctx,
+        )
     }
 
     fn writable_host_for(&self, sub_path: &Path) -> Option<PathBuf> {
-        match &self.origin {
-            Mount::Overlay { layers, .. } => {
-                let upper = layers
-                    .iter()
-                    .rfind(|l| matches!(l, OverlayLayer::Upper { .. }))?;
-                Some(upper.path().join(sub_path))
-            }
-            _ => unreachable!(),
-        }
+        let upper = self.resolved_layers.iter().rfind(|l| l.is_upper())?;
+        Some(upper.path().join(sub_path))
     }
 
     fn inject_readdir(
@@ -453,11 +643,7 @@ impl Filesystem for OverlayFilesystem {
         get_inode: &dyn Fn(u64, u64) -> u64,
     ) {
         use std::os::unix::ffi::OsStrExt;
-        let layers = match &self.origin {
-            Mount::Overlay { layers, .. } => layers,
-            _ => unreachable!(),
-        };
-        for layer in layers {
+        for layer in &self.resolved_layers {
             let layer_path = layer.path().join(sub_path);
             if let Ok(dir) = std::fs::read_dir(&layer_path) {
                 let entry_dir_path = layer_path.clone();
@@ -514,13 +700,10 @@ impl Filesystem for OverlayFilesystem {
     }
 
     fn lower_dir_exists(&self, sub_path: &Path) -> bool {
-        match &self.origin {
-            Mount::Overlay { layers, .. } => layers
-                .iter()
-                .filter(|l| matches!(l, OverlayLayer::Lower { .. }))
-                .any(|l| l.path().join(sub_path).is_dir()),
-            _ => unreachable!(),
-        }
+        self.resolved_layers
+            .iter()
+            .filter(|l| l.is_lower())
+            .any(|l| l.path().join(sub_path).is_dir())
     }
 
     fn lower_has_unwhiteouted_entry(
@@ -529,45 +712,35 @@ impl Filesystem for OverlayFilesystem {
         unwhiteouted: &HashSet<Vec<u8>>,
     ) -> bool {
         use std::os::unix::ffi::OsStrExt;
-        let layers = match &self.origin {
-            Mount::Overlay { layers, .. } => layers,
-            _ => unreachable!(),
-        };
-        for layer in layers
-            .iter()
-            .filter(|l| matches!(l, OverlayLayer::Lower { .. }))
-        {
+        for layer in self.resolved_layers.iter().filter(|l| l.is_lower()) {
             let lower_dir = layer.path().join(sub_path);
             if lower_dir.is_dir()
-                && let Ok(dir) = std::fs::read_dir(&lower_dir) {
-                    for entry in dir.flatten() {
-                        let name = entry.file_name();
-                        let name_bytes = name.as_bytes();
-                        if name_bytes == b"." || name_bytes == b".." {
-                            continue;
-                        }
-                        if !unwhiteouted.contains(name_bytes) {
-                            return true;
-                        }
+                && let Ok(dir) = std::fs::read_dir(&lower_dir)
+            {
+                for entry in dir.flatten() {
+                    let name = entry.file_name();
+                    let name_bytes = name.as_bytes();
+                    if name_bytes == b"." || name_bytes == b".." {
+                        continue;
+                    }
+                    if !unwhiteouted.contains(name_bytes) {
+                        return true;
                     }
                 }
+            }
         }
         false
     }
 
     fn whiteout_host_for_rename(&self, sub_path: &Path, _source_host: &Path) -> Option<PathBuf> {
-        let layers = match &self.origin {
-            Mount::Overlay { layers, .. } => layers,
-            _ => unreachable!(),
-        };
-        let ro_match = layers.iter().rposition(|l| {
-            matches!(l, OverlayLayer::Lower { .. })
-                && l.path().join(sub_path).symlink_metadata().is_ok()
-        })?;
-
-        let up = layers[ro_match + 1..]
+        let ro_match = self
+            .resolved_layers
             .iter()
-            .find(|l| matches!(l, OverlayLayer::Upper { .. }))?;
+            .rposition(|l| l.is_lower() && l.path().join(sub_path).symlink_metadata().is_ok())?;
+
+        let up = self.resolved_layers[ro_match + 1..]
+            .iter()
+            .find(|l| l.is_upper())?;
 
         let upper_host = up.path().join(sub_path);
         let parent = upper_host.parent()?;
@@ -576,12 +749,9 @@ impl Filesystem for OverlayFilesystem {
     }
 
     fn dir_exists_at(&self, sub_path: &Path) -> bool {
-        match &self.origin {
-            Mount::Overlay { layers, .. } => {
-                layers.iter().any(|l| l.path().join(sub_path).is_dir())
-            }
-            _ => unreachable!(),
-        }
+        self.resolved_layers
+            .iter()
+            .any(|l| l.path().join(sub_path).is_dir())
     }
 }
 
@@ -589,10 +759,10 @@ impl Filesystem for OverlayFilesystem {
 /// bottom (RO) layers, respecting whiteouts (`.wh.prefix`), and handling
 /// Copy-On-Write (CoW) for modifications.
 ///
-/// Operates on the raw `OverlayLayer` vector from a `Mount::Overlay`.
+/// Operates on the resolved overlay layers from `OverlayFilesystem`.
 pub(super) fn resolve_layer_stack(
     vfs: &VFS,
-    layers: &[OverlayLayer],
+    layers: &[ResolvedOverlayLayer],
     mount_point: &Path,
     sub_path: &Path,
     original_path: &Path,
@@ -611,15 +781,9 @@ pub(super) fn resolve_layer_stack(
 
     let sub_components: Vec<_> = sub_path.components().map(|c| c.as_os_str()).collect();
     if sub_components.is_empty() {
-        let path = if let Some(up) = layers
-            .iter()
-            .rfind(|l| matches!(l, OverlayLayer::Upper { .. }))
-        {
+        let path = if let Some(up) = layers.iter().rfind(|l| l.is_upper()) {
             up.path().to_path_buf()
-        } else if let Some(low) = layers
-            .iter()
-            .rfind(|l| matches!(l, OverlayLayer::Lower { .. }))
-        {
+        } else if let Some(low) = layers.iter().rfind(|l| l.is_lower()) {
             low.path().to_path_buf()
         } else {
             EMPTY_MOUNT_DIR.clone()
@@ -643,14 +807,8 @@ pub(super) fn resolve_layer_stack(
         });
     }
 
-    let uppers: Vec<&OverlayLayer> = layers
-        .iter()
-        .filter(|l| matches!(l, OverlayLayer::Upper { .. }))
-        .collect();
-    let lowers: Vec<&OverlayLayer> = layers
-        .iter()
-        .filter(|l| matches!(l, OverlayLayer::Lower { .. }))
-        .collect();
+    let uppers: Vec<&ResolvedOverlayLayer> = layers.iter().filter(|l| l.is_upper()).collect();
+    let lowers: Vec<&ResolvedOverlayLayer> = layers.iter().filter(|l| l.is_lower()).collect();
 
     debug!(
         "Mount stack for resolution: {} uppers, {} lowers",
@@ -660,7 +818,7 @@ pub(super) fn resolve_layer_stack(
 
     let upper = uppers.last().copied();
 
-    let mut current_upper_dir = if let Some(up) = &upper {
+    let mut current_upper_dir = if let Some(up) = upper {
         up.path().to_path_buf()
     } else {
         PathBuf::new()
@@ -931,13 +1089,11 @@ pub(super) fn resolve_layer_stack(
     if is_in_lower {
         let target_low = layers
             .iter()
-            .filter(|l| matches!(l, OverlayLayer::Lower { .. }))
+            .filter(|l| l.is_lower())
             .rfind(|l| found_lower_path.starts_with(l.path()));
         let active_upper = target_low.and_then(|low| {
             let start_idx = layers.iter().position(|l| l.path() == low.path())?;
-            layers[start_idx..]
-                .iter()
-                .find(|l| matches!(l, OverlayLayer::Upper { .. }))
+            layers[start_idx..].iter().find(|l| l.is_upper())
         });
 
         if op == Intent::Write
@@ -1364,6 +1520,10 @@ impl Filesystem for EmptyFilesystem {
     }
 
     fn origin(&self) -> Option<&Mount> {
+        None
+    }
+
+    fn try_unmap_host_path(&self, _host_path: &Path) -> Option<PathBuf> {
         None
     }
 

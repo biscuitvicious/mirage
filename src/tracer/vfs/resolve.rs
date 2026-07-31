@@ -452,15 +452,11 @@ impl VFS {
 
         debug!(
             ?normalized_host,
-            "try_mask_host_path: checking against mounts"
+            "try_mask_host_path: checking against mounted filesystems"
         );
 
-        for m in self.mount_stack.filesystems.iter().rev() {
-            let mount = match m.origin() {
-                Some(mo) => mo,
-                None => continue,
-            };
-            let Some(candidate_guest) = mount.try_unmap_host_path(&normalized_host) else {
+        for fs in self.mount_stack.filesystems.iter().rev() {
+            let Some(candidate_guest) = fs.try_unmap_host_path(&normalized_host) else {
                 continue;
             };
 
@@ -471,8 +467,7 @@ impl VFS {
                 super::Intent::Read,
                 super::Links::Remain,
                 Path::new("/"),
-            ) && (mount.try_unmap_host_path(&res.host_path).is_some()
-                || normalized_host.starts_with(&res.host_path))
+            ) && fs.try_unmap_host_path(&res.host_path).is_some()
             {
                 return Some(candidate_guest);
             }

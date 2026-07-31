@@ -151,16 +151,6 @@ pub enum Bootstrap {
     Handover(Box<BootstrapHandover>),
 }
 
-/// Resolve the guest working directory from CLI args + host CWD + VFS.
-///
-/// Algorithm:
-/// 1. Walk mounts (latest first preferred by depth) to find the one whose host
-///    path is a prefix of the host CWD.
-/// 2. Compute snapped CWD = mount.guest + suffix (remaining host path after the
-///    matching host prefix).
-/// 3. If orphaned (no mount covers host CWD): snap to guest root if `/` is
-///    overmounted, otherwise use host CWD as-is.
-/// 4. If a `work_dir_arg` is given, join it to the snapped CWD.
 /// Options for bootstrapping a traced process.
 #[derive(Debug)]
 pub struct BootstrapOptions {
@@ -178,6 +168,16 @@ pub struct BootstrapOptions {
 }
 
 impl Bootstrap {
+    /// Resolve the guest working directory from CLI args + host CWD + VFS.
+    ///
+    /// Algorithm:
+    /// 1. Walk mounts (latest first preferred by depth) to find the one whose host
+    ///    path is a prefix of the host CWD.
+    /// 2. Compute snapped CWD = mount.guest + suffix (remaining host path after the
+    ///    matching host prefix).
+    /// 3. If orphaned (no mount covers host CWD): snap to guest root if `/` is
+    ///    overmounted, otherwise use host CWD as-is.
+    /// 4. If a `work_dir_arg` is given, join it to the snapped CWD.
     pub fn new(opts: BootstrapOptions) -> Result<Self> {
         let BootstrapOptions {
             vfs,
@@ -1299,7 +1299,7 @@ mod tests {
         vfs.push_mount(
             Mount::Bind {
                 mount_point: PathBuf::from("/mnt1"),
-                host: host_a.clone().into(),
+                host: host_a.clone(),
                 mode: Some(super::super::vfs::AccessMode::ReadOnly),
             },
             Path::new("/"),
@@ -1309,7 +1309,7 @@ mod tests {
         vfs.push_mount(
             Mount::Bind {
                 mount_point: PathBuf::from("/mnt2"),
-                host: host_ab.clone().into(),
+                host: host_ab.clone(),
                 mode: Some(super::super::vfs::AccessMode::ReadOnly),
             },
             Path::new("/"),
@@ -1336,7 +1336,7 @@ mod tests {
         vfs.push_mount(
             Mount::Bind {
                 mount_point: PathBuf::from("/"),
-                host: jail.clone().into(),
+                host: jail.clone(),
                 mode: Some(super::super::vfs::AccessMode::ReadOnly),
             },
             Path::new("/"),
@@ -1362,7 +1362,7 @@ mod tests {
         vfs.push_mount(
             Mount::Bind {
                 mount_point: PathBuf::from("/mnt1"),
-                host: host_dir.clone().into(),
+                host: host_dir.clone(),
                 mode: Some(super::super::vfs::AccessMode::ReadOnly),
             },
             Path::new("/"),
@@ -1372,7 +1372,7 @@ mod tests {
         vfs.push_mount(
             Mount::Bind {
                 mount_point: PathBuf::from("/mnt2"),
-                host: host_dir.clone().into(),
+                host: host_dir.clone(),
                 mode: Some(super::super::vfs::AccessMode::ReadOnly),
             },
             Path::new("/"),
@@ -1398,7 +1398,7 @@ mod tests {
         vfs.push_mount(
             Mount::Bind {
                 mount_point: PathBuf::from("/app"),
-                host: host_dir.clone().into(),
+                host: host_dir.clone(),
                 mode: Some(super::super::vfs::AccessMode::ReadWrite),
             },
             Path::new("/"),

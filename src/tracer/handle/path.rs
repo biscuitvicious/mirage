@@ -772,7 +772,7 @@ mod tests {
         // Setup a bind mount where host_path is /guest_a
         let mount = Mount::Bind {
             mount_point: PathBuf::from("/guest_b"),
-            host: PathBuf::from("/guest_a").into(),
+            host: PathBuf::from("/guest_a"),
             mode: Some(AccessMode::ReadOnly),
         };
         let (_vfs, thread) = make_test_thread(vec![mount]);

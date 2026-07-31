@@ -19,10 +19,10 @@ fn test_vfs_delta_root() -> io::Result<()> {
         mount_point: PathBuf::from("/"),
         layers: vec![
             OverlayLayer::Lower {
-                path: AnchoredPath::new(jail.path().to_path_buf()),
+                path: jail.path().to_path_buf(),
             },
             OverlayLayer::Upper {
-                path: AnchoredPath::new(delta.path().to_path_buf()),
+                path: delta.path().to_path_buf(),
                 work: None,
             },
         ],
@@ -69,12 +69,12 @@ fn test_vfs_nested_ro_rw() -> io::Result<()> {
 
     vfs.mount_stack.push_last(Mount::Bind {
         mount_point: PathBuf::from("/work"),
-        host: AnchoredPath::new(low.path().to_path_buf()),
+        host: low.path().to_path_buf(),
         mode: Some(AccessMode::ReadOnly),
     });
     vfs.mount_stack.push_last(Mount::Bind {
         mount_point: PathBuf::from("/work/sub"),
-        host: AnchoredPath::new(sub.path().to_path_buf()),
+        host: sub.path().to_path_buf(),
         mode: Some(AccessMode::ReadWrite),
     });
 
@@ -122,13 +122,13 @@ fn test_vfs_multi_lower_overlay() -> io::Result<()> {
         mount_point: PathBuf::from("/work"),
         layers: vec![
             OverlayLayer::Lower {
-                path: AnchoredPath::new(low1.path().to_path_buf()),
+                path: low1.path().to_path_buf(),
             },
             OverlayLayer::Lower {
-                path: AnchoredPath::new(low2.path().to_path_buf()),
+                path: low2.path().to_path_buf(),
             },
             OverlayLayer::Upper {
-                path: AnchoredPath::new(up.path().to_path_buf()),
+                path: up.path().to_path_buf(),
                 work: None,
             },
         ],
@@ -177,11 +177,11 @@ fn test_vfs_atomic_copy_up_wk() -> io::Result<()> {
         mount_point: PathBuf::from("/work"),
         layers: vec![
             OverlayLayer::Lower {
-                path: low.path().to_path_buf().into(),
+                path: low.path().to_path_buf(),
             },
             OverlayLayer::Upper {
-                path: up.path().to_path_buf().into(),
-                work: Some(wk.path().to_path_buf().into()),
+                path: up.path().to_path_buf(),
+                work: Some(wk.path().to_path_buf()),
             },
         ],
     });
@@ -209,10 +209,10 @@ fn test_vfs_scenario_whiteout() -> io::Result<()> {
         mount_point: PathBuf::from("/work"),
         layers: vec![
             OverlayLayer::Lower {
-                path: AnchoredPath::new(low.path().to_path_buf()),
+                path: low.path().to_path_buf(),
             },
             OverlayLayer::Upper {
-                path: AnchoredPath::new(up.path().to_path_buf()),
+                path: up.path().to_path_buf(),
                 work: None,
             },
         ],
@@ -259,10 +259,10 @@ fn test_vfs_atomic_copy_up_no_wk() -> io::Result<()> {
         mount_point: PathBuf::from("/work"),
         layers: vec![
             OverlayLayer::Lower {
-                path: AnchoredPath::new(low.path().to_path_buf()),
+                path: low.path().to_path_buf(),
             },
             OverlayLayer::Upper {
-                path: AnchoredPath::new(up.path().to_path_buf()),
+                path: up.path().to_path_buf(),
                 work: None,
             },
         ],
@@ -297,10 +297,10 @@ fn test_vfs_deep_nested_whiteout() -> io::Result<()> {
         mount_point: PathBuf::from("/work"),
         layers: vec![
             OverlayLayer::Lower {
-                path: AnchoredPath::new(low.path().to_path_buf()),
+                path: low.path().to_path_buf(),
             },
             OverlayLayer::Upper {
-                path: AnchoredPath::new(up.path().to_path_buf()),
+                path: up.path().to_path_buf(),
                 work: None,
             },
         ],
@@ -351,10 +351,10 @@ fn test_vfs_whiteout_resurrection() -> io::Result<()> {
         mount_point: PathBuf::from("/work"),
         layers: vec![
             OverlayLayer::Lower {
-                path: AnchoredPath::new(low.path().to_path_buf()),
+                path: low.path().to_path_buf(),
             },
             OverlayLayer::Upper {
-                path: AnchoredPath::new(up.path().to_path_buf()),
+                path: up.path().to_path_buf(),
                 work: None,
             },
         ],
@@ -404,10 +404,10 @@ fn test_vfs_recursive_directory_rename() -> io::Result<()> {
         mount_point: PathBuf::from("/work"),
         layers: vec![
             OverlayLayer::Lower {
-                path: AnchoredPath::new(low.path().to_path_buf()),
+                path: low.path().to_path_buf(),
             },
             OverlayLayer::Upper {
-                path: AnchoredPath::new(up.path().to_path_buf()),
+                path: up.path().to_path_buf(),
                 work: None,
             },
         ],
@@ -447,10 +447,10 @@ fn test_vfs_opaque_directory_resurrection() -> io::Result<()> {
         mount_point: PathBuf::from("/work"),
         layers: vec![
             OverlayLayer::Lower {
-                path: AnchoredPath::new(low.path().to_path_buf()),
+                path: low.path().to_path_buf(),
             },
             OverlayLayer::Upper {
-                path: AnchoredPath::new(up.path().to_path_buf()),
+                path: up.path().to_path_buf(),
                 work: None,
             },
         ],
@@ -520,10 +520,10 @@ fn test_vfs_readdir_opaque_clearing() -> io::Result<()> {
         mount_point: PathBuf::from("/work"),
         layers: vec![
             OverlayLayer::Lower {
-                path: AnchoredPath::new(low.path().to_path_buf()),
+                path: low.path().to_path_buf(),
             },
             OverlayLayer::Upper {
-                path: AnchoredPath::new(up.path().to_path_buf()),
+                path: up.path().to_path_buf(),
                 work: None,
             },
         ],
@@ -557,10 +557,10 @@ fn test_vfs_resolve_resurrection_file_vs_dir() -> io::Result<()> {
         mount_point: PathBuf::from("/work"),
         layers: vec![
             OverlayLayer::Lower {
-                path: AnchoredPath::new(low.path().to_path_buf()),
+                path: low.path().to_path_buf(),
             },
             OverlayLayer::Upper {
-                path: AnchoredPath::new(up.path().to_path_buf()),
+                path: up.path().to_path_buf(),
                 work: None,
             },
         ],
@@ -621,10 +621,10 @@ fn test_vfs_rmdir_virtual_internal_cleanup() -> io::Result<()> {
         mount_point: PathBuf::from("/work"),
         layers: vec![
             OverlayLayer::Lower {
-                path: AnchoredPath::new(lo.path().to_path_buf()),
+                path: lo.path().to_path_buf(),
             },
             OverlayLayer::Upper {
-                path: AnchoredPath::new(up.path().to_path_buf()),
+                path: up.path().to_path_buf(),
                 work: None,
             },
         ],
@@ -658,10 +658,10 @@ fn test_rmdir_virtual_lower_layer_not_empty() -> io::Result<()> {
         mount_point: PathBuf::from("/work"),
         layers: vec![
             OverlayLayer::Lower {
-                path: AnchoredPath::new(lo.path().to_path_buf()),
+                path: lo.path().to_path_buf(),
             },
             OverlayLayer::Upper {
-                path: AnchoredPath::new(up.path().to_path_buf()),
+                path: up.path().to_path_buf(),
                 work: None,
             },
         ],
@@ -706,10 +706,10 @@ fn test_rmdir_virtual_deepest_match() -> io::Result<()> {
         mount_point: PathBuf::from("/work"),
         layers: vec![
             OverlayLayer::Lower {
-                path: AnchoredPath::new(outer_lower.path().to_path_buf()),
+                path: outer_lower.path().to_path_buf(),
             },
             OverlayLayer::Upper {
-                path: AnchoredPath::new(outer_upper.path().to_path_buf()),
+                path: outer_upper.path().to_path_buf(),
                 work: None,
             },
         ],
@@ -718,10 +718,10 @@ fn test_rmdir_virtual_deepest_match() -> io::Result<()> {
         mount_point: PathBuf::from("/work/inner"),
         layers: vec![
             OverlayLayer::Lower {
-                path: AnchoredPath::new(inner_lower.path().to_path_buf()),
+                path: inner_lower.path().to_path_buf(),
             },
             OverlayLayer::Upper {
-                path: AnchoredPath::new(inner_upper.path().to_path_buf()),
+                path: inner_upper.path().to_path_buf(),
                 work: None,
             },
         ],
@@ -762,10 +762,10 @@ fn test_vfs_nested_mounts_deep() -> io::Result<()> {
         mount_point: PathBuf::from("/work"),
         layers: vec![
             OverlayLayer::Lower {
-                path: AnchoredPath::new(lower1.path().to_path_buf()),
+                path: lower1.path().to_path_buf(),
             },
             OverlayLayer::Upper {
-                path: AnchoredPath::new(upper1.path().to_path_buf()),
+                path: upper1.path().to_path_buf(),
                 work: None,
             },
         ],
@@ -776,10 +776,10 @@ fn test_vfs_nested_mounts_deep() -> io::Result<()> {
         mount_point: PathBuf::from("/work/outer/inner"),
         layers: vec![
             OverlayLayer::Lower {
-                path: AnchoredPath::new(lower2.path().to_path_buf()),
+                path: lower2.path().to_path_buf(),
             },
             OverlayLayer::Upper {
-                path: AnchoredPath::new(upper2.path().to_path_buf()),
+                path: upper2.path().to_path_buf(),
                 work: None,
             },
         ],
@@ -832,10 +832,10 @@ fn test_overlay_dir_merge_readdir() -> io::Result<()> {
         mount_point: PathBuf::from("/"),
         layers: vec![
             OverlayLayer::Lower {
-                path: AnchoredPath::new(lower.path().to_path_buf()),
+                path: lower.path().to_path_buf(),
             },
             OverlayLayer::Upper {
-                path: AnchoredPath::new(upper.path().to_path_buf()),
+                path: upper.path().to_path_buf(),
                 work: None,
             },
         ],
@@ -915,10 +915,10 @@ fn test_resolve_missing_intermediate_upper_not_found() -> io::Result<()> {
         mount_point: PathBuf::from("/"),
         layers: vec![
             OverlayLayer::Lower {
-                path: AnchoredPath::new(lower.path().to_path_buf()),
+                path: lower.path().to_path_buf(),
             },
             OverlayLayer::Upper {
-                path: AnchoredPath::new(upper.path().to_path_buf()),
+                path: upper.path().to_path_buf(),
                 work: None,
             },
         ],
@@ -951,10 +951,10 @@ fn test_vfs_rename_over_dangling_symlink() -> io::Result<()> {
         mount_point: PathBuf::from("/work"),
         layers: vec![
             OverlayLayer::Lower {
-                path: AnchoredPath::new(lower.path().to_path_buf()),
+                path: lower.path().to_path_buf(),
             },
             OverlayLayer::Upper {
-                path: AnchoredPath::new(upper.path().to_path_buf()),
+                path: upper.path().to_path_buf(),
                 work: None,
             },
         ],
@@ -993,10 +993,10 @@ fn test_vfs_rename_over_symlink_pointing_to_dir() -> io::Result<()> {
         mount_point: PathBuf::from("/work"),
         layers: vec![
             OverlayLayer::Lower {
-                path: AnchoredPath::new(lower.path().to_path_buf()),
+                path: lower.path().to_path_buf(),
             },
             OverlayLayer::Upper {
-                path: AnchoredPath::new(upper.path().to_path_buf()),
+                path: upper.path().to_path_buf(),
                 work: None,
             },
         ],
@@ -1045,10 +1045,10 @@ fn test_vfs_rename_dir_over_symlink_pointing_to_dir() -> io::Result<()> {
         mount_point: PathBuf::from("/work"),
         layers: vec![
             OverlayLayer::Lower {
-                path: AnchoredPath::new(lower.path().to_path_buf()),
+                path: lower.path().to_path_buf(),
             },
             OverlayLayer::Upper {
-                path: AnchoredPath::new(upper.path().to_path_buf()),
+                path: upper.path().to_path_buf(),
                 work: None,
             },
         ],
@@ -1090,10 +1090,10 @@ fn test_vfs_rename_over_whiteout() -> io::Result<()> {
         mount_point: PathBuf::from("/work"),
         layers: vec![
             OverlayLayer::Lower {
-                path: AnchoredPath::new(lower.path().to_path_buf()),
+                path: lower.path().to_path_buf(),
             },
             OverlayLayer::Upper {
-                path: AnchoredPath::new(upper.path().to_path_buf()),
+                path: upper.path().to_path_buf(),
                 work: None,
             },
         ],
@@ -1141,14 +1141,14 @@ fn test_vfs_rename_multi_lower_topmost_whiteout() -> io::Result<()> {
         mount_point: PathBuf::from("/work"),
         layers: vec![
             OverlayLayer::Lower {
-                path: lower1.path().to_path_buf().into(),
+                path: lower1.path().to_path_buf(),
             },
             OverlayLayer::Lower {
-                path: lower2.path().to_path_buf().into(),
+                path: lower2.path().to_path_buf(),
             },
             OverlayLayer::Upper {
-                path: upper.path().to_path_buf().into(),
-                work: Some(work.path().to_path_buf().into()),
+                path: upper.path().to_path_buf(),
+                work: Some(work.path().to_path_buf()),
             },
         ],
     });
@@ -1187,11 +1187,11 @@ fn test_vfs_rename_dangling_symlink_in_lower_layer_whiteout() -> io::Result<()> 
         mount_point: PathBuf::from("/work"),
         layers: vec![
             OverlayLayer::Lower {
-                path: lower.path().to_path_buf().into(),
+                path: lower.path().to_path_buf(),
             },
             OverlayLayer::Upper {
-                path: upper.path().to_path_buf().into(),
-                work: Some(work.path().to_path_buf().into()),
+                path: upper.path().to_path_buf(),
+                work: Some(work.path().to_path_buf()),
             },
         ],
     });
@@ -1231,10 +1231,10 @@ fn test_overlay_file_layer_sub_path_resolved() -> io::Result<()> {
         mount_point: PathBuf::from("/mnt"),
         layers: vec![
             OverlayLayer::Lower {
-                path: AnchoredPath::new(low_file.clone()),
+                path: low_file.clone(),
             },
             OverlayLayer::Upper {
-                path: AnchoredPath::new(up_dir.clone()),
+                path: up_dir.clone(),
                 work: None,
             },
         ],
@@ -1271,7 +1271,7 @@ fn test_overlay_file_layer_enotdir() -> io::Result<()> {
     vfs.mount_stack.push_last(Mount::Overlay {
         mount_point: PathBuf::from("/mnt"),
         layers: vec![OverlayLayer::Lower {
-            path: AnchoredPath::new(low_file),
+            path: low_file,
         }],
     });
 
@@ -1306,10 +1306,10 @@ fn test_overlay_upper_file_layer_enotdir() -> io::Result<()> {
         mount_point: PathBuf::from("/mnt"),
         layers: vec![
             OverlayLayer::Lower {
-                path: AnchoredPath::new(low_dir),
+                path: low_dir,
             },
             OverlayLayer::Upper {
-                path: AnchoredPath::new(up_file),
+                path: up_file,
                 work: None,
             },
         ],
@@ -1345,10 +1345,10 @@ fn test_overlay_whiteout_file_recreated_as_dir() -> io::Result<()> {
         mount_point: PathBuf::from("/work"),
         layers: vec![
             OverlayLayer::Lower {
-                path: AnchoredPath::new(low.path().to_path_buf()),
+                path: low.path().to_path_buf(),
             },
             OverlayLayer::Upper {
-                path: AnchoredPath::new(up.path().to_path_buf()),
+                path: up.path().to_path_buf(),
                 work: None,
             },
         ],
@@ -1405,10 +1405,10 @@ fn test_overlay_whiteout_file_not_recreated() -> io::Result<()> {
         mount_point: PathBuf::from("/work"),
         layers: vec![
             OverlayLayer::Lower {
-                path: AnchoredPath::new(low.path().to_path_buf()),
+                path: low.path().to_path_buf(),
             },
             OverlayLayer::Upper {
-                path: AnchoredPath::new(up.path().to_path_buf()),
+                path: up.path().to_path_buf(),
                 work: None,
             },
         ],
@@ -1459,10 +1459,10 @@ fn test_overlay_dir_in_lower_file_in_upper_enotdir() -> io::Result<()> {
         mount_point: PathBuf::from("/mnt"),
         layers: vec![
             OverlayLayer::Lower {
-                path: AnchoredPath::new(low_path),
+                path: low_path,
             },
             OverlayLayer::Upper {
-                path: AnchoredPath::new(up_path),
+                path: up_path,
                 work: None,
             },
         ],
