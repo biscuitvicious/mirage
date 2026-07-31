@@ -312,16 +312,16 @@ impl VFS {
                     fs::read_link(&res.host_path)?
                 };
 
-                // Calculate the absolute HOST target
-                let host_target = if target.is_absolute() {
-                    target.to_path_buf()
+                // Symlink payloads are guest-namespace strings: symlink/symlinkat
+                // passes the payload verbatim, and layers provisioned for mounting
+                // contain guest-relative paths. Construct the new guest path
+                // directly — no host round-trip, no backwards resolution.
+                let mut new_path = if target.is_absolute() {
+                    super::normalize_path(&target)
                 } else {
-                    let parent = res.host_path.parent().unwrap_or(Path::new("/"));
-                    parent.join(&target)
+                    let parent = resolved_guest.parent().unwrap_or(Path::new("/"));
+                    super::normalize_path(parent.join(&target))
                 };
-
-                // Convert back to absolute GUEST target
-                let mut new_path = self.mask_host_path(&host_target);
 
                 // Append remaining components
                 for next_comp in &components[i + 1..] {
@@ -437,9 +437,6 @@ impl VFS {
         }
     }
 
-    /// Validated host→guest path conversion.
-    ///
-    /// Iterates mounts in reverse (most recently pushed first). For each
     /// Validated host→guest path conversion returning Option<PathBuf>.
     ///
     /// Iterates mounts in reverse (most recently pushed first). For each
@@ -447,6 +444,12 @@ impl VFS {
     /// (`self.resolve(...)`) to verify that the candidate `guest_path`
     /// resolves back to a host path matching the same layer. If shadowed or
     /// invalid, iteration continues. Returns None if no mount layer matches.
+    ///
+    /// Backwards resolution is heuristic by nature — it cannot distinguish
+    /// guest-namespace strings from host paths. Use ONLY where the guest path
+    /// is genuinely unknowable by forward tracking: bootstrap-time guest cwd
+    /// and inherited-FD snapshots. Everywhere else, track the guest path
+    /// forward (`fd_paths`, `exe_guest_path`, guest-space symlink payloads).
     pub fn try_mask_host_path(&self, host_path: impl AsRef<Path>) -> Option<PathBuf> {
         let normalized_host = super::normalize_path(host_path);
 
@@ -461,13 +464,22 @@ impl VFS {
             };
 
             // Double-resolve validation: verify candidate_guest resolves through VFS
-            // back to a host path matching the same mount.
+            // back to a host path that unmaps through the SAME mount to the SAME
+            // candidate (round-trip closure). A same-filesystem check alone is not
+            // enough: if the candidate is shadowed by a deeper mount whose host
+            // backing happens to also be a prefix-match for this mount, the
+            // resolved host path can unmap through this mount to a *different*
+            // guest path while still returning `Some`. Requiring the unmap to
+            // round-trip back to `candidate_guest` rejects that false positive
+            // while still accepting legitimate cases (overlay lower candidate
+            // resolving to the upper file, intra-mount symlink redirects, etc.).
             if let Ok(res) = self.resolve(
                 &candidate_guest,
                 super::Intent::Read,
                 super::Links::Remain,
                 Path::new("/"),
-            ) && fs.try_unmap_host_path(&res.host_path).is_some()
+            ) && fs.try_unmap_host_path(&res.host_path).as_deref()
+                == Some(candidate_guest.as_path())
             {
                 return Some(candidate_guest);
             }

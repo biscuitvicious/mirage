@@ -77,6 +77,7 @@ tracer/
 - `EXDEV` enforced for cross-virtual-mount renames.
 - `/dev`, `/proc`, `/sys` pass through to host untouched.
 - Paths and directory entry names are handled as `OsString`/`&OsStr` to perfectly preserve raw byte-sequences, preventing file lookup failures when a guest operates on non-UTF8 filenames.
+- Guest paths are tracked **forward**, never backwards-resolved: `env.fd_paths` (set at open/dup/creat/bootstrap), `env.exe_guest_path` (set at exec), symlink payloads (guest-namespace, stored verbatim). `/proc/self/fd/N`, `cwd`, `exe`, `root` readlinks are synthesized from this state. `vfs.mask_host_path` is bootstrap-only (guest cwd, inherited FDs).
 
 ## Conventions
 

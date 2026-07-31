@@ -32,9 +32,15 @@ use super::memory::scratch::TracerScratchArea;
 pub struct ProcessEnvironment {
     /// Current working directory from the guest's perspective.
     pub cwd: PathBuf,
-    /// Maps FD numbers to guest paths for directory FDs. Used to resolve dirfd
-    /// arguments in `*at` syscalls without hitting procfs.
+    /// Maps FD numbers to guest paths for path FDs. Populated at FD creation
+    /// (open/openat/openat2/creat, dup family, inherited FDs at bootstrap) and
+    /// used to resolve dirfd arguments in `*at` syscalls and synthesize
+    /// `/proc/self/fd/N` readlinks without backwards-resolving host paths.
     pub fd_paths: HashMap<u64, PathBuf>,
+    /// Guest path of the currently executed binary. Set on successful execve;
+    /// used to synthesize `/proc/self/exe` readlink results without
+    /// backwards-resolving the host path.
+    pub exe_guest_path: Option<PathBuf>,
     /// Set of FDs that are synthetic (created by Mirage for virtual ancestors).
     /// These FDs don't correspond to real kernel FDs and must be handled
     /// specially.
@@ -67,6 +73,7 @@ impl ProcessEnvironment {
         ProcessEnvironment {
             cwd: PathBuf::from("/"),
             fd_paths: HashMap::new(),
+            exe_guest_path: None,
             synthetic_fds: HashSet::new(),
             scratch_area: None,
             pending_scratch_area: None,
@@ -156,6 +163,7 @@ impl ProcessEnvironment {
         Arc::new(RefCell::new(Self {
             cwd: parent.cwd.clone(),
             fd_paths: parent.fd_paths.clone(),
+            exe_guest_path: parent.exe_guest_path.clone(),
             synthetic_fds: parent.synthetic_fds.clone(),
             scratch_area: parent.scratch_area.clone(),
             pending_scratch_area: None,

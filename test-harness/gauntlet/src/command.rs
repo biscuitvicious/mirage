@@ -45,6 +45,7 @@ pub struct Command {
     gid: Option<u32>,
     context_store: GauntletTemp,
     timeout: Option<Duration>,
+    stdin_path: Option<PathBuf>,
 }
 
 /// The outcome of executing a command.
@@ -86,6 +87,7 @@ impl Command {
             gid: None,
             context_store: gauntlet.tmp.clone(),
             timeout: None,
+            stdin_path: None,
         }
     }
 
@@ -174,6 +176,17 @@ impl Command {
         self
     }
 
+    /// Sets the file to use as the spawned mirage process's stdin (fd 0).
+    ///
+    /// This is opened by the host *before* mirage forks, letting tests
+    /// exercise inherited-FD bootstrap behavior (`populate_initial_fds`):
+    /// the file survives fork+exec and lands on the traced command's fd 0
+    /// exactly as it would for a real shell redirection into mirage.
+    pub fn stdin_path(mut self, path: impl Into<PathBuf>) -> Self {
+        self.stdin_path = Some(path.into());
+        self
+    }
+
     #[track_caller]
     pub fn ok(self) -> Report {
         let report = self.execute();
@@ -245,8 +258,11 @@ impl Command {
         let env_vars = self.build_env_vars(session.log_port());
 
         let bin = self.mirage_cmd_path.clone();
-        let mut cmd_handle = cmd(&bin, &args)
-            .full_env(&env_vars)
+        let mut cmd_handle = cmd(&bin, &args).full_env(&env_vars);
+        if let Some(stdin_path) = self.stdin_path.clone() {
+            cmd_handle = cmd_handle.stdin_path(stdin_path);
+        }
+        let mut cmd_handle = cmd_handle
             .stdout_file(session.take_stdout_write())
             .stderr_file(session.take_stderr_write())
             .unchecked()

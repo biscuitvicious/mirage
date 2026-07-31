@@ -178,6 +178,14 @@ impl SyscallDef {
         self.flags_arg_find("open_flags").is_some() || self.struct_arg_find("open_how").is_some()
     }
 
+    /// Returns true if the syscall creates a new path-backed file descriptor
+    /// (open, openat, openat2, creat, ...). Covers `creat` (which has an
+    /// `open_mode` but no `open_flags`) and any other FD-returning path
+    /// syscall, plus the legacy `open` whose registry `ret` is `Void`.
+    pub fn creates_path_fd(&self) -> bool {
+        self.is_open() || (self.ret == RetType::Fd && self.paths != PathRelation::None)
+    }
+
     /// Returns true if the syscall belongs to the 'chown' family (chown,
     /// lchown, fchownat, etc).
     pub fn is_chown(&self) -> bool {
@@ -189,8 +197,10 @@ impl SyscallDef {
     /// Returns true if the syscall belongs to the 'access' family (access,
     /// faccessat, etc).
     pub fn is_access(&self) -> bool {
-        // The access family uses 'open_mode' flags but is not an 'open' operation.
-        self.flags_arg_find("open_mode").is_some() && !self.is_open()
+        // The access family uses 'open_mode' flags but is not an 'open' operation
+        // and does not create a path-backed FD (excludes `creat`, which also
+        // carries an 'open_mode' collection).
+        self.flags_arg_find("open_mode").is_some() && !self.is_open() && !self.creates_path_fd()
     }
 }
 

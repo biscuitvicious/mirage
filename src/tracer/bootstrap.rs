@@ -102,6 +102,7 @@ pub struct BootstrapInit {
     pub stats: Arc<RefCell<ProgramStats>>,
     pub host_workdir: PathBuf,
     pub guest_workdir: PathBuf,
+    pub guest_exe_path: PathBuf,
     pub c_host_cmd: CString,
     pub argv: Vec<CString>,
     pub envp: Vec<CString>,
@@ -129,6 +130,7 @@ pub struct BootstrapForkParent {
     pub vfs: VFS,
     pub stats: Arc<RefCell<ProgramStats>>,
     pub guest_workdir: PathBuf,
+    pub guest_exe_path: PathBuf,
     pub quiet: bool,
     pub seccomp: bool,
     pub identity: IdentityConfig,
@@ -171,10 +173,10 @@ impl Bootstrap {
     /// Resolve the guest working directory from CLI args + host CWD + VFS.
     ///
     /// Algorithm:
-    /// 1. Walk mounts (latest first preferred by depth) to find the one whose host
-    ///    path is a prefix of the host CWD.
-    /// 2. Compute snapped CWD = mount.guest + suffix (remaining host path after the
-    ///    matching host prefix).
+    /// 1. Walk mounts (latest first takes precedence over depth) to find the one whose
+    ///    host path is a prefix of the host CWD.
+    /// 2. Compute snapped CWD = mount.guest + suffix (remaining host path after
+    ///    the matching host prefix).
     /// 3. If orphaned (no mount covers host CWD): snap to guest root if `/` is
     ///    overmounted, otherwise use host CWD as-is.
     /// 4. If a `work_dir_arg` is given, join it to the snapped CWD.
@@ -232,6 +234,7 @@ impl Bootstrap {
             )
             .with_context(|| format!("Failed to resolve command {:?}", guest_bin_path))?;
         let host_bin_path = &resolved_bin.host_path;
+        let guest_exe_path = resolved_bin.guest_path.clone();
 
         // If the binary has a PT_INTERP that lives inside a mount
         // (e.g. musl ld inside an Alpine rootfs), we must execve the
@@ -277,6 +280,7 @@ impl Bootstrap {
             stats,
             host_workdir,
             guest_workdir,
+            guest_exe_path,
             c_host_cmd,
             argv,
             envp: c_envp,
@@ -415,6 +419,7 @@ impl BootstrapInit {
                     vfs: self.vfs,
                     stats: self.stats,
                     guest_workdir: self.guest_workdir,
+                    guest_exe_path: self.guest_exe_path,
                     quiet: self.quiet,
                     seccomp,
                     identity: self.identity,
@@ -732,10 +737,16 @@ impl BootstrapForkParent {
                 ));
             }
 
-            // Set the guest's cwd, so that relative paths resolve correctly
-            root_thread.env.borrow_mut().cwd = self.guest_workdir.clone();
+            {
+                let mut env_mut = root_thread.env.borrow_mut();
 
-            // Snapshot inherited directory FDs so *at syscalls can resolve
+                // Set the guest's cwd, so that relative paths resolve correctly
+                env_mut.cwd = self.guest_workdir.clone();
+                // Track the exec'd binary's guest path for /proc/self/exe synthesis
+                env_mut.exe_guest_path = Some(self.guest_exe_path.clone());
+            }
+
+            // Snapshot inherited path FDs so *at syscalls can resolve
             // relative paths against them
             self.populate_initial_fds(&mut root_thread)?;
 
@@ -870,12 +881,15 @@ impl BootstrapForkParent {
             Ok(fds) => {
                 for fd in fds.flatten() {
                     let raw_fd = fd.fd as u64;
-                    if raw_fd <= 2 {
-                        continue;
-                    }
 
+                    // Includes stdio (0/1/2): a shell redirection like
+                    // `mirage ... -- cmd < /work/input` gives the traced
+                    // command fd 0 pointing at a path inside a mount backing,
+                    // and it receives the same virtualization as any other
+                    // inherited path FD (readlink /proc/self/fd/0, fstat
+                    // inode virtualization, etc.)
                     if let procfs::process::FDTarget::Path(path) = fd.target
-                        && path.is_dir()
+                        && path.exists()
                     {
                         let guest_path = self.vfs.mask_host_path(&path);
                         thread.env.borrow_mut().fd_paths.insert(raw_fd, guest_path);

@@ -482,6 +482,90 @@ fn test_mask_host_path_no_match_returns_original() {
     );
 }
 
+/// Regression test for a real bug in the double-resolve validation: it used
+/// to check only that the forward-resolved host path unmaps through the
+/// *same filesystem* (`try_unmap_host_path(..).is_some()`), not that it
+/// round-trips back to the *same candidate*. That's insufficient when a
+/// candidate is shadowed by a deeper-in-guest-space, newer mount whose host
+/// backing happens to be a sub-path of the candidate's source mount's host
+/// backing.
+///
+/// Mount table (push order, oldest → newest):
+///   M2: /c      -> /base          (unrelated alternate route to /base)
+///   M:  /a      -> /base
+///   M': /a/sub  -> /base/other    (shadows the /a/sub subtree entirely)
+///
+/// `find_mount` is newest-wins with no depth preference (matches real mount
+/// shadowing semantics), so guest path `/a/sub/*` is served exclusively by
+/// M' once it's mounted — M's own `/a/sub/*` is unreachable.
+///
+/// Query host path `/base/sub/f`:
+///   - M's candidate `/a/sub/f` forward-resolves through M' (which shadows
+///     `/a/sub`) to `/base/other/f` — a DIFFERENT file. The old "same
+///     filesystem" check accepted this anyway, because `/base/other` is a
+///     sub-path of M's own host base `/base`. WRONG.
+///   - The real, round-tripping name is `/c/sub/f`, reached via M2, which
+///     shares M's host base but isn't shadowed by M'.
+#[test]
+fn test_mask_host_path_round_trip_closure_rejects_shadowed_false_positive() {
+    let mut vfs = VFS::default();
+    vfs.mount_stack.push_last(Mount::Bind {
+        mount_point: "/c".into(),
+        host: "/base".into(),
+        mode: Some(AccessMode::ReadOnly),
+    });
+    vfs.mount_stack.push_last(Mount::Bind {
+        mount_point: "/a".into(),
+        host: "/base".into(),
+        mode: Some(AccessMode::ReadOnly),
+    });
+    vfs.mount_stack.push_last(Mount::Bind {
+        mount_point: "/a/sub".into(),
+        host: "/base/other".into(),
+        mode: Some(AccessMode::ReadOnly),
+    });
+
+    assert_eq!(
+        vfs.mask_host_path(Path::new("/base/sub/f")),
+        PathBuf::from("/c/sub/f"),
+        "Should find the real round-tripping name via M2, not the false \
+         positive '/a/sub/f' (which actually names '/base/other/f' once \
+         M' shadows '/a/sub')",
+    );
+}
+
+/// A shadowed sub-path with a genuinely *disjoint* host backing has no
+/// faithful guest name at all (the content is unreachable through any mount)
+/// — `mask_host_path` must fall back to the raw, unvirtualized host path
+/// rather than inventing a name.
+///
+/// Mount table (push order, oldest → newest):
+///   A: /work       -> /work_host
+///   B: /work/cache -> /cache_host   (disjoint host backing, shadows a
+///                                     subtree of A)
+#[test]
+fn test_mask_host_path_unreachable_shadowed_subpath_falls_back_to_raw() {
+    let mut vfs = VFS::default();
+    vfs.mount_stack.push_last(Mount::Bind {
+        mount_point: "/work".into(),
+        host: "/work_host".into(),
+        mode: Some(AccessMode::ReadOnly),
+    });
+    vfs.mount_stack.push_last(Mount::Bind {
+        mount_point: "/work/cache".into(),
+        host: "/cache_host".into(),
+        mode: Some(AccessMode::ReadOnly),
+    });
+
+    // /work_host/cache/f lives inside A's backing, at the exact sub-path
+    // that B shadows in guest space. No guest path reaches it.
+    assert_eq!(
+        vfs.mask_host_path(Path::new("/work_host/cache/f")),
+        PathBuf::from("/work_host/cache/f"),
+        "Unreachable content should fall back to the raw host path",
+    );
+}
+
 #[test]
 fn test_proc_self_resolution() -> io::Result<()> {
     let vfs = VFS::default();

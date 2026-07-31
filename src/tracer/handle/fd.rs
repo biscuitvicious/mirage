@@ -27,14 +27,12 @@ pub fn resolve_fd(thread: &TracedThread, fd: u64) -> Result<PathBuf> {
     let host_path = read_link(&fd_link)
         .with_context(|| format!("Failed to resolve FD {} (proc fd link: {})", fd, fd_link))?;
 
-    let guest_path = thread.vfs.mask_host_path(&host_path);
-    thread
-        .env
-        .borrow_mut()
-        .fd_paths
-        .insert(fd, guest_path.clone());
-    debug!(fd, ?guest_path, pid = %thread.pid, "Resolved FD from proc fd link");
-    Ok(guest_path)
+    // Path FDs are tracked in fd_paths at creation time (open/dup/bootstrap),
+    // so a cache miss means this is a non-path FD (pipe, socket, memfd, ...)
+    // whose link target is an opaque token rather than a real path. Return it
+    // verbatim — there is no guest path to synthesize.
+    debug!(fd, ?host_path, pid = %thread.pid, "Resolved FD from proc fd link (untracked)");
+    Ok(host_path)
 }
 
 fn fd_virtualize_intent(nr: Sysnr, args: &[u64]) -> Option<Intent> {

@@ -328,10 +328,9 @@ impl Filesystem for IdentityFilesystem {
         } else {
             AnchoredPath::new(raw)
         };
-        if mkdir
-            && !ap.path.exists() {
-                fs::create_dir_all(&ap.path)?;
-            }
+        if mkdir && !ap.path.exists() {
+            fs::create_dir_all(&ap.path)?;
+        }
         ap.path = fs::canonicalize(&ap.path)?;
         let _ = ap.open_anchor(host_cwd);
         self.resolved_host = ap;
@@ -440,10 +439,9 @@ impl Filesystem for BindFilesystem {
         } else {
             AnchoredPath::new(raw)
         };
-        if mkdir
-            && !ap.path.exists() {
-                fs::create_dir_all(&ap.path)?;
-            }
+        if mkdir && !ap.path.exists() {
+            fs::create_dir_all(&ap.path)?;
+        }
         ap.path = fs::canonicalize(&ap.path)?;
         let _ = ap.open_anchor(host_cwd);
         self.resolved_host = ap;
@@ -540,10 +538,9 @@ fn resolve_anchored(raw: &Path, host_cwd: &Path, mkdir: bool) -> io::Result<Anch
     } else {
         AnchoredPath::new(raw.to_path_buf())
     };
-    if mkdir
-        && !ap.path.exists() {
-            fs::create_dir_all(&ap.path)?;
-        }
+    if mkdir && !ap.path.exists() {
+        fs::create_dir_all(&ap.path)?;
+    }
     ap.path = fs::canonicalize(&ap.path)?;
     let _ = ap.open_anchor(host_cwd);
     Ok(ap)

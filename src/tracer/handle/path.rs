@@ -3,8 +3,9 @@ use std::{
     ffi::OsStr,
     fs,
     hash::{Hash, Hasher},
-    os::unix::ffi::OsStrExt,
+    os::unix::ffi::{OsStrExt, OsStringExt},
     path::{Component, Path, PathBuf},
+    str,
 };
 
 use anyhow::{Result, anyhow, bail};
@@ -417,7 +418,7 @@ fn auto_resolve_path_arg(
             }
         }
 
-        if def.is_open() {
+        if def.creates_path_fd() {
             syscall.tracked.open_guest_path = Some(resolved.guest_path.clone());
         }
     }
@@ -581,99 +582,21 @@ pub fn readlink_rewrite_exit(thread: &mut TracedThread, syscall: &CurrentSyscall
     let buf_ptr = syscall.args[buf_idx];
 
     let host_path_bytes = thread.tracee.memory.read_bytes(buf_ptr, len)?;
-    let symlink_target = Path::new(OsStr::from_bytes(&host_path_bytes));
 
-    debug!(?symlink_target, "READLINK: Original target from host");
+    debug!(
+        target = ?Path::new(OsStr::from_bytes(&host_path_bytes)),
+        "READLINK: Original target from host"
+    );
 
-    let host_path = if symlink_target.is_absolute() {
-        symlink_target.to_path_buf()
-    } else {
-        // For relative paths, we need to resolve them against the symlink's parent
-        // directory on the host. We find the host path from the path_rewrites
-        // recorded at entry.
-        let rewrite = syscall.tracked.path_rewrites.iter().find(|r| {
-            // readlink/readlinkat only have one path argument at index 0 or 1.
-            // We just find any rewrite that matches.
-            r.arg_idx == 0 || r.arg_idx == 1
-        });
-
-        if let Some(rewrite) = rewrite {
-            let symlink_host_path = &rewrite.host_path;
-            let parent = symlink_host_path.parent().ok_or_else(|| {
-                anyhow!("Symlink host path has no parent: {:?}", symlink_host_path)
-            })?;
-
-            vfs::normalize_path(parent.join(symlink_target))
-        } else {
-            // If no rewrite was recorded (e.g. host passthru), we have to resolve it
-            // ourselves.
-            let path_info = crate::registry::GLOBAL_REGISTRY
-                .paths(syscall.nr, &syscall.args, &thread.tracee)?
-                .source_or_single()
-                .ok_or_else(|| anyhow!("readlink syscall must have a path argument"))?;
-
-            let abs_guest_path =
-                resolve_guest_path(thread, path_info.path.unwrap(), path_info.dirfd)?;
-            let resolved = thread.vfs.resolve(
-                &abs_guest_path,
-                Intent::Read,
-                Links::Remain,
-                &thread.env.borrow().cwd,
-            )?;
-
-            let parent = resolved.host_path.parent().ok_or_else(|| {
-                anyhow!("Symlink host path has no parent: {:?}", resolved.host_path)
-            })?;
-
-            vfs::normalize_path(parent.join(symlink_target))
-        }
+    // Symlink payloads are guest-namespace strings (symlink/symlinkat passes
+    // the payload verbatim) and are returned unchanged. The only exception:
+    // /proc magic links (/proc/self/fd/N, cwd, exe, root) are resolved by the
+    // kernel to HOST paths — synthesize those from tracked guest state
+    // instead of backwards-resolving.
+    let guest_bytes = match proc_magic_link_guest_path(thread, syscall) {
+        Some(path) => path.into_os_string().into_vec(),
+        None => host_path_bytes.clone(),
     };
-
-    let mut guest_path = thread.vfs.mask_host_path(&host_path);
-
-    // If the original symlink was relative, we should return a relative path in
-    // guest space too.
-    if symlink_target.is_relative() {
-        let rewrite = syscall
-            .tracked
-            .path_rewrites
-            .iter()
-            .find(|r| r.arg_idx == 0 || r.arg_idx == 1);
-
-        let guest_parent = if let Some(rewrite) = rewrite {
-            Some(rewrite.resolved_guest_path.clone())
-        } else {
-            // If no rewrite was recorded (e.g. host passthru), we need to resolve
-            // the absolute guest path of the symlink ourselves.
-            let path_info = crate::registry::GLOBAL_REGISTRY
-                .paths(syscall.nr, &syscall.args, &thread.tracee)
-                .ok()
-                .and_then(|p| p.source_or_single());
-
-            if let Some(path_info) = path_info
-                && let Some(original_path) = path_info.path
-                && let Ok(abs_guest_path) =
-                    resolve_guest_path(thread, original_path, path_info.dirfd)
-            {
-                Some(abs_guest_path)
-            } else {
-                None
-            }
-        };
-
-        let guest_parent_path = guest_parent
-            .as_ref()
-            .and_then(|p| p.parent())
-            .unwrap_or_else(|| Path::new("/"));
-
-        if let Some(rel_guest_path) = vfs::diff_paths(guest_parent_path, &guest_path) {
-            guest_path = rel_guest_path;
-        }
-    }
-
-    let guest_bytes = guest_path.as_os_str().as_bytes();
-
-    debug!(?host_path, ?guest_path, "READLINK: Virtualized target");
 
     if guest_bytes != host_path_bytes {
         // Find the bufsiz argument index
@@ -705,14 +628,75 @@ pub fn readlink_rewrite_exit(thread: &mut TracedThread, syscall: &CurrentSyscall
         regs.with(|r| r.result = Ok(write_len as u64))?;
 
         debug!(
-            ?symlink_target,
-            ?guest_path,
+            guest_target = ?Path::new(OsStr::from_bytes(&guest_bytes[..write_len])),
             write_len,
-            "READLINK: Masked host path in result"
+            "READLINK: Rewrote target in result"
         );
     }
 
     Ok(())
+}
+
+/// If the readlink'd path is a `/proc` magic link seen by the tracee
+/// (`/proc/self/...` or `/proc/<own-pid>/...`), synthesize the guest target
+/// from tracked state: fd table, cwd, exe path. Returns `None` for regular
+/// symlinks (payload returned verbatim) and for genuinely virtualized
+/// `/proc` paths (a real mount redirecting `/proc` content to different host
+/// storage means the returned bytes are a genuine guest payload, not a
+/// kernel magic link).
+///
+/// Note: an *identity* mount over `/proc` (used to explicitly allowlist
+/// passthrough, as the gauntlet harness does) still has `host_path ==
+/// guest_path` — that's transparent, not redirection, so it's still treated
+/// as a real magic link here.
+///
+/// `/proc/<other-pid>/...` cannot be synthesized (fd tables are per-process)
+/// and falls back to the kernel's verbatim result.
+fn proc_magic_link_guest_path(
+    thread: &mut TracedThread,
+    syscall: &CurrentSyscall,
+) -> Option<PathBuf> {
+    let rewrite = syscall
+        .tracked
+        .path_rewrites
+        .iter()
+        .find(|r| r.arg_idx == 0 || r.arg_idx == 1);
+
+    let guest_path = match rewrite {
+        // Redirected to different host storage — a genuine mount, not a
+        // transparent /proc magic link.
+        Some(r) if r.host_path != r.resolved_guest_path => return None,
+        Some(r) => r.resolved_guest_path.clone(),
+        None => {
+            let path_info = crate::registry::GLOBAL_REGISTRY
+                .paths(syscall.nr, &syscall.args, &thread.tracee)
+                .ok()
+                .and_then(|p| p.source_or_single())?;
+            resolve_guest_path(thread, path_info.path?, path_info.dirfd).ok()?
+        }
+    };
+
+    let guest_bytes = guest_path.as_os_str().as_bytes();
+    let pid_prefix = format!("/proc/{}/", thread.pid.as_raw());
+    let rest = guest_bytes
+        .strip_prefix(b"/proc/self/")
+        .or_else(|| guest_bytes.strip_prefix(pid_prefix.as_bytes()))?;
+
+    let env = thread.env.borrow();
+    if rest == b"cwd" {
+        Some(env.cwd.clone())
+    } else if rest == b"root" {
+        Some(PathBuf::from("/"))
+    } else if rest == b"exe" {
+        env.exe_guest_path.clone()
+    } else if let Some(fd_str) = rest.strip_prefix(b"fd/") {
+        str::from_utf8(fd_str)
+            .ok()
+            .and_then(|s| s.parse::<u64>().ok())
+            .and_then(|fd| env.fd_paths.get(&fd).cloned())
+    } else {
+        None
+    }
 }
 
 #[cfg(test)]

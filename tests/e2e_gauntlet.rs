@@ -525,6 +525,70 @@ fn test_inheritance_safety(#[case] gauntlet: Gauntlet) -> Result<()> {
     Ok(())
 }
 
+/// FDs inherited from *before* mirage's bootstrap fork+exec (e.g. a shell
+/// redirection like `mirage ... -- cmd < file`) must be virtualized the same
+/// way as any FD opened during tracing: `readlink /proc/self/fd/N` should
+/// show the guest path, not the host path.
+///
+/// This specifically covers fd 0/1/2 — `populate_initial_fds` used to skip
+/// them unconditionally, leaking the host path for redirected stdio.
+#[apply(gauntlet_test)]
+fn test_bootstrap_inherited_stdin_fd_is_virtualized(#[case] gauntlet: Gauntlet) -> Result<()> {
+    let gauntlet = gauntlet.with_tmp_bind_mount("/work", MountMode::ReadOnly, |host_path| {
+        write(host_path.join("input.txt"), "hello")?;
+        Ok(())
+    });
+
+    let host_input = gauntlet.mount("/work").host_path().join("input.txt");
+
+    gauntlet
+        .runner()
+        .sh("readlink /proc/self/fd/0")
+        .stdin_path(host_input)
+        .ok()
+        .stdout(|c| c.line("/work/input.txt"));
+
+    Ok(())
+}
+
+/// End-to-end coverage of the `try_mask_host_path` round-trip closure fix,
+/// exercised through the real bootstrap path (`populate_initial_fds`) rather
+/// than direct VFS unit tests.
+///
+/// Mount table (`-m` order, oldest → newest):
+///   /c      -> base            (unrelated alternate route to `base`)
+///   /a      -> base
+///   /a/sub  -> base/other      (shadows the /a/sub subtree entirely)
+///
+/// The inherited stdin FD points at `base/sub/f` ("right"). Naively
+/// unmapping it through the `/a` mount produces the candidate `/a/sub/f`,
+/// but that guest path is actually served by `/a/sub` (shadowing) and
+/// resolves to `base/other/f` ("wrong") — a different file. The real,
+/// round-tripping name is `/c/sub/f`, reached via the `/c` mount which isn't
+/// shadowed.
+#[apply(gauntlet_test)]
+fn test_bootstrap_inherited_fd_round_trip_closure(#[case] gauntlet: Gauntlet) -> Result<()> {
+    let base = tempfile::tempdir()?;
+    create_dir(base.path().join("other"))?;
+    create_dir(base.path().join("sub"))?;
+    write(base.path().join("other/f"), "wrong")?;
+    write(base.path().join("sub/f"), "right")?;
+
+    let gauntlet = gauntlet
+        .with_bind_mount("/c", base.path(), MountMode::ReadOnly)
+        .with_bind_mount("/a", base.path(), MountMode::ReadOnly)
+        .with_bind_mount("/a/sub", base.path().join("other"), MountMode::ReadOnly);
+
+    gauntlet
+        .runner()
+        .sh("readlink /proc/self/fd/0; cat $(readlink /proc/self/fd/0)")
+        .stdin_path(base.path().join("sub/f"))
+        .ok()
+        .stdout(|c| c.contains("/c/sub/f").contains("right"));
+
+    Ok(())
+}
+
 #[apply(gauntlet_test)]
 fn test_faccessat_copy_up(#[case] gauntlet: Gauntlet) -> Result<()> {
     let gauntlet = gauntlet.with_basic_tmp_overlay_mount("/work", |overlay| {
@@ -3343,12 +3407,12 @@ fn test_readlink_relative_virtualization_leak(#[case] gauntlet: Gauntlet) -> Res
         Ok(())
     });
 
-    let dst_host_path = gauntlet.mount("/guest_dst").host_path();
     let stdout = gauntlet
         .with_tmp_bind_mount("/guest_src", MountMode::ReadWrite, move |host_path| {
-            let rel_target =
-                mirage::tracer::vfs::diff_paths(host_path, dst_host_path.join("file")).unwrap();
-            symlink(rel_target, host_path.join("link"))?;
+            // Symlink payloads are guest-namespace strings: provision a
+            // guest-relative target, which readlink must return verbatim
+            // (no host-path leak).
+            symlink("../guest_dst/file", host_path.join("link"))?;
             Ok(())
         })
         .runner()
@@ -3359,7 +3423,7 @@ fn test_readlink_relative_virtualization_leak(#[case] gauntlet: Gauntlet) -> Res
         .stdout
         .line();
 
-    // We expect it to be virtualized to the guest relative path
+    // The guest-relative payload is returned verbatim
     assert_eq!(stdout.trim(), "../guest_dst/file");
     Ok(())
 }
@@ -3371,13 +3435,10 @@ fn test_readlink_relative_call_virtualization(#[case] gauntlet: Gauntlet) -> Res
         Ok(())
     });
 
-    let dst_host_path = gauntlet.mount("/guest_dst").host_path();
     // Call readlink with a relative path
     let stdout = gauntlet
         .with_tmp_bind_mount("/guest_src", MountMode::ReadWrite, move |host_path| {
-            let rel_target =
-                mirage::tracer::vfs::diff_paths(host_path, dst_host_path.join("file")).unwrap();
-            symlink(rel_target, host_path.join("link"))?;
+            symlink("../guest_dst/file", host_path.join("link"))?;
             Ok(())
         })
         .runner()
@@ -3387,8 +3448,8 @@ fn test_readlink_relative_call_virtualization(#[case] gauntlet: Gauntlet) -> Res
         .stdout
         .line();
 
-    // We expect it to be virtualized to the guest relative path, NOT absolute
-    // /guest_dst/file
+    // We expect the guest relative payload verbatim, NOT an absolute path
+    // like /guest_dst/file and NOT a host path
     assert_eq!(stdout.trim(), "../guest_dst/file");
     Ok(())
 }
@@ -3400,14 +3461,12 @@ fn test_readlink_relative_resolution_works(#[case] gauntlet: Gauntlet) -> Result
         Ok(())
     });
 
-    let dst_host_path = gauntlet.mount("/guest_dst").host_path();
-    // cat will try to open /guest_src/link, which readlink might return as
-    // something that doesn't resolve to /guest_dst/file in guest space.
+    // cat will try to open /guest_src/link, whose guest-relative payload must
+    // resolve against the link's guest parent directory:
+    // /guest_src/../guest_dst/file
     let line = gauntlet
         .with_tmp_bind_mount("/guest_src", MountMode::ReadWrite, move |host_path| {
-            let rel_target =
-                mirage::tracer::vfs::diff_paths(host_path, dst_host_path.join("file")).unwrap();
-            symlink(rel_target, host_path.join("link"))?;
+            symlink("../guest_dst/file", host_path.join("link"))?;
             Ok(())
         })
         .runner()

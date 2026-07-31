@@ -161,6 +161,10 @@ pub struct TrackedSyscallState {
     /// Guest path saved at entry time for chdir, used at exit to update CWD.
     pub chdir_guest_path: Option<PathBuf>,
 
+    /// Guest path of the binary being exec'd, saved at execve entry. Moved to
+    /// `ProcessEnvironment::exe_guest_path` at the PTRACE_EVENT_EXEC stop.
+    pub exec_guest_path: Option<PathBuf>,
+
     /// Tracks whether this syscall had a mutating/write intent.
     pub is_write: bool,
 }

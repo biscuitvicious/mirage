@@ -44,6 +44,7 @@ enum ResolvedTarget {
     },
     Direct {
         final_bin_host_path: PathBuf,
+        final_bin_guest_path: PathBuf,
         argv: Vec<OsString>,
     },
 }
@@ -172,6 +173,7 @@ fn resolve_elf_interpreter(
                 info!("Interpreter exists on host, transparently available, no rewrite needed");
                 Ok(ResolvedTarget::Direct {
                     final_bin_host_path: host_path.to_path_buf(),
+                    final_bin_guest_path,
                     argv,
                 })
             }
@@ -180,6 +182,7 @@ fn resolve_elf_interpreter(
             info!("Interpreter not found, letting execve/execveat fail naturally");
             Ok(ResolvedTarget::Direct {
                 final_bin_host_path: host_path.to_path_buf(),
+                final_bin_guest_path,
                 argv,
             })
         }
@@ -288,6 +291,7 @@ fn resolve_exec_target_rec(
 
     Ok(ResolvedTarget::Direct {
         final_bin_host_path: resolved.host_path,
+        final_bin_guest_path: current_cmd_guest,
         argv,
     })
 }
@@ -339,6 +343,11 @@ pub fn entry_stop(
             syscall.suppress(Err(errno), entry_regs)?;
         }
         ResolvedTarget::ExecveatWithFd { fd, argv } => {
+            // Best-effort: the guest path behind a proc-fd exec is whatever
+            // the FD was opened with (tracked at open/dup time).
+            syscall.tracked.exec_guest_path =
+                thread.env.borrow().fd_paths.get(&(fd as u64)).cloned();
+
             let c_argv = argv.try_into_cstrings().nix()?;
             let c_envp = original_envp.try_into_cstrings().nix()?;
             let packer = CommandInvocationPacker::new(CString::new("").unwrap(), c_argv, c_envp);
@@ -363,6 +372,8 @@ pub fn entry_stop(
             final_bin_guest_path,
             argv,
         } => {
+            syscall.tracked.exec_guest_path = Some(final_bin_guest_path.clone());
+
             let mut final_argv = vec![loader_guest_path.into_os_string()];
             final_argv.push(final_bin_guest_path.into_os_string());
             final_argv.extend(argv.into_iter().skip(1));
@@ -398,8 +409,11 @@ pub fn entry_stop(
         }
         ResolvedTarget::Direct {
             final_bin_host_path,
+            final_bin_guest_path,
             argv,
         } => {
+            syscall.tracked.exec_guest_path = Some(final_bin_guest_path);
+
             let cstr = final_bin_host_path.try_to_cstring().nix()?;
             let alloc =
                 super::scratch::allocate_scratch_memory(thread, syscall, cstr.count_bytes() + 1)?;
@@ -464,6 +478,12 @@ pub fn exec_event_stop(
             "PTRACE_EVENT_EXEC triggered, but last recorded syscall was {:?}",
             syscall.nr
         );
+    }
+
+    // Persist the guest path of the exec'd binary for /proc/self/exe
+    // synthesis (must happen before reset() clears tracked state).
+    if let Some(exe_path) = syscall.tracked.exec_guest_path.take() {
+        env.exe_guest_path = Some(exe_path);
     }
 
     syscall.reset();

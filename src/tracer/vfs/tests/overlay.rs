@@ -1270,9 +1270,7 @@ fn test_overlay_file_layer_enotdir() -> io::Result<()> {
     let mut vfs = VFS::default();
     vfs.mount_stack.push_last(Mount::Overlay {
         mount_point: PathBuf::from("/mnt"),
-        layers: vec![OverlayLayer::Lower {
-            path: low_file,
-        }],
+        layers: vec![OverlayLayer::Lower { path: low_file }],
     });
 
     let res = vfs.resolve(
@@ -1305,9 +1303,7 @@ fn test_overlay_upper_file_layer_enotdir() -> io::Result<()> {
     vfs.mount_stack.push_last(Mount::Overlay {
         mount_point: PathBuf::from("/mnt"),
         layers: vec![
-            OverlayLayer::Lower {
-                path: low_dir,
-            },
+            OverlayLayer::Lower { path: low_dir },
             OverlayLayer::Upper {
                 path: up_file,
                 work: None,
@@ -1458,9 +1454,7 @@ fn test_overlay_dir_in_lower_file_in_upper_enotdir() -> io::Result<()> {
     vfs.mount_stack.push_last(Mount::Overlay {
         mount_point: PathBuf::from("/mnt"),
         layers: vec![
-            OverlayLayer::Lower {
-                path: low_path,
-            },
+            OverlayLayer::Lower { path: low_path },
             OverlayLayer::Upper {
                 path: up_path,
                 work: None,
