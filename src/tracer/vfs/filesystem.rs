@@ -48,6 +48,13 @@ pub trait Filesystem: fmt::Debug + Send + Sync {
     fn origin(&self) -> Option<&Mount>;
 
     /// Try to map a host path back to a guest path through this filesystem.
+    ///
+    /// ⚠️ Internal plumbing for `vfs::masking` (bootstrap-only backwards
+    /// mapping). Do not call: this returns an *unvalidated* candidate with no
+    /// round-trip guarantee, and is only meaningful as a building block of
+    /// [`mask_host_path`](crate::tracer::vfs::mask_host_path). Guest paths
+    /// should always be tracked forward instead.
+    #[doc(hidden)]
     fn try_unmap_host_path(&self, host_path: &Path) -> Option<PathBuf>;
 
     /// Returns the guest mount point path for this filesystem.

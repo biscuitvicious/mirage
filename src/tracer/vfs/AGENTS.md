@@ -10,6 +10,7 @@ vfs/
 ├── mount.rs           # Mount enum (Identity, Bind, Overlay), AnchoredPath, MountStack, OverlayLayer, AccessMode, ResolvedLayer
 ├── filesystem.rs      # Filesystem trait, concrete backends (IdentityFilesystem, BindFilesystem, OverlayFilesystem, EmptyFilesystem)
 ├── resolve.rs         # Path resolution logic, symlink traversal, lower/upper layer matching
+├── masking.rs         # ⚠️ Bootstrap-only backwards host→guest mapping ("here be dragons" — see module docs)
 ├── ops.rs             # VFS operations (CoW copy-up, rename, rmdir_virtual, commit)
 ├── readdir.rs         # Virtual directory reading, session tracking, inode remapping
 ├── cache.rs           # Resolution LRU cache and fingerprinting
@@ -53,10 +54,10 @@ vfs/
 
 ## Critical Invariants
 
-1. **Reverse-Lookup Priority**: Mount stack lookup (`find_mount`) and reverse-mapping (`mask_host_path`) scan the `MountStack` from newest to oldest (`.iter().rev()`). Most recently pushed mounts shadow older ones.
+1. **Reverse-Lookup Priority**: Mount stack lookup (`find_mount`) scans the `MountStack` from newest to oldest (`.iter().rev()`). Most recently pushed mounts shadow older ones. Backwards host→guest mapping (`vfs::masking`, bootstrap-only) scans the same way; see `masking.rs` for its "here be dragons" invariants (static mount table, round-trip closure).
 2. **Side-Effect Free Resolution**: `vfs.resolve()` computes planned mutations (`VfsMutation`) without modifying disk state. Host state mutations are applied via `vfs.commit(&res.mutations)`.
 3. **Symlink Boundary**: Symlinks are followed iteratively (limit: 40 hops). Symlinks must never escape mount roots or break out of virtualized paths (`ELOOP` / `EPERM`).
-4. **Symlink Payloads Are Guest-Namespace**: `symlink`/`symlinkat` stores the target payload verbatim (guest path). VFS resolution and `readlink` therefore interpret payloads as guest-namespace strings (relative targets resolve against the link's guest parent; absolute targets are guest paths) — never backwards-resolved from host paths. `mask_host_path` is reserved for bootstrap-only unknowns (guest cwd, inherited FDs); everywhere else guest paths are tracked forward (`fd_paths` at open/dup/creat, `exe_guest_path` at exec).
+4. **Symlink Payloads Are Guest-Namespace**: `symlink`/`symlinkat` stores the target payload verbatim (guest path). VFS resolution and `readlink` therefore interpret payloads as guest-namespace strings (relative targets resolve against the link's guest parent; absolute targets are guest paths) — never backwards-resolved from host paths. `vfs::masking` (bootstrap-only backwards mapping: guest cwd, inherited FDs) lives in `masking.rs`, re-exported as `pub(in crate::tracer)` free functions; everywhere else guest paths are tracked forward (`fd_paths` at open/dup/creat, `exe_guest_path` at exec).
 5. **Whiteout & Opaque Directory Semantics**: Lower layer deletion creates `.wh.<name>` in upper. Opaque directories (`.wh..wh..opq`) mask all lower layers.
 6. **TOCTOU Anchor Protection**: Every `AnchoredPath` opens an `O_PATH` file descriptor at `prepare()` time. `validate_anchor()` compares `fstat(anchor_fd)` `(dev, ino)` against current `symlink_metadata(host_path)` to detect host path substitution between registration and use.
 7. **`Filesystem::mount_point` is immutable**: A filesystem's mount point is fixed at construction time. Relative-path resolution during `push_mount` uses `Mount::set_mount_point` (internal, `pub(super)`) before `into_filesystem()` is called; the trait exposes no setter.

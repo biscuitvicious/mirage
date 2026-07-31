@@ -930,7 +930,7 @@ impl VFS {
     /// Resolve a relative mount point against the guest CWD derived from
     /// `host_cwd` through the existing VFS.
     fn resolve_relative_mount_point(&self, raw: &Path, host_cwd: &Path) -> io::Result<PathBuf> {
-        if let Some(guest_cwd) = self.try_mask_host_path(host_cwd) {
+        if let Some(guest_cwd) = super::masking::try_mask_host_path(self, host_cwd) {
             Ok(super::normalize_path(guest_cwd.join(raw)))
         } else {
             Ok(super::normalize_path(host_cwd.join(raw)))

@@ -1,5 +1,6 @@
 mod cache;
 pub mod filesystem;
+mod masking;
 pub mod mount;
 pub mod ops;
 pub mod readdir;
@@ -9,6 +10,11 @@ pub use filesystem::{
     BindFilesystem, EmptyFilesystem, Filesystem, IdentityFilesystem, OverlayFilesystem,
 };
 pub use mount::{AccessMode, AnchoredPath, Mount, MountStack, OverlayLayer, OverlayLayerKind};
+
+// Bootstrap-only backwards host→guest mapping. Re-exported as free functions
+// (NOT methods on `VFS`) so the runtime types don't carry this dangerous
+// capability; see `masking.rs` for the full "here be dragons" warning.
+pub(in crate::tracer) use masking::{mask_host_path, resolve_guest_workdir};
 
 #[cfg(test)]
 mod tests;

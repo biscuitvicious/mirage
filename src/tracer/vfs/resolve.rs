@@ -26,7 +26,7 @@ pub(super) static EMPTY_MOUNT_DIR: LazyLock<PathBuf> = LazyLock::new(|| {
     dir
 });
 
-use tracing::{Level, debug, instrument, trace, warn};
+use tracing::{Level, instrument, trace, warn};
 
 use super::{
     Intent, Links, ResolutionResult, VFS, WH_WH_OPQ,
@@ -435,86 +435,5 @@ impl VFS {
                 file_type: None,
             })
         }
-    }
-
-    /// Validated host→guest path conversion returning Option<PathBuf>.
-    ///
-    /// Iterates mounts in reverse (most recently pushed first). For each
-    /// matching host layer prefix, it performs a forward resolution
-    /// (`self.resolve(...)`) to verify that the candidate `guest_path`
-    /// resolves back to a host path matching the same layer. If shadowed or
-    /// invalid, iteration continues. Returns None if no mount layer matches.
-    ///
-    /// Backwards resolution is heuristic by nature — it cannot distinguish
-    /// guest-namespace strings from host paths. Use ONLY where the guest path
-    /// is genuinely unknowable by forward tracking: bootstrap-time guest cwd
-    /// and inherited-FD snapshots. Everywhere else, track the guest path
-    /// forward (`fd_paths`, `exe_guest_path`, guest-space symlink payloads).
-    pub fn try_mask_host_path(&self, host_path: impl AsRef<Path>) -> Option<PathBuf> {
-        let normalized_host = super::normalize_path(host_path);
-
-        debug!(
-            ?normalized_host,
-            "try_mask_host_path: checking against mounted filesystems"
-        );
-
-        for fs in self.mount_stack.filesystems.iter().rev() {
-            let Some(candidate_guest) = fs.try_unmap_host_path(&normalized_host) else {
-                continue;
-            };
-
-            // Double-resolve validation: verify candidate_guest resolves through VFS
-            // back to a host path that unmaps through the SAME mount to the SAME
-            // candidate (round-trip closure). A same-filesystem check alone is not
-            // enough: if the candidate is shadowed by a deeper mount whose host
-            // backing happens to also be a prefix-match for this mount, the
-            // resolved host path can unmap through this mount to a *different*
-            // guest path while still returning `Some`. Requiring the unmap to
-            // round-trip back to `candidate_guest` rejects that false positive
-            // while still accepting legitimate cases (overlay lower candidate
-            // resolving to the upper file, intra-mount symlink redirects, etc.).
-            if let Ok(res) =
-                self.resolve(&candidate_guest, Intent::Read, Links::Stop, Path::new("/"))
-                && fs.try_unmap_host_path(&res.host_path).as_deref()
-                    == Some(candidate_guest.as_path())
-            {
-                return Some(candidate_guest);
-            }
-        }
-
-        None
-    }
-
-    /// Validated host→guest path conversion falling back to host_path if
-    /// unmapped.
-    pub fn mask_host_path(&self, host_path: impl AsRef<Path>) -> PathBuf {
-        let normalized_host = super::normalize_path(&host_path);
-        self.try_mask_host_path(&host_path)
-            .unwrap_or(normalized_host)
-    }
-
-    /// Resolve the guest working directory from a host path and optional
-    /// `--workdir` argument.
-    pub fn resolve_guest_workdir(&self, host_cwd: &Path, work_dir_arg: Option<&OsStr>) -> PathBuf {
-        let snapped_cwd = if let Some(guest) = self.try_mask_host_path(host_cwd) {
-            guest
-        } else {
-            let has_root_mount = self
-                .mount_stack
-                .filesystems
-                .iter()
-                .any(|m| super::normalize_path(m.mount_point()) == Path::new("/"));
-            if has_root_mount {
-                PathBuf::from("/")
-            } else {
-                host_cwd.to_path_buf()
-            }
-        };
-
-        super::normalize_path(
-            work_dir_arg
-                .map(|w| snapped_cwd.join(w))
-                .unwrap_or(snapped_cwd),
-        )
     }
 }

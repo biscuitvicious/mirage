@@ -44,7 +44,7 @@ use crate::{
 use super::{
     stats::ProgramStats,
     thread::TracedThread,
-    vfs::{Intent, Links, VFS},
+    vfs::{self, Intent, Links, VFS},
     work_state::CurrentSyscall,
 };
 
@@ -196,8 +196,9 @@ impl Bootstrap {
         } = opts;
         let (c_cmd, c_argv, c_envp) = Self::build_execv_arguments(cmd, args, keep_env, env_vars)?;
 
-        // Resolve the guest workdir from args + host CWD + VFS.
-        let guest_workdir = vfs.resolve_guest_workdir(&host_cwd, work_dir.as_deref());
+        // Resolve the guest workdir from args + host CWD + VFS. This is
+        // bootstrap-only backwards mapping (the host CWD predates mirage).
+        let guest_workdir = vfs::resolve_guest_workdir(&vfs, &host_cwd, work_dir.as_deref());
 
         // Resolve guest workdir → host path. Create if --mkdir.
         let host_workdir = vfs
@@ -891,7 +892,10 @@ impl BootstrapForkParent {
                     if let procfs::process::FDTarget::Path(path) = fd.target
                         && path.exists()
                     {
-                        let guest_path = self.vfs.mask_host_path(&path);
+                        // Backwards mapping is bootstrap-only: the parent
+                        // opened these FDs before mirage existed, so only the
+                        // host name is known. Result is cached in fd_paths.
+                        let guest_path = vfs::mask_host_path(&self.vfs, &path);
                         thread.env.borrow_mut().fd_paths.insert(raw_fd, guest_path);
                     }
                 }
@@ -1330,7 +1334,7 @@ mod tests {
             false,
         )
         .unwrap();
-        let resolved = vfs.resolve_guest_workdir(&host_abc, None);
+        let resolved = vfs::resolve_guest_workdir(&vfs, &host_abc, None);
         assert_eq!(
             resolved,
             PathBuf::from("/mnt2/c"),
@@ -1358,7 +1362,7 @@ mod tests {
         )
         .unwrap();
 
-        let resolved = vfs.resolve_guest_workdir(&other, None);
+        let resolved = vfs::resolve_guest_workdir(&vfs, &other, None);
         assert_eq!(
             resolved,
             PathBuf::from("/"),
@@ -1394,7 +1398,7 @@ mod tests {
         )
         .unwrap();
 
-        let resolved = vfs.resolve_guest_workdir(&host_dir, None);
+        let resolved = vfs::resolve_guest_workdir(&vfs, &host_dir, None);
         assert_eq!(
             resolved,
             PathBuf::from("/mnt2"),
@@ -1420,7 +1424,7 @@ mod tests {
         )
         .unwrap();
 
-        let resolved = vfs.resolve_guest_workdir(&host_dir, Some(OsStr::new("src")));
+        let resolved = vfs::resolve_guest_workdir(&vfs, &host_dir, Some(OsStr::new("src")));
         assert_eq!(
             resolved,
             PathBuf::from("/app/src"),
