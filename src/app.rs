@@ -1,5 +1,6 @@
 use std::{
     ffi::{OsStr, OsString},
+    os::unix::process::ExitStatusExt,
     process::ExitCode,
     sync::OnceLock,
 };
@@ -135,7 +136,7 @@ where
         .next()
         .ok_or_else(|| anyhow!("cmd is required"))?;
 
-    let exit_code = Bootstrap::run(BootstrapOptions {
+    let exit_status = Bootstrap::run(BootstrapOptions {
         mounts: app_args.mount,
         work_dir: app_args.work_dir,
         mkdir: app_args.mkdir,
@@ -149,7 +150,14 @@ where
     })
     .context("error running command tracer")?;
 
-    Ok(ExitCode::from(exit_code as u8))
+    // Reduce the guest's exit status to a u8 for our own termination. Normal
+    // exit → its code; signal death → shell convention `128 + signal`.
+    let exit_code = match exit_status.code() {
+        Some(code) => ExitCode::from(code as u8),
+        None => ExitCode::from((128 + exit_status.signal().unwrap_or(0)) as u8),
+    };
+
+    Ok(exit_code)
 }
 
 fn build_identity(args: &Args) -> IdentityConfig {

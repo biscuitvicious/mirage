@@ -12,7 +12,7 @@
 //! cargo run --example run_command -- /bin/ls -la /data
 //! ```
 
-use std::ffi::OsString;
+use std::{ffi::OsString, os::unix::process::ExitStatusExt};
 
 use mirage::{AccessMode, Mirage, Mount};
 
@@ -21,7 +21,7 @@ fn main() -> anyhow::Result<()> {
     let cmd = args.first().cloned().unwrap_or_else(|| "/bin/echo".into());
     let args: Vec<OsString> = args.drain(..).skip(1).collect();
 
-    let exit_code = Mirage::new()
+    let status = Mirage::new()
         // Read-only view of the whole host filesystem at the same paths.
         .mount(Mount::Identity {
             mount_point: "/".into(),
@@ -38,6 +38,9 @@ fn main() -> anyhow::Result<()> {
         .mkdir(true)
         .run(cmd, args)?;
 
-    println!("exit code: {exit_code}");
+    match status.code() {
+        Some(code) => println!("exit code: {code}"),
+        None => println!("killed by signal {}", status.signal().map_or(0, |s| s)),
+    }
     Ok(())
 }

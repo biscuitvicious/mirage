@@ -301,16 +301,19 @@ impl Mirage {
     }
 
     /// Run `cmd` with `args` inside the virtual filesystem to completion and
-    /// return its exit code.
+    /// return its exit status.
     ///
     /// The name follows the duct convention: `run` executes to completion and
-    /// returns the guest's exit status, unlike `exec(2)` which replaces the
-    /// current process image.
+    /// returns the guest's [`std::process::ExitStatus`], unlike `exec(2)`
+    /// which replaces the current process image. Use
+    /// `exit_status.code()`/`exit_status.signal()` to distinguish a normal
+    /// exit from a signal kill (a bare `i32` would collapse both to a single
+    /// number).
     pub fn run(
         self,
         cmd: impl AsRef<OsStr>,
         args: impl IntoIterator<Item = impl AsRef<OsStr>>,
-    ) -> Result<i32> {
+    ) -> Result<std::process::ExitStatus> {
         Bootstrap::run(BootstrapOptions {
             mounts: self.mounts,
             work_dir: self.work_dir,
@@ -336,14 +339,15 @@ impl Default for Mirage {
 }
 
 impl Bootstrap {
-    /// Run a traced program to completion and return its exit code.
+    /// Run a traced program to completion and return its exit status.
     ///
     /// Convenience wrapper over [`Bootstrap::new`] → `dispatch` →
     /// [`Hypervisor::run`] that hides the Init/ForkChild/ForkParent/Handover
     /// state machine. The lower-level entry point for embedders that need
     /// `BootstrapOptions` directly: describe mounts + command, get back an
-    /// exit code. Most embedders should prefer [`Mirage::run`].
-    pub fn run(opts: BootstrapOptions) -> Result<i32> {
+    /// [`std::process::ExitStatus`]. Most embedders should prefer
+    /// [`Mirage::run`].
+    pub fn run(opts: BootstrapOptions) -> Result<std::process::ExitStatus> {
         match Self::new(opts)?.dispatch()? {
             Bootstrap::Handover(success) => Hypervisor::new(*success).run(),
             _ => unreachable!("Bootstrap::dispatch must produce Handover"),

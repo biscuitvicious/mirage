@@ -2,6 +2,7 @@ use std::{
     cell::RefCell,
     collections::{HashMap, HashSet},
     fmt::Debug,
+    os::unix::process::ExitStatusExt,
     sync::Arc,
     time::Instant,
 };
@@ -46,7 +47,10 @@ pub struct Hypervisor {
     threads: HashMap<Pid, TracedThread>,
     pending_children: HashSet<Pid>,
     root_pid: Pid,
-    root_exit_code: Option<i32>,
+    /// Raw `waitpid` status of the root process (exited → `code << 8`,
+    /// signaled → low bits = signal, bit 7 = core). Preserved so the final
+    /// [`ExitStatus`] can distinguish "exited 137" from "killed by SIGKILL".
+    root_exit_status: Option<u32>,
     stats: Arc<RefCell<ProgramStats>>,
     seccomp: bool,
     /// Virtual identity config. Currently used for `getuid`/`getgid` handlers;
@@ -74,14 +78,14 @@ impl Hypervisor {
             threads,
             pending_children: HashSet::new(),
             root_pid,
-            root_exit_code: None,
+            root_exit_status: None,
             stats,
             seccomp: seccomp_mode,
             identity,
         }
     }
 
-    pub fn run(&mut self) -> anyhow::Result<i32> {
+    pub fn run(&mut self) -> anyhow::Result<std::process::ExitStatus> {
         let span = info_span!("hypervisor");
         let _enter = span.enter();
 
@@ -135,14 +139,15 @@ impl Hypervisor {
             };
 
             if pid == self.root_pid {
-                match wait_status {
-                    WaitStatus::Exited(_, code) => {
-                        self.root_exit_code.get_or_insert(code);
+                let raw = match wait_status {
+                    WaitStatus::Exited(_, code) => Some((code as u32) << 8),
+                    WaitStatus::Signaled(_, sig, core) => {
+                        Some(((sig.raw() as u32) & 0x7f) | if core { 0x80 } else { 0 })
                     }
-                    WaitStatus::Signaled(_, sig, _) => {
-                        self.root_exit_code.get_or_insert(128 + sig.raw());
-                    }
-                    _ => {}
+                    _ => None,
+                };
+                if let Some(raw) = raw {
+                    self.root_exit_status.get_or_insert(raw);
                 }
             }
 
@@ -160,7 +165,9 @@ impl Hypervisor {
 
         self.stats.borrow().report_statistics();
 
-        Ok(self.root_exit_code.unwrap_or(0))
+        Ok(std::process::ExitStatus::from_raw(
+            self.root_exit_status.unwrap_or(0) as i32,
+        ))
     }
 
     #[instrument(level = Level::DEBUG, skip(self, status), err)]
@@ -196,8 +203,8 @@ impl Hypervisor {
                 // If present, use it as the process exit code — this overrides
                 // whatever we'd get from the root_pid's exit event.
                 if let Some(status) = thread.work.pending.exit_group_status.take() {
-                    debug!(status, "exit_group detected, setting process exit code");
-                    self.root_exit_code = Some(status);
+                    debug!(status, "exit_group detected, setting process exit status");
+                    self.root_exit_status = Some((status as u32) << 8);
                 }
 
                 match thread.resume(self.seccomp, thread_action) {
