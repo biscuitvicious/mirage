@@ -16,11 +16,13 @@ use os_pipe::{PipeReader, PipeWriter, pipe};
 
 use util::io::{CaptureData, SharedCapture, TieredCapture};
 
+use mirage::Mount;
+
 use crate::{
     GauntletTemp, Runner,
     args::IntoArgs,
     capture::{self, StreamType},
-    mount::Mount,
+    mount::MountExt,
     output::{Capture, Invocation, OutputInspector, Report},
     settings::{
         CAPTURE_COMPRESSED_MEMORY_THRESHOLD, CAPTURE_LOG_COMPRESSED_MEMORY_THRESHOLD,

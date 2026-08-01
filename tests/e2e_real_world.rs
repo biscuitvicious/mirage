@@ -5,6 +5,7 @@ use rstest::rstest;
 use rstest_reuse::{self, *};
 
 use gauntlet::*;
+use mirage::AccessMode;
 
 define_gauntlet_env!();
 define_alpine_test_template!();
@@ -304,8 +305,8 @@ echo "tar_roundtrip: roundtrip OK ($FILES_A files each)"
     .replace("TARBED", TAR_GUEST_PATH);
 
     gauntlet
-        .with_tmp_bind_mount("/work", MountMode::DefaultReadWrite, |_| Ok(()))
-        .with_bind_mount(TAR_GUEST_PATH, alpine_tar, MountMode::ReadOnly)
+        .with_tmp_bind_mount("/work", None, |_| Ok(()))
+        .with_bind_mount(TAR_GUEST_PATH, alpine_tar, AccessMode::ReadOnly)
         .runner()
         .sh(&script)
         .ok();

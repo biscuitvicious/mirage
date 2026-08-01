@@ -1,6 +1,8 @@
 use std::path::{Path, PathBuf};
 
-use crate::{Command, Mount, MountImplementation, MountMode, Runner, args::IntoArgs};
+use mirage::{AccessMode, Mount};
+
+use crate::{Command, Runner, args::IntoArgs};
 
 // NOTE ON PATH SELECTION (ANDROID/TERMUX COMPATIBILITY):
 // We MUST NOT use standard Linux paths like `/usr/bin/mirage`, `/bin/mirage`,
@@ -35,12 +37,10 @@ impl Scout {
     }
 
     pub fn mount(&self) -> Mount {
-        Mount {
+        Mount::Bind {
             mount_point: self.guest_cmd.clone(),
-            implementation: MountImplementation::Bind {
-                path: self.host_cmd_path.clone(),
-                mode: MountMode::ReadOnly,
-            },
+            host: self.host_cmd_path.clone(),
+            mode: Some(AccessMode::ReadOnly),
         }
     }
 
@@ -64,11 +64,11 @@ mod tests {
     fn scout_mount_guest_path() {
         let scout = Scout::new("/path/to/scout");
         let mount = scout.mount();
-        assert_eq!(mount.mount_point, PathBuf::from("/.mirage/bin/scout"));
-        match &mount.implementation {
-            MountImplementation::Bind { path, mode } => {
-                assert_eq!(*path, PathBuf::from("/path/to/scout"));
-                assert_eq!(*mode, MountMode::ReadOnly);
+        assert_eq!(mount.mount_point(), Path::new("/.mirage/bin/scout"));
+        match mount {
+            Mount::Bind { host, mode, .. } => {
+                assert_eq!(host, PathBuf::from("/path/to/scout"));
+                assert_eq!(mode, Some(AccessMode::ReadOnly));
             }
             _ => panic!("Expected Bind mount"),
         }

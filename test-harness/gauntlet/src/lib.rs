@@ -20,13 +20,12 @@ pub use error::{Result, TestError};
 
 use tempfile::TempDir;
 
+use mirage::{AccessMode, Mount, tracer::vfs::OverlayLayer};
+
 pub use alpine::{ALPINE_TAR_PATH, Alpine, AlpineTar};
 pub use args::{ArgsExt, IntoArgs, NoArgs, SplitArgs};
 pub use command::{Command, CommandStatus, Execution};
-pub use mount::{
-    AutoTmpOverlayLayerSpec, Mount, MountImplementation, MountMode, OverlayInspector, OverlayLayer,
-    OverlayLayerImplementation, OverlayLayerKind,
-};
+pub use mount::{AutoTmpOverlayLayerSpec, MountExt, OverlayInspector};
 pub use output::{
     Capture, CaptureState, CaptureStats, Invocation, OutputCheck, OutputContent, OutputInspector,
     Report,
@@ -451,13 +450,13 @@ impl Gauntlet {
     pub fn is_root_readonly(&self) -> bool {
         self.mounts
             .iter()
-            .find(|m| m.mount_point == Path::new("/"))
-            .map(|m| match &m.implementation {
-                MountImplementation::Identity { mode } => *mode == MountMode::ReadOnly,
-                MountImplementation::Bind { mode, .. } => *mode == MountMode::ReadOnly,
-                MountImplementation::Overlay { layers } => !layers
+            .find(|m| m.mount_point() == Path::new("/"))
+            .map(|m| match m {
+                Mount::Identity { mode, .. } => *mode == Some(AccessMode::ReadOnly),
+                Mount::Bind { mode, .. } => *mode == Some(AccessMode::ReadOnly),
+                Mount::Overlay { layers, .. } => !layers
                     .iter()
-                    .any(|l| matches!(l.implementation, OverlayLayerImplementation::Upper { .. })),
+                    .any(|l| matches!(l, OverlayLayer::Upper { .. })),
             })
             .unwrap_or(false)
     }
@@ -532,21 +531,18 @@ impl Gauntlet {
     fn add_root_jail_system_mounts(&self) -> Vec<Mount> {
         let mut mounts = self.mounts.clone();
         for sys_mnt in ["/proc", "/dev", "/sys"] {
-            mounts.push(Mount {
+            mounts.push(Mount::Identity {
                 mount_point: PathBuf::from(sys_mnt),
-                implementation: MountImplementation::Identity {
-                    mode: MountMode::DefaultReadWrite,
-                },
+                mode: None,
+                host: PathBuf::from(sys_mnt),
             });
         }
 
         let tmp_host_path = self.tmp.create_mnt_pt_dir("/tmp", "bind");
-        mounts.push(Mount {
+        mounts.push(Mount::Bind {
             mount_point: PathBuf::from("/tmp"),
-            implementation: MountImplementation::Bind {
-                path: tmp_host_path,
-                mode: MountMode::DefaultReadWrite,
-            },
+            host: tmp_host_path,
+            mode: None,
         });
         mounts
     }
@@ -557,11 +553,10 @@ impl Gauntlet {
 
     pub fn with_host_identity_root(&self) -> Self {
         let mut mounts = self.mounts.clone();
-        mounts.push(Mount {
+        mounts.push(Mount::Identity {
             mount_point: PathBuf::from("/"),
-            implementation: MountImplementation::Identity {
-                mode: MountMode::ReadOnly,
-            },
+            mode: Some(AccessMode::ReadOnly),
+            host: PathBuf::from("/"),
         });
         let mut g = self.clone_with(mounts);
         g.mounts = g.add_root_jail_system_mounts();
@@ -589,22 +584,17 @@ impl Gauntlet {
         };
 
         let mut mounts = self.mounts.clone();
-        mounts.push(Mount {
+        mounts.push(Mount::Overlay {
             mount_point: PathBuf::from("/"),
-            implementation: MountImplementation::Overlay {
-                layers: vec![
-                    OverlayLayer {
-                        path: PathBuf::from("/"),
-                        implementation: OverlayLayerImplementation::Lower,
-                    },
-                    OverlayLayer {
-                        path: create_overlay_dir("upper"),
-                        implementation: OverlayLayerImplementation::Upper {
-                            work: Some(create_overlay_dir("upper-work")),
-                        },
-                    },
-                ],
-            },
+            layers: vec![
+                OverlayLayer::Lower {
+                    path: PathBuf::from("/"),
+                },
+                OverlayLayer::Upper {
+                    path: create_overlay_dir("upper"),
+                    work: Some(create_overlay_dir("upper-work")),
+                },
+            ],
         });
 
         let mut g = self.clone_with(mounts);
@@ -614,12 +604,10 @@ impl Gauntlet {
 
     pub fn with_alpine_bind_root(&self) -> Self {
         let mut mounts = self.mounts.clone();
-        mounts.push(Mount {
+        mounts.push(Mount::Bind {
             mount_point: PathBuf::from("/"),
-            implementation: MountImplementation::Bind {
-                path: self.alpine_root_dir(),
-                mode: MountMode::ReadOnly,
-            },
+            host: self.alpine_root_dir(),
+            mode: Some(AccessMode::ReadOnly),
         });
         let mut g = self.clone_with(mounts);
         g.mounts = g.add_root_jail_system_mounts();
@@ -647,12 +635,10 @@ impl Gauntlet {
         });
 
         let mut mounts = self.mounts.clone();
-        mounts.push(Mount {
+        mounts.push(Mount::Bind {
             mount_point: PathBuf::from("/"),
-            implementation: MountImplementation::Bind {
-                path: alpine_root_dir.clone(),
-                mode: MountMode::DefaultReadWrite,
-            },
+            host: alpine_root_dir.clone(),
+            mode: None,
         });
 
         let mut g = self.clone_with(mounts);
@@ -685,22 +671,17 @@ impl Gauntlet {
         let alpine_upper_dir = create_overlay_dir("upper");
 
         let mut mounts = self.mounts.clone();
-        mounts.push(Mount {
+        mounts.push(Mount::Overlay {
             mount_point: PathBuf::from("/"),
-            implementation: MountImplementation::Overlay {
-                layers: vec![
-                    OverlayLayer {
-                        path: self.alpine_root_dir(),
-                        implementation: OverlayLayerImplementation::Lower,
-                    },
-                    OverlayLayer {
-                        path: alpine_upper_dir.clone(),
-                        implementation: OverlayLayerImplementation::Upper {
-                            work: Some(create_overlay_dir("upper-work")),
-                        },
-                    },
-                ],
-            },
+            layers: vec![
+                OverlayLayer::Lower {
+                    path: self.alpine_root_dir(),
+                },
+                OverlayLayer::Upper {
+                    path: alpine_upper_dir.clone(),
+                    work: Some(create_overlay_dir("upper-work")),
+                },
+            ],
         });
 
         let mut g = self.clone_with(mounts);
@@ -795,20 +776,14 @@ https://dl-cdn.alpinelinux.org/alpine/v3.23/community
                 let path = create_overlay_tmp_subdir(dirname.clone());
 
                 match layer_spec {
-                    Lower => OverlayLayer {
-                        path,
-                        implementation: OverlayLayerImplementation::Lower,
-                    },
+                    Lower => OverlayLayer::Lower { path },
                     Upper { work_dir } => {
                         let work = match *work_dir {
                             true => Some(create_overlay_tmp_subdir(format!("{}-wk", dirname))),
                             false => None,
                         };
 
-                        OverlayLayer {
-                            path,
-                            implementation: OverlayLayerImplementation::Upper { work },
-                        }
+                        OverlayLayer::Upper { path, work }
                     }
                 }
             })
@@ -824,11 +799,9 @@ https://dl-cdn.alpinelinux.org/alpine/v3.23/community
         });
 
         let mut mounts = self.mounts.clone();
-        mounts.push(Mount {
+        mounts.push(Mount::Overlay {
             mount_point: PathBuf::from(mount_point),
-            implementation: MountImplementation::Overlay {
-                layers: mount_layers.to_owned(),
-            },
+            layers: mount_layers,
         });
 
         self.clone_with(mounts)
@@ -837,7 +810,7 @@ https://dl-cdn.alpinelinux.org/alpine/v3.23/community
     pub fn with_tmp_bind_mount<F>(
         &self,
         mount_point: impl AsRef<str>,
-        mode: MountMode,
+        mode: impl Into<Option<AccessMode>>,
         init: F,
     ) -> Self
     where
@@ -856,15 +829,13 @@ https://dl-cdn.alpinelinux.org/alpine/v3.23/community
         &self,
         mount_point: impl AsRef<Path>,
         path: impl AsRef<Path>,
-        mode: MountMode,
+        mode: impl Into<Option<AccessMode>>,
     ) -> Self {
         let mut mounts = self.mounts.clone();
-        mounts.push(Mount {
+        mounts.push(Mount::Bind {
             mount_point: mount_point.as_ref().to_owned(),
-            implementation: MountImplementation::Bind {
-                path: path.as_ref().to_owned(),
-                mode,
-            },
+            host: path.as_ref().to_owned(),
+            mode: mode.into(),
         });
 
         self.clone_with(mounts)
@@ -873,23 +844,29 @@ https://dl-cdn.alpinelinux.org/alpine/v3.23/community
     /// Creates a temp directory on the host filesystem and identity-mounts it.
     /// Returns the host path to the created directory.
     /// This is useful for testing transparent fallback behavior.
-    pub fn with_tmp_identity_mount(&self, mode: MountMode) -> (Self, PathBuf) {
+    pub fn with_tmp_identity_mount(&self, mode: impl Into<Option<AccessMode>>) -> (Self, PathBuf) {
         let path = self.tmp.create_identity_mnt_dir();
 
         let mut mounts = self.mounts.clone();
-        mounts.push(Mount {
+        mounts.push(Mount::Identity {
             mount_point: path.clone(),
-            implementation: MountImplementation::Identity { mode },
+            host: path.clone(),
+            mode: mode.into(),
         });
 
         (self.clone_with(mounts), path)
     }
 
-    pub fn with_identity_mount(&self, path: impl AsRef<Path>, mode: MountMode) -> Self {
+    pub fn with_identity_mount(
+        &self,
+        path: impl AsRef<Path>,
+        mode: impl Into<Option<AccessMode>>,
+    ) -> Self {
         let mut mounts = self.mounts.clone();
-        mounts.push(Mount {
+        mounts.push(Mount::Identity {
             mount_point: path.as_ref().to_path_buf(),
-            implementation: MountImplementation::Identity { mode },
+            host: path.as_ref().to_path_buf(),
+            mode: mode.into(),
         });
 
         self.clone_with(mounts)
@@ -917,7 +894,7 @@ https://dl-cdn.alpinelinux.org/alpine/v3.23/community
     pub fn root(&self) -> PathBuf {
         self.mounts
             .iter()
-            .rfind(|m| m.mount_point == Path::new("/"))
+            .rfind(|m| m.mount_point() == Path::new("/"))
             .map(|m| m.host_path())
             .unwrap_or_else(|| PathBuf::from("/"))
     }
@@ -925,10 +902,10 @@ https://dl-cdn.alpinelinux.org/alpine/v3.23/community
     pub fn overlay(&self, mount_point: &str) -> OverlayInspector {
         let mount = self.mount(mount_point);
 
-        let MountImplementation::Overlay { layers } = &mount.implementation else {
+        let Mount::Overlay { layers, .. } = mount else {
             panic!(
-                "Expected an overlay mount at '{}', but was a: {:?}",
-                mount_point, mount.implementation
+                "Expected an overlay mount at '{}', but was: {:?}",
+                mount_point, mount
             );
         };
 
@@ -946,27 +923,27 @@ https://dl-cdn.alpinelinux.org/alpine/v3.23/community
     pub fn bind(&self, mount_point: &str) -> PathBuf {
         let mount = self.mount(mount_point);
 
-        let MountImplementation::Bind { path, .. } = &mount.implementation else {
+        let Mount::Bind { host, .. } = mount else {
             panic!(
-                "Expected a bind mount at '{}', but was a: {:?}",
-                mount_point, mount.implementation
+                "Expected a bind mount at '{}', but was: {:?}",
+                mount_point, mount
             );
         };
 
-        path.clone()
+        host.clone()
     }
 
     pub fn identity(&self, mount_point: &str) -> PathBuf {
         let mount = self.mount(mount_point);
 
-        let MountImplementation::Identity { .. } = &mount.implementation else {
+        let Mount::Identity { mount_point, .. } = mount else {
             panic!(
-                "Expected an identity mount at '{}', but was a: {:?}",
-                mount_point, mount.implementation
+                "Expected an identity mount at '{}', but was: {:?}",
+                mount_point, mount
             );
         };
 
-        mount.mount_point.clone()
+        mount_point.clone()
     }
 
     pub fn mount(&self, mount_point: &str) -> &Mount {
@@ -974,12 +951,14 @@ https://dl-cdn.alpinelinux.org/alpine/v3.23/community
 
         self.mounts
             .iter()
-            .rfind(|mnt| mnt.mount_point == mount_point)
+            .rfind(|mnt| mnt.mount_point() == mount_point)
             .unwrap_or_else(|| panic!("Failed to find mount at: '{}'", mount_point.display()))
     }
 
     pub fn is_root_jail(&self) -> bool {
-        self.mounts.iter().any(|m| m.mount_point == Path::new("/"))
+        self.mounts
+            .iter()
+            .any(|m| m.mount_point() == Path::new("/"))
     }
 
     /// Returns true if the gauntlet uses the Alpine rootfs.
@@ -1004,7 +983,7 @@ impl Runner {
     pub fn root(&self) -> PathBuf {
         self.mounts
             .iter()
-            .rfind(|m| m.mount_point == Path::new("/"))
+            .rfind(|m| m.mount_point() == Path::new("/"))
             .map(|m| m.host_path())
             .unwrap_or_else(|| PathBuf::from("/"))
     }
@@ -1012,10 +991,10 @@ impl Runner {
     pub fn overlay(&self, mount_point: &str) -> OverlayInspector {
         let mount = self.mount(mount_point);
 
-        let MountImplementation::Overlay { layers } = &mount.implementation else {
+        let Mount::Overlay { layers, .. } = mount else {
             panic!(
-                "Expected an overlay mount at '{}', but was a: {:?}",
-                mount_point, mount.implementation
+                "Expected an overlay mount at '{}', but was: {:?}",
+                mount_point, mount
             );
         };
 
@@ -1033,27 +1012,27 @@ impl Runner {
     pub fn bind(&self, mount_point: &str) -> PathBuf {
         let mount = self.mount(mount_point);
 
-        let MountImplementation::Bind { path, .. } = &mount.implementation else {
+        let Mount::Bind { host, .. } = mount else {
             panic!(
-                "Expected a bind mount at '{}', but was a: {:?}",
-                mount_point, mount.implementation
+                "Expected a bind mount at '{}', but was: {:?}",
+                mount_point, mount
             );
         };
 
-        path.clone()
+        host.clone()
     }
 
     pub fn identity(&self, mount_point: &str) -> PathBuf {
         let mount = self.mount(mount_point);
 
-        let MountImplementation::Identity { .. } = &mount.implementation else {
+        let Mount::Identity { mount_point, .. } = mount else {
             panic!(
-                "Expected an identity mount at '{}', but was a: {:?}",
-                mount_point, mount.implementation
+                "Expected an identity mount at '{}', but was: {:?}",
+                mount_point, mount
             );
         };
 
-        mount.mount_point.clone()
+        mount_point.clone()
     }
 
     pub fn mount(&self, mount_point: &str) -> &Mount {
@@ -1061,12 +1040,14 @@ impl Runner {
 
         self.mounts
             .iter()
-            .rfind(|mnt| mnt.mount_point == mount_point)
+            .rfind(|mnt| mnt.mount_point() == mount_point)
             .unwrap_or_else(|| panic!("Failed to find mount at: '{}'", mount_point.display()))
     }
 
     pub fn is_root_jail(&self) -> bool {
-        self.mounts.iter().any(|m| m.mount_point == Path::new("/"))
+        self.mounts
+            .iter()
+            .any(|m| m.mount_point() == Path::new("/"))
     }
 
     /// Returns true if the gauntlet uses the Alpine rootfs.

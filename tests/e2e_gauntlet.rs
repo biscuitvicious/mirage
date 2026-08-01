@@ -16,6 +16,7 @@ use rstest::rstest;
 use rstest_reuse::{self, *};
 
 use gauntlet::*;
+use mirage::AccessMode;
 
 define_gauntlet_env!();
 define_gauntlet_test_template!();
@@ -204,7 +205,7 @@ fn test_root_readonly_integrity_overlay(#[case] gauntlet: Gauntlet) -> Result<()
 #[apply(gauntlet_test)]
 fn test_alpine_overlay_nesting(#[case] gauntlet: Gauntlet) -> Result<()> {
     gauntlet
-        .with_tmp_bind_mount("/work", MountMode::DefaultReadWrite, |_| Ok(()))
+        .with_tmp_bind_mount("/work", None, |_| Ok(()))
         .runner()
         .sh("mkdir -p /work/mirage/jail && touch /work/mirage/jail/anchor && ls -la /work/mirage/jail/anchor")
         .ok();
@@ -233,7 +234,7 @@ fn test_complex_symlink_chain(#[case] gauntlet: Gauntlet) -> Result<()> {
     // /work/os-link -> /etc/os-release
     // /work/os-link-2 -> /work/os-link
     // /work/os-link-3 -> os-link-2
-    let gauntlet = gauntlet.with_tmp_bind_mount("/work", MountMode::DefaultReadWrite, |path| {
+    let gauntlet = gauntlet.with_tmp_bind_mount("/work", None, |path| {
         symlink("/etc/os-release", path.join("os-link"))?;
         symlink("/work/os-link", path.join("os-link-2"))?;
         symlink("os-link-2", path.join("os-link-3"))?;
@@ -471,7 +472,7 @@ fn test_symlink_to_directory_in_lower(#[case] gauntlet: Gauntlet) -> Result<()> 
 /// For Alpine (where / is bind-mounted), we use a host passthrough directory.
 #[apply(gauntlet_test)]
 fn test_rmdir_transparent_fallback(#[case] gauntlet: Gauntlet) -> Result<()> {
-    let (gauntlet, host_path) = gauntlet.with_tmp_identity_mount(MountMode::ReadWrite);
+    let (gauntlet, host_path) = gauntlet.with_tmp_identity_mount(AccessMode::ReadWrite);
 
     // Create a subdir
     let host_subdir = host_path.join("subdir");
@@ -534,7 +535,7 @@ fn test_inheritance_safety(#[case] gauntlet: Gauntlet) -> Result<()> {
 /// them unconditionally, leaking the host path for redirected stdio.
 #[apply(gauntlet_test)]
 fn test_bootstrap_inherited_stdin_fd_is_virtualized(#[case] gauntlet: Gauntlet) -> Result<()> {
-    let gauntlet = gauntlet.with_tmp_bind_mount("/work", MountMode::ReadOnly, |host_path| {
+    let gauntlet = gauntlet.with_tmp_bind_mount("/work", AccessMode::ReadOnly, |host_path| {
         write(host_path.join("input.txt"), "hello")?;
         Ok(())
     });
@@ -575,9 +576,9 @@ fn test_bootstrap_inherited_fd_round_trip_closure(#[case] gauntlet: Gauntlet) ->
     write(base.path().join("sub/f"), "right")?;
 
     let gauntlet = gauntlet
-        .with_bind_mount("/c", base.path(), MountMode::ReadOnly)
-        .with_bind_mount("/a", base.path(), MountMode::ReadOnly)
-        .with_bind_mount("/a/sub", base.path().join("other"), MountMode::ReadOnly);
+        .with_bind_mount("/c", base.path(), AccessMode::ReadOnly)
+        .with_bind_mount("/a", base.path(), AccessMode::ReadOnly)
+        .with_bind_mount("/a/sub", base.path().join("other"), AccessMode::ReadOnly);
 
     gauntlet
         .runner()
@@ -629,7 +630,7 @@ fn test_faccessat_x_ok_no_exec_permission(#[case] gauntlet: Gauntlet) -> Result<
     // File is NOT executable, so [ -x ... ] returns 1 (false)
     // Exit code 1 means the test condition failed (file not executable)
     gauntlet
-        .with_tmp_bind_mount("/work", MountMode::ReadOnly, |bind| {
+        .with_tmp_bind_mount("/work", AccessMode::ReadOnly, |bind| {
             write(bind.join("not_executable.txt"), "#!/bin/bash\necho hello")?;
 
             Ok(())
@@ -644,7 +645,7 @@ fn test_faccessat_x_ok_no_exec_permission(#[case] gauntlet: Gauntlet) -> Result<
 /// Verifies that faccessat returns True for valid permissions.
 #[apply(gauntlet_test)]
 fn test_faccessat_valid_permissions(#[case] gauntlet: Gauntlet) -> Result<()> {
-    let gauntlet = gauntlet.with_tmp_bind_mount("/work", MountMode::DefaultReadWrite, |bind| {
+    let gauntlet = gauntlet.with_tmp_bind_mount("/work", None, |bind| {
         write(bind.join("writable_file.txt"), "content")?;
 
         Ok(())
@@ -771,7 +772,7 @@ fn test_close_range_basic(#[case] gauntlet: Gauntlet) -> Result<()> {
 
 #[apply(gauntlet_test)]
 fn test_close_range_fd_tracking(#[case] gauntlet: Gauntlet) -> Result<()> {
-    let gauntlet = gauntlet.with_tmp_bind_mount("/work", MountMode::DefaultReadWrite, |_| Ok(()));
+    let gauntlet = gauntlet.with_tmp_bind_mount("/work", None, |_| Ok(()));
     let runner = gauntlet.runner();
 
     let work = runner.bind("/work");
@@ -827,7 +828,7 @@ fn test_exec_virtual_ancestor_forbidden(#[case] gauntlet: Gauntlet) -> Result<()
     // directory) fails with exit code 126 (POSIX shell exit code for "file
     // found but not executable")
     gauntlet
-        .with_tmp_bind_mount("/work/a/b", MountMode::DefaultReadWrite, |_| Ok(()))
+        .with_tmp_bind_mount("/work/a/b", None, |_| Ok(()))
         .runner()
         .sh("/work/a")
         .exit(EXIT_SHELL_NOT_EXECUTABLE);
@@ -988,7 +989,7 @@ fn test_rmdir_fully_virtualized(#[case] gauntlet: Gauntlet) -> Result<()> {
 #[apply(gauntlet_test)]
 fn test_rmdir_mount_point_forbidden(#[case] gauntlet: Gauntlet) -> Result<()> {
     gauntlet
-        .with_tmp_bind_mount("/work/mymount", MountMode::DefaultReadWrite, |_| Ok(()))
+        .with_tmp_bind_mount("/work/mymount", None, |_| Ok(()))
         .runner()
         .sh("rmdir /work/mymount")
         .exit(1)
@@ -1113,7 +1114,7 @@ fn test_rename_nonexistent_ancestor_of_mount_forbidden(#[case] gauntlet: Gauntle
 /// mount)
 #[apply(gauntlet_test)]
 fn test_unlink_transparent_fallback(#[case] gauntlet: Gauntlet) -> Result<()> {
-    let (gauntlet, host_path) = gauntlet.with_tmp_identity_mount(MountMode::ReadWrite);
+    let (gauntlet, host_path) = gauntlet.with_tmp_identity_mount(AccessMode::ReadWrite);
 
     let host_file = host_path.join("file.txt");
     write(&host_file, "content")?;
@@ -1518,7 +1519,7 @@ fn test_mkdir_transparent_fallback(#[case] gauntlet: Gauntlet) -> Result<()> {
     // Create a host directory and identity-mount it for true host passthrough
     // mkdir in the host path should create on host
     gauntlet
-        .with_identity_mount(tmp_dir.path(), MountMode::ReadWrite)
+        .with_identity_mount(tmp_dir.path(), AccessMode::ReadWrite)
         .runner()
         .sh(format!("mkdir -p {}", target_mkdir_path.display()))
         .ok();
@@ -1628,7 +1629,7 @@ fn test_rename_cross_mount(#[case] gauntlet: Gauntlet) -> Result<()> {
 /// passthrough.
 #[apply(gauntlet_test)]
 fn test_rename_transparent_to_virtual(#[case] gauntlet: Gauntlet) -> Result<()> {
-    let (gauntlet, host_path) = gauntlet.with_tmp_identity_mount(MountMode::ReadWrite);
+    let (gauntlet, host_path) = gauntlet.with_tmp_identity_mount(AccessMode::ReadWrite);
 
     // Then add overlay mount
     let gauntlet = gauntlet.with_basic_tmp_overlay_mount("/work", |_| Ok(()));
@@ -1662,7 +1663,7 @@ fn test_rename_transparent_to_virtual(#[case] gauntlet: Gauntlet) -> Result<()> 
 /// Test stat on transparent path
 #[apply(gauntlet_test)]
 fn test_stat_transparent_fallback(#[case] gauntlet: Gauntlet) -> Result<()> {
-    let (gauntlet, host_path) = gauntlet.with_tmp_identity_mount(MountMode::ReadWrite);
+    let (gauntlet, host_path) = gauntlet.with_tmp_identity_mount(AccessMode::ReadWrite);
 
     let host_file = host_path.join("file.txt");
     write(&host_file, "content")?;
@@ -1727,7 +1728,7 @@ fn test_readdir_partial_virtualization(#[case] gauntlet: Gauntlet) -> Result<()>
 /// Test readdir with transparent fallback - should show host contents
 #[apply(gauntlet_test)]
 fn test_readdir_transparent_fallback(#[case] gauntlet: Gauntlet) -> Result<()> {
-    let (gauntlet, host_path) = gauntlet.with_tmp_identity_mount(MountMode::ReadWrite);
+    let (gauntlet, host_path) = gauntlet.with_tmp_identity_mount(AccessMode::ReadWrite);
 
     write(host_path.join("host_file.txt"), "host")?;
 
@@ -1774,7 +1775,7 @@ fn test_chmod_on_lower_file(#[case] gauntlet: Gauntlet) -> Result<()> {
 
 #[apply(gauntlet_test)]
 fn test_chmod_simple_identity(#[case] gauntlet: Gauntlet) -> Result<()> {
-    let gauntlet = gauntlet.with_tmp_bind_mount("/tmp", MountMode::ReadWrite, |tmp_dir| {
+    let gauntlet = gauntlet.with_tmp_bind_mount("/tmp", AccessMode::ReadWrite, |tmp_dir| {
         let test_file = tmp_dir.join("chmod_test.txt");
         write(&test_file, "test content")?;
         fs::set_permissions(&test_file, Permissions::from_mode(0o644))?;
@@ -2068,7 +2069,7 @@ fn test_read_only_enforcement(#[case] gauntlet: Gauntlet) -> Result<()> {
         return Ok(());
     }
     // 1. Create a Gauntlet with a read-only mount at /work/ro_mount
-    let gauntlet = gauntlet.with_tmp_bind_mount("/work/ro_mount", MountMode::ReadOnly, |bind| {
+    let gauntlet = gauntlet.with_tmp_bind_mount("/work/ro_mount", AccessMode::ReadOnly, |bind| {
         // 2. Pre-populate the read-only mount with a file
         write(bind.join("ro_file.txt"), "original")?;
         Ok(())
@@ -2195,7 +2196,7 @@ fn test_openat_nonexistent_returns_enoent(#[case] gauntlet: Gauntlet) -> Result<
 #[apply(gauntlet_test)]
 fn test_stat_bind_mount_ancestors(#[case] gauntlet: Gauntlet) -> Result<()> {
     let gauntlet =
-        gauntlet.with_tmp_bind_mount("/work/child_a/grandchild_b", MountMode::ReadOnly, |bind| {
+        gauntlet.with_tmp_bind_mount("/work/child_a/grandchild_b", AccessMode::ReadOnly, |bind| {
             write(bind.join("file.txt"), "")?;
 
             Ok(())
@@ -2282,7 +2283,7 @@ fn test_ls_root_with_extra_mount(#[case] gauntlet: Gauntlet) -> Result<()> {
         return Ok(());
     }
     // Add a mount into a sub-path of .mirage to trigger virtual ancestor creation
-    let gauntlet = gauntlet.with_bind_mount("/.mirage/etc", "/etc", MountMode::ReadOnly);
+    let gauntlet = gauntlet.with_bind_mount("/.mirage/etc", "/etc", AccessMode::ReadOnly);
     let runner = gauntlet.runner();
 
     // 1. Verify ls / sees the virtual ancestor .mirage
@@ -2362,7 +2363,7 @@ fn test_fstat_on_virtual_ancestor(#[case] gauntlet: Gauntlet) -> Result<()> {
     // /work/child_a is a virtual ancestor - open returns synthetic fd
     // fstat on that fd should return synthetic stat data
     gauntlet
-        .with_tmp_bind_mount("/work/child_a/grandchild_b", MountMode::ReadOnly, |bind| {
+        .with_tmp_bind_mount("/work/child_a/grandchild_b", AccessMode::ReadOnly, |bind| {
             write(bind.join("file.txt"), "test content")?;
             Ok(())
         })
@@ -2412,7 +2413,7 @@ fn test_fchmod_real_file(#[case] gauntlet: Gauntlet) -> Result<()> {
 #[apply(gauntlet_test)]
 fn test_fchmod_synthetic_vs_real_fd(#[case] gauntlet: Gauntlet) -> Result<()> {
     let gauntlet =
-        gauntlet.with_tmp_bind_mount("/work/child_a/grandchild_b", MountMode::ReadOnly, |bind| {
+        gauntlet.with_tmp_bind_mount("/work/child_a/grandchild_b", AccessMode::ReadOnly, |bind| {
             write(bind.join("file.txt"), "test content")?;
             fs::set_permissions(bind, fs::Permissions::from_mode(0o700))?;
             Ok(())
@@ -2452,7 +2453,7 @@ fn test_fchmod_nonexistent_file(#[case] gauntlet: Gauntlet) -> Result<()> {
 /// is unchanged.
 #[apply(gauntlet_test)]
 fn test_fchmod_readonly_mount(#[case] gauntlet: Gauntlet) -> Result<()> {
-    let gauntlet = gauntlet.with_tmp_bind_mount("/work", MountMode::ReadOnly, |bind| {
+    let gauntlet = gauntlet.with_tmp_bind_mount("/work", AccessMode::ReadOnly, |bind| {
         write(bind.join("real.txt"), "content")?;
         fs::set_permissions(bind.join("real.txt"), fs::Permissions::from_mode(0o600))?;
         Ok(())
@@ -2507,7 +2508,7 @@ fn test_futimens_real_file(#[case] gauntlet: Gauntlet) -> Result<()> {
 #[apply(gauntlet_test)]
 fn test_futimens_synthetic_vs_real_fd(#[case] gauntlet: Gauntlet) -> Result<()> {
     let gauntlet =
-        gauntlet.with_tmp_bind_mount("/work/child_a/grandchild_b", MountMode::ReadOnly, |bind| {
+        gauntlet.with_tmp_bind_mount("/work/child_a/grandchild_b", AccessMode::ReadOnly, |bind| {
             write(bind.join("file.txt"), "test content")?;
             Ok(())
         });
@@ -2527,7 +2528,7 @@ fn test_futimens_synthetic_vs_real_fd(#[case] gauntlet: Gauntlet) -> Result<()> 
 /// Test futimens on existing file in read-only bind mount returns EROFS.
 #[apply(gauntlet_test)]
 fn test_futimens_readonly_mount(#[case] gauntlet: Gauntlet) -> Result<()> {
-    let gauntlet = gauntlet.with_tmp_bind_mount("/work", MountMode::ReadOnly, |bind| {
+    let gauntlet = gauntlet.with_tmp_bind_mount("/work", AccessMode::ReadOnly, |bind| {
         write(bind.join("real.txt"), "content")?;
         Ok(())
     });
@@ -2570,11 +2571,14 @@ fn test_fchown_real_file(#[case] gauntlet: Gauntlet) -> Result<()> {
 /// mount).
 #[apply(gauntlet_test)]
 fn test_fchown_mount_point(#[case] gauntlet: Gauntlet) -> Result<()> {
-    let gauntlet =
-        gauntlet.with_tmp_bind_mount("/work/child_a/grandchild_b", MountMode::ReadWrite, |bind| {
+    let gauntlet = gauntlet.with_tmp_bind_mount(
+        "/work/child_a/grandchild_b",
+        AccessMode::ReadWrite,
+        |bind| {
             write(bind.join("file.txt"), "content")?;
             Ok(())
-        });
+        },
+    );
     let runner = gauntlet.runner();
 
     runner
@@ -2606,7 +2610,7 @@ fn test_fchown_readonly_mount(#[case] gauntlet: Gauntlet) -> Result<()> {
     let uid = getuid().as_raw();
     let gid = getgid().as_raw();
     gauntlet
-        .with_tmp_bind_mount("/work", MountMode::ReadOnly, |bind| {
+        .with_tmp_bind_mount("/work", AccessMode::ReadOnly, |bind| {
             write(bind.join("file.txt"), "content")?;
             Ok(())
         })
@@ -2694,7 +2698,7 @@ fn test_lchown_readonly_mount(#[case] gauntlet: Gauntlet) -> Result<()> {
     let gid = getgid().as_raw();
 
     gauntlet
-        .with_tmp_bind_mount("/work", MountMode::ReadOnly, |bind| {
+        .with_tmp_bind_mount("/work", AccessMode::ReadOnly, |bind| {
             write(bind.join("file.txt"), "content")?;
             Ok(())
         })
@@ -2744,7 +2748,7 @@ fn test_ftruncate_nonexistent_file(#[case] gauntlet: Gauntlet) -> Result<()> {
 /// Test ftruncate on read-only mount returns EROFS.
 #[apply(gauntlet_test)]
 fn test_ftruncate_readonly_mount(#[case] gauntlet: Gauntlet) -> Result<()> {
-    let gauntlet = gauntlet.with_tmp_bind_mount("/work", MountMode::ReadOnly, |bind| {
+    let gauntlet = gauntlet.with_tmp_bind_mount("/work", AccessMode::ReadOnly, |bind| {
         write(bind.join("file.txt"), "hello world")?;
         Ok(())
     });
@@ -2829,7 +2833,7 @@ fn test_truncate_extend_file(#[case] gauntlet: Gauntlet) -> Result<()> {
 /// Test truncate on read-only mount returns EROFS.
 #[apply(gauntlet_test)]
 fn test_truncate_readonly_mount(#[case] gauntlet: Gauntlet) -> Result<()> {
-    let gauntlet = gauntlet.with_tmp_bind_mount("/work", MountMode::ReadOnly, |bind| {
+    let gauntlet = gauntlet.with_tmp_bind_mount("/work", AccessMode::ReadOnly, |bind| {
         write(bind.join("file.txt"), "hello world")?;
         Ok(())
     });
@@ -2895,7 +2899,7 @@ fn test_link_nonexistent_target(#[case] gauntlet: Gauntlet) -> Result<()> {
 /// Test link on read-only mount returns EROFS.
 #[apply(gauntlet_test)]
 fn test_link_readonly_mount(#[case] gauntlet: Gauntlet) -> Result<()> {
-    let gauntlet = gauntlet.with_tmp_bind_mount("/work", MountMode::ReadOnly, |bind| {
+    let gauntlet = gauntlet.with_tmp_bind_mount("/work", AccessMode::ReadOnly, |bind| {
         write(bind.join("target.txt"), "hello")?;
         Ok(())
     });
@@ -3027,7 +3031,7 @@ fn test_mknod_block_device_blocked(#[case] gauntlet: Gauntlet) -> Result<()> {
 #[apply(gauntlet_test)]
 fn test_mknod_readonly_mount(#[case] gauntlet: Gauntlet) -> Result<()> {
     gauntlet
-        .with_tmp_bind_mount("/work", MountMode::ReadOnly, |_bind| Ok(()))
+        .with_tmp_bind_mount("/work", AccessMode::ReadOnly, |_bind| Ok(()))
         .runner()
         .sh("mkfifo /work/myfifo")
         .exit(1)
@@ -3077,7 +3081,7 @@ fn test_fallocate_nonexistent_file(#[case] gauntlet: Gauntlet) -> Result<()> {
 /// Test fallocate on read-only mount returns EROFS.
 #[apply(gauntlet_test)]
 fn test_fallocate_readonly_mount(#[case] gauntlet: Gauntlet) -> Result<()> {
-    let gauntlet = gauntlet.with_tmp_bind_mount("/work", MountMode::ReadOnly, |bind| {
+    let gauntlet = gauntlet.with_tmp_bind_mount("/work", AccessMode::ReadOnly, |bind| {
         write(bind.join("file.txt"), "hello")?;
         Ok(())
     });
@@ -3357,7 +3361,7 @@ fn test_close_range_error_isolation(#[case] gauntlet: Gauntlet) -> Result<()> {
     // Bind mount scout into the jail
     let scout_host_path = gauntlet.env.scout.host_cmd_path.clone();
     let gauntlet =
-        gauntlet.with_bind_mount("/.mirage/bin/scout", scout_host_path, MountMode::ReadOnly);
+        gauntlet.with_bind_mount("/.mirage/bin/scout", scout_host_path, AccessMode::ReadOnly);
     let runner = gauntlet.runner();
 
     // 1. Open a file and get its FD.
@@ -3402,13 +3406,13 @@ fn test_close_range_error_isolation(#[case] gauntlet: Gauntlet) -> Result<()> {
 
 #[apply(gauntlet_test)]
 fn test_readlink_relative_virtualization_leak(#[case] gauntlet: Gauntlet) -> Result<()> {
-    let gauntlet = gauntlet.with_tmp_bind_mount("/guest_dst", MountMode::ReadWrite, |host_path| {
+    let gauntlet = gauntlet.with_tmp_bind_mount("/guest_dst", AccessMode::ReadWrite, |host_path| {
         write(host_path.join("file"), "hello")?;
         Ok(())
     });
 
     let stdout = gauntlet
-        .with_tmp_bind_mount("/guest_src", MountMode::ReadWrite, move |host_path| {
+        .with_tmp_bind_mount("/guest_src", AccessMode::ReadWrite, move |host_path| {
             // Symlink payloads are guest-namespace strings: provision a
             // guest-relative target, which readlink must return verbatim
             // (no host-path leak).
@@ -3430,14 +3434,14 @@ fn test_readlink_relative_virtualization_leak(#[case] gauntlet: Gauntlet) -> Res
 
 #[apply(gauntlet_test)]
 fn test_readlink_relative_call_virtualization(#[case] gauntlet: Gauntlet) -> Result<()> {
-    let gauntlet = gauntlet.with_tmp_bind_mount("/guest_dst", MountMode::ReadWrite, |host_path| {
+    let gauntlet = gauntlet.with_tmp_bind_mount("/guest_dst", AccessMode::ReadWrite, |host_path| {
         write(host_path.join("file"), "hello")?;
         Ok(())
     });
 
     // Call readlink with a relative path
     let stdout = gauntlet
-        .with_tmp_bind_mount("/guest_src", MountMode::ReadWrite, move |host_path| {
+        .with_tmp_bind_mount("/guest_src", AccessMode::ReadWrite, move |host_path| {
             symlink("../guest_dst/file", host_path.join("link"))?;
             Ok(())
         })
@@ -3456,7 +3460,7 @@ fn test_readlink_relative_call_virtualization(#[case] gauntlet: Gauntlet) -> Res
 
 #[apply(gauntlet_test)]
 fn test_readlink_relative_resolution_works(#[case] gauntlet: Gauntlet) -> Result<()> {
-    let gauntlet = gauntlet.with_tmp_bind_mount("/guest_dst", MountMode::ReadWrite, |host_path| {
+    let gauntlet = gauntlet.with_tmp_bind_mount("/guest_dst", AccessMode::ReadWrite, |host_path| {
         write(host_path.join("file"), "hello")?;
         Ok(())
     });
@@ -3465,7 +3469,7 @@ fn test_readlink_relative_resolution_works(#[case] gauntlet: Gauntlet) -> Result
     // resolve against the link's guest parent directory:
     // /guest_src/../guest_dst/file
     let line = gauntlet
-        .with_tmp_bind_mount("/guest_src", MountMode::ReadWrite, move |host_path| {
+        .with_tmp_bind_mount("/guest_src", AccessMode::ReadWrite, move |host_path| {
             symlink("../guest_dst/file", host_path.join("link"))?;
             Ok(())
         })
@@ -3488,7 +3492,7 @@ fn test_readlink_relative_resolution_works(#[case] gauntlet: Gauntlet) -> Result
 #[apply(gauntlet_test)]
 fn test_relative_workdir(#[case] gauntlet: Gauntlet) -> Result<()> {
     let gauntlet = gauntlet
-        .with_tmp_bind_mount("/work", MountMode::ReadWrite, |host_path| {
+        .with_tmp_bind_mount("/work", AccessMode::ReadWrite, |host_path| {
             let sub = host_path.join("sub");
             create_dir(&sub)?;
             create_dir(sub.join("deep"))?;
@@ -4187,7 +4191,7 @@ fn test_rlimit_os_utilities(#[case] gauntlet: Gauntlet) -> Result<()> {
 fn test_non_utf8_path_handling(#[case] gauntlet: Gauntlet) -> Result<()> {
     use std::os::unix::ffi::OsStrExt;
 
-    let gauntlet = gauntlet.with_tmp_bind_mount("/work", MountMode::DefaultReadWrite, |_| Ok(()));
+    let gauntlet = gauntlet.with_tmp_bind_mount("/work", None, |_| Ok(()));
     let runner = gauntlet.runner();
     let work = runner.bind("/work");
 
@@ -4262,7 +4266,7 @@ os.execve(
 
 #[apply(gauntlet_test)]
 fn test_shebang_parsing_argument_splitting(#[case] gauntlet: Gauntlet) -> Result<()> {
-    let gauntlet = gauntlet.with_tmp_bind_mount("/work", MountMode::DefaultReadWrite, |_| Ok(()));
+    let gauntlet = gauntlet.with_tmp_bind_mount("/work", None, |_| Ok(()));
     let runner = gauntlet.runner();
     let work = runner.bind("/work");
 
@@ -4300,7 +4304,7 @@ echo "2: $2"
 
 #[apply(gauntlet_test)]
 fn test_shebang_parsing_whitespace(#[case] gauntlet: Gauntlet) -> Result<()> {
-    let gauntlet = gauntlet.with_tmp_bind_mount("/work", MountMode::DefaultReadWrite, |_| Ok(()));
+    let gauntlet = gauntlet.with_tmp_bind_mount("/work", None, |_| Ok(()));
     let runner = gauntlet.runner();
     let work = runner.bind("/work");
 
@@ -4367,7 +4371,7 @@ echo "2: $2"
 
 #[apply(gauntlet_test)]
 fn test_shebang_parsing_non_utf8(#[case] gauntlet: Gauntlet) -> Result<()> {
-    let gauntlet = gauntlet.with_tmp_bind_mount("/work", MountMode::DefaultReadWrite, |_| Ok(()));
+    let gauntlet = gauntlet.with_tmp_bind_mount("/work", None, |_| Ok(()));
     let runner = gauntlet.runner();
     let work = runner.bind("/work");
 
@@ -4431,7 +4435,7 @@ else:
 fn test_non_utf8_readlink(#[case] gauntlet: Gauntlet) -> Result<()> {
     use std::os::unix::ffi::OsStrExt;
 
-    let gauntlet = gauntlet.with_tmp_bind_mount("/work", MountMode::DefaultReadWrite, |_| Ok(()));
+    let gauntlet = gauntlet.with_tmp_bind_mount("/work", None, |_| Ok(()));
     let runner = gauntlet.runner();
     let work = runner.bind("/work");
 

@@ -1,6 +1,7 @@
 use std::fs::write;
 
 use gauntlet::*;
+use mirage::AccessMode;
 use rstest::rstest;
 use rstest_reuse::{self, *};
 
@@ -37,8 +38,8 @@ echo "tar_stress: $N parallel roundtrips OK ($FILES_A files each)" >&2
     .replace("TARBED", TAR_GUEST_PATH);
 
     gauntlet
-        .with_tmp_bind_mount("/work", MountMode::DefaultReadWrite, |_| Ok(()))
-        .with_bind_mount(TAR_GUEST_PATH, alpine_tar, MountMode::ReadOnly)
+        .with_tmp_bind_mount("/work", None, |_| Ok(()))
+        .with_bind_mount(TAR_GUEST_PATH, alpine_tar, AccessMode::ReadOnly)
         .runner()
         .scout(["-t", "2", "-s", &script])
         .ok();
@@ -50,7 +51,7 @@ echo "tar_stress: $N parallel roundtrips OK ($FILES_A files each)" >&2
 #[ignore = "benchmark"]
 fn test_io_loop_read_close(#[case] gauntlet: Gauntlet) -> Result<()> {
     gauntlet
-        .with_tmp_bind_mount("/work", MountMode::DefaultReadWrite, |bind| {
+        .with_tmp_bind_mount("/work", None, |bind| {
             write(bind.join("payload.bin"), vec![0u8; 1024 * 1024])?;
             Ok(())
         })
@@ -65,7 +66,7 @@ fn test_io_loop_read_close(#[case] gauntlet: Gauntlet) -> Result<()> {
 #[ignore = "benchmark"]
 fn test_mixed_io_and_nop(#[case] gauntlet: Gauntlet) -> Result<()> {
     gauntlet
-        .with_tmp_bind_mount("/work", MountMode::DefaultReadWrite, |bind| {
+        .with_tmp_bind_mount("/work", None, |bind| {
             write(bind.join("payload.bin"), vec![0u8; 512 * 1024])?;
             Ok(())
         })

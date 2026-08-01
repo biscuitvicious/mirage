@@ -24,7 +24,9 @@ use util::{
     fs::ReadLines,
 };
 
-use crate::{CommandStatus, Mount, MountImplementation, OverlayInspector};
+use mirage::Mount;
+
+use crate::{CommandStatus, OverlayInspector};
 
 /// Categorized view of the output content, providing different representation
 /// strategies based on the size and structure of the output.
@@ -502,7 +504,7 @@ impl Report {
         let mount = self
             .merged_mounts
             .iter()
-            .find(|m| m.mount_point == mount_point_path)
+            .find(|m| m.mount_point() == mount_point_path)
             .unwrap_or_else(|| {
                 panic!(
                     "Expected mount at {:?}, but none was found\n{}",
@@ -510,8 +512,8 @@ impl Report {
                 )
             });
 
-        let inspector = match &mount.implementation {
-            MountImplementation::Overlay { layers } => OverlayInspector::new(layers.clone()),
+        let inspector = match mount {
+            Mount::Overlay { layers, .. } => OverlayInspector::new(layers.clone()),
             invalid => panic!(
                 "Expected mount at {:?} to be an overlay mount, but was: {:?}\n{}",
                 mount_point, invalid, self

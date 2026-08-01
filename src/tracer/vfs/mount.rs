@@ -47,6 +47,15 @@ pub enum OverlayLayerKind {
     Upper,
 }
 
+impl fmt::Display for OverlayLayerKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Lower => write!(f, "lower"),
+            Self::Upper => write!(f, "upper"),
+        }
+    }
+}
+
 /// A host filesystem path paired with an optional anchor file descriptor
 /// handle. The anchor handle (`O_PATH` or `O_RDONLY | O_DIRECTORY`) prevents
 /// TOCTOU attacks where the host directory moves or is swapped between
