@@ -22,7 +22,7 @@ use tempfile::TempDir;
 
 pub use alpine::{ALPINE_TAR_PATH, Alpine, AlpineTar};
 pub use args::{ArgsExt, IntoArgs, NoArgs, SplitArgs};
-pub use command::{Command, CommandStatus};
+pub use command::{Command, CommandStatus, Execution};
 pub use mount::{
     AutoTmpOverlayLayerSpec, Mount, MountImplementation, MountMode, OverlayInspector, OverlayLayer,
     OverlayLayerImplementation, OverlayLayerKind,
@@ -72,6 +72,7 @@ pub struct GauntletEnv {
     pub base_dir: BaseDir,
     pub tmp_dir: PathBuf,
     pub mirage_cmd_path: PathBuf,
+    pub librunner_cmd_path: PathBuf,
     pub scout: Scout,
     pub alpine: Alpine,
     pub source_filename: String,
@@ -411,6 +412,7 @@ pub struct Gauntlet {
     pub env: &'static GauntletEnv,
     pub envs: HashMap<String, String>,
     pub workdir: Option<String>,
+    pub execution: Execution,
 }
 
 pub struct Runner {
@@ -419,6 +421,7 @@ pub struct Runner {
     pub env: &'static GauntletEnv,
     pub envs: HashMap<String, String>,
     pub workdir: Option<String>,
+    pub execution: Execution,
 }
 
 impl Gauntlet {
@@ -438,6 +441,7 @@ impl Gauntlet {
             env,
             envs: HashMap::new(),
             workdir: None,
+            execution: Execution::default(),
         }
     }
 
@@ -462,11 +466,26 @@ impl Gauntlet {
             env: self.env,
             envs: self.envs.clone(),
             workdir: self.workdir.clone(),
+            execution: self.execution,
         }
     }
 
     pub fn bpf_off(&self) -> Self {
         self.with_env("MIRAGE_SECCOMP", "0")
+    }
+
+    /// Run commands through the embedded library backend (`Mirage::run`).
+    pub fn via_library(&self) -> Self {
+        let mut g = self.clone_with(self.mounts.clone());
+        g.execution = Execution::Library;
+        g
+    }
+
+    /// Run commands through the CLI binary backend (default).
+    pub fn via_binary(&self) -> Self {
+        let mut g = self.clone_with(self.mounts.clone());
+        g.execution = Execution::Binary;
+        g
     }
 
     fn with_env(&self, k: impl Into<String>, v: impl Into<String>) -> Self {
@@ -511,6 +530,7 @@ impl Gauntlet {
             env: self.env,
             envs: self.envs.clone(),
             workdir: Some(dir.into()),
+            execution: self.execution,
         }
     }
 
@@ -554,6 +574,7 @@ impl Gauntlet {
             env: self.env,
             envs: self.envs.clone(),
             workdir: self.workdir.clone(),
+            execution: self.execution,
         };
         g.mounts = g.add_root_jail_system_mounts();
         g
@@ -604,6 +625,7 @@ impl Gauntlet {
             env: self.env,
             envs: self.envs.clone(),
             workdir: self.workdir.clone(),
+            execution: self.execution,
         };
         g.mounts = g.add_root_jail_system_mounts();
         g
@@ -624,6 +646,7 @@ impl Gauntlet {
             env: self.env,
             envs: self.envs.clone(),
             workdir: self.workdir.clone(),
+            execution: self.execution,
         };
         g.mounts = g.add_root_jail_system_mounts();
         g
@@ -664,6 +687,7 @@ impl Gauntlet {
             env: self.env,
             envs: self.envs.clone(),
             workdir: self.workdir.clone(),
+            execution: self.execution,
         };
         g.config_alpine(&alpine_root_dir)
             .expect("Should configure Alpine");
@@ -718,6 +742,7 @@ impl Gauntlet {
             env: self.env,
             envs: self.envs.clone(),
             workdir: self.workdir.clone(),
+            execution: self.execution,
         };
         g.config_alpine(&alpine_upper_dir)
             .expect("Should configure Alpine");
@@ -924,6 +949,7 @@ https://dl-cdn.alpinelinux.org/alpine/v3.23/community
             env: self.env,
             envs: self.envs.clone(),
             workdir: self.workdir.clone(),
+            execution: self.execution,
         }
     }
 
@@ -1135,6 +1161,7 @@ mod tests {
             base_dir: BaseDir::new(&tmp),
             tmp_dir: tmp.clone(),
             mirage_cmd_path: "/usr/bin/echo".into(),
+            librunner_cmd_path: "/usr/bin/echo".into(),
             scout: Scout::new("/tmp/scout"),
             alpine: Alpine::new(alpine::ALPINE_TAR_PATH, &tmp),
             source_filename: "test".to_string(),
@@ -1150,6 +1177,7 @@ mod tests {
             Invocation {
                 bin: "/usr/bin/mirage".into(),
                 args: vec!["-b".into(), "/host:/guest".into()],
+                backend: Execution::Binary,
             },
             "/bin/sh".to_string(),
             vec!["-ec".to_string(), "echo hello world".to_string()],
@@ -1199,6 +1227,7 @@ mod tests {
             Invocation {
                 bin: "/usr/bin/mirage".into(),
                 args: vec!["-b".into(), "/host:/guest".into()],
+                backend: Execution::Binary,
             },
             "/bin/sh".to_string(),
             vec!["-ec".to_string(), "echo hello world".to_string()],
@@ -1379,6 +1408,7 @@ mod tests {
                 Invocation {
                     bin: "/bin/sh".into(),
                     args: vec![],
+                    backend: Execution::Binary,
                 },
                 "sh".to_string(),
                 vec![],

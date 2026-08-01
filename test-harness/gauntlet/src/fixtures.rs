@@ -33,6 +33,9 @@ macro_rules! define_gauntlet_env {
                 let mirage_cmd: ::std::path::PathBuf = ::std::env::var("MIRAGE_BIN_PATH")
                     .unwrap_or_else(|_| env!("CARGO_BIN_EXE_mirage").into())
                     .into();
+                let librunner_cmd: ::std::path::PathBuf = ::std::env::var("MIRAGE_LIBRUNNER_PATH")
+                    .unwrap_or_else(|_| env!("CARGO_BIN_EXE_librunner").into())
+                    .into();
                 let scout_path: ::std::path::PathBuf = ::std::env::var("MIRAGE_SCOUT_PATH")
                     .unwrap_or_else(|_| {
                         let arch = ::std::env::consts::ARCH;
@@ -77,6 +80,7 @@ macro_rules! define_gauntlet_env {
                     base_dir: ::gauntlet::BaseDir::new(base_dir),
                     tmp_dir,
                     mirage_cmd_path: mirage_cmd,
+                    librunner_cmd_path: librunner_cmd,
                     scout: ::gauntlet::Scout::new(scout_path),
                     alpine: ::gauntlet::Alpine::new(alpine_tar, alpine_tmp),
                     source_filename,
@@ -93,8 +97,9 @@ macro_rules! define_gauntlet_env {
 
 /// Defines the `gauntlet_test` rstest template.
 ///
-/// Local builds (default): generates 10 variants (5 mount strategies × 2
-/// seccomp modes) including host passthrough, bind, overlay, and alpine.
+/// Local builds (default): generates 7 variants (3 mount strategies × 2
+/// execution backends with seccomp enabled, plus 1 `host_overlay` with seccomp
+/// disabled).
 ///
 /// Remote builds (`cfg(remote_exec)`): generates 4 alpine-only variants
 /// since host mounts are not available on Android.
@@ -114,16 +119,13 @@ macro_rules! define_gauntlet_test_template {
     () => {
         #[template]
         #[rstest]
-        #[case::host_passthru_bpf_on(::gauntlet::Gauntlet::host_passthru(&GAUNTLET_ENV))]
-        #[case::host_bind_bpf_on(::gauntlet::Gauntlet::host_bind(&GAUNTLET_ENV))]
-        #[case::host_overlay_bpf_on(::gauntlet::Gauntlet::host_overlay(&GAUNTLET_ENV))]
-        #[case::alpine_bind_bpf_on(::gauntlet::Gauntlet::alpine_bind(&GAUNTLET_ENV))]
-        #[case::alpine_overlay_bpf_on(::gauntlet::Gauntlet::alpine_overlay(&GAUNTLET_ENV))]
-        #[case::host_passthru_bpf_off(::gauntlet::Gauntlet::host_passthru(&GAUNTLET_ENV).bpf_off())]
-        #[case::host_bind_bpf_off(::gauntlet::Gauntlet::host_bind(&GAUNTLET_ENV).bpf_off())]
+        #[case::host_passthru_bin(::gauntlet::Gauntlet::host_passthru(&GAUNTLET_ENV).via_binary())]
+        #[case::host_bind_bin(::gauntlet::Gauntlet::host_bind(&GAUNTLET_ENV).via_binary())]
+        #[case::host_overlay_bin(::gauntlet::Gauntlet::host_overlay(&GAUNTLET_ENV).via_binary())]
+        #[case::host_passthru_lib(::gauntlet::Gauntlet::host_passthru(&GAUNTLET_ENV).via_library())]
+        #[case::host_bind_lib(::gauntlet::Gauntlet::host_bind(&GAUNTLET_ENV).via_library())]
+        #[case::host_overlay_lib(::gauntlet::Gauntlet::host_overlay(&GAUNTLET_ENV).via_library())]
         #[case::host_overlay_bpf_off(::gauntlet::Gauntlet::host_overlay(&GAUNTLET_ENV).bpf_off())]
-        #[case::alpine_bind_bpf_off(::gauntlet::Gauntlet::alpine_bind(&GAUNTLET_ENV).bpf_off())]
-        #[case::alpine_overlay_bpf_off(::gauntlet::Gauntlet::alpine_overlay(&GAUNTLET_ENV).bpf_off())]
         fn gauntlet_test(#[case] gauntlet: ::gauntlet::Gauntlet) {}
     };
 }
@@ -142,11 +144,47 @@ macro_rules! define_gauntlet_test_template {
     };
 }
 
-/// Defines the 4-variant `alpine_test` rstest template.
+/// Binary-backend-only variant of `gauntlet_test` (3 mount strategies,
+/// seccomp enabled). For tests that assert CLI-facing behavior (arg parsing,
+/// `-w` workdir resolution, `--uid`/`--gid` flag handling) where the library
+/// backend has no equivalent surface.
+#[cfg(not(remote_exec))]
+#[macro_export]
+macro_rules! define_gauntlet_bin_test_template {
+    () => {
+        #[template]
+        #[rstest]
+        #[case::host_passthru_bin(::gauntlet::Gauntlet::host_passthru(&GAUNTLET_ENV).via_binary())]
+        #[case::host_bind_bin(::gauntlet::Gauntlet::host_bind(&GAUNTLET_ENV).via_binary())]
+        #[case::host_overlay_bin(::gauntlet::Gauntlet::host_overlay(&GAUNTLET_ENV).via_binary())]
+        fn gauntlet_bin_test(#[case] gauntlet: ::gauntlet::Gauntlet) {}
+    };
+}
+
+/// Library-backend-only variant of `gauntlet_test` (3 mount strategies,
+/// seccomp enabled). For tests that assert library-API behavior
+/// (`ExitStatus` code-vs-signal, mount construction, embeddability).
+#[cfg(not(remote_exec))]
+#[macro_export]
+macro_rules! define_gauntlet_lib_test_template {
+    () => {
+        #[template]
+        #[rstest]
+        #[case::host_passthru_lib(::gauntlet::Gauntlet::host_passthru(&GAUNTLET_ENV).via_library())]
+        #[case::host_bind_lib(::gauntlet::Gauntlet::host_bind(&GAUNTLET_ENV).via_library())]
+        #[case::host_overlay_lib(::gauntlet::Gauntlet::host_overlay(&GAUNTLET_ENV).via_library())]
+        fn gauntlet_lib_test(#[case] gauntlet: ::gauntlet::Gauntlet) {}
+    };
+}
+
+/// Defines the 3-variant `alpine_test` rstest template.
 ///
-/// Generates 2 Alpine mount strategies × 2 seccomp modes:
-/// - `alpine_bind_rw`, `alpine_overlay`
-/// - Each with and without seccomp (`_bpf_on` / `_bpf_off`)
+/// Generates Alpine rootfs variants:
+/// - `alpine_bind_rw`, `alpine_overlay` (seccomp enabled)
+/// - `alpine_overlay` with seccomp **disabled** — the single seccomp-off
+///   variant in the suite, deliberately on the heaviest configuration
+///   (overlay-on-Alpine-rootfs) to maximize the code paths run without a BPF
+///   filter.
 ///
 /// # Usage
 ///
@@ -164,7 +202,6 @@ macro_rules! define_alpine_test_template {
         #[rstest]
         #[case::alpine_bind_rw_bpf_on(::gauntlet::Gauntlet::alpine_bind_rw(&GAUNTLET_ENV))]
         #[case::alpine_overlay_bpf_on(::gauntlet::Gauntlet::alpine_overlay(&GAUNTLET_ENV))]
-        #[case::alpine_bind_rw_bpf_off(::gauntlet::Gauntlet::alpine_bind_rw(&GAUNTLET_ENV).bpf_off())]
         #[case::alpine_overlay_bpf_off(::gauntlet::Gauntlet::alpine_overlay(&GAUNTLET_ENV).bpf_off())]
         fn alpine_test(#[case] gauntlet: ::gauntlet::Gauntlet) {}
     };

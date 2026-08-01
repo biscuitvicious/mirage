@@ -3,6 +3,7 @@ use std::{
     env,
     iter::chain,
     net::{TcpListener, TcpStream},
+    os::unix::process::ExitStatusExt,
     path::PathBuf,
     sync::mpsc,
     thread,
@@ -27,11 +28,24 @@ use crate::{
     },
 };
 
+/// Which execution backend a command runs through.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Execution {
+    /// Spawn the `mirage` CLI binary (arg parsing + VFS construction).
+    #[default]
+    Binary,
+    /// Spawn the single-threaded `librunner` embedder helper, which calls the
+    /// embedded library (`Mirage::run`) directly with no `app.rs` parsing.
+    Library,
+}
+
 #[must_use = "Command must be executed with .ok(), .err(), or .exit()"]
 #[derive(Clone, Debug)]
 pub struct Command {
     run_file_base_path: PathBuf,
     mirage_cmd_path: PathBuf,
+    librunner_cmd_path: PathBuf,
+    execution: Execution,
     gauntlet_mounts: Vec<Mount>,
     gauntlet_envs: HashMap<String, String>,
     gauntlet_workdir: Option<String>,
@@ -74,6 +88,8 @@ impl Command {
         Self {
             run_file_base_path: gauntlet.tmp.run_file_base_path(),
             mirage_cmd_path: gauntlet.env.mirage_cmd_path.clone(),
+            librunner_cmd_path: gauntlet.env.librunner_cmd_path.clone(),
+            execution: gauntlet.execution,
             gauntlet_mounts: gauntlet.mounts.clone(),
             gauntlet_envs: gauntlet.envs.clone(),
             gauntlet_workdir: gauntlet.workdir.clone(),
@@ -89,6 +105,22 @@ impl Command {
             timeout: None,
             stdin_path: None,
         }
+    }
+
+    /// Run through the CLI binary backend (default).
+    pub fn via_binary(mut self) -> Self {
+        self.execution = Execution::Binary;
+        self
+    }
+
+    /// Run through the embedded library backend (`Mirage::run`).
+    pub fn via_library(mut self) -> Self {
+        self.execution = Execution::Library;
+        self
+    }
+
+    pub fn execution(&self) -> Execution {
+        self.execution
     }
 
     pub fn sh(gauntlet: &Runner, script: impl AsRef<str>) -> Self {
@@ -253,41 +285,60 @@ impl Command {
 
         // Initialize output and log capture session
         let mut session = CaptureSession::new(&self.run_file_base_path);
-
-        let args = self.build_args();
         let env_vars = self.build_env_vars(session.log_port());
 
-        let bin = self.mirage_cmd_path.clone();
-        let mut cmd_handle = cmd(&bin, &args).full_env(&env_vars);
-        if let Some(stdin_path) = self.stdin_path.clone() {
-            cmd_handle = cmd_handle.stdin_path(stdin_path);
-        }
-        let mut cmd_handle = cmd_handle
-            .stdout_file(session.take_stdout_write())
-            .stderr_file(session.take_stderr_write())
-            .unchecked()
-            .start()
-            .with_context(|| format!("Failed to start mirage: {:?}", bin))
-            .unwrap();
+        let (status, out_data, err_data, log_data, timed_out) = match self.execution {
+            Execution::Binary => {
+                let args = self.build_args();
+                let bin = self.mirage_cmd_path.clone();
+                let (cmd_handle, timed_out) =
+                    self.spawn_and_pump(&bin, args, env_vars.clone(), &mut session);
 
-        session.start_forwarding();
+                let output = cmd_handle
+                    .wait()
+                    .with_context(|| format!("Failed to wait for {}", bin.display()))
+                    .unwrap();
 
-        let timeout = self.resolve_timeout();
-        let timed_out = session.pump(&mut cmd_handle, timeout);
+                let status = if timed_out {
+                    CommandStatus::Timeout(self.resolve_timeout())
+                } else {
+                    match output.status.code() {
+                        Some(code) => CommandStatus::Exit(code),
+                        None => CommandStatus::Signal,
+                    }
+                };
 
-        let output = cmd_handle
-            .wait()
-            .with_context(|| format!("Failed to wait for {}", bin.display()))
-            .unwrap();
+                let (out_data, err_data, log_data) = session.finish(timed_out);
+                (status, out_data, err_data, log_data, timed_out)
+            }
+            Execution::Library => {
+                let args = self.build_args();
+                let bin = self.librunner_cmd_path.clone();
+                let status_out = self.run_file_base_path.with_added_extension("status");
+                let _ = std::fs::remove_file(&status_out);
 
-        let (out_data, err_data, log_data) = session.finish(timed_out);
+                let mut lib_env = env_vars.clone();
+                lib_env.insert(
+                    MIRAGE_STATUS_OUT.to_string(),
+                    status_out.display().to_string(),
+                );
 
-        let status = if timed_out {
-            CommandStatus::Timeout(timeout)
-        } else {
-            match output.status.code() {
-                Some(code) => CommandStatus::Exit(code),
-                None => CommandStatus::Signal,
+                let (cmd_handle, timed_out) =
+                    self.spawn_and_pump(&bin, args, lib_env, &mut session);
+
+                let output = cmd_handle
+                    .wait()
+                    .with_context(|| format!("Failed to wait for {}", bin.display()))
+                    .unwrap();
+
+                let status = if timed_out {
+                    CommandStatus::Timeout(self.resolve_timeout())
+                } else {
+                    Self::read_librunner_status(&status_out, output)
+                };
+
+                let (out_data, err_data, log_data) = session.finish(timed_out);
+                (status, out_data, err_data, log_data, timed_out)
             }
         };
 
@@ -295,10 +346,15 @@ impl Command {
             self.context_store.keep();
         }
 
+        let bin = self.mirage_cmd_path.clone();
         let report = Report::new(
             merged_mounts,
             env_vars,
-            Invocation { bin, args },
+            Invocation {
+                bin,
+                args: Vec::new(),
+                backend: self.execution,
+            },
             self.program,
             self.args,
             status,
@@ -315,6 +371,61 @@ impl Command {
         self.context_store.store_last_report(report.clone());
 
         report
+    }
+
+    /// Spawns `bin` with `args` under `env_vars`, redirecting stdio onto the
+    /// capture pipes, then pumps output until the child exits or times out.
+    ///
+    /// Returns the running duct handle and whether the pump timed out (in
+    /// which case the child has already been SIGKILLed by the pump).
+    fn spawn_and_pump(
+        &self,
+        bin: &std::path::Path,
+        args: Vec<String>,
+        env_vars: HashMap<String, String>,
+        session: &mut CaptureSession,
+    ) -> (duct::Handle, bool) {
+        let mut cmd_handle = cmd(bin, &args).full_env(&env_vars);
+        if let Some(stdin_path) = self.stdin_path.clone() {
+            cmd_handle = cmd_handle.stdin_path(stdin_path);
+        }
+        let mut cmd_handle = cmd_handle
+            .stdout_file(session.take_stdout_write())
+            .stderr_file(session.take_stderr_write())
+            .unchecked()
+            .start()
+            .with_context(|| format!("Failed to start {}", bin.display()))
+            .unwrap();
+
+        session.start_forwarding();
+
+        let timeout = self.resolve_timeout();
+        let timed_out = session.pump(&mut cmd_handle, timeout);
+        (cmd_handle, timed_out)
+    }
+
+    /// Maps a library-mode run to a `CommandStatus` from the raw wait status
+    /// `librunner` wrote to `status_out` (little-endian u32), giving true
+    /// code-vs-signal fidelity. Falls back to librunner's own exit status when
+    /// the file is missing (e.g. librunner was SIGKILLed by the timeout path
+    /// before it could report).
+    fn read_librunner_status(
+        status_out: &std::path::Path,
+        output: &std::process::Output,
+    ) -> CommandStatus {
+        if let Ok(bytes) = std::fs::read(status_out)
+            && let Ok(raw) = <[u8; 4]>::try_from(bytes.as_slice())
+        {
+            let st = std::process::ExitStatus::from_raw(u32::from_le_bytes(raw) as i32);
+            return match st.code() {
+                Some(code) => CommandStatus::Exit(code),
+                None => CommandStatus::Signal,
+            };
+        }
+        match output.status.code() {
+            Some(code) => CommandStatus::Exit(code),
+            None => CommandStatus::Signal,
+        }
     }
 
     fn build_args(&self) -> Vec<String> {
@@ -387,6 +498,11 @@ const DEFAULT_RUST_LOG: &str = "info";
 const MIRAGE_LOG_FILE: &str = "MIRAGE_LOG_FILE";
 const MIRAGE_SECCOMP: &str = "MIRAGE_SECCOMP";
 const RUST_BACKTRACE: &str = "RUST_BACKTRACE";
+const MIRAGE_STATUS_OUT: &str = "MIRAGE_STATUS_OUT";
+
+/// The child process supervised by `CaptureSession::pump` is always a spawned
+/// binary (the mirage CLI, or the single-threaded `librunner` embedder helper)
+/// driven through duct — both execution backends share one supervision path.
 
 /// Manages stdout/stderr/log setup, background forwarding, timeout-based
 /// process termination, and capture completion.
@@ -520,7 +636,7 @@ impl CaptureSession {
             match rx.recv_timeout(Duration::from_millis(100)) {
                 Ok((stream_type, data)) => Self::print_stream_data(stream_type, &data),
                 Err(mpsc::RecvTimeoutError::Timeout) => {
-                    if let Ok(Some(_)) = handle.try_wait() {
+                    if handle.try_wait().ok().flatten().is_some() {
                         while let Ok((stream_type, data)) =
                             rx.recv_timeout(Duration::from_millis(100))
                         {
@@ -542,7 +658,7 @@ impl CaptureSession {
 
             const KILL_WAIT_ATTEMPTS: u32 = 50;
             for _ in 0..KILL_WAIT_ATTEMPTS {
-                if let Ok(Some(_)) = handle.try_wait() {
+                if handle.try_wait().ok().flatten().is_some() {
                     break;
                 }
                 thread::sleep(Duration::from_millis(100));

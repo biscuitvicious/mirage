@@ -8,25 +8,28 @@
 
 ## TODO List
 
-- [ ] **Phase 1: `Stdio` redirection** — `Stdio { Inherit, Null, Piped }` enum, `.stdin/.stdout/.stderr()` builder methods, child-side fd wiring in `BootstrapForkChild`. `quiet()` becomes sugar for all-`Null`. No concurrency changes.
-- [ ] **Phase 2: `start()` + `Child` handle** — run the hypervisor on a background thread; `Child::wait()`/`exit_code()`; `run()` becomes `start()` + `wait()`. Verify `Hypervisor: Send`. This is the enabler for everything after.
-- [ ] **Phase 3: Output capture + logging** — `Child::output()` returns captured stdout/stderr + exit code (reader threads drain pipes while the hypervisor thread runs — no pipe-buffer deadlock). Optional line-streaming/logging hook.
-- [ ] **Phase 4: Pipelines** — compose two guests (`a | b`) over a shared unix pipe, each hypervisor on its own thread, running concurrently (streaming, no deadlock). `Pipeline` builder type.
-- [ ] **Phase 5: Event-driven multiplexing hypervisor** — replace the blocking `waitpid` loop with a `poll()`/`epoll()` loop over `pidfd`s (child-exit wakes) + a SIGCHLD self-pipe/signalfd + guest pipe fds. Single thread services N guests + their I/O. Thread-per-guest becomes optional.
-- [ ] **Phase 6 (deferred): Async integration** — expose the Phase 5 event loop as a `Future` so the hypervisor can be embedded in a tokio/async runtime. Stretch goal; only if the Phase 5 loop is structured with that in mind.
+- [ ] **Phase 1: Env-safe builder initialization (Zero `std::env` at run time)** — Snapshot `std::env::current_dir()` and `env::vars_os()` during `Mirage::new()`/`BootstrapOptions` builder construction on the calling thread. Replace `MIRAGE_SECCOMP` env lookup with an explicit `BootstrapOptions.seccomp: bool` parameter (defaulting to `true`), a `.seccomp(bool)` builder method on `Mirage`, and a `--no-seccomp` Clap CLI flag in `app.rs`/`librunner`. Perform ZERO `std::env` calls inside `Bootstrap::run()`, eliminating the `ENV_LOCK` deadlock hazard for multithreaded embedders.
+- [ ] **Phase 2: `Stdio` redirection** — `Stdio { Inherit, Null, Piped }` enum, `.stdin/.stdout/.stderr()` builder methods, child-side fd wiring in `BootstrapForkChild`. `quiet()` becomes sugar for all-`Null`. No concurrency changes.
+- [ ] **Phase 3: `start()` + `Child` handle** — run the hypervisor on a background thread; `Child::wait()`/`exit_code()`; `run()` becomes `start()` + `wait()`. Verify `Hypervisor: Send`. This is the enabler for everything after.
+- [ ] **Phase 4: Output capture + logging** — `Child::output()` returns captured stdout/stderr + exit code (reader threads drain pipes while the hypervisor thread runs — no pipe-buffer deadlock). Optional line-streaming/logging hook.
+- [ ] **Phase 5: Pipelines** — compose two guests (`a | b`) over a shared unix pipe, each hypervisor on its own thread, running concurrently (streaming, no deadlock). `Pipeline` builder type.
+- [ ] **Phase 6: Event-driven multiplexing hypervisor** — replace the blocking `waitpid` loop with a `poll()`/`epoll()` loop over `pidfd`s (child-exit wakes) + a SIGCHLD self-pipe/signalfd + guest pipe fds. Single thread services N guests + their I/O. Thread-per-guest becomes optional.
+- [ ] **Phase 7: `posix_spawn` migration** — replace raw `fork()` in `bootstrap.rs` with `posix_spawn`/`posix_spawnp` (glibc ≥ 2.28) + `POSIX_SPAWN_START_SUSPENDED` / child setup actions, eliminating `fork()` entirely in multithreaded embedder processes.
+- [ ] **Phase 8 (deferred): Async integration** — expose the Phase 6 event loop as a `Future` so the hypervisor can be embedded in a tokio/async runtime. Stretch goal; only if the Phase 6 loop is structured with that in mind.
 
 ---
 
 ## 1. Executive Summary
 
-Mirage already exposes a fluent `Mirage::run(cmd, args) -> Result<i32>` (builder in `bootstrap.rs`). That API runs one guest to completion and blocks the caller for the guest's entire lifetime — the hypervisor (`hypervisor.rs:84`) is a single synchronous `waitpid` loop. This plan turns that into a real process-management library.
+Mirage already exposes a fluent `Mirage::run(cmd, args) -> Result<ExitStatus>` (builder in `bootstrap.rs`). That API runs one guest to completion and blocks the caller for the guest's entire lifetime — the hypervisor (`hypervisor.rs:84`) is a single synchronous `waitpid` loop. This plan turns that into a real process-management library.
 
 The fundamental insight: **the VFS virtualizes path syscalls (open/stat/execve), not raw fd I/O.** `read`/`write` on an inherited pipe fd passes straight through the ptrace filter (there is no read/write handler in `handle/mod.rs` today). Therefore stdio redirection is mechanically just fd plumbing in the child — the same place `silence()` (bootstrap.rs:684) already dup2s `/dev/null` onto 0/1/2. The hard problems are *lifecycle* (returning a handle while the hypervisor runs) and *concurrency* (two guests feeding each other, or capturing output without deadlocking on a full pipe buffer).
 
-Phases 1–4 are incremental and each one lands value on its own. Phase 5 is the "scaling demands" payoff: an event-driven loop that multiplexes many traced processes and their pipes in one thread, which is what advanced use cases (fan-out pipelines, long-running daemon guests, embedding in async runtimes) require.
+Phases 1–5 are incremental and each one lands value on its own. Phase 6 is the "scaling demands" payoff: an event-driven loop that multiplexes many traced processes and their pipes in one thread, which is what advanced use cases (fan-out pipelines, long-running daemon guests, embedding in async runtimes) require. Phase 7 completes the embeddability safety matrix by replacing `fork()` with `posix_spawn`.
 
 ## 2. Core Design Points
 
+* **Zero `std::env` calls during execution (Phase 1):** Rust's `std::env` wraps `ENV_LOCK`, which is never reset across `fork()`. Any `std::env` read during `Bootstrap::run()` can deadlock if another thread in an embedder process mutates env at the moment of `fork()`. Resolving this requires capturing `env::current_dir()` and `env::vars_os()` during builder construction (`Mirage::new()` / `BootstrapOptions::default()`), and replacing `MIRAGE_SECCOMP` env lookup with a `BootstrapOptions.seccomp: bool` param (defaulting to `true`), a `.seccomp(bool)` builder method, and a `--no-seccomp` CLI flag.
 * **`Stdio` enum (mirror `std::process::Stdio`):** `Inherit` (keep whatever fd N is), `Null` (dup2 `/dev/null`), `Piped` (parent creates a unix pipe; child end dup2'd onto the fd; parent end owned by the `Child` handle). `quiet: bool` is removed from `BootstrapOptions` in favor of `stdin/stdout/stderr: Stdio`, with `quiet()` as a convenience that sets all three to `Null`.
 * **Child-side wiring point is `BootstrapForkChild`.** The child already inherits fds across `fork()` and re-wires stdio in `silence()`. Generalize: a `Stdio` per fd, applied *before* `execve` (and before seccomp filter install, or after — decide in Phase 1; note `PR_SET_NO_NEW_PRIVS` ordering).
 * **`Child` handle = background hypervisor thread + parent pipe ends.** `Mirage::start()` performs the full bootstrap (fork → seize → execve → `Handover`), then runs `Hypervisor` on a `std::thread`. `wait()` joins and returns `Result<i32>`. `run()` is defined as `start()` + `wait()` so today's callers are unchanged.
@@ -40,7 +43,27 @@ Phases 1–4 are incremental and each one lands value on its own. Phase 5 is the
 
 ## 3. Detailed Implementation Steps
 
-### Phase 1: `Stdio` redirection
+### Phase 1: Env-safe builder initialization (Zero `std::env` at run time)
+
+**Goal:** Eliminate all `std::env::*` calls during `Bootstrap::run()` execution, ensuring that calling `Mirage::run()` in a multithreaded host embedder never deadlocks on Rust's internal `ENV_LOCK`.
+
+1. **Snapshot host state during builder construction:**
+   - In `BootstrapOptions::default()` / `Mirage::new()`, snapshot `std::env::current_dir()` on the caller thread.
+   - When `keep_env: true` is set (or by default in `Mirage::new()`), snapshot `std::env::vars_os()` into an internal `env_vars: HashMap<OsString, OsString>` field on `BootstrapOptions` at builder configuration time.
+   - Replace `MIRAGE_SECCOMP` env lookup with an explicit `BootstrapOptions.seccomp: bool` field (defaulting to `true`).
+   - Add `.seccomp(bool)` builder method on `Mirage`.
+   - Add `--no-seccomp` CLI flag to `app.rs` (clap) and `librunner.rs`, passing `seccomp: false` to `BootstrapOptions` when present.
+2. **Audit and purge `std::env` from `bootstrap.rs` execution path:**
+   - Verify that `bootstrap.rs` execution (`Bootstrap::new()`, `dispatch()`, `ForkChild`, `ForkParent`) contains ZERO calls to `std::env::var()`, `std::env::vars_os()`, or `std::env::current_dir()`.
+3. **Tests:**
+   - Unit tests verifying `BootstrapOptions` initialized on thread A can be transferred and run on thread B without reading host env.
+   - Concurrent test spawning `Mirage::run` on multiple threads while another thread loops `std::env::set_var` / `std::env::var`.
+
+**Deliverable:** `Bootstrap::run()` is completely `std::env`-free; zero risk of `ENV_LOCK` contention post-fork for embedders; seccomp is explicit via `BootstrapOptions.seccomp: bool` / `.seccomp()` builder method / `--no-seccomp` CLI flag (default `true`).
+
+---
+
+### Phase 2: `Stdio` redirection
 
 **Goal:** `Mirage` can redirect a guest's stdin/stdout/stderr to inherit, `/dev/null`, or a pipe held by the caller. No lifecycle changes.
 
@@ -56,43 +79,43 @@ Phases 1–4 are incremental and each one lands value on its own. Phase 5 is the
 5. **`Mirage` builder:** add `.stdin(Stdio)`, `.stdout(Stdio)`, `.stderr(Stdio)`. Replace `.quiet(bool)` semantics.
 6. **`populate_initial_fds` interplay:** inherited FDs that point into mount backings are still snapshotted/virtualized (bootstrap.rs:872). A redirected pipe fd points at a pipe, not a file, so it won't be virtualized — confirm no regression in the fd snapshot loop.
 7. **Tests:** e2e in `tests/`: `stdout(Stdio::piped())` on a guest that `cat`s a bound file, read the bytes back; `stderr(Stdio::null())`; stdin from a pipe.
-8. **Milestone:** `run_command.rs` example can now `echo | mirage.cmd(...)`-style redirection. (Phase 2 returns the pipe to the caller's hands.)
+8. **Milestone:** `run_command.rs` example can now `echo | mirage.cmd(...)`-style redirection. (Phase 3 returns the pipe to the caller's hands.)
 
 **Deliverable:** `Stdio` config honored end-to-end; `quiet` retained as sugar; existing tests green.
 
 ---
 
-### Phase 2: `start()` + `Child` handle
+### Phase 3: `start()` + `Child` handle
 
 **Goal:** return a live handle to a running traced guest so the caller can do things while it runs, and so later phases can pump I/O.
 
 1. **Audit `Hypervisor: Send`.** `std::thread::spawn(move || hypervisor.run())` requires `Hypervisor: Send`. Check `VFS` (RefCell<HashMap>, LruCache, stats Arc), `TracedThread` (`Arc<RefCell<ProcessEnvironment>>` — Send iff `ProcessEnvironment: Send`), `WorkState`. Fix any `!Send` member (e.g. a raw pointer, `Rc`, or `MutexGuard` holder) or document the fallback.
-2. **Add `Mirage::start`:** `pub fn start(self, cmd, args) -> Result<Child>`. Performs `Bootstrap::new(opts)?` → `dispatch()` → expect `Handover`, then `std::thread::spawn` the `Hypervisor::run`. Return `Child { join: JoinHandle<Result<i32>>, stdin: Option<WritePipe>, stdout: Option<ReadPipe>, stderr: Option<ReadPipe> }`. (Parent pipe ends from Phase 1 move here.)
-3. **`Child::wait(self) -> Result<i32>`:** join the thread. Panic-safety: if the hypervisor thread panicked, propagate as an error (`join().map_err`/`unwrap_or`).
-4. **`Child::exit_code(&mut self)`:** non-blocking probe via `JoinHandle::is_finished()` (stable) or a channel that the thread feeds with the result. Return `Option<i32>`.
+2. **Add `Mirage::start`:** `pub fn start(self, cmd, args) -> Result<Child>`. Performs `Bootstrap::new(opts)?` → `dispatch()` → expect `Handover`, then `std::thread::spawn` the `Hypervisor::run`. Return `Child { join: JoinHandle<Result<ExitStatus>>, stdin: Option<WritePipe>, stdout: Option<ReadPipe>, stderr: Option<ReadPipe> }`. (Parent pipe ends from Phase 2 move here.)
+3. **`Child::wait(self) -> Result<ExitStatus>`:** join the thread. Panic-safety: if the hypervisor thread panicked, propagate as an error (`join().map_err`/`unwrap_or`).
+4. **`Child::exit_code(&mut self)`:** non-blocking probe via `JoinHandle::is_finished()` (stable) or a channel that the thread feeds with the result. Return `Option<ExitStatus>`.
 5. **Redefine `run()`:** `run(cmd, args) = start(...)?.wait()`. Existing behavior and tests unchanged.
 6. **Pipe ends + `wait()`:** define the semantics — `wait()` consumes the handle; pipe ends are dropped when the child handle drops, which closes the parent ends and lets the child observe EOF on its stdin (if the caller never writes). Document that dropping a `Child` does NOT kill the guest (no `EXITKILL` surprise) — or decide whether `Drop` should signal it.
-7. **Tests:** e2e `start` a slow guest, assert `exit_code()` is `None` before completion and `Some` after; `run` still returns the right code.
+7. **Tests:** e2e `start` a slow guest, assert `exit_code()` is `None` before completion and `Some` after; `run` still returns the right status.
 
 **Deliverable:** `start()`/`wait()`/`exit_code()`; `run()` = start+wait; `Hypervisor` confirmed `Send`.
 
 ---
 
-### Phase 3: Output capture + logging
+### Phase 4: Output capture + logging
 
 **Goal:** `Command::output()` parity and a streaming/logging hook, without deadlock.
 
-1. **`Child::output(self) -> Result<Output>`** where `Output { stdout: Vec<u8>, stderr: Vec<u8>, exit_code: i32 }` (only populated for the fds configured `Piped`; others are empty).
+1. **`Child::output(self) -> Result<Output>`** where `Output { stdout: Vec<u8>, stderr: Vec<u8>, status: ExitStatus }` (only populated for the fds configured `Piped`; others are empty).
 2. **Reader threads:** for each captured pipe, `std::thread::spawn` a drainer that `read()`s into a `Vec<u8>` until EOF. EOF fires when the child exits and closes the fd (inherited write end). Join order: drainers first, then the hypervisor thread — the drainers terminate on EOF which only happens after the child's write ends close.
 3. **No-deadlock invariant:** the drainer reads concurrently with the hypervisor thread, so a guest that writes >64KB never blocks on a full pipe. Add a stress test: guest writes several MB to stdout.
 4. **Streaming/logging hook:** add `Child::stdout_lines<F>(cb: F)` (or a `mpsc` Receiver of lines) where `cb: FnMut(&[u8])` is invoked per chunk/line. Wire to `tracing::debug!` by default if `verbose`. Keep it out of the `Output` path.
 5. **Tests:** e2e capture of stdout+stderr; verify exact bytes; logging hook receives expected lines; MB-scale stress test.
 
-**Deliverable:** `output()` with correct captured bytes + exit code; optional line-logging.
+**Deliverable:** `output()` with correct captured bytes + exit status; optional line-logging.
 
 ---
 
-### Phase 4: Pipelines
+### Phase 5: Pipelines
 
 **Goal:** compose two traced guests with a streaming pipe between them (`duct::cmd(a).pipe(cmd(b))`-equivalent).
 
@@ -100,14 +123,14 @@ Phases 1–4 are incremental and each one lands value on its own. Phase 5 is the
 2. **Shared pipe wiring:** create one `pipe2(O_CLOEXEC)`; set `left.stdout = Piped` (child end) and `right.stdin = Piped` (child end) — the *same* pipe. Parent ends are dropped (nobody in the parent reads them); ownership lives in the two children.
 3. **Concurrency:** start both `Child`es (each hypervisor on its own thread) and join both. Streaming is inherent — both children run concurrently, so backpressure flows naturally through the pipe without parent involvement.
 4. **Order of ops:** build both bootstrap options *before* either starts (both need the shared fd). `start()` must not execve until both pipes are in place — so `Pipeline` constructs the pipe first, then starts left, then right.
-5. **Exit codes:** `Pipeline::run()` returns `(left_code, right_code)`; document pipe semantics (e.g., should left SIGPIPE if right exits early — the kernel handles it, since write to a closed pipe raises SIGPIPE in the guest).
+5. **Exit status:** `Pipeline::run()` returns `(left_status, right_status)`; document pipe semantics (e.g., should left SIGPIPE if right exits early — the kernel handles it, since write to a closed pipe raises SIGPIPE in the guest).
 6. **Tests:** `ls | grep`-style chain using two guests over bind mounts; verify streamed bytes; early-close (right exits, left gets SIGPIPE) case.
 
 **Deliverable:** two-guest pipelines; streaming with kernel backpressure.
 
 ---
 
-### Phase 5: Event-driven multiplexing hypervisor
+### Phase 6: Event-driven multiplexing hypervisor
 
 **Goal:** replace the blocking single-child `waitpid` loop with a single-threaded `poll()`/`epoll()` loop multiplexing N traced guests and their I/O. This is the "advanced use cases / scaling" payoff.
 
@@ -119,7 +142,7 @@ Phases 1–4 are incremental and each one lands value on its own. Phase 5 is the
 3. **Restructure `Hypervisor::run`** into an event loop:
    - Build the fd set: signal wakeup fd + pidfds for all traced pids + any guest pipe fds registered for parent-side I/O.
    - `poll()` with a timeout; on wakeup: drain SIGCHLD/signalfd → `waitpid(WNOHANG)` → dispatch each pending ptrace event through the *existing* `handle_syscall_entry`/`handle_syscall_exit`/`resume` machinery (this logic is unchanged; only the "which fd am I blocked on" part changes).
-   - Dispatch pipe events (readable/writable) to the Phase 3 reader/writer machinery.
+   - Dispatch pipe events (readable/writable) to the Phase 4 reader/writer machinery.
 4. **Support multiple guests in one loop:** refactor `Hypervisor` to hold a set of root tracees (`HashMap<Pid, TracedThread>` already exists for the process tree; extend to multiple independent roots). Reuse `TRACEFORK`-style tracking for trees; each independent `Child` becomes another root in the same loop.
 5. **Eliminate thread-per-guest:** `Mirage::start_many`/`Pipeline` can now share one loop. Keep the thread-per-guest path as a fallback for simplicity, or drop it.
 6. **Fd accounting:** O(n) fd limits; document fd budget (guest count × (pidfd + pipes)). Close fds on reaping.
@@ -129,13 +152,29 @@ Phases 1–4 are incremental and each one lands value on its own. Phase 5 is the
 
 ---
 
-### Phase 6 (deferred): Async integration
+### Phase 7: `posix_spawn` migration
 
-**Goal:** make the Phase 5 event loop embeddable in a tokio/async runtime.
+**Goal:** replace raw `fork()` in `bootstrap.rs` with `posix_spawn`/`posix_spawnp` (or libc-managed spawn primitives), placing process creation entirely under libc's thread-safe process-management APIs.
 
-1. **Expose a `Future` wrapper** over the poll loop (`Hypervisor::run_async()` returning a `Future<Output = Result<i32>>`), driving the poll fd-set from the runtime's reactor if the Phase 5 loop is structured to be poll-driven (e.g. exposes `poll_next` over its fd set).
+1. **Leverage `posix_spawn` file actions & attributes:**
+   - Use `posix_spawn_file_actions_adddup2` / `posix_spawn_file_actions_addopen` for child stdio setup.
+   - Use `POSIX_SPAWN_START_SUSPENDED` (or `PTRACE_TRACEME` wrapper / `ptrace` attach pre-execve) to ensure tracer seizes/attaches before guest execution begins.
+2. **Eliminate post-fork libc hazards:**
+   - `posix_spawn` handles heap, signal masks, and environment internal locks safely under libc supervision.
+3. **Tests:**
+   - Validate full e2e suite with `posix_spawn` execution path enabled.
+
+**Deliverable:** Raw `fork()` replaced with `posix_spawn`; robust process spawn in complex multithreaded environments.
+
+---
+
+### Phase 8 (deferred): Async integration
+
+**Goal:** make the Phase 6 event loop embeddable in a tokio/async runtime.
+
+1. **Expose a `Future` wrapper** over the poll loop (`Hypervisor::run_async()` returning a `Future<Output = Result<ExitStatus>>`), driving the poll fd-set from the runtime's reactor if the Phase 6 loop is structured to be poll-driven (e.g. exposes `poll_next` over its fd set).
 2. **Thread-safe handle:** `Child` becomes `Send + Sync`-friendly via `mpsc`/shared state so `tokio::spawn` can drive it.
-3. **Deferred** — do NOT start until Phase 5 is stable and an actual async embedding use case exists. The Phase 5 design should avoid burning bridges (keep the poll loop a pure, pumpable function), but do not add async-specific API now.
+3. **Deferred** — do NOT start until Phase 6 is stable and an actual async embedding use case exists. The Phase 6 design should avoid burning bridges (keep the poll loop a pure, pumpable function), but do not add async-specific API now.
 
 ---
 

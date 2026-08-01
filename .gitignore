@@ -2,3 +2,5 @@ target
 tests/tmp/
 .sisyphus/
 .antigravitycli/
+session-*.json
+

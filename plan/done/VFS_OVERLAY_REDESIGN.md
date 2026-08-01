@@ -8,7 +8,13 @@
 - [x] **Phase 5: Workdir and CWD Resolution** — Restructure `build_vfs_and_workdir` in `app.rs` to construct the VFS before resolving the initial CWD, replacing the manual `resolve_workdir` scan with `vfs.mask_host_path(host_cwd)`. Verify `resolve_existing_workdir` in `bootstrap.rs` is correct under the new mount model.
 - [x] **Phase 6: Shadowing Verification** — Restructure `is_path_mount_point` and `is_ancestor_of_mount` to query only active (non-shadowed) mounts, avoiding invalid `EBUSY` blocks.
 - [x] **Phase 7: Integrate and Validate** — Wire `mount_stack` into `resolve.rs`, `ops.rs`, and `readdir.rs`; verify CLI bootstrap entries; ensure all integration and Gauntlet tests pass.
-- [ ] **Phase 8: Post-Refactor Cleanup** — Remove the backward-compat `add_mount` shim and all other now-dead types, aliases, and helpers; tighten API visibility; leave the codebase in a clean post-refactor state.
+- [x] **Phase 8: Post-Refactor Cleanup** — Remove the backward-compat `add_mount` shim and all other now-dead types, aliases, and helpers; tighten API visibility; leave the codebase in a clean post-refactor state.
+- [x] **Phase 9: TOCTOU Anchor Protection** — Per-layer TOCTOU link (`ln`) handles opened during resolution (`prepare`); `resolved_host` carries the anchored path for cross-checking against later access.
+- [x] **Phase 10: `Filesystem` Trait Abstraction** — `Filesystem` trait in `vfs/filesystem.rs` with `Bind`, `Identity`, `Overlay`, `Empty` impls; mount stack stores `Box<dyn Filesystem>`; trait-based dispatch replaces the `match mount` enum dispatch; `Mount` kept for CLI parse/round-trip only.
+- [ ] **Phase 11: Virtual `/proc` Filesystem (Stretch)** — `ProcFilesystem` filtering host `/proc` to prevent jailbreak; synthetic `/proc/self/*` entries. Deferred.
+- [ ] **Phase 12: Syscall Emulation Layer** — Fabricated stat/readdir/open/errno responses for purely logical filesystems. Deferred.
+
+> **Status (2026-08):** The redesign is complete through Phase 10. Phases 11-12 are deferred stretch goals requiring the syscall emulation layer.
 
 ---
 

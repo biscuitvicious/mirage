@@ -309,6 +309,7 @@ impl<'a> OutputContent<'a> {
 pub struct Invocation {
     pub bin: PathBuf,
     pub args: Vec<String>,
+    pub backend: crate::command::Execution,
 }
 
 #[derive(Clone, Debug)]

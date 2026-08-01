@@ -34,12 +34,13 @@ fn test_cow_workflow(#[case] gauntlet: Gauntlet) -> Result<()> {
 
 ## Test Variants
 
-Each `#[apply(gauntlet_test)]` generates 5 cases:
-1. `host_passthru` — no mounts, passthrough
-2. `host_bind` — bind mount host root
-3. `host_overlay` — overlay mount host root
-4. `alpine_bind` — bind mount Alpine rootfs
-5. `alpine_overlay` — overlay mount Alpine rootfs
+Each `#[apply(gauntlet_test)]` generates 7 cases (3 mounts × 2 execution backends seccomp-on + 1 `host_overlay` seccomp-off):
+1. `host_passthru` × `bin`/`lib` — no mounts, passthrough
+2. `host_bind` × `bin`/`lib` — bind mount host root
+3. `host_overlay` × `bin`/`lib` — overlay mount host root
+4. `host_overlay_bpf_off` — overlay mount host root with seccomp disabled
+
+The `lib` backend exercises the embedded library via the `librunner` helper binary (`Mirage::run`); `bin` runs the `mirage` CLI. `gauntlet_bin_test` (binary only) and `gauntlet_lib_test` (library only) provide 3-case templates for backend-specific assertions. Additional seccomp-disabled coverage lives in the `alpine_overlay_bpf_off` case of `alpine_test`.
 
 Alpine tests need rootfs at path in `Alpine::new()` (defaults to `/dev/shm`). Missing = skipped.
 

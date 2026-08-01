@@ -8,9 +8,10 @@
 |------|------|------|
 | `Gauntlet` | `lib.rs` | Test config: mounts, env vars, workdir. Immutable builder (`&self` methods). |
 | `Runner` | `lib.rs` | Execution phase: creates `Command`s. Holds cloned `Arc<GauntletTemp>`. |
-| `GauntletEnv` | `lib.rs` | Shared environment: base dir, tmp dir, mirage binary path, Scout, Alpine rootfs. `LazyLock` static. |
+| `GauntletEnv` | `lib.rs` | Shared environment: base dir, tmp dir, mirage binary path, librunner binary path, Scout, Alpine rootfs. `LazyLock` static. |
 | `GauntletTemp` | `lib.rs` | Temp directory management. Thread-safe via `AtomicBool`/`Mutex`. |
 | `Command` | `command.rs` | Command builder. `#[must_use]` terminators: `.ok()` / `.err()` / `.exit(n)`. |
+| `Execution` | `command.rs` | Execution backend: `Binary` (spawn `mirage` CLI) or `Library` (spawn the single-threaded `librunner` embedder helper). Selected via `Gauntlet::via_library()` / `via_binary()`. |
 | `CaptureSession` | `command.rs` | Internally manages stdout/stderr/log setup, background forwarding, timeout-based process termination, and capture completion. |
 | `Report` | `output.rs` | Post-execution: exit code, `Capture`, `Invocation`, merged mounts. |
 | `Capture` | `output.rs` | Groups `OutputInspector` for stdout, stderr, log. |
@@ -51,7 +52,9 @@ fn test_something(#[case] gauntlet: Gauntlet) -> Result<()> {
 }
 ```
 
-Generates 5 variants: `host_passthru`, `host_bind`, `host_overlay`, `alpine_bind`, `alpine_overlay`.
+Generates 6 variants: `host_passthru`, `host_bind`, `host_overlay` × `binary`, `lib` backends. `gauntlet_bin_test` (3, binary only), `gauntlet_lib_test` (3, library only), and `alpine_test` (3, incl. the single seccomp-off `alpine_overlay_bpf_off` variant) are also available.
+
+The library backend spawns the mirage package's `librunner` `[[bin]]` (`src/bin/librunner.rs`) via duct with the same args/env as the CLI, then reads the guest's raw wait status from the `$MIRAGE_STATUS_OUT` file for true code-vs-signal fidelity. librunner is resolved from `CARGO_BIN_EXE_librunner` (overridable via `MIRAGE_LIBRUNNER_PATH`). It must not `fork` from the test process — `std::env` locks are not fork-reset, which deadlocked the earlier wrapper-child design under parallel rstest.
 
 ## IntoArgs
 

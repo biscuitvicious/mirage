@@ -40,7 +40,7 @@ fn main() -> anyhow::Result<()> {
 
     match status.code() {
         Some(code) => println!("exit code: {code}"),
-        None => println!("killed by signal {}", status.signal().map_or(0, |s| s)),
+        None => println!("killed by signal {}", status.signal().unwrap_or(0)),
     }
     Ok(())
 }

@@ -2,8 +2,6 @@ use std::{env, process::ExitCode, time::Instant};
 
 use tracing::info;
 
-mod logging;
-
 #[cfg(all(not(target_os = "android"), target_arch = "x86_64"))]
 use mimalloc::MiMalloc;
 
@@ -14,7 +12,7 @@ static GLOBAL: MiMalloc = MiMalloc;
 fn main() -> anyhow::Result<ExitCode> {
     let total_start = Instant::now();
 
-    logging::init_tracing_subscriber()?;
+    mirage::logging::init_tracing_subscriber()?;
 
     let result = mirage::app::run(env::args_os);
 
