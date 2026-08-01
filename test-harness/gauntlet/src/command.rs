@@ -34,8 +34,8 @@ pub enum Execution {
     /// Spawn the `mirage` CLI binary (arg parsing + VFS construction).
     #[default]
     Binary,
-    /// Spawn the single-threaded `librunner` embedder helper, which calls the
-    /// embedded library (`Mirage::run`) directly with no `app.rs` parsing.
+    /// Call the embedded library (`Mirage::run`) directly inline in the test
+    /// process.
     Library,
 }
 
@@ -46,6 +46,7 @@ pub struct Command {
     mirage_cmd_path: PathBuf,
     librunner_cmd_path: PathBuf,
     execution: Execution,
+    seccomp: bool,
     gauntlet_mounts: Vec<Mount>,
     gauntlet_envs: HashMap<String, String>,
     gauntlet_workdir: Option<String>,
@@ -90,6 +91,7 @@ impl Command {
             mirage_cmd_path: gauntlet.env.mirage_cmd_path.clone(),
             librunner_cmd_path: gauntlet.env.librunner_cmd_path.clone(),
             execution: gauntlet.execution,
+            seccomp: gauntlet.seccomp,
             gauntlet_mounts: gauntlet.mounts.clone(),
             gauntlet_envs: gauntlet.envs.clone(),
             gauntlet_workdir: gauntlet.workdir.clone(),
@@ -184,8 +186,9 @@ impl Command {
         self
     }
 
-    pub fn bpf_off(self) -> Self {
-        self.env("MIRAGE_SECCOMP", "0")
+    pub fn bpf_off(mut self) -> Self {
+        self.seccomp = false;
+        self
     }
 
     pub fn workdir(mut self, dir: impl Into<String>) -> Self {
@@ -452,6 +455,10 @@ impl Command {
         if let Some(gid) = self.gid {
             args.push("--gid".to_string());
             args.push(gid.to_string());
+        }
+
+        if !self.seccomp {
+            args.push("--no-seccomp".to_string());
         }
 
         // `--` prevents mirage from consuming short flags meant for the

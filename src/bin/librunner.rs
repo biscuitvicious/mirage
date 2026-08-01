@@ -1,22 +1,8 @@
-//! Library-runner helper used by the gauntlet test harness.
-//!
-//! Exercises the embeddable library seam directly — `mirage::Mount::from_str`,
-//! the `Mirage` builder, and `Mirage::run` — from a dedicated single-threaded
-//! process, with no `app.rs` CLI parsing in between. The harness spawns this
-//! binary for its `Execution::Library` backend instead of the `mirage` CLI.
-//!
-//! The CLI surface is deliberately the same as the mirage binary
-//! (`-m`, `-w`, `--uid`, `--gid`, `--`), so the harness can reuse its arg
-//! builder. The guest's raw wait status is written as a little-endian `u32` to
-//! the file named by `$MIRAGE_STATUS_OUT` so the harness can distinguish
-//! normal exit from signal termination; librunner itself exits using the same
-//! convention as the CLI (the guest's exit code, or `128 + signal`).
+use std::{env, os::unix::process::ExitStatusExt};
 
-use std::{env, os::unix::process::ExitStatusExt, process::ExitCode};
+use anyhow::{Context, Result};
 
-use anyhow::Context;
-
-fn main() -> anyhow::Result<ExitCode> {
+fn main() -> Result<()> {
     mirage::logging::init_tracing_subscriber()?;
 
     let args: Vec<String> = env::args().skip(1).collect();
@@ -25,6 +11,7 @@ fn main() -> anyhow::Result<ExitCode> {
     let mut workdir = None;
     let mut uid = None;
     let mut gid = None;
+    let mut seccomp = true;
 
     let mut i = 0;
     while i < args.len() {
@@ -65,6 +52,10 @@ fn main() -> anyhow::Result<ExitCode> {
                 );
                 i += 2;
             }
+            "--no-seccomp" => {
+                seccomp = false;
+                i += 1;
+            }
             "--" => {
                 i += 1;
                 break;
@@ -76,7 +67,7 @@ fn main() -> anyhow::Result<ExitCode> {
     let program = args.get(i).context("cmd is required")?;
     let cmd_args: Vec<String> = args[i + 1..].to_vec();
 
-    let mut mirage = mirage::Mirage::new().mounts(mounts);
+    let mut mirage = mirage::Mirage::new().mounts(mounts).seccomp(seccomp);
     if let Some(dir) = workdir {
         mirage = mirage.workdir(dir);
     }
@@ -91,20 +82,16 @@ fn main() -> anyhow::Result<ExitCode> {
         .run(program, cmd_args)
         .context("mirage library run failed")?;
 
-    let exit_code = match status.code() {
-        Some(0) => 0,
-        Some(code) => {
-            let truncated = (code & 0xff) as u8;
-            if truncated == 0 { 1 } else { truncated }
-        }
-        None => 128 + (status.signal().unwrap_or(0) & 0x7f) as u8,
-    };
-
-    if let Ok(status_out) = env::var("MIRAGE_STATUS_OUT") {
-        let raw = status.into_raw() as u32;
-        std::fs::write(&status_out, raw.to_le_bytes())
-            .with_context(|| format!("failed to write status file to {status_out}"))?;
+    if let Ok(out_path) = env::var("MIRAGE_STATUS_OUT") {
+        let raw_wait_status = status.into_raw() as u32;
+        let _ = std::fs::write(&out_path, raw_wait_status.to_le_bytes())
+            .with_context(|| format!("failed to write status to {out_path}"));
     }
 
-    Ok(ExitCode::from(exit_code))
+    let exit_code = match status.code() {
+        Some(code) => code as u8,
+        None => (128 + status.signal().unwrap_or(0)) as u8,
+    };
+
+    std::process::exit(exit_code as i32);
 }

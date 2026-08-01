@@ -413,6 +413,7 @@ pub struct Gauntlet {
     pub envs: HashMap<String, String>,
     pub workdir: Option<String>,
     pub execution: Execution,
+    pub seccomp: bool,
 }
 
 pub struct Runner {
@@ -422,6 +423,7 @@ pub struct Runner {
     pub envs: HashMap<String, String>,
     pub workdir: Option<String>,
     pub execution: Execution,
+    pub seccomp: bool,
 }
 
 impl Gauntlet {
@@ -442,6 +444,7 @@ impl Gauntlet {
             envs: HashMap::new(),
             workdir: None,
             execution: Execution::default(),
+            seccomp: true,
         }
     }
 
@@ -467,11 +470,14 @@ impl Gauntlet {
             envs: self.envs.clone(),
             workdir: self.workdir.clone(),
             execution: self.execution,
+            seccomp: self.seccomp,
         }
     }
 
     pub fn bpf_off(&self) -> Self {
-        self.with_env("MIRAGE_SECCOMP", "0")
+        let mut g = self.clone_with(self.mounts.clone());
+        g.seccomp = false;
+        g
     }
 
     /// Run commands through the embedded library backend (`Mirage::run`).
@@ -485,12 +491,6 @@ impl Gauntlet {
     pub fn via_binary(&self) -> Self {
         let mut g = self.clone_with(self.mounts.clone());
         g.execution = Execution::Binary;
-        g
-    }
-
-    fn with_env(&self, k: impl Into<String>, v: impl Into<String>) -> Self {
-        let mut g = self.clone_with(self.mounts.clone());
-        g.envs.insert(k.into(), v.into());
         g
     }
 
@@ -524,14 +524,9 @@ impl Gauntlet {
     }
 
     pub fn with_workdir(&self, dir: impl Into<String>) -> Self {
-        Self {
-            mounts: self.mounts.clone(),
-            tmp: self.tmp.clone(),
-            env: self.env,
-            envs: self.envs.clone(),
-            workdir: Some(dir.into()),
-            execution: self.execution,
-        }
+        let mut g = self.clone_with(self.mounts.clone());
+        g.workdir = Some(dir.into());
+        g
     }
 
     fn add_root_jail_system_mounts(&self) -> Vec<Mount> {
@@ -568,14 +563,7 @@ impl Gauntlet {
                 mode: MountMode::ReadOnly,
             },
         });
-        let mut g = Self {
-            mounts,
-            tmp: self.tmp.clone(),
-            env: self.env,
-            envs: self.envs.clone(),
-            workdir: self.workdir.clone(),
-            execution: self.execution,
-        };
+        let mut g = self.clone_with(mounts);
         g.mounts = g.add_root_jail_system_mounts();
         g
     }
@@ -619,14 +607,7 @@ impl Gauntlet {
             },
         });
 
-        let mut g = Self {
-            mounts,
-            tmp: self.tmp.clone(),
-            env: self.env,
-            envs: self.envs.clone(),
-            workdir: self.workdir.clone(),
-            execution: self.execution,
-        };
+        let mut g = self.clone_with(mounts);
         g.mounts = g.add_root_jail_system_mounts();
         g
     }
@@ -640,21 +621,14 @@ impl Gauntlet {
                 mode: MountMode::ReadOnly,
             },
         });
-        let mut g = Self {
-            mounts,
-            tmp: self.tmp.clone(),
-            env: self.env,
-            envs: self.envs.clone(),
-            workdir: self.workdir.clone(),
-            execution: self.execution,
-        };
+        let mut g = self.clone_with(mounts);
         g.mounts = g.add_root_jail_system_mounts();
         g
     }
 
     // Historical note: add_android_system_bin_overrides() used to live
     // here. It bind-mounted host /system/bin over guest /bin and added
-    // identity mounts for /system, /odm, /vendor, /apex so that Android'"'"'s
+    // identity mounts for /system, /odm, /vendor, /apex so that Android's
     // bionic binaries could run inside the jail. Removed because Alpine
     // root-jail binaries now work via PT_INTERP bootstrapping (see
     // src/tracer/bootstrap.rs). If host-passthrough gauntlet variants
@@ -681,14 +655,7 @@ impl Gauntlet {
             },
         });
 
-        let mut g = Self {
-            mounts,
-            tmp: self.tmp.clone(),
-            env: self.env,
-            envs: self.envs.clone(),
-            workdir: self.workdir.clone(),
-            execution: self.execution,
-        };
+        let mut g = self.clone_with(mounts);
         g.config_alpine(&alpine_root_dir)
             .expect("Should configure Alpine");
         g.mounts = g.add_root_jail_system_mounts();
@@ -736,14 +703,7 @@ impl Gauntlet {
             },
         });
 
-        let mut g = Self {
-            mounts,
-            tmp: self.tmp.clone(),
-            env: self.env,
-            envs: self.envs.clone(),
-            workdir: self.workdir.clone(),
-            execution: self.execution,
-        };
+        let mut g = self.clone_with(mounts);
         g.config_alpine(&alpine_upper_dir)
             .expect("Should configure Alpine");
         g.mounts = g.add_root_jail_system_mounts();
@@ -950,6 +910,7 @@ https://dl-cdn.alpinelinux.org/alpine/v3.23/community
             envs: self.envs.clone(),
             workdir: self.workdir.clone(),
             execution: self.execution,
+            seccomp: self.seccomp,
         }
     }
 

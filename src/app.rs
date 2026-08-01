@@ -74,6 +74,11 @@ pub struct Args {
     #[arg(short, long)]
     quiet: bool,
 
+    /// Disable seccomp-bpf syscall filtering (intercept all syscalls via ptrace
+    /// stops)
+    #[arg(long)]
+    no_seccomp: bool,
+
     #[arg(short, long)]
     verbose: bool,
 
@@ -145,6 +150,7 @@ where
         keep_env: app_args.keep_env,
         env_vars: app_args.env_vars,
         quiet: app_args.quiet,
+        seccomp: !app_args.no_seccomp,
         identity,
         ..BootstrapOptions::default()
     })

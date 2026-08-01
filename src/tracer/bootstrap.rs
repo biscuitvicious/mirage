@@ -108,6 +108,7 @@ pub struct BootstrapInit {
     pub argv: Vec<CString>,
     pub envp: Vec<CString>,
     pub quiet: bool,
+    pub seccomp: bool,
     pub identity: IdentityConfig,
 }
 
@@ -170,16 +171,21 @@ pub struct BootstrapOptions {
     pub keep_env: bool,
     pub env_vars: Vec<OsString>,
     pub quiet: bool,
+    pub seccomp: bool,
     pub identity: IdentityConfig,
+    pub host_env: HashMap<OsString, OsString>,
 }
 
 impl Default for BootstrapOptions {
     fn default() -> Self {
+        let host_cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
+        let host_env = env::vars_os().collect();
         #[allow(clippy::arc_with_non_send_sync)]
         Self {
             mounts: Vec::new(),
             stats: Arc::new(RefCell::new(ProgramStats::default())),
-            host_cwd: env::current_dir().unwrap_or_else(|_| PathBuf::from("/")),
+            host_cwd,
+            host_env,
             work_dir: None,
             mkdir: false,
             cmd: OsString::new(),
@@ -187,6 +193,7 @@ impl Default for BootstrapOptions {
             keep_env: false,
             env_vars: Vec::new(),
             quiet: false,
+            seccomp: true,
             identity: IdentityConfig::from_host(),
         }
     }
@@ -222,6 +229,7 @@ pub struct Mirage {
     keep_env: bool,
     env_vars: Vec<OsString>,
     quiet: bool,
+    seccomp: bool,
     identity: IdentityConfig,
 }
 
@@ -234,6 +242,7 @@ impl Mirage {
             keep_env: false,
             env_vars: Vec::new(),
             quiet: false,
+            seccomp: true,
             identity: IdentityConfig::from_host(),
         }
     }
@@ -278,6 +287,12 @@ impl Mirage {
     /// Redirect the guest's stdio to `/dev/null`.
     pub fn quiet(mut self, quiet: bool) -> Self {
         self.quiet = quiet;
+        self
+    }
+
+    /// Enable or disable seccomp-bpf syscall filtering (default: true).
+    pub fn seccomp(mut self, seccomp: bool) -> Self {
+        self.seccomp = seccomp;
         self
     }
 
@@ -326,6 +341,7 @@ impl Mirage {
             keep_env: self.keep_env,
             env_vars: self.env_vars,
             quiet: self.quiet,
+            seccomp: self.seccomp,
             identity: self.identity,
             ..BootstrapOptions::default()
         })
@@ -369,6 +385,7 @@ impl Bootstrap {
             mounts,
             stats,
             host_cwd,
+            host_env,
             work_dir,
             mkdir,
             cmd,
@@ -376,9 +393,11 @@ impl Bootstrap {
             keep_env,
             env_vars,
             quiet,
+            seccomp,
             identity,
         } = opts;
-        let (c_cmd, c_argv, c_envp) = Self::build_execv_arguments(cmd, args, keep_env, env_vars)?;
+        let (c_cmd, c_argv, c_envp) =
+            Self::build_execv_arguments(cmd, args, keep_env, env_vars, host_env)?;
 
         // Construct the VFS from the caller's mount list. Relative host paths
         // are resolved against the host CWD, and missing host directories are
@@ -477,6 +496,7 @@ impl Bootstrap {
             envp: c_envp,
             quiet,
             identity,
+            seccomp,
         }))
     }
 
@@ -494,6 +514,7 @@ impl Bootstrap {
         args: Vec<OsString>,
         keep_env: bool,
         env_vars: Vec<OsString>,
+        host_env: HashMap<OsString, OsString>,
     ) -> Result<(CString, Vec<CString>, Vec<CString>), anyhow::Error> {
         let c_cmd = cmd.clone().try_into_cstring().nix()?;
 
@@ -503,7 +524,7 @@ impl Bootstrap {
         let c_argv: Vec<CString> = full_argv.try_into_cstrings().nix()?;
 
         let mut env_map: HashMap<OsString, OsString> = if keep_env {
-            env::vars_os().collect()
+            host_env.clone()
         } else {
             let mut defaults = HashMap::with_capacity(16);
             defaults.insert(
@@ -516,7 +537,10 @@ impl Bootstrap {
                 (OsStr::new("TERM"), OsStr::new("xterm")),
                 (OsStr::new("HOSTNAME"), OsStr::new("mirage")),
             ] {
-                let value = env::var_os(key).unwrap_or_else(|| fallback.to_os_string());
+                let value = host_env
+                    .get(key)
+                    .cloned()
+                    .unwrap_or_else(|| fallback.to_os_string());
                 defaults.insert(key.to_os_string(), value);
             }
             defaults
@@ -528,8 +552,8 @@ impl Bootstrap {
                 let key = OsStr::from_bytes(&bytes[..pos]).to_os_string();
                 let value = OsStr::from_bytes(&bytes[pos + 1..]).to_os_string();
                 env_map.insert(key, value);
-            } else if let Some(value) = env::var_os(entry) {
-                env_map.insert(entry.clone(), value);
+            } else if let Some(value) = host_env.get(entry) {
+                env_map.insert(entry.clone(), value.clone());
             }
         }
 
@@ -581,7 +605,7 @@ impl BootstrapInit {
             "Forking and executing command under tracing hypervisor",
         );
 
-        let seccomp = !(env::var("MIRAGE_SECCOMP") == Ok("0".to_string()));
+        let seccomp = self.seccomp;
         info!("Seccomp: {}", if seccomp { "enabled" } else { "disabled" });
 
         match unsafe { fork() } {
@@ -1128,8 +1152,9 @@ mod tests {
             std::env::set_var("MIRAGE_TEST_KEEP_1", "hello");
             std::env::set_var("MIRAGE_TEST_KEEP_2", "world");
         }
+        let host_env = std::env::vars_os().collect();
         let (_, _, envp) =
-            Bootstrap::build_execv_arguments("cmd".into(), vec![], true, vec![]).unwrap();
+            Bootstrap::build_execv_arguments("cmd".into(), vec![], true, vec![], host_env).unwrap();
         let map = env_map(&envp);
         assert_eq!(map.get("MIRAGE_TEST_KEEP_1").copied(), Some("hello"));
         assert_eq!(map.get("MIRAGE_TEST_KEEP_2").copied(), Some("world"));
@@ -1144,8 +1169,10 @@ mod tests {
         unsafe {
             std::env::remove_var("MIRAGE_TEST_UNSET_XYZ");
         }
+        let host_env = std::env::vars_os().collect();
         let (_, _, envp) =
-            Bootstrap::build_execv_arguments("cmd".into(), vec![], false, vec![]).unwrap();
+            Bootstrap::build_execv_arguments("cmd".into(), vec![], false, vec![], host_env)
+                .unwrap();
         let map = env_map(&envp);
         assert!(map.contains_key("PATH"), "PATH should be set");
         assert!(map.contains_key("HOME"), "HOME should be set");
@@ -1165,8 +1192,10 @@ mod tests {
         unsafe {
             std::env::set_var("HOME", "/home/testuser");
         }
+        let host_env = std::env::vars_os().collect();
         let (_, _, envp) =
-            Bootstrap::build_execv_arguments("cmd".into(), vec![], false, vec![]).unwrap();
+            Bootstrap::build_execv_arguments("cmd".into(), vec![], false, vec![], host_env)
+                .unwrap();
         let map = env_map(&envp);
         assert_eq!(
             map.get("HOME").copied(),
@@ -1183,11 +1212,13 @@ mod tests {
         unsafe {
             std::env::remove_var("MIRAGE_TEST_HOSTNAME_FALLBACK");
         }
+        let host_env = std::env::vars_os().collect();
         let (_, _, envp) = Bootstrap::build_execv_arguments(
             "cmd".into(),
             vec![],
             false,
             vec!["MIRAGE_TEST_HOSTNAME_FALLBACK=mirage".into()],
+            host_env,
         )
         .unwrap();
         let map = env_map(&envp);
@@ -1203,11 +1234,13 @@ mod tests {
 
     #[test]
     fn test_env_key_value_overrides_default() {
+        let host_env = std::env::vars_os().collect();
         let (_, _, envp) = Bootstrap::build_execv_arguments(
             "cmd".into(),
             vec![],
             false,
             vec!["HOME=/jail".into()],
+            host_env,
         )
         .unwrap();
         let map = env_map(&envp);
@@ -1216,11 +1249,13 @@ mod tests {
 
     #[test]
     fn test_env_key_value_sets_new_var() {
+        let host_env = std::env::vars_os().collect();
         let (_, _, envp) = Bootstrap::build_execv_arguments(
             "cmd".into(),
             vec![],
             false,
             vec!["CUSTOM_VAR=custom_value".into()],
+            host_env,
         )
         .unwrap();
         let map = env_map(&envp);
@@ -1232,11 +1267,13 @@ mod tests {
         unsafe {
             std::env::set_var("MIRAGE_TEST_INHERIT", "inherited_val");
         }
+        let host_env = std::env::vars_os().collect();
         let (_, _, envp) = Bootstrap::build_execv_arguments(
             "cmd".into(),
             vec![],
             false,
             vec!["MIRAGE_TEST_INHERIT".into()],
+            host_env,
         )
         .unwrap();
         let map = env_map(&envp);
@@ -1254,11 +1291,13 @@ mod tests {
         unsafe {
             std::env::remove_var("MIRAGE_TEST_NOEXIST_12345");
         }
+        let host_env = std::env::vars_os().collect();
         let (_, _, envp) = Bootstrap::build_execv_arguments(
             "cmd".into(),
             vec![],
             false,
             vec!["MIRAGE_TEST_NOEXIST_12345".into()],
+            host_env,
         )
         .unwrap();
         let map = env_map(&envp);
@@ -1273,11 +1312,13 @@ mod tests {
         unsafe {
             std::env::set_var("MIRAGE_TEST_OVERRIDE", "original");
         }
+        let host_env = std::env::vars_os().collect();
         let (_, _, envp) = Bootstrap::build_execv_arguments(
             "cmd".into(),
             vec![],
             true,
             vec!["MIRAGE_TEST_OVERRIDE=replaced".into()],
+            host_env,
         )
         .unwrap();
         let map = env_map(&envp);
@@ -1292,6 +1333,7 @@ mod tests {
         unsafe {
             std::env::set_var("MIRAGE_TEST_A", "a_host");
         }
+        let host_env = std::env::vars_os().collect();
         let (_, _, envp) = Bootstrap::build_execv_arguments(
             "cmd".into(),
             vec![],
@@ -1301,6 +1343,7 @@ mod tests {
                 "MIRAGE_TEST_A".into(),
                 "MIRAGE_TEST_C=another".into(),
             ],
+            host_env,
         )
         .unwrap();
         let map = env_map(&envp);
@@ -1326,11 +1369,13 @@ mod tests {
 
     #[test]
     fn test_argv_preserved() {
+        let host_env = std::env::vars_os().collect();
         let (c_cmd, c_argv, _) = Bootstrap::build_execv_arguments(
             "mycmd".into(),
             vec!["--flag".into(), "arg1".into()],
             false,
             vec![],
+            host_env,
         )
         .unwrap();
         assert_eq!(CStr::to_str(&c_cmd).unwrap(), "mycmd");
@@ -1619,6 +1664,31 @@ mod tests {
             resolved,
             PathBuf::from("/app/src"),
             "Workdir arg should join relative to snapped CWD"
+        );
+    }
+
+    #[test]
+    fn test_bootstrap_options_env_free() {
+        let opts = BootstrapOptions::default();
+        assert!(opts.seccomp, "seccomp should default to true");
+        assert!(
+            !opts.host_cwd.as_os_str().is_empty(),
+            "host_cwd should be snapshotted"
+        );
+
+        let handle = std::thread::spawn(move || {
+            let _ = opts.host_env.len();
+            let _ = opts.host_cwd.display();
+        });
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn test_mirage_seccomp_builder() {
+        let mirage = Mirage::new().seccomp(false);
+        assert!(
+            !mirage.seccomp,
+            "seccomp(false) should set seccomp to false"
         );
     }
 }
