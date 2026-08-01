@@ -42,6 +42,7 @@ use crate::{
 };
 
 use super::{
+    hypervisor::Hypervisor,
     stats::ProgramStats,
     thread::TracedThread,
     vfs::{self, Intent, Links, Mount, VFS},
@@ -172,7 +173,39 @@ pub struct BootstrapOptions {
     pub identity: IdentityConfig,
 }
 
+impl Default for BootstrapOptions {
+    fn default() -> Self {
+        #[allow(clippy::arc_with_non_send_sync)]
+        Self {
+            mounts: Vec::new(),
+            stats: Arc::new(RefCell::new(ProgramStats::default())),
+            host_cwd: env::current_dir().unwrap_or_else(|_| PathBuf::from("/")),
+            work_dir: None,
+            mkdir: false,
+            cmd: OsString::new(),
+            args: Vec::new(),
+            keep_env: false,
+            env_vars: Vec::new(),
+            quiet: false,
+            identity: IdentityConfig::from_host(),
+        }
+    }
+}
+
 impl Bootstrap {
+    /// Run a traced program to completion and return its exit code.
+    ///
+    /// Convenience wrapper over [`Bootstrap::new`] → `dispatch` →
+    /// [`Hypervisor::run`] that hides the Init/ForkChild/ForkParent/Handover
+    /// state machine. This is the "exec replacement" entry point for
+    /// embedders: describe mounts + command, get back an exit code.
+    pub fn run(opts: BootstrapOptions) -> Result<i32> {
+        match Self::new(opts)?.dispatch()? {
+            Bootstrap::Handover(success) => Hypervisor::new(*success).run(),
+            _ => unreachable!("Bootstrap::dispatch must produce Handover"),
+        }
+    }
+
     /// Resolve the guest working directory from CLI args + host CWD + VFS.
     ///
     /// Algorithm:

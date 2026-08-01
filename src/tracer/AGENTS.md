@@ -24,7 +24,7 @@ tracer/
 
 | Type | File | Role |
 |------|------|------|
-| `Bootstrap` / `BootstrapOptions` | `bootstrap.rs` | Embeddable entry point. `Bootstrap::new(BootstrapOptions)` builds the VFS from `mounts: Vec<Mount>`, resolves the guest workdir, then fork/seize/execve via the Init/ForkChild/ForkParent/Handover state machine. |
+| `Bootstrap` / `BootstrapOptions` | `bootstrap.rs` | Embeddable entry point. `Bootstrap::new(BootstrapOptions)` builds the VFS from `mounts: Vec<Mount>`, resolves the guest workdir, then fork/seize/execve via the Init/ForkChild/ForkParent/Handover state machine. `Bootstrap::run(opts)` wraps new+dispatch+`Hypervisor::run` into an exec-replacement one-liner returning `Result<i32>`. `BootstrapOptions` implements `Default` (fresh stats, `env::current_dir()`, host identity). |
 | `Hypervisor` | `hypervisor.rs` | Event loop. `HashMap<Pid, TracedThread>`. |
 | `TracedThread` | `thread.rs` | One per thread. Holds `TraceeThread`, `Arc<RefCell<ProcessEnvironment>>`, `WorkState`. |
 | `ProcessEnvironment` | `process_env.rs` | Per-process (shared across threads): cwd, fd table, scratch area. |

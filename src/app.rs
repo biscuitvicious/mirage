@@ -1,10 +1,7 @@
 use std::{
-    cell::RefCell,
-    env,
     ffi::{OsStr, OsString},
-    path::PathBuf,
     process::ExitCode,
-    sync::{Arc, OnceLock},
+    sync::OnceLock,
 };
 
 use anyhow::{Context, Result, anyhow};
@@ -17,8 +14,6 @@ use crate::config::{Config, IdentityConfig, verbose::Verbose};
 
 use crate::tracer::{
     bootstrap::{Bootstrap, BootstrapOptions},
-    hypervisor::Hypervisor,
-    stats::ProgramStats,
     vfs::Mount,
 };
 
@@ -121,9 +116,6 @@ where
     let pretty_argv = quote_shell_args_lossy(args());
     info!("Initializing Mirage: {}", pretty_argv);
 
-    #[allow(clippy::arc_with_non_send_sync)]
-    let stats = Arc::new(RefCell::new(ProgramStats::default()));
-
     let app_args = Args::parse_from(args());
     info!(?app_args, "Parsed app args");
 
@@ -134,8 +126,6 @@ where
     });
     info!(?config, "Initialized config");
 
-    let host_cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
-
     let identity = build_identity(&app_args);
     info!(?identity, "Resolved virtual identity");
 
@@ -145,10 +135,8 @@ where
         .next()
         .ok_or_else(|| anyhow!("cmd is required"))?;
 
-    let result = Bootstrap::new(BootstrapOptions {
+    let exit_code = Bootstrap::run(BootstrapOptions {
         mounts: app_args.mount,
-        stats,
-        host_cwd,
         work_dir: app_args.work_dir,
         mkdir: app_args.mkdir,
         cmd,
@@ -157,21 +145,11 @@ where
         env_vars: app_args.env_vars,
         quiet: app_args.quiet,
         identity,
-    })?
-    .dispatch();
+        ..BootstrapOptions::default()
+    })
+    .context("error running command tracer")?;
 
-    match result {
-        Ok(Bootstrap::Handover(success)) => {
-            let mut hypervisor = Hypervisor::new(*success);
-            let exit_code = hypervisor.run().context("error running command tracer")?;
-            Ok(ExitCode::from(exit_code as u8))
-        }
-        Err(e) => Err(e),
-        _ => unreachable!(
-            "Invalid state: Bootstrap completed with non-Handover Ok(...) value: {:?}",
-            result
-        ),
-    }
+    Ok(ExitCode::from(exit_code as u8))
 }
 
 fn build_identity(args: &Args) -> IdentityConfig {
@@ -194,7 +172,7 @@ fn build_identity(args: &Args) -> IdentityConfig {
 
 #[cfg(test)]
 mod tests {
-    use std::fs::create_dir_all;
+    use std::{fs::create_dir_all, path::PathBuf};
 
     use tempfile::tempdir;
 
