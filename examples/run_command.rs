@@ -1,15 +1,15 @@
-//! Using Mirage as an embeddable library — a "replacement for exec" with VFS
-//! powers.
+//! Using Mirage as an embeddable library — a `std::process::Command`/`duct`
+//! style process builder with virtual-filesystem powers.
 //!
 //! This example runs an arbitrary command inside a virtual filesystem, exactly
 //! as the `mirage` binary does, but from a plain Rust application. The whole
-//! library API is `Mirage::exec`: describe mounts + command, get back an exit
+//! library API is `Mirage::run`: describe mounts + command, get back an exit
 //! code.
 //!
 //! Run with:
 //!
 //! ```sh
-//! cargo run --example exec_replacement -- /bin/ls -la /data
+//! cargo run --example run_command -- /bin/ls -la /data
 //! ```
 
 use std::ffi::OsString;
@@ -36,7 +36,7 @@ fn main() -> anyhow::Result<()> {
             mode: Some(AccessMode::ReadWrite),
         })
         .mkdir(true)
-        .exec(cmd, args)?;
+        .run(cmd, args)?;
 
     println!("exit code: {exit_code}");
     Ok(())

@@ -194,10 +194,11 @@ impl Default for BootstrapOptions {
 
 /// Fluent entry point for running a program under a virtual filesystem.
 ///
-/// This is the "replacement for exec" — [`Mirage::exec`] spawns the command
-/// as a traced child, supervises it to completion, and returns its exit code,
-/// **without** replacing the calling process. Configure the jail by chaining
-/// [`Mirage::mount`], [`Mirage::env`], [`Mirage::workdir`], etc., then run:
+/// This is the "process builder" entry point — [`Mirage::run`] spawns the
+/// command as a traced child, supervises it to completion, and returns its
+/// exit code, **without** replacing the calling process. Configure the jail
+/// by chaining [`Mirage::mount`], [`Mirage::env`], [`Mirage::workdir`], etc.,
+/// then run:
 ///
 /// ```no_run
 /// use mirage::{AccessMode, Mirage, Mount};
@@ -210,7 +211,7 @@ impl Default for BootstrapOptions {
 ///     })
 ///     .env("PATH=/usr/bin:/bin")
 ///     .workdir("/data")
-///     .exec("/bin/sh", ["-c", "ls -la"])?;
+///     .run("/bin/sh", ["-c", "ls -la"])?;
 /// # Ok::<(), anyhow::Error>(())
 /// ```
 #[derive(Debug)]
@@ -301,7 +302,11 @@ impl Mirage {
 
     /// Run `cmd` with `args` inside the virtual filesystem to completion and
     /// return its exit code.
-    pub fn exec(
+    ///
+    /// The name follows the duct convention: `run` executes to completion and
+    /// returns the guest's exit status, unlike `exec(2)` which replaces the
+    /// current process image.
+    pub fn run(
         self,
         cmd: impl AsRef<OsStr>,
         args: impl IntoIterator<Item = impl AsRef<OsStr>>,
@@ -335,8 +340,9 @@ impl Bootstrap {
     ///
     /// Convenience wrapper over [`Bootstrap::new`] → `dispatch` →
     /// [`Hypervisor::run`] that hides the Init/ForkChild/ForkParent/Handover
-    /// state machine. This is the "exec replacement" entry point for
-    /// embedders: describe mounts + command, get back an exit code.
+    /// state machine. The lower-level entry point for embedders that need
+    /// `BootstrapOptions` directly: describe mounts + command, get back an
+    /// exit code. Most embedders should prefer [`Mirage::run`].
     pub fn run(opts: BootstrapOptions) -> Result<i32> {
         match Self::new(opts)?.dispatch()? {
             Bootstrap::Handover(success) => Hypervisor::new(*success).run(),
