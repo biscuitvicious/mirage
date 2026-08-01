@@ -44,7 +44,7 @@ use crate::{
 use super::{
     stats::ProgramStats,
     thread::TracedThread,
-    vfs::{self, Intent, Links, VFS},
+    vfs::{self, Intent, Links, Mount, VFS},
     work_state::CurrentSyscall,
 };
 
@@ -156,7 +156,10 @@ pub enum Bootstrap {
 /// Options for bootstrapping a traced process.
 #[derive(Debug)]
 pub struct BootstrapOptions {
-    pub vfs: VFS,
+    /// Mount specifications. The VFS is constructed from these inside
+    /// `Bootstrap::new` (via `VFS::from_mounts`), so the caller only needs to
+    /// describe the virtual filesystem, not build it.
+    pub mounts: Vec<Mount>,
     pub stats: Arc<RefCell<ProgramStats>>,
     pub host_cwd: PathBuf,
     pub work_dir: Option<OsString>,
@@ -182,7 +185,7 @@ impl Bootstrap {
     /// 4. If a `work_dir_arg` is given, join it to the snapped CWD.
     pub fn new(opts: BootstrapOptions) -> Result<Self> {
         let BootstrapOptions {
-            vfs,
+            mounts,
             stats,
             host_cwd,
             work_dir,
@@ -195,6 +198,12 @@ impl Bootstrap {
             identity,
         } = opts;
         let (c_cmd, c_argv, c_envp) = Self::build_execv_arguments(cmd, args, keep_env, env_vars)?;
+
+        // Construct the VFS from the caller's mount list. Relative host paths
+        // are resolved against the host CWD, and missing host directories are
+        // optionally created (`mkdir`).
+        let vfs = VFS::from_mounts(mounts, Arc::clone(&stats), &host_cwd, mkdir)
+            .context("Failed to build VFS mount stack")?;
 
         // Resolve the guest workdir from args + host CWD + VFS. This is
         // bootstrap-only backwards mapping (the host CWD predates mirage).

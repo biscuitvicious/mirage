@@ -27,8 +27,9 @@ Do not commit changes without direct instruction. Instead, stop and present a su
 ## Architecture
 
 ```
-src/main.rs → src/app.rs (CLI)
-             src/tracer/bootstrap.rs (fork, seize, execve)
+src/main.rs → src/app.rs (CLI: arg parsing, identity; the only consumer of config/)
+             src/tracer/bootstrap.rs (VFS construction + fork, seize, execve; the embeddable
+               library entry point — takes BootstrapOptions { mounts, cmd, env, ... })
              src/tracer/hypervisor.rs (ptrace event loop)
              src/tracer/thread.rs (TracedThread, per-thread state)
              src/tracer/work_state.rs (WorkState, pending syscalls)
@@ -41,6 +42,8 @@ src/main.rs → src/app.rs (CLI)
              src/tracee/arch/ (x86_64, aarch64 register layouts)
              src/config/ (Config, Verbose)
 ```
+
+The crate ships as both a library and a binary (`src/lib.rs` re-exports the modules; `src/main.rs` is a thin wrapper). The **app.rs ↔ bootstrap.rs seam is the embeddability boundary**: `app.rs` is the CLI frontend, while everything needed to run a program under VFS from another application is reachable via `mirage::tracer` (`Bootstrap::new(BootstrapOptions)`, `Hypervisor`). The VFS is constructed *inside* `Bootstrap::new` from `BootstrapOptions.mounts: Vec<Mount>` — embedders describe mounts, not VFS internals.
 
 ## Key Types
 

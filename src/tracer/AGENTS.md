@@ -6,7 +6,7 @@
 
 ```
 tracer/
-├── bootstrap.rs    # Fork → seize → execve bootstrap sequence
+├── bootstrap.rs    # Embeddable entry point: VFS construction from mounts + fork → seize → execve
 ├── handle/         # Per-syscall handlers (free functions taking &mut TracedThread)
 │   └── proc_fd.rs     # Magic link (/proc/<pid>/fd/<n>) handling: parse, copy, reify
 ├── hypervisor.rs   # Event loop: HashMap<Pid, TracedThread>
@@ -24,6 +24,7 @@ tracer/
 
 | Type | File | Role |
 |------|------|------|
+| `Bootstrap` / `BootstrapOptions` | `bootstrap.rs` | Embeddable entry point. `Bootstrap::new(BootstrapOptions)` builds the VFS from `mounts: Vec<Mount>`, resolves the guest workdir, then fork/seize/execve via the Init/ForkChild/ForkParent/Handover state machine. |
 | `Hypervisor` | `hypervisor.rs` | Event loop. `HashMap<Pid, TracedThread>`. |
 | `TracedThread` | `thread.rs` | One per thread. Holds `TraceeThread`, `Arc<RefCell<ProcessEnvironment>>`, `WorkState`. |
 | `ProcessEnvironment` | `process_env.rs` | Per-process (shared across threads): cwd, fd table, scratch area. |

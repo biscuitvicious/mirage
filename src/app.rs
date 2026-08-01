@@ -2,7 +2,7 @@ use std::{
     cell::RefCell,
     env,
     ffi::{OsStr, OsString},
-    path::{Path, PathBuf},
+    path::PathBuf,
     process::ExitCode,
     sync::{Arc, OnceLock},
 };
@@ -19,7 +19,7 @@ use crate::tracer::{
     bootstrap::{Bootstrap, BootstrapOptions},
     hypervisor::Hypervisor,
     stats::ProgramStats,
-    vfs::{Mount, VFS},
+    vfs::Mount,
 };
 
 /// Clap value parser for `Mount` specs.
@@ -136,8 +136,6 @@ where
 
     let host_cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
 
-    let vfs = build_vfs(&app_args.mount, &stats, &host_cwd, app_args.mkdir)?;
-
     let identity = build_identity(&app_args);
     info!(?identity, "Resolved virtual identity");
 
@@ -148,7 +146,7 @@ where
         .ok_or_else(|| anyhow!("cmd is required"))?;
 
     let result = Bootstrap::new(BootstrapOptions {
-        vfs,
+        mounts: app_args.mount,
         stats,
         host_cwd,
         work_dir: app_args.work_dir,
@@ -192,15 +190,6 @@ fn build_identity(args: &Args) -> IdentityConfig {
         identity.groups = vec![gid];
     }
     identity
-}
-fn build_vfs(
-    mounts: &[Mount],
-    stats: &Arc<RefCell<ProgramStats>>,
-    host_cwd: &Path,
-    mkdir: bool,
-) -> Result<VFS> {
-    VFS::from_mounts(mounts.iter().cloned(), Arc::clone(stats), host_cwd, mkdir)
-        .context("Failed to build VFS mount stack")
 }
 
 #[cfg(test)]
