@@ -192,6 +192,144 @@ impl Default for BootstrapOptions {
     }
 }
 
+/// Fluent entry point for running a program under a virtual filesystem.
+///
+/// This is the "replacement for exec" — [`Mirage::exec`] spawns the command
+/// as a traced child, supervises it to completion, and returns its exit code,
+/// **without** replacing the calling process. Configure the jail by chaining
+/// [`Mirage::mount`], [`Mirage::env`], [`Mirage::workdir`], etc., then run:
+///
+/// ```no_run
+/// use mirage::{AccessMode, Mirage, Mount};
+///
+/// let code = Mirage::new()
+///     .mount(Mount::Bind {
+///         mount_point: "/data".into(),
+///         host: "/var/lib/mirage-data".into(),
+///         mode: Some(AccessMode::ReadWrite),
+///     })
+///     .env("PATH=/usr/bin:/bin")
+///     .workdir("/data")
+///     .exec("/bin/sh", ["-c", "ls -la"])?;
+/// # Ok::<(), anyhow::Error>(())
+/// ```
+#[derive(Debug)]
+pub struct Mirage {
+    mounts: Vec<Mount>,
+    work_dir: Option<OsString>,
+    mkdir: bool,
+    keep_env: bool,
+    env_vars: Vec<OsString>,
+    quiet: bool,
+    identity: IdentityConfig,
+}
+
+impl Mirage {
+    pub fn new() -> Self {
+        Self {
+            mounts: Vec::new(),
+            work_dir: None,
+            mkdir: false,
+            keep_env: false,
+            env_vars: Vec::new(),
+            quiet: false,
+            identity: IdentityConfig::from_host(),
+        }
+    }
+
+    /// Replace the mount list.
+    pub fn mounts(mut self, mounts: Vec<Mount>) -> Self {
+        self.mounts = mounts;
+        self
+    }
+
+    /// Append a mount to the virtual filesystem.
+    pub fn mount(mut self, mount: Mount) -> Self {
+        self.mounts.push(mount);
+        self
+    }
+
+    /// Pass through all host environment variables to the guest.
+    pub fn keep_env(mut self, keep: bool) -> Self {
+        self.keep_env = keep;
+        self
+    }
+
+    /// Set or inherit an environment variable in the guest: `KEY=VALUE` to set
+    /// a value, `KEY` to inherit from the host. May be called repeatedly.
+    pub fn env(mut self, var: impl Into<OsString>) -> Self {
+        self.env_vars.push(var.into());
+        self
+    }
+
+    /// Guest working directory (joined onto the snapped host CWD).
+    pub fn workdir(mut self, dir: impl Into<OsString>) -> Self {
+        self.work_dir = Some(dir.into());
+        self
+    }
+
+    /// Create missing host mount directories (like `mkdir -p`).
+    pub fn mkdir(mut self, mkdir: bool) -> Self {
+        self.mkdir = mkdir;
+        self
+    }
+
+    /// Redirect the guest's stdio to `/dev/null`.
+    pub fn quiet(mut self, quiet: bool) -> Self {
+        self.quiet = quiet;
+        self
+    }
+
+    /// Virtual UID for the guest (default: host UID).
+    pub fn uid(mut self, uid: u32) -> Self {
+        self.identity.uid = uid;
+        self.identity.euid = uid;
+        self.identity.ruid = uid;
+        self.identity.suid = uid;
+        self
+    }
+
+    /// Virtual GID for the guest (default: host GID).
+    pub fn gid(mut self, gid: u32) -> Self {
+        self.identity.gid = gid;
+        self.identity.egid = gid;
+        self.identity.rgid = gid;
+        self.identity.sgid = gid;
+        self.identity.groups = vec![gid];
+        self
+    }
+
+    /// Run `cmd` with `args` inside the virtual filesystem to completion and
+    /// return its exit code.
+    pub fn exec(
+        self,
+        cmd: impl AsRef<OsStr>,
+        args: impl IntoIterator<Item = impl AsRef<OsStr>>,
+    ) -> Result<i32> {
+        Bootstrap::run(BootstrapOptions {
+            mounts: self.mounts,
+            work_dir: self.work_dir,
+            mkdir: self.mkdir,
+            cmd: cmd.as_ref().to_os_string(),
+            args: args
+                .into_iter()
+                .map(|a| a.as_ref().to_os_string())
+                .collect(),
+            keep_env: self.keep_env,
+            env_vars: self.env_vars,
+            quiet: self.quiet,
+            identity: self.identity,
+            ..BootstrapOptions::default()
+        })
+    }
+}
+
+impl Default for Mirage {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl Bootstrap {
     /// Run a traced program to completion and return its exit code.
     ///

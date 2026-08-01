@@ -24,6 +24,7 @@ tracer/
 
 | Type | File | Role |
 |------|------|------|
+| `Mirage` | `bootstrap.rs` | Fluent embeddable entry point. `Mirage::new().mount(..).env(..).exec(cmd, args)` builds a `BootstrapOptions` and returns `Result<i32>`. Re-exported at the crate root. |
 | `Bootstrap` / `BootstrapOptions` | `bootstrap.rs` | Embeddable entry point. `Bootstrap::new(BootstrapOptions)` builds the VFS from `mounts: Vec<Mount>`, resolves the guest workdir, then fork/seize/execve via the Init/ForkChild/ForkParent/Handover state machine. `Bootstrap::run(opts)` wraps new+dispatch+`Hypervisor::run` into an exec-replacement one-liner returning `Result<i32>`. `BootstrapOptions` implements `Default` (fresh stats, `env::current_dir()`, host identity). |
 | `Hypervisor` | `hypervisor.rs` | Event loop. `HashMap<Pid, TracedThread>`. |
 | `TracedThread` | `thread.rs` | One per thread. Holds `TraceeThread`, `Arc<RefCell<ProcessEnvironment>>`, `WorkState`. |
