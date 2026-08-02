@@ -12,7 +12,7 @@
 
 > Phases 1-4 (env-safe builder init, Gauntlet Mount migration, `posix_spawn`, Android 11/15 validation) are landed and tracked in [`plan/done/SPAWN_EMBEDDABILITY.md`](done/SPAWN_EMBEDDABILITY.md). This list continues at Phase 5.
 
-- [ ] **Phase 5: `Stdio` redirection** — `Stdio { Inherit, Null, Piped }` enum, `.stdin/.stdout/.stderr()` builder methods, child-side fd wiring via `posix_spawn_file_actions_t`. `quiet()` becomes sugar for all-`Null`. No concurrency changes.
+- [x] **Phase 5: `Stdio` redirection** — `Stdio { Inherit, Null, Piped }` enum, `.stdin/.stdout/.stderr()` builder methods, child-side fd wiring via `posix_spawn_file_actions_t`. `quiet()` becomes sugar for all-`Null`. No concurrency changes.
 - [ ] **Phase 6: `start()` + `Child` handle** — run the hypervisor on a background thread; `Child::wait()`/`exit_code()`; `run()` becomes `start()` + `wait()`. Verify `Hypervisor: Send`. This is the enabler for everything after.
 - [ ] **Phase 7: Output capture + logging** — `Child::output()` returns captured stdout/stderr + exit code (reader threads drain pipes while the hypervisor thread runs — no pipe-buffer deadlock). Optional line-streaming/logging hook.
 - [ ] **Phase 8: Pipelines** — compose two guests (`a | b`) over a shared unix pipe, each hypervisor on its own thread, running concurrently (streaming, no deadlock). `Pipeline` builder type.
@@ -48,9 +48,19 @@ Phases 5-8 are incremental and each one lands value on its own. Phase 6 (`start(
 
 **Goal:** `Mirage` can redirect a guest's stdin/stdout/stderr to inherit, `/dev/null`, or a pipe held by the caller. No lifecycle changes.
 
+**Status: landed.** Implementation notes and deviations from the plan below:
+
+- `Stdio` lives in a new `src/tracer/process/` module (`process/mod.rs`), re-exported at the crate root (`mirage::Stdio`).
+- Wiring happens in the **parent** via `posix_spawn_file_actions` (`addopen` for `Null` onto `/dev/null`, `adddup2` for `Piped`/FD overrides), not child-side `silence()`. `BootstrapForkChild::silence()` and `BootstrapForkChild.quiet` were removed entirely. No child-side fd surgery, so there is no interaction with the seccomp/`PR_SET_NO_NEW_PRIVS` path at all.
+- Pipe creation (`pipe2(O_CLOEXEC)`) happens in `BootstrapInit::dispatch` (parent side) per `Piped` stream; the child end is dup2'd by `posix_spawn` (target 0/1/2 loses CLOEXEC as std expects), the parent keeps the other end open for the guest's lifetime so the guest never SIGPIPEs / never sees premature EOF. Those parent ends are held by the `Hypervisor` and closed on both normal and error exit via a `ParentPipes(Vec<RawFd>)` Drop guard.
+- The VFS does **not** virtualize redirected pipe fds: a pipe isn't a mount backing, so `populate_initial_fds` skips it (no regression).
+- `BootstrapOptions.quiet: bool` removed; `stdin/stdout/stderr: Stdio` added (default `Inherit`). `Mirage.quiet()` is now a no-arg sugar setting all three to `Null`. Existing `stdin_fd/stdout_fd/stderr_fd` overrides still win over `Stdio` when both are set; a `dup2` to the same target is skipped to avoid clearing `FD_CLOEXEC`.
+- e2e coverage: `test_phase5_stdio_*` in `tests/e2e_gauntlet.rs` (12 tests × seccomp on/off): piped stdout/stderr never SIGPIPE the guest (parent end held open), piped stdin tolerated, `cat` of a bound file over a piped stdout, `Null` swallows 128KB output (no pipe-buffer deadlock) and presents EOF on stdin, `Null` stderr keeps the exit code, all three streams piped at once, `quiet()` is all-`Null`, and byte-level FD-override tests (stdout bytes captured, stdin bytes fed, override beats `Stdio::Piped`). Unit tests cover `Stdio::action()` precedence + `Mirage` builder wiring (`src/tracer/process/mod.rs`, `src/tracer/bootstrap.rs`).
+- Byte-level read-back of the *parent-held* piped ends is deferred to Phase 6/7 (`start()`/`Child::output()`); Phase 5 asserts that path via exit codes.
+
 1. **Define `Stdio`** in a new `src/tracer/process/` module (or `bootstrap.rs` if the module is premature):
    - `pub enum Stdio { Inherit, Null, Piped }` with `Stdio::null()`, `Stdio::inherit()`, `Stdio::piped()` constructors mirroring std.
-2. **Plumb through `BootstrapOptions`:** replace `quiet: bool` with `stdin: Stdio, stdout: Stdio, stderr: Stdio`. Keep `quiet()` sugar on `Mirage` (sets all three to `Null`). Update the `BootstrapForkChild` struct to carry the three `Stdio` values.
+2. **Plumb through `BootstrapOptions`:** replace `quiet: bool` with `stdin: Stdio, stdout: Stdio, stderr: Stdio`. Keep `quiet()` sugar on `Mirage` (sets all three to `Null`). Update the `BootstrapForkChild` struct to carry the three `Stdio` values. *(Deviated: `BootstrapForkChild` no longer carries `Stdio` — the parent wires fds before exec; the child struct keeps only seccomp.)*
 3. **Child-side wiring in `BootstrapForkChild::dispatch`:** generalize `silence()`:
    - `Null` → dup2 `/dev/null` onto the fd (existing code).
    - `Piped` → the parent passes down the *child-end* fd (see step 4); dup2 it onto 0 (stdin) or 1/2 (stdout/stderr).

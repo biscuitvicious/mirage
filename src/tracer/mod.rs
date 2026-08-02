@@ -4,6 +4,7 @@ pub mod bootstrap;
 pub mod handle;
 pub mod hypervisor;
 pub mod memory;
+pub mod process;
 pub mod process_env;
 pub mod seccomp;
 pub mod stats;

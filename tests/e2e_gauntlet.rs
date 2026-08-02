@@ -17,7 +17,7 @@ use rstest::rstest;
 use rstest_reuse::{self, *};
 
 use gauntlet::*;
-use mirage::AccessMode;
+use mirage::{AccessMode, Mirage, Mount, Stdio};
 
 define_gauntlet_env!();
 define_gauntlet_test_template!();
@@ -4674,4 +4674,317 @@ fn probe_fd_table(runner: Runner) -> String {
         .collect();
     lines.dedup();
     lines.join(" ")
+}
+
+// ============================================================================
+// Phase 5: `Stdio` redirection
+//
+// These exercise the `Mirage::stdin/stdout/stderr` + `Stdio` plumbing directly
+// through the library (bypassing the harness's own fd overrides). For the
+// `Stdio::Piped` path the wiring is asserted via exit codes — byte-level
+// read-back of the *parent-held* pipe ends returns in Phase 6/7
+// (`start()`/`Child::output()`):
+//
+// * A `Piped` stdout/stderr whose parent end is (correctly) held open must NOT
+//   SIGPIPE the guest — a closed parent end would kill it (shell → 141).
+// * A `Piped` stdin must not matter to a guest that never reads it.
+// * A `Null` stream must never deadlock, even when the guest writes more than a
+//   pipe buffer (128KB) — mis-wiring `Null` as a pipe with no reader would
+//   block the guest forever.
+//
+// The `*_fd_override_*` tests go byte-level *today* by handing the guest a pipe
+// end the test itself owns via `stdin_fd`/`stdout_fd`, and reading/writing the
+// other end from the test. They also prove an FD override beats a `Stdio` value
+// set on the same stream.
+//
+// Each test runs with seccomp on and off to prove the file-action wiring is
+// independent of the seccomp/ptrace path.
+// ============================================================================
+
+#[test]
+fn test_phase5_stdio_piped_stdout_kept_open() {
+    for seccomp in [true, false] {
+        let status = Mirage::new()
+            .seccomp(seccomp)
+            .stdout(Stdio::piped())
+            .run("/bin/sh", ["-c", "printf 'hello stdout' && exit 7"])
+            .unwrap();
+        assert_eq!(
+            status.code(),
+            Some(7),
+            "seccomp={seccomp}: guest must exit 7; a closed parent pipe end would \
+             SIGPIPE it instead (code={:?}, signal={:?})",
+            status.code(),
+            status.signal()
+        );
+    }
+}
+
+#[test]
+fn test_phase5_stdio_piped_stderr_kept_open() {
+    for seccomp in [true, false] {
+        let status = Mirage::new()
+            .seccomp(seccomp)
+            .stderr(Stdio::piped())
+            .run("/bin/sh", ["-c", "echo 'hello stderr' >&2 && exit 6"])
+            .unwrap();
+        assert_eq!(
+            status.code(),
+            Some(6),
+            "seccomp={seccomp}: guest must exit 6, not die of SIGPIPE \
+             (code={:?}, signal={:?})",
+            status.code(),
+            status.signal()
+        );
+    }
+}
+
+#[test]
+fn test_phase5_stdio_piped_stdin_held_open() {
+    for seccomp in [true, false] {
+        let status = Mirage::new()
+            .seccomp(seccomp)
+            .stdin(Stdio::piped())
+            .run("/bin/sh", ["-c", "exit 0"])
+            .unwrap();
+        assert_eq!(status.code(), Some(0), "seccomp={seccomp}");
+    }
+}
+
+#[test]
+fn test_phase5_stdio_piped_stdout_cat_bound_file() {
+    let tmp = tempfile::tempdir().unwrap();
+    let host_file = tmp.path().join("data.txt");
+    fs::write(&host_file, "payload line\n").unwrap();
+
+    for seccomp in [true, false] {
+        let status = Mirage::new()
+            .seccomp(seccomp)
+            .mount(Mount::Bind {
+                mount_point: "/work".into(),
+                host: host_file.clone(),
+                mode: Some(AccessMode::ReadOnly),
+            })
+            .stdout(Stdio::piped())
+            .run("/bin/sh", ["-c", "cat /work"])
+            .unwrap();
+        assert_eq!(
+            status.code(),
+            Some(0),
+            "seccomp={seccomp}: cat of a bound file over a piped stdout must complete \
+             (code={:?}, signal={:?})",
+            status.code(),
+            status.signal()
+        );
+    }
+}
+
+#[test]
+fn test_phase5_stdio_null_swallows_large_output() {
+    // 128KB > the 64KB pipe buffer: if `Null` were mis-wired as a pipe with no
+    // reader, the guest would block forever; with /dev/null it completes.
+    for seccomp in [true, false] {
+        let status = Mirage::new()
+            .seccomp(seccomp)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .run(
+                "/bin/sh",
+                ["-c", "dd if=/dev/zero bs=4096 count=32 2>/dev/null"],
+            )
+            .unwrap();
+        assert_eq!(status.code(), Some(0), "seccomp={seccomp}");
+    }
+}
+
+#[test]
+fn test_phase5_stdio_null_stderr_keeps_exit_code() {
+    for seccomp in [true, false] {
+        let status = Mirage::new()
+            .seccomp(seccomp)
+            .stderr(Stdio::null())
+            .run("/bin/sh", ["-c", "echo to-stderr >&2 && exit 3"])
+            .unwrap();
+        assert_eq!(
+            status.code(),
+            Some(3),
+            "seccomp={seccomp}: a Null stderr must not disturb the exit code"
+        );
+    }
+}
+
+#[test]
+fn test_phase5_stdio_quiet_is_all_null() {
+    for seccomp in [true, false] {
+        let status = Mirage::new()
+            .seccomp(seccomp)
+            .quiet()
+            .run("/bin/sh", ["-c", "echo loud >&2; echo also-loud; exit 4"])
+            .unwrap();
+        assert_eq!(
+            status.code(),
+            Some(4),
+            "seccomp={seccomp}: quiet() must not disturb the exit code"
+        );
+    }
+}
+
+/// A null stdin must present immediate EOF to the guest, not a blocking pipe.
+#[test]
+fn test_phase5_stdio_null_stdin_reads_eof() {
+    for seccomp in [true, false] {
+        let status = Mirage::new()
+            .seccomp(seccomp)
+            .stdin(Stdio::null())
+            .run(
+                "/bin/sh",
+                ["-c", "if read line; then exit 1; else exit 0; fi"],
+            )
+            .unwrap();
+        assert_eq!(
+            status.code(),
+            Some(0),
+            "seccomp={seccomp}: read on a /dev/null stdin must see EOF, not block"
+        );
+    }
+}
+
+/// All three streams Piped at once: three pipes are created, held open for the
+/// guest's lifetime, and closed cleanly when the run finishes.
+#[test]
+fn test_phase5_stdio_all_piped_together() {
+    for seccomp in [true, false] {
+        let status = Mirage::new()
+            .seccomp(seccomp)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .run("/bin/sh", ["-c", "echo out; echo err >&2; exit 5"])
+            .unwrap();
+        assert_eq!(
+            status.code(),
+            Some(5),
+            "seccomp={seccomp}: guest writing both piped streams must not SIGPIPE"
+        );
+    }
+}
+
+fn test_pipe() -> (i32, i32) {
+    let mut fds = [0; 2];
+    assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0, "pipe(2) failed");
+    (fds[0], fds[1])
+}
+
+/// Spawn a thread that drains `read_end` until EOF and hands the bytes back
+/// through the returned channel. Closing `read_end` unblocks a stuck reader.
+fn drain_pipe(read_end: i32) -> std::sync::mpsc::Receiver<Vec<u8>> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let mut buf = [0u8; 256];
+        loop {
+            let n =
+                unsafe { libc::read(read_end, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
+            if n <= 0 {
+                break;
+            }
+            bytes.extend_from_slice(&buf[..n as usize]);
+        }
+        unsafe { libc::close(read_end) };
+        let _ = tx.send(bytes);
+    });
+    rx
+}
+
+/// Byte-level capture of a guest's stdout through the FD-override path: the
+/// test owns the pipe, passes its write end via `stdout_fd`, and a thread
+/// drains the read end while the guest runs.
+#[test]
+fn test_phase5_stdio_fd_override_stdout_bytes() {
+    for seccomp in [true, false] {
+        let (read_end, write_end) = test_pipe();
+        let rx = drain_pipe(read_end);
+        let result = Mirage::new()
+            .seccomp(seccomp)
+            .stdout_fd(write_end)
+            .run("/bin/sh", ["-c", "printf 'exact stdout payload\\n'"]);
+        let status = match result {
+            Ok(status) => status,
+            Err(e) => {
+                unsafe { libc::close(read_end) };
+                panic!("seccomp={seccomp}: Mirage::run failed: {e:?}");
+            }
+        };
+        assert_eq!(status.code(), Some(0), "seccomp={seccomp}");
+        let bytes = rx.recv().unwrap();
+        assert_eq!(
+            String::from_utf8(bytes).unwrap(),
+            "exact stdout payload\n",
+            "seccomp={seccomp}"
+        );
+    }
+}
+
+/// Byte-level feed into a guest's stdin through the FD-override path: the test
+/// writes into the pipe before running, and the guest must read the exact
+/// bytes.
+#[test]
+fn test_phase5_stdio_fd_override_stdin_bytes() {
+    for seccomp in [true, false] {
+        let (read_end, write_end) = test_pipe();
+        let payload = b"hello-stdin\n";
+        unsafe {
+            let n = libc::write(
+                write_end,
+                payload.as_ptr() as *const libc::c_void,
+                payload.len(),
+            );
+            assert_eq!(n, payload.len() as isize);
+            libc::close(write_end);
+        }
+        let status = Mirage::new()
+            .seccomp(seccomp)
+            .stdin_fd(read_end)
+            .run(
+                "/bin/sh",
+                ["-c", "IFS= read -r line && [ \"$line\" = \"hello-stdin\" ]"],
+            )
+            .unwrap();
+        assert_eq!(
+            status.code(),
+            Some(0),
+            "seccomp={seccomp}: guest must have read the exact payload from stdin"
+        );
+    }
+}
+
+/// An FD override must beat a `Stdio` value set on the same stream: the guest's
+/// output must land in the caller's pipe (not in a mirage-created pipe the
+/// caller never reads). If `Piped` erroneously won, the drain thread would see
+/// EOF with no bytes and the assertion below would fail.
+#[test]
+fn test_phase5_stdio_fd_override_wins_over_piped() {
+    for seccomp in [true, false] {
+        let (read_end, write_end) = test_pipe();
+        let rx = drain_pipe(read_end);
+        let result = Mirage::new()
+            .seccomp(seccomp)
+            .stdout(Stdio::piped())
+            .stdout_fd(write_end)
+            .run("/bin/sh", ["-c", "printf 'via-override\\n'"]);
+        let status = match result {
+            Ok(status) => status,
+            Err(e) => {
+                unsafe { libc::close(read_end) };
+                panic!("seccomp={seccomp}: Mirage::run failed: {e:?}");
+            }
+        };
+        assert_eq!(status.code(), Some(0), "seccomp={seccomp}");
+        let bytes = rx.recv().unwrap();
+        assert_eq!(
+            String::from_utf8(bytes).unwrap(),
+            "via-override\n",
+            "seccomp={seccomp}: FD override must win over Stdio::Piped"
+        );
+    }
 }

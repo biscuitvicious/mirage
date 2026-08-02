@@ -11,5 +11,6 @@ pub mod tracer;
 pub use tracer::{
     bootstrap::{Bootstrap, BootstrapOptions, Mirage},
     hypervisor::Hypervisor,
+    process::Stdio,
     vfs::{AccessMode, Mount, VFS},
 };

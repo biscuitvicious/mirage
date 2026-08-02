@@ -2,7 +2,7 @@ use std::{
     cell::RefCell,
     collections::{HashMap, HashSet},
     fmt::Debug,
-    os::unix::process::ExitStatusExt,
+    os::unix::{io::RawFd, process::ExitStatusExt},
     sync::Arc,
     time::Instant,
 };
@@ -57,6 +57,23 @@ pub struct Hypervisor {
     /// will be used for `setuid`/`setgroups` mutable identity in Phase 2.
     #[allow(dead_code)]
     identity: IdentityConfig,
+    /// Parent-held ends of any `Stdio::Piped` streams (see
+    /// [`BootstrapHandover::parent_pipe_ends`]). Kept open for the whole run so
+    /// a guest writing to its piped stdout never hits SIGPIPE; closed when the
+    /// run completes (Phase 6 hands them to `Child` instead).
+    parent_pipe_ends: Vec<RawFd>,
+}
+
+/// Closes the parent-held ends of `Stdio::Piped` streams on drop, so they are
+/// released on both the normal and error exit paths of [`Hypervisor::run`].
+struct ParentPipes(Vec<RawFd>);
+
+impl Drop for ParentPipes {
+    fn drop(&mut self) {
+        for &fd in &self.0 {
+            unsafe { libc::close(fd) };
+        }
+    }
 }
 // Hypervisor
 // ==========================================
@@ -69,6 +86,7 @@ impl Hypervisor {
             root_thread,
             seccomp: seccomp_mode,
             identity,
+            parent_pipe_ends,
         } = handover;
         let root_pid = root_thread.pid;
         let threads = HashMap::from([(root_pid, root_thread)]);
@@ -82,12 +100,18 @@ impl Hypervisor {
             stats,
             seccomp: seccomp_mode,
             identity,
+            parent_pipe_ends,
         }
     }
 
     pub fn run(&mut self) -> anyhow::Result<std::process::ExitStatus> {
         let span = info_span!("hypervisor");
         let _enter = span.enter();
+
+        // Keep the parent ends of any Piped streams open for the whole run (a
+        // guest writing to its stdout must not hit SIGPIPE); close them on the
+        // way out.
+        let _pipes = ParentPipes(std::mem::take(&mut self.parent_pipe_ends));
 
         info!(
             "[bench] entering hypervisor [bpf-filtering: {}]",

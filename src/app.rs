@@ -15,6 +15,7 @@ use crate::config::{Config, IdentityConfig, verbose::Verbose};
 
 use crate::tracer::{
     bootstrap::{Bootstrap, BootstrapOptions},
+    process::Stdio,
     vfs::Mount,
 };
 
@@ -141,6 +142,13 @@ where
         .next()
         .ok_or_else(|| anyhow!("cmd is required"))?;
 
+    // `--quiet` is sugar for redirecting all three streams to `/dev/null`.
+    let (stdin, stdout, stderr) = if app_args.quiet {
+        (Stdio::Null, Stdio::Null, Stdio::Null)
+    } else {
+        (Stdio::Inherit, Stdio::Inherit, Stdio::Inherit)
+    };
+
     let exit_status = Bootstrap::run(BootstrapOptions {
         mounts: app_args.mount,
         work_dir: app_args.work_dir,
@@ -149,7 +157,9 @@ where
         args: cmd_and_args,
         keep_env: app_args.keep_env,
         env_vars: app_args.env_vars,
-        quiet: app_args.quiet,
+        stdin,
+        stdout,
+        stderr,
         seccomp: !app_args.no_seccomp,
         identity,
         ..BootstrapOptions::default()

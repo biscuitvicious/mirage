@@ -4,7 +4,7 @@ use std::{
     env,
     ffi::{CString, OsStr, OsString},
     fmt::Display,
-    fs::{self, File},
+    fs,
     os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
     sync::Arc,
@@ -44,6 +44,7 @@ use crate::{
 
 use super::{
     hypervisor::Hypervisor,
+    process::{Stdio, StdioAction},
     stats::ProgramStats,
     thread::TracedThread,
     vfs::{self, Intent, Links, Mount, VFS},
@@ -56,7 +57,6 @@ pub enum StartupStage {
     Traceme = 1,
     RaiseStop,
     AwaitParent,
-    Silence,
     Seccomp,
     Chdir,
     Execve,
@@ -69,11 +69,10 @@ impl StartupStage {
             1 => StartupStage::Traceme,
             2 => StartupStage::RaiseStop,
             3 => StartupStage::AwaitParent,
-            4 => StartupStage::Silence,
-            5 => StartupStage::Seccomp,
-            6 => StartupStage::Chdir,
-            7 => StartupStage::Execve,
-            8 => StartupStage::ICantEven,
+            4 => StartupStage::Seccomp,
+            5 => StartupStage::Chdir,
+            6 => StartupStage::Execve,
+            7 => StartupStage::ICantEven,
             invalid => panic!("Invalid startup stage: {}", invalid),
         }
     }
@@ -89,7 +88,6 @@ impl Display for StartupStage {
             StartupStage::Traceme => write!(f, "Traceme"),
             StartupStage::RaiseStop => write!(f, "RaiseStop"),
             StartupStage::AwaitParent => write!(f, "AwaitParent"),
-            StartupStage::Silence => write!(f, "Silence"),
             StartupStage::Seccomp => write!(f, "Seccomp"),
             StartupStage::Chdir => write!(f, "Chdir"),
             StartupStage::Execve => write!(f, "Execve"),
@@ -108,7 +106,9 @@ pub struct BootstrapInit {
     pub c_host_cmd: CString,
     pub argv: Vec<CString>,
     pub envp: Vec<CString>,
-    pub quiet: bool,
+    pub stdin: Stdio,
+    pub stdout: Stdio,
+    pub stderr: Stdio,
     pub seccomp: bool,
     pub identity: IdentityConfig,
     /// Optional FD overrides applied in the child via posix_spawn file actions.
@@ -125,7 +125,6 @@ pub struct BootstrapForkChild {
     pub host_cmd: CString,
     pub argv: Vec<CString>,
     pub envp: Vec<CString>,
-    pub quiet: bool,
     pub seccomp: bool,
 }
 
@@ -138,9 +137,13 @@ pub struct BootstrapForkParent {
     pub stats: Arc<RefCell<ProgramStats>>,
     pub guest_workdir: PathBuf,
     pub guest_exe_path: PathBuf,
-    pub quiet: bool,
     pub seccomp: bool,
     pub identity: IdentityConfig,
+    /// Parent-held ends of any `Stdio::Piped` streams. Kept open for the whole
+    /// run so a guest writing to its (piped) stdout never hits SIGPIPE and a
+    /// guest reading its (piped) stdin never sees premature EOF. Closed when
+    /// the hypervisor finishes.
+    pub parent_pipe_ends: Vec<std::os::unix::io::RawFd>,
 }
 
 #[derive(Debug)]
@@ -150,6 +153,8 @@ pub struct BootstrapHandover {
     pub root_thread: TracedThread,
     pub seccomp: bool,
     pub identity: IdentityConfig,
+    /// See [`BootstrapForkParent::parent_pipe_ends`].
+    pub parent_pipe_ends: Vec<std::os::unix::io::RawFd>,
 }
 
 #[derive(Debug)]
@@ -175,7 +180,9 @@ pub struct BootstrapOptions {
     pub args: Vec<OsString>,
     pub keep_env: bool,
     pub env_vars: Vec<OsString>,
-    pub quiet: bool,
+    pub stdin: Stdio,
+    pub stdout: Stdio,
+    pub stderr: Stdio,
     pub seccomp: bool,
     pub identity: IdentityConfig,
     pub host_env: HashMap<OsString, OsString>,
@@ -203,7 +210,9 @@ impl Default for BootstrapOptions {
             args: Vec::new(),
             keep_env: false,
             env_vars: Vec::new(),
-            quiet: false,
+            stdin: Stdio::Inherit,
+            stdout: Stdio::Inherit,
+            stderr: Stdio::Inherit,
             seccomp: true,
             identity: IdentityConfig::from_host(),
             stdin_fd: None,
@@ -242,7 +251,9 @@ pub struct Mirage {
     mkdir: bool,
     keep_env: bool,
     env_vars: Vec<OsString>,
-    quiet: bool,
+    stdin: Stdio,
+    stdout: Stdio,
+    stderr: Stdio,
     seccomp: bool,
     identity: IdentityConfig,
     stdin_fd: Option<std::os::unix::io::RawFd>,
@@ -258,7 +269,9 @@ impl Mirage {
             mkdir: false,
             keep_env: false,
             env_vars: Vec::new(),
-            quiet: false,
+            stdin: Stdio::Inherit,
+            stdout: Stdio::Inherit,
+            stderr: Stdio::Inherit,
             seccomp: true,
             identity: IdentityConfig::from_host(),
             stdin_fd: None,
@@ -304,9 +317,30 @@ impl Mirage {
         self
     }
 
-    /// Redirect the guest's stdio to `/dev/null`.
-    pub fn quiet(mut self, quiet: bool) -> Self {
-        self.quiet = quiet;
+    /// Redirect all of the guest's stdio to `/dev/null` (sugar for
+    /// `.stdin(Stdio::Null).stdout(Stdio::Null).stderr(Stdio::Null)`).
+    pub fn quiet(mut self) -> Self {
+        self.stdin = Stdio::Null;
+        self.stdout = Stdio::Null;
+        self.stderr = Stdio::Null;
+        self
+    }
+
+    /// Configure the guest's stdin.
+    pub fn stdin(mut self, stdio: Stdio) -> Self {
+        self.stdin = stdio;
+        self
+    }
+
+    /// Configure the guest's stdout.
+    pub fn stdout(mut self, stdio: Stdio) -> Self {
+        self.stdout = stdio;
+        self
+    }
+
+    /// Configure the guest's stderr.
+    pub fn stderr(mut self, stdio: Stdio) -> Self {
+        self.stderr = stdio;
         self
     }
 
@@ -318,19 +352,21 @@ impl Mirage {
 
     /// Override the child's stdin (FD 0) via `posix_spawn` file actions.
     /// The FD is redirected in the child only; the parent's FD is closed after
-    /// spawn. Mutually exclusive with [`Mirage::quiet`].
+    /// spawn. Takes precedence over [`Mirage::stdin`].
     pub fn stdin_fd(mut self, fd: std::os::unix::io::RawFd) -> Self {
         self.stdin_fd = Some(fd);
         self
     }
 
     /// Override the child's stdout (FD 1) via `posix_spawn` file actions.
+    /// Takes precedence over [`Mirage::stdout`].
     pub fn stdout_fd(mut self, fd: std::os::unix::io::RawFd) -> Self {
         self.stdout_fd = Some(fd);
         self
     }
 
     /// Override the child's stderr (FD 2) via `posix_spawn` file actions.
+    /// Takes precedence over [`Mirage::stderr`].
     pub fn stderr_fd(mut self, fd: std::os::unix::io::RawFd) -> Self {
         self.stderr_fd = Some(fd);
         self
@@ -369,25 +405,36 @@ impl Mirage {
         cmd: impl AsRef<OsStr>,
         args: impl IntoIterator<Item = impl AsRef<OsStr>>,
     ) -> Result<std::process::ExitStatus> {
-        Bootstrap::run(BootstrapOptions {
+        Bootstrap::run(self.into_options(cmd.as_ref().to_os_string(), args))
+    }
+
+    /// Fold the builder into a [`BootstrapOptions`].
+    fn into_options(
+        self,
+        cmd: OsString,
+        args: impl IntoIterator<Item = impl AsRef<OsStr>>,
+    ) -> BootstrapOptions {
+        BootstrapOptions {
             mounts: self.mounts,
             work_dir: self.work_dir,
             mkdir: self.mkdir,
-            cmd: cmd.as_ref().to_os_string(),
+            cmd,
             args: args
                 .into_iter()
                 .map(|a| a.as_ref().to_os_string())
                 .collect(),
             keep_env: self.keep_env,
             env_vars: self.env_vars,
-            quiet: self.quiet,
+            stdin: self.stdin,
+            stdout: self.stdout,
+            stderr: self.stderr,
             seccomp: self.seccomp,
             identity: self.identity,
             stdin_fd: self.stdin_fd,
             stdout_fd: self.stdout_fd,
             stderr_fd: self.stderr_fd,
             ..BootstrapOptions::default()
-        })
+        }
     }
 }
 
@@ -435,7 +482,9 @@ impl Bootstrap {
             args,
             keep_env,
             env_vars,
-            quiet,
+            stdin,
+            stdout,
+            stderr,
             seccomp,
             identity,
             stdin_fd,
@@ -540,7 +589,9 @@ impl Bootstrap {
             c_host_cmd,
             argv,
             envp: c_envp,
-            quiet,
+            stdin,
+            stdout,
+            stderr,
             identity,
             seccomp,
             stdin_fd,
@@ -628,7 +679,6 @@ struct TrampolinePayload {
     host_cmd: CString,
     argv: Vec<CString>,
     envp: Vec<CString>,
-    quiet: bool,
     seccomp: bool,
 }
 
@@ -637,7 +687,6 @@ impl TrampolinePayload {
         let mut buf = Vec::new();
         buf.extend_from_slice(&self.write_error_fd.to_le_bytes());
         buf.extend_from_slice(&self.sync_pipe_read.to_le_bytes());
-        buf.push(self.quiet as u8);
         buf.push(self.seccomp as u8);
 
         let workdir_bytes = self.host_workdir.as_os_str().as_bytes();
@@ -711,7 +760,6 @@ impl TrampolinePayload {
 
         let write_error_fd = read_i32(&mut cursor)?;
         let sync_pipe_read = read_i32(&mut cursor)?;
-        let quiet = read_u8(&mut cursor)? != 0;
         let seccomp = read_u8(&mut cursor)? != 0;
 
         let workdir_len = read_u32(&mut cursor)? as usize;
@@ -759,7 +807,6 @@ impl TrampolinePayload {
             host_cmd,
             argv,
             envp,
-            quiet,
             seccomp,
         })
     }
@@ -787,7 +834,6 @@ pub fn check_trampoline() -> bool {
                 host_cmd: payload.host_cmd,
                 argv: payload.argv,
                 envp: payload.envp,
-                quiet: payload.quiet,
                 seccomp: payload.seccomp,
             };
             let _ = fork_child.dispatch();
@@ -824,6 +870,33 @@ unsafe extern "C" {
         fd: libc::c_int,
         newfd: libc::c_int,
     ) -> libc::c_int;
+    fn posix_spawn_file_actions_addopen(
+        actions: *mut libc::c_void,
+        fd: libc::c_int,
+        path: *const libc::c_char,
+        oflag: libc::c_int,
+        mode: libc::c_uint,
+    ) -> libc::c_int;
+}
+
+/// Closes freshly-created `Stdio::Piped` pipes on drop, so a mid-sequence
+/// `pipe2` failure after an earlier pipe succeeded leaks nothing. Disarm it
+/// (transferring ownership of the fds) once the pipes are fully committed.
+struct CreatedPipes(Vec<(i32, i32)>);
+
+impl CreatedPipes {
+    fn disarm(mut self) {
+        self.0.clear();
+    }
+}
+
+impl Drop for CreatedPipes {
+    fn drop(&mut self) {
+        for &(read_fd, write_fd) in &self.0 {
+            unsafe { libc::close(read_fd) };
+            unsafe { libc::close(write_fd) };
+        }
+    }
 }
 
 impl BootstrapInit {
@@ -835,18 +908,6 @@ impl BootstrapInit {
     }
 
     pub fn dispatch(self) -> Result<Bootstrap> {
-        // `quiet` installs /dev/null over FDs 0/1/2 inside the child *after*
-        // posix_spawn_file_actions have run, so it silently overrides any
-        // explicit stdin_fd/stdout_fd/stderr_fd. Catch this in debug builds.
-        debug_assert!(
-            !(self.quiet
-                && (self.stdin_fd.is_some()
-                    || self.stdout_fd.is_some()
-                    || self.stderr_fd.is_some())),
-            "Mirage: `quiet` and explicit stdio FD overrides are mutually exclusive; \
-             `quiet` will win and the override FDs will be ignored"
-        );
-
         let (read_error_fd, write_error_fd) = Self::create_pipe(0)?;
         let (sync_pipe_read, sync_pipe_write) = Self::create_pipe(0)?;
         let (payload_read, payload_write) = Self::create_pipe(0)?;
@@ -885,7 +946,6 @@ impl BootstrapInit {
             host_cmd: self.c_host_cmd,
             argv: self.argv,
             envp: self.envp,
-            quiet: self.quiet,
             seccomp,
         };
 
@@ -923,12 +983,75 @@ impl BootstrapInit {
             std::ptr::null(),
         ];
 
-        // Build posix_spawn_file_actions to redirect stdio FDs in the child
-        // only. We use an opaque 256-byte stack buffer which is more than
-        // enough for the struct on all supported Linux ABIs (glibc, musl,
-        // bionic). The parent's override FDs are closed after spawn returns.
-        let mut has_file_actions =
-            self.stdin_fd.is_some() || self.stdout_fd.is_some() || self.stderr_fd.is_some();
+        // Pre-create pipes for Piped streams before touching the file actions.
+        // `pipe2(O_CLOEXEC)`: the CLOEXEC on the child end is fine — posix_spawn
+        // dup2s it onto 0/1/2, whose targets lose CLOEXEC, and the original
+        // closes on exec. `CreatedPipes` closes everything if a later pipe2
+        // fails, so a mid-sequence error leaks nothing.
+        let (stdin_ends, stdout_ends, stderr_ends) = (|| -> Result<_> {
+            let mut guard = CreatedPipes(Vec::new());
+            let stdin_ends = if self.stdin_fd.is_none() && self.stdin.is_piped() {
+                // Guest reads from the pipe: parent keeps write, child gets read.
+                let (read_fd, write_fd) = Self::create_pipe(libc::O_CLOEXEC)?;
+                guard.0.push((write_fd, read_fd));
+                Some((write_fd, read_fd))
+            } else {
+                None
+            };
+            let stdout_ends = if self.stdout_fd.is_none() && self.stdout.is_piped() {
+                // Guest writes to the pipe: parent keeps read, child gets write.
+                let (read_fd, write_fd) = Self::create_pipe(libc::O_CLOEXEC)?;
+                guard.0.push((read_fd, write_fd));
+                Some((read_fd, write_fd))
+            } else {
+                None
+            };
+            let stderr_ends = if self.stderr_fd.is_none() && self.stderr.is_piped() {
+                let (read_fd, write_fd) = Self::create_pipe(libc::O_CLOEXEC)?;
+                guard.0.push((read_fd, write_fd));
+                Some((read_fd, write_fd))
+            } else {
+                None
+            };
+            // The tuples now own the fds; stop the guard from closing them.
+            guard.disarm();
+            Ok((stdin_ends, stdout_ends, stderr_ends))
+        })()?;
+
+        // (parent_end, child_end) per stream. The parent end stays open for the
+        // guest's lifetime (closed by the hypervisor when the run completes) so
+        // a guest writing to its stdout/stderr never hits SIGPIPE and a guest
+        // reading its stdin never sees premature EOF. The child end is dup2'd
+        // into the child by posix_spawn and the parent closes its own copy.
+        let mut parent_pipe_ends: Vec<libc::c_int> = Vec::new();
+        let mut child_pipe_ends: Vec<libc::c_int> = Vec::new();
+        for (parent_end, child_end) in [stdin_ends, stdout_ends, stderr_ends].into_iter().flatten()
+        {
+            parent_pipe_ends.push(parent_end);
+            child_pipe_ends.push(child_end);
+        }
+
+        // Resolve each stream's spawn-time file action, honoring FD overrides
+        // and the pipe child-ends above. `Stdio::action` decides the wiring.
+        let actions = [
+            self.stdin.action(
+                self.stdin_fd,
+                libc::STDIN_FILENO,
+                stdin_ends.map(|(_, child)| child),
+            ),
+            self.stdout.action(
+                self.stdout_fd,
+                libc::STDOUT_FILENO,
+                stdout_ends.map(|(_, child)| child),
+            ),
+            self.stderr.action(
+                self.stderr_fd,
+                libc::STDERR_FILENO,
+                stderr_ends.map(|(_, child)| child),
+            ),
+        ];
+        let mut has_file_actions = actions.iter().any(|a| !matches!(a, StdioAction::Inherit));
+
         // Align to 8 bytes.
         #[repr(align(8))]
         struct FileActionsBuf([u8; 256]);
@@ -938,16 +1061,38 @@ impl BootstrapInit {
         if has_file_actions {
             let init_res = unsafe { posix_spawn_file_actions_init(fa_ptr) };
             if init_res != 0 {
-                has_file_actions = false; // fall back to inheritance
+                // Fall back to plain inheritance; close the pipes we created.
+                has_file_actions = false;
+                for fd in parent_pipe_ends.drain(..) {
+                    unsafe { libc::close(fd) };
+                }
+                for fd in child_pipe_ends.drain(..) {
+                    unsafe { libc::close(fd) };
+                }
             } else {
-                if let Some(fd) = self.stdin_fd {
-                    unsafe { posix_spawn_file_actions_adddup2(fa_ptr, fd, libc::STDIN_FILENO) };
-                }
-                if let Some(fd) = self.stdout_fd {
-                    unsafe { posix_spawn_file_actions_adddup2(fa_ptr, fd, libc::STDOUT_FILENO) };
-                }
-                if let Some(fd) = self.stderr_fd {
-                    unsafe { posix_spawn_file_actions_adddup2(fa_ptr, fd, libc::STDERR_FILENO) };
+                let add_dup2 =
+                    |actions: *mut libc::c_void, fd: libc::c_int, target: libc::c_int| {
+                        unsafe { posix_spawn_file_actions_adddup2(actions, fd, target) };
+                    };
+                let add_null =
+                    |actions: *mut libc::c_void, target: libc::c_int, flags: libc::c_int| {
+                        unsafe {
+                            posix_spawn_file_actions_addopen(
+                                actions,
+                                target,
+                                c"/dev/null".as_ptr(),
+                                flags,
+                                0,
+                            )
+                        };
+                    };
+
+                for action in actions {
+                    match action {
+                        StdioAction::Inherit => {}
+                        StdioAction::OpenNull { target, flags } => add_null(fa_ptr, target, flags),
+                        StdioAction::Dup2 { fd, target } => add_dup2(fa_ptr, fd, target),
+                    }
                 }
             }
         }
@@ -972,8 +1117,8 @@ impl BootstrapInit {
             unsafe { posix_spawn_file_actions_destroy(fa_ptr) };
         }
 
-        // Close the parent's copies of any override FDs now that the child has
-        // inherited (dup2'd) its own copies.
+        // Close the parent's copies of the override FDs and pipe child ends now
+        // that posix_spawn has dup2'd its own copies into the child.
         unsafe {
             if let Some(fd) = self.stdin_fd {
                 libc::close(fd);
@@ -984,6 +1129,9 @@ impl BootstrapInit {
             if let Some(fd) = self.stderr_fd {
                 libc::close(fd);
             }
+        }
+        for fd in child_pipe_ends {
+            unsafe { libc::close(fd) };
         }
 
         unsafe {
@@ -996,6 +1144,9 @@ impl BootstrapInit {
             unsafe {
                 libc::close(read_error_fd);
                 libc::close(sync_pipe_write);
+            }
+            for fd in parent_pipe_ends {
+                unsafe { libc::close(fd) };
             }
             return Err(anyhow!(Errno::from_raw(spawn_res)).context("posix_spawn failed"));
         }
@@ -1010,9 +1161,9 @@ impl BootstrapInit {
             stats: self.stats,
             guest_workdir: self.guest_workdir,
             guest_exe_path: self.guest_exe_path,
-            quiet: self.quiet,
             seccomp,
             identity: self.identity,
+            parent_pipe_ends,
         })
         .dispatch()
     }
@@ -1038,10 +1189,6 @@ impl BootstrapForkChild {
             // CLOEXEC before that), but it is never used by the guest — close
             // it here so it doesn't leak into the exec'd program.
             unsafe { libc::close(self.sync_pipe_read) };
-
-            if self.quiet {
-                Self::silence().map_err(StartupStage::Silence.errno_decorator())?;
-            }
 
             if !self.host_workdir.as_os_str().is_empty() {
                 // chdir *before* installing the seccomp filter: the filter is
@@ -1098,34 +1245,6 @@ impl BootstrapForkChild {
                 }
                 return Err(err);
             }
-        }
-
-        Ok(())
-    }
-
-    fn silence() -> nix::Result<()> {
-        use std::os::unix::io::IntoRawFd;
-
-        let dev_null_read = File::open("/dev/null").map_err(|_| Errno::last())?;
-        let dev_null_write = File::create("/dev/null").map_err(|_| Errno::last())?;
-
-        let read_fd = dev_null_read.into_raw_fd();
-        if unsafe { libc::dup2(read_fd, 0) } == -1 {
-            return Err(Errno::last());
-        }
-        if read_fd > 0 {
-            unsafe { libc::close(read_fd) };
-        }
-
-        let write_fd = dev_null_write.into_raw_fd();
-        if unsafe { libc::dup2(write_fd, 1) } == -1 {
-            return Err(Errno::last());
-        }
-        if unsafe { libc::dup2(write_fd, 2) } == -1 {
-            return Err(Errno::last());
-        }
-        if write_fd > 2 {
-            unsafe { libc::close(write_fd) };
         }
 
         Ok(())
@@ -1342,6 +1461,7 @@ impl BootstrapForkParent {
                 root_thread,
                 seccomp: self.seccomp,
                 identity: self.identity,
+                parent_pipe_ends: self.parent_pipe_ends,
             })
         } else {
             bail!("Child did not reach execve. Status: {:?}", status);
@@ -2074,5 +2194,85 @@ mod tests {
             !mirage.seccomp,
             "seccomp(false) should set seccomp to false"
         );
+    }
+
+    // --- Phase 5: Stdio builder wiring ---
+
+    #[test]
+    fn test_mirage_stdio_defaults_to_inherit() {
+        let opts = Mirage::new().into_options("cmd".into(), std::iter::empty::<&str>());
+        assert_eq!(opts.stdin, Stdio::Inherit, "stdin defaults to Inherit");
+        assert_eq!(opts.stdout, Stdio::Inherit, "stdout defaults to Inherit");
+        assert_eq!(opts.stderr, Stdio::Inherit, "stderr defaults to Inherit");
+    }
+
+    #[test]
+    fn test_bootstrap_options_stdio_defaults_to_inherit() {
+        let opts = BootstrapOptions::default();
+        assert_eq!(opts.stdin, Stdio::Inherit);
+        assert_eq!(opts.stdout, Stdio::Inherit);
+        assert_eq!(opts.stderr, Stdio::Inherit);
+    }
+
+    #[test]
+    fn test_mirage_quiet_sets_all_null() {
+        let opts = Mirage::new()
+            .quiet()
+            .into_options("cmd".into(), std::iter::empty::<&str>());
+        assert_eq!(opts.stdin, Stdio::Null);
+        assert_eq!(opts.stdout, Stdio::Null);
+        assert_eq!(opts.stderr, Stdio::Null);
+    }
+
+    #[test]
+    fn test_mirage_stdio_setters() {
+        let opts = Mirage::new()
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .into_options("cmd".into(), std::iter::empty::<&str>());
+        assert_eq!(opts.stdin, Stdio::Piped);
+        assert_eq!(opts.stdout, Stdio::Null);
+        assert_eq!(opts.stderr, Stdio::Piped);
+    }
+
+    #[test]
+    fn test_mirage_stdio_fd_overrides_recorded() {
+        let opts = Mirage::new()
+            .stdin(Stdio::piped())
+            .stdin_fd(7)
+            .stdout_fd(8)
+            .stderr_fd(9)
+            .into_options("cmd".into(), std::iter::empty::<&str>());
+        // The FD override is recorded even though a Stdio is also set; the
+        // override wins at spawn time (see Stdio::action precedence tests).
+        assert_eq!(opts.stdin_fd, Some(7));
+        assert_eq!(opts.stdout_fd, Some(8));
+        assert_eq!(opts.stderr_fd, Some(9));
+        assert_eq!(opts.stdin, Stdio::Piped, "Stdio value itself is preserved");
+    }
+
+    #[test]
+    fn test_mirage_quiet_after_individual_setters_prevails() {
+        let opts = Mirage::new()
+            .stdout(Stdio::piped())
+            .quiet()
+            .into_options("cmd".into(), std::iter::empty::<&str>());
+        assert_eq!(opts.stdout, Stdio::Null, "quiet() applied last must win");
+    }
+
+    #[test]
+    fn test_mirage_individual_setter_after_quiet_prevails() {
+        let opts = Mirage::new()
+            .quiet()
+            .stdout(Stdio::piped())
+            .into_options("cmd".into(), std::iter::empty::<&str>());
+        assert_eq!(
+            opts.stdout,
+            Stdio::Piped,
+            "later setter must win over quiet()"
+        );
+        assert_eq!(opts.stdin, Stdio::Null);
+        assert_eq!(opts.stderr, Stdio::Null);
     }
 }
