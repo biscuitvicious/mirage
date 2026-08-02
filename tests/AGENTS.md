@@ -44,6 +44,22 @@ The `lib` backend exercises the embedded library in-process (`Mirage::run` in th
 
 Alpine tests need rootfs at path in `Alpine::new()` (defaults to `/dev/shm`). Missing = skipped.
 
+## Kernel-Gated Syscall Tests
+
+The suite runs on Android 11 (kernel 5.4) through current kernels. Syscalls
+missing on old kernels return ENOSYS, so tests that exercise them early-return
+(skip) when the guest kernel predates them:
+
+- `guest_kernel_release()` parses `get_host_uname()[2]` into a padded
+  `[major, minor, patch]` once per process.
+- `guest_supports_close_range()` — Linux 5.9+ (`close_range`).
+- `guest_supports_openat2()` — Linux 5.6+ (`openat2`).
+
+Only tests *about* those syscalls use them as their subject. Tests that merely
+need a "syscall the seccomp filter traces" use a universally available one
+(e.g. `test_seccomp_bpf_filter` probes with `fstat`), so a kernel-gated syscall
+is never used as a probe.
+
 ## Post-Execution Inspection
 
 ```rust

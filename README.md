@@ -48,14 +48,15 @@ mirage -m /work:/lower:lo,/upper:up:/work/.workdir:wk -- /bin/ash
 To run Mirage, the host system must meet the following requirements:
 
 ### Kernel Requirements
-- **Linux Kernel 5.6+**: The `pidfd_getfd` system call is used to safely inspect shebangs across SELinux boundaries. This system call was introduced in Linux kernel version **5.6**.
+- **Linux Kernel 5.4+**: The full test suite passes on kernel 5.4 (Android 11). The `pidfd_getfd` fast path for safely inspecting shebangs across SELinux boundaries requires **5.6+**; on older kernels Mirage falls back to `readlink(2)` on the magic link (Tier 3 in `doc/Magic Link.md`), so script execution still works.
 - **Ptrace & Seccomp**: The host kernel must have `ptrace` enabled and permitted under the active security policy.
 
 ### Platform Requirements
-- **Linux**: Any modern distribution running a kernel version of 5.6 or later.
-- **Android**: **Android 12 (API level 31) or later**.
-  - Android 12 introduced Generic Kernel Image (GKI) 2.0, mandating **Linux kernel 5.10+** for launching devices.
-  - Older Android versions (Android 11 or earlier) typically run on older kernels (such as 4.14, 4.19, or 5.4) which lack `pidfd_getfd` support.
+- **Linux**: Any modern distribution running a kernel version of 5.4 or later.
+- **Android**: **Android 11 (API level 30) or later**.
+  - The full Gauntlet e2e suite (608 tests) passes on Android 11 (kernel 5.4) and Android 15 (kernel 6.6).
+  - Kernel-gated tests are skipped automatically on older kernels via uname-based detection: `close_range` (Linux 5.9+) and `openat2` (Linux 5.6+).
+  - Android 12 introduced Generic Kernel Image (GKI) 2.0, mandating **Linux kernel 5.10+** for launching devices; Android 11 typically runs on older kernels (4.14, 4.19, or 5.4).
 
 ## How It Works
 
@@ -291,6 +292,10 @@ Linker configuration is in `.cargo/config.toml`.
 
 # Thorough: + clippy + integration tests (before commit)
 ./scripts/check-all-the-things --pre-commit
+
+# Android e2e against every connected device, all architectures in parallel
+# (skips gracefully when no device/adb is present)
+scripts/android-test-all
 
 
 # Quick unit tests only

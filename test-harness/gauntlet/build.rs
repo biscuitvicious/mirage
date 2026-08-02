@@ -1,6 +1,13 @@
 use std::{env, path::PathBuf, process::Command};
 
 fn main() {
+    // Declare the `remote_exec` cfg consumed by the test templates in
+    // `fixtures.rs`. Valued form (`--cfg 'remote_exec="adb"'`, set via
+    // `.cargo/config.toml` for the Android targets) must be matched with
+    // `cfg(remote_exec = "adb")`; declaring it here silences
+    // `unexpected_cfgs` for both host and Android builds.
+    println!("cargo::rustc-check-cfg=cfg(remote_exec, values(\"adb\"))");
+
     let arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap();
 
     // 1. Determine the correct musl target based on current architecture.

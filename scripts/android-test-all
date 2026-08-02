@@ -1,0 +1,128 @@
+#!/bin/bash
+# Android All-Device Test Runner — run the e2e suite against every connected
+# Android device of every supported architecture, in parallel.
+#
+# One cargo invocation per architecture; each invocation fans out to all
+# online devices whose ABI matches that target (see android-test-runner).
+# This covers an x86_64 emulator + an arm64 physical device connected at the
+# same time: the x86_64 suite runs on the emulator(s) while the aarch64
+# suite runs on the phone(s).
+#
+# Architectures with no matching online device are skipped with a note.
+# Set MIRAGE_DEVICE_SERIAL to force both architectures onto one device.
+#
+# Usage:
+#   android-test-all [cargo-test-args...]
+#
+# Example:
+#   scripts/android-test-all --test e2e_gauntlet test_close_range
+#
+# Environment variables:
+#   MIRAGE_REMOTE_HOST        SSH host running adb (default: localhost)
+#   MIRAGE_DEVICE_SERIAL      adb device serial for both architectures
+#   ANDROID_NDK_HOME          NDK root (default: $HOME/android-ndk-r27c)
+#   CARGO_TARGET_*_LINUX_ANDROID_LINKER
+#                             per-arch linkers (default: NDK <api>-clang)
+
+set -euo pipefail
+
+cd "$(dirname "${BASH_SOURCE[0]}")/.."
+
+NDK_LLVM="${ANDROID_NDK_HOME:-$HOME/android-ndk-r27c}/toolchains/llvm/prebuilt/linux-x86_64/bin"
+export CARGO_TARGET_X86_64_LINUX_ANDROID_LINKER="${CARGO_TARGET_X86_64_LINUX_ANDROID_LINKER:-$NDK_LLVM/x86_64-linux-android35-clang}"
+export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="${CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER:-$NDK_LLVM/aarch64-linux-android35-clang}"
+
+for f in "$CARGO_TARGET_X86_64_LINUX_ANDROID_LINKER" "$CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER"; do
+    [ -x "$f" ] || { echo "ERROR: linker not found: $f (set CARGO_TARGET_*_LINUX_ANDROID_LINKER or ANDROID_NDK_HOME)" >&2; exit 1; }
+done
+
+adb_host_cmd() {
+    if [ -n "${MIRAGE_REMOTE_HOST:-}" ]; then
+        ssh "$MIRAGE_REMOTE_HOST" "$@"
+    else
+        "$@"
+    fi
+}
+
+# Skip gracefully when there is no adb on the target host — e.g. a CI box
+# that never runs Android e2e. Pre-commit must not fail in that case.
+if ! adb_host_cmd command -v adb >/dev/null 2>&1; then
+    echo "Skipping Android e2e: adb not found on ${MIRAGE_REMOTE_HOST:-localhost}"
+    exit 0
+fi
+
+arch_to_abi() {
+    case "$1" in
+        x86_64*) echo x86_64 ;;
+        aarch64*) echo arm64-v8a ;;
+        x86*) echo x86 ;;
+        arm*) echo armeabi-v7a ;;
+        *) echo "$1" ;;
+    esac
+}
+
+# True if any online device (or the forced serial) matches the ABI.
+have_matching_device() {
+    local target_abi="$1"
+    if [ -n "${MIRAGE_DEVICE_SERIAL:-}" ]; then
+        return 0
+    fi
+    local dev abi abilist
+    while read -r dev; do
+        [ -z "$dev" ] && continue
+        abi=$(adb_host_cmd adb -s "$dev" shell getprop ro.product.cpu.abi 2>/dev/null | tr -d '\r\n' || true)
+        abilist=$(adb_host_cmd adb -s "$dev" shell getprop ro.product.cpu.abilist 2>/dev/null | tr -d '\r\n' || true)
+        if [ "$abi" = "$target_abi" ] || [[ "$abilist" == *"$target_abi"* ]]; then
+            return 0
+        fi
+    done < <(adb_host_cmd adb devices | awk 'NR>1 && $2=="device" {print $1}')
+    return 1
+}
+
+ARCHS=(x86_64-linux-android aarch64-linux-android)
+RUN=()
+for arch in "${ARCHS[@]}"; do
+    abi=$(arch_to_abi "$arch")
+    if have_matching_device "$abi"; then
+        RUN+=("$arch")
+    else
+        echo "Skipping $arch: no online device with ABI '$abi'"
+    fi
+done
+
+if [ "${#RUN[@]}" -eq 0 ]; then
+    echo "Skipping Android e2e: no online devices match any target ABI"
+    adb_host_cmd adb devices || true
+    exit 0
+fi
+
+CARGO_ARGS=("$@")
+if [ "${#CARGO_ARGS[@]}" -eq 0 ]; then
+    CARGO_ARGS=(--test e2e_gauntlet)
+fi
+
+echo "==> Running e2e suite against: ${RUN[*]} (parallel)"
+pids=()
+for arch in "${RUN[@]}"; do
+    echo "==> Starting $arch"
+    cargo test "${CARGO_ARGS[@]}" --target "$arch" &
+    pids+=($!)
+done
+
+status=0
+i=0
+for pid in "${pids[@]}"; do
+    if ! wait "$pid"; then
+        echo "ERROR: ${RUN[$i]} failed" >&2
+        status=1
+    fi
+    i=$((i + 1))
+done
+
+echo ""
+if [ "$status" -eq 0 ]; then
+    echo "==> All architectures passed"
+else
+    echo "ERROR: one or more architectures failed" >&2
+fi
+exit "$status"

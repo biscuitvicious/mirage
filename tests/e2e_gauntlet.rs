@@ -3,6 +3,7 @@ use std::{
     fs::{self, Permissions, create_dir, read_link, read_to_string, write},
     os::unix::{fs::symlink, prelude::*},
     path::{Path, PathBuf},
+    sync::OnceLock,
 };
 
 use anyhow::anyhow;
@@ -23,6 +24,33 @@ define_gauntlet_test_template!();
 
 /// POSIX shell exit code for "Command found but not executable" (e.g., EACCES)
 const EXIT_SHELL_NOT_EXECUTABLE: i32 = 126;
+
+/// Guest kernel release as a comparable `[major, minor, patch]` (zero-padded).
+/// The test process runs on the guest kernel (the device, for Android runs).
+fn guest_kernel_release() -> [u32; 3] {
+    static RELEASE: OnceLock<[u32; 3]> = OnceLock::new();
+    *RELEASE.get_or_init(|| {
+        let host = get_host_uname();
+        let mut parts = host[2].split('.').filter_map(|p| p.parse::<u32>().ok());
+        [
+            parts.next().unwrap_or(0),
+            parts.next().unwrap_or(0),
+            parts.next().unwrap_or(0),
+        ]
+    })
+}
+
+/// True if the guest kernel implements `close_range` (Linux >= 5.9). Older
+/// kernels (e.g. Android 11's 5.4) return ENOSYS, so the close_range tests
+/// are skipped there rather than asserting kernel capability through mirage.
+fn guest_supports_close_range() -> bool {
+    guest_kernel_release() >= [5, 9, 0]
+}
+
+/// True if the guest kernel implements `openat2` (Linux >= 5.6).
+fn guest_supports_openat2() -> bool {
+    guest_kernel_release() >= [5, 6, 0]
+}
 
 #[apply(gauntlet_test)]
 fn test_cow_workflow(#[case] gauntlet: Gauntlet) -> Result<()> {
@@ -669,6 +697,9 @@ fn test_faccessat_valid_permissions(#[case] gauntlet: Gauntlet) -> Result<()> {
 
 #[apply(gauntlet_test)]
 fn test_openat2_copy_up(#[case] gauntlet: Gauntlet) -> Result<()> {
+    if !guest_supports_openat2() {
+        return Ok(()); // kernel < 5.6: openat2 returns ENOSYS
+    }
     // Scout openat2 takes flags as a decimal integer.
     // 66 = O_RDWR (2) | O_CREAT (64), which triggers copy-up on the lower-layer
     // file.
@@ -761,6 +792,9 @@ fn test_utimensat_nofollow(#[case] gauntlet: Gauntlet) -> Result<()> {
 /// correctly and returns expected values.
 #[apply(gauntlet_test)]
 fn test_close_range_basic(#[case] gauntlet: Gauntlet) -> Result<()> {
+    if !guest_supports_close_range() {
+        return Ok(()); // kernel < 5.9: close_range returns ENOSYS
+    }
     gauntlet
         .runner()
         .scout("close_range 100 110 0".args())
@@ -772,6 +806,9 @@ fn test_close_range_basic(#[case] gauntlet: Gauntlet) -> Result<()> {
 
 #[apply(gauntlet_test)]
 fn test_close_range_fd_tracking(#[case] gauntlet: Gauntlet) -> Result<()> {
+    if !guest_supports_close_range() || !guest_supports_openat2() {
+        return Ok(()); // needs close_range (5.9+) and openat2 (5.6+)
+    }
     let gauntlet = gauntlet.with_tmp_bind_mount("/work", None, |_| Ok(()));
     let runner = gauntlet.runner();
 
@@ -801,6 +838,9 @@ fn test_close_range_fd_tracking(#[case] gauntlet: Gauntlet) -> Result<()> {
 
 #[apply(gauntlet_test)]
 fn test_close_range_cloexec_flag(#[case] gauntlet: Gauntlet) -> Result<()> {
+    if !guest_supports_close_range() {
+        return Ok(()); // kernel < 5.9: close_range returns ENOSYS
+    }
     gauntlet
         .runner()
         .scout("close_range 100 110 4".args())
@@ -812,6 +852,9 @@ fn test_close_range_cloexec_flag(#[case] gauntlet: Gauntlet) -> Result<()> {
 
 #[apply(gauntlet_test)]
 fn test_close_range_unshare_flag(#[case] gauntlet: Gauntlet) -> Result<()> {
+    if !guest_supports_close_range() {
+        return Ok(()); // kernel < 5.9: close_range returns ENOSYS
+    }
     gauntlet
         .runner()
         .scout("close_range 100 110 2".args())
@@ -1510,19 +1553,20 @@ fn test_rename_whiteout_for_shadowed_file(#[case] gauntlet: Gauntlet) -> Result<
 /// bind mount shadows identity mounts added inside /tmp.
 #[apply(gauntlet_test)]
 fn test_mkdir_transparent_fallback(#[case] gauntlet: Gauntlet) -> Result<()> {
-    // TempDir::new() uses std::env::temp_dir() which is /data/local/tmp
-    // on Android — that'"'"'s under the read-only root mount. Use /tmp
-    // which the gauntlet mounts as read-write everywhere.
-    let tmp_dir = tempfile::Builder::new().tempdir_in("/tmp")?;
-    let target_mkdir_path = tmp_dir.path().join("a/b/c");
+    // Create a host directory and bind-mount it for true host passthrough.
+    // The bind lives at /hosttmp (a top-level synthetic mount) rather than at
+    // the host path: the Alpine root jail is a read-only bind, so a shell
+    // `mkdir -p` walking /data/... could not traverse its parents.
+    let mut host_dir = None;
+    let gauntlet = gauntlet.with_tmp_bind_mount("/hosttmp", AccessMode::ReadWrite, |path| {
+        host_dir = Some(path.clone());
+        Ok(())
+    });
+    let host_dir = host_dir.expect("host tmp bind dir");
+    let target_mkdir_path = host_dir.join("a/b/c");
 
-    // Create a host directory and identity-mount it for true host passthrough
     // mkdir in the host path should create on host
-    gauntlet
-        .with_identity_mount(tmp_dir.path(), AccessMode::ReadWrite)
-        .runner()
-        .sh(format!("mkdir -p {}", target_mkdir_path.display()))
-        .ok();
+    gauntlet.runner().sh("mkdir -p /hosttmp/a/b/c").ok();
 
     // Verify created on host
     assert!(target_mkdir_path.is_dir(), "Directory should exist on host");
@@ -3207,7 +3251,7 @@ fn test_mkdir_rmdir_cycle(#[case] gauntlet: Gauntlet) -> Result<()> {
 /// Regression test for seccomp BPF filter correctness.
 ///
 /// `getpid` is NOT listed in the seccomp BPF filter (src/tracer/seccomp.rs).
-/// `close_range` IS listed in the filter and should be traced.
+/// `fstat` IS listed in the filter and should be traced.
 ///
 /// With MIRAGE_SECCOMP=0 (filter disabled):
 ///   - Both syscalls arrive via PtraceSyscall → "Syscall entry triggered"
@@ -3216,7 +3260,7 @@ fn test_mkdir_rmdir_cycle(#[case] gauntlet: Gauntlet) -> Result<()> {
 /// Without MIRAGE_SECCOMP (filter enabled by default):
 ///   - getpid returns SECCOMP_RET_ALLOW → no SECCOMP_EVENT (verified now)
 ///   - getpid should NOT trigger any ptrace stop
-///   - close_range returns SECCOMP_RET_TRACE → arrives via SECCOMP_EVENT
+///   - fstat returns SECCOMP_RET_TRACE → arrives via SECCOMP_EVENT
 ///
 /// Uses scout([...]) (not sh) to avoid shell startup noise that may
 /// trigger unrelated syscalls. Runs with RUST_LOG=mirage=debug to capture
@@ -3231,8 +3275,10 @@ fn test_seccomp_bpf_filter(#[case] gauntlet: Gauntlet) -> Result<()> {
     let runner = gauntlet.runner();
     let getpid = runner.scout(["getpid"]).env("RUST_LOG", "mirage=debug");
 
-    let close_range = runner
-        .scout(["close_range", "100", "110", "0"])
+    // Probe a syscall mirage's filter routes via SECCOMP_RET_TRACE. fstat is
+    // universally available (unlike close_range, which needs kernel 5.9+).
+    let fstat = runner
+        .scout(["fstat", "/dev/null"])
         .env("RUST_LOG", "mirage=debug");
 
     // --- MIRAGE_SECCOMP=0: filter disabled ---
@@ -3254,16 +3300,16 @@ fn test_seccomp_bpf_filter(#[case] gauntlet: Gauntlet) -> Result<()> {
             )
         });
 
-    // close_range should be traced (Syscall entry triggered)
-    close_range
+    // fstat should be traced (Syscall entry triggered)
+    fstat
         .clone()
         .bpf_off()
         .ok()
-        .stdout(|o| o.contains("close_range(100, 110, 0) ="))
+        .stdout(|o| o.contains("fstat(/dev/null) ok:"))
         .log(|check| {
             check
-                .contains("close_range")
-                .validate("no SECCOMP_EVENT for close_range without filter", |line| {
+                .contains("fstat")
+                .validate("no SECCOMP_EVENT for fstat without filter", |line| {
                     !(line.contains("seccomp event") || line.contains("SeccompStop"))
                 })
         });
@@ -3285,12 +3331,13 @@ fn test_seccomp_bpf_filter(#[case] gauntlet: Gauntlet) -> Result<()> {
         )
     });
 
-    // close_range should arrive via SECCOMP_EVENT
-    close_range.ok()
-        .stdout(|o| o.contains("close_range(100, 110, 0) ="))
+    // fstat should arrive via SECCOMP_EVENT
+    fstat
+        .ok()
+        .stdout(|o| o.contains("fstat(/dev/null) ok:"))
         .log(|check| {
             check
-                .contains("close_range")
+                .contains("fstat")
                 .contains("seccomp")
                 .validate(
                     "no BUG warning: entry handler must not run for traced syscall when seccomp is active",
@@ -3353,6 +3400,9 @@ fn get_host_uname() -> Vec<String> {
 
 #[apply(gauntlet_test)]
 fn test_close_range_error_isolation(#[case] gauntlet: Gauntlet) -> Result<()> {
+    if !guest_supports_close_range() {
+        return Ok(()); // kernel < 5.9: close_range returns ENOSYS
+    }
     let gauntlet = gauntlet.with_basic_tmp_overlay_mount("/work", |overlay| {
         write(overlay.lower("keep_me.txt"), "data\n")?;
         Ok(())

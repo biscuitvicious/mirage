@@ -212,6 +212,18 @@ if [[ "$benchmark_test" == "true" ]]; then
 fi
 
 
+# 4. Android e2e against connected devices (dual-arch, parallel). The helper
+# runs one cargo invocation per architecture, each fanning out to all devices
+# whose ABI matches. It skips gracefully (exit 0) when adb is missing on the
+# target host or no online device matches any target ABI, so pre-commit stays
+# green on machines that never test on Android.
+if [[ "$pre_commit" == "true" ]]; then
+    echo
+    echo "-----{ ANDROID E2E (CONNECTED DEVICES, PARALLEL DUAL-ARCH) }-----"
+    scripts/android-test-all
+fi
+
+
 # All clear!
 echo
 echo "-----{ DONE: ALL CLEAR! }-----"

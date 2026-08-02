@@ -55,7 +55,9 @@ For scripts (files with a `#!` shebang), Mirage must resolve the interpreter
 through the VFS overlay, so it needs the file contents as a real path. Mirage
 uses `pidfd_open(2)` + `pidfd_getfd(2)` to safely duplicate the tracee's FD
 into the tracer's address space without opening the `/proc` path directly.
-Requires Linux 5.6+ (hence the minimum kernel requirement in `README.md`).
+Requires Linux 5.6+. On older kernels Mirage falls back to Tier 3 below, so
+script execution still works — the full e2e suite passes on kernel 5.4
+(Android 11). See `README.md`.
 
 ### Tier 3: `readlink(2)` fallback
 If `pidfd_getfd` fails (e.g. on older kernels), Mirage falls back to

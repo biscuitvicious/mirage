@@ -11,7 +11,7 @@
 - [x] **Phase 1: Env-safe builder initialization (Zero `std::env` at run time)** — Snapshot `std::env::current_dir()` and `env::vars_os()` during `Mirage::new()`/`BootstrapOptions` builder construction on the calling thread. Replace `MIRAGE_SECCOMP` env lookup with an explicit `BootstrapOptions.seccomp: bool` parameter (defaulting to `true`), a `.seccomp(bool)` builder method on `Mirage`, and a `--no-seccomp` Clap CLI flag in `app.rs`. Perform ZERO `std::env` calls inside `Bootstrap::run()`, eliminating the `ENV_LOCK` deadlock hazard for multithreaded embedders.
 - [x] **Phase 2: Migrate Gauntlet Mount types to tracer `Mount`** — Refactor Gauntlet's mount representation (`gauntlet::mount::Mount`) to directly wrap or use `mirage::vfs::Mount`, eliminating redundant conversion logic while preserving and enhancing test-specific ergonomics (inspectors, overlay helpers, root jail builders). Completely purged `MountMode` in favor of `impl Into<Option<AccessMode>>`.
 - [x] **Phase 3: `posix_spawn` migration** — Replace raw `fork()` in `bootstrap.rs` with `posix_spawn` + an ELF `.init_array` trampoline (`__mirage_trampoline__`) that installs seccomp and execs the guest from the child. Eliminates `fork()` entirely in multithreaded embedder processes and enables direct in-process `Mirage::run` embedding.
-- [ ] **Phase 4: Android validation of `posix_spawn` (x86_64 Android emulator)** — Boot an x86_64 Android emulator (Android SDK `emulator` + system image); build/run the mirage binaries for `x86_64-linux-android`; validate the `posix_spawn` + `.init_array` trampoline bootstrap (seccomp/ptrace interplay, `posix_spawn_file_actions` fd wiring) on the Android kernel without `fork()`; run the gauntlet e2e suite or a subset on the emulator; account for Termux path-rewriting pitfalls (see `test-harness/gauntlet/src/scout.rs`).
+- [x] **Phase 4: Android validation of `posix_spawn` (Android 11 & 15 emulators)** — Boot x86_64 Android emulators (API 35 / Android 15, kernel 6.6; API 30 / Android 11, kernel 5.4); build/run the mirage binaries for `x86_64-linux-android`; validate the `posix_spawn` + `.init_array` trampoline bootstrap (seccomp/ptrace interplay, `posix_spawn_file_actions` fd wiring) on the Android kernel without `fork()`; run the full gauntlet e2e suite on both emulators (608/608 each); drop the documented minimum to **Android 11 (API 30, kernel 5.4)**, gating kernel-gated syscall tests (`close_range` 5.9+, `openat2` 5.6+) via uname-based detection.
 - [ ] **Phase 5: `Stdio` redirection** — `Stdio { Inherit, Null, Piped }` enum, `.stdin/.stdout/.stderr()` builder methods, child-side fd wiring via `posix_spawn_file_actions_t`. `quiet()` becomes sugar for all-`Null`. No concurrency changes.
 - [ ] **Phase 6: `start()` + `Child` handle** — run the hypervisor on a background thread; `Child::wait()`/`exit_code()`; `run()` becomes `start()` + `wait()`. Verify `Hypervisor: Send`. This is the enabler for everything after.
 - [ ] **Phase 7: Output capture + logging** — `Child::output()` returns captured stdout/stderr + exit code (reader threads drain pipes while the hypervisor thread runs — no pipe-buffer deadlock). Optional line-streaming/logging hook.
@@ -92,20 +92,33 @@ Phases 1–8 are incremental and each one lands value on its own. Phase 4 valida
 
 ---
 
-### Phase 4: Android validation of `posix_spawn` (x86_64 Android emulator)
+### Phase 4: Android validation of `posix_spawn` (Android 11 & 15 emulators)
 
-**Goal:** prove the Phase 3 spawn path (`posix_spawn` + ELF `.init_array` trampoline, no `fork()`) works on a real Android kernel before layering more API on top of it.
+**Goal:** prove the Phase 3 spawn path (`posix_spawn` + ELF `.init_array` trampoline, no `fork()`) works on real Android kernels and lower the documented minimum to Android 11.
 
-1. **Emulator setup:** boot an x86_64 Android system image with the Android SDK `emulator` (`avdmanager create avd` + `emulator -avd <name> -no-window`). The x86_64 image (not arm64) keeps the build/run/target tuple aligned for `--target x86_64-linux-android` and avoids the emulator's ARM translation layer, which would mask real ptrace/seccomp behavior.
-2. **Build for Android:** `cargo build --target x86_64-linux-android` for the mirage binary, the gauntlet harness, and the `scout` probe binary; push via `adb push` (reuse the `DEV_WORKFLOW.md` SSH→adb pipeline, pointing `MIRAGE_DEVICE_SERIAL` at the emulator).
-3. **Validate the spawn path on Android:**
-   - Guest boot via `posix_spawn` + `.init_array` trampoline — confirm seccomp filter install and the guest exec run under the Android kernel with no `fork()` (the trampoline's host-path re-exec must not leak into the hypervisor — the `is_trampoline_exec` skip).
-   - Confirm `PTRACE_SEIZE`/`TRACESYSGOOD`/`TRACEEXEC` events and `posix_spawn_file_actions` fd wiring behave on Android's kernel; check `prctl(PR_SET_NO_NEW_PRIVS)` under seccomp for conflicts with Android's default (user-space) seccomp filter.
-   - Run the gauntlet e2e suite (or the `test_bootstrap_*` + core subset) on the emulator via the Android e2e flow in `DEV_WORKFLOW.md`.
-4. **Termux path-rewriting pitfalls:** Android/Termux remaps the on-disk layout (`/data/data/com.termux/files/...`); the gauntlet `scout` binary already carries a Termux-compatibility note (mount point `/.mirage/bin/scout`, see `test-harness/gauntlet/src/scout.rs`) — confirm bind-mount paths and the root jail resolve correctly under the emulator's filesystem, where `/` may be the `-writable-system` ramdisk.
-5. **Also verify:** the in-process `Mirage::run` embedding path on Android (`fork()` exists nowhere in the release binary — grep-verify).
+**Landed:**
 
-**Deliverable:** `posix_spawn` + trampoline bootstrap validated end-to-end on an x86_64 Android emulator; Android e2e instructions recorded (flag any x86_64-emulator-specific test plumbing needed).
+1. **Emulators:** x86_64 AVDs for API 35 (`mirage_api35`, Android 15, kernel 6.6.30) and API 30 (`mirage_api30`, Android 11, kernel 5.4.86). Launched headless with `-no-window -gpu swiftshader_indirect -no-snapshot`. On API 35, SELinux must be permissive (`sudo setenforce 0`) for the trampoline's exec; API 30 tolerates enforcing.
+2. **Toolchain:** both `x86_64-linux-android` and `aarch64-linux-android` targets build via the NDK (`CARGO_TARGET_*_LINUX_ANDROID_LINKER` pointing at `<ndk>/toolchains/llvm/prebuilt/linux-x86_64/bin/<triple>35-clang`). `cargo build -p mirage` for the android target is delegated to the runner (`build_missing_binaries`).
+3. **Remote-test-template root cause found:** `--cfg 'remote_exec="adb"'` is a **valued** cfg — the bare `#[cfg(remote_exec)]` gates in `fixtures.rs` never matched it, so the alpine test template was never selected on Android. All five gates now use `remote_exec = "adb"`; `gauntlet/build.rs` declares `cargo::rustc-check-cfg=cfg(remote_exec, values("adb"))` to keep both host and Android builds warning-free.
+4. **Runner rewrite (`scripts/android-test-runner`):**
+   - Device staging moved to `/data/local/tmp/mirage-test` (`/tmp` is read-only on Android 11).
+   - Auto-detects **all** online devices whose ABI matches the target arch (`ro.product.cpu.abi`/`abilist`), runs the suite against them **in parallel**, failing if any device fails. `MIRAGE_DEVICE_SERIAL` still pins a single device. No-ABI-match is now a clear error (previously a wrong-arch fallback).
+   - Per-device preserved-temp-dir sync back to `tests/tmp/android-<serial>-<ts>/`.
+   - New `scripts/android-test-all` runs both `x86_64-linux-android` and `aarch64-linux-android` **in parallel**, skipping architectures with no matching device and skipping entirely (exit 0) when `adb` is missing on the target host — wired into `scripts/check-all-the-things --pre-commit` as the final step.
+5. **Kernel-gated test gating:** Android 11's 5.4 kernel lacks `close_range` (5.9+) and `openat2` (5.6+) → ENOSYS. `tests/e2e_gauntlet.rs` probes the guest kernel once per process (`guest_kernel_release()` parsed from `get_host_uname()`, padded to `[major, minor, patch]`) and early-returns from those tests on old kernels. `test_seccomp_bpf_filter` was refactored to probe with `fstat` (universally available) instead of `close_range` — only tests *about* those syscalls use them.
+6. **Portability fixes:** `test_mkdir_transparent_fallback` no longer touches the host `/tmp` (read-only on Android 11) — it uses `with_tmp_bind_mount("/hosttmp")` under the harness temp root.
+
+**Results (all green):**
+
+| Target | Result |
+|--------|--------|
+| Host (x86_64-gnu, kernel 7.1) | **1052/1052** |
+| Android 11 / API 30 / kernel 5.4.86 | **608/608** (close_range/openat2 skipped) |
+| Android 15 / API 35 / kernel 6.6.30 | **608/608** |
+| Dual-device parallel (both emulators, one arch) | **608/608 each** |
+
+Minimum supported platform dropped from **Android 12 (API 31, kernel 5.10+)** to **Android 11 (API 30, kernel 5.4)**. Remote host (SSH → adb) mode re-verified with `MIRAGE_REMOTE_HOST=<adb-host>` (passwordless localhost SSH).
 
 ---
 

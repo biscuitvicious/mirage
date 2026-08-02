@@ -97,7 +97,7 @@ macro_rules! define_gauntlet_env {
 /// execution backends with seccomp enabled, plus 1 `host_overlay` with seccomp
 /// disabled).
 ///
-/// Remote builds (`cfg(remote_exec)`): generates 4 alpine-only variants
+/// Remote builds (`cfg(remote_exec = "adb")`): generates 4 alpine-only variants
 /// since host mounts are not available on Android.
 ///
 /// # Usage
@@ -109,7 +109,7 @@ macro_rules! define_gauntlet_env {
 /// #[apply(gauntlet_test)]
 /// fn test_foo(#[case] gauntlet: Gauntlet) { ... }
 /// ```
-#[cfg(not(remote_exec))]
+#[cfg(not(remote_exec = "adb"))]
 #[macro_export]
 macro_rules! define_gauntlet_test_template {
     () => {
@@ -126,7 +126,7 @@ macro_rules! define_gauntlet_test_template {
     };
 }
 
-#[cfg(remote_exec)]
+#[cfg(remote_exec = "adb")]
 #[macro_export]
 macro_rules! define_gauntlet_test_template {
     () => {
@@ -144,7 +144,7 @@ macro_rules! define_gauntlet_test_template {
 /// seccomp enabled). For tests that assert CLI-facing behavior (arg parsing,
 /// `-w` workdir resolution, `--uid`/`--gid` flag handling) where the library
 /// backend has no equivalent surface.
-#[cfg(not(remote_exec))]
+#[cfg(not(remote_exec = "adb"))]
 #[macro_export]
 macro_rules! define_gauntlet_bin_test_template {
     () => {
@@ -160,7 +160,7 @@ macro_rules! define_gauntlet_bin_test_template {
 /// Library-backend-only variant of `gauntlet_test` (3 mount strategies,
 /// seccomp enabled). For tests that assert library-API behavior
 /// (`ExitStatus` code-vs-signal, mount construction, embeddability).
-#[cfg(not(remote_exec))]
+#[cfg(not(remote_exec = "adb"))]
 #[macro_export]
 macro_rules! define_gauntlet_lib_test_template {
     () => {
