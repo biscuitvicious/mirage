@@ -11,12 +11,12 @@ unexpected_cfgs = { level = "warn", check-cfg = ['cfg(remote_exec)'] }
 mirage = { path = "../../" }
 util = { path = "../../util" }
 scout = { path = "../scout" }
-anyhow = "1.0.102"
+anyhow = "1.0.104"
 regex = "1"
 tempfile = "3.27"
 libc = "0.2"
 time-format = "1.2.2"
 duct = "1"
 os_pipe = "1.2.3"
-nix = "0.31.2"
+nix = "0.31.3"
 flate2 = "1"

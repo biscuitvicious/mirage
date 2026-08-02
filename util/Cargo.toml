@@ -5,11 +5,11 @@ edition = "2024"
 publish = false
 
 [dependencies]
-anyhow = "1.0.102"
-shlex = "1"
+anyhow = "1.0.104"
+shlex = "2"
 unicode-segmentation = "1"
-thiserror = "2.0.18"
-nix = "0.31.2"
+thiserror = "2.0.19"
+nix = "0.31.3"
 flate2 = "1"
 libc = "0.2"
 
