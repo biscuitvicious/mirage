@@ -6,7 +6,8 @@ Status: **complete** · Owner: mirage
 
 > [!IMPORTANT]
 > **SUPERSEDED — the `librunner` helper mechanism described below no longer
-> exists.** The Phase 3 `posix_spawn` migration (see `PROCESS_API_AND_IPC.md`)
+> exists.** The Phase 3 `posix_spawn` migration (see
+> [`plan/done/SPAWN_EMBEDDABILITY.md`](done/SPAWN_EMBEDDABILITY.md))
 > eliminated `fork()` and enabled **direct in-process embedding**: the gauntlet
 > `Execution::Library` backend now calls `mirage::Mirage::run(...)` in the test
 > thread itself, with stdio wired through `posix_spawn_file_actions`
@@ -81,7 +82,7 @@ Rationale:
 
 Notes/limitations to record in the plan:
 - `librunner` is a product-shipped binary (`cargo build` builds it) whose only consumer is the test harness. This is acceptable — it doubles as a runnable embeddability example — but its existence must be documented in `AGENTS.md`.
-- True *in-thread* `Mirage::run` (no wrapper process, `Mirage::output()` capture) is a later upgrade gated on `PROCESS_API_AND_IPC.md` Phases 1-2 (`start()` + `Child` + stdio) — see Phase 6.
+- True *in-thread* `Mirage::run` (no wrapper process, `Mirage::output()` capture) is a later upgrade gated on `PROCESS_API_AND_IPC.md` Phases 5-6 (`Stdio` + `start()`/`Child`).
 
 ### 3.3 Mount conversion
 
@@ -148,7 +149,7 @@ Result: a typical test drops from **10 → 6 runs** while gaining library covera
 3. **Parity validation** — pick a representative subset (CoW workflow, whiteout, threading, exit-status) and run each under both backends against identical assertions; fix any library-path divergence. Verify stdin/inherited-FD tests pass in lib mode.
 4. **Matrix reduction** — rewrite `define_gauntlet_test_template!` to the 6-variant set; add `gauntlet_bin_test`, `gauntlet_lib_test` templates; migrate `tests/e2e_*.rs` per §4's rule of thumb; `alpine_test` becomes 3 variants with the single seccomp-off `alpine_overlay`.
 5. **Suite validation** — run full suite both backends; confirm variant counts (6/3/3/3) and zero tests silently lost coverage; `./scripts/check-all-the-things --pre-commit`; CI (clippy/fmt 4 targets, unit tests 3 targets — note e2e is x86_64-only).
-6. **Stretch: true in-process mode** — after `PROCESS_API_AND_IPC.md` Phases 1-2 (`start()` + `Child` + stdio fields), add `Execution::InProcess` calling `Mirage` in the test thread with capture via stdio fields; gives concurrency/embedding stress beyond librunner.
+6. **Stretch: true in-process mode** — after `PROCESS_API_AND_IPC.md` Phases 5-6 (`Stdio` + `start()`/`Child` fields), add `Execution::InProcess` calling `Mirage` in the test thread with capture via stdio fields; gives concurrency/embedding stress beyond librunner.
 
 ## 7. Docs to Update
 
