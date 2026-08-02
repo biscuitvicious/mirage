@@ -71,7 +71,6 @@ pub struct GauntletEnv {
     pub base_dir: BaseDir,
     pub tmp_dir: PathBuf,
     pub mirage_cmd_path: PathBuf,
-    pub librunner_cmd_path: PathBuf,
     pub scout: Scout,
     pub alpine: Alpine,
     pub source_filename: String,
@@ -112,6 +111,11 @@ impl GauntletEnv {
     }
 
     fn print_capture_stats_summary(&self) {
+        // Opt-in via GAUNTLET_CAPTURE_SUMMARY=1 to keep normal test output quiet.
+        if env::var("GAUNTLET_CAPTURE_SUMMARY").as_deref() != Ok("1") {
+            return;
+        }
+
         let stats = self.stats_registry.lock().unwrap();
         if stats.is_empty() {
             return;
@@ -1103,7 +1107,6 @@ mod tests {
             base_dir: BaseDir::new(&tmp),
             tmp_dir: tmp.clone(),
             mirage_cmd_path: "/usr/bin/echo".into(),
-            librunner_cmd_path: "/usr/bin/echo".into(),
             scout: Scout::new("/tmp/scout"),
             alpine: Alpine::new(alpine::ALPINE_TAR_PATH, &tmp),
             source_filename: "test".to_string(),

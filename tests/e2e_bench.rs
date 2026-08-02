@@ -42,6 +42,7 @@ echo "tar_stress: $N parallel roundtrips OK ($FILES_A files each)" >&2
         .with_bind_mount(TAR_GUEST_PATH, alpine_tar, AccessMode::ReadOnly)
         .runner()
         .scout(["-t", "2", "-s", &script])
+        .bench_echo()
         .ok();
 
     Ok(())
@@ -50,13 +51,21 @@ echo "tar_stress: $N parallel roundtrips OK ($FILES_A files each)" >&2
 #[apply(gauntlet_test)]
 #[ignore = "benchmark"]
 fn test_io_loop_read_close(#[case] gauntlet: Gauntlet) -> Result<()> {
-    gauntlet
+    let runner = gauntlet
         .with_tmp_bind_mount("/work", None, |bind| {
             write(bind.join("payload.bin"), vec![0u8; 1024 * 1024])?;
             Ok(())
         })
-        .runner()
-        .scout("io_loop /work/payload.bin 500 4096".args())
+        .runner();
+
+    // With seccomp off every syscall is ptrace-intercepted, so the io_loop's
+    // read/close pairs cost ~10x more tracer stops. Scale iterations down
+    // 1/10 to keep the bpf_off variant from taking ~80s.
+    let iterations = if runner.seccomp { 500 } else { 50 };
+
+    runner
+        .scout(format!("io_loop /work/payload.bin {iterations} 4096").args())
+        .bench_echo()
         .ok();
 
     Ok(())
@@ -78,6 +87,7 @@ fn test_mixed_io_and_nop(#[case] gauntlet: Gauntlet) -> Result<()> {
             "-r",
             "io_loop /work/payload.bin 200 8192",
         ])
+        .bench_echo()
         .ok();
 
     Ok(())

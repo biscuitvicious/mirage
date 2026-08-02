@@ -35,7 +35,7 @@ use super::{
     thread::TracedThread,
     vfs::{VFS, VfsRef},
 };
-use linux::ptrace::{WaitStatus, wait};
+use linux::ptrace::WaitStatus;
 
 // ==========================================
 // Hypervisor
@@ -116,7 +116,7 @@ impl Hypervisor {
             let _ = span.enter();
 
             let wait_start = Instant::now();
-            let wait_status = match wait() {
+            let wait_status = match self.wait_next() {
                 Ok(s) => s,
                 Err(nix::Error::ECHILD) => {
                     debug!("No children left (ECHILD). Exiting.");
@@ -168,6 +168,39 @@ impl Hypervisor {
         Ok(std::process::ExitStatus::from_raw(
             self.root_exit_status.unwrap_or(0) as i32,
         ))
+    }
+
+    fn wait_next(&self) -> Result<WaitStatus, nix::errno::Errno> {
+        use nix::sys::wait::WaitPidFlag;
+
+        if self.threads.len() == 1 && self.pending_children.is_empty() {
+            let pid = *self.threads.keys().next().unwrap();
+            return linux::ptrace::waitpid(pid, Some(WaitPidFlag::__WALL));
+        }
+
+        loop {
+            if self.threads.is_empty() && self.pending_children.is_empty() {
+                return Err(nix::errno::Errno::ECHILD);
+            }
+
+            let pids: Vec<Pid> = self
+                .threads
+                .keys()
+                .copied()
+                .chain(self.pending_children.iter().copied())
+                .collect();
+
+            for pid in pids {
+                match linux::ptrace::waitpid(pid, Some(WaitPidFlag::WNOHANG | WaitPidFlag::__WALL))
+                {
+                    Ok(WaitStatus::StillAlive) => continue,
+                    Ok(status) => return Ok(status),
+                    Err(nix::errno::Errno::ECHILD) => continue,
+                    Err(e) => return Err(e),
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_micros(200));
+        }
     }
 
     #[instrument(level = Level::DEBUG, skip(self, status), err)]
@@ -311,7 +344,6 @@ impl Hypervisor {
                 match event_raw_id {
                     libc::PTRACE_EVENT_EXEC => {
                         handle::execve::exec_event_stop(thread, threads)?;
-
                         Ok(ThreadAction::Resume)
                     }
                     libc::PTRACE_EVENT_EXIT => {

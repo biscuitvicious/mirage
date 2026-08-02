@@ -3,7 +3,7 @@ use std::{
     env,
     iter::chain,
     net::{TcpListener, TcpStream},
-    os::unix::process::ExitStatusExt,
+    os::unix::io::IntoRawFd,
     path::PathBuf,
     sync::mpsc,
     thread,
@@ -46,7 +46,6 @@ pub enum Execution {
 pub struct Command {
     run_file_base_path: PathBuf,
     mirage_cmd_path: PathBuf,
-    librunner_cmd_path: PathBuf,
     execution: Execution,
     seccomp: bool,
     gauntlet_mounts: Vec<Mount>,
@@ -63,6 +62,7 @@ pub struct Command {
     context_store: GauntletTemp,
     timeout: Option<Duration>,
     stdin_path: Option<PathBuf>,
+    bench_echo: bool,
 }
 
 /// The outcome of executing a command.
@@ -91,7 +91,6 @@ impl Command {
         Self {
             run_file_base_path: gauntlet.tmp.run_file_base_path(),
             mirage_cmd_path: gauntlet.env.mirage_cmd_path.clone(),
-            librunner_cmd_path: gauntlet.env.librunner_cmd_path.clone(),
             execution: gauntlet.execution,
             seccomp: gauntlet.seccomp,
             gauntlet_mounts: gauntlet.mounts.clone(),
@@ -108,6 +107,7 @@ impl Command {
             context_store: gauntlet.tmp.clone(),
             timeout: None,
             stdin_path: None,
+            bench_echo: false,
         }
     }
 
@@ -213,6 +213,14 @@ impl Command {
         self
     }
 
+    /// Echo the tracer's `[bench]` stats lines to the console (stderr) as they
+    /// stream over the log channel. Intended for the benchmark suite
+    /// (`e2e_bench.rs`); off by default so routine e2e runs stay quiet.
+    pub fn bench_echo(mut self) -> Self {
+        self.bench_echo = true;
+        self
+    }
+
     /// Sets the file to use as the spawned mirage process's stdin (fd 0).
     ///
     /// This is opened by the host *before* mirage forks, letting tests
@@ -290,6 +298,7 @@ impl Command {
 
         // Initialize output and log capture session
         let mut session = CaptureSession::new(&self.run_file_base_path);
+        session.set_bench_echo(self.bench_echo);
         let env_vars = self.build_env_vars(session.log_port());
 
         let (status, out_data, err_data, log_data, timed_out) = match self.execution {
@@ -317,33 +326,78 @@ impl Command {
                 (status, out_data, err_data, log_data, timed_out)
             }
             Execution::Library => {
-                let args = self.build_args();
-                let bin = self.librunner_cmd_path.clone();
-                let status_out = self.run_file_base_path.with_added_extension("status");
-                let _ = std::fs::remove_file(&status_out);
+                // Open the stdin file (or /dev/null) and get raw pipe write FDs
+                // for stdout/stderr. These are passed to Mirage via the
+                // stdin_fd/stdout_fd/stderr_fd builder methods, which wire them
+                // into posix_spawn_file_actions so redirection happens inside
+                // the child only — no parent FD mutation, no deadlocks with
+                // cargo's test infrastructure.
+                let stdin_raw_fd = match &self.stdin_path {
+                    Some(path) => {
+                        use std::os::unix::fs::OpenOptionsExt;
+                        std::fs::OpenOptions::new()
+                            .read(true)
+                            .custom_flags(libc::O_CLOEXEC)
+                            .open(path)
+                            .map(|f| {
+                                use std::os::unix::io::IntoRawFd;
+                                f.into_raw_fd()
+                            })
+                            .ok()
+                    }
+                    None => None,
+                };
+                let stdout_raw_fd = session.take_stdout_write().into_raw_fd();
+                let stderr_raw_fd = session.take_stderr_write().into_raw_fd();
 
-                let mut lib_env = env_vars.clone();
-                lib_env.insert(
-                    MIRAGE_STATUS_OUT.to_string(),
-                    status_out.display().to_string(),
-                );
+                session.start_forwarding();
 
-                let (cmd_handle, timed_out) =
-                    self.spawn_and_pump(&bin, args, lib_env, &mut session);
+                let mut mirage = mirage::Mirage::new()
+                    .mounts(merged_mounts.clone())
+                    .seccomp(self.seccomp)
+                    .stdout_fd(stdout_raw_fd)
+                    .stderr_fd(stderr_raw_fd);
+                if let Some(fd) = stdin_raw_fd {
+                    mirage = mirage.stdin_fd(fd);
+                }
+                if let Some(wd) = self.workdir.as_ref().or(self.gauntlet_workdir.as_ref()) {
+                    mirage = mirage.workdir(wd);
+                }
+                if let Some(uid) = self.uid {
+                    mirage = mirage.uid(uid);
+                }
+                if let Some(gid) = self.gid {
+                    mirage = mirage.gid(gid);
+                }
+                for (k, v) in &env_vars {
+                    mirage = mirage.env(format!("{k}={v}"));
+                }
 
-                let output = cmd_handle
-                    .wait()
-                    .with_context(|| format!("Failed to wait for {}", bin.display()))
-                    .unwrap();
+                let exit_res = mirage.run(&self.program, &self.args);
 
-                let status = if timed_out {
-                    CommandStatus::Timeout(self.resolve_timeout())
-                } else {
-                    Self::read_librunner_status(&status_out, output)
+                // Signal the log forward thread to stop: it blocks in
+                // listener.accept() and never exits on its own when the guest
+                // connects via TCP and then disconnects — it only exits on
+                // shutdown signal or when the accept loop drains. Without this
+                // signal, session.finish() deadlocks joining the copy_log thread.
+                session.shutdown_log();
+
+                // The pipe write-ends were consumed (closed) inside
+                // posix_spawn dispatch, so the tee threads will have seen EOF
+                // and drained. finish() just joins them.
+                let status = match exit_res {
+                    Ok(exit_status) => {
+                        if let Some(code) = exit_status.code() {
+                            CommandStatus::Exit(code)
+                        } else {
+                            CommandStatus::Signal
+                        }
+                    }
+                    Err(e) => panic!("Mirage::run failed in Execution::Library: {e:?}"),
                 };
 
-                let (out_data, err_data, log_data) = session.finish(timed_out);
-                (status, out_data, err_data, log_data, timed_out)
+                let (out_data, err_data, log_data) = session.finish(false);
+                (status, out_data, err_data, log_data, false)
             }
         };
 
@@ -407,30 +461,6 @@ impl Command {
         let timeout = self.resolve_timeout();
         let timed_out = session.pump(&mut cmd_handle, timeout);
         (cmd_handle, timed_out)
-    }
-
-    /// Maps a library-mode run to a `CommandStatus` from the raw wait status
-    /// `librunner` wrote to `status_out` (little-endian u32), giving true
-    /// code-vs-signal fidelity. Falls back to librunner's own exit status when
-    /// the file is missing (e.g. librunner was SIGKILLed by the timeout path
-    /// before it could report).
-    fn read_librunner_status(
-        status_out: &std::path::Path,
-        output: &std::process::Output,
-    ) -> CommandStatus {
-        if let Ok(bytes) = std::fs::read(status_out)
-            && let Ok(raw) = <[u8; 4]>::try_from(bytes.as_slice())
-        {
-            let st = std::process::ExitStatus::from_raw(u32::from_le_bytes(raw) as i32);
-            return match st.code() {
-                Some(code) => CommandStatus::Exit(code),
-                None => CommandStatus::Signal,
-            };
-        }
-        match output.status.code() {
-            Some(code) => CommandStatus::Exit(code),
-            None => CommandStatus::Signal,
-        }
     }
 
     fn build_args(&self) -> Vec<String> {
@@ -507,13 +537,10 @@ const DEFAULT_RUST_LOG: &str = "info";
 const MIRAGE_LOG_FILE: &str = "MIRAGE_LOG_FILE";
 const MIRAGE_SECCOMP: &str = "MIRAGE_SECCOMP";
 const RUST_BACKTRACE: &str = "RUST_BACKTRACE";
-const MIRAGE_STATUS_OUT: &str = "MIRAGE_STATUS_OUT";
 
 /// The child process supervised by `CaptureSession::pump` is always a spawned
-/// binary (the mirage CLI, or the single-threaded `librunner` embedder helper)
-/// driven through duct — both execution backends share one supervision path.
-
-/// Manages stdout/stderr/log setup, background forwarding, timeout-based
+/// binary driven through duct — both execution backends share one supervision
+/// path. Manages stdout/stderr/log setup, background forwarding, timeout-based
 /// process termination, and capture completion.
 struct CaptureSession {
     out_cap: SharedCapture,
@@ -534,6 +561,9 @@ struct CaptureSession {
     tee_out: Option<thread::JoinHandle<anyhow::Result<SharedCapture>>>,
     tee_err: Option<thread::JoinHandle<anyhow::Result<SharedCapture>>>,
     copy_log: Option<thread::JoinHandle<anyhow::Result<SharedCapture>>>,
+
+    /// Echo `[bench]` stats lines from the log stream to the console.
+    bench_echo: bool,
 }
 
 impl CaptureSession {
@@ -581,11 +611,30 @@ impl CaptureSession {
             tee_out: None,
             tee_err: None,
             copy_log: None,
+            bench_echo: false,
         }
+    }
+
+    pub fn set_bench_echo(&mut self, bench_echo: bool) {
+        self.bench_echo = bench_echo;
     }
 
     pub fn log_port(&self) -> u16 {
         self.log_port
+    }
+
+    /// Signal the log forward thread to stop waiting for a TCP connection.
+    /// Must be called in Library execution mode after `Mirage::run` returns,
+    /// because the log thread blocks on `listener.accept()` indefinitely and
+    /// only exits when either a connection drains or this shutdown signal
+    /// fires.
+    pub fn shutdown_log(&self) {
+        if let Some(tx) = &self.log_shutdown_tx {
+            let _ = tx.send(());
+        }
+        // Poke the listener with a dummy connection so the accept() call
+        // unblocks immediately even if the nonblocking poll hasn't fired yet.
+        let _ = std::net::TcpStream::connect(format!("127.0.0.1:{}", self.log_port));
     }
 
     pub fn take_stdout_write(&mut self) -> PipeWriter {
@@ -643,13 +692,15 @@ impl CaptureSession {
                 break;
             }
             match rx.recv_timeout(Duration::from_millis(100)) {
-                Ok((stream_type, data)) => Self::print_stream_data(stream_type, &data),
+                Ok((stream_type, data)) => {
+                    Self::print_stream_data(self.bench_echo, stream_type, &data)
+                }
                 Err(mpsc::RecvTimeoutError::Timeout) => {
                     if handle.try_wait().ok().flatten().is_some() {
                         while let Ok((stream_type, data)) =
                             rx.recv_timeout(Duration::from_millis(100))
                         {
-                            Self::print_stream_data(stream_type, &data);
+                            Self::print_stream_data(self.bench_echo, stream_type, &data);
                         }
                         break;
                     }
@@ -677,12 +728,15 @@ impl CaptureSession {
         timed_out
     }
 
-    fn print_stream_data(stream_type: StreamType, data: &[u8]) {
+    fn print_stream_data(bench_echo: bool, stream_type: StreamType, data: &[u8]) {
         let text = String::from_utf8_lossy(data);
         match stream_type {
             StreamType::Stdout => print!("{}", text),
             StreamType::Stderr => eprint!("{}", text),
             StreamType::Log => {
+                if !bench_echo {
+                    return;
+                }
                 for line in text.lines() {
                     if line.contains("[bench] ") {
                         eprintln!("{}", line);
@@ -694,16 +748,18 @@ impl CaptureSession {
 
     pub fn finish(mut self, timed_out: bool) -> (CaptureData, CaptureData, CaptureData) {
         if !timed_out {
-            let tee_out = self.tee_out.take().expect("tee_out already taken");
-            let tee_err = self.tee_err.take().expect("tee_err already taken");
-            let copy_log = self.copy_log.take().expect("copy_log already taken");
-
-            let _ = tee_out.join().expect("stdout tee thread panicked").unwrap();
-            let _ = tee_err.join().expect("stderr tee thread panicked").unwrap();
-            let _ = copy_log
-                .join()
-                .expect("log forward thread panicked")
-                .unwrap();
+            if let Some(tee_out) = self.tee_out.take() {
+                let _ = tee_out.join().expect("stdout tee thread panicked").unwrap();
+            }
+            if let Some(tee_err) = self.tee_err.take() {
+                let _ = tee_err.join().expect("stderr tee thread panicked").unwrap();
+            }
+            if let Some(copy_log) = self.copy_log.take() {
+                let _ = copy_log
+                    .join()
+                    .expect("log forward thread panicked")
+                    .unwrap();
+            }
         }
 
         let out_data = self.out_cap.into_data().expect("stdout capture into data");

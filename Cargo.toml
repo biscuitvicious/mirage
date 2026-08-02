@@ -10,13 +10,6 @@ members = [".", "linux", "util", "test-harness/gauntlet", "test-harness/scout"]
 build_targets = ["aarch64-linux-android"]
 min_sdk_version = 35
 
-# Single-threaded embedder helper used by the gauntlet e2e harness for its
-# `Execution::Library` backend: embeds the library (`Mirage::run`) from a
-# fresh process so the ptrace bootstrap can fork safely.
-[[bin]]
-name = "librunner"
-path = "src/bin/librunner.rs"
-
 [dependencies]
 linux = { path = "linux" }
 util = { path = "util" }

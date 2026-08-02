@@ -33,9 +33,6 @@ macro_rules! define_gauntlet_env {
                 let mirage_cmd: ::std::path::PathBuf = ::std::env::var("MIRAGE_BIN_PATH")
                     .unwrap_or_else(|_| env!("CARGO_BIN_EXE_mirage").into())
                     .into();
-                let librunner_cmd: ::std::path::PathBuf = ::std::env::var("MIRAGE_LIBRUNNER_PATH")
-                    .unwrap_or_else(|_| env!("CARGO_BIN_EXE_librunner").into())
-                    .into();
                 let scout_path: ::std::path::PathBuf = ::std::env::var("MIRAGE_SCOUT_PATH")
                     .unwrap_or_else(|_| {
                         let arch = ::std::env::consts::ARCH;
@@ -80,7 +77,6 @@ macro_rules! define_gauntlet_env {
                     base_dir: ::gauntlet::BaseDir::new(base_dir),
                     tmp_dir,
                     mirage_cmd_path: mirage_cmd,
-                    librunner_cmd_path: librunner_cmd,
                     scout: ::gauntlet::Scout::new(scout_path),
                     alpine: ::gauntlet::Alpine::new(alpine_tar, alpine_tmp),
                     source_filename,

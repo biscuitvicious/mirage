@@ -6,7 +6,7 @@
 
 | File | Focus |
 |------|-------|
-| `e2e_gauntlet.rs` | CoW, whiteout, rename, mount semantics, symlinks, permissions |
+| `e2e_gauntlet.rs` | CoW, whiteout, rename, mount semantics, symlinks, permissions, bootstrap hygiene (root-jail exec, inherited-fd) |
 | `e2e_stress.rs` | Deep nesting, batch ops, stress tests |
 | `e2e_threading.rs` | Multi-threaded fork/clone scenarios |
 | `e2e_real_world.rs` | Real-world scenario tests |
@@ -40,7 +40,7 @@ Each `#[apply(gauntlet_test)]` generates 7 cases (3 mounts × 2 execution backen
 3. `host_overlay` × `bin`/`lib` — overlay mount host root
 4. `host_overlay_bpf_off` — overlay mount host root with seccomp disabled
 
-The `lib` backend exercises the embedded library via the `librunner` helper binary (`Mirage::run`); `bin` runs the `mirage` CLI. `gauntlet_bin_test` (binary only) and `gauntlet_lib_test` (library only) provide 3-case templates for backend-specific assertions. Additional seccomp-disabled coverage lives in the `alpine_overlay_bpf_off` case of `alpine_test`.
+The `lib` backend exercises the embedded library in-process (`Mirage::run` in the test thread); `bin` runs the `mirage` CLI. `gauntlet_bin_test` (binary only) and `gauntlet_lib_test` (library only) provide 3-case templates for backend-specific assertions. Additional seccomp-disabled coverage lives in the `alpine_overlay_bpf_off` case of `alpine_test`.
 
 Alpine tests need rootfs at path in `Alpine::new()` (defaults to `/dev/shm`). Missing = skipped.
 
@@ -54,6 +54,26 @@ report.contains("text in either stream");
 report.capture.stdout.line();
 report.capture.stdout.single_match_single_capture(r"FD: (\d+)");
 ```
+
+## Bootstrap Hygiene Tests (`test_bootstrap_*`)
+
+Regression tests for the posix_spawn bootstrap, in the `Bootstrap hygiene` section
+at the end of `e2e_gauntlet.rs`:
+
+- `test_bootstrap_root_jail_exec_does_not_leak` — a `/` bind root jail (`root_jail()`
+  helper: empty tmp dir at `/` + `/proc`,`/dev`,`/sys` identity + scout bind at
+  `/.mirage/bin/scout`). If the trampoline's host-path exec ever reaches the
+  hypervisor it is rewritten into the jail → ENOENT. Guards the `is_trampoline_exec`
+  skip in the execve-wait loop.
+- `test_bootstrap_root_jail_rejects_host_path_command` — host path as guest command
+  fails cleanly at startup with `Startup failed at [Execve]` (error-pipe protocol).
+- `test_bootstrap_guest_execve_under_root_jail` — guest-initiated `exec` of the
+  bind-mounted scout resolves through VFS (execve-handler companion).
+- `test_bootstrap_no_inherited_pipe_fds` — guest fd table (`echo /proc/self/fd/*`)
+  must be identical across seccomp modes/backends and match a bare `/bin/sh`.
+  Guards the sync-pipe close in the common child path.
+
+To prove a test catches its bug, revert the corresponding fix and expect a failure.
 
 ## Commands
 

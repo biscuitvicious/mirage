@@ -83,6 +83,7 @@ MIRAGE_REMOTE_HOST=<adb-host> MIRAGE_DEVICE_SERIAL=192.0.2.1:5555 \
 | `MIRAGE_DEVICE_SERIAL` | Yes | From `adb devices` on that host |
 | `GAUNTLET_TIMEOUT_SECONDS` | No | Default 120. Bump for slow operations (npm install) |
 | `KEEP_GAUNTLET_TMP=1` | No | Preserve temp dirs for log inspection on success |
+| `GAUNTLET_CAPTURE_SUMMARY=1` | No | Print the end-of-run capture-size summary (suppressed by default) |
 
 ### Wireless debugging
 

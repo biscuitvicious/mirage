@@ -2,7 +2,18 @@
 
 > Run the full Gauntlet e2e suite against **both** execution backends — the CLI binary and the embedded library — while shrinking the current x10 variant matrix to a handful of combinations.
 
-Status: **in progress** · Owner: mirage · Depends on: none (standalone; dovetails with `PROCESS_API_AND_IPC.md` Phase 1/2 for a later true-in-process upgrade)
+Status: **complete** · Owner: mirage
+
+> [!IMPORTANT]
+> **SUPERSEDED — the `librunner` helper mechanism described below no longer
+> exists.** The Phase 3 `posix_spawn` migration (see `PROCESS_API_AND_IPC.md`)
+> eliminated `fork()` and enabled **direct in-process embedding**: the gauntlet
+> `Execution::Library` backend now calls `mirage::Mirage::run(...)` in the test
+> thread itself, with stdio wired through `posix_spawn_file_actions`
+> (`test-harness/gauntlet/src/command.rs`). `src/bin/librunner.rs`,
+> `MIRAGE_LIBRUNNER_PATH`, and the `$MIRAGE_STATUS_OUT` protocol were deleted.
+> This document is retained as a historical record of the original design and
+> its rationale; the shipped mechanism is documented in `AGENTS.md`.
 
 ## 1. Goal
 

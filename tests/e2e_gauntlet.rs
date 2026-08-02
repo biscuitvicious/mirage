@@ -4468,3 +4468,160 @@ sys.exit(1)
 
     Ok(())
 }
+
+// =============================================================================
+// Bootstrap hygiene regression tests
+// =============================================================================
+//
+// These encode two bootstrap bugs found during the Phase 3 posix_spawn
+// migration, plus the closely-related failure modes:
+//
+//   1. HOST-PATH EXEC LEAK. The parent's execve-wait loop used to break on the
+//      posix_spawn trampoline's OWN re-exec (`mirage-trampoline
+//      __mirage_trampoline__ <fd>`) instead of the guest command's exec. The
+//      trampoline's host-path execve then leaked into the hypervisor as a guest
+//      syscall and was rewritten through the VFS mount stack. Under a `/` bind
+//      root jail that rewrite maps the host path into the (empty) jail root →
+//      ENOENT, so the guest dies before its first instruction. Fixed by
+//      skipping trampoline execs via `is_trampoline_exec`
+//      (src/tracer/bootstrap.rs) so the bootstrap exec is never observed by the
+//      hypervisor. The alpine rootfs tests cover the same scenario, but the
+//      jail tests below need no rootfs and run on every host.
+//
+//   2. BOOTSTRAP FD LEAK. The sync pipe read-end was only closed in the seccomp
+//      (bpf-on) child branch, so bpf-off guests inherited an orphan fd. Fixed
+//      by moving the close to the common child path, so the guest's inherited
+//      fd table is identical regardless of seccomp mode.
+
+/// Builds a `/` bind root jail: an empty tmp dir bound at `/` (read/write) with
+/// `/proc`, `/dev`, `/sys` passed through. scout is the only executable inside.
+fn root_jail(env: &'static GauntletEnv) -> Gauntlet {
+    Gauntlet::new(env)
+        .with_tmp_bind_mount("/", None, |_| Ok(()))
+        .with_identity_mount("/proc", None)
+        .with_identity_mount("/dev", None)
+        .with_identity_mount("/sys", None)
+}
+
+/// A `/` bind root jail must not corrupt the bootstrap exec (regression for the
+/// host-path exec leak above). scout is the only guest binary (bind-mounted at
+/// `/.mirage/bin/scout`); if the trampoline's host-path exec ever reaches the
+/// hypervisor it is rewritten into the empty jail root → ENOENT and the command
+/// fails with a non-zero exit instead of printing the PID.
+#[rstest]
+#[case::bin(root_jail(&GAUNTLET_ENV).via_binary())]
+#[case::lib(root_jail(&GAUNTLET_ENV).via_library())]
+fn test_bootstrap_root_jail_exec_does_not_leak(#[case] gauntlet: Gauntlet) -> Result<()> {
+    gauntlet
+        .runner()
+        .scout(["getpid"])
+        .ok()
+        .stdout(|o| o.contains("getpid ="));
+    Ok(())
+}
+
+/// Mirror image of the leak regression: a guest command that names a HOST path
+/// under a root jail must fail cleanly at startup with ENOENT (the same rewrite
+/// a leaked bootstrap exec would have triggered). Also guards the startup
+/// error-pipe protocol (`read_child_status_pipe` in src/tracer/bootstrap.rs):
+/// the child reports `[Execve, ENOENT]` and the CLI exits 1 with a clear
+/// message on stderr.
+#[test]
+fn test_bootstrap_root_jail_rejects_host_path_command() -> Result<()> {
+    let runner = root_jail(&GAUNTLET_ENV).via_binary().runner();
+    let host_scout = runner
+        .env
+        .scout
+        .host_cmd_path
+        .to_string_lossy()
+        .into_owned();
+
+    runner
+        .cmd(host_scout)
+        .exit(1)
+        .stderr(|e| e.contains("Startup failed at [Execve]"));
+
+    Ok(())
+}
+
+/// Guest-initiated execve inside the jail: the execve handler must resolve the
+/// bind-mounted guest path through the VFS and exec the host binary — the same
+/// resolution machinery the leaked bootstrap exec wrongly entered. Companion to
+/// `test_bootstrap_root_jail_exec_does_not_leak`.
+#[rstest]
+#[case::bin(root_jail(&GAUNTLET_ENV).via_binary())]
+#[case::lib(root_jail(&GAUNTLET_ENV).via_library())]
+fn test_bootstrap_guest_execve_under_root_jail(#[case] gauntlet: Gauntlet) -> Result<()> {
+    gauntlet
+        .runner()
+        .scout(["-r", "exec execve /.mirage/bin/scout getpid"])
+        .ok()
+        .stdout(|o| {
+            o.contains("getpid =")
+                .contains("execve(/.mirage/bin/scout) [args: [\"getpid\"]] = exit(0)")
+        });
+    Ok(())
+}
+
+/// Regression for the bootstrap fd leak: the guest's inherited fd table must be
+/// identical across seccomp modes (and backends), and must match a bare
+/// `/bin/sh` run through the same stdio plumbing.
+///
+/// Probe: `echo /proc/self/fd/*`. The shell glob-expands over its OWN fd table
+/// (the glob keeps the directory fd open, which is why the count is one more
+/// than {0,1,2}); no helper process is involved, so the output is exactly the
+/// fds inherited at exec.
+#[test]
+fn test_bootstrap_no_inherited_pipe_fds() {
+    let probe = "echo /proc/self/fd/*";
+
+    let baseline = std::process::Command::new("/bin/sh")
+        .args(["-ec", probe])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .expect("direct /bin/sh baseline");
+    assert!(baseline.status.success(), "baseline sh failed");
+    let baseline = String::from_utf8(baseline.stdout)
+        .expect("baseline sh stdout utf8")
+        .trim()
+        .to_string();
+    assert!(!baseline.is_empty(), "baseline fd probe produced no output");
+
+    for execution in [Execution::Binary, Execution::Library] {
+        let gauntlet = Gauntlet::host_bind(&GAUNTLET_ENV);
+        let gauntlet = match execution {
+            Execution::Binary => gauntlet.via_binary(),
+            Execution::Library => gauntlet.via_library(),
+        };
+
+        let on = probe_fd_table(gauntlet.runner());
+        let off = probe_fd_table(gauntlet.bpf_off().runner());
+
+        assert_eq!(
+            on, off,
+            "[{execution:?}] bpf-on and bpf-off guests must inherit identical fds \
+             (a bootstrap pipe leaked into only one seccomp mode)"
+        );
+        assert_eq!(
+            on, baseline,
+            "[{execution:?}] guest fd table must match a bare /bin/sh \
+             (a bootstrap fd leaked into every guest)"
+        );
+    }
+}
+
+fn probe_fd_table(runner: Runner) -> String {
+    let mut lines: Vec<String> = runner
+        .sh("echo /proc/self/fd/*")
+        .ok()
+        .capture
+        .stdout
+        .read_lines_ok()
+        .map(|c| c.trim().to_string())
+        .filter(|l| !l.is_empty())
+        .collect();
+    lines.dedup();
+    lines.join(" ")
+}
