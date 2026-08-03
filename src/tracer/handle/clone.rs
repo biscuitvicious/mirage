@@ -1,7 +1,4 @@
-use std::{
-    collections::{HashMap, HashSet},
-    sync::Arc,
-};
+use std::collections::{HashMap, HashSet};
 
 use anyhow::Result;
 use nix::{sys::ptrace, unistd::Pid};
@@ -11,7 +8,7 @@ use crate::tracee::thread::TraceeThread;
 
 use crate::tracer::{
     ThreadAction, memory::scratch::TracerScratchArea, process_env::ProcessEnvironment,
-    thread::TracedThread,
+    shared::Shared, thread::TracedThread,
 };
 
 #[instrument(level = Level::INFO, skip(thread, threads, pending_children), fields(%thread.pid), err)]
@@ -43,12 +40,12 @@ pub fn clone_fork_event_stop(
 
             let (child_tgid, child_env) = if is_thread {
                 debug!(parent = %thread.pid, child = %child_pid, "Thread created (CLONE_THREAD)");
-                (thread.tgid, Arc::clone(&thread.env))
+                (thread.tgid, thread.env.clone())
             } else {
                 debug!(parent = %thread.pid, child = %child_pid, "Process forked");
                 (
                     child_pid.as_raw(),
-                    ProcessEnvironment::inherit_from(&thread.env.borrow()),
+                    Shared::new(ProcessEnvironment::inherit_from(&thread.env.borrow())),
                 )
             };
 
@@ -56,7 +53,7 @@ pub fn clone_fork_event_stop(
             let mut child_thread = TracedThread::new(
                 TraceeThread::new(child_pid),
                 &mut thread.vfs,
-                Arc::clone(&thread.stats),
+                thread.stats.clone(),
                 &crate::config::IdentityConfig {
                     uid: child_identity.uid,
                     gid: child_identity.gid,

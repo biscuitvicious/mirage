@@ -6,7 +6,7 @@
 
 | File | Focus |
 |------|-------|
-| `e2e_gauntlet.rs` | CoW, whiteout, rename, mount semantics, symlinks, permissions, bootstrap hygiene (root-jail exec, inherited-fd) |
+| `e2e_gauntlet.rs` | CoW, whiteout, rename, mount semantics, symlinks, permissions, bootstrap hygiene (root-jail exec, inherited-fd), stdio redirection, `Mirage::start()`/`Child` handle (Phase 5/6) |
 | `e2e_stress.rs` | Deep nesting, batch ops, stress tests |
 | `e2e_threading.rs` | Multi-threaded fork/clone scenarios |
 | `e2e_real_world.rs` | Real-world scenario tests |

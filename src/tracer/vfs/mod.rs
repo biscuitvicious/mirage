@@ -29,13 +29,12 @@ use std::{
     num::NonZeroUsize,
     ops::{Deref, DerefMut},
     path::{Component, Path, PathBuf},
-    sync::Arc,
 };
 
 use lru::LruCache;
 use tracing::Level;
 
-use super::stats::ProgramStats;
+use super::{shared::Shared, stats::ProgramStats};
 
 use cache::ResolutionCache;
 
@@ -168,6 +167,15 @@ impl Debug for VfsRef {
     }
 }
 
+// SAFETY: `VfsRef` may cross threads only as part of a `Hypervisor`, which owns
+// the target `VFS`. The raw pointer is never dereferenced on the sending
+// thread: `Hypervisor::run` re-points every thread's `VfsRef` at `self.vfs`
+// *inside* the thread that owns it, before any dereference, and the whole
+// `Hypervisor` (VFS + all `VfsRef`s) moves atomically into that single thread.
+// This is the Phase 6 prerequisite for running the hypervisor on a background
+// thread (`Mirage::start`); the tracer remains strictly single-threaded.
+unsafe impl Send for VfsRef {}
+
 #[derive(Clone, Debug)]
 pub struct VFS {
     pub mount_stack: MountStack,
@@ -177,7 +185,7 @@ pub struct VFS {
     pub inode_map: RefCell<LruCache<(u64, u64), u64>>,
     pub next_inode: RefCell<u64>,
     resolution_cache: ResolutionCache,
-    pub stats: Arc<RefCell<ProgramStats>>,
+    pub stats: Shared<ProgramStats>,
 }
 
 #[derive(Clone, Debug)]
@@ -269,13 +277,12 @@ pub fn diff_paths(from: impl AsRef<Path>, to: impl AsRef<Path>) -> Option<PathBu
 
 impl Default for VFS {
     fn default() -> Self {
-        #[allow(clippy::arc_with_non_send_sync)]
-        Self::new(Arc::new(RefCell::new(ProgramStats::default())))
+        Self::new(Shared::new(ProgramStats::default()))
     }
 }
 
 impl VFS {
-    pub fn new(stats: Arc<RefCell<ProgramStats>>) -> Self {
+    pub fn new(stats: Shared<ProgramStats>) -> Self {
         Self {
             mount_stack: MountStack::new(),
             readdir_sessions: RefCell::new(HashMap::new()),
@@ -297,7 +304,7 @@ impl VFS {
     /// and resolves relative mount points against the state built so far.
     pub fn from_mounts(
         mounts: impl IntoIterator<Item = Mount>,
-        stats: Arc<RefCell<ProgramStats>>,
+        stats: Shared<ProgramStats>,
         host_cwd: &Path,
         mkdir: bool,
     ) -> io::Result<Self> {

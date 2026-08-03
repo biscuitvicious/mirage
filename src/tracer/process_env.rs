@@ -1,9 +1,7 @@
 use std::{
-    cell::RefCell,
     collections::{HashMap, HashSet},
     ops::RangeInclusive,
     path::PathBuf,
-    sync::Arc,
 };
 
 use nix::unistd::Pid;
@@ -147,20 +145,10 @@ impl ProcessEnvironment {
     /// inherited. Dirty tracking is reset so the child can establish its
     /// own modification history.
     ///
-    /// Returns an `Arc<RefCell<Self>>` ready to be assigned to the child's
-    /// `TracedThread.env` field — or shared via `Arc::clone()` for threads.
-    ///
-    /// # Safety Note
-    ///
-    /// `Arc<RefCell<Self>>` is not `Send + Sync` because `RefCell` is not
-    /// thread-safe. This is intentional: the **tracer** is strictly
-    /// single-threaded (all events are processed sequentially in the
-    /// `waitpid` loop), so `RefCell` is sufficient. The `Arc` is used for
-    /// shared ownership between parent and child threads of the
-    /// *tracee*, not for sharing across tracer threads.
-    #[allow(clippy::arc_with_non_send_sync)]
-    pub fn inherit_from(parent: &Self) -> Arc<RefCell<Self>> {
-        Arc::new(RefCell::new(Self {
+    /// Returns a plain `ProcessEnvironment`; the caller wraps it in
+    /// `Shared` (or assigns the shared env for `CLONE_THREAD` threads).
+    pub fn inherit_from(parent: &Self) -> Self {
+        Self {
             cwd: parent.cwd.clone(),
             fd_paths: parent.fd_paths.clone(),
             exe_guest_path: parent.exe_guest_path.clone(),
@@ -172,7 +160,7 @@ impl ProcessEnvironment {
             fd_dirty_ranges: Vec::new(),
             virtual_identity: parent.virtual_identity.clone(),
             virtual_resource_limits: parent.virtual_resource_limits.clone(),
-        }))
+        }
     }
 }
 

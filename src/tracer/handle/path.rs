@@ -711,12 +711,13 @@ mod tests {
         },
     };
     use nix::unistd::Pid;
-    use std::{cell::RefCell, path::PathBuf, sync::Arc};
+    use std::path::PathBuf;
+
+    use crate::tracer::shared::Shared;
 
     fn make_test_thread(mounts: Vec<Mount>) -> (VFS, TracedThread) {
-        #[allow(clippy::arc_with_non_send_sync)]
-        let stats = Arc::new(RefCell::new(ProgramStats::default()));
-        let mut vfs = VFS::new(Arc::clone(&stats));
+        let stats = Shared::new(ProgramStats::default());
+        let mut vfs = VFS::new(stats.clone());
         for m in mounts {
             vfs.mount_stack.push_last(m);
         }

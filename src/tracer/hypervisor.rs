@@ -1,9 +1,7 @@
 use std::{
-    cell::RefCell,
     collections::{HashMap, HashSet},
     fmt::Debug,
-    os::unix::{io::RawFd, process::ExitStatusExt},
-    sync::Arc,
+    os::unix::process::ExitStatusExt,
     time::Instant,
 };
 
@@ -28,9 +26,8 @@ use tracing::{
 use crate::config::IdentityConfig;
 
 use super::{
-    ThreadAction,
-    bootstrap::BootstrapHandover,
-    handle,
+    ThreadAction, handle,
+    shared::Shared,
     stats::ProgramStats,
     thread::TracedThread,
     vfs::{VFS, VfsRef},
@@ -51,43 +48,25 @@ pub struct Hypervisor {
     /// signaled → low bits = signal, bit 7 = core). Preserved so the final
     /// [`ExitStatus`] can distinguish "exited 137" from "killed by SIGKILL".
     root_exit_status: Option<u32>,
-    stats: Arc<RefCell<ProgramStats>>,
+    stats: Shared<ProgramStats>,
     seccomp: bool,
     /// Virtual identity config. Currently used for `getuid`/`getgid` handlers;
     /// will be used for `setuid`/`setgroups` mutable identity in Phase 2.
     #[allow(dead_code)]
     identity: IdentityConfig,
-    /// Parent-held ends of any `Stdio::Piped` streams (see
-    /// [`BootstrapHandover::parent_pipe_ends`]). Kept open for the whole run so
-    /// a guest writing to its piped stdout never hits SIGPIPE; closed when the
-    /// run completes (Phase 6 hands them to `Child` instead).
-    parent_pipe_ends: Vec<RawFd>,
 }
 
-/// Closes the parent-held ends of `Stdio::Piped` streams on drop, so they are
-/// released on both the normal and error exit paths of [`Hypervisor::run`].
-struct ParentPipes(Vec<RawFd>);
-
-impl Drop for ParentPipes {
-    fn drop(&mut self) {
-        for &fd in &self.0 {
-            unsafe { libc::close(fd) };
-        }
-    }
-}
 // Hypervisor
 // ==========================================
 
 impl Hypervisor {
-    pub fn new(handover: BootstrapHandover) -> Self {
-        let BootstrapHandover {
-            vfs,
-            stats,
-            root_thread,
-            seccomp: seccomp_mode,
-            identity,
-            parent_pipe_ends,
-        } = handover;
+    pub fn new(
+        vfs: VFS,
+        stats: Shared<ProgramStats>,
+        root_thread: TracedThread,
+        seccomp: bool,
+        identity: IdentityConfig,
+    ) -> Self {
         let root_pid = root_thread.pid;
         let threads = HashMap::from([(root_pid, root_thread)]);
 
@@ -98,20 +77,14 @@ impl Hypervisor {
             root_pid,
             root_exit_status: None,
             stats,
-            seccomp: seccomp_mode,
+            seccomp,
             identity,
-            parent_pipe_ends,
         }
     }
 
     pub fn run(&mut self) -> anyhow::Result<std::process::ExitStatus> {
         let span = info_span!("hypervisor");
         let _enter = span.enter();
-
-        // Keep the parent ends of any Piped streams open for the whole run (a
-        // guest writing to its stdout must not hit SIGPIPE); close them on the
-        // way out.
-        let _pipes = ParentPipes(std::mem::take(&mut self.parent_pipe_ends));
 
         info!(
             "[bench] entering hypervisor [bpf-filtering: {}]",
@@ -122,10 +95,10 @@ impl Hypervisor {
         // The root thread was initialized against a stack-local VFS instance earlier.
         // Also inject the shared syscall_time Arc and VFS stats Arc.
         let vfs_ref = VfsRef::new(&mut self.vfs);
-        let stats = Arc::clone(&self.stats);
+        let stats = self.stats.clone();
         for thread in self.threads.values_mut() {
             thread.vfs = vfs_ref.clone();
-            thread.stats = Arc::clone(&stats);
+            thread.stats = stats.clone();
         }
 
         // Kickstart all initial threads (currently just the root)

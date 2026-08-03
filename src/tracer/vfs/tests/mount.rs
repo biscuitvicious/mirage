@@ -1,10 +1,10 @@
 use std::{
     io,
     path::{Path, PathBuf},
-    sync::Arc,
 };
 
 use crate::tracer::{
+    shared::Shared,
     stats::ProgramStats,
     vfs::{
         VFS,
@@ -381,9 +381,8 @@ fn test_mount_stack_default_is_empty() {
 
 // ── FindMount ──────────────────────────────────────────────
 
-#[allow(clippy::arc_with_non_send_sync)]
 fn vfs_with(mounts: Vec<Mount>) -> VFS {
-    let stats = Arc::new(std::cell::RefCell::new(ProgramStats::default()));
+    let stats = Shared::new(ProgramStats::default());
     let mut vfs = VFS::new(stats);
     for m in mounts {
         vfs.mount_stack.push_last(m);

@@ -1,13 +1,14 @@
 use std::{
-    cell::RefCell,
     collections::HashMap,
     env,
     ffi::{CString, OsStr, OsString},
     fmt::Display,
     fs,
-    os::unix::ffi::OsStrExt,
+    os::{
+        fd::{FromRawFd, OwnedFd},
+        unix::ffi::OsStrExt,
+    },
     path::{Path, PathBuf},
-    sync::Arc,
     time::Instant,
 };
 
@@ -43,8 +44,8 @@ use crate::{
 };
 
 use super::{
-    hypervisor::Hypervisor,
-    process::{Stdio, StdioAction},
+    process::{Child, ParentPipes, Stdio, StdioAction},
+    shared::Shared,
     stats::ProgramStats,
     thread::TracedThread,
     vfs::{self, Intent, Links, Mount, VFS},
@@ -99,7 +100,7 @@ impl Display for StartupStage {
 #[derive(Debug)]
 pub struct BootstrapInit {
     pub vfs: VFS,
-    pub stats: Arc<RefCell<ProgramStats>>,
+    pub stats: Shared<ProgramStats>,
     pub host_workdir: PathBuf,
     pub guest_workdir: PathBuf,
     pub guest_exe_path: PathBuf,
@@ -134,27 +135,28 @@ pub struct BootstrapForkParent {
     pub read_error_fd: i32,
     pub sync_pipe_write: i32,
     pub vfs: VFS,
-    pub stats: Arc<RefCell<ProgramStats>>,
+    pub stats: Shared<ProgramStats>,
     pub guest_workdir: PathBuf,
     pub guest_exe_path: PathBuf,
     pub seccomp: bool,
     pub identity: IdentityConfig,
     /// Parent-held ends of any `Stdio::Piped` streams. Kept open for the whole
     /// run so a guest writing to its (piped) stdout never hits SIGPIPE and a
-    /// guest reading its (piped) stdin never sees premature EOF. Closed when
-    /// the hypervisor finishes.
-    pub parent_pipe_ends: Vec<std::os::unix::io::RawFd>,
+    /// guest reading its (piped) stdin never sees premature EOF. Owned by the
+    /// [`Child`](crate::tracer::process::Child) handle (`Mirage::start`) and
+    /// closed when it drops — at the end of `run()`/`wait()`.
+    pub parent_pipes: ParentPipes,
 }
 
 #[derive(Debug)]
 pub struct BootstrapHandover {
     pub vfs: VFS,
-    pub stats: Arc<RefCell<ProgramStats>>,
+    pub stats: Shared<ProgramStats>,
     pub root_thread: TracedThread,
     pub seccomp: bool,
     pub identity: IdentityConfig,
-    /// See [`BootstrapForkParent::parent_pipe_ends`].
-    pub parent_pipe_ends: Vec<std::os::unix::io::RawFd>,
+    /// See [`BootstrapForkParent::parent_pipes`].
+    pub parent_pipes: ParentPipes,
 }
 
 #[derive(Debug)]
@@ -172,7 +174,7 @@ pub struct BootstrapOptions {
     /// `Bootstrap::new` (via `VFS::from_mounts`), so the caller only needs to
     /// describe the virtual filesystem, not build it.
     pub mounts: Vec<Mount>,
-    pub stats: Arc<RefCell<ProgramStats>>,
+    pub stats: Shared<ProgramStats>,
     pub host_cwd: PathBuf,
     pub work_dir: Option<OsString>,
     pub mkdir: bool,
@@ -201,7 +203,7 @@ impl Default for BootstrapOptions {
         #[allow(clippy::arc_with_non_send_sync)]
         Self {
             mounts: Vec::new(),
-            stats: Arc::new(RefCell::new(ProgramStats::default())),
+            stats: Shared::new(ProgramStats::default()),
             host_cwd,
             host_env,
             work_dir: None,
@@ -405,7 +407,23 @@ impl Mirage {
         cmd: impl AsRef<OsStr>,
         args: impl IntoIterator<Item = impl AsRef<OsStr>>,
     ) -> Result<std::process::ExitStatus> {
-        Bootstrap::run(self.into_options(cmd.as_ref().to_os_string(), args))
+        self.start(cmd, args)?.wait()
+    }
+
+    /// Start `cmd` with `args` inside the virtual filesystem without waiting,
+    /// returning a live [`Child`] handle to the running guest.
+    ///
+    /// The hypervisor runs on a background thread, so the caller can do other
+    /// work (or pump the piped streams in [`Child::stdin`]/[`Child::stdout`])
+    /// while the guest runs. Collect the result with [`Child::wait`] (blocking)
+    /// or [`Child::exit_code`] (non-blocking probe). The duct-style name
+    /// mirrors `run` as the non-blocking spawn.
+    pub fn start(
+        self,
+        cmd: impl AsRef<OsStr>,
+        args: impl IntoIterator<Item = impl AsRef<OsStr>>,
+    ) -> Result<Child> {
+        Bootstrap::start(self.into_options(cmd.as_ref().to_os_string(), args))
     }
 
     /// Fold the builder into a [`BootstrapOptions`].
@@ -447,17 +465,35 @@ impl Default for Mirage {
 impl Bootstrap {
     /// Run a traced program to completion and return its exit status.
     ///
-    /// Convenience wrapper over [`Bootstrap::new`] → `dispatch` →
-    /// [`Hypervisor::run`] that hides the Init/ForkChild/ForkParent/Handover
-    /// state machine. The lower-level entry point for embedders that need
-    /// `BootstrapOptions` directly: describe mounts + command, get back an
+    /// Convenience wrapper over [`Bootstrap::start`] + [`Child::wait`]
+    /// that hides the Init/ForkChild/ForkParent/Handover state machine. The
+    /// lower-level entry point for embedders that need `BootstrapOptions`
+    /// directly: describe mounts + command, get back an
     /// [`std::process::ExitStatus`]. Most embedders should prefer
     /// [`Mirage::run`].
     pub fn run(opts: BootstrapOptions) -> Result<std::process::ExitStatus> {
-        match Self::new(opts)?.dispatch()? {
-            Bootstrap::Handover(success) => Hypervisor::new(*success).run(),
-            _ => unreachable!("Bootstrap::dispatch must produce Handover"),
-        }
+        Self::start(opts)?.wait()
+    }
+
+    /// Bootstrap a traced program and start its hypervisor on a background
+    /// thread, returning a live [`Child`] handle without blocking on the
+    /// guest's exit.
+    ///
+    /// The lower-level counterpart of [`Mirage::start`]: `Bootstrap::new` →
+    /// spawn the hypervisor thread, which runs the remaining `dispatch`
+    /// (posix_spawn → seize → execve stop → handover) itself — the ptrace
+    /// relationship is bound to the seizing thread, so the whole bootstrap
+    /// must happen on the tracing thread, not the caller's. The parent-held
+    /// ends of any `Stdio::Piped` streams move into the returned handle, so
+    /// the caller can read/write guest output and input while the guest runs.
+    /// See [`Child::wait`] and [`Child::exit_code`] for how to collect the
+    /// exit status.
+    pub fn start(opts: BootstrapOptions) -> Result<Child> {
+        let init = match Self::new(opts)? {
+            Bootstrap::Init(init) => init,
+            _ => unreachable!("Bootstrap::new must produce Bootstrap::Init"),
+        };
+        Child::spawn(init)
     }
 
     /// Resolve the guest working directory from CLI args + host CWD + VFS.
@@ -497,7 +533,7 @@ impl Bootstrap {
         // Construct the VFS from the caller's mount list. Relative host paths
         // are resolved against the host CWD, and missing host directories are
         // optionally created (`mkdir`).
-        let vfs = VFS::from_mounts(mounts, Arc::clone(&stats), &host_cwd, mkdir)
+        let vfs = VFS::from_mounts(mounts, stats.clone(), &host_cwd, mkdir)
             .context("Failed to build VFS mount stack")?;
 
         // Resolve the guest workdir from args + host CWD + VFS. This is
@@ -1019,17 +1055,23 @@ impl BootstrapInit {
         })()?;
 
         // (parent_end, child_end) per stream. The parent end stays open for the
-        // guest's lifetime (closed by the hypervisor when the run completes) so
-        // a guest writing to its stdout/stderr never hits SIGPIPE and a guest
-        // reading its stdin never sees premature EOF. The child end is dup2'd
-        // into the child by posix_spawn and the parent closes its own copy.
-        let mut parent_pipe_ends: Vec<libc::c_int> = Vec::new();
-        let mut child_pipe_ends: Vec<libc::c_int> = Vec::new();
-        for (parent_end, child_end) in [stdin_ends, stdout_ends, stderr_ends].into_iter().flatten()
-        {
-            parent_pipe_ends.push(parent_end);
-            child_pipe_ends.push(child_end);
-        }
+        // guest's lifetime so a guest writing to its stdout/stderr never hits
+        // SIGPIPE and a guest reading its stdin never sees premature EOF. It is
+        // owned by `ParentPipes`, which the `Child` handle (from `start()`)
+        // closes when it drops — at the end of `run()`/`wait()`. The child end
+        // is dup2'd into the child by posix_spawn and the parent closes its own
+        // copy. The ends are `(i32, i32)` (Copy), so mapping the parent ends
+        // into owned fds leaves the child ends usable below.
+        let mut parent_pipes = ParentPipes {
+            stdin: stdin_ends.map(|(parent, _)| unsafe { OwnedFd::from_raw_fd(parent) }),
+            stdout: stdout_ends.map(|(parent, _)| unsafe { OwnedFd::from_raw_fd(parent) }),
+            stderr: stderr_ends.map(|(parent, _)| unsafe { OwnedFd::from_raw_fd(parent) }),
+        };
+        let mut child_pipe_ends: Vec<libc::c_int> = [stdin_ends, stdout_ends, stderr_ends]
+            .into_iter()
+            .flatten()
+            .map(|(_, child)| child)
+            .collect();
 
         // Resolve each stream's spawn-time file action, honoring FD overrides
         // and the pipe child-ends above. `Stdio::action` decides the wiring.
@@ -1063,9 +1105,7 @@ impl BootstrapInit {
             if init_res != 0 {
                 // Fall back to plain inheritance; close the pipes we created.
                 has_file_actions = false;
-                for fd in parent_pipe_ends.drain(..) {
-                    unsafe { libc::close(fd) };
-                }
+                parent_pipes.close_all();
                 for fd in child_pipe_ends.drain(..) {
                     unsafe { libc::close(fd) };
                 }
@@ -1145,9 +1185,8 @@ impl BootstrapInit {
                 libc::close(read_error_fd);
                 libc::close(sync_pipe_write);
             }
-            for fd in parent_pipe_ends {
-                unsafe { libc::close(fd) };
-            }
+            // Dropping `parent_pipes` releases the parent-held pipe ends.
+            drop(parent_pipes);
             return Err(anyhow!(Errno::from_raw(spawn_res)).context("posix_spawn failed"));
         }
 
@@ -1163,7 +1202,7 @@ impl BootstrapInit {
             guest_exe_path: self.guest_exe_path,
             seccomp,
             identity: self.identity,
-            parent_pipe_ends,
+            parent_pipes,
         })
         .dispatch()
     }
@@ -1417,7 +1456,7 @@ impl BootstrapForkParent {
             let mut root_thread = TracedThread::new(
                 self.tracee,
                 &mut self.vfs,
-                Arc::clone(&self.stats),
+                self.stats.clone(),
                 &self.identity,
             );
 
@@ -1461,7 +1500,7 @@ impl BootstrapForkParent {
                 root_thread,
                 seccomp: self.seccomp,
                 identity: self.identity,
-                parent_pipe_ends: self.parent_pipe_ends,
+                parent_pipes: self.parent_pipes,
             })
         } else {
             bail!("Child did not reach execve. Status: {:?}", status);

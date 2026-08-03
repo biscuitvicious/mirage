@@ -7,6 +7,7 @@ pub mod memory;
 pub mod process;
 pub mod process_env;
 pub mod seccomp;
+pub mod shared;
 pub mod stats;
 pub mod thread;
 pub mod vfs;

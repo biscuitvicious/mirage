@@ -1,6 +1,6 @@
 use std::{
     ffi::CStr,
-    fs::{self, Permissions, create_dir, read_link, read_to_string, write},
+    fs::{self, File, Permissions, create_dir, read_link, read_to_string, write},
     os::unix::{fs::symlink, prelude::*},
     path::{Path, PathBuf},
     sync::OnceLock,
@@ -4987,4 +4987,156 @@ fn test_phase5_stdio_fd_override_wins_over_piped() {
             "seccomp={seccomp}: FD override must win over Stdio::Piped"
         );
     }
+}
+
+// =============================================================================
+// Phase 6: start()/Child handle (background hypervisor thread)
+// =============================================================================
+
+/// `Mirage::start` returns a live `Child`; `wait` collects the exit status.
+/// Exercises the whole channel handshake: bootstrap on the hypervisor thread,
+/// pipe-end delivery back to the caller, result delivery to `wait`.
+#[test]
+fn test_phase6_start_wait_returns_status() {
+    for seccomp in [true, false] {
+        let child = Mirage::new()
+            .seccomp(seccomp)
+            .start("/bin/sh", ["-c", "exit 7"])
+            .unwrap();
+        let status = child.wait().unwrap();
+        assert_eq!(status.code(), Some(7), "seccomp={seccomp}");
+    }
+}
+
+/// A piped stdout, started via `start()`: the caller reads the guest's bytes
+/// from the parent-held pipe end in the `Child` handle, then `wait()` collects
+/// the status. This is the byte-level read-back deferred from Phase 5 (the
+/// parent-held end only reaches the caller's hands via `start()`).
+#[test]
+fn test_phase6_start_piped_stdout_byte_readback() {
+    for seccomp in [true, false] {
+        let mut child = Mirage::new()
+            .seccomp(seccomp)
+            .stdout(Stdio::piped())
+            .start("/bin/sh", ["-c", "printf 'hello from guest\\n'"])
+            .unwrap();
+        let mut out = File::from(child.stdout.take().expect("stdout end must be present"));
+        use std::io::Read;
+        let mut bytes = Vec::new();
+        out.read_to_end(&mut bytes).unwrap();
+        assert_eq!(
+            String::from_utf8(bytes).unwrap(),
+            "hello from guest\n",
+            "seccomp={seccomp}: parent must read the guest's piped stdout bytes"
+        );
+        let status = child.wait().unwrap();
+        assert_eq!(status.code(), Some(0), "seccomp={seccomp}");
+    }
+}
+
+/// Piped stdin via `start()`: the caller feeds bytes into the guest through
+/// the parent-held write end in the `Child` handle, then closes it so the
+/// guest observes EOF.
+#[test]
+fn test_phase6_start_piped_stdin_feed_and_eof() {
+    for seccomp in [true, false] {
+        let mut child = Mirage::new()
+            .seccomp(seccomp)
+            .stdin(Stdio::piped())
+            .start(
+                "/bin/sh",
+                [
+                    "-c",
+                    "IFS= read -r line && test \"$line\" = fed-from-parent",
+                ],
+            )
+            .unwrap();
+        use std::io::Write;
+        let mut stdin = File::from(child.stdin.take().expect("stdin end must be present"));
+        writeln!(stdin, "fed-from-parent").unwrap();
+        drop(stdin); // EOF so the guest's read returns
+        let status = child.wait().unwrap();
+        assert_eq!(
+            status.code(),
+            Some(0),
+            "seccomp={seccomp}: guest must read the parent-fed line"
+        );
+    }
+}
+
+/// `exit_code()` is a non-blocking probe: `None` while the guest runs, `Some`
+/// once it exits. Uses a sleeping guest to make the running window
+/// deterministic.
+#[test]
+fn test_phase6_exit_code_none_while_running_then_some() {
+    for seccomp in [true, false] {
+        let mut child = Mirage::new()
+            .seccomp(seccomp)
+            .start("/bin/sh", ["-c", "sleep 1; exit 3"])
+            .unwrap();
+        // Must still be running immediately after start() returns.
+        assert_eq!(
+            child.exit_code(),
+            None,
+            "seccomp={seccomp}: guest still running"
+        );
+        // Block until it finishes (bounded) and assert the probe flips.
+        let mut seen_some = false;
+        for _ in 0..200 {
+            if child.exit_code().is_some() {
+                seen_some = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(seen_some, "seccomp={seccomp}: exit_code must become Some");
+        // The probe reports the exact status that wait() will also return.
+        let status = child.wait().unwrap();
+        assert_eq!(status.code(), Some(3), "seccomp={seccomp}");
+    }
+}
+
+/// Dropping a `Child` without `wait()` must NOT kill the guest (no EXITKILL
+/// surprise): the hypervisor thread keeps driving it. The guest writes a
+/// marker file through the bind mount after a delay; dropping the handle early
+/// must not prevent it.
+#[test]
+fn test_phase6_dropping_child_does_not_kill_guest() {
+    let bind_host = std::env::temp_dir().join(format!(
+        "mirage-phase6-drop-bind-{}-{}",
+        std::process::id(),
+        unique_suffix()
+    ));
+    fs::create_dir_all(&bind_host).unwrap();
+
+    let guest_cmd = "sleep 0.5 && touch /work/done.txt";
+    let _child = Mirage::new()
+        .seccomp(true)
+        .mount(Mount::Bind {
+            mount_point: "/work".into(),
+            host: bind_host.clone(),
+            mode: Some(AccessMode::ReadWrite),
+        })
+        .start("/bin/sh", ["-c", guest_cmd])
+        .unwrap();
+    drop(_child); // must not kill the guest
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        if bind_host.join("done.txt").exists() {
+            break;
+        }
+        if std::time::Instant::now() > deadline {
+            panic!("guest was killed by dropping the Child handle");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let _ = fs::remove_dir_all(&bind_host);
+}
+
+/// A monotonically increasing counter for unique temp names (avoids collision
+/// when tests run in parallel).
+fn unique_suffix() -> u64 {
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }

@@ -1,4 +1,4 @@
-use std::{cell::RefCell, fmt::Debug, sync::Arc, time::Instant};
+use std::{fmt::Debug, time::Instant};
 
 use crate::registry::generated::{Sysnr, Sysnr::*};
 use anyhow::{Context, Result, anyhow, bail};
@@ -20,6 +20,7 @@ use crate::{
 use super::{
     ThreadAction,
     process_env::ProcessEnvironment,
+    shared::Shared,
     stats::ProgramStats,
     vfs::{VFS, VfsRef},
     work_state::{CurrentSyscall, WorkState},
@@ -33,9 +34,10 @@ use super::{
 ///
 /// Each entry in the hypervisor's `threads` HashMap is one `TracedThread`.
 ///
-/// - **`env: Arc<ProcessEnvironment>`** — Shared, persistent state (CWD, FDs,
-///   scratch area). Cloned via `Arc::clone()` for threads, deep-copied for
-///   forks.
+/// - **`env: Shared<ProcessEnvironment>`** — Shared, persistent state (CWD,
+///   FDs, scratch area). Cloned via `Shared::clone()` for threads, deep-copied
+///   for forks. `Shared` is `Send + Sync` under the single-threaded-tracer
+///   contract (see `tracer/shared.rs`).
 /// - **`work: WorkState`** — Per-thread working state (pending syscall data,
 ///   signal queues). Never shared. Fresh `Default` for threads.
 #[derive(Debug)]
@@ -48,8 +50,8 @@ pub struct TracedThread {
     /// Low-level ptrace interface for register and memory access.
     pub tracee: TraceeThread,
     /// Shared process environment (CWD, FDs, scratch area).
-    /// Shared across threads via `Arc::clone()` for `CLONE_THREAD` clones.
-    pub env: Arc<RefCell<ProcessEnvironment>>,
+    /// Shared across threads via `Shared::clone()` for `CLONE_THREAD` clones.
+    pub env: Shared<ProcessEnvironment>,
     /// Per-thread working state (pending syscall data, signals).
     /// Never shared — each thread has its own copy.
     pub work: WorkState,
@@ -59,32 +61,22 @@ pub struct TracedThread {
     pub vfs: VfsRef,
     /// Shared syscall timing accumulator. One instance shared across all
     /// threads.
-    pub stats: Arc<RefCell<ProgramStats>>,
+    pub stats: Shared<ProgramStats>,
 }
 
 impl TracedThread {
     /// Creates a new `TracedThread` for the given tracee.
-    ///
-    /// # Safety Note
-    ///
-    /// The `env` field uses `Arc<RefCell<ProcessEnvironment>>`. This is not
-    /// `Send + Sync` because `RefCell` is not thread-safe. This is
-    /// intentional: the **tracer** runs single-threaded, so `RefCell` is
-    /// sufficient. The `Arc` enables shared ownership between parent and
-    /// child threads of the *tracee* (via `CLONE_THREAD`), not across
-    /// tracer threads.
-    #[allow(clippy::arc_with_non_send_sync)]
     pub fn new(
         tracee: TraceeThread,
         vfs: &mut VFS,
-        syscall_time: Arc<RefCell<ProgramStats>>,
+        syscall_time: Shared<ProgramStats>,
         identity: &IdentityConfig,
     ) -> Self {
         Self {
             pid: tracee.pid,
             tgid: tracee.pid.as_raw(),
             tracee,
-            env: Arc::new(RefCell::new(ProcessEnvironment::new(identity))),
+            env: Shared::new(ProcessEnvironment::new(identity)),
             work: WorkState::default(),
             vfs: VfsRef::new(vfs),
             stats: syscall_time,

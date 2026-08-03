@@ -13,7 +13,7 @@
 > Phases 1-4 (env-safe builder init, Gauntlet Mount migration, `posix_spawn`, Android 11/15 validation) are landed and tracked in [`plan/done/SPAWN_EMBEDDABILITY.md`](done/SPAWN_EMBEDDABILITY.md). This list continues at Phase 5.
 
 - [x] **Phase 5: `Stdio` redirection** — `Stdio { Inherit, Null, Piped }` enum, `.stdin/.stdout/.stderr()` builder methods, child-side fd wiring via `posix_spawn_file_actions_t`. `quiet()` becomes sugar for all-`Null`. No concurrency changes.
-- [ ] **Phase 6: `start()` + `Child` handle** — run the hypervisor on a background thread; `Child::wait()`/`exit_code()`; `run()` becomes `start()` + `wait()`. Verify `Hypervisor: Send`. This is the enabler for everything after.
+- [x] **Phase 6: `start()` + `Child` handle** — run the hypervisor on a background thread; `Child::wait()`/`exit_code()`; `run()` becomes `start()` + `wait()`. Verify `Hypervisor: Send`. This is the enabler for everything after. *(The hypervisor thread also performs the entire ptrace bootstrap — see the Phase 6 deviation note.)*
 - [ ] **Phase 7: Output capture + logging** — `Child::output()` returns captured stdout/stderr + exit code (reader threads drain pipes while the hypervisor thread runs — no pipe-buffer deadlock). Optional line-streaming/logging hook.
 - [ ] **Phase 8: Pipelines** — compose two guests (`a | b`) over a shared unix pipe, each hypervisor on its own thread, running concurrently (streaming, no deadlock). `Pipeline` builder type.
 - [ ] **Phase 9: Event-driven multiplexing hypervisor** — replace the blocking `waitpid` loop with a `poll()`/`epoll()` loop over `pidfd`s (child-exit wakes) + a SIGCHLD self-pipe/signalfd + guest pipe fds. Single thread services N guests + their I/O. Thread-per-guest becomes optional.
@@ -81,12 +81,12 @@ Phases 5-8 are incremental and each one lands value on its own. Phase 6 (`start(
 **Goal:** return a live handle to a running traced guest so the caller can do things while it runs, and so later phases can pump I/O.
 
 1. **Audit `Hypervisor: Send`.** `std::thread::spawn(move || hypervisor.run())` requires `Hypervisor: Send`. Check `VFS` (RefCell<HashMap>, LruCache, stats Arc), `TracedThread` (`Arc<RefCell<ProcessEnvironment>>` — Send iff `ProcessEnvironment: Send`), `WorkState`. Fix any `!Send` member (e.g. a raw pointer, `Rc`, or `MutexGuard` holder) or document the fallback.
-2. **Add `Mirage::start`:** `pub fn start(self, cmd, args) -> Result<Child>`. Performs `Bootstrap::new(opts)?` → `dispatch()` → expect `Handover`, then `std::thread::spawn` the `Hypervisor::run`. Return `Child { join: JoinHandle<Result<ExitStatus>>, stdin: Option<WritePipe>, stdout: Option<ReadPipe>, stderr: Option<ReadPipe> }`. (Parent pipe ends from Phase 5 move here.)
+2. **Add `Mirage::start`:** `pub fn start(self, cmd, args) -> Result<Child>`. Performs `Bootstrap::new(opts)?` then `std::thread::spawn` the hypervisor thread, passing it the `BootstrapInit` state. Return `Child { join: JoinHandle<Result<ExitStatus>>, stdin: Option<WritePipe>, stdout: Option<ReadPipe>, stderr: Option<ReadPipe> }`. (Parent pipe ends from Phase 5 move here.) *(Deviated — ptrace thread-binding: the ptrace relationship is bound to the thread that calls `PTRACE_SEIZE`; only that thread may issue further ptrace requests and `waitpid` it (others get `ESRCH`). The spawned thread therefore runs the **entire** `dispatch` — posix_spawn → seize → execve-stop wait → handover — before `Hypervisor::run`. The caller's `start()` returns after the guest is bootstrapped; pipe ends come back over a channel, the result over a second channel.)*
 3. **`Child::wait(self) -> Result<ExitStatus>`:** join the thread. Panic-safety: if the hypervisor thread panicked, propagate as an error (`join().map_err`/`unwrap_or`).
 4. **`Child::exit_code(&mut self)`:** non-blocking probe via `JoinHandle::is_finished()` (stable) or a channel that the thread feeds with the result. Return `Option<ExitStatus>`.
 5. **Redefine `run()`:** `run(cmd, args) = start(...)?.wait()`. Existing behavior and tests unchanged.
 6. **Pipe ends + `wait()`:** define the semantics — `wait()` consumes the handle; pipe ends are dropped when the child handle drops, which closes the parent ends and lets the child observe EOF on its stdin (if the caller never writes). Document that dropping a `Child` does NOT kill the guest (no `EXITKILL` surprise) — or decide whether `Drop` should signal it.
-7. **Tests:** e2e `start` a slow guest, assert `exit_code()` is `None` before completion and `Some` after; `run` still returns the right status.
+7. **Tests:** e2e `start` a slow guest, assert `exit_code()` is `None` before completion and `Some` after; `run` still returns the right status. *(Deviated — ptrace: e2e "assert `exit_code()` is `None` while running" is flaky on CI because the hypervisor thread may finish before the parent polls; a `sleep` in the guest makes the window deterministic.)*
 
 **Deliverable:** `start()`/`wait()`/`exit_code()`; `run()` = start+wait; `Hypervisor` confirmed `Send`.
 
@@ -150,6 +150,13 @@ Phases 5-8 are incremental and each one lands value on its own. Phase 6 (`start(
 1. **Expose a `Future` wrapper** over the poll loop (`Hypervisor::run_async()` returning a `Future<Output = Result<ExitStatus>>`), driving the poll fd-set from the runtime's reactor if the Phase 9 loop is structured to be poll-driven (e.g. exposes `poll_next` over its fd set).
 2. **Thread-safe handle:** `Child` becomes `Send + Sync`-friendly via `mpsc`/shared state so `tokio::spawn` can drive it.
 3. **Deferred** — do NOT start until Phase 9 is stable and an actual async embedding use case exists. The Phase 9 design should avoid burning bridges (keep the poll loop a pure, pumpable function), but do not add async-specific API now.
+
+> **Note (shelved until this phase, decided 2026):** the ultimate goal is a **multi-threaded** hypervisor (tokio) for extreme-throughput embedding. That breaks the single-threaded-tracer contract that today's concurrency types are built on, so this phase must:
+>
+> * Replace `tracer::shared::Shared<T>` (`Arc<RefCell<T>>`, `unsafe impl Send + Sync`) with `Arc<Mutex<T>>`/`Arc<RwLock<T>>` for `ProcessEnvironment` and `ProgramStats`. `Shared` is deliberately explicit-`borrow()` (not auto-`DerefMut`) precisely so this swap is a panic-free, compiler-enforced migration rather than silent aliasing UB.
+> * Resolve `VfsRef` (`*mut VFS`, re-pointed per-thread in `Hypervisor::run`). Deliberately **not** folded into `Shared` (auto-deref `&mut` from a `Send + Sync` type is an invisible UB source); revisit the VFS-shared design once the loop actually multiplexes.
+>
+> Do not reconsider the `Shared` vs `VfsRef` ergonomics question before this phase — the current asymmetry is the safety perimeter.
 
 ---
 

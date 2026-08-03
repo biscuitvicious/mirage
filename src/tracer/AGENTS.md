@@ -11,8 +11,11 @@ tracer/
 │   └── proc_fd.rs     # Magic link (/proc/<pid>/fd/<n>) handling: parse, copy, reify
 ├── hypervisor.rs   # Event loop: HashMap<Pid, TracedThread>
 ├── memory/         # Scratch memory allocation (pack.rs, scratch.rs)
+├── process/        # Process API: Stdio, ParentPipes, Child (start() handle)
+│   └── mod.rs
 ├── process_env.rs  # Per-process shared state: cwd, fd table, scratch area
 ├── ptrace_ext.rs   # Ptrace convenience extensions
+├── shared.rs       # Shared<T>: Arc<RefCell<T>> + Send/Sync (single-threaded tracer)
 ├── seccomp.rs      # BPF filter generation
 ├── stats.rs        # Per-program syscall statistics
 ├── thread.rs       # TracedThread: per-thread state + ptrace helpers
@@ -24,11 +27,13 @@ tracer/
 
 | Type | File | Role |
 |------|------|------|
-| `Mirage` | `bootstrap.rs` | Fluent embeddable entry point. `Mirage::new().mount(..).env(..).stdin(Stdio).run(cmd, args)` builds a `BootstrapOptions` and returns `Result<std::process::ExitStatus>`. Duct-style naming (`run`, and later `start`/`output`/`pipe`). Re-exported at the crate root. |
-| `Bootstrap` / `BootstrapOptions` | `bootstrap.rs` | Embeddable entry point. `Bootstrap::new(BootstrapOptions)` builds the VFS from `mounts: Vec<Mount>`, resolves the guest workdir, then fork/seize/execve via the Init/ForkChild/ForkParent/Handover state machine. `Bootstrap::run(opts)` wraps new+dispatch+`Hypervisor::run` into a lower-level one-liner returning `Result<std::process::ExitStatus>`. `BootstrapOptions` implements `Default` (fresh stats, `env::current_dir()`, host identity). `stdin/stdout/stderr: Stdio` default `Inherit`; `quiet()` on `Mirage` is sugar for all-`Null`. |
-| `Stdio` | `process/mod.rs` | `enum Stdio { Inherit, Null, Piped }` mirroring `std::process::Stdio`. Redirected via parent-side `posix_spawn_file_actions` (`addopen` `/dev/null`, `adddup2` pipe child-end); parent keeps the `Piped` peer end open for the guest's lifetime (no SIGPIPE / premature EOF), closed by the `Hypervisor` on run exit. Re-exported at the crate root. |
-| `Hypervisor` | `hypervisor.rs` | Event loop. `HashMap<Pid, TracedThread>`. |
-| `TracedThread` | `thread.rs` | One per thread. Holds `TraceeThread`, `Arc<RefCell<ProcessEnvironment>>`, `WorkState`. |
+| `Mirage` | `bootstrap.rs` | Fluent embeddable entry point. `Mirage::new().mount(..).env(..).stdin(Stdio).run(cmd, args)` builds a `BootstrapOptions` and returns `Result<std::process::ExitStatus>`; `Mirage::start(cmd, args)` is the non-blocking variant returning a live `Child`. Duct-style naming (`run`/`start`, and later `output`/`pipe`). Re-exported at the crate root. |
+| `Bootstrap` / `BootstrapOptions` | `bootstrap.rs` | Embeddable entry point. `Bootstrap::new(BootstrapOptions)` builds the VFS from `mounts: Vec<Mount>`, resolves the guest workdir, then posix_spawn/seize/execve via the Init/ForkChild/ForkParent/Handover state machine. `Bootstrap::run(opts)` wraps new+start+`Child::wait` into a lower-level one-liner returning `Result<std::process::ExitStatus>`; `Bootstrap::start(opts)` spawns the hypervisor thread and returns a `Child`. `BootstrapOptions` implements `Default` (fresh stats, `env::current_dir()`, host identity). `stdin/stdout/stderr: Stdio` default `Inherit`; `quiet()` on `Mirage` is sugar for all-`Null`. |
+| `Stdio` | `process/mod.rs` | `enum Stdio { Inherit, Null, Piped }` mirroring `std::process::Stdio`. Redirected via parent-side `posix_spawn_file_actions` (`addopen` `/dev/null`, `adddup2` pipe child-end); the parent-held `Piped` peer end stays open for the guest's lifetime (no SIGPIPE / premature EOF), owned by `ParentPipes` in the `Child` handle and closed when it drops. Re-exported at the crate root. |
+| `Child` / `ParentPipes` | `process/mod.rs` | `Mirage::start` handle to a guest running on a background hypervisor thread. `wait()`/`exit_code()` collect the status (channel-driven); `stdin`/`stdout`/`stderr` hold the `Piped` ends. Dropping a `Child` does **not** kill the guest. Re-exported at the crate root. |
+| `Hypervisor` | `hypervisor.rs` | Event loop. `HashMap<Pid, TracedThread>`. Owned by the `Child`'s background thread. |
+| `TracedThread` | `thread.rs` | One per thread. Holds `TraceeThread`, `Shared<ProcessEnvironment>`, `WorkState`. |
+| `Shared<T>` | `shared.rs` | `Arc<RefCell<T>>` with `unsafe impl Send + Sync`. Crosses the thread boundary only as part of the bootstrap state moved atomically into the hypervisor thread (the ptrace relationship is bound to that thread). `RefCell`'s borrow-checker remains the backstop against data races. |
 | `ProcessEnvironment` | `process_env.rs` | Per-process (shared across threads): cwd, fd table, scratch area. |
 | `WorkState` | `work_state.rs` | Per-thread transient state: tracked rewrites, mmap injections, signals, group-stop/tracing flags. |
 | `VFS` | `vfs/mod.rs` | Path resolution, CoW, readdir. Holds `mount_stack: MountStack`. |
