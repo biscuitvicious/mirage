@@ -1,10 +1,10 @@
-# Library Process API & IPC Plan (Phases 5-10)
+# Library Process API & IPC Plan (Phases 5-11)
 
 > **Goal:** Turn `Mirage` into a full `std::process::Command`/`duct`-grade process-management library: configurable stdio (inherit/null/piped), capture and logging, `start()`/`wait()` handles, guest↔guest pipelines, and finally an **event-driven multiplexing hypervisor** so many traced guests + their I/O can coexist in one thread.
 
 > **Phases 1-4 landed** (spawn & embeddability hardening: env-safe builder init, Gauntlet Mount migration, `posix_spawn`, Android 11/15 validation) — see [`plan/done/SPAWN_EMBEDDABILITY.md`](done/SPAWN_EMBEDDABILITY.md).
 
-**Remaining estimated scope (Phases 5-10):** ~1000-1500 lines across `src/tracer/bootstrap.rs`, `src/tracer/hypervisor.rs`, a new `src/tracer/process/` module, and `tests/`. Landed in 6 atomic phases.
+**Remaining estimated scope (Phases 5-11):** ~1000-1500 lines across `src/tracer/bootstrap.rs`, `src/tracer/hypervisor.rs`, a new `src/tracer/process/` module, and `tests/`. Landed in 7 atomic phases.
 
 ---
 
@@ -17,7 +17,8 @@
 - [ ] **Phase 7: Output capture + logging** — `Child::output()` returns captured stdout/stderr + exit code (reader threads drain pipes while the hypervisor thread runs — no pipe-buffer deadlock). Optional line-streaming/logging hook.
 - [ ] **Phase 8: Pipelines** — compose two guests (`a | b`) over a shared unix pipe, each hypervisor on its own thread, running concurrently (streaming, no deadlock). `Pipeline` builder type.
 - [ ] **Phase 9: Event-driven multiplexing hypervisor** — replace the blocking `waitpid` loop with a `poll()`/`epoll()` loop over `pidfd`s (child-exit wakes) + a SIGCHLD self-pipe/signalfd + guest pipe fds. Single thread services N guests + their I/O. Thread-per-guest becomes optional.
-- [ ] **Phase 10 (deferred): Async integration** — expose the Phase 9 event loop as a `Future` so the hypervisor can be embedded in a tokio/async runtime. Stretch goal; only if the Phase 9 loop is structured with that in mind.
+- [ ] **Phase 10: In-VFS closures** — run embedder-registered Rust closures inside the virtual filesystem with fork-like call/return ergonomics, but **without `fork()`**: `register_in_vfs_entry!` + `Mirage::run_in_vfs`/`spawn_in_vfs`, shipping the closure's environment and result over a memfd via the existing `.init_array` trampoline re-entry (multithread-safe — the guest is a fresh `posix_spawn` of `/proc/self/exe`). A runtime-guarded `fork_in_vfs` remains the escape hatch for genuine arbitrary captures.
+- [ ] **Phase 11 (deferred): Async integration** — expose the Phase 9 event loop as a `Future` so the hypervisor can be embedded in a tokio/async runtime. Stretch goal; only if the Phase 9 loop is structured with that in mind.
 
 ---
 
@@ -27,7 +28,7 @@ Mirage already exposes a fluent `Mirage::run(cmd, args) -> Result<ExitStatus>` (
 
 The fundamental insight: **the VFS virtualizes path syscalls (open/stat/execve), not raw fd I/O.** `read`/`write` on an inherited pipe fd passes straight through the ptrace filter (there is no read/write handler in `handle/mod.rs` today). Therefore stdio redirection is mechanically just fd plumbing in the child — the same place `silence()` (bootstrap.rs:684) already dup2s `/dev/null` onto 0/1/2. The hard problems are *lifecycle* (returning a handle while the hypervisor runs) and *concurrency* (two guests feeding each other, or capturing output without deadlocking on a full pipe buffer).
 
-Phases 5-8 are incremental and each one lands value on its own. Phase 6 (`start()`/`Child`) is the enabler for everything after (capture, pipelines). Phase 9 is the "scaling demands" payoff: an event-driven loop that multiplexes many traced processes and their pipes in one thread, which is what advanced use cases (fan-out pipelines, long-running daemon guests, embedding in async runtimes) require. The `posix_spawn` foundation and Android validation (Phases 1-4) already completed the embeddability safety matrix.
+Phases 5-8 are incremental and each one lands value on its own. Phase 6 (`start()`/`Child`) is the enabler for everything after (capture, pipelines). Phase 9 is the "scaling demands" payoff: an event-driven loop that multiplexes many traced processes and their pipes in one thread, which is what advanced use cases (fan-out pipelines, long-running daemon guests, embedding in async runtimes) require. Phase 10 (in-VFS closures) turns the embedder itself into a guest: registered Rust closures run inside the VFS with fork-like call/return ergonomics, delivered through the same `.init_array` trampoline re-entry that already makes `Mirage::run` embeddable — so it is multithread-safe without ever calling `fork()`. The `posix_spawn` foundation and Android validation (Phases 1-4) already completed the embeddability safety matrix.
 
 ## 2. Core Design Points
 
@@ -37,6 +38,7 @@ Phases 5-8 are incremental and each one lands value on its own. Phase 6 (`start(
 * **Capture needs a reader thread.** A pipe holds ~64KB; if the guest fills it while the parent is blocked inside `hypervisor.run()`, the guest blocks forever. With the hypervisor on its own thread (Phase 6), a second thread drains the pipe into a `Vec` until EOF (which happens when the child exits and closes the write end). `output()` = join drain threads + join hypervisor thread.
 * **Pipelines = shared fd + two hypervisor threads.** `a.stdout → pipe → b.stdin`: the pipe is created up front, both fds inherited through each guest's fork, both hypervisors run concurrently on separate threads. Ptrace is per-tracer-thread, so independent traced children on separate threads are fine.
 * **Event-driven multiplexing (Phase 9) uses `pidfd` + `poll`.** `pidfd_open(pid)` yields a pollable fd for child exit; ptrace stops arrive as SIGCHLD, so a self-pipe or `signalfd` wakes the poll loop, which then drains `waitpid(WNOHANG)`. The loop's fd set = pidfds (one per traced process) ∪ signal wakeup fd ∪ guest pipe fds. Syscall-handling logic in `hypervisor.rs` is unchanged; only the blocking I/O points change.
+* **In-VFS closures (Phase 10) reuse the trampoline re-entry, not `fork`.** An *anonymous* call-site closure cannot cross an exec boundary — the child is a fresh exec (no heap), the closure is an anonymous symbol (unnameable across processes, and PIE/ASLR makes code pointers non-portable), and the trampoline intercepts before `main` ever runs. The closure is therefore a **registered entry** (`register_in_vfs_entry!`); state flows through an explicit `Serialize` environment shipped over a memfd (inherited fd, same slot pattern as `TrampolinePayload`), and the result returns the same way. Call/return looks like a spawned task; multithread-safety is inherited from `posix_spawn`/exec. True arbitrary captures are only achievable via `fork` — provided as a runtime-guarded `fork_in_vfs` (single-thread check), never as the default.
 * **`Hypervisor: Send` is a hard prerequisite** for the thread-based phases (5–8). Audit `VFS`/`TracedThread`/`ProcessEnvironment` for `!Send` members (`Arc<RefCell<_>>` is Send when the inner type is Send). If something is `!Send`, the fallback is a channel-pumped hypervisor — but the thread model is strongly preferred and Phase 9 removes the dependency anyway.
 * **API naming (settled):** duct-style. `run()` = execute to completion, return `Result<std::process::ExitStatus>` (preserves exit-vs-signal, has `.code()`/`.signal()`/`.success()`; a bare `i32` would collapse "exited 137" and "killed by SIGKILL"); `start()` = spawn without waiting; `output()` = capture; `pipe()` = compose. The binary boundary (`app.rs` → `main()`) reduces to a `u8` `ExitCode` (shell convention `128 + signal` on signal death).
 
@@ -143,7 +145,30 @@ Phases 5-8 are incremental and each one lands value on its own. Phase 6 (`start(
 
 ---
 
-### Phase 10 (deferred): Async integration
+### Phase 10: In-VFS closures — `run_in_vfs`/`spawn_in_vfs` (trampoline re-entry + memfd payload)
+
+**Goal:** run embedder-registered Rust closures *inside* the virtual filesystem with fork-like call/return semantics — pass an environment in, get a typed result out — without ever calling `fork()`. The guest is a fresh `posix_spawn` of `/proc/self/exe`, so it is safe from multithreaded embedders by construction; the `.init_array` trampoline (`__mirage_trampoline__`, bootstrap.rs:855) already intercepts the child before `main`, which is exactly the hook this phase extends.
+
+**Why not literal closures (the constraint):** a call-site *anonymous* closure cannot cross the exec boundary. The child is a fresh process (no heap, so no captures); the closure is an anonymous symbol the child cannot name (and PIE/ASLR means a code pointer can't be handed over); and the trampoline never runs `main`, so call-site code never executes in the child. "True" arbitrary cross-process closures have exactly two mechanisms in existence — **fork** (copies the heap) or **bytecode/WASM** (serializes code) — and neither fits the no-fork embeddability contract. So the closure ships as a **registered, non-capturing entry** whose state is an explicit `Serialize` environment. This is the intended deviation from "closure" naming; document it loudly.
+
+1. **Entry registry.** `mirage::register_in_vfs_entry!`-generated entries: a non-capturing closure coerces to a `fn` pointer (a plain data symbol present identically in the parent and any re-exec'd child), pushed into a process-global `static REGISTRY: OnceLock<Mutex<HashMap<&'static str, Entry>>>` by a constructor. Signature: `FnOnce(E) -> Result<R>`, `E: Serialize + DeserializeOwned + Send + 'static`, `R: Serialize + DeserializeOwned + Send + 'static`.
+   - *Implementation note — constructor ordering:* the child's registry must be populated before the trampoline's closure branch looks it up. `.init_array` entries run in link order, which is observable but not ABI-guaranteed. Prefer a `ctor`-style constructor (source-order) and have the trampoline closure branch call an explicit `build_registry()` (idempotent) *before* lookup, so ordering is never load-bearing.
+2. **Env in / result out via memfd.** Parent serializes `E`, writes it into a `memfd_create` region, and passes the fd to the child through `posix_spawn_file_actions` (dup2 onto a magic fd — the same slot pattern the current `TrampolinePayload` fd uses). Extend `TrampolinePayload` (or add a sibling struct) with the entry name + env memfd. The child writes the serialized `Result<R, String>` into a second memfd (or the same one, seeked) and `_exit`s with a status byte encoding success/failure, so `wait()` works even if deserialization fails. *(Android note: `memfd_create` is 3.17+/API 27; old Termux kernels may lack it — fall back to a `O_TMPFILE`/temp file; the fd channel itself is unchanged.)*
+3. **Child routing.** In `check_trampoline`, recognize a new marker (`__mirage_vfs_closure__`) and route to `dispatch_vfs_closure` instead of `BootstrapForkChild::dispatch`: read + deserialize `E`, look up the entry, call it **in place of the guest exec** — the child process *is* the traced guest now, and the hypervisor (parent side) virtualizes every path syscall the closure makes. Reuse the entire existing bootstrap protocol (posix_spawn → seize → sync-pipe barrier → seccomp install on the hypervisor's go → run); only the child's pre-main payload changes from "exec the guest binary" to "call the closure". The closure can `println!`/`eprintln!` and use the configured `Stdio` (inherit/null/piped) like any guest.
+4. **API surface.**
+   - `mirage::register_in_vfs_entry!(name, |env: E| -> Result<R> { ... })` — macro, type-checks the `FnOnce(E) -> Result<R>` shape.
+   - `Mirage::run_in_vfs<E, R>(name, env: E) -> Result<R>` — blocking; `spawn_in_vfs` + `join`.
+   - `Mirage::spawn_in_vfs<E, R>(name, env: E) -> Result<InVfsTask<R>>` — non-blocking; `InVfsTask` wraps the Phase 6 `Child` (owning the result memfd) and exposes `join(self) -> Result<R>` plus the piped stdio ends while running. Naming subject to review — could instead extend `Child` with an optional typed-result slot.
+   - Shutdown: dropping the task reaps the guest via the existing EXITKILL path (tracer-thread exit); a graceful detach can ride the Phase 6 control-channel work later.
+5. **Guarded `fork_in_vfs` escape hatch.** For genuine capture semantics: `fork_in_vfs(closure)` performs a runtime single-thread check (`/proc/self/task` count), panics with a clear message in a multithreaded embedder, otherwise `fork()`s, seizes, and runs the closure directly (captures live in the copied heap). The `ForkChild` machinery (bootstrap.rs:642) is the foundation. Documented as the power-tool; the trampoline path is the default.
+6. **Fd-passing extension (out of v1).** Live OS objects (already-open fds, sockets) cross via **inheritance**, not serialization: the parent keeps them non-CLOEXEC for the spawn and the closure reads them from its inherited table. A future `InheritedFd(i32)` env type can validate them child-side. Note it in the docs; do not build it into v1.
+7. **Tests.** e2e (`tests/e2e_gauntlet.rs`): entry reads a file through a bind/overlay mount and writes one back; env→result round-trip with non-trivial types; `println!` into a piped stdout read by the caller; blocking and non-blocking variants; **multithreaded-embedder safety** (spawn an entry while sibling threads run — the no-fork guarantee); entry panic → clean error surfaced via `join`; drop-task → guest reaped; `fork_in_vfs` capture semantics + its single-thread guard. Unit tests for registry construction, memfd env/result round-trip, and trampoline marker routing.
+
+**Deliverable:** `register_in_vfs_entry!` + `run_in_vfs`/`spawn_in_vfs` + the memfd payload channel; embedder closures run under the VFS with fork-like call/return semantics, multithread-safe by construction; guarded `fork_in_vfs` for true captures; `examples/` gains an in-VFS closure demo.
+
+---
+
+### Phase 11 (deferred): Async integration
 
 **Goal:** make the Phase 9 event loop embeddable in a tokio/async runtime.
 
@@ -164,6 +189,9 @@ Phases 5-8 are incremental and each one lands value on its own. Phase 6 (`start(
 
 - **`Hypervisor: Send`** (Phase 6 prerequisite). Fallback: channel-pumped hypervisor; affects Phases 6–8 only, not 9.
 - **`signalfd`/`pidfd` on Android/Termux** (Phase 9). Both may be unavailable or version-gated on old kernels; self-pipe fallback for SIGCHLD and pure-`waitpid` fallback for exit detection.
+- **Trampoline constructor ordering** (Phase 10) — the entry registry must be populated in the re-exec'd child before the trampoline's closure branch looks it up; `.init_array` is link-order. Mitigation: `ctor`-style constructors + an explicit `build_registry()` call before lookup.
+- **`memfd_create` on Android/Termux** (Phase 10) — 3.17+/API 27; `O_TMPFILE`/temp-file fallback keeps the fd channel portable.
+- **Serialization bound** (Phase 10) — `Env`/`R` must be `Serialize`; live OS objects cross via fd inheritance, not serialization (documented extension, out of v1). Truly arbitrary capture closures are fork-only (`fork_in_vfs`, single-thread-guarded).
 - **Pipe-buffer deadlock** (Phases 7/8) — mitigated by reader threads (7) and concurrent hypervisors (8); Phase 9 must preserve concurrency within the single loop.
 - **`quiet` vs `Stdio`** — `quiet: bool` is removed from `BootstrapOptions`; any external callers (embedders, tests) must migrate to `Stdio`.
 - **Naming (settled)** — duct-style: `run()`/`start()`/`output()`/`pipe()`, with `run()`/`Child::wait()` returning `std::process::ExitStatus` (implemented for `run`; `Child::wait` inherits it in Phase 6).
