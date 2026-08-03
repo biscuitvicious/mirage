@@ -101,4 +101,10 @@ cargo test test_cow_workflow -- --nocapture          # single test
 cargo fmt --all -- --check
 ```
 
+When you're finished with a task, do a cleanup & code review sweep of the entire change set, then add missing unit & e2e tests motivated by the change set, then run `scripts/check-all-the-things --pre-commit`.
+
+While working on a task, run `scripts/check-all-the-things` for fast validation feedback.
+
+When running the validation scripts, prefer not to mask the output or pipe the output into head/tail/etc. — it's easier to see what's going on. The scripts are written to be low-output, high signal.
+
 CI: clippy/fmt across 4 targets. Unit tests on x86_64-gnu, x86_64-musl, aarch64-musl (QEMU). Android compiles only.
