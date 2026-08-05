@@ -35,7 +35,7 @@
 
 use std::{
     fs::{self, File},
-    os::unix::prelude::*,
+    os::unix::{net::UnixStream, prelude::*},
 };
 
 use gauntlet::{Result, *};
@@ -1089,5 +1089,174 @@ fn test_guest_closure_writes_through_overlay(#[case] gauntlet: Gauntlet) -> Resu
     );
     // The lower layer stays untouched.
     assert!(!gauntlet.overlay("/work").lower("from_closure.txt").exists());
+    Ok(())
+}
+
+// ── Phase 12: fd inheritance for in-guest closures ──────────────────────────
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct InheritFdEnv {
+    fd: mirage::InheritedFd,
+}
+#[derive(serde::Serialize, serde::Deserialize, PartialEq, Debug)]
+struct InheritFdOut {
+    bytes: Vec<u8>,
+}
+
+mirage::register_guest_entry!(
+    "read_inherited_fd",
+    |env: InheritFdEnv| -> anyhow::Result<InheritFdOut> {
+        use std::io::Read;
+        // SAFETY: `InheritedFd`'s deserialization validated the fd is open.
+        let mut file = unsafe { std::fs::File::from_raw_fd(env.fd.raw()) };
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)
+            .map_err(|e| anyhow::anyhow!(e))?;
+        Ok(InheritFdOut { bytes })
+    }
+);
+
+/// An inherited pipe read end crosses into the guest (CLOEXEC cleared for the
+/// spawn, restored after); the closure reads it to EOF inside the VFS.
+#[apply(gauntlet_test)]
+fn test_guest_closure_inherited_pipe_fd(#[case] gauntlet: Gauntlet) -> Result<()> {
+    if !gauntlet.is_library() {
+        return Ok(());
+    }
+    let (read_end, write_end) = test_pipe();
+    let payload = b"fd-inherited payload";
+    unsafe {
+        let n = libc::write(
+            write_end,
+            payload.as_ptr() as *const libc::c_void,
+            payload.len(),
+        );
+        assert_eq!(n, payload.len() as isize);
+        libc::close(write_end);
+    }
+    let out: InheritFdOut = case_mirage(&gauntlet).inherit_fd(read_end).run_in_guest(
+        "read_inherited_fd",
+        InheritFdEnv {
+            fd: mirage::InheritedFd::new(read_end),
+        },
+    )?;
+    assert_eq!(out.bytes, payload);
+    unsafe { libc::close(read_end) };
+    Ok(())
+}
+
+/// Streaming: a producer thread writes > a pipe buffer while the closure
+/// drains the inherited fd incrementally — no full buffering in the parent,
+/// no deadlock (the closure's reads unblock the producer).
+#[apply(gauntlet_test)]
+fn test_guest_closure_inherited_fd_streaming(#[case] gauntlet: Gauntlet) -> Result<()> {
+    if !gauntlet.is_library() {
+        return Ok(());
+    }
+    // The write end must be CLOEXEC: the guest inherits every non-CLOEXEC fd
+    // at spawn, so a held-open write end would be inherited too and EOF would
+    // never fire. `inherit_fd(read_end)` clears CLOEXEC on the read end only.
+    let mut fds = [0; 2];
+    assert_eq!(
+        unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) },
+        0,
+        "pipe2 failed"
+    );
+    let (read_end, write_end) = (fds[0], fds[1]);
+    let payload = vec![0xabu8; 256 * 1024]; // > 64KB pipe buffer
+    let payload_len = payload.len();
+    std::thread::spawn(move || {
+        let mut off = 0;
+        while off < payload.len() {
+            let n = unsafe {
+                libc::write(
+                    write_end,
+                    payload[off..].as_ptr() as *const libc::c_void,
+                    payload.len() - off,
+                )
+            };
+            assert!(n > 0, "producer write failed");
+            off += n as usize;
+        }
+        unsafe { libc::close(write_end) };
+    });
+    let out: InheritFdOut = case_mirage(&gauntlet).inherit_fd(read_end).run_in_guest(
+        "read_inherited_fd",
+        InheritFdEnv {
+            fd: mirage::InheritedFd::new(read_end),
+        },
+    )?;
+    assert_eq!(out.bytes.len(), payload_len);
+    assert!(out.bytes.iter().all(|&b| b == 0xab));
+    unsafe { libc::close(read_end) };
+    Ok(())
+}
+
+/// Child-side validation: a closed fd is a clean `Err` from `join` (the
+/// Child-side validation: an `InheritedFd` env value whose number the parent
+/// never announced (no matching `inherit_fd`) is a clean `Err` from `join` —
+/// deterministic, unlike a closed-before-spawn number, whose slot the guest
+/// may have reused for an internal fd (undetectable by number alone).
+#[apply(gauntlet_test)]
+fn test_guest_closure_inherited_fd_not_announced(#[case] gauntlet: Gauntlet) -> Result<()> {
+    if !gauntlet.is_library() {
+        return Ok(());
+    }
+    let (read_end, _write_end) = test_pipe();
+    // Deliberately NOT inherit_fd(read_end): the env claims a number the
+    // parent never announced.
+    let err: anyhow::Result<InheritFdOut> = case_mirage(&gauntlet).run_in_guest(
+        "read_inherited_fd",
+        InheritFdEnv {
+            fd: mirage::InheritedFd::new(read_end),
+        },
+    );
+    let msg = err.unwrap_err().to_string();
+    assert!(
+        msg.contains("not in the inherited set"),
+        "unexpected error: {msg}"
+    );
+    unsafe { libc::close(read_end) };
+    Ok(())
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct WriteInheritFdEnv {
+    fd: mirage::InheritedFd,
+}
+
+mirage::register_guest_entry!(
+    "write_inherited_fd",
+    |env: WriteInheritFdEnv| -> anyhow::Result<()> {
+        use std::io::Write;
+        // SAFETY: validated open by `InheritedFd`'s deserialization.
+        let mut file = unsafe { std::fs::File::from_raw_fd(env.fd.raw()) };
+        file.write_all(b"hello from the guest")
+            .map_err(|e| anyhow::anyhow!(e))?;
+        Ok(())
+    }
+);
+
+/// The closure can also WRITE to an inherited fd — here a socket pair: the
+/// guest writes a response through the inherited end, the parent reads it
+/// from the peer.
+#[apply(gauntlet_test)]
+fn test_guest_closure_inherited_socket_writeback(#[case] gauntlet: Gauntlet) -> Result<()> {
+    if !gauntlet.is_library() {
+        return Ok(());
+    }
+    use std::io::Read;
+    let (a, mut b) = UnixStream::pair()?;
+    let _: () = case_mirage(&gauntlet)
+        .inherit_fd(a.as_raw_fd())
+        .run_in_guest(
+            "write_inherited_fd",
+            WriteInheritFdEnv {
+                fd: mirage::InheritedFd::new(a.as_raw_fd()),
+            },
+        )?;
+    let mut buf = vec![0u8; 64];
+    let n = b.read(&mut buf)?;
+    assert_eq!(&buf[..n], b"hello from the guest");
     Ok(())
 }

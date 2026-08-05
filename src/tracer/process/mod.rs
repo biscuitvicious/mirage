@@ -1,7 +1,7 @@
 use std::{
     fs::File,
     io::{self, Read},
-    os::fd::OwnedFd,
+    os::{fd::OwnedFd, unix::io::RawFd},
     sync::mpsc,
     thread::JoinHandle,
 };
@@ -83,9 +83,9 @@ impl Stdio {
     /// `child_end` onto `target`.
     pub(crate) fn action(
         self,
-        override_fd: Option<std::os::unix::io::RawFd>,
+        override_fd: Option<RawFd>,
         target: i32,
-        child_end: Option<std::os::unix::io::RawFd>,
+        child_end: Option<RawFd>,
     ) -> StdioAction {
         if let Some(fd) = override_fd {
             return StdioAction::Dup2 { fd, target };

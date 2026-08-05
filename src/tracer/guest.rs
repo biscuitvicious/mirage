@@ -58,11 +58,78 @@ use std::{
 
 use anyhow::{Context, Result, anyhow};
 use nix::errno::Errno;
+use util::ffi::{IntoCString, TryIntoCString};
 
 use crate::tracer::{
     bootstrap::{Bootstrap, BootstrapOptions},
     process::Child,
 };
+
+/// An fd passed to an in-guest closure via inheritance (Phase 12): the fd
+/// number crosses in the serialized env; the guest validates it is open
+/// **before the closure runs**, so a missing/closed fd is a clean `Err` from
+/// `join`, never an `EBADF` surprise mid-loop.
+///
+/// The parent keeps the fd non-CLOEXEC for the spawn (`Mirage::inherit_fd`);
+/// the number is the same in the guest (inherited, not dup'd). The fd is
+/// visible in the guest's `/proc/self/fd` for the closure's lifetime (same as
+/// the env/result memfds).
+#[derive(Debug, Clone, Copy)]
+pub struct InheritedFd {
+    fd: i32,
+}
+
+impl InheritedFd {
+    pub fn new(fd: i32) -> Self {
+        Self { fd }
+    }
+
+    /// The raw fd number, valid inside the guest.
+    pub fn raw(&self) -> i32 {
+        self.fd
+    }
+}
+
+/// The inherited fd numbers the guest's trampoline announced for this
+/// closure run (Phase 12); `InheritedFd` validates env values against this
+/// set, so a number that was closed-and-reused by an internal fd is rejected
+/// rather than false-positived. Populated by `dispatch_closure` before the
+/// env deserializes; single-threaded guest, uncontended.
+static INHERITED_FDS: std::sync::OnceLock<std::sync::Mutex<Vec<i32>>> = std::sync::OnceLock::new();
+
+impl serde::Serialize for InheritedFd {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_i32(self.fd)
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for InheritedFd {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let fd = i32::deserialize(d)?;
+        // Child-side validation, both halves required:
+        // (a) the fd number is in the inherited set announced by the parent
+        //     (a closed-and-reused number is NOT — it would collide with an
+        //     internal fd like the env memfd);
+        // (b) the fd is open in the guest.
+        // SAFETY: fcntl on a numeric fd; takes no ownership.
+        let announced = INHERITED_FDS
+            .get()
+            .map(|set| set.lock().unwrap().contains(&fd))
+            .unwrap_or(false);
+        let open = unsafe { libc::fcntl(fd, libc::F_GETFD) } >= 0;
+        if !announced {
+            return Err(serde::de::Error::custom(format!(
+                "inherited fd {fd} is not in the inherited set announced by the parent"
+            )));
+        }
+        if !open {
+            return Err(serde::de::Error::custom(format!(
+                "inherited fd {fd} is not open in the guest"
+            )));
+        }
+        Ok(Self { fd })
+    }
+}
 
 /// The erased per-entry callable: env bytes in, serialized envelope out.
 pub(crate) type ErasedCall = &'static (dyn Fn(&[u8]) -> Result<Vec<u8>, String> + Send + Sync);
@@ -198,6 +265,9 @@ pub(crate) struct ClosurePayload {
     pub(crate) name: CString,
     pub(crate) env_fd: i32,
     pub(crate) result_fd: i32,
+    /// The inherited fd numbers (Phase 12); the child validates
+    /// `InheritedFd` env values against this set before running the closure.
+    pub(crate) inherit_fds: Vec<i32>,
     pub(crate) seccomp: bool,
 }
 
@@ -218,6 +288,11 @@ impl ClosurePayload {
         buf.extend_from_slice(&(name_bytes.len() as u32).to_le_bytes());
         buf.extend_from_slice(name_bytes);
 
+        buf.extend_from_slice(&(self.inherit_fds.len() as u32).to_le_bytes());
+        for fd in &self.inherit_fds {
+            buf.extend_from_slice(&fd.to_le_bytes());
+        }
+
         buf
     }
 
@@ -236,8 +311,15 @@ impl ClosurePayload {
 
         let name_len = read_u32(&data, &mut cursor)? as usize;
         let name_bytes = take(&data, &mut cursor, name_len)?;
-        let name = CString::new(name_bytes[..name_bytes.len().saturating_sub(1)].to_vec())
-            .context("entry name contains a NUL")?;
+        let name = name_bytes[..name_bytes.len().saturating_sub(1)]
+            .try_into_cstring()
+            .map_err(|_| anyhow!("entry name contains a NUL"))?;
+
+        let inherit_len = read_u32(&data, &mut cursor)? as usize;
+        let mut inherit_fds = Vec::with_capacity(inherit_len);
+        for _ in 0..inherit_len {
+            inherit_fds.push(read_i32(&data, &mut cursor)?);
+        }
 
         Ok(Self {
             write_error_fd,
@@ -246,6 +328,7 @@ impl ClosurePayload {
             name,
             env_fd,
             result_fd,
+            inherit_fds,
             seccomp,
         })
     }
@@ -313,6 +396,10 @@ pub(crate) fn dispatch_closure(payload: ClosurePayload) {
         // hypervisor resumes us — a clean, dispatch-free handover point.
         nix::sys::signal::raise(nix::sys::signal::Signal::SIGSTOP)
             .map_err(|e| anyhow!("raise SIGSTOP: {e}"))?;
+
+        // Announce the inherited fds before the env deserializes, so
+        // `InheritedFd` values validate against the parent's list.
+        INHERITED_FDS.get_or_init(|| std::sync::Mutex::new(payload.inherit_fds.clone()));
 
         // Read + deserialize the environment.
         let env_bytes = {
@@ -456,12 +543,16 @@ where
 
     let result_fd = create_secret_fd("mirage-guest-result")?;
 
+    let inherit_fds = opts.inherit_fds.clone();
     let init = match Bootstrap::new_closure(
         opts,
         crate::tracer::bootstrap::ClosureSpec {
-            name: CString::new(name).context("entry name contains a NUL")?,
+            name: name
+                .try_into_cstring()
+                .map_err(|_| anyhow!("entry name contains a NUL"))?,
             env_fd: env_fd.as_raw_fd(),
             result_fd: result_fd.as_raw_fd(),
+            inherit_fds,
         },
     )? {
         Bootstrap::Init(init) => init,
@@ -497,7 +588,7 @@ fn create_secret_fd(name: &str) -> Result<OwnedFd> {
     #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     const SYS_MEMFD_CREATE: libc::c_long = -1;
 
-    let c_name = CString::new(name).unwrap_or_else(|_| CString::new("mirage-vfs").unwrap());
+    let c_name = name.into_cstring(); // fixed names: no NUL possible
     let fd = unsafe { libc::syscall(SYS_MEMFD_CREATE, c_name.as_ptr(), 0) };
     if fd >= 0 {
         // SAFETY: fresh fd from the kernel, exclusively ours.

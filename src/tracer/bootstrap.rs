@@ -6,7 +6,7 @@ use std::{
     fs, io,
     os::{
         fd::{FromRawFd, OwnedFd},
-        unix::{ffi::OsStrExt, process::ExitStatusExt},
+        unix::{ffi::OsStrExt, io::RawFd, process::ExitStatusExt},
     },
     path::{Path, PathBuf},
     sync::mpsc,
@@ -33,7 +33,7 @@ use tracing::{debug, info, warn};
 use linux::ptrace::{WaitStatus, resume_cont, seize, waitpid};
 
 use util::{
-    ffi::{CStringResultExt, TryIntoCString, TryIntoCStrings},
+    ffi::{CStringResultExt, IntoCString, TryIntoCString, TryIntoCStrings},
     fmt::trunc::{JoinTruncate, Truncate},
     interp::read_elf_interp,
 };
@@ -108,6 +108,9 @@ pub struct ClosureSpec {
     pub name: CString,
     pub env_fd: i32,
     pub result_fd: i32,
+    /// Fds inherited into the guest (Phase 12); their numbers are validated
+    /// child-side by `InheritedFd` against this list.
+    pub inherit_fds: Vec<i32>,
 }
 
 #[derive(Debug)]
@@ -126,12 +129,16 @@ pub struct BootstrapInit {
     pub seccomp: bool,
     pub identity: IdentityConfig,
     /// Optional FD overrides applied in the child via posix_spawn file actions.
-    pub stdin_fd: Option<std::os::unix::io::RawFd>,
-    pub stdout_fd: Option<std::os::unix::io::RawFd>,
-    pub stderr_fd: Option<std::os::unix::io::RawFd>,
+    pub stdin_fd: Option<RawFd>,
+    pub stdout_fd: Option<RawFd>,
+    pub stderr_fd: Option<RawFd>,
     /// If set, the guest is an in-guest closure (Phase 10): the trampoline runs
     /// the registered entry instead of exec'ing a guest binary.
     pub closure: Option<ClosureSpec>,
+    /// Fds to inherit into the guest's fd table (Phase 12): CLOEXEC is
+    /// cleared for this spawn so the closure can read them via
+    /// [`InheritedFd`](crate::InheritedFd), then restored in the parent.
+    pub inherit_fds: Vec<RawFd>,
 }
 
 #[derive(Debug)]
@@ -208,9 +215,11 @@ pub struct BootstrapOptions {
     /// Override stdio FDs in the spawned child (via posix_spawn file actions).
     /// `None` means inherit the parent's FD. The FD is consumed (closed in the
     /// parent) after `posix_spawn` returns.
-    pub stdin_fd: Option<std::os::unix::io::RawFd>,
-    pub stdout_fd: Option<std::os::unix::io::RawFd>,
-    pub stderr_fd: Option<std::os::unix::io::RawFd>,
+    pub stdin_fd: Option<RawFd>,
+    pub stdout_fd: Option<RawFd>,
+    pub stderr_fd: Option<RawFd>,
+    /// Fds to inherit into the guest's fd table for this spawn (Phase 12).
+    pub inherit_fds: Vec<RawFd>,
 }
 
 impl Default for BootstrapOptions {
@@ -237,6 +246,7 @@ impl Default for BootstrapOptions {
             stdin_fd: None,
             stdout_fd: None,
             stderr_fd: None,
+            inherit_fds: Vec::new(),
         }
     }
 }
@@ -275,9 +285,10 @@ pub struct Mirage {
     stderr: Stdio,
     seccomp: bool,
     identity: IdentityConfig,
-    stdin_fd: Option<std::os::unix::io::RawFd>,
-    stdout_fd: Option<std::os::unix::io::RawFd>,
-    stderr_fd: Option<std::os::unix::io::RawFd>,
+    inherit_fds: Vec<RawFd>,
+    stdin_fd: Option<RawFd>,
+    stdout_fd: Option<RawFd>,
+    stderr_fd: Option<RawFd>,
 }
 
 impl Mirage {
@@ -296,6 +307,7 @@ impl Mirage {
             stdin_fd: None,
             stdout_fd: None,
             stderr_fd: None,
+            inherit_fds: Vec::new(),
         }
     }
 
@@ -372,22 +384,33 @@ impl Mirage {
     /// Override the child's stdin (FD 0) via `posix_spawn` file actions.
     /// The FD is redirected in the child only; the parent's FD is closed after
     /// spawn. Takes precedence over [`Mirage::stdin`].
-    pub fn stdin_fd(mut self, fd: std::os::unix::io::RawFd) -> Self {
+    pub fn stdin_fd(mut self, fd: RawFd) -> Self {
         self.stdin_fd = Some(fd);
         self
     }
 
     /// Override the child's stdout (FD 1) via `posix_spawn` file actions.
     /// Takes precedence over [`Mirage::stdout`].
-    pub fn stdout_fd(mut self, fd: std::os::unix::io::RawFd) -> Self {
+    pub fn stdout_fd(mut self, fd: RawFd) -> Self {
         self.stdout_fd = Some(fd);
         self
     }
 
     /// Override the child's stderr (FD 2) via `posix_spawn` file actions.
     /// Takes precedence over [`Mirage::stderr`].
-    pub fn stderr_fd(mut self, fd: std::os::unix::io::RawFd) -> Self {
+    pub fn stderr_fd(mut self, fd: RawFd) -> Self {
         self.stderr_fd = Some(fd);
+        self
+    }
+
+    /// Pass an already-open fd into the guest's inherited fd table for this
+    /// spawn (Phase 12): CLOEXEC is cleared for the spawn so an in-guest
+    /// closure can read the fd via its [`InheritedFd`](crate::InheritedFd)
+    /// env field, then restored in the parent. Thread-safe — no fork — so it
+    /// is valid from any thread of a multithreaded embedder. The fd must stay
+    /// open for the duration of the spawn.
+    pub fn inherit_fd(mut self, fd: RawFd) -> Self {
+        self.inherit_fds.push(fd);
         self
     }
 
@@ -565,6 +588,7 @@ impl Mirage {
             stdin_fd: self.stdin_fd,
             stdout_fd: self.stdout_fd,
             stderr_fd: self.stderr_fd,
+            inherit_fds: self.inherit_fds,
             ..BootstrapOptions::default()
         }
     }
@@ -838,6 +862,7 @@ impl Bootstrap {
             stdin_fd,
             stdout_fd,
             stderr_fd,
+            inherit_fds,
         } = opts;
         let (c_cmd, c_argv, c_envp) =
             Self::build_execv_arguments(cmd, args, keep_env, env_vars, host_env)?;
@@ -946,6 +971,7 @@ impl Bootstrap {
             stdout_fd,
             stderr_fd,
             closure: None,
+            inherit_fds,
         }))
     }
 
@@ -1329,11 +1355,12 @@ impl BootstrapInit {
                 name: closure.name.clone(),
                 env_fd: closure.env_fd,
                 result_fd: closure.result_fd,
+                inherit_fds: closure.inherit_fds.clone(),
                 seccomp,
             };
             (
                 payload.serialize(),
-                CString::new("__mirage_guest_closure__")?,
+                "__mirage_guest_closure__".into_cstring(),
             )
         } else {
             let payload = TrampolinePayload {
@@ -1345,7 +1372,7 @@ impl BootstrapInit {
                 envp: self.envp,
                 seccomp,
             };
-            (payload.serialize(), CString::new("__mirage_trampoline__")?)
+            (payload.serialize(), "__mirage_trampoline__".into_cstring())
         };
         unsafe {
             let mut written = 0;
@@ -1369,8 +1396,8 @@ impl BootstrapInit {
         let current_exe = env::current_exe().context("Failed to locate current_exe")?;
         let c_exe = current_exe.as_path().try_into_cstring().nix()?;
 
-        let arg0 = CString::new("mirage-trampoline")?;
-        let arg2 = CString::new(payload_read.to_string())?;
+        let arg0 = "mirage-trampoline".into_cstring();
+        let arg2 = payload_read.to_string().try_into_cstring().nix()?;
 
         let argv = [
             arg0.as_ptr(),
@@ -1497,6 +1524,20 @@ impl BootstrapInit {
             }
         }
 
+        // Phase 12: clear CLOEXEC on the inherited fds for this spawn so the
+        // guest inherits them (the closure reads them via `InheritedFd`);
+        // restore the flags after spawn, on every path.
+        let mut restore_cloexec: Vec<(i32, i32)> = Vec::new();
+        for &fd in &self.inherit_fds {
+            // SAFETY: fcntl on a caller-supplied fd; a closed fd is skipped
+            // (the closure's child-side validation surfaces it cleanly).
+            let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+            if flags >= 0 && flags & libc::FD_CLOEXEC != 0 {
+                unsafe { libc::fcntl(fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) };
+                restore_cloexec.push((fd, flags));
+            }
+        }
+
         let mut child_pid: libc::pid_t = 0;
         let spawn_res = unsafe {
             posix_spawn(
@@ -1515,6 +1556,15 @@ impl BootstrapInit {
 
         if has_file_actions {
             unsafe { posix_spawn_file_actions_destroy(fa_ptr) };
+        }
+
+        // Restore the inherited fds' CLOEXEC flags (the guest's copies were
+        // taken at exec; the parent's table is restored regardless of the
+        // spawn result).
+        for (fd, flags) in restore_cloexec {
+            // SAFETY: the fd was open at the clear; a concurrent close by the
+            // embedder is its own problem (EBADF is ignored).
+            unsafe { libc::fcntl(fd, libc::F_SETFD, flags) };
         }
 
         // Close the parent's copies of the override FDs and pipe child ends now
@@ -1591,6 +1641,7 @@ impl Bootstrap {
             stdin_fd,
             stdout_fd,
             stderr_fd,
+            inherit_fds,
             ..
         } = opts;
 
@@ -1648,6 +1699,7 @@ impl Bootstrap {
             stdout_fd,
             stderr_fd,
             closure: Some(closure),
+            inherit_fds,
         }))
     }
 }
