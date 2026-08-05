@@ -44,7 +44,7 @@ use crate::{
 };
 
 use super::{
-    process::{Child, ParentPipes, Stdio, StdioAction},
+    process::{Child, Output, ParentPipes, Stdio, StdioAction},
     shared::Shared,
     stats::ProgramStats,
     thread::TracedThread,
@@ -410,6 +410,27 @@ impl Mirage {
         self.start(cmd, args)?.wait()
     }
 
+    /// Run `cmd` with `args` inside the virtual filesystem and return its
+    /// captured piped stdout/stderr plus exit status
+    /// ([`std::process::Command::output`] parity).
+    ///
+    /// Forces `stdout`/`stderr` to [`Stdio::piped()`], exactly like
+    /// `std::process::Command::output()`, overriding any earlier
+    /// `.stdout(..)`/`.stderr(..)` configuration so capture always works; a
+    /// separately configured `stdin` is left as-is. The captured bytes are
+    /// drained concurrently with the hypervisor thread (see [`Child::output`]),
+    /// so MB-scale guest output never deadlocks.
+    pub fn output(
+        self,
+        cmd: impl AsRef<OsStr>,
+        args: impl IntoIterator<Item = impl AsRef<OsStr>>,
+    ) -> Result<Output> {
+        self.stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .start(cmd, args)?
+            .output()
+    }
+
     /// Start `cmd` with `args` inside the virtual filesystem without waiting,
     /// returning a live [`Child`] handle to the running guest.
     ///
@@ -473,6 +494,17 @@ impl Bootstrap {
     /// [`Mirage::run`].
     pub fn run(opts: BootstrapOptions) -> Result<std::process::ExitStatus> {
         Self::start(opts)?.wait()
+    }
+
+    /// Run a traced program to completion, returning its captured piped
+    /// stdout/stderr plus exit status.
+    ///
+    /// Lower-level counterpart of [`Mirage::output`] for embedders that use
+    /// `BootstrapOptions` directly: unlike the builder sugar it does **not**
+    /// force `Piped` — the caller must set `opts.stdout`/`opts.stderr` to
+    /// `Stdio::Piped` themselves, and [`Child::output`] fails fast otherwise.
+    pub fn output(opts: BootstrapOptions) -> Result<Output> {
+        Self::start(opts)?.output()
     }
 
     /// Bootstrap a traced program and start its hypervisor on a background
