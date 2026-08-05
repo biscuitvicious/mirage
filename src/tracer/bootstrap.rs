@@ -508,9 +508,9 @@ impl Mirage {
         self.spawn_in_guest(name, env)?.join()
     }
 
-    /// Spawn a registered in-guest closure without waiting (Phase 10): returns a
-    /// live [`GuestTask`](crate::GuestTask) wrapping the guest handle; the
-    /// entry's piped stdio ends are reachable through
+    /// Spawn a registered in-guest closure without waiting (Phase 10): returns
+    /// a live [`GuestTask`](crate::GuestTask) wrapping the guest handle;
+    /// the entry's piped stdio ends are reachable through
     /// [`GuestTask::child`](crate::GuestTask::child) while it runs. Collect
     /// the typed result with
     /// [`GuestTask::join`](crate::GuestTask::join).
@@ -1775,8 +1775,8 @@ impl BootstrapForkParent {
 
             // 3. WAIT FOR THE SETUP STOP. For guests, that is the execve stop (the kernel
             //    stops the child before the first instruction of the new binary); for
-            //    in-guest closures there is no re-exec, so the child raises SIGSTOP after its
-            //    setup instead.
+            //    in-guest closures there is no re-exec, so the child raises SIGSTOP after
+            //    its setup instead.
             // 3. WAIT FOR THE EXECVE STOP (guests) or the closure setup stop (in-guest
             //    closures: no re-exec, so the child raises SIGSTOP).
             if self.is_closure {

@@ -816,7 +816,8 @@ fn test_start_many_fails_cleanly_on_bad_command(#[case] gauntlet: Gauntlet) -> R
     Ok(())
 }
 
-// ── Phase 10: in-guest closures (registered entries, memfd payload) ───────────
+// ── Phase 10: in-guest closures (registered entries, memfd payload)
+// ───────────
 
 // The entries live in the *test binary's* `mirage_entries` section, so the
 // re-exec'd child (a fresh posix_spawn of /proc/self/exe) finds them through

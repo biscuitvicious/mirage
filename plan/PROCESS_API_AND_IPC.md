@@ -19,6 +19,8 @@
 - [x] **Phase 9: Event-driven multiplexing hypervisor** — replace the blocking `waitpid` loop with a `poll()`/`epoll()` loop over `pidfd`s (child-exit wakes) + a SIGCHLD self-pipe/signalfd + guest pipe fds. Single thread services N guests + their I/O. Thread-per-guest becomes optional. *(Deviations: pidfds were verified **not** to wake on ptrace stops → the wakeup is a SIGCHLD self-pipe handler + a tracked-pid `WNOHANG` sweep (never `waitpid(-1)`); loop-serviced pipes via a control channel, multiplexed mode only; `Mirage::start_many`/`Bootstrap::start_many`.)*
 - [x] **Phase 10: In-guest closures** — run embedder-registered Rust closures inside the virtual filesystem with fork-like call/return ergonomics, but **without `fork()`**: `register_guest_entry!` + `Mirage::run_in_guest`/`spawn_in_guest`, shipping the closure's environment and result over a memfd via the existing `.init_array` trampoline re-entry (multithread-safe — the guest is a fresh `posix_spawn` of `/proc/self/exe`). A runtime-guarded `fork_guest` remains the escape hatch for genuine arbitrary captures. *(Deviations: entries live in a linker section (`mirage_entries`, linkme pattern) instead of ctor-ordered constructors; the payload channel is a memfd with a temp-file fallback; the entry's call is a leaked `&'static dyn Fn` (closures that capture a fn pointer can't coerce to a plain `fn`); `fork_guest` deferred; closure stdio/env follow the standard builder.)*
 - [x] **Phase 11: Async integration** — expose the Phase 9 event loop as a `Future` so the hypervisor can be embedded in a tokio/async runtime. *(Landed as `Hypervisor::pump()`/`run_async()` + `Bootstrap::run_async`/`Mirage::run_async`; benchmarked honestly — no throughput win, the async path is marginally slower than the blocking loop in the same machine state; the value is the reactor hook, not performance.)*
+- [ ] **Phase 12 (deferred): `fork_guest` escape hatch** — genuine capture semantics for in-guest closures: a runtime single-thread check (`/proc/self/task` count), panicking with a clear message in a multithreaded embedder, otherwise `fork()` + seize + run the closure directly in the copied heap (captures live). The `ForkChild` machinery (bootstrap.rs) is the foundation. Niche because it uses `fork()` — the thing the architecture avoids — but the only way to run arbitrary-capturing closures.
+- [ ] **Phase 13 (deferred): tokio multi-threaded hypervisor** — **moved to its own plan: [TOKIO_MULTITHREADED_HYPERVISOR.md](TOKIO_MULTITHREADED_HYPERVISOR.md)**, a major rewrite (breaks the single-threaded-tracer contract: `Shared<T>` → `Arc<Mutex>`, `VfsRef` redesign, tokio task per guest). Do not start until a real async-embedding use case exists.
 
 ---
 
@@ -215,6 +217,38 @@ Phases 5-8 are incremental and each one lands value on its own. Phase 6 (`start(
 > * Resolve `VfsRef` (`*mut VFS`, re-pointed per-thread in `Hypervisor::run`). Deliberately **not** folded into `Shared` (auto-deref `&mut` from a `Send + Sync` type is an invisible UB source); revisit the VFS-shared design once the loop actually multiplexes.
 >
 > Do not reconsider the `Shared` vs `VfsRef` ergonomics question before this phase — the current asymmetry is the safety perimeter.
+
+---
+
+### Phase 12 (deferred): `fork_guest` — true capture closures
+
+**Goal:** run closures that capture arbitrary state inside the virtual
+filesystem, without the exec-boundary restrictions of the Phase 10 trampoline
+path. The only way to cross the exec boundary with a live heap is `fork()`.
+
+**Status: deferred.** The Phase 10 section's "Guarded `fork_in_vfs` escape
+hatch" is unimplemented; this is its dedicated phase.
+
+1. **API:** `Mirage::fork_guest(name, env) -> R` (blocking) / `spawn_guest`
+   — the closure is still a registered entry, but instead of shipping a
+   serialized env over a memfd, the guest is a `fork()`ed copy of the embedder
+   with the capture state already in the copied heap.
+2. **Single-thread guard:** check `/proc/self/task` count; panic with a clear
+   message in a multithreaded embedder (`fork()` in a multithreaded process is
+   the crash hazard the whole no-fork architecture avoids). The guard makes it
+   safe-but-limited.
+3. **Wiring:** reuse `BootstrapForkChild` (the tracee side) + the existing
+   seize/execve-stop protocol; the closure runs in place of the guest exec.
+   `fork()` in the *embedder* process means the closure's captures are live.
+4. **Tests:** capture semantics (closure reads a captured `Vec`), the
+   single-thread guard panics cleanly under a sibling thread, exit-status
+   parity with the trampoline path.
+
+---
+
+### Phase 13 (deferred): tokio multi-threaded hypervisor
+
+**Status: moved to its own plan — [TOKIO_MULTITHREADED_HYPERVISOR.md](TOKIO_MULTITHREADED_HYPERVISOR.md).** A major rewrite (breaks the single-threaded-tracer contract: `Shared<T>` → `Arc<Mutex>`, `VfsRef` redesign, one tokio task per guest, the Phase 11 wait4+handler constraint documented). See that document for the full design, migration phases (M1–M5), risks, and tests.
 
 ---
 
