@@ -234,3 +234,62 @@ echo "tar_stress: $N parallel roundtrips OK ($FILES_A files each)" >&2
     assert_eq!(status.code(), Some(0));
     Ok(())
 }
+
+/// Phase 9/11 experiment: N concurrent guests on ONE hypervisor loop
+/// (`start_many`) vs N thread-per-guest runs. The loop serializes stop
+/// handling but shares a single thread; the threads parallelize stops at the
+/// cost of N hypervisor threads. Reports both walls so the trade-off is
+/// measurable, not asserted.
+#[apply(gauntlet_test)]
+#[ignore = "benchmark"]
+fn test_many_guests_one_loop_vs_threads(#[case] gauntlet: Gauntlet) -> Result<()> {
+    const N: usize = 4;
+    // Dense *traced* stops under seccomp-on: io_loop with a 4KB file is
+    // openat+read+close per iteration — openat and close are in
+    // SECCOMP_TRACE_SYSCALLS, so each iteration costs 4 traced stops (read
+    // passes through the filter). Under bpf_off every syscall stops.
+    let gauntlet = gauntlet.with_tmp_bind_mount("/work", None, |bind| {
+        write(bind.join("payload.bin"), vec![0u8; 4096])?;
+        Ok(())
+    });
+    let scout = gauntlet.env.scout.clone();
+    let mut mounts = gauntlet.mounts.clone();
+    mounts.push(scout.mount());
+    let mirage = mirage::Mirage::new()
+        .mounts(mounts)
+        .seccomp(gauntlet.seccomp);
+    let cmd = scout.guest_cmd.to_string_lossy().into_owned();
+    let args = ["io_loop", "/work/payload.bin", "2000", "4096"];
+
+    // (a) One loop: all N guests multiplexed on a single hypervisor thread.
+    let t0 = std::time::Instant::now();
+    let children = mirage
+        .clone()
+        .start_many(vec![(cmd.clone(), args.to_vec()); N])?;
+    for child in children {
+        child.wait()?;
+    }
+    let loop_wall = t0.elapsed();
+
+    // (b) Thread-per-guest: N concurrent runs, each with its own hypervisor
+    // thread and blocking wait4 loop.
+    let t0 = std::time::Instant::now();
+    let handles: Vec<_> = (0..N)
+        .map(|_| {
+            let m = mirage.clone();
+            let c = cmd.clone();
+            std::thread::spawn(move || m.run(c, args.to_vec()))
+        })
+        .collect();
+    for h in handles {
+        h.join().expect("guest thread panicked")?;
+    }
+    let thread_wall = t0.elapsed();
+
+    eprintln!(
+        "many_guests(N={N}): one_loop={:.3}s  thread_per_guest={:.3}s",
+        loop_wall.as_secs_f64(),
+        thread_wall.as_secs_f64()
+    );
+    Ok(())
+}

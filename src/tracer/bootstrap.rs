@@ -419,9 +419,10 @@ impl Mirage {
     /// `exit_status.code()`/`exit_status.signal()` to distinguish a normal
     /// exit from a signal kill (a bare `i32` would collapse both to a single
     /// number).
-    /// Run `cmd` with `args` inside the virtual filesystem to completion on
-    /// the **async** hypervisor loop ([`Bootstrap::run_async`], Phase 11).
-    /// The returned future blocks its driving thread until the guest exits.
+    /// Run `cmd` with `args` inside the virtual filesystem to completion
+    /// behind a `Future` ([`Bootstrap::run_async`], Phase 11): the returned
+    /// future blocks its driving thread until the guest exits, tracing on
+    /// the plain blocking wait4 loop (single guest).
     pub async fn run_async(
         self,
         cmd: impl AsRef<OsStr>,
@@ -588,13 +589,14 @@ impl Bootstrap {
         Self::start(opts)?.wait()
     }
 
-    /// Run a single guest to completion on the **async** hypervisor loop
-    /// (Phase 11). The bootstrap and the event loop run on the calling
-    /// (executor) thread — the future blocks it until the guest exits (it
-    /// completes in a single `poll`), so it is safe on any executor; a
-    /// reactor that wants true fd-driven integration should own the
-    /// hypervisor on one thread and drive
-    /// [`Hypervisor::pump`](crate::Hypervisor::pump) itself.
+    /// Run a single guest to completion behind a `Future` (Phase 11). The
+    /// bootstrap and the tracer loop run on the calling (executor) thread —
+    /// the future blocks it until the guest exits (it completes in a single
+    /// `poll`), so it is safe on any executor. A single root uses the plain
+    /// blocking wait4 loop (no SIGCHLD handler — the lowest per-stop
+    /// wakeup); a reactor that wants fd-driven multiplexing should use
+    /// [`Hypervisor::pump`](crate::Hypervisor::pump) via
+    /// [`Bootstrap::start_many`](crate::Bootstrap::start_many).
     pub async fn run_async(opts: BootstrapOptions) -> Result<std::process::ExitStatus> {
         let init = match Self::new(opts)? {
             Bootstrap::Init(init) => init,
@@ -615,23 +617,12 @@ impl Bootstrap {
         // Hold the parent-held pipe ends open for the guest's lifetime (the
         // `Child` handle normally owns them).
         let _pipes = parent_pipes;
-        // Force the event loop (Phase 11) even for a single root: the default
-        // gate keeps `run()` on the blocking waitpid path, but `run_async` is
-        // the pump-driven loop. A dummy control channel (no children will
-        // register pipes) is enough to flip the gate on.
-        let (ctrl_tx, ctrl_rx) = mpsc::channel::<LoopMsg>();
-        let mut wake_fds = [0; 2];
-        let rc = unsafe { libc::pipe2(wake_fds.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) };
-        if rc != 0 {
-            return Err(anyhow!(
-                "pipe2 for the async loop control failed: {}",
-                io::Error::last_os_error()
-            ));
-        }
-        // SAFETY: fresh fds from pipe2, exclusively ours.
-        let ctrl_wake = unsafe { OwnedFd::from_raw_fd(wake_fds[0]) };
-        drop(ctrl_tx);
-        drop(unsafe { OwnedFd::from_raw_fd(wake_fds[1]) });
+        // A single root without serviced pipes needs no event loop: the plain
+        // blocking loop (no SIGCHLD handler) is the **wait4** path — the
+        // lowest per-stop wakeup. Installing the pump's handler would poison
+        // it (a handler + a spawned thread's wait4 breaks the ptrace-stop
+        // wakeup on some kernels). The pump stays for multiplexed loops and
+        // reactor-driven `pump(ZERO)`.
         let mut hypervisor = Hypervisor::new_many(
             vec![RootInput {
                 pid: root_thread.pid,
@@ -641,8 +632,9 @@ impl Bootstrap {
                 seccomp,
                 identity,
             }],
-            Some(ctrl_rx),
-            Some(ctrl_wake),
+            None,
+            None,
+            false,
         );
         let mut statuses = hypervisor.run_async().await?;
         Ok(statuses
@@ -771,7 +763,7 @@ impl Bootstrap {
                     }
                 }
                 let mut hypervisor =
-                    Hypervisor::new_many(root_inputs, Some(loop_rx), Some(wake_read));
+                    Hypervisor::new_many(root_inputs, Some(loop_rx), Some(wake_read), false);
                 let statuses = hypervisor.run_many();
                 for (i, tx) in result_txs.into_iter().enumerate() {
                     let _ = tx.send(match &statuses {

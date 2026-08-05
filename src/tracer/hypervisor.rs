@@ -176,7 +176,7 @@ impl Hypervisor {
             seccomp,
             identity,
         };
-        Self::new_many(vec![root_input], None, None)
+        Self::new_many(vec![root_input], None, None, false)
     }
 
     /// Build a multiplexed hypervisor over several independent guests
@@ -189,11 +189,13 @@ impl Hypervisor {
         roots: Vec<RootInput>,
         ctrl_rx: Option<mpsc::Receiver<LoopMsg>>,
         ctrl_wake: Option<OwnedFd>,
+        force_event_loop: bool,
     ) -> Self {
         // Only multiplexed hypervisors (multiple roots or a control channel)
         // use the SIGCHLD event loop; single children keep the original
-        // blocking-waitpid path.
-        let multiplexed = roots.len() > 1 || ctrl_rx.is_some();
+        // blocking-waitpid path. `force_event_loop` opts a single root in
+        // (used by `Bootstrap::run_async`).
+        let multiplexed = roots.len() > 1 || ctrl_rx.is_some() || force_event_loop;
         let wake_read = if multiplexed {
             ensure_sigchld_wakeup()
         } else {
