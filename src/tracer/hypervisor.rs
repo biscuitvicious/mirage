@@ -264,8 +264,23 @@ impl Hypervisor {
             self.roots.first().map(|r| r.seccomp).unwrap_or(false)
         );
 
-        // Fix up VFS pointers per root because the VFS moved into this struct
-        // by value. Also inject the shared syscall_time Arc and VFS stats Arc.
+        self.prepare()?;
+
+        info!("Done: Entering tracer loop");
+
+        if self.wake_read.is_some() {
+            self.run_event_loop()?;
+        } else {
+            self.run_legacy_loop()?;
+        }
+
+        self.finish_and_report();
+        Ok(self.collect_statuses())
+    }
+
+    /// Fix up the per-root VFS pointers and stats (the VFS moved into this
+    /// struct by value) and kickstart the roots.
+    fn prepare(&mut self) -> anyhow::Result<()> {
         let root_stats_ids: Vec<SharedId> = self.roots.iter().map(|r| r.stats.id()).collect();
         for (idx, root) in self.roots.iter_mut().enumerate() {
             let vfs_ref = VfsRef::new(&mut root.vfs);
@@ -278,7 +293,6 @@ impl Hypervisor {
             }
         }
 
-        // Kickstart all initial threads (the roots).
         let root_seccomp: HashMap<SharedId, bool> = self
             .roots
             .iter()
@@ -288,15 +302,10 @@ impl Hypervisor {
             let seccomp = root_seccomp[&thread.stats.id()];
             thread.resume(seccomp, ThreadAction::Resume)?;
         }
+        Ok(())
+    }
 
-        info!("Done: Entering tracer loop");
-
-        if self.wake_read.is_some() {
-            self.run_event_loop()?;
-        } else {
-            self.run_legacy_loop()?;
-        }
-
+    fn finish_and_report(&self) {
         for root in &self.roots {
             info!(
                 "[bench] program done [time: {:.1}s]",
@@ -304,12 +313,32 @@ impl Hypervisor {
             );
             root.stats.borrow().report_statistics();
         }
+    }
 
-        Ok(self
-            .roots
+    fn collect_statuses(&self) -> Vec<std::process::ExitStatus> {
+        self.roots
             .iter()
             .map(|root| std::process::ExitStatus::from_raw(root.exit_status.unwrap_or(0) as i32))
-            .collect())
+            .collect()
+    }
+
+    /// Drive the multiplexed event loop as a `Future` (Phase 11). The future
+    /// owns the loop: `pump(None)` blocks the driving thread on the
+    /// hypervisor's poll set until the next event, so this is equivalent to
+    /// [`Hypervisor::run`]'s loop but structured for an async runtime —
+    /// `tokio::spawn(hypervisor.run_async())` drives it on a worker thread,
+    /// and a reactor can instead own the fds and call
+    /// [`Hypervisor::pump`](Self::pump) with `Duration::ZERO`. Returns one
+    /// status per root, in input order.
+    pub async fn run_async(&mut self) -> anyhow::Result<Vec<std::process::ExitStatus>> {
+        self.prepare()?;
+        if self.wake_read.is_some() {
+            while !self.pump(None)? {}
+        } else {
+            self.run_legacy_loop()?;
+        }
+        self.finish_and_report();
+        Ok(self.collect_statuses())
     }
 
     /// Legacy loop: blocking/`WNOHANG`-polling `waitpid` over every traced
@@ -386,10 +415,23 @@ impl Hypervisor {
     /// pending stops (never `waitpid(-1)`, so the embedder's own children are
     /// never stolen).
     fn run_event_loop(&mut self) -> anyhow::Result<()> {
-        loop {
+        while !self.pump(None)? {}
+        Ok(())
+    }
+
+    /// Drive one iteration of the multiplexed event loop (Phase 11): block up
+    /// to `timeout` on the poll set (SIGCHLD wakeup pipe, loop-control wake,
+    /// serviced guest pipes), then handle everything that is ready. Returns
+    /// `true` once no traced thread remains.
+    ///
+    /// This is the reactor hook: `run_event_loop` is `while !pump(None)? {}`,
+    /// and an async runtime can drive the loop from its own fd set by calling
+    /// `pump(Duration::ZERO)` whenever the hypervisor's wakeup fds fire.
+    pub fn pump(&mut self, timeout: Option<std::time::Duration>) -> anyhow::Result<bool> {
+        {
             if self.threads.is_empty() && self.pending_children.is_empty() {
                 debug!("No children left. Exiting.");
-                break;
+                return Ok(true);
             }
 
             let mut pollfds: Vec<libc::pollfd> = Vec::with_capacity(self.pipes.len() + 2);
@@ -418,18 +460,24 @@ impl Hypervisor {
                 pipe_list.push(*fd);
             }
 
-            // 500ms timeout: insurance against lost SIGCHLD wakeups (e.g. the
-            // embedder replacing our handler mid-flight) — the sweep below
-            // runs on every iteration regardless, so a missed byte only
-            // delays reaping by one timeout, never hangs the loop.
-            let rc =
-                unsafe { libc::poll(pollfds.as_mut_ptr(), pollfds.len() as libc::nfds_t, 500) };
+            // Timeout: `Some(0)` is a non-blocking iteration for
+            // reactor-driven loops. The 500ms cap (for `None`) is insurance
+            // against lost SIGCHLD wakeups (e.g. the embedder replacing our
+            // handler mid-flight) — the sweep runs on every iteration
+            // regardless, so a missed byte only delays reaping by one
+            // timeout, never hangs the loop.
+            let ms = match timeout {
+                Some(d) => d.as_millis().min(500) as i32,
+                None => 500,
+            };
+            let rc = unsafe { libc::poll(pollfds.as_mut_ptr(), pollfds.len() as libc::nfds_t, ms) };
             if rc < 0 {
                 let err = io::Error::last_os_error();
                 if err.kind() == io::ErrorKind::Interrupted {
-                    continue;
+                    // Nothing ready: fall through — the sweep still runs.
+                } else {
+                    bail!("poll(2) failed: {}", err);
                 }
-                bail!("poll(2) failed: {}", err);
             }
             // rc == 0 (timeout) or rc > 0: sweep regardless. revents are
             // meaningful only when rc > 0.
@@ -512,7 +560,7 @@ impl Hypervisor {
                 }
             }
         }
-        Ok(())
+        Ok(self.threads.is_empty() && self.pending_children.is_empty())
     }
 
     fn drain_ctrl(&mut self) {

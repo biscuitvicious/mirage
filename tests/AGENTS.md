@@ -11,7 +11,7 @@
 | `e2e_stress.rs` | Deep nesting, batch ops, stress tests |
 | `e2e_threading.rs` | Multi-threaded fork/clone scenarios |
 | `e2e_real_world.rs` | Real-world scenario tests |
-| `e2e_bench.rs` | Benchmark tests (ignored by default) |
+| `e2e_bench.rs` | Benchmark tests (ignored by default): io_loop / mixed / tar_stress workloads, each on the blocking path and (Phase 11) on the async `run_async` pump path |
 
 ## Test Pattern
 

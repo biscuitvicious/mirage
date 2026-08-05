@@ -18,7 +18,7 @@
 - [x] **Phase 8: Pipelines** — compose two guests (`a | b`) over a shared unix pipe, each hypervisor on its own thread, running concurrently (streaming, no deadlock). `Pipeline` builder type. *(Deviations: shared-pipe wiring uses the existing FD-override handover rather than a new pipe-owning path; a SIGPIPE disposition reset was added to the guest trampoline so pipe semantics match std; `Command::pipe` on the gauntlet harness.)*
 - [x] **Phase 9: Event-driven multiplexing hypervisor** — replace the blocking `waitpid` loop with a `poll()`/`epoll()` loop over `pidfd`s (child-exit wakes) + a SIGCHLD self-pipe/signalfd + guest pipe fds. Single thread services N guests + their I/O. Thread-per-guest becomes optional. *(Deviations: pidfds were verified **not** to wake on ptrace stops → the wakeup is a SIGCHLD self-pipe handler + a tracked-pid `WNOHANG` sweep (never `waitpid(-1)`); loop-serviced pipes via a control channel, multiplexed mode only; `Mirage::start_many`/`Bootstrap::start_many`.)*
 - [x] **Phase 10: In-guest closures** — run embedder-registered Rust closures inside the virtual filesystem with fork-like call/return ergonomics, but **without `fork()`**: `register_guest_entry!` + `Mirage::run_in_guest`/`spawn_in_guest`, shipping the closure's environment and result over a memfd via the existing `.init_array` trampoline re-entry (multithread-safe — the guest is a fresh `posix_spawn` of `/proc/self/exe`). A runtime-guarded `fork_guest` remains the escape hatch for genuine arbitrary captures. *(Deviations: entries live in a linker section (`mirage_entries`, linkme pattern) instead of ctor-ordered constructors; the payload channel is a memfd with a temp-file fallback; the entry's call is a leaked `&'static dyn Fn` (closures that capture a fn pointer can't coerce to a plain `fn`); `fork_guest` deferred; closure stdio/env follow the standard builder.)*
-- [ ] **Phase 11 (deferred): Async integration** — expose the Phase 9 event loop as a `Future` so the hypervisor can be embedded in a tokio/async runtime. Stretch goal; only if the Phase 9 loop is structured with that in mind.
+- [x] **Phase 11: Async integration** — expose the Phase 9 event loop as a `Future` so the hypervisor can be embedded in a tokio/async runtime. *(Landed as `Hypervisor::pump()`/`run_async()` + `Bootstrap::run_async`/`Mirage::run_async`; benchmarked honestly — no throughput win, the async path is marginally slower than the blocking loop in the same machine state; the value is the reactor hook, not performance.)*
 
 ---
 
@@ -199,13 +199,15 @@ Phases 5-8 are incremental and each one lands value on its own. Phase 6 (`start(
 
 ---
 
-### Phase 11 (deferred): Async integration
+### Phase 11: Async integration
 
 **Goal:** make the Phase 9 event loop embeddable in a tokio/async runtime.
 
-1. **Expose a `Future` wrapper** over the poll loop (`Hypervisor::run_async()` returning a `Future<Output = Result<ExitStatus>>`), driving the poll fd-set from the runtime's reactor if the Phase 9 loop is structured to be poll-driven (e.g. exposes `poll_next` over its fd set).
-2. **Thread-safe handle:** `Child` becomes `Send + Sync`-friendly via `mpsc`/shared state so `tokio::spawn` can drive it.
-3. **Deferred** — do NOT start until Phase 9 is stable and an actual async embedding use case exists. The Phase 9 design should avoid burning bridges (keep the poll loop a pure, pumpable function), but do not add async-specific API now.
+**Status: landed** (benchmarked honestly — see below).
+
+1. **Landed as** `Hypervisor::pump(timeout) -> bool` (one event-loop iteration; the reactor hook — `run_event_loop` is `while !pump(None)? {}`, and a runtime can drive `pump(Duration::ZERO)` from its own fd set) and `Hypervisor::run_async() -> Future<Result<Vec<ExitStatus>>>` (drives the pump; `Bootstrap::run_async(opts)` / `Mirage::run_async(cmd, args)` wrap it for a single guest, forcing the event loop even for one root via a dummy control channel). The future blocks its driving thread (completes in one poll) so it is safe on any executor.
+2. **Not landed** — `Child` Send/Sync work was unnecessary: `Child` is already `Send` (sufficient for `tokio::spawn`), and the plan's deeper tokio-multithreaded-tracer redesign (Shared→Mutex, VfsRef) stays shelved.
+3. **Benchmark verdict — no win.** The motivating observation ("the async path is 17× faster than the blocking loop") was a machine artifact: this machine's idle/downclocked CPU state inflates the wakeup latency of a sleeping tracer thread to ~280µs/stop (verified: the same blocking run measures 3–10µs median with the CPU kept warm by spin burners, 280µs idle; both the wait4 and the pump paths pay it in the same state). Same-state e2e_bench comparison (io_loop, bpf_off): blocking 7.33–7.36s vs run_async 8.55–8.58s — the async path is marginally **slower**, matching the microbenchmark's wait4-wins-by-~2× (8.7 vs 16.4µs/stop; main/thread, dense/sparse, with/without SIGCHLD handler and noise threads — all configs). The pump's value is robustness-of-measurement only in some states, and the API (a pumpable loop for reactor embedding) — not throughput. Keep the blocking loop as the default path.
 
 > **Note (shelved until this phase, decided 2026):** the ultimate goal is a **multi-threaded** hypervisor (tokio) for extreme-throughput embedding. That breaks the single-threaded-tracer contract that today's concurrency types are built on, so this phase must:
 >

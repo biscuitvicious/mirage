@@ -24,7 +24,7 @@ use mirage::{AccessMode, Mount, tracer::vfs::OverlayLayer};
 
 pub use alpine::{ALPINE_TAR_PATH, Alpine, AlpineTar};
 pub use args::{ArgsExt, IntoArgs, NoArgs, SplitArgs};
-pub use command::{Command, CommandStatus, Execution};
+pub use command::{Command, CommandStatus, Execution, init_bench_tracing};
 pub use mount::{AutoTmpOverlayLayerSpec, MountExt, OverlayInspector};
 pub use output::{
     Capture, CaptureState, CaptureStats, Invocation, OutputCheck, OutputContent, OutputInspector,

@@ -555,6 +555,9 @@ impl Command {
                     mirage = mirage.env(format!("{k}={v}"));
                 }
 
+                if self.bench_echo {
+                    init_bench_tracing();
+                }
                 let exit_res = mirage.run(&self.program, &self.args);
 
                 // Signal the log forward thread to stop: it blocks in
@@ -579,6 +582,12 @@ impl Command {
                 };
 
                 let (out_data, err_data, log_data) = session.finish(false);
+                if self.bench_echo {
+                    // Library-backend counterpart of the binary path's live
+                    // echo (the pump loop is binary-only).
+                    echo_capture(StreamType::Stdout, &out_data);
+                    echo_capture(StreamType::Stderr, &err_data);
+                }
                 (status, out_data, err_data, log_data, false)
             }
         };
@@ -724,6 +733,46 @@ const RUST_BACKTRACE: &str = "RUST_BACKTRACE";
 /// binary driven through duct — both execution backends share one supervision
 /// path. Manages stdout/stderr/log setup, background forwarding, timeout-based
 /// process termination, and capture completion.
+/// One-time in-process `tracing` subscriber so the **library backend's**
+/// in-process hypervisor emits its `[bench]` stats to the test's stderr (the
+/// binary backend forwards its logs over TCP instead — see `build_env_vars`).
+/// Public so direct-API bench tests (e.g. `Mirage::run_async`) can enable
+/// the same stats.
+pub fn init_bench_tracing() {
+    static INIT: std::sync::Once = std::sync::Once::new();
+    INIT.call_once(|| {
+        // Only the bench-stat targets: the path handler logs every rewrite at
+        // INFO, which would drown the run in megabytes of noise.
+        let _ = tracing_subscriber::fmt()
+            .with_env_filter(tracing_subscriber::EnvFilter::new(
+                "mirage::tracer::hypervisor=info,mirage::tracer::stats=info",
+            ))
+            .with_writer(std::io::stderr)
+            .try_init();
+    });
+}
+
+/// Echo a captured stream to the test's stdout/stderr (library-backend
+/// counterpart of the binary path's live pump; runs after the guest finishes).
+fn echo_capture(stream_type: StreamType, data: &util::io::CaptureData) {
+    use std::io::Write;
+    let bytes: std::borrow::Cow<'_, [u8]> = match data {
+        util::io::CaptureData::Raw { data, .. } => std::borrow::Cow::Borrowed(data),
+        util::io::CaptureData::SpilledRaw { path, .. } => match std::fs::read(path) {
+            Ok(bytes) => std::borrow::Cow::Owned(bytes),
+            Err(_) => return,
+        },
+        // Compressed/spilled-compressed: skip (bench output is small).
+        _ => return,
+    };
+    let mut sink: Box<dyn Write> = match stream_type {
+        StreamType::Stdout => Box::new(std::io::stdout()),
+        _ => Box::new(std::io::stderr()),
+    };
+    let _ = sink.write_all(&bytes);
+    let _ = sink.flush();
+}
+
 struct CaptureSession {
     out_cap: SharedCapture,
     err_cap: SharedCapture,

@@ -336,6 +336,7 @@ dependencies = [
  "scout",
  "tempfile",
  "time-format",
+ "tracing-subscriber",
  "util",
 ]
 
