@@ -865,7 +865,7 @@ mirage::register_guest_entry!("panic_entry", |_env: ()| -> anyhow::Result<()> {
 
 /// Build a `Mirage` from the gauntlet case's mounts + seccomp, for the
 /// in-process closure API.
-fn closure_mirage(gauntlet: &Gauntlet) -> mirage::Mirage {
+fn case_mirage(gauntlet: &Gauntlet) -> mirage::Mirage {
     mirage::Mirage::new()
         .mounts(gauntlet.mounts.clone())
         .seccomp(gauntlet.seccomp)
@@ -877,8 +877,7 @@ fn test_guest_closure_env_result_roundtrip(#[case] gauntlet: Gauntlet) -> Result
     if !gauntlet.is_library() {
         return Ok(());
     }
-    let out: DoubleOut =
-        closure_mirage(&gauntlet).run_in_guest("double", DoubleEnv { value: 21 })?;
+    let out: DoubleOut = case_mirage(&gauntlet).run_in_guest("double", DoubleEnv { value: 21 })?;
     assert_eq!(out, DoubleOut { value: 42 });
     Ok(())
 }
@@ -894,7 +893,7 @@ fn test_guest_closure_reads_mounted_file(#[case] gauntlet: Gauntlet) -> Result<(
         std::fs::write(host.join("data.txt"), "payload line\n")?;
         Ok(())
     });
-    let out: ReadFileOut = closure_mirage(&gauntlet).run_in_guest(
+    let out: ReadFileOut = case_mirage(&gauntlet).run_in_guest(
         "read_file",
         ReadFileEnv {
             path: "/work/data.txt".to_string(),
@@ -917,7 +916,7 @@ fn test_guest_closure_prints_to_piped_stdout(#[case] gauntlet: Gauntlet) -> Resu
         return Ok(());
     }
     use std::io::Read;
-    let mut task = closure_mirage(&gauntlet)
+    let mut task = case_mirage(&gauntlet)
         .stdout(Stdio::piped())
         .spawn_in_guest::<String, String>("print_entry", "hi".to_string())?;
     let mut out = File::from(task.child.stdout.take().expect("stdout piped"));
@@ -935,7 +934,7 @@ fn test_guest_closure_panic_surfaces_error(#[case] gauntlet: Gauntlet) -> Result
     if !gauntlet.is_library() {
         return Ok(());
     }
-    let err = closure_mirage(&gauntlet).run_in_guest::<(), ()>("panic_entry", ());
+    let err = case_mirage(&gauntlet).run_in_guest::<(), ()>("panic_entry", ());
     let msg = err.unwrap_err().to_string();
     assert!(msg.contains("boom"), "unexpected error: {msg}");
     Ok(())
@@ -948,7 +947,7 @@ fn test_guest_closure_unknown_entry_fails_fast(#[case] gauntlet: Gauntlet) -> Re
     if !gauntlet.is_library() {
         return Ok(());
     }
-    let err = closure_mirage(&gauntlet).run_in_guest::<(), ()>("no_such_entry", ());
+    let err = case_mirage(&gauntlet).run_in_guest::<(), ()>("no_such_entry", ());
     let msg = err.unwrap_err().to_string();
     assert!(msg.contains("no_such_entry"), "unexpected error: {msg}");
     Ok(())
@@ -971,12 +970,54 @@ fn test_guest_closure_multithreaded_embedder(#[case] gauntlet: Gauntlet) -> Resu
             acc
         }));
     }
-    let out: DoubleOut =
-        closure_mirage(&gauntlet).run_in_guest("double", DoubleEnv { value: 5 })?;
+    let out: DoubleOut = case_mirage(&gauntlet).run_in_guest("double", DoubleEnv { value: 5 })?;
     assert_eq!(out, DoubleOut { value: 10 });
     for w in workers {
         let _ = w.join().unwrap();
     }
+    Ok(())
+}
+
+/// Minimal `block_on` for the async API tests: the hypervisor future blocks
+/// its driving thread internally, so a single poll completes it.
+fn block_on<F: std::future::Future>(f: F) -> F::Output {
+    use std::{
+        pin::pin,
+        task::{Context, Poll, RawWaker, RawWakerVTable, Waker},
+    };
+    fn noop_raw() -> RawWaker {
+        fn clone(_: *const ()) -> RawWaker {
+            noop_raw()
+        }
+        fn wake(_: *const ()) {}
+        fn wake_by_ref(_: *const ()) {}
+        fn drop(_: *const ()) {}
+        static VTABLE: RawWakerVTable = RawWakerVTable::new(clone, wake, wake_by_ref, drop);
+        RawWaker::new(std::ptr::null(), &VTABLE)
+    }
+    // SAFETY: the vtable is valid for the lifetime of the poll below.
+    let waker = unsafe { Waker::from_raw(noop_raw()) };
+    let mut cx = Context::from_waker(&waker);
+    match pin!(f).poll(&mut cx) {
+        Poll::Ready(v) => v,
+        Poll::Pending => panic!("the hypervisor future must complete in a single poll"),
+    }
+}
+
+/// Phase 11: `Mirage::run_async` — a `Future` that blocks its driving thread
+/// until the guest exits. A single guest traces on the plain blocking wait4
+/// loop (no SIGCHLD handler — the lowest per-stop wakeup), so semantics and
+/// performance match `Mirage::run` exactly.
+#[apply(gauntlet_test)]
+fn test_run_async_exit_status(#[case] gauntlet: Gauntlet) -> Result<()> {
+    if !gauntlet.is_library() {
+        return Ok(());
+    }
+    let status = block_on(case_mirage(&gauntlet).run_async("/bin/sh", ["-c", "exit 7"]))?;
+    assert_eq!(status.code(), Some(7));
+    // Same command via `run` (the blocking loop) for parity.
+    let status = case_mirage(&gauntlet).run("/bin/sh", ["-c", "exit 7"])?;
+    assert_eq!(status.code(), Some(7));
     Ok(())
 }
 
@@ -986,7 +1027,7 @@ fn test_guest_closure_spawn_then_join(#[case] gauntlet: Gauntlet) -> Result<()> 
     if !gauntlet.is_library() {
         return Ok(());
     }
-    let mut task = closure_mirage(&gauntlet).spawn_in_guest("double", DoubleEnv { value: 7 })?;
+    let mut task = case_mirage(&gauntlet).spawn_in_guest("double", DoubleEnv { value: 7 })?;
     // May already be done (the entry is tiny), but the probe must be callable
     // and consistent with join's status.
     let _probe = task.exit_code();
@@ -1027,7 +1068,7 @@ fn test_guest_closure_writes_through_overlay(#[case] gauntlet: Gauntlet) -> Resu
         std::fs::write(overlay.lower("immutable.txt"), "lower content")?;
         Ok(())
     });
-    let out: WriteFileOut = closure_mirage(&gauntlet).run_in_guest(
+    let out: WriteFileOut = case_mirage(&gauntlet).run_in_guest(
         "write_file",
         WriteFileEnv {
             path: "/work/from_closure.txt".to_string(),

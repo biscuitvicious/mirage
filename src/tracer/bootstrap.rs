@@ -1217,7 +1217,7 @@ pub fn check_trampoline() -> bool {
             && let Ok(payload) = super::guest::ClosurePayload::read_from_fd(payload_fd)
         {
             unsafe { libc::close(payload_fd) };
-            let _ = super::guest::dispatch_closure(payload);
+            super::guest::dispatch_closure(payload);
         }
         unsafe { libc::_exit(1) };
     }

@@ -64,6 +64,9 @@ use crate::tracer::{
     process::Child,
 };
 
+/// The erased per-entry callable: env bytes in, serialized envelope out.
+pub(crate) type ErasedCall = &'static (dyn Fn(&[u8]) -> Result<Vec<u8>, String> + Send + Sync);
+
 /// A registered in-guest entry: a non-capturing closure coerced to a `fn`
 /// pointer (a plain data symbol present identically in the parent and any
 /// re-exec'd child) plus its type-erased adapter. Entries live in the
@@ -75,16 +78,13 @@ pub struct GuestEntry {
     /// bakes the entry's `E`/`R` types in). A leaked `'static` trait object —
     /// the closure captures the typed fn pointer, so it can't coerce to a
     /// plain `fn`, and the leak is exactly one per entry per process.
-    pub(crate) call: &'static (dyn Fn(&[u8]) -> Result<Vec<u8>, String> + Send + Sync),
+    pub(crate) call: ErasedCall,
 }
 
 impl GuestEntry {
     /// Entry constructor used by `register_guest_entry!` (the only intended
     /// caller).
-    pub fn new(
-        name: &'static str,
-        call: &'static (dyn Fn(&[u8]) -> Result<Vec<u8>, String> + Send + Sync),
-    ) -> Self {
+    pub fn new(name: &'static str, call: ErasedCall) -> Self {
         Self { name, call }
     }
 }
@@ -92,9 +92,7 @@ impl GuestEntry {
 /// Type-erasure bridge used by `register_guest_entry!`: `f` (a coerced
 /// non-capturing closure) becomes the entry's erased callable. `Box::leak` is
 /// fine here — entries are process-lifetime.
-pub fn adapter<E, R>(
-    f: fn(E) -> Result<R>,
-) -> &'static (dyn Fn(&[u8]) -> Result<Vec<u8>, String> + Send + Sync)
+pub fn adapter<E, R>(f: fn(E) -> Result<R>) -> ErasedCall
 where
     E: serde::de::DeserializeOwned + 'static,
     R: serde::Serialize + 'static,
@@ -138,9 +136,7 @@ macro_rules! register_guest_entry {
 /// The registry: entry name → type-erased call. Built lazily by scanning the
 /// `mirage_entries` section (linkme pattern), so constructor order is never
 /// load-bearing.
-static REGISTRY: OnceLock<
-    Mutex<HashMap<&'static str, &'static (dyn Fn(&[u8]) -> Result<Vec<u8>, String> + Send + Sync)>>,
-> = OnceLock::new();
+static REGISTRY: OnceLock<Mutex<HashMap<&'static str, ErasedCall>>> = OnceLock::new();
 
 /// The lib's own dummy entry so the section always exists (and the linker's
 /// `__start_`/`__stop_` symbols are defined) whenever this code is linked.
@@ -157,9 +153,7 @@ static MIRAGE_ENTRIES_DUMMY: LazyLock<GuestEntry> = LazyLock::new(|| GuestEntry 
 
 /// Scan the `mirage_entries` section and populate the registry. Idempotent;
 /// call before any lookup (the child-side trampoline does this too).
-pub(crate) fn build_registry() -> &'static Mutex<
-    HashMap<&'static str, &'static (dyn Fn(&[u8]) -> Result<Vec<u8>, String> + Send + Sync)>,
-> {
+pub(crate) fn build_registry() -> &'static Mutex<HashMap<&'static str, ErasedCall>> {
     REGISTRY.get_or_init(|| {
         // Force the dummy's object to be linked even when codegen units split
         // this module: the linker needs the `mirage_entries` section to exist

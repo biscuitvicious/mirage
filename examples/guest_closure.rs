@@ -60,7 +60,7 @@ fn main() -> anyhow::Result<()> {
     );
 
     // Non-blocking variant.
-    let mut task = mirage.spawn_in_guest(
+    let task = mirage.spawn_in_guest(
         "sum_and_write",
         SumEnv {
             values: vec![10, 20],
