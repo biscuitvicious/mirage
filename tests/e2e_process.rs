@@ -1,0 +1,597 @@
+// ============================================================================
+// Process API (Phases 5-7): `Stdio` redirection, `start()`/`Child`, output
+// capture + streaming (embedder backend)
+//
+// The process-API suite rides the *shared* `gauntlet_test` template (merged
+// default matrix: 9 host cases / 7 on-device cases). The embedder API
+// (`mirage::Child`, `Command::start()`/`Command::output()`) only exists
+// in-process, so the binary-backend cases of the template are skipped via
+// `skip_if_binary` — the binary backend keeps full coverage through the
+// report-terminator suites in the other e2e files.
+//
+// Tests are grouped by logical case family:
+// * `test_stdio_*`   — `Stdio` wiring & redirection (Phase 5)
+// * `test_child_*`   — live `Child` handle semantics (Phase 6)
+// * `test_output_*`  — `output()` capture (Phase 7)
+// * `test_stream_*`  — `stream_output()`/`stream_lines()` streaming (Phase 7)
+//
+// * A `Piped` stdout/stderr whose parent end is (correctly) held open must NOT
+//   SIGPIPE the guest — a closed parent end would kill it (shell → 141).
+// * A `Piped` stdin must not matter to a guest that never reads it; a `Null`
+//   stdin must present immediate EOF.
+// * A `Null` stream must never deadlock, even when the guest writes more than a
+//   pipe buffer — mis-wiring `Null` as a pipe with no reader would block the
+//   guest forever.
+// * `output()` captures exact bytes; a stream that was not `Piped` is a
+//   fail-fast error, never silent empty output.
+// * MB-scale output must not deadlock: `output()` drains concurrently with the
+//   hypervisor thread.
+// * `stream_output()` delivers chunks in order while the guest still runs.
+//
+// The `*_fd_override_*` tests hand the guest a pipe end the test itself owns
+// via `stdin_fd`/`stdout_fd` and read/write the other end from the test,
+// proving an FD override beats a `Stdio` value set on the same stream.
+// ============================================================================
+
+use std::{
+    fs::{self, File},
+    os::unix::prelude::*,
+};
+
+use gauntlet::{Result, *};
+use mirage::{AccessMode, LineEvent, Stdio};
+use rstest::rstest;
+use rstest_reuse::{self, *};
+
+define_gauntlet_env!();
+define_gauntlet_test_template!();
+
+fn test_pipe() -> (i32, i32) {
+    let mut fds = [0; 2];
+    assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0, "pipe(2) failed");
+    (fds[0], fds[1])
+}
+
+/// Spawn a thread that drains `read_end` until EOF and hands the bytes back
+/// through the returned channel. Closing `read_end` unblocks a stuck reader.
+fn drain_pipe(read_end: i32) -> std::sync::mpsc::Receiver<Vec<u8>> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let mut buf = [0u8; 256];
+        loop {
+            let n =
+                unsafe { libc::read(read_end, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
+            if n <= 0 {
+                break;
+            }
+            bytes.extend_from_slice(&buf[..n as usize]);
+        }
+        unsafe { libc::close(read_end) };
+        let _ = tx.send(bytes);
+    });
+    rx
+}
+
+// ── Phase 5: `Stdio` redirection ────────────────────────────────────────────
+
+/// A `Piped` stdout whose parent end is (correctly) held open must NOT SIGPIPE
+/// the guest — a closed parent end would kill it (shell → 141).
+#[apply(gauntlet_test)]
+fn test_stdio_piped_stdout_kept_open(#[case] gauntlet: Gauntlet) -> Result<()> {
+    if !gauntlet.is_library() {
+        return Ok(());
+    }
+    let status = gauntlet
+        .runner()
+        .sh("printf 'hello stdout' && exit 7")
+        .start()? // stdout/stderr are Piped by default
+        .wait()?;
+    assert_eq!(
+        status.code(),
+        Some(7),
+        "guest must exit 7, not die of SIGPIPE (code={:?}, signal={:?})",
+        status.code(),
+        status.signal()
+    );
+    Ok(())
+}
+
+/// Same for a `Piped` stderr.
+#[apply(gauntlet_test)]
+fn test_stdio_piped_stderr_kept_open(#[case] gauntlet: Gauntlet) -> Result<()> {
+    if !gauntlet.is_library() {
+        return Ok(());
+    }
+    let status = gauntlet
+        .runner()
+        .sh("echo 'hello stderr' >&2 && exit 6")
+        .start()?
+        .wait()?;
+    assert_eq!(
+        status.code(),
+        Some(6),
+        "guest must exit 6, not die of SIGPIPE (code={:?}, signal={:?})",
+        status.code(),
+        status.signal()
+    );
+    Ok(())
+}
+
+/// A `Piped` stdin must not matter to a guest that never reads it (the parent
+/// end is held open by the Child for the whole run).
+#[apply(gauntlet_test)]
+fn test_stdio_piped_stdin_held_open(#[case] gauntlet: Gauntlet) -> Result<()> {
+    if !gauntlet.is_library() {
+        return Ok(());
+    }
+    let status = gauntlet
+        .runner()
+        .sh("exit 0")
+        .stdin(Stdio::piped())
+        .start()?
+        .wait()?;
+    assert_eq!(status.code(), Some(0));
+    Ok(())
+}
+
+/// `cat` of a bound file over a piped stdout: byte-level read-back through the
+/// VFS (bind mount) plus the exit status.
+#[apply(gauntlet_test)]
+fn test_stdio_piped_stdout_cat_bound_file(#[case] gauntlet: Gauntlet) -> Result<()> {
+    if !gauntlet.is_library() {
+        return Ok(());
+    }
+    let gauntlet = gauntlet.with_tmp_bind_mount("/work", AccessMode::ReadOnly, |host| {
+        fs::write(host.join("data.txt"), "payload line\n")?;
+        Ok(())
+    });
+    let out = gauntlet.runner().sh("cat /work/data.txt").output()?;
+    assert_eq!(out.stdout, b"payload line\n");
+    assert_eq!(out.status.code(), Some(0));
+    Ok(())
+}
+
+/// A `Null` stream must never deadlock, even when the guest writes more than a
+/// pipe buffer (128KB > 64KB) — mis-wiring `Null` as a pipe with no reader
+/// would block the guest forever.
+#[apply(gauntlet_test)]
+fn test_stdio_null_swallows_large_output(#[case] gauntlet: Gauntlet) -> Result<()> {
+    if !gauntlet.is_library() {
+        return Ok(());
+    }
+    let status = gauntlet
+        .runner()
+        .sh("dd if=/dev/zero bs=4096 count=32 2>/dev/null")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .start()?
+        .wait()?;
+    assert_eq!(status.code(), Some(0));
+    Ok(())
+}
+
+/// A `Null` stderr must not disturb the exit code.
+#[apply(gauntlet_test)]
+fn test_stdio_null_stderr_keeps_exit_code(#[case] gauntlet: Gauntlet) -> Result<()> {
+    if !gauntlet.is_library() {
+        return Ok(());
+    }
+    let status = gauntlet
+        .runner()
+        .sh("echo to-stderr >&2 && exit 3")
+        .stderr(Stdio::null())
+        .start()?
+        .wait()?;
+    assert_eq!(status.code(), Some(3));
+    Ok(())
+}
+
+/// `quiet()` is the all-`Null` sugar and must not disturb the exit code.
+#[apply(gauntlet_test)]
+fn test_stdio_quiet_is_all_null(#[case] gauntlet: Gauntlet) -> Result<()> {
+    if !gauntlet.is_library() {
+        return Ok(());
+    }
+    let status = gauntlet
+        .runner()
+        .sh("echo loud >&2; echo also-loud; exit 4")
+        .quiet()
+        .start()?
+        .wait()?;
+    assert_eq!(status.code(), Some(4));
+    Ok(())
+}
+
+/// A `Null` stdin must present immediate EOF to the guest, not a blocking pipe.
+#[apply(gauntlet_test)]
+fn test_stdio_null_stdin_reads_eof(#[case] gauntlet: Gauntlet) -> Result<()> {
+    if !gauntlet.is_library() {
+        return Ok(());
+    }
+    let status = gauntlet
+        .runner()
+        .sh("if read line; then exit 1; else exit 0; fi")
+        .stdin(Stdio::null())
+        .start()?
+        .wait()?;
+    assert_eq!(status.code(), Some(0));
+    Ok(())
+}
+
+/// All three streams `Piped` at once: three pipes are created, held open for
+/// the guest's lifetime, and closed cleanly when the run finishes.
+#[apply(gauntlet_test)]
+fn test_stdio_all_piped_together(#[case] gauntlet: Gauntlet) -> Result<()> {
+    if !gauntlet.is_library() {
+        return Ok(());
+    }
+    let status = gauntlet
+        .runner()
+        .sh("echo out; echo err >&2; exit 5")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .start()?
+        .wait()?;
+    assert_eq!(
+        status.code(),
+        Some(5),
+        "guest writing both piped streams must not SIGPIPE"
+    );
+    Ok(())
+}
+
+/// Byte-level capture of a guest's stdout through the FD-override path: the
+/// test owns the pipe, passes its write end via `stdout_fd`, and a thread
+/// drains the read end while the guest runs.
+#[apply(gauntlet_test)]
+fn test_stdio_fd_override_stdout_bytes(#[case] gauntlet: Gauntlet) -> Result<()> {
+    if !gauntlet.is_library() {
+        return Ok(());
+    }
+    let (read_end, write_end) = test_pipe();
+    let rx = drain_pipe(read_end);
+    let child = gauntlet
+        .runner()
+        .sh("printf 'exact stdout payload\\n'")
+        .stdout_fd(write_end)
+        .start()?;
+    let status = child.wait()?;
+    assert_eq!(status.code(), Some(0));
+    let bytes = rx.recv().unwrap();
+    assert_eq!(String::from_utf8(bytes).unwrap(), "exact stdout payload\n");
+    Ok(())
+}
+
+/// Byte-level feed into a guest's stdin through the FD-override path: the test
+/// writes into the pipe before running, and the guest must read the exact
+/// bytes.
+#[apply(gauntlet_test)]
+fn test_stdio_fd_override_stdin_bytes(#[case] gauntlet: Gauntlet) -> Result<()> {
+    if !gauntlet.is_library() {
+        return Ok(());
+    }
+    let (read_end, write_end) = test_pipe();
+    let payload = b"hello-stdin\n";
+    unsafe {
+        let n = libc::write(
+            write_end,
+            payload.as_ptr() as *const libc::c_void,
+            payload.len(),
+        );
+        assert_eq!(n, payload.len() as isize);
+        libc::close(write_end);
+    }
+    let status = gauntlet
+        .runner()
+        .sh("IFS= read -r line && [ \"$line\" = \"hello-stdin\" ]")
+        .stdin_fd(read_end)
+        .start()?
+        .wait()?;
+    assert_eq!(
+        status.code(),
+        Some(0),
+        "guest must have read the exact payload from stdin"
+    );
+    Ok(())
+}
+
+/// An FD override must beat a `Stdio` value set on the same stream: the guest's
+/// output must land in the caller's pipe (not in a mirage-created pipe the
+/// caller never reads). If `Piped` erroneously won, the drain thread would see
+/// EOF with no bytes and the assertion below would fail.
+#[apply(gauntlet_test)]
+fn test_stdio_fd_override_wins_over_piped(#[case] gauntlet: Gauntlet) -> Result<()> {
+    if !gauntlet.is_library() {
+        return Ok(());
+    }
+    let (read_end, write_end) = test_pipe();
+    let rx = drain_pipe(read_end);
+    let child = gauntlet
+        .runner()
+        .sh("printf 'via-override\\n'")
+        .stdout(Stdio::piped())
+        .stdout_fd(write_end)
+        .start()?;
+    let status = child.wait()?;
+    assert_eq!(status.code(), Some(0));
+    let bytes = rx.recv().unwrap();
+    assert_eq!(
+        String::from_utf8(bytes).unwrap(),
+        "via-override\n",
+        "FD override must win over Stdio::Piped"
+    );
+    Ok(())
+}
+
+// ── Phase 6: `start()`/`Child` handle (background hypervisor thread) ────────
+
+/// `start()` + `wait()` round-trip: the exit status survives the handle.
+#[apply(gauntlet_test)]
+fn test_child_wait_returns_status(#[case] gauntlet: Gauntlet) -> Result<()> {
+    if !gauntlet.is_library() {
+        return Ok(());
+    }
+    let status = gauntlet.runner().sh("exit 7").start()?.wait()?;
+    assert_eq!(status.code(), Some(7));
+    Ok(())
+}
+
+/// Piped stdout via `start()`: the caller reads the guest's bytes through the
+/// parent-held read end in the `Child` handle.
+#[apply(gauntlet_test)]
+fn test_child_piped_stdout_byte_readback(#[case] gauntlet: Gauntlet) -> Result<()> {
+    if !gauntlet.is_library() {
+        return Ok(());
+    }
+    use std::io::Read;
+    let mut child = gauntlet
+        .runner()
+        .sh("printf 'hello from guest\\n'")
+        .start()?;
+    let mut out = File::from(child.stdout.take().expect("stdout end must be present"));
+    let mut bytes = Vec::new();
+    out.read_to_end(&mut bytes).unwrap();
+    assert_eq!(String::from_utf8(bytes).unwrap(), "hello from guest\n");
+    let status = child.wait()?;
+    assert_eq!(status.code(), Some(0));
+    Ok(())
+}
+
+/// Piped stdin via `start()`: the caller feeds bytes into the guest through
+/// the parent-held write end in the `Child` handle, then closes it so the
+/// guest observes EOF.
+#[apply(gauntlet_test)]
+fn test_child_piped_stdin_feed_and_eof(#[case] gauntlet: Gauntlet) -> Result<()> {
+    if !gauntlet.is_library() {
+        return Ok(());
+    }
+    use std::io::Write;
+    let mut child = gauntlet
+        .runner()
+        .sh("IFS= read -r line && test \"$line\" = fed-from-parent")
+        .stdin(Stdio::piped())
+        .start()?;
+    let mut stdin = File::from(child.stdin.take().expect("stdin end must be present"));
+    writeln!(stdin, "fed-from-parent").unwrap();
+    drop(stdin); // EOF so the guest's read returns
+    let status = child.wait()?;
+    assert_eq!(
+        status.code(),
+        Some(0),
+        "guest must read the parent-fed line"
+    );
+    Ok(())
+}
+
+/// `exit_code()` is a non-blocking probe: `None` while the guest runs, `Some`
+/// once it exits. Uses a sleeping guest to make the running window
+/// deterministic.
+#[apply(gauntlet_test)]
+fn test_child_exit_code_none_while_running_then_some(#[case] gauntlet: Gauntlet) -> Result<()> {
+    if !gauntlet.is_library() {
+        return Ok(());
+    }
+    let mut child = gauntlet.runner().sh("sleep 1; exit 3").start()?;
+    // Must still be running immediately after start() returns.
+    assert_eq!(child.exit_code(), None, "guest still running");
+    // Block until it finishes (bounded) and assert the probe flips.
+    let mut seen_some = false;
+    for _ in 0..200 {
+        if child.exit_code().is_some() {
+            seen_some = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(seen_some, "exit_code must become Some");
+    // The probe reports the exact status that wait() will also return.
+    let status = child.wait()?;
+    assert_eq!(status.code(), Some(3));
+    Ok(())
+}
+
+/// Dropping a `Child` without `wait()` must NOT kill the guest (no EXITKILL
+/// surprise): the hypervisor thread keeps driving it. The guest writes a
+/// marker file through the bind mount after a delay; dropping the handle early
+/// must not prevent it.
+#[apply(gauntlet_test)]
+fn test_child_dropping_handle_does_not_kill_guest(#[case] gauntlet: Gauntlet) -> Result<()> {
+    if !gauntlet.is_library() {
+        return Ok(());
+    }
+    let gauntlet = gauntlet.with_tmp_bind_mount("/work", AccessMode::ReadWrite, |_| Ok(()));
+    let _child = gauntlet
+        .runner()
+        .sh("sleep 0.5 && touch /work/done.txt")
+        .start()?;
+    drop(_child); // must not kill the guest
+
+    let done = gauntlet.bind("/work").join("done.txt");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        if done.exists() {
+            return Ok(());
+        }
+        if std::time::Instant::now() > deadline {
+            panic!("guest was killed by dropping the Child handle");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
+// ── Phase 7: output capture + streaming ─────────────────────────────────────
+
+/// `output()` captures exact stdout and stderr bytes plus the exit status.
+#[apply(gauntlet_test)]
+fn test_output_captures_stdout_stderr_and_status(#[case] gauntlet: Gauntlet) -> Result<()> {
+    if !gauntlet.is_library() {
+        return Ok(());
+    }
+    let out = gauntlet
+        .runner()
+        .sh("printf 'out-1\\n'; printf 'err-1\\n' >&2; exit 5")
+        .output()?;
+    assert_eq!(out.stdout, b"out-1\n");
+    assert_eq!(out.stderr, b"err-1\n");
+    assert_eq!(out.status.code(), Some(5));
+    Ok(())
+}
+
+/// 2MB >> the ~64KB pipe buffer: `output()` drains concurrently with the
+/// hypervisor thread, so the guest never blocks on a full pipe.
+#[apply(gauntlet_test)]
+fn test_output_mb_scale_no_deadlock(#[case] gauntlet: Gauntlet) -> Result<()> {
+    if !gauntlet.is_library() {
+        return Ok(());
+    }
+    let out = gauntlet
+        .runner()
+        .sh("head -c 2000000 /dev/zero | tr '\\0' x")
+        .output()?;
+    assert_eq!(out.stdout.len(), 2_000_000);
+    assert!(out.stdout.iter().all(|&b| b == b'x'));
+    assert_eq!(out.status.code(), Some(0));
+    Ok(())
+}
+
+/// A stream that was not `Piped` is a caller bug: `Child::output()` fails fast
+/// (std `wait_with_output`-style strictness, as an error rather than a panic)
+/// instead of silently returning empty bytes.
+#[apply(gauntlet_test)]
+fn test_output_fails_fast_non_piped(#[case] gauntlet: Gauntlet) -> Result<()> {
+    if !gauntlet.is_library() {
+        return Ok(());
+    }
+    // Neither stream piped → the stdout guard fires.
+    let child = gauntlet
+        .runner()
+        .sh("true")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .start()?;
+    let err = child.output().unwrap_err().to_string();
+    assert!(err.contains("stdout"), "unexpected error: {err}");
+
+    // With only stdout piped (the default), the missing stderr is the offender.
+    let child = gauntlet.runner().sh("true").stderr(Stdio::null()).start()?;
+    let err = child.output().unwrap_err().to_string();
+    assert!(err.contains("stderr"), "unexpected error: {err}");
+    Ok(())
+}
+
+/// `stream_output()` delivers chunks in order while the guest is still
+/// running, and the status is collectable afterwards.
+#[apply(gauntlet_test)]
+fn test_stream_output_chunks_and_exit_code(#[case] gauntlet: Gauntlet) -> Result<()> {
+    if !gauntlet.is_library() {
+        return Ok(());
+    }
+    let mut streams = gauntlet
+        .runner()
+        .sh("printf 'aaa'; sleep 1; printf 'bbb'")
+        .start()?
+        .stream_output()?;
+    let rx = streams.stdout.take().expect("stdout receiver");
+    // The first chunk arrives while the guest is still sleeping.
+    let first = rx.recv().unwrap();
+    assert_eq!(String::from_utf8_lossy(&first), "aaa");
+    assert_eq!(streams.exit_code(), None, "guest still sleeping");
+    // Drain the rest (the first chunk was already consumed): the receiver
+    // disconnects once the pump sees EOF.
+    let mut bytes = Vec::new();
+    while let Ok(chunk) = rx.recv() {
+        bytes.extend_from_slice(&chunk);
+    }
+    assert_eq!(String::from_utf8_lossy(&bytes), "bbb");
+    let status = streams.wait()?;
+    assert_eq!(status.code(), Some(0));
+    Ok(())
+}
+
+/// `stream_lines()` lexes the chunk pump into lines while a line is still
+/// unterminated: the in-progress tail surfaces incrementally as a `Partial`
+/// (a `cargo test --quiet`-style producer is visible before its newline),
+/// completed lines arrive as `Line`s, and the final unterminated tail comes
+/// out at EOF. Status is collectable via the streams handle.
+#[apply(gauntlet_test)]
+fn test_stream_lines_incremental_partial_and_tail(#[case] gauntlet: Gauntlet) -> Result<()> {
+    if !gauntlet.is_library() {
+        return Ok(());
+    }
+    let mut streams = gauntlet
+        .runner()
+        .sh("printf 'loading'; sleep 1; printf ' done\\nsecond\\n'; sleep 1; printf 'tail'")
+        .start()?
+        .stream_lines()?;
+    let mut reader = streams.stdout.take().expect("stdout reader");
+    // The unterminated prefix is visible *while the guest is still sleeping*.
+    assert_eq!(
+        reader.next_event()?,
+        Some(LineEvent::Partial(b"loading".to_vec())),
+        "the in-progress line must surface before its newline"
+    );
+    assert_eq!(streams.exit_code(), None, "guest still sleeping");
+    // The line terminates, then the next one arrives terminated too.
+    assert_eq!(
+        reader.next_event()?,
+        Some(LineEvent::Line(b"loading done".to_vec()))
+    );
+    assert_eq!(
+        reader.next_event()?,
+        Some(LineEvent::Line(b"second".to_vec()))
+    );
+    // EOF folds out the final unterminated remainder as a last partial.
+    assert_eq!(
+        reader.next_event()?,
+        Some(LineEvent::Partial(b"tail".to_vec()))
+    );
+    assert_eq!(reader.next_event()?, None);
+    let status = streams.wait()?;
+    assert_eq!(status.code(), Some(0));
+    Ok(())
+}
+
+/// `stream_lines()` via `next_line()`: terminated lines only, with the final
+/// unterminated line still folded in at EOF (std `BufRead` parity).
+#[apply(gauntlet_test)]
+fn test_stream_lines_next_line_folds_tail(#[case] gauntlet: Gauntlet) -> Result<()> {
+    if !gauntlet.is_library() {
+        return Ok(());
+    }
+    let mut streams = gauntlet
+        .runner()
+        .sh("printf 'one\\ntwo\\nunterminated'")
+        .start()?
+        .stream_lines()?;
+    let mut reader = streams.stdout.take().expect("stdout reader");
+    assert_eq!(reader.next_line()?, Some(b"one".to_vec()));
+    assert_eq!(reader.next_line()?, Some(b"two".to_vec()));
+    // No trailing newline on the last line — still surfaced at EOF.
+    assert_eq!(reader.next_line()?, Some(b"unterminated".to_vec()));
+    assert_eq!(reader.next_line()?, None);
+    let status = streams.wait()?;
+    assert_eq!(status.code(), Some(0));
+    Ok(())
+}
