@@ -99,7 +99,7 @@ impl Display for StartupStage {
     }
 }
 
-/// The in-VFS closure variant of a bootstrap (Phase 10): the child runs a
+/// The in-guest closure variant of a bootstrap (Phase 10): the child runs a
 /// registered entry instead of exec'ing a guest binary. `env_fd`/`result_fd`
 /// are inherited fds (memfd or temp-file fallback) carrying the serialized
 /// environment in and the serialized `Result<R, String>` out.
@@ -129,7 +129,7 @@ pub struct BootstrapInit {
     pub stdin_fd: Option<std::os::unix::io::RawFd>,
     pub stdout_fd: Option<std::os::unix::io::RawFd>,
     pub stderr_fd: Option<std::os::unix::io::RawFd>,
-    /// If set, the guest is an in-VFS closure (Phase 10): the trampoline runs
+    /// If set, the guest is an in-guest closure (Phase 10): the trampoline runs
     /// the registered entry instead of exec'ing a guest binary.
     pub closure: Option<ClosureSpec>,
 }
@@ -478,38 +478,38 @@ impl Mirage {
         Bootstrap::start_many(opts)
     }
 
-    /// Run a registered in-VFS closure to completion inside the virtual
+    /// Run a registered in-guest closure to completion inside the virtual
     /// filesystem and return its typed result (Phase 10). `name` must match a
-    /// [`register_in_vfs_entry!`](crate::register_in_vfs_entry!) registration
+    /// [`register_guest_entry!`](crate::register_guest_entry!) registration
     /// in this binary; `env` is serialized into the guest, and the entry's
     /// `Result<R, _>` comes back through the result channel. Blocking;
-    /// [`Mirage::spawn_in_vfs`] is the non-blocking variant.
+    /// [`Mirage::spawn_in_guest`] is the non-blocking variant.
     ///
     /// The entry runs as a traced guest: every path syscall it makes is
     /// virtualized, and its stdio is wired per this builder's
     /// `stdin/stdout/stderr` configuration.
-    pub fn run_in_vfs<E, R>(self, name: &str, env: E) -> Result<R>
+    pub fn run_in_guest<E, R>(self, name: &str, env: E) -> Result<R>
     where
         E: serde::Serialize + serde::de::DeserializeOwned + Send + 'static,
         R: serde::Serialize + serde::de::DeserializeOwned + Send + 'static,
     {
-        self.spawn_in_vfs(name, env)?.join()
+        self.spawn_in_guest(name, env)?.join()
     }
 
-    /// Spawn a registered in-VFS closure without waiting (Phase 10): returns a
-    /// live [`InVfsTask`](crate::InVfsTask) wrapping the guest handle; the
+    /// Spawn a registered in-guest closure without waiting (Phase 10): returns a
+    /// live [`GuestTask`](crate::GuestTask) wrapping the guest handle; the
     /// entry's piped stdio ends are reachable through
-    /// [`InVfsTask::child`](crate::InVfsTask::child) while it runs. Collect
+    /// [`GuestTask::child`](crate::GuestTask::child) while it runs. Collect
     /// the typed result with
-    /// [`InVfsTask::join`](crate::InVfsTask::join).
-    pub fn spawn_in_vfs<E, R>(self, name: &str, env: E) -> Result<crate::InVfsTask<R>>
+    /// [`GuestTask::join`](crate::GuestTask::join).
+    pub fn spawn_in_guest<E, R>(self, name: &str, env: E) -> Result<crate::GuestTask<R>>
     where
         E: serde::Serialize + serde::de::DeserializeOwned + Send + 'static,
         R: serde::Serialize + serde::de::DeserializeOwned + Send + 'static,
     {
         let exe = env::current_exe().context("failed to locate current_exe")?;
         let opts = self.into_options(exe.clone().into_os_string(), std::iter::empty::<OsString>());
-        super::in_vfs::spawn_closure(opts, name, &env)
+        super::guest::spawn_closure(opts, name, &env)
     }
 
     /// Start `cmd` with `args` inside the virtual filesystem without waiting,
@@ -1135,24 +1135,24 @@ pub fn check_trampoline() -> bool {
         }
         unsafe { libc::_exit(1) };
     }
-    if arg1 == Some(b"__mirage_vfs_closure__".as_slice()) {
+    if arg1 == Some(b"__mirage_guest_closure__".as_slice()) {
         // `std::process::Command` parity (same as the guest branch above):
         // reset SIGPIPE so a closure writing into a closed pipe dies of
         // SIGPIPE instead of inheriting the embedder's disposition and
         // seeing EPIPE.
         // SAFETY: signal(2) with SIG_DFL; async-signal-safe, no locks.
         unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL) };
-        // In-VFS closure (Phase 10): run a registered entry instead of a
+        // In-guest closure (Phase 10): run a registered entry instead of a
         // guest binary. The child process *is* the traced guest, so every
         // syscall the entry makes is virtualized by the hypervisor.
         if let Some(arg2) = parts.next()
             && let Some(payload_fd) = std::str::from_utf8(arg2)
                 .ok()
                 .and_then(|s| s.parse::<i32>().ok())
-            && let Ok(payload) = super::in_vfs::ClosurePayload::read_from_fd(payload_fd)
+            && let Ok(payload) = super::guest::ClosurePayload::read_from_fd(payload_fd)
         {
             unsafe { libc::close(payload_fd) };
-            let _ = super::in_vfs::dispatch_closure(payload);
+            let _ = super::guest::dispatch_closure(payload);
         }
         unsafe { libc::_exit(1) };
     }
@@ -1256,8 +1256,8 @@ impl BootstrapInit {
         info!("Seccomp: {}", if seccomp { "enabled" } else { "disabled" });
 
         let (bytes, arg1) = if let Some(closure) = &self.closure {
-            info!(entry = ?closure.name, "Spawning in-VFS closure under tracing hypervisor");
-            let payload = super::in_vfs::ClosurePayload {
+            info!(entry = ?closure.name, "Spawning in-guest closure under tracing hypervisor");
+            let payload = super::guest::ClosurePayload {
                 write_error_fd,
                 sync_pipe_read,
                 host_workdir: self.host_workdir.clone(),
@@ -1266,7 +1266,10 @@ impl BootstrapInit {
                 result_fd: closure.result_fd,
                 seccomp,
             };
-            (payload.serialize(), CString::new("__mirage_vfs_closure__")?)
+            (
+                payload.serialize(),
+                CString::new("__mirage_guest_closure__")?,
+            )
         } else {
             let payload = TrampolinePayload {
                 write_error_fd,
@@ -1501,7 +1504,7 @@ impl BootstrapInit {
     }
 }
 
-/// Bootstrap an in-VFS closure (Phase 10): the child runs the registered
+/// Bootstrap an in-guest closure (Phase 10): the child runs the registered
 /// entry instead of exec'ing a guest binary. The environment is inherited
 /// wholesale (`keep_env` semantics — the entry is embedder code and needs the
 /// embedder's environment), plus any `env_vars` from the options.
@@ -1649,7 +1652,7 @@ impl BootstrapForkChild {
 
 /// Block on the seize barrier: the child waits until the parent has SEIZEd it
 /// (the parent closes `sync_pipe_write` after seizing, which makes the read
-/// return 0). Shared by the guest and in-VFS-closure child paths.
+/// return 0). Shared by the guest and in-guest-closure child paths.
 pub(crate) fn await_parent_seize(sync_pipe_read: i32) -> nix::Result<()> {
     let mut buf = [0u8; 1];
 
@@ -1707,9 +1710,9 @@ impl BootstrapForkParent {
 
             // 3. WAIT FOR THE SETUP STOP. For guests, that is the execve stop (the kernel
             //    stops the child before the first instruction of the new binary); for
-            //    in-VFS closures there is no re-exec, so the child raises SIGSTOP after its
+            //    in-guest closures there is no re-exec, so the child raises SIGSTOP after its
             //    setup instead.
-            // 3. WAIT FOR THE EXECVE STOP (guests) or the closure setup stop (in-VFS
+            // 3. WAIT FOR THE EXECVE STOP (guests) or the closure setup stop (in-guest
             //    closures: no re-exec, so the child raises SIGSTOP).
             if self.is_closure {
                 self.wait_for_closure_setup_stop(child_pid)?
@@ -1794,7 +1797,7 @@ impl BootstrapForkParent {
             // The kernel stops the child exactly before the first instruction of the new
             // binary. Drain signals (e.g. SIGWINCH from terminal resize under
             // high parallelism) by forwarding them and looping, same as the
-            // seccomp path above. For in-VFS closures, wait for the child's
+            // seccomp path above. For in-guest closures, wait for the child's
             // post-setup SIGSTOP instead (there is no re-exec).
             loop {
                 let status = waitpid(child_pid, None).context("Failed waiting for execve stop")?;
@@ -1933,7 +1936,7 @@ impl BootstrapForkParent {
         args.next() == Some(b"__mirage_trampoline__".as_slice())
     }
 
-    /// For in-VFS closures there is no re-exec (hence no execve-stop); the
+    /// For in-guest closures there is no re-exec (hence no execve-stop); the
     /// child raises SIGSTOP after its setup instead. Wait for that clean,
     /// dispatch-free stop, forwarding anything else (signals, intermediate
     /// events) and surfacing early exits via the error pipe.

@@ -7,7 +7,7 @@
 | File | Focus |
 |------|-------|
 | `e2e_gauntlet.rs` | CoW, whiteout, rename, mount semantics, symlinks, permissions, bootstrap hygiene (root-jail exec, inherited-fd) — the mount/VFS suite on the shared `gauntlet_test` template |
-| `e2e_process.rs` | Process API (Phases 5-8): `Stdio` redirection, `start()`/`Child` handle, `output()` capture, `stream_output()`/`stream_lines()` streaming, `pipe()` pipelines (text flow, MB-scale, early-close SIGPIPE, EOF propagation), `start_many()` multiplexed guests (per-child statuses, loop-serviced streams, MB output, clean batch failure), `run_in_vfs`/`spawn_in_vfs` closures (env→result round-trip, read through a bind mount, CoW write through an overlay, piped stdout, panic→error, unknown-entry fail-fast, multithreaded embedder) — on the **same** shared `gauntlet_test` template, skipping the binary-backend cases (embedder API is in-process only) |
+| `e2e_process.rs` | Process API (Phases 5-8): `Stdio` redirection, `start()`/`Child` handle, `output()` capture, `stream_output()`/`stream_lines()` streaming, `pipe()` pipelines (text flow, MB-scale, early-close SIGPIPE, EOF propagation), `start_many()` multiplexed guests (per-child statuses, loop-serviced streams, MB output, clean batch failure), `run_in_guest`/`spawn_in_guest` closures (env→result round-trip, read through a bind mount, CoW write through an overlay, piped stdout, panic→error, unknown-entry fail-fast, multithreaded embedder) — on the **same** shared `gauntlet_test` template, skipping the binary-backend cases (embedder API is in-process only) |
 | `e2e_stress.rs` | Deep nesting, batch ops, stress tests |
 | `e2e_threading.rs` | Multi-threaded fork/clone scenarios |
 | `e2e_real_world.rs` | Real-world scenario tests |

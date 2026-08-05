@@ -816,7 +816,7 @@ fn test_start_many_fails_cleanly_on_bad_command(#[case] gauntlet: Gauntlet) -> R
     Ok(())
 }
 
-// ── Phase 10: in-VFS closures (registered entries, memfd payload) ───────────
+// ── Phase 10: in-guest closures (registered entries, memfd payload) ───────────
 
 // The entries live in the *test binary's* `mirage_entries` section, so the
 // re-exec'd child (a fresh posix_spawn of /proc/self/exe) finds them through
@@ -831,7 +831,7 @@ struct DoubleOut {
     value: i64,
 }
 
-mirage::register_in_vfs_entry!("double", |env: DoubleEnv| -> anyhow::Result<DoubleOut> {
+mirage::register_guest_entry!("double", |env: DoubleEnv| -> anyhow::Result<DoubleOut> {
     Ok(DoubleOut {
         value: env.value * 2,
     })
@@ -846,7 +846,7 @@ struct ReadFileOut {
     content: String,
 }
 
-mirage::register_in_vfs_entry!(
+mirage::register_guest_entry!(
     "read_file",
     |env: ReadFileEnv| -> anyhow::Result<ReadFileOut> {
         let content = std::fs::read_to_string(&env.path).map_err(|e| anyhow::anyhow!(e))?;
@@ -854,12 +854,12 @@ mirage::register_in_vfs_entry!(
     }
 );
 
-mirage::register_in_vfs_entry!("print_entry", |env: String| -> anyhow::Result<String> {
-    println!("in-vfs says: {env}");
+mirage::register_guest_entry!("print_entry", |env: String| -> anyhow::Result<String> {
+    println!("in-guest says: {env}");
     Ok(format!("echo:{env}"))
 });
 
-mirage::register_in_vfs_entry!("panic_entry", |_env: ()| -> anyhow::Result<()> {
+mirage::register_guest_entry!("panic_entry", |_env: ()| -> anyhow::Result<()> {
     panic!("boom from inside the VFS");
 });
 
@@ -873,11 +873,12 @@ fn closure_mirage(gauntlet: &Gauntlet) -> mirage::Mirage {
 
 /// Env → result round-trip with a non-trivial typed payload.
 #[apply(gauntlet_test)]
-fn test_in_vfs_closure_env_result_roundtrip(#[case] gauntlet: Gauntlet) -> Result<()> {
+fn test_guest_closure_env_result_roundtrip(#[case] gauntlet: Gauntlet) -> Result<()> {
     if !gauntlet.is_library() {
         return Ok(());
     }
-    let out: DoubleOut = closure_mirage(&gauntlet).run_in_vfs("double", DoubleEnv { value: 21 })?;
+    let out: DoubleOut =
+        closure_mirage(&gauntlet).run_in_guest("double", DoubleEnv { value: 21 })?;
     assert_eq!(out, DoubleOut { value: 42 });
     Ok(())
 }
@@ -885,7 +886,7 @@ fn test_in_vfs_closure_env_result_roundtrip(#[case] gauntlet: Gauntlet) -> Resul
 /// The closure's path syscalls are virtualized: it reads a file through a
 /// bind mount (ReadOnly — the entry only reads).
 #[apply(gauntlet_test)]
-fn test_in_vfs_closure_reads_mounted_file(#[case] gauntlet: Gauntlet) -> Result<()> {
+fn test_guest_closure_reads_mounted_file(#[case] gauntlet: Gauntlet) -> Result<()> {
     if !gauntlet.is_library() {
         return Ok(());
     }
@@ -893,7 +894,7 @@ fn test_in_vfs_closure_reads_mounted_file(#[case] gauntlet: Gauntlet) -> Result<
         std::fs::write(host.join("data.txt"), "payload line\n")?;
         Ok(())
     });
-    let out: ReadFileOut = closure_mirage(&gauntlet).run_in_vfs(
+    let out: ReadFileOut = closure_mirage(&gauntlet).run_in_guest(
         "read_file",
         ReadFileEnv {
             path: "/work/data.txt".to_string(),
@@ -911,18 +912,18 @@ fn test_in_vfs_closure_reads_mounted_file(#[case] gauntlet: Gauntlet) -> Result<
 /// The entry's stdout is wired per the builder: `println!` inside the closure
 /// lands in a piped stdout the caller reads.
 #[apply(gauntlet_test)]
-fn test_in_vfs_closure_prints_to_piped_stdout(#[case] gauntlet: Gauntlet) -> Result<()> {
+fn test_guest_closure_prints_to_piped_stdout(#[case] gauntlet: Gauntlet) -> Result<()> {
     if !gauntlet.is_library() {
         return Ok(());
     }
     use std::io::Read;
     let mut task = closure_mirage(&gauntlet)
         .stdout(Stdio::piped())
-        .spawn_in_vfs::<String, String>("print_entry", "hi".to_string())?;
+        .spawn_in_guest::<String, String>("print_entry", "hi".to_string())?;
     let mut out = File::from(task.child.stdout.take().expect("stdout piped"));
     let mut bytes = Vec::new();
     out.read_to_end(&mut bytes).unwrap();
-    assert_eq!(String::from_utf8_lossy(&bytes), "in-vfs says: hi\n");
+    assert_eq!(String::from_utf8_lossy(&bytes), "in-guest says: hi\n");
     let result: String = task.join()?;
     assert_eq!(result, "echo:hi");
     Ok(())
@@ -930,11 +931,11 @@ fn test_in_vfs_closure_prints_to_piped_stdout(#[case] gauntlet: Gauntlet) -> Res
 
 /// A panic inside the entry surfaces as a clean typed error through `join`.
 #[apply(gauntlet_test)]
-fn test_in_vfs_closure_panic_surfaces_error(#[case] gauntlet: Gauntlet) -> Result<()> {
+fn test_guest_closure_panic_surfaces_error(#[case] gauntlet: Gauntlet) -> Result<()> {
     if !gauntlet.is_library() {
         return Ok(());
     }
-    let err = closure_mirage(&gauntlet).run_in_vfs::<(), ()>("panic_entry", ());
+    let err = closure_mirage(&gauntlet).run_in_guest::<(), ()>("panic_entry", ());
     let msg = err.unwrap_err().to_string();
     assert!(msg.contains("boom"), "unexpected error: {msg}");
     Ok(())
@@ -943,11 +944,11 @@ fn test_in_vfs_closure_panic_surfaces_error(#[case] gauntlet: Gauntlet) -> Resul
 /// An unknown entry name fails fast on the parent side (before any guest is
 /// spawned).
 #[apply(gauntlet_test)]
-fn test_in_vfs_closure_unknown_entry_fails_fast(#[case] gauntlet: Gauntlet) -> Result<()> {
+fn test_guest_closure_unknown_entry_fails_fast(#[case] gauntlet: Gauntlet) -> Result<()> {
     if !gauntlet.is_library() {
         return Ok(());
     }
-    let err = closure_mirage(&gauntlet).run_in_vfs::<(), ()>("no_such_entry", ());
+    let err = closure_mirage(&gauntlet).run_in_guest::<(), ()>("no_such_entry", ());
     let msg = err.unwrap_err().to_string();
     assert!(msg.contains("no_such_entry"), "unexpected error: {msg}");
     Ok(())
@@ -956,7 +957,7 @@ fn test_in_vfs_closure_unknown_entry_fails_fast(#[case] gauntlet: Gauntlet) -> R
 /// The no-fork guarantee: an entry runs while sibling threads of the embedder
 /// are busy (a fork-based implementation would risk the std::env lock).
 #[apply(gauntlet_test)]
-fn test_in_vfs_closure_multithreaded_embedder(#[case] gauntlet: Gauntlet) -> Result<()> {
+fn test_guest_closure_multithreaded_embedder(#[case] gauntlet: Gauntlet) -> Result<()> {
     if !gauntlet.is_library() {
         return Ok(());
     }
@@ -970,7 +971,8 @@ fn test_in_vfs_closure_multithreaded_embedder(#[case] gauntlet: Gauntlet) -> Res
             acc
         }));
     }
-    let out: DoubleOut = closure_mirage(&gauntlet).run_in_vfs("double", DoubleEnv { value: 5 })?;
+    let out: DoubleOut =
+        closure_mirage(&gauntlet).run_in_guest("double", DoubleEnv { value: 5 })?;
     assert_eq!(out, DoubleOut { value: 10 });
     for w in workers {
         let _ = w.join().unwrap();
@@ -978,13 +980,13 @@ fn test_in_vfs_closure_multithreaded_embedder(#[case] gauntlet: Gauntlet) -> Res
     Ok(())
 }
 
-/// `spawn_in_vfs` + `exit_code` probe + `join`, non-blocking.
+/// `spawn_in_guest` + `exit_code` probe + `join`, non-blocking.
 #[apply(gauntlet_test)]
-fn test_in_vfs_closure_spawn_then_join(#[case] gauntlet: Gauntlet) -> Result<()> {
+fn test_guest_closure_spawn_then_join(#[case] gauntlet: Gauntlet) -> Result<()> {
     if !gauntlet.is_library() {
         return Ok(());
     }
-    let mut task = closure_mirage(&gauntlet).spawn_in_vfs("double", DoubleEnv { value: 7 })?;
+    let mut task = closure_mirage(&gauntlet).spawn_in_guest("double", DoubleEnv { value: 7 })?;
     // May already be done (the entry is tiny), but the probe must be callable
     // and consistent with join's status.
     let _probe = task.exit_code();
@@ -1003,7 +1005,7 @@ struct WriteFileOut {
     wrote: usize,
 }
 
-mirage::register_in_vfs_entry!(
+mirage::register_guest_entry!(
     "write_file",
     |env: WriteFileEnv| -> anyhow::Result<WriteFileOut> {
         std::fs::write(&env.path, &env.content).map_err(|e| anyhow::anyhow!(e))?;
@@ -1017,7 +1019,7 @@ mirage::register_in_vfs_entry!(
 /// path under an overlay mount lands in the overlay's **upper** layer (copy-up
 /// from inside a closure).
 #[apply(gauntlet_test)]
-fn test_in_vfs_closure_writes_through_overlay(#[case] gauntlet: Gauntlet) -> Result<()> {
+fn test_guest_closure_writes_through_overlay(#[case] gauntlet: Gauntlet) -> Result<()> {
     if !gauntlet.is_library() {
         return Ok(());
     }
@@ -1025,7 +1027,7 @@ fn test_in_vfs_closure_writes_through_overlay(#[case] gauntlet: Gauntlet) -> Res
         std::fs::write(overlay.lower("immutable.txt"), "lower content")?;
         Ok(())
     });
-    let out: WriteFileOut = closure_mirage(&gauntlet).run_in_vfs(
+    let out: WriteFileOut = closure_mirage(&gauntlet).run_in_guest(
         "write_file",
         WriteFileEnv {
             path: "/work/from_closure.txt".to_string(),

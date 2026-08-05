@@ -1,4 +1,4 @@
-//! In-VFS closures (Phase 10): run embedder-registered Rust entries *inside*
+//! In-guest closures (Phase 10): run embedder-registered Rust entries *inside*
 //! the virtual filesystem with fork-like call/return semantics — pass a
 //! serialized environment in, get a typed result out — without ever calling
 //! `fork()`.
@@ -16,16 +16,16 @@
 //! non-capturing entry** whose state is an explicit `Serialize` environment:
 //!
 //! ```ignore
-//! mirage::register_in_vfs_entry!("double", |env: DoubleEnv| -> Result<DoubleOut> {
+//! mirage::register_guest_entry!("double", |env: DoubleEnv| -> Result<DoubleOut> {
 //!     Ok(DoubleOut { value: env.value * 2 })
 //! });
 //!
-//! let out: DoubleOut = mirage::Mirage::new().run_in_vfs("double", DoubleEnv { value: 21 })?;
+//! let out: DoubleOut = mirage::Mirage::new().run_in_guest("double", DoubleEnv { value: 21 })?;
 //! ```
 //!
 //! # How it works
 //!
-//! * **Registry.** `register_in_vfs_entry!` places a `LazyLock<InVfsEntry>` in
+//! * **Registry.** `register_guest_entry!` places a `LazyLock<GuestEntry>` in
 //!   the `mirage_entries` linker section (the linkme pattern); `build_registry`
 //!   scans the section (via the linker's `__start_`/`__stop_` symbols) and is
 //!   idempotent, so constructor ordering is never load-bearing — the trampoline
@@ -41,7 +41,7 @@
 //!
 //! Live OS objects (already-open fds) cross via **fd inheritance**, not
 //! serialization (documented extension; not built into v1). For genuine
-//! capture semantics use the guarded `fork_in_vfs` power-tool (not yet
+//! capture semantics use the guarded `fork_guest` power-tool (not yet
 //! implemented).
 
 use std::{
@@ -64,12 +64,12 @@ use crate::tracer::{
     process::Child,
 };
 
-/// A registered in-VFS entry: a non-capturing closure coerced to a `fn`
+/// A registered in-guest entry: a non-capturing closure coerced to a `fn`
 /// pointer (a plain data symbol present identically in the parent and any
 /// re-exec'd child) plus its type-erased adapter. Entries live in the
 /// `mirage_entries` linker section as `LazyLock`s, so registration needs no
 /// constructor ordering.
-pub struct InVfsEntry {
+pub struct GuestEntry {
     pub(crate) name: &'static str,
     /// `call(env_bytes)` → serialized `Result<R, String>` bytes (the adapter
     /// bakes the entry's `E`/`R` types in). A leaked `'static` trait object —
@@ -78,8 +78,8 @@ pub struct InVfsEntry {
     pub(crate) call: &'static (dyn Fn(&[u8]) -> Result<Vec<u8>, String> + Send + Sync),
 }
 
-impl InVfsEntry {
-    /// Entry constructor used by `register_in_vfs_entry!` (the only intended
+impl GuestEntry {
+    /// Entry constructor used by `register_guest_entry!` (the only intended
     /// caller).
     pub fn new(
         name: &'static str,
@@ -89,7 +89,7 @@ impl InVfsEntry {
     }
 }
 
-/// Type-erasure bridge used by `register_in_vfs_entry!`: `f` (a coerced
+/// Type-erasure bridge used by `register_guest_entry!`: `f` (a coerced
 /// non-capturing closure) becomes the entry's erased callable. `Box::leak` is
 /// fine here — entries are process-lifetime.
 pub fn adapter<E, R>(
@@ -108,7 +108,7 @@ where
     ))
 }
 
-/// Registers a non-capturing closure as an in-VFS entry.
+/// Registers a non-capturing closure as an in-guest entry.
 ///
 /// The closure must be fully type-annotated (`|env: E| -> Result<R>`) and must
 /// not capture anything; it coerces to a `fn(E) -> Result<R>` and is stored in
@@ -116,23 +116,20 @@ where
 /// embedder and any re-exec'd child. `E: DeserializeOwned`, `R: Serialize`.
 ///
 /// ```ignore
-/// register_in_vfs_entry!("double", |env: DoubleEnv| -> Result<DoubleOut> {
+/// register_guest_entry!("double", |env: DoubleEnv| -> Result<DoubleOut> {
 ///     Ok(DoubleOut { value: env.value * 2 })
 /// });
 /// ```
 #[macro_export]
-macro_rules! register_in_vfs_entry {
+macro_rules! register_guest_entry {
     ($name:literal, $closure:expr) => {
         const _: () = {
             #[used]
             #[unsafe(link_section = "mirage_entries")]
-            static MIRAGE_VFS_ENTRY: ::std::sync::LazyLock<$crate::tracer::in_vfs::InVfsEntry> =
+            static MIRAGE_VFS_ENTRY: ::std::sync::LazyLock<$crate::tracer::guest::GuestEntry> =
                 ::std::sync::LazyLock::new(|| {
                     let f = $closure;
-                    $crate::tracer::in_vfs::InVfsEntry::new(
-                        $name,
-                        $crate::tracer::in_vfs::adapter(f),
-                    )
+                    $crate::tracer::guest::GuestEntry::new($name, $crate::tracer::guest::adapter(f))
                 });
         };
     };
@@ -153,7 +150,7 @@ fn dummy_call(_: &[u8]) -> Result<Vec<u8>, String> {
 
 #[used]
 #[unsafe(link_section = "mirage_entries")]
-static MIRAGE_ENTRIES_DUMMY: LazyLock<InVfsEntry> = LazyLock::new(|| InVfsEntry {
+static MIRAGE_ENTRIES_DUMMY: LazyLock<GuestEntry> = LazyLock::new(|| GuestEntry {
     name: "__mirage_entries_dummy__",
     call: &dummy_call,
 });
@@ -176,14 +173,14 @@ pub(crate) fn build_registry() -> &'static Mutex<
         #[allow(improper_ctypes)]
         unsafe extern "C" {
             #[link_name = "__start_mirage_entries"]
-            static START: LazyLock<InVfsEntry>;
+            static START: LazyLock<GuestEntry>;
             #[link_name = "__stop_mirage_entries"]
-            static STOP: LazyLock<InVfsEntry>;
+            static STOP: LazyLock<GuestEntry>;
         }
         let start = std::ptr::addr_of!(START) as usize;
         let stop = std::ptr::addr_of!(STOP) as usize;
-        let count = (stop - start) / std::mem::size_of::<LazyLock<InVfsEntry>>();
-        let entries: &[LazyLock<InVfsEntry>] =
+        let count = (stop - start) / std::mem::size_of::<LazyLock<GuestEntry>>();
+        let entries: &[LazyLock<GuestEntry>] =
             unsafe { std::slice::from_raw_parts(start as *const _, count) };
 
         let mut map = HashMap::new();
@@ -342,7 +339,7 @@ pub(crate) fn dispatch_closure(payload: ClosurePayload) {
                     .map_err(|_| anyhow!("name not UTF-8"))?,
             )
             .copied()
-            .ok_or_else(|| anyhow!("no in-VFS entry {:?} registered", payload.name))?;
+            .ok_or_else(|| anyhow!("no in-guest entry {:?} registered", payload.name))?;
 
         let envelope: Vec<u8> =
             match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| call(&env_bytes))) {
@@ -362,7 +359,7 @@ pub(crate) fn dispatch_closure(payload: ClosurePayload) {
                         .or_else(|| panic.downcast_ref::<String>().cloned())
                         .unwrap_or_else(|| "entry panicked".to_string());
                     serde_json::to_vec(&Err::<serde_json::Value, String>(format!(
-                        "in-VFS entry panicked: {msg}"
+                        "in-guest entry panicked: {msg}"
                     )))
                     .map_err(|e| anyhow!("serialize panic envelope: {e}"))?
                 }
@@ -395,26 +392,26 @@ pub(crate) fn dispatch_closure(payload: ClosurePayload) {
     }
 }
 
-/// A live in-VFS task: the running closure guest plus the result memfd.
-/// The piped stdio ends are reachable through [`InVfsTask::child`] while it
+/// A live in-guest task: the running closure guest plus the result memfd.
+/// The piped stdio ends are reachable through [`GuestTask::child`] while it
 /// runs. Dropping the task does **not** kill the guest (standard `Child`
 /// semantics); `join` reaps it.
-pub struct InVfsTask<R> {
+pub struct GuestTask<R> {
     /// The underlying guest handle (hypervisor thread, piped ends).
     pub child: Child,
     result_fd: OwnedFd,
     marker: std::marker::PhantomData<R>,
 }
 
-impl<R> std::fmt::Debug for InVfsTask<R> {
+impl<R> std::fmt::Debug for GuestTask<R> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("InVfsTask")
+        f.debug_struct("GuestTask")
             .field("child", &self.child)
             .finish()
     }
 }
 
-impl<R: serde::de::DeserializeOwned> InVfsTask<R> {
+impl<R: serde::de::DeserializeOwned> GuestTask<R> {
     /// Block until the entry finishes and return its typed result. A panic or
     /// error inside the entry surfaces as an `Err` (via the serialized
     /// `Result<R, String>` envelope).
@@ -427,8 +424,8 @@ impl<R: serde::de::DeserializeOwned> InVfsTask<R> {
             read_fd_to_end(self.result_fd.as_raw_fd())?
         };
         let result: Result<R, String> = serde_json::from_slice(&bytes)
-            .context("failed to decode the in-VFS result envelope")?;
-        result.map_err(|e| anyhow!("in-VFS entry failed: {e}"))
+            .context("failed to decode the in-guest result envelope")?;
+        result.map_err(|e| anyhow!("in-guest entry failed: {e}"))
     }
 
     /// Non-blocking probe for the guest's exit status ([`Child::exit_code`]).
@@ -444,7 +441,7 @@ pub(crate) fn spawn_closure<E, R>(
     opts: BootstrapOptions,
     name: &str,
     env: &E,
-) -> Result<InVfsTask<R>>
+) -> Result<GuestTask<R>>
 where
     E: serde::Serialize + serde::de::DeserializeOwned + Send + 'static,
     R: serde::Serialize + serde::de::DeserializeOwned + Send + 'static,
@@ -453,17 +450,17 @@ where
     let registry = build_registry();
     if registry.lock().unwrap().get(name).is_none() {
         return Err(anyhow!(
-            "no in-VFS entry {name:?} is registered — use mirage::register_in_vfs_entry! \
-             in the binary that calls run_in_vfs/spawn_in_vfs"
+            "no in-guest entry {name:?} is registered — use mirage::register_guest_entry! \
+             in the binary that calls run_in_guest/spawn_in_guest"
         ));
     }
 
     let env_bytes =
-        serde_json::to_vec(env).context("failed to serialize the in-VFS environment")?;
-    let env_fd = create_secret_fd("mirage-vfs-env")?;
+        serde_json::to_vec(env).context("failed to serialize the in-guest environment")?;
+    let env_fd = create_secret_fd("mirage-guest-env")?;
     write_fd_all(env_fd.as_raw_fd(), &env_bytes)?;
 
-    let result_fd = create_secret_fd("mirage-vfs-result")?;
+    let result_fd = create_secret_fd("mirage-guest-result")?;
 
     let init = match Bootstrap::new_closure(
         opts,
@@ -486,7 +483,7 @@ where
         libc::fcntl(result_fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC);
     }
 
-    Ok(InVfsTask {
+    Ok(GuestTask {
         child,
         result_fd,
         marker: std::marker::PhantomData,
@@ -516,7 +513,7 @@ fn create_secret_fd(name: &str) -> Result<OwnedFd> {
     // Fallback: an unlinked temp file (O_TMPFILE when available).
     let dir = std::env::temp_dir();
     let path = dir.join(format!(
-        ".mirage-vfs-{}-{:?}",
+        ".mirage-guest-{}-{:?}",
         std::process::id(),
         std::thread::current().id()
     ));
@@ -527,7 +524,7 @@ fn create_secret_fd(name: &str) -> Result<OwnedFd> {
         .open(&path)
         .with_context(|| {
             format!(
-                "failed to create the in-VFS payload file at {}",
+                "failed to create the in-guest payload file at {}",
                 path.display()
             )
         })?;
@@ -549,7 +546,7 @@ fn read_fd_to_end(fd: i32) -> Result<Vec<u8>> {
             if err == Errno::EINTR {
                 continue;
             }
-            anyhow::bail!("read from in-VFS payload fd failed: {err}");
+            anyhow::bail!("read from in-guest payload fd failed: {err}");
         }
     }
     Ok(data)
@@ -571,7 +568,7 @@ fn write_fd_all(fd: i32, bytes: &[u8]) -> Result<()> {
             continue;
         } else {
             anyhow::bail!(
-                "write to in-VFS payload fd failed: {}",
+                "write to in-guest payload fd failed: {}",
                 io::Error::last_os_error()
             );
         }
@@ -658,7 +655,7 @@ mod tests {
 
 // A real entry registered through the macro, for the in-process registry test
 // below: the section scan must find it (and run it) in this test binary.
-crate::register_in_vfs_entry!(
+crate::register_guest_entry!(
     "unit_test_entry",
     |env: UnitTestEnv| -> anyhow::Result<UnitTestOut> { Ok(UnitTestOut { doubled: env.n * 2 }) }
 );

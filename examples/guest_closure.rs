@@ -1,8 +1,8 @@
-//! In-VFS closure demo (Phase 10): run a registered Rust entry *inside* the
+//! In-guest closure demo (Phase 10): run a registered Rust entry *inside* the
 //! virtual filesystem with fork-like call/return semantics — without ever
 //! calling `fork()`.
 //!
-//! Run with: `cargo run --example in_vfs_closure`
+//! Run with: `cargo run --example guest_closure`
 
 use std::path::PathBuf;
 
@@ -25,7 +25,7 @@ struct SumOut {
 // the re-exec'd child (a fresh posix_spawn of /proc/self/exe) finds it through
 // the same section scan. It runs as a traced guest: every path syscall it
 // makes is virtualized by the hypervisor.
-mirage::register_in_vfs_entry!("sum_and_write", |env: SumEnv| -> anyhow::Result<SumOut> {
+mirage::register_guest_entry!("sum_and_write", |env: SumEnv| -> anyhow::Result<SumOut> {
     let sum = env.values.iter().sum();
     // Writes go through the VFS (the /work mount below).
     std::fs::write(&env.out_path, format!("{sum}\n"))?;
@@ -46,21 +46,21 @@ fn main() -> anyhow::Result<()> {
         .stdout(mirage::Stdio::inherit());
 
     // Blocking variant: env in, typed result out.
-    let out: SumOut = mirage.clone().run_in_vfs(
+    let out: SumOut = mirage.clone().run_in_guest(
         "sum_and_write",
         SumEnv {
             values: vec![1, 2, 3, 4, 5],
             out_path: "/work/sum.txt".to_string(),
         },
     )?;
-    println!("sum from inside the VFS: {}", out.sum);
+    println!("sum from inside the guest: {}", out.sum);
     println!(
         "file written through the VFS: {:?}",
         std::fs::read_to_string(tmp.join("sum.txt"))?
     );
 
     // Non-blocking variant.
-    let mut task = mirage.spawn_in_vfs(
+    let mut task = mirage.spawn_in_guest(
         "sum_and_write",
         SumEnv {
             values: vec![10, 20],

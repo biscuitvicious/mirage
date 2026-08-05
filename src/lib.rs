@@ -13,8 +13,8 @@ pub mod tracer;
 // `Child::stream_output` for chunk streaming).
 pub use tracer::{
     bootstrap::{Bootstrap, BootstrapOptions, Mirage},
+    guest::GuestTask,
     hypervisor::Hypervisor,
-    in_vfs::InVfsTask,
     process::{
         Child, LineEvent, LineReader, LineStreams, Output, OutputStreams, Pipeline, PipelineChild,
         Stdio,
