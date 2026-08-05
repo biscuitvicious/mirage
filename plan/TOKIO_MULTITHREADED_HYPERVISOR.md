@@ -2,7 +2,7 @@
 
 **Status: deferred / not started.** A major rewrite — see "Why this is a rewrite" below. Do **not** start until an actual async-embedding throughput use case exists and the Phase 9 multiplexed loop is stable in production.
 
-Companion to [PROCESS_API_AND_IPC.md](PROCESS_API_AND_IPC.md) (Phase 13; the Phase 9 event loop and Phase 11 `pump()` are its foundation).
+Companion to [PROCESS_API_AND_IPC.md](PROCESS_API_AND_IPC.md) (Phase 14; the Phase 9 event loop and Phase 11 `pump()` are its foundation).
 
 ## Goal
 
