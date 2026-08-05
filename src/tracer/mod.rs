@@ -3,6 +3,7 @@ use linux::signal::Signal;
 pub mod bootstrap;
 pub mod handle;
 pub mod hypervisor;
+pub mod in_vfs;
 pub mod memory;
 pub mod process;
 pub mod process_env;

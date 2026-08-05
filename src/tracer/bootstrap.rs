@@ -99,6 +99,17 @@ impl Display for StartupStage {
     }
 }
 
+/// The in-VFS closure variant of a bootstrap (Phase 10): the child runs a
+/// registered entry instead of exec'ing a guest binary. `env_fd`/`result_fd`
+/// are inherited fds (memfd or temp-file fallback) carrying the serialized
+/// environment in and the serialized `Result<R, String>` out.
+#[derive(Debug)]
+pub struct ClosureSpec {
+    pub name: CString,
+    pub env_fd: i32,
+    pub result_fd: i32,
+}
+
 #[derive(Debug)]
 pub struct BootstrapInit {
     pub vfs: VFS,
@@ -118,6 +129,9 @@ pub struct BootstrapInit {
     pub stdin_fd: Option<std::os::unix::io::RawFd>,
     pub stdout_fd: Option<std::os::unix::io::RawFd>,
     pub stderr_fd: Option<std::os::unix::io::RawFd>,
+    /// If set, the guest is an in-VFS closure (Phase 10): the trampoline runs
+    /// the registered entry instead of exec'ing a guest binary.
+    pub closure: Option<ClosureSpec>,
 }
 
 #[derive(Debug)]
@@ -141,6 +155,7 @@ pub struct BootstrapForkParent {
     pub guest_workdir: PathBuf,
     pub guest_exe_path: PathBuf,
     pub seccomp: bool,
+    pub is_closure: bool,
     pub identity: IdentityConfig,
     /// Parent-held ends of any `Stdio::Piped` streams. Kept open for the whole
     /// run so a guest writing to its (piped) stdout never hits SIGPIPE and a
@@ -461,6 +476,40 @@ impl Mirage {
             .map(|(cmd, args)| self.clone().into_options(cmd.as_ref().to_os_string(), args))
             .collect();
         Bootstrap::start_many(opts)
+    }
+
+    /// Run a registered in-VFS closure to completion inside the virtual
+    /// filesystem and return its typed result (Phase 10). `name` must match a
+    /// [`register_in_vfs_entry!`](crate::register_in_vfs_entry!) registration
+    /// in this binary; `env` is serialized into the guest, and the entry's
+    /// `Result<R, _>` comes back through the result channel. Blocking;
+    /// [`Mirage::spawn_in_vfs`] is the non-blocking variant.
+    ///
+    /// The entry runs as a traced guest: every path syscall it makes is
+    /// virtualized, and its stdio is wired per this builder's
+    /// `stdin/stdout/stderr` configuration.
+    pub fn run_in_vfs<E, R>(self, name: &str, env: E) -> Result<R>
+    where
+        E: serde::Serialize + serde::de::DeserializeOwned + Send + 'static,
+        R: serde::Serialize + serde::de::DeserializeOwned + Send + 'static,
+    {
+        self.spawn_in_vfs(name, env)?.join()
+    }
+
+    /// Spawn a registered in-VFS closure without waiting (Phase 10): returns a
+    /// live [`InVfsTask`](crate::InVfsTask) wrapping the guest handle; the
+    /// entry's piped stdio ends are reachable through
+    /// [`InVfsTask::child`](crate::InVfsTask::child) while it runs. Collect
+    /// the typed result with
+    /// [`InVfsTask::join`](crate::InVfsTask::join).
+    pub fn spawn_in_vfs<E, R>(self, name: &str, env: E) -> Result<crate::InVfsTask<R>>
+    where
+        E: serde::Serialize + serde::de::DeserializeOwned + Send + 'static,
+        R: serde::Serialize + serde::de::DeserializeOwned + Send + 'static,
+    {
+        let exe = env::current_exe().context("failed to locate current_exe")?;
+        let opts = self.into_options(exe.clone().into_os_string(), std::iter::empty::<OsString>());
+        super::in_vfs::spawn_closure(opts, name, &env)
     }
 
     /// Start `cmd` with `args` inside the virtual filesystem without waiting,
@@ -831,6 +880,7 @@ impl Bootstrap {
             stdin_fd,
             stdout_fd,
             stderr_fd,
+            closure: None,
         }))
     }
 
@@ -1052,9 +1102,9 @@ pub fn check_trampoline() -> bool {
     };
     let mut parts = cmdline.split(|&b| b == 0);
     let _arg0 = parts.next();
-    if let Some(arg1) = parts.next()
-        && arg1 == b"__mirage_trampoline__"
-    {
+    // `arg1` is consumed once and shared by both marker branches below.
+    let arg1 = parts.next();
+    if arg1 == Some(b"__mirage_trampoline__".as_slice()) {
         // `std::process::Command` parity: reset SIGPIPE to its default
         // disposition in the guest. `posix_spawn` offers no child-side
         // pre-exec hook, so this trampoline run (before the re-exec) is the
@@ -1082,6 +1132,27 @@ pub fn check_trampoline() -> bool {
                 seccomp: payload.seccomp,
             };
             let _ = fork_child.dispatch();
+        }
+        unsafe { libc::_exit(1) };
+    }
+    if arg1 == Some(b"__mirage_vfs_closure__".as_slice()) {
+        // `std::process::Command` parity (same as the guest branch above):
+        // reset SIGPIPE so a closure writing into a closed pipe dies of
+        // SIGPIPE instead of inheriting the embedder's disposition and
+        // seeing EPIPE.
+        // SAFETY: signal(2) with SIG_DFL; async-signal-safe, no locks.
+        unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL) };
+        // In-VFS closure (Phase 10): run a registered entry instead of a
+        // guest binary. The child process *is* the traced guest, so every
+        // syscall the entry makes is virtualized by the hypervisor.
+        if let Some(arg2) = parts.next()
+            && let Some(payload_fd) = std::str::from_utf8(arg2)
+                .ok()
+                .and_then(|s| s.parse::<i32>().ok())
+            && let Ok(payload) = super::in_vfs::ClosurePayload::read_from_fd(payload_fd)
+        {
+            unsafe { libc::close(payload_fd) };
+            let _ = super::in_vfs::dispatch_closure(payload);
         }
         unsafe { libc::_exit(1) };
     }
@@ -1184,17 +1255,30 @@ impl BootstrapInit {
         let seccomp = self.seccomp;
         info!("Seccomp: {}", if seccomp { "enabled" } else { "disabled" });
 
-        let payload = TrampolinePayload {
-            write_error_fd,
-            sync_pipe_read,
-            host_workdir: self.host_workdir,
-            host_cmd: self.c_host_cmd,
-            argv: self.argv,
-            envp: self.envp,
-            seccomp,
+        let (bytes, arg1) = if let Some(closure) = &self.closure {
+            info!(entry = ?closure.name, "Spawning in-VFS closure under tracing hypervisor");
+            let payload = super::in_vfs::ClosurePayload {
+                write_error_fd,
+                sync_pipe_read,
+                host_workdir: self.host_workdir.clone(),
+                name: closure.name.clone(),
+                env_fd: closure.env_fd,
+                result_fd: closure.result_fd,
+                seccomp,
+            };
+            (payload.serialize(), CString::new("__mirage_vfs_closure__")?)
+        } else {
+            let payload = TrampolinePayload {
+                write_error_fd,
+                sync_pipe_read,
+                host_workdir: self.host_workdir,
+                host_cmd: self.c_host_cmd,
+                argv: self.argv,
+                envp: self.envp,
+                seccomp,
+            };
+            (payload.serialize(), CString::new("__mirage_trampoline__")?)
         };
-
-        let bytes = payload.serialize();
         unsafe {
             let mut written = 0;
             while written < bytes.len() {
@@ -1218,7 +1302,6 @@ impl BootstrapInit {
         let c_exe = current_exe.as_path().try_into_cstring().nix()?;
 
         let arg0 = CString::new("mirage-trampoline")?;
-        let arg1 = CString::new("__mirage_trampoline__")?;
         let arg2 = CString::new(payload_read.to_string())?;
 
         let argv = [
@@ -1410,10 +1493,94 @@ impl BootstrapInit {
             guest_workdir: self.guest_workdir,
             guest_exe_path: self.guest_exe_path,
             seccomp,
+            is_closure: self.closure.is_some(),
             identity: self.identity,
             parent_pipes,
         })
         .dispatch()
+    }
+}
+
+/// Bootstrap an in-VFS closure (Phase 10): the child runs the registered
+/// entry instead of exec'ing a guest binary. The environment is inherited
+/// wholesale (`keep_env` semantics — the entry is embedder code and needs the
+/// embedder's environment), plus any `env_vars` from the options.
+impl Bootstrap {
+    pub(crate) fn new_closure(opts: BootstrapOptions, closure: ClosureSpec) -> Result<Bootstrap> {
+        let BootstrapOptions {
+            mounts,
+            stats,
+            host_cwd,
+            host_env,
+            work_dir,
+            mkdir,
+            env_vars,
+            stdin,
+            stdout,
+            stderr,
+            seccomp,
+            identity,
+            stdin_fd,
+            stdout_fd,
+            stderr_fd,
+            ..
+        } = opts;
+
+        let vfs = VFS::from_mounts(mounts, stats.clone(), &host_cwd, mkdir)
+            .context("Failed to build VFS mount stack")?;
+
+        let guest_workdir = vfs::resolve_guest_workdir(&vfs, &host_cwd, work_dir.as_deref());
+        let host_workdir = vfs
+            .resolve(&guest_workdir, Intent::Read, Links::Stop, Path::new("/"))
+            .with_context(|| {
+                format!(
+                    "Failed to resolve working directory '{}' through VFS",
+                    guest_workdir.display()
+                )
+            })
+            .map(|r| r.host_path)?;
+        if !host_workdir.exists() {
+            anyhow::bail!(
+                "Working directory '{}' resolved to '{}' which does not exist on disk. \
+                 Use -p/--mkdir to auto-create missing directories.",
+                guest_workdir.display(),
+                host_workdir.display(),
+            );
+        }
+
+        let current_exe = env::current_exe().context("Failed to locate current_exe")?;
+        let c_host_cmd = current_exe.as_path().try_into_cstring().nix()?;
+        let argv = vec![current_exe.clone().try_into_cstring().nix()?];
+
+        // The entry runs in the embedder's binary: inherit the full
+        // environment (plus any explicit env_vars).
+        let (_, _, c_envp) = Self::build_execv_arguments(
+            current_exe.clone().into_os_string(),
+            Vec::new(),
+            true,
+            env_vars,
+            host_env,
+        )?;
+
+        Ok(Bootstrap::Init(BootstrapInit {
+            vfs,
+            stats,
+            host_workdir,
+            guest_workdir,
+            guest_exe_path: current_exe,
+            c_host_cmd,
+            argv,
+            envp: c_envp,
+            stdin,
+            stdout,
+            stderr,
+            identity,
+            seccomp,
+            stdin_fd,
+            stdout_fd,
+            stderr_fd,
+            closure: Some(closure),
+        }))
     }
 }
 
@@ -1476,27 +1643,34 @@ impl BootstrapForkChild {
     }
 
     fn await_parent_seize(&self) -> nix::Result<()> {
-        let mut buf = [0u8; 1];
-
-        // Pipe barrier: block reading from sync_pipe_read until the parent
-        // has SEIZEd us. The parent closes sync_pipe_write after seizing,
-        // which makes this read return 0 and unblocks us.
-        loop {
-            let n = unsafe { libc::read(self.sync_pipe_read, buf.as_mut_ptr() as *mut _, 1) };
-            if n == 0 {
-                break;
-            }
-            if n == -1 {
-                let err = Errno::last();
-                if err == Errno::EINTR {
-                    continue;
-                }
-                return Err(err);
-            }
-        }
-
-        Ok(())
+        await_parent_seize(self.sync_pipe_read)
     }
+}
+
+/// Block on the seize barrier: the child waits until the parent has SEIZEd it
+/// (the parent closes `sync_pipe_write` after seizing, which makes the read
+/// return 0). Shared by the guest and in-VFS-closure child paths.
+pub(crate) fn await_parent_seize(sync_pipe_read: i32) -> nix::Result<()> {
+    let mut buf = [0u8; 1];
+
+    // Pipe barrier: block reading from sync_pipe_read until the parent
+    // has SEIZEd us. The parent closes sync_pipe_write after seizing,
+    // which makes this read return 0 and unblocks us.
+    loop {
+        let n = unsafe { libc::read(sync_pipe_read, buf.as_mut_ptr() as *mut _, 1) };
+        if n == 0 {
+            break;
+        }
+        if n == -1 {
+            let err = Errno::last();
+            if err == Errno::EINTR {
+                continue;
+            }
+            return Err(err);
+        }
+    }
+
+    Ok(())
 }
 
 impl BootstrapForkParent {
@@ -1531,54 +1705,64 @@ impl BootstrapForkParent {
             //    proceeds to install the seccomp-bpf filter and call execve.
             unsafe { libc::close(self.sync_pipe_write) };
 
-            // 3. WAIT FOR EXECVE STOP. The kernel stops the child before the first
-            //    instruction of the new binary. Drain any intermediate events.
-            loop {
-                let status = waitpid(child_pid, None).context("Failed waiting for execve stop")?;
-                match status {
-                    WaitStatus::PtraceEvent(_, SIGTRAP, event)
-                        if event == ptrace::Event::PTRACE_EVENT_EXEC as i32 =>
-                    {
-                        // posix_spawn re-execs this same binary as a trampoline
-                        // (argv[1] == "__mirage_trampoline__") before the guest
-                        // command is bootstrapped. The trampoline's own execve is
-                        // a host-path syscall that must never reach the hypervisor;
-                        // skip it and keep waiting for the guest command's exec.
-                        if Self::is_trampoline_exec(child_pid) {
-                            ptrace::cont(child_pid, None).with_context(|| {
-                                format!("Failed to cont after trampoline exec {:?}", status)
-                            })?;
-                            continue;
-                        }
-                        break status;
-                    }
-                    WaitStatus::PtraceEvent(_, _, _) => {
-                        ptrace::cont(child_pid, None).with_context(|| {
-                            format!("Failed to cont after intermediate event {:?}", status)
-                        })?;
-                    }
-                    WaitStatus::Exited(_, code) => {
-                        if let Ok(Some((stage, errno))) =
-                            Self::read_child_status_pipe(self.read_error_fd, child_pid)
+            // 3. WAIT FOR THE SETUP STOP. For guests, that is the execve stop (the kernel
+            //    stops the child before the first instruction of the new binary); for
+            //    in-VFS closures there is no re-exec, so the child raises SIGSTOP after its
+            //    setup instead.
+            // 3. WAIT FOR THE EXECVE STOP (guests) or the closure setup stop (in-VFS
+            //    closures: no re-exec, so the child raises SIGSTOP).
+            if self.is_closure {
+                self.wait_for_closure_setup_stop(child_pid)?
+            } else {
+                loop {
+                    let status =
+                        waitpid(child_pid, None).context("Failed waiting for execve stop")?;
+                    match status {
+                        WaitStatus::PtraceEvent(_, SIGTRAP, event)
+                            if event == ptrace::Event::PTRACE_EVENT_EXEC as i32 =>
                         {
-                            bail!(
-                                "Child exited with code {}. Startup failed at [{:?}]: {}",
-                                code,
-                                stage,
-                                errno
-                            );
+                            // posix_spawn re-execs this same binary as a trampoline
+                            // (argv[1] == "__mirage_trampoline__") before the guest
+                            // command is bootstrapped. The trampoline's own execve is
+                            // a host-path syscall that must never reach the hypervisor;
+                            // skip it and keep waiting for the guest command's exec.
+                            if Self::is_trampoline_exec(child_pid) {
+                                ptrace::cont(child_pid, None).with_context(|| {
+                                    format!("Failed to cont after trampoline exec {:?}", status)
+                                })?;
+                                continue;
+                            }
+                            break status;
                         }
-                        bail!("Child exited with code {} before execve stop", code);
-                    }
-                    // Signals (e.g. SIGWINCH from terminal resize) can arrive during bootstrap
-                    // under high parallelism. Forward them and keep waiting rather than bailing.
-                    WaitStatus::Stopped(pid, sig) => {
-                        resume_cont(pid, Some(sig)).with_context(|| {
-                            format!("Failed to forward signal {:?} during execve wait", sig)
-                        })?;
-                    }
-                    other => {
-                        bail!("Unexpected status waiting for execve: {:?}", other);
+                        WaitStatus::PtraceEvent(_, _, _) => {
+                            ptrace::cont(child_pid, None).with_context(|| {
+                                format!("Failed to cont after intermediate event {:?}", status)
+                            })?;
+                        }
+                        WaitStatus::Exited(_, code) => {
+                            if let Ok(Some((stage, errno))) =
+                                Self::read_child_status_pipe(self.read_error_fd, child_pid)
+                            {
+                                bail!(
+                                    "Child exited with code {}. Startup failed at [{:?}]: {}",
+                                    code,
+                                    stage,
+                                    errno
+                                );
+                            }
+                            bail!("Child exited with code {} before execve stop", code);
+                        }
+                        // Signals (e.g. SIGWINCH from terminal resize) can arrive during bootstrap
+                        // under high parallelism. Forward them and keep waiting rather than
+                        // bailing.
+                        WaitStatus::Stopped(pid, sig) => {
+                            resume_cont(pid, Some(sig)).with_context(|| {
+                                format!("Failed to forward signal {:?} during execve wait", sig)
+                            })?;
+                        }
+                        other => {
+                            bail!("Unexpected status waiting for execve: {:?}", other);
+                        }
                     }
                 }
             }
@@ -1610,12 +1794,24 @@ impl BootstrapForkParent {
             // The kernel stops the child exactly before the first instruction of the new
             // binary. Drain signals (e.g. SIGWINCH from terminal resize under
             // high parallelism) by forwarding them and looping, same as the
-            // seccomp path above.
+            // seccomp path above. For in-VFS closures, wait for the child's
+            // post-setup SIGSTOP instead (there is no re-exec).
             loop {
                 let status = waitpid(child_pid, None).context("Failed waiting for execve stop")?;
                 match status {
                     WaitStatus::PtraceEvent(_, SIGTRAP, event)
                         if event == ptrace::Event::PTRACE_EVENT_EXEC as i32 =>
+                    {
+                        if self.is_closure {
+                            ptrace::cont(child_pid, None).with_context(|| {
+                                format!("Failed to cont after unexpected exec {:?}", status)
+                            })?;
+                            continue;
+                        }
+                        break status;
+                    }
+                    WaitStatus::Stopped(_pid, linux::signal::Signal::Posix(SIGSTOP))
+                        if self.is_closure =>
                     {
                         break status;
                     }
@@ -1638,8 +1834,13 @@ impl BootstrapForkParent {
             return Err(errno).context(format!("Child startup failed at stage [{:?}]", stage));
         }
 
-        if status
-            == WaitStatus::PtraceEvent(child_pid, SIGTRAP, ptrace::Event::PTRACE_EVENT_EXEC as i32)
+        if self.is_closure
+            || status
+                == WaitStatus::PtraceEvent(
+                    child_pid,
+                    SIGTRAP,
+                    ptrace::Event::PTRACE_EVENT_EXEC as i32,
+                )
         {
             if !self.seccomp {
                 // Enable fork/vfork/clone/exit tracing so the hypervisor can
@@ -1669,13 +1870,14 @@ impl BootstrapForkParent {
                 &self.identity,
             );
 
-            if !self.seccomp {
+            if !self.seccomp && !self.is_closure {
                 // When seccomp is disabled, we resume from PTRACE_EVENT_EXEC using
                 // PTRACE_SYSCALL. The kernel skips the entry stop of the currently
                 // executing execve() and stops at its exit stop.
                 //
                 // We seed current_syscall so the hypervisor knows we are in the
-                // exit path of the initial execve().
+                // exit path of the initial execve(). (Not for closures — there
+                // is no execve; the child is at its post-setup SIGSTOP.)
                 root_thread.work.current_syscall = Some(CurrentSyscall::new(
                     Sysnr::execve,
                     [0; 6],
@@ -1729,6 +1931,57 @@ impl BootstrapForkParent {
         let mut args = cmdline.split(|&b| b == 0).filter(|a| !a.is_empty());
         args.next();
         args.next() == Some(b"__mirage_trampoline__".as_slice())
+    }
+
+    /// For in-VFS closures there is no re-exec (hence no execve-stop); the
+    /// child raises SIGSTOP after its setup instead. Wait for that clean,
+    /// dispatch-free stop, forwarding anything else (signals, intermediate
+    /// events) and surfacing early exits via the error pipe.
+    fn wait_for_closure_setup_stop(&self, child_pid: Pid) -> anyhow::Result<WaitStatus> {
+        loop {
+            let status =
+                waitpid(child_pid, None).context("Failed waiting for the closure setup stop")?;
+            match status {
+                WaitStatus::Stopped(_, linux::signal::Signal::Posix(SIGSTOP)) => {
+                    return Ok(status);
+                }
+                WaitStatus::Stopped(pid, sig) => {
+                    resume_cont(pid, Some(sig)).with_context(|| {
+                        format!(
+                            "Failed to forward signal {:?} during the closure setup wait",
+                            sig
+                        )
+                    })?;
+                }
+                WaitStatus::PtraceEvent(_, _, _) => {
+                    ptrace::cont(child_pid, None).with_context(|| {
+                        format!("Failed to cont after intermediate event {:?}", status)
+                    })?;
+                }
+                WaitStatus::Exited(_, code) => {
+                    if let Ok(Some((stage, errno))) =
+                        Self::read_child_status_pipe(self.read_error_fd, child_pid)
+                    {
+                        bail!(
+                            "Child exited with code {}. Startup failed at [{:?}]: {}",
+                            code,
+                            stage,
+                            errno
+                        );
+                    }
+                    bail!(
+                        "Child exited with code {} before the closure setup stop",
+                        code
+                    );
+                }
+                other => {
+                    bail!(
+                        "Unexpected status waiting for the closure setup stop: {:?}",
+                        other
+                    );
+                }
+            }
+        }
     }
 
     fn read_child_status_pipe(
