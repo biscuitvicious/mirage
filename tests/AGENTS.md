@@ -6,7 +6,8 @@
 
 | File | Focus |
 |------|-------|
-| `e2e_gauntlet.rs` | CoW, whiteout, rename, mount semantics, symlinks, permissions, bootstrap hygiene (root-jail exec, inherited-fd), stdio redirection, `Mirage::start()`/`Child` handle (Phase 5/6) |
+| `e2e_gauntlet.rs` | CoW, whiteout, rename, mount semantics, symlinks, permissions, bootstrap hygiene (root-jail exec, inherited-fd) — the mount/VFS suite on the shared `gauntlet_test` template |
+| `e2e_process.rs` | Process API (Phases 5-7): `Stdio` redirection, `start()`/`Child` handle, `output()` capture, `stream_output()`/`stream_lines()` streaming — on the **same** shared `gauntlet_test` template, skipping the binary-backend cases (embedder API is in-process only) |
 | `e2e_stress.rs` | Deep nesting, batch ops, stress tests |
 | `e2e_threading.rs` | Multi-threaded fork/clone scenarios |
 | `e2e_real_world.rs` | Real-world scenario tests |
@@ -34,13 +35,17 @@ fn test_cow_workflow(#[case] gauntlet: Gauntlet) -> Result<()> {
 
 ## Test Variants
 
-Each `#[apply(gauntlet_test)]` generates 7 cases (3 mounts × 2 execution backends seccomp-on + 1 `host_overlay` seccomp-off):
+Each `#[apply(gauntlet_test)]` generates **9 cases** (host) — the merged default matrix shared by the mount/VFS suite *and* the process-API suite:
 1. `host_passthru` × `bin`/`lib` — no mounts, passthrough
 2. `host_bind` × `bin`/`lib` — bind mount host root
 3. `host_overlay` × `bin`/`lib` — overlay mount host root
-4. `host_overlay_bpf_off` — overlay mount host root with seccomp disabled
+4. `alpine_bind_lib` — bind of the Alpine minirootfs (foreign-userland: musl `/bin/sh`), library backend
+5. `host_overlay_bpf_off` — overlay, seccomp disabled, binary backend
+6. `host_overlay_bpf_off_lib` — overlay, seccomp disabled, library backend
 
-The `lib` backend exercises the embedded library in-process (`Mirage::run` in the test thread); `bin` runs the `mirage` CLI. `gauntlet_bin_test` (binary only) and `gauntlet_lib_test` (library only) provide 3-case templates for backend-specific assertions. Additional seccomp-disabled coverage lives in the `alpine_overlay_bpf_off` case of `alpine_test`.
+On-device (`remote_exec = "adb"`): 7 alpine-only cases (bind/overlay × bpf on/off binary + `alpine_bind_lib`, `alpine_overlay_lib`, `alpine_overlay_bpf_off_lib`).
+
+The `lib` backend exercises the embedded library in-process (`Mirage::run` in the test thread); `bin` runs the `mirage` CLI. The process-API tests (`e2e_process.rs`) skip the binary-backend cases via `if !gauntlet.is_library() { return Ok(()); }` — the embedder API only exists in-process; the binary backend keeps full coverage through the report-terminator suites. Additional seccomp-disabled coverage lives in the `alpine_overlay_bpf_off` case of `alpine_test` (used by `e2e_real_world.rs`).
 
 Alpine tests need rootfs at path in `Alpine::new()` (defaults to `/dev/shm`). Missing = skipped.
 

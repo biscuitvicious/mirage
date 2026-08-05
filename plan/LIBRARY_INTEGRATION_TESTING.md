@@ -116,10 +116,8 @@ Current default: 10 variants/test (5 mounts × 2 seccomp). Adding a backend axis
 
 | Template | Variants | For |
 |----------|----------|-----|
-| `gauntlet_test` | **6**: 3 mounts (`host_passthru`, `host_bind`, `host_overlay`) × 2 backends (`binary`, `lib`), seccomp ON | the majority of behavior tests |
-| `gauntlet_bin_test` | 3: same mounts, binary only, seccomp ON | CLI-facing tests (arg parsing, `-w` workdir resolution, `--uid/--gid` flag behavior) |
-| `gauntlet_lib_test` | 3: same mounts, library only, seccomp ON | library-API tests (`ExitStatus`, mount construction parity, embeddability) |
-| `alpine_test` | 3: `alpine_bind_rw` (seccomp ON), `alpine_overlay` (seccomp ON), `alpine_overlay` **seccomp OFF** (the single seccomp-disabled variant) | real-rootfs / PT_INTERP bootstrapping tests + seccomp-off coverage |
+| `gauntlet_test` | **9** (host): 3 mounts (`host_passthru`, `host_bind`, `host_overlay`) × 2 backends (`binary`, `lib`) seccomp ON, + `alpine_bind_lib` (Alpine minirootfs bind, lib backend), + `host_overlay_bpf_off` (binary) and `host_overlay_bpf_off_lib` (lib) seccomp OFF. On-device (`adb`): 7 alpine-only cases (bind/overlay × bpf on/off binary + `alpine_bind_lib`/`alpine_overlay_lib`/`alpine_overlay_bpf_off_lib`) | the majority of behavior tests + the process-API suite (`tests/e2e_process.rs`, which skips the binary-backend cases — the embedder API is in-process only) |
+| `alpine_test` | 3: `alpine_bind_rw` (seccomp ON), `alpine_overlay` (seccomp ON), `alpine_overlay` **seccomp OFF** (the single seccomp-disabled variant) | real-rootfs / PT_INTERP bootstrapping tests + seccomp-off coverage (`e2e_real_world.rs`) |
 
 Result: a typical test drops from **10 → 6 runs** while gaining library coverage. A typical alpine test drops from 4 → 3 and retains the seccomp-off path.
 
@@ -128,9 +126,8 @@ Result: a typical test drops from **10 → 6 runs** while gaining library covera
 
 ### Migration rule of thumb
 
-- Default: convert every `#[apply(gauntlet_test)]` and rely on the new 6-variant expansion (no body changes needed — bodies only use `gauntlet.runner()`).
-- Tests asserting CLI behavior (mirage arg handling, workdir-from-flag, `--uid` parsing errors): switch to `gauntlet_bin_test`.
-- Tests asserting `ExitStatus` code-vs-signal or library construction: use `gauntlet_lib_test`.
+- Default: convert every `#[apply(gauntlet_test)]` and rely on the 9-variant expansion (no body changes needed — bodies only use `gauntlet.runner()`).
+- Process-API tests (`tests/e2e_process.rs`, Phases 5-7): the embedder API is in-process only — guard with `if !gauntlet.is_library() { return Ok(()); }` so the binary-backend cases of the shared template skip cleanly.
 - Alpine-rootfs tests: `alpine_test`.
 
 ## 5. Risks & Mitigations
@@ -147,8 +144,8 @@ Result: a typical test drops from **10 → 6 runs** while gaining library covera
 1. **Library backend scaffold** — add `src/bin/librunner.rs` (`[[bin]]` in the mirage package; resolved by e2e tests via `CARGO_BIN_EXE_librunner`). Add `Execution` enum, `Gauntlet::via_library()`, `Invocation.backend`, `GauntletEnv.librunner_cmd_path`. `Execution::Library` spawns librunner via the shared duct path + reads the `$MIRAGE_STATUS_OUT` status file; `CommandStatus`/`ExitStatus` mapping. No template changes yet — verify with 2-3 hand-picked tests.
 2. **Parity validation** — pick a representative subset (CoW workflow, whiteout, threading, exit-status) and run each under both backends against identical assertions; fix any library-path divergence. Verify stdin/inherited-FD tests pass in lib mode.
 3. **Parity validation** — pick a representative subset (CoW workflow, whiteout, threading, exit-status) and run each under both backends against identical assertions; fix any library-path divergence. Verify stdin/inherited-FD tests pass in lib mode.
-4. **Matrix reduction** — rewrite `define_gauntlet_test_template!` to the 6-variant set; add `gauntlet_bin_test`, `gauntlet_lib_test` templates; migrate `tests/e2e_*.rs` per §4's rule of thumb; `alpine_test` becomes 3 variants with the single seccomp-off `alpine_overlay`.
-5. **Suite validation** — run full suite both backends; confirm variant counts (6/3/3/3) and zero tests silently lost coverage; `./scripts/check-all-the-things --pre-commit`; CI (clippy/fmt 4 targets, unit tests 3 targets — note e2e is x86_64-only).
+4. **Matrix reduction** — rewrite `define_gauntlet_test_template!` to the 6-variant set; add `gauntlet_bin_test`, `gauntlet_lib_test` templates; migrate `tests/e2e_*.rs` per §4's rule of thumb; `alpine_test` becomes 3 variants with the single seccomp-off `alpine_overlay`. *(Superseded: the current default is the merged 9-variant host / 7-variant adb `gauntlet_test` matrix (alpine-bind lib + bpf-off lib cases included); `gauntlet_bin_test`/`gauntlet_lib_test` were never used and were removed; the process-API tests live in `tests/e2e_process.rs` and skip the binary-backend cases.)*
+5. **Suite validation** — run full suite both backends; confirm variant counts (6/3/3/3) and zero tests silently lost coverage; `./scripts/check-all-the-things --pre-commit`; CI (clippy/fmt 4 targets, unit tests 3 targets — note e2e is x86_64-only). *(Superseded variant counts: 9/3 host — see phase 4 note.)*
 6. **Stretch: true in-process mode** — after `PROCESS_API_AND_IPC.md` Phases 5-6 (`Stdio` + `start()`/`Child` fields), add `Execution::InProcess` calling `Mirage` in the test thread with capture via stdio fields; gives concurrency/embedding stress beyond librunner.
 
 ## 7. Docs to Update
