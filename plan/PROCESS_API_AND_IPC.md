@@ -19,7 +19,7 @@
 - [x] **Phase 9: Event-driven multiplexing hypervisor** — replace the blocking `waitpid` loop with a `poll()`/`epoll()` loop over `pidfd`s (child-exit wakes) + a SIGCHLD self-pipe/signalfd + guest pipe fds. Single thread services N guests + their I/O. Thread-per-guest becomes optional. *(Deviations: pidfds were verified **not** to wake on ptrace stops → the wakeup is a SIGCHLD self-pipe handler + a tracked-pid `WNOHANG` sweep (never `waitpid(-1)`); loop-serviced pipes via a control channel, multiplexed mode only; `Mirage::start_many`/`Bootstrap::start_many`.)*
 - [x] **Phase 10: In-guest closures** — run embedder-registered Rust closures inside the virtual filesystem with fork-like call/return ergonomics, but **without `fork()`**: `register_guest_entry!` + `Mirage::run_in_guest`/`spawn_in_guest`, shipping the closure's environment and result over a memfd via the existing `.init_array` trampoline re-entry (multithread-safe — the guest is a fresh `posix_spawn` of `/proc/self/exe`). A runtime-guarded `fork_guest` remains the escape hatch for genuine arbitrary captures. *(Deviations: entries live in a linker section (`mirage_entries`, linkme pattern) instead of ctor-ordered constructors; the payload channel is a memfd with a temp-file fallback; the entry's call is a leaked `&'static dyn Fn` (closures that capture a fn pointer can't coerce to a plain `fn`); `fork_guest` deferred; closure stdio/env follow the standard builder.)*
 - [x] **Phase 11: Async integration** — expose the Phase 9 event loop as a `Future` so the hypervisor can be embedded in a tokio/async runtime. *(Landed as `Hypervisor::pump()`/`run_async()` + `Bootstrap::run_async`/`Mirage::run_async`; benchmarked honestly — no throughput win, the async path is marginally slower than the blocking loop in the same machine state; the value is the reactor hook, not performance.)*
-- [ ] **Phase 12 (deferred): fd inheritance for in-guest closures** — pass live OS objects (already-open fds, buffers, sockets) into a closure from a **multithreaded** embedder without `fork()`: keep the fds non-CLOEXEC for the spawn, the closure reads them from its inherited table, and an `InheritedFd` env type validates them child-side. Serves the "initialize mirage → spawn threads → want live objects" pattern; thread-safe by construction.
+- [x] **Phase 12: fd inheritance for in-guest closures** — pass live OS objects (already-open fds, buffers, sockets) into a closure from a **multithreaded** embedder without `fork()`: keep the fds non-CLOEXEC for the spawn, the closure reads them from its inherited table, and an `InheritedFd` env type validates them child-side. Serves the "initialize mirage → spawn threads → want live objects" pattern; thread-safe by construction. *(Landed as `Mirage::inherit_fd` + `InheritedFd`; validation is announced-set membership + open (a closed-before-spawn number may be reused by an internal fd — undetectable by number alone); the guest inherits **all** non-CLOEXEC fds, so stream-holding ends must be CLOEXEC.)*
 - [ ] **Phase 13 (deferred): `fork_guest` escape hatch** — genuine arbitrary heap captures: a runtime single-thread check, otherwise `fork()` + seize + run the closure directly in the copied heap. Airtight window guard: pre-check `/proc/self/task` == 1, fork (the kernel serializes fork/clone on the mmap lock, so the child is never a torn snapshot), post-fork recheck — on growth, SIGKILL the child and error (conservative; never a corrupt child). The `ForkChild` machinery is the foundation. Niche because it uses `fork()` — the architecture avoids it — but the only way to run arbitrary-capturing closures, and valid for the many single-threaded tools.
 - [ ] **Phase 14 (deferred): tokio multi-threaded hypervisor** — **moved to its own plan: [TOKIO_MULTITHREADED_HYPERVISOR.md](TOKIO_MULTITHREADED_HYPERVISOR.md)**, a major rewrite (breaks the single-threaded-tracer contract: `Shared<T>` → `Arc<Mutex>`, `VfsRef` redesign, tokio task per guest). Do not start until a real async-embedding use case exists.
 
@@ -256,7 +256,25 @@ path. The only way to cross the exec boundary with a live heap is `fork()` —
 valid for the many **single-threaded** tools; multithreaded embedders use
 Phase 12 (fds) or Phase 10 (serialization) instead.
 
-**Status: deferred.** The Phase 10 section's "Guarded `fork_in_vfs` escape
+**Status: landed.** Implementation notes from the implementation:
+- **`Mirage::inherit_fd(fd)`**: CLOEXEC is cleared on the fd for the spawn and
+  restored after, on every path. The fd number is the same in the guest
+  (inherited, not dup'd).
+- **`InheritedFd`**: the number crosses in the serialized env; the child
+  validates it against (a) the inherited set announced via the `ClosurePayload`
+  and (b) that it is open. The membership check matters: a number closed
+  **before** the spawn may be reused by an internal fd (the env memfd), which
+  an open-only check would false-positive on — a closed-before-spawn fd is
+  fundamentally undetectable by number alone, so the deterministic test covers
+  the *not-announced* path instead.
+- **The guest inherits every non-CLOEXEC fd at spawn** — a stream's write end
+  held open by a producer thread would be inherited too and EOF would never
+  fire; tests use CLOEXEC on the non-inherited ends.
+- **Tests:** inherited pipe fd read to EOF, streaming from a producer thread
+  (> pipe buffer, no deadlock), write-back through an inherited socket pair,
+  and the not-announced rejection — ×9 matrix cases each.
+
+The Phase 10 section's "Guarded `fork_in_vfs` escape
 hatch" is unimplemented; this is its dedicated phase.
 
 1. **API:** `Mirage::fork_guest(name) -> R` (blocking) / `spawn_guest` — the
