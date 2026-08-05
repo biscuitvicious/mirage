@@ -38,7 +38,20 @@ impl<T> Shared<T> {
     pub fn new(value: T) -> Self {
         Shared(Arc::new(RefCell::new(value)))
     }
+
+    /// Identity of the underlying `Arc` — equal for every clone of the same
+    /// `Shared`, distinct across `Shared::new` calls.
+    pub(crate) fn id(&self) -> SharedId {
+        SharedId(Arc::as_ptr(&self.0) as usize)
+    }
 }
+
+/// A stable identity for a [`Shared<T>`] instance (the address of its
+/// underlying `Arc`), equal for every clone. Used to key per-root state in
+/// the multiplexed hypervisor, where traced threads carry clones of their
+/// root's `Shared<ProgramStats>`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct SharedId(usize);
 
 impl<T> Clone for Shared<T> {
     fn clone(&self) -> Self {
@@ -67,3 +80,30 @@ unsafe impl<T: Send> Send for Shared<T> {}
 // `Sync` requires only `T: Send` (not `T: Sync`): clones of the `Arc` may be
 // shared, but access still happens only on the one tracing thread.
 unsafe impl<T: Send> Sync for Shared<T> {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `SharedId` is stable across clones of the same `Shared` and distinct
+    /// across independent instances (the multiplexed hypervisor keys
+    /// per-root state by it).
+    #[test]
+    fn test_shared_id_identity() {
+        let a = Shared::new(1usize);
+        let b = a.clone();
+        let c = Shared::new(1usize);
+
+        assert_eq!(a.id(), b.id(), "clones share one identity");
+        assert_ne!(a.id(), c.id(), "independent instances differ");
+    }
+
+    /// The id survives moving through the map (Hash/Eq/Copy ergonomics).
+    #[test]
+    fn test_shared_id_as_map_key() {
+        let mut map = std::collections::HashMap::new();
+        let s = Shared::new(0u8);
+        map.insert(s.id(), "root");
+        assert_eq!(map.get(&s.clone().id()), Some(&"root"));
+    }
+}

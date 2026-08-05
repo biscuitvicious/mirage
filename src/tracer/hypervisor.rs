@@ -1,7 +1,12 @@
 use std::{
     collections::{HashMap, HashSet},
     fmt::Debug,
-    os::unix::process::ExitStatusExt,
+    io,
+    os::unix::{
+        io::{AsRawFd, FromRawFd, OwnedFd, RawFd},
+        process::ExitStatusExt,
+    },
+    sync::mpsc,
     time::Instant,
 };
 
@@ -16,6 +21,7 @@ use real_nix::{
             Signal::{SIGKILL, SIGSTOP, SIGSYS, SIGTRAP},
             kill,
         },
+        wait::WaitPidFlag,
     },
     unistd::Pid,
 };
@@ -27,7 +33,7 @@ use crate::config::IdentityConfig;
 
 use super::{
     ThreadAction, handle,
-    shared::Shared,
+    shared::{Shared, SharedId},
     stats::ProgramStats,
     thread::TracedThread,
     vfs::{VFS, VfsRef},
@@ -38,22 +44,117 @@ use linux::ptrace::WaitStatus;
 // Hypervisor
 // ==========================================
 
+/// Control messages for a multiplexed [`Hypervisor`] loop (Phase 9): a
+/// `Child` running on the shared loop asks the loop to forward a
+/// parent-held guest pipe read end into an mpsc channel, instead of spawning
+/// a dedicated pump thread.
 #[derive(Debug)]
-pub struct Hypervisor {
+pub(crate) enum LoopMsg {
+    /// Forward `fd` (a parent-held read end of a guest's piped stdout/stderr)
+    /// into `tx` in ≤8KiB chunks until EOF (guest exit), the receiver is
+    /// dropped (the next send fails), or a read error.
+    WatchPipe {
+        fd: OwnedFd,
+        tx: mpsc::Sender<Vec<u8>>,
+    },
+}
+
+/// The parent-side handle for a multiplexed loop: send a [`LoopMsg`] and poke
+/// a wakeup pipe so the loop's `poll(2)` returns. One control per multiplexed
+/// [`Child`](crate::tracer::process::Child) (forked via [`LoopControl::fork`]).
+#[derive(Debug)]
+pub(crate) struct LoopControl {
+    tx: mpsc::Sender<LoopMsg>,
+    /// Write end of the loop's wakeup pipe (a byte per message).
+    wake: OwnedFd,
+}
+
+impl LoopControl {
+    pub(crate) fn new(tx: mpsc::Sender<LoopMsg>, wake: OwnedFd) -> Self {
+        Self { tx, wake }
+    }
+
+    pub(crate) fn send(&self, msg: LoopMsg) -> Result<(), mpsc::SendError<LoopMsg>> {
+        self.tx.send(msg)?;
+        // Poke the loop's poll set.
+        let byte = 1u8;
+        unsafe {
+            libc::write(
+                self.wake.as_raw_fd(),
+                &byte as *const u8 as *const libc::c_void,
+                1,
+            );
+        }
+        Ok(())
+    }
+
+    /// A per-child copy: shares the channel, duplicates the wake write end.
+    pub(crate) fn fork(&self) -> io::Result<LoopControl> {
+        let dup = unsafe { libc::fcntl(self.wake.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
+        if dup < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(LoopControl {
+            tx: self.tx.clone(),
+            // SAFETY: fresh fd from fcntl, exclusively ours.
+            wake: unsafe { OwnedFd::from_raw_fd(dup) },
+        })
+    }
+}
+
+/// Per-guest state owned by a multiplexed [`Hypervisor`] (Phase 9).
+#[derive(Debug)]
+struct RootState {
     vfs: VFS,
-    threads: HashMap<Pid, TracedThread>,
-    pending_children: HashSet<Pid>,
-    root_pid: Pid,
-    /// Raw `waitpid` status of the root process (exited → `code << 8`,
-    /// signaled → low bits = signal, bit 7 = core). Preserved so the final
-    /// [`ExitStatus`] can distinguish "exited 137" from "killed by SIGKILL".
-    root_exit_status: Option<u32>,
     stats: Shared<ProgramStats>,
     seccomp: bool,
     /// Virtual identity config. Currently used for `getuid`/`getgid` handlers;
     /// will be used for `setuid`/`setgroups` mutable identity in Phase 2.
     #[allow(dead_code)]
     identity: IdentityConfig,
+    /// Raw `waitpid` status of the root process (exited → `code << 8`,
+    /// signaled → low bits = signal, bit 7 = core). Preserved so the final
+    /// [`ExitStatus`] can distinguish "exited 137" from "killed by SIGKILL".
+    exit_status: Option<u32>,
+}
+
+/// Input for one root of [`Hypervisor::new_many`].
+pub(crate) struct RootInput {
+    pub pid: Pid,
+    pub vfs: VFS,
+    pub stats: Shared<ProgramStats>,
+    pub root_thread: TracedThread,
+    pub seccomp: bool,
+    pub identity: IdentityConfig,
+}
+
+#[derive(Debug)]
+pub struct Hypervisor {
+    /// One entry per independent guest; order = `new_many` input order =
+    /// `run_many` status order.
+    roots: Vec<RootState>,
+    /// root pid → index into `roots`.
+    root_index: HashMap<Pid, usize>,
+    /// `Shared<ProgramStats>` pointer → index into `roots`. Every traced
+    /// thread carries a clone of its root's stats (inherited through the
+    /// clone/fork handlers), so this identifies the root of any thread,
+    /// including forked tree children.
+    root_by_stats: HashMap<SharedId, usize>,
+    threads: HashMap<Pid, TracedThread>,
+    pending_children: HashSet<Pid>,
+    /// Read end of the process-global SIGCHLD wakeup pipe (a byte per
+    /// SIGCHLD, written by our handler): `poll` returns on every ptrace stop
+    /// and on exit. `None` when a SIGCHLD handler could not be installed
+    /// (the embedder already has one) — the legacy waitpid loop is used
+    /// then.
+    wake_read: Option<OwnedFd>,
+    /// Loop control channel (pipe watching), for multiplexed children.
+    ctrl_rx: Option<mpsc::Receiver<LoopMsg>>,
+    /// Read end of the control wakeup pipe, polled alongside the pidfds; a
+    /// byte is written per message by the children's [`LoopControl`].
+    ctrl_wake: Option<OwnedFd>,
+    /// Parent-held guest pipe read ends serviced by the loop itself.
+    pipes: HashMap<RawFd, (OwnedFd, mpsc::Sender<Vec<u8>>)>,
 }
 
 // Hypervisor
@@ -67,47 +168,155 @@ impl Hypervisor {
         seccomp: bool,
         identity: IdentityConfig,
     ) -> Self {
-        let root_pid = root_thread.pid;
-        let threads = HashMap::from([(root_pid, root_thread)]);
-
-        Self {
+        let root_input = RootInput {
+            pid: root_thread.pid,
             vfs,
-            threads,
-            pending_children: HashSet::new(),
-            root_pid,
-            root_exit_status: None,
             stats,
+            root_thread,
             seccomp,
             identity,
+        };
+        Self::new_many(vec![root_input], None, None)
+    }
+
+    /// Build a multiplexed hypervisor over several independent guests
+    /// (Phase 9). The roots are bootstrapped by the caller on this thread
+    /// (ptrace binds to the seizing thread). `ctrl_rx`/`ctrl_wake` (created
+    /// by the caller, e.g. `Bootstrap::start_many`) let multiplexed
+    /// [`Child`](crate::tracer::process::Child) handles ask the loop to
+    /// service their piped output instead of spawning pump threads.
+    pub(crate) fn new_many(
+        roots: Vec<RootInput>,
+        ctrl_rx: Option<mpsc::Receiver<LoopMsg>>,
+        ctrl_wake: Option<OwnedFd>,
+    ) -> Self {
+        // Only multiplexed hypervisors (multiple roots or a control channel)
+        // use the SIGCHLD event loop; single children keep the original
+        // blocking-waitpid path.
+        let multiplexed = roots.len() > 1 || ctrl_rx.is_some();
+        let wake_read = if multiplexed {
+            ensure_sigchld_wakeup()
+        } else {
+            None
+        };
+
+        let mut root_states = Vec::with_capacity(roots.len());
+        let mut root_index = HashMap::with_capacity(roots.len());
+        let mut root_by_stats = HashMap::with_capacity(roots.len());
+        let mut threads = HashMap::new();
+        for (i, root) in roots.into_iter().enumerate() {
+            root_index.insert(root.pid, i);
+            root_by_stats.insert(root.stats.id(), i);
+            threads.insert(root.root_thread.pid, root.root_thread);
+            root_states.push(RootState {
+                vfs: root.vfs,
+                stats: root.stats,
+                seccomp: root.seccomp,
+                identity: root.identity,
+                exit_status: None,
+            });
+        }
+
+        // The SIGCHLD wakeup pipe: every ptrace stop (and exit) of a traced
+        // child delivers SIGCHLD to the tracer, which our handler turns into
+        // a byte on the pipe. Only multiplexed hypervisors (multiple roots or
+        // a control channel) use the event loop; single children keep the
+        // original blocking-waitpid path. Falls back to `None` when the
+        // embedder already installed its own SIGCHLD handler (the legacy
+        // waitpid loop is used then).
+        Self {
+            roots: root_states,
+            root_index,
+            root_by_stats,
+            threads,
+            pending_children: HashSet::new(),
+            wake_read,
+            ctrl_rx,
+            ctrl_wake,
+            pipes: HashMap::new(),
         }
     }
 
+    /// Run the (single-root) guest to completion and return its exit status.
     pub fn run(&mut self) -> anyhow::Result<std::process::ExitStatus> {
+        let mut statuses = self.run_many()?;
+        Ok(statuses
+            .pop()
+            .unwrap_or_else(|| std::process::ExitStatus::from_raw(0)))
+    }
+
+    /// Index of the root owning `stats` (tree children inherit their root's
+    /// stats pointer). Falls back to root 0 (the legacy single-root
+    /// semantics).
+    fn root_idx_of(&self, stats: &Shared<ProgramStats>) -> usize {
+        self.root_by_stats.get(&stats.id()).copied().unwrap_or(0)
+    }
+
+    /// Run every root to completion; returns one exit status per root, in
+    /// input order. The loop exits when no traced thread remains.
+    pub fn run_many(&mut self) -> anyhow::Result<Vec<std::process::ExitStatus>> {
         let span = info_span!("hypervisor");
         let _enter = span.enter();
 
         info!(
-            "[bench] entering hypervisor [bpf-filtering: {}]",
-            if self.seccomp { "on" } else { "off" }
+            "[bench] entering hypervisor [roots: {}, bpf-filtering: {}]",
+            self.roots.len(),
+            self.roots.first().map(|r| r.seccomp).unwrap_or(false)
         );
 
-        // Fix up VFS pointers because VFS moved into this struct by value
-        // The root thread was initialized against a stack-local VFS instance earlier.
-        // Also inject the shared syscall_time Arc and VFS stats Arc.
-        let vfs_ref = VfsRef::new(&mut self.vfs);
-        let stats = self.stats.clone();
-        for thread in self.threads.values_mut() {
-            thread.vfs = vfs_ref.clone();
-            thread.stats = stats.clone();
+        // Fix up VFS pointers per root because the VFS moved into this struct
+        // by value. Also inject the shared syscall_time Arc and VFS stats Arc.
+        let root_stats_ids: Vec<SharedId> = self.roots.iter().map(|r| r.stats.id()).collect();
+        for (idx, root) in self.roots.iter_mut().enumerate() {
+            let vfs_ref = VfsRef::new(&mut root.vfs);
+            let stats = root.stats.clone();
+            for thread in self.threads.values_mut() {
+                if root_stats_ids[idx] == thread.stats.id() {
+                    thread.vfs = vfs_ref.clone();
+                    thread.stats = stats.clone();
+                }
+            }
         }
 
-        // Kickstart all initial threads (currently just the root)
+        // Kickstart all initial threads (the roots).
+        let root_seccomp: HashMap<SharedId, bool> = self
+            .roots
+            .iter()
+            .map(|r| (r.stats.id(), r.seccomp))
+            .collect();
         for thread in self.threads.values_mut() {
-            thread.resume(self.seccomp, ThreadAction::Resume)?;
+            let seccomp = root_seccomp[&thread.stats.id()];
+            thread.resume(seccomp, ThreadAction::Resume)?;
         }
 
         info!("Done: Entering tracer loop");
 
+        if self.wake_read.is_some() {
+            self.run_event_loop()?;
+        } else {
+            self.run_legacy_loop()?;
+        }
+
+        for root in &self.roots {
+            info!(
+                "[bench] program done [time: {:.1}s]",
+                root.stats.borrow().total_time().as_secs_f64(),
+            );
+            root.stats.borrow().report_statistics();
+        }
+
+        Ok(self
+            .roots
+            .iter()
+            .map(|root| std::process::ExitStatus::from_raw(root.exit_status.unwrap_or(0) as i32))
+            .collect())
+    }
+
+    /// Legacy loop: blocking/`WNOHANG`-polling `waitpid` over every traced
+    /// pid, used when no SIGCHLD wakeup could be installed (the embedder has
+    /// its own handler) and for single children (which keep the original
+    /// blocking-`waitpid` path).
+    fn run_legacy_loop(&mut self) -> anyhow::Result<()> {
         loop {
             let span = trace_span!("loop");
             let _ = span.enter();
@@ -121,11 +330,12 @@ impl Hypervisor {
                 }
                 Err(e) => bail!("failure occurred during process tracing: {}", e),
             };
-            self.stats.borrow_mut().wait_time += wait_start.elapsed();
+            for root in &self.roots {
+                root.stats.borrow_mut().wait_time += wait_start.elapsed();
+            }
 
             let busy_start = Instant::now();
             trace!(?wait_status, "Woken up by waitpid");
-            self.stats.borrow_mut().stop_counts.record(&wait_status);
 
             let Some(pid) = wait_status.pid() else {
                 warn!(
@@ -135,7 +345,16 @@ impl Hypervisor {
                 continue;
             };
 
-            if pid == self.root_pid {
+            if let Some(thread) = self.threads.get(&pid) {
+                let root_idx = self.root_idx_of(&thread.stats);
+                self.roots[root_idx]
+                    .stats
+                    .borrow_mut()
+                    .stop_counts
+                    .record(&wait_status);
+            }
+
+            if let Some(idx) = self.root_index.get(&pid) {
                 let raw = match wait_status {
                     WaitStatus::Exited(_, code) => Some((code as u32) << 8),
                     WaitStatus::Signaled(_, sig, core) => {
@@ -144,7 +363,7 @@ impl Hypervisor {
                     _ => None,
                 };
                 if let Some(raw) = raw {
-                    self.root_exit_status.get_or_insert(raw);
+                    self.roots[*idx].exit_status.get_or_insert(raw);
                 }
             }
 
@@ -152,19 +371,212 @@ impl Hypervisor {
                 warn!(?pid, error = ?e, "Error occurred in wait status dispatch");
             }
 
-            self.stats.borrow_mut().busy_time += busy_start.elapsed();
+            if let Some(thread) = self.threads.get(&pid) {
+                let root_idx = self.root_idx_of(&thread.stats);
+                self.roots[root_idx].stats.borrow_mut().busy_time += busy_start.elapsed();
+            }
         }
+        Ok(())
+    }
 
-        info!(
-            "[bench] program done [time: {:.1}s]",
-            self.stats.borrow().total_time().as_secs_f64(),
-        );
+    /// Phase 9 event loop: `poll(2)` over the SIGCHLD wakeup pipe and any
+    /// loop-serviced guest pipes. Every ptrace stop (and exit) of a traced
+    /// child delivers SIGCHLD to the tracer → a byte on the wakeup pipe →
+    /// `poll` returns → a `WNOHANG` sweep of the **tracked** pids reaps all
+    /// pending stops (never `waitpid(-1)`, so the embedder's own children are
+    /// never stolen).
+    fn run_event_loop(&mut self) -> anyhow::Result<()> {
+        loop {
+            if self.threads.is_empty() && self.pending_children.is_empty() {
+                debug!("No children left. Exiting.");
+                break;
+            }
 
-        self.stats.borrow().report_statistics();
+            let mut pollfds: Vec<libc::pollfd> = Vec::with_capacity(self.pipes.len() + 2);
+            let mut pipe_list: Vec<RawFd> = Vec::with_capacity(self.pipes.len());
 
-        Ok(std::process::ExitStatus::from_raw(
-            self.root_exit_status.unwrap_or(0) as i32,
-        ))
+            if let Some(fd) = &self.wake_read {
+                pollfds.push(libc::pollfd {
+                    fd: fd.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                });
+            }
+            if let Some(fd) = &self.ctrl_wake {
+                pollfds.push(libc::pollfd {
+                    fd: fd.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                });
+            }
+            for fd in self.pipes.keys() {
+                pollfds.push(libc::pollfd {
+                    fd: *fd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                });
+                pipe_list.push(*fd);
+            }
+
+            // 500ms timeout: insurance against lost SIGCHLD wakeups (e.g. the
+            // embedder replacing our handler mid-flight) — the sweep below
+            // runs on every iteration regardless, so a missed byte only
+            // delays reaping by one timeout, never hangs the loop.
+            let rc =
+                unsafe { libc::poll(pollfds.as_mut_ptr(), pollfds.len() as libc::nfds_t, 500) };
+            if rc < 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                bail!("poll(2) failed: {}", err);
+            }
+            // rc == 0 (timeout) or rc > 0: sweep regardless. revents are
+            // meaningful only when rc > 0.
+            let ready = rc > 0;
+
+            let mut idx = 0usize;
+            if self.wake_read.is_some() {
+                if ready
+                    && pollfds[idx].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0
+                {
+                    drain_wake_pipe();
+                }
+                idx += 1;
+            }
+            if self.ctrl_wake.is_some() {
+                if ready
+                    && pollfds[idx].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0
+                {
+                    if pollfds[idx].revents & libc::POLLHUP != 0 {
+                        // Every LoopControl is gone: no further registrations
+                        // can arrive, and a HUP'd fd would fire level-triggered
+                        // forever — drop it from the poll set.
+                        debug!("loop control closed; no more pipe registrations possible");
+                        self.ctrl_wake = None;
+                    }
+                    self.drain_ctrl();
+                }
+                idx += 1;
+            }
+
+            // Sweep every tracked pid: reap all pending stops/exits. WNOHANG
+            // makes this cheap when nothing is stopped.
+            let wait_start = Instant::now();
+            let pids: Vec<Pid> = self
+                .threads
+                .keys()
+                .copied()
+                .chain(self.pending_children.iter().copied())
+                .collect();
+            for pid in pids {
+                let status =
+                    linux::ptrace::waitpid(pid, Some(WaitPidFlag::WNOHANG | WaitPidFlag::__WALL));
+                match status {
+                    Ok(WaitStatus::StillAlive) => {}
+                    Ok(status) => {
+                        if let Some(thread) = self.threads.get(&pid) {
+                            let root_idx = self.root_idx_of(&thread.stats);
+                            let stats = &self.roots[root_idx].stats;
+                            stats.borrow_mut().wait_time += wait_start.elapsed();
+                            stats.borrow_mut().stop_counts.record(&status);
+                        }
+                        let busy_start = Instant::now();
+                        if let Err(e) = self.dispatch_wait_status(pid, status) {
+                            warn!(?pid, error = ?e, "Error occurred in wait status dispatch");
+                        }
+                        if let Some(thread) = self.threads.get(&pid) {
+                            let root_idx = self.root_idx_of(&thread.stats);
+                            self.roots[root_idx].stats.borrow_mut().busy_time +=
+                                busy_start.elapsed();
+                        }
+                    }
+                    Err(nix::Error::ECHILD) => {
+                        // Gone: drop it.
+                        self.threads.remove(&pid);
+                        self.pending_children.remove(&pid);
+                    }
+                    Err(e) => {
+                        warn!(?pid, error = ?e, "waitpid sweep failed");
+                    }
+                }
+            }
+
+            if ready {
+                for (k, fd) in pipe_list.iter().enumerate() {
+                    if pollfds[idx + k].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)
+                        != 0
+                    {
+                        self.service_pipe(*fd);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn drain_ctrl(&mut self) {
+        let Some(rx) = &self.ctrl_rx else {
+            return;
+        };
+        while let Ok(msg) = rx.try_recv() {
+            match msg {
+                LoopMsg::WatchPipe { fd, tx } => {
+                    // The loop must never block on a slow consumer.
+                    let flags = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFL) };
+                    if flags >= 0 {
+                        unsafe {
+                            libc::fcntl(fd.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK);
+                        }
+                    }
+                    self.pipes.insert(fd.as_raw_fd(), (fd, tx));
+                }
+            }
+        }
+        // Drain the wakeup pipe so POLLIN clears (level-triggered).
+        if let Some(fd) = &self.ctrl_wake {
+            let mut buf = [0u8; 64];
+            loop {
+                let n = unsafe {
+                    libc::read(
+                        fd.as_raw_fd(),
+                        buf.as_mut_ptr() as *mut libc::c_void,
+                        buf.len(),
+                    )
+                };
+                if n <= 0 {
+                    break;
+                }
+            }
+        }
+    }
+
+    /// Forward one pipe's available bytes into its channel; EOF (guest exit),
+    /// receiver drop, or a read error ends the watch and closes the fd.
+    fn service_pipe(&mut self, fd: RawFd) {
+        let Some((_, tx)) = self.pipes.get(&fd) else {
+            return;
+        };
+        let tx = tx.clone();
+        let mut buf = [0u8; 8192];
+        loop {
+            let n = unsafe { libc::read(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
+            if n > 0 {
+                if tx.send(buf[..n as usize].to_vec()).is_err() {
+                    break; // receiver dropped
+                }
+            } else if n == 0 {
+                break; // EOF: the guest closed its write end
+            } else {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::WouldBlock {
+                    return; // drained; level-triggered re-poll
+                }
+                warn!(fd, error = ?err, "loop pipe read failed");
+                break;
+            }
+        }
+        self.pipes.remove(&fd);
     }
 
     fn wait_next(&self) -> Result<WaitStatus, nix::errno::Errno> {
@@ -231,13 +643,15 @@ impl Hypervisor {
             | Ok(thread_action @ ThreadAction::Signal(_)) => {
                 // Check for exit_group status captured at syscall entry.
                 // If present, use it as the process exit code — this overrides
-                // whatever we'd get from the root_pid's exit event.
+                // whatever we'd get from the root's exit event.
                 if let Some(status) = thread.work.pending.exit_group_status.take() {
+                    let root_idx = self.root_idx_of(&thread.stats);
                     debug!(status, "exit_group detected, setting process exit status");
-                    self.root_exit_status = Some((status as u32) << 8);
+                    self.roots[root_idx].exit_status = Some((status as u32) << 8);
                 }
 
-                match thread.resume(self.seccomp, thread_action) {
+                let seccomp = self.roots[self.root_idx_of(&thread.stats)].seccomp;
+                match thread.resume(seccomp, thread_action) {
                     Ok(_) => {
                         self.threads.insert(pid, thread);
                     }
@@ -259,7 +673,7 @@ impl Hypervisor {
             }
             Ok(ThreadAction::Reap) => {
                 debug!("Process exited, detaching");
-                self.vfs.close_readdir_sessions_for_tgid(thread.tgid);
+                thread.vfs.close_readdir_sessions_for_tgid(thread.tgid);
             }
             Err(e) => {
                 // CRITICAL: The process is currently ptrace-stopped. A SIGKILL
@@ -330,6 +744,15 @@ impl Hypervisor {
         thread: &mut TracedThread,
         status: WaitStatus,
     ) -> anyhow::Result<ThreadAction> {
+        // Per-root context: threads carry clones of their root's stats, so the
+        // root of any thread (including forked tree children) is identifiable.
+        let (seccomp, stats) = {
+            let root_idx = self.root_idx_of(&thread.stats);
+            (
+                self.roots[root_idx].seccomp,
+                self.roots[root_idx].stats.clone(),
+            )
+        };
         let threads = &mut self.threads;
         let pending_children = &mut self.pending_children;
         match status {
@@ -359,10 +782,10 @@ impl Hypervisor {
                         thread,
                         threads,
                         pending_children,
-                        self.seccomp,
+                        seccomp,
                     ),
                     libc::PTRACE_EVENT_SECCOMP => {
-                        if !self.seccomp {
+                        if !seccomp {
                             bail!("Seccomp event with seccomp disabled");
                         }
 
@@ -370,13 +793,13 @@ impl Hypervisor {
                         debug!(?syscall_info, current_syscall = ?thread.work.current_syscall, "Seccomp event stop triggered");
 
                         let ret = thread.handle_seccomp_event_stop(&syscall_info);
-                        self.stats
+                        stats
                             .borrow_mut()
                             .record(syscall_info.sysnr(), ret, start_time)
                     }
                     libc::PTRACE_EVENT_STOP => {
-                        if self.seccomp {
-                            thread.handle_stop_event_stop(signal, self.seccomp)
+                        if seccomp {
+                            thread.handle_stop_event_stop(signal, seccomp)
                         } else {
                             warn!("PTRACE_EVENT_STOP event with seccomp disabled, ignoring");
                             Ok(ThreadAction::Resume)
@@ -461,6 +884,103 @@ impl Hypervisor {
                 warn!(wait_status = ?unexpected_status, "Unexpected wait status received, ignoring");
 
                 Ok(ThreadAction::Resume)
+            }
+        }
+    }
+}
+
+/// Process-global SIGCHLD wakeup (Phase 9): every ptrace stop or exit of a
+/// traced child delivers SIGCHLD to the tracer. Our handler writes one byte
+/// into a pipe; every multiplexed hypervisor loop polls the read end, so
+/// `poll(2)` returns exactly when a guest has something to reap. Only
+/// **tracked** pids are ever `waitpid`ed — never `waitpid(-1)` — so the
+/// embedder's own children (e.g. `std::process::Command` from other threads)
+/// are never stolen.
+///
+/// Installed once, process-wide. If the embedder already installed its own
+/// SIGCHLD handler, we do **not** clobber it and `ensure_sigchld_wakeup`
+/// returns `None` (multiplexed loops then fall back to the waitpid sweep
+/// loop with a sleep wakeup).
+static SIGCHLD_PIPE: std::sync::OnceLock<(OwnedFd, OwnedFd)> = std::sync::OnceLock::new();
+static SIGCHLD_INSTALLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+extern "C" fn sigchld_handler(_sig: libc::c_int) {
+    // Async-signal-safe: write(2) only. O_NONBLOCK + ignore EAGAIN/errors.
+    if let Some((_, write)) = SIGCHLD_PIPE.get() {
+        let byte = 1u8;
+        unsafe {
+            libc::write(
+                write.as_raw_fd(),
+                &byte as *const u8 as *const libc::c_void,
+                1,
+            );
+        }
+    }
+}
+
+/// Create the wakeup pipe and install the handler exactly once; returns a
+/// pollable read end for one hypervisor loop (or `None` if the handler could
+/// not be installed).
+fn ensure_sigchld_wakeup() -> Option<OwnedFd> {
+    use std::sync::Once;
+    static INIT: Once = Once::new();
+    INIT.call_once(|| {
+        let mut fds = [0; 2];
+        if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) } != 0 {
+            return;
+        }
+        // SAFETY: fresh fds from pipe2, exclusively ours.
+        let read = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+        let write = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+        let _ = SIGCHLD_PIPE.set((read, write));
+
+        // Only replace SIG_DFL/SIG_IGN — never a custom handler.
+        // SAFETY: sigaction queries; structs are zeroed/valid.
+        let mut old: libc::sigaction = unsafe { std::mem::zeroed() };
+        let installed = unsafe {
+            libc::sigaction(libc::SIGCHLD, std::ptr::null(), &mut old) == 0
+                && (old.sa_sigaction as usize == libc::SIG_DFL
+                    || old.sa_sigaction as usize == libc::SIG_IGN)
+        };
+        if installed {
+            let mut act: libc::sigaction = unsafe { std::mem::zeroed() };
+            act.sa_sigaction = sigchld_handler as extern "C" fn(libc::c_int) as usize;
+            act.sa_flags = libc::SA_RESTART;
+            unsafe { libc::sigemptyset(&mut act.sa_mask) };
+            let mut old2: libc::sigaction = unsafe { std::mem::zeroed() };
+            if unsafe { libc::sigaction(libc::SIGCHLD, &act, &mut old2) } == 0 {
+                SIGCHLD_INSTALLED.store(true, std::sync::atomic::Ordering::Release);
+            }
+        }
+    });
+    if SIGCHLD_INSTALLED.load(std::sync::atomic::Ordering::Acquire) {
+        let (read, _) = SIGCHLD_PIPE.get()?;
+        // Dup for this loop's ownership.
+        let dup = unsafe { libc::fcntl(read.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
+        if dup < 0 {
+            return None;
+        }
+        // SAFETY: fresh fd from fcntl.
+        Some(unsafe { OwnedFd::from_raw_fd(dup) })
+    } else {
+        None
+    }
+}
+
+/// Drain the process-global wakeup pipe so POLLIN clears (level-triggered).
+fn drain_wake_pipe() {
+    if let Some((read, _)) = SIGCHLD_PIPE.get() {
+        let mut buf = [0u8; 64];
+        loop {
+            let n = unsafe {
+                libc::read(
+                    read.as_raw_fd(),
+                    buf.as_mut_ptr() as *mut libc::c_void,
+                    buf.len(),
+                )
+            };
+            if n <= 0 {
+                break;
             }
         }
     }

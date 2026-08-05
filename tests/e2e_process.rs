@@ -701,3 +701,117 @@ fn test_pipeline_eof_propagates_to_right(#[case] gauntlet: Gauntlet) -> Result<(
     assert_eq!(right.code(), Some(0));
     Ok(())
 }
+
+// ── Phase 9: multiplexed hypervisor (`start_many`, one loop) ────────────────
+
+/// N guests on ONE hypervisor loop (SIGCHLD-wakeup poll loop): every status
+/// arrives on its own per-child channel, independently and in order.
+#[apply(gauntlet_test)]
+fn test_start_many_concurrent_statuses(#[case] gauntlet: Gauntlet) -> Result<()> {
+    if !gauntlet.is_library() {
+        return Ok(());
+    }
+    let commands: Vec<Command> = (10..18)
+        .map(|n| gauntlet.runner().sh(format!("exit {n}")))
+        .collect();
+    let children = gauntlet.runner().cmd("/bin/sh").start_many(commands)?;
+    assert_eq!(children.len(), 8, "one child per command");
+    for (n, child) in children.into_iter().enumerate() {
+        let status = child.wait()?;
+        assert_eq!(status.code(), Some(10 + n as i32), "guest {n} status");
+    }
+    Ok(())
+}
+
+/// The shared loop services the children's piped output itself (no pump
+/// threads): `stream_output()` on multiplexed children registers the read
+/// ends with the loop's poll set via the control channel.
+#[apply(gauntlet_test)]
+fn test_start_many_stream_output_loop_pipes(#[case] gauntlet: Gauntlet) -> Result<()> {
+    if !gauntlet.is_library() {
+        return Ok(());
+    }
+    // Guests stay alive while the streams register (a too-quick guest can
+    // finish the whole loop before stream_output() wires its pipe).
+    let commands = vec![
+        gauntlet.runner().sh("printf 'guest-a\\n'; sleep 2"),
+        gauntlet
+            .runner()
+            .sh("printf 'guest-b\\n'; sleep 2; printf 'guest-b2\\n'"),
+        gauntlet.runner().sh("printf 'guest-c\\n'; sleep 2"),
+    ];
+    let children = gauntlet.runner().cmd("/bin/sh").start_many(commands)?;
+    // Register every stream first, then drain.
+    let streams: Vec<_> = children
+        .into_iter()
+        .map(|child| child.stream_output())
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    let mut outputs = Vec::new();
+    for mut streams in streams {
+        let rx = streams.stdout.take().expect("stdout piped by default");
+        let mut bytes = Vec::new();
+        while let Ok(chunk) = rx.recv() {
+            bytes.extend_from_slice(&chunk);
+        }
+        outputs.push(String::from_utf8_lossy(&bytes).to_string());
+        let status = streams.wait()?;
+        assert_eq!(status.code(), Some(0));
+    }
+    assert_eq!(outputs[0], "guest-a\n");
+    assert!(outputs[1].contains("guest-b\n"), "got {:?}", outputs[1]);
+    assert!(outputs[1].contains("guest-b2\n"), "got {:?}", outputs[1]);
+    assert_eq!(outputs[2], "guest-c\n");
+    Ok(())
+}
+
+/// MB-scale output from several multiplexed guests at once: the loop drains
+/// every registered pipe concurrently with driving the ptrace stops — no
+/// pipe-buffer deadlock, no pump threads.
+#[apply(gauntlet_test)]
+fn test_start_many_mb_output_no_deadlock(#[case] gauntlet: Gauntlet) -> Result<()> {
+    if !gauntlet.is_library() {
+        return Ok(());
+    }
+    let commands = vec![
+        gauntlet
+            .runner()
+            .sh("sleep 1; head -c 1000000 /dev/zero | tr '\\0' x"),
+        gauntlet
+            .runner()
+            .sh("sleep 1; head -c 1000000 /dev/zero | tr '\\0' y"),
+    ];
+    let children = gauntlet.runner().cmd("/bin/sh").start_many(commands)?;
+    // Register every stream first, then drain.
+    let streams: Vec<_> = children
+        .into_iter()
+        .map(|child| child.stream_output())
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    let mut lengths = Vec::new();
+    for mut streams in streams {
+        let rx = streams.stdout.take().expect("stdout piped by default");
+        let mut len = 0usize;
+        while let Ok(chunk) = rx.recv() {
+            len += chunk.len();
+        }
+        lengths.push(len);
+        assert_eq!(streams.wait()?.code(), Some(0));
+    }
+    assert_eq!(lengths, vec![1_000_000, 1_000_000]);
+    Ok(())
+}
+
+/// A bootstrap failure in the batch kills the already-bootstrapped guests
+/// (they are stopped at the execve barrier) and fails `start_many` cleanly.
+#[apply(gauntlet_test)]
+fn test_start_many_fails_cleanly_on_bad_command(#[case] gauntlet: Gauntlet) -> Result<()> {
+    if !gauntlet.is_library() {
+        return Ok(());
+    }
+    let commands = vec![
+        gauntlet.runner().cmd("/bin/true"),
+        gauntlet.runner().cmd("/nonexistent-binary-xyz"),
+    ];
+    let err = gauntlet.runner().cmd("/bin/sh").start_many(commands);
+    assert!(err.is_err(), "start_many must fail on a bad command");
+    Ok(())
+}

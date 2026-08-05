@@ -3,12 +3,13 @@ use std::{
     env,
     ffi::{CString, OsStr, OsString},
     fmt::Display,
-    fs,
+    fs, io,
     os::{
         fd::{FromRawFd, OwnedFd},
         unix::ffi::OsStrExt,
     },
     path::{Path, PathBuf},
+    sync::mpsc,
     time::Instant,
 };
 
@@ -20,7 +21,7 @@ use nix::{
         ptrace,
         signal::{
             self,
-            Signal::{SIGSTOP, SIGTRAP},
+            Signal::{SIGKILL, SIGSTOP, SIGTRAP},
         },
         wait::WaitStatus as NixWaitStatus,
     },
@@ -44,6 +45,7 @@ use crate::{
 };
 
 use super::{
+    hypervisor::{Hypervisor, LoopControl, LoopMsg, RootInput},
     process::{Child, Output, ParentPipes, Pipeline, Stdio, StdioAction},
     shared::Shared,
     stats::ProgramStats,
@@ -246,7 +248,7 @@ impl Default for BootstrapOptions {
 ///     .run("/bin/sh", ["-c", "ls -la"])?;
 /// # Ok::<(), anyhow::Error>(())
 /// ```
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Mirage {
     mounts: Vec<Mount>,
     work_dir: Option<OsString>,
@@ -442,6 +444,25 @@ impl Mirage {
         Pipeline::new(self, right)
     }
 
+    /// Bootstrap several guests with this same configuration, multiplexed
+    /// onto **one** hypervisor thread ([`Bootstrap::start_many`], Phase 9).
+    /// `commands` is a sequence of `(cmd, args)` pairs; returns one live
+    /// [`Child`] per pair, in order, each reporting its own status
+    /// independently.
+    pub fn start_many<I, C, A>(self, commands: I) -> Result<Vec<Child>>
+    where
+        I: IntoIterator<Item = (C, A)>,
+        C: AsRef<OsStr>,
+        A: IntoIterator,
+        A::Item: AsRef<OsStr>,
+    {
+        let opts = commands
+            .into_iter()
+            .map(|(cmd, args)| self.clone().into_options(cmd.as_ref().to_os_string(), args))
+            .collect();
+        Bootstrap::start_many(opts)
+    }
+
     /// Start `cmd` with `args` inside the virtual filesystem without waiting,
     /// returning a live [`Child`] handle to the running guest.
     ///
@@ -537,6 +558,140 @@ impl Bootstrap {
             _ => unreachable!("Bootstrap::new must produce Bootstrap::Init"),
         };
         Child::spawn(init)
+    }
+
+    /// Bootstrap several guests and multiplex them onto **one** hypervisor
+    /// thread (Phase 9): a `poll(2)` loop — woken by a process-global SIGCHLD
+    /// self-pipe handler (installed only when the embedder has no custom
+    /// handler; a plain waitpid loop is the fallback) — services every
+    /// guest's ptrace stops and any pipe streams registered by
+    /// [`Child::stream_output`](crate::Child::stream_output) /
+    /// [`Child::stream_lines`](crate::Child::stream_lines), no thread per
+    /// guest. Thread-per-guest [`Bootstrap::start`] remains the default for
+    /// single children.
+    ///
+    /// All guests are bootstrapped (posix_spawn + seize + execve-stop) before
+    /// any of them starts running; a bootstrap failure kills the already
+    /// bootstrapped guests and fails the whole batch. Each returned [`Child`]
+    /// reports its own status independently (per-child result channels), so
+    /// waiting one child never blocks on the others. Dropping children does
+    /// not kill their guests.
+    pub fn start_many(opts: Vec<BootstrapOptions>) -> Result<Vec<Child>> {
+        let n = opts.len();
+        if n == 0 {
+            return Ok(Vec::new());
+        }
+
+        // Loop control: children poke a wakeup pipe per message so the
+        // hypervisor's poll(2) set returns to drain the channel.
+        let (loop_tx, loop_rx) = mpsc::channel::<LoopMsg>();
+        let mut wake_fds = [0; 2];
+        // O_NONBLOCK: the loop drains this pipe to clear POLLIN — a blocking
+        // read after the last byte would deadlock the loop.
+        let rc = unsafe { libc::pipe2(wake_fds.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) };
+        if rc != 0 {
+            return Err(anyhow!(
+                "pipe2 for the loop control failed: {}",
+                io::Error::last_os_error()
+            ));
+        }
+        // SAFETY: fresh fds from pipe2, exclusively ours.
+        let wake_read = unsafe { OwnedFd::from_raw_fd(wake_fds[0]) };
+        let control = LoopControl::new(loop_tx, unsafe { OwnedFd::from_raw_fd(wake_fds[1]) });
+
+        let (pipes_txs, pipes_rxs): (Vec<_>, Vec<_>) = (0..n).map(|_| mpsc::channel()).unzip();
+        let (result_txs, result_rxs): (Vec<_>, Vec<_>) = (0..n).map(|_| mpsc::channel()).unzip();
+
+        let thread = std::thread::Builder::new()
+            .name("mirage-hypervisor-many".to_string())
+            .spawn(move || {
+                // Bootstrap every guest on this thread (ptrace binds to the
+                // seizing thread — the same thread drives the whole loop).
+                let mut root_inputs = Vec::with_capacity(n);
+                for (i, opt) in opts.into_iter().enumerate() {
+                    let result = (|| -> Result<BootstrapHandover> {
+                        let init = match Self::new(opt)? {
+                            Bootstrap::Init(init) => init,
+                            _ => unreachable!("Bootstrap::new must produce Bootstrap::Init"),
+                        };
+                        match init.dispatch()? {
+                            Bootstrap::Handover(h) => Ok(*h),
+                            _ => unreachable!("Bootstrap::dispatch must produce Handover"),
+                        }
+                    })();
+                    match result {
+                        Ok(h) => {
+                            let _ = pipes_txs[i].send(Ok(h.parent_pipes));
+                            root_inputs.push(RootInput {
+                                pid: h.root_thread.pid,
+                                vfs: h.vfs,
+                                stats: h.stats,
+                                root_thread: h.root_thread,
+                                seccomp: h.seccomp,
+                                identity: h.identity,
+                            });
+                        }
+                        Err(e) => {
+                            // Kill the already-bootstrapped guests (they are
+                            // ptrace-stopped at the execve barrier) so nothing
+                            // lingers, then fail the whole batch.
+                            warn!(index = i, error = ?e, "start_many bootstrap failed; killing bootstrapped guests");
+                            for input in &root_inputs {
+                                let pid = input.root_thread.pid;
+                                let _ = ptrace::cont(pid, SIGKILL);
+                                let _ = waitpid(pid, None);
+                            }
+                            for tx in &pipes_txs {
+                                let _ = tx.send(Err(anyhow!(e.to_string())));
+                            }
+                            return;
+                        }
+                    }
+                }
+                let mut hypervisor =
+                    Hypervisor::new_many(root_inputs, Some(loop_rx), Some(wake_read));
+                let statuses = hypervisor.run_many();
+                for (i, tx) in result_txs.into_iter().enumerate() {
+                    let _ = tx.send(match &statuses {
+                        Ok(ss) => Ok(ss[i]),
+                        Err(e) => Err(anyhow!(e.to_string())),
+                    });
+                }
+            })
+            .context("failed to spawn the multiplexed hypervisor thread")?;
+
+        let mut children = Vec::with_capacity(n);
+        for (pipes_rx, result_rx) in pipes_rxs.into_iter().zip(result_rxs) {
+            let parent_pipes = match pipes_rx.recv() {
+                Ok(Ok(pipes)) => pipes,
+                Ok(Err(e)) => {
+                    let _ = thread.join();
+                    return Err(e);
+                }
+                Err(_) => {
+                    let _ = thread.join();
+                    return Err(anyhow!("hypervisor thread terminated during bootstrap"));
+                }
+            };
+            let ParentPipes {
+                stdin,
+                stdout,
+                stderr,
+            } = parent_pipes;
+            children.push(Child {
+                // No per-child thread to join: the shared hypervisor thread
+                // exits on its own once every guest is done, and each child's
+                // status arrives on its own channel.
+                thread: None,
+                result_rx,
+                cached_result: None,
+                stdin,
+                stdout,
+                stderr,
+                loop_tx: Some(control.fork()?),
+            });
+        }
+        Ok(children)
     }
 
     /// Resolve the guest working directory from CLI args + host CWD + VFS.

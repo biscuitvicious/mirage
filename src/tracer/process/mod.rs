@@ -355,18 +355,24 @@ impl LineStreams {
 /// thread) to make progress.
 #[derive(Debug)]
 pub struct Child {
-    /// Hypervisor thread. `None` once joined by `wait`.
-    thread: Option<JoinHandle<()>>,
+    /// Hypervisor thread. `None` once joined by `wait` (and always `None` for
+    /// multiplexed children, whose shared loop thread is detached).
+    pub(crate) thread: Option<JoinHandle<()>>,
     /// The hypervisor's result, delivered after the guest exits.
-    result_rx: mpsc::Receiver<Result<std::process::ExitStatus>>,
+    pub(crate) result_rx: mpsc::Receiver<Result<std::process::ExitStatus>>,
     /// First polled result, cached so `exit_code()`/`wait()` agree.
-    cached_result: Option<Result<std::process::ExitStatus>>,
+    pub(crate) cached_result: Option<Result<std::process::ExitStatus>>,
     /// Write end of the guest's stdin pipe, if configured `Stdio::Piped`.
     pub stdin: Option<OwnedFd>,
     /// Read end of the guest's stdout pipe, if configured `Stdio::Piped`.
     pub stdout: Option<OwnedFd>,
     /// Read end of the guest's stderr pipe, if configured `Stdio::Piped`.
     pub stderr: Option<OwnedFd>,
+    /// Loop control for a multiplexed child (`Bootstrap::start_many`):
+    /// `stream_output()`/`stream_lines()` register their pipe read ends with
+    /// the shared hypervisor loop instead of spawning pump threads. `None`
+    /// for thread-per-guest children.
+    pub(crate) loop_tx: Option<crate::tracer::hypervisor::LoopControl>,
 }
 
 impl Child {
@@ -435,6 +441,7 @@ impl Child {
         } = parent_pipes;
         Ok(Child {
             thread: Some(thread),
+            loop_tx: None,
             result_rx,
             cached_result: None,
             stdin,
@@ -516,18 +523,41 @@ impl Child {
         let stdout = self
             .stdout
             .take()
-            .map(|fd| pump(fd, "stdout"))
+            .map(|fd| self.pump_or_register(fd, "stdout"))
             .transpose()?;
         let stderr = self
             .stderr
             .take()
-            .map(|fd| pump(fd, "stderr"))
+            .map(|fd| self.pump_or_register(fd, "stderr"))
             .transpose()?;
         Ok(OutputStreams {
             stdout,
             stderr,
             child: self,
         })
+    }
+
+    /// Pump a parent-held pipe read end into a chunk channel: on a dedicated
+    /// pump thread (thread-per-guest children) or, on a multiplexed child
+    /// ([`Bootstrap::start_many`](crate::Bootstrap::start_many)), by
+    /// registering the fd with the shared hypervisor loop — no extra thread;
+    /// the loop services it from its poll set.
+    fn pump_or_register(
+        &mut self,
+        fd: OwnedFd,
+        stream: &'static str,
+    ) -> Result<mpsc::Receiver<Vec<u8>>> {
+        if let Some(control) = &self.loop_tx {
+            let (tx, rx) = mpsc::channel();
+            control
+                .send(crate::tracer::hypervisor::LoopMsg::WatchPipe { fd, tx })
+                .map_err(|_| {
+                    anyhow!("the shared hypervisor loop is gone (the guest already exited?)")
+                })?;
+            Ok(rx)
+        } else {
+            pump(fd, stream)
+        }
     }
 
     /// Stream a guest's piped stdout/stderr as lexed [`LineEvent`]s — line
@@ -553,12 +583,12 @@ impl Child {
         let stdout = self
             .stdout
             .take()
-            .map(|fd| pump(fd, "stdout").map(LineReader::new))
+            .map(|fd| self.pump_or_register(fd, "stdout").map(LineReader::new))
             .transpose()?;
         let stderr = self
             .stderr
             .take()
-            .map(|fd| pump(fd, "stderr").map(LineReader::new))
+            .map(|fd| self.pump_or_register(fd, "stderr").map(LineReader::new))
             .transpose()?;
         Ok(LineStreams {
             stdout,
@@ -815,6 +845,7 @@ mod tests {
             stdin: None,
             stdout: None,
             stderr: None,
+            loop_tx: None,
         };
         (child, result_tx)
     }

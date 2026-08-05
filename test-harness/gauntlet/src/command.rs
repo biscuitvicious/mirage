@@ -309,6 +309,19 @@ impl Command {
         self.build_mirage().pipe(right.build_mirage())
     }
 
+    /// Multiplex several commands onto **one** hypervisor loop (Phase 9,
+    /// `mirage::Bootstrap::start_many`): this command contributes the mirage
+    /// configuration (mounts, env, stdio defaults) and `others` are the
+    /// guests (their programs/args are used). Returns one live
+    /// `mirage::Child` per guest, each reporting its own status
+    /// independently.
+    pub fn start_many(self, others: Vec<Command>) -> Result<Vec<mirage::Child>> {
+        let mirage = self.build_mirage();
+        let pairs: Vec<(String, Vec<String>)> =
+            others.into_iter().map(|c| (c.program, c.args)).collect();
+        mirage.start_many(pairs).map_err(Into::into)
+    }
+
     #[track_caller]
     pub fn ok(self) -> Report {
         let report = self.execute();
