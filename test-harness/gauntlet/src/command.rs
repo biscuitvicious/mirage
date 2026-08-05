@@ -16,7 +16,7 @@ use os_pipe::{PipeReader, PipeWriter, pipe};
 
 use util::io::{CaptureData, SharedCapture, TieredCapture};
 
-use mirage::{Child, Mount, Output, Stdio};
+use mirage::{Child, Mount, Output, Pipeline, Stdio};
 
 use crate::{
     GauntletTemp, Result, Runner, TestError,
@@ -296,6 +296,17 @@ impl Command {
     pub fn stderr_fd(mut self, fd: std::os::unix::io::RawFd) -> Self {
         self.stderr_fd = Some(fd);
         self
+    }
+
+    /// Compose this command as the **left** side of a two-guest pipeline with
+    /// `right` ([`mirage::Pipeline`], Phase 8): the left guest's stdout feeds
+    /// the right guest's stdin over one shared pipe, both hypervisors on their
+    /// own threads. Run with [`mirage::Pipeline::run`] (returns
+    /// `(left_status, right_status)`) or [`mirage::Pipeline::start`] (live
+    /// [`mirage::PipelineChild`] — read the right guest's captured output via
+    /// `child.right.stdout`).
+    pub fn pipe(self, right: Command) -> Pipeline {
+        self.build_mirage().pipe(right.build_mirage())
     }
 
     #[track_caller]

@@ -595,3 +595,109 @@ fn test_stream_lines_next_line_folds_tail(#[case] gauntlet: Gauntlet) -> Result<
     assert_eq!(status.code(), Some(0));
     Ok(())
 }
+
+// ── Phase 8: pipelines (`left | right` over a shared pipe) ──────────────────
+
+/// Run a two-guest pipeline (`left | right`), reading the right guest's
+/// captured stdout to EOF. Returns `(left_status, right_status, right_stdout)`.
+/// The pipeline's commands are passed explicitly (the `Command`s contribute
+/// mounts/envs/stdio config only).
+fn run_pipeline(
+    gauntlet: &Gauntlet,
+    left: (&str, &[&str]),
+    right: (&str, &[&str]),
+) -> Result<(std::process::ExitStatus, std::process::ExitStatus, Vec<u8>)> {
+    use std::io::Read;
+    let mut pipe = gauntlet
+        .runner()
+        .cmd(left.0)
+        .pipe(gauntlet.runner().cmd(right.0))
+        .start(left.0, left.1.to_vec(), right.0, right.1.to_vec())?;
+    let mut out = File::from(
+        pipe.right
+            .stdout
+            .take()
+            .expect("right stdout must be piped by default"),
+    );
+    let mut bytes = Vec::new();
+    out.read_to_end(&mut bytes).unwrap();
+    let (l, r) = pipe.wait()?;
+    Ok((l, r, bytes))
+}
+
+/// Text flow through the shared pipe (`printf | grep`-style) plus both exit
+/// statuses.
+#[apply(gauntlet_test)]
+fn test_pipeline_text_flow_and_statuses(#[case] gauntlet: Gauntlet) -> Result<()> {
+    if !gauntlet.is_library() {
+        return Ok(());
+    }
+    let (left, right, out) = run_pipeline(
+        &gauntlet,
+        ("/bin/sh", &["-ec", "printf 'hello\\nworld\\n'"]),
+        ("/bin/sh", &["-ec", "grep world"]),
+    )?;
+    assert_eq!(String::from_utf8_lossy(&out), "world\n");
+    assert_eq!(left.code(), Some(0));
+    assert_eq!(right.code(), Some(0));
+    Ok(())
+}
+
+/// 2MB >> the ~64KB pipe buffer through the shared pipe: backpressure is
+/// kernel-driven between the two concurrently-running hypervisors — no parent
+/// pumping, no deadlock.
+#[apply(gauntlet_test)]
+fn test_pipeline_mb_streams_no_deadlock(#[case] gauntlet: Gauntlet) -> Result<()> {
+    if !gauntlet.is_library() {
+        return Ok(());
+    }
+    let (left, right, out) = run_pipeline(
+        &gauntlet,
+        ("/bin/sh", &["-ec", "head -c 2000000 /dev/zero"]),
+        ("/bin/sh", &["-ec", "wc -c"]),
+    )?;
+    assert_eq!(String::from_utf8_lossy(&out).trim(), "2000000");
+    assert_eq!(left.code(), Some(0));
+    assert_eq!(right.code(), Some(0));
+    Ok(())
+}
+
+/// Kernel pipe semantics: when the right guest exits early (closing the read
+/// end), the left guest's next write raises SIGPIPE — a real shell pipeline
+/// behavior, no parent involvement.
+#[apply(gauntlet_test)]
+fn test_pipeline_early_close_sigpipes_left(#[case] gauntlet: Gauntlet) -> Result<()> {
+    if !gauntlet.is_library() {
+        return Ok(());
+    }
+    let (left, right, out) = run_pipeline(
+        &gauntlet,
+        ("/usr/bin/yes", &[]),
+        ("/usr/bin/head", &["-c", "100"]),
+    )?;
+    assert_eq!(out.len(), 100, "head must receive exactly 100 bytes");
+    assert_eq!(
+        left.signal(),
+        Some(13),
+        "left guest must die of SIGPIPE when the right guest exits early (code={:?}, signal={:?})",
+        left.code(),
+        left.signal()
+    );
+    assert_eq!(right.code(), Some(0));
+    Ok(())
+}
+
+/// EOF propagation: when the left guest exits, the right guest sees EOF on
+/// stdin and terminates on its own (no hang waiting for a parent-held end).
+#[apply(gauntlet_test)]
+fn test_pipeline_eof_propagates_to_right(#[case] gauntlet: Gauntlet) -> Result<()> {
+    if !gauntlet.is_library() {
+        return Ok(());
+    }
+    let (left, right, out) =
+        run_pipeline(&gauntlet, ("/usr/bin/printf", &["x"]), ("/bin/cat", &[]))?;
+    assert_eq!(out, b"x");
+    assert_eq!(left.code(), Some(0));
+    assert_eq!(right.code(), Some(0));
+    Ok(())
+}

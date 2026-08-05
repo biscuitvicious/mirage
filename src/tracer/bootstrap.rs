@@ -44,7 +44,7 @@ use crate::{
 };
 
 use super::{
-    process::{Child, Output, ParentPipes, Stdio, StdioAction},
+    process::{Child, Output, ParentPipes, Pipeline, Stdio, StdioAction},
     shared::Shared,
     stats::ProgramStats,
     thread::TracedThread,
@@ -429,6 +429,17 @@ impl Mirage {
             .stderr(Stdio::piped())
             .start(cmd, args)?
             .output()
+    }
+
+    /// Compose `self` as the **left** side of a two-guest pipeline with
+    /// `right` ([`Pipeline`], `cmd_a | cmd_b`): the left guest's stdout feeds
+    /// the right guest's stdin over a single shared pipe, both hypervisors on
+    /// their own threads, running concurrently with kernel-driven backpressure.
+    /// Run with [`Pipeline::run`] (returns `(left_status, right_status)`) or
+    /// [`Pipeline::start`] (live [`PipelineChild`]). The parent holds no pipe
+    /// ends: EOF and SIGPIPE are the kernel's business.
+    pub fn pipe(self, right: Mirage) -> Pipeline {
+        Pipeline::new(self, right)
     }
 
     /// Start `cmd` with `args` inside the virtual filesystem without waiting,
@@ -889,6 +900,17 @@ pub fn check_trampoline() -> bool {
     if let Some(arg1) = parts.next()
         && arg1 == b"__mirage_trampoline__"
     {
+        // `std::process::Command` parity: reset SIGPIPE to its default
+        // disposition in the guest. `posix_spawn` offers no child-side
+        // pre-exec hook, so this trampoline run (before the re-exec) is the
+        // earliest possible point; the disposition persists across the
+        // re-exec. Without it, a guest inherits the embedder's disposition
+        // (e.g. the Rust test harness ignores SIGPIPE) and a pipeline
+        // left-side writing into an early-closed pipe sees EPIPE instead of
+        // dying of SIGPIPE — real shell pipeline semantics require the
+        // signal death.
+        // SAFETY: signal(2) with SIG_DFL; async-signal-safe, no locks.
+        unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL) };
         if let Some(arg2) = parts.next()
             && let Ok(arg2_str) = std::str::from_utf8(arg2)
             && let Ok(payload_fd) = arg2_str.parse::<i32>()

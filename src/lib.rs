@@ -14,6 +14,9 @@ pub mod tracer;
 pub use tracer::{
     bootstrap::{Bootstrap, BootstrapOptions, Mirage},
     hypervisor::Hypervisor,
-    process::{Child, LineEvent, LineReader, LineStreams, Output, OutputStreams, Stdio},
+    process::{
+        Child, LineEvent, LineReader, LineStreams, Output, OutputStreams, Pipeline, PipelineChild,
+        Stdio,
+    },
     vfs::{AccessMode, Mount, VFS},
 };

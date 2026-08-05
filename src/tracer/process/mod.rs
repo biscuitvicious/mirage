@@ -13,6 +13,9 @@ use crate::tracer::{
     hypervisor::Hypervisor,
 };
 
+mod pipeline;
+pub use pipeline::{Pipeline, PipelineChild};
+
 /// Describes how a guest's standard stream (stdin/stdout/stderr) is connected.
 ///
 /// Mirrors [`std::process::Stdio`] (Phase 5 of the process API plan):
