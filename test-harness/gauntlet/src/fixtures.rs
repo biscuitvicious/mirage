@@ -91,14 +91,26 @@ macro_rules! define_gauntlet_env {
     };
 }
 
-/// Defines the `gauntlet_test` rstest template.
+/// Defines the `gauntlet_test` rstest template — the single default matrix
+/// for the whole e2e suite: the report-terminator tests (`.ok()`/`.err()`/
+/// `.exit()`) **and** the embedder/process-API tests (Phases 5-7 via
+/// `Command::start()`/`Command::output()`, which skip the binary backend —
+/// the embedder API only exists in-process).
 ///
-/// Local builds (default): generates 7 variants (3 mount strategies × 2
-/// execution backends with seccomp enabled, plus 1 `host_overlay` with seccomp
-/// disabled).
+/// Local builds (default): 9 variants — the 3 host mount strategies × both
+/// execution backends (binary + in-process library), the Alpine minirootfs
+/// bind on the library backend (foreign-userland coverage: musl `/bin/sh`,
+/// no host-root reuse), and the two seccomp-disabled `host_overlay` variants
+/// (binary and library):
+/// - `host_passthru_bin`, `host_bind_bin`, `host_overlay_bin`
+/// - `host_passthru_lib`, `host_bind_lib`, `host_overlay_lib`,
+///   `alpine_bind_lib`
+/// - `host_overlay_bpf_off` (binary), `host_overlay_bpf_off_lib` (library)
 ///
-/// Remote builds (`cfg(remote_exec = "adb")`): generates 4 alpine-only variants
-/// since host mounts are not available on Android.
+/// Remote builds (`cfg(remote_exec = "adb")`): 7 alpine-only variants (host
+/// mounts are not available on Android): bind/overlay × seccomp on/off on the
+/// binary backend, plus the library-backend `alpine_bind_lib`,
+/// `alpine_overlay_lib`, `alpine_overlay_bpf_off_lib`.
 ///
 /// # Usage
 ///
@@ -121,7 +133,11 @@ macro_rules! define_gauntlet_test_template {
         #[case::host_passthru_lib(::gauntlet::Gauntlet::host_passthru(&GAUNTLET_ENV).via_library())]
         #[case::host_bind_lib(::gauntlet::Gauntlet::host_bind(&GAUNTLET_ENV).via_library())]
         #[case::host_overlay_lib(::gauntlet::Gauntlet::host_overlay(&GAUNTLET_ENV).via_library())]
+        #[case::alpine_bind_lib(::gauntlet::Gauntlet::alpine_bind(&GAUNTLET_ENV).via_library())]
         #[case::host_overlay_bpf_off(::gauntlet::Gauntlet::host_overlay(&GAUNTLET_ENV).bpf_off())]
+        #[case::host_overlay_bpf_off_lib(
+                    ::gauntlet::Gauntlet::host_overlay(&GAUNTLET_ENV).via_library().bpf_off()
+                )]
         fn gauntlet_test(#[case] gauntlet: ::gauntlet::Gauntlet) {}
     };
 }
@@ -136,40 +152,12 @@ macro_rules! define_gauntlet_test_template {
         #[case::alpine_overlay_bpf_on(::gauntlet::Gauntlet::alpine_overlay(&GAUNTLET_ENV))]
         #[case::alpine_bind_bpf_off(::gauntlet::Gauntlet::alpine_bind(&GAUNTLET_ENV).bpf_off())]
         #[case::alpine_overlay_bpf_off(::gauntlet::Gauntlet::alpine_overlay(&GAUNTLET_ENV).bpf_off())]
+        #[case::alpine_bind_lib(::gauntlet::Gauntlet::alpine_bind(&GAUNTLET_ENV).via_library())]
+        #[case::alpine_overlay_lib(::gauntlet::Gauntlet::alpine_overlay(&GAUNTLET_ENV).via_library())]
+        #[case::alpine_overlay_bpf_off_lib(
+            ::gauntlet::Gauntlet::alpine_overlay(&GAUNTLET_ENV).via_library().bpf_off()
+        )]
         fn gauntlet_test(#[case] gauntlet: ::gauntlet::Gauntlet) {}
-    };
-}
-
-/// Binary-backend-only variant of `gauntlet_test` (3 mount strategies,
-/// seccomp enabled). For tests that assert CLI-facing behavior (arg parsing,
-/// `-w` workdir resolution, `--uid`/`--gid` flag handling) where the library
-/// backend has no equivalent surface.
-#[cfg(not(remote_exec = "adb"))]
-#[macro_export]
-macro_rules! define_gauntlet_bin_test_template {
-    () => {
-        #[template]
-        #[rstest]
-        #[case::host_passthru_bin(::gauntlet::Gauntlet::host_passthru(&GAUNTLET_ENV).via_binary())]
-        #[case::host_bind_bin(::gauntlet::Gauntlet::host_bind(&GAUNTLET_ENV).via_binary())]
-        #[case::host_overlay_bin(::gauntlet::Gauntlet::host_overlay(&GAUNTLET_ENV).via_binary())]
-        fn gauntlet_bin_test(#[case] gauntlet: ::gauntlet::Gauntlet) {}
-    };
-}
-
-/// Library-backend-only variant of `gauntlet_test` (3 mount strategies,
-/// seccomp enabled). For tests that assert library-API behavior
-/// (`ExitStatus` code-vs-signal, mount construction, embeddability).
-#[cfg(not(remote_exec = "adb"))]
-#[macro_export]
-macro_rules! define_gauntlet_lib_test_template {
-    () => {
-        #[template]
-        #[rstest]
-        #[case::host_passthru_lib(::gauntlet::Gauntlet::host_passthru(&GAUNTLET_ENV).via_library())]
-        #[case::host_bind_lib(::gauntlet::Gauntlet::host_bind(&GAUNTLET_ENV).via_library())]
-        #[case::host_overlay_lib(::gauntlet::Gauntlet::host_overlay(&GAUNTLET_ENV).via_library())]
-        fn gauntlet_lib_test(#[case] gauntlet: ::gauntlet::Gauntlet) {}
     };
 }
 

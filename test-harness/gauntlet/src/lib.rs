@@ -497,6 +497,14 @@ impl Gauntlet {
         g
     }
 
+    /// Whether this case runs on the embedded library backend
+    /// (`via_library()`). Embedder-API tests (e.g. `Command::start()`/
+    /// `Command::output()`) skip the binary-backend cases of the shared
+    /// `gauntlet_test` template with this check.
+    pub fn is_library(&self) -> bool {
+        matches!(self.execution, Execution::Library)
+    }
+
     pub fn host_passthru(env: &'static GauntletEnv) -> Self {
         Self::new(env).with_host_passthrough_root()
     }

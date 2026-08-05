@@ -16,10 +16,10 @@ use os_pipe::{PipeReader, PipeWriter, pipe};
 
 use util::io::{CaptureData, SharedCapture, TieredCapture};
 
-use mirage::Mount;
+use mirage::{Child, Mount, Output, Stdio};
 
 use crate::{
-    GauntletTemp, Runner,
+    GauntletTemp, Result, Runner, TestError,
     args::IntoArgs,
     capture::{self, StreamType},
     mount::MountExt,
@@ -41,7 +41,7 @@ pub enum Execution {
     Library,
 }
 
-#[must_use = "Command must be executed with .ok(), .err(), or .exit()"]
+#[must_use = "Command must be executed with .ok(), .err(), .exit(), .start(), or .output()"]
 #[derive(Clone, Debug)]
 pub struct Command {
     run_file_base_path: PathBuf,
@@ -63,6 +63,15 @@ pub struct Command {
     timeout: Option<Duration>,
     stdin_path: Option<PathBuf>,
     bench_echo: bool,
+    /// Embedder-only stdio: `None` = default (`Inherit` stdin, `Piped`
+    /// stdout/stderr); see [`Command::start`]/[`Command::output`].
+    stdin: Option<Stdio>,
+    stdout: Option<Stdio>,
+    stderr: Option<Stdio>,
+    /// Embedder-only raw-fd overrides (win over [`Command::stdin`]/etc).
+    stdin_fd: Option<std::os::unix::io::RawFd>,
+    stdout_fd: Option<std::os::unix::io::RawFd>,
+    stderr_fd: Option<std::os::unix::io::RawFd>,
 }
 
 /// The outcome of executing a command.
@@ -108,6 +117,12 @@ impl Command {
             timeout: None,
             stdin_path: None,
             bench_echo: false,
+            stdin: None,
+            stdout: None,
+            stderr: None,
+            stdin_fd: None,
+            stdout_fd: None,
+            stderr_fd: None,
         }
     }
 
@@ -232,6 +247,57 @@ impl Command {
         self
     }
 
+    // ── Embedder-API stdio (used by [`Command::start`]/[`Command::output`]) ──
+    //
+    // These mirror the `mirage::Mirage` builder. They only affect the embedder
+    // terminators below; the report-based path (`.ok()`/`.err()`/`.exit()`)
+    // keeps wiring output through the capture session's fd overrides.
+
+    /// Connect the guest's stdin. Default: `Stdio::Inherit`.
+    pub fn stdin(mut self, stdio: Stdio) -> Self {
+        self.stdin = Some(stdio);
+        self
+    }
+
+    /// Connect the guest's stdout. Default for embedder starts: `Stdio::Piped`.
+    pub fn stdout(mut self, stdio: Stdio) -> Self {
+        self.stdout = Some(stdio);
+        self
+    }
+
+    /// Connect the guest's stderr. Default for embedder starts: `Stdio::Piped`.
+    pub fn stderr(mut self, stdio: Stdio) -> Self {
+        self.stderr = Some(stdio);
+        self
+    }
+
+    /// Redirect all three streams to `/dev/null` (sugar for
+    /// `.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())`).
+    pub fn quiet(mut self) -> Self {
+        self.stdin = Some(Stdio::null());
+        self.stdout = Some(Stdio::null());
+        self.stderr = Some(Stdio::null());
+        self
+    }
+
+    /// Override the guest's stdin fd (wins over [`Command::stdin`]).
+    pub fn stdin_fd(mut self, fd: std::os::unix::io::RawFd) -> Self {
+        self.stdin_fd = Some(fd);
+        self
+    }
+
+    /// Override the guest's stdout fd (wins over [`Command::stdout`]).
+    pub fn stdout_fd(mut self, fd: std::os::unix::io::RawFd) -> Self {
+        self.stdout_fd = Some(fd);
+        self
+    }
+
+    /// Override the guest's stderr fd (wins over [`Command::stderr`]).
+    pub fn stderr_fd(mut self, fd: std::os::unix::io::RawFd) -> Self {
+        self.stderr_fd = Some(fd);
+        self
+    }
+
     #[track_caller]
     pub fn ok(self) -> Report {
         let report = self.execute();
@@ -278,6 +344,98 @@ impl Command {
                 panic!("Command timed out after {duration:?}")
             }
         }
+    }
+
+    // ── Embedder terminators: the process API (Phases 5-7) ──────────────────
+    //
+    // `start()`/`output()` return live [`mirage::Child`]/[`mirage::Output`]
+    // handles instead of a `Report`, for tests that exercise the embedder API
+    // itself (`Child::wait`/`exit_code`/`output`/`stream_output`).
+
+    /// Start the command as a guest under the embedder API and return a live
+    /// [`mirage::Child`] handle (background hypervisor thread).
+    ///
+    /// Library backend only (`via_library()`); the CLI binary cannot hand back
+    /// a live handle. stdout/stderr default to `Stdio::Piped` so
+    /// [`mirage::Child::output`]/[`mirage::Child::stream_output`] work with no
+    /// extra setup — override per-stream with
+    /// [`Command::stdin`]/[`Command::stdout`]/[`Command::stderr`].
+    /// Callers must collect the guest (`.wait()`/`.output()`, or drop after it
+    /// exits); a leaked child keeps its guest running.
+    #[track_caller]
+    pub fn start(self) -> Result<Child> {
+        self.require_library("start()");
+        self.build_mirage()
+            .start(&self.program, &self.args)
+            .map_err(TestError::from)
+    }
+
+    /// Run the command to completion under the embedder API, capturing its
+    /// piped stdout/stderr and exit status.
+    ///
+    /// Like [`std::process::Command::output`], forces `stdout`/`stderr` to
+    /// `Piped` (overriding any [`Command::stdout`]/[`Command::stderr`] setting)
+    /// so capture always works; `stdin` is left as configured (default
+    /// inherited). Library backend only (`via_library()`).
+    #[track_caller]
+    pub fn output(self) -> Result<Output> {
+        self.require_library("output()");
+        let child = self
+            .build_mirage()
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .start(&self.program, &self.args)?;
+        child.output().map_err(TestError::from)
+    }
+
+    /// Panic unless running through the library backend (embedder terminators
+    /// need in-process access to the `Mirage` builder).
+    #[track_caller]
+    fn require_library(&self, method: &str) {
+        assert_eq!(
+            self.execution,
+            Execution::Library,
+            "Command::{method} requires the library backend — build the gauntlet \
+             with via_library()"
+        );
+    }
+
+    /// Fold the command into a [`mirage::Mirage`] builder: mounts, envs,
+    /// workdir, uid/gid, seccomp, and the embedder stdio settings. The program
+    /// and args are passed at `start()`/`output()` time.
+    fn build_mirage(&self) -> mirage::Mirage {
+        let merged_mounts: Vec<Mount> = chain(self.gauntlet_mounts.iter(), self.mounts.iter())
+            .cloned()
+            .collect();
+
+        let mut mirage = mirage::Mirage::new()
+            .mounts(merged_mounts)
+            .seccomp(self.seccomp)
+            .stdin(self.stdin.unwrap_or(Stdio::Inherit))
+            .stdout(self.stdout.unwrap_or(Stdio::Piped))
+            .stderr(self.stderr.unwrap_or(Stdio::Piped));
+        if let Some(fd) = self.stdin_fd {
+            mirage = mirage.stdin_fd(fd);
+        }
+        if let Some(fd) = self.stdout_fd {
+            mirage = mirage.stdout_fd(fd);
+        }
+        if let Some(fd) = self.stderr_fd {
+            mirage = mirage.stderr_fd(fd);
+        }
+        if let Some(wd) = self.workdir.as_ref().or(self.gauntlet_workdir.as_ref()) {
+            mirage = mirage.workdir(wd);
+        }
+        if let Some(uid) = self.uid {
+            mirage = mirage.uid(uid);
+        }
+        if let Some(gid) = self.gid {
+            mirage = mirage.gid(gid);
+        }
+        for (k, v) in self.gauntlet_envs.iter().chain(self.envs.iter()) {
+            mirage = mirage.env(format!("{k}={v}"));
+        }
+        mirage
     }
 
     pub fn resolve_timeout(&self) -> Duration {
