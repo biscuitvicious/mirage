@@ -119,7 +119,11 @@ impl Pipeline {
         let (read_end, write_end) = (fds[0], fds[1]);
 
         // Hand the write end to the left guest (consumed by `start`).
-        let left = match self.left.stdout_fd(write_end).start(left_cmd, left_args) {
+        let left = match self
+            .left
+            .stdout_fd(write_end)
+            .start_ref(left_cmd, left_args)
+        {
             Ok(child) => child,
             Err(e) => {
                 // The read end was never handed over: close it. The write end
@@ -132,7 +136,11 @@ impl Pipeline {
             }
         };
         // Hand the read end to the right guest (consumed by `start`).
-        let right = match self.right.stdin_fd(read_end).start(right_cmd, right_args) {
+        let right = match self
+            .right
+            .stdin_fd(read_end)
+            .start_ref(right_cmd, right_args)
+        {
             Ok(child) => child,
             Err(e) => return Err(e.context("failed to start the pipeline's right guest")),
         };

@@ -46,7 +46,7 @@ fn test_stress_heavy_filesystem(#[case] gauntlet: Gauntlet) -> Result<()> {
 
     let runner = gauntlet.runner();
 
-    runner.sh(&script).ok();
+    runner.sh_ref(&script).ok();
 
     let overlay = runner.overlay("/work");
 

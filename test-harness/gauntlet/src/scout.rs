@@ -31,7 +31,7 @@ impl Scout {
     }
 
     pub fn scout(&self, gauntlet: &Runner, args: impl IntoArgs) -> Command {
-        let mut cmd = Command::cmd_with_args(gauntlet, self.guest_cmd.to_string_lossy(), args);
+        let mut cmd = Command::cmd_with_args_ref(gauntlet, self.guest_cmd.as_os_str(), args);
         cmd = cmd.mount(self.mount());
         cmd
     }

@@ -207,7 +207,7 @@ impl Mount {
                     mode,
                     host: host.clone(),
                 },
-                resolved_host: AnchoredPath::new(host),
+                resolved_host: AnchoredPath::new(host.clone()),
                 resolved_mode: mode.unwrap_or(AccessMode::ReadWrite),
             }),
             Mount::Bind {
@@ -220,7 +220,7 @@ impl Mount {
                     host: host.clone(),
                     mode,
                 },
-                resolved_host: AnchoredPath::new(host),
+                resolved_host: AnchoredPath::new(host.clone()),
                 resolved_mode: mode.unwrap_or(AccessMode::ReadWrite),
             }),
             Mount::Overlay {
@@ -543,7 +543,7 @@ fn resolve_anchored(raw: &Path, host_cwd: &Path, mkdir: bool) -> io::Result<Anch
     let mut ap = if raw.is_relative() {
         AnchoredPath::new(host_cwd.join(raw))
     } else {
-        AnchoredPath::new(raw.to_path_buf())
+        AnchoredPath::new(raw)
     };
     if mkdir && !ap.path.exists() {
         fs::create_dir_all(&ap.path)?;

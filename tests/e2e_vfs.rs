@@ -14,7 +14,7 @@ fn test_e2e_identity_mount(#[case] gauntlet: Gauntlet) -> Result<()> {
     let runner = gauntlet.runner();
 
     runner
-        .sh("cat /work/test.txt")
+        .sh_ref("cat /work/test.txt")
         .ok()
         .stdout(|o| o.contains("hello identity"));
 
@@ -30,7 +30,7 @@ fn test_e2e_bind_mount(#[case] gauntlet: Gauntlet) -> Result<()> {
     let runner = gauntlet.runner();
 
     runner
-        .sh("cat /work/read.txt")
+        .sh_ref("cat /work/read.txt")
         .ok()
         .stdout(|o| o.contains("bind read success"));
 
@@ -48,20 +48,20 @@ fn test_e2e_overlay_mount_cow_and_whiteout(#[case] gauntlet: Gauntlet) -> Result
 
     // 1. CoW write: modifying lower file copies up to upper
     runner
-        .sh("echo 'modified_upper' > /work/lower_only.txt")
+        .sh_ref("echo 'modified_upper' > /work/lower_only.txt")
         .ok();
 
     runner
-        .sh("cat /work/lower_only.txt")
+        .sh_ref("cat /work/lower_only.txt")
         .ok()
         .stdout(|o| o.contains("modified_upper"));
     assert!(work.upper("lower_only.txt").exists());
 
     // 2. Unlink lower file: plants whiteout in upper
-    runner.sh("rm /work/lower_only.txt").ok();
+    runner.sh_ref("rm /work/lower_only.txt").ok();
     assert!(work.upper(".wh.lower_only.txt").exists());
 
-    runner.sh("cat /work/lower_only.txt").exit(1);
+    runner.sh_ref("cat /work/lower_only.txt").exit(1);
 
     Ok(())
 }
@@ -75,7 +75,7 @@ fn test_e2e_mount_shadowing_priority(#[case] gauntlet: Gauntlet) -> Result<()> {
     let runner = gauntlet.runner();
 
     runner
-        .sh("cat /work/file.txt")
+        .sh_ref("cat /work/file.txt")
         .ok()
         .stdout(|o| o.contains("first_mount_content"));
 
@@ -92,7 +92,7 @@ fn test_e2e_symlink_traversal_across_overlay(#[case] gauntlet: Gauntlet) -> Resu
     let runner = gauntlet.runner();
 
     runner
-        .sh("cat /work/link.txt")
+        .sh_ref("cat /work/link.txt")
         .ok()
         .stdout(|o| o.contains("target_payload"));
 

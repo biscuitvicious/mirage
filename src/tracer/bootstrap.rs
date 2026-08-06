@@ -331,15 +331,34 @@ impl Mirage {
 
     /// Set or inherit an environment variable in the guest: `KEY=VALUE` to set
     /// a value, `KEY` to inherit from the host. May be called repeatedly.
+    ///
+    /// Main contract: moves an owned value (`OsString`/`String`) into the
+    /// guest environment without copying. For `&str` literals use
+    /// [`Self::env_ref`].
     pub fn env(mut self, var: impl Into<OsString>) -> Self {
         self.env_vars.push(var.into());
         self
     }
 
+    /// Convenience over [`Self::env`] for borrowed string-likes
+    /// (`impl AsRef<OsStr>`): converts by copying.
+    pub fn env_ref(self, var: impl AsRef<OsStr>) -> Self {
+        self.env(var.as_ref().to_os_string())
+    }
+
     /// Guest working directory (joined onto the snapped host CWD).
+    ///
+    /// Main contract: moves an owned value (`OsString`/`String`) in without
+    /// copying. For `&str` literals use [`Self::workdir_ref`].
     pub fn workdir(mut self, dir: impl Into<OsString>) -> Self {
         self.work_dir = Some(dir.into());
         self
+    }
+
+    /// Convenience over [`Self::workdir`] for borrowed string-likes
+    /// (`impl AsRef<OsStr>`): converts by copying.
+    pub fn workdir_ref(self, dir: impl AsRef<OsStr>) -> Self {
+        self.workdir(dir.as_ref().to_os_string())
     }
 
     /// Create missing host mount directories (like `mkdir -p`).
@@ -446,20 +465,47 @@ impl Mirage {
     /// behind a `Future` ([`Bootstrap::run_async`], Phase 11): the returned
     /// future blocks its driving thread until the guest exits, tracing on
     /// the plain blocking wait4 loop (single guest).
+    /// Main contract for [`Self::run_async_ref`]: takes already-owned command
+    /// + args, moving them in without copying.
     pub async fn run_async(
+        self,
+        cmd: OsString,
+        args: Vec<OsString>,
+    ) -> Result<std::process::ExitStatus> {
+        Bootstrap::run_async(self.into_options(cmd, args)).await
+    }
+
+    /// Convenience over [`Self::run_async`] for borrowed string-likes
+    /// (`impl AsRef<OsStr>`): converts by copying.
+    pub async fn run_async_ref(
         self,
         cmd: impl AsRef<OsStr>,
         args: impl IntoIterator<Item = impl AsRef<OsStr>>,
     ) -> Result<std::process::ExitStatus> {
+        let args = args
+            .into_iter()
+            .map(|a| a.as_ref().to_os_string())
+            .collect();
         Bootstrap::run_async(self.into_options(cmd.as_ref().to_os_string(), args)).await
     }
 
-    pub fn run(
+    /// Run `cmd` with `args` inside the virtual filesystem to completion and
+    /// return its exit status.
+    ///
+    /// Main contract: takes already-owned command + args, moving them in
+    /// without copying. For borrowed string-likes use [`Self::run_ref`].
+    pub fn run(self, cmd: OsString, args: Vec<OsString>) -> Result<std::process::ExitStatus> {
+        self.start(cmd, args)?.wait()
+    }
+
+    /// Convenience over [`Self::run`] for borrowed string-likes
+    /// (`impl AsRef<OsStr>`): converts by copying.
+    pub fn run_ref(
         self,
         cmd: impl AsRef<OsStr>,
         args: impl IntoIterator<Item = impl AsRef<OsStr>>,
     ) -> Result<std::process::ExitStatus> {
-        self.start(cmd, args)?.wait()
+        self.start_ref(cmd, args)?.wait()
     }
 
     /// Run `cmd` with `args` inside the virtual filesystem and return its
@@ -472,14 +518,25 @@ impl Mirage {
     /// separately configured `stdin` is left as-is. The captured bytes are
     /// drained concurrently with the hypervisor thread (see [`Child::output`]),
     /// so MB-scale guest output never deadlocks.
-    pub fn output(
+    /// Main contract for [`Self::output_ref`]: takes already-owned command +
+    /// args, moving them in without copying.
+    pub fn output(self, cmd: OsString, args: Vec<OsString>) -> Result<Output> {
+        self.stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .start(cmd, args)?
+            .output()
+    }
+
+    /// Convenience over [`Self::output`] for borrowed string-likes
+    /// (`impl AsRef<OsStr>`): converts by copying.
+    pub fn output_ref(
         self,
         cmd: impl AsRef<OsStr>,
         args: impl IntoIterator<Item = impl AsRef<OsStr>>,
     ) -> Result<Output> {
         self.stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .start(cmd, args)?
+            .start_ref(cmd, args)?
             .output()
     }
 
@@ -499,7 +556,19 @@ impl Mirage {
     /// `commands` is a sequence of `(cmd, args)` pairs; returns one live
     /// [`Child`] per pair, in order, each reporting its own status
     /// independently.
-    pub fn start_many<I, C, A>(self, commands: I) -> Result<Vec<Child>>
+    /// Main contract for [`Self::start_many_ref`]: takes already-owned
+    /// `(cmd, args)` pairs, moving them in without copying.
+    pub fn start_many(self, commands: Vec<(OsString, Vec<OsString>)>) -> Result<Vec<Child>> {
+        let opts = commands
+            .into_iter()
+            .map(|(cmd, args)| self.clone().into_options(cmd, args))
+            .collect();
+        Bootstrap::start_many(opts)
+    }
+
+    /// Convenience over [`Self::start_many`] for borrowed string-likes
+    /// (`(cmd, args)` pairs of `impl AsRef<OsStr>`): converts by copying.
+    pub fn start_many_ref<I, C, A>(self, commands: I) -> Result<Vec<Child>>
     where
         I: IntoIterator<Item = (C, A)>,
         C: AsRef<OsStr>,
@@ -508,7 +577,13 @@ impl Mirage {
     {
         let opts = commands
             .into_iter()
-            .map(|(cmd, args)| self.clone().into_options(cmd.as_ref().to_os_string(), args))
+            .map(|(cmd, args)| {
+                let args = args
+                    .into_iter()
+                    .map(|a| a.as_ref().to_os_string())
+                    .collect();
+                self.clone().into_options(cmd.as_ref().to_os_string(), args)
+            })
             .collect();
         Bootstrap::start_many(opts)
     }
@@ -543,7 +618,7 @@ impl Mirage {
         R: serde::Serialize + serde::de::DeserializeOwned + Send + 'static,
     {
         let exe = env::current_exe().context("failed to locate current_exe")?;
-        let opts = self.into_options(exe.clone().into_os_string(), std::iter::empty::<OsString>());
+        let opts = self.into_options(exe.clone().into_os_string(), Vec::new());
         super::guest::spawn_closure(opts, name, &env)
     }
 
@@ -555,29 +630,35 @@ impl Mirage {
     /// while the guest runs. Collect the result with [`Child::wait`] (blocking)
     /// or [`Child::exit_code`] (non-blocking probe). The duct-style name
     /// mirrors `run` as the non-blocking spawn.
-    pub fn start(
+    /// Main contract for [`Self::start_ref`]: takes already-owned command +
+    /// args, moving them in without copying.
+    pub fn start(self, cmd: OsString, args: Vec<OsString>) -> Result<Child> {
+        Bootstrap::start(self.into_options(cmd, args))
+    }
+
+    /// Convenience over [`Self::start`] for borrowed string-likes
+    /// (`impl AsRef<OsStr>`): converts by copying.
+    pub fn start_ref(
         self,
         cmd: impl AsRef<OsStr>,
         args: impl IntoIterator<Item = impl AsRef<OsStr>>,
     ) -> Result<Child> {
+        let args = args
+            .into_iter()
+            .map(|a| a.as_ref().to_os_string())
+            .collect();
         Bootstrap::start(self.into_options(cmd.as_ref().to_os_string(), args))
     }
 
-    /// Fold the builder into a [`BootstrapOptions`].
-    fn into_options(
-        self,
-        cmd: OsString,
-        args: impl IntoIterator<Item = impl AsRef<OsStr>>,
-    ) -> BootstrapOptions {
+    /// Main contract: folds the builder with already-owned command + args,
+    /// moving them in without copying.
+    fn into_options(self, cmd: OsString, args: Vec<OsString>) -> BootstrapOptions {
         BootstrapOptions {
             mounts: self.mounts,
             work_dir: self.work_dir,
             mkdir: self.mkdir,
             cmd,
-            args: args
-                .into_iter()
-                .map(|a| a.as_ref().to_os_string())
-                .collect(),
+            args,
             keep_env: self.keep_env,
             env_vars: self.env_vars,
             stdin: self.stdin,
@@ -2821,7 +2902,7 @@ mod tests {
 
     #[test]
     fn test_mirage_stdio_defaults_to_inherit() {
-        let opts = Mirage::new().into_options("cmd".into(), std::iter::empty::<&str>());
+        let opts = Mirage::new().into_options(OsString::from("cmd"), Vec::new());
         assert_eq!(opts.stdin, Stdio::Inherit, "stdin defaults to Inherit");
         assert_eq!(opts.stdout, Stdio::Inherit, "stdout defaults to Inherit");
         assert_eq!(opts.stderr, Stdio::Inherit, "stderr defaults to Inherit");
@@ -2839,7 +2920,7 @@ mod tests {
     fn test_mirage_quiet_sets_all_null() {
         let opts = Mirage::new()
             .quiet()
-            .into_options("cmd".into(), std::iter::empty::<&str>());
+            .into_options(OsString::from("cmd"), Vec::new());
         assert_eq!(opts.stdin, Stdio::Null);
         assert_eq!(opts.stdout, Stdio::Null);
         assert_eq!(opts.stderr, Stdio::Null);
@@ -2851,7 +2932,7 @@ mod tests {
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
-            .into_options("cmd".into(), std::iter::empty::<&str>());
+            .into_options(OsString::from("cmd"), Vec::new());
         assert_eq!(opts.stdin, Stdio::Piped);
         assert_eq!(opts.stdout, Stdio::Null);
         assert_eq!(opts.stderr, Stdio::Piped);
@@ -2864,7 +2945,7 @@ mod tests {
             .stdin_fd(7)
             .stdout_fd(8)
             .stderr_fd(9)
-            .into_options("cmd".into(), std::iter::empty::<&str>());
+            .into_options(OsString::from("cmd"), Vec::new());
         // The FD override is recorded even though a Stdio is also set; the
         // override wins at spawn time (see Stdio::action precedence tests).
         assert_eq!(opts.stdin_fd, Some(7));
@@ -2878,7 +2959,7 @@ mod tests {
         let opts = Mirage::new()
             .stdout(Stdio::piped())
             .quiet()
-            .into_options("cmd".into(), std::iter::empty::<&str>());
+            .into_options(OsString::from("cmd"), Vec::new());
         assert_eq!(opts.stdout, Stdio::Null, "quiet() applied last must win");
     }
 
@@ -2887,7 +2968,7 @@ mod tests {
         let opts = Mirage::new()
             .quiet()
             .stdout(Stdio::piped())
-            .into_options("cmd".into(), std::iter::empty::<&str>());
+            .into_options(OsString::from("cmd"), Vec::new());
         assert_eq!(
             opts.stdout,
             Stdio::Piped,

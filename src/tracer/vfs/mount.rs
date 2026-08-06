@@ -69,6 +69,9 @@ pub struct AnchoredPath {
 }
 
 impl AnchoredPath {
+    /// Main contract: takes a host path by value (`PathBuf`/`String` move in;
+    /// `&str`/`&Path` are copied via `Into<PathBuf>`). No `_ref` variant is
+    /// needed — `Into<PathBuf>` already accepts borrowed string-likes.
     pub fn new(path: impl Into<PathBuf>) -> Self {
         Self {
             path: path.into(),
@@ -76,6 +79,7 @@ impl AnchoredPath {
         }
     }
 
+    /// Main contract: takes a host path by value (see [`Self::new`]).
     pub fn with_anchor(path: impl Into<PathBuf>, anchor: Arc<fs::File>) -> Self {
         Self {
             path: path.into(),
@@ -159,13 +163,7 @@ impl From<PathBuf> for AnchoredPath {
 
 impl From<&Path> for AnchoredPath {
     fn from(path: &Path) -> Self {
-        Self::new(path.to_path_buf())
-    }
-}
-
-impl From<String> for AnchoredPath {
-    fn from(path: String) -> Self {
-        Self::new(PathBuf::from(path))
+        Self::new(path)
     }
 }
 

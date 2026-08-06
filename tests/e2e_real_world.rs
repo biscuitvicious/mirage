@@ -23,7 +23,7 @@ fn test_data_processing_pipeline(#[case] gauntlet: Gauntlet) -> Result<()> {
             Ok(write(overlay.upper("data.csv"), rows.join("\n"))?)
         })
         .runner()
-        .sh(
+        .sh_ref(
             r#"
             cd /work
 
@@ -56,7 +56,8 @@ fn test_build_simulation(#[case] gauntlet: Gauntlet) -> Result<()> {
             Ok(())
         })
         .runner()
-        .sh(r#"
+        .sh_ref(
+            r#"
             cd /work
 
             SOURCES=$(find src -name "*.c" | sort)
@@ -87,7 +88,8 @@ fn test_build_simulation(#[case] gauntlet: Gauntlet) -> Result<()> {
             [ "$O_COUNT" = "3" ] || { echo "FAIL: expected 3 .o files, got $O_COUNT"; exit 1; }
 
             echo "Build OK"
-        "#)
+        "#,
+        )
         .ok();
 
     Ok(())
@@ -101,7 +103,7 @@ fn test_tar_roundtrip_analysis(#[case] gauntlet: Gauntlet) -> Result<()> {
             Ok(())
         })
         .runner()
-        .sh(
+        .sh_ref(
             r#"
             cd /work
 
@@ -141,7 +143,8 @@ fn test_shell_scripting_realistic(#[case] gauntlet: Gauntlet) -> Result<()> {
             )?)
         })
         .runner()
-        .sh(r#"
+        .sh_ref(
+            r#"
             cd /work
 
             grep "hello" < input.txt | wc -l > grep_count.txt
@@ -171,7 +174,8 @@ fn test_shell_scripting_realistic(#[case] gauntlet: Gauntlet) -> Result<()> {
             grep -q "subshell" subshell_out.txt || { echo "FAIL: subshell"; exit 1; }
 
             echo "All shell tests passed"
-        "#)
+        "#,
+        )
         .ok();
 
     Ok(())
@@ -185,7 +189,7 @@ fn test_concurrent_process_spawning(#[case] gauntlet: Gauntlet) -> Result<()> {
             Ok(())
         })
         .runner()
-        .sh(
+        .sh_ref(
             r#"
             cd /work
 
@@ -216,7 +220,8 @@ fn test_concurrent_process_spawning(#[case] gauntlet: Gauntlet) -> Result<()> {
 fn test_apk_add_package(#[case] gauntlet: Gauntlet) -> Result<()> {
     gauntlet
         .runner()
-        .sh(r#"
+        .sh_ref(
+            r#"
             apk update
             apk upgrade
 
@@ -225,7 +230,8 @@ fn test_apk_add_package(#[case] gauntlet: Gauntlet) -> Result<()> {
 
             apk add npm
             npm --version
-        "#)
+        "#,
+        )
         .ok()
         .stdout(|o| o.matches(r#"curl [\d.]+"#).matches(r#"\d+\.\d+\.\d+"#));
 
@@ -237,12 +243,14 @@ fn test_apk_add_package(#[case] gauntlet: Gauntlet) -> Result<()> {
 fn test_npm_install_gemini(#[case] gauntlet: Gauntlet) -> Result<()> {
     gauntlet
         .runner()
-        .sh(r#"
+        .sh_ref(
+            r#"
             apk add npm
 
             npm install -g @google/gemini-cli
             echo -n "Gemini Version: " && gemini --version
-        "#)
+        "#,
+        )
         .ok()
         .stdout(|o| o.matches(r#"Gemini Version: 0\.[\d.]+"#));
 
@@ -254,7 +262,8 @@ fn test_npm_install_gemini(#[case] gauntlet: Gauntlet) -> Result<()> {
 fn test_self_hosting_trophy(#[case] gauntlet: Gauntlet) -> Result<()> {
     gauntlet
         .runner()
-        .sh(r#"
+        .sh_ref(
+            r#"
             apk update
             apk add cargo build-base
 
@@ -274,7 +283,8 @@ EOF
             cargo build
 
             ./target/debug/hello-world
-        "#)
+        "#,
+        )
         .ok()
         .stdout(|o| o.matches(r#"Hello from mirage-built rust!"#));
 
@@ -308,7 +318,7 @@ echo "tar_roundtrip: roundtrip OK ($FILES_A files each)"
         .with_tmp_bind_mount("/work", None, |_| Ok(()))
         .with_bind_mount(TAR_GUEST_PATH, alpine_tar, AccessMode::ReadOnly)
         .runner()
-        .sh(&script)
+        .sh_ref(&script)
         .ok();
 
     Ok(())

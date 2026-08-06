@@ -1,6 +1,7 @@
 use std::{
     collections::HashMap,
     env,
+    ffi::{OsStr, OsString},
     fmt::{self, Debug},
     fs::{create_dir_all, read_dir, remove_dir_all, write},
     io::{self, Write},
@@ -413,8 +414,8 @@ pub struct Gauntlet {
     pub mounts: Vec<Mount>,
     pub tmp: GauntletTemp,
     pub env: &'static GauntletEnv,
-    pub envs: HashMap<String, String>,
-    pub workdir: Option<String>,
+    pub envs: HashMap<OsString, OsString>,
+    pub workdir: Option<OsString>,
     pub execution: Execution,
     pub seccomp: bool,
 }
@@ -423,8 +424,8 @@ pub struct Runner {
     pub mounts: Vec<Mount>,
     pub tmp: GauntletTemp,
     pub env: &'static GauntletEnv,
-    pub envs: HashMap<String, String>,
-    pub workdir: Option<String>,
+    pub envs: HashMap<OsString, OsString>,
+    pub workdir: Option<OsString>,
     pub execution: Execution,
     pub seccomp: bool,
 }
@@ -534,10 +535,14 @@ impl Gauntlet {
         self.clone_with(self.mounts.clone())
     }
 
-    pub fn with_workdir(&self, dir: impl Into<String>) -> Self {
+    pub fn with_workdir(&self, dir: impl Into<OsString>) -> Self {
         let mut g = self.clone_with(self.mounts.clone());
         g.workdir = Some(dir.into());
         g
+    }
+
+    pub fn with_workdir_ref(&self, dir: impl AsRef<OsStr>) -> Self {
+        self.with_workdir(dir.as_ref().to_os_string())
     }
 
     fn add_root_jail_system_mounts(&self) -> Vec<Mount> {
@@ -980,12 +985,20 @@ https://dl-cdn.alpinelinux.org/alpine/v3.23/community
 }
 
 impl Runner {
-    pub fn sh(&self, script: impl AsRef<str>) -> Command {
-        Command::sh(self, script)
+    pub fn sh(&self, script: impl Into<OsString>) -> Command {
+        Command::sh(self, script.into())
     }
 
-    pub fn cmd(&self, program: impl AsRef<str>) -> Command {
-        Command::cmd(self, program)
+    pub fn sh_ref(&self, script: impl AsRef<OsStr>) -> Command {
+        Command::sh_ref(self, script)
+    }
+
+    pub fn cmd(&self, program: impl Into<OsString>) -> Command {
+        Command::cmd(self, program.into())
+    }
+
+    pub fn cmd_ref(&self, program: impl AsRef<OsStr>) -> Command {
+        Command::cmd_ref(self, program)
     }
 
     pub fn scout(&self, args: impl IntoArgs) -> Command {
@@ -1132,8 +1145,11 @@ mod tests {
                 args: vec!["-b".into(), "/host:/guest".into()],
                 backend: Execution::Binary,
             },
-            "/bin/sh".to_string(),
-            vec!["-ec".to_string(), "echo hello world".to_string()],
+            OsStr::new("/bin/sh").to_os_string(),
+            vec![
+                OsStr::new("-ec").to_os_string(),
+                OsStr::new("echo hello world").to_os_string(),
+            ],
             status,
             Capture {
                 stdout: OutputInspector::new("OUT", PathBuf::from("/tmp/test.stdout")),
@@ -1182,8 +1198,11 @@ mod tests {
                 args: vec!["-b".into(), "/host:/guest".into()],
                 backend: Execution::Binary,
             },
-            "/bin/sh".to_string(),
-            vec!["-ec".to_string(), "echo hello world".to_string()],
+            OsStr::new("/bin/sh").to_os_string(),
+            vec![
+                OsStr::new("-ec").to_os_string(),
+                OsStr::new("echo hello world").to_os_string(),
+            ],
             status,
             Capture {
                 stdout: OutputInspector::new("OUT", files.stdout_path.clone())
@@ -1363,8 +1382,8 @@ mod tests {
                     args: vec![],
                     backend: Execution::Binary,
                 },
-                "sh".to_string(),
-                vec![],
+                OsStr::new("sh").to_os_string(),
+                Vec::<OsString>::new(),
                 CommandStatus::Exit(0),
                 Capture {
                     stdout: OutputInspector::new(

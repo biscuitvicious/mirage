@@ -1,7 +1,7 @@
 use std::{
     borrow::Cow,
     collections::{HashMap, VecDeque},
-    ffi::OsStr,
+    ffi::{OsStr, OsString},
     fmt::Display,
     fs::{File, OpenOptions},
     io::{self, BufRead, BufReader, Cursor, Write},
@@ -310,7 +310,7 @@ impl<'a> OutputContent<'a> {
 #[derive(Clone, Debug)]
 pub struct Invocation {
     pub bin: PathBuf,
-    pub args: Vec<String>,
+    pub args: Vec<OsString>,
     pub backend: crate::command::Execution,
 }
 
@@ -343,10 +343,10 @@ impl Capture {
 #[derive(Clone, Debug)]
 pub struct Report {
     pub merged_mounts: Vec<Mount>,
-    pub envs: HashMap<String, String>,
+    pub envs: HashMap<OsString, OsString>,
     pub invocation: Invocation,
-    pub program: String,
-    pub program_args: Vec<String>,
+    pub program: OsString,
+    pub program_args: Vec<OsString>,
     pub status: CommandStatus,
     pub capture: Capture,
 }
@@ -368,10 +368,10 @@ impl Display for Report {
 impl Report {
     pub fn new(
         merged_mounts: Vec<Mount>,
-        envs: HashMap<String, String>,
+        envs: HashMap<OsString, OsString>,
         invocation: Invocation,
-        program: String,
-        program_args: Vec<String>,
+        program: OsString,
+        program_args: Vec<OsString>,
         status: CommandStatus,
         capture: Capture,
     ) -> Self {
@@ -397,7 +397,7 @@ impl Report {
 
     fn format_run_sub_cmd(&self) -> String {
         let mut argv = chain(
-            Some(self.program.clone()),
+            Some(self.program.to_string_lossy().into_owned()),
             self.program_args
                 .iter()
                 .map(quote_shell_arg_lossy)
@@ -425,7 +425,7 @@ impl Report {
         let formatted_envs = self
             .envs
             .iter()
-            .map(|(k, v)| format!("{}={}", k, quote_shell_arg_lossy(v)))
+            .map(|(k, v)| format!("{}={}", k.to_string_lossy(), quote_shell_arg_lossy(v)))
             .collect::<Vec<_>>()
             .join(" ");
 

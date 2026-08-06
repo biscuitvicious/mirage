@@ -137,7 +137,7 @@ fn test_io_loop_read_close_async(#[case] gauntlet: Gauntlet) -> Result<()> {
         .mounts(mounts)
         .seccomp(gauntlet.seccomp);
     let iterations = if gauntlet.seccomp { 500 } else { 50 };
-    let status = block_on(mirage.clone().run_async(
+    let status = block_on(mirage.clone().run_async_ref(
         scout.guest_cmd.to_string_lossy().into_owned(),
         [
             "io_loop",
@@ -147,7 +147,7 @@ fn test_io_loop_read_close_async(#[case] gauntlet: Gauntlet) -> Result<()> {
         ],
     ))?;
     assert_eq!(status.code(), Some(0));
-    let status = mirage.run(
+    let status = mirage.run_ref(
         scout.guest_cmd.to_string_lossy().into_owned(),
         [
             "io_loop",
@@ -175,7 +175,7 @@ fn test_mixed_io_and_nop_async(#[case] gauntlet: Gauntlet) -> Result<()> {
     let mirage = mirage::Mirage::new()
         .mounts(mounts)
         .seccomp(gauntlet.seccomp);
-    let status = block_on(mirage.run_async(
+    let status = block_on(mirage.run_async_ref(
         scout.guest_cmd.to_string_lossy().into_owned(),
         [
             "-r",
@@ -227,7 +227,7 @@ echo "tar_stress: $N parallel roundtrips OK ($FILES_A files each)" >&2
     let mirage = mirage::Mirage::new()
         .mounts(mounts)
         .seccomp(gauntlet.seccomp);
-    let status = block_on(mirage.run_async(
+    let status = block_on(mirage.run_async_ref(
         scout.guest_cmd.to_string_lossy().into_owned(),
         ["-t", "2", "-s", &script],
     ))?;
@@ -265,7 +265,7 @@ fn test_many_guests_one_loop_vs_threads(#[case] gauntlet: Gauntlet) -> Result<()
     let t0 = std::time::Instant::now();
     let children = mirage
         .clone()
-        .start_many(vec![(cmd.clone(), args.to_vec()); N])?;
+        .start_many_ref(vec![(cmd.clone(), args.to_vec()); N])?;
     for child in children {
         child.wait()?;
     }
@@ -278,7 +278,7 @@ fn test_many_guests_one_loop_vs_threads(#[case] gauntlet: Gauntlet) -> Result<()
         .map(|_| {
             let m = mirage.clone();
             let c = cmd.clone();
-            std::thread::spawn(move || m.run(c, args.to_vec()))
+            std::thread::spawn(move || m.run_ref(c, args.to_vec()))
         })
         .collect();
     for h in handles {
