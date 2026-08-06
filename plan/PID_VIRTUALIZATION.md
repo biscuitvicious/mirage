@@ -41,6 +41,8 @@ Specifying `--rootfs` automatically mounts key kernel filesystems and virtual de
 #### C. Implicit Namespace Promotion
 Using `--rootfs` implicitly enables `--init`. Because the user has explicitly requested to pivot the entire process view to a custom guest distribution root, Mirage automatically activates the PID, signal, and `/proc` compatibility layers to ensure standard distribution utilities execute cleanly.
 
+> **Environment note:** once `keep_env` defaults to on (see `TODO.md`), container/jail invocation via `--rootfs`/`--init` must do the **opposite** — start with a **clean** environment (only a default `PATH`), because a container must not inherit the host's environment. The container macro should explicitly opt out (e.g. pass the clean-env flag) rather than rely on the inherit-by-default behavior.
+
 ## 2. Executive Summary
 
 When running in **Init Mode** (triggered by `--init` or `--rootfs`), Mirage's long-term goal is to let users "boot" into a guest Linux distribution (Alpine, CoreOS, etc.) on Android without root — the same use-case `proot` serves today, but with a mount-stack filesystem model instead of chroot. For this to work transparently in this mode, the guest OS must see a coherent process tree where `getpid()` returns a stable virtual PID, signals reach the right process, `waitpid()` reports the right child, and `/proc` reflects the guest's view of the world.
