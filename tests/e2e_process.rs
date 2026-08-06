@@ -84,7 +84,7 @@ fn test_stdio_piped_stdout_kept_open(#[case] gauntlet: Gauntlet) -> Result<()> {
     }
     let status = gauntlet
         .runner()
-        .sh("printf 'hello stdout' && exit 7")
+        .sh_ref("printf 'hello stdout' && exit 7")
         .start()? // stdout/stderr are Piped by default
         .wait()?;
     assert_eq!(
@@ -105,7 +105,7 @@ fn test_stdio_piped_stderr_kept_open(#[case] gauntlet: Gauntlet) -> Result<()> {
     }
     let status = gauntlet
         .runner()
-        .sh("echo 'hello stderr' >&2 && exit 6")
+        .sh_ref("echo 'hello stderr' >&2 && exit 6")
         .start()?
         .wait()?;
     assert_eq!(
@@ -127,7 +127,7 @@ fn test_stdio_piped_stdin_held_open(#[case] gauntlet: Gauntlet) -> Result<()> {
     }
     let status = gauntlet
         .runner()
-        .sh("exit 0")
+        .sh_ref("exit 0")
         .stdin(Stdio::piped())
         .start()?
         .wait()?;
@@ -146,7 +146,7 @@ fn test_stdio_piped_stdout_cat_bound_file(#[case] gauntlet: Gauntlet) -> Result<
         fs::write(host.join("data.txt"), "payload line\n")?;
         Ok(())
     });
-    let out = gauntlet.runner().sh("cat /work/data.txt").output()?;
+    let out = gauntlet.runner().sh_ref("cat /work/data.txt").output()?;
     assert_eq!(out.stdout, b"payload line\n");
     assert_eq!(out.status.code(), Some(0));
     Ok(())
@@ -162,7 +162,7 @@ fn test_stdio_null_swallows_large_output(#[case] gauntlet: Gauntlet) -> Result<(
     }
     let status = gauntlet
         .runner()
-        .sh("dd if=/dev/zero bs=4096 count=32 2>/dev/null")
+        .sh_ref("dd if=/dev/zero bs=4096 count=32 2>/dev/null")
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .start()?
@@ -179,7 +179,7 @@ fn test_stdio_null_stderr_keeps_exit_code(#[case] gauntlet: Gauntlet) -> Result<
     }
     let status = gauntlet
         .runner()
-        .sh("echo to-stderr >&2 && exit 3")
+        .sh_ref("echo to-stderr >&2 && exit 3")
         .stderr(Stdio::null())
         .start()?
         .wait()?;
@@ -195,7 +195,7 @@ fn test_stdio_quiet_is_all_null(#[case] gauntlet: Gauntlet) -> Result<()> {
     }
     let status = gauntlet
         .runner()
-        .sh("echo loud >&2; echo also-loud; exit 4")
+        .sh_ref("echo loud >&2; echo also-loud; exit 4")
         .quiet()
         .start()?
         .wait()?;
@@ -211,7 +211,7 @@ fn test_stdio_null_stdin_reads_eof(#[case] gauntlet: Gauntlet) -> Result<()> {
     }
     let status = gauntlet
         .runner()
-        .sh("if read line; then exit 1; else exit 0; fi")
+        .sh_ref("if read line; then exit 1; else exit 0; fi")
         .stdin(Stdio::null())
         .start()?
         .wait()?;
@@ -228,7 +228,7 @@ fn test_stdio_all_piped_together(#[case] gauntlet: Gauntlet) -> Result<()> {
     }
     let status = gauntlet
         .runner()
-        .sh("echo out; echo err >&2; exit 5")
+        .sh_ref("echo out; echo err >&2; exit 5")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -254,7 +254,7 @@ fn test_stdio_fd_override_stdout_bytes(#[case] gauntlet: Gauntlet) -> Result<()>
     let rx = drain_pipe(read_end);
     let child = gauntlet
         .runner()
-        .sh("printf 'exact stdout payload\\n'")
+        .sh_ref("printf 'exact stdout payload\\n'")
         .stdout_fd(write_end)
         .start()?;
     let status = child.wait()?;
@@ -285,7 +285,7 @@ fn test_stdio_fd_override_stdin_bytes(#[case] gauntlet: Gauntlet) -> Result<()> 
     }
     let status = gauntlet
         .runner()
-        .sh("IFS= read -r line && [ \"$line\" = \"hello-stdin\" ]")
+        .sh_ref("IFS= read -r line && [ \"$line\" = \"hello-stdin\" ]")
         .stdin_fd(read_end)
         .start()?
         .wait()?;
@@ -310,7 +310,7 @@ fn test_stdio_fd_override_wins_over_piped(#[case] gauntlet: Gauntlet) -> Result<
     let rx = drain_pipe(read_end);
     let child = gauntlet
         .runner()
-        .sh("printf 'via-override\\n'")
+        .sh_ref("printf 'via-override\\n'")
         .stdout(Stdio::piped())
         .stdout_fd(write_end)
         .start()?;
@@ -333,7 +333,7 @@ fn test_child_wait_returns_status(#[case] gauntlet: Gauntlet) -> Result<()> {
     if !gauntlet.is_library() {
         return Ok(());
     }
-    let status = gauntlet.runner().sh("exit 7").start()?.wait()?;
+    let status = gauntlet.runner().sh_ref("exit 7").start()?.wait()?;
     assert_eq!(status.code(), Some(7));
     Ok(())
 }
@@ -348,7 +348,7 @@ fn test_child_piped_stdout_byte_readback(#[case] gauntlet: Gauntlet) -> Result<(
     use std::io::Read;
     let mut child = gauntlet
         .runner()
-        .sh("printf 'hello from guest\\n'")
+        .sh_ref("printf 'hello from guest\\n'")
         .start()?;
     let mut out = File::from(child.stdout.take().expect("stdout end must be present"));
     let mut bytes = Vec::new();
@@ -370,7 +370,7 @@ fn test_child_piped_stdin_feed_and_eof(#[case] gauntlet: Gauntlet) -> Result<()>
     use std::io::Write;
     let mut child = gauntlet
         .runner()
-        .sh("IFS= read -r line && test \"$line\" = fed-from-parent")
+        .sh_ref("IFS= read -r line && test \"$line\" = fed-from-parent")
         .stdin(Stdio::piped())
         .start()?;
     let mut stdin = File::from(child.stdin.take().expect("stdin end must be present"));
@@ -393,7 +393,7 @@ fn test_child_exit_code_none_while_running_then_some(#[case] gauntlet: Gauntlet)
     if !gauntlet.is_library() {
         return Ok(());
     }
-    let mut child = gauntlet.runner().sh("sleep 1; exit 3").start()?;
+    let mut child = gauntlet.runner().sh_ref("sleep 1; exit 3").start()?;
     // Must still be running immediately after start() returns.
     assert_eq!(child.exit_code(), None, "guest still running");
     // Block until it finishes (bounded) and assert the probe flips.
@@ -424,7 +424,7 @@ fn test_child_dropping_handle_does_not_kill_guest(#[case] gauntlet: Gauntlet) ->
     let gauntlet = gauntlet.with_tmp_bind_mount("/work", AccessMode::ReadWrite, |_| Ok(()));
     let _child = gauntlet
         .runner()
-        .sh("sleep 0.5 && touch /work/done.txt")
+        .sh_ref("sleep 0.5 && touch /work/done.txt")
         .start()?;
     drop(_child); // must not kill the guest
 
@@ -451,7 +451,7 @@ fn test_output_captures_stdout_stderr_and_status(#[case] gauntlet: Gauntlet) -> 
     }
     let out = gauntlet
         .runner()
-        .sh("printf 'out-1\\n'; printf 'err-1\\n' >&2; exit 5")
+        .sh_ref("printf 'out-1\\n'; printf 'err-1\\n' >&2; exit 5")
         .output()?;
     assert_eq!(out.stdout, b"out-1\n");
     assert_eq!(out.stderr, b"err-1\n");
@@ -468,7 +468,7 @@ fn test_output_mb_scale_no_deadlock(#[case] gauntlet: Gauntlet) -> Result<()> {
     }
     let out = gauntlet
         .runner()
-        .sh("head -c 2000000 /dev/zero | tr '\\0' x")
+        .sh_ref("head -c 2000000 /dev/zero | tr '\\0' x")
         .output()?;
     assert_eq!(out.stdout.len(), 2_000_000);
     assert!(out.stdout.iter().all(|&b| b == b'x'));
@@ -487,7 +487,7 @@ fn test_output_fails_fast_non_piped(#[case] gauntlet: Gauntlet) -> Result<()> {
     // Neither stream piped → the stdout guard fires.
     let child = gauntlet
         .runner()
-        .sh("true")
+        .sh_ref("true")
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .start()?;
@@ -495,7 +495,11 @@ fn test_output_fails_fast_non_piped(#[case] gauntlet: Gauntlet) -> Result<()> {
     assert!(err.contains("stdout"), "unexpected error: {err}");
 
     // With only stdout piped (the default), the missing stderr is the offender.
-    let child = gauntlet.runner().sh("true").stderr(Stdio::null()).start()?;
+    let child = gauntlet
+        .runner()
+        .sh_ref("true")
+        .stderr(Stdio::null())
+        .start()?;
     let err = child.output().unwrap_err().to_string();
     assert!(err.contains("stderr"), "unexpected error: {err}");
     Ok(())
@@ -510,7 +514,7 @@ fn test_stream_output_chunks_and_exit_code(#[case] gauntlet: Gauntlet) -> Result
     }
     let mut streams = gauntlet
         .runner()
-        .sh("printf 'aaa'; sleep 1; printf 'bbb'")
+        .sh_ref("printf 'aaa'; sleep 1; printf 'bbb'")
         .start()?
         .stream_output()?;
     let rx = streams.stdout.take().expect("stdout receiver");
@@ -542,7 +546,7 @@ fn test_stream_lines_incremental_partial_and_tail(#[case] gauntlet: Gauntlet) ->
     }
     let mut streams = gauntlet
         .runner()
-        .sh("printf 'loading'; sleep 1; printf ' done\\nsecond\\n'; sleep 1; printf 'tail'")
+        .sh_ref("printf 'loading'; sleep 1; printf ' done\\nsecond\\n'; sleep 1; printf 'tail'")
         .start()?
         .stream_lines()?;
     let mut reader = streams.stdout.take().expect("stdout reader");
@@ -582,7 +586,7 @@ fn test_stream_lines_next_line_folds_tail(#[case] gauntlet: Gauntlet) -> Result<
     }
     let mut streams = gauntlet
         .runner()
-        .sh("printf 'one\\ntwo\\nunterminated'")
+        .sh_ref("printf 'one\\ntwo\\nunterminated'")
         .start()?
         .stream_lines()?;
     let mut reader = streams.stdout.take().expect("stdout reader");
@@ -610,8 +614,8 @@ fn run_pipeline(
     use std::io::Read;
     let mut pipe = gauntlet
         .runner()
-        .cmd(left.0)
-        .pipe(gauntlet.runner().cmd(right.0))
+        .cmd_ref(left.0)
+        .pipe(gauntlet.runner().cmd_ref(right.0))
         .start(left.0, left.1.to_vec(), right.0, right.1.to_vec())?;
     let mut out = File::from(
         pipe.right
@@ -712,9 +716,9 @@ fn test_start_many_concurrent_statuses(#[case] gauntlet: Gauntlet) -> Result<()>
         return Ok(());
     }
     let commands: Vec<Command> = (10..18)
-        .map(|n| gauntlet.runner().sh(format!("exit {n}")))
+        .map(|n| gauntlet.runner().sh_ref(format!("exit {n}")))
         .collect();
-    let children = gauntlet.runner().cmd("/bin/sh").start_many(commands)?;
+    let children = gauntlet.runner().cmd_ref("/bin/sh").start_many(commands)?;
     assert_eq!(children.len(), 8, "one child per command");
     for (n, child) in children.into_iter().enumerate() {
         let status = child.wait()?;
@@ -734,13 +738,13 @@ fn test_start_many_stream_output_loop_pipes(#[case] gauntlet: Gauntlet) -> Resul
     // Guests stay alive while the streams register (a too-quick guest can
     // finish the whole loop before stream_output() wires its pipe).
     let commands = vec![
-        gauntlet.runner().sh("printf 'guest-a\\n'; sleep 2"),
+        gauntlet.runner().sh_ref("printf 'guest-a\\n'; sleep 2"),
         gauntlet
             .runner()
-            .sh("printf 'guest-b\\n'; sleep 2; printf 'guest-b2\\n'"),
-        gauntlet.runner().sh("printf 'guest-c\\n'; sleep 2"),
+            .sh_ref("printf 'guest-b\\n'; sleep 2; printf 'guest-b2\\n'"),
+        gauntlet.runner().sh_ref("printf 'guest-c\\n'; sleep 2"),
     ];
-    let children = gauntlet.runner().cmd("/bin/sh").start_many(commands)?;
+    let children = gauntlet.runner().cmd_ref("/bin/sh").start_many(commands)?;
     // Register every stream first, then drain.
     let streams: Vec<_> = children
         .into_iter()
@@ -775,12 +779,12 @@ fn test_start_many_mb_output_no_deadlock(#[case] gauntlet: Gauntlet) -> Result<(
     let commands = vec![
         gauntlet
             .runner()
-            .sh("sleep 1; head -c 1000000 /dev/zero | tr '\\0' x"),
+            .sh_ref("sleep 1; head -c 1000000 /dev/zero | tr '\\0' x"),
         gauntlet
             .runner()
-            .sh("sleep 1; head -c 1000000 /dev/zero | tr '\\0' y"),
+            .sh_ref("sleep 1; head -c 1000000 /dev/zero | tr '\\0' y"),
     ];
-    let children = gauntlet.runner().cmd("/bin/sh").start_many(commands)?;
+    let children = gauntlet.runner().cmd_ref("/bin/sh").start_many(commands)?;
     // Register every stream first, then drain.
     let streams: Vec<_> = children
         .into_iter()
@@ -804,14 +808,19 @@ fn test_start_many_mb_output_no_deadlock(#[case] gauntlet: Gauntlet) -> Result<(
 /// (they are stopped at the execve barrier) and fails `start_many` cleanly.
 #[apply(gauntlet_test)]
 fn test_start_many_fails_cleanly_on_bad_command(#[case] gauntlet: Gauntlet) -> Result<()> {
+    use std::ffi::OsStr;
+
     if !gauntlet.is_library() {
         return Ok(());
     }
-    let commands = vec![
-        gauntlet.runner().cmd("/bin/true"),
-        gauntlet.runner().cmd("/nonexistent-binary-xyz"),
-    ];
-    let err = gauntlet.runner().cmd("/bin/sh").start_many(commands);
+    // Probe through the raw mirage API (anyhow::Result): the gauntlet
+    // Command's `map_err(Into::into)` converts the error into `TestError`,
+    // which marks the current temp as failed — an *expected* error would
+    // preserve the temp dir and pollute the log even though the case passes.
+    let err: anyhow::Result<Vec<mirage::Child>> = case_mirage(&gauntlet).start_many_ref(vec![
+        ("/bin/true", Vec::<&OsStr>::new()),
+        ("/nonexistent-binary-xyz", Vec::<&OsStr>::new()),
+    ]);
     assert!(err.is_err(), "start_many must fail on a bad command");
     Ok(())
 }
@@ -863,6 +872,43 @@ mirage::register_guest_entry!("print_entry", |env: String| -> anyhow::Result<Str
 mirage::register_guest_entry!("panic_entry", |_env: ()| -> anyhow::Result<()> {
     panic!("boom from inside the VFS");
 });
+
+mirage::register_guest_entry!("abort_entry", |_env: ()| -> anyhow::Result<()> {
+    std::process::abort();
+    #[allow(unreachable_code)]
+    Ok(())
+});
+
+// std::thread semantics: an uncaught panic on a spawned thread runs the
+// panic hook (message → the guest's stderr) and then the *thread* exits —
+// the guest process lives on (the entry does not join, so it cannot see the
+// panic; that is the caller's choice, exactly like `std::thread::spawn`).
+mirage::register_guest_entry!(
+    "spawned_thread_panic_unjoined_entry",
+    |_env: ()| -> anyhow::Result<()> {
+        std::thread::spawn(|| {
+            panic!("boom from a spawned thread");
+        });
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        Ok(())
+    }
+);
+
+// The closure *joins* the panicking thread and propagates the payload with
+// `resume_unwind` — the panic then surfaces through the result envelope, the
+// same way `handle.join().unwrap()` would propagate in std.
+mirage::register_guest_entry!(
+    "spawned_thread_joined_panic_entry",
+    |_env: ()| -> anyhow::Result<()> {
+        let handle = std::thread::spawn(|| {
+            panic!("boom from a spawned thread");
+        });
+        match handle.join() {
+            Ok(()) => Ok(()),
+            Err(payload) => std::panic::resume_unwind(payload),
+        }
+    }
+);
 
 /// Build a `Mirage` from the gauntlet case's mounts + seccomp, for the
 /// in-process closure API.
@@ -935,9 +981,75 @@ fn test_guest_closure_panic_surfaces_error(#[case] gauntlet: Gauntlet) -> Result
     if !gauntlet.is_library() {
         return Ok(());
     }
-    let err = case_mirage(&gauntlet).run_in_guest::<(), ()>("panic_entry", ());
+    // The entry panics on the *main* thread: dispatch's catch_unwind contains
+    // it and `join` surfaces the message via the envelope. Pipe stderr so the
+    // default hook's printout (which also runs for caught panics) stays out
+    // of the test log.
+    let err = case_mirage(&gauntlet)
+        .stderr(Stdio::piped())
+        .run_in_guest::<(), ()>("panic_entry", ());
     let msg = err.unwrap_err().to_string();
     assert!(msg.contains("boom"), "unexpected error: {msg}");
+    Ok(())
+}
+
+/// A direct `abort()` from the entry: the guest dies by SIGABRT and `join`
+/// reports the signal death (no envelope for a process death).
+#[apply(gauntlet_test)]
+fn test_guest_closure_direct_abort(#[case] gauntlet: Gauntlet) -> Result<()> {
+    if !gauntlet.is_library() {
+        return Ok(());
+    }
+    let err = case_mirage(&gauntlet).run_in_guest::<(), ()>("abort_entry", ());
+    let msg = err.unwrap_err().to_string();
+    assert!(msg.contains("SIGABRT"), "expected SIGABRT, got: {msg}");
+    Ok(())
+}
+
+/// std::thread semantics for an uncaught panic on a spawned thread the entry
+/// does **not** join: the default hook prints the message to the guest's
+/// stderr and the *thread* exits — the guest process lives on, so `join`
+/// returns Ok. The embedder chooses detection via the closure, exactly like
+/// `std::thread::spawn`.
+#[apply(gauntlet_test)]
+fn test_guest_closure_spawned_thread_panic_guest_survives(
+    #[case] gauntlet: Gauntlet,
+) -> Result<()> {
+    if !gauntlet.is_library() {
+        return Ok(());
+    }
+    use std::io::Read;
+    let mut task = case_mirage(&gauntlet)
+        .stderr(Stdio::piped())
+        .spawn_in_guest::<(), ()>("spawned_thread_panic_unjoined_entry", ())?;
+    let mut err = File::from(task.child.stderr.take().expect("stderr piped"));
+    let mut bytes = Vec::new();
+    err.read_to_end(&mut bytes).unwrap();
+    task.join()?; // the guest survives the spawned thread's panic
+    assert!(
+        String::from_utf8_lossy(&bytes).contains("boom from a spawned thread"),
+        "panic message missing from guest stderr: {}",
+        String::from_utf8_lossy(&bytes)
+    );
+    Ok(())
+}
+
+/// The closure joins the panicking thread and propagates the payload with
+/// `resume_unwind` — the panic surfaces through the result envelope, the
+/// same way `handle.join().unwrap()` propagates in std.
+#[apply(gauntlet_test)]
+fn test_guest_closure_spawned_thread_panic_propagates(#[case] gauntlet: Gauntlet) -> Result<()> {
+    if !gauntlet.is_library() {
+        return Ok(());
+    }
+    let err = case_mirage(&gauntlet)
+        .stderr(Stdio::piped())
+        .run_in_guest::<(), ()>("spawned_thread_joined_panic_entry", ());
+    let msg = err.unwrap_err().to_string();
+    assert!(
+        msg.contains("boom from a spawned thread"),
+        "unexpected error: {msg}"
+    );
     Ok(())
 }
 
@@ -1014,10 +1126,10 @@ fn test_run_async_exit_status(#[case] gauntlet: Gauntlet) -> Result<()> {
     if !gauntlet.is_library() {
         return Ok(());
     }
-    let status = block_on(case_mirage(&gauntlet).run_async("/bin/sh", ["-c", "exit 7"]))?;
+    let status = block_on(case_mirage(&gauntlet).run_async_ref("/bin/sh", ["-c", "exit 7"]))?;
     assert_eq!(status.code(), Some(7));
     // Same command via `run` (the blocking loop) for parity.
-    let status = case_mirage(&gauntlet).run("/bin/sh", ["-c", "exit 7"])?;
+    let status = case_mirage(&gauntlet).run_ref("/bin/sh", ["-c", "exit 7"])?;
     assert_eq!(status.code(), Some(7));
     Ok(())
 }

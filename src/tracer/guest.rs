@@ -51,7 +51,9 @@ use std::{
     os::unix::{
         ffi::OsStrExt,
         io::{AsRawFd, FromRawFd, OwnedFd, RawFd},
+        process::ExitStatusExt,
     },
+    panic::{self, AssertUnwindSafe},
     path::PathBuf,
     sync::{LazyLock, Mutex, OnceLock},
 };
@@ -361,6 +363,12 @@ fn read_u8(data: &[u8], cursor: &mut usize) -> Result<u8> {
 /// `Result<R, String>` is written to the result memfd; `_exit(0)` on success,
 /// `_exit(1)` on failure (so `wait()` always works).
 pub(crate) fn dispatch_closure(payload: ClosurePayload) {
+    // std::thread semantics for uncaught panics: the default panic hook prints
+    // the message to the guest's stderr, then a panic that escapes the dispatch
+    // path (e.g. on a spawned thread) aborts the whole guest with SIGABRT —
+    // there is no fabricated envelope for a process death; `join` reports the
+    // signal (see `GuestTask::join`). The main entry is the only contained
+    // region (`catch_unwind` below surfaces its panics via the envelope).
     unsafe {
         libc::fcntl(payload.write_error_fd, libc::F_SETFD, libc::FD_CLOEXEC);
     }
@@ -422,29 +430,28 @@ pub(crate) fn dispatch_closure(payload: ClosurePayload) {
             .copied()
             .ok_or_else(|| anyhow!("no in-guest entry {:?} registered", payload.name))?;
 
-        let envelope: Vec<u8> =
-            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| call(&env_bytes))) {
-                Ok(Ok(bytes)) => bytes,
-                Ok(Err(e)) => {
-                    // Adapter-level failure (env decode): write an Err envelope so
-                    // the parent still surfaces a typed error.
-                    serde_json::to_vec(&Err::<serde_json::Value, String>(e))
-                        .map_err(|e| anyhow!("serialize error envelope: {e}"))?
-                }
-                Err(panic) => {
-                    // A panic inside the entry must not abort the guest silently:
-                    // surface it as an Err envelope.
-                    let msg = panic
-                        .downcast_ref::<&str>()
-                        .map(|s| s.to_string())
-                        .or_else(|| panic.downcast_ref::<String>().cloned())
-                        .unwrap_or_else(|| "entry panicked".to_string());
-                    serde_json::to_vec(&Err::<serde_json::Value, String>(format!(
-                        "in-guest entry panicked: {msg}"
-                    )))
-                    .map_err(|e| anyhow!("serialize panic envelope: {e}"))?
-                }
-            };
+        let envelope: Vec<u8> = match panic::catch_unwind(AssertUnwindSafe(|| call(&env_bytes))) {
+            Ok(Ok(bytes)) => bytes,
+            Ok(Err(e)) => {
+                // Adapter-level failure (env decode): write an Err envelope so
+                // the parent still surfaces a typed error.
+                serde_json::to_vec(&Err::<serde_json::Value, String>(e))
+                    .map_err(|e| anyhow!("serialize error envelope: {e}"))?
+            }
+            Err(panic) => {
+                // A panic inside the entry must not abort the guest silently:
+                // surface it as an Err envelope.
+                let msg = panic
+                    .downcast_ref::<&str>()
+                    .map(|s| s.to_string())
+                    .or_else(|| panic.downcast_ref::<String>().cloned())
+                    .unwrap_or_else(|| "entry panicked".to_string());
+                serde_json::to_vec(&Err::<serde_json::Value, String>(format!(
+                    "in-guest entry panicked: {msg}"
+                )))
+                .map_err(|e| anyhow!("serialize panic envelope: {e}"))?
+            }
+        };
 
         // Write the result (overwriting whatever the memfd held).
         unsafe { libc::lseek(payload.result_fd, 0, libc::SEEK_SET) };
@@ -499,7 +506,20 @@ impl<R: serde::de::DeserializeOwned> GuestTask<R> {
     pub fn join(self) -> Result<R> {
         // The exit status is only the success/failure byte; the real payload
         // is the result memfd. Wait first so the memfd is fully written.
-        self.child.wait()?;
+        let status = self.child.wait()?;
+        // std::thread semantics: an uncaught panic on a spawned thread aborts
+        // the guest (SIGABRT) after the default hook prints to the guest's
+        // stderr — there is no envelope for a process death. Report the signal
+        // instead of failing on the empty memfd decode.
+        if let Some(sig) = status.signal() {
+            let name = nix::sys::signal::Signal::try_from(sig)
+                .map(|s| format!("{s}"))
+                .unwrap_or_else(|_| format!("signal {sig}"));
+            return Err(anyhow!(
+                "guest was killed by {name} before writing a result — \
+                 an uncaught panic (see the guest's stderr) or a crash"
+            ));
+        }
         let bytes = {
             unsafe { libc::lseek(self.result_fd.as_raw_fd(), 0, libc::SEEK_SET) };
             read_fd_to_end(self.result_fd.as_raw_fd())?
