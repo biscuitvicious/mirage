@@ -16,7 +16,7 @@
 //! non-capturing entry** whose state is an explicit `Serialize` environment:
 //!
 //! ```ignore
-//! mirage::register_guest_entry!("double", |env: DoubleEnv| -> Result<DoubleOut> {
+//! mirage::register_guest_entrypoint!("double", |env: DoubleEnv| -> Result<DoubleOut> {
 //!     Ok(DoubleOut { value: env.value * 2 })
 //! });
 //!
@@ -25,8 +25,8 @@
 //!
 //! # How it works
 //!
-//! * **Registry.** `register_guest_entry!` places a `LazyLock<GuestEntry>` in
-//!   the `mirage_entries` linker section (the linkme pattern); `build_registry`
+//! * **Registry.** `register_guest_entrypoint!` places a `LazyLock<GuestEntrypoint>` in
+//!   the `mirage_entrypoints` linker section (the linkme pattern); `build_registry`
 //!   scans the section (via the linker's `__start_`/`__stop_` symbols) and is
 //!   idempotent, so constructor ordering is never load-bearing — the trampoline
 //!   in the child calls it before any lookup.
@@ -107,7 +107,7 @@ impl serde::Serialize for InheritedFd {
 
 impl<'de> serde::Deserialize<'de> for InheritedFd {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        let fd = i32::deserialize(d)?;
+        let fd = <i32 as serde::Deserialize>::deserialize(d)?;
         // Child-side validation, both halves required:
         // (a) the fd number is in the inherited set announced by the parent
         //     (a closed-and-reused number is NOT — it would collide with an
@@ -139,9 +139,9 @@ pub(crate) type ErasedCall = &'static (dyn Fn(&[u8]) -> Result<Vec<u8>, String> 
 /// A registered in-guest entry: a non-capturing closure coerced to a `fn`
 /// pointer (a plain data symbol present identically in the parent and any
 /// re-exec'd child) plus its type-erased adapter. Entries live in the
-/// `mirage_entries` linker section as `LazyLock`s, so registration needs no
+/// `mirage_entrypoints` linker section as `LazyLock`s, so registration needs no
 /// constructor ordering.
-pub struct GuestEntry {
+pub struct GuestEntrypoint {
     pub(crate) name: &'static str,
     /// `call(env_bytes)` → serialized `Result<R, String>` bytes (the adapter
     /// bakes the entry's `E`/`R` types in). A leaked `'static` trait object —
@@ -150,60 +150,286 @@ pub struct GuestEntry {
     pub(crate) call: ErasedCall,
 }
 
-impl GuestEntry {
-    /// Entry constructor used by `register_guest_entry!` (the only intended
+impl GuestEntrypoint {
+    /// Entry constructor used by `register_guest_entrypoint!` (the only intended
     /// caller).
     pub fn new(name: &'static str, call: ErasedCall) -> Self {
         Self { name, call }
     }
 }
 
-/// Type-erasure bridge used by `register_guest_entry!`: `f` (a coerced
+/// Type-erasure bridge used by `register_guest_entrypoint!`: `f` (a coerced
 /// non-capturing closure) becomes the entry's erased callable. `Box::leak` is
 /// fine here — entries are process-lifetime.
-pub fn adapter<E, R>(f: fn(E) -> Result<R>) -> ErasedCall
+pub fn adapter<E, R, Err>(f: fn(E) -> Result<R, Err>) -> ErasedCall
 where
-    E: serde::de::DeserializeOwned + 'static,
-    R: serde::Serialize + 'static,
+    E: GuestSerialize,
+    R: GuestSerialize,
+    Err: GuestSerialize,
 {
     Box::leak(Box::new(
-        move |env_bytes: &[u8]| -> Result<Vec<u8>, String> {
-            let env: E = serde_json::from_slice(env_bytes).map_err(|e| e.to_string())?;
-            let result: Result<R, String> = f(env).map_err(|e| format!("{e:?}"));
-            serde_json::to_vec(&result).map_err(|e| e.to_string())
+        move |payload_bytes: &[u8]| -> Result<Vec<u8>, String> {
+            let payload: E = E::deserialize(payload_bytes)?;
+            match f(payload) {
+                Ok(value) => Ok(envelope_ok(&value.serialize()?)),
+                Err(e) => Ok(envelope_err_typed(&e.serialize()?)),
+            }
         },
     ))
 }
 
-/// Registers a non-capturing closure as an in-guest entry.
+/// Registers a non-capturing closure as an in-guest entrypoint.
 ///
 /// The closure must be fully type-annotated (`|env: E| -> Result<R>`) and must
 /// not capture anything; it coerces to a `fn(E) -> Result<R>` and is stored in
-/// the `mirage_entries` linker section, so it exists identically in the
+/// the `mirage_entrypoints` linker section, so it exists identically in the
 /// embedder and any re-exec'd child. `E: DeserializeOwned`, `R: Serialize`.
 ///
+/// The return type of an in-guest entry: `GuestResult<R, E>` is a plain
+/// `Result<R, E>` whose `R` and `E` are [`GuestSerialize`] — the payload and
+/// the (typed) error. Named like `io::Result`/`anyhow::Result` so the entry
+/// signature self-documents; the `register_guest_entrypoint!` function form matches
+/// on it.
+pub type GuestResult<R, E> = std::result::Result<R, E>;
+
+/// The serialization contract for values crossing the in-guest boundary:
+/// the entry's input **payload** and its returned **result** both travel as
+/// bytes through the memfd envelope. The trait is mechanism-agnostic —
+/// `serialize`/`deserialize` are the whole contract, so a different encoding
+/// (bincode, postcard, a packed binary layout, …) is an ordinary trait
+/// implementation. The blanket impl below provides the default serde_json
+/// mechanism for every `Serialize + DeserializeOwned + Send` type, which
+/// covers macro-generated payloads, literal-form user structs, and result
+/// types without ceremony.
+pub trait GuestSerialize: Sized + Send + 'static {
+    /// Serialize this value to bytes (embedder side for the payload, guest
+    /// side for the result).
+    fn serialize(&self) -> Result<Vec<u8>, String>;
+
+    /// Deserialize this value from bytes (guest side for the payload,
+    /// embedder side for the result).
+    fn deserialize(bytes: &[u8]) -> Result<Self, String>;
+}
+
+impl<T: serde::Serialize + serde::de::DeserializeOwned + Send + 'static> GuestSerialize for T {
+    fn serialize(&self) -> Result<Vec<u8>, String> {
+        serde_json::to_vec(self).map_err(|e| e.to_string())
+    }
+
+    fn deserialize(bytes: &[u8]) -> Result<Self, String> {
+        serde_json::from_slice(bytes).map_err(|e| e.to_string())
+    }
+}
+
+/// A guest entry's non-`Ok` outcome, decoded host-side. The error is **typed**
+/// exactly like the payload: an entry may declare `Result<R, E>` and the
+/// embedder receives `GuestError::Entry(e)` with the original `E`. Incidental
+/// failures (a panic inside the entry, a payload/result that failed to
+/// transport) surface as [`GuestError::Message`].
+#[derive(Debug)]
+pub enum GuestError<E> {
+    /// The entry returned a typed `Err`, serialized with the same mechanism
+    /// as the payload.
+    Entry(E),
+    /// The entry panicked, or the payload/result envelope failed to
+    /// transport; carries a descriptive message.
+    Message(String),
+}
+
+impl<E> From<anyhow::Error> for GuestError<E> {
+    fn from(e: anyhow::Error) -> Self {
+        GuestError::Message(format!("{e:#}"))
+    }
+}
+
+impl<E: std::fmt::Debug> std::fmt::Display for GuestError<E> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            GuestError::Entry(e) => write!(f, "in-guest entrypoint failed: {e:?}"),
+            GuestError::Message(m) => write!(f, "{m}"),
+        }
+    }
+}
+
+impl<E: std::fmt::Debug + Send + Sync + 'static> std::error::Error for GuestError<E> {}
+
+/// Result envelope across the memfd. Tags:
+/// `[0x00]` + serialized Ok payload, `[0x01]` + serialized typed error,
+/// `[0x02]` + UTF-8 message (panic / transport / stringified entry error).
+/// Mechanism-agnostic — the payload/error bytes are whatever
+/// `GuestSerialize::serialize` produced.
+pub(crate) fn envelope_ok(payload: &[u8]) -> Vec<u8> {
+    let mut v = Vec::with_capacity(1 + payload.len());
+    v.push(0x00);
+    v.extend_from_slice(payload);
+    v
+}
+
+pub(crate) fn envelope_err_typed(error: &[u8]) -> Vec<u8> {
+    let mut v = Vec::with_capacity(1 + error.len());
+    v.push(0x01);
+    v.extend_from_slice(error);
+    v
+}
+
+pub(crate) fn envelope_err_str(msg: &str) -> Vec<u8> {
+    let mut v = Vec::with_capacity(1 + msg.len());
+    v.push(0x02);
+    v.extend_from_slice(msg.as_bytes());
+    v
+}
+
+/// Decode a result envelope into the typed `R` / typed error `E`.
+pub(crate) fn decode_envelope<R: GuestSerialize, E: GuestSerialize>(
+    bytes: &[u8],
+) -> Result<R, GuestError<E>> {
+    match bytes.first() {
+        Some(0x00) => R::deserialize(&bytes[1..])
+            .map_err(|e| GuestError::Message(format!("failed to decode the in-guest result: {e}"))),
+        Some(0x01) => match E::deserialize(&bytes[1..]) {
+            Ok(e) => Err(GuestError::Entry(e)),
+            Err(e) => Err(GuestError::Message(format!(
+                "failed to decode the in-guest error: {e}"
+            ))),
+        },
+        Some(0x02) => Err(GuestError::Message(
+            String::from_utf8_lossy(&bytes[1..]).into_owned(),
+        )),
+        _ => Err(GuestError::Message(format!(
+            "malformed in-guest result envelope ({} bytes)",
+            bytes.len()
+        ))),
+    }
+}
+
+/// Registers an **in-guest entrypoint** (Phase 10): the guest's "main
+/// function". The entrypoint runs in a fresh process (posix_spawn re-exec of
+/// the embedder's binary, entered via the `.init_array` trampoline before
+/// `main`), so it is ordinary Rust: it may initialize state (lazy statics,
+/// the binary's globals — constructors run before the trampoline), call any
+/// function in the binary, spawn threads, and block or loop for a long-running
+/// guest-side program. State built at the *embedder's* runtime does not cross
+/// the exec boundary — only the serialized payload and any inherited fds
+/// ([`InheritedFd`]) do. Two forms:
+///
+/// **Literal form** — a named string + a closure over a serialized payload:
 /// ```ignore
-/// register_guest_entry!("double", |env: DoubleEnv| -> Result<DoubleOut> {
-///     Ok(DoubleOut { value: env.value * 2 })
+/// register_guest_entrypoint!("double", |payload: DoublePayload| -> Result<DoubleOut> {
+///     Ok(DoubleOut { value: payload.value * 2 })
 /// });
 /// ```
+///
+/// **Function form** — a named function whose *arguments* become the
+/// serialized payload; the macro synthesizes the payload struct and a typed
+/// caller, so the call site is a plain function call with no string.
+/// Untyped entries return `anyhow::Result<R>` (error stringified); typed
+/// entries return [`GuestResult`]`<R, E>` and the embedder receives the
+/// original `E` via [`GuestError`]:
+/// ```ignore
+/// register_guest_entrypoint! {
+///     pub fn double(value: u32) -> GuestResult<u32, DoubleErr> {
+///         Ok(value * 2)
+///     }
+/// }
+/// // call site:
+/// let doubled = double(case_mirage(&gauntlet), 21)?;
+/// ```
 #[macro_export]
-macro_rules! register_guest_entry {
+macro_rules! register_guest_entrypoint {
     ($name:literal, $closure:expr) => {
         const _: () = {
             #[used]
-            #[unsafe(link_section = "mirage_entries")]
-            static MIRAGE_VFS_ENTRY: ::std::sync::LazyLock<$crate::tracer::guest::GuestEntry> =
+            #[unsafe(link_section = "mirage_entrypoints")]
+            static MIRAGE_VFS_ENTRY: ::std::sync::LazyLock<$crate::tracer::guest::GuestEntrypoint> =
                 ::std::sync::LazyLock::new(|| {
-                    let f = $closure;
-                    $crate::tracer::guest::GuestEntry::new($name, $crate::tracer::guest::adapter(f))
+                    // Untyped form: stringify the entry's error. Typed errors
+                    // come from the function arm (the closure returns
+                    // `Result<R, E>` with `E: GuestSerialize`).
+                    let f = |payload| -> ::std::result::Result<_, String> {
+                        $closure(payload).map_err(|e| format!("{e:?}"))
+                    };
+                    $crate::tracer::guest::GuestEntrypoint::new($name, $crate::tracer::guest::adapter(f))
                 });
         };
+    };
+
+    // Function form, typed error: free-form owned args become the serialized
+    // payload; the caller returns `Result<R, GuestError<E>>` with the entry's
+    // own error type. The return type is our `GuestResult<R, E>` (an alias for
+    // `Result<R, E>`; import it — `mirage::GuestResult` — at the call site);
+    // `anyhow::Result<R>` hits the catch-all arm below (untyped).
+    ($(#[$attr:meta])* $vis:vis fn $name:ident($($arg:ident: $arg_ty:ty),*) -> GuestResult<$r:ty, $e:ty> { $($body:tt)* }) => {
+        const _: () = {
+            #[derive(serde::Serialize, serde::Deserialize)]
+            struct Payload {
+                $($arg: $arg_ty),*
+            }
+            #[used]
+            #[unsafe(link_section = "mirage_entrypoints")]
+            static MIRAGE_VFS_ENTRY: ::std::sync::LazyLock<$crate::tracer::guest::GuestEntrypoint> =
+                ::std::sync::LazyLock::new(|| {
+                    let f = |payload: Payload| -> GuestResult<$r, $e> {
+                        let Payload { $($arg),* } = payload;
+                        $($body)*
+                    };
+                    $crate::tracer::guest::GuestEntrypoint::new(
+                        stringify!($name),
+                        $crate::tracer::guest::adapter(f),
+                    )
+                });
+        };
+
+        $(#[$attr])*
+        $vis fn $name(mirage: $crate::Mirage, $($arg: $arg_ty),*) -> ::std::result::Result<$r, $crate::tracer::guest::GuestError<$e>> {
+            #[derive(serde::Serialize, serde::Deserialize)]
+            struct Payload {
+                $($arg: $arg_ty),*
+            }
+            mirage
+                .spawn_in_guest::<Payload, $r, $e>(stringify!($name), Payload { $($arg),* })?
+                .join()
+        }
+    };
+
+    // Function form, untyped error: the caller mirrors the declared signature
+    // (typically `anyhow::Result<R>`); the entry's error is stringified.
+    ($(#[$attr:meta])* $vis:vis fn $name:ident($($arg:ident: $arg_ty:ty),*) -> $ret:ty { $($body:tt)* }) => {
+        const _: () = {
+            #[derive(serde::Serialize, serde::Deserialize)]
+            struct Payload {
+                $($arg: $arg_ty),*
+            }
+            #[used]
+            #[unsafe(link_section = "mirage_entrypoints")]
+            static MIRAGE_VFS_ENTRY: ::std::sync::LazyLock<$crate::tracer::guest::GuestEntrypoint> =
+                ::std::sync::LazyLock::new(|| {
+                    let f = |payload: Payload| -> ::std::result::Result<_, String> {
+                        let Payload { $($arg),* } = payload;
+                        // The body's `?` needs an anyhow context; stringify
+                        // the result after it runs.
+                        (|| -> ::anyhow::Result<_> { $($body)* })()
+                            .map_err(|e| format!("{e:?}"))
+                    };
+                    $crate::tracer::guest::GuestEntrypoint::new(
+                        stringify!($name),
+                        $crate::tracer::guest::adapter(f),
+                    )
+                });
+        };
+
+        $(#[$attr])*
+        $vis fn $name(mirage: $crate::Mirage, $($arg: $arg_ty),*) -> $ret {
+            #[derive(serde::Serialize, serde::Deserialize)]
+            struct Payload {
+                $($arg: $arg_ty),*
+            }
+            mirage.run_in_guest(stringify!($name), Payload { $($arg),* })
+        }
     };
 }
 
 /// The registry: entry name → type-erased call. Built lazily by scanning the
-/// `mirage_entries` section (linkme pattern), so constructor order is never
+/// `mirage_entrypoints` section (linkme pattern), so constructor order is never
 /// load-bearing.
 static REGISTRY: OnceLock<Mutex<HashMap<&'static str, ErasedCall>>> = OnceLock::new();
 
@@ -214,36 +440,36 @@ fn dummy_call(_: &[u8]) -> Result<Vec<u8>, String> {
 }
 
 #[used]
-#[unsafe(link_section = "mirage_entries")]
-static MIRAGE_ENTRIES_DUMMY: LazyLock<GuestEntry> = LazyLock::new(|| GuestEntry {
-    name: "__mirage_entries_dummy__",
+#[unsafe(link_section = "mirage_entrypoints")]
+static MIRAGE_ENTRIES_DUMMY: LazyLock<GuestEntrypoint> = LazyLock::new(|| GuestEntrypoint {
+    name: "__mirage_entrypoints_dummy__",
     call: &dummy_call,
 });
 
-/// Scan the `mirage_entries` section and populate the registry. Idempotent;
+/// Scan the `mirage_entrypoints` section and populate the registry. Idempotent;
 /// call before any lookup (the child-side trampoline does this too).
 pub(crate) fn build_registry() -> &'static Mutex<HashMap<&'static str, ErasedCall>> {
     REGISTRY.get_or_init(|| {
         // Force the dummy's object to be linked even when codegen units split
-        // this module: the linker needs the `mirage_entries` section to exist
+        // this module: the linker needs the `mirage_entrypoints` section to exist
         // for the `__start_`/`__stop_` symbols it defines. (black_box: opaque,
         // so the reference survives optimization.)
         std::hint::black_box(&MIRAGE_ENTRIES_DUMMY);
-        // SAFETY: the linker defines these symbols for the `mirage_entries`
+        // SAFETY: the linker defines these symbols for the `mirage_entrypoints`
         // section (GNU ld and lld); the dummy above guarantees the section
         // exists whenever this code is linked. All elements are the same type
         // (same size/alignment), so the section scans as a contiguous slice.
         #[allow(improper_ctypes)]
         unsafe extern "C" {
-            #[link_name = "__start_mirage_entries"]
-            static START: LazyLock<GuestEntry>;
-            #[link_name = "__stop_mirage_entries"]
-            static STOP: LazyLock<GuestEntry>;
+            #[link_name = "__start_mirage_entrypoints"]
+            static START: LazyLock<GuestEntrypoint>;
+            #[link_name = "__stop_mirage_entrypoints"]
+            static STOP: LazyLock<GuestEntrypoint>;
         }
         let start = std::ptr::addr_of!(START) as usize;
         let stop = std::ptr::addr_of!(STOP) as usize;
-        let count = (stop - start) / std::mem::size_of::<LazyLock<GuestEntry>>();
-        let entries: &[LazyLock<GuestEntry>] =
+        let count = (stop - start) / std::mem::size_of::<LazyLock<GuestEntrypoint>>();
+        let entries: &[LazyLock<GuestEntrypoint>] =
             unsafe { std::slice::from_raw_parts(start as *const _, count) };
 
         let mut map = HashMap::new();
@@ -428,15 +654,14 @@ pub(crate) fn dispatch_closure(payload: ClosurePayload) {
                     .map_err(|_| anyhow!("name not UTF-8"))?,
             )
             .copied()
-            .ok_or_else(|| anyhow!("no in-guest entry {:?} registered", payload.name))?;
+            .ok_or_else(|| anyhow!("no in-guest entrypoint {:?} registered", payload.name))?;
 
         let envelope: Vec<u8> = match panic::catch_unwind(AssertUnwindSafe(|| call(&env_bytes))) {
             Ok(Ok(bytes)) => bytes,
             Ok(Err(e)) => {
-                // Adapter-level failure (env decode): write an Err envelope so
-                // the parent still surfaces a typed error.
-                serde_json::to_vec(&Err::<serde_json::Value, String>(e))
-                    .map_err(|e| anyhow!("serialize error envelope: {e}"))?
+                // Adapter-level failure (payload decode): write a message
+                // envelope so the parent still surfaces the error.
+                envelope_err_str(&e)
             }
             Err(panic) => {
                 // A panic inside the entry must not abort the guest silently:
@@ -446,10 +671,7 @@ pub(crate) fn dispatch_closure(payload: ClosurePayload) {
                     .map(|s| s.to_string())
                     .or_else(|| panic.downcast_ref::<String>().cloned())
                     .unwrap_or_else(|| "entry panicked".to_string());
-                serde_json::to_vec(&Err::<serde_json::Value, String>(format!(
-                    "in-guest entry panicked: {msg}"
-                )))
-                .map_err(|e| anyhow!("serialize panic envelope: {e}"))?
+                envelope_err_str(&format!("in-guest entry panicked: {msg}"))
             }
         };
 
@@ -465,8 +687,7 @@ pub(crate) fn dispatch_closure(payload: ClosurePayload) {
         Err(e) => {
             // Best-effort: write an Err envelope so `join` surfaces the
             // failure, then exit 1.
-            let envelope = serde_json::to_vec(&Err::<serde_json::Value, String>(format!("{e:#}")))
-                .unwrap_or_default();
+            let envelope = envelope_err_str(&format!("{e:#}"));
             unsafe {
                 libc::lseek(payload.result_fd, 0, libc::SEEK_SET);
                 let _ = libc::write(
@@ -484,14 +705,14 @@ pub(crate) fn dispatch_closure(payload: ClosurePayload) {
 /// The piped stdio ends are reachable through [`GuestTask::child`] while it
 /// runs. Dropping the task does **not** kill the guest (standard `Child`
 /// semantics); `join` reaps it.
-pub struct GuestTask<R> {
+pub struct GuestTask<R, E> {
     /// The underlying guest handle (hypervisor thread, piped ends).
     pub child: Child,
     result_fd: OwnedFd,
-    marker: std::marker::PhantomData<R>,
+    marker: std::marker::PhantomData<(R, E)>,
 }
 
-impl<R> std::fmt::Debug for GuestTask<R> {
+impl<R, E> std::fmt::Debug for GuestTask<R, E> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("GuestTask")
             .field("child", &self.child)
@@ -499,14 +720,17 @@ impl<R> std::fmt::Debug for GuestTask<R> {
     }
 }
 
-impl<R: serde::de::DeserializeOwned> GuestTask<R> {
-    /// Block until the entry finishes and return its typed result. A panic or
-    /// error inside the entry surfaces as an `Err` (via the serialized
-    /// `Result<R, String>` envelope).
-    pub fn join(self) -> Result<R> {
+impl<R: GuestSerialize, E: GuestSerialize> GuestTask<R, E> {
+    /// Block until the entry finishes and return its typed result. The error
+    /// type is carried by the task itself (set at spawn: `String` for the
+    /// untyped [`Mirage::spawn_in_guest`](crate::Mirage::spawn_in_guest),
+    /// the entry's own type via
+    /// [`Mirage::spawn_in_guest_typed`](crate::Mirage::spawn_in_guest_typed)),
+    /// so `join` needs no qualification.
+    pub fn join(self) -> Result<R, GuestError<E>> {
         // The exit status is only the success/failure byte; the real payload
         // is the result memfd. Wait first so the memfd is fully written.
-        let status = self.child.wait()?;
+        let status = self.child.wait().map_err(GuestError::from)?;
         // std::thread semantics: an uncaught panic on a spawned thread aborts
         // the guest (SIGABRT) after the default hook prints to the guest's
         // stderr — there is no envelope for a process death. Report the signal
@@ -515,18 +739,19 @@ impl<R: serde::de::DeserializeOwned> GuestTask<R> {
             let name = nix::sys::signal::Signal::try_from(sig)
                 .map(|s| format!("{s}"))
                 .unwrap_or_else(|_| format!("signal {sig}"));
-            return Err(anyhow!(
+            return Err(GuestError::Message(format!(
                 "guest was killed by {name} before writing a result — \
                  an uncaught panic (see the guest's stderr) or a crash"
-            ));
+            )));
         }
         let bytes = {
             unsafe { libc::lseek(self.result_fd.as_raw_fd(), 0, libc::SEEK_SET) };
-            read_fd_to_end(self.result_fd.as_raw_fd())?
+            read_fd_to_end(self.result_fd.as_raw_fd()).map_err(GuestError::from)?
         };
-        let result: Result<R, String> = serde_json::from_slice(&bytes)
-            .context("failed to decode the in-guest result envelope")?;
-        result.map_err(|e| anyhow!("in-guest entry failed: {e}"))
+        // `decode_envelope` already yields the guest's error text or a
+        // descriptive decode failure — no extra context layer (anyhow's
+        // Display would hide it).
+        decode_envelope::<R, E>(&bytes)
     }
 
     /// Non-blocking probe for the guest's exit status ([`Child::exit_code`]).
@@ -538,28 +763,25 @@ impl<R: serde::de::DeserializeOwned> GuestTask<R> {
 /// Parent-side spawn: serialize the env into a memfd, build the closure
 /// bootstrap, and start the guest (thread-per-guest hypervisor, same as
 /// `Mirage::start`).
-pub(crate) fn spawn_closure<E, R>(
+pub(crate) fn spawn_closure<E: GuestSerialize, R: GuestSerialize, Err: GuestSerialize>(
     opts: BootstrapOptions,
     name: &str,
-    env: &E,
-) -> Result<GuestTask<R>>
-where
-    E: serde::Serialize + serde::de::DeserializeOwned + Send + 'static,
-    R: serde::Serialize + serde::de::DeserializeOwned + Send + 'static,
-{
+    payload: &E,
+) -> Result<GuestTask<R, Err>> {
     // Fail fast on unknown entries (before forking any guest).
     let registry = build_registry();
     if registry.lock().unwrap().get(name).is_none() {
         return Err(anyhow!(
-            "no in-guest entry {name:?} is registered — use mirage::register_guest_entry! \
+            "no in-guest entry {name:?} is registered — use mirage::register_guest_entrypoint! \
              in the binary that calls run_in_guest/spawn_in_guest"
         ));
     }
 
-    let env_bytes =
-        serde_json::to_vec(env).context("failed to serialize the in-guest environment")?;
+    let payload_bytes = payload
+        .serialize()
+        .map_err(|e| anyhow!("failed to serialize the in-guest payload: {e}"))?;
     let env_fd = create_secret_fd("mirage-guest-env")?;
-    write_fd_all(env_fd.as_raw_fd(), &env_bytes)?;
+    write_fd_all(env_fd.as_raw_fd(), &payload_bytes)?;
 
     let result_fd = create_secret_fd("mirage-guest-result")?;
 
@@ -695,25 +917,40 @@ mod tests {
         doubled: i64,
     }
 
-    fn double(env: TestEnv) -> Result<TestOut> {
+    fn double(env: TestEnv) -> Result<TestOut, String> {
         Ok(TestOut { doubled: env.n * 2 })
     }
 
     /// The adapter erases a typed entry into the envelope channel and back.
     #[test]
     fn test_adapter_roundtrip() {
-        let call = adapter::<TestEnv, TestOut>(double);
-        let env = serde_json::to_vec(&TestEnv { n: 21 }).unwrap();
+        let call = adapter::<TestEnv, TestOut, String>(double);
+        let env = GuestSerialize::serialize(&TestEnv { n: 21 }).unwrap();
         let envelope = call(&env).unwrap();
-        let result: Result<TestOut, String> = serde_json::from_slice(&envelope).unwrap();
-        assert_eq!(result.unwrap(), TestOut { doubled: 42 });
+        let result = decode_envelope::<TestOut, String>(&envelope).unwrap();
+        assert_eq!(result, TestOut { doubled: 42 });
+    }
+
+    /// A typed error round-trips through the envelope as `GuestError::Entry`.
+    #[test]
+    fn test_adapter_typed_error_roundtrip() {
+        fn failing(env: TestEnv) -> Result<TestOut, String> {
+            Err(format!("boom for {}", env.n))
+        }
+        let call = adapter::<TestEnv, TestOut, String>(failing);
+        let env = GuestSerialize::serialize(&TestEnv { n: 21 }).unwrap();
+        let envelope = call(&env).unwrap();
+        match decode_envelope::<TestOut, String>(&envelope) {
+            Err(GuestError::Entry(e)) => assert_eq!(e, "boom for 21"),
+            other => panic!("expected a typed Entry error, got {other:?}"),
+        }
     }
 
     /// An environment that fails to decode surfaces as an Err envelope
     /// (before the entry is ever called).
     #[test]
     fn test_adapter_env_decode_error() {
-        let call = adapter::<TestEnv, TestOut>(double);
+        let call = adapter::<TestEnv, TestOut, String>(double);
         let err = call(b"not-json").unwrap_err();
         assert!(!err.is_empty(), "expected a decode error message");
     }
@@ -741,10 +978,10 @@ mod tests {
             .get("unit_test_entry")
             .expect("the macro-registered entry must be in the registry");
         drop(map);
-        let env = serde_json::to_vec(&UnitTestEnv { n: 3 }).unwrap();
+        let env = GuestSerialize::serialize(&UnitTestEnv { n: 3 }).unwrap();
         let envelope = call(&env).unwrap();
-        let result: Result<UnitTestOut, String> = serde_json::from_slice(&envelope).unwrap();
-        assert_eq!(result.unwrap(), UnitTestOut { doubled: 6 });
+        let result = decode_envelope::<UnitTestOut, String>(&envelope).unwrap();
+        assert_eq!(result, UnitTestOut { doubled: 6 });
     }
 
     /// The payload fds (memfd, with a temp-file fallback) round-trip bytes.
@@ -760,7 +997,7 @@ mod tests {
 
 // A real entry registered through the macro, for the in-process registry test
 // below: the section scan must find it (and run it) in this test binary.
-crate::register_guest_entry!(
+crate::register_guest_entrypoint!(
     "unit_test_entry",
     |env: UnitTestEnv| -> anyhow::Result<UnitTestOut> { Ok(UnitTestOut { doubled: env.n * 2 }) }
 );

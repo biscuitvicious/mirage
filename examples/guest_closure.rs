@@ -21,11 +21,11 @@ struct SumOut {
     sum: i64,
 }
 
-// The entry is registered in this binary's `mirage_entries` linker section, so
+// The entry is registered in this binary's `mirage_entrypoints` linker section, so
 // the re-exec'd child (a fresh posix_spawn of /proc/self/exe) finds it through
 // the same section scan. It runs as a traced guest: every path syscall it
 // makes is virtualized by the hypervisor.
-mirage::register_guest_entry!("sum_and_write", |env: SumEnv| -> anyhow::Result<SumOut> {
+mirage::register_guest_entrypoint!("sum_and_write", |env: SumEnv| -> anyhow::Result<SumOut> {
     let sum = env.values.iter().sum();
     // Writes go through the VFS (the /work mount below).
     std::fs::write(&env.out_path, format!("{sum}\n"))?;
@@ -60,7 +60,7 @@ fn main() -> anyhow::Result<()> {
     );
 
     // Non-blocking variant.
-    let task = mirage.spawn_in_guest(
+    let task = mirage.spawn_in_guest::<_, _, String>(
         "sum_and_write",
         SumEnv {
             values: vec![10, 20],

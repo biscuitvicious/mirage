@@ -101,6 +101,27 @@ only as a thin entry point that converts immediately and delegates to the
 Applies to the mirage crate and the gauntlet harness (`Command`/`Runner`/
 `Gauntlet` builders, `IntoArgs`).
 
+## API Contract: In-Guest Closures
+
+- **`GuestSerialize` is the serialization contract** for values crossing the
+  in-guest boundary (the entry's input and its returned result): it is the
+  `serialize`/`deserialize` trait, mechanism-agnostic. The blanket impl
+  provides serde_json for every `Serialize + DeserializeOwned + Send` type;
+  a custom encoding (bincode, packed layout) is a hand-written `GuestSerialize`
+  impl for types that don't derive serde.
+- **Errors are typed**: an entry declares `GuestResult<R, E>` and the embedder
+  receives `GuestError<E>` — `Entry(E)` (the original type) or `Message(String)`
+  (panic/transport). The envelope is bytes with three tags: `[0x00]` + Ok
+  payload, `[0x01]` + serialized typed error, `[0x02]` + UTF-8 message
+  (`envelope_ok`/`envelope_err_typed`/`envelope_err_str`/`decode_envelope` in
+  `tracer/guest.rs`). Do not JSON-serialize `R` into the envelope — the
+  mechanism is `GuestSerialize`'s.
+- **Prefer the function form of `register_guest_entry!`**: free-form owned
+  args become the synthesized payload struct, the entry name derives from the
+  function name (written once, no string at the call site), and the generated
+  caller is fully typed. The literal form (`"name", |payload| ...`) remains
+  for programmatic/dynamic entries.
+
 ## VFS
 
 - Overlay stack: lower (RO) → upper (RW) → workdir. CoW on first write.

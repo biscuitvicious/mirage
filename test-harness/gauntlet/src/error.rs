@@ -42,6 +42,14 @@ impl From<io::Error> for TestError {
     }
 }
 
+/// Typed in-guest errors (`register_guest_entry!` function form) convert to
+/// `TestError` like any other error, so `?` works at the test call site.
+impl<E: std::fmt::Debug + Send + Sync + 'static> From<mirage::GuestError<E>> for TestError {
+    fn from(err: mirage::GuestError<E>) -> Self {
+        TestError(anyhow::Error::new(err))
+    }
+}
+
 impl From<nix::Error> for TestError {
     fn from(err: nix::Error) -> Self {
         mark_current_temp_failed();

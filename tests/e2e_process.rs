@@ -39,7 +39,7 @@ use std::{
 };
 
 use gauntlet::{Result, *};
-use mirage::{AccessMode, LineEvent, Stdio};
+use mirage::{AccessMode, GuestError, GuestResult, LineEvent, Stdio};
 use rstest::rstest;
 use rstest_reuse::{self, *};
 
@@ -828,52 +828,113 @@ fn test_start_many_fails_cleanly_on_bad_command(#[case] gauntlet: Gauntlet) -> R
 // ── Phase 10: in-guest closures (registered entries, memfd payload)
 // ───────────
 
-// The entries live in the *test binary's* `mirage_entries` section, so the
+// The entries live in the *test binary's* `mirage_entrypoints` section, so the
 // re-exec'd child (a fresh posix_spawn of /proc/self/exe) finds them through
 // the same section scan.
 
-#[derive(serde::Serialize, serde::Deserialize, PartialEq, Debug)]
-struct DoubleEnv {
-    value: i64,
-}
 #[derive(serde::Serialize, serde::Deserialize, PartialEq, Debug)]
 struct DoubleOut {
     value: i64,
 }
 
-mirage::register_guest_entry!("double", |env: DoubleEnv| -> anyhow::Result<DoubleOut> {
-    Ok(DoubleOut {
-        value: env.value * 2,
-    })
-});
-
-#[derive(serde::Serialize, serde::Deserialize)]
-struct ReadFileEnv {
-    path: String,
+// Function-form entry (Phase 10): the free-form `value` arg becomes the
+// serialized payload; the macro synthesizes the payload struct and a typed
+// caller, so the call site is `double(&mirage, 21)` — no entry name string.
+mirage::register_guest_entrypoint! {
+    pub fn double(value: i64) -> anyhow::Result<DoubleOut> {
+        Ok(DoubleOut { value: value * 2 })
+    }
 }
+
 #[derive(serde::Serialize, serde::Deserialize, PartialEq, Debug)]
 struct ReadFileOut {
     content: String,
 }
 
-mirage::register_guest_entry!(
-    "read_file",
-    |env: ReadFileEnv| -> anyhow::Result<ReadFileOut> {
-        let content = std::fs::read_to_string(&env.path).map_err(|e| anyhow::anyhow!(e))?;
+mirage::register_guest_entrypoint! {
+    /// The closure's path syscalls are virtualized: reads the file through
+    /// the VFS mount stack.
+    pub fn read_file(path: String) -> anyhow::Result<ReadFileOut> {
+        let content = std::fs::read_to_string(&path).map_err(|e| anyhow::anyhow!(e))?;
         Ok(ReadFileOut { content })
     }
-);
+}
 
-mirage::register_guest_entry!("print_entry", |env: String| -> anyhow::Result<String> {
+#[derive(serde::Serialize, serde::Deserialize, Debug, PartialEq)]
+struct DivideErr {
+    reason: String,
+}
+
+// Typed-error fn form: the return type is our `GuestResult<R, E>`; the
+// generated caller returns `Result<R, GuestError<E>>` and the embedder
+// receives the original `DivideErr` un-stringified.
+mirage::register_guest_entrypoint! {
+    pub fn divide(a: i64, b: i64) -> GuestResult<i64, DivideErr> {
+        if b == 0 {
+            return Err(DivideErr {
+                reason: "division by zero".into(),
+            });
+        }
+        Ok(a / b)
+    }
+}
+
+// A "guest-side embedded program" demo: the entrypoint *is* the guest's main
+// — it initializes state (lazy statics work — the guest is a fresh exec of
+// the same binary, constructors ran before the trampoline), calls helper
+// functions, spawns threads, and derives its result from both state and
+// payload. Nothing about the entrypoint precludes building a large program
+// this way.
+#[derive(serde::Serialize, serde::Deserialize, PartialEq, Debug)]
+struct ProgramOut {
+    doubled_plus_offset: i64,
+    thread_checked: bool,
+}
+
+mirage::register_guest_entrypoint! {
+    /// Entrypoint-as-main: reads a static config, runs a helper, joins a
+    /// spawned worker, and returns a result combining payload + state.
+    pub fn guest_program(seed: i64) -> GuestResult<ProgramOut, String> {
+        let config = guest_program_config();
+        let worker = std::thread::spawn(guest_worker_ok);
+        let doubled = guest_helper(seed + config.offset);
+        let thread_checked = worker.join().unwrap();
+        Ok(ProgramOut {
+            doubled_plus_offset: doubled,
+            thread_checked,
+        })
+    }
+}
+
+// Guest-side helpers + state — ordinary Rust in the same binary.
+fn guest_helper(x: i64) -> i64 {
+    x * 2
+}
+
+fn guest_worker_ok() -> bool {
+    true
+}
+
+fn guest_program_config() -> &'static GuestConfig {
+    static CONFIG: std::sync::LazyLock<GuestConfig> =
+        std::sync::LazyLock::new(|| GuestConfig { offset: 100 });
+    &CONFIG
+}
+
+struct GuestConfig {
+    offset: i64,
+}
+
+mirage::register_guest_entrypoint!("print_entry", |env: String| -> anyhow::Result<String> {
     println!("in-guest says: {env}");
     Ok(format!("echo:{env}"))
 });
 
-mirage::register_guest_entry!("panic_entry", |_env: ()| -> anyhow::Result<()> {
+mirage::register_guest_entrypoint!("panic_entry", |_env: ()| -> anyhow::Result<()> {
     panic!("boom from inside the VFS");
 });
 
-mirage::register_guest_entry!("abort_entry", |_env: ()| -> anyhow::Result<()> {
+mirage::register_guest_entrypoint!("abort_entry", |_env: ()| -> anyhow::Result<()> {
     std::process::abort();
     #[allow(unreachable_code)]
     Ok(())
@@ -883,7 +944,7 @@ mirage::register_guest_entry!("abort_entry", |_env: ()| -> anyhow::Result<()> {
 // panic hook (message → the guest's stderr) and then the *thread* exits —
 // the guest process lives on (the entry does not join, so it cannot see the
 // panic; that is the caller's choice, exactly like `std::thread::spawn`).
-mirage::register_guest_entry!(
+mirage::register_guest_entrypoint!(
     "spawned_thread_panic_unjoined_entry",
     |_env: ()| -> anyhow::Result<()> {
         std::thread::spawn(|| {
@@ -897,7 +958,7 @@ mirage::register_guest_entry!(
 // The closure *joins* the panicking thread and propagates the payload with
 // `resume_unwind` — the panic then surfaces through the result envelope, the
 // same way `handle.join().unwrap()` would propagate in std.
-mirage::register_guest_entry!(
+mirage::register_guest_entrypoint!(
     "spawned_thread_joined_panic_entry",
     |_env: ()| -> anyhow::Result<()> {
         let handle = std::thread::spawn(|| {
@@ -924,7 +985,7 @@ fn test_guest_closure_env_result_roundtrip(#[case] gauntlet: Gauntlet) -> Result
     if !gauntlet.is_library() {
         return Ok(());
     }
-    let out: DoubleOut = case_mirage(&gauntlet).run_in_guest("double", DoubleEnv { value: 21 })?;
+    let out: DoubleOut = double(case_mirage(&gauntlet), 21)?;
     assert_eq!(out, DoubleOut { value: 42 });
     Ok(())
 }
@@ -940,16 +1001,52 @@ fn test_guest_closure_reads_mounted_file(#[case] gauntlet: Gauntlet) -> Result<(
         std::fs::write(host.join("data.txt"), "payload line\n")?;
         Ok(())
     });
-    let out: ReadFileOut = case_mirage(&gauntlet).run_in_guest(
-        "read_file",
-        ReadFileEnv {
-            path: "/work/data.txt".to_string(),
-        },
-    )?;
+    let out: ReadFileOut = read_file(case_mirage(&gauntlet), "/work/data.txt".to_string())?;
     assert_eq!(
         out,
         ReadFileOut {
             content: "payload line\n".to_string()
+        }
+    );
+    Ok(())
+}
+
+/// The fn-form caller's typed error: the embedder receives the entry's own
+/// error type (`GuestError::Entry`), not a stringified blob.
+#[apply(gauntlet_test)]
+fn test_guest_closure_typed_error(#[case] gauntlet: Gauntlet) -> Result<()> {
+    if !gauntlet.is_library() {
+        return Ok(());
+    }
+    assert_eq!(divide(case_mirage(&gauntlet), 10, 3)?, 3);
+    match divide(case_mirage(&gauntlet), 1, 0) {
+        Err(GuestError::Entry(e)) => {
+            assert_eq!(
+                e,
+                DivideErr {
+                    reason: "division by zero".into()
+                }
+            )
+        }
+        other => panic!("expected a typed Entry error, got {other:?}"),
+    }
+    Ok(())
+}
+
+/// The entrypoint is a full guest-side program: lazy-static state, helper
+/// functions, and spawned threads all work — the result combines payload and
+/// state.
+#[apply(gauntlet_test)]
+fn test_guest_entrypoint_guest_program(#[case] gauntlet: Gauntlet) -> Result<()> {
+    if !gauntlet.is_library() {
+        return Ok(());
+    }
+    let out = guest_program(case_mirage(&gauntlet), 5)?;
+    assert_eq!(
+        out,
+        ProgramOut {
+            doubled_plus_offset: 210, // (5 + 100) * 2
+            thread_checked: true,
         }
     );
     Ok(())
@@ -965,7 +1062,7 @@ fn test_guest_closure_prints_to_piped_stdout(#[case] gauntlet: Gauntlet) -> Resu
     use std::io::Read;
     let mut task = case_mirage(&gauntlet)
         .stdout(Stdio::piped())
-        .spawn_in_guest::<String, String>("print_entry", "hi".to_string())?;
+        .spawn_in_guest::<_, _, String>("print_entry", "hi".to_string())?;
     let mut out = File::from(task.child.stdout.take().expect("stdout piped"));
     let mut bytes = Vec::new();
     out.read_to_end(&mut bytes).unwrap();
@@ -1021,11 +1118,11 @@ fn test_guest_closure_spawned_thread_panic_guest_survives(
     use std::io::Read;
     let mut task = case_mirage(&gauntlet)
         .stderr(Stdio::piped())
-        .spawn_in_guest::<(), ()>("spawned_thread_panic_unjoined_entry", ())?;
+        .spawn_in_guest::<_, (), String>("spawned_thread_panic_unjoined_entry", ())?;
     let mut err = File::from(task.child.stderr.take().expect("stderr piped"));
     let mut bytes = Vec::new();
     err.read_to_end(&mut bytes).unwrap();
-    task.join()?; // the guest survives the spawned thread's panic
+    let _: () = task.join()?; // the guest survives the spawned thread's panic
     assert!(
         String::from_utf8_lossy(&bytes).contains("boom from a spawned thread"),
         "panic message missing from guest stderr: {}",
@@ -1083,7 +1180,7 @@ fn test_guest_closure_multithreaded_embedder(#[case] gauntlet: Gauntlet) -> Resu
             acc
         }));
     }
-    let out: DoubleOut = case_mirage(&gauntlet).run_in_guest("double", DoubleEnv { value: 5 })?;
+    let out: DoubleOut = double(case_mirage(&gauntlet), 5)?;
     assert_eq!(out, DoubleOut { value: 10 });
     for w in workers {
         let _ = w.join().unwrap();
@@ -1140,12 +1237,13 @@ fn test_guest_closure_spawn_then_join(#[case] gauntlet: Gauntlet) -> Result<()> 
     if !gauntlet.is_library() {
         return Ok(());
     }
-    let mut task = case_mirage(&gauntlet).spawn_in_guest("double", DoubleEnv { value: 7 })?;
+    let mut task = case_mirage(&gauntlet)
+        .spawn_in_guest::<_, String, String>("print_entry", "hi".to_string())?;
     // May already be done (the entry is tiny), but the probe must be callable
     // and consistent with join's status.
     let _probe = task.exit_code();
-    let out: DoubleOut = task.join()?;
-    assert_eq!(out, DoubleOut { value: 14 });
+    let out = task.join()?;
+    assert_eq!(out, "echo:hi");
     Ok(())
 }
 
@@ -1159,7 +1257,7 @@ struct WriteFileOut {
     wrote: usize,
 }
 
-mirage::register_guest_entry!(
+mirage::register_guest_entrypoint!(
     "write_file",
     |env: WriteFileEnv| -> anyhow::Result<WriteFileOut> {
         std::fs::write(&env.path, &env.content).map_err(|e| anyhow::anyhow!(e))?;
@@ -1215,7 +1313,7 @@ struct InheritFdOut {
     bytes: Vec<u8>,
 }
 
-mirage::register_guest_entry!(
+mirage::register_guest_entrypoint!(
     "read_inherited_fd",
     |env: InheritFdEnv| -> anyhow::Result<InheritFdOut> {
         use std::io::Read;
@@ -1337,7 +1435,7 @@ struct WriteInheritFdEnv {
     fd: mirage::InheritedFd,
 }
 
-mirage::register_guest_entry!(
+mirage::register_guest_entrypoint!(
     "write_inherited_fd",
     |env: WriteInheritFdEnv| -> anyhow::Result<()> {
         use std::io::Write;

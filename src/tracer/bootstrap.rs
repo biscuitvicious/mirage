@@ -45,6 +45,7 @@ use crate::{
 };
 
 use super::{
+    guest::GuestSerialize,
     hypervisor::{Hypervisor, LoopControl, LoopMsg, RootInput},
     process::{Child, Output, ParentPipes, Pipeline, Stdio, StdioAction},
     shared::Shared,
@@ -590,7 +591,7 @@ impl Mirage {
 
     /// Run a registered in-guest closure to completion inside the virtual
     /// filesystem and return its typed result (Phase 10). `name` must match a
-    /// [`register_guest_entry!`](crate::register_guest_entry!) registration
+    /// [`register_guest_entrypoint!`](crate::register_guest_entrypoint!) registration
     /// in this binary; `env` is serialized into the guest, and the entry's
     /// `Result<R, _>` comes back through the result channel. Blocking;
     /// [`Mirage::spawn_in_guest`] is the non-blocking variant.
@@ -598,12 +599,17 @@ impl Mirage {
     /// The entry runs as a traced guest: every path syscall it makes is
     /// virtualized, and its stdio is wired per this builder's
     /// `stdin/stdout/stderr` configuration.
-    pub fn run_in_guest<E, R>(self, name: &str, env: E) -> Result<R>
-    where
-        E: serde::Serialize + serde::de::DeserializeOwned + Send + 'static,
-        R: serde::Serialize + serde::de::DeserializeOwned + Send + 'static,
-    {
-        self.spawn_in_guest(name, env)?.join()
+    pub fn run_in_guest<E: GuestSerialize, R: GuestSerialize>(
+        self,
+        name: &str,
+        payload: E,
+    ) -> Result<R> {
+        // Untyped surface: the entry's error is stringified; typed errors
+        // come through the fn-form caller (`register_guest_entrypoint!` function
+        // arm) which returns `Result<R, GuestError<E>>`.
+        self.spawn_in_guest::<E, R, String>(name, payload)?
+            .join()
+            .map_err(Into::into)
     }
 
     /// Spawn a registered in-guest closure without waiting (Phase 10): returns
@@ -611,15 +617,20 @@ impl Mirage {
     /// the entry's piped stdio ends are reachable through
     /// [`GuestTask::child`](crate::GuestTask::child) while it runs. Collect
     /// the typed result with
-    /// [`GuestTask::join`](crate::GuestTask::join).
-    pub fn spawn_in_guest<E, R>(self, name: &str, env: E) -> Result<crate::GuestTask<R>>
-    where
-        E: serde::Serialize + serde::de::DeserializeOwned + Send + 'static,
-        R: serde::Serialize + serde::de::DeserializeOwned + Send + 'static,
-    {
+    /// Spawn a registered in-guest entrypoint without waiting (Phase 10):
+    /// returns a live [`GuestTask`](crate::GuestTask) carrying the entry's
+    /// result type `R` and error type `Err` (the third type parameter), so
+    /// [`GuestTask::join`](crate::GuestTask::join) needs no qualification.
+    /// Literal-form entries (stringified errors) use `Err = String`, e.g.
+    /// `spawn_in_guest::<_, _, String>(...)`.
+    pub fn spawn_in_guest<E: GuestSerialize, R: GuestSerialize, Err: GuestSerialize>(
+        self,
+        name: &str,
+        payload: E,
+    ) -> Result<crate::GuestTask<R, Err>> {
         let exe = env::current_exe().context("failed to locate current_exe")?;
         let opts = self.into_options(exe.clone().into_os_string(), Vec::new());
-        super::guest::spawn_closure(opts, name, &env)
+        super::guest::spawn_closure(opts, name, &payload)
     }
 
     /// Start `cmd` with `args` inside the virtual filesystem without waiting,
