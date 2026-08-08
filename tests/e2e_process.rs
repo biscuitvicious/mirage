@@ -36,10 +36,12 @@
 use std::{
     fs::{self, File},
     os::unix::{net::UnixStream, prelude::*},
+    thread,
+    time::Duration,
 };
 
 use gauntlet::{Result, *};
-use mirage::{AccessMode, GuestError, GuestResult, LineEvent, Stdio};
+use mirage::{AccessMode, GuestError, GuestResult, LineEvent, Stdio, register_guest_entrypoint};
 use rstest::rstest;
 use rstest_reuse::{self, *};
 
@@ -56,7 +58,7 @@ fn test_pipe() -> (i32, i32) {
 /// through the returned channel. Closing `read_end` unblocks a stuck reader.
 fn drain_pipe(read_end: i32) -> std::sync::mpsc::Receiver<Vec<u8>> {
     let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
+    thread::spawn(move || {
         let mut bytes = Vec::new();
         let mut buf = [0u8; 256];
         loop {
@@ -403,7 +405,7 @@ fn test_child_exit_code_none_while_running_then_some(#[case] gauntlet: Gauntlet)
             seen_some = true;
             break;
         }
-        std::thread::sleep(std::time::Duration::from_millis(20));
+        thread::sleep(Duration::from_millis(20));
     }
     assert!(seen_some, "exit_code must become Some");
     // The probe reports the exact status that wait() will also return.
@@ -429,7 +431,7 @@ fn test_child_dropping_handle_does_not_kill_guest(#[case] gauntlet: Gauntlet) ->
     drop(_child); // must not kill the guest
 
     let done = gauntlet.bind("/work").join("done.txt");
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
     loop {
         if done.exists() {
             return Ok(());
@@ -437,7 +439,7 @@ fn test_child_dropping_handle_does_not_kill_guest(#[case] gauntlet: Gauntlet) ->
         if std::time::Instant::now() > deadline {
             panic!("guest was killed by dropping the Child handle");
         }
-        std::thread::sleep(std::time::Duration::from_millis(50));
+        thread::sleep(Duration::from_millis(50));
     }
 }
 
@@ -837,13 +839,25 @@ struct DoubleOut {
     value: i64,
 }
 
-// Function-form entry (Phase 10): the free-form `value` arg becomes the
-// serialized payload; the macro synthesizes the payload struct and a typed
-// caller, so the call site is `double(&mirage, 21)` — no entry name string.
-mirage::register_guest_entrypoint! {
-    pub fn double(value: i64) -> anyhow::Result<DoubleOut> {
-        Ok(DoubleOut { value: value * 2 })
-    }
+// ── Payload + impl-fn pairs. Each entrypoint is a plain `fn(payload) ->
+//    GuestResult<R, E>` (a closure works identically — same registration
+//    method); the macro is invoked per test on the case's `Mirage` and the
+//    handle carries the mirage + types through to `run`/`spawn`.
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct DoublePayload {
+    value: i64,
+}
+
+fn double_impl(payload: DoublePayload) -> GuestResult<DoubleOut, String> {
+    Ok(DoubleOut {
+        value: payload.value * 2,
+    })
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct ReadFilePayload {
+    path: String,
 }
 
 #[derive(serde::Serialize, serde::Deserialize, PartialEq, Debug)]
@@ -851,13 +865,17 @@ struct ReadFileOut {
     content: String,
 }
 
-mirage::register_guest_entrypoint! {
-    /// The closure's path syscalls are virtualized: reads the file through
-    /// the VFS mount stack.
-    pub fn read_file(path: String) -> anyhow::Result<ReadFileOut> {
-        let content = std::fs::read_to_string(&path).map_err(|e| anyhow::anyhow!(e))?;
-        Ok(ReadFileOut { content })
-    }
+// The closure's path syscalls are virtualized: reads the file through the
+// VFS mount stack.
+fn read_file_impl(payload: ReadFilePayload) -> GuestResult<ReadFileOut, String> {
+    let content = fs::read_to_string(&payload.path).map_err(|e| format!("{e}"))?;
+    Ok(ReadFileOut { content })
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct DividePayload {
+    a: i64,
+    b: i64,
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Debug, PartialEq)]
@@ -865,18 +883,15 @@ struct DivideErr {
     reason: String,
 }
 
-// Typed-error fn form: the return type is our `GuestResult<R, E>`; the
-// generated caller returns `Result<R, GuestError<E>>` and the embedder
-// receives the original `DivideErr` un-stringified.
-mirage::register_guest_entrypoint! {
-    pub fn divide(a: i64, b: i64) -> GuestResult<i64, DivideErr> {
-        if b == 0 {
-            return Err(DivideErr {
-                reason: "division by zero".into(),
-            });
-        }
-        Ok(a / b)
+// Typed error: `GuestResult<i64, DivideErr>` — the embedder receives the
+// original `DivideErr` un-stringified via `GuestError::Entry`.
+fn divide_impl(payload: DividePayload) -> GuestResult<i64, DivideErr> {
+    if payload.b == 0 {
+        return Err(DivideErr {
+            reason: "division by zero".into(),
+        });
     }
+    Ok(payload.a / payload.b)
 }
 
 // A "guest-side embedded program" demo: the entrypoint *is* the guest's main
@@ -885,25 +900,28 @@ mirage::register_guest_entrypoint! {
 // functions, spawns threads, and derives its result from both state and
 // payload. Nothing about the entrypoint precludes building a large program
 // this way.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct GuestProgramPayload {
+    seed: i64,
+}
+
 #[derive(serde::Serialize, serde::Deserialize, PartialEq, Debug)]
 struct ProgramOut {
     doubled_plus_offset: i64,
     thread_checked: bool,
 }
 
-mirage::register_guest_entrypoint! {
-    /// Entrypoint-as-main: reads a static config, runs a helper, joins a
-    /// spawned worker, and returns a result combining payload + state.
-    pub fn guest_program(seed: i64) -> GuestResult<ProgramOut, String> {
-        let config = guest_program_config();
-        let worker = std::thread::spawn(guest_worker_ok);
-        let doubled = guest_helper(seed + config.offset);
-        let thread_checked = worker.join().unwrap();
-        Ok(ProgramOut {
-            doubled_plus_offset: doubled,
-            thread_checked,
-        })
-    }
+// Entrypoint-as-main: reads a static config, runs a helper, joins a spawned
+// worker, and returns a result combining payload + state.
+fn guest_program_impl(payload: GuestProgramPayload) -> GuestResult<ProgramOut, String> {
+    let config = guest_program_config();
+    let worker = thread::spawn(guest_worker_ok);
+    let doubled = guest_helper(payload.seed + config.offset);
+    let thread_checked = worker.join().unwrap();
+    Ok(ProgramOut {
+        doubled_plus_offset: doubled,
+        thread_checked,
+    })
 }
 
 // Guest-side helpers + state — ordinary Rust in the same binary.
@@ -925,51 +943,45 @@ struct GuestConfig {
     offset: i64,
 }
 
-mirage::register_guest_entrypoint!("print_entry", |env: String| -> anyhow::Result<String> {
-    println!("in-guest says: {env}");
-    Ok(format!("echo:{env}"))
-});
+fn print_impl(payload: String) -> GuestResult<String, String> {
+    println!("in-guest says: {payload}");
+    Ok(format!("echo:{payload}"))
+}
 
-mirage::register_guest_entrypoint!("panic_entry", |_env: ()| -> anyhow::Result<()> {
+fn panic_impl(_payload: ()) -> GuestResult<(), String> {
     panic!("boom from inside the VFS");
-});
+}
 
-mirage::register_guest_entrypoint!("abort_entry", |_env: ()| -> anyhow::Result<()> {
+fn abort_impl(_payload: ()) -> GuestResult<(), String> {
     std::process::abort();
     #[allow(unreachable_code)]
     Ok(())
-});
+}
 
 // std::thread semantics: an uncaught panic on a spawned thread runs the
 // panic hook (message → the guest's stderr) and then the *thread* exits —
 // the guest process lives on (the entry does not join, so it cannot see the
 // panic; that is the caller's choice, exactly like `std::thread::spawn`).
-mirage::register_guest_entrypoint!(
-    "spawned_thread_panic_unjoined_entry",
-    |_env: ()| -> anyhow::Result<()> {
-        std::thread::spawn(|| {
-            panic!("boom from a spawned thread");
-        });
-        std::thread::sleep(std::time::Duration::from_millis(200));
-        Ok(())
-    }
-);
+fn spawned_thread_panic_unjoined_impl(_payload: ()) -> GuestResult<(), String> {
+    thread::spawn(|| {
+        panic!("boom from a spawned thread");
+    });
+    thread::sleep(Duration::from_millis(200));
+    Ok(())
+}
 
-// The closure *joins* the panicking thread and propagates the payload with
+// The entry *joins* the panicking thread and propagates the payload with
 // `resume_unwind` — the panic then surfaces through the result envelope, the
 // same way `handle.join().unwrap()` would propagate in std.
-mirage::register_guest_entrypoint!(
-    "spawned_thread_joined_panic_entry",
-    |_env: ()| -> anyhow::Result<()> {
-        let handle = std::thread::spawn(|| {
-            panic!("boom from a spawned thread");
-        });
-        match handle.join() {
-            Ok(()) => Ok(()),
-            Err(payload) => std::panic::resume_unwind(payload),
-        }
+fn spawned_thread_joined_impl(_payload: ()) -> GuestResult<(), String> {
+    let handle = thread::spawn(|| {
+        panic!("boom from a spawned thread");
+    });
+    match handle.join() {
+        Ok(()) => Ok(()),
+        Err(payload) => std::panic::resume_unwind(payload),
     }
-);
+}
 
 /// Build a `Mirage` from the gauntlet case's mounts + seccomp, for the
 /// in-process closure API.
@@ -985,7 +997,9 @@ fn test_guest_closure_env_result_roundtrip(#[case] gauntlet: Gauntlet) -> Result
     if !gauntlet.is_library() {
         return Ok(());
     }
-    let out: DoubleOut = double(case_mirage(&gauntlet), 21)?;
+    let mirage = case_mirage(&gauntlet);
+    let double = register_guest_entrypoint!(&mirage, double_impl);
+    let out: DoubleOut = double.run(DoublePayload { value: 21 })?;
     assert_eq!(out, DoubleOut { value: 42 });
     Ok(())
 }
@@ -998,16 +1012,52 @@ fn test_guest_closure_reads_mounted_file(#[case] gauntlet: Gauntlet) -> Result<(
         return Ok(());
     }
     let gauntlet = gauntlet.with_tmp_bind_mount("/work", AccessMode::ReadOnly, |host| {
-        std::fs::write(host.join("data.txt"), "payload line\n")?;
+        fs::write(host.join("data.txt"), "payload line\n")?;
         Ok(())
     });
-    let out: ReadFileOut = read_file(case_mirage(&gauntlet), "/work/data.txt".to_string())?;
+    let mirage = case_mirage(&gauntlet);
+    let read_file = register_guest_entrypoint!(&mirage, read_file_impl);
+    let out: ReadFileOut = read_file.run(ReadFilePayload {
+        path: "/work/data.txt".to_string(),
+    })?;
     assert_eq!(
         out,
         ReadFileOut {
             content: "payload line\n".to_string()
         }
     );
+    Ok(())
+}
+
+/// Free-form closure form: `|x: f64, y: f64| Ok(x + y)` — the args become
+/// the serialized payload and the macro returns a *callable* (invocation
+/// semantics: `add(1.0, 2.0)?` maps to `run`).
+#[apply(gauntlet_test)]
+fn test_guest_entrypoint_callable(#[case] gauntlet: Gauntlet) -> Result<()> {
+    if !gauntlet.is_library() {
+        return Ok(());
+    }
+    let mirage = case_mirage(&gauntlet);
+    let add = register_guest_entrypoint!(&mirage, |x: f64, y: f64| -> GuestResult<f64, String> {
+        Ok(x + y)
+    });
+    assert_eq!(add(1.0, 2.0)?, 3.0);
+    assert_eq!(add(-5.0, 5.0)?, 0.0);
+    // The typed-error free-form form:
+    let divide =
+        register_guest_entrypoint!(&mirage, |a: i64, b: i64| -> GuestResult<i64, DivideErr> {
+            if b == 0 {
+                return Err(DivideErr {
+                    reason: "division by zero".into(),
+                });
+            }
+            Ok(a / b)
+        });
+    assert_eq!(divide(10, 3)?, 3);
+    match divide(1, 0) {
+        Err(GuestError::Entry(e)) => assert_eq!(e.reason, "division by zero"),
+        other => panic!("expected a typed Entry error, got {other:?}"),
+    }
     Ok(())
 }
 
@@ -1018,8 +1068,10 @@ fn test_guest_closure_typed_error(#[case] gauntlet: Gauntlet) -> Result<()> {
     if !gauntlet.is_library() {
         return Ok(());
     }
-    assert_eq!(divide(case_mirage(&gauntlet), 10, 3)?, 3);
-    match divide(case_mirage(&gauntlet), 1, 0) {
+    let mirage = case_mirage(&gauntlet);
+    let divide = register_guest_entrypoint!(&mirage, divide_impl);
+    assert_eq!(divide.run(DividePayload { a: 10, b: 3 })?, 3);
+    match divide.run(DividePayload { a: 1, b: 0 }) {
         Err(GuestError::Entry(e)) => {
             assert_eq!(
                 e,
@@ -1041,7 +1093,9 @@ fn test_guest_entrypoint_guest_program(#[case] gauntlet: Gauntlet) -> Result<()>
     if !gauntlet.is_library() {
         return Ok(());
     }
-    let out = guest_program(case_mirage(&gauntlet), 5)?;
+    let mirage = case_mirage(&gauntlet);
+    let guest_program = register_guest_entrypoint!(&mirage, guest_program_impl);
+    let out = guest_program.run(GuestProgramPayload { seed: 5 })?;
     assert_eq!(
         out,
         ProgramOut {
@@ -1060,9 +1114,9 @@ fn test_guest_closure_prints_to_piped_stdout(#[case] gauntlet: Gauntlet) -> Resu
         return Ok(());
     }
     use std::io::Read;
-    let mut task = case_mirage(&gauntlet)
-        .stdout(Stdio::piped())
-        .spawn_in_guest::<_, _, String>("print_entry", "hi".to_string())?;
+    let mirage = case_mirage(&gauntlet).stdout(Stdio::piped());
+    let print_entry = register_guest_entrypoint!(&mirage, print_impl);
+    let mut task = print_entry.spawn("hi".to_string())?;
     let mut out = File::from(task.child.stdout.take().expect("stdout piped"));
     let mut bytes = Vec::new();
     out.read_to_end(&mut bytes).unwrap();
@@ -1082,9 +1136,9 @@ fn test_guest_closure_panic_surfaces_error(#[case] gauntlet: Gauntlet) -> Result
     // it and `join` surfaces the message via the envelope. Pipe stderr so the
     // default hook's printout (which also runs for caught panics) stays out
     // of the test log.
-    let err = case_mirage(&gauntlet)
-        .stderr(Stdio::piped())
-        .run_in_guest::<(), ()>("panic_entry", ());
+    let mirage = case_mirage(&gauntlet).stderr(Stdio::piped());
+    let panic_entry = register_guest_entrypoint!(&mirage, panic_impl);
+    let err = panic_entry.run(());
     let msg = err.unwrap_err().to_string();
     assert!(msg.contains("boom"), "unexpected error: {msg}");
     Ok(())
@@ -1097,7 +1151,9 @@ fn test_guest_closure_direct_abort(#[case] gauntlet: Gauntlet) -> Result<()> {
     if !gauntlet.is_library() {
         return Ok(());
     }
-    let err = case_mirage(&gauntlet).run_in_guest::<(), ()>("abort_entry", ());
+    let mirage = case_mirage(&gauntlet);
+    let abort_entry = register_guest_entrypoint!(&mirage, abort_impl);
+    let err = abort_entry.run(());
     let msg = err.unwrap_err().to_string();
     assert!(msg.contains("SIGABRT"), "expected SIGABRT, got: {msg}");
     Ok(())
@@ -1116,9 +1172,9 @@ fn test_guest_closure_spawned_thread_panic_guest_survives(
         return Ok(());
     }
     use std::io::Read;
-    let mut task = case_mirage(&gauntlet)
-        .stderr(Stdio::piped())
-        .spawn_in_guest::<_, (), String>("spawned_thread_panic_unjoined_entry", ())?;
+    let mirage = case_mirage(&gauntlet).stderr(Stdio::piped());
+    let spawned = register_guest_entrypoint!(&mirage, spawned_thread_panic_unjoined_impl);
+    let mut task = spawned.spawn(())?;
     let mut err = File::from(task.child.stderr.take().expect("stderr piped"));
     let mut bytes = Vec::new();
     err.read_to_end(&mut bytes).unwrap();
@@ -1139,27 +1195,14 @@ fn test_guest_closure_spawned_thread_panic_propagates(#[case] gauntlet: Gauntlet
     if !gauntlet.is_library() {
         return Ok(());
     }
-    let err = case_mirage(&gauntlet)
-        .stderr(Stdio::piped())
-        .run_in_guest::<(), ()>("spawned_thread_joined_panic_entry", ());
+    let mirage = case_mirage(&gauntlet).stderr(Stdio::piped());
+    let spawned = register_guest_entrypoint!(&mirage, spawned_thread_joined_impl);
+    let err = spawned.run(());
     let msg = err.unwrap_err().to_string();
     assert!(
         msg.contains("boom from a spawned thread"),
         "unexpected error: {msg}"
     );
-    Ok(())
-}
-
-/// An unknown entry name fails fast on the parent side (before any guest is
-/// spawned).
-#[apply(gauntlet_test)]
-fn test_guest_closure_unknown_entry_fails_fast(#[case] gauntlet: Gauntlet) -> Result<()> {
-    if !gauntlet.is_library() {
-        return Ok(());
-    }
-    let err = case_mirage(&gauntlet).run_in_guest::<(), ()>("no_such_entry", ());
-    let msg = err.unwrap_err().to_string();
-    assert!(msg.contains("no_such_entry"), "unexpected error: {msg}");
     Ok(())
 }
 
@@ -1172,7 +1215,7 @@ fn test_guest_closure_multithreaded_embedder(#[case] gauntlet: Gauntlet) -> Resu
     }
     let mut workers = Vec::new();
     for _ in 0..4 {
-        workers.push(std::thread::spawn(|| {
+        workers.push(thread::spawn(|| {
             let mut acc = 0u64;
             for i in 0..100_000u64 {
                 acc = acc.wrapping_add(i).wrapping_mul(31);
@@ -1180,7 +1223,9 @@ fn test_guest_closure_multithreaded_embedder(#[case] gauntlet: Gauntlet) -> Resu
             acc
         }));
     }
-    let out: DoubleOut = double(case_mirage(&gauntlet), 5)?;
+    let mirage = case_mirage(&gauntlet);
+    let double = register_guest_entrypoint!(&mirage, double_impl);
+    let out: DoubleOut = double.run(DoublePayload { value: 5 })?;
     assert_eq!(out, DoubleOut { value: 10 });
     for w in workers {
         let _ = w.join().unwrap();
@@ -1237,8 +1282,9 @@ fn test_guest_closure_spawn_then_join(#[case] gauntlet: Gauntlet) -> Result<()> 
     if !gauntlet.is_library() {
         return Ok(());
     }
-    let mut task = case_mirage(&gauntlet)
-        .spawn_in_guest::<_, String, String>("print_entry", "hi".to_string())?;
+    let mirage = case_mirage(&gauntlet);
+    let print_entry = register_guest_entrypoint!(&mirage, print_impl);
+    let mut task = print_entry.spawn("hi".to_string())?;
     // May already be done (the entry is tiny), but the probe must be callable
     // and consistent with join's status.
     let _probe = task.exit_code();
@@ -1248,7 +1294,7 @@ fn test_guest_closure_spawn_then_join(#[case] gauntlet: Gauntlet) -> Result<()> 
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
-struct WriteFileEnv {
+struct WriteFilePayload {
     path: String,
     content: String,
 }
@@ -1257,15 +1303,12 @@ struct WriteFileOut {
     wrote: usize,
 }
 
-mirage::register_guest_entrypoint!(
-    "write_file",
-    |env: WriteFileEnv| -> anyhow::Result<WriteFileOut> {
-        std::fs::write(&env.path, &env.content).map_err(|e| anyhow::anyhow!(e))?;
-        Ok(WriteFileOut {
-            wrote: env.content.len(),
-        })
-    }
-);
+fn write_file_impl(payload: WriteFilePayload) -> GuestResult<WriteFileOut, String> {
+    fs::write(&payload.path, &payload.content).map_err(|e| format!("{e}"))?;
+    Ok(WriteFileOut {
+        wrote: payload.content.len(),
+    })
+}
 
 /// The closure's writes go through the VFS with CoW semantics: a write to a
 /// path under an overlay mount lands in the overlay's **upper** layer (copy-up
@@ -1276,16 +1319,15 @@ fn test_guest_closure_writes_through_overlay(#[case] gauntlet: Gauntlet) -> Resu
         return Ok(());
     }
     let gauntlet = gauntlet.with_basic_tmp_overlay_mount("/work", |overlay| {
-        std::fs::write(overlay.lower("immutable.txt"), "lower content")?;
+        fs::write(overlay.lower("immutable.txt"), "lower content")?;
         Ok(())
     });
-    let out: WriteFileOut = case_mirage(&gauntlet).run_in_guest(
-        "write_file",
-        WriteFileEnv {
-            path: "/work/from_closure.txt".to_string(),
-            content: "written inside the VFS".to_string(),
-        },
-    )?;
+    let mirage = case_mirage(&gauntlet);
+    let write_file = register_guest_entrypoint!(&mirage, write_file_impl);
+    let out: WriteFileOut = write_file.run(WriteFilePayload {
+        path: "/work/from_closure.txt".to_string(),
+        content: "written inside the VFS".to_string(),
+    })?;
     assert_eq!(out, WriteFileOut { wrote: 22 });
     // CoW: the new file must land in the overlay's upper layer.
     let upper = gauntlet.overlay("/work").upper("from_closure.txt");
@@ -1305,7 +1347,7 @@ fn test_guest_closure_writes_through_overlay(#[case] gauntlet: Gauntlet) -> Resu
 // ── Phase 12: fd inheritance for in-guest closures ──────────────────────────
 
 #[derive(serde::Serialize, serde::Deserialize)]
-struct InheritFdEnv {
+struct InheritFdPayload {
     fd: mirage::InheritedFd,
 }
 #[derive(serde::Serialize, serde::Deserialize, PartialEq, Debug)]
@@ -1313,18 +1355,14 @@ struct InheritFdOut {
     bytes: Vec<u8>,
 }
 
-mirage::register_guest_entrypoint!(
-    "read_inherited_fd",
-    |env: InheritFdEnv| -> anyhow::Result<InheritFdOut> {
-        use std::io::Read;
-        // SAFETY: `InheritedFd`'s deserialization validated the fd is open.
-        let mut file = unsafe { std::fs::File::from_raw_fd(env.fd.raw()) };
-        let mut bytes = Vec::new();
-        file.read_to_end(&mut bytes)
-            .map_err(|e| anyhow::anyhow!(e))?;
-        Ok(InheritFdOut { bytes })
-    }
-);
+fn read_inherited_fd_impl(payload: InheritFdPayload) -> GuestResult<InheritFdOut, String> {
+    use std::io::Read;
+    // SAFETY: `InheritedFd`'s deserialization validated the fd is open.
+    let mut file = unsafe { fs::File::from_raw_fd(payload.fd.raw()) };
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).map_err(|e| format!("{e}"))?;
+    Ok(InheritFdOut { bytes })
+}
 
 /// An inherited pipe read end crosses into the guest (CLOEXEC cleared for the
 /// spawn, restored after); the closure reads it to EOF inside the VFS.
@@ -1344,12 +1382,11 @@ fn test_guest_closure_inherited_pipe_fd(#[case] gauntlet: Gauntlet) -> Result<()
         assert_eq!(n, payload.len() as isize);
         libc::close(write_end);
     }
-    let out: InheritFdOut = case_mirage(&gauntlet).inherit_fd(read_end).run_in_guest(
-        "read_inherited_fd",
-        InheritFdEnv {
-            fd: mirage::InheritedFd::new(read_end),
-        },
-    )?;
+    let mirage = case_mirage(&gauntlet).inherit_fd(read_end);
+    let read_inherited_fd = register_guest_entrypoint!(&mirage, read_inherited_fd_impl);
+    let out: InheritFdOut = read_inherited_fd.run(InheritFdPayload {
+        fd: mirage::InheritedFd::new(read_end),
+    })?;
     assert_eq!(out.bytes, payload);
     unsafe { libc::close(read_end) };
     Ok(())
@@ -1375,7 +1412,7 @@ fn test_guest_closure_inherited_fd_streaming(#[case] gauntlet: Gauntlet) -> Resu
     let (read_end, write_end) = (fds[0], fds[1]);
     let payload = vec![0xabu8; 256 * 1024]; // > 64KB pipe buffer
     let payload_len = payload.len();
-    std::thread::spawn(move || {
+    thread::spawn(move || {
         let mut off = 0;
         while off < payload.len() {
             let n = unsafe {
@@ -1390,12 +1427,11 @@ fn test_guest_closure_inherited_fd_streaming(#[case] gauntlet: Gauntlet) -> Resu
         }
         unsafe { libc::close(write_end) };
     });
-    let out: InheritFdOut = case_mirage(&gauntlet).inherit_fd(read_end).run_in_guest(
-        "read_inherited_fd",
-        InheritFdEnv {
-            fd: mirage::InheritedFd::new(read_end),
-        },
-    )?;
+    let mirage = case_mirage(&gauntlet).inherit_fd(read_end);
+    let read_inherited_fd = register_guest_entrypoint!(&mirage, read_inherited_fd_impl);
+    let out: InheritFdOut = read_inherited_fd.run(InheritFdPayload {
+        fd: mirage::InheritedFd::new(read_end),
+    })?;
     assert_eq!(out.bytes.len(), payload_len);
     assert!(out.bytes.iter().all(|&b| b == 0xab));
     unsafe { libc::close(read_end) };
@@ -1413,14 +1449,14 @@ fn test_guest_closure_inherited_fd_not_announced(#[case] gauntlet: Gauntlet) -> 
         return Ok(());
     }
     let (read_end, _write_end) = test_pipe();
-    // Deliberately NOT inherit_fd(read_end): the env claims a number the
+    // Deliberately NOT inherit_fd(read_end): the payload claims a number the
     // parent never announced.
-    let err: anyhow::Result<InheritFdOut> = case_mirage(&gauntlet).run_in_guest(
-        "read_inherited_fd",
-        InheritFdEnv {
+    let mirage = case_mirage(&gauntlet);
+    let read_inherited_fd = register_guest_entrypoint!(&mirage, read_inherited_fd_impl);
+    let err: std::result::Result<InheritFdOut, GuestError<String>> =
+        read_inherited_fd.run(InheritFdPayload {
             fd: mirage::InheritedFd::new(read_end),
-        },
-    );
+        });
     let msg = err.unwrap_err().to_string();
     assert!(
         msg.contains("not in the inherited set"),
@@ -1431,21 +1467,18 @@ fn test_guest_closure_inherited_fd_not_announced(#[case] gauntlet: Gauntlet) -> 
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
-struct WriteInheritFdEnv {
+struct WriteInheritFdPayload {
     fd: mirage::InheritedFd,
 }
 
-mirage::register_guest_entrypoint!(
-    "write_inherited_fd",
-    |env: WriteInheritFdEnv| -> anyhow::Result<()> {
-        use std::io::Write;
-        // SAFETY: validated open by `InheritedFd`'s deserialization.
-        let mut file = unsafe { std::fs::File::from_raw_fd(env.fd.raw()) };
-        file.write_all(b"hello from the guest")
-            .map_err(|e| anyhow::anyhow!(e))?;
-        Ok(())
-    }
-);
+fn write_inherited_fd_impl(payload: WriteInheritFdPayload) -> GuestResult<(), String> {
+    use std::io::Write;
+    // SAFETY: validated open by `InheritedFd`'s deserialization.
+    let mut file = unsafe { fs::File::from_raw_fd(payload.fd.raw()) };
+    file.write_all(b"hello from the guest")
+        .map_err(|e| format!("{e}"))?;
+    Ok(())
+}
 
 /// The closure can also WRITE to an inherited fd — here a socket pair: the
 /// guest writes a response through the inherited end, the parent reads it
@@ -1457,14 +1490,11 @@ fn test_guest_closure_inherited_socket_writeback(#[case] gauntlet: Gauntlet) -> 
     }
     use std::io::Read;
     let (a, mut b) = UnixStream::pair()?;
-    let _: () = case_mirage(&gauntlet)
-        .inherit_fd(a.as_raw_fd())
-        .run_in_guest(
-            "write_inherited_fd",
-            WriteInheritFdEnv {
-                fd: mirage::InheritedFd::new(a.as_raw_fd()),
-            },
-        )?;
+    let mirage = case_mirage(&gauntlet).inherit_fd(a.as_raw_fd());
+    let write_inherited_fd = register_guest_entrypoint!(&mirage, write_inherited_fd_impl);
+    let _: () = write_inherited_fd.run(WriteInheritFdPayload {
+        fd: mirage::InheritedFd::new(a.as_raw_fd()),
+    })?;
     let mut buf = vec![0u8; 64];
     let n = b.read(&mut buf)?;
     assert_eq!(&buf[..n], b"hello from the guest");

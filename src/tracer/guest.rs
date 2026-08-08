@@ -16,20 +16,23 @@
 //! non-capturing entry** whose state is an explicit `Serialize` environment:
 //!
 //! ```ignore
-//! mirage::register_guest_entrypoint!("double", |env: DoubleEnv| -> Result<DoubleOut> {
-//!     Ok(DoubleOut { value: env.value * 2 })
+//! let mirage = mirage::Mirage::new();
+//! let double = register_guest_entrypoint!(&mirage, |payload: DoublePayload| {
+//!     Ok(DoubleOut { value: payload.value * 2 })
 //! });
 //!
-//! let out: DoubleOut = mirage::Mirage::new().run_in_guest("double", DoubleEnv { value: 21 })?;
+//! let out: DoubleOut = double.run(DoublePayload { value: 21 })?;
 //! ```
 //!
 //! # How it works
 //!
-//! * **Registry.** `register_guest_entrypoint!` places a `LazyLock<GuestEntrypoint>` in
-//!   the `mirage_entrypoints` linker section (the linkme pattern); `build_registry`
-//!   scans the section (via the linker's `__start_`/`__stop_` symbols) and is
-//!   idempotent, so constructor ordering is never load-bearing — the trampoline
-//!   in the child calls it before any lookup.
+//! * **Registry.** `register_guest_entrypoint!` places a `LazyLock<RegisteredEntrypoint>` in
+//!   the `mirage_entrypoints` linker section (the linkme pattern) and calls
+//!   `Mirage::register`, which records the name in the **instance's** registry
+//!   and returns the typed handle. The child's `build_registry` scans the
+//!   section (via the linker's `__start_`/`__stop_` symbols) and is idempotent,
+//!   so constructor ordering is never load-bearing — the trampoline in the
+//!   child calls it before any lookup.
 //! * **Payload channel.** The parent serializes the environment into a memfd
 //!   (`O_TMPFILE`/temp-file fallback) and passes it, plus a result memfd, to
 //!   the child through the existing trampoline payload pipe; the child runs the
@@ -47,7 +50,9 @@
 use std::{
     collections::HashMap,
     ffi::{CString, OsStr},
+    hint::black_box,
     io,
+    marker::PhantomData,
     os::unix::{
         ffi::OsStrExt,
         io::{AsRawFd, FromRawFd, OwnedFd, RawFd},
@@ -63,7 +68,7 @@ use nix::errno::Errno;
 use util::ffi::{IntoCString, TryIntoCString};
 
 use crate::tracer::{
-    bootstrap::{Bootstrap, BootstrapOptions},
+    bootstrap::{Bootstrap, BootstrapOptions, Mirage},
     process::Child,
 };
 
@@ -141,20 +146,48 @@ pub(crate) type ErasedCall = &'static (dyn Fn(&[u8]) -> Result<Vec<u8>, String> 
 /// re-exec'd child) plus its type-erased adapter. Entries live in the
 /// `mirage_entrypoints` linker section as `LazyLock`s, so registration needs no
 /// constructor ordering.
-pub struct GuestEntrypoint {
+/// A registered entrypoint's section item (the `mirage_entrypoints` linker
+/// section). The child process (a fresh exec of the same binary) scans this
+/// section to find the entry by the name the handle passed across.
+pub struct RegisteredEntrypoint {
     pub(crate) name: &'static str,
-    /// `call(env_bytes)` → serialized `Result<R, String>` bytes (the adapter
-    /// bakes the entry's `E`/`R` types in). A leaked `'static` trait object —
-    /// the closure captures the typed fn pointer, so it can't coerce to a
-    /// plain `fn`, and the leak is exactly one per entry per process.
+    /// `call(payload_bytes)` → envelope bytes (the adapter bakes the entry's
+    /// `E`/`R`/`Err` types in). A leaked `'static` trait object — the closure
+    /// captures the typed fn pointer, so it can't coerce to a plain `fn`, and
+    /// the leak is exactly one per entry per process.
     pub(crate) call: ErasedCall,
 }
 
-impl GuestEntrypoint {
-    /// Entry constructor used by `register_guest_entrypoint!` (the only intended
+impl RegisteredEntrypoint {
+    /// Constructor used by `register_guest_entrypoint!` (the only intended
     /// caller).
     pub fn new(name: &'static str, call: ErasedCall) -> Self {
         Self { name, call }
+    }
+}
+
+/// A typed handle to an in-guest entrypoint, returned by
+/// [`Mirage::register`](crate::Mirage::register). Carries the [`Mirage`]
+/// reference through to invocation and the entry's invoke (`E`), result (`R`),
+/// and error (`Err`) types — no names, no registry lookups at the call site.
+pub struct GuestEntrypoint<'a, E, R, Err> {
+    pub(crate) mirage: &'a Mirage,
+    pub(crate) name: &'static str,
+    pub(crate) marker: PhantomData<(E, R, Err)>,
+}
+
+impl<E: GuestSerialize, R: GuestSerialize, Err: GuestSerialize> GuestEntrypoint<'_, E, R, Err> {
+    /// Run the entrypoint to completion in the guest (blocking).
+    pub fn run(&self, payload: E) -> Result<R, GuestError<Err>> {
+        self.spawn(payload).map_err(GuestError::from)?.join()
+    }
+
+    /// Spawn the entrypoint without waiting; collect with
+    /// [`GuestTask::join`](crate::GuestTask::join).
+    pub fn spawn(&self, payload: E) -> Result<GuestTask<R, Err>> {
+        self.mirage
+            .clone()
+            .spawn_in_guest::<E, R, Err>(self.name, payload)
     }
 }
 
@@ -333,99 +366,97 @@ pub(crate) fn decode_envelope<R: GuestSerialize, E: GuestSerialize>(
 /// }
 /// // call site:
 /// let doubled = double(case_mirage(&gauntlet), 21)?;
+/// Registers an **in-guest entrypoint** on a [`Mirage`](crate::Mirage)
+/// instance. Three forms:
+///
+/// **Free-form closure (callable)** — the args become the serialized payload
+/// and the returned closure has invocation semantics (`add(1.0, 2.0)?` maps
+/// to `run`). The `GuestResult<R, E>` return annotation is required (no
+/// implicit `String` error default):
+/// ```ignore
+/// let mirage = mirage::Mirage::new().mounts(mounts);
+/// let add = register_guest_entrypoint!(
+///     &mirage,
+///     |x: f64, y: f64| -> GuestResult<f64, String> { Ok(x + y) }
+/// );
+/// let sum = add(1.0, 2.0)?;
 /// ```
+///
+/// **Closure / `fn` item (typed handle)** — a single serialized payload in,
+/// the [`GuestEntrypoint`] handle out, carrying the mirage reference and the
+/// invoke/result/error types; `entry.run(payload)` (blocking) /
+/// `entry.spawn(payload)` (non-blocking, join later):
+/// ```ignore
+/// let double = register_guest_entrypoint!(&mirage, double_impl); // fn item
+/// let out = double.run(DoublePayload { value: 21 })?;
+/// ```
+///
+/// The entrypoint is the guest's main: lazy statics, helper functions, and
+/// threads all work; it runs in a fresh exec of this binary. The error is
+/// typed (`GuestResult<R, E>`) — the embedder receives `GuestError::Entry(e)`.
+/// No names appear anywhere: the section registration key is generated from
+/// the call site and never shown to the caller.
 #[macro_export]
 macro_rules! register_guest_entrypoint {
-    ($name:literal, $closure:expr) => {
-        const _: () = {
-            #[used]
-            #[unsafe(link_section = "mirage_entrypoints")]
-            static MIRAGE_VFS_ENTRY: ::std::sync::LazyLock<$crate::tracer::guest::GuestEntrypoint> =
-                ::std::sync::LazyLock::new(|| {
-                    // Untyped form: stringify the entry's error. Typed errors
-                    // come from the function arm (the closure returns
-                    // `Result<R, E>` with `E: GuestSerialize`).
-                    let f = |payload| -> ::std::result::Result<_, String> {
-                        $closure(payload).map_err(|e| format!("{e:?}"))
-                    };
-                    $crate::tracer::guest::GuestEntrypoint::new($name, $crate::tracer::guest::adapter(f))
-                });
-        };
-    };
-
-    // Function form, typed error: free-form owned args become the serialized
-    // payload; the caller returns `Result<R, GuestError<E>>` with the entry's
-    // own error type. The return type is our `GuestResult<R, E>` (an alias for
-    // `Result<R, E>`; import it — `mirage::GuestResult` — at the call site);
-    // `anyhow::Result<R>` hits the catch-all arm below (untyped).
-    ($(#[$attr:meta])* $vis:vis fn $name:ident($($arg:ident: $arg_ty:ty),*) -> GuestResult<$r:ty, $e:ty> { $($body:tt)* }) => {
-        const _: () = {
-            #[derive(serde::Serialize, serde::Deserialize)]
-            struct Payload {
-                $($arg: $arg_ty),*
-            }
-            #[used]
-            #[unsafe(link_section = "mirage_entrypoints")]
-            static MIRAGE_VFS_ENTRY: ::std::sync::LazyLock<$crate::tracer::guest::GuestEntrypoint> =
-                ::std::sync::LazyLock::new(|| {
-                    let f = |payload: Payload| -> GuestResult<$r, $e> {
-                        let Payload { $($arg),* } = payload;
-                        $($body)*
-                    };
-                    $crate::tracer::guest::GuestEntrypoint::new(
-                        stringify!($name),
-                        $crate::tracer::guest::adapter(f),
-                    )
-                });
-        };
-
-        $(#[$attr])*
-        $vis fn $name(mirage: $crate::Mirage, $($arg: $arg_ty),*) -> ::std::result::Result<$r, $crate::tracer::guest::GuestError<$e>> {
-            #[derive(serde::Serialize, serde::Deserialize)]
-            struct Payload {
-                $($arg: $arg_ty),*
-            }
-            mirage
-                .spawn_in_guest::<Payload, $r, $e>(stringify!($name), Payload { $($arg),* })?
-                .join()
+    // Free-form closure form: `|x: f64, y: f64| -> GuestResult<R, E> { ... }`
+    // — the args become the serialized payload and the macro returns a
+    // *callable* closure (run semantics): `add(1.0, 2.0)?`. The
+    // `GuestResult<R, E>` annotation is required (no implicit `String`
+    // error default).
+    ($mirage:expr, |$($arg:ident: $arg_ty:ty),*| -> GuestResult<$r:ty, $e:ty $(,)?> $body:block) => {{
+        #[derive(serde::Serialize, serde::Deserialize)]
+        struct Payload {
+            $($arg: $arg_ty),*
         }
-    };
-
-    // Function form, untyped error: the caller mirrors the declared signature
-    // (typically `anyhow::Result<R>`); the entry's error is stringified.
-    ($(#[$attr:meta])* $vis:vis fn $name:ident($($arg:ident: $arg_ty:ty),*) -> $ret:ty { $($body:tt)* }) => {
         const _: () = {
-            #[derive(serde::Serialize, serde::Deserialize)]
-            struct Payload {
-                $($arg: $arg_ty),*
-            }
             #[used]
             #[unsafe(link_section = "mirage_entrypoints")]
-            static MIRAGE_VFS_ENTRY: ::std::sync::LazyLock<$crate::tracer::guest::GuestEntrypoint> =
-                ::std::sync::LazyLock::new(|| {
-                    let f = |payload: Payload| -> ::std::result::Result<_, String> {
-                        let Payload { $($arg),* } = payload;
-                        // The body's `?` needs an anyhow context; stringify
-                        // the result after it runs.
-                        (|| -> ::anyhow::Result<_> { $($body)* })()
-                            .map_err(|e| format!("{e:?}"))
-                    };
-                    $crate::tracer::guest::GuestEntrypoint::new(
-                        stringify!($name),
-                        $crate::tracer::guest::adapter(f),
-                    )
-                });
+            static MIRAGE_VFS_ENTRYPOINT: ::std::sync::LazyLock<
+                $crate::tracer::guest::RegisteredEntrypoint,
+            > = ::std::sync::LazyLock::new(|| {
+                let f = |payload: Payload| -> GuestResult<$r, $e> {
+                    let Payload { $($arg),* } = payload;
+                    $body
+                };
+                $crate::tracer::guest::RegisteredEntrypoint::new(
+                    concat!(module_path!(), ":", line!(), ":", column!()),
+                    $crate::tracer::guest::adapter(f),
+                )
+            });
         };
-
-        $(#[$attr])*
-        $vis fn $name(mirage: $crate::Mirage, $($arg: $arg_ty),*) -> $ret {
-            #[derive(serde::Serialize, serde::Deserialize)]
-            struct Payload {
-                $($arg: $arg_ty),*
-            }
-            mirage.run_in_guest(stringify!($name), Payload { $($arg),* })
+        let handle = $mirage.register(
+            concat!(module_path!(), ":", line!(), ":", column!()),
+            |payload: Payload| -> GuestResult<$r, $e> {
+                let Payload { $($arg),* } = payload;
+                $body
+            },
+        );
+        move |$($arg: $arg_ty),*| -> ::std::result::Result<$r, $crate::tracer::guest::GuestError<$e>> {
+            handle.run(Payload { $($arg),* })
         }
-    };
+    }};
+
+    // Closure / fn item form: a single serialized payload in, the typed
+    // handle out (`entry.run(payload)` / `entry.spawn(payload)`).
+    ($mirage:expr, $closure:expr) => {{
+        const _: () = {
+            #[used]
+            #[unsafe(link_section = "mirage_entrypoints")]
+            static MIRAGE_VFS_ENTRYPOINT: ::std::sync::LazyLock<
+                $crate::tracer::guest::RegisteredEntrypoint,
+            > = ::std::sync::LazyLock::new(|| {
+                let f = $closure;
+                $crate::tracer::guest::RegisteredEntrypoint::new(
+                    concat!(module_path!(), ":", line!(), ":", column!()),
+                    $crate::tracer::guest::adapter(f),
+                )
+            });
+        };
+        $mirage.register(
+            concat!(module_path!(), ":", line!(), ":", column!()),
+            $closure,
+        )
+    }};
 }
 
 /// The registry: entry name → type-erased call. Built lazily by scanning the
@@ -441,10 +472,11 @@ fn dummy_call(_: &[u8]) -> Result<Vec<u8>, String> {
 
 #[used]
 #[unsafe(link_section = "mirage_entrypoints")]
-static MIRAGE_ENTRIES_DUMMY: LazyLock<GuestEntrypoint> = LazyLock::new(|| GuestEntrypoint {
-    name: "__mirage_entrypoints_dummy__",
-    call: &dummy_call,
-});
+static MIRAGE_ENTRIES_DUMMY: LazyLock<RegisteredEntrypoint> =
+    LazyLock::new(|| RegisteredEntrypoint {
+        name: "__mirage_entrypoints_dummy__",
+        call: &dummy_call,
+    });
 
 /// Scan the `mirage_entrypoints` section and populate the registry. Idempotent;
 /// call before any lookup (the child-side trampoline does this too).
@@ -454,7 +486,7 @@ pub(crate) fn build_registry() -> &'static Mutex<HashMap<&'static str, ErasedCal
         // this module: the linker needs the `mirage_entrypoints` section to exist
         // for the `__start_`/`__stop_` symbols it defines. (black_box: opaque,
         // so the reference survives optimization.)
-        std::hint::black_box(&MIRAGE_ENTRIES_DUMMY);
+        black_box(&MIRAGE_ENTRIES_DUMMY);
         // SAFETY: the linker defines these symbols for the `mirage_entrypoints`
         // section (GNU ld and lld); the dummy above guarantees the section
         // exists whenever this code is linked. All elements are the same type
@@ -462,14 +494,14 @@ pub(crate) fn build_registry() -> &'static Mutex<HashMap<&'static str, ErasedCal
         #[allow(improper_ctypes)]
         unsafe extern "C" {
             #[link_name = "__start_mirage_entrypoints"]
-            static START: LazyLock<GuestEntrypoint>;
+            static START: LazyLock<RegisteredEntrypoint>;
             #[link_name = "__stop_mirage_entrypoints"]
-            static STOP: LazyLock<GuestEntrypoint>;
+            static STOP: LazyLock<RegisteredEntrypoint>;
         }
         let start = std::ptr::addr_of!(START) as usize;
         let stop = std::ptr::addr_of!(STOP) as usize;
-        let count = (stop - start) / std::mem::size_of::<LazyLock<GuestEntrypoint>>();
-        let entries: &[LazyLock<GuestEntrypoint>] =
+        let count = (stop - start) / std::mem::size_of::<LazyLock<RegisteredEntrypoint>>();
+        let entries: &[LazyLock<RegisteredEntrypoint>] =
             unsafe { std::slice::from_raw_parts(start as *const _, count) };
 
         let mut map = HashMap::new();
@@ -709,7 +741,7 @@ pub struct GuestTask<R, E> {
     /// The underlying guest handle (hypervisor thread, piped ends).
     pub child: Child,
     result_fd: OwnedFd,
-    marker: std::marker::PhantomData<(R, E)>,
+    marker: PhantomData<(R, E)>,
 }
 
 impl<R, E> std::fmt::Debug for GuestTask<R, E> {
@@ -813,7 +845,7 @@ pub(crate) fn spawn_closure<E: GuestSerialize, R: GuestSerialize, Err: GuestSeri
     Ok(GuestTask {
         child,
         result_fd,
-        marker: std::marker::PhantomData,
+        marker: PhantomData,
     })
 }
 
@@ -959,6 +991,7 @@ mod tests {
     /// only macro-registered entries reach the map.
     #[test]
     fn test_build_registry_filters_dummy() {
+        register_unit_test_entry();
         let reg = build_registry();
         let map = reg.lock().unwrap();
         assert_eq!(map.len(), 1, "only the macro-registered test entry");
@@ -975,7 +1008,8 @@ mod tests {
         let reg = build_registry();
         let map = reg.lock().unwrap();
         let call = *map
-            .get("unit_test_entry")
+            .values()
+            .next()
             .expect("the macro-registered entry must be in the registry");
         drop(map);
         let env = GuestSerialize::serialize(&UnitTestEnv { n: 3 }).unwrap();
@@ -993,20 +1027,30 @@ mod tests {
         let data = read_fd_to_end(fd.as_raw_fd()).unwrap();
         assert_eq!(data, b"payload");
     }
-}
 
-// A real entry registered through the macro, for the in-process registry test
-// below: the section scan must find it (and run it) in this test binary.
-crate::register_guest_entrypoint!(
-    "unit_test_entry",
-    |env: UnitTestEnv| -> anyhow::Result<UnitTestOut> { Ok(UnitTestOut { doubled: env.n * 2 }) }
-);
+    #[derive(serde::Serialize, serde::Deserialize)]
+    struct UnitTestEnv {
+        n: i64,
+    }
+    #[derive(serde::Serialize, serde::Deserialize, PartialEq, Debug)]
+    struct UnitTestOut {
+        doubled: i64,
+    }
 
-#[derive(serde::Serialize, serde::Deserialize)]
-struct UnitTestEnv {
-    n: i64,
-}
-#[derive(serde::Serialize, serde::Deserialize, PartialEq, Debug)]
-struct UnitTestOut {
-    doubled: i64,
+    /// A real entry registered through the macro, for the in-process registry
+    /// tests below: the section scan must find it (and run it) in this test
+    /// binary. The section registration is compile-time (the `const _` block
+    /// is linked regardless of this fn running); the temporary `Mirage` is
+    /// only for the handle.
+    fn register_unit_test_entry() {
+        // fn-item form (single payload type — no synthesized wrapper), so the
+        // registry tests can serialize `UnitTestEnv` directly.
+        fn unit_test_entry(payload: UnitTestEnv) -> GuestResult<UnitTestOut, String> {
+            Ok(UnitTestOut {
+                doubled: payload.n * 2,
+            })
+        }
+        let mirage = crate::Mirage::new();
+        let _ = crate::register_guest_entrypoint!(&mirage, unit_test_entry);
+    }
 }

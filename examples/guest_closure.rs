@@ -4,16 +4,9 @@
 //!
 //! Run with: `cargo run --example guest_closure`
 
-use std::path::PathBuf;
+use std::{env, fs, path::PathBuf};
 
-use mirage::{AccessMode, Mirage, Mount};
-
-/// The entry's environment: serialized into the guest, deserialized there.
-#[derive(serde::Serialize, serde::Deserialize)]
-struct SumEnv {
-    values: Vec<i64>,
-    out_path: String,
-}
+use mirage::{AccessMode, GuestResult, Mirage, Mount, register_guest_entrypoint};
 
 /// The entry's typed result: serialized back out of the guest.
 #[derive(serde::Serialize, serde::Deserialize, Debug)]
@@ -21,20 +14,32 @@ struct SumOut {
     sum: i64,
 }
 
-// The entry is registered in this binary's `mirage_entrypoints` linker section, so
-// the re-exec'd child (a fresh posix_spawn of /proc/self/exe) finds it through
-// the same section scan. It runs as a traced guest: every path syscall it
-// makes is virtualized by the hypervisor.
-mirage::register_guest_entrypoint!("sum_and_write", |env: SumEnv| -> anyhow::Result<SumOut> {
-    let sum = env.values.iter().sum();
+// The entry runs inside a fresh exec of this binary (posix_spawn of
+// /proc/self/exe, entered via the .init_array trampoline), as a traced guest:
+// every path syscall it makes is virtualized by the hypervisor. The free-form
+// closure form turns the args into the serialized payload and returns a
+// *callable* carrying the mirage + types.
+fn sum_and_write(values: Vec<i64>, out_path: String) -> GuestResult<SumOut, String> {
+    let sum = values.iter().sum();
     // Writes go through the VFS (the /work mount below).
-    std::fs::write(&env.out_path, format!("{sum}\n"))?;
+    fs::write(&out_path, format!("{sum}\n")).map_err(|e| format!("{e}"))?;
     Ok(SumOut { sum })
-});
+}
+
+/// The same entry as a single-payload fn, for the handle form (`run`/`spawn`).
+#[derive(serde::Serialize, serde::Deserialize)]
+struct SumPayload {
+    values: Vec<i64>,
+    out_path: String,
+}
+
+fn sum_and_write_payload(payload: SumPayload) -> GuestResult<SumOut, String> {
+    sum_and_write(payload.values, payload.out_path)
+}
 
 fn main() -> anyhow::Result<()> {
-    let tmp = std::env::temp_dir().join(format!("mirage-vfs-demo-{}", std::process::id()));
-    std::fs::create_dir_all(&tmp)?;
+    let tmp = env::temp_dir().join(format!("mirage-vfs-demo-{}", std::process::id()));
+    fs::create_dir_all(&tmp)?;
 
     // The closure sees /work mapped to `tmp` (read-write).
     let mirage = Mirage::new()
@@ -45,28 +50,29 @@ fn main() -> anyhow::Result<()> {
         }])
         .stdout(mirage::Stdio::inherit());
 
-    // Blocking variant: env in, typed result out.
-    let out: SumOut = mirage.clone().run_in_guest(
-        "sum_and_write",
-        SumEnv {
-            values: vec![1, 2, 3, 4, 5],
-            out_path: "/work/sum.txt".to_string(),
-        },
-    )?;
+    // Register on the instance; the free-form closure form returns a
+    // callable that carries the mirage + types: `sum_and_write(values, path)?`
+    // maps to run().
+    let sum_and_write = register_guest_entrypoint!(&mirage, |values: Vec<i64>,
+                                                             out_path: String|
+     -> GuestResult<SumOut, String> {
+        sum_and_write(values, out_path)
+    });
+
+    // Blocking variant: args in, typed result out.
+    let out: SumOut = sum_and_write(vec![1, 2, 3, 4, 5], "/work/sum.txt".to_string())?;
     println!("sum from inside the guest: {}", out.sum);
     println!(
         "file written through the VFS: {:?}",
         std::fs::read_to_string(tmp.join("sum.txt"))?
     );
 
-    // Non-blocking variant.
-    let task = mirage.spawn_in_guest::<_, _, String>(
-        "sum_and_write",
-        SumEnv {
-            values: vec![10, 20],
-            out_path: "/work/sum2.txt".to_string(),
-        },
-    )?;
+    // Spawn + join (the fn-item / handle form — run/spawn on the handle).
+    let sum_and_write_handle = register_guest_entrypoint!(&mirage, sum_and_write_payload);
+    let task = sum_and_write_handle.spawn(SumPayload {
+        values: vec![10, 20],
+        out_path: "/work/sum2.txt".to_string(),
+    })?;
     let out: SumOut = task.join()?;
     println!("non-blocking sum: {}", out.sum);
 

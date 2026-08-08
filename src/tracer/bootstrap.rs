@@ -1,15 +1,16 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     env,
     ffi::{CString, OsStr, OsString},
     fmt::Display,
     fs, io,
+    marker::PhantomData,
     os::{
         fd::{FromRawFd, OwnedFd},
         unix::{ffi::OsStrExt, io::RawFd, process::ExitStatusExt},
     },
     path::{Path, PathBuf},
-    sync::mpsc,
+    sync::{Arc, Mutex, mpsc},
     time::Instant,
 };
 
@@ -280,6 +281,11 @@ pub struct Mirage {
     work_dir: Option<OsString>,
     mkdir: bool,
     keep_env: bool,
+    /// Per-instance entrypoint registry (names registered via
+    /// [`Self::register`]). Host-side bookkeeping/fail-fast; the child's
+    /// fresh exec finds the entry code in its own linker section. `Arc` so
+    /// `Mirage` stays `Clone` (the builder is cloned into hypervisor threads).
+    registry: Arc<Mutex<HashSet<&'static str>>>,
     env_vars: Vec<OsString>,
     stdin: Stdio,
     stdout: Stdio,
@@ -299,6 +305,7 @@ impl Mirage {
             work_dir: None,
             mkdir: false,
             keep_env: false,
+            registry: Arc::new(Mutex::new(HashSet::new())),
             env_vars: Vec::new(),
             stdin: Stdio::Inherit,
             stdout: Stdio::Inherit,
@@ -599,35 +606,46 @@ impl Mirage {
     /// The entry runs as a traced guest: every path syscall it makes is
     /// virtualized, and its stdio is wired per this builder's
     /// `stdin/stdout/stderr` configuration.
-    pub fn run_in_guest<E: GuestSerialize, R: GuestSerialize>(
-        self,
-        name: &str,
-        payload: E,
-    ) -> Result<R> {
-        // Untyped surface: the entry's error is stringified; typed errors
-        // come through the fn-form caller (`register_guest_entrypoint!` function
-        // arm) which returns `Result<R, GuestError<E>>`.
-        self.spawn_in_guest::<E, R, String>(name, payload)?
-            .join()
-            .map_err(Into::into)
+    /// Register an in-guest entrypoint and get a typed handle carrying this
+    /// `Mirage` reference and the entry's invoke/result/error types. The
+    /// entrypoint is a closure or `fn` item taking the serialized payload and
+    /// returning `GuestResult<R, E>` — call this via
+    /// [`register_guest_entrypoint!`](crate::register_guest_entrypoint!),
+    /// which also places the entry in the `mirage_entrypoints` linker section
+    /// for the child's fresh exec to find; this method records it in the
+    /// instance's registry and returns the handle.
+    pub fn register<E, R, Err, F>(
+        &self,
+        name: &'static str,
+        _f: F,
+    ) -> crate::GuestEntrypoint<'_, E, R, Err>
+    where
+        F: Fn(E) -> Result<R, Err> + Send + Sync + 'static,
+    {
+        self.registry.lock().unwrap().insert(name);
+        crate::GuestEntrypoint {
+            mirage: self,
+            name,
+            marker: PhantomData,
+        }
     }
 
-    /// Spawn a registered in-guest closure without waiting (Phase 10): returns
-    /// a live [`GuestTask`](crate::GuestTask) wrapping the guest handle;
-    /// the entry's piped stdio ends are reachable through
-    /// [`GuestTask::child`](crate::GuestTask::child) while it runs. Collect
-    /// the typed result with
-    /// Spawn a registered in-guest entrypoint without waiting (Phase 10):
-    /// returns a live [`GuestTask`](crate::GuestTask) carrying the entry's
-    /// result type `R` and error type `Err` (the third type parameter), so
-    /// [`GuestTask::join`](crate::GuestTask::join) needs no qualification.
-    /// Literal-form entries (stringified errors) use `Err = String`, e.g.
-    /// `spawn_in_guest::<_, _, String>(...)`.
-    pub fn spawn_in_guest<E: GuestSerialize, R: GuestSerialize, Err: GuestSerialize>(
+    /// Spawn a registered in-guest entrypoint without waiting (internal — use
+    /// the [`GuestEntrypoint`](crate::GuestEntrypoint) handle from
+    /// [`Self::register`]). Returns a live
+    /// [`GuestTask`](crate::GuestTask) carrying the entry's result type `R`
+    /// and error type `Err`, so [`GuestTask::join`](crate::GuestTask::join)
+    /// needs no qualification.
+    pub(crate) fn spawn_in_guest<E: GuestSerialize, R: GuestSerialize, Err: GuestSerialize>(
         self,
         name: &str,
         payload: E,
     ) -> Result<crate::GuestTask<R, Err>> {
+        if !self.registry.lock().unwrap().contains(name) {
+            return Err(anyhow!(
+                "no in-guest entrypoint {name:?} registered on this Mirage"
+            ));
+        }
         let exe = env::current_exe().context("failed to locate current_exe")?;
         let opts = self.into_options(exe.clone().into_os_string(), Vec::new());
         super::guest::spawn_closure(opts, name, &payload)

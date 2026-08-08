@@ -116,11 +116,14 @@ Applies to the mirage crate and the gauntlet harness (`Command`/`Runner`/
   (`envelope_ok`/`envelope_err_typed`/`envelope_err_str`/`decode_envelope` in
   `tracer/guest.rs`). Do not JSON-serialize `R` into the envelope — the
   mechanism is `GuestSerialize`'s.
-- **Prefer the function form of `register_guest_entry!`**: free-form owned
-  args become the synthesized payload struct, the entry name derives from the
-  function name (written once, no string at the call site), and the generated
-  caller is fully typed. The literal form (`"name", |payload| ...`) remains
-  for programmatic/dynamic entries.
+- **Register on the `Mirage` instance, get a typed handle**:
+  `let entry = register_guest_entrypoint!(&mirage, |payload| -> GuestResult<R, E> { ... });`
+  — the macro places the entry in the `mirage_entrypoints` linker section
+  (for the child's fresh exec to find) and calls `mirage.register(...)`, which
+  records it in the instance's registry. The handle carries the mirage
+  reference and the invoke/result/error types: `entry.run(payload)` /
+  `entry.spawn(payload)` — no names, no registry lookups at the call site.
+  A `fn` item registers identically (same method). No by-name API exists.
 
 ## VFS
 
