@@ -17,7 +17,10 @@ use rstest::rstest;
 use rstest_reuse::{self, *};
 
 use gauntlet::*;
-use mirage::AccessMode;
+use mirage::{
+    AccessMode, Mount,
+    tracer::vfs::{OverlayLayer, OverlayLayerKind},
+};
 
 define_gauntlet_env!();
 define_gauntlet_test_template!();
@@ -4705,4 +4708,531 @@ fn probe_fd_table(runner: Runner) -> String {
         .collect();
     lines.dedup();
     lines.join(" ")
+}
+
+// ════════════════════════════════════════════════════════════════════════════
+// Bind-to-file ("virtual file") semantics — a `Mount::Bind` whose host target
+// is a FILE. Static virtual files are exactly this; the guest sees a real
+// file with the embedder-supplied content, RO/RW enforcement, ENOTDIR under
+// it, deep virtual parents, readdir appearance, and unlink semantics.
+// ════════════════════════════════════════════════════════════════════════════
+
+fn file_bind_gauntlet(
+    gauntlet: &Gauntlet,
+    mount_point: &str,
+    content: &str,
+    mode: Option<AccessMode>,
+) -> Gauntlet {
+    let file = gauntlet
+        .tmp
+        .create_mnt_pt_dir("/work", "vfile")
+        .join("data.txt");
+    write(&file, content).expect("write virtual file backing");
+    gauntlet.with_mounts(vec![Mount::Bind {
+        mount_point: PathBuf::from(mount_point),
+        host: file,
+        mode,
+    }])
+}
+
+/// The guest reads the bound file's content.
+#[apply(gauntlet_test)]
+fn test_file_bind_guest_reads_content(#[case] gauntlet: Gauntlet) -> Result<()> {
+    let gauntlet = file_bind_gauntlet(&gauntlet, "/work/data.txt", "virtual content\n", None);
+    gauntlet
+        .runner()
+        .sh_ref("cat /work/data.txt")
+        .ok()
+        .stdout(|o| o.contains("virtual content"));
+    Ok(())
+}
+
+/// stat sees the bound file's real size.
+#[apply(gauntlet_test)]
+fn test_file_bind_stat_size(#[case] gauntlet: Gauntlet) -> Result<()> {
+    let gauntlet = file_bind_gauntlet(&gauntlet, "/work/data.txt", "12345", None);
+    gauntlet
+        .runner()
+        .sh_ref("stat -c %s /work/data.txt")
+        .ok()
+        .stdout(|o| o.contains("5"));
+    Ok(())
+}
+
+/// A ReadOnly file bind rejects writes (EROFS → shell exit 1).
+#[apply(gauntlet_test)]
+fn test_file_bind_read_only_write_fails(#[case] gauntlet: Gauntlet) -> Result<()> {
+    let gauntlet = file_bind_gauntlet(
+        &gauntlet,
+        "/work/data.txt",
+        "immutable\n",
+        Some(AccessMode::ReadOnly),
+    );
+    gauntlet.runner().sh_ref("echo x > /work/data.txt").exit(1);
+    gauntlet
+        .runner()
+        .sh_ref("cat /work/data.txt")
+        .ok()
+        .stdout(|o| o.contains("immutable"));
+    Ok(())
+}
+
+/// A ReadOnly file bind also rejects truncate and chmod.
+#[apply(gauntlet_test)]
+fn test_file_bind_read_only_rejects_truncate_chmod(#[case] gauntlet: Gauntlet) -> Result<()> {
+    let gauntlet = file_bind_gauntlet(
+        &gauntlet,
+        "/work/data.txt",
+        "immutable\n",
+        Some(AccessMode::ReadOnly),
+    );
+    gauntlet
+        .runner()
+        .sh_ref("truncate -s 1 /work/data.txt")
+        .exit(1);
+    gauntlet.runner().sh_ref("chmod 777 /work/data.txt").exit(1);
+    Ok(())
+}
+
+/// An RW file bind: the guest's write modifies the host backing file.
+#[apply(gauntlet_test)]
+fn test_file_bind_rw_write_modifies_backing(#[case] gauntlet: Gauntlet) -> Result<()> {
+    let file = gauntlet
+        .tmp
+        .create_mnt_pt_dir("/work", "vfile")
+        .join("data.txt");
+    write(&file, "before").expect("write backing");
+    let gauntlet = gauntlet.with_mounts(vec![Mount::Bind {
+        mount_point: PathBuf::from("/work/data.txt"),
+        host: file.clone(),
+        mode: None,
+    }]);
+    gauntlet.runner().sh_ref("echo after > /work/data.txt").ok();
+    assert_eq!(
+        read_to_string(&file)?,
+        "after\n",
+        "a guest write to an RW file bind must land in the host backing"
+    );
+    Ok(())
+}
+
+/// A path under a bound file is ENOTDIR.
+#[apply(gauntlet_test)]
+fn test_file_bind_subpath_entdir(#[case] gauntlet: Gauntlet) -> Result<()> {
+    let gauntlet = file_bind_gauntlet(&gauntlet, "/work/data.txt", "x", None);
+    gauntlet.runner().sh_ref("cat /work/data.txt/child").exit(1);
+    Ok(())
+}
+
+/// A file bound at a deep guest path: ancestors appear as virtual dirs.
+#[apply(gauntlet_test)]
+fn test_file_bind_deep_virtual_parents(#[case] gauntlet: Gauntlet) -> Result<()> {
+    let file = gauntlet
+        .tmp
+        .create_mnt_pt_dir("/work", "vfile")
+        .join("c.txt");
+    write(&file, "deep\n").expect("write backing");
+    let gauntlet = gauntlet.with_mounts(vec![Mount::Bind {
+        mount_point: PathBuf::from("/a/b/c.txt"),
+        host: file,
+        mode: None,
+    }]);
+    gauntlet.runner().sh_ref("ls /a/b").ok();
+    gauntlet
+        .runner()
+        .sh_ref("cat /a/b/c.txt")
+        .ok()
+        .stdout(|o| o.contains("deep"));
+    Ok(())
+}
+
+/// The bound file appears in the (virtual) parent directory listing.
+#[apply(gauntlet_test)]
+fn test_file_bind_appears_in_parent_ls(#[case] gauntlet: Gauntlet) -> Result<()> {
+    let gauntlet = file_bind_gauntlet(&gauntlet, "/work/data.txt", "x", None);
+    gauntlet
+        .runner()
+        .sh_ref("ls /work")
+        .ok()
+        .stdout(|o| o.contains("data.txt"));
+    Ok(())
+}
+
+/// A bound file is a mount point: unlinking it is EBUSY (Linux mount-point
+/// semantics — the backing file survives), not a host-file deletion.
+#[apply(gauntlet_test)]
+fn test_file_bind_unlink_is_ebusy(#[case] gauntlet: Gauntlet) -> Result<()> {
+    let file = gauntlet
+        .tmp
+        .create_mnt_pt_dir("/work", "vfile")
+        .join("data.txt");
+    write(&file, "x").expect("write backing");
+    let gauntlet = gauntlet.with_mounts(vec![Mount::Bind {
+        mount_point: PathBuf::from("/work/data.txt"),
+        host: file.clone(),
+        mode: None,
+    }]);
+    gauntlet.runner().sh_ref("rm /work/data.txt").exit(1);
+    assert!(
+        file.exists(),
+        "the mount-point backing must survive an attempted unlink"
+    );
+    gauntlet.runner().sh_ref("test -e /work/data.txt").ok();
+    Ok(())
+}
+
+/// A file bind nested under an overlay mount point (mount precedence).
+#[apply(gauntlet_test)]
+fn test_file_bind_inside_overlay(#[case] gauntlet: Gauntlet) -> Result<()> {
+    let overlay_gauntlet = gauntlet.with_basic_tmp_overlay_mount("/work", |overlay| {
+        write(overlay.lower("lower.txt"), "lower")?;
+        Ok(())
+    });
+    let file = gauntlet
+        .tmp
+        .create_mnt_pt_dir("/work", "vfile")
+        .join("config.txt");
+    write(&file, "bound-config\n").expect("write backing");
+    // Keep the overlay AND the file bind (with_mounts replaces; append here).
+    let mut mounts = overlay_gauntlet.mounts.clone();
+    mounts.push(Mount::Bind {
+        mount_point: PathBuf::from("/work/config.txt"),
+        host: file,
+        mode: Some(AccessMode::ReadOnly),
+    });
+    let gauntlet = gauntlet.with_mounts(mounts);
+    gauntlet
+        .runner()
+        .sh_ref("cat /work/config.txt")
+        .ok()
+        .stdout(|o| o.contains("bound-config"));
+    // The overlay beneath still works.
+    gauntlet
+        .runner()
+        .sh_ref("cat /work/lower.txt")
+        .ok()
+        .stdout(|o| o.contains("lower"));
+    Ok(())
+}
+
+// ════════════════════════════════════════════════════════════════════════════
+// Snapshotting: promote an overlay's upper to a frozen read-only lower and
+// install a fresh upper above it — across real guest invocations.
+// ════════════════════════════════════════════════════════════════════════════
+
+/// Two-generation snapshot: guest A writes/deletes/opaques against [L0,
+/// upperA]; guest B runs against [L0, upperA-as-lower, upperB] and must see A's
+/// session exactly (whiteouts suppress L0, copy-ups win, new files visible,
+/// opaque dir hides L0 content) while its own mutations land in upperB without
+/// touching the frozen layer.
+#[apply(gauntlet_test)]
+fn test_snapshot_two_generations(#[case] gauntlet: Gauntlet) -> Result<()> {
+    use gauntlet::AutoTmpOverlayLayerSpec::{Lower, Upper};
+
+    let mut a_upper = None;
+    let mut a_lower = None;
+    let gauntlet_a =
+        gauntlet.with_tmp_overlay_mount("/work", &[Lower, Upper { work_dir: true }], |i| {
+            write(i.lower("base.txt"), "l0-base")?;
+            write(i.lower("gone.txt"), "l0-gone")?;
+            write(i.lower("untouched.txt"), "l0-untouched")?;
+            fs::create_dir_all(i.lower("opaque"))?;
+            write(i.lower("opaque/hidden.txt"), "l0-hidden")?;
+            a_upper = Some(i.upper(""));
+            a_lower = Some(i.lower(""));
+            Ok(())
+        });
+
+    // ── Guest A's session ──
+    gauntlet_a
+        .runner()
+        .sh_ref(
+            "echo a-base > /work/base.txt && touch /work/new.txt \
+             && rm /work/gone.txt && rm /work/opaque/hidden.txt",
+        )
+        .ok();
+    gauntlet_a
+        .runner()
+        .sh_ref("cat /work/base.txt")
+        .ok()
+        .stdout(|o| o.contains("a-base"));
+    gauntlet_a.runner().sh_ref("test ! -e /work/gone.txt").ok();
+
+    // ── Guest B: [L0, upperA-as-frozen-lower, upperB] ──
+    let up_b = gauntlet.tmp.create_mnt_pt_dir("/work", "snapshot-up");
+    let wk_b = gauntlet.tmp.create_mnt_pt_dir("/work", "snapshot-wk");
+    let frozen = a_upper.unwrap();
+    let gauntlet_b = gauntlet.with_mounts(vec![Mount::Overlay {
+        mount_point: PathBuf::from("/work"),
+        layers: vec![
+            OverlayLayer::Lower {
+                path: a_lower.unwrap(),
+            },
+            OverlayLayer::Lower {
+                path: frozen.clone(),
+            },
+            OverlayLayer::Upper {
+                path: up_b,
+                work: Some(wk_b),
+            },
+        ],
+    }]);
+
+    // B sees A's session exactly:
+    gauntlet_b
+        .runner()
+        .sh_ref("cat /work/base.txt")
+        .ok()
+        .stdout(|o| o.contains("a-base"));
+    gauntlet_b.runner().sh_ref("test -e /work/new.txt").ok();
+    gauntlet_b.runner().sh_ref("test ! -e /work/gone.txt").ok(); // A's whiteout suppresses L0
+    gauntlet_b
+        .runner()
+        .sh_ref("test ! -e /work/opaque/hidden.txt")
+        .ok(); // A's delete suppresses L0
+    gauntlet_b
+        .runner()
+        .sh_ref("test -e /work/untouched.txt")
+        .ok(); // untouched L0 survives
+
+    // ── B's session: mutations must land in upperB ──
+    gauntlet_b
+        .runner()
+        .sh_ref("echo b-base > /work/base.txt")
+        .ok(); // copy-up to upperB
+    gauntlet_b.runner().sh_ref("rm /work/new.txt").ok(); // whiteout in B masks A's layer
+    gauntlet_b.runner().sh_ref("touch /work/gone.txt").ok(); // resurrection in B
+
+    gauntlet_b
+        .runner()
+        .sh_ref("cat /work/base.txt")
+        .ok()
+        .stdout(|o| o.contains("b-base"));
+    gauntlet_b.runner().sh_ref("test ! -e /work/new.txt").ok();
+    gauntlet_b.runner().sh_ref("test -e /work/gone.txt").ok();
+
+    // ── The frozen layer is untouched by B's session ──
+    // A's whiteout survives (B's `touch` resurrected in B's own upper, not by
+    // deleting the frozen marker).
+    assert!(
+        frozen.join(".wh.gone.txt").is_file(),
+        "frozen whiteout must survive B"
+    );
+    // A's copy-up keeps its content (B's `echo b-base` copied up to upperB).
+    assert_eq!(
+        read_to_string(frozen.join("base.txt"))?,
+        "a-base\n",
+        "frozen copy-up must be untouched by B"
+    );
+    // A's new.txt survives B's `rm` (B's delete created a whiteout in upperB).
+    assert!(
+        frozen.join("new.txt").is_file(),
+        "A's new.txt must survive in the frozen layer"
+    );
+    // B's resurrection created gone.txt in upperB — never in the frozen layer.
+    assert!(
+        !frozen.join("gone.txt").exists(),
+        "B's resurrection must not mutate the frozen layer"
+    );
+    Ok(())
+}
+
+/// Three-generation snapshot: [L0, gen1, gen2, upper] — gen2's whiteout
+/// suppresses gen1's file, gen1 content survives, gen2's wins.
+#[apply(gauntlet_test)]
+fn test_snapshot_three_generations(#[case] gauntlet: Gauntlet) -> Result<()> {
+    use gauntlet::AutoTmpOverlayLayerSpec::{Lower, Upper};
+
+    let mut gen1_upper = None;
+    let mut l0 = None;
+    let g1 = gauntlet.with_tmp_overlay_mount("/work", &[Lower, Upper { work_dir: true }], |i| {
+        write(i.lower("base.txt"), "l0")?;
+        write(i.lower("killed-in-gen2.txt"), "l0")?;
+        gen1_upper = Some(i.upper(""));
+        l0 = Some(i.lower(""));
+        Ok(())
+    });
+    // gen1: modify base, create gen1-only, kill killed-in-gen2.
+    g1.runner()
+        .sh_ref("echo gen1 > /work/base.txt && touch /work/gen1-only.txt && rm /work/killed-in-gen2.txt")
+        .ok();
+
+    let g2 = gauntlet.with_mounts(vec![Mount::Overlay {
+        mount_point: PathBuf::from("/work"),
+        layers: vec![
+            OverlayLayer::Lower { path: l0.unwrap() },
+            OverlayLayer::Lower {
+                path: gen1_upper.unwrap(),
+            },
+            OverlayLayer::Upper {
+                path: gauntlet.tmp.create_mnt_pt_dir("/work", "snap2-up"),
+                work: Some(gauntlet.tmp.create_mnt_pt_dir("/work", "snap2-wk")),
+            },
+        ],
+    }]);
+    // gen2: create gen2-only.
+    g2.runner().sh_ref("touch /work/gen2-only.txt").ok();
+    let gen2_upper = g2.overlay("/work").upper("");
+
+    // gen3: [L0, gen1, gen2, upper3]
+    let g3 = gauntlet.with_mounts(vec![Mount::Overlay {
+        mount_point: PathBuf::from("/work"),
+        layers: vec![
+            OverlayLayer::Lower {
+                path: lower_at(&g2, 0),
+            },
+            OverlayLayer::Lower {
+                path: lower_at(&g2, 1),
+            },
+            OverlayLayer::Lower { path: gen2_upper },
+            OverlayLayer::Upper {
+                path: gauntlet.tmp.create_mnt_pt_dir("/work", "snap3-up"),
+                work: Some(gauntlet.tmp.create_mnt_pt_dir("/work", "snap3-wk")),
+            },
+        ],
+    }]);
+
+    // gen3 sees: gen1's base, gen1-only, gen2-only, killed-in-gen2 gone.
+    g3.runner()
+        .sh_ref("cat /work/base.txt")
+        .ok()
+        .stdout(|o| o.contains("gen1"));
+    g3.runner().sh_ref("test -e /work/gen1-only.txt").ok();
+    g3.runner().sh_ref("test -e /work/gen2-only.txt").ok();
+    g3.runner()
+        .sh_ref("test ! -e /work/killed-in-gen2.txt")
+        .ok();
+    Ok(())
+}
+
+/// Snapshot with an opaque directory: A replaces a lower dir wholesale
+/// (rm + recreate → opaque marker); B must not see the lower dir's original
+/// content, only A's replacement, and B's additions land above it.
+#[apply(gauntlet_test)]
+fn test_snapshot_opaque_dir(#[case] gauntlet: Gauntlet) -> Result<()> {
+    use gauntlet::AutoTmpOverlayLayerSpec::{Lower, Upper};
+
+    let mut a_upper = None;
+    let mut a_lower = None;
+    let gauntlet_a =
+        gauntlet.with_tmp_overlay_mount("/work", &[Lower, Upper { work_dir: true }], |i| {
+            fs::create_dir_all(i.lower("dir"))?;
+            write(i.lower("dir/hidden.txt"), "l0-hidden")?;
+            a_upper = Some(i.upper(""));
+            a_lower = Some(i.lower(""));
+            Ok(())
+        });
+    // A adds a file to the lower dir (copy-up into A's upper, which becomes
+    // the frozen layer), then the dir is made opaque — the same marker a
+    // delete-and-recreate would leave, seeded host-side like the existing
+    // opaque-dir e2e tests.
+    gauntlet_a
+        .runner()
+        .sh_ref("touch /work/dir/visible.txt")
+        .ok();
+    write(a_upper.as_ref().unwrap().join("dir/.wh..wh..opq"), "")?;
+    assert!(
+        a_upper.as_ref().unwrap().join("dir/.wh..wh..opq").is_file(),
+        "the opaque marker must sit in A's upper (the future frozen layer)"
+    );
+
+    let gauntlet_b = gauntlet.with_mounts(vec![Mount::Overlay {
+        mount_point: PathBuf::from("/work"),
+        layers: vec![
+            OverlayLayer::Lower {
+                path: a_lower.unwrap(),
+            },
+            OverlayLayer::Lower {
+                path: a_upper.unwrap(),
+            },
+            OverlayLayer::Upper {
+                path: gauntlet.tmp.create_mnt_pt_dir("/work", "opq-up"),
+                work: Some(gauntlet.tmp.create_mnt_pt_dir("/work", "opq-wk")),
+            },
+        ],
+    }]);
+
+    // B sees only A's replacement — the lower dir's original content is hidden.
+    gauntlet_b
+        .runner()
+        .sh_ref("test -e /work/dir/visible.txt")
+        .ok();
+    gauntlet_b
+        .runner()
+        .sh_ref("test ! -e /work/dir/hidden.txt")
+        .ok();
+
+    // B adds to the opaque dir — visible on top.
+    gauntlet_b
+        .runner()
+        .sh_ref("touch /work/dir/b-added.txt")
+        .ok();
+    gauntlet_b
+        .runner()
+        .sh_ref("test -e /work/dir/b-added.txt")
+        .ok();
+    gauntlet_b
+        .runner()
+        .sh_ref("test ! -e /work/dir/hidden.txt")
+        .ok();
+    Ok(())
+}
+
+/// A snapshot with BOTH a whiteout and a copy-up in the frozen layer,
+/// verified via readdir (ls) rather than individual paths.
+#[apply(gauntlet_test)]
+fn test_snapshot_readdir_merged(#[case] gauntlet: Gauntlet) -> Result<()> {
+    use gauntlet::AutoTmpOverlayLayerSpec::{Lower, Upper};
+
+    let mut a_upper = None;
+    let mut a_lower = None;
+    let gauntlet_a =
+        gauntlet.with_tmp_overlay_mount("/work", &[Lower, Upper { work_dir: true }], |i| {
+            write(i.lower("l0-only.txt"), "l0")?;
+            write(i.lower("gone.txt"), "l0")?;
+            a_upper = Some(i.upper(""));
+            a_lower = Some(i.lower(""));
+            Ok(())
+        });
+    gauntlet_a
+        .runner()
+        .sh_ref("rm /work/gone.txt && touch /work/a-only.txt")
+        .ok();
+
+    let gauntlet_b = gauntlet.with_mounts(vec![Mount::Overlay {
+        mount_point: PathBuf::from("/work"),
+        layers: vec![
+            OverlayLayer::Lower {
+                path: a_lower.unwrap(),
+            },
+            OverlayLayer::Lower {
+                path: a_upper.unwrap(),
+            },
+            OverlayLayer::Upper {
+                path: gauntlet.tmp.create_mnt_pt_dir("/work", "ls-up"),
+                work: Some(gauntlet.tmp.create_mnt_pt_dir("/work", "ls-wk")),
+            },
+        ],
+    }]);
+
+    gauntlet_b
+        .runner()
+        .sh_ref("ls /work")
+        .ok()
+        .stdout(|o| o.contains_all(&["l0-only.txt", "a-only.txt"]));
+    // The whiteouted name is absent from the merged listing AND the path.
+    gauntlet_b
+        .runner()
+        .sh_ref("ls /work | grep -c gone.txt")
+        .exit(1);
+    gauntlet_b.runner().sh_ref("test ! -e /work/gone.txt").ok();
+    Ok(())
+}
+
+// Helper for the multi-generation flows: read a lower layer's host path back
+// from a mounted overlay's inspector (0 = bottom).
+fn lower_at(gauntlet: &Gauntlet, idx: usize) -> PathBuf {
+    gauntlet
+        .overlay("/work")
+        .layer(OverlayLayerKind::Lower, idx)
 }

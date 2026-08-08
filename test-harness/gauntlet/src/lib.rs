@@ -466,6 +466,13 @@ impl Gauntlet {
             .unwrap_or(false)
     }
 
+    /// Add mounts to a copy of this gauntlet (replaces the mount list).
+    /// Used by tests that build overlay stacks with explicit layer paths
+    /// (e.g. snapshot flows that reuse a previous upper as a lower).
+    pub fn with_mounts(&self, mounts: Vec<Mount>) -> Self {
+        self.clone_with(mounts)
+    }
+
     fn clone_with(&self, mounts: Vec<Mount>) -> Self {
         Self {
             mounts,

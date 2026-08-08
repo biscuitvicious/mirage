@@ -840,6 +840,10 @@ pub(super) fn resolve_layer_stack(
     let mut is_in_lower = false;
     let mut found_lower_path = PathBuf::new();
     let mut lower_blocked = false;
+    // The lowest layer the lower-walk may descend to: a directory found with
+    // an opaque marker in a *frozen* (recycled) layer blocks everything below
+    // it — the walk may check that layer and above, not below.
+    let mut floor: usize = 0;
     let mut final_file_type: Option<fs::FileType> = None;
 
     let mut current_guest_path = mount_point.to_path_buf();
@@ -896,7 +900,37 @@ pub(super) fn resolve_layer_stack(
         let mut next_lower = PathBuf::new();
         let mut next_lower_meta: Option<fs::Metadata> = None;
         if !is_resurrection && !lower_blocked {
-            for low in lowers.iter().rev() {
+            // Walk the lowers top → bottom, honoring each layer's markers —
+            // a frozen (snapshotted) upper carries whiteouts and opaque dirs
+            // that must mask everything below them.
+            for (k, low) in lowers.iter().enumerate().rev() {
+                if k < floor {
+                    // A higher layer's opaque directory blocks the layers
+                    // below it (frozen-upper snapshot semantics).
+                    break;
+                }
+                // A `.wh.<comp>` marker at this layer deletes the name here.
+                // Reads/traversals are NotFound unless the upper itself
+                // shadows the marker with a real file (resurrection); a write
+                // resurrects it in the upper (the marker stays in the
+                // read-only frozen layer).
+                let parent_dir = low.path().join(PathBuf::from_iter(&sub_components[..i]));
+                if wh_path(&parent_dir, comp).exists() {
+                    if is_last
+                        && matches!(
+                            op,
+                            Intent::Write | Intent::Mkdir | Intent::CopyUp | Intent::CheckWrite
+                        )
+                    {
+                        break;
+                    }
+                    if next_upper.as_os_str().is_empty() || next_upper.symlink_metadata().is_err() {
+                        return Err(io::Error::from(io::ErrorKind::NotFound));
+                    }
+                    // The upper has a real file at this name: it masks the
+                    // frozen marker — the upper-found check below wins.
+                    break;
+                }
                 let sub = PathBuf::from_iter(&sub_components[..i + 1]);
                 let candidate = low.path().join(&sub);
                 trace!(?candidate, "Checking lower layer");
@@ -906,6 +940,11 @@ pub(super) fn resolve_layer_stack(
                     found_lower_path_meta = Some(meta.clone());
                     ctx.fingerprint.record_with_meta(&candidate, &meta);
                     trace!(host_path = ?next_lower, "Found in lower layer");
+                    if meta.is_dir() && candidate.join(WH_WH_OPQ).exists() {
+                        // The found dir is a frozen upper's opaque dir: deeper
+                        // resolution must not descend below this layer.
+                        floor = k;
+                    }
                     break;
                 }
             }
@@ -1299,9 +1338,19 @@ pub(super) fn resolve_simple(
 ) -> io::Result<ResolutionResult> {
     let sub_components: Vec<_> = sub_path.components().map(|c| c.as_os_str()).collect();
 
-    // Mount point itself — always resolves to the host target, regardless
-    // of mode. The kernel handles EEXIST for mkdir on existing dirs, etc.
+    // Mount point itself — resolves to the host target. The kernel handles
+    // EEXIST for mkdir on existing dirs (busybox `mkdir -p` probes the root),
+    // but a WRITE to a read-only mount (e.g. a file bind's mount point IS the
+    // file) must be EROFS — the host file is not read-only, so the kernel
+    // would otherwise accept it. Mkdir is excluded: the kernel's EEXIST for a
+    // mkdir on an existing mount root is the correct answer.
     if sub_components.is_empty() {
+        if op.is_write() && !writable && op != Intent::Mkdir {
+            return Err(io::Error::new(
+                io::ErrorKind::ReadOnlyFilesystem,
+                "Read-only mount",
+            ));
+        }
         return Ok(ResolutionResult {
             mutations: Vec::new(),
             guest_path: original_path.to_path_buf(),

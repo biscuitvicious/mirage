@@ -598,10 +598,10 @@ impl Mirage {
 
     /// Run a registered in-guest closure to completion inside the virtual
     /// filesystem and return its typed result (Phase 10). `name` must match a
-    /// [`register_guest_entrypoint!`](crate::register_guest_entrypoint!) registration
-    /// in this binary; `env` is serialized into the guest, and the entry's
-    /// `Result<R, _>` comes back through the result channel. Blocking;
-    /// [`Mirage::spawn_in_guest`] is the non-blocking variant.
+    /// [`register_guest_entrypoint!`](crate::register_guest_entrypoint!)
+    /// registration in this binary; `env` is serialized into the guest, and
+    /// the entry's `Result<R, _>` comes back through the result channel.
+    /// Blocking; [`Mirage::spawn_in_guest`] is the non-blocking variant.
     ///
     /// The entry runs as a traced guest: every path syscall it makes is
     /// virtualized, and its stdio is wired per this builder's

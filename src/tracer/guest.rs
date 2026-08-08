@@ -26,13 +26,14 @@
 //!
 //! # How it works
 //!
-//! * **Registry.** `register_guest_entrypoint!` places a `LazyLock<RegisteredEntrypoint>` in
-//!   the `mirage_entrypoints` linker section (the linkme pattern) and calls
-//!   `Mirage::register`, which records the name in the **instance's** registry
-//!   and returns the typed handle. The child's `build_registry` scans the
-//!   section (via the linker's `__start_`/`__stop_` symbols) and is idempotent,
-//!   so constructor ordering is never load-bearing — the trampoline in the
-//!   child calls it before any lookup.
+//! * **Registry.** `register_guest_entrypoint!` places a
+//!   `LazyLock<RegisteredEntrypoint>` in the `mirage_entrypoints` linker
+//!   section (the linkme pattern) and calls `Mirage::register`, which records
+//!   the name in the **instance's** registry and returns the typed handle. The
+//!   child's `build_registry` scans the section (via the linker's
+//!   `__start_`/`__stop_` symbols) and is idempotent, so constructor ordering
+//!   is never load-bearing — the trampoline in the child calls it before any
+//!   lookup.
 //! * **Payload channel.** The parent serializes the environment into a memfd
 //!   (`O_TMPFILE`/temp-file fallback) and passes it, plus a result memfd, to
 //!   the child through the existing trampoline payload pipe; the child runs the
@@ -221,8 +222,8 @@ where
 /// The return type of an in-guest entry: `GuestResult<R, E>` is a plain
 /// `Result<R, E>` whose `R` and `E` are [`GuestSerialize`] — the payload and
 /// the (typed) error. Named like `io::Result`/`anyhow::Result` so the entry
-/// signature self-documents; the `register_guest_entrypoint!` function form matches
-/// on it.
+/// signature self-documents; the `register_guest_entrypoint!` function form
+/// matches on it.
 pub type GuestResult<R, E> = std::result::Result<R, E>;
 
 /// The serialization contract for values crossing the in-guest boundary:
@@ -381,7 +382,7 @@ pub(crate) fn decode_envelope<R: GuestSerialize, E: GuestSerialize>(
 /// );
 /// let sum = add(1.0, 2.0)?;
 /// ```
-///
+/// 
 /// **Closure / `fn` item (typed handle)** — a single serialized payload in,
 /// the [`GuestEntrypoint`] handle out, carrying the mirage reference and the
 /// invoke/result/error types; `entry.run(payload)` (blocking) /
@@ -390,7 +391,7 @@ pub(crate) fn decode_envelope<R: GuestSerialize, E: GuestSerialize>(
 /// let double = register_guest_entrypoint!(&mirage, double_impl); // fn item
 /// let out = double.run(DoublePayload { value: 21 })?;
 /// ```
-///
+/// 
 /// The entrypoint is the guest's main: lazy statics, helper functions, and
 /// threads all work; it runs in a fresh exec of this binary. The error is
 /// typed (`GuestResult<R, E>`) — the embedder receives `GuestError::Entry(e)`.
