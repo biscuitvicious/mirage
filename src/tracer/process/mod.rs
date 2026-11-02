@@ -571,12 +571,18 @@ impl Child {
     ) -> Result<mpsc::Receiver<Vec<u8>>> {
         if let Some(control) = &self.loop_tx {
             let (tx, rx) = mpsc::channel();
-            control
-                .send(crate::tracer::hypervisor::LoopMsg::WatchPipe { fd, tx })
-                .map_err(|_| {
-                    anyhow!("the shared hypervisor loop is gone (the guest already exited?)")
-                })?;
-            Ok(rx)
+            match control.send(crate::tracer::hypervisor::LoopMsg::WatchPipe { fd, tx }) {
+                Ok(()) => Ok(rx),
+                Err(mpsc::SendError(crate::tracer::hypervisor::LoopMsg::WatchPipe {
+                    fd,
+                    tx: _,
+                })) => {
+                    // The hypervisor loop has already finished (e.g. fast-running guest
+                    // completed before stream_output was called). Fall back to pumping
+                    // whatever unconsumed data remains in the pipe directly.
+                    pump(fd, stream)
+                }
+            }
         } else {
             pump(fd, stream)
         }

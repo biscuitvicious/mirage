@@ -286,10 +286,29 @@ fn test_many_guests_one_loop_vs_threads(#[case] gauntlet: Gauntlet) -> Result<()
     }
     let thread_wall = t0.elapsed();
 
+    // (c) Tokio multi-tracer: N concurrent guests spawned via spawn_async_ref.
+    let t0 = std::time::Instant::now();
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(N)
+        .enable_all()
+        .build()?;
+    rt.block_on(async {
+        let children = mirage
+            .clone()
+            .spawn_async_ref(vec![(cmd.clone(), args.to_vec()); N])?;
+        for child in children {
+            let status = child.wait_async().await?;
+            assert!(status.success());
+        }
+        Ok::<(), anyhow::Error>(())
+    })?;
+    let async_wall = t0.elapsed();
+
     eprintln!(
-        "many_guests(N={N}): one_loop={:.3}s  thread_per_guest={:.3}s",
+        "many_guests(N={N}): one_loop={:.3}s  thread_per_guest={:.3}s  spawn_async={:.3}s",
         loop_wall.as_secs_f64(),
-        thread_wall.as_secs_f64()
+        thread_wall.as_secs_f64(),
+        async_wall.as_secs_f64(),
     );
     Ok(())
 }

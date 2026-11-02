@@ -1393,6 +1393,105 @@ fn test_spawn_async_stream_output(#[case] gauntlet: Gauntlet) -> Result<()> {
     Ok(())
 }
 
+/// Phase M5: Fan-out scaling with 16 concurrent guests on Tokio multi-thread
+/// runtime.
+#[apply(gauntlet_test)]
+fn test_spawn_async_fanout_16_guests(#[case] gauntlet: Gauntlet) -> Result<()> {
+    if !gauntlet.is_library() {
+        return Ok(());
+    }
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(8)
+        .enable_all()
+        .build()?;
+    let mirage = case_mirage(&gauntlet);
+    rt.block_on(async move {
+        const N: usize = 16;
+        let commands: Vec<_> = (0..N)
+            .map(|i| {
+                let script = format!("exit {}", 10 + i);
+                ("/bin/sh", vec!["-c".to_string(), script])
+            })
+            .collect();
+        let commands_ref: Vec<_> = commands
+            .iter()
+            .map(|(cmd, args)| (*cmd, args.iter().map(|s| s.as_str()).collect::<Vec<_>>()))
+            .collect();
+        let children = mirage.spawn_async_ref(commands_ref)?;
+        assert_eq!(children.len(), N);
+
+        let mut statuses = Vec::new();
+        for child in children {
+            let status = child.wait_async().await?;
+            statuses.push(status.code());
+        }
+        let expected: Vec<_> = (0..N).map(|i| Some(10 + i as i32)).collect();
+        assert_eq!(statuses, expected);
+        Ok::<(), anyhow::Error>(())
+    })?;
+    Ok(())
+}
+
+/// Phase M5: Mixed VFS I/O across concurrent guests (virtualized file creation
+/// + streaming).
+#[apply(gauntlet_test)]
+fn test_spawn_async_mixed_vfs_io(#[case] gauntlet: Gauntlet) -> Result<()> {
+    if !gauntlet.is_library() {
+        return Ok(());
+    }
+    let gauntlet = gauntlet.with_tmp_bind_mount("/work", AccessMode::ReadWrite, |_| Ok(()));
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .enable_all()
+        .build()?;
+    let mirage = case_mirage(&gauntlet).stdout(Stdio::piped());
+    rt.block_on(async move {
+        const N: usize = 8;
+        let commands: Vec<_> = (0..N)
+            .map(|i| {
+                let script = format!(
+                    "printf 'payload-{i}' > /work/guest_{i}.txt; printf 'done-{i}\\n'; exit {code}",
+                    code = 20 + i
+                );
+                ("/bin/sh", vec!["-c".to_string(), script])
+            })
+            .collect();
+        let commands_ref: Vec<_> = commands
+            .iter()
+            .map(|(cmd, args)| (*cmd, args.iter().map(|s| s.as_str()).collect::<Vec<_>>()))
+            .collect();
+        let children = mirage.spawn_async_ref(commands_ref)?;
+        assert_eq!(children.len(), N);
+
+        let streams: Vec<_> = children
+            .into_iter()
+            .map(|child| child.stream_output())
+            .collect::<anyhow::Result<Vec<_>>>()?;
+
+        let mut outputs = Vec::new();
+        for (i, mut stream) in streams.into_iter().enumerate() {
+            let rx = stream.stdout.take().expect("stdout piped");
+            let mut bytes = Vec::new();
+            while let Ok(chunk) = rx.recv() {
+                bytes.extend_from_slice(&chunk);
+            }
+            outputs.push(String::from_utf8_lossy(&bytes).to_string());
+            let status = stream.wait()?;
+            assert_eq!(status.code(), Some(20 + i as i32));
+        }
+
+        for (i, out) in outputs.iter().enumerate() {
+            assert_eq!(out, &format!("done-{i}\n"));
+            let file_path = gauntlet.bind("/work").join(format!("guest_{i}.txt"));
+            let content = fs::read_to_string(&file_path)?;
+            assert_eq!(content, format!("payload-{i}"));
+        }
+
+        Ok::<(), anyhow::Error>(())
+    })?;
+    Ok(())
+}
+
 /// `spawn_in_guest` + `exit_code` probe + `join`, non-blocking.
 #[apply(gauntlet_test)]
 fn test_guest_closure_spawn_then_join(#[case] gauntlet: Gauntlet) -> Result<()> {
