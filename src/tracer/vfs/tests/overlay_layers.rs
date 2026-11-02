@@ -410,3 +410,193 @@ fn test_layer_stack_llhlh_interleaved_stacker() -> io::Result<()> {
 
     Ok(())
 }
+
+/// Scenario 8: `HL` - Upper Below a Lower (segment with 0 captured lowers).
+/// The lower is *uncaptured* (no upper above it): writes to lower-resident
+/// files EROFS. The bottom upper still takes in-place writes to its own
+/// files and new files.
+#[test]
+fn test_layer_stack_hl_upper_below_lower() -> io::Result<()> {
+    let mut vfs = VFS::default();
+    let h = TempDir::new()?;
+    let l = TempDir::new()?;
+    fs::write(h.path().join("in_h.txt"), "h")?;
+    fs::write(l.path().join("in_l.txt"), "l")?;
+
+    vfs.mount_stack.push_last(Mount::Overlay {
+        mount_point: PathBuf::from("/work"),
+        layers: vec![
+            OverlayLayer::Upper {
+                path: h.path().to_path_buf(),
+                work: None,
+            },
+            OverlayLayer::Lower {
+                path: l.path().to_path_buf(),
+            },
+        ],
+    });
+
+    // 1. Lower-resident file is uncaptured: write EROFS.
+    let write_l = vfs.resolve(
+        Path::new("/work/in_l.txt"),
+        Intent::Write,
+        Links::Follow,
+        Path::new("/"),
+    );
+    assert_eq!(
+        write_l.unwrap_err().kind(),
+        io::ErrorKind::ReadOnlyFilesystem
+    );
+    // Read of the lower-resident file still resolves to the lower.
+    let read_l = vfs.resolve(
+        Path::new("/work/in_l.txt"),
+        Intent::Read,
+        Links::Follow,
+        Path::new("/"),
+    )?;
+    assert_eq!(read_l.host_path, l.path().join("in_l.txt"));
+
+    // 2. Upper-resident file writes in place.
+    let write_h = vfs.resolve(
+        Path::new("/work/in_h.txt"),
+        Intent::Write,
+        Links::Follow,
+        Path::new("/"),
+    )?;
+    assert_eq!(write_h.host_path, h.path().join("in_h.txt"));
+
+    // 3. New file lands in the bottom upper.
+    let new = vfs.resolve(
+        Path::new("/work/new.txt"),
+        Intent::Write,
+        Links::Follow,
+        Path::new("/"),
+    )?;
+    assert_eq!(new.host_path, h.path().join("new.txt"));
+    Ok(())
+}
+
+/// Scenario 9: `HLH` - Upper, Lower, Upper (segment boundary).
+/// The middle lower belongs to the *top* upper's segment (copy-up goes there,
+/// not to the bottom upper). The bottom upper's own files are visible and
+/// writable in place.
+#[test]
+fn test_layer_stack_hlh_segment_boundary() -> io::Result<()> {
+    let mut vfs = VFS::default();
+    let h_bottom = TempDir::new()?;
+    let l = TempDir::new()?;
+    let h_top = TempDir::new()?;
+    fs::write(h_bottom.path().join("own.txt"), "bottom")?;
+    fs::write(l.path().join("mid.txt"), "middle")?;
+
+    vfs.mount_stack.push_last(Mount::Overlay {
+        mount_point: PathBuf::from("/work"),
+        layers: vec![
+            OverlayLayer::Upper {
+                path: h_bottom.path().to_path_buf(),
+                work: None,
+            },
+            OverlayLayer::Lower {
+                path: l.path().to_path_buf(),
+            },
+            OverlayLayer::Upper {
+                path: h_top.path().to_path_buf(),
+                work: None,
+            },
+        ],
+    });
+
+    // 1. Middle-lower file copies up to the TOP upper (its segment's upper).
+    let mid = vfs.resolve(
+        Path::new("/work/mid.txt"),
+        Intent::Write,
+        Links::Follow,
+        Path::new("/"),
+    )?;
+    vfs.commit(&mid.mutations)?;
+    assert_eq!(mid.host_path, h_top.path().join("mid.txt"));
+
+    // 2. Bottom-upper file is visible and writable in place (not shadowed).
+    let own = vfs.resolve(
+        Path::new("/work/own.txt"),
+        Intent::Write,
+        Links::Follow,
+        Path::new("/"),
+    )?;
+    assert_eq!(own.host_path, h_bottom.path().join("own.txt"));
+
+    // 3. New file lands in the topmost upper.
+    let new = vfs.resolve(
+        Path::new("/work/new.txt"),
+        Intent::Write,
+        Links::Follow,
+        Path::new("/"),
+    )?;
+    assert_eq!(new.host_path, h_top.path().join("new.txt"));
+    Ok(())
+}
+
+/// Scenario 10: `LLLHLH` - 3 lowers, upper, lower, upper (deep interleave).
+/// U1 captures L1..L3; U2 captures the middle lower. Copy-up from the middle
+/// lower goes to U2; from any L1..L3 to U1.
+#[test]
+fn test_layer_stack_lllhlh_deep_interleave() -> io::Result<()> {
+    let mut vfs = VFS::default();
+    let l1 = TempDir::new()?;
+    let l2 = TempDir::new()?;
+    let l3 = TempDir::new()?;
+    let u1 = TempDir::new()?;
+    let l4 = TempDir::new()?;
+    let u2 = TempDir::new()?;
+
+    fs::write(l2.path().join("l2.txt"), "l2")?;
+    fs::write(l4.path().join("l4.txt"), "l4")?;
+
+    vfs.mount_stack.push_last(Mount::Overlay {
+        mount_point: PathBuf::from("/work"),
+        layers: vec![
+            OverlayLayer::Lower {
+                path: l1.path().to_path_buf(),
+            },
+            OverlayLayer::Lower {
+                path: l2.path().to_path_buf(),
+            },
+            OverlayLayer::Lower {
+                path: l3.path().to_path_buf(),
+            },
+            OverlayLayer::Upper {
+                path: u1.path().to_path_buf(),
+                work: None,
+            },
+            OverlayLayer::Lower {
+                path: l4.path().to_path_buf(),
+            },
+            OverlayLayer::Upper {
+                path: u2.path().to_path_buf(),
+                work: None,
+            },
+        ],
+    });
+
+    // 1. l2.txt (segment of U1) copies up to U1.
+    let l2w = vfs.resolve(
+        Path::new("/work/l2.txt"),
+        Intent::Write,
+        Links::Follow,
+        Path::new("/"),
+    )?;
+    vfs.commit(&l2w.mutations)?;
+    assert_eq!(l2w.host_path, u1.path().join("l2.txt"));
+
+    // 2. l4.txt (segment of U2) copies up to U2.
+    let l4w = vfs.resolve(
+        Path::new("/work/l4.txt"),
+        Intent::Write,
+        Links::Follow,
+        Path::new("/"),
+    )?;
+    vfs.commit(&l4w.mutations)?;
+    assert_eq!(l4w.host_path, u2.path().join("l4.txt"));
+
+    Ok(())
+}

@@ -60,10 +60,20 @@ The Phase 9 refactor already made `VFS` per-root (`RootState.vfs`), which is the
 - The no-`waitpid(-1)` rule; the per-guest tracked-pid sweep.
 - The `mirage_entries` in-guest closure registry, pipelines, `Child` handles (they already send results over channels — `Child::wait` is executor-friendly).
 
+### 5. Resolution-cache epoch invalidation — ✅ DONE
+
+The stale-cache hazard for live mount mutations (mode flips, `push_last`/`remove_last`) is **already implemented**: `ResolutionCache` tags every entry with an epoch snapshot taken when the resolution starts; `clear()` bumps an atomic epoch (`AtomicU64`, single store) in addition to the physical clear. Consequences:
+
+- A result computed under a pre-flip mount state is never served (`lookup` rejects tag mismatches).
+- The **in-flight-insert race** — a resolution that started before a flip but inserts its result after the bump — is neutralized: `insert` drops any entry whose tag is stale at insert time, so the cache cannot be re-polluted with a pre-flip copy-up plan that would commit into a frozen layer.
+- The flip + bump must still sit in **one critical section** once the VFS is shared — that is phase M2's per-guest `Mutex` (the epoch alone cannot make a mid-compute flip atomic against the resolve's mode reads). The single-threaded path is already atomic by construction (`&mut self`).
+
+This removes the *eager* `clear_cache` timing sensitivity from the multithreaded design: `VFS::set_mount_mode` stays the single cache-safe entry point, and the epoch makes the invalidation itself race-free.
+
 ## Migration phases
 
 - **M1 — `Shared` → `Mutex` (landable alone).** Compiler-enforced rewrite; unit + e2e suites must stay green. Measure the single-threaded per-stop overhead; decide the feature-gate question (above). This is the safety prerequisite and can land before any tokio code.
-- **M2 — per-guest VFS ownership.** Remove `VfsRef`'s raw pointer; `TracedThread` holds the guest's `Arc<Mutex<VFS>>`. The single-threaded path should be unchanged in behavior (the mutex is uncontended).
+- **M2 — per-guest VFS ownership.** Remove `VfsRef`'s raw pointer; `TracedThread` holds the guest's `Arc<Mutex<VFS>>`. The single-threaded path should be unchanged in behavior (the mutex is uncontended). The resolution-cache epoch invalidation (Design §5) is already in place — M2 only needs to put the `set_mount_mode` flip + epoch bump inside the mutex.
 - **M3 — `pump` reactor wiring.** `AsyncFd` integration for the wakeup fds; `pump(ZERO)` driven by the runtime; a standalone (non-tokio) driver remains for tests.
 - **M4 — multi-tracer tasks.** `Mirage::spawn_async`; N guests on a tokio runtime; the single-guest and single-thread-multiplex paths untouched.
 - **M5 — scaling validation.** Fan-out tests (8–16+ guests across runtime workers), mixed I/O, and the benchmark suite extended with a multi-worker comparison vs the single-loop path (the Phase 11 bench: one loop won ~10× over thread-per-guest at N=4 — the multi-threaded payoff must beat *that*, not just the old path).

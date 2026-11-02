@@ -12,6 +12,7 @@
 #![allow(clippy::too_many_arguments)]
 
 use std::{
+    any::Any,
     ffi::OsString,
     fmt, fs, io,
     os::unix::fs::MetadataExt,
@@ -39,6 +40,14 @@ pub trait Filesystem: fmt::Debug + Send + Sync {
     /// Returns a heap-allocated clone of this filesystem.
     fn clone_box(&self) -> Box<dyn Filesystem>;
 
+    /// Downcast support: lets callers `match` on the concrete filesystem type
+    /// (e.g. `fs.as_any_mut().downcast_mut::<OverlayFilesystem>()`) to reach
+    /// per-layer state such as `OverlayFilesystem::layers`.
+    fn as_any(&self) -> &dyn Any;
+
+    /// Mutable variant of [`Self::as_any`].
+    fn as_any_mut(&mut self) -> &mut dyn Any;
+
     /// Returns the `Mount` that originally produced this filesystem, if any.
     ///
     /// The origin is mutated in-place by [`prepare`](Self::prepare), so it
@@ -62,6 +71,45 @@ pub trait Filesystem: fmt::Debug + Send + Sync {
 
     /// Returns `true` if this filesystem has at least one writable layer.
     fn has_writable_layer(&self) -> bool;
+
+    // ── access mode control ────────────────────────────────────────────────
+
+    /// Sets the access mode of this filesystem — and only that.
+    /// [`freeze`](Self::freeze)/[`thaw`](Self::thaw) are sugar for
+    /// `set_mode(ReadOnly)` / `set_mode(ReadWrite)`.
+    ///
+    /// For overlays the mode is applied to *every* layer (the filesystem is
+    /// writable iff any layer is); per-layer control is available by drilling
+    /// into [`OverlayFilesystem::layers`].
+    ///
+    /// **Atomicity**: the hypervisor is strictly single-threaded, so
+    /// `&mut self` guarantees the flip can never interleave with an in-flight
+    /// resolution. The mode is a single field — when the VFS becomes shared
+    /// (multi-threaded multi-guest), the flip becomes a single atomic store;
+    /// this contract is unchanged.
+    ///
+    /// ⚠️ Does **not** clear the VFS resolution cache (a mode flip changes no
+    /// host mtimes, so cached resolutions — including copy-up plans — stay
+    /// valid by fingerprint but stale in semantics). Callers must call
+    /// `VFS::clear_cache` after a mode change — the cache-safe accessors
+    /// [`VFS::set_mount_mode`] / [`VFS::freeze_mount`] / [`VFS::thaw_mount`]
+    /// do this for you.
+    fn set_mode(&mut self, mode: AccessMode);
+
+    /// Freeze: seal this filesystem against mutations
+    /// (`set_mode(ReadOnly)`).
+    fn freeze(&mut self) {
+        self.set_mode(AccessMode::ReadOnly);
+    }
+
+    /// Thaw: re-open this filesystem for mutations
+    /// (`set_mode(ReadWrite)`).
+    fn thaw(&mut self) {
+        self.set_mode(AccessMode::ReadWrite);
+    }
+
+    /// Returns the current access mode of this filesystem.
+    fn mode(&self) -> AccessMode;
 
     /// Formats this filesystem as an `OsString` for display or serialization.
     ///
@@ -251,7 +299,7 @@ impl Mount {
                         mount_point,
                         layers,
                     },
-                    resolved_layers: unresolved,
+                    layers: unresolved,
                 })
             }
         }
@@ -300,6 +348,14 @@ impl Filesystem for IdentityFilesystem {
         Box::new(self.clone())
     }
 
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+
     fn origin(&self) -> Option<&Mount> {
         Some(&self.origin)
     }
@@ -319,6 +375,14 @@ impl Filesystem for IdentityFilesystem {
 
     fn has_writable_layer(&self) -> bool {
         self.resolved_mode.is_writable()
+    }
+
+    fn set_mode(&mut self, mode: AccessMode) {
+        self.resolved_mode = mode;
+    }
+
+    fn mode(&self) -> AccessMode {
+        self.resolved_mode
     }
 
     fn to_os_string(&self) -> OsString {
@@ -412,6 +476,14 @@ impl Filesystem for BindFilesystem {
         Box::new(self.clone())
     }
 
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+
     fn origin(&self) -> Option<&Mount> {
         Some(&self.origin)
     }
@@ -430,6 +502,14 @@ impl Filesystem for BindFilesystem {
 
     fn has_writable_layer(&self) -> bool {
         self.resolved_mode.is_writable()
+    }
+
+    fn set_mode(&mut self, mode: AccessMode) {
+        self.resolved_mode = mode;
+    }
+
+    fn mode(&self) -> AccessMode {
+        self.resolved_mode
     }
 
     fn to_os_string(&self) -> OsString {
@@ -492,8 +572,16 @@ impl Filesystem for BindFilesystem {
 // ── ResolvedOverlayLayer ───────────────────────────────────────────────────
 
 /// A single overlay layer with resolved (canonicalized, anchored) host paths.
+///
+/// The layer's `kind` *is* its access mode: `Lower` is frozen (read-only),
+/// `Upper` is live (read-write). `freeze()`/`thaw()`/`mode()` reclassify the
+/// kind — no other state changes. The **segment rule** determines all
+/// precedence: each upper is the CoW (copy-up) target for the contiguous run
+/// of lowers directly beneath it until the next upper (0+ lowers). Freezing
+/// an upper absorbs its segment into the segment of the next upper above (or
+/// leaves it uncaptured → writes EROFS).
 #[derive(Clone, Debug)]
-pub(super) struct ResolvedOverlayLayer {
+pub struct ResolvedOverlayLayer {
     pub(super) path: AnchoredPath,
     #[allow(dead_code)]
     pub(super) work: Option<AnchoredPath>,
@@ -501,8 +589,42 @@ pub(super) struct ResolvedOverlayLayer {
 }
 
 impl ResolvedOverlayLayer {
-    pub(super) fn path(&self) -> &Path {
+    /// Host path of this layer (canonicalized, TOCTOU-anchored).
+    pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// Structural kind of this layer — also its access mode
+    /// (`Lower` = frozen / read-only, `Upper` = live / read-write).
+    pub fn kind(&self) -> OverlayLayerKind {
+        self.kind
+    }
+
+    /// Sets this layer's access mode: `ReadOnly` reclassifies to `Lower`
+    /// (frozen), `ReadWrite` to `Upper` (live). Setting the mode it already
+    /// has is a no-op (no reclassification, no state change).
+    pub fn set_mode(&mut self, mode: AccessMode) {
+        if self.mode() == mode {
+            return;
+        }
+        self.kind = mode.into();
+    }
+
+    /// Freeze this layer: reclassify to `Lower` (read-only) — it stops
+    /// capturing writes; its segment joins the next upper above it.
+    pub fn freeze(&mut self) {
+        self.set_mode(AccessMode::ReadOnly);
+    }
+
+    /// Thaw this layer: reclassify to `Upper` (read-write) — it starts a new
+    /// segment capturing the lowers directly beneath it.
+    pub fn thaw(&mut self) {
+        self.set_mode(AccessMode::ReadWrite);
+    }
+
+    /// Current access mode of this layer (`kind` as `AccessMode`).
+    pub fn mode(&self) -> AccessMode {
+        self.kind.into()
     }
 
     #[allow(dead_code)]
@@ -559,19 +681,35 @@ fn resolve_anchored(raw: &Path, host_cwd: &Path, mkdir: bool) -> io::Result<Anch
 /// layers at a single guest path.
 ///
 /// `origin` is the immutable pre-resolve `Mount::Overlay` spec.
-/// `resolved_layers` is populated during [`prepare`](Filesystem::prepare).
+/// `layers` is populated during [`prepare`](Filesystem::prepare).
+///
+/// **Segment rule** (all precedence): each upper captures the contiguous run
+/// of lowers directly beneath it until the next upper (0+ lowers) — the CoW
+/// (copy-up) target for that segment. `freeze()`/`thaw()`/`mode()` on the
+/// filesystem apply to every layer; drill into `layers` for per-layer
+/// control.
 #[derive(Clone, Debug)]
 pub struct OverlayFilesystem {
     /// The immutable `Mount::Overlay` that produced this filesystem
     /// (pre-resolve).
     pub origin: Mount,
-    /// Resolved overlay layers (canonicalized, with TOCTOU anchors).
-    resolved_layers: Vec<ResolvedOverlayLayer>,
+    /// Resolved overlay layers (canonicalized, with TOCTOU anchors),
+    /// topmost last. Each layer's `kind` doubles as its access mode
+    /// (`Lower` = frozen, `Upper` = live).
+    pub layers: Vec<ResolvedOverlayLayer>,
 }
 
 impl Filesystem for OverlayFilesystem {
     fn clone_box(&self) -> Box<dyn Filesystem> {
         Box::new(self.clone())
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
     }
 
     fn origin(&self) -> Option<&Mount> {
@@ -580,7 +718,7 @@ impl Filesystem for OverlayFilesystem {
 
     fn try_unmap_host_path(&self, host_path: &Path) -> Option<PathBuf> {
         let mount_point = self.origin.mount_point();
-        for layer in self.resolved_layers.iter().rev() {
+        for layer in self.layers.iter().rev() {
             if let Ok(suffix) = host_path.strip_prefix(layer.path()) {
                 return Some(super::normalize_path(mount_point.join(suffix)));
             }
@@ -593,7 +731,27 @@ impl Filesystem for OverlayFilesystem {
     }
 
     fn has_writable_layer(&self) -> bool {
-        self.resolved_layers.iter().any(|l| l.is_upper())
+        self.layers.iter().any(|l| l.is_upper())
+    }
+
+    fn set_mode(&mut self, mode: AccessMode) {
+        // No-op when every layer already has this mode (e.g. freezing an
+        // already-frozen mount) — per-layer, not aggregate: on a mixed stack
+        // `set_mode(ReadWrite)` must still flip the frozen layers.
+        if self.layers.iter().all(|l| l.mode() == mode) {
+            return;
+        }
+        for layer in &mut self.layers {
+            layer.set_mode(mode);
+        }
+    }
+
+    fn mode(&self) -> AccessMode {
+        if self.layers.iter().any(|l| l.is_upper()) {
+            AccessMode::ReadWrite
+        } else {
+            AccessMode::ReadOnly
+        }
     }
 
     fn to_os_string(&self) -> OsString {
@@ -609,7 +767,7 @@ impl Filesystem for OverlayFilesystem {
             .iter()
             .map(|spec| ResolvedOverlayLayer::prepare_from(spec, host_cwd, mkdir))
             .collect::<io::Result<_>>()?;
-        self.resolved_layers = resolved;
+        self.layers = resolved;
         Ok(())
     }
 
@@ -625,7 +783,7 @@ impl Filesystem for OverlayFilesystem {
     ) -> io::Result<ResolutionResult> {
         resolve_layer_stack(
             vfs,
-            &self.resolved_layers,
+            &self.layers,
             mount_point,
             sub_path,
             original_path,
@@ -635,7 +793,7 @@ impl Filesystem for OverlayFilesystem {
     }
 
     fn writable_host_for(&self, sub_path: &Path) -> Option<PathBuf> {
-        let upper = self.resolved_layers.iter().rfind(|l| l.is_upper())?;
+        let upper = self.layers.iter().rfind(|l| l.is_upper())?;
         Some(upper.path().join(sub_path))
     }
 
@@ -647,7 +805,7 @@ impl Filesystem for OverlayFilesystem {
         get_inode: &dyn Fn(u64, u64) -> u64,
     ) {
         use std::os::unix::ffi::OsStrExt;
-        for layer in &self.resolved_layers {
+        for layer in &self.layers {
             let layer_path = layer.path().join(sub_path);
             if let Ok(dir) = std::fs::read_dir(&layer_path) {
                 let entry_dir_path = layer_path.clone();
@@ -704,7 +862,7 @@ impl Filesystem for OverlayFilesystem {
     }
 
     fn lower_dir_exists(&self, sub_path: &Path) -> bool {
-        self.resolved_layers
+        self.layers
             .iter()
             .filter(|l| l.is_lower())
             .any(|l| l.path().join(sub_path).is_dir())
@@ -716,7 +874,7 @@ impl Filesystem for OverlayFilesystem {
         unwhiteouted: &HashSet<Vec<u8>>,
     ) -> bool {
         use std::os::unix::ffi::OsStrExt;
-        for layer in self.resolved_layers.iter().filter(|l| l.is_lower()) {
+        for layer in self.layers.iter().filter(|l| l.is_lower()) {
             let lower_dir = layer.path().join(sub_path);
             if lower_dir.is_dir()
                 && let Ok(dir) = std::fs::read_dir(&lower_dir)
@@ -738,13 +896,11 @@ impl Filesystem for OverlayFilesystem {
 
     fn whiteout_host_for_rename(&self, sub_path: &Path, _source_host: &Path) -> Option<PathBuf> {
         let ro_match = self
-            .resolved_layers
+            .layers
             .iter()
             .rposition(|l| l.is_lower() && l.path().join(sub_path).symlink_metadata().is_ok())?;
 
-        let up = self.resolved_layers[ro_match + 1..]
-            .iter()
-            .find(|l| l.is_upper())?;
+        let up = self.layers[ro_match + 1..].iter().find(|l| l.is_upper())?;
 
         let upper_host = up.path().join(sub_path);
         let parent = upper_host.parent()?;
@@ -753,9 +909,7 @@ impl Filesystem for OverlayFilesystem {
     }
 
     fn dir_exists_at(&self, sub_path: &Path) -> bool {
-        self.resolved_layers
-            .iter()
-            .any(|l| l.path().join(sub_path).is_dir())
+        self.layers.iter().any(|l| l.path().join(sub_path).is_dir())
     }
 }
 
@@ -822,6 +976,22 @@ pub(super) fn resolve_layer_stack(
 
     let upper = uppers.last().copied();
 
+    // All layers *except the top upper*, top → bottom. The top upper's
+    // subtree is walked with priority (`current_upper_dir`); everything else
+    // — lowers, frozen (snapshotted) layers, and **non-top uppers** — is
+    // walked here. A file found in a live non-top upper is writable in place;
+    // a file found in a read-only layer copies up to the first upper
+    // at-or-above it (the segment rule: each upper captures the contiguous
+    // run of read-only layers directly beneath it until the next upper).
+    let below: Vec<&ResolvedOverlayLayer> = match upper {
+        Some(up) => layers
+            .iter()
+            .filter(|l| !std::ptr::eq(*l, up))
+            .rev()
+            .collect(),
+        None => layers.iter().rev().collect(),
+    };
+
     let mut current_upper_dir = if let Some(up) = upper {
         up.path().to_path_buf()
     } else {
@@ -838,12 +1008,17 @@ pub(super) fn resolve_layer_stack(
             .to_path_buf()
     };
     let mut is_in_lower = false;
+    // True when the below-walk found the candidate in a live (non-top) upper:
+    // the file is writable in place — no copy-up, no EROFS.
+    let mut found_below_upper = false;
     let mut found_lower_path = PathBuf::new();
     let mut lower_blocked = false;
-    // The lowest layer the lower-walk may descend to: a directory found with
+    // The deepest layer the below-walk may descend to: a directory found with
     // an opaque marker in a *frozen* (recycled) layer blocks everything below
-    // it — the walk may check that layer and above, not below.
-    let mut floor: usize = 0;
+    // it — the walk may check that layer and above, not below. Index into the
+    // top→bottom `below` list (the opaque layer itself is allowed; deeper
+    // layers — higher indices — are not).
+    let mut floor: Option<usize> = None;
     let mut final_file_type: Option<fs::FileType> = None;
 
     let mut current_guest_path = mount_point.to_path_buf();
@@ -900,11 +1075,13 @@ pub(super) fn resolve_layer_stack(
         let mut next_lower = PathBuf::new();
         let mut next_lower_meta: Option<fs::Metadata> = None;
         if !is_resurrection && !lower_blocked {
-            // Walk the lowers top → bottom, honoring each layer's markers —
-            // a frozen (snapshotted) upper carries whiteouts and opaque dirs
-            // that must mask everything below them.
-            for (k, low) in lowers.iter().enumerate().rev() {
-                if k < floor {
+            // Walk the non-top-upper layers top → bottom, honoring each
+            // layer's markers — a frozen (snapshotted) layer carries
+            // whiteouts and opaque dirs that must mask everything below it.
+            for (k, low) in below.iter().enumerate() {
+                if let Some(floor) = floor
+                    && k > floor
+                {
                     // A higher layer's opaque directory blocks the layers
                     // below it (frozen-upper snapshot semantics).
                     break;
@@ -938,12 +1115,13 @@ pub(super) fn resolve_layer_stack(
                     next_lower = candidate.clone();
                     next_lower_meta = Some(meta.clone());
                     found_lower_path_meta = Some(meta.clone());
+                    found_below_upper = low.is_upper();
                     ctx.fingerprint.record_with_meta(&candidate, &meta);
-                    trace!(host_path = ?next_lower, "Found in lower layer");
+                    trace!(host_path = ?next_lower, "Found in layer below the top upper");
                     if meta.is_dir() && candidate.join(WH_WH_OPQ).exists() {
                         // The found dir is a frozen upper's opaque dir: deeper
                         // resolution must not descend below this layer.
-                        floor = k;
+                        floor = Some(k);
                     }
                     break;
                 }
@@ -1130,6 +1308,21 @@ pub(super) fn resolve_layer_stack(
     }
 
     if is_in_lower {
+        if found_below_upper {
+            // The file lives in a live (non-top) upper: every intent resolves
+            // in place — the layer is already writable, so no copy-up is
+            // planned and nothing is read-only.
+            return Ok(ResolutionResult {
+                mutations: Vec::new(),
+                guest_path: original_path.to_path_buf(),
+                host_path: found_lower_path,
+                suppress_syscall: false,
+                is_virtual: false,
+                is_mount_transformed: true,
+                file_type: final_file_type,
+            });
+        }
+
         let target_low = layers
             .iter()
             .filter(|l| l.is_lower())
@@ -1572,6 +1765,14 @@ impl Filesystem for EmptyFilesystem {
         Box::new(self.clone())
     }
 
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+
     fn origin(&self) -> Option<&Mount> {
         None
     }
@@ -1586,6 +1787,15 @@ impl Filesystem for EmptyFilesystem {
 
     fn has_writable_layer(&self) -> bool {
         false
+    }
+
+    fn set_mode(&mut self, _mode: AccessMode) {
+        // Empty filesystems present an empty read-only directory; the mode is
+        // always ReadOnly — no state to flip.
+    }
+
+    fn mode(&self) -> AccessMode {
+        AccessMode::ReadOnly
     }
 
     fn to_os_string(&self) -> OsString {

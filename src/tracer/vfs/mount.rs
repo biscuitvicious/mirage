@@ -38,6 +38,29 @@ impl AccessMode {
     }
 }
 
+// An overlay layer's kind *is* its access mode: `Lower` is frozen
+// (read-only), `Upper` is live (read-write). `freeze()`/`thaw()` on a layer
+// reclassify its kind — no other state changes, so the kind-driven resolve
+// (segment rule: each upper captures the contiguous run of lowers beneath it
+// until the next upper, 0+) composes with any layer combination.
+impl From<AccessMode> for OverlayLayerKind {
+    fn from(mode: AccessMode) -> Self {
+        match mode {
+            AccessMode::ReadOnly => OverlayLayerKind::Lower,
+            AccessMode::ReadWrite => OverlayLayerKind::Upper,
+        }
+    }
+}
+
+impl From<OverlayLayerKind> for AccessMode {
+    fn from(kind: OverlayLayerKind) -> Self {
+        match kind {
+            OverlayLayerKind::Lower => AccessMode::ReadOnly,
+            OverlayLayerKind::Upper => AccessMode::ReadWrite,
+        }
+    }
+}
+
 /// Specifies the operational type of an overlay layer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum OverlayLayerKind {
@@ -743,6 +766,24 @@ impl MountStack {
         self.filesystems.iter()
     }
 
+    /// Returns the filesystem whose mount point captures `guest_path`
+    /// (most recently pushed wins — reverse-lookup priority).
+    pub fn get(&self, guest_path: &Path) -> Option<&dyn Filesystem> {
+        self.filesystems
+            .iter()
+            .rfind(|fs| guest_path.starts_with(fs.mount_point()))
+            .map(|fs| fs.as_ref() as &dyn Filesystem)
+    }
+
+    /// Mutable variant of [`Self::get`] — for live mode changes
+    /// (`freeze`/`thaw`/`mode`).
+    pub fn get_mut(&mut self, guest_path: &Path) -> Option<&mut dyn Filesystem> {
+        self.filesystems
+            .iter_mut()
+            .rfind(|fs| guest_path.starts_with(fs.mount_point()))
+            .map(|fs| fs.as_mut() as &mut dyn Filesystem)
+    }
+
     pub fn len(&self) -> usize {
         self.filesystems.len()
     }
@@ -1016,11 +1057,52 @@ impl VFS {
 
     #[tracing::instrument(level = tracing::Level::TRACE, skip(self))]
     pub fn find_mount(&self, guest_path: &Path) -> Option<&dyn Filesystem> {
-        self.mount_stack
-            .filesystems
-            .iter()
-            .rfind(|fs| guest_path.starts_with(fs.mount_point()))
-            .map(|fs| fs.as_ref() as &dyn Filesystem)
+        self.mount_stack.get(guest_path)
+    }
+
+    /// Mutable variant of [`Self::find_mount`] — for live mode changes
+    /// (`freeze`/`thaw`/`mode`).
+    pub fn find_mount_mut(&mut self, guest_path: &Path) -> Option<&mut dyn Filesystem> {
+        self.mount_stack.get_mut(guest_path)
+    }
+
+    /// Set the access mode of the mount capturing `guest_path` — and only
+    /// that. Invalidates the resolution cache: a mode flip changes no host
+    /// mtimes, so cached resolutions (including copy-up plans) would stay
+    /// valid by fingerprint but stale in semantics — a stale copy-up could
+    /// commit *into a frozen layer*. The invalidation is epoch-based
+    /// (`ResolutionCache::clear` bumps an atomic epoch), so it is race-free
+    /// even against an in-flight resolution: its insert carries the
+    /// pre-bump epoch and is dropped or never served. When the VFS becomes
+    /// shared, the flip + epoch bump must sit in one critical section (the
+    /// per-guest `Mutex`, phase M2 of plan/TOKIO_MULTITHREADED_HYPERVISOR.md).
+    pub fn set_mount_mode(&mut self, guest_path: &Path, mode: AccessMode) -> io::Result<()> {
+        let Some(fs) = self.find_mount_mut(guest_path) else {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("no mount captures {}", guest_path.display()),
+            ));
+        };
+        // Setting the same mode is a no-op — in particular it must NOT
+        // invalidate the resolution cache (nothing changed).
+        if fs.mode() == mode {
+            return Ok(());
+        }
+        fs.set_mode(mode);
+        self.clear_cache();
+        Ok(())
+    }
+
+    /// Freeze the mount capturing `guest_path`: seal it against mutations
+    /// (ReadOnly). Cache-safe wrapper over `Filesystem::freeze`.
+    pub fn freeze_mount(&mut self, guest_path: &Path) -> io::Result<()> {
+        self.set_mount_mode(guest_path, AccessMode::ReadOnly)
+    }
+
+    /// Thaw the mount capturing `guest_path`: re-open it for mutations
+    /// (ReadWrite). Cache-safe wrapper over `Filesystem::thaw`.
+    pub fn thaw_mount(&mut self, guest_path: &Path) -> io::Result<()> {
+        self.set_mount_mode(guest_path, AccessMode::ReadWrite)
     }
 
     /// Checks if there's a writable mount point at or below the given guest

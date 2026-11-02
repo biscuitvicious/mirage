@@ -2,6 +2,7 @@ pub mod assault;
 pub mod file_bind;
 pub mod general;
 pub mod idempotency;
+pub mod mode;
 pub mod mount;
 pub mod overlay;
 pub mod overlay_layers;

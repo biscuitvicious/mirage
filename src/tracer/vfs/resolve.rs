@@ -173,7 +173,11 @@ impl VFS {
             symlinks,
         };
 
-        let result = if let Some(result) = self.resolution_cache.lookup(&key) {
+        // Snapshot the epoch before the first lookup: the result is only
+        // valid while the mount state is unchanged. `insert` re-checks it —
+        // a result computed across a mode flip / mount mutation is dropped.
+        let epoch = self.resolution_cache.epoch();
+        let result = if let Some(result) = self.resolution_cache.lookup(&key, epoch) {
             trace!(path = %normalized.display(), "Cache HIT");
             self.stats.borrow_mut().vfs.record_cache_hit();
             Ok(result)
@@ -187,7 +191,7 @@ impl VFS {
                 res.mutations = ctx.mutations.clone();
 
                 self.resolution_cache
-                    .insert(key, res.clone(), ctx.fingerprint);
+                    .insert(key, res.clone(), ctx.fingerprint, epoch);
                 trace!(path = %normalized.display(), "Cache MISS");
                 Ok(res)
             } else {
