@@ -1294,6 +1294,105 @@ fn test_tokio_run_async_reactor(#[case] gauntlet: Gauntlet) -> Result<()> {
     Ok(())
 }
 
+/// Phase M4: `Mirage::spawn_async` — N guests running concurrently as N Tokio
+/// tasks on a single multi-threaded Tokio runtime.
+#[apply(gauntlet_test)]
+fn test_spawn_async_many_guests(#[case] gauntlet: Gauntlet) -> Result<()> {
+    if !gauntlet.is_library() {
+        return Ok(());
+    }
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .enable_all()
+        .build()?;
+    let mirage = case_mirage(&gauntlet);
+    rt.block_on(async move {
+        let commands = vec![
+            ("/bin/sh", vec!["-c", "exit 10"]),
+            ("/bin/sh", vec!["-c", "exit 20"]),
+            ("/bin/sh", vec!["-c", "exit 30"]),
+            ("/bin/sh", vec!["-c", "exit 40"]),
+        ];
+        let children = mirage.spawn_async_ref(commands)?;
+        assert_eq!(children.len(), 4);
+
+        let mut statuses = Vec::new();
+        for child in children {
+            let status = child.wait_async().await?;
+            statuses.push(status.code());
+        }
+        assert_eq!(statuses, vec![Some(10), Some(20), Some(30), Some(40)]);
+        Ok::<(), anyhow::Error>(())
+    })?;
+    Ok(())
+}
+
+/// Phase M4: `Mirage::spawn_async_one` — single guest running as a Tokio task.
+#[apply(gauntlet_test)]
+fn test_spawn_async_one_guest(#[case] gauntlet: Gauntlet) -> Result<()> {
+    if !gauntlet.is_library() {
+        return Ok(());
+    }
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()?;
+    let mirage = case_mirage(&gauntlet);
+    rt.block_on(async move {
+        let child = mirage.spawn_async_one_ref("/bin/sh", ["-c", "exit 25"])?;
+        let status = child.wait_async().await?;
+        assert_eq!(status.code(), Some(25));
+        Ok::<(), anyhow::Error>(())
+    })?;
+    Ok(())
+}
+
+/// Phase M4: `Mirage::spawn_async` with streamed piped stdout across multiple
+/// async tasks.
+#[apply(gauntlet_test)]
+fn test_spawn_async_stream_output(#[case] gauntlet: Gauntlet) -> Result<()> {
+    if !gauntlet.is_library() {
+        return Ok(());
+    }
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(3)
+        .enable_all()
+        .build()?;
+    let mirage = case_mirage(&gauntlet).stdout(Stdio::piped());
+    rt.block_on(async move {
+        let commands = vec![
+            ("/bin/sh", vec!["-c", "printf 'task-alpha\\n'; sleep 2"]),
+            ("/bin/sh", vec!["-c", "printf 'task-beta\\n'; sleep 2"]),
+            ("/bin/sh", vec!["-c", "printf 'task-gamma\\n'; sleep 2"]),
+        ];
+        let children = mirage.spawn_async_ref(commands)?;
+        assert_eq!(children.len(), 3);
+
+        let streams: Vec<_> = children
+            .into_iter()
+            .map(|child| child.stream_output())
+            .collect::<anyhow::Result<Vec<_>>>()?;
+
+        let mut outputs = Vec::new();
+        for mut stream in streams {
+            let rx = stream.stdout.take().expect("stdout piped");
+            let mut bytes = Vec::new();
+            while let Ok(chunk) = rx.recv() {
+                bytes.extend_from_slice(&chunk);
+            }
+            outputs.push(String::from_utf8_lossy(&bytes).to_string());
+            let status = stream.wait()?;
+            assert_eq!(status.code(), Some(0));
+        }
+
+        assert_eq!(outputs[0], "task-alpha\n");
+        assert_eq!(outputs[1], "task-beta\n");
+        assert_eq!(outputs[2], "task-gamma\n");
+        Ok::<(), anyhow::Error>(())
+    })?;
+    Ok(())
+}
+
 /// `spawn_in_guest` + `exit_code` probe + `join`, non-blocking.
 #[apply(gauntlet_test)]
 fn test_guest_closure_spawn_then_join(#[case] gauntlet: Gauntlet) -> Result<()> {

@@ -460,6 +460,28 @@ impl Child {
         self.finish()
     }
 
+    /// Asynchronously wait until the guest exits and return its exit status
+    /// without blocking the driving Tokio runtime thread (Phase M4).
+    pub async fn wait_async(mut self) -> Result<std::process::ExitStatus> {
+        let result = match self.cached_result.take() {
+            Some(result) => result,
+            None => {
+                if let Ok(res) = self.result_rx.try_recv() {
+                    res
+                } else {
+                    let rx = std::mem::replace(&mut self.result_rx, mpsc::channel().1);
+                    tokio::task::spawn_blocking(move || rx.recv().map_err(|e| anyhow!(e)))
+                        .await
+                        .map_err(|e| anyhow!(e))??
+                }
+            }
+        };
+        if let Some(thread) = self.thread.take() {
+            let _ = tokio::task::spawn_blocking(move || thread.join()).await;
+        }
+        result
+    }
+
     /// Run the guest to completion, capturing its piped stdout/stderr and exit
     /// status ([`std::process::Command::output`] parity for a live [`Child`]).
     ///

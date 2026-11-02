@@ -666,6 +666,18 @@ impl Hypervisor {
                             stats.lock().wait_time += wait_start.elapsed();
                             stats.lock().stop_counts.record(&status);
                         }
+                        if let Some(idx) = self.root_index.get(&pid) {
+                            let raw = match status {
+                                WaitStatus::Exited(_, code) => Some((code as u32) << 8),
+                                WaitStatus::Signaled(_, sig, core) => {
+                                    Some(((sig.raw() as u32) & 0x7f) | if core { 0x80 } else { 0 })
+                                }
+                                _ => None,
+                            };
+                            if let Some(raw) = raw {
+                                self.roots[*idx].exit_status.get_or_insert(raw);
+                            }
+                        }
                         let busy_start = Instant::now();
                         if let Err(e) = self.dispatch_wait_status(pid, status) {
                             warn!(?pid, error = ?e, "Error occurred in wait status dispatch");

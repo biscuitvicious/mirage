@@ -596,6 +596,61 @@ impl Mirage {
         Bootstrap::start_many(opts)
     }
 
+    /// Spawn N traced guests concurrently as Tokio tasks on the current
+    /// runtime ([`Bootstrap::spawn_async`], Phase M4).
+    ///
+    /// Main contract for [`Self::spawn_async_ref`]: takes already-owned
+    /// `(cmd, args)` pairs, moving them in without copying.
+    pub fn spawn_async(self, commands: Vec<(OsString, Vec<OsString>)>) -> Result<Vec<Child>> {
+        let opts = commands
+            .into_iter()
+            .map(|(cmd, args)| self.clone().into_options(cmd, args))
+            .collect();
+        Bootstrap::spawn_async(opts)
+    }
+
+    /// Convenience over [`Self::spawn_async`] for borrowed string-likes
+    /// (`(cmd, args)` pairs of `impl AsRef<OsStr>`): converts by copying.
+    pub fn spawn_async_ref<I, C, A>(self, commands: I) -> Result<Vec<Child>>
+    where
+        I: IntoIterator<Item = (C, A)>,
+        C: AsRef<OsStr>,
+        A: IntoIterator,
+        A::Item: AsRef<OsStr>,
+    {
+        let opts = commands
+            .into_iter()
+            .map(|(cmd, args)| {
+                let args = args
+                    .into_iter()
+                    .map(|a| a.as_ref().to_os_string())
+                    .collect();
+                self.clone().into_options(cmd.as_ref().to_os_string(), args)
+            })
+            .collect();
+        Bootstrap::spawn_async(opts)
+    }
+
+    /// Convenience to spawn a single guest as a Tokio task on the current
+    /// runtime (Phase M4).
+    pub fn spawn_async_one(self, cmd: OsString, args: Vec<OsString>) -> Result<Child> {
+        let mut children = Bootstrap::spawn_async(vec![self.into_options(cmd, args)])?;
+        Ok(children.swap_remove(0))
+    }
+
+    /// Convenience over [`Self::spawn_async_one`] for borrowed string-likes.
+    pub fn spawn_async_one_ref(
+        self,
+        cmd: impl AsRef<OsStr>,
+        args: impl IntoIterator<Item = impl AsRef<OsStr>>,
+    ) -> Result<Child> {
+        let args = args
+            .into_iter()
+            .map(|a| a.as_ref().to_os_string())
+            .collect();
+        self.spawn_async_one(cmd.as_ref().to_os_string(), args)
+    }
+
     /// Run a registered in-guest closure to completion inside the virtual
     /// filesystem and return its typed result (Phase 10). `name` must match a
     /// [`register_guest_entrypoint!`](crate::register_guest_entrypoint!)
@@ -939,6 +994,141 @@ impl Bootstrap {
                 loop_tx: Some(control.fork()?),
             });
         }
+        Ok(children)
+    }
+
+    /// Spawn N traced guests concurrently as Tokio tasks on the current
+    /// Tokio runtime ([`Mirage::spawn_async`], Phase M4).
+    ///
+    /// Each guest runs its own [`Hypervisor`] wired to Tokio's reactor,
+    /// swept on wakeup by the process-global SIGCHLD self-pipe. Returns one
+    /// live [`Child`] per guest immediately; each child reports its status
+    /// independently over its own channel without blocking others.
+    pub fn spawn_async(opts: Vec<BootstrapOptions>) -> Result<Vec<Child>> {
+        let n = opts.len();
+        if n == 0 {
+            return Ok(Vec::new());
+        }
+
+        let mut inits = Vec::with_capacity(n);
+        for opt in opts {
+            let init = match Self::new(opt)? {
+                Bootstrap::Init(init) => init,
+                _ => unreachable!("Bootstrap::new must produce Bootstrap::Init"),
+            };
+            inits.push(init);
+        }
+
+        let (pipes_txs, pipes_rxs): (Vec<_>, Vec<_>) = (0..n).map(|_| mpsc::channel()).unzip();
+        let (result_txs, result_rxs): (Vec<_>, Vec<_>) = (0..n).map(|_| mpsc::channel()).unzip();
+        let mut controls = Vec::with_capacity(n);
+
+        for (i, init) in inits.into_iter().enumerate() {
+            let (loop_tx, loop_rx) = mpsc::channel::<LoopMsg>();
+            let mut wake_fds = [0; 2];
+            let rc =
+                unsafe { libc::pipe2(wake_fds.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) };
+            if rc != 0 {
+                return Err(anyhow!(
+                    "pipe2 for loop control failed: {}",
+                    io::Error::last_os_error()
+                ));
+            }
+            let ctrl_wake = unsafe { OwnedFd::from_raw_fd(wake_fds[0]) };
+            let control = LoopControl::new(loop_tx, unsafe { OwnedFd::from_raw_fd(wake_fds[1]) });
+            controls.push(control);
+
+            let pipes_tx = pipes_txs[i].clone();
+            let result_tx = result_txs[i].clone();
+
+            std::thread::Builder::new()
+                .name(format!("mirage-worker-{}", i))
+                .spawn(move || {
+                    let rt = match tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                    {
+                        Ok(rt) => rt,
+                        Err(e) => {
+                            let msg = e.to_string();
+                            let _ = pipes_tx.send(Err(anyhow!(msg.clone())));
+                            let _ = result_tx.send(Err(anyhow!(msg)));
+                            return;
+                        }
+                    };
+
+                    rt.block_on(async move {
+                        let handover = match init.dispatch() {
+                            Ok(Bootstrap::Handover(h)) => *h,
+                            Ok(_) => unreachable!("dispatch must produce Handover"),
+                            Err(e) => {
+                                let _ = pipes_tx.send(Err(anyhow!(e.to_string())));
+                                let _ = result_tx.send(Err(anyhow!(e.to_string())));
+                                return;
+                            }
+                        };
+
+                        let BootstrapHandover {
+                            vfs,
+                            stats,
+                            root_thread,
+                            seccomp,
+                            identity,
+                            parent_pipes,
+                        } = handover;
+
+                        let _ = pipes_tx.send(Ok(parent_pipes));
+
+                        let mut hypervisor = Hypervisor::new_many(
+                            vec![RootInput {
+                                pid: root_thread.pid,
+                                vfs,
+                                stats,
+                                root_thread,
+                                seccomp,
+                                identity,
+                            }],
+                            Some(loop_rx),
+                            Some(ctrl_wake),
+                            true,
+                        );
+
+                        let res = hypervisor.run_async().await;
+                        let status_res = res.map(|mut v| {
+                            v.pop()
+                                .unwrap_or_else(|| std::process::ExitStatus::from_raw(0))
+                        });
+                        let _ = result_tx.send(status_res);
+                    });
+                })
+                .context("failed to spawn worker thread")?;
+        }
+
+        let mut children = Vec::with_capacity(n);
+        for (pipes_rx, result_rx) in pipes_rxs.into_iter().zip(result_rxs) {
+            let parent_pipes = match pipes_rx.recv() {
+                Ok(Ok(pipes)) => pipes,
+                Ok(Err(e)) => return Err(e),
+                Err(_) => return Err(anyhow!("hypervisor task terminated during bootstrap")),
+            };
+            let ParentPipes {
+                stdin,
+                stdout,
+                stderr,
+            } = parent_pipes;
+
+            let control = controls.remove(0);
+            children.push(Child {
+                thread: None,
+                result_rx,
+                cached_result: None,
+                stdin,
+                stdout,
+                stderr,
+                loop_tx: Some(control),
+            });
+        }
+
         Ok(children)
     }
 
@@ -1416,6 +1606,12 @@ impl Drop for CreatedPipes {
     }
 }
 
+/// Serializes the critical section around `posix_spawn` where non-CLOEXEC FDs
+/// (trampoline bootstrap pipes and embedder inherited FDs) are temporarily
+/// inheritable. Without serialization across threads, concurrent spawns would
+/// inherit sibling threads' unclosed pipes, causing pipe EOF delays and hangs.
+static SPAWN_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 impl BootstrapInit {
     fn create_pipe(flags: i32) -> Result<(i32, i32)> {
         let mut fds = [0; 2];
@@ -1425,15 +1621,9 @@ impl BootstrapInit {
     }
 
     pub fn dispatch(self) -> Result<Bootstrap> {
-        let (read_error_fd, write_error_fd) = Self::create_pipe(0)?;
-        let (sync_pipe_read, sync_pipe_write) = Self::create_pipe(0)?;
-        let (payload_read, payload_write) = Self::create_pipe(0)?;
-
-        unsafe {
-            libc::fcntl(read_error_fd, libc::F_SETFD, libc::FD_CLOEXEC);
-            libc::fcntl(sync_pipe_write, libc::F_SETFD, libc::FD_CLOEXEC);
-            libc::fcntl(payload_write, libc::F_SETFD, libc::FD_CLOEXEC);
-        }
+        let (read_error_fd, write_error_fd) = Self::create_pipe(libc::O_CLOEXEC)?;
+        let (sync_pipe_read, sync_pipe_write) = Self::create_pipe(libc::O_CLOEXEC)?;
+        let (payload_read, payload_write) = Self::create_pipe(libc::O_CLOEXEC)?;
 
         let env_preview = self
             .envp
@@ -1634,6 +1824,13 @@ impl BootstrapInit {
             }
         }
 
+        let _spawn_guard = SPAWN_LOCK.lock().unwrap();
+
+        // Clear CLOEXEC on the bootstrap pipe ends intended for this child.
+        for &fd in &[write_error_fd, sync_pipe_read, payload_read] {
+            unsafe { libc::fcntl(fd, libc::F_SETFD, 0) };
+        }
+
         // Phase 12: clear CLOEXEC on the inherited fds for this spawn so the
         // guest inherits them (the closure reads them via `InheritedFd`);
         // restore the flags after spawn, on every path.
@@ -1699,6 +1896,8 @@ impl BootstrapInit {
             libc::close(sync_pipe_read);
             libc::close(payload_read);
         }
+
+        drop(_spawn_guard);
 
         if spawn_res != 0 {
             unsafe {
