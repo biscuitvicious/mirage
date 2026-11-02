@@ -281,7 +281,7 @@ fn resolve_exec_target_rec(
     if let Some(interp_path) = read_elf_interp(&resolved.host_path)? {
         let cwd = thread.env.lock().cwd.clone();
         let target = resolve_elf_interpreter(
-            &*thread.vfs.lock(),
+            &thread.vfs.lock(),
             &cwd,
             &resolved.host_path,
             interp_path,

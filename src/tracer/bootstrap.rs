@@ -2338,7 +2338,7 @@ impl BootstrapForkParent {
                         // Backwards mapping is bootstrap-only: the parent
                         // opened these FDs before mirage existed, so only the
                         // host name is known. Result is cached in fd_paths.
-                        let guest_path = vfs::mask_host_path(&*self.vfs.lock(), &path);
+                        let guest_path = vfs::mask_host_path(&self.vfs.lock(), &path);
                         thread.env.lock().fd_paths.insert(raw_fd, guest_path);
                     }
                 }

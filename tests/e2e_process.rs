@@ -1276,6 +1276,24 @@ fn test_run_async_exit_status(#[case] gauntlet: Gauntlet) -> Result<()> {
     Ok(())
 }
 
+/// Phase M3: `Mirage::run_async` driven by a real multi-threaded Tokio runtime
+/// reactor (using `tokio::io::unix::AsyncFd` on the SIGCHLD wakeup pipe).
+#[apply(gauntlet_test)]
+fn test_tokio_run_async_reactor(#[case] gauntlet: Gauntlet) -> Result<()> {
+    if !gauntlet.is_library() {
+        return Ok(());
+    }
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()?;
+    let mirage = case_mirage(&gauntlet);
+    let status =
+        rt.block_on(async move { mirage.run_async_ref("/bin/sh", ["-c", "exit 19"]).await })?;
+    assert_eq!(status.code(), Some(19));
+    Ok(())
+}
+
 /// `spawn_in_guest` + `exit_code` probe + `join`, non-blocking.
 #[apply(gauntlet_test)]
 fn test_guest_closure_spawn_then_join(#[case] gauntlet: Gauntlet) -> Result<()> {

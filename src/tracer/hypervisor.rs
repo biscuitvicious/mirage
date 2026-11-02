@@ -69,6 +69,17 @@ pub(crate) struct LoopControl {
     wake: OwnedFd,
 }
 
+/// Newtype wrapper over a RawFd so it implements `AsRawFd` for `AsyncFd`
+/// without borrowing `self` or closing the descriptor on drop.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+struct RawFdWrapper(RawFd);
+
+impl std::os::fd::AsRawFd for RawFdWrapper {
+    fn as_raw_fd(&self) -> RawFd {
+        self.0
+    }
+}
+
 impl LoopControl {
     pub(crate) fn new(tx: mpsc::Sender<LoopMsg>, wake: OwnedFd) -> Self {
         Self { tx, wake }
@@ -312,23 +323,159 @@ impl Hypervisor {
             .collect()
     }
 
-    /// Drive the multiplexed event loop as a `Future` (Phase 11). The future
-    /// owns the loop: `pump(None)` blocks the driving thread on the
-    /// hypervisor's poll set until the next event, so this is equivalent to
-    /// [`Hypervisor::run`]'s loop but structured for an async runtime —
-    /// `tokio::spawn(hypervisor.run_async())` drives it on a worker thread,
-    /// and a reactor can instead own the fds and call
-    /// [`Hypervisor::pump`](Self::pump) with `Duration::ZERO`. Returns one
-    /// status per root, in input order.
+    /// Opt this hypervisor into the event loop by installing/obtaining the
+    /// SIGCHLD wakeup pipe if not already present.
+    pub fn enable_event_loop(&mut self) {
+        if self.wake_read.is_none() {
+            self.wake_read = ensure_sigchld_wakeup();
+        }
+    }
+
+    /// Drive the multiplexed event loop as a `Future` (Phase 11 / Phase M3).
+    ///
+    /// When driven inside a Tokio runtime, this uses Tokio's reactor
+    /// ([`tokio::io::unix::AsyncFd`]) to monitor wakeup sources without
+    /// thread blocking. When driven outside a Tokio runtime (e.g. standalone
+    /// test runners), it falls back to the synchronous `pump(None)` driver.
+    /// Returns one status per root, in input order.
     pub async fn run_async(&mut self) -> anyhow::Result<Vec<std::process::ExitStatus>> {
         self.prepare()?;
+        if self.wake_read.is_none() {
+            self.wake_read = ensure_sigchld_wakeup();
+        }
         if self.wake_read.is_some() {
-            while !self.pump(None)? {}
+            if tokio::runtime::Handle::try_current().is_ok() {
+                self.run_reactor_loop().await?;
+            } else {
+                while !self.pump(None)? {}
+            }
         } else {
             self.run_legacy_loop()?;
         }
         self.finish_and_report();
         Ok(self.collect_statuses())
+    }
+
+    /// Drive one iteration of the event loop asynchronously (Phase M3).
+    ///
+    /// Pumps all immediately ready stops non-blockingly (`Duration::ZERO`).
+    /// If no children remain, returns `Ok(true)`. Otherwise, awaits wakeup fd
+    /// readability from Tokio's reactor and returns `Ok(false)`.
+    pub async fn pump_async(&mut self) -> anyhow::Result<bool> {
+        if self.pump(Some(std::time::Duration::ZERO))? {
+            return Ok(true);
+        }
+        self.wait_wakeup().await?;
+        Ok(false)
+    }
+
+    /// Wait asynchronously until any of the hypervisor's wakeup sources
+    /// (the SIGCHLD pipe, loop-control wake, or serviced guest pipes) becomes
+    /// readable, or until a fallback 500ms timeout elapses.
+    pub async fn wait_wakeup(&self) -> io::Result<()> {
+        use tokio::io::unix::AsyncFd;
+
+        let async_wake = self
+            .wake_read
+            .as_ref()
+            .map(|f| AsyncFd::new(RawFdWrapper(f.as_raw_fd())))
+            .transpose()?;
+        let async_ctrl = self
+            .ctrl_wake
+            .as_ref()
+            .map(|f| AsyncFd::new(RawFdWrapper(f.as_raw_fd())))
+            .transpose()?;
+
+        let mut pipe_asyncs = Vec::with_capacity(self.pipes.len());
+        for &fd in self.pipes.keys() {
+            if let Ok(afd) = AsyncFd::new(RawFdWrapper(fd)) {
+                pipe_asyncs.push(afd);
+            }
+        }
+
+        tokio::select! {
+            _ = std::future::poll_fn(|cx| {
+                if let Some(w) = &async_wake
+                    && let std::task::Poll::Ready(Ok(mut guard)) = w.poll_read_ready(cx) {
+                        guard.clear_ready();
+                        return std::task::Poll::Ready(());
+                    }
+                if let Some(c) = &async_ctrl
+                    && let std::task::Poll::Ready(Ok(mut guard)) = c.poll_read_ready(cx) {
+                        guard.clear_ready();
+                        return std::task::Poll::Ready(());
+                    }
+                for p in &pipe_asyncs {
+                    if let std::task::Poll::Ready(Ok(mut guard)) = p.poll_read_ready(cx) {
+                        guard.clear_ready();
+                        return std::task::Poll::Ready(());
+                    }
+                }
+                std::task::Poll::Pending
+            }) => {},
+            _ = tokio::time::sleep(std::time::Duration::from_millis(500)) => {},
+        }
+
+        Ok(())
+    }
+
+    /// Reactor-driven event loop (Phase M3): keeps `AsyncFd` registrations
+    /// across iterations and drives `pump(Some(Duration::ZERO))` whenever
+    /// any wakeup fd is readable or the 500ms safety timeout expires.
+    async fn run_reactor_loop(&mut self) -> anyhow::Result<()> {
+        use tokio::io::unix::AsyncFd;
+
+        let async_wake = self
+            .wake_read
+            .as_ref()
+            .map(|f| AsyncFd::new(RawFdWrapper(f.as_raw_fd())))
+            .transpose()?;
+        let mut async_ctrl = self
+            .ctrl_wake
+            .as_ref()
+            .map(|f| AsyncFd::new(RawFdWrapper(f.as_raw_fd())))
+            .transpose()?;
+
+        loop {
+            if self.pump(Some(std::time::Duration::ZERO))? {
+                break;
+            }
+
+            if self.ctrl_wake.is_none() {
+                async_ctrl = None;
+            }
+
+            let mut pipe_asyncs = Vec::with_capacity(self.pipes.len());
+            for &fd in self.pipes.keys() {
+                if let Ok(afd) = AsyncFd::new(RawFdWrapper(fd)) {
+                    pipe_asyncs.push(afd);
+                }
+            }
+
+            tokio::select! {
+                _ = std::future::poll_fn(|cx| {
+                    if let Some(w) = &async_wake
+                        && let std::task::Poll::Ready(Ok(mut guard)) = w.poll_read_ready(cx) {
+                            guard.clear_ready();
+                            return std::task::Poll::Ready(());
+                        }
+                    if let Some(c) = &async_ctrl
+                        && let std::task::Poll::Ready(Ok(mut guard)) = c.poll_read_ready(cx) {
+                            guard.clear_ready();
+                            return std::task::Poll::Ready(());
+                        }
+                    for p in &pipe_asyncs {
+                        if let std::task::Poll::Ready(Ok(mut guard)) = p.poll_read_ready(cx) {
+                            guard.clear_ready();
+                            return std::task::Poll::Ready(());
+                        }
+                    }
+                    std::task::Poll::Pending
+                }) => {},
+                _ = tokio::time::sleep(std::time::Duration::from_millis(500)) => {},
+            }
+        }
+        Ok(())
     }
 
     /// Legacy loop: blocking/`WNOHANG`-polling `waitpid` over every traced
@@ -1036,6 +1183,88 @@ mod tests {
         work_state::PathRewrite,
     };
     use std::path::{Path, PathBuf};
+
+    #[tokio::test]
+    async fn test_async_fd_borrowed() {
+        use std::os::fd::AsFd;
+        use tokio::io::unix::AsyncFd;
+
+        let mut fds = [0; 2];
+        assert_eq!(
+            unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_NONBLOCK | libc::O_CLOEXEC) },
+            0
+        );
+        let read = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+        let write = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+
+        let async_read = AsyncFd::new(read.as_fd()).expect("AsyncFd::new failed");
+        let byte = [42u8];
+        assert_eq!(
+            unsafe { libc::write(write.as_raw_fd(), byte.as_ptr() as *const _, 1) },
+            1
+        );
+
+        let mut guard = async_read.readable().await.expect("readable failed");
+        guard.clear_ready();
+        let mut buf = [0u8; 1];
+        assert_eq!(
+            unsafe { libc::read(read.as_raw_fd(), buf.as_mut_ptr() as *mut _, 1) },
+            1
+        );
+        assert_eq!(buf[0], 42);
+    }
+
+    #[tokio::test]
+    async fn test_hypervisor_wait_wakeup_pipe() {
+        let mut fds = [0; 2];
+        assert_eq!(
+            unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_NONBLOCK | libc::O_CLOEXEC) },
+            0
+        );
+        let read = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+        let write = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+
+        let hyp = Hypervisor {
+            roots: Vec::new(),
+            root_index: HashMap::new(),
+            root_by_stats: HashMap::new(),
+            threads: HashMap::new(),
+            pending_children: HashSet::new(),
+            wake_read: Some(read),
+            ctrl_rx: None,
+            ctrl_wake: None,
+            pipes: HashMap::new(),
+        };
+
+        // Write a byte to wakeup
+        let byte = [1u8];
+        assert_eq!(
+            unsafe { libc::write(write.as_raw_fd(), byte.as_ptr() as *const _, 1) },
+            1
+        );
+
+        // wait_wakeup should return immediately because wake_read is ready
+        hyp.wait_wakeup().await.expect("wait_wakeup failed");
+    }
+
+    #[tokio::test]
+    async fn test_hypervisor_pump_async_completion() {
+        // A hypervisor with no threads/children should immediately complete on
+        // pump_async
+        let mut hyp = Hypervisor {
+            roots: Vec::new(),
+            root_index: HashMap::new(),
+            root_by_stats: HashMap::new(),
+            threads: HashMap::new(),
+            pending_children: HashSet::new(),
+            wake_read: None,
+            ctrl_rx: None,
+            ctrl_wake: None,
+            pipes: HashMap::new(),
+        };
+
+        assert!(hyp.pump_async().await.unwrap());
+    }
 
     /// Tests that PathRewrite correctly records virtualization state.
     /// This is a unit test for the entry->exit state transfer logic.

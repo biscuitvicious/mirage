@@ -22,6 +22,7 @@ use crate::plan::{Exec, Group, Plan};
 pub const INFRA_EXIT_CODE: u8 = 125;
 
 #[async_trait]
+#[allow(clippy::double_must_use)]
 pub trait Logger: Send + Sync {
     async fn log_stdout(&self, thread: &str, line: String) -> Result<()>;
     async fn log_stderr(&self, thread: &str, line: String) -> Result<()>;
