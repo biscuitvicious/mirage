@@ -16,7 +16,7 @@ tracer/
 │   └── mod.rs
 ├── process_env.rs  # Per-process shared state: cwd, fd table, scratch area
 ├── ptrace_ext.rs   # Ptrace convenience extensions
-├── shared.rs       # Shared<T>: Arc<RefCell<T>> + Send/Sync (single-threaded tracer)
+├── shared.rs       # Shared<T>: Arc<Mutex<T>> (Phase M1)
 ├── seccomp.rs      # BPF filter generation
 ├── stats.rs        # Per-program syscall statistics
 ├── thread.rs       # TracedThread: per-thread state + ptrace helpers
@@ -38,7 +38,7 @@ tracer/
 | `Pipeline` / `PipelineChild` | `process/pipeline.rs` | Two-guest composition (`a | b`, Phase 8): one `pipe2(O_CLOEXEC)` shared via the FD-override handover (`left.stdout_fd(write)` / `right.stdin_fd(read)` — the bootstraps consume the parent copies, so EOF/SIGPIPE are kernel-driven). `Mirage::pipe(self, right)` / `Pipeline::new`; `start()` blocks until both guests are bootstrapped; `PipelineChild::wait()` collects `(left, right)` statuses concurrently (a sequential wait can deadlock). A failed left start closes the unhanded-over end; a failed right start leaves the left guest SIGPIPE-ing on both closed ends. The guest trampoline resets SIGPIPE to `SIG_DFL` (std `Command` parity — ignored dispositions survive exec). |
 | `Hypervisor` | `hypervisor.rs` | Event loop. `HashMap<Pid, TracedThread>`. Owned by the `Child`'s background thread. Multi-root (Phase 9): per-root `VFS`/stats/seccomp/identity, root identified via `SharedId` (the stats `Arc`'s stable identity). Multiplexed mode (`start_many`) runs a `poll(2)` loop woken by a process-global SIGCHLD self-pipe handler (installed only when the embedder has no custom handler), sweeping the **tracked** pids with `WNOHANG` (never `waitpid(-1)` — no child stealing) and servicing guest pipes registered via the `LoopMsg` control channel. Single children keep the blocking-`waitpid` loop (benchmarked: the pump is *not* faster — wait4 wins ~2× per stop; `pump()`/`run_async()` are the Phase 11 reactor hooks). |
 | `TracedThread` | `thread.rs` | One per thread. Holds `TraceeThread`, `Shared<ProcessEnvironment>`, `WorkState`. |
-| `Shared<T>` | `shared.rs` | `Arc<RefCell<T>>` with `unsafe impl Send + Sync`. Crosses the thread boundary only as part of the bootstrap state moved atomically into the hypervisor thread (the ptrace relationship is bound to that thread). `RefCell`'s borrow-checker remains the backstop against data races. |
+| `Shared<T>` | `shared.rs` | `Arc<Mutex<T>>` thread-safe interior mutability container for per-process (`ProcessEnvironment`) and per-root (`ProgramStats`) state. Replaced legacy `Arc<RefCell<T>>` with standard `Mutex` (Phase M1). |
 | `ProcessEnvironment` | `process_env.rs` | Per-process (shared across threads): cwd, fd table, scratch area. |
 | `WorkState` | `work_state.rs` | Per-thread transient state: tracked rewrites, mmap injections, signals, group-stop/tracing flags. |
 | `VFS` | `vfs/mod.rs` | Path resolution, CoW, readdir. Holds `mount_stack: MountStack`. |

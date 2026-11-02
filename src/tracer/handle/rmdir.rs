@@ -23,7 +23,7 @@ pub fn handle_rmdir(thread: &mut TracedThread, syscall: &mut CurrentSyscall) -> 
     }
 
     let regs = thread.tracee.registers.load::<EntryStop>()?;
-    let cwd = thread.env.borrow().cwd.clone();
+    let cwd = thread.env.lock().cwd.clone();
     match thread.vfs.readdir(&rewrite.resolved_guest_path, &cwd) {
         Ok(entries) if entries.len() > 2 => {
             debug!(

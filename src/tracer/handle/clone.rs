@@ -45,7 +45,7 @@ pub fn clone_fork_event_stop(
                 debug!(parent = %thread.pid, child = %child_pid, "Process forked");
                 (
                     child_pid.as_raw(),
-                    Shared::new(ProcessEnvironment::inherit_from(&thread.env.borrow())),
+                    Shared::new(ProcessEnvironment::inherit_from(&thread.env.lock())),
                 )
             };
 
@@ -70,9 +70,9 @@ pub fn clone_fork_event_stop(
             child_thread.work.pending.sigstop_suppression = true;
             child_thread.tgid = child_tgid;
 
-            if let Some(parent_scratch) = &thread.env.borrow().scratch_area {
-                child_thread.env.borrow_mut().scratch_area =
-                    Some(TracerScratchArea::new(parent_scratch.orig));
+            let parent_scratch_orig = thread.env.lock().scratch_area.as_ref().map(|s| s.orig);
+            if let Some(orig) = parent_scratch_orig {
+                child_thread.env.lock().scratch_area = Some(TracerScratchArea::new(orig));
             }
 
             child_thread.env = child_env;
@@ -83,7 +83,7 @@ pub fn clone_fork_event_stop(
                 tgid = child_tgid,
                 is_thread = is_thread,
                 was_pending = was_pending,
-                scratch_inherited = thread.env.borrow().scratch_area.is_some(),
+                scratch_inherited = thread.env.lock().scratch_area.is_some(),
                 "Child registered with inherited state"
             );
 

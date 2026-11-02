@@ -88,7 +88,7 @@ impl TracedThread {
     /// For threads (`CLONE_THREAD`), this reflects the shared process identity.
     /// For forked children, it reflects the identity at the time of fork.
     pub fn virtual_identity(&self) -> crate::tracer::process_env::VirtualIdentity {
-        self.env.borrow().virtual_identity.clone()
+        self.env.lock().virtual_identity.clone()
     }
 
     /// Resumes the tracee, delivering the first of any pending signals (FIFO
@@ -219,7 +219,7 @@ impl TracedThread {
             }
         };
 
-        self.stats.borrow_mut().record(sysnr, ret, start_time)
+        self.stats.lock().record(sysnr, ret, start_time)
     }
 
     #[instrument(level = Level::DEBUG, skip(self), fields(%self.pid), err)]

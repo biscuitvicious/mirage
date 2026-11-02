@@ -18,9 +18,9 @@ use crate::{
 use crate::tracer::{thread::TracedThread, work_state::CurrentSyscall};
 
 pub fn resolve_fd(thread: &TracedThread, fd: u64) -> Result<PathBuf> {
-    if let Some(path) = thread.env.borrow().fd_paths.get(&fd) {
+    if let Some(path) = thread.env.lock().fd_paths.get(&fd).cloned() {
         debug!(fd, ?path, pid = %thread.pid, "Resolved FD from env cache");
-        return Ok(path.clone());
+        return Ok(path);
     }
 
     let fd_link = format!("/proc/{}/fd/{}", thread.pid, fd);
@@ -78,7 +78,7 @@ pub fn try_fd_virtualization(
     let regs = thread.tracee.registers.load::<EntryStop>()?;
     let fd = regs.syscall.args[fd_idx];
 
-    let env = thread.env.borrow();
+    let env = thread.env.lock();
     let guest_path = env.fd_paths.get(&fd).cloned();
     let is_synthetic = env.synthetic_fds.contains(&fd);
     drop(env);
@@ -113,7 +113,8 @@ pub fn try_fd_virtualization(
     if intent.is_write()
         && let Some(ref path) = guest_path
     {
-        match thread.vfs.is_read_only(path, &thread.env.borrow().cwd) {
+        let cwd = thread.env.lock().cwd.clone();
+        match thread.vfs.is_read_only(path, &cwd) {
             Ok(true) => {
                 debug!(
                     syscall = %syscall.nr,

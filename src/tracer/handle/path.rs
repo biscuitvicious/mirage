@@ -41,7 +41,7 @@ pub fn resolve_guest_path(
     let path = path.as_ref();
 
     let base = match dirfd {
-        Some(libc::AT_FDCWD) | None => thread.env.borrow().cwd.clone(),
+        Some(libc::AT_FDCWD) | None => thread.env.lock().cwd.clone(),
         Some(fd) => fd::resolve_fd(thread, fd as u64)?,
     };
 
@@ -75,7 +75,7 @@ pub fn resolve_guest_path(
             && let Ok(fd) = fd_os.to_string_lossy().parse::<u64>()
         {
             // If it's a synthetic Mirage FD, we MUST resolve it to a guest path.
-            if thread.env.borrow().synthetic_fds.contains(&fd) {
+            if thread.env.lock().synthetic_fds.contains(&fd) {
                 let mut resolved_fd_path = fd::resolve_fd(thread, fd)?;
                 for comp in components {
                     resolved_fd_path.push(comp);
@@ -282,12 +282,10 @@ fn auto_resolve_path_arg(
         return Ok(());
     }
 
-    let resolved = thread.vfs.resolve(
-        &guest_path,
-        effective_intent,
-        links,
-        &thread.env.borrow().cwd,
-    );
+    let cwd = thread.env.lock().cwd.clone();
+    let resolved = thread
+        .vfs
+        .resolve(&guest_path, effective_intent, links, &cwd);
 
     let resolved = match resolved {
         Ok(r) => r,
@@ -346,7 +344,7 @@ fn auto_resolve_path_arg(
         }
 
         if def.is_open() {
-            let mut env = thread.env.borrow_mut();
+            let mut env = thread.env.lock();
             let new_fd = (3..)
                 .find(|&fd| !env.fd_paths.contains_key(&(fd as u64)))
                 .unwrap_or(3) as u64;
@@ -362,7 +360,7 @@ fn auto_resolve_path_arg(
         }
 
         if (intent == Intent::Mkdir || def.name == "chdir") && resolved.is_virtual {
-            let mut env = thread.env.borrow_mut();
+            let mut env = thread.env.lock();
             env.cwd = resolved.guest_path.clone();
             env.cwd_dirty = true;
             drop(env);
@@ -682,7 +680,7 @@ fn proc_magic_link_guest_path(
         .strip_prefix(b"/proc/self/")
         .or_else(|| guest_bytes.strip_prefix(pid_prefix.as_bytes()))?;
 
-    let env = thread.env.borrow();
+    let env = thread.env.lock();
     if rest == b"cwd" {
         Some(env.cwd.clone())
     } else if rest == b"root" {
@@ -731,7 +729,7 @@ mod tests {
     #[test]
     fn test_resolve_guest_path_cwd_default() -> Result<()> {
         let (_vfs, thread) = make_test_thread(vec![]);
-        thread.env.borrow_mut().cwd = PathBuf::from("/home/user");
+        thread.env.lock().cwd = PathBuf::from("/home/user");
 
         // Relative path uses cwd as base
         let res = resolve_guest_path(&thread, "foo/bar", None)?;
@@ -765,7 +763,7 @@ mod tests {
         // Register dirfd 10 pointing to guest path /guest_a/sub
         thread
             .env
-            .borrow_mut()
+            .lock()
             .fd_paths
             .insert(10, PathBuf::from("/guest_a/sub"));
 

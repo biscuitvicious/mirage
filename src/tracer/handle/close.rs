@@ -10,12 +10,12 @@ pub fn synthetic_entry(
     syscall: &mut CurrentSyscall,
 ) -> Result<ControlFlow<()>> {
     let fd = syscall.args[0];
-    if !thread.env.borrow().synthetic_fds.contains(&fd) {
+    if !thread.env.lock().synthetic_fds.contains(&fd) {
         return Ok(ControlFlow::Continue(()));
     }
 
     debug!(fd, "CLOSE: Suppressing close for synthetic FD");
-    let mut env = thread.env.borrow_mut();
+    let mut env = thread.env.lock();
     env.fd_dirty.insert(fd);
     if env.fd_paths.remove(&fd).is_some() {
         thread.vfs.close_readdir_session(ReaddirSessionKey {
@@ -33,7 +33,7 @@ pub fn synthetic_entry(
 pub fn cleanup_exit(thread: &mut TracedThread, syscall: &CurrentSyscall) {
     let fd = syscall.args[0];
     if let Ok(0) = syscall.result {
-        let mut env = thread.env.borrow_mut();
+        let mut env = thread.env.lock();
         env.fd_dirty.insert(fd);
         if env.fd_paths.remove(&fd).is_some() {
             thread.vfs.close_readdir_session(ReaddirSessionKey {
@@ -82,7 +82,7 @@ pub fn range_cleanup_exit(thread: &mut TracedThread, syscall: &mut CurrentSyscal
         first,
         last, is_cloexec, "CLOSE_RANGE: Marking range as dirty"
     );
-    let mut env = thread.env.borrow_mut();
+    let mut env = thread.env.lock();
     env.add_dirty_range(first, last);
 
     if !is_cloexec && syscall.result.is_ok() {

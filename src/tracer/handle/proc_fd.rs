@@ -258,9 +258,10 @@ pub(crate) fn reify_proc_fd(thread: &mut TracedThread, proc_fd_path: &Path) -> R
     let source_path = match fs::copy(proc_fd_path, temp_file.path()) {
         Ok(_) => proc_fd_path.to_path_buf(),
         Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+            let cwd = thread.env.lock().cwd.clone();
             info!(
                 ?proc_fd_path,
-                cwd = ?thread.env.borrow().cwd,
+                ?cwd,
                 "Direct copy of proc fd link failed with EACCES, trying pidfd_getfd"
             );
 
@@ -272,7 +273,7 @@ pub(crate) fn reify_proc_fd(thread: &mut TracedThread, proc_fd_path: &Path) -> R
                             ?proc_fd_path,
                             "pidfd_getfd failed, falling back to readlink"
                         );
-                        copy_via_readlink(proc_fd_path, &thread.env.borrow().cwd, &temp_file)?
+                        copy_via_readlink(proc_fd_path, &cwd, &temp_file)?
                     }
                     Err(e) => {
                         error!(?proc_fd_path, %e, "pidfd_getfd error");
@@ -280,7 +281,7 @@ pub(crate) fn reify_proc_fd(thread: &mut TracedThread, proc_fd_path: &Path) -> R
                     }
                 }
             } else {
-                copy_via_readlink(proc_fd_path, &thread.env.borrow().cwd, &temp_file)?
+                copy_via_readlink(proc_fd_path, &cwd, &temp_file)?
             }
         }
         Err(e) => {

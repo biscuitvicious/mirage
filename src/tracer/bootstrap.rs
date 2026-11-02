@@ -2116,7 +2116,7 @@ impl BootstrapForkParent {
             }
 
             {
-                let mut env_mut = root_thread.env.borrow_mut();
+                let mut env_mut = root_thread.env.lock();
 
                 // Set the guest's cwd, so that relative paths resolve correctly
                 env_mut.cwd = self.guest_workdir.clone();
@@ -2133,7 +2133,7 @@ impl BootstrapForkParent {
                 "[bench] bootstrap: {:.2}ms",
                 bootstrap_time.as_micros() as f64 / 1000.0
             );
-            self.stats.borrow_mut().bootstrap_time = bootstrap_time;
+            self.stats.lock().bootstrap_time = bootstrap_time;
 
             Ok(BootstrapHandover {
                 vfs: self.vfs,
@@ -2340,7 +2340,7 @@ impl BootstrapForkParent {
                         // opened these FDs before mirage existed, so only the
                         // host name is known. Result is cached in fd_paths.
                         let guest_path = vfs::mask_host_path(&self.vfs, &path);
-                        thread.env.borrow_mut().fd_paths.insert(raw_fd, guest_path);
+                        thread.env.lock().fd_paths.insert(raw_fd, guest_path);
                     }
                 }
             }

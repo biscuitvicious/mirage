@@ -164,7 +164,7 @@ impl VFS {
         }
 
         let result = Ok(entries.into_values().collect());
-        self.stats.borrow_mut().vfs.readdir.record(result, start)
+        self.stats.lock().vfs.readdir.record(result, start)
     }
 
     pub fn fnv1a_hash(bytes: &[u8]) -> u64 {

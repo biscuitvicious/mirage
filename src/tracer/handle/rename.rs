@@ -49,7 +49,7 @@ pub fn handle_rename(thread: &mut TracedThread, syscall: &mut CurrentSyscall) ->
             }
         };
 
-        let cwd = thread.env.borrow().cwd.clone();
+        let cwd = thread.env.lock().cwd.clone();
         debug!(?old_guest, ?new_guest, "Handling rename");
         match thread.vfs.rename(&cwd, &old_guest, &new_guest) {
             Ok(()) => {

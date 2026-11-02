@@ -16,16 +16,18 @@ pub fn try_getdents64_merge(thread: &mut TracedThread, syscall: &CurrentSyscall)
     let buf_addr = syscall.args[1];
     let count = syscall.args[2];
 
-    if let Some(path) = thread.env.borrow().fd_paths.get(&fd).cloned() {
+    let path_opt = thread.env.lock().fd_paths.get(&fd).cloned();
+    if let Some(path) = path_opt {
         let regs = thread.tracee.registers.load::<ExitStop>()?;
         debug!(fd, path = %path.display(), count, "getdents64: ensuring readdir session");
+        let cwd = thread.env.lock().cwd.clone();
         if let Err(e) = thread.vfs.ensure_readdir_session(
             ReaddirSessionKey {
                 tgid: thread.tgid,
                 fd,
             },
             &path,
-            &thread.env.borrow().cwd,
+            &cwd,
         ) {
             error!(
                 ?e,

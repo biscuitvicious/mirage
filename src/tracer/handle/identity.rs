@@ -35,7 +35,7 @@ pub fn clear_clone_flags(thread: &mut TracedThread) {
 /// register. We suppress the syscall entirely and inject the virtual value at
 /// the entry stop, so the kernel never sees the real call.
 pub fn get_identity_entry(thread: &mut TracedThread, syscall: &mut CurrentSyscall) -> Result<()> {
-    let env = thread.env.borrow();
+    let env = thread.env.lock();
     let id = &env.virtual_identity;
     let value = match syscall.nr {
         Sysnr::getuid => id.uid,
@@ -60,7 +60,7 @@ pub fn get_identity_entry(thread: &mut TracedThread, syscall: &mut CurrentSyscal
 /// The tracee provides three pointers: ruid_ptr, euid_ptr, suid_ptr.
 /// We write the current virtual identity values directly to those addresses.
 pub fn getresuid_entry(thread: &mut TracedThread, syscall: &mut CurrentSyscall) -> Result<()> {
-    let env = thread.env.borrow();
+    let env = thread.env.lock();
     let id = &env.virtual_identity;
     let (ruid, euid, suid) = (id.ruid, id.euid, id.suid);
     drop(env);
@@ -78,7 +78,7 @@ pub fn getresuid_entry(thread: &mut TracedThread, syscall: &mut CurrentSyscall) 
 
 /// Intercept getresgid and write the virtual identity triple to tracee memory.
 pub fn getresgid_entry(thread: &mut TracedThread, syscall: &mut CurrentSyscall) -> Result<()> {
-    let env = thread.env.borrow();
+    let env = thread.env.lock();
     let id = &env.virtual_identity;
     let (rgid, egid, sgid) = (id.rgid, id.egid, id.sgid);
     drop(env);
@@ -104,7 +104,7 @@ pub fn getgroups_entry(thread: &mut TracedThread, syscall: &mut CurrentSyscall) 
     let count = syscall.args[0] as usize;
     let buf_ptr = syscall.args[1];
 
-    let group_count = thread.env.borrow().virtual_identity.groups.len();
+    let group_count = thread.env.lock().virtual_identity.groups.len();
 
     if count == 0 {
         let regs = thread.tracee.registers.load::<EntryStop>()?;
@@ -125,7 +125,7 @@ pub fn getgroups_entry(thread: &mut TracedThread, syscall: &mut CurrentSyscall) 
     }
 
     if buf_ptr != 0 {
-        let env = thread.env.borrow();
+        let env = thread.env.lock();
         let mem = &thread.tracee.memory;
         for (i, &gid) in env.virtual_identity.groups.iter().enumerate() {
             mem.write_word(
@@ -133,6 +133,7 @@ pub fn getgroups_entry(thread: &mut TracedThread, syscall: &mut CurrentSyscall) 
                 gid as u64,
             )?;
         }
+        drop(env);
     }
 
     let regs = thread.tracee.registers.load::<EntryStop>()?;
@@ -162,7 +163,7 @@ pub fn setgroups_entry(thread: &mut TracedThread, syscall: &mut CurrentSyscall) 
         groups
     };
 
-    thread.env.borrow_mut().virtual_identity.groups = new_groups;
+    thread.env.lock().virtual_identity.groups = new_groups;
 
     let regs = thread.tracee.registers.load::<EntryStop>()?;
     syscall.suppress(Ok(0), &regs)?;
@@ -175,7 +176,7 @@ pub fn setgroups_entry(thread: &mut TracedThread, syscall: &mut CurrentSyscall) 
 /// Returns the *old* fsuid (Linux behavior). The new value is stored in
 /// ProcessEnvironment so future getuid/geteuid calls reflect it.
 pub fn setfsuid_entry(thread: &mut TracedThread, syscall: &mut CurrentSyscall) -> Result<()> {
-    let mut env = thread.env.borrow_mut();
+    let mut env = thread.env.lock();
     let old_fsuid = env.virtual_identity.uid;
     let new_fsuid = syscall.args[0] as u32;
     env.virtual_identity.uid = new_fsuid;
@@ -190,7 +191,7 @@ pub fn setfsuid_entry(thread: &mut TracedThread, syscall: &mut CurrentSyscall) -
 
 /// Intercept setfsgid and update the virtual fsgid.
 pub fn setfsgid_entry(thread: &mut TracedThread, syscall: &mut CurrentSyscall) -> Result<()> {
-    let mut env = thread.env.borrow_mut();
+    let mut env = thread.env.lock();
     let old_fsgid = env.virtual_identity.gid;
     let new_fsgid = syscall.args[0] as u32;
     env.virtual_identity.gid = new_fsgid;
@@ -206,7 +207,7 @@ pub fn setfsgid_entry(thread: &mut TracedThread, syscall: &mut CurrentSyscall) -
 /// Intercept setuid and update the virtual user identity.
 pub fn setuid_entry(thread: &mut TracedThread, syscall: &mut CurrentSyscall) -> Result<()> {
     let new_uid = syscall.args[0] as u32;
-    let mut env = thread.env.borrow_mut();
+    let mut env = thread.env.lock();
     let id = &mut env.virtual_identity;
 
     let success = if id.euid == 0 {
@@ -240,7 +241,7 @@ pub fn setuid_entry(thread: &mut TracedThread, syscall: &mut CurrentSyscall) -> 
 /// Intercept setgid and update the virtual group identity.
 pub fn setgid_entry(thread: &mut TracedThread, syscall: &mut CurrentSyscall) -> Result<()> {
     let new_gid = syscall.args[0] as u32;
-    let mut env = thread.env.borrow_mut();
+    let mut env = thread.env.lock();
     let id = &mut env.virtual_identity;
 
     let success = if id.euid == 0 {
@@ -300,7 +301,7 @@ pub fn setresuid_entry(thread: &mut TracedThread, syscall: &mut CurrentSyscall) 
     let euid_arg = syscall.args[1] as i32;
     let suid_arg = syscall.args[2] as i32;
 
-    let mut env = thread.env.borrow_mut();
+    let mut env = thread.env.lock();
     let id = &mut env.virtual_identity;
 
     let mut success = true;
@@ -352,7 +353,7 @@ pub fn setresgid_entry(thread: &mut TracedThread, syscall: &mut CurrentSyscall) 
     let egid_arg = syscall.args[1] as i32;
     let sgid_arg = syscall.args[2] as i32;
 
-    let mut env = thread.env.borrow_mut();
+    let mut env = thread.env.lock();
     let id = &mut env.virtual_identity;
 
     let mut success = true;
@@ -403,7 +404,7 @@ pub fn setreuid_entry(thread: &mut TracedThread, syscall: &mut CurrentSyscall) -
     let ruid_arg = syscall.args[0] as i32;
     let euid_arg = syscall.args[1] as i32;
 
-    let mut env = thread.env.borrow_mut();
+    let mut env = thread.env.lock();
     let id = &mut env.virtual_identity;
 
     let mut success = true;
@@ -458,7 +459,7 @@ pub fn setregid_entry(thread: &mut TracedThread, syscall: &mut CurrentSyscall) -
     let rgid_arg = syscall.args[0] as i32;
     let egid_arg = syscall.args[1] as i32;
 
-    let mut env = thread.env.borrow_mut();
+    let mut env = thread.env.lock();
     let id = &mut env.virtual_identity;
 
     let mut success = true;

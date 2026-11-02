@@ -311,9 +311,9 @@ impl Hypervisor {
         for root in &self.roots {
             info!(
                 "[bench] program done [time: {:.1}s]",
-                root.stats.borrow().total_time().as_secs_f64(),
+                root.stats.lock().total_time().as_secs_f64(),
             );
-            root.stats.borrow().report_statistics();
+            root.stats.lock().report_statistics();
         }
     }
 
@@ -362,7 +362,7 @@ impl Hypervisor {
                 Err(e) => bail!("failure occurred during process tracing: {}", e),
             };
             for root in &self.roots {
-                root.stats.borrow_mut().wait_time += wait_start.elapsed();
+                root.stats.lock().wait_time += wait_start.elapsed();
             }
 
             let busy_start = Instant::now();
@@ -380,7 +380,7 @@ impl Hypervisor {
                 let root_idx = self.root_idx_of(&thread.stats);
                 self.roots[root_idx]
                     .stats
-                    .borrow_mut()
+                    .lock()
                     .stop_counts
                     .record(&wait_status);
             }
@@ -404,7 +404,7 @@ impl Hypervisor {
 
             if let Some(thread) = self.threads.get(&pid) {
                 let root_idx = self.root_idx_of(&thread.stats);
-                self.roots[root_idx].stats.borrow_mut().busy_time += busy_start.elapsed();
+                self.roots[root_idx].stats.lock().busy_time += busy_start.elapsed();
             }
         }
         Ok(())
@@ -528,8 +528,8 @@ impl Hypervisor {
                         if let Some(thread) = self.threads.get(&pid) {
                             let root_idx = self.root_idx_of(&thread.stats);
                             let stats = &self.roots[root_idx].stats;
-                            stats.borrow_mut().wait_time += wait_start.elapsed();
-                            stats.borrow_mut().stop_counts.record(&status);
+                            stats.lock().wait_time += wait_start.elapsed();
+                            stats.lock().stop_counts.record(&status);
                         }
                         let busy_start = Instant::now();
                         if let Err(e) = self.dispatch_wait_status(pid, status) {
@@ -537,8 +537,7 @@ impl Hypervisor {
                         }
                         if let Some(thread) = self.threads.get(&pid) {
                             let root_idx = self.root_idx_of(&thread.stats);
-                            self.roots[root_idx].stats.borrow_mut().busy_time +=
-                                busy_start.elapsed();
+                            self.roots[root_idx].stats.lock().busy_time += busy_start.elapsed();
                         }
                     }
                     Err(nix::Error::ECHILD) => {
@@ -843,9 +842,7 @@ impl Hypervisor {
                         debug!(?syscall_info, current_syscall = ?thread.work.current_syscall, "Seccomp event stop triggered");
 
                         let ret = thread.handle_seccomp_event_stop(&syscall_info);
-                        stats
-                            .borrow_mut()
-                            .record(syscall_info.sysnr(), ret, start_time)
+                        stats.lock().record(syscall_info.sysnr(), ret, start_time)
                     }
                     libc::PTRACE_EVENT_STOP => {
                         if seccomp {

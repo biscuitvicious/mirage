@@ -17,11 +17,11 @@ pub fn fstat_synthetic_entry(
     syscall: &mut CurrentSyscall,
 ) -> Result<ControlFlow<()>> {
     let fd = syscall.args[0];
-    if !thread.env.borrow().synthetic_fds.contains(&fd) {
+    if !thread.env.lock().synthetic_fds.contains(&fd) {
         return Ok(ControlFlow::Continue(()));
     }
 
-    let Some(virtual_path) = thread.env.borrow().fd_paths.get(&fd).cloned() else {
+    let Some(virtual_path) = thread.env.lock().fd_paths.get(&fd).cloned() else {
         return Ok(ControlFlow::Continue(()));
     };
 

@@ -19,7 +19,7 @@ pub fn virtualize_entry(
     }
 
     let old_fd = syscall.args[0];
-    if !thread.env.borrow().synthetic_fds.contains(&old_fd) {
+    if !thread.env.lock().synthetic_fds.contains(&old_fd) {
         return Ok(ControlFlow::Continue(()));
     }
 
@@ -28,7 +28,7 @@ pub fn virtualize_entry(
         _ => None,
     };
 
-    let mut env = thread.env.borrow_mut();
+    let mut env = thread.env.lock();
     let new_fd = if let Some(fd) = target_fd {
         fd
     } else {
@@ -61,12 +61,12 @@ pub fn fcntl_entry(
     let cmd = syscall.args[1] as i32;
     let is_dup = cmd == libc::F_DUPFD || cmd == libc::F_DUPFD_CLOEXEC;
 
-    if !is_dup || !thread.env.borrow().synthetic_fds.contains(&old_fd) {
+    if !is_dup || !thread.env.lock().synthetic_fds.contains(&old_fd) {
         return Ok(ControlFlow::Continue(()));
     }
 
     let min_fd = syscall.args[2];
-    let mut env = thread.env.borrow_mut();
+    let mut env = thread.env.lock();
     let new_fd = (min_fd..)
         .find(|&fd| !env.fd_paths.contains_key(&fd))
         .unwrap_or(min_fd);
@@ -97,13 +97,13 @@ pub fn track_exit(thread: &mut TracedThread, syscall: &CurrentSyscall) -> Result
         return Ok(());
     };
 
-    let mut env = thread.env.borrow_mut();
+    let mut env = thread.env.lock();
     env.fd_dirty.insert(new_fd);
     let old_fd = syscall.args[0];
     drop(env);
     let path = fd::resolve_fd(thread, old_fd)?;
     info!(old_fd, new_fd, ?path, "DUP: Tracking duplicated FD");
-    thread.env.borrow_mut().fd_paths.insert(new_fd, path);
+    thread.env.lock().fd_paths.insert(new_fd, path);
 
     Ok(())
 }
@@ -122,12 +122,12 @@ pub fn fcntl_track_exit(thread: &mut TracedThread, syscall: &CurrentSyscall) -> 
     let is_dup = cmd == libc::F_DUPFD || cmd == libc::F_DUPFD_CLOEXEC;
 
     if is_dup {
-        let mut env = thread.env.borrow_mut();
+        let mut env = thread.env.lock();
         env.fd_dirty.insert(new_fd);
         drop(env);
         let path = fd::resolve_fd(thread, old_fd)?;
         info!(old_fd, new_fd, ?path, "FCNTL DUP: Tracking duplicated FD");
-        thread.env.borrow_mut().fd_paths.insert(new_fd, path);
+        thread.env.lock().fd_paths.insert(new_fd, path);
     }
 
     Ok(())

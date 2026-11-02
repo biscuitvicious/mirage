@@ -17,7 +17,7 @@ pub fn track_exit(thread: &mut TracedThread, syscall: &mut CurrentSyscall) {
         return;
     };
 
-    let mut env = thread.env.borrow_mut();
+    let mut env = thread.env.lock();
     env.fd_dirty.insert(fd);
     env.fd_paths.insert(fd, open_guest_path.clone());
 

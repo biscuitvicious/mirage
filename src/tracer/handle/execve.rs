@@ -211,12 +211,11 @@ fn resolve_exec_target_rec(
         bail!("Too many levels of symbolic links or interpreters");
     }
 
-    let resolved = match thread.vfs.resolve(
-        &current_cmd_guest,
-        Intent::Read,
-        Links::Stop,
-        &thread.env.borrow().cwd,
-    ) {
+    let cwd = thread.env.lock().cwd.clone();
+    let resolved = match thread
+        .vfs
+        .resolve(&current_cmd_guest, Intent::Read, Links::Stop, &cwd)
+    {
         Ok(p) => p,
         Err(e) => {
             let errno = e.into_nix();
@@ -278,9 +277,10 @@ fn resolve_exec_target_rec(
     }
 
     if let Some(interp_path) = read_elf_interp(&resolved.host_path)? {
+        let cwd = thread.env.lock().cwd.clone();
         let target = resolve_elf_interpreter(
             &thread.vfs,
-            &thread.env.borrow().cwd,
+            &cwd,
             &resolved.host_path,
             interp_path,
             final_bin_guest_path,
@@ -345,8 +345,7 @@ pub fn entry_stop(
         ResolvedTarget::ExecveatWithFd { fd, argv } => {
             // Best-effort: the guest path behind a proc-fd exec is whatever
             // the FD was opened with (tracked at open/dup time).
-            syscall.tracked.exec_guest_path =
-                thread.env.borrow().fd_paths.get(&(fd as u64)).cloned();
+            syscall.tracked.exec_guest_path = thread.env.lock().fd_paths.get(&(fd as u64)).cloned();
 
             let c_argv = argv.try_into_cstrings().nix()?;
             let c_envp = original_envp.try_into_cstrings().nix()?;
@@ -457,9 +456,10 @@ pub fn exec_event_stop(
 ) -> Result<ThreadAction> {
     info!("Exec event stop triggered, resetting process state");
 
-    let mut env = thread.env.borrow_mut();
+    let mut env = thread.env.lock();
     env.scratch_area = None;
     env.pending_scratch_area = None;
+    drop(env);
 
     if thread.work.pending.mmap_injection.is_some() {
         warn!(
@@ -483,7 +483,7 @@ pub fn exec_event_stop(
     // Persist the guest path of the exec'd binary for /proc/self/exe
     // synthesis (must happen before reset() clears tracked state).
     if let Some(exe_path) = syscall.tracked.exec_guest_path.take() {
-        env.exe_guest_path = Some(exe_path);
+        thread.env.lock().exe_guest_path = Some(exe_path);
     }
 
     syscall.reset();

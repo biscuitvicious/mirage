@@ -179,14 +179,14 @@ impl VFS {
         let epoch = self.resolution_cache.epoch();
         let result = if let Some(result) = self.resolution_cache.lookup(&key, epoch) {
             trace!(path = %normalized.display(), "Cache HIT");
-            self.stats.borrow_mut().vfs.record_cache_hit();
+            self.stats.lock().vfs.record_cache_hit();
             Ok(result)
         } else {
             let mut ctx = ResolveContext::default();
             let result = self.resolve_impl(&normalized, op, symlinks, &mut ctx);
 
             if let Ok(mut res) = result {
-                self.stats.borrow_mut().vfs.record_cache_miss();
+                self.stats.lock().vfs.record_cache_miss();
                 // Move accumulated mutations from context to the final result
                 res.mutations = ctx.mutations.clone();
 
@@ -199,7 +199,7 @@ impl VFS {
             }
         };
 
-        self.stats.borrow_mut().vfs.resolve.record(result, start)
+        self.stats.lock().vfs.resolve.record(result, start)
     }
 
     fn resolve_impl(

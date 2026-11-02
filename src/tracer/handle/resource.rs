@@ -97,11 +97,11 @@ pub fn prlimit64_entry(thread: &mut TracedThread, syscall: &mut CurrentSyscall) 
 }
 
 fn get_virtual_limit(thread: &TracedThread, resource: i32) -> VirtualResourceLimit {
-    let env = thread.env.borrow();
+    let env = thread.env.lock();
     env.virtual_resource_limits.get(resource)
 }
 
 fn set_virtual_limit(thread: &TracedThread, resource: i32, limit: VirtualResourceLimit) {
-    let mut env = thread.env.borrow_mut();
+    let mut env = thread.env.lock();
     env.virtual_resource_limits.set(resource, limit);
 }

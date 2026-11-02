@@ -67,7 +67,7 @@ pub fn handle_link(thread: &mut TracedThread, syscall: &mut CurrentSyscall) -> R
         {
             let src_fd = regs.syscall.args[0];
 
-            let env = thread.env.borrow();
+            let env = thread.env.lock();
             if env.synthetic_fds.contains(&src_fd) {
                 debug!(
                     src_fd,
@@ -80,7 +80,7 @@ pub fn handle_link(thread: &mut TracedThread, syscall: &mut CurrentSyscall) -> R
             drop(env);
         }
 
-        let cwd = thread.env.borrow().cwd.clone();
+        let cwd = thread.env.lock().cwd.clone();
 
         let mut src_links = if (flags & libc::AT_SYMLINK_FOLLOW as u32) != 0 {
             Links::Follow
