@@ -106,30 +106,34 @@ pub fn handle_link(thread: &mut TracedThread, syscall: &mut CurrentSyscall) -> R
             src_links = Links::Stop;
         }
 
-        let src_resolved = match thread
-            .vfs
-            .resolve(&src_guest, Intent::Read, src_links, &cwd)
-        {
-            Ok(r) => r,
-            Err(e) => {
-                syscall.suppress(Err(e.into_nix()), &regs)?;
-                return Ok(());
-            }
-        };
+        let src_resolved =
+            match thread
+                .vfs
+                .lock()
+                .resolve(&src_guest, Intent::Read, src_links, &cwd)
+            {
+                Ok(r) => r,
+                Err(e) => {
+                    syscall.suppress(Err(e.into_nix()), &regs)?;
+                    return Ok(());
+                }
+            };
 
-        let link_resolved = match thread
-            .vfs
-            .resolve(&link_guest, Intent::Write, Links::Stop, &cwd)
-        {
-            Ok(r) => r,
-            Err(e) => {
-                syscall.suppress(Err(e.into_nix()), &regs)?;
-                return Ok(());
-            }
-        };
-        thread.vfs.commit(&link_resolved.mutations)?;
+        let link_resolved =
+            match thread
+                .vfs
+                .lock()
+                .resolve(&link_guest, Intent::Write, Links::Stop, &cwd)
+            {
+                Ok(r) => r,
+                Err(e) => {
+                    syscall.suppress(Err(e.into_nix()), &regs)?;
+                    return Ok(());
+                }
+            };
+        thread.vfs.lock().commit(&link_resolved.mutations)?;
 
-        match thread.vfs.is_read_only(&link_guest, &cwd) {
+        match thread.vfs.lock().is_read_only(&link_guest, &cwd) {
             Ok(true) => {
                 debug!(?link_guest, "Link target on read-only mount (EROFS)");
                 syscall.suppress(Err(Errno::EROFS), &regs)?;

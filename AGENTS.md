@@ -50,7 +50,7 @@ The crate ships as both a library and a binary (`src/lib.rs` re-exports the modu
 | Type | File | Role |
 |------|------|------|
 | `Hypervisor` | `tracer/hypervisor.rs` | Event loop. `HashMap<Pid, TracedThread>`. |
-| `TracedThread` | `tracer/thread.rs` | One per thread. Holds `TraceeThread`, `Arc<RefCell<ProcessEnvironment>>`, `WorkState`. |
+| `TracedThread` | `tracer/thread.rs` | One per thread. Holds `TraceeThread`, `Shared<ProcessEnvironment>`, `Shared<VFS>`, `Shared<ProgramStats>`, `WorkState`. |
 | `ProcessEnvironment` | `tracer/process_env.rs` | Per-process (shared across threads): cwd, fd table, scratch area. |
 | `WorkState` | `tracer/work_state.rs` | Per-thread transient state: tracked rewrites, mmap injections, signals. |
 | `TraceeThread` | `tracee/thread.rs` | Low-level: pid, registers, memory, syscall info. |

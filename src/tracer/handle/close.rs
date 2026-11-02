@@ -18,7 +18,7 @@ pub fn synthetic_entry(
     let mut env = thread.env.lock();
     env.fd_dirty.insert(fd);
     if env.fd_paths.remove(&fd).is_some() {
-        thread.vfs.close_readdir_session(ReaddirSessionKey {
+        thread.vfs.lock().close_readdir_session(ReaddirSessionKey {
             tgid: thread.tgid,
             fd,
         });
@@ -36,7 +36,7 @@ pub fn cleanup_exit(thread: &mut TracedThread, syscall: &CurrentSyscall) {
         let mut env = thread.env.lock();
         env.fd_dirty.insert(fd);
         if env.fd_paths.remove(&fd).is_some() {
-            thread.vfs.close_readdir_session(ReaddirSessionKey {
+            thread.vfs.lock().close_readdir_session(ReaddirSessionKey {
                 tgid: thread.tgid,
                 fd,
             });
@@ -96,7 +96,7 @@ pub fn range_cleanup_exit(thread: &mut TracedThread, syscall: &mut CurrentSyscal
             info!(fd, "CLOSE_RANGE: Removing metadata for FD in range");
             env.fd_paths.remove(&fd);
             env.synthetic_fds.remove(&fd);
-            thread.vfs.close_readdir_session(ReaddirSessionKey {
+            thread.vfs.lock().close_readdir_session(ReaddirSessionKey {
                 tgid: thread.tgid,
                 fd,
             });

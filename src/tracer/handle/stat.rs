@@ -116,7 +116,7 @@ fn stat_exit(thread: &mut TracedThread, buf_ptr: u64) -> nix::Result<()> {
     let host_dev = thread.tracee.memory.read_word(buf_ptr + dev_offset)?;
     let host_ino = thread.tracee.memory.read_word(buf_ptr + ino_offset)?;
 
-    let guest_ino = thread.vfs.get_guest_inode(host_dev, host_ino);
+    let guest_ino = thread.vfs.lock().get_guest_inode(host_dev, host_ino);
 
     thread
         .tracee
@@ -136,7 +136,7 @@ fn statx_exit(thread: &mut TracedThread, buf_ptr: u64) -> nix::Result<()> {
 
     let host_dev = (major as u64) << 32 | (minor as u64);
 
-    let guest_ino = thread.vfs.get_guest_inode(host_dev, host_ino);
+    let guest_ino = thread.vfs.lock().get_guest_inode(host_dev, host_ino);
 
     thread.tracee.memory.write_word(buf_ptr + 32, guest_ino)?;
     debug!(host_ino, guest_ino, "Virtualized statx inode");

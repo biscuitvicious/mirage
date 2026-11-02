@@ -27,7 +27,6 @@ use std::{
     fmt::Debug,
     fs, io,
     num::NonZeroUsize,
-    ops::{Deref, DerefMut},
     path::{Component, Path, PathBuf},
 };
 
@@ -127,54 +126,6 @@ pub struct ResolutionResult {
     /// executing the host syscall.
     pub mutations: Vec<VfsMutation>,
 }
-
-/// A raw pointer wrapper that provides `Deref`/`DerefMut` access to a `VFS`.
-///
-/// Safe because the tracer is strictly single-threaded — the `VFS` is owned by
-/// the `Hypervisor` and outlives all `TracedThread`s. The pointer is created at
-/// `TracedThread` construction and never stored beyond the hypervisor's
-/// lifetime.
-pub struct VfsRef(*mut VFS);
-
-impl VfsRef {
-    pub fn new(vfs: &mut VFS) -> Self {
-        Self(vfs as *mut VFS)
-    }
-}
-
-impl Deref for VfsRef {
-    type Target = VFS;
-    fn deref(&self) -> &Self::Target {
-        unsafe { &*self.0 }
-    }
-}
-
-impl DerefMut for VfsRef {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        unsafe { &mut *self.0 }
-    }
-}
-
-impl Clone for VfsRef {
-    fn clone(&self) -> Self {
-        Self(self.0)
-    }
-}
-
-impl Debug for VfsRef {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("VfsRef").finish_non_exhaustive()
-    }
-}
-
-// SAFETY: `VfsRef` may cross threads only as part of a `Hypervisor`, which owns
-// the target `VFS`. The raw pointer is never dereferenced on the sending
-// thread: `Hypervisor::run` re-points every thread's `VfsRef` at `self.vfs`
-// *inside* the thread that owns it, before any dereference, and the whole
-// `Hypervisor` (VFS + all `VfsRef`s) moves atomically into that single thread.
-// This is the Phase 6 prerequisite for running the hypervisor on a background
-// thread (`Mirage::start`); the tracer remains strictly single-threaded.
-unsafe impl Send for VfsRef {}
 
 #[derive(Clone, Debug)]
 pub struct VFS {

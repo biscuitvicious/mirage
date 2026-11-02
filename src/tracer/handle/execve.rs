@@ -212,21 +212,23 @@ fn resolve_exec_target_rec(
     }
 
     let cwd = thread.env.lock().cwd.clone();
-    let resolved = match thread
-        .vfs
-        .resolve(&current_cmd_guest, Intent::Read, Links::Stop, &cwd)
-    {
-        Ok(p) => p,
-        Err(e) => {
-            let errno = e.into_nix();
-            debug!(
-                ?current_cmd_guest,
-                ?errno,
-                "Failed to resolve execve/execveat path"
-            );
-            return Ok(ResolvedTarget::Suppressed(errno));
-        }
-    };
+    let resolved =
+        match thread
+            .vfs
+            .lock()
+            .resolve(&current_cmd_guest, Intent::Read, Links::Stop, &cwd)
+        {
+            Ok(p) => p,
+            Err(e) => {
+                let errno = e.into_nix();
+                debug!(
+                    ?current_cmd_guest,
+                    ?errno,
+                    "Failed to resolve execve/execveat path"
+                );
+                return Ok(ResolvedTarget::Suppressed(errno));
+            }
+        };
 
     if resolved.suppress_syscall {
         info!("execve/execveat path suppressed by VFS (virtual ancestor/directory)");
@@ -279,7 +281,7 @@ fn resolve_exec_target_rec(
     if let Some(interp_path) = read_elf_interp(&resolved.host_path)? {
         let cwd = thread.env.lock().cwd.clone();
         let target = resolve_elf_interpreter(
-            &thread.vfs,
+            &*thread.vfs.lock(),
             &cwd,
             &resolved.host_path,
             interp_path,
@@ -503,7 +505,10 @@ pub fn exec_event_stop(
 
     threads.retain(|pid, _| !sibling_pids.contains(pid));
 
-    thread.vfs.close_readdir_sessions_for_tgid(thread.tgid);
+    thread
+        .vfs
+        .lock()
+        .close_readdir_sessions_for_tgid(thread.tgid);
 
     Ok(ThreadAction::Resume)
 }

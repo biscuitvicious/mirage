@@ -36,7 +36,7 @@ use super::{
     shared::{Shared, SharedId},
     stats::ProgramStats,
     thread::TracedThread,
-    vfs::{VFS, VfsRef},
+    vfs::VFS,
 };
 use linux::ptrace::WaitStatus;
 
@@ -105,7 +105,8 @@ impl LoopControl {
 /// Per-guest state owned by a multiplexed [`Hypervisor`] (Phase 9).
 #[derive(Debug)]
 struct RootState {
-    vfs: VFS,
+    #[allow(dead_code)]
+    vfs: Shared<VFS>,
     stats: Shared<ProgramStats>,
     seccomp: bool,
     /// Virtual identity config. Currently used for `getuid`/`getgid` handlers;
@@ -121,7 +122,7 @@ struct RootState {
 /// Input for one root of [`Hypervisor::new_many`].
 pub(crate) struct RootInput {
     pub pid: Pid,
-    pub vfs: VFS,
+    pub vfs: Shared<VFS>,
     pub stats: Shared<ProgramStats>,
     pub root_thread: TracedThread,
     pub seccomp: bool,
@@ -162,7 +163,7 @@ pub struct Hypervisor {
 
 impl Hypervisor {
     pub fn new(
-        vfs: VFS,
+        vfs: Shared<VFS>,
         stats: Shared<ProgramStats>,
         root_thread: TracedThread,
         seccomp: bool,
@@ -280,21 +281,8 @@ impl Hypervisor {
         Ok(self.collect_statuses())
     }
 
-    /// Fix up the per-root VFS pointers and stats (the VFS moved into this
-    /// struct by value) and kickstart the roots.
+    /// Kickstart the roots.
     fn prepare(&mut self) -> anyhow::Result<()> {
-        let root_stats_ids: Vec<SharedId> = self.roots.iter().map(|r| r.stats.id()).collect();
-        for (idx, root) in self.roots.iter_mut().enumerate() {
-            let vfs_ref = VfsRef::new(&mut root.vfs);
-            let stats = root.stats.clone();
-            for thread in self.threads.values_mut() {
-                if root_stats_ids[idx] == thread.stats.id() {
-                    thread.vfs = vfs_ref.clone();
-                    thread.stats = stats.clone();
-                }
-            }
-        }
-
         let root_seccomp: HashMap<SharedId, bool> = self
             .roots
             .iter()
@@ -722,7 +710,10 @@ impl Hypervisor {
             }
             Ok(ThreadAction::Reap) => {
                 debug!("Process exited, detaching");
-                thread.vfs.close_readdir_sessions_for_tgid(thread.tgid);
+                thread
+                    .vfs
+                    .lock()
+                    .close_readdir_sessions_for_tgid(thread.tgid);
             }
             Err(e) => {
                 // CRITICAL: The process is currently ptrace-stopped. A SIGKILL
@@ -821,7 +812,10 @@ impl Hypervisor {
                         // Clean up readdir sessions early. They will also be cleaned up at
                         // Reap (WaitStatus::Exited/Signaled) as a safety net, but doing it
                         // here releases resources before the process fully exits.
-                        thread.vfs.close_readdir_sessions_for_tgid(thread.tgid);
+                        thread
+                            .vfs
+                            .lock()
+                            .close_readdir_sessions_for_tgid(thread.tgid);
 
                         Ok(ThreadAction::Resume)
                     }

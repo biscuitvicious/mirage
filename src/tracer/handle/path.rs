@@ -269,10 +269,11 @@ fn auto_resolve_path_arg(
         }
     };
 
-    if effective_intent == Intent::Delete
-        && (thread.vfs.is_path_mount_point(&guest_path)
-            || thread.vfs.is_ancestor_of_mount(&guest_path))
-    {
+    let is_busy = {
+        let vfs = thread.vfs.lock();
+        vfs.is_path_mount_point(&guest_path) || vfs.is_ancestor_of_mount(&guest_path)
+    };
+    if effective_intent == Intent::Delete && is_busy {
         debug!(
             ?guest_path,
             "Blocking delete operation on mount point or ancestor (EBUSY)"
@@ -285,6 +286,7 @@ fn auto_resolve_path_arg(
     let cwd = thread.env.lock().cwd.clone();
     let resolved = thread
         .vfs
+        .lock()
         .resolve(&guest_path, effective_intent, links, &cwd);
 
     let resolved = match resolved {
@@ -331,7 +333,7 @@ fn auto_resolve_path_arg(
     }
 
     // Apply planned mutations (Copy-Up, Whiteout, etc.)
-    thread.vfs.commit(&resolved.mutations)?;
+    thread.vfs.lock().commit(&resolved.mutations)?;
 
     info!(syscall = %syscall.nr, ?resolved, "Path resolved and committed");
 
@@ -458,6 +460,7 @@ fn synthesize_stat_data(
         let mode = if resolved_path.is_virtual {
             if thread
                 .vfs
+                .lock()
                 .has_writable_mount_below(&PathBuf::from(guest_path))
             {
                 0o40777u32
@@ -713,7 +716,7 @@ mod tests {
 
     use crate::tracer::shared::Shared;
 
-    fn make_test_thread(mounts: Vec<Mount>) -> (VFS, TracedThread) {
+    fn make_test_thread(mounts: Vec<Mount>) -> (Shared<VFS>, TracedThread) {
         let stats = Shared::new(ProgramStats::default());
         let mut vfs = VFS::new(stats.clone());
         for m in mounts {
@@ -721,9 +724,10 @@ mod tests {
         }
         let identity = IdentityConfig::from_host();
         let tracee = TraceeThread::new(Pid::from_raw(1234));
+        let shared_vfs = Shared::new(vfs);
 
-        let thread = TracedThread::new(tracee, &mut vfs, stats, &identity);
-        (vfs, thread)
+        let thread = TracedThread::new(tracee, shared_vfs.clone(), stats, &identity);
+        (shared_vfs, thread)
     }
 
     #[test]

@@ -24,7 +24,11 @@ pub fn handle_rmdir(thread: &mut TracedThread, syscall: &mut CurrentSyscall) -> 
 
     let regs = thread.tracee.registers.load::<EntryStop>()?;
     let cwd = thread.env.lock().cwd.clone();
-    match thread.vfs.readdir(&rewrite.resolved_guest_path, &cwd) {
+    let entries_res = thread
+        .vfs
+        .lock()
+        .readdir(&rewrite.resolved_guest_path, &cwd);
+    match entries_res {
         Ok(entries) if entries.len() > 2 => {
             debug!(
                 path = ?rewrite.resolved_guest_path,
@@ -32,7 +36,11 @@ pub fn handle_rmdir(thread: &mut TracedThread, syscall: &mut CurrentSyscall) -> 
             );
             syscall.suppress(Err(Errno::ENOTEMPTY), &regs)?;
         }
-        Ok(_) => match thread.vfs.rmdir_virtual(&cwd, &rewrite.resolved_guest_path) {
+        Ok(_) => match thread
+            .vfs
+            .lock()
+            .rmdir_virtual(&cwd, &rewrite.resolved_guest_path)
+        {
             Ok(()) => {
                 info!(
                     path = ?rewrite.resolved_guest_path,

@@ -97,7 +97,7 @@ pub fn try_fd_virtualization(
     }
 
     if let Some(ref path) = guest_path
-        && thread.vfs.is_path_mount_point(path)
+        && thread.vfs.lock().is_path_mount_point(path)
     {
         debug!(
             syscall = %syscall.nr,
@@ -114,7 +114,7 @@ pub fn try_fd_virtualization(
         && let Some(ref path) = guest_path
     {
         let cwd = thread.env.lock().cwd.clone();
-        match thread.vfs.is_read_only(path, &cwd) {
+        match thread.vfs.lock().is_read_only(path, &cwd) {
             Ok(true) => {
                 debug!(
                     syscall = %syscall.nr,

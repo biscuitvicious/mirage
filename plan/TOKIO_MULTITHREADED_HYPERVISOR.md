@@ -73,7 +73,7 @@ This removes the *eager* `clear_cache` timing sensitivity from the multithreaded
 ## Migration phases
 
 - **M1 — `Shared` → `Mutex` (landable alone).** ✅ DONE. Compiler-enforced rewrite; `Shared<T>` now wraps `Arc<Mutex<T>>` with `.lock()`, completely eliminating the single-threaded `unsafe impl Send + Sync` justification.
-- **M2 — per-guest VFS ownership.** Remove `VfsRef`'s raw pointer; `TracedThread` holds the guest's `Arc<Mutex<VFS>>`. The single-threaded path should be unchanged in behavior (the mutex is uncontended). The resolution-cache epoch invalidation (Design §5) is already in place — M2 only needs to put the `set_mount_mode` flip + epoch bump inside the mutex.
+- **M2 — per-guest VFS ownership.** ✅ DONE. Removed `VfsRef` raw pointer; `TracedThread` now holds `Shared<VFS>` (`Arc<Mutex<VFS>>`). The hypervisor's raw pointer fixup loop in `prepare()` is eliminated, and `set_mount_mode` flips + epoch invalidations occur under the mutex.
 - **M3 — `pump` reactor wiring.** `AsyncFd` integration for the wakeup fds; `pump(ZERO)` driven by the runtime; a standalone (non-tokio) driver remains for tests.
 - **M4 — multi-tracer tasks.** `Mirage::spawn_async`; N guests on a tokio runtime; the single-guest and single-thread-multiplex paths untouched.
 - **M5 — scaling validation.** Fan-out tests (8–16+ guests across runtime workers), mixed I/O, and the benchmark suite extended with a multi-worker comparison vs the single-loop path (the Phase 11 bench: one loop won ~10× over thread-per-guest at N=4 — the multi-threaded payoff must beat *that*, not just the old path).

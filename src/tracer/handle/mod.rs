@@ -191,7 +191,7 @@ pub fn syscall_exit_stop(thread: &mut TracedThread, mut syscall: CurrentSyscall)
             _ => false,
         };
         if should_clear {
-            thread.vfs.clear_cache();
+            thread.vfs.lock().clear_cache();
         }
     }
 

@@ -22,7 +22,7 @@ use super::{
     process_env::ProcessEnvironment,
     shared::Shared,
     stats::ProgramStats,
-    vfs::{VFS, VfsRef},
+    vfs::VFS,
     work_state::{CurrentSyscall, WorkState},
 };
 
@@ -36,10 +36,10 @@ use super::{
 ///
 /// - **`env: Shared<ProcessEnvironment>`** — Shared, persistent state (CWD,
 ///   FDs, scratch area). Cloned via `Shared::clone()` for threads, deep-copied
-///   for forks. `Shared` is `Send + Sync` under the single-threaded-tracer
-///   contract (see `tracer/shared.rs`).
+///   for forks.
 /// - **`work: WorkState`** — Per-thread working state (pending syscall data,
 ///   signal queues). Never shared. Fresh `Default` for threads.
+/// - **`vfs: Shared<VFS>`** — Shared VFS mount stack, per-guest ownership.
 #[derive(Debug)]
 pub struct TracedThread {
     /// Process ID as seen by ptrace.
@@ -55,10 +55,8 @@ pub struct TracedThread {
     /// Per-thread working state (pending syscall data, signals).
     /// Never shared — each thread has its own copy.
     pub work: WorkState,
-    /// Direct mutable reference to the shared VFS mount stack.
-    /// Safe because the tracer is single-threaded and the hypervisor owns the
-    /// `VFS`.
-    pub vfs: VfsRef,
+    /// Shared VFS mount stack for this guest tree.
+    pub vfs: Shared<VFS>,
     /// Shared syscall timing accumulator. One instance shared across all
     /// threads.
     pub stats: Shared<ProgramStats>,
@@ -68,7 +66,7 @@ impl TracedThread {
     /// Creates a new `TracedThread` for the given tracee.
     pub fn new(
         tracee: TraceeThread,
-        vfs: &mut VFS,
+        vfs: Shared<VFS>,
         syscall_time: Shared<ProgramStats>,
         identity: &IdentityConfig,
     ) -> Self {
@@ -78,7 +76,7 @@ impl TracedThread {
             tracee,
             env: Shared::new(ProcessEnvironment::new(identity)),
             work: WorkState::default(),
-            vfs: VfsRef::new(vfs),
+            vfs,
             stats: syscall_time,
         }
     }

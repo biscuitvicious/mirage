@@ -52,7 +52,7 @@ pub fn clone_fork_event_stop(
             let child_identity = thread.virtual_identity();
             let mut child_thread = TracedThread::new(
                 TraceeThread::new(child_pid),
-                &mut thread.vfs,
+                thread.vfs.clone(),
                 thread.stats.clone(),
                 &crate::config::IdentityConfig {
                     uid: child_identity.uid,

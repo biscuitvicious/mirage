@@ -117,7 +117,7 @@ pub struct ClosureSpec {
 
 #[derive(Debug)]
 pub struct BootstrapInit {
-    pub vfs: VFS,
+    pub vfs: Shared<VFS>,
     pub stats: Shared<ProgramStats>,
     pub host_workdir: PathBuf,
     pub guest_workdir: PathBuf,
@@ -159,7 +159,7 @@ pub struct BootstrapForkParent {
     pub tracee: TraceeThread,
     pub read_error_fd: i32,
     pub sync_pipe_write: i32,
-    pub vfs: VFS,
+    pub vfs: Shared<VFS>,
     pub stats: Shared<ProgramStats>,
     pub guest_workdir: PathBuf,
     pub guest_exe_path: PathBuf,
@@ -176,7 +176,7 @@ pub struct BootstrapForkParent {
 
 #[derive(Debug)]
 pub struct BootstrapHandover {
-    pub vfs: VFS,
+    pub vfs: Shared<VFS>,
     pub stats: Shared<ProgramStats>,
     pub root_thread: TracedThread,
     pub seccomp: bool,
@@ -1064,7 +1064,7 @@ impl Bootstrap {
         };
 
         Ok(Bootstrap::Init(BootstrapInit {
-            vfs,
+            vfs: Shared::new(vfs),
             stats,
             host_workdir,
             guest_workdir,
@@ -1792,7 +1792,7 @@ impl Bootstrap {
         )?;
 
         Ok(Bootstrap::Init(BootstrapInit {
-            vfs,
+            vfs: Shared::new(vfs),
             stats,
             host_workdir,
             guest_workdir,
@@ -1904,7 +1904,7 @@ pub(crate) fn await_parent_seize(sync_pipe_read: i32) -> nix::Result<()> {
 }
 
 impl BootstrapForkParent {
-    fn dispatch(mut self) -> anyhow::Result<BootstrapHandover> {
+    fn dispatch(self) -> anyhow::Result<BootstrapHandover> {
         let child_pid = self.tracee.pid;
         let total_start = Instant::now();
 
@@ -2092,10 +2092,9 @@ impl BootstrapForkParent {
             }
 
             // Create the root thread supervisor
-            #[allow(clippy::arc_with_non_send_sync)]
             let mut root_thread = TracedThread::new(
                 self.tracee,
-                &mut self.vfs,
+                self.vfs.clone(),
                 self.stats.clone(),
                 &self.identity,
             );
@@ -2339,7 +2338,7 @@ impl BootstrapForkParent {
                         // Backwards mapping is bootstrap-only: the parent
                         // opened these FDs before mirage existed, so only the
                         // host name is known. Result is cached in fd_paths.
-                        let guest_path = vfs::mask_host_path(&self.vfs, &path);
+                        let guest_path = vfs::mask_host_path(&*self.vfs.lock(), &path);
                         thread.env.lock().fd_paths.insert(raw_fd, guest_path);
                     }
                 }

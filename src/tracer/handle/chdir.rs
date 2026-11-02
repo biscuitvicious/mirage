@@ -42,7 +42,7 @@ pub fn virtual_ancestor_entry(
         _ => return Ok(ControlFlow::Continue(())),
     };
 
-    if !thread.vfs.is_ancestor_of_mount(&path) {
+    if !thread.vfs.lock().is_ancestor_of_mount(&path) {
         return Ok(ControlFlow::Continue(()));
     }
 
