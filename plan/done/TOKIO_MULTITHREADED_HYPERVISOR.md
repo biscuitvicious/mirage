@@ -1,8 +1,8 @@
 # Tokio Multi-Threaded Hypervisor
 
-**Status: deferred / not started.** A major rewrite — see "Why this is a rewrite" below. Do **not** start until an actual async-embedding throughput use case exists and the Phase 9 multiplexed loop is stable in production.
+**Status: complete (2026-11).** All migration phases (M1–M5) are landed — M1 `80ca672`, M2 `24d5b31`, M3 `5d1c9b3`, M4 `c4bb6b9`, M5 `2294104`.
 
-Companion to [PROCESS_API_AND_IPC.md](PROCESS_API_AND_IPC.md) (Phase 14; the Phase 9 event loop and Phase 11 `pump()` are its foundation).
+Companion to [PROCESS_API_AND_IPC.md](../PROCESS_API_AND_IPC.md) (Phase 14; the Phase 9 event loop and Phase 11 `pump()` are its foundation).
 
 ## Goal
 

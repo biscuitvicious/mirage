@@ -21,7 +21,7 @@
 - [x] **Phase 11: Async integration** — expose the Phase 9 event loop as a `Future` so the hypervisor can be embedded in a tokio/async runtime. *(Landed as `Hypervisor::pump()`/`run_async()` + `Bootstrap::run_async`/`Mirage::run_async`; benchmarked honestly — no throughput win, the async path is marginally slower than the blocking loop in the same machine state; the value is the reactor hook, not performance.)*
 - [x] **Phase 12: fd inheritance for in-guest closures** — pass live OS objects (already-open fds, buffers, sockets) into a closure from a **multithreaded** embedder without `fork()`: keep the fds non-CLOEXEC for the spawn, the closure reads them from its inherited table, and an `InheritedFd` env type validates them child-side. Serves the "initialize mirage → spawn threads → want live objects" pattern; thread-safe by construction. *(Landed as `Mirage::inherit_fd` + `InheritedFd`; validation is announced-set membership + open (a closed-before-spawn number may be reused by an internal fd — undetectable by number alone); the guest inherits **all** non-CLOEXEC fds, so stream-holding ends must be CLOEXEC.)*
 - [ ] **Phase 13 (deferred): `fork_guest` escape hatch** — genuine arbitrary heap captures: a runtime single-thread check, otherwise `fork()` + seize + run the closure directly in the copied heap. Airtight window guard: pre-check `/proc/self/task` == 1, fork (the kernel serializes fork/clone on the mmap lock, so the child is never a torn snapshot), post-fork recheck — on growth, SIGKILL the child and error (conservative; never a corrupt child). The `ForkChild` machinery is the foundation. Niche because it uses `fork()` — the architecture avoids it — but the only way to run arbitrary-capturing closures, and valid for the many single-threaded tools.
-- [ ] **Phase 14 (deferred): tokio multi-threaded hypervisor** — **moved to its own plan: [TOKIO_MULTITHREADED_HYPERVISOR.md](TOKIO_MULTITHREADED_HYPERVISOR.md)**, a major rewrite (breaks the single-threaded-tracer contract: `Shared<T>` → `Arc<Mutex>`, `VfsRef` redesign, tokio task per guest). Do not start until a real async-embedding use case exists.
+- [x] **Phase 14: tokio multi-threaded hypervisor** — **landed in its own plan: [done/TOKIO_MULTITHREADED_HYPERVISOR.md](done/TOKIO_MULTITHREADED_HYPERVISOR.md)**, a major rewrite (breaks the single-threaded-tracer contract: `Shared<T>` → `Arc<Mutex>`, `VfsRef` redesign, tokio task per guest). M1–M5 complete (2026-11).
 
 ---
 
@@ -221,7 +221,7 @@ Phases 5-8 are incremental and each one lands value on its own. Phase 6 (`start(
 
 ---
 
-### Phase 12 (deferred): fd inheritance for in-guest closures
+### Phase 12: fd inheritance for in-guest closures
 
 **Goal:** pass live OS objects (already-open fds, buffers, sockets) into an
 in-guest closure from a **multithreaded** embedder, without `fork()`. The
@@ -246,16 +246,6 @@ phase is the fork-free answer.
    write end, an inherited file fd, and an inherited socket; the validating
    `InheritedFd` type rejects a missing/closed fd.
 
----
-
-### Phase 13 (deferred): `fork_guest` — true capture closures
-
-**Goal:** run closures that capture arbitrary heap state inside the virtual
-filesystem, without the exec-boundary restrictions of the Phase 10 trampoline
-path. The only way to cross the exec boundary with a live heap is `fork()` —
-valid for the many **single-threaded** tools; multithreaded embedders use
-Phase 12 (fds) or Phase 10 (serialization) instead.
-
 **Status: landed.** Implementation notes from the implementation:
 - **`Mirage::inherit_fd(fd)`**: CLOEXEC is cleared on the fd for the spawn and
   restored after, on every path. The fd number is the same in the guest
@@ -273,6 +263,18 @@ Phase 12 (fds) or Phase 10 (serialization) instead.
 - **Tests:** inherited pipe fd read to EOF, streaming from a producer thread
   (> pipe buffer, no deadlock), write-back through an inherited socket pair,
   and the not-announced rejection — ×9 matrix cases each.
+
+---
+
+### Phase 13 (deferred): `fork_guest` — true capture closures
+
+**Goal:** run closures that capture arbitrary heap state inside the virtual
+filesystem, without the exec-boundary restrictions of the Phase 10 trampoline
+path. The only way to cross the exec boundary with a live heap is `fork()` —
+valid for the many **single-threaded** tools; multithreaded embedders use
+Phase 12 (fds) or Phase 10 (serialization) instead.
+
+**Status: deferred — the only open item in this plan.**
 
 The Phase 10 section's "Guarded `fork_in_vfs` escape
 hatch" is unimplemented; this is its dedicated phase.
@@ -310,9 +312,9 @@ hatch" is unimplemented; this is its dedicated phase.
 
 ---
 
-### Phase 14 (deferred): tokio multi-threaded hypervisor
+### Phase 14: tokio multi-threaded hypervisor
 
-**Status: moved to its own plan — [TOKIO_MULTITHREADED_HYPERVISOR.md](TOKIO_MULTITHREADED_HYPERVISOR.md).** A major rewrite (breaks the single-threaded-tracer contract: `Shared<T>` → `Arc<Mutex>`, `VfsRef` redesign, one tokio task per guest, the Phase 11 wait4+handler constraint documented). See that document for the full design, migration phases (M1–M5), risks, and tests.
+**Status: complete — landed in its own plan, [done/TOKIO_MULTITHREADED_HYPERVISOR.md](done/TOKIO_MULTITHREADED_HYPERVISOR.md).** A major rewrite (breaks the single-threaded-tracer contract: `Shared<T>` → `Arc<Mutex>`, `VfsRef` redesign, one tokio task per guest, the Phase 11 wait4+handler constraint documented). All migration phases (M1–M5) are landed (2026-11).
 
 ---
 
