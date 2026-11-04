@@ -44,9 +44,13 @@
 //!   works even when deserialization fails.
 //!
 //! Live OS objects (already-open fds) cross via **fd inheritance**, not
-//! serialization (documented extension; not built into v1). For genuine
-//! capture semantics use the guarded `fork_guest` power-tool (not yet
-//! implemented).
+//! serialization: `Mirage::inherit_fd` + the validating `InheritedFd` env
+//! type. Arbitrary (non-serializable) captures were designed as a guarded
+//! `fork_guest` power-tool but **closed as won't-do** (2026-11): fork-based
+//! capture is unusable on multithreaded embedders (every Android app
+//! process), and the serialization + fd-inheritance channels cover the
+//! realistic cases. Full analysis in `plan/done/PROCESS_API_AND_IPC.md`
+//! (Phase 13).
 
 use std::{
     collections::HashMap,

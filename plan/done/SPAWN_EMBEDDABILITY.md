@@ -5,7 +5,7 @@
 > migration, the `posix_spawn` migration, and Android 11/15 validation. The
 > remaining phases (5-10: stdio, `Child` handles, capture, pipelines,
 > event-driven hypervisor, async) continue in
-> [`plan/PROCESS_API_AND_IPC.md`](../PROCESS_API_AND_IPC.md).
+> [`plan/done/PROCESS_API_AND_IPC.md`](PROCESS_API_AND_IPC.md).
 
 ## TODO List
 
@@ -16,13 +16,13 @@
 
 > **Status (2026-08):** Phases 1-4 are complete and committed (`0a0cb7f` for
 > Phase 4, `bb34db0` for Phase 3). The original 10-phase plan is split at this
-> point; the remaining phases live in `plan/PROCESS_API_AND_IPC.md`.
+> point; the remaining phases live in `plan/done/PROCESS_API_AND_IPC.md`.
 
 ---
 
 ## 1. Executive Summary
 
-Mirage exposes a fluent `Mirage::run(cmd, args) -> Result<ExitStatus>` (builder in `bootstrap.rs`) that runs one guest to completion. The full process-management library plan (configurable stdio, `start()`/`wait()` handles, capture, pipelines, an event-driven multiplexing hypervisor) was to land in 10 atomic phases; **Phases 1-4 below completed the foundation**, with Phases 5-10 tracked in `plan/PROCESS_API_AND_IPC.md`.
+Mirage exposes a fluent `Mirage::run(cmd, args) -> Result<ExitStatus>` (builder in `bootstrap.rs`) that runs one guest to completion. The full process-management library plan (configurable stdio, `start()`/`wait()` handles, capture, pipelines, an event-driven multiplexing hypervisor) was to land in 10 atomic phases; **Phases 1-4 below completed the foundation**, with Phases 5-10 tracked in `plan/done/PROCESS_API_AND_IPC.md`.
 
 The fundamental insight behind the broader plan: **the VFS virtualizes path syscalls (open/stat/execve), not raw fd I/O.** `read`/`write` on an inherited pipe fd passes straight through the ptrace filter. Therefore stdio redirection is mechanically just fd plumbing in the child — the same place `silence()` (bootstrap.rs:684) dup2s `/dev/null` onto 0/1/2. The hard problems are *lifecycle* and *concurrency*, which the later phases address.
 
