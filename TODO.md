@@ -13,13 +13,17 @@
 | `done/VFS_DIET_PLAN.md` | Break `vfs/mod.rs` into submodules | **Complete** | All 5 steps done. `mod.rs` is now ~150 lines. |
 | `done/COLOCATE_SYSCALL_HANDLERS.md` | Break handlers out of `thread.rs` into `handle/` | **Complete** | All 18 steps implemented. `handle/` module tree exists with all planned submodules. Dispatcher uses explicit `match` instead of speculative `try_*` chain. |
 | `GUEST_MOUNT_VIRTUALIZATION.md` | Dynamic runtime mount operations | **Open** | Allows guest to use `mount` and `umount2` to reconfigure the VFS stack at runtime. |
-| `VFS_OVERLAY_REDESIGN.md` | VFS MountStack and reverse-lookup redesign | **Open** | Encapsulates VFS mounts in MountStack and implements reverse-lookup first-match path matching. |
+| `done/VFS_OVERLAY_REDESIGN.md` | VFS MountStack and reverse-lookup redesign | **Complete** | Migrated to `done/`. MountStack (`push_last`/`remove_last` + ancestor set) shipped in `vfs/mount.rs`. |
 | `VFS_OPTIMIZATIONS_TODO_2.md` | VFS perf phase 2 | **Mostly Complete** | Optimizations 5-10 done. **Optimization 4 (Gauntlet cwd) is OPEN.** |
 | `SYSCALL_KNOWLEDGE_REFACTOR.md` | TracedSyscall refactor | **Deferred / Superseded** | Auto-resolve DSL refactor addressed most goals. Enum-based dispatch remains a future idea. |
 | `done/IDENTITY_VIRTUALIZATION.md` | Virtual UID/GID simulation (fakeroot) | **Complete** | Migrated to `done/`. Enables root/identity faking via `--uid`/`--gid`. |
 | `PID_VIRTUALIZATION.md` | Coherent PID/signal namespace isolation | **Deferred** | Implementation of `--init`/`--rootfs` and PID virtualization deferred indefinitely to prioritize VFS redesign and validation. |
 | `OUTSTANDING_VIRTUALIZATION.md` | Remaining syscall virtualization gaps | **Open** | See Syscall Coverage Gaps below. |
 | `SYSCALL_COVERAGE.md` | Syscall coverage inventory | **Open** | Reference document; see gaps below. |
+| `done/TOKIO_MULTITHREADED_HYPERVISOR.md` | Tokio multi-threaded hypervisor (Phases M1–M5) | **Complete** | Migrated to `done/`. All phases landed: `Shared<T>` → `Arc<Mutex>`, per-guest VFS, reactor wiring, `spawn_async`, scaling validation. |
+| `done/PROCESS_API_AND_IPC.md` | Library process API & IPC (Phases 5–14) | **Complete** | Migrated to `done/`. Phases 5–12 and 14 landed; Phase 13 (`fork_guest`) closed as won't-do (analysis retained in the document). |
+| `done/PHASE2_ACTION_PLAN.md` | Mount argument parser (`-m`/`--mount`) | **Complete** | Migrated to `done/`. Unified `FromStr`/`Display` mount syntax replaced `-b` and `MountSpec::parse()`; all callers migrated. |
+| `done/LIBRARY_INTEGRATION_TESTING.md` | Library-integration testing (librunner) | **Superseded** | Migrated to `done/`. The librunner mechanism was deleted when the `posix_spawn` migration enabled direct in-process embedding (`Execution::Library`). Retained as historical record. |
 
 ---
 

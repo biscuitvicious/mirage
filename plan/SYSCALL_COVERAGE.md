@@ -38,19 +38,18 @@
 - [x] `mknod` (x86_64)/`mknodat` — path rewrite, device escape guard (S_IFCHR/S_IFBLK → EPERM)
 
 ## Partially Covered
-- [ ] `futimens` — missing fd-based variant (utimensat done; Sysno not in syscalls crate)
+- [ ] `futimens` — missing fd-based variant (utimensat done; blocked — `Sysno` not in syscalls crate)
 
 ## Filesystem (Not Started)
 
-## Identity (Not Started)
+## Identity (Done)
 - [x] `uname` — hostname virtualization (nodename → "localhost", rest passthrough)
-- [ ] `getuid`/`geteuid`/`getgid`/`getegid` — user/group identity
-- [ ] `getuid`/`geteuid`/`getgid`/`getegid` — user/group identity
-- [ ] `getpid`/`getppid`/`gettid` — PID namespace virtualization
+- [x] `getuid`/`geteuid`/`getgid`/`getegid` — virtual identity via `handle/identity.rs` (see `done/IDENTITY_VIRTUALIZATION.md`)
 
 ## Process (Not Started)
-- [ ] `wait4`/`waitid` — container-aware reaping
-- [ ] `kill`/`tkill`/`tgkill` — signal isolation
+- [ ] `getpid`/`getppid`/`gettid` — PID namespace virtualization (deferred — see `PID_VIRTUALIZATION.md`)
+- [ ] `wait4`/`waitid` — container-aware reaping (deferred — tied to PID virtualization)
+- [ ] `kill`/`tkill`/`tgkill` — signal isolation (deferred — tied to PID virtualization)
 - [ ] `prlimit`/`getrlimit`/`setrlimit` — resource constraints
 
 ## Memory (Not Started)

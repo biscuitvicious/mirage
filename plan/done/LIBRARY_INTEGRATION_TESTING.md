@@ -7,7 +7,7 @@ Status: **complete** · Owner: mirage
 > [!IMPORTANT]
 > **SUPERSEDED — the `librunner` helper mechanism described below no longer
 > exists.** The Phase 3 `posix_spawn` migration (see
-> [`plan/done/SPAWN_EMBEDDABILITY.md`](done/SPAWN_EMBEDDABILITY.md))
+> [`plan/done/SPAWN_EMBEDDABILITY.md`](SPAWN_EMBEDDABILITY.md))
 > eliminated `fork()` and enabled **direct in-process embedding**: the gauntlet
 > `Execution::Library` backend now calls `mirage::Mirage::run(...)` in the test
 > thread itself, with stdio wired through `posix_spawn_file_actions`

@@ -1,5 +1,7 @@
 # Phase 2: Mount Argument Parser — Action Plan
 
+> **Status (2026-11): complete — archived.** The unified `-m`/`--mount` argument (`FromStr` + `Display` for `Mount` with strict 1:1 round-trip fidelity) replaced `-b` and `MountSpec::parse()`; all callers (CLI, Gauntlet, tests) were migrated. Mount ordering semantics are documented in the root `AGENTS.md`.
+
 > **Goal:** Implement `FromStr` + `Display` for `Mount` with strict 1:1 round-trip fidelity, replace `MountSpec::parse()` and the `-b` flag with a unified `-m` / `--mount` argument, and migrate all callers (CLI, Gauntlet, tests) to the new syntax.
 
 **Estimated scope:** ~800–1200 lines changed across ~15 files.
