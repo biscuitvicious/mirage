@@ -147,7 +147,7 @@ impl From<NulError> for IntoCStringError {
 ///
 /// # Example
 /// ```ignore
-/// use util::ffi::{TryToCString, CStringResultExt};
+/// use unicat::ffi::{TryToCString, CStringResultExt};
 ///
 /// let c_path = "/tmp/file".try_to_cstring().nix()?;
 /// ```

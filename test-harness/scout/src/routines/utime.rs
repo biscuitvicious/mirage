@@ -1,7 +1,7 @@
 use crate::execute::Logger;
 use anyhow::Result;
 use std::path::Path;
-use util::ffi::TryToCString;
+use unicat::ffi::TryToCString;
 
 /// Runs utimensat(2) to set file timestamps.
 ///

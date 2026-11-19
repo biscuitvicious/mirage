@@ -2,7 +2,7 @@ use anyhow::Result;
 use std::path::Path;
 
 use crate::execute::Logger;
-use util::ffi::TryToCString;
+use unicat::ffi::TryToCString;
 
 pub async fn run(
     path: &Path,

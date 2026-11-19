@@ -7,7 +7,6 @@ publish = false
 [dependencies]
 anyhow = "1.0.104"
 shlex = "2"
-unicode-segmentation = "1"
 thiserror = "2.0.19"
 nix = "0.31.3"
 flate2 = "1"

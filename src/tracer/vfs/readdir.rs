@@ -7,10 +7,8 @@ use std::{
 };
 use tracing::{debug, error};
 
-use util::{
-    ffi::{CStringResultExt, TryToCString},
-    mem::word_align,
-};
+use unicat::ffi::{CStringResultExt, TryToCString};
+use util::mem::word_align;
 
 use super::{DirEntry, Intent, Links, ReaddirSession, ReaddirSessionKey, VFS};
 

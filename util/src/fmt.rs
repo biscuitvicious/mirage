@@ -6,9 +6,6 @@ use std::{
     os::unix::ffi::OsStrExt,
 };
 
-pub mod trunc;
-pub mod unicode;
-
 pub trait Delimit<T> {
     fn delimit(self, delimiter: T) -> impl Iterator<Item = T>;
 }

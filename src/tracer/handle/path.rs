@@ -12,10 +12,8 @@ use anyhow::{Result, anyhow, bail};
 use nix::errno::Errno;
 use tracing::{Level, debug, info, warn};
 
-use util::{
-    err::IntoNixErrno,
-    ffi::{CStringResultExt, TryToCString},
-};
+use unicat::ffi::{CStringResultExt, TryToCString};
+use util::err::IntoNixErrno;
 
 use crate::{
     registry::types::SyscallDef,

@@ -2,7 +2,7 @@ use crate::execute::Logger;
 use anyhow::Result;
 use nix::errno::Errno;
 use std::path::Path;
-use util::ffi::TryToCString;
+use unicat::ffi::TryToCString;
 
 pub async fn run(path: &Path, length: i64, thread_name: &str, logger: &dyn Logger) -> Result<i32> {
     let c_path = path.try_to_cstring()?;

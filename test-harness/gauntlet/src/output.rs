@@ -14,13 +14,13 @@ use anyhow::{Context, Result};
 use flate2::read::GzDecoder;
 use regex::Regex;
 
+use unicat::{
+    trunc::{Truncate, TruncateSubject},
+    unicode::Rune,
+};
 pub use util::io::{CaptureData, CaptureState, CaptureStats};
 use util::{
-    fmt::{
-        quote_shell_arg_lossy, quote_shell_args_lossy,
-        trunc::{Truncate, TruncateSubject},
-        unicode::Rune,
-    },
+    fmt::{quote_shell_arg_lossy, quote_shell_args_lossy},
     fs::ReadLines,
 };
 
@@ -991,7 +991,7 @@ mod tests {
 
     use tempfile::NamedTempFile;
 
-    use util::fmt::trunc::Overflow;
+    use unicat::trunc::Overflow;
 
     use super::*;
 

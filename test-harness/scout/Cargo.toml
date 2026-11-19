@@ -12,6 +12,7 @@ libc = "0.2.189"
 nix = { version = "0.31.3", features = ["fs", "uio", "process", "mount"] }
 mimalloc = { version = "0.1.52", optional = true }
 util = { path = "../../util" }
+unicat = { path = "../../unicat" }
 async-trait = "0.1.91"
 
 [dev-dependencies]

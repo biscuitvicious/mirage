@@ -215,7 +215,7 @@ impl<G: Glyph> PartialOrd<usize> for Length<G> {
 /// Extension trait for constructing [`Length`] from `usize` literals.
 ///
 /// ```ignore
-/// use util::fmt::unicode::IntoLength;
+/// use unicat::unicode::IntoLength;
 /// let byte_budget = 64.bytes();     // Length<Byte>(64)
 /// let char_budget = 80.chars();     // Length<Char>(80)
 /// ```

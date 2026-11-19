@@ -33,11 +33,11 @@ use tracing::{debug, info, warn};
 
 use linux::ptrace::{WaitStatus, resume_cont, seize, waitpid};
 
-use util::{
+use unicat::{
     ffi::{CStringResultExt, IntoCString, TryIntoCString, TryIntoCStrings},
-    fmt::trunc::{JoinTruncate, Truncate},
-    interp::read_elf_interp,
+    trunc::{JoinTruncate, Truncate},
 };
+use util::interp::read_elf_interp;
 
 use crate::{
     config::IdentityConfig,

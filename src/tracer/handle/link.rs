@@ -4,11 +4,8 @@ use anyhow::Result;
 use nix::errno::Errno;
 use tracing::{debug, info, warn};
 
-use util::{
-    err::IntoNixErrno,
-    ffi::{CStringResultExt, TryToCString},
-    mem::word_align,
-};
+use unicat::ffi::{CStringResultExt, TryToCString};
+use util::{err::IntoNixErrno, mem::word_align};
 
 use crate::registry::generated::Sysnr::*;
 

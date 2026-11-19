@@ -3,7 +3,7 @@ use std::ops::ControlFlow;
 use anyhow::Result;
 use nix::errno::Errno;
 
-use util::ffi::{CStringResultExt, TryToCString};
+use unicat::ffi::{CStringResultExt, TryToCString};
 
 use crate::tracee::registers::ExitStop;
 

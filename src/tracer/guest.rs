@@ -70,7 +70,7 @@ use std::{
 
 use anyhow::{Context, Result, anyhow};
 use nix::errno::Errno;
-use util::ffi::{IntoCString, TryIntoCString};
+use unicat::ffi::{IntoCString, TryIntoCString};
 
 use crate::tracer::{
     bootstrap::{Bootstrap, BootstrapOptions, Mirage},

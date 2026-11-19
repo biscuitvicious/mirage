@@ -1,5 +1,4 @@
 pub mod err;
-pub mod ffi;
 pub mod fmt;
 pub mod fs;
 pub mod interp;

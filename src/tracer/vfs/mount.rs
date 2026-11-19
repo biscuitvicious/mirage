@@ -1075,7 +1075,8 @@ impl VFS {
     /// even against an in-flight resolution: its insert carries the
     /// pre-bump epoch and is dropped or never served. When the VFS becomes
     /// shared, the flip + epoch bump must sit in one critical section (the
-    /// per-guest `Mutex`, phase M2 of plan/done/TOKIO_MULTITHREADED_HYPERVISOR.md).
+    /// per-guest `Mutex`, phase M2 of
+    /// plan/done/TOKIO_MULTITHREADED_HYPERVISOR.md).
     pub fn set_mount_mode(&mut self, guest_path: &Path, mode: AccessMode) -> io::Result<()> {
         let Some(fs) = self.find_mount_mut(guest_path) else {
             return Err(io::Error::new(

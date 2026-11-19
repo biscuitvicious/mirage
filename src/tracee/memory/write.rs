@@ -3,7 +3,7 @@ use super::{
     uio::{RemoteIoVec, process_vm_writev},
 };
 use std::{ffi::CStr, io::IoSlice};
-use util::ffi::{CStringResultExt, TryIntoCString};
+use unicat::ffi::{CStringResultExt, TryIntoCString};
 
 impl TraceeMemory {
     /// Writes a string as a null-terminated C-string into the tracee's memory.

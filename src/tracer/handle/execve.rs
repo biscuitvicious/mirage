@@ -10,11 +10,8 @@ use anyhow::{Result, anyhow, bail};
 use nix::{errno::Errno, unistd::Pid};
 use tracing::{debug, info, info_span, warn};
 
-use util::{
-    err::IntoNixErrno,
-    ffi::{CStringResultExt, TryIntoCString, TryIntoCStrings, TryToCString},
-    interp::read_elf_interp,
-};
+use unicat::ffi::{CStringResultExt, TryIntoCString, TryIntoCStrings, TryToCString};
+use util::{err::IntoNixErrno, interp::read_elf_interp};
 
 use crate::{
     registry::generated::Sysnr::*,

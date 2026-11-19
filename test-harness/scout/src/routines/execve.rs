@@ -2,7 +2,7 @@ use crate::execute::Logger;
 use anyhow::Result;
 use clap::ValueEnum;
 use std::{ffi::CString, io::Read, iter::once, os::unix::ffi::OsStrExt, path::Path};
-use util::ffi::{TryIntoCStrings, TryToCString};
+use unicat::ffi::{TryIntoCStrings, TryToCString};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum ExecVariant {

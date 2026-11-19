@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2024"
 
 [workspace]
-members = [".", "linux", "util", "test-harness/gauntlet", "test-harness/scout"]
+members = [".", "linux", "unicat", "util", "test-harness/gauntlet", "test-harness/scout"]
 
 [package.metadata.android]
 build_targets = ["aarch64-linux-android"]
@@ -12,6 +12,7 @@ min_sdk_version = 35
 
 [dependencies]
 linux = { path = "linux" }
+unicat = { path = "unicat" }
 util = { path = "util" }
 nix = { version = "0.31.3", features = ["ptrace", "uio", "user", "process", "signal", "fs"] }
 libc = "0.2"

@@ -1,6 +1,6 @@
 use std::{ffi::OsString, io::Write};
 
-use util::ffi::IntoCString;
+use unicat::ffi::IntoCString;
 
 use super::{RemoteBuffer, TraceeMemory, writer::TraceeMemoryWriter};
 

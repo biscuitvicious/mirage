@@ -102,9 +102,9 @@ const DEFAULT_CAPACITY: usize = 2048;
 ///   spanned a flip, so the result is discarded.
 ///
 /// The epoch is a single `AtomicU64` — when the VFS becomes shared
-/// (multi-threaded multi-guest, plan/done/TOKIO_MULTITHREADED_HYPERVISOR.md) the
-/// bump stays a single atomic store; the `set_mode` + bump pair must then sit
-/// in one critical section (the per-guest `Mutex` from phase M2).
+/// (multi-threaded multi-guest, plan/done/TOKIO_MULTITHREADED_HYPERVISOR.md)
+/// the bump stays a single atomic store; the `set_mode` + bump pair must then
+/// sit in one critical section (the per-guest `Mutex` from phase M2).
 #[derive(Debug)]
 pub(super) struct ResolutionCache {
     cache: RefCell<LruCache<CacheKey, ResolutionFingerprint>>,

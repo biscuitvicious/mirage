@@ -135,6 +135,7 @@ Applies to the mirage crate and the gauntlet harness (`Command`/`Runner`/
 ```
 mirage/              # main crate (binary)
 linux/               # low-level Linux/ptrace/signal utilities
+unicat/              # unicode formatting, truncation, and CString FFI utilities
 util/                # shared utilities (fmt, fs, mem)
 test-harness/
   gauntlet/          # test harness

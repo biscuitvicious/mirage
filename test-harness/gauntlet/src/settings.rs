@@ -1,6 +1,6 @@
 use std::sync::LazyLock;
 
-use util::fmt::{trunc::Truncate, unicode::Rune};
+use unicat::{trunc::Truncate, unicode::Rune};
 
 /// How many lines to show per output stream in multi-page display mode.
 ///

@@ -1,7 +1,7 @@
 use crate::execute::Logger;
 use anyhow::Result;
 use std::path::Path;
-use util::ffi::TryToCString;
+use unicat::ffi::TryToCString;
 
 /// Runs rename(2) to move a file from source to destination.
 ///

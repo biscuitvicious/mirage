@@ -5,7 +5,7 @@ use std::{
     path::PathBuf,
 };
 
-use util::ffi::{CStringResultExt, TryIntoCString};
+use unicat::ffi::{CStringResultExt, TryIntoCString};
 
 use super::{
     TraceeMemory,
