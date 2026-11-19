@@ -4,3 +4,4 @@ tests/tmp/
 .antigravitycli/
 session-*.json
 
+scripts/.android-connect

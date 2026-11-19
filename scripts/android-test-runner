@@ -94,12 +94,21 @@ detect_serials() {
     target_abi=$(arch_to_abi "$TARGET_ARCH")
 
     local devices dev abi abilist matches=""
+    declare -A seen_serials=()
     devices=$(run_host "adb devices" | awk 'NR>1 && $2=="device" {print $1}' 2>/dev/null || true)
     for dev in $devices; do
         abi=$(run_host "adb -s $dev shell getprop ro.product.cpu.abi" 2>/dev/null | tr -d '\r\n' || true)
         abilist=$(run_host "adb -s $dev shell getprop ro.product.cpu.abilist" 2>/dev/null | tr -d '\r\n' || true)
         if [ "$abi" = "$target_abi" ] || [[ "$abilist" == *"$target_abi"* ]]; then
-            matches="$matches $dev"
+            # Deduplicate by hardware serial (USB + wireless = same device)
+            local serialno
+            serialno=$(run_host "adb -s $dev shell getprop ro.serialno" 2>/dev/null | tr -d '\r\n' || true)
+            if [ -z "$serialno" ] || [ -z "${seen_serials[$serialno]:-}" ]; then
+                [ -n "$serialno" ] && seen_serials[$serialno]="$dev"
+                matches="$matches $dev"
+            else
+                echo "    (skipping $dev — same hardware as ${seen_serials[$serialno]})" >&2
+            fi
         fi
     done
 
