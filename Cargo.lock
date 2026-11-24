@@ -333,7 +333,6 @@ dependencies = [
  "nix",
  "os_pipe",
  "regex",
- "scout",
  "tempfile",
  "time-format",
  "tracing-subscriber",

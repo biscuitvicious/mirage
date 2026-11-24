@@ -93,14 +93,10 @@ check_and_install_targets() {
 check_and_install_targets stable
 check_and_install_targets nightly
 
-# Ensure nightly toolchain is available with rustfmt, clippy, and all targets.
+# Ensure nightly toolchain is available with rustfmt (for unstable formatting features).
 if ! rustup run nightly rustfmt --version &>/dev/null; then
     echo "-----{ Installing +nightly component: rustfmt }-----"
     rustup toolchain install nightly --component rustfmt
-fi
-if ! rustup run nightly cargo clippy -- --version &>/dev/null; then
-    echo "-----{ Installing +nightly component: clippy }-----"
-    rustup toolchain install nightly --component clippy
 fi
 
 
@@ -131,7 +127,7 @@ if [[ "$clippy_mode" == "apply" || "$clippy_mode" == "" && "$pre_commit" == true
     # Single pass: apply auto-fixes and verify cleanliness.
     # --fix implies --no-deps and --all-targets, so both are explicit here.
     # No --quiet: we want to see any warnings that get auto-fixed.
-    cargo +nightly clippy --fix --allow-dirty --no-deps --all-targets \
+    cargo clippy --fix --allow-dirty --no-deps --all-targets \
         --workspace \
         "${TARGET_ARGUMENTS[@]}" \
         -- -D warnings

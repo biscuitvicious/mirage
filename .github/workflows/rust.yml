@@ -41,8 +41,7 @@ jobs:
             # format_code_in_doc_comments, and blank_lines_upper_bound.
             - uses: dtolnay/rust-toolchain@nightly
               with:
-                  targets: x86_64-unknown-linux-gnu,aarch64-unknown-linux-musl,x86_64-unknown-linux-musl,aarch64-linux-android,x86_64-linux-android
-                  components: clippy, rustfmt
+                  components: rustfmt
 
             - name: Run sccache-cache
               uses: mozilla-actions/sccache-action@v0.0.9
@@ -89,7 +88,7 @@ jobs:
 
             - name: Run clippy
               run: |
-                  cargo +nightly clippy --no-deps \
+                  cargo clippy --no-deps \
                     --all-targets \
                     --workspace \
                     --target x86_64-unknown-linux-gnu \

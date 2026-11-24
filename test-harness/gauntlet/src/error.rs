@@ -3,6 +3,7 @@ use std::{cell::RefCell, fmt, io, sync::Weak};
 use crate::GauntletTempInner;
 
 thread_local! {
+    #[allow(clippy::missing_const_for_thread_local)]
     pub(crate) static CURRENT_TEMP: RefCell<Option<Weak<GauntletTempInner>>> = const { RefCell::new(None) };
 }
 

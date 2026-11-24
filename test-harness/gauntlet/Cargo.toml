@@ -11,7 +11,6 @@ unexpected_cfgs = { level = "warn", check-cfg = ['cfg(remote_exec)'] }
 mirage = { path = "../../" }
 unicat = { path = "../../unicat" }
 util = { path = "../../util" }
-scout = { path = "../scout" }
 anyhow = "1.0.104"
 regex = "1"
 tempfile = "3.27"
