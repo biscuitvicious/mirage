@@ -43,6 +43,35 @@ impl TypedValueParser for MountValueParser {
     }
 }
 
+/// Clap value parser for virtual UTS names (`--hostname`, `--domainname`).
+///
+/// Host names are raw byte sequences, not UTF-8, so the value stays an
+/// `OsString`; enforces the kernel's `utsname` field budget and rejects
+/// interior NUL bytes.
+#[derive(Clone)]
+struct UtsNameValueParser;
+
+impl TypedValueParser for UtsNameValueParser {
+    type Value = OsString;
+
+    fn parse_ref(
+        &self,
+        cmd: &clap::Command,
+        arg: Option<&clap::Arg>,
+        value: &OsStr,
+    ) -> Result<Self::Value, clap::Error> {
+        crate::config::validate_uts_name(value).map_err(|e| {
+            let msg = match arg {
+                Some(arg) => format!("invalid value for '{arg}': {e}"),
+                None => e,
+            };
+            cmd.clone()
+                .error(clap::error::ErrorKind::ValueValidation, msg)
+        })?;
+        Ok(value.to_os_string())
+    }
+}
+
 #[derive(Parser, Debug)]
 #[command(author, version, about, long_about = None)]
 pub struct Args {
@@ -93,6 +122,16 @@ pub struct Args {
     /// Virtual GID for the tracee (default: host GID)
     #[arg(long, value_name = "GID")]
     gid: Option<u32>,
+
+    /// Virtual host name the guest sees (`uname -n`, `gethostname`,
+    /// `$HOSTNAME`) (default: localhost)
+    #[arg(long, value_parser = UtsNameValueParser, value_name = "NAME")]
+    hostname: Option<OsString>,
+
+    /// Virtual NIS domain name the guest sees (`getdomainname`) (default: the
+    /// host's)
+    #[arg(long, value_parser = UtsNameValueParser, value_name = "NAME")]
+    domainname: Option<OsString>,
 
     /// Command and its arguments. Use `--` before this to prevent mirage
     /// from consuming flags meant for the traced command (e.g.
@@ -191,6 +230,12 @@ fn build_identity(args: &Args) -> IdentityConfig {
         identity.sgid = gid;
         identity.groups = vec![gid];
     }
+    if let Some(hostname) = &args.hostname {
+        identity.hostname = hostname.clone();
+    }
+    if let Some(domainname) = &args.domainname {
+        identity.domainname = Some(domainname.clone());
+    }
     identity
 }
 
@@ -266,6 +311,107 @@ mod tests {
                 host: PathBuf::from("/host"),
                 mode: Some(vfs::AccessMode::ReadOnly),
             }
+        );
+    }
+
+    #[test]
+    fn test_cli_hostname_defaults() {
+        let args = Args::parse_from(["mirage", "--", "/bin/true"]);
+        assert_eq!(args.hostname, None);
+        assert_eq!(args.domainname, None);
+
+        let identity = build_identity(&args);
+        assert_eq!(identity.hostname, OsString::from("localhost"));
+        assert_eq!(identity.domainname, None);
+    }
+
+    #[test]
+    fn test_cli_hostname_and_domainname_override() {
+        let args = Args::parse_from([
+            "mirage",
+            "--hostname",
+            "build-01",
+            "--domainname",
+            "lab.example",
+            "--",
+            "/bin/true",
+        ]);
+        let identity = build_identity(&args);
+        assert_eq!(identity.hostname, OsString::from("build-01"));
+        assert_eq!(identity.domainname, Some(OsString::from("lab.example")));
+    }
+
+    #[test]
+    fn test_cli_hostname_length_budget() {
+        let empty = Args::parse_from([
+            "mirage",
+            "--hostname",
+            "",
+            "--domainname",
+            "",
+            "--",
+            "/bin/true",
+        ]);
+        assert_eq!(empty.hostname, Some(OsString::from("")));
+        assert_eq!(empty.domainname, Some(OsString::from("")));
+
+        let max = "a".repeat(64);
+        let args = Args::parse_from(["mirage", "--hostname", &max, "--", "/bin/true"]);
+        assert_eq!(args.hostname, Some(OsString::from(max)));
+
+        let too_long = "a".repeat(65);
+        let err = Args::try_parse_from(["mirage", "--hostname", &too_long, "--", "/bin/true"])
+            .unwrap_err();
+        assert_eq!(err.kind(), clap::error::ErrorKind::ValueValidation);
+        assert!(
+            err.to_string().contains("64-byte"),
+            "expected length-budget message, got: {err}"
+        );
+
+        let err = Args::try_parse_from(["mirage", "--domainname", &too_long, "--", "/bin/true"])
+            .unwrap_err();
+        assert_eq!(err.kind(), clap::error::ErrorKind::ValueValidation);
+        assert!(
+            err.to_string().contains("64-byte"),
+            "expected length-budget message, got: {err}"
+        );
+    }
+
+    #[test]
+    fn test_cli_uts_names_reject_nul_bytes() {
+        use std::os::unix::ffi::OsStringExt;
+
+        for flag in ["--hostname", "--domainname"] {
+            let err = Args::try_parse_from([
+                OsString::from("mirage"),
+                OsString::from(flag),
+                OsString::from_vec(b"bad\0name".to_vec()),
+                OsString::from("--"),
+                OsString::from("/bin/true"),
+            ])
+            .unwrap_err();
+            assert_eq!(err.kind(), clap::error::ErrorKind::ValueValidation);
+            assert!(
+                err.to_string().contains("NUL"),
+                "expected NUL error message for {flag}, got: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_cli_hostname_accepts_non_utf8() {
+        use std::os::unix::ffi::OsStringExt;
+
+        let args = Args::parse_from([
+            OsString::from("mirage"),
+            OsString::from("--hostname"),
+            OsString::from_vec(b"build-\xff".to_vec()),
+            OsString::from("--"),
+            OsString::from("/bin/true"),
+        ]);
+        assert_eq!(
+            args.hostname,
+            Some(OsString::from_vec(b"build-\xff".to_vec()))
         );
     }
 

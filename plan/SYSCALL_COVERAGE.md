@@ -43,7 +43,8 @@
 ## Filesystem (Not Started)
 
 ## Identity (Done)
-- [x] `uname` — hostname virtualization (nodename → "localhost", rest passthrough)
+- [x] `uname` — UTS virtualization (nodename from `--hostname`, default "localhost"; domainname from `--domainname` when set; rest passthrough)
+- [x] `sethostname` / `setdomainname` — virtualized (kernel-shaped `EPERM`/`EINVAL`/`EFAULT`; visible to `uname` thereafter)
 - [x] `getuid`/`geteuid`/`getgid`/`getegid` — virtual identity via `handle/identity.rs` (see `done/IDENTITY_VIRTUALIZATION.md`)
 
 ## Process (Not Started)

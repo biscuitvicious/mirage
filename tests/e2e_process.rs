@@ -34,6 +34,7 @@
 // ============================================================================
 
 use std::{
+    ffi::CStr,
     fs::{self, File},
     io, mem,
     os::unix::{net::UnixStream, prelude::*},
@@ -1061,6 +1062,455 @@ fn test_uname_nodename_field_terminated(#[case] gauntlet: Gauntlet) -> Result<()
             "{name} must pass through untouched"
         );
     }
+
+    Ok(())
+}
+
+/// Byte-level `uname` virtualization of both UTS fields: `nodename` always,
+/// `domainname` only when a virtual one is configured. The buffer is poisoned
+/// first, so the NUL at the expected offset can only be the byte we wrote.
+#[apply(gauntlet_test)]
+fn test_uname_utsname_fields_virtualized(#[case] gauntlet: Gauntlet) -> Result<()> {
+    if !gauntlet.is_library() {
+        return Ok(());
+    }
+    const FIELD: usize = 65;
+    const POISON: u8 = 0xA5;
+
+    let mirage = case_mirage(&gauntlet)
+        .hostname_ref("bh")
+        .domainname_ref("lab.example");
+    let guest_uname = register_guest_entrypoint!(&mirage, |_unused: ()| -> GuestResult<
+        (Vec<u8>, i32, String),
+        String,
+    > {
+        let mut uts = mem::MaybeUninit::<libc::utsname>::uninit();
+        let raw = unsafe {
+            std::ptr::write_bytes(
+                uts.as_mut_ptr() as *mut u8,
+                POISON,
+                mem::size_of::<libc::utsname>(),
+            );
+            if libc::uname(uts.as_mut_ptr()) != 0 {
+                return Err(format!("uname failed: {}", io::Error::last_os_error()));
+            }
+            slice::from_raw_parts(uts.as_ptr() as *const u8, mem::size_of::<libc::utsname>())
+                .to_vec()
+        };
+
+        // `getdomainname(3)` reads the same field through `uname(2)`.
+        let mut dom = [0 as libc::c_char; 65];
+        let rc = unsafe { libc::getdomainname(dom.as_mut_ptr(), dom.len()) };
+        let dom = unsafe { CStr::from_ptr(dom.as_ptr()) }
+            .to_string_lossy()
+            .into_owned();
+
+        Ok((raw, rc, dom))
+    });
+    let (raw, rc, dom) = guest_uname(())?;
+    assert_eq!(rc, 0, "getdomainname must succeed");
+    assert_eq!(dom, "lab.example", "getdomainname reads the virtual field");
+
+    let nodename = &raw[FIELD..2 * FIELD];
+    assert_eq!(&nodename[..2], b"bh");
+    assert_eq!(nodename[2], 0, "nodename NUL must be written by mirage");
+
+    let domainname = &raw[5 * FIELD..6 * FIELD];
+    assert_eq!(&domainname[..11], b"lab.example");
+    assert_eq!(
+        domainname[11], 0,
+        "domainname NUL must be written by mirage"
+    );
+
+    Ok(())
+}
+
+/// `sethostname`/`setdomainname` follow Linux `kernel/sys.c` order: `EPERM`
+/// unless the virtual euid is 0 (checked *before* length validation, so
+/// over-long or negative lengths still report `EPERM` for non-root), and a
+/// rejected call leaves the virtual name untouched.
+#[apply(gauntlet_test)]
+fn test_set_uts_names_requires_virtual_root(#[case] gauntlet: Gauntlet) -> Result<()> {
+    if !gauntlet.is_library() {
+        return Ok(());
+    }
+    let mirage = case_mirage(&gauntlet).uid(1000).hostname_ref("build-01");
+    let probe = register_guest_entrypoint!(&mirage, |_unused: ()| -> GuestResult<
+        (Vec<(i32, i32)>, Vec<u8>),
+        String,
+    > {
+        let too_long = [b'a' as libc::c_char; 65];
+        let results = vec![
+            (
+                unsafe { libc::sethostname(c"renamed".as_ptr(), 7) },
+                io::Error::last_os_error().raw_os_error().unwrap_or(0),
+            ),
+            (
+                unsafe { libc::setdomainname(c"corp.example".as_ptr(), 12) },
+                io::Error::last_os_error().raw_os_error().unwrap_or(0),
+            ),
+            // Over-long and negative lengths: kernel checks privilege first, so EPERM wins.
+            (
+                unsafe { libc::sethostname(too_long.as_ptr(), 65) },
+                io::Error::last_os_error().raw_os_error().unwrap_or(0),
+            ),
+            (
+                unsafe { libc::sethostname(c"a".as_ptr(), (-1i32) as usize) },
+                io::Error::last_os_error().raw_os_error().unwrap_or(0),
+            ),
+            (
+                unsafe { libc::setdomainname(too_long.as_ptr(), 65) },
+                io::Error::last_os_error().raw_os_error().unwrap_or(0),
+            ),
+            (
+                unsafe { libc::setdomainname(c"a".as_ptr(), (-1i32) as usize) },
+                io::Error::last_os_error().raw_os_error().unwrap_or(0),
+            ),
+        ];
+
+        let mut uts = unsafe { mem::zeroed::<libc::utsname>() };
+        if unsafe { libc::uname(&mut uts) } != 0 {
+            return Err(format!("uname failed: {}", io::Error::last_os_error()));
+        }
+        let nodename = unsafe { CStr::from_ptr(uts.nodename.as_ptr()) }
+            .to_bytes()
+            .to_vec();
+
+        Ok((results, nodename))
+    });
+    let (results, nodename) = probe(())?;
+    for (idx, (rc, errno)) in results.into_iter().enumerate() {
+        assert_eq!(rc, -1, "call #{idx} must fail without virtual root");
+        assert_eq!(
+            errno,
+            libc::EPERM,
+            "call #{idx} must return EPERM (privilege checked before length)"
+        );
+    }
+    assert_eq!(nodename, b"build-01");
+
+    Ok(())
+}
+
+/// Under `--uid 0` both renames succeed and `uname` reports the new values,
+/// while invalid lengths (`> 64` or `< 0`) return `EINVAL`, bad pointers
+/// return `EFAULT`, embedded NULs truncate at the first NUL, and `len == 0`
+/// with a NULL pointer sets an empty name.
+#[apply(gauntlet_test)]
+fn test_set_uts_names_as_virtual_root(#[case] gauntlet: Gauntlet) -> Result<()> {
+    if !gauntlet.is_library() {
+        return Ok(());
+    }
+    let mirage = case_mirage(&gauntlet)
+        .hostname_ref("build-01")
+        .domainname_ref("lab.example")
+        .uid(0);
+    let probe = register_guest_entrypoint!(&mirage, |_unused: ()| -> GuestResult<
+        (
+            Vec<(i32, i32)>,
+            Vec<u8>,
+            Vec<u8>,
+            Vec<u8>,
+            Vec<u8>,
+            Vec<u8>,
+            Vec<u8>,
+        ),
+        String,
+    > {
+        let read_uts = || -> std::result::Result<(Vec<u8>, Vec<u8>), String> {
+            let mut uts = unsafe { mem::zeroed::<libc::utsname>() };
+            if unsafe { libc::uname(&mut uts) } != 0 {
+                return Err(format!("uname failed: {}", io::Error::last_os_error()));
+            }
+            let nodename = unsafe { CStr::from_ptr(uts.nodename.as_ptr()) }
+                .to_bytes()
+                .to_vec();
+            let domainname = unsafe { CStr::from_ptr(uts.domainname.as_ptr()) }
+                .to_bytes()
+                .to_vec();
+            Ok((nodename, domainname))
+        };
+
+        // 1. Valid renames.
+        let rc_host = unsafe { libc::sethostname(c"renamed".as_ptr(), 7) };
+        if rc_host != 0 {
+            return Err(format!(
+                "sethostname failed: {}",
+                io::Error::last_os_error()
+            ));
+        }
+        let rc_domain = unsafe { libc::setdomainname(c"corp.example".as_ptr(), 12) };
+        if rc_domain != 0 {
+            return Err(format!(
+                "setdomainname failed: {}",
+                io::Error::last_os_error()
+            ));
+        }
+        let (after_rename_host, after_rename_dom) = read_uts()?;
+
+        // 2. Invalid lengths and unreadable pointers must fail without mutating state.
+        let too_long = [b'x' as libc::c_char; 65];
+        let bad_ptr = std::ptr::dangling::<libc::c_char>();
+        let error_cases = vec![
+            (
+                unsafe { libc::sethostname(too_long.as_ptr(), 65) },
+                io::Error::last_os_error().raw_os_error().unwrap_or(0),
+            ),
+            (
+                unsafe { libc::sethostname(c"a".as_ptr(), (-1i32) as usize) },
+                io::Error::last_os_error().raw_os_error().unwrap_or(0),
+            ),
+            (
+                unsafe { libc::setdomainname(too_long.as_ptr(), 65) },
+                io::Error::last_os_error().raw_os_error().unwrap_or(0),
+            ),
+            (
+                unsafe { libc::setdomainname(c"a".as_ptr(), (-1i32) as usize) },
+                io::Error::last_os_error().raw_os_error().unwrap_or(0),
+            ),
+            (
+                unsafe { libc::sethostname(bad_ptr, 4) },
+                io::Error::last_os_error().raw_os_error().unwrap_or(0),
+            ),
+            (
+                unsafe { libc::setdomainname(bad_ptr, 4) },
+                io::Error::last_os_error().raw_os_error().unwrap_or(0),
+            ),
+        ];
+        // Confirm none of the rejected calls mutated the virtual UTS names.
+        let (after_errors_host, after_errors_dom) = read_uts()?;
+        if after_errors_host != after_rename_host || after_errors_dom != after_rename_dom {
+            return Err(format!(
+                "rejected sethostname/setdomainname mutated state: ({after_errors_host:?}, {after_errors_dom:?})"
+            ));
+        }
+
+        // 3. Embedded NUL truncates at the first NUL byte.
+        let nul_host = b"cut\0tail";
+        if unsafe { libc::sethostname(nul_host.as_ptr() as *const libc::c_char, nul_host.len()) }
+            != 0
+        {
+            return Err(format!(
+                "sethostname(embedded nul) failed: {}",
+                io::Error::last_os_error()
+            ));
+        }
+        let nul_dom = b"dom\0rest";
+        if unsafe { libc::setdomainname(nul_dom.as_ptr() as *const libc::c_char, nul_dom.len()) }
+            != 0
+        {
+            return Err(format!(
+                "setdomainname(embedded nul) failed: {}",
+                io::Error::last_os_error()
+            ));
+        }
+        let (after_nul_host, after_nul_dom) = read_uts()?;
+
+        // 4. `len == 0` with NULL pointer is legal and produces an empty name.
+        if unsafe { libc::sethostname(std::ptr::null(), 0) } != 0 {
+            return Err(format!(
+                "sethostname(NULL, 0) failed: {}",
+                io::Error::last_os_error()
+            ));
+        }
+        if unsafe { libc::setdomainname(std::ptr::null(), 0) } != 0 {
+            return Err(format!(
+                "setdomainname(NULL, 0) failed: {}",
+                io::Error::last_os_error()
+            ));
+        }
+        let (after_empty_host, after_empty_dom) = read_uts()?;
+
+        Ok((
+            error_cases,
+            after_rename_host,
+            after_rename_dom,
+            after_nul_host,
+            after_nul_dom,
+            after_empty_host,
+            after_empty_dom,
+        ))
+    });
+    let (
+        error_cases,
+        after_rename_host,
+        after_rename_dom,
+        after_nul_host,
+        after_nul_dom,
+        after_empty_host,
+        after_empty_dom,
+    ) = probe(())?;
+
+    assert_eq!(after_rename_host, b"renamed");
+    assert_eq!(after_rename_dom, b"corp.example");
+
+    let expected_errnos = [
+        libc::EINVAL,
+        libc::EINVAL,
+        libc::EINVAL,
+        libc::EINVAL,
+        libc::EFAULT,
+        libc::EFAULT,
+    ];
+    for (idx, ((rc, errno), expected)) in error_cases.into_iter().zip(expected_errnos).enumerate() {
+        assert_eq!(rc, -1, "error case #{idx} must fail");
+        assert_eq!(errno, expected, "error case #{idx} errno mismatch");
+    }
+
+    assert_eq!(after_nul_host, b"cut");
+    assert_eq!(after_nul_dom, b"dom");
+    assert_eq!(after_empty_host, b"");
+    assert_eq!(after_empty_dom, b"");
+
+    Ok(())
+}
+
+/// Exact 64-byte `nodename` and `domainname` fill their 65-byte `utsname`
+/// fields (64 bytes + NUL at index 64) without spilling into adjacent fields.
+#[apply(gauntlet_test)]
+fn test_uname_utsname_max_len_64_bytes(#[case] gauntlet: Gauntlet) -> Result<()> {
+    if !gauntlet.is_library() {
+        return Ok(());
+    }
+    const FIELD: usize = 65;
+    const POISON: u8 = 0xA5;
+
+    let max_host = "h".repeat(64);
+    let max_dom = "d".repeat(64);
+    let host = host_uname_bytes();
+    let mirage = case_mirage(&gauntlet)
+        .hostname(max_host.clone())
+        .domainname(max_dom.clone());
+    let guest_uname =
+        register_guest_entrypoint!(&mirage, |_unused: ()| -> GuestResult<Vec<u8>, String> {
+            let mut uts = mem::MaybeUninit::<libc::utsname>::uninit();
+            unsafe {
+                std::ptr::write_bytes(
+                    uts.as_mut_ptr() as *mut u8,
+                    POISON,
+                    mem::size_of::<libc::utsname>(),
+                );
+                if libc::uname(uts.as_mut_ptr()) != 0 {
+                    return Err(format!("uname failed: {}", io::Error::last_os_error()));
+                }
+                Ok(slice::from_raw_parts(
+                    uts.as_ptr() as *const u8,
+                    mem::size_of::<libc::utsname>(),
+                )
+                .to_vec())
+            }
+        });
+    let raw = guest_uname(())?;
+
+    let nodename = &raw[FIELD..2 * FIELD];
+    assert_eq!(&nodename[..64], max_host.as_bytes());
+    assert_eq!(
+        nodename[64], 0,
+        "64-byte nodename must NUL-terminate at [64]"
+    );
+
+    let domainname = &raw[5 * FIELD..6 * FIELD];
+    assert_eq!(&domainname[..64], max_dom.as_bytes());
+    assert_eq!(
+        domainname[64], 0,
+        "64-byte domainname must NUL-terminate at [64]"
+    );
+
+    for (name, range) in [
+        ("sysname", 0..FIELD),
+        ("release", 2 * FIELD..3 * FIELD),
+        ("version", 3 * FIELD..4 * FIELD),
+        ("machine", 4 * FIELD..5 * FIELD),
+    ] {
+        assert_eq!(
+            &raw[range.clone()],
+            &host[range],
+            "{name} must not be clobbered by 64-byte UTS names"
+        );
+    }
+
+    Ok(())
+}
+
+/// A forked child inherits the virtual UTS names in effect at fork time (even
+/// after `sethostname`/`setdomainname`), and subsequent child renames remain
+/// private to the child.
+#[apply(gauntlet_test)]
+fn test_set_uts_names_inherited_across_fork(#[case] gauntlet: Gauntlet) -> Result<()> {
+    if !gauntlet.is_library() {
+        return Ok(());
+    }
+    let mirage = case_mirage(&gauntlet).uid(0);
+    let probe = register_guest_entrypoint!(
+        &mirage,
+        |_unused: ()| -> GuestResult<(String, String), String> {
+            let read_pair = || -> std::result::Result<String, String> {
+                let mut uts = unsafe { mem::zeroed::<libc::utsname>() };
+                if unsafe { libc::uname(&mut uts) } != 0 {
+                    return Err(format!("uname failed: {}", io::Error::last_os_error()));
+                }
+                let n = unsafe { CStr::from_ptr(uts.nodename.as_ptr()) }
+                    .to_string_lossy()
+                    .into_owned();
+                let d = unsafe { CStr::from_ptr(uts.domainname.as_ptr()) }
+                    .to_string_lossy()
+                    .into_owned();
+                Ok(format!("{n}|{d}"))
+            };
+
+            if unsafe { libc::sethostname(c"fork-host".as_ptr(), 9) } != 0 {
+                return Err(format!(
+                    "sethostname failed: {}",
+                    io::Error::last_os_error()
+                ));
+            }
+            if unsafe { libc::setdomainname(c"fork.dom".as_ptr(), 8) } != 0 {
+                return Err(format!(
+                    "setdomainname failed: {}",
+                    io::Error::last_os_error()
+                ));
+            }
+
+            let mut fds = [0i32; 2];
+            if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+                return Err(format!("pipe failed: {}", io::Error::last_os_error()));
+            }
+
+            let pid = unsafe { libc::fork() };
+            if pid < 0 {
+                return Err(format!("fork failed: {}", io::Error::last_os_error()));
+            }
+            if pid == 0 {
+                unsafe { libc::close(fds[0]) };
+                let inherited = read_pair().unwrap_or_else(|e| format!("ERR:{e}"));
+                let _ = unsafe { libc::sethostname(c"child-only".as_ptr(), 10) };
+                let after = read_pair().unwrap_or_else(|e| format!("ERR:{e}"));
+                let msg = format!("{inherited}=>{after}");
+                unsafe {
+                    libc::write(fds[1], msg.as_ptr() as *const libc::c_void, msg.len());
+                    libc::close(fds[1]);
+                    libc::_exit(0);
+                }
+            }
+
+            unsafe { libc::close(fds[1]) };
+            let mut buf = [0u8; 256];
+            let n = unsafe { libc::read(fds[0], buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
+            unsafe { libc::close(fds[0]) };
+            let mut status = 0i32;
+            unsafe { libc::waitpid(pid, &mut status, 0) };
+            if n < 0 {
+                return Err(format!("read failed: {}", io::Error::last_os_error()));
+            }
+            let child_report = String::from_utf8_lossy(&buf[..n as usize]).into_owned();
+            let parent_after = read_pair()?;
+            Ok((child_report, parent_after))
+        }
+    );
+
+    let (child_report, parent_after) = probe(())?;
+    assert_eq!(child_report, "fork-host|fork.dom=>child-only|fork.dom");
+    assert_eq!(parent_after, "fork-host|fork.dom");
 
     Ok(())
 }

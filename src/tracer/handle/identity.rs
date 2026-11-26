@@ -1,12 +1,19 @@
-use std::ffi::CString;
+use std::{
+    ffi::{CString, OsStr, OsString},
+    os::unix::ffi::{OsStrExt, OsStringExt},
+};
 
 use anyhow::{Context, Result, bail};
 use nix::errno::Errno;
 use tracing::{info, trace};
 
 use crate::{
+    config::MAX_UTS_NAME_LEN,
     registry::generated::Sysnr,
-    tracee::registers::{EntryStop, ExitStop},
+    tracee::{
+        SyscallResult,
+        registers::{EntryStop, ExitStop},
+    },
 };
 
 use crate::tracer::{thread::TracedThread, work_state::CurrentSyscall};
@@ -16,7 +23,7 @@ use crate::tracer::{thread::TracedThread, work_state::CurrentSyscall};
 const UTS_FIELD_LEN: usize = 65;
 const UTSNAME_NODENAME_OFFSET: usize = UTS_FIELD_LEN;
 
-const MAX_HOSTNAME_LEN: usize = UTS_FIELD_LEN - 1;
+const UTSNAME_DOMAINNAME_OFFSET: usize = 5 * UTS_FIELD_LEN;
 
 pub fn capture_clone_flags(thread: &mut TracedThread, syscall: &CurrentSyscall) {
     thread.work.pending.clone_flags = Some(syscall.args[0]);
@@ -278,11 +285,12 @@ pub fn setgid_entry(thread: &mut TracedThread, syscall: &mut CurrentSyscall) -> 
     Ok(())
 }
 
-pub fn uname_nodename_rewrite(
-    thread: &mut TracedThread,
-    syscall: &CurrentSyscall,
-    hostname: CString,
-) -> Result<()> {
+/// Intercept `uname` and rewrite the virtualized UTS fields: `nodename`
+/// (always) and `domainname` (only when a virtual domain name is configured).
+///
+/// The kernel has already filled the whole `struct utsname`; we overwrite the
+/// virtual fields in place, leaving every other byte exactly as written.
+pub fn uname_utsname_rewrite(thread: &mut TracedThread, syscall: &CurrentSyscall) -> Result<()> {
     let Ok(_) = syscall.result else {
         return Ok(());
     };
@@ -294,29 +302,146 @@ pub fn uname_nodename_rewrite(
         return Ok(());
     }
 
+    let (hostname, domainname) = {
+        let env = thread.env.lock();
+        (env.hostname.clone(), env.domainname.clone())
+    };
+
+    write_uts_field(thread, buf_addr, UTSNAME_NODENAME_OFFSET, &hostname)?;
+    if let Some(domainname) = domainname.as_deref() {
+        write_uts_field(thread, buf_addr, UTSNAME_DOMAINNAME_OFFSET, domainname)?;
+    }
+
+    Ok(())
+}
+
+/// Write `value` + NUL into one `utsname` string field, leaving the rest of
+/// the field as the kernel wrote it.
+fn write_uts_field(
+    thread: &TracedThread,
+    buf_addr: u64,
+    offset: usize,
+    value: &OsStr,
+) -> Result<()> {
     // A `utsname` field holds 65 bytes *including* the NUL terminator. If the
-    // virtual name ever outgrows that budget, fail the syscall instead of
-    // spilling into `release`.
-    let len = hostname.count_bytes();
-    if len > MAX_HOSTNAME_LEN {
+    // virtual name ever outgrows that budget, bail instead of spilling into the
+    // next field.
+    let len = value.as_bytes().len();
+    if len > MAX_UTS_NAME_LEN {
         bail!(
-            "UNAME: provided hostname ('{}', len {}) exceeds the utsname nodename field budget ({})",
-            hostname.to_string_lossy(),
+            "UNAME: virtual UTS name ('{}', len {}) exceeds the {MAX_UTS_NAME_LEN}-byte utsname field budget",
+            value.to_string_lossy(),
             len,
-            MAX_HOSTNAME_LEN,
         );
     }
 
-    let nodename_addr = buf_addr + UTSNAME_NODENAME_OFFSET as u64;
+    let addr = buf_addr + offset as u64;
+
+    // The value is validated where it enters tracer state (CLI parser,
+    // `Mirage` setters, `Bootstrap::new`); a NUL byte here is an unreachable
+    // invariant violation, so bail cleanly rather than panicking.
+    let Ok(c_value) = CString::new(value.as_bytes()) else {
+        bail!(
+            "UNAME: virtual UTS name ('{}') contains an interior NUL byte",
+            value.to_string_lossy(),
+        );
+    };
 
     // The name is already a `CString`, so the write carries its NUL terminator;
     // the field's remaining bytes are left as the kernel wrote them.
     thread
         .tracee
         .memory
-        .write_cstring(nodename_addr, hostname)
-        .with_context(|| format!("UNAME: Failed to write nodename at {:#x}", nodename_addr))?;
+        .write_cstring(addr, c_value)
+        .with_context(|| format!("UNAME: Failed to write UTS field at {:#x}", addr))?;
 
+    Ok(())
+}
+
+/// Which `utsname` field a `set*name` syscall targets.
+#[derive(Clone, Copy, Debug)]
+enum UtsField {
+    Hostname,
+    Domainname,
+}
+
+/// Intercept `sethostname` and record the name virtually.
+pub fn sethostname_entry(thread: &mut TracedThread, syscall: &mut CurrentSyscall) -> Result<()> {
+    set_uts_name(thread, syscall, UtsField::Hostname)
+}
+
+/// Intercept `setdomainname` and record the domain name virtually.
+pub fn setdomainname_entry(thread: &mut TracedThread, syscall: &mut CurrentSyscall) -> Result<()> {
+    set_uts_name(thread, syscall, UtsField::Domainname)
+}
+
+/// Shared `sethostname`/`setdomainname` handler, mirroring Linux `kernel/sys.c`
+/// (`__sys_sethostname`/`__sys_setdomainname`):
+///
+/// 1. virtual `euid != 0` → `EPERM` (the kernel checks `CAP_SYS_ADMIN` before
+///    validating `len`; we approximate it with the virtual identity, like the
+///    `setuid` family)
+/// 2. `len` outside `0..=__NEW_UTS_LEN` → `EINVAL`
+/// 3. an unreadable name pointer → `EFAULT`
+///
+/// The stored name is truncated at the first NUL: the kernel copies the bytes
+/// verbatim, but every reader treats the field as a C string.
+fn set_uts_name(
+    thread: &mut TracedThread,
+    syscall: &mut CurrentSyscall,
+    field: UtsField,
+) -> Result<()> {
+    let name_ptr = syscall.args[0];
+    // The kernel takes an `int len`.
+    let len = syscall.args[1] as u32 as i32;
+
+    if thread.env.lock().virtual_identity.euid != 0 {
+        return suppress_entry(thread, syscall, Err(Errno::EPERM));
+    }
+
+    if !(0..=MAX_UTS_NAME_LEN as i32).contains(&len) {
+        return suppress_entry(thread, syscall, Err(Errno::EINVAL));
+    }
+
+    let bytes = if len == 0 {
+        // `sethostname(NULL, 0)` is legal: the kernel never touches the
+        // pointer when the length is zero.
+        Vec::new()
+    } else {
+        match thread.tracee.memory.read_bytes(name_ptr, len as usize) {
+            Ok(bytes) if bytes.len() == len as usize => bytes,
+            Ok(_) | Err(_) => return suppress_entry(thread, syscall, Err(Errno::EFAULT)),
+        }
+    };
+
+    let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+    let name = OsString::from_vec(bytes[..end].to_vec());
+
+    trace!(
+        ?field,
+        name = %name.to_string_lossy(),
+        "Accepted virtual UTS name change"
+    );
+
+    {
+        let mut env = thread.env.lock();
+        match field {
+            UtsField::Hostname => env.hostname = name,
+            UtsField::Domainname => env.domainname = Some(name),
+        }
+    }
+
+    suppress_entry(thread, syscall, Ok(0))
+}
+
+/// Suppress the current syscall at its entry stop with `result`.
+fn suppress_entry(
+    thread: &mut TracedThread,
+    syscall: &mut CurrentSyscall,
+    result: SyscallResult,
+) -> Result<()> {
+    let regs = thread.tracee.registers.load::<EntryStop>()?;
+    syscall.suppress(result, &regs)?;
     Ok(())
 }
 

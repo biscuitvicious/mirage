@@ -183,6 +183,8 @@ Options:
   -w, --work-dir <DIR>      Working directory inside the guest
       --uid <UID>           Virtual UID (default: host UID)
       --gid <GID>           Virtual GID (default: host GID)
+      --hostname <NAME>     Virtual host name (default: localhost)
+      --domainname <NAME>   Virtual NIS domain name (default: the host's)
   -h, --help                Print help
   -V, --version             Print version
 ```

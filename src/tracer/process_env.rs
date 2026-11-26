@@ -1,5 +1,6 @@
 use std::{
     collections::{HashMap, HashSet},
+    ffi::OsString,
     ops::RangeInclusive,
     path::PathBuf,
 };
@@ -61,6 +62,11 @@ pub struct ProcessEnvironment {
     /// Current virtual identity. Mutable via `setuid`/`setgid`/`setgroups`
     /// handlers.
     pub virtual_identity: VirtualIdentity,
+    /// Virtual host name (`utsname.nodename`). Mutable via `sethostname`.
+    pub hostname: OsString,
+    /// Virtual NIS domain name (`utsname.domainname`). `None` passes the
+    /// kernel's value through; mutable via `setdomainname`.
+    pub domainname: Option<OsString>,
     /// Current virtual resource limits. Mutable via `setrlimit`/`prlimit64`
     /// handlers.
     pub virtual_resource_limits: VirtualResourceLimits,
@@ -79,6 +85,8 @@ impl ProcessEnvironment {
             fd_dirty: HashSet::new(),
             fd_dirty_ranges: Vec::new(),
             virtual_identity: VirtualIdentity::from(identity),
+            hostname: identity.hostname.clone(),
+            domainname: identity.domainname.clone(),
             virtual_resource_limits: VirtualResourceLimits::new(),
         }
     }
@@ -159,6 +167,10 @@ impl ProcessEnvironment {
             fd_dirty: HashSet::new(),
             fd_dirty_ranges: Vec::new(),
             virtual_identity: parent.virtual_identity.clone(),
+            // Fork semantics: the child keeps the name in effect at fork time,
+            // like a real fork inside a UTS namespace.
+            hostname: parent.hostname.clone(),
+            domainname: parent.domainname.clone(),
             virtual_resource_limits: parent.virtual_resource_limits.clone(),
         }
     }
@@ -247,10 +259,27 @@ impl VirtualResourceLimits {
 
 #[cfg(test)]
 mod tests {
+    use std::ffi::OsStr;
+
     use super::*;
 
     fn test_identity() -> IdentityConfig {
         IdentityConfig::from_host()
+    }
+
+    #[test]
+    fn test_uts_names_seeded_and_inherited() {
+        let mut identity = test_identity();
+        identity.hostname = OsString::from("build-01");
+        identity.domainname = Some(OsString::from("lab.example"));
+
+        let env = ProcessEnvironment::new(&identity);
+        assert_eq!(env.hostname, OsString::from("build-01"));
+        assert_eq!(env.domainname.as_deref(), Some(OsStr::new("lab.example")));
+
+        let child = ProcessEnvironment::inherit_from(&env);
+        assert_eq!(child.hostname, env.hostname);
+        assert_eq!(child.domainname, env.domainname);
     }
 
     #[test]

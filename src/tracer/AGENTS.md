@@ -39,7 +39,7 @@ tracer/
 | `Hypervisor` | `hypervisor.rs` | Event loop. `HashMap<Pid, TracedThread>`. Owned by the `Child`'s background thread. Multi-root (Phase 9): per-root `VFS`/stats/seccomp/identity, root identified via `SharedId` (the stats `Arc`'s stable identity). Multiplexed mode (`start_many`) runs a `poll(2)` loop woken by a process-global SIGCHLD self-pipe handler (installed only when the embedder has no custom handler), sweeping the **tracked** pids with `WNOHANG` (never `waitpid(-1)` — no child stealing) and servicing guest pipes registered via the `LoopMsg` control channel. Single children keep the blocking-`waitpid` loop (benchmarked: the pump is *not* faster — wait4 wins ~2× per stop; `pump()`/`run_async()` are the Phase 11 reactor hooks). Phase M3 adds reactor wiring: `AsyncFd` monitoring of wakeup fds (`wake_read`, `ctrl_wake`, serviced pipes), `wait_wakeup()`, `pump_async()`, and Tokio runtime detection in `run_async()`. |
 | `TracedThread` | `thread.rs` | One per thread. Holds `TraceeThread`, `Shared<ProcessEnvironment>`, `Shared<VFS>`, `Shared<ProgramStats>`, `WorkState`. |
 | `Shared<T>` | `shared.rs` | `Arc<Mutex<T>>` thread-safe interior mutability container for per-process (`ProcessEnvironment`), per-root (`VFS`, `ProgramStats`) state. Replaced legacy `Arc<RefCell<T>>` with standard `Mutex` (Phase M1) and retired `VfsRef` raw pointer (Phase M2). |
-| `ProcessEnvironment` | `process_env.rs` | Per-process (shared across threads): cwd, fd table, scratch area. |
+| `ProcessEnvironment` | `process_env.rs` | Per-process (shared across threads): cwd, fd table, scratch area, virtual identity, virtual UTS names (`hostname`, optional `domainname`). |
 | `WorkState` | `work_state.rs` | Per-thread transient state: tracked rewrites, mmap injections, signals, group-stop/tracing flags. |
 | `VFS` | `vfs/mod.rs` | Path resolution, CoW, readdir. Holds `mount_stack: MountStack`. |
 | `MountStack` | `vfs/mount.rs` | Encapsulates `Vec<Mount>` + ancestor `HashSet`. `push_last`, `remove_last`. |
@@ -54,6 +54,7 @@ tracer/
 | Fix path resolution | `vfs/resolve.rs`, `vfs/mod.rs` | Check `AutoResolvePath` config first. |
 | Fix CoW / overlay | `vfs/ops.rs` | Atomic copy-up via staging + rename. Opaque dirs via `.wh..wh..opq`. |
 | Fix seccomp filter | `seccomp.rs` | BPF generation. `setuid`/`setgid`/`setresuid`/etc virtualized/mocked. |
+| Fix UTS/host name | `identity.rs` | `uname` rewrites `nodename` (always) and `domainname` (when configured) from `ProcessEnvironment`; `sethostname`/`setdomainname` are suppressed at the entry stop (`EPERM` unless virtual `euid == 0`, `EINVAL` on length, `EFAULT` on unreadable pointer). `$HOSTNAME` is seeded from the virtual name in `bootstrap.rs`. |
 | Fix bootstrap hang | `bootstrap.rs` | Check sync pipe, seize options, execve stop. |
 | Add readdir support | `vfs/readdir.rs` | Sessions keyed by `(tgid, fd)` with LRU inode remapping. |
 | Fix magic link / proc fd exec | `handle/proc_fd.rs` | Tiered strategy: AT_EMPTY_PATH → pidfd_getfd → readlink. See `doc/Magic Link.md`. |

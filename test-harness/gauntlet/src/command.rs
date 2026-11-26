@@ -60,6 +60,8 @@ pub struct Command {
     workdir: Option<OsString>,
     uid: Option<u32>,
     gid: Option<u32>,
+    hostname: Option<OsString>,
+    domainname: Option<OsString>,
     context_store: GauntletTemp,
     timeout: Option<Duration>,
     stdin_path: Option<PathBuf>,
@@ -114,6 +116,8 @@ impl Command {
             workdir: None,
             uid: None,
             gid: None,
+            hostname: None,
+            domainname: None,
             context_store: gauntlet.tmp.clone(),
             timeout: None,
             stdin_path: None,
@@ -293,6 +297,34 @@ impl Command {
     pub fn gid(mut self, gid: u32) -> Self {
         self.gid = Some(gid);
         self
+    }
+
+    /// Virtual host name the guest sees (`uname -n`, `$HOSTNAME`).
+    /// Main contract: moves an owned value in without copying. For `&str`
+    /// literals use [`Self::hostname_ref`].
+    pub fn hostname(mut self, hostname: OsString) -> Self {
+        self.hostname = Some(hostname);
+        self
+    }
+
+    /// Convenience over [`Self::hostname`] for borrowed string-likes
+    /// (`impl AsRef<OsStr>`): converts by copying.
+    pub fn hostname_ref(self, hostname: impl AsRef<OsStr>) -> Self {
+        self.hostname(hostname.as_ref().to_os_string())
+    }
+
+    /// Virtual NIS domain name the guest sees (`getdomainname`).
+    /// Main contract: moves an owned value in without copying. For `&str`
+    /// literals use [`Self::domainname_ref`].
+    pub fn domainname(mut self, domainname: OsString) -> Self {
+        self.domainname = Some(domainname);
+        self
+    }
+
+    /// Convenience over [`Self::domainname`] for borrowed string-likes
+    /// (`impl AsRef<OsStr>`): converts by copying.
+    pub fn domainname_ref(self, domainname: impl AsRef<OsStr>) -> Self {
+        self.domainname(domainname.as_ref().to_os_string())
     }
 
     pub fn timeout(mut self, seconds: u64) -> Self {
@@ -528,6 +560,12 @@ impl Command {
         if let Some(gid) = self.gid {
             mirage = mirage.gid(gid);
         }
+        if let Some(hostname) = &self.hostname {
+            mirage = mirage.hostname(hostname.clone());
+        }
+        if let Some(domainname) = &self.domainname {
+            mirage = mirage.domainname(domainname.clone());
+        }
         for (k, v) in self.gauntlet_envs.iter().chain(self.envs.iter()) {
             let mut assignment = k.clone();
             assignment.push("=");
@@ -625,6 +663,12 @@ impl Command {
                 }
                 if let Some(gid) = self.gid {
                     mirage = mirage.gid(gid);
+                }
+                if let Some(hostname) = &self.hostname {
+                    mirage = mirage.hostname(hostname.clone());
+                }
+                if let Some(domainname) = &self.domainname {
+                    mirage = mirage.domainname(domainname.clone());
                 }
                 for (k, v) in &env_vars {
                     let mut assignment = k.clone();
@@ -756,6 +800,16 @@ impl Command {
         if let Some(gid) = self.gid {
             args.push(OsStr::new("--gid").to_os_string());
             args.push(OsString::from(gid.to_string()));
+        }
+
+        if let Some(hostname) = &self.hostname {
+            args.push(OsStr::new("--hostname").to_os_string());
+            args.push(hostname.clone());
+        }
+
+        if let Some(domainname) = &self.domainname {
+            args.push(OsStr::new("--domainname").to_os_string());
+            args.push(domainname.clone());
         }
 
         if !self.seccomp {

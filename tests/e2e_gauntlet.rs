@@ -3402,6 +3402,24 @@ fn test_uname_nodename_virtualization(#[case] gauntlet: Gauntlet) -> Result<()> 
     Ok(())
 }
 
+/// `--hostname` drives every surface the guest can read the name from:
+/// `uname -n`, `gethostname(3)` (via `hostname(1)`) and `$HOSTNAME`.
+#[apply(gauntlet_test)]
+fn test_hostname_flag_virtualizes_all_surfaces(#[case] gauntlet: Gauntlet) -> Result<()> {
+    let output = gauntlet
+        .runner()
+        .sh_ref("echo \"$(uname -n)|$(hostname)|$HOSTNAME\"")
+        .hostname_ref("build-01")
+        .domainname_ref("lab.example")
+        .ok()
+        .capture
+        .stdout
+        .line();
+    assert_eq!(output, "build-01|build-01|build-01");
+
+    Ok(())
+}
+
 fn get_host_uname() -> Vec<String> {
     let mut uts: utsname = unsafe { std::mem::zeroed() };
     unsafe { libc::uname(&mut uts) };

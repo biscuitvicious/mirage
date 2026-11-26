@@ -50,6 +50,13 @@ pub fn clone_fork_event_stop(
             };
 
             let child_identity = thread.virtual_identity();
+            // Capture the UTS names before building the config literal: a
+            // second `thread.env.lock()` inside the literal would deadlock,
+            // because the first guard lives until the end of the statement.
+            let (child_hostname, child_domainname) = {
+                let env = thread.env.lock();
+                (env.hostname.clone(), env.domainname.clone())
+            };
             let mut child_thread = TracedThread::new(
                 TraceeThread::new(child_pid),
                 thread.vfs.clone(),
@@ -64,6 +71,11 @@ pub fn clone_fork_event_stop(
                     suid: child_identity.suid,
                     sgid: child_identity.sgid,
                     groups: child_identity.groups,
+                    // The child's `ProcessEnvironment` comes from
+                    // `inherit_from`; these values only keep the literal
+                    // faithful to the parent.
+                    hostname: child_hostname,
+                    domainname: child_domainname,
                 },
             );
 

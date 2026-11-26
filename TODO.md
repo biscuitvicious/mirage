@@ -23,6 +23,7 @@
 | `done/TOKIO_MULTITHREADED_HYPERVISOR.md` | Tokio multi-threaded hypervisor (Phases M1–M5) | **Complete** | Migrated to `done/`. All phases landed: `Shared<T>` → `Arc<Mutex>`, per-guest VFS, reactor wiring, `spawn_async`, scaling validation. |
 | `done/PROCESS_API_AND_IPC.md` | Library process API & IPC (Phases 5–14) | **Complete** | Migrated to `done/`. Phases 5–12 and 14 landed; Phase 13 (`fork_guest`) closed as won't-do (analysis retained in the document). |
 | `done/PHASE2_ACTION_PLAN.md` | Mount argument parser (`-m`/`--mount`) | **Complete** | Migrated to `done/`. Unified `FromStr`/`Display` mount syntax replaced `-b` and `MountSpec::parse()`; all callers migrated. |
+| `done/HOSTNAME_VIRTUALIZATION.md` | `--hostname`/`--domainname` + `sethostname`/`setdomainname` | **Complete** | Migrated to `done/`. `IdentityConfig`/`ProcessEnvironment` carry `OsString` UTS names; `uname` rewrites `nodename` (always) and `domainname` (when set); `sethostname`/`setdomainname` virtualized with kernel-shaped `EPERM`/`EINVAL`/`EFAULT`; `$HOSTNAME` seeded from the virtual name. `/proc/sys/kernel/hostname` remains the tracked follow-up. |
 | `done/LIBRARY_INTEGRATION_TESTING.md` | Library-integration testing (librunner) | **Superseded** | Migrated to `done/`. The librunner mechanism was deleted when the `posix_spawn` migration enabled direct in-process embedding (`Execution::Library`). Retained as historical record. |
 
 ---
@@ -36,6 +37,7 @@
 - [x] `src/tracer/bootstrap.rs` — Extract `Bootstrap::new`'s 11 parameters into a `BootstrapOptions` struct. `app.rs` constructs it from `Args` and moves it in. Eliminates the clone from `split_first` via `Vec::drain`.
 
 - [x] `src/tracer/vfs/resolve.rs:128` — **Outdated TODO**: "Refactor `resolve` to be side-effect free. Currently, it performs CoW and resurrection". The VFS side-effect-free refactor is complete per `plan/VFS_SIDE_EFFECT_FREE.md`. This comment should be removed or updated.
+- [ ] **Virtualized `/proc/sys/kernel/hostname`**: the file still reads the host's name and writes hit the real kernel. Needs a synthetic VFS file (the `/proc/self/fd` synthesis machinery), serving the virtual `ProcessEnvironment.hostname` and accepting writes with the same `EPERM`/`EINVAL` rules as the `sethostname` handler. Same gap for `/proc/sys/kernel/domainname`. Follow-up to `plan/done/HOSTNAME_VIRTUALIZATION.md`.
 - [ ] **Mount Virtualization**: Implement safe guest-initiated `mount` and `umount2` virtualization. Currently suppressed with `EPERM`.
 - [ ] **Mount Target Validation**: Enforce that the target path's parent directory (and the target itself) must exist in the VFS view prior to mounting, both for CLI-configured mounts (panic at startup) and dynamic guest `mount` syscalls (return `ENOENT`).
 - [ ] **ResolutionResult `host_path` Typing**: Refactor `ResolutionResult.host_path` from `PathBuf` (which uses `PathBuf::new()` / empty string as a sentinel for purely virtual / non-existent host paths) to `Option<PathBuf>` (or a `HostBacking` enum). Eliminates in-band sentinel checks like `!= Path::new("")` and `!as_os_str().is_empty()` in favor of type-safe `Option` pattern matching.

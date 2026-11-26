@@ -460,6 +460,64 @@ impl Mirage {
         self
     }
 
+    /// Virtual host name reported by `uname`/`gethostname(3)` and seeded into
+    /// the guest's `$HOSTNAME` (default: `"localhost"`).
+    ///
+    /// Main contract: moves an owned value in without copying. For `&str`
+    /// literals use [`Self::hostname_ref`].
+    ///
+    /// # Panics
+    ///
+    /// Panics if `hostname` contains an interior NUL byte.
+    pub fn hostname(mut self, hostname: impl Into<OsString>) -> Self {
+        let hostname = hostname.into();
+        assert!(
+            !hostname.as_bytes().contains(&0),
+            "virtual hostname must not contain interior NUL bytes"
+        );
+        self.identity.hostname = hostname;
+        self
+    }
+
+    /// Convenience over [`Self::hostname`] for borrowed string-likes
+    /// (`impl AsRef<OsStr>`): converts by copying.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `hostname` contains an interior NUL byte.
+    pub fn hostname_ref(self, hostname: impl AsRef<OsStr>) -> Self {
+        self.hostname(hostname.as_ref().to_os_string())
+    }
+
+    /// Virtual NIS domain name reported by `uname`/`getdomainname(3)`.
+    /// Unset (the default) leaves the kernel's value untouched.
+    ///
+    /// Main contract: moves an owned value in without copying. For `&str`
+    /// literals use [`Self::domainname_ref`].
+    ///
+    /// # Panics
+    ///
+    /// Panics if `domainname` contains an interior NUL byte.
+    pub fn domainname(mut self, domainname: impl Into<OsString>) -> Self {
+        let domainname = domainname.into();
+        assert!(
+            !domainname.as_bytes().contains(&0),
+            "virtual domainname must not contain interior NUL bytes"
+        );
+        self.identity.domainname = Some(domainname);
+        self
+    }
+
+    /// Convenience over [`Self::domainname`] for borrowed string-likes
+    /// (`impl AsRef<OsStr>`): converts by copying.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `domainname` contains an interior NUL byte.
+    pub fn domainname_ref(self, domainname: impl AsRef<OsStr>) -> Self {
+        self.domainname(domainname.as_ref().to_os_string())
+    }
+
     /// Run `cmd` with `args` inside the virtual filesystem to completion and
     /// return its exit status.
     ///
@@ -1164,8 +1222,15 @@ impl Bootstrap {
             stderr_fd,
             inherit_fds,
         } = opts;
-        let (c_cmd, c_argv, c_envp) =
-            Self::build_execv_arguments(cmd, args, keep_env, env_vars, host_env)?;
+        Self::validate_identity_names(&identity)?;
+        let (c_cmd, c_argv, c_envp) = Self::build_execv_arguments(
+            cmd,
+            args,
+            keep_env,
+            env_vars,
+            host_env,
+            &identity.hostname,
+        )?;
 
         // Construct the VFS from the caller's mount list. Relative host paths
         // are resolved against the host CWD, and missing host directories are
@@ -1284,12 +1349,34 @@ impl Bootstrap {
         }
     }
 
+    /// Reject virtual UTS names that contain interior NUL bytes or cannot fit a
+    /// `utsname` field.
+    ///
+    /// The CLI parser and `Mirage` setters enforce these at their own
+    /// boundaries, but callers constructing `BootstrapOptions` directly bypass
+    /// both, so validate again where the values become tracer state.
+    fn validate_identity_names(identity: &IdentityConfig) -> Result<()> {
+        crate::config::validate_uts_name(&identity.hostname)
+            .map_err(|e| anyhow!("invalid virtual hostname: {e}"))?;
+        if let Some(domainname) = &identity.domainname {
+            crate::config::validate_uts_name(domainname)
+                .map_err(|e| anyhow!("invalid virtual domainname: {e}"))?;
+        }
+        Ok(())
+    }
+
+    /// Build the guest's `argv`/`envp`.
+    ///
+    /// `hostname` is the virtual host name: it always seeds `$HOSTNAME` (never
+    /// the host's value, and `--keep-env` included), so the environment agrees
+    /// with `uname -n`.
     fn build_execv_arguments(
         cmd: OsString,
         args: Vec<OsString>,
         keep_env: bool,
         env_vars: Vec<OsString>,
         host_env: HashMap<OsString, OsString>,
+        hostname: &OsStr,
     ) -> Result<(CString, Vec<CString>, Vec<CString>), anyhow::Error> {
         let c_cmd = cmd.clone().try_into_cstring().nix()?;
 
@@ -1310,7 +1397,6 @@ impl Bootstrap {
             for (key, fallback) in [
                 (OsStr::new("HOME"), OsStr::new("/root")),
                 (OsStr::new("TERM"), OsStr::new("xterm")),
-                (OsStr::new("HOSTNAME"), OsStr::new("mirage")),
             ] {
                 let value = host_env
                     .get(key)
@@ -1320,6 +1406,14 @@ impl Bootstrap {
             }
             defaults
         };
+
+        // `$HOSTNAME` is the virtual host name, never the host's: it must
+        // agree with `uname -n`, and `--keep-env` must not leak the host name.
+        // An explicit `-e HOSTNAME=...` below still wins.
+        env_map.insert(
+            OsStr::new("HOSTNAME").to_os_string(),
+            hostname.to_os_string(),
+        );
 
         for entry in &env_vars {
             let bytes = entry.as_bytes();
@@ -1954,6 +2048,8 @@ impl Bootstrap {
             ..
         } = opts;
 
+        Self::validate_identity_names(&identity)?;
+
         let vfs = VFS::from_mounts(mounts, stats.clone(), &host_cwd, mkdir)
             .context("Failed to build VFS mount stack")?;
 
@@ -1988,6 +2084,7 @@ impl Bootstrap {
             true,
             env_vars,
             host_env,
+            &identity.hostname,
         )?;
 
         Ok(Bootstrap::Init(BootstrapInit {
@@ -2578,6 +2675,11 @@ mod tests {
         parse_envp(envp).into_iter().collect()
     }
 
+    /// The default virtual host name, as `build_execv_arguments` expects it.
+    fn default_hostname() -> &'static OsStr {
+        OsStr::new(crate::config::DEFAULT_HOSTNAME)
+    }
+
     #[test]
     fn test_keep_env_inherits_all_host_vars() {
         unsafe {
@@ -2585,8 +2687,15 @@ mod tests {
             std::env::set_var("MIRAGE_TEST_KEEP_2", "world");
         }
         let host_env = std::env::vars_os().collect();
-        let (_, _, envp) =
-            Bootstrap::build_execv_arguments("cmd".into(), vec![], true, vec![], host_env).unwrap();
+        let (_, _, envp) = Bootstrap::build_execv_arguments(
+            "cmd".into(),
+            vec![],
+            true,
+            vec![],
+            host_env,
+            default_hostname(),
+        )
+        .unwrap();
         let map = env_map(&envp);
         assert_eq!(map.get("MIRAGE_TEST_KEEP_1").copied(), Some("hello"));
         assert_eq!(map.get("MIRAGE_TEST_KEEP_2").copied(), Some("world"));
@@ -2597,14 +2706,137 @@ mod tests {
     }
 
     #[test]
+    fn test_hostname_is_virtual_in_env() {
+        let mut host_env = HashMap::new();
+        host_env.insert(OsString::from("HOSTNAME"), OsString::from("host-name-leak"));
+        for keep_env in [false, true] {
+            let (_, _, envp) = Bootstrap::build_execv_arguments(
+                "cmd".into(),
+                vec![],
+                keep_env,
+                vec![],
+                host_env.clone(),
+                OsStr::new("build-01"),
+            )
+            .unwrap();
+            let map = env_map(&envp);
+            assert_eq!(
+                map.get("HOSTNAME").copied(),
+                Some("build-01"),
+                "the host's HOSTNAME must not leak (keep_env={keep_env})"
+            );
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "interior NUL")]
+    fn test_mirage_hostname_panics_on_nul() {
+        let _ = Mirage::new().hostname(OsString::from("bad\0host"));
+    }
+
+    #[test]
+    #[should_panic(expected = "interior NUL")]
+    fn test_mirage_hostname_ref_panics_on_nul() {
+        let _ = Mirage::new().hostname_ref("bad\0host");
+    }
+
+    #[test]
+    #[should_panic(expected = "interior NUL")]
+    fn test_mirage_domainname_panics_on_nul() {
+        let _ = Mirage::new().domainname(OsString::from("bad\0domain"));
+    }
+
+    #[test]
+    #[should_panic(expected = "interior NUL")]
+    fn test_mirage_domainname_ref_panics_on_nul() {
+        let _ = Mirage::new().domainname_ref("bad\0domain");
+    }
+
+    #[test]
+    fn test_validate_identity_names_boundaries_and_nul() {
+        let mut id = IdentityConfig::from_host();
+        id.hostname = OsString::from("");
+        id.domainname = Some(OsString::from(""));
+        assert!(Bootstrap::validate_identity_names(&id).is_ok());
+
+        id.hostname = OsString::from("a".repeat(crate::config::MAX_UTS_NAME_LEN));
+        id.domainname = Some(OsString::from("b".repeat(crate::config::MAX_UTS_NAME_LEN)));
+        assert!(Bootstrap::validate_identity_names(&id).is_ok());
+
+        id.hostname = OsString::from("a".repeat(crate::config::MAX_UTS_NAME_LEN + 1));
+        assert!(Bootstrap::validate_identity_names(&id).is_err());
+
+        id.hostname = OsString::from("ok");
+        id.domainname = Some(OsString::from(
+            "b".repeat(crate::config::MAX_UTS_NAME_LEN + 1),
+        ));
+        assert!(Bootstrap::validate_identity_names(&id).is_err());
+
+        id.hostname = OsString::from("bad\0host");
+        id.domainname = None;
+        assert!(Bootstrap::validate_identity_names(&id).is_err());
+
+        id.hostname = OsString::from("ok");
+        id.domainname = Some(OsString::from("bad\0domain"));
+        assert!(Bootstrap::validate_identity_names(&id).is_err());
+    }
+
+    #[test]
+    fn test_bootstrap_new_rejects_overlong_uts_names() {
+        let too_long = OsString::from("a".repeat(crate::config::MAX_UTS_NAME_LEN + 1));
+
+        let mut bad_host = BootstrapOptions {
+            cmd: OsString::from("/bin/true"),
+            ..BootstrapOptions::default()
+        };
+        bad_host.identity.hostname = too_long.clone();
+        let err = Bootstrap::new(bad_host).expect_err("overlong hostname must fail");
+        assert!(
+            err.to_string().contains("invalid virtual hostname"),
+            "unexpected error: {err}"
+        );
+
+        let mut bad_domain = BootstrapOptions {
+            cmd: OsString::from("/bin/true"),
+            ..BootstrapOptions::default()
+        };
+        bad_domain.identity.domainname = Some(too_long);
+        let err = Bootstrap::new(bad_domain).expect_err("overlong domainname must fail");
+        assert!(
+            err.to_string().contains("invalid virtual domainname"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn test_explicit_env_hostname_wins() {
+        let (_, _, envp) = Bootstrap::build_execv_arguments(
+            "cmd".into(),
+            vec![],
+            false,
+            vec!["HOSTNAME=explicit".into()],
+            HashMap::new(),
+            OsStr::new("build-01"),
+        )
+        .unwrap();
+        assert_eq!(env_map(&envp).get("HOSTNAME").copied(), Some("explicit"));
+    }
+
+    #[test]
     fn test_no_keep_env_has_sane_defaults() {
         unsafe {
             std::env::remove_var("MIRAGE_TEST_UNSET_XYZ");
         }
         let host_env = std::env::vars_os().collect();
-        let (_, _, envp) =
-            Bootstrap::build_execv_arguments("cmd".into(), vec![], false, vec![], host_env)
-                .unwrap();
+        let (_, _, envp) = Bootstrap::build_execv_arguments(
+            "cmd".into(),
+            vec![],
+            false,
+            vec![],
+            host_env,
+            default_hostname(),
+        )
+        .unwrap();
         let map = env_map(&envp);
         assert!(map.contains_key("PATH"), "PATH should be set");
         assert!(map.contains_key("HOME"), "HOME should be set");
@@ -2625,9 +2857,15 @@ mod tests {
             std::env::set_var("HOME", "/home/testuser");
         }
         let host_env = std::env::vars_os().collect();
-        let (_, _, envp) =
-            Bootstrap::build_execv_arguments("cmd".into(), vec![], false, vec![], host_env)
-                .unwrap();
+        let (_, _, envp) = Bootstrap::build_execv_arguments(
+            "cmd".into(),
+            vec![],
+            false,
+            vec![],
+            host_env,
+            default_hostname(),
+        )
+        .unwrap();
         let map = env_map(&envp);
         assert_eq!(
             map.get("HOME").copied(),
@@ -2651,6 +2889,7 @@ mod tests {
             false,
             vec!["MIRAGE_TEST_HOSTNAME_FALLBACK=mirage".into()],
             host_env,
+            default_hostname(),
         )
         .unwrap();
         let map = env_map(&envp);
@@ -2673,6 +2912,7 @@ mod tests {
             false,
             vec!["HOME=/jail".into()],
             host_env,
+            default_hostname(),
         )
         .unwrap();
         let map = env_map(&envp);
@@ -2688,6 +2928,7 @@ mod tests {
             false,
             vec!["CUSTOM_VAR=custom_value".into()],
             host_env,
+            default_hostname(),
         )
         .unwrap();
         let map = env_map(&envp);
@@ -2706,6 +2947,7 @@ mod tests {
             false,
             vec!["MIRAGE_TEST_INHERIT".into()],
             host_env,
+            default_hostname(),
         )
         .unwrap();
         let map = env_map(&envp);
@@ -2730,6 +2972,7 @@ mod tests {
             false,
             vec!["MIRAGE_TEST_NOEXIST_12345".into()],
             host_env,
+            default_hostname(),
         )
         .unwrap();
         let map = env_map(&envp);
@@ -2751,6 +2994,7 @@ mod tests {
             true,
             vec!["MIRAGE_TEST_OVERRIDE=replaced".into()],
             host_env,
+            default_hostname(),
         )
         .unwrap();
         let map = env_map(&envp);
@@ -2776,6 +3020,7 @@ mod tests {
                 "MIRAGE_TEST_C=another".into(),
             ],
             host_env,
+            default_hostname(),
         )
         .unwrap();
         let map = env_map(&envp);
@@ -2808,6 +3053,7 @@ mod tests {
             false,
             vec![],
             host_env,
+            default_hostname(),
         )
         .unwrap();
         assert_eq!(CStr::to_str(&c_cmd).unwrap(), "mycmd");
