@@ -59,6 +59,37 @@ fn test_read_write_string() {
 }
 
 #[test]
+fn test_write_rope_gathers_chunks() {
+    use unicat::ByteRope;
+
+    let memory = TraceeMemory::my();
+    let mut buffer = [0xFFu8; 32];
+    let addr = buffer.as_mut_ptr() as u64;
+
+    let parts: [&[u8]; 3] = [b"hello", b", ", b"world\0"];
+    let rope = ByteRope::from_slice(&parts);
+
+    memory.write_rope(addr, &rope).expect("write_rope failed");
+
+    assert_eq!(&buffer[..13], b"hello, world\0");
+    assert_eq!(buffer[13], 0xFF, "write_rope must not write past the rope");
+}
+
+#[test]
+fn test_write_rope_empty() {
+    use unicat::ByteRope;
+
+    let memory = TraceeMemory::my();
+    let mut buffer = [0xFFu8; 4];
+    let addr = buffer.as_mut_ptr() as u64;
+
+    memory
+        .write_rope(addr, &ByteRope::new())
+        .expect("empty write_rope failed");
+    assert_eq!(buffer, [0xFF; 4]);
+}
+
+#[test]
 fn test_read_os_string_array() {
     let memory = TraceeMemory::my();
 

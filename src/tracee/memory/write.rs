@@ -3,7 +3,10 @@ use super::{
     uio::{RemoteIoVec, process_vm_writev},
 };
 use std::{ffi::CStr, io::IoSlice};
-use unicat::ffi::{CStringResultExt, TryIntoCString};
+use unicat::{
+    ByteRope,
+    ffi::{CStringResultExt, TryIntoCString},
+};
 
 impl TraceeMemory {
     /// Writes a string as a null-terminated C-string into the tracee's memory.
@@ -56,6 +59,53 @@ impl TraceeMemory {
         Ok(())
     }
 
+    /// Writes a [`ByteRope`] into the tracee's memory, gathering its chunks
+    /// into the scatter/gather lists of a single `process_vm_writev` call.
+    ///
+    /// No intermediate contiguous buffer (and no `CString`) is allocated: each
+    /// non-empty chunk becomes one `IoSlice`, paired with a [`RemoteIoVec`] at
+    /// that chunk's offset within the rope.
+    ///
+    /// The rope's bytes are written verbatim — no terminating nul is appended.
+    /// Callers writing a C-string should include the terminator as a chunk
+    /// (`rope.push(b"\0")`), or use [`Self::write_cstring`] instead.
+    ///
+    /// ### Example
+    /// ```ignore
+    /// let parts: [&[u8]; 3] = [base.as_bytes(), b"/", name.as_bytes()];
+    /// let mut path = ByteRope::from_slice(&parts);
+    /// path.push(b"\0");
+    /// memory.write_rope(sp - 128, &path)?;
+    /// ```
+    ///
+    /// ### Error Conditions
+    /// The following are **examples** of conditions under which this method may
+    /// fail.
+    /// - `EFAULT`: The target address range is invalid or read-only in the
+    ///   tracee, or the write is partial.
+    /// - `ESRCH`: The tracee process no longer exists.
+    /// - `EPERM`: Insufficient permissions to write to the tracee's memory.
+    pub fn write_rope(&self, address: impl Into<u64>, rope: &ByteRope<'_>) -> nix::Result<()> {
+        let mut base = sanitize_address(address.into()) as usize;
+
+        let mut local_iov = Vec::with_capacity(rope.num_chunks());
+        let mut remote_iov = Vec::with_capacity(rope.num_chunks());
+
+        for chunk in rope.chunks() {
+            if chunk.is_empty() {
+                continue;
+            }
+            local_iov.push(IoSlice::new(chunk));
+            remote_iov.push(RemoteIoVec {
+                base,
+                len: chunk.len(),
+            });
+            base = base.wrapping_add(chunk.len());
+        }
+
+        self.write_scattered(rope.len(), &local_iov, &remote_iov)
+    }
+
     /// Writes a single 64-bit word into the tracee's memory.
     ///
     /// ### Example
@@ -87,22 +137,44 @@ impl TraceeMemory {
     /// - `ESRCH`: The tracee process no longer exists.
     /// - `EPERM`: Insufficient permissions to write to the tracee's memory.
     pub fn write_bytes(&self, address: impl Into<u64>, bytes: &[u8]) -> nix::Result<()> {
-        let address = address.into();
-        #[cfg(target_arch = "aarch64")]
-        let address = address & 0x00FF_FFFF_FFFF_FFFF;
+        let base = sanitize_address(address.into()) as usize;
 
         let local_iov = [IoSlice::new(bytes)];
 
         let remote_iov = [RemoteIoVec {
-            base: address as usize,
+            base,
             len: bytes.len(),
         }];
 
-        let written = process_vm_writev(self.pid, &local_iov, &remote_iov)?;
-        if written != bytes.len() {
+        self.write_scattered(bytes.len(), &local_iov, &remote_iov)
+    }
+
+    /// Runs one `process_vm_writev` call over `local_iov`/`remote_iov` and
+    /// requires all `expected` bytes to be written.
+    fn write_scattered(
+        &self,
+        expected: usize,
+        local_iov: &[IoSlice<'_>],
+        remote_iov: &[RemoteIoVec],
+    ) -> nix::Result<()> {
+        if expected == 0 {
+            return Ok(());
+        }
+
+        let written = process_vm_writev(self.pid, local_iov, remote_iov)?;
+        if written != expected {
             return Err(nix::Error::EFAULT);
         }
 
         Ok(())
     }
+}
+
+/// Strips pointer tags (e.g. aarch64 TBI) from a tracee address.
+#[inline]
+fn sanitize_address(address: u64) -> u64 {
+    #[cfg(target_arch = "aarch64")]
+    let address = address & 0x00FF_FFFF_FFFF_FFFF;
+
+    address
 }
