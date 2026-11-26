@@ -3,39 +3,9 @@ use super::{
     uio::{RemoteIoVec, process_vm_writev},
 };
 use std::{ffi::CStr, io::IoSlice};
-use unicat::{
-    ByteRope,
-    ffi::{CStringResultExt, TryIntoCString},
-};
+use unicat::ByteRope;
 
 impl TraceeMemory {
-    /// Writes a string as a null-terminated C-string into the tracee's memory.
-    ///
-    /// ### Example
-    /// ```ignore
-    /// memory.write_string(sp - 128, "/bin/sh")?;
-    /// ```
-    ///
-    /// ### Error Conditions
-    /// The following are **examples** of conditions under which this method may
-    /// fail.
-    /// - `EINVAL`: The input string contains an internal nul byte, making it
-    ///   invalid for conversion to a C-style string.
-    /// - `EFAULT`: The write is partial or fails entirely. This ensures that
-    ///   strings are written completely or not at all.
-    ///
-    /// Because this relies on `write_bytes`, consult the documentation for
-    /// [`nix::sys::uio::process_vm_writev`]
-    /// for other potential underlying errors.
-    pub fn write_string(
-        &self,
-        address: impl Into<u64>,
-        string: impl TryIntoCString,
-    ) -> nix::Result<()> {
-        let cstring = string.try_into_cstring().nix()?;
-        self.write_cstring(address, cstring)
-    }
-
     /// Writes a pre-constructed `CStr` into the tracee's memory.
     ///
     /// ### Error Conditions

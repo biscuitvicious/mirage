@@ -1,4 +1,6 @@
-use anyhow::{Context, Result};
+use std::ffi::CString;
+
+use anyhow::{Context, Result, bail};
 use nix::errno::Errno;
 use tracing::{info, trace};
 
@@ -9,8 +11,12 @@ use crate::{
 
 use crate::tracer::{thread::TracedThread, work_state::CurrentSyscall};
 
-const UTSNAME_NODENAME_OFFSET: usize = 65;
-const VIRTUAL_HOSTNAME: &str = "localhost";
+/// `__NEW_UTS_LEN + 1`: the byte width of every `struct utsname` string field
+/// (`sysname`, `nodename`, `release`, …), NUL terminator included.
+const UTS_FIELD_LEN: usize = 65;
+const UTSNAME_NODENAME_OFFSET: usize = UTS_FIELD_LEN;
+
+const MAX_HOSTNAME_LEN: usize = UTS_FIELD_LEN - 1;
 
 pub fn capture_clone_flags(thread: &mut TracedThread, syscall: &CurrentSyscall) {
     thread.work.pending.clone_flags = Some(syscall.args[0]);
@@ -272,7 +278,11 @@ pub fn setgid_entry(thread: &mut TracedThread, syscall: &mut CurrentSyscall) -> 
     Ok(())
 }
 
-pub fn uname_nodename_rewrite(thread: &mut TracedThread, syscall: &CurrentSyscall) -> Result<()> {
+pub fn uname_nodename_rewrite(
+    thread: &mut TracedThread,
+    syscall: &CurrentSyscall,
+    hostname: CString,
+) -> Result<()> {
     let Ok(_) = syscall.result else {
         return Ok(());
     };
@@ -284,12 +294,27 @@ pub fn uname_nodename_rewrite(thread: &mut TracedThread, syscall: &CurrentSyscal
         return Ok(());
     }
 
+    // A `utsname` field holds 65 bytes *including* the NUL terminator. If the
+    // virtual name ever outgrows that budget, fail the syscall instead of
+    // spilling into `release`.
+    let len = hostname.count_bytes();
+    if len > MAX_HOSTNAME_LEN {
+        bail!(
+            "UNAME: provided hostname ('{}', len {}) exceeds the utsname nodename field budget ({})",
+            hostname.to_string_lossy(),
+            len,
+            MAX_HOSTNAME_LEN,
+        );
+    }
+
     let nodename_addr = buf_addr + UTSNAME_NODENAME_OFFSET as u64;
 
+    // The name is already a `CString`, so the write carries its NUL terminator;
+    // the field's remaining bytes are left as the kernel wrote them.
     thread
         .tracee
         .memory
-        .write_string(nodename_addr, VIRTUAL_HOSTNAME)
+        .write_cstring(nodename_addr, hostname)
         .with_context(|| format!("UNAME: Failed to write nodename at {:#x}", nodename_addr))?;
 
     Ok(())

@@ -35,7 +35,7 @@ fn test_read_write_bytes() {
 }
 
 #[test]
-fn test_read_write_string() {
+fn test_read_string() {
     let memory = TraceeMemory::my();
     // Pre-allocate a buffer large enough for our string + null terminator
     let mut buffer = [0xFFu8; 32];
@@ -43,7 +43,7 @@ fn test_read_write_string() {
 
     // Write a string
     memory
-        .write_string(addr, "test string")
+        .write_cstring(addr, "test string".into_cstring())
         .expect("write_string failed");
 
     // Ensure it was null-terminated properly

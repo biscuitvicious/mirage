@@ -35,8 +35,9 @@
 
 use std::{
     fs::{self, File},
+    io, mem,
     os::unix::{net::UnixStream, prelude::*},
-    thread,
+    slice, thread,
     time::Duration,
 };
 
@@ -981,6 +982,87 @@ fn spawned_thread_joined_impl(_payload: ()) -> GuestResult<(), String> {
         Ok(()) => Ok(()),
         Err(payload) => std::panic::resume_unwind(payload),
     }
+}
+
+/// The host's raw `struct utsname` bytes (390 bytes on Linux: six 65-byte
+/// fields), for byte-level passthrough comparisons.
+fn host_uname_bytes() -> Vec<u8> {
+    let mut uts: libc::utsname = unsafe { mem::zeroed() };
+    assert_eq!(unsafe { libc::uname(&mut uts) }, 0, "host uname failed");
+    let ptr = &uts as *const libc::utsname as *const u8;
+    unsafe { std::slice::from_raw_parts(ptr, std::mem::size_of::<libc::utsname>()) }.to_vec()
+}
+
+/// Byte-level `uname` virtualization: the nodename field must be the virtual
+/// name immediately followed by its NUL, the rest of that field must keep the
+/// bytes the kernel wrote, and the fields after it must pass through untouched
+/// (the rewrite cannot spill into `release`).
+///
+/// Companion to `test_uname_nodename_virtualization` in `e2e_gauntlet.rs`:
+/// `uname -a` renders C strings, so it cannot see a missing terminator.
+///
+/// The guest's buffer starts as a poison pattern instead of zeros: a rewrite
+/// that stops short of the terminator then leaves a non-zero byte at the
+/// name's end (wherever the host nodename is long enough to have written one
+/// there) instead of a zero that satisfies the check by accident.
+#[apply(gauntlet_test)]
+fn test_uname_nodename_field_terminated(#[case] gauntlet: Gauntlet) -> Result<()> {
+    if !gauntlet.is_library() {
+        return Ok(());
+    }
+    const FIELD: usize = 65;
+    const POISON: u8 = 0xA5;
+
+    let host = host_uname_bytes();
+    let mirage = case_mirage(&gauntlet);
+    let guest_uname =
+        register_guest_entrypoint!(&mirage, |_unused: ()| -> GuestResult<Vec<u8>, String> {
+            let mut uts = mem::MaybeUninit::<libc::utsname>::uninit();
+            unsafe {
+                std::ptr::write_bytes(
+                    uts.as_mut_ptr() as *mut u8,
+                    POISON,
+                    mem::size_of::<libc::utsname>(),
+                );
+                if libc::uname(uts.as_mut_ptr()) != 0 {
+                    return Err(format!("uname failed: {}", io::Error::last_os_error()));
+                }
+                // `uname` succeeded, so the kernel wrote the whole struct.
+                Ok(slice::from_raw_parts(
+                    uts.as_ptr() as *const u8,
+                    mem::size_of::<libc::utsname>(),
+                )
+                .to_vec())
+            }
+        });
+    let raw: Vec<u8> = guest_uname(())?;
+
+    assert_eq!(raw.len(), host.len(), "utsname size mismatch");
+
+    let nodename = &raw[FIELD..2 * FIELD];
+    assert_eq!(&nodename[..9], b"localhost", "nodename must be virtualized");
+    assert_eq!(nodename[9], 0, "nodename must be NUL-terminated");
+    assert_eq!(
+        &nodename[10..],
+        &host[FIELD + 10..2 * FIELD],
+        "the rewrite must stop at the NUL and leave the rest of the field alone"
+    );
+
+    for (name, range) in [
+        ("sysname", 0..FIELD),
+        ("release", 2 * FIELD..3 * FIELD),
+        ("version", 3 * FIELD..4 * FIELD),
+        ("machine", 4 * FIELD..5 * FIELD),
+        ("domainname", 5 * FIELD..6 * FIELD),
+    ] {
+        assert_eq!(
+            &raw[range.clone()],
+            &host[range],
+            "{name} must pass through untouched"
+        );
+    }
+
+    Ok(())
 }
 
 /// Build a `Mirage` from the gauntlet case's mounts + seccomp, for the

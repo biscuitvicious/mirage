@@ -24,6 +24,7 @@ use std::ops::ControlFlow;
 use crate::registry::generated::Sysnr::*;
 use anyhow::Result;
 use tracing::{debug, debug_span};
+use unicat::IntoCString;
 
 use crate::tracee::{
     SyscallResult,
@@ -140,7 +141,14 @@ pub fn syscall_exit_stop(thread: &mut TracedThread, mut syscall: CurrentSyscall)
     match syscall.nr {
         execve | execveat => return Ok(()),
         clone => identity::clear_clone_flags(thread),
-        uname => return identity::uname_nodename_rewrite(thread, &syscall),
+        uname => {
+            const VIRTUAL_HOSTNAME: &str = "localhost";
+            return identity::uname_nodename_rewrite(
+                thread,
+                &syscall,
+                VIRTUAL_HOSTNAME.into_cstring(),
+            );
+        }
         chdir => {
             chdir::chdir_exit(thread, &mut syscall)?;
         }
