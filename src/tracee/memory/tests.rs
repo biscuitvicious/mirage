@@ -60,7 +60,7 @@ fn test_read_string() {
 
 #[test]
 fn test_write_rope_gathers_chunks() {
-    use unicat::ByteRope;
+    use unicat::{ByteRope, ByteRopeVec};
 
     let memory = TraceeMemory::my();
     let mut buffer = [0xFFu8; 32];
@@ -69,10 +69,38 @@ fn test_write_rope_gathers_chunks() {
     let parts: [&[u8]; 3] = [b"hello", b", ", b"world\0"];
     let rope = ByteRope::from_slice(&parts);
 
-    memory.write_rope(addr, &rope).expect("write_rope failed");
+    memory.write_rope(addr, rope).expect("write_rope failed");
 
     assert_eq!(&buffer[..13], b"hello, world\0");
     assert_eq!(buffer[13], 0xFF, "write_rope must not write past the rope");
+
+    // Sliced ByteRope (trimmed head + mid + tail) writes cleanly via
+    // scatter/gather
+    buffer.fill(0xFF);
+    let trimmed = rope.slice(2..11); // "llo, worl"
+    memory
+        .write_rope(addr, trimmed)
+        .expect("write_rope(sliced) failed");
+    assert_eq!(&buffer[..9], b"llo, worl");
+    assert_eq!(buffer[9], 0xFF);
+
+    // ByteRopeVec converts via `&vec`
+    buffer.fill(0xFF);
+    let mut vec = ByteRopeVec::from_slice(&parts[..2]);
+    vec.push(b"mirage\0");
+    memory
+        .write_rope(addr, &vec)
+        .expect("write_rope(&ByteRopeVec) failed");
+    assert_eq!(&buffer[..14], b"hello, mirage\0");
+    assert_eq!(buffer[14], 0xFF);
+
+    // Fixed-size array of byte slices converts directly
+    buffer.fill(0xFF);
+    memory
+        .write_rope(addr, &parts)
+        .expect("write_rope(&parts) failed");
+    assert_eq!(&buffer[..13], b"hello, world\0");
+    assert_eq!(buffer[13], 0xFF);
 }
 
 #[test]
@@ -84,7 +112,7 @@ fn test_write_rope_empty() {
     let addr = buffer.as_mut_ptr() as u64;
 
     memory
-        .write_rope(addr, &ByteRope::new())
+        .write_rope(addr, ByteRope::new())
         .expect("empty write_rope failed");
     assert_eq!(buffer, [0xFF; 4]);
 }

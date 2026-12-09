@@ -29,8 +29,10 @@ impl TraceeMemory {
         Ok(())
     }
 
-    /// Writes a [`ByteRope`] into the tracee's memory, gathering its chunks
-    /// into the scatter/gather lists of a single `process_vm_writev` call.
+    /// Writes a [`ByteRope`] (or anything convertible into one: `&ByteRopeVec`,
+    /// `&[&[u8]]`, `&[&[u8]; N]`, or `&[u8]`) into the tracee's memory,
+    /// gathering its chunks into the scatter/gather lists of a single
+    /// `process_vm_writev` call.
     ///
     /// No intermediate contiguous buffer (and no `CString`) is allocated: each
     /// non-empty chunk becomes one `IoSlice`, paired with a [`RemoteIoVec`] at
@@ -38,14 +40,13 @@ impl TraceeMemory {
     ///
     /// The rope's bytes are written verbatim — no terminating nul is appended.
     /// Callers writing a C-string should include the terminator as a chunk
-    /// (`rope.push(b"\0")`), or use [`Self::write_cstring`] instead.
+    /// (e.g. `&[base.as_bytes(), b"/", name.as_bytes(), b"\0"]`), or use
+    /// [`Self::write_cstring`] instead.
     ///
     /// ### Example
     /// ```ignore
-    /// let parts: [&[u8]; 3] = [base.as_bytes(), b"/", name.as_bytes()];
-    /// let mut path = ByteRope::from_slice(&parts);
-    /// path.push(b"\0");
-    /// memory.write_rope(sp - 128, &path)?;
+    /// let parts: [&[u8]; 4] = [base.as_bytes(), b"/", name.as_bytes(), b"\0"];
+    /// memory.write_rope(sp - 128, &parts)?;
     /// ```
     ///
     /// ### Error Conditions
@@ -55,7 +56,12 @@ impl TraceeMemory {
     ///   tracee, or the write is partial.
     /// - `ESRCH`: The tracee process no longer exists.
     /// - `EPERM`: Insufficient permissions to write to the tracee's memory.
-    pub fn write_rope(&self, address: impl Into<u64>, rope: &ByteRope<'_>) -> nix::Result<()> {
+    pub fn write_rope<'a>(
+        &self,
+        address: impl Into<u64>,
+        rope: impl Into<ByteRope<'a>>,
+    ) -> nix::Result<()> {
+        let rope = rope.into();
         let mut base = sanitize_address(address.into()) as usize;
 
         let mut local_iov = Vec::with_capacity(rope.num_chunks());

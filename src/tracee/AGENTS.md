@@ -30,7 +30,7 @@ tracee/
 |------|----------|-------|
 | Fix register read/write | `registers.rs`, `arch/` | Architecture-specific layouts in `arch/`. |
 | Fix memory injection | `memory/`, `thread.rs` | `process_vm_readv/writev` wrappers. |
-| Write multi-chunk bytes | `memory/write.rs` | `write_rope` gathers a `unicat::ByteRope` into `IoSlice`s (one `process_vm_writev`), no `CString` round-trip. |
+| Write multi-chunk bytes | `memory/write.rs` | `write_rope` gathers any `impl Into<unicat::ByteRope<'_>>` (`ByteRope`, `&ByteRopeVec`, `&[&[u8]]`, etc.) into `IoSlice`s (one `process_vm_writev`), no `CString` round-trip. |
 | Add architecture support | `arch/`, `native.rs` | Implement `NativeRegs` for new arch. |
 | Fix syscall arg extraction | `syscall_info.rs` | Check `NativeSyscallArg` implementation. |
 
