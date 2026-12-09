@@ -31,12 +31,13 @@ impl TraceeMemory {
 
     /// Writes a [`ByteRope`] (or anything convertible into one: `&ByteRopeVec`,
     /// `&[&[u8]]`, `&[&[u8]; N]`, or `&[u8]`) into the tracee's memory,
-    /// gathering its chunks into the scatter/gather lists of a single
-    /// `process_vm_writev` call.
+    /// gathering its chunks into a single `process_vm_writev` call against one
+    /// contiguous [`RemoteIoVec`].
     ///
-    /// No intermediate contiguous buffer (and no `CString`) is allocated: each
-    /// non-empty chunk becomes one `IoSlice`, paired with a [`RemoteIoVec`] at
-    /// that chunk's offset within the rope.
+    /// No intermediate contiguous buffer (and no `CString`) is allocated: up to
+    /// 8 non-empty chunks (matching Linux's `UIO_FASTIOV`) are gathered into a
+    /// stack-allocated `IoSlice` array with zero heap allocations, spilling to
+    /// a `Vec` only for larger ropes.
     ///
     /// The rope's bytes are written verbatim — no terminating nul is appended.
     /// Callers writing a C-string should include the terminator as a chunk
@@ -61,25 +62,42 @@ impl TraceeMemory {
         address: impl Into<u64>,
         rope: impl Into<ByteRope<'a>>,
     ) -> nix::Result<()> {
+        const STACK_IOV_CAP: usize = 8; // Matches Linux kernel UIO_FASTIOV
+
         let rope = rope.into();
-        let mut base = sanitize_address(address.into()) as usize;
+        let base = sanitize_address(address.into()) as usize;
 
-        let mut local_iov = Vec::with_capacity(rope.num_chunks());
-        let mut remote_iov = Vec::with_capacity(rope.num_chunks());
+        let mut total_len = 0usize;
+        let mut stack_iov = [IoSlice::new(&[]); STACK_IOV_CAP];
+        let mut heap_iov: Vec<IoSlice<'_>>;
 
-        for chunk in rope.chunks() {
-            if chunk.is_empty() {
-                continue;
+        let local_iov: &[IoSlice<'_>] = if rope.num_chunks() <= STACK_IOV_CAP {
+            let mut n = 0;
+            for chunk in rope.chunks() {
+                if !chunk.is_empty() {
+                    stack_iov[n] = IoSlice::new(chunk);
+                    total_len += chunk.len();
+                    n += 1;
+                }
             }
-            local_iov.push(IoSlice::new(chunk));
-            remote_iov.push(RemoteIoVec {
-                base,
-                len: chunk.len(),
-            });
-            base = base.wrapping_add(chunk.len());
-        }
+            &stack_iov[..n]
+        } else {
+            heap_iov = Vec::with_capacity(rope.num_chunks());
+            for chunk in rope.chunks() {
+                if !chunk.is_empty() {
+                    heap_iov.push(IoSlice::new(chunk));
+                    total_len += chunk.len();
+                }
+            }
+            &heap_iov
+        };
 
-        self.write_scattered(rope.len(), &local_iov, &remote_iov)
+        let remote_iov = [RemoteIoVec {
+            base,
+            len: total_len,
+        }];
+
+        self.write_scattered(total_len, local_iov, &remote_iov)
     }
 
     /// Writes a single 64-bit word into the tracee's memory.

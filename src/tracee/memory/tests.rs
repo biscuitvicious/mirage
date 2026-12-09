@@ -115,6 +115,30 @@ fn test_write_rope_empty() {
         .write_rope(addr, ByteRope::new())
         .expect("empty write_rope failed");
     assert_eq!(buffer, [0xFF; 4]);
+
+    let empties: [&[u8]; 3] = [b"", b"", b""];
+    memory
+        .write_rope(addr, &empties)
+        .expect("all-empty chunks write_rope failed");
+    assert_eq!(buffer, [0xFF; 4]);
+}
+
+#[test]
+fn test_write_rope_spills_past_stack_iov_cap() {
+    let memory = TraceeMemory::my();
+    let mut buffer = [0xFFu8; 32];
+    let addr = buffer.as_mut_ptr() as u64;
+
+    // 11 chunks (> STACK_IOV_CAP = 8) including empty slices
+    let parts: [&[u8]; 11] = [
+        b"0", b"1", b"", b"2", b"3", b"4", b"5", b"6", b"7", b"8", b"9\0",
+    ];
+    memory
+        .write_rope(addr, &parts)
+        .expect("write_rope heap spill failed");
+
+    assert_eq!(&buffer[..11], b"0123456789\0");
+    assert_eq!(buffer[11], 0xFF);
 }
 
 #[test]
