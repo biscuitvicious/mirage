@@ -25,10 +25,8 @@ use super::memory::scratch::ScratchAllocation;
 /// between a syscall entry and its exit handler. Never shared across threads.
 ///
 /// Fields fall into two categories:
-/// - **Per-syscall** (entry → exit): cleared at the start of each
-///   `handle_syscall_entry`.
-/// - **Cross-stop** (signal queues, resume mode): persist across ptrace stops
-///   until consumed.
+/// - **Per-syscall** (entry → exit): cleared at the start of each `handle_syscall_entry`.
+/// - **Cross-stop** (signal queues, resume mode): persist across ptrace stops until consumed.
 #[derive(Default, Debug)]
 pub struct WorkState {
     /// The syscall currently being processed.

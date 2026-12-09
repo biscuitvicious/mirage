@@ -34,11 +34,10 @@ use super::{
 ///
 /// Each entry in the hypervisor's `threads` HashMap is one `TracedThread`.
 ///
-/// - **`env: Shared<ProcessEnvironment>`** — Shared, persistent state (CWD,
-///   FDs, scratch area). Cloned via `Shared::clone()` for threads, deep-copied
-///   for forks.
-/// - **`work: WorkState`** — Per-thread working state (pending syscall data,
-///   signal queues). Never shared. Fresh `Default` for threads.
+/// - **`env: Shared<ProcessEnvironment>`** — Shared, persistent state (CWD, FDs, scratch area).
+///   Cloned via `Shared::clone()` for threads, deep-copied for forks.
+/// - **`work: WorkState`** — Per-thread working state (pending syscall data, signal queues). Never
+///   shared. Fresh `Default` for threads.
 /// - **`vfs: Shared<VFS>`** — Shared VFS mount stack, per-guest ownership.
 #[derive(Debug)]
 pub struct TracedThread {
@@ -93,12 +92,9 @@ impl TracedThread {
     /// order).
     ///
     /// Resume strategy priority:
-    /// 1. `in_syscall_tracing` → `PTRACE_SYSCALL` (kernel demands it, overrides
-    ///    everything)
-    /// 2. No pending signals && `in_group_stop` → `PTRACE_LISTEN` (enter
-    ///    group-stop)
-    /// 3. Otherwise → `PTRACE_CONT` (deliver signal if pending, or continue
-    ///    normally)
+    /// 1. `in_syscall_tracing` → `PTRACE_SYSCALL` (kernel demands it, overrides everything)
+    /// 2. No pending signals && `in_group_stop` → `PTRACE_LISTEN` (enter group-stop)
+    /// 3. Otherwise → `PTRACE_CONT` (deliver signal if pending, or continue normally)
     pub fn resume(&mut self, seccomp_mode: bool, action: ThreadAction) -> Result<()> {
         if let ThreadAction::Signal(new_signal) = action {
             self.work.pending.signals.push_back(new_signal);

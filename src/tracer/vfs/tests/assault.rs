@@ -270,8 +270,7 @@ fn test_rmdir_virtual_opaque_lower_masking_assault() -> io::Result<()> {
     // 2. Remove active_file.txt from upper. Now /dir only contains .wh..wh..opq
     fs::remove_file(upper.path().join("dir/active_file.txt"))?;
 
-    // 3. rmdir_virtual should SUCCEED because lower1 and lower2 files are masked by
-    //    .wh..wh..opq!
+    // 3. rmdir_virtual should SUCCEED because lower1 and lower2 files are masked by .wh..wh..opq!
     vfs.rmdir_virtual(Path::new("/"), Path::new("/work/dir"))?;
 
     // Upper /dir should be replaced by .wh.dir whiteout

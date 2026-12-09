@@ -318,8 +318,7 @@ fn test_vfs_deep_nested_whiteout() -> io::Result<()> {
     assert!(res_del.suppress_syscall);
     assert!(up.path().join("a/.wh.b").exists());
 
-    // 3. Resolve the deep file. It should return NotFound because 'b' is whited
-    //    out.
+    // 3. Resolve the deep file. It should return NotFound because 'b' is whited out.
     let res_file = vfs.resolve(
         Path::new("/work/a/b/c/file.txt"),
         Intent::Read,

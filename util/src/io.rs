@@ -12,12 +12,10 @@ use flate2::{Compression, read::GzDecoder, write::GzEncoder};
 /// A three-tier capture buffer that delays disk I/O until necessary.
 ///
 /// 1. **Raw memory** — writes accumulate in an uncompressed `Vec<u8>`.
-/// 2. **Compressed memory** — once `raw_threshold` is exceeded, all existing
-///    data is gzip-compressed into a new in-memory buffer and subsequent writes
-///    go through the encoder.
-/// 3. **Compressed file** — once the compressed buffer exceeds
-///    `compressed_threshold`, it is flushed to `{path}.gz` on disk and all
-///    subsequent writes go directly to the file encoder.
+/// 2. **Compressed memory** — once `raw_threshold` is exceeded, all existing data is
+///    gzip-compressed into a new in-memory buffer and subsequent writes go through the encoder.
+/// 3. **Compressed file** — once the compressed buffer exceeds `compressed_threshold`, it is
+///    flushed to `{path}.gz` on disk and all subsequent writes go directly to the file encoder.
 ///
 /// On success (no panic), the in-memory data can be discarded without
 /// ever touching the disk. On failure, call
@@ -133,10 +131,9 @@ pub enum CaptureData {
 impl TieredCapture {
     /// Create a new capture.
     ///
-    /// * `path` — the desired final path **without** `.gz`.  The file extension
-    ///   is added automatically when spilling compressed data.
-    /// * `raw_threshold` — uncompressed bytes before switching to in-memory
-    ///   compression.
+    /// * `path` — the desired final path **without** `.gz`.  The file extension is added
+    ///   automatically when spilling compressed data.
+    /// * `raw_threshold` — uncompressed bytes before switching to in-memory compression.
     /// * `compressed_threshold` — compressed bytes before spilling to the file.
     pub fn new(
         path: impl Into<PathBuf>,

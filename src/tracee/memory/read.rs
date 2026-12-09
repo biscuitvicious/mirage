@@ -29,11 +29,9 @@ impl TraceeMemory {
     /// ### Error Conditions
     /// The following are **examples** of conditions under which this method may
     /// fail.
-    /// - `EFAULT`: An address range is invalid in the tracee's memory (e.g., an
-    ///   incomplete read of a pointer or reaching unmapped memory before
-    ///   finding a null-terminator).
-    /// - `EIO`: An internal consistency error occurred while processing read
-    ///   data.
+    /// - `EFAULT`: An address range is invalid in the tracee's memory (e.g., an incomplete read of
+    ///   a pointer or reaching unmapped memory before finding a null-terminator).
+    /// - `EIO`: An internal consistency error occurred while processing read data.
     ///
     /// Because this relies on underlying read operations, consult the
     /// documentation for [`nix::sys::uio::process_vm_readv`]
@@ -175,8 +173,7 @@ impl TraceeMemory {
     /// ### Error Conditions
     /// The following is an **example** of a condition under which this method
     /// may fail.
-    /// - `EFAULT`: The read crosses into unmapped memory before a null
-    ///   terminator is found.
+    /// - `EFAULT`: The read crosses into unmapped memory before a null terminator is found.
     ///
     /// Consult the documentation for [`nix::sys::uio::process_vm_readv`]
     /// for examples of such underlying errors.
@@ -231,8 +228,7 @@ impl TraceeMemory {
     /// ### Error Conditions
     /// The following is **an example** of a condition under which this method
     /// may fail.
-    /// - `EFAULT`: The read crosses into unmapped memory before a null
-    ///   terminator is found.
+    /// - `EFAULT`: The read crosses into unmapped memory before a null terminator is found.
     ///
     /// Consult the documentation for [`nix::sys::uio::process_vm_readv`]
     /// for examples of such underlying errors.
@@ -351,8 +347,7 @@ impl TraceeMemory {
     /// It is common for this method to read fewer bytes than requested
     /// (`bytes_read < buf.len()`). This typically occurs when:
     /// 1. The read crosses a page boundary into unmapped or protected memory.
-    /// 2. The tracee process terminates or its memory mapping changes during
-    ///    the operation.
+    /// 2. The tracee process terminates or its memory mapping changes during the operation.
     ///
     /// If a partial read occurs, it means only the first `bytes_read` of `buf`
     /// are valid. You should typically check if the returned length matches

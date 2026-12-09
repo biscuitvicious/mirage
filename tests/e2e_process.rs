@@ -15,17 +15,15 @@
 // * `test_output_*`  — `output()` capture (Phase 7)
 // * `test_stream_*`  — `stream_output()`/`stream_lines()` streaming (Phase 7)
 //
-// * A `Piped` stdout/stderr whose parent end is (correctly) held open must NOT
-//   SIGPIPE the guest — a closed parent end would kill it (shell → 141).
-// * A `Piped` stdin must not matter to a guest that never reads it; a `Null`
-//   stdin must present immediate EOF.
-// * A `Null` stream must never deadlock, even when the guest writes more than a
-//   pipe buffer — mis-wiring `Null` as a pipe with no reader would block the
-//   guest forever.
-// * `output()` captures exact bytes; a stream that was not `Piped` is a
-//   fail-fast error, never silent empty output.
-// * MB-scale output must not deadlock: `output()` drains concurrently with the
-//   hypervisor thread.
+// * A `Piped` stdout/stderr whose parent end is (correctly) held open must NOT SIGPIPE the guest —
+//   a closed parent end would kill it (shell → 141).
+// * A `Piped` stdin must not matter to a guest that never reads it; a `Null` stdin must present
+//   immediate EOF.
+// * A `Null` stream must never deadlock, even when the guest writes more than a pipe buffer —
+//   mis-wiring `Null` as a pipe with no reader would block the guest forever.
+// * `output()` captures exact bytes; a stream that was not `Piped` is a fail-fast error, never
+//   silent empty output.
+// * MB-scale output must not deadlock: `output()` drains concurrently with the hypervisor thread.
 // * `stream_output()` delivers chunks in order while the guest still runs.
 //
 // The `*_fd_override_*` tests hand the guest a pipe end the test itself owns

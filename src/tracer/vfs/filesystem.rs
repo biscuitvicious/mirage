@@ -1510,9 +1510,9 @@ pub(super) fn resolve_layer_stack(
 /// (whiteouts, opaque dirs, lower/upper layer search, CoW copy-up). It only
 /// handles:
 /// - ENOTDIR when an intermediate component is a file (not a directory).
-/// - Nested-mount ancestor detection: when a deeper mount is pushed on top of
-///   this one, intermediate guest prefixes that don't exist on the host but are
-///   ancestors of another mount point are returned as virtual directories.
+/// - Nested-mount ancestor detection: when a deeper mount is pushed on top of this one,
+///   intermediate guest prefixes that don't exist on the host but are ancestors of another mount
+///   point are returned as virtual directories.
 /// - mkdir-on-demand for write intents on virtual ancestors.
 /// - Read-only mount enforcement (EROFS for writes on RO mounts).
 ///
@@ -1661,8 +1661,7 @@ pub(super) fn resolve_simple(
 ///
 /// - Read intent: return a suppressed virtual-directory result.
 /// - Delete intent: EBUSY (cannot remove a mount ancestor).
-/// - Mkdir intent: plan directory creation in the nearest writable parent mount
-///   (mkdir-on-demand).
+/// - Mkdir intent: plan directory creation in the nearest writable parent mount (mkdir-on-demand).
 /// - Other writes: EBUSY.
 pub(super) fn handle_virtual_ancestor(
     vfs: &VFS,

@@ -26,22 +26,18 @@
 //!
 //! # How it works
 //!
-//! * **Registry.** `register_guest_entrypoint!` places a
-//!   `LazyLock<RegisteredEntrypoint>` in the `mirage_entrypoints` linker
-//!   section (the linkme pattern) and calls `Mirage::register`, which records
-//!   the name in the **instance's** registry and returns the typed handle. The
-//!   child's `build_registry` scans the section (via the linker's
-//!   `__start_`/`__stop_` symbols) and is idempotent, so constructor ordering
-//!   is never load-bearing — the trampoline in the child calls it before any
-//!   lookup.
-//! * **Payload channel.** The parent serializes the environment into a memfd
-//!   (`O_TMPFILE`/temp-file fallback) and passes it, plus a result memfd, to
-//!   the child through the existing trampoline payload pipe; the child runs the
-//!   entry **in place of a guest exec** — the child process *is* the traced
-//!   guest, so every path syscall the entry makes is virtualized by the
-//!   hypervisor. The serialized `Result<R, String>` comes back through the
-//!   result memfd; the exit status byte encodes success/failure so `wait()`
-//!   works even when deserialization fails.
+//! * **Registry.** `register_guest_entrypoint!` places a `LazyLock<RegisteredEntrypoint>` in the
+//!   `mirage_entrypoints` linker section (the linkme pattern) and calls `Mirage::register`, which
+//!   records the name in the **instance's** registry and returns the typed handle. The child's
+//!   `build_registry` scans the section (via the linker's `__start_`/`__stop_` symbols) and is
+//!   idempotent, so constructor ordering is never load-bearing — the trampoline in the child calls
+//!   it before any lookup.
+//! * **Payload channel.** The parent serializes the environment into a memfd (`O_TMPFILE`/temp-file
+//!   fallback) and passes it, plus a result memfd, to the child through the existing trampoline
+//!   payload pipe; the child runs the entry **in place of a guest exec** — the child process *is*
+//!   the traced guest, so every path syscall the entry makes is virtualized by the hypervisor. The
+//!   serialized `Result<R, String>` comes back through the result memfd; the exit status byte
+//!   encodes success/failure so `wait()` works even when deserialization fails.
 //!
 //! Live OS objects (already-open fds) cross via **fd inheritance**, not
 //! serialization: `Mirage::inherit_fd` + the validating `InheritedFd` env

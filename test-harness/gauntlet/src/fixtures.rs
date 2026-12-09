@@ -2,8 +2,8 @@
 ///
 /// Expands to a `static GAUNTLET_ENV: LazyLock<GauntletEnv>` that:
 /// - Registers an `atexit` handler to release alpine resources
-/// - Reads `CARGO_WORKSPACE_DIR`, `CARGO_TARGET_TMPDIR`,
-///   `CARGO_BIN_EXE_mirage`, and `SCOUT_BIN_PATH` from build env
+/// - Reads `CARGO_WORKSPACE_DIR`, `CARGO_TARGET_TMPDIR`, `CARGO_BIN_EXE_mirage`, and
+///   `SCOUT_BIN_PATH` from build env
 /// - Creates `Scout` and `Alpine` instances
 ///
 /// # Usage
@@ -103,8 +103,7 @@ macro_rules! define_gauntlet_env {
 /// no host-root reuse), and the two seccomp-disabled `host_overlay` variants
 /// (binary and library):
 /// - `host_passthru_bin`, `host_bind_bin`, `host_overlay_bin`
-/// - `host_passthru_lib`, `host_bind_lib`, `host_overlay_lib`,
-///   `alpine_bind_lib`
+/// - `host_passthru_lib`, `host_bind_lib`, `host_overlay_lib`, `alpine_bind_lib`
 /// - `host_overlay_bpf_off` (binary), `host_overlay_bpf_off_lib` (library)
 ///
 /// Remote builds (`cfg(remote_exec = "adb")`): 7 alpine-only variants (host
@@ -165,10 +164,9 @@ macro_rules! define_gauntlet_test_template {
 ///
 /// Generates Alpine rootfs variants:
 /// - `alpine_bind_rw`, `alpine_overlay` (seccomp enabled)
-/// - `alpine_overlay` with seccomp **disabled** — the single seccomp-off
-///   variant in the suite, deliberately on the heaviest configuration
-///   (overlay-on-Alpine-rootfs) to maximize the code paths run without a BPF
-///   filter.
+/// - `alpine_overlay` with seccomp **disabled** — the single seccomp-off variant in the suite,
+///   deliberately on the heaviest configuration (overlay-on-Alpine-rootfs) to maximize the code
+///   paths run without a BPF filter.
 ///
 /// # Usage
 ///

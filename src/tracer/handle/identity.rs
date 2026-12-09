@@ -378,9 +378,8 @@ pub fn setdomainname_entry(thread: &mut TracedThread, syscall: &mut CurrentSysca
 /// Shared `sethostname`/`setdomainname` handler, mirroring Linux `kernel/sys.c`
 /// (`__sys_sethostname`/`__sys_setdomainname`):
 ///
-/// 1. virtual `euid != 0` → `EPERM` (the kernel checks `CAP_SYS_ADMIN` before
-///    validating `len`; we approximate it with the virtual identity, like the
-///    `setuid` family)
+/// 1. virtual `euid != 0` → `EPERM` (the kernel checks `CAP_SYS_ADMIN` before validating `len`; we
+///    approximate it with the virtual identity, like the `setuid` family)
 /// 2. `len` outside `0..=__NEW_UTS_LEN` → `EINVAL`
 /// 3. an unreadable name pointer → `EFAULT`
 ///

@@ -92,13 +92,12 @@ const DEFAULT_CAPACITY: usize = 2048;
 /// *started* (`VFS::resolve` reads the epoch before lookup). A mode flip /
 /// mount mutation bumps the epoch atomically:
 ///
-/// - `lookup` rejects any entry whose tag differs from the caller's snapshot —
-///   a result computed under a pre-flip mount state is never served.
-/// - `insert` drops any entry whose tag is stale *at insert time* — a
-///   resolution that started before a flip but finishes its (possibly copy-up)
-///   computation after the bump cannot re-populate the cache with a pre-flip
-///   result (the in-flight-insert race). The epoch read at resolve start is the
-///   coherence anchor: an insert under an old epoch means the computation
+/// - `lookup` rejects any entry whose tag differs from the caller's snapshot — a result computed
+///   under a pre-flip mount state is never served.
+/// - `insert` drops any entry whose tag is stale *at insert time* — a resolution that started
+///   before a flip but finishes its (possibly copy-up) computation after the bump cannot
+///   re-populate the cache with a pre-flip result (the in-flight-insert race). The epoch read at
+///   resolve start is the coherence anchor: an insert under an old epoch means the computation
 ///   spanned a flip, so the result is discarded.
 ///
 /// The epoch is a single `AtomicU64` — when the VFS becomes shared

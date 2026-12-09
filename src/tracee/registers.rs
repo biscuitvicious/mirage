@@ -17,12 +17,11 @@ use crate::tracee::{
 /// - `result`     → `rax` (x86_64) / `regs[0]` (aarch64)
 ///
 /// **`result` semantics differ by boundary:**
-/// - At **entry**: a placeholder (`Ok(orig_rax)` on x86_64, `Ok(x0)` on
-///   aarch64). Writing to `result` before `sync_entry` sets `rax`/`x0` in the
-///   tracee, which is how syscall suppression forces a return value (the kernel
-///   re-reads these registers at entry-stop to decide what to execute).
-/// - At **exit**: the actual kernel return value (Ok(..) = success, Err(..) =
-///   errno).
+/// - At **entry**: a placeholder (`Ok(orig_rax)` on x86_64, `Ok(x0)` on aarch64). Writing to
+///   `result` before `sync_entry` sets `rax`/`x0` in the tracee, which is how syscall suppression
+///   forces a return value (the kernel re-reads these registers at entry-stop to decide what to
+///   execute).
+/// - At **exit**: the actual kernel return value (Ok(..) = success, Err(..) = errno).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Registers<S: StopKind> {
     pub syscall: Syscall,

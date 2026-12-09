@@ -11,8 +11,8 @@ impl TraceeMemory {
     /// ### Error Conditions
     /// The following are **examples** of conditions under which this method may
     /// fail.
-    /// - `EFAULT`: The write is partial or fails entirely. This ensures that
-    ///   strings are written completely or not at all.
+    /// - `EFAULT`: The write is partial or fails entirely. This ensures that strings are written
+    ///   completely or not at all.
     ///
     /// Because this relies on `write_bytes`, consult the documentation for
     /// [`nix::sys::uio::process_vm_writev`]
@@ -53,8 +53,8 @@ impl TraceeMemory {
     /// ### Error Conditions
     /// The following are **examples** of conditions under which this method may
     /// fail.
-    /// - `EFAULT`: The target address range is invalid or read-only in the
-    ///   tracee, or the write is partial.
+    /// - `EFAULT`: The target address range is invalid or read-only in the tracee, or the write is
+    ///   partial.
     /// - `ESRCH`: The tracee process no longer exists.
     /// - `EPERM`: Insufficient permissions to write to the tracee's memory.
     pub fn write_rope<'a>(
@@ -126,8 +126,8 @@ impl TraceeMemory {
     /// The following are **examples** of conditions under which this method may
     /// fail. For a comprehensive list of potential errors, consult the
     /// documentation for [`nix::sys::uio::process_vm_writev`].
-    /// - `EFAULT`: Target address range is invalid or read-only in the tracee,
-    ///   or the write is partial.
+    /// - `EFAULT`: Target address range is invalid or read-only in the tracee, or the write is
+    ///   partial.
     /// - `ESRCH`: The tracee process no longer exists.
     /// - `EPERM`: Insufficient permissions to write to the tracee's memory.
     pub fn write_bytes(&self, address: impl Into<u64>, bytes: &[u8]) -> nix::Result<()> {

@@ -20,14 +20,14 @@ pub use pipeline::{Pipeline, PipelineChild};
 ///
 /// Mirrors [`std::process::Stdio`] (Phase 5 of the process API plan):
 ///
-/// * [`Stdio::Inherit`] — keep whatever fd is already open in the child
-///   (including a shell redirection like `mirage ... -- cmd < file`).
-/// * [`Stdio::Null`] — redirect to `/dev/null` (sugar: `Mirage::quiet()` sets
-///   all three streams to this).
-/// * [`Stdio::Piped`] — the parent creates a pipe and dup2s the child end onto
-///   the stream in the child. The parent end is held open by the tracer for the
-///   guest's lifetime (so a guest writing more than a pipe buffer's worth does
-///   not get SIGPIPE); `start()`/`Child` (Phase 6) will hand it to the caller.
+/// * [`Stdio::Inherit`] — keep whatever fd is already open in the child (including a shell
+///   redirection like `mirage ... -- cmd < file`).
+/// * [`Stdio::Null`] — redirect to `/dev/null` (sugar: `Mirage::quiet()` sets all three streams to
+///   this).
+/// * [`Stdio::Piped`] — the parent creates a pipe and dup2s the child end onto the stream in the
+///   child. The parent end is held open by the tracer for the guest's lifetime (so a guest writing
+///   more than a pipe buffer's worth does not get SIGPIPE); `start()`/`Child` (Phase 6) will hand
+///   it to the caller.
 ///
 /// All wiring happens in the parent via `posix_spawn_file_actions` before the
 /// guest executes — the child never opens or dup2s anything itself.
@@ -220,13 +220,11 @@ pub enum LineEvent {
 /// Backed by the same chunk pump as [`Child::stream_output`]; this wrapper
 /// lexes the raw `≤8KiB` chunks into [`LineEvent`]s. Two consumption modes:
 ///
-/// - [`LineReader::next_event`] — the full event stream: terminated
-///   [`LineEvent::Line`] events in order, plus incremental
-///   [`LineEvent::Partial`] updates while a line is still unterminated.
-/// - [`LineReader::next_line`] — terminated lines only (partials are skipped),
-///   and at EOF the final unterminated tail is still returned, std `BufRead`
-///   parity: a guest that never newline-terminates its last line does not lose
-///   it.
+/// - [`LineReader::next_event`] — the full event stream: terminated [`LineEvent::Line`] events in
+///   order, plus incremental [`LineEvent::Partial`] updates while a line is still unterminated.
+/// - [`LineReader::next_line`] — terminated lines only (partials are skipped), and at EOF the final
+///   unterminated tail is still returned, std `BufRead` parity: a guest that never
+///   newline-terminates its last line does not lose it.
 ///
 /// The lexer buffers only the current line (memory bounded by line length),
 /// and reads block only when no event can be produced, so it is safe to use
@@ -261,8 +259,8 @@ impl LineReader {
     /// with the `Iterator` protocol.)
     pub fn next_event(&mut self) -> io::Result<Option<LineEvent>> {
         loop {
-            // 1. A complete line in the buffer? Emit it before anything else (a single
-            //    chunk can carry several, plus a fresh partial tail).
+            // 1. A complete line in the buffer? Emit it before anything else (a single chunk can
+            //    carry several, plus a fresh partial tail).
             if let Some(nl) = self.pending.iter().position(|&b| b == b'\n') {
                 let mut line: Vec<u8> = self.pending.drain(..=nl).collect();
                 line.pop(); // strip `\n`
@@ -283,8 +281,8 @@ impl LineReader {
             if self.eof {
                 return Ok(None);
             }
-            // 4. Need more data: block on the pump channel. A disconnect is EOF — the pump
-            //    exits (stream end) or its receiver was dropped.
+            // 4. Need more data: block on the pump channel. A disconnect is EOF — the pump exits
+            //    (stream end) or its receiver was dropped.
             match self.rx.recv() {
                 Ok(chunk) => self.pending.extend_from_slice(&chunk),
                 Err(_) => self.eof = true,

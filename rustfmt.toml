@@ -12,6 +12,7 @@
 
 edition = "2024"
 max_width = 100
+comment_width = 100
 
 # Reorder import statements alphabetically within each group.
 reorder_imports = true

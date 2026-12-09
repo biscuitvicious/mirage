@@ -257,13 +257,11 @@ impl VFS {
     }
 
     /// Performs a virtual directory removal. This involves:
-    /// 1. Verifying the upper directory contains only whiteouts (is logically
-    ///    empty).
+    /// 1. Verifying the upper directory contains only whiteouts (is logically empty).
     /// 2. Deleting those whiteouts.
     /// 3. Removing the upper directory.
-    /// 4. Creating a whiteout in the parent to hide the directory from lower
-    ///    layers. Returns Ok(()) if successful, or Err(ENOTEMPTY) if real files
-    ///    exist.
+    /// 4. Creating a whiteout in the parent to hide the directory from lower layers. Returns Ok(())
+    ///    if successful, or Err(ENOTEMPTY) if real files exist.
     pub fn rmdir_virtual(&self, cwd: &Path, guest_path: &Path) -> io::Result<()> {
         let span = tracing::debug_span!("rmdir_virtual", path = %guest_path.display());
         let _enter = span.enter();
@@ -286,8 +284,7 @@ impl VFS {
             return Err(io::Error::from_raw_os_error(libc::EBUSY));
         }
 
-        // 1. Find the active mount capturing guest_path and verify it has a writable
-        //    layer
+        // 1. Find the active mount capturing guest_path and verify it has a writable layer
         let Some(mount_entry) = self.find_mount(guest_path) else {
             return Err(io::Error::from_raw_os_error(libc::EROFS));
         };
@@ -356,8 +353,8 @@ impl VFS {
             fs::remove_dir(&upper_path)?;
         }
 
-        // 5. Create whiteout for the directory itself in the parent if it shadows a
-        //    directory in a lower layer or earlier mount.
+        // 5. Create whiteout for the directory itself in the parent if it shadows a directory in a
+        //    lower layer or earlier mount.
         if let Some(parent_guest) = guest_path.parent() {
             let parent_res = self.resolve(parent_guest, Intent::Write, Links::Follow, cwd)?;
 

@@ -938,8 +938,8 @@ impl VFS {
     /// Performs host-side setup before adding the mount:
     /// 1. Resolves a relative guest mount point to absolute (if needed).
     /// 2. Converts the `Mount` into a `Box<dyn Filesystem>`.
-    /// 3. Prepares the filesystem (resolves relative host paths, creates
-    ///    directories, canonicalizes, opens TOCTOU anchors).
+    /// 3. Prepares the filesystem (resolves relative host paths, creates directories,
+    ///    canonicalizes, opens TOCTOU anchors).
     /// 4. Pushes onto the mount stack and updates the ancestor cache.
     ///
     /// Takes ownership of `mount`.

@@ -19,14 +19,11 @@ use super::memory::scratch::TracerScratchArea;
 ///
 /// # Design Decisions
 ///
-/// - **`Arc<RefCell<...>>`**: The tracer is single-threaded, so `RefCell` is
-///   sufficient (no `Mutex` needed). `Arc` enables shared ownership between
-///   parent and child threads.
-/// - **Fork vs thread**: On fork, a deep copy is created via `inherit_from()`.
-///   On thread clone (`CLONE_THREAD`), the same `Arc` is cloned — all threads
-///   share the same env.
-/// - **What's NOT here**: Per-syscall working state lives in `WorkState`, not
-///   here.
+/// - **`Arc<RefCell<...>>`**: The tracer is single-threaded, so `RefCell` is sufficient (no `Mutex`
+///   needed). `Arc` enables shared ownership between parent and child threads.
+/// - **Fork vs thread**: On fork, a deep copy is created via `inherit_from()`. On thread clone
+///   (`CLONE_THREAD`), the same `Arc` is cloned — all threads share the same env.
+/// - **What's NOT here**: Per-syscall working state lives in `WorkState`, not here.
 #[derive(Debug)]
 pub struct ProcessEnvironment {
     /// Current working directory from the guest's perspective.

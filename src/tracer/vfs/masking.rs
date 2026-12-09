@@ -14,14 +14,13 @@
 //! Backwards mapping is **heuristic**. A host path does not uniquely identify
 //! a guest path — or any guest path at all:
 //!
-//! - The mapping is not a function: the same host path can be bound into
-//!   several guest locations, or produced by several layer combinations of an
-//!   overlay. Backwards mapping must guess (newest push wins) which one the
-//!   guest actually used; forward tracking *knows*.
-//! - A host path may have **no guest name at all**: it is outside every mount,
-//!   or shadowed/whiteouted so the candidate no longer resolves.
-//! - Backwards mapping cannot distinguish a guest-namespace string from a host
-//!   path, so it can silently return plausible-but-wrong answers.
+//! - The mapping is not a function: the same host path can be bound into several guest locations,
+//!   or produced by several layer combinations of an overlay. Backwards mapping must guess (newest
+//!   push wins) which one the guest actually used; forward tracking *knows*.
+//! - A host path may have **no guest name at all**: it is outside every mount, or
+//!   shadowed/whiteouted so the candidate no longer resolves.
+//! - Backwards mapping cannot distinguish a guest-namespace string from a host path, so it can
+//!   silently return plausible-but-wrong answers.
 //!
 //! The syscall handlers therefore **never** use this module. Guest paths are
 //! tracked **forward** instead: `env.fd_paths` (open/openat/creat/dup/
@@ -30,26 +29,21 @@
 //!
 //! ## What to look out for if you really do need it
 //!
-//! - **Mount table must be static.** The algorithm assumes the mount stack
-//!   cannot change after bootstrap. Guests are denied `mount`/`umount2`
-//!   (EPERM), so this holds — but do not call these from anywhere that could
-//!   observe a mutated stack.
-//! - **`find_mount` is newest-wins with no depth preference** (mimics Linux
-//!   kernel mount shadowing). A later shallow mount shadows everything beneath
-//!   it, and `try_unmap_host_path` candidates must round-trip through the
-//!   *same* mount to be accepted.
-//! - **Round-trip closure is load-bearing.** `try_mask_host_path` validates
-//!   each candidate by resolving it forward through the VFS and unmapping the
-//!   result back through the same filesystem to the same candidate. A
-//!   same-filesystem check alone produces false positives (see the regression
-//!   tests below). Do not weaken this.
-//! - **Callers must accept fallback.** `mask_host_path` returns the raw host
-//!   path when no faithful guest name exists. Leaking a host path into the
-//!   guest namespace is the documented, accepted behavior — but only from
-//!   bootstrap-time, cached call sites.
-//! - **Bootstrap-only, cached forever.** Never invoke from the hypervisor event
-//!   loop or any syscall handler, and never for a path whose guest name could
-//!   have been tracked forward.
+//! - **Mount table must be static.** The algorithm assumes the mount stack cannot change after
+//!   bootstrap. Guests are denied `mount`/`umount2` (EPERM), so this holds — but do not call these
+//!   from anywhere that could observe a mutated stack.
+//! - **`find_mount` is newest-wins with no depth preference** (mimics Linux kernel mount
+//!   shadowing). A later shallow mount shadows everything beneath it, and `try_unmap_host_path`
+//!   candidates must round-trip through the *same* mount to be accepted.
+//! - **Round-trip closure is load-bearing.** `try_mask_host_path` validates each candidate by
+//!   resolving it forward through the VFS and unmapping the result back through the same filesystem
+//!   to the same candidate. A same-filesystem check alone produces false positives (see the
+//!   regression tests below). Do not weaken this.
+//! - **Callers must accept fallback.** `mask_host_path` returns the raw host path when no faithful
+//!   guest name exists. Leaking a host path into the guest namespace is the documented, accepted
+//!   behavior — but only from bootstrap-time, cached call sites.
+//! - **Bootstrap-only, cached forever.** Never invoke from the hypervisor event loop or any syscall
+//!   handler, and never for a path whose guest name could have been tracked forward.
 //!
 //! ## Why the per-filesystem unmap impls are NOT here
 //!
@@ -302,12 +296,11 @@ mod tests {
     /// M' once it's mounted — M's own `/a/sub/*` is unreachable.
     ///
     /// Query host path `/base/sub/f`:
-    ///   - M's candidate `/a/sub/f` forward-resolves through M' (which shadows
-    ///     `/a/sub`) to `/base/other/f` — a DIFFERENT file. The old "same
-    ///     filesystem" check accepted this anyway, because `/base/other` is a
-    ///     sub-path of M's own host base `/base`. WRONG.
-    ///   - The real, round-tripping name is `/c/sub/f`, reached via M2, which
-    ///     shares M's host base but isn't shadowed by M'.
+    ///   - M's candidate `/a/sub/f` forward-resolves through M' (which shadows `/a/sub`) to
+    ///     `/base/other/f` — a DIFFERENT file. The old "same filesystem" check accepted this
+    ///     anyway, because `/base/other` is a sub-path of M's own host base `/base`. WRONG.
+    ///   - The real, round-tripping name is `/c/sub/f`, reached via M2, which shares M's host base
+    ///     but isn't shadowed by M'.
     #[test]
     fn test_mask_host_path_round_trip_closure_rejects_shadowed_false_positive() {
         let mut vfs = VFS::default();

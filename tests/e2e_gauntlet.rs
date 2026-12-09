@@ -73,8 +73,7 @@ fn test_cow_workflow(#[case] gauntlet: Gauntlet) -> Result<()> {
         "New file should persist in upper layer"
     );
 
-    // 2. Modify an existing file from the read-only lower layer (triggers atomic
-    //    copy-up)
+    // 2. Modify an existing file from the read-only lower layer (triggers atomic copy-up)
     runner
         .sh_ref("echo 'modified content' > /work/read_only.txt")
         .ok();
@@ -1617,8 +1616,7 @@ fn test_mkdir_fully_virtualized(#[case] gauntlet: Gauntlet) -> Result<()> {
 ///
 /// NOTE: This test is SKIPPED because nested overlay mounts require:
 /// 1. Updating guest CWD when virtual ancestor mkdir is suppressed
-/// 2. Checking for more-specific nested mounts during component-by-component
-///    resolution
+/// 2. Checking for more-specific nested mounts during component-by-component resolution
 /// Test mkdir on partially virtualized path (nested mount).
 #[apply(gauntlet_test)]
 fn test_mkdir_partial_virtualization(#[case] gauntlet: Gauntlet) -> Result<()> {
@@ -2171,8 +2169,8 @@ fn test_rmdir_logical_empty(#[case] gauntlet: Gauntlet) -> Result<()> {
     // 1. Delete the file from the overlay (creates a whiteout in upper)
     runner.sh_ref("rm /work/logical_empty/victim").ok();
 
-    // 2. rmdir the parent. The lower layer still has the physical file, but the
-    //    overlay is logically empty because of the whiteout.
+    // 2. rmdir the parent. The lower layer still has the physical file, but the overlay is
+    //    logically empty because of the whiteout.
     runner.sh_ref("rmdir /work/logical_empty").ok();
 
     // 3. Verify the directory is gone from the guest view
@@ -3171,8 +3169,8 @@ fn test_fallocate_readonly_mount(#[case] gauntlet: Gauntlet) -> Result<()> {
 /// 1. Parent directory exists in LOWER layer
 /// 2. mkdir in guest should trigger copy-up of parent to UPPER
 /// 3. Then mkdir lock inside the parent in UPPER should succeed
-/// 4. rmdir on lock should succeed and NOT leave a whiteout for lock (because
-///    lock doesn't exist in lower, so doesn't need whiteout)
+/// 4. rmdir on lock should succeed and NOT leave a whiteout for lock (because lock doesn't exist in
+///    lower, so doesn't need whiteout)
 ///
 /// This test reproduces the Phase 11 stress test failure where mkdir is not
 /// atomic the second time it's called (lock acquired twice).
@@ -3461,8 +3459,7 @@ fn test_close_range_error_isolation(#[case] gauntlet: Gauntlet) -> Result<()> {
     let runner = gauntlet.runner();
 
     // 1. Open a file and get its FD.
-    // 2. Call close_range with invalid flags (0x80000000), which should return
-    //    EINVAL.
+    // 2. Call close_range with invalid flags (0x80000000), which should return EINVAL.
     // 3. Verify that we can still read from the FD (metadata was not purged).
 
     let script = r#"
@@ -4578,22 +4575,19 @@ sys.exit(1)
 // These encode two bootstrap bugs found during the Phase 3 posix_spawn
 // migration, plus the closely-related failure modes:
 //
-//   1. HOST-PATH EXEC LEAK. The parent's execve-wait loop used to break on the
-//      posix_spawn trampoline's OWN re-exec (`mirage-trampoline
-//      __mirage_trampoline__ <fd>`) instead of the guest command's exec. The
-//      trampoline's host-path execve then leaked into the hypervisor as a guest
-//      syscall and was rewritten through the VFS mount stack. Under a `/` bind
-//      root jail that rewrite maps the host path into the (empty) jail root →
-//      ENOENT, so the guest dies before its first instruction. Fixed by
-//      skipping trampoline execs via `is_trampoline_exec`
-//      (src/tracer/bootstrap.rs) so the bootstrap exec is never observed by the
-//      hypervisor. The alpine rootfs tests cover the same scenario, but the
-//      jail tests below need no rootfs and run on every host.
+//   1. HOST-PATH EXEC LEAK. The parent's execve-wait loop used to break on the posix_spawn
+//      trampoline's OWN re-exec (`mirage-trampoline __mirage_trampoline__ <fd>`) instead of the
+//      guest command's exec. The trampoline's host-path execve then leaked into the hypervisor as a
+//      guest syscall and was rewritten through the VFS mount stack. Under a `/` bind root jail that
+//      rewrite maps the host path into the (empty) jail root → ENOENT, so the guest dies before its
+//      first instruction. Fixed by skipping trampoline execs via `is_trampoline_exec`
+//      (src/tracer/bootstrap.rs) so the bootstrap exec is never observed by the hypervisor. The
+//      alpine rootfs tests cover the same scenario, but the jail tests below need no rootfs and run
+//      on every host.
 //
-//   2. BOOTSTRAP FD LEAK. The sync pipe read-end was only closed in the seccomp
-//      (bpf-on) child branch, so bpf-off guests inherited an orphan fd. Fixed
-//      by moving the close to the common child path, so the guest's inherited
-//      fd table is identical regardless of seccomp mode.
+//   2. BOOTSTRAP FD LEAK. The sync pipe read-end was only closed in the seccomp (bpf-on) child
+//      branch, so bpf-off guests inherited an orphan fd. Fixed by moving the close to the common
+//      child path, so the guest's inherited fd table is identical regardless of seccomp mode.
 
 /// Builds a `/` bind root jail: an empty tmp dir bound at `/` (read/write) with
 /// `/proc`, `/dev`, `/sys` passed through. scout is the only executable inside.

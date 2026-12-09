@@ -1193,12 +1193,12 @@ impl Bootstrap {
     /// Resolve the guest working directory from CLI args + host CWD + VFS.
     ///
     /// Algorithm:
-    /// 1. Walk mounts (latest first takes precedence over depth) to find the
-    ///    one whose host path is a prefix of the host CWD.
-    /// 2. Compute snapped CWD = mount.guest + suffix (remaining host path after
-    ///    the matching host prefix).
-    /// 3. If orphaned (no mount covers host CWD): snap to guest root if `/` is
-    ///    overmounted, otherwise use host CWD as-is.
+    /// 1. Walk mounts (latest first takes precedence over depth) to find the one whose host path is
+    ///    a prefix of the host CWD.
+    /// 2. Compute snapped CWD = mount.guest + suffix (remaining host path after the matching host
+    ///    prefix).
+    /// 3. If orphaned (no mount covers host CWD): snap to guest root if `/` is overmounted,
+    ///    otherwise use host CWD as-is.
     /// 4. If a `work_dir_arg` is given, join it to the snapped CWD.
     pub fn new(opts: BootstrapOptions) -> Result<Self> {
         let BootstrapOptions {
@@ -2205,9 +2205,9 @@ impl BootstrapForkParent {
         let total_start = Instant::now();
 
         let status = if self.seccomp {
-            // 1. SEIZE the child with all ptrace options at once. Unlike TRACEME +
-            //    setoptions, SEIZE sets options atomically. It also enables
-            //    PTRACE_EVENT_SECCOMP for future BPF integration.
+            // 1. SEIZE the child with all ptrace options at once. Unlike TRACEME + setoptions,
+            //    SEIZE sets options atomically. It also enables PTRACE_EVENT_SECCOMP for future BPF
+            //    integration.
             //
             //    The child is blocked on the sync pipe and won't run until we
             //    close sync_pipe_write below, so there's no race.
@@ -2227,16 +2227,15 @@ impl BootstrapForkParent {
                 )
             })?;
 
-            // 2. Release the sync pipe barrier so the child unblocks from read() and
-            //    proceeds to install the seccomp-bpf filter and call execve.
+            // 2. Release the sync pipe barrier so the child unblocks from read() and proceeds to
+            //    install the seccomp-bpf filter and call execve.
             unsafe { libc::close(self.sync_pipe_write) };
 
-            // 3. WAIT FOR THE SETUP STOP. For guests, that is the execve stop (the kernel
-            //    stops the child before the first instruction of the new binary); for
-            //    in-guest closures there is no re-exec, so the child raises SIGSTOP after
-            //    its setup instead.
-            // 3. WAIT FOR THE EXECVE STOP (guests) or the closure setup stop (in-guest
-            //    closures: no re-exec, so the child raises SIGSTOP).
+            // 3. WAIT FOR THE SETUP STOP. For guests, that is the execve stop (the kernel stops the
+            //    child before the first instruction of the new binary); for in-guest closures there
+            //    is no re-exec, so the child raises SIGSTOP after its setup instead.
+            // 3. WAIT FOR THE EXECVE STOP (guests) or the closure setup stop (in-guest closures: no
+            //    re-exec, so the child raises SIGSTOP).
             if self.is_closure {
                 self.wait_for_closure_setup_stop(child_pid)?
             } else {
@@ -2530,8 +2529,8 @@ impl BootstrapForkParent {
         // - bytes == 8:  startup error; decode and return it.
         // - bytes == 0:  EOF via CLOEXEC on execve — success.
         // - EINTR:       signal interrupted poll or read; retry immediately.
-        // - 0 < bytes < 8: partial read — should not occur since 8-byte pipe writes are
-        //   atomic (well under PIPE_BUF), but handled defensively.
+        // - 0 < bytes < 8: partial read — should not occur since 8-byte pipe writes are atomic
+        //   (well under PIPE_BUF), but handled defensively.
         // - other errno: unexpected fd error; bail immediately.
         let result = (|| -> Result<Option<(StartupStage, Errno)>, anyhow::Error> {
             let startup_err = loop {

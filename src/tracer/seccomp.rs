@@ -1,17 +1,16 @@
 // BPF Design Philosophy
 // =====================
-// - BPF is a filter, not a logic layer. It optimizes which syscalls cause
-//   ptrace stops — it does not dictate handler behavior.
-// - Program behavior is identical with or without the BPF filter. If the filter
-//   is removed, every syscall triggers a ptrace stop and the handler processes
-//   them exactly as before.
-// - Trust but verify. Handlers never rely on filtering for correctness. If
-//   fcntl reaches the handler, it still checks the command argument.
+// - BPF is a filter, not a logic layer. It optimizes which syscalls cause ptrace stops — it does
+//   not dictate handler behavior.
+// - Program behavior is identical with or without the BPF filter. If the filter is removed, every
+//   syscall triggers a ptrace stop and the handler processes them exactly as before.
+// - Trust but verify. Handlers never rely on filtering for correctness. If fcntl reaches the
+//   handler, it still checks the command argument.
 // - No BPF-sourced flags. All six syscall arguments are already available from
 //   PTRACE_GET_SYSCALL_INFO at the seccomp stop.
-// - The only BPF-side behavior modification is SECCOMP_RET_ERRNO(0) for mock
-//   syscalls (setuid/setgid) — a pure optimization with no behavioral impact
-//   (the handler was already suppressing these with Ok(0)).
+// - The only BPF-side behavior modification is SECCOMP_RET_ERRNO(0) for mock syscalls
+//   (setuid/setgid) — a pure optimization with no behavioral impact (the handler was already
+//   suppressing these with Ok(0)).
 
 use libc::{PR_SET_NO_NEW_PRIVS, PR_SET_SECCOMP, SECCOMP_MODE_FILTER, sock_filter};
 
@@ -249,15 +248,15 @@ pub const SECCOMP_TRACE_SYSCALLS: &[Sysnr] = &[
 ///
 /// The `SECCOMP_TRACE_SYSCALLS` constant serves a dual purpose:
 ///
-/// 1. **BPF Filter Construction** (primary): The list is used to build the
-///    seccomp-BPF filter program that tells the kernel which syscalls should
-///    trigger ptrace `PTRACE_EVENT_SECCOMP` stops. Traced syscalls return
-///    `SECCOMP_RET_TRACE`, while untraced syscalls return `SECCOMP_RET_ALLOW`.
+/// 1. **BPF Filter Construction** (primary): The list is used to build the seccomp-BPF filter
+///    program that tells the kernel which syscalls should trigger ptrace `PTRACE_EVENT_SECCOMP`
+///    stops. Traced syscalls return `SECCOMP_RET_TRACE`, while untraced syscalls return
+///    `SECCOMP_RET_ALLOW`.
 ///
-/// 2. **Runtime Shortcut Check** (secondary): External modules (e.g.,
-///    thread.rs) can use this constant to determine whether a syscall should be
-///    processed by handlers without additional filtering logic. This enables
-///    fast-path shortcuts that skip handler execution for untraced syscalls.
+/// 2. **Runtime Shortcut Check** (secondary): External modules (e.g., thread.rs) can use this
+///    constant to determine whether a syscall should be processed by handlers without additional
+///    filtering logic. This enables fast-path shortcuts that skip handler execution for untraced
+///    syscalls.
 ///
 /// # Usage
 ///
@@ -265,8 +264,7 @@ pub const SECCOMP_TRACE_SYSCALLS: &[Sysnr] = &[
 /// for syscalls that aren't meant to be traced. This reduces overhead
 /// when:
 /// - Not in seccomp mode (all syscalls cause ptrace stops)
-/// - In seccomp trace-all mode (benefits mmap injection by avoiding unnecessary
-///   handler execution)
+/// - In seccomp trace-all mode (benefits mmap injection by avoiding unnecessary handler execution)
 ///
 /// # Examples
 ///
