@@ -1737,31 +1737,33 @@ impl BootstrapInit {
         let (sync_pipe_read, sync_pipe_write) = Self::create_pipe(libc::O_CLOEXEC)?;
         let (payload_read, payload_write) = Self::create_pipe(libc::O_CLOEXEC)?;
 
-        let mut env_buf = Truncate::at(200).new_buffer();
-        for (i, (k, v)) in self.envp.iter().enumerate() {
-            let k = k
-                .to_str()
-                .unwrap_or_else(|| panic!("Invalid UTF-8 in env key: {k:?}"));
-            let v = v
-                .to_str()
-                .unwrap_or_else(|| panic!("Invalid UTF-8 in env value: {v:?}"));
-            if i > 0 && env_buf.append(" ").is_break()
-                || env_buf.append(k).is_break()
-                || env_buf.append("=").is_break()
-                || env_buf.append(v).is_break()
-            {
-                break;
+        if tracing::enabled!(tracing::Level::INFO) {
+            let mut env_buf = Truncate::at(200).new_buffer();
+            for (i, (k, v)) in self.envp.iter().enumerate() {
+                let k = k
+                    .to_str()
+                    .unwrap_or_else(|| panic!("Invalid UTF-8 in env key: {k:?}"));
+                let v = v
+                    .to_str()
+                    .unwrap_or_else(|| panic!("Invalid UTF-8 in env value: {v:?}"));
+                if i > 0 && env_buf.append(" ").is_break()
+                    || env_buf.append(k).is_break()
+                    || env_buf.append("=").is_break()
+                    || env_buf.append(v).is_break()
+                {
+                    break;
+                }
             }
-        }
-        let env_preview = env_buf.into_string();
+            let env_preview = env_buf.into_string();
 
-        info!(
-            host_workdir = ?self.host_workdir,
-            host_cmd = ?self.host_cmd,
-            argv = ?self.argv,
-            env_preview,
-            "Spawning command under tracing hypervisor via posix_spawn",
-        );
+            info!(
+                host_workdir = ?self.host_workdir,
+                host_cmd = ?self.host_cmd,
+                argv = ?self.argv,
+                env_preview,
+                "Spawning command under tracing hypervisor via posix_spawn",
+            );
+        }
 
         let seccomp = self.seccomp;
         info!("Seccomp: {}", if seccomp { "enabled" } else { "disabled" });

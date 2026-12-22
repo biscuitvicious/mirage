@@ -551,7 +551,7 @@ fn synthesize_stat_data(
         debug!(
             stat_buf_ptr = %util::fmt::Hex(stat_buf_ptr),
             ino,
-            mode = format!("{:o}", mode),
+            mode = %format_args!("{:o}", mode),
             "Injected fake stat for virtual directory"
         );
     }

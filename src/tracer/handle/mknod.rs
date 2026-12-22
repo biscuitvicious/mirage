@@ -22,7 +22,7 @@ pub fn device_guard(
         let regs = thread.tracee.registers.load::<EntryStop>()?;
         info!(
             syscall = %syscall.nr,
-            mode = format!("{:#o}", mode),
+            mode = %format_args!("{:#o}", mode),
             "mknod device creation blocked (EPERM)"
         );
         syscall.suppress(Err(Errno::EPERM), &regs)?;
