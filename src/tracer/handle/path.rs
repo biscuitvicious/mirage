@@ -68,19 +68,25 @@ pub fn resolve_guest_path(
         let pid_comp = components.next(); // <pid>
         let fd_comp = components.next(); // fd
         if let Some(Component::Normal(pid_os)) = pid_comp
-            && let Ok(pid) = pid_os.to_string_lossy().parse::<i32>()
+            && let Some(Ok(pid)) = pid_os.to_str().map(str::parse::<i32>)
             && pid == thread.pid.as_raw()
             && let Some(Component::Normal(fd_str)) = fd_comp
             && fd_str == "fd"
             && let Some(Component::Normal(fd_os)) = components.next()
-            && let Ok(fd) = fd_os.to_string_lossy().parse::<u64>()
+            && let Some(Ok(fd)) = fd_os.to_str().map(str::parse::<u64>)
         {
             // If it's a synthetic Mirage FD, we MUST resolve it to a guest path.
-            if thread.env.lock().synthetic_fds.contains(&fd) {
-                let mut resolved_fd_path = fd::resolve_fd(thread, fd)?;
-                for comp in components {
-                    resolved_fd_path.push(comp);
-                }
+            let env = thread.env.lock();
+            if env.synthetic_fds.contains(&fd) {
+                let mut resolved_fd_path = env
+                    .fd_paths
+                    .get(&fd)
+                    .cloned()
+                    .expect("synthetic_fds must always be present in fd_paths");
+                drop(env);
+
+                resolved_fd_path.extend(components);
+
                 debug!(
                     ?path,
                     ?resolved_fd_path,
@@ -98,7 +104,7 @@ pub fn resolve_guest_path(
         return Ok(vfs::normalize_path(path));
     }
 
-    if path.as_os_str().is_empty() {
+    if path.is_empty() {
         return Ok(base);
     }
 
@@ -681,11 +687,13 @@ fn proc_magic_link_guest_path(
         }
     };
 
-    let guest_bytes = guest_path.as_os_str().as_bytes();
-    let pid_prefix = format!("/proc/{}/", thread.pid.as_raw());
-    let rest = guest_bytes
-        .strip_prefix(b"/proc/self/")
-        .or_else(|| guest_bytes.strip_prefix(pid_prefix.as_bytes()))?;
+    let after_proc = guest_path.as_os_str().as_bytes().strip_prefix(b"/proc/")?;
+    let slash = after_proc.iter().position(|&b| b == b'/')?;
+    let who = &after_proc[..slash];
+    let rest = &after_proc[slash + 1..];
+    if who != b"self" && !super::proc_fd::is_pid_bytes(who, thread.pid) {
+        return None;
+    }
 
     let env = thread.env.lock();
     if rest == b"cwd" {

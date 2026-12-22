@@ -1,4 +1,11 @@
-use std::{fs::read_link, ops::ControlFlow, path::PathBuf};
+use std::{
+    ffi::OsStr,
+    fs::read_link,
+    io::{Cursor, Write},
+    ops::ControlFlow,
+    os::unix::ffi::OsStrExt,
+    path::{Path, PathBuf},
+};
 
 use anyhow::{Context, Result};
 use nix::errno::Errno;
@@ -23,16 +30,21 @@ pub fn resolve_fd(thread: &TracedThread, fd: u64) -> Result<PathBuf> {
         return Ok(path);
     }
 
-    let fd_link = format!("/proc/{}/fd/{}", thread.pid, fd);
-    let host_path = read_link(&fd_link)
-        .with_context(|| format!("Failed to resolve FD {} (proc fd link: {})", fd, fd_link))?;
-
     // Path FDs are tracked in fd_paths at creation time (open/dup/bootstrap),
     // so a cache miss means this is a non-path FD (pipe, socket, memfd, ...)
     // whose link target is an opaque token rather than a real path. Return it
     // verbatim — there is no guest path to synthesize.
-    debug!(fd, ?host_path, pid = %thread.pid, "Resolved FD from proc fd link (untracked)");
-    Ok(host_path)
+    let mut buf = [0u8; 48]; // "/proc/" (6) + i32 (<=11) + "/fd/" (4) + u64 (<=20) <= 41 bytes
+    let mut cursor = Cursor::new(&mut buf[..]);
+    write!(cursor, "/proc/{}/fd/{}", thread.pid.as_raw(), fd)
+        .expect("/proc/<pid>/fd/<fd> fits in 48 bytes");
+    let len = cursor.position() as usize;
+    let fd_link = Path::new(OsStr::from_bytes(&buf[..len]));
+    let token =
+        read_link(fd_link).with_context(|| format!("Failed to resolve {}", fd_link.display()))?;
+
+    debug!(fd, ?token, pid = %thread.pid, "Resolved FD from proc fd link (untracked)");
+    Ok(token)
 }
 
 fn fd_virtualize_intent(nr: Sysnr, args: &[u64]) -> Option<Intent> {

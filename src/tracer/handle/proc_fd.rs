@@ -21,6 +21,17 @@ use crate::tracer::{
     vfs::{Intent, Links},
 };
 
+/// Returns `true` if `bytes` is the exact decimal representation of `pid`,
+/// matching `pid.as_raw().to_string()` without allocating.
+pub(crate) fn is_pid_bytes(bytes: &[u8], pid: Pid) -> bool {
+    use std::io::Write;
+    let mut buf = [0u8; 16];
+    let mut cursor = io::Cursor::new(&mut buf[..]);
+    write!(cursor, "{}", pid.as_raw()).expect("i32 decimal fits in 16 bytes");
+    let len = cursor.position() as usize;
+    bytes == &buf[..len]
+}
+
 /// Parse a `/proc/<pid>/fd/<n>` or `/proc/self/fd/<n>` path and return the raw
 /// FD number.
 ///
@@ -31,6 +42,7 @@ use crate::tracer::{
 /// `/proc/self` is treated as `tracee_pid` since these paths are interpreted
 /// from the guest's perspective, where "self" means the tracee, not the tracer.
 pub(crate) fn parse_proc_fd_path(path: &Path, tracee_pid: Pid) -> Option<RawFd> {
+    use std::os::unix::ffi::OsStrExt;
     let mut comps = path.components();
     match (
         comps.next(),
@@ -49,7 +61,7 @@ pub(crate) fn parse_proc_fd_path(path: &Path, tracee_pid: Pid) -> Option<RawFd> 
             None,
         ) if proc == "proc"
             && fd == "fd"
-            && (pid == "self" || pid == tracee_pid.as_raw().to_string().as_str()) =>
+            && (pid == "self" || is_pid_bytes(pid.as_bytes(), tracee_pid)) =>
         {
             fd_num.to_str()?.parse().ok()
         }
@@ -394,5 +406,17 @@ mod tests {
             parse_proc_fd_path(Path::new("/proc/1234/fd/999"), pid),
             Some(999)
         );
+    }
+
+    #[test]
+    fn test_is_pid_bytes() {
+        assert!(is_pid_bytes(b"1234", Pid::from_raw(1234)));
+        assert!(is_pid_bytes(b"0", Pid::from_raw(0)));
+        assert!(is_pid_bytes(b"2147483647", Pid::from_raw(i32::MAX)));
+        assert!(!is_pid_bytes(b"01234", Pid::from_raw(1234)));
+        assert!(!is_pid_bytes(b"+1234", Pid::from_raw(1234)));
+        assert!(!is_pid_bytes(b"1235", Pid::from_raw(1234)));
+        assert!(!is_pid_bytes(b"self", Pid::from_raw(1234)));
+        assert!(!is_pid_bytes(b"", Pid::from_raw(0)));
     }
 }
