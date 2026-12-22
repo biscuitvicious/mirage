@@ -136,11 +136,18 @@ impl NativeRegisters {
     }
 }
 
+const USER_PT_REGS_SIZE: usize = 34 * std::mem::size_of::<u64>();
+const _: () = assert!(std::mem::offset_of!(NativeRegisters, regs) == 0);
+const _: () = assert!(std::mem::offset_of!(NativeRegisters, sp) == 31 * 8);
+const _: () = assert!(std::mem::offset_of!(NativeRegisters, pc) == 32 * 8);
+const _: () = assert!(std::mem::offset_of!(NativeRegisters, pstate) == 33 * 8);
+const _: () = assert!(std::mem::offset_of!(NativeRegisters, orig_x0) == USER_PT_REGS_SIZE);
+
 pub fn load_native_regs(pid: Pid) -> nix::Result<NativeRegisters> {
-    let mut main_buf = [0u64; 34];
+    let mut regs = NativeRegisters::default();
     let mut iov_main = libc::iovec {
-        iov_base: main_buf.as_mut_ptr() as *mut libc::c_void,
-        iov_len: 34 * 8,
+        iov_base: (&raw mut regs).cast(),
+        iov_len: USER_PT_REGS_SIZE,
     };
     Errno::result(unsafe { libc::ptrace(libc::PTRACE_GETREGSET, pid.as_raw(), 1, &mut iov_main) })?;
 
@@ -158,28 +165,14 @@ pub fn load_native_regs(pid: Pid) -> nix::Result<NativeRegisters> {
         )
     })?;
 
-    let mut regs = [0u64; 31];
-    regs.copy_from_slice(&main_buf[0..31]);
-
-    Ok(NativeRegisters {
-        regs,
-        sp: main_buf[31],
-        pc: main_buf[32],
-        pstate: main_buf[33],
-        orig_x0: u64::from_ne_bytes(syscall_buf[0..8].try_into().unwrap()),
-    })
+    regs.orig_x0 = u64::from_ne_bytes(syscall_buf[0..8].try_into().unwrap());
+    Ok(regs)
 }
 
 pub fn save_native_regs(pid: Pid, regs: NativeRegisters) -> nix::Result<NativeRegisters> {
-    let mut main_buf = [0u64; 34];
-    main_buf[0..31].copy_from_slice(&regs.regs);
-    main_buf[31] = regs.sp;
-    main_buf[32] = regs.pc;
-    main_buf[33] = regs.pstate;
-
     let mut iov_main = libc::iovec {
-        iov_base: main_buf.as_mut_ptr() as *mut libc::c_void,
-        iov_len: 34 * 8,
+        iov_base: (&raw const regs).cast_mut().cast(),
+        iov_len: USER_PT_REGS_SIZE,
     };
     Errno::result(unsafe { libc::ptrace(libc::PTRACE_SETREGSET, pid.as_raw(), 1, &mut iov_main) })?;
 
