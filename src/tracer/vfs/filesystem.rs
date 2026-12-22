@@ -808,7 +808,6 @@ impl Filesystem for OverlayFilesystem {
         for layer in &self.layers {
             let layer_path = layer.path().join(sub_path);
             if let Ok(dir) = std::fs::read_dir(&layer_path) {
-                let entry_dir_path = layer_path.clone();
                 if layer_path.join(WH_WH_OPQ).exists() {
                     entries.retain(|name, _| name == "." || name == "..");
                     whiteouts.clear();
@@ -852,7 +851,6 @@ impl Filesystem for OverlayFilesystem {
                                 host_dev,
                                 host_ino,
                                 guest_ino,
-                                host_path: entry_dir_path.join(&name),
                             },
                         );
                     }

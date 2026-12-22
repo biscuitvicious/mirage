@@ -3,7 +3,7 @@ use std::{
     ffi::OsString,
     io,
     os::unix::{ffi::OsStrExt, fs::MetadataExt},
-    path::{Path, PathBuf},
+    path::Path,
 };
 use tracing::{debug, error};
 
@@ -35,17 +35,11 @@ impl VFS {
         let mut entries = HashMap::new();
         let mut whiteouts = std::collections::HashSet::new();
 
-        // First resolve the guest_path to get host paths for . and ..
+        // First resolve the guest_path to read its host directory entries.
         let dir_host_path = match self.resolve(&guest_path, Intent::Read, Links::Follow, cwd) {
             Ok(res) if !res.host_path.as_os_str().is_empty() => Some(res.host_path.clone()),
             _ => None,
         };
-
-        let dotdot_host_path =
-            match self.resolve(&guest_path.join(".."), Intent::Read, Links::Follow, cwd) {
-                Ok(res) if !res.host_path.as_os_str().is_empty() => res.host_path.clone(),
-                _ => PathBuf::from("/"),
-            };
 
         // Use dummy dev/ino for . and ..
         let dot_ino = Self::fnv1a_hash(b".");
@@ -58,7 +52,6 @@ impl VFS {
                 host_dev: 0,
                 host_ino: 0,
                 guest_ino: dot_ino,
-                host_path: dir_host_path.clone().unwrap_or_default(),
             },
         );
 
@@ -72,7 +65,6 @@ impl VFS {
                 host_dev: 0,
                 host_ino: 0,
                 guest_ino: dotdot_ino,
-                host_path: dotdot_host_path,
             },
         );
 
@@ -107,8 +99,6 @@ impl VFS {
                 let host_ino = meta.ino();
                 let guest_ino = self.get_guest_inode(host_dev, host_ino);
 
-                let host_path = dir_host_path.join(&name);
-
                 entries.insert(
                     name.clone(),
                     DirEntry {
@@ -117,7 +107,6 @@ impl VFS {
                         host_dev,
                         host_ino,
                         guest_ino,
-                        host_path,
                     },
                 );
             }
@@ -153,7 +142,6 @@ impl VFS {
                                 host_dev: 0,
                                 host_ino: 0,
                                 guest_ino,
-                                host_path: PathBuf::new(),
                             },
                         );
                     }

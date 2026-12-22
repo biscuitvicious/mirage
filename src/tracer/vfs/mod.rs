@@ -146,7 +146,6 @@ pub struct DirEntry {
     pub host_dev: u64,
     pub host_ino: u64,
     pub guest_ino: u64,
-    pub host_path: PathBuf,
 }
 
 #[derive(Clone, Debug)]
