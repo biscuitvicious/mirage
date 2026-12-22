@@ -3,7 +3,7 @@ use std::{
     hash::{Hash, Hasher},
 };
 
-use crate::registry::generated::Sysnr::*;
+use crate::registry::{ffi::stat, generated::Sysnr::*};
 use anyhow::Result;
 
 use tracing::{debug, warn};
@@ -36,36 +36,23 @@ pub fn fstat_synthetic_entry(
 
     let mode = 0o40777u32;
 
-    #[cfg(target_arch = "x86_64")]
-    let stat_data: Vec<u8> = {
-        let mut data = vec![0u8; 144];
-        data[8..16].copy_from_slice(&ino.to_le_bytes());
-        data[16..24].copy_from_slice(&2u64.to_le_bytes());
-        data[24..28].copy_from_slice(&mode.to_le_bytes());
-        data[48..56].copy_from_slice(&4096i64.to_le_bytes());
-        data[56..64].copy_from_slice(&4096i64.to_le_bytes());
-        data[64..72].copy_from_slice(&8i64.to_le_bytes());
-        data
+    let st = stat {
+        st_ino: ino,
+        st_nlink: 2,
+        st_mode: mode,
+        st_size: 4096,
+        st_blksize: 4096,
+        st_blocks: 8,
+        ..Default::default()
     };
 
-    #[cfg(target_arch = "aarch64")]
-    let stat_data: Vec<u8> = {
-        let mut data = vec![0u8; 128];
-        data[0..8].copy_from_slice(&ino.to_le_bytes());
-        data[8..16].copy_from_slice(&2u64.to_le_bytes());
-        data[16..20].copy_from_slice(&mode.to_le_bytes());
-        data[32..40].copy_from_slice(&4096i64.to_le_bytes());
-        data[48..56].copy_from_slice(&8i64.to_le_bytes());
-        data
-    };
-
-    thread.tracee.memory.write_bytes(buf_ptr, &stat_data)?;
+    thread.tracee.memory.write_bytes(buf_ptr, st.as_bytes())?;
 
     debug!(
         fd,
         virtual_path = ?virtual_path,
         ino,
-        stat_hex = %stat_data.iter().map(|b| format!("{b:02x}")).collect::<String>(),
+        stat = ?st,
         "FSTAT: Returning synthetic stat for virtual fd"
     );
 

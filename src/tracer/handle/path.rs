@@ -16,7 +16,10 @@ use unicat::ffi::{CStringResultExt, TryToCRope, TryToCString};
 use util::err::IntoNixErrno;
 
 use crate::{
-    registry::types::SyscallDef,
+    registry::{
+        ffi::{stat, statx},
+        types::SyscallDef,
+    },
     tracee::registers::{EntryStop, ExitStop, Registers},
 };
 
@@ -468,7 +471,7 @@ fn synthesize_stat_data(
             0o40755u32
         };
 
-        let stat_data: Vec<u8> = match def.args[stat_buf_ptr_arg_idx].kind {
+        match def.args[stat_buf_ptr_arg_idx].kind {
             ArgKind::StructPtr {
                 struct_name: "statx",
                 ..
@@ -483,7 +486,7 @@ fn synthesize_stat_data(
                     __reserved: 0,
                 };
 
-                let stx = crate::registry::ffi::statx {
+                let stx = statx {
                     stx_mask: 0x07FF, // Basic stats
                     stx_blksize: 4096,
                     stx_nlink: 2,
@@ -498,7 +501,10 @@ fn synthesize_stat_data(
                     ..Default::default()
                 };
 
-                stx.as_bytes().to_vec()
+                thread
+                    .tracee
+                    .memory
+                    .write_bytes(stat_buf_ptr, stx.as_bytes())?;
             }
             ArgKind::StructPtr {
                 struct_name: "stat",
@@ -508,7 +514,7 @@ fn synthesize_stat_data(
                     .duration_since(std::time::UNIX_EPOCH)
                     .unwrap_or_default();
 
-                let st = crate::registry::ffi::stat {
+                let st = stat {
                     st_dev: 0, // Mocked
                     st_ino: ino,
                     st_nlink: 2,
@@ -525,15 +531,16 @@ fn synthesize_stat_data(
                     ..Default::default()
                 };
 
-                st.as_bytes().to_vec()
+                thread
+                    .tracee
+                    .memory
+                    .write_bytes(stat_buf_ptr, st.as_bytes())?;
             }
             _ => bail!(
                 "Unsupported stat struct for synthesize: {:?}",
                 def.args[stat_buf_ptr_arg_idx].kind
             ),
         };
-
-        thread.tracee.memory.write_bytes(stat_buf_ptr, &stat_data)?;
 
         debug!(
             stat_buf_ptr = %util::fmt::Hex(stat_buf_ptr),
