@@ -3,7 +3,7 @@ use std::{
     ffi::OsStr,
     fs,
     hash::{Hash, Hasher},
-    os::unix::ffi::{OsStrExt, OsStringExt},
+    os::unix::ffi::OsStrExt,
     path::{Component, Path, PathBuf},
     str,
 };
@@ -598,10 +598,10 @@ pub fn readlink_rewrite_exit(thread: &mut TracedThread, syscall: &CurrentSyscall
     // /proc magic links (/proc/self/fd/N, cwd, exe, root) are resolved by the
     // kernel to HOST paths — synthesize those from tracked guest state
     // instead of backwards-resolving.
-    let guest_bytes = match proc_magic_link_guest_path(thread, syscall) {
-        Some(path) => path.into_os_string().into_vec(),
-        None => host_path_bytes.clone(),
+    let Some(guest_path) = proc_magic_link_guest_path(thread, syscall) else {
+        return Ok(());
     };
+    let guest_bytes = guest_path.as_os_str().as_bytes();
 
     if guest_bytes != host_path_bytes {
         // Find the bufsiz argument index
