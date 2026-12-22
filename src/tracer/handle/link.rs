@@ -4,8 +4,11 @@ use anyhow::Result;
 use nix::errno::Errno;
 use tracing::{debug, info, warn};
 
-use unicat::ffi::{CStringResultExt, TryToCString};
-use util::{err::IntoNixErrno, mem::word_align};
+use unicat::ffi::{CStringResultExt, TryToCRope};
+use util::{
+    err::IntoNixErrno,
+    mem::{c_word_padding, word_align},
+};
 
 use crate::registry::generated::Sysnr::*;
 
@@ -178,16 +181,30 @@ pub fn handle_link(thread: &mut TracedThread, syscall: &mut CurrentSyscall) -> R
             return Ok(());
         }
 
-        let src_cstr = src_resolved.host_path.try_to_cstring().nix()?;
-        let link_cstr = link_resolved.host_path.try_to_cstring().nix()?;
+        let src_crope = src_resolved.host_path.try_to_crope().nix()?;
+        let link_crope = link_resolved.host_path.try_to_crope().nix()?;
 
-        let src_aligned = word_align(src_cstr.count_bytes() + 1);
-        let combined_size = src_aligned + word_align(link_cstr.count_bytes() + 1);
+        let src_aligned = word_align(src_crope.len());
+        let combined_size = src_aligned + word_align(link_crope.len());
         let alloc = super::scratch::allocate_scratch_memory(thread, syscall, combined_size)?;
 
-        thread.tracee.memory.write_cstring(&alloc, &src_cstr)?;
+        let src_body = src_crope
+            .as_body()
+            .as_slice()
+            .expect("PathBuf CRope body is a single slice");
+        let link_body = link_crope
+            .as_body()
+            .as_slice()
+            .expect("PathBuf CRope body is a single slice");
+        let src_pad = c_word_padding(src_body.len());
+        let link_pad = c_word_padding(link_body.len());
+        let parts: [&[u8]; 4] = [src_body, src_pad, link_body, link_pad];
+        debug_assert_eq!(
+            src_body.len() + src_pad.len() + link_body.len() + link_pad.len(),
+            combined_size
+        );
+        thread.tracee.memory.write_rope(&alloc, &parts)?;
         let link_addr = *alloc + src_aligned as u64;
-        thread.tracee.memory.write_cstring(link_addr, &link_cstr)?;
 
         regs.with(|r| {
             r.syscall.args[src_idx] = *alloc;

@@ -1,7 +1,6 @@
-use std::{
-    ffi::CStr,
-    io::{self, Write},
-};
+use std::io::{self, Write};
+
+use unicat::ByteRope;
 
 use super::{RemoteBuffer, TraceeMemory};
 
@@ -9,8 +8,8 @@ use super::{RemoteBuffer, TraceeMemory};
 ///
 /// `TraceeMemoryWriter` provides an idiomatic [`std::io::Write`] interface for
 /// writing data to a specific memory range in a traced process. It buffers
-/// writes locally (default 4KB) to minimize the number of expensive
-/// `process_vm_writev` system calls.
+/// writes locally (up to 4KB, capped at `remote_buffer.size()`) to minimize the
+/// number of expensive `process_vm_writev` system calls.
 ///
 /// It also strictly enforces a maximum write length via the provided
 /// [`RemoteBuffer`] to prevent accidental memory corruption beyond the intended
@@ -89,10 +88,11 @@ impl TraceeMemoryWriter {
     /// let writer = TraceeMemoryWriter::new(tracee.memory, buffer);
     /// ```
     pub fn new(memory: TraceeMemory, remote_buffer: RemoteBuffer) -> Self {
+        let cap = remote_buffer.size().min(4096);
         Self {
             memory,
             remote_buffer,
-            buffer: Vec::with_capacity(4096),
+            buffer: Vec::with_capacity(cap),
         }
     }
 
@@ -108,16 +108,20 @@ impl TraceeMemoryWriter {
         self.write_fully(&val.to_ne_bytes())
     }
 
-    /// Writes a null-terminated C-string to the tracee's memory.
-    ///
-    /// This method ensures the entire string (including the null terminator) is
-    /// written.
+    /// Writes every chunk of a [`ByteRope`] (including a [`unicat::CRope`])
+    /// verbatim into the buffered writer.
     ///
     /// ### Error Conditions
     /// Returns `io::ErrorKind::WriteZero` if the remote buffer is too small to
-    /// fit the full string.
-    pub fn write_string(&mut self, str: &CStr) -> io::Result<usize> {
-        self.write_fully(str.to_bytes_with_nul())
+    /// fit all chunks.
+    pub fn write_rope<'a>(&mut self, rope: impl Into<ByteRope<'a>>) -> io::Result<usize> {
+        let mut total = 0;
+        for chunk in rope.into().chunks() {
+            if !chunk.is_empty() {
+                total += self.write_fully(chunk)?;
+            }
+        }
+        Ok(total)
     }
 
     /// Helper to ensure a buffer is written in its entirety.
@@ -154,7 +158,7 @@ impl TraceeMemoryWriter {
     ///
     /// ### Example
     /// ```ignore
-    /// writer.write_string(some_str)?;
+    /// writer.write_rope(some_crope)?;
     /// writer.pad_to_alignment(16)?; // Align next write to 16 bytes
     /// ```
     pub fn pad_to_alignment(&mut self, alignment: usize) -> io::Result<usize> {
@@ -195,7 +199,7 @@ impl TraceeMemoryWriter {
     /// ### Example
     /// ```ignore
     /// let str_ptr = writer.capture_address_of(|w| {
-    ///     w.write_string(my_cstr)?;
+    ///     w.write_rope(my_crope)?;
     ///     Ok(())
     /// })?;
     /// // Now write str_ptr into a table

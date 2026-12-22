@@ -1,6 +1,6 @@
 use std::{
     collections::{HashMap, HashSet},
-    ffi::{CString, OsStr, OsString},
+    ffi::{OsStr, OsString},
     fs,
     os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
@@ -10,7 +10,10 @@ use anyhow::{Result, anyhow, bail};
 use nix::{errno::Errno, unistd::Pid};
 use tracing::{debug, info, info_span, warn};
 
-use unicat::ffi::{CStringResultExt, TryIntoCString, TryIntoCStrings, TryToCString};
+use unicat::{
+    CRope,
+    ffi::{CStringResultExt, TryToCRope},
+};
 use util::{err::IntoNixErrno, interp::read_elf_interp};
 
 use crate::{
@@ -346,9 +349,9 @@ pub fn entry_stop(
             // the FD was opened with (tracked at open/dup time).
             syscall.tracked.exec_guest_path = thread.env.lock().fd_paths.get(&(fd as u64)).cloned();
 
-            let c_argv = argv.try_into_cstrings().nix()?;
-            let c_envp = original_envp.try_into_cstrings().nix()?;
-            let packer = CommandInvocationPacker::new(CString::new("").unwrap(), c_argv, c_envp);
+            let c_argv = os_strings_to_cropes(&argv)?;
+            let c_envp = os_strings_to_cropes(&original_envp)?;
+            let packer = CommandInvocationPacker::new(CRope::from_bytes(b""), c_argv, c_envp);
             let required_size = packer.required_size();
             let alloc = super::scratch::allocate_scratch_memory(thread, syscall, required_size)?;
             let packed = packer.pack_into(alloc.addr(), thread.tracee.memory)?;
@@ -372,19 +375,23 @@ pub fn entry_stop(
         } => {
             syscall.tracked.exec_guest_path = Some(final_bin_guest_path.clone());
 
-            let mut final_argv = vec![loader_guest_path.into_os_string()];
-            final_argv.push(final_bin_guest_path.into_os_string());
-            final_argv.extend(argv.into_iter().skip(1));
+            let mut c_argv = Vec::with_capacity(argv.len() + 1);
+            c_argv.push(loader_guest_path.try_to_crope().nix()?);
+            c_argv.push(final_bin_guest_path.try_to_crope().nix()?);
+            for arg in argv.iter().skip(1) {
+                c_argv.push(arg.try_to_crope().nix()?);
+            }
 
             info!(
                 ?loader_host_path,
-                ?final_argv,
+                ?loader_guest_path,
+                ?final_bin_guest_path,
+                argc = c_argv.len(),
                 "Rewriting execve/execveat for virtualized loader"
             );
 
-            let c_argv = final_argv.try_into_cstrings().nix()?;
-            let c_envp = original_envp.try_into_cstrings().nix()?;
-            let c_l_host = loader_host_path.try_into_cstring().nix()?;
+            let c_envp = os_strings_to_cropes(&original_envp)?;
+            let c_l_host = loader_host_path.try_to_crope().nix()?;
 
             let packer = CommandInvocationPacker::new(c_l_host, c_argv, c_envp);
             let required_size = packer.required_size();
@@ -412,14 +419,10 @@ pub fn entry_stop(
         } => {
             syscall.tracked.exec_guest_path = Some(final_bin_guest_path);
 
-            let cstr = final_bin_host_path.try_to_cstring().nix()?;
-            let alloc =
-                super::scratch::allocate_scratch_memory(thread, syscall, cstr.count_bytes() + 1)?;
-            thread.tracee.memory.write_cstring(&alloc, &cstr)?;
-
-            let c_argv = argv.try_into_cstrings().nix()?;
-            let c_envp = original_envp.try_into_cstrings().nix()?;
-            let packer = CommandInvocationPacker::new(cstr.clone(), c_argv, c_envp);
+            let c_cmd = final_bin_host_path.try_to_crope().nix()?;
+            let c_argv = os_strings_to_cropes(&argv)?;
+            let c_envp = os_strings_to_cropes(&original_envp)?;
+            let packer = CommandInvocationPacker::new(c_cmd, c_argv, c_envp);
             let required_size = packer.required_size();
             let alloc_argv =
                 super::scratch::allocate_scratch_memory(thread, syscall, required_size)?;
@@ -447,6 +450,10 @@ pub fn entry_stop(
     }
 
     Ok(())
+}
+
+fn os_strings_to_cropes(items: &[OsString]) -> nix::Result<Vec<CRope<'_>>> {
+    items.iter().map(|s| s.try_to_crope().nix()).collect()
 }
 
 pub fn exec_event_stop(

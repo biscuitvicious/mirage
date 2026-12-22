@@ -1,5 +1,6 @@
-use std::{ffi::CString, io, iter};
+use std::{io, iter};
 
+use unicat::CRope;
 use util::mem::{WORD_SIZE, stack_align, word_align};
 
 use crate::tracee::memory::{RemoteBuffer, TraceeMemory, writer::TraceeMemoryWriter};
@@ -12,14 +13,14 @@ pub struct PackedCommandInvocation {
 }
 
 #[derive(Debug, Clone, Eq, PartialEq, Hash)]
-pub struct CommandInvocationPacker {
-    pub cmd: CString,
-    pub args: Vec<CString>,
-    pub env: Vec<CString>,
+pub struct CommandInvocationPacker<'a> {
+    pub cmd: CRope<'a>,
+    pub args: Vec<CRope<'a>>,
+    pub env: Vec<CRope<'a>>,
 }
 
-impl CommandInvocationPacker {
-    pub fn new(cmd: CString, args: Vec<CString>, env: Vec<CString>) -> Self {
+impl<'a> CommandInvocationPacker<'a> {
+    pub fn new(cmd: CRope<'a>, args: Vec<CRope<'a>>, env: Vec<CRope<'a>>) -> Self {
         Self { cmd, args, env }
     }
 
@@ -44,7 +45,7 @@ impl CommandInvocationPacker {
     pub fn string_area_size(&self) -> usize {
         let mut size = 0;
         for s in iter::once(&self.cmd).chain(&self.args).chain(&self.env) {
-            size += s.count_bytes() + 1;
+            size += s.len();
             size = word_align(size);
         }
         size
@@ -68,7 +69,7 @@ impl CommandInvocationPacker {
         );
 
         let cmd_addr = string_area_writer.capture_address_of(|w| {
-            w.write_string(&self.cmd)?;
+            w.write_rope(self.cmd)?;
             w.pad_to_alignment(WORD_SIZE)?;
 
             Ok(())
@@ -78,7 +79,7 @@ impl CommandInvocationPacker {
         let args_table_addr = index_table_writer.capture_address_of(|iw| {
             for item in &self.args {
                 let item_addr = string_area_writer.capture_address_of(|sw| {
-                    sw.write_string(item)?;
+                    sw.write_rope(*item)?;
                     sw.pad_to_alignment(WORD_SIZE)?;
                     Ok(())
                 })?;
@@ -92,7 +93,7 @@ impl CommandInvocationPacker {
         let env_table_addr = index_table_writer.capture_address_of(|iw| {
             for item in &self.env {
                 let item_addr = string_area_writer.capture_address_of(|sw| {
-                    sw.write_string(item)?;
+                    sw.write_rope(*item)?;
                     sw.pad_to_alignment(WORD_SIZE)?;
                     Ok(())
                 })?;
@@ -121,16 +122,13 @@ impl CommandInvocationPacker {
 mod tests {
     use super::*;
 
+    fn c(s: &[u8]) -> CRope<'_> {
+        CRope::from_bytes(s)
+    }
+
     #[test]
     fn test_packer_empty_cmd() {
-        let packer = CommandInvocationPacker::new(
-            CString::new("").unwrap(),
-            vec![
-                CString::new("-c").unwrap(),
-                CString::new("echo hi").unwrap(),
-            ],
-            vec![],
-        );
+        let packer = CommandInvocationPacker::new(c(b""), vec![c(b"-c"), c(b"echo hi")], vec![]);
 
         let size = packer.required_size();
         let buffer = vec![0u8; size];
@@ -155,12 +153,9 @@ mod tests {
     #[test]
     fn test_packer_new_valid() {
         let packer = CommandInvocationPacker::new(
-            CString::new("/bin/sh").unwrap(),
-            vec![
-                CString::new("-c").unwrap(),
-                CString::new("echo hi").unwrap(),
-            ],
-            vec![CString::new("PATH=/usr/bin").unwrap()],
+            c(b"/bin/sh"),
+            vec![c(b"-c"), c(b"echo hi")],
+            vec![c(b"PATH=/usr/bin")],
         );
         assert_eq!(packer.args.len(), 2);
         assert_eq!(packer.env.len(), 1);
@@ -171,9 +166,9 @@ mod tests {
         // 2 args + NULL_TERM = 3 entries * 8 = 24
         // 1 env + NULL_TERM = 2 entries * 8 = 16
         let packer = CommandInvocationPacker::new(
-            CString::new("/bin/sh").unwrap(),
-            vec![CString::new("-c").unwrap(), CString::new("echo").unwrap()],
-            vec![CString::new("HOME=/root").unwrap()],
+            c(b"/bin/sh"),
+            vec![c(b"-c"), c(b"echo")],
+            vec![c(b"HOME=/root")],
         );
 
         let expected_args = 3 * 8;
@@ -186,7 +181,7 @@ mod tests {
     #[test]
     fn test_index_table_size_empty() {
         // 0 args + NULL + 0 env + NULL = 2 entries × 8 bytes
-        let packer = CommandInvocationPacker::new(CString::new("/bin/sh").unwrap(), vec![], vec![]);
+        let packer = CommandInvocationPacker::new(c(b"/bin/sh"), vec![], vec![]);
 
         let expected = 2 * 8; // NULL for args, NULL for env
 
@@ -196,7 +191,7 @@ mod tests {
     #[test]
     fn test_string_area_size_word_aligned() {
         let packer = CommandInvocationPacker::new(
-            CString::new("/bin/sh").unwrap(), // 7 + 1 (nul) = 8
+            c(b"/bin/sh"), // 7 + 1 (nul) = 8
             vec![],
             vec![],
         );
@@ -209,11 +204,7 @@ mod tests {
 
     #[test]
     fn test_required_size_is_sum_aligned() {
-        let packer = CommandInvocationPacker::new(
-            CString::new("/bin/sh").unwrap(),
-            vec![CString::new("-c").unwrap()],
-            vec![CString::new("A=B").unwrap()],
-        );
+        let packer = CommandInvocationPacker::new(c(b"/bin/sh"), vec![c(b"-c")], vec![c(b"A=B")]);
         let raw = packer.index_table_size() + packer.string_area_size();
         assert_eq!(packer.required_size(), stack_align(raw));
     }
@@ -221,7 +212,7 @@ mod tests {
     #[test]
     fn test_string_area_accounts_for_nul() {
         // "a" = 1 byte + 1 nul = 2 bytes
-        let packer = CommandInvocationPacker::new(CString::new("a").unwrap(), vec![], vec![]);
+        let packer = CommandInvocationPacker::new(c(b"a"), vec![], vec![]);
 
         let expected = word_align(2);
 
@@ -231,9 +222,9 @@ mod tests {
     #[test]
     fn test_pack_into() {
         let packer = CommandInvocationPacker::new(
-            CString::new("/bin/sh").unwrap(),
-            vec![CString::new("-c").unwrap(), CString::new("echo").unwrap()],
-            vec![CString::new("A=B").unwrap()],
+            c(b"/bin/sh"),
+            vec![c(b"-c"), c(b"echo")],
+            vec![c(b"A=B")],
         );
 
         let size = packer.required_size();
@@ -274,11 +265,7 @@ mod tests {
     #[test]
     fn test_string_alignment_padding() {
         // "a" -> 2 bytes (with nul) -> should pad to 8
-        let packer = CommandInvocationPacker::new(
-            CString::new("a").unwrap(),
-            vec![CString::new("b").unwrap()],
-            vec![],
-        );
+        let packer = CommandInvocationPacker::new(c(b"a"), vec![c(b"b")], vec![]);
 
         let size = packer.required_size();
         let buffer = vec![0u8; size];
@@ -298,5 +285,30 @@ mod tests {
 
         // Check that there is at least some padding after "a\0"
         assert!(arg1_ptr >= packed.cmd_addr + 2);
+    }
+
+    #[test]
+    fn test_pack_into_multi_chunk_crope() {
+        let cmd_parts: [&[u8]; 3] = [b"/bin", b"/", b"sh"];
+        let env_parts: [&[u8]; 3] = [b"KEY", b"=", b"VAL"];
+        let packer = CommandInvocationPacker::new(
+            CRope::try_from_chunks(&cmd_parts).unwrap(),
+            vec![c(b"-c")],
+            vec![CRope::try_from_chunks(&env_parts).unwrap()],
+        );
+
+        let size = packer.required_size();
+        let buffer = vec![0u8; size];
+        let dest_addr = buffer.as_ptr() as u64;
+        let packed = packer
+            .pack_into(dest_addr, TraceeMemory::my())
+            .expect("pack_into failed");
+
+        let cmd = unsafe { std::ffi::CStr::from_ptr(packed.cmd_addr as *const _) };
+        assert_eq!(cmd.to_str().unwrap(), "/bin/sh");
+
+        let env_ptr = packed.env_table_addr as *const u64;
+        let env1 = unsafe { std::ffi::CStr::from_ptr(*env_ptr as *const _) };
+        assert_eq!(env1.to_str().unwrap(), "KEY=VAL");
     }
 }

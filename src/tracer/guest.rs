@@ -50,7 +50,7 @@
 
 use std::{
     collections::HashMap,
-    ffi::{CString, OsStr},
+    ffi::{CStr, OsStr},
     hint::black_box,
     io,
     marker::PhantomData,
@@ -66,7 +66,6 @@ use std::{
 
 use anyhow::{Context, Result, anyhow};
 use nix::errno::Errno;
-use unicat::ffi::{IntoCString, TryIntoCString};
 
 use crate::tracer::{
     bootstrap::{Bootstrap, BootstrapOptions, Mirage},
@@ -523,7 +522,7 @@ pub(crate) struct ClosurePayload {
     pub(crate) write_error_fd: i32,
     pub(crate) sync_pipe_read: i32,
     pub(crate) host_workdir: PathBuf,
-    pub(crate) name: CString,
+    pub(crate) name: String,
     pub(crate) env_fd: i32,
     pub(crate) result_fd: i32,
     /// The inherited fd numbers (Phase 12); the child validates
@@ -545,7 +544,7 @@ impl ClosurePayload {
         buf.extend_from_slice(&(workdir_bytes.len() as u32).to_le_bytes());
         buf.extend_from_slice(workdir_bytes);
 
-        let name_bytes = self.name.as_bytes_with_nul();
+        let name_bytes = self.name.as_bytes();
         buf.extend_from_slice(&(name_bytes.len() as u32).to_le_bytes());
         buf.extend_from_slice(name_bytes);
 
@@ -572,9 +571,8 @@ impl ClosurePayload {
 
         let name_len = read_u32(&data, &mut cursor)? as usize;
         let name_bytes = take(&data, &mut cursor, name_len)?;
-        let name = name_bytes[..name_bytes.len().saturating_sub(1)]
-            .try_into_cstring()
-            .map_err(|_| anyhow!("entry name contains a NUL"))?;
+        let name = String::from_utf8(name_bytes.to_vec())
+            .map_err(|_| anyhow!("entry name is not UTF-8"))?;
 
         let inherit_len = read_u32(&data, &mut cursor)? as usize;
         let mut inherit_fds = Vec::with_capacity(inherit_len);
@@ -680,12 +678,7 @@ pub(crate) fn dispatch_closure(payload: ClosurePayload) {
         let call = build_registry()
             .lock()
             .unwrap()
-            .get(
-                payload
-                    .name
-                    .to_str()
-                    .map_err(|_| anyhow!("name not UTF-8"))?,
-            )
+            .get(payload.name.as_str())
             .copied()
             .ok_or_else(|| anyhow!("no in-guest entrypoint {:?} registered", payload.name))?;
 
@@ -813,18 +806,16 @@ pub(crate) fn spawn_closure<E: GuestSerialize, R: GuestSerialize, Err: GuestSeri
     let payload_bytes = payload
         .serialize()
         .map_err(|e| anyhow!("failed to serialize the in-guest payload: {e}"))?;
-    let env_fd = create_secret_fd("mirage-guest-env")?;
+    let env_fd = create_secret_fd(c"mirage-guest-env")?;
     write_fd_all(env_fd.as_raw_fd(), &payload_bytes)?;
 
-    let result_fd = create_secret_fd("mirage-guest-result")?;
+    let result_fd = create_secret_fd(c"mirage-guest-result")?;
 
     let inherit_fds = opts.inherit_fds.clone();
     let init = match Bootstrap::new_closure(
         opts,
         crate::tracer::bootstrap::ClosureSpec {
-            name: name
-                .try_into_cstring()
-                .map_err(|_| anyhow!("entry name contains a NUL"))?,
+            name: name.to_owned(),
             env_fd: env_fd.as_raw_fd(),
             result_fd: result_fd.as_raw_fd(),
             inherit_fds,
@@ -853,7 +844,7 @@ pub(crate) fn spawn_closure<E: GuestSerialize, R: GuestSerialize, Err: GuestSeri
 /// A private file for payloads: `memfd_create` (Linux 3.17+), falling back to
 /// an unlinked temp file (portable, incl. old Android/Termux kernels). Not
 /// CLOEXEC — the child inherits these fds through posix_spawn's exec.
-fn create_secret_fd(name: &str) -> Result<OwnedFd> {
+fn create_secret_fd(name: &CStr) -> Result<OwnedFd> {
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     const SYS_MEMFD_CREATE: libc::c_long = if cfg!(target_arch = "x86_64") {
         319
@@ -863,8 +854,7 @@ fn create_secret_fd(name: &str) -> Result<OwnedFd> {
     #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     const SYS_MEMFD_CREATE: libc::c_long = -1;
 
-    let c_name = name.into_cstring(); // fixed names: no NUL possible
-    let fd = unsafe { libc::syscall(SYS_MEMFD_CREATE, c_name.as_ptr(), 0) };
+    let fd = unsafe { libc::syscall(SYS_MEMFD_CREATE, name.as_ptr(), 0) };
     if fd >= 0 {
         // SAFETY: fresh fd from the kernel, exclusively ours.
         return Ok(unsafe { OwnedFd::from_raw_fd(fd as RawFd) });
@@ -1022,7 +1012,7 @@ mod tests {
     /// The payload fds (memfd, with a temp-file fallback) round-trip bytes.
     #[test]
     fn test_secret_fd_roundtrip() {
-        let fd = create_secret_fd("mirage-vfs-test").unwrap();
+        let fd = create_secret_fd(c"mirage-vfs-test").unwrap();
         write_fd_all(fd.as_raw_fd(), b"payload").unwrap();
         unsafe { libc::lseek(fd.as_raw_fd(), 0, libc::SEEK_SET) };
         let data = read_fd_to_end(fd.as_raw_fd()).unwrap();

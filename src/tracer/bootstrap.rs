@@ -34,8 +34,9 @@ use tracing::{debug, info, warn};
 use linux::ptrace::{WaitStatus, resume_cont, seize, waitpid};
 
 use unicat::{
-    ffi::{CStringResultExt, IntoCString, TryIntoCString, TryIntoCStrings},
-    trunc::{JoinTruncate, Truncate},
+    CRope,
+    ffi::{CStringResultExt, TryIntoCString, TryToCRope},
+    trunc::Truncate,
 };
 use util::interp::read_elf_interp;
 
@@ -107,13 +108,15 @@ impl Display for StartupStage {
 /// environment in and the serialized `Result<R, String>` out.
 #[derive(Debug)]
 pub struct ClosureSpec {
-    pub name: CString,
+    pub name: String,
     pub env_fd: i32,
     pub result_fd: i32,
     /// Fds inherited into the guest (Phase 12); their numbers are validated
     /// child-side by `InheritedFd` against this list.
     pub inherit_fds: Vec<i32>,
 }
+
+pub type EnvEntry = (OsString, OsString);
 
 #[derive(Debug)]
 pub struct BootstrapInit {
@@ -122,9 +125,9 @@ pub struct BootstrapInit {
     pub host_workdir: PathBuf,
     pub guest_workdir: PathBuf,
     pub guest_exe_path: PathBuf,
-    pub c_host_cmd: CString,
-    pub argv: Vec<CString>,
-    pub envp: Vec<CString>,
+    pub host_cmd: OsString,
+    pub argv: Vec<OsString>,
+    pub envp: Vec<EnvEntry>,
     pub stdin: Stdio,
     pub stdout: Stdio,
     pub stderr: Stdio,
@@ -1223,7 +1226,7 @@ impl Bootstrap {
             inherit_fds,
         } = opts;
         Self::validate_identity_names(&identity)?;
-        let (c_cmd, c_argv, c_envp) = Self::build_execv_arguments(
+        let (cmd, argv, envp) = Self::build_execv_arguments(
             cmd,
             args,
             keep_env,
@@ -1267,15 +1270,9 @@ impl Bootstrap {
             );
         }
 
-        let guest_bin_path = c_cmd.clone();
         let resolved_bin = vfs
-            .resolve(
-                Path::new(OsStr::from_bytes(guest_bin_path.as_bytes())),
-                Intent::Read,
-                Links::Follow,
-                &guest_workdir,
-            )
-            .with_context(|| format!("Failed to resolve command {:?}", guest_bin_path))?;
+            .resolve(Path::new(&cmd), Intent::Read, Links::Follow, &guest_workdir)
+            .with_context(|| format!("Failed to resolve command {:?}", cmd))?;
         let host_bin_path = &resolved_bin.host_path;
         let guest_exe_path = resolved_bin.guest_path.clone();
 
@@ -1283,7 +1280,7 @@ impl Bootstrap {
         // (e.g. musl ld inside an Alpine rootfs), we must execve the
         // interpreter directly — the kernel resolves the interpreter
         // path before ptrace can virtualize it.
-        let (c_host_cmd, argv) = if let Some(interp_guest) = read_elf_interp(host_bin_path)? {
+        let (host_cmd, argv) = if let Some(interp_guest) = read_elf_interp(host_bin_path)? {
             let resolved_interp = vfs.resolve(
                 Path::new(&interp_guest),
                 Intent::Read,
@@ -1302,20 +1299,22 @@ impl Bootstrap {
                     // opens this, but its open is traced and VFS-resolved, so
                     // it must be a guest path that maps through mounts), rest
                     // unchanged (guest paths).
-                    let c_interp = ir.host_path.as_path().try_into_cstring().nix()?;
-                    let interp_name: CString = interp_guest.clone().try_into_cstring().nix()?;
-                    let mut new_argv = vec![interp_name, guest_bin_path.clone()];
-                    new_argv.extend(c_argv.into_iter().skip(1));
-                    (c_interp, new_argv)
+                    ir.host_path.try_to_crope().nix()?;
+                    interp_guest.try_to_crope().nix()?;
+                    let mut new_argv = Vec::with_capacity(argv.len() + 1);
+                    new_argv.push(interp_guest);
+                    new_argv.push(cmd);
+                    new_argv.extend(argv.into_iter().skip(1));
+                    (ir.host_path.clone().into_os_string(), new_argv)
                 }
                 _ => {
-                    let c_bin = host_bin_path.as_path().try_into_cstring().nix()?;
-                    (c_bin, c_argv)
+                    host_bin_path.try_to_crope().nix()?;
+                    (host_bin_path.clone().into_os_string(), argv)
                 }
             }
         } else {
-            let c_bin = host_bin_path.as_path().try_into_cstring().nix()?;
-            (c_bin, c_argv)
+            host_bin_path.try_to_crope().nix()?;
+            (host_bin_path.clone().into_os_string(), argv)
         };
 
         Ok(Bootstrap::Init(BootstrapInit {
@@ -1324,9 +1323,9 @@ impl Bootstrap {
             host_workdir,
             guest_workdir,
             guest_exe_path,
-            c_host_cmd,
+            host_cmd,
             argv,
-            envp: c_envp,
+            envp,
             stdin,
             stdout,
             stderr,
@@ -1377,13 +1376,15 @@ impl Bootstrap {
         env_vars: Vec<OsString>,
         host_env: HashMap<OsString, OsString>,
         hostname: &OsStr,
-    ) -> Result<(CString, Vec<CString>, Vec<CString>), anyhow::Error> {
-        let c_cmd = cmd.clone().try_into_cstring().nix()?;
+    ) -> Result<(OsString, Vec<OsString>, Vec<EnvEntry>)> {
+        cmd.try_to_crope().nix()?;
+        for arg in &args {
+            arg.try_to_crope().nix()?;
+        }
 
         let mut full_argv = Vec::with_capacity(1 + args.len());
         full_argv.push(cmd.clone());
         full_argv.extend(args);
-        let c_argv: Vec<CString> = full_argv.try_into_cstrings().nix()?;
 
         let mut env_map: HashMap<OsString, OsString> = if keep_env {
             host_env.clone()
@@ -1426,19 +1427,67 @@ impl Bootstrap {
             }
         }
 
-        let c_envp: Vec<CString> = env_map
-            .iter()
-            .map(|(k, v)| {
-                let mut entry = k.clone();
-                entry.push("=");
-                entry.push(v);
-                entry
-            })
-            .try_into_cstrings()
-            .nix()?;
+        let mut envp = Vec::with_capacity(env_map.len());
+        for (k, v) in env_map {
+            let parts: [&[u8]; 3] = [k.as_bytes(), b"=", v.as_bytes()];
+            CRope::try_from_chunks(&parts).nix()?;
+            envp.push((k, v));
+        }
 
-        Ok((c_cmd, c_argv, c_envp))
+        Ok((cmd, full_argv, envp))
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn serialize_trampoline_payload(
+    write_error_fd: libc::c_int,
+    sync_pipe_read: libc::c_int,
+    seccomp: bool,
+    host_workdir: &Path,
+    host_cmd: &OsStr,
+    argv: &[OsString],
+    envp: &[EnvEntry],
+) -> Vec<u8> {
+    let mut buf = Vec::new();
+    buf.extend_from_slice(&write_error_fd.to_le_bytes());
+    buf.extend_from_slice(&sync_pipe_read.to_le_bytes());
+    buf.push(seccomp as u8);
+
+    let workdir_bytes = host_workdir.as_os_str().as_bytes();
+    buf.extend_from_slice(&(workdir_bytes.len() as u32).to_le_bytes());
+    buf.extend_from_slice(workdir_bytes);
+
+    let cmd_crope = host_cmd
+        .try_to_crope()
+        .expect("host_cmd validated in Bootstrap::new");
+    buf.extend_from_slice(&(cmd_crope.len() as u32).to_le_bytes());
+    for chunk in cmd_crope.chunks() {
+        buf.extend_from_slice(chunk);
+    }
+
+    buf.extend_from_slice(&(argv.len() as u32).to_le_bytes());
+    for arg in argv {
+        let arg_crope = arg
+            .try_to_crope()
+            .expect("argv validated in build_execv_arguments");
+        buf.extend_from_slice(&(arg_crope.len() as u32).to_le_bytes());
+        for chunk in arg_crope.chunks() {
+            buf.extend_from_slice(chunk);
+        }
+    }
+
+    buf.extend_from_slice(&(envp.len() as u32).to_le_bytes());
+    for (k, v) in envp {
+        let parts: [&[u8]; 3] = [k.as_bytes(), b"=", v.as_bytes()];
+        let entry =
+            CRope::try_from_chunks(&parts).expect("envp validated in build_execv_arguments");
+        buf.extend_from_slice(&(entry.len() as u32).to_le_bytes());
+        for chunk in entry.chunks() {
+            buf.extend_from_slice(chunk);
+        }
+    }
+
+    buf
 }
 
 struct TrampolinePayload {
@@ -1452,37 +1501,6 @@ struct TrampolinePayload {
 }
 
 impl TrampolinePayload {
-    fn serialize(&self) -> Vec<u8> {
-        let mut buf = Vec::new();
-        buf.extend_from_slice(&self.write_error_fd.to_le_bytes());
-        buf.extend_from_slice(&self.sync_pipe_read.to_le_bytes());
-        buf.push(self.seccomp as u8);
-
-        let workdir_bytes = self.host_workdir.as_os_str().as_bytes();
-        buf.extend_from_slice(&(workdir_bytes.len() as u32).to_le_bytes());
-        buf.extend_from_slice(workdir_bytes);
-
-        let cmd_bytes = self.host_cmd.as_bytes_with_nul();
-        buf.extend_from_slice(&(cmd_bytes.len() as u32).to_le_bytes());
-        buf.extend_from_slice(cmd_bytes);
-
-        buf.extend_from_slice(&(self.argv.len() as u32).to_le_bytes());
-        for arg in &self.argv {
-            let b = arg.as_bytes_with_nul();
-            buf.extend_from_slice(&(b.len() as u32).to_le_bytes());
-            buf.extend_from_slice(b);
-        }
-
-        buf.extend_from_slice(&(self.envp.len() as u32).to_le_bytes());
-        for env in &self.envp {
-            let b = env.as_bytes_with_nul();
-            buf.extend_from_slice(&(b.len() as u32).to_le_bytes());
-            buf.extend_from_slice(b);
-        }
-
-        buf
-    }
-
     fn read_from_fd(fd: libc::c_int) -> Result<Self> {
         let mut data = Vec::new();
         let mut chunk = [0u8; 4096];
@@ -1719,19 +1737,27 @@ impl BootstrapInit {
         let (sync_pipe_read, sync_pipe_write) = Self::create_pipe(libc::O_CLOEXEC)?;
         let (payload_read, payload_write) = Self::create_pipe(libc::O_CLOEXEC)?;
 
-        let env_preview = self
-            .envp
-            .iter()
-            .map(|cstring| {
-                cstring
-                    .to_str()
-                    .unwrap_or_else(|e| panic!("Invalid UTF-8 in: {cstring:?}: {e}"))
-            })
-            .join_enforce(" ", &Truncate::at(200));
+        let mut env_buf = Truncate::at(200).new_buffer();
+        for (i, (k, v)) in self.envp.iter().enumerate() {
+            let k = k
+                .to_str()
+                .unwrap_or_else(|| panic!("Invalid UTF-8 in env key: {k:?}"));
+            let v = v
+                .to_str()
+                .unwrap_or_else(|| panic!("Invalid UTF-8 in env value: {v:?}"));
+            if i > 0 && env_buf.append(" ").is_break()
+                || env_buf.append(k).is_break()
+                || env_buf.append("=").is_break()
+                || env_buf.append(v).is_break()
+            {
+                break;
+            }
+        }
+        let env_preview = env_buf.into_string();
 
         info!(
             host_workdir = ?self.host_workdir,
-            host_cmd = ?self.c_host_cmd,
+            host_cmd = ?self.host_cmd,
             argv = ?self.argv,
             env_preview,
             "Spawning command under tracing hypervisor via posix_spawn",
@@ -1752,21 +1778,18 @@ impl BootstrapInit {
                 inherit_fds: closure.inherit_fds.clone(),
                 seccomp,
             };
-            (
-                payload.serialize(),
-                "__mirage_guest_closure__".into_cstring(),
-            )
+            (payload.serialize(), c"__mirage_guest_closure__")
         } else {
-            let payload = TrampolinePayload {
+            let bytes = serialize_trampoline_payload(
                 write_error_fd,
                 sync_pipe_read,
-                host_workdir: self.host_workdir,
-                host_cmd: self.c_host_cmd,
-                argv: self.argv,
-                envp: self.envp,
                 seccomp,
-            };
-            (payload.serialize(), "__mirage_trampoline__".into_cstring())
+                &self.host_workdir,
+                &self.host_cmd,
+                &self.argv,
+                &self.envp,
+            );
+            (bytes, c"__mirage_trampoline__")
         };
         unsafe {
             let mut written = 0;
@@ -1790,7 +1813,7 @@ impl BootstrapInit {
         let current_exe = env::current_exe().context("Failed to locate current_exe")?;
         let c_exe = current_exe.as_path().try_into_cstring().nix()?;
 
-        let arg0 = "mirage-trampoline".into_cstring();
+        let arg0 = c"mirage-trampoline";
         let arg2 = payload_read.to_string().try_into_cstring().nix()?;
 
         let argv = [
@@ -2073,13 +2096,14 @@ impl Bootstrap {
         }
 
         let current_exe = env::current_exe().context("Failed to locate current_exe")?;
-        let c_host_cmd = current_exe.as_path().try_into_cstring().nix()?;
-        let argv = vec![current_exe.clone().try_into_cstring().nix()?];
+        current_exe.try_to_crope().nix()?;
+        let host_cmd = current_exe.clone().into_os_string();
+        let argv = vec![host_cmd.clone()];
 
         // The entry runs in the embedder's binary: inherit the full
         // environment (plus any explicit env_vars).
-        let (_, _, c_envp) = Self::build_execv_arguments(
-            current_exe.clone().into_os_string(),
+        let (_, _, envp) = Self::build_execv_arguments(
+            host_cmd.clone(),
             Vec::new(),
             true,
             env_vars,
@@ -2093,9 +2117,9 @@ impl Bootstrap {
             host_workdir,
             guest_workdir,
             guest_exe_path: current_exe,
-            c_host_cmd,
+            host_cmd,
             argv,
-            envp: c_envp,
+            envp,
             stdin,
             stdout,
             stderr,
@@ -2656,22 +2680,13 @@ mod tests {
     #[cfg(target_arch = "x86_64")]
     use nix::unistd::{ForkResult, fork};
 
-    use std::ffi::CStr;
     #[cfg(target_arch = "x86_64")]
     use std::{thread, time::Duration};
 
-    fn parse_envp(envp: &[CString]) -> Vec<(&str, &str)> {
+    fn env_map(envp: &[EnvEntry]) -> HashMap<&str, &str> {
         envp.iter()
-            .map(|cs| {
-                let s = CStr::to_str(cs).unwrap();
-                let (k, v) = s.split_once('=').unwrap();
-                (k, v)
-            })
+            .map(|(k, v)| (k.to_str().unwrap(), v.to_str().unwrap()))
             .collect()
-    }
-
-    fn env_map(envp: &[CString]) -> HashMap<&str, &str> {
-        parse_envp(envp).into_iter().collect()
     }
 
     /// The default virtual host name, as `build_execv_arguments` expects it.
@@ -3046,7 +3061,7 @@ mod tests {
     #[test]
     fn test_argv_preserved() {
         let host_env = std::env::vars_os().collect();
-        let (c_cmd, c_argv, _) = Bootstrap::build_execv_arguments(
+        let (cmd, argv, _) = Bootstrap::build_execv_arguments(
             "mycmd".into(),
             vec!["--flag".into(), "arg1".into()],
             false,
@@ -3055,8 +3070,8 @@ mod tests {
             default_hostname(),
         )
         .unwrap();
-        assert_eq!(CStr::to_str(&c_cmd).unwrap(), "mycmd");
-        let args: Vec<&str> = c_argv.iter().map(|cs| CStr::to_str(cs).unwrap()).collect();
+        assert_eq!(cmd, OsStr::new("mycmd"));
+        let args: Vec<&str> = argv.iter().map(|s| s.to_str().unwrap()).collect();
         assert_eq!(args, vec!["mycmd", "--flag", "arg1"]);
     }
 

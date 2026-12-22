@@ -6,6 +6,22 @@ pub const TB: usize = 1024 * GB;
 /// The size of a native pointer/word (8 bytes on 64-bit systems).
 pub const WORD_SIZE: usize = 8;
 
+const ZERO_WORD: [u8; WORD_SIZE] = [0; WORD_SIZE];
+
+/// Zero bytes needed to pad `len` up to the next `WORD_SIZE` boundary (`0..WORD_SIZE`).
+pub fn word_padding(len: usize) -> &'static [u8] {
+    let rem = len & (WORD_SIZE - 1);
+    let pad = if rem == 0 { 0 } else { WORD_SIZE - rem };
+    &ZERO_WORD[..pad]
+}
+
+/// Trailing `\0` plus zero padding to reach the next `WORD_SIZE` boundary (`1..=WORD_SIZE`).
+pub fn c_word_padding(body_len: usize) -> &'static [u8] {
+    let rem = (body_len + 1) & (WORD_SIZE - 1);
+    let pad = if rem == 0 { 0 } else { WORD_SIZE - rem };
+    &ZERO_WORD[..1 + pad]
+}
+
 /// The required alignment for the Stack Pointer (SP).
 /// aarch64 requires 16-byte alignment for SP.
 #[cfg(target_arch = "aarch64")]
@@ -77,5 +93,27 @@ mod tests {
         assert_eq!(MB, 1024 * 1024);
         assert_eq!(4 * KB, 4096);
         assert_eq!(128 * KB, 131072);
+    }
+
+    // --- word_padding / c_word_padding ---
+
+    #[test]
+    fn test_word_padding() {
+        for len in 0..=24 {
+            let pad = word_padding(len);
+            assert!(pad.iter().all(|&b| b == 0));
+            assert!(pad.len() < WORD_SIZE);
+            assert_eq!(len + pad.len(), word_align(len));
+        }
+    }
+
+    #[test]
+    fn test_c_word_padding() {
+        for body_len in 0..=24 {
+            let pad = c_word_padding(body_len);
+            assert!(pad.iter().all(|&b| b == 0));
+            assert!((1..=WORD_SIZE).contains(&pad.len()));
+            assert_eq!(body_len + pad.len(), word_align(body_len + 1));
+        }
     }
 }

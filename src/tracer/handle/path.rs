@@ -12,7 +12,7 @@ use anyhow::{Result, anyhow, bail};
 use nix::errno::Errno;
 use tracing::{Level, debug, info, warn};
 
-use unicat::ffi::{CStringResultExt, TryToCString};
+use unicat::ffi::{CStringResultExt, TryToCRope, TryToCString};
 use util::err::IntoNixErrno;
 
 use crate::{
@@ -373,12 +373,11 @@ fn auto_resolve_path_arg(
         let is_virtualized = resolved.is_mount_transformed;
 
         if is_virtualized || resolved.host_path != original_path {
-            let cstr = resolved.host_path.try_to_cstring().nix()?;
+            let crope = resolved.host_path.try_to_crope().nix()?;
 
-            let allocation =
-                super::scratch::allocate_scratch_memory(thread, syscall, cstr.count_bytes() + 1)?;
+            let allocation = super::scratch::allocate_scratch_memory(thread, syscall, crope.len())?;
 
-            thread.tracee.memory.write_cstring(&allocation, &cstr)?;
+            thread.tracee.memory.write_rope(&allocation, crope)?;
 
             let regs = thread.tracee.registers.load::<EntryStop>()?;
             regs.with(|r| r.syscall.args[path_idx] = *allocation)?;

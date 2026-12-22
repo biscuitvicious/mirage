@@ -3,7 +3,7 @@ use std::ops::ControlFlow;
 use anyhow::Result;
 use nix::errno::Errno;
 
-use unicat::ffi::{CStringResultExt, TryToCString};
+use unicat::ffi::{CStringResultExt, TryToCRope};
 
 use crate::tracee::registers::ExitStop;
 
@@ -21,8 +21,8 @@ pub fn try_getcwd_rewrite(
     let max_size = syscall.args[1];
 
     let guest_path = thread.env.lock().cwd.clone();
-    let cstr = guest_path.try_to_cstring().nix()?;
-    let required_size = (cstr.count_bytes() + 1) as u64;
+    let crope = guest_path.try_to_crope().nix()?;
+    let required_size = crope.len() as u64;
 
     let regs = thread.tracee.registers.load::<ExitStop>()?;
 
@@ -32,7 +32,7 @@ pub fn try_getcwd_rewrite(
         return Ok(ControlFlow::Break(()));
     }
 
-    thread.tracee.memory.write_cstring(buf_addr, &cstr)?;
+    thread.tracee.memory.write_rope(buf_addr, crope)?;
 
     regs.with(|r| r.result = Ok(required_size))?;
     Ok(ControlFlow::Break(()))

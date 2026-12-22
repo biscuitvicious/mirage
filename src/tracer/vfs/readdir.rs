@@ -7,7 +7,7 @@ use std::{
 };
 use tracing::{debug, error};
 
-use unicat::ffi::{CStringResultExt, TryToCString};
+use unicat::ffi::{CStringResultExt, TryToCRope};
 use util::mem::word_align;
 
 use super::{DirEntry, Intent, Links, ReaddirSession, ReaddirSessionKey, VFS};
@@ -277,9 +277,9 @@ impl VFS {
                 // reconcile changes that happened after the directory was opened.
                 // This matches the semantics of readdir on any filesystem.
 
-                let name_bytes = entry.name.try_to_cstring().io()?.into_bytes_with_nul();
+                let name_crope = entry.name.try_to_crope().io()?;
 
-                let raw_reclen = 8 + 8 + 2 + 1 + name_bytes.len();
+                let raw_reclen = 8 + 8 + 2 + 1 + name_crope.len();
                 let reclen = word_align(raw_reclen);
 
                 if (buf.len() + reclen) as u64 <= max_bytes {
@@ -295,7 +295,9 @@ impl VFS {
                     buf.extend_from_slice(&session.current_offset.to_ne_bytes()); // d_off
                     buf.extend_from_slice(&(reclen as u16).to_ne_bytes()); // d_reclen
                     buf.push(entry.d_type); // d_type
-                    buf.extend_from_slice(&name_bytes); // d_name
+                    for chunk in name_crope.chunks() {
+                        buf.extend_from_slice(chunk); // d_name (includes trailing '\0')
+                    }
 
                     let current_len = buf.len();
                     buf.resize(word_align(current_len), 0);

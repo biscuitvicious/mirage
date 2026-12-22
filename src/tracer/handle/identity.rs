@@ -1,11 +1,12 @@
 use std::{
-    ffi::{CString, OsStr, OsString},
+    ffi::{OsStr, OsString},
     os::unix::ffi::{OsStrExt, OsStringExt},
 };
 
 use anyhow::{Context, Result, bail};
 use nix::errno::Errno;
 use tracing::{info, trace};
+use unicat::ffi::TryToCRope;
 
 use crate::{
     config::MAX_UTS_NAME_LEN,
@@ -340,19 +341,19 @@ fn write_uts_field(
     // The value is validated where it enters tracer state (CLI parser,
     // `Mirage` setters, `Bootstrap::new`); a NUL byte here is an unreachable
     // invariant violation, so bail cleanly rather than panicking.
-    let Ok(c_value) = CString::new(value.as_bytes()) else {
+    let Ok(c_value) = value.try_to_crope() else {
         bail!(
             "UNAME: virtual UTS name ('{}') contains an interior NUL byte",
             value.to_string_lossy(),
         );
     };
 
-    // The name is already a `CString`, so the write carries its NUL terminator;
-    // the field's remaining bytes are left as the kernel wrote them.
+    // `CRope` carries its trailing NUL terminator; the field's remaining bytes
+    // are left as the kernel wrote them.
     thread
         .tracee
         .memory
-        .write_cstring(addr, c_value)
+        .write_rope(addr, c_value)
         .with_context(|| format!("UNAME: Failed to write UTS field at {:#x}", addr))?;
 
     Ok(())
