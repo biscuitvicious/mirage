@@ -6,6 +6,7 @@ pub mod mode;
 pub mod mount;
 pub mod overlay;
 pub mod overlay_layers;
+pub mod readdir;
 pub mod resurrection;
 pub mod security;
 pub mod snapshot;

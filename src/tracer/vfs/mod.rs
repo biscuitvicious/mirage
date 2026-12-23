@@ -152,7 +152,6 @@ pub struct DirEntry {
 pub struct ReaddirSession {
     pub entries: Vec<DirEntry>,
     pub cursor: usize,
-    pub current_offset: u64,
     pub is_exhausted: bool,
     pub is_populated: bool,
     pub guest_path: PathBuf,

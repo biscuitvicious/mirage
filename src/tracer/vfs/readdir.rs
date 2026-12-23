@@ -1,14 +1,15 @@
 use std::{
     collections::HashMap,
     ffi::OsString,
-    io,
+    io, mem,
     os::unix::{ffi::OsStrExt, fs::MetadataExt},
     path::Path,
 };
 use tracing::{debug, error};
 
-use unicat::ffi::{CStringResultExt, TryToCRope};
-use util::mem::word_align;
+use util::mem::c_word_align;
+
+use crate::registry::ffi::dirent64_header;
 
 use super::{DirEntry, Intent, Links, ReaddirSession, ReaddirSessionKey, VFS};
 
@@ -179,7 +180,6 @@ impl VFS {
             ReaddirSession {
                 entries: Vec::new(),
                 cursor: 0,
-                current_offset: 0,
                 is_exhausted: false,
                 is_populated: false,
                 guest_path: guest_path.to_path_buf(),
@@ -206,25 +206,114 @@ impl VFS {
         key: ReaddirSessionKey,
         max_bytes: u64,
     ) -> io::Result<(Vec<u8>, bool)> {
+        self.ensure_session_populated(key)?;
+
+        let Some((count, buf)) = self.fill_readdir_buffer(key, max_bytes) else {
+            return Ok((Vec::new(), true));
+        };
+
+        let mut sessions = self.readdir_sessions.borrow_mut();
+        let Some(session) = sessions.get_mut(&key) else {
+            return Ok((Vec::new(), true));
+        };
+
+        if count == 0 && session.cursor < session.entries.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Buffer too small",
+            ));
+        }
+
+        session.cursor += count;
+        if session.cursor >= session.entries.len() {
+            session.is_exhausted = true;
+        }
+
+        debug!(
+            tgid = key.tgid,
+            fd = key.fd,
+            returned_entries = count,
+            total_entries = session.entries.len(),
+            cursor = session.cursor,
+            buf_size = buf.len(),
+            is_exhausted = session.is_exhausted,
+            "read_readdir_session result"
+        );
+
+        let is_empty = buf.is_empty();
+        Ok((buf, is_empty && session.is_exhausted))
+    }
+
+    fn fill_readdir_buffer(
+        &self,
+        key: ReaddirSessionKey,
+        max_bytes: u64,
+    ) -> Option<(usize, Vec<u8>)> {
+        let sessions = self.readdir_sessions.borrow();
+        let session = sessions.get(&key).filter(|s| !s.is_exhausted)?;
+
+        // Directory entries are a snapshot at open time - we don't filter or
+        // reconcile changes that happened after the directory was opened.
+        // This matches the semantics of readdir on any filesystem.
+
+        let fitting_entries = || {
+            session.entries[session.cursor..]
+                .iter()
+                .scan(0u64, |total, entry| {
+                    let size =
+                        c_word_align(mem::size_of::<dirent64_header>() + entry.name.len()) as u64;
+
+                    if *total + size > max_bytes {
+                        return None;
+                    }
+
+                    *total += size;
+
+                    Some((size, entry))
+                })
+        };
+
+        let mut count = 0;
+        let mut buf = Vec::with_capacity(fitting_entries().map(|(size, _)| size as usize).sum());
+        for (size, entry) in fitting_entries() {
+            let header = dirent64_header {
+                d_ino: entry.guest_ino,
+                d_off: (session.cursor + count + 1) as i64,
+                d_reclen: size as u16,
+                d_type: entry.d_type,
+            };
+
+            buf.extend_from_slice(header.as_bytes());
+            buf.extend_from_slice(entry.name.as_bytes());
+            buf.resize(c_word_align(buf.len()), 0);
+
+            count += 1;
+        }
+
+        Some((count, buf))
+    }
+
+    fn ensure_session_populated(&self, key: ReaddirSessionKey) -> io::Result<()> {
         let needs_population;
         let guest_path;
         let session_cwd;
         {
-            let mut sessions = self.readdir_sessions.borrow_mut();
-            if let Some(session) = sessions.get_mut(&key) {
-                if session.is_exhausted {
-                    return Ok((Vec::new(), true));
-                }
-                needs_population = !session.is_populated;
-                guest_path = if needs_population {
-                    Some(session.guest_path.clone())
-                } else {
-                    None
-                };
-                session_cwd = session.cwd.clone();
-            } else {
-                return Ok((Vec::new(), true));
+            let sessions = self.readdir_sessions.borrow();
+            let Some(session) = sessions.get(&key) else {
+                return Ok(());
+            };
+
+            if session.is_exhausted {
+                return Ok(());
             }
+
+            needs_population = !session.is_populated;
+            guest_path = if needs_population {
+                Some(session.guest_path.clone())
+            } else {
+                None
+            };
+            session_cwd = session.cwd.clone();
         }
 
         if needs_population && let Some(path) = guest_path {
@@ -238,6 +327,7 @@ impl VFS {
                 );
                 e
             })?;
+
             debug!(
                 tgid = key.tgid,
                 fd = key.fd,
@@ -245,6 +335,7 @@ impl VFS {
                 entry_count = entries.len(),
                 "Lazily populating readdir session (entries fresh at read time)"
             );
+
             let mut sessions = self.readdir_sessions.borrow_mut();
             if let Some(session) = sessions.get_mut(&key) {
                 session.entries = entries;
@@ -252,75 +343,7 @@ impl VFS {
             }
         }
 
-        let mut sessions = self.readdir_sessions.borrow_mut();
-        if let Some(session) = sessions.get_mut(&key) {
-            if session.is_exhausted {
-                return Ok((Vec::new(), true));
-            }
-            let mut buf = Vec::new();
-            let mut consumed = 0;
-
-            for entry in session.entries.iter().skip(session.cursor) {
-                // Directory entries are a snapshot at open time - we don't filter or
-                // reconcile changes that happened after the directory was opened.
-                // This matches the semantics of readdir on any filesystem.
-
-                let name_crope = entry.name.try_to_crope().io()?;
-
-                let raw_reclen = 8 + 8 + 2 + 1 + name_crope.len();
-                let reclen = word_align(raw_reclen);
-
-                if (buf.len() + reclen) as u64 <= max_bytes {
-                    let guest_ino = entry.guest_ino;
-
-                    // Linux dirent64 layout:
-                    // u64 d_ino
-                    // u64 d_off
-                    // u16 d_reclen
-                    // u8  d_type
-                    // char d_name[]
-                    buf.extend_from_slice(&guest_ino.to_ne_bytes()); // d_ino
-                    buf.extend_from_slice(&session.current_offset.to_ne_bytes()); // d_off
-                    buf.extend_from_slice(&(reclen as u16).to_ne_bytes()); // d_reclen
-                    buf.push(entry.d_type); // d_type
-                    for chunk in name_crope.chunks() {
-                        buf.extend_from_slice(chunk); // d_name (includes trailing '\0')
-                    }
-
-                    let current_len = buf.len();
-                    buf.resize(word_align(current_len), 0);
-
-                    consumed += 1;
-                } else {
-                    if buf.is_empty() {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidInput,
-                            "Buffer too small",
-                        ));
-                    }
-                    break;
-                }
-            }
-
-            session.cursor += consumed;
-            if session.cursor >= session.entries.len() {
-                session.is_exhausted = true;
-            }
-            let is_empty = buf.is_empty();
-            debug!(
-                tgid = key.tgid,
-                fd = key.fd,
-                returned_entries = consumed,
-                total_entries = session.entries.len(),
-                cursor = session.cursor,
-                buf_size = buf.len(),
-                is_exhausted = session.is_exhausted,
-                "read_readdir_session result"
-            );
-            Ok((buf, is_empty && session.is_exhausted))
-        } else {
-            Ok((Vec::new(), true))
-        }
+        Ok(())
     }
 
     pub fn close_readdir_session(&self, key: ReaddirSessionKey) {

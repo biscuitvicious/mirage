@@ -97,3 +97,56 @@ impl stat {
         unsafe { slice::from_raw_parts(self as *const Self as *const u8, mem::size_of::<Self>()) }
     }
 }
+
+/// Fixed 19-byte header of Linux's variable-length `struct linux_dirent64`
+/// (followed immediately by the NUL-terminated `d_name` bytes and padding to
+/// an 8-byte boundary).
+#[repr(C, packed)]
+#[derive(Debug, Default, Copy, Clone, PartialEq, Eq)]
+pub struct dirent64_header {
+    pub d_ino: u64,
+    pub d_off: i64,
+    pub d_reclen: u16,
+    pub d_type: u8,
+}
+
+const _: () = assert!(mem::size_of::<dirent64_header>() == 19);
+
+impl dirent64_header {
+    pub fn as_bytes(&self) -> &[u8] {
+        unsafe { slice::from_raw_parts(self as *const Self as *const u8, mem::size_of::<Self>()) }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_dirent64_header_layout_and_bytes() {
+        assert_eq!(mem::size_of::<dirent64_header>(), 19);
+        assert_eq!(mem::offset_of!(dirent64_header, d_ino), 0);
+        assert_eq!(mem::offset_of!(dirent64_header, d_off), 8);
+        assert_eq!(mem::offset_of!(dirent64_header, d_reclen), 16);
+        assert_eq!(mem::offset_of!(dirent64_header, d_type), 18);
+
+        let d_ino: u64 = 0x0102_0304_0506_0708;
+        let d_off: i64 = 0x1112_1314_1516_1718;
+        let d_reclen: u16 = 0x2122;
+        let d_type: u8 = 0x31;
+
+        let header = dirent64_header {
+            d_ino,
+            d_off,
+            d_reclen,
+            d_type,
+        };
+
+        let bytes = header.as_bytes();
+        assert_eq!(bytes.len(), 19);
+        assert_eq!(&bytes[0..8], &d_ino.to_ne_bytes());
+        assert_eq!(&bytes[8..16], &d_off.to_ne_bytes());
+        assert_eq!(&bytes[16..18], &d_reclen.to_ne_bytes());
+        assert_eq!(bytes[18], d_type);
+    }
+}
