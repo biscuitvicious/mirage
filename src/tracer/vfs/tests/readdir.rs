@@ -73,17 +73,9 @@ fn make_entry(name: &str, guest_ino: u64, d_type: u8) -> DirEntry {
 }
 
 fn insert_populated_session(vfs: &VFS, key: ReaddirSessionKey, entries: Vec<DirEntry>) {
-    vfs.readdir_sessions.borrow_mut().insert(
-        key,
-        ReaddirSession {
-            entries,
-            cursor: 0,
-            is_exhausted: false,
-            is_populated: true,
-            guest_path: PathBuf::from("/work"),
-            cwd: PathBuf::from("/"),
-        },
-    );
+    vfs.readdir_sessions
+        .borrow_mut()
+        .insert(key, ReaddirSession::Populated { entries, cursor: 0 });
 }
 
 #[test]
@@ -164,7 +156,18 @@ fn test_readdir_session_chunked_pagination_and_eof() -> io::Result<()> {
         let parsed = parse_dirent64_buf(&buf);
         chunk_sizes.push(parsed.len());
         collected.extend(parsed);
+        if collected.len() < entries.len() {
+            assert!(matches!(
+                vfs.readdir_sessions.borrow().get(&key),
+                Some(ReaddirSession::Populated { .. })
+            ));
+        }
     }
+
+    assert!(matches!(
+        vfs.readdir_sessions.borrow().get(&key),
+        Some(ReaddirSession::Exhausted)
+    ));
 
     assert_eq!(chunk_sizes, vec![2, 1, 1, 1]);
     assert_eq!(collected.len(), entries.len());
@@ -199,14 +202,19 @@ fn test_readdir_session_exact_fit_and_one_byte_short() -> io::Result<()> {
 
     {
         let sessions = vfs.readdir_sessions.borrow();
-        let session = sessions.get(&key).unwrap();
-        assert_eq!(session.cursor, 0);
-        assert!(!session.is_exhausted);
+        assert!(matches!(
+            sessions.get(&key),
+            Some(ReaddirSession::Populated { cursor: 0, .. })
+        ));
     }
 
     let (buf, eof) = vfs.read_readdir_session(key, exact_size as u64)?;
     assert!(!eof);
     assert_eq!(buf.len(), exact_size);
+    assert!(matches!(
+        vfs.readdir_sessions.borrow().get(&key),
+        Some(ReaddirSession::Exhausted)
+    ));
 
     let parsed = parse_dirent64_buf(&buf);
     assert_eq!(parsed.len(), 1);
@@ -231,7 +239,10 @@ fn test_readdir_session_empty_entries_returns_eof_not_einval() -> io::Result<()>
     assert!(eof);
 
     let sessions = vfs.readdir_sessions.borrow();
-    assert!(sessions.get(&key).unwrap().is_exhausted);
+    assert!(matches!(
+        sessions.get(&key),
+        Some(ReaddirSession::Exhausted)
+    ));
 
     Ok(())
 }
@@ -262,13 +273,10 @@ fn test_readdir_session_lazy_population_and_snapshot() -> io::Result<()> {
 
     let key = ReaddirSessionKey { tgid: 14, fd: 7 };
     vfs.open_readdir_session(key, Path::new("/work"), Path::new("/"))?;
-    assert!(
-        !vfs.readdir_sessions
-            .borrow()
-            .get(&key)
-            .unwrap()
-            .is_populated
-    );
+    assert!(matches!(
+        vfs.readdir_sessions.borrow().get(&key),
+        Some(ReaddirSession::Pending { .. })
+    ));
 
     // Created after open, before first read -> must appear in the lazy snapshot.
     fs::write(tmp.path().join("after_open.txt"), "2")?;
@@ -278,13 +286,10 @@ fn test_readdir_session_lazy_population_and_snapshot() -> io::Result<()> {
     let max_bytes = c_word_align(HEADER_SIZE + "after_open.txt".len()) as u64;
     let (first_buf, first_eof) = vfs.read_readdir_session(key, max_bytes)?;
     assert!(!first_eof);
-    assert!(
-        vfs.readdir_sessions
-            .borrow()
-            .get(&key)
-            .unwrap()
-            .is_populated
-    );
+    assert!(matches!(
+        vfs.readdir_sessions.borrow().get(&key),
+        Some(ReaddirSession::Populated { .. })
+    ));
 
     // Created after first read -> must NOT appear in the existing snapshot.
     fs::write(tmp.path().join("after_first_read.txt"), "3")?;
@@ -304,6 +309,11 @@ fn test_readdir_session_lazy_population_and_snapshot() -> io::Result<()> {
             names.insert(String::from_utf8(entry.4).unwrap());
         }
     }
+
+    assert!(matches!(
+        vfs.readdir_sessions.borrow().get(&key),
+        Some(ReaddirSession::Exhausted)
+    ));
 
     assert!(names.contains("."));
     assert!(names.contains(".."));

@@ -149,13 +149,16 @@ pub struct DirEntry {
 }
 
 #[derive(Clone, Debug)]
-pub struct ReaddirSession {
-    pub entries: Vec<DirEntry>,
-    pub cursor: usize,
-    pub is_exhausted: bool,
-    pub is_populated: bool,
-    pub guest_path: PathBuf,
-    pub cwd: PathBuf,
+pub enum ReaddirSession {
+    Pending {
+        guest_path: PathBuf,
+        cwd: PathBuf,
+    },
+    Populated {
+        entries: Vec<DirEntry>,
+        cursor: usize,
+    },
+    Exhausted,
 }
 
 #[tracing::instrument(level = Level::TRACE, fields(path = ?path.as_ref()), ret)]
