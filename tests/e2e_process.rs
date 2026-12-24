@@ -2434,3 +2434,148 @@ fn test_guest_buffer_efault_returns_errno_without_killing_guest(
     let _: () = probe(())?;
     Ok(())
 }
+
+/// Directory `lseek` virtualization (`rewinddir`, `seekdir`, `telldir`,
+/// `SEEK_CUR`, `SEEK_END`) stays consistent with Mirage's `ReaddirSession`
+/// without breaking normal regular-file `lseek`.
+#[apply(gauntlet_test)]
+fn test_dir_lseek_rewinddir_seekdir_telldir(#[case] gauntlet: Gauntlet) -> Result<()> {
+    if !gauntlet.is_library() {
+        return Ok(());
+    }
+    let gauntlet = gauntlet.with_tmp_bind_mount("/work", AccessMode::ReadWrite, |host| {
+        fs::write(host.join("a.txt"), "0123456789")?;
+        fs::write(host.join("b.txt"), "b")?;
+        fs::write(host.join("c.txt"), "c")?;
+        Ok(())
+    });
+    let mirage = case_mirage(&gauntlet);
+    let probe = register_guest_entrypoint!(&mirage, |_unused: ()| -> GuestResult<(), String> {
+        let read_next_name = |dir: *mut libc::DIR| -> Option<String> {
+            let ent = unsafe { libc::readdir(dir) };
+            if ent.is_null() {
+                return None;
+            }
+            let name = unsafe { CStr::from_ptr((*ent).d_name.as_ptr()) };
+            Some(name.to_string_lossy().into_owned())
+        };
+
+        // 1. telldir -> drain to EOF -> seekdir -> resume at exact suffix.
+        let dir = unsafe { libc::opendir(c"/work".as_ptr()) };
+        if dir.is_null() {
+            return Err(format!("opendir failed: {}", io::Error::last_os_error()));
+        }
+        let first = read_next_name(dir).ok_or_else(|| "expected first entry".to_string())?;
+        let saved_pos = unsafe { libc::telldir(dir) };
+        let mut expected_suffix = Vec::new();
+        while let Some(name) = read_next_name(dir) {
+            expected_suffix.push(name);
+        }
+        if expected_suffix.len() < 4 {
+            unsafe { libc::closedir(dir) };
+            return Err(format!(
+                "expected at least 4 remaining entries after {first:?}, got {expected_suffix:?}"
+            ));
+        }
+
+        unsafe { libc::seekdir(dir, saved_pos) };
+        let mut resumed = Vec::new();
+        while let Some(name) = read_next_name(dir) {
+            resumed.push(name);
+        }
+        if resumed != expected_suffix {
+            unsafe { libc::closedir(dir) };
+            return Err(format!(
+                "seekdir mismatch: expected {expected_suffix:?}, got {resumed:?}"
+            ));
+        }
+
+        // 2. Create a new file and call rewinddir(): must refresh snapshot.
+        fs::write("/work/d.txt", "d").map_err(|e| format!("write d.txt failed: {e}"))?;
+        unsafe { libc::rewinddir(dir) };
+        let mut refreshed = Vec::new();
+        while let Some(name) = read_next_name(dir) {
+            refreshed.push(name);
+        }
+        unsafe { libc::closedir(dir) };
+        if !refreshed.iter().any(|n| n == "d.txt") {
+            return Err(format!(
+                "rewinddir did not observe newly created d.txt: {refreshed:?}"
+            ));
+        }
+
+        // 3. Raw lseek on a directory fd after getdents64 EOF.
+        let dfd = unsafe {
+            libc::open(
+                c"/work".as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            )
+        };
+        if dfd < 0 {
+            return Err(format!("open dir failed: {}", io::Error::last_os_error()));
+        }
+        let mut dbuf = [0u8; 4096];
+        let mut total_entries = 0i64;
+        loop {
+            let n =
+                unsafe { libc::syscall(libc::SYS_getdents64, dfd, dbuf.as_mut_ptr(), dbuf.len()) };
+            if n < 0 {
+                unsafe { libc::close(dfd) };
+                return Err(format!("getdents64 failed: {}", io::Error::last_os_error()));
+            }
+            if n == 0 {
+                break;
+            }
+            let mut off = 0usize;
+            while off < n as usize {
+                let reclen = u16::from_ne_bytes([dbuf[off + 16], dbuf[off + 17]]) as usize;
+                total_entries += 1;
+                off += reclen;
+            }
+        }
+        let cur = unsafe { libc::lseek(dfd, 0, libc::SEEK_CUR) };
+        if cur != total_entries {
+            unsafe { libc::close(dfd) };
+            return Err(format!(
+                "lseek(dirfd, 0, SEEK_CUR): expected {total_entries}, got {cur}"
+            ));
+        }
+        // Rewind via SEEK_SET(0) and immediately query SEEK_CUR(0) before any
+        // getdents64: must return 0 rather than leaking the stale host offset.
+        let rewound = unsafe { libc::lseek(dfd, 0, libc::SEEK_SET) };
+        let after_rewind = unsafe { libc::lseek(dfd, 0, libc::SEEK_CUR) };
+        if rewound != 0 || after_rewind != 0 {
+            unsafe { libc::close(dfd) };
+            return Err(format!(
+                "lseek rewind/query mismatch: rewound={rewound}, after_rewind={after_rewind}"
+            ));
+        }
+        let neg = unsafe { libc::lseek(dfd, -1, libc::SEEK_SET) };
+        let neg_errno = io::Error::last_os_error().raw_os_error().unwrap_or(0);
+        unsafe { libc::close(dfd) };
+        if neg != -1 || neg_errno != libc::EINVAL {
+            return Err(format!(
+                "lseek(dirfd, -1, SEEK_SET): expected (-1, EINVAL), got ({neg}, {neg_errno})"
+            ));
+        }
+
+        // 4. Regular-file lseek continues to work normally.
+        let rfd = unsafe { libc::open(c"/work/a.txt".as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
+        if rfd < 0 {
+            return Err(format!("open a.txt failed: {}", io::Error::last_os_error()));
+        }
+        let end = unsafe { libc::lseek(rfd, 0, libc::SEEK_END) };
+        let pos = unsafe { libc::lseek(rfd, 4, libc::SEEK_SET) };
+        let cur = unsafe { libc::lseek(rfd, 2, libc::SEEK_CUR) };
+        unsafe { libc::close(rfd) };
+        if (end, pos, cur) != (10, 4, 6) {
+            return Err(format!(
+                "regular file lseek mismatch: expected (10, 4, 6), got ({end}, {pos}, {cur})"
+            ));
+        }
+
+        Ok(())
+    });
+    let _: () = probe(())?;
+    Ok(())
+}

@@ -2,11 +2,11 @@ pub mod auto_resolve;
 mod chdir;
 pub(super) mod clone;
 mod close;
+mod dir;
 mod dup;
 pub(super) mod execve;
 mod fd;
 mod getcwd;
-mod getdents64;
 mod identity;
 mod link;
 mod mknod;
@@ -93,6 +93,7 @@ pub fn syscall_entry_stop(thread: &mut TracedThread, syscall: &mut CurrentSyscal
             }
         }
         fstat if stat::fstat_synthetic_entry(thread, syscall)?.is_break() => return Ok(()),
+        lseek if dir::lseek_dir_entry(thread, syscall)?.is_break() => return Ok(()),
         close if close::synthetic_entry(thread, syscall)?.is_break() => return Ok(()),
         dup | dup2 | dup3 if dup::virtualize_entry(thread, syscall)?.is_break() => {
             return Ok(());
@@ -175,7 +176,7 @@ pub fn syscall_exit_stop(thread: &mut TracedThread, mut syscall: CurrentSyscall)
             path::readlink_rewrite_exit(thread, &syscall)?;
         }
         getdents64 => {
-            getdents64::try_getdents64_merge(thread, &syscall)?;
+            dir::try_getdents64_merge(thread, &syscall)?;
             return Ok(());
         }
         _ => {}

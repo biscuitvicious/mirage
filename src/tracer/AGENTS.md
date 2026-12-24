@@ -56,7 +56,7 @@ tracer/
 | Fix seccomp filter | `seccomp.rs` | BPF generation. `setuid`/`setgid`/`setresuid`/etc virtualized/mocked. |
 | Fix UTS/host name | `identity.rs` | `uname` rewrites `nodename` (always) and `domainname` (when configured) from `ProcessEnvironment`; `sethostname`/`setdomainname` are suppressed at the entry stop (`EPERM` unless virtual `euid == 0`, `EINVAL` on length, `EFAULT` on unreadable pointer). `$HOSTNAME` is seeded from the virtual name in `bootstrap.rs`. |
 | Fix bootstrap hang | `bootstrap.rs` | Check sync pipe, seize options, execve stop. |
-| Add readdir support | `vfs/readdir.rs` | Sessions keyed by `(tgid, fd)` with LRU inode remapping. |
+| Add readdir support | `vfs/readdir.rs` | Sessions keyed by `(tgid, fd)` with LRU inode remapping; `lseek` virtualizes `rewinddir`/`seekdir`/`telldir` on directory FDs. |
 | Fix magic link / proc fd exec | `handle/proc_fd.rs` | Tiered strategy: AT_EMPTY_PATH → pidfd_getfd → readlink. See `doc/Magic Link.md`. |
 | Fix Android ptrace | `ptrace_ext.rs`, `thread.rs` | Ghost stack injection at `sp - 1024`. |
 

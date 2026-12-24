@@ -66,11 +66,6 @@ fn test_destructo_long_name_overflow() -> io::Result<()> {
     );
 
     File::create(lower.path().join("a"))?; // 1 byte name
-    vfs.open_readdir_session(
-        ReaddirSessionKey { tgid: 1, fd: 1 },
-        Path::new("/work"),
-        Path::new("/"),
-    )?;
 
     // Header(19) + "a\0"(2) = 21 -> Aligned 24.
     // "." and ".." are also there!
@@ -80,7 +75,7 @@ fn test_destructo_long_name_overflow() -> io::Result<()> {
     let expected_size = word_align(21) + word_align(22) + word_align(21);
 
     let buf = vfs
-        .read_readdir_session_vec(ReaddirSessionKey { tgid: 1, fd: 1 }, 1024)
+        .read_readdir_session_vec(ReaddirSessionKey { tgid: 1, fd: 1 }, "/work", "/", 1024)
         .unwrap()
         .unwrap();
     assert_eq!(buf.len(), expected_size, "Should have 3 entries (., .., a)");
@@ -118,15 +113,10 @@ fn test_destructo_buffer_torture_too_small() -> io::Result<()> {
     );
 
     File::create(lower.path().join("long_filename_to_test_limits.txt"))?;
-    vfs.open_readdir_session(
-        ReaddirSessionKey { tgid: 1, fd: 1 },
-        Path::new("/work"),
-        Path::new("/"),
-    )?;
 
     // Attack: Pass a buffer size of 1 byte.
     // Our logic now returns Err!
-    let res = vfs.read_readdir_session_vec(ReaddirSessionKey { tgid: 1, fd: 1 }, 1);
+    let res = vfs.read_readdir_session_vec(ReaddirSessionKey { tgid: 1, fd: 1 }, "/work", "/", 1);
 
     assert!(res.is_err());
     assert_eq!(res.unwrap_err().kind(), io::ErrorKind::InvalidInput);

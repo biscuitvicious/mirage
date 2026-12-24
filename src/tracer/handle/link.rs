@@ -6,7 +6,7 @@ use tracing::{debug, info, warn};
 
 use unicat::ffi::{CStringResultExt, TryToCRope};
 use util::{
-    err::IntoNixErrno,
+    err::{IntoNixErrno, IntoNixResult},
     mem::{c_word_padding, word_align},
 };
 
@@ -176,7 +176,7 @@ pub fn handle_link(thread: &mut TracedThread, syscall: &mut CurrentSyscall) -> R
                 }
                 Err(e) => Err(e),
             }
-            .map_err(|e| e.into_nix());
+            .into_nix();
             syscall.suppress(result, &regs)?;
             return Ok(());
         }

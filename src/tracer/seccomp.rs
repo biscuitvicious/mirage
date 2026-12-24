@@ -141,6 +141,7 @@ pub const SECCOMP_TRACE_SYSCALLS: &[Sysnr] = &[
     Sysnr::setresgid,     // group identity modification (virtualization)
     Sysnr::setrlimit,     // resource limit modification
     Sysnr::prlimit64,     // flexible resource limit query/modification
+    Sysnr::lseek,         // directory fd seeking (rewinddir/seekdir/telldir)
     Sysnr::lstat,         // stat without symlink follow
     Sysnr::lchown,        // file ownership change without following symlinks
     Sysnr::mkdir,         // directory creation
@@ -191,6 +192,7 @@ pub const SECCOMP_TRACE_SYSCALLS: &[Sysnr] = &[
     Sysnr::fallocate,     // fd space allocation (synthetic fd virtualization)
     Sysnr::ftruncate,     // fd truncation (synthetic fd virtualization)
     Sysnr::linkat,        // hard link creation (dirfd variant)
+    Sysnr::lseek,         // directory fd seeking (rewinddir/seekdir/telldir)
     Sysnr::mknodat,       // device/node creation (dirfd variant, device escape guard)
     Sysnr::fcntl,         // fd control operations
     Sysnr::newfstatat,    // stat (dirfd variant)
@@ -560,6 +562,7 @@ mod tests {
         assert_eq!(simulate(fallocate.id() as u32), SECCOMP_RET_TRACE);
         assert_eq!(simulate(truncate.id() as u32), SECCOMP_RET_TRACE);
         assert_eq!(simulate(linkat.id() as u32), SECCOMP_RET_TRACE);
+        assert_eq!(simulate(lseek.id() as u32), SECCOMP_RET_TRACE);
         assert_eq!(simulate(mknodat.id() as u32), SECCOMP_RET_TRACE);
         assert_eq!(simulate(fchmodat2.id() as u32), SECCOMP_RET_TRACE);
         assert_eq!(simulate(getrlimit.id() as u32), SECCOMP_RET_TRACE);
@@ -600,6 +603,7 @@ mod tests {
         assert!(is_seccomp_traced_syscall(fallocate));
         assert!(is_seccomp_traced_syscall(truncate));
         assert!(is_seccomp_traced_syscall(linkat));
+        assert!(is_seccomp_traced_syscall(lseek));
         assert!(is_seccomp_traced_syscall(mknodat));
         assert!(is_seccomp_traced_syscall(getrlimit));
         assert!(is_seccomp_traced_syscall(setrlimit));

@@ -130,7 +130,7 @@ pub struct ResolutionResult {
 #[derive(Clone, Debug)]
 pub struct VFS {
     pub mount_stack: MountStack,
-    pub readdir_sessions: RefCell<HashMap<ReaddirSessionKey, ReaddirSession>>,
+    pub readdir_sessions: RefCell<HashMap<ReaddirSessionKey, Option<ReaddirSession>>>,
     /// Maps (host_dev, host_ino) pairs to stable guest inode numbers. Essential
     /// for maintaining inode consistency across VFS operations.
     pub inode_map: RefCell<LruCache<(u64, u64), u64>>,
@@ -148,11 +148,12 @@ pub struct DirEntry {
     pub guest_ino: u64,
 }
 
+pub use readdir::DirentBuf;
+
 #[derive(Clone, Debug)]
-pub enum ReaddirSession {
-    Pending { guest_path: PathBuf, cwd: PathBuf },
-    Populated { buf: Vec<u8>, offset: usize },
-    Exhausted,
+pub struct ReaddirSession {
+    pub buf: DirentBuf,
+    pub offset: usize,
 }
 
 #[tracing::instrument(level = Level::TRACE, fields(path = ?path.as_ref()), ret)]

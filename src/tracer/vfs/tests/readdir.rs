@@ -1,9 +1,5 @@
 use std::{
-    collections::HashSet,
-    ffi::OsString,
-    fs, io, mem,
-    os::unix::ffi::OsStrExt,
-    path::{Path, PathBuf},
+    collections::HashSet, ffi::OsString, fs, io, mem, os::unix::ffi::OsStrExt, path::PathBuf,
 };
 
 use tempfile::TempDir;
@@ -73,10 +69,10 @@ fn make_entry(name: &str, guest_ino: u64, d_type: u8) -> DirEntry {
 }
 
 fn insert_populated_session(vfs: &VFS, key: ReaddirSessionKey, entries: Vec<DirEntry>) {
-    let buf = super::super::readdir::serialize_dirent64(&entries);
+    let buf = DirentBuf::from_entries(&entries);
     vfs.readdir_sessions
         .borrow_mut()
-        .insert(key, ReaddirSession::Populated { buf, offset: 0 });
+        .insert(key, Some(ReaddirSession { buf, offset: 0 }));
 }
 
 #[test]
@@ -99,7 +95,7 @@ fn test_readdir_session_wire_format_and_alignment_boundaries() -> io::Result<()>
     insert_populated_session(&vfs, key, entries.clone());
 
     let buf = vfs
-        .read_readdir_session_vec(key, 4096)?
+        .read_readdir_session_vec(key, "/work", "/", 4096)?
         .expect("non-empty read must return Some");
 
     let expected_total: usize = entries
@@ -120,7 +116,10 @@ fn test_readdir_session_wire_format_and_alignment_boundaries() -> io::Result<()>
         assert_eq!(actual.4.as_slice(), expected.name.as_bytes());
     }
 
-    assert!(vfs.read_readdir_session_vec(key, 4096)?.is_none());
+    assert!(
+        vfs.read_readdir_session_vec(key, "/work", "/", 4096)?
+            .is_none()
+    );
 
     Ok(())
 }
@@ -146,7 +145,7 @@ fn test_readdir_session_chunked_pagination_and_eof() -> io::Result<()> {
     let mut collected = Vec::new();
     let mut chunk_sizes = Vec::new();
 
-    while let Some(buf) = vfs.read_readdir_session_vec(key, max_bytes)? {
+    while let Some(buf) = vfs.read_readdir_session_vec(key, "/work", "/", max_bytes)? {
         assert!(!buf.is_empty());
         let parsed = parse_dirent64_buf(&buf);
         chunk_sizes.push(parsed.len());
@@ -154,14 +153,14 @@ fn test_readdir_session_chunked_pagination_and_eof() -> io::Result<()> {
         if collected.len() < entries.len() {
             assert!(matches!(
                 vfs.readdir_sessions.borrow().get(&key),
-                Some(ReaddirSession::Populated { .. })
+                Some(Some(ReaddirSession { .. }))
             ));
         }
     }
 
     assert!(matches!(
         vfs.readdir_sessions.borrow().get(&key),
-        Some(ReaddirSession::Exhausted)
+        Some(Some(ReaddirSession { buf, offset })) if *offset == buf.len()
     ));
 
     assert_eq!(chunk_sizes, vec![2, 1, 1, 1]);
@@ -174,7 +173,10 @@ fn test_readdir_session_chunked_pagination_and_eof() -> io::Result<()> {
     }
 
     // Subsequent read remains EOF.
-    assert!(vfs.read_readdir_session_vec(key, max_bytes)?.is_none());
+    assert!(
+        vfs.read_readdir_session_vec(key, "/work", "/", max_bytes)?
+            .is_none()
+    );
 
     Ok(())
 }
@@ -189,7 +191,7 @@ fn test_readdir_session_exact_fit_and_one_byte_short() -> io::Result<()> {
     insert_populated_session(&vfs, key, vec![entry.clone()]);
 
     let err = vfs
-        .read_readdir_session_vec(key, (exact_size - 1) as u64)
+        .read_readdir_session_vec(key, "/work", "/", (exact_size - 1) as u64)
         .expect_err("buffer one byte short must fail with InvalidInput");
     assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
 
@@ -197,17 +199,17 @@ fn test_readdir_session_exact_fit_and_one_byte_short() -> io::Result<()> {
         let sessions = vfs.readdir_sessions.borrow();
         assert!(matches!(
             sessions.get(&key),
-            Some(ReaddirSession::Populated { offset: 0, .. })
+            Some(Some(ReaddirSession { offset: 0, .. }))
         ));
     }
 
     let buf = vfs
-        .read_readdir_session_vec(key, exact_size as u64)?
+        .read_readdir_session_vec(key, "/work", "/", exact_size as u64)?
         .expect("exact-fit read must return Some");
     assert_eq!(buf.len(), exact_size);
     assert!(matches!(
         vfs.readdir_sessions.borrow().get(&key),
-        Some(ReaddirSession::Exhausted)
+        Some(Some(ReaddirSession { buf, offset })) if *offset == buf.len()
     ));
 
     let parsed = parse_dirent64_buf(&buf);
@@ -228,23 +230,44 @@ fn test_readdir_session_empty_entries_returns_eof_not_einval() -> io::Result<()>
 
     insert_populated_session(&vfs, key, Vec::new());
 
-    assert!(vfs.read_readdir_session_vec(key, 1)?.is_none());
+    assert!(
+        vfs.read_readdir_session_vec(key, "/work", "/", 1)?
+            .is_none()
+    );
 
     let sessions = vfs.readdir_sessions.borrow();
     assert!(matches!(
         sessions.get(&key),
-        Some(ReaddirSession::Exhausted)
+        Some(Some(ReaddirSession { buf, offset })) if *offset == buf.len()
     ));
 
     Ok(())
 }
 
 #[test]
-fn test_readdir_session_missing_key_returns_eof() -> io::Result<()> {
-    let vfs = VFS::default();
-    let key = ReaddirSessionKey { tgid: 99, fd: 99 };
+fn test_readdir_session_fresh_key_populates_and_reaches_eof() -> io::Result<()> {
+    let mut vfs = VFS::default();
+    let tmp = TempDir::new()?;
+    vfs.add_mount(
+        PathBuf::from("/work"),
+        tmp.path().to_path_buf(),
+        AccessMode::ReadOnly,
+    );
 
-    assert!(vfs.read_readdir_session_vec(key, 1024)?.is_none());
+    let key = ReaddirSessionKey { tgid: 99, fd: 99 };
+    assert!(!vfs.has_readdir_session(key));
+
+    let buf = vfs
+        .read_readdir_session_vec(key, "/work", "/", 1024)?
+        .expect("fresh session must populate on first read");
+    let parsed = parse_dirent64_buf(&buf);
+    let names: HashSet<&[u8]> = parsed.iter().map(|e| e.4.as_slice()).collect();
+    assert!(names.contains(b".".as_slice()));
+    assert!(names.contains(b"..".as_slice()));
+    assert!(
+        vfs.read_readdir_session_vec(key, "/work", "/", 1024)?
+            .is_none()
+    );
 
     Ok(())
 }
@@ -262,24 +285,20 @@ fn test_readdir_session_lazy_population_and_snapshot() -> io::Result<()> {
     );
 
     let key = ReaddirSessionKey { tgid: 14, fd: 7 };
-    vfs.open_readdir_session(key, Path::new("/work"), Path::new("/"))?;
-    assert!(matches!(
-        vfs.readdir_sessions.borrow().get(&key),
-        Some(ReaddirSession::Pending { .. })
-    ));
+    assert!(!vfs.has_readdir_session(key));
 
-    // Created after open, before first read -> must appear in the lazy snapshot.
+    // Created before first read -> must appear in the snapshot.
     fs::write(tmp.path().join("after_open.txt"), "2")?;
 
     // Max entry size is c_word_align(19 + 14) = 40; two shortest entries (., ..)
     // require 24 + 24 = 48 > 40, so each call returns exactly one entry.
     let max_bytes = c_word_align(HEADER_SIZE + "after_open.txt".len()) as u64;
     let first_buf = vfs
-        .read_readdir_session_vec(key, max_bytes)?
+        .read_readdir_session_vec(key, "/work", "/", max_bytes)?
         .expect("first read must return Some");
     assert!(matches!(
         vfs.readdir_sessions.borrow().get(&key),
-        Some(ReaddirSession::Populated { .. })
+        Some(Some(ReaddirSession { .. }))
     ));
 
     // Created after first read -> must NOT appear in the existing snapshot.
@@ -290,7 +309,7 @@ fn test_readdir_session_lazy_population_and_snapshot() -> io::Result<()> {
         names.insert(String::from_utf8(entry.4).unwrap());
     }
 
-    while let Some(buf) = vfs.read_readdir_session_vec(key, max_bytes)? {
+    while let Some(buf) = vfs.read_readdir_session_vec(key, "/work", "/", max_bytes)? {
         for entry in parse_dirent64_buf(&buf) {
             names.insert(String::from_utf8(entry.4).unwrap());
         }
@@ -298,7 +317,7 @@ fn test_readdir_session_lazy_population_and_snapshot() -> io::Result<()> {
 
     assert!(matches!(
         vfs.readdir_sessions.borrow().get(&key),
-        Some(ReaddirSession::Exhausted)
+        Some(Some(ReaddirSession { buf, offset })) if *offset == buf.len()
     ));
 
     assert!(names.contains("."));
@@ -319,13 +338,13 @@ fn test_readdir_session_with_zero_copy_and_no_callback_on_eof_or_einval() -> io:
         make_entry("..", 2, 4),   // 24
         make_entry("file", 3, 8), // 24
     ];
-    let expected_bytes = super::super::readdir::serialize_dirent64(&entries);
+    let expected_bytes = DirentBuf::from_entries(&entries);
     insert_populated_session(&vfs, key, entries);
 
     // Too small -> Err(InvalidInput) and callback must NOT be invoked.
     let mut called = false;
     let err = vfs
-        .read_readdir_session(key, 10, |_| -> Result<(), ()> {
+        .read_readdir_session(key, "/work", "/", 10, |_| -> Result<(), ()> {
             called = true;
             Ok(())
         })
@@ -336,30 +355,42 @@ fn test_readdir_session_with_zero_copy_and_no_callback_on_eof_or_einval() -> io:
     // Drain in two chunks (48 then 24 bytes).
     let mut received = Vec::new();
     let w1 = vfs
-        .read_readdir_session(key, 50, |chunk| -> Result<(), std::convert::Infallible> {
-            received.extend_from_slice(chunk);
-            Ok(())
-        })?
+        .read_readdir_session(
+            key,
+            "/work",
+            "/",
+            50,
+            |chunk| -> Result<(), std::convert::Infallible> {
+                received.extend_from_slice(chunk);
+                Ok(())
+            },
+        )?
         .unwrap();
     assert_eq!(w1, Some(48));
 
     let w2 = vfs
-        .read_readdir_session(key, 50, |chunk| -> Result<(), std::convert::Infallible> {
-            received.extend_from_slice(chunk);
-            Ok(())
-        })?
+        .read_readdir_session(
+            key,
+            "/work",
+            "/",
+            50,
+            |chunk| -> Result<(), std::convert::Infallible> {
+                received.extend_from_slice(chunk);
+                Ok(())
+            },
+        )?
         .unwrap();
     assert_eq!(w2, Some(24));
-    assert_eq!(received, expected_bytes);
+    assert_eq!(received, expected_bytes.as_bytes());
     assert!(matches!(
         vfs.readdir_sessions.borrow().get(&key),
-        Some(ReaddirSession::Exhausted)
+        Some(Some(ReaddirSession { buf, offset })) if *offset == buf.len()
     ));
 
     // EOF -> callback must NOT be invoked.
     let mut called_eof = false;
     let w3 = vfs
-        .read_readdir_session(key, 50, |_| -> Result<(), ()> {
+        .read_readdir_session(key, "/work", "/", 50, |_| -> Result<(), ()> {
             called_eof = true;
             Ok(())
         })?
@@ -375,30 +406,211 @@ fn test_readdir_session_with_writer_error_preserves_offset() -> io::Result<()> {
     let vfs = VFS::default();
     let key = ReaddirSessionKey { tgid: 16, fd: 9 };
     let entries = vec![make_entry("only", 7, 8)];
-    let expected_bytes = super::super::readdir::serialize_dirent64(&entries);
+    let expected_bytes = DirentBuf::from_entries(&entries);
     insert_populated_session(&vfs, key, entries);
 
-    let res = vfs.read_readdir_session(key, 1024, |_| Err("fault"))?;
+    let res = vfs.read_readdir_session(key, "/work", "/", 1024, |_| Err("fault"))?;
     assert_eq!(res, Err("fault"));
 
     assert!(matches!(
         vfs.readdir_sessions.borrow().get(&key),
-        Some(ReaddirSession::Populated { offset: 0, .. })
+        Some(Some(ReaddirSession { offset: 0, .. }))
     ));
 
     let mut received = Vec::new();
     let written = vfs
-        .read_readdir_session(key, 1024, |chunk| -> Result<(), std::convert::Infallible> {
-            received.extend_from_slice(chunk);
-            Ok(())
-        })?
+        .read_readdir_session(
+            key,
+            "/work",
+            "/",
+            1024,
+            |chunk| -> Result<(), std::convert::Infallible> {
+                received.extend_from_slice(chunk);
+                Ok(())
+            },
+        )?
         .unwrap();
     assert_eq!(written, Some(expected_bytes.len()));
-    assert_eq!(received, expected_bytes);
+    assert_eq!(received, expected_bytes.as_bytes());
     assert!(matches!(
         vfs.readdir_sessions.borrow().get(&key),
-        Some(ReaddirSession::Exhausted)
+        Some(Some(ReaddirSession { buf, offset })) if *offset == buf.len()
     ));
+
+    Ok(())
+}
+
+#[test]
+fn test_readdir_session_seek_rewind_refreshes_snapshot() -> io::Result<()> {
+    let mut vfs = VFS::default();
+    let tmp = TempDir::new()?;
+    fs::write(tmp.path().join("first.txt"), "1")?;
+
+    vfs.add_mount(
+        PathBuf::from("/work"),
+        tmp.path().to_path_buf(),
+        AccessMode::ReadOnly,
+    );
+
+    let key = ReaddirSessionKey { tgid: 20, fd: 3 };
+
+    // Drain initial snapshot.
+    let mut before = HashSet::new();
+    while let Some(buf) = vfs.read_readdir_session_vec(key, "/work", "/", 4096)? {
+        for entry in parse_dirent64_buf(&buf) {
+            before.insert(String::from_utf8(entry.4).unwrap());
+        }
+    }
+    assert!(before.contains("first.txt"));
+
+    // Create a new file and rewind via SEEK_SET(0): session must stay registered
+    // in Rewound state so SEEK_CUR(0) returns 0 instead of passing through to a
+    // stale host FD offset, and the next read refreshes the snapshot.
+    fs::write(tmp.path().join("added.txt"), "2")?;
+    assert_eq!(
+        vfs.seek_readdir_session(key, "/work", "/", 0, libc::SEEK_SET),
+        Ok(0)
+    );
+    assert!(vfs.has_readdir_session(key));
+    assert!(matches!(
+        vfs.readdir_sessions.borrow().get(&key),
+        Some(None)
+    ));
+    assert_eq!(
+        vfs.seek_readdir_session(key, "/work", "/", 0, libc::SEEK_CUR),
+        Ok(0)
+    );
+
+    let mut after = HashSet::new();
+    while let Some(buf) = vfs.read_readdir_session_vec(key, "/work", "/", 4096)? {
+        for entry in parse_dirent64_buf(&buf) {
+            after.insert(String::from_utf8(entry.4).unwrap());
+        }
+    }
+    assert!(after.contains("first.txt"));
+    assert!(after.contains("added.txt"));
+
+    Ok(())
+}
+
+#[test]
+fn test_readdir_session_seek_to_d_off_and_after_eof() -> io::Result<()> {
+    let vfs = VFS::default();
+    let key = ReaddirSessionKey { tgid: 21, fd: 4 };
+    let entries = vec![
+        make_entry(".", 1, 4),
+        make_entry("..", 2, 4),
+        make_entry("a", 3, 8),
+        make_entry("b", 4, 8),
+        make_entry("c", 5, 8),
+    ];
+    insert_populated_session(&vfs, key, entries.clone());
+
+    // Read all entries to EOF and record d_off of entry index 1 ("..").
+    let first = vfs
+        .read_readdir_session_vec(key, "/work", "/", 4096)?
+        .unwrap();
+    let parsed_all = parse_dirent64_buf(&first);
+    let cookie = parsed_all[1].1;
+    assert_eq!(cookie, 2);
+    assert!(
+        vfs.read_readdir_session_vec(key, "/work", "/", 4096)?
+            .is_none()
+    );
+
+    // Seek back to saved d_off even after reaching EOF.
+    assert_eq!(
+        vfs.seek_readdir_session(key, "/work", "/", cookie, libc::SEEK_SET),
+        Ok(cookie as u64)
+    );
+    let resumed = vfs
+        .read_readdir_session_vec(key, "/work", "/", 4096)?
+        .unwrap();
+    let parsed_resumed = parse_dirent64_buf(&resumed);
+    let names: Vec<&[u8]> = parsed_resumed.iter().map(|e| e.4.as_slice()).collect();
+    assert_eq!(names, vec![b"a".as_slice(), b"b", b"c"]);
+
+    // Seeking past EOF yields EOF on next read without error.
+    assert_eq!(
+        vfs.seek_readdir_session(key, "/work", "/", 99, libc::SEEK_SET),
+        Ok(99)
+    );
+    assert!(
+        vfs.read_readdir_session_vec(key, "/work", "/", 4096)?
+            .is_none()
+    );
+
+    Ok(())
+}
+
+#[test]
+fn test_readdir_session_seek_cur_end_and_invalid_args() -> io::Result<()> {
+    let vfs = VFS::default();
+    let key = ReaddirSessionKey { tgid: 22, fd: 5 };
+    let entries = vec![
+        make_entry(".", 1, 4),
+        make_entry("..", 2, 4),
+        make_entry("x", 3, 8),
+        make_entry("y", 4, 8),
+    ];
+    insert_populated_session(&vfs, key, entries);
+
+    // At start, SEEK_CUR(0) == 0.
+    assert_eq!(
+        vfs.seek_readdir_session(key, "/work", "/", 0, libc::SEEK_CUR),
+        Ok(0)
+    );
+    // SEEK_CUR(+2) advances to index 2 ("x").
+    assert_eq!(
+        vfs.seek_readdir_session(key, "/work", "/", 2, libc::SEEK_CUR),
+        Ok(2)
+    );
+    assert_eq!(
+        vfs.seek_readdir_session(key, "/work", "/", 0, libc::SEEK_CUR),
+        Ok(2)
+    );
+
+    let buf = vfs
+        .read_readdir_session_vec(key, "/work", "/", 4096)?
+        .unwrap();
+    let parsed = parse_dirent64_buf(&buf);
+    let names: Vec<&[u8]> = parsed.iter().map(|e| e.4.as_slice()).collect();
+    assert_eq!(names, vec![b"x".as_slice(), b"y"]);
+
+    // At EOF, SEEK_CUR(0) == total entries (4).
+    assert_eq!(
+        vfs.seek_readdir_session(key, "/work", "/", 0, libc::SEEK_CUR),
+        Ok(4)
+    );
+    // SEEK_END(-1) jumps to the last entry ("y").
+    assert_eq!(
+        vfs.seek_readdir_session(key, "/work", "/", -1, libc::SEEK_END),
+        Ok(3)
+    );
+    let tail = vfs
+        .read_readdir_session_vec(key, "/work", "/", 4096)?
+        .unwrap();
+    let parsed_tail = parse_dirent64_buf(&tail);
+    assert_eq!(parsed_tail.len(), 1);
+    assert_eq!(parsed_tail[0].4.as_slice(), b"y");
+
+    // Invalid seeks return EINVAL.
+    assert_eq!(
+        vfs.seek_readdir_session(key, "/work", "/", -1, libc::SEEK_SET),
+        Err(nix::errno::Errno::EINVAL)
+    );
+    assert_eq!(
+        vfs.seek_readdir_session(key, "/work", "/", -10, libc::SEEK_CUR),
+        Err(nix::errno::Errno::EINVAL)
+    );
+    assert_eq!(
+        vfs.seek_readdir_session(key, "/work", "/", -10, libc::SEEK_END),
+        Err(nix::errno::Errno::EINVAL)
+    );
+    assert_eq!(
+        vfs.seek_readdir_session(key, "/work", "/", 0, 999),
+        Err(nix::errno::Errno::EINVAL)
+    );
 
     Ok(())
 }
