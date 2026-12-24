@@ -202,39 +202,39 @@ impl VFS {
         &self,
         key: ReaddirSessionKey,
         max_bytes: u64,
-    ) -> io::Result<(Vec<u8>, bool)> {
-        let mut out = Vec::new();
-        let Ok((_, eof)) = self.read_readdir_session(
+    ) -> io::Result<Option<Vec<u8>>> {
+        let mut out = None;
+        let Ok(_) = self.read_readdir_session(
             key,
             max_bytes,
             |chunk| -> Result<(), std::convert::Infallible> {
-                out = chunk.to_vec();
+                out = Some(chunk.to_vec());
                 Ok(())
             },
         )?;
-        Ok((out, eof))
+        Ok(out)
     }
 
     /// Streams the next chunk of pre-serialized `linux_dirent64` records
     /// directly from the session buffer into `write` without allocating or
     /// copying.
     ///
-    /// Returns `Ok(Ok((written, eof)))` on success (`write` is not called when
-    /// returning EOF with `written == 0`), `Ok(Err(e))` if `write` fails (in
-    /// which case the session offset is left unchanged), or `Err(InvalidInput)`
-    /// if `max_bytes` is smaller than the next record.
+    /// Returns `Ok(Ok(Some(written)))` when a non-empty chunk was written,
+    /// `Ok(Ok(None))` on EOF (without calling `write`), `Ok(Err(e))` if `write`
+    /// fails (leaving the session offset unchanged), or `Err(InvalidInput)` if
+    /// `max_bytes` is smaller than the next record.
     pub fn read_readdir_session<E>(
         &self,
         key: ReaddirSessionKey,
         max_bytes: u64,
         write: impl FnOnce(&[u8]) -> Result<(), E>,
-    ) -> io::Result<Result<(usize, bool), E>> {
+    ) -> io::Result<Result<Option<usize>, E>> {
         self.ensure_session_populated(key)?;
 
         let (written, new_offset) = {
             let sessions = self.readdir_sessions.borrow();
             let Some(ReaddirSession::Populated { buf, offset }) = sessions.get(&key) else {
-                return Ok(Ok((0, true)));
+                return Ok(Ok(None));
             };
 
             if *offset >= buf.len() {
@@ -242,7 +242,7 @@ impl VFS {
                 if let Some(session) = self.readdir_sessions.borrow_mut().get_mut(&key) {
                     *session = ReaddirSession::Exhausted;
                 }
-                return Ok(Ok((0, true)));
+                return Ok(Ok(None));
             }
 
             let end = next_chunk_end(buf, *offset, max_bytes);
@@ -282,7 +282,7 @@ impl VFS {
             );
         }
 
-        Ok(Ok((written, false)))
+        Ok(Ok(Some(written)))
     }
 
     fn ensure_session_populated(&self, key: ReaddirSessionKey) -> io::Result<()> {

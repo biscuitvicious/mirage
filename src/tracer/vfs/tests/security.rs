@@ -79,8 +79,9 @@ fn test_destructo_long_name_overflow() -> io::Result<()> {
     // "a" -> 19 + 2 = 21
     let expected_size = word_align(21) + word_align(22) + word_align(21);
 
-    let (buf, _) = vfs
+    let buf = vfs
         .read_readdir_session_vec(ReaddirSessionKey { tgid: 1, fd: 1 }, 1024)
+        .unwrap()
         .unwrap();
     assert_eq!(buf.len(), expected_size, "Should have 3 entries (., .., a)");
 

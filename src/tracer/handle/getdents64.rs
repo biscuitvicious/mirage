@@ -52,14 +52,15 @@ pub fn try_getdents64_merge(
     match thread.vfs.lock().read_readdir_session(key, count, |chunk| {
         thread.tracee.memory.write_bytes(buf_addr, chunk)
     }) {
-        Ok(Ok((written, eof))) => {
+        Ok(Ok(written)) => {
+            let bytes = written.unwrap_or(0);
             debug!(
                 fd,
-                buf_size = written,
-                eof,
+                buf_size = bytes,
+                eof = written.is_none(),
                 "getdents64: readdir session result"
             );
-            regs.with(|r| r.result = Ok(written as u64))?;
+            regs.with(|r| r.result = Ok(bytes as u64))?;
         }
         Ok(Err(e)) => return Err(e.into()),
         Err(e) => {
