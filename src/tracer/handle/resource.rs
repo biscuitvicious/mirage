@@ -15,9 +15,14 @@ pub fn getrlimit_entry(thread: &mut TracedThread, syscall: &mut CurrentSyscall) 
 
     let limit = get_virtual_limit(thread, resource);
 
-    let mem = &thread.tracee.memory;
-    mem.write_word(rlim_ptr, limit.cur)?;
-    mem.write_word(rlim_ptr + 8, limit.max)?;
+    if super::try_guest_entry(thread, syscall, |mem| {
+        mem.write_word(rlim_ptr, limit.cur)?;
+        mem.write_word(rlim_ptr + 8, limit.max)
+    })?
+    .is_none()
+    {
+        return Ok(());
+    }
 
     let regs = thread.tracee.registers.load::<EntryStop>()?;
     syscall.suppress(Ok(0), &regs)?;
@@ -35,9 +40,12 @@ pub fn setrlimit_entry(thread: &mut TracedThread, syscall: &mut CurrentSyscall) 
     let resource = syscall.args[0] as i32;
     let rlim_ptr = syscall.args[1];
 
-    let mem = &thread.tracee.memory;
-    let cur = mem.read_word(rlim_ptr)?;
-    let max = mem.read_word(rlim_ptr + 8)?;
+    let Some((cur, max)) = super::try_guest_entry(thread, syscall, |mem| {
+        Ok((mem.read_word(rlim_ptr)?, mem.read_word(rlim_ptr + 8)?))
+    })?
+    else {
+        return Ok(());
+    };
 
     set_virtual_limit(thread, resource, VirtualResourceLimit { cur, max });
 
@@ -71,24 +79,42 @@ pub fn prlimit64_entry(thread: &mut TracedThread, syscall: &mut CurrentSyscall) 
         None
     };
 
-    if new_limit_ptr != 0 {
-        let mem = &thread.tracee.memory;
-        let cur = mem.read_word(new_limit_ptr)?;
-        let max = mem.read_word(new_limit_ptr + 8)?;
-        set_virtual_limit(thread, resource, VirtualResourceLimit { cur, max });
-        trace!(resource, cur, max, "Accepted virtual prlimit64 (set)");
-    }
+    let new_limit = if new_limit_ptr != 0 {
+        let Some((cur, max)) = super::try_guest_entry(thread, syscall, |mem| {
+            Ok((
+                mem.read_word(new_limit_ptr)?,
+                mem.read_word(new_limit_ptr + 8)?,
+            ))
+        })?
+        else {
+            return Ok(());
+        };
+        Some(VirtualResourceLimit { cur, max })
+    } else {
+        None
+    };
 
     if let Some(limit) = old_limit {
-        let mem = &thread.tracee.memory;
-        mem.write_word(old_limit_ptr, limit.cur)?;
-        mem.write_word(old_limit_ptr + 8, limit.max)?;
+        if super::try_guest_entry(thread, syscall, |mem| {
+            mem.write_word(old_limit_ptr, limit.cur)?;
+            mem.write_word(old_limit_ptr + 8, limit.max)
+        })?
+        .is_none()
+        {
+            return Ok(());
+        }
         trace!(
             resource,
             cur = limit.cur,
             max = limit.max,
             "Injected virtual prlimit64 (get)"
         );
+    }
+
+    if let Some(limit) = new_limit {
+        let (cur, max) = (limit.cur, limit.max);
+        set_virtual_limit(thread, resource, limit);
+        trace!(resource, cur, max, "Accepted virtual prlimit64 (set)");
     }
 
     let regs = thread.tracee.registers.load::<EntryStop>()?;

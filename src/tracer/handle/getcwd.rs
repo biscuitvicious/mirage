@@ -2,6 +2,7 @@ use std::ops::ControlFlow;
 
 use anyhow::Result;
 use nix::errno::Errno;
+use tracing::debug;
 
 use unicat::ffi::{CStringResultExt, TryToCRope};
 
@@ -32,8 +33,18 @@ pub fn try_getcwd_rewrite(
         return Ok(ControlFlow::Break(()));
     }
 
-    thread.tracee.memory.write_rope(buf_addr, crope)?;
-
-    regs.with(|r| r.result = Ok(required_size))?;
+    match thread.tracee.memory.write_rope(buf_addr, crope) {
+        Ok(()) => {
+            regs.with(|r| r.result = Ok(required_size))?;
+        }
+        Err(Errno::EFAULT) => {
+            debug!(
+                buf_addr = %util::fmt::Hex(buf_addr),
+                "getcwd: guest buffer fault at exit, returning EFAULT from syscall"
+            );
+            regs.with(|r| r.result = Err(Errno::EFAULT))?;
+        }
+        Err(e) => return Err(e.into()),
+    }
     Ok(ControlFlow::Break(()))
 }

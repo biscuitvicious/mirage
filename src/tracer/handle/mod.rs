@@ -23,10 +23,12 @@ use std::ops::ControlFlow;
 
 use crate::registry::generated::Sysnr::*;
 use anyhow::Result;
+use nix::errno::Errno;
 use tracing::{debug, debug_span};
 
 use crate::tracee::{
     SyscallResult,
+    memory::TraceeMemory,
     registers::{EntryStop, ExitStop},
 };
 
@@ -210,6 +212,45 @@ pub(super) fn suppress(
     let regs = thread.tracee.registers.load::<EntryStop>()?;
     syscall.suppress(result, &regs)?;
     Ok(())
+}
+
+/// Runs a guest-memory operation at syscall entry. On `EFAULT`, suppresses
+/// the syscall with `-EFAULT` and returns `Ok(None)`; other errors propagate
+/// to the hypervisor.
+pub(super) fn try_guest_entry<T>(
+    thread: &mut TracedThread,
+    syscall: &mut CurrentSyscall,
+    op: impl FnOnce(&TraceeMemory) -> nix::Result<T>,
+) -> Result<Option<T>> {
+    match op(&thread.tracee.memory) {
+        Ok(v) => Ok(Some(v)),
+        Err(Errno::EFAULT) => {
+            debug!(syscall = %syscall.nr, "Guest memory fault at entry, suppressing syscall with EFAULT");
+            suppress(thread, syscall, Err(Errno::EFAULT))?;
+            Ok(None)
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Runs a guest-memory operation at syscall exit. On `EFAULT`, sets the
+/// syscall return value to `-EFAULT` and returns `Ok(None)`; other errors
+/// propagate to the hypervisor.
+pub(super) fn try_guest_exit<T>(
+    thread: &mut TracedThread,
+    syscall: &CurrentSyscall,
+    op: impl FnOnce(&TraceeMemory) -> nix::Result<T>,
+) -> Result<Option<T>> {
+    match op(&thread.tracee.memory) {
+        Ok(v) => Ok(Some(v)),
+        Err(Errno::EFAULT) => {
+            debug!(syscall = %syscall.nr, "Guest memory fault at exit, returning EFAULT from syscall");
+            let regs = thread.tracee.registers.load::<ExitStop>()?;
+            regs.with(|r| r.result = Err(Errno::EFAULT))?;
+            Ok(None)
+        }
+        Err(e) => Err(e.into()),
+    }
 }
 
 fn inject_suppression(

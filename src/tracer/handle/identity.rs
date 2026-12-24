@@ -1,11 +1,12 @@
 use std::{
     ffi::{OsStr, OsString},
+    ops::ControlFlow,
     os::unix::ffi::{OsStrExt, OsStringExt},
 };
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Result, bail};
 use nix::errno::Errno;
-use tracing::{info, trace};
+use tracing::{debug, info, trace};
 use unicat::ffi::TryToCRope;
 
 use crate::{
@@ -79,10 +80,16 @@ pub fn getresuid_entry(thread: &mut TracedThread, syscall: &mut CurrentSyscall) 
     let (ruid, euid, suid) = (id.ruid, id.euid, id.suid);
     drop(env);
 
-    let mem = &thread.tracee.memory;
-    mem.write_word(syscall.args[0], ruid as u64)?;
-    mem.write_word(syscall.args[1], euid as u64)?;
-    mem.write_word(syscall.args[2], suid as u64)?;
+    let [ruid_ptr, euid_ptr, suid_ptr] = [syscall.args[0], syscall.args[1], syscall.args[2]];
+    if super::try_guest_entry(thread, syscall, |mem| {
+        mem.write_word(ruid_ptr, ruid as u64)?;
+        mem.write_word(euid_ptr, euid as u64)?;
+        mem.write_word(suid_ptr, suid as u64)
+    })?
+    .is_none()
+    {
+        return Ok(());
+    }
 
     let regs = thread.tracee.registers.load::<EntryStop>()?;
     syscall.suppress(Ok(0), &regs)?;
@@ -97,10 +104,16 @@ pub fn getresgid_entry(thread: &mut TracedThread, syscall: &mut CurrentSyscall) 
     let (rgid, egid, sgid) = (id.rgid, id.egid, id.sgid);
     drop(env);
 
-    let mem = &thread.tracee.memory;
-    mem.write_word(syscall.args[0], rgid as u64)?;
-    mem.write_word(syscall.args[1], egid as u64)?;
-    mem.write_word(syscall.args[2], sgid as u64)?;
+    let [rgid_ptr, egid_ptr, sgid_ptr] = [syscall.args[0], syscall.args[1], syscall.args[2]];
+    if super::try_guest_entry(thread, syscall, |mem| {
+        mem.write_word(rgid_ptr, rgid as u64)?;
+        mem.write_word(egid_ptr, egid as u64)?;
+        mem.write_word(sgid_ptr, sgid as u64)
+    })?
+    .is_none()
+    {
+        return Ok(());
+    }
 
     let regs = thread.tracee.registers.load::<EntryStop>()?;
     syscall.suppress(Ok(0), &regs)?;
@@ -139,15 +152,33 @@ pub fn getgroups_entry(thread: &mut TracedThread, syscall: &mut CurrentSyscall) 
     }
 
     if buf_ptr != 0 {
-        let env = thread.env.lock();
-        let mem = &thread.tracee.memory;
-        for (i, &gid) in env.virtual_identity.groups.iter().enumerate() {
-            mem.write_word(
-                buf_ptr + (i * std::mem::size_of::<u32>()) as u64,
-                gid as u64,
-            )?;
+        let write_res: nix::Result<()> = {
+            let env = thread.env.lock();
+            let mem = &thread.tracee.memory;
+            env.virtual_identity
+                .groups
+                .iter()
+                .enumerate()
+                .try_for_each(|(i, &gid)| {
+                    mem.write_word(
+                        buf_ptr + (i * std::mem::size_of::<u32>()) as u64,
+                        gid as u64,
+                    )
+                })
+        };
+        match write_res {
+            Ok(()) => {}
+            Err(Errno::EFAULT) => {
+                debug!(
+                    syscall = %syscall.nr,
+                    buf_ptr = %util::fmt::Hex(buf_ptr),
+                    "Guest groups buffer fault at entry, suppressing syscall with EFAULT"
+                );
+                super::suppress(thread, syscall, Err(Errno::EFAULT))?;
+                return Ok(());
+            }
+            Err(e) => return Err(e.into()),
         }
-        drop(env);
     }
 
     let regs = thread.tracee.registers.load::<EntryStop>()?;
@@ -168,12 +199,17 @@ pub fn setgroups_entry(thread: &mut TracedThread, syscall: &mut CurrentSyscall) 
     let new_groups = if count == 0 || list_ptr == 0 {
         Vec::new()
     } else {
-        let mem = &thread.tracee.memory;
-        let mut groups = Vec::with_capacity(count);
-        for i in 0..count {
-            let gid = mem.read_word(list_ptr + (i * std::mem::size_of::<u32>()) as u64)?;
-            groups.push(gid as u32);
-        }
+        let Some(groups) = super::try_guest_entry(thread, syscall, |mem| {
+            let mut groups = Vec::with_capacity(count);
+            for i in 0..count {
+                let gid = mem.read_word(list_ptr + (i * std::mem::size_of::<u32>()) as u64)?;
+                groups.push(gid as u32);
+            }
+            Ok(groups)
+        })?
+        else {
+            return Ok(());
+        };
         groups
     };
 
@@ -308,9 +344,25 @@ pub fn uname_utsname_rewrite(thread: &mut TracedThread, syscall: &CurrentSyscall
         (env.hostname.clone(), env.domainname.clone())
     };
 
-    write_uts_field(thread, buf_addr, UTSNAME_NODENAME_OFFSET, &hostname)?;
+    if write_uts_field(
+        thread,
+        syscall,
+        buf_addr,
+        UTSNAME_NODENAME_OFFSET,
+        &hostname,
+    )?
+    .is_break()
+    {
+        return Ok(());
+    }
     if let Some(domainname) = domainname.as_deref() {
-        write_uts_field(thread, buf_addr, UTSNAME_DOMAINNAME_OFFSET, domainname)?;
+        let _ = write_uts_field(
+            thread,
+            syscall,
+            buf_addr,
+            UTSNAME_DOMAINNAME_OFFSET,
+            domainname,
+        )?;
     }
 
     Ok(())
@@ -319,11 +371,12 @@ pub fn uname_utsname_rewrite(thread: &mut TracedThread, syscall: &CurrentSyscall
 /// Write `value` + NUL into one `utsname` string field, leaving the rest of
 /// the field as the kernel wrote it.
 fn write_uts_field(
-    thread: &TracedThread,
+    thread: &mut TracedThread,
+    syscall: &CurrentSyscall,
     buf_addr: u64,
     offset: usize,
     value: &OsStr,
-) -> Result<()> {
+) -> Result<ControlFlow<()>> {
     // A `utsname` field holds 65 bytes *including* the NUL terminator. If the
     // virtual name ever outgrows that budget, bail instead of spilling into the
     // next field.
@@ -350,13 +403,11 @@ fn write_uts_field(
 
     // `CRope` carries its trailing NUL terminator; the field's remaining bytes
     // are left as the kernel wrote them.
-    thread
-        .tracee
-        .memory
-        .write_rope(addr, c_value)
-        .with_context(|| format!("UNAME: Failed to write UTS field at {:#x}", addr))?;
+    if super::try_guest_exit(thread, syscall, |mem| mem.write_rope(addr, c_value))?.is_none() {
+        return Ok(ControlFlow::Break(()));
+    }
 
-    Ok(())
+    Ok(ControlFlow::Continue(()))
 }
 
 /// Which `utsname` field a `set*name` syscall targets.

@@ -477,7 +477,7 @@ fn synthesize_stat_data(
             0o40755u32
         };
 
-        match def.args[stat_buf_ptr_arg_idx].kind {
+        let write_res = match def.args[stat_buf_ptr_arg_idx].kind {
             ArgKind::StructPtr {
                 struct_name: "statx",
                 ..
@@ -510,7 +510,7 @@ fn synthesize_stat_data(
                 thread
                     .tracee
                     .memory
-                    .write_bytes(stat_buf_ptr, stx.as_bytes())?;
+                    .write_bytes(stat_buf_ptr, stx.as_bytes())
             }
             ArgKind::StructPtr {
                 struct_name: "stat",
@@ -540,13 +540,27 @@ fn synthesize_stat_data(
                 thread
                     .tracee
                     .memory
-                    .write_bytes(stat_buf_ptr, st.as_bytes())?;
+                    .write_bytes(stat_buf_ptr, st.as_bytes())
             }
             _ => bail!(
                 "Unsupported stat struct for synthesize: {:?}",
                 def.args[stat_buf_ptr_arg_idx].kind
             ),
         };
+
+        match write_res {
+            Ok(()) => {}
+            Err(Errno::EFAULT) => {
+                debug!(
+                    syscall = %syscall.nr,
+                    stat_buf_ptr = %util::fmt::Hex(stat_buf_ptr),
+                    "Guest stat buffer fault at entry, suppressing syscall with EFAULT"
+                );
+                syscall.suppress(Err(Errno::EFAULT), entry_regs)?;
+                return Ok(());
+            }
+            Err(e) => return Err(e.into()),
+        }
 
         debug!(
             stat_buf_ptr = %util::fmt::Hex(stat_buf_ptr),
@@ -592,7 +606,11 @@ pub fn readlink_rewrite_exit(thread: &mut TracedThread, syscall: &CurrentSyscall
         .ok_or_else(|| anyhow!("readlink syscall must have output buffer in registry"))?;
     let buf_ptr = syscall.args[buf_idx];
 
-    let host_path_bytes = thread.tracee.memory.read_bytes(buf_ptr, len)?;
+    let Some(host_path_bytes) =
+        super::try_guest_exit(thread, syscall, |mem| mem.read_bytes(buf_ptr, len))?
+    else {
+        return Ok(());
+    };
 
     debug!(
         target = ?Path::new(OsStr::from_bytes(&host_path_bytes)),
@@ -630,10 +648,13 @@ pub fn readlink_rewrite_exit(thread: &mut TracedThread, syscall: &CurrentSyscall
         let buf_size = syscall.args[bufsiz_idx] as usize;
         let write_len = std::cmp::min(guest_bytes.len(), buf_size);
 
-        thread
-            .tracee
-            .memory
-            .write_bytes(buf_ptr, &guest_bytes[..write_len])?;
+        if super::try_guest_exit(thread, syscall, |mem| {
+            mem.write_bytes(buf_ptr, &guest_bytes[..write_len])
+        })?
+        .is_none()
+        {
+            return Ok(());
+        }
 
         let regs = thread.tracee.registers.load::<ExitStop>()?;
         regs.with(|r| r.result = Ok(write_len as u64))?;

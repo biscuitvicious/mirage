@@ -1,3 +1,4 @@
+use nix::errno::Errno;
 use tracing::{debug, error, warn};
 
 use util::err::IntoNixErrno;
@@ -61,6 +62,14 @@ pub fn try_getdents64_merge(
                 "getdents64: readdir session result"
             );
             regs.with(|r| r.result = Ok(bytes as u64))?;
+        }
+        Ok(Err(Errno::EFAULT)) => {
+            debug!(
+                fd,
+                buf_addr = %util::fmt::Hex(buf_addr),
+                "getdents64: guest buffer fault at exit, returning EFAULT from syscall"
+            );
+            regs.with(|r| r.result = Err(Errno::EFAULT))?;
         }
         Ok(Err(e)) => return Err(e.into()),
         Err(e) => {

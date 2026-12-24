@@ -46,7 +46,13 @@ pub fn fstat_synthetic_entry(
         ..Default::default()
     };
 
-    thread.tracee.memory.write_bytes(buf_ptr, st.as_bytes())?;
+    if super::try_guest_entry(thread, syscall, |mem| {
+        mem.write_bytes(buf_ptr, st.as_bytes())
+    })?
+    .is_none()
+    {
+        return Ok(ControlFlow::Break(()));
+    }
 
     debug!(
         fd,
