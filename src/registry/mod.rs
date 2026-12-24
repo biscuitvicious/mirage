@@ -1,3 +1,4 @@
+mod extra;
 pub mod ffi;
 pub mod types;
 
@@ -22,6 +23,11 @@ impl Default for Registry {
         for sysnr in generated::SYSNR_MAP.values() {
             if let Some(def) = generated::REGISTRY.get(sysnr) {
                 defs.insert(*sysnr, *def);
+            }
+        }
+        for &(sysnr, def) in extra::EXTRA_REGISTRY {
+            if generated::SYSNR_MAP.values().any(|&s| s == sysnr) {
+                defs.entry(sysnr).or_insert(def);
             }
         }
         Self { defs }

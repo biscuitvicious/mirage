@@ -49,7 +49,7 @@ pub fn resolve_fd(thread: &TracedThread, fd: u64) -> Result<PathBuf> {
 
 fn fd_virtualize_intent(nr: Sysnr, args: &[u64]) -> Option<Intent> {
     match nr {
-        fchmod | fchown | ftruncate | fallocate => Some(Intent::Write),
+        fchmod | fchown | ftruncate | fallocate | fsetxattr | fremovexattr => Some(Intent::Write),
         utimensat if args[1] == 0 => Some(Intent::Write),
         _ => None,
     }
@@ -71,6 +71,27 @@ pub fn try_fd_virtualization(
     thread: &mut TracedThread,
     syscall: &mut CurrentSyscall,
 ) -> Result<ControlFlow<()>> {
+    if matches!(syscall.nr, fgetxattr | flistxattr) {
+        let fd = syscall.args[0];
+        if thread.env.lock().synthetic_fds.contains(&fd) {
+            let regs = thread.tracee.registers.load::<EntryStop>()?;
+            let res = if syscall.nr == fgetxattr {
+                Err(Errno::ENODATA)
+            } else {
+                Ok(0)
+            };
+            debug!(
+                syscall = %syscall.nr,
+                fd,
+                ?res,
+                "Synthetic FD: suppressing read-only xattr syscall"
+            );
+            syscall.suppress(res, &regs)?;
+            return Ok(ControlFlow::Break(()));
+        }
+        return Ok(ControlFlow::Continue(()));
+    }
+
     let Some(intent) = fd_virtualize_intent(syscall.nr, &syscall.args) else {
         return Ok(ControlFlow::Continue(()));
     };

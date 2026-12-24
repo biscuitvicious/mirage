@@ -368,6 +368,25 @@ fn auto_resolve_path_arg(
             return Ok(());
         }
 
+        {
+            use crate::registry::generated::Sysnr::*;
+            match syscall.nr {
+                getxattr | lgetxattr => {
+                    syscall.suppress(Err(Errno::ENODATA), &regs)?;
+                    return Ok(());
+                }
+                listxattr | llistxattr => {
+                    syscall.suppress(Ok(0), &regs)?;
+                    return Ok(());
+                }
+                setxattr | lsetxattr | removexattr | lremovexattr => {
+                    syscall.suppress(Err(Errno::EOPNOTSUPP), &regs)?;
+                    return Ok(());
+                }
+                _ => {}
+            }
+        }
+
         if (intent == Intent::Mkdir || def.name == "chdir") && resolved.is_virtual {
             let mut env = thread.env.lock();
             env.cwd = resolved.guest_path.clone();

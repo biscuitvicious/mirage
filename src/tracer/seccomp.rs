@@ -111,11 +111,23 @@ pub const SECCOMP_TRACE_SYSCALLS: &[Sysnr] = &[
     Sysnr::fchown,        // fd ownership change (synthetic fd virtualization)
     Sysnr::fchownat,      // file ownership change (dirfd variant)
     Sysnr::fallocate,     // fd space allocation (synthetic fd virtualization)
+    Sysnr::fgetxattr,     // fd extended attribute read
+    Sysnr::flistxattr,    // fd extended attribute list
+    Sysnr::fremovexattr,  // fd extended attribute remove
+    Sysnr::fsetxattr,     // fd extended attribute write
     Sysnr::ftruncate,     // fd truncation (synthetic fd virtualization)
+    Sysnr::getxattr,      // path extended attribute read
+    Sysnr::lgetxattr,     // symlink extended attribute read
     Sysnr::link,          // hard link creation (x86_64 legacy)
     Sysnr::linkat,        // hard link creation (dirfd variant)
+    Sysnr::listxattr,     // path extended attribute list
+    Sysnr::llistxattr,    // symlink extended attribute list
+    Sysnr::lremovexattr,  // symlink extended attribute remove
+    Sysnr::lsetxattr,     // symlink extended attribute write
     Sysnr::mknod,         // device/node creation (x86_64 legacy, device escape guard)
     Sysnr::mknodat,       // device/node creation (dirfd variant, device escape guard)
+    Sysnr::removexattr,   // path extended attribute remove
+    Sysnr::setxattr,      // path extended attribute write
     Sysnr::fcntl,         // fd control operations
     Sysnr::fstat,         // fd stat (for synthetic fd virtualization)
     Sysnr::getcwd,        // get working directory (path rewrite)
@@ -190,10 +202,22 @@ pub const SECCOMP_TRACE_SYSCALLS: &[Sysnr] = &[
     Sysnr::fchown,        // fd ownership change (synthetic fd virtualization)
     Sysnr::fchownat,      // file ownership change (dirfd variant)
     Sysnr::fallocate,     // fd space allocation (synthetic fd virtualization)
+    Sysnr::fgetxattr,     // fd extended attribute read
+    Sysnr::flistxattr,    // fd extended attribute list
+    Sysnr::fremovexattr,  // fd extended attribute remove
+    Sysnr::fsetxattr,     // fd extended attribute write
     Sysnr::ftruncate,     // fd truncation (synthetic fd virtualization)
+    Sysnr::getxattr,      // path extended attribute read
+    Sysnr::lgetxattr,     // symlink extended attribute read
     Sysnr::linkat,        // hard link creation (dirfd variant)
+    Sysnr::listxattr,     // path extended attribute list
+    Sysnr::llistxattr,    // symlink extended attribute list
+    Sysnr::lremovexattr,  // symlink extended attribute remove
     Sysnr::lseek,         // directory fd seeking (rewinddir/seekdir/telldir)
+    Sysnr::lsetxattr,     // symlink extended attribute write
     Sysnr::mknodat,       // device/node creation (dirfd variant, device escape guard)
+    Sysnr::removexattr,   // path extended attribute remove
+    Sysnr::setxattr,      // path extended attribute write
     Sysnr::fcntl,         // fd control operations
     Sysnr::fstat,         // fd stat (for synthetic fd virtualization)
     Sysnr::newfstatat,    // stat (dirfd variant)
@@ -570,6 +594,26 @@ mod tests {
         assert_eq!(simulate(getrlimit.id() as u32), SECCOMP_RET_TRACE);
         assert_eq!(simulate(setrlimit.id() as u32), SECCOMP_RET_TRACE);
         assert_eq!(simulate(prlimit64.id() as u32), SECCOMP_RET_TRACE);
+        for sysnr in [
+            getxattr,
+            lgetxattr,
+            fgetxattr,
+            setxattr,
+            lsetxattr,
+            fsetxattr,
+            listxattr,
+            llistxattr,
+            flistxattr,
+            removexattr,
+            lremovexattr,
+            fremovexattr,
+        ] {
+            assert_eq!(
+                simulate(sysnr.id() as u32),
+                SECCOMP_RET_TRACE,
+                "expected {sysnr} to be traced by BPF"
+            );
+        }
 
         #[cfg(target_arch = "x86_64")]
         {
@@ -611,6 +655,25 @@ mod tests {
         assert!(is_seccomp_traced_syscall(getrlimit));
         assert!(is_seccomp_traced_syscall(setrlimit));
         assert!(is_seccomp_traced_syscall(prlimit64));
+        for sysnr in [
+            getxattr,
+            lgetxattr,
+            fgetxattr,
+            setxattr,
+            lsetxattr,
+            fsetxattr,
+            listxattr,
+            llistxattr,
+            flistxattr,
+            removexattr,
+            lremovexattr,
+            fremovexattr,
+        ] {
+            assert!(
+                is_seccomp_traced_syscall(sysnr),
+                "expected {sysnr} in SECCOMP_TRACE_SYSCALLS"
+            );
+        }
         #[cfg(target_arch = "x86_64")]
         {
             assert!(is_seccomp_traced_syscall(rename));

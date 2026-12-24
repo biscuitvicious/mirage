@@ -131,6 +131,9 @@ impl VFS {
                 }
             }
         }
+        if !mutations.is_empty() {
+            self.clear_cache();
+        }
         Ok(())
     }
 

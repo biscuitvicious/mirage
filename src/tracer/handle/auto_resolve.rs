@@ -157,13 +157,33 @@ static AUTO_RESOLVE_MAPPING: LazyLock<AutoResolveMapping> = LazyLock::new(|| {
 
     mapping = mapping
         + [
-            fchmodat, fchmodat2, fchownat, utimensat, chmod, chown, creat, truncate,
+            fchmodat,
+            fchmodat2,
+            fchownat,
+            utimensat,
+            chmod,
+            chown,
+            creat,
+            truncate,
+            setxattr,
+            removexattr,
         ] * PathArgPolicy::write().follow()
         + [
             openat, openat2, faccessat, faccessat2, statx, open, stat, access, chdir, statfs,
+            getxattr, listxattr,
         ] * PathArgPolicy::read().follow()
-        + [readlinkat, lstat, readlink, newfstatat] * PathArgPolicy::read()
-        + [symlinkat, mknodat, mknod, lchown, symlink] * PathArgPolicy::write()
+        + [
+            readlinkat, lstat, readlink, newfstatat, lgetxattr, llistxattr,
+        ] * PathArgPolicy::read()
+        + [
+            symlinkat,
+            mknodat,
+            mknod,
+            lchown,
+            symlink,
+            lsetxattr,
+            lremovexattr,
+        ] * PathArgPolicy::write()
         + [unlinkat, rmdir, unlink] * PathArgPolicy::delete()
         + [mkdirat] * PathArgPolicy::mkdir()
         + [mkdir]
@@ -211,6 +231,64 @@ mod tests {
             assert_eq!(links, Stop);
         } else {
             panic!("Expected Single Resolve policy");
+        }
+    }
+
+    #[test]
+    fn test_xattr_auto_resolve_and_registry() {
+        use crate::registry::{ArgKind, FdKind, GLOBAL_REGISTRY, PathRelation, SyscallPathDef};
+
+        let expected = [
+            (getxattr, Read, Follow),
+            (listxattr, Read, Follow),
+            (lgetxattr, Read, Stop),
+            (llistxattr, Read, Stop),
+            (setxattr, Write, Follow),
+            (removexattr, Write, Follow),
+            (lsetxattr, Write, Stop),
+            (lremovexattr, Write, Stop),
+        ];
+
+        for (nr, exp_intent, exp_links) in expected {
+            let policy = AutoResolvePath::of(nr)
+                .unwrap_or_else(|| panic!("{nr} should have an auto-resolve policy"));
+            assert_eq!(
+                policy,
+                AutoResolvePath::Single(PathArgPolicy::Resolve {
+                    intent: exp_intent,
+                    links: exp_links,
+                }),
+                "unexpected policy for {nr}"
+            );
+
+            let def = GLOBAL_REGISTRY
+                .lookup(nr)
+                .unwrap_or_else(|| panic!("{nr} should be in GLOBAL_REGISTRY"));
+            assert_eq!(
+                def.paths,
+                PathRelation::Single(SyscallPathDef {
+                    path_idx: 0,
+                    dirfd_idx: None,
+                }),
+                "unexpected path relation for {nr}"
+            );
+        }
+
+        for nr in [fgetxattr, flistxattr, fsetxattr, fremovexattr] {
+            let def = GLOBAL_REGISTRY
+                .lookup(nr)
+                .unwrap_or_else(|| panic!("{nr} should be in GLOBAL_REGISTRY"));
+            assert!(
+                matches!(
+                    def.args[0].kind,
+                    ArgKind::Fd {
+                        kind: FdKind::Generic,
+                        ..
+                    }
+                ),
+                "expected generic fd at arg 0 for {nr}, got {:?}",
+                def.args[0].kind
+            );
         }
     }
 }

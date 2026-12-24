@@ -2972,3 +2972,502 @@ fn test_dup2_dup3_overwrite_cleans_up_readdir_and_synthetic_fd(
     let _: () = probe(())?;
     Ok(())
 }
+
+/// Extended-attribute syscalls (`*xattr`) must be translated through the VFS:
+/// RW bind mounts, symlink follow vs nofollow, RO `EROFS` guards (path and FD),
+/// overlay CoW with immediate read-cache invalidation and whiteouts, and
+/// virtual ancestor / synthetic FD handling.
+#[apply(gauntlet_test)]
+fn test_xattr_virtualization_cow_ro_symlinks_and_synthetic_fds(
+    #[case] gauntlet: Gauntlet,
+) -> Result<()> {
+    use std::{ffi::CString, os::unix::ffi::OsStrExt, path::PathBuf};
+
+    if !gauntlet.is_library() {
+        return Ok(());
+    }
+
+    let mut ovl_lower = PathBuf::new();
+    let mut ovl_upper = PathBuf::new();
+    let gauntlet = gauntlet
+        .with_tmp_bind_mount("/virt_xattr/rw", AccessMode::ReadWrite, |host| {
+            fs::write(host.join("target.txt"), "t")?;
+            fs::write(host.join("other.txt"), "o")?;
+            std::os::unix::fs::symlink("/virt_xattr/rw/target.txt", host.join("link.txt"))?;
+            Ok(())
+        })
+        .with_tmp_bind_mount("/virt_xattr/ro", AccessMode::ReadOnly, |host| {
+            fs::write(host.join("ro.txt"), "r")?;
+            Ok(())
+        })
+        .with_basic_tmp_overlay_mount("/virt_xattr/ovl", |ovl| {
+            ovl_lower = ovl.lower("lower.txt");
+            ovl_upper = ovl.upper("lower.txt");
+            fs::write(&ovl_lower, "from-lower")?;
+            fs::write(ovl.lower("deleted.txt"), "del")?;
+            Ok(())
+        });
+
+    let mirage = case_mirage(&gauntlet);
+    let probe = register_guest_entrypoint!(&mirage, |_unused: ()| -> GuestResult<(), String> {
+        let mut failures: Vec<String> = Vec::new();
+        let last_err = || io::Error::last_os_error().raw_os_error().unwrap_or(0);
+
+        let sys_setxattr =
+            |nr: libc::c_long, path: &CStr, name: &CStr, val: &[u8]| -> (libc::c_long, i32) {
+                let rc = unsafe {
+                    libc::syscall(
+                        nr,
+                        path.as_ptr(),
+                        name.as_ptr(),
+                        val.as_ptr(),
+                        val.len(),
+                        0i32,
+                    )
+                };
+                (rc, if rc < 0 { last_err() } else { 0 })
+            };
+        let sys_getxattr =
+            |nr: libc::c_long, path: &CStr, name: &CStr, buf: &mut [u8]| -> (libc::c_long, i32) {
+                let rc = unsafe {
+                    libc::syscall(
+                        nr,
+                        path.as_ptr(),
+                        name.as_ptr(),
+                        buf.as_mut_ptr(),
+                        buf.len(),
+                    )
+                };
+                (rc, if rc < 0 { last_err() } else { 0 })
+            };
+        let sys_listxattr =
+            |nr: libc::c_long, path: &CStr, buf: &mut [u8]| -> (libc::c_long, i32) {
+                let rc = unsafe { libc::syscall(nr, path.as_ptr(), buf.as_mut_ptr(), buf.len()) };
+                (rc, if rc < 0 { last_err() } else { 0 })
+            };
+        let sys_removexattr = |nr: libc::c_long, path: &CStr, name: &CStr| -> (libc::c_long, i32) {
+            let rc = unsafe { libc::syscall(nr, path.as_ptr(), name.as_ptr()) };
+            (rc, if rc < 0 { last_err() } else { 0 })
+        };
+
+        let sys_fsetxattr = |fd: i32, name: &CStr, val: &[u8]| -> (libc::c_long, i32) {
+            let rc = unsafe {
+                libc::syscall(
+                    libc::SYS_fsetxattr,
+                    fd,
+                    name.as_ptr(),
+                    val.as_ptr(),
+                    val.len(),
+                    0i32,
+                )
+            };
+            (rc, if rc < 0 { last_err() } else { 0 })
+        };
+        let sys_fgetxattr = |fd: i32, name: &CStr, buf: &mut [u8]| -> (libc::c_long, i32) {
+            let rc = unsafe {
+                libc::syscall(
+                    libc::SYS_fgetxattr,
+                    fd,
+                    name.as_ptr(),
+                    buf.as_mut_ptr(),
+                    buf.len(),
+                )
+            };
+            (rc, if rc < 0 { last_err() } else { 0 })
+        };
+        let sys_flistxattr = |fd: i32, buf: &mut [u8]| -> (libc::c_long, i32) {
+            let rc =
+                unsafe { libc::syscall(libc::SYS_flistxattr, fd, buf.as_mut_ptr(), buf.len()) };
+            (rc, if rc < 0 { last_err() } else { 0 })
+        };
+        let sys_fremovexattr = |fd: i32, name: &CStr| -> (libc::c_long, i32) {
+            let rc = unsafe { libc::syscall(libc::SYS_fremovexattr, fd, name.as_ptr()) };
+            (rc, if rc < 0 { last_err() } else { 0 })
+        };
+
+        let check_eq = |failures: &mut Vec<String>,
+                        label: &str,
+                        got: (libc::c_long, i32),
+                        exp: (libc::c_long, i32)| {
+            if got != exp {
+                failures.push(format!("{label}: expected {exp:?}, got {got:?}"));
+            }
+        };
+
+        let mut buf = [0u8; 256];
+        let mut lbuf = [0u8; 256];
+
+        // 1. RW bind mount path round-trip.
+        {
+            let target = c"/virt_xattr/rw/target.txt";
+            let other = c"/virt_xattr/rw/other.txt";
+            let key = c"user.mirage";
+            let lkey = c"user.ltest";
+
+            check_eq(
+                &mut failures,
+                "s1 setxattr(target)",
+                sys_setxattr(libc::SYS_setxattr, target, key, b"target-val"),
+                (0, 0),
+            );
+            let (n, err) = sys_getxattr(libc::SYS_getxattr, target, key, &mut buf);
+            if n != 10 || &buf[..10] != b"target-val" {
+                failures.push(format!(
+                    "s1 getxattr(target): expected b\"target-val\", got (n={n}, err={err})"
+                ));
+            }
+            let (ln, lerr) = sys_listxattr(libc::SYS_listxattr, target, &mut lbuf);
+            if ln <= 0
+                || !lbuf[..ln as usize]
+                    .windows(key.to_bytes_with_nul().len())
+                    .any(|w| w == key.to_bytes_with_nul())
+            {
+                failures.push(format!(
+                    "s1 listxattr(target): expected user.mirage, got (ln={ln}, err={lerr})"
+                ));
+            }
+
+            check_eq(
+                &mut failures,
+                "s1 lsetxattr(other)",
+                sys_setxattr(libc::SYS_lsetxattr, other, lkey, b"lval"),
+                (0, 0),
+            );
+            let (n, err) = sys_getxattr(libc::SYS_lgetxattr, other, lkey, &mut buf);
+            if n != 4 || &buf[..4] != b"lval" {
+                failures.push(format!(
+                    "s1 lgetxattr(other): expected b\"lval\", got (n={n}, err={err})"
+                ));
+            }
+            let (ln, lerr) = sys_listxattr(libc::SYS_llistxattr, other, &mut lbuf);
+            if ln <= 0
+                || !lbuf[..ln as usize]
+                    .windows(lkey.to_bytes_with_nul().len())
+                    .any(|w| w == lkey.to_bytes_with_nul())
+            {
+                failures.push(format!(
+                    "s1 llistxattr(other): expected user.ltest, got (ln={ln}, err={lerr})"
+                ));
+            }
+            check_eq(
+                &mut failures,
+                "s1 lremovexattr(other)",
+                sys_removexattr(libc::SYS_lremovexattr, other, lkey),
+                (0, 0),
+            );
+            check_eq(
+                &mut failures,
+                "s1 lgetxattr(other) after remove",
+                sys_getxattr(libc::SYS_lgetxattr, other, lkey, &mut buf),
+                (-1, libc::ENODATA),
+            );
+        }
+
+        // 2. Symlink follow vs nofollow.
+        {
+            let link = c"/virt_xattr/rw/link.txt";
+            let key = c"user.mirage";
+
+            let (n, err) = sys_getxattr(libc::SYS_getxattr, link, key, &mut buf);
+            if n != 10 || &buf[..10] != b"target-val" {
+                failures.push(format!(
+                    "s2 getxattr(link): expected b\"target-val\", got (n={n}, err={err})"
+                ));
+            }
+            check_eq(
+                &mut failures,
+                "s2 lgetxattr(link)",
+                sys_getxattr(libc::SYS_lgetxattr, link, key, &mut buf),
+                (-1, libc::ENODATA),
+            );
+            check_eq(
+                &mut failures,
+                "s2 llistxattr(link)",
+                sys_listxattr(libc::SYS_llistxattr, link, &mut lbuf),
+                (0, 0),
+            );
+            check_eq(
+                &mut failures,
+                "s2 lsetxattr(link)",
+                sys_setxattr(libc::SYS_lsetxattr, link, key, b"x"),
+                (-1, libc::EPERM),
+            );
+        }
+
+        // 3. RW bind mount FD round-trip.
+        {
+            let fd = unsafe {
+                libc::open(
+                    c"/virt_xattr/rw/other.txt".as_ptr(),
+                    libc::O_RDWR | libc::O_CLOEXEC,
+                )
+            };
+            if fd < 0 {
+                failures.push(format!("s3 open(other.txt) failed: err={}", last_err()));
+            } else {
+                let fkey = c"user.fdtest";
+                check_eq(
+                    &mut failures,
+                    "s3 fsetxattr(other)",
+                    sys_fsetxattr(fd, fkey, b"fdval"),
+                    (0, 0),
+                );
+                let (n, err) = sys_fgetxattr(fd, fkey, &mut buf);
+                if n != 5 || &buf[..5] != b"fdval" {
+                    failures.push(format!(
+                        "s3 fgetxattr(other): expected b\"fdval\", got (n={n}, err={err})"
+                    ));
+                }
+                let (ln, lerr) = sys_flistxattr(fd, &mut lbuf);
+                if ln <= 0
+                    || !lbuf[..ln as usize]
+                        .windows(fkey.to_bytes_with_nul().len())
+                        .any(|w| w == fkey.to_bytes_with_nul())
+                {
+                    failures.push(format!(
+                        "s3 flistxattr(other): expected user.fdtest, got (ln={ln}, err={lerr})"
+                    ));
+                }
+                check_eq(
+                    &mut failures,
+                    "s3 fremovexattr(other)",
+                    sys_fremovexattr(fd, fkey),
+                    (0, 0),
+                );
+                check_eq(
+                    &mut failures,
+                    "s3 fgetxattr(other) after remove",
+                    sys_fgetxattr(fd, fkey, &mut buf),
+                    (-1, libc::ENODATA),
+                );
+                unsafe { libc::close(fd) };
+            }
+        }
+
+        // 4. RO bind mount guards (path and FD).
+        {
+            let ro = c"/virt_xattr/ro/ro.txt";
+            let key = c"user.ro";
+            check_eq(
+                &mut failures,
+                "s4 setxattr(ro)",
+                sys_setxattr(libc::SYS_setxattr, ro, key, b"v"),
+                (-1, libc::EROFS),
+            );
+            check_eq(
+                &mut failures,
+                "s4 lsetxattr(ro)",
+                sys_setxattr(libc::SYS_lsetxattr, ro, key, b"v"),
+                (-1, libc::EROFS),
+            );
+            check_eq(
+                &mut failures,
+                "s4 removexattr(ro)",
+                sys_removexattr(libc::SYS_removexattr, ro, key),
+                (-1, libc::EROFS),
+            );
+            check_eq(
+                &mut failures,
+                "s4 lremovexattr(ro)",
+                sys_removexattr(libc::SYS_lremovexattr, ro, key),
+                (-1, libc::EROFS),
+            );
+
+            let fd = unsafe { libc::open(ro.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
+            if fd < 0 {
+                failures.push(format!("s4 open(ro.txt) failed: err={}", last_err()));
+            } else {
+                check_eq(
+                    &mut failures,
+                    "s4 fsetxattr(ro)",
+                    sys_fsetxattr(fd, key, b"v"),
+                    (-1, libc::EROFS),
+                );
+                check_eq(
+                    &mut failures,
+                    "s4 fremovexattr(ro)",
+                    sys_fremovexattr(fd, key),
+                    (-1, libc::EROFS),
+                );
+                let (ln, lerr) = sys_flistxattr(fd, &mut lbuf);
+                if ln < 0 {
+                    failures.push(format!(
+                        "s4 flistxattr(ro): expected >= 0, got (ln={ln}, err={lerr})"
+                    ));
+                }
+                check_eq(
+                    &mut failures,
+                    "s4 fgetxattr(ro)",
+                    sys_fgetxattr(fd, key, &mut buf),
+                    (-1, libc::ENODATA),
+                );
+                unsafe { libc::close(fd) };
+            }
+        }
+
+        // 5. Overlay CoW + immediate read-cache invalidation + whiteout.
+        {
+            let lower = c"/virt_xattr/ovl/lower.txt";
+            let deleted = c"/virt_xattr/ovl/deleted.txt";
+            let key = c"user.cow";
+
+            // Warm VFS read cache with the lower layer path.
+            check_eq(
+                &mut failures,
+                "s5 initial getxattr(lower)",
+                sys_getxattr(libc::SYS_getxattr, lower, key, &mut buf),
+                (-1, libc::ENODATA),
+            );
+            check_eq(
+                &mut failures,
+                "s5 setxattr(lower)",
+                sys_setxattr(libc::SYS_setxattr, lower, key, b"upper-only"),
+                (0, 0),
+            );
+            let (n, err) = sys_getxattr(libc::SYS_getxattr, lower, key, &mut buf);
+            if n != 10 || &buf[..10] != b"upper-only" {
+                failures.push(format!("s5 getxattr(lower) after copy-up: expected b\"upper-only\", got (n={n}, err={err})"));
+            }
+            check_eq(
+                &mut failures,
+                "s5 removexattr(lower)",
+                sys_removexattr(libc::SYS_removexattr, lower, key),
+                (0, 0),
+            );
+            check_eq(
+                &mut failures,
+                "s5 setxattr(lower) kept",
+                sys_setxattr(libc::SYS_setxattr, lower, key, b"kept-in-upper"),
+                (0, 0),
+            );
+
+            if let Err(e) = fs::remove_file("/virt_xattr/ovl/deleted.txt") {
+                failures.push(format!("s5 remove_file(deleted.txt) failed: {e}"));
+            } else {
+                check_eq(
+                    &mut failures,
+                    "s5 getxattr(deleted)",
+                    sys_getxattr(libc::SYS_getxattr, deleted, key, &mut buf),
+                    (-1, libc::ENOENT),
+                );
+            }
+        }
+
+        // 6. Virtual ancestor (/virt_xattr) + synthetic FD.
+        {
+            let virt = c"/virt_xattr";
+            let key = c"user.mirage";
+            check_eq(
+                &mut failures,
+                "s6 getxattr(virt)",
+                sys_getxattr(libc::SYS_getxattr, virt, key, &mut buf),
+                (-1, libc::ENODATA),
+            );
+            check_eq(
+                &mut failures,
+                "s6 lgetxattr(virt)",
+                sys_getxattr(libc::SYS_lgetxattr, virt, key, &mut buf),
+                (-1, libc::ENODATA),
+            );
+            check_eq(
+                &mut failures,
+                "s6 listxattr(virt)",
+                sys_listxattr(libc::SYS_listxattr, virt, &mut lbuf),
+                (0, 0),
+            );
+            check_eq(
+                &mut failures,
+                "s6 llistxattr(virt)",
+                sys_listxattr(libc::SYS_llistxattr, virt, &mut lbuf),
+                (0, 0),
+            );
+
+            const SYNTH_XATTR_FD: i32 = 55;
+            let synth_raw = unsafe {
+                libc::open(
+                    virt.as_ptr(),
+                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+                )
+            };
+            if synth_raw < 0 {
+                failures.push(format!("s6 open(/virt_xattr) failed: err={}", last_err()));
+            } else {
+                let rc = unsafe { libc::dup2(synth_raw, SYNTH_XATTR_FD) };
+                unsafe { libc::close(synth_raw) };
+                if rc != SYNTH_XATTR_FD {
+                    failures.push(format!(
+                        "s6 dup2({synth_raw}, {SYNTH_XATTR_FD}) returned {rc}: err={}",
+                        last_err()
+                    ));
+                } else {
+                    check_eq(
+                        &mut failures,
+                        "s6 fgetxattr(synth)",
+                        sys_fgetxattr(SYNTH_XATTR_FD, key, &mut buf),
+                        (-1, libc::ENODATA),
+                    );
+                    check_eq(
+                        &mut failures,
+                        "s6 flistxattr(synth)",
+                        sys_flistxattr(SYNTH_XATTR_FD, &mut lbuf),
+                        (0, 0),
+                    );
+                    check_eq(
+                        &mut failures,
+                        "s6 fsetxattr(synth)",
+                        sys_fsetxattr(SYNTH_XATTR_FD, key, b"v"),
+                        (-1, libc::EBUSY),
+                    );
+                    check_eq(
+                        &mut failures,
+                        "s6 fremovexattr(synth)",
+                        sys_fremovexattr(SYNTH_XATTR_FD, key),
+                        (-1, libc::EBUSY),
+                    );
+                    unsafe { libc::close(SYNTH_XATTR_FD) };
+                }
+            }
+        }
+
+        if !failures.is_empty() {
+            return Err(failures.join("\n"));
+        }
+
+        Ok(())
+    });
+    let _: () = probe(())?;
+
+    // Host-side CoW check: lower layer must stay untouched, upper layer must carry the xattr.
+    let key = c"user.cow";
+    let lower_c = CString::new(ovl_lower.as_os_str().as_bytes()).unwrap();
+    let upper_c = CString::new(ovl_upper.as_os_str().as_bytes()).unwrap();
+    let mut hbuf = [0u8; 64];
+    let lower_rc = unsafe {
+        libc::syscall(
+            libc::SYS_getxattr,
+            lower_c.as_ptr(),
+            key.as_ptr(),
+            hbuf.as_mut_ptr(),
+            hbuf.len(),
+        )
+    };
+    let lower_err = io::Error::last_os_error().raw_os_error().unwrap_or(0);
+    assert_eq!(
+        (lower_rc, lower_err),
+        (-1, libc::ENODATA),
+        "lower overlay file must not gain user.cow xattr"
+    );
+    let upper_rc = unsafe {
+        libc::syscall(
+            libc::SYS_getxattr,
+            upper_c.as_ptr(),
+            key.as_ptr(),
+            hbuf.as_mut_ptr(),
+            hbuf.len(),
+        )
+    };
+    assert_eq!(upper_rc, 13, "upper overlay file must carry user.cow");
+    assert_eq!(&hbuf[..13], b"kept-in-upper");
+
+    Ok(())
+}
