@@ -159,10 +159,10 @@ pub fn syscall_exit_stop(thread: &mut TracedThread, mut syscall: CurrentSyscall)
             close::range_cleanup_exit(thread, &mut syscall)?;
         }
         dup | dup2 | dup3 => {
-            dup::track_exit(thread, &syscall)?;
+            dup::track_exit(thread, &syscall);
         }
         fcntl => {
-            dup::fcntl_track_exit(thread, &syscall)?;
+            dup::fcntl_track_exit(thread, &syscall);
         }
 
         stat | lstat | fstat | newfstatat | statx => {

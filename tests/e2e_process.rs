@@ -2579,3 +2579,396 @@ fn test_dir_lseek_rewinddir_seekdir_telldir(#[case] gauntlet: Gauntlet) -> Resul
     let _: () = probe(())?;
     Ok(())
 }
+
+/// `dup2`/`dup3` overwriting an open FD must close any stale `ReaddirSession`,
+/// clear stale `synthetic_fds` state, handle self-dup as a no-op, validate
+/// `dup3` arguments on synthetic FDs, and clear `fd_paths` when overwriting
+/// with a non-path FD (e.g., a pipe).
+#[apply(gauntlet_test)]
+fn test_dup2_dup3_overwrite_cleans_up_readdir_and_synthetic_fd(
+    #[case] gauntlet: Gauntlet,
+) -> Result<()> {
+    if !gauntlet.is_library() {
+        return Ok(());
+    }
+    let gauntlet = gauntlet
+        .with_tmp_bind_mount("/virt_dup/dir_a", AccessMode::ReadWrite, |host| {
+            fs::write(host.join("only_in_a.txt"), "a")?;
+            Ok(())
+        })
+        .with_tmp_bind_mount("/virt_dup/dir_b", AccessMode::ReadWrite, |host| {
+            fs::write(host.join("only_in_b.txt"), "b")?;
+            fs::write(host.join("regular.txt"), "hello world")?;
+            Ok(())
+        });
+    let mirage = case_mirage(&gauntlet);
+    let probe = register_guest_entrypoint!(&mirage, |_unused: ()| -> GuestResult<(), String> {
+        let read_dir_names_via_getdents64 = |fd: i32| -> std::result::Result<Vec<String>, String> {
+            let mut dbuf = [0u8; 4096];
+            let mut names = Vec::new();
+            loop {
+                let n = unsafe {
+                    libc::syscall(libc::SYS_getdents64, fd, dbuf.as_mut_ptr(), dbuf.len())
+                };
+                if n < 0 {
+                    return Err(format!(
+                        "getdents64({fd}) failed: {}",
+                        io::Error::last_os_error()
+                    ));
+                }
+                if n == 0 {
+                    break;
+                }
+                let mut off = 0usize;
+                while off < n as usize {
+                    let reclen = u16::from_ne_bytes([dbuf[off + 16], dbuf[off + 17]]) as usize;
+                    let name = unsafe { CStr::from_ptr(dbuf.as_ptr().add(off + 19).cast()) };
+                    names.push(name.to_string_lossy().into_owned());
+                    off += reclen;
+                }
+            }
+            Ok(names)
+        };
+
+        let mut failures: Vec<String> = Vec::new();
+
+        // Scenario 1: dup2(dir_b, dir_a) must close stale ReaddirSession on dir_a.
+        {
+            let fd_a = unsafe {
+                libc::open(
+                    c"/virt_dup/dir_a".as_ptr(),
+                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+                )
+            };
+            let fd_b = unsafe {
+                libc::open(
+                    c"/virt_dup/dir_b".as_ptr(),
+                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+                )
+            };
+            if fd_a < 0 || fd_b < 0 {
+                return Err(format!(
+                    "scenario 1 open failed: fd_a={fd_a}, fd_b={fd_b}, err={}",
+                    io::Error::last_os_error()
+                ));
+            }
+            let names_a = read_dir_names_via_getdents64(fd_a)?;
+            if !names_a.iter().any(|n| n == "only_in_a.txt") {
+                return Err(format!(
+                    "scenario 1 initial dir_a missing only_in_a.txt: {names_a:?}"
+                ));
+            }
+            let rc = unsafe { libc::dup2(fd_b, fd_a) };
+            if rc != fd_a {
+                return Err(format!(
+                    "scenario 1 dup2({fd_b}, {fd_a}) returned {rc}: {}",
+                    io::Error::last_os_error()
+                ));
+            }
+            let after = read_dir_names_via_getdents64(fd_a)?;
+            if !after.iter().any(|n| n == "only_in_b.txt")
+                || !after.iter().any(|n| n == "regular.txt")
+                || after.iter().any(|n| n == "only_in_a.txt")
+            {
+                failures.push(format!(
+                    "scenario 1 dup2(dir_b, dir_a) stale readdir session: expected dir_b entries, got {after:?}"
+                ));
+            }
+            unsafe {
+                libc::close(fd_a);
+                libc::close(fd_b);
+            }
+        }
+
+        // Scenario 2: dup3(file_fd, dir_fd, O_CLOEXEC) must close stale ReaddirSession so lseek
+        // hits file.
+        {
+            let dir_fd = unsafe {
+                libc::open(
+                    c"/virt_dup/dir_a".as_ptr(),
+                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+                )
+            };
+            let file_fd = unsafe {
+                libc::open(
+                    c"/virt_dup/dir_b/regular.txt".as_ptr(),
+                    libc::O_RDONLY | libc::O_CLOEXEC,
+                )
+            };
+            if dir_fd < 0 || file_fd < 0 {
+                return Err(format!(
+                    "scenario 2 open failed: dir_fd={dir_fd}, file_fd={file_fd}, err={}",
+                    io::Error::last_os_error()
+                ));
+            }
+            let _ = read_dir_names_via_getdents64(dir_fd)?;
+            let rc = unsafe { libc::syscall(libc::SYS_dup3, file_fd, dir_fd, libc::O_CLOEXEC) };
+            if rc != dir_fd as libc::c_long {
+                return Err(format!(
+                    "scenario 2 dup3({file_fd}, {dir_fd}, O_CLOEXEC) returned {rc}: {}",
+                    io::Error::last_os_error()
+                ));
+            }
+            let end = unsafe { libc::lseek(dir_fd, 0, libc::SEEK_END) };
+            if end != 11 {
+                failures.push(format!(
+                    "scenario 2 dup3(file_fd, dir_fd) stale readdir session hijacked lseek(SEEK_END): expected 11, got {end}"
+                ));
+            }
+            unsafe {
+                libc::close(dir_fd);
+                libc::close(file_fd);
+            }
+        }
+
+        // Scenario 3: dup2(file_fd, synth_fd) must clear stale synthetic_fds entry.
+        {
+            const SYNTH_SLOT: i32 = 50;
+            let synth_raw = unsafe {
+                libc::open(
+                    c"/virt_dup".as_ptr(),
+                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+                )
+            };
+            if synth_raw < 0 {
+                return Err(format!(
+                    "scenario 3 open(/virt_dup) failed: {}",
+                    io::Error::last_os_error()
+                ));
+            }
+            let rc = unsafe { libc::dup2(synth_raw, SYNTH_SLOT) };
+            unsafe { libc::close(synth_raw) };
+            if rc != SYNTH_SLOT {
+                return Err(format!(
+                    "scenario 3 dup2({synth_raw}, {SYNTH_SLOT}) returned {rc}: {}",
+                    io::Error::last_os_error()
+                ));
+            }
+            let mut st: libc::stat = unsafe { std::mem::zeroed() };
+            if unsafe { libc::fstat(SYNTH_SLOT, &mut st) } != 0 {
+                return Err(format!(
+                    "scenario 3 initial fstat({SYNTH_SLOT}) failed: {}",
+                    io::Error::last_os_error()
+                ));
+            }
+            if (st.st_mode & libc::S_IFMT) != libc::S_IFDIR {
+                return Err(format!(
+                    "scenario 3 expected synthetic fd {SYNTH_SLOT} to be S_IFDIR, got mode {:#o}",
+                    st.st_mode
+                ));
+            }
+            let file_fd = unsafe {
+                libc::open(
+                    c"/virt_dup/dir_b/regular.txt".as_ptr(),
+                    libc::O_RDONLY | libc::O_CLOEXEC,
+                )
+            };
+            if file_fd < 0 {
+                return Err(format!(
+                    "scenario 3 open(regular.txt) failed: {}",
+                    io::Error::last_os_error()
+                ));
+            }
+            let rc = unsafe { libc::dup2(file_fd, SYNTH_SLOT) };
+            if rc != SYNTH_SLOT {
+                return Err(format!(
+                    "scenario 3 dup2({file_fd}, {SYNTH_SLOT}) returned {rc}: {}",
+                    io::Error::last_os_error()
+                ));
+            }
+            let mut st_after: libc::stat = unsafe { std::mem::zeroed() };
+            let fstat_rc = unsafe { libc::fstat(SYNTH_SLOT, &mut st_after) };
+            if fstat_rc != 0
+                || (st_after.st_mode & libc::S_IFMT) != libc::S_IFREG
+                || st_after.st_size != 11
+            {
+                failures.push(format!(
+                    "scenario 3 dup2(file_fd, synth_fd) stale synthetic_fds: fstat rc={fstat_rc}, mode={:#o}, size={}",
+                    st_after.st_mode, st_after.st_size
+                ));
+            }
+            let mut rbuf = [0u8; 11];
+            let n = unsafe { libc::read(SYNTH_SLOT, rbuf.as_mut_ptr().cast(), rbuf.len()) };
+            if n != 11 || &rbuf != b"hello world" {
+                failures.push(format!(
+                    "scenario 3 read({SYNTH_SLOT}) expected b\"hello world\", got n={n}, buf={rbuf:?}"
+                ));
+            }
+            unsafe {
+                libc::close(SYNTH_SLOT);
+                libc::close(file_fd);
+            }
+        }
+
+        // Scenario 4: dup2(fd, fd) self-dup is a no-op and preserves ReaddirSession.
+        {
+            let fd_self = unsafe {
+                libc::open(
+                    c"/virt_dup/dir_a".as_ptr(),
+                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+                )
+            };
+            if fd_self < 0 {
+                return Err(format!(
+                    "scenario 4 open(dir_a) failed: {}",
+                    io::Error::last_os_error()
+                ));
+            }
+            let _ = read_dir_names_via_getdents64(fd_self)?;
+            let pos_before = unsafe { libc::lseek(fd_self, 0, libc::SEEK_CUR) };
+            if pos_before <= 0 {
+                return Err(format!(
+                    "scenario 4 expected pos_before > 0, got {pos_before}"
+                ));
+            }
+            let rc = unsafe { libc::dup2(fd_self, fd_self) };
+            if rc != fd_self {
+                return Err(format!(
+                    "scenario 4 dup2({fd_self}, {fd_self}) returned {rc}: {}",
+                    io::Error::last_os_error()
+                ));
+            }
+            let pos_after = unsafe { libc::lseek(fd_self, 0, libc::SEEK_CUR) };
+            let remaining = read_dir_names_via_getdents64(fd_self)?;
+            if pos_after != pos_before || !remaining.is_empty() {
+                failures.push(format!(
+                    "scenario 4 dup2(fd, fd) did not preserve session: pos_before={pos_before}, pos_after={pos_after}, remaining={remaining:?}"
+                ));
+            }
+            unsafe { libc::close(fd_self) };
+        }
+
+        // Scenario 5: synthetic old_fd edge cases (dup3 EINVAL validation + dup2(synth, dir_fd)
+        // stale session).
+        {
+            const SYNTH_SRC: i32 = 51;
+            const SYNTH_BAD_TARGET: i32 = 52;
+            let synth_raw = unsafe {
+                libc::open(
+                    c"/virt_dup".as_ptr(),
+                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+                )
+            };
+            if synth_raw < 0 {
+                return Err(format!(
+                    "scenario 5 open(/virt_dup) failed: {}",
+                    io::Error::last_os_error()
+                ));
+            }
+            let rc = unsafe { libc::dup2(synth_raw, SYNTH_SRC) };
+            unsafe { libc::close(synth_raw) };
+            if rc != SYNTH_SRC {
+                return Err(format!(
+                    "scenario 5 dup2({synth_raw}, {SYNTH_SRC}) returned {rc}: {}",
+                    io::Error::last_os_error()
+                ));
+            }
+            let same_rc = unsafe { libc::syscall(libc::SYS_dup3, SYNTH_SRC, SYNTH_SRC, 0) };
+            let same_err = io::Error::last_os_error().raw_os_error().unwrap_or(0);
+            if same_rc != -1 || same_err != libc::EINVAL {
+                failures.push(format!(
+                    "scenario 5 dup3(synth, synth, 0) expected (-1, EINVAL), got ({same_rc}, {same_err})"
+                ));
+            }
+            let flags_rc =
+                unsafe { libc::syscall(libc::SYS_dup3, SYNTH_SRC, SYNTH_BAD_TARGET, 0x1234) };
+            let flags_err = io::Error::last_os_error().raw_os_error().unwrap_or(0);
+            if flags_rc != -1 || flags_err != libc::EINVAL {
+                failures.push(format!(
+                    "scenario 5 dup3(synth, {SYNTH_BAD_TARGET}, 0x1234) expected (-1, EINVAL), got ({flags_rc}, {flags_err})"
+                ));
+            }
+
+            let fd_d = unsafe {
+                libc::open(
+                    c"/virt_dup/dir_a".as_ptr(),
+                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+                )
+            };
+            if fd_d < 0 {
+                return Err(format!(
+                    "scenario 5 open(dir_a) failed: {}",
+                    io::Error::last_os_error()
+                ));
+            }
+            let _ = read_dir_names_via_getdents64(fd_d)?;
+            let rc = unsafe { libc::dup2(SYNTH_SRC, fd_d) };
+            if rc != fd_d {
+                return Err(format!(
+                    "scenario 5 dup2({SYNTH_SRC}, {fd_d}) returned {rc}: {}",
+                    io::Error::last_os_error()
+                ));
+            }
+            let after = read_dir_names_via_getdents64(fd_d)?;
+            if !after.iter().any(|n| n == "dir_a") || !after.iter().any(|n| n == "dir_b") {
+                failures.push(format!(
+                    "scenario 5 dup2(synth, dir_fd) stale readdir session: expected /virt_dup entries, got {after:?}"
+                ));
+            }
+            unsafe {
+                libc::close(fd_d);
+                libc::close(SYNTH_SRC);
+                libc::close(SYNTH_BAD_TARGET);
+            }
+        }
+
+        // Scenario 6: dup2(pipe_r, dir_fd) must close stale session and drop stale fd_paths entry.
+        {
+            let mut pfds = [0i32; 2];
+            if unsafe { libc::pipe(pfds.as_mut_ptr()) } != 0 {
+                return Err(format!(
+                    "scenario 6 pipe failed: {}",
+                    io::Error::last_os_error()
+                ));
+            }
+            let fd_p = unsafe {
+                libc::open(
+                    c"/virt_dup/dir_a".as_ptr(),
+                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+                )
+            };
+            if fd_p < 0 {
+                return Err(format!(
+                    "scenario 6 open(dir_a) failed: {}",
+                    io::Error::last_os_error()
+                ));
+            }
+            let _ = read_dir_names_via_getdents64(fd_p)?;
+            let rc = unsafe { libc::dup2(pfds[0], fd_p) };
+            if rc != fd_p {
+                return Err(format!(
+                    "scenario 6 dup2({}, {fd_p}) returned {rc}: {}",
+                    pfds[0],
+                    io::Error::last_os_error()
+                ));
+            }
+            let pos = unsafe { libc::lseek(fd_p, 0, libc::SEEK_CUR) };
+            let err = io::Error::last_os_error().raw_os_error().unwrap_or(0);
+            if pos != -1 || err != libc::ESPIPE {
+                failures.push(format!(
+                    "scenario 6 dup2(pipe_r, dir_fd) lseek(SEEK_CUR) expected (-1, ESPIPE), got ({pos}, {err})"
+                ));
+            }
+            if let Ok(target) = fs::read_link(format!("/proc/self/fd/{fd_p}"))
+                && target == std::path::Path::new("/virt_dup/dir_a")
+            {
+                failures.push(format!(
+                    "scenario 6 dup2(pipe_r, dir_fd) readlink still returned stale path {target:?}"
+                ));
+            }
+            unsafe {
+                libc::close(fd_p);
+                libc::close(pfds[0]);
+                libc::close(pfds[1]);
+            }
+        }
+
+        if !failures.is_empty() {
+            return Err(failures.join("\n"));
+        }
+
+        Ok(())
+    });
+    let _: () = probe(())?;
+    Ok(())
+}
