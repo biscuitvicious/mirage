@@ -195,6 +195,7 @@ pub const SECCOMP_TRACE_SYSCALLS: &[Sysnr] = &[
     Sysnr::lseek,         // directory fd seeking (rewinddir/seekdir/telldir)
     Sysnr::mknodat,       // device/node creation (dirfd variant, device escape guard)
     Sysnr::fcntl,         // fd control operations
+    Sysnr::fstat,         // fd stat (for synthetic fd virtualization)
     Sysnr::newfstatat,    // stat (dirfd variant)
     Sysnr::getrlimit,     // resource limit query
     Sysnr::setrlimit,     // resource limit modification
@@ -558,6 +559,7 @@ mod tests {
         assert_eq!(simulate(close.id() as u32), SECCOMP_RET_TRACE);
         assert_eq!(simulate(fchmod.id() as u32), SECCOMP_RET_TRACE);
         assert_eq!(simulate(fchown.id() as u32), SECCOMP_RET_TRACE);
+        assert_eq!(simulate(fstat.id() as u32), SECCOMP_RET_TRACE);
         assert_eq!(simulate(ftruncate.id() as u32), SECCOMP_RET_TRACE);
         assert_eq!(simulate(fallocate.id() as u32), SECCOMP_RET_TRACE);
         assert_eq!(simulate(truncate.id() as u32), SECCOMP_RET_TRACE);
@@ -599,6 +601,7 @@ mod tests {
         assert!(is_seccomp_traced_syscall(close));
         assert!(is_seccomp_traced_syscall(fchmod));
         assert!(is_seccomp_traced_syscall(fchown));
+        assert!(is_seccomp_traced_syscall(fstat));
         assert!(is_seccomp_traced_syscall(ftruncate));
         assert!(is_seccomp_traced_syscall(fallocate));
         assert!(is_seccomp_traced_syscall(truncate));
