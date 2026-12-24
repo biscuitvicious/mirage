@@ -115,6 +115,7 @@ pub const SECCOMP_TRACE_SYSCALLS: &[Sysnr] = &[
     Sysnr::flistxattr,    // fd extended attribute list
     Sysnr::fremovexattr,  // fd extended attribute remove
     Sysnr::fsetxattr,     // fd extended attribute write
+    Sysnr::fstatfs,       // fd filesystem stat (for synthetic fd virtualization)
     Sysnr::ftruncate,     // fd truncation (synthetic fd virtualization)
     Sysnr::getxattr,      // path extended attribute read
     Sysnr::lgetxattr,     // symlink extended attribute read
@@ -206,6 +207,7 @@ pub const SECCOMP_TRACE_SYSCALLS: &[Sysnr] = &[
     Sysnr::flistxattr,    // fd extended attribute list
     Sysnr::fremovexattr,  // fd extended attribute remove
     Sysnr::fsetxattr,     // fd extended attribute write
+    Sysnr::fstatfs,       // fd filesystem stat (for synthetic fd virtualization)
     Sysnr::ftruncate,     // fd truncation (synthetic fd virtualization)
     Sysnr::getxattr,      // path extended attribute read
     Sysnr::lgetxattr,     // symlink extended attribute read
@@ -593,6 +595,8 @@ mod tests {
         assert_eq!(simulate(fchmodat2.id() as u32), SECCOMP_RET_TRACE);
         assert_eq!(simulate(getrlimit.id() as u32), SECCOMP_RET_TRACE);
         assert_eq!(simulate(setrlimit.id() as u32), SECCOMP_RET_TRACE);
+        assert_eq!(simulate(statfs.id() as u32), SECCOMP_RET_TRACE);
+        assert_eq!(simulate(fstatfs.id() as u32), SECCOMP_RET_TRACE);
         assert_eq!(simulate(prlimit64.id() as u32), SECCOMP_RET_TRACE);
         for sysnr in [
             getxattr,
@@ -654,6 +658,8 @@ mod tests {
         assert!(is_seccomp_traced_syscall(mknodat));
         assert!(is_seccomp_traced_syscall(getrlimit));
         assert!(is_seccomp_traced_syscall(setrlimit));
+        assert!(is_seccomp_traced_syscall(statfs));
+        assert!(is_seccomp_traced_syscall(fstatfs));
         assert!(is_seccomp_traced_syscall(prlimit64));
         for sysnr in [
             getxattr,

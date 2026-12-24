@@ -98,6 +98,33 @@ impl stat {
     }
 }
 
+/// 64-bit Linux kernel `struct statfs` ABI (identical layout on `x86_64` and
+/// `aarch64`, 120 bytes).
+#[repr(C)]
+#[derive(Debug, Default, Copy, Clone, PartialEq, Eq)]
+pub struct statfs {
+    pub f_type: i64,
+    pub f_bsize: i64,
+    pub f_blocks: i64,
+    pub f_bfree: i64,
+    pub f_bavail: i64,
+    pub f_files: i64,
+    pub f_ffree: i64,
+    pub f_fsid: [i32; 2],
+    pub f_namelen: i64,
+    pub f_frsize: i64,
+    pub f_flags: i64,
+    pub f_spare: [i64; 4],
+}
+
+const _: () = assert!(mem::size_of::<statfs>() == 120);
+
+impl statfs {
+    pub fn as_bytes(&self) -> &[u8] {
+        unsafe { slice::from_raw_parts(self as *const Self as *const u8, mem::size_of::<Self>()) }
+    }
+}
+
 /// Fixed 19-byte header of Linux's variable-length `struct linux_dirent64`
 /// (followed immediately by the NUL-terminated `d_name` bytes and padding to
 /// an 8-byte boundary).
@@ -165,5 +192,53 @@ mod tests {
         padded[1..20].copy_from_slice(bytes);
         let unaligned = dirent64_header::from_bytes(&padded[1..]).unwrap();
         assert_eq!(*unaligned, header);
+    }
+
+    #[test]
+    fn test_statfs_layout_matches_libc() {
+        assert_eq!(mem::size_of::<statfs>(), mem::size_of::<libc::statfs>());
+        assert_eq!(
+            mem::offset_of!(statfs, f_type),
+            mem::offset_of!(libc::statfs, f_type)
+        );
+        assert_eq!(
+            mem::offset_of!(statfs, f_bsize),
+            mem::offset_of!(libc::statfs, f_bsize)
+        );
+        assert_eq!(
+            mem::offset_of!(statfs, f_blocks),
+            mem::offset_of!(libc::statfs, f_blocks)
+        );
+        assert_eq!(
+            mem::offset_of!(statfs, f_bfree),
+            mem::offset_of!(libc::statfs, f_bfree)
+        );
+        assert_eq!(
+            mem::offset_of!(statfs, f_bavail),
+            mem::offset_of!(libc::statfs, f_bavail)
+        );
+        assert_eq!(
+            mem::offset_of!(statfs, f_files),
+            mem::offset_of!(libc::statfs, f_files)
+        );
+        assert_eq!(
+            mem::offset_of!(statfs, f_ffree),
+            mem::offset_of!(libc::statfs, f_ffree)
+        );
+        assert_eq!(
+            mem::offset_of!(statfs, f_fsid),
+            mem::offset_of!(libc::statfs, f_fsid)
+        );
+        assert_eq!(
+            mem::offset_of!(statfs, f_namelen),
+            mem::offset_of!(libc::statfs, f_namelen)
+        );
+        assert_eq!(
+            mem::offset_of!(statfs, f_frsize),
+            mem::offset_of!(libc::statfs, f_frsize)
+        );
+        // glibc folds `f_flags` into `f_spare: [__fsword_t; 5]`, so assert the
+        // fixed kernel ABI offset directly here.
+        assert_eq!(mem::offset_of!(statfs, f_flags), 80);
     }
 }

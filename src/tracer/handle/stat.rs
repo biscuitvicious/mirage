@@ -3,7 +3,10 @@ use std::{
     hash::{Hash, Hasher},
 };
 
-use crate::registry::{ffi::stat, generated::Sysnr::*};
+use crate::registry::{
+    ffi::{stat, statfs},
+    generated::Sysnr::*,
+};
 use anyhow::Result;
 
 use tracing::{debug, warn};
@@ -63,6 +66,52 @@ pub fn fstat_synthetic_entry(
     );
 
     super::suppress(thread, syscall, Ok(0))?;
+    Ok(ControlFlow::Break(()))
+}
+
+/// Writes a synthetic `tmpfs` `struct statfs` to `buf_ptr` and suppresses the
+/// syscall with `Ok(0)` (or `Err(EFAULT)` if `buf_ptr` is unmapped/null).
+pub(super) fn write_synthetic_statfs_entry(
+    thread: &TracedThread,
+    syscall: &mut CurrentSyscall,
+    buf_ptr: u64,
+) -> Result<()> {
+    let sfs = statfs {
+        f_type: 0x0102_1994, // TMPFS_MAGIC
+        f_bsize: 4096,
+        f_namelen: 255,
+        f_frsize: 4096,
+        f_flags: 0x0020, // ST_VALID
+        ..Default::default()
+    };
+
+    if super::try_guest_entry(thread, syscall, |mem| {
+        mem.write_bytes(buf_ptr, sfs.as_bytes())
+    })?
+    .is_none()
+    {
+        return Ok(());
+    }
+
+    debug!(
+        syscall = %syscall.nr,
+        buf_ptr = %util::fmt::Hex(buf_ptr),
+        "STATFS: Returning synthetic tmpfs statfs"
+    );
+    super::suppress(thread, syscall, Ok(0))?;
+    Ok(())
+}
+
+pub fn fstatfs_synthetic_entry(
+    thread: &mut TracedThread,
+    syscall: &mut CurrentSyscall,
+) -> Result<ControlFlow<()>> {
+    let fd = syscall.args[0];
+    if !thread.env.lock().synthetic_fds.contains(&fd) {
+        return Ok(ControlFlow::Continue(()));
+    }
+
+    write_synthetic_statfs_entry(thread, syscall, syscall.args[1])?;
     Ok(ControlFlow::Break(()))
 }
 

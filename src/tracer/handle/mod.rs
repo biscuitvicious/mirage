@@ -93,6 +93,7 @@ pub fn syscall_entry_stop(thread: &mut TracedThread, syscall: &mut CurrentSyscal
             }
         }
         fstat if stat::fstat_synthetic_entry(thread, syscall)?.is_break() => return Ok(()),
+        fstatfs if stat::fstatfs_synthetic_entry(thread, syscall)?.is_break() => return Ok(()),
         lseek if dir::lseek_dir_entry(thread, syscall)?.is_break() => return Ok(()),
         close if close::synthetic_entry(thread, syscall)?.is_break() => return Ok(()),
         dup | dup2 | dup3 if dup::virtualize_entry(thread, syscall)?.is_break() => {
@@ -206,7 +207,7 @@ pub fn syscall_exit_stop(thread: &mut TracedThread, mut syscall: CurrentSyscall)
 }
 
 pub(super) fn suppress(
-    thread: &mut TracedThread,
+    thread: &TracedThread,
     syscall: &mut CurrentSyscall,
     result: SyscallResult,
 ) -> Result<()> {
@@ -219,7 +220,7 @@ pub(super) fn suppress(
 /// the syscall with `-EFAULT` and returns `Ok(None)`; other errors propagate
 /// to the hypervisor.
 pub(super) fn try_guest_entry<T>(
-    thread: &mut TracedThread,
+    thread: &TracedThread,
     syscall: &mut CurrentSyscall,
     op: impl FnOnce(&TraceeMemory) -> nix::Result<T>,
 ) -> Result<Option<T>> {

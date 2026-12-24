@@ -3471,3 +3471,199 @@ fn test_xattr_virtualization_cow_ro_symlinks_and_synthetic_fds(
 
     Ok(())
 }
+
+/// `fstatfs` on synthetic FDs and `statfs` on virtual ancestors must populate
+/// a valid synthetic `struct statfs` (and return `EFAULT` on bad/null buffers)
+/// while passing real paths and FDs through to the backing filesystem.
+#[apply(gauntlet_test)]
+fn test_fstatfs_synthetic_fd_and_statfs_virtual_ancestor(#[case] gauntlet: Gauntlet) -> Result<()> {
+    if !gauntlet.is_library() {
+        return Ok(());
+    }
+
+    let gauntlet = gauntlet.with_tmp_bind_mount("/virt_statfs/rw", AccessMode::ReadWrite, |host| {
+        fs::write(host.join("file.txt"), "hi")?;
+        Ok(())
+    });
+
+    let mirage = case_mirage(&gauntlet);
+    let probe = register_guest_entrypoint!(&mirage, |_unused: ()| -> GuestResult<(), String> {
+        #[repr(C)]
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        struct KernelStatfs {
+            f_type: i64,
+            f_bsize: i64,
+            f_blocks: i64,
+            f_bfree: i64,
+            f_bavail: i64,
+            f_files: i64,
+            f_ffree: i64,
+            f_fsid: [i32; 2],
+            f_namelen: i64,
+            f_frsize: i64,
+            f_flags: i64,
+            f_spare: [i64; 4],
+        }
+        const _: () = assert!(std::mem::size_of::<KernelStatfs>() == 120);
+
+        const EXPECTED_SYNTH: KernelStatfs = KernelStatfs {
+            f_type: 0x0102_1994, // TMPFS_MAGIC
+            f_bsize: 4096,
+            f_blocks: 0,
+            f_bfree: 0,
+            f_bavail: 0,
+            f_files: 0,
+            f_ffree: 0,
+            f_fsid: [0, 0],
+            f_namelen: 255,
+            f_frsize: 4096,
+            f_flags: 0x0020, // ST_VALID
+            f_spare: [0; 4],
+        };
+
+        let last_err = || io::Error::last_os_error().raw_os_error().unwrap_or(0);
+        let sentinel_buf = || -> KernelStatfs {
+            unsafe {
+                let mut buf = std::mem::MaybeUninit::<KernelStatfs>::uninit();
+                std::ptr::write_bytes(
+                    buf.as_mut_ptr().cast::<u8>(),
+                    0xAA,
+                    std::mem::size_of::<KernelStatfs>(),
+                );
+                buf.assume_init()
+            }
+        };
+
+        let bad_ptr = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                4096,
+                libc::PROT_NONE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        if bad_ptr == libc::MAP_FAILED {
+            return Err(format!("mmap PROT_NONE failed: err={}", last_err()));
+        }
+
+        let mut failures: Vec<String> = Vec::new();
+        let virt = c"/virt_statfs";
+        let sys_statfs = mirage::registry::generated::Sysnr::statfs.id() as libc::c_long;
+        let sys_fstatfs = mirage::registry::generated::Sysnr::fstatfs.id() as libc::c_long;
+
+        // 1. statfs on virtual ancestor.
+        let mut sfs = sentinel_buf();
+        let rc = unsafe { libc::syscall(sys_statfs, virt.as_ptr(), &mut sfs) };
+        let err = if rc < 0 { last_err() } else { 0 };
+        if (rc, err) != (0, 0) || sfs != EXPECTED_SYNTH {
+            failures.push(format!(
+                "s1 statfs(/virt_statfs): expected ((0, 0), {EXPECTED_SYNTH:?}), got (({rc}, {err}), {sfs:?})"
+            ));
+        }
+
+        // 2. statfs on virtual ancestor with PROT_NONE buffer.
+        let rc = unsafe { libc::syscall(sys_statfs, virt.as_ptr(), bad_ptr) };
+        let err = if rc < 0 { last_err() } else { 0 };
+        if (rc, err) != (-1, libc::EFAULT) {
+            failures.push(format!(
+                "s2 statfs(/virt_statfs, bad_ptr): expected (-1, EFAULT), got ({rc}, {err})"
+            ));
+        }
+
+        // 3 & 4. fstatfs on synthetic FD (use high slot to avoid guest closure's result memfd).
+        const SYNTH_STATFS_FD: i32 = 56;
+        let synth_raw = unsafe {
+            libc::open(
+                virt.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            )
+        };
+        if synth_raw < 0 {
+            failures.push(format!("s3 open(/virt_statfs) failed: err={}", last_err()));
+        } else {
+            let dup_rc = unsafe { libc::dup2(synth_raw, SYNTH_STATFS_FD) };
+            unsafe { libc::close(synth_raw) };
+            if dup_rc != SYNTH_STATFS_FD {
+                failures.push(format!(
+                    "s3 dup2({synth_raw}, {SYNTH_STATFS_FD}) returned {dup_rc}: err={}",
+                    last_err()
+                ));
+            } else {
+                let mut fbuf = sentinel_buf();
+                let rc = unsafe { libc::syscall(sys_fstatfs, SYNTH_STATFS_FD, &mut fbuf) };
+                let err = if rc < 0 { last_err() } else { 0 };
+                if (rc, err) != (0, 0) || fbuf != EXPECTED_SYNTH {
+                    failures.push(format!(
+                        "s3 fstatfs(synth): expected ((0, 0), {EXPECTED_SYNTH:?}), got (({rc}, {err}), {fbuf:?})"
+                    ));
+                }
+
+                let rc = unsafe { libc::syscall(sys_fstatfs, SYNTH_STATFS_FD, bad_ptr) };
+                let err = if rc < 0 { last_err() } else { 0 };
+                if (rc, err) != (-1, libc::EFAULT) {
+                    failures.push(format!(
+                        "s4 fstatfs(synth, bad_ptr): expected (-1, EFAULT), got ({rc}, {err})"
+                    ));
+                }
+
+                let rc = unsafe {
+                    libc::syscall(
+                        sys_fstatfs,
+                        SYNTH_STATFS_FD,
+                        std::ptr::null_mut::<libc::c_void>(),
+                    )
+                };
+                let err = if rc < 0 { last_err() } else { 0 };
+                if (rc, err) != (-1, libc::EFAULT) {
+                    failures.push(format!(
+                        "s4 fstatfs(synth, null): expected (-1, EFAULT), got ({rc}, {err})"
+                    ));
+                }
+
+                unsafe { libc::close(SYNTH_STATFS_FD) };
+            }
+        }
+
+        // 5. Real path statfs & real FD fstatfs pass through to backing filesystem.
+        let real_path = c"/virt_statfs/rw/file.txt";
+        let mut r_path = sentinel_buf();
+        let rc = unsafe { libc::syscall(sys_statfs, real_path.as_ptr(), &mut r_path) };
+        let err = if rc < 0 { last_err() } else { 0 };
+        if (rc, err) != (0, 0) || r_path.f_bsize <= 0 || r_path.f_namelen <= 0 {
+            failures.push(format!(
+                "s5 real statfs failed: rc={rc}, err={err}, buf={r_path:?}"
+            ));
+        }
+        let real_fd = unsafe { libc::open(real_path.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
+        if real_fd < 0 {
+            failures.push(format!("s5 open(file.txt) failed: err={}", last_err()));
+        } else {
+            let mut r_fd = sentinel_buf();
+            let rc = unsafe { libc::syscall(sys_fstatfs, real_fd, &mut r_fd) };
+            let err = if rc < 0 { last_err() } else { 0 };
+            if (rc, err) != (0, 0)
+                || r_fd.f_bsize <= 0
+                || r_fd.f_namelen <= 0
+                || r_fd.f_type != r_path.f_type
+                || r_fd.f_bsize != r_path.f_bsize
+            {
+                failures.push(format!(
+                    "s5 real fstatfs mismatch: rc={rc}, err={err}, fd_buf={r_fd:?}, path_buf={r_path:?}"
+                ));
+            }
+            unsafe { libc::close(real_fd) };
+        }
+
+        unsafe { libc::munmap(bad_ptr, 4096) };
+
+        if !failures.is_empty() {
+            return Err(failures.join("\n"));
+        }
+
+        Ok(())
+    });
+    let _: () = probe(())?;
+    Ok(())
+}

@@ -383,6 +383,10 @@ fn auto_resolve_path_arg(
                     syscall.suppress(Err(Errno::EOPNOTSUPP), &regs)?;
                     return Ok(());
                 }
+                statfs => {
+                    super::stat::write_synthetic_statfs_entry(thread, syscall, syscall.args[1])?;
+                    return Ok(());
+                }
                 _ => {}
             }
         }
