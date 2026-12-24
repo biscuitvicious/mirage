@@ -197,13 +197,14 @@ impl VFS {
         Ok(())
     }
 
-    pub fn read_readdir_session(
+    #[cfg(test)]
+    pub(super) fn read_readdir_session_vec(
         &self,
         key: ReaddirSessionKey,
         max_bytes: u64,
     ) -> io::Result<(Vec<u8>, bool)> {
         let mut out = Vec::new();
-        let Ok((_, eof)) = self.read_readdir_session_with(
+        let Ok((_, eof)) = self.read_readdir_session(
             key,
             max_bytes,
             |chunk| -> Result<(), std::convert::Infallible> {
@@ -222,7 +223,7 @@ impl VFS {
     /// returning EOF with `written == 0`), `Ok(Err(e))` if `write` fails (in
     /// which case the session offset is left unchanged), or `Err(InvalidInput)`
     /// if `max_bytes` is smaller than the next record.
-    pub fn read_readdir_session_with<E>(
+    pub fn read_readdir_session<E>(
         &self,
         key: ReaddirSessionKey,
         max_bytes: u64,

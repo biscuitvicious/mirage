@@ -98,7 +98,7 @@ fn test_readdir_session_wire_format_and_alignment_boundaries() -> io::Result<()>
 
     insert_populated_session(&vfs, key, entries.clone());
 
-    let (buf, eof) = vfs.read_readdir_session(key, 4096)?;
+    let (buf, eof) = vfs.read_readdir_session_vec(key, 4096)?;
     assert!(!eof, "non-empty read must report eof == false");
 
     let expected_total: usize = entries
@@ -119,7 +119,7 @@ fn test_readdir_session_wire_format_and_alignment_boundaries() -> io::Result<()>
         assert_eq!(actual.4.as_slice(), expected.name.as_bytes());
     }
 
-    let (tail_buf, tail_eof) = vfs.read_readdir_session(key, 4096)?;
+    let (tail_buf, tail_eof) = vfs.read_readdir_session_vec(key, 4096)?;
     assert!(tail_buf.is_empty());
     assert!(tail_eof);
 
@@ -148,7 +148,7 @@ fn test_readdir_session_chunked_pagination_and_eof() -> io::Result<()> {
     let mut chunk_sizes = Vec::new();
 
     loop {
-        let (buf, eof) = vfs.read_readdir_session(key, max_bytes)?;
+        let (buf, eof) = vfs.read_readdir_session_vec(key, max_bytes)?;
         if eof {
             assert!(buf.is_empty(), "eof must only accompany an empty buffer");
             break;
@@ -180,7 +180,7 @@ fn test_readdir_session_chunked_pagination_and_eof() -> io::Result<()> {
     }
 
     // Subsequent read remains EOF.
-    let (buf_again, eof_again) = vfs.read_readdir_session(key, max_bytes)?;
+    let (buf_again, eof_again) = vfs.read_readdir_session_vec(key, max_bytes)?;
     assert!(buf_again.is_empty());
     assert!(eof_again);
 
@@ -197,7 +197,7 @@ fn test_readdir_session_exact_fit_and_one_byte_short() -> io::Result<()> {
     insert_populated_session(&vfs, key, vec![entry.clone()]);
 
     let err = vfs
-        .read_readdir_session(key, (exact_size - 1) as u64)
+        .read_readdir_session_vec(key, (exact_size - 1) as u64)
         .expect_err("buffer one byte short must fail with InvalidInput");
     assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
 
@@ -209,7 +209,7 @@ fn test_readdir_session_exact_fit_and_one_byte_short() -> io::Result<()> {
         ));
     }
 
-    let (buf, eof) = vfs.read_readdir_session(key, exact_size as u64)?;
+    let (buf, eof) = vfs.read_readdir_session_vec(key, exact_size as u64)?;
     assert!(!eof);
     assert_eq!(buf.len(), exact_size);
     assert!(matches!(
@@ -235,7 +235,7 @@ fn test_readdir_session_empty_entries_returns_eof_not_einval() -> io::Result<()>
 
     insert_populated_session(&vfs, key, Vec::new());
 
-    let (buf, eof) = vfs.read_readdir_session(key, 1)?;
+    let (buf, eof) = vfs.read_readdir_session_vec(key, 1)?;
     assert!(buf.is_empty());
     assert!(eof);
 
@@ -253,7 +253,7 @@ fn test_readdir_session_missing_key_returns_eof() -> io::Result<()> {
     let vfs = VFS::default();
     let key = ReaddirSessionKey { tgid: 99, fd: 99 };
 
-    let (buf, eof) = vfs.read_readdir_session(key, 1024)?;
+    let (buf, eof) = vfs.read_readdir_session_vec(key, 1024)?;
     assert!(buf.is_empty());
     assert!(eof);
 
@@ -285,7 +285,7 @@ fn test_readdir_session_lazy_population_and_snapshot() -> io::Result<()> {
     // Max entry size is c_word_align(19 + 14) = 40; two shortest entries (., ..)
     // require 24 + 24 = 48 > 40, so each call returns exactly one entry.
     let max_bytes = c_word_align(HEADER_SIZE + "after_open.txt".len()) as u64;
-    let (first_buf, first_eof) = vfs.read_readdir_session(key, max_bytes)?;
+    let (first_buf, first_eof) = vfs.read_readdir_session_vec(key, max_bytes)?;
     assert!(!first_eof);
     assert!(matches!(
         vfs.readdir_sessions.borrow().get(&key),
@@ -301,7 +301,7 @@ fn test_readdir_session_lazy_population_and_snapshot() -> io::Result<()> {
     }
 
     loop {
-        let (buf, eof) = vfs.read_readdir_session(key, max_bytes)?;
+        let (buf, eof) = vfs.read_readdir_session_vec(key, max_bytes)?;
         if eof {
             assert!(buf.is_empty());
             break;
@@ -340,7 +340,7 @@ fn test_readdir_session_with_zero_copy_and_no_callback_on_eof_or_einval() -> io:
     // Too small -> Err(InvalidInput) and callback must NOT be invoked.
     let mut called = false;
     let err = vfs
-        .read_readdir_session_with(key, 10, |_| -> Result<(), ()> {
+        .read_readdir_session(key, 10, |_| -> Result<(), ()> {
             called = true;
             Ok(())
         })
@@ -351,7 +351,7 @@ fn test_readdir_session_with_zero_copy_and_no_callback_on_eof_or_einval() -> io:
     // Drain in two chunks (48 then 24 bytes).
     let mut received = Vec::new();
     let (w1, eof1) = vfs
-        .read_readdir_session_with(key, 50, |chunk| -> Result<(), std::convert::Infallible> {
+        .read_readdir_session(key, 50, |chunk| -> Result<(), std::convert::Infallible> {
             received.extend_from_slice(chunk);
             Ok(())
         })?
@@ -360,7 +360,7 @@ fn test_readdir_session_with_zero_copy_and_no_callback_on_eof_or_einval() -> io:
     assert!(!eof1);
 
     let (w2, eof2) = vfs
-        .read_readdir_session_with(key, 50, |chunk| -> Result<(), std::convert::Infallible> {
+        .read_readdir_session(key, 50, |chunk| -> Result<(), std::convert::Infallible> {
             received.extend_from_slice(chunk);
             Ok(())
         })?
@@ -376,7 +376,7 @@ fn test_readdir_session_with_zero_copy_and_no_callback_on_eof_or_einval() -> io:
     // EOF -> callback must NOT be invoked.
     let mut called_eof = false;
     let (w3, eof3) = vfs
-        .read_readdir_session_with(key, 50, |_| -> Result<(), ()> {
+        .read_readdir_session(key, 50, |_| -> Result<(), ()> {
             called_eof = true;
             Ok(())
         })?
@@ -396,7 +396,7 @@ fn test_readdir_session_with_writer_error_preserves_offset() -> io::Result<()> {
     let expected_bytes = super::super::readdir::serialize_dirent64(&entries);
     insert_populated_session(&vfs, key, entries);
 
-    let res = vfs.read_readdir_session_with(key, 1024, |_| Err("fault"))?;
+    let res = vfs.read_readdir_session(key, 1024, |_| Err("fault"))?;
     assert_eq!(res, Err("fault"));
 
     assert!(matches!(
@@ -406,7 +406,7 @@ fn test_readdir_session_with_writer_error_preserves_offset() -> io::Result<()> {
 
     let mut received = Vec::new();
     let (written, eof) = vfs
-        .read_readdir_session_with(key, 1024, |chunk| -> Result<(), std::convert::Infallible> {
+        .read_readdir_session(key, 1024, |chunk| -> Result<(), std::convert::Infallible> {
             received.extend_from_slice(chunk);
             Ok(())
         })?
