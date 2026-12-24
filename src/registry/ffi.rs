@@ -116,6 +116,15 @@ impl dirent64_header {
     pub fn as_bytes(&self) -> &[u8] {
         unsafe { slice::from_raw_parts(self as *const Self as *const u8, mem::size_of::<Self>()) }
     }
+
+    pub fn from_bytes(bytes: &[u8]) -> Option<&Self> {
+        if bytes.len() < mem::size_of::<Self>() {
+            return None;
+        }
+        // SAFETY: `dirent64_header` is `#[repr(C, packed)]` (align = 1), has no
+        // padding bytes, and every bit pattern is valid for all fields.
+        Some(unsafe { &*(bytes.as_ptr() as *const Self) })
+    }
 }
 
 #[cfg(test)]
@@ -148,5 +157,13 @@ mod tests {
         assert_eq!(&bytes[8..16], &d_off.to_ne_bytes());
         assert_eq!(&bytes[16..18], &d_reclen.to_ne_bytes());
         assert_eq!(bytes[18], d_type);
+
+        assert!(dirent64_header::from_bytes(&bytes[..18]).is_none());
+        assert_eq!(dirent64_header::from_bytes(bytes), Some(&header));
+
+        let mut padded = [0xAAu8; 24];
+        padded[1..20].copy_from_slice(bytes);
+        let unaligned = dirent64_header::from_bytes(&padded[1..]).unwrap();
+        assert_eq!(*unaligned, header);
     }
 }

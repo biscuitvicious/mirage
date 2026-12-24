@@ -40,29 +40,24 @@ pub fn try_getdents64_merge(thread: &mut TracedThread, syscall: &CurrentSyscall)
             return Ok(());
         }
 
-        match thread.vfs.lock().read_readdir_session(
+        match thread.vfs.lock().read_readdir_session_with(
             ReaddirSessionKey {
                 tgid: thread.tgid,
                 fd,
             },
             count,
+            |chunk| thread.tracee.memory.write_bytes(buf_addr, chunk),
         ) {
-            Ok((merged_buf, eof)) => {
+            Ok(Ok((written, eof))) => {
                 debug!(
                     fd,
-                    buf_size = merged_buf.len(),
+                    buf_size = written,
                     eof,
                     "getdents64: readdir session result"
                 );
-                if !merged_buf.is_empty() {
-                    thread.tracee.memory.write_bytes(buf_addr, &merged_buf)?;
-                    regs.with(|r| r.result = Ok(merged_buf.len() as u64))?;
-                } else if eof {
-                    regs.with(|r| r.result = Ok(0))?;
-                } else {
-                    regs.with(|r| r.result = Ok(0))?;
-                }
+                regs.with(|r| r.result = Ok(written as u64))?;
             }
+            Ok(Err(e)) => return Err(e.into()),
             Err(e) => {
                 warn!(?e, "read_readdir_session returned error, returning error");
                 let errno = e.into_nix();

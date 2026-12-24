@@ -202,98 +202,86 @@ impl VFS {
         key: ReaddirSessionKey,
         max_bytes: u64,
     ) -> io::Result<(Vec<u8>, bool)> {
-        self.ensure_session_populated(key)?;
-
-        let Some((count, buf)) = self.fill_readdir_buffer(key, max_bytes) else {
-            return Ok((Vec::new(), true));
-        };
-
-        let mut sessions = self.readdir_sessions.borrow_mut();
-        let Some(session) = sessions.get_mut(&key) else {
-            return Ok((Vec::new(), true));
-        };
-
-        let ReaddirSession::Populated { entries, cursor } = session else {
-            return Ok((Vec::new(), true));
-        };
-
-        if count == 0 && *cursor < entries.len() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "Buffer too small",
-            ));
-        }
-
-        *cursor += count;
-        let total_entries = entries.len();
-        let new_cursor = *cursor;
-        let is_exhausted = new_cursor >= total_entries;
-        if is_exhausted {
-            *session = ReaddirSession::Exhausted;
-        }
-
-        debug!(
-            tgid = key.tgid,
-            fd = key.fd,
-            returned_entries = count,
-            total_entries,
-            cursor = new_cursor,
-            buf_size = buf.len(),
-            is_exhausted,
-            "read_readdir_session result"
-        );
-
-        let is_empty = buf.is_empty();
-        Ok((buf, is_empty && is_exhausted))
+        let mut out = Vec::new();
+        let Ok((_, eof)) = self.read_readdir_session_with(
+            key,
+            max_bytes,
+            |chunk| -> Result<(), std::convert::Infallible> {
+                out = chunk.to_vec();
+                Ok(())
+            },
+        )?;
+        Ok((out, eof))
     }
 
-    fn fill_readdir_buffer(
+    /// Streams the next chunk of pre-serialized `linux_dirent64` records
+    /// directly from the session buffer into `write` without allocating or
+    /// copying.
+    ///
+    /// Returns `Ok(Ok((written, eof)))` on success (`write` is not called when
+    /// returning EOF with `written == 0`), `Ok(Err(e))` if `write` fails (in
+    /// which case the session offset is left unchanged), or `Err(InvalidInput)`
+    /// if `max_bytes` is smaller than the next record.
+    pub fn read_readdir_session_with<E>(
         &self,
         key: ReaddirSessionKey,
         max_bytes: u64,
-    ) -> Option<(usize, Vec<u8>)> {
-        let sessions = self.readdir_sessions.borrow();
-        let ReaddirSession::Populated { entries, cursor } = sessions.get(&key)? else {
-            return None;
-        };
+        write: impl FnOnce(&[u8]) -> Result<(), E>,
+    ) -> io::Result<Result<(usize, bool), E>> {
+        self.ensure_session_populated(key)?;
 
-        // Directory entries are a snapshot at open time - we don't filter or
-        // reconcile changes that happened after the directory was opened.
-        // This matches the semantics of readdir on any filesystem.
-
-        let fitting_entries = || {
-            entries[*cursor..].iter().scan(0u64, |total, entry| {
-                let size =
-                    c_word_align(mem::size_of::<dirent64_header>() + entry.name.len()) as u64;
-
-                if *total + size > max_bytes {
-                    return None;
-                }
-
-                *total += size;
-
-                Some((size, entry))
-            })
-        };
-
-        let mut count = 0;
-        let mut buf = Vec::with_capacity(fitting_entries().map(|(size, _)| size as usize).sum());
-        for (size, entry) in fitting_entries() {
-            let header = dirent64_header {
-                d_ino: entry.guest_ino,
-                d_off: (*cursor + count + 1) as i64,
-                d_reclen: size as u16,
-                d_type: entry.d_type,
+        let (written, new_offset) = {
+            let sessions = self.readdir_sessions.borrow();
+            let Some(ReaddirSession::Populated { buf, offset }) = sessions.get(&key) else {
+                return Ok(Ok((0, true)));
             };
 
-            buf.extend_from_slice(header.as_bytes());
-            buf.extend_from_slice(entry.name.as_bytes());
-            buf.resize(c_word_align(buf.len()), 0);
+            if *offset >= buf.len() {
+                drop(sessions);
+                if let Some(session) = self.readdir_sessions.borrow_mut().get_mut(&key) {
+                    *session = ReaddirSession::Exhausted;
+                }
+                return Ok(Ok((0, true)));
+            }
 
-            count += 1;
+            let end = next_chunk_end(buf, *offset, max_bytes);
+            if end == *offset {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "Buffer too small",
+                ));
+            }
+
+            if let Err(e) = write(&buf[*offset..end]) {
+                return Ok(Err(e));
+            }
+
+            (end - *offset, end)
+        };
+
+        let mut sessions = self.readdir_sessions.borrow_mut();
+        if let Some(session) = sessions.get_mut(&key)
+            && let ReaddirSession::Populated { buf, offset } = session
+        {
+            *offset = new_offset;
+            let total_bytes = buf.len();
+            let is_exhausted = new_offset >= total_bytes;
+            if is_exhausted {
+                *session = ReaddirSession::Exhausted;
+            }
+
+            debug!(
+                tgid = key.tgid,
+                fd = key.fd,
+                buf_size = written,
+                total_bytes,
+                offset = new_offset,
+                is_exhausted,
+                "read_readdir_session result"
+            );
         }
 
-        Some((count, buf))
+        Ok(Ok((written, false)))
     }
 
     fn ensure_session_populated(&self, key: ReaddirSessionKey) -> io::Result<()> {
@@ -335,10 +323,11 @@ impl VFS {
             "Lazily populating readdir session (entries fresh at read time)"
         );
 
-        let state = if entries.is_empty() {
+        let buf = serialize_dirent64(&entries);
+        let state = if buf.is_empty() {
             ReaddirSession::Exhausted
         } else {
-            ReaddirSession::Populated { entries, cursor: 0 }
+            ReaddirSession::Populated { buf, offset: 0 }
         };
         self.readdir_sessions.borrow_mut().insert(key, state);
 
@@ -354,4 +343,57 @@ impl VFS {
             .borrow_mut()
             .retain(|key, _| key.tgid != tgid);
     }
+}
+
+/// Serializes directory entries into a contiguous `linux_dirent64` wire buffer
+/// with 1-based monotonic `d_off` values and 8-byte aligned records.
+pub(super) fn serialize_dirent64(entries: &[DirEntry]) -> Vec<u8> {
+    // Directory entries are a snapshot at open time - we don't filter or
+    // reconcile changes that happened after the directory was opened.
+    // This matches the semantics of readdir on any filesystem.
+    let header_size = mem::size_of::<dirent64_header>();
+    let total_size: usize = entries
+        .iter()
+        .map(|entry| c_word_align(header_size + entry.name.len()))
+        .sum();
+
+    let mut buf = Vec::with_capacity(total_size);
+    for (idx, entry) in entries.iter().enumerate() {
+        let size = c_word_align(header_size + entry.name.len());
+        let header = dirent64_header {
+            d_ino: entry.guest_ino,
+            d_off: (idx + 1) as i64,
+            d_reclen: size as u16,
+            d_type: entry.d_type,
+        };
+
+        buf.extend_from_slice(header.as_bytes());
+        buf.extend_from_slice(entry.name.as_bytes());
+        buf.resize(c_word_align(buf.len()), 0);
+    }
+
+    debug_assert_eq!(buf.len(), total_size);
+    buf
+}
+
+fn next_chunk_end(buf: &[u8], offset: usize, max_bytes: u64) -> usize {
+    if (buf.len() - offset) as u64 <= max_bytes {
+        return buf.len();
+    }
+
+    let mut pos = offset;
+    while pos < buf.len() {
+        let header = dirent64_header::from_bytes(&buf[pos..]).expect("truncated dirent64 header");
+        let reclen = header.d_reclen as usize;
+        debug_assert!(
+            reclen >= c_word_align(mem::size_of::<dirent64_header>()) && pos + reclen <= buf.len()
+        );
+
+        if (pos - offset) as u64 + reclen as u64 > max_bytes {
+            break;
+        }
+        pos += reclen;
+    }
+
+    pos
 }

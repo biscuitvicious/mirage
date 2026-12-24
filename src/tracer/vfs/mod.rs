@@ -150,14 +150,8 @@ pub struct DirEntry {
 
 #[derive(Clone, Debug)]
 pub enum ReaddirSession {
-    Pending {
-        guest_path: PathBuf,
-        cwd: PathBuf,
-    },
-    Populated {
-        entries: Vec<DirEntry>,
-        cursor: usize,
-    },
+    Pending { guest_path: PathBuf, cwd: PathBuf },
+    Populated { buf: Vec<u8>, offset: usize },
     Exhausted,
 }
 
