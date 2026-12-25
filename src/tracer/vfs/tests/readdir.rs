@@ -69,7 +69,7 @@ fn make_entry(name: &str, guest_ino: u64, d_type: u8) -> DirEntry {
 }
 
 fn insert_populated_session(vfs: &VFS, key: ReaddirSessionKey, entries: Vec<DirEntry>) {
-    let buf = DirentBuf::from_entries(&entries);
+    let buf = DirentBuf::from_entries(&entries, DirentFormat::Dirent64);
     vfs.readdir_sessions
         .borrow_mut()
         .insert(key, Some(ReaddirSession { buf, offset: 0 }));
@@ -192,8 +192,8 @@ fn test_readdir_session_exact_fit_and_one_byte_short() -> io::Result<()> {
 
     let err = vfs
         .read_readdir_session_vec(key, "/work", "/", (exact_size - 1) as u64)
-        .expect_err("buffer one byte short must fail with InvalidInput");
-    assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        .expect_err("buffer one byte short must fail with EINVAL");
+    assert_eq!(err, nix::errno::Errno::EINVAL);
 
     {
         let sessions = vfs.readdir_sessions.borrow();
@@ -338,48 +338,32 @@ fn test_readdir_session_with_zero_copy_and_no_callback_on_eof_or_einval() -> io:
         make_entry("..", 2, 4),   // 24
         make_entry("file", 3, 8), // 24
     ];
-    let expected_bytes = DirentBuf::from_entries(&entries);
+    let expected_bytes = DirentBuf::from_entries(&entries, DirentFormat::Dirent64);
     insert_populated_session(&vfs, key, entries);
 
-    // Too small -> Err(InvalidInput) and callback must NOT be invoked.
+    // Too small -> Err(EINVAL) and callback must NOT be invoked.
     let mut called = false;
     let err = vfs
-        .read_readdir_session(key, "/work", "/", 10, |_| -> Result<(), ()> {
+        .read_readdir_session(key, "/work", "/", 10, DirentFormat::Dirent64, |_| {
             called = true;
             Ok(())
         })
-        .expect_err("buffer smaller than first entry must return InvalidInput");
-    assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        .expect_err("buffer smaller than first entry must return EINVAL");
+    assert_eq!(err, nix::errno::Errno::EINVAL);
     assert!(!called);
 
     // Drain in two chunks (48 then 24 bytes).
     let mut received = Vec::new();
-    let w1 = vfs
-        .read_readdir_session(
-            key,
-            "/work",
-            "/",
-            50,
-            |chunk| -> Result<(), std::convert::Infallible> {
-                received.extend_from_slice(chunk);
-                Ok(())
-            },
-        )?
-        .unwrap();
+    let w1 = vfs.read_readdir_session(key, "/work", "/", 50, DirentFormat::Dirent64, |chunk| {
+        received.extend_from_slice(chunk);
+        Ok(())
+    })?;
     assert_eq!(w1, Some(48));
 
-    let w2 = vfs
-        .read_readdir_session(
-            key,
-            "/work",
-            "/",
-            50,
-            |chunk| -> Result<(), std::convert::Infallible> {
-                received.extend_from_slice(chunk);
-                Ok(())
-            },
-        )?
-        .unwrap();
+    let w2 = vfs.read_readdir_session(key, "/work", "/", 50, DirentFormat::Dirent64, |chunk| {
+        received.extend_from_slice(chunk);
+        Ok(())
+    })?;
     assert_eq!(w2, Some(24));
     assert_eq!(received, expected_bytes.as_bytes());
     assert!(matches!(
@@ -389,12 +373,10 @@ fn test_readdir_session_with_zero_copy_and_no_callback_on_eof_or_einval() -> io:
 
     // EOF -> callback must NOT be invoked.
     let mut called_eof = false;
-    let w3 = vfs
-        .read_readdir_session(key, "/work", "/", 50, |_| -> Result<(), ()> {
-            called_eof = true;
-            Ok(())
-        })?
-        .unwrap();
+    let w3 = vfs.read_readdir_session(key, "/work", "/", 50, DirentFormat::Dirent64, |_| {
+        called_eof = true;
+        Ok(())
+    })?;
     assert_eq!(w3, None);
     assert!(!called_eof);
 
@@ -406,11 +388,13 @@ fn test_readdir_session_with_writer_error_preserves_offset() -> io::Result<()> {
     let vfs = VFS::default();
     let key = ReaddirSessionKey { tgid: 16, fd: 9 };
     let entries = vec![make_entry("only", 7, 8)];
-    let expected_bytes = DirentBuf::from_entries(&entries);
+    let expected_bytes = DirentBuf::from_entries(&entries, DirentFormat::Dirent64);
     insert_populated_session(&vfs, key, entries);
 
-    let res = vfs.read_readdir_session(key, "/work", "/", 1024, |_| Err("fault"))?;
-    assert_eq!(res, Err("fault"));
+    let res = vfs.read_readdir_session(key, "/work", "/", 1024, DirentFormat::Dirent64, |_| {
+        Err(nix::errno::Errno::EFAULT)
+    });
+    assert_eq!(res, Err(nix::errno::Errno::EFAULT));
 
     assert!(matches!(
         vfs.readdir_sessions.borrow().get(&key),
@@ -418,18 +402,11 @@ fn test_readdir_session_with_writer_error_preserves_offset() -> io::Result<()> {
     ));
 
     let mut received = Vec::new();
-    let written = vfs
-        .read_readdir_session(
-            key,
-            "/work",
-            "/",
-            1024,
-            |chunk| -> Result<(), std::convert::Infallible> {
-                received.extend_from_slice(chunk);
-                Ok(())
-            },
-        )?
-        .unwrap();
+    let written =
+        vfs.read_readdir_session(key, "/work", "/", 1024, DirentFormat::Dirent64, |chunk| {
+            received.extend_from_slice(chunk);
+            Ok(())
+        })?;
     assert_eq!(written, Some(expected_bytes.len()));
     assert_eq!(received, expected_bytes.as_bytes());
     assert!(matches!(
@@ -612,5 +589,75 @@ fn test_readdir_session_seek_cur_end_and_invalid_args() -> io::Result<()> {
         Err(nix::errno::Errno::EINVAL)
     );
 
+    Ok(())
+}
+
+#[test]
+fn test_dirent_buf_legacy_wire_format_and_in_place_conversion() -> io::Result<()> {
+    // Boundary filename lengths around 8-byte alignment for both dirent64
+    // (19 + len + 1) and legacy linux_dirent (18 + len + 2).
+    let entries = vec![
+        make_entry("a", 101, 8),             // len 1 -> reclen 24
+        make_entry("abcd", 102, 4),          // len 4 -> reclen 24
+        make_entry("abcde", 103, 8),         // len 5 -> reclen 32
+        make_entry("abcdefghijkl", 104, 10), // len 12 -> reclen 32
+        make_entry("abcdefghijklm", 105, 8), // len 13 -> reclen 40
+    ];
+    let dirent64 = DirentBuf::from_entries(&entries, DirentFormat::Dirent64);
+    let legacy = DirentBuf::from_entries(&entries, DirentFormat::Dirent);
+    assert_eq!(legacy.format(), DirentFormat::Dirent);
+    assert_eq!(legacy.len(), dirent64.len());
+
+    let mut pos = 0usize;
+    for (idx, entry) in entries.iter().enumerate() {
+        let bytes = legacy.as_bytes();
+        let d_ino = u64::from_ne_bytes(bytes[pos..pos + 8].try_into().unwrap());
+        let d_off = i64::from_ne_bytes(bytes[pos + 8..pos + 16].try_into().unwrap());
+        let d_reclen = u16::from_ne_bytes(bytes[pos + 16..pos + 18].try_into().unwrap()) as usize;
+        assert_eq!(d_ino, entry.guest_ino);
+        assert_eq!(d_off, (idx + 1) as i64);
+        assert_eq!(d_reclen % 8, 0);
+
+        let name_end = pos + 18 + entry.name.len();
+        assert_eq!(&bytes[pos + 18..name_end], entry.name.as_bytes());
+        assert_eq!(bytes[name_end], 0, "d_name must be NUL-terminated");
+        assert!(
+            bytes[name_end + 1..pos + d_reclen - 1]
+                .iter()
+                .all(|&b| b == 0),
+            "padding before d_type must be zeroed"
+        );
+        assert_eq!(bytes[pos + d_reclen - 1], entry.d_type);
+
+        pos += d_reclen;
+    }
+    assert_eq!(pos, legacy.len());
+
+    // In-place format conversion round-trips byte-for-byte with direct encoding.
+    let mut converted = dirent64.clone();
+    converted.ensure_format(DirentFormat::Dirent);
+    assert_eq!(converted.format(), DirentFormat::Dirent);
+    assert_eq!(converted.as_bytes(), legacy.as_bytes());
+
+    converted.ensure_format(DirentFormat::Dirent64);
+    assert_eq!(converted.format(), DirentFormat::Dirent64);
+    assert_eq!(converted.as_bytes(), dirent64.as_bytes());
+
+    // Session populated in default format (e.g. via seek) seamlessly converts on legacy read.
+    let vfs = VFS::default();
+    let key = ReaddirSessionKey { tgid: 30, fd: 7 };
+    insert_populated_session(&vfs, key, entries.clone());
+    assert_eq!(
+        vfs.seek_readdir_session(key, "/work", "/", 1, libc::SEEK_SET),
+        Ok(1)
+    );
+    let mut received = Vec::new();
+    let written =
+        vfs.read_readdir_session(key, "/work", "/", 4096, DirentFormat::Dirent, |chunk| {
+            received.extend_from_slice(chunk);
+            Ok(())
+        })?;
+    assert_eq!(written, Some(legacy.len() - 24));
+    assert_eq!(received, &legacy.as_bytes()[24..]);
     Ok(())
 }

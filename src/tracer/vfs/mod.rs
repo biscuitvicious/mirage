@@ -148,7 +148,7 @@ pub struct DirEntry {
     pub guest_ino: u64,
 }
 
-pub use readdir::DirentBuf;
+pub use readdir::{DirentBuf, DirentFormat};
 
 #[derive(Clone, Debug)]
 pub struct ReaddirSession {

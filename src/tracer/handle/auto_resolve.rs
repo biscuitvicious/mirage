@@ -160,6 +160,9 @@ static AUTO_RESOLVE_MAPPING: LazyLock<AutoResolveMapping> = LazyLock::new(|| {
             fchmodat,
             fchmodat2,
             fchownat,
+            futimesat,
+            utime,
+            utimes,
             utimensat,
             chmod,
             chown,
@@ -288,6 +291,27 @@ mod tests {
                 ),
                 "expected generic fd at arg 0 for {nr}, got {:?}",
                 def.args[0].kind
+            );
+        }
+    }
+
+    #[test]
+    fn test_legacy_utime_auto_resolve_policies() {
+        for nr in [utime, utimes, futimesat] {
+            let policy = AutoResolvePath::of(nr)
+                .unwrap_or_else(|| panic!("{nr} should have an auto-resolve policy"));
+            assert_eq!(
+                policy,
+                AutoResolvePath::Single(PathArgPolicy::Resolve {
+                    intent: Write,
+                    links: Follow,
+                }),
+                "unexpected policy for {nr}"
+            );
+            #[cfg(target_arch = "x86_64")]
+            assert!(
+                crate::registry::GLOBAL_REGISTRY.lookup(nr).is_some(),
+                "{nr} should be in GLOBAL_REGISTRY"
             );
         }
     }

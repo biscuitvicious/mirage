@@ -117,6 +117,8 @@ pub const SECCOMP_TRACE_SYSCALLS: &[Sysnr] = &[
     Sysnr::fsetxattr,     // fd extended attribute write
     Sysnr::fstatfs,       // fd filesystem stat (for synthetic fd virtualization)
     Sysnr::ftruncate,     // fd truncation (synthetic fd virtualization)
+    Sysnr::futimesat,     // file timestamp update (dirfd variant, x86_64 legacy)
+    Sysnr::getdents,      // directory listing (x86_64 legacy, VFS entry merging)
     Sysnr::getxattr,      // path extended attribute read
     Sysnr::lgetxattr,     // symlink extended attribute read
     Sysnr::link,          // hard link creation (x86_64 legacy)
@@ -180,6 +182,8 @@ pub const SECCOMP_TRACE_SYSCALLS: &[Sysnr] = &[
     Sysnr::uname,         // system name (UTS virtualization)
     Sysnr::unlink,        // file removal
     Sysnr::unlinkat,      // file removal (dirfd variant)
+    Sysnr::utime,         // file timestamp update (x86_64 legacy)
+    Sysnr::utimes,        // file timestamp update (x86_64 legacy)
     Sysnr::utimensat,     // file timestamp update
 ];
 
@@ -626,6 +630,10 @@ mod tests {
             assert_eq!(simulate(newfstatat.id() as u32), SECCOMP_RET_TRACE);
             assert_eq!(simulate(access.id() as u32), SECCOMP_RET_TRACE);
             assert_eq!(simulate(lchown.id() as u32), SECCOMP_RET_TRACE);
+            assert_eq!(simulate(getdents.id() as u32), SECCOMP_RET_TRACE);
+            assert_eq!(simulate(utime.id() as u32), SECCOMP_RET_TRACE);
+            assert_eq!(simulate(utimes.id() as u32), SECCOMP_RET_TRACE);
+            assert_eq!(simulate(futimesat.id() as u32), SECCOMP_RET_TRACE);
         }
 
         #[cfg(target_arch = "aarch64")]
@@ -687,6 +695,10 @@ mod tests {
             assert!(is_seccomp_traced_syscall(unlink));
             assert!(is_seccomp_traced_syscall(readlink));
             assert!(is_seccomp_traced_syscall(symlink));
+            assert!(is_seccomp_traced_syscall(getdents));
+            assert!(is_seccomp_traced_syscall(utime));
+            assert!(is_seccomp_traced_syscall(utimes));
+            assert!(is_seccomp_traced_syscall(futimesat));
         }
     }
 

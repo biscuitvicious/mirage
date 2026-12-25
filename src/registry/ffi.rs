@@ -154,6 +154,34 @@ impl dirent64_header {
     }
 }
 
+/// Fixed 18-byte header of Linux's legacy `struct linux_dirent`
+/// (followed by the NUL-terminated `d_name`, zero padding, and `d_type` in
+/// the final byte of the 8-byte aligned record).
+#[repr(C, packed)]
+#[derive(Debug, Default, Copy, Clone, PartialEq, Eq)]
+pub struct dirent_header {
+    pub d_ino: u64,
+    pub d_off: i64,
+    pub d_reclen: u16,
+}
+
+const _: () = assert!(mem::size_of::<dirent_header>() == 18);
+
+impl dirent_header {
+    pub fn as_bytes(&self) -> &[u8] {
+        unsafe { slice::from_raw_parts(self as *const Self as *const u8, mem::size_of::<Self>()) }
+    }
+
+    pub fn from_bytes(bytes: &[u8]) -> Option<&Self> {
+        if bytes.len() < mem::size_of::<Self>() {
+            return None;
+        }
+        // SAFETY: `dirent_header` is `#[repr(C, packed)]` (align = 1), has no
+        // padding bytes, and every bit pattern is valid for all fields.
+        Some(unsafe { &*(bytes.as_ptr() as *const Self) })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -191,6 +219,38 @@ mod tests {
         let mut padded = [0xAAu8; 24];
         padded[1..20].copy_from_slice(bytes);
         let unaligned = dirent64_header::from_bytes(&padded[1..]).unwrap();
+        assert_eq!(*unaligned, header);
+    }
+
+    #[test]
+    fn test_dirent_header_layout_and_bytes() {
+        assert_eq!(mem::size_of::<dirent_header>(), 18);
+        assert_eq!(mem::offset_of!(dirent_header, d_ino), 0);
+        assert_eq!(mem::offset_of!(dirent_header, d_off), 8);
+        assert_eq!(mem::offset_of!(dirent_header, d_reclen), 16);
+
+        let d_ino: u64 = 0x0102_0304_0506_0708;
+        let d_off: i64 = 0x1112_1314_1516_1718;
+        let d_reclen: u16 = 0x2122;
+
+        let header = dirent_header {
+            d_ino,
+            d_off,
+            d_reclen,
+        };
+
+        let bytes = header.as_bytes();
+        assert_eq!(bytes.len(), 18);
+        assert_eq!(&bytes[0..8], &d_ino.to_ne_bytes());
+        assert_eq!(&bytes[8..16], &d_off.to_ne_bytes());
+        assert_eq!(&bytes[16..18], &d_reclen.to_ne_bytes());
+
+        assert!(dirent_header::from_bytes(&bytes[..17]).is_none());
+        assert_eq!(dirent_header::from_bytes(bytes), Some(&header));
+
+        let mut padded = [0xAAu8; 24];
+        padded[1..19].copy_from_slice(bytes);
+        let unaligned = dirent_header::from_bytes(&padded[1..]).unwrap();
         assert_eq!(*unaligned, header);
     }
 

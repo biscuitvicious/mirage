@@ -2,15 +2,19 @@ use std::ops::ControlFlow;
 
 use nix::errno::Errno;
 use tracing::{debug, warn};
-use util::err::IntoNixErrno;
 
 use crate::tracee::registers::ExitStop;
 
-use crate::tracer::{thread::TracedThread, vfs::ReaddirSessionKey, work_state::CurrentSyscall};
+use crate::tracer::{
+    thread::TracedThread,
+    vfs::{DirentFormat, ReaddirSessionKey},
+    work_state::CurrentSyscall,
+};
 
-pub fn try_getdents64_merge(
+pub fn try_getdents_merge(
     thread: &mut TracedThread,
     syscall: &CurrentSyscall,
+    format: DirentFormat,
 ) -> anyhow::Result<()> {
     // Read fd and buffer args from the entry-time CurrentSyscall rather than
     // re-loading exit-stop registers. On aarch64, args[0] at exit stop comes
@@ -27,42 +31,58 @@ pub fn try_getdents64_merge(
 
     let env = thread.env.lock();
     let Some(path) = env.fd_paths.get(&fd) else {
-        debug!(fd, "getdents64: FD not tracked, bypassing VFS");
+        debug!(fd, syscall = %syscall.nr, "getdents: FD not tracked, bypassing VFS");
         return Ok(());
     };
     let regs = thread.tracee.registers.load::<ExitStop>()?;
-    debug!(fd, path = %path.display(), count, "getdents64: reading readdir session");
+    debug!(fd, path = %path.display(), count, syscall = %syscall.nr, "getdents: reading readdir session");
 
+    let mut tracer_err = None;
     let vfs = thread.vfs.lock();
-    let read_res = vfs.read_readdir_session(key, path, &env.cwd, count, |chunk| {
-        thread.tracee.memory.write_bytes(buf_addr, chunk)
+    let read_res = vfs.read_readdir_session(key, path, &env.cwd, count, format, |chunk| {
+        thread
+            .tracee
+            .memory
+            .write_bytes(buf_addr, chunk)
+            .inspect_err(|&e| {
+                if e != Errno::EFAULT {
+                    tracer_err = Some(e);
+                }
+            })
     });
     drop(vfs);
     drop(env);
 
+    if let Some(e) = tracer_err {
+        return Err(e.into());
+    }
+
     match read_res {
-        Ok(Ok(written)) => {
+        Ok(written) => {
             let bytes = written.unwrap_or(0);
             debug!(
                 fd,
+                syscall = %syscall.nr,
                 buf_size = bytes,
                 eof = written.is_none(),
-                "getdents64: readdir session result"
+                "getdents: readdir session result"
             );
             regs.with(|r| r.result = Ok(bytes as u64))?;
         }
-        Ok(Err(Errno::EFAULT)) => {
+        Err(Errno::EFAULT) => {
             debug!(
                 fd,
+                syscall = %syscall.nr,
                 buf_addr = %util::fmt::Hex(buf_addr),
-                "getdents64: guest buffer fault at exit, returning EFAULT from syscall"
+                "getdents: guest buffer fault at exit, returning EFAULT from syscall"
             );
             regs.with(|r| r.result = Err(Errno::EFAULT))?;
         }
-        Ok(Err(e)) => return Err(e.into()),
-        Err(e) => {
-            warn!(?e, "read_readdir_session returned error, returning error");
-            let errno = e.into_nix();
+        Err(errno) => {
+            warn!(
+                ?errno,
+                "read_readdir_session returned error, returning error"
+            );
             regs.with(|r| r.result = Err(errno))?;
         }
     }

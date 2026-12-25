@@ -11,7 +11,10 @@ use tracing::{debug, error};
 
 use util::{err::IntoNixResult, mem::c_word_align};
 
-use crate::registry::ffi::dirent64_header;
+use crate::{
+    registry::ffi::{dirent_header, dirent64_header},
+    tracer::vfs::DirentFormat::{Dirent, Dirent64},
+};
 
 use super::{DirEntry, Intent, Links, ReaddirSession, ReaddirSessionKey, VFS};
 
@@ -178,14 +181,15 @@ impl VFS {
         guest_path: impl AsRef<Path>,
         cwd: impl AsRef<Path>,
         max_bytes: u64,
-    ) -> io::Result<Option<Vec<u8>>> {
+    ) -> nix::Result<Option<Vec<u8>>> {
         let mut out = None;
-        let Ok(_) = self.read_readdir_session(
+        self.read_readdir_session(
             key,
             guest_path,
             cwd,
             max_bytes,
-            |chunk| -> Result<(), std::convert::Infallible> {
+            DirentFormat::Dirent64,
+            |chunk| {
                 out = Some(chunk.to_vec());
                 Ok(())
             },
@@ -193,29 +197,32 @@ impl VFS {
         Ok(out)
     }
 
-    /// Streams the next chunk of pre-serialized `linux_dirent64` records
+    /// Streams the next chunk of pre-serialized directory records in `format`
     /// directly from the session buffer into `write` without allocating or
     /// copying, lazily populating the session from `(guest_path, cwd)` if it
     /// is missing or was rewound.
     ///
-    /// Returns `Ok(Ok(Some(written)))` when a non-empty chunk was written,
-    /// `Ok(Ok(None))` on EOF (without calling `write`), `Ok(Err(e))` if `write`
-    /// fails (leaving the session offset unchanged), or `Err(InvalidInput)` if
-    /// `max_bytes` is smaller than the next record.
-    pub fn read_readdir_session<E>(
+    /// Returns `Ok(Some(written))` when a non-empty chunk was written,
+    /// `Ok(None)` on EOF (without calling `write`), `Err(Errno::EINVAL)` if
+    /// `max_bytes` is smaller than the next record, or any `Errno` returned by
+    /// `readdir` or `write` (leaving the session offset unchanged).
+    pub fn read_readdir_session(
         &self,
         key: ReaddirSessionKey,
         guest_path: impl AsRef<Path>,
         cwd: impl AsRef<Path>,
         max_bytes: u64,
-        write: impl FnOnce(&[u8]) -> Result<(), E>,
-    ) -> io::Result<Result<Option<usize>, E>> {
-        let mut session = self.ensure_session_populated(key, guest_path, cwd)?;
-        let res = session.read_chunk(max_bytes, write)?;
-        if let Ok(Some(written)) = res {
+        format: DirentFormat,
+        write: impl FnOnce(&[u8]) -> nix::Result<()>,
+    ) -> nix::Result<Option<usize>> {
+        let mut session = self.ensure_session_populated(key, guest_path, cwd, format)?;
+        session.buf.ensure_format(format);
+        let written = session.write_max_chunk(max_bytes, write)?;
+        if let Some(written) = written {
             debug!(
                 tgid = key.tgid,
                 fd = key.fd,
+                ?format,
                 buf_size = written,
                 total_bytes = session.buf.len(),
                 offset = session.offset,
@@ -223,7 +230,7 @@ impl VFS {
                 "read_readdir_session result"
             );
         }
-        Ok(res)
+        Ok(written)
     }
 
     fn ensure_session_populated(
@@ -231,7 +238,8 @@ impl VFS {
         key: ReaddirSessionKey,
         guest_path: impl AsRef<Path>,
         cwd: impl AsRef<Path>,
-    ) -> io::Result<RefMut<'_, ReaddirSession>> {
+        format: DirentFormat,
+    ) -> nix::Result<RefMut<'_, ReaddirSession>> {
         if let Ok(session) = RefMut::filter_map(self.readdir_sessions.borrow_mut(), |sessions| {
             sessions.get_mut(&key).and_then(Option::as_mut)
         }) {
@@ -239,26 +247,30 @@ impl VFS {
         }
 
         let guest_path = guest_path.as_ref();
-        let entries = self.readdir(guest_path, cwd).map_err(|e| {
-            error!(
-                tgid = key.tgid,
-                fd = key.fd,
-                path = %guest_path.display(),
-                %e,
-                "readdir failed during lazy population"
-            );
-            e
-        })?;
+        let entries = self
+            .readdir(guest_path, cwd)
+            .map_err(|e| {
+                error!(
+                    tgid = key.tgid,
+                    fd = key.fd,
+                    path = %guest_path.display(),
+                    %e,
+                    "readdir failed during lazy population"
+                );
+                e
+            })
+            .into_nix()?;
 
         debug!(
             tgid = key.tgid,
             fd = key.fd,
             path = %guest_path.display(),
+            ?format,
             entry_count = entries.len(),
             "Lazily populating readdir session (entries fresh at read time)"
         );
 
-        let buf = DirentBuf::from_entries(&entries);
+        let buf = DirentBuf::from_entries(&entries, format);
         Ok(RefMut::map(
             self.readdir_sessions.borrow_mut(),
             |sessions| {
@@ -310,8 +322,7 @@ impl VFS {
                 .map_or(0, |s| s.entry_index() as u64));
         }
 
-        self.ensure_session_populated(key, guest_path, cwd)
-            .into_nix()?
+        self.ensure_session_populated(key, guest_path, cwd, DirentFormat::default())?
             .seek(offset, whence)
     }
 
@@ -335,30 +346,25 @@ impl ReaddirSession {
         self.buf.entry_index_at(self.offset)
     }
 
-    pub fn read_chunk<E>(
+    pub fn write_max_chunk(
         &mut self,
         max_bytes: u64,
-        write: impl FnOnce(&[u8]) -> Result<(), E>,
-    ) -> io::Result<Result<Option<usize>, E>> {
+        write: impl FnOnce(&[u8]) -> nix::Result<()>,
+    ) -> nix::Result<Option<usize>> {
         if self.is_exhausted() {
-            return Ok(Ok(None));
+            return Ok(None);
         }
 
         let end = self.buf.next_chunk_end(self.offset, max_bytes);
         if end == self.offset {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "Buffer too small",
-            ));
+            return Err(Errno::EINVAL);
         }
 
-        if let Err(e) = write(&self.buf.as_bytes()[self.offset..end]) {
-            return Ok(Err(e));
-        }
+        let chunk = &self.buf.as_bytes()[self.offset..end];
+        write(chunk)?;
 
-        let written = end - self.offset;
         self.offset = end;
-        Ok(Ok(Some(written)))
+        Ok(Some(chunk.len()))
     }
 
     pub fn seek(&mut self, offset: i64, whence: i32) -> Result<u64, Errno> {
@@ -377,51 +383,125 @@ impl ReaddirSession {
     }
 }
 
-/// Contiguous, pre-serialized `linux_dirent64` wire buffer with 1-based
+/// Wire format stored inside a [`DirentBuf`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DirentFormat {
+    /// `struct linux_dirent64` (`getdents64`).
+    #[default]
+    Dirent64,
+    /// Legacy `struct linux_dirent` (`getdents` on `x86_64`).
+    Dirent,
+}
+
+/// Contiguous, pre-serialized directory entry wire buffer with 1-based
 /// monotonic `d_off` values and 8-byte aligned records.
 #[derive(Clone, Debug, Default)]
-pub struct DirentBuf(Vec<u8>);
+pub struct DirentBuf {
+    buf: Vec<u8>,
+    format: DirentFormat,
+}
 
 impl DirentBuf {
-    pub fn from_entries(entries: &[DirEntry]) -> Self {
+    pub fn from_entries(entries: &[DirEntry], format: DirentFormat) -> Self {
         // Directory entries are a snapshot at open time - we don't filter or
         // reconcile changes that happened after the directory was opened.
         // This matches the semantics of readdir on any filesystem.
-        let header_size = mem::size_of::<dirent64_header>();
-        let total_size: usize = entries
-            .iter()
-            .map(|entry| c_word_align(header_size + entry.name.len()))
-            .sum();
+        //
+        // Because `word_align(19 + namlen + 1) == word_align(18 + namlen + 2)`,
+        // both `Dirent64` and `Dirent` produce identical record sizes and
+        // `[0..18]` headers (`d_ino`, `d_off`, `d_reclen`).
+        let header_size = match format {
+            Dirent64 => mem::size_of::<dirent64_header>(),
+            Dirent => mem::size_of::<dirent_header>(),
+        };
+        let trailing_size = match format {
+            Dirent64 => 0,
+            Dirent => 1,
+        };
+        let size = |entry: &DirEntry| c_word_align(header_size + entry.name.len() + trailing_size);
+        let total_size: usize = entries.iter().map(&size).sum();
 
         let mut buf = Vec::with_capacity(total_size);
         for (idx, entry) in entries.iter().enumerate() {
-            let size = c_word_align(header_size + entry.name.len());
-            let header = dirent64_header {
-                d_ino: entry.guest_ino,
-                d_off: (idx + 1) as i64,
-                d_reclen: size as u16,
-                d_type: entry.d_type,
-            };
+            let record_start = buf.len();
+            let c_size = size(entry);
+            let d_ino = entry.guest_ino;
+            let d_off = (idx + 1) as i64;
+            let d_reclen = c_size as u16;
 
-            buf.extend_from_slice(header.as_bytes());
-            buf.extend_from_slice(entry.name.as_bytes());
-            buf.resize(c_word_align(buf.len()), 0);
+            match format {
+                Dirent64 => {
+                    let header = dirent64_header {
+                        d_ino,
+                        d_off,
+                        d_reclen,
+                        d_type: entry.d_type,
+                    };
+
+                    buf.extend_from_slice(header.as_bytes());
+                    buf.extend_from_slice(entry.name.as_bytes());
+                    buf.resize(record_start + c_size, 0);
+                }
+                Dirent => {
+                    let header = dirent_header {
+                        d_ino,
+                        d_off,
+                        d_reclen,
+                    };
+
+                    buf.extend_from_slice(header.as_bytes());
+                    buf.extend_from_slice(entry.name.as_bytes());
+                    buf.resize(record_start + c_size - 1, 0);
+                    buf.push(entry.d_type);
+                }
+            }
         }
 
         debug_assert_eq!(buf.len(), total_size);
-        Self(buf)
+        Self { buf, format }
+    }
+
+    pub fn format(&self) -> DirentFormat {
+        self.format
     }
 
     pub fn as_bytes(&self) -> &[u8] {
-        &self.0
+        &self.buf
     }
 
     pub fn len(&self) -> usize {
-        self.0.len()
+        self.buf.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        self.buf.is_empty()
+    }
+
+    /// Ensures the buffered records are encoded in `target`, rotating each
+    /// record's tail in place (zero allocation) if the session was previously
+    /// populated in the other format.
+    pub fn ensure_format(&mut self, target: DirentFormat) {
+        if self.format == target {
+            return;
+        }
+
+        let mut pos = 0;
+        while pos < self.buf.len() {
+            let header =
+                dirent_header::from_bytes(&self.buf[pos..]).expect("truncated dirent header");
+            let reclen = header.d_reclen as usize;
+            debug_assert!(
+                reclen >= c_word_align(mem::size_of::<dirent64_header>())
+                    && pos + reclen <= self.buf.len()
+            );
+            let tail = &mut self.buf[pos + 18..pos + reclen];
+            match target {
+                Dirent => tail.rotate_left(1),
+                Dirent64 => tail.rotate_right(1),
+            }
+            pos += reclen;
+        }
+        self.format = target;
     }
 
     /// Iterates `(relative_start, reclen)` pairs for every record in `slice`.
@@ -431,8 +511,7 @@ impl DirentBuf {
             if pos >= slice.len() {
                 return None;
             }
-            let header =
-                dirent64_header::from_bytes(&slice[pos..]).expect("truncated dirent64 header");
+            let header = dirent_header::from_bytes(&slice[pos..]).expect("truncated dirent header");
             let reclen = header.d_reclen as usize;
             debug_assert!(
                 reclen >= c_word_align(mem::size_of::<dirent64_header>())
@@ -445,21 +524,21 @@ impl DirentBuf {
     }
 
     pub fn entry_index_at(&self, limit: usize) -> usize {
-        let limit = limit.min(self.0.len());
-        Self::records_in(&self.0[..limit]).count()
+        let limit = limit.min(self.buf.len());
+        Self::records_in(&self.buf[..limit]).count()
     }
 
     pub fn offset_at_entry(&self, target_idx: usize) -> usize {
-        Self::records_in(&self.0)
+        Self::records_in(&self.buf)
             .take(target_idx)
             .last()
             .map_or(0, |(start, reclen)| start + reclen)
     }
 
     pub fn next_chunk_end(&self, offset: usize, max_bytes: u64) -> usize {
-        let tail = &self.0[offset..];
+        let tail = &self.buf[offset..];
         if tail.len() as u64 <= max_bytes {
-            return self.0.len();
+            return self.buf.len();
         }
         let fit = Self::records_in(tail)
             .take_while(|&(start, reclen)| start as u64 + reclen as u64 <= max_bytes)

@@ -50,7 +50,7 @@ pub fn resolve_fd(thread: &TracedThread, fd: u64) -> Result<PathBuf> {
 fn fd_virtualize_intent(nr: Sysnr, args: &[u64]) -> Option<Intent> {
     match nr {
         fchmod | fchown | ftruncate | fallocate | fsetxattr | fremovexattr => Some(Intent::Write),
-        utimensat if args[1] == 0 => Some(Intent::Write),
+        utimensat | futimesat if args[1] == 0 => Some(Intent::Write),
         _ => None,
     }
 }
@@ -96,7 +96,7 @@ pub fn try_fd_virtualization(
         return Ok(ControlFlow::Continue(()));
     };
 
-    let fd_idx = if syscall.nr == utimensat && syscall.args[1] == 0 {
+    let fd_idx = if matches!(syscall.nr, utimensat | futimesat) && syscall.args[1] == 0 {
         0
     } else {
         let def = crate::registry::GLOBAL_REGISTRY

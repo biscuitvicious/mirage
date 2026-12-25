@@ -118,8 +118,7 @@ fn test_destructo_buffer_torture_too_small() -> io::Result<()> {
     // Our logic now returns Err!
     let res = vfs.read_readdir_session_vec(ReaddirSessionKey { tgid: 1, fd: 1 }, "/work", "/", 1);
 
-    assert!(res.is_err());
-    assert_eq!(res.unwrap_err().kind(), io::ErrorKind::InvalidInput);
+    assert_eq!(res, Err(nix::errno::Errno::EINVAL));
     Ok(())
 }
 

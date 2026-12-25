@@ -177,7 +177,11 @@ pub fn syscall_exit_stop(thread: &mut TracedThread, mut syscall: CurrentSyscall)
             path::readlink_rewrite_exit(thread, &syscall)?;
         }
         getdents64 => {
-            dir::try_getdents64_merge(thread, &syscall)?;
+            dir::try_getdents_merge(thread, &syscall, super::vfs::DirentFormat::Dirent64)?;
+            return Ok(());
+        }
+        getdents => {
+            dir::try_getdents_merge(thread, &syscall, super::vfs::DirentFormat::Dirent)?;
             return Ok(());
         }
         _ => {}

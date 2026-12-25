@@ -3667,3 +3667,432 @@ fn test_fstatfs_synthetic_fd_and_statfs_virtual_ancestor(#[case] gauntlet: Gaunt
     let _: () = probe(())?;
     Ok(())
 }
+
+/// Legacy `x86_64` directory listing (`getdents`) and timestamp syscalls
+/// (`utime`, `utimes`, `futimesat`) must go through Mirage's VFS merge, CoW,
+/// RO `EROFS` guards, and synthetic FD handling.
+#[cfg(target_arch = "x86_64")]
+#[apply(gauntlet_test)]
+fn test_legacy_getdents_and_utime_family(#[case] gauntlet: Gauntlet) -> Result<()> {
+    use std::{os::unix::fs::MetadataExt, path::PathBuf};
+
+    if !gauntlet.is_library() {
+        return Ok(());
+    }
+
+    let mut ovl_lower = PathBuf::new();
+    let mut ovl_upper = PathBuf::new();
+    let gauntlet = gauntlet
+        .with_tmp_bind_mount("/virt_legacy/ro", AccessMode::ReadOnly, |host| {
+            fs::write(host.join("ro.txt"), "r")?;
+            Ok(())
+        })
+        .with_basic_tmp_overlay_mount("/virt_legacy/ovl", |ovl| {
+            ovl_lower = ovl.lower("");
+            ovl_upper = ovl.upper("");
+            fs::write(ovl.lower("lower.txt"), "l")?;
+            fs::write(ovl.lower("lower_u.txt"), "lu")?;
+            fs::write(ovl.lower("lower_f.txt"), "lf")?;
+            fs::write(ovl.lower("hidden.txt"), "h")?;
+            fs::write(ovl.upper("upper.txt"), "u")?;
+            Ok(())
+        });
+
+    let mirage = case_mirage(&gauntlet);
+    let probe = register_guest_entrypoint!(&mirage, |_unused: ()| -> GuestResult<(), String> {
+        let last_err = || io::Error::last_os_error().raw_os_error().unwrap_or(0);
+        type LegacyDirent = (String, u8, i64);
+        let read_legacy_dir =
+            |fd: i32| -> std::result::Result<Vec<LegacyDirent>, (libc::c_long, i32)> {
+                let mut dbuf = [0u8; 4096];
+                let mut out = Vec::new();
+                loop {
+                    let n = unsafe {
+                        libc::syscall(libc::SYS_getdents, fd, dbuf.as_mut_ptr(), dbuf.len())
+                    };
+                    if n < 0 {
+                        return Err((n, last_err()));
+                    }
+                    if n == 0 {
+                        break;
+                    }
+                    let mut off = 0usize;
+                    while off < n as usize {
+                        let d_off = i64::from_ne_bytes(dbuf[off + 8..off + 16].try_into().unwrap());
+                        let reclen = u16::from_ne_bytes([dbuf[off + 16], dbuf[off + 17]]) as usize;
+                        let name = unsafe { CStr::from_ptr(dbuf.as_ptr().add(off + 18).cast()) }
+                            .to_string_lossy()
+                            .into_owned();
+                        let d_type = dbuf[off + reclen - 1];
+                        out.push((name, d_type, d_off));
+                        off += reclen;
+                    }
+                }
+                Ok(out)
+            };
+
+        let stat_mtime = |path: &CStr| -> std::result::Result<i64, String> {
+            let mut st: libc::stat = unsafe { std::mem::zeroed() };
+            let rc = unsafe { libc::stat(path.as_ptr(), &mut st) };
+            if rc != 0 {
+                return Err(format!("stat({path:?}) failed: err={}", last_err()));
+            }
+            Ok(st.st_mtime)
+        };
+
+        let bad_ptr = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                4096,
+                libc::PROT_NONE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        if bad_ptr == libc::MAP_FAILED {
+            return Err(format!("mmap PROT_NONE failed: err={}", last_err()));
+        }
+
+        let mut failures: Vec<String> = Vec::new();
+
+        // 1. Legacy SYS_getdents on merged overlay directory.
+        if let Err(e) = fs::remove_file("/virt_legacy/ovl/hidden.txt") {
+            failures.push(format!("s1 remove_file(hidden.txt) failed: {e}"));
+        } else {
+            let dfd = unsafe {
+                libc::open(
+                    c"/virt_legacy/ovl".as_ptr(),
+                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+                )
+            };
+            if dfd < 0 {
+                failures.push(format!(
+                    "s1 open(/virt_legacy/ovl) failed: err={}",
+                    last_err()
+                ));
+            } else {
+                match read_legacy_dir(dfd) {
+                    Ok(entries) => {
+                        let find = |n: &str| entries.iter().find(|(name, _, _)| name == n);
+                        for req in ["lower.txt", "lower_u.txt", "lower_f.txt", "upper.txt"] {
+                            match find(req) {
+                                Some((_, t, _)) if *t == libc::DT_REG => {}
+                                other => failures.push(format!(
+                                    "s1 getdents missing or wrong d_type for {req}: {other:?} (all={entries:?})"
+                                )),
+                            }
+                        }
+                        for req in [".", ".."] {
+                            match find(req) {
+                                Some((_, t, _)) if *t == libc::DT_DIR => {}
+                                other => failures.push(format!(
+                                    "s1 getdents missing or wrong d_type for {req}: {other:?}"
+                                )),
+                            }
+                        }
+                        if find("hidden.txt").is_some() || find(".wh.hidden.txt").is_some() {
+                            failures.push(format!(
+                                "s1 getdents leaked whiteout/hidden entry: {entries:?}"
+                            ));
+                        }
+                        for (expected_off, (_, _, d_off)) in (1i64..).zip(entries.iter()) {
+                            if *d_off != expected_off {
+                                failures.push(format!(
+                                    "s1 getdents non-monotonic d_off: expected {expected_off}, got {d_off} (all={entries:?})"
+                                ));
+                                break;
+                            }
+                        }
+                    }
+                    Err(e) => failures.push(format!("s1 getdents failed: {e:?}")),
+                }
+
+                // Rewind and test EINVAL (too small) + EFAULT (PROT_NONE) + recovery.
+                unsafe { libc::lseek(dfd, 0, libc::SEEK_SET) };
+                let mut small = [0u8; 8];
+                let rc = unsafe {
+                    libc::syscall(libc::SYS_getdents, dfd, small.as_mut_ptr(), small.len())
+                };
+                let err = if rc < 0 { last_err() } else { 0 };
+                if (rc, err) != (-1, libc::EINVAL) {
+                    failures.push(format!(
+                        "s1 getdents(small_buf=8): expected (-1, EINVAL), got ({rc}, {err})"
+                    ));
+                }
+                let rc = unsafe { libc::syscall(libc::SYS_getdents, dfd, bad_ptr, 4096usize) };
+                let err = if rc < 0 { last_err() } else { 0 };
+                if (rc, err) != (-1, libc::EFAULT) {
+                    failures.push(format!(
+                        "s1 getdents(bad_ptr): expected (-1, EFAULT), got ({rc}, {err})"
+                    ));
+                }
+                match read_legacy_dir(dfd) {
+                    Ok(entries) => {
+                        if !entries.iter().any(|(n, _, _)| n == "lower.txt") {
+                            failures.push(format!(
+                                "s1 getdents after EINVAL/EFAULT lost entries: {entries:?}"
+                            ));
+                        }
+                    }
+                    Err(e) => failures.push(format!("s1 getdents recovery failed: {e:?}")),
+                }
+                unsafe { libc::close(dfd) };
+            }
+        }
+
+        // 2. Legacy SYS_getdents on synthetic directory FD (/virt_legacy).
+        const SYNTH_LEGACY_FD: i32 = 57;
+        let synth_raw = unsafe {
+            libc::open(
+                c"/virt_legacy".as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            )
+        };
+        let has_synth = if synth_raw < 0 {
+            failures.push(format!("s2 open(/virt_legacy) failed: err={}", last_err()));
+            false
+        } else {
+            let dup_rc = unsafe { libc::dup2(synth_raw, SYNTH_LEGACY_FD) };
+            unsafe { libc::close(synth_raw) };
+            if dup_rc != SYNTH_LEGACY_FD {
+                failures.push(format!(
+                    "s2 dup2({synth_raw}, {SYNTH_LEGACY_FD}) returned {dup_rc}: err={}",
+                    last_err()
+                ));
+                false
+            } else {
+                match read_legacy_dir(SYNTH_LEGACY_FD) {
+                    Ok(entries) => {
+                        for req in ["ro", "ovl"] {
+                            match entries.iter().find(|(n, _, _)| n == req) {
+                                Some((_, t, _)) if *t == libc::DT_DIR => {}
+                                other => failures.push(format!(
+                                    "s2 synth getdents missing/wrong d_type for {req}: {other:?} (all={entries:?})"
+                                )),
+                            }
+                        }
+                    }
+                    Err(e) => failures.push(format!("s2 synth getdents failed: {e:?}")),
+                }
+                true
+            }
+        };
+
+        // 3. SYS_utime on overlay lower file & RO mount.
+        {
+            let times = libc::utimbuf {
+                actime: 1_700_000_000,
+                modtime: 1_700_000_123,
+            };
+            let p = c"/virt_legacy/ovl/lower.txt";
+            let rc = unsafe { libc::syscall(libc::SYS_utime, p.as_ptr(), &times) };
+            let err = if rc < 0 { last_err() } else { 0 };
+            if (rc, err) != (0, 0) {
+                failures.push(format!(
+                    "s3 utime(lower.txt): expected (0, 0), got ({rc}, {err})"
+                ));
+            } else {
+                match stat_mtime(p) {
+                    Ok(1_700_000_123) => {}
+                    other => failures.push(format!(
+                        "s3 utime(lower.txt) mtime mismatch: expected 1700000123, got {other:?}"
+                    )),
+                }
+            }
+            let ro = c"/virt_legacy/ro/ro.txt";
+            let rc = unsafe { libc::syscall(libc::SYS_utime, ro.as_ptr(), &times) };
+            let err = if rc < 0 { last_err() } else { 0 };
+            if (rc, err) != (-1, libc::EROFS) {
+                failures.push(format!(
+                    "s3 utime(ro.txt): expected (-1, EROFS), got ({rc}, {err})"
+                ));
+            }
+        }
+
+        // 4. SYS_utimes on overlay lower file & RO mount.
+        {
+            let tvs = [
+                libc::timeval {
+                    tv_sec: 1_700_000_000,
+                    tv_usec: 0,
+                },
+                libc::timeval {
+                    tv_sec: 1_700_000_456,
+                    tv_usec: 0,
+                },
+            ];
+            let p = c"/virt_legacy/ovl/lower_u.txt";
+            let rc = unsafe { libc::syscall(libc::SYS_utimes, p.as_ptr(), tvs.as_ptr()) };
+            let err = if rc < 0 { last_err() } else { 0 };
+            if (rc, err) != (0, 0) {
+                failures.push(format!(
+                    "s4 utimes(lower_u.txt): expected (0, 0), got ({rc}, {err})"
+                ));
+            } else {
+                match stat_mtime(p) {
+                    Ok(1_700_000_456) => {}
+                    other => failures.push(format!(
+                        "s4 utimes(lower_u.txt) mtime mismatch: expected 1700000456, got {other:?}"
+                    )),
+                }
+            }
+            let ro = c"/virt_legacy/ro/ro.txt";
+            let rc = unsafe { libc::syscall(libc::SYS_utimes, ro.as_ptr(), tvs.as_ptr()) };
+            let err = if rc < 0 { last_err() } else { 0 };
+            if (rc, err) != (-1, libc::EROFS) {
+                failures.push(format!(
+                    "s4 utimes(ro.txt): expected (-1, EROFS), got ({rc}, {err})"
+                ));
+            }
+        }
+
+        // 5. SYS_futimesat (dirfd-relative CoW, RO dirfd-relative, pathname == NULL on RO FD and
+        //    synthetic FD).
+        {
+            let tvs = [
+                libc::timeval {
+                    tv_sec: 1_700_000_000,
+                    tv_usec: 0,
+                },
+                libc::timeval {
+                    tv_sec: 1_700_000_789,
+                    tv_usec: 0,
+                },
+            ];
+            let ovl_dir = unsafe {
+                libc::open(
+                    c"/virt_legacy/ovl".as_ptr(),
+                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+                )
+            };
+            if ovl_dir < 0 {
+                failures.push(format!("s5 open(ovl dir) failed: err={}", last_err()));
+            } else {
+                let rc = unsafe {
+                    libc::syscall(
+                        libc::SYS_futimesat,
+                        ovl_dir,
+                        c"lower_f.txt".as_ptr(),
+                        tvs.as_ptr(),
+                    )
+                };
+                let err = if rc < 0 { last_err() } else { 0 };
+                if (rc, err) != (0, 0) {
+                    failures.push(format!(
+                        "s5 futimesat(ovl_dir, lower_f.txt): expected (0, 0), got ({rc}, {err})"
+                    ));
+                } else {
+                    match stat_mtime(c"/virt_legacy/ovl/lower_f.txt") {
+                        Ok(1_700_000_789) => {}
+                        other => failures.push(format!(
+                            "s5 futimesat(lower_f.txt) mtime mismatch: expected 1700000789, got {other:?}"
+                        )),
+                    }
+                }
+                unsafe { libc::close(ovl_dir) };
+            }
+
+            let ro_dir = unsafe {
+                libc::open(
+                    c"/virt_legacy/ro".as_ptr(),
+                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+                )
+            };
+            if ro_dir < 0 {
+                failures.push(format!("s5 open(ro dir) failed: err={}", last_err()));
+            } else {
+                let rc = unsafe {
+                    libc::syscall(
+                        libc::SYS_futimesat,
+                        ro_dir,
+                        c"ro.txt".as_ptr(),
+                        tvs.as_ptr(),
+                    )
+                };
+                let err = if rc < 0 { last_err() } else { 0 };
+                if (rc, err) != (-1, libc::EROFS) {
+                    failures.push(format!(
+                        "s5 futimesat(ro_dir, ro.txt): expected (-1, EROFS), got ({rc}, {err})"
+                    ));
+                }
+                unsafe { libc::close(ro_dir) };
+            }
+
+            let ro_file = unsafe {
+                libc::open(
+                    c"/virt_legacy/ro/ro.txt".as_ptr(),
+                    libc::O_RDONLY | libc::O_CLOEXEC,
+                )
+            };
+            if ro_file < 0 {
+                failures.push(format!("s5 open(ro.txt) failed: err={}", last_err()));
+            } else {
+                let rc = unsafe {
+                    libc::syscall(
+                        libc::SYS_futimesat,
+                        ro_file,
+                        std::ptr::null::<libc::c_char>(),
+                        tvs.as_ptr(),
+                    )
+                };
+                let err = if rc < 0 { last_err() } else { 0 };
+                if (rc, err) != (-1, libc::EROFS) {
+                    failures.push(format!(
+                        "s5 futimesat(ro_file, NULL): expected (-1, EROFS), got ({rc}, {err})"
+                    ));
+                }
+                unsafe { libc::close(ro_file) };
+            }
+
+            if has_synth {
+                let rc = unsafe {
+                    libc::syscall(
+                        libc::SYS_futimesat,
+                        SYNTH_LEGACY_FD,
+                        std::ptr::null::<libc::c_char>(),
+                        tvs.as_ptr(),
+                    )
+                };
+                let err = if rc < 0 { last_err() } else { 0 };
+                if (rc, err) != (-1, libc::EBUSY) {
+                    failures.push(format!(
+                        "s5 futimesat(synth_fd, NULL): expected (-1, EBUSY), got ({rc}, {err})"
+                    ));
+                }
+                unsafe { libc::close(SYNTH_LEGACY_FD) };
+            }
+        }
+
+        unsafe { libc::munmap(bad_ptr, 4096) };
+
+        if !failures.is_empty() {
+            return Err(failures.join("\n"));
+        }
+
+        Ok(())
+    });
+    let _: () = probe(())?;
+
+    // Host-side CoW check: lower files untouched, upper files carry updated mtimes.
+    for (name, expected_mtime) in [
+        ("lower.txt", 1_700_000_123i64),
+        ("lower_u.txt", 1_700_000_456i64),
+        ("lower_f.txt", 1_700_000_789i64),
+    ] {
+        let lower_meta = fs::metadata(ovl_lower.join(name))?;
+        assert_ne!(
+            lower_meta.mtime(),
+            expected_mtime,
+            "lower overlay file {name} must not be modified in place"
+        );
+        let upper_meta = fs::metadata(ovl_upper.join(name))?;
+        assert_eq!(
+            upper_meta.mtime(),
+            expected_mtime,
+            "upper overlay file {name} must hold updated mtime"
+        );
+    }
+
+    Ok(())
+}

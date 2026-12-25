@@ -800,7 +800,7 @@ fn test_vfs_nested_mounts_deep() -> io::Result<()> {
 /// Validates that `readdir` correctly merges upper and lower overlay layers
 /// when a directory exists in both.
 ///
-/// This is the VFS-level behaviour that `dir::try_getdents64_merge`
+/// This is the VFS-level behaviour that `dir::try_getdents_merge`
 /// relies on. The handler was previously broken on aarch64 because it re-read
 /// `args[0]` from exit-stop registers, which on aarch64 yields the syscall
 /// number (61) via `orig_x0` rather than the actual fd — causing the `fd_paths`
