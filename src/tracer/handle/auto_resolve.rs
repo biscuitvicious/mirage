@@ -172,8 +172,20 @@ static AUTO_RESOLVE_MAPPING: LazyLock<AutoResolveMapping> = LazyLock::new(|| {
             removexattr,
         ] * PathArgPolicy::write().follow()
         + [
-            openat, openat2, faccessat, faccessat2, statx, open, stat, access, chdir, statfs,
-            getxattr, listxattr,
+            openat,
+            openat2,
+            faccessat,
+            faccessat2,
+            statx,
+            open,
+            stat,
+            access,
+            chdir,
+            statfs,
+            getxattr,
+            listxattr,
+            inotify_add_watch,
+            fanotify_mark,
         ] * PathArgPolicy::read().follow()
         + [
             readlinkat, lstat, readlink, newfstatat, lgetxattr, llistxattr,
@@ -313,6 +325,43 @@ mod tests {
                 crate::registry::GLOBAL_REGISTRY.lookup(nr).is_some(),
                 "{nr} should be in GLOBAL_REGISTRY"
             );
+        }
+    }
+
+    #[test]
+    fn test_watcher_auto_resolve_and_registry() {
+        use crate::registry::{GLOBAL_REGISTRY, PathRelation, SyscallPathDef};
+
+        for (nr, expected_paths) in [
+            (
+                inotify_add_watch,
+                PathRelation::Single(SyscallPathDef {
+                    path_idx: 1,
+                    dirfd_idx: None,
+                }),
+            ),
+            (
+                fanotify_mark,
+                PathRelation::Single(SyscallPathDef {
+                    path_idx: 4,
+                    dirfd_idx: Some(3),
+                }),
+            ),
+        ] {
+            let policy = AutoResolvePath::of(nr)
+                .unwrap_or_else(|| panic!("{nr} should have an auto-resolve policy"));
+            assert_eq!(
+                policy,
+                AutoResolvePath::Single(PathArgPolicy::Resolve {
+                    intent: Read,
+                    links: Follow,
+                }),
+                "unexpected policy for {nr}"
+            );
+            let def = GLOBAL_REGISTRY
+                .lookup(nr)
+                .unwrap_or_else(|| panic!("{nr} should be in GLOBAL_REGISTRY"));
+            assert_eq!(def.paths, expected_paths, "unexpected paths for {nr}");
         }
     }
 }

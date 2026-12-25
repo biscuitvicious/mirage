@@ -135,6 +135,106 @@ pub static FREMOVEXATTR: SyscallDef = SyscallDef {
     paths: PathRelation::None,
 };
 
+pub static INOTIFY_ADD_WATCH: SyscallDef = SyscallDef {
+    name: "inotify_add_watch",
+    args: &[
+        FD_ARG,
+        ArgDef {
+            name: "pathname",
+            kind: ArgKind::PathPtr {
+                direction: Direction::In,
+                dirfd_arg_idx: None,
+            },
+        },
+        ArgDef {
+            name: "mask",
+            kind: ArgKind::Int,
+        },
+    ],
+    ret: RetType::Int,
+    paths: PathRelation::Single(SyscallPathDef {
+        path_idx: 1,
+        dirfd_idx: None,
+    }),
+};
+
+pub static FANOTIFY_MARK: SyscallDef = SyscallDef {
+    name: "fanotify_mark",
+    args: &[
+        FD_ARG,
+        FLAGS_ARG,
+        ArgDef {
+            name: "mask",
+            kind: ArgKind::Int,
+        },
+        ArgDef {
+            name: "dirfd",
+            kind: ArgKind::Fd {
+                kind: FdKind::Directory,
+                optional: true,
+            },
+        },
+        ArgDef {
+            name: "pathname",
+            kind: ArgKind::PathPtr {
+                direction: Direction::In,
+                dirfd_arg_idx: Some(3),
+            },
+        },
+    ],
+    ret: RetType::Int,
+    paths: PathRelation::Single(SyscallPathDef {
+        path_idx: 4,
+        dirfd_idx: Some(3),
+    }),
+};
+
+pub static BIND: SyscallDef = SyscallDef {
+    name: "bind",
+    args: &[
+        ArgDef {
+            name: "sockfd",
+            kind: ArgKind::Fd {
+                kind: FdKind::Socket,
+                optional: false,
+            },
+        },
+        ArgDef {
+            name: "addr",
+            kind: ArgKind::Addr,
+        },
+        ArgDef {
+            name: "addrlen",
+            kind: ArgKind::Int,
+        },
+    ],
+    ret: RetType::Int,
+    paths: PathRelation::None,
+};
+
+pub static CONNECT: SyscallDef = SyscallDef {
+    name: "connect",
+    args: &[
+        ArgDef {
+            name: "sockfd",
+            kind: ArgKind::Fd {
+                kind: FdKind::Socket,
+                optional: false,
+            },
+        },
+        ArgDef {
+            name: "addr",
+            kind: ArgKind::Addr,
+        },
+        ArgDef {
+            name: "addrlen",
+            kind: ArgKind::Int,
+        },
+    ],
+    ret: RetType::Int,
+    paths: PathRelation::None,
+};
+
 /// Supplemental `SyscallDef` entries not yet emitted by `mirage-registry-gen`.
 pub static EXTRA_REGISTRY: &[(Sysnr, &SyscallDef)] = &[
     (Sysnr::getxattr, &GETXATTR),
@@ -149,4 +249,8 @@ pub static EXTRA_REGISTRY: &[(Sysnr, &SyscallDef)] = &[
     (Sysnr::removexattr, &REMOVEXATTR),
     (Sysnr::lremovexattr, &LREMOVEXATTR),
     (Sysnr::fremovexattr, &FREMOVEXATTR),
+    (Sysnr::inotify_add_watch, &INOTIFY_ADD_WATCH),
+    (Sysnr::fanotify_mark, &FANOTIFY_MARK),
+    (Sysnr::bind, &BIND),
+    (Sysnr::connect, &CONNECT),
 ];

@@ -2580,6 +2580,18 @@ fn test_dir_lseek_rewinddir_seekdir_telldir(#[case] gauntlet: Gauntlet) -> Resul
     Ok(())
 }
 
+/// Returns the lowest FD `>= start` that is not currently open in the kernel,
+/// preventing synthetic-FD test slots from colliding with inherited FDs such
+/// as the in-guest closure's result memfd under parallel test execution.
+fn find_unused_fd(start: i32) -> i32 {
+    (start..)
+        .find(|&fd| {
+            let rc = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+            rc == -1 && io::Error::last_os_error().raw_os_error() == Some(libc::EBADF)
+        })
+        .expect("should find an unused fd")
+}
+
 /// `dup2`/`dup3` overwriting an open FD must close any stale `ReaddirSession`,
 /// clear stale `synthetic_fds` state, handle self-dup as a no-op, validate
 /// `dup3` arguments on synthetic FDs, and clear `fd_paths` when overwriting
@@ -2723,7 +2735,7 @@ fn test_dup2_dup3_overwrite_cleans_up_readdir_and_synthetic_fd(
 
         // Scenario 3: dup2(file_fd, synth_fd) must clear stale synthetic_fds entry.
         {
-            const SYNTH_SLOT: i32 = 50;
+            let synth_slot = find_unused_fd(200);
             let synth_raw = unsafe {
                 libc::open(
                     c"/virt_dup".as_ptr(),
@@ -2736,24 +2748,24 @@ fn test_dup2_dup3_overwrite_cleans_up_readdir_and_synthetic_fd(
                     io::Error::last_os_error()
                 ));
             }
-            let rc = unsafe { libc::dup2(synth_raw, SYNTH_SLOT) };
+            let rc = unsafe { libc::dup2(synth_raw, synth_slot) };
             unsafe { libc::close(synth_raw) };
-            if rc != SYNTH_SLOT {
+            if rc != synth_slot {
                 return Err(format!(
-                    "scenario 3 dup2({synth_raw}, {SYNTH_SLOT}) returned {rc}: {}",
+                    "scenario 3 dup2({synth_raw}, {synth_slot}) returned {rc}: {}",
                     io::Error::last_os_error()
                 ));
             }
             let mut st: libc::stat = unsafe { std::mem::zeroed() };
-            if unsafe { libc::fstat(SYNTH_SLOT, &mut st) } != 0 {
+            if unsafe { libc::fstat(synth_slot, &mut st) } != 0 {
                 return Err(format!(
-                    "scenario 3 initial fstat({SYNTH_SLOT}) failed: {}",
+                    "scenario 3 initial fstat({synth_slot}) failed: {}",
                     io::Error::last_os_error()
                 ));
             }
             if (st.st_mode & libc::S_IFMT) != libc::S_IFDIR {
                 return Err(format!(
-                    "scenario 3 expected synthetic fd {SYNTH_SLOT} to be S_IFDIR, got mode {:#o}",
+                    "scenario 3 expected synthetic fd {synth_slot} to be S_IFDIR, got mode {:#o}",
                     st.st_mode
                 ));
             }
@@ -2769,15 +2781,15 @@ fn test_dup2_dup3_overwrite_cleans_up_readdir_and_synthetic_fd(
                     io::Error::last_os_error()
                 ));
             }
-            let rc = unsafe { libc::dup2(file_fd, SYNTH_SLOT) };
-            if rc != SYNTH_SLOT {
+            let rc = unsafe { libc::dup2(file_fd, synth_slot) };
+            if rc != synth_slot {
                 return Err(format!(
-                    "scenario 3 dup2({file_fd}, {SYNTH_SLOT}) returned {rc}: {}",
+                    "scenario 3 dup2({file_fd}, {synth_slot}) returned {rc}: {}",
                     io::Error::last_os_error()
                 ));
             }
             let mut st_after: libc::stat = unsafe { std::mem::zeroed() };
-            let fstat_rc = unsafe { libc::fstat(SYNTH_SLOT, &mut st_after) };
+            let fstat_rc = unsafe { libc::fstat(synth_slot, &mut st_after) };
             if fstat_rc != 0
                 || (st_after.st_mode & libc::S_IFMT) != libc::S_IFREG
                 || st_after.st_size != 11
@@ -2788,14 +2800,14 @@ fn test_dup2_dup3_overwrite_cleans_up_readdir_and_synthetic_fd(
                 ));
             }
             let mut rbuf = [0u8; 11];
-            let n = unsafe { libc::read(SYNTH_SLOT, rbuf.as_mut_ptr().cast(), rbuf.len()) };
+            let n = unsafe { libc::read(synth_slot, rbuf.as_mut_ptr().cast(), rbuf.len()) };
             if n != 11 || &rbuf != b"hello world" {
                 failures.push(format!(
-                    "scenario 3 read({SYNTH_SLOT}) expected b\"hello world\", got n={n}, buf={rbuf:?}"
+                    "scenario 3 read({synth_slot}) expected b\"hello world\", got n={n}, buf={rbuf:?}"
                 ));
             }
             unsafe {
-                libc::close(SYNTH_SLOT);
+                libc::close(synth_slot);
                 libc::close(file_fd);
             }
         }
@@ -2841,8 +2853,8 @@ fn test_dup2_dup3_overwrite_cleans_up_readdir_and_synthetic_fd(
         // Scenario 5: synthetic old_fd edge cases (dup3 EINVAL validation + dup2(synth, dir_fd)
         // stale session).
         {
-            const SYNTH_SRC: i32 = 51;
-            const SYNTH_BAD_TARGET: i32 = 52;
+            let synth_src = find_unused_fd(201);
+            let synth_bad_target = find_unused_fd(synth_src + 1);
             let synth_raw = unsafe {
                 libc::open(
                     c"/virt_dup".as_ptr(),
@@ -2855,15 +2867,15 @@ fn test_dup2_dup3_overwrite_cleans_up_readdir_and_synthetic_fd(
                     io::Error::last_os_error()
                 ));
             }
-            let rc = unsafe { libc::dup2(synth_raw, SYNTH_SRC) };
+            let rc = unsafe { libc::dup2(synth_raw, synth_src) };
             unsafe { libc::close(synth_raw) };
-            if rc != SYNTH_SRC {
+            if rc != synth_src {
                 return Err(format!(
-                    "scenario 5 dup2({synth_raw}, {SYNTH_SRC}) returned {rc}: {}",
+                    "scenario 5 dup2({synth_raw}, {synth_src}) returned {rc}: {}",
                     io::Error::last_os_error()
                 ));
             }
-            let same_rc = unsafe { libc::syscall(libc::SYS_dup3, SYNTH_SRC, SYNTH_SRC, 0) };
+            let same_rc = unsafe { libc::syscall(libc::SYS_dup3, synth_src, synth_src, 0) };
             let same_err = io::Error::last_os_error().raw_os_error().unwrap_or(0);
             if same_rc != -1 || same_err != libc::EINVAL {
                 failures.push(format!(
@@ -2871,11 +2883,11 @@ fn test_dup2_dup3_overwrite_cleans_up_readdir_and_synthetic_fd(
                 ));
             }
             let flags_rc =
-                unsafe { libc::syscall(libc::SYS_dup3, SYNTH_SRC, SYNTH_BAD_TARGET, 0x1234) };
+                unsafe { libc::syscall(libc::SYS_dup3, synth_src, synth_bad_target, 0x1234) };
             let flags_err = io::Error::last_os_error().raw_os_error().unwrap_or(0);
             if flags_rc != -1 || flags_err != libc::EINVAL {
                 failures.push(format!(
-                    "scenario 5 dup3(synth, {SYNTH_BAD_TARGET}, 0x1234) expected (-1, EINVAL), got ({flags_rc}, {flags_err})"
+                    "scenario 5 dup3(synth, {synth_bad_target}, 0x1234) expected (-1, EINVAL), got ({flags_rc}, {flags_err})"
                 ));
             }
 
@@ -2892,10 +2904,10 @@ fn test_dup2_dup3_overwrite_cleans_up_readdir_and_synthetic_fd(
                 ));
             }
             let _ = read_dir_names_via_getdents64(fd_d)?;
-            let rc = unsafe { libc::dup2(SYNTH_SRC, fd_d) };
+            let rc = unsafe { libc::dup2(synth_src, fd_d) };
             if rc != fd_d {
                 return Err(format!(
-                    "scenario 5 dup2({SYNTH_SRC}, {fd_d}) returned {rc}: {}",
+                    "scenario 5 dup2({synth_src}, {fd_d}) returned {rc}: {}",
                     io::Error::last_os_error()
                 ));
             }
@@ -2907,8 +2919,8 @@ fn test_dup2_dup3_overwrite_cleans_up_readdir_and_synthetic_fd(
             }
             unsafe {
                 libc::close(fd_d);
-                libc::close(SYNTH_SRC);
-                libc::close(SYNTH_BAD_TARGET);
+                libc::close(synth_src);
+                libc::close(synth_bad_target);
             }
         }
 
@@ -3382,7 +3394,7 @@ fn test_xattr_virtualization_cow_ro_symlinks_and_synthetic_fds(
                 (0, 0),
             );
 
-            const SYNTH_XATTR_FD: i32 = 55;
+            let synth_xattr_fd = find_unused_fd(200);
             let synth_raw = unsafe {
                 libc::open(
                     virt.as_ptr(),
@@ -3392,39 +3404,39 @@ fn test_xattr_virtualization_cow_ro_symlinks_and_synthetic_fds(
             if synth_raw < 0 {
                 failures.push(format!("s6 open(/virt_xattr) failed: err={}", last_err()));
             } else {
-                let rc = unsafe { libc::dup2(synth_raw, SYNTH_XATTR_FD) };
+                let rc = unsafe { libc::dup2(synth_raw, synth_xattr_fd) };
                 unsafe { libc::close(synth_raw) };
-                if rc != SYNTH_XATTR_FD {
+                if rc != synth_xattr_fd {
                     failures.push(format!(
-                        "s6 dup2({synth_raw}, {SYNTH_XATTR_FD}) returned {rc}: err={}",
+                        "s6 dup2({synth_raw}, {synth_xattr_fd}) returned {rc}: err={}",
                         last_err()
                     ));
                 } else {
                     check_eq(
                         &mut failures,
                         "s6 fgetxattr(synth)",
-                        sys_fgetxattr(SYNTH_XATTR_FD, key, &mut buf),
+                        sys_fgetxattr(synth_xattr_fd, key, &mut buf),
                         (-1, libc::ENODATA),
                     );
                     check_eq(
                         &mut failures,
                         "s6 flistxattr(synth)",
-                        sys_flistxattr(SYNTH_XATTR_FD, &mut lbuf),
+                        sys_flistxattr(synth_xattr_fd, &mut lbuf),
                         (0, 0),
                     );
                     check_eq(
                         &mut failures,
                         "s6 fsetxattr(synth)",
-                        sys_fsetxattr(SYNTH_XATTR_FD, key, b"v"),
+                        sys_fsetxattr(synth_xattr_fd, key, b"v"),
                         (-1, libc::EBUSY),
                     );
                     check_eq(
                         &mut failures,
                         "s6 fremovexattr(synth)",
-                        sys_fremovexattr(SYNTH_XATTR_FD, key),
+                        sys_fremovexattr(synth_xattr_fd, key),
                         (-1, libc::EBUSY),
                     );
-                    unsafe { libc::close(SYNTH_XATTR_FD) };
+                    unsafe { libc::close(synth_xattr_fd) };
                 }
             }
         }
@@ -3573,7 +3585,7 @@ fn test_fstatfs_synthetic_fd_and_statfs_virtual_ancestor(#[case] gauntlet: Gaunt
         }
 
         // 3 & 4. fstatfs on synthetic FD (use high slot to avoid guest closure's result memfd).
-        const SYNTH_STATFS_FD: i32 = 56;
+        let synth_statfs_fd = find_unused_fd(200);
         let synth_raw = unsafe {
             libc::open(
                 virt.as_ptr(),
@@ -3583,16 +3595,16 @@ fn test_fstatfs_synthetic_fd_and_statfs_virtual_ancestor(#[case] gauntlet: Gaunt
         if synth_raw < 0 {
             failures.push(format!("s3 open(/virt_statfs) failed: err={}", last_err()));
         } else {
-            let dup_rc = unsafe { libc::dup2(synth_raw, SYNTH_STATFS_FD) };
+            let dup_rc = unsafe { libc::dup2(synth_raw, synth_statfs_fd) };
             unsafe { libc::close(synth_raw) };
-            if dup_rc != SYNTH_STATFS_FD {
+            if dup_rc != synth_statfs_fd {
                 failures.push(format!(
-                    "s3 dup2({synth_raw}, {SYNTH_STATFS_FD}) returned {dup_rc}: err={}",
+                    "s3 dup2({synth_raw}, {synth_statfs_fd}) returned {dup_rc}: err={}",
                     last_err()
                 ));
             } else {
                 let mut fbuf = sentinel_buf();
-                let rc = unsafe { libc::syscall(sys_fstatfs, SYNTH_STATFS_FD, &mut fbuf) };
+                let rc = unsafe { libc::syscall(sys_fstatfs, synth_statfs_fd, &mut fbuf) };
                 let err = if rc < 0 { last_err() } else { 0 };
                 if (rc, err) != (0, 0) || fbuf != EXPECTED_SYNTH {
                     failures.push(format!(
@@ -3600,7 +3612,7 @@ fn test_fstatfs_synthetic_fd_and_statfs_virtual_ancestor(#[case] gauntlet: Gaunt
                     ));
                 }
 
-                let rc = unsafe { libc::syscall(sys_fstatfs, SYNTH_STATFS_FD, bad_ptr) };
+                let rc = unsafe { libc::syscall(sys_fstatfs, synth_statfs_fd, bad_ptr) };
                 let err = if rc < 0 { last_err() } else { 0 };
                 if (rc, err) != (-1, libc::EFAULT) {
                     failures.push(format!(
@@ -3611,7 +3623,7 @@ fn test_fstatfs_synthetic_fd_and_statfs_virtual_ancestor(#[case] gauntlet: Gaunt
                 let rc = unsafe {
                     libc::syscall(
                         sys_fstatfs,
-                        SYNTH_STATFS_FD,
+                        synth_statfs_fd,
                         std::ptr::null_mut::<libc::c_void>(),
                     )
                 };
@@ -3622,7 +3634,7 @@ fn test_fstatfs_synthetic_fd_and_statfs_virtual_ancestor(#[case] gauntlet: Gaunt
                     ));
                 }
 
-                unsafe { libc::close(SYNTH_STATFS_FD) };
+                unsafe { libc::close(synth_statfs_fd) };
             }
         }
 
@@ -3842,7 +3854,7 @@ fn test_legacy_getdents_and_utime_family(#[case] gauntlet: Gauntlet) -> Result<(
         }
 
         // 2. Legacy SYS_getdents on synthetic directory FD (/virt_legacy).
-        const SYNTH_LEGACY_FD: i32 = 57;
+        let synth_legacy_fd = find_unused_fd(200);
         let synth_raw = unsafe {
             libc::open(
                 c"/virt_legacy".as_ptr(),
@@ -3853,16 +3865,16 @@ fn test_legacy_getdents_and_utime_family(#[case] gauntlet: Gauntlet) -> Result<(
             failures.push(format!("s2 open(/virt_legacy) failed: err={}", last_err()));
             false
         } else {
-            let dup_rc = unsafe { libc::dup2(synth_raw, SYNTH_LEGACY_FD) };
+            let dup_rc = unsafe { libc::dup2(synth_raw, synth_legacy_fd) };
             unsafe { libc::close(synth_raw) };
-            if dup_rc != SYNTH_LEGACY_FD {
+            if dup_rc != synth_legacy_fd {
                 failures.push(format!(
-                    "s2 dup2({synth_raw}, {SYNTH_LEGACY_FD}) returned {dup_rc}: err={}",
+                    "s2 dup2({synth_raw}, {synth_legacy_fd}) returned {dup_rc}: err={}",
                     last_err()
                 ));
                 false
             } else {
-                match read_legacy_dir(SYNTH_LEGACY_FD) {
+                match read_legacy_dir(synth_legacy_fd) {
                     Ok(entries) => {
                         for req in ["ro", "ovl"] {
                             match entries.iter().find(|(n, _, _)| n == req) {
@@ -4049,7 +4061,7 @@ fn test_legacy_getdents_and_utime_family(#[case] gauntlet: Gauntlet) -> Result<(
                 let rc = unsafe {
                     libc::syscall(
                         libc::SYS_futimesat,
-                        SYNTH_LEGACY_FD,
+                        synth_legacy_fd,
                         std::ptr::null::<libc::c_char>(),
                         tvs.as_ptr(),
                     )
@@ -4060,7 +4072,7 @@ fn test_legacy_getdents_and_utime_family(#[case] gauntlet: Gauntlet) -> Result<(
                         "s5 futimesat(synth_fd, NULL): expected (-1, EBUSY), got ({rc}, {err})"
                     ));
                 }
-                unsafe { libc::close(SYNTH_LEGACY_FD) };
+                unsafe { libc::close(synth_legacy_fd) };
             }
         }
 
@@ -4093,6 +4105,445 @@ fn test_legacy_getdents_and_utime_family(#[case] gauntlet: Gauntlet) -> Result<(
             "upper overlay file {name} must hold updated mtime"
         );
     }
+
+    Ok(())
+}
+
+/// Path-bearing non-fs syscalls (`AF_UNIX` `bind`/`connect`,
+/// `inotify_add_watch`, `fanotify_mark`) must translate guest paths through
+/// Mirage's VFS while passing abstract/non-Unix sockets through untouched.
+#[apply(gauntlet_test)]
+fn test_af_unix_bind_connect_and_watchers(#[case] gauntlet: Gauntlet) -> Result<()> {
+    use mirage::{Mount, tracer::vfs::OverlayLayer};
+    use std::path::PathBuf;
+
+    if !gauntlet.is_library() {
+        return Ok(());
+    }
+
+    // Use short host tempdirs under /tmp so rewritten AF_UNIX host paths stay
+    // well within Linux's 108-byte UNIX_PATH_MAX across every gauntlet case.
+    let rw_tmp = tempfile::tempdir_in("/tmp")?;
+    fs::create_dir(rw_tmp.path().join("sub"))?;
+    std::os::unix::fs::symlink("/virt_sock/rw/srv.sock", rw_tmp.path().join("link.sock"))?;
+    std::os::unix::fs::symlink("/virt_sock/rw/sub", rw_tmp.path().join("dir_link"))?;
+
+    let ro_tmp = tempfile::tempdir_in("/tmp")?;
+    fs::write(ro_tmp.path().join("ro.txt"), "r")?;
+
+    let ovl_tmp = tempfile::tempdir_in("/tmp")?;
+    let ovl_lower = ovl_tmp.path().join("lo");
+    let ovl_upper = ovl_tmp.path().join("up");
+    let ovl_work = ovl_tmp.path().join("wk");
+    fs::create_dir_all(ovl_lower.join("sub"))?;
+    fs::create_dir_all(&ovl_upper)?;
+    fs::create_dir_all(&ovl_work)?;
+
+    let mut mounts = gauntlet.mounts.clone();
+    mounts.push(Mount::Bind {
+        mount_point: PathBuf::from("/virt_sock/rw"),
+        host: rw_tmp.path().to_path_buf(),
+        mode: Some(AccessMode::ReadWrite),
+    });
+    mounts.push(Mount::Bind {
+        mount_point: PathBuf::from("/virt_sock/ro"),
+        host: ro_tmp.path().to_path_buf(),
+        mode: Some(AccessMode::ReadOnly),
+    });
+    mounts.push(Mount::Overlay {
+        mount_point: PathBuf::from("/virt_sock/ovl"),
+        layers: vec![
+            OverlayLayer::Lower {
+                path: ovl_lower.clone(),
+            },
+            OverlayLayer::Upper {
+                path: ovl_upper.clone(),
+                work: Some(ovl_work),
+            },
+        ],
+    });
+    let gauntlet = gauntlet.with_mounts(mounts);
+
+    let mirage = case_mirage(&gauntlet);
+    let probe = register_guest_entrypoint!(&mirage, |_unused: ()| -> GuestResult<(), String> {
+        let last_err = || io::Error::last_os_error().raw_os_error().unwrap_or(0);
+        let make_unix_addr = |path: &[u8]| -> (libc::sockaddr_un, libc::socklen_t) {
+            let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+            addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+            for (i, &b) in path.iter().enumerate() {
+                addr.sun_path[i] = b as libc::c_char;
+            }
+            let len = (2 + path.len() + usize::from(path.first() != Some(&0))) as libc::socklen_t;
+            (addr, len)
+        };
+
+        let bad_ptr = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                4096,
+                libc::PROT_NONE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        if bad_ptr == libc::MAP_FAILED {
+            return Err(format!("mmap PROT_NONE failed: err={}", last_err()));
+        }
+
+        let mut failures: Vec<String> = Vec::new();
+
+        // 1. AF_UNIX bind + connect + guest symlink connect on RW bind mount.
+        {
+            let srv =
+                unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
+            if srv < 0 {
+                failures.push(format!("s1 socket(srv) failed: err={}", last_err()));
+            } else {
+                let (addr, len) = make_unix_addr(b"/virt_sock/rw/srv.sock");
+                let rc =
+                    unsafe { libc::bind(srv, (&addr as *const libc::sockaddr_un).cast(), len) };
+                if rc != 0 {
+                    failures.push(format!(
+                        "s1 bind(/virt_sock/rw/srv.sock) failed: err={}",
+                        last_err()
+                    ));
+                } else if unsafe { libc::listen(srv, 4) } != 0 {
+                    failures.push(format!("s1 listen failed: err={}", last_err()));
+                } else {
+                    for (label, target, msg) in [
+                        (
+                            "direct",
+                            b"/virt_sock/rw/srv.sock".as_slice(),
+                            b"ping".as_slice(),
+                        ),
+                        (
+                            "symlink",
+                            b"/virt_sock/rw/link.sock".as_slice(),
+                            b"sym!".as_slice(),
+                        ),
+                    ] {
+                        let cli = unsafe {
+                            libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0)
+                        };
+                        if cli < 0 {
+                            failures.push(format!("s1 socket({label}) failed: err={}", last_err()));
+                            continue;
+                        }
+                        let (caddr, clen) = make_unix_addr(target);
+                        let crc = unsafe {
+                            libc::connect(cli, (&caddr as *const libc::sockaddr_un).cast(), clen)
+                        };
+                        if crc != 0 {
+                            failures
+                                .push(format!("s1 connect({label}) failed: err={}", last_err()));
+                        } else {
+                            let acc = unsafe {
+                                libc::accept(srv, std::ptr::null_mut(), std::ptr::null_mut())
+                            };
+                            if acc < 0 {
+                                failures
+                                    .push(format!("s1 accept({label}) failed: err={}", last_err()));
+                            } else {
+                                let w = unsafe { libc::write(cli, msg.as_ptr().cast(), msg.len()) };
+                                let mut rbuf = [0u8; 8];
+                                let r =
+                                    unsafe { libc::read(acc, rbuf.as_mut_ptr().cast(), msg.len()) };
+                                if w != msg.len() as isize
+                                    || r != msg.len() as isize
+                                    || &rbuf[..msg.len()] != msg
+                                {
+                                    failures.push(format!(
+                                        "s1 io({label}) mismatch: w={w}, r={r}, got={:?}",
+                                        &rbuf[..msg.len()]
+                                    ));
+                                }
+                                unsafe { libc::close(acc) };
+                            }
+                        }
+                        unsafe { libc::close(cli) };
+                    }
+                }
+                unsafe { libc::close(srv) };
+            }
+        }
+
+        // 2. AF_UNIX bind on RO bind mount must return EROFS.
+        {
+            let s =
+                unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
+            let (addr, len) = make_unix_addr(b"/virt_sock/ro/nope.sock");
+            let rc = unsafe { libc::bind(s, (&addr as *const libc::sockaddr_un).cast(), len) };
+            let err = if rc < 0 { last_err() } else { 0 };
+            if (rc, err) != (-1, libc::EROFS) {
+                failures.push(format!(
+                    "s2 bind(RO): expected (-1, EROFS), got ({rc}, {err})"
+                ));
+            }
+            unsafe { libc::close(s) };
+        }
+
+        // 3. AF_UNIX bind + connect inside overlay lower-only subdir (copies up parent dir).
+        {
+            let srv =
+                unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
+            let (addr, len) = make_unix_addr(b"/virt_sock/ovl/sub/ovl.sock");
+            let rc = unsafe { libc::bind(srv, (&addr as *const libc::sockaddr_un).cast(), len) };
+            if rc != 0 {
+                failures.push(format!(
+                    "s3 bind(ovl/sub/ovl.sock) failed: err={}",
+                    last_err()
+                ));
+            } else if unsafe { libc::listen(srv, 2) } != 0 {
+                failures.push(format!("s3 listen failed: err={}", last_err()));
+            } else {
+                let cli = unsafe {
+                    libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0)
+                };
+                let crc =
+                    unsafe { libc::connect(cli, (&addr as *const libc::sockaddr_un).cast(), len) };
+                if crc != 0 {
+                    failures.push(format!(
+                        "s3 connect(ovl/sub/ovl.sock) failed: err={}",
+                        last_err()
+                    ));
+                }
+                unsafe { libc::close(cli) };
+            }
+            unsafe { libc::close(srv) };
+        }
+
+        // 4. Abstract Unix socket, AF_INET loopback, and EFAULT on bad sockaddr pointer.
+        {
+            let abs_name = format!("\0mirage-abs-{}", unsafe { libc::getpid() });
+            let srv =
+                unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
+            let (addr, len) = make_unix_addr(abs_name.as_bytes());
+            if unsafe { libc::bind(srv, (&addr as *const libc::sockaddr_un).cast(), len) } != 0
+                || unsafe { libc::listen(srv, 2) } != 0
+            {
+                failures.push(format!(
+                    "s4 abstract bind/listen failed: err={}",
+                    last_err()
+                ));
+            } else {
+                let cli = unsafe {
+                    libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0)
+                };
+                if unsafe { libc::connect(cli, (&addr as *const libc::sockaddr_un).cast(), len) }
+                    != 0
+                {
+                    failures.push(format!("s4 abstract connect failed: err={}", last_err()));
+                }
+                unsafe { libc::close(cli) };
+            }
+            unsafe { libc::close(srv) };
+
+            let inet =
+                unsafe { libc::socket(libc::AF_INET, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
+            let mut in_addr: libc::sockaddr_in = unsafe { std::mem::zeroed() };
+            in_addr.sin_family = libc::AF_INET as libc::sa_family_t;
+            in_addr.sin_addr.s_addr = u32::to_be(0x7f00_0001);
+            if unsafe {
+                libc::bind(
+                    inet,
+                    (&in_addr as *const libc::sockaddr_in).cast(),
+                    std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
+                )
+            } != 0
+            {
+                failures.push(format!("s4 AF_INET bind failed: err={}", last_err()));
+            }
+            unsafe { libc::close(inet) };
+
+            let bad_s =
+                unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
+            let brc = unsafe { libc::bind(bad_s, bad_ptr.cast(), 110) };
+            let berr = if brc < 0 { last_err() } else { 0 };
+            if (brc, berr) != (-1, libc::EFAULT) {
+                failures.push(format!(
+                    "s4 bind(bad_ptr): expected (-1, EFAULT), got ({brc}, {berr})"
+                ));
+            }
+            let crc = unsafe { libc::connect(bad_s, bad_ptr.cast(), 110) };
+            let cerr = if crc < 0 { last_err() } else { 0 };
+            if (crc, cerr) != (-1, libc::EFAULT) {
+                failures.push(format!(
+                    "s4 connect(bad_ptr): expected (-1, EFAULT), got ({crc}, {cerr})"
+                ));
+            }
+            unsafe { libc::close(bad_s) };
+        }
+
+        // 5. inotify_add_watch on RW bind mount, symlink follow vs IN_DONT_FOLLOW, and virtual
+        //    ancestor.
+        {
+            let ifd = unsafe { libc::inotify_init1(libc::IN_CLOEXEC | libc::IN_NONBLOCK) };
+            if ifd < 0 {
+                failures.push(format!("s5 inotify_init1 failed: err={}", last_err()));
+            } else {
+                let wd = unsafe {
+                    libc::inotify_add_watch(ifd, c"/virt_sock/rw".as_ptr(), libc::IN_CREATE)
+                };
+                if wd < 0 {
+                    failures.push(format!(
+                        "s5 inotify_add_watch(/virt_sock/rw) failed: err={}",
+                        last_err()
+                    ));
+                } else {
+                    if let Err(e) = fs::write("/virt_sock/rw/hello.txt", "hi") {
+                        failures.push(format!("s5 write hello.txt failed: {e}"));
+                    } else {
+                        let mut evbuf = [0u8; 512];
+                        let n = unsafe { libc::read(ifd, evbuf.as_mut_ptr().cast(), evbuf.len()) };
+                        if n <= 0
+                            || !evbuf[..n as usize]
+                                .windows(b"hello.txt".len())
+                                .any(|w| w == b"hello.txt")
+                        {
+                            failures.push(format!("s5 inotify event missing hello.txt: n={n}"));
+                        }
+                    }
+                }
+
+                let wd_sym = unsafe {
+                    libc::inotify_add_watch(
+                        ifd,
+                        c"/virt_sock/rw/dir_link".as_ptr(),
+                        libc::IN_CREATE | libc::IN_ONLYDIR,
+                    )
+                };
+                if wd_sym < 0 {
+                    failures.push(format!(
+                        "s5 inotify_add_watch(dir_link follow) failed: err={}",
+                        last_err()
+                    ));
+                }
+
+                let wd_nf = unsafe {
+                    libc::inotify_add_watch(
+                        ifd,
+                        c"/virt_sock/rw/dir_link".as_ptr(),
+                        libc::IN_CREATE | libc::IN_DONT_FOLLOW | libc::IN_ONLYDIR,
+                    )
+                };
+                let nf_err = if wd_nf < 0 { last_err() } else { 0 };
+                if (wd_nf, nf_err) != (-1, libc::ENOTDIR) {
+                    failures.push(format!(
+                        "s5 inotify_add_watch(dir_link IN_DONT_FOLLOW|IN_ONLYDIR): expected (-1, ENOTDIR), got ({wd_nf}, {nf_err})"
+                    ));
+                }
+
+                let wd_virt = unsafe {
+                    libc::inotify_add_watch(ifd, c"/virt_sock".as_ptr(), libc::IN_CREATE)
+                };
+                let virt_err = if wd_virt < 0 { last_err() } else { 0 };
+                if (wd_virt, virt_err) != (-1, libc::EOPNOTSUPP) {
+                    failures.push(format!(
+                        "s5 inotify_add_watch(/virt_sock): expected (-1, EOPNOTSUPP), got ({wd_virt}, {virt_err})"
+                    ));
+                }
+
+                unsafe { libc::close(ifd) };
+            }
+        }
+
+        // 6. fanotify_mark (unprivileged FAN_REPORT_FID on Linux 5.13+).
+        {
+            const FAN_CLASS_NOTIF: u32 = 0x0000_0000;
+            const FAN_REPORT_FID: u32 = 0x0000_0200;
+            const FAN_MARK_ADD: u32 = 0x0000_0001;
+            const FAN_MARK_DONT_FOLLOW: u32 = 0x0000_0004;
+            const FAN_MARK_ONLYDIR: u32 = 0x0000_0008;
+            const FAN_CREATE: u64 = 0x0000_0100;
+
+            let sys_fanotify_init =
+                mirage::registry::generated::Sysnr::fanotify_init.id() as libc::c_long;
+            let sys_fanotify_mark =
+                mirage::registry::generated::Sysnr::fanotify_mark.id() as libc::c_long;
+
+            let ffd = unsafe {
+                libc::syscall(
+                    sys_fanotify_init,
+                    FAN_CLASS_NOTIF | FAN_REPORT_FID,
+                    libc::O_RDONLY | libc::O_CLOEXEC,
+                )
+            };
+            if ffd >= 0 {
+                let rc = unsafe {
+                    libc::syscall(
+                        sys_fanotify_mark,
+                        ffd,
+                        FAN_MARK_ADD,
+                        FAN_CREATE,
+                        libc::AT_FDCWD,
+                        c"/virt_sock/rw".as_ptr(),
+                    )
+                };
+                let err = if rc < 0 { last_err() } else { 0 };
+                if (rc, err) != (0, 0) {
+                    failures.push(format!(
+                        "s6 fanotify_mark(/virt_sock/rw): expected (0, 0), got ({rc}, {err})"
+                    ));
+                }
+
+                let rc = unsafe {
+                    libc::syscall(
+                        sys_fanotify_mark,
+                        ffd,
+                        FAN_MARK_ADD | FAN_MARK_DONT_FOLLOW | FAN_MARK_ONLYDIR,
+                        FAN_CREATE,
+                        libc::AT_FDCWD,
+                        c"/virt_sock/rw/dir_link".as_ptr(),
+                    )
+                };
+                let err = if rc < 0 { last_err() } else { 0 };
+                if (rc, err) != (-1, libc::ENOTDIR) {
+                    failures.push(format!(
+                        "s6 fanotify_mark(dir_link DONT_FOLLOW|ONLYDIR): expected (-1, ENOTDIR), got ({rc}, {err})"
+                    ));
+                }
+
+                let rc = unsafe {
+                    libc::syscall(
+                        sys_fanotify_mark,
+                        ffd,
+                        FAN_MARK_ADD,
+                        FAN_CREATE,
+                        libc::AT_FDCWD,
+                        c"/virt_sock".as_ptr(),
+                    )
+                };
+                let err = if rc < 0 { last_err() } else { 0 };
+                if (rc, err) != (-1, libc::EOPNOTSUPP) {
+                    failures.push(format!(
+                        "s6 fanotify_mark(/virt_sock): expected (-1, EOPNOTSUPP), got ({rc}, {err})"
+                    ));
+                }
+
+                unsafe { libc::close(ffd as i32) };
+            }
+        }
+
+        unsafe { libc::munmap(bad_ptr, 4096) };
+
+        if !failures.is_empty() {
+            return Err(failures.join("\n"));
+        }
+
+        Ok(())
+    });
+    let _: () = probe(())?;
+
+    // Host-side overlay CoW check: lower subdir must not have the socket, upper must.
+    assert!(
+        !ovl_lower.join("sub/ovl.sock").exists(),
+        "lower overlay dir must not receive bound socket"
+    );
+    assert!(
+        ovl_upper.join("sub/ovl.sock").exists(),
+        "upper overlay dir must contain bound socket"
+    );
 
     Ok(())
 }

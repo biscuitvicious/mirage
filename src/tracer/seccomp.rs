@@ -88,183 +88,191 @@ use crate::registry::generated::Sysnr;
 
 #[cfg(target_arch = "x86_64")]
 pub const SECCOMP_TRACE_SYSCALLS: &[Sysnr] = &[
-    Sysnr::access,        // path permission check
-    Sysnr::chdir,         // working directory change
-    Sysnr::chmod,         // file mode change
-    Sysnr::chown,         // file ownership change
-    Sysnr::clone,         // process/thread creation
-    Sysnr::close,         // fd closure (synthetic fd cleanup)
-    Sysnr::close_range,   // bulk fd closure
-    Sysnr::creat,         // file create (legacy open with O_CREAT|O_WRONLY|O_TRUNC)
-    Sysnr::dup,           // fd duplication
-    Sysnr::dup2,          // fd duplication
-    Sysnr::dup3,          // fd duplication with flags
-    Sysnr::execve,        // program execution
-    Sysnr::execveat,      // program execution with fd
-    Sysnr::exit_group,    // process exit
-    Sysnr::faccessat,     // path permission check (dirfd variant)
-    Sysnr::faccessat2,    // path permission check (with flags)
-    Sysnr::fchdir,        // working directory change via fd
-    Sysnr::fchmod,        // fd mode change (synthetic fd virtualization)
-    Sysnr::fchmodat,      // file mode change (dirfd variant)
-    Sysnr::fchmodat2,     // file mode change (dirfd variant, newer)
-    Sysnr::fchown,        // fd ownership change (synthetic fd virtualization)
-    Sysnr::fchownat,      // file ownership change (dirfd variant)
-    Sysnr::fallocate,     // fd space allocation (synthetic fd virtualization)
-    Sysnr::fgetxattr,     // fd extended attribute read
-    Sysnr::flistxattr,    // fd extended attribute list
-    Sysnr::fremovexattr,  // fd extended attribute remove
-    Sysnr::fsetxattr,     // fd extended attribute write
-    Sysnr::fstatfs,       // fd filesystem stat (for synthetic fd virtualization)
-    Sysnr::ftruncate,     // fd truncation (synthetic fd virtualization)
-    Sysnr::futimesat,     // file timestamp update (dirfd variant, x86_64 legacy)
-    Sysnr::getdents,      // directory listing (x86_64 legacy, VFS entry merging)
-    Sysnr::getxattr,      // path extended attribute read
-    Sysnr::lgetxattr,     // symlink extended attribute read
-    Sysnr::link,          // hard link creation (x86_64 legacy)
-    Sysnr::linkat,        // hard link creation (dirfd variant)
-    Sysnr::listxattr,     // path extended attribute list
-    Sysnr::llistxattr,    // symlink extended attribute list
-    Sysnr::lremovexattr,  // symlink extended attribute remove
-    Sysnr::lsetxattr,     // symlink extended attribute write
-    Sysnr::mknod,         // device/node creation (x86_64 legacy, device escape guard)
-    Sysnr::mknodat,       // device/node creation (dirfd variant, device escape guard)
-    Sysnr::removexattr,   // path extended attribute remove
-    Sysnr::setxattr,      // path extended attribute write
-    Sysnr::fcntl,         // fd control operations
-    Sysnr::fstat,         // fd stat (for synthetic fd virtualization)
-    Sysnr::getcwd,        // get working directory (path rewrite)
-    Sysnr::getdents64,    // directory listing (VFS entry merging)
-    Sysnr::getegid,       // effective group identity (virtualization)
-    Sysnr::geteuid,       // effective user identity (virtualization)
-    Sysnr::getgid,        // group identity (virtualization)
-    Sysnr::getgroups,     // group list (virtualization)
-    Sysnr::getresgid,     // real/effective/saved gid (virtualization)
-    Sysnr::getresuid,     // real/effective/saved uid (virtualization)
-    Sysnr::getrlimit,     // resource limit query
-    Sysnr::getuid,        // user identity (virtualization)
-    Sysnr::setfsgid,      // filesystem gid (virtualization)
-    Sysnr::setfsuid,      // filesystem uid (virtualization)
-    Sysnr::setgroups,     // group list (virtualization)
-    Sysnr::sethostname,   // host name (virtualization)
-    Sysnr::setdomainname, // NIS domain name (virtualization)
-    Sysnr::setuid,        // user identity modification (virtualization)
-    Sysnr::setgid,        // group identity modification (virtualization)
-    Sysnr::setreuid,      // user identity modification (virtualization)
-    Sysnr::setregid,      // group identity modification (virtualization)
-    Sysnr::setresuid,     // user identity modification (virtualization)
-    Sysnr::setresgid,     // group identity modification (virtualization)
-    Sysnr::setrlimit,     // resource limit modification
-    Sysnr::prlimit64,     // flexible resource limit query/modification
-    Sysnr::lseek,         // directory fd seeking (rewinddir/seekdir/telldir)
-    Sysnr::lstat,         // stat without symlink follow
-    Sysnr::lchown,        // file ownership change without following symlinks
-    Sysnr::mkdir,         // directory creation
-    Sysnr::mkdirat,       // directory creation (dirfd variant)
-    Sysnr::mount,         // filesystem mounting
-    Sysnr::newfstatat,    // stat (dirfd variant)
-    Sysnr::open,          // file open (path rewrite)
-    Sysnr::openat,        // file open (dirfd variant, path rewrite)
-    Sysnr::openat2,       // file open with resolve flags (path rewrite)
-    Sysnr::readlink,      // read symlink target
-    Sysnr::readlinkat,    // read symlink target (dirfd variant)
-    Sysnr::rename,        // file rename
-    Sysnr::renameat,      // file rename (dirfd variant)
-    Sysnr::renameat2,     // file rename with flags (dirfd variant)
-    Sysnr::rmdir,         // directory removal
-    Sysnr::stat,          // file stat
-    Sysnr::statfs,        // filesystem stat
-    Sysnr::statx,         // extended file stat
-    Sysnr::symlink,       // symlink creation
-    Sysnr::symlinkat,     // symlink creation (dirfd variant)
-    Sysnr::truncate,      // file truncation by path
-    Sysnr::umount2,       // filesystem unmounting
-    Sysnr::uname,         // system name (UTS virtualization)
-    Sysnr::unlink,        // file removal
-    Sysnr::unlinkat,      // file removal (dirfd variant)
-    Sysnr::utime,         // file timestamp update (x86_64 legacy)
-    Sysnr::utimes,        // file timestamp update (x86_64 legacy)
-    Sysnr::utimensat,     // file timestamp update
+    Sysnr::access,            // path permission check
+    Sysnr::bind,              // AF_UNIX socket bind (path rewrite)
+    Sysnr::chdir,             // working directory change
+    Sysnr::chmod,             // file mode change
+    Sysnr::chown,             // file ownership change
+    Sysnr::clone,             // process/thread creation
+    Sysnr::close,             // fd closure (synthetic fd cleanup)
+    Sysnr::close_range,       // bulk fd closure
+    Sysnr::connect,           // AF_UNIX socket connect (path rewrite)
+    Sysnr::creat,             // file create (legacy open with O_CREAT|O_WRONLY|O_TRUNC)
+    Sysnr::dup,               // fd duplication
+    Sysnr::dup2,              // fd duplication
+    Sysnr::dup3,              // fd duplication with flags
+    Sysnr::execve,            // program execution
+    Sysnr::execveat,          // program execution with fd
+    Sysnr::exit_group,        // process exit
+    Sysnr::faccessat,         // path permission check (dirfd variant)
+    Sysnr::faccessat2,        // path permission check (with flags)
+    Sysnr::fanotify_mark,     // filesystem event watch (path rewrite)
+    Sysnr::fchdir,            // working directory change via fd
+    Sysnr::fchmod,            // fd mode change (synthetic fd virtualization)
+    Sysnr::fchmodat,          // file mode change (dirfd variant)
+    Sysnr::fchmodat2,         // file mode change (dirfd variant, newer)
+    Sysnr::fchown,            // fd ownership change (synthetic fd virtualization)
+    Sysnr::fchownat,          // file ownership change (dirfd variant)
+    Sysnr::fallocate,         // fd space allocation (synthetic fd virtualization)
+    Sysnr::fgetxattr,         // fd extended attribute read
+    Sysnr::flistxattr,        // fd extended attribute list
+    Sysnr::fremovexattr,      // fd extended attribute remove
+    Sysnr::fsetxattr,         // fd extended attribute write
+    Sysnr::fstatfs,           // fd filesystem stat (for synthetic fd virtualization)
+    Sysnr::ftruncate,         // fd truncation (synthetic fd virtualization)
+    Sysnr::futimesat,         // file timestamp update (dirfd variant, x86_64 legacy)
+    Sysnr::getdents,          // directory listing (x86_64 legacy, VFS entry merging)
+    Sysnr::getxattr,          // path extended attribute read
+    Sysnr::lgetxattr,         // symlink extended attribute read
+    Sysnr::link,              // hard link creation (x86_64 legacy)
+    Sysnr::linkat,            // hard link creation (dirfd variant)
+    Sysnr::listxattr,         // path extended attribute list
+    Sysnr::llistxattr,        // symlink extended attribute list
+    Sysnr::lremovexattr,      // symlink extended attribute remove
+    Sysnr::lsetxattr,         // symlink extended attribute write
+    Sysnr::mknod,             // device/node creation (x86_64 legacy, device escape guard)
+    Sysnr::mknodat,           // device/node creation (dirfd variant, device escape guard)
+    Sysnr::removexattr,       // path extended attribute remove
+    Sysnr::setxattr,          // path extended attribute write
+    Sysnr::fcntl,             // fd control operations
+    Sysnr::fstat,             // fd stat (for synthetic fd virtualization)
+    Sysnr::getcwd,            // get working directory (path rewrite)
+    Sysnr::getdents64,        // directory listing (VFS entry merging)
+    Sysnr::getegid,           // effective group identity (virtualization)
+    Sysnr::geteuid,           // effective user identity (virtualization)
+    Sysnr::getgid,            // group identity (virtualization)
+    Sysnr::getgroups,         // group list (virtualization)
+    Sysnr::getresgid,         // real/effective/saved gid (virtualization)
+    Sysnr::getresuid,         // real/effective/saved uid (virtualization)
+    Sysnr::getrlimit,         // resource limit query
+    Sysnr::getuid,            // user identity (virtualization)
+    Sysnr::inotify_add_watch, // filesystem event watch (path rewrite)
+    Sysnr::setfsgid,          // filesystem gid (virtualization)
+    Sysnr::setfsuid,          // filesystem uid (virtualization)
+    Sysnr::setgroups,         // group list (virtualization)
+    Sysnr::sethostname,       // host name (virtualization)
+    Sysnr::setdomainname,     // NIS domain name (virtualization)
+    Sysnr::setuid,            // user identity modification (virtualization)
+    Sysnr::setgid,            // group identity modification (virtualization)
+    Sysnr::setreuid,          // user identity modification (virtualization)
+    Sysnr::setregid,          // group identity modification (virtualization)
+    Sysnr::setresuid,         // user identity modification (virtualization)
+    Sysnr::setresgid,         // group identity modification (virtualization)
+    Sysnr::setrlimit,         // resource limit modification
+    Sysnr::prlimit64,         // flexible resource limit query/modification
+    Sysnr::lseek,             // directory fd seeking (rewinddir/seekdir/telldir)
+    Sysnr::lstat,             // stat without symlink follow
+    Sysnr::lchown,            // file ownership change without following symlinks
+    Sysnr::mkdir,             // directory creation
+    Sysnr::mkdirat,           // directory creation (dirfd variant)
+    Sysnr::mount,             // filesystem mounting
+    Sysnr::newfstatat,        // stat (dirfd variant)
+    Sysnr::open,              // file open (path rewrite)
+    Sysnr::openat,            // file open (dirfd variant, path rewrite)
+    Sysnr::openat2,           // file open with resolve flags (path rewrite)
+    Sysnr::readlink,          // read symlink target
+    Sysnr::readlinkat,        // read symlink target (dirfd variant)
+    Sysnr::rename,            // file rename
+    Sysnr::renameat,          // file rename (dirfd variant)
+    Sysnr::renameat2,         // file rename with flags (dirfd variant)
+    Sysnr::rmdir,             // directory removal
+    Sysnr::stat,              // file stat
+    Sysnr::statfs,            // filesystem stat
+    Sysnr::statx,             // extended file stat
+    Sysnr::symlink,           // symlink creation
+    Sysnr::symlinkat,         // symlink creation (dirfd variant)
+    Sysnr::truncate,          // file truncation by path
+    Sysnr::umount2,           // filesystem unmounting
+    Sysnr::uname,             // system name (UTS virtualization)
+    Sysnr::unlink,            // file removal
+    Sysnr::unlinkat,          // file removal (dirfd variant)
+    Sysnr::utime,             // file timestamp update (x86_64 legacy)
+    Sysnr::utimes,            // file timestamp update (x86_64 legacy)
+    Sysnr::utimensat,         // file timestamp update
 ];
 
 #[cfg(target_arch = "aarch64")]
 pub const SECCOMP_TRACE_SYSCALLS: &[Sysnr] = &[
-    Sysnr::chdir,         // working directory change
-    Sysnr::clone,         // process/thread creation
-    Sysnr::close,         // fd closure (synthetic fd cleanup)
-    Sysnr::close_range,   // bulk fd closure
-    Sysnr::dup,           // fd duplication
-    Sysnr::dup3,          // fd duplication with flags
-    Sysnr::execve,        // program execution
-    Sysnr::execveat,      // program execution with fd
-    Sysnr::exit_group,    // process exit
-    Sysnr::faccessat,     // path permission check (dirfd variant)
-    Sysnr::faccessat2,    // path permission check (with flags)
-    Sysnr::fchdir,        // working directory change via fd
-    Sysnr::fchmod,        // fd mode change (synthetic fd virtualization)
-    Sysnr::fchmodat,      // file mode change (dirfd variant)
-    Sysnr::fchmodat2,     // file mode change (dirfd variant, newer)
-    Sysnr::fchown,        // fd ownership change (synthetic fd virtualization)
-    Sysnr::fchownat,      // file ownership change (dirfd variant)
-    Sysnr::fallocate,     // fd space allocation (synthetic fd virtualization)
-    Sysnr::fgetxattr,     // fd extended attribute read
-    Sysnr::flistxattr,    // fd extended attribute list
-    Sysnr::fremovexattr,  // fd extended attribute remove
-    Sysnr::fsetxattr,     // fd extended attribute write
-    Sysnr::fstatfs,       // fd filesystem stat (for synthetic fd virtualization)
-    Sysnr::ftruncate,     // fd truncation (synthetic fd virtualization)
-    Sysnr::getxattr,      // path extended attribute read
-    Sysnr::lgetxattr,     // symlink extended attribute read
-    Sysnr::linkat,        // hard link creation (dirfd variant)
-    Sysnr::listxattr,     // path extended attribute list
-    Sysnr::llistxattr,    // symlink extended attribute list
-    Sysnr::lremovexattr,  // symlink extended attribute remove
-    Sysnr::lseek,         // directory fd seeking (rewinddir/seekdir/telldir)
-    Sysnr::lsetxattr,     // symlink extended attribute write
-    Sysnr::mknodat,       // device/node creation (dirfd variant, device escape guard)
-    Sysnr::removexattr,   // path extended attribute remove
-    Sysnr::setxattr,      // path extended attribute write
-    Sysnr::fcntl,         // fd control operations
-    Sysnr::fstat,         // fd stat (for synthetic fd virtualization)
-    Sysnr::newfstatat,    // stat (dirfd variant)
-    Sysnr::getrlimit,     // resource limit query
-    Sysnr::setrlimit,     // resource limit modification
-    Sysnr::prlimit64,     // flexible resource limit query/modification
-    Sysnr::getcwd,        // get working directory (path rewrite)
-    Sysnr::getdents64,    // directory listing (VFS entry merging)
-    Sysnr::getuid,        // user identity (virtualization)
-    Sysnr::geteuid,       // effective user identity (virtualization)
-    Sysnr::getgid,        // group identity (virtualization)
-    Sysnr::getegid,       // effective group identity (virtualization)
-    Sysnr::getresuid,     // real/effective/saved uid (virtualization)
-    Sysnr::getresgid,     // real/effective/saved gid (virtualization)
-    Sysnr::getgroups,     // group list (virtualization)
-    Sysnr::setgroups,     // group list (virtualization)
-    Sysnr::sethostname,   // host name (virtualization)
-    Sysnr::setdomainname, // NIS domain name (virtualization)
-    Sysnr::setfsuid,      // filesystem uid (virtualization)
-    Sysnr::setfsgid,      // filesystem gid (virtualization)
-    Sysnr::setuid,        // user identity modification (virtualization)
-    Sysnr::setgid,        // group identity modification (virtualization)
-    Sysnr::setreuid,      // user identity modification (virtualization)
-    Sysnr::setregid,      // group identity modification (virtualization)
-    Sysnr::setresuid,     // user identity modification (virtualization)
-    Sysnr::setresgid,     // group identity modification (virtualization)
-    Sysnr::mkdirat,       // directory creation (dirfd variant)
-    Sysnr::mount,         // filesystem mounting
-    Sysnr::openat,        // file open (path rewrite)
-    Sysnr::openat2,       // file open with resolve flags (path rewrite)
-    Sysnr::readlinkat,    // read symlink target (dirfd variant)
-    Sysnr::renameat,      // file rename (dirfd variant)
-    Sysnr::renameat2,     // file rename with flags (dirfd variant)
-    Sysnr::statfs,        // filesystem stat
-    Sysnr::statx,         // extended file stat
-    Sysnr::symlinkat,     // symlink creation (dirfd variant)
-    Sysnr::truncate,      // file truncation by path
-    Sysnr::umount2,       // filesystem unmounting
-    Sysnr::uname,         // system name (UTS virtualization)
-    Sysnr::unlinkat,      // file removal (dirfd variant)
-    Sysnr::utimensat,     // file timestamp update
+    Sysnr::bind,              // AF_UNIX socket bind (path rewrite)
+    Sysnr::chdir,             // working directory change
+    Sysnr::clone,             // process/thread creation
+    Sysnr::close,             // fd closure (synthetic fd cleanup)
+    Sysnr::close_range,       // bulk fd closure
+    Sysnr::connect,           // AF_UNIX socket connect (path rewrite)
+    Sysnr::dup,               // fd duplication
+    Sysnr::dup3,              // fd duplication with flags
+    Sysnr::execve,            // program execution
+    Sysnr::execveat,          // program execution with fd
+    Sysnr::exit_group,        // process exit
+    Sysnr::faccessat,         // path permission check (dirfd variant)
+    Sysnr::faccessat2,        // path permission check (with flags)
+    Sysnr::fanotify_mark,     // filesystem event watch (path rewrite)
+    Sysnr::fchdir,            // working directory change via fd
+    Sysnr::fchmod,            // fd mode change (synthetic fd virtualization)
+    Sysnr::fchmodat,          // file mode change (dirfd variant)
+    Sysnr::fchmodat2,         // file mode change (dirfd variant, newer)
+    Sysnr::fchown,            // fd ownership change (synthetic fd virtualization)
+    Sysnr::fchownat,          // file ownership change (dirfd variant)
+    Sysnr::fallocate,         // fd space allocation (synthetic fd virtualization)
+    Sysnr::fgetxattr,         // fd extended attribute read
+    Sysnr::flistxattr,        // fd extended attribute list
+    Sysnr::fremovexattr,      // fd extended attribute remove
+    Sysnr::fsetxattr,         // fd extended attribute write
+    Sysnr::fstatfs,           // fd filesystem stat (for synthetic fd virtualization)
+    Sysnr::ftruncate,         // fd truncation (synthetic fd virtualization)
+    Sysnr::getxattr,          // path extended attribute read
+    Sysnr::lgetxattr,         // symlink extended attribute read
+    Sysnr::linkat,            // hard link creation (dirfd variant)
+    Sysnr::listxattr,         // path extended attribute list
+    Sysnr::llistxattr,        // symlink extended attribute list
+    Sysnr::lremovexattr,      // symlink extended attribute remove
+    Sysnr::lseek,             // directory fd seeking (rewinddir/seekdir/telldir)
+    Sysnr::lsetxattr,         // symlink extended attribute write
+    Sysnr::mknodat,           // device/node creation (dirfd variant, device escape guard)
+    Sysnr::removexattr,       // path extended attribute remove
+    Sysnr::setxattr,          // path extended attribute write
+    Sysnr::fcntl,             // fd control operations
+    Sysnr::fstat,             // fd stat (for synthetic fd virtualization)
+    Sysnr::newfstatat,        // stat (dirfd variant)
+    Sysnr::getrlimit,         // resource limit query
+    Sysnr::setrlimit,         // resource limit modification
+    Sysnr::prlimit64,         // flexible resource limit query/modification
+    Sysnr::getcwd,            // get working directory (path rewrite)
+    Sysnr::getdents64,        // directory listing (VFS entry merging)
+    Sysnr::inotify_add_watch, // filesystem event watch (path rewrite)
+    Sysnr::getuid,            // user identity (virtualization)
+    Sysnr::geteuid,           // effective user identity (virtualization)
+    Sysnr::getgid,            // group identity (virtualization)
+    Sysnr::getegid,           // effective group identity (virtualization)
+    Sysnr::getresuid,         // real/effective/saved uid (virtualization)
+    Sysnr::getresgid,         // real/effective/saved gid (virtualization)
+    Sysnr::getgroups,         // group list (virtualization)
+    Sysnr::setgroups,         // group list (virtualization)
+    Sysnr::sethostname,       // host name (virtualization)
+    Sysnr::setdomainname,     // NIS domain name (virtualization)
+    Sysnr::setfsuid,          // filesystem uid (virtualization)
+    Sysnr::setfsgid,          // filesystem gid (virtualization)
+    Sysnr::setuid,            // user identity modification (virtualization)
+    Sysnr::setgid,            // group identity modification (virtualization)
+    Sysnr::setreuid,          // user identity modification (virtualization)
+    Sysnr::setregid,          // group identity modification (virtualization)
+    Sysnr::setresuid,         // user identity modification (virtualization)
+    Sysnr::setresgid,         // group identity modification (virtualization)
+    Sysnr::mkdirat,           // directory creation (dirfd variant)
+    Sysnr::mount,             // filesystem mounting
+    Sysnr::openat,            // file open (path rewrite)
+    Sysnr::openat2,           // file open with resolve flags (path rewrite)
+    Sysnr::readlinkat,        // read symlink target (dirfd variant)
+    Sysnr::renameat,          // file rename (dirfd variant)
+    Sysnr::renameat2,         // file rename with flags (dirfd variant)
+    Sysnr::statfs,            // filesystem stat
+    Sysnr::statx,             // extended file stat
+    Sysnr::symlinkat,         // symlink creation (dirfd variant)
+    Sysnr::truncate,          // file truncation by path
+    Sysnr::umount2,           // filesystem unmounting
+    Sysnr::uname,             // system name (UTS virtualization)
+    Sysnr::unlinkat,          // file removal (dirfd variant)
+    Sysnr::utimensat,         // file timestamp update
 ];
 
 /// Check if a syscall number is in the seccomp trace list.
@@ -603,6 +611,10 @@ mod tests {
         assert_eq!(simulate(fstatfs.id() as u32), SECCOMP_RET_TRACE);
         assert_eq!(simulate(prlimit64.id() as u32), SECCOMP_RET_TRACE);
         for sysnr in [
+            bind,
+            connect,
+            inotify_add_watch,
+            fanotify_mark,
             getxattr,
             lgetxattr,
             fgetxattr,
@@ -670,6 +682,10 @@ mod tests {
         assert!(is_seccomp_traced_syscall(fstatfs));
         assert!(is_seccomp_traced_syscall(prlimit64));
         for sysnr in [
+            bind,
+            connect,
+            inotify_add_watch,
+            fanotify_mark,
             getxattr,
             lgetxattr,
             fgetxattr,

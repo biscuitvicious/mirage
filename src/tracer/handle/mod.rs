@@ -17,6 +17,7 @@ mod rename;
 mod resource;
 mod rmdir;
 mod scratch;
+mod socket;
 mod stat;
 
 use std::ops::ControlFlow;
@@ -103,6 +104,9 @@ pub fn syscall_entry_stop(thread: &mut TracedThread, syscall: &mut CurrentSyscal
         rename | renameat | renameat2 => return rename::handle_rename(thread, syscall),
         link | linkat => return link::handle_link(thread, syscall),
         mknod | mknodat if mknod::device_guard(thread, syscall)?.is_break() => {
+            return Ok(());
+        }
+        bind | connect if socket::af_unix_entry(thread, syscall)?.is_break() => {
             return Ok(());
         }
         _ => {}
@@ -196,7 +200,7 @@ pub fn syscall_exit_stop(thread: &mut TracedThread, mut syscall: CurrentSyscall)
     {
         let should_clear = match syscall.nr {
             mkdir | mkdirat | rmdir | unlink | unlinkat | rename | renameat | renameat2 | link
-            | linkat | symlink | symlinkat | mknod | mknodat | creat => true,
+            | linkat | symlink | symlinkat | mknod | mknodat | creat | bind => true,
             open | openat | openat2 => syscall.tracked.is_write,
             _ => false,
         };

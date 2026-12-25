@@ -130,7 +130,7 @@ pub fn try_path_virtualization(
         policy = policy.with_intent(intent);
     }
 
-    if let Some(links) = get_links_override(def, &syscall.args) {
+    if let Some(links) = get_links_override(syscall.nr, def, &syscall.args) {
         policy = policy.with_links(links);
     }
 
@@ -193,7 +193,33 @@ fn get_intent_override(
 
 const NOFOLLOW_COLLECTIONS: &[&str] = &["statx_flags", "utimensat_flags", "linkat_flags"];
 
-fn get_links_override(def: &SyscallDef, args: &[u64; 6]) -> Option<Links> {
+fn get_links_override(
+    nr: crate::registry::generated::Sysnr,
+    def: &SyscallDef,
+    args: &[u64; 6],
+) -> Option<Links> {
+    use crate::registry::generated::Sysnr::*;
+    const IN_DONT_FOLLOW: u64 = 0x0200_0000;
+    const FAN_MARK_DONT_FOLLOW: u64 = 0x0000_0004;
+
+    match nr {
+        inotify_add_watch => {
+            return Some(if args[2] & IN_DONT_FOLLOW == 0 {
+                Links::Follow
+            } else {
+                Links::Stop
+            });
+        }
+        fanotify_mark => {
+            return Some(if args[1] & FAN_MARK_DONT_FOLLOW == 0 {
+                Links::Follow
+            } else {
+                Links::Stop
+            });
+        }
+        _ => {}
+    }
+
     for &collection in NOFOLLOW_COLLECTIONS {
         if let Some((idx, _)) = def.flags_arg_find(collection) {
             return Some(if args[idx] & libc::AT_SYMLINK_NOFOLLOW as u64 == 0 {
@@ -379,7 +405,8 @@ fn auto_resolve_path_arg(
                     syscall.suppress(Ok(0), &regs)?;
                     return Ok(());
                 }
-                setxattr | lsetxattr | removexattr | lremovexattr => {
+                setxattr | lsetxattr | removexattr | lremovexattr | inotify_add_watch
+                | fanotify_mark => {
                     syscall.suppress(Err(Errno::EOPNOTSUPP), &regs)?;
                     return Ok(());
                 }

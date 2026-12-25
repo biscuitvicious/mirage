@@ -50,7 +50,7 @@ tracer/
 
 | Task | Location | Notes |
 |------|----------|-------|
-| Add syscall handler | `handle/` + `hypervisor.rs` dispatch | One module per domain. Free functions taking `&mut TracedThread`. Supplemental `SyscallDef` entries not yet emitted by `mirage-registry-gen` (e.g., `*xattr`) live in `src/registry/extra.rs`. |
+| Add syscall handler | `handle/` + `hypervisor.rs` dispatch | One module per domain (e.g. `socket.rs` for `AF_UNIX` `bind`/`connect`). Free functions taking `&mut TracedThread`. Supplemental `SyscallDef` entries not yet emitted by `mirage-registry-gen` (e.g., `*xattr`, `inotify_add_watch`, `fanotify_mark`, `bind`, `connect`) live in `src/registry/extra.rs`. |
 | Fix path resolution | `vfs/resolve.rs`, `vfs/mod.rs` | Check `AutoResolvePath` config first. |
 | Fix CoW / overlay | `vfs/ops.rs` | Atomic copy-up via staging + rename. Opaque dirs via `.wh..wh..opq`. |
 | Fix seccomp filter | `seccomp.rs` | BPF generation. `setuid`/`setgid`/`setresuid`/etc virtualized/mocked. |
