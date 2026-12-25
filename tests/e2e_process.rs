@@ -770,6 +770,44 @@ fn test_start_many_stream_output_loop_pipes(#[case] gauntlet: Gauntlet) -> Resul
     Ok(())
 }
 
+/// Instant-exit multiplexed guests calling `stream_output()` without any
+/// `sleep`: whether a child registers while the loop is still active, during
+/// loop shutdown, or after the loop has exited, all stdout bytes and exit
+/// codes must be delivered reliably (no lost wakeups or dropped pipe buffers).
+#[apply(gauntlet_test)]
+fn test_start_many_fast_exit_stream_output(#[case] gauntlet: Gauntlet) -> Result<()> {
+    if !gauntlet.is_library() {
+        return Ok(());
+    }
+    const N: usize = 6;
+    let commands: Vec<_> = (0..N)
+        .map(|i| {
+            gauntlet
+                .runner()
+                .sh(format!("printf 'fast-{i}\\n'; exit {}", 10 + i))
+        })
+        .collect();
+    let children = gauntlet.runner().cmd_ref("/bin/sh").start_many(commands)?;
+    let streams: Vec<_> = children
+        .into_iter()
+        .map(|child| child.stream_output())
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    for (i, mut stream) in streams.into_iter().enumerate() {
+        let rx = stream.stdout.take().expect("stdout piped by default");
+        let mut bytes = Vec::new();
+        while let Ok(chunk) = rx.recv() {
+            bytes.extend_from_slice(&chunk);
+        }
+        assert_eq!(
+            String::from_utf8_lossy(&bytes),
+            format!("fast-{i}\n"),
+            "guest {i} stdout"
+        );
+        assert_eq!(stream.wait()?.code(), Some(10 + i as i32), "guest {i} exit");
+    }
+    Ok(())
+}
+
 /// MB-scale output from several multiplexed guests at once: the loop drains
 /// every registered pipe concurrently with driving the ptrace stops — no
 /// pipe-buffer deadlock, no pump threads.

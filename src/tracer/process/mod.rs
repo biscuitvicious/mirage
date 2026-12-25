@@ -550,6 +550,10 @@ impl Child {
             .take()
             .map(|fd| self.pump_or_register(fd, "stderr"))
             .transpose()?;
+        // No more pipes can be registered on this handle; drop the control
+        // handle early so `ctrl_wake` observes EOF once every child has wired
+        // its streams.
+        self.loop_tx = None;
         Ok(OutputStreams {
             stdout,
             stderr,
@@ -571,13 +575,11 @@ impl Child {
             let (tx, rx) = mpsc::channel();
             match control.send(crate::tracer::hypervisor::LoopMsg::WatchPipe { fd, tx }) {
                 Ok(()) => Ok(rx),
-                Err(mpsc::SendError(crate::tracer::hypervisor::LoopMsg::WatchPipe {
-                    fd,
-                    tx: _,
-                })) => {
+                Err(crate::tracer::hypervisor::LoopMsg::WatchPipe { fd, tx: _ }) => {
                     // The hypervisor loop has already finished (e.g. fast-running guest
-                    // completed before stream_output was called). Fall back to pumping
-                    // whatever unconsumed data remains in the pipe directly.
+                    // completed before stream_output was called) or fell back to the
+                    // legacy waitpid loop. Pump whatever unconsumed data remains in the
+                    // pipe directly.
                     pump(fd, stream)
                 }
             }
@@ -616,6 +618,7 @@ impl Child {
             .take()
             .map(|fd| self.pump_or_register(fd, "stderr").map(LineReader::new))
             .transpose()?;
+        self.loop_tx = None;
         Ok(LineStreams {
             stdout,
             stderr,
@@ -694,6 +697,17 @@ fn join_drain(handle: JoinHandle<io::Result<Vec<u8>>>, stream: &'static str) -> 
 /// and closes its read end).
 fn pump(fd: OwnedFd, stream: &'static str) -> Result<mpsc::Receiver<Vec<u8>>> {
     let (tx, rx) = mpsc::channel();
+    pump_into(fd, tx, stream)?;
+    Ok(rx)
+}
+
+/// Spawn a pump thread forwarding `fd` into an existing chunk sender until EOF
+/// or receiver drop.
+pub(crate) fn pump_into(
+    fd: OwnedFd,
+    tx: mpsc::Sender<Vec<u8>>,
+    stream: &'static str,
+) -> Result<()> {
     std::thread::Builder::new()
         .name(format!("mirage-{stream}-pump"))
         .spawn(move || {
@@ -715,7 +729,7 @@ fn pump(fd: OwnedFd, stream: &'static str) -> Result<mpsc::Receiver<Vec<u8>>> {
             }
         })
         .with_context(|| format!("failed to spawn the {stream} pump thread"))?;
-    Ok(rx)
+    Ok(())
 }
 
 #[cfg(test)]

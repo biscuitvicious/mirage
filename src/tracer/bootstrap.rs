@@ -3,7 +3,7 @@ use std::{
     env,
     ffi::{CString, OsStr, OsString},
     fmt::Display,
-    fs, io,
+    fs,
     marker::PhantomData,
     os::{
         fd::{FromRawFd, OwnedFd},
@@ -48,7 +48,7 @@ use crate::{
 
 use super::{
     guest::GuestSerialize,
-    hypervisor::{Hypervisor, LoopControl, LoopMsg, RootInput},
+    hypervisor::{Hypervisor, LoopControl, RootInput},
     process::{Child, Output, ParentPipes, Pipeline, Stdio, StdioAction},
     shared::Shared,
     stats::ProgramStats,
@@ -946,22 +946,10 @@ impl Bootstrap {
             return Ok(Vec::new());
         }
 
-        // Loop control: children poke a wakeup pipe per message so the
-        // hypervisor's poll(2) set returns to drain the channel.
-        let (loop_tx, loop_rx) = mpsc::channel::<LoopMsg>();
-        let mut wake_fds = [0; 2];
-        // O_NONBLOCK: the loop drains this pipe to clear POLLIN — a blocking
-        // read after the last byte would deadlock the loop.
-        let rc = unsafe { libc::pipe2(wake_fds.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) };
-        if rc != 0 {
-            return Err(anyhow!(
-                "pipe2 for the loop control failed: {}",
-                io::Error::last_os_error()
-            ));
-        }
-        // SAFETY: fresh fds from pipe2, exclusively ours.
-        let wake_read = unsafe { OwnedFd::from_raw_fd(wake_fds[0]) };
-        let control = LoopControl::new(loop_tx, unsafe { OwnedFd::from_raw_fd(wake_fds[1]) });
+        // Loop control: children enqueue WatchPipe requests and poke a wakeup
+        // pipe so the hypervisor's poll(2) set returns to drain the queue.
+        let (control, ctrl_queue, wake_read) = LoopControl::channel()
+            .map_err(|e| anyhow!("pipe2 for the loop control failed: {e}"))?;
 
         let (pipes_txs, pipes_rxs): (Vec<_>, Vec<_>) = (0..n).map(|_| mpsc::channel()).unzip();
         let (result_txs, result_rxs): (Vec<_>, Vec<_>) = (0..n).map(|_| mpsc::channel()).unzip();
@@ -1013,7 +1001,7 @@ impl Bootstrap {
                     }
                 }
                 let mut hypervisor =
-                    Hypervisor::new_many(root_inputs, Some(loop_rx), Some(wake_read), false);
+                    Hypervisor::new_many(root_inputs, Some(ctrl_queue), Some(wake_read), false);
                 let statuses = hypervisor.run_many();
                 for (i, tx) in result_txs.into_iter().enumerate() {
                     let _ = tx.send(match &statuses {
@@ -1085,18 +1073,8 @@ impl Bootstrap {
         let mut controls = Vec::with_capacity(n);
 
         for (i, init) in inits.into_iter().enumerate() {
-            let (loop_tx, loop_rx) = mpsc::channel::<LoopMsg>();
-            let mut wake_fds = [0; 2];
-            let rc =
-                unsafe { libc::pipe2(wake_fds.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) };
-            if rc != 0 {
-                return Err(anyhow!(
-                    "pipe2 for loop control failed: {}",
-                    io::Error::last_os_error()
-                ));
-            }
-            let ctrl_wake = unsafe { OwnedFd::from_raw_fd(wake_fds[0]) };
-            let control = LoopControl::new(loop_tx, unsafe { OwnedFd::from_raw_fd(wake_fds[1]) });
+            let (control, ctrl_queue, ctrl_wake) = LoopControl::channel()
+                .map_err(|e| anyhow!("pipe2 for loop control failed: {e}"))?;
             controls.push(control);
 
             let pipes_tx = pipes_txs[i].clone();
@@ -1149,7 +1127,7 @@ impl Bootstrap {
                                 seccomp,
                                 identity,
                             }],
-                            Some(loop_rx),
+                            Some(ctrl_queue),
                             Some(ctrl_wake),
                             true,
                         );

@@ -1,12 +1,12 @@
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     fmt::Debug,
     io,
     os::unix::{
         io::{AsRawFd, FromRawFd, OwnedFd, RawFd},
         process::ExitStatusExt,
     },
-    sync::mpsc,
+    sync::{Arc, Mutex, mpsc},
     time::Instant,
 };
 
@@ -59,12 +59,24 @@ pub(crate) enum LoopMsg {
     },
 }
 
-/// The parent-side handle for a multiplexed loop: send a [`LoopMsg`] and poke
-/// a wakeup pipe so the loop's `poll(2)` returns. One control per multiplexed
-/// [`Child`](crate::tracer::process::Child) (forked via [`LoopControl::fork`]).
+/// Shared, atomically closeable queue of [`LoopMsg`]s between [`LoopControl`]
+/// handles and a [`Hypervisor`] loop.
+///
+/// `Some(queue)` means the loop is still accepting pipe registrations; `None`
+/// means the loop has finished (or fallen back to the legacy waitpid loop).
+/// Closing via [`Option::take`] atomically rejects every subsequent send while
+/// handing every already-accepted message to the hypervisor to drain — closing
+/// the TOCTOU window that `std::sync::mpsc` leaves between its final
+/// `try_recv` and `Receiver::drop`.
+pub(crate) type CtrlQueue = Arc<Mutex<Option<VecDeque<LoopMsg>>>>;
+
+/// The parent-side handle for a multiplexed loop: enqueue a [`LoopMsg`] and
+/// poke a wakeup pipe so the loop's `poll(2)` returns. One control per
+/// multiplexed [`Child`](crate::tracer::process::Child) (forked via
+/// [`LoopControl::fork`]).
 #[derive(Debug)]
 pub(crate) struct LoopControl {
-    tx: mpsc::Sender<LoopMsg>,
+    queue: CtrlQueue,
     /// Write end of the loop's wakeup pipe (a byte per message).
     wake: OwnedFd,
 }
@@ -81,13 +93,36 @@ impl std::os::fd::AsRawFd for RawFdWrapper {
 }
 
 impl LoopControl {
-    pub(crate) fn new(tx: mpsc::Sender<LoopMsg>, wake: OwnedFd) -> Self {
-        Self { tx, wake }
+    /// Create a fresh control channel: returns `(control, queue, wake_read)`.
+    pub(crate) fn channel() -> io::Result<(Self, CtrlQueue, OwnedFd)> {
+        let mut wake_fds = [0; 2];
+        // O_NONBLOCK: the loop drains the read end to clear POLLIN and senders
+        // poke the write end without blocking.
+        let rc = unsafe { libc::pipe2(wake_fds.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) };
+        if rc != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: fresh fds from pipe2, exclusively ours.
+        let wake_read = unsafe { OwnedFd::from_raw_fd(wake_fds[0]) };
+        let wake_write = unsafe { OwnedFd::from_raw_fd(wake_fds[1]) };
+        let queue: CtrlQueue = Arc::new(Mutex::new(Some(VecDeque::new())));
+        let control = Self {
+            queue: Arc::clone(&queue),
+            wake: wake_write,
+        };
+        Ok((control, queue, wake_read))
     }
 
-    pub(crate) fn send(&self, msg: LoopMsg) -> Result<(), mpsc::SendError<LoopMsg>> {
-        self.tx.send(msg)?;
-        // Poke the loop's poll set.
+    pub(crate) fn send(&self, msg: LoopMsg) -> Result<(), LoopMsg> {
+        {
+            let mut guard = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+            match guard.as_mut() {
+                Some(q) => q.push_back(msg),
+                None => return Err(msg),
+            }
+        }
+        // Poke the loop's poll set. Enqueue-then-poke pairs with the loop's
+        // drain-wake-then-drain-queue so a wakeup is never lost.
         let byte = 1u8;
         unsafe {
             libc::write(
@@ -99,14 +134,14 @@ impl LoopControl {
         Ok(())
     }
 
-    /// A per-child copy: shares the channel, duplicates the wake write end.
+    /// A per-child copy: shares the queue, duplicates the wake write end.
     pub(crate) fn fork(&self) -> io::Result<LoopControl> {
         let dup = unsafe { libc::fcntl(self.wake.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
         if dup < 0 {
             return Err(io::Error::last_os_error());
         }
         Ok(LoopControl {
-            tx: self.tx.clone(),
+            queue: Arc::clone(&self.queue),
             // SAFETY: fresh fd from fcntl, exclusively ours.
             wake: unsafe { OwnedFd::from_raw_fd(dup) },
         })
@@ -160,11 +195,17 @@ pub struct Hypervisor {
     /// (the embedder already has one) — the legacy waitpid loop is used
     /// then.
     wake_read: Option<OwnedFd>,
-    /// Loop control channel (pipe watching), for multiplexed children.
-    ctrl_rx: Option<mpsc::Receiver<LoopMsg>>,
-    /// Read end of the control wakeup pipe, polled alongside the pidfds; a
-    /// byte is written per message by the children's [`LoopControl`].
+    /// Loop control queue (pipe watching), for multiplexed children.
+    ctrl_queue: Option<CtrlQueue>,
+    /// Read end of the control wakeup pipe, polled alongside the SIGCHLD wake
+    /// pipe; a byte is written per message by the children's [`LoopControl`].
+    /// Kept open for the lifetime of `Hypervisor` even after `POLLHUP` so any
+    /// `AsyncFd` borrowing its raw fd never deregisters a closed/reused fd.
     ctrl_wake: Option<OwnedFd>,
+    /// Set once `ctrl_wake` observes `POLLHUP` (every `LoopControl` dropped)
+    /// or the loop finishes, so we stop polling it without closing `ctrl_wake`
+    /// while a reactor still holds an `AsyncFd` referencing it.
+    ctrl_closed: bool,
     /// Parent-held guest pipe read ends serviced by the loop itself.
     pipes: HashMap<RawFd, (OwnedFd, mpsc::Sender<Vec<u8>>)>,
 }
@@ -193,26 +234,44 @@ impl Hypervisor {
 
     /// Build a multiplexed hypervisor over several independent guests
     /// (Phase 9). The roots are bootstrapped by the caller on this thread
-    /// (ptrace binds to the seizing thread). `ctrl_rx`/`ctrl_wake` (created
+    /// (ptrace binds to the seizing thread). `ctrl_queue`/`ctrl_wake` (created
     /// by the caller, e.g. `Bootstrap::start_many`) let multiplexed
     /// [`Child`](crate::tracer::process::Child) handles ask the loop to
     /// service their piped output instead of spawning pump threads.
     pub(crate) fn new_many(
         roots: Vec<RootInput>,
-        ctrl_rx: Option<mpsc::Receiver<LoopMsg>>,
-        ctrl_wake: Option<OwnedFd>,
+        mut ctrl_queue: Option<CtrlQueue>,
+        mut ctrl_wake: Option<OwnedFd>,
         force_event_loop: bool,
     ) -> Self {
-        // Only multiplexed hypervisors (multiple roots or a control channel)
+        // Only multiplexed hypervisors (multiple roots or a control queue)
         // use the SIGCHLD event loop; single children keep the original
         // blocking-waitpid path. `force_event_loop` opts a single root in
         // (used by `Bootstrap::run_async`).
-        let multiplexed = roots.len() > 1 || ctrl_rx.is_some() || force_event_loop;
+        let multiplexed = roots.len() > 1 || ctrl_queue.is_some() || force_event_loop;
         let wake_read = if multiplexed {
             ensure_sigchld_wakeup()
         } else {
             None
         };
+
+        // If we are falling back to the legacy waitpid loop (which does not
+        // service registered pipes), close the control queue immediately so
+        // `Child::stream_output()` falls back to dedicated pump threads — and
+        // hand off any `WatchPipe` that was already queued before we got here.
+        if wake_read.is_none() {
+            if let Some(queue) = ctrl_queue.take() {
+                let pending = queue.lock().unwrap_or_else(|e| e.into_inner()).take();
+                if let Some(msgs) = pending {
+                    for LoopMsg::WatchPipe { fd, tx } in msgs {
+                        if let Err(e) = super::process::pump_into(fd, tx, "legacy-fallback") {
+                            warn!(error = ?e, "failed to spawn fallback pump thread");
+                        }
+                    }
+                }
+            }
+            ctrl_wake = None;
+        }
 
         let mut root_states = Vec::with_capacity(roots.len());
         let mut root_index = HashMap::with_capacity(roots.len());
@@ -234,10 +293,11 @@ impl Hypervisor {
         // The SIGCHLD wakeup pipe: every ptrace stop (and exit) of a traced
         // child delivers SIGCHLD to the tracer, which our handler turns into
         // a byte on the pipe. Only multiplexed hypervisors (multiple roots or
-        // a control channel) use the event loop; single children keep the
+        // a control queue) use the event loop; single children keep the
         // original blocking-waitpid path. Falls back to `None` when the
         // embedder already installed its own SIGCHLD handler (the legacy
         // waitpid loop is used then).
+        let ctrl_closed = ctrl_wake.is_none();
         Self {
             roots: root_states,
             root_index,
@@ -245,8 +305,9 @@ impl Hypervisor {
             threads,
             pending_children: HashSet::new(),
             wake_read,
-            ctrl_rx,
+            ctrl_queue,
             ctrl_wake,
+            ctrl_closed,
             pipes: HashMap::new(),
         }
     }
@@ -380,11 +441,14 @@ impl Hypervisor {
             .as_ref()
             .map(|f| AsyncFd::new(RawFdWrapper(f.as_raw_fd())))
             .transpose()?;
-        let async_ctrl = self
-            .ctrl_wake
-            .as_ref()
-            .map(|f| AsyncFd::new(RawFdWrapper(f.as_raw_fd())))
-            .transpose()?;
+        let async_ctrl = if !self.ctrl_closed {
+            self.ctrl_wake
+                .as_ref()
+                .map(|f| AsyncFd::new(RawFdWrapper(f.as_raw_fd())))
+                .transpose()?
+        } else {
+            None
+        };
 
         let mut pipe_asyncs = Vec::with_capacity(self.pipes.len());
         for &fd in self.pipes.keys() {
@@ -430,18 +494,21 @@ impl Hypervisor {
             .as_ref()
             .map(|f| AsyncFd::new(RawFdWrapper(f.as_raw_fd())))
             .transpose()?;
-        let mut async_ctrl = self
-            .ctrl_wake
-            .as_ref()
-            .map(|f| AsyncFd::new(RawFdWrapper(f.as_raw_fd())))
-            .transpose()?;
+        let mut async_ctrl = if !self.ctrl_closed {
+            self.ctrl_wake
+                .as_ref()
+                .map(|f| AsyncFd::new(RawFdWrapper(f.as_raw_fd())))
+                .transpose()?
+        } else {
+            None
+        };
 
         loop {
             if self.pump(Some(std::time::Duration::ZERO))? {
                 break;
             }
 
-            if self.ctrl_wake.is_none() {
+            if self.ctrl_closed {
                 async_ctrl = None;
             }
 
@@ -568,6 +635,7 @@ impl Hypervisor {
         {
             if self.threads.is_empty() && self.pending_children.is_empty() {
                 debug!("No children left. Exiting.");
+                self.finish_pipes();
                 return Ok(true);
             }
 
@@ -581,9 +649,10 @@ impl Hypervisor {
                     revents: 0,
                 });
             }
-            if let Some(fd) = &self.ctrl_wake {
+            let polling_ctrl = !self.ctrl_closed && self.ctrl_wake.is_some();
+            if polling_ctrl {
                 pollfds.push(libc::pollfd {
-                    fd: fd.as_raw_fd(),
+                    fd: self.ctrl_wake.as_ref().unwrap().as_raw_fd(),
                     events: libc::POLLIN,
                     revents: 0,
                 });
@@ -629,16 +698,17 @@ impl Hypervisor {
                 }
                 idx += 1;
             }
-            if self.ctrl_wake.is_some() {
+            if polling_ctrl {
                 if ready
                     && pollfds[idx].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0
                 {
                     if pollfds[idx].revents & libc::POLLHUP != 0 {
                         // Every LoopControl is gone: no further registrations
                         // can arrive, and a HUP'd fd would fire level-triggered
-                        // forever — drop it from the poll set.
+                        // forever — stop polling it (keep the OwnedFd alive so
+                        // any AsyncFd borrowing its raw fd deregisters cleanly).
                         debug!("loop control closed; no more pipe registrations possible");
-                        self.ctrl_wake = None;
+                        self.ctrl_closed = true;
                     }
                     self.drain_ctrl();
                 }
@@ -708,29 +778,37 @@ impl Hypervisor {
                 }
             }
         }
-        Ok(self.threads.is_empty() && self.pending_children.is_empty())
+        let done = self.threads.is_empty() && self.pending_children.is_empty();
+        if done {
+            self.finish_pipes();
+        }
+        Ok(done)
+    }
+
+    fn register_ctrl_msg(&mut self, msg: LoopMsg) {
+        match msg {
+            LoopMsg::WatchPipe { fd, tx } => {
+                // The loop must never block on a slow consumer.
+                let flags = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFL) };
+                if flags >= 0 {
+                    unsafe {
+                        libc::fcntl(fd.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK);
+                    }
+                }
+                self.pipes.insert(fd.as_raw_fd(), (fd, tx));
+            }
+        }
     }
 
     fn drain_ctrl(&mut self) {
-        let Some(rx) = &self.ctrl_rx else {
-            return;
-        };
-        while let Ok(msg) = rx.try_recv() {
-            match msg {
-                LoopMsg::WatchPipe { fd, tx } => {
-                    // The loop must never block on a slow consumer.
-                    let flags = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFL) };
-                    if flags >= 0 {
-                        unsafe {
-                            libc::fcntl(fd.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK);
-                        }
-                    }
-                    self.pipes.insert(fd.as_raw_fd(), (fd, tx));
-                }
-            }
-        }
-        // Drain the wakeup pipe so POLLIN clears (level-triggered).
-        if let Some(fd) = &self.ctrl_wake {
+        // Drain the wakeup pipe FIRST so POLLIN clears (level-triggered) BEFORE
+        // draining the queue. `LoopControl::send` enqueues first and pokes the
+        // wake pipe second, so draining in the reverse order guarantees a
+        // concurrent send either shows up in the queue below or leaves a fresh
+        // wake byte for the next poll — never a lost wakeup.
+        if !self.ctrl_closed
+            && let Some(fd) = &self.ctrl_wake
+        {
             let mut buf = [0u8; 64];
             loop {
                 let n = unsafe {
@@ -740,11 +818,55 @@ impl Hypervisor {
                         buf.len(),
                     )
                 };
-                if n <= 0 {
-                    break;
+                if n > 0 {
+                    continue;
+                }
+                if n < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                break;
+            }
+        }
+
+        let pending: Vec<LoopMsg> = {
+            let Some(queue) = &self.ctrl_queue else {
+                return;
+            };
+            let mut guard = queue.lock().unwrap_or_else(|e| e.into_inner());
+            match guard.as_mut() {
+                Some(q) => q.drain(..).collect(),
+                None => Vec::new(),
+            }
+        };
+        for msg in pending {
+            self.register_ctrl_msg(msg);
+        }
+    }
+
+    /// Atomically close the control queue, absorb any already-accepted
+    /// `WatchPipe` messages, and flush every registered pipe to EOF.
+    ///
+    /// Called once no traced threads remain (all guest write ends are already
+    /// closed by the kernel before `waitpid` reaps `Exited`, so non-blocking
+    /// reads drain all remaining buffered bytes and hit EOF without blocking).
+    /// Any `LoopControl::send` racing after the lock closes the queue observes
+    /// `None` and falls back to pumping its pipe directly.
+    fn finish_pipes(&mut self) {
+        if let Some(queue) = self.ctrl_queue.take() {
+            let remaining = queue.lock().unwrap_or_else(|e| e.into_inner()).take();
+            if let Some(msgs) = remaining {
+                for msg in msgs {
+                    self.register_ctrl_msg(msg);
                 }
             }
         }
+        self.ctrl_closed = true;
+
+        let fds: Vec<RawFd> = self.pipes.keys().copied().collect();
+        for fd in fds {
+            self.service_pipe(fd);
+        }
+        self.pipes.clear();
     }
 
     /// Forward one pipe's available bytes into its channel; EOF (guest exit),
@@ -767,6 +889,9 @@ impl Hypervisor {
                 let err = io::Error::last_os_error();
                 if err.kind() == io::ErrorKind::WouldBlock {
                     return; // drained; level-triggered re-poll
+                }
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
                 }
                 warn!(fd, error = ?err, "loop pipe read failed");
                 break;
@@ -1089,6 +1214,14 @@ impl Hypervisor {
     }
 }
 
+impl Drop for Hypervisor {
+    fn drop(&mut self) {
+        if self.ctrl_queue.is_some() || !self.pipes.is_empty() {
+            self.finish_pipes();
+        }
+    }
+}
+
 /// Process-global SIGCHLD wakeup (Phase 9): every ptrace stop or exit of a
 /// traced child delivers SIGCHLD to the tracer. Our handler writes one byte
 /// into a pipe; every multiplexed hypervisor loop polls the read end, so
@@ -1179,9 +1312,13 @@ fn drain_wake_pipe() {
                     buf.len(),
                 )
             };
-            if n <= 0 {
-                break;
+            if n > 0 {
+                continue;
             }
+            if n < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            break;
         }
     }
 }
@@ -1243,8 +1380,9 @@ mod tests {
             threads: HashMap::new(),
             pending_children: HashSet::new(),
             wake_read: Some(read),
-            ctrl_rx: None,
+            ctrl_queue: None,
             ctrl_wake: None,
+            ctrl_closed: true,
             pipes: HashMap::new(),
         };
 
@@ -1270,12 +1408,183 @@ mod tests {
             threads: HashMap::new(),
             pending_children: HashSet::new(),
             wake_read: None,
-            ctrl_rx: None,
+            ctrl_queue: None,
             ctrl_wake: None,
+            ctrl_closed: true,
             pipes: HashMap::new(),
         };
 
         assert!(hyp.pump_async().await.unwrap());
+    }
+
+    fn make_test_pipe_with_payload(payload: &[u8]) -> OwnedFd {
+        let mut fds = [0; 2];
+        assert_eq!(unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) }, 0);
+        let read = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+        let write = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+        let n = unsafe {
+            libc::write(
+                write.as_raw_fd(),
+                payload.as_ptr() as *const libc::c_void,
+                payload.len(),
+            )
+        };
+        assert_eq!(n, payload.len() as isize);
+        drop(write);
+        read
+    }
+
+    fn drain_rx(rx: mpsc::Receiver<Vec<u8>>) -> Vec<u8> {
+        let mut out = Vec::new();
+        while let Ok(chunk) = rx.recv() {
+            out.extend_from_slice(&chunk);
+        }
+        out
+    }
+
+    #[test]
+    fn test_pump_drains_registered_and_queued_pipes_on_exit() {
+        let (control, ctrl_queue, ctrl_wake) = LoopControl::channel().unwrap();
+
+        // Pipe 1: already registered in `hyp.pipes`, with unread data.
+        let fd_reg = make_test_pipe_with_payload(b"already-registered\n");
+        let (tx_reg, rx_reg) = mpsc::channel();
+        let mut hyp = Hypervisor {
+            roots: Vec::new(),
+            root_index: HashMap::new(),
+            root_by_stats: HashMap::new(),
+            threads: HashMap::new(),
+            pending_children: HashSet::new(),
+            wake_read: None,
+            ctrl_queue: Some(ctrl_queue),
+            ctrl_wake: Some(ctrl_wake),
+            ctrl_closed: false,
+            pipes: HashMap::new(),
+        };
+        hyp.register_ctrl_msg(LoopMsg::WatchPipe {
+            fd: fd_reg,
+            tx: tx_reg,
+        });
+
+        // Pipe 2: enqueued via LoopControl just before the loop exits (never
+        // polled yet).
+        let fd_queued = make_test_pipe_with_payload(b"still-queued\n");
+        let (tx_queued, rx_queued) = mpsc::channel();
+        assert!(
+            control
+                .send(LoopMsg::WatchPipe {
+                    fd: fd_queued,
+                    tx: tx_queued,
+                })
+                .is_ok()
+        );
+
+        // `pump` observes no threads left: it must atomically close the queue,
+        // absorb Pipe 2, and flush both Pipe 1 and Pipe 2 to EOF.
+        assert!(hyp.pump(Some(std::time::Duration::ZERO)).unwrap());
+        assert_eq!(drain_rx(rx_reg), b"already-registered\n");
+        assert_eq!(drain_rx(rx_queued), b"still-queued\n");
+
+        // Pipe 3: sent AFTER loop exit — must be rejected so `pump_or_register`
+        // falls back to pumping it directly without dropping any bytes.
+        let fd_late = make_test_pipe_with_payload(b"after-close\n");
+        let (tx_late, _rx_late) = mpsc::channel();
+        let returned_fd = match control.send(LoopMsg::WatchPipe {
+            fd: fd_late,
+            tx: tx_late,
+        }) {
+            Err(LoopMsg::WatchPipe { fd, .. }) => fd,
+            Ok(()) => panic!("control.send must reject registrations after pump() completes"),
+        };
+        let mut buf = Vec::new();
+        std::io::Read::read_to_end(&mut std::fs::File::from(returned_fd), &mut buf).unwrap();
+        assert_eq!(buf, b"after-close\n");
+    }
+
+    #[test]
+    fn test_drain_ctrl_clears_wake_and_absorbs_messages() {
+        let (control, ctrl_queue, ctrl_wake) = LoopControl::channel().unwrap();
+        let mut hyp = Hypervisor {
+            roots: Vec::new(),
+            root_index: HashMap::new(),
+            root_by_stats: HashMap::new(),
+            threads: HashMap::new(),
+            pending_children: HashSet::new(),
+            wake_read: None,
+            ctrl_queue: Some(ctrl_queue),
+            ctrl_wake: Some(ctrl_wake),
+            ctrl_closed: false,
+            pipes: HashMap::new(),
+        };
+
+        let fd1 = make_test_pipe_with_payload(b"one\n");
+        let (tx1, rx1) = mpsc::channel();
+        assert!(
+            control
+                .send(LoopMsg::WatchPipe { fd: fd1, tx: tx1 })
+                .is_ok()
+        );
+        hyp.drain_ctrl();
+        assert_eq!(hyp.pipes.len(), 1);
+
+        // Wake pipe should be empty after drain_ctrl.
+        let mut pfd = libc::pollfd {
+            fd: hyp.ctrl_wake.as_ref().unwrap().as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        assert_eq!(unsafe { libc::poll(&mut pfd, 1, 0) }, 0);
+
+        // A second send re-arms ctrl_wake and is absorbed on the next drain_ctrl.
+        let fd2 = make_test_pipe_with_payload(b"two\n");
+        let (tx2, rx2) = mpsc::channel();
+        assert!(
+            control
+                .send(LoopMsg::WatchPipe { fd: fd2, tx: tx2 })
+                .is_ok()
+        );
+        assert_eq!(unsafe { libc::poll(&mut pfd, 1, 0) }, 1);
+        hyp.drain_ctrl();
+        assert_eq!(hyp.pipes.len(), 2);
+
+        // Dropping the hypervisor flushes all registered pipes cleanly.
+        drop(hyp);
+        assert_eq!(drain_rx(rx1), b"one\n");
+        assert_eq!(drain_rx(rx2), b"two\n");
+    }
+
+    #[test]
+    fn test_hypervisor_drop_closes_ctrl_queue_and_flushes_pipes() {
+        let (control, ctrl_queue, ctrl_wake) = LoopControl::channel().unwrap();
+        let hyp = Hypervisor {
+            roots: Vec::new(),
+            root_index: HashMap::new(),
+            root_by_stats: HashMap::new(),
+            threads: HashMap::new(),
+            pending_children: HashSet::new(),
+            wake_read: None,
+            ctrl_queue: Some(ctrl_queue),
+            ctrl_wake: Some(ctrl_wake),
+            ctrl_closed: false,
+            pipes: HashMap::new(),
+        };
+
+        let fd = make_test_pipe_with_payload(b"on-drop\n");
+        let (tx, rx) = mpsc::channel();
+        assert!(control.send(LoopMsg::WatchPipe { fd, tx }).is_ok());
+
+        // Drop without calling `pump()` (e.g. early error path): accepted
+        // message is still flushed and future sends are rejected.
+        drop(hyp);
+        assert_eq!(drain_rx(rx), b"on-drop\n");
+
+        let fd2 = make_test_pipe_with_payload(b"rejected\n");
+        let (tx2, _rx2) = mpsc::channel();
+        assert!(
+            control
+                .send(LoopMsg::WatchPipe { fd: fd2, tx: tx2 })
+                .is_err()
+        );
     }
 
     /// Tests that PathRewrite correctly records virtualization state.
