@@ -151,22 +151,42 @@ All crates use edition 2024; the Rust version is pinned in `rust-toolchain.toml`
 
 **Add VFS op**: Variant in `FsOp` → implement in relevant handler → consider CoW semantics.
 
+## Testing Methodology & Quality Invariants
+
+Every modification, bug fix, or feature must expand the automated test suite under a strict test-first methodology using a dual-tier testing strategy:
+
+1. **Primary reproducing / specification E2E test**:
+   - For end-to-end features, syscall/VFS/CoW behaviors, hypervisor lifecycle changes, or defect reproductions, author a realistic integration test in `tests/e2e_*.rs` using Gauntlet (`gauntlet_test`, `scout`, or in-guest closures) so the full tracer is exercised across mount modes, library/binary backends, Alpine, and seccomp-on/off variants.
+2. **Complementary unit tests for remaining branches**:
+   - Author inline `#[cfg(test)] mod tests` unit tests *strictly to cover code branches, match arms, and boundary edge cases* that are not naturally exercised by the E2E integration test (e.g. isolated error paths, internal state-machine transitions, boundary clamping, malformed inputs).
+   - Avoid duplicate unit tests that merely re-assert behaviors already thoroughly guarded by the E2E integration test.
+3. **Confirm initial failure**:
+   - Run the new test(s) before changing production code and verify that the failure mode accurately identifies the missing capability or defect (failing for the expected reason, not an unrelated harness or setup issue).
+4. **Implement the minimal, correct, well-designed solution**:
+   - Make the minimal, correct, well-designed changes that maintain and/or improve the existing design while adhering to kernel fidelity (see [DEV_GUIDELINES.md](DEV_GUIDELINES.md)).
+5. **Exhaustive branch coverage**:
+   - The primary E2E integration test and complementary unit tests combined must achieve 100% branch coverage across all new and altered code paths.
+6. **Keep tests fast and focused**:
+   - Keep individual unit tests fast; tag long-running stress or external-dependency tests with `#[ignore = "..."]` where appropriate.
+
 ## Build & Test
 
-See [DEV_WORKFLOW.md](DEV_WORKFLOW.md) for scripts/check-all-the-things flags, manual test commands, and the Android e2e testing guide.
+See [DEV_WORKFLOW.md](DEV_WORKFLOW.md) for `scripts/check-all-the-things` flags, manual test commands, and the Android e2e testing guide.
 
 ```bash
 ./scripts/check-all-the-things              # fast: fmt + check + build + unit tests
 ./scripts/check-all-the-things --pre-commit # thorough: + clippy + integration tests
-cargo test test_cow_workflow -- --nocapture          # single test
+cargo test test_cow_workflow -- --nocapture # single test
 
-cargo fmt --all -- --check
+cargo +nightly fmt --all -- --check
 ```
 
-When you're finished with a task, do a cleanup & code review sweep of the entire change set, then add missing unit & e2e tests motivated by the change set, then run `scripts/check-all-the-things --pre-commit`.
+### Standard Development Workflow
 
-While working on a task, run `scripts/check-all-the-things` for fast validation feedback.
-
-When running the validation scripts, prefer not to mask the output or pipe the output into head/tail/etc. — it's easier to see what's going on. The scripts are written to be low-output, high signal.
+1. **Failing tests**: Author the reproducing/specification E2E test plus any complementary unit tests for uncovered branches, and confirm they fail for the expected reason.
+2. **Implementation**: Make the minimal, correct, well-designed changes that maintain and/or improve the existing design; iterate quickly using `./scripts/check-all-the-things` for fast validation feedback.
+3. **Review, cleanup & coverage sweep**: When finished with a task, perform a code review and cleanup sweep of the entire change set, perform any refactorings motivated by the changes so code quality does not deteriorate, sync the nearest `AGENTS.md`, and add any missing branch tests.
+4. **Pre-commit verification gate**: Run `./scripts/check-all-the-things --pre-commit` (zero warnings across all targets). Prefer not to mask or pipe validation script output into `head`/`tail`/etc. — the scripts are written to be low-output, high signal.
+5. **Sign-off**: Present the change summary and verification results, and pause for review before committing (never commit without explicit instruction).
 
 CI: clippy/fmt across 4 targets. Unit tests on x86_64-gnu, x86_64-musl, aarch64-musl (QEMU). Android compiles only.

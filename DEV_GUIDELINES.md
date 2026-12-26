@@ -68,11 +68,8 @@ and Android e2e testing guide.
 
 ### Coverage Requirements
 
-**All new and changed code must achieve 100% branch coverage at the unit level.**
-Unit tests are inline `#[cfg(test)] mod tests` in the same file as the code they test.
-Every match arm, every `if`/`else` branch, every early-return path, and every error
-path in the new code must be exercised. Tools like `cargo tarpaulin` or `llvm-cov`
-should be run to verify before marking a phase complete.
+**The primary E2E integration test and complementary unit tests combined must achieve 100% branch coverage across all new and altered code paths** (see [AGENTS.md](AGENTS.md) for the test-first dual-tier methodology).
+Unit tests are inline `#[cfg(test)] mod tests` in the same file as the code they test, written specifically to cover branches, match arms, early returns, and error paths not already exercised by the E2E integration test — avoiding duplicate unit tests that merely re-assert behaviors thoroughly guarded by E2E tests. Tools like `cargo tarpaulin` or `llvm-cov` can be run to verify before marking a phase complete.
 
 ### Test Pyramid
 
