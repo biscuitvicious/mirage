@@ -1,24 +1,34 @@
 use std::{
     ffi::{OsStr, OsString},
+    io::{Seek, SeekFrom, Write},
     ops::ControlFlow,
     os::unix::ffi::{OsStrExt, OsStringExt},
+    path::Path,
 };
 
 use anyhow::{Result, bail};
 use nix::errno::Errno;
+use tempfile::NamedTempFile;
 use tracing::{debug, info, trace};
-use unicat::ffi::TryToCRope;
+use unicat::ffi::{CStringResultExt, TryToCRope};
 
 use crate::{
     config::MAX_UTS_NAME_LEN,
-    registry::generated::Sysnr,
+    registry::{SyscallDef, generated::Sysnr},
     tracee::{
         SyscallResult,
         registers::{EntryStop, ExitStop},
     },
 };
 
-use crate::tracer::{thread::TracedThread, work_state::CurrentSyscall};
+use crate::tracer::{
+    process_env::UtsField,
+    thread::TracedThread,
+    work_state::{CurrentSyscall, PendingProcUtsOpen},
+};
+
+/// Linux kernel `NGROUPS_MAX` (`include/uapi/linux/limits.h`).
+const NGROUPS_MAX: usize = 65536;
 
 /// `__NEW_UTS_LEN + 1`: the byte width of every `struct utsname` string field
 /// (`sysname`, `nodename`, `release`, …), NUL terminator included.
@@ -82,9 +92,9 @@ pub fn getresuid_entry(thread: &mut TracedThread, syscall: &mut CurrentSyscall) 
 
     let [ruid_ptr, euid_ptr, suid_ptr] = [syscall.args[0], syscall.args[1], syscall.args[2]];
     if super::try_guest_entry(thread, syscall, |mem| {
-        mem.write_word(ruid_ptr, ruid as u64)?;
-        mem.write_word(euid_ptr, euid as u64)?;
-        mem.write_word(suid_ptr, suid as u64)
+        mem.write_bytes(ruid_ptr, &ruid.to_ne_bytes())?;
+        mem.write_bytes(euid_ptr, &euid.to_ne_bytes())?;
+        mem.write_bytes(suid_ptr, &suid.to_ne_bytes())
     })?
     .is_none()
     {
@@ -106,9 +116,9 @@ pub fn getresgid_entry(thread: &mut TracedThread, syscall: &mut CurrentSyscall) 
 
     let [rgid_ptr, egid_ptr, sgid_ptr] = [syscall.args[0], syscall.args[1], syscall.args[2]];
     if super::try_guest_entry(thread, syscall, |mem| {
-        mem.write_word(rgid_ptr, rgid as u64)?;
-        mem.write_word(egid_ptr, egid as u64)?;
-        mem.write_word(sgid_ptr, sgid as u64)
+        mem.write_bytes(rgid_ptr, &rgid.to_ne_bytes())?;
+        mem.write_bytes(egid_ptr, &egid.to_ne_bytes())?;
+        mem.write_bytes(sgid_ptr, &sgid.to_ne_bytes())
     })?
     .is_none()
     {
@@ -123,89 +133,93 @@ pub fn getresgid_entry(thread: &mut TracedThread, syscall: &mut CurrentSyscall) 
 
 /// Intercept getgroups and return the virtual group list.
 ///
-/// Behavior:
-/// - `count == 0`: return the number of groups without writing
-/// - `count >= len`: write all groups, return count written
-/// - `count < len`: return -1 with EINVAL (Linux behavior for small buffer)
+/// Mirrors Linux `kernel/groups.c`:
+/// - `size < 0`: return `-EINVAL`
+/// - `size == 0`: return the number of groups without touching `list`
+/// - `size < len`: return `-EINVAL`
+/// - `len > 0 && list == NULL`: return `-EFAULT`
+/// - otherwise: write exact 4-byte `gid_t` values and return `len`
 pub fn getgroups_entry(thread: &mut TracedThread, syscall: &mut CurrentSyscall) -> Result<()> {
-    let count = syscall.args[0] as usize;
+    let size = syscall.args[0] as i32;
     let buf_ptr = syscall.args[1];
 
-    let group_count = thread.env.lock().virtual_identity.groups.len();
-
-    if count == 0 {
-        let regs = thread.tracee.registers.load::<EntryStop>()?;
-        syscall.suppress(Ok(group_count as u64), &regs)?;
-        trace!(count = group_count, "getgroups(0) -> count");
-        return Ok(());
+    if size < 0 {
+        return suppress_entry(thread, syscall, Err(Errno::EINVAL));
     }
 
-    if count < group_count {
-        let regs = thread.tracee.registers.load::<EntryStop>()?;
-        syscall.suppress(Err(Errno::EINVAL), &regs)?;
+    let groups = thread.env.lock().virtual_identity.groups.clone();
+    let group_count = groups.len();
+
+    if size == 0 {
+        trace!(count = group_count, "getgroups(0) -> count");
+        return suppress_entry(thread, syscall, Ok(group_count as u64));
+    }
+
+    if (size as usize) < group_count {
         trace!(
-            requested = count,
+            requested = size,
             actual = group_count,
             "getgroups buffer too small"
         );
-        return Ok(());
+        return suppress_entry(thread, syscall, Err(Errno::EINVAL));
     }
 
-    if buf_ptr != 0 {
-        let write_res: nix::Result<()> = {
-            let env = thread.env.lock();
-            let mem = &thread.tracee.memory;
-            env.virtual_identity
-                .groups
-                .iter()
-                .enumerate()
-                .try_for_each(|(i, &gid)| {
-                    mem.write_word(
-                        buf_ptr + (i * std::mem::size_of::<u32>()) as u64,
-                        gid as u64,
-                    )
-                })
-        };
-        match write_res {
-            Ok(()) => {}
-            Err(Errno::EFAULT) => {
-                debug!(
-                    syscall = %syscall.nr,
-                    buf_ptr = %util::fmt::Hex(buf_ptr),
-                    "Guest groups buffer fault at entry, suppressing syscall with EFAULT"
-                );
-                super::suppress(thread, syscall, Err(Errno::EFAULT))?;
-                return Ok(());
-            }
-            Err(e) => return Err(e.into()),
+    if group_count > 0 {
+        if buf_ptr == 0 {
+            return suppress_entry(thread, syscall, Err(Errno::EFAULT));
+        }
+        let mut raw = Vec::with_capacity(group_count * std::mem::size_of::<u32>());
+        for gid in &groups {
+            raw.extend_from_slice(&gid.to_ne_bytes());
+        }
+        if super::try_guest_entry(thread, syscall, |mem| mem.write_bytes(buf_ptr, &raw))?.is_none()
+        {
+            return Ok(());
         }
     }
 
-    let regs = thread.tracee.registers.load::<EntryStop>()?;
-    syscall.suppress(Ok(group_count as u64), &regs)?;
     trace!(count = group_count, "Injected virtual getgroups");
-    Ok(())
+    suppress_entry(thread, syscall, Ok(group_count as u64))
 }
 
 /// Intercept setgroups and update the virtual group list.
 ///
-/// We accept the call (return 0) but only update our virtual identity state,
-/// not the host kernel. This is consistent with the virtualization convenience
-/// philosophy: programs that try to drop privileges should succeed.
+/// Mirrors Linux `kernel/groups.c`:
+/// 1. Requires virtual `euid == 0` (`CAP_SETGID`), else `-EPERM`.
+/// 2. Rejects `size < 0` or `size > NGROUPS_MAX` (`65536`) with `-EINVAL`.
+/// 3. For `size > 0`, reads exact `4 * size` bytes (`gid_t`), returning `-EFAULT` on NULL or
+///    unreadable/partial guest memory.
 pub fn setgroups_entry(thread: &mut TracedThread, syscall: &mut CurrentSyscall) -> Result<()> {
-    let count = syscall.args[0] as usize;
+    if thread.env.lock().virtual_identity.euid != 0 {
+        return suppress_entry(thread, syscall, Err(Errno::EPERM));
+    }
+
+    let size = syscall.args[0] as i32;
     let list_ptr = syscall.args[1];
 
-    let new_groups = if count == 0 || list_ptr == 0 {
+    if size < 0 || (size as usize) > NGROUPS_MAX {
+        return suppress_entry(thread, syscall, Err(Errno::EINVAL));
+    }
+    let count = size as usize;
+
+    let new_groups = if count == 0 {
         Vec::new()
     } else {
+        if list_ptr == 0 {
+            return suppress_entry(thread, syscall, Err(Errno::EFAULT));
+        }
+        let byte_len = count * std::mem::size_of::<u32>();
         let Some(groups) = super::try_guest_entry(thread, syscall, |mem| {
-            let mut groups = Vec::with_capacity(count);
-            for i in 0..count {
-                let gid = mem.read_word(list_ptr + (i * std::mem::size_of::<u32>()) as u64)?;
-                groups.push(gid as u32);
+            let bytes = mem.read_bytes(list_ptr, byte_len)?;
+            if bytes.len() != byte_len {
+                return Err(Errno::EFAULT);
             }
-            Ok(groups)
+            Ok(bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|c| u32::from_ne_bytes([c[0], c[1], c[2], c[3]]))
+                .collect::<Vec<u32>>())
         })?
         else {
             return Ok(());
@@ -215,111 +229,134 @@ pub fn setgroups_entry(thread: &mut TracedThread, syscall: &mut CurrentSyscall) 
 
     thread.env.lock().virtual_identity.groups = new_groups;
 
-    let regs = thread.tracee.registers.load::<EntryStop>()?;
-    syscall.suppress(Ok(0), &regs)?;
     trace!("Accepted virtual setgroups");
-    Ok(())
+    suppress_entry(thread, syscall, Ok(0))
 }
 
-/// Intercept setfsuid and update the virtual fsuid.
+/// Intercept setfsuid and update the virtual `fsuid`.
 ///
-/// Returns the *old* fsuid (Linux behavior). The new value is stored in
-/// ProcessEnvironment so future getuid/geteuid calls reflect it.
+/// Mirrors Linux `kernel/sys.c` (`__sys_setfsuid`): always returns the previous
+/// `fsuid`; ignores `(uid_t)-1` (query idiom) and unauthorized values without
+/// touching `uid`/`euid`/`ruid`/`suid`.
 pub fn setfsuid_entry(thread: &mut TracedThread, syscall: &mut CurrentSyscall) -> Result<()> {
     let mut env = thread.env.lock();
-    let old_fsuid = env.virtual_identity.uid;
+    let id = &mut env.virtual_identity;
+    let old_fsuid = id.fsuid;
     let new_fsuid = syscall.args[0] as u32;
-    env.virtual_identity.uid = new_fsuid;
-    env.virtual_identity.euid = new_fsuid;
+    if new_fsuid != u32::MAX
+        && (id.euid == 0
+            || new_fsuid == id.ruid
+            || new_fsuid == id.euid
+            || new_fsuid == id.suid
+            || new_fsuid == id.fsuid)
+    {
+        id.fsuid = new_fsuid;
+    }
     drop(env);
 
-    let regs = thread.tracee.registers.load::<EntryStop>()?;
-    syscall.suppress(Ok(old_fsuid as u64), &regs)?;
-    trace!(old_fsuid, new_fsuid, "Accepted virtual setfsuid");
-    Ok(())
+    trace!(old_fsuid, new_fsuid, "Handled virtual setfsuid");
+    suppress_entry(thread, syscall, Ok(old_fsuid as u64))
 }
 
-/// Intercept setfsgid and update the virtual fsgid.
+/// Intercept setfsgid and update the virtual `fsgid`.
+///
+/// Mirrors Linux `kernel/sys.c` (`__sys_setfsgid`): always returns the previous
+/// `fsgid`; ignores `(gid_t)-1` (query idiom) and unauthorized values without
+/// touching `gid`/`egid`/`rgid`/`sgid`.
 pub fn setfsgid_entry(thread: &mut TracedThread, syscall: &mut CurrentSyscall) -> Result<()> {
     let mut env = thread.env.lock();
-    let old_fsgid = env.virtual_identity.gid;
+    let id = &mut env.virtual_identity;
+    let old_fsgid = id.fsgid;
     let new_fsgid = syscall.args[0] as u32;
-    env.virtual_identity.gid = new_fsgid;
-    env.virtual_identity.egid = new_fsgid;
+    if new_fsgid != u32::MAX
+        && (id.euid == 0
+            || new_fsgid == id.rgid
+            || new_fsgid == id.egid
+            || new_fsgid == id.sgid
+            || new_fsgid == id.fsgid)
+    {
+        id.fsgid = new_fsgid;
+    }
     drop(env);
 
-    let regs = thread.tracee.registers.load::<EntryStop>()?;
-    syscall.suppress(Ok(old_fsgid as u64), &regs)?;
-    trace!(old_fsgid, new_fsgid, "Accepted virtual setfsgid");
-    Ok(())
+    trace!(old_fsgid, new_fsgid, "Handled virtual setfsgid");
+    suppress_entry(thread, syscall, Ok(old_fsgid as u64))
 }
 
 /// Intercept setuid and update the virtual user identity.
 pub fn setuid_entry(thread: &mut TracedThread, syscall: &mut CurrentSyscall) -> Result<()> {
     let new_uid = syscall.args[0] as u32;
+    if new_uid == u32::MAX {
+        return suppress_entry(thread, syscall, Err(Errno::EINVAL));
+    }
+
     let mut env = thread.env.lock();
     let id = &mut env.virtual_identity;
 
     let success = if id.euid == 0 {
-        // Privileged (simulated via virtual euid == 0): change real, effective, saved,
-        // and default UIDs
+        // Privileged (simulated via virtual euid == 0): change real, effective,
+        // saved, and filesystem UIDs.
         id.ruid = new_uid;
         id.euid = new_uid;
         id.suid = new_uid;
         id.uid = new_uid;
+        id.fsuid = new_uid;
         true
     } else if new_uid == id.ruid || new_uid == id.suid {
-        // Unprivileged: can only change effective UID to real or saved UID
+        // Unprivileged: Linux changes only euid (and fsuid), never ruid/uid.
         id.euid = new_uid;
-        id.uid = new_uid;
+        id.fsuid = new_uid;
         true
     } else {
         false
     };
+    drop(env);
 
-    let regs = thread.tracee.registers.load::<EntryStop>()?;
     if success {
-        syscall.suppress(Ok(0), &regs)?;
         info!(new_uid, "Accepted virtual setuid");
+        suppress_entry(thread, syscall, Ok(0))
     } else {
-        syscall.suppress(Err(Errno::EPERM), &regs)?;
         info!(new_uid, "Rejected virtual setuid (EPERM)");
+        suppress_entry(thread, syscall, Err(Errno::EPERM))
     }
-    Ok(())
 }
 
 /// Intercept setgid and update the virtual group identity.
 pub fn setgid_entry(thread: &mut TracedThread, syscall: &mut CurrentSyscall) -> Result<()> {
     let new_gid = syscall.args[0] as u32;
+    if new_gid == u32::MAX {
+        return suppress_entry(thread, syscall, Err(Errno::EINVAL));
+    }
+
     let mut env = thread.env.lock();
     let id = &mut env.virtual_identity;
 
     let success = if id.euid == 0 {
-        // Privileged (simulated via virtual euid == 0): change real, effective, saved,
-        // and default GIDs
+        // Privileged (simulated via virtual euid == 0): change real, effective,
+        // saved, and filesystem GIDs.
         id.rgid = new_gid;
         id.egid = new_gid;
         id.sgid = new_gid;
         id.gid = new_gid;
+        id.fsgid = new_gid;
         true
     } else if new_gid == id.rgid || new_gid == id.sgid {
-        // Unprivileged: can only change effective GID to real or saved GID
+        // Unprivileged: Linux changes only egid (and fsgid), never rgid/gid.
         id.egid = new_gid;
-        id.gid = new_gid;
+        id.fsgid = new_gid;
         true
     } else {
         false
     };
+    drop(env);
 
-    let regs = thread.tracee.registers.load::<EntryStop>()?;
     if success {
-        syscall.suppress(Ok(0), &regs)?;
         info!(new_gid, "Accepted virtual setgid");
+        suppress_entry(thread, syscall, Ok(0))
     } else {
-        syscall.suppress(Err(Errno::EPERM), &regs)?;
         info!(new_gid, "Rejected virtual setgid (EPERM)");
+        suppress_entry(thread, syscall, Err(Errno::EPERM))
     }
-    Ok(())
 }
 
 /// Intercept `uname` and rewrite the virtualized UTS fields: `nodename`
@@ -341,7 +378,8 @@ pub fn uname_utsname_rewrite(thread: &mut TracedThread, syscall: &CurrentSyscall
 
     let (hostname, domainname) = {
         let env = thread.env.lock();
-        (env.hostname.clone(), env.domainname.clone())
+        let mut uts = env.uts.lock();
+        uts.uts_snapshot()
     };
 
     if write_uts_field(
@@ -368,8 +406,8 @@ pub fn uname_utsname_rewrite(thread: &mut TracedThread, syscall: &CurrentSyscall
     Ok(())
 }
 
-/// Write `value` + NUL into one `utsname` string field, leaving the rest of
-/// the field as the kernel wrote it.
+/// Write `value` zero-padded to the full 65-byte `utsname` string field,
+/// matching Linux `kernel/sys.c` (no trailing host bytes remain after the NUL).
 fn write_uts_field(
     thread: &mut TracedThread,
     syscall: &CurrentSyscall,
@@ -380,7 +418,8 @@ fn write_uts_field(
     // A `utsname` field holds 65 bytes *including* the NUL terminator. If the
     // virtual name ever outgrows that budget, bail instead of spilling into the
     // next field.
-    let len = value.as_bytes().len();
+    let bytes = value.as_bytes();
+    let len = bytes.len();
     if len > MAX_UTS_NAME_LEN {
         bail!(
             "UNAME: virtual UTS name ('{}', len {}) exceeds the {MAX_UTS_NAME_LEN}-byte utsname field budget",
@@ -389,32 +428,125 @@ fn write_uts_field(
         );
     }
 
-    let addr = buf_addr + offset as u64;
-
-    // The value is validated where it enters tracer state (CLI parser,
-    // `Mirage` setters, `Bootstrap::new`); a NUL byte here is an unreachable
-    // invariant violation, so bail cleanly rather than panicking.
-    let Ok(c_value) = value.try_to_crope() else {
+    if bytes.contains(&0) {
         bail!(
             "UNAME: virtual UTS name ('{}') contains an interior NUL byte",
             value.to_string_lossy(),
         );
-    };
+    }
 
-    // `CRope` carries its trailing NUL terminator; the field's remaining bytes
-    // are left as the kernel wrote them.
-    if super::try_guest_exit(thread, syscall, |mem| mem.write_rope(addr, c_value))?.is_none() {
+    let addr = buf_addr + offset as u64;
+    let mut field = [0u8; UTS_FIELD_LEN];
+    field[..len].copy_from_slice(bytes);
+
+    if super::try_guest_exit(thread, syscall, |mem| mem.write_bytes(addr, &field))?.is_none() {
         return Ok(ControlFlow::Break(()));
     }
 
     Ok(ControlFlow::Continue(()))
 }
 
-/// Which `utsname` field a `set*name` syscall targets.
-#[derive(Clone, Copy, Debug)]
-enum UtsField {
-    Hostname,
-    Domainname,
+/// Virtualize `open`/`openat`/`openat2`/`creat` targeting
+/// `/proc/sys/kernel/hostname` or `/proc/sys/kernel/domainname` via a temporary
+/// backing file so reads reflect virtual UTS state and virtual-root writes
+/// update the shared UTS namespace (even before `close(fd)`).
+pub(super) fn try_proc_uts_open_entry(
+    thread: &mut TracedThread,
+    syscall: &mut CurrentSyscall,
+    guest_path: &Path,
+    path_idx: usize,
+    def: &SyscallDef,
+) -> Result<ControlFlow<()>> {
+    let field = if guest_path == Path::new("/proc/sys/kernel/hostname") {
+        UtsField::Hostname
+    } else if guest_path == Path::new("/proc/sys/kernel/domainname") {
+        UtsField::Domainname
+    } else {
+        return Ok(ControlFlow::Continue(()));
+    };
+
+    // Determine open flags across open / openat / openat2 / creat.
+    let flags = if syscall.nr == Sysnr::creat {
+        (libc::O_CREAT | libc::O_WRONLY | libc::O_TRUNC) as u64
+    } else if let Some((idx, _)) = def.flags_arg_find("open_flags") {
+        syscall.args[idx]
+    } else if let Some((idx, _)) = def.struct_arg_find("open_how") {
+        let how_ptr = syscall.args[idx];
+        let Some(f) = super::try_guest_entry(thread, syscall, |mem| mem.read_word(how_ptr))? else {
+            return Ok(ControlFlow::Break(()));
+        };
+        f
+    } else {
+        0
+    };
+
+    let is_opath = (flags & libc::O_PATH as u64) != 0;
+    let accmode = (flags as i32) & libc::O_ACCMODE;
+    let is_trunc = (flags & libc::O_TRUNC as u64) != 0;
+    let is_write = !is_opath && (accmode == libc::O_WRONLY || accmode == libc::O_RDWR || is_trunc);
+
+    if is_write && thread.env.lock().virtual_identity.euid != 0 {
+        debug!(
+            ?guest_path,
+            "Rejecting non-root write open on /proc UTS file"
+        );
+        suppress_entry(thread, syscall, Err(Errno::EACCES))?;
+        return Ok(ControlFlow::Break(()));
+    }
+
+    let (hostname, domainname) = {
+        let env = thread.env.lock();
+        let mut uts = env.uts.lock();
+        uts.uts_snapshot()
+    };
+
+    // When `domainname` is unset (`None`), read-only opens pass through to the
+    // real `/proc/sys/kernel/domainname` so they agree with `uname(2)`.
+    if !is_write && field == UtsField::Domainname && domainname.is_none() {
+        return Ok(ControlFlow::Continue(()));
+    }
+
+    let initial_bytes = if is_write && (accmode == libc::O_WRONLY || is_trunc) {
+        Vec::new()
+    } else {
+        let raw: &[u8] = match field {
+            UtsField::Hostname => hostname.as_bytes(),
+            UtsField::Domainname => domainname.as_deref().map_or(b"(none)", OsStr::as_bytes),
+        };
+        let mut content = Vec::with_capacity(raw.len() + 1);
+        content.extend_from_slice(raw);
+        content.push(b'\n');
+        content
+    };
+
+    let mut temp_file = NamedTempFile::new()?;
+    if !initial_bytes.is_empty() {
+        temp_file.write_all(&initial_bytes)?;
+        temp_file.flush()?;
+        temp_file.as_file_mut().seek(SeekFrom::Start(0))?;
+    }
+
+    let crope = temp_file.path().try_to_crope().nix()?;
+    let allocation = super::scratch::allocate_scratch_memory(thread, syscall, crope.len())?;
+    thread.tracee.memory.write_rope(&allocation, crope)?;
+
+    let regs = thread.tracee.registers.load::<EntryStop>()?;
+    regs.with(|r| r.syscall.args[path_idx] = *allocation)?;
+
+    syscall.tracked.open_guest_path = Some(guest_path.to_path_buf());
+    syscall.tracked.is_write = is_write;
+    thread.work.pending_uts_open = Some(PendingProcUtsOpen {
+        field,
+        temp_file,
+        is_write,
+        initial_bytes,
+    });
+
+    debug!(
+        ?guest_path,
+        is_write, "Redirected /proc UTS open to temporary backing file"
+    );
+    Ok(ControlFlow::Break(()))
 }
 
 /// Intercept `sethostname` and record the name virtually.
@@ -475,10 +607,11 @@ fn set_uts_name(
     );
 
     {
-        let mut env = thread.env.lock();
+        let env = thread.env.lock();
+        let mut uts = env.uts.lock();
         match field {
-            UtsField::Hostname => env.hostname = name,
-            UtsField::Domainname => env.domainname = Some(name),
+            UtsField::Hostname => uts.set_hostname(name),
+            UtsField::Domainname => uts.set_domainname(name),
         }
     }
 
@@ -536,6 +669,7 @@ pub fn setresuid_entry(thread: &mut TracedThread, syscall: &mut CurrentSyscall) 
         if suid_arg != -1 {
             id.suid = suid_arg as u32;
         }
+        id.fsuid = id.euid;
         syscall.suppress(Ok(0), &regs)?;
         trace!(ruid_arg, euid_arg, suid_arg, "Accepted virtual setresuid");
     } else {
@@ -588,6 +722,7 @@ pub fn setresgid_entry(thread: &mut TracedThread, syscall: &mut CurrentSyscall) 
         if sgid_arg != -1 {
             id.sgid = sgid_arg as u32;
         }
+        id.fsgid = id.egid;
         syscall.suppress(Ok(0), &regs)?;
         trace!(rgid_arg, egid_arg, sgid_arg, "Accepted virtual setresgid");
     } else {
@@ -645,6 +780,7 @@ pub fn setreuid_entry(thread: &mut TracedThread, syscall: &mut CurrentSyscall) -
         if changed_ruid || (euid_arg != -1 && euid_arg as u32 != prev_ruid) {
             id.suid = id.euid;
         }
+        id.fsuid = id.euid;
 
         syscall.suppress(Ok(0), &regs)?;
         trace!(ruid_arg, euid_arg, "Accepted virtual setreuid");
@@ -700,6 +836,7 @@ pub fn setregid_entry(thread: &mut TracedThread, syscall: &mut CurrentSyscall) -
         if changed_rgid || (egid_arg != -1 && egid_arg as u32 != prev_rgid) {
             id.sgid = id.egid;
         }
+        id.fsgid = id.egid;
 
         syscall.suppress(Ok(0), &regs)?;
         trace!(rgid_arg, egid_arg, "Accepted virtual setregid");

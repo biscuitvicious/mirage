@@ -4,7 +4,7 @@ use std::{
     path::PathBuf,
 };
 
-use tempfile::TempPath;
+use tempfile::{NamedTempFile, TempPath};
 use tracing::{Level, instrument};
 
 use linux::signal::Signal;
@@ -17,7 +17,18 @@ use crate::tracee::{
     syscall_info::{ProgramState, Syscall},
 };
 
-use super::memory::scratch::ScratchAllocation;
+use super::{memory::scratch::ScratchAllocation, process_env::UtsField};
+
+/// Temporary backing file held across an `open*` syscall targeting
+/// `/proc/sys/kernel/{hostname,domainname}` until the exit stop unlinks the
+/// path and (for writable opens) hands the `File` handle to `UtsState`.
+#[derive(Debug)]
+pub struct PendingProcUtsOpen {
+    pub field: UtsField,
+    pub temp_file: NamedTempFile,
+    pub is_write: bool,
+    pub initial_bytes: Vec<u8>,
+}
 
 /// Per-thread working state for the hypervisor's event loop.
 ///
@@ -46,6 +57,10 @@ pub struct WorkState {
     /// own PTRACE_EVENT_STOP independently, and resume decisions must be based
     /// on what this specific thread has experienced.
     pub in_group_stop: bool,
+
+    /// Temporary backing file for an in-flight `open*` of
+    /// `/proc/sys/kernel/{hostname,domainname}`, consumed in `open::track_exit`.
+    pub pending_uts_open: Option<PendingProcUtsOpen>,
 
     pub pending: PendingWorkState,
 }

@@ -998,6 +998,9 @@ impl Hypervisor {
                     .vfs
                     .lock()
                     .close_readdir_sessions_for_tgid(thread.tgid);
+                if !self.threads.values().any(|t| t.tgid == thread.tgid) {
+                    thread.env.lock().uts.lock().close_pending_tgid(thread.tgid);
+                }
             }
             Err(e) => {
                 // CRITICAL: The process is currently ptrace-stopped. A SIGKILL

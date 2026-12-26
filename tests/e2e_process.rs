@@ -1081,8 +1081,8 @@ fn test_uname_nodename_field_terminated(#[case] gauntlet: Gauntlet) -> Result<()
     assert_eq!(nodename[9], 0, "nodename must be NUL-terminated");
     assert_eq!(
         &nodename[10..],
-        &host[FIELD + 10..2 * FIELD],
-        "the rewrite must stop at the NUL and leave the rest of the field alone"
+        &[0u8; FIELD - 10],
+        "uname nodename must be zero-padded after the NUL (no host tail leakage)"
     );
 
     for (name, range) in [
@@ -1150,12 +1150,22 @@ fn test_uname_utsname_fields_virtualized(#[case] gauntlet: Gauntlet) -> Result<(
     let nodename = &raw[FIELD..2 * FIELD];
     assert_eq!(&nodename[..2], b"bh");
     assert_eq!(nodename[2], 0, "nodename NUL must be written by mirage");
+    assert_eq!(
+        &nodename[3..],
+        &[0u8; FIELD - 3],
+        "nodename tail must be zero-padded (no host tail leakage)"
+    );
 
     let domainname = &raw[5 * FIELD..6 * FIELD];
     assert_eq!(&domainname[..11], b"lab.example");
     assert_eq!(
         domainname[11], 0,
         "domainname NUL must be written by mirage"
+    );
+    assert_eq!(
+        &domainname[12..],
+        &[0u8; FIELD - 12],
+        "domainname tail must be zero-padded (no host tail leakage)"
     );
 
     Ok(())
@@ -1546,7 +1556,10 @@ fn test_set_uts_names_inherited_across_fork(#[case] gauntlet: Gauntlet) -> Resul
 
     let (child_report, parent_after) = probe(())?;
     assert_eq!(child_report, "fork-host|fork.dom=>child-only|fork.dom");
-    assert_eq!(parent_after, "fork-host|fork.dom");
+    assert_eq!(
+        parent_after, "child-only|fork.dom",
+        "fork shares the UTS namespace: parent must observe child's sethostname"
+    );
 
     Ok(())
 }
@@ -4583,5 +4596,541 @@ fn test_af_unix_bind_connect_and_watchers(#[case] gauntlet: Gauntlet) -> Result<
         "upper overlay dir must contain bound socket"
     );
 
+    Ok(())
+}
+
+// ── Step 1 (KERNEL_FIDELITY): identity memory safety, bounds checks, UTS ────
+
+/// `getresuid` and `getresgid` must write exactly 4 bytes (`u32`) per output
+/// pointer, never overflowing into adjacent stack slots or sentinels.
+#[apply(gauntlet_test)]
+fn test_identity_getresuid_getresgid_4byte_writes_no_corruption(
+    #[case] gauntlet: Gauntlet,
+) -> Result<()> {
+    if !gauntlet.is_library() {
+        return Ok(());
+    }
+    let mirage = case_mirage(&gauntlet).uid(1234).gid(5678);
+    let probe = register_guest_entrypoint!(&mirage, |_unused: ()| -> GuestResult<(), String> {
+        const SENTINEL_A: u32 = 0xDEAD_BEEF;
+        const SENTINEL_B: u32 = 0xCAFE_BABE;
+
+        let mut u = [
+            SENTINEL_A,
+            0x1111_1111,
+            0x2222_2222,
+            0x3333_3333,
+            SENTINEL_B,
+        ];
+        let rc = unsafe {
+            libc::syscall(
+                libc::SYS_getresuid,
+                &mut u[1] as *mut u32,
+                &mut u[2] as *mut u32,
+                &mut u[3] as *mut u32,
+            )
+        };
+        if rc != 0 {
+            return Err(format!("getresuid failed: {}", io::Error::last_os_error()));
+        }
+        if u != [SENTINEL_A, 1234, 1234, 1234, SENTINEL_B] {
+            return Err(format!("getresuid corrupted adjacent u32 slots: {u:#x?}"));
+        }
+
+        let mut g = [
+            SENTINEL_A,
+            0x1111_1111,
+            0x2222_2222,
+            0x3333_3333,
+            SENTINEL_B,
+        ];
+        let rc = unsafe {
+            libc::syscall(
+                libc::SYS_getresgid,
+                &mut g[1] as *mut u32,
+                &mut g[2] as *mut u32,
+                &mut g[3] as *mut u32,
+            )
+        };
+        if rc != 0 {
+            return Err(format!("getresgid failed: {}", io::Error::last_os_error()));
+        }
+        if g != [SENTINEL_A, 5678, 5678, 5678, SENTINEL_B] {
+            return Err(format!("getresgid corrupted adjacent u32 slots: {g:#x?}"));
+        }
+        Ok(())
+    });
+    let _: () = probe(())?;
+    Ok(())
+}
+
+/// `getgroups`/`setgroups` must use 4-byte `gid_t` transfers (never reading or
+/// writing past the final element), validate negative/oversized counts and NULL
+/// buffers, and enforce virtual `euid == 0` for `setgroups`.
+#[apply(gauntlet_test)]
+fn test_identity_groups_validation_and_page_boundary(#[case] gauntlet: Gauntlet) -> Result<()> {
+    if !gauntlet.is_library() {
+        return Ok(());
+    }
+
+    // 1. Unprivileged `setgroups` must return EPERM (even with empty list).
+    let unpriv = case_mirage(&gauntlet).uid(1000).gid(1000);
+    let unpriv_probe =
+        register_guest_entrypoint!(&unpriv, |_unused: ()| -> GuestResult<(), String> {
+            let g = [1000u32];
+            let rc = unsafe { libc::syscall(libc::SYS_setgroups, 1usize, g.as_ptr()) };
+            let err = io::Error::last_os_error().raw_os_error().unwrap_or(0);
+            if rc != -1 || err != libc::EPERM {
+                return Err(format!(
+                    "unprivileged setgroups(1): expected (-1, EPERM), got ({rc}, {err})"
+                ));
+            }
+            let rc = unsafe { libc::syscall(libc::SYS_setgroups, 0usize, std::ptr::null::<u32>()) };
+            let err = io::Error::last_os_error().raw_os_error().unwrap_or(0);
+            if rc != -1 || err != libc::EPERM {
+                return Err(format!(
+                    "unprivileged setgroups(0): expected (-1, EPERM), got ({rc}, {err})"
+                ));
+            }
+            Ok(())
+        });
+    let _: () = unpriv_probe(())?;
+
+    // 2. Privileged bounds checks, NULL handling, and exact 4-byte page-boundary transfers.
+    let priv_mirage = case_mirage(&gauntlet).uid(0).gid(0);
+    let priv_probe = register_guest_entrypoint!(
+        &priv_mirage,
+        |_unused: ()| -> GuestResult<(), String> {
+            let last_err = || io::Error::last_os_error().raw_os_error().unwrap_or(0);
+            let mut failures = Vec::new();
+
+            // Allocate two pages: page 0 RW, page 1 PROT_NONE guard page.
+            let pages = unsafe {
+                libc::mmap(
+                    std::ptr::null_mut(),
+                    8192,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                    libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                    -1,
+                    0,
+                )
+            };
+            if pages == libc::MAP_FAILED {
+                return Err(format!("mmap failed: {}", io::Error::last_os_error()));
+            }
+            let guard = unsafe { (pages as *mut u8).add(4096) };
+            if unsafe { libc::mprotect(guard as *mut libc::c_void, 4096, libc::PROT_NONE) } != 0 {
+                unsafe { libc::munmap(pages, 8192) };
+                return Err(format!("mprotect failed: {}", io::Error::last_os_error()));
+            }
+
+            // Place 2 u32 groups ending at the exact last byte of page 0 (0 bytes before guard).
+            let tail_ptr = unsafe { guard.sub(8) as *mut u32 };
+            unsafe {
+                tail_ptr.write(101);
+                tail_ptr.add(1).write(202);
+            }
+
+            // setgroups with exact 4-byte reads must NOT fault on the guard page.
+            let rc = unsafe { libc::syscall(libc::SYS_setgroups, 2usize, tail_ptr) };
+            if rc != 0 {
+                failures.push(format!(
+                    "setgroups at page boundary failed: rc={rc}, err={}",
+                    last_err()
+                ));
+            }
+
+            // getgroups into exact 8-byte tail before guard page must NOT fault or overflow.
+            unsafe {
+                tail_ptr.write(0);
+                tail_ptr.add(1).write(0);
+            }
+            let rc = unsafe { libc::syscall(libc::SYS_getgroups, 2usize, tail_ptr) };
+            let got = unsafe { [tail_ptr.read(), tail_ptr.add(1).read()] };
+            if rc != 2 || got != [101, 202] {
+                failures.push(format!(
+                    "getgroups at page boundary: expected (2, [101, 202]), got ({rc}, {got:?}, err={})",
+                    last_err()
+                ));
+            }
+
+            // getgroups into buffer with trailing sentinel must not touch element [2].
+            let mut buf = [0u32, 0u32, 0xDEAD_BEEF, 0xCAFE_BABE];
+            let rc = unsafe { libc::syscall(libc::SYS_getgroups, 4usize, buf.as_mut_ptr()) };
+            if rc != 2 || buf != [101, 202, 0xDEAD_BEEF, 0xCAFE_BABE] {
+                failures.push(format!(
+                    "getgroups overflowed sentinel: rc={rc}, buf={buf:#x?}"
+                ));
+            }
+
+            // Negative and oversized counts must return EINVAL (never OOM/wrap).
+            for (name, sysnr, count, ptr) in [
+                (
+                    "getgroups(-1)",
+                    libc::SYS_getgroups,
+                    (-1i32) as usize,
+                    buf.as_mut_ptr() as u64,
+                ),
+                (
+                    "setgroups(-1)",
+                    libc::SYS_setgroups,
+                    (-1i32) as usize,
+                    buf.as_ptr() as u64,
+                ),
+                (
+                    "setgroups(65537)",
+                    libc::SYS_setgroups,
+                    65537usize,
+                    buf.as_ptr() as u64,
+                ),
+            ] {
+                let rc = unsafe { libc::syscall(sysnr, count, ptr) };
+                let err = last_err();
+                if rc != -1 || err != libc::EINVAL {
+                    failures.push(format!("{name}: expected (-1, EINVAL), got ({rc}, {err})"));
+                }
+            }
+
+            // NULL buffer with non-zero count must return EFAULT.
+            let rc = unsafe { libc::syscall(libc::SYS_setgroups, 1usize, 0u64) };
+            let err = last_err();
+            if rc != -1 || err != libc::EFAULT {
+                failures.push(format!(
+                    "setgroups(1, NULL): expected (-1, EFAULT), got ({rc}, {err})"
+                ));
+            }
+            let rc = unsafe { libc::syscall(libc::SYS_getgroups, 2usize, 0u64) };
+            let err = last_err();
+            if rc != -1 || err != libc::EFAULT {
+                failures.push(format!(
+                    "getgroups(2, NULL): expected (-1, EFAULT), got ({rc}, {err})"
+                ));
+            }
+
+            unsafe { libc::munmap(pages, 8192) };
+
+            if !failures.is_empty() {
+                return Err(failures.join("\n"));
+            }
+            Ok(())
+        }
+    );
+    let _: () = priv_probe(())?;
+    Ok(())
+}
+
+/// `setfsuid`/`setfsgid` must track `fsuid`/`fsgid` independently from
+/// `uid`/`euid`/`gid`/`egid` (honoring the `setfsuid(-1)` query idiom and
+/// unprivileged restrictions), and `setuid`/`setgid` must reject `-1` with
+/// `EINVAL` and leave `ruid`/`rgid` unchanged on unprivileged `setuid(suid)`.
+#[apply(gauntlet_test)]
+fn test_identity_setfsuid_setfsgid_and_setuid_ruid_invariants(
+    #[case] gauntlet: Gauntlet,
+) -> Result<()> {
+    if !gauntlet.is_library() {
+        return Ok(());
+    }
+    let mirage = case_mirage(&gauntlet).uid(0).gid(0);
+    let probe = register_guest_entrypoint!(&mirage, |_unused: ()| -> GuestResult<(), String> {
+        let last_err = || io::Error::last_os_error().raw_os_error().unwrap_or(0);
+        let mut failures = Vec::new();
+
+        // 1. `setuid(-1)` and `setgid(-1)` must return EINVAL even as root.
+        let rc = unsafe { libc::syscall(libc::SYS_setuid, u32::MAX as u64) };
+        if rc != -1 || last_err() != libc::EINVAL {
+            failures.push(format!(
+                "setuid(-1): expected (-1, EINVAL), got ({rc}, {})",
+                last_err()
+            ));
+        }
+        let rc = unsafe { libc::syscall(libc::SYS_setgid, u32::MAX as u64) };
+        if rc != -1 || last_err() != libc::EINVAL {
+            failures.push(format!(
+                "setgid(-1): expected (-1, EINVAL), got ({rc}, {})",
+                last_err()
+            ));
+        }
+
+        // 2. `setfsuid(-1)` queries without clobbering uid/euid/fsuid.
+        let prev = unsafe { libc::syscall(libc::SYS_setfsuid, u32::MAX as u64) };
+        let uid = unsafe { libc::getuid() };
+        let euid = unsafe { libc::geteuid() };
+        if prev != 0 || uid != 0 || euid != 0 {
+            failures.push(format!(
+                "setfsuid(-1) broke state: prev={prev}, uid={uid}, euid={euid}"
+            ));
+        }
+
+        // 3. Privileged `setfsuid(500)` / `setfsgid(600)` must NOT change uid/euid/gid/egid.
+        let old_fsuid = unsafe { libc::syscall(libc::SYS_setfsuid, 500u64) };
+        let cur_fsuid = unsafe { libc::syscall(libc::SYS_setfsuid, u32::MAX as u64) };
+        let old_fsgid = unsafe { libc::syscall(libc::SYS_setfsgid, 600u64) };
+        let cur_fsgid = unsafe { libc::syscall(libc::SYS_setfsgid, u32::MAX as u64) };
+        if old_fsuid != 0
+            || cur_fsuid != 500
+            || unsafe { libc::getuid() } != 0
+            || unsafe { libc::geteuid() } != 0
+        {
+            failures.push(format!(
+                "setfsuid(500) mismatch: old={old_fsuid}, cur={cur_fsuid}, uid={}, euid={}",
+                unsafe { libc::getuid() },
+                unsafe { libc::geteuid() }
+            ));
+        }
+        if old_fsgid != 0
+            || cur_fsgid != 600
+            || unsafe { libc::getgid() } != 0
+            || unsafe { libc::getegid() } != 0
+        {
+            failures.push(format!(
+                "setfsgid(600) mismatch: old={old_fsgid}, cur={cur_fsgid}, gid={}, egid={}",
+                unsafe { libc::getgid() },
+                unsafe { libc::getegid() }
+            ));
+        }
+
+        // 4. Drop to rgid=1000, egid=1000, sgid=2000 FIRST (while still root),
+        // then drop ruid=1000, euid=1000, suid=2000. Both must sync fsgid/fsuid.
+        if unsafe { libc::syscall(libc::SYS_setresgid, 1000u64, 1000u64, 2000u64) } != 0 {
+            return Err(format!("setresgid failed: {}", io::Error::last_os_error()));
+        }
+        if unsafe { libc::syscall(libc::SYS_setresuid, 1000u64, 1000u64, 2000u64) } != 0 {
+            return Err(format!("setresuid failed: {}", io::Error::last_os_error()));
+        }
+        let synced_fsuid = unsafe { libc::syscall(libc::SYS_setfsuid, u32::MAX as u64) };
+        let synced_fsgid = unsafe { libc::syscall(libc::SYS_setfsgid, u32::MAX as u64) };
+        if synced_fsuid != 1000 || synced_fsgid != 1000 {
+            failures.push(format!(
+                "fsuid/fsgid not synced after setresuid/setresgid: got ({synced_fsuid}, {synced_fsgid})"
+            ));
+        }
+
+        // Unprivileged `setfsuid(9999)` / `setfsgid(9999)` must leave values unchanged.
+        let ret = unsafe { libc::syscall(libc::SYS_setfsuid, 9999u64) };
+        let after = unsafe { libc::syscall(libc::SYS_setfsuid, u32::MAX as u64) };
+        if ret != 1000 || after != 1000 {
+            failures.push(format!(
+                "unprivileged setfsuid(9999) mutated fsuid: ret={ret}, after={after}"
+            ));
+        }
+        let ret_g = unsafe { libc::syscall(libc::SYS_setfsgid, 9999u64) };
+        let after_g = unsafe { libc::syscall(libc::SYS_setfsgid, u32::MAX as u64) };
+        if ret_g != 1000 || after_g != 1000 {
+            failures.push(format!(
+                "unprivileged setfsgid(9999) mutated fsgid: ret={ret_g}, after={after_g}"
+            ));
+        }
+
+        // Unprivileged `setuid(suid=2000)` must change euid/fsuid to 2000 while keeping
+        // getuid()==1000!
+        if unsafe { libc::syscall(libc::SYS_setuid, 2000u64) } != 0 {
+            failures.push(format!("unprivileged setuid(2000) failed: {}", last_err()));
+        }
+        let (uid, euid) = (unsafe { libc::getuid() }, unsafe { libc::geteuid() });
+        let fsuid = unsafe { libc::syscall(libc::SYS_setfsuid, u32::MAX as u64) };
+        if uid != 1000 || euid != 2000 || fsuid != 2000 {
+            failures.push(format!(
+                "unprivileged setuid(suid): expected (uid=1000, euid=2000, fsuid=2000), got ({uid}, {euid}, {fsuid})"
+            ));
+        }
+
+        // Same for unprivileged `setgid(sgid=2000)`.
+        if unsafe { libc::syscall(libc::SYS_setgid, 2000u64) } != 0 {
+            failures.push(format!("unprivileged setgid(2000) failed: {}", last_err()));
+        }
+        let (gid, egid) = (unsafe { libc::getgid() }, unsafe { libc::getegid() });
+        let fsgid = unsafe { libc::syscall(libc::SYS_setfsgid, u32::MAX as u64) };
+        if gid != 1000 || egid != 2000 || fsgid != 2000 {
+            failures.push(format!(
+                "unprivileged setgid(sgid): expected (gid=1000, egid=2000, fsgid=2000), got ({gid}, {egid}, {fsgid})"
+            ));
+        }
+
+        if !failures.is_empty() {
+            return Err(failures.join("\n"));
+        }
+        Ok(())
+    });
+    let _: () = probe(())?;
+    Ok(())
+}
+
+/// `/proc/sys/kernel/hostname` and `/proc/sys/kernel/domainname` must reflect
+/// virtual UTS state on read, reject non-root writes with `EACCES`, apply
+/// virtual-root writes (visible to `uname(2)` even before `close(fd)`), and
+/// share UTS updates across forked child processes.
+#[apply(gauntlet_test)]
+fn test_proc_sys_kernel_uts_read_write_and_shared_namespace(
+    #[case] gauntlet: Gauntlet,
+) -> Result<()> {
+    if !gauntlet.is_library() {
+        return Ok(());
+    }
+
+    // 1. Non-root reads virtual values and gets EACCES on write open.
+    let unpriv = case_mirage(&gauntlet)
+        .uid(1000)
+        .hostname_ref("node-ro")
+        .domainname_ref("ro.example");
+    let unpriv_probe =
+        register_guest_entrypoint!(&unpriv, |_unused: ()| -> GuestResult<(), String> {
+            let h = fs::read_to_string("/proc/sys/kernel/hostname")
+                .map_err(|e| format!("read hostname: {e}"))?;
+            let d = fs::read_to_string("/proc/sys/kernel/domainname")
+                .map_err(|e| format!("read domainname: {e}"))?;
+            if h != "node-ro\n" || d != "ro.example\n" {
+                return Err(format!("unexpected proc uts reads: h={h:?}, d={d:?}"));
+            }
+            for path in [c"/proc/sys/kernel/hostname", c"/proc/sys/kernel/domainname"] {
+                let fd = unsafe { libc::open(path.as_ptr(), libc::O_WRONLY) };
+                let err = io::Error::last_os_error().raw_os_error().unwrap_or(0);
+                if fd >= 0 {
+                    unsafe { libc::close(fd) };
+                    return Err(format!(
+                        "non-root open(O_WRONLY) on {path:?} unexpectedly succeeded"
+                    ));
+                }
+                if err != libc::EACCES {
+                    return Err(format!(
+                        "non-root open(O_WRONLY) on {path:?}: expected EACCES, got {err}"
+                    ));
+                }
+            }
+            Ok(())
+        });
+    let _: () = unpriv_probe(())?;
+
+    // 2. Virtual root reads, writes (visible to uname before close), and child writes propagate.
+    let priv_mirage = case_mirage(&gauntlet)
+        .uid(0)
+        .hostname_ref("init-host")
+        .domainname_ref("init.dom");
+    let priv_probe = register_guest_entrypoint!(
+        &priv_mirage,
+        |_unused: ()| -> GuestResult<(), String> {
+            let read_uname = || -> std::result::Result<(String, String), String> {
+                let mut uts = unsafe { mem::zeroed::<libc::utsname>() };
+                if unsafe { libc::uname(&mut uts) } != 0 {
+                    return Err(format!("uname failed: {}", io::Error::last_os_error()));
+                }
+                let n = unsafe { CStr::from_ptr(uts.nodename.as_ptr()) }
+                    .to_string_lossy()
+                    .into_owned();
+                let d = unsafe { CStr::from_ptr(uts.domainname.as_ptr()) }
+                    .to_string_lossy()
+                    .into_owned();
+                Ok((n, d))
+            };
+
+            // Write to /proc/sys/kernel/hostname and check uname BEFORE closing the FD.
+            let fd = unsafe {
+                libc::open(
+                    c"/proc/sys/kernel/hostname".as_ptr(),
+                    libc::O_WRONLY | libc::O_TRUNC,
+                )
+            };
+            if fd < 0 {
+                return Err(format!(
+                    "open hostname O_WRONLY failed: {}",
+                    io::Error::last_os_error()
+                ));
+            }
+            let payload = b"before-close\n";
+            let nw =
+                unsafe { libc::write(fd, payload.as_ptr() as *const libc::c_void, payload.len()) };
+            if nw != payload.len() as isize {
+                unsafe { libc::close(fd) };
+                return Err(format!("write hostname failed: {nw}"));
+            }
+            let (n_mid, _) = read_uname()?;
+            unsafe { libc::close(fd) };
+            if n_mid != "before-close" {
+                return Err(format!(
+                    "uname before close did not see /proc write: got {n_mid:?}"
+                ));
+            }
+
+            // Write to /proc/sys/kernel/domainname via std::fs::write.
+            fs::write("/proc/sys/kernel/domainname", "written.dom\n")
+                .map_err(|e| format!("write domainname: {e}"))?;
+            let (n_after, d_after) = read_uname()?;
+            let proc_h = fs::read_to_string("/proc/sys/kernel/hostname")
+                .map_err(|e| format!("read hostname after write: {e}"))?;
+            let proc_d = fs::read_to_string("/proc/sys/kernel/domainname")
+                .map_err(|e| format!("read domainname after write: {e}"))?;
+            if (n_after, d_after, proc_h, proc_d)
+                != (
+                    "before-close".to_string(),
+                    "written.dom".to_string(),
+                    "before-close\n".to_string(),
+                    "written.dom\n".to_string(),
+                )
+            {
+                return Err("mismatch after /proc/sys/kernel/{hostname,domainname} writes".into());
+            }
+
+            // Verify shell-style `open` -> `dup2` -> `close(orig)` -> `write(duped)` ->
+            // `close(duped)`.
+            let fd = unsafe {
+                libc::open(
+                    c"/proc/sys/kernel/hostname".as_ptr(),
+                    libc::O_WRONLY | libc::O_TRUNC,
+                )
+            };
+            if fd < 0 {
+                return Err(format!(
+                    "open hostname for dup failed: {}",
+                    io::Error::last_os_error()
+                ));
+            }
+            let duped = unsafe { libc::dup(fd) };
+            unsafe { libc::close(fd) };
+            if duped < 0 {
+                return Err(format!(
+                    "dup hostname fd failed: {}",
+                    io::Error::last_os_error()
+                ));
+            }
+            let via_dup = b"via-dup\n";
+            let nw = unsafe {
+                libc::write(
+                    duped,
+                    via_dup.as_ptr() as *const libc::c_void,
+                    via_dup.len(),
+                )
+            };
+            unsafe { libc::close(duped) };
+            if nw != via_dup.len() as isize {
+                return Err(format!("write via duped fd failed: {nw}"));
+            }
+            let (n_dup, _) = read_uname()?;
+            if n_dup != "via-dup" {
+                return Err(format!("uname after dup2/close/write: got {n_dup:?}"));
+            }
+
+            // Forked child writing /proc/sys/kernel/hostname updates shared UTS namespace.
+            let pid = unsafe { libc::fork() };
+            if pid < 0 {
+                return Err(format!("fork failed: {}", io::Error::last_os_error()));
+            }
+            if pid == 0 {
+                let _ = fs::write("/proc/sys/kernel/hostname", "from-child\n");
+                unsafe { libc::_exit(0) };
+            }
+            let mut status = 0i32;
+            unsafe { libc::waitpid(pid, &mut status, 0) };
+
+            let (n_parent, _) = read_uname()?;
+            let proc_h_parent = fs::read_to_string("/proc/sys/kernel/hostname")
+                .map_err(|e| format!("read hostname after child write: {e}"))?;
+            if n_parent != "from-child" || proc_h_parent != "from-child\n" {
+                return Err(format!(
+                    "parent did not see child's /proc hostname write: uname={n_parent:?}, proc={proc_h_parent:?}"
+                ));
+            }
+            Ok(())
+        }
+    );
+    let _: () = priv_probe(())?;
     Ok(())
 }

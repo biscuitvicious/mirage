@@ -2,7 +2,7 @@
 
 ## Roadmap & Status
 
-- [ ] **Step 1 (Action)** — [Fix identity memory corruption, bounds checks, and UTS fidelity](#step-1-action--fix-identity-memory-corruption-bounds-checks-and-uts-fidelity)
+- [x] **Step 1 (Action)** — [Fix identity memory corruption, bounds checks, and UTS fidelity](#step-1-action--fix-identity-memory-corruption-bounds-checks-and-uts-fidelity)
 - [ ] **Step 2 (Action)** — [Fix statx inode offsets, readdir d_type/inodes, regular-file getdents, and statfs](#step-2-action--fix-statx-inode-offsets-readdir-d_typeinodes-regular-file-getdents-and-statfs)
 - [ ] **Step 3 (Action)** — [Register fchmodat2, harden guest EFAULT handling, and complete AF_UNIX coverage](#step-3-action--register-fchmodat2-harden-guest-efault-handling-and-complete-af_unix-coverage)
 - [ ] **Step 4 (Action)** — [Trace clone3, fix forked scratch aliasing, and handle non-leader thread execve](#step-4-action--trace-clone3-fix-forked-scratch-aliasing-and-handle-non-leader-thread-execve)

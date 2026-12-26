@@ -1,15 +1,200 @@
 use std::{
     collections::{HashMap, HashSet},
     ffi::OsString,
+    fs::File,
+    io::{Read, Seek, SeekFrom},
     ops::RangeInclusive,
+    os::unix::ffi::OsStringExt,
     path::PathBuf,
 };
 
 use nix::unistd::Pid;
 
-use crate::config::IdentityConfig;
+use crate::config::{IdentityConfig, MAX_UTS_NAME_LEN};
 
-use super::memory::scratch::TracerScratchArea;
+use super::{memory::scratch::TracerScratchArea, shared::Shared};
+
+/// Which virtual UTS field a syscall or `/proc/sys/kernel/*` file targets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UtsField {
+    Hostname,
+    Domainname,
+}
+
+/// An open writable backing file for `/proc/sys/kernel/{hostname,domainname}`.
+///
+/// Tracks every `(tgid, fd)` currently referencing this open file description
+/// (across `dup*`/`F_DUPFD*` and `fork`) so shell redirections like
+/// `echo foo > /proc/sys/kernel/hostname` (`open` → `dup2(fd, 1)` → `close(fd)`
+/// → `write(1, ...)`) keep flushing until the last descriptor closes.
+#[derive(Debug)]
+pub struct PendingUtsWrite {
+    fds: HashSet<(i32, u64)>,
+    field: UtsField,
+    file: File,
+    last_bytes: Vec<u8>,
+}
+
+/// Virtual UTS namespace state shared across a Mirage root's process tree.
+///
+/// Mirrors a Linux `struct uts_namespace`: `fork()` inherits the same
+/// `Shared<UtsState>`, so `sethostname`/`setdomainname` and writes to
+/// `/proc/sys/kernel/{hostname,domainname}` from any process are immediately
+/// visible to `uname(2)` and `/proc/sys/kernel/*` reads across the tree.
+#[derive(Debug)]
+pub struct UtsState {
+    pub hostname: OsString,
+    pub domainname: Option<OsString>,
+    pending_writes: Vec<PendingUtsWrite>,
+}
+
+impl UtsState {
+    pub fn new(hostname: OsString, domainname: Option<OsString>) -> Self {
+        Self {
+            hostname,
+            domainname,
+            pending_writes: Vec::new(),
+        }
+    }
+
+    pub fn register_pending_write(
+        &mut self,
+        tgid: i32,
+        fd: u64,
+        field: UtsField,
+        file: File,
+        initial_bytes: Vec<u8>,
+    ) {
+        let mut fds = HashSet::new();
+        fds.insert((tgid, fd));
+        self.pending_writes.push(PendingUtsWrite {
+            fds,
+            field,
+            file,
+            last_bytes: initial_bytes,
+        });
+    }
+
+    /// Reads every open writable `/proc/sys/kernel/{hostname,domainname}`
+    /// backing file and applies any newly written valid UTS name.
+    pub fn flush_pending_writes(&mut self) {
+        const MAX_READ: u64 = 4096;
+        for entry in &mut self.pending_writes {
+            if entry.file.seek(SeekFrom::Start(0)).is_err() {
+                continue;
+            }
+            let mut bytes = Vec::new();
+            if (&entry.file)
+                .take(MAX_READ)
+                .read_to_end(&mut bytes)
+                .is_err()
+            {
+                continue;
+            }
+            if bytes == entry.last_bytes {
+                continue;
+            }
+            // Match Linux `proc_dostring`/`proc_do_uts_string`: truncate at
+            // first NUL, strip a single trailing newline, and accept names
+            // within the 64-byte UTS budget.
+            let nul_end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+            let mut slice = &bytes[..nul_end];
+            if let Some(stripped) = slice.strip_suffix(b"\n") {
+                slice = stripped;
+            }
+            if slice.len() <= MAX_UTS_NAME_LEN {
+                let name = OsString::from_vec(slice.to_vec());
+                match entry.field {
+                    UtsField::Hostname => self.hostname = name,
+                    UtsField::Domainname => self.domainname = Some(name),
+                }
+            }
+            entry.last_bytes = bytes;
+        }
+    }
+
+    pub fn uts_snapshot(&mut self) -> (OsString, Option<OsString>) {
+        self.flush_pending_writes();
+        (self.hostname.clone(), self.domainname.clone())
+    }
+
+    pub fn set_hostname(&mut self, name: OsString) {
+        self.flush_pending_writes();
+        self.hostname = name;
+    }
+
+    pub fn set_domainname(&mut self, name: OsString) {
+        self.flush_pending_writes();
+        self.domainname = Some(name);
+    }
+
+    pub fn dup_pending_fd(&mut self, tgid: i32, old_fd: u64, new_fd: u64) {
+        if old_fd == new_fd {
+            return;
+        }
+        self.flush_pending_writes();
+        let mut duplicated_idx = None;
+        for (i, entry) in self.pending_writes.iter_mut().enumerate() {
+            if entry.fds.contains(&(tgid, old_fd)) {
+                duplicated_idx = Some(i);
+            } else {
+                entry.fds.remove(&(tgid, new_fd));
+            }
+        }
+        if let Some(i) = duplicated_idx {
+            self.pending_writes[i].fds.insert((tgid, new_fd));
+        }
+        self.pending_writes.retain(|e| !e.fds.is_empty());
+    }
+
+    pub fn fork_pending_fds(&mut self, parent_tgid: i32, child_tgid: i32) {
+        for entry in &mut self.pending_writes {
+            let inherited: Vec<u64> = entry
+                .fds
+                .iter()
+                .filter_map(|&(t, fd)| (t == parent_tgid).then_some(fd))
+                .collect();
+            for fd in inherited {
+                entry.fds.insert((child_tgid, fd));
+            }
+        }
+    }
+
+    pub fn close_pending_fd(&mut self, tgid: i32, fd: u64) {
+        if self.pending_writes.is_empty() {
+            return;
+        }
+        self.flush_pending_writes();
+        for entry in &mut self.pending_writes {
+            entry.fds.remove(&(tgid, fd));
+        }
+        self.pending_writes.retain(|e| !e.fds.is_empty());
+    }
+
+    pub fn close_pending_range(&mut self, tgid: i32, first: u64, last: u64) {
+        if self.pending_writes.is_empty() {
+            return;
+        }
+        self.flush_pending_writes();
+        for entry in &mut self.pending_writes {
+            entry
+                .fds
+                .retain(|&(t, fd)| t != tgid || fd < first || fd > last);
+        }
+        self.pending_writes.retain(|e| !e.fds.is_empty());
+    }
+
+    pub fn close_pending_tgid(&mut self, tgid: i32) {
+        if self.pending_writes.is_empty() {
+            return;
+        }
+        self.flush_pending_writes();
+        for entry in &mut self.pending_writes {
+            entry.fds.retain(|&(t, _)| t != tgid);
+        }
+        self.pending_writes.retain(|e| !e.fds.is_empty());
+    }
+}
 
 /// Per-process environment shared by all threads in a thread group.
 ///
@@ -59,11 +244,10 @@ pub struct ProcessEnvironment {
     /// Current virtual identity. Mutable via `setuid`/`setgid`/`setgroups`
     /// handlers.
     pub virtual_identity: VirtualIdentity,
-    /// Virtual host name (`utsname.nodename`). Mutable via `sethostname`.
-    pub hostname: OsString,
-    /// Virtual NIS domain name (`utsname.domainname`). `None` passes the
-    /// kernel's value through; mutable via `setdomainname`.
-    pub domainname: Option<OsString>,
+    /// Virtual UTS namespace state (`hostname`, `domainname`, and open
+    /// writable `/proc/sys/kernel/{hostname,domainname}` backing files).
+    /// Shared across `fork()` like a real Linux UTS namespace.
+    pub uts: Shared<UtsState>,
     /// Current virtual resource limits. Mutable via `setrlimit`/`prlimit64`
     /// handlers.
     pub virtual_resource_limits: VirtualResourceLimits,
@@ -82,8 +266,10 @@ impl ProcessEnvironment {
             fd_dirty: HashSet::new(),
             fd_dirty_ranges: Vec::new(),
             virtual_identity: VirtualIdentity::from(identity),
-            hostname: identity.hostname.clone(),
-            domainname: identity.domainname.clone(),
+            uts: Shared::new(UtsState::new(
+                identity.hostname.clone(),
+                identity.domainname.clone(),
+            )),
             virtual_resource_limits: VirtualResourceLimits::new(),
         }
     }
@@ -164,10 +350,9 @@ impl ProcessEnvironment {
             fd_dirty: HashSet::new(),
             fd_dirty_ranges: Vec::new(),
             virtual_identity: parent.virtual_identity.clone(),
-            // Fork semantics: the child keeps the name in effect at fork time,
-            // like a real fork inside a UTS namespace.
-            hostname: parent.hostname.clone(),
-            domainname: parent.domainname.clone(),
+            // Linux fork() stays in the same UTS namespace: parent and child
+            // share the virtual UTS state.
+            uts: parent.uts.clone(),
             virtual_resource_limits: parent.virtual_resource_limits.clone(),
         }
     }
@@ -184,6 +369,8 @@ impl From<&IdentityConfig> for VirtualIdentity {
             rgid: cfg.rgid,
             suid: cfg.suid,
             sgid: cfg.sgid,
+            fsuid: cfg.euid,
+            fsgid: cfg.egid,
             groups: cfg.groups.clone(),
         }
     }
@@ -192,8 +379,8 @@ impl From<&IdentityConfig> for VirtualIdentity {
 /// Mutable virtual identity state for a tracee process.
 ///
 /// Initialized from `IdentityConfig` at process creation, but can be mutated
-/// by `setuid`/`setgid`/`setgroups` handlers so that `getuid`/`getgid` return
-/// the *current* virtual identity, not just the startup default.
+/// by `setuid`/`setgid`/`setgroups`/`setfsuid`/`setfsgid` handlers so that
+/// credential queries return the *current* virtual identity.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VirtualIdentity {
     /// Real user ID.
@@ -212,6 +399,10 @@ pub struct VirtualIdentity {
     pub suid: u32,
     /// Saved set-group-ID.
     pub sgid: u32,
+    /// Filesystem user ID (mutable via `setfsuid`, synced to `euid` on `set*uid`).
+    pub fsuid: u32,
+    /// Filesystem group ID (mutable via `setfsgid`, synced to `egid` on `set*gid`).
+    pub fsgid: u32,
     /// Supplementary group IDs.
     pub groups: Vec<u32>,
 }
@@ -265,18 +456,79 @@ mod tests {
     }
 
     #[test]
-    fn test_uts_names_seeded_and_inherited() {
+    fn test_uts_names_seeded_and_shared_across_fork() {
         let mut identity = test_identity();
         identity.hostname = OsString::from("build-01");
         identity.domainname = Some(OsString::from("lab.example"));
 
         let env = ProcessEnvironment::new(&identity);
-        assert_eq!(env.hostname, OsString::from("build-01"));
-        assert_eq!(env.domainname.as_deref(), Some(OsStr::new("lab.example")));
+        assert_eq!(env.uts.lock().hostname, OsString::from("build-01"));
+        assert_eq!(
+            env.uts.lock().domainname.as_deref(),
+            Some(OsStr::new("lab.example"))
+        );
 
         let child = ProcessEnvironment::inherit_from(&env);
-        assert_eq!(child.hostname, env.hostname);
-        assert_eq!(child.domainname, env.domainname);
+        child.uts.lock().set_hostname(OsString::from("child-host"));
+        assert_eq!(env.uts.lock().hostname, OsString::from("child-host"));
+        assert_eq!(
+            child.uts.lock().domainname.as_deref(),
+            Some(OsStr::new("lab.example"))
+        );
+    }
+
+    #[test]
+    fn test_uts_pending_write_edge_cases() {
+        use std::io::Write;
+
+        let mut uts = UtsState::new(OsString::from("initial"), None);
+
+        // 1. Unmodified O_RDWR backing file must NOT overwrite hostname.
+        let mut tf = tempfile::tempfile().unwrap();
+        tf.write_all(b"initial\n").unwrap();
+        let writer = tf.try_clone().unwrap();
+        uts.register_pending_write(10, 3, UtsField::Hostname, tf, b"initial\n".to_vec());
+        uts.set_hostname(OsString::from("via-sethostname"));
+        assert_eq!(uts.uts_snapshot().0, OsString::from("via-sethostname"));
+
+        // 2. Embedded NUL and >64-byte write handling.
+        let mut writer = writer;
+        writer.seek(SeekFrom::Start(0)).unwrap();
+        writer.set_len(0).unwrap();
+        writer.write_all(b"cut\0ignored\n").unwrap();
+        assert_eq!(uts.uts_snapshot().0, OsString::from("cut"));
+
+        let too_long = vec![b'x'; MAX_UTS_NAME_LEN + 1];
+        writer.seek(SeekFrom::Start(0)).unwrap();
+        writer.set_len(0).unwrap();
+        writer.write_all(&too_long).unwrap();
+        assert_eq!(
+            uts.uts_snapshot().0,
+            OsString::from("cut"),
+            "over-64-byte write must not overwrite hostname"
+        );
+
+        // 3. dup2 + close original fd keeps tracking until duplicated fd closes,
+        // and fork/tgid cleanup drops only the exiting process's references.
+        uts.dup_pending_fd(10, 3, 3); // no-op self-dup
+        uts.dup_pending_fd(10, 3, 1);
+        uts.fork_pending_fds(10, 20);
+        uts.close_pending_fd(10, 3);
+        assert_eq!(uts.pending_writes.len(), 1);
+        writer.seek(SeekFrom::Start(0)).unwrap();
+        writer.set_len(0).unwrap();
+        writer.write_all(b"after-dup\n").unwrap();
+        uts.close_pending_range(10, 0, 2);
+        // Child tgid 20 still holds fd 1 & 3, so entry remains until tgid 20 exits.
+        assert_eq!(uts.pending_writes.len(), 1);
+        assert_eq!(uts.hostname, OsString::from("after-dup"));
+        uts.close_pending_tgid(20);
+        assert!(uts.pending_writes.is_empty());
+
+        // Fast-path no-ops when no pending writes exist.
+        uts.close_pending_fd(10, 1);
+        uts.close_pending_range(10, 0, 10);
+        uts.close_pending_tgid(10);
     }
 
     #[test]

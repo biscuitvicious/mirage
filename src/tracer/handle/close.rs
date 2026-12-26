@@ -42,6 +42,7 @@ pub fn cleanup_exit(thread: &mut TracedThread, syscall: &CurrentSyscall) {
             });
         }
         env.synthetic_fds.remove(&fd);
+        env.uts.lock().close_pending_fd(thread.tgid, fd);
     }
 }
 
@@ -101,6 +102,7 @@ pub fn range_cleanup_exit(thread: &mut TracedThread, syscall: &mut CurrentSyscal
                 fd,
             });
         }
+        env.uts.lock().close_pending_range(thread.tgid, first, last);
     }
 
     Ok(())

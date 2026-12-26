@@ -130,6 +130,7 @@ fn track_duplicated_fd(thread: &mut TracedThread, old_fd: u64, new_fd: u64) {
             env.fd_paths.remove(&new_fd);
         }
     }
+    env.uts.lock().dup_pending_fd(thread.tgid, old_fd, new_fd);
     drop(env);
 
     thread.vfs.lock().close_readdir_session(ReaddirSessionKey {

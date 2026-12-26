@@ -55,7 +55,11 @@ pub fn clone_fork_event_stop(
             // because the first guard lives until the end of the statement.
             let (child_hostname, child_domainname) = {
                 let env = thread.env.lock();
-                (env.hostname.clone(), env.domainname.clone())
+                let mut uts = env.uts.lock();
+                if !is_thread {
+                    uts.fork_pending_fds(thread.tgid, child_tgid);
+                }
+                uts.uts_snapshot()
             };
             let mut child_thread = TracedThread::new(
                 TraceeThread::new(child_pid),

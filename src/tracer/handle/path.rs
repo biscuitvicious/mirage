@@ -234,7 +234,7 @@ fn get_links_override(
 
 #[tracing::instrument(level = Level::DEBUG, skip(thread, syscall, def), err)]
 fn auto_resolve_path_arg(
-    thread: &TracedThread,
+    thread: &mut TracedThread,
     syscall: &mut CurrentSyscall,
     path_info: SyscallPath,
     policy: PathArgPolicy,
@@ -301,6 +301,13 @@ fn auto_resolve_path_arg(
             return Ok(());
         }
     };
+
+    if def.is_open()
+        && super::identity::try_proc_uts_open_entry(thread, syscall, &guest_path, path_idx, def)?
+            .is_break()
+    {
+        return Ok(());
+    }
 
     let is_busy = {
         let vfs = thread.vfs.lock();
