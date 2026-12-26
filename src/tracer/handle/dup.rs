@@ -55,7 +55,6 @@ pub fn virtualize_entry(
     };
 
     if let Some(path) = files.fd_paths.get(&old_fd).cloned() {
-        files.fd_dirty.insert(new_fd);
         files.fd_paths.insert(new_fd, path);
         files.synthetic_fds.insert(new_fd);
         drop(files);
@@ -98,7 +97,6 @@ pub fn fcntl_entry(
         .unwrap_or(min_fd);
 
     if let Some(path) = files.fd_paths.get(&old_fd).cloned() {
-        files.fd_dirty.insert(new_fd);
         files.fd_paths.insert(new_fd, path);
         files.synthetic_fds.insert(new_fd);
         drop(files);
@@ -119,7 +117,6 @@ fn track_duplicated_fd(thread: &mut TracedThread, old_fd: u64, new_fd: u64) {
     }
 
     let mut files = thread.env.files.lock();
-    files.fd_dirty.insert(new_fd);
     files.synthetic_fds.remove(&new_fd);
     let path = files.fd_paths.get(&old_fd).cloned();
     match &path {

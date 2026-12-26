@@ -19,10 +19,12 @@ pub fn track_exit(thread: &mut TracedThread, syscall: &mut CurrentSyscall) {
         return;
     };
 
-    let mut files = thread.env.files.lock();
-    files.fd_dirty.insert(fd);
-    files.fd_paths.insert(fd, open_guest_path.clone());
-    drop(files);
+    thread
+        .env
+        .files
+        .lock()
+        .fd_paths
+        .insert(fd, open_guest_path.clone());
 
     if let Some(pending) = pending_uts {
         // Immediately unlink the temporary backing path from host tmpdir while

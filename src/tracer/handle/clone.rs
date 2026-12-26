@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use anyhow::Result;
 use nix::{sys::ptrace, unistd::Pid};
@@ -8,26 +8,15 @@ use crate::tracee::thread::TraceeThread;
 
 use crate::tracer::{ThreadAction, thread::TracedThread};
 
-#[instrument(level = Level::INFO, skip(thread, threads, pending_children), fields(%thread.pid), err)]
+#[instrument(level = Level::INFO, skip(thread, threads), fields(%thread.pid), err)]
 pub fn clone_fork_event_stop(
     thread: &mut TracedThread,
     threads: &mut HashMap<Pid, TracedThread>,
-    pending_children: &mut HashSet<Pid>,
     event_raw_id: i32,
-    seccomp_mode: bool,
 ) -> Result<ThreadAction> {
     match ptrace::getevent(thread.pid) {
         Ok(child_raw_pid) => {
             let child_pid = Pid::from_raw(child_raw_pid as i32);
-
-            let was_pending = pending_children.remove(&child_pid);
-            if was_pending {
-                debug!(
-                    parent = %thread.pid,
-                    child = %child_pid,
-                    "Child was stashed in pending_children — now setting up"
-                );
-            }
 
             let flags = thread.work.pending.clone_flags.unwrap_or({
                 if event_raw_id == libc::PTRACE_EVENT_VFORK {
@@ -75,7 +64,6 @@ pub fn clone_fork_event_stop(
                 },
             );
 
-            child_thread.work.pending.sigstop_suppression = true;
             child_thread.tgid = child_tgid;
             child_thread.env = child_env;
 
@@ -85,16 +73,11 @@ pub fn clone_fork_event_stop(
                 tgid = child_tgid,
                 flags,
                 is_thread,
-                was_pending,
                 scratch_inherited = thread.env.mm.lock().scratch_area.is_some(),
                 "Child registered with inherited state"
             );
 
-            let child = threads.entry(child_pid).or_insert(child_thread);
-
-            if was_pending {
-                child.resume(seccomp_mode, ThreadAction::Resume)?;
-            }
+            threads.entry(child_pid).or_insert(child_thread);
         }
         Err(e) => {
             error!(

@@ -457,10 +457,7 @@ fn auto_resolve_path_arg(
         }
 
         if (intent == Intent::Mkdir || def.name == "chdir") && resolved.is_virtual {
-            let mut fs = thread.env.fs.lock();
-            fs.cwd = resolved.guest_path.clone();
-            fs.cwd_dirty = true;
-            drop(fs);
+            thread.env.fs.lock().cwd = resolved.guest_path.clone();
             info!(guest_path = ?resolved.guest_path, "Virtual: Updating CWD for virtual ancestor");
         }
 

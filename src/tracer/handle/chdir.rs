@@ -47,10 +47,7 @@ pub fn virtual_ancestor_entry(
         return Ok(ControlFlow::Continue(()));
     }
 
-    let mut fs = thread.env.fs.lock();
-    fs.cwd = path.to_path_buf();
-    fs.cwd_dirty = true;
-    drop(fs);
+    thread.env.fs.lock().cwd = path.to_path_buf();
     syscall.tracked.chdir_guest_path = None;
 
     debug!(?path, "CHDIR: Suppressing chdir to virtual ancestor");
@@ -64,9 +61,7 @@ pub fn chdir_exit(thread: &mut TracedThread, syscall: &mut CurrentSyscall) -> Re
         && let Ok(0) = syscall.result
     {
         info!(?guest_path, "CHDIR: Updating CWD from saved guest path");
-        let mut fs = thread.env.fs.lock();
-        fs.cwd = guest_path;
-        fs.cwd_dirty = true;
+        thread.env.fs.lock().cwd = guest_path;
     }
 
     Ok(())
@@ -84,9 +79,7 @@ pub fn fchdir_exit(thread: &mut TracedThread, syscall: &CurrentSyscall) -> Resul
 
         let new_cwd = path.clone();
         info!(?new_cwd, "FCHDIR: Updating CWD");
-        let mut fs = thread.env.fs.lock();
-        fs.cwd = new_cwd;
-        fs.cwd_dirty = true;
+        thread.env.fs.lock().cwd = new_cwd;
     }
 
     Ok(())

@@ -74,13 +74,13 @@ tracer/
 2. `ESRCH` from ptrace resume silently ignored — process already exited (race condition).
 3. Never operate on paths blindly — always resolve via VFS mount stack.
 4. Mount ordering matters: args processed sequentially. `-m /:/path` shadows everything before it.
-5. SIGSTOP on fork/clone suppressed (shell must not see child suspended).
+5. Both seccomp-on and seccomp-off modes attach via `PTRACE_SEIZE` (gating only `PTRACE_O_TRACESECCOMP` and the BPF filter on `seccomp`), so newly cloned children stop with `PTRACE_EVENT_STOP(SIGTRAP)` rather than `SIGSTOP`, and real guest `SIGSTOP`/`SIGTSTP`/`SIGTTIN`/`SIGTTOU`/`SIGCONT`/`SIGTRAP`/`SIGSYS` signals are delivered faithfully.
 
 ## Ptrace Model
 
-- **SEIZE mode** (not TRACEME). Options: `EXITKILL`, `TRACESYSGOOD`, `TRACEEXEC`, `TRACEFORK`, `TRACEVFORK`, `TRACECLONE`, `TRACEEXIT`, `TRACESECCOMP`.
-- Group-stops (SIGSTOP/SIGTSTP/SIGTTIN/SIGTTOU) arrive as `PTRACE_EVENT_STOP` → resume with `PTRACE_LISTEN`.
-- SIGCONT arrives as `PTRACE_EVENT_STOP` → clears `in_group_stop`, resumes with `Cont`.
+- **SEIZE mode** (always, both with and without seccomp-BPF). Options: `EXITKILL`, `TRACESYSGOOD`, `TRACEEXEC`, `TRACEFORK`, `TRACEVFORK`, `TRACECLONE`, `TRACEEXIT`, plus `TRACESECCOMP` when seccomp is enabled.
+- Group-stops (`SIGSTOP`/`SIGTSTP`/`SIGTTIN`/`SIGTTOU`) arrive as `PTRACE_EVENT_STOP` → set `in_group_stop = true`, return `Resume` (never re-deliver the signal), and resume with `PTRACE_LISTEN`.
+- Wakeup from group-stop arrives as `PTRACE_EVENT_STOP(SIGTRAP)` (or `Stopped(_, SIGCONT)`) → clears `in_group_stop`, resumes normally.
 
 ## VFS Semantics
 

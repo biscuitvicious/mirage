@@ -631,14 +631,8 @@ pub(crate) fn dispatch_closure(payload: ClosurePayload) {
     }
 
     let outcome = (|| -> Result<()> {
-        if payload.seccomp {
-            crate::tracer::bootstrap::await_parent_seize(payload.sync_pipe_read)
-                .map_err(|e| anyhow!("await parent seize: {e}"))?;
-        } else {
-            nix::sys::ptrace::traceme().map_err(|e| anyhow!("traceme: {e}"))?;
-            nix::sys::signal::raise(nix::sys::signal::Signal::SIGSTOP)
-                .map_err(|e| anyhow!("raise SIGSTOP: {e}"))?;
-        }
+        crate::tracer::bootstrap::await_parent_seize(payload.sync_pipe_read)
+            .map_err(|e| anyhow!("await parent seize: {e}"))?;
         unsafe { libc::close(payload.sync_pipe_read) };
 
         if !payload.host_workdir.as_os_str().is_empty() {

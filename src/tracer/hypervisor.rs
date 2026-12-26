@@ -18,7 +18,7 @@ use real_nix::{
     sys::{
         ptrace,
         signal::{
-            Signal::{SIGKILL, SIGSTOP, SIGSYS, SIGTRAP},
+            Signal::{SIGCONT, SIGKILL},
             kill,
         },
         wait::WaitPidFlag,
@@ -188,7 +188,6 @@ pub struct Hypervisor {
     /// including forked tree children.
     root_by_stats: HashMap<SharedId, usize>,
     threads: HashMap<Pid, TracedThread>,
-    pending_children: HashSet<Pid>,
     /// Read end of the process-global SIGCHLD wakeup pipe (a byte per
     /// SIGCHLD, written by our handler): `poll` returns on every ptrace stop
     /// and on exit. `None` when a SIGCHLD handler could not be installed
@@ -303,7 +302,6 @@ impl Hypervisor {
             root_index,
             root_by_stats,
             threads,
-            pending_children: HashSet::new(),
             wake_read,
             ctrl_queue,
             ctrl_wake,
@@ -622,7 +620,7 @@ impl Hypervisor {
     /// `pump(Duration::ZERO)` whenever the hypervisor's wakeup fds fire.
     pub fn pump(&mut self, timeout: Option<std::time::Duration>) -> anyhow::Result<bool> {
         {
-            if self.threads.is_empty() && self.pending_children.is_empty() {
+            if self.threads.is_empty() {
                 debug!("No children left. Exiting.");
                 self.finish_pipes();
                 return Ok(true);
@@ -755,7 +753,6 @@ impl Hypervisor {
                         }
                         // Gone: drop it.
                         self.threads.remove(&pid);
-                        self.pending_children.remove(&pid);
                     }
                     Err(e) => {
                         warn!(?pid, error = ?e, "waitpid sweep failed");
@@ -773,7 +770,7 @@ impl Hypervisor {
                 }
             }
         }
-        let done = self.threads.is_empty() && self.pending_children.is_empty();
+        let done = self.threads.is_empty();
         if done {
             self.finish_pipes();
         }
@@ -926,8 +923,8 @@ impl Hypervisor {
     /// first so that a `PTRACE_EVENT_EXEC` delivered on the TGID after
     /// `de_thread()` is always observed before polling the defunct `old_tid`.
     fn collect_wait_pids(&self) -> Vec<Pid> {
-        let mut seen = HashSet::with_capacity(self.threads.len() + self.pending_children.len());
-        let mut pids = Vec::with_capacity(self.threads.len() + self.pending_children.len() + 2);
+        let mut seen = HashSet::with_capacity(self.threads.len());
+        let mut pids = Vec::with_capacity(self.threads.len() + 2);
         for t in self.threads.values() {
             if t.pid.as_raw() != t.tgid {
                 let tgid_pid = Pid::from_raw(t.tgid);
@@ -941,18 +938,13 @@ impl Hypervisor {
                 pids.push(pid);
             }
         }
-        for &pid in &self.pending_children {
-            if seen.insert(pid) {
-                pids.push(pid);
-            }
-        }
         pids
     }
 
     fn wait_next(&self) -> Result<WaitStatus, nix::errno::Errno> {
         use nix::sys::wait::WaitPidFlag;
 
-        if self.threads.len() == 1 && self.pending_children.is_empty() {
+        if self.threads.len() == 1 {
             let (&pid, thread) = self.threads.iter().next().unwrap();
             // Only block on a single PID when it IS its own TGID; a lone
             // non-leader thread may be mid-`de_thread()` transitioning its
@@ -963,7 +955,7 @@ impl Hypervisor {
         }
 
         loop {
-            if self.threads.is_empty() && self.pending_children.is_empty() {
+            if self.threads.is_empty() {
                 return Err(nix::errno::Errno::ECHILD);
             }
 
@@ -1011,38 +1003,22 @@ impl Hypervisor {
                 }
                 execing
             } else {
-                match self.threads.remove(&pid) {
-                    Some(thread) => thread,
-                    None => {
-                        if self.pending_children.insert(pid) {
-                            debug!(
-                                ?pid,
-                                "Unknown child stopped — stashing in pending_children until parent clone/fork event"
-                            );
-                        }
-                        return Ok(());
-                    }
-                }
+                let Some(thread) = self.threads.remove(&pid) else {
+                    warn!(
+                        ?pid,
+                        ?status,
+                        "Unexpected PTRACE_EVENT_EXEC for untracked PID"
+                    );
+                    return Ok(());
+                };
+                thread
             }
         } else {
-            match self.threads.remove(&pid) {
-                Some(thread) => thread,
-                None => {
-                    if self.pending_children.insert(pid) {
-                        debug!(
-                            ?pid,
-                            "Unknown child stopped — stashing in pending_children until parent clone/fork event"
-                        );
-                    } else {
-                        debug!(
-                            ?pid,
-                            "Unknown child already in pending_children — waiting for parent clone/fork event"
-                        );
-                    }
-
-                    return Ok(());
-                }
-            }
+            let Some(thread) = self.threads.remove(&pid) else {
+                warn!(?pid, ?status, "Wait status received for untracked PID");
+                return Ok(());
+            };
+            thread
         };
 
         let result = self.handle_wait_status(&mut thread, status);
@@ -1050,13 +1026,17 @@ impl Hypervisor {
         match result {
             Ok(thread_action @ ThreadAction::Resume)
             | Ok(thread_action @ ThreadAction::Signal(_)) => {
-                // Check for exit_group status captured at syscall entry.
-                // If present, use it as the process exit code — this overrides
-                // whatever we'd get from the root's exit event.
-                if let Some(status) = thread.work.pending.exit_group_status.take() {
-                    let root_idx = self.root_idx_of(&thread.stats);
-                    debug!(status, "exit_group detected, setting process exit status");
-                    self.roots[root_idx].exit_status = Some((status as u32) << 8);
+                // Only record exit_group status for a tracked root TGID (never
+                // let a forked child's exit_group clobber the root's exit
+                // status) and mask to Linux's 8-bit wait status code.
+                if let Some(status) = thread.work.pending.exit_group_status.take()
+                    && let Some(&root_idx) = self.root_index.get(&Pid::from_raw(thread.tgid))
+                {
+                    debug!(
+                        status,
+                        "exit_group detected on root, setting process exit status"
+                    );
+                    self.roots[root_idx].exit_status = Some(((status as u32) & 0xff) << 8);
                 }
 
                 let seccomp = self.roots[self.root_idx_of(&thread.stats)].seccomp;
@@ -1072,9 +1052,20 @@ impl Hypervisor {
                             debug!(?pid, "Resume failed with ESRCH. Process already gone.");
                         } else {
                             error!(error = ?e, "Failed to resume process. Force-resuming with SIGKILL.");
-                            // ptrace::cont delivers the signal AND resumes execution
-                            if let Err(e) = ptrace::cont(pid, SIGKILL) {
-                                warn!("Failed to deliver SIGKILL to {}: {}", pid, e);
+                            // ptrace::cont delivers the signal AND resumes execution;
+                            // keep the thread tracked so waitpid reaps its exit status.
+                            match ptrace::cont(pid, SIGKILL) {
+                                Ok(_) => {
+                                    self.threads.insert(pid, thread);
+                                }
+                                Err(e) => {
+                                    warn!("Failed to deliver SIGKILL to {}: {}", pid, e);
+                                    if let Some(&root_idx) = self.root_index.get(&pid) {
+                                        self.roots[root_idx]
+                                            .exit_status
+                                            .get_or_insert(libc::SIGKILL as u32);
+                                    }
+                                }
                             }
                         }
                     }
@@ -1082,11 +1073,11 @@ impl Hypervisor {
             }
             Ok(ThreadAction::Reap) => {
                 debug!("Process exited, detaching");
-                thread
-                    .vfs
-                    .lock()
-                    .close_readdir_sessions_for_tgid(thread.tgid);
                 if !self.threads.values().any(|t| t.tgid == thread.tgid) {
+                    thread
+                        .vfs
+                        .lock()
+                        .close_readdir_sessions_for_tgid(thread.tgid);
                     thread.env.uts.lock().close_pending_tgid(thread.tgid);
                 }
             }
@@ -1100,11 +1091,11 @@ impl Hypervisor {
 
                 if is_eio {
                     // EIO means the process is likely exiting or gone.
-                    // Try to resume; if ESRCH, it's already dead.
+                    // Try to resume; if it succeeds, re-insert so it is not orphaned.
                     debug!(?pid, "EIO during wait status handling. Attempting resume.");
                     match ptrace::syscall(pid, None) {
                         Ok(_) => {
-                            // Still alive — context already in map via entry()
+                            self.threads.insert(pid, thread);
                         }
                         Err(_) => {
                             debug!(?pid, "Resume after EIO failed. Process is gone.");
@@ -1130,23 +1121,34 @@ impl Hypervisor {
                     }
                 }
 
-                // Resume first so the pending SIGKILL is actually delivered.
-                if let Err(e) = ptrace::syscall(pid, None) {
-                    warn!("Failed to resume process {}: {}", pid, e);
-                }
+                // Resume first so the pending SIGKILL is actually delivered, and
+                // re-insert into `self.threads` so the loop reaps its exit and
+                // records SIGKILL accurately instead of leaking a zombie.
+                let resumed = match ptrace::syscall(pid, None) {
+                    Ok(_) => true,
+                    Err(e) => {
+                        warn!("Failed to resume process {}: {}", pid, e);
+                        false
+                    }
+                };
 
                 // Deliver SIGKILL to the entire process/thread group
-                let tgid_pid = Pid::from_raw(thread.tgid);
+                let tgid = thread.tgid;
+                let tgid_pid = Pid::from_raw(tgid);
                 if let Err(e) = kill(tgid_pid, SIGKILL) {
-                    warn!("Failed to deliver SIGKILL to TGID {}: {}", thread.tgid, e);
+                    warn!("Failed to deliver SIGKILL to TGID {}: {}", tgid, e);
+                }
+
+                if resumed {
+                    self.threads.insert(pid, thread);
+                } else if let Some(&root_idx) = self.root_index.get(&tgid_pid) {
+                    self.roots[root_idx]
+                        .exit_status
+                        .get_or_insert(libc::SIGKILL as u32);
                 }
 
                 // Don't propagate: let the main loop continue to drain other children.
-                warn!(
-                    ?pid,
-                    tgid = thread.tgid,
-                    "Process group killed after error. Continuing."
-                );
+                warn!(?pid, tgid, "Process group killed after error. Continuing.");
             }
         }
 
@@ -1169,7 +1171,6 @@ impl Hypervisor {
             )
         };
         let threads = &mut self.threads;
-        let pending_children = &mut self.pending_children;
         match status {
             WaitStatus::PtraceSyscall(_) => thread.handle_syscall_stop(),
 
@@ -1184,25 +1185,22 @@ impl Hypervisor {
                     libc::PTRACE_EVENT_EXIT => {
                         debug!("Process exiting");
 
-                        // Clean up readdir sessions early. They will also be cleaned up at
-                        // Reap (WaitStatus::Exited/Signaled) as a safety net, but doing it
-                        // here releases resources before the process fully exits.
-                        thread
-                            .vfs
-                            .lock()
-                            .close_readdir_sessions_for_tgid(thread.tgid);
+                        // Only close tgid-wide readdir sessions when no sibling
+                        // threads remain in the thread group.
+                        if !threads.values().any(|t| t.tgid == thread.tgid) {
+                            thread
+                                .vfs
+                                .lock()
+                                .close_readdir_sessions_for_tgid(thread.tgid);
+                        }
 
                         Ok(ThreadAction::Resume)
                     }
                     libc::PTRACE_EVENT_FORK
                     | libc::PTRACE_EVENT_VFORK
-                    | libc::PTRACE_EVENT_CLONE => handle::clone::clone_fork_event_stop(
-                        thread,
-                        threads,
-                        pending_children,
-                        event_raw_id,
-                        seccomp,
-                    ),
+                    | libc::PTRACE_EVENT_CLONE => {
+                        handle::clone::clone_fork_event_stop(thread, threads, event_raw_id)
+                    }
                     libc::PTRACE_EVENT_SECCOMP => {
                         if !seccomp {
                             bail!("Seccomp event with seccomp disabled");
@@ -1214,14 +1212,7 @@ impl Hypervisor {
                         let ret = thread.handle_seccomp_event_stop(&syscall_info);
                         stats.lock().record(syscall_info.sysnr(), ret, start_time)
                     }
-                    libc::PTRACE_EVENT_STOP => {
-                        if seccomp {
-                            thread.handle_stop_event_stop(signal, seccomp)
-                        } else {
-                            warn!("PTRACE_EVENT_STOP event with seccomp disabled, ignoring");
-                            Ok(ThreadAction::Resume)
-                        }
-                    }
+                    libc::PTRACE_EVENT_STOP => thread.handle_stop_event_stop(signal, seccomp),
                     libc::PTRACE_EVENT_VFORK_DONE => {
                         // Fires on the parent when the vforked child has exec'd or exited,
                         // releasing the parent's suspension. No special handling needed —
@@ -1239,44 +1230,14 @@ impl Hypervisor {
                 }
             }
 
-            WaitStatus::Stopped(_, Signal::Posix(SIGSYS)) => {
-                // SIGSYS is raised by seccomp-bpf when a syscall is blocked. Mirage handles
-                // seccomp internally (via PTRACE_O_TRACESECCOMP events and syscall
-                // suppression), so the SIGSYS stop itself is purely an internal ptrace
-                // notification — safe to swallow.
-                debug!(pid = %thread.pid, "Swallowing SIGSYS stop");
-                Ok(ThreadAction::Resume)
-            }
-
-            WaitStatus::Stopped(_, Signal::Posix(SIGTRAP)) => {
-                // Internal ptrace stop
-                Ok(ThreadAction::Resume)
-            }
-
-            WaitStatus::Stopped(_, Signal::Posix(SIGSTOP)) => {
-                if thread.work.pending.sigstop_suppression {
-                    // This is the initial stop after a fork/clone, which must be swallowed.
-                    // The parent process (e.g. the shell) should not see this, otherwise it
-                    // will assume the child process has been suspended.
-                    thread.work.pending.sigstop_suppression = false;
-                    debug!("Swallowing initial SIGSTOP for new child process");
-                } else {
-                    // External SIGSTOP (e.g., kill -STOP, Ctrl+Z) — forward to tracee.
-                    debug!("Forwarding external SIGSTOP to tracee");
-                    thread
-                        .work
-                        .pending
-                        .signals
-                        .push_back(Signal::Posix(SIGSTOP));
-                }
-                Ok(ThreadAction::Resume)
-            }
-
             WaitStatus::Stopped(_, sig) => {
-                // Only queue signals that are NOT internal ptrace stops.
-                // SIGTRAP (handled above) is internal. SIGSTOP is now handled
-                // conditionally by its own arm above.
-                // This arm now also correctly handles real-time signals (Signal::Realtime).
+                // Deliver all real guest signals (including SIGSTOP, SIGTRAP,
+                // SIGSYS, SIGCONT, and real-time signals): Mirage always uses
+                // PTRACE_SEIZE + PTRACE_O_TRACESYSGOOD and never emits
+                // SECCOMP_RET_TRAP.
+                if sig == Signal::Posix(SIGCONT) {
+                    thread.work.in_group_stop = false;
+                }
                 debug!(?sig, "Queueing external signal for injection");
                 thread.work.pending.signals.push_back(sig);
 
@@ -1419,7 +1380,6 @@ fn drain_wake_pipe() {
 mod tests {
     use super::*;
     use crate::tracer::{
-        process_env::ProcessEnvironment,
         vfs::{AccessMode, Mount},
         work_state::PathRewrite,
     };
@@ -1470,7 +1430,6 @@ mod tests {
             root_index: HashMap::new(),
             root_by_stats: HashMap::new(),
             threads: HashMap::new(),
-            pending_children: HashSet::new(),
             wake_read: Some(read),
             ctrl_queue: None,
             ctrl_wake: None,
@@ -1498,7 +1457,6 @@ mod tests {
             root_index: HashMap::new(),
             root_by_stats: HashMap::new(),
             threads: HashMap::new(),
-            pending_children: HashSet::new(),
             wake_read: None,
             ctrl_queue: None,
             ctrl_wake: None,
@@ -1546,7 +1504,6 @@ mod tests {
             root_index: HashMap::new(),
             root_by_stats: HashMap::new(),
             threads: HashMap::new(),
-            pending_children: HashSet::new(),
             wake_read: None,
             ctrl_queue: Some(ctrl_queue),
             ctrl_wake: Some(ctrl_wake),
@@ -1601,7 +1558,6 @@ mod tests {
             root_index: HashMap::new(),
             root_by_stats: HashMap::new(),
             threads: HashMap::new(),
-            pending_children: HashSet::new(),
             wake_read: None,
             ctrl_queue: Some(ctrl_queue),
             ctrl_wake: Some(ctrl_wake),
@@ -1653,7 +1609,6 @@ mod tests {
             root_index: HashMap::new(),
             root_by_stats: HashMap::new(),
             threads: HashMap::new(),
-            pending_children: HashSet::new(),
             wake_read: None,
             ctrl_queue: Some(ctrl_queue),
             ctrl_wake: Some(ctrl_wake),
@@ -1787,70 +1742,6 @@ mod tests {
         assert!(
             !vfs.is_virtualized(&outside),
             "/tmp/foo is NOT in mount stack"
-        );
-    }
-
-    /// Tests that child context correctly inherits from parent, respecting
-    /// dirty flags. This verifies the fix for race conditions where child
-    /// events arrive before parent fork events.
-    #[test]
-    fn test_inheritance_safety_respects_dirty_flags() {
-        let host_identity = crate::config::IdentityConfig::from_host();
-        let parent_env = ProcessEnvironment::new(&host_identity);
-        parent_env.fs.lock().cwd = PathBuf::from("/work/parent");
-        parent_env.fs.lock().cwd_dirty = true;
-        parent_env
-            .files
-            .lock()
-            .fd_paths
-            .insert(3, PathBuf::from("/work/inherited"));
-
-        // Case 1: Child is clean, should inherit everything
-        let child_clean = ProcessEnvironment::new(&host_identity);
-        assert!(!child_clean.fs.lock().cwd_dirty);
-
-        // Simulate inheritance logic from dispatch_wait_status
-        if !child_clean.fs.lock().cwd_dirty {
-            child_clean.fs.lock().cwd = parent_env.cwd();
-        }
-        for (fd, path) in &parent_env.files.lock().fd_paths {
-            let mut files = child_clean.files.lock();
-            if !files.fd_dirty.contains(fd) {
-                files.fd_paths.insert(*fd, path.clone());
-            }
-        }
-
-        assert_eq!(child_clean.cwd(), PathBuf::from("/work/parent"));
-        assert_eq!(
-            child_clean.files.lock().fd_paths.get(&3).unwrap(),
-            &PathBuf::from("/work/inherited")
-        );
-
-        // Case 2: Child already modified CWD and FDs (the race condition)
-        let child_dirty = ProcessEnvironment::new(&host_identity);
-        child_dirty.fs.lock().cwd = PathBuf::from("/work/child_changed");
-        child_dirty.fs.lock().cwd_dirty = true;
-        child_dirty.files.lock().fd_dirty.insert(3); // Child already closed or reused FD 3
-
-        // Simulate inheritance logic from dispatch_wait_status
-        if !child_dirty.fs.lock().cwd_dirty {
-            child_dirty.fs.lock().cwd = parent_env.cwd();
-        }
-        for (fd, path) in &parent_env.files.lock().fd_paths {
-            let mut files = child_dirty.files.lock();
-            if !files.fd_dirty.contains(fd) {
-                files.fd_paths.insert(*fd, path.clone());
-            }
-        }
-
-        assert_eq!(
-            child_dirty.cwd(),
-            PathBuf::from("/work/child_changed"),
-            "Child's CWD should NOT be overwritten"
-        );
-        assert!(
-            !child_dirty.files.lock().fd_paths.contains_key(&3),
-            "Child's dirty FD should NOT be overwritten by parent"
         );
     }
 }

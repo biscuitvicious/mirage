@@ -20,10 +20,7 @@ use nix::{
     errno::Errno,
     sys::{
         ptrace,
-        signal::{
-            self,
-            Signal::{SIGKILL, SIGSTOP, SIGTRAP},
-        },
+        signal::Signal::{SIGKILL, SIGSTOP, SIGTRAP},
         wait::WaitStatus as NixWaitStatus,
     },
     unistd::{Pid, chdir, execve},
@@ -2121,13 +2118,8 @@ impl BootstrapForkChild {
         }
 
         let result = (|| -> std::result::Result<(), (StartupStage, Errno)> {
-            if self.seccomp {
-                self.await_parent_seize()
-                    .map_err(StartupStage::AwaitParent.errno_decorator())?;
-            } else {
-                ptrace::traceme().map_err(StartupStage::Traceme.errno_decorator())?;
-                signal::raise(SIGSTOP).map_err(StartupStage::RaiseStop.errno_decorator())?;
-            }
+            self.await_parent_seize()
+                .map_err(StartupStage::AwaitParent.errno_decorator())?;
 
             // The sync pipe is only a seize barrier. It must survive
             // posix_spawn's internal exec into the trampoline (so it can't be
@@ -2208,149 +2200,87 @@ impl BootstrapForkParent {
         let child_pid = self.tracee.pid;
         let total_start = Instant::now();
 
-        let status = if self.seccomp {
-            // 1. SEIZE the child with all ptrace options at once. Unlike TRACEME + setoptions,
-            //    SEIZE sets options atomically. It also enables PTRACE_EVENT_SECCOMP for future BPF
-            //    integration.
-            //
-            //    The child is blocked on the sync pipe and won't run until we
-            //    close sync_pipe_write below, so there's no race.
-            let full_opts = ptrace::Options::PTRACE_O_EXITKILL
-                | ptrace::Options::PTRACE_O_TRACESYSGOOD
-                | ptrace::Options::PTRACE_O_TRACEEXEC
-                | ptrace::Options::PTRACE_O_TRACEFORK
-                | ptrace::Options::PTRACE_O_TRACEVFORK
-                | ptrace::Options::PTRACE_O_TRACECLONE
-                | ptrace::Options::PTRACE_O_TRACEEXIT
-                | ptrace::Options::PTRACE_O_TRACESECCOMP;
+        // 1. SEIZE the child with all ptrace options at once (both with and without seccomp-BPF so
+        //    group-stop / PTRACE_LISTEN semantics are identical in both modes). Only
+        //    PTRACE_O_TRACESECCOMP is gated on `self.seccomp`.
+        //
+        //    The child is blocked on the sync pipe and won't run until we
+        //    close sync_pipe_write below, so there's no race.
+        let mut full_opts = ptrace::Options::PTRACE_O_EXITKILL
+            | ptrace::Options::PTRACE_O_TRACESYSGOOD
+            | ptrace::Options::PTRACE_O_TRACEEXEC
+            | ptrace::Options::PTRACE_O_TRACEFORK
+            | ptrace::Options::PTRACE_O_TRACEVFORK
+            | ptrace::Options::PTRACE_O_TRACECLONE
+            | ptrace::Options::PTRACE_O_TRACEEXIT;
+        if self.seccomp {
+            full_opts |= ptrace::Options::PTRACE_O_TRACESECCOMP;
+        }
 
-            seize(child_pid, full_opts).with_context(|| {
-                format!(
-                    "Failed to seize child {:?} with options {:?}",
-                    child_pid, full_opts,
-                )
-            })?;
+        seize(child_pid, full_opts).with_context(|| {
+            format!(
+                "Failed to seize child {:?} with options {:?}",
+                child_pid, full_opts,
+            )
+        })?;
 
-            // 2. Release the sync pipe barrier so the child unblocks from read() and proceeds to
-            //    install the seccomp-bpf filter and call execve.
-            unsafe { libc::close(self.sync_pipe_write) };
+        // 2. Release the sync pipe barrier so the child unblocks from read() and proceeds to
+        //    (optionally) install the seccomp-bpf filter and call execve (or raise its closure
+        //    setup SIGSTOP).
+        unsafe { libc::close(self.sync_pipe_write) };
 
-            // 3. WAIT FOR THE SETUP STOP. For guests, that is the execve stop (the kernel stops the
-            //    child before the first instruction of the new binary); for in-guest closures there
-            //    is no re-exec, so the child raises SIGSTOP after its setup instead.
-            // 3. WAIT FOR THE EXECVE STOP (guests) or the closure setup stop (in-guest closures: no
-            //    re-exec, so the child raises SIGSTOP).
-            if self.is_closure {
-                self.wait_for_closure_setup_stop(child_pid)?
-            } else {
-                loop {
-                    let status =
-                        waitpid(child_pid, None).context("Failed waiting for execve stop")?;
-                    match status {
-                        WaitStatus::PtraceEvent(_, SIGTRAP, event)
-                            if event == ptrace::Event::PTRACE_EVENT_EXEC as i32 =>
-                        {
-                            // posix_spawn re-execs this same binary as a trampoline
-                            // (argv[1] == "__mirage_trampoline__") before the guest
-                            // command is bootstrapped. The trampoline's own execve is
-                            // a host-path syscall that must never reach the hypervisor;
-                            // skip it and keep waiting for the guest command's exec.
-                            if Self::is_trampoline_exec(child_pid) {
-                                ptrace::cont(child_pid, None).with_context(|| {
-                                    format!("Failed to cont after trampoline exec {:?}", status)
-                                })?;
-                                continue;
-                            }
-                            break status;
-                        }
-                        WaitStatus::PtraceEvent(_, _, _) => {
-                            ptrace::cont(child_pid, None).with_context(|| {
-                                format!("Failed to cont after intermediate event {:?}", status)
-                            })?;
-                        }
-                        WaitStatus::Exited(_, code) => {
-                            if let Ok(Some((stage, errno))) =
-                                Self::read_child_status_pipe(self.read_error_fd, child_pid)
-                            {
-                                bail!(
-                                    "Child exited with code {}. Startup failed at [{:?}]: {}",
-                                    code,
-                                    stage,
-                                    errno
-                                );
-                            }
-                            bail!("Child exited with code {} before execve stop", code);
-                        }
-                        // Signals (e.g. SIGWINCH from terminal resize) can arrive during bootstrap
-                        // under high parallelism. Forward them and keep waiting rather than
-                        // bailing.
-                        WaitStatus::Stopped(pid, sig) => {
-                            resume_cont(pid, Some(sig)).with_context(|| {
-                                format!("Failed to forward signal {:?} during execve wait", sig)
-                            })?;
-                        }
-                        other => {
-                            bail!("Unexpected status waiting for execve: {:?}", other);
-                        }
-                    }
-                }
-            }
+        // 3. WAIT FOR THE EXECVE STOP (guests) or the closure setup stop (in-guest closures: no
+        //    re-exec, so the child raises SIGSTOP).
+        let status = if self.is_closure {
+            self.wait_for_closure_setup_stop(child_pid)?
         } else {
-            // 1. Catch raise(SIGSTOP) from the child
-            let status = waitpid(child_pid, None).context("Failed initial waitpid")?;
-            match status {
-                WaitStatus::Stopped(_, linux::signal::Signal::Posix(SIGSTOP)) => {}
-                _ => bail!("Unexpected status waiting for SIGSTOP: {:?}", status),
-            }
-
-            // 2. Set minimal flags. TRACEEXEC is key. EXITKILL for safety.
-            let minimal_opts = ptrace::Options::PTRACE_O_EXITKILL
-                | ptrace::Options::PTRACE_O_TRACESYSGOOD
-                | ptrace::Options::PTRACE_O_TRACEEXEC;
-
-            ptrace::setoptions(child_pid, minimal_opts).with_context(|| {
-                format!(
-                    "Failed to set ptrace options for child {:?}: {:?}",
-                    child_pid, minimal_opts,
-                )
-            })?;
-
-            // 3. Let the child continue until EXECVE is done.
-            // We use CONT to skip the old address space's dying breaths.
-            ptrace::cont(child_pid, None).context("Failed to continue child")?;
-
-            // 4. WAIT FOR EXECVE STOP
-            // The kernel stops the child exactly before the first instruction of the new
-            // binary. Drain signals (e.g. SIGWINCH from terminal resize under
-            // high parallelism) by forwarding them and looping, same as the
-            // seccomp path above. For in-guest closures, wait for the child's
-            // post-setup SIGSTOP instead (there is no re-exec).
             loop {
                 let status = waitpid(child_pid, None).context("Failed waiting for execve stop")?;
                 match status {
                     WaitStatus::PtraceEvent(_, SIGTRAP, event)
                         if event == ptrace::Event::PTRACE_EVENT_EXEC as i32 =>
                     {
-                        if self.is_closure {
+                        // posix_spawn re-execs this same binary as a trampoline
+                        // (argv[1] == "__mirage_trampoline__") before the guest
+                        // command is bootstrapped. The trampoline's own execve is
+                        // a host-path syscall that must never reach the hypervisor;
+                        // skip it and keep waiting for the guest command's exec.
+                        if Self::is_trampoline_exec(child_pid) {
                             ptrace::cont(child_pid, None).with_context(|| {
-                                format!("Failed to cont after unexpected exec {:?}", status)
+                                format!("Failed to cont after trampoline exec {:?}", status)
                             })?;
                             continue;
                         }
                         break status;
                     }
-                    WaitStatus::Stopped(_pid, linux::signal::Signal::Posix(SIGSTOP))
-                        if self.is_closure =>
-                    {
-                        break status;
+                    WaitStatus::PtraceEvent(_, _, _) => {
+                        ptrace::cont(child_pid, None).with_context(|| {
+                            format!("Failed to cont after intermediate event {:?}", status)
+                        })?;
                     }
+                    WaitStatus::Exited(_, code) => {
+                        if let Ok(Some((stage, errno))) =
+                            Self::read_child_status_pipe(self.read_error_fd, child_pid)
+                        {
+                            bail!(
+                                "Child exited with code {}. Startup failed at [{:?}]: {}",
+                                code,
+                                stage,
+                                errno
+                            );
+                        }
+                        bail!("Child exited with code {} before execve stop", code);
+                    }
+                    // Signals (e.g. SIGWINCH from terminal resize) can arrive during bootstrap
+                    // under high parallelism. Forward them and keep waiting rather than
+                    // bailing.
                     WaitStatus::Stopped(pid, sig) => {
                         resume_cont(pid, Some(sig)).with_context(|| {
                             format!("Failed to forward signal {:?} during execve wait", sig)
                         })?;
                     }
                     other => {
-                        bail!("Unexpected status waiting for execve stop: {:?}", other);
+                        bail!("Unexpected status waiting for execve: {:?}", other);
                     }
                 }
             }
@@ -2371,25 +2301,6 @@ impl BootstrapForkParent {
                     ptrace::Event::PTRACE_EVENT_EXEC as i32,
                 )
         {
-            if !self.seccomp {
-                // Enable fork/vfork/clone/exit tracing so the hypervisor can
-                // supervise the entire process tree, not just the root child.
-                let full_opts = ptrace::Options::PTRACE_O_EXITKILL
-                    | ptrace::Options::PTRACE_O_TRACESYSGOOD
-                    | ptrace::Options::PTRACE_O_TRACEEXEC
-                    | ptrace::Options::PTRACE_O_TRACEFORK
-                    | ptrace::Options::PTRACE_O_TRACEVFORK
-                    | ptrace::Options::PTRACE_O_TRACECLONE
-                    | ptrace::Options::PTRACE_O_TRACEEXIT;
-
-                ptrace::setoptions(child_pid, full_opts).with_context(|| {
-                    format!(
-                        "Failed to set full ptrace options for child {:?}",
-                        child_pid
-                    )
-                })?;
-            }
-
             // Create the root thread supervisor
             let mut root_thread = TracedThread::new(
                 self.tracee,

@@ -16,7 +16,6 @@ pub fn synthetic_entry(
 
     debug!(fd, "CLOSE: Suppressing close for synthetic FD");
     let mut files = thread.env.files.lock();
-    files.fd_dirty.insert(fd);
     if files.fd_paths.remove(&fd).is_some() {
         thread.vfs.lock().close_readdir_session(ReaddirSessionKey {
             tgid: thread.tgid,
@@ -34,7 +33,6 @@ pub fn cleanup_exit(thread: &mut TracedThread, syscall: &CurrentSyscall) {
     let fd = syscall.args[0];
     if let Ok(0) = syscall.result {
         let mut files = thread.env.files.lock();
-        files.fd_dirty.insert(fd);
         if files.fd_paths.remove(&fd).is_some() {
             thread.vfs.lock().close_readdir_session(ReaddirSessionKey {
                 tgid: thread.tgid,
@@ -88,15 +86,8 @@ pub fn range_cleanup_exit(thread: &mut TracedThread, syscall: &mut CurrentSyscal
         thread.env.unshare_files();
     }
 
-    // Even if it's CLOEXEC, the FD state has mutated, so we mark it dirty.
-    info!(
-        first,
-        last, is_cloexec, is_unshare, "CLOSE_RANGE: Marking range as dirty"
-    );
-    let mut files = thread.env.files.lock();
-    files.add_dirty_range(first, last);
-
     if !is_cloexec && syscall.result.is_ok() {
+        let mut files = thread.env.files.lock();
         let to_remove: Vec<u64> = files
             .fd_paths
             .keys()

@@ -3,7 +3,6 @@ use std::{
     ffi::OsString,
     fs::File,
     io::{Read, Seek, SeekFrom},
-    ops::RangeInclusive,
     os::unix::ffi::OsStringExt,
     path::PathBuf,
 };
@@ -201,22 +200,18 @@ impl UtsState {
 pub struct FsState {
     /// Current working directory from the guest's perspective.
     pub cwd: PathBuf,
-    /// Whether the CWD has been explicitly modified by this process.
-    pub cwd_dirty: bool,
 }
 
 impl FsState {
     pub fn new() -> Self {
         Self {
             cwd: PathBuf::from("/"),
-            cwd_dirty: false,
         }
     }
 
     pub fn fork_clone(&self) -> Self {
         Self {
             cwd: self.cwd.clone(),
-            cwd_dirty: false,
         }
     }
 }
@@ -240,11 +235,6 @@ pub struct FdTable {
     /// These FDs don't correspond to real kernel FDs and must be handled
     /// specially.
     pub synthetic_fds: HashSet<u64>,
-    /// Tracks FDs that have been modified (opened, closed, duped) by this
-    /// process.
-    pub fd_dirty: HashSet<u64>,
-    /// Merged ranges of dirty FDs for efficient close_range handling.
-    pub fd_dirty_ranges: Vec<RangeInclusive<u64>>,
 }
 
 impl FdTable {
@@ -252,64 +242,6 @@ impl FdTable {
         Self {
             fd_paths: self.fd_paths.clone(),
             synthetic_fds: self.synthetic_fds.clone(),
-            fd_dirty: HashSet::new(),
-            fd_dirty_ranges: Vec::new(),
-        }
-    }
-
-    pub fn is_fd_dirty(&self, fd: u64) -> bool {
-        self.fd_dirty.contains(&fd) || self.fd_dirty_ranges.iter().any(|r| r.contains(&fd))
-    }
-
-    pub fn add_dirty_range(&mut self, first: u64, last: u64) {
-        if first > last {
-            return;
-        }
-
-        let mut new_range = first..=last;
-
-        let mut i = 0;
-        while i < self.fd_dirty_ranges.len() {
-            let r = &self.fd_dirty_ranges[i];
-
-            let r_end_plus_1 = r.end().checked_add(1);
-            let new_range_end_plus_1 = new_range.end().checked_add(1);
-
-            let ranges_overlap = *new_range.start() <= *r.end() && *new_range.end() >= *r.start();
-
-            let overlap_or_adjacent = ranges_overlap
-                || r_end_plus_1.is_some_and(|val| *new_range.start() == val)
-                || new_range_end_plus_1.is_some_and(|val| *r.start() == val);
-
-            if overlap_or_adjacent {
-                let start = std::cmp::min(*new_range.start(), *r.start());
-                let end = std::cmp::max(*new_range.end(), *r.end());
-                new_range = start..=end;
-                self.fd_dirty_ranges.remove(i);
-            } else {
-                i += 1;
-            }
-        }
-
-        self.fd_dirty_ranges.push(new_range);
-
-        if self.fd_dirty_ranges.len() > 16 {
-            self.fd_dirty_ranges.sort_by_key(|r| *r.start());
-            let mut new_ranges = Vec::with_capacity(self.fd_dirty_ranges.len());
-            if let Some(first_r) = self.fd_dirty_ranges.first().cloned() {
-                let mut current = first_r;
-                for next in self.fd_dirty_ranges.iter().skip(1) {
-                    let current_end_plus_1 = current.end().checked_add(1);
-                    if current_end_plus_1.is_some_and(|val| *next.start() <= val) {
-                        current = *current.start()..=std::cmp::max(*current.end(), *next.end());
-                    } else {
-                        new_ranges.push(current);
-                        current = next.clone();
-                    }
-                }
-                new_ranges.push(current);
-            }
-            self.fd_dirty_ranges = new_ranges;
         }
     }
 }
@@ -624,43 +556,6 @@ mod tests {
         uts.close_pending_fd(10, 1);
         uts.close_pending_range(10, 0, 10);
         uts.close_pending_tgid(10);
-    }
-
-    #[test]
-    fn test_add_dirty_range_max() {
-        let env = ProcessEnvironment::new(&test_identity());
-        let mut files = env.files.lock();
-        files.add_dirty_range(100, u64::MAX);
-        assert!(files.is_fd_dirty(100));
-        assert!(files.is_fd_dirty(1000));
-        assert!(files.is_fd_dirty(u64::MAX));
-        assert!(!files.is_fd_dirty(99));
-    }
-
-    #[test]
-    fn test_is_fd_dirty_ranges() {
-        let env = ProcessEnvironment::new(&test_identity());
-        let mut files = env.files.lock();
-        files.add_dirty_range(10, 20);
-        assert!(files.is_fd_dirty(10));
-        assert!(files.is_fd_dirty(15));
-        assert!(files.is_fd_dirty(20));
-        assert!(!files.is_fd_dirty(9));
-        assert!(!files.is_fd_dirty(21));
-    }
-
-    #[test]
-    fn test_add_dirty_range_merging() {
-        let env = ProcessEnvironment::new(&test_identity());
-        let mut files = env.files.lock();
-        files.add_dirty_range(10, 20);
-        files.add_dirty_range(21, 30);
-        assert_eq!(files.fd_dirty_ranges.len(), 1);
-        assert_eq!(files.fd_dirty_ranges[0], 10..=30);
-
-        files.add_dirty_range(5, 9);
-        assert_eq!(files.fd_dirty_ranges.len(), 1);
-        assert_eq!(files.fd_dirty_ranges[0], 5..=30);
     }
 
     #[test]

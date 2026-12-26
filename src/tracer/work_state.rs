@@ -80,10 +80,6 @@ pub struct PendingWorkState {
 
     /// Exit status captured when exit_group() is called.
     pub exit_group_status: Option<i32>,
-
-    /// Set when a new fork/clone child is created. Cleared when its SIGSTOP is
-    /// swallowed.
-    pub sigstop_suppression: bool,
 }
 
 use crate::registry::{DecodedArg, generated::Sysnr};

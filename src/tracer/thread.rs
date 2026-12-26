@@ -4,7 +4,9 @@ use crate::registry::generated::{Sysnr, Sysnr::*};
 use anyhow::{Context, Result, anyhow, bail};
 use linux::ptrace::{listen, resume_cont, resume_syscall};
 use nix::{
-    sys::signal::Signal::{self as NixSignal, SIGCONT, SIGSTOP, SIGTRAP},
+    sys::signal::Signal::{
+        self as NixSignal, SIGCONT, SIGSTOP, SIGTRAP, SIGTSTP, SIGTTIN, SIGTTOU,
+    },
     unistd::Pid,
 };
 use tracing::{Level, debug, debug_span, field::Empty, instrument, trace, warn};
@@ -102,15 +104,6 @@ impl TracedThread {
 
         let pending_signal = self.work.pending.signals.pop_front();
 
-        if !seccomp_mode {
-            return resume_syscall(self.pid, pending_signal).with_context(|| {
-                format!(
-                    "Failed to resume {:?} with PTRACE_SYSCALL (signal delivery: {:?})",
-                    self.pid, pending_signal
-                )
-            });
-        }
-
         if self.work.current_syscall.is_some() || self.work.pending.mmap_injection.is_some() {
             return resume_syscall(self.pid, pending_signal).with_context(|| {
                 format!(
@@ -123,6 +116,15 @@ impl TracedThread {
         if pending_signal.is_none() && self.work.in_group_stop {
             return listen(self.pid, None)
                 .with_context(|| format!("Failed to PTRACE_LISTEN {:?}", self.pid));
+        }
+
+        if !seccomp_mode {
+            return resume_syscall(self.pid, pending_signal).with_context(|| {
+                format!(
+                    "Failed to resume {:?} with PTRACE_SYSCALL (signal delivery: {:?})",
+                    self.pid, pending_signal
+                )
+            });
         }
 
         resume_cont(self.pid, pending_signal).with_context(|| {
@@ -258,47 +260,76 @@ impl TracedThread {
         Ok(ThreadAction::Resume)
     }
 
-    /// Handle a `PTRACE_EVENT_STOP` stop.
+    /// Handle a `PTRACE_EVENT_STOP` stop (SEIZE mode).
     ///
-    /// `signal` here comes from the `PtraceEvent` wait status, which always
-    /// carries a `nix::Signal` (SIGTRAP for group-stops).  We convert to our
-    /// `Signal` type before queuing so downstream code is uniform.
-    #[instrument(level = Level::TRACE, skip(self, seccomp_mode), fields(%self.pid), err)]
+    /// Per Linux `ptrace(2)`:
+    /// - `SIGTRAP`: initial stop on attach/clone OR wakeup from group-stop on `SIGCONT` → clear
+    ///   `in_group_stop` and resume normally.
+    /// - `SIGSTOP`/`SIGTSTP`/`SIGTTIN`/`SIGTTOU`: tracee has entered group-stop → set
+    ///   `in_group_stop = true` and return `ThreadAction::Resume` (never re-deliver the signal) so
+    ///   `resume()` issues `PTRACE_LISTEN`.
+    /// - `SIGCONT`: clear `in_group_stop` and resume.
+    #[instrument(level = Level::TRACE, skip(self, _seccomp_mode), fields(%self.pid), err)]
     pub fn handle_stop_event_stop(
         &mut self,
         signal: NixSignal,
-        seccomp_mode: bool,
+        _seccomp_mode: bool,
     ) -> Result<ThreadAction> {
-        if signal == SIGTRAP {
-            trace!("Swallowing ptrace-internal SIGTRAP");
-            return Ok(ThreadAction::Resume);
+        match signal {
+            SIGTRAP | SIGCONT => {
+                self.work.in_group_stop = false;
+                trace!(?signal, "PTRACE_EVENT_STOP non-group-stop/wakeup, resuming");
+                Ok(ThreadAction::Resume)
+            }
+            SIGSTOP | SIGTSTP | SIGTTIN | SIGTTOU => {
+                self.work.in_group_stop = true;
+                debug!(?signal, "Group-stop signal, resuming with PTRACE_LISTEN");
+                Ok(ThreadAction::Resume)
+            }
+            other => {
+                debug!(?other, "Unexpected signal in PTRACE_EVENT_STOP, resuming");
+                Ok(ThreadAction::Resume)
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_thread() -> TracedThread {
+        let stats = Shared::new(ProgramStats::default());
+        let vfs = Shared::new(VFS::new(stats.clone()));
+        let id = IdentityConfig::from_host();
+        TracedThread::new(TraceeThread::new(Pid::from_raw(42)), vfs, stats, &id)
+    }
+
+    #[test]
+    fn test_handle_stop_event_stop_group_stop_state_machine() {
+        let mut t = test_thread();
+
+        // Each group-stop signal sets in_group_stop=true and returns Resume (NOT Signal).
+        for sig in [SIGSTOP, SIGTSTP, SIGTTIN, SIGTTOU] {
+            t.work.in_group_stop = false;
+            let action = t.handle_stop_event_stop(sig, true).unwrap();
+            assert!(
+                matches!(action, ThreadAction::Resume),
+                "group-stop on {sig:?} must return Resume so PTRACE_LISTEN is issued"
+            );
+            assert!(t.work.in_group_stop);
+            assert!(t.work.pending.signals.is_empty());
+
+            // Waking via SIGTRAP PTRACE_EVENT_STOP clears in_group_stop.
+            let wake = t.handle_stop_event_stop(SIGTRAP, true).unwrap();
+            assert!(matches!(wake, ThreadAction::Resume));
+            assert!(!t.work.in_group_stop);
         }
 
-        if signal == SIGCONT {
-            self.work.in_group_stop = false;
-            debug!("Tracee received SIGCONT, leaving group-stop");
-            return Ok(ThreadAction::Signal(signal.into()));
-        }
-
-        if signal == SIGSTOP && self.work.pending.sigstop_suppression {
-            debug!("Suppressing initial kernel SIGSTOP for new fork/clone child");
-            self.work.pending.sigstop_suppression = false;
-            return Ok(ThreadAction::Resume);
-        }
-
-        let process_retention = if signal == SIGSTOP {
-            ThreadAction::Resume
-        } else {
-            ThreadAction::Signal(signal.into())
-        };
-
-        if seccomp_mode {
-            self.work.in_group_stop = true;
-            debug!(?signal, "Group-stop signal, resuming with PTRACE_LISTEN");
-            Ok(process_retention)
-        } else {
-            debug!(?signal, "Group-stop signal received in PTRACE_EVENT_STOP");
-            Ok(process_retention)
-        }
+        // SIGCONT PTRACE_EVENT_STOP also clears in_group_stop.
+        t.work.in_group_stop = true;
+        let cont = t.handle_stop_event_stop(SIGCONT, true).unwrap();
+        assert!(matches!(cont, ThreadAction::Resume));
+        assert!(!t.work.in_group_stop);
     }
 }
