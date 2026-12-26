@@ -331,6 +331,31 @@ impl TraceeMemory {
         Ok(buf)
     }
 
+    /// Reads exactly `buf.len()` bytes from the tracee's address space,
+    /// returning `EFAULT` if the read is partial (e.g. crosses into an
+    /// unmapped page).
+    pub fn read_exact_into(&self, address: u64, buf: &mut [u8]) -> nix::Result<()> {
+        if buf.is_empty() {
+            return Ok(());
+        }
+        let bytes_read = self.read_bytes_into(address, buf)?;
+        if bytes_read != buf.len() {
+            return Err(nix::Error::EFAULT);
+        }
+        Ok(())
+    }
+
+    /// Reads exactly `len` bytes from the tracee's address space into a `Vec`,
+    /// returning `EFAULT` on any partial read.
+    pub fn read_bytes_exact(&self, address: u64, len: usize) -> nix::Result<Vec<u8>> {
+        if len == 0 {
+            return Ok(Vec::new());
+        }
+        let mut buf = vec![0u8; len];
+        self.read_exact_into(address, &mut buf)?;
+        Ok(buf)
+    }
+
     /// Reads memory from the tracee's address space into a provided buffer.
     ///
     /// This method uses `process_vm_readv` for efficient cross-process memory

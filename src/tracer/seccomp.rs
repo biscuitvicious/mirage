@@ -88,6 +88,8 @@ use crate::registry::generated::Sysnr;
 
 #[cfg(target_arch = "x86_64")]
 pub const SECCOMP_TRACE_SYSCALLS: &[Sysnr] = &[
+    Sysnr::accept,            // AF_UNIX peer sockaddr reverse-mapping
+    Sysnr::accept4,           // AF_UNIX peer sockaddr reverse-mapping
     Sysnr::access,            // path permission check
     Sysnr::bind,              // AF_UNIX socket bind (path rewrite)
     Sysnr::chdir,             // working directory change
@@ -122,6 +124,8 @@ pub const SECCOMP_TRACE_SYSCALLS: &[Sysnr] = &[
     Sysnr::ftruncate,         // fd truncation (synthetic fd virtualization)
     Sysnr::futimesat,         // file timestamp update (dirfd variant, x86_64 legacy)
     Sysnr::getdents,          // directory listing (x86_64 legacy, VFS entry merging)
+    Sysnr::getpeername,       // AF_UNIX peer sockaddr reverse-mapping
+    Sysnr::getsockname,       // AF_UNIX local sockaddr reverse-mapping
     Sysnr::getxattr,          // path extended attribute read
     Sysnr::lgetxattr,         // symlink extended attribute read
     Sysnr::link,              // hard link creation (x86_64 legacy)
@@ -132,7 +136,13 @@ pub const SECCOMP_TRACE_SYSCALLS: &[Sysnr] = &[
     Sysnr::lsetxattr,         // symlink extended attribute write
     Sysnr::mknod,             // device/node creation (x86_64 legacy, device escape guard)
     Sysnr::mknodat,           // device/node creation (dirfd variant, device escape guard)
+    Sysnr::recvfrom,          // AF_UNIX sender sockaddr reverse-mapping
+    Sysnr::recvmmsg,          // AF_UNIX sender sockaddr reverse-mapping + SCM_RIGHTS
+    Sysnr::recvmsg,           // AF_UNIX sender sockaddr reverse-mapping + SCM_RIGHTS
     Sysnr::removexattr,       // path extended attribute remove
+    Sysnr::sendmmsg,          // AF_UNIX destination sockaddr rewrite
+    Sysnr::sendmsg,           // AF_UNIX destination sockaddr rewrite
+    Sysnr::sendto,            // AF_UNIX destination sockaddr rewrite
     Sysnr::setxattr,          // path extended attribute write
     Sysnr::fcntl,             // fd control operations
     Sysnr::fstat,             // fd stat (for synthetic fd virtualization)
@@ -193,6 +203,8 @@ pub const SECCOMP_TRACE_SYSCALLS: &[Sysnr] = &[
 
 #[cfg(target_arch = "aarch64")]
 pub const SECCOMP_TRACE_SYSCALLS: &[Sysnr] = &[
+    Sysnr::accept,            // AF_UNIX peer sockaddr reverse-mapping
+    Sysnr::accept4,           // AF_UNIX peer sockaddr reverse-mapping
     Sysnr::bind,              // AF_UNIX socket bind (path rewrite)
     Sysnr::chdir,             // working directory change
     Sysnr::clone,             // process/thread creation
@@ -220,6 +232,8 @@ pub const SECCOMP_TRACE_SYSCALLS: &[Sysnr] = &[
     Sysnr::fsetxattr,         // fd extended attribute write
     Sysnr::fstatfs,           // fd filesystem stat (for synthetic fd virtualization)
     Sysnr::ftruncate,         // fd truncation (synthetic fd virtualization)
+    Sysnr::getpeername,       // AF_UNIX peer sockaddr reverse-mapping
+    Sysnr::getsockname,       // AF_UNIX local sockaddr reverse-mapping
     Sysnr::getxattr,          // path extended attribute read
     Sysnr::lgetxattr,         // symlink extended attribute read
     Sysnr::linkat,            // hard link creation (dirfd variant)
@@ -229,7 +243,13 @@ pub const SECCOMP_TRACE_SYSCALLS: &[Sysnr] = &[
     Sysnr::lseek,             // directory fd seeking (rewinddir/seekdir/telldir)
     Sysnr::lsetxattr,         // symlink extended attribute write
     Sysnr::mknodat,           // device/node creation (dirfd variant, device escape guard)
+    Sysnr::recvfrom,          // AF_UNIX sender sockaddr reverse-mapping
+    Sysnr::recvmmsg,          // AF_UNIX sender sockaddr reverse-mapping + SCM_RIGHTS
+    Sysnr::recvmsg,           // AF_UNIX sender sockaddr reverse-mapping + SCM_RIGHTS
     Sysnr::removexattr,       // path extended attribute remove
+    Sysnr::sendmmsg,          // AF_UNIX destination sockaddr rewrite
+    Sysnr::sendmsg,           // AF_UNIX destination sockaddr rewrite
+    Sysnr::sendto,            // AF_UNIX destination sockaddr rewrite
     Sysnr::setxattr,          // path extended attribute write
     Sysnr::fcntl,             // fd control operations
     Sysnr::fstat,             // fd stat (for synthetic fd virtualization)

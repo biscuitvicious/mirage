@@ -189,6 +189,41 @@ pub static FANOTIFY_MARK: SyscallDef = SyscallDef {
     }),
 };
 
+pub static FCHMODAT2: SyscallDef = SyscallDef {
+    name: "fchmodat2",
+    args: &[
+        ArgDef {
+            name: "dirfd",
+            kind: ArgKind::Fd {
+                kind: FdKind::Directory,
+                optional: false,
+            },
+        },
+        ArgDef {
+            name: "pathname",
+            kind: ArgKind::PathPtr {
+                direction: Direction::In,
+                dirfd_arg_idx: Some(0),
+            },
+        },
+        ArgDef {
+            name: "mode",
+            kind: ArgKind::Int,
+        },
+        ArgDef {
+            name: "flags",
+            kind: ArgKind::Flags {
+                collection: "fchmodat2_flags",
+            },
+        },
+    ],
+    ret: RetType::Int,
+    paths: PathRelation::Single(SyscallPathDef {
+        path_idx: 1,
+        dirfd_idx: Some(0),
+    }),
+};
+
 pub static BIND: SyscallDef = SyscallDef {
     name: "bind",
     args: &[
@@ -251,6 +286,7 @@ pub static EXTRA_REGISTRY: &[(Sysnr, &SyscallDef)] = &[
     (Sysnr::fremovexattr, &FREMOVEXATTR),
     (Sysnr::inotify_add_watch, &INOTIFY_ADD_WATCH),
     (Sysnr::fanotify_mark, &FANOTIFY_MARK),
+    (Sysnr::fchmodat2, &FCHMODAT2),
     (Sysnr::bind, &BIND),
     (Sysnr::connect, &CONNECT),
 ];

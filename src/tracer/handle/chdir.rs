@@ -32,8 +32,9 @@ pub fn virtual_ancestor_entry(
     thread: &mut TracedThread,
     syscall: &mut CurrentSyscall,
 ) -> Result<ControlFlow<()>> {
-    let paths =
-        crate::registry::GLOBAL_REGISTRY.paths(syscall.nr, &syscall.args, &thread.tracee)?;
+    let Some(paths) = super::try_read_paths_entry(thread, syscall)? else {
+        return Ok(ControlFlow::Break(()));
+    };
     let path = match paths {
         SyscallPaths::Single(p) => match p.path {
             Some(path) => path,

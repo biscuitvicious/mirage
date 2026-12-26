@@ -5543,3 +5543,914 @@ fn test_statfs_fstatfs_ro_flag_and_synthetic_counts(#[case] gauntlet: Gauntlet) 
     let _: () = probe(())?;
     Ok(())
 }
+
+/// `fchmodat2` must be registered and virtualized through VFS (CoW on writable
+/// overlays, `EROFS` on read-only mounts, `AT_SYMLINK_NOFOLLOW` via `Links::Stop`,
+/// and `AT_EMPTY_PATH` enforcing RO/synthetic FD policies).
+#[apply(gauntlet_test)]
+fn test_fchmodat2_virtualization_and_flags(#[case] gauntlet: Gauntlet) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    if !gauntlet.is_library() {
+        return Ok(());
+    }
+
+    let ovl_tmp = tempfile::tempdir()?;
+    let ovl_lower = ovl_tmp.path().join("lower");
+    let ovl_upper = ovl_tmp.path().join("upper");
+    let ovl_work = ovl_tmp.path().join("work");
+    fs::create_dir_all(&ovl_lower)?;
+    fs::create_dir_all(&ovl_upper)?;
+    fs::create_dir_all(&ovl_work)?;
+    fs::write(ovl_lower.join("file.txt"), "hello")?;
+    fs::set_permissions(
+        ovl_lower.join("file.txt"),
+        fs::Permissions::from_mode(0o644),
+    )?;
+
+    let ro_tmp = tempfile::tempdir()?;
+    fs::write(ro_tmp.path().join("ro.txt"), "ro")?;
+    fs::set_permissions(
+        ro_tmp.path().join("ro.txt"),
+        fs::Permissions::from_mode(0o644),
+    )?;
+
+    std::os::unix::fs::symlink("/virt_fc2/ro/ro.txt", ovl_lower.join("link_to_ro"))?;
+
+    let mut mounts = gauntlet.mounts.clone();
+    mounts.push(mirage::Mount::Overlay {
+        mount_point: std::path::PathBuf::from("/virt_fc2/ovl"),
+        layers: vec![
+            mirage::tracer::vfs::OverlayLayer::Lower {
+                path: ovl_lower.clone(),
+            },
+            mirage::tracer::vfs::OverlayLayer::Upper {
+                path: ovl_upper.clone(),
+                work: Some(ovl_work),
+            },
+        ],
+    });
+    mounts.push(mirage::Mount::Bind {
+        mount_point: std::path::PathBuf::from("/virt_fc2/ro"),
+        host: ro_tmp.path().to_path_buf(),
+        mode: Some(AccessMode::ReadOnly),
+    });
+    let gauntlet = gauntlet.with_mounts(mounts);
+
+    let mirage = case_mirage(&gauntlet);
+    let probe = register_guest_entrypoint!(&mirage, |_unused: ()| -> GuestResult<(), String> {
+        let last_err = || io::Error::last_os_error().raw_os_error().unwrap_or(0);
+        let sys_fchmodat2 = mirage::registry::generated::Sysnr::fchmodat2.id() as libc::c_long;
+        let mut failures = Vec::new();
+
+        // 1. RO mount must return EROFS.
+        let rc = unsafe {
+            libc::syscall(
+                sys_fchmodat2,
+                libc::AT_FDCWD,
+                c"/virt_fc2/ro/ro.txt".as_ptr(),
+                0o600u32,
+                0i32,
+            )
+        };
+        if rc != -1 || last_err() != libc::EROFS {
+            failures.push(format!(
+                "fchmodat2(RO): expected (-1, EROFS), got ({rc}, {})",
+                last_err()
+            ));
+        }
+
+        // 2. Writable overlay lower file must CoW-chmod without mutating lower.
+        let rc = unsafe {
+            libc::syscall(
+                sys_fchmodat2,
+                libc::AT_FDCWD,
+                c"/virt_fc2/ovl/file.txt".as_ptr(),
+                0o600u32,
+                0i32,
+            )
+        };
+        if rc != 0 {
+            if last_err() != libc::ENOSYS {
+                failures.push(format!(
+                    "fchmodat2(overlay lower): expected 0, got ({rc}, {})",
+                    last_err()
+                ));
+            }
+        } else {
+            let mode = fs::metadata("/virt_fc2/ovl/file.txt")
+                .map(|m| m.permissions().mode() & 0o777)
+                .unwrap_or(0);
+            if mode != 0o600 {
+                failures.push(format!(
+                    "fchmodat2(overlay lower): expected mode 0o600, got {:o}",
+                    mode
+                ));
+            }
+        }
+
+        // 3. AT_SYMLINK_NOFOLLOW on symlink pointing to RO file must NOT follow into the RO target
+        //    (so must not fail with EROFS).
+        let rc = unsafe {
+            libc::syscall(
+                sys_fchmodat2,
+                libc::AT_FDCWD,
+                c"/virt_fc2/ovl/link_to_ro".as_ptr(),
+                0o600u32,
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        };
+        let err = last_err();
+        if rc == 0 || err == libc::EROFS {
+            failures.push(format!(
+                "fchmodat2(AT_SYMLINK_NOFOLLOW -> ro): expected EOPNOTSUPP/ENOSYS, got ({rc}, {err})"
+            ));
+        }
+
+        // 4. AT_EMPTY_PATH on open RO FD must return EROFS, and on synthetic virtual-ancestor FD
+        //    must return EBUSY.
+        let ro_fd = unsafe { libc::open(c"/virt_fc2/ro/ro.txt".as_ptr(), libc::O_RDONLY) };
+        if ro_fd < 0 {
+            failures.push(format!("open(ro.txt) failed: {}", last_err()));
+        } else {
+            let rc = unsafe {
+                libc::syscall(
+                    sys_fchmodat2,
+                    ro_fd,
+                    c"".as_ptr(),
+                    0o600u32,
+                    libc::AT_EMPTY_PATH,
+                )
+            };
+            if rc != -1 || last_err() != libc::EROFS {
+                failures.push(format!(
+                    "fchmodat2(ro_fd, '', AT_EMPTY_PATH): expected (-1, EROFS), got ({rc}, {})",
+                    last_err()
+                ));
+            }
+            unsafe { libc::close(ro_fd) };
+        }
+
+        let synth_fd =
+            unsafe { libc::open(c"/virt_fc2".as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY) };
+        if synth_fd < 0 {
+            failures.push(format!("open(/virt_fc2) failed: {}", last_err()));
+        } else {
+            let rc = unsafe {
+                libc::syscall(
+                    sys_fchmodat2,
+                    synth_fd,
+                    c"".as_ptr(),
+                    0o755u32,
+                    libc::AT_EMPTY_PATH,
+                )
+            };
+            if rc != -1 || last_err() != libc::EBUSY {
+                failures.push(format!(
+                    "fchmodat2(synth_fd, '', AT_EMPTY_PATH): expected (-1, EBUSY), got ({rc}, {})",
+                    last_err()
+                ));
+            }
+            unsafe { libc::close(synth_fd) };
+        }
+
+        if !failures.is_empty() {
+            return Err(failures.join("\n"));
+        }
+        Ok(())
+    });
+    let _: () = probe(())?;
+
+    // Verify lower file was untouched by CoW fchmodat2.
+    let lower_mode = fs::metadata(ovl_lower.join("file.txt"))?
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(
+        lower_mode, 0o644,
+        "fchmodat2 must not mutate overlay lower file"
+    );
+    Ok(())
+}
+
+/// Guest-supplied bad/unmapped pointers (including partial reads straddling a
+/// `PROT_NONE` guard page) across `openat`, `openat2`, `chdir`, `execve`, and
+/// `bind`/`connect` must return `-EFAULT`/`-EINVAL`/`-ENOTSOCK`/`-EADDRINUSE`
+/// without crashing the tracer or killing the guest or mutating overlay upper.
+#[apply(gauntlet_test)]
+fn test_guest_efault_on_entry_syscalls_does_not_kill_guest(
+    #[case] gauntlet: Gauntlet,
+) -> Result<()> {
+    if !gauntlet.is_library() {
+        return Ok(());
+    }
+
+    let ovl_tmp = tempfile::tempdir_in("/tmp")?;
+    let ovl_lower = ovl_tmp.path().join("lo");
+    let ovl_upper = ovl_tmp.path().join("up");
+    let ovl_work = ovl_tmp.path().join("wk");
+    fs::create_dir_all(ovl_lower.join("sub"))?;
+    fs::create_dir_all(&ovl_upper)?;
+    fs::create_dir_all(&ovl_work)?;
+    fs::write(ovl_lower.join("existing.txt"), "keep")?;
+
+    let mut mounts = gauntlet.mounts.clone();
+    mounts.push(mirage::Mount::Overlay {
+        mount_point: std::path::PathBuf::from("/ef_ovl"),
+        layers: vec![
+            mirage::tracer::vfs::OverlayLayer::Lower {
+                path: ovl_lower.clone(),
+            },
+            mirage::tracer::vfs::OverlayLayer::Upper {
+                path: ovl_upper.clone(),
+                work: Some(ovl_work),
+            },
+        ],
+    });
+    let gauntlet = gauntlet.with_mounts(mounts);
+
+    let mirage = case_mirage(&gauntlet);
+    let probe = register_guest_entrypoint!(&mirage, |_unused: ()| -> GuestResult<(), String> {
+        let last_err = || io::Error::last_os_error().raw_os_error().unwrap_or(0);
+        let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
+        let mapping = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                page_size * 2,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        if mapping == libc::MAP_FAILED {
+            return Err(format!("mmap failed: {}", last_err()));
+        }
+        let guard = unsafe { mapping.cast::<u8>().add(page_size) };
+        if unsafe { libc::mprotect(guard.cast(), page_size, libc::PROT_NONE) } != 0 {
+            return Err(format!("mprotect failed: {}", last_err()));
+        }
+
+        let mut failures = Vec::new();
+        let mut expect_errno = |label: &str, rc: libc::c_long, expected: i32| {
+            let err = last_err();
+            if rc != -1 || err != expected {
+                failures.push(format!(
+                    "{label}: expected (-1, {expected}), got ({rc}, {err})"
+                ));
+            }
+        };
+
+        // 1. openat with unmapped path pointer.
+        let rc = unsafe {
+            libc::syscall(
+                libc::SYS_openat,
+                libc::AT_FDCWD,
+                guard,
+                libc::O_RDONLY,
+                0u32,
+            )
+        };
+        expect_errno("openat(bad_path)", rc, libc::EFAULT);
+
+        // 2. openat2 with unmapped open_how pointer.
+        let sys_openat2 = mirage::registry::generated::Sysnr::openat2.id() as libc::c_long;
+        let rc = unsafe {
+            libc::syscall(
+                sys_openat2,
+                libc::AT_FDCWD,
+                c"/ef_ovl/existing.txt".as_ptr(),
+                guard,
+                24usize,
+            )
+        };
+        expect_errno("openat2(bad_how)", rc, libc::EFAULT);
+
+        // 3. chdir with unmapped path pointer.
+        let rc = unsafe { libc::syscall(libc::SYS_chdir, guard) };
+        expect_errno("chdir(bad_path)", rc, libc::EFAULT);
+
+        // 4. execve with unmapped path, unmapped argv, and unmapped envp.
+        let rc = unsafe {
+            libc::syscall(
+                libc::SYS_execve,
+                guard,
+                std::ptr::null::<*const libc::c_char>(),
+                std::ptr::null::<*const libc::c_char>(),
+            )
+        };
+        expect_errno("execve(bad_path)", rc, libc::EFAULT);
+
+        let rc = unsafe {
+            libc::syscall(
+                libc::SYS_execve,
+                c"/bin/true".as_ptr(),
+                guard,
+                std::ptr::null::<*const libc::c_char>(),
+            )
+        };
+        expect_errno("execve(bad_argv)", rc, libc::EFAULT);
+
+        let argv_ok: [*const libc::c_char; 2] = [c"/bin/true".as_ptr(), std::ptr::null()];
+        let rc = unsafe {
+            libc::syscall(
+                libc::SYS_execve,
+                c"/bin/true".as_ptr(),
+                argv_ok.as_ptr(),
+                guard,
+            )
+        };
+        expect_errno("execve(bad_envp)", rc, libc::EFAULT);
+
+        // 5. AF_UNIX bind/connect partial-read page-straddling tests and addrlen bounds.
+        let sock = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0) };
+        if sock < 0 {
+            return Err(format!("socket failed: {}", last_err()));
+        }
+
+        // Straddling 1 byte before PROT_NONE (previously panicked on family_bytes[1]).
+        let one_before_guard = unsafe { guard.sub(1) };
+        unsafe { *one_before_guard = (libc::AF_UNIX as u16).to_ne_bytes()[0] };
+        let rc = unsafe { libc::bind(sock, one_before_guard.cast(), 16) } as libc::c_long;
+        expect_errno("bind(1-byte straddling family)", rc, libc::EFAULT);
+
+        // Straddling inside sun_path (2-byte family + 4 bytes of path readable, rest PROT_NONE).
+        let six_before_guard = unsafe { guard.sub(6) };
+        let fam = (libc::AF_UNIX as u16).to_ne_bytes();
+        unsafe {
+            *six_before_guard = fam[0];
+            *six_before_guard.add(1) = fam[1];
+            std::ptr::copy_nonoverlapping(b"/ef_".as_ptr(), six_before_guard.add(2), 4);
+        }
+        let rc = unsafe { libc::bind(sock, six_before_guard.cast(), 20) } as libc::c_long;
+        expect_errno("bind(straddling sun_path)", rc, libc::EFAULT);
+
+        // Negative addrlen and oversized addrlen (> sizeof(sockaddr_un) == 110) must be EINVAL.
+        let mut big_addr = [0u8; 128];
+        big_addr[0..2].copy_from_slice(&fam);
+        let p = b"/ef_ovl/oversize.sock";
+        big_addr[2..2 + p.len()].copy_from_slice(p);
+        let rc = unsafe {
+            libc::syscall(
+                libc::SYS_bind,
+                sock,
+                big_addr.as_ptr(),
+                (-1i32) as libc::c_long,
+            )
+        };
+        expect_errno("bind(negative addrlen)", rc, libc::EINVAL);
+
+        let rc =
+            unsafe { libc::syscall(libc::SYS_bind, sock, big_addr.as_ptr(), 115 as libc::c_long) };
+        expect_errno("bind(addrlen > 110)", rc, libc::EINVAL);
+
+        // bind on non-socket FD must fail with ENOTSOCK and NOT create upper/sub.
+        let mut sub_addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+        sub_addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+        let sub_path = b"/ef_ovl/sub/nosock.sock";
+        for (i, &b) in sub_path.iter().enumerate() {
+            sub_addr.sun_path[i] = b as libc::c_char;
+        }
+        let sub_len = (2 + sub_path.len() + 1) as libc::socklen_t;
+        let reg_fd = unsafe { libc::open(c"/ef_ovl/existing.txt".as_ptr(), libc::O_RDONLY) };
+        if reg_fd >= 0 {
+            let rc = unsafe {
+                libc::bind(
+                    reg_fd,
+                    (&sub_addr as *const libc::sockaddr_un).cast(),
+                    sub_len,
+                )
+            } as libc::c_long;
+            expect_errno("bind(non-socket fd)", rc, libc::ENOTSOCK);
+            unsafe { libc::close(reg_fd) };
+        }
+
+        // bind on already-existing lower file must fail with EADDRINUSE and NOT copy it up.
+        let mut ex_addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+        ex_addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+        let ex_path = b"/ef_ovl/existing.txt";
+        for (i, &b) in ex_path.iter().enumerate() {
+            ex_addr.sun_path[i] = b as libc::c_char;
+        }
+        let ex_len = (2 + ex_path.len() + 1) as libc::socklen_t;
+        let rc = unsafe { libc::bind(sock, (&ex_addr as *const libc::sockaddr_un).cast(), ex_len) }
+            as libc::c_long;
+        expect_errno("bind(existing lower file)", rc, libc::EADDRINUSE);
+
+        unsafe {
+            libc::close(sock);
+            libc::munmap(mapping, page_size * 2);
+        }
+
+        if !failures.is_empty() {
+            return Err(failures.join("\n"));
+        }
+        Ok(())
+    });
+    let _: () = probe(())?;
+
+    assert!(
+        !ovl_upper.join("sub").exists(),
+        "failed bind on non-socket FD must not create upper/sub"
+    );
+    assert!(
+        !ovl_upper.join("existing.txt").exists(),
+        "failed bind on existing lower file must not copy it up to upper"
+    );
+    Ok(())
+}
+
+/// Complete `AF_UNIX` coverage: `getsockname`, `getpeername`, `accept`/`accept4`,
+/// connectionless `SOCK_DGRAM` (`sendto`, `sendmsg`, `sendmmsg`, `recvfrom`,
+/// `recvmsg`, `recvmmsg`) address virtualization & reverse-mapping, and
+/// `SCM_RIGHTS` FD passing into VFS-tracked `fd_paths`.
+#[apply(gauntlet_test)]
+fn test_af_unix_dgram_send_recv_socknames_and_scm_rights(#[case] gauntlet: Gauntlet) -> Result<()> {
+    if !gauntlet.is_library() {
+        return Ok(());
+    }
+
+    let rw_tmp = tempfile::tempdir_in("/tmp")?;
+    let ovl_tmp = tempfile::tempdir_in("/tmp")?;
+    let ovl_lower = ovl_tmp.path().join("lo");
+    let ovl_upper = ovl_tmp.path().join("up");
+    let ovl_work = ovl_tmp.path().join("wk");
+    fs::create_dir_all(ovl_lower.join("sub"))?;
+    fs::write(ovl_lower.join("sub/data.txt"), "from_scm_rights")?;
+    fs::create_dir_all(&ovl_upper)?;
+    fs::create_dir_all(&ovl_work)?;
+
+    let mut mounts = gauntlet.mounts.clone();
+    mounts.push(mirage::Mount::Bind {
+        mount_point: std::path::PathBuf::from("/vs/rw"),
+        host: rw_tmp.path().to_path_buf(),
+        mode: Some(AccessMode::ReadWrite),
+    });
+    mounts.push(mirage::Mount::Overlay {
+        mount_point: std::path::PathBuf::from("/vs/ovl"),
+        layers: vec![
+            mirage::tracer::vfs::OverlayLayer::Lower {
+                path: ovl_lower.clone(),
+            },
+            mirage::tracer::vfs::OverlayLayer::Upper {
+                path: ovl_upper.clone(),
+                work: Some(ovl_work),
+            },
+        ],
+    });
+    let gauntlet = gauntlet.with_mounts(mounts);
+
+    let mirage = case_mirage(&gauntlet);
+    let probe = register_guest_entrypoint!(&mirage, |_unused: ()| -> GuestResult<(), String> {
+        let last_err = || io::Error::last_os_error().raw_os_error().unwrap_or(0);
+        let make_unix_addr = |path: &[u8]| -> (libc::sockaddr_un, libc::socklen_t) {
+            let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+            addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+            for (i, &b) in path.iter().enumerate() {
+                addr.sun_path[i] = b as libc::c_char;
+            }
+            let len = (2 + path.len() + 1) as libc::socklen_t;
+            (addr, len)
+        };
+        let extract_unix_path = |addr: &libc::sockaddr_un, len: libc::socklen_t| -> Vec<u8> {
+            let n = (len as usize).saturating_sub(2).min(addr.sun_path.len());
+            let raw = unsafe { std::slice::from_raw_parts(addr.sun_path.as_ptr().cast::<u8>(), n) };
+            let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+            raw[..end].to_vec()
+        };
+
+        let mut failures = Vec::new();
+
+        // 1. Stream getsockname / getpeername / accept4 guest-path reverse mapping.
+        {
+            let srv = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0) };
+            let cli = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0) };
+            let (srv_addr, srv_len) = make_unix_addr(b"/vs/rw/srv.sock");
+            let (cli_addr, cli_len) = make_unix_addr(b"/vs/rw/cli.sock");
+
+            if unsafe { libc::bind(srv, (&srv_addr as *const libc::sockaddr_un).cast(), srv_len) }
+                != 0
+            {
+                return Err(format!("bind srv failed: {}", last_err()));
+            }
+            if unsafe { libc::listen(srv, 4) } != 0 {
+                return Err(format!("listen srv failed: {}", last_err()));
+            }
+            if unsafe { libc::bind(cli, (&cli_addr as *const libc::sockaddr_un).cast(), cli_len) }
+                != 0
+            {
+                return Err(format!("bind cli failed: {}", last_err()));
+            }
+
+            // getsockname(srv) -> "/vs/rw/srv.sock"
+            let mut out: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+            let mut out_len = std::mem::size_of::<libc::sockaddr_un>() as libc::socklen_t;
+            if unsafe {
+                libc::getsockname(
+                    srv,
+                    (&mut out as *mut libc::sockaddr_un).cast(),
+                    &mut out_len,
+                )
+            } != 0
+            {
+                failures.push(format!("getsockname(srv) failed: {}", last_err()));
+            } else {
+                let got = extract_unix_path(&out, out_len);
+                if got != b"/vs/rw/srv.sock" {
+                    failures.push(format!(
+                        "getsockname(srv): expected /vs/rw/srv.sock, got {:?}",
+                        String::from_utf8_lossy(&got)
+                    ));
+                }
+            }
+
+            if unsafe {
+                libc::connect(cli, (&srv_addr as *const libc::sockaddr_un).cast(), srv_len)
+            } != 0
+            {
+                return Err(format!("connect cli->srv failed: {}", last_err()));
+            }
+
+            // getpeername(cli) -> "/vs/rw/srv.sock"
+            let mut peer: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+            let mut peer_len = std::mem::size_of::<libc::sockaddr_un>() as libc::socklen_t;
+            if unsafe {
+                libc::getpeername(
+                    cli,
+                    (&mut peer as *mut libc::sockaddr_un).cast(),
+                    &mut peer_len,
+                )
+            } != 0
+            {
+                failures.push(format!("getpeername(cli) failed: {}", last_err()));
+            } else {
+                let got = extract_unix_path(&peer, peer_len);
+                if got != b"/vs/rw/srv.sock" {
+                    failures.push(format!(
+                        "getpeername(cli): expected /vs/rw/srv.sock, got {:?}",
+                        String::from_utf8_lossy(&got)
+                    ));
+                }
+            }
+
+            // accept4(srv) -> peer addr "/vs/rw/cli.sock"
+            let mut acc_addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+            let mut acc_len = std::mem::size_of::<libc::sockaddr_un>() as libc::socklen_t;
+            let accepted = unsafe {
+                libc::accept4(
+                    srv,
+                    (&mut acc_addr as *mut libc::sockaddr_un).cast(),
+                    &mut acc_len,
+                    libc::SOCK_CLOEXEC,
+                )
+            };
+            if accepted < 0 {
+                failures.push(format!("accept4 failed: {}", last_err()));
+            } else {
+                let got = extract_unix_path(&acc_addr, acc_len);
+                if got != b"/vs/rw/cli.sock" {
+                    failures.push(format!(
+                        "accept4(srv): expected /vs/rw/cli.sock, got {:?}",
+                        String::from_utf8_lossy(&got)
+                    ));
+                }
+                unsafe { libc::close(accepted) };
+            }
+
+            unsafe {
+                libc::close(cli);
+                libc::close(srv);
+            }
+        }
+
+        // 2. Connectionless SOCK_DGRAM: sendto / sendmsg / sendmmsg + recvfrom / recvmsg /
+        //    recvmmsg.
+        {
+            let dsrv = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_DGRAM, 0) };
+            let dcli = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_DGRAM, 0) };
+            let (dsrv_addr, dsrv_len) = make_unix_addr(b"/vs/ovl/dgram_srv.sock");
+            let (dcli_addr, dcli_len) = make_unix_addr(b"/vs/ovl/dgram_cli.sock");
+
+            if unsafe {
+                libc::bind(
+                    dsrv,
+                    (&dsrv_addr as *const libc::sockaddr_un).cast(),
+                    dsrv_len,
+                )
+            } != 0
+            {
+                return Err(format!("bind dsrv failed: {}", last_err()));
+            }
+            if unsafe {
+                libc::bind(
+                    dcli,
+                    (&dcli_addr as *const libc::sockaddr_un).cast(),
+                    dcli_len,
+                )
+            } != 0
+            {
+                return Err(format!("bind dcli failed: {}", last_err()));
+            }
+
+            // 2a. sendto -> recvfrom
+            let msg1 = b"via_sendto";
+            let n = unsafe {
+                libc::sendto(
+                    dcli,
+                    msg1.as_ptr().cast(),
+                    msg1.len(),
+                    0,
+                    (&dsrv_addr as *const libc::sockaddr_un).cast(),
+                    dsrv_len,
+                )
+            };
+            if n != msg1.len() as isize {
+                failures.push(format!("sendto failed: n={n}, err={}", last_err()));
+            } else {
+                let mut buf = [0u8; 32];
+                let mut from: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+                let mut from_len = std::mem::size_of::<libc::sockaddr_un>() as libc::socklen_t;
+                let rn = unsafe {
+                    libc::recvfrom(
+                        dsrv,
+                        buf.as_mut_ptr().cast(),
+                        buf.len(),
+                        0,
+                        (&mut from as *mut libc::sockaddr_un).cast(),
+                        &mut from_len,
+                    )
+                };
+                if rn != msg1.len() as isize || &buf[..msg1.len()] != msg1 {
+                    failures.push(format!("recvfrom mismatch: rn={rn}, err={}", last_err()));
+                }
+                let got = extract_unix_path(&from, from_len);
+                if got != b"/vs/ovl/dgram_cli.sock" {
+                    failures.push(format!(
+                        "recvfrom sender addr: expected /vs/ovl/dgram_cli.sock, got {:?}",
+                        String::from_utf8_lossy(&got)
+                    ));
+                }
+            }
+
+            // 2b. sendmsg -> recvmsg
+            let mut msg2 = *b"via_sendmsg";
+            let mut siov = libc::iovec {
+                iov_base: msg2.as_mut_ptr().cast(),
+                iov_len: msg2.len(),
+            };
+            let mut smsg: libc::msghdr = unsafe { std::mem::zeroed() };
+            smsg.msg_name = (&dsrv_addr as *const libc::sockaddr_un) as *mut libc::c_void;
+            smsg.msg_namelen = dsrv_len;
+            smsg.msg_iov = &mut siov;
+            smsg.msg_iovlen = 1;
+            let n = unsafe { libc::sendmsg(dcli, &smsg, 0) };
+            if n != msg2.len() as isize {
+                failures.push(format!("sendmsg failed: n={n}, err={}", last_err()));
+            } else {
+                let mut rbuf = [0u8; 32];
+                let mut riov = libc::iovec {
+                    iov_base: rbuf.as_mut_ptr().cast(),
+                    iov_len: rbuf.len(),
+                };
+                let mut from: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+                let mut rmsg: libc::msghdr = unsafe { std::mem::zeroed() };
+                rmsg.msg_name = (&mut from as *mut libc::sockaddr_un).cast();
+                rmsg.msg_namelen = std::mem::size_of::<libc::sockaddr_un>() as libc::socklen_t;
+                rmsg.msg_iov = &mut riov;
+                rmsg.msg_iovlen = 1;
+                let rn = unsafe { libc::recvmsg(dsrv, &mut rmsg, 0) };
+                if rn != msg2.len() as isize || rbuf[..msg2.len()] != msg2 {
+                    failures.push(format!("recvmsg mismatch: rn={rn}, err={}", last_err()));
+                }
+                let got = extract_unix_path(&from, rmsg.msg_namelen);
+                if got != b"/vs/ovl/dgram_cli.sock" {
+                    failures.push(format!(
+                        "recvmsg sender addr: expected /vs/ovl/dgram_cli.sock, got {:?}",
+                        String::from_utf8_lossy(&got)
+                    ));
+                }
+            }
+
+            // 2c. sendmmsg -> recvmmsg
+            let mut m1 = *b"mmsg1";
+            let mut m2 = *b"mmsg2";
+            let mut iov1 = libc::iovec {
+                iov_base: m1.as_mut_ptr().cast(),
+                iov_len: m1.len(),
+            };
+            let mut iov2 = libc::iovec {
+                iov_base: m2.as_mut_ptr().cast(),
+                iov_len: m2.len(),
+            };
+            let mut smmsgs: [libc::mmsghdr; 2] = unsafe { std::mem::zeroed() };
+            smmsgs[0].msg_hdr.msg_name =
+                (&dsrv_addr as *const libc::sockaddr_un) as *mut libc::c_void;
+            smmsgs[0].msg_hdr.msg_namelen = dsrv_len;
+            smmsgs[0].msg_hdr.msg_iov = &mut iov1;
+            smmsgs[0].msg_hdr.msg_iovlen = 1;
+            smmsgs[1].msg_hdr.msg_name =
+                (&dsrv_addr as *const libc::sockaddr_un) as *mut libc::c_void;
+            smmsgs[1].msg_hdr.msg_namelen = dsrv_len;
+            smmsgs[1].msg_hdr.msg_iov = &mut iov2;
+            smmsgs[1].msg_hdr.msg_iovlen = 1;
+
+            let sys_sendmmsg = mirage::registry::generated::Sysnr::sendmmsg.id() as libc::c_long;
+            let sys_recvmmsg = mirage::registry::generated::Sysnr::recvmmsg.id() as libc::c_long;
+            let sent =
+                unsafe { libc::syscall(sys_sendmmsg, dcli, smmsgs.as_mut_ptr(), 2u32, 0i32) };
+            if sent != 2 || smmsgs[0].msg_len != 5 || smmsgs[1].msg_len != 5 {
+                failures.push(format!(
+                    "sendmmsg failed: sent={sent}, lens=({}, {}), err={}",
+                    smmsgs[0].msg_len,
+                    smmsgs[1].msg_len,
+                    last_err()
+                ));
+            } else {
+                let mut r1 = [0u8; 16];
+                let mut r2 = [0u8; 16];
+                let mut riov1 = libc::iovec {
+                    iov_base: r1.as_mut_ptr().cast(),
+                    iov_len: r1.len(),
+                };
+                let mut riov2 = libc::iovec {
+                    iov_base: r2.as_mut_ptr().cast(),
+                    iov_len: r2.len(),
+                };
+                let mut f1: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+                let mut f2: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+                let mut rmmsgs: [libc::mmsghdr; 2] = unsafe { std::mem::zeroed() };
+                rmmsgs[0].msg_hdr.msg_name = (&mut f1 as *mut libc::sockaddr_un).cast();
+                rmmsgs[0].msg_hdr.msg_namelen =
+                    std::mem::size_of::<libc::sockaddr_un>() as libc::socklen_t;
+                rmmsgs[0].msg_hdr.msg_iov = &mut riov1;
+                rmmsgs[0].msg_hdr.msg_iovlen = 1;
+                rmmsgs[1].msg_hdr.msg_name = (&mut f2 as *mut libc::sockaddr_un).cast();
+                rmmsgs[1].msg_hdr.msg_namelen =
+                    std::mem::size_of::<libc::sockaddr_un>() as libc::socklen_t;
+                rmmsgs[1].msg_hdr.msg_iov = &mut riov2;
+                rmmsgs[1].msg_hdr.msg_iovlen = 1;
+
+                let recvd = unsafe {
+                    libc::syscall(
+                        sys_recvmmsg,
+                        dsrv,
+                        rmmsgs.as_mut_ptr(),
+                        2u32,
+                        libc::MSG_DONTWAIT,
+                        std::ptr::null::<libc::timespec>(),
+                    )
+                };
+                if recvd != 2 || &r1[..5] != b"mmsg1" || &r2[..5] != b"mmsg2" {
+                    failures.push(format!(
+                        "recvmmsg mismatch: recvd={recvd}, err={}",
+                        last_err()
+                    ));
+                } else {
+                    for (idx, (addr, len)) in [
+                        (&f1, rmmsgs[0].msg_hdr.msg_namelen),
+                        (&f2, rmmsgs[1].msg_hdr.msg_namelen),
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    {
+                        let got = extract_unix_path(addr, len);
+                        if got != b"/vs/ovl/dgram_cli.sock" {
+                            failures.push(format!(
+                                "recvmmsg[{idx}] sender addr: expected /vs/ovl/dgram_cli.sock, got {:?}",
+                                String::from_utf8_lossy(&got)
+                            ));
+                        }
+                    }
+                }
+            }
+
+            unsafe {
+                libc::close(dcli);
+                libc::close(dsrv);
+            }
+        }
+
+        // 3. SCM_RIGHTS FD passing: received directory FD must be tracked in fd_paths.
+        {
+            let mut sp = [0i32; 2];
+            if unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, sp.as_mut_ptr()) }
+                != 0
+            {
+                return Err(format!("socketpair failed: {}", last_err()));
+            }
+            let dir_fd =
+                unsafe { libc::open(c"/vs/ovl/sub".as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY) };
+            if dir_fd < 0 {
+                return Err(format!("open(/vs/ovl/sub) failed: {}", last_err()));
+            }
+
+            let mut dummy = [b'X'; 1];
+            let mut siov = libc::iovec {
+                iov_base: dummy.as_mut_ptr().cast(),
+                iov_len: 1,
+            };
+            let mut cbuf = [0u8; 64];
+            let mut smsg: libc::msghdr = unsafe { std::mem::zeroed() };
+            smsg.msg_iov = &mut siov;
+            smsg.msg_iovlen = 1;
+            smsg.msg_control = cbuf.as_mut_ptr().cast();
+            smsg.msg_controllen =
+                unsafe { libc::CMSG_SPACE(std::mem::size_of::<i32>() as u32) } as _;
+            unsafe {
+                let cmsg = libc::CMSG_FIRSTHDR(&smsg);
+                (*cmsg).cmsg_level = libc::SOL_SOCKET;
+                (*cmsg).cmsg_type = libc::SCM_RIGHTS;
+                (*cmsg).cmsg_len = libc::CMSG_LEN(std::mem::size_of::<i32>() as u32) as _;
+                std::ptr::copy_nonoverlapping(
+                    (&dir_fd as *const i32).cast::<u8>(),
+                    libc::CMSG_DATA(cmsg),
+                    std::mem::size_of::<i32>(),
+                );
+            }
+            let sn = unsafe { libc::sendmsg(sp[0], &smsg, 0) };
+            unsafe { libc::close(dir_fd) };
+            if sn != 1 {
+                failures.push(format!(
+                    "sendmsg(SCM_RIGHTS) failed: sn={sn}, err={}",
+                    last_err()
+                ));
+            } else {
+                let mut rdummy = [0u8; 1];
+                let mut riov = libc::iovec {
+                    iov_base: rdummy.as_mut_ptr().cast(),
+                    iov_len: 1,
+                };
+                let mut rcbuf = [0u8; 64];
+                let mut rmsg: libc::msghdr = unsafe { std::mem::zeroed() };
+                rmsg.msg_iov = &mut riov;
+                rmsg.msg_iovlen = 1;
+                rmsg.msg_control = rcbuf.as_mut_ptr().cast();
+                rmsg.msg_controllen = rcbuf.len() as _;
+                let rn = unsafe { libc::recvmsg(sp[1], &mut rmsg, 0) };
+                if rn != 1 {
+                    failures.push(format!(
+                        "recvmsg(SCM_RIGHTS) failed: rn={rn}, err={}",
+                        last_err()
+                    ));
+                } else {
+                    let mut recv_fd = -1i32;
+                    unsafe {
+                        let cmsg = libc::CMSG_FIRSTHDR(&rmsg);
+                        if !cmsg.is_null()
+                            && (*cmsg).cmsg_level == libc::SOL_SOCKET
+                            && (*cmsg).cmsg_type == libc::SCM_RIGHTS
+                        {
+                            std::ptr::copy_nonoverlapping(
+                                libc::CMSG_DATA(cmsg),
+                                (&mut recv_fd as *mut i32).cast::<u8>(),
+                                std::mem::size_of::<i32>(),
+                            );
+                        }
+                    }
+                    if recv_fd < 0 {
+                        failures.push("recvmsg(SCM_RIGHTS): did not receive FD".into());
+                    } else {
+                        let link_target = fs::read_link(format!("/proc/self/fd/{recv_fd}"));
+                        match link_target {
+                            Ok(p) if p == std::path::Path::new("/vs/ovl/sub") => {}
+                            other => failures.push(format!(
+                                "SCM_RIGHTS readlink(/proc/self/fd/{recv_fd}): expected /vs/ovl/sub, got {other:?}"
+                            )),
+                        }
+                        let file_fd =
+                            unsafe { libc::openat(recv_fd, c"data.txt".as_ptr(), libc::O_RDONLY) };
+                        if file_fd < 0 {
+                            failures.push(format!(
+                                "openat(SCM_RIGHTS recv_fd, data.txt) failed: {}",
+                                last_err()
+                            ));
+                        } else {
+                            let mut content = [0u8; 32];
+                            let n = unsafe {
+                                libc::read(file_fd, content.as_mut_ptr().cast(), content.len())
+                            };
+                            unsafe { libc::close(file_fd) };
+                            if n != 15 || &content[..15] != b"from_scm_rights" {
+                                failures.push(format!(
+                                    "openat(SCM_RIGHTS recv_fd, data.txt) read wrong bytes: n={n}"
+                                ));
+                            }
+                        }
+                        unsafe { libc::close(recv_fd) };
+                    }
+                }
+            }
+            unsafe {
+                libc::close(sp[0]);
+                libc::close(sp[1]);
+            }
+        }
+
+        if !failures.is_empty() {
+            return Err(failures.join("\n"));
+        }
+        Ok(())
+    });
+    let _: () = probe(())?;
+    Ok(())
+}

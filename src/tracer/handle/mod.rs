@@ -113,7 +113,17 @@ pub fn syscall_entry_stop(thread: &mut TracedThread, syscall: &mut CurrentSyscal
         mknod | mknodat if mknod::device_guard(thread, syscall)?.is_break() => {
             return Ok(());
         }
-        bind | connect if socket::af_unix_entry(thread, syscall)?.is_break() => {
+        bind | connect | sendto if socket::af_unix_entry(thread, syscall)?.is_break() => {
+            return Ok(());
+        }
+        sendmsg if socket::sendmsg_entry(thread, syscall)?.is_break() => {
+            return Ok(());
+        }
+        sendmmsg if socket::sendmmsg_entry(thread, syscall)?.is_break() => {
+            return Ok(());
+        }
+        getsockname | getpeername | accept | accept4 | recvfrom | recvmsg | recvmmsg => {
+            socket::sock_out_entry(thread, syscall)?;
             return Ok(());
         }
         _ => {}
@@ -150,6 +160,17 @@ pub fn syscall_exit_stop(thread: &mut TracedThread, mut syscall: CurrentSyscall)
         execve | execveat => return Ok(()),
         clone => identity::clear_clone_flags(thread),
         uname => return identity::uname_utsname_rewrite(thread, &syscall),
+        bind => {
+            socket::bind_exit(thread, &mut syscall);
+        }
+        sendmmsg => {
+            socket::sendmmsg_exit(thread, &mut syscall)?;
+            return Ok(());
+        }
+        getsockname | getpeername | accept | accept4 | recvfrom | recvmsg | recvmmsg => {
+            socket::sock_out_exit(thread, &mut syscall)?;
+            return Ok(());
+        }
         chdir => {
             chdir::chdir_exit(thread, &mut syscall)?;
         }
@@ -242,6 +263,26 @@ pub(super) fn try_guest_entry<T>(
             Ok(None)
         }
         Err(e) => Err(e.into()),
+    }
+}
+
+/// Reads the syscall's path argument(s) via `GLOBAL_REGISTRY.paths`. On guest
+/// `EFAULT`, suppresses the syscall with `-EFAULT` and returns `Ok(None)`.
+pub(super) fn try_read_paths_entry(
+    thread: &TracedThread,
+    syscall: &mut CurrentSyscall,
+) -> Result<Option<crate::registry::SyscallPaths>> {
+    match crate::registry::GLOBAL_REGISTRY.paths(syscall.nr, &syscall.args, &thread.tracee) {
+        Ok(paths) => Ok(Some(paths)),
+        Err(e) if e.downcast_ref::<Errno>() == Some(&Errno::EFAULT) => {
+            debug!(
+                syscall = %syscall.nr,
+                "Guest memory fault reading syscall paths at entry, suppressing with EFAULT"
+            );
+            suppress(thread, syscall, Err(Errno::EFAULT))?;
+            Ok(None)
+        }
+        Err(e) => Err(e),
     }
 }
 

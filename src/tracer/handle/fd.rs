@@ -111,6 +111,33 @@ pub fn try_fd_virtualization(
     let regs = thread.tracee.registers.load::<EntryStop>()?;
     let fd = regs.syscall.args[fd_idx];
 
+    if enforce_fd_write_policy(thread, syscall, fd, intent)?.is_break() {
+        return Ok(ControlFlow::Break(()));
+    }
+
+    if syscall.nr == fchown {
+        debug!(syscall = %syscall.nr, fd, "Mocking fchown in rootless mode");
+        syscall.suppress(Ok(0), &regs)?;
+        return Ok(ControlFlow::Break(()));
+    }
+
+    debug!(
+        syscall = %syscall.nr,
+        fd,
+        "FD is real and not on mount point, allowing syscall to pass through to kernel"
+    );
+    Ok(ControlFlow::Continue(()))
+}
+
+/// Enforces synthetic-FD (`EBUSY`), mount-point (`EBUSY`), and read-only mount
+/// (`EROFS`) guards for an FD-targeted write syscall (e.g. `fchmod`,
+/// `ftruncate`, `fchmodat2(..., "", ..., AT_EMPTY_PATH)`).
+pub(super) fn enforce_fd_write_policy(
+    thread: &mut TracedThread,
+    syscall: &mut CurrentSyscall,
+    fd: u64,
+    intent: Intent,
+) -> Result<ControlFlow<()>> {
     let env = thread.env.lock();
     let guest_path = env.fd_paths.get(&fd).cloned();
     let is_synthetic = env.synthetic_fds.contains(&fd);
@@ -124,8 +151,7 @@ pub fn try_fd_virtualization(
             ?intent,
             "Synthetic FD: suppressing with EBUSY (virtual mount point)"
         );
-
-        syscall.suppress(Err(Errno::EBUSY), &regs)?;
+        super::suppress(thread, syscall, Err(Errno::EBUSY))?;
         return Ok(ControlFlow::Break(()));
     }
 
@@ -138,8 +164,7 @@ pub fn try_fd_virtualization(
             ?path,
             "Real FD on mount point: suppressing with EBUSY"
         );
-
-        syscall.suppress(Err(Errno::EBUSY), &regs)?;
+        super::suppress(thread, syscall, Err(Errno::EBUSY))?;
         return Ok(ControlFlow::Break(()));
     }
 
@@ -156,27 +181,16 @@ pub fn try_fd_virtualization(
                     ?intent,
                     "Real FD on read-only mount with write intent: suppressing with EROFS"
                 );
-                syscall.suppress(Err(Errno::EROFS), &regs)?;
+                super::suppress(thread, syscall, Err(Errno::EROFS))?;
                 return Ok(ControlFlow::Break(()));
             }
             Err(e) => {
-                syscall.suppress(Err(e.into_nix()), &regs)?;
+                super::suppress(thread, syscall, Err(e.into_nix()))?;
                 return Ok(ControlFlow::Break(()));
             }
             Ok(false) => {}
         }
     }
 
-    if syscall.nr == fchown {
-        debug!(syscall = %syscall.nr, fd, "Mocking fchown in rootless mode");
-        syscall.suppress(Ok(0), &regs)?;
-        return Ok(ControlFlow::Break(()));
-    }
-
-    debug!(
-        syscall = %syscall.nr,
-        fd,
-        "FD is real and not on mount point, allowing syscall to pass through to kernel"
-    );
     Ok(ControlFlow::Continue(()))
 }

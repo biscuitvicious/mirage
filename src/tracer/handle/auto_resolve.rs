@@ -364,4 +364,34 @@ mod tests {
             assert_eq!(def.paths, expected_paths, "unexpected paths for {nr}");
         }
     }
+
+    #[test]
+    fn test_fchmodat2_auto_resolve_and_registry() {
+        use crate::registry::{GLOBAL_REGISTRY, PathRelation, SyscallPathDef};
+
+        let policy =
+            AutoResolvePath::of(fchmodat2).expect("fchmodat2 should have an auto-resolve policy");
+        assert_eq!(
+            policy,
+            AutoResolvePath::Single(PathArgPolicy::Resolve {
+                intent: Write,
+                links: Follow,
+            })
+        );
+        let def = GLOBAL_REGISTRY
+            .lookup(fchmodat2)
+            .expect("fchmodat2 should be in GLOBAL_REGISTRY");
+        assert_eq!(
+            def.paths,
+            PathRelation::Single(SyscallPathDef {
+                path_idx: 1,
+                dirfd_idx: Some(0),
+            })
+        );
+        assert_eq!(
+            def.flags_arg_find("fchmodat2_flags"),
+            Some((3, "fchmodat2_flags"))
+        );
+        assert!(!def.is_access());
+    }
 }

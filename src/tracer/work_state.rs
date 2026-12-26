@@ -182,8 +182,37 @@ pub struct TrackedSyscallState {
     /// `ProcessEnvironment::exe_guest_path` at the PTRACE_EVENT_EXEC stop.
     pub exec_guest_path: Option<PathBuf>,
 
+    /// Saved `AF_UNIX` `bind(2)` mapping so exit stop can register
+    /// `wire_path`/`host_path -> original_guest_path` on `Ok(0)`.
+    pub unix_bind: Option<PendingUnixBind>,
+
+    /// Saved initial output `socklen_t` buffer capacity for `getsockname`,
+    /// `getpeername`, `accept`, `accept4`, `recvfrom`, and `recvmsg`.
+    pub sock_out_cap: Option<u32>,
+
+    /// Saved per-message initial `msg_namelen` capacities for `recvmmsg`.
+    pub recvmmsg_caps: Option<Vec<u32>>,
+
+    /// Saved scratch `mmsghdr` vector metadata for `sendmmsg` so exit stop
+    /// copies kernel-written `msg_len` fields back into the guest's vector.
+    pub sendmmsg_rewrite: Option<SendmmsgRewrite>,
+
     /// Tracks whether this syscall had a mutating/write intent.
     pub is_write: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PendingUnixBind {
+    pub wire_path: PathBuf,
+    pub host_path: PathBuf,
+    pub guest_path: PathBuf,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SendmmsgRewrite {
+    pub orig_msgvec_ptr: u64,
+    pub scratch_msgvec_ptr: u64,
+    pub vlen: usize,
 }
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]

@@ -14,7 +14,7 @@ pub use mount::{AccessMode, AnchoredPath, Mount, MountStack, OverlayLayer, Overl
 // Bootstrap-only backwards host→guest mapping. Re-exported as free functions
 // (NOT methods on `VFS`) so the runtime types don't carry this dangerous
 // capability; see `masking.rs` for the full "here be dragons" warning.
-pub(in crate::tracer) use masking::{mask_host_path, resolve_guest_workdir};
+pub(in crate::tracer) use masking::{mask_host_path, resolve_guest_workdir, try_mask_host_path};
 
 #[cfg(test)]
 mod tests;
@@ -135,6 +135,11 @@ pub struct VFS {
     /// for maintaining inode consistency across VFS operations.
     pub inode_map: RefCell<LruCache<(u64, u64), u64>>,
     pub next_inode: RefCell<u64>,
+    /// Forward-tracked mapping from bound `AF_UNIX` host/wire paths to the
+    /// guest `sun_path` passed to `bind(2)`. Shared across all processes in
+    /// the Mirage root so `getsockname`, `getpeername`, `accept*`, and
+    /// `recv*` return exact guest paths.
+    pub unix_socket_paths: HashMap<PathBuf, PathBuf>,
     resolution_cache: ResolutionCache,
     pub stats: Shared<ProgramStats>,
 }
@@ -238,6 +243,7 @@ impl VFS {
             readdir_sessions: RefCell::new(HashMap::new()),
             inode_map: RefCell::new(LruCache::new(NonZeroUsize::new(100_000).unwrap())),
             next_inode: RefCell::new(1000),
+            unix_socket_paths: HashMap::new(),
             resolution_cache: ResolutionCache::new(),
             stats,
         }

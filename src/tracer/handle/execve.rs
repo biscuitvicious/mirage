@@ -192,9 +192,8 @@ fn resolve_elf_interpreter(
 fn resolve_exec_target(
     thread: &mut TracedThread,
     cmd_guest: PathBuf,
-    argv_ptr: u64,
+    argv: Vec<OsString>,
 ) -> Result<ResolvedTarget> {
-    let argv = thread.tracee.memory.read_os_string_array(argv_ptr)?;
     let cmd_guest_clone = cmd_guest.clone();
     resolve_exec_target_rec(thread, cmd_guest, cmd_guest_clone, argv, 0)
 }
@@ -315,30 +314,51 @@ pub fn entry_stop(
     let argv_ptr = entry_regs.syscall.args[argv_idx];
     let envp_ptr = entry_regs.syscall.args[envp_idx];
 
-    let command_path = thread.tracee.memory.read_path(command_path_ptr)?;
+    let Some(command_path) =
+        super::try_guest_entry(thread, syscall, |mem| mem.read_path(command_path_ptr))?
+    else {
+        return Ok(());
+    };
     info!(
         ?command_path,
         is_execveat, "Original execve/execveat command path"
     );
 
-    let cmd_guest = if is_execveat && command_path.as_os_str().is_empty() {
+    let cmd_guest_res = if is_execveat && command_path.as_os_str().is_empty() {
         let flags = entry_regs.syscall.args[4] as u32;
         if flags & libc::AT_EMPTY_PATH as u32 != 0 {
             let dirfd = entry_regs.syscall.args[0] as i32;
-            super::path::resolve_guest_path(thread, "", Some(dirfd))?
+            super::path::resolve_guest_path(thread, "", Some(dirfd))
         } else {
-            super::path::resolve_guest_path(thread, command_path, None)?
+            super::path::resolve_guest_path(thread, command_path, None)
         }
     } else if is_execveat {
         let dirfd = entry_regs.syscall.args[0] as i32;
-        super::path::resolve_guest_path(thread, command_path, Some(dirfd))?
+        super::path::resolve_guest_path(thread, command_path, Some(dirfd))
     } else {
-        super::path::resolve_guest_path(thread, command_path, None)?
+        super::path::resolve_guest_path(thread, command_path, None)
+    };
+    let cmd_guest = match cmd_guest_res {
+        Ok(p) => p,
+        Err(e) => {
+            debug!(error = %e, "Failed to resolve guest path for execve/execveat (EBADF)");
+            syscall.suppress(Err(Errno::EBADF), entry_regs)?;
+            return Ok(());
+        }
     };
 
-    let original_envp = thread.tracee.memory.read_os_string_array(envp_ptr)?;
+    let Some(argv) =
+        super::try_guest_entry(thread, syscall, |mem| mem.read_os_string_array(argv_ptr))?
+    else {
+        return Ok(());
+    };
+    let Some(original_envp) =
+        super::try_guest_entry(thread, syscall, |mem| mem.read_os_string_array(envp_ptr))?
+    else {
+        return Ok(());
+    };
 
-    let resolved = resolve_exec_target(thread, cmd_guest, argv_ptr)?;
+    let resolved = resolve_exec_target(thread, cmd_guest, argv)?;
 
     match resolved {
         ResolvedTarget::Suppressed(errno) => {

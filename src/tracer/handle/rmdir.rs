@@ -7,7 +7,7 @@ use tracing::{debug, info};
 use util::err::IntoNixErrno;
 
 use crate::{
-    registry::{GLOBAL_REGISTRY, SyscallPaths},
+    registry::SyscallPaths,
     tracee::registers::EntryStop,
     tracer::{
         thread::TracedThread,
@@ -23,13 +23,8 @@ pub fn handle_rmdir(
     thread: &mut TracedThread,
     syscall: &mut CurrentSyscall,
 ) -> Result<ControlFlow<()>> {
-    let paths = match GLOBAL_REGISTRY.paths(syscall.nr, &syscall.args, &thread.tracee) {
-        Ok(p) => p,
-        Err(e) if e.downcast_ref::<Errno>() == Some(&Errno::EFAULT) => {
-            super::suppress(thread, syscall, Err(Errno::EFAULT))?;
-            return Ok(ControlFlow::Break(()));
-        }
-        Err(e) => return Err(e),
+    let Some(paths) = super::try_read_paths_entry(thread, syscall)? else {
+        return Ok(ControlFlow::Break(()));
     };
 
     let SyscallPaths::Single(path_info) = paths else {

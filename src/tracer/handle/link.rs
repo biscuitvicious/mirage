@@ -40,10 +40,15 @@ pub fn handle_link(thread: &mut TracedThread, syscall: &mut CurrentSyscall) -> R
         (None, None, 0)
     };
 
-    if let (Ok(src_path), Ok(link_path)) = (
-        thread.tracee.memory.read_path(src_ptr),
-        thread.tracee.memory.read_path(link_ptr),
-    ) {
+    let Some(src_path) = super::try_guest_entry(thread, syscall, |mem| mem.read_path(src_ptr))?
+    else {
+        return Ok(());
+    };
+    let Some(link_path) = super::try_guest_entry(thread, syscall, |mem| mem.read_path(link_ptr))?
+    else {
+        return Ok(());
+    };
+    {
         let src_guest = match super::path::resolve_guest_path(thread, &src_path, src_dirfd) {
             Ok(p) => p,
             Err(e) => {

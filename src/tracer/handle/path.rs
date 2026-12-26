@@ -124,7 +124,10 @@ pub fn try_path_virtualization(
         None => return Ok(std::ops::ControlFlow::Continue(())),
     };
 
-    if let Some(intent) = get_intent_override(thread, &policy, &syscall.args, def)? {
+    let Some(intent_override) = get_intent_override(thread, syscall, &policy, def)? else {
+        return Ok(std::ops::ControlFlow::Break(()));
+    };
+    if let Some(intent) = intent_override {
         policy = policy.with_intent(intent);
     }
 
@@ -132,8 +135,9 @@ pub fn try_path_virtualization(
         policy = policy.with_links(links);
     }
 
-    let paths =
-        crate::registry::GLOBAL_REGISTRY.paths(syscall.nr, &syscall.args, &thread.tracee)?;
+    let Some(paths) = super::try_read_paths_entry(thread, syscall)? else {
+        return Ok(std::ops::ControlFlow::Break(()));
+    };
 
     debug!(syscall = %syscall.nr, "try_path_virtualization: paths={:?}", paths);
 
@@ -159,26 +163,38 @@ pub fn try_path_virtualization(
     Ok(std::ops::ControlFlow::Continue(()))
 }
 
+/// Returns `Ok(None)` if reading guest memory (e.g. `openat2`'s `open_how`)
+/// faulted and the syscall was suppressed with `EFAULT`.
 fn get_intent_override(
     thread: &TracedThread,
+    syscall: &mut CurrentSyscall,
     policy: &AutoResolvePath,
-    args: &[u64; 6],
     def: &SyscallDef,
-) -> nix::Result<Option<Intent>> {
+) -> anyhow::Result<Option<Option<Intent>>> {
     if policy.intent() != Some(Intent::Read) {
-        return Ok(None);
+        return Ok(Some(None));
     }
 
     let flags = if let Some((idx, _)) = def.flags_arg_find("open_flags") {
-        Some(args[idx])
+        Some(syscall.args[idx])
     } else if let Some((idx, _)) = def.struct_arg_find("open_how") {
-        let how_ptr = args[idx];
-        Some(thread.tracee.memory.read_word(how_ptr)?)
+        // Linux `openat2(dirfd, path, how, size)` checks `size < 24` (`EINVAL`)
+        // before copying `open_how` from userspace.
+        if syscall.args[3] < 24 {
+            None
+        } else {
+            let how_ptr = syscall.args[idx];
+            let Some(f) = super::try_guest_entry(thread, syscall, |mem| mem.read_word(how_ptr))?
+            else {
+                return Ok(None);
+            };
+            Some(f)
+        }
     } else {
         None
     };
 
-    Ok(flags.and_then(|f| {
+    Ok(Some(flags.and_then(|f| {
         let write_intent =
             f & (libc::O_WRONLY | libc::O_RDWR | libc::O_CREAT | libc::O_TRUNC) as u64;
         if write_intent != 0 {
@@ -186,10 +202,15 @@ fn get_intent_override(
         } else {
             None
         }
-    }))
+    })))
 }
 
-const NOFOLLOW_COLLECTIONS: &[&str] = &["statx_flags", "utimensat_flags", "linkat_flags"];
+const NOFOLLOW_COLLECTIONS: &[&str] = &[
+    "statx_flags",
+    "utimensat_flags",
+    "linkat_flags",
+    "fchmodat2_flags",
+];
 
 fn get_links_override(
     nr: crate::registry::generated::Sysnr,
@@ -259,6 +280,12 @@ fn auto_resolve_path_arg(
     };
 
     if original_path.as_os_str().is_empty() {
+        if syscall.nr == crate::registry::generated::Sysnr::fchmodat2
+            && (syscall.args[3] & libc::AT_EMPTY_PATH as u64) != 0
+        {
+            let _ = fd::enforce_fd_write_policy(thread, syscall, syscall.args[0], Intent::Write)?;
+            return Ok(());
+        }
         debug!(
             path_idx,
             "Empty path ptr for auto-resolve; skipping injection"
