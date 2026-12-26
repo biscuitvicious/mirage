@@ -154,6 +154,9 @@ pub use readdir::{DirentBuf, DirentFormat};
 pub struct ReaddirSession {
     pub buf: DirentBuf,
     pub offset: usize,
+    /// Preserves the exact logical position returned when a caller seeks past
+    /// `total_entries` so subsequent `SEEK_CUR(0)` agrees with `SEEK_SET(n)`.
+    pub past_eof_pos: Option<u64>,
 }
 
 #[tracing::instrument(level = Level::TRACE, fields(path = ?path.as_ref()), ret)]

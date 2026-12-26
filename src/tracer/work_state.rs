@@ -174,6 +174,10 @@ pub struct TrackedSyscallState {
     /// Guest path saved at entry time for chdir, used at exit to update CWD.
     pub chdir_guest_path: Option<PathBuf>,
 
+    /// Set at `statfs` entry when the resolved target lies on a read-only mount
+    /// so the exit handler can OR `ST_RDONLY` into `f_flags`.
+    pub statfs_is_ro: bool,
+
     /// Guest path of the binary being exec'd, saved at execve entry. Moved to
     /// `ProcessEnvironment::exe_guest_path` at the PTRACE_EVENT_EXEC stop.
     pub exec_guest_path: Option<PathBuf>,

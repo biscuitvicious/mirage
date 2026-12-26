@@ -56,7 +56,7 @@ tracer/
 | Fix seccomp filter | `seccomp.rs` | BPF generation. `setuid`/`setgid`/`setresuid`/etc virtualized/mocked. |
 | Fix UTS/host name | `identity.rs` | `uname` zero-pads the full 65-byte `nodename` (always) and `domainname` (when configured) from `Shared<UtsState>`; `sethostname`/`setdomainname` are suppressed at entry (`EPERM` unless virtual `euid == 0`, `EINVAL` on length, `EFAULT` on unreadable pointer); `open*` on `/proc/sys/kernel/{hostname,domainname}` redirects to a temporary backing file (unlinked at open exit; writable opens require virtual `euid == 0` and flush eagerly on `uname`/`open`/`sethostname`/`close`/exit). `$HOSTNAME` is seeded from the virtual name in `bootstrap.rs`. |
 | Fix bootstrap hang | `bootstrap.rs` | Check sync pipe, seize options, execve stop. |
-| Add readdir support | `vfs/readdir.rs` | Sessions keyed by `(tgid, fd)` with LRU inode remapping; `lseek` virtualizes `rewinddir`/`seekdir`/`telldir` on directory FDs. |
+| Add readdir support | `vfs/readdir.rs` | Sessions keyed by `(tgid, fd)` with LRU inode remapping, full `DT_*` type mapping, deterministic entry sorting, real `.`/`..` and unified `virtual_dir_inode` across `stat`/`fstat`/`statx`/`readdir`, and `lseek` virtualization (`rewinddir`/`seekdir`/`telldir`/pre-read & past-EOF seeks). `getdents`/`getdents64` preserve kernel errors (e.g., `ENOTDIR`) on non-synthetic FDs. |
 | Fix magic link / proc fd exec | `handle/proc_fd.rs` | Tiered strategy: AT_EMPTY_PATH → pidfd_getfd → readlink. See `doc/Magic Link.md`. |
 | Fix Android ptrace | `ptrace_ext.rs`, `thread.rs` | Ghost stack injection at `sp - 1024`. |
 

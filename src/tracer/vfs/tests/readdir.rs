@@ -70,9 +70,14 @@ fn make_entry(name: &str, guest_ino: u64, d_type: u8) -> DirEntry {
 
 fn insert_populated_session(vfs: &VFS, key: ReaddirSessionKey, entries: Vec<DirEntry>) {
     let buf = DirentBuf::from_entries(&entries, DirentFormat::Dirent64);
-    vfs.readdir_sessions
-        .borrow_mut()
-        .insert(key, Some(ReaddirSession { buf, offset: 0 }));
+    vfs.readdir_sessions.borrow_mut().insert(
+        key,
+        Some(ReaddirSession {
+            buf,
+            offset: 0,
+            past_eof_pos: None,
+        }),
+    );
 }
 
 #[test]
@@ -160,7 +165,7 @@ fn test_readdir_session_chunked_pagination_and_eof() -> io::Result<()> {
 
     assert!(matches!(
         vfs.readdir_sessions.borrow().get(&key),
-        Some(Some(ReaddirSession { buf, offset })) if *offset == buf.len()
+        Some(Some(ReaddirSession { buf, offset, .. })) if *offset == buf.len()
     ));
 
     assert_eq!(chunk_sizes, vec![2, 1, 1, 1]);
@@ -209,7 +214,7 @@ fn test_readdir_session_exact_fit_and_one_byte_short() -> io::Result<()> {
     assert_eq!(buf.len(), exact_size);
     assert!(matches!(
         vfs.readdir_sessions.borrow().get(&key),
-        Some(Some(ReaddirSession { buf, offset })) if *offset == buf.len()
+        Some(Some(ReaddirSession { buf, offset, .. })) if *offset == buf.len()
     ));
 
     let parsed = parse_dirent64_buf(&buf);
@@ -238,7 +243,7 @@ fn test_readdir_session_empty_entries_returns_eof_not_einval() -> io::Result<()>
     let sessions = vfs.readdir_sessions.borrow();
     assert!(matches!(
         sessions.get(&key),
-        Some(Some(ReaddirSession { buf, offset })) if *offset == buf.len()
+        Some(Some(ReaddirSession { buf, offset, .. })) if *offset == buf.len()
     ));
 
     Ok(())
@@ -317,7 +322,7 @@ fn test_readdir_session_lazy_population_and_snapshot() -> io::Result<()> {
 
     assert!(matches!(
         vfs.readdir_sessions.borrow().get(&key),
-        Some(Some(ReaddirSession { buf, offset })) if *offset == buf.len()
+        Some(Some(ReaddirSession { buf, offset, .. })) if *offset == buf.len()
     ));
 
     assert!(names.contains("."));
@@ -368,7 +373,7 @@ fn test_readdir_session_with_zero_copy_and_no_callback_on_eof_or_einval() -> io:
     assert_eq!(received, expected_bytes.as_bytes());
     assert!(matches!(
         vfs.readdir_sessions.borrow().get(&key),
-        Some(Some(ReaddirSession { buf, offset })) if *offset == buf.len()
+        Some(Some(ReaddirSession { buf, offset, .. })) if *offset == buf.len()
     ));
 
     // EOF -> callback must NOT be invoked.
@@ -411,7 +416,7 @@ fn test_readdir_session_with_writer_error_preserves_offset() -> io::Result<()> {
     assert_eq!(received, expected_bytes.as_bytes());
     assert!(matches!(
         vfs.readdir_sessions.borrow().get(&key),
-        Some(Some(ReaddirSession { buf, offset })) if *offset == buf.len()
+        Some(Some(ReaddirSession { buf, offset, .. })) if *offset == buf.len()
     ));
 
     Ok(())
@@ -507,15 +512,31 @@ fn test_readdir_session_seek_to_d_off_and_after_eof() -> io::Result<()> {
     let names: Vec<&[u8]> = parsed_resumed.iter().map(|e| e.4.as_slice()).collect();
     assert_eq!(names, vec![b"a".as_slice(), b"b", b"c"]);
 
-    // Seeking past EOF yields EOF on next read without error.
+    // Seeking past EOF yields EOF on next read without error, and SEEK_CUR(0)
+    // agrees with the returned offset.
     assert_eq!(
         vfs.seek_readdir_session(key, "/work", "/", 99, libc::SEEK_SET),
+        Ok(99)
+    );
+    assert_eq!(
+        vfs.seek_readdir_session(key, "/work", "/", 0, libc::SEEK_CUR),
         Ok(99)
     );
     assert!(
         vfs.read_readdir_session_vec(key, "/work", "/", 4096)?
             .is_none()
     );
+    // Relative SEEK_CUR(-97) from 99 lands back on index 2 ("a").
+    assert_eq!(
+        vfs.seek_readdir_session(key, "/work", "/", -97, libc::SEEK_CUR),
+        Ok(2)
+    );
+    let back = vfs
+        .read_readdir_session_vec(key, "/work", "/", 4096)?
+        .unwrap();
+    let parsed_back = parse_dirent64_buf(&back);
+    let names: Vec<&[u8]> = parsed_back.iter().map(|e| e.4.as_slice()).collect();
+    assert_eq!(names, vec![b"a".as_slice(), b"b", b"c"]);
 
     Ok(())
 }
@@ -659,5 +680,72 @@ fn test_dirent_buf_legacy_wire_format_and_in_place_conversion() -> io::Result<()
         })?;
     assert_eq!(written, Some(legacy.len() - 24));
     assert_eq!(received, &legacy.as_bytes()[24..]);
+    Ok(())
+}
+
+#[test]
+fn test_readdir_rejects_whiteouted_dir_and_regular_file_and_sorts_deterministically()
+-> io::Result<()> {
+    let tmp = TempDir::new()?;
+    let lower = tmp.path().join("lower");
+    let upper = tmp.path().join("upper");
+    fs::create_dir_all(lower.join("gone_dir"))?;
+    fs::write(lower.join("gone_dir/secret.txt"), "lower")?;
+    fs::create_dir_all(lower.join("opq_parent/sub"))?;
+    fs::write(lower.join("opq_parent/sub/old.txt"), "lower")?;
+    fs::write(lower.join("z_file"), "z")?;
+    fs::write(lower.join("a_file"), "a")?;
+    fs::write(lower.join("m_file"), "m")?;
+
+    fs::create_dir_all(&upper)?;
+    fs::write(upper.join(".wh.gone_dir"), "")?;
+    fs::create_dir_all(upper.join("opq_parent/sub"))?;
+    fs::write(upper.join("opq_parent/.wh..wh..opq"), "")?;
+    fs::write(upper.join("opq_parent/sub/new.txt"), "upper")?;
+
+    let mut vfs = VFS::default();
+    vfs.mount_stack.push_last(Mount::Overlay {
+        mount_point: PathBuf::from("/ovl"),
+        layers: vec![
+            OverlayLayer::Lower { path: lower },
+            OverlayLayer::Upper {
+                path: upper,
+                work: None,
+            },
+        ],
+    });
+
+    // Whiteouted directory returns ENOENT instead of leaking lower entries.
+    let err = vfs
+        .readdir("/ovl/gone_dir", "/")
+        .expect_err("whiteouted dir must fail");
+    assert_eq!(err.kind(), io::ErrorKind::NotFound);
+
+    // Regular file returns ENOTDIR instead of fake `.`/`..`.
+    let err = vfs
+        .readdir("/ovl/a_file", "/")
+        .expect_err("regular file must fail");
+    assert_eq!(err.raw_os_error(), Some(libc::ENOTDIR));
+
+    // Subdirectory inside an opaque parent must NOT leak lower entries.
+    let sub_entries = vfs.readdir("/ovl/opq_parent/sub", "/")?;
+    let sub_names: Vec<&[u8]> = sub_entries.iter().map(|e| e.name.as_bytes()).collect();
+    assert_eq!(sub_names, vec![b".".as_slice(), b"..", b"new.txt"]);
+
+    // Deterministic ordering: `.`, `..`, then lexicographical.
+    let root_entries = vfs.readdir("/ovl", "/")?;
+    let root_names: Vec<&[u8]> = root_entries.iter().map(|e| e.name.as_bytes()).collect();
+    assert_eq!(
+        root_names,
+        vec![
+            b".".as_slice(),
+            b"..",
+            b"a_file",
+            b"m_file",
+            b"opq_parent",
+            b"z_file"
+        ]
+    );
+
     Ok(())
 }

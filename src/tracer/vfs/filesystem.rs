@@ -806,6 +806,25 @@ impl Filesystem for OverlayFilesystem {
     ) {
         use std::os::unix::ffi::OsStrExt;
         for layer in &self.layers {
+            // Check whether any ancestor component (or `sub_path` itself) is
+            // whiteouted or made opaque in this layer; if so, entries from
+            // lower layers below `layer` are masked out.
+            let mut cur = layer.path().to_path_buf();
+            let mut blocks_lower = false;
+            for comp in sub_path.components() {
+                if let std::path::Component::Normal(name) = comp {
+                    if cur.join(WH_WH_OPQ).exists() || super::wh_path(&cur, name).exists() {
+                        blocks_lower = true;
+                        break;
+                    }
+                    cur.push(name);
+                }
+            }
+            if blocks_lower {
+                entries.retain(|name, _| name == "." || name == "..");
+                whiteouts.clear();
+            }
+
             let layer_path = layer.path().join(sub_path);
             if let Ok(dir) = std::fs::read_dir(&layer_path) {
                 if layer_path.join(WH_WH_OPQ).exists() {
@@ -828,12 +847,10 @@ impl Filesystem for OverlayFilesystem {
                         let target = name.clone();
                         whiteouts.remove(&target);
 
-                        let ft = entry.file_type().ok();
-                        let d_type = if ft.map(|f| f.is_dir()).unwrap_or(false) {
-                            4
-                        } else {
-                            8
-                        };
+                        let d_type = entry
+                            .file_type()
+                            .map(super::readdir::file_type_to_d_type)
+                            .unwrap_or(libc::DT_UNKNOWN);
                         let meta = entry.metadata().ok();
                         let host_dev = meta.as_ref().map(|m| m.dev()).unwrap_or(0);
                         let host_ino = meta.as_ref().map(|m| m.ino()).unwrap_or(0);

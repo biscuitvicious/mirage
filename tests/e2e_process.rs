@@ -3572,11 +3572,11 @@ fn test_fstatfs_synthetic_fd_and_statfs_virtual_ancestor(#[case] gauntlet: Gaunt
         const EXPECTED_SYNTH: KernelStatfs = KernelStatfs {
             f_type: 0x0102_1994, // TMPFS_MAGIC
             f_bsize: 4096,
-            f_blocks: 0,
-            f_bfree: 0,
-            f_bavail: 0,
-            f_files: 0,
-            f_ffree: 0,
+            f_blocks: 1_048_576,
+            f_bfree: 1_048_576,
+            f_bavail: 1_048_576,
+            f_files: 65_536,
+            f_ffree: 65_536,
             f_fsid: [0, 0],
             f_namelen: 255,
             f_frsize: 4096,
@@ -5132,5 +5132,414 @@ fn test_proc_sys_kernel_uts_read_write_and_shared_namespace(
         }
     );
     let _: () = priv_probe(())?;
+    Ok(())
+}
+
+// ── Step 2 (KERNEL_FIDELITY): statx, readdir d_type/inodes, getdents, statfs ─
+
+/// Verifies `statx().stx_ino == stat().st_ino == readdir().d_ino` across
+/// regular files, subdirs, symlinks, FIFOs, `.`/`..`, and virtual ancestors,
+/// plus accurate `d_type` (`DT_LNK`, `DT_FIFO`, `DT_DIR`, `DT_REG`) and
+/// `fstat(synth_fd, NULL) == EFAULT`.
+#[apply(gauntlet_test)]
+fn test_statx_inode_matches_stat_and_readdir(#[case] gauntlet: Gauntlet) -> Result<()> {
+    if !gauntlet.is_library() {
+        return Ok(());
+    }
+    let gauntlet = gauntlet
+        .with_basic_tmp_overlay_mount("/ovl", |ovl| {
+            fs::write(ovl.lower("lower_file.txt"), "lower")?;
+            fs::create_dir_all(ovl.lower("lower_sub"))?;
+            std::os::unix::fs::symlink("lower_file.txt", ovl.lower("lower_link"))?;
+            Ok(())
+        })
+        .with_tmp_bind_mount("/virt_root/child", AccessMode::ReadOnly, |host| {
+            fs::write(host.join("x"), "1")?;
+            Ok(())
+        });
+
+    let mirage = case_mirage(&gauntlet);
+    let probe = register_guest_entrypoint!(&mirage, |_unused: ()| -> GuestResult<(), String> {
+        let mut failures = Vec::new();
+        let last_err = || io::Error::last_os_error().raw_os_error().unwrap_or(0);
+
+        let rc = unsafe { libc::mkfifo(c"/ovl/my_fifo".as_ptr(), 0o644) };
+        if rc != 0 {
+            return Err(format!("mkfifo failed: {}", io::Error::last_os_error()));
+        }
+        let rc = unsafe { libc::symlink(c"lower_file.txt".as_ptr(), c"/ovl/upper_link".as_ptr()) };
+        if rc != 0 {
+            return Err(format!("symlink failed: {}", io::Error::last_os_error()));
+        }
+
+        let sys_newfstatat = mirage::registry::generated::Sysnr::newfstatat.id() as libc::c_long;
+        let sys_fstat = mirage::registry::generated::Sysnr::fstat.id() as libc::c_long;
+
+        let stat_ino = |path: &CStr| -> std::result::Result<u64, String> {
+            let mut st: libc::stat = unsafe { mem::zeroed() };
+            let rc = unsafe {
+                libc::syscall(
+                    sys_newfstatat,
+                    libc::AT_FDCWD,
+                    path.as_ptr(),
+                    &mut st as *mut libc::stat,
+                    libc::AT_SYMLINK_NOFOLLOW,
+                )
+            };
+            if rc != 0 {
+                return Err(format!("newfstatat({path:?}) failed: {}", last_err()));
+            }
+            Ok(st.st_ino)
+        };
+        let statx_ino = |path: &CStr| -> std::result::Result<u64, String> {
+            let mut stx: mirage::registry::ffi::statx = Default::default();
+            let rc = unsafe {
+                libc::syscall(
+                    libc::SYS_statx,
+                    libc::AT_FDCWD,
+                    path.as_ptr(),
+                    libc::AT_SYMLINK_NOFOLLOW,
+                    0x07FFu32,
+                    &mut stx as *mut mirage::registry::ffi::statx,
+                )
+            };
+            if rc != 0 {
+                return Err(format!("statx({path:?}) failed: {}", last_err()));
+            }
+            Ok(stx.stx_ino)
+        };
+
+        let dir_fd = unsafe { libc::open(c"/ovl".as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY) };
+        if dir_fd < 0 {
+            return Err(format!("open(/ovl) failed: {}", last_err()));
+        }
+        let mut by_name: std::collections::HashMap<Vec<u8>, (u64, u8)> =
+            std::collections::HashMap::new();
+        let mut buf = [0u8; 4096];
+        loop {
+            let n =
+                unsafe { libc::syscall(libc::SYS_getdents64, dir_fd, buf.as_mut_ptr(), buf.len()) };
+            if n < 0 {
+                unsafe { libc::close(dir_fd) };
+                return Err(format!("getdents64(/ovl) failed: {}", last_err()));
+            }
+            if n == 0 {
+                break;
+            }
+            let mut pos = 0usize;
+            while pos < n as usize {
+                let hdr = mirage::registry::ffi::dirent64_header::from_bytes(&buf[pos..]).unwrap();
+                let d_ino = hdr.d_ino;
+                let reclen = hdr.d_reclen as usize;
+                let d_type = hdr.d_type;
+                let tail = &buf[pos + 19..pos + reclen];
+                let nul = tail.iter().position(|&b| b == 0).unwrap();
+                by_name.insert(tail[..nul].to_vec(), (d_ino, d_type));
+                pos += reclen;
+            }
+        }
+        unsafe { libc::close(dir_fd) };
+
+        for (name, path, expected_dtype) in [
+            (
+                b"lower_file.txt".as_slice(),
+                c"/ovl/lower_file.txt",
+                libc::DT_REG,
+            ),
+            (b"lower_sub".as_slice(), c"/ovl/lower_sub", libc::DT_DIR),
+            (b"lower_link".as_slice(), c"/ovl/lower_link", libc::DT_LNK),
+            (b"upper_link".as_slice(), c"/ovl/upper_link", libc::DT_LNK),
+            (b"my_fifo".as_slice(), c"/ovl/my_fifo", libc::DT_FIFO),
+        ] {
+            let s_ino = stat_ino(path)?;
+            let sx_ino = statx_ino(path)?;
+            if s_ino != sx_ino {
+                failures.push(format!("{path:?}: stat ino {s_ino} != statx ino {sx_ino}"));
+            }
+            match by_name.get(name) {
+                Some(&(d_ino, d_type)) => {
+                    if d_type != expected_dtype {
+                        failures.push(format!(
+                            "{path:?}: expected d_type={expected_dtype}, got {d_type}"
+                        ));
+                    }
+                    if d_ino != s_ino {
+                        failures.push(format!(
+                            "{path:?}: readdir d_ino {d_ino} != stat ino {s_ino}"
+                        ));
+                    }
+                }
+                None => failures.push(format!("{path:?}: missing from readdir")),
+            }
+        }
+
+        let dot_stat = stat_ino(c"/ovl")?;
+        let dotdot_stat = stat_ino(c"/")?;
+        if let Some(&(d_ino, _)) = by_name.get(b".".as_slice())
+            && d_ino != dot_stat
+        {
+            failures.push(format!("'.' d_ino {d_ino} != stat(/ovl) {dot_stat}"));
+        }
+        if let Some(&(d_ino, _)) = by_name.get(b"..".as_slice())
+            && d_ino != dotdot_stat
+        {
+            failures.push(format!("'..' d_ino {d_ino} != stat(/) {dotdot_stat}"));
+        }
+
+        let virt_stat_ino = stat_ino(c"/virt_root")?;
+        let virt_fd =
+            unsafe { libc::open(c"/virt_root".as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY) };
+        if virt_fd < 0 {
+            return Err(format!("open(/virt_root) failed: {}", last_err()));
+        }
+        let mut vst: libc::stat = unsafe { mem::zeroed() };
+        let rc = unsafe { libc::syscall(sys_fstat, virt_fd, &mut vst as *mut libc::stat) };
+        if rc != 0 || vst.st_ino != virt_stat_ino {
+            failures.push(format!(
+                "fstat(/virt_root): rc={rc}, ino={} != stat ino {virt_stat_ino}",
+                vst.st_ino
+            ));
+        }
+        if (vst.st_mode & 0o777) != 0o555 {
+            failures.push(format!(
+                "fstat(RO virtual ancestor): expected mode 0o555, got {:o}",
+                vst.st_mode & 0o777
+            ));
+        }
+        let rc = unsafe { libc::syscall(sys_fstat, virt_fd, 0u64) };
+        if rc != -1 || last_err() != libc::EFAULT {
+            failures.push(format!(
+                "fstat(synth_fd, NULL): expected (-1, EFAULT), got ({rc}, {})",
+                last_err()
+            ));
+        }
+        unsafe { libc::close(virt_fd) };
+
+        let root_fd = unsafe { libc::open(c"/".as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY) };
+        if root_fd >= 0 {
+            let mut found_virt_ino = None;
+            loop {
+                let n = unsafe {
+                    libc::syscall(libc::SYS_getdents64, root_fd, buf.as_mut_ptr(), buf.len())
+                };
+                if n <= 0 {
+                    break;
+                }
+                let mut pos = 0usize;
+                while pos < n as usize {
+                    let hdr =
+                        mirage::registry::ffi::dirent64_header::from_bytes(&buf[pos..]).unwrap();
+                    let reclen = hdr.d_reclen as usize;
+                    let tail = &buf[pos + 19..pos + reclen];
+                    let nul = tail.iter().position(|&b| b == 0).unwrap();
+                    if &tail[..nul] == b"virt_root" {
+                        found_virt_ino = Some(hdr.d_ino);
+                    }
+                    pos += reclen;
+                }
+            }
+            unsafe { libc::close(root_fd) };
+            if found_virt_ino != Some(virt_stat_ino) {
+                failures.push(format!(
+                    "readdir(/) virt_root d_ino {found_virt_ino:?} != stat ino {virt_stat_ino}"
+                ));
+            }
+        }
+
+        if !failures.is_empty() {
+            return Err(failures.join("\n"));
+        }
+        Ok(())
+    });
+    let _: () = probe(())?;
+    Ok(())
+}
+
+/// `getdents64` (and legacy `getdents` on x86_64) on a regular-file FD must
+/// fail with `ENOTDIR` instead of returning fake `"."`/`".."`, and `lseek` on
+/// a directory FD before the first `getdents` (and past-EOF `SEEK_CUR(0)`)
+/// must stay consistent with Mirage's readdir session.
+#[apply(gauntlet_test)]
+fn test_getdents_regular_file_enotdir_and_pre_read_lseek(#[case] gauntlet: Gauntlet) -> Result<()> {
+    if !gauntlet.is_library() {
+        return Ok(());
+    }
+    let gauntlet = gauntlet.with_basic_tmp_overlay_mount("/work", |ovl| {
+        fs::write(ovl.lower("reg.txt"), "hello")?;
+        fs::write(ovl.lower("other.txt"), "world")?;
+        Ok(())
+    });
+    let mirage = case_mirage(&gauntlet);
+    let probe = register_guest_entrypoint!(&mirage, |_unused: ()| -> GuestResult<(), String> {
+        let mut failures = Vec::new();
+        let last_err = || io::Error::last_os_error().raw_os_error().unwrap_or(0);
+
+        let file_fd = unsafe { libc::open(c"/work/reg.txt".as_ptr(), libc::O_RDONLY) };
+        if file_fd < 0 {
+            return Err(format!("open(/work/reg.txt) failed: {}", last_err()));
+        }
+        let mut buf = [0u8; 512];
+        let rc =
+            unsafe { libc::syscall(libc::SYS_getdents64, file_fd, buf.as_mut_ptr(), buf.len()) };
+        if rc != -1 || last_err() != libc::ENOTDIR {
+            failures.push(format!(
+                "getdents64(reg_file): expected (-1, ENOTDIR), got ({rc}, {})",
+                last_err()
+            ));
+        }
+        #[cfg(target_arch = "x86_64")]
+        {
+            let rc =
+                unsafe { libc::syscall(libc::SYS_getdents, file_fd, buf.as_mut_ptr(), buf.len()) };
+            if rc != -1 || last_err() != libc::ENOTDIR {
+                failures.push(format!(
+                    "getdents(reg_file): expected (-1, ENOTDIR), got ({rc}, {})",
+                    last_err()
+                ));
+            }
+        }
+        unsafe { libc::close(file_fd) };
+
+        let dir_fd = unsafe { libc::open(c"/work".as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY) };
+        if dir_fd < 0 {
+            return Err(format!("open(/work) failed: {}", last_err()));
+        }
+        let end_off = unsafe { libc::lseek(dir_fd, 0, libc::SEEK_END) };
+        if end_off <= 0 {
+            failures.push(format!("pre-read lseek(SEEK_END) returned {end_off}"));
+        }
+        let n = unsafe { libc::syscall(libc::SYS_getdents64, dir_fd, buf.as_mut_ptr(), buf.len()) };
+        if n != 0 {
+            failures.push(format!(
+                "getdents64 after pre-read SEEK_END expected 0 (EOF), got {n}"
+            ));
+        }
+
+        let seek_pos = unsafe { libc::lseek(dir_fd, 99, libc::SEEK_SET) };
+        let cur_pos = unsafe { libc::lseek(dir_fd, 0, libc::SEEK_CUR) };
+        if seek_pos != 99 || cur_pos != 99 {
+            failures.push(format!(
+                "past-EOF seek mismatch: SEEK_SET(99)={seek_pos}, SEEK_CUR(0)={cur_pos}"
+            ));
+        }
+
+        let rw = unsafe { libc::lseek(dir_fd, 0, libc::SEEK_SET) };
+        let n = unsafe { libc::syscall(libc::SYS_getdents64, dir_fd, buf.as_mut_ptr(), buf.len()) };
+        unsafe { libc::close(dir_fd) };
+        if rw != 0 || n <= 0 {
+            failures.push(format!("rewind after past-EOF failed: rw={rw}, n={n}"));
+        }
+
+        if !failures.is_empty() {
+            return Err(failures.join("\n"));
+        }
+        Ok(())
+    });
+    let _: () = probe(())?;
+    Ok(())
+}
+
+/// `statfs`/`fstatfs` must report `ST_RDONLY` on read-only mounts and RO
+/// virtual ancestors, and non-zero block/inode counts on synthetic ancestors.
+#[apply(gauntlet_test)]
+fn test_statfs_fstatfs_ro_flag_and_synthetic_counts(#[case] gauntlet: Gauntlet) -> Result<()> {
+    if !gauntlet.is_library() {
+        return Ok(());
+    }
+    let gauntlet = gauntlet
+        .with_tmp_bind_mount("/ro_virt/sub", AccessMode::ReadOnly, |host| {
+            fs::write(host.join("a"), "1")?;
+            Ok(())
+        })
+        .with_tmp_bind_mount("/rw_virt/sub", AccessMode::ReadWrite, |host| {
+            fs::write(host.join("b"), "2")?;
+            Ok(())
+        });
+    let mirage = case_mirage(&gauntlet);
+    let probe = register_guest_entrypoint!(&mirage, |_unused: ()| -> GuestResult<(), String> {
+        const ST_RDONLY: i64 = 0x0001;
+        let mut failures = Vec::new();
+        let sys_statfs = mirage::registry::generated::Sysnr::statfs.id() as libc::c_long;
+        let sys_fstatfs = mirage::registry::generated::Sysnr::fstatfs.id() as libc::c_long;
+
+        for (label, path, expect_ro, expect_synthetic) in [
+            ("ro bind mount", c"/ro_virt/sub", true, false),
+            ("ro virtual ancestor", c"/ro_virt", true, true),
+            ("rw virtual ancestor", c"/rw_virt", false, true),
+        ] {
+            let mut sfs = mirage::registry::ffi::statfs::default();
+            let rc = unsafe {
+                libc::syscall(
+                    sys_statfs,
+                    path.as_ptr(),
+                    &mut sfs as *mut mirage::registry::ffi::statfs,
+                )
+            };
+            if rc != 0 {
+                failures.push(format!(
+                    "statfs({label}) failed: {}",
+                    io::Error::last_os_error()
+                ));
+                continue;
+            }
+            let is_ro = (sfs.f_flags & ST_RDONLY) != 0;
+            if is_ro != expect_ro {
+                failures.push(format!(
+                    "statfs({label}): expected ST_RDONLY={expect_ro}, got f_flags={:#x}",
+                    sfs.f_flags
+                ));
+            }
+            if expect_synthetic && (sfs.f_blocks <= 0 || sfs.f_files <= 0) {
+                failures.push(format!(
+                    "statfs({label}): expected non-zero blocks/files, got blocks={}, files={}",
+                    sfs.f_blocks, sfs.f_files
+                ));
+            }
+
+            let fd = unsafe { libc::open(path.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY) };
+            if fd < 0 {
+                failures.push(format!(
+                    "open({label}) failed: {}",
+                    io::Error::last_os_error()
+                ));
+                continue;
+            }
+            let mut fsfs = mirage::registry::ffi::statfs::default();
+            let rc = unsafe {
+                libc::syscall(
+                    sys_fstatfs,
+                    fd,
+                    &mut fsfs as *mut mirage::registry::ffi::statfs,
+                )
+            };
+            unsafe { libc::close(fd) };
+            if rc != 0 {
+                failures.push(format!(
+                    "fstatfs({label}) failed: {}",
+                    io::Error::last_os_error()
+                ));
+                continue;
+            }
+            let is_ro = (fsfs.f_flags & ST_RDONLY) != 0;
+            if is_ro != expect_ro {
+                failures.push(format!(
+                    "fstatfs({label}): expected ST_RDONLY={expect_ro}, got f_flags={:#x}",
+                    fsfs.f_flags
+                ));
+            }
+            if expect_synthetic && (fsfs.f_blocks <= 0 || fsfs.f_files <= 0) {
+                failures.push(format!(
+                    "fstatfs({label}): expected non-zero blocks/files, got blocks={}, files={}",
+                    fsfs.f_blocks, fsfs.f_files
+                ));
+            }
+        }
+
+        if !failures.is_empty() {
+            return Err(failures.join("\n"));
+        }
+        Ok(())
+    });
+    let _: () = probe(())?;
     Ok(())
 }

@@ -401,6 +401,7 @@ impl VFS {
             }
         }
 
+        self.clear_cache();
         Ok(())
     }
 }

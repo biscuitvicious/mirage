@@ -34,6 +34,20 @@ pub fn try_getdents_merge(
         debug!(fd, syscall = %syscall.nr, "getdents: FD not tracked, bypassing VFS");
         return Ok(());
     };
+    let is_synthetic = env.synthetic_fds.contains(&fd);
+    // Preserve kernel errors on real (non-synthetic) FDs — e.g. ENOTDIR when
+    // getdents/getdents64 is called on a regular file, EBADF, EACCES, EFAULT.
+    // Only allow EINVAL through in case the host dir had a long shadowed entry
+    // that did not fit while Mirage's virtualized stream does (or also returns EINVAL).
+    if !is_synthetic && matches!(syscall.result, Err(e) if e != Errno::EINVAL) {
+        debug!(
+            fd,
+            syscall = %syscall.nr,
+            errno = ?syscall.result.unwrap_err(),
+            "getdents: preserving kernel error on non-synthetic FD"
+        );
+        return Ok(());
+    }
     let regs = thread.tracee.registers.load::<ExitStop>()?;
     debug!(fd, path = %path.display(), count, syscall = %syscall.nr, "getdents: reading readdir session");
 
@@ -106,15 +120,18 @@ pub fn lseek_dir_entry(
         fd,
     };
 
-    if !thread.vfs.lock().has_readdir_session(key) && !thread.env.lock().synthetic_fds.contains(&fd)
-    {
-        return Ok(ControlFlow::Continue(()));
-    }
-
     let env = thread.env.lock();
     let Some(path) = env.fd_paths.get(&fd) else {
         return Ok(ControlFlow::Continue(()));
     };
+
+    let is_dir_fd = env.synthetic_fds.contains(&fd)
+        || thread.vfs.lock().has_readdir_session(key)
+        || thread.vfs.lock().is_dir_path(path, &env.cwd);
+    if !is_dir_fd {
+        return Ok(ControlFlow::Continue(()));
+    }
+
     let res = thread
         .vfs
         .lock()

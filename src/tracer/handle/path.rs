@@ -1,8 +1,6 @@
 use std::{
-    collections::hash_map::DefaultHasher,
     ffi::OsStr,
     fs,
-    hash::{Hash, Hasher},
     os::unix::ffi::OsStrExt,
     path::{Component, Path, PathBuf},
     str,
@@ -418,7 +416,13 @@ fn auto_resolve_path_arg(
                     return Ok(());
                 }
                 statfs => {
-                    super::stat::write_synthetic_statfs_entry(thread, syscall, syscall.args[1])?;
+                    let is_ro = !thread.vfs.lock().has_writable_mount_below(&guest_path);
+                    super::stat::write_synthetic_statfs_entry(
+                        thread,
+                        syscall,
+                        syscall.args[1],
+                        is_ro,
+                    )?;
                     return Ok(());
                 }
                 _ => {}
@@ -481,6 +485,14 @@ fn auto_resolve_path_arg(
             }
         }
 
+        if syscall.nr == crate::registry::generated::Sysnr::statfs {
+            syscall.tracked.statfs_is_ro = thread
+                .vfs
+                .lock()
+                .is_read_only(&guest_path, &cwd)
+                .unwrap_or(false);
+        }
+
         if def.creates_path_fd() {
             syscall.tracked.open_guest_path = Some(resolved.guest_path.clone());
         }
@@ -516,9 +528,7 @@ fn synthesize_stat_data(
 
     let stat_buf_ptr = entry_regs.syscall.args[stat_buf_ptr_arg_idx];
     if stat_buf_ptr != 0 {
-        let mut hasher = DefaultHasher::new();
-        guest_path.hash(&mut hasher);
-        let ino = (hasher.finish() % 0xFFFFFFFFFFFFF) | 0x80000000000;
+        let ino = vfs::VFS::virtual_dir_inode(guest_path);
 
         let mode = if resolved_path.is_virtual {
             if thread

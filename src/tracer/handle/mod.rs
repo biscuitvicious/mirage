@@ -103,6 +103,13 @@ pub fn syscall_entry_stop(thread: &mut TracedThread, syscall: &mut CurrentSyscal
         fcntl if dup::fcntl_entry(thread, syscall)?.is_break() => return Ok(()),
         rename | renameat | renameat2 => return rename::handle_rename(thread, syscall),
         link | linkat => return link::handle_link(thread, syscall),
+        rmdir if rmdir::handle_rmdir(thread, syscall)?.is_break() => return Ok(()),
+        unlinkat
+            if (syscall.args[2] & libc::AT_REMOVEDIR as u64) != 0
+                && rmdir::handle_rmdir(thread, syscall)?.is_break() =>
+        {
+            return Ok(());
+        }
         mknod | mknodat if mknod::device_guard(thread, syscall)?.is_break() => {
             return Ok(());
         }
@@ -118,14 +125,6 @@ pub fn syscall_entry_stop(thread: &mut TracedThread, syscall: &mut CurrentSyscal
 
     if fd::try_fd_virtualization(thread, syscall)?.is_break() {
         return Ok(());
-    }
-
-    match syscall.nr {
-        rmdir => rmdir::handle_rmdir(thread, syscall)?,
-        unlinkat if (syscall.args[2] & libc::AT_REMOVEDIR as u64) != 0 => {
-            rmdir::handle_rmdir(thread, syscall)?;
-        }
-        _ => {}
     }
 
     Ok(())
@@ -172,6 +171,9 @@ pub fn syscall_exit_stop(thread: &mut TracedThread, mut syscall: CurrentSyscall)
 
         stat | lstat | fstat | newfstatat | statx => {
             stat::inode_rewrite_exit(thread, &syscall);
+        }
+        statfs | fstatfs => {
+            stat::statfs_flags_rewrite_exit(thread, &syscall);
         }
         getcwd if getcwd::try_getcwd_rewrite(thread, &syscall)?.is_break() => {
             return Ok(());

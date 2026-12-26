@@ -18,7 +18,65 @@ use crate::{
 
 use super::{DirEntry, Intent, Links, ReaddirSession, ReaddirSessionKey, VFS};
 
+/// Maps a Unix `FileType` to the Linux `d_type` constant (`DT_*`).
+pub(super) fn file_type_to_d_type(ft: std::fs::FileType) -> u8 {
+    use std::os::unix::fs::FileTypeExt;
+    if ft.is_dir() {
+        libc::DT_DIR
+    } else if ft.is_file() {
+        libc::DT_REG
+    } else if ft.is_symlink() {
+        libc::DT_LNK
+    } else if ft.is_fifo() {
+        libc::DT_FIFO
+    } else if ft.is_socket() {
+        libc::DT_SOCK
+    } else if ft.is_char_device() {
+        libc::DT_CHR
+    } else if ft.is_block_device() {
+        libc::DT_BLK
+    } else {
+        libc::DT_UNKNOWN
+    }
+}
+
 impl VFS {
+    /// Deterministic synthetic inode number for virtual ancestor directories
+    /// (shared across `stat`, `fstat`, `statx`, and `readdir`).
+    pub fn virtual_dir_inode(guest_path: &Path) -> u64 {
+        let normalized = super::normalize_path(guest_path);
+        (Self::fnv1a_hash(normalized.as_os_str().as_bytes()) % 0x000F_FFFF_FFFF_FFFF)
+            | 0x0000_0800_0000_0000
+    }
+
+    /// Returns `true` if `guest_path` resolves to a directory (real or virtual
+    /// ancestor) in the VFS.
+    pub fn is_dir_path(&self, guest_path: impl AsRef<Path>, cwd: impl AsRef<Path>) -> bool {
+        match self.resolve(
+            guest_path.as_ref(),
+            Intent::Read,
+            Links::Follow,
+            cwd.as_ref(),
+        ) {
+            Ok(res) if res.is_virtual => true,
+            Ok(res) if !res.host_path.as_os_str().is_empty() => {
+                std::fs::metadata(&res.host_path).is_ok_and(|m| m.is_dir())
+            }
+            _ => false,
+        }
+    }
+
+    fn dir_inode(&self, guest_path: &Path, cwd: &Path) -> u64 {
+        if let Ok(res) = self.resolve(guest_path, Intent::Read, Links::Follow, cwd)
+            && !res.is_virtual
+            && !res.host_path.as_os_str().is_empty()
+            && let Ok(meta) = std::fs::metadata(&res.host_path)
+        {
+            return self.get_guest_inode(meta.dev(), meta.ino());
+        }
+        Self::virtual_dir_inode(guest_path)
+    }
+
     pub fn get_guest_inode(&self, host_dev: u64, host_ino: u64) -> u64 {
         let mut map = self.inode_map.borrow_mut();
         if let Some(&guest_ino) = map.get(&(host_dev, host_ino)) {
@@ -43,37 +101,56 @@ impl VFS {
         let span = tracing::debug_span!("readdir", path = %guest_path.display());
         let _enter = span.enter();
 
-        let guest_path = super::normalize_path(guest_path);
+        let normalized_input = super::normalize_path(guest_path);
+
+        // First resolve the guest_path: propagate ENOENT/ENOTDIR/EACCES
+        // instead of silently returning fake `.`/`..` or leaking whiteouted
+        // lower layers.
+        let resolved = match self.resolve(&normalized_input, Intent::Read, Links::Follow, cwd) {
+            Ok(res) => res,
+            Err(e) => return self.stats.lock().vfs.readdir.record(Err(e), start),
+        };
+
+        let resolved_guest_path = super::normalize_path(&resolved.guest_path);
+        let dir_host_path = if !resolved.is_virtual && !resolved.host_path.as_os_str().is_empty() {
+            match std::fs::metadata(&resolved.host_path) {
+                Ok(meta) if !meta.is_dir() => {
+                    return self
+                        .stats
+                        .lock()
+                        .vfs
+                        .readdir
+                        .record(Err(io::Error::from_raw_os_error(libc::ENOTDIR)), start);
+                }
+                Ok(_) => Some(resolved.host_path.clone()),
+                Err(e) => return self.stats.lock().vfs.readdir.record(Err(e), start),
+            }
+        } else {
+            None
+        };
+
         let mut entries = HashMap::new();
         let mut whiteouts = std::collections::HashSet::new();
 
-        // First resolve the guest_path to read its host directory entries.
-        let dir_host_path = match self.resolve(&guest_path, Intent::Read, Links::Follow, cwd) {
-            Ok(res) if !res.host_path.as_os_str().is_empty() => Some(res.host_path.clone()),
-            _ => None,
-        };
-
-        // Use dummy dev/ino for . and ..
-        let dot_ino = Self::fnv1a_hash(b".");
-
+        let dot_ino = self.dir_inode(&resolved_guest_path, cwd);
         entries.insert(
             OsString::from("."),
             DirEntry {
                 name: OsString::from("."),
-                d_type: 4,
+                d_type: libc::DT_DIR,
                 host_dev: 0,
                 host_ino: 0,
                 guest_ino: dot_ino,
             },
         );
 
-        let dotdot_ino = Self::fnv1a_hash(b"..");
-
+        let parent_guest = resolved_guest_path.parent().unwrap_or(Path::new("/"));
+        let dotdot_ino = self.dir_inode(parent_guest, cwd);
         entries.insert(
             OsString::from(".."),
             DirEntry {
                 name: OsString::from(".."),
-                d_type: 4,
+                d_type: libc::DT_DIR,
                 host_dev: 0,
                 host_ino: 0,
                 guest_ino: dotdot_ino,
@@ -102,9 +179,8 @@ impl VFS {
                 };
 
                 let d_type = match entry.file_type() {
-                    Ok(filetype) if filetype.is_dir() => 4,
+                    Ok(filetype) => file_type_to_d_type(filetype),
                     Err(_) => continue, // Skip entries we can't determine the type of
-                    _ => 8,
                 };
 
                 let host_dev = meta.dev();
@@ -125,16 +201,16 @@ impl VFS {
         }
 
         // 2. Overlay injection — delegate to the filesystem's own layer-walking logic
-        if let Some(entry) = self.find_mount(&guest_path) {
+        if let Some(entry) = self.find_mount(&resolved_guest_path) {
             let prefix = entry.mount_point();
-            let sub = guest_path.strip_prefix(prefix).unwrap();
+            let sub = resolved_guest_path.strip_prefix(prefix).unwrap();
             let get_inode = |dev: u64, ino: u64| self.get_guest_inode(dev, ino);
             entry.inject_readdir(sub, &mut entries, &mut whiteouts, &get_inode);
         }
 
         // Virtual mount point appearance
         for m in &self.mount_stack.filesystems {
-            if let Ok(rel) = m.mount_point().strip_prefix(&guest_path) {
+            if let Ok(rel) = m.mount_point().strip_prefix(&resolved_guest_path) {
                 // Ensure it's a child mount, not the directory itself
                 if !rel.as_os_str().is_empty()
                     && let Some(comp) = rel.components().next()
@@ -144,13 +220,14 @@ impl VFS {
                     // Virtual mount points take precedence over anything in the layers,
                     // including whiteouts. If it's a mount point, we want it to be visible.
                     if !entries.contains_key(&name) {
-                        let guest_ino = Self::fnv1a_hash(name.as_bytes());
+                        let child_guest = resolved_guest_path.join(&name);
+                        let guest_ino = self.dir_inode(&child_guest, cwd);
 
                         entries.insert(
                             name.clone(),
                             DirEntry {
                                 name,
-                                d_type: 4,
+                                d_type: libc::DT_DIR,
                                 host_dev: 0,
                                 host_ino: 0,
                                 guest_ino,
@@ -161,7 +238,21 @@ impl VFS {
             }
         }
 
-        let result = Ok(entries.into_values().collect());
+        let mut list: Vec<DirEntry> = entries.into_values().collect();
+        // Deterministic ordering: `.`, `..`, then lexicographical by raw bytes
+        // so `rewinddir` + saved `telldir` cookies stay stable on unmodified dirs.
+        list.sort_by(|a, b| {
+            let rank = |n: &[u8]| match n {
+                b"." => 0u8,
+                b".." => 1u8,
+                _ => 2u8,
+            };
+            let ab = a.name.as_bytes();
+            let bb = b.name.as_bytes();
+            rank(ab).cmp(&rank(bb)).then_with(|| ab.cmp(bb))
+        });
+
+        let result = Ok(list);
         self.stats.lock().vfs.readdir.record(result, start)
     }
 
@@ -274,10 +365,11 @@ impl VFS {
         Ok(RefMut::map(
             self.readdir_sessions.borrow_mut(),
             |sessions| {
-                sessions
-                    .entry(key)
-                    .or_insert(None)
-                    .insert(ReaddirSession { buf, offset: 0 })
+                sessions.entry(key).or_insert(None).insert(ReaddirSession {
+                    buf,
+                    offset: 0,
+                    past_eof_pos: None,
+                })
             },
         ))
     }
@@ -319,7 +411,7 @@ impl VFS {
                 .borrow()
                 .get(&key)
                 .and_then(Option::as_ref)
-                .map_or(0, |s| s.entry_index() as u64));
+                .map_or(0, |s| s.logical_pos()));
         }
 
         self.ensure_session_populated(key, guest_path, cwd, DirentFormat::default())?
@@ -346,6 +438,11 @@ impl ReaddirSession {
         self.buf.entry_index_at(self.offset)
     }
 
+    pub fn logical_pos(&self) -> u64 {
+        self.past_eof_pos
+            .unwrap_or_else(|| self.entry_index() as u64)
+    }
+
     pub fn write_max_chunk(
         &mut self,
         max_bytes: u64,
@@ -364,22 +461,25 @@ impl ReaddirSession {
         write(chunk)?;
 
         self.offset = end;
+        self.past_eof_pos = None;
         Ok(Some(chunk.len()))
     }
 
     pub fn seek(&mut self, offset: i64, whence: i32) -> Result<u64, Errno> {
+        let total = self.buf.entry_index_at(self.buf.len()) as u64;
         let base = match whence {
-            libc::SEEK_SET => 0,
-            libc::SEEK_CUR => self.entry_index() as i64,
-            libc::SEEK_END => self.buf.entry_index_at(self.buf.len()) as i64,
+            libc::SEEK_SET => 0i64,
+            libc::SEEK_CUR => self.logical_pos() as i64,
+            libc::SEEK_END => total as i64,
             _ => return Err(Errno::EINVAL),
         };
         let target = base
             .checked_add(offset)
             .filter(|&v| v >= 0)
-            .ok_or(Errno::EINVAL)?;
+            .ok_or(Errno::EINVAL)? as u64;
         self.offset = self.buf.offset_at_entry(target as usize);
-        Ok(target as u64)
+        self.past_eof_pos = (target > total).then_some(target);
+        Ok(target)
     }
 }
 
