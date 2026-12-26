@@ -1,5 +1,9 @@
 # Mirage Development Guidelines
 
+## Kernel Fidelity
+
+**Correctness in terms of fidelity with Linux kernel behavior is paramount and typically trumps any other concerns (performance, complexity, etc.).** Fidelity is measured as the closest approximation of what the Linux kernel would *actually* do *if the view Mirage presents to the guest were actually real*. There may be several correct answers to what the Linux kernel would do, and there may be cases where it is inherently correct to reply in a *different* way because of the nature of running in a virtualized environment, but those should be rare.
+
 ## Backwards Compatibility
 
 **There are no external users of this codebase.** Backwards compatibility with existing CLI syntax, internal APIs, or type definitions is explicitly *not* a goal — maintaining it would be legacy burden with no benefit. All refactors and redesigns assume a clean break: old types are deleted, old syntax is removed, old shims are inlined and discarded.
@@ -159,16 +163,4 @@ type(scope): description
 
 ## Project Planning & Documentation
 
-Mirage uses `TODO.md` and `ROADMAP.md` at the project root to manage pending tasks and strategic direction. Detailed technical designs are stored in the `plan/` directory. 
-
-### Plan Creation & Execution Format
-
-To create a plan document according to format, start with an idea or todo-list. Analyze the entire codebase and determine what changes would need to be made to implement the project, separated into logical steps. This is the "plan", the meat of the document. Based on the plan, construct a TODO-list of what would need to be done to implement the plan and place it at the top of the document. The plan is now ready to be executed. Check off each task on the TODO-list at the top of the document as they are completed. When completed, follow the strict lifecycle rules below to archive the document and update project indices.
-
-### Plan Lifecycle
-
-To maintain order and prevent old documents from cluttering active workspaces, adhere to the following strict lifecycle for plan documents:
-
-1. **Active Plans:** Work-in-progress or deferred architectural plans reside directly in `plan/`.
-2. **Completed Plans:** When all action items or phases in a plan document have been fully implemented, it must be migrated to `plan/done/` using `git mv`.
-3. **Status Tracking:** Every document in `plan/` (active or done) must be explicitly listed in the **Plan Document Status** table inside `TODO.md`. When a plan is moved to `done/`, its path in the table must be updated to include the `done/` prefix, and any "dangling" references to the `plan/DOCUMENT.md` path in other `.md` files must also be updated to reflect the `done/` move.
+Mirage uses `TODO.md` and `ROADMAP.md` at the project root to manage pending tasks and strategic direction. Detailed engineering and architectural plans are stored in the `plan/` directory and follow [`plan/Plan Guidelines.md`](plan/Plan%20Guidelines.md) for plan structure, Action vs. Experiment steps, status markers (`[ ]`, `[·]`, `[x]`), checkoff discipline, and archiving to `plan/done/`.

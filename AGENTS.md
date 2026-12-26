@@ -4,7 +4,7 @@
 >
 > **What Mirage is not:** A security sandbox. Does not isolate network, PIDs, signals, or UIDs. Goal is virtualization convenience, not security isolation.
 
-See [DEV_GUIDELINES.md](DEV_GUIDELINES.md) for code conventions, [DEV_WORKFLOW.md](DEV_WORKFLOW.md) for common workflows, [TODO.md](TODO.md) for current task lists, and [ROADMAP.md](ROADMAP.md) for the prioritized implementation stages.
+See [DEV_GUIDELINES.md](DEV_GUIDELINES.md) for code conventions, [DEV_WORKFLOW.md](DEV_WORKFLOW.md) for common workflows, [plan/Plan Guidelines.md](plan/Plan%20Guidelines.md) for authoring and executing engineering plans (`[ ]` / `[·]` / `[x]` status markers, Actions vs. Experiments, lifecycle), [TODO.md](TODO.md) for current task lists, and [ROADMAP.md](ROADMAP.md) for the prioritized implementation stages.
 
 ## AGENTS.md Maintenance
 
