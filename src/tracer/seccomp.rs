@@ -96,6 +96,7 @@ pub const SECCOMP_TRACE_SYSCALLS: &[Sysnr] = &[
     Sysnr::chmod,             // file mode change
     Sysnr::chown,             // file ownership change
     Sysnr::clone,             // process/thread creation
+    Sysnr::clone3,            // modern process/thread creation (glibc >= 2.34 pthread_create)
     Sysnr::close,             // fd closure (synthetic fd cleanup)
     Sysnr::close_range,       // bulk fd closure
     Sysnr::connect,           // AF_UNIX socket connect (path rewrite)
@@ -118,6 +119,7 @@ pub const SECCOMP_TRACE_SYSCALLS: &[Sysnr] = &[
     Sysnr::fallocate,         // fd space allocation (synthetic fd virtualization)
     Sysnr::fgetxattr,         // fd extended attribute read
     Sysnr::flistxattr,        // fd extended attribute list
+    Sysnr::fork,              // legacy process fork (explicit clone flags = 0)
     Sysnr::fremovexattr,      // fd extended attribute remove
     Sysnr::fsetxattr,         // fd extended attribute write
     Sysnr::fstatfs,           // fd filesystem stat (for synthetic fd virtualization)
@@ -199,6 +201,7 @@ pub const SECCOMP_TRACE_SYSCALLS: &[Sysnr] = &[
     Sysnr::utime,             // file timestamp update (x86_64 legacy)
     Sysnr::utimes,            // file timestamp update (x86_64 legacy)
     Sysnr::utimensat,         // file timestamp update
+    Sysnr::vfork,             // legacy vfork (explicit CLONE_VM | CLONE_VFORK)
 ];
 
 #[cfg(target_arch = "aarch64")]
@@ -208,6 +211,7 @@ pub const SECCOMP_TRACE_SYSCALLS: &[Sysnr] = &[
     Sysnr::bind,              // AF_UNIX socket bind (path rewrite)
     Sysnr::chdir,             // working directory change
     Sysnr::clone,             // process/thread creation
+    Sysnr::clone3,            // modern process/thread creation (glibc >= 2.34 pthread_create)
     Sysnr::close,             // fd closure (synthetic fd cleanup)
     Sysnr::close_range,       // bulk fd closure
     Sysnr::connect,           // AF_UNIX socket connect (path rewrite)

@@ -42,6 +42,32 @@ pub fn capture_clone_flags(thread: &mut TracedThread, syscall: &CurrentSyscall) 
     trace!(flags = syscall.args[0], "Captured clone flags at entry");
 }
 
+/// Captures `clone_args.flags` (offset 0 of `args[0]`) for `clone3(2)`.
+///
+/// Linux validates `size < CLONE_ARGS_SIZE_VER0 (64)` (`EINVAL`) before
+/// copying `cl_args`, so undersized or null calls pass through to the kernel.
+/// Unreadable pointers are suppressed with `EFAULT`.
+pub fn capture_clone3_flags(
+    thread: &mut TracedThread,
+    syscall: &mut CurrentSyscall,
+) -> Result<ControlFlow<()>> {
+    const CLONE_ARGS_SIZE_VER0: u64 = 64;
+    let cl_args_ptr = syscall.args[0];
+    let size = syscall.args[1];
+    if cl_args_ptr == 0 || size < CLONE_ARGS_SIZE_VER0 {
+        thread.work.pending.clone_flags = None;
+        return Ok(ControlFlow::Continue(()));
+    }
+
+    let Some(flags) = super::try_guest_entry(thread, syscall, |mem| mem.read_word(cl_args_ptr))?
+    else {
+        return Ok(ControlFlow::Break(()));
+    };
+    thread.work.pending.clone_flags = Some(flags);
+    trace!(flags, "Captured clone3 flags at entry");
+    Ok(ControlFlow::Continue(()))
+}
+
 pub fn capture_exit_status(thread: &mut TracedThread, syscall: &CurrentSyscall) {
     thread.work.pending.exit_group_status = Some(syscall.args[0] as i32);
     trace!(
@@ -60,8 +86,7 @@ pub fn clear_clone_flags(thread: &mut TracedThread) {
 /// register. We suppress the syscall entirely and inject the virtual value at
 /// the entry stop, so the kernel never sees the real call.
 pub fn get_identity_entry(thread: &mut TracedThread, syscall: &mut CurrentSyscall) -> Result<()> {
-    let env = thread.env.lock();
-    let id = &env.virtual_identity;
+    let id = thread.env.identity.lock();
     let value = match syscall.nr {
         Sysnr::getuid => id.uid,
         Sysnr::geteuid => id.euid,
@@ -72,7 +97,7 @@ pub fn get_identity_entry(thread: &mut TracedThread, syscall: &mut CurrentSyscal
             syscall.nr
         ),
     };
-    drop(env);
+    drop(id);
 
     let regs = thread.tracee.registers.load::<EntryStop>()?;
     syscall.suppress(Ok(value as u64), &regs)?;
@@ -85,10 +110,9 @@ pub fn get_identity_entry(thread: &mut TracedThread, syscall: &mut CurrentSyscal
 /// The tracee provides three pointers: ruid_ptr, euid_ptr, suid_ptr.
 /// We write the current virtual identity values directly to those addresses.
 pub fn getresuid_entry(thread: &mut TracedThread, syscall: &mut CurrentSyscall) -> Result<()> {
-    let env = thread.env.lock();
-    let id = &env.virtual_identity;
+    let id = thread.env.identity.lock();
     let (ruid, euid, suid) = (id.ruid, id.euid, id.suid);
-    drop(env);
+    drop(id);
 
     let [ruid_ptr, euid_ptr, suid_ptr] = [syscall.args[0], syscall.args[1], syscall.args[2]];
     if super::try_guest_entry(thread, syscall, |mem| {
@@ -109,10 +133,9 @@ pub fn getresuid_entry(thread: &mut TracedThread, syscall: &mut CurrentSyscall) 
 
 /// Intercept getresgid and write the virtual identity triple to tracee memory.
 pub fn getresgid_entry(thread: &mut TracedThread, syscall: &mut CurrentSyscall) -> Result<()> {
-    let env = thread.env.lock();
-    let id = &env.virtual_identity;
+    let id = thread.env.identity.lock();
     let (rgid, egid, sgid) = (id.rgid, id.egid, id.sgid);
-    drop(env);
+    drop(id);
 
     let [rgid_ptr, egid_ptr, sgid_ptr] = [syscall.args[0], syscall.args[1], syscall.args[2]];
     if super::try_guest_entry(thread, syscall, |mem| {
@@ -147,7 +170,7 @@ pub fn getgroups_entry(thread: &mut TracedThread, syscall: &mut CurrentSyscall) 
         return suppress_entry(thread, syscall, Err(Errno::EINVAL));
     }
 
-    let groups = thread.env.lock().virtual_identity.groups.clone();
+    let groups = thread.env.identity.lock().groups.clone();
     let group_count = groups.len();
 
     if size == 0 {
@@ -190,7 +213,7 @@ pub fn getgroups_entry(thread: &mut TracedThread, syscall: &mut CurrentSyscall) 
 /// 3. For `size > 0`, reads exact `4 * size` bytes (`gid_t`), returning `-EFAULT` on NULL or
 ///    unreadable/partial guest memory.
 pub fn setgroups_entry(thread: &mut TracedThread, syscall: &mut CurrentSyscall) -> Result<()> {
-    if thread.env.lock().virtual_identity.euid != 0 {
+    if thread.env.identity.lock().euid != 0 {
         return suppress_entry(thread, syscall, Err(Errno::EPERM));
     }
 
@@ -227,7 +250,7 @@ pub fn setgroups_entry(thread: &mut TracedThread, syscall: &mut CurrentSyscall) 
         groups
     };
 
-    thread.env.lock().virtual_identity.groups = new_groups;
+    thread.env.identity.lock().groups = new_groups;
 
     trace!("Accepted virtual setgroups");
     suppress_entry(thread, syscall, Ok(0))
@@ -239,8 +262,7 @@ pub fn setgroups_entry(thread: &mut TracedThread, syscall: &mut CurrentSyscall) 
 /// `fsuid`; ignores `(uid_t)-1` (query idiom) and unauthorized values without
 /// touching `uid`/`euid`/`ruid`/`suid`.
 pub fn setfsuid_entry(thread: &mut TracedThread, syscall: &mut CurrentSyscall) -> Result<()> {
-    let mut env = thread.env.lock();
-    let id = &mut env.virtual_identity;
+    let mut id = thread.env.identity.lock();
     let old_fsuid = id.fsuid;
     let new_fsuid = syscall.args[0] as u32;
     if new_fsuid != u32::MAX
@@ -252,7 +274,7 @@ pub fn setfsuid_entry(thread: &mut TracedThread, syscall: &mut CurrentSyscall) -
     {
         id.fsuid = new_fsuid;
     }
-    drop(env);
+    drop(id);
 
     trace!(old_fsuid, new_fsuid, "Handled virtual setfsuid");
     suppress_entry(thread, syscall, Ok(old_fsuid as u64))
@@ -264,8 +286,7 @@ pub fn setfsuid_entry(thread: &mut TracedThread, syscall: &mut CurrentSyscall) -
 /// `fsgid`; ignores `(gid_t)-1` (query idiom) and unauthorized values without
 /// touching `gid`/`egid`/`rgid`/`sgid`.
 pub fn setfsgid_entry(thread: &mut TracedThread, syscall: &mut CurrentSyscall) -> Result<()> {
-    let mut env = thread.env.lock();
-    let id = &mut env.virtual_identity;
+    let mut id = thread.env.identity.lock();
     let old_fsgid = id.fsgid;
     let new_fsgid = syscall.args[0] as u32;
     if new_fsgid != u32::MAX
@@ -277,7 +298,7 @@ pub fn setfsgid_entry(thread: &mut TracedThread, syscall: &mut CurrentSyscall) -
     {
         id.fsgid = new_fsgid;
     }
-    drop(env);
+    drop(id);
 
     trace!(old_fsgid, new_fsgid, "Handled virtual setfsgid");
     suppress_entry(thread, syscall, Ok(old_fsgid as u64))
@@ -290,8 +311,7 @@ pub fn setuid_entry(thread: &mut TracedThread, syscall: &mut CurrentSyscall) -> 
         return suppress_entry(thread, syscall, Err(Errno::EINVAL));
     }
 
-    let mut env = thread.env.lock();
-    let id = &mut env.virtual_identity;
+    let mut id = thread.env.identity.lock();
 
     let success = if id.euid == 0 {
         // Privileged (simulated via virtual euid == 0): change real, effective,
@@ -310,7 +330,7 @@ pub fn setuid_entry(thread: &mut TracedThread, syscall: &mut CurrentSyscall) -> 
     } else {
         false
     };
-    drop(env);
+    drop(id);
 
     if success {
         info!(new_uid, "Accepted virtual setuid");
@@ -328,8 +348,7 @@ pub fn setgid_entry(thread: &mut TracedThread, syscall: &mut CurrentSyscall) -> 
         return suppress_entry(thread, syscall, Err(Errno::EINVAL));
     }
 
-    let mut env = thread.env.lock();
-    let id = &mut env.virtual_identity;
+    let mut id = thread.env.identity.lock();
 
     let success = if id.euid == 0 {
         // Privileged (simulated via virtual euid == 0): change real, effective,
@@ -348,7 +367,7 @@ pub fn setgid_entry(thread: &mut TracedThread, syscall: &mut CurrentSyscall) -> 
     } else {
         false
     };
-    drop(env);
+    drop(id);
 
     if success {
         info!(new_gid, "Accepted virtual setgid");
@@ -376,11 +395,7 @@ pub fn uname_utsname_rewrite(thread: &mut TracedThread, syscall: &CurrentSyscall
         return Ok(());
     }
 
-    let (hostname, domainname) = {
-        let env = thread.env.lock();
-        let mut uts = env.uts.lock();
-        uts.uts_snapshot()
-    };
+    let (hostname, domainname) = thread.env.uts.lock().uts_snapshot();
 
     if write_uts_field(
         thread,
@@ -485,7 +500,7 @@ pub(super) fn try_proc_uts_open_entry(
     let is_trunc = (flags & libc::O_TRUNC as u64) != 0;
     let is_write = !is_opath && (accmode == libc::O_WRONLY || accmode == libc::O_RDWR || is_trunc);
 
-    if is_write && thread.env.lock().virtual_identity.euid != 0 {
+    if is_write && thread.env.identity.lock().euid != 0 {
         debug!(
             ?guest_path,
             "Rejecting non-root write open on /proc UTS file"
@@ -494,11 +509,7 @@ pub(super) fn try_proc_uts_open_entry(
         return Ok(ControlFlow::Break(()));
     }
 
-    let (hostname, domainname) = {
-        let env = thread.env.lock();
-        let mut uts = env.uts.lock();
-        uts.uts_snapshot()
-    };
+    let (hostname, domainname) = thread.env.uts.lock().uts_snapshot();
 
     // When `domainname` is unset (`None`), read-only opens pass through to the
     // real `/proc/sys/kernel/domainname` so they agree with `uname(2)`.
@@ -578,7 +589,7 @@ fn set_uts_name(
     // The kernel takes an `int len`.
     let len = syscall.args[1] as u32 as i32;
 
-    if thread.env.lock().virtual_identity.euid != 0 {
+    if thread.env.identity.lock().euid != 0 {
         return suppress_entry(thread, syscall, Err(Errno::EPERM));
     }
 
@@ -607,8 +618,7 @@ fn set_uts_name(
     );
 
     {
-        let env = thread.env.lock();
-        let mut uts = env.uts.lock();
+        let mut uts = thread.env.uts.lock();
         match field {
             UtsField::Hostname => uts.set_hostname(name),
             UtsField::Domainname => uts.set_domainname(name),
@@ -635,8 +645,7 @@ pub fn setresuid_entry(thread: &mut TracedThread, syscall: &mut CurrentSyscall) 
     let euid_arg = syscall.args[1] as i32;
     let suid_arg = syscall.args[2] as i32;
 
-    let mut env = thread.env.lock();
-    let id = &mut env.virtual_identity;
+    let mut id = thread.env.identity.lock();
 
     let mut success = true;
 
@@ -647,13 +656,13 @@ pub fn setresuid_entry(thread: &mut TracedThread, syscall: &mut CurrentSyscall) 
         id.euid == 0 || val == id.ruid || val == id.euid || val == id.suid
     };
 
-    if ruid_arg != -1 && !is_valid(ruid_arg as u32, id) {
+    if ruid_arg != -1 && !is_valid(ruid_arg as u32, &id) {
         success = false;
     }
-    if euid_arg != -1 && !is_valid(euid_arg as u32, id) {
+    if euid_arg != -1 && !is_valid(euid_arg as u32, &id) {
         success = false;
     }
-    if suid_arg != -1 && !is_valid(suid_arg as u32, id) {
+    if suid_arg != -1 && !is_valid(suid_arg as u32, &id) {
         success = false;
     }
 
@@ -688,8 +697,7 @@ pub fn setresgid_entry(thread: &mut TracedThread, syscall: &mut CurrentSyscall) 
     let egid_arg = syscall.args[1] as i32;
     let sgid_arg = syscall.args[2] as i32;
 
-    let mut env = thread.env.lock();
-    let id = &mut env.virtual_identity;
+    let mut id = thread.env.identity.lock();
 
     let mut success = true;
 
@@ -700,13 +708,13 @@ pub fn setresgid_entry(thread: &mut TracedThread, syscall: &mut CurrentSyscall) 
         id.euid == 0 || val == id.rgid || val == id.egid || val == id.sgid
     };
 
-    if rgid_arg != -1 && !is_valid(rgid_arg as u32, id) {
+    if rgid_arg != -1 && !is_valid(rgid_arg as u32, &id) {
         success = false;
     }
-    if egid_arg != -1 && !is_valid(egid_arg as u32, id) {
+    if egid_arg != -1 && !is_valid(egid_arg as u32, &id) {
         success = false;
     }
-    if sgid_arg != -1 && !is_valid(sgid_arg as u32, id) {
+    if sgid_arg != -1 && !is_valid(sgid_arg as u32, &id) {
         success = false;
     }
 
@@ -740,8 +748,7 @@ pub fn setreuid_entry(thread: &mut TracedThread, syscall: &mut CurrentSyscall) -
     let ruid_arg = syscall.args[0] as i32;
     let euid_arg = syscall.args[1] as i32;
 
-    let mut env = thread.env.lock();
-    let id = &mut env.virtual_identity;
+    let mut id = thread.env.identity.lock();
 
     let mut success = true;
 
@@ -796,8 +803,7 @@ pub fn setregid_entry(thread: &mut TracedThread, syscall: &mut CurrentSyscall) -
     let rgid_arg = syscall.args[0] as i32;
     let egid_arg = syscall.args[1] as i32;
 
-    let mut env = thread.env.lock();
-    let id = &mut env.virtual_identity;
+    let mut id = thread.env.identity.lock();
 
     let mut success = true;
 

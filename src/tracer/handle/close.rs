@@ -10,21 +10,21 @@ pub fn synthetic_entry(
     syscall: &mut CurrentSyscall,
 ) -> Result<ControlFlow<()>> {
     let fd = syscall.args[0];
-    if !thread.env.lock().synthetic_fds.contains(&fd) {
+    if !thread.env.files.lock().synthetic_fds.contains(&fd) {
         return Ok(ControlFlow::Continue(()));
     }
 
     debug!(fd, "CLOSE: Suppressing close for synthetic FD");
-    let mut env = thread.env.lock();
-    env.fd_dirty.insert(fd);
-    if env.fd_paths.remove(&fd).is_some() {
+    let mut files = thread.env.files.lock();
+    files.fd_dirty.insert(fd);
+    if files.fd_paths.remove(&fd).is_some() {
         thread.vfs.lock().close_readdir_session(ReaddirSessionKey {
             tgid: thread.tgid,
             fd,
         });
     }
-    env.synthetic_fds.remove(&fd);
-    drop(env);
+    files.synthetic_fds.remove(&fd);
+    drop(files);
 
     super::suppress(thread, syscall, Ok(0))?;
     Ok(ControlFlow::Break(()))
@@ -33,16 +33,17 @@ pub fn synthetic_entry(
 pub fn cleanup_exit(thread: &mut TracedThread, syscall: &CurrentSyscall) {
     let fd = syscall.args[0];
     if let Ok(0) = syscall.result {
-        let mut env = thread.env.lock();
-        env.fd_dirty.insert(fd);
-        if env.fd_paths.remove(&fd).is_some() {
+        let mut files = thread.env.files.lock();
+        files.fd_dirty.insert(fd);
+        if files.fd_paths.remove(&fd).is_some() {
             thread.vfs.lock().close_readdir_session(ReaddirSessionKey {
                 tgid: thread.tgid,
                 fd,
             });
         }
-        env.synthetic_fds.remove(&fd);
-        env.uts.lock().close_pending_fd(thread.tgid, fd);
+        files.synthetic_fds.remove(&fd);
+        drop(files);
+        thread.env.uts.lock().close_pending_fd(thread.tgid, fd);
     }
 }
 
@@ -69,6 +70,7 @@ pub fn range_cleanup_exit(thread: &mut TracedThread, syscall: &mut CurrentSyscal
     const CLOSE_RANGE_UNSHARE: u32 = 1 << 1;
 
     let is_cloexec = (flags & CLOSE_RANGE_CLOEXEC) != 0;
+    let is_unshare = (flags & CLOSE_RANGE_UNSHARE) != 0;
 
     let valid_flags = CLOSE_RANGE_CLOEXEC | CLOSE_RANGE_UNSHARE;
     if (flags & !valid_flags) != 0 {
@@ -78,16 +80,24 @@ pub fn range_cleanup_exit(thread: &mut TracedThread, syscall: &mut CurrentSyscal
         );
     }
 
+    if is_unshare {
+        debug!(
+            first,
+            last, "CLOSE_RANGE: Unsharing calling thread FD table"
+        );
+        thread.env.unshare_files();
+    }
+
     // Even if it's CLOEXEC, the FD state has mutated, so we mark it dirty.
     info!(
         first,
-        last, is_cloexec, "CLOSE_RANGE: Marking range as dirty"
+        last, is_cloexec, is_unshare, "CLOSE_RANGE: Marking range as dirty"
     );
-    let mut env = thread.env.lock();
-    env.add_dirty_range(first, last);
+    let mut files = thread.env.files.lock();
+    files.add_dirty_range(first, last);
 
     if !is_cloexec && syscall.result.is_ok() {
-        let to_remove: Vec<u64> = env
+        let to_remove: Vec<u64> = files
             .fd_paths
             .keys()
             .filter(|&&fd| fd >= first && fd <= last)
@@ -95,14 +105,23 @@ pub fn range_cleanup_exit(thread: &mut TracedThread, syscall: &mut CurrentSyscal
             .collect();
         for fd in to_remove {
             info!(fd, "CLOSE_RANGE: Removing metadata for FD in range");
-            env.fd_paths.remove(&fd);
-            env.synthetic_fds.remove(&fd);
-            thread.vfs.lock().close_readdir_session(ReaddirSessionKey {
-                tgid: thread.tgid,
-                fd,
-            });
+            files.fd_paths.remove(&fd);
+            files.synthetic_fds.remove(&fd);
+            if !is_unshare {
+                thread.vfs.lock().close_readdir_session(ReaddirSessionKey {
+                    tgid: thread.tgid,
+                    fd,
+                });
+            }
         }
-        env.uts.lock().close_pending_range(thread.tgid, first, last);
+        drop(files);
+        if !is_unshare {
+            thread
+                .env
+                .uts
+                .lock()
+                .close_pending_range(thread.tgid, first, last);
+        }
     }
 
     Ok(())

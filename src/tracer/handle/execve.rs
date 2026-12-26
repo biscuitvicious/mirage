@@ -210,7 +210,7 @@ fn resolve_exec_target_rec(
         bail!("Too many levels of symbolic links or interpreters");
     }
 
-    let cwd = thread.env.lock().cwd.clone();
+    let cwd = thread.env.cwd();
     let resolved =
         match thread
             .vfs
@@ -278,7 +278,7 @@ fn resolve_exec_target_rec(
     }
 
     if let Some(interp_path) = read_elf_interp(&resolved.host_path)? {
-        let cwd = thread.env.lock().cwd.clone();
+        let cwd = thread.env.cwd();
         let target = resolve_elf_interpreter(
             &thread.vfs.lock(),
             &cwd,
@@ -367,7 +367,8 @@ pub fn entry_stop(
         ResolvedTarget::ExecveatWithFd { fd, argv } => {
             // Best-effort: the guest path behind a proc-fd exec is whatever
             // the FD was opened with (tracked at open/dup time).
-            syscall.tracked.exec_guest_path = thread.env.lock().fd_paths.get(&(fd as u64)).cloned();
+            syscall.tracked.exec_guest_path =
+                thread.env.files.lock().fd_paths.get(&(fd as u64)).cloned();
 
             let c_argv = os_strings_to_cropes(&argv)?;
             let c_envp = os_strings_to_cropes(&original_envp)?;
@@ -482,10 +483,7 @@ pub fn exec_event_stop(
 ) -> Result<ThreadAction> {
     info!("Exec event stop triggered, resetting process state");
 
-    let mut env = thread.env.lock();
-    env.scratch_area = None;
-    env.pending_scratch_area = None;
-    drop(env);
+    thread.env.reset_mm_for_exec();
 
     if thread.work.pending.mmap_injection.is_some() {
         warn!(
@@ -509,7 +507,7 @@ pub fn exec_event_stop(
     // Persist the guest path of the exec'd binary for /proc/self/exe
     // synthesis (must happen before reset() clears tracked state).
     if let Some(exe_path) = syscall.tracked.exec_guest_path.take() {
-        thread.env.lock().exe_guest_path = Some(exe_path);
+        thread.env.mm.lock().exe_guest_path = Some(exe_path);
     }
 
     syscall.reset();

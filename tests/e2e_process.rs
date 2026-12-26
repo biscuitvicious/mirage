@@ -6454,3 +6454,270 @@ fn test_af_unix_dgram_send_recv_socknames_and_scm_rights(#[case] gauntlet: Gaunt
     let _: () = probe(())?;
     Ok(())
 }
+
+/// `clone3` threads (glibc >= 2.34 `std::thread::spawn`) must share `fd_paths`
+/// and `cwd` with the parent thread, `clone3` bad pointer must return `EFAULT`,
+/// and `close_range(..., CLOSE_RANGE_UNSHARE)` in a worker thread must not
+/// wipe out sibling threads' `fd_paths`.
+#[apply(gauntlet_test)]
+fn test_clone3_thread_shares_fd_and_cwd_and_close_range_unshare(
+    #[case] gauntlet: Gauntlet,
+) -> Result<()> {
+    if !gauntlet.is_library() {
+        return Ok(());
+    }
+    let gauntlet = gauntlet.with_basic_tmp_overlay_mount("/work", |ovl| {
+        fs::create_dir_all(ovl.lower("sub"))?;
+        fs::write(ovl.lower("sub/f.txt"), "from_thread")?;
+        Ok(())
+    });
+    let mirage = case_mirage(&gauntlet);
+    let probe = register_guest_entrypoint!(&mirage, |_unused: ()| -> GuestResult<(), String> {
+        let last_err = || io::Error::last_os_error().raw_os_error().unwrap_or(0);
+        let mut failures = Vec::new();
+
+        // 1. clone3 with unmapped cl_args pointer must return EFAULT (not kill guest).
+        let sys_clone3 = mirage::registry::generated::Sysnr::clone3.id() as libc::c_long;
+        let bad_ptr = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                4096,
+                libc::PROT_NONE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        if bad_ptr != libc::MAP_FAILED {
+            let rc = unsafe { libc::syscall(sys_clone3, bad_ptr, 88usize) };
+            let err = last_err();
+            unsafe { libc::munmap(bad_ptr, 4096) };
+            if rc != -1 || err != libc::EFAULT {
+                failures.push(format!(
+                    "clone3(PROT_NONE, 88): expected (-1, EFAULT), got ({rc}, {err})"
+                ));
+            }
+        }
+
+        // 2. Worker thread opens /work/sub and chdirs to /work/sub; main thread must observe both
+        //    the new cwd and the tracked dirfd.
+        let shared_fd: i32 = std::thread::spawn(|| -> std::result::Result<i32, String> {
+            if unsafe { libc::chdir(c"/work/sub".as_ptr()) } != 0 {
+                return Err(format!(
+                    "worker chdir failed: {}",
+                    io::Error::last_os_error()
+                ));
+            }
+            let fd =
+                unsafe { libc::open(c"/work/sub".as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY) };
+            if fd < 0 {
+                return Err(format!(
+                    "worker open failed: {}",
+                    io::Error::last_os_error()
+                ));
+            }
+            Ok(fd)
+        })
+        .join()
+        .map_err(|_| "worker thread panicked".to_string())??;
+
+        let cwd = std::env::current_dir().map_err(|e| format!("getcwd failed: {e}"))?;
+        if cwd != std::path::Path::new("/work/sub") {
+            failures.push(format!(
+                "main thread getcwd after worker chdir: expected /work/sub, got {}",
+                cwd.display()
+            ));
+        }
+
+        let link = fs::read_link(format!("/proc/self/fd/{shared_fd}"));
+        match link {
+            Ok(p) if p == std::path::Path::new("/work/sub") => {}
+            other => failures.push(format!(
+                "main thread readlink(/proc/self/fd/{shared_fd}): expected /work/sub, got {other:?}"
+            )),
+        }
+
+        // 3. Worker calls close_range(shared_fd, shared_fd, CLOSE_RANGE_UNSHARE); main thread's
+        //    tracked fd_paths entry for shared_fd must remain intact.
+        let sys_close_range = mirage::registry::generated::Sysnr::close_range.id() as libc::c_long;
+        const CLOSE_RANGE_UNSHARE: u32 = 1 << 1;
+        let unshare_res: std::result::Result<(), String> = std::thread::spawn(move || {
+            let rc = unsafe {
+                libc::syscall(
+                    sys_close_range,
+                    shared_fd as u32,
+                    shared_fd as u32,
+                    CLOSE_RANGE_UNSHARE,
+                )
+            };
+            if rc != 0 {
+                return Err(format!(
+                    "worker close_range(CLOSE_RANGE_UNSHARE) failed: {}",
+                    io::Error::last_os_error()
+                ));
+            }
+            Ok(())
+        })
+        .join()
+        .map_err(|_| "unshare worker panicked".to_string())?;
+        if let Err(e) = unshare_res {
+            failures.push(e);
+        }
+
+        let link_after = fs::read_link(format!("/proc/self/fd/{shared_fd}"));
+        match link_after {
+            Ok(p) if p == std::path::Path::new("/work/sub") => {}
+            other => failures.push(format!(
+                "main thread readlink after worker CLOSE_RANGE_UNSHARE: expected /work/sub, got {other:?}"
+            )),
+        }
+
+        let f_fd = unsafe { libc::openat(shared_fd, c"f.txt".as_ptr(), libc::O_RDONLY) };
+        if f_fd < 0 {
+            failures.push(format!(
+                "main thread openat(shared_fd, f.txt) after worker CLOSE_RANGE_UNSHARE failed: {}",
+                last_err()
+            ));
+        } else {
+            let mut buf = [0u8; 32];
+            let n = unsafe { libc::read(f_fd, buf.as_mut_ptr().cast(), buf.len()) };
+            unsafe { libc::close(f_fd) };
+            if n != 11 || &buf[..11] != b"from_thread" {
+                failures.push(format!("unexpected content read from f.txt: n={n}"));
+            }
+        }
+        unsafe { libc::close(shared_fd) };
+
+        if !failures.is_empty() {
+            return Err(failures.join("\n"));
+        }
+        Ok(())
+    });
+    let _: () = probe(())?;
+    Ok(())
+}
+
+/// Calling `execve()` from a non-leader thread must transfer the execing
+/// thread's state onto the TGID at `PTRACE_EVENT_EXEC`, kill sibling threads
+/// cleanly, keep VFS mounts working in the new image, and preserve the new
+/// image's exit code.
+#[apply(gauntlet_test)]
+fn test_non_leader_thread_execve_succeeds_and_preserves_exit_code(
+    #[case] gauntlet: Gauntlet,
+) -> Result<()> {
+    use std::os::unix::process::ExitStatusExt;
+
+    if !gauntlet.is_library() {
+        return Ok(());
+    }
+    let gauntlet = gauntlet.with_basic_tmp_overlay_mount("/work", |ovl| {
+        fs::write(ovl.lower("hello.txt"), "hello_non_leader")?;
+        Ok(())
+    });
+    let mirage = case_mirage(&gauntlet).stdout(Stdio::Piped);
+
+    fn non_leader_exec_guest(_unused: ()) -> GuestResult<(), String> {
+        let _worker = std::thread::spawn(|| {
+            let sh = c"/bin/sh";
+            let arg1 = c"-c";
+            let cmd = c"cat /work/hello.txt && exit 42";
+            let argv: [*const libc::c_char; 4] =
+                [sh.as_ptr(), arg1.as_ptr(), cmd.as_ptr(), std::ptr::null()];
+            let envp: [*const libc::c_char; 2] = [c"PATH=/usr/bin:/bin".as_ptr(), std::ptr::null()];
+            unsafe { libc::execve(sh.as_ptr(), argv.as_ptr(), envp.as_ptr()) };
+            std::process::exit(99);
+        });
+        // Leader waits for de_thread() to kill it when the worker execs.
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(60));
+        }
+    }
+    let entry = register_guest_entrypoint!(&mirage, non_leader_exec_guest);
+
+    let mut task = entry.spawn(())?;
+    let mut out = String::new();
+    if let Some(stdout) = task.child.stdout.take() {
+        use std::io::Read;
+        fs::File::from(stdout).read_to_string(&mut out)?;
+    }
+    let status = task.child.wait()?;
+    assert_eq!(
+        status.code(),
+        Some(42),
+        "non-leader execve must exit with code 42, got status={status:?} (signal={:?})",
+        status.signal()
+    );
+    assert_eq!(out, "hello_non_leader");
+    Ok(())
+}
+
+/// `vfork()` followed by `execve()` in the child must not wipe the parent's
+/// `TracerScratchArea`, and `fork()` children must receive independent scratch
+/// allocators rather than aliasing the parent's free list.
+#[apply(gauntlet_test)]
+fn test_fork_scratch_isolation_and_vfork_exec(#[case] gauntlet: Gauntlet) -> Result<()> {
+    if !gauntlet.is_library() {
+        return Ok(());
+    }
+    let gauntlet = gauntlet.with_basic_tmp_overlay_mount("/work", |ovl| {
+        fs::write(ovl.lower("data.txt"), "scratch_ok")?;
+        Ok(())
+    });
+    let mirage = case_mirage(&gauntlet);
+    let probe = register_guest_entrypoint!(&mirage, |_unused: ()| -> GuestResult<(), String> {
+        // 1. Trigger vfork() + execve() via Command::status (glibc/musl posix_spawn uses
+        //    vfork/CLONE_VM) then perform VFS path syscalls in the parent.
+        for i in 0..4 {
+            let status = std::process::Command::new("/bin/sh")
+                .args(["-c", "test \"$(cat /work/data.txt)\" = scratch_ok"])
+                .status()
+                .map_err(|e| format!("spawn #{i} failed: {e}"))?;
+            if !status.success() {
+                return Err(format!("spawn #{i} exited with {status:?}"));
+            }
+            let content = fs::read_to_string("/work/data.txt")
+                .map_err(|e| format!("parent read after spawn #{i} failed: {e}"))?;
+            if content != "scratch_ok" {
+                return Err(format!(
+                    "parent read mismatch after spawn #{i}: {content:?}"
+                ));
+            }
+        }
+
+        // 2. Direct fork() with concurrent path syscalls in parent and multiple children.
+        let mut child_pids = Vec::new();
+        for _ in 0..4 {
+            let pid = unsafe { libc::fork() };
+            if pid < 0 {
+                return Err(format!("fork failed: {}", io::Error::last_os_error()));
+            }
+            if pid == 0 {
+                for _ in 0..20 {
+                    if fs::read_to_string("/work/data.txt").ok().as_deref() != Some("scratch_ok") {
+                        unsafe { libc::_exit(1) };
+                    }
+                }
+                unsafe { libc::_exit(0) };
+            }
+            child_pids.push(pid);
+        }
+        for _ in 0..20 {
+            if fs::read_to_string("/work/data.txt").ok().as_deref() != Some("scratch_ok") {
+                return Err("parent read mismatch during fork storm".into());
+            }
+        }
+        for pid in child_pids {
+            let mut st = 0i32;
+            let waited = unsafe { libc::waitpid(pid, &mut st, 0) };
+            if waited != pid || !libc::WIFEXITED(st) || libc::WEXITSTATUS(st) != 0 {
+                return Err(format!(
+                    "forked child {pid} failed: waited={waited}, st={st}"
+                ));
+            }
+        }
+
+        Ok(())
+    });
+    let _: () = probe(())?;
+    Ok(())
+}

@@ -72,20 +72,20 @@ pub fn handle_link(thread: &mut TracedThread, syscall: &mut CurrentSyscall) -> R
         {
             let src_fd = regs.syscall.args[0];
 
-            let env = thread.env.lock();
-            if env.synthetic_fds.contains(&src_fd) {
+            let files = thread.env.files.lock();
+            if files.synthetic_fds.contains(&src_fd) {
                 debug!(
                     src_fd,
                     "linkat AT_EMPTY_PATH on synthetic fd — suppressing with EBUSY"
                 );
-                drop(env);
+                drop(files);
                 syscall.suppress(Err(Errno::EBUSY), &regs)?;
                 return Ok(());
             }
-            drop(env);
+            drop(files);
         }
 
-        let cwd = thread.env.lock().cwd.clone();
+        let cwd = thread.env.cwd();
 
         let mut src_links = if (flags & libc::AT_SYMLINK_FOLLOW as u32) != 0 {
             Links::Follow

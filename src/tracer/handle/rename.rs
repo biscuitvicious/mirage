@@ -54,7 +54,7 @@ pub fn handle_rename(thread: &mut TracedThread, syscall: &mut CurrentSyscall) ->
         }
     };
 
-    let cwd = thread.env.lock().cwd.clone();
+    let cwd = thread.env.cwd();
     debug!(?old_guest, ?new_guest, "Handling rename");
     match thread.vfs.lock().rename(&cwd, &old_guest, &new_guest) {
         Ok(()) => {

@@ -25,7 +25,7 @@ use crate::{
 use crate::tracer::{thread::TracedThread, work_state::CurrentSyscall};
 
 pub fn resolve_fd(thread: &TracedThread, fd: u64) -> Result<PathBuf> {
-    if let Some(path) = thread.env.lock().fd_paths.get(&fd).cloned() {
+    if let Some(path) = thread.env.files.lock().fd_paths.get(&fd).cloned() {
         debug!(fd, ?path, pid = %thread.pid, "Resolved FD from env cache");
         return Ok(path);
     }
@@ -73,7 +73,7 @@ pub fn try_fd_virtualization(
 ) -> Result<ControlFlow<()>> {
     if matches!(syscall.nr, fgetxattr | flistxattr) {
         let fd = syscall.args[0];
-        if thread.env.lock().synthetic_fds.contains(&fd) {
+        if thread.env.files.lock().synthetic_fds.contains(&fd) {
             let regs = thread.tracee.registers.load::<EntryStop>()?;
             let res = if syscall.nr == fgetxattr {
                 Err(Errno::ENODATA)
@@ -138,10 +138,10 @@ pub(super) fn enforce_fd_write_policy(
     fd: u64,
     intent: Intent,
 ) -> Result<ControlFlow<()>> {
-    let env = thread.env.lock();
-    let guest_path = env.fd_paths.get(&fd).cloned();
-    let is_synthetic = env.synthetic_fds.contains(&fd);
-    drop(env);
+    let files = thread.env.files.lock();
+    let guest_path = files.fd_paths.get(&fd).cloned();
+    let is_synthetic = files.synthetic_fds.contains(&fd);
+    drop(files);
 
     if is_synthetic {
         debug!(
@@ -171,7 +171,7 @@ pub(super) fn enforce_fd_write_policy(
     if intent.is_write()
         && let Some(ref path) = guest_path
     {
-        let cwd = thread.env.lock().cwd.clone();
+        let cwd = thread.env.cwd();
         match thread.vfs.lock().is_read_only(path, &cwd) {
             Ok(true) => {
                 debug!(

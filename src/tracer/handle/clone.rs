@@ -6,16 +6,14 @@ use tracing::{Level, debug, error, info, instrument};
 
 use crate::tracee::thread::TraceeThread;
 
-use crate::tracer::{
-    ThreadAction, memory::scratch::TracerScratchArea, process_env::ProcessEnvironment,
-    shared::Shared, thread::TracedThread,
-};
+use crate::tracer::{ThreadAction, thread::TracedThread};
 
 #[instrument(level = Level::INFO, skip(thread, threads, pending_children), fields(%thread.pid), err)]
 pub fn clone_fork_event_stop(
     thread: &mut TracedThread,
     threads: &mut HashMap<Pid, TracedThread>,
     pending_children: &mut HashSet<Pid>,
+    event_raw_id: i32,
     seccomp_mode: bool,
 ) -> Result<ThreadAction> {
     match ptrace::getevent(thread.pid) {
@@ -31,31 +29,28 @@ pub fn clone_fork_event_stop(
                 );
             }
 
-            let is_thread = thread
-                .work
-                .pending
-                .clone_flags
-                .map(|flags| (flags as i32) & libc::CLONE_THREAD != 0)
-                .unwrap_or(false);
+            let flags = thread.work.pending.clone_flags.unwrap_or({
+                if event_raw_id == libc::PTRACE_EVENT_VFORK {
+                    (libc::CLONE_VM | libc::CLONE_VFORK) as u64
+                } else {
+                    0
+                }
+            });
 
-            let (child_tgid, child_env) = if is_thread {
-                debug!(parent = %thread.pid, child = %child_pid, "Thread created (CLONE_THREAD)");
-                (thread.tgid, thread.env.clone())
+            let is_thread = (flags & libc::CLONE_THREAD as u64) != 0;
+            let child_tgid = if is_thread {
+                debug!(parent = %thread.pid, child = %child_pid, flags, "Thread created (CLONE_THREAD)");
+                thread.tgid
             } else {
-                debug!(parent = %thread.pid, child = %child_pid, "Process forked");
-                (
-                    child_pid.as_raw(),
-                    Shared::new(ProcessEnvironment::inherit_from(&thread.env.lock())),
-                )
+                debug!(parent = %thread.pid, child = %child_pid, flags, "Process created");
+                child_pid.as_raw()
             };
 
+            let child_env = thread.env.clone_for_child(flags);
+
             let child_identity = thread.virtual_identity();
-            // Capture the UTS names before building the config literal: a
-            // second `thread.env.lock()` inside the literal would deadlock,
-            // because the first guard lives until the end of the statement.
             let (child_hostname, child_domainname) = {
-                let env = thread.env.lock();
-                let mut uts = env.uts.lock();
+                let mut uts = thread.env.uts.lock();
                 if !is_thread {
                     uts.fork_pending_fds(thread.tgid, child_tgid);
                 }
@@ -75,9 +70,6 @@ pub fn clone_fork_event_stop(
                     suid: child_identity.suid,
                     sgid: child_identity.sgid,
                     groups: child_identity.groups,
-                    // The child's `ProcessEnvironment` comes from
-                    // `inherit_from`; these values only keep the literal
-                    // faithful to the parent.
                     hostname: child_hostname,
                     domainname: child_domainname,
                 },
@@ -85,21 +77,16 @@ pub fn clone_fork_event_stop(
 
             child_thread.work.pending.sigstop_suppression = true;
             child_thread.tgid = child_tgid;
-
-            let parent_scratch_orig = thread.env.lock().scratch_area.as_ref().map(|s| s.orig);
-            if let Some(orig) = parent_scratch_orig {
-                child_thread.env.lock().scratch_area = Some(TracerScratchArea::new(orig));
-            }
-
             child_thread.env = child_env;
 
             info!(
                 parent = %thread.pid,
                 child = %child_pid,
                 tgid = child_tgid,
-                is_thread = is_thread,
-                was_pending = was_pending,
-                scratch_inherited = thread.env.lock().scratch_area.is_some(),
+                flags,
+                is_thread,
+                was_pending,
+                scratch_inherited = thread.env.mm.lock().scratch_area.is_some(),
                 "Child registered with inherited state"
             );
 

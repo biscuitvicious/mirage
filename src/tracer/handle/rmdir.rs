@@ -46,7 +46,7 @@ pub fn handle_rmdir(
         }
     };
 
-    let cwd = thread.env.lock().cwd.clone();
+    let cwd = thread.env.cwd();
     let (is_busy, resolved) = {
         let vfs = thread.vfs.lock();
         let is_busy = vfs.is_path_mount_point(&guest_path) || vfs.is_ancestor_of_mount(&guest_path);

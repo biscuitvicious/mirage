@@ -18,7 +18,7 @@ pub fn virtualize_entry(
     }
 
     let old_fd = syscall.args[0];
-    if !thread.env.lock().synthetic_fds.contains(&old_fd) {
+    if !thread.env.files.lock().synthetic_fds.contains(&old_fd) {
         return Ok(ControlFlow::Continue(()));
     }
 
@@ -45,20 +45,20 @@ pub fn virtualize_entry(
         _ => None,
     };
 
-    let mut env = thread.env.lock();
+    let mut files = thread.env.files.lock();
     let new_fd = if let Some(fd) = target_fd {
         fd
     } else {
         (3..)
-            .find(|&fd| !env.fd_paths.contains_key(&(fd as u64)))
+            .find(|&fd| !files.fd_paths.contains_key(&(fd as u64)))
             .unwrap_or(3) as u64
     };
 
-    if let Some(path) = env.fd_paths.get(&old_fd).cloned() {
-        env.fd_dirty.insert(new_fd);
-        env.fd_paths.insert(new_fd, path);
-        env.synthetic_fds.insert(new_fd);
-        drop(env);
+    if let Some(path) = files.fd_paths.get(&old_fd).cloned() {
+        files.fd_dirty.insert(new_fd);
+        files.fd_paths.insert(new_fd, path);
+        files.synthetic_fds.insert(new_fd);
+        drop(files);
         thread.vfs.lock().close_readdir_session(ReaddirSessionKey {
             tgid: thread.tgid,
             fd: new_fd,
@@ -83,7 +83,7 @@ pub fn fcntl_entry(
     let cmd = syscall.args[1] as i32;
     let is_dup = cmd == libc::F_DUPFD || cmd == libc::F_DUPFD_CLOEXEC;
 
-    if !is_dup || !thread.env.lock().synthetic_fds.contains(&old_fd) {
+    if !is_dup || !thread.env.files.lock().synthetic_fds.contains(&old_fd) {
         return Ok(ControlFlow::Continue(()));
     }
 
@@ -92,16 +92,16 @@ pub fn fcntl_entry(
         super::suppress(thread, syscall, Err(Errno::EINVAL))?;
         return Ok(ControlFlow::Break(()));
     }
-    let mut env = thread.env.lock();
+    let mut files = thread.env.files.lock();
     let new_fd = (min_fd..)
-        .find(|&fd| !env.fd_paths.contains_key(&fd))
+        .find(|&fd| !files.fd_paths.contains_key(&fd))
         .unwrap_or(min_fd);
 
-    if let Some(path) = env.fd_paths.get(&old_fd).cloned() {
-        env.fd_dirty.insert(new_fd);
-        env.fd_paths.insert(new_fd, path);
-        env.synthetic_fds.insert(new_fd);
-        drop(env);
+    if let Some(path) = files.fd_paths.get(&old_fd).cloned() {
+        files.fd_dirty.insert(new_fd);
+        files.fd_paths.insert(new_fd, path);
+        files.synthetic_fds.insert(new_fd);
+        drop(files);
         info!(
             old_fd,
             new_fd, "FCNTL: Virtualizing synthetic FD duplication"
@@ -118,20 +118,24 @@ fn track_duplicated_fd(thread: &mut TracedThread, old_fd: u64, new_fd: u64) {
         return;
     }
 
-    let mut env = thread.env.lock();
-    env.fd_dirty.insert(new_fd);
-    env.synthetic_fds.remove(&new_fd);
-    let path = env.fd_paths.get(&old_fd).cloned();
+    let mut files = thread.env.files.lock();
+    files.fd_dirty.insert(new_fd);
+    files.synthetic_fds.remove(&new_fd);
+    let path = files.fd_paths.get(&old_fd).cloned();
     match &path {
         Some(p) => {
-            env.fd_paths.insert(new_fd, p.clone());
+            files.fd_paths.insert(new_fd, p.clone());
         }
         None => {
-            env.fd_paths.remove(&new_fd);
+            files.fd_paths.remove(&new_fd);
         }
     }
-    env.uts.lock().dup_pending_fd(thread.tgid, old_fd, new_fd);
-    drop(env);
+    drop(files);
+    thread
+        .env
+        .uts
+        .lock()
+        .dup_pending_fd(thread.tgid, old_fd, new_fd);
 
     thread.vfs.lock().close_readdir_session(ReaddirSessionKey {
         tgid: thread.tgid,

@@ -271,7 +271,7 @@ pub(crate) fn reify_proc_fd(thread: &mut TracedThread, proc_fd_path: &Path) -> R
     let source_path = match fs::copy(proc_fd_path, temp_file.path()) {
         Ok(_) => proc_fd_path.to_path_buf(),
         Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
-            let cwd = thread.env.lock().cwd.clone();
+            let cwd = thread.env.cwd();
             info!(
                 ?proc_fd_path,
                 ?cwd,

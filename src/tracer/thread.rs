@@ -48,9 +48,9 @@ pub struct TracedThread {
     pub tgid: i32,
     /// Low-level ptrace interface for register and memory access.
     pub tracee: TraceeThread,
-    /// Shared process environment (CWD, FDs, scratch area).
-    /// Shared across threads via `Shared::clone()` for `CLONE_THREAD` clones.
-    pub env: Shared<ProcessEnvironment>,
+    /// Independently shareable process environment (`fs`, `files`, `mm`,
+    /// `identity`, `rlimits`, `uts`) mirroring Linux `clone(2)` sharing flags.
+    pub env: ProcessEnvironment,
     /// Per-thread working state (pending syscall data, signals).
     /// Never shared — each thread has its own copy.
     pub work: WorkState,
@@ -73,7 +73,7 @@ impl TracedThread {
             pid: tracee.pid,
             tgid: tracee.pid.as_raw(),
             tracee,
-            env: Shared::new(ProcessEnvironment::new(identity)),
+            env: ProcessEnvironment::new(identity),
             work: WorkState::default(),
             vfs,
             stats: syscall_time,
@@ -85,7 +85,7 @@ impl TracedThread {
     /// For threads (`CLONE_THREAD`), this reflects the shared process identity.
     /// For forked children, it reflects the identity at the time of fork.
     pub fn virtual_identity(&self) -> crate::tracer::process_env::VirtualIdentity {
-        self.env.lock().virtual_identity.clone()
+        self.env.identity.lock().clone()
     }
 
     /// Resumes the tracee, delivering the first of any pending signals (FIFO

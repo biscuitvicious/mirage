@@ -587,18 +587,7 @@ impl Hypervisor {
                     .record(&wait_status);
             }
 
-            if let Some(idx) = self.root_index.get(&pid) {
-                let raw = match wait_status {
-                    WaitStatus::Exited(_, code) => Some((code as u32) << 8),
-                    WaitStatus::Signaled(_, sig, core) => {
-                        Some(((sig.raw() as u32) & 0x7f) | if core { 0x80 } else { 0 })
-                    }
-                    _ => None,
-                };
-                if let Some(raw) = raw {
-                    self.roots[*idx].exit_status.get_or_insert(raw);
-                }
-            }
+            self.record_root_exit_if_last_thread(pid, wait_status);
 
             if let Err(e) = self.dispatch_wait_status(pid, wait_status) {
                 warn!(?pid, error = ?e, "Error occurred in wait status dispatch");
@@ -715,15 +704,11 @@ impl Hypervisor {
                 idx += 1;
             }
 
-            // Sweep every tracked pid: reap all pending stops/exits. WNOHANG
-            // makes this cheap when nothing is stopped.
+            // Sweep every tracked pid (including TGIDs of non-leader threads in
+            // case `de_thread()` during non-leader `execve` just converted a
+            // worker TID into its TGID): reap all pending stops/exits.
             let wait_start = Instant::now();
-            let pids: Vec<Pid> = self
-                .threads
-                .keys()
-                .copied()
-                .chain(self.pending_children.iter().copied())
-                .collect();
+            let pids = self.collect_wait_pids();
             for pid in pids {
                 let status =
                     linux::ptrace::waitpid(pid, Some(WaitPidFlag::WNOHANG | WaitPidFlag::__WALL));
@@ -736,18 +721,7 @@ impl Hypervisor {
                             stats.lock().wait_time += wait_start.elapsed();
                             stats.lock().stop_counts.record(&status);
                         }
-                        if let Some(idx) = self.root_index.get(&pid) {
-                            let raw = match status {
-                                WaitStatus::Exited(_, code) => Some((code as u32) << 8),
-                                WaitStatus::Signaled(_, sig, core) => {
-                                    Some(((sig.raw() as u32) & 0x7f) | if core { 0x80 } else { 0 })
-                                }
-                                _ => None,
-                            };
-                            if let Some(raw) = raw {
-                                self.roots[*idx].exit_status.get_or_insert(raw);
-                            }
-                        }
+                        self.record_root_exit_if_last_thread(pid, status);
                         let busy_start = Instant::now();
                         if let Err(e) = self.dispatch_wait_status(pid, status) {
                             warn!(?pid, error = ?e, "Error occurred in wait status dispatch");
@@ -758,6 +732,27 @@ impl Hypervisor {
                         }
                     }
                     Err(nix::Error::ECHILD) => {
+                        // If a non-leader thread just morphed into its TGID via
+                        // `de_thread()`, poll the TGID immediately before
+                        // assuming the thread disappeared.
+                        let morphed_tgid = self
+                            .threads
+                            .get(&pid)
+                            .filter(|t| t.pid.as_raw() != t.tgid)
+                            .map(|t| Pid::from_raw(t.tgid));
+                        if let Some(tgid_pid) = morphed_tgid
+                            && let Ok(st) = linux::ptrace::waitpid(
+                                tgid_pid,
+                                Some(WaitPidFlag::WNOHANG | WaitPidFlag::__WALL),
+                            )
+                            && !matches!(st, WaitStatus::StillAlive)
+                        {
+                            self.record_root_exit_if_last_thread(tgid_pid, st);
+                            if let Err(e) = self.dispatch_wait_status(tgid_pid, st) {
+                                warn!(?tgid_pid, error = ?e, "Error occurred in morphed TGID dispatch");
+                            }
+                            continue;
+                        }
                         // Gone: drop it.
                         self.threads.remove(&pid);
                         self.pending_children.remove(&pid);
@@ -900,12 +895,71 @@ impl Hypervisor {
         self.pipes.remove(&fd);
     }
 
+    /// Records a root process's exit status on `Exited`/`Signaled` ONLY when no
+    /// sibling threads in the same thread group remain alive (preventing a
+    /// leader killed by `de_thread()` during non-leader `execve`, or exiting
+    /// via `pthread_exit`, from prematurely locking `exit_status` to `0`).
+    fn record_root_exit_if_last_thread(&mut self, pid: Pid, status: WaitStatus) {
+        let Some(&idx) = self.root_index.get(&pid) else {
+            return;
+        };
+        let has_live_sibling = self
+            .threads
+            .values()
+            .any(|t| t.tgid == pid.as_raw() && t.pid != pid);
+        if has_live_sibling {
+            return;
+        }
+        let raw = match status {
+            WaitStatus::Exited(_, code) => Some((code as u32) << 8),
+            WaitStatus::Signaled(_, sig, core) => {
+                Some(((sig.raw() as u32) & 0x7f) | if core { 0x80 } else { 0 })
+            }
+            _ => None,
+        };
+        if let Some(raw) = raw {
+            self.roots[idx].exit_status.get_or_insert(raw);
+        }
+    }
+
+    /// Returns all PIDs to poll/wait on. Places TGIDs of non-leader threads
+    /// first so that a `PTRACE_EVENT_EXEC` delivered on the TGID after
+    /// `de_thread()` is always observed before polling the defunct `old_tid`.
+    fn collect_wait_pids(&self) -> Vec<Pid> {
+        let mut seen = HashSet::with_capacity(self.threads.len() + self.pending_children.len());
+        let mut pids = Vec::with_capacity(self.threads.len() + self.pending_children.len() + 2);
+        for t in self.threads.values() {
+            if t.pid.as_raw() != t.tgid {
+                let tgid_pid = Pid::from_raw(t.tgid);
+                if seen.insert(tgid_pid) {
+                    pids.push(tgid_pid);
+                }
+            }
+        }
+        for &pid in self.threads.keys() {
+            if seen.insert(pid) {
+                pids.push(pid);
+            }
+        }
+        for &pid in &self.pending_children {
+            if seen.insert(pid) {
+                pids.push(pid);
+            }
+        }
+        pids
+    }
+
     fn wait_next(&self) -> Result<WaitStatus, nix::errno::Errno> {
         use nix::sys::wait::WaitPidFlag;
 
         if self.threads.len() == 1 && self.pending_children.is_empty() {
-            let pid = *self.threads.keys().next().unwrap();
-            return linux::ptrace::waitpid(pid, Some(WaitPidFlag::__WALL));
+            let (&pid, thread) = self.threads.iter().next().unwrap();
+            // Only block on a single PID when it IS its own TGID; a lone
+            // non-leader thread may be mid-`de_thread()` transitioning its
+            // PID to `thread.tgid`.
+            if thread.pid.as_raw() == thread.tgid {
+                return linux::ptrace::waitpid(pid, Some(WaitPidFlag::__WALL));
+            }
         }
 
         loop {
@@ -913,13 +967,7 @@ impl Hypervisor {
                 return Err(nix::errno::Errno::ECHILD);
             }
 
-            let pids: Vec<Pid> = self
-                .threads
-                .keys()
-                .copied()
-                .chain(self.pending_children.iter().copied())
-                .collect();
-
+            let pids = self.collect_wait_pids();
             for pid in pids {
                 match linux::ptrace::waitpid(pid, Some(WaitPidFlag::WNOHANG | WaitPidFlag::__WALL))
                 {
@@ -938,22 +986,62 @@ impl Hypervisor {
         let span = debug_span!("dispatch", ?pid);
         let _ = span.enter();
 
-        let mut thread = match self.threads.remove(&pid) {
-            Some(thread) => thread,
-            None => {
-                if self.pending_children.insert(pid) {
-                    debug!(
-                        ?pid,
-                        "Unknown child stopped — stashing in pending_children until parent clone/fork event"
-                    );
-                } else {
-                    debug!(
-                        ?pid,
-                        "Unknown child already in pending_children — waiting for parent clone/fork event"
-                    );
+        let mut thread = if matches!(
+            status,
+            WaitStatus::PtraceEvent(_, _, libc::PTRACE_EVENT_EXEC)
+        ) {
+            let old_tid = ptrace::getevent(pid)
+                .ok()
+                .map(|raw| Pid::from_raw(raw as i32));
+            if let Some(old_tid) = old_tid
+                && old_tid != pid
+                && let Some(mut execing) = self.threads.remove(&old_tid)
+            {
+                debug!(
+                    ?pid,
+                    ?old_tid,
+                    "Non-leader thread execve: transferring state from old_tid onto TGID"
+                );
+                self.threads.remove(&pid);
+                execing.pid = pid;
+                execing.tgid = pid.as_raw();
+                execing.tracee = crate::tracee::thread::TraceeThread::new(pid);
+                if let Some(&root_idx) = self.root_index.get(&pid) {
+                    self.roots[root_idx].exit_status = None;
                 }
+                execing
+            } else {
+                match self.threads.remove(&pid) {
+                    Some(thread) => thread,
+                    None => {
+                        if self.pending_children.insert(pid) {
+                            debug!(
+                                ?pid,
+                                "Unknown child stopped — stashing in pending_children until parent clone/fork event"
+                            );
+                        }
+                        return Ok(());
+                    }
+                }
+            }
+        } else {
+            match self.threads.remove(&pid) {
+                Some(thread) => thread,
+                None => {
+                    if self.pending_children.insert(pid) {
+                        debug!(
+                            ?pid,
+                            "Unknown child stopped — stashing in pending_children until parent clone/fork event"
+                        );
+                    } else {
+                        debug!(
+                            ?pid,
+                            "Unknown child already in pending_children — waiting for parent clone/fork event"
+                        );
+                    }
 
-                return Ok(());
+                    return Ok(());
+                }
             }
         };
 
@@ -999,7 +1087,7 @@ impl Hypervisor {
                     .lock()
                     .close_readdir_sessions_for_tgid(thread.tgid);
                 if !self.threads.values().any(|t| t.tgid == thread.tgid) {
-                    thread.env.lock().uts.lock().close_pending_tgid(thread.tgid);
+                    thread.env.uts.lock().close_pending_tgid(thread.tgid);
                 }
             }
             Err(e) => {
@@ -1112,6 +1200,7 @@ impl Hypervisor {
                         thread,
                         threads,
                         pending_children,
+                        event_raw_id,
                         seccomp,
                     ),
                     libc::PTRACE_EVENT_SECCOMP => {
@@ -1707,56 +1796,60 @@ mod tests {
     #[test]
     fn test_inheritance_safety_respects_dirty_flags() {
         let host_identity = crate::config::IdentityConfig::from_host();
-        let mut parent_env = ProcessEnvironment::new(&host_identity);
-        parent_env.cwd = PathBuf::from("/work/parent");
-        parent_env.cwd_dirty = true;
+        let parent_env = ProcessEnvironment::new(&host_identity);
+        parent_env.fs.lock().cwd = PathBuf::from("/work/parent");
+        parent_env.fs.lock().cwd_dirty = true;
         parent_env
+            .files
+            .lock()
             .fd_paths
             .insert(3, PathBuf::from("/work/inherited"));
 
         // Case 1: Child is clean, should inherit everything
-        let mut child_clean = ProcessEnvironment::new(&host_identity);
-        assert!(!child_clean.cwd_dirty);
+        let child_clean = ProcessEnvironment::new(&host_identity);
+        assert!(!child_clean.fs.lock().cwd_dirty);
 
         // Simulate inheritance logic from dispatch_wait_status
-        if !child_clean.cwd_dirty {
-            child_clean.cwd = parent_env.cwd.clone();
+        if !child_clean.fs.lock().cwd_dirty {
+            child_clean.fs.lock().cwd = parent_env.cwd();
         }
-        for (fd, path) in &parent_env.fd_paths {
-            if !child_clean.fd_dirty.contains(fd) {
-                child_clean.fd_paths.insert(*fd, path.clone());
+        for (fd, path) in &parent_env.files.lock().fd_paths {
+            let mut files = child_clean.files.lock();
+            if !files.fd_dirty.contains(fd) {
+                files.fd_paths.insert(*fd, path.clone());
             }
         }
 
-        assert_eq!(child_clean.cwd, PathBuf::from("/work/parent"));
+        assert_eq!(child_clean.cwd(), PathBuf::from("/work/parent"));
         assert_eq!(
-            child_clean.fd_paths.get(&3).unwrap(),
+            child_clean.files.lock().fd_paths.get(&3).unwrap(),
             &PathBuf::from("/work/inherited")
         );
 
         // Case 2: Child already modified CWD and FDs (the race condition)
-        let mut child_dirty = ProcessEnvironment::new(&host_identity);
-        child_dirty.cwd = PathBuf::from("/work/child_changed");
-        child_dirty.cwd_dirty = true;
-        child_dirty.fd_dirty.insert(3); // Child already closed or reused FD 3
+        let child_dirty = ProcessEnvironment::new(&host_identity);
+        child_dirty.fs.lock().cwd = PathBuf::from("/work/child_changed");
+        child_dirty.fs.lock().cwd_dirty = true;
+        child_dirty.files.lock().fd_dirty.insert(3); // Child already closed or reused FD 3
 
         // Simulate inheritance logic from dispatch_wait_status
-        if !child_dirty.cwd_dirty {
-            child_dirty.cwd = parent_env.cwd.clone();
+        if !child_dirty.fs.lock().cwd_dirty {
+            child_dirty.fs.lock().cwd = parent_env.cwd();
         }
-        for (fd, path) in &parent_env.fd_paths {
-            if !child_dirty.fd_dirty.contains(fd) {
-                child_dirty.fd_paths.insert(*fd, path.clone());
+        for (fd, path) in &parent_env.files.lock().fd_paths {
+            let mut files = child_dirty.files.lock();
+            if !files.fd_dirty.contains(fd) {
+                files.fd_paths.insert(*fd, path.clone());
             }
         }
 
         assert_eq!(
-            child_dirty.cwd,
+            child_dirty.cwd(),
             PathBuf::from("/work/child_changed"),
             "Child's CWD should NOT be overwritten"
         );
         assert!(
-            !child_dirty.fd_paths.contains_key(&3),
+            !child_dirty.files.lock().fd_paths.contains_key(&3),
             "Child's dirty FD should NOT be overwritten by parent"
         );
     }

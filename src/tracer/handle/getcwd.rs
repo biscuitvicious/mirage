@@ -21,7 +21,7 @@ pub fn try_getcwd_rewrite(
     let buf_addr = syscall.args[0];
     let max_size = syscall.args[1];
 
-    let guest_path = thread.env.lock().cwd.clone();
+    let guest_path = thread.env.cwd();
     let crope = guest_path.try_to_crope().nix()?;
     let required_size = crope.len() as u64;
 

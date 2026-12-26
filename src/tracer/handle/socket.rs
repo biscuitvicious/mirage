@@ -252,7 +252,7 @@ fn resolve_unix_sockaddr_entry(
 
     let original_path = Path::new(OsStr::from_bytes(raw_path));
     let guest_path = super::path::resolve_guest_path(thread, original_path, None)?;
-    let cwd = thread.env.lock().cwd.clone();
+    let cwd = thread.env.cwd();
 
     // For `bind(2)`, validate the socket FD, read-only mount status, and
     // target non-existence BEFORE resolving with Intent::Write / committing
@@ -260,7 +260,7 @@ fn resolve_unix_sockaddr_entry(
     // ENOTSOCK, EBADF, or non-AF_UNIX sockets).
     let mut bind_socket_inode: Option<u64> = None;
     if is_bind {
-        if thread.env.lock().synthetic_fds.contains(&sockfd) {
+        if thread.env.files.lock().synthetic_fds.contains(&sockfd) {
             super::suppress(thread, syscall, Err(Errno::ENOTSOCK))?;
             return Ok(UnixSockaddrRewrite::Suppressed);
         }
@@ -964,9 +964,9 @@ fn track_scm_rights_fd(thread: &TracedThread, fd: u64) {
         ?guest_path,
         "Tracked SCM_RIGHTS received FD in fd_paths"
     );
-    let mut env = thread.env.lock();
-    env.synthetic_fds.remove(&fd);
-    env.fd_paths.insert(fd, guest_path);
+    let mut files = thread.env.files.lock();
+    files.synthetic_fds.remove(&fd);
+    files.fd_paths.insert(fd, guest_path);
 }
 
 #[cfg(test)]

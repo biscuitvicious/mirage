@@ -40,7 +40,7 @@ pub fn resolve_guest_path(
     let path = path.as_ref();
 
     let base = match dirfd {
-        Some(libc::AT_FDCWD) | None => thread.env.lock().cwd.clone(),
+        Some(libc::AT_FDCWD) | None => thread.env.cwd(),
         Some(fd) => fd::resolve_fd(thread, fd as u64)?,
     };
 
@@ -74,14 +74,14 @@ pub fn resolve_guest_path(
             && let Some(Ok(fd)) = fd_os.to_str().map(str::parse::<u64>)
         {
             // If it's a synthetic Mirage FD, we MUST resolve it to a guest path.
-            let env = thread.env.lock();
-            if env.synthetic_fds.contains(&fd) {
-                let mut resolved_fd_path = env
+            let files = thread.env.files.lock();
+            if files.synthetic_fds.contains(&fd) {
+                let mut resolved_fd_path = files
                     .fd_paths
                     .get(&fd)
                     .cloned()
                     .expect("synthetic_fds must always be present in fd_paths");
-                drop(env);
+                drop(files);
 
                 resolved_fd_path.extend(components);
 
@@ -348,7 +348,7 @@ fn auto_resolve_path_arg(
         return Ok(());
     }
 
-    let cwd = thread.env.lock().cwd.clone();
+    let cwd = thread.env.cwd();
     let resolved = thread
         .vfs
         .lock()
@@ -411,16 +411,16 @@ fn auto_resolve_path_arg(
         }
 
         if def.is_open() {
-            let mut env = thread.env.lock();
+            let mut files = thread.env.files.lock();
             let new_fd = (3..)
-                .find(|&fd| !env.fd_paths.contains_key(&(fd as u64)))
+                .find(|&fd| !files.fd_paths.contains_key(&(fd as u64)))
                 .unwrap_or(3) as u64;
 
             debug!(guest_path = ?guest_path, new_fd = new_fd, "Allocating synthetic FD for virtual directory");
 
-            env.fd_paths.insert(new_fd, guest_path.clone());
-            env.synthetic_fds.insert(new_fd);
-            drop(env);
+            files.fd_paths.insert(new_fd, guest_path.clone());
+            files.synthetic_fds.insert(new_fd);
+            drop(files);
 
             syscall.suppress(Ok(new_fd), &regs)?;
             return Ok(());
@@ -457,10 +457,10 @@ fn auto_resolve_path_arg(
         }
 
         if (intent == Intent::Mkdir || def.name == "chdir") && resolved.is_virtual {
-            let mut env = thread.env.lock();
-            env.cwd = resolved.guest_path.clone();
-            env.cwd_dirty = true;
-            drop(env);
+            let mut fs = thread.env.fs.lock();
+            fs.cwd = resolved.guest_path.clone();
+            fs.cwd_dirty = true;
+            drop(fs);
             info!(guest_path = ?resolved.guest_path, "Virtual: Updating CWD for virtual ancestor");
         }
 
@@ -810,18 +810,17 @@ fn proc_magic_link_guest_path(
         return None;
     }
 
-    let env = thread.env.lock();
     if rest == b"cwd" {
-        Some(env.cwd.clone())
+        Some(thread.env.cwd())
     } else if rest == b"root" {
         Some(PathBuf::from("/"))
     } else if rest == b"exe" {
-        env.exe_guest_path.clone()
+        thread.env.mm.lock().exe_guest_path.clone()
     } else if let Some(fd_str) = rest.strip_prefix(b"fd/") {
         str::from_utf8(fd_str)
             .ok()
             .and_then(|s| s.parse::<u64>().ok())
-            .and_then(|fd| env.fd_paths.get(&fd).cloned())
+            .and_then(|fd| thread.env.files.lock().fd_paths.get(&fd).cloned())
     } else {
         None
     }
@@ -860,7 +859,7 @@ mod tests {
     #[test]
     fn test_resolve_guest_path_cwd_default() -> Result<()> {
         let (_vfs, thread) = make_test_thread(vec![]);
-        thread.env.lock().cwd = PathBuf::from("/home/user");
+        thread.env.fs.lock().cwd = PathBuf::from("/home/user");
 
         // Relative path uses cwd as base
         let res = resolve_guest_path(&thread, "foo/bar", None)?;
@@ -894,6 +893,7 @@ mod tests {
         // Register dirfd 10 pointing to guest path /guest_a/sub
         thread
             .env
+            .files
             .lock()
             .fd_paths
             .insert(10, PathBuf::from("/guest_a/sub"));

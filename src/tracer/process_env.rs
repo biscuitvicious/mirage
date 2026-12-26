@@ -196,81 +196,64 @@ impl UtsState {
     }
 }
 
-/// Per-process environment shared by all threads in a thread group.
-///
-/// Holds persistent state that is shared across threads via
-/// `Arc<RefCell<ProcessEnvironment>>`. This mirrors Linux semantics where
-/// `CLONE_FS` shares CWD and `CLONE_FILES` shares the FD table.
-///
-/// # Design Decisions
-///
-/// - **`Arc<RefCell<...>>`**: The tracer is single-threaded, so `RefCell` is sufficient (no `Mutex`
-///   needed). `Arc` enables shared ownership between parent and child threads.
-/// - **Fork vs thread**: On fork, a deep copy is created via `inherit_from()`. On thread clone
-///   (`CLONE_THREAD`), the same `Arc` is cloned — all threads share the same env.
-/// - **What's NOT here**: Per-syscall working state lives in `WorkState`, not here.
-#[derive(Debug)]
-pub struct ProcessEnvironment {
+/// Filesystem context shared across `CLONE_FS`.
+#[derive(Clone, Debug)]
+pub struct FsState {
     /// Current working directory from the guest's perspective.
     pub cwd: PathBuf,
+    /// Whether the CWD has been explicitly modified by this process.
+    pub cwd_dirty: bool,
+}
+
+impl FsState {
+    pub fn new() -> Self {
+        Self {
+            cwd: PathBuf::from("/"),
+            cwd_dirty: false,
+        }
+    }
+
+    pub fn fork_clone(&self) -> Self {
+        Self {
+            cwd: self.cwd.clone(),
+            cwd_dirty: false,
+        }
+    }
+}
+
+impl Default for FsState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// File descriptor table shared across `CLONE_FILES` and unshared via
+/// `close_range(..., CLOSE_RANGE_UNSHARE)`.
+#[derive(Clone, Debug, Default)]
+pub struct FdTable {
     /// Maps FD numbers to guest paths for path FDs. Populated at FD creation
     /// (open/openat/openat2/creat, dup family, inherited FDs at bootstrap) and
     /// used to resolve dirfd arguments in `*at` syscalls and synthesize
     /// `/proc/self/fd/N` readlinks without backwards-resolving host paths.
     pub fd_paths: HashMap<u64, PathBuf>,
-    /// Guest path of the currently executed binary. Set on successful execve;
-    /// used to synthesize `/proc/self/exe` readlink results without
-    /// backwards-resolving the host path.
-    pub exe_guest_path: Option<PathBuf>,
     /// Set of FDs that are synthetic (created by Mirage for virtual ancestors).
     /// These FDs don't correspond to real kernel FDs and must be handled
     /// specially.
     pub synthetic_fds: HashSet<u64>,
-    /// Tracer scratch area: an mmap'd region in the tracee's address space used
-    /// for path rewriting and other memory operations. Shared across
-    /// threads because `CLONE_VM` means they share the same address space.
-    pub scratch_area: Option<TracerScratchArea>,
-    pub pending_scratch_area: Option<Pid>,
-    /// Whether the CWD has been explicitly modified by this process.
-    /// Used to prevent late parent state inheritance from overwriting a child's
-    /// changes in the fork/clone race condition.
-    pub cwd_dirty: bool,
     /// Tracks FDs that have been modified (opened, closed, duped) by this
-    /// process. Used to prevent late parent state inheritance from
-    /// overwriting a child's changes.
+    /// process.
     pub fd_dirty: HashSet<u64>,
     /// Merged ranges of dirty FDs for efficient close_range handling.
     pub fd_dirty_ranges: Vec<RangeInclusive<u64>>,
-    /// Current virtual identity. Mutable via `setuid`/`setgid`/`setgroups`
-    /// handlers.
-    pub virtual_identity: VirtualIdentity,
-    /// Virtual UTS namespace state (`hostname`, `domainname`, and open
-    /// writable `/proc/sys/kernel/{hostname,domainname}` backing files).
-    /// Shared across `fork()` like a real Linux UTS namespace.
-    pub uts: Shared<UtsState>,
-    /// Current virtual resource limits. Mutable via `setrlimit`/`prlimit64`
-    /// handlers.
-    pub virtual_resource_limits: VirtualResourceLimits,
 }
 
-impl ProcessEnvironment {
-    pub fn new(identity: &IdentityConfig) -> Self {
-        ProcessEnvironment {
-            cwd: PathBuf::from("/"),
-            fd_paths: HashMap::new(),
-            exe_guest_path: None,
-            synthetic_fds: HashSet::new(),
-            scratch_area: None,
-            pending_scratch_area: None,
-            cwd_dirty: false,
+impl FdTable {
+    pub fn fork_clone(&self) -> Self {
+        Self {
+            fd_paths: self.fd_paths.clone(),
+            synthetic_fds: self.synthetic_fds.clone(),
             fd_dirty: HashSet::new(),
             fd_dirty_ranges: Vec::new(),
-            virtual_identity: VirtualIdentity::from(identity),
-            uts: Shared::new(UtsState::new(
-                identity.hostname.clone(),
-                identity.domainname.clone(),
-            )),
-            virtual_resource_limits: VirtualResourceLimits::new(),
         }
     }
 
@@ -329,32 +312,144 @@ impl ProcessEnvironment {
             self.fd_dirty_ranges = new_ranges;
         }
     }
+}
 
-    /// Creates a deep copy of the environment for a forked child.
+/// Address-space state shared across `CLONE_VM` / `vfork` and replaced with a
+/// fresh `MmState` on `execve`.
+#[derive(Clone, Debug, Default)]
+pub struct MmState {
+    /// Tracer scratch area: an mmap'd region in the tracee's address space used
+    /// for path rewriting and other memory operations.
+    pub scratch_area: Option<TracerScratchArea>,
+    pub pending_scratch_area: Option<Pid>,
+    /// Guest path of the currently executed binary. Set on successful execve;
+    /// used to synthesize `/proc/self/exe` readlink results without
+    /// backwards-resolving the host path.
+    pub exe_guest_path: Option<PathBuf>,
+}
+
+impl MmState {
+    /// Clones address-space metadata for a `fork()` child (non-`CLONE_VM`).
     ///
-    /// Only persistent state (CWD, FD paths, synthetic FDs, scratch area) is
-    /// inherited. Dirty tracking is reset so the child can establish its
-    /// own modification history.
-    ///
-    /// Returns a plain `ProcessEnvironment`; the caller wraps it in
-    /// `Shared` (or assigns the shared env for `CLONE_THREAD` threads).
-    pub fn inherit_from(parent: &Self) -> Self {
+    /// The child inherits the CoW-mapped scratch page at the same virtual
+    /// address, but gets a brand-new `TracerScratchArea` free-list so parent
+    /// and child allocations never alias each other's free-list.
+    pub fn fork_clone(&self) -> Self {
         Self {
-            cwd: parent.cwd.clone(),
-            fd_paths: parent.fd_paths.clone(),
-            exe_guest_path: parent.exe_guest_path.clone(),
-            synthetic_fds: parent.synthetic_fds.clone(),
-            scratch_area: parent.scratch_area.clone(),
+            scratch_area: self
+                .scratch_area
+                .as_ref()
+                .map(|s| TracerScratchArea::new(s.orig)),
             pending_scratch_area: None,
-            cwd_dirty: false,
-            fd_dirty: HashSet::new(),
-            fd_dirty_ranges: Vec::new(),
-            virtual_identity: parent.virtual_identity.clone(),
-            // Linux fork() stays in the same UTS namespace: parent and child
-            // share the virtual UTS state.
-            uts: parent.uts.clone(),
-            virtual_resource_limits: parent.virtual_resource_limits.clone(),
+            exe_guest_path: self.exe_guest_path.clone(),
         }
+    }
+}
+
+/// Per-thread handle to independently shareable process sub-resources.
+///
+/// Directly mirrors Linux `task_struct` resource sharing:
+/// - `fs` (`cwd`): shared iff `CLONE_FS`
+/// - `files` (`fd_paths`, `synthetic_fds`): shared iff `CLONE_FILES` (unshared on
+///   `CLOSE_RANGE_UNSHARE`)
+/// - `mm` (`scratch_area`, `exe_guest_path`): shared iff `CLONE_VM` / `vfork` (replaced on
+///   `execve`)
+/// - `identity`, `rlimits`: shared iff `CLONE_THREAD`
+/// - `uts`: shared across `fork`/`clone` like a Linux UTS namespace
+///
+/// Per-syscall working state lives in `WorkState`, not here.
+#[derive(Clone, Debug)]
+pub struct ProcessEnvironment {
+    pub fs: Shared<FsState>,
+    pub files: Shared<FdTable>,
+    pub mm: Shared<MmState>,
+    pub identity: Shared<VirtualIdentity>,
+    pub rlimits: Shared<VirtualResourceLimits>,
+    pub uts: Shared<UtsState>,
+}
+
+impl ProcessEnvironment {
+    pub fn new(identity: &IdentityConfig) -> Self {
+        ProcessEnvironment {
+            fs: Shared::new(FsState::new()),
+            files: Shared::new(FdTable::default()),
+            mm: Shared::new(MmState::default()),
+            identity: Shared::new(VirtualIdentity::from(identity)),
+            rlimits: Shared::new(VirtualResourceLimits::new()),
+            uts: Shared::new(UtsState::new(
+                identity.hostname.clone(),
+                identity.domainname.clone(),
+            )),
+        }
+    }
+
+    /// Convenience helper returning a cloned copy of the guest CWD.
+    pub fn cwd(&self) -> PathBuf {
+        self.fs.lock().cwd.clone()
+    }
+
+    /// Builds the child's `ProcessEnvironment` according to Linux `clone(2)` /
+    /// `clone3(2)` flags, decoupling `CLONE_VM`/`CLONE_VFORK`, `CLONE_FS`,
+    /// `CLONE_FILES`, and `CLONE_THREAD`.
+    pub fn clone_for_child(&self, flags: u64) -> Self {
+        let is_thread = (flags & libc::CLONE_THREAD as u64) != 0;
+        let share_vm = (flags & (libc::CLONE_VM | libc::CLONE_VFORK) as u64) != 0;
+        let share_fs = (flags & libc::CLONE_FS as u64) != 0;
+        let share_files = (flags & libc::CLONE_FILES as u64) != 0;
+
+        let mm = if share_vm {
+            self.mm.clone()
+        } else {
+            Shared::new(self.mm.lock().fork_clone())
+        };
+        let fs = if share_fs {
+            self.fs.clone()
+        } else {
+            Shared::new(self.fs.lock().fork_clone())
+        };
+        let files = if share_files {
+            self.files.clone()
+        } else {
+            Shared::new(self.files.lock().fork_clone())
+        };
+        let identity = if is_thread {
+            self.identity.clone()
+        } else {
+            Shared::new(self.identity.lock().clone())
+        };
+        let rlimits = if is_thread {
+            self.rlimits.clone()
+        } else {
+            Shared::new(self.rlimits.lock().clone())
+        };
+
+        Self {
+            fs,
+            files,
+            mm,
+            identity,
+            rlimits,
+            uts: self.uts.clone(),
+        }
+    }
+
+    /// Creates a forked child environment (`flags == 0`).
+    pub fn inherit_from(parent: &Self) -> Self {
+        parent.clone_for_child(0)
+    }
+
+    /// Unshares this thread's FD table (`close_range(..., CLOSE_RANGE_UNSHARE)`
+    /// or `unshare(CLONE_FILES)`) without affecting sibling threads.
+    pub fn unshare_files(&mut self) {
+        let cloned = self.files.lock().clone();
+        self.files = Shared::new(cloned);
+    }
+
+    /// Replaces this thread's address-space state on `PTRACE_EVENT_EXEC`.
+    /// Detaching into a fresh `Shared<MmState>` ensures a `vfork()` child
+    /// calling `execve()` never clobbers its parent's `TracerScratchArea`.
+    pub fn reset_mm_for_exec(&mut self) {
+        self.mm = Shared::new(MmState::default());
     }
 }
 
@@ -533,35 +628,143 @@ mod tests {
 
     #[test]
     fn test_add_dirty_range_max() {
-        let mut env = ProcessEnvironment::new(&test_identity());
-        env.add_dirty_range(100, u64::MAX);
-        assert!(env.is_fd_dirty(100));
-        assert!(env.is_fd_dirty(1000));
-        assert!(env.is_fd_dirty(u64::MAX));
-        assert!(!env.is_fd_dirty(99));
+        let env = ProcessEnvironment::new(&test_identity());
+        let mut files = env.files.lock();
+        files.add_dirty_range(100, u64::MAX);
+        assert!(files.is_fd_dirty(100));
+        assert!(files.is_fd_dirty(1000));
+        assert!(files.is_fd_dirty(u64::MAX));
+        assert!(!files.is_fd_dirty(99));
     }
 
     #[test]
     fn test_is_fd_dirty_ranges() {
-        let mut env = ProcessEnvironment::new(&test_identity());
-        env.add_dirty_range(10, 20);
-        assert!(env.is_fd_dirty(10));
-        assert!(env.is_fd_dirty(15));
-        assert!(env.is_fd_dirty(20));
-        assert!(!env.is_fd_dirty(9));
-        assert!(!env.is_fd_dirty(21));
+        let env = ProcessEnvironment::new(&test_identity());
+        let mut files = env.files.lock();
+        files.add_dirty_range(10, 20);
+        assert!(files.is_fd_dirty(10));
+        assert!(files.is_fd_dirty(15));
+        assert!(files.is_fd_dirty(20));
+        assert!(!files.is_fd_dirty(9));
+        assert!(!files.is_fd_dirty(21));
     }
 
     #[test]
     fn test_add_dirty_range_merging() {
-        let mut env = ProcessEnvironment::new(&test_identity());
-        env.add_dirty_range(10, 20);
-        env.add_dirty_range(21, 30);
-        assert_eq!(env.fd_dirty_ranges.len(), 1);
-        assert_eq!(env.fd_dirty_ranges[0], 10..=30);
+        let env = ProcessEnvironment::new(&test_identity());
+        let mut files = env.files.lock();
+        files.add_dirty_range(10, 20);
+        files.add_dirty_range(21, 30);
+        assert_eq!(files.fd_dirty_ranges.len(), 1);
+        assert_eq!(files.fd_dirty_ranges[0], 10..=30);
 
-        env.add_dirty_range(5, 9);
-        assert_eq!(env.fd_dirty_ranges.len(), 1);
-        assert_eq!(env.fd_dirty_ranges[0], 5..=30);
+        files.add_dirty_range(5, 9);
+        assert_eq!(files.fd_dirty_ranges.len(), 1);
+        assert_eq!(files.fd_dirty_ranges[0], 5..=30);
+    }
+
+    #[test]
+    fn test_clone_for_child_decouples_vm_fs_files_thread_and_unshare() {
+        use crate::tracee::memory::RemoteBuffer;
+
+        let parent = ProcessEnvironment::new(&test_identity());
+        parent.fs.lock().cwd = PathBuf::from("/parent");
+        parent
+            .files
+            .lock()
+            .fd_paths
+            .insert(3, PathBuf::from("/parent/file"));
+        parent.mm.lock().scratch_area =
+            Some(TracerScratchArea::new(RemoteBuffer::new(0x7000_0000, 4096)));
+
+        // 1. fork (flags = 0): independent scratch free-list, fs, files, identity; shared uts.
+        let forked = parent.clone_for_child(0);
+        let p_alloc = parent
+            .mm
+            .lock()
+            .scratch_area
+            .as_ref()
+            .unwrap()
+            .allocate(256)
+            .unwrap();
+        let f_alloc = forked
+            .mm
+            .lock()
+            .scratch_area
+            .as_ref()
+            .unwrap()
+            .allocate(256)
+            .unwrap();
+        // Both allocate from the start of their own CoW page without aliasing free-lists.
+        assert_eq!(p_alloc.addr(), f_alloc.addr());
+        forked.fs.lock().cwd = PathBuf::from("/forked");
+        assert_eq!(parent.cwd(), PathBuf::from("/parent"));
+        forked.files.lock().fd_paths.remove(&3);
+        assert!(parent.files.lock().fd_paths.contains_key(&3));
+        drop(p_alloc);
+        drop(f_alloc);
+
+        // 2. vfork (CLONE_VM | CLONE_VFORK): shares mm, independent fs/files; exec detaches mm.
+        let mut vforked = parent.clone_for_child((libc::CLONE_VM | libc::CLONE_VFORK) as u64);
+        let p_alloc = parent
+            .mm
+            .lock()
+            .scratch_area
+            .as_ref()
+            .unwrap()
+            .allocate(256)
+            .unwrap();
+        let v_alloc = vforked
+            .mm
+            .lock()
+            .scratch_area
+            .as_ref()
+            .unwrap()
+            .allocate(256)
+            .unwrap();
+        assert_ne!(
+            p_alloc.addr(),
+            v_alloc.addr(),
+            "CLONE_VM must share scratch allocator so concurrent slices do not collide"
+        );
+        drop(p_alloc);
+        drop(v_alloc);
+        vforked.reset_mm_for_exec();
+        assert!(vforked.mm.lock().scratch_area.is_none());
+        assert!(
+            parent.mm.lock().scratch_area.is_some(),
+            "vfork child execve must not wipe parent scratch_area"
+        );
+
+        // 3. CLONE_FILES without CLONE_THREAD shares only files; CLONE_FS shares only fs.
+        let files_only = parent.clone_for_child(libc::CLONE_FILES as u64);
+        files_only
+            .files
+            .lock()
+            .fd_paths
+            .insert(9, PathBuf::from("/shared_fd"));
+        assert_eq!(
+            parent.files.lock().fd_paths.get(&9),
+            Some(&PathBuf::from("/shared_fd"))
+        );
+        files_only.fs.lock().cwd = PathBuf::from("/isolated_cwd");
+        assert_eq!(parent.cwd(), PathBuf::from("/parent"));
+
+        let fs_only = parent.clone_for_child(libc::CLONE_FS as u64);
+        fs_only.fs.lock().cwd = PathBuf::from("/shared_cwd");
+        assert_eq!(parent.cwd(), PathBuf::from("/shared_cwd"));
+        fs_only.files.lock().fd_paths.remove(&9);
+        assert!(parent.files.lock().fd_paths.contains_key(&9));
+
+        // 4. Thread clone + CLOSE_RANGE_UNSHARE detaches only the calling thread's files.
+        let mut thr = parent.clone_for_child(
+            (libc::CLONE_VM | libc::CLONE_FS | libc::CLONE_FILES | libc::CLONE_THREAD) as u64,
+        );
+        thr.unshare_files();
+        thr.files.lock().fd_paths.remove(&3);
+        assert!(
+            parent.files.lock().fd_paths.contains_key(&3),
+            "unshare_files must not mutate sibling thread's FD table"
+        );
     }
 }

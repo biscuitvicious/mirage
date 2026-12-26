@@ -179,7 +179,7 @@ pub struct TrackedSyscallState {
     pub statfs_is_ro: bool,
 
     /// Guest path of the binary being exec'd, saved at execve entry. Moved to
-    /// `ProcessEnvironment::exe_guest_path` at the PTRACE_EVENT_EXEC stop.
+    /// `MmState::exe_guest_path` at the PTRACE_EVENT_EXEC stop.
     pub exec_guest_path: Option<PathBuf>,
 
     /// Saved `AF_UNIX` `bind(2)` mapping so exit stop can register

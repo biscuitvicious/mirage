@@ -29,12 +29,12 @@ pub fn try_getdents_merge(
         fd,
     };
 
-    let env = thread.env.lock();
-    let Some(path) = env.fd_paths.get(&fd) else {
+    let files = thread.env.files.lock();
+    let Some(path) = files.fd_paths.get(&fd) else {
         debug!(fd, syscall = %syscall.nr, "getdents: FD not tracked, bypassing VFS");
         return Ok(());
     };
-    let is_synthetic = env.synthetic_fds.contains(&fd);
+    let is_synthetic = files.synthetic_fds.contains(&fd);
     // Preserve kernel errors on real (non-synthetic) FDs — e.g. ENOTDIR when
     // getdents/getdents64 is called on a regular file, EBADF, EACCES, EFAULT.
     // Only allow EINVAL through in case the host dir had a long shadowed entry
@@ -51,9 +51,10 @@ pub fn try_getdents_merge(
     let regs = thread.tracee.registers.load::<ExitStop>()?;
     debug!(fd, path = %path.display(), count, syscall = %syscall.nr, "getdents: reading readdir session");
 
+    let cwd = thread.env.cwd();
     let mut tracer_err = None;
     let vfs = thread.vfs.lock();
-    let read_res = vfs.read_readdir_session(key, path, &env.cwd, count, format, |chunk| {
+    let read_res = vfs.read_readdir_session(key, path, &cwd, count, format, |chunk| {
         thread
             .tracee
             .memory
@@ -65,7 +66,7 @@ pub fn try_getdents_merge(
             })
     });
     drop(vfs);
-    drop(env);
+    drop(files);
 
     if let Some(e) = tracer_err {
         return Err(e.into());
@@ -120,14 +121,15 @@ pub fn lseek_dir_entry(
         fd,
     };
 
-    let env = thread.env.lock();
-    let Some(path) = env.fd_paths.get(&fd) else {
+    let files = thread.env.files.lock();
+    let Some(path) = files.fd_paths.get(&fd) else {
         return Ok(ControlFlow::Continue(()));
     };
 
-    let is_dir_fd = env.synthetic_fds.contains(&fd)
+    let cwd = thread.env.cwd();
+    let is_dir_fd = files.synthetic_fds.contains(&fd)
         || thread.vfs.lock().has_readdir_session(key)
-        || thread.vfs.lock().is_dir_path(path, &env.cwd);
+        || thread.vfs.lock().is_dir_path(path, &cwd);
     if !is_dir_fd {
         return Ok(ControlFlow::Continue(()));
     }
@@ -135,8 +137,8 @@ pub fn lseek_dir_entry(
     let res = thread
         .vfs
         .lock()
-        .seek_readdir_session(key, path, &env.cwd, offset, whence);
-    drop(env);
+        .seek_readdir_session(key, path, &cwd, offset, whence);
+    drop(files);
 
     debug!(
         fd,

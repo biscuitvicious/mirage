@@ -33,12 +33,15 @@ pub fn fstat_synthetic_entry(
     syscall: &mut CurrentSyscall,
 ) -> Result<ControlFlow<()>> {
     let fd = syscall.args[0];
-    if !thread.env.lock().synthetic_fds.contains(&fd) {
-        return Ok(ControlFlow::Continue(()));
-    }
-
-    let Some(virtual_path) = thread.env.lock().fd_paths.get(&fd).cloned() else {
-        return Ok(ControlFlow::Continue(()));
+    let virtual_path = {
+        let files = thread.env.files.lock();
+        if !files.synthetic_fds.contains(&fd) {
+            return Ok(ControlFlow::Continue(()));
+        }
+        let Some(p) = files.fd_paths.get(&fd).cloned() else {
+            return Ok(ControlFlow::Continue(()));
+        };
+        p
     };
 
     let buf_ptr = syscall.args[1];
@@ -140,10 +143,10 @@ pub fn fstatfs_synthetic_entry(
 ) -> Result<ControlFlow<()>> {
     let fd = syscall.args[0];
     let (is_synthetic, virtual_path) = {
-        let env = thread.env.lock();
+        let files = thread.env.files.lock();
         (
-            env.synthetic_fds.contains(&fd),
-            env.fd_paths.get(&fd).cloned(),
+            files.synthetic_fds.contains(&fd),
+            files.fd_paths.get(&fd).cloned(),
         )
     };
     if !is_synthetic {
@@ -168,13 +171,12 @@ pub fn statfs_flags_rewrite_exit(thread: &mut TracedThread, syscall: &CurrentSys
         statfs => syscall.tracked.statfs_is_ro,
         fstatfs => {
             let fd = syscall.args[0];
-            let env = thread.env.lock();
-            match env.fd_paths.get(&fd) {
-                Some(path) => thread
-                    .vfs
-                    .lock()
-                    .is_read_only(path, &env.cwd)
-                    .unwrap_or(false),
+            let files = thread.env.files.lock();
+            match files.fd_paths.get(&fd) {
+                Some(path) => {
+                    let cwd = thread.env.cwd();
+                    thread.vfs.lock().is_read_only(path, &cwd).unwrap_or(false)
+                }
                 None => false,
             }
         }

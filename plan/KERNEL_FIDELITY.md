@@ -5,7 +5,7 @@
 - [x] **Step 1 (Action)** — [Fix identity memory corruption, bounds checks, and UTS fidelity](#step-1-action--fix-identity-memory-corruption-bounds-checks-and-uts-fidelity)
 - [x] **Step 2 (Action)** — [Fix statx inode offsets, readdir d_type/inodes, regular-file getdents, and statfs](#step-2-action--fix-statx-inode-offsets-readdir-d_typeinodes-regular-file-getdents-and-statfs)
 - [x] **Step 3 (Action)** — [Register fchmodat2, harden guest EFAULT handling, and complete AF_UNIX coverage](#step-3-action--register-fchmodat2-harden-guest-efault-handling-and-complete-af_unix-coverage)
-- [ ] **Step 4 (Action)** — [Trace clone3, fix forked scratch aliasing, and handle non-leader thread execve](#step-4-action--trace-clone3-fix-forked-scratch-aliasing-and-handle-non-leader-thread-execve)
+- [x] **Step 4 (Action)** — [Trace clone3, fix forked scratch aliasing, and handle non-leader thread execve](#step-4-action--trace-clone3-fix-forked-scratch-aliasing-and-handle-non-leader-thread-execve)
 - [ ] **Step 5 (Action)** — [Fix exit_group root status, error reaping, signals, and group-stop state machine](#step-5-action--fix-exit_group-root-status-error-reaping-signals-and-group-stop-state-machine)
 - [ ] **Step 6 (Action)** — [Fix O_NOFOLLOW, AT_SYMLINK_NOFOLLOW, AT_EMPTY_PATH, O_PATH, O_TMPFILE, and openat2](#step-6-action--fix-o_nofollow-at_symlink_nofollow-at_empty_path-o_path-o_tmpfile-and-openat2)
 - [ ] **Step 7 (Action)** — [Fix Linux path resolution, chdir/getcwd, and procfs magic links](#step-7-action--fix-linux-path-resolution-chdirgetcwd-and-procfs-magic-links)

@@ -2414,12 +2414,10 @@ impl BootstrapForkParent {
             }
 
             {
-                let mut env_mut = root_thread.env.lock();
-
                 // Set the guest's cwd, so that relative paths resolve correctly
-                env_mut.cwd = self.guest_workdir.clone();
+                root_thread.env.fs.lock().cwd = self.guest_workdir.clone();
                 // Track the exec'd binary's guest path for /proc/self/exe synthesis
-                env_mut.exe_guest_path = Some(self.guest_exe_path.clone());
+                root_thread.env.mm.lock().exe_guest_path = Some(self.guest_exe_path.clone());
             }
 
             // Snapshot inherited path FDs so *at syscalls can resolve
@@ -2638,7 +2636,7 @@ impl BootstrapForkParent {
                         // opened these FDs before mirage existed, so only the
                         // host name is known. Result is cached in fd_paths.
                         let guest_path = vfs::mask_host_path(&self.vfs.lock(), &path);
-                        thread.env.lock().fd_paths.insert(raw_fd, guest_path);
+                        thread.env.files.lock().fd_paths.insert(raw_fd, guest_path);
                     }
                 }
             }

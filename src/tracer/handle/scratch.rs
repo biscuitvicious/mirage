@@ -60,9 +60,9 @@ pub fn allocate_scratch_memory(
     syscall: &mut CurrentSyscall,
     required_size: usize,
 ) -> Result<ScratchAllocation> {
-    let env = thread.env.lock();
+    let mm = thread.env.mm.lock();
 
-    let scratch_area = env.scratch_area.as_ref().ok_or(format_err!(
+    let scratch_area = mm.scratch_area.as_ref().ok_or(format_err!(
         ScratchAllocationError::ScratchAreaNotInitialized
     ))?;
 
@@ -72,7 +72,7 @@ pub fn allocate_scratch_memory(
             required_size
         )
     })?;
-    drop(env);
+    drop(mm);
 
     syscall
         .tracked
@@ -102,14 +102,14 @@ pub fn scratch_alloc(
         .mmap_injection
         .filter(|&mmap_injection| mmap_injection != MmapInjection::Required);
 
-    let env = thread.env.lock();
-    if env.scratch_area.is_some()
-        || env.pending_scratch_area.is_some()
+    let mm = thread.env.mm.lock();
+    if mm.scratch_area.is_some()
+        || mm.pending_scratch_area.is_some()
         || tracked_mmap_injection.is_some()
     {
         return Ok(ControlFlow::Continue(()));
     }
-    drop(env);
+    drop(mm);
 
     let regs = thread.tracee.registers.load::<EntryStop>()?;
 
@@ -122,7 +122,7 @@ pub fn scratch_alloc(
         original_registers: backup,
     });
 
-    thread.env.lock().pending_scratch_area = Some(thread.pid);
+    thread.env.mm.lock().pending_scratch_area = Some(thread.pid);
 
     syscall.suppress(Ok(0), &regs)?;
     Ok(ControlFlow::Break(()))
@@ -139,7 +139,7 @@ pub fn mmap_injection(
         original_registers,
     }) = mmap_injection
     {
-        let pending_scratch_area = thread.env.lock().pending_scratch_area;
+        let pending_scratch_area = thread.env.mm.lock().pending_scratch_area;
         if pending_scratch_area != Some(thread.pid) {
             bail!(
                 "MMAP injection is active in thread work state ({:?}) but pending_scratch_area ({:?}) is not set to this thread's PID in shared environment ({:?})",
@@ -164,7 +164,7 @@ pub fn mmap_injection(
         original_registers,
     }) = mmap_injection
     {
-        let pending_scratch_area = thread.env.lock().pending_scratch_area;
+        let pending_scratch_area = thread.env.mm.lock().pending_scratch_area;
         if pending_scratch_area != Some(thread.pid) {
             bail!(
                 "MMAP injection is active in thread work state ({:?}) but pending_scratch_area ({:?}) is not set to this thread's PID in shared environment ({:?})",
@@ -185,9 +185,9 @@ pub fn mmap_injection(
                     "mmap injection succeeded, rescheduling original syscall"
                 );
 
-                let mut env = thread.env.lock();
-                env.scratch_area = Some(scratch_area);
-                env.pending_scratch_area = None;
+                let mut mm = thread.env.mm.lock();
+                mm.scratch_area = Some(scratch_area);
+                mm.pending_scratch_area = None;
                 return Ok(ControlFlow::Break(()));
             }
             Err(error_code) => {

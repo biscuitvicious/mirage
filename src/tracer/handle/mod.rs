@@ -61,6 +61,14 @@ pub fn syscall_entry_stop(thread: &mut TracedThread, syscall: &mut CurrentSyscal
     let nr = syscall.nr;
     match nr {
         clone => identity::capture_clone_flags(thread, syscall),
+        clone3 if identity::capture_clone3_flags(thread, syscall)?.is_break() => return Ok(()),
+        clone3 => {}
+        fork => {
+            thread.work.pending.clone_flags = Some(0);
+        }
+        vfork => {
+            thread.work.pending.clone_flags = Some((libc::CLONE_VM | libc::CLONE_VFORK) as u64);
+        }
         exit_group => identity::capture_exit_status(thread, syscall),
         setuid => return identity::setuid_entry(thread, syscall),
         setgid => return identity::setgid_entry(thread, syscall),
@@ -158,7 +166,7 @@ pub fn syscall_exit_stop(thread: &mut TracedThread, mut syscall: CurrentSyscall)
 
     match syscall.nr {
         execve | execveat => return Ok(()),
-        clone => identity::clear_clone_flags(thread),
+        clone | clone3 | fork | vfork => identity::clear_clone_flags(thread),
         uname => return identity::uname_utsname_rewrite(thread, &syscall),
         bind => {
             socket::bind_exit(thread, &mut syscall);
