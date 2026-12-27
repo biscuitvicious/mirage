@@ -5,49 +5,65 @@
 
 ## scripts/check.sh
 
-The main CI script. Run without arguments during active coding; use `--pre-commit`
-for a thorough pass before committing.
+The main CI script. By default it builds and runs **unit tests for the host
+target only** (without passing `--target`, so Cargo shares `target/debug/` with
+manual `cargo` commands). Use `--pre-commit` for full host integration tests
+plus automatic cross-target verification based on the toolkits available on the
+build host (Android targets are only linked when the Android NDK linker is
+present; otherwise they fall back to clippy-only with an install tip).
 
 ### Flags
 
 | Flag | Effect |
 |------|--------|
-| `--pre-commit` | Enable clippy + integration tests (final sign-off) |
-| `--no-fmt` | Skip formatting |
-| `--no-clippy` | Skip clippy (runs `cargo check` instead) |
-| `--no-build` | Skip build + test phases |
-| `--integration-test` | Include integration tests |
-| `--benchmark-test` | Include benchmarks |
+| `--pre-commit` | Full host unit + integration tests, probed non-host cross-targets, and Android device e2e (final sign-off) |
+| `--no-fmt` | Skip `cargo +nightly fmt` |
+| `--no-clippy` | Skip clippy (runs `cargo check` instead; `--fix` runs `cargo fix`) |
+| `--fix` | With `--no-clippy`, run `cargo fix` instead of `cargo check` |
+| `--no-build` / `--no-test` | Skip build + test phases (with `--pre-commit`, cross-targets are clippy-only) |
+| `--gauntlet` | Run unit tests + `e2e_gauntlet` on the primary target |
+| `--integration-test` | Run full unit + integration tests (`--tests`) on the primary target |
+| `--benchmark-test` | Run ignored benchmarks (`e2e_bench`) |
+| `--target <triple>` | Explicitly pass `--target <triple>` and verify only that target (also `TARGET` / `MIRAGE_TARGET`) |
+| `--jobs <n\|auto\|all>` | Override `CARGO_BUILD_JOBS` (default: `auto` = 3/4 cores; also `MIRAGE_JOBS`) |
 
 ### Usage
 
 ```bash
-# Fast loop for active coding / review
+# Fast loop for active coding (host only, unit tests only)
 ./scripts/check.sh
 
-# Thorough pass before commit
+# Host unit tests + e2e_gauntlet
+./scripts/check.sh --gauntlet
+
+# Thorough pass before commit (host full suite + probed cross-targets)
 ./scripts/check.sh --pre-commit
 
 # Lint/format only
 ./scripts/check.sh --no-build
 
+# Single explicit cross-target
+./scripts/check.sh --target aarch64-linux-android
+
 # Quick unit tests
-cargo test --workspace --lib
+cargo test --workspace --lib --bins
 
 # E2E tests (x86_64 only — ptrace fails under QEMU)
-cargo test --test e2e_gauntlet --target x86_64-unknown-linux-gnu
+cargo test --test e2e_gauntlet
 
 # Single test
 cargo test test_cow_workflow -- --nocapture
 
 # Benchmarks
-cargo test --workspace --test e2e_bench --target x86_64-unknown-linux-gnu -- --ignored
+cargo test --workspace --test e2e_bench -- --ignored
 ```
 
 ### CI
 
-Clippy/fmt across 4 targets. Unit tests on x86_64-gnu, x86_64-musl,
-aarch64-musl (QEMU). Android compiles only.
+Clippy/fmt across 5 targets (`x86_64-unknown-linux-gnu`, `x86_64-unknown-linux-musl`,
+`aarch64-unknown-linux-musl`, `aarch64-linux-android`, `x86_64-linux-android`).
+Host toolkits are probed automatically — missing cross-linkers or emulators
+downgrade a target to clippy-only/build-only and print a generic install tip.
 
 ## Android e2e
 

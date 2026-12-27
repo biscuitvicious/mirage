@@ -42,6 +42,11 @@ rstest_reuse = "0.7.0"
 [target.'cfg(all(not(target_os = "android"), target_arch = "x86_64"))'.dev-dependencies]
 mimalloc = { version = "0.1", default-features = false }
 
+# Match dev and test opt-levels so clippy, build, and test share one compiled
+# dependency graph instead of building dependencies twice per target.
+[profile.dev]
+opt-level = 1
+
 [profile.test]
 opt-level = 1
 
