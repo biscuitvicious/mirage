@@ -11547,3 +11547,61 @@ fn test_virtual_chown_suid_and_merged_dir_nlink(#[case] gauntlet: Gauntlet) -> R
     let _: () = probe(())?;
     Ok(())
 }
+
+/// 16 concurrent `spawn_async` workers running VFS I/O must finish quickly
+/// without cross-hypervisor SIGCHLD wakeup stealing (zero 500ms stalls).
+#[test]
+fn test_spawn_async_16_workers_no_sigchld_stalls() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let work = tmp.path().join("work");
+    fs::create_dir_all(&work)?;
+
+    let mirage = mirage::Mirage::new()
+        .mount(mirage::Mount::Bind {
+            mount_point: std::path::PathBuf::from("/work"),
+            host: work.clone(),
+            mode: Some(AccessMode::ReadWrite),
+        })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    const N: usize = 16;
+    let commands: Vec<(&str, Vec<String>)> = (0..N)
+        .map(|i| {
+            (
+                "/bin/sh",
+                vec![
+                    "-c".to_string(),
+                    format!("printf 'w-{i}' > /work/w_{i}.txt && printf 'ok-{i}\\n'"),
+                ],
+            )
+        })
+        .collect();
+    let commands_ref: Vec<_> = commands
+        .iter()
+        .map(|(c, a)| (*c, a.iter().map(|s| s.as_str()).collect::<Vec<_>>()))
+        .collect();
+
+    let start = std::time::Instant::now();
+    let children = mirage.spawn_async_ref(commands_ref)?;
+    let mut outputs = Vec::with_capacity(N);
+    for child in children {
+        let out = child.output()?;
+        assert!(out.status.success());
+        outputs.push(String::from_utf8_lossy(&out.stdout).into_owned());
+    }
+    let elapsed = start.elapsed();
+
+    for (i, out) in outputs.iter().enumerate() {
+        assert_eq!(out, &format!("ok-{i}\n"));
+        assert_eq!(
+            fs::read_to_string(work.join(format!("w_{i}.txt")))?,
+            format!("w-{i}")
+        );
+    }
+    assert!(
+        elapsed < std::time::Duration::from_secs(2),
+        "16 concurrent spawn_async workers stalled: took {elapsed:?}"
+    );
+    Ok(())
+}

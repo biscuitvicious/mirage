@@ -2012,8 +2012,8 @@ impl BootstrapInit {
                 stderr_ends.map(|(_, child)| child),
             ),
         ];
-        let mut has_file_actions = actions.iter().any(|a| !matches!(a, StdioAction::Inherit));
-        let scratch_dup_fds = if has_file_actions {
+        let has_stdio_actions = actions.iter().any(|a| !matches!(a, StdioAction::Inherit));
+        let scratch_dup_fds = if has_stdio_actions {
             resolve_stdio_action_conflicts(&mut actions)?
         } else {
             Vec::new()
@@ -2025,58 +2025,49 @@ impl BootstrapInit {
         let mut fa_buf = FileActionsBuf([0u8; 256]);
         let fa_ptr = fa_buf.0.as_mut_ptr() as *mut libc::c_void;
 
-        if has_file_actions {
-            let init_res = unsafe { posix_spawn_file_actions_init(fa_ptr) };
-            if init_res != 0 {
-                // Fall back to plain inheritance; close the pipes we created.
-                has_file_actions = false;
-                parent_pipes.close_all();
-                for fd in child_pipe_ends.drain(..) {
-                    unsafe { libc::close(fd) };
-                }
-            } else {
-                let add_dup2 =
-                    |actions: *mut libc::c_void, fd: libc::c_int, target: libc::c_int| {
-                        unsafe { posix_spawn_file_actions_adddup2(actions, fd, target) };
-                    };
-                let add_null =
-                    |actions: *mut libc::c_void, target: libc::c_int, flags: libc::c_int| {
-                        unsafe {
-                            posix_spawn_file_actions_addopen(
-                                actions,
-                                target,
-                                c"/dev/null".as_ptr(),
-                                flags,
-                                0,
-                            )
-                        };
-                    };
+        let init_res = unsafe { posix_spawn_file_actions_init(fa_ptr) };
+        if init_res != 0 {
+            parent_pipes.close_all();
+            for fd in child_pipe_ends.drain(..) {
+                unsafe { libc::close(fd) };
+            }
+            return Err(
+                anyhow!(Errno::from_raw(init_res)).context("posix_spawn_file_actions_init failed")
+            );
+        }
 
-                for action in actions {
-                    match action {
-                        StdioAction::Inherit => {}
-                        StdioAction::OpenNull { target, flags } => add_null(fa_ptr, target, flags),
-                        StdioAction::Dup2 { fd, target } => add_dup2(fa_ptr, fd, target),
-                    }
-                }
+        let add_dup2 = |actions: *mut libc::c_void, fd: libc::c_int, target: libc::c_int| {
+            unsafe { posix_spawn_file_actions_adddup2(actions, fd, target) };
+        };
+        let add_null = |actions: *mut libc::c_void, target: libc::c_int, flags: libc::c_int| {
+            unsafe {
+                posix_spawn_file_actions_addopen(actions, target, c"/dev/null".as_ptr(), flags, 0)
+            };
+        };
+
+        for action in actions {
+            match action {
+                StdioAction::Inherit => {}
+                StdioAction::OpenNull { target, flags } => add_null(fa_ptr, target, flags),
+                StdioAction::Dup2 { fd, target } => add_dup2(fa_ptr, fd, target),
             }
         }
 
-        let _spawn_guard = SPAWN_LOCK.lock().unwrap();
-
-        // Clear CLOEXEC on the bootstrap pipe/payload ends intended for this child.
+        // POSIX `posix_spawn_file_actions_adddup2(fa, fd, fd)` clears
+        // `FD_CLOEXEC` strictly inside the spawned child without ever clearing
+        // `FD_CLOEXEC` in the parent process — so concurrent unrelated
+        // `Command::new(...)` calls in the embedder can NEVER inherit Mirage's
+        // internal bootstrap or closure FDs.
         for &fd in &[
             write_error_fd.as_raw_fd(),
             sync_pipe_read.as_raw_fd(),
             payload_fd.as_raw_fd(),
         ] {
-            unsafe { libc::fcntl(fd, libc::F_SETFD, 0) };
+            add_dup2(fa_ptr, fd, fd);
         }
 
-        // Phase 12 + closure payload FDs: clear CLOEXEC on inherited fds and
-        // closure env/result fds only for this spawn (inside `SPAWN_LOCK`),
-        // then restore the original flags right after `posix_spawn`.
-        let mut restore_cloexec: Vec<(i32, i32)> = Vec::new();
+        let _spawn_guard = SPAWN_LOCK.lock().unwrap();
+
         let closure_fds = self
             .closure
             .as_ref()
@@ -2087,9 +2078,8 @@ impl BootstrapInit {
             // SAFETY: fcntl on an open or caller-supplied fd; a closed fd is
             // skipped (the closure's child-side validation surfaces it cleanly).
             let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
-            if flags >= 0 && flags & libc::FD_CLOEXEC != 0 {
-                unsafe { libc::fcntl(fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) };
-                restore_cloexec.push((fd, flags));
+            if flags >= 0 {
+                add_dup2(fa_ptr, fd, fd);
             }
         }
 
@@ -2098,29 +2088,14 @@ impl BootstrapInit {
             posix_spawn(
                 &mut child_pid,
                 c_exe.as_ptr(),
-                if has_file_actions {
-                    fa_ptr as *const libc::c_void
-                } else {
-                    std::ptr::null()
-                },
+                fa_ptr as *const libc::c_void,
                 std::ptr::null(),
                 argv.as_ptr() as *const *mut libc::c_char,
                 spawn_env_ptrs.as_ptr() as *const *mut libc::c_char,
             )
         };
 
-        if has_file_actions {
-            unsafe { posix_spawn_file_actions_destroy(fa_ptr) };
-        }
-
-        // Restore the inherited fds' CLOEXEC flags (the guest's copies were
-        // taken at exec; the parent's table is restored regardless of the
-        // spawn result).
-        for (fd, flags) in restore_cloexec {
-            // SAFETY: the fd was open at the clear; a concurrent close by the
-            // embedder is its own problem (EBADF is ignored).
-            unsafe { libc::fcntl(fd, libc::F_SETFD, flags) };
-        }
+        unsafe { posix_spawn_file_actions_destroy(fa_ptr) };
 
         // Close the parent's copies of the override FDs (deduplicated in case
         // two streams shared one FD) and pipe child ends now that posix_spawn

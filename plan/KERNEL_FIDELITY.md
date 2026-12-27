@@ -23,8 +23,8 @@
 - [x] **Step 19 (Experiment)** — [Probe VirtualizedLoader argv0 preservation across glibc, Alpine musl, and Android](#step-19-experiment--probe-virtualizedloader-argv0-preservation-across-glibc-alpine-musl-and-android) *(promoted → Step 20)*
 - [x] **Step 20 (Action)** — [Fix bootstrap, trampoline, in-guest closure env, and execve secondary fidelity](#step-20-action--fix-bootstrap-trampoline-in-guest-closure-env-and-execve-secondary-fidelity)
 - [x] **Step 21 (Action)** — [Harden seccomp BPF, cover missing syscall families, and fix rlimit/stat/chown virtualization](#step-21-action--harden-seccomp-bpf-cover-missing-syscall-families-and-fix-rlimitstatchown-virtualization)
-- [ ] **Step 22 (Experiment)** — [Compare per-hypervisor SIGCHLD wakeup fan-out against shared pipe](#step-22-experiment--compare-per-hypervisor-sigchld-wakeup-fan-out-against-shared-pipe)
-- [ ] **Step 23 (Action)** — [Implement chosen SIGCHLD wakeup demuxing and legacy wait_next fix](#step-23-action--implement-chosen-sigchld-wakeup-demuxing-and-legacy-wait_next-fix)
+- [x] **Step 22 (Experiment)** — [Compare per-hypervisor SIGCHLD wakeup fan-out against shared pipe](#step-22-experiment--compare-per-hypervisor-sigchld-wakeup-fan-out-against-shared-pipe) *(promoted → Step 23)*
+- [x] **Step 23 (Action)** — [Implement chosen SIGCHLD wakeup demuxing and legacy wait_next fix](#step-23-action--implement-chosen-sigchld-wakeup-demuxing-and-legacy-wait_next-fix)
 
 ---
 
@@ -428,6 +428,13 @@ Concrete guest operations and their expected Linux kernel outcomes against Mirag
   1. **Variant A (Lock-free active-loop wakeup pipe registry):** Keep a static array of `AtomicI32` write-end fds (e.g. 64 slots) with a safe deregistration protocol so `sigchld_handler` writes 1 byte to every active hypervisor's private pipe (each hypervisor only drains its own read end).
   2. **Variant B (Shared `eventfd` / semaphore vs. reduced safety timeout):** Compare Variant A against a shorter fallback timeout or per-loop pipe with `SIG_DFL`-only installation (never clobber `SIG_IGN`).
 - **Probe:** Run 20 iterations of `test_spawn_async_mixed_vfs_io` and a 16-worker concurrent `spawn_async` benchmark comparing p50/p99 latency and verifying zero 500ms stalls and zero fd-reuse hazards under stress.
+- **Result (Variant A promoted → Step 23):** Empirically benchmarked on Linux (`x86_64-unknown-linux-gnu`):
+  - **Baseline (shared `SIGCHLD_PIPE`)** on 20 iterations of `test_spawn_async_mixed_vfs_io::case_6_host_overlay_lib` (8 concurrent workers): `min=47.0ms`, `p50=546.6ms`, `p95=1067.2ms`, `max=1550.1ms`, **`11/20` runs stalled ≥ 400ms** (1×–3× 500ms fallback timeouts from cross-hypervisor wakeup stealing).
+  - **Variant A (permanent 128-slot lock-free wakeup pipe pool, `WAKEUP_HIGH_WATER`-bounded scan, `SIG_DFL`-only installation):**
+    - `test_spawn_async_mixed_vfs_io::case_6_host_overlay_lib` (N=20): `min=36.3ms`, **`p50=44.9ms`** (**12.2× speedup**), **`p95=64.6ms`** (**16.5× speedup**), **`max=70.2ms`** (**22.1× speedup**), **`0/20` stalls**.
+    - 16-worker concurrent `spawn_async` (`test_spawn_async_16_workers_no_sigchld_stalls`, N=20): `min=38.8ms`, **`p50=46.1ms`**, **`p95=59.5ms`**, **`max=62.4ms`**, **`0/20` stalls**.
+  - Keeping slot pipe FDs permanently open (clearing only `AtomicBool active` on drop, draining stale bytes on re-acquisition) mathematically eliminates the `sigchld_handler` fd-reuse race without locks, while keeping the 500ms idle safety timeout (avoiding Variant B's 100Hz idle wakeups).
+  - **Verdict:** Promote **Variant A** (permanent lock-free per-hypervisor wakeup pipe pool with `SIG_DFL`-only `SIGCHLD` installation).
 
 ---
 

@@ -188,12 +188,13 @@ pub struct Hypervisor {
     /// including forked tree children.
     root_by_stats: HashMap<SharedId, usize>,
     threads: HashMap<Pid, TracedThread>,
-    /// Read end of the process-global SIGCHLD wakeup pipe (a byte per
-    /// SIGCHLD, written by our handler): `poll` returns on every ptrace stop
-    /// and on exit. `None` when a SIGCHLD handler could not be installed
-    /// (the embedder already has one) — the legacy waitpid loop is used
-    /// then.
-    wake_read: Option<OwnedFd>,
+    /// Private SIGCHLD wakeup handle (a dedicated slot in the permanent
+    /// lock-free wakeup pipe pool poked by `sigchld_handler`). Each active
+    /// hypervisor drains only its own read end, eliminating cross-hypervisor
+    /// wakeup stealing and 500ms stalls. `None` when a SIGCHLD handler could
+    /// not be installed (the embedder set `SIG_IGN` or a custom handler) or
+    /// all pool slots are busy — the legacy waitpid loop is used then.
+    wake_read: Option<SigchldWakeup>,
     /// Loop control queue (pipe watching), for multiplexed children.
     ctrl_queue: Option<CtrlQueue>,
     /// Read end of the control wakeup pipe, polled alongside the SIGCHLD wake
@@ -682,11 +683,11 @@ impl Hypervisor {
             let ready = rc > 0;
 
             let mut idx = 0usize;
-            if self.wake_read.is_some() {
+            if let Some(wake) = &self.wake_read {
                 if ready
                     && pollfds[idx].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0
                 {
-                    drain_wake_pipe();
+                    wake.drain();
                 }
                 idx += 1;
             }
@@ -946,7 +947,7 @@ impl Hypervisor {
         pids
     }
 
-    fn wait_next(&self) -> Result<WaitStatus, nix::errno::Errno> {
+    fn wait_next(&mut self) -> Result<WaitStatus, nix::errno::Errno> {
         use nix::sys::wait::WaitPidFlag;
 
         if self.threads.len() == 1 {
@@ -965,14 +966,51 @@ impl Hypervisor {
             }
 
             let pids = self.collect_wait_pids();
+            let mut dead_pids = Vec::new();
             for pid in pids {
                 match linux::ptrace::waitpid(pid, Some(WaitPidFlag::WNOHANG | WaitPidFlag::__WALL))
                 {
                     Ok(WaitStatus::StillAlive) => continue,
-                    Ok(status) => return Ok(status),
-                    Err(nix::errno::Errno::ECHILD) => continue,
-                    Err(e) => return Err(e),
+                    Ok(status) => {
+                        for dead in dead_pids {
+                            self.threads.remove(&dead);
+                        }
+                        return Ok(status);
+                    }
+                    Err(nix::errno::Errno::ECHILD) => {
+                        // Only prune PIDs directly tracked in `self.threads`
+                        // (skipping synthetic TGID probes for live non-leader
+                        // threads whose leader already exited).
+                        if let Some(thread) = self.threads.get(&pid) {
+                            if thread.pid.as_raw() != thread.tgid {
+                                let tgid_pid = Pid::from_raw(thread.tgid);
+                                if let Ok(st) = linux::ptrace::waitpid(
+                                    tgid_pid,
+                                    Some(WaitPidFlag::WNOHANG | WaitPidFlag::__WALL),
+                                ) && !matches!(st, WaitStatus::StillAlive)
+                                {
+                                    for dead in dead_pids {
+                                        self.threads.remove(&dead);
+                                    }
+                                    return Ok(st);
+                                }
+                            }
+                            dead_pids.push(pid);
+                        }
+                    }
+                    Err(e) => {
+                        for dead in dead_pids {
+                            self.threads.remove(&dead);
+                        }
+                        return Err(e);
+                    }
                 }
+            }
+            for dead in dead_pids {
+                self.threads.remove(&dead);
+            }
+            if self.threads.is_empty() {
+                return Err(nix::errno::Errno::ECHILD);
             }
             std::thread::sleep(std::time::Duration::from_micros(200));
         }
@@ -1327,60 +1365,176 @@ impl Drop for Hypervisor {
     }
 }
 
-/// Process-global SIGCHLD wakeup (Phase 9): every ptrace stop or exit of a
-/// traced child delivers SIGCHLD to the tracer. Our handler writes one byte
-/// into a pipe; every multiplexed hypervisor loop polls the read end, so
-/// `poll(2)` returns exactly when a guest has something to reap. Only
-/// **tracked** pids are ever `waitpid`ed — never `waitpid(-1)` — so the
-/// embedder's own children (e.g. `std::process::Command` from other threads)
-/// are never stolen.
+/// Lock-free per-hypervisor SIGCHLD wakeup pool (Step 22/23 Variant A):
 ///
-/// Installed once, process-wide. If the embedder already installed its own
-/// SIGCHLD handler, we do **not** clobber it and `ensure_sigchld_wakeup`
-/// returns `None` (multiplexed loops then fall back to the waitpid sweep
-/// loop with a sleep wakeup).
-static SIGCHLD_PIPE: std::sync::OnceLock<(OwnedFd, OwnedFd)> = std::sync::OnceLock::new();
-static SIGCHLD_INSTALLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Every ptrace stop or exit of a traced child delivers `SIGCHLD` to the
+/// tracer. Instead of a single shared pipe (where concurrent hypervisors steal
+/// each other's wakeup bytes and stall on the 500ms fallback timeout), each
+/// active event-loop hypervisor claims a dedicated slot in a permanent pool of
+/// lazily allocated non-blocking pipes.
+///
+/// Safety against FD-reuse hazards:
+/// - Slot pipe FDs are **never closed** for the lifetime of the process.
+/// - Releasing a slot only clears `active = false` (`Ordering::Release`); if `sigchld_handler` is
+///   concurrently mid-write on that slot's `write_fd`, the write lands harmlessly in the permanent
+///   non-blocking pipe and the next owner drains stale bytes upon acquisition.
+/// - `sigchld_handler` scans only `0..WAKEUP_HIGH_WATER` using lock-free atomic loads and
+///   non-blocking `write(2)` (100% async-signal-safe).
+/// - `SIGCHLD` is installed **only** when the existing disposition is `SIG_DFL` — never clobbering
+///   an embedder's custom handler or `SIG_IGN` (POSIX auto-reap semantics).
+const MAX_WAKEUP_SLOTS: usize = 128;
 
-extern "C" fn sigchld_handler(_sig: libc::c_int) {
-    // Async-signal-safe: write(2) only. O_NONBLOCK + ignore EAGAIN/errors.
-    if let Some((_, write)) = SIGCHLD_PIPE.get() {
-        let byte = 1u8;
-        unsafe {
-            libc::write(
-                write.as_raw_fd(),
-                &byte as *const u8 as *const libc::c_void,
-                1,
-            );
+struct WakeupSlot {
+    active: std::sync::atomic::AtomicBool,
+    read_fd: std::sync::atomic::AtomicI32,
+    write_fd: std::sync::atomic::AtomicI32,
+}
+
+impl WakeupSlot {
+    const fn new() -> Self {
+        Self {
+            active: std::sync::atomic::AtomicBool::new(false),
+            read_fd: std::sync::atomic::AtomicI32::new(-1),
+            write_fd: std::sync::atomic::AtomicI32::new(-1),
         }
     }
 }
 
-/// Create the wakeup pipe and install the handler exactly once; returns a
-/// pollable read end for one hypervisor loop (or `None` if the handler could
-/// not be installed).
-fn ensure_sigchld_wakeup() -> Option<OwnedFd> {
+static WAKEUP_SLOTS: [WakeupSlot; MAX_WAKEUP_SLOTS] =
+    [const { WakeupSlot::new() }; MAX_WAKEUP_SLOTS];
+static WAKEUP_HIGH_WATER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static SIGCHLD_INSTALLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[derive(Debug)]
+enum SigchldWakeup {
+    Slot {
+        slot: usize,
+        read_fd: RawFd,
+    },
+    #[cfg(test)]
+    Owned(OwnedFd),
+}
+
+impl SigchldWakeup {
+    fn as_raw_fd(&self) -> RawFd {
+        match self {
+            SigchldWakeup::Slot { read_fd, .. } => *read_fd,
+            #[cfg(test)]
+            SigchldWakeup::Owned(fd) => fd.as_raw_fd(),
+        }
+    }
+
+    fn drain(&self) {
+        drain_fd(self.as_raw_fd());
+    }
+}
+
+impl Drop for SigchldWakeup {
+    fn drop(&mut self) {
+        match *self {
+            SigchldWakeup::Slot { slot, .. } => {
+                WAKEUP_SLOTS[slot]
+                    .active
+                    .store(false, std::sync::atomic::Ordering::Release);
+            }
+            #[cfg(test)]
+            SigchldWakeup::Owned(_) => {}
+        }
+    }
+}
+
+fn drain_fd(fd: RawFd) {
+    let mut buf = [0u8; 64];
+    loop {
+        let n = unsafe { libc::read(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
+        if n > 0 {
+            continue;
+        }
+        if n < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+            continue;
+        }
+        break;
+    }
+}
+
+/// Async-signal-safe fan-out: write one byte to every active hypervisor's
+/// private wakeup pipe.
+fn notify_sigchld_waiters() {
+    use std::sync::atomic::Ordering;
+    let limit = WAKEUP_HIGH_WATER
+        .load(Ordering::Acquire)
+        .min(MAX_WAKEUP_SLOTS);
+    let byte = 1u8;
+    for slot in &WAKEUP_SLOTS[..limit] {
+        if slot.active.load(Ordering::Acquire) {
+            let fd = slot.write_fd.load(Ordering::Acquire);
+            if fd >= 0 {
+                unsafe {
+                    libc::write(fd, &byte as *const u8 as *const libc::c_void, 1);
+                }
+            }
+        }
+    }
+}
+
+extern "C" fn sigchld_handler(_sig: libc::c_int) {
+    // Async-signal-safe: atomic loads + non-blocking write(2) only.
+    notify_sigchld_waiters();
+}
+
+/// Returns `true` iff the existing `SIGCHLD` disposition may be replaced with
+/// Mirage's wakeup handler. Only `SIG_DFL` is replaceable: replacing `SIG_IGN`
+/// would break POSIX child auto-reaping for the embedder, and replacing a
+/// custom handler would break the embedder's own signal handling.
+fn sigchld_disposition_is_replaceable(sa_sigaction: usize) -> bool {
+    sa_sigaction == libc::SIG_DFL
+}
+
+/// Acquire a private slot from `WAKEUP_SLOTS`, lazily allocating its permanent
+/// pipe pair on first use and draining any stale bytes.
+fn acquire_wakeup_slot() -> Option<SigchldWakeup> {
+    use std::sync::atomic::Ordering;
+    for (idx, slot) in WAKEUP_SLOTS.iter().enumerate() {
+        if slot
+            .active
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            continue;
+        }
+        let mut read_fd = slot.read_fd.load(Ordering::Acquire);
+        if read_fd < 0 {
+            let mut fds = [0; 2];
+            if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) } != 0 {
+                slot.active.store(false, Ordering::Release);
+                return None;
+            }
+            read_fd = fds[0];
+            slot.read_fd.store(read_fd, Ordering::Release);
+            slot.write_fd.store(fds[1], Ordering::Release);
+        }
+        WAKEUP_HIGH_WATER.fetch_max(idx + 1, Ordering::AcqRel);
+        drain_fd(read_fd);
+        return Some(SigchldWakeup::Slot { slot: idx, read_fd });
+    }
+    None
+}
+
+/// Install the SIGCHLD handler exactly once (if `SIGCHLD` is `SIG_DFL`) and
+/// acquire a private wakeup slot for one hypervisor loop (or `None` if the
+/// embedder set `SIG_IGN` / a custom handler or all slots are in use).
+fn ensure_sigchld_wakeup() -> Option<SigchldWakeup> {
     use std::sync::Once;
     static INIT: Once = Once::new();
     INIT.call_once(|| {
-        let mut fds = [0; 2];
-        if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) } != 0 {
-            return;
-        }
-        // SAFETY: fresh fds from pipe2, exclusively ours.
-        let read = unsafe { OwnedFd::from_raw_fd(fds[0]) };
-        let write = unsafe { OwnedFd::from_raw_fd(fds[1]) };
-        let _ = SIGCHLD_PIPE.set((read, write));
-
-        // Only replace SIG_DFL/SIG_IGN — never a custom handler.
+        // Only replace SIG_DFL — never SIG_IGN or a custom handler.
         // SAFETY: sigaction queries; structs are zeroed/valid.
         let mut old: libc::sigaction = unsafe { std::mem::zeroed() };
-        let installed = unsafe {
+        let replaceable = unsafe {
             libc::sigaction(libc::SIGCHLD, std::ptr::null(), &mut old) == 0
-                && (old.sa_sigaction as usize == libc::SIG_DFL
-                    || old.sa_sigaction as usize == libc::SIG_IGN)
+                && sigchld_disposition_is_replaceable(old.sa_sigaction)
         };
-        if installed {
+        if replaceable {
             let mut act: libc::sigaction = unsafe { std::mem::zeroed() };
             act.sa_sigaction = sigchld_handler as extern "C" fn(libc::c_int) as usize;
             act.sa_flags = libc::SA_RESTART;
@@ -1392,39 +1546,9 @@ fn ensure_sigchld_wakeup() -> Option<OwnedFd> {
         }
     });
     if SIGCHLD_INSTALLED.load(std::sync::atomic::Ordering::Acquire) {
-        let (read, _) = SIGCHLD_PIPE.get()?;
-        // Dup for this loop's ownership.
-        let dup = unsafe { libc::fcntl(read.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
-        if dup < 0 {
-            return None;
-        }
-        // SAFETY: fresh fd from fcntl.
-        Some(unsafe { OwnedFd::from_raw_fd(dup) })
+        acquire_wakeup_slot()
     } else {
         None
-    }
-}
-
-/// Drain the process-global wakeup pipe so POLLIN clears (level-triggered).
-fn drain_wake_pipe() {
-    if let Some((read, _)) = SIGCHLD_PIPE.get() {
-        let mut buf = [0u8; 64];
-        loop {
-            let n = unsafe {
-                libc::read(
-                    read.as_raw_fd(),
-                    buf.as_mut_ptr() as *mut libc::c_void,
-                    buf.len(),
-                )
-            };
-            if n > 0 {
-                continue;
-            }
-            if n < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
-                continue;
-            }
-            break;
-        }
     }
 }
 
@@ -1482,7 +1606,7 @@ mod tests {
             root_index: HashMap::new(),
             root_by_stats: HashMap::new(),
             threads: HashMap::new(),
-            wake_read: Some(read),
+            wake_read: Some(SigchldWakeup::Owned(read)),
             ctrl_queue: None,
             ctrl_wake: None,
             ctrl_closed: true,
@@ -1799,6 +1923,100 @@ mod tests {
         assert!(
             !vfs.is_virtualized(&outside),
             "/tmp/foo is NOT in mount stack"
+        );
+    }
+
+    #[test]
+    fn test_sigchld_disposition_never_clobbers_sig_ign() {
+        assert!(sigchld_disposition_is_replaceable(libc::SIG_DFL));
+        assert!(!sigchld_disposition_is_replaceable(libc::SIG_IGN));
+        assert!(!sigchld_disposition_is_replaceable(
+            sigchld_handler as extern "C" fn(libc::c_int) as usize
+        ));
+    }
+
+    #[test]
+    fn test_sigchld_wakeup_isolated_slots_and_reclaim() {
+        let a = acquire_wakeup_slot().expect("slot a");
+        let b = acquire_wakeup_slot().expect("slot b");
+        assert_ne!(
+            a.as_raw_fd(),
+            b.as_raw_fd(),
+            "concurrent hypervisors must receive distinct wakeup pipes"
+        );
+
+        notify_sigchld_waiters();
+
+        // Draining `a` must NOT steal `b`'s wakeup byte!
+        a.drain();
+        let mut pfd_b = libc::pollfd {
+            fd: b.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        assert_eq!(
+            unsafe { libc::poll(&mut pfd_b, 1, 0) },
+            1,
+            "draining slot a must leave slot b readable"
+        );
+        b.drain();
+
+        // Dropping `a` releases its slot without closing the underlying fd,
+        // and re-acquiring reuses an open slot with a clean (drained) pipe.
+        let a_fd = a.as_raw_fd();
+        drop(a);
+        assert!(
+            unsafe { libc::fcntl(a_fd, libc::F_GETFD) } >= 0,
+            "slot pipe fd must remain permanently open to prevent fd-reuse races"
+        );
+        let c = acquire_wakeup_slot().expect("slot c");
+        assert_ne!(c.as_raw_fd(), b.as_raw_fd());
+        drop(b);
+        drop(c);
+    }
+
+    #[test]
+    fn test_wait_next_prunes_dead_echild_pids_without_livelock() {
+        use crate::tracee::thread::TraceeThread;
+        let vfs = Shared::new(VFS::default());
+        let stats = Shared::new(ProgramStats::default());
+        let id = IdentityConfig::from_host();
+
+        // Two nonexistent PIDs in `self.threads`: `wait_next()` must prune
+        // both on ECHILD and immediately return Err(ECHILD) instead of looping.
+        let pid1 = Pid::from_raw(1_999_991);
+        let pid2 = Pid::from_raw(1_999_992);
+        let mut threads = HashMap::new();
+        threads.insert(
+            pid1,
+            TracedThread::new(TraceeThread::new(pid1), vfs.clone(), stats.clone(), &id),
+        );
+        threads.insert(
+            pid2,
+            TracedThread::new(TraceeThread::new(pid2), vfs, stats, &id),
+        );
+
+        let mut hyp = Hypervisor {
+            roots: Vec::new(),
+            root_index: HashMap::new(),
+            root_by_stats: HashMap::new(),
+            threads,
+            wake_read: None,
+            ctrl_queue: None,
+            ctrl_wake: None,
+            ctrl_closed: true,
+            pipes: HashMap::new(),
+            scratch_held_threads: Vec::new(),
+        };
+
+        let start = Instant::now();
+        let res = hyp.wait_next();
+        assert_eq!(res, Err(nix::errno::Errno::ECHILD));
+        assert!(hyp.threads.is_empty());
+        assert!(
+            start.elapsed() < std::time::Duration::from_millis(50),
+            "wait_next must exit immediately on ECHILD, took {:?}",
+            start.elapsed()
         );
     }
 }
