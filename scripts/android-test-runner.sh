@@ -2,7 +2,7 @@
 # Android Test Runner — Cargo custom runner for remote or local e2e testing.
 #
 # Usage (called by Cargo):
-#   android-test-runner <test-binary> [test-args...]
+#   android-test-runner.sh <test-binary> [test-args...]
 #
 # Strategy: copy artifacts to the adb host, then run them via adb. The adb
 # host is localhost by default; set MIRAGE_REMOTE_HOST to an SSH host running

@@ -79,7 +79,7 @@ Unit tests are inline `#[cfg(test)] mod tests` in the same file as the code they
    Gauntlet harness and rstest. Each feature gets a dedicated test file or set of tests.
    Model new files on `tests/e2e_gauntlet.rs`.
 3. **Gauntlet suite** (1470+ tests, cross-compiled targets) — regression suite that
-   must stay green across all refactors. Run via `./scripts/check-all-the-things --pre-commit`.
+   must stay green across all refactors. Run via `./scripts/check.sh --pre-commit`.
 
 ### Shared Test Infrastructure
 

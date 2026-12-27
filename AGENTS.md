@@ -171,11 +171,11 @@ Every modification, bug fix, or feature must expand the automated test suite und
 
 ## Build & Test
 
-See [DEV_WORKFLOW.md](DEV_WORKFLOW.md) for `scripts/check-all-the-things` flags, manual test commands, and the Android e2e testing guide.
+See [DEV_WORKFLOW.md](DEV_WORKFLOW.md) for `scripts/check.sh` flags, manual test commands, and the Android e2e testing guide.
 
 ```bash
-./scripts/check-all-the-things              # fast: fmt + check + build + unit tests
-./scripts/check-all-the-things --pre-commit # thorough: + clippy + integration tests
+./scripts/check.sh              # fast: fmt + check + build + unit tests
+./scripts/check.sh --pre-commit # thorough: + clippy + integration tests
 cargo test test_cow_workflow -- --nocapture # single test
 
 cargo +nightly fmt --all -- --check
@@ -184,9 +184,9 @@ cargo +nightly fmt --all -- --check
 ### Standard Development Workflow
 
 1. **Failing tests**: Author the reproducing/specification E2E test plus any complementary unit tests for uncovered branches, and confirm they fail for the expected reason.
-2. **Implementation**: Make the minimal, correct, well-designed changes that maintain and/or improve the existing design; iterate quickly using `./scripts/check-all-the-things` for fast validation feedback.
+2. **Implementation**: Make the minimal, correct, well-designed changes that maintain and/or improve the existing design; iterate quickly using `./scripts/check.sh` for fast validation feedback.
 3. **Review, cleanup & coverage sweep**: When finished with a task, perform a code review and cleanup sweep of the entire change set, perform any refactorings motivated by the changes so code quality does not deteriorate, sync the nearest `AGENTS.md`, and add any missing branch tests.
-4. **Pre-commit verification gate**: Run `./scripts/check-all-the-things --pre-commit` (zero warnings across all targets). Prefer not to mask or pipe validation script output into `head`/`tail`/etc. — the scripts are written to be low-output, high signal.
+4. **Pre-commit verification gate**: Run `./scripts/check.sh --pre-commit` (zero warnings across all targets). Prefer not to mask or pipe validation script output into `head`/`tail`/etc. — the scripts are written to be low-output, high signal.
 5. **Sign-off**: Present the change summary and verification results, and pause for review before committing (never commit without explicit instruction).
 
 CI: clippy/fmt across 4 targets. Unit tests on x86_64-gnu, x86_64-musl, aarch64-musl (QEMU). Android compiles only.

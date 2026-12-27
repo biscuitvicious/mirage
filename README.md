@@ -290,14 +290,14 @@ Linker configuration is in `.cargo/config.toml`.
 
 ```bash
 # Fast: fmt + check + build + unit tests
-./scripts/check-all-the-things
+./scripts/check.sh
 
 # Thorough: + clippy + integration tests (before commit)
-./scripts/check-all-the-things --pre-commit
+./scripts/check.sh --pre-commit
 
 # Android e2e against every connected device, all architectures in parallel
 # (skips gracefully when no device/adb is present)
-scripts/android-test-all
+scripts/android-test-all.sh
 
 
 # Quick unit tests only

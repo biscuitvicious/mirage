@@ -25,7 +25,7 @@ Step checkboxes use three states:
 #### Checkoff & signoff discipline (Actions)
 
 - An Action step is marked `[x]` **only after review, just before committing** (per the repository's commit policy in [`AGENTS.md`](../AGENTS.md)). Normally that review is the human's review of the change and its test results.
-- If the user has instructed the agent to commit automatically, the agent may mark the Action `[x]` after completing its own code-review sweep and verifying `./scripts/check-all-the-things --pre-commit` passes cleanly.
+- If the user has instructed the agent to commit automatically, the agent may mark the Action `[x]` after completing its own code-review sweep and verifying `./scripts/check.sh --pre-commit` passes cleanly.
 - Even when explicitly asked to auto-commit, the agent must **highlight anything suspicious and pause for review** rather than commit a questionable change. Questionable changes always require human review and signoff.
 - While work is underway (implemented but not yet reviewed/committed), the step keeps the `- [·]` marker.
 
@@ -46,12 +46,12 @@ Each step has a dedicated heading matching its anchor in **Roadmap & Status**. P
 #### Actions (High Confidence — Committed Deliverables)
 - Concrete engineering tasks whose design and expected outcome are already established.
 - Specify the affected modules/files, the exact data structures, algorithms, or invariants to implement, and any non-obvious constraints.
-- **Implied checks**: Every Action implicitly carries full repository verification — test-first (failing tests verified red for the expected reason before fixing) unit and Gauntlet E2E tests, AGENTS.md sync for touched subsystems, and `./scripts/check-all-the-things --pre-commit`. Do not spell out boilerplate check steps in the plan; record only the check outcome (e.g., affected targets, unexpected findings) once executed.
+- **Implied checks**: Every Action implicitly carries full repository verification — test-first (failing tests verified red for the expected reason before fixing) unit and Gauntlet E2E tests, AGENTS.md sync for touched subsystems, and `./scripts/check.sh --pre-commit`. Do not spell out boilerplate check steps in the plan; record only the check outcome (e.g., affected targets, unexpected findings) once executed.
 - Actions may motivate plan updates if a check reveals a surprise, though this is not expected.
 
 #### Experiments (Varying Confidence — Empirical Probes)
 - Exploratory probes for ideas, performance optimizations, or structural hypotheses that need empirical validation before earning production code.
-- **Strip implementation chaff**: Do *not* specify helper names, struct layouts, or line-by-line blueprints inside an Experiment, and do *not* run full verification ceremony (`./scripts/check-all-the-things --pre-commit`, exhaustive unit tests, formatting) during probes. Keep Experiments lean with four fields:
+- **Strip implementation chaff**: Do *not* specify helper names, struct layouts, or line-by-line blueprints inside an Experiment, and do *not* run full verification ceremony (`./scripts/check.sh --pre-commit`, exhaustive unit tests, formatting) during probes. Keep Experiments lean with four fields:
   1. **Hypothesis**: 1–2 sentences stating the mechanism and expected effect.
   2. **Falsifier**: The concrete failure mode or regression that would disprove or reshape the idea.
   3. **Competing Variants**: 2–3 contrasting mechanisms to pit head-to-head on the same benchmark or test matrix (avoid testing a single pre-baked heuristic in isolation).

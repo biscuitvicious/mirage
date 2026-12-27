@@ -3,7 +3,7 @@
 > Common tasks and test procedures. For code conventions see
 > [DEV_GUIDELINES.md](DEV_GUIDELINES.md).
 
-## scripts/check-all-the-things
+## scripts/check.sh
 
 The main CI script. Run without arguments during active coding; use `--pre-commit`
 for a thorough pass before committing.
@@ -23,13 +23,13 @@ for a thorough pass before committing.
 
 ```bash
 # Fast loop for active coding / review
-./scripts/check-all-the-things
+./scripts/check.sh
 
 # Thorough pass before commit
-./scripts/check-all-the-things --pre-commit
+./scripts/check.sh --pre-commit
 
 # Lint/format only
-./scripts/check-all-the-things --no-build
+./scripts/check.sh --no-build
 
 # Quick unit tests
 cargo test --workspace --lib
@@ -54,15 +54,15 @@ aarch64-musl (QEMU). Android compiles only.
 Runs tests via SSH → adb. Pipeline: local build → `scp` to remote → `adb push`
 to device → run → `adb pull` logs → `scp` back.
 
-The runner (`scripts/android-test-runner`) auto-detects **all** online devices
+The runner (`scripts/android-test-runner.sh`) auto-detects **all** online devices
 whose ABI matches the target arch and runs them **in parallel**, failing if any
 device fails. `MIRAGE_REMOTE_HOST` (SSH target running adb) is optional —
 unset means localhost. `MIRAGE_DEVICE_SERIAL` is only needed to pin a single
 device when several match (e.g. two x86_64 emulators).
 
-`scripts/android-test-all` runs the e2e suite for **every** architecture in
+`scripts/android-test-all.sh` runs the e2e suite for **every** architecture in
 parallel (x86_64 + aarch64), each fanning out to its matching devices. It is
-wired into `scripts/check-all-the-things --pre-commit` as the final step, and
+wired into `scripts/check.sh --pre-commit` as the final step, and
 skips gracefully (exit 0) when `adb` is missing or no device matches.
 
 ### Commands
@@ -74,7 +74,7 @@ MIRAGE_REMOTE_HOST=<adb-host> MIRAGE_DEVICE_SERIAL=192.0.2.1:5555 \
   --target aarch64-linux-android
 
 # Full dual-arch suite against every connected device
-scripts/android-test-all
+scripts/android-test-all.sh
 
 # Local emulator only (both x86_64 AVDs, in parallel)
 cargo test --test e2e_gauntlet --target x86_64-linux-android

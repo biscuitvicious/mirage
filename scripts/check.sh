@@ -216,7 +216,7 @@ fi
 if [[ "$pre_commit" == "true" ]]; then
     echo
     echo "-----{ ANDROID E2E (CONNECTED DEVICES, PARALLEL DUAL-ARCH) }-----"
-    scripts/android-test-all
+    scripts/android-test-all.sh
 fi
 
 

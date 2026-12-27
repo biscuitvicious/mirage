@@ -3,7 +3,7 @@
 # Android device of every supported architecture, in parallel.
 #
 # One cargo invocation per architecture; each invocation fans out to all
-# online devices whose ABI matches that target (see android-test-runner).
+# online devices whose ABI matches that target (see android-test-runner.sh).
 # This covers an x86_64 emulator + an arm64 physical device connected at the
 # same time: the x86_64 suite runs on the emulator(s) while the aarch64
 # suite runs on the phone(s).
@@ -12,10 +12,10 @@
 # Set MIRAGE_DEVICE_SERIAL to force both architectures onto one device.
 #
 # Usage:
-#   android-test-all [cargo-test-args...]
+#   android-test-all.sh [cargo-test-args...]
 #
 # Example:
-#   scripts/android-test-all --test e2e_gauntlet test_close_range
+#   scripts/android-test-all.sh --test e2e_gauntlet test_close_range
 #
 # Environment variables:
 #   MIRAGE_REMOTE_HOST        SSH host running adb (default: localhost)
