@@ -158,7 +158,7 @@ Every modification, bug fix, or feature must expand the automated test suite und
 1. **Primary reproducing / specification E2E test**:
    - For end-to-end features, syscall/VFS/CoW behaviors, hypervisor lifecycle changes, or defect reproductions, author a realistic integration test in `tests/e2e_*.rs` using Gauntlet (`gauntlet_test`, `scout`, or in-guest closures) so the full tracer is exercised across mount modes, library/binary backends, Alpine, and seccomp-on/off variants.
 2. **Complementary unit tests for remaining branches**:
-   - Author inline `#[cfg(test)] mod tests` unit tests *strictly to cover code branches, match arms, and boundary edge cases* that are not naturally exercised by the E2E integration test (e.g. isolated error paths, internal state-machine transitions, boundary clamping, malformed inputs).
+   - Author inline `#[cfg(test)] mod tests` unit tests (split to `x/tests.rs` once > ~400 lines, per [DEV_GUIDELINES.md](DEV_GUIDELINES.md)) *strictly to cover code branches, match arms, and boundary edge cases* that are not naturally exercised by the E2E integration test (e.g. isolated error paths, internal state-machine transitions, boundary clamping, malformed inputs).
    - Avoid duplicate unit tests that merely re-assert behaviors already thoroughly guarded by the E2E integration test.
 3. **Confirm initial failure**:
    - Run the new test(s) before changing production code and verify that the failure mode accurately identifies the missing capability or defect (failing for the expected reason, not an unrelated harness or setup issue).

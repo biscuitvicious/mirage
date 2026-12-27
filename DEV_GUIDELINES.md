@@ -16,6 +16,8 @@
 
 **Module layout:** Prefer the Rust 2018+ `foo.rs` + `foo/` layout over `foo/mod.rs` for all production modules. Never add new `mod.rs` files in production crates.
 
+**Test module layout:** Keep small module unit tests inline (`#[cfg(test)] mod tests { ... }`) in the module under test, up to around 400 lines. Once a module's unit tests exceed ~400 lines, split **all** unit tests for `x.rs` out into `x/tests.rs` (or `src/tests.rs` for crate roots `lib.rs`/`main.rs`) via `#[cfg(test)] mod tests;`. Never use `tests/mod.rs` — when a split test suite needs submodules, place them under `x/tests/` with `x/tests.rs` as the entry point.
+
 **Error handling:** Use `Result` + `?`, avoid `panic`.
 - Tracer: `anyhow::Result` + `.with_context()`.
 - VFS: `io::Result`.
@@ -32,7 +34,7 @@
 
 **Emojis:** OK in comments/debug/tests. Never in user-facing messages.
 
-**Tests:** Inline `#[cfg(test)] mod tests` for unit. E2E in `tests/e2e_*.rs` via rstest + gauntlet.
+**Tests:** Inline `#[cfg(test)] mod tests` for small unit suites (up to ~400 lines), or `x/tests.rs` when larger. E2E in `tests/e2e_*.rs` via rstest + gauntlet.
 
 ### Design Preferences
 
@@ -71,11 +73,11 @@ and Android e2e testing guide.
 ### Coverage Requirements
 
 **The primary E2E integration test and complementary unit tests combined must achieve 100% branch coverage across all new and altered code paths** (see [AGENTS.md](AGENTS.md) for the test-first dual-tier methodology).
-Unit tests are inline `#[cfg(test)] mod tests` in the same file as the code they test, written specifically to cover branches, match arms, early returns, and error paths not already exercised by the E2E integration test — avoiding duplicate unit tests that merely re-assert behaviors thoroughly guarded by E2E tests. Tools like `cargo tarpaulin` or `llvm-cov` can be run to verify before marking a phase complete.
+Unit tests live in `#[cfg(test)] mod tests` (inline up to ~400 lines, or split out to `x/tests.rs` once larger), written specifically to cover branches, match arms, early returns, and error paths not already exercised by the E2E integration test — avoiding duplicate unit tests that merely re-assert behaviors thoroughly guarded by E2E tests. Tools like `cargo tarpaulin` or `llvm-cov` can be run to verify before marking a phase complete.
 
 ### Test Pyramid
 
-1. **Unit tests** (inline, in-source) — cover every branch of functions, struct methods,
+1. **Unit tests** (inline up to ~400 lines, or `x/tests.rs` when larger) — cover every branch of functions, struct methods,
    and type conversions. Fast, no external dependencies.
 2. **Integration tests** (in `tests/e2e_*.rs`) — cover feature-level workflows via
    Gauntlet harness and rstest. Each feature gets a dedicated test file or set of tests.

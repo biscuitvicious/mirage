@@ -14,7 +14,8 @@ vfs/
 ├── ops.rs             # VFS operations (CoW copy-up, rename, rmdir_virtual, commit)
 ├── readdir.rs         # Virtual directory reading, session tracking, inode remapping
 ├── cache.rs           # Resolution LRU cache and fingerprinting
-└── tests/             # Comprehensive unit and integration test suites
+├── tests.rs           # VFS unit test suite entry point (incl. overlay name encoding tests)
+└── tests/             # Submodules for VFS unit and integration test suites
     ├── assault.rs     # Extreme path, depth, shadowing, and stress tests
     ├── general.rs     # Core VFS operation tests
     ├── idempotency.rs # Stat and path resolution idempotency tests
