@@ -4,7 +4,7 @@
 //   not dictate handler behavior.
 // - Program behavior is identical with or without the BPF filter. If the filter is removed, every
 //   syscall triggers a ptrace stop and the handler processes them exactly as before (including
-//   SECCOMP_ENOSYS_SYSCALLS and SECCOMP_EPERM_SYSCALLS enforced in handle/mod.rs).
+//   SECCOMP_ENOSYS_SYSCALLS and SECCOMP_EPERM_SYSCALLS enforced in handle.rs).
 // - Trust but verify. Handlers never rely on filtering for correctness. If fcntl reaches the
 //   handler, it still checks the command argument.
 // - No BPF-sourced flags. All six syscall arguments are already available from
@@ -90,7 +90,7 @@ const fn ld_abs(offset: u32) -> sock_filter {
 }
 
 /// Syscalls rejected with `ENOSYS` (in BPF when seccomp is enabled, and in
-/// `handle/mod.rs` when seccomp is disabled) because they execute host-kernel
+/// `handle.rs` when seccomp is disabled) because they execute host-kernel
 /// filesystem operations outside ptrace interception or enforce host-path LSM
 /// rules against virtualized paths.
 pub const SECCOMP_ENOSYS_SYSCALLS: &[Sysnr] = &[
@@ -101,7 +101,7 @@ pub const SECCOMP_ENOSYS_SYSCALLS: &[Sysnr] = &[
 ];
 
 /// Syscalls rejected with `EPERM` (in BPF when seccomp is enabled, and in
-/// `handle/mod.rs` when seccomp is disabled) to prevent host mount, namespace,
+/// `handle.rs` when seccomp is disabled) to prevent host mount, namespace,
 /// or file-handle escapes outside the virtual filesystem.
 pub const SECCOMP_EPERM_SYSCALLS: &[Sysnr] = &[
     Sysnr::mount,

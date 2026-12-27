@@ -14,6 +14,8 @@
 
 **Method ordering:** Most public at the top, most private at the bottom.
 
+**Module layout:** Prefer the Rust 2018+ `foo.rs` + `foo/` layout over `foo/mod.rs` for all production modules. Never add new `mod.rs` files in production crates.
+
 **Error handling:** Use `Result` + `?`, avoid `panic`.
 - Tracer: `anyhow::Result` + `.with_context()`.
 - VFS: `io::Result`.
@@ -40,7 +42,7 @@
 
 - **One module per domain** in `handle/`. Group related syscalls.
 - **Handlers are free functions** taking `&mut TracedThread`.
-- **Dispatcher** in `handle/mod.rs`: `match syscall.no { ... }`. Syscall nr not rechecked in handlers.
+- **Dispatcher** in `handle.rs`: `match syscall.no { ... }`. Syscall nr not rechecked in handlers.
 - **Pre-resolve** handlers go before path/FD resolution; **post-resolve** after.
 - **Helpers** (`resolve_guest_path`, `allocate_scratch_memory`) stay on `TracedThread`.
 

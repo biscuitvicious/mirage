@@ -5,8 +5,8 @@
 ## Structure
 
 ```
+vfs.rs                 # VFS struct entrypoint, FsOp, VfsMutation, ResolutionResult
 vfs/
-├── mod.rs             # VFS struct entrypoint, FsOp, VfsMutation, ResolutionResult
 ├── mount.rs           # Mount enum (Identity, Bind, Overlay), AnchoredPath, MountStack, OverlayLayer, AccessMode, ResolvedLayer
 ├── filesystem.rs      # Filesystem trait, concrete backends (IdentityFilesystem, BindFilesystem, OverlayFilesystem, EmptyFilesystem)
 ├── resolve.rs         # Path resolution logic, symlink traversal, lower/upper layer matching
@@ -29,7 +29,7 @@ vfs/
 
 | Type | File | Role |
 |------|------|------|
-| `VFS` | `mod.rs` | Main VFS container. Holds `mount_stack: MountStack`, resolution cache, and readdir sessions. |
+| `VFS` | `vfs.rs` | Main VFS container. Holds `mount_stack: MountStack`, resolution cache, and readdir sessions. |
 | `MountStack` | `mount.rs` | Encapsulates `Vec<Mount>` and `ancestors: HashSet<PathBuf>`. Implements `push_last`, `remove_last`, `find_mount`, and ancestor caching. |
 | `Mount` | `mount.rs` | Enum representing a mount specification (`Identity`, `Bind`, `Overlay`). Used for CLI parsing, round-trip serialization, and as the `origin` embedded in each `Filesystem`. |
 | `AnchoredPath` | `mount.rs` | A host `PathBuf` paired with an optional `Arc<fs::File>` anchor for TOCTOU protection. Implements `Deref<Target=Path>`. |
@@ -41,8 +41,8 @@ vfs/
 | `BindFilesystem` | `filesystem.rs` | Wraps a `Mount::Bind` origin. Maps guest prefix to a different host prefix. |
 | `OverlayFilesystem` | `filesystem.rs` | Wraps a `Mount::Overlay` origin. Multi-layer CoW stack using `OverlayLayerKind` natively. |
 | `EmptyFilesystem` | `filesystem.rs` | Programmatically constructed; no `Mount` origin. Presents an empty read-only directory. `origin()` returns `None`. |
-| `ResolutionResult` | `mod.rs` | Resolved host path, planned mutations, and virtual flags returned by `vfs.resolve()`. |
-| `VfsMutation` | `mod.rs` | Planned host filesystem modifications (`CopyUp`, `CreateDir`, `RemoveWhiteout`). |
+| `ResolutionResult` | `vfs.rs` | Resolved host path, planned mutations, and virtual flags returned by `vfs.resolve()`. |
+| `VfsMutation` | `vfs.rs` | Planned host filesystem modifications (`CopyUp`, `CreateDir`, `RemoveWhiteout`). |
 
 ## Mount vs Filesystem
 

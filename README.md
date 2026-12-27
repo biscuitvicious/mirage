@@ -160,8 +160,8 @@ tests/
 | `ProcessEnvironment` | `tracer/process_env.rs` | Per-process shared state: CWD, FD table, scratch memory area. |
 | `WorkState` | `tracer/work_state.rs` | Per-thread transient state: tracked rewrites, pending mmap injections, signals. |
 | `TraceeThread` | `tracee/thread.rs` | Low-level: pid, register access, memory read/write. |
-| `VFS` | `tracer/vfs/mod.rs` | Mount stack (`Vec<MountEntry>`), path resolution, CoW. |
-| `MountEntry` | `tracer/vfs/mod.rs` | Wraps `mount: Mount` (enum carrying `Identity`, `Bind`, or `Overlay`). Anchor protection deferred to Phase 9 (VFS Overlay Redesign). |
+| `VFS` | `tracer/vfs.rs` | Mount stack (`Vec<MountEntry>`), path resolution, CoW. |
+| `MountEntry` | `tracer/vfs.rs` | Wraps `mount: Mount` (enum carrying `Identity`, `Bind`, or `Overlay`). Anchor protection deferred to Phase 9 (VFS Overlay Redesign). |
 
 ## Usage
 
@@ -351,7 +351,7 @@ See subdirectory `AGENTS.md` files for module-specific deep dives.
 
 1. **Rule** — Add `AutoResolvePath` or `AutoResolveFd` entry in `src/tracer/handle/auto_resolve.rs` if the syscall takes path/FD arguments.
 2. **Handler** — Add free function in `src/tracer/handle/` (takes `&mut TracedThread`).
-3. **Dispatch** — Add arm in `src/tracer/handle/mod.rs` match expression.
+3. **Dispatch** — Add arm in `src/tracer/handle.rs` match expression.
 4. **Tests** — Add E2E test in `tests/e2e_gauntlet.rs` using the Gauntlet harness.
 
 ### Code Style

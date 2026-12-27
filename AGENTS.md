@@ -54,7 +54,7 @@ The crate ships as both a library and a binary (`src/lib.rs` re-exports the modu
 | `ProcessEnvironment` | `tracer/process_env.rs` | Per-process (shared across threads): cwd, fd table, scratch area. |
 | `WorkState` | `tracer/work_state.rs` | Per-thread transient state: tracked rewrites, mmap injections, signals. |
 | `TraceeThread` | `tracee/thread.rs` | Low-level: pid, registers, memory, syscall info. |
-| `VFS` | `tracer/vfs/mod.rs` | Path resolution, CoW, readdir. Holds `mount_stack: MountStack`. |
+| `VFS` | `tracer/vfs.rs` | Path resolution, CoW, readdir. Holds `mount_stack: MountStack`. |
 | `MountStack` | `tracer/vfs/mount.rs` | Encapsulates `Vec<Mount>` + ancestor `HashSet`. `push_last`, `remove_last`. |
 | `Mount` | `tracer/vfs/mount.rs` | Enum carrying `Identity`, `Bind`, or `Overlay` mount definitions. |
 
