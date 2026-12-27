@@ -32,6 +32,13 @@ impl PathArgPolicy {
         }
     }
 
+    pub fn create() -> Self {
+        Self::Resolve {
+            intent: Create,
+            links: Stop,
+        }
+    }
+
     pub fn mkdir() -> Self {
         Self::Resolve {
             intent: Mkdir,
@@ -39,9 +46,16 @@ impl PathArgPolicy {
         }
     }
 
-    pub fn delete() -> Self {
+    pub fn delete_file() -> Self {
         Self::Resolve {
-            intent: Delete,
+            intent: DeleteFile,
+            links: Stop,
+        }
+    }
+
+    pub fn delete_dir() -> Self {
+        Self::Resolve {
+            intent: DeleteDir,
             links: Stop,
         }
     }
@@ -166,11 +180,11 @@ static AUTO_RESOLVE_MAPPING: LazyLock<AutoResolveMapping> = LazyLock::new(|| {
             utimensat,
             chmod,
             chown,
-            creat,
             truncate,
             setxattr,
             removexattr,
         ] * PathArgPolicy::write().follow()
+        + [creat] * PathArgPolicy::create().follow()
         + [
             openat,
             openat2,
@@ -190,16 +204,10 @@ static AUTO_RESOLVE_MAPPING: LazyLock<AutoResolveMapping> = LazyLock::new(|| {
         + [
             readlinkat, lstat, readlink, newfstatat, lgetxattr, llistxattr,
         ] * PathArgPolicy::read()
-        + [
-            symlinkat,
-            mknodat,
-            mknod,
-            lchown,
-            symlink,
-            lsetxattr,
-            lremovexattr,
-        ] * PathArgPolicy::write()
-        + [unlinkat, rmdir, unlink] * PathArgPolicy::delete()
+        + [symlinkat, mknodat, mknod, symlink] * PathArgPolicy::create()
+        + [lchown, lsetxattr, lremovexattr] * PathArgPolicy::write()
+        + [unlinkat, unlink] * PathArgPolicy::delete_file()
+        + [rmdir] * PathArgPolicy::delete_dir()
         + [mkdir, mkdirat] * PathArgPolicy::mkdir();
 
     mapping
@@ -233,11 +241,11 @@ mod tests {
     }
 
     #[test]
-    fn test_symlinkat_is_write_stay() {
+    fn test_symlinkat_is_create_stay() {
         let auto_resolve =
             AutoResolvePath::of(Sysnr::symlinkat).expect("symlinkat should be configured");
         if let AutoResolvePath::Single(PathArgPolicy::Resolve { intent, links }) = auto_resolve {
-            assert_eq!(intent, Write);
+            assert_eq!(intent, Create);
             assert_eq!(links, Stop);
         } else {
             panic!("Expected Single Resolve policy");

@@ -24,10 +24,12 @@ use tracing::{debug, trace};
 use std::collections::{HashMap, HashSet};
 
 use super::{
-    AccessMode, DirEntry, Intent, ResolutionResult, VFS, VfsMutation, WH_WH_OPQ,
+    AccessMode, DirEntry, Intent, PostSyscallMutation, ResolutionResult, VFS, VfsMutation,
+    WH_WH_OPQ, decode_overlay_name, encode_overlay_name, is_whiteout_present, join_overlay_encoded,
     mount::{AnchoredPath, Mount, OverlayLayer, OverlayLayerKind},
+    read_whiteout_target,
     resolve::{EMPTY_MOUNT_DIR, ResolveContext, is_in_upper, is_opaque_in_upper},
-    wh_path,
+    wh_path, wh_target_payload,
 };
 
 // ── Trait ──────────────────────────────────────────────────────────────────
@@ -794,7 +796,7 @@ impl Filesystem for OverlayFilesystem {
 
     fn writable_host_for(&self, sub_path: &Path) -> Option<PathBuf> {
         let upper = self.layers.iter().rfind(|l| l.is_upper())?;
-        Some(upper.path().join(sub_path))
+        Some(join_overlay_encoded(upper.path(), sub_path))
     }
 
     fn inject_readdir(
@@ -813,11 +815,11 @@ impl Filesystem for OverlayFilesystem {
             let mut blocks_lower = false;
             for comp in sub_path.components() {
                 if let std::path::Component::Normal(name) = comp {
-                    if cur.join(WH_WH_OPQ).exists() || super::wh_path(&cur, name).exists() {
+                    if cur.join(WH_WH_OPQ).exists() || is_whiteout_present(&cur, name) {
                         blocks_lower = true;
                         break;
                     }
-                    cur.push(name);
+                    cur.push(&*encode_overlay_name(name));
                 }
             }
             if blocks_lower {
@@ -825,7 +827,7 @@ impl Filesystem for OverlayFilesystem {
                 whiteouts.clear();
             }
 
-            let layer_path = layer.path().join(sub_path);
+            let layer_path = join_overlay_encoded(layer.path(), sub_path);
             if let Ok(dir) = std::fs::read_dir(&layer_path) {
                 if layer_path.join(WH_WH_OPQ).exists() {
                     entries.retain(|name, _| name == "." || name == "..");
@@ -835,42 +837,46 @@ impl Filesystem for OverlayFilesystem {
                 for entry in dir.flatten() {
                     let name = entry.file_name();
                     let name_bytes = name.as_bytes();
-                    if name_bytes == WH_WH_OPQ.as_bytes() || name_bytes.starts_with(b".mirage_") {
+                    if name_bytes == WH_WH_OPQ.as_bytes() {
                         continue;
                     }
 
-                    if name_bytes.starts_with(b".wh.") {
-                        let target = std::ffi::OsStr::from_bytes(&name_bytes[4..]).to_os_string();
+                    if let Some(target) = read_whiteout_target(&name, &entry.path()) {
                         entries.remove(&target);
                         whiteouts.insert(target);
-                    } else {
-                        let target = name.clone();
-                        whiteouts.remove(&target);
-
-                        let d_type = entry
-                            .file_type()
-                            .map(super::readdir::file_type_to_d_type)
-                            .unwrap_or(libc::DT_UNKNOWN);
-                        let meta = entry.metadata().ok();
-                        let host_dev = meta.as_ref().map(|m| m.dev()).unwrap_or(0);
-                        let host_ino = meta.as_ref().map(|m| m.ino()).unwrap_or(0);
-                        let guest_ino = if host_dev == 0 && host_ino == 0 {
-                            super::VFS::fnv1a_hash(target.as_bytes())
-                        } else {
-                            get_inode(host_dev, host_ino)
-                        };
-
-                        entries.insert(
-                            target.clone(),
-                            DirEntry {
-                                name: target,
-                                d_type,
-                                host_dev,
-                                host_ino,
-                                guest_ino,
-                            },
-                        );
+                        continue;
                     }
+
+                    let Some(guest_name) = decode_overlay_name(&name) else {
+                        // Internal staging artifact (`.mirage_s.*`).
+                        continue;
+                    };
+                    let target = guest_name.to_os_string();
+                    whiteouts.remove(&target);
+
+                    let d_type = entry
+                        .file_type()
+                        .map(super::readdir::file_type_to_d_type)
+                        .unwrap_or(libc::DT_UNKNOWN);
+                    let meta = entry.metadata().ok();
+                    let host_dev = meta.as_ref().map(|m| m.dev()).unwrap_or(0);
+                    let host_ino = meta.as_ref().map(|m| m.ino()).unwrap_or(0);
+                    let guest_ino = if host_dev == 0 && host_ino == 0 {
+                        super::VFS::fnv1a_hash(target.as_bytes())
+                    } else {
+                        get_inode(host_dev, host_ino)
+                    };
+
+                    entries.insert(
+                        target.clone(),
+                        DirEntry {
+                            name: target,
+                            d_type,
+                            host_dev,
+                            host_ino,
+                            guest_ino,
+                        },
+                    );
                 }
             }
         }
@@ -880,29 +886,65 @@ impl Filesystem for OverlayFilesystem {
         self.layers
             .iter()
             .filter(|l| l.is_lower())
-            .any(|l| l.path().join(sub_path).is_dir())
+            .any(|l| join_overlay_encoded(l.path(), sub_path).is_dir())
     }
 
     fn lower_has_unwhiteouted_entry(
         &self,
         sub_path: &Path,
-        unwhiteouted: &HashSet<Vec<u8>>,
+        upper_whiteouts: &HashSet<Vec<u8>>,
     ) -> bool {
         use std::os::unix::ffi::OsStrExt;
-        for layer in self.layers.iter().filter(|l| l.is_lower()) {
-            let lower_dir = layer.path().join(sub_path);
+        // Walk lower layers top → bottom so frozen-layer whiteouts and opaque
+        // markers accurately mask entries in deeper layers.
+        let mut hidden: HashSet<Vec<u8>> = upper_whiteouts.clone();
+        for layer in self.layers.iter().rev().filter(|l| l.is_lower()) {
+            let mut cur = layer.path().to_path_buf();
+            let mut ancestor_blocks = false;
+            for comp in sub_path.components() {
+                if let std::path::Component::Normal(name) = comp {
+                    if cur.join(WH_WH_OPQ).exists() || is_whiteout_present(&cur, name) {
+                        ancestor_blocks = true;
+                        break;
+                    }
+                    cur.push(&*encode_overlay_name(name));
+                }
+            }
+            if ancestor_blocks {
+                break;
+            }
+
+            let lower_dir = join_overlay_encoded(layer.path(), sub_path);
             if lower_dir.is_dir()
                 && let Ok(dir) = std::fs::read_dir(&lower_dir)
             {
+                let mut layer_whiteouts = Vec::new();
+                let mut layer_entries = Vec::new();
+                let mut layer_opaque = false;
+
                 for entry in dir.flatten() {
                     let name = entry.file_name();
                     let name_bytes = name.as_bytes();
                     if name_bytes == b"." || name_bytes == b".." {
                         continue;
                     }
-                    if !unwhiteouted.contains(name_bytes) {
+                    if name_bytes == WH_WH_OPQ.as_bytes() {
+                        layer_opaque = true;
+                    } else if let Some(target) = read_whiteout_target(&name, &entry.path()) {
+                        layer_whiteouts.push(target.as_bytes().to_vec());
+                    } else if let Some(guest_name) = decode_overlay_name(&name) {
+                        layer_entries.push(guest_name.as_bytes().to_vec());
+                    }
+                }
+
+                for entry_bytes in layer_entries {
+                    if !hidden.contains(&entry_bytes) {
                         return true;
                     }
+                }
+                hidden.extend(layer_whiteouts);
+                if layer_opaque {
+                    break;
                 }
             }
         }
@@ -910,21 +952,46 @@ impl Filesystem for OverlayFilesystem {
     }
 
     fn whiteout_host_for_rename(&self, sub_path: &Path, _source_host: &Path) -> Option<PathBuf> {
-        let ro_match = self
-            .layers
-            .iter()
-            .rposition(|l| l.is_lower() && l.path().join(sub_path).symlink_metadata().is_ok())?;
+        let ro_match = self.layers.iter().rposition(|l| {
+            l.is_lower()
+                && join_overlay_encoded(l.path(), sub_path)
+                    .symlink_metadata()
+                    .is_ok()
+        })?;
 
         let up = self.layers[ro_match + 1..].iter().find(|l| l.is_upper())?;
 
-        let upper_host = up.path().join(sub_path);
+        let upper_host = join_overlay_encoded(up.path(), sub_path);
         let parent = upper_host.parent()?;
-        let name = upper_host.file_name()?;
-        Some(wh_path(parent, name))
+        let guest_name = sub_path.file_name()?;
+        Some(wh_path(parent, guest_name))
     }
 
     fn dir_exists_at(&self, sub_path: &Path) -> bool {
-        self.layers.iter().any(|l| l.path().join(sub_path).is_dir())
+        self.layers
+            .iter()
+            .any(|l| join_overlay_encoded(l.path(), sub_path).is_dir())
+    }
+}
+
+/// Plans `VfsMutation::CreateDir` for every missing ancestor directory between
+/// `upper_root` (exclusive) and `target_parent` (inclusive) in top-down order.
+fn plan_missing_upper_parents(upper_root: &Path, target_parent: &Path, ctx: &mut ResolveContext) {
+    let Ok(rel) = target_parent.strip_prefix(upper_root) else {
+        return;
+    };
+    let mut cur = upper_root.to_path_buf();
+    for comp in rel.components() {
+        if let std::path::Component::Normal(c) = comp {
+            cur.push(c);
+            if !is_in_upper(&cur, ctx) {
+                ctx.mutations.push(VfsMutation::CreateDir {
+                    path: cur.clone(),
+                    is_opaque: false,
+                });
+                ctx.virtual_upper.insert(cur.clone(), false);
+            }
+        }
     }
 }
 
@@ -963,6 +1030,7 @@ pub(super) fn resolve_layer_stack(
         };
         return Ok(ResolutionResult {
             mutations: Vec::new(),
+            post_mutations: Vec::new(),
             guest_path: original_path.to_path_buf(),
             host_path: path,
             suppress_syscall: false,
@@ -1039,41 +1107,44 @@ pub(super) fn resolve_layer_stack(
     let mut current_guest_path = mount_point.to_path_buf();
     let mut found_lower_path_meta: Option<fs::Metadata> = None;
 
+    let mut encoded_prefix = PathBuf::new();
+
     for (i, &comp) in sub_components.iter().enumerate() {
         let is_last = i == sub_components.len() - 1;
+        let host_comp = encode_overlay_name(comp);
         current_guest_path.push(comp);
         let mut is_resurrection = false;
         found_lower_path_meta = None;
 
         if !current_upper_dir.as_os_str().is_empty()
             && is_in_upper(&current_upper_dir, ctx)
-            && let wh_path = wh_path(&current_upper_dir, comp)
-            && wh_path.exists()
+            && is_whiteout_present(&current_upper_dir, comp)
         {
-            debug!(wh_path = %wh_path.display(), "Found whiteout");
+            let wh = wh_path(&current_upper_dir, comp);
+            debug!(wh_path = %wh.display(), "Found whiteout");
 
             if is_last && op == Intent::Mkdir {
-                let target_path = current_upper_dir.join(comp);
-                ctx.mutations.push(VfsMutation::CreateDir {
-                    path: target_path.clone(),
-                    is_opaque: true,
+                let target_path = current_upper_dir.join(&*host_comp);
+                // Do NOT pre-create the directory before the kernel `mkdir`
+                // syscall (which would fail EEXIST). Instead mark opaque and
+                // remove the whiteout ONLY after kernel `mkdir` succeeds.
+                ctx.post_mutations.push(PostSyscallMutation::MarkOpaque {
+                    dir: target_path.clone(),
                 });
-                ctx.mutations
-                    .push(VfsMutation::RemoveWhiteout { path: wh_path });
-                ctx.virtual_upper.insert(target_path, true);
+                ctx.post_mutations
+                    .push(PostSyscallMutation::RemoveWhiteout { path: wh });
                 is_resurrection = true;
-            } else if is_last && op == Intent::Write {
-                let target_path = current_upper_dir.join(comp);
-                ctx.mutations.push(VfsMutation::CreateFile {
-                    path: target_path.clone(),
-                });
-                ctx.mutations
-                    .push(VfsMutation::RemoveWhiteout { path: wh_path });
-                ctx.virtual_upper.insert(target_path, false);
+            } else if is_last && op == Intent::Create {
+                // Do NOT pre-create a 0-byte file before the kernel syscall
+                // (so `O_CREAT|O_EXCL`, `symlink`, `link`, `mknod`, `bind`
+                // succeed natively and preserve umask/mode). Remove whiteout
+                // ONLY after the creating syscall succeeds.
+                ctx.post_mutations
+                    .push(PostSyscallMutation::RemoveWhiteout { path: wh });
                 is_resurrection = true;
             } else {
                 debug!(
-                    wh_path = %wh_path.display(),
+                    wh_path = %wh.display(),
                     "Lower layer blocked by whiteout"
                 );
 
@@ -1084,7 +1155,7 @@ pub(super) fn resolve_layer_stack(
         let next_upper = if current_upper_dir.as_os_str().is_empty() {
             PathBuf::new()
         } else {
-            current_upper_dir.join(comp)
+            current_upper_dir.join(&*host_comp)
         };
 
         let mut next_lower = PathBuf::new();
@@ -1101,30 +1172,40 @@ pub(super) fn resolve_layer_stack(
                     // below it (frozen-upper snapshot semantics).
                     break;
                 }
-                // A `.wh.<comp>` marker at this layer deletes the name here.
-                // Reads/traversals are NotFound unless the upper itself
-                // shadows the marker with a real file (resurrection); a write
-                // resurrects it in the upper (the marker stays in the
-                // read-only frozen layer).
-                let parent_dir = low.path().join(PathBuf::from_iter(&sub_components[..i]));
-                if wh_path(&parent_dir, comp).exists() {
-                    if is_last
-                        && matches!(
-                            op,
-                            Intent::Write | Intent::Mkdir | Intent::CopyUp | Intent::CheckWrite
-                        )
-                    {
+                // A whiteout marker at this layer deletes the name here.
+                // Reads, traversals, and non-creating writes (`Intent::Write`)
+                // are NotFound unless the upper itself shadows the marker with
+                // a real entry; creating syscalls (`Create` / `Mkdir`)
+                // resurrect it in upper (with `MarkOpaque` for `Mkdir`).
+                let parent_dir = low.path().join(&encoded_prefix);
+                if is_whiteout_present(&parent_dir, comp) {
+                    if is_last && op == Intent::Mkdir {
+                        if upper.is_none() {
+                            return Err(io::Error::new(
+                                io::ErrorKind::ReadOnlyFilesystem,
+                                "No writable layer",
+                            ));
+                        }
+                        if next_upper.symlink_metadata().is_err() {
+                            ctx.post_mutations.push(PostSyscallMutation::MarkOpaque {
+                                dir: next_upper.clone(),
+                            });
+                        }
+                        break;
+                    }
+                    if is_last && op == Intent::Create {
                         break;
                     }
                     if next_upper.as_os_str().is_empty() || next_upper.symlink_metadata().is_err() {
                         return Err(io::Error::from(io::ErrorKind::NotFound));
                     }
-                    // The upper has a real file at this name: it masks the
-                    // frozen marker — the upper-found check below wins.
+                    // Upper has a real entry masking the frozen whiteout:
+                    // nothing at or below this frozen layer may leak through
+                    // on deeper component traversal.
+                    lower_blocked = true;
                     break;
                 }
-                let sub = PathBuf::from_iter(&sub_components[..i + 1]);
-                let candidate = low.path().join(&sub);
+                let candidate = parent_dir.join(&*host_comp);
                 trace!(?candidate, "Checking lower layer");
                 if let Ok(meta) = candidate.symlink_metadata() {
                     next_lower = candidate.clone();
@@ -1142,6 +1223,7 @@ pub(super) fn resolve_layer_stack(
                 }
             }
         }
+        encoded_prefix.push(&*host_comp);
 
         if is_in_upper(&next_upper, ctx) {
             if let Ok(meta) = next_upper.symlink_metadata() {
@@ -1193,7 +1275,7 @@ pub(super) fn resolve_layer_stack(
             }
         } else {
             // Not found in any physical layer.
-            current_top = current_top.join(comp);
+            current_top = current_top.join(&*host_comp);
 
             // If this path component is a virtual ancestor of another mount point,
             // it logically exists as a virtual directory.
@@ -1203,6 +1285,7 @@ pub(super) fn resolve_layer_stack(
                         if current_top.is_dir() {
                             return Ok(ResolutionResult {
                                 mutations: Vec::new(),
+                                post_mutations: Vec::new(),
                                 guest_path: original_path.to_path_buf(),
                                 host_path: current_top,
                                 suppress_syscall: false,
@@ -1213,6 +1296,7 @@ pub(super) fn resolve_layer_stack(
                         }
                         return Ok(ResolutionResult {
                             mutations: Vec::new(),
+                            post_mutations: Vec::new(),
                             guest_path: original_path.to_path_buf(),
                             host_path: current_top,
                             suppress_syscall: true,
@@ -1224,7 +1308,7 @@ pub(super) fn resolve_layer_stack(
 
                     // For destructive writes (Delete), block with EBUSY.
                     // You cannot remove a mount ancestor (matches Linux semantics).
-                    if op == Intent::Delete {
+                    if op.is_delete() {
                         return Err(io::Error::from_raw_os_error(libc::EBUSY));
                     }
 
@@ -1267,6 +1351,7 @@ pub(super) fn resolve_layer_stack(
 
                             return Ok(ResolutionResult {
                                 mutations: Vec::new(),
+                                post_mutations: Vec::new(),
                                 guest_path: original_path.to_path_buf(),
                                 host_path,
                                 suppress_syscall: false,
@@ -1307,10 +1392,11 @@ pub(super) fn resolve_layer_stack(
         }
 
         if !is_last
-            && (op == Intent::Write || op == Intent::Mkdir)
+            && matches!(op, Intent::Write | Intent::Create | Intent::Mkdir)
             && is_in_lower
             && let Some(meta) = &found_lower_path_meta
             && meta.is_dir()
+            && upper.is_some()
             && !is_in_upper(&current_top, ctx)
         {
             // Plan atomic directory creation instead of doing it immediately
@@ -1327,8 +1413,19 @@ pub(super) fn resolve_layer_stack(
             // The file lives in a live (non-top) upper: every intent resolves
             // in place — the layer is already writable, so no copy-up is
             // planned and nothing is read-only.
+            if op.is_delete()
+                && let Some(meta) = &found_lower_path_meta
+            {
+                if op == Intent::DeleteFile && meta.is_dir() {
+                    return Err(io::Error::from_raw_os_error(libc::EISDIR));
+                }
+                if op == Intent::DeleteDir && !meta.is_dir() {
+                    return Err(io::Error::from_raw_os_error(libc::ENOTDIR));
+                }
+            }
             return Ok(ResolutionResult {
                 mutations: Vec::new(),
+                post_mutations: Vec::new(),
                 guest_path: original_path.to_path_buf(),
                 host_path: found_lower_path,
                 suppress_syscall: false,
@@ -1347,11 +1444,10 @@ pub(super) fn resolve_layer_stack(
             layers[start_idx..].iter().find(|l| l.is_upper())
         });
 
-        if op == Intent::Write
-            || op == Intent::Mkdir
-            || op == Intent::CopyUp
-            || op == Intent::CheckWrite
-        {
+        if matches!(
+            op,
+            Intent::Write | Intent::Create | Intent::Mkdir | Intent::CopyUp | Intent::CheckWrite
+        ) {
             if active_upper.is_none() {
                 return Err(io::Error::new(
                     io::ErrorKind::ReadOnlyFilesystem,
@@ -1361,7 +1457,7 @@ pub(super) fn resolve_layer_stack(
 
             let up = active_upper.unwrap();
             let rel = original_path.strip_prefix(mount_point).unwrap();
-            let target_upper_path = up.path().join(rel);
+            let target_upper_path = join_overlay_encoded(up.path(), rel);
 
             if op == Intent::CheckWrite {
                 let path = if !found_lower_path.as_os_str().is_empty() {
@@ -1371,6 +1467,7 @@ pub(super) fn resolve_layer_stack(
                 };
                 return Ok(ResolutionResult {
                     mutations: Vec::new(),
+                    post_mutations: Vec::new(),
                     guest_path: original_path.to_path_buf(),
                     host_path: path,
                     suppress_syscall: false,
@@ -1378,6 +1475,10 @@ pub(super) fn resolve_layer_stack(
                     is_mount_transformed: true,
                     file_type: final_file_type,
                 });
+            }
+
+            if let Some(upper_parent) = target_upper_path.parent() {
+                plan_missing_upper_parents(up.path(), upper_parent, ctx);
             }
 
             if let Some(meta) = &found_lower_path_meta {
@@ -1401,6 +1502,7 @@ pub(super) fn resolve_layer_stack(
 
             Ok(ResolutionResult {
                 mutations: Vec::new(),
+                post_mutations: Vec::new(),
                 guest_path: original_path.to_path_buf(),
                 host_path: target_upper_path,
                 suppress_syscall: op == Intent::CopyUp,
@@ -1409,36 +1511,38 @@ pub(super) fn resolve_layer_stack(
                 file_type: final_file_type
                     .or_else(|| found_lower_path_meta.as_ref().map(|m| m.file_type())),
             })
-        } else if op == Intent::Delete {
+        } else if op.is_delete() {
             if active_upper.is_none() {
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    "Read-only filesystem",
-                ));
+                return Err(io::Error::from_raw_os_error(libc::EROFS));
+            }
+
+            if let Some(meta) = &found_lower_path_meta {
+                if op == Intent::DeleteFile && meta.is_dir() {
+                    return Err(io::Error::from_raw_os_error(libc::EISDIR));
+                }
+                if op == Intent::DeleteDir && !meta.is_dir() {
+                    return Err(io::Error::from_raw_os_error(libc::ENOTDIR));
+                }
             }
 
             let up = active_upper.unwrap();
             let rel = original_path.strip_prefix(mount_point).unwrap();
-            let target_upper_path = up.path().join(rel);
+            let target_upper_path = join_overlay_encoded(up.path(), rel);
             let filename = current_guest_path.file_name().unwrap();
             let upper_parent = target_upper_path
                 .parent()
                 .expect("Upper target must have parent");
 
-            if !is_in_upper(upper_parent, ctx) {
-                ctx.mutations.push(VfsMutation::CreateDir {
-                    path: upper_parent.to_path_buf(),
-                    is_opaque: false,
-                });
-                ctx.virtual_upper.insert(upper_parent.to_path_buf(), false);
-            }
+            plan_missing_upper_parents(up.path(), upper_parent, ctx);
 
             ctx.mutations.push(VfsMutation::CreateWhiteout {
                 path: wh_path(upper_parent, filename),
+                target_name: wh_target_payload(filename),
             });
 
             Ok(ResolutionResult {
                 mutations: Vec::new(),
+                post_mutations: Vec::new(),
                 guest_path: original_path.to_path_buf(),
                 host_path: target_upper_path,
                 suppress_syscall: true,
@@ -1449,6 +1553,7 @@ pub(super) fn resolve_layer_stack(
         } else {
             Ok(ResolutionResult {
                 mutations: Vec::new(),
+                post_mutations: Vec::new(),
                 guest_path: original_path.to_path_buf(),
                 host_path: found_lower_path,
                 suppress_syscall: false,
@@ -1461,6 +1566,7 @@ pub(super) fn resolve_layer_stack(
         if op == Intent::Read && !current_top.exists() && vfs.is_ancestor_of_mount(original_path) {
             return Ok(ResolutionResult {
                 mutations: Vec::new(),
+                post_mutations: Vec::new(),
                 guest_path: original_path.to_path_buf(),
                 host_path: current_top,
                 suppress_syscall: true,
@@ -1470,41 +1576,46 @@ pub(super) fn resolve_layer_stack(
             });
         }
 
-        if op == Intent::Write
-            || op == Intent::Mkdir
-            || op == Intent::CopyUp
-            || op == Intent::CheckWrite
-        {
-            // Check if the topmost layer is actually writable
-            if upper.is_none() {
-                return Err(io::Error::new(
-                    io::ErrorKind::ReadOnlyFilesystem,
-                    "No writable layer",
-                ));
-            }
+        if op.is_write() && upper.is_none() {
+            return Err(io::Error::from_raw_os_error(libc::EROFS));
         }
 
-        if op == Intent::Delete {
-            // Check if it shadows any lower layer
+        if op.is_delete() {
+            if let Ok(meta) = current_top.symlink_metadata() {
+                if op == Intent::DeleteFile && meta.is_dir() {
+                    return Err(io::Error::from_raw_os_error(libc::EISDIR));
+                }
+                if op == Intent::DeleteDir && !meta.is_dir() {
+                    return Err(io::Error::from_raw_os_error(libc::ENOTDIR));
+                }
+            }
+
+            // Check if this upper entry shadows ANY lower layer (using
+            // `symlink_metadata` so lower dangling symlinks are also caught!).
+            // Commit the whiteout in `post_mutations` ONLY AFTER the host
+            // `unlink`/`rmdir` succeeds so failed deletes never leave an
+            // orphaned whiteout hiding the lower entry.
             if !found_lower_path.as_os_str().is_empty()
                 && let Some(upper_prefix) = upper
                 && let Ok(stripped) = current_top.strip_prefix(upper_prefix.path())
                 && lowers
                     .iter()
                     .rev()
-                    .any(|lower_mount| lower_mount.path().join(stripped).exists())
+                    .any(|lower_mount| lower_mount.path().join(stripped).symlink_metadata().is_ok())
                 && let Some(parent) = current_top.parent()
-                && let Some(filename) = current_top.file_name()
+                && let Some(guest_filename) = current_guest_path.file_name()
             {
-                // Plan whiteout
-                ctx.mutations.push(VfsMutation::CreateWhiteout {
-                    path: wh_path(parent, filename),
-                });
+                ctx.post_mutations
+                    .push(PostSyscallMutation::CreateWhiteout {
+                        path: wh_path(parent, guest_filename),
+                        target_name: wh_target_payload(guest_filename),
+                    });
             }
         }
 
         Ok(ResolutionResult {
             mutations: Vec::new(),
+            post_mutations: Vec::new(),
             guest_path: original_path.to_path_buf(),
             host_path: current_top,
             suppress_syscall: false,
@@ -1561,6 +1672,7 @@ pub(super) fn resolve_simple(
         }
         return Ok(ResolutionResult {
             mutations: Vec::new(),
+            post_mutations: Vec::new(),
             guest_path: original_path.to_path_buf(),
             host_path: host_target.to_path_buf(),
             suppress_syscall: false,
@@ -1596,6 +1708,7 @@ pub(super) fn resolve_simple(
                     }
                     return Ok(ResolutionResult {
                         mutations: Vec::new(),
+                        post_mutations: Vec::new(),
                         guest_path: original_path.to_path_buf(),
                         host_path: current_host,
                         suppress_syscall: false,
@@ -1640,6 +1753,7 @@ pub(super) fn resolve_simple(
                     }
                     return Ok(ResolutionResult {
                         mutations: Vec::new(),
+                        post_mutations: Vec::new(),
                         guest_path: original_path.to_path_buf(),
                         host_path: current_host,
                         suppress_syscall: false,
@@ -1660,6 +1774,7 @@ pub(super) fn resolve_simple(
     // happen for non-empty sub_components, but guard anyway).
     Ok(ResolutionResult {
         mutations: Vec::new(),
+        post_mutations: Vec::new(),
         guest_path: original_path.to_path_buf(),
         host_path: current_host,
         suppress_syscall: false,
@@ -1692,6 +1807,7 @@ pub(super) fn handle_virtual_ancestor(
             if current_host.is_dir() {
                 Ok(ResolutionResult {
                     mutations: Vec::new(),
+                    post_mutations: Vec::new(),
                     guest_path: original_path.to_path_buf(),
                     host_path: current_host.to_path_buf(),
                     suppress_syscall: false,
@@ -1702,6 +1818,7 @@ pub(super) fn handle_virtual_ancestor(
             } else {
                 Ok(ResolutionResult {
                     mutations: Vec::new(),
+                    post_mutations: Vec::new(),
                     guest_path: original_path.to_path_buf(),
                     host_path: current_host.to_path_buf(),
                     suppress_syscall: true,
@@ -1743,6 +1860,7 @@ pub(super) fn handle_virtual_ancestor(
 
                 Ok(ResolutionResult {
                     mutations: Vec::new(),
+                    post_mutations: Vec::new(),
                     guest_path: original_path.to_path_buf(),
                     host_path,
                     suppress_syscall: false,
@@ -1840,6 +1958,7 @@ impl Filesystem for EmptyFilesystem {
         if sub_components.is_empty() {
             return Ok(ResolutionResult {
                 mutations: Vec::new(),
+                post_mutations: Vec::new(),
                 guest_path: original_path.to_path_buf(),
                 host_path: EMPTY_MOUNT_DIR.clone(),
                 suppress_syscall: false,

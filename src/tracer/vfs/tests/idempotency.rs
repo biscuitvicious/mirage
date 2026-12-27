@@ -28,25 +28,28 @@ fn test_resolve_write_idempotency() {
     vfs.add_mount(PathBuf::from("/"), lower.clone(), AccessMode::ReadOnly);
     vfs.add_mount(PathBuf::from("/"), upper.clone(), AccessMode::ReadWrite);
 
-    // 1. First Resolve (Resurrection)
+    // 1. First Resolve (Resurrection via creating open)
     let res1 = vfs
         .resolve(
             std::path::Path::new("/foo"),
-            Intent::Write,
+            Intent::Create,
             Links::Follow,
             std::path::Path::new("/"),
         )
         .unwrap();
     vfs.commit(&res1.mutations).unwrap();
 
-    // Write some content to the resurrected file
+    // Create and write content to the resurrected file, then commit post-mutations
     {
         let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
             .write(true)
             .open(&res1.host_path)
             .unwrap();
         f.write_all(b"new content").unwrap();
     }
+    vfs.commit_post(&res1.post_mutations).unwrap();
 
     // 2. Second Resolve (Should be idempotent and NOT truncate)
     let res2 = vfs

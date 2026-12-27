@@ -207,6 +207,11 @@ pub struct TrackedSyscallState {
 
     /// Tracks whether this syscall had a mutating/write intent.
     pub is_write: bool,
+
+    /// Overlay metadata mutations to commit ONLY after the host syscall
+    /// completes with `Ok(_)` (e.g., whiteout removal on resurrection,
+    /// `.wh..wh..opq` on resurrected `mkdir`, post-unlink whiteout creation).
+    pub post_mutations: Vec<super::vfs::PostSyscallMutation>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]

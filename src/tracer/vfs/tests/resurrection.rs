@@ -39,26 +39,50 @@ fn test_atomic_file_resurrection() {
         ],
     });
 
-    // Resolve with Write (should trigger resurrection)
-    let res = vfs
+    // Non-creating Write on a whiteouted file must return ENOENT (no resurrection).
+    let err = vfs
         .resolve(
             std::path::Path::new("/foo"),
             Intent::Write,
             Links::Follow,
             std::path::Path::new("/"),
         )
+        .expect_err("non-creating Write must not resurrect whiteouted file");
+    assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+    assert!(upper.join(".wh.foo").exists());
+    assert!(!upper.join("foo").exists());
+
+    // Creating Create on a whiteouted file does NOT pre-create upper/foo (so
+    // O_CREAT|O_EXCL succeeds natively), and removes `.wh.foo` in post_mutations.
+    let res = vfs
+        .resolve(
+            std::path::Path::new("/foo"),
+            Intent::Create,
+            Links::Follow,
+            std::path::Path::new("/"),
+        )
         .unwrap();
     vfs.commit(&res.mutations).unwrap();
+    assert!(
+        !upper.join("foo").exists(),
+        "must not pre-create before syscall"
+    );
+    assert!(
+        upper.join(".wh.foo").exists(),
+        "whiteout removed only after syscall succeeds"
+    );
 
-    // Verify whiteout is gone
+    // Simulate host syscall creating the file, then commit_post.
+    File::create(&res.host_path).unwrap();
+    vfs.commit_post(&res.post_mutations).unwrap();
+
+    // Verify whiteout is gone and file exists in upper
     assert!(!upper.join(".wh.foo").exists());
-
-    // Verify file exists in upper
     assert!(upper.join("foo").exists());
 
     // Verify no staging files left
     for entry in fs::read_dir(&upper).unwrap() {
         let name = entry.unwrap().file_name();
-        assert!(!name.as_bytes().starts_with(b".mirage_staging"));
+        assert!(!name.as_bytes().starts_with(b".mirage_s."));
     }
 }

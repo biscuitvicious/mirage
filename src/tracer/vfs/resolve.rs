@@ -135,6 +135,8 @@ pub struct ResolveContext {
     pub(super) virtual_upper: HashMap<PathBuf, bool>,
     /// Accumulated plan of mutations required to prepare the filesystem.
     pub(super) mutations: Vec<super::VfsMutation>,
+    /// Overlay metadata mutations to commit only after the host syscall succeeds.
+    pub(super) post_mutations: Vec<super::PostSyscallMutation>,
 }
 
 static STAGING_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -165,12 +167,12 @@ pub(super) fn is_opaque_in_upper(host_path: &Path, ctx: &ResolveContext) -> bool
 }
 
 impl VFS {
-    fn generate_staging_name(prefix: &str, name: &OsStr, pid: &str) -> OsString {
-        let mut staging = OsString::from(prefix);
-        staging.push(name);
-        staging.push(".");
-        staging.push(pid);
-        staging
+    /// Generates a fixed-length (26-byte) in-directory staging name so
+    /// `atomic_create_in_upper` never fails with `ENAMETOOLONG` for up to
+    /// 255-byte `NAME_MAX` target filenames and always stays on the same
+    /// filesystem as `upper_dir` (zero `EXDEV`).
+    fn generate_short_staging_name() -> OsString {
+        OsString::from(format!(".mirage_s.{:016x}", next_staging_id()))
     }
 
     pub(super) fn atomic_install(staging_path: &Path, target_path: &Path) -> io::Result<()> {
@@ -206,19 +208,22 @@ impl VFS {
     pub(super) fn atomic_create_in_upper<F>(
         upper_dir: &Path,
         name: &OsStr,
-        pid_str: &str,
         create_fn: F,
     ) -> io::Result<PathBuf>
     where
         F: FnOnce(&Path) -> io::Result<()>,
     {
         let target_path = upper_dir.join(name);
-        let staging_name = Self::generate_staging_name(".mirage_staging.", name, pid_str);
+        let staging_name = Self::generate_short_staging_name();
         let staging_path = upper_dir.join(staging_name);
 
         create_fn(&staging_path)?;
         if let Err(e) = Self::atomic_install(&staging_path, &target_path) {
-            if let Err(e) = fs::remove_file(&staging_path) {
+            if staging_path.is_dir() {
+                if let Err(e) = fs::remove_dir_all(&staging_path) {
+                    warn!("Cleanup failed: {}", e);
+                }
+            } else if let Err(e) = fs::remove_file(&staging_path) {
                 warn!("Cleanup failed: {}", e);
             }
             return Err(e);
@@ -303,6 +308,7 @@ impl VFS {
                 self.stats.lock().vfs.record_cache_miss();
                 // Move accumulated mutations from context to the final result
                 res.mutations = ctx.mutations.clone();
+                res.post_mutations = ctx.post_mutations.clone();
 
                 self.resolution_cache
                     .insert(key, res.clone(), ctx.fingerprint, epoch);
@@ -395,6 +401,7 @@ impl VFS {
                 if is_last {
                     let mut res = self.resolve_prefix(&cur, &cur, op, &mut ctx)?;
                     res.mutations = ctx.mutations;
+                    res.post_mutations = ctx.post_mutations;
                     return Ok(res);
                 }
                 continue;
@@ -419,6 +426,7 @@ impl VFS {
                 if is_last {
                     let mut res = self.resolve_prefix(&cur, &cur, op, &mut ctx)?;
                     res.mutations = ctx.mutations;
+                    res.post_mutations = ctx.post_mutations;
                     return Ok(res);
                 }
                 continue;
@@ -434,7 +442,7 @@ impl VFS {
             }
 
             let effective_symlinks =
-                if is_last && requires_dir && !matches!(op, Intent::Delete | Intent::Mkdir) {
+                if is_last && requires_dir && !op.is_delete() && op != Intent::Mkdir {
                     Links::Follow
                 } else {
                     symlinks
@@ -480,6 +488,7 @@ impl VFS {
             if res.is_virtual || self.is_ancestor_of_mount(&cur) {
                 if is_last {
                     res.mutations = ctx.mutations;
+                    res.post_mutations = ctx.post_mutations;
                     return Ok(res);
                 }
                 last_res = Some(res);
@@ -490,6 +499,7 @@ impl VFS {
                 None => {
                     if is_last {
                         res.mutations = ctx.mutations;
+                        res.post_mutations = ctx.post_mutations;
                         return Ok(res);
                     }
                     if matches!(
@@ -503,6 +513,7 @@ impl VFS {
                 Some(ft) if ft.is_symlink() => {
                     if is_last && effective_symlinks == Links::Stop {
                         res.mutations = ctx.mutations;
+                        res.post_mutations = ctx.post_mutations;
                         return Ok(res);
                     }
                     if no_symlinks {
@@ -562,11 +573,13 @@ impl VFS {
                         return Err(io::Error::from_raw_os_error(libc::ENOTDIR));
                     }
                     res.mutations = ctx.mutations;
+                    res.post_mutations = ctx.post_mutations;
                     return Ok(res);
                 }
                 Some(_) => {
                     if is_last {
                         res.mutations = ctx.mutations;
+                        res.post_mutations = ctx.post_mutations;
                         return Ok(res);
                     }
                     last_res = Some(res);
@@ -576,10 +589,12 @@ impl VFS {
 
         if let Some(mut res) = last_res {
             res.mutations = ctx.mutations;
+            res.post_mutations = ctx.post_mutations;
             Ok(res)
         } else {
             let mut res = self.resolve_prefix(&cur, &cur, op, &mut ctx)?;
             res.mutations = ctx.mutations;
+            res.post_mutations = ctx.post_mutations;
             Ok(res)
         }
     }
@@ -641,7 +656,7 @@ impl VFS {
             trace!(?cur, ?comp, "Resolving component");
 
             let effective_symlinks =
-                if is_last && requires_dir && !matches!(op, Intent::Delete | Intent::Mkdir) {
+                if is_last && requires_dir && !op.is_delete() && op != Intent::Mkdir {
                     Links::Follow
                 } else {
                     symlinks
@@ -717,7 +732,7 @@ impl VFS {
             if file_type.is_symlink() {
                 // If we are at the last component and Links::Stop applies, we are done.
                 if is_last && effective_symlinks == Links::Stop {
-                    if trailing_slash && op == Intent::Delete {
+                    if trailing_slash && op.is_delete() {
                         return Err(io::Error::from_raw_os_error(libc::ENOTDIR));
                     }
                     return Ok(res);
@@ -799,6 +814,7 @@ impl VFS {
                 if host_path.is_dir() {
                     return Ok(ResolutionResult {
                         mutations: Vec::new(),
+                        post_mutations: Vec::new(),
                         guest_path: original_path.to_path_buf(),
                         host_path,
                         suppress_syscall: false,
@@ -809,6 +825,7 @@ impl VFS {
                 }
                 return Ok(ResolutionResult {
                     mutations: Vec::new(),
+                    post_mutations: Vec::new(),
                     guest_path: original_path.to_path_buf(),
                     host_path,
                     suppress_syscall: true,
@@ -848,6 +865,7 @@ impl VFS {
 
                     return Ok(ResolutionResult {
                         mutations: Vec::new(), // Mutations are in ctx
+                        post_mutations: Vec::new(),
                         guest_path: original_path.to_path_buf(),
                         host_path,
                         suppress_syscall: false,
@@ -864,6 +882,7 @@ impl VFS {
             // Transparent fallback
             Ok(ResolutionResult {
                 mutations: Vec::new(),
+                post_mutations: Vec::new(),
                 guest_path: original_path.to_path_buf(),
                 host_path: guest_path.to_path_buf(),
                 suppress_syscall: false,

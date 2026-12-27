@@ -208,13 +208,19 @@ pub fn syscall_exit_stop(thread: &mut TracedThread, mut syscall: CurrentSyscall)
         _ => {}
     }
 
-    // Invalidate VFS resolution cache if a mutating path-based syscall completes
-    // successfully. This is required to maintain cache consistency across
-    // concurrent/multithreaded processes, especially on filesystems with low
-    // mtime resolution (such as Android).
+    // Commit deferred overlay metadata mutations (e.g. post-create whiteout
+    // removal, resurrected mkdir `.wh..wh..opq`, post-unlink whiteout creation)
+    // and invalidate VFS resolution cache ONLY when the host syscall succeeded.
     if let Ok(regs) = thread.tracee.registers.load::<ExitStop>()
         && regs.result.is_ok()
     {
+        if !syscall.tracked.post_mutations.is_empty() {
+            thread
+                .vfs
+                .lock()
+                .commit_post(&syscall.tracked.post_mutations)?;
+        }
+
         let should_clear = match syscall.nr {
             mkdir | mkdirat | rmdir | unlink | unlinkat | rename | renameat | renameat2 | link
             | linkat | symlink | symlinkat | mknod | mknodat | creat | bind => true,

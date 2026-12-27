@@ -261,7 +261,17 @@ pub fn try_path_virtualization(
     };
 
     if policy.intent() == Some(Intent::Read) && open_info.wants_write_open() {
-        policy = policy.with_intent(Intent::Write);
+        let next_intent = if open_info.has_creat() {
+            Intent::Create
+        } else {
+            Intent::Write
+        };
+        policy = policy.with_intent(next_intent);
+    }
+    if syscall.nr == crate::registry::generated::Sysnr::unlinkat
+        && (syscall.args[2] & libc::AT_REMOVEDIR as u64) != 0
+    {
+        policy = policy.with_intent(Intent::DeleteDir);
     }
 
     if let Some(links) = get_links_override(syscall.nr, def, &syscall.args, open_info) {
@@ -437,6 +447,7 @@ fn handle_empty_path_stat(
         is_mount_transformed: true,
         file_type: None,
         mutations: Vec::new(),
+        post_mutations: Vec::new(),
     };
     let regs = thread.tracee.registers.load::<EntryStop>()?;
     synthesize_stat_data(thread, syscall, &virtual_path, &synth_res, &regs, def)
@@ -652,7 +663,7 @@ fn auto_resolve_path_arg(
         // mount/ancestor busy guard, virtual ancestor write open `EISDIR`,
         // `O_CREAT|O_EXCL` no-copy-up check) so canonical paths after `..` and
         // symlink expansion are used accurately.
-        if effective_intent == Intent::Delete {
+        if effective_intent.is_delete() {
             let busy_path = {
                 let vfs = thread.vfs.lock();
                 vfs.resolve(&guest_path_input, Intent::Read, Links::Stop, &resolve_base)
@@ -866,8 +877,14 @@ fn auto_resolve_path_arg(
         return Ok(());
     }
 
-    // Apply planned mutations (Copy-Up, Whiteout, etc.)
-    thread.vfs.lock().commit(&resolved.mutations)?;
+    // Apply planned mutations (Copy-Up, Whiteout, etc.). Surface recoverable
+    // filesystem errors (ENOSPC, ENAMETOOLONG, etc.) as syscall errnos rather
+    // than crashing the hypervisor.
+    if let Err(e) = thread.vfs.lock().commit(&resolved.mutations) {
+        let regs = thread.tracee.registers.load::<EntryStop>()?;
+        syscall.suppress(Err(e.into_nix()), &regs)?;
+        return Ok(());
+    }
 
     info!(syscall = %syscall.nr, ?resolved, "Path resolved and committed");
 
@@ -1022,6 +1039,10 @@ fn auto_resolve_path_arg(
                 .lock()
                 .is_read_only(&guest_path, &cwd)
                 .unwrap_or(false);
+        }
+
+        if !resolved.post_mutations.is_empty() {
+            syscall.tracked.post_mutations = resolved.post_mutations.clone();
         }
 
         if def.name == "chdir" {

@@ -221,7 +221,7 @@ fn test_vfs_scenario_whiteout() -> io::Result<()> {
     // 1. Delete the file
     let res = vfs.resolve(
         Path::new("/work/dead.txt"),
-        Intent::Delete,
+        Intent::DeleteFile,
         Links::Stop,
         Path::new("/"),
     )?;
@@ -310,7 +310,7 @@ fn test_vfs_deep_nested_whiteout() -> io::Result<()> {
     // This simulates: 'rm -rf /work/a/b'
     let res_del = vfs.resolve(
         Path::new("/work/a/b"),
-        Intent::Delete,
+        Intent::DeleteDir,
         Links::Stop,
         Path::new("/"),
     )?;
@@ -362,21 +362,23 @@ fn test_vfs_whiteout_resurrection() -> io::Result<()> {
     // 1. Delete it
     let res_del = vfs.resolve(
         Path::new("/work/ghost.txt"),
-        Intent::Delete,
+        Intent::DeleteFile,
         Links::Stop,
         Path::new("/"),
     )?;
     vfs.commit(&res_del.mutations)?;
     assert!(up.path().join(".wh.ghost.txt").exists());
 
-    // 2. Resurrection: open for Write
+    // 2. Resurrection: open with O_CREAT (Intent::Create)
     let res = vfs.resolve(
         Path::new("/work/ghost.txt"),
-        Intent::Write,
+        Intent::Create,
         Links::Stop,
         Path::new("/"),
     )?;
     vfs.commit(&res.mutations)?;
+    fs::write(&res.host_path, "new")?;
+    vfs.commit_post(&res.post_mutations)?;
 
     // 3. Marker should be gone
     assert!(
@@ -458,14 +460,14 @@ fn test_vfs_opaque_directory_resurrection() -> io::Result<()> {
     // 2. Delete 'dir' (creates whiteout)
     let res_del = vfs.resolve(
         Path::new("/work/dir"),
-        Intent::Delete,
+        Intent::DeleteDir,
         Links::Stop,
         Path::new("/"),
     )?;
     vfs.commit(&res_del.mutations)?;
     assert!(up.path().join(".wh.dir").exists());
 
-    // 3. Recreate 'dir' (should resolve whiteout -> create opaque dir)
+    // 3. Recreate 'dir' (should resolve whiteout -> create opaque dir after mkdir)
     let res_mkdir = vfs.resolve(
         Path::new("/work/dir"),
         Intent::Mkdir,
@@ -473,6 +475,8 @@ fn test_vfs_opaque_directory_resurrection() -> io::Result<()> {
         Path::new("/"),
     )?;
     vfs.commit(&res_mkdir.mutations)?;
+    fs::create_dir(&res_mkdir.host_path)?;
+    vfs.commit_post(&res_mkdir.post_mutations)?;
 
     // 4. Verify Opaque Marker exists
     assert!(
@@ -568,7 +572,7 @@ fn test_vfs_resolve_resurrection_file_vs_dir() -> io::Result<()> {
     // 1. Whiteout the file, then Mkdir it
     let res_del_f = vfs.resolve(
         Path::new("/work/file"),
-        Intent::Delete,
+        Intent::DeleteFile,
         Links::Stop,
         Path::new("/"),
     )?;
@@ -582,14 +586,16 @@ fn test_vfs_resolve_resurrection_file_vs_dir() -> io::Result<()> {
         Path::new("/"),
     )?;
     vfs.commit(&res_mkdir_f.mutations)?;
+    fs::create_dir(&res_mkdir_f.host_path)?;
+    vfs.commit_post(&res_mkdir_f.post_mutations)?;
     assert!(up.path().join("file").is_dir());
     assert!(up.path().join("file/.wh..wh..opq").exists());
     assert!(!up.path().join(".wh.file").exists());
 
-    // 2. Whiteout the dir, then Write to it
+    // 2. Whiteout the dir, then Create a file at that name
     let res_del_d = vfs.resolve(
         Path::new("/work/dir"),
-        Intent::Delete,
+        Intent::DeleteDir,
         Links::Stop,
         Path::new("/"),
     )?;
@@ -598,11 +604,13 @@ fn test_vfs_resolve_resurrection_file_vs_dir() -> io::Result<()> {
 
     let res_write_d = vfs.resolve(
         Path::new("/work/dir"),
-        Intent::Write,
+        Intent::Create,
         Links::Stop,
         Path::new("/"),
     )?;
     vfs.commit(&res_write_d.mutations)?;
+    fs::write(&res_write_d.host_path, "now_file")?;
+    vfs.commit_post(&res_write_d.post_mutations)?;
     assert!(up.path().join("dir").is_file());
     assert!(!up.path().join(".wh.dir").exists());
 
@@ -1342,7 +1350,7 @@ fn test_overlay_whiteout_file_recreated_as_dir() -> io::Result<()> {
     // Delete the file in the lower layer (creates whiteout in upper)
     let res_del = vfs.resolve(
         Path::new("/work/data"),
-        Intent::Delete,
+        Intent::DeleteFile,
         Links::Stop,
         Path::new("/"),
     )?;
@@ -1357,6 +1365,8 @@ fn test_overlay_whiteout_file_recreated_as_dir() -> io::Result<()> {
         Path::new("/"),
     )?;
     vfs.commit(&res_mkdir.mutations)?;
+    fs::create_dir(&res_mkdir.host_path)?;
+    vfs.commit_post(&res_mkdir.post_mutations)?;
     assert!(up.path().join("data").is_dir());
     assert!(!up.path().join(".wh.data").exists());
 
@@ -1401,7 +1411,7 @@ fn test_overlay_whiteout_file_not_recreated() -> io::Result<()> {
 
     let res_del = vfs.resolve(
         Path::new("/work/data"),
-        Intent::Delete,
+        Intent::DeleteFile,
         Links::Stop,
         Path::new("/"),
     )?;

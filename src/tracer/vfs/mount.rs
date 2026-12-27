@@ -1010,6 +1010,7 @@ impl VFS {
             cwd,
         ) {
             Ok(_) => Ok(false),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
             Err(e) if e.kind() == io::ErrorKind::ReadOnlyFilesystem => Ok(true),
             Err(e) => Err(e),
         }

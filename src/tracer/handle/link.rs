@@ -98,7 +98,7 @@ pub fn handle_link(thread: &mut TracedThread, syscall: &mut CurrentSyscall) -> R
                 match thread
                     .vfs
                     .lock()
-                    .resolve(&link_guest, Intent::Write, Links::Stop, &cwd)
+                    .resolve(&link_guest, Intent::Create, Links::Stop, &cwd)
                 {
                     Ok(r) => r,
                     Err(e) => {
@@ -106,7 +106,11 @@ pub fn handle_link(thread: &mut TracedThread, syscall: &mut CurrentSyscall) -> R
                         return Ok(());
                     }
                 };
-            thread.vfs.lock().commit(&link_resolved.mutations)?;
+            if let Err(e) = thread.vfs.lock().commit(&link_resolved.mutations) {
+                syscall.suppress(Err(e.into_nix()), &regs)?;
+                return Ok(());
+            }
+            syscall.tracked.post_mutations = link_resolved.post_mutations.clone();
 
             let link_crope = link_resolved.host_path.try_to_crope().nix()?;
             let alloc = super::scratch::allocate_scratch_memory(thread, syscall, link_crope.len())?;
@@ -182,7 +186,7 @@ pub fn handle_link(thread: &mut TracedThread, syscall: &mut CurrentSyscall) -> R
             match thread
                 .vfs
                 .lock()
-                .resolve(&link_guest, Intent::Write, Links::Stop, &cwd)
+                .resolve(&link_guest, Intent::Create, Links::Stop, &cwd)
             {
                 Ok(r) => r,
                 Err(e) => {
@@ -190,7 +194,11 @@ pub fn handle_link(thread: &mut TracedThread, syscall: &mut CurrentSyscall) -> R
                     return Ok(());
                 }
             };
-        thread.vfs.lock().commit(&link_resolved.mutations)?;
+        if let Err(e) = thread.vfs.lock().commit(&link_resolved.mutations) {
+            syscall.suppress(Err(e.into_nix()), &regs)?;
+            return Ok(());
+        }
+        syscall.tracked.post_mutations = link_resolved.post_mutations.clone();
 
         match thread.vfs.lock().is_read_only(&link_guest, &cwd) {
             Ok(true) => {

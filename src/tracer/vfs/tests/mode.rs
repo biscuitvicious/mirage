@@ -579,6 +579,7 @@ fn test_epoch_rejects_stale_and_late_inserts() -> io::Result<()> {
         guest_path: PathBuf::from("/work/f.txt"),
         host_path: PathBuf::from("/host/f.txt"),
         mutations: Vec::new(),
+        post_mutations: Vec::new(),
         suppress_syscall: false,
         is_virtual: false,
         is_mount_transformed: true,

@@ -1,6 +1,6 @@
 use std::{
     fs::{self, File, OpenOptions, Permissions, create_dir, read_dir},
-    io,
+    io::{self, Write},
     os::{
         self,
         unix::{
@@ -13,14 +13,15 @@ use std::{
 
 use tracing::debug;
 
-use super::{Intent, Links, VFS, VfsMutation, filesystem::Filesystem, wh_name, wh_path};
+use super::{
+    Intent, Links, PostSyscallMutation, VFS, VfsMutation, decode_overlay_name,
+    filesystem::Filesystem, read_whiteout_target, wh_name, wh_path, wh_target_payload,
+};
 
 impl VFS {
     /// Commits a list of planned mutations to the host filesystem.
     /// Mutations are applied in order.
     pub fn commit(&self, mutations: &[VfsMutation]) -> io::Result<()> {
-        let pid_str = super::resolve::next_staging_id().to_string();
-
         for mutation in mutations {
             match mutation {
                 VfsMutation::CreateDir { path, is_opaque } => {
@@ -34,7 +35,6 @@ impl VFS {
                     Self::atomic_create_in_upper(
                         path.parent().unwrap(),
                         path.file_name().unwrap(),
-                        &pid_str,
                         |staging_path| {
                             create_dir(staging_path)?;
                             if *is_opaque {
@@ -49,14 +49,13 @@ impl VFS {
                     to,
                     metadata_mode,
                 } => {
-                    if to.exists() {
+                    if to.symlink_metadata().is_ok() {
                         continue;
                     }
 
                     Self::atomic_create_in_upper(
                         to.parent().unwrap(),
                         to.file_name().unwrap(),
-                        &pid_str,
                         |staging_path| {
                             let file_type_mode = *metadata_mode & libc::S_IFMT;
                             if file_type_mode == libc::S_IFLNK {
@@ -91,47 +90,76 @@ impl VFS {
                         },
                     )?;
                 }
-                VfsMutation::CreateFile { path } => {
-                    if path.exists() {
+                VfsMutation::CreateWhiteout { path, target_name } => {
+                    if path.symlink_metadata().is_ok() {
                         continue;
                     }
 
                     Self::atomic_create_in_upper(
                         path.parent().unwrap(),
                         path.file_name().unwrap(),
-                        &pid_str,
                         |staging_path| {
-                            OpenOptions::new()
-                                .write(true)
-                                .create_new(true)
-                                .open(staging_path)?;
-                            Ok(())
-                        },
-                    )?;
-                }
-                VfsMutation::CreateWhiteout { path } => {
-                    if path.exists() {
-                        continue;
-                    }
-
-                    Self::atomic_create_in_upper(
-                        path.parent().unwrap(),
-                        path.file_name().unwrap(),
-                        &pid_str,
-                        |staging_path| {
-                            File::create(staging_path)?;
+                            let mut f = File::create(staging_path)?;
+                            if let Some(name) = target_name {
+                                f.write_all(name.as_bytes())?;
+                            }
                             Ok(())
                         },
                     )?;
                 }
                 VfsMutation::RemoveWhiteout { path } => {
-                    if path.exists() {
+                    if path.symlink_metadata().is_ok() {
                         let _ = fs::remove_file(path);
                     }
                 }
             }
         }
         if !mutations.is_empty() {
+            self.clear_cache();
+        }
+        Ok(())
+    }
+
+    /// Applies overlay metadata mutations after the host syscall succeeded.
+    pub fn commit_post(&self, post_mutations: &[PostSyscallMutation]) -> io::Result<()> {
+        for mutation in post_mutations {
+            match mutation {
+                PostSyscallMutation::MarkOpaque { dir } => {
+                    if dir.is_dir() && !dir.join(super::WH_WH_OPQ).exists() {
+                        Self::atomic_create_in_upper(
+                            dir,
+                            std::ffi::OsStr::new(super::WH_WH_OPQ),
+                            |staging_path| {
+                                File::create(staging_path)?;
+                                Ok(())
+                            },
+                        )?;
+                    }
+                }
+                PostSyscallMutation::RemoveWhiteout { path } => match fs::remove_file(path) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(e),
+                },
+                PostSyscallMutation::CreateWhiteout { path, target_name } => {
+                    if path.symlink_metadata().is_ok() {
+                        continue;
+                    }
+                    let parent = path.parent().unwrap();
+                    if !parent.exists() {
+                        fs::create_dir_all(parent)?;
+                    }
+                    Self::atomic_create_in_upper(parent, path.file_name().unwrap(), |staging| {
+                        let mut f = File::create(staging)?;
+                        if let Some(name) = target_name {
+                            f.write_all(name.as_bytes())?;
+                        }
+                        Ok(())
+                    })?;
+                }
+            }
+        }
+        if !post_mutations.is_empty() {
             self.clear_cache();
         }
         Ok(())
@@ -155,8 +183,9 @@ impl VFS {
         let source_res = self.resolve(source_guest, Intent::Read, Links::Stop, cwd)?;
         self.commit(&source_res.mutations)?;
 
-        // Resolve for target_guest with Write (triggers copy-up of parent if needed)
-        let target_res = self.resolve(target_guest, Intent::Write, Links::Stop, cwd)?;
+        // Resolve for target_guest with Create (triggers copy-up of parent and
+        // permits renaming over a whiteouted target).
+        let target_res = self.resolve(target_guest, Intent::Create, Links::Stop, cwd)?;
         self.commit(&target_res.mutations)?;
 
         let source_host = &source_res.host_path;
@@ -259,59 +288,71 @@ impl VFS {
         Ok(())
     }
 
-    /// Performs a virtual directory removal. This involves:
-    /// 1. Verifying the upper directory contains only whiteouts (is logically empty).
-    /// 2. Deleting those whiteouts.
-    /// 3. Removing the upper directory.
-    /// 4. Creating a whiteout in the parent to hide the directory from lower layers. Returns Ok(())
-    ///    if successful, or Err(ENOTEMPTY) if real files exist.
+    /// Performs a virtual directory removal:
+    /// 1. Validates type (`ENOTDIR` on symlink/non-dir) and logical emptiness across both upper and
+    ///    lower layers (honoring frozen-layer whiteouts and opaque markers) **before** mutating or
+    ///    deleting any whiteout.
+    /// 2. Deletes inner whiteouts and removes the upper directory if present.
+    /// 3. Commits upper parent dirs and atomically creates a whiteout for the removed directory if
+    ///    it shadowed a lower layer or earlier mount.
     pub fn rmdir_virtual(&self, cwd: &Path, guest_path: &Path) -> io::Result<()> {
         let span = tracing::debug_span!("rmdir_virtual", path = %guest_path.display());
         let _enter = span.enter();
 
-        #[allow(clippy::io_other_error)]
-        let resolved = self
-            .resolve(guest_path, Intent::Write, Links::Follow, cwd)
-            .map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
+        // Resolve read-only with `Links::Stop` first so symlinks to directories
+        // fail with `ENOTDIR` without mutating or copying up anything.
+        let read_res = self.resolve(guest_path, Intent::Read, Links::Stop, cwd)?;
+        let canonical_guest = read_res.guest_path.clone();
 
-        self.commit(&resolved.mutations)?;
-
-        if !resolved.is_mount_transformed {
-            // Not in VFS, let the kernel handle it
-            #[allow(clippy::io_other_error)]
-            return Err(io::Error::new(io::ErrorKind::Other, "pass through"));
-        }
-
-        if self.is_path_mount_point(guest_path) {
-            debug!(?guest_path, "Cannot rmdir: path is a mount point");
+        if self.is_path_mount_point(&canonical_guest) || self.is_ancestor_of_mount(&canonical_guest)
+        {
+            debug!(
+                ?canonical_guest,
+                "Cannot rmdir: path is a mount point or ancestor"
+            );
             return Err(io::Error::from_raw_os_error(libc::EBUSY));
         }
 
-        // 1. Find the active mount capturing guest_path and verify it has a writable layer
-        let Some(mount_entry) = self.find_mount(guest_path) else {
+        if !read_res.is_mount_transformed {
+            return Err(io::Error::from_raw_os_error(libc::EINVAL));
+        }
+
+        match fs::symlink_metadata(&read_res.host_path) {
+            Ok(meta) if !meta.is_dir() => {
+                return Err(io::Error::from_raw_os_error(libc::ENOTDIR));
+            }
+            Err(e) => return Err(e),
+            Ok(_) => {}
+        }
+
+        // Verify the active mount capturing canonical_guest has a writable layer.
+        let Some(mount_entry) = self.find_mount(&canonical_guest) else {
             return Err(io::Error::from_raw_os_error(libc::EROFS));
         };
         if !mount_entry.has_writable_layer() {
             return Err(io::Error::from_raw_os_error(libc::EROFS));
         }
-        let upper_path = resolved.host_path.clone();
+
         let mount_point = mount_entry.mount_point();
-        let rel = guest_path
+        let rel = canonical_guest
             .strip_prefix(mount_point)
             .unwrap_or(Path::new(""));
+        let upper_path = mount_entry
+            .writable_host_for(rel)
+            .ok_or_else(|| io::Error::from_raw_os_error(libc::EROFS))?;
 
         let mut whiteout_names = std::collections::HashSet::new();
+        let mut whiteouts_to_delete = Vec::new();
         let mut is_opaque = false;
 
-        if upper_path.exists() {
-            if !upper_path.is_dir() {
+        if let Ok(meta) = fs::symlink_metadata(&upper_path) {
+            if !meta.is_dir() {
                 debug!(?upper_path, "rmdir_virtual: upper path is not a directory");
                 return Err(io::Error::from_raw_os_error(libc::ENOTDIR));
             }
 
-            // 2. Scan upper directory to fail if real files exist and collect whiteouts
-            let mut whiteouts_to_delete = Vec::new();
-
+            // Scan upper directory: fail immediately if any real entry exists,
+            // collecting whiteouts WITHOUT deleting them yet.
             for entry in read_dir(&upper_path)? {
                 let entry = entry?;
                 let name = entry.file_name();
@@ -321,83 +362,82 @@ impl VFS {
                     continue;
                 }
 
-                if name_bytes == b".wh..wh..opq" {
+                if name_bytes == super::WH_WH_OPQ.as_bytes() {
                     is_opaque = true;
                     whiteouts_to_delete.push(entry.path());
-                } else if name_bytes.starts_with(b".wh.") {
-                    let real_name = name_bytes[4..].to_vec();
-                    whiteout_names.insert(real_name);
+                } else if let Some(target) = read_whiteout_target(&name, &entry.path()) {
+                    whiteout_names.insert(target.as_bytes().to_vec());
                     whiteouts_to_delete.push(entry.path());
-                } else if name_bytes.starts_with(b".mirage_") {
+                } else if decode_overlay_name(&name).is_none() {
+                    // Internal staging artifact (`.mirage_s.*`).
                     whiteouts_to_delete.push(entry.path());
                 } else {
                     debug!(?name, path = ?upper_path, "rmdir_virtual: directory not empty (found real file in upper)");
                     return Err(io::Error::from_raw_os_error(libc::ENOTEMPTY));
                 }
             }
-
-            for wh in whiteouts_to_delete {
-                fs::remove_file(wh)?;
-            }
         }
 
-        // 3. Check lower layers for non-whiteout-ed entries
+        // Check lower layers BEFORE deleting any inner whiteouts in upper!
         if !is_opaque && mount_entry.lower_has_unwhiteouted_entry(rel, &whiteout_names) {
             debug!(
-                ?guest_path,
+                ?canonical_guest,
                 "rmdir_virtual: lower layer has a non-whiteouted entry"
             );
             return Err(io::Error::from_raw_os_error(libc::ENOTEMPTY));
         }
 
-        // 4. Remove the upper directory if it existed
-        if upper_path.exists() {
+        // Confirmed logically empty — now delete inner whiteouts and remove upper dir.
+        for wh in whiteouts_to_delete {
+            fs::remove_file(wh)?;
+        }
+        if upper_path.symlink_metadata().is_ok() {
             debug!(path = ?upper_path, "rmdir_virtual: removing upper directory");
             fs::remove_dir(&upper_path)?;
         }
 
-        // 5. Create whiteout for the directory itself in the parent if it shadows a directory in a
-        //    lower layer or earlier mount.
-        if let Some(parent_guest) = guest_path.parent() {
-            let parent_res = self.resolve(parent_guest, Intent::Write, Links::Follow, cwd)?;
+        // Create whiteout for the directory itself in the parent if it shadows
+        // a directory in a lower layer or earlier mount.
+        if let Some(parent_guest) = canonical_guest.parent()
+            && let Some(dirname) = canonical_guest.file_name()
+        {
+            let mut exists_in_lower = mount_entry.lower_dir_exists(rel);
 
-            if let Some(dirname) = guest_path.file_name() {
-                let mut exists_in_lower = false;
-
-                // Check within this mount's read-only layers
-                if mount_entry.lower_dir_exists(rel) {
-                    exists_in_lower = true;
-                }
-
-                // Check earlier mounts in the stack
-                if !exists_in_lower {
-                    let best_pos = self.mount_stack.filesystems.iter().position(|m| {
-                        let fs: &dyn Filesystem = m.as_ref();
-                        std::ptr::eq(fs, mount_entry)
-                    });
-                    if let Some(pos) = best_pos {
-                        for m in &self.mount_stack.filesystems[..pos] {
-                            if let Ok(sub) = guest_path.strip_prefix(m.mount_point())
-                                && m.dir_exists_at(sub)
-                            {
-                                exists_in_lower = true;
-                                break;
-                            }
+            if !exists_in_lower {
+                let best_pos = self.mount_stack.filesystems.iter().position(|m| {
+                    let fs: &dyn Filesystem = m.as_ref();
+                    std::ptr::eq(fs, mount_entry)
+                });
+                if let Some(pos) = best_pos {
+                    for m in &self.mount_stack.filesystems[..pos] {
+                        if let Ok(sub) = canonical_guest.strip_prefix(m.mount_point())
+                            && m.dir_exists_at(sub)
+                        {
+                            exists_in_lower = true;
+                            break;
                         }
                     }
                 }
+            }
 
-                if exists_in_lower {
-                    let _ = Self::atomic_create_in_upper(
-                        &parent_res.host_path,
-                        &wh_name(dirname),
-                        &super::resolve::next_staging_id().to_string(),
-                        |staging_path| {
-                            File::create(staging_path)?;
-                            Ok(())
-                        },
-                    )?;
+            if exists_in_lower {
+                let parent_res = self.resolve(parent_guest, Intent::Write, Links::Follow, cwd)?;
+                self.commit(&parent_res.mutations)?;
+                if !parent_res.host_path.exists() {
+                    fs::create_dir_all(&parent_res.host_path)?;
                 }
+                let payload = wh_target_payload(dirname);
+                Self::atomic_create_in_upper(
+                    &parent_res.host_path,
+                    &wh_name(dirname),
+                    |staging| {
+                        let mut f = File::create(staging)?;
+                        if let Some(ref name) = payload {
+                            f.write_all(name.as_bytes())?;
+                        }
+                        Ok(())
+                    },
+                )?;
             }
         }
 

@@ -236,11 +236,11 @@ fn test_recycle_resurrection_in_new_upper() -> io::Result<()> {
     fs::write(recycled.path().join(".wh.gone.txt"), "")?;
     let vfs = recycled_stack(&l0, &recycled, &up);
 
-    // A fresh write must route to the NEW upper (masking the frozen
-    // whiteout), not to the layers below.
+    // A creating open (`Intent::Create`) must route to the NEW upper (masking
+    // the frozen whiteout), not to the layers below.
     let res = vfs.resolve(
         Path::new("/work/gone.txt"),
-        Intent::Write,
+        Intent::Create,
         Links::Stop,
         Path::new("/"),
     )?;
@@ -274,7 +274,7 @@ fn test_recycle_new_whiteout_suppresses_both_layers() -> io::Result<()> {
 
     let res = vfs.resolve(
         Path::new("/work/foo.txt"),
-        Intent::Delete,
+        Intent::DeleteFile,
         Links::Stop,
         Path::new("/"),
     )?;
@@ -306,7 +306,7 @@ fn test_recycle_delete_recycled_only_file() -> io::Result<()> {
 
     let res = vfs.resolve(
         Path::new("/work/only.txt"),
-        Intent::Delete,
+        Intent::DeleteFile,
         Links::Stop,
         Path::new("/"),
     )?;
@@ -330,13 +330,20 @@ fn test_recycle_rmdir_recycled_dir() -> io::Result<()> {
     fs::write(recycled.path().join("adir/file.txt"), "x")?;
     let vfs = recycled_stack(&l0, &recycled, &up);
 
-    let res = vfs.resolve(
-        Path::new("/work/adir"),
-        Intent::Delete,
+    // Non-empty frozen dir must fail ENOTEMPTY; once emptied, rmdir succeeds.
+    let err = vfs
+        .rmdir_virtual(Path::new("/"), Path::new("/work/adir"))
+        .expect_err("non-empty frozen dir must return ENOTEMPTY");
+    assert_eq!(err.raw_os_error(), Some(libc::ENOTEMPTY));
+
+    let rm_child = vfs.resolve(
+        Path::new("/work/adir/file.txt"),
+        Intent::DeleteFile,
         Links::Stop,
         Path::new("/"),
     )?;
-    vfs.commit(&res.mutations)?;
+    vfs.commit(&rm_child.mutations)?;
+    vfs.rmdir_virtual(Path::new("/"), Path::new("/work/adir"))?;
     let names = names(&vfs, "/work")?;
     assert!(
         !names.contains("adir"),

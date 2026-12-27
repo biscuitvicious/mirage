@@ -332,7 +332,7 @@ fn resolve_unix_sockaddr_entry(
     }
 
     let (intent, links) = if is_bind {
-        (Intent::Write, Links::Stop)
+        (Intent::Create, Links::Stop)
     } else {
         (Intent::Read, Links::Follow)
     };
@@ -361,7 +361,13 @@ fn resolve_unix_sockaddr_entry(
         return Ok(UnixSockaddrRewrite::Passthrough);
     }
 
-    thread.vfs.lock().commit(&resolved.mutations)?;
+    if let Err(e) = thread.vfs.lock().commit(&resolved.mutations) {
+        super::suppress(thread, syscall, Err(e.into_nix()))?;
+        return Ok(UnixSockaddrRewrite::Suppressed);
+    }
+    if !resolved.post_mutations.is_empty() {
+        syscall.tracked.post_mutations = resolved.post_mutations.clone();
+    }
 
     if resolved.suppress_syscall {
         let errno = if is_bind {

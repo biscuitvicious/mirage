@@ -126,7 +126,13 @@ fn test_file_bind_read_only_write_erofs() -> io::Result<()> {
         Path::new("/"),
     )?;
     assert_eq!(read.host_path, backing);
-    for intent in [Intent::Write, Intent::CheckWrite, Intent::Delete] {
+    for intent in [
+        Intent::Write,
+        Intent::Create,
+        Intent::CheckWrite,
+        Intent::DeleteFile,
+        Intent::DeleteDir,
+    ] {
         let err = vfs
             .resolve(
                 Path::new("/work/ro.txt"),
@@ -241,7 +247,7 @@ fn test_file_bind_delete_removes_backing() -> io::Result<()> {
     // is handler-side and removes it — asserted at e2e).
     let res = vfs.resolve(
         Path::new("/work/data.txt"),
-        Intent::Delete,
+        Intent::DeleteFile,
         Links::Stop,
         Path::new("/"),
     )?;

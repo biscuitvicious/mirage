@@ -48,8 +48,16 @@ pub type ReaddirSessionHandle = Shared<Option<ReaddirSession>>;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Intent {
     Read,
+    /// Mutates an existing target (non-creating `open`, `chmod`, `chown`,
+    /// `truncate`, `utimensat`, `*xattr`). Returns `ENOENT` on whiteouts.
     Write,
-    Delete,
+    /// Creates a target if absent (`open(O_CREAT)`, `creat`, `symlink`, `link`
+    /// dst, `mknod`, `bind`). Resurrects whiteouts via post-syscall cleanup.
+    Create,
+    /// Unlinks a non-directory (`unlink`, `unlinkat` without `AT_REMOVEDIR`).
+    DeleteFile,
+    /// Removes an empty directory (`rmdir`, `unlinkat` with `AT_REMOVEDIR`).
+    DeleteDir,
     Mkdir,
     CopyUp,
     CheckWrite,
@@ -59,8 +67,18 @@ impl Intent {
     pub fn is_write(self) -> bool {
         matches!(
             self,
-            Intent::Write | Intent::Delete | Intent::Mkdir | Intent::CopyUp | Intent::CheckWrite
+            Intent::Write
+                | Intent::Create
+                | Intent::DeleteFile
+                | Intent::DeleteDir
+                | Intent::Mkdir
+                | Intent::CopyUp
+                | Intent::CheckWrite
         )
+    }
+
+    pub fn is_delete(self) -> bool {
+        matches!(self, Intent::DeleteFile | Intent::DeleteDir)
     }
 }
 
@@ -84,14 +102,33 @@ pub enum VfsMutation {
         to: PathBuf,
         metadata_mode: u32, // Cached mode to avoid re-statting
     },
-    /// Create a brand new file (e.g. during resurrection).
-    CreateFile { path: PathBuf },
     /// Create a whiteout file to hide a lower entry.
     CreateWhiteout {
-        path: PathBuf, // Path to the .wh.<name> file
+        path: PathBuf,
+        /// Non-empty raw guest filename bytes written into the file when using
+        /// a hashed whiteout (`.wh..wh.h.<16-hex>`).
+        target_name: Option<OsString>,
     },
     /// Remove an existing whiteout (Resurrection).
     RemoveWhiteout { path: PathBuf },
+}
+
+/// Overlay metadata mutations that must execute **only after** the host
+/// syscall succeeds (at syscall exit stop), guaranteeing failed syscalls never
+/// resurrect whiteouted entries or leave orphaned whiteouts behind.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum PostSyscallMutation {
+    /// Create `.wh..wh..opq` inside a newly `mkdir`'d directory resurrecting a
+    /// previously whiteouted directory (in upper or frozen layer).
+    MarkOpaque { dir: PathBuf },
+    /// Remove an upper whiteout after a creating syscall succeeds.
+    RemoveWhiteout { path: PathBuf },
+    /// Create an upper whiteout after `unlink`/`unlinkat` succeeds on an upper
+    /// entry that shadowed a lower-layer entry.
+    CreateWhiteout {
+        path: PathBuf,
+        target_name: Option<OsString>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -122,6 +159,9 @@ pub struct ResolutionResult {
     /// requested operation. These must be applied via `VFS::commit` before
     /// executing the host syscall.
     pub mutations: Vec<VfsMutation>,
+    /// Overlay metadata mutations to commit **only after** the host syscall
+    /// succeeds (via `VFS::commit_post`).
+    pub post_mutations: Vec<PostSyscallMutation>,
 }
 
 #[derive(Clone, Debug)]
@@ -267,14 +307,160 @@ impl VFS {
     }
 }
 
+pub(super) const WH_PREFIX: &str = ".wh.";
 pub(super) const WH_WH_OPQ: &str = ".wh..wh..opq";
+pub(super) const WH_HASH_PREFIX: &str = ".wh..wh.h.";
+pub(super) const MIRAGE_ESCAPE_PREFIX: &str = ".mirage_e.";
+
+/// Encodes a guest filename for storage inside an overlay layer so literal
+/// guest files starting with `.wh.` or `.mirage_` never collide with overlay
+/// whiteout/opaque/staging metadata.
+pub(super) fn encode_overlay_name(name: &OsStr) -> Cow<'_, OsStr> {
+    use std::os::unix::ffi::OsStrExt;
+    let bytes = name.as_bytes();
+    if (bytes.starts_with(b".wh.") || bytes.starts_with(b".mirage_")) && bytes.len() <= 245 {
+        let mut s = OsString::from(MIRAGE_ESCAPE_PREFIX);
+        s.push(name);
+        Cow::Owned(s)
+    } else {
+        Cow::Borrowed(name)
+    }
+}
+
+/// Decodes a host filename inside an overlay layer back to its guest-visible
+/// name. Returns `None` for internal Mirage staging files (`.mirage_s.*`,
+/// `.mirage_staging.*`) that must be hidden from `readdir` and emptiness checks.
+pub(super) fn decode_overlay_name(name: &OsStr) -> Option<&OsStr> {
+    use std::os::unix::ffi::OsStrExt;
+    let bytes = name.as_bytes();
+    if let Some(unescaped) = bytes.strip_prefix(MIRAGE_ESCAPE_PREFIX.as_bytes()) {
+        Some(OsStr::from_bytes(unescaped))
+    } else if bytes.starts_with(b".mirage_") {
+        None
+    } else {
+        Some(name)
+    }
+}
+
+/// Returns `true` when whiteout naming for `name` must use the fixed-length
+/// hashed form `.wh..wh.h.<16-hex>` (for 252–255 byte `NAME_MAX` filenames or
+/// names that would collide with `.wh..wh..opq` / `.wh..wh.h.*`).
+pub(super) fn wh_uses_hash(name: &OsStr) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let bytes = name.as_bytes();
+    bytes.len() > 251 || bytes == b".wh..opq" || bytes.starts_with(b".wh.h.")
+}
 
 pub(super) fn wh_name(name: &OsStr) -> OsString {
-    let mut s = OsString::from(".wh.");
-    s.push(name);
-    s
+    use std::os::unix::ffi::OsStrExt;
+    if wh_uses_hash(name) {
+        OsString::from(format!(
+            "{WH_HASH_PREFIX}{:016x}",
+            VFS::fnv1a_hash(name.as_bytes())
+        ))
+    } else {
+        let mut s = OsString::from(WH_PREFIX);
+        s.push(name);
+        s
+    }
 }
 
 pub(super) fn wh_path(parent: &Path, name: &OsStr) -> PathBuf {
     parent.join(wh_name(name))
+}
+
+pub(super) fn wh_target_payload(name: &OsStr) -> Option<OsString> {
+    wh_uses_hash(name).then(|| name.to_os_string())
+}
+
+/// Checks whether a whiteout for `guest_name` exists in `parent_dir`.
+/// For hashed whiteouts (`.wh..wh.h.<hex>`), verifies the stored target name
+/// bytes match `guest_name` exactly.
+pub(super) fn is_whiteout_present(parent_dir: &Path, guest_name: &OsStr) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let p = wh_path(parent_dir, guest_name);
+    if p.symlink_metadata().is_err() {
+        return false;
+    }
+    if wh_uses_hash(guest_name) {
+        fs::read(&p).is_ok_and(|bytes| bytes == guest_name.as_bytes())
+    } else {
+        true
+    }
+}
+
+/// If `entry_name` is a whiteout marker (`.wh.<target>` or `.wh..wh.h.<hex>`,
+/// excluding `.wh..wh..opq`), returns the guest filename it hides.
+pub(super) fn read_whiteout_target(entry_name: &OsStr, entry_path: &Path) -> Option<OsString> {
+    use std::os::unix::ffi::{OsStrExt, OsStringExt};
+    let bytes = entry_name.as_bytes();
+    if bytes == WH_WH_OPQ.as_bytes() {
+        None
+    } else if bytes.starts_with(WH_HASH_PREFIX.as_bytes()) {
+        fs::read(entry_path).ok().map(OsString::from_vec)
+    } else {
+        bytes
+            .strip_prefix(WH_PREFIX.as_bytes())
+            .map(|target| OsStr::from_bytes(target).to_os_string())
+    }
+}
+
+/// Joins overlay-encoded guest components onto `base`.
+pub(super) fn join_overlay_encoded(base: &Path, sub_path: &Path) -> PathBuf {
+    let mut out = base.to_path_buf();
+    for comp in sub_path.components() {
+        if let Component::Normal(c) = comp {
+            out.push(&*encode_overlay_name(c));
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod overlay_name_tests {
+    use super::*;
+
+    #[test]
+    fn test_overlay_name_encoding_and_hashed_whiteouts() -> io::Result<()> {
+        assert_eq!(
+            &*encode_overlay_name(OsStr::new("normal.txt")),
+            OsStr::new("normal.txt")
+        );
+        assert_eq!(
+            &*encode_overlay_name(OsStr::new(".wh.foo")),
+            OsStr::new(".mirage_e..wh.foo")
+        );
+        assert_eq!(
+            &*encode_overlay_name(OsStr::new(".mirage_staging.1")),
+            OsStr::new(".mirage_e..mirage_staging.1")
+        );
+        assert_eq!(
+            decode_overlay_name(OsStr::new(".mirage_e..wh.foo")),
+            Some(OsStr::new(".wh.foo"))
+        );
+        assert_eq!(decode_overlay_name(OsStr::new(".mirage_s.00000001")), None);
+
+        // Whiteout hashing boundary: 251 bytes uses `.wh.<name>`, 252..=255 uses
+        // `.wh..wh.h.<16-hex>`.
+        let len251 = "x".repeat(251);
+        let len252 = "x".repeat(252);
+        assert!(!wh_uses_hash(OsStr::new(&len251)));
+        assert!(wh_uses_hash(OsStr::new(&len252)));
+        assert!(wh_uses_hash(OsStr::new(".wh..opq")));
+        assert!(wh_uses_hash(OsStr::new(".wh.h.abc")));
+        assert_eq!(wh_name(OsStr::new(&len252)).len(), 26);
+
+        // Hashed whiteout content verification prevents false match on wrong name.
+        let tmp = tempfile::tempdir()?;
+        let wh = wh_path(tmp.path(), OsStr::new(&len252));
+        fs::write(&wh, len252.as_bytes())?;
+        assert!(is_whiteout_present(tmp.path(), OsStr::new(&len252)));
+        assert_eq!(
+            read_whiteout_target(wh.file_name().unwrap(), &wh),
+            Some(OsString::from(&len252))
+        );
+        fs::write(&wh, b"other_name")?;
+        assert!(!is_whiteout_present(tmp.path(), OsStr::new(&len252)));
+        Ok(())
+    }
 }

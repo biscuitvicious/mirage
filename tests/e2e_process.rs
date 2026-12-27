@@ -8724,3 +8724,494 @@ fn test_synthetic_fd_kernel_backed_cloexec_fchdir_dup_shared_offset(
     let _: () = probe(())?;
     Ok(())
 }
+
+/// Overlay whiteout resurrection semantics: non-creating writes on whiteouted
+/// names return `ENOENT` without resurrecting, while `O_CREAT|O_EXCL`, `mkdir`,
+/// `symlink`, `link`, `mknod`, and frozen-layer `mkdir` resurrect cleanly with
+/// opaque directory markers.
+#[apply(gauntlet_test)]
+fn test_overlay_whiteout_resurrection_and_non_creating_writes(
+    #[case] gauntlet: Gauntlet,
+) -> Result<()> {
+    if !gauntlet.is_library() {
+        return Ok(());
+    }
+
+    let ovl_tmp = tempfile::tempdir()?;
+    let lo = ovl_tmp.path().join("lo");
+    let up = ovl_tmp.path().join("up");
+    fs::create_dir_all(lo.join("gone_dir"))?;
+    fs::create_dir_all(&up)?;
+    fs::write(lo.join("gone.txt"), "lower_gone")?;
+    fs::write(lo.join("gone_sym"), "lower_sym")?;
+    fs::write(lo.join("gone_link"), "lower_link")?;
+    fs::write(lo.join("gone_fifo"), "lower_fifo")?;
+    fs::write(lo.join("gone_dir/old_secret.txt"), "secret")?;
+
+    let frz_tmp = tempfile::tempdir()?;
+    let frz_l0 = frz_tmp.path().join("l0");
+    let frz_l1 = frz_tmp.path().join("l1");
+    let frz_up = frz_tmp.path().join("up");
+    fs::create_dir_all(frz_l0.join("fdir"))?;
+    fs::create_dir_all(&frz_l1)?;
+    fs::create_dir_all(&frz_up)?;
+    fs::write(frz_l0.join("fdir/secret.txt"), "frozen_secret")?;
+    fs::write(frz_l1.join(".wh.fdir"), "")?;
+
+    let mut mounts = gauntlet.mounts.clone();
+    mounts.push(mirage::Mount::Overlay {
+        mount_point: std::path::PathBuf::from("/ovl_s11a"),
+        layers: vec![
+            mirage::tracer::vfs::OverlayLayer::Lower { path: lo },
+            mirage::tracer::vfs::OverlayLayer::Upper {
+                path: up,
+                work: None,
+            },
+        ],
+    });
+    mounts.push(mirage::Mount::Overlay {
+        mount_point: std::path::PathBuf::from("/ovl_s11f"),
+        layers: vec![
+            mirage::tracer::vfs::OverlayLayer::Lower { path: frz_l0 },
+            mirage::tracer::vfs::OverlayLayer::Lower { path: frz_l1 },
+            mirage::tracer::vfs::OverlayLayer::Upper {
+                path: frz_up,
+                work: None,
+            },
+        ],
+    });
+    let gauntlet = gauntlet.with_mounts(mounts);
+
+    let mirage = case_mirage(&gauntlet);
+    let probe = register_guest_entrypoint!(&mirage, |_unused: ()| -> GuestResult<(), String> {
+        let last_err = || io::Error::last_os_error().raw_os_error().unwrap_or(0);
+        let mut failures = Vec::new();
+
+        // Delete lower entries to create upper whiteouts.
+        for p in [
+            "/ovl_s11a/gone.txt",
+            "/ovl_s11a/gone_sym",
+            "/ovl_s11a/gone_link",
+            "/ovl_s11a/gone_fifo",
+            "/ovl_s11a/gone_dir/old_secret.txt",
+        ] {
+            if let Err(e) = fs::remove_file(p) {
+                return Err(format!("remove_file({p}) failed: {e}"));
+            }
+        }
+        if let Err(e) = fs::remove_dir("/ovl_s11a/gone_dir") {
+            return Err(format!("remove_dir(gone_dir) failed: {e}"));
+        }
+
+        // 1. Non-creating writes on whiteouted file MUST return ENOENT and NOT resurrect.
+        let fd = unsafe { libc::open(c"/ovl_s11a/gone.txt".as_ptr(), libc::O_WRONLY) };
+        if fd >= 0 || last_err() != libc::ENOENT {
+            if fd >= 0 {
+                unsafe { libc::close(fd) };
+            }
+            failures.push(format!(
+                "open(whiteout, O_WRONLY): expected (-1, ENOENT), got ({fd}, {})",
+                last_err()
+            ));
+        }
+        if unsafe { libc::chmod(c"/ovl_s11a/gone.txt".as_ptr(), 0o600) } != -1
+            || last_err() != libc::ENOENT
+        {
+            failures.push(format!(
+                "chmod(whiteout): expected ENOENT, got {}",
+                last_err()
+            ));
+        }
+        if unsafe { libc::truncate(c"/ovl_s11a/gone.txt".as_ptr(), 0) } != -1
+            || last_err() != libc::ENOENT
+        {
+            failures.push(format!(
+                "truncate(whiteout): expected ENOENT, got {}",
+                last_err()
+            ));
+        }
+        if std::path::Path::new("/ovl_s11a/gone.txt").exists() {
+            failures.push("non-creating write resurrected /ovl_s11a/gone.txt".into());
+        }
+
+        // 2. O_CREAT | O_EXCL on whiteouted file MUST succeed.
+        let fd = unsafe {
+            libc::open(
+                c"/ovl_s11a/gone.txt".as_ptr(),
+                libc::O_CREAT | libc::O_EXCL | libc::O_WRONLY,
+                0o644,
+            )
+        };
+        if fd < 0 {
+            failures.push(format!(
+                "open(whiteout, O_CREAT|O_EXCL): expected ok, got err={}",
+                last_err()
+            ));
+        } else {
+            let msg = b"resurrected";
+            unsafe {
+                libc::write(fd, msg.as_ptr().cast(), msg.len());
+                libc::close(fd);
+            }
+            match fs::read_to_string("/ovl_s11a/gone.txt") {
+                Ok(s) if s == "resurrected" => {}
+                other => failures.push(format!("read resurrected file: {other:?}")),
+            }
+        }
+
+        // 3. mkdir on whiteouted dir MUST succeed and stay opaque (old lower file hidden).
+        if unsafe { libc::mkdir(c"/ovl_s11a/gone_dir".as_ptr(), 0o755) } != 0 {
+            failures.push(format!("mkdir(whiteouted gone_dir) failed: {}", last_err()));
+        } else {
+            if std::path::Path::new("/ovl_s11a/gone_dir/old_secret.txt").exists() {
+                failures.push("mkdir resurrection leaked lower old_secret.txt".into());
+            }
+            let entries: Vec<_> = fs::read_dir("/ovl_s11a/gone_dir")
+                .map(|rd| rd.flatten().collect())
+                .unwrap_or_default();
+            if !entries.is_empty() {
+                failures.push(format!(
+                    "resurrected gone_dir not empty: {:?}",
+                    entries.iter().map(|e| e.file_name()).collect::<Vec<_>>()
+                ));
+            }
+        }
+
+        // 4. symlink, link, mkfifo on whiteouted names MUST succeed.
+        if let Err(e) = std::os::unix::fs::symlink("gone.txt", "/ovl_s11a/gone_sym") {
+            failures.push(format!("symlink(whiteout) failed: {e}"));
+        }
+        if let Err(e) = fs::hard_link("/ovl_s11a/gone.txt", "/ovl_s11a/gone_link") {
+            failures.push(format!("link(whiteout) failed: {e}"));
+        }
+        if unsafe { libc::mkfifo(c"/ovl_s11a/gone_fifo".as_ptr(), 0o644) } != 0 {
+            failures.push(format!("mkfifo(whiteout) failed: {}", last_err()));
+        }
+
+        // 5. Frozen-layer whiteout resurrection via mkdir MUST create opaque dir.
+        if unsafe { libc::mkdir(c"/ovl_s11f/fdir".as_ptr(), 0o755) } != 0 {
+            failures.push(format!(
+                "mkdir(frozen-whiteouted fdir) failed: {}",
+                last_err()
+            ));
+        } else {
+            if std::path::Path::new("/ovl_s11f/fdir/secret.txt").exists() {
+                failures.push("frozen-layer mkdir resurrection leaked l0 secret.txt".into());
+            }
+            let entries: Vec<_> = fs::read_dir("/ovl_s11f/fdir")
+                .map(|rd| rd.flatten().collect())
+                .unwrap_or_default();
+            if !entries.is_empty() {
+                failures.push(format!(
+                    "frozen resurrected fdir not empty: {:?}",
+                    entries.iter().map(|e| e.file_name()).collect::<Vec<_>>()
+                ));
+            }
+        }
+
+        if !failures.is_empty() {
+            return Err(failures.join("\n"));
+        }
+        Ok(())
+    });
+    let _: () = probe(())?;
+    Ok(())
+}
+
+/// Overlay `unlink`/`rmdir` fidelity: file-vs-dir validation before whiteout,
+/// merged-dir `ENOTEMPTY` without deleting inner whiteouts, `Links::Stop` in
+/// `rmdir_virtual`, deep lower-only `unlink`, RO overlay `EROFS`, and lower
+/// dangling symlink whiteout.
+#[apply(gauntlet_test)]
+fn test_overlay_unlink_rmdir_type_emptiness_deep_ro_and_dangling_symlink(
+    #[case] gauntlet: Gauntlet,
+) -> Result<()> {
+    if !gauntlet.is_library() {
+        return Ok(());
+    }
+
+    let ovl_tmp = tempfile::tempdir()?;
+    let lo = ovl_tmp.path().join("lo");
+    let up = ovl_tmp.path().join("up");
+    fs::create_dir_all(lo.join("lower_dir"))?;
+    fs::create_dir_all(lo.join("merged_dir"))?;
+    fs::create_dir_all(lo.join("empty_dir"))?;
+    fs::create_dir_all(lo.join("partial_dir"))?;
+    fs::create_dir_all(lo.join("deep/a/b/c"))?;
+    fs::create_dir_all(up.join("merged_dir"))?;
+    fs::write(lo.join("lower_file"), "lf")?;
+    fs::write(lo.join("lower_dir/inside.txt"), "in")?;
+    fs::write(lo.join("merged_dir/m.txt"), "m")?;
+    fs::write(lo.join("partial_dir/a.txt"), "a")?;
+    fs::write(lo.join("partial_dir/b.txt"), "b")?;
+    fs::write(lo.join("deep/a/b/c/leaf.txt"), "leaf")?;
+    std::os::unix::fs::symlink("empty_dir", lo.join("sym_to_empty"))?;
+    std::os::unix::fs::symlink("/nonexistent_target_s11", lo.join("dangling_sym"))?;
+
+    let ro_lo = tempfile::tempdir()?;
+    fs::write(ro_lo.path().join("ro.txt"), "ro")?;
+
+    let mut mounts = gauntlet.mounts.clone();
+    mounts.push(mirage::Mount::Overlay {
+        mount_point: std::path::PathBuf::from("/ovl_s11b"),
+        layers: vec![
+            mirage::tracer::vfs::OverlayLayer::Lower { path: lo },
+            mirage::tracer::vfs::OverlayLayer::Upper {
+                path: up,
+                work: None,
+            },
+        ],
+    });
+    mounts.push(mirage::Mount::Overlay {
+        mount_point: std::path::PathBuf::from("/ro_ovl_s11"),
+        layers: vec![mirage::tracer::vfs::OverlayLayer::Lower {
+            path: ro_lo.path().to_path_buf(),
+        }],
+    });
+    let gauntlet = gauntlet.with_mounts(mounts);
+
+    let mirage = case_mirage(&gauntlet);
+    let probe = register_guest_entrypoint!(&mirage, |_unused: ()| -> GuestResult<(), String> {
+        let last_err = || io::Error::last_os_error().raw_os_error().unwrap_or(0);
+        let mut failures = Vec::new();
+
+        // 1. unlink on lower_dir and merged_dir -> EISDIR, neither hidden!
+        for d in ["/ovl_s11b/lower_dir", "/ovl_s11b/merged_dir"] {
+            let c = std::ffi::CString::new(d).unwrap();
+            if unsafe { libc::unlink(c.as_ptr()) } != -1 || last_err() != libc::EISDIR {
+                failures.push(format!(
+                    "unlink({d}): expected (-1, EISDIR), got err={}",
+                    last_err()
+                ));
+            }
+            if !std::path::Path::new(d).is_dir() {
+                failures.push(format!("unlink({d}) hid/removed directory!"));
+            }
+        }
+
+        // 2. rmdir on lower_file and symlink-to-dir -> ENOTDIR, targets intact!
+        if unsafe { libc::rmdir(c"/ovl_s11b/lower_file".as_ptr()) } != -1
+            || last_err() != libc::ENOTDIR
+        {
+            failures.push(format!(
+                "rmdir(lower_file): expected ENOTDIR, got {}",
+                last_err()
+            ));
+        }
+        if !std::path::Path::new("/ovl_s11b/lower_file").exists() {
+            failures.push("rmdir(lower_file) deleted lower_file!".into());
+        }
+        if unsafe { libc::rmdir(c"/ovl_s11b/sym_to_empty".as_ptr()) } != -1
+            || last_err() != libc::ENOTDIR
+        {
+            failures.push(format!(
+                "rmdir(sym_to_empty): expected ENOTDIR, got {}",
+                last_err()
+            ));
+        }
+        if !std::path::Path::new("/ovl_s11b/empty_dir").is_dir() {
+            failures.push("rmdir(sym_to_empty) followed symlink and deleted empty_dir!".into());
+        }
+
+        // 3. rmdir on non-empty lower_dir -> ENOTEMPTY
+        if unsafe { libc::rmdir(c"/ovl_s11b/lower_dir".as_ptr()) } != -1
+            || last_err() != libc::ENOTEMPTY
+        {
+            failures.push(format!(
+                "rmdir(lower_dir): expected ENOTEMPTY, got {}",
+                last_err()
+            ));
+        }
+        if !std::path::Path::new("/ovl_s11b/lower_dir/inside.txt").exists() {
+            failures.push("rmdir(lower_dir) wiped non-empty lower_dir!".into());
+        }
+
+        // 4. Failed rmdir on partial_dir must NOT resurrect previously deleted a.txt!
+        fs::remove_file("/ovl_s11b/partial_dir/a.txt").map_err(|e| format!("remove a.txt: {e}"))?;
+        if unsafe { libc::rmdir(c"/ovl_s11b/partial_dir".as_ptr()) } != -1
+            || last_err() != libc::ENOTEMPTY
+        {
+            failures.push(format!(
+                "rmdir(partial_dir): expected ENOTEMPTY, got {}",
+                last_err()
+            ));
+        }
+        if std::path::Path::new("/ovl_s11b/partial_dir/a.txt").exists() {
+            failures.push("failed rmdir(partial_dir) resurrected deleted a.txt!".into());
+        }
+
+        // 5. Deep lower-only unlink creates missing upper parent chain.
+        if let Err(e) = fs::remove_file("/ovl_s11b/deep/a/b/c/leaf.txt") {
+            failures.push(format!("deep lower-only unlink failed: {e}"));
+        } else if std::path::Path::new("/ovl_s11b/deep/a/b/c/leaf.txt").exists() {
+            failures.push("deep lower-only leaf.txt still visible after unlink".into());
+        }
+
+        // 6. RO overlay unlink returns EROFS (not EACCES).
+        if unsafe { libc::unlink(c"/ro_ovl_s11/ro.txt".as_ptr()) } != -1
+            || last_err() != libc::EROFS
+        {
+            failures.push(format!(
+                "unlink(/ro_ovl_s11/ro.txt): expected EROFS, got {}",
+                last_err()
+            ));
+        }
+
+        // 7. Upper entry shadowing lower dangling symlink -> unlink must whiteout it.
+        fs::remove_file("/ovl_s11b/dangling_sym").map_err(|e| format!("rm dsym 1: {e}"))?;
+        fs::write("/ovl_s11b/dangling_sym", "upper_reg").map_err(|e| format!("write dsym: {e}"))?;
+        fs::remove_file("/ovl_s11b/dangling_sym").map_err(|e| format!("rm dsym 2: {e}"))?;
+        if fs::symlink_metadata("/ovl_s11b/dangling_sym").is_ok() {
+            failures.push("unlinking upper entry resurrected lower dangling symlink!".into());
+        }
+
+        if !failures.is_empty() {
+            return Err(failures.join("\n"));
+        }
+        Ok(())
+    });
+    let _: () = probe(())?;
+    Ok(())
+}
+
+/// Overlay `NAME_MAX` (255-byte) filename support across copy-up, unlink,
+/// readdir, and resurrection, plus literal `.wh.*` and `.mirage_*` guest
+/// filenames without metadata collision.
+#[apply(gauntlet_test)]
+fn test_overlay_name_max_255_and_literal_wh_mirage_filenames(
+    #[case] gauntlet: Gauntlet,
+) -> Result<()> {
+    if !gauntlet.is_library() {
+        return Ok(());
+    }
+
+    let ovl_tmp = tempfile::tempdir()?;
+    let lo = ovl_tmp.path().join("lo");
+    let up = ovl_tmp.path().join("up");
+    fs::create_dir_all(&lo)?;
+    fs::create_dir_all(&up)?;
+    let long_name = "a".repeat(255);
+    fs::write(lo.join(&long_name), "lower_255")?;
+    fs::write(lo.join("foo"), "real_foo")?;
+    fs::write(lo.join("keep_me"), "still_visible")?;
+
+    let mut mounts = gauntlet.mounts.clone();
+    mounts.push(mirage::Mount::Overlay {
+        mount_point: std::path::PathBuf::from("/ovl_s11c"),
+        layers: vec![
+            mirage::tracer::vfs::OverlayLayer::Lower { path: lo },
+            mirage::tracer::vfs::OverlayLayer::Upper {
+                path: up,
+                work: None,
+            },
+        ],
+    });
+    let gauntlet = gauntlet.with_mounts(mounts);
+
+    let mirage = case_mirage(&gauntlet);
+    let probe = register_guest_entrypoint!(&mirage, |_unused: ()| -> GuestResult<(), String> {
+        let mut failures = Vec::new();
+        let long_name = "a".repeat(255);
+        let long_path = format!("/ovl_s11c/{long_name}");
+
+        // 1. Copy-up + write + read on 255-byte filename
+        if let Err(e) = fs::write(&long_path, "upper_255") {
+            failures.push(format!("write 255B file failed: {e}"));
+        } else if fs::read_to_string(&long_path).ok().as_deref() != Some("upper_255") {
+            failures.push("read back 255B file mismatch".into());
+        }
+
+        // 2. Unlink 255-byte file (hashed whiteout), verify hidden in stat & readdir
+        if let Err(e) = fs::remove_file(&long_path) {
+            failures.push(format!("remove_file 255B failed: {e}"));
+        } else {
+            if std::path::Path::new(&long_path).exists() {
+                failures.push("255B file still exists after unlink".into());
+            }
+            let names: std::collections::HashSet<String> = fs::read_dir("/ovl_s11c")
+                .map(|rd| {
+                    rd.flatten()
+                        .map(|e| e.file_name().to_string_lossy().into_owned())
+                        .collect()
+                })
+                .unwrap_or_default();
+            if names.contains(&long_name) {
+                failures.push("255B file still visible in readdir after unlink".into());
+            }
+            if names.iter().any(|n| n.starts_with(".wh.")) {
+                failures.push(format!("whiteout leaked into readdir: {names:?}"));
+            }
+            // Resurrect 255-byte file via O_CREAT|O_EXCL
+            let c_long = std::ffi::CString::new(long_path.as_str()).unwrap();
+            let fd = unsafe {
+                libc::open(
+                    c_long.as_ptr(),
+                    libc::O_CREAT | libc::O_EXCL | libc::O_WRONLY,
+                    0o644,
+                )
+            };
+            if fd < 0 {
+                failures.push(format!(
+                    "resurrect 255B O_CREAT|O_EXCL failed: {}",
+                    io::Error::last_os_error()
+                ));
+            } else {
+                unsafe { libc::close(fd) };
+            }
+        }
+
+        // 3. Literal `.wh.foo`, `.wh..wh..opq`, and `.mirage_staging.x` guest files
+        for (fname, content) in [
+            (".wh.foo", "lit_wh_foo"),
+            (".wh..wh..opq", "lit_opq"),
+            (".mirage_staging.x", "lit_mirage"),
+        ] {
+            let p = format!("/ovl_s11c/{fname}");
+            if let Err(e) = fs::write(&p, content) {
+                failures.push(format!("write({p}) failed: {e}"));
+                continue;
+            }
+            match fs::read_to_string(&p) {
+                Ok(s) if s == content => {}
+                other => failures.push(format!("read({p}): expected {content}, got {other:?}")),
+            }
+        }
+        // Real lower `foo` and `keep_me` must NOT be hidden by literal `.wh.foo` / `.wh..wh..opq`!
+        if fs::read_to_string("/ovl_s11c/foo").ok().as_deref() != Some("real_foo") {
+            failures.push("literal .wh.foo hid lower file /ovl_s11c/foo!".into());
+        }
+        if fs::read_to_string("/ovl_s11c/keep_me").ok().as_deref() != Some("still_visible") {
+            failures.push("literal .wh..wh..opq made /ovl_s11c opaque!".into());
+        }
+        let names: std::collections::HashSet<String> = fs::read_dir("/ovl_s11c")
+            .map(|rd| {
+                rd.flatten()
+                    .map(|e| e.file_name().to_string_lossy().into_owned())
+                    .collect()
+            })
+            .unwrap_or_default();
+        for expected in [
+            ".wh.foo",
+            ".wh..wh..opq",
+            ".mirage_staging.x",
+            "foo",
+            "keep_me",
+        ] {
+            if !names.contains(expected) {
+                failures.push(format!("readdir missing {expected}: {names:?}"));
+            }
+        }
+        if let Err(e) = fs::remove_file("/ovl_s11c/.wh.foo") {
+            failures.push(format!("remove_file(.wh.foo) failed: {e}"));
+        } else if std::path::Path::new("/ovl_s11c/.wh.foo").exists() {
+            failures.push(".wh.foo still exists after unlink".into());
+        }
+
+        if !failures.is_empty() {
+            return Err(failures.join("\n"));
+        }
+        Ok(())
+    });
+    let _: () = probe(())?;
+    Ok(())
+}
