@@ -6,12 +6,18 @@ pub fn track_exit(thread: &mut TracedThread, syscall: &mut CurrentSyscall) {
     let pending_uts = thread.work.pending_uts_open.take();
     let is_synthetic = syscall.tracked.open_is_synthetic;
     let is_cloexec = syscall.tracked.open_is_cloexec;
+    let is_opath = syscall.tracked.open_is_opath;
+    let is_writable_mount = syscall.tracked.open_is_writable_mount;
+    let is_lower_overlay = syscall.tracked.open_is_lower_overlay;
 
     if syscall.tracked.open_is_tmpfile {
         if let Ok(fd) = syscall.result {
             let mut files = thread.env.files.lock();
             files.close_fd(fd);
             files.set_cloexec(fd, is_cloexec);
+            if is_writable_mount {
+                files.writable_mount_fds.insert(fd);
+            }
             debug!(
                 fd,
                 is_cloexec, "open(O_TMPFILE) success (unlinked tmpfile fd)"
@@ -42,6 +48,22 @@ pub fn track_exit(thread: &mut TracedThread, syscall: &mut CurrentSyscall) {
         } else {
             files.synthetic_fds.remove(&fd);
         }
+        if is_opath {
+            files.opath_fds.insert(fd);
+        } else {
+            files.opath_fds.remove(&fd);
+        }
+        if is_writable_mount {
+            files.writable_mount_fds.insert(fd);
+        } else {
+            files.writable_mount_fds.remove(&fd);
+        }
+        if is_lower_overlay {
+            files.lower_overlay_fds.insert(fd);
+        } else {
+            files.lower_overlay_fds.remove(&fd);
+        }
+        files.copied_up_host.remove(&fd);
         files.set_cloexec(fd, is_cloexec);
         // Fresh open gets a fresh open file description (never inherits a prior
         // readdir session that happened to reuse this FD number).

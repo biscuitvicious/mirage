@@ -276,6 +276,20 @@ pub struct FdTable {
     /// across `dup*`/`F_DUPFD*` and `fork()` so duplicated directory FDs share
     /// read/seek offset as POSIX requires.
     pub dir_sessions: HashMap<u64, super::vfs::ReaddirSessionHandle>,
+    /// Set of FDs opened with `O_PATH` (metadata-mutating FD syscalls like
+    /// `fchmod`/`fchown`/`fsetxattr`/`utimensat(fd, NULL)` must fail `EBADF`).
+    pub opath_fds: HashSet<u64>,
+    /// Set of FDs whose guest path lived on a writable mount (or passthrough)
+    /// at `open` time, so open-but-unlinked writable FDs succeed on
+    /// `ftruncate`/`fchmod`/`fallocate` without hitting a whiteout `ENOENT`.
+    pub writable_mount_fds: HashSet<u64>,
+    /// Set of FDs opened `O_RDONLY` on an overlay read-only lower layer
+    /// (requiring CoW protection on metadata-mutating FD syscalls).
+    pub lower_overlay_fds: HashSet<u64>,
+    /// Maps an `O_RDONLY` lower-layer FD to its copied-up upper host path once
+    /// a metadata mutation (`fchmod`/`fsetxattr`/`utimensat(fd, NULL)`) has
+    /// triggered CoW, keeping subsequent `fstat`/`statx`/`fgetxattr` coherent.
+    pub copied_up_host: HashMap<u64, PathBuf>,
 }
 
 impl FdTable {
@@ -285,6 +299,10 @@ impl FdTable {
             synthetic_fds: self.synthetic_fds.clone(),
             cloexec_fds: self.cloexec_fds.clone(),
             dir_sessions: self.dir_sessions.clone(),
+            opath_fds: self.opath_fds.clone(),
+            writable_mount_fds: self.writable_mount_fds.clone(),
+            lower_overlay_fds: self.lower_overlay_fds.clone(),
+            copied_up_host: self.copied_up_host.clone(),
         }
     }
 
@@ -293,6 +311,10 @@ impl FdTable {
         self.synthetic_fds.remove(&fd);
         self.cloexec_fds.remove(&fd);
         self.dir_sessions.remove(&fd);
+        self.opath_fds.remove(&fd);
+        self.writable_mount_fds.remove(&fd);
+        self.lower_overlay_fds.remove(&fd);
+        self.copied_up_host.remove(&fd);
     }
 
     pub fn set_cloexec(&mut self, fd: u64, cloexec: bool) {
@@ -314,10 +336,22 @@ impl FdTable {
         }
         self.set_cloexec(new_fd, cloexec);
 
-        if self.synthetic_fds.contains(&old_fd) {
-            self.synthetic_fds.insert(new_fd);
+        for set in [
+            &mut self.synthetic_fds,
+            &mut self.opath_fds,
+            &mut self.writable_mount_fds,
+            &mut self.lower_overlay_fds,
+        ] {
+            if set.contains(&old_fd) {
+                set.insert(new_fd);
+            } else {
+                set.remove(&new_fd);
+            }
+        }
+        if let Some(host) = self.copied_up_host.get(&old_fd).cloned() {
+            self.copied_up_host.insert(new_fd, host);
         } else {
-            self.synthetic_fds.remove(&new_fd);
+            self.copied_up_host.remove(&new_fd);
         }
 
         if let Some(p) = self.fd_paths.get(&old_fd).cloned() {

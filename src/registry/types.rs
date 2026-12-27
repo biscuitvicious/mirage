@@ -197,10 +197,7 @@ impl SyscallDef {
     /// Returns true if the syscall belongs to the 'access' family (access,
     /// faccessat, etc).
     pub fn is_access(&self) -> bool {
-        // The access family uses 'open_mode' flags but is not an 'open' operation
-        // and does not create a path-backed FD (excludes `creat`, which also
-        // carries an 'open_mode' collection).
-        self.flags_arg_find("open_mode").is_some() && !self.is_open() && !self.creates_path_fd()
+        matches!(self.name, "access" | "faccessat" | "faccessat2")
     }
 }
 

@@ -1,6 +1,6 @@
 use std::{
     ffi::OsStr,
-    fs::read_link,
+    fs::{self, read_link},
     io::{Cursor, Write},
     ops::ControlFlow,
     os::unix::ffi::OsStrExt,
@@ -10,6 +10,7 @@ use std::{
 use anyhow::{Context, Result};
 use nix::errno::Errno;
 use tracing::debug;
+use unicat::ffi::{CStringResultExt, TryToCRope};
 use util::err::IntoNixErrno;
 
 use crate::tracee::registers::EntryStop;
@@ -19,10 +20,173 @@ use crate::{
         generated::{Sysnr, Sysnr::*},
         types::{ArgKind, FdKind},
     },
-    tracer::vfs::Intent,
+    tracer::vfs::{Intent, Links},
 };
 
 use crate::tracer::{thread::TracedThread, work_state::CurrentSyscall};
+
+/// Outcome of checking whether an FD targets a read-only overlay lower layer
+/// that needs CoW redirection before a metadata-mutating syscall.
+pub(super) enum LowerFdCow {
+    /// Not a lower-layer overlay FD — proceed natively on the kernel FD.
+    Native,
+    /// Copied up (or already copied up) to this upper host path.
+    UpperPath(PathBuf),
+    /// Opened `O_RDONLY` on lower and subsequently unlinked while open: must
+    /// neither mutate lower nor resurrect the unlinked name in upper.
+    UnlinkedLower,
+}
+
+/// Ensures an `O_RDONLY` lower-layer overlay FD is copied up to upper before
+/// applying metadata mutations, returning the upper host path to redirect to.
+pub(super) fn resolve_or_copyup_lower_fd(
+    thread: &mut TracedThread,
+    fd: u64,
+) -> std::result::Result<LowerFdCow, Errno> {
+    let (cached_upper, is_lower, guest_path) = {
+        let files = thread.env.files.lock();
+        (
+            files.copied_up_host.get(&fd).cloned(),
+            files.lower_overlay_fds.contains(&fd),
+            files.fd_paths.get(&fd).cloned(),
+        )
+    };
+
+    if let Some(upper) = cached_upper
+        && upper.symlink_metadata().is_ok()
+    {
+        return Ok(LowerFdCow::UpperPath(upper));
+    }
+
+    if !is_lower {
+        return Ok(LowerFdCow::Native);
+    }
+
+    let Some(guest_path) = guest_path else {
+        return Ok(LowerFdCow::Native);
+    };
+
+    let cwd = thread.env.cwd();
+    let vfs = thread.vfs.lock();
+    match vfs.resolve(&guest_path, Intent::Read, Links::Stop, &cwd) {
+        Ok(r) if r.is_virtual => return Ok(LowerFdCow::UnlinkedLower),
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(LowerFdCow::UnlinkedLower);
+        }
+        Err(e) => return Err(e.into_nix()),
+    }
+
+    let copyup = vfs
+        .resolve(&guest_path, Intent::CopyUp, Links::Stop, &cwd)
+        .map_err(|e| e.into_nix())?;
+    vfs.commit(&copyup.mutations).map_err(|e| e.into_nix())?;
+    drop(vfs);
+
+    let upper_path = copyup.host_path;
+    thread
+        .env
+        .files
+        .lock()
+        .copied_up_host
+        .insert(fd, upper_path.clone());
+    Ok(LowerFdCow::UpperPath(upper_path))
+}
+
+/// Rewrites an FD-based syscall (`fchmod`, `fchmodat2("", AT_EMPTY_PATH)`,
+/// `fsetxattr`, `fremovexattr`, `utimensat(fd, NULL)`, `futimesat(fd, NULL)`)
+/// to its path-based upper-layer equivalent when `fd` points to a lower-layer
+/// overlay file (Variant A from Step 14).
+pub(super) fn try_redirect_lower_fd_metadata(
+    thread: &mut TracedThread,
+    syscall: &mut CurrentSyscall,
+    fd: u64,
+) -> Result<ControlFlow<()>> {
+    if thread.env.files.lock().opath_fds.contains(&fd) {
+        super::suppress(thread, syscall, Err(Errno::EBADF))?;
+        return Ok(ControlFlow::Break(()));
+    }
+
+    // Linux `utimensat(fd, NULL, times, flags)` rejects any non-zero `flags`
+    // (including `AT_SYMLINK_NOFOLLOW`) with `EINVAL`.
+    if syscall.nr == utimensat && syscall.args[1] == 0 && syscall.args[3] != 0 {
+        super::suppress(thread, syscall, Err(Errno::EINVAL))?;
+        return Ok(ControlFlow::Break(()));
+    }
+
+    let upper_path = match resolve_or_copyup_lower_fd(thread, fd) {
+        Ok(LowerFdCow::Native) => return Ok(ControlFlow::Continue(())),
+        Ok(LowerFdCow::UnlinkedLower) => {
+            super::suppress(thread, syscall, Ok(0))?;
+            return Ok(ControlFlow::Break(()));
+        }
+        Ok(LowerFdCow::UpperPath(p)) => p,
+        Err(errno) => {
+            super::suppress(thread, syscall, Err(errno))?;
+            return Ok(ControlFlow::Break(()));
+        }
+    };
+
+    let crope = upper_path.try_to_crope().nix()?;
+    let alloc = super::scratch::allocate_scratch_memory(thread, syscall, crope.len())?;
+    thread.tracee.memory.write_rope(&alloc, crope)?;
+
+    let regs = thread.tracee.registers.load::<EntryStop>()?;
+    match syscall.nr {
+        fchmod => {
+            let mode = regs.syscall.args[1];
+            regs.with(|r| {
+                r.syscall.nr = fchmodat;
+                r.syscall.args[0] = libc::AT_FDCWD as u64;
+                r.syscall.args[1] = *alloc;
+                r.syscall.args[2] = mode;
+                r.syscall.args[3] = 0;
+            })?;
+        }
+        fchmodat2 => {
+            regs.with(|r| {
+                r.syscall.args[0] = libc::AT_FDCWD as u64;
+                r.syscall.args[1] = *alloc;
+                r.syscall.args[3] &= !(libc::AT_EMPTY_PATH as u64);
+            })?;
+        }
+        fsetxattr => {
+            regs.with(|r| {
+                r.syscall.nr = lsetxattr;
+                r.syscall.args[0] = *alloc;
+            })?;
+        }
+        fremovexattr => {
+            regs.with(|r| {
+                r.syscall.nr = lremovexattr;
+                r.syscall.args[0] = *alloc;
+            })?;
+        }
+        utimensat => {
+            regs.with(|r| {
+                r.syscall.args[0] = libc::AT_FDCWD as u64;
+                r.syscall.args[1] = *alloc;
+                r.syscall.args[3] = libc::AT_SYMLINK_NOFOLLOW as u64;
+            })?;
+        }
+        #[cfg(target_arch = "x86_64")]
+        futimesat => {
+            regs.with(|r| {
+                r.syscall.args[0] = libc::AT_FDCWD as u64;
+                r.syscall.args[1] = *alloc;
+            })?;
+        }
+        _ => return Ok(ControlFlow::Continue(())),
+    }
+
+    debug!(
+        syscall = %syscall.nr,
+        fd,
+        upper_path = ?upper_path,
+        "Redirected lower-layer FD metadata mutation to copied-up upper path"
+    );
+    Ok(ControlFlow::Break(()))
+}
 
 pub fn resolve_fd(thread: &TracedThread, fd: u64) -> Result<PathBuf> {
     if let Some(path) = thread.env.files.lock().fd_paths.get(&fd).cloned() {
@@ -73,7 +237,14 @@ pub fn try_fd_virtualization(
 ) -> Result<ControlFlow<()>> {
     if matches!(syscall.nr, fgetxattr | flistxattr) {
         let fd = syscall.args[0];
-        if thread.env.files.lock().synthetic_fds.contains(&fd) {
+        let (is_synth, copied_upper) = {
+            let files = thread.env.files.lock();
+            (
+                files.synthetic_fds.contains(&fd),
+                files.copied_up_host.get(&fd).cloned(),
+            )
+        };
+        if is_synth {
             let regs = thread.tracee.registers.load::<EntryStop>()?;
             let res = if syscall.nr == fgetxattr {
                 Err(Errno::ENODATA)
@@ -87,6 +258,24 @@ pub fn try_fd_virtualization(
                 "Synthetic FD: suppressing read-only xattr syscall"
             );
             syscall.suppress(res, &regs)?;
+            return Ok(ControlFlow::Break(()));
+        }
+        if let Some(upper_path) = copied_upper
+            && upper_path.symlink_metadata().is_ok()
+        {
+            let crope = upper_path.try_to_crope().nix()?;
+            let alloc = super::scratch::allocate_scratch_memory(thread, syscall, crope.len())?;
+            thread.tracee.memory.write_rope(&alloc, crope)?;
+            let regs = thread.tracee.registers.load::<EntryStop>()?;
+            let target_nr = if syscall.nr == fgetxattr {
+                lgetxattr
+            } else {
+                llistxattr
+            };
+            regs.with(|r| {
+                r.syscall.nr = target_nr;
+                r.syscall.args[0] = *alloc;
+            })?;
             return Ok(ControlFlow::Break(()));
         }
         return Ok(ControlFlow::Continue(()));
@@ -116,8 +305,38 @@ pub fn try_fd_virtualization(
     }
 
     if syscall.nr == fchown {
+        let raw_fd = fd as i32;
+        if raw_fd < 0 {
+            syscall.suppress(Err(Errno::EBADF), &regs)?;
+            return Ok(ControlFlow::Break(()));
+        }
+        let (is_opath, is_tracked) = {
+            let files = thread.env.files.lock();
+            (
+                files.opath_fds.contains(&fd),
+                files.fd_paths.contains_key(&fd),
+            )
+        };
+        if is_opath {
+            syscall.suppress(Err(Errno::EBADF), &regs)?;
+            return Ok(ControlFlow::Break(()));
+        }
+        let is_open = is_tracked
+            || fs::symlink_metadata(format!("/proc/{}/fd/{}", thread.pid.as_raw(), fd)).is_ok();
+        if !is_open {
+            syscall.suppress(Err(Errno::EBADF), &regs)?;
+            return Ok(ControlFlow::Break(()));
+        }
         debug!(syscall = %syscall.nr, fd, "Mocking fchown in rootless mode");
         syscall.suppress(Ok(0), &regs)?;
+        return Ok(ControlFlow::Break(()));
+    }
+
+    if matches!(
+        syscall.nr,
+        fchmod | fsetxattr | fremovexattr | utimensat | futimesat
+    ) && try_redirect_lower_fd_metadata(thread, syscall, fd)?.is_break()
+    {
         return Ok(ControlFlow::Break(()));
     }
 
@@ -138,10 +357,14 @@ pub(super) fn enforce_fd_write_policy(
     fd: u64,
     intent: Intent,
 ) -> Result<ControlFlow<()>> {
-    let files = thread.env.files.lock();
-    let guest_path = files.fd_paths.get(&fd).cloned();
-    let is_synthetic = files.synthetic_fds.contains(&fd);
-    drop(files);
+    let (guest_path, is_synthetic, is_writable_mount) = {
+        let files = thread.env.files.lock();
+        (
+            files.fd_paths.get(&fd).cloned(),
+            files.synthetic_fds.contains(&fd),
+            files.writable_mount_fds.contains(&fd),
+        )
+    };
 
     if is_synthetic {
         debug!(
@@ -188,6 +411,16 @@ pub(super) fn enforce_fd_write_policy(
                 );
                 super::suppress(thread, syscall, Err(Errno::EROFS))?;
                 return Ok(ControlFlow::Break(()));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && is_writable_mount => {
+                // Open-but-unlinked FD opened on a writable mount: allow the
+                // kernel to operate on the still-open unlinked inode.
+                debug!(
+                    syscall = %syscall.nr,
+                    fd,
+                    ?path,
+                    "Open-but-unlinked writable FD: allowing kernel operation"
+                );
             }
             Err(e) => {
                 super::suppress(thread, syscall, Err(e.into_nix()))?;

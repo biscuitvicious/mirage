@@ -3,12 +3,14 @@ use std::{mem, ops::ControlFlow};
 use anyhow::Result;
 use nix::errno::Errno;
 use tracing::{debug, warn};
+use unicat::ffi::{CStringResultExt, TryToCRope};
 
 use crate::{
     registry::{
         ffi::{stat, statfs, statx},
         generated::Sysnr::*,
     },
+    tracee::registers::EntryStop,
     tracer::{thread::TracedThread, vfs::VFS, work_state::CurrentSyscall},
 };
 
@@ -33,15 +35,36 @@ pub fn fstat_synthetic_entry(
     syscall: &mut CurrentSyscall,
 ) -> Result<ControlFlow<()>> {
     let fd = syscall.args[0];
-    let virtual_path = {
+    let (is_synthetic, virtual_path, copied_upper) = {
         let files = thread.env.files.lock();
-        if !files.synthetic_fds.contains(&fd) {
-            return Ok(ControlFlow::Continue(()));
+        (
+            files.synthetic_fds.contains(&fd),
+            files.fd_paths.get(&fd).cloned(),
+            files.copied_up_host.get(&fd).cloned(),
+        )
+    };
+    if !is_synthetic {
+        if let Some(upper_path) = copied_upper
+            && upper_path.symlink_metadata().is_ok()
+        {
+            let crope = upper_path.try_to_crope().nix()?;
+            let alloc = super::scratch::allocate_scratch_memory(thread, syscall, crope.len())?;
+            thread.tracee.memory.write_rope(&alloc, crope)?;
+            let buf_ptr = syscall.args[1];
+            let regs = thread.tracee.registers.load::<EntryStop>()?;
+            regs.with(|r| {
+                r.syscall.nr = newfstatat;
+                r.syscall.args[0] = libc::AT_FDCWD as u64;
+                r.syscall.args[1] = *alloc;
+                r.syscall.args[2] = buf_ptr;
+                r.syscall.args[3] = libc::AT_SYMLINK_NOFOLLOW as u64;
+            })?;
+            return Ok(ControlFlow::Break(()));
         }
-        let Some(p) = files.fd_paths.get(&fd).cloned() else {
-            return Ok(ControlFlow::Continue(()));
-        };
-        p
+        return Ok(ControlFlow::Continue(()));
+    }
+    let Some(virtual_path) = virtual_path else {
+        return Ok(ControlFlow::Continue(()));
     };
 
     let buf_ptr = syscall.args[1];

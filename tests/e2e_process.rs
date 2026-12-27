@@ -10068,3 +10068,443 @@ fn test_mount_root_ro_file_bind_and_shadowed_mounts(#[case] gauntlet: Gauntlet) 
     );
     Ok(())
 }
+
+/// `O_RDONLY` FDs on overlay lower files must trigger CoW protection (never
+/// mutating the host lower layer) on `fchmod`, `fsetxattr`, `fremovexattr`,
+/// `utimensat(fd, NULL, ...)`, and `fchmodat2(fd, "", ..., AT_EMPTY_PATH)`
+/// while keeping `fstat(fd)` coherent; `O_PATH` FDs and invalid FDs (`fchown(-1)`)
+/// must return `EBADF`; open-but-unlinked writable FDs must succeed on
+/// `ftruncate`/`fchmod` instead of returning `ENOENT`.
+#[apply(gauntlet_test)]
+fn test_lower_fd_cow_protection_unlinked_fd_and_fchown_ebadf(
+    #[case] gauntlet: Gauntlet,
+) -> Result<()> {
+    if !gauntlet.is_library() {
+        return Ok(());
+    }
+
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    let tmp = tempfile::tempdir()?;
+    let lo = tmp.path().join("lo");
+    let up = tmp.path().join("up");
+    fs::create_dir_all(&lo)?;
+    fs::create_dir_all(&up)?;
+
+    let lo_f = lo.join("lo.txt");
+    fs::write(&lo_f, "immutable_lower")?;
+    fs::set_permissions(&lo_f, fs::Permissions::from_mode(0o644))?;
+    let lo_mtime_before = fs::symlink_metadata(&lo_f)?.mtime();
+
+    // Probe xattr support on tmpfs/host FS.
+    let probe_f = tmp.path().join("xattr_probe");
+    fs::write(&probe_f, "x")?;
+    let probe_c = std::ffi::CString::new(probe_f.to_str().unwrap()).unwrap();
+    let xattr_supported = unsafe {
+        libc::lsetxattr(
+            probe_c.as_ptr(),
+            c"user.s15_probe".as_ptr(),
+            c"ok".as_ptr().cast(),
+            2,
+            0,
+        )
+    } == 0;
+
+    fs::write(lo.join("opath.txt"), "opath_lo")?;
+    fs::write(lo.join("unlinked_rw.txt"), "0123456789")?;
+    fs::write(lo.join("unlinked_lo.txt"), "unlinked_lower")?;
+    fs::set_permissions(
+        lo.join("unlinked_lo.txt"),
+        fs::Permissions::from_mode(0o644),
+    )?;
+
+    let mut mounts = gauntlet.mounts.clone();
+    mounts.push(mirage::Mount::Overlay {
+        mount_point: std::path::PathBuf::from("/ovl_s15"),
+        layers: vec![
+            mirage::tracer::vfs::OverlayLayer::Lower { path: lo.clone() },
+            mirage::tracer::vfs::OverlayLayer::Upper {
+                path: up.clone(),
+                work: None,
+            },
+        ],
+    });
+    let gauntlet = gauntlet.with_mounts(mounts);
+
+    let mirage = case_mirage(&gauntlet);
+    let probe = register_guest_entrypoint!(
+        &mirage,
+        |xattr_supported: bool| -> GuestResult<(), String> {
+            let mut failures = Vec::new();
+            let last_err = || io::Error::last_os_error().raw_os_error().unwrap_or(0);
+
+            // 1. O_RDONLY lower FD: fchmod, utimensat(fd, NULL), fsetxattr, fgetxattr,
+            //    fremovexattr.
+            let fd = unsafe { libc::open(c"/ovl_s15/lo.txt".as_ptr(), libc::O_RDONLY) };
+            if fd < 0 {
+                return Err(format!("open lo.txt failed: {}", last_err()));
+            }
+
+            // Invalid flags on utimensat(fd, NULL, ...) -> EINVAL.
+            let rc_bad_ut = unsafe {
+                libc::utimensat(
+                    fd,
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    libc::AT_SYMLINK_NOFOLLOW,
+                )
+            };
+            if rc_bad_ut != -1 || last_err() != libc::EINVAL {
+                failures.push(format!(
+                "utimensat(fd, NULL, AT_SYMLINK_NOFOLLOW): expected (-1, EINVAL), got ({rc_bad_ut}, {})",
+                last_err()
+            ));
+            }
+
+            if unsafe { libc::fchmod(fd, 0o600) } != 0 {
+                failures.push(format!("fchmod(lower_rd_fd, 0600) failed: {}", last_err()));
+            }
+
+            let target_ts = [
+                libc::timespec {
+                    tv_sec: 1_550_000_000,
+                    tv_nsec: 0,
+                },
+                libc::timespec {
+                    tv_sec: 1_550_000_000,
+                    tv_nsec: 0,
+                },
+            ];
+            if unsafe { libc::utimensat(fd, std::ptr::null(), target_ts.as_ptr(), 0) } != 0 {
+                failures.push(format!(
+                    "utimensat(lower_rd_fd, NULL) failed: {}",
+                    last_err()
+                ));
+            }
+
+            // Both stat(path) and fstat(fd) must reflect the copied-up mode and mtime!
+            if let Ok(st_path) = fs::symlink_metadata("/ovl_s15/lo.txt") {
+                if (st_path.mode() & 0o777) != 0o600 || st_path.mtime() != 1_550_000_000 {
+                    failures.push(format!(
+                        "stat(/ovl_s15/lo.txt) mismatch: mode={:#o} mtime={}",
+                        st_path.mode() & 0o777,
+                        st_path.mtime()
+                    ));
+                }
+            } else {
+                failures.push("stat(/ovl_s15/lo.txt) failed after fchmod".into());
+            }
+            let mut fst: libc::stat = unsafe { std::mem::zeroed() };
+            if unsafe { libc::fstat(fd, &mut fst) } != 0 {
+                failures.push(format!("fstat(lower_rd_fd) failed: {}", last_err()));
+            } else if ((fst.st_mode as u32) & 0o777) != 0o600 || fst.st_mtime != 1_550_000_000 {
+                failures.push(format!(
+                    "fstat(lower_rd_fd) stale after CoW: mode={:#o} mtime={}",
+                    (fst.st_mode as u32) & 0o777,
+                    fst.st_mtime
+                ));
+            }
+
+            if xattr_supported {
+                if unsafe {
+                    libc::fsetxattr(
+                        fd,
+                        c"user.s15_key".as_ptr(),
+                        c"cow_val".as_ptr().cast(),
+                        7,
+                        0,
+                    )
+                } != 0
+                {
+                    failures.push(format!("fsetxattr(lower_rd_fd) failed: {}", last_err()));
+                } else {
+                    let mut xbuf = [0u8; 16];
+                    let xn = unsafe {
+                        libc::fgetxattr(fd, c"user.s15_key".as_ptr(), xbuf.as_mut_ptr().cast(), 16)
+                    };
+                    if xn != 7 || &xbuf[..7] != b"cow_val" {
+                        failures.push(format!(
+                            "fgetxattr(lower_rd_fd) after fsetxattr: xn={xn} err={}",
+                            last_err()
+                        ));
+                    }
+                    if unsafe { libc::fremovexattr(fd, c"user.s15_key".as_ptr()) } != 0 {
+                        failures.push(format!("fremovexattr(lower_rd_fd) failed: {}", last_err()));
+                    }
+                }
+            }
+            unsafe { libc::close(fd) };
+
+            // 2. O_PATH FD must return EBADF on raw fchmod/fchown/utimensat without copy-up.
+            //    (Invoke raw syscalls directly because musl's `libc::fchmod`/`fchown` wrappers
+            //    catch EBADF and fall back to `/proc/self/fd/<N>`.)
+            let sys_fchmod = mirage::registry::generated::Sysnr::fchmod.id() as libc::c_long;
+            let sys_fchown = mirage::registry::generated::Sysnr::fchown.id() as libc::c_long;
+            let opath_fd = unsafe { libc::open(c"/ovl_s15/opath.txt".as_ptr(), libc::O_PATH) };
+            if opath_fd < 0 {
+                failures.push(format!("open O_PATH failed: {}", last_err()));
+            } else {
+                let rc1 = unsafe { libc::syscall(sys_fchmod, opath_fd, 0o600) };
+                if rc1 != -1 || last_err() != libc::EBADF {
+                    failures.push(format!(
+                        "fchmod(O_PATH): expected EBADF, got ({rc1}, {})",
+                        last_err()
+                    ));
+                }
+                let rc2 = unsafe { libc::syscall(sys_fchown, opath_fd, 0, 0) };
+                if rc2 != -1 || last_err() != libc::EBADF {
+                    failures.push(format!(
+                        "fchown(O_PATH): expected EBADF, got ({rc2}, {})",
+                        last_err()
+                    ));
+                }
+                let rc3 =
+                    unsafe { libc::utimensat(opath_fd, std::ptr::null(), std::ptr::null(), 0) };
+                if rc3 != -1 || last_err() != libc::EBADF {
+                    failures.push(format!(
+                        "utimensat(O_PATH, NULL): expected EBADF, got ({rc3}, {})",
+                        last_err()
+                    ));
+                }
+                unsafe { libc::close(opath_fd) };
+            }
+
+            // 3. Open-but-unlinked writable FD succeeds on ftruncate & fchmod (not ENOENT!).
+            let ufd = unsafe { libc::open(c"/ovl_s15/unlinked_rw.txt".as_ptr(), libc::O_RDWR) };
+            if ufd < 0 {
+                failures.push(format!("open unlinked_rw failed: {}", last_err()));
+            } else {
+                if let Err(e) = fs::remove_file("/ovl_s15/unlinked_rw.txt") {
+                    failures.push(format!("unlink unlinked_rw failed: {e}"));
+                }
+                if unsafe { libc::ftruncate(ufd, 4) } != 0 {
+                    failures.push(format!(
+                        "ftruncate on open-but-unlinked writable FD failed: {}",
+                        last_err()
+                    ));
+                }
+                if unsafe { libc::fchmod(ufd, 0o600) } != 0 {
+                    failures.push(format!(
+                        "fchmod on open-but-unlinked writable FD failed: {}",
+                        last_err()
+                    ));
+                }
+                unsafe { libc::close(ufd) };
+            }
+
+            // 4. Open-but-unlinked O_RDONLY lower FD: fchmod must neither mutate lower nor
+            //    resurrect.
+            let lfd = unsafe { libc::open(c"/ovl_s15/unlinked_lo.txt".as_ptr(), libc::O_RDONLY) };
+            if lfd >= 0 {
+                let _ = fs::remove_file("/ovl_s15/unlinked_lo.txt");
+                let _ = unsafe { libc::fchmod(lfd, 0o600) };
+                unsafe { libc::close(lfd) };
+                if std::path::Path::new("/ovl_s15/unlinked_lo.txt").exists() {
+                    failures
+                        .push("fchmod on unlinked lower FD resurrected unlinked_lo.txt!".into());
+                }
+            }
+
+            // 5. fchown(-1, 0, 0) must fail EBADF (not succeed!).
+            let rc_bad = unsafe { libc::fchown(-1, 0, 0) };
+            if rc_bad != -1 || last_err() != libc::EBADF {
+                failures.push(format!(
+                    "fchown(-1, 0, 0): expected (-1, EBADF), got ({rc_bad}, {})",
+                    last_err()
+                ));
+            }
+
+            if !failures.is_empty() {
+                return Err(failures.join("\n"));
+            }
+            Ok(())
+        }
+    );
+    let _: () = probe(xattr_supported)?;
+
+    // Lower host layer must be 100% untouched!
+    let lo_after = fs::symlink_metadata(&lo_f)?;
+    assert_eq!(
+        lo_after.mode() & 0o777,
+        0o644,
+        "lower lo.txt mode was mutated!"
+    );
+    assert_eq!(
+        lo_after.mtime(),
+        lo_mtime_before,
+        "lower lo.txt mtime was mutated!"
+    );
+    assert!(
+        !up.join("opath.txt").exists(),
+        "O_PATH EBADF must not copy up lower file"
+    );
+    assert_eq!(
+        fs::symlink_metadata(lo.join("unlinked_lo.txt"))?.mode() & 0o777,
+        0o644,
+        "lower unlinked_lo.txt mode was mutated!"
+    );
+    Ok(())
+}
+
+/// `access` / `faccessat` / `faccessat2` must evaluate against `virtual_identity`
+/// (`ruid`/`rgid` by default, `euid`/`egid` with `AT_EACCESS`, virtual root
+/// `uid == 0` rules including `X_OK` requiring an exec bit on non-dirs) and VFS
+/// mount writability (writable overlay lower `W_OK` without copy-up, RO mount
+/// `EROFS`, virtual ancestor mode validation and invalid-mode `EINVAL`).
+#[apply(gauntlet_test)]
+fn test_access_faccessat_virtual_identity_and_overlay_semantics(
+    #[case] gauntlet: Gauntlet,
+) -> Result<()> {
+    if !gauntlet.is_library() {
+        return Ok(());
+    }
+
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempfile::tempdir()?;
+    let lo = tmp.path().join("lo");
+    let up = tmp.path().join("up");
+    let ro = tmp.path().join("ro");
+    let virt_ro_child = tmp.path().join("virt_ro_child");
+    fs::create_dir_all(&lo)?;
+    fs::create_dir_all(&up)?;
+    fs::create_dir_all(&ro)?;
+    fs::create_dir_all(&virt_ro_child)?;
+
+    fs::write(lo.join("ro444.txt"), "lower_444")?;
+    fs::set_permissions(lo.join("ro444.txt"), fs::Permissions::from_mode(0o444))?;
+    fs::write(lo.join("exec555.txt"), "#!/bin/sh\n")?;
+    fs::set_permissions(lo.join("exec555.txt"), fs::Permissions::from_mode(0o555))?;
+    fs::write(ro.join("ro.txt"), "ro_file")?;
+    fs::set_permissions(ro.join("ro.txt"), fs::Permissions::from_mode(0o666))?;
+
+    let mut mounts = gauntlet.mounts.clone();
+    mounts.push(mirage::Mount::Overlay {
+        mount_point: std::path::PathBuf::from("/ovl_acc_s15"),
+        layers: vec![
+            mirage::tracer::vfs::OverlayLayer::Lower { path: lo },
+            mirage::tracer::vfs::OverlayLayer::Upper {
+                path: up.clone(),
+                work: None,
+            },
+        ],
+    });
+    mounts.push(mirage::Mount::Bind {
+        mount_point: std::path::PathBuf::from("/ro_acc_s15"),
+        host: ro,
+        mode: Some(AccessMode::ReadOnly),
+    });
+    mounts.push(mirage::Mount::Bind {
+        mount_point: std::path::PathBuf::from("/virt_ro_s15/child"),
+        host: virt_ro_child,
+        mode: Some(AccessMode::ReadOnly),
+    });
+    let gauntlet = gauntlet.with_mounts(mounts);
+
+    let mirage = case_mirage(&gauntlet).uid(0).gid(0);
+    let probe = register_guest_entrypoint!(&mirage, |_unused: ()| -> GuestResult<(), String> {
+        let mut failures = Vec::new();
+        let last_err = || io::Error::last_os_error().raw_os_error().unwrap_or(0);
+        let sys_faccessat2 = mirage::registry::generated::Sysnr::faccessat2.id() as libc::c_long;
+
+        // 1. As virtual root (uid=0, euid=0): W_OK on 0444 file in writable overlay -> 0 (and NO
+        //    copy-up!).
+        if unsafe { libc::access(c"/ovl_acc_s15/ro444.txt".as_ptr(), libc::W_OK) } != 0 {
+            failures.push(format!(
+                "root access(ovl 0444, W_OK) failed: {}",
+                last_err()
+            ));
+        }
+        //    X_OK on 0444 non-dir -> EACCES (root still needs >= 1 exec bit on files!).
+        let rc_x = unsafe { libc::access(c"/ovl_acc_s15/ro444.txt".as_ptr(), libc::X_OK) };
+        if rc_x != -1 || last_err() != libc::EACCES {
+            failures.push(format!(
+                "root access(0444, X_OK): expected (-1, EACCES), got ({rc_x}, {})",
+                last_err()
+            ));
+        }
+        //    X_OK on 0555 file -> 0.
+        if unsafe { libc::access(c"/ovl_acc_s15/exec555.txt".as_ptr(), libc::X_OK) } != 0 {
+            failures.push(format!("root access(0555, X_OK) failed: {}", last_err()));
+        }
+        //    W_OK on RO mount -> EROFS even as virtual root!
+        let rc_ro = unsafe { libc::access(c"/ro_acc_s15/ro.txt".as_ptr(), libc::W_OK) };
+        if rc_ro != -1 || last_err() != libc::EROFS {
+            failures.push(format!(
+                "root access(RO mount, W_OK): expected (-1, EROFS), got ({rc_ro}, {})",
+                last_err()
+            ));
+        }
+
+        // 2. Virtual ancestor validation: F_OK/R_OK/X_OK succeed, invalid mode -> EINVAL, RO
+        //    virtual ancestor W_OK -> EROFS.
+        if unsafe { libc::access(c"/virt_ro_s15".as_ptr(), libc::R_OK | libc::X_OK) } != 0 {
+            failures.push(format!(
+                "access(virtual ancestor, R_OK|X_OK) failed: {}",
+                last_err()
+            ));
+        }
+        let rc_inv = unsafe { libc::access(c"/virt_ro_s15".as_ptr(), 0xFF) };
+        if rc_inv != -1 || last_err() != libc::EINVAL {
+            failures.push(format!(
+                "access(virtual ancestor, 0xFF): expected (-1, EINVAL), got ({rc_inv}, {})",
+                last_err()
+            ));
+        }
+        let rc_bad_flag = unsafe {
+            libc::syscall(
+                sys_faccessat2,
+                libc::AT_FDCWD,
+                c"/ovl_acc_s15/ro444.txt".as_ptr(),
+                libc::F_OK,
+                0x8000,
+            )
+        };
+        if rc_bad_flag != -1 || last_err() != libc::EINVAL {
+            failures.push(format!(
+                "faccessat2 invalid flag: expected (-1, EINVAL), got ({rc_bad_flag}, {})",
+                last_err()
+            ));
+        }
+
+        // 3. Drop ruid to 1000 while keeping euid=0: access() checks ruid=1000 -> EACCES on 0444
+        //    file; faccessat2(..., AT_EACCESS) checks euid=0 -> 0!
+        if unsafe { libc::setreuid(1000, 0) } != 0 {
+            return Err(format!("setreuid(1000, 0) failed: {}", last_err()));
+        }
+        let rc_real = unsafe { libc::access(c"/ovl_acc_s15/ro444.txt".as_ptr(), libc::W_OK) };
+        if rc_real != -1 || last_err() != libc::EACCES {
+            failures.push(format!(
+                "access(ruid=1000, euid=0, 0444, W_OK): expected (-1, EACCES), got ({rc_real}, {})",
+                last_err()
+            ));
+        }
+        let rc_eff = unsafe {
+            libc::syscall(
+                sys_faccessat2,
+                libc::AT_FDCWD,
+                c"/ovl_acc_s15/ro444.txt".as_ptr(),
+                libc::W_OK,
+                0x200i32, // AT_EACCESS (portable across glibc/musl/Android)
+            )
+        };
+        if rc_eff != 0 {
+            failures.push(format!(
+                "faccessat2(ruid=1000, euid=0, 0444, W_OK, AT_EACCESS): expected 0, got ({rc_eff}, {})",
+                last_err()
+            ));
+        }
+
+        if !failures.is_empty() {
+            return Err(failures.join("\n"));
+        }
+        Ok(())
+    });
+    let _: () = probe(())?;
+
+    assert!(
+        !up.join("ro444.txt").exists(),
+        "access(W_OK) must NOT copy up lower file into upper"
+    );
+    Ok(())
+}

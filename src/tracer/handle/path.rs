@@ -9,7 +9,7 @@ use anyhow::{Result, anyhow, bail};
 use nix::errno::Errno;
 use tracing::{Level, debug, info, warn};
 
-use unicat::ffi::{CStringResultExt, TryToCRope, TryToCString};
+use unicat::ffi::{CStringResultExt, TryToCRope};
 use util::err::IntoNixErrno;
 
 use crate::{
@@ -370,7 +370,11 @@ fn handle_empty_path_at(
     let at_empty = libc::AT_EMPTY_PATH as u64;
     match syscall.nr {
         fchmodat2 if (syscall.args[3] & at_empty) != 0 => {
-            let _ = fd::enforce_fd_write_policy(thread, syscall, syscall.args[0], Intent::Write)?;
+            let fd = syscall.args[0];
+            if fd::enforce_fd_write_policy(thread, syscall, fd, Intent::Write)?.is_break() {
+                return Ok(());
+            }
+            let _ = fd::try_redirect_lower_fd_metadata(thread, syscall, fd)?;
         }
         newfstatat if (syscall.args[3] & at_empty) != 0 => {
             handle_empty_path_stat(thread, syscall, def)?;
@@ -424,18 +428,45 @@ fn handle_empty_path_at(
 }
 
 fn handle_empty_path_stat(
-    thread: &TracedThread,
+    thread: &mut TracedThread,
     syscall: &mut CurrentSyscall,
     def: &SyscallDef,
 ) -> anyhow::Result<()> {
     let fd = syscall.args[0];
-    let virtual_path = {
+    let (is_synthetic, virtual_path, copied_upper) = {
         let files = thread.env.files.lock();
-        if !files.synthetic_fds.contains(&fd) {
-            return Ok(());
-        }
-        files.fd_paths.get(&fd).cloned()
+        (
+            files.synthetic_fds.contains(&fd),
+            files.fd_paths.get(&fd).cloned(),
+            files.copied_up_host.get(&fd).cloned(),
+        )
     };
+    if !is_synthetic {
+        if let Some(upper_path) = copied_upper
+            && upper_path.symlink_metadata().is_ok()
+        {
+            let crope = upper_path.try_to_crope().nix()?;
+            let alloc = super::scratch::allocate_scratch_memory(thread, syscall, crope.len())?;
+            thread.tracee.memory.write_rope(&alloc, crope)?;
+            let regs = thread.tracee.registers.load::<EntryStop>()?;
+            if syscall.nr == crate::registry::generated::Sysnr::statx {
+                regs.with(|r| {
+                    r.syscall.args[0] = libc::AT_FDCWD as u64;
+                    r.syscall.args[1] = *alloc;
+                    r.syscall.args[2] = (r.syscall.args[2] & !(libc::AT_EMPTY_PATH as u64))
+                        | (libc::AT_SYMLINK_NOFOLLOW as u64);
+                })?;
+            } else {
+                regs.with(|r| {
+                    r.syscall.args[0] = libc::AT_FDCWD as u64;
+                    r.syscall.args[1] = *alloc;
+                    r.syscall.args[3] = (r.syscall.args[3] & !(libc::AT_EMPTY_PATH as u64))
+                        | (libc::AT_SYMLINK_NOFOLLOW as u64);
+                })?;
+            }
+        }
+        return Ok(());
+    }
     let Some(virtual_path) = virtual_path else {
         return Ok(());
     };
@@ -486,15 +517,25 @@ fn auto_resolve_path_arg(
         return handle_empty_path_at(thread, syscall, def);
     }
 
-    let mut effective_intent = intent;
-    if intent == Intent::Read
-        && def.is_access()
-        && let Some((mode_idx, _)) = def.flags_arg_find("open_mode")
-    {
-        let mode = syscall.args[mode_idx];
-        if (mode & libc::W_OK as u64) != 0 {
-            debug!("Using CheckWrite for {} W_OK check", syscall.nr);
-            effective_intent = Intent::CheckWrite;
+    let effective_intent = intent;
+    if def.is_access() {
+        let (mode_idx, _) = def
+            .flags_arg_find("open_mode")
+            .expect("access syscall must have open_mode flags in registry");
+        let mode = syscall.args[mode_idx] as i32;
+        if (mode & !0x7) != 0 {
+            let regs = thread.tracee.registers.load::<EntryStop>()?;
+            syscall.suppress(Err(Errno::EINVAL), &regs)?;
+            return Ok(());
+        }
+        if syscall.nr == crate::registry::generated::Sysnr::faccessat2 {
+            let flags = syscall.args[3] as i32;
+            let known = LINUX_AT_EACCESS | libc::AT_SYMLINK_NOFOLLOW | libc::AT_EMPTY_PATH;
+            if (flags & !known) != 0 {
+                let regs = thread.tracee.registers.load::<EntryStop>()?;
+                syscall.suppress(Err(Errno::EINVAL), &regs)?;
+                return Ok(());
+            }
         }
     }
 
@@ -855,36 +896,64 @@ fn auto_resolve_path_arg(
         return Ok(());
     }
 
-    if effective_intent == Intent::CheckWrite {
+    if def.is_access() {
         let (mode_idx, _) = def
             .flags_arg_find("open_mode")
-            .expect("CheckWrite intent requires open_mode flags in registry");
+            .expect("access syscall must have open_mode flags in registry");
         let mode = syscall.args[mode_idx] as i32;
-
-        if (mode & !0x7) != 0 {
-            debug!(
-                ?mode,
-                "faccessat called with invalid mode bits, suppressing with EINVAL"
-            );
-            let regs = thread.tracee.registers.load::<EntryStop>()?;
-            syscall.suppress(Err(Errno::EINVAL), &regs)?;
-            return Ok(());
-        }
-
-        let flags = def
-            .flags_arg_find("faccessat_flags")
-            .map(|(i, _)| syscall.args[i] as i32)
-            .unwrap_or(0);
-
-        let c_path = resolved.host_path.try_to_cstring().nix()?;
-
-        let result = unsafe { libc::faccessat(libc::AT_FDCWD, c_path.as_ptr(), mode, flags) };
-        let regs = thread.tracee.registers.load::<EntryStop>()?;
-        if result == 0 {
-            syscall.suppress(Ok(0), &regs)?;
+        let flags = if syscall.nr == crate::registry::generated::Sysnr::faccessat2 {
+            syscall.args[3] as i32
         } else {
-            syscall.suppress(Err(Errno::last()), &regs)?;
-        }
+            0
+        };
+
+        let result: std::result::Result<(), Errno> = if resolved.is_virtual {
+            let (is_ro, file_mode) = {
+                let vfs = thread.vfs.lock();
+                let parent_writable = vfs
+                    .find_mount(&guest_path)
+                    .is_some_and(|m| m.has_writable_layer());
+                let has_writable = parent_writable && vfs.has_writable_mount_below(&guest_path);
+                if has_writable {
+                    (false, 0o777u32)
+                } else {
+                    (true, 0o555u32)
+                }
+            };
+            let id = thread.env.identity.lock().clone();
+            evaluate_access_permissions(mode, flags, true, is_ro, file_mode, 0, 0, &id)
+        } else {
+            let meta_res = if links == Links::Stop {
+                fs::symlink_metadata(&resolved.host_path)
+            } else {
+                fs::metadata(&resolved.host_path)
+            };
+            match meta_res {
+                Err(e) => Err(e.into_nix()),
+                Ok(meta) => {
+                    use std::os::unix::fs::MetadataExt;
+                    let is_ro = thread
+                        .vfs
+                        .lock()
+                        .is_read_only(&guest_path, &cwd)
+                        .unwrap_or(false);
+                    let id = thread.env.identity.lock().clone();
+                    evaluate_access_permissions(
+                        mode,
+                        flags,
+                        meta.is_dir(),
+                        is_ro,
+                        meta.mode(),
+                        meta.uid(),
+                        meta.gid(),
+                        &id,
+                    )
+                }
+            }
+        };
+
+        let regs = thread.tracee.registers.load::<EntryStop>()?;
+        syscall.suppress(result.map(|()| 0), &regs)?;
         return Ok(());
     }
 
@@ -1062,6 +1131,22 @@ fn auto_resolve_path_arg(
 
         if def.creates_path_fd() {
             syscall.tracked.open_is_cloexec = open_info.is_cloexec();
+            syscall.tracked.open_is_opath = open_info.is_opath();
+            let (is_writable_mount, is_lower_overlay) = if virtual_open_backing {
+                (false, false)
+            } else {
+                let vfs = thread.vfs.lock();
+                let writable = !vfs.is_read_only(&guest_path, &cwd).unwrap_or(false);
+                let is_lower = writable
+                    && vfs.find_mount(&guest_path).is_some_and(|m| {
+                        m.as_any().is::<vfs::OverlayFilesystem>()
+                            && m.writable_host_for(Path::new(""))
+                                .is_some_and(|uh| !resolved.host_path.starts_with(&uh))
+                    });
+                (writable, is_lower)
+            };
+            syscall.tracked.open_is_writable_mount = is_writable_mount;
+            syscall.tracked.open_is_lower_overlay = is_lower_overlay;
             if open_info.is_tmpfile() {
                 syscall.tracked.open_is_tmpfile = true;
             } else {
@@ -1071,6 +1156,71 @@ fn auto_resolve_path_arg(
         }
     }
     Ok(())
+}
+
+/// Portable Linux `AT_EACCESS` (`0x200`, absent from Android Bionic `libc`).
+const LINUX_AT_EACCESS: i32 = 0x200;
+
+/// Evaluates Linux `access(2)` / `faccessat(2)` / `faccessat2(2)` permission
+/// checks against `VirtualIdentity` (`ruid`/`rgid` by default, `euid`/`egid`
+/// when `AT_EACCESS` is set) and VFS mount writability (`EROFS` for `W_OK` on
+/// read-only mounts, Linux root `uid == 0` `CAP_DAC_OVERRIDE` rules including
+/// requiring at least one execute bit for `X_OK` on non-directories).
+#[allow(clippy::too_many_arguments)]
+fn evaluate_access_permissions(
+    mode: i32,
+    flags: i32,
+    is_dir: bool,
+    is_ro: bool,
+    file_mode: u32,
+    file_uid: u32,
+    file_gid: u32,
+    id: &crate::tracer::process_env::VirtualIdentity,
+) -> std::result::Result<(), Errno> {
+    if mode == libc::F_OK {
+        return Ok(());
+    }
+    if (mode & libc::W_OK) != 0 && is_ro {
+        return Err(Errno::EROFS);
+    }
+
+    let use_effective = (flags & LINUX_AT_EACCESS) != 0;
+    let (uid, gid) = if use_effective {
+        (id.euid, id.egid)
+    } else {
+        (id.uid, id.gid)
+    };
+
+    if uid == 0 {
+        if (mode & libc::X_OK) != 0 && !is_dir && (file_mode & 0o111) == 0 {
+            return Err(Errno::EACCES);
+        }
+        return Ok(());
+    }
+
+    let perm_bits = if uid == file_uid {
+        (file_mode >> 6) & 0o7
+    } else if gid == file_gid || id.groups.contains(&file_gid) {
+        (file_mode >> 3) & 0o7
+    } else {
+        file_mode & 0o7
+    };
+
+    let mut needed = 0u32;
+    if (mode & libc::R_OK) != 0 {
+        needed |= 0o4;
+    }
+    if (mode & libc::W_OK) != 0 {
+        needed |= 0o2;
+    }
+    if (mode & libc::X_OK) != 0 {
+        needed |= 0o1;
+    }
+    if (perm_bits & needed) == needed {
+        Ok(())
+    } else {
+        Err(Errno::EACCES)
+    }
 }
 
 #[tracing::instrument(level = Level::DEBUG, skip(thread, syscall, entry_regs, def), err)]
@@ -1494,5 +1644,114 @@ mod tests {
         );
 
         Ok(())
+    }
+
+    #[test]
+    fn test_evaluate_access_permissions_dac_branches() {
+        use crate::tracer::process_env::VirtualIdentity;
+
+        let id = VirtualIdentity {
+            uid: 1000,
+            ruid: 1000,
+            euid: 0,
+            suid: 0,
+            fsuid: 0,
+            gid: 1000,
+            rgid: 1000,
+            egid: 0,
+            sgid: 0,
+            fsgid: 0,
+            groups: vec![2000],
+        };
+
+        // F_OK always succeeds regardless of mode bits or RO.
+        assert_eq!(
+            evaluate_access_permissions(libc::F_OK, 0, false, true, 0o000, 9999, 9999, &id),
+            Ok(())
+        );
+        // W_OK on RO fails EROFS even for root (AT_EACCESS -> euid=0).
+        assert_eq!(
+            evaluate_access_permissions(
+                libc::W_OK,
+                LINUX_AT_EACCESS,
+                false,
+                true,
+                0o777,
+                0,
+                0,
+                &id
+            ),
+            Err(Errno::EROFS)
+        );
+        // Root X_OK: allowed on 0000 dir, denied on 0644 file, allowed on 0100 file.
+        assert_eq!(
+            evaluate_access_permissions(
+                libc::X_OK,
+                LINUX_AT_EACCESS,
+                true,
+                false,
+                0o000,
+                9999,
+                9999,
+                &id
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            evaluate_access_permissions(
+                libc::X_OK,
+                LINUX_AT_EACCESS,
+                false,
+                false,
+                0o644,
+                0,
+                0,
+                &id
+            ),
+            Err(Errno::EACCES)
+        );
+        assert_eq!(
+            evaluate_access_permissions(
+                libc::X_OK,
+                LINUX_AT_EACCESS,
+                false,
+                false,
+                0o001,
+                9999,
+                9999,
+                &id
+            ),
+            Ok(())
+        );
+        // Owner, supplementary group, and other permission triplets (ruid=1000, groups=[2000]).
+        assert_eq!(
+            evaluate_access_permissions(
+                libc::R_OK | libc::W_OK,
+                0,
+                false,
+                false,
+                0o600,
+                1000,
+                9999,
+                &id
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            evaluate_access_permissions(libc::R_OK, 0, false, false, 0o040, 9999, 2000, &id),
+            Ok(())
+        );
+        assert_eq!(
+            evaluate_access_permissions(libc::W_OK, 0, false, false, 0o040, 9999, 2000, &id),
+            Err(Errno::EACCES)
+        );
+        assert_eq!(
+            evaluate_access_permissions(libc::R_OK, 0, false, false, 0o004, 9999, 9999, &id),
+            Ok(())
+        );
+        assert_eq!(
+            evaluate_access_permissions(libc::X_OK, 0, false, false, 0o004, 9999, 9999, &id),
+            Err(Errno::EACCES)
+        );
     }
 }

@@ -179,6 +179,19 @@ pub struct TrackedSyscallState {
     /// True when the current `open*` carried `O_CLOEXEC`.
     pub open_is_cloexec: bool,
 
+    /// True when the current `open*` carried `O_PATH`.
+    pub open_is_opath: bool,
+
+    /// True when the current `open*` resolved onto a writable mount (or
+    /// passthrough), recorded at `open` exit so open-but-unlinked writable FDs
+    /// keep working after their path is whiteouted.
+    pub open_is_writable_mount: bool,
+
+    /// True when the current `open*` opened a file on a read-only lower layer
+    /// of a writable overlay (requiring CoW protection on metadata-mutating FD
+    /// syscalls).
+    pub open_is_lower_overlay: bool,
+
     /// Guest path saved at entry time for chdir, used at exit to update CWD.
     pub chdir_guest_path: Option<PathBuf>,
 
