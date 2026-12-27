@@ -214,6 +214,45 @@ pub struct Hypervisor {
     scratch_held_threads: Vec<(Pid, WaitStatus)>,
 }
 
+/// Action when `waitpid(non_leader_pid, WNOHANG | __WALL)` returns `ECHILD`.
+#[derive(Debug, PartialEq, Eq)]
+enum NonLeaderEchildAction {
+    /// The TGID already has a wait status ready (`PTRACE_EVENT_EXEC`, or a
+    /// terminal status if killed mid-`de_thread()`).
+    DispatchTgid(Pid, WaitStatus),
+    /// A non-leader thread with an in-flight `execve`/`execveat` morphed into
+    /// its TGID via `de_thread()` (which silently self-reaps the old leader
+    /// with no exit status, leaving it in `self.threads`) and is still loading
+    /// the new image before `PTRACE_EVENT_EXEC`. Keep `old_tid` tracked so
+    /// `collect_wait_pids` keeps polling `tgid` and its `CurrentSyscall::execve`
+    /// survives.
+    KeepPendingMorph,
+    /// Thread is genuinely gone; remove `old_tid` from `self.threads`.
+    DropDead,
+}
+
+fn is_thread_execing(thread: &TracedThread) -> bool {
+    use crate::registry::generated::Sysnr::{execve, execveat};
+    thread
+        .work
+        .current_syscall
+        .as_ref()
+        .is_some_and(|s| matches!(s.nr, execve | execveat))
+}
+
+fn classify_non_leader_echild(
+    is_execing: bool,
+    tgid_pid: Pid,
+    tgid_wait: Result<WaitStatus, nix::errno::Errno>,
+) -> NonLeaderEchildAction {
+    match tgid_wait {
+        Ok(WaitStatus::StillAlive) if is_execing => NonLeaderEchildAction::KeepPendingMorph,
+        Ok(WaitStatus::StillAlive) => NonLeaderEchildAction::DropDead,
+        Ok(st) => NonLeaderEchildAction::DispatchTgid(tgid_pid, st),
+        Err(_) => NonLeaderEchildAction::DropDead,
+    }
+}
+
 // Hypervisor
 // ==========================================
 
@@ -736,26 +775,39 @@ impl Hypervisor {
                         }
                     }
                     Err(nix::Error::ECHILD) => {
-                        // If a non-leader thread just morphed into its TGID via
-                        // `de_thread()`, poll the TGID immediately before
-                        // assuming the thread disappeared.
-                        let morphed_tgid = self
+                        let morphed = self
                             .threads
                             .get(&pid)
                             .filter(|t| t.pid.as_raw() != t.tgid)
-                            .map(|t| Pid::from_raw(t.tgid));
-                        if let Some(tgid_pid) = morphed_tgid
-                            && let Ok(st) = linux::ptrace::waitpid(
+                            .map(|t| (Pid::from_raw(t.tgid), is_thread_execing(t)));
+                        if let Some((tgid_pid, is_execing)) = morphed {
+                            let tgid_wait = linux::ptrace::waitpid(
                                 tgid_pid,
                                 Some(WaitPidFlag::WNOHANG | WaitPidFlag::__WALL),
-                            )
-                            && !matches!(st, WaitStatus::StillAlive)
-                        {
-                            self.record_root_exit_if_last_thread(tgid_pid, st);
-                            if let Err(e) = self.dispatch_wait_status(tgid_pid, st) {
-                                warn!(?tgid_pid, error = ?e, "Error occurred in morphed TGID dispatch");
+                            );
+                            match classify_non_leader_echild(is_execing, tgid_pid, tgid_wait) {
+                                NonLeaderEchildAction::KeepPendingMorph => continue,
+                                NonLeaderEchildAction::DispatchTgid(tgid_pid, st) => {
+                                    if !self.threads.contains_key(&tgid_pid)
+                                        && matches!(
+                                            st,
+                                            WaitStatus::Exited(..) | WaitStatus::Signaled(..)
+                                        )
+                                    {
+                                        self.threads.remove(&pid);
+                                    }
+                                    self.record_root_exit_if_last_thread(tgid_pid, st);
+                                    if let Err(e) = self.dispatch_wait_status(tgid_pid, st) {
+                                        warn!(
+                                            ?tgid_pid,
+                                            error = ?e,
+                                            "Error occurred in morphed TGID dispatch"
+                                        );
+                                    }
+                                    continue;
+                                }
+                                NonLeaderEchildAction::DropDead => {}
                             }
-                            continue;
                         }
                         // Gone: drop it.
                         self.threads.remove(&pid);
@@ -984,15 +1036,28 @@ impl Hypervisor {
                         if let Some(thread) = self.threads.get(&pid) {
                             if thread.pid.as_raw() != thread.tgid {
                                 let tgid_pid = Pid::from_raw(thread.tgid);
-                                if let Ok(st) = linux::ptrace::waitpid(
+                                let is_execing = is_thread_execing(thread);
+                                let tgid_wait = linux::ptrace::waitpid(
                                     tgid_pid,
                                     Some(WaitPidFlag::WNOHANG | WaitPidFlag::__WALL),
-                                ) && !matches!(st, WaitStatus::StillAlive)
-                                {
-                                    for dead in dead_pids {
-                                        self.threads.remove(&dead);
+                                );
+                                match classify_non_leader_echild(is_execing, tgid_pid, tgid_wait) {
+                                    NonLeaderEchildAction::KeepPendingMorph => continue,
+                                    NonLeaderEchildAction::DispatchTgid(_, st) => {
+                                        for dead in dead_pids {
+                                            self.threads.remove(&dead);
+                                        }
+                                        if !self.threads.contains_key(&tgid_pid)
+                                            && matches!(
+                                                st,
+                                                WaitStatus::Exited(..) | WaitStatus::Signaled(..)
+                                            )
+                                        {
+                                            self.threads.remove(&pid);
+                                        }
+                                        return Ok(st);
                                     }
-                                    return Ok(st);
+                                    NonLeaderEchildAction::DropDead => {}
                                 }
                             }
                             dead_pids.push(pid);
@@ -2018,5 +2083,53 @@ mod tests {
             "wait_next must exit immediately on ECHILD, took {:?}",
             start.elapsed()
         );
+    }
+
+    #[test]
+    fn test_classify_non_leader_echild_all_branches() {
+        use crate::{
+            registry::generated::Sysnr::{execve, execveat, futex},
+            tracee::thread::TraceeThread,
+            tracer::work_state::CurrentSyscall,
+        };
+
+        let tgid = Pid::from_raw(1234);
+
+        assert_eq!(
+            classify_non_leader_echild(true, tgid, Ok(WaitStatus::StillAlive)),
+            NonLeaderEchildAction::KeepPendingMorph
+        );
+        assert_eq!(
+            classify_non_leader_echild(false, tgid, Ok(WaitStatus::StillAlive)),
+            NonLeaderEchildAction::DropDead
+        );
+
+        let exec_ev = WaitStatus::PtraceEvent(
+            tgid,
+            nix::sys::signal::Signal::SIGTRAP,
+            libc::PTRACE_EVENT_EXEC,
+        );
+        assert_eq!(
+            classify_non_leader_echild(false, tgid, Ok(exec_ev)),
+            NonLeaderEchildAction::DispatchTgid(tgid, exec_ev)
+        );
+        assert_eq!(
+            classify_non_leader_echild(true, tgid, Err(nix::errno::Errno::ECHILD)),
+            NonLeaderEchildAction::DropDead
+        );
+
+        let vfs = Shared::new(VFS::default());
+        let stats = Shared::new(ProgramStats::default());
+        let id = IdentityConfig::from_host();
+        let mut thread = TracedThread::new(TraceeThread::new(tgid), vfs, stats, &id);
+        let dummy_state = crate::tracee::syscall_info::ProgramState { pc: 0, sp: 0 };
+
+        assert!(!is_thread_execing(&thread));
+        thread.work.current_syscall = Some(CurrentSyscall::new(futex, [0; 6], dummy_state));
+        assert!(!is_thread_execing(&thread));
+        thread.work.current_syscall = Some(CurrentSyscall::new(execve, [0; 6], dummy_state));
+        assert!(is_thread_execing(&thread));
+        thread.work.current_syscall = Some(CurrentSyscall::new(execveat, [0; 6], dummy_state));
+        assert!(is_thread_execing(&thread));
     }
 }
