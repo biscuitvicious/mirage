@@ -429,9 +429,9 @@ pub fn entry_stop(
         };
         let cmd_guest = match cmd_guest_res {
             Ok(p) => p,
-            Err(e) => {
-                debug!(error = %e, "Failed to resolve guest path for execve/execveat (EBADF)");
-                syscall.suppress(Err(Errno::EBADF), entry_regs)?;
+            Err(errno) => {
+                debug!(?errno, "Failed to resolve guest path for execve/execveat");
+                syscall.suppress(Err(errno), entry_regs)?;
                 return Ok(());
             }
         };

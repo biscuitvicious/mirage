@@ -1,60 +1,7 @@
-use std::ops::ControlFlow;
-
-use crate::registry::{SyscallPaths, generated::Sysnr};
 use anyhow::{Context, Result};
-use tracing::{debug, info, warn};
+use tracing::info;
 
-use crate::tracer::{
-    handle::auto_resolve::AutoResolvePath, thread::TracedThread, work_state::CurrentSyscall,
-};
-
-pub fn track_entry(thread: &TracedThread, syscall: &mut CurrentSyscall) {
-    if AutoResolvePath::of(Sysnr::chdir).is_none() {
-        return;
-    }
-
-    if let Ok(SyscallPaths::Single(p)) =
-        crate::registry::GLOBAL_REGISTRY.paths(syscall.nr, &syscall.args, &thread.tracee)
-        && let Some(path_str) = p.path
-    {
-        match super::path::resolve_guest_path(thread, &path_str, p.dirfd) {
-            Ok(guest_path) => {
-                syscall.tracked.chdir_guest_path = Some(guest_path);
-            }
-            Err(e) => {
-                warn!(path = ?path_str, dirfd = ?p.dirfd, error = %e, "Failed to resolve guest path for chdir");
-            }
-        }
-    }
-}
-
-pub fn virtual_ancestor_entry(
-    thread: &mut TracedThread,
-    syscall: &mut CurrentSyscall,
-) -> Result<ControlFlow<()>> {
-    let Some(paths) = super::try_read_paths_entry(thread, syscall)? else {
-        return Ok(ControlFlow::Break(()));
-    };
-    let path = match paths {
-        SyscallPaths::Single(p) => match p.path {
-            Some(path) => path,
-            None => return Ok(ControlFlow::Continue(())),
-        },
-        _ => return Ok(ControlFlow::Continue(())),
-    };
-
-    if !thread.vfs.lock().is_ancestor_of_mount(&path) {
-        return Ok(ControlFlow::Continue(()));
-    }
-
-    thread.env.fs.lock().cwd = path.to_path_buf();
-    syscall.tracked.chdir_guest_path = None;
-
-    debug!(?path, "CHDIR: Suppressing chdir to virtual ancestor");
-
-    super::suppress(thread, syscall, Ok(0))?;
-    Ok(ControlFlow::Break(()))
-}
+use crate::tracer::{thread::TracedThread, work_state::CurrentSyscall};
 
 pub fn chdir_exit(thread: &mut TracedThread, syscall: &mut CurrentSyscall) -> Result<()> {
     if let Some(guest_path) = syscall.tracked.chdir_guest_path.take()

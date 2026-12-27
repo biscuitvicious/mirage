@@ -1,6 +1,5 @@
 use crate::registry::generated::Sysnr::*;
 use anyhow::Result;
-use nix::errno::Errno;
 use tracing::{debug, info, warn};
 
 use util::err::IntoNixErrno;
@@ -39,17 +38,17 @@ pub fn handle_rename(thread: &mut TracedThread, syscall: &mut CurrentSyscall) ->
 
     let old_guest = match super::path::resolve_guest_path(thread, &old_path, dfds.0) {
         Ok(p) => p,
-        Err(e) => {
-            warn!(?old_path, dirfd = ?dfds.0, error = %e, "Failed to resolve old path for rename");
-            syscall.suppress(Err(Errno::EBADF), &regs)?;
+        Err(errno) => {
+            warn!(?old_path, dirfd = ?dfds.0, ?errno, "Failed to resolve old path for rename");
+            syscall.suppress(Err(errno), &regs)?;
             return Ok(());
         }
     };
     let new_guest = match super::path::resolve_guest_path(thread, &new_path, dfds.1) {
         Ok(p) => p,
-        Err(e) => {
-            warn!(?new_path, dirfd = ?dfds.1, error = %e, "Failed to resolve new path for rename");
-            syscall.suppress(Err(Errno::EBADF), &regs)?;
+        Err(errno) => {
+            warn!(?new_path, dirfd = ?dfds.1, ?errno, "Failed to resolve new path for rename");
+            syscall.suppress(Err(errno), &regs)?;
             return Ok(());
         }
     };

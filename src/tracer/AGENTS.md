@@ -51,7 +51,7 @@ tracer/
 | Task | Location | Notes |
 |------|----------|-------|
 | Add syscall handler | `handle/` + `hypervisor.rs` dispatch | One module per domain (e.g. `socket.rs` for `AF_UNIX` `bind`/`connect`/`sendto`/`sendmsg`/`sendmmsg` path virtualization, `getsockname`/`getpeername`/`accept`/`accept4`/`recvfrom`/`recvmsg`/`recvmmsg` reverse-mapping, and `SCM_RIGHTS` FD tracking). Free functions taking `&mut TracedThread`. Supplemental `SyscallDef` entries not yet emitted by `mirage-registry-gen` (e.g., `*xattr`, `inotify_add_watch`, `fanotify_mark`, `fchmodat2`, `bind`, `connect`) live in `src/registry/extra.rs`. Guest memory reads at entry use `try_guest_entry`/`try_read_paths_entry` + `read_exact_into`/`read_bytes_exact` so faults return `-EFAULT` cleanly. |
-| Fix path resolution | `vfs/resolve.rs`, `vfs/mod.rs` | Check `AutoResolvePath` config first. `openat2` `open_how.resolve` flags (`RESOLVE_NO_XDEV`, `RESOLVE_NO_MAGICLINKS`, `RESOLVE_NO_SYMLINKS`, `RESOLVE_BENEATH`, `RESOLVE_IN_ROOT`) are enforced via `VFS::resolve_with_flags`; `O_NOFOLLOW`/`AT_SYMLINK_NOFOLLOW`, `O_PATH`/accmode-3 `Intent::Read`, `O_TMPFILE` FD tracking, and `AT_EMPTY_PATH` (`newfstatat`/`statx`/`fchownat`/`fchmodat2`/`linkat`/`execveat`) are handled in `handle/{path,open,link,execve}.rs`. |
+| Fix path resolution | `vfs/resolve.rs`, `vfs/mod.rs` | Check `AutoResolvePath` config first. `VFS::resolve` walks components iteratively left-to-right (expanding symlinks before `..`, enforcing trailing-slash directory requirements, `MAXSYMLINKS = 40` with no artificial total-depth cap, raw `PATH_MAX` before `cwd` join, and empty-path `ENOENT`), returning canonical resolved `guest_path` for `chdir` and dirfds. `openat2` `open_how.resolve` flags (`RESOLVE_NO_XDEV`, `RESOLVE_NO_MAGICLINKS`, `RESOLVE_NO_SYMLINKS`, `RESOLVE_BENEATH`, `RESOLVE_IN_ROOT`) are enforced via `VFS::resolve_with_flags`; `getcwd` is handled completely at entry (with VFS existence check); `/proc` magic links (`self`, `thread-self`, `tgid`, `task/<tid>`, normalized `.` segments, synthetic FD readlink) are parsed via `proc_fd::parse_self_proc_link`. |
 | Fix CoW / overlay | `vfs/ops.rs` | Atomic copy-up via staging + rename. Opaque dirs via `.wh..wh..opq`. |
 | Fix seccomp filter | `seccomp.rs` | BPF generation. `setuid`/`setgid`/`setresuid`/etc virtualized/mocked. |
 | Fix UTS/host name | `identity.rs` | `uname` zero-pads the full 65-byte `nodename` (always) and `domainname` (when configured) from `Shared<UtsState>`; `sethostname`/`setdomainname` are suppressed at entry (`EPERM` unless virtual `euid == 0`, `EINVAL` on length, `EFAULT` on unreadable pointer); `open*` on `/proc/sys/kernel/{hostname,domainname}` redirects to a temporary backing file (unlinked at open exit; writable opens require virtual `euid == 0` and flush eagerly on `uname`/`open`/`sethostname`/`close`/exit). `$HOSTNAME` is seeded from the virtual name in `bootstrap.rs`. |
@@ -86,7 +86,7 @@ tracer/
 
 - Overlay stack: lower (RO) → upper (RW) → workdir. CoW on first write.
 - Atomic copy-up via staging file + rename.
-- Resolution limits: 40 symlinks, 255 path components.
+- Resolution limits: 40 symlink hops (`ELOOP`), raw syscall pathname `PATH_MAX` = 4096 (`ENAMETOOLONG`), left-to-right component walking with trailing-slash enforcement.
 - Whiteout files: `.wh.<name>` in upper layer. Unlink checks ALL lower layers before creating whiteout.
 - `EXDEV` enforced for cross-virtual-mount renames.
 - `/dev`, `/proc`, `/sys` pass through to host untouched.

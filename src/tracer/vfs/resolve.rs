@@ -88,20 +88,45 @@ use super::{
     cache::{CacheKey, ResolutionFingerprint},
 };
 
-/// Bundles mutable state threaded through the recursive resolution loop.
+/// Returns `true` if `path` has a trailing `/` (other than bare `"/"`).
+pub(crate) fn has_trailing_slash(path: &Path) -> bool {
+    let bytes = path.as_os_str().as_bytes();
+    bytes.len() > 1 && bytes.ends_with(b"/")
+}
+
+/// Returns `true` if `path` syntactically requires the final resolved target
+/// to be a directory (either a trailing `/` or a trailing `/.` component).
+pub(crate) fn path_requires_dir(path: &Path) -> bool {
+    let bytes = path.as_os_str().as_bytes();
+    if bytes.len() > 1 && bytes.ends_with(b"/") {
+        return true;
+    }
+    bytes.ends_with(b"/.")
+}
+
+/// Returns `true` if `path` contains any `.` or `..` component.
+fn has_dot_components(path: &Path) -> bool {
+    let bytes = path.as_os_str().as_bytes();
+    if bytes == b"." || bytes == b".." || bytes.ends_with(b"/.") || bytes.ends_with(b"/..") {
+        return true;
+    }
+    path.components()
+        .any(|c| matches!(c, Component::CurDir | Component::ParentDir))
+}
+
+/// Bundles mutable state threaded through the resolution loop.
 /// Keeps function signatures manageable while allowing the resolver to
-/// track symlink depth, total depth, and the fingerprint for caching.
+/// track symlink depth and the fingerprint for caching.
 ///
 /// Shared with `Filesystem::resolve` implementations (notably
 /// `OverlayFilesystem`) that need to accumulate mutations and track
-/// virtual-upper state across the recursive component loop. The type itself
+/// virtual-upper state across the component loop. The type itself
 /// is `pub` (matching `Filesystem::resolve`'s trait-level visibility), but
 /// its fields stay `pub(super)` — only VFS-internal code constructs or reads
 /// them directly.
 #[derive(Default, Clone)]
 pub struct ResolveContext {
     pub(super) symlink_count: usize,
-    pub(super) total_depth_count: usize,
     pub(super) fingerprint: ResolutionFingerprint,
     /// Tracks directories that we have planned to create in the upper layer
     /// but haven't physically created yet. Key is the host path.
@@ -220,10 +245,43 @@ impl VFS {
     ) -> io::Result<ResolutionResult> {
         let start = std::time::Instant::now();
 
-        let normalized = super::normalize_path(cwd.join(guest_path));
+        if guest_path.as_os_str().is_empty() {
+            return self
+                .stats
+                .lock()
+                .vfs
+                .resolve
+                .record(Err(io::Error::from_raw_os_error(libc::ENOENT)), start);
+        }
+
+        // Enforce Linux `PATH_MAX` on the raw pathname before joining with
+        // `cwd`, matching `getname_flags` (so a valid relative path inside a
+        // deep `cwd` is not falsely rejected).
+        if guest_path.as_os_str().as_bytes().len() + 1 > 4096 {
+            return self
+                .stats
+                .lock()
+                .vfs
+                .resolve
+                .record(Err(io::Error::from_raw_os_error(libc::ENAMETOOLONG)), start);
+        }
+
+        let requires_dir = path_requires_dir(guest_path);
+        let base = super::normalize_path(cwd);
+        let raw_abs = if guest_path.is_absolute() {
+            guest_path.to_path_buf()
+        } else {
+            base.join(guest_path)
+        };
+        let cache_path = if has_dot_components(&raw_abs) {
+            raw_abs
+        } else {
+            super::normalize_path(&raw_abs)
+        };
 
         let key = CacheKey {
-            guest_path: normalized.clone(),
+            guest_path: cache_path,
+            requires_dir,
             op,
             symlinks,
         };
@@ -233,12 +291,12 @@ impl VFS {
         // a result computed across a mode flip / mount mutation is dropped.
         let epoch = self.resolution_cache.epoch();
         let result = if let Some(result) = self.resolution_cache.lookup(&key, epoch) {
-            trace!(path = %normalized.display(), "Cache HIT");
+            trace!(path = %guest_path.display(), "Cache HIT");
             self.stats.lock().vfs.record_cache_hit();
             Ok(result)
         } else {
             let mut ctx = ResolveContext::default();
-            let result = self.resolve_impl(&normalized, op, symlinks, &mut ctx);
+            let result = self.resolve_impl(guest_path, &base, op, symlinks, &mut ctx);
 
             if let Ok(mut res) = result {
                 self.stats.lock().vfs.record_cache_miss();
@@ -247,7 +305,7 @@ impl VFS {
 
                 self.resolution_cache
                     .insert(key, res.clone(), ctx.fingerprint, epoch);
-                trace!(path = %normalized.display(), "Cache MISS");
+                trace!(path = %guest_path.display(), "Cache MISS");
                 Ok(res)
             } else {
                 result
@@ -287,7 +345,11 @@ impl VFS {
             return Err(io::Error::from_raw_os_error(libc::EINVAL));
         }
 
-        if raw_path.as_os_str().len() + 1 > 4096 {
+        if raw_path.as_os_str().is_empty() {
+            return Err(io::Error::from_raw_os_error(libc::ENOENT));
+        }
+
+        if raw_path.as_os_str().as_bytes().len() + 1 > 4096 {
             return Err(io::Error::from_raw_os_error(libc::ENAMETOOLONG));
         }
 
@@ -299,6 +361,7 @@ impl VFS {
         let start_mount = self.mount_identity(&root_base);
         let mut ctx = ResolveContext::default();
         const MAX_SYMLINKS: usize = 40;
+        let mut requires_dir = path_requires_dir(raw_path);
 
         let mut cur = if in_root {
             root_base.clone()
@@ -369,7 +432,14 @@ impl VFS {
                 return Err(io::Error::from_raw_os_error(libc::ELOOP));
             }
 
-            let first_op = if is_last && symlinks == Links::Stop {
+            let effective_symlinks =
+                if is_last && requires_dir && !matches!(op, Intent::Delete | Intent::Mkdir) {
+                    Links::Follow
+                } else {
+                    symlinks
+                };
+
+            let first_op = if is_last && effective_symlinks == Links::Stop {
                 op
             } else {
                 Intent::Read
@@ -378,7 +448,7 @@ impl VFS {
             let mut res = self.resolve_prefix(&cur, &cur, first_op, &mut ctx);
             let mut cached_file_type = res.as_ref().ok().and_then(|r| r.file_type);
 
-            if is_last && symlinks == Links::Follow && op != Intent::Read {
+            if is_last && effective_symlinks == Links::Follow && op != Intent::Read {
                 let needs_upgrade = match &res {
                     Ok(r) => match cached_file_type {
                         Some(ft) => !ft.is_symlink(),
@@ -406,7 +476,7 @@ impl VFS {
                     .map(|m| m.file_type())
             });
 
-            if res.is_virtual || res.host_path.as_os_str().is_empty() || file_type.is_none() {
+            if res.is_virtual || self.is_ancestor_of_mount(&cur) {
                 if is_last {
                     res.mutations = ctx.mutations;
                     return Ok(res);
@@ -415,64 +485,91 @@ impl VFS {
                 continue;
             }
 
-            if file_type.unwrap().is_symlink() {
-                if is_last && symlinks == Links::Stop {
-                    res.mutations = ctx.mutations;
-                    return Ok(res);
+            match file_type {
+                None => {
+                    if is_last {
+                        res.mutations = ctx.mutations;
+                        return Ok(res);
+                    }
+                    if matches!(
+                        queue.front().map(|s| s.as_bytes()),
+                        Some(b"..") | Some(b".")
+                    ) {
+                        return Err(io::Error::from_raw_os_error(libc::ENOENT));
+                    }
+                    last_res = Some(res);
                 }
-                if no_symlinks {
-                    return Err(io::Error::from_raw_os_error(libc::ELOOP));
-                }
-                ctx.symlink_count += 1;
-                if ctx.symlink_count > MAX_SYMLINKS {
-                    return Err(io::Error::from_raw_os_error(libc::ELOOP));
-                }
+                Some(ft) if ft.is_symlink() => {
+                    if is_last && effective_symlinks == Links::Stop {
+                        res.mutations = ctx.mutations;
+                        return Ok(res);
+                    }
+                    if no_symlinks {
+                        return Err(io::Error::from_raw_os_error(libc::ELOOP));
+                    }
+                    ctx.symlink_count += 1;
+                    if ctx.symlink_count > MAX_SYMLINKS {
+                        return Err(io::Error::from_raw_os_error(libc::ELOOP));
+                    }
 
-                let target = if let Some(super::VfsMutation::CopyUp { from, .. }) =
-                    ctx.mutations.iter().rev().find(|m| {
-                        matches!(m, super::VfsMutation::CopyUp { to, .. } if to == &res.host_path)
-                    }) {
-                    fs::read_link(from)?
-                } else {
-                    fs::read_link(&res.host_path)?
-                };
-
-                if beneath && target.is_absolute() {
-                    return Err(io::Error::from_raw_os_error(libc::EXDEV));
-                }
-
-                if target.is_absolute() {
-                    cur = if in_root {
-                        root_base.clone()
+                    let target = if let Some(super::VfsMutation::CopyUp { from, .. }) =
+                        ctx.mutations.iter().rev().find(|m| {
+                            matches!(m, super::VfsMutation::CopyUp { to, .. } if to == &res.host_path)
+                        }) {
+                        fs::read_link(from)?
                     } else {
-                        PathBuf::from("/")
+                        fs::read_link(&res.host_path)?
                     };
-                    if no_xdev && self.mount_identity(&cur) != start_mount {
+
+                    if beneath && target.is_absolute() {
                         return Err(io::Error::from_raw_os_error(libc::EXDEV));
                     }
-                } else {
-                    cur.pop();
-                }
 
-                let mut target_comps: Vec<OsString> = Vec::new();
-                for c in target.components() {
-                    match c {
-                        Component::RootDir | Component::Prefix(_) => {}
-                        Component::CurDir => target_comps.push(OsString::from(".")),
-                        Component::ParentDir => target_comps.push(OsString::from("..")),
-                        Component::Normal(s) => target_comps.push(s.to_os_string()),
+                    if is_last && path_requires_dir(&target) {
+                        requires_dir = true;
                     }
+
+                    if target.is_absolute() {
+                        cur = if in_root {
+                            root_base.clone()
+                        } else {
+                            PathBuf::from("/")
+                        };
+                        if no_xdev && self.mount_identity(&cur) != start_mount {
+                            return Err(io::Error::from_raw_os_error(libc::EXDEV));
+                        }
+                    } else {
+                        cur.pop();
+                    }
+
+                    let mut target_comps: Vec<OsString> = Vec::new();
+                    for c in target.components() {
+                        match c {
+                            Component::RootDir | Component::Prefix(_) => {}
+                            Component::CurDir => target_comps.push(OsString::from(".")),
+                            Component::ParentDir => target_comps.push(OsString::from("..")),
+                            Component::Normal(s) => target_comps.push(s.to_os_string()),
+                        }
+                    }
+                    for c in target_comps.into_iter().rev() {
+                        queue.push_front(c);
+                    }
+                    last_res = None;
                 }
-                for c in target_comps.into_iter().rev() {
-                    queue.push_front(c);
-                }
-                last_res = None;
-            } else {
-                if is_last {
+                Some(ft) if !ft.is_dir() => {
+                    if !is_last || (requires_dir && op != Intent::Mkdir) {
+                        return Err(io::Error::from_raw_os_error(libc::ENOTDIR));
+                    }
                     res.mutations = ctx.mutations;
                     return Ok(res);
                 }
-                last_res = Some(res);
+                Some(_) => {
+                    if is_last {
+                        res.mutations = ctx.mutations;
+                        return Ok(res);
+                    }
+                    last_res = Some(res);
+                }
             }
         }
 
@@ -488,58 +585,82 @@ impl VFS {
 
     fn resolve_impl(
         &self,
-        guest_path: &Path,
+        raw_path: &Path,
+        base_dir: &Path,
         op: Intent,
         symlinks: Links,
         ctx: &mut ResolveContext,
     ) -> io::Result<ResolutionResult> {
-        let span = tracing::debug_span!("resolve", path = %guest_path.display(), op = ?op, symlinks = ?symlinks);
+        let span = tracing::debug_span!("resolve", path = %raw_path.display(), op = ?op, symlinks = ?symlinks);
         let _enter = span.enter();
 
-        if guest_path.as_os_str().len() + 1 > 4096 {
-            return Err(io::Error::from_raw_os_error(libc::ENAMETOOLONG));
+        const MAX_SYMLINKS: usize = 40;
+
+        let mut requires_dir = path_requires_dir(raw_path);
+        let mut trailing_slash = has_trailing_slash(raw_path);
+
+        let mut cur = if raw_path.is_absolute() {
+            PathBuf::from("/")
+        } else {
+            base_dir.to_path_buf()
+        };
+
+        let mut queue: VecDeque<OsString> = VecDeque::new();
+        for comp in raw_path.components() {
+            match comp {
+                Component::RootDir | Component::Prefix(_) => {}
+                Component::CurDir => queue.push_back(OsString::from(".")),
+                Component::ParentDir => queue.push_back(OsString::from("..")),
+                Component::Normal(s) => queue.push_back(s.to_os_string()),
+            }
         }
 
-        let current_guest = guest_path.to_path_buf();
+        while let Some(comp) = queue.pop_front() {
+            let is_last = queue.is_empty();
 
-        const MAX_SYMLINKS: usize = 40;
-        const MAX_DEPTH: usize = 255;
-
-        // We resolve the path component by component to handle intermediate symlinks
-        // correctly. This is the only way to prevent "wormhole" escapes where
-        // an intermediate component is a symlink pointing outside the jail.
-        let mut resolved_guest = PathBuf::from("/");
-        let components: Vec<_> = current_guest
-            .components()
-            .filter(|c| matches!(c, std::path::Component::Normal(_)))
-            .collect();
-
-        for (i, comp) in components.iter().enumerate() {
-            ctx.total_depth_count += 1;
-            if ctx.total_depth_count > MAX_DEPTH {
-                return Err(io::Error::from_raw_os_error(libc::ELOOP));
+            if comp == "." {
+                if is_last {
+                    return self.resolve_prefix(&cur, &cur, op, ctx);
+                }
+                continue;
             }
 
-            let is_last = i == components.len() - 1;
-            resolved_guest.push(comp);
+            if comp == ".." {
+                if cur != Path::new("/") {
+                    cur.pop();
+                }
+                if is_last {
+                    return self.resolve_prefix(&cur, &cur, op, ctx);
+                }
+                continue;
+            }
 
-            trace!(?resolved_guest, ?comp, "Resolving component");
-            // Resolve the current prefix
+            cur.push(&comp);
+
+            trace!(?cur, ?comp, "Resolving component");
+
+            let effective_symlinks =
+                if is_last && requires_dir && !matches!(op, Intent::Delete | Intent::Mkdir) {
+                    Links::Follow
+                } else {
+                    symlinks
+                };
+
             // Strategy: Use Read first to avoid side effects (copy-up) on symlinks if we
             // are following them. If it turns out to be a non-symlink (or
             // doesn't exist) and we needed Write, we re-resolve.
-            let first_op = if is_last && symlinks == Links::Stop {
+            let first_op = if is_last && effective_symlinks == Links::Stop {
                 op
             } else {
                 Intent::Read
             };
 
-            let mut res = self.resolve_prefix(&resolved_guest, guest_path, first_op, ctx);
+            let mut res = self.resolve_prefix(&cur, &cur, first_op, ctx);
 
             // If we used Read but needed Write/Delete/etc, check if we need to upgrade.
             let mut cached_file_type: Option<fs::FileType> =
                 res.as_ref().ok().and_then(|r| r.file_type);
-            if is_last && symlinks == Links::Follow && op != Intent::Read {
+            if is_last && effective_symlinks == Links::Follow && op != Intent::Read {
                 let needs_upgrade = match &res {
                     Ok(r) => match cached_file_type {
                         Some(ft) => !ft.is_symlink(),
@@ -557,12 +678,19 @@ impl VFS {
 
                 if needs_upgrade {
                     cached_file_type = None;
-                    res = self.resolve_prefix(&resolved_guest, guest_path, op, ctx);
+                    res = self.resolve_prefix(&cur, &cur, op, ctx);
                 }
             }
 
             let res = res?;
             trace!(?res, "Component resolved");
+
+            if res.is_virtual || self.is_ancestor_of_mount(&cur) {
+                if is_last {
+                    return Ok(res);
+                }
+                continue;
+            }
 
             let file_type = cached_file_type.or(res.file_type).or_else(|| {
                 fs::symlink_metadata(&res.host_path)
@@ -570,9 +698,15 @@ impl VFS {
                     .map(|m| m.file_type())
             });
 
-            if res.is_virtual || res.host_path.as_os_str().is_empty() || file_type.is_none() {
+            if res.host_path.as_os_str().is_empty() || file_type.is_none() {
                 if is_last {
                     return Ok(res);
+                }
+                if matches!(
+                    queue.front().map(|s| s.as_bytes()),
+                    Some(b"..") | Some(b".")
+                ) {
+                    return Err(io::Error::from_raw_os_error(libc::ENOENT));
                 }
                 continue;
             }
@@ -580,15 +714,17 @@ impl VFS {
 
             let file_type = file_type.unwrap();
             if file_type.is_symlink() {
+                // If we are at the last component and Links::Stop applies, we are done.
+                if is_last && effective_symlinks == Links::Stop {
+                    if trailing_slash && op == Intent::Delete {
+                        return Err(io::Error::from_raw_os_error(libc::ENOTDIR));
+                    }
+                    return Ok(res);
+                }
+
                 ctx.symlink_count += 1;
                 if ctx.symlink_count > MAX_SYMLINKS {
                     return Err(io::Error::from_raw_os_error(libc::ELOOP));
-                }
-
-                // If we are at the last component and Symlinks::Leave is requested, we are
-                // done.
-                if is_last && symlinks == Links::Stop {
-                    return Ok(res);
                 }
 
                 // Read the link target. If it's a planned CopyUp, read from the source.
@@ -600,36 +736,48 @@ impl VFS {
                     fs::read_link(&res.host_path)?
                 };
 
-                // Symlink payloads are guest-namespace strings: symlink/symlinkat
-                // passes the payload verbatim, and layers provisioned for mounting
-                // contain guest-relative paths. Construct the new guest path
-                // directly — no host round-trip, no backwards resolution.
-                let mut new_path = if target.is_absolute() {
-                    super::normalize_path(&target)
-                } else {
-                    let parent = resolved_guest.parent().unwrap_or(Path::new("/"));
-                    super::normalize_path(parent.join(&target))
-                };
-
-                // Append remaining components
-                for next_comp in &components[i + 1..] {
-                    new_path.push(next_comp);
-                }
-
-                // Tail call optimization: restart the whole resolve with the new path.
-                // We keep the same ctx to accumulate mutations and track depth/symlink counts
-                // globally.
-                return self.resolve_impl(&new_path, op, symlinks, ctx);
-            } else {
-                // Not a symlink, proceed to next component
                 if is_last {
-                    return Ok(res);
+                    if path_requires_dir(&target) {
+                        requires_dir = true;
+                    }
+                    if has_trailing_slash(&target) {
+                        trailing_slash = true;
+                    }
                 }
+
+                // Symlink payloads are guest-namespace strings: expand left-to-right
+                // onto the front of `queue` so following `..` components apply AFTER
+                // symlink expansion (matching Linux `link_path_walk`).
+                if target.is_absolute() {
+                    cur = PathBuf::from("/");
+                } else {
+                    cur.pop();
+                }
+
+                let mut target_comps: Vec<OsString> = Vec::new();
+                for c in target.components() {
+                    match c {
+                        Component::RootDir | Component::Prefix(_) => {}
+                        Component::CurDir => target_comps.push(OsString::from(".")),
+                        Component::ParentDir => target_comps.push(OsString::from("..")),
+                        Component::Normal(s) => target_comps.push(s.to_os_string()),
+                    }
+                }
+                for c in target_comps.into_iter().rev() {
+                    queue.push_front(c);
+                }
+            } else if !file_type.is_dir() {
+                if !is_last || (requires_dir && op != Intent::Mkdir) {
+                    return Err(io::Error::from_raw_os_error(libc::ENOTDIR));
+                }
+                return Ok(res);
+            } else if is_last {
+                return Ok(res);
             }
         }
 
-        // Final resolution of the fully expanded path
-        self.resolve_prefix(&resolved_guest, guest_path, op, ctx)
+        // Final resolution (e.g. `/`, `.`, or symlink resolving to `/`).
+        self.resolve_prefix(&cur, &cur, op, ctx)
     }
 
     /// Internal helper to resolve a path prefix without symlink following
@@ -747,5 +895,60 @@ mod tests {
         assert!(!is_proc_magic_link(Path::new("/proc/self/fd/3/extra")));
         assert!(!is_proc_magic_link(Path::new("/proc/1234/task/abc/cwd")));
         assert!(!is_proc_magic_link(Path::new("/tmp/proc/self/fd/0")));
+    }
+
+    #[test]
+    fn test_resolve_empty_path_returns_enoent() {
+        let vfs = VFS::default();
+        let err = vfs
+            .resolve(Path::new(""), Intent::Read, Links::Follow, Path::new("/"))
+            .unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::ENOENT));
+    }
+
+    #[test]
+    fn test_resolve_path_max_checked_before_cwd_join() -> io::Result<()> {
+        // Construct a mount point > 2500 bytes long mapped to a short host dir,
+        // and resolve a 2000-byte relative path inside it. The combined
+        // `cwd + rel` exceeds PATH_MAX (4096), but the raw relative path does
+        // not, matching Linux `getname_flags`.
+        let host = tempfile::tempdir()?;
+        let mut long_mount = PathBuf::from("/");
+        for _ in 0..30 {
+            long_mount.push("segment_of_mount_path_0123456789012345678901234567890123456789012345678901234567890");
+        }
+        assert!(long_mount.as_os_str().len() > 2500);
+
+        let mut vfs = VFS::default();
+        vfs.mount_stack.push_last(super::super::Mount::Bind {
+            mount_point: long_mount.clone(),
+            host: host.path().to_path_buf(),
+            mode: Some(super::super::AccessMode::ReadOnly),
+        });
+
+        let mut rel = String::new();
+        for _ in 0..20 {
+            if !rel.is_empty() {
+                rel.push('/');
+            }
+            rel.push_str("rel_dir_012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789");
+        }
+        assert!(rel.len() > 1900 && rel.len() < 4096);
+        assert!(long_mount.as_os_str().len() + rel.len() > 4096);
+
+        let res = vfs.resolve(Path::new(&rel), Intent::Read, Links::Stop, &long_mount)?;
+        assert_eq!(res.host_path, host.path().join(&rel));
+        Ok(())
+    }
+
+    #[test]
+    fn test_path_requires_dir_and_trailing_slash() {
+        assert!(!has_trailing_slash(Path::new("/")));
+        assert!(has_trailing_slash(Path::new("/a/")));
+        assert!(!has_trailing_slash(Path::new("/a")));
+        assert!(path_requires_dir(Path::new("/a/")));
+        assert!(path_requires_dir(Path::new("/a/.")));
+        assert!(!path_requires_dir(Path::new("/a")));
+        assert!(!path_requires_dir(Path::new("/a/..")));
     }
 }

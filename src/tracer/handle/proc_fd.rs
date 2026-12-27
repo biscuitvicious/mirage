@@ -24,12 +24,149 @@ use crate::tracer::{
 /// Returns `true` if `bytes` is the exact decimal representation of `pid`,
 /// matching `pid.as_raw().to_string()` without allocating.
 pub(crate) fn is_pid_bytes(bytes: &[u8], pid: Pid) -> bool {
+    is_i32_bytes(bytes, pid.as_raw())
+}
+
+fn is_i32_bytes(bytes: &[u8], val: i32) -> bool {
     use std::io::Write;
     let mut buf = [0u8; 16];
     let mut cursor = io::Cursor::new(&mut buf[..]);
-    write!(cursor, "{}", pid.as_raw()).expect("i32 decimal fits in 16 bytes");
+    write!(cursor, "{val}").expect("i32 decimal fits in 16 bytes");
     let len = cursor.position() as usize;
     bytes == &buf[..len]
+}
+
+/// Parsed `/proc` magic link belonging to the current traced thread or its
+/// thread group (`self`, `thread-self`, `<pid>`, `<tgid>`, or
+/// `<self|thread-self|pid|tgid>/task/<pid>`).
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum SelfProcLink<'a> {
+    Cwd,
+    Root,
+    Exe,
+    Fd {
+        fd: u64,
+        /// Remaining path components after `/proc/.../fd/<N>` (if any).
+        rest: Vec<Component<'a>>,
+    },
+}
+
+/// Parses an absolute `/proc/...` magic link path belonging to `(pid, tgid)`,
+/// normalizing `.` and repeated `/` segments via `Path::components()`.
+pub(crate) fn parse_self_proc_link<'a>(
+    path: &'a Path,
+    pid: Pid,
+    tgid: i32,
+) -> Option<SelfProcLink<'a>> {
+    use std::os::unix::ffi::OsStrExt;
+    if !path.is_absolute() {
+        return None;
+    }
+
+    let mut comps = path.components();
+    if comps.next() != Some(RootDir) {
+        return None;
+    }
+    match comps.next() {
+        Some(Normal(p)) if p == "proc" => {}
+        _ => return None,
+    }
+
+    let who = match comps.next() {
+        Some(Normal(w)) => w.as_bytes(),
+        _ => return None,
+    };
+    let matches_self = who == b"self"
+        || who == b"thread-self"
+        || is_pid_bytes(who, pid)
+        || is_i32_bytes(who, tgid);
+    if !matches_self {
+        return None;
+    }
+
+    let next = match comps.next() {
+        Some(Normal(n)) => n.as_bytes(),
+        _ => return None,
+    };
+    let target = if next == b"task" {
+        let tid = match comps.next() {
+            Some(Normal(t)) => t.as_bytes(),
+            _ => return None,
+        };
+        if !is_pid_bytes(tid, pid) && !is_i32_bytes(tid, tgid) {
+            return None;
+        }
+        match comps.next() {
+            Some(Normal(t)) => t.as_bytes(),
+            _ => return None,
+        }
+    } else {
+        next
+    };
+
+    match target {
+        b"cwd" if comps.next().is_none() => Some(SelfProcLink::Cwd),
+        b"root" if comps.next().is_none() => Some(SelfProcLink::Root),
+        b"exe" if comps.next().is_none() => Some(SelfProcLink::Exe),
+        b"fd" => {
+            let fd_os = match comps.next() {
+                Some(Normal(n)) => n,
+                _ => return None,
+            };
+            let fd = fd_os.to_str()?.parse::<u64>().ok()?;
+            let rest: Vec<Component<'a>> = comps.collect();
+            Some(SelfProcLink::Fd { fd, rest })
+        }
+        _ => None,
+    }
+}
+
+/// Rewrites `/proc/self/<rest>` to `/proc/<tgid>/<rest>` and
+/// `/proc/thread-self/<rest>` to `/proc/<tgid>/task/<pid>/<rest>` (normalizing
+/// `.` segments) whenever there is at least one component after `self` or
+/// `thread-self`, so VFS symlink resolution never resolves `/proc/self` or
+/// `/proc/thread-self` in the tracer's own PID context.
+pub(crate) fn rewrite_proc_self_prefix(path: &Path, pid: Pid, tgid: i32) -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+    if !path.is_absolute() {
+        return None;
+    }
+    let trailing_slash = crate::tracer::vfs::resolve::has_trailing_slash(path);
+    let mut comps = path.components();
+    if comps.next() != Some(RootDir) {
+        return None;
+    }
+    match comps.next() {
+        Some(Normal(p)) if p == "proc" => {}
+        _ => return None,
+    }
+    let who = match comps.next() {
+        Some(Normal(w)) => w.as_bytes(),
+        _ => return None,
+    };
+    let mut out = if who == b"self" {
+        PathBuf::from(format!("/proc/{tgid}"))
+    } else if who == b"thread-self" {
+        PathBuf::from(format!("/proc/{tgid}/task/{}", pid.as_raw()))
+    } else {
+        return None;
+    };
+
+    let rest: Vec<Component<'_>> = comps.collect();
+    if rest.is_empty() {
+        // Leave bare `/proc/self` and `/proc/thread-self` untouched so
+        // `readlink("/proc/self")` returns `<tgid>` from the kernel.
+        return None;
+    }
+    for c in rest {
+        out.push(c.as_os_str());
+    }
+    if trailing_slash {
+        let mut os = out.into_os_string();
+        os.push("/");
+        out = PathBuf::from(os);
+    }
+    Some(out)
 }
 
 /// Parse a `/proc/<pid>/fd/<n>` or `/proc/self/fd/<n>` path and return the raw
@@ -42,29 +179,8 @@ pub(crate) fn is_pid_bytes(bytes: &[u8], pid: Pid) -> bool {
 /// `/proc/self` is treated as `tracee_pid` since these paths are interpreted
 /// from the guest's perspective, where "self" means the tracee, not the tracer.
 pub(crate) fn parse_proc_fd_path(path: &Path, tracee_pid: Pid) -> Option<RawFd> {
-    use std::os::unix::ffi::OsStrExt;
-    let mut comps = path.components();
-    match (
-        comps.next(),
-        comps.next(),
-        comps.next(),
-        comps.next(),
-        comps.next(),
-        comps.next(),
-    ) {
-        (
-            Some(RootDir),
-            Some(Normal(proc)),
-            Some(Normal(pid)),
-            Some(Normal(fd)),
-            Some(Normal(fd_num)),
-            None,
-        ) if proc == "proc"
-            && fd == "fd"
-            && (pid == "self" || is_pid_bytes(pid.as_bytes(), tracee_pid)) =>
-        {
-            fd_num.to_str()?.parse().ok()
-        }
+    match parse_self_proc_link(path, tracee_pid, tracee_pid.as_raw()) {
+        Some(SelfProcLink::Fd { fd, rest }) if rest.is_empty() => RawFd::try_from(fd).ok(),
         _ => None,
     }
 }
@@ -418,5 +534,76 @@ mod tests {
         assert!(!is_pid_bytes(b"1235", Pid::from_raw(1234)));
         assert!(!is_pid_bytes(b"self", Pid::from_raw(1234)));
         assert!(!is_pid_bytes(b"", Pid::from_raw(0)));
+    }
+
+    #[test]
+    fn test_parse_self_proc_link_variants() {
+        let tid = Pid::from_raw(2002);
+        let tgid = 2000;
+
+        assert_eq!(
+            parse_self_proc_link(Path::new("/proc/self/cwd"), tid, tgid),
+            Some(SelfProcLink::Cwd)
+        );
+        assert_eq!(
+            parse_self_proc_link(Path::new("/proc/thread-self/./cwd"), tid, tgid),
+            Some(SelfProcLink::Cwd)
+        );
+        assert_eq!(
+            parse_self_proc_link(Path::new("/proc/2000/task/2002/root"), tid, tgid),
+            Some(SelfProcLink::Root)
+        );
+        assert_eq!(
+            parse_self_proc_link(Path::new("/proc/2000/exe"), tid, tgid),
+            Some(SelfProcLink::Exe)
+        );
+        assert_eq!(
+            parse_self_proc_link(Path::new("/proc/self/./fd/./7"), tid, tgid),
+            Some(SelfProcLink::Fd {
+                fd: 7,
+                rest: vec![]
+            })
+        );
+        assert_eq!(
+            parse_self_proc_link(Path::new("/proc/2000/task/2002/fd/9/sub"), tid, tgid),
+            Some(SelfProcLink::Fd {
+                fd: 9,
+                rest: vec![Component::Normal(std::ffi::OsStr::new("sub"))]
+            })
+        );
+        assert_eq!(
+            parse_self_proc_link(Path::new("/proc/9999/cwd"), tid, tgid),
+            None
+        );
+        assert_eq!(
+            parse_self_proc_link(Path::new("/proc/2000/task/9999/cwd"), tid, tgid),
+            None
+        );
+        assert_eq!(
+            parse_self_proc_link(Path::new("/proc/self/fd/../status"), tid, tgid),
+            None
+        );
+    }
+
+    #[test]
+    fn test_rewrite_proc_self_prefix() {
+        let tid = Pid::from_raw(2002);
+        let tgid = 2000;
+        assert_eq!(
+            rewrite_proc_self_prefix(Path::new("/proc/self/./fd/3"), tid, tgid),
+            Some(PathBuf::from("/proc/2000/fd/3"))
+        );
+        assert_eq!(
+            rewrite_proc_self_prefix(Path::new("/proc/thread-self/cwd"), tid, tgid),
+            Some(PathBuf::from("/proc/2000/task/2002/cwd"))
+        );
+        assert_eq!(
+            rewrite_proc_self_prefix(Path::new("/proc/self"), tid, tgid),
+            None
+        );
+        assert_eq!(
+            rewrite_proc_self_prefix(Path::new("/proc/thread-self"), tid, tgid),
+            None
+        );
     }
 }

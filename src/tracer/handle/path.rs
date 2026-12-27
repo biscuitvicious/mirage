@@ -2,8 +2,7 @@ use std::{
     ffi::OsStr,
     fs,
     os::unix::ffi::OsStrExt,
-    path::{Component, Path, PathBuf},
-    str,
+    path::{Path, PathBuf},
 };
 
 use anyhow::{Result, anyhow, bail};
@@ -30,83 +29,96 @@ use crate::tracer::{
     work_state::{CurrentSyscall, PathRewrite},
 };
 
-use super::fd;
+use super::{fd, proc_fd};
 
 pub fn resolve_guest_path(
     thread: &TracedThread,
     path: impl AsRef<Path>,
     dirfd: Option<i32>,
-) -> Result<PathBuf> {
+) -> nix::Result<PathBuf> {
     let path = path.as_ref();
+
+    if path.as_os_str().is_empty() {
+        return Err(Errno::ENOENT);
+    }
+
+    if path.as_os_str().as_bytes().len() + 1 > 4096 {
+        return Err(Errno::ENAMETOOLONG);
+    }
 
     let base = match dirfd {
         Some(libc::AT_FDCWD) | None => thread.env.cwd(),
-        Some(fd) => fd::resolve_fd(thread, fd as u64)?,
+        Some(fd) => fd::resolve_fd(thread, fd as u64).map_err(|_| Errno::EBADF)?,
     };
 
-    let path = if path.is_absolute()
-        && let Ok(relative) = path.strip_prefix("/proc/self")
-    {
-        let mut proc_path = PathBuf::from("/proc");
-        proc_path.push(thread.pid.as_raw().to_string());
-        proc_path.push(relative);
-        proc_path
-    } else {
+    let trailing_slash = vfs::resolve::has_trailing_slash(path);
+    let abs_raw = if path.is_absolute() {
         path.to_path_buf()
+    } else {
+        base.join(path)
     };
 
-    if path.is_absolute() {
-        if !path.starts_with("/proc/") {
-            return Ok(vfs::normalize_path(path));
-        }
+    if let Some(proc_fd::SelfProcLink::Fd { fd, rest }) =
+        proc_fd::parse_self_proc_link(&abs_raw, thread.pid, thread.tgid)
+    {
+        let files = thread.env.files.lock();
+        if files.synthetic_fds.contains(&fd) {
+            let mut resolved_fd_path = files
+                .fd_paths
+                .get(&fd)
+                .cloned()
+                .expect("synthetic_fds must always be present in fd_paths");
+            drop(files);
 
-        let mut components = path.components();
-        let _root = components.next(); // /
-        let _proc = components.next(); // proc
-        let pid_comp = components.next(); // <pid>
-        let fd_comp = components.next(); // fd
-        if let Some(Component::Normal(pid_os)) = pid_comp
-            && let Some(Ok(pid)) = pid_os.to_str().map(str::parse::<i32>)
-            && pid == thread.pid.as_raw()
-            && let Some(Component::Normal(fd_str)) = fd_comp
-            && fd_str == "fd"
-            && let Some(Component::Normal(fd_os)) = components.next()
-            && let Some(Ok(fd)) = fd_os.to_str().map(str::parse::<u64>)
-        {
-            // If it's a synthetic Mirage FD, we MUST resolve it to a guest path.
-            let files = thread.env.files.lock();
-            if files.synthetic_fds.contains(&fd) {
-                let mut resolved_fd_path = files
-                    .fd_paths
-                    .get(&fd)
-                    .cloned()
-                    .expect("synthetic_fds must always be present in fd_paths");
-                drop(files);
-
-                resolved_fd_path.extend(components);
-
-                debug!(
-                    ?path,
-                    ?resolved_fd_path,
-                    "Resolved synthetic /proc/self/fd path"
-                );
-                return Ok(vfs::normalize_path(resolved_fd_path));
+            for comp in rest {
+                resolved_fd_path.push(comp.as_os_str());
+            }
+            if trailing_slash && resolved_fd_path != Path::new("/") {
+                let mut os = resolved_fd_path.into_os_string();
+                os.push("/");
+                resolved_fd_path = PathBuf::from(os);
             }
 
-            // If it's a real host FD, we MUST NOT resolve it to a path string
-            // for syscalls that support proc fd links (like linkat). We return
-            // the proc fd path as-is, and the VFS resolution will handle it.
-            debug!(?path, "Preserving /proc/self/fd proc fd link");
-            return Ok(path.to_path_buf());
+            debug!(
+                ?abs_raw,
+                ?resolved_fd_path,
+                "Resolved synthetic /proc/.../fd path"
+            );
+            return Ok(resolved_fd_path);
         }
-        return Ok(vfs::normalize_path(path));
+
+        if !rest.is_empty()
+            && let Some(mut tracked_path) = files.fd_paths.get(&fd).cloned()
+        {
+            drop(files);
+            for comp in rest {
+                tracked_path.push(comp.as_os_str());
+            }
+            if trailing_slash && tracked_path != Path::new("/") {
+                let mut os = tracked_path.into_os_string();
+                os.push("/");
+                tracked_path = PathBuf::from(os);
+            }
+            return Ok(tracked_path);
+        }
+        drop(files);
+
+        // Preserve bare `/proc/<pid>/fd/<n>` magic links for syscalls like
+        // `linkat` / `O_TMPFILE` reification, rewriting `self`/`thread-self`
+        // to explicit tracee PID/TID so VFS never resolves them in tracer context.
+        if let Some(rewritten) =
+            proc_fd::rewrite_proc_self_prefix(&abs_raw, thread.pid, thread.tgid)
+        {
+            return Ok(rewritten);
+        }
+        return Ok(abs_raw);
     }
 
-    if path.is_empty() {
-        return Ok(base);
+    if let Some(rewritten) = proc_fd::rewrite_proc_self_prefix(&abs_raw, thread.pid, thread.tgid) {
+        return Ok(rewritten);
     }
 
-    Ok(vfs::normalize_path(base.join(path)))
+    Ok(abs_raw)
 }
 
 /// Portable Linux `O_TMPFILE` mask (`O_DIRECTORY | __O_TMPFILE`).
@@ -141,6 +153,10 @@ impl OpenInfo {
     fn is_tmpfile(self) -> bool {
         self.flags
             .is_some_and(|f| (f & O_TMPFILE_MASK) == O_TMPFILE_MASK)
+    }
+
+    fn has_creat(self) -> bool {
+        self.flags.is_some_and(|f| (f & libc::O_CREAT as u64) != 0)
     }
 
     fn is_creat_excl(self) -> bool {
@@ -379,6 +395,12 @@ fn handle_empty_path_at(
                 }
             }
         }
+        readlinkat => {
+            let fd = syscall.args[0];
+            if thread.env.files.lock().synthetic_fds.contains(&fd) {
+                super::suppress(thread, syscall, Err(Errno::EINVAL))?;
+            }
+        }
         _ => {
             debug!(syscall = %syscall.nr, "Empty path ptr for auto-resolve; skipping injection");
         }
@@ -485,61 +507,187 @@ fn auto_resolve_path_arg(
         },
     };
 
-    let guest_path = if use_openat2_resolve {
-        // Placeholder until `resolve_with_flags` produces the canonical guest path.
+    // Handle `readlink` / `readlinkat` directly on `/proc/<me>/fd/<synth_fd>`
+    // before translating the synthetic FD into its virtual directory path
+    // (which would otherwise fail as a directory with `EINVAL`).
+    if matches!(
+        syscall.nr,
+        crate::registry::generated::Sysnr::readlink | crate::registry::generated::Sysnr::readlinkat
+    ) {
+        let candidate = if original_path.is_absolute() {
+            original_path.clone()
+        } else {
+            base_dir.join(&original_path)
+        };
+        if let Some(proc_fd::SelfProcLink::Fd { fd, rest }) =
+            proc_fd::parse_self_proc_link(&candidate, thread.pid, thread.tgid)
+            && rest.is_empty()
+        {
+            let synth_target = {
+                let files = thread.env.files.lock();
+                if files.synthetic_fds.contains(&fd) {
+                    files.fd_paths.get(&fd).cloned()
+                } else {
+                    None
+                }
+            };
+            if let Some(target_path) = synth_target {
+                return write_synthetic_readlink_entry(thread, syscall, def, &target_path);
+            }
+        }
+    }
+
+    // Determine the `(resolve_input, resolve_base)` pair for `VFS::resolve`.
+    // For non-`/proc` relative paths, keep `original_path` separate from
+    // `base_dir` so `VFS::resolve` enforces `PATH_MAX` on the raw syscall
+    // pathname rather than the joined `cwd + rel` string.
+    let is_direct_relative =
+        !use_openat2_resolve && !original_path.is_absolute() && !base_dir.starts_with("/proc");
+
+    let guest_path_input = if use_openat2_resolve {
         base_dir.join(&original_path)
+    } else if is_direct_relative {
+        original_path.clone()
     } else {
         match resolve_guest_path(thread, &original_path, path_info.dirfd) {
             Ok(p) => p,
-            Err(e) => {
+            Err(errno) => {
                 debug!(
                     ?original_path,
                     dirfd = ?path_info.dirfd,
-                    "Failed to resolve guest path: {}",
-                    e
+                    ?errno,
+                    "Failed to resolve guest path"
                 );
                 let regs = thread.tracee.registers.load::<EntryStop>()?;
-                syscall.suppress(Err(Errno::EBADF), &regs)?;
+                syscall.suppress(Err(errno), &regs)?;
                 return Ok(());
             }
         }
     };
+    let resolve_base = if is_direct_relative {
+        base_dir.clone()
+    } else {
+        thread.env.cwd()
+    };
 
-    if def.is_open()
-        && !use_openat2_resolve
-        && super::identity::try_proc_uts_open_entry(thread, syscall, &guest_path, path_idx, def)?
+    if def.is_open() && !use_openat2_resolve && {
+        let uts_candidate = if is_direct_relative {
+            vfs::normalize_path(resolve_base.join(&guest_path_input))
+        } else {
+            vfs::normalize_path(&guest_path_input)
+        };
+        super::identity::try_proc_uts_open_entry(thread, syscall, &uts_candidate, path_idx, def)?
             .is_break()
-    {
+    } {
         return Ok(());
     }
 
     let cwd = thread.env.cwd();
+    let has_trailing_slash = vfs::resolve::has_trailing_slash(&original_path);
+    let requires_dir = vfs::resolve::path_requires_dir(&original_path);
+
+    // Linux `open(..., O_CREAT)` on a pathname ending in `/` (non-`O_TMPFILE`)
+    // fails with `EISDIR` (after validating intermediate path components).
+    if def.is_open() && open_info.has_creat() && !open_info.is_tmpfile() && has_trailing_slash {
+        let trimmed_bytes = original_path
+            .as_os_str()
+            .as_bytes()
+            .iter()
+            .rposition(|&b| b != b'/')
+            .map(|i| &original_path.as_os_str().as_bytes()[..=i])
+            .unwrap_or(b"/");
+        let trimmed_path = Path::new(OsStr::from_bytes(trimmed_bytes));
+        if let Some(parent) = trimmed_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            let parent_res = if use_openat2_resolve {
+                let how = open_info.how.unwrap();
+                thread.vfs.lock().resolve_with_flags(
+                    parent,
+                    &base_dir,
+                    Intent::Read,
+                    Links::Follow,
+                    how.resolve,
+                )
+            } else {
+                thread
+                    .vfs
+                    .lock()
+                    .resolve(parent, Intent::Read, Links::Follow, &resolve_base)
+            };
+            match parent_res {
+                Ok(p) if !p.is_virtual && fs::symlink_metadata(&p.host_path).is_err() => {
+                    let regs = thread.tracee.registers.load::<EntryStop>()?;
+                    syscall.suppress(Err(Errno::ENOENT), &regs)?;
+                    return Ok(());
+                }
+                Ok(p)
+                    if !p.is_virtual
+                        && fs::symlink_metadata(&p.host_path).is_ok_and(|m| !m.is_dir()) =>
+                {
+                    let regs = thread.tracee.registers.load::<EntryStop>()?;
+                    syscall.suppress(Err(Errno::ENOTDIR), &regs)?;
+                    return Ok(());
+                }
+                Err(e) => {
+                    let regs = thread.tracee.registers.load::<EntryStop>()?;
+                    syscall.suppress(Err(e.into_nix()), &regs)?;
+                    return Ok(());
+                }
+                Ok(_) => {}
+            }
+        }
+        let regs = thread.tracee.registers.load::<EntryStop>()?;
+        syscall.suppress(Err(Errno::EISDIR), &regs)?;
+        return Ok(());
+    }
 
     if !use_openat2_resolve {
-        let is_busy = {
-            let vfs = thread.vfs.lock();
-            vfs.is_path_mount_point(&guest_path) || vfs.is_ancestor_of_mount(&guest_path)
-        };
-        if effective_intent == Intent::Delete && is_busy {
-            debug!(
-                ?guest_path,
-                "Blocking delete operation on mount point or ancestor (EBUSY)"
-            );
-            let regs = thread.tracee.registers.load::<EntryStop>()?;
-            syscall.suppress(Err(Errno::EBUSY), &regs)?;
-            return Ok(());
+        // Resolve read-only first when needed for pre-mutation checks (delete
+        // mount/ancestor busy guard, virtual ancestor write open `EISDIR`,
+        // `O_CREAT|O_EXCL` no-copy-up check) so canonical paths after `..` and
+        // symlink expansion are used accurately.
+        if effective_intent == Intent::Delete {
+            let busy_path = {
+                let vfs = thread.vfs.lock();
+                vfs.resolve(&guest_path_input, Intent::Read, Links::Stop, &resolve_base)
+                    .ok()
+                    .filter(|r| {
+                        vfs.is_path_mount_point(&r.guest_path)
+                            || vfs.is_ancestor_of_mount(&r.guest_path)
+                    })
+                    .map(|r| r.guest_path)
+            };
+            if let Some(busy_path) = busy_path {
+                debug!(
+                    guest_path = ?busy_path,
+                    "Blocking delete operation on mount point or ancestor (EBUSY)"
+                );
+                let regs = thread.tracee.registers.load::<EntryStop>()?;
+                syscall.suppress(Err(Errno::EBUSY), &regs)?;
+                return Ok(());
+            }
         }
 
         // Opening a virtual ancestor directory with O_WRONLY / O_RDWR / O_TRUNC
         // (and not O_PATH/accmode 3/O_TMPFILE) must return EISDIR per Linux.
-        if def.is_open()
-            && open_info.is_dir_incompatible_write_open()
-            && thread.vfs.lock().is_ancestor_of_mount(&guest_path)
-        {
-            debug!(?guest_path, "open write on virtual ancestor -> EISDIR");
-            let regs = thread.tracee.registers.load::<EntryStop>()?;
-            syscall.suppress(Err(Errno::EISDIR), &regs)?;
-            return Ok(());
+        if def.is_open() && open_info.is_dir_incompatible_write_open() {
+            let virtual_ancestor = {
+                let vfs = thread.vfs.lock();
+                vfs.resolve(&guest_path_input, Intent::Read, links, &resolve_base)
+                    .ok()
+                    .filter(|r| vfs.is_ancestor_of_mount(&r.guest_path))
+                    .map(|r| r.guest_path)
+            };
+            if let Some(ancestor) = virtual_ancestor {
+                debug!(
+                    guest_path = ?ancestor,
+                    "open write on virtual ancestor -> EISDIR"
+                );
+                let regs = thread.tracee.registers.load::<EntryStop>()?;
+                syscall.suppress(Err(Errno::EISDIR), &regs)?;
+                return Ok(());
+            }
         }
 
         // For O_CREAT | O_EXCL, check existence read-only first so an existing
@@ -549,17 +697,17 @@ fn auto_resolve_path_arg(
         if def.is_open() && open_info.is_creat_excl() && !open_info.is_opath() {
             let exists_writable = {
                 let vfs = thread.vfs.lock();
-                !vfs.is_read_only(&guest_path, &cwd).unwrap_or(false)
-                    && vfs
-                        .resolve(&guest_path, Intent::Read, Links::Stop, &cwd)
-                        .is_ok_and(|existing| {
-                            existing.suppress_syscall
-                                || fs::symlink_metadata(&existing.host_path).is_ok()
-                        })
+                vfs.resolve(&guest_path_input, Intent::Read, Links::Stop, &resolve_base)
+                    .is_ok_and(|existing| {
+                        !vfs.is_read_only(&existing.guest_path, &cwd)
+                            .unwrap_or(false)
+                            && (existing.suppress_syscall
+                                || fs::symlink_metadata(&existing.host_path).is_ok())
+                    })
             };
             if exists_writable {
                 debug!(
-                    ?guest_path,
+                    ?guest_path_input,
                     "open(O_CREAT|O_EXCL) on existing entry -> EEXIST without copy-up"
                 );
                 let regs = thread.tracee.registers.load::<EntryStop>()?;
@@ -608,23 +756,19 @@ fn auto_resolve_path_arg(
         thread
             .vfs
             .lock()
-            .resolve(&guest_path, effective_intent, links, &cwd)
+            .resolve(&guest_path_input, effective_intent, links, &resolve_base)
     };
 
     let resolved = match resolved {
         Ok(r) => r,
         Err(e) => {
-            debug!(?guest_path, error = ?e, "VFS resolve error, suppressing with errno");
+            debug!(?guest_path_input, error = ?e, "VFS resolve error, suppressing with errno");
             let regs = thread.tracee.registers.load::<EntryStop>()?;
             syscall.suppress(Err(e.into_nix()), &regs)?;
             return Ok(());
         }
     };
-    let guest_path = if use_openat2_resolve {
-        resolved.guest_path.clone()
-    } else {
-        guest_path
-    };
+    let guest_path = resolved.guest_path.clone();
 
     if use_openat2_resolve
         && def.is_open()
@@ -636,11 +780,38 @@ fn auto_resolve_path_arg(
         return Ok(());
     }
 
-    // `open(..., O_NOFOLLOW)` without `O_PATH` on a symlink must fail with
-    // `ELOOP` before committing any copy-up mutations.
+    // `unlink("dir/")` / `unlinkat(..., "dir/", 0)` on a directory must fail
+    // with `EISDIR` before committing any overlay whiteout.
+    if has_trailing_slash
+        && matches!(
+            syscall.nr,
+            crate::registry::generated::Sysnr::unlink | crate::registry::generated::Sysnr::unlinkat
+        )
+        && (syscall.nr == crate::registry::generated::Sysnr::unlink
+            || (syscall.args[2] & libc::AT_REMOVEDIR as u64) == 0)
+        && (resolved.is_virtual
+            || resolved
+                .file_type
+                .or_else(|| {
+                    fs::symlink_metadata(&resolved.host_path)
+                        .ok()
+                        .map(|m| m.file_type())
+                })
+                .is_some_and(|ft| ft.is_dir()))
+    {
+        let regs = thread.tracee.registers.load::<EntryStop>()?;
+        syscall.suppress(Err(Errno::EISDIR), &regs)?;
+        return Ok(());
+    }
+
+    // `open(..., O_NOFOLLOW)` without `O_PATH` and without a trailing `/` or
+    // `/.` on a symlink must fail with `ELOOP` before committing any copy-up
+    // mutations. (When a trailing `/` is present, Linux follows the symlink to
+    // require a directory.)
     if def.is_open()
         && links == Links::Stop
         && !open_info.is_opath()
+        && !requires_dir
         && !resolved.is_virtual
         && resolved
             .file_type
@@ -745,11 +916,16 @@ fn auto_resolve_path_arg(
                     )?;
                     return Ok(());
                 }
+                readlink | readlinkat => {
+                    // Virtual ancestor directories are directories, not symlinks.
+                    syscall.suppress(Err(Errno::EINVAL), &regs)?;
+                    return Ok(());
+                }
                 _ => {}
             }
         }
 
-        if (intent == Intent::Mkdir || def.name == "chdir") && resolved.is_virtual {
+        if def.name == "chdir" && resolved.is_virtual {
             thread.env.fs.lock().cwd = resolved.guest_path.clone();
             info!(guest_path = ?resolved.guest_path, "Virtual: Updating CWD for virtual ancestor");
         }
@@ -841,6 +1017,10 @@ fn auto_resolve_path_arg(
                 .lock()
                 .is_read_only(&guest_path, &cwd)
                 .unwrap_or(false);
+        }
+
+        if def.name == "chdir" {
+            syscall.tracked.chdir_guest_path = Some(resolved.guest_path.clone());
         }
 
         if def.creates_path_fd() {
@@ -1133,28 +1313,61 @@ fn proc_magic_link_guest_path(
         }
     };
 
-    let after_proc = guest_path.as_os_str().as_bytes().strip_prefix(b"/proc/")?;
-    let slash = after_proc.iter().position(|&b| b == b'/')?;
-    let who = &after_proc[..slash];
-    let rest = &after_proc[slash + 1..];
-    if who != b"self" && !super::proc_fd::is_pid_bytes(who, thread.pid) {
-        return None;
+    match proc_fd::parse_self_proc_link(&guest_path, thread.pid, thread.tgid)? {
+        proc_fd::SelfProcLink::Cwd => Some(thread.env.cwd()),
+        proc_fd::SelfProcLink::Root => Some(PathBuf::from("/")),
+        proc_fd::SelfProcLink::Exe => thread.env.mm.lock().exe_guest_path.clone(),
+        proc_fd::SelfProcLink::Fd { fd, rest } if rest.is_empty() => {
+            thread.env.files.lock().fd_paths.get(&fd).cloned()
+        }
+        proc_fd::SelfProcLink::Fd { .. } => None,
+    }
+}
+
+/// Synthesizes the result of `readlink`/`readlinkat` targeting
+/// `/proc/<me>/fd/<synthetic_fd>` at syscall entry.
+fn write_synthetic_readlink_entry(
+    thread: &TracedThread,
+    syscall: &mut CurrentSyscall,
+    def: &SyscallDef,
+    target_path: &Path,
+) -> Result<()> {
+    let (buf_idx, bufsiz_idx) = def
+        .args
+        .iter()
+        .enumerate()
+        .find_map(|(idx, arg)| {
+            if let ArgKind::Buffer {
+                direction: Direction::Out,
+                len_arg_idx,
+            } = arg.kind
+            {
+                Some((idx, len_arg_idx.unwrap_or(idx + 1)))
+            } else {
+                None
+            }
+        })
+        .ok_or_else(|| anyhow!("readlink syscall must have output buffer in registry"))?;
+
+    let buf_ptr = syscall.args[buf_idx];
+    let raw_bufsiz = syscall.args[bufsiz_idx] as isize;
+    if raw_bufsiz <= 0 {
+        super::suppress(thread, syscall, Err(Errno::EINVAL))?;
+        return Ok(());
     }
 
-    if rest == b"cwd" {
-        Some(thread.env.cwd())
-    } else if rest == b"root" {
-        Some(PathBuf::from("/"))
-    } else if rest == b"exe" {
-        thread.env.mm.lock().exe_guest_path.clone()
-    } else if let Some(fd_str) = rest.strip_prefix(b"fd/") {
-        str::from_utf8(fd_str)
-            .ok()
-            .and_then(|s| s.parse::<u64>().ok())
-            .and_then(|fd| thread.env.files.lock().fd_paths.get(&fd).cloned())
-    } else {
-        None
+    let bytes = target_path.as_os_str().as_bytes();
+    let write_len = std::cmp::min(bytes.len(), raw_bufsiz as usize);
+    if super::try_guest_entry(thread, syscall, |mem| {
+        mem.write_bytes(buf_ptr, &bytes[..write_len])
+    })?
+    .is_none()
+    {
+        return Ok(());
     }
+
+    super::suppress(thread, syscall, Ok(write_len as u64))?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1200,9 +1413,8 @@ mod tests {
         let res = resolve_guest_path(&thread, "foo/bar", Some(libc::AT_FDCWD))?;
         assert_eq!(res, PathBuf::from("/home/user/foo/bar"));
 
-        // Empty relative path returns cwd
-        let res = resolve_guest_path(&thread, "", None)?;
-        assert_eq!(res, PathBuf::from("/home/user"));
+        // Empty relative path returns ENOENT (matching Linux without AT_EMPTY_PATH)
+        assert_eq!(resolve_guest_path(&thread, "", None), Err(Errno::ENOENT));
 
         // Absolute path ignores cwd
         let res = resolve_guest_path(&thread, "/etc/passwd", None)?;
@@ -1236,9 +1448,11 @@ mod tests {
         let res = resolve_guest_path(&thread, "file.txt", Some(10))?;
         assert_eq!(res, PathBuf::from("/guest_a/sub/file.txt"));
 
-        // Empty relative path under dirfd 10 returns dirfd guest path directly
-        let res = resolve_guest_path(&thread, "", Some(10))?;
-        assert_eq!(res, PathBuf::from("/guest_a/sub"));
+        // Empty relative path under dirfd 10 returns ENOENT without AT_EMPTY_PATH
+        assert_eq!(
+            resolve_guest_path(&thread, "", Some(10)),
+            Err(Errno::ENOENT)
+        );
 
         Ok(())
     }

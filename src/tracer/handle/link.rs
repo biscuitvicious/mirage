@@ -51,9 +51,14 @@ pub fn handle_link(thread: &mut TracedThread, syscall: &mut CurrentSyscall) -> R
     {
         let link_guest = match super::path::resolve_guest_path(thread, &link_path, link_dirfd) {
             Ok(p) => p,
-            Err(e) => {
-                warn!(?link_path, ?link_dirfd, error = %e, "Failed to resolve link path for link");
-                syscall.suppress(Err(Errno::EBADF), &regs)?;
+            Err(errno) => {
+                warn!(
+                    ?link_path,
+                    ?link_dirfd,
+                    ?errno,
+                    "Failed to resolve link path for link"
+                );
+                syscall.suppress(Err(errno), &regs)?;
                 return Ok(());
             }
         };
@@ -122,9 +127,14 @@ pub fn handle_link(thread: &mut TracedThread, syscall: &mut CurrentSyscall) -> R
 
         let src_guest = match super::path::resolve_guest_path(thread, &src_path, src_dirfd) {
             Ok(p) => p,
-            Err(e) => {
-                warn!(?src_path, ?src_dirfd, error = %e, "Failed to resolve source path for link");
-                syscall.suppress(Err(Errno::EBADF), &regs)?;
+            Err(errno) => {
+                warn!(
+                    ?src_path,
+                    ?src_dirfd,
+                    ?errno,
+                    "Failed to resolve source path for link"
+                );
+                syscall.suppress(Err(errno), &regs)?;
                 return Ok(());
             }
         };

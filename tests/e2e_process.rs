@@ -7833,3 +7833,572 @@ fn test_openat2_resolve_flags_semantics(#[case] gauntlet: Gauntlet) -> Result<()
     let _: () = probe(())?;
     Ok(())
 }
+
+/// Linux path resolution semantics: trailing slashes, left-to-right `..` after
+/// symlink expansion, intermediate component existence/dir checks, empty path
+/// `ENOENT`, and >255 total component traversals within `MAXSYMLINKS = 40`.
+#[apply(gauntlet_test)]
+fn test_path_trailing_slash_dotdot_empty_and_deep_symlinks(
+    #[case] gauntlet: Gauntlet,
+) -> Result<()> {
+    if !gauntlet.is_library() {
+        return Ok(());
+    }
+
+    let ovl_tmp = tempfile::tempdir()?;
+    let ovl_lower = ovl_tmp.path().join("lo");
+    let ovl_upper = ovl_tmp.path().join("up");
+    let ovl_work = ovl_tmp.path().join("wk");
+    fs::create_dir_all(ovl_lower.join("a/b"))?;
+    fs::create_dir_all(ovl_lower.join("dir"))?;
+    fs::create_dir_all(ovl_lower.join("empty_dir"))?;
+    fs::create_dir_all(&ovl_upper)?;
+    fs::create_dir_all(&ovl_work)?;
+
+    fs::write(ovl_lower.join("file.txt"), "root_file")?;
+    fs::write(ovl_lower.join("target.txt"), "wrong_root_target")?;
+    fs::write(ovl_lower.join("a/target.txt"), "right_a_target")?;
+    std::os::unix::fs::symlink("a/b", ovl_lower.join("link_to_a_b"))?;
+    std::os::unix::fs::symlink("dir", ovl_lower.join("sym_dir"))?;
+    std::os::unix::fs::symlink("file.txt", ovl_lower.join("sym_file"))?;
+
+    // Build a 30-level deep directory chain and 10 symlinks chaining through it
+    // (10 * 30 = 300 component steps > old MAX_DEPTH 255, but only 10 symlinks <= 40).
+    let mut deep_rel = std::path::PathBuf::from("d");
+    for _ in 0..29 {
+        deep_rel.push("d");
+    }
+    fs::create_dir_all(ovl_lower.join(&deep_rel))?;
+    fs::write(ovl_lower.join(&deep_rel).join("leaf.txt"), "deep_ok")?;
+    std::os::unix::fs::symlink(
+        std::path::Path::new("/work_s7")
+            .join(&deep_rel)
+            .join("leaf.txt"),
+        ovl_lower.join("hop0"),
+    )?;
+    for i in 1..10 {
+        // Each hop traverses 30 `d` components to reach a symlink back to `/work_s7/hop{i-1}`.
+        let hop_name = format!("hop{i}");
+        std::os::unix::fs::symlink(
+            format!("/work_s7/hop{}", i - 1),
+            ovl_lower.join(&deep_rel).join(&hop_name),
+        )?;
+        std::os::unix::fs::symlink(
+            std::path::Path::new("/work_s7")
+                .join(&deep_rel)
+                .join(&hop_name),
+            ovl_lower.join(&hop_name),
+        )?;
+    }
+
+    let mut mounts = gauntlet.mounts.clone();
+    mounts.push(mirage::Mount::Overlay {
+        mount_point: std::path::PathBuf::from("/work_s7"),
+        layers: vec![
+            mirage::tracer::vfs::OverlayLayer::Lower {
+                path: ovl_lower.clone(),
+            },
+            mirage::tracer::vfs::OverlayLayer::Upper {
+                path: ovl_upper.clone(),
+                work: Some(ovl_work),
+            },
+        ],
+    });
+    let gauntlet = gauntlet.with_mounts(mounts);
+
+    let mirage = case_mirage(&gauntlet);
+    let probe = register_guest_entrypoint!(&mirage, |_unused: ()| -> GuestResult<(), String> {
+        let last_err = || io::Error::last_os_error().raw_os_error().unwrap_or(0);
+        let mut failures = Vec::new();
+
+        // 1. Trailing slashes on non-dir / dir / symlinks / open(O_CREAT) / unlink / rmdir / mkdir
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe { libc::stat(c"/work_s7/file.txt/".as_ptr(), &mut st) } != -1
+            || last_err() != libc::ENOTDIR
+        {
+            failures.push(format!(
+                "stat(file.txt/): expected ENOTDIR, got {}",
+                last_err()
+            ));
+        }
+
+        let fd = unsafe { libc::open(c"/work_s7/file.txt/".as_ptr(), libc::O_RDONLY) };
+        if fd >= 0 || last_err() != libc::ENOTDIR {
+            if fd >= 0 {
+                unsafe { libc::close(fd) };
+            }
+            failures.push(format!(
+                "open(file.txt/, O_RDONLY): expected ENOTDIR, got ({fd}, {})",
+                last_err()
+            ));
+        }
+
+        let fd = unsafe {
+            libc::open(
+                c"/work_s7/new_trailing/".as_ptr(),
+                libc::O_CREAT | libc::O_WRONLY,
+                0o644,
+            )
+        };
+        if fd >= 0 || last_err() != libc::EISDIR {
+            if fd >= 0 {
+                unsafe { libc::close(fd) };
+            }
+            failures.push(format!(
+                "open(new_trailing/, O_CREAT|O_WRONLY): expected EISDIR, got ({fd}, {})",
+                last_err()
+            ));
+        }
+
+        if unsafe { libc::lstat(c"/work_s7/sym_dir/".as_ptr(), &mut st) } != 0
+            || (st.st_mode & libc::S_IFMT) != libc::S_IFDIR
+        {
+            failures.push(format!(
+                "lstat(sym_dir/): expected dir ok, mode={:#o}, err={}",
+                st.st_mode,
+                last_err()
+            ));
+        }
+
+        if unsafe { libc::lstat(c"/work_s7/sym_file/".as_ptr(), &mut st) } != -1
+            || last_err() != libc::ENOTDIR
+        {
+            failures.push(format!(
+                "lstat(sym_file/): expected ENOTDIR, got {}",
+                last_err()
+            ));
+        }
+
+        let mut rlbuf = [0u8; 64];
+        let rl = unsafe {
+            libc::readlink(
+                c"/work_s7/sym_dir/".as_ptr(),
+                rlbuf.as_mut_ptr().cast(),
+                rlbuf.len(),
+            )
+        };
+        if rl != -1 || last_err() != libc::EINVAL {
+            failures.push(format!(
+                "readlink(sym_dir/): expected (-1, EINVAL), got ({rl}, {})",
+                last_err()
+            ));
+        }
+        let rl2 = unsafe {
+            libc::readlink(
+                c"/work_s7/sym_file/".as_ptr(),
+                rlbuf.as_mut_ptr().cast(),
+                rlbuf.len(),
+            )
+        };
+        if rl2 != -1 || last_err() != libc::ENOTDIR {
+            failures.push(format!(
+                "readlink(sym_file/): expected (-1, ENOTDIR), got ({rl2}, {})",
+                last_err()
+            ));
+        }
+
+        let fd = unsafe {
+            libc::open(
+                c"/work_s7/sym_dir/".as_ptr(),
+                libc::O_RDONLY | libc::O_NOFOLLOW,
+            )
+        };
+        if fd < 0 {
+            failures.push(format!(
+                "open(sym_dir/, O_RDONLY|O_NOFOLLOW): expected ok, got err={}",
+                last_err()
+            ));
+        } else {
+            unsafe { libc::close(fd) };
+        }
+
+        if unsafe { libc::unlink(c"/work_s7/file.txt/".as_ptr()) } != -1
+            || last_err() != libc::ENOTDIR
+        {
+            failures.push(format!(
+                "unlink(file.txt/): expected ENOTDIR, got {}",
+                last_err()
+            ));
+        }
+        if !std::path::Path::new("/work_s7/file.txt").exists() {
+            failures.push("unlink(file.txt/) deleted file.txt!".into());
+        }
+
+        if unsafe { libc::rmdir(c"/work_s7/empty_dir/.".as_ptr()) } != -1
+            || last_err() != libc::EINVAL
+        {
+            failures.push(format!(
+                "rmdir(empty_dir/.): expected EINVAL, got {}",
+                last_err()
+            ));
+        }
+        if !std::path::Path::new("/work_s7/empty_dir").exists() {
+            failures.push("rmdir(empty_dir/.) deleted empty_dir!".into());
+        }
+
+        if unsafe { libc::mkdir(c"/work_s7/new_dir/".as_ptr(), 0o755) } != 0 {
+            failures.push(format!("mkdir(new_dir/) failed: {}", last_err()));
+        }
+
+        // 2. Left-to-right `..` after symlink expansion + intermediate checks
+        match fs::read_to_string("/work_s7/link_to_a_b/../target.txt") {
+            Ok(s) if s == "right_a_target" => {}
+            other => failures.push(format!(
+                "link_to_a_b/../target.txt: expected right_a_target, got {other:?}"
+            )),
+        }
+        let fd =
+            unsafe { libc::open(c"/work_s7/nonexistent/../file.txt".as_ptr(), libc::O_RDONLY) };
+        if fd >= 0 || last_err() != libc::ENOENT {
+            if fd >= 0 {
+                unsafe { libc::close(fd) };
+            }
+            failures.push(format!(
+                "open(nonexistent/../file.txt): expected ENOENT, got ({fd}, {})",
+                last_err()
+            ));
+        }
+        let fd = unsafe { libc::open(c"/work_s7/file.txt/../file.txt".as_ptr(), libc::O_RDONLY) };
+        if fd >= 0 || last_err() != libc::ENOTDIR {
+            if fd >= 0 {
+                unsafe { libc::close(fd) };
+            }
+            failures.push(format!(
+                "open(file.txt/../file.txt): expected ENOTDIR, got ({fd}, {})",
+                last_err()
+            ));
+        }
+        if unsafe { libc::stat(c"/work_s7/file.txt/.".as_ptr(), &mut st) } != -1
+            || last_err() != libc::ENOTDIR
+        {
+            failures.push(format!(
+                "stat(file.txt/.): expected ENOTDIR, got {}",
+                last_err()
+            ));
+        }
+
+        // 3. Empty paths without AT_EMPTY_PATH -> ENOENT
+        if unsafe { libc::rename(c"".as_ptr(), c"/work_s7/r_dst".as_ptr()) } != -1
+            || last_err() != libc::ENOENT
+        {
+            failures.push(format!(
+                "rename('', dst): expected ENOENT, got {}",
+                last_err()
+            ));
+        }
+        if unsafe { libc::rename(c"/work_s7/file.txt".as_ptr(), c"".as_ptr()) } != -1
+            || last_err() != libc::ENOENT
+        {
+            failures.push(format!(
+                "rename(src, ''): expected ENOENT, got {}",
+                last_err()
+            ));
+        }
+        if unsafe { libc::link(c"".as_ptr(), c"/work_s7/l_dst".as_ptr()) } != -1
+            || last_err() != libc::ENOENT
+        {
+            failures.push(format!(
+                "link('', dst): expected ENOENT, got {}",
+                last_err()
+            ));
+        }
+        if unsafe { libc::link(c"/work_s7/file.txt".as_ptr(), c"".as_ptr()) } != -1
+            || last_err() != libc::ENOENT
+        {
+            failures.push(format!(
+                "link(src, ''): expected ENOENT, got {}",
+                last_err()
+            ));
+        }
+        if unsafe { libc::chdir(c"".as_ptr()) } != -1 || last_err() != libc::ENOENT {
+            failures.push(format!("chdir(''): expected ENOENT, got {}", last_err()));
+        }
+        let sys_execveat = mirage::registry::generated::Sysnr::execveat.id() as libc::c_long;
+        let argv: [*const libc::c_char; 2] = [c"empty".as_ptr(), std::ptr::null()];
+        let envp: [*const libc::c_char; 1] = [std::ptr::null()];
+        let erc = unsafe {
+            libc::syscall(
+                sys_execveat,
+                libc::AT_FDCWD,
+                c"".as_ptr(),
+                argv.as_ptr(),
+                envp.as_ptr(),
+                0i32,
+            )
+        };
+        if erc != -1 || last_err() != libc::ENOENT {
+            failures.push(format!(
+                "execveat(AT_FDCWD, '', 0): expected (-1, ENOENT), got ({erc}, {})",
+                last_err()
+            ));
+        }
+
+        // 4. Deep symlink chain (> 255 total steps, <= 40 symlinks) must succeed.
+        match fs::read_to_string("/work_s7/hop9") {
+            Ok(s) if s == "deep_ok" => {}
+            other => failures.push(format!("deep hop9: expected deep_ok, got {other:?}")),
+        }
+
+        if !failures.is_empty() {
+            return Err(failures.join("\n"));
+        }
+        Ok(())
+    });
+    let _: () = probe(())?;
+    Ok(())
+}
+
+/// `chdir` into symlink stores canonical guest CWD, `mkdir` on virtual ancestor
+/// never clobbers CWD, `getcwd` runs at entry (exact guest buffer fit, no host
+/// byte leak on `ERANGE`, `ENOENT` on whiteouted CWD), and `/proc` magic links
+/// handle `thread-self`, `tgid`, `task/<tid>`, `.` segments, and synthetic FDs.
+#[apply(gauntlet_test)]
+fn test_chdir_getcwd_symlink_and_procfs_magic_links(#[case] gauntlet: Gauntlet) -> Result<()> {
+    if !gauntlet.is_library() {
+        return Ok(());
+    }
+
+    let ovl_tmp = tempfile::tempdir()?;
+    let ovl_lower = ovl_tmp.path().join("lo");
+    let ovl_upper = ovl_tmp.path().join("up");
+    let ovl_work = ovl_tmp.path().join("wk");
+    fs::create_dir_all(ovl_lower.join("real"))?;
+    fs::create_dir_all(ovl_lower.join("doomed_dir"))?;
+    fs::create_dir_all(&ovl_upper)?;
+    fs::create_dir_all(&ovl_work)?;
+    fs::write(ovl_lower.join("sibling.txt"), "found_sibling")?;
+    std::os::unix::fs::symlink("real", ovl_lower.join("link_to_real"))?;
+
+    // Very long host directory path (> 80 bytes) mounted at short guest path `/s7`.
+    let long_tmp = tempfile::tempdir()?;
+    let long_host = long_tmp
+        .path()
+        .join("very_long_host_directory_segment_one")
+        .join("very_long_host_directory_segment_two");
+    fs::create_dir_all(&long_host)?;
+
+    let mut mounts = gauntlet.mounts.clone();
+    mounts.push(mirage::Mount::Overlay {
+        mount_point: std::path::PathBuf::from("/work_s7b"),
+        layers: vec![
+            mirage::tracer::vfs::OverlayLayer::Lower {
+                path: ovl_lower.clone(),
+            },
+            mirage::tracer::vfs::OverlayLayer::Upper {
+                path: ovl_upper.clone(),
+                work: Some(ovl_work),
+            },
+        ],
+    });
+    mounts.push(mirage::Mount::Bind {
+        mount_point: std::path::PathBuf::from("/s7"),
+        host: long_host.clone(),
+        mode: Some(AccessMode::ReadWrite),
+    });
+    mounts.push(mirage::Mount::Bind {
+        mount_point: std::path::PathBuf::from("/virt_s7b/child"),
+        host: long_host.clone(),
+        mode: Some(AccessMode::ReadOnly),
+    });
+    let gauntlet = gauntlet.with_mounts(mounts);
+
+    let mirage = case_mirage(&gauntlet);
+    let probe = register_guest_entrypoint!(&mirage, |_unused: ()| -> GuestResult<(), String> {
+        let last_err = || io::Error::last_os_error().raw_os_error().unwrap_or(0);
+        let mut failures = Vec::new();
+
+        // 1. chdir into symlink -> getcwd returns canonical target, `..` resolves from target.
+        if unsafe { libc::chdir(c"/work_s7b/link_to_real".as_ptr()) } != 0 {
+            return Err(format!("chdir(link_to_real) failed: {}", last_err()));
+        }
+        let cwd = std::env::current_dir().map_err(|e| format!("getcwd failed: {e}"))?;
+        if cwd != std::path::Path::new("/work_s7b/real") {
+            failures.push(format!(
+                "getcwd after chdir(link_to_real): expected /work_s7b/real, got {}",
+                cwd.display()
+            ));
+        }
+        match fs::read_to_string("../sibling.txt") {
+            Ok(s) if s == "found_sibling" => {}
+            other => failures.push(format!(
+                "../sibling.txt from symlink cwd: expected found_sibling, got {other:?}"
+            )),
+        }
+
+        // 2. open dirfd via symlink -> readlink(/proc/self/fd/N) returns canonical guest path.
+        let dir_fd = unsafe {
+            libc::open(
+                c"/work_s7b/link_to_real".as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY,
+            )
+        };
+        if dir_fd < 0 {
+            failures.push(format!("open(link_to_real) failed: {}", last_err()));
+        } else {
+            match fs::read_link(format!("/proc/self/fd/{dir_fd}")) {
+                Ok(p) if p == std::path::Path::new("/work_s7b/real") => {}
+                other => failures.push(format!(
+                    "readlink(/proc/self/fd/{dir_fd}): expected /work_s7b/real, got {other:?}"
+                )),
+            }
+            // Normalized `.` segment in /proc/self/./fd/<N> must still translate.
+            match fs::read_link(format!("/proc/self/./fd/{dir_fd}")) {
+                Ok(p) if p == std::path::Path::new("/work_s7b/real") => {}
+                other => failures.push(format!(
+                    "readlink(/proc/self/./fd/{dir_fd}): expected /work_s7b/real, got {other:?}"
+                )),
+            }
+            // Worker thread: /proc/thread-self/..., /proc/<tgid>/..., /proc/<tgid>/task/<tid>/...
+            let tgid = unsafe { libc::getpid() };
+            let worker_errs: Vec<String> = std::thread::spawn(move || {
+                let mut errs = Vec::new();
+                let tid = unsafe { libc::syscall(libc::SYS_gettid) } as i32;
+                for p in [
+                    "/proc/thread-self/cwd".to_string(),
+                    format!("/proc/{tgid}/cwd"),
+                    format!("/proc/{tgid}/task/{tid}/cwd"),
+                ] {
+                    match fs::read_link(&p) {
+                        Ok(got) if got == std::path::Path::new("/work_s7b/real") => {}
+                        other => errs.push(format!(
+                            "worker readlink({p}): expected /work_s7b/real, got {other:?}"
+                        )),
+                    }
+                }
+                for p in [
+                    format!("/proc/thread-self/fd/{dir_fd}"),
+                    format!("/proc/{tgid}/fd/{dir_fd}"),
+                    format!("/proc/{tgid}/task/{tid}/fd/{dir_fd}"),
+                ] {
+                    match fs::read_link(&p) {
+                        Ok(got) if got == std::path::Path::new("/work_s7b/real") => {}
+                        other => errs.push(format!(
+                            "worker readlink({p}): expected /work_s7b/real, got {other:?}"
+                        )),
+                    }
+                }
+                errs
+            })
+            .join()
+            .unwrap();
+            failures.extend(worker_errs);
+            unsafe { libc::close(dir_fd) };
+        }
+
+        // 3. mkdir on a virtual ancestor must NOT clobber CWD.
+        let _ = unsafe { libc::mkdir(c"/virt_s7b".as_ptr(), 0o755) };
+        let cwd_after_mkdir = std::env::current_dir().map_err(|e| format!("getcwd: {e}"))?;
+        if cwd_after_mkdir != std::path::Path::new("/work_s7b/real") {
+            failures.push(format!(
+                "mkdir(/virt_s7b) clobbered CWD to {}",
+                cwd_after_mkdir.display()
+            ));
+        }
+
+        // 4. Synthetic FD readlink via /proc/self/fd/<synth> and readlink on virtual ancestor ->
+        //    EINVAL.
+        let synth_fd =
+            unsafe { libc::open(c"/virt_s7b".as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY) };
+        if synth_fd < 0 {
+            failures.push(format!("open(/virt_s7b) failed: {}", last_err()));
+        } else {
+            for p in [
+                format!("/proc/self/fd/{synth_fd}"),
+                format!("/proc/self/./fd/{synth_fd}"),
+            ] {
+                match fs::read_link(&p) {
+                    Ok(got) if got == std::path::Path::new("/virt_s7b") => {}
+                    other => {
+                        failures.push(format!("readlink({p}): expected /virt_s7b, got {other:?}"))
+                    }
+                }
+            }
+            let mut rlbuf = [0u8; 64];
+            let rl_anc = unsafe {
+                libc::readlink(
+                    c"/virt_s7b".as_ptr(),
+                    rlbuf.as_mut_ptr().cast(),
+                    rlbuf.len(),
+                )
+            };
+            if rl_anc != -1 || last_err() != libc::EINVAL {
+                failures.push(format!(
+                    "readlink(/virt_s7b): expected (-1, EINVAL), got ({rl_anc}, {})",
+                    last_err()
+                ));
+            }
+            let rl_empty = unsafe {
+                libc::readlinkat(
+                    synth_fd,
+                    c"".as_ptr(),
+                    rlbuf.as_mut_ptr().cast(),
+                    rlbuf.len(),
+                )
+            };
+            if rl_empty != -1 || last_err() != libc::EINVAL {
+                failures.push(format!(
+                    "readlinkat(synth_fd, ''): expected (-1, EINVAL), got ({rl_empty}, {})",
+                    last_err()
+                ));
+            }
+            unsafe { libc::close(synth_fd) };
+        }
+
+        // 5. getcwd at entry: exact-fit guest buffer works even when host_cwd is much longer, and
+        //    ERANGE never leaks host bytes into guest buffer.
+        if unsafe { libc::chdir(c"/s7".as_ptr()) } != 0 {
+            return Err(format!("chdir(/s7) failed: {}", last_err()));
+        }
+        let sys_getcwd = mirage::registry::generated::Sysnr::getcwd.id() as libc::c_long;
+        let mut exact_buf = [0u8; 4]; // "/s7\0"
+        let rc = unsafe { libc::syscall(sys_getcwd, exact_buf.as_mut_ptr(), exact_buf.len()) };
+        if rc != 4 || &exact_buf != b"/s7\0" {
+            failures.push(format!(
+                "getcwd(buf, 4) in /s7: expected (4, '/s7\\0'), got ({rc}, {:?}, err={})",
+                exact_buf,
+                last_err()
+            ));
+        }
+        let mut small_buf = [0xAAu8; 3];
+        let rc_small =
+            unsafe { libc::syscall(sys_getcwd, small_buf.as_mut_ptr(), small_buf.len()) };
+        if rc_small != -1 || last_err() != libc::ERANGE || small_buf != [0xAA; 3] {
+            failures.push(format!(
+                "getcwd(buf, 3) in /s7: expected (-1, ERANGE, untouched), got ({rc_small}, {}, {:?})",
+                last_err(),
+                small_buf
+            ));
+        }
+
+        // 6. getcwd returns ENOENT if lower CWD is whiteouted.
+        if unsafe { libc::chdir(c"/work_s7b/doomed_dir".as_ptr()) } != 0 {
+            return Err(format!("chdir(doomed_dir) failed: {}", last_err()));
+        }
+        if unsafe { libc::rmdir(c"/work_s7b/doomed_dir".as_ptr()) } != 0 {
+            failures.push(format!("rmdir(doomed_dir) failed: {}", last_err()));
+        } else {
+            let mut buf = [0u8; 64];
+            let rc_gone = unsafe { libc::syscall(sys_getcwd, buf.as_mut_ptr(), buf.len()) };
+            if rc_gone != -1 || last_err() != libc::ENOENT {
+                failures.push(format!(
+                    "getcwd after whiteouted CWD: expected (-1, ENOENT), got ({rc_gone}, {})",
+                    last_err()
+                ));
+            }
+        }
+
+        // 7. chdir("/") succeeds cleanly.
+        if unsafe { libc::chdir(c"/".as_ptr()) } != 0 {
+            failures.push(format!("chdir('/') failed: {}", last_err()));
+        } else if std::env::current_dir().ok().as_deref() != Some(std::path::Path::new("/")) {
+            failures.push("getcwd after chdir('/') did not return '/'".into());
+        }
+
+        if !failures.is_empty() {
+            return Err(failures.join("\n"));
+        }
+        Ok(())
+    });
+    let _: () = probe(())?;
+    Ok(())
+}

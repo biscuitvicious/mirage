@@ -571,6 +571,7 @@ fn test_epoch_rejects_stale_and_late_inserts() -> io::Result<()> {
     let cache = ResolutionCache::new();
     let key = CacheKey {
         guest_path: PathBuf::from("/work/f.txt"),
+        requires_dir: false,
         op: Intent::Write,
         symlinks: Links::Follow,
     };

@@ -251,7 +251,13 @@ fn resolve_unix_sockaddr_entry(
     }
 
     let original_path = Path::new(OsStr::from_bytes(raw_path));
-    let guest_path = super::path::resolve_guest_path(thread, original_path, None)?;
+    let guest_path = match super::path::resolve_guest_path(thread, original_path, None) {
+        Ok(p) => p,
+        Err(errno) => {
+            super::suppress(thread, syscall, Err(errno))?;
+            return Ok(UnixSockaddrRewrite::Suppressed);
+        }
+    };
     let cwd = thread.env.cwd();
 
     // For `bind(2)`, validate the socket FD, read-only mount status, and

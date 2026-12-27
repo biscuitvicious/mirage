@@ -95,12 +95,7 @@ pub fn syscall_entry_stop(thread: &mut TracedThread, syscall: &mut CurrentSyscal
             let regs = thread.tracee.registers.load::<EntryStop>()?;
             return execve::entry_stop(thread, syscall, &regs);
         }
-        chdir => {
-            chdir::track_entry(thread, syscall);
-            if chdir::virtual_ancestor_entry(thread, syscall)?.is_break() {
-                return Ok(());
-            }
-        }
+        getcwd => return getcwd::getcwd_entry(thread, syscall),
         fstat if stat::fstat_synthetic_entry(thread, syscall)?.is_break() => return Ok(()),
         fstatfs if stat::fstatfs_synthetic_entry(thread, syscall)?.is_break() => return Ok(()),
         lseek if dir::lseek_dir_entry(thread, syscall)?.is_break() => return Ok(()),
@@ -204,10 +199,6 @@ pub fn syscall_exit_stop(thread: &mut TracedThread, mut syscall: CurrentSyscall)
         statfs | fstatfs => {
             stat::statfs_flags_rewrite_exit(thread, &syscall);
         }
-        getcwd if getcwd::try_getcwd_rewrite(thread, &syscall)?.is_break() => {
-            return Ok(());
-        }
-        getcwd => {}
         readlink | readlinkat => {
             path::readlink_rewrite_exit(thread, &syscall)?;
         }

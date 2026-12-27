@@ -1,4 +1,4 @@
-use std::ops::ControlFlow;
+use std::{ops::ControlFlow, os::unix::ffi::OsStrExt};
 
 use anyhow::Result;
 use nix::errno::Errno;
@@ -15,6 +15,30 @@ use crate::{
         work_state::CurrentSyscall,
     },
 };
+
+/// Inspects the final syntactic component of `raw` (ignoring trailing `/`) for
+/// POSIX `rmdir` dot-component errors (`"."` -> `EINVAL`, `".."` -> `ENOTEMPTY`).
+fn rmdir_dot_error(raw: &[u8]) -> Option<Errno> {
+    let trimmed = raw
+        .iter()
+        .rposition(|&b| b != b'/')
+        .map(|i| &raw[..=i])
+        .unwrap_or(b"");
+    if trimmed.is_empty() {
+        return None;
+    }
+    let last = match trimmed.iter().rposition(|&b| b == b'/') {
+        Some(pos) => &trimmed[pos + 1..],
+        None => trimmed,
+    };
+    if last == b"." {
+        Some(Errno::EINVAL)
+    } else if last == b".." {
+        Some(Errno::ENOTEMPTY)
+    } else {
+        None
+    }
+}
 
 /// Handles `rmdir` and `unlinkat(..., AT_REMOVEDIR)` for virtualized/overlay
 /// directories **before** `try_path_virtualization` can prematurely commit a
@@ -33,49 +57,66 @@ pub fn handle_rmdir(
     let Some(original_path) = path_info.path else {
         return Ok(ControlFlow::Continue(()));
     };
-    if original_path.as_os_str().is_empty() {
-        return Ok(ControlFlow::Continue(()));
+    let raw_bytes = original_path.as_os_str().as_bytes();
+    if raw_bytes.is_empty() {
+        super::suppress(thread, syscall, Err(Errno::ENOENT))?;
+        return Ok(ControlFlow::Break(()));
+    }
+    if let Some(errno) = rmdir_dot_error(raw_bytes) {
+        super::suppress(thread, syscall, Err(errno))?;
+        return Ok(ControlFlow::Break(()));
     }
 
     let guest_path = match super::path::resolve_guest_path(thread, &original_path, path_info.dirfd)
     {
         Ok(p) => p,
-        Err(_) => {
-            super::suppress(thread, syscall, Err(Errno::EBADF))?;
+        Err(errno) => {
+            super::suppress(thread, syscall, Err(errno))?;
             return Ok(ControlFlow::Break(()));
         }
     };
 
-    let cwd = thread.env.cwd();
-    let (is_busy, resolved) = {
-        let vfs = thread.vfs.lock();
-        let is_busy = vfs.is_path_mount_point(&guest_path) || vfs.is_ancestor_of_mount(&guest_path);
-        if is_busy {
-            (true, None)
-        } else {
-            (
-                false,
-                Some(vfs.resolve(&guest_path, Intent::Read, Links::Stop, &cwd)),
-            )
-        }
+    // Strip any trailing `/` before resolving `Read` with `Links::Stop` so
+    // `rmdir("sym_dir/")` does NOT follow the symlink and instead returns
+    // `ENOTDIR` (matching Linux `do_rmdir`).
+    let lookup_path = if crate::tracer::vfs::resolve::has_trailing_slash(&guest_path) {
+        let b = guest_path.as_os_str().as_bytes();
+        let trimmed = b
+            .iter()
+            .rposition(|&c| c != b'/')
+            .map(|i| &b[..=i])
+            .unwrap_or(b"/");
+        std::path::PathBuf::from(std::ffi::OsStr::from_bytes(trimmed))
+    } else {
+        guest_path
     };
 
-    if is_busy {
-        debug!(
-            ?guest_path,
-            "Blocking rmdir on mount point or ancestor (EBUSY)"
-        );
-        super::suppress(thread, syscall, Err(Errno::EBUSY))?;
-        return Ok(ControlFlow::Break(()));
-    }
-
-    let resolved = match resolved.unwrap() {
+    let cwd = thread.env.cwd();
+    let resolved = match thread
+        .vfs
+        .lock()
+        .resolve(&lookup_path, Intent::Read, Links::Stop, &cwd)
+    {
         Ok(r) => r,
         Err(e) => {
             super::suppress(thread, syscall, Err(e.into_nix()))?;
             return Ok(ControlFlow::Break(()));
         }
     };
+
+    let is_busy = {
+        let vfs = thread.vfs.lock();
+        vfs.is_path_mount_point(&resolved.guest_path)
+            || vfs.is_ancestor_of_mount(&resolved.guest_path)
+    };
+    if is_busy {
+        debug!(
+            guest_path = ?resolved.guest_path,
+            "Blocking rmdir on mount point or ancestor (EBUSY)"
+        );
+        super::suppress(thread, syscall, Err(Errno::EBUSY))?;
+        return Ok(ControlFlow::Break(()));
+    }
 
     let is_overlay_dir = resolved.host_path.exists()
         && resolved.host_path.is_dir()

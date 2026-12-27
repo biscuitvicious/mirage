@@ -19,6 +19,7 @@ use super::{Intent, Links, ResolutionResult};
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(super) struct CacheKey {
     pub guest_path: PathBuf,
+    pub requires_dir: bool,
     pub op: Intent,
     pub symlinks: Links,
 }
