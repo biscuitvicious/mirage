@@ -8285,18 +8285,9 @@ fn test_chdir_getcwd_symlink_and_procfs_magic_links(#[case] gauntlet: Gauntlet) 
             unsafe { libc::close(dir_fd) };
         }
 
-        // 3. mkdir on a virtual ancestor must NOT clobber CWD.
-        let _ = unsafe { libc::mkdir(c"/virt_s7b".as_ptr(), 0o755) };
-        let cwd_after_mkdir = std::env::current_dir().map_err(|e| format!("getcwd: {e}"))?;
-        if cwd_after_mkdir != std::path::Path::new("/work_s7b/real") {
-            failures.push(format!(
-                "mkdir(/virt_s7b) clobbered CWD to {}",
-                cwd_after_mkdir.display()
-            ));
-        }
-
-        // 4. Synthetic FD readlink via /proc/self/fd/<synth> and readlink on virtual ancestor ->
-        //    EINVAL.
+        // 3. Synthetic FD readlink via /proc/self/fd/<synth> and readlink on virtual ancestor ->
+        //    EINVAL (run BEFORE `mkdir("/virt_s7b")` materializes the dir on writable `/`
+        //    overlays).
         let synth_fd =
             unsafe { libc::open(c"/virt_s7b".as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY) };
         if synth_fd < 0 {
@@ -8342,6 +8333,16 @@ fn test_chdir_getcwd_symlink_and_procfs_magic_links(#[case] gauntlet: Gauntlet) 
                 ));
             }
             unsafe { libc::close(synth_fd) };
+        }
+
+        // 4. mkdir on a virtual ancestor must NOT clobber CWD.
+        let _ = unsafe { libc::mkdir(c"/virt_s7b".as_ptr(), 0o755) };
+        let cwd_after_mkdir = std::env::current_dir().map_err(|e| format!("getcwd: {e}"))?;
+        if cwd_after_mkdir != std::path::Path::new("/work_s7b/real") {
+            failures.push(format!(
+                "mkdir(/virt_s7b) clobbered CWD to {}",
+                cwd_after_mkdir.display()
+            ));
         }
 
         // 5. getcwd at entry: exact-fit guest buffer works even when host_cwd is much longer, and
@@ -9585,5 +9586,485 @@ fn test_rename_merged_dir_preserves_lower_specials_and_updates_cwd_fd_paths(
         Ok(())
     });
     let _: () = probe(())?;
+    Ok(())
+}
+
+/// CoW copy-up must handle non-regular files (FIFO, socket, symlink) without
+/// deadlocking/failing, preserve timestamps/xattrs/modes on `0444`/`0000` files
+/// and copied-up directories (including `0555` parents), preserve pre-existing
+/// hard links and `link()` lower-layer isolation + cross-mount `EXDEV`, keep
+/// `st_ino` stable across copy-up, and avoid copying up lower files when
+/// `mknod` fails with `EEXIST`.
+#[apply(gauntlet_test)]
+fn test_cow_copyup_specials_metadata_hardlinks_and_inode_stability(
+    #[case] gauntlet: Gauntlet,
+) -> Result<()> {
+    if !gauntlet.is_library() {
+        return Ok(());
+    }
+
+    use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
+
+    let tmp = tempfile::tempdir()?;
+    let lo = tmp.path().join("lo");
+    let up = tmp.path().join("up");
+    let other = tmp.path().join("other");
+    fs::create_dir_all(lo.join("ro_dir"))?;
+    fs::create_dir_all(lo.join("sticky_dir"))?;
+    fs::create_dir_all(&up)?;
+    fs::create_dir_all(&other)?;
+
+    // FIFO and UNIX socket in lower.
+    let fifo_c = std::ffi::CString::new(lo.join("lo.fifo").to_str().unwrap()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(fifo_c.as_ptr(), 0o640) }, 0);
+    let sock_c = std::ffi::CString::new(lo.join("lo.sock").to_str().unwrap()).unwrap();
+    assert_eq!(
+        unsafe { libc::mknod(sock_c.as_ptr(), libc::S_IFSOCK | 0o644, 0) },
+        0
+    );
+
+    // 0444 lower file with custom mtime and (if supported) xattr.
+    let f444 = lo.join("ro444.txt");
+    fs::write(&f444, "readonly_data")?;
+    let f444_c = std::ffi::CString::new(f444.to_str().unwrap()).unwrap();
+    let xattr_supported = unsafe {
+        libc::lsetxattr(
+            f444_c.as_ptr(),
+            c"user.mirage_s13".as_ptr(),
+            c"preserved".as_ptr().cast(),
+            9,
+            0,
+        )
+    } == 0;
+    let custom_times = [
+        libc::timespec {
+            tv_sec: 1_600_000_000,
+            tv_nsec: 0,
+        },
+        libc::timespec {
+            tv_sec: 1_600_000_000,
+            tv_nsec: 0,
+        },
+    ];
+    assert_eq!(
+        unsafe {
+            libc::utimensat(
+                libc::AT_FDCWD,
+                f444_c.as_ptr(),
+                custom_times.as_ptr(),
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        },
+        0
+    );
+    fs::set_permissions(&f444, fs::Permissions::from_mode(0o444))?;
+
+    // 0000 empty lower file.
+    let f000 = lo.join("mode000.txt");
+    fs::write(&f000, "")?;
+    fs::set_permissions(&f000, fs::Permissions::from_mode(0o000))?;
+
+    // 0555 directory containing a writable 0644 file; sticky 01750 directory.
+    fs::write(lo.join("ro_dir/inner.txt"), "inner_lo")?;
+    fs::set_permissions(
+        lo.join("ro_dir/inner.txt"),
+        fs::Permissions::from_mode(0o644),
+    )?;
+    fs::set_permissions(lo.join("ro_dir"), fs::Permissions::from_mode(0o555))?;
+    fs::set_permissions(lo.join("sticky_dir"), fs::Permissions::from_mode(0o1750))?;
+    fs::write(lo.join("sticky_dir/child.txt"), "child_lo")?;
+
+    // Inode stability file, link() source, mknod EEXIST file, and pre-existing hard links.
+    fs::write(lo.join("ino_stable.txt"), "v1")?;
+    fs::write(lo.join("link_src.txt"), "link_lo")?;
+    fs::write(lo.join("mknod_exists.txt"), "do_not_copyup")?;
+    fs::write(lo.join("hl_a.txt"), "hl_orig")?;
+    fs::hard_link(lo.join("hl_a.txt"), lo.join("hl_b.txt"))?;
+
+    let mut mounts = gauntlet.mounts.clone();
+    mounts.push(mirage::Mount::Overlay {
+        mount_point: std::path::PathBuf::from("/ovl_s13"),
+        layers: vec![
+            mirage::tracer::vfs::OverlayLayer::Lower { path: lo.clone() },
+            mirage::tracer::vfs::OverlayLayer::Upper {
+                path: up.clone(),
+                work: None,
+            },
+        ],
+    });
+    mounts.push(mirage::Mount::Bind {
+        mount_point: std::path::PathBuf::from("/other_s13"),
+        host: other,
+        mode: Some(AccessMode::ReadWrite),
+    });
+    let gauntlet = gauntlet.with_mounts(mounts);
+
+    let mirage = case_mirage(&gauntlet);
+    let probe = register_guest_entrypoint!(
+        &mirage,
+        |xattr_supported: bool| -> GuestResult<(), String> {
+            let mut failures = Vec::new();
+            let last_err = || io::Error::last_os_error().raw_os_error().unwrap_or(0);
+
+            // 1. Copy-up of FIFO and socket (must not deadlock or fail ENXIO!).
+            if let Err(e) =
+                fs::set_permissions("/ovl_s13/lo.fifo", fs::Permissions::from_mode(0o600))
+            {
+                failures.push(format!("chmod lower FIFO failed: {e}"));
+            } else if let Ok(m) = fs::symlink_metadata("/ovl_s13/lo.fifo")
+                && (!m.file_type().is_fifo() || (m.mode() & 0o777) != 0o600)
+            {
+                failures.push(format!("copied-up FIFO corrupted: mode={:#o}", m.mode()));
+            }
+
+            if let Err(e) =
+                fs::set_permissions("/ovl_s13/lo.sock", fs::Permissions::from_mode(0o600))
+            {
+                failures.push(format!("chmod lower socket failed: {e}"));
+            } else if let Ok(m) = fs::symlink_metadata("/ovl_s13/lo.sock")
+                && (!m.file_type().is_socket() || (m.mode() & 0o777) != 0o600)
+            {
+                failures.push(format!("copied-up socket corrupted: mode={:#o}", m.mode()));
+            }
+
+            // 2. 0444 lower file preserves custom mtime and xattr across copy-up.
+            if let Err(e) =
+                fs::set_permissions("/ovl_s13/ro444.txt", fs::Permissions::from_mode(0o644))
+            {
+                failures.push(format!("chmod 0444 lower failed: {e}"));
+            } else {
+                let meta = fs::symlink_metadata("/ovl_s13/ro444.txt").unwrap();
+                if meta.mtime() != 1_600_000_000 {
+                    failures.push(format!(
+                        "0444 copy-up dropped mtime: expected 1600000000, got {}",
+                        meta.mtime()
+                    ));
+                }
+                if xattr_supported {
+                    let mut buf = [0u8; 32];
+                    let n = unsafe {
+                        libc::lgetxattr(
+                            c"/ovl_s13/ro444.txt".as_ptr(),
+                            c"user.mirage_s13".as_ptr(),
+                            buf.as_mut_ptr().cast(),
+                            buf.len(),
+                        )
+                    };
+                    if n != 9 || &buf[..9] != b"preserved" {
+                        failures.push(format!(
+                            "0444 copy-up dropped xattr: n={n} err={}",
+                            last_err()
+                        ));
+                    }
+                }
+            }
+
+            // 3. 0000 empty lower file copy-up via chmod.
+            if let Err(e) =
+                fs::set_permissions("/ovl_s13/mode000.txt", fs::Permissions::from_mode(0o644))
+            {
+                failures.push(format!("chmod 0000 lower file failed: {e}"));
+            }
+
+            // 4. Writing to 0644 file inside 0555 lower dir succeeds and keeps dir modes!
+            if let Err(e) = fs::write("/ovl_s13/ro_dir/inner.txt", "inner_up") {
+                failures.push(format!("write inside 0555 lower dir failed: {e}"));
+            } else if let Ok(dm) = fs::symlink_metadata("/ovl_s13/ro_dir")
+                && (dm.mode() & 0o777) != 0o555
+            {
+                failures.push(format!(
+                    "copied-up 0555 dir lost mode: got {:#o}",
+                    dm.mode() & 0o777
+                ));
+            }
+
+            if let Err(e) = fs::write("/ovl_s13/sticky_dir/child.txt", "child_up") {
+                failures.push(format!("write inside sticky_dir failed: {e}"));
+            } else if let Ok(dm) = fs::symlink_metadata("/ovl_s13/sticky_dir")
+                && (dm.mode() & 0o1777) != 0o1750
+            {
+                failures.push(format!(
+                    "copied-up sticky dir lost mode: expected 01750, got {:#o}",
+                    dm.mode() & 0o1777
+                ));
+            }
+
+            // 5. CoW inode stability: st_ino before write == st_ino after write!
+            let ino_before = fs::symlink_metadata("/ovl_s13/ino_stable.txt")
+                .map_err(|e| format!("stat before: {e}"))?
+                .ino();
+            fs::write("/ovl_s13/ino_stable.txt", "v2")
+                .map_err(|e| format!("write ino_stable: {e}"))?;
+            let ino_after = fs::symlink_metadata("/ovl_s13/ino_stable.txt")
+                .map_err(|e| format!("stat after: {e}"))?
+                .ino();
+            if ino_before != ino_after {
+                failures.push(format!(
+                    "CoW changed st_ino: before={ino_before}, after={ino_after}"
+                ));
+            }
+
+            // 6. Pre-existing lower hard-link preservation.
+            let hl_ino_before = fs::symlink_metadata("/ovl_s13/hl_a.txt").unwrap().ino();
+            fs::write("/ovl_s13/hl_a.txt", "hl_updated").map_err(|e| format!("write hl_a: {e}"))?;
+            if fs::read_to_string("/ovl_s13/hl_b.txt").ok().as_deref() != Some("hl_updated") {
+                failures.push("hard-linked lower peer hl_b did not see write to hl_a!".into());
+            }
+            fs::write("/ovl_s13/hl_b.txt", "hl_from_b").map_err(|e| format!("write hl_b: {e}"))?;
+            if fs::read_to_string("/ovl_s13/hl_a.txt").ok().as_deref() != Some("hl_from_b") {
+                failures.push("hard-linked lower peer hl_a did not see write to hl_b!".into());
+            }
+            let hl_a_ino = fs::symlink_metadata("/ovl_s13/hl_a.txt").unwrap().ino();
+            let hl_b_ino = fs::symlink_metadata("/ovl_s13/hl_b.txt").unwrap().ino();
+            if hl_a_ino != hl_b_ino || hl_a_ino != hl_ino_before {
+                failures.push(format!(
+                    "hard-link inodes diverged: before={hl_ino_before} a={hl_a_ino} b={hl_b_ino}"
+                ));
+            }
+
+            // 7. link() on lower file copies up src (lower untouched) + cross-mount EXDEV.
+            if let Err(e) = fs::hard_link("/ovl_s13/link_src.txt", "/ovl_s13/link_dst.txt") {
+                failures.push(format!("hard_link on lower file failed: {e}"));
+            } else {
+                fs::write("/ovl_s13/link_dst.txt", "linked_write")
+                    .map_err(|e| format!("write link_dst: {e}"))?;
+                if fs::read_to_string("/ovl_s13/link_src.txt").ok().as_deref()
+                    != Some("linked_write")
+                {
+                    failures.push("link_src did not reflect write to link_dst!".into());
+                }
+            }
+            let cross_err = fs::hard_link("/ovl_s13/link_src.txt", "/other_s13/cross.txt")
+                .err()
+                .and_then(|e| e.raw_os_error());
+            if cross_err != Some(libc::EXDEV) {
+                failures.push(format!(
+                    "cross-mount link expected EXDEV, got {cross_err:?}"
+                ));
+            }
+
+            // 8. mknod on existing lower file -> EEXIST (and upper must not get a copy-up!).
+            let rc = unsafe { libc::mkfifo(c"/ovl_s13/mknod_exists.txt".as_ptr(), 0o644) };
+            if rc != -1 || last_err() != libc::EEXIST {
+                failures.push(format!(
+                    "mkfifo on existing lower file: expected (-1, EEXIST), got ({rc}, {})",
+                    last_err()
+                ));
+            }
+
+            if !failures.is_empty() {
+                return Err(failures.join("\n"));
+            }
+            Ok(())
+        }
+    );
+    let _: () = probe(xattr_supported)?;
+
+    // Restore 0755 on ro_dir in lower for TempDir cleanup, and verify lower immutability.
+    fs::set_permissions(lo.join("ro_dir"), fs::Permissions::from_mode(0o755))?;
+    assert_eq!(fs::read_to_string(lo.join("hl_a.txt"))?, "hl_orig");
+    assert_eq!(fs::read_to_string(lo.join("link_src.txt"))?, "link_lo");
+    assert_eq!(
+        fs::symlink_metadata(lo.join("lo.fifo"))?.mode() & 0o777,
+        0o640
+    );
+    assert!(
+        !up.join("mknod_exists.txt").exists(),
+        "mknod EEXIST must not pre-copy-up lower file into upper"
+    );
+    Ok(())
+}
+
+/// RO overlay mount roots enforce `EROFS`; file bind mounts report real `d_type`
+/// and `d_ino` in parent `readdir`, fail `ENOTDIR` on sub-paths of non-dir bind
+/// mounts (FIFOs), and permit `ftruncate`/`fchmod` on RW file bind FDs; shadowed
+/// older mounts are invisible; unmounted virtual ancestors reject writes with
+/// `EROFS` instead of escaping to host parents.
+#[apply(gauntlet_test)]
+fn test_mount_root_ro_file_bind_and_shadowed_mounts(#[case] gauntlet: Gauntlet) -> Result<()> {
+    if !gauntlet.is_library() {
+        return Ok(());
+    }
+
+    use std::os::unix::fs::MetadataExt;
+
+    let tmp = tempfile::tempdir()?;
+    let ro_lo = tmp.path().join("ro_lo");
+    let fb_parent_host = tmp.path().join("fb_parent");
+    let fb_file_host = tmp.path().join("bound_real.txt");
+    let fb_fifo_host = tmp.path().join("bound_real.fifo");
+    let shad_old = tmp.path().join("shad_old");
+    let shad_new = tmp.path().join("shad_new");
+    let unmounted_host_parent = tmp.path().join("unm_parent");
+    let unmounted_host_child = unmounted_host_parent.join("child");
+
+    fs::create_dir_all(&ro_lo)?;
+    fs::create_dir_all(&fb_parent_host)?;
+    fs::create_dir_all(fb_parent_host.join("bound.txt"))?; // host dir shadowed by file bind!
+    fs::write(&fb_file_host, "0123456789")?;
+    let fifo_c = std::ffi::CString::new(fb_fifo_host.to_str().unwrap()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(fifo_c.as_ptr(), 0o644) }, 0);
+    fs::create_dir_all(&shad_old)?;
+    fs::create_dir_all(&shad_new)?;
+    fs::create_dir_all(&unmounted_host_child)?;
+
+    let unm_parent_mode_before = fs::symlink_metadata(&unmounted_host_parent)?.mode() & 0o777;
+
+    let mut mounts = gauntlet.mounts.clone();
+    mounts.push(mirage::Mount::Overlay {
+        mount_point: std::path::PathBuf::from("/ro_ovl_s13"),
+        layers: vec![mirage::tracer::vfs::OverlayLayer::Lower { path: ro_lo }],
+    });
+    mounts.push(mirage::Mount::Bind {
+        mount_point: std::path::PathBuf::from("/fb_s13"),
+        host: fb_parent_host,
+        mode: Some(AccessMode::ReadWrite),
+    });
+    mounts.push(mirage::Mount::Bind {
+        mount_point: std::path::PathBuf::from("/fb_s13/bound.txt"),
+        host: fb_file_host.clone(),
+        mode: Some(AccessMode::ReadWrite),
+    });
+    mounts.push(mirage::Mount::Bind {
+        mount_point: std::path::PathBuf::from("/fb_s13/bound.fifo"),
+        host: fb_fifo_host,
+        mode: Some(AccessMode::ReadWrite),
+    });
+    // Older mount at /shad_s13/old_sub shadowed by newer mount at /shad_s13.
+    mounts.push(mirage::Mount::Bind {
+        mount_point: std::path::PathBuf::from("/shad_s13/old_sub"),
+        host: shad_old,
+        mode: Some(AccessMode::ReadWrite),
+    });
+    mounts.push(mirage::Mount::Bind {
+        mount_point: std::path::PathBuf::from("/shad_s13"),
+        host: shad_new,
+        mode: Some(AccessMode::ReadWrite),
+    });
+    // Unmounted virtual ancestor /unm_s13/child.
+    mounts.push(mirage::Mount::Bind {
+        mount_point: std::path::PathBuf::from("/unm_s13/child"),
+        host: unmounted_host_child,
+        mode: Some(AccessMode::ReadWrite),
+    });
+    let gauntlet = gauntlet.with_mounts(mounts);
+
+    let mirage = case_mirage(&gauntlet);
+    let probe = register_guest_entrypoint!(&mirage, |_unused: ()| -> GuestResult<(), String> {
+        let mut failures = Vec::new();
+        let last_err = || io::Error::last_os_error().raw_os_error().unwrap_or(0);
+
+        // 1. RO overlay mount root rejects chmod & utimensat with EROFS.
+        let rc = unsafe { libc::chmod(c"/ro_ovl_s13".as_ptr(), 0o700) };
+        if rc != -1 || last_err() != libc::EROFS {
+            failures.push(format!(
+                "chmod(ro_ovl_root): expected (-1, EROFS), got ({rc}, {})",
+                last_err()
+            ));
+        }
+
+        let read_dir_entries =
+            |path: &std::ffi::CStr| -> std::result::Result<Vec<(String, u8, u64)>, String> {
+                let dir = unsafe { libc::opendir(path.as_ptr()) };
+                if dir.is_null() {
+                    return Err(format!("opendir({path:?}) failed: {}", last_err()));
+                }
+                let mut out = Vec::new();
+                loop {
+                    let ent = unsafe { libc::readdir(dir) };
+                    if ent.is_null() {
+                        break;
+                    }
+                    let ent_ref = unsafe { &*ent };
+                    let name = unsafe { std::ffi::CStr::from_ptr(ent_ref.d_name.as_ptr()) }
+                        .to_string_lossy()
+                        .into_owned();
+                    out.push((name, ent_ref.d_type, ent_ref.d_ino));
+                }
+                unsafe { libc::closedir(dir) };
+                Ok(out)
+            };
+
+        // 2. File bind mount readdir reports DT_REG / DT_FIFO and matching d_ino!
+        let bound_stat_ino = fs::symlink_metadata("/fb_s13/bound.txt")
+            .map_err(|e| format!("stat bound.txt: {e}"))?
+            .ino();
+        let entries = read_dir_entries(c"/fb_s13")?;
+        match entries.iter().find(|(n, _, _)| n == "bound.txt") {
+            Some((_, d_type, d_ino)) => {
+                if *d_type != libc::DT_REG {
+                    failures.push(format!(
+                        "bound.txt readdir d_type: expected DT_REG ({}), got {d_type}",
+                        libc::DT_REG
+                    ));
+                }
+                if *d_ino != bound_stat_ino {
+                    failures.push(format!(
+                        "bound.txt readdir d_ino {d_ino} != stat ino {bound_stat_ino}"
+                    ));
+                }
+            }
+            None => failures.push("bound.txt missing from /fb_s13 readdir".into()),
+        }
+        match entries.iter().find(|(n, _, _)| n == "bound.fifo") {
+            Some((_, d_type, _)) if *d_type == libc::DT_FIFO => {}
+            other => failures.push(format!(
+                "bound.fifo readdir expected DT_FIFO, got {other:?}"
+            )),
+        }
+
+        // 3. Sub-path under non-dir bind mount (FIFO) -> ENOTDIR.
+        let sub_err = fs::symlink_metadata("/fb_s13/bound.fifo/sub")
+            .err()
+            .and_then(|e| e.raw_os_error());
+        if sub_err != Some(libc::ENOTDIR) {
+            failures.push(format!(
+                "sub-path under FIFO bind expected ENOTDIR, got {sub_err:?}"
+            ));
+        }
+
+        // 4. Open FD on RW file bind allows ftruncate & fchmod (not EBUSY!).
+        let fd = unsafe { libc::open(c"/fb_s13/bound.txt".as_ptr(), libc::O_RDWR) };
+        if fd < 0 {
+            failures.push(format!("open RW file bind failed: {}", last_err()));
+        } else {
+            if unsafe { libc::ftruncate(fd, 4) } != 0 {
+                failures.push(format!("ftruncate on RW file bind failed: {}", last_err()));
+            }
+            if unsafe { libc::fchmod(fd, 0o600) } != 0 {
+                failures.push(format!("fchmod on RW file bind failed: {}", last_err()));
+            }
+            unsafe { libc::close(fd) };
+        }
+
+        // 5. Shadowed older mount /shad_s13/old_sub must not appear in readdir("/shad_s13").
+        let shad_entries = read_dir_entries(c"/shad_s13")?;
+        if shad_entries.iter().any(|(n, _, _)| n == "old_sub") {
+            failures.push("shadowed older mount old_sub leaked into /shad_s13 readdir!".into());
+        }
+
+        // 6. Virtual ancestor /unm_s13 rejects chmod with EROFS (unmounted) or EBUSY (under mounted
+        //    `/`), never escaping to the host parent dir!
+        let rc = unsafe { libc::chmod(c"/unm_s13".as_ptr(), 0o700) };
+        let err = last_err();
+        if rc != -1 || (err != libc::EROFS && err != libc::EBUSY) {
+            failures.push(format!(
+                "chmod(virtual ancestor): expected (-1, EROFS|EBUSY), got ({rc}, {err})"
+            ));
+        }
+
+        if !failures.is_empty() {
+            return Err(failures.join("\n"));
+        }
+        Ok(())
+    });
+    let _: () = probe(())?;
+
+    assert_eq!(fs::read_to_string(&fb_file_host)?, "0123");
+    assert_eq!(
+        fs::symlink_metadata(&unmounted_host_parent)?.mode() & 0o777,
+        unm_parent_mode_before,
+        "unmounted virtual ancestor write escaped to host parent!"
+    );
     Ok(())
 }

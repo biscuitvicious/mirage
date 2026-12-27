@@ -835,48 +835,14 @@ impl VFS {
                 });
             }
 
-            // For writes, "mkdir on demand": create ancestor directories in the host
-            if self.has_writable_mount_below(guest_path) {
-                // Find the most recently pushed writable mount below this ancestor
-                let best = self.mount_stack.filesystems.iter().rev().find_map(|m| {
-                    let mp = m.mount_point();
-                    if mp.starts_with(guest_path) && mp != guest_path {
-                        let mount_relative = mp.strip_prefix(guest_path).unwrap();
-                        let host_root = m.writable_host_for(Path::new(""))?;
-                        let host_ancestor = Self::strip_suffix_path(&host_root, mount_relative);
-                        let target_relative = original_path
-                            .strip_prefix(guest_path)
-                            .unwrap_or(std::path::Path::new(""));
-                        Some(host_ancestor.join(target_relative))
-                    } else {
-                        None
-                    }
-                });
-
-                if let Some(host_path) = best {
-                    // Plan directory creation instead of doing it immediately
-                    if !is_in_upper(&host_path, ctx) {
-                        ctx.mutations.push(super::VfsMutation::CreateDir {
-                            path: host_path.clone(),
-                            is_opaque: false,
-                        });
-                        ctx.virtual_upper.insert(host_path.clone(), false);
-                    }
-
-                    return Ok(ResolutionResult {
-                        mutations: Vec::new(), // Mutations are in ctx
-                        post_mutations: Vec::new(),
-                        guest_path: original_path.to_path_buf(),
-                        host_path,
-                        suppress_syscall: false,
-                        is_virtual: true,
-                        is_mount_transformed: true,
-                        file_type: None,
-                    });
-                }
+            // Unmounted virtual ancestor (outside all mounts): never synthesize
+            // a host path outside the child mount (`strip_suffix_path` escape).
+            if op.is_delete() {
+                return Err(io::Error::from_raw_os_error(libc::EBUSY));
             }
-
-            // Read-only virtual ancestor - deny write
+            if op == Intent::Mkdir {
+                return Err(io::Error::from_raw_os_error(libc::EEXIST));
+            }
             Err(io::Error::from_raw_os_error(libc::EROFS))
         } else {
             // Transparent fallback

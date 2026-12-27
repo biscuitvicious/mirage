@@ -155,17 +155,22 @@ pub(super) fn enforce_fd_write_policy(
         return Ok(ControlFlow::Break(()));
     }
 
-    if let Some(ref path) = guest_path
-        && thread.vfs.lock().is_path_mount_point(path)
-    {
-        debug!(
-            syscall = %syscall.nr,
-            fd,
-            ?path,
-            "Real FD on mount point: suppressing with EBUSY"
-        );
-        super::suppress(thread, syscall, Err(Errno::EBUSY))?;
-        return Ok(ControlFlow::Break(()));
+    if let Some(ref path) = guest_path {
+        let cwd = thread.env.cwd();
+        let is_dir_mount_point = {
+            let vfs = thread.vfs.lock();
+            vfs.is_path_mount_point(path) && vfs.is_dir_path(path, &cwd)
+        };
+        if is_dir_mount_point {
+            debug!(
+                syscall = %syscall.nr,
+                fd,
+                ?path,
+                "Real FD on directory mount point: suppressing with EBUSY"
+            );
+            super::suppress(thread, syscall, Err(Errno::EBUSY))?;
+            return Ok(ControlFlow::Break(()));
+        }
     }
 
     if intent.is_write()

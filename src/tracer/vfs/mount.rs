@@ -5,7 +5,7 @@ use std::{
     hash::{Hash, Hasher},
     io,
     ops::Deref,
-    os::unix::{ffi::OsStrExt, fs::MetadataExt},
+    os::unix::{ffi::OsStrExt, fs::MetadataExt, io::FromRawFd},
     path::{Path, PathBuf},
     str::FromStr,
     sync::Arc,
@@ -119,16 +119,21 @@ impl AnchoredPath {
         } else {
             self.path.clone()
         };
-        match fs::File::open(&target) {
-            Ok(file) => {
-                self.anchor = Some(Arc::new(file));
-                Ok(())
-            }
-            Err(e) => {
-                debug!(path = ?target, error = %e, "Failed to open anchor file descriptor");
-                Err(e)
-            }
+        // Call `libc::open` directly instead of `OpenOptions::custom_flags`:
+        // on musl `O_ACCMODE` includes `O_PATH` (`O_SEARCH`), so Rust std's
+        // `custom_flags & !O_ACCMODE` silently strips `O_PATH` and blocks
+        // forever when anchoring a FIFO bind mount.
+        let c_target = std::ffi::CString::new(target.as_os_str().as_bytes())
+            .map_err(|_| io::Error::from_raw_os_error(libc::EINVAL))?;
+        let fd = unsafe { libc::open(c_target.as_ptr(), libc::O_PATH | libc::O_CLOEXEC) };
+        if fd < 0 {
+            let e = io::Error::last_os_error();
+            debug!(path = ?target, error = %e, "Failed to open anchor file descriptor");
+            return Err(e);
         }
+        let file = unsafe { fs::File::from_raw_fd(fd) };
+        self.anchor = Some(Arc::new(file));
+        Ok(())
     }
 
     pub fn anchor(&self) -> Option<&Arc<fs::File>> {
@@ -734,7 +739,7 @@ impl MountStack {
         let mount_point = fs.mount_point().to_path_buf();
         debug!(?mount_point, "MountStack::push_last");
         self.filesystems.push(fs);
-        insert_ancestors(&mut self.ancestors, &mount_point);
+        self.rebuild_ancestors();
     }
 
     /// Remove the most recently pushed filesystem at `guest_mount_point`.
@@ -754,12 +759,33 @@ impl MountStack {
         Some(removed)
     }
 
-    /// Rebuild the ancestor cache from all current mount points.
+    /// Returns `true` if the mount at `idx` is completely shadowed by a newer
+    /// mount (`j > idx`) mounted at the same path or an ancestor prefix.
+    pub fn is_mount_shadowed(&self, idx: usize) -> bool {
+        let mp = self.filesystems[idx].mount_point();
+        self.filesystems[idx + 1..]
+            .iter()
+            .any(|newer| mp.starts_with(newer.mount_point()))
+    }
+
+    /// Iterates only active (unshadowed) filesystems in stack order.
+    pub fn active_filesystems(&self) -> impl Iterator<Item = &Box<dyn Filesystem>> {
+        self.filesystems
+            .iter()
+            .enumerate()
+            .filter(|(idx, _)| !self.is_mount_shadowed(*idx))
+            .map(|(_, fs)| fs)
+    }
+
+    /// Rebuild the ancestor cache from all active (unshadowed) mount points.
     fn rebuild_ancestors(&mut self) {
-        self.ancestors.clear();
-        for fs in &self.filesystems {
-            insert_ancestors(&mut self.ancestors, fs.mount_point());
+        let mut ancestors = HashSet::new();
+        for (idx, fs) in self.filesystems.iter().enumerate() {
+            if !self.is_mount_shadowed(idx) {
+                insert_ancestors(&mut ancestors, fs.mount_point());
+            }
         }
+        self.ancestors = ancestors;
     }
 
     pub fn iter(&self) -> impl Iterator<Item = &Box<dyn Filesystem>> {
@@ -1031,21 +1057,19 @@ impl VFS {
     /// rather than being stored in the mount_ancestors set, since we don't
     /// add root to avoid polluting the cache.
     pub fn is_ancestor_of_mount(&self, guest_path: &Path) -> bool {
-        // Root "/" is only a virtual ancestor if there are actual mounts defined.
+        // Root "/" is only a virtual ancestor if there are active mounts defined.
         // For transparent passthrough (no mounts), "/" should pass through to host.
         if guest_path == Path::new("/") {
-            return !self.mount_stack.filesystems.is_empty();
+            return self.mount_stack.active_filesystems().next().is_some();
         }
 
         // A path is only a proper ancestor of a mount if it's strictly shorter
-        // than the mount point. For example, /home is an ancestor of /home/user,
-        // but /home/user is NOT an ancestor of /home/user (it's the mount point
-        // itself).
+        // than an active (unshadowed) mount point.
         if self.mount_stack.ancestors.contains(guest_path) {
             return true;
         }
 
-        for fs in &self.mount_stack.filesystems {
+        for fs in self.mount_stack.active_filesystems() {
             let mp = fs.mount_point();
             if mp.starts_with(guest_path)
                 && mp.components().count() > guest_path.components().count()
@@ -1107,11 +1131,10 @@ impl VFS {
         self.set_mount_mode(guest_path, AccessMode::ReadWrite)
     }
 
-    /// Checks if there's a writable mount point at or below the given guest
-    /// path. This is used to determine if writes to virtual ancestors
-    /// should be allowed.
+    /// Checks if there's an active (unshadowed) writable mount point at or
+    /// below the given guest path.
     pub fn has_writable_mount_below(&self, guest_path: &Path) -> bool {
-        for fs in &self.mount_stack.filesystems {
+        for fs in self.mount_stack.active_filesystems() {
             if fs.has_writable_layer() {
                 let mp = fs.mount_point();
                 if mp.starts_with(guest_path) || guest_path == Path::new("/") {
@@ -1120,22 +1143,5 @@ impl VFS {
             }
         }
         false
-    }
-
-    /// Strips a suffix path from a host path by removing the same number of
-    /// Normal components from the end. Counts only Normal components (not
-    /// RootDir), so both absolute and relative suffixes work correctly.
-    /// Example: strip_suffix_path("/host/upper/b", "b") = "/host/upper"
-    pub(crate) fn strip_suffix_path(host_path: &Path, suffix: &Path) -> PathBuf {
-        use std::path::Component;
-        let suffix_components = suffix
-            .components()
-            .filter(|c| matches!(c, Component::Normal(_)))
-            .count();
-        let mut result = host_path.to_path_buf();
-        for _ in 0..suffix_components {
-            result = result.parent().unwrap_or(&result).to_path_buf();
-        }
-        result
     }
 }

@@ -975,19 +975,33 @@ impl Filesystem for OverlayFilesystem {
 }
 
 /// Plans `VfsMutation::CreateDir` for every missing ancestor directory between
-/// `upper_root` (exclusive) and `target_parent` (inclusive) in top-down order.
-fn plan_missing_upper_parents(upper_root: &Path, target_parent: &Path, ctx: &mut ResolveContext) {
+/// `upper_root` (exclusive) and `target_parent` (inclusive) in top-down order,
+/// preserving lower directory metadata whenever a matching directory exists in
+/// `below`.
+fn plan_missing_upper_parents(
+    upper_root: &Path,
+    target_parent: &Path,
+    below: &[&ResolvedOverlayLayer],
+    ctx: &mut ResolveContext,
+) {
     let Ok(rel) = target_parent.strip_prefix(upper_root) else {
         return;
     };
     let mut cur = upper_root.to_path_buf();
+    let mut rel_so_far = PathBuf::new();
     for comp in rel.components() {
         if let std::path::Component::Normal(c) = comp {
             cur.push(c);
+            rel_so_far.push(c);
             if !is_in_upper(&cur, ctx) {
+                let source_dir = below.iter().find_map(|low| {
+                    let cand = low.path().join(&rel_so_far);
+                    cand.is_dir().then_some(cand)
+                });
                 ctx.mutations.push(VfsMutation::CreateDir {
                     path: cur.clone(),
                     is_opaque: false,
+                    source_dir,
                 });
                 ctx.virtual_upper.insert(cur.clone(), false);
             }
@@ -1009,18 +1023,26 @@ pub(super) fn resolve_layer_stack(
     op: Intent,
     ctx: &mut ResolveContext,
 ) -> io::Result<ResolutionResult> {
-    // Check the topmost layer where the mount point path exists. If it's a
-    // file, sub-paths fail with ENOTDIR. Lower-layer files that have been
-    // whiteouted and replaced by a directory in the upper layer are fine.
+    // Check the topmost layer where the mount point path exists. If it's not a
+    // directory (file, FIFO, socket, device), sub-paths fail with ENOTDIR.
+    // Lower-layer non-dirs that have been whiteouted and replaced by a
+    // directory in the upper layer are fine.
     if !sub_path.as_os_str().is_empty()
-        && let Some(top) = layers.iter().rfind(|l| l.path().exists())
-        && top.path().is_file()
+        && let Some(top) = layers.iter().rfind(|l| l.path().symlink_metadata().is_ok())
+        && fs::metadata(top.path()).is_ok_and(|m| !m.is_dir())
     {
         return Err(io::Error::from_raw_os_error(libc::ENOTDIR));
     }
 
     let sub_components: Vec<_> = sub_path.components().map(|c| c.as_os_str()).collect();
     if sub_components.is_empty() {
+        let writable = layers.iter().any(|l| l.is_upper());
+        if op.is_write() && !writable && op != Intent::Mkdir {
+            return Err(io::Error::new(
+                io::ErrorKind::ReadOnlyFilesystem,
+                "Read-only mount",
+            ));
+        }
         let path = if let Some(up) = layers.iter().rfind(|l| l.is_upper()) {
             up.path().to_path_buf()
         } else if let Some(low) = layers.iter().rfind(|l| l.is_lower()) {
@@ -1281,89 +1303,15 @@ pub(super) fn resolve_layer_stack(
             // it logically exists as a virtual directory.
             if vfs.is_ancestor_of_mount(&current_guest_path) {
                 if is_last {
-                    if op == Intent::Read {
-                        if current_top.is_dir() {
-                            return Ok(ResolutionResult {
-                                mutations: Vec::new(),
-                                post_mutations: Vec::new(),
-                                guest_path: original_path.to_path_buf(),
-                                host_path: current_top,
-                                suppress_syscall: false,
-                                is_virtual: false,
-                                is_mount_transformed: true,
-                                file_type: None,
-                            });
-                        }
-                        return Ok(ResolutionResult {
-                            mutations: Vec::new(),
-                            post_mutations: Vec::new(),
-                            guest_path: original_path.to_path_buf(),
-                            host_path: current_top,
-                            suppress_syscall: true,
-                            is_virtual: true,
-                            is_mount_transformed: true,
-                            file_type: None,
-                        });
-                    }
-
-                    // For destructive writes (Delete), block with EBUSY.
-                    // You cannot remove a mount ancestor (matches Linux semantics).
-                    if op.is_delete() {
-                        return Err(io::Error::from_raw_os_error(libc::EBUSY));
-                    }
-
-                    // For non-destructive writes (Mkdir, Write, etc.), allow.
-                    // The directory should be created so the mount point can be used.
-                    // This allows `mkdir -p /work/parent` when /work/parent/child is a mount.
-                    if op == Intent::Mkdir {
-                        // "mkdir on demand" - find the PARENT mount (the most recently
-                        // pushed mount whose guest_path is a prefix of
-                        // current_guest_path) and compute host path relative to it.
-                        if vfs.has_writable_mount_below(&current_guest_path)
-                            && let Some(host_path) = vfs
-                                .mount_stack
-                                .filesystems
-                                .iter()
-                                .rev()
-                                .filter_map(|m| {
-                                    let mp = m.mount_point();
-                                    if current_guest_path.starts_with(mp)
-                                        && mp != current_guest_path
-                                    {
-                                        let mount_relative = current_guest_path
-                                            .strip_prefix(mp)
-                                            .unwrap_or(Path::new(""));
-                                        m.writable_host_for(mount_relative)
-                                    } else {
-                                        None
-                                    }
-                                })
-                                .next()
-                        {
-                            // Plan directory creation instead of doing it immediately
-                            if !is_in_upper(&host_path, ctx) {
-                                ctx.mutations.push(VfsMutation::CreateDir {
-                                    path: host_path.clone(),
-                                    is_opaque: false,
-                                });
-                                ctx.virtual_upper.insert(host_path.clone(), false);
-                            }
-
-                            return Ok(ResolutionResult {
-                                mutations: Vec::new(),
-                                post_mutations: Vec::new(),
-                                guest_path: original_path.to_path_buf(),
-                                host_path,
-                                suppress_syscall: false,
-                                is_virtual: true,
-                                is_mount_transformed: true,
-                                file_type: None,
-                            });
-                        }
-                    }
-
-                    // For other writes on virtual ancestors, return EBUSY
-                    return Err(io::Error::from_raw_os_error(libc::EBUSY));
+                    return handle_virtual_ancestor(
+                        vfs,
+                        &current_guest_path,
+                        &current_top,
+                        original_path,
+                        op,
+                        upper.is_some(),
+                        ctx,
+                    );
                 }
                 // Not last component: continue traversal through virtual directory.
                 current_upper_dir = PathBuf::new();
@@ -1399,10 +1347,11 @@ pub(super) fn resolve_layer_stack(
             && upper.is_some()
             && !is_in_upper(&current_top, ctx)
         {
-            // Plan atomic directory creation instead of doing it immediately
+            // Plan atomic directory creation preserving lower dir metadata.
             ctx.mutations.push(VfsMutation::CreateDir {
                 path: current_top.clone(),
                 is_opaque: false,
+                source_dir: Some(found_lower_path.clone()),
             });
             ctx.virtual_upper.insert(current_top.clone(), false);
         }
@@ -1478,7 +1427,7 @@ pub(super) fn resolve_layer_stack(
             }
 
             if let Some(upper_parent) = target_upper_path.parent() {
-                plan_missing_upper_parents(up.path(), upper_parent, ctx);
+                plan_missing_upper_parents(up.path(), upper_parent, &below, ctx);
             }
 
             if let Some(meta) = &found_lower_path_meta {
@@ -1487,6 +1436,7 @@ pub(super) fn resolve_layer_stack(
                         ctx.mutations.push(VfsMutation::CreateDir {
                             path: target_upper_path.clone(),
                             is_opaque: false,
+                            source_dir: Some(found_lower_path.clone()),
                         });
                         ctx.virtual_upper.insert(target_upper_path.clone(), false);
                     }
@@ -1495,6 +1445,7 @@ pub(super) fn resolve_layer_stack(
                         from: found_lower_path,
                         to: target_upper_path.clone(),
                         metadata_mode: meta.mode(),
+                        upper_root: Some(up.path().to_path_buf()),
                     });
                     ctx.virtual_upper.insert(target_upper_path.clone(), false);
                 }
@@ -1533,7 +1484,7 @@ pub(super) fn resolve_layer_stack(
                 .parent()
                 .expect("Upper target must have parent");
 
-            plan_missing_upper_parents(up.path(), upper_parent, ctx);
+            plan_missing_upper_parents(up.path(), upper_parent, &below, ctx);
 
             ctx.mutations.push(VfsMutation::CreateWhiteout {
                 path: wh_path(upper_parent, filename),
@@ -1551,11 +1502,29 @@ pub(super) fn resolve_layer_stack(
                 file_type: final_file_type,
             })
         } else {
+            // If this multi-link lower inode was already copied up via a hard
+            // link peer, serve the copied-up upper inode on read so hard links
+            // share modifications and `st_ino` coherently (`index=on` parity).
+            let host_path = if let Some(up) = active_upper
+                && let Some(meta) = &found_lower_path_meta
+                && meta.nlink() > 1
+                && !meta.is_dir()
+                && let Some(indexed) = vfs
+                    .lower_copyup_index
+                    .borrow()
+                    .get(&(up.path().to_path_buf(), meta.dev(), meta.ino()))
+                    .filter(|p| p.symlink_metadata().is_ok())
+                    .cloned()
+            {
+                indexed
+            } else {
+                found_lower_path
+            };
             Ok(ResolutionResult {
                 mutations: Vec::new(),
                 post_mutations: Vec::new(),
                 guest_path: original_path.to_path_buf(),
-                host_path: found_lower_path,
+                host_path,
                 suppress_syscall: false,
                 is_virtual: false,
                 is_mount_transformed: true,
@@ -1682,9 +1651,9 @@ pub(super) fn resolve_simple(
         });
     }
 
-    // If the host target is a file and we're resolving a sub-path, the
-    // caller is trying to treat a file as a directory — ENOTDIR.
-    if host_target.is_file() {
+    // If the host target is not a directory (regular file, FIFO, socket,
+    // device, etc.) and we're resolving a sub-path, fail with ENOTDIR.
+    if fs::metadata(host_target).is_ok_and(|m| !m.is_dir()) {
         return Err(io::Error::from_raw_os_error(libc::ENOTDIR));
     }
 
@@ -1794,12 +1763,12 @@ pub(super) fn resolve_simple(
 /// - Mkdir intent: plan directory creation in the nearest writable parent mount (mkdir-on-demand).
 /// - Other writes: EBUSY.
 pub(super) fn handle_virtual_ancestor(
-    vfs: &VFS,
-    current_guest: &Path,
+    _vfs: &VFS,
+    _current_guest: &Path,
     current_host: &Path,
     original_path: &Path,
     op: Intent,
-    _writable: bool,
+    writable: bool,
     ctx: &mut ResolveContext,
 ) -> io::Result<ResolutionResult> {
     match op {
@@ -1829,51 +1798,38 @@ pub(super) fn handle_virtual_ancestor(
             }
         }
 
-        Intent::Mkdir if vfs.has_writable_mount_below(current_guest) => {
-            // mkdir-on-demand: find the nearest writable parent mount and plan
-            // a CreateDir in its host path.
-            let parent = vfs
-                .mount_stack
-                .filesystems
-                .iter()
-                .rev()
-                .filter_map(|m| {
-                    let mp = m.mount_point();
-                    if current_guest.starts_with(mp) && mp != current_guest {
-                        let mount_relative =
-                            current_guest.strip_prefix(mp).unwrap_or(Path::new(""));
-                        m.writable_host_for(mount_relative)
-                    } else {
-                        None
-                    }
-                })
-                .next();
-
-            if let Some(host_path) = parent {
-                if !is_in_upper(&host_path, ctx) {
-                    ctx.mutations.push(VfsMutation::CreateDir {
-                        path: host_path.clone(),
-                        is_opaque: false,
-                    });
-                    ctx.virtual_upper.insert(host_path.clone(), false);
-                }
-
-                Ok(ResolutionResult {
-                    mutations: Vec::new(),
-                    post_mutations: Vec::new(),
-                    guest_path: original_path.to_path_buf(),
-                    host_path,
-                    suppress_syscall: false,
-                    is_virtual: true,
-                    is_mount_transformed: true,
-                    file_type: None,
-                })
-            } else {
-                Err(io::Error::from_raw_os_error(libc::EBUSY))
+        // Gate mkdir-on-demand on the capturing parent mount's own writability
+        // (not `has_writable_mount_below`), so a writable parent with a RO
+        // child mount works and a RO parent never writes into a shadowed mount.
+        Intent::Mkdir if writable => {
+            let host_path = current_host.to_path_buf();
+            if !is_in_upper(&host_path, ctx) {
+                ctx.mutations.push(VfsMutation::CreateDir {
+                    path: host_path.clone(),
+                    is_opaque: false,
+                    source_dir: None,
+                });
+                ctx.virtual_upper.insert(host_path.clone(), false);
             }
+
+            Ok(ResolutionResult {
+                mutations: Vec::new(),
+                post_mutations: Vec::new(),
+                guest_path: original_path.to_path_buf(),
+                host_path,
+                suppress_syscall: false,
+                is_virtual: true,
+                is_mount_transformed: true,
+                file_type: None,
+            })
         }
 
-        // Write, CopyUp, CheckWrite, or Mkdir without a writable parent mount.
+        Intent::Mkdir => Err(io::Error::new(
+            io::ErrorKind::ReadOnlyFilesystem,
+            "Read-only mount",
+        )),
+
+        // Write, Delete, CopyUp, or CheckWrite on a virtual ancestor.
         _ => Err(io::Error::from_raw_os_error(libc::EBUSY)),
     }
 }
@@ -1956,6 +1912,12 @@ impl Filesystem for EmptyFilesystem {
     ) -> io::Result<ResolutionResult> {
         let sub_components: Vec<_> = sub_path.components().collect();
         if sub_components.is_empty() {
+            if op.is_write() && op != Intent::Mkdir {
+                return Err(io::Error::new(
+                    io::ErrorKind::ReadOnlyFilesystem,
+                    "Read-only mount",
+                ));
+            }
             return Ok(ResolutionResult {
                 mutations: Vec::new(),
                 post_mutations: Vec::new(),

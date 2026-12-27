@@ -14,8 +14,8 @@
 - [x] **Step 10 (Experiment)** — [Compare overlay workdir staging and whiteout escaping for NAME_MAX and .wh. collisions](#step-10-experiment--compare-overlay-workdir-staging-and-whiteout-escaping-for-name_max-and-wh-collisions) *(promoted → Step 11)*
 - [x] **Step 11 (Action)** — [Overhaul overlay whiteouts and unlink/unlinkat/rmdir semantics](#step-11-action--overhaul-overlay-whiteouts-and-unlinkunlinkatrmdir-semantics)
 - [x] **Step 12 (Action)** — [Overhaul VFS::rename and renameat2 flag semantics](#step-12-action--overhaul-vfsrename-and-renameat2-flag-semantics)
-- [ ] **Step 13 (Action)** — [Overhaul CoW copy-up, hard-link preservation, inode stability, and mount-root/file-bind semantics](#step-13-action--overhaul-cow-copy-up-hard-link-preservation-inode-stability-and-mount-rootfile-bind-semantics)
-- [ ] **Step 14 (Experiment)** — [Compare CoW strategies for metadata mutations on O_RDONLY lower-layer FDs](#step-14-experiment--compare-cow-strategies-for-metadata-mutations-on-o_rdonly-lower-layer-fds)
+- [x] **Step 13 (Action)** — [Overhaul CoW copy-up, hard-link preservation, inode stability, and mount-root/file-bind semantics](#step-13-action--overhaul-cow-copy-up-hard-link-preservation-inode-stability-and-mount-rootfile-bind-semantics)
+- [·] **Step 14 (Experiment)** — [Compare CoW strategies for metadata mutations on O_RDONLY lower-layer FDs](#step-14-experiment--compare-cow-strategies-for-metadata-mutations-on-o_rdonly-lower-layer-fds)
 - [ ] **Step 15 (Action)** — [Implement lower-FD CoW protection and virtualized access/faccessat checks](#step-15-action--implement-lower-fd-cow-protection-and-virtualized-accessfaccessat-checks)
 - [ ] **Step 16 (Experiment)** — [Compare full fingerprinting vs. mutation-driven invalidation for VFS ResolutionCache](#step-16-experiment--compare-full-fingerprinting-vs-mutation-driven-invalidation-for-vfs-resolutioncache)
 - [ ] **Step 17 (Action)** — [Implement chosen VFS cache invalidation design](#step-17-action--implement-chosen-vfs-cache-invalidation-design)

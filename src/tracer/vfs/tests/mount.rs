@@ -7,7 +7,7 @@ use crate::tracer::{
     shared::Shared,
     stats::ProgramStats,
     vfs::{
-        VFS,
+        EmptyFilesystem, Filesystem, Intent, Links, VFS,
         mount::{AccessMode, AnchoredPath, Mount, MountStack, OverlayLayer, OverlayLayerKind},
     },
 };
@@ -638,28 +638,155 @@ fn test_has_writable_mount_below_no_mounts() {
 }
 
 #[test]
-fn test_strip_suffix_path_relative() {
-    let result = VFS::strip_suffix_path(Path::new("/host/upper/b"), Path::new("b"));
-    assert_eq!(result, Path::new("/host/upper"));
+fn test_shadowed_mounts_ignored_in_ancestors_and_writability() {
+    let vfs = vfs_with(vec![
+        entry(Mount::Identity {
+            mount_point: PathBuf::from("/shad/deep/rw"),
+            mode: Some(AccessMode::ReadWrite),
+            host: PathBuf::from("/shad/deep/rw"),
+        }),
+        entry(Mount::Identity {
+            mount_point: PathBuf::from("/shad"),
+            mode: Some(AccessMode::ReadOnly),
+            host: PathBuf::from("/shad"),
+        }),
+    ]);
+    assert!(
+        !vfs.is_ancestor_of_mount(Path::new("/shad/deep")),
+        "shadowed older mount must not contribute virtual ancestors"
+    );
+    assert!(
+        !vfs.has_writable_mount_below(Path::new("/shad")),
+        "shadowed older writable mount must not report writable below"
+    );
+    assert_eq!(vfs.mount_stack.active_filesystems().count(), 1);
 }
 
 #[test]
-fn test_strip_suffix_path_absolute() {
-    // Absolute suffix (with RootDir) — now works correctly
-    let result = VFS::strip_suffix_path(Path::new("/host/upper/b"), Path::new("/b"));
-    assert_eq!(result, Path::new("/host/upper"));
+fn test_empty_filesystem_mount_root_rejects_writes_with_erofs() {
+    let mut vfs = VFS::default();
+    vfs.mount_stack.push_last(Box::new(EmptyFilesystem {
+        mount_point: PathBuf::from("/empty"),
+    }) as Box<dyn Filesystem>);
+
+    assert!(
+        vfs.resolve(
+            Path::new("/empty"),
+            Intent::Read,
+            Links::Stop,
+            Path::new("/")
+        )
+        .is_ok()
+    );
+    for intent in [Intent::Write, Intent::Create, Intent::CheckWrite] {
+        let err = vfs
+            .resolve(Path::new("/empty"), intent, Links::Stop, Path::new("/"))
+            .unwrap_err();
+        assert_eq!(
+            err.kind(),
+            std::io::ErrorKind::ReadOnlyFilesystem,
+            "{intent:?} on EmptyFilesystem root must fail EROFS"
+        );
+    }
 }
 
 #[test]
-fn test_strip_suffix_path_multiple() {
-    let result = VFS::strip_suffix_path(Path::new("/host/upper/a/b"), Path::new("a/b"));
-    assert_eq!(result, Path::new("/host/upper"));
-}
+fn test_virtual_ancestor_mkdir_gated_on_parent_mount_and_unmounted_no_escape() -> std::io::Result<()>
+{
+    let tmp = tempfile::tempdir()?;
+    let rw_parent = tmp.path().join("rw_parent");
+    let ro_child = tmp.path().join("ro_child");
+    let ro_parent = tmp.path().join("ro_parent");
+    let rw_child = tmp.path().join("rw_child");
+    let unm_child = tmp.path().join("unm_parent/child");
+    std::fs::create_dir_all(&rw_parent)?;
+    std::fs::create_dir_all(&ro_child)?;
+    std::fs::create_dir_all(&ro_parent)?;
+    std::fs::create_dir_all(&rw_child)?;
+    std::fs::create_dir_all(&unm_child)?;
 
-#[test]
-fn test_strip_suffix_path_empty() {
-    let result = VFS::strip_suffix_path(Path::new("/host"), Path::new(""));
-    assert_eq!(result, Path::new("/host"));
+    let mut vfs = VFS::default();
+    // 1. RW parent + RO child: mkdir on virtual ancestor /rw_p/anc must succeed.
+    vfs.mount_stack.push_last(Mount::Bind {
+        mount_point: PathBuf::from("/rw_p"),
+        host: rw_parent.clone(),
+        mode: Some(AccessMode::ReadWrite),
+    });
+    vfs.mount_stack.push_last(Mount::Bind {
+        mount_point: PathBuf::from("/rw_p/anc/child"),
+        host: ro_child,
+        mode: Some(AccessMode::ReadOnly),
+    });
+    let res = vfs.resolve(
+        Path::new("/rw_p/anc"),
+        Intent::Mkdir,
+        Links::Stop,
+        Path::new("/"),
+    )?;
+    assert_eq!(res.host_path, rw_parent.join("anc"));
+
+    // 2. RO parent + RW child: mkdir on virtual ancestor /ro_p/anc must fail EROFS.
+    vfs.mount_stack.push_last(Mount::Bind {
+        mount_point: PathBuf::from("/ro_p"),
+        host: ro_parent,
+        mode: Some(AccessMode::ReadOnly),
+    });
+    vfs.mount_stack.push_last(Mount::Bind {
+        mount_point: PathBuf::from("/ro_p/anc/child"),
+        host: rw_child,
+        mode: Some(AccessMode::ReadWrite),
+    });
+    let err = vfs
+        .resolve(
+            Path::new("/ro_p/anc"),
+            Intent::Mkdir,
+            Links::Stop,
+            Path::new("/"),
+        )
+        .unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::ReadOnlyFilesystem);
+
+    // 3. Unmounted virtual ancestor (/unm/child only): Write -> EROFS, Mkdir -> EEXIST, Delete ->
+    //    EBUSY (never strips suffix to host parent!).
+    vfs.mount_stack.push_last(Mount::Bind {
+        mount_point: PathBuf::from("/unm/child"),
+        host: unm_child,
+        mode: Some(AccessMode::ReadWrite),
+    });
+    assert_eq!(
+        vfs.resolve(
+            Path::new("/unm"),
+            Intent::Write,
+            Links::Stop,
+            Path::new("/")
+        )
+        .unwrap_err()
+        .raw_os_error(),
+        Some(libc::EROFS)
+    );
+    assert_eq!(
+        vfs.resolve(
+            Path::new("/unm"),
+            Intent::Mkdir,
+            Links::Stop,
+            Path::new("/")
+        )
+        .unwrap_err()
+        .raw_os_error(),
+        Some(libc::EEXIST)
+    );
+    assert_eq!(
+        vfs.resolve(
+            Path::new("/unm"),
+            Intent::DeleteDir,
+            Links::Stop,
+            Path::new("/")
+        )
+        .unwrap_err()
+        .raw_os_error(),
+        Some(libc::EBUSY)
+    );
+    Ok(())
 }
 
 // ── FromStr / Display round-trip tests ───────────────────────

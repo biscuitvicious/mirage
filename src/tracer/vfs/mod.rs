@@ -95,12 +95,19 @@ pub enum VfsMutation {
     CreateDir {
         path: PathBuf,
         is_opaque: bool, // If true, add .wh..wh..opq
+        /// When copying up an existing lower directory, carries its host path
+        /// so permissions (incl. sticky/setgid/0555), timestamps, xattrs, and
+        /// guest inode stability are preserved.
+        source_dir: Option<PathBuf>,
     },
-    /// Copy a file or symlink from lower to upper.
+    /// Copy a file, symlink, FIFO, socket, or device node from lower to upper.
     CopyUp {
         from: PathBuf,
         to: PathBuf,
         metadata_mode: u32, // Cached mode to avoid re-statting
+        /// Owning overlay upper-layer root, used to index multi-link lower
+        /// inodes (`nlink > 1`) for hard-link preservation across copy-up.
+        upper_root: Option<PathBuf>,
     },
     /// Create a whiteout file to hide a lower entry.
     CreateWhiteout {
@@ -171,6 +178,11 @@ pub struct VFS {
     /// for maintaining inode consistency across VFS operations.
     pub inode_map: RefCell<LruCache<(u64, u64), u64>>,
     pub next_inode: RefCell<u64>,
+    /// Tracks copied-up upper host paths for multi-link (`nlink > 1`) lower
+    /// inodes, keyed by `(upper_root, lower_dev, lower_ino)` so pre-existing
+    /// hard links in a lower layer stay linked to the same upper inode after
+    /// CoW copy-up (`overlayfs index=on` parity).
+    pub(super) lower_copyup_index: RefCell<HashMap<(PathBuf, u64, u64), PathBuf>>,
     /// Forward-tracked mapping from bound `AF_UNIX` host/wire paths to the
     /// guest `sun_path` passed to `bind(2)`. Shared across all processes in
     /// the Mirage root so `getsockname`, `getpeername`, `accept*`, and
@@ -278,6 +290,7 @@ impl VFS {
             mount_stack: MountStack::new(),
             inode_map: RefCell::new(LruCache::new(NonZeroUsize::new(100_000).unwrap())),
             next_inode: RefCell::new(1000),
+            lower_copyup_index: RefCell::new(HashMap::new()),
             unix_socket_paths: HashMap::new(),
             resolution_cache: ResolutionCache::new(),
             stats,

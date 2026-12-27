@@ -1,6 +1,6 @@
 use std::{
     ffi::{CString, OsStr},
-    fs::{self, File, OpenOptions, Permissions, create_dir, read_dir},
+    fs::{self, File, Permissions, create_dir, read_dir},
     io::{self, Write},
     os::{
         self,
@@ -128,12 +128,12 @@ pub(super) fn copy_entry_preserving_metadata(from: &Path, to: &Path) -> io::Resu
 
     if file_type_mode == libc::S_IFIFO {
         let to_c = path_to_cstring(to)?;
-        if unsafe { libc::mkfifo(to_c.as_ptr(), (mode & 0o7777) as libc::mode_t) } != 0 {
+        if unsafe { libc::mkfifo(to_c.as_ptr(), ((mode & 0o7777) | 0o600) as libc::mode_t) } != 0 {
             return Err(io::Error::last_os_error());
         }
+        copy_xattrs(from, to);
         copy_timestamps_nofollow(&meta, to);
         let _ = fs::set_permissions(to, Permissions::from_mode(mode & 0o7777));
-        copy_xattrs(from, to);
         return Ok(());
     }
 
@@ -145,26 +145,51 @@ pub(super) fn copy_entry_preserving_metadata(from: &Path, to: &Path) -> io::Resu
         if unsafe {
             libc::mknod(
                 to_c.as_ptr(),
-                mode as libc::mode_t,
+                (file_type_mode | (mode & 0o7777) | 0o600) as libc::mode_t,
                 meta.rdev() as libc::dev_t,
             )
         } != 0
         {
             return Err(io::Error::last_os_error());
         }
+        copy_xattrs(from, to);
         copy_timestamps_nofollow(&meta, to);
         let _ = fs::set_permissions(to, Permissions::from_mode(mode & 0o7777));
-        copy_xattrs(from, to);
         return Ok(());
     }
 
-    // Regular file: copy bytes, preserve timestamps & xattrs BEFORE tightening
-    // permissions (so `0444`/`0400` files keep their timestamps).
-    fs::copy(from, to)?;
-    copy_timestamps_nofollow(&meta, to);
+    // Regular file: create `to` writable (never copying restrictive `0444`
+    // permissions via `fs::copy` before xattrs/timestamps are set!), stream
+    // bytes (skipping open on 0-byte `0000` files), preserve xattrs &
+    // timestamps, and tighten permissions last.
+    if meta.len() == 0 && (mode & 0o444) == 0 {
+        File::create(to)?;
+    } else {
+        let mut src = File::open(from)?;
+        let mut dst = File::create(to)?;
+        io::copy(&mut src, &mut dst)?;
+    }
     copy_xattrs(from, to);
+    copy_timestamps_nofollow(&meta, to);
     fs::set_permissions(to, Permissions::from_mode(mode & 0o7777))?;
     Ok(())
+}
+
+/// Temporarily adds owner `rwx` (`0o700`) to `dir` when a copied-up lower
+/// directory has restrictive permissions (e.g. `0555`), executes `f`, and
+/// restores the original mode so host-unprivileged copy-up of writable files
+/// inside a `0555` directory succeeds without leaving the directory mode altered.
+fn with_writable_dir<T>(dir: &Path, f: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
+    let orig_mode = fs::symlink_metadata(dir).ok().map(|m| m.mode() & 0o7777);
+    let need_relax = orig_mode.is_some_and(|m| (m & 0o700) != 0o700);
+    if need_relax && let Some(m) = orig_mode {
+        let _ = fs::set_permissions(dir, Permissions::from_mode(m | 0o700));
+    }
+    let res = f();
+    if need_relax && let Some(m) = orig_mode {
+        let _ = fs::set_permissions(dir, Permissions::from_mode(m));
+    }
+    res
 }
 
 fn strip_trailing_slashes(p: &Path) -> PathBuf {
@@ -197,97 +222,150 @@ fn remove_existing_host_entry(path: &Path) -> io::Result<()> {
 }
 
 impl VFS {
+    /// Aliases `(upper_dev, upper_ino)` to the same guest inode number as
+    /// `(lower_dev, lower_ino)` so a file's `st_ino` remains stable across
+    /// CoW copy-up.
+    pub(super) fn alias_copied_up_inode(
+        &self,
+        lower_dev: u64,
+        lower_ino: u64,
+        upper_dev: u64,
+        upper_ino: u64,
+    ) {
+        let guest_ino = self.get_guest_inode(lower_dev, lower_ino);
+        self.inode_map
+            .borrow_mut()
+            .put((upper_dev, upper_ino), guest_ino);
+    }
+
     /// Commits a list of planned mutations to the host filesystem.
     /// Mutations are applied in order.
     pub fn commit(&self, mutations: &[VfsMutation]) -> io::Result<()> {
         for mutation in mutations {
             match mutation {
-                VfsMutation::CreateDir { path, is_opaque } => {
+                VfsMutation::CreateDir {
+                    path,
+                    is_opaque,
+                    source_dir,
+                } => {
                     if path.exists() {
                         if *is_opaque && !path.join(super::WH_WH_OPQ).exists() {
-                            File::create(path.join(super::WH_WH_OPQ))?;
+                            with_writable_dir(path, || {
+                                File::create(path.join(super::WH_WH_OPQ))?;
+                                Ok(())
+                            })?;
                         }
                         continue;
                     }
 
-                    Self::atomic_create_in_upper(
-                        path.parent().unwrap(),
-                        path.file_name().unwrap(),
-                        |staging_path| {
+                    let parent = path.parent().unwrap();
+                    let name = path.file_name().unwrap();
+                    let src_meta = source_dir
+                        .as_deref()
+                        .and_then(|src| fs::symlink_metadata(src).ok());
+
+                    with_writable_dir(parent, || {
+                        Self::atomic_create_in_upper(parent, name, |staging_path| {
                             create_dir(staging_path)?;
                             if *is_opaque {
                                 File::create(staging_path.join(super::WH_WH_OPQ))?;
                             }
+                            if let (Some(src), Some(meta)) = (source_dir.as_deref(), &src_meta) {
+                                copy_xattrs(src, staging_path);
+                                copy_timestamps_nofollow(meta, staging_path);
+                                let _ = fs::set_permissions(
+                                    staging_path,
+                                    Permissions::from_mode(meta.mode() & 0o7777),
+                                );
+                            }
                             Ok(())
-                        },
-                    )?;
+                        })
+                    })?;
+
+                    if let (Some(meta), Ok(dst_meta)) = (&src_meta, fs::symlink_metadata(path)) {
+                        self.alias_copied_up_inode(
+                            meta.dev(),
+                            meta.ino(),
+                            dst_meta.dev(),
+                            dst_meta.ino(),
+                        );
+                    }
                 }
                 VfsMutation::CopyUp {
                     from,
                     to,
-                    metadata_mode,
+                    upper_root,
+                    ..
                 } => {
                     if to.symlink_metadata().is_ok() {
                         continue;
                     }
 
-                    Self::atomic_create_in_upper(
-                        to.parent().unwrap(),
-                        to.file_name().unwrap(),
-                        |staging_path| {
-                            let file_type_mode = *metadata_mode & libc::S_IFMT;
-                            if file_type_mode == libc::S_IFLNK {
-                                let target = fs::read_link(from)?;
-                                os::unix::fs::symlink(target, staging_path)?;
-                            } else {
-                                fs::copy(from, staging_path)?;
+                    let from_meta = fs::symlink_metadata(from)?;
+                    let index_key = if from_meta.nlink() > 1 && !from_meta.is_dir() {
+                        upper_root
+                            .as_ref()
+                            .map(|ur| (ur.clone(), from_meta.dev(), from_meta.ino()))
+                    } else {
+                        None
+                    };
+                    let existing_indexed = index_key.as_ref().and_then(|k| {
+                        self.lower_copyup_index
+                            .borrow()
+                            .get(k)
+                            .filter(|p| p.symlink_metadata().is_ok())
+                            .cloned()
+                    });
 
-                                // Preserve file permissions from the source.
-                                // fs::copy may not apply them correctly on
-                                // all platforms (e.g. Android/bionic).
-                                fs::set_permissions(
-                                    staging_path,
-                                    Permissions::from_mode(*metadata_mode & 0o7777),
-                                )?;
-
-                                // Preserve file timestamps from the source.
-                                // fs::copy always sets current time.
-                                if let Ok(source_meta) = fs::metadata(from) {
-                                    let accessed = source_meta.accessed()?;
-                                    let modified = source_meta.modified()?;
-                                    let times = fs::FileTimes::new()
-                                        .set_accessed(accessed)
-                                        .set_modified(modified);
-                                    if let Ok(f) = OpenOptions::new().write(true).open(staging_path)
-                                    {
-                                        let _ = f.set_times(times);
-                                    }
-                                }
+                    let parent = to.parent().unwrap();
+                    let name = to.file_name().unwrap();
+                    with_writable_dir(parent, || {
+                        Self::atomic_create_in_upper(parent, name, |staging_path| {
+                            if let Some(ref peer_upper) = existing_indexed
+                                && fs::hard_link(peer_upper, staging_path).is_ok()
+                            {
+                                return Ok(());
                             }
-                            Ok(())
-                        },
-                    )?;
+                            copy_entry_preserving_metadata(from, staging_path)
+                        })
+                    })?;
+
+                    if let Ok(to_meta) = fs::symlink_metadata(to) {
+                        self.alias_copied_up_inode(
+                            from_meta.dev(),
+                            from_meta.ino(),
+                            to_meta.dev(),
+                            to_meta.ino(),
+                        );
+                    }
+                    if let Some(key) = index_key {
+                        self.lower_copyup_index
+                            .borrow_mut()
+                            .entry(key)
+                            .or_insert_with(|| to.clone());
+                    }
                 }
                 VfsMutation::CreateWhiteout { path, target_name } => {
                     if path.symlink_metadata().is_ok() {
                         continue;
                     }
 
-                    Self::atomic_create_in_upper(
-                        path.parent().unwrap(),
-                        path.file_name().unwrap(),
-                        |staging_path| {
+                    let parent = path.parent().unwrap();
+                    let name = path.file_name().unwrap();
+                    with_writable_dir(parent, || {
+                        Self::atomic_create_in_upper(parent, name, |staging_path| {
                             let mut f = File::create(staging_path)?;
                             if let Some(name) = target_name {
                                 f.write_all(name.as_bytes())?;
                             }
                             Ok(())
-                        },
-                    )?;
+                        })
+                    })?;
                 }
                 VfsMutation::RemoveWhiteout { path } => {
                     if path.symlink_metadata().is_ok() {
-                        let _ = fs::remove_file(path);
+                        let parent = path.parent().unwrap_or(path);
+                        let _ = with_writable_dir(parent, || fs::remove_file(path));
                     }
                 }
             }
@@ -304,21 +382,26 @@ impl VFS {
             match mutation {
                 PostSyscallMutation::MarkOpaque { dir } => {
                     if dir.is_dir() && !dir.join(super::WH_WH_OPQ).exists() {
-                        Self::atomic_create_in_upper(
-                            dir,
-                            std::ffi::OsStr::new(super::WH_WH_OPQ),
-                            |staging_path| {
-                                File::create(staging_path)?;
-                                Ok(())
-                            },
-                        )?;
+                        with_writable_dir(dir, || {
+                            Self::atomic_create_in_upper(
+                                dir,
+                                std::ffi::OsStr::new(super::WH_WH_OPQ),
+                                |staging_path| {
+                                    File::create(staging_path)?;
+                                    Ok(())
+                                },
+                            )
+                        })?;
                     }
                 }
-                PostSyscallMutation::RemoveWhiteout { path } => match fs::remove_file(path) {
-                    Ok(()) => {}
-                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                    Err(e) => return Err(e),
-                },
+                PostSyscallMutation::RemoveWhiteout { path } => {
+                    let parent = path.parent().unwrap_or(path);
+                    match with_writable_dir(parent, || fs::remove_file(path)) {
+                        Ok(()) => {}
+                        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                        Err(e) => return Err(e),
+                    }
+                }
                 PostSyscallMutation::CreateWhiteout { path, target_name } => {
                     if path.symlink_metadata().is_ok() {
                         continue;
@@ -327,12 +410,14 @@ impl VFS {
                     if !parent.exists() {
                         fs::create_dir_all(parent)?;
                     }
-                    Self::atomic_create_in_upper(parent, path.file_name().unwrap(), |staging| {
-                        let mut f = File::create(staging)?;
-                        if let Some(name) = target_name {
-                            f.write_all(name.as_bytes())?;
-                        }
-                        Ok(())
+                    with_writable_dir(parent, || {
+                        Self::atomic_create_in_upper(parent, path.file_name().unwrap(), |staging| {
+                            let mut f = File::create(staging)?;
+                            if let Some(name) = target_name {
+                                f.write_all(name.as_bytes())?;
+                            }
+                            Ok(())
+                        })
                     })?;
                 }
             }

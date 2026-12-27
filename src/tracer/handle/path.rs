@@ -706,11 +706,21 @@ fn auto_resolve_path_arg(
             }
         }
 
-        // For O_CREAT | O_EXCL, check existence read-only first so an existing
-        // lower-layer file returns EEXIST without triggering a spurious copy-up.
-        // Per Linux `open_last_lookups`, `mnt_want_write` precedes `O_EXCL`, so
-        // read-only mounts must fall through to `Intent::Write` -> `EROFS`.
-        if def.is_open() && open_info.is_creat_excl() && !open_info.is_opath() {
+        // For exclusive-creation syscalls (`open(O_CREAT|O_EXCL)`, `mknod*`,
+        // `symlink*`), check existence read-only first so an existing
+        // lower-layer entry returns `EEXIST` without triggering a spurious
+        // copy-up. Per Linux `open_last_lookups`, `mnt_want_write` precedes
+        // `O_EXCL`, so read-only mounts fall through to `EROFS`.
+        let is_exclusive_create =
+            (def.is_open() && open_info.is_creat_excl() && !open_info.is_opath())
+                || matches!(
+                    syscall.nr,
+                    crate::registry::generated::Sysnr::mknod
+                        | crate::registry::generated::Sysnr::mknodat
+                        | crate::registry::generated::Sysnr::symlink
+                        | crate::registry::generated::Sysnr::symlinkat
+                );
+        if is_exclusive_create {
             let exists_writable = {
                 let vfs = thread.vfs.lock();
                 vfs.resolve(&guest_path_input, Intent::Read, Links::Stop, &resolve_base)
@@ -723,8 +733,9 @@ fn auto_resolve_path_arg(
             };
             if exists_writable {
                 debug!(
+                    syscall = %syscall.nr,
                     ?guest_path_input,
-                    "open(O_CREAT|O_EXCL) on existing entry -> EEXIST without copy-up"
+                    "exclusive create on existing entry -> EEXIST without copy-up"
                 );
                 let regs = thread.tracee.registers.load::<EntryStop>()?;
                 syscall.suppress(Err(Errno::EEXIST), &regs)?;

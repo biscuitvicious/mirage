@@ -71,7 +71,14 @@ pub fn handle_link(thread: &mut TracedThread, syscall: &mut CurrentSyscall) -> R
             && (flags & libc::AT_EMPTY_PATH as u32) != 0
         {
             let src_fd = regs.syscall.args[0];
-            if thread.env.files.lock().synthetic_fds.contains(&src_fd) {
+            let (is_synth, src_fd_path) = {
+                let files = thread.env.files.lock();
+                (
+                    files.synthetic_fds.contains(&src_fd),
+                    files.fd_paths.get(&src_fd).cloned(),
+                )
+            };
+            if is_synth {
                 debug!(
                     src_fd,
                     "linkat AT_EMPTY_PATH on synthetic fd — suppressing with EBUSY"
@@ -81,6 +88,24 @@ pub fn handle_link(thread: &mut TracedThread, syscall: &mut CurrentSyscall) -> R
             }
 
             let cwd = thread.env.cwd();
+            if let Some(ref src_p) = src_fd_path {
+                let link_norm = crate::tracer::vfs::normalize_path(cwd.join(&link_guest));
+                let same_mount = {
+                    let vfs = thread.vfs.lock();
+                    match (vfs.find_mount(src_p), vfs.find_mount(&link_norm)) {
+                        (Some(a), Some(b)) => std::ptr::eq(
+                            a as *const dyn crate::tracer::vfs::Filesystem as *const (),
+                            b as *const dyn crate::tracer::vfs::Filesystem as *const (),
+                        ),
+                        (None, None) => true,
+                        _ => false,
+                    }
+                };
+                if !same_mount {
+                    syscall.suppress(Err(Errno::EXDEV), &regs)?;
+                    return Ok(());
+                }
+            }
             match thread.vfs.lock().is_read_only(&link_guest, &cwd) {
                 Ok(true) => {
                     debug!(?link_guest, "Link target on read-only mount (EROFS)");
@@ -169,7 +194,7 @@ pub fn handle_link(thread: &mut TracedThread, syscall: &mut CurrentSyscall) -> R
             src_links = Links::Stop;
         }
 
-        let src_resolved =
+        let mut src_resolved =
             match thread
                 .vfs
                 .lock()
@@ -182,24 +207,18 @@ pub fn handle_link(thread: &mut TracedThread, syscall: &mut CurrentSyscall) -> R
                 }
             };
 
-        let link_resolved =
-            match thread
-                .vfs
-                .lock()
-                .resolve(&link_guest, Intent::Create, Links::Stop, &cwd)
-            {
-                Ok(r) => r,
-                Err(e) => {
-                    syscall.suppress(Err(e.into_nix()), &regs)?;
-                    return Ok(());
-                }
-            };
-        if let Err(e) = thread.vfs.lock().commit(&link_resolved.mutations) {
-            syscall.suppress(Err(e.into_nix()), &regs)?;
-            return Ok(());
-        }
-        syscall.tracked.post_mutations = link_resolved.post_mutations.clone();
+        let is_proc_fd_src = {
+            let bytes = src_guest.as_os_str().as_bytes();
+            bytes.starts_with(b"/proc/")
+                && bytes.windows(4).any(|w| w == b"/fd/")
+                && bytes
+                    .split(|&b| b == b'/')
+                    .filter(|c| !c.is_empty())
+                    .count()
+                    == 4
+        };
 
+        // Check destination read-only status BEFORE any mutations.
         match thread.vfs.lock().is_read_only(&link_guest, &cwd) {
             Ok(true) => {
                 debug!(?link_guest, "Link target on read-only mount (EROFS)");
@@ -213,19 +232,125 @@ pub fn handle_link(thread: &mut TracedThread, syscall: &mut CurrentSyscall) -> R
             Ok(false) => {}
         }
 
+        let link_resolved =
+            match thread
+                .vfs
+                .lock()
+                .resolve(&link_guest, Intent::Create, Links::Stop, &cwd)
+            {
+                Ok(r) => r,
+                Err(e) => {
+                    syscall.suppress(Err(e.into_nix()), &regs)?;
+                    return Ok(());
+                }
+            };
+
+        // Enforce cross-mount `EXDEV` for non-magic-link hard links.
+        if !is_proc_fd_src {
+            let same_mount = {
+                let vfs = thread.vfs.lock();
+                match (
+                    vfs.find_mount(&src_resolved.guest_path),
+                    vfs.find_mount(&link_resolved.guest_path),
+                ) {
+                    (Some(a), Some(b)) => std::ptr::eq(
+                        a as *const dyn crate::tracer::vfs::Filesystem as *const (),
+                        b as *const dyn crate::tracer::vfs::Filesystem as *const (),
+                    ),
+                    (None, None) => true,
+                    _ => false,
+                }
+            };
+            if !same_mount {
+                debug!(
+                    src = ?src_resolved.guest_path,
+                    dst = ?link_resolved.guest_path,
+                    "Cross-mount hard link rejected (EXDEV)"
+                );
+                syscall.suppress(Err(Errno::EXDEV), &regs)?;
+                return Ok(());
+            }
+        }
+
+        // If `src` is an overlay lower-layer file, copy it up into upper BEFORE
+        // executing kernel `link`/`linkat` so the new hard link never shares a
+        // lower-layer inode (preventing lower-layer corruption and spurious
+        // cross-device `EXDEV`). Avoid copying up when `dst` already exists
+        // (`EEXIST`) or `src` is a directory (`EPERM`).
+        if !is_proc_fd_src {
+            enum PreLinkCheck {
+                Proceed,
+                CopyUpSrc,
+                Fail(Errno),
+            }
+            let pre = {
+                let vfs = thread.vfs.lock();
+                let target_exists = vfs
+                    .resolve(&link_resolved.guest_path, Intent::Read, Links::Stop, &cwd)
+                    .is_ok_and(|existing| {
+                        existing.is_virtual || fs::symlink_metadata(&existing.host_path).is_ok()
+                    });
+                if target_exists {
+                    PreLinkCheck::Fail(Errno::EEXIST)
+                } else if src_resolved.is_virtual
+                    || fs::symlink_metadata(&src_resolved.host_path).is_ok_and(|m| m.is_dir())
+                {
+                    PreLinkCheck::Fail(Errno::EPERM)
+                } else {
+                    let needs_copyup = vfs.find_mount(&src_resolved.guest_path).is_some_and(|m| {
+                        m.as_any().is::<crate::tracer::vfs::OverlayFilesystem>()
+                            && m.writable_host_for(std::path::Path::new(""))
+                                .is_some_and(|uh| !src_resolved.host_path.starts_with(&uh))
+                    });
+                    if needs_copyup {
+                        PreLinkCheck::CopyUpSrc
+                    } else {
+                        PreLinkCheck::Proceed
+                    }
+                }
+            };
+            match pre {
+                PreLinkCheck::Fail(errno) => {
+                    syscall.suppress(Err(errno), &regs)?;
+                    return Ok(());
+                }
+                PreLinkCheck::CopyUpSrc => {
+                    let copyup_res = {
+                        let vfs = thread.vfs.lock();
+                        let res = vfs.resolve(
+                            &src_resolved.guest_path,
+                            Intent::CopyUp,
+                            Links::Stop,
+                            &cwd,
+                        );
+                        match res {
+                            Ok(r) => match vfs.commit(&r.mutations) {
+                                Ok(()) => Ok(r),
+                                Err(e) => Err(e),
+                            },
+                            Err(e) => Err(e),
+                        }
+                    };
+                    match copyup_res {
+                        Ok(r) => src_resolved = r,
+                        Err(e) => {
+                            syscall.suppress(Err(e.into_nix()), &regs)?;
+                            return Ok(());
+                        }
+                    }
+                }
+                PreLinkCheck::Proceed => {}
+            }
+        }
+
+        if let Err(e) = thread.vfs.lock().commit(&link_resolved.mutations) {
+            syscall.suppress(Err(e.into_nix()), &regs)?;
+            return Ok(());
+        }
+        syscall.tracked.post_mutations = link_resolved.post_mutations.clone();
+
         // On Android, SELinux blocks linkat(2). For proc fd /proc/self/fd/N
         // links we emulate by copying the fd contents to the target.
-        // Match exactly /proc/<pid>/fd/<n>
-        let is_proc_fd_src = {
-            let bytes = src_guest.as_os_str().as_bytes();
-            bytes.starts_with(b"/proc/")
-                && bytes.windows(4).any(|w| w == b"/fd/")
-                && bytes
-                    .split(|&b| b == b'/')
-                    .filter(|c| !c.is_empty())
-                    .count()
-                    == 4
-        };
         if is_proc_fd_src && cfg!(target_os = "android") {
             debug!(
                 ?src_guest, link_host = %link_resolved.host_path.display(),

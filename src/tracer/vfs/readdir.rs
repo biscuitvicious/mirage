@@ -207,32 +207,61 @@ impl VFS {
             entry.inject_readdir(sub, &mut entries, &mut whiteouts, &get_inode);
         }
 
-        // Virtual mount point appearance
-        for m in &self.mount_stack.filesystems {
-            if let Ok(rel) = m.mount_point().strip_prefix(&resolved_guest_path) {
-                // Ensure it's a child mount, not the directory itself
-                if !rel.as_os_str().is_empty()
-                    && let Some(comp) = rel.components().next()
-                    && let std::path::Component::Normal(c) = comp
-                {
-                    let name = c.to_os_string();
-                    // Virtual mount points take precedence over anything in the layers,
-                    // including whiteouts. If it's a mount point, we want it to be visible.
-                    if !entries.contains_key(&name) {
-                        let child_guest = resolved_guest_path.join(&name);
-                        let guest_ino = self.dir_inode(&child_guest, cwd);
+        // Active (unshadowed) child mount points and virtual ancestors.
+        for m in self.mount_stack.active_filesystems() {
+            if let Ok(rel) = m.mount_point().strip_prefix(&resolved_guest_path)
+                && !rel.as_os_str().is_empty()
+                && let Some(comp) = rel.components().next()
+                && let std::path::Component::Normal(c) = comp
+            {
+                let name = c.to_os_string();
+                let child_guest = resolved_guest_path.join(&name);
+                let is_direct_mount = child_guest == m.mount_point();
 
-                        entries.insert(
-                            name.clone(),
-                            DirEntry {
-                                name,
-                                d_type: libc::DT_DIR,
-                                host_dev: 0,
-                                host_ino: 0,
-                                guest_ino,
-                            },
-                        );
-                    }
+                if is_direct_mount {
+                    // Direct child mount (directory OR file/FIFO/socket bind):
+                    // always override any shadowed host entry with the mount's
+                    // real `d_type` and `d_ino`.
+                    let (d_type, host_dev, host_ino, guest_ino) =
+                        match self.resolve(&child_guest, Intent::Read, Links::Stop, cwd) {
+                            Ok(res) if !res.is_virtual && !res.host_path.as_os_str().is_empty() => {
+                                if let Ok(meta) = std::fs::symlink_metadata(&res.host_path) {
+                                    let dev = meta.dev();
+                                    let ino = meta.ino();
+                                    (
+                                        file_type_to_d_type(meta.file_type()),
+                                        dev,
+                                        ino,
+                                        self.get_guest_inode(dev, ino),
+                                    )
+                                } else {
+                                    (libc::DT_DIR, 0, 0, Self::virtual_dir_inode(&child_guest))
+                                }
+                            }
+                            _ => (libc::DT_DIR, 0, 0, Self::virtual_dir_inode(&child_guest)),
+                        };
+                    entries.insert(
+                        name.clone(),
+                        DirEntry {
+                            name,
+                            d_type,
+                            host_dev,
+                            host_ino,
+                            guest_ino,
+                        },
+                    );
+                } else if !entries.contains_key(&name) {
+                    let guest_ino = self.dir_inode(&child_guest, cwd);
+                    entries.insert(
+                        name.clone(),
+                        DirEntry {
+                            name,
+                            d_type: libc::DT_DIR,
+                            host_dev: 0,
+                            host_ino: 0,
+                            guest_ino,
+                        },
+                    );
                 }
             }
         }
