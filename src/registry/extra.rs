@@ -270,6 +270,90 @@ pub static CONNECT: SyscallDef = SyscallDef {
     paths: PathRelation::None,
 };
 
+const DIRFD0_ARG: ArgDef = ArgDef {
+    name: "dirfd",
+    kind: ArgKind::Fd {
+        kind: FdKind::Directory,
+        optional: false,
+    },
+};
+
+const AT_PATH1_ARG: ArgDef = ArgDef {
+    name: "pathname",
+    kind: ArgKind::PathPtr {
+        direction: Direction::In,
+        dirfd_arg_idx: Some(0),
+    },
+};
+
+const AT_FLAGS_ARG: ArgDef = ArgDef {
+    name: "at_flags",
+    kind: ArgKind::Flags {
+        collection: "at_flags",
+    },
+};
+
+const DIRFD0_PATH1: PathRelation = PathRelation::Single(SyscallPathDef {
+    path_idx: 1,
+    dirfd_idx: Some(0),
+});
+
+pub static GETXATTRAT: SyscallDef = SyscallDef {
+    name: "getxattrat",
+    args: &[
+        DIRFD0_ARG,
+        AT_PATH1_ARG,
+        AT_FLAGS_ARG,
+        NAME_ARG,
+        VALUE_ARG,
+        SIZE_ARG,
+    ],
+    ret: RetType::Int,
+    paths: DIRFD0_PATH1,
+};
+
+pub static SETXATTRAT: SyscallDef = SyscallDef {
+    name: "setxattrat",
+    args: &[
+        DIRFD0_ARG,
+        AT_PATH1_ARG,
+        AT_FLAGS_ARG,
+        NAME_ARG,
+        VALUE_ARG,
+        SIZE_ARG,
+    ],
+    ret: RetType::Int,
+    paths: DIRFD0_PATH1,
+};
+
+pub static LISTXATTRAT: SyscallDef = SyscallDef {
+    name: "listxattrat",
+    args: &[DIRFD0_ARG, AT_PATH1_ARG, AT_FLAGS_ARG, LIST_ARG, SIZE_ARG],
+    ret: RetType::Int,
+    paths: DIRFD0_PATH1,
+};
+
+pub static REMOVEXATTRAT: SyscallDef = SyscallDef {
+    name: "removexattrat",
+    args: &[DIRFD0_ARG, AT_PATH1_ARG, AT_FLAGS_ARG, NAME_ARG],
+    ret: RetType::Int,
+    paths: DIRFD0_PATH1,
+};
+
+pub static FILE_GETATTR: SyscallDef = SyscallDef {
+    name: "file_getattr",
+    args: &[DIRFD0_ARG, AT_PATH1_ARG, VALUE_ARG, SIZE_ARG, AT_FLAGS_ARG],
+    ret: RetType::Int,
+    paths: DIRFD0_PATH1,
+};
+
+pub static FILE_SETATTR: SyscallDef = SyscallDef {
+    name: "file_setattr",
+    args: &[DIRFD0_ARG, AT_PATH1_ARG, VALUE_ARG, SIZE_ARG, AT_FLAGS_ARG],
+    ret: RetType::Int,
+    paths: DIRFD0_PATH1,
+};
+
 /// Supplemental `SyscallDef` entries not yet emitted by `mirage-registry-gen`.
 pub static EXTRA_REGISTRY: &[(Sysnr, &SyscallDef)] = &[
     (Sysnr::getxattr, &GETXATTR),
@@ -284,6 +368,12 @@ pub static EXTRA_REGISTRY: &[(Sysnr, &SyscallDef)] = &[
     (Sysnr::removexattr, &REMOVEXATTR),
     (Sysnr::lremovexattr, &LREMOVEXATTR),
     (Sysnr::fremovexattr, &FREMOVEXATTR),
+    (Sysnr::getxattrat, &GETXATTRAT),
+    (Sysnr::setxattrat, &SETXATTRAT),
+    (Sysnr::listxattrat, &LISTXATTRAT),
+    (Sysnr::removexattrat, &REMOVEXATTRAT),
+    (Sysnr::file_getattr, &FILE_GETATTR),
+    (Sysnr::file_setattr, &FILE_SETATTR),
     (Sysnr::inotify_add_watch, &INOTIFY_ADD_WATCH),
     (Sysnr::fanotify_mark, &FANOTIFY_MARK),
     (Sysnr::fchmodat2, &FCHMODAT2),

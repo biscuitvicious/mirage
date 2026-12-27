@@ -3,14 +3,15 @@
 // - BPF is a filter, not a logic layer. It optimizes which syscalls cause ptrace stops — it does
 //   not dictate handler behavior.
 // - Program behavior is identical with or without the BPF filter. If the filter is removed, every
-//   syscall triggers a ptrace stop and the handler processes them exactly as before.
+//   syscall triggers a ptrace stop and the handler processes them exactly as before (including
+//   SECCOMP_ENOSYS_SYSCALLS and SECCOMP_EPERM_SYSCALLS enforced in handle/mod.rs).
 // - Trust but verify. Handlers never rely on filtering for correctness. If fcntl reaches the
 //   handler, it still checks the command argument.
 // - No BPF-sourced flags. All six syscall arguments are already available from
 //   PTRACE_GET_SYSCALL_INFO at the seccomp stop.
-// - The only BPF-side behavior modification is SECCOMP_RET_ERRNO(0) for mock syscalls
-//   (setuid/setgid) — a pure optimization with no behavioral impact (the handler was already
-//   suppressing these with Ok(0)).
+// - BPF-side early rejections fail closed for non-native ABIs (non-native AUDIT_ARCH and x86_64 x32
+//   -> ENOSYS), VFS-bypassing async/LSM interfaces (io_uring_setup, landlock_* -> ENOSYS), and host
+//   mount/namespace/handle escapes (mount/umount2/open_tree/.../chroot/setns -> EPERM).
 
 use libc::{PR_SET_NO_NEW_PRIVS, PR_SET_SECCOMP, SECCOMP_MODE_FILTER, sock_filter};
 
@@ -24,6 +25,8 @@ use libc::{
 const BPF_ABS: u32 = 0x20;
 #[cfg(target_os = "android")]
 const BPF_JEQ: u32 = 0x10;
+#[cfg(any(target_arch = "x86_64", test))]
+const BPF_JGE: u32 = 0x30;
 #[cfg(target_os = "android")]
 const BPF_JMP: u32 = 0x05;
 #[cfg(target_os = "android")]
@@ -41,6 +44,7 @@ const SECCOMP_RET_TRACE: u32 = 0x7ff00000;
 #[cfg(target_os = "android")]
 const SECCOMP_RET_ERRNO: u32 = 0x00050000;
 const EPERM: u32 = 1;
+const ENOSYS: u32 = 38;
 
 const fn ret_errno(v: u32) -> sock_filter {
     ret_val(SECCOMP_RET_ERRNO | (v & 0x0000ffff))
@@ -49,6 +53,8 @@ const fn ret_errno(v: u32) -> sock_filter {
 // Architecture constants.
 #[cfg(target_arch = "x86_64")]
 const AUDIT_ARCH: u32 = 0xc000_003e;
+#[cfg(target_arch = "x86_64")]
+const X32_SYSCALL_BIT: u32 = 0x4000_0000;
 
 #[cfg(target_arch = "aarch64")]
 const AUDIT_ARCH: u32 = 0xc000_00b7;
@@ -74,9 +80,47 @@ const fn jeq(val: u32, jt: u8, jf: u8) -> sock_filter {
     insn(BPF_JMP | BPF_JEQ | BPF_K, jt, jf, val)
 }
 
+#[cfg(target_arch = "x86_64")]
+const fn jge(val: u32, jt: u8, jf: u8) -> sock_filter {
+    insn(BPF_JMP | BPF_JGE | BPF_K, jt, jf, val)
+}
+
 const fn ld_abs(offset: u32) -> sock_filter {
     insn(BPF_LD | BPF_W | BPF_ABS, 0, 0, offset)
 }
+
+/// Syscalls rejected with `ENOSYS` (in BPF when seccomp is enabled, and in
+/// `handle/mod.rs` when seccomp is disabled) because they execute host-kernel
+/// filesystem operations outside ptrace interception or enforce host-path LSM
+/// rules against virtualized paths.
+pub const SECCOMP_ENOSYS_SYSCALLS: &[Sysnr] = &[
+    Sysnr::io_uring_setup,
+    Sysnr::landlock_create_ruleset,
+    Sysnr::landlock_add_rule,
+    Sysnr::landlock_restrict_self,
+];
+
+/// Syscalls rejected with `EPERM` (in BPF when seccomp is enabled, and in
+/// `handle/mod.rs` when seccomp is disabled) to prevent host mount, namespace,
+/// or file-handle escapes outside the virtual filesystem.
+pub const SECCOMP_EPERM_SYSCALLS: &[Sysnr] = &[
+    Sysnr::mount,
+    Sysnr::umount2,
+    Sysnr::open_tree,
+    Sysnr::open_tree_attr,
+    Sysnr::move_mount,
+    Sysnr::fsopen,
+    Sysnr::fsconfig,
+    Sysnr::fsmount,
+    Sysnr::fspick,
+    Sysnr::mount_setattr,
+    Sysnr::statmount,
+    Sysnr::listmount,
+    Sysnr::chroot,
+    Sysnr::pivot_root,
+    Sysnr::setns,
+    Sysnr::open_by_handle_at,
+];
 
 /// Syscalls traced via SECCOMP_RET_TRACE — the set the hypervisor needs to
 /// intercept.
@@ -92,6 +136,8 @@ pub const SECCOMP_TRACE_SYSCALLS: &[Sysnr] = &[
     Sysnr::accept4,           // AF_UNIX peer sockaddr reverse-mapping
     Sysnr::access,            // path permission check
     Sysnr::bind,              // AF_UNIX socket bind (path rewrite)
+    Sysnr::capget,            // Linux capabilities query (virtualization)
+    Sysnr::capset,            // Linux capabilities modification (virtualization)
     Sysnr::chdir,             // working directory change
     Sysnr::chmod,             // file mode change
     Sysnr::chown,             // file ownership change
@@ -124,28 +170,36 @@ pub const SECCOMP_TRACE_SYSCALLS: &[Sysnr] = &[
     Sysnr::fsetxattr,         // fd extended attribute write
     Sysnr::fstatfs,           // fd filesystem stat (for synthetic fd virtualization)
     Sysnr::ftruncate,         // fd truncation (synthetic fd virtualization)
+    Sysnr::file_getattr,      // Linux 6.17+ file attributes query (dirfd + path)
+    Sysnr::file_setattr,      // Linux 6.17+ file attributes update (dirfd + path)
     Sysnr::futimesat,         // file timestamp update (dirfd variant, x86_64 legacy)
     Sysnr::getdents,          // directory listing (x86_64 legacy, VFS entry merging)
     Sysnr::getpeername,       // AF_UNIX peer sockaddr reverse-mapping
     Sysnr::getsockname,       // AF_UNIX local sockaddr reverse-mapping
     Sysnr::getxattr,          // path extended attribute read
+    Sysnr::getxattrat,        // Linux 6.13+ dirfd extended attribute read
     Sysnr::lgetxattr,         // symlink extended attribute read
     Sysnr::link,              // hard link creation (x86_64 legacy)
     Sysnr::linkat,            // hard link creation (dirfd variant)
     Sysnr::listxattr,         // path extended attribute list
+    Sysnr::listxattrat,       // Linux 6.13+ dirfd extended attribute list
     Sysnr::llistxattr,        // symlink extended attribute list
     Sysnr::lremovexattr,      // symlink extended attribute remove
     Sysnr::lsetxattr,         // symlink extended attribute write
     Sysnr::mknod,             // device/node creation (x86_64 legacy, device escape guard)
     Sysnr::mknodat,           // device/node creation (dirfd variant, device escape guard)
+    Sysnr::name_to_handle_at, // file handle lookup (dirfd + path)
+    Sysnr::pidfd_getfd,       // cross-process fd duplication (fd tracking)
     Sysnr::recvfrom,          // AF_UNIX sender sockaddr reverse-mapping
     Sysnr::recvmmsg,          // AF_UNIX sender sockaddr reverse-mapping + SCM_RIGHTS
     Sysnr::recvmsg,           // AF_UNIX sender sockaddr reverse-mapping + SCM_RIGHTS
     Sysnr::removexattr,       // path extended attribute remove
+    Sysnr::removexattrat,     // Linux 6.13+ dirfd extended attribute remove
     Sysnr::sendmmsg,          // AF_UNIX destination sockaddr rewrite
     Sysnr::sendmsg,           // AF_UNIX destination sockaddr rewrite
     Sysnr::sendto,            // AF_UNIX destination sockaddr rewrite
     Sysnr::setxattr,          // path extended attribute write
+    Sysnr::setxattrat,        // Linux 6.13+ dirfd extended attribute write
     Sysnr::fcntl,             // fd control operations
     Sysnr::fstat,             // fd stat (for synthetic fd virtualization)
     Sysnr::getcwd,            // get working directory (path rewrite)
@@ -177,7 +231,6 @@ pub const SECCOMP_TRACE_SYSCALLS: &[Sysnr] = &[
     Sysnr::lchown,            // file ownership change without following symlinks
     Sysnr::mkdir,             // directory creation
     Sysnr::mkdirat,           // directory creation (dirfd variant)
-    Sysnr::mount,             // filesystem mounting
     Sysnr::newfstatat,        // stat (dirfd variant)
     Sysnr::open,              // file open (path rewrite)
     Sysnr::openat,            // file open (dirfd variant, path rewrite)
@@ -194,10 +247,11 @@ pub const SECCOMP_TRACE_SYSCALLS: &[Sysnr] = &[
     Sysnr::symlink,           // symlink creation
     Sysnr::symlinkat,         // symlink creation (dirfd variant)
     Sysnr::truncate,          // file truncation by path
-    Sysnr::umount2,           // filesystem unmounting
     Sysnr::uname,             // system name (UTS virtualization)
     Sysnr::unlink,            // file removal
     Sysnr::unlinkat,          // file removal (dirfd variant)
+    Sysnr::unshare,           // namespace blocking + CLONE_FS/CLONE_FILES unshare
+    Sysnr::uselib,            // legacy shared library load (x86_64, path rewrite)
     Sysnr::utime,             // file timestamp update (x86_64 legacy)
     Sysnr::utimes,            // file timestamp update (x86_64 legacy)
     Sysnr::utimensat,         // file timestamp update
@@ -209,6 +263,8 @@ pub const SECCOMP_TRACE_SYSCALLS: &[Sysnr] = &[
     Sysnr::accept,            // AF_UNIX peer sockaddr reverse-mapping
     Sysnr::accept4,           // AF_UNIX peer sockaddr reverse-mapping
     Sysnr::bind,              // AF_UNIX socket bind (path rewrite)
+    Sysnr::capget,            // Linux capabilities query (virtualization)
+    Sysnr::capset,            // Linux capabilities modification (virtualization)
     Sysnr::chdir,             // working directory change
     Sysnr::clone,             // process/thread creation
     Sysnr::clone3,            // modern process/thread creation (glibc >= 2.34 pthread_create)
@@ -236,25 +292,33 @@ pub const SECCOMP_TRACE_SYSCALLS: &[Sysnr] = &[
     Sysnr::fsetxattr,         // fd extended attribute write
     Sysnr::fstatfs,           // fd filesystem stat (for synthetic fd virtualization)
     Sysnr::ftruncate,         // fd truncation (synthetic fd virtualization)
+    Sysnr::file_getattr,      // Linux 6.17+ file attributes query (dirfd + path)
+    Sysnr::file_setattr,      // Linux 6.17+ file attributes update (dirfd + path)
     Sysnr::getpeername,       // AF_UNIX peer sockaddr reverse-mapping
     Sysnr::getsockname,       // AF_UNIX local sockaddr reverse-mapping
     Sysnr::getxattr,          // path extended attribute read
+    Sysnr::getxattrat,        // Linux 6.13+ dirfd extended attribute read
     Sysnr::lgetxattr,         // symlink extended attribute read
     Sysnr::linkat,            // hard link creation (dirfd variant)
     Sysnr::listxattr,         // path extended attribute list
+    Sysnr::listxattrat,       // Linux 6.13+ dirfd extended attribute list
     Sysnr::llistxattr,        // symlink extended attribute list
     Sysnr::lremovexattr,      // symlink extended attribute remove
     Sysnr::lseek,             // directory fd seeking (rewinddir/seekdir/telldir)
     Sysnr::lsetxattr,         // symlink extended attribute write
     Sysnr::mknodat,           // device/node creation (dirfd variant, device escape guard)
+    Sysnr::name_to_handle_at, // file handle lookup (dirfd + path)
+    Sysnr::pidfd_getfd,       // cross-process fd duplication (fd tracking)
     Sysnr::recvfrom,          // AF_UNIX sender sockaddr reverse-mapping
     Sysnr::recvmmsg,          // AF_UNIX sender sockaddr reverse-mapping + SCM_RIGHTS
     Sysnr::recvmsg,           // AF_UNIX sender sockaddr reverse-mapping + SCM_RIGHTS
     Sysnr::removexattr,       // path extended attribute remove
+    Sysnr::removexattrat,     // Linux 6.13+ dirfd extended attribute remove
     Sysnr::sendmmsg,          // AF_UNIX destination sockaddr rewrite
     Sysnr::sendmsg,           // AF_UNIX destination sockaddr rewrite
     Sysnr::sendto,            // AF_UNIX destination sockaddr rewrite
     Sysnr::setxattr,          // path extended attribute write
+    Sysnr::setxattrat,        // Linux 6.13+ dirfd extended attribute write
     Sysnr::fcntl,             // fd control operations
     Sysnr::fstat,             // fd stat (for synthetic fd virtualization)
     Sysnr::newfstatat,        // stat (dirfd variant)
@@ -283,7 +347,6 @@ pub const SECCOMP_TRACE_SYSCALLS: &[Sysnr] = &[
     Sysnr::setresuid,         // user identity modification (virtualization)
     Sysnr::setresgid,         // group identity modification (virtualization)
     Sysnr::mkdirat,           // directory creation (dirfd variant)
-    Sysnr::mount,             // filesystem mounting
     Sysnr::openat,            // file open (path rewrite)
     Sysnr::openat2,           // file open with resolve flags (path rewrite)
     Sysnr::readlinkat,        // read symlink target (dirfd variant)
@@ -293,9 +356,9 @@ pub const SECCOMP_TRACE_SYSCALLS: &[Sysnr] = &[
     Sysnr::statx,             // extended file stat
     Sysnr::symlinkat,         // symlink creation (dirfd variant)
     Sysnr::truncate,          // file truncation by path
-    Sysnr::umount2,           // filesystem unmounting
     Sysnr::uname,             // system name (UTS virtualization)
     Sysnr::unlinkat,          // file removal (dirfd variant)
+    Sysnr::unshare,           // namespace blocking + CLONE_FS/CLONE_FILES unshare
     Sysnr::utimensat,         // file timestamp update
 ];
 
@@ -347,50 +410,35 @@ pub fn is_seccomp_traced_syscall(sysnr: Sysnr) -> bool {
 
 /// Build the BPF filter program for the current architecture.
 ///
-/// Pattern for each traced syscall: `JEQ nr, 0, 1; RET_TRACE`
-/// - If match: jt=0, fall through to RET_TRACE
-/// - If no match: jf=1, skip RET_TRACE, fall through to next check
-#[cfg(target_arch = "x86_64")]
+/// Pattern for each rule: `JEQ nr, 0, 1; RET_<ACTION>`
+/// - If match: jt=0, fall through to RET_<ACTION>
+/// - If no match: jf=1, skip RET_<ACTION>, fall through to next check
 pub fn bpf_program() -> Vec<sock_filter> {
-    use crate::registry::generated::Sysnr::*;
-
     let mut prog = vec![
-        // Prologue: arch check + load syscall number.
+        // Prologue: fail closed with ENOSYS on non-native AUDIT_ARCH, then load
+        // the syscall number.
         ld_abs(OFF_ARCH),
         jeq(AUDIT_ARCH, 1, 0),
-        ret_val(SECCOMP_RET_ALLOW),
+        ret_errno(ENOSYS),
         ld_abs(OFF_NR),
-        // Suppression: mount/umount2 → EPERM.
-        jeq(mount.id() as u32, 0, 1),
-        ret_errno(EPERM),
-        jeq(umount2.id() as u32, 0, 1),
-        ret_errno(EPERM),
     ];
 
-    for sysnr in SECCOMP_TRACE_SYSCALLS {
-        prog.push(jeq(sysnr.id() as u32, 0, 1));
-        prog.push(ret_val(SECCOMP_RET_TRACE));
+    // On x86_64, fail closed with ENOSYS on x32 ABI syscalls (nr >= 0x4000_0000).
+    #[cfg(target_arch = "x86_64")]
+    {
+        prog.push(jge(X32_SYSCALL_BIT, 0, 1));
+        prog.push(ret_errno(ENOSYS));
     }
 
-    prog.push(ret_val(SECCOMP_RET_ALLOW));
-    prog
-}
+    for sysnr in SECCOMP_ENOSYS_SYSCALLS {
+        prog.push(jeq(sysnr.id() as u32, 0, 1));
+        prog.push(ret_errno(ENOSYS));
+    }
 
-#[cfg(target_arch = "aarch64")]
-pub fn bpf_program() -> Vec<sock_filter> {
-    use crate::registry::generated::Sysnr::*;
-
-    let mut prog = vec![
-        ld_abs(OFF_ARCH),
-        jeq(AUDIT_ARCH, 1, 0),
-        ret_val(SECCOMP_RET_ALLOW),
-        ld_abs(OFF_NR),
-        // Suppression: mount/umount2 → EPERM.
-        jeq(mount.id() as u32, 0, 1),
-        ret_errno(EPERM),
-        jeq(umount2.id() as u32, 0, 1),
-        ret_errno(EPERM),
-    ];
+    for sysnr in SECCOMP_EPERM_SYSCALLS {
+        prog.push(jeq(sysnr.id() as u32, 0, 1));
+        prog.push(ret_errno(EPERM));
+    }
 
     for sysnr in SECCOMP_TRACE_SYSCALLS {
         prog.push(jeq(sysnr.id() as u32, 0, 1));
@@ -561,8 +609,8 @@ mod tests {
         );
     }
 
-    /// Simulate the BPF program for a given syscall number.
-    fn simulate(syscall_nr: u32) -> u32 {
+    /// Simulate the BPF program for a given `(arch, syscall_nr)`.
+    fn simulate_with_arch(arch: u32, syscall_nr: u32) -> u32 {
         let prog = bpf_program();
         let mut acc = 0u32;
         let mut pc = 0usize;
@@ -574,11 +622,11 @@ mod tests {
             let inst = &prog[pc];
             let code = inst.code as u32;
 
-            if code & (BPF_RET | BPF_K) == (BPF_RET | BPF_K) {
+            if code == (BPF_RET | BPF_K) {
                 return inst.k;
             }
 
-            if code & (BPF_JMP | BPF_JEQ | BPF_K) == (BPF_JMP | BPF_JEQ | BPF_K) {
+            if code == (BPF_JMP | BPF_JEQ | BPF_K) {
                 if acc == inst.k {
                     pc += 1 + inst.jt as usize;
                 } else {
@@ -587,11 +635,20 @@ mod tests {
                 continue;
             }
 
-            if code & (BPF_LD | BPF_W | BPF_ABS) == (BPF_LD | BPF_W | BPF_ABS) {
+            if code == (BPF_JMP | BPF_JGE | BPF_K) {
+                if acc >= inst.k {
+                    pc += 1 + inst.jt as usize;
+                } else {
+                    pc += 1 + inst.jf as usize;
+                }
+                continue;
+            }
+
+            if code == (BPF_LD | BPF_W | BPF_ABS) {
                 if inst.k == OFF_NR {
                     acc = syscall_nr;
                 } else if inst.k == OFF_ARCH {
-                    acc = AUDIT_ARCH;
+                    acc = arch;
                 }
                 pc += 1;
                 continue;
@@ -599,6 +656,11 @@ mod tests {
 
             pc += 1;
         }
+    }
+
+    /// Simulate the BPF program for a given syscall number under native `AUDIT_ARCH`.
+    fn simulate(syscall_nr: u32) -> u32 {
+        simulate_with_arch(AUDIT_ARCH, syscall_nr)
     }
 
     #[test]
@@ -682,6 +744,94 @@ mod tests {
     #[test]
     fn test_simulate_unknown_syscall_returns_allow() {
         assert_eq!(simulate(99999), SECCOMP_RET_ALLOW);
+    }
+
+    #[test]
+    fn test_bpf_rejects_non_native_arch_x32_and_bypass_syscalls() {
+        use crate::registry::generated::Sysnr::*;
+        const ENOSYS_VAL: u32 = 38;
+
+        // 1. mount/umount2 must not be duplicated in SECCOMP_TRACE_SYSCALLS.
+        assert!(!SECCOMP_TRACE_SYSCALLS.contains(&mount));
+        assert!(!SECCOMP_TRACE_SYSCALLS.contains(&umount2));
+
+        // 2. Non-native AUDIT_ARCH must fail closed with ENOSYS (not ALLOW).
+        assert_eq!(
+            simulate_with_arch(0x4000_0003, openat.id() as u32),
+            SECCOMP_RET_ERRNO | ENOSYS_VAL,
+            "non-native AUDIT_ARCH (i386) must return SECCOMP_RET_ERRNO | ENOSYS"
+        );
+
+        #[cfg(target_arch = "x86_64")]
+        assert_eq!(
+            simulate(0x4000_0000 | (openat.id() as u32)),
+            SECCOMP_RET_ERRNO | ENOSYS_VAL,
+            "x32 ABI syscall must return SECCOMP_RET_ERRNO | ENOSYS"
+        );
+
+        // 3. Bypass syscalls blocked in BPF.
+        for nr in [
+            io_uring_setup,
+            landlock_create_ruleset,
+            landlock_add_rule,
+            landlock_restrict_self,
+        ] {
+            assert_eq!(
+                simulate(nr.id() as u32),
+                SECCOMP_RET_ERRNO | ENOSYS_VAL,
+                "expected {nr} to return ENOSYS"
+            );
+        }
+        for nr in [
+            mount,
+            umount2,
+            open_tree,
+            open_tree_attr,
+            move_mount,
+            fsopen,
+            fsconfig,
+            fsmount,
+            fspick,
+            mount_setattr,
+            statmount,
+            listmount,
+            chroot,
+            pivot_root,
+            setns,
+            open_by_handle_at,
+        ] {
+            assert_eq!(
+                simulate(nr.id() as u32),
+                SECCOMP_RET_ERRNO | EPERM,
+                "expected {nr} to return EPERM"
+            );
+        }
+
+        // 4. Newly traced syscalls.
+        for nr in [
+            unshare,
+            capget,
+            capset,
+            getxattrat,
+            setxattrat,
+            listxattrat,
+            removexattrat,
+            file_getattr,
+            file_setattr,
+            name_to_handle_at,
+            pidfd_getfd,
+        ] {
+            assert_eq!(
+                simulate(nr.id() as u32),
+                SECCOMP_RET_TRACE,
+                "expected {nr} to be traced"
+            );
+        }
+
+        #[cfg(target_arch = "x86_64")]
+        {
+            assert_eq!(simulate(uselib.id() as u32), SECCOMP_RET_TRACE);
+        }
     }
 
     #[test]

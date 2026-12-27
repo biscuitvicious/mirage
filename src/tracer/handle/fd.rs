@@ -310,24 +310,47 @@ pub fn try_fd_virtualization(
             syscall.suppress(Err(Errno::EBADF), &regs)?;
             return Ok(ControlFlow::Break(()));
         }
-        let (is_opath, is_tracked) = {
+        let (is_opath, is_tracked, copied_upper) = {
             let files = thread.env.files.lock();
             (
                 files.opath_fds.contains(&fd),
                 files.fd_paths.contains_key(&fd),
+                files.copied_up_host.get(&fd).cloned(),
             )
         };
         if is_opath {
             syscall.suppress(Err(Errno::EBADF), &regs)?;
             return Ok(ControlFlow::Break(()));
         }
-        let is_open = is_tracked
-            || fs::symlink_metadata(format!("/proc/{}/fd/{}", thread.pid.as_raw(), fd)).is_ok();
+        let proc_fd = PathBuf::from(format!("/proc/{}/fd/{}", thread.pid.as_raw(), fd));
+        let is_open = is_tracked || fs::symlink_metadata(&proc_fd).is_ok();
         if !is_open {
             syscall.suppress(Err(Errno::EBADF), &regs)?;
             return Ok(ControlFlow::Break(()));
         }
-        debug!(syscall = %syscall.nr, fd, "Mocking fchown in rootless mode");
+        let owner = syscall.args[1] as u32;
+        let group = syscall.args[2] as u32;
+        let target_meta = copied_upper
+            .as_deref()
+            .and_then(|p| fs::symlink_metadata(p).ok())
+            .or_else(|| fs::metadata(&proc_fd).ok());
+        if let Some(m) = target_meta {
+            use std::os::unix::fs::MetadataExt;
+            let vfs = thread.vfs.lock();
+            let guest_ino = vfs.get_guest_inode(m.dev(), m.ino());
+            vfs.set_virtual_owner(
+                guest_ino,
+                (owner != u32::MAX).then_some(owner),
+                (group != u32::MAX).then_some(group),
+            );
+        }
+        debug!(
+            syscall = %syscall.nr,
+            fd,
+            owner,
+            group,
+            "Recorded virtual fchown in rootless mode"
+        );
         syscall.suppress(Ok(0), &regs)?;
         return Ok(ControlFlow::Break(()));
     }

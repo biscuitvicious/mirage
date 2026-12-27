@@ -69,6 +69,15 @@ fn syscall_entry_stop_inner(thread: &mut TracedThread, syscall: &mut CurrentSysc
         return Ok(());
     }
 
+    // Seccomp-off parity: enforce the same ENOSYS / EPERM rejections that the
+    // BPF filter performs directly when seccomp is enabled.
+    if super::seccomp::SECCOMP_ENOSYS_SYSCALLS.contains(&syscall.nr) {
+        return suppress(thread, syscall, Err(Errno::ENOSYS));
+    }
+    if super::seccomp::SECCOMP_EPERM_SYSCALLS.contains(&syscall.nr) {
+        return suppress(thread, syscall, Err(Errno::EPERM));
+    }
+
     if !is_seccomp_traced_syscall(syscall.nr) {
         return Ok(());
     }
@@ -85,13 +94,15 @@ fn syscall_entry_stop_inner(thread: &mut TracedThread, syscall: &mut CurrentSysc
             thread.work.pending.clone_flags = Some((libc::CLONE_VM | libc::CLONE_VFORK) as u64);
         }
         exit_group => identity::capture_exit_status(thread, syscall),
+        unshare => return identity::unshare_entry(thread, syscall),
+        capget => return identity::capget_entry(thread, syscall),
+        capset => return identity::capset_entry(thread, syscall),
         setuid => return identity::setuid_entry(thread, syscall),
         setgid => return identity::setgid_entry(thread, syscall),
         setreuid => return identity::setreuid_entry(thread, syscall),
         setregid => return identity::setregid_entry(thread, syscall),
         setresuid => return identity::setresuid_entry(thread, syscall),
         setresgid => return identity::setresgid_entry(thread, syscall),
-        mount | umount2 => return suppress(thread, syscall, Err(nix::errno::Errno::EPERM)),
         getuid | geteuid | getgid | getegid => {
             return identity::get_identity_entry(thread, syscall);
         }
@@ -191,6 +202,11 @@ pub fn syscall_exit_stop(thread: &mut TracedThread, mut syscall: CurrentSyscall)
             return Ok(());
         }
         clone | clone3 | fork | vfork => identity::clear_clone_flags(thread),
+        unshare => identity::unshare_exit(thread, &syscall),
+        pidfd_getfd => identity::pidfd_getfd_exit(thread, &syscall),
+        chmod | fchmod | fchmodat | fchmodat2 => {
+            stat::chmod_record_exit(thread, &syscall);
+        }
         uname => return identity::uname_utsname_rewrite(thread, &syscall),
         bind => {
             socket::bind_exit(thread, &mut syscall);

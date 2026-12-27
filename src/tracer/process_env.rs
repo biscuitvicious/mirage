@@ -553,11 +553,45 @@ impl ProcessEnvironment {
         self.files = Shared::new(cloned);
     }
 
+    /// Unshares this thread's filesystem state (`unshare(CLONE_FS)`) without
+    /// affecting sibling threads.
+    pub fn unshare_fs(&mut self) {
+        let cloned = self.fs.lock().clone();
+        self.fs = Shared::new(cloned);
+    }
+
     /// Replaces this thread's address-space state on `PTRACE_EVENT_EXEC`.
     /// Detaching into a fresh `Shared<MmState>` ensures a `vfork()` child
     /// calling `execve()` never clobbers its parent's `TracerScratchArea`.
     pub fn reset_mm_for_exec(&mut self) {
         self.mm = Shared::new(MmState::default());
+    }
+}
+
+/// Full Linux capability bitmask through `CAP_LAST_CAP` (40,
+/// `CAP_CHECKPOINT_RESTORE`).
+pub const FULL_LINUX_CAPS: u64 = (1u64 << 41) - 1;
+
+/// Virtual Linux capability sets (`effective`, `permitted`, `inheritable`)
+/// for a tracee process.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct VirtualCapabilities {
+    pub effective: u64,
+    pub permitted: u64,
+    pub inheritable: u64,
+}
+
+impl VirtualCapabilities {
+    pub fn for_euid(euid: u32) -> Self {
+        if euid == 0 {
+            Self {
+                effective: FULL_LINUX_CAPS,
+                permitted: FULL_LINUX_CAPS,
+                inheritable: 0,
+            }
+        } else {
+            Self::default()
+        }
     }
 }
 
@@ -575,6 +609,9 @@ impl From<&IdentityConfig> for VirtualIdentity {
             fsuid: cfg.euid,
             fsgid: cfg.egid,
             groups: cfg.groups.clone(),
+            caps: VirtualCapabilities::for_euid(cfg.euid),
+            base_uid: cfg.uid,
+            base_gid: cfg.gid,
         }
     }
 }
@@ -582,8 +619,8 @@ impl From<&IdentityConfig> for VirtualIdentity {
 /// Mutable virtual identity state for a tracee process.
 ///
 /// Initialized from `IdentityConfig` at process creation, but can be mutated
-/// by `setuid`/`setgid`/`setgroups`/`setfsuid`/`setfsgid` handlers so that
-/// credential queries return the *current* virtual identity.
+/// by `setuid`/`setgid`/`setgroups`/`setfsuid`/`setfsgid`/`capset` handlers so
+/// that credential queries return the *current* virtual identity.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VirtualIdentity {
     /// Real user ID.
@@ -608,7 +645,18 @@ pub struct VirtualIdentity {
     pub fsgid: u32,
     /// Supplementary group IDs.
     pub groups: Vec<u32>,
+    /// Virtual Linux capability sets (`capget`/`capset`).
+    pub caps: VirtualCapabilities,
+    /// Initial configured virtual UID from `IdentityConfig` (used to map
+    /// host-user-owned files in `stat`/`statx` when `--uid` is set).
+    pub base_uid: u32,
+    /// Initial configured virtual GID from `IdentityConfig` (used to map
+    /// host-group-owned files in `stat`/`statx` when `--gid` is set).
+    pub base_gid: u32,
 }
+
+/// Number of Linux `RLIMIT_*` resources (`RLIM_NLIMITS`).
+pub const LINUX_RLIM_NLIMITS: i32 = 16;
 
 /// A single virtualized resource limit (soft and hard).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -621,7 +669,9 @@ pub struct VirtualResourceLimit {
 
 /// Container for all virtualized resource limits.
 ///
-/// Limits not present in the map default to `RLIM_INFINITY`.
+/// Seeded from the host process's real `getrlimit(2)` values at process
+/// creation so `RLIMIT_NOFILE`, `RLIMIT_STACK`, etc. match real kernel limits
+/// rather than reporting `RLIM_INFINITY`.
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct VirtualResourceLimits {
     /// Map of resource IDs (e.g., `RLIMIT_NOFILE`) to their virtual limits.
@@ -630,7 +680,24 @@ pub struct VirtualResourceLimits {
 
 impl VirtualResourceLimits {
     pub fn new() -> Self {
-        Self::default()
+        let mut limits = HashMap::with_capacity(LINUX_RLIM_NLIMITS as usize);
+        for res in 0..LINUX_RLIM_NLIMITS {
+            let mut rl = libc::rlimit {
+                rlim_cur: 0,
+                rlim_max: 0,
+            };
+            // SAFETY: valid resource index in 0..RLIM_NLIMITS and valid out-pointer.
+            if unsafe { libc::getrlimit(res as _, &mut rl) } == 0 {
+                limits.insert(
+                    res,
+                    VirtualResourceLimit {
+                        cur: rl.rlim_cur,
+                        max: rl.rlim_max,
+                    },
+                );
+            }
+        }
+        Self { limits }
     }
 
     pub fn get(&self, resource: i32) -> VirtualResourceLimit {

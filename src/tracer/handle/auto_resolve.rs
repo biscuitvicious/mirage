@@ -183,6 +183,9 @@ static AUTO_RESOLVE_MAPPING: LazyLock<AutoResolveMapping> = LazyLock::new(|| {
             truncate,
             setxattr,
             removexattr,
+            setxattrat,
+            removexattrat,
+            file_setattr,
         ] * PathArgPolicy::write().follow()
         + [creat] * PathArgPolicy::create().follow()
         + [
@@ -198,11 +201,21 @@ static AUTO_RESOLVE_MAPPING: LazyLock<AutoResolveMapping> = LazyLock::new(|| {
             statfs,
             getxattr,
             listxattr,
+            getxattrat,
+            listxattrat,
+            file_getattr,
+            uselib,
             inotify_add_watch,
             fanotify_mark,
         ] * PathArgPolicy::read().follow()
         + [
-            readlinkat, lstat, readlink, newfstatat, lgetxattr, llistxattr,
+            readlinkat,
+            lstat,
+            readlink,
+            newfstatat,
+            lgetxattr,
+            llistxattr,
+            name_to_handle_at,
         ] * PathArgPolicy::read()
         + [symlinkat, mknodat, mknod, symlink] * PathArgPolicy::create()
         + [lchown, lsetxattr, lremovexattr] * PathArgPolicy::write()
@@ -396,5 +409,53 @@ mod tests {
             Some((3, "fchmodat2_flags"))
         );
         assert!(!def.is_access());
+    }
+
+    #[test]
+    fn test_xattrat_file_attr_handle_and_uselib_registry() {
+        use crate::registry::{GLOBAL_REGISTRY, PathRelation, SyscallPathDef};
+
+        for (nr, exp_intent, exp_links, exp_dirfd, exp_path) in [
+            (getxattrat, Read, Follow, Some(0), 1),
+            (listxattrat, Read, Follow, Some(0), 1),
+            (setxattrat, Write, Follow, Some(0), 1),
+            (removexattrat, Write, Follow, Some(0), 1),
+            (file_getattr, Read, Follow, Some(0), 1),
+            (file_setattr, Write, Follow, Some(0), 1),
+            (name_to_handle_at, Read, Stop, Some(0), 1),
+        ] {
+            let policy = AutoResolvePath::of(nr)
+                .unwrap_or_else(|| panic!("{nr} should have an auto-resolve policy"));
+            assert_eq!(
+                policy,
+                AutoResolvePath::Single(PathArgPolicy::Resolve {
+                    intent: exp_intent,
+                    links: exp_links,
+                }),
+                "unexpected policy for {nr}"
+            );
+            let def = GLOBAL_REGISTRY
+                .lookup(nr)
+                .unwrap_or_else(|| panic!("{nr} should be in GLOBAL_REGISTRY"));
+            assert_eq!(
+                def.paths,
+                PathRelation::Single(SyscallPathDef {
+                    path_idx: exp_path,
+                    dirfd_idx: exp_dirfd,
+                }),
+                "unexpected path relation for {nr}"
+            );
+        }
+
+        #[cfg(target_arch = "x86_64")]
+        {
+            assert_eq!(
+                AutoResolvePath::of(uselib),
+                Some(AutoResolvePath::Single(PathArgPolicy::Resolve {
+                    intent: Read,
+                    links: Follow,
+                }))
+            );
+        }
     }
 }

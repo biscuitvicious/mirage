@@ -171,6 +171,19 @@ pub struct ResolutionResult {
     pub post_mutations: Vec<PostSyscallMutation>,
 }
 
+/// In-memory virtual ownership and special mode bits (`S_ISUID`/`S_ISGID`)
+/// recorded for a guest inode on `chown`/`lchown`/`fchown`/`fchownat`/`chmod*`
+/// so `stat`/`lstat`/`fstat`/`newfstatat`/`statx` round-trip rootless metadata
+/// mutations faithfully.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct VirtualFileMeta {
+    pub uid: Option<u32>,
+    pub gid: Option<u32>,
+    /// Virtual `S_ISUID` (`0o4000`) / `S_ISGID` (`0o2000`) bits preserved when
+    /// rootless host filesystems strip them.
+    pub special_mode_bits: Option<u32>,
+}
+
 #[derive(Clone, Debug)]
 pub struct VFS {
     pub mount_stack: MountStack,
@@ -178,6 +191,9 @@ pub struct VFS {
     /// for maintaining inode consistency across VFS operations.
     pub inode_map: RefCell<LruCache<(u64, u64), u64>>,
     pub next_inode: RefCell<u64>,
+    /// In-memory virtual metadata overrides keyed by `guest_ino` (preserved
+    /// across `rename`, hard links, `fchown`, and overlay copy-up).
+    pub virtual_meta: RefCell<HashMap<u64, VirtualFileMeta>>,
     /// Tracks copied-up upper host paths for multi-link (`nlink > 1`) lower
     /// inodes, keyed by `(upper_root, lower_dev, lower_ino)` so pre-existing
     /// hard links in a lower layer stay linked to the same upper inode after
@@ -290,6 +306,7 @@ impl VFS {
             mount_stack: MountStack::new(),
             inode_map: RefCell::new(LruCache::new(NonZeroUsize::new(100_000).unwrap())),
             next_inode: RefCell::new(1000),
+            virtual_meta: RefCell::new(HashMap::new()),
             lower_copyup_index: RefCell::new(HashMap::new()),
             unix_socket_paths: HashMap::new(),
             resolution_cache: ResolutionCache::new(),
@@ -299,6 +316,101 @@ impl VFS {
 
     pub fn clear_cache(&self) {
         self.resolution_cache.clear();
+    }
+
+    /// Record virtual ownership set by `chown`/`lchown`/`fchown`/`fchownat` for
+    /// `guest_ino`. Clears any virtual `S_ISUID`/`S_ISGID` bits, matching Linux
+    /// `notify_change` semantics on ownership changes.
+    pub fn set_virtual_owner(&self, guest_ino: u64, uid: Option<u32>, gid: Option<u32>) {
+        if uid.is_none() && gid.is_none() {
+            return;
+        }
+        let mut map = self.virtual_meta.borrow_mut();
+        let entry = map.entry(guest_ino).or_default();
+        if let Some(u) = uid {
+            entry.uid = Some(u);
+        }
+        if let Some(g) = gid {
+            entry.gid = Some(g);
+        }
+        if entry.special_mode_bits.is_some() {
+            entry.special_mode_bits = Some(0);
+        }
+    }
+
+    /// Record virtual `S_ISUID`/`S_ISGID` mode bits (`0o6000` mask) requested
+    /// by a successful `chmod`/`fchmod`/`fchmodat`/`fchmodat2`.
+    pub fn set_virtual_special_mode(&self, guest_ino: u64, mode: u32) {
+        let special = mode & 0o6000;
+        let mut map = self.virtual_meta.borrow_mut();
+        if special == 0 {
+            if let Some(entry) = map.get_mut(&guest_ino) {
+                entry.special_mode_bits = Some(0);
+            }
+        } else {
+            map.entry(guest_ino).or_default().special_mode_bits = Some(special);
+        }
+    }
+
+    pub fn virtual_meta_for(&self, guest_ino: u64) -> Option<VirtualFileMeta> {
+        self.virtual_meta.borrow().get(&guest_ino).copied()
+    }
+
+    /// Compute guest-visible `(uid, gid)` for `guest_ino`: applies any explicit
+    /// `virtual_meta` override first, otherwise maps host-process ownership to
+    /// the configured virtual `(base_uid, base_gid)` (transparent when `--uid`/
+    /// `--gid` were not overridden).
+    pub fn effective_uid_gid(
+        &self,
+        guest_ino: u64,
+        host_file_uid: u32,
+        host_file_gid: u32,
+        base_uid: u32,
+        base_gid: u32,
+    ) -> (u32, u32) {
+        // SAFETY: side-effect-free kernel queries for the tracer's own euid/egid.
+        let host_proc_uid = unsafe { libc::geteuid() };
+        let host_proc_gid = unsafe { libc::getegid() };
+        let default_uid = if host_file_uid == host_proc_uid {
+            base_uid
+        } else {
+            host_file_uid
+        };
+        let default_gid = if host_file_gid == host_proc_gid {
+            base_gid
+        } else {
+            host_file_gid
+        };
+        if let Some(meta) = self.virtual_meta_for(guest_ino) {
+            (
+                meta.uid.unwrap_or(default_uid),
+                meta.gid.unwrap_or(default_gid),
+            )
+        } else {
+            (default_uid, default_gid)
+        }
+    }
+
+    /// Compute accurate Linux `st_nlink` (`2 + merged subdirectory count`) for
+    /// directories that span overlay layers or have virtual child mounts.
+    /// Returns `None` for plain single-layer directories with no child mounts
+    /// so the host kernel's `st_nlink` is preserved at zero extra cost.
+    pub fn merged_dir_nlink(&self, guest_path: &Path, cwd: &Path) -> Option<u32> {
+        let norm = normalize_path(guest_path);
+        let is_ancestor = self.is_ancestor_of_mount(&norm);
+        let is_overlay = self
+            .find_mount(&norm)
+            .is_some_and(|m| m.as_any().is::<OverlayFilesystem>());
+        if !is_ancestor && !is_overlay {
+            return None;
+        }
+        let entries = self.readdir(&norm, cwd).ok()?;
+        let nlink = entries
+            .iter()
+            .filter(|e| e.d_type == libc::DT_DIR)
+            .count()
+            .max(2);
+        Some(nlink as u32)
     }
 
     /// Construct a VFS from an iterator of `Mount`s.

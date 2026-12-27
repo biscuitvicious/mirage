@@ -344,6 +344,13 @@ fn get_links_override(
                 Links::Stop
             });
         }
+        name_to_handle_at => {
+            return Some(if args[4] & libc::AT_SYMLINK_FOLLOW as u64 != 0 {
+                Links::Follow
+            } else {
+                Links::Stop
+            });
+        }
         _ => {}
     }
 
@@ -394,6 +401,16 @@ fn handle_empty_path_at(
                     drop(vfs);
                     super::suppress(thread, syscall, Err(Errno::EROFS))?;
                 } else {
+                    if let Ok(r) = vfs.resolve(&cwd, Intent::Read, Links::Follow, &cwd) {
+                        let owner = syscall.args[2] as u32;
+                        let group = syscall.args[3] as u32;
+                        super::stat::record_virtual_owner_for_host_path(
+                            &vfs,
+                            &r.host_path,
+                            owner,
+                            group,
+                        );
+                    }
                     drop(vfs);
                     super::suppress(thread, syscall, Ok(0))?;
                 }
@@ -404,12 +421,34 @@ fn handle_empty_path_at(
                 if fd::enforce_fd_write_policy(thread, syscall, fd, Intent::Write)?.is_break() {
                     return Ok(());
                 }
-                let is_open = thread.env.files.lock().fd_paths.contains_key(&fd)
-                    || fs::symlink_metadata(format!("/proc/{}/fd/{}", thread.pid.as_raw(), fd))
-                        .is_ok();
+                let (is_tracked, copied_upper) = {
+                    let files = thread.env.files.lock();
+                    (
+                        files.fd_paths.contains_key(&fd),
+                        files.copied_up_host.get(&fd).cloned(),
+                    )
+                };
+                let proc_fd = PathBuf::from(format!("/proc/{}/fd/{}", thread.pid.as_raw(), fd));
+                let is_open = is_tracked || fs::symlink_metadata(&proc_fd).is_ok();
                 if !is_open {
                     super::suppress(thread, syscall, Err(Errno::EBADF))?;
                 } else {
+                    let owner = syscall.args[2] as u32;
+                    let group = syscall.args[3] as u32;
+                    let target_meta = copied_upper
+                        .as_deref()
+                        .and_then(|p| fs::symlink_metadata(p).ok())
+                        .or_else(|| fs::metadata(&proc_fd).ok());
+                    if let Some(m) = target_meta {
+                        use std::os::unix::fs::MetadataExt;
+                        let vfs = thread.vfs.lock();
+                        let guest_ino = vfs.get_guest_inode(m.dev(), m.ino());
+                        vfs.set_virtual_owner(
+                            guest_ino,
+                            (owner != u32::MAX).then_some(owner),
+                            (group != u32::MAX).then_some(group),
+                        );
+                    }
                     super::suppress(thread, syscall, Ok(0))?;
                 }
             }
@@ -1102,10 +1141,33 @@ fn auto_resolve_path_arg(
             if !resolved.is_virtual && fs::symlink_metadata(&resolved.host_path).is_err() {
                 // Let it proceed to kernel for ENOENT
             } else {
+                let (owner, group) = if syscall.nr == crate::registry::generated::Sysnr::fchownat {
+                    (syscall.args[2] as u32, syscall.args[3] as u32)
+                } else {
+                    (syscall.args[1] as u32, syscall.args[2] as u32)
+                };
+                if resolved.is_virtual {
+                    let guest_ino = vfs::VFS::virtual_dir_inode(&guest_path);
+                    thread.vfs.lock().set_virtual_owner(
+                        guest_ino,
+                        (owner != u32::MAX).then_some(owner),
+                        (group != u32::MAX).then_some(group),
+                    );
+                } else {
+                    let vfs = thread.vfs.lock();
+                    super::stat::record_virtual_owner_for_host_path(
+                        &vfs,
+                        &resolved.host_path,
+                        owner,
+                        group,
+                    );
+                }
                 debug!(
                     syscall = %syscall.nr,
                     ?guest_path,
-                    "Mocking ownership change in rootless mode"
+                    owner,
+                    group,
+                    "Recorded virtual ownership change in rootless mode"
                 );
                 let regs = thread.tracee.registers.load::<EntryStop>()?;
                 syscall.suppress(Ok(0), &regs)?;
@@ -1256,19 +1318,25 @@ fn synthesize_stat_data(
     }
     {
         let ino = vfs::VFS::virtual_dir_inode(guest_path);
-
-        let mode = if resolved_path.is_virtual {
-            if thread
-                .vfs
-                .lock()
-                .has_writable_mount_below(&PathBuf::from(guest_path))
-            {
-                0o40777u32
+        let cwd = thread.env.cwd();
+        let (base_uid, base_gid) = {
+            let id = thread.env.identity.lock();
+            (id.base_uid, id.base_gid)
+        };
+        let (mode, nlink, uid, gid) = {
+            let vfs = thread.vfs.lock();
+            let mode = if resolved_path.is_virtual {
+                if vfs.has_writable_mount_below(&PathBuf::from(guest_path)) {
+                    0o40777u32
+                } else {
+                    0o40555u32
+                }
             } else {
-                0o40555u32
-            }
-        } else {
-            0o40755u32
+                0o40755u32
+            };
+            let nlink = vfs.merged_dir_nlink(guest_path, &cwd).unwrap_or(2);
+            let (uid, gid) = vfs.effective_uid_gid(ino, 0, 0, base_uid, base_gid);
+            (mode, nlink, uid, gid)
         };
 
         let write_res = match def.args[stat_buf_ptr_arg_idx].kind {
@@ -1289,7 +1357,9 @@ fn synthesize_stat_data(
                 let stx = statx {
                     stx_mask: 0x07FF, // Basic stats
                     stx_blksize: 4096,
-                    stx_nlink: 2,
+                    stx_nlink: nlink,
+                    stx_uid: uid,
+                    stx_gid: gid,
                     stx_mode: mode as u16,
                     stx_ino: ino,
                     stx_size: 4096,
@@ -1317,8 +1387,10 @@ fn synthesize_stat_data(
                 let st = stat {
                     st_dev: 0, // Mocked
                     st_ino: ino,
-                    st_nlink: 2,
+                    st_nlink: nlink as _,
                     st_mode: mode,
+                    st_uid: uid,
+                    st_gid: gid,
                     st_size: 4096,
                     st_blksize: 4096,
                     st_blocks: 8,
@@ -1648,7 +1720,7 @@ mod tests {
 
     #[test]
     fn test_evaluate_access_permissions_dac_branches() {
-        use crate::tracer::process_env::VirtualIdentity;
+        use crate::tracer::process_env::{VirtualCapabilities, VirtualIdentity};
 
         let id = VirtualIdentity {
             uid: 1000,
@@ -1662,6 +1734,9 @@ mod tests {
             sgid: 0,
             fsgid: 0,
             groups: vec![2000],
+            caps: VirtualCapabilities::for_euid(0),
+            base_uid: 1000,
+            base_gid: 1000,
         };
 
         // F_OK always succeeds regardless of mode bits or RO.

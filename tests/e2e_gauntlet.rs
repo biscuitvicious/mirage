@@ -4205,30 +4205,44 @@ fn test_rlimit_virtualization(#[case] gauntlet: Gauntlet) -> Result<()> {
 
     // 7 is RLIMIT_NOFILE on both x86_64 and aarch64
     let nofile_res = "7";
+    let mut host_rl = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    assert_eq!(
+        unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut host_rl) },
+        0
+    );
+    let expected_initial = format!("rlimit: cur={}, max={}", host_rl.rlim_cur, host_rl.rlim_max);
 
-    // 1. Initial read should return infinity (default virtual limit)
-    // RLIM_INFINITY is !0u64 = 18446744073709551615
+    // 1. Initial read should match the real host RLIMIT_NOFILE (never fake RLIM_INFINITY).
     runner
         .scout(["rlimit", nofile_res])
         .ok()
-        .stdout(|o| o.contains("rlimit: cur=18446744073709551615, max=18446744073709551615"));
+        .stdout(|o| o.contains(&expected_initial));
 
-    // 2. Set new virtual limits and read them back in a SINGLE scout invocation.
-    // We also verify that prlimit64 returns the *old* limit when setting a new one.
+    // 2. Lower virtual limits within the host hard limit and read them back in a SINGLE scout
+    //    invocation, verifying prlimit64 returns the *old* limit.
+    let hard1 = 8192u64.min(host_rl.rlim_max);
+    let soft1 = 4096u64.min(hard1);
+    let hard2 = 2048u64.min(hard1);
+    let soft2 = 1024u64.min(hard2);
+    let expected_1 = format!("rlimit: cur={soft1}, max={hard1}");
+    let expected_2 = format!("rlimit: cur={soft2}, max={hard2}");
     runner
         .scout([
             "-r",
-            &format!("rlimit {} --new-soft 4096 --new-hard 8192", nofile_res),
+            &format!("rlimit {nofile_res} --new-soft {soft1} --new-hard {hard1}"),
             "-r",
-            &format!("rlimit {} --new-soft 1024 --new-hard 2048", nofile_res),
+            &format!("rlimit {nofile_res} --new-soft {soft2} --new-hard {hard2}"),
             "-r",
-            &format!("rlimit {}", nofile_res),
+            &format!("rlimit {nofile_res}"),
         ])
         .ok()
         .stdout(|o| {
-            o.contains("rlimit: cur=18446744073709551615, max=18446744073709551615") // Old values from 1st call
-                .contains("rlimit: cur=4096, max=8192") // Old values from 2nd call
-                .contains("rlimit: cur=1024, max=2048") // Current values from 3rd call
+            o.contains(&expected_initial) // Old values from 1st call
+                .contains(&expected_1) // Old values from 2nd call
+                .contains(&expected_2) // Current values from 3rd call
         });
 
     Ok(())
@@ -4240,12 +4254,25 @@ fn test_rlimit_virtualization(#[case] gauntlet: Gauntlet) -> Result<()> {
 fn test_rlimit_os_utilities(#[case] gauntlet: Gauntlet) -> Result<()> {
     let runner = gauntlet.runner();
 
-    // 1. Initial state check: Mirage defaults to unlimited.
-    // Shells typically print 'unlimited' for RLIM_INFINITY.
+    let mut host_rl = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    assert_eq!(
+        unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut host_rl) },
+        0
+    );
+    let expected_initial = if host_rl.rlim_cur == libc::RLIM_INFINITY {
+        "unlimited".to_string()
+    } else {
+        host_rl.rlim_cur.to_string()
+    };
+
+    // 1. Initial state check: Mirage seeds RLIMIT_NOFILE from the real host limit.
     runner
         .sh_ref("ulimit -n")
         .ok()
-        .stdout(|o| o.contains("unlimited"));
+        .stdout(|o| o.contains(&expected_initial));
 
     // 2. Basic modification and persistence in subshells.
     // We set the soft limit and verify it survives an exec to a child shell.
@@ -4255,9 +4282,9 @@ fn test_rlimit_os_utilities(#[case] gauntlet: Gauntlet) -> Result<()> {
         .stdout(|o| o.contains("1234"));
 
     // 3. Hard limit virtualization.
-    // -H specifies the hard limit.
+    // -H specifies the hard limit; lower soft limit first so cur <= max (Linux EINVAL rule).
     runner
-        .sh_ref("ulimit -H -n 5000 && ulimit -H -n")
+        .sh_ref("ulimit -S -n 5000 && ulimit -H -n 5000 && ulimit -H -n")
         .ok()
         .stdout(|o| o.contains("5000"));
 
@@ -4272,7 +4299,7 @@ fn test_rlimit_os_utilities(#[case] gauntlet: Gauntlet) -> Result<()> {
     // prlimit is not available on Alpine or Android — skip on those targets.
     if cfg!(not(target_os = "android")) && !runner.is_alpine() {
         runner
-            .sh_ref("ulimit -n 1024 && ulimit -H -n 2048 && prlimit --nofile --output SOFT,HARD --noheadings")
+            .sh_ref("ulimit -S -n 1024 && ulimit -H -n 2048 && prlimit --nofile --output SOFT,HARD --noheadings")
             .ok()
             .stdout(|o| o.contains("1024").contains("2048"));
     }

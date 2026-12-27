@@ -2424,7 +2424,7 @@ fn test_guest_buffer_efault_returns_errno_without_killing_guest(
                 )
             };
             expect_efault("prlimit64(bad new)", rc)?;
-            let new_lim = [initial[0].wrapping_add(1), initial[1]];
+            let new_lim = [initial[0].saturating_sub(1), initial[1]];
             let rc = unsafe {
                 libc::syscall(
                     libc::SYS_prlimit64,
@@ -11037,5 +11037,513 @@ fn test_execve_argv0_exec_perms_shebang_symlink_and_eloop(
         Ok(())
     });
     let _: () = probe(is_alpine, has_foreign_elf)?;
+    Ok(())
+}
+
+/// Seccomp BPF & seccomp-off parity for bypass syscalls (`io_uring_setup`,
+/// `landlock_*`, mount/ns syscalls, `open_by_handle_at`), `unshare` namespace
+/// blocking + `CLONE_FILES`/`CLONE_FS` detaching, `capget`/`capset`
+/// virtualization, and `getrlimit`/`setrlimit`/`prlimit64` fidelity.
+#[apply(gauntlet_test)]
+fn test_seccomp_bypass_blocks_unshare_caps_and_rlimits(#[case] gauntlet: Gauntlet) -> Result<()> {
+    if !gauntlet.is_library() {
+        return Ok(());
+    }
+
+    // 1. Virtual root run: checks bypass blocks, unshare, capget/capset, rlimits.
+    let root_mirage = case_mirage(&gauntlet).uid(0).gid(0);
+    let root_probe = register_guest_entrypoint!(
+        &root_mirage,
+        |_unused: ()| -> GuestResult<(), String> {
+            let mut failures: Vec<String> = Vec::new();
+            let last_err = || io::Error::last_os_error().raw_os_error().unwrap_or(0);
+
+            // A. Bypass syscalls blocked with ENOSYS (io_uring_setup=425,
+            // landlock_create_ruleset=444).
+            let rc = unsafe { libc::syscall(425, 1u32, std::ptr::null_mut::<libc::c_void>()) };
+            if rc != -1 || last_err() != libc::ENOSYS {
+                failures.push(format!(
+                    "io_uring_setup: expected (-1, ENOSYS), got ({rc}, {})",
+                    last_err()
+                ));
+            }
+            let rc = unsafe { libc::syscall(444, std::ptr::null::<libc::c_void>(), 0usize, 0u32) };
+            if rc != -1 || last_err() != libc::ENOSYS {
+                failures.push(format!(
+                    "landlock_create_ruleset: expected (-1, ENOSYS), got ({rc}, {})",
+                    last_err()
+                ));
+            }
+
+            // B. Mount/namespace/handle-open syscalls blocked with EPERM.
+            let rc = unsafe { libc::chroot(c"/".as_ptr()) };
+            if rc != -1 || last_err() != libc::EPERM {
+                failures.push(format!(
+                    "chroot: expected (-1, EPERM), got ({rc}, {})",
+                    last_err()
+                ));
+            }
+            let rc = unsafe { libc::syscall(libc::SYS_setns, -1i32, 0i32) };
+            if rc != -1 || last_err() != libc::EPERM {
+                failures.push(format!(
+                    "setns: expected (-1, EPERM), got ({rc}, {})",
+                    last_err()
+                ));
+            }
+            let rc = unsafe { libc::syscall(428, libc::AT_FDCWD, c"/".as_ptr(), 0u32) }; // open_tree
+            if rc != -1 || last_err() != libc::EPERM {
+                failures.push(format!(
+                    "open_tree: expected (-1, EPERM), got ({rc}, {})",
+                    last_err()
+                ));
+            }
+            let rc = unsafe {
+                libc::syscall(
+                    libc::SYS_open_by_handle_at,
+                    libc::AT_FDCWD,
+                    std::ptr::null::<libc::c_void>(),
+                    0i32,
+                )
+            };
+            if rc != -1 || last_err() != libc::EPERM {
+                failures.push(format!(
+                    "open_by_handle_at: expected (-1, EPERM), got ({rc}, {})",
+                    last_err()
+                ));
+            }
+
+            // C. unshare(CLONE_NEWUSER/CLONE_NEWNS) -> EPERM; unshare(CLONE_FILES|CLONE_FS)
+            // succeeds.
+            for (name, flag) in [
+                ("CLONE_NEWUSER", libc::CLONE_NEWUSER),
+                ("CLONE_NEWNS", libc::CLONE_NEWNS),
+            ] {
+                let rc = unsafe { libc::unshare(flag) };
+                if rc != -1 || last_err() != libc::EPERM {
+                    failures.push(format!(
+                        "unshare({name}): expected (-1, EPERM), got ({rc}, {})",
+                        last_err()
+                    ));
+                }
+            }
+            // Worker thread calls unshare(CLONE_FS) + chdir("/tmp"); main thread CWD must stay
+            // intact.
+            let orig_cwd =
+                std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("/"));
+            let unshare_res = std::thread::spawn(|| {
+                let rc = unsafe { libc::unshare(libc::CLONE_FS | libc::CLONE_FILES) };
+                if rc != 0 {
+                    return Err(format!(
+                        "unshare(CLONE_FS|CLONE_FILES) failed: {}",
+                        io::Error::last_os_error()
+                    ));
+                }
+                let _ = std::env::set_current_dir("/tmp");
+                Ok(())
+            })
+            .join()
+            .unwrap();
+            if let Err(e) = unshare_res {
+                failures.push(e);
+            }
+            let after_cwd =
+                std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("/"));
+            if after_cwd != orig_cwd {
+                failures.push(format!(
+                "unshare(CLONE_FS) leaked chdir to main thread: orig={orig_cwd:?}, after={after_cwd:?}"
+            ));
+            }
+
+            // D. capget / capset under virtual root (uid 0).
+            #[repr(C)]
+            struct CapHeader {
+                version: u32,
+                pid: i32,
+            }
+            #[repr(C)]
+            #[derive(Default, Clone, Copy)]
+            struct CapData {
+                effective: u32,
+                permitted: u32,
+                inheritable: u32,
+            }
+            const LINUX_CAP_V3: u32 = 0x2008_0522;
+            let mut hdr = CapHeader { version: 0, pid: 0 };
+            let rc = unsafe {
+                libc::syscall(
+                    libc::SYS_capget,
+                    &mut hdr as *mut CapHeader,
+                    std::ptr::null_mut::<CapData>(),
+                )
+            };
+            if rc != 0 || hdr.version != LINUX_CAP_V3 {
+                failures.push(format!(
+                    "capget version probe: expected (0, V3), got ({rc}, {:#x})",
+                    hdr.version
+                ));
+            }
+            let mut data = [CapData::default(); 2];
+            let rc = unsafe {
+                libc::syscall(
+                    libc::SYS_capget,
+                    &mut hdr as *mut CapHeader,
+                    data.as_mut_ptr(),
+                )
+            };
+            if rc != 0 || data[0].effective != u32::MAX || data[0].permitted != u32::MAX {
+                failures.push(format!(
+                    "capget root: expected full low-32 caps, got rc={rc} eff={:#x} perm={:#x}",
+                    data[0].effective, data[0].permitted
+                ));
+            }
+            // Drop CAP_CHOWN (bit 0) via capset and verify capget reflects it.
+            data[0].effective &= !1u32;
+            data[0].permitted &= !1u32;
+            let rc = unsafe {
+                libc::syscall(libc::SYS_capset, &mut hdr as *mut CapHeader, data.as_ptr())
+            };
+            if rc != 0 {
+                failures.push(format!("capset drop failed: rc={rc} err={}", last_err()));
+            } else {
+                let mut reread = [CapData::default(); 2];
+                let rc = unsafe {
+                    libc::syscall(
+                        libc::SYS_capget,
+                        &mut hdr as *mut CapHeader,
+                        reread.as_mut_ptr(),
+                    )
+                };
+                if rc != 0 || (reread[0].effective & 1) != 0 || (reread[0].permitted & 1) != 0 {
+                    failures.push(format!(
+                        "capget after capset drop did not reflect cleared bit 0: eff={:#x}",
+                        reread[0].effective
+                    ));
+                }
+                // Raising dropped bit back into permitted must fail EPERM.
+                reread[0].permitted |= 1;
+                let rc = unsafe {
+                    libc::syscall(
+                        libc::SYS_capset,
+                        &mut hdr as *mut CapHeader,
+                        reread.as_ptr(),
+                    )
+                };
+                if rc != -1 || last_err() != libc::EPERM {
+                    failures.push(format!(
+                    "capset re-raising dropped permitted bit: expected (-1, EPERM), got ({rc}, {})",
+                    last_err()
+                ));
+                }
+            }
+
+            // E. rlimits: seeded from real host (NOFILE != RLIM_INFINITY), validation,
+            // worker-thread prlimit64(getpid()).
+            let mut rl = libc::rlimit {
+                rlim_cur: 0,
+                rlim_max: 0,
+            };
+            let rc = unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut rl) };
+            if rc != 0 || rl.rlim_cur == libc::RLIM_INFINITY || rl.rlim_cur == 0 {
+                failures.push(format!(
+                "getrlimit(RLIMIT_NOFILE): expected real finite limit, got rc={rc} cur={} max={}",
+                rl.rlim_cur, rl.rlim_max
+            ));
+            }
+            // Invalid resource -> EINVAL.
+            let rc =
+                unsafe { libc::syscall(libc::SYS_getrlimit, 99i32, &mut rl as *mut libc::rlimit) };
+            if rc != -1 || last_err() != libc::EINVAL {
+                failures.push(format!(
+                    "getrlimit(99): expected (-1, EINVAL), got ({rc}, {})",
+                    last_err()
+                ));
+            }
+            // cur > max -> EINVAL.
+            let bad_rl = libc::rlimit {
+                rlim_cur: 2048,
+                rlim_max: 1024,
+            };
+            let rc = unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &bad_rl) };
+            if rc != -1 || last_err() != libc::EINVAL {
+                failures.push(format!(
+                    "setrlimit(cur>max): expected (-1, EINVAL), got ({rc}, {})",
+                    last_err()
+                ));
+            }
+            // prlimit64: pid < 0 -> EINVAL, nonexistent pid -> ESRCH, worker thread prlimit64(tgid)
+            // -> Ok(0).
+            let rc = unsafe {
+                libc::syscall(
+                    libc::SYS_prlimit64,
+                    -5i32,
+                    libc::RLIMIT_NOFILE,
+                    std::ptr::null::<libc::rlimit>(),
+                    &mut rl as *mut libc::rlimit,
+                )
+            };
+            if rc != -1 || last_err() != libc::EINVAL {
+                failures.push(format!(
+                    "prlimit64(-5): expected (-1, EINVAL), got ({rc}, {})",
+                    last_err()
+                ));
+            }
+            let rc = unsafe {
+                libc::syscall(
+                    libc::SYS_prlimit64,
+                    1_999_999i32,
+                    libc::RLIMIT_NOFILE,
+                    std::ptr::null::<libc::rlimit>(),
+                    &mut rl as *mut libc::rlimit,
+                )
+            };
+            if rc != -1 || last_err() != libc::ESRCH {
+                failures.push(format!(
+                    "prlimit64(nonexistent): expected (-1, ESRCH), got ({rc}, {})",
+                    last_err()
+                ));
+            }
+            let tgid = unsafe { libc::getpid() };
+            let worker_ok = std::thread::spawn(move || {
+                let mut wrl = libc::rlimit {
+                    rlim_cur: 0,
+                    rlim_max: 0,
+                };
+                let rc = unsafe {
+                    libc::syscall(
+                        libc::SYS_prlimit64,
+                        tgid,
+                        libc::RLIMIT_NOFILE,
+                        std::ptr::null::<libc::rlimit>(),
+                        &mut wrl as *mut libc::rlimit,
+                    )
+                };
+                (rc, io::Error::last_os_error().raw_os_error().unwrap_or(0))
+            })
+            .join()
+            .unwrap();
+            if worker_ok.0 != 0 {
+                failures.push(format!(
+                    "worker prlimit64(tgid): expected 0, got {worker_ok:?}"
+                ));
+            }
+
+            if !failures.is_empty() {
+                return Err(failures.join("\n"));
+            }
+            Ok(())
+        }
+    );
+    let _: () = root_probe(())?;
+
+    // 2. Unprivileged run: raising hard rlimit max must fail EPERM.
+    let unpriv_mirage = case_mirage(&gauntlet).uid(1000).gid(1000);
+    let unpriv_probe =
+        register_guest_entrypoint!(&unpriv_mirage, |_unused: ()| -> GuestResult<(), String> {
+            let mut rl = libc::rlimit {
+                rlim_cur: 0,
+                rlim_max: 0,
+            };
+            assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut rl) }, 0);
+            let raised = libc::rlimit {
+                rlim_cur: rl.rlim_cur,
+                rlim_max: rl.rlim_max.saturating_add(1),
+            };
+            let rc = unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &raised) };
+            let err = io::Error::last_os_error().raw_os_error().unwrap_or(0);
+            if rc != -1 || err != libc::EPERM {
+                return Err(format!(
+                    "unprivileged setrlimit raising max: expected (-1, EPERM), got ({rc}, {err})"
+                ));
+            }
+            Ok(())
+        });
+    let _: () = unpriv_probe(())?;
+
+    Ok(())
+}
+
+/// Virtual ownership (`chown`/`fchown`/`lchown`/`fchownat` + host-to-virtual
+/// UID/GID mapping under `--uid`/`--gid`), virtual `S_ISUID`/`S_ISGID` mode
+/// bits, and accurate merged-directory `st_nlink` across `stat`/`lstat`/
+/// `fstat`/`newfstatat`/`statx`.
+#[apply(gauntlet_test)]
+fn test_virtual_chown_suid_and_merged_dir_nlink(#[case] gauntlet: Gauntlet) -> Result<()> {
+    if !gauntlet.is_library() {
+        return Ok(());
+    }
+
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    let tmp = tempfile::tempdir()?;
+    let lower = tmp.path().join("lower");
+    let upper = tmp.path().join("upper");
+    let work = tmp.path().join("work");
+    let sub_mnt = tmp.path().join("sub_mnt");
+    let virt_child_a = tmp.path().join("virt_a");
+    let virt_child_b = tmp.path().join("virt_b");
+    fs::create_dir_all(lower.join("dir_lo"))?;
+    fs::create_dir_all(lower.join("dir_lo_rm"))?;
+    fs::write(lower.join("base.txt"), "hello")?;
+    fs::create_dir_all(&upper)?;
+    fs::create_dir_all(&work)?;
+    fs::create_dir_all(&sub_mnt)?;
+    fs::create_dir_all(&virt_child_a)?;
+    fs::create_dir_all(&virt_child_b)?;
+
+    let mut mounts = gauntlet.mounts.clone();
+    mounts.push(mirage::Mount::Overlay {
+        mount_point: std::path::PathBuf::from("/ovl_s21"),
+        layers: vec![
+            mirage::tracer::vfs::OverlayLayer::Lower { path: lower },
+            mirage::tracer::vfs::OverlayLayer::Upper {
+                path: upper,
+                work: Some(work),
+            },
+        ],
+    });
+    mounts.push(mirage::Mount::Bind {
+        mount_point: std::path::PathBuf::from("/ovl_s21/dir_mnt"),
+        host: sub_mnt,
+        mode: Some(AccessMode::ReadOnly),
+    });
+    mounts.push(mirage::Mount::Bind {
+        mount_point: std::path::PathBuf::from("/virt_s21/child_a"),
+        host: virt_child_a,
+        mode: Some(AccessMode::ReadOnly),
+    });
+    mounts.push(mirage::Mount::Bind {
+        mount_point: std::path::PathBuf::from("/virt_s21/child_b"),
+        host: virt_child_b,
+        mode: Some(AccessMode::ReadOnly),
+    });
+    let gauntlet = gauntlet.with_mounts(mounts);
+
+    let mirage = case_mirage(&gauntlet).uid(0).gid(0);
+    let probe = register_guest_entrypoint!(&mirage, |_unused: ()| -> GuestResult<(), String> {
+        let mut failures: Vec<String> = Vec::new();
+
+        // 1. Under --uid 0 --gid 0, host-owned file maps to uid=0, gid=0.
+        let base_meta = fs::metadata("/ovl_s21/base.txt").map_err(|e| e.to_string())?;
+        if base_meta.uid() != 0 || base_meta.gid() != 0 {
+            failures.push(format!(
+                "default virtual root stat: expected (0, 0), got ({}, {})",
+                base_meta.uid(),
+                base_meta.gid()
+            ));
+        }
+
+        // 2. chown round-trips through stat, fstat, statx, and survives rename.
+        fs::write("/ovl_s21/owned.txt", "data").map_err(|e| e.to_string())?;
+        let rc = unsafe { libc::chown(c"/ovl_s21/owned.txt".as_ptr(), 1234, 5678) };
+        if rc != 0 {
+            failures.push(format!("chown failed: {}", io::Error::last_os_error()));
+        }
+        let m = fs::metadata("/ovl_s21/owned.txt").map_err(|e| e.to_string())?;
+        if m.uid() != 1234 || m.gid() != 5678 {
+            failures.push(format!(
+                "stat after chown: expected (1234, 5678), got ({}, {})",
+                m.uid(),
+                m.gid()
+            ));
+        }
+        fs::rename("/ovl_s21/owned.txt", "/ovl_s21/owned_moved.txt").map_err(|e| e.to_string())?;
+        let m2 = fs::metadata("/ovl_s21/owned_moved.txt").map_err(|e| e.to_string())?;
+        if m2.uid() != 1234 || m2.gid() != 5678 {
+            failures.push(format!(
+                "stat after rename: expected (1234, 5678), got ({}, {})",
+                m2.uid(),
+                m2.gid()
+            ));
+        }
+
+        // 3. fchown updates fstat and statx.
+        let f = fs::File::open("/ovl_s21/owned_moved.txt").map_err(|e| e.to_string())?;
+        use std::os::fd::AsRawFd;
+        let rc = unsafe { libc::fchown(f.as_raw_fd(), 2345, 6789) };
+        if rc != 0 {
+            failures.push(format!("fchown failed: {}", io::Error::last_os_error()));
+        }
+        let fm = f.metadata().map_err(|e| e.to_string())?;
+        if fm.uid() != 2345 || fm.gid() != 6789 {
+            failures.push(format!(
+                "fstat after fchown: expected (2345, 6789), got ({}, {})",
+                fm.uid(),
+                fm.gid()
+            ));
+        }
+        let mut stx: mirage::registry::ffi::statx = Default::default();
+        let rc = unsafe {
+            libc::syscall(
+                libc::SYS_statx,
+                libc::AT_FDCWD,
+                c"/ovl_s21/owned_moved.txt".as_ptr(),
+                0i32,
+                0x07FFu32,
+                &mut stx as *mut mirage::registry::ffi::statx,
+            )
+        };
+        if rc != 0 || stx.stx_uid != 2345 || stx.stx_gid != 6789 {
+            failures.push(format!(
+                "statx after fchown: expected (2345, 6789), got rc={rc} ({}, {})",
+                stx.stx_uid, stx.stx_gid
+            ));
+        }
+
+        // 4. S_ISUID / S_ISGID preserved via chmod.
+        fs::write("/ovl_s21/suid_bin", "x").map_err(|e| e.to_string())?;
+        fs::set_permissions("/ovl_s21/suid_bin", fs::Permissions::from_mode(0o6755))
+            .map_err(|e| e.to_string())?;
+        let sm = fs::metadata("/ovl_s21/suid_bin").map_err(|e| e.to_string())?;
+        if (sm.mode() & 0o6000) != 0o6000 {
+            failures.push(format!(
+                "stat after chmod(0o6755): expected S_ISUID|S_ISGID, got mode={:#o}",
+                sm.mode()
+            ));
+        }
+
+        // 5. Merged overlay dir st_nlink: lower(dir_lo, dir_lo_rm) + upper(dir_up) + mount(dir_mnt)
+        //    - rmdir(dir_lo_rm) = 2 + 3 = 5!
+        fs::create_dir("/ovl_s21/dir_up").map_err(|e| e.to_string())?;
+        fs::remove_dir("/ovl_s21/dir_lo_rm").map_err(|e| e.to_string())?;
+        let ovl_meta = fs::metadata("/ovl_s21").map_err(|e| e.to_string())?;
+        if ovl_meta.nlink() != 5 {
+            failures.push(format!(
+                "merged overlay dir st_nlink: expected 5 (2 + dir_lo + dir_up + dir_mnt), got {}",
+                ovl_meta.nlink()
+            ));
+        }
+        let mut stx_dir: mirage::registry::ffi::statx = Default::default();
+        let rc = unsafe {
+            libc::syscall(
+                libc::SYS_statx,
+                libc::AT_FDCWD,
+                c"/ovl_s21".as_ptr(),
+                0i32,
+                0x07FFu32,
+                &mut stx_dir as *mut mirage::registry::ffi::statx,
+            )
+        };
+        if rc != 0 || stx_dir.stx_nlink != 5 {
+            failures.push(format!(
+                "merged overlay dir statx stx_nlink: expected 5, got rc={rc} nlink={}",
+                stx_dir.stx_nlink
+            ));
+        }
+
+        // 6. Virtual ancestor /virt_s21 with 2 child mounts has st_nlink == 4 (2 + 2).
+        let virt_meta = fs::metadata("/virt_s21").map_err(|e| e.to_string())?;
+        if virt_meta.nlink() != 4 {
+            failures.push(format!(
+                "virtual ancestor /virt_s21 st_nlink: expected 4, got {}",
+                virt_meta.nlink()
+            ));
+        }
+
+        if !failures.is_empty() {
+            return Err(failures.join("\n"));
+        }
+        Ok(())
+    });
+    let _: () = probe(())?;
     Ok(())
 }

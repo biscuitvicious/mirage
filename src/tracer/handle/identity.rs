@@ -22,7 +22,7 @@ use crate::{
 };
 
 use crate::tracer::{
-    process_env::UtsField,
+    process_env::{FULL_LINUX_CAPS, UtsField, VirtualCapabilities},
     thread::TracedThread,
     work_state::{CurrentSyscall, PendingProcUtsOpen},
 };
@@ -304,6 +304,16 @@ pub fn setfsgid_entry(thread: &mut TracedThread, syscall: &mut CurrentSyscall) -
     suppress_entry(thread, syscall, Ok(old_fsgid as u64))
 }
 
+fn sync_caps_on_uid_change(id: &mut crate::tracer::process_env::VirtualIdentity, prev_euid: u32) {
+    if id.ruid != 0 && id.euid != 0 && id.suid != 0 {
+        id.caps = VirtualCapabilities::default();
+    } else if prev_euid == 0 && id.euid != 0 {
+        id.caps.effective = 0;
+    } else if prev_euid != 0 && id.euid == 0 {
+        id.caps.effective = id.caps.permitted;
+    }
+}
+
 /// Intercept setuid and update the virtual user identity.
 pub fn setuid_entry(thread: &mut TracedThread, syscall: &mut CurrentSyscall) -> Result<()> {
     let new_uid = syscall.args[0] as u32;
@@ -312,6 +322,7 @@ pub fn setuid_entry(thread: &mut TracedThread, syscall: &mut CurrentSyscall) -> 
     }
 
     let mut id = thread.env.identity.lock();
+    let prev_euid = id.euid;
 
     let success = if id.euid == 0 {
         // Privileged (simulated via virtual euid == 0): change real, effective,
@@ -330,6 +341,9 @@ pub fn setuid_entry(thread: &mut TracedThread, syscall: &mut CurrentSyscall) -> 
     } else {
         false
     };
+    if success {
+        sync_caps_on_uid_change(&mut id, prev_euid);
+    }
     drop(id);
 
     if success {
@@ -668,6 +682,7 @@ pub fn setresuid_entry(thread: &mut TracedThread, syscall: &mut CurrentSyscall) 
 
     let regs = thread.tracee.registers.load::<EntryStop>()?;
     if success {
+        let prev_euid = id.euid;
         if ruid_arg != -1 {
             id.ruid = ruid_arg as u32;
             id.uid = ruid_arg as u32;
@@ -679,6 +694,7 @@ pub fn setresuid_entry(thread: &mut TracedThread, syscall: &mut CurrentSyscall) 
             id.suid = suid_arg as u32;
         }
         id.fsuid = id.euid;
+        sync_caps_on_uid_change(&mut id, prev_euid);
         syscall.suppress(Ok(0), &regs)?;
         trace!(ruid_arg, euid_arg, suid_arg, "Accepted virtual setresuid");
     } else {
@@ -770,6 +786,7 @@ pub fn setreuid_entry(thread: &mut TracedThread, syscall: &mut CurrentSyscall) -
     let regs = thread.tracee.registers.load::<EntryStop>()?;
     if success {
         let prev_ruid = id.ruid;
+        let prev_euid = id.euid;
         let mut changed_ruid = false;
 
         if ruid_arg != -1 {
@@ -788,6 +805,7 @@ pub fn setreuid_entry(thread: &mut TracedThread, syscall: &mut CurrentSyscall) -
             id.suid = id.euid;
         }
         id.fsuid = id.euid;
+        sync_caps_on_uid_change(&mut id, prev_euid);
 
         syscall.suppress(Ok(0), &regs)?;
         trace!(ruid_arg, euid_arg, "Accepted virtual setreuid");
@@ -851,4 +869,251 @@ pub fn setregid_entry(thread: &mut TracedThread, syscall: &mut CurrentSyscall) -
         trace!(rgid_arg, egid_arg, "Rejected virtual setregid (EPERM)");
     }
     Ok(())
+}
+
+// --- Linux capabilities virtualization (capget / capset) ---
+
+const LINUX_CAPABILITY_VERSION_1: u32 = 0x1998_0330;
+const LINUX_CAPABILITY_VERSION_2: u32 = 0x2007_1026;
+const LINUX_CAPABILITY_VERSION_3: u32 = 0x2008_0522;
+
+fn cap_u32s_for_version(version: u32) -> Option<usize> {
+    match version {
+        LINUX_CAPABILITY_VERSION_1 => Some(1),
+        LINUX_CAPABILITY_VERSION_2 | LINUX_CAPABILITY_VERSION_3 => Some(2),
+        _ => None,
+    }
+}
+
+/// Virtualizes `capget(hdrp, datap)` against `VirtualIdentity::caps`.
+///
+/// Mirrors Linux `kernel/capability.c`:
+/// - Unrecognized `hdrp->version` writes `_LINUX_CAPABILITY_VERSION_3` back to `hdrp->version` and
+///   returns `0` if `datap == NULL` (version probe) or `-EINVAL` otherwise.
+/// - `datap == NULL` with a valid version returns `0`.
+/// - `pid < 0` returns `-EINVAL`.
+/// - `pid == 0`, `pid == thread.pid`, or `pid == thread.tgid` fills `datap` from the process's
+///   `VirtualCapabilities`.
+pub fn capget_entry(thread: &mut TracedThread, syscall: &mut CurrentSyscall) -> Result<()> {
+    let hdr_ptr = syscall.args[0];
+    let data_ptr = syscall.args[1];
+
+    if hdr_ptr == 0 {
+        return suppress_entry(thread, syscall, Err(Errno::EFAULT));
+    }
+
+    let Some(hdr_bytes) = super::try_guest_entry(thread, syscall, |mem| {
+        let mut buf = [0u8; 8];
+        mem.read_exact_into(hdr_ptr, &mut buf)?;
+        Ok(buf)
+    })?
+    else {
+        return Ok(());
+    };
+
+    let version = u32::from_ne_bytes(hdr_bytes[0..4].try_into().unwrap());
+    let pid = i32::from_ne_bytes(hdr_bytes[4..8].try_into().unwrap());
+
+    let Some(tocopy) = cap_u32s_for_version(version) else {
+        // Legacy / version-probe protocol: inform caller of V3.
+        if super::try_guest_entry(thread, syscall, |mem| {
+            mem.write_bytes(hdr_ptr, &LINUX_CAPABILITY_VERSION_3.to_ne_bytes())
+        })?
+        .is_none()
+        {
+            return Ok(());
+        }
+        let res = if data_ptr == 0 {
+            Ok(0)
+        } else {
+            Err(Errno::EINVAL)
+        };
+        return suppress_entry(thread, syscall, res);
+    };
+
+    if data_ptr == 0 {
+        return suppress_entry(thread, syscall, Ok(0));
+    }
+    if pid < 0 {
+        return suppress_entry(thread, syscall, Err(Errno::EINVAL));
+    }
+
+    if pid != 0 && pid != thread.pid.as_raw() && pid != thread.tgid {
+        // Non-self PID: return ESRCH if nonexistent, otherwise let kernel
+        // answer read-only query.
+        if !Path::new(&format!("/proc/{pid}")).exists() {
+            return suppress_entry(thread, syscall, Err(Errno::ESRCH));
+        }
+        return Ok(());
+    }
+
+    let caps = thread.env.identity.lock().caps;
+    let mut out = [0u8; 24];
+    let write_word = |dst: &mut [u8], val: u32| dst.copy_from_slice(&val.to_ne_bytes());
+    write_word(&mut out[0..4], caps.effective as u32);
+    write_word(&mut out[4..8], caps.permitted as u32);
+    write_word(&mut out[8..12], caps.inheritable as u32);
+    if tocopy == 2 {
+        write_word(&mut out[12..16], (caps.effective >> 32) as u32);
+        write_word(&mut out[16..20], (caps.permitted >> 32) as u32);
+        write_word(&mut out[20..24], (caps.inheritable >> 32) as u32);
+    }
+
+    let byte_len = tocopy * 12;
+    if super::try_guest_entry(thread, syscall, |mem| {
+        mem.write_bytes(data_ptr, &out[..byte_len])
+    })?
+    .is_none()
+    {
+        return Ok(());
+    }
+
+    trace!(?caps, "Injected virtual capget");
+    suppress_entry(thread, syscall, Ok(0))
+}
+
+/// Virtualizes `capset(hdrp, datap)` against `VirtualIdentity::caps`.
+pub fn capset_entry(thread: &mut TracedThread, syscall: &mut CurrentSyscall) -> Result<()> {
+    let hdr_ptr = syscall.args[0];
+    let data_ptr = syscall.args[1];
+
+    if hdr_ptr == 0 || data_ptr == 0 {
+        return suppress_entry(thread, syscall, Err(Errno::EFAULT));
+    }
+
+    let Some(hdr_bytes) = super::try_guest_entry(thread, syscall, |mem| {
+        let mut buf = [0u8; 8];
+        mem.read_exact_into(hdr_ptr, &mut buf)?;
+        Ok(buf)
+    })?
+    else {
+        return Ok(());
+    };
+
+    let version = u32::from_ne_bytes(hdr_bytes[0..4].try_into().unwrap());
+    let pid = i32::from_ne_bytes(hdr_bytes[4..8].try_into().unwrap());
+
+    let Some(tocopy) = cap_u32s_for_version(version) else {
+        if super::try_guest_entry(thread, syscall, |mem| {
+            mem.write_bytes(hdr_ptr, &LINUX_CAPABILITY_VERSION_3.to_ne_bytes())
+        })?
+        .is_none()
+        {
+            return Ok(());
+        }
+        return suppress_entry(thread, syscall, Err(Errno::EINVAL));
+    };
+
+    if pid != 0 && pid != thread.pid.as_raw() {
+        return suppress_entry(thread, syscall, Err(Errno::EPERM));
+    }
+
+    let byte_len = tocopy * 12;
+    let Some(raw) = super::try_guest_entry(thread, syscall, |mem| {
+        let mut buf = [0u8; 24];
+        mem.read_exact_into(data_ptr, &mut buf[..byte_len])?;
+        Ok(buf)
+    })?
+    else {
+        return Ok(());
+    };
+
+    let read_u32 = |s: &[u8]| u32::from_ne_bytes(s.try_into().unwrap()) as u64;
+    let mut eff = read_u32(&raw[0..4]);
+    let mut perm = read_u32(&raw[4..8]);
+    let mut inh = read_u32(&raw[8..12]);
+    if tocopy == 2 {
+        eff |= read_u32(&raw[12..16]) << 32;
+        perm |= read_u32(&raw[16..20]) << 32;
+        inh |= read_u32(&raw[20..24]) << 32;
+    }
+
+    eff &= FULL_LINUX_CAPS;
+    perm &= FULL_LINUX_CAPS;
+    inh &= FULL_LINUX_CAPS;
+
+    let mut id = thread.env.identity.lock();
+    let old = id.caps;
+
+    // Linux `cap_capset`:
+    // - new permitted must be a subset of old permitted
+    // - new effective must be a subset of new permitted
+    // - new inheritable must be a subset of (old inheritable | old permitted)
+    if (perm & !old.permitted) != 0
+        || (eff & !perm) != 0
+        || (inh & !(old.inheritable | old.permitted)) != 0
+    {
+        drop(id);
+        return suppress_entry(thread, syscall, Err(Errno::EPERM));
+    }
+
+    id.caps = VirtualCapabilities {
+        effective: eff,
+        permitted: perm,
+        inheritable: inh,
+    };
+    drop(id);
+
+    trace!(eff, perm, inh, "Accepted virtual capset");
+    suppress_entry(thread, syscall, Ok(0))
+}
+
+// --- unshare(2) namespace blocking + CLONE_FILES / CLONE_FS detaching ---
+
+// Linux kernel ABI `CLONE_NEW*` namespace flags (defined explicitly so Android
+// Bionic builds do not depend on missing libc bindings like `CLONE_NEWCGROUP`).
+const UNSHARE_BLOCKED_NS_FLAGS: u64 = 0x0002_0000 // CLONE_NEWNS
+    | 0x1000_0000 // CLONE_NEWUSER
+    | 0x0400_0000 // CLONE_NEWUTS
+    | 0x0800_0000 // CLONE_NEWIPC
+    | 0x2000_0000 // CLONE_NEWPID
+    | 0x4000_0000 // CLONE_NEWNET
+    | 0x0200_0000 // CLONE_NEWCGROUP
+    | 0x0000_0080; // CLONE_NEWTIME
+
+/// Intercepts `unshare(flags)`: rejects namespace creation (`CLONE_NEWNS`,
+/// `CLONE_NEWUSER`, etc.) with `EPERM`, while letting `CLONE_FILES`/`CLONE_FS`
+/// proceed to the kernel so `unshare_exit` can detach the corresponding
+/// `Shared` tables on success.
+pub fn unshare_entry(thread: &mut TracedThread, syscall: &mut CurrentSyscall) -> Result<()> {
+    let flags = syscall.args[0];
+    if (flags & UNSHARE_BLOCKED_NS_FLAGS) != 0 {
+        debug!(flags, "Rejecting unshare namespace creation with EPERM");
+        return suppress_entry(thread, syscall, Err(Errno::EPERM));
+    }
+    Ok(())
+}
+
+/// Applies `CLONE_FILES` and `CLONE_FS` table unsharing on a successful
+/// `unshare(2)` exit.
+pub fn unshare_exit(thread: &mut TracedThread, syscall: &CurrentSyscall) {
+    if syscall.result != Ok(0) {
+        return;
+    }
+    let flags = syscall.args[0];
+    if (flags & libc::CLONE_FILES as u64) != 0 {
+        thread.env.unshare_files();
+        debug!("Unshared FdTable after unshare(CLONE_FILES)");
+    }
+    if (flags & libc::CLONE_FS as u64) != 0 {
+        thread.env.unshare_fs();
+        debug!("Unshared FsState after unshare(CLONE_FS)");
+    }
+}
+
+/// Tracks the newly duplicated `O_CLOEXEC` FD returned by `pidfd_getfd(2)`.
+pub fn pidfd_getfd_exit(thread: &mut TracedThread, syscall: &CurrentSyscall) {
+    let Ok(new_fd) = syscall.result else {
+        return;
+    };
+    let mut files = thread.env.files.lock();
+    files.set_cloexec(new_fd, true);
+    let proc_link = format!("/proc/{}/fd/{}", thread.pid.as_raw(), new_fd);
+    if let Ok(target) = std::fs::read_link(&proc_link)
+        && target.is_absolute()
+        && target.exists()
+    {
+        let guest_path = crate::tracer::vfs::mask_host_path(&thread.vfs.lock(), &target);
+        files.fd_paths.insert(new_fd, guest_path);
+    }
 }

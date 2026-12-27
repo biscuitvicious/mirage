@@ -1,4 +1,9 @@
-use std::{mem, ops::ControlFlow};
+use std::{
+    fs, mem,
+    ops::ControlFlow,
+    os::unix::fs::MetadataExt,
+    path::{Path, PathBuf},
+};
 
 use anyhow::Result;
 use nix::errno::Errno;
@@ -16,7 +21,13 @@ use crate::{
 
 const ST_RDONLY: i64 = 0x0001;
 const ST_VALID: i64 = 0x0020;
+const STATX_MODE: u32 = 0x0000_0002;
+const STATX_NLINK: u32 = 0x0000_0004;
+const STATX_UID: u32 = 0x0000_0008;
+const STATX_GID: u32 = 0x0000_0010;
 const STATX_INO: u32 = 0x0000_0100;
+const S_IFMT_U32: u32 = 0o170000;
+const S_IFDIR_U32: u32 = 0o040000;
 
 /// Encodes `(major, minor)` using Linux's `st_dev` (`makedev`) bit layout so
 /// `statx` `(stx_dev_major, stx_dev_minor)` matches `stat.st_dev` across
@@ -73,11 +84,22 @@ pub fn fstat_synthetic_entry(
         return Ok(ControlFlow::Break(()));
     }
 
+    let cwd = thread.env.cwd();
+    let (base_uid, base_gid) = {
+        let id = thread.env.identity.lock();
+        (id.base_uid, id.base_gid)
+    };
     let ino = VFS::virtual_dir_inode(&virtual_path);
-    let mode = if thread.vfs.lock().has_writable_mount_below(&virtual_path) {
-        0o40777u32
-    } else {
-        0o40555u32
+    let (mode, nlink, uid, gid) = {
+        let vfs = thread.vfs.lock();
+        let mode = if vfs.has_writable_mount_below(&virtual_path) {
+            0o40777u32
+        } else {
+            0o40555u32
+        };
+        let nlink = vfs.merged_dir_nlink(&virtual_path, &cwd).unwrap_or(2);
+        let (uid, gid) = vfs.effective_uid_gid(ino, 0, 0, base_uid, base_gid);
+        (mode, nlink, uid, gid)
     };
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -85,8 +107,10 @@ pub fn fstat_synthetic_entry(
 
     let st = stat {
         st_ino: ino,
-        st_nlink: 2,
+        st_nlink: nlink as _,
         st_mode: mode,
+        st_uid: uid,
+        st_gid: gid,
         st_size: 4096,
         st_blksize: 4096,
         st_blocks: 8,
@@ -223,6 +247,67 @@ pub fn statfs_flags_rewrite_exit(thread: &mut TracedThread, syscall: &CurrentSys
     }
 }
 
+/// Records virtual `S_ISUID`/`S_ISGID` mode bits on a successful `chmod`/
+/// `fchmod`/`fchmodat`/`fchmodat2` so rootless filesystems stripping special
+/// bits still round-trip through `stat`/`statx`.
+pub fn chmod_record_exit(thread: &mut TracedThread, syscall: &CurrentSyscall) {
+    let Ok(0) = syscall.result else {
+        return;
+    };
+    let mode = match syscall.nr {
+        chmod | fchmod => syscall.args[1] as u32,
+        fchmodat | fchmodat2 => syscall.args[2] as u32,
+        _ => return,
+    };
+
+    let meta = if let Some(rw) = syscall.tracked.path_rewrites.first() {
+        fs::symlink_metadata(&rw.host_path).ok()
+    } else if syscall.nr == fchmod || syscall.nr == fchmodat2 {
+        let fd = syscall.args[0];
+        let copied = thread.env.files.lock().copied_up_host.get(&fd).cloned();
+        if let Some(p) = copied {
+            fs::symlink_metadata(&p).ok()
+        } else {
+            fs::metadata(format!("/proc/{}/fd/{}", thread.pid.as_raw(), fd)).ok()
+        }
+    } else {
+        None
+    };
+
+    if let Some(m) = meta {
+        let vfs = thread.vfs.lock();
+        let guest_ino = vfs.get_guest_inode(m.dev(), m.ino());
+        vfs.set_virtual_special_mode(guest_ino, mode);
+    }
+}
+
+fn stat_target_guest_path(thread: &TracedThread, syscall: &CurrentSyscall) -> Option<PathBuf> {
+    if let Some(rw) = syscall.tracked.path_rewrites.first() {
+        return Some(rw.resolved_guest_path.clone());
+    }
+    if syscall.nr == fstat {
+        let fd = syscall.args[0];
+        return thread.env.files.lock().fd_paths.get(&fd).cloned();
+    }
+    if (syscall.nr == newfstatat && (syscall.args[3] & libc::AT_EMPTY_PATH as u64) != 0)
+        || (syscall.nr == statx && (syscall.args[2] & libc::AT_EMPTY_PATH as u64) != 0)
+    {
+        let raw_fd = syscall.args[0] as i32;
+        if raw_fd == libc::AT_FDCWD {
+            return Some(thread.env.cwd());
+        } else if raw_fd >= 0 {
+            return thread
+                .env
+                .files
+                .lock()
+                .fd_paths
+                .get(&(raw_fd as u64))
+                .cloned();
+        }
+    }
+    None
+}
+
 pub fn inode_rewrite_exit(thread: &mut TracedThread, syscall: &CurrentSyscall) {
     let (is_stat, fstatat_nr) = (
         syscall.nr == stat
@@ -238,8 +323,8 @@ pub fn inode_rewrite_exit(thread: &mut TracedThread, syscall: &CurrentSyscall) {
         } else {
             syscall.args[1]
         };
-        if let Err(e) = stat_exit(thread, buf_ptr) {
-            warn!(?e, "stat inode rewrite failed");
+        if let Err(e) = stat_exit(thread, syscall, buf_ptr) {
+            warn!(?e, "stat metadata rewrite failed");
         }
     }
 
@@ -247,42 +332,114 @@ pub fn inode_rewrite_exit(thread: &mut TracedThread, syscall: &CurrentSyscall) {
         && let Ok(0) = syscall.result
     {
         let buf_ptr = syscall.args[4];
-        if let Err(e) = statx_exit(thread, buf_ptr) {
-            warn!(?e, "statx inode rewrite failed");
+        if let Err(e) = statx_exit(thread, syscall, buf_ptr) {
+            warn!(?e, "statx metadata rewrite failed");
         }
     }
 }
 
-fn stat_exit(thread: &mut TracedThread, buf_ptr: u64) -> nix::Result<()> {
+fn read_u32_mem(thread: &TracedThread, addr: u64) -> nix::Result<u32> {
+    let mut buf = [0u8; 4];
+    thread.tracee.memory.read_exact_into(addr, &mut buf)?;
+    Ok(u32::from_ne_bytes(buf))
+}
+
+fn read_u16_mem(thread: &TracedThread, addr: u64) -> nix::Result<u16> {
+    let mut buf = [0u8; 2];
+    thread.tracee.memory.read_exact_into(addr, &mut buf)?;
+    Ok(u16::from_ne_bytes(buf))
+}
+
+fn stat_exit(thread: &mut TracedThread, syscall: &CurrentSyscall, buf_ptr: u64) -> nix::Result<()> {
     let dev_offset = mem::offset_of!(stat, st_dev) as u64;
     let ino_offset = mem::offset_of!(stat, st_ino) as u64;
+    let mode_offset = mem::offset_of!(stat, st_mode) as u64;
+    let uid_offset = mem::offset_of!(stat, st_uid) as u64;
+    let gid_offset = mem::offset_of!(stat, st_gid) as u64;
+    let nlink_offset = mem::offset_of!(stat, st_nlink) as u64;
 
     let host_dev = thread.tracee.memory.read_word(buf_ptr + dev_offset)?;
     let host_ino = thread.tracee.memory.read_word(buf_ptr + ino_offset)?;
+    let orig_mode = read_u32_mem(thread, buf_ptr + mode_offset)?;
+    let orig_uid = read_u32_mem(thread, buf_ptr + uid_offset)?;
+    let orig_gid = read_u32_mem(thread, buf_ptr + gid_offset)?;
 
-    let guest_ino = thread.vfs.lock().get_guest_inode(host_dev, host_ino);
+    let (base_uid, base_gid) = {
+        let id = thread.env.identity.lock();
+        (id.base_uid, id.base_gid)
+    };
+    let target_guest_path = if (orig_mode & S_IFMT_U32) == S_IFDIR_U32 {
+        stat_target_guest_path(thread, syscall)
+    } else {
+        None
+    };
+    let cwd = thread.env.cwd();
+
+    let (guest_ino, new_uid, new_gid, new_mode, merged_nlink) = {
+        let vfs = thread.vfs.lock();
+        let guest_ino = vfs.get_guest_inode(host_dev, host_ino);
+        let (uid, gid) = vfs.effective_uid_gid(guest_ino, orig_uid, orig_gid, base_uid, base_gid);
+        let new_mode = match vfs
+            .virtual_meta_for(guest_ino)
+            .and_then(|m| m.special_mode_bits)
+        {
+            Some(bits) => (orig_mode & !0o6000) | (bits & 0o6000),
+            None => orig_mode,
+        };
+        let merged_nlink = target_guest_path
+            .as_deref()
+            .and_then(|p| vfs.merged_dir_nlink(p, &cwd));
+        (guest_ino, uid, gid, new_mode, merged_nlink)
+    };
 
     thread
         .tracee
         .memory
         .write_word(buf_ptr + ino_offset, guest_ino)?;
-    debug!(host_ino, guest_ino, "Virtualized stat inode");
+    if new_uid != orig_uid {
+        thread
+            .tracee
+            .memory
+            .write_bytes(buf_ptr + uid_offset, &new_uid.to_ne_bytes())?;
+    }
+    if new_gid != orig_gid {
+        thread
+            .tracee
+            .memory
+            .write_bytes(buf_ptr + gid_offset, &new_gid.to_ne_bytes())?;
+    }
+    if new_mode != orig_mode {
+        thread
+            .tracee
+            .memory
+            .write_bytes(buf_ptr + mode_offset, &new_mode.to_ne_bytes())?;
+    }
+    if let Some(nlink) = merged_nlink {
+        #[cfg(target_arch = "x86_64")]
+        thread
+            .tracee
+            .memory
+            .write_word(buf_ptr + nlink_offset, nlink as u64)?;
+        #[cfg(target_arch = "aarch64")]
+        thread
+            .tracee
+            .memory
+            .write_bytes(buf_ptr + nlink_offset, &nlink.to_ne_bytes())?;
+    }
+    debug!(
+        host_ino,
+        guest_ino, new_uid, new_gid, merged_nlink, "Virtualized stat metadata"
+    );
 
     Ok(())
 }
 
-fn statx_exit(thread: &mut TracedThread, buf_ptr: u64) -> nix::Result<()> {
-    let mask_bytes = thread
-        .tracee
-        .memory
-        .read_bytes(buf_ptr + mem::offset_of!(statx, stx_mask) as u64, 4)?;
-    if mask_bytes.len() < 4 {
-        return Err(Errno::EFAULT);
-    }
-    let stx_mask = u32::from_ne_bytes([mask_bytes[0], mask_bytes[1], mask_bytes[2], mask_bytes[3]]);
-    if stx_mask & STATX_INO == 0 {
-        return Ok(());
-    }
+fn statx_exit(
+    thread: &mut TracedThread,
+    syscall: &CurrentSyscall,
+    buf_ptr: u64,
+) -> nix::Result<()> {
+    let stx_mask = read_u32_mem(thread, buf_ptr + mem::offset_of!(statx, stx_mask) as u64)?;
 
     let dev_offset = mem::offset_of!(statx, stx_dev_major) as u64;
     let dev_bytes = thread.tracee.memory.read_bytes(buf_ptr + dev_offset, 8)?;
@@ -295,18 +452,106 @@ fn statx_exit(thread: &mut TracedThread, buf_ptr: u64) -> nix::Result<()> {
 
     let ino_offset = mem::offset_of!(statx, stx_ino) as u64;
     let host_ino = thread.tracee.memory.read_word(buf_ptr + ino_offset)?;
-    let guest_ino = thread.vfs.lock().get_guest_inode(host_dev, host_ino);
+    let mode_offset = mem::offset_of!(statx, stx_mode) as u64;
+    let uid_offset = mem::offset_of!(statx, stx_uid) as u64;
+    let gid_offset = mem::offset_of!(statx, stx_gid) as u64;
+    let nlink_offset = mem::offset_of!(statx, stx_nlink) as u64;
 
-    thread
-        .tracee
-        .memory
-        .write_word(buf_ptr + ino_offset, guest_ino)?;
+    let orig_mode = read_u16_mem(thread, buf_ptr + mode_offset)? as u32;
+    let orig_uid = read_u32_mem(thread, buf_ptr + uid_offset)?;
+    let orig_gid = read_u32_mem(thread, buf_ptr + gid_offset)?;
+
+    let (base_uid, base_gid) = {
+        let id = thread.env.identity.lock();
+        (id.base_uid, id.base_gid)
+    };
+    let target_guest_path =
+        if (stx_mask & STATX_NLINK) != 0 && (orig_mode & S_IFMT_U32) == S_IFDIR_U32 {
+            stat_target_guest_path(thread, syscall)
+        } else {
+            None
+        };
+    let cwd = thread.env.cwd();
+
+    let (guest_ino, new_uid, new_gid, new_mode, merged_nlink) = {
+        let vfs = thread.vfs.lock();
+        let guest_ino = vfs.get_guest_inode(host_dev, host_ino);
+        let (uid, gid) = vfs.effective_uid_gid(guest_ino, orig_uid, orig_gid, base_uid, base_gid);
+        let new_mode = match vfs
+            .virtual_meta_for(guest_ino)
+            .and_then(|m| m.special_mode_bits)
+        {
+            Some(bits) => (orig_mode & !0o6000) | (bits & 0o6000),
+            None => orig_mode,
+        };
+        let merged_nlink = target_guest_path
+            .as_deref()
+            .and_then(|p| vfs.merged_dir_nlink(p, &cwd));
+        (guest_ino, uid, gid, new_mode, merged_nlink)
+    };
+
+    if (stx_mask & STATX_INO) != 0 {
+        thread
+            .tracee
+            .memory
+            .write_word(buf_ptr + ino_offset, guest_ino)?;
+    }
+    if (stx_mask & STATX_UID) != 0 && new_uid != orig_uid {
+        thread
+            .tracee
+            .memory
+            .write_bytes(buf_ptr + uid_offset, &new_uid.to_ne_bytes())?;
+    }
+    if (stx_mask & STATX_GID) != 0 && new_gid != orig_gid {
+        thread
+            .tracee
+            .memory
+            .write_bytes(buf_ptr + gid_offset, &new_gid.to_ne_bytes())?;
+    }
+    if (stx_mask & STATX_MODE) != 0 && new_mode != orig_mode {
+        thread
+            .tracee
+            .memory
+            .write_bytes(buf_ptr + mode_offset, &(new_mode as u16).to_ne_bytes())?;
+    }
+    if let Some(nlink) = merged_nlink {
+        thread
+            .tracee
+            .memory
+            .write_bytes(buf_ptr + nlink_offset, &nlink.to_ne_bytes())?;
+    }
     debug!(
         major,
-        minor, host_dev, host_ino, guest_ino, "Virtualized statx inode"
+        minor,
+        host_dev,
+        host_ino,
+        guest_ino,
+        new_uid,
+        new_gid,
+        merged_nlink,
+        "Virtualized statx metadata"
     );
 
     Ok(())
+}
+
+/// Helper to record virtual ownership for a real host path (used by `chown`/
+/// `lchown`/`fchown`/`fchownat`).
+pub(super) fn record_virtual_owner_for_host_path(
+    vfs: &VFS,
+    host_path: &Path,
+    owner: u32,
+    group: u32,
+) {
+    let uid = (owner != u32::MAX).then_some(owner);
+    let gid = (group != u32::MAX).then_some(group);
+    if uid.is_none() && gid.is_none() {
+        return;
+    }
+    if let Ok(meta) = fs::symlink_metadata(host_path) {
+        let guest_ino = vfs.get_guest_inode(meta.dev(), meta.ino());
+        vfs.set_virtual_owner(guest_ino, uid, gid);
+    }
 }
 
 #[cfg(test)]
@@ -327,6 +572,10 @@ mod tests {
     #[test]
     fn test_statx_field_offsets() {
         assert_eq!(mem::offset_of!(statx, stx_mask), 0);
+        assert_eq!(mem::offset_of!(statx, stx_nlink), 16);
+        assert_eq!(mem::offset_of!(statx, stx_uid), 20);
+        assert_eq!(mem::offset_of!(statx, stx_gid), 24);
+        assert_eq!(mem::offset_of!(statx, stx_mode), 28);
         assert_eq!(mem::offset_of!(statx, stx_ino), 32);
         assert_eq!(mem::offset_of!(statx, stx_dev_major), 136);
         assert_eq!(mem::offset_of!(statx, stx_dev_minor), 140);
