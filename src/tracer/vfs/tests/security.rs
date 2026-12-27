@@ -74,8 +74,9 @@ fn test_destructo_long_name_overflow() -> io::Result<()> {
     // "a" -> 19 + 2 = 21
     let expected_size = word_align(21) + word_align(22) + word_align(21);
 
+    let handle = Shared::new(None);
     let buf = vfs
-        .read_readdir_session_vec(ReaddirSessionKey { tgid: 1, fd: 1 }, "/work", "/", 1024)
+        .read_readdir_session_vec(&handle, "/work", "/", 1024)
         .unwrap()
         .unwrap();
     assert_eq!(buf.len(), expected_size, "Should have 3 entries (., .., a)");
@@ -116,7 +117,8 @@ fn test_destructo_buffer_torture_too_small() -> io::Result<()> {
 
     // Attack: Pass a buffer size of 1 byte.
     // Our logic now returns Err!
-    let res = vfs.read_readdir_session_vec(ReaddirSessionKey { tgid: 1, fd: 1 }, "/work", "/", 1);
+    let handle = Shared::new(None);
+    let res = vfs.read_readdir_session_vec(&handle, "/work", "/", 1);
 
     assert_eq!(res, Err(nix::errno::Errno::EINVAL));
     Ok(())

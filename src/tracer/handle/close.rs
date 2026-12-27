@@ -1,46 +1,16 @@
-use std::ops::ControlFlow;
-
 use anyhow::Result;
+use nix::errno::Errno;
 use tracing::{debug, info, warn};
 
-use crate::tracer::{thread::TracedThread, vfs::ReaddirSessionKey, work_state::CurrentSyscall};
-
-pub fn synthetic_entry(
-    thread: &mut TracedThread,
-    syscall: &mut CurrentSyscall,
-) -> Result<ControlFlow<()>> {
-    let fd = syscall.args[0];
-    if !thread.env.files.lock().synthetic_fds.contains(&fd) {
-        return Ok(ControlFlow::Continue(()));
-    }
-
-    debug!(fd, "CLOSE: Suppressing close for synthetic FD");
-    let mut files = thread.env.files.lock();
-    if files.fd_paths.remove(&fd).is_some() {
-        thread.vfs.lock().close_readdir_session(ReaddirSessionKey {
-            tgid: thread.tgid,
-            fd,
-        });
-    }
-    files.synthetic_fds.remove(&fd);
-    drop(files);
-
-    super::suppress(thread, syscall, Ok(0))?;
-    Ok(ControlFlow::Break(()))
-}
+use crate::tracer::{thread::TracedThread, work_state::CurrentSyscall};
 
 pub fn cleanup_exit(thread: &mut TracedThread, syscall: &CurrentSyscall) {
     let fd = syscall.args[0];
-    if let Ok(0) = syscall.result {
-        let mut files = thread.env.files.lock();
-        if files.fd_paths.remove(&fd).is_some() {
-            thread.vfs.lock().close_readdir_session(ReaddirSessionKey {
-                tgid: thread.tgid,
-                fd,
-            });
-        }
-        files.synthetic_fds.remove(&fd);
-        drop(files);
+    // On Linux, `close(2)` ALWAYS removes the FD from the process's FD table
+    // even when returning `EINTR` or `EIO`; only `EBADF` means the FD was not
+    // open in the first place.
+    if syscall.result != Err(Errno::EBADF) {
+        thread.env.files.lock().close_fd(fd);
         thread.env.uts.lock().close_pending_fd(thread.tgid, fd);
     }
 }
@@ -86,24 +56,33 @@ pub fn range_cleanup_exit(thread: &mut TracedThread, syscall: &mut CurrentSyscal
         thread.env.unshare_files();
     }
 
-    if !is_cloexec && syscall.result.is_ok() {
+    if is_cloexec {
+        let mut files = thread.env.files.lock();
+        let in_range: Vec<u64> = files
+            .fd_paths
+            .keys()
+            .chain(files.synthetic_fds.iter())
+            .chain(files.dir_sessions.keys())
+            .copied()
+            .filter(|&fd| fd >= first && fd <= last)
+            .collect();
+        for fd in in_range {
+            files.set_cloexec(fd, true);
+        }
+    } else {
         let mut files = thread.env.files.lock();
         let to_remove: Vec<u64> = files
             .fd_paths
             .keys()
-            .filter(|&&fd| fd >= first && fd <= last)
-            .cloned()
+            .chain(files.synthetic_fds.iter())
+            .chain(files.cloexec_fds.iter())
+            .chain(files.dir_sessions.keys())
+            .copied()
+            .filter(|&fd| fd >= first && fd <= last)
             .collect();
         for fd in to_remove {
             info!(fd, "CLOSE_RANGE: Removing metadata for FD in range");
-            files.fd_paths.remove(&fd);
-            files.synthetic_fds.remove(&fd);
-            if !is_unshare {
-                thread.vfs.lock().close_readdir_session(ReaddirSessionKey {
-                    tgid: thread.tgid,
-                    fd,
-                });
-            }
+            files.close_fd(fd);
         }
         drop(files);
         if !is_unshare {

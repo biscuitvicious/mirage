@@ -169,6 +169,11 @@ impl OpenInfo {
             .is_some_and(|f| (f & libc::O_NOFOLLOW as u64) != 0)
     }
 
+    fn is_cloexec(self) -> bool {
+        self.flags
+            .is_some_and(|f| (f & libc::O_CLOEXEC as u64) != 0)
+    }
+
     fn wants_write_open(self) -> bool {
         if self.is_opath() || self.is_accmode_3() {
             return false;
@@ -866,27 +871,22 @@ fn auto_resolve_path_arg(
 
     info!(syscall = %syscall.nr, ?resolved, "Path resolved and committed");
 
-    if resolved.suppress_syscall {
+    // Virtual ancestor opens are backed by a real kernel FD opened on Mirage's
+    // `0o555` `EMPTY_MOUNT_DIR` rather than suppressing `open`: the kernel
+    // allocates the FD natively (zero collision with pipes/sockets/memfds) and
+    // handles `dup*`, `fcntl`, `fchdir`, `close`, and `O_CLOEXEC` directly.
+    let virtual_open_backing = resolved.suppress_syscall && def.is_open();
+    if virtual_open_backing && open_info.is_tmpfile() {
+        let regs = thread.tracee.registers.load::<EntryStop>()?;
+        syscall.suppress(Err(Errno::EROFS), &regs)?;
+        return Ok(());
+    }
+
+    if resolved.suppress_syscall && !virtual_open_backing {
         let regs = thread.tracee.registers.load::<EntryStop>()?;
 
         if def.is_stat() {
             synthesize_stat_data(thread, syscall, &guest_path, &resolved, &regs, def)?;
-            return Ok(());
-        }
-
-        if def.is_open() {
-            let mut files = thread.env.files.lock();
-            let new_fd = (3..)
-                .find(|&fd| !files.fd_paths.contains_key(&(fd as u64)))
-                .unwrap_or(3) as u64;
-
-            debug!(guest_path = ?guest_path, new_fd = new_fd, "Allocating synthetic FD for virtual directory");
-
-            files.fd_paths.insert(new_fd, guest_path.clone());
-            files.synthetic_fds.insert(new_fd);
-            drop(files);
-
-            syscall.suppress(Ok(new_fd), &regs)?;
             return Ok(());
         }
 
@@ -933,11 +933,16 @@ fn auto_resolve_path_arg(
         info!(?original_path, "Path suppressed by auto-resolve");
         syscall.suppress(Ok(0), &regs)?;
     } else {
-        let is_virtualized = resolved.is_mount_transformed;
-        let path_rewritten = is_virtualized || resolved.host_path != original_path;
+        let effective_host_path = if virtual_open_backing {
+            vfs::resolve::EMPTY_MOUNT_DIR.as_path()
+        } else {
+            resolved.host_path.as_path()
+        };
+        let is_virtualized = virtual_open_backing || resolved.is_mount_transformed;
+        let path_rewritten = is_virtualized || effective_host_path != original_path;
 
         if path_rewritten {
-            let crope = resolved.host_path.try_to_crope().nix()?;
+            let crope = effective_host_path.try_to_crope().nix()?;
 
             let allocation = super::scratch::allocate_scratch_memory(thread, syscall, crope.len())?;
 
@@ -950,14 +955,14 @@ fn auto_resolve_path_arg(
                 arg_idx: path_idx,
                 original_guest_path: original_path.clone(),
                 resolved_guest_path: guest_path.clone(),
-                host_path: resolved.host_path.clone(),
+                host_path: effective_host_path.to_path_buf(),
                 scratch_address: *allocation,
                 is_virtualized,
             });
 
             debug!(
                 syscall = %syscall.nr,
-                resolved_path = ?resolved.host_path,
+                resolved_path = ?effective_host_path,
                 address = %util::fmt::Hex(*allocation),
                 "Path at args[{}] auto-rewritten",
                 path_idx
@@ -1024,10 +1029,12 @@ fn auto_resolve_path_arg(
         }
 
         if def.creates_path_fd() {
+            syscall.tracked.open_is_cloexec = open_info.is_cloexec();
             if open_info.is_tmpfile() {
                 syscall.tracked.open_is_tmpfile = true;
             } else {
-                syscall.tracked.open_guest_path = Some(resolved.guest_path.clone());
+                syscall.tracked.open_guest_path = Some(guest_path);
+                syscall.tracked.open_is_synthetic = virtual_open_backing;
             }
         }
     }

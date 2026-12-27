@@ -605,10 +605,16 @@ pub fn exec_event_stop(
 
     threads.retain(|pid, _| !sibling_pids.contains(pid));
 
-    thread
-        .vfs
-        .lock()
-        .close_readdir_sessions_for_tgid(thread.tgid);
+    // Prune all FDs closed by execve (`O_CLOEXEC` / `FD_CLOEXEC`, reconciled
+    // with `/proc/<pid>/fd`) so closed synthetic or real FDs can never shadow
+    // newly opened FDs in the exec'd program.
+    let pruned_fds = thread.env.files.lock().prune_on_exec(thread.pid);
+    if !pruned_fds.is_empty() {
+        let mut uts = thread.env.uts.lock();
+        for fd in pruned_fds {
+            uts.close_pending_fd(thread.tgid, fd);
+        }
+    }
 
     Ok(ThreadAction::Resume)
 }

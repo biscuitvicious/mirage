@@ -8402,3 +8402,325 @@ fn test_chdir_getcwd_symlink_and_procfs_magic_links(#[case] gauntlet: Gauntlet) 
     let _: () = probe(())?;
     Ok(())
 }
+
+/// Kernel-backed virtual ancestor FDs (`EMPTY_MOUNT_DIR`), zero FD collision
+/// with pipes/sockets, `dup2(synth, pipe)` EOF, `fcntl(F_GETFD/F_SETFD/F_GETFL)`,
+/// `fchdir(synth_fd)`, `O_CLOEXEC` pruning on `execve` (no ghost FD hijack),
+/// and shared open-file-description `readdir` offset across `dup`.
+#[apply(gauntlet_test)]
+fn test_synthetic_fd_kernel_backed_cloexec_fchdir_dup_shared_offset(
+    #[case] gauntlet: Gauntlet,
+) -> Result<()> {
+    if !gauntlet.is_library() {
+        return Ok(());
+    }
+
+    let ovl_tmp = tempfile::tempdir()?;
+    let ovl_lower = ovl_tmp.path().join("lo");
+    let ovl_upper = ovl_tmp.path().join("up");
+    let ovl_work = ovl_tmp.path().join("wk");
+    fs::create_dir_all(&ovl_lower)?;
+    fs::create_dir_all(&ovl_upper)?;
+    fs::create_dir_all(&ovl_work)?;
+    for i in 1..=6 {
+        fs::write(ovl_lower.join(format!("entry_{i:02}.txt")), format!("v{i}"))?;
+    }
+
+    let virt_sub = tempfile::tempdir()?;
+    fs::write(virt_sub.path().join("file.txt"), "virt_ok")?;
+
+    let mut mounts = gauntlet.mounts.clone();
+    mounts.push(mirage::Mount::Overlay {
+        mount_point: std::path::PathBuf::from("/work_s9"),
+        layers: vec![
+            mirage::tracer::vfs::OverlayLayer::Lower {
+                path: ovl_lower.clone(),
+            },
+            mirage::tracer::vfs::OverlayLayer::Upper {
+                path: ovl_upper.clone(),
+                work: Some(ovl_work),
+            },
+        ],
+    });
+    mounts.push(mirage::Mount::Bind {
+        mount_point: std::path::PathBuf::from("/virt_s9/sub"),
+        host: virt_sub.path().to_path_buf(),
+        mode: Some(AccessMode::ReadOnly),
+    });
+    mounts.push(mirage::Mount::Bind {
+        mount_point: std::path::PathBuf::from("/virt_s9/sub2"),
+        host: virt_sub.path().to_path_buf(),
+        mode: Some(AccessMode::ReadOnly),
+    });
+    let gauntlet = gauntlet.with_mounts(mounts);
+
+    let mirage = case_mirage(&gauntlet);
+    let probe = register_guest_entrypoint!(&mirage, |_unused: ()| -> GuestResult<(), String> {
+        let last_err = || io::Error::last_os_error().raw_os_error().unwrap_or(0);
+        let mut failures = Vec::new();
+
+        // 1. No FD collision between pipe() and open("/virt_s9")
+        let mut p = [-1i32; 2];
+        if unsafe { libc::pipe(p.as_mut_ptr()) } != 0 {
+            return Err(format!("pipe failed: {}", last_err()));
+        }
+        let synth_fd = unsafe {
+            libc::open(
+                c"/virt_s9".as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            )
+        };
+        if synth_fd < 0 {
+            failures.push(format!("open(/virt_s9) failed: {}", last_err()));
+        } else {
+            if synth_fd == p[0] || synth_fd == p[1] {
+                failures.push(format!(
+                    "synth_fd ({synth_fd}) collided with pipe FDs ({}, {})",
+                    p[0], p[1]
+                ));
+            }
+            // Write/read pipe to confirm pipe FDs remain unharmed
+            let msg = b"pipeok";
+            let wn = unsafe { libc::write(p[1], msg.as_ptr().cast(), msg.len()) };
+            let mut rbuf = [0u8; 16];
+            let rn = unsafe { libc::read(p[0], rbuf.as_mut_ptr().cast(), rbuf.len()) };
+            if wn != 6 || rn != 6 || &rbuf[..6] != b"pipeok" {
+                failures.push(format!(
+                    "pipe I/O corrupted after synth open: wn={wn} rn={rn}"
+                ));
+            }
+
+            // 2. fcntl(F_GETFD / F_SETFD / F_GETFL) on synth_fd
+            let fd_flags = unsafe { libc::fcntl(synth_fd, libc::F_GETFD) };
+            if fd_flags < 0 || (fd_flags & libc::FD_CLOEXEC) == 0 {
+                failures.push(format!(
+                    "fcntl(synth_fd, F_GETFD): expected FD_CLOEXEC, got {fd_flags} (err={})",
+                    last_err()
+                ));
+            }
+            if unsafe { libc::fcntl(synth_fd, libc::F_SETFD, 0) } != 0 {
+                failures.push(format!(
+                    "fcntl(synth_fd, F_SETFD, 0) failed: {}",
+                    last_err()
+                ));
+            } else {
+                let fd_flags2 = unsafe { libc::fcntl(synth_fd, libc::F_GETFD) };
+                if fd_flags2 != 0 {
+                    failures.push(format!(
+                        "fcntl(synth_fd, F_GETFD) after clear: expected 0, got {fd_flags2}"
+                    ));
+                }
+            }
+            let _ = unsafe { libc::fcntl(synth_fd, libc::F_SETFD, libc::FD_CLOEXEC) };
+            let fl = unsafe { libc::fcntl(synth_fd, libc::F_GETFL) };
+            if fl < 0 || (fl & libc::O_ACCMODE) != libc::O_RDONLY {
+                failures.push(format!(
+                    "fcntl(synth_fd, F_GETFL): expected O_RDONLY, got {fl:#x} (err={})",
+                    last_err()
+                ));
+            }
+
+            // 3. dup2(synth_fd, p[1]) must close p[1] so read(p[0]) gets EOF (0) immediately!
+            let d2 = unsafe { libc::dup2(synth_fd, p[1]) };
+            if d2 != p[1] {
+                failures.push(format!(
+                    "dup2(synth_fd, p[1]) failed: d2={d2}, err={}",
+                    last_err()
+                ));
+            } else {
+                // Set O_NONBLOCK on p[0] so if p[1] leaked open, read returns EAGAIN instead of
+                // hanging.
+                unsafe {
+                    let cur = libc::fcntl(p[0], libc::F_GETFL);
+                    libc::fcntl(p[0], libc::F_SETFL, cur | libc::O_NONBLOCK);
+                }
+                let mut eof_buf = [0u8; 8];
+                let eof_n = unsafe { libc::read(p[0], eof_buf.as_mut_ptr().cast(), eof_buf.len()) };
+                if eof_n != 0 {
+                    failures.push(format!(
+                        "dup2(synth_fd, pipe_w) did not close pipe_w: read(pipe_r)={eof_n}, err={}",
+                        last_err()
+                    ));
+                }
+                let mut st: libc::stat = unsafe { std::mem::zeroed() };
+                if unsafe { libc::fstat(p[1], &mut st) } != 0
+                    || (st.st_mode & libc::S_IFMT) != libc::S_IFDIR
+                {
+                    failures.push(format!(
+                        "fstat(dup2 target) expected virtual dir, err={}",
+                        last_err()
+                    ));
+                }
+            }
+
+            // 4. fchdir(synth_fd) + getcwd() + relative openat
+            let saved_cwd =
+                std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("/"));
+            if unsafe { libc::fchdir(synth_fd) } != 0 {
+                failures.push(format!("fchdir(synth_fd) failed: {}", last_err()));
+            } else {
+                let cwd = std::env::current_dir().unwrap_or_default();
+                if cwd != std::path::Path::new("/virt_s9") {
+                    failures.push(format!(
+                        "getcwd after fchdir(synth_fd): expected /virt_s9, got {}",
+                        cwd.display()
+                    ));
+                }
+                match fs::read_to_string("sub/file.txt") {
+                    Ok(s) if s == "virt_ok" => {}
+                    other => failures.push(format!(
+                        "relative read after fchdir(synth_fd): expected virt_ok, got {other:?}"
+                    )),
+                }
+                let _ = std::env::set_current_dir(&saved_cwd);
+            }
+
+            // 5. O_CLOEXEC pruning on execve: open synth_fd (O_CLOEXEC) at a known low FD, execve a
+            //    child shell that opens `/work_s9/entry_01.txt` (reusing that FD number) and
+            //    verifies it reads `v1` (not hijacked by stale synthetic FD).
+            let pid = unsafe { libc::fork() };
+            if pid == 0 {
+                unsafe {
+                    libc::close(p[0]);
+                    libc::close(p[1]);
+                }
+                let target_fd = 3;
+                if synth_fd != target_fd {
+                    let sys_dup3 = mirage::registry::generated::Sysnr::dup3.id() as libc::c_long;
+                    unsafe {
+                        libc::syscall(sys_dup3, synth_fd, target_fd, libc::O_CLOEXEC);
+                        libc::close(synth_fd);
+                    }
+                } else {
+                    unsafe { libc::fcntl(target_fd, libc::F_SETFD, libc::FD_CLOEXEC) };
+                }
+                let argv: [*const libc::c_char; 4] = [
+                    c"/bin/sh".as_ptr(),
+                    c"-c".as_ptr(),
+                    c"exec 3</work_s9/entry_01.txt && [ \"$(readlink /proc/self/fd/3)\" = \"/work_s9/entry_01.txt\" ] && [ \"$(cat <&3)\" = \"v1\" ]".as_ptr(),
+                    std::ptr::null(),
+                ];
+                let envp: [*const libc::c_char; 2] =
+                    [c"PATH=/usr/bin:/bin".as_ptr(), std::ptr::null()];
+                unsafe {
+                    libc::execve(c"/bin/sh".as_ptr(), argv.as_ptr(), envp.as_ptr());
+                    libc::_exit(99);
+                }
+            }
+            let mut st = 0i32;
+            unsafe { libc::waitpid(pid, &mut st, 0) };
+            if !libc::WIFEXITED(st) || libc::WEXITSTATUS(st) != 0 {
+                failures.push(format!(
+                    "O_CLOEXEC ghost FD check across execve failed: st={st:#x} (exit={})",
+                    libc::WEXITSTATUS(st)
+                ));
+            }
+
+            unsafe { libc::close(synth_fd) };
+        }
+        unsafe {
+            libc::close(p[0]);
+            libc::close(p[1]);
+        }
+
+        // 6. dup(dirfd) shares readdir offset & seek position (open file description semantics).
+        let d1 = unsafe { libc::open(c"/work_s9".as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY) };
+        if d1 < 0 {
+            failures.push(format!("open(/work_s9) failed: {}", last_err()));
+        } else {
+            let d2 = unsafe { libc::dup(d1) };
+            if d2 < 0 {
+                failures.push(format!("dup(d1) failed: {}", last_err()));
+            } else {
+                let sys_getdents64 =
+                    mirage::registry::generated::Sysnr::getdents64.id() as libc::c_long;
+                let parse_names = |buf: &[u8]| -> Vec<String> {
+                    let mut names = Vec::new();
+                    let mut off = 0usize;
+                    while off + 19 <= buf.len() {
+                        let reclen = u16::from_ne_bytes([buf[off + 16], buf[off + 17]]) as usize;
+                        if reclen == 0 || off + reclen > buf.len() {
+                            break;
+                        }
+                        let name_slice = &buf[off + 19..off + reclen];
+                        let end = name_slice
+                            .iter()
+                            .position(|&b| b == 0)
+                            .unwrap_or(name_slice.len());
+                        names.push(String::from_utf8_lossy(&name_slice[..end]).into_owned());
+                        off += reclen;
+                    }
+                    names
+                };
+
+                // Read 1-2 entries via d1 using a small buffer (64 bytes), then read
+                // the rest via d2.
+                let mut seen = Vec::new();
+                let mut small = [0u8; 64];
+                let n1 =
+                    unsafe { libc::syscall(sys_getdents64, d1, small.as_mut_ptr(), small.len()) };
+                if n1 <= 0 {
+                    failures.push(format!("getdents64(d1) first chunk failed: n1={n1}"));
+                } else {
+                    seen.extend(parse_names(&small[..n1 as usize]));
+                    let off1 = unsafe { libc::lseek(d1, 0, libc::SEEK_CUR) };
+                    let off2 = unsafe { libc::lseek(d2, 0, libc::SEEK_CUR) };
+                    if off1 <= 0 || off1 != off2 {
+                        failures.push(format!(
+                            "dup(dirfd) SEEK_CUR mismatch after d1 read: off1={off1}, off2={off2}"
+                        ));
+                    }
+
+                    // Drain remaining entries via d2.
+                    let mut big = [0u8; 4096];
+                    loop {
+                        let n = unsafe {
+                            libc::syscall(sys_getdents64, d2, big.as_mut_ptr(), big.len())
+                        };
+                        if n < 0 {
+                            failures.push(format!("getdents64(d2) failed: {}", last_err()));
+                            break;
+                        }
+                        if n == 0 {
+                            break;
+                        }
+                        seen.extend(parse_names(&big[..n as usize]));
+                    }
+
+                    let unique: std::collections::HashSet<&String> = seen.iter().collect();
+                    if unique.len() != seen.len() || seen.len() != 8 {
+                        failures.push(format!(
+                            "dup(dirfd) combined entries mismatch (expected 8 unique, got {} total / {} unique): {:?}",
+                            seen.len(),
+                            unique.len(),
+                            seen
+                        ));
+                    }
+
+                    // Rewinding via d2 must also rewind d1!
+                    if unsafe { libc::lseek(d2, 0, libc::SEEK_SET) } != 0 {
+                        failures.push(format!("lseek(d2, 0, SEEK_SET) failed: {}", last_err()));
+                    } else {
+                        let n_again = unsafe {
+                            libc::syscall(sys_getdents64, d1, big.as_mut_ptr(), big.len())
+                        };
+                        if n_again <= 0 {
+                            failures.push(format!(
+                                "getdents64(d1) after lseek(d2, 0, SEEK_SET) returned {n_again}"
+                            ));
+                        }
+                    }
+                }
+                unsafe { libc::close(d2) };
+            }
+            unsafe { libc::close(d1) };
+        }
+
+        if !failures.is_empty() {
+            return Err(failures.join("\n"));
+        }
+        Ok(())
+    });
+    let _: () = probe(())?;
+    Ok(())
+}

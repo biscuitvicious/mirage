@@ -1074,10 +1074,6 @@ impl Hypervisor {
             Ok(ThreadAction::Reap) => {
                 debug!("Process exited, detaching");
                 if !self.threads.values().any(|t| t.tgid == thread.tgid) {
-                    thread
-                        .vfs
-                        .lock()
-                        .close_readdir_sessions_for_tgid(thread.tgid);
                     thread.env.uts.lock().close_pending_tgid(thread.tgid);
                 }
             }
@@ -1184,16 +1180,6 @@ impl Hypervisor {
                     }
                     libc::PTRACE_EVENT_EXIT => {
                         debug!("Process exiting");
-
-                        // Only close tgid-wide readdir sessions when no sibling
-                        // threads remain in the thread group.
-                        if !threads.values().any(|t| t.tgid == thread.tgid) {
-                            thread
-                                .vfs
-                                .lock()
-                                .close_readdir_sessions_for_tgid(thread.tgid);
-                        }
-
                         Ok(ThreadAction::Resume)
                     }
                     libc::PTRACE_EVENT_FORK

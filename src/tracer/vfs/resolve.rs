@@ -64,11 +64,11 @@ pub(crate) fn is_proc_magic_link(guest_path: &Path) -> bool {
     }
 }
 
-/// A temporary empty directory used as backing for mounts with no layers.
-/// The directory is created once and persists for the lifetime of the process
-/// (cleaned up by the OS on reboot). This lets empty overlays behave as a
-/// valid, empty, unwritable filesystem at the mount point.
-pub(super) static EMPTY_MOUNT_DIR: LazyLock<PathBuf> = LazyLock::new(|| {
+/// A temporary read-only (`0o555`) empty directory used as backing for empty
+/// mounts and kernel-backed virtual ancestor FDs. Created once and persisted
+/// for the lifetime of the process (cleaned up by the OS on reboot).
+pub(crate) static EMPTY_MOUNT_DIR: LazyLock<PathBuf> = LazyLock::new(|| {
+    use std::os::unix::fs::PermissionsExt;
     let dir = std::env::temp_dir().join(format!(
         "mirage-empty-{}-{}",
         std::process::id(),
@@ -78,6 +78,7 @@ pub(super) static EMPTY_MOUNT_DIR: LazyLock<PathBuf> = LazyLock::new(|| {
             .unwrap_or(0)
     ));
     fs::create_dir_all(&dir).expect("failed to create empty mount temp dir");
+    let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o555));
     dir
 });
 

@@ -231,10 +231,21 @@ pub struct FdTable {
     /// used to resolve dirfd arguments in `*at` syscalls and synthesize
     /// `/proc/self/fd/N` readlinks without backwards-resolving host paths.
     pub fd_paths: HashMap<u64, PathBuf>,
-    /// Set of FDs that are synthetic (created by Mirage for virtual ancestors).
-    /// These FDs don't correspond to real kernel FDs and must be handled
-    /// specially.
+    /// Set of kernel-backed FDs opened on `EMPTY_MOUNT_DIR` for virtual
+    /// ancestor directories. These are real kernel FDs (so allocation, `dup*`,
+    /// `fcntl`, `fchdir`, `close`, and `O_CLOEXEC` are handled natively by the
+    /// kernel), tagged here so `fstat`/`fstatfs`/`newfstatat`/`statx`/`getdents`
+    /// synthesize the virtual ancestor's metadata and child mounts.
     pub synthetic_fds: HashSet<u64>,
+    /// Set of FDs known to have `FD_CLOEXEC` set (updated on `open*`, `dup3`,
+    /// `fcntl(F_DUPFD_CLOEXEC | F_SETFD)`, and `close_range(CLOSE_RANGE_CLOEXEC)`).
+    /// Pruned at `PTRACE_EVENT_EXEC`.
+    pub cloexec_fds: HashSet<u64>,
+    /// Per-FD shared open-file-description handles for virtualized directory
+    /// streams (`getdents`/`getdents64`/`lseek`). Cloned (Arc refcount bump)
+    /// across `dup*`/`F_DUPFD*` and `fork()` so duplicated directory FDs share
+    /// read/seek offset as POSIX requires.
+    pub dir_sessions: HashMap<u64, super::vfs::ReaddirSessionHandle>,
 }
 
 impl FdTable {
@@ -242,7 +253,100 @@ impl FdTable {
         Self {
             fd_paths: self.fd_paths.clone(),
             synthetic_fds: self.synthetic_fds.clone(),
+            cloexec_fds: self.cloexec_fds.clone(),
+            dir_sessions: self.dir_sessions.clone(),
         }
+    }
+
+    pub fn close_fd(&mut self, fd: u64) {
+        self.fd_paths.remove(&fd);
+        self.synthetic_fds.remove(&fd);
+        self.cloexec_fds.remove(&fd);
+        self.dir_sessions.remove(&fd);
+    }
+
+    pub fn set_cloexec(&mut self, fd: u64, cloexec: bool) {
+        if cloexec {
+            self.cloexec_fds.insert(fd);
+        } else {
+            self.cloexec_fds.remove(&fd);
+        }
+    }
+
+    /// Updates FD table metadata for a successful `dup`/`dup2`/`dup3`/
+    /// `fcntl(F_DUPFD*)`. When `is_dir` is true, shares the open-file-
+    /// description `dir_sessions` handle between `old_fd` and `new_fd`;
+    /// otherwise clears any stale `dir_sessions` entry on `new_fd` so
+    /// overwriting a directory FD with a regular file FD never hijacks `lseek`.
+    pub fn dup_fd(&mut self, old_fd: u64, new_fd: u64, cloexec: bool, is_dir: bool) {
+        if new_fd == old_fd {
+            return;
+        }
+        self.set_cloexec(new_fd, cloexec);
+
+        if self.synthetic_fds.contains(&old_fd) {
+            self.synthetic_fds.insert(new_fd);
+        } else {
+            self.synthetic_fds.remove(&new_fd);
+        }
+
+        if let Some(p) = self.fd_paths.get(&old_fd).cloned() {
+            self.fd_paths.insert(new_fd, p);
+            if is_dir {
+                let handle = self
+                    .dir_sessions
+                    .entry(old_fd)
+                    .or_insert_with(|| Shared::new(None))
+                    .clone();
+                self.dir_sessions.insert(new_fd, handle);
+            } else {
+                self.dir_sessions.remove(&new_fd);
+            }
+        } else {
+            self.fd_paths.remove(&new_fd);
+            self.dir_sessions.remove(&new_fd);
+        }
+    }
+
+    /// Returns (creating if absent) the shared open-file-description readdir
+    /// handle for `fd`.
+    pub fn dir_session_handle(&mut self, fd: u64) -> super::vfs::ReaddirSessionHandle {
+        self.dir_sessions
+            .entry(fd)
+            .or_insert_with(|| Shared::new(None))
+            .clone()
+    }
+
+    /// Prunes all FDs closed by `execve` (all tracked `cloexec_fds`, plus any
+    /// tracked FD no longer present in `/proc/<pid>/fd` when readable) and
+    /// returns the list of pruned FDs.
+    pub fn prune_on_exec(&mut self, pid: Pid) -> Vec<u64> {
+        let mut to_prune: HashSet<u64> = std::mem::take(&mut self.cloexec_fds);
+
+        // Belt-and-suspenders reconciliation against `/proc/<pid>/fd`: catches
+        // inherited/untraced `O_CLOEXEC` FDs that the kernel closed during exec.
+        if let Ok(entries) = std::fs::read_dir(format!("/proc/{}/fd", pid.as_raw())) {
+            let live: HashSet<u64> = entries
+                .flatten()
+                .filter_map(|e| e.file_name().to_str().and_then(|s| s.parse::<u64>().ok()))
+                .collect();
+            for &fd in self
+                .fd_paths
+                .keys()
+                .chain(self.synthetic_fds.iter())
+                .chain(self.dir_sessions.keys())
+            {
+                if !live.contains(&fd) {
+                    to_prune.insert(fd);
+                }
+            }
+        }
+
+        let pruned: Vec<u64> = to_prune.into_iter().collect();
+        for &fd in &pruned {
+            self.close_fd(fd);
+        }
+        pruned
     }
 }
 
@@ -661,5 +765,62 @@ mod tests {
             parent.files.lock().fd_paths.contains_key(&3),
             "unshare_files must not mutate sibling thread's FD table"
         );
+    }
+
+    #[test]
+    fn test_fd_table_dup_shared_dir_session_cloexec_and_exec_prune() {
+        let mut table = FdTable::default();
+        table.fd_paths.insert(3, PathBuf::from("/virt"));
+        table.synthetic_fds.insert(3);
+        table.set_cloexec(3, true);
+
+        // dup2 without O_CLOEXEC clears FD_CLOEXEC on new_fd and shares dir_session Arc.
+        table.dup_fd(3, 7, false, true);
+        assert_eq!(table.fd_paths.get(&7), Some(&PathBuf::from("/virt")));
+        assert!(table.synthetic_fds.contains(&7));
+        assert!(table.cloexec_fds.contains(&3));
+        assert!(!table.cloexec_fds.contains(&7));
+        assert_eq!(
+            table.dir_sessions.get(&3).unwrap().id(),
+            table.dir_sessions.get(&7).unwrap().id(),
+            "dup must share the open-file-description dir_session handle"
+        );
+
+        // dup3 with O_CLOEXEC sets FD_CLOEXEC on new_fd.
+        table.dup_fd(7, 8, true, true);
+        assert!(table.cloexec_fds.contains(&8));
+
+        // Overwriting a directory FD with a regular file FD must clear dir_sessions[target].
+        table.fd_paths.insert(9, PathBuf::from("/regular.txt"));
+        table.dup_fd(9, 8, true, false);
+        assert!(!table.dir_sessions.contains_key(&8));
+        assert!(!table.synthetic_fds.contains(&8));
+
+        // fork_clone shares the same dir_session Arc across parent & child.
+        let child = table.fork_clone();
+        assert_eq!(
+            child.dir_sessions.get(&7).unwrap().id(),
+            table.dir_sessions.get(&7).unwrap().id()
+        );
+
+        // prune_on_exec with nonexistent pid (so /proc/<pid>/fd is skipped) prunes cloexec_fds
+        // only.
+        let pruned = table.prune_on_exec(Pid::from_raw(i32::MAX));
+        assert!(pruned.contains(&3));
+        assert!(pruned.contains(&8));
+        assert!(!pruned.contains(&7));
+        assert!(!table.fd_paths.contains_key(&3));
+        assert!(!table.synthetic_fds.contains(&3));
+        assert!(!table.fd_paths.contains_key(&8));
+        assert!(table.fd_paths.contains_key(&7));
+        assert!(table.synthetic_fds.contains(&7));
+
+        // close_fd cleans all four maps/sets.
+        table.close_fd(7);
+        table.close_fd(9);
+        assert!(table.fd_paths.is_empty());
+        assert!(table.synthetic_fds.is_empty());
+        assert!(table.cloexec_fds.is_empty());
+        assert!(table.dir_sessions.is_empty());
     }
 }

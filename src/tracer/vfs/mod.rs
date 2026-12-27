@@ -37,16 +37,13 @@ use super::{shared::Shared, stats::ProgramStats};
 
 use cache::ResolutionCache;
 
-/// Key for identifying a readdir session: (thread_group_id, file_descriptor).
+/// Shared handle to a directory open file description's readdir session.
 ///
-/// All threads in the same thread group (same tgid) share the same FD table,
-/// so they share readdir sessions for the same fd. This replaces the old
-/// `(Pid, u64)` key which incorrectly created separate sessions per thread.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct ReaddirSessionKey {
-    pub tgid: i32,
-    pub fd: u64,
-}
+/// Stored per FD in `FdTable::dir_sessions` and cloned across `dup`/`dup2`/
+/// `dup3`/`F_DUPFD*` and `fork()` so duplicated directory FDs share the same
+/// read offset and seek position (POSIX open file description semantics) and
+/// automatically free on last close.
+pub type ReaddirSessionHandle = Shared<Option<ReaddirSession>>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Intent {
@@ -130,7 +127,6 @@ pub struct ResolutionResult {
 #[derive(Clone, Debug)]
 pub struct VFS {
     pub mount_stack: MountStack,
-    pub readdir_sessions: RefCell<HashMap<ReaddirSessionKey, Option<ReaddirSession>>>,
     /// Maps (host_dev, host_ino) pairs to stable guest inode numbers. Essential
     /// for maintaining inode consistency across VFS operations.
     pub inode_map: RefCell<LruCache<(u64, u64), u64>>,
@@ -240,7 +236,6 @@ impl VFS {
     pub fn new(stats: Shared<ProgramStats>) -> Self {
         Self {
             mount_stack: MountStack::new(),
-            readdir_sessions: RefCell::new(HashMap::new()),
             inode_map: RefCell::new(LruCache::new(NonZeroUsize::new(100_000).unwrap())),
             next_inode: RefCell::new(1000),
             unix_socket_paths: HashMap::new(),

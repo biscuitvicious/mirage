@@ -172,6 +172,13 @@ pub struct TrackedSyscallState {
     /// must not insert it into `fd_paths`.
     pub open_is_tmpfile: bool,
 
+    /// True when the current `open*` targets a virtual ancestor directory
+    /// backed by Mirage's read-only `EMPTY_MOUNT_DIR`.
+    pub open_is_synthetic: bool,
+
+    /// True when the current `open*` carried `O_CLOEXEC`.
+    pub open_is_cloexec: bool,
+
     /// Guest path saved at entry time for chdir, used at exit to update CWD.
     pub chdir_guest_path: Option<PathBuf>,
 

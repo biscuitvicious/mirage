@@ -4,13 +4,18 @@ use crate::tracer::{thread::TracedThread, work_state::CurrentSyscall};
 
 pub fn track_exit(thread: &mut TracedThread, syscall: &mut CurrentSyscall) {
     let pending_uts = thread.work.pending_uts_open.take();
+    let is_synthetic = syscall.tracked.open_is_synthetic;
+    let is_cloexec = syscall.tracked.open_is_cloexec;
 
     if syscall.tracked.open_is_tmpfile {
         if let Ok(fd) = syscall.result {
             let mut files = thread.env.files.lock();
-            files.fd_paths.remove(&fd);
-            files.synthetic_fds.remove(&fd);
-            debug!(fd, "open(O_TMPFILE) success (unlinked tmpfile fd)");
+            files.close_fd(fd);
+            files.set_cloexec(fd, is_cloexec);
+            debug!(
+                fd,
+                is_cloexec, "open(O_TMPFILE) success (unlinked tmpfile fd)"
+            );
         }
         return;
     }
@@ -29,12 +34,19 @@ pub fn track_exit(thread: &mut TracedThread, syscall: &mut CurrentSyscall) {
         return;
     };
 
-    thread
-        .env
-        .files
-        .lock()
-        .fd_paths
-        .insert(fd, open_guest_path.clone());
+    {
+        let mut files = thread.env.files.lock();
+        files.fd_paths.insert(fd, open_guest_path.clone());
+        if is_synthetic {
+            files.synthetic_fds.insert(fd);
+        } else {
+            files.synthetic_fds.remove(&fd);
+        }
+        files.set_cloexec(fd, is_cloexec);
+        // Fresh open gets a fresh open file description (never inherits a prior
+        // readdir session that happened to reuse this FD number).
+        files.dir_sessions.remove(&fd);
+    }
 
     if let Some(pending) = pending_uts {
         // Immediately unlink the temporary backing path from host tmpdir while
@@ -54,6 +66,8 @@ pub fn track_exit(thread: &mut TracedThread, syscall: &mut CurrentSyscall) {
 
     debug!(
         fd,
+        is_synthetic,
+        is_cloexec,
         open_guest_path = %open_guest_path.display(),
         "open success (fd tracked)"
     );

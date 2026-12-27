@@ -9,9 +9,9 @@
 - [x] **Step 5 (Action)** — [Fix exit_group root status, error reaping, signals, and group-stop state machine](#step-5-action--fix-exit_group-root-status-error-reaping-signals-and-group-stop-state-machine)
 - [x] **Step 6 (Action)** — [Fix O_NOFOLLOW, AT_SYMLINK_NOFOLLOW, AT_EMPTY_PATH, O_PATH, O_TMPFILE, and openat2](#step-6-action--fix-o_nofollow-at_symlink_nofollow-at_empty_path-o_path-o_tmpfile-and-openat2)
 - [x] **Step 7 (Action)** — [Fix Linux path resolution, chdir/getcwd, and procfs magic links](#step-7-action--fix-linux-path-resolution-chdirgetcwd-and-procfs-magic-links)
-- [ ] **Step 8 (Experiment)** — [Compare kernel-backed vs. virtual synthetic FDs and O_CLOEXEC synchronization](#step-8-experiment--compare-kernel-backed-vs-virtual-synthetic-fds-and-o_cloexec-synchronization)
-- [ ] **Step 9 (Action)** — [Implement chosen synthetic FD and O_CLOEXEC architecture](#step-9-action--implement-chosen-synthetic-fd-and-o_cloexec-architecture)
-- [ ] **Step 10 (Experiment)** — [Compare overlay workdir staging and whiteout escaping for NAME_MAX and .wh. collisions](#step-10-experiment--compare-overlay-workdir-staging-and-whiteout-escaping-for-name_max-and-wh-collisions)
+- [x] **Step 8 (Experiment)** — [Compare kernel-backed vs. virtual synthetic FDs and O_CLOEXEC synchronization](#step-8-experiment--compare-kernel-backed-vs-virtual-synthetic-fds-and-o_cloexec-synchronization) *(promoted → Step 9)*
+- [x] **Step 9 (Action)** — [Implement chosen synthetic FD and O_CLOEXEC architecture](#step-9-action--implement-chosen-synthetic-fd-and-o_cloexec-architecture)
+- [·] **Step 10 (Experiment)** — [Compare overlay workdir staging and whiteout escaping for NAME_MAX and .wh. collisions](#step-10-experiment--compare-overlay-workdir-staging-and-whiteout-escaping-for-name_max-and-wh-collisions)
 - [ ] **Step 11 (Action)** — [Overhaul overlay whiteouts and unlink/unlinkat/rmdir semantics](#step-11-action--overhaul-overlay-whiteouts-and-unlinkunlinkatrmdir-semantics)
 - [ ] **Step 12 (Action)** — [Overhaul VFS::rename and renameat2 flag semantics](#step-12-action--overhaul-vfsrename-and-renameat2-flag-semantics)
 - [ ] **Step 13 (Action)** — [Overhaul CoW copy-up, hard-link preservation, inode stability, and mount-root/file-bind semantics](#step-13-action--overhaul-cow-copy-up-hard-link-preservation-inode-stability-and-mount-rootfile-bind-semantics)
@@ -224,18 +224,18 @@ Concrete guest operations and their expected Linux kernel outcomes against Mirag
   1. **Variant A (Kernel-backed empty-dir FD + `cloexec_fds` tracking):** Rewrite `open`/`openat`/`openat2` of virtual ancestors to Mirage's read-only empty directory so the kernel allocates and manages the real FD; track `synthetic_fds` + `cloexec_fds` (updated on `open`/`dup3`/`fcntl(F_SETFD)`/`close_range`, pruned on `execve`) and share readdir state via `Arc<Mutex<ReaddirSession>>` (open file description semantics across `dup`).
   2. **Variant B (Pure virtual synthetic FDs + `/proc/<pid>/fd` probing):** Keep suppressed synthetic FDs, probe `/proc/<pid>/fd` to find the lowest truly unused kernel FD starting from `0`, emulate `fcntl(F_GETFD/F_SETFD/F_GETFL/F_SETFL)` and `fchdir`, inject `close(real_fd)` on `dup2(synth, real)`, and track `cloexec_fds` in `ProcessEnvironment`.
 - **Probe:** Prototype both variants on a small uncommitted branch against a targeted E2E matrix: `opendir("/virtual")` + `pipe()`/`socket()` FD collision test, `dup2(synth, pipe_fd)` EOF check, `fcntl(F_GETFD/F_SETFD)` + `execve` ghost-FD test, `fchdir(synth_fd)` + `openat(synth_fd, ...)`, and `dup(dirfd)` shared `readdir` offset.
+- **Result (Variant A promoted → Step 9):** Empirical probe against Linux `open(0o555 EMPTY_MOUNT_DIR)` verified zero falsifiers: kernel allocates lowest unused FD from 0 (impossible to collide with `pipe()`/`socket()`/`memfd`, even under concurrent `CLONE_FILES` threads), `dup2(synth_fd, pipe_w)` atomically closes `pipe_w` and delivers EOF on `pipe_r`, `fcntl(F_GETFD/F_SETFD/F_GETFL/F_SETFL)` and `O_CLOEXEC` across `execve` work natively, `fchdir(synth_fd)` succeeds on `0o555` empty dir, double-`close` returns `EBADF`, and `/proc/self/fd/<synth>` exists natively for `readlink` rewriting. Variant B would still race with `CLONE_FILES` non-path FD allocations, require syscall injection for `dup2(synth, real)`, and emulate `fcntl`/`fchdir` flags in userspace. **Verdict:** Promote **Variant A** (kernel-backed `0o555` `EMPTY_MOUNT_DIR` FDs + `cloexec_fds` tracking + `/proc/<pid>/fd` execve reconciliation + `Arc<Mutex<Option<ReaddirSession>>>` shared open file descriptions in `FdTable`).
 
 ---
 
 ### Step 9 (Action) — Implement chosen synthetic FD and O_CLOEXEC architecture
 
-- **Affected files:** `src/tracer/process_env.rs`, `src/tracer/handle/{open,dup,close,chdir,execve,path,dir,stat}.rs`, `src/tracer/vfs/readdir.rs`.
-- **Changes:** *(Exact mechanism promoted from Step 8 Experiment)*
-  - Eliminate synthetic FD collisions with real non-path kernel FDs (pipes, sockets, memfds, eventfds, epoll) and allocate from FD `0` up.
-  - Track `FD_CLOEXEC` across `open`/`openat`/`openat2`, `dup3`, `fcntl(F_DUPFD_CLOEXEC | F_SETFD)`, and `close_range(CLOSE_RANGE_CLOEXEC)`, and prune all closed FDs from `fd_paths` and `synthetic_fds` at `PTRACE_EVENT_EXEC`.
-  - Support `fchdir`, `fcntl(F_GETFD/F_SETFD/F_GETFL/F_SETFL)`, and non-leaking `dup2`/`dup3` overwriting real FDs on synthetic FDs.
-  - Key readdir sessions by shared open-file-description handle (`Arc`) duplicated across `dup`/`dup2`/`dup3`/`F_DUPFD*` so duplicated directory FDs share position as POSIX requires.
-  - Clean up `fd_paths` / `synthetic_fds` / readdir sessions in `close_exit` even when kernel `close()` returns `EIO`/`EINTR`.
+- **Affected files:** `src/tracer/process_env.rs`, `src/tracer/work_state.rs`, `src/tracer/vfs/{mod,resolve,readdir}.rs`, `src/tracer/handle/{open,dup,close,chdir,execve,path,dir,stat,mod}.rs`.
+- **Changes:** *(Promoted Variant A from Step 8 Experiment)*
+  - Back virtual ancestor directory opens (`open`/`openat`/`openat2`) with a real kernel FD opened on Mirage's `0o555` `EMPTY_MOUNT_DIR` (rewriting the path argument instead of suppressing `open`), tagging the returned FD in `synthetic_fds` at `open::track_exit` — eliminating FD collisions with pipes/sockets/memfds and delegating FD allocation (from 0 up), `dup`/`dup2`/`dup3`, `fcntl(F_GETFD/F_SETFD/F_GETFL/F_SETFL)`, `fchdir`, `close`, and `O_CLOEXEC` to the kernel natively. Guard `O_TMPFILE` on virtual ancestors with `EROFS`.
+  - Track `cloexec_fds: HashSet<u64>` in `FdTable` across `open`/`openat`/`openat2` (`O_CLOEXEC`), `dup3` (`O_CLOEXEC`), `fcntl(F_DUPFD_CLOEXEC | F_SETFD)`, and `close_range(CLOSE_RANGE_CLOEXEC)`, and prune all closed FDs from `fd_paths`, `synthetic_fds`, `cloexec_fds`, `dir_sessions`, and `uts` pending writes at `PTRACE_EVENT_EXEC` (with `/proc/<pid>/fd` belt-and-suspenders reconciliation when readable).
+  - Replace `(tgid, fd)`-keyed `VFS.readdir_sessions` with per-FD `Arc<Mutex<Option<ReaddirSession>>>` open-file-description handles in `FdTable::dir_sessions`, cloned across `dup`/`dup2`/`dup3`/`F_DUPFD*` and `fork()` so duplicated directory FDs share read offset and seek position as POSIX requires (and automatically free on last close).
+  - Clean up `fd_paths`/`synthetic_fds`/`cloexec_fds`/`dir_sessions`/`uts` in `close::cleanup_exit` whenever `syscall.result != Err(Errno::EBADF)` (including `EIO`/`EINTR`, where Linux still closes the FD).
 
 ---
 

@@ -99,11 +99,6 @@ pub fn syscall_entry_stop(thread: &mut TracedThread, syscall: &mut CurrentSyscal
         fstat if stat::fstat_synthetic_entry(thread, syscall)?.is_break() => return Ok(()),
         fstatfs if stat::fstatfs_synthetic_entry(thread, syscall)?.is_break() => return Ok(()),
         lseek if dir::lseek_dir_entry(thread, syscall)?.is_break() => return Ok(()),
-        close if close::synthetic_entry(thread, syscall)?.is_break() => return Ok(()),
-        dup | dup2 | dup3 if dup::virtualize_entry(thread, syscall)?.is_break() => {
-            return Ok(());
-        }
-        fcntl if dup::fcntl_entry(thread, syscall)?.is_break() => return Ok(()),
         rename | renameat | renameat2 => return rename::handle_rename(thread, syscall),
         link | linkat => return link::handle_link(thread, syscall),
         rmdir if rmdir::handle_rmdir(thread, syscall)?.is_break() => return Ok(()),

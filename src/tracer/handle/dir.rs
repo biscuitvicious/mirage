@@ -5,11 +5,7 @@ use tracing::{debug, warn};
 
 use crate::tracee::registers::ExitStop;
 
-use crate::tracer::{
-    thread::TracedThread,
-    vfs::{DirentFormat, ReaddirSessionKey},
-    work_state::CurrentSyscall,
-};
+use crate::tracer::{thread::TracedThread, vfs::DirentFormat, work_state::CurrentSyscall};
 
 pub fn try_getdents_merge(
     thread: &mut TracedThread,
@@ -24,37 +20,38 @@ pub fn try_getdents_merge(
     let buf_addr = syscall.args[1];
     let count = syscall.args[2];
 
-    let key = ReaddirSessionKey {
-        tgid: thread.tgid,
-        fd,
+    let (path, is_synthetic, handle) = {
+        let mut files = thread.env.files.lock();
+        let Some(path) = files.fd_paths.get(&fd).cloned() else {
+            debug!(fd, syscall = %syscall.nr, "getdents: FD not tracked, bypassing VFS");
+            return Ok(());
+        };
+        let is_synthetic = files.synthetic_fds.contains(&fd);
+        // Preserve kernel errors on real (non-synthetic) FDs — e.g. ENOTDIR when
+        // getdents/getdents64 is called on a regular file, EBADF, EACCES, EFAULT.
+        // Only allow EINVAL through in case the host dir had a long shadowed entry
+        // that did not fit while Mirage's virtualized stream does (or also returns EINVAL).
+        if !is_synthetic && matches!(syscall.result, Err(e) if e != Errno::EINVAL) {
+            debug!(
+                fd,
+                syscall = %syscall.nr,
+                errno = ?syscall.result.unwrap_err(),
+                "getdents: preserving kernel error on non-synthetic FD"
+            );
+            return Ok(());
+        }
+        let handle = files.dir_session_handle(fd);
+        (path, is_synthetic, handle)
     };
+    let _ = is_synthetic;
 
-    let files = thread.env.files.lock();
-    let Some(path) = files.fd_paths.get(&fd) else {
-        debug!(fd, syscall = %syscall.nr, "getdents: FD not tracked, bypassing VFS");
-        return Ok(());
-    };
-    let is_synthetic = files.synthetic_fds.contains(&fd);
-    // Preserve kernel errors on real (non-synthetic) FDs — e.g. ENOTDIR when
-    // getdents/getdents64 is called on a regular file, EBADF, EACCES, EFAULT.
-    // Only allow EINVAL through in case the host dir had a long shadowed entry
-    // that did not fit while Mirage's virtualized stream does (or also returns EINVAL).
-    if !is_synthetic && matches!(syscall.result, Err(e) if e != Errno::EINVAL) {
-        debug!(
-            fd,
-            syscall = %syscall.nr,
-            errno = ?syscall.result.unwrap_err(),
-            "getdents: preserving kernel error on non-synthetic FD"
-        );
-        return Ok(());
-    }
     let regs = thread.tracee.registers.load::<ExitStop>()?;
     debug!(fd, path = %path.display(), count, syscall = %syscall.nr, "getdents: reading readdir session");
 
     let cwd = thread.env.cwd();
     let mut tracer_err = None;
     let vfs = thread.vfs.lock();
-    let read_res = vfs.read_readdir_session(key, path, &cwd, count, format, |chunk| {
+    let read_res = vfs.read_readdir_session(&handle, &path, &cwd, count, format, |chunk| {
         thread
             .tracee
             .memory
@@ -66,7 +63,6 @@ pub fn try_getdents_merge(
             })
     });
     drop(vfs);
-    drop(files);
 
     if let Some(e) = tracer_err {
         return Err(e.into());
@@ -116,29 +112,27 @@ pub fn lseek_dir_entry(
     let fd = syscall.args[0];
     let offset = syscall.args[1] as i64;
     let whence = syscall.args[2] as i32;
-    let key = ReaddirSessionKey {
-        tgid: thread.tgid,
-        fd,
-    };
-
-    let files = thread.env.files.lock();
-    let Some(path) = files.fd_paths.get(&fd) else {
-        return Ok(ControlFlow::Continue(()));
-    };
 
     let cwd = thread.env.cwd();
-    let is_dir_fd = files.synthetic_fds.contains(&fd)
-        || thread.vfs.lock().has_readdir_session(key)
-        || thread.vfs.lock().is_dir_path(path, &cwd);
-    if !is_dir_fd {
-        return Ok(ControlFlow::Continue(()));
-    }
+    let (path, handle) = {
+        let mut files = thread.env.files.lock();
+        let Some(path) = files.fd_paths.get(&fd).cloned() else {
+            return Ok(ControlFlow::Continue(()));
+        };
+        let is_dir_fd = files.synthetic_fds.contains(&fd)
+            || files.dir_sessions.contains_key(&fd)
+            || thread.vfs.lock().is_dir_path(&path, &cwd);
+        if !is_dir_fd {
+            return Ok(ControlFlow::Continue(()));
+        }
+        let handle = files.dir_session_handle(fd);
+        (path, handle)
+    };
 
     let res = thread
         .vfs
         .lock()
-        .seek_readdir_session(key, path, &cwd, offset, whence);
-    drop(files);
+        .seek_readdir_session(&handle, &path, &cwd, offset, whence);
 
     debug!(
         fd,

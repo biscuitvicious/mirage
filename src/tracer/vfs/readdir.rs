@@ -1,6 +1,5 @@
 use nix::errno::Errno;
 use std::{
-    cell::RefMut,
     collections::HashMap,
     ffi::OsString,
     io, mem,
@@ -16,7 +15,7 @@ use crate::{
     tracer::vfs::DirentFormat::{Dirent, Dirent64},
 };
 
-use super::{DirEntry, Intent, Links, ReaddirSession, ReaddirSessionKey, VFS};
+use super::{DirEntry, Intent, Links, ReaddirSession, ReaddirSessionHandle, VFS};
 
 /// Maps a Unix `FileType` to the Linux `d_type` constant (`DT_*`).
 pub(super) fn file_type_to_d_type(ft: std::fs::FileType) -> u8 {
@@ -268,14 +267,14 @@ impl VFS {
     #[cfg(test)]
     pub(super) fn read_readdir_session_vec(
         &self,
-        key: ReaddirSessionKey,
+        handle: &ReaddirSessionHandle,
         guest_path: impl AsRef<Path>,
         cwd: impl AsRef<Path>,
         max_bytes: u64,
     ) -> nix::Result<Option<Vec<u8>>> {
         let mut out = None;
         self.read_readdir_session(
-            key,
+            handle,
             guest_path,
             cwd,
             max_bytes,
@@ -299,20 +298,20 @@ impl VFS {
     /// `readdir` or `write` (leaving the session offset unchanged).
     pub fn read_readdir_session(
         &self,
-        key: ReaddirSessionKey,
+        handle: &ReaddirSessionHandle,
         guest_path: impl AsRef<Path>,
         cwd: impl AsRef<Path>,
         max_bytes: u64,
         format: DirentFormat,
         write: impl FnOnce(&[u8]) -> nix::Result<()>,
     ) -> nix::Result<Option<usize>> {
-        let mut session = self.ensure_session_populated(key, guest_path, cwd, format)?;
+        self.ensure_session_populated(handle, guest_path, cwd, format)?;
+        let mut guard = handle.lock();
+        let session = guard.as_mut().expect("ensure_session_populated set Some");
         session.buf.ensure_format(format);
         let written = session.write_max_chunk(max_bytes, write)?;
         if let Some(written) = written {
             debug!(
-                tgid = key.tgid,
-                fd = key.fd,
                 ?format,
                 buf_size = written,
                 total_bytes = session.buf.len(),
@@ -326,15 +325,13 @@ impl VFS {
 
     fn ensure_session_populated(
         &self,
-        key: ReaddirSessionKey,
+        handle: &ReaddirSessionHandle,
         guest_path: impl AsRef<Path>,
         cwd: impl AsRef<Path>,
         format: DirentFormat,
-    ) -> nix::Result<RefMut<'_, ReaddirSession>> {
-        if let Ok(session) = RefMut::filter_map(self.readdir_sessions.borrow_mut(), |sessions| {
-            sessions.get_mut(&key).and_then(Option::as_mut)
-        }) {
-            return Ok(session);
+    ) -> nix::Result<()> {
+        if handle.lock().is_some() {
+            return Ok(());
         }
 
         let guest_path = guest_path.as_ref();
@@ -342,8 +339,6 @@ impl VFS {
             .readdir(guest_path, cwd)
             .map_err(|e| {
                 error!(
-                    tgid = key.tgid,
-                    fd = key.fd,
                     path = %guest_path.display(),
                     %e,
                     "readdir failed during lazy population"
@@ -353,8 +348,6 @@ impl VFS {
             .into_nix()?;
 
         debug!(
-            tgid = key.tgid,
-            fd = key.fd,
             path = %guest_path.display(),
             ?format,
             entry_count = entries.len(),
@@ -362,28 +355,19 @@ impl VFS {
         );
 
         let buf = DirentBuf::from_entries(&entries, format);
-        Ok(RefMut::map(
-            self.readdir_sessions.borrow_mut(),
-            |sessions| {
-                sessions.entry(key).or_insert(None).insert(ReaddirSession {
-                    buf,
-                    offset: 0,
-                    past_eof_pos: None,
-                })
-            },
-        ))
-    }
-
-    pub fn has_readdir_session(&self, key: ReaddirSessionKey) -> bool {
-        let sessions = self.readdir_sessions.borrow();
-        !sessions.is_empty() && sessions.contains_key(&key)
+        *handle.lock() = Some(ReaddirSession {
+            buf,
+            offset: 0,
+            past_eof_pos: None,
+        });
+        Ok(())
     }
 
     /// Seeks within a directory session using 1-based entry-index cookies
     /// matching the `d_off` values emitted by [`DirentBuf::from_entries`].
     pub fn seek_readdir_session(
         &self,
-        key: ReaddirSessionKey,
+        handle: &ReaddirSessionHandle,
         guest_path: impl AsRef<Path>,
         cwd: impl AsRef<Path>,
         offset: i64,
@@ -398,34 +382,21 @@ impl VFS {
 
         // Fast paths that never populate or allocate.
         if whence == libc::SEEK_SET && offset == 0 {
-            // POSIX rewinddir(): drop the buffered snapshot and store None so
-            // the session stays tracked (subsequent SEEK_CUR(0) returns 0
-            // instead of leaking the stale host FD offset) and the next read
-            // refreshes the listing.
-            self.readdir_sessions.borrow_mut().insert(key, None);
+            // POSIX rewinddir(): drop the buffered snapshot so subsequent
+            // SEEK_CUR(0) returns 0 and the next read refreshes the listing.
+            *handle.lock() = None;
             return Ok(0);
         }
         if whence == libc::SEEK_CUR && offset == 0 {
-            return Ok(self
-                .readdir_sessions
-                .borrow()
-                .get(&key)
-                .and_then(Option::as_ref)
-                .map_or(0, |s| s.logical_pos()));
+            return Ok(handle.lock().as_ref().map_or(0, |s| s.logical_pos()));
         }
 
-        self.ensure_session_populated(key, guest_path, cwd, DirentFormat::default())?
+        self.ensure_session_populated(handle, guest_path, cwd, DirentFormat::default())?;
+        handle
+            .lock()
+            .as_mut()
+            .expect("ensure_session_populated set Some")
             .seek(offset, whence)
-    }
-
-    pub fn close_readdir_session(&self, key: ReaddirSessionKey) {
-        self.readdir_sessions.borrow_mut().remove(&key);
-    }
-
-    pub fn close_readdir_sessions_for_tgid(&self, tgid: i32) {
-        self.readdir_sessions
-            .borrow_mut()
-            .retain(|key, _| key.tgid != tgid);
     }
 }
 
