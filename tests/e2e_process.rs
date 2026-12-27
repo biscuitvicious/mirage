@@ -10601,3 +10601,154 @@ fn test_vfs_cache_coherency_epoch_zero_negative_and_suppressed_ops(
     let _: () = probe(())?;
     Ok(())
 }
+
+/// `TracerScratchArea` must dynamically grow for large `execve` (`argv + envp`
+/// > 64 KiB), preserve non-return syscall argument registers across rewritten
+/// path and failed `execve` syscalls, and survive concurrent multithreaded
+/// first-syscall `mmap_injection` without SIGKILLing the guest.
+#[apply(gauntlet_test)]
+fn test_scratch_dynamic_growth_large_execve_and_register_restoration(
+    #[case] gauntlet: Gauntlet,
+) -> Result<()> {
+    if !gauntlet.is_library() {
+        return Ok(());
+    }
+
+    let tmp = tempfile::tempdir()?;
+    let rw = tmp.path().join("rw");
+    fs::create_dir_all(&rw)?;
+    fs::write(rw.join("probe.txt"), "hello_s18")?;
+
+    let mut mounts = gauntlet.mounts.clone();
+    mounts.push(mirage::Mount::Bind {
+        mount_point: std::path::PathBuf::from("/rw_s18"),
+        host: rw,
+        mode: Some(AccessMode::ReadWrite),
+    });
+    let gauntlet = gauntlet.with_mounts(mounts);
+
+    let mirage = case_mirage(&gauntlet);
+    let probe = register_guest_entrypoint!(&mirage, |_unused: ()| -> GuestResult<(), String> {
+        let mut failures: Vec<String> = Vec::new();
+
+        // 1. Large execve (> 96 KiB argv + envp) must trigger dynamic scratch growth instead of
+        //    InsufficientAllocationSize SIGKILL.
+        let big_arg = "A".repeat(40 * 1024);
+        let big_env = "E".repeat(60 * 1024);
+        match std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg("printf '%s:%s' \"${#1}\" \"${#BIG_S18_ENV}\"")
+            .arg("sh")
+            .arg(&big_arg)
+            .env("BIG_S18_ENV", &big_env)
+            .output()
+        {
+            Ok(out) if out.status.success() => {
+                let got = String::from_utf8_lossy(&out.stdout);
+                if got != format!("{}:{}", big_arg.len(), big_env.len()) {
+                    failures.push(format!("large execve output mismatch: got {got:?}"));
+                }
+            }
+            Ok(out) => {
+                failures.push(format!("large execve failed with status {:?}", out.status));
+            }
+            Err(e) => {
+                failures.push(format!("large execve spawn error: {e}"));
+            }
+        }
+
+        // 2. Register preservation ABI check on x86_64: rewritten `openat` and failed `execve` must
+        //    preserve `rdi`/`rsi`/`rdx` unchanged.
+        #[cfg(target_arch = "x86_64")]
+        {
+            let p = c"/rw_s18/probe.txt";
+            let orig_rdi = libc::AT_FDCWD as u64;
+            let orig_rsi = p.as_ptr() as u64;
+            let orig_rdx = libc::O_RDONLY as u64;
+            let mut rdi = orig_rdi;
+            let mut rsi = orig_rsi;
+            let mut rdx = orig_rdx;
+            let ret: isize;
+            unsafe {
+                std::arch::asm!(
+                    "syscall",
+                    inout("rax") libc::SYS_openat => ret,
+                    inout("rdi") rdi,
+                    inout("rsi") rsi,
+                    inout("rdx") rdx,
+                    out("rcx") _,
+                    out("r11") _,
+                );
+            }
+            if ret >= 0 {
+                unsafe { libc::close(ret as i32) };
+            } else {
+                failures.push(format!("raw openat(/rw_s18/probe.txt) failed: {ret}"));
+            }
+            if rdi != orig_rdi || rsi != orig_rsi || rdx != orig_rdx {
+                failures.push(format!(
+                    "openat clobbered arg regs: got ({rdi:#x}, {rsi:#x}, {rdx:#x}), expected ({orig_rdi:#x}, {orig_rsi:#x}, {orig_rdx:#x})"
+                ));
+            }
+
+            // Failed execve on virtualized non-executable file must restore rdi/rsi/rdx!
+            let bad_exec = c"/rw_s18/probe.txt";
+            let argv: [*const libc::c_char; 2] = [bad_exec.as_ptr(), std::ptr::null()];
+            let envp: [*const libc::c_char; 1] = [std::ptr::null()];
+            let e_orig_rdi = bad_exec.as_ptr() as u64;
+            let e_orig_rsi = argv.as_ptr() as u64;
+            let e_orig_rdx = envp.as_ptr() as u64;
+            let mut e_rdi = e_orig_rdi;
+            let mut e_rsi = e_orig_rsi;
+            let mut e_rdx = e_orig_rdx;
+            let e_ret: isize;
+            unsafe {
+                std::arch::asm!(
+                    "syscall",
+                    inout("rax") libc::SYS_execve => e_ret,
+                    inout("rdi") e_rdi,
+                    inout("rsi") e_rsi,
+                    inout("rdx") e_rdx,
+                    out("rcx") _,
+                    out("r11") _,
+                );
+            }
+            if e_ret >= 0 {
+                failures.push(format!("execve on non-exec unexpectedly returned {e_ret}"));
+            }
+            if e_rdi != e_orig_rdi || e_rsi != e_orig_rsi || e_rdx != e_orig_rdx {
+                failures.push(format!(
+                    "failed execve clobbered arg regs: got ({e_rdi:#x}, {e_rsi:#x}, {e_rdx:#x}), expected ({e_orig_rdi:#x}, {e_orig_rsi:#x}, {e_orig_rdx:#x})"
+                ));
+            }
+        }
+
+        // 3. Concurrent multithreaded burst of virtualized path syscalls.
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                std::thread::spawn(|| {
+                    for _ in 0..25 {
+                        let data = fs::read_to_string("/rw_s18/probe.txt")
+                            .map_err(|e| format!("mt read failed: {e}"))?;
+                        if data != "hello_s18" {
+                            return Err(format!("mt read mismatch: {data:?}"));
+                        }
+                    }
+                    Ok::<(), String>(())
+                })
+            })
+            .collect();
+        for h in handles {
+            if let Err(e) = h.join().unwrap() {
+                failures.push(e);
+            }
+        }
+
+        if !failures.is_empty() {
+            return Err(failures.join("\n"));
+        }
+        Ok(())
+    });
+    let _: () = probe(())?;
+    Ok(())
+}

@@ -20,6 +20,9 @@ pub enum ThreadAction {
     Resume,
     Signal(Signal),
     Reap,
+    /// Hold this thread stopped without resuming until another thread sharing
+    /// the same `MmState` finishes its in-flight scratch `mmap` injection.
+    HoldForScratch,
 }
 
 /// Which part of a syscall stop we're currently processing.

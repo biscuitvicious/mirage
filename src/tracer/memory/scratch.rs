@@ -121,48 +121,84 @@ impl TracerScratchArea {
     pub const MIN_ALLOC_SIZE: usize = 256;
 
     pub fn new(buffer: RemoteBuffer) -> Self {
+        Self::from_regions(&[buffer])
+    }
+
+    /// Creates a fresh allocator owning `regions` with all spans initially
+    /// free (used on `fork()` so the child inherits the CoW-mapped scratch
+    /// pages with an independent free-list).
+    pub fn from_regions(regions: &[RemoteBuffer]) -> Self {
+        let orig = regions
+            .first()
+            .copied()
+            .unwrap_or_else(|| RemoteBuffer::new(0, 0));
+        let mut free_by_addr = BTreeMap::new();
+        for &r in regions {
+            if r.size() > 0 {
+                insert_coalesced(&mut free_by_addr, r.addr(), r.size());
+            }
+        }
         Self {
-            orig: buffer,
+            orig,
             inner: Arc::new(Mutex::new(Inner {
-                remain: buffer,
-                ready: BTreeMap::new(),
+                regions: regions.to_vec(),
+                free_by_addr,
             })),
         }
     }
 
+    /// Returns a snapshot of all backing `mmap` regions owned by this area.
+    pub fn regions(&self) -> Vec<RemoteBuffer> {
+        self.inner.lock().unwrap().regions.clone()
+    }
+
+    /// Adds a newly `mmap`'d region to this scratch area, making its span
+    /// immediately available for allocation (and coalescing if adjacent).
+    pub fn add_region(&self, buffer: RemoteBuffer) {
+        if buffer.size() == 0 {
+            return;
+        }
+        let mut inner = self.inner.lock().unwrap();
+        inner.regions.push(buffer);
+        insert_coalesced(&mut inner.free_by_addr, buffer.addr(), buffer.size());
+    }
+
+    fn align_size(required: usize) -> usize {
+        let min = Self::MIN_ALLOC_SIZE;
+        let clamped = required.max(min);
+        clamped.div_ceil(min) * min
+    }
+
     pub fn allocate(&self, required: usize) -> Result<ScratchAllocation, ScratchAllocationError> {
-        let alloc_size = required
-            .next_power_of_two()
-            .max(TracerScratchArea::MIN_ALLOC_SIZE);
+        let alloc_size = Self::align_size(required);
 
         let mut inner = self.inner.lock().unwrap();
 
-        // 1. Search for matching allocation in free list
-        // We look for the smallest bucket that is >= alloc_size and not empty.
-        let found = inner
-            .ready
-            .range_mut(alloc_size..)
-            .find(|(_, v)| !v.is_empty())
-            .map(|(_, v)| v.pop().unwrap());
+        // Best-fit search across coalesced free spans so small requests do not
+        // fragment large contiguous spans unnecessarily.
+        let best = inner
+            .free_by_addr
+            .iter()
+            .filter(|&(_, &len)| len >= alloc_size)
+            .min_by_key(|&(&addr, &len)| (len, addr))
+            .map(|(&addr, &len)| (addr, len));
 
-        if let Some(buffer) = found {
-            return Ok(ScratchAllocation(Arc::new(ScratchAllocationInner {
-                buffer,
-                area: self.clone(),
-            })));
-        }
-
-        // 2. Bump allocate if no pooled buffer fits
-        if alloc_size > inner.remain.size() {
+        let Some((addr, len)) = best else {
+            let max_avail = inner.free_by_addr.values().copied().max().unwrap_or(0);
             return Err(ScratchAllocationError::InsufficientAllocationSize {
                 required: alloc_size,
-                available: inner.remain.size(),
+                available: max_avail,
             });
+        };
+
+        inner.free_by_addr.remove(&addr);
+        if len > alloc_size {
+            inner
+                .free_by_addr
+                .insert(addr + alloc_size as u64, len - alloc_size);
         }
 
-        let buffer = RemoteBuffer::new(inner.remain.addr(), alloc_size);
-        inner.remain += alloc_size;
-
+        let buffer = RemoteBuffer::new(addr, alloc_size);
         Ok(ScratchAllocation(Arc::new(ScratchAllocationInner {
             buffer,
             area: self.clone(),
@@ -171,36 +207,47 @@ impl TracerScratchArea {
 
     fn release(&self, buffer: RemoteBuffer) {
         let mut inner = self.inner.lock().unwrap();
-        inner.ready.entry(buffer.size()).or_default().push(buffer);
+        insert_coalesced(&mut inner.free_by_addr, buffer.addr(), buffer.size());
     }
+}
+
+/// Inserts `[addr, addr + len)` into `free_by_addr`, coalescing with any
+/// immediately adjacent predecessor and/or successor free spans.
+fn insert_coalesced(free_by_addr: &mut BTreeMap<u64, usize>, mut addr: u64, mut len: usize) {
+    if let Some((&prev_addr, &prev_len)) = free_by_addr.range(..addr).next_back()
+        && prev_addr + prev_len as u64 == addr
+    {
+        free_by_addr.remove(&prev_addr);
+        addr = prev_addr;
+        len += prev_len;
+    }
+
+    let end = addr + len as u64;
+    if let Some(&next_len) = free_by_addr.get(&end) {
+        free_by_addr.remove(&end);
+        len += next_len;
+    }
+
+    free_by_addr.insert(addr, len);
 }
 
 impl Debug for TracerScratchArea {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let inner = self.inner.lock().unwrap();
+        let total_size: usize = inner.regions.iter().map(|r| r.size()).sum();
+        let free_total: usize = inner.free_by_addr.values().sum();
 
         f.debug_struct("TracerScratchArea")
             .field("addr", &Hex(self.orig.addr()))
-            .field("size", &ByteSize(self.orig.size()))
-            .field("remain", &ByteSize(inner.remain.size()))
+            .field("regions", &inner.regions.len())
+            .field("size", &ByteSize(total_size))
+            .field("free", &ByteSize(free_total))
             .field(
-                "pool",
+                "spans",
                 &Raw(format!(
-                    "{}/{}:{{{}}}",
-                    inner.ready.values().map(|bufs| bufs.len()).sum::<usize>(),
-                    ByteSize(
-                        inner
-                            .ready
-                            .iter()
-                            .map(|(size, bufs)| size * bufs.len())
-                            .sum::<usize>()
-                    ),
-                    inner
-                        .ready
-                        .iter()
-                        .map(|(size, bufs)| format!("{}x{}", bufs.len(), ByteSize(*size)))
-                        .collect::<Vec<_>>()
-                        .join("+")
+                    "{}/{}",
+                    inner.free_by_addr.len(),
+                    ByteSize(free_total)
                 )),
             )
             .finish()
@@ -208,8 +255,8 @@ impl Debug for TracerScratchArea {
 }
 
 struct Inner {
-    remain: RemoteBuffer,
-    ready: BTreeMap<usize, Vec<RemoteBuffer>>,
+    regions: Vec<RemoteBuffer>,
+    free_by_addr: BTreeMap<u64, usize>,
 }
 
 #[cfg(test)]
@@ -228,9 +275,9 @@ mod tests {
         {
             let a = scratch.allocate(10).unwrap();
             addr_a = a.addr();
-            assert_eq!(a.size(), 256); // 10.next_power_of_two() is 16, but MIN_ALLOC_SIZE is 256
+            assert_eq!(a.size(), 256);
         }
-        // a is dropped here, so it should be in the free list
+        // a is dropped here, so [0x10000, 1024) is coalesced back.
 
         let b = scratch.allocate(10).unwrap();
         assert_eq!(b.addr(), addr_a);
@@ -238,30 +285,57 @@ mod tests {
     }
 
     #[test]
-    fn test_pooling_prefers_exact_or_larger() {
-        let scratch = make_scratch(1024);
-        let addr_256;
-        let addr_512;
+    fn test_best_fit_and_coalescing_prevent_fragmentation() {
+        let scratch = make_scratch(64 * KB);
 
-        {
-            let a = scratch.allocate(100).unwrap(); // MIN_ALLOC_SIZE = 256
-            addr_256 = a.addr();
+        // Fill the entire 64 KiB pool with 256 x 256-byte allocations.
+        let mut smalls = Vec::new();
+        for _ in 0..256 {
+            smalls.push(scratch.allocate(100).unwrap());
         }
-        {
-            let b = scratch.allocate(512).unwrap();
-            addr_512 = b.addr();
-        }
+        assert!(scratch.allocate(1).is_err());
 
-        // Both 256 and 512 are in free list now.
-        // If we ask for 10, it should take 256 (the smallest that fits).
+        // Drop all 256 allocations: coalescing must restore a single 64 KiB span!
+        drop(smalls);
+        let full = scratch.allocate(64 * KB).unwrap();
+        assert_eq!(full.addr(), 0x10000);
+        assert_eq!(full.size(), 64 * KB);
+        drop(full);
+
+        // Best-fit check with pinned barrier between a 256-byte hole and a 512-byte hole.
+        let a = scratch.allocate(256).unwrap();
+        let barrier1 = scratch.allocate(256).unwrap();
+        let b = scratch.allocate(512).unwrap();
+        let barrier2 = scratch.allocate(256).unwrap();
+        let addr_256 = a.addr();
+        let addr_512 = b.addr();
+        drop(a);
+        drop(b);
+
         let c = scratch.allocate(10).unwrap();
         assert_eq!(c.addr(), addr_256);
-        assert_eq!(c.size(), 256);
-
-        // If we ask for 300, it should take 512.
         let d = scratch.allocate(300).unwrap();
         assert_eq!(d.addr(), addr_512);
-        assert_eq!(d.size(), 512);
+        drop((barrier1, barrier2, c, d));
+    }
+
+    #[test]
+    fn test_dynamic_growth_and_fork_region_isolation() {
+        let scratch = make_scratch(1024);
+        assert!(scratch.allocate(2048).is_err());
+
+        // Add a second 4 KiB region -> 2048-byte allocation now succeeds!
+        scratch.add_region(RemoteBuffer::new(0x20000, 4096));
+        let big = scratch.allocate(2048).unwrap();
+        assert_eq!(big.addr(), 0x20000);
+        assert_eq!(big.size(), 2048);
+
+        // Fork clone sees both regions completely free independently of parent.
+        let child = TracerScratchArea::from_regions(&scratch.regions());
+        let child_big = child.allocate(4096).unwrap();
+        assert_eq!(child_big.addr(), 0x20000);
+        assert_eq!(child_big.size(), 4096);
+        drop((big, child_big));
     }
 
     #[test]
@@ -288,7 +362,7 @@ mod tests {
                 required,
                 available,
             } => {
-                assert_eq!(required, 256); // 65.next_power_of_two() is 128, but MIN_ALLOC_SIZE is 256
+                assert_eq!(required, 256);
                 assert_eq!(available, 64);
             }
             other => panic!("unexpected error: {:?}", other),
@@ -307,7 +381,6 @@ mod tests {
     fn test_alloc_zero() {
         let scratch = make_scratch(1024);
         let alloc = scratch.allocate(0).unwrap();
-        // 0.next_power_of_two() is 1, but MIN_ALLOC_SIZE is 256
         assert_eq!(alloc.size(), 256);
     }
 }

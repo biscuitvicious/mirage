@@ -207,6 +207,10 @@ pub struct Hypervisor {
     ctrl_closed: bool,
     /// Parent-held guest pipe read ends serviced by the loop itself.
     pipes: HashMap<RawFd, (OwnedFd, mpsc::Sender<Vec<u8>>)>,
+    /// Sibling threads held stopped at syscall entry while another thread
+    /// sharing the same `MmState` completes an in-flight scratch `mmap`
+    /// injection. Re-dispatched as soon as `pending_scratch_area` clears.
+    scratch_held_threads: Vec<(Pid, WaitStatus)>,
 }
 
 // Hypervisor
@@ -307,6 +311,7 @@ impl Hypervisor {
             ctrl_wake,
             ctrl_closed,
             pipes: HashMap::new(),
+            scratch_held_threads: Vec::new(),
         }
     }
 
@@ -1024,6 +1029,14 @@ impl Hypervisor {
         let result = self.handle_wait_status(&mut thread, status);
 
         match result {
+            Ok(ThreadAction::HoldForScratch) => {
+                debug!(
+                    ?pid,
+                    "Holding thread stopped while sibling completes scratch mmap injection"
+                );
+                self.threads.insert(pid, thread);
+                self.scratch_held_threads.push((pid, status));
+            }
             Ok(thread_action @ ThreadAction::Resume)
             | Ok(thread_action @ ThreadAction::Signal(_)) => {
                 // Only record exit_group status for a tracked root TGID (never
@@ -1045,13 +1058,23 @@ impl Hypervisor {
                         self.threads.insert(pid, thread);
                     }
                     Err(e) => {
-                        // If ESRCH, the process is already gone — no action needed.
+                        // If ESRCH, the process is already gone — clear any
+                        // pending scratch lock it held so siblings can proceed.
                         if e.downcast_ref::<nix::Error>()
                             .is_some_and(|err| *err == nix::Error::ESRCH)
                         {
+                            let mut mm = thread.env.mm.lock();
+                            if mm.pending_scratch_area == Some(pid) {
+                                mm.pending_scratch_area = None;
+                            }
                             debug!(?pid, "Resume failed with ESRCH. Process already gone.");
                         } else {
                             error!(error = ?e, "Failed to resume process. Force-resuming with SIGKILL.");
+                            let mut mm = thread.env.mm.lock();
+                            if mm.pending_scratch_area == Some(pid) {
+                                mm.pending_scratch_area = None;
+                            }
+                            drop(mm);
                             // ptrace::cont delivers the signal AND resumes execution;
                             // keep the thread tracked so waitpid reaps its exit status.
                             match ptrace::cont(pid, SIGKILL) {
@@ -1073,11 +1096,23 @@ impl Hypervisor {
             }
             Ok(ThreadAction::Reap) => {
                 debug!("Process exited, detaching");
+                {
+                    let mut mm = thread.env.mm.lock();
+                    if mm.pending_scratch_area == Some(pid) {
+                        mm.pending_scratch_area = None;
+                    }
+                }
                 if !self.threads.values().any(|t| t.tgid == thread.tgid) {
                     thread.env.uts.lock().close_pending_tgid(thread.tgid);
                 }
             }
             Err(e) => {
+                {
+                    let mut mm = thread.env.mm.lock();
+                    if mm.pending_scratch_area == Some(pid) {
+                        mm.pending_scratch_area = None;
+                    }
+                }
                 // CRITICAL: The process is currently ptrace-stopped. A SIGKILL
                 // won't be delivered until we resume it. We MUST resume first,
                 // otherwise the process hangs forever as a zombie.
@@ -1097,6 +1132,7 @@ impl Hypervisor {
                             debug!(?pid, "Resume after EIO failed. Process is gone.");
                         }
                     }
+                    self.release_ready_scratch_waiters()?;
                     return Ok(());
                 }
 
@@ -1148,6 +1184,36 @@ impl Hypervisor {
             }
         }
 
+        self.release_ready_scratch_waiters()?;
+        Ok(())
+    }
+
+    /// Re-dispatches any held sibling threads whose `MmState::pending_scratch_area`
+    /// has cleared (either because the injecting thread finished its `mmap` or
+    /// died).
+    fn release_ready_scratch_waiters(&mut self) -> anyhow::Result<()> {
+        if self.scratch_held_threads.is_empty() {
+            return Ok(());
+        }
+        let mut still_waiting = Vec::new();
+        let mut ready = Vec::new();
+        for (wpid, wstatus) in std::mem::take(&mut self.scratch_held_threads) {
+            let is_ready = self
+                .threads
+                .get(&wpid)
+                .is_none_or(|t| t.env.mm.lock().pending_scratch_area.is_none());
+            if is_ready {
+                ready.push((wpid, wstatus));
+            } else {
+                still_waiting.push((wpid, wstatus));
+            }
+        }
+        self.scratch_held_threads = still_waiting;
+        for (wpid, wstatus) in ready {
+            if self.threads.contains_key(&wpid) {
+                self.dispatch_wait_status(wpid, wstatus)?;
+            }
+        }
         Ok(())
     }
 
@@ -1421,6 +1487,7 @@ mod tests {
             ctrl_wake: None,
             ctrl_closed: true,
             pipes: HashMap::new(),
+            scratch_held_threads: Vec::new(),
         };
 
         // Write a byte to wakeup
@@ -1448,6 +1515,7 @@ mod tests {
             ctrl_wake: None,
             ctrl_closed: true,
             pipes: HashMap::new(),
+            scratch_held_threads: Vec::new(),
         };
 
         assert!(hyp.pump_async().await.unwrap());
@@ -1495,6 +1563,7 @@ mod tests {
             ctrl_wake: Some(ctrl_wake),
             ctrl_closed: false,
             pipes: HashMap::new(),
+            scratch_held_threads: Vec::new(),
         };
         hyp.register_ctrl_msg(LoopMsg::WatchPipe {
             fd: fd_reg,
@@ -1549,6 +1618,7 @@ mod tests {
             ctrl_wake: Some(ctrl_wake),
             ctrl_closed: false,
             pipes: HashMap::new(),
+            scratch_held_threads: Vec::new(),
         };
 
         let fd1 = make_test_pipe_with_payload(b"one\n");
@@ -1600,6 +1670,7 @@ mod tests {
             ctrl_wake: Some(ctrl_wake),
             ctrl_closed: false,
             pipes: HashMap::new(),
+            scratch_held_threads: Vec::new(),
         };
 
         let fd = make_test_pipe_with_payload(b"on-drop\n");

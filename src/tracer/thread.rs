@@ -167,10 +167,12 @@ impl TracedThread {
                     }
                 } else {
                     let mut syscall = CurrentSyscall::new(sys.nr, sys.args, syscall_info.state);
-                    super::handle::syscall_entry_stop(self, &mut syscall)?;
-                    self.work.current_syscall = Some(syscall);
+                    let action = super::handle::syscall_entry_stop(self, &mut syscall)?;
+                    if action != ThreadAction::HoldForScratch {
+                        self.work.current_syscall = Some(syscall);
+                    }
 
-                    Ok(ThreadAction::Resume)
+                    Ok(action)
                 }
             }
             SyscallStage::Exit { ret } => match self.work.current_syscall.take() {
@@ -254,10 +256,12 @@ impl TracedThread {
         };
 
         let mut syscall = CurrentSyscall::new(sys.nr, sys.args, syscall_info.state);
-        super::handle::syscall_entry_stop(self, &mut syscall)?;
-        self.work.current_syscall = Some(syscall);
+        let action = super::handle::syscall_entry_stop(self, &mut syscall)?;
+        if action != ThreadAction::HoldForScratch {
+            self.work.current_syscall = Some(syscall);
+        }
 
-        Ok(ThreadAction::Resume)
+        Ok(action)
     }
 
     /// Handle a `PTRACE_EVENT_STOP` stop (SEIZE mode).

@@ -34,12 +34,27 @@ use crate::tracee::{
 };
 
 use super::{
+    ThreadAction,
     seccomp::is_seccomp_traced_syscall,
     thread::TracedThread,
     work_state::{CurrentSyscall, SyscallSuppression},
 };
 
-pub fn syscall_entry_stop(thread: &mut TracedThread, syscall: &mut CurrentSyscall) -> Result<()> {
+pub fn syscall_entry_stop(
+    thread: &mut TracedThread,
+    syscall: &mut CurrentSyscall,
+) -> Result<ThreadAction> {
+    match syscall_entry_stop_inner(thread, syscall) {
+        Ok(()) => Ok(ThreadAction::Resume),
+        Err(e) => match e.downcast_ref::<scratch::ScratchControl>() {
+            Some(scratch::ScratchControl::HoldForScratch) => Ok(ThreadAction::HoldForScratch),
+            Some(scratch::ScratchControl::GrowthScheduled) => Ok(ThreadAction::Resume),
+            None => Err(e),
+        },
+    }
+}
+
+fn syscall_entry_stop_inner(thread: &mut TracedThread, syscall: &mut CurrentSyscall) -> Result<()> {
     let span = debug_span!("entry stop", pid = %thread.pid, sysnr = %syscall.nr);
     let _ = span.enter();
 
@@ -166,7 +181,12 @@ pub fn syscall_exit_stop(thread: &mut TracedThread, mut syscall: CurrentSyscall)
     }
 
     match syscall.nr {
-        execve | execveat => return Ok(()),
+        execve | execveat => {
+            if syscall.result.is_err() {
+                restore_syscall_arg_registers(thread, &syscall)?;
+            }
+            return Ok(());
+        }
         clone | clone3 | fork | vfork => identity::clear_clone_flags(thread),
         uname => return identity::uname_utsname_rewrite(thread, &syscall),
         bind => {
@@ -174,10 +194,12 @@ pub fn syscall_exit_stop(thread: &mut TracedThread, mut syscall: CurrentSyscall)
         }
         sendmmsg => {
             socket::sendmmsg_exit(thread, &mut syscall)?;
+            restore_syscall_arg_registers(thread, &syscall)?;
             return Ok(());
         }
         getsockname | getpeername | accept | accept4 | recvfrom | recvmsg | recvmmsg => {
             socket::sock_out_exit(thread, &mut syscall)?;
+            restore_syscall_arg_registers(thread, &syscall)?;
             return Ok(());
         }
         chdir => {
@@ -244,7 +266,34 @@ pub fn syscall_exit_stop(thread: &mut TracedThread, mut syscall: CurrentSyscall)
     }
 
     open::track_exit(thread, &mut syscall);
+    restore_syscall_arg_registers(thread, &syscall)?;
 
+    Ok(())
+}
+
+/// Restores syscall argument registers that Mirage rewrote at syscall entry
+/// (e.g. path/struct pointers into `TracerScratchArea`) back to the guest's
+/// original values so every traced syscall (including failed `execve`) adheres
+/// strictly to the x86_64/aarch64 Linux syscall ABI.
+fn restore_syscall_arg_registers(thread: &TracedThread, syscall: &CurrentSyscall) -> Result<()> {
+    if syscall.tracked.scratch_allocations.is_empty() && syscall.tracked.path_rewrites.is_empty() {
+        return Ok(());
+    }
+
+    let mut native = thread.tracee.registers.native.load::<ExitStop>()?;
+    #[cfg(target_arch = "x86_64")]
+    {
+        [
+            native.rdi, native.rsi, native.rdx, native.r10, native.r8, native.r9,
+        ] = syscall.args;
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        // On aarch64, x0 carries the syscall return value and MUST NOT be
+        // overwritten; x1..x5 are callee-preserved across syscalls.
+        native.regs[1..6].copy_from_slice(&syscall.args[1..6]);
+    }
+    thread.tracee.registers.native.save(native)?;
     Ok(())
 }
 

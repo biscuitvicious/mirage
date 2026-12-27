@@ -255,10 +255,12 @@ pub enum MmapInjection {
     PreparedForInjectAtExit {
         size: usize,
         original_registers: NativeRegistersBackup,
+        expected_exit_pc: u64,
     },
     InjectedWaitingForResult {
         size: usize,
         original_registers: NativeRegistersBackup,
+        expected_exit_pc: u64,
     },
 }
 

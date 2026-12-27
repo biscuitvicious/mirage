@@ -447,7 +447,7 @@ impl MmState {
             scratch_area: self
                 .scratch_area
                 .as_ref()
-                .map(|s| TracerScratchArea::new(s.orig)),
+                .map(|s| TracerScratchArea::from_regions(&s.regions())),
             pending_scratch_area: None,
             exe_guest_path: self.exe_guest_path.clone(),
         }
