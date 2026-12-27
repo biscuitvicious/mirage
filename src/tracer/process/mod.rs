@@ -820,51 +820,84 @@ mod tests {
         let _ = Stdio::Piped.action(None, 0, None);
     }
 
+    fn make_owned_pipe() -> (OwnedFd, OwnedFd) {
+        let mut fds = [0; 2];
+        assert_eq!(
+            unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) },
+            0,
+            "pipe2(2) failed"
+        );
+        unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) }
+    }
+
+    fn poll_revents(fd: &OwnedFd) -> i16 {
+        use std::os::unix::io::AsRawFd;
+        let mut pfd = libc::pollfd {
+            fd: fd.as_raw_fd(),
+            events: 0,
+            revents: 0,
+        };
+        assert!(
+            unsafe { libc::poll(&mut pfd, 1, 0) } >= 0,
+            "poll(2) failed: {}",
+            Errno::last()
+        );
+        pfd.revents
+    }
+
     /// Dropping `ParentPipes` must release every held end (no fd leak), and
     /// `close_all` must leave the struct empty but still movable.
     #[test]
     fn test_parent_pipes_drop_closes_ends() {
-        let mut fds = [0; 2];
-        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0, "pipe(2) failed");
+        let (stdin_peer_r, stdin_w) = make_owned_pipe();
+        let (stderr_r, stderr_peer_w) = make_owned_pipe();
         let pipes = ParentPipes {
-            stdin: Some(unsafe { OwnedFd::from_raw_fd(fds[0]) }),
+            stdin: Some(stdin_w),
             stdout: None,
-            stderr: Some(unsafe { OwnedFd::from_raw_fd(fds[1]) }),
+            stderr: Some(stderr_r),
         };
         assert!(pipes.stdin.is_some());
         assert!(pipes.stderr.is_some());
+        assert_eq!(poll_revents(&stdin_peer_r) & libc::POLLHUP, 0);
+        assert_eq!(poll_revents(&stderr_peer_w) & libc::POLLERR, 0);
         drop(pipes);
-        for fd in fds {
-            assert_eq!(
-                unsafe { libc::fcntl(fd, libc::F_GETFD) },
-                -1,
-                "fd {fd} leaked"
-            );
-            assert_eq!(Errno::last(), Errno::EBADF);
-        }
+        assert_ne!(
+            poll_revents(&stdin_peer_r) & libc::POLLHUP,
+            0,
+            "stdin write end leaked"
+        );
+        assert_ne!(
+            poll_revents(&stderr_peer_w) & libc::POLLERR,
+            0,
+            "stderr read end leaked"
+        );
     }
 
     /// `close_all` closes the ends immediately; the struct stays movable (used
     /// by the fallback-to-inheritance path in `BootstrapInit::dispatch`).
     #[test]
     fn test_parent_pipes_close_all_keeps_struct_movable() {
-        let mut fds = [0; 2];
-        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0, "pipe(2) failed");
+        let (stdin_peer_r, stdin_w) = make_owned_pipe();
+        let (stdout_r, stdout_peer_w) = make_owned_pipe();
         let mut pipes = ParentPipes {
-            stdin: Some(unsafe { OwnedFd::from_raw_fd(fds[0]) }),
-            stdout: Some(unsafe { OwnedFd::from_raw_fd(fds[1]) }),
+            stdin: Some(stdin_w),
+            stdout: Some(stdout_r),
             stderr: None,
         };
+        assert_eq!(poll_revents(&stdin_peer_r) & libc::POLLHUP, 0);
+        assert_eq!(poll_revents(&stdout_peer_w) & libc::POLLERR, 0);
         pipes.close_all();
         assert!(pipes.stdin.is_none() && pipes.stdout.is_none() && pipes.stderr.is_none());
-        for fd in fds {
-            assert_eq!(
-                unsafe { libc::fcntl(fd, libc::F_GETFD) },
-                -1,
-                "fd {fd} leaked"
-            );
-            assert_eq!(Errno::last(), Errno::EBADF);
-        }
+        assert_ne!(
+            poll_revents(&stdin_peer_r) & libc::POLLHUP,
+            0,
+            "stdin write end leaked"
+        );
+        assert_ne!(
+            poll_revents(&stdout_peer_w) & libc::POLLERR,
+            0,
+            "stdout read end leaked"
+        );
         // Still movable after close_all.
         let _ = pipes;
     }

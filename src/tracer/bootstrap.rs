@@ -3253,7 +3253,8 @@ mod tests {
     #[cfg(target_arch = "x86_64")]
     fn test_read_child_status_pipe_fd_always_closed() {
         // Verify the fd is closed even when the function returns an error.
-        let (read_fd, _write_fd) = create_test_pipe();
+        let (read_fd, write_fd) = create_test_pipe();
+        let owned_write = unsafe { OwnedFd::from_raw_fd(write_fd) };
 
         // Use a bogus PID that doesn't exist. read() will return EAGAIN
         // (empty pipe), then waitpid on a non-child will fail with ECHILD,
@@ -3263,11 +3264,19 @@ mod tests {
         let result = BootstrapForkParent::read_child_status_pipe(owned_read, bogus);
         assert!(result.is_err());
 
-        // read_fd should now be closed. Check with fcntl to avoid a double-close race
-        // condition.
-        let rc = unsafe { libc::fcntl(read_fd, libc::F_GETFD) };
-        assert_eq!(rc, -1);
-        assert_eq!(Errno::last(), Errno::EBADF);
+        // Probe the peer write end instead of fcntl(read_fd, F_GETFD) so
+        // concurrent tests recycling the closed fd number cannot flake.
+        let mut pfd = libc::pollfd {
+            fd: owned_write.as_raw_fd(),
+            events: 0,
+            revents: 0,
+        };
+        assert!(unsafe { libc::poll(&mut pfd, 1, 0) } >= 0);
+        assert_ne!(
+            pfd.revents & libc::POLLERR,
+            0,
+            "status pipe read end leaked"
+        );
     }
 
     #[test]
