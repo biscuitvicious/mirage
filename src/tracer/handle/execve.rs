@@ -1,8 +1,8 @@
 use std::{
     collections::{HashMap, HashSet},
-    ffi::{OsStr, OsString},
+    ffi::OsString,
     fs,
-    os::unix::ffi::OsStrExt,
+    os::unix::{ffi::OsStrExt, fs::MetadataExt},
     path::{Path, PathBuf},
 };
 
@@ -14,7 +14,10 @@ use unicat::{
     CRope,
     ffi::{CStringResultExt, TryToCRope},
 };
-use util::{err::IntoNixErrno, interp::read_elf_interp};
+use util::{
+    err::IntoNixErrno,
+    interp::{loader_supports_argv0, parse_shebang_line, read_elf_interp},
+};
 
 use crate::{
     registry::generated::Sysnr::*,
@@ -39,7 +42,12 @@ enum ResolvedTarget {
     VirtualizedLoader {
         loader_host_path: PathBuf,
         loader_guest_path: PathBuf,
+        /// Canonical resolved binary path (used for `/proc/self/exe` and as the
+        /// target passed to `--argv0`-capable loaders).
         final_bin_guest_path: PathBuf,
+        /// Originally invoked guest path before symlink dereference (used as a
+        /// fallback binary argument for loaders that lack `--argv0`).
+        invoked_guest_path: PathBuf,
         argv: Vec<OsString>,
     },
     Direct {
@@ -52,6 +60,28 @@ enum ResolvedTarget {
 enum ProcFdResolution {
     BypassWithFd { fd: i32 },
     Reified(PathBuf),
+    Suppressed(Errno),
+}
+
+fn check_exec_permission(
+    thread: &TracedThread,
+    host_path: &Path,
+) -> std::result::Result<(), Errno> {
+    let meta = fs::metadata(host_path).map_err(|e| e.into_nix())?;
+    if !meta.is_file() {
+        return Err(Errno::EACCES);
+    }
+    let id = thread.env.identity.lock().clone();
+    super::path::evaluate_access_permissions(
+        libc::X_OK,
+        super::path::LINUX_AT_EACCESS,
+        false,
+        false,
+        meta.mode(),
+        meta.uid(),
+        meta.gid(),
+        &id,
+    )
 }
 
 fn resolve_proc_fd_link(
@@ -67,7 +97,52 @@ fn resolve_proc_fd_link(
         // so our shebang handler can resolve the interpreter
         // through the jail's VFS.
         let has_shebang = read_shebang_via_proc_fd(host_path, thread.pid)?.is_some();
-        if !has_shebang {
+        if has_shebang {
+            info!(
+                ?current_cmd_guest,
+                ?host_path,
+                fd,
+                "Proc fd link has shebang, reifying instead of FD bypass"
+            );
+        } else if let Some(interp_path) = read_elf_interp(host_path)? {
+            let cwd = thread.env.cwd();
+            let interp_res = thread.vfs.lock().resolve(
+                Path::new(&interp_path),
+                Intent::Read,
+                Links::Follow,
+                &cwd,
+            );
+            match interp_res {
+                Ok(r) if r.is_mount_transformed => {
+                    info!(
+                        ?current_cmd_guest,
+                        ?host_path,
+                        ?interp_path,
+                        fd,
+                        "Proc fd link has virtualized PT_INTERP, reifying instead of FD bypass"
+                    );
+                }
+                Ok(_) => {
+                    info!(
+                        ?current_cmd_guest,
+                        ?host_path,
+                        fd,
+                        "Proc fd link detected: extracting FD for execveat bypass"
+                    );
+                    return Ok(ProcFdResolution::BypassWithFd { fd });
+                }
+                Err(e) => {
+                    let errno = e.into_nix();
+                    debug!(
+                        ?current_cmd_guest,
+                        ?interp_path,
+                        ?errno,
+                        "Proc fd link PT_INTERP failed VFS lookup, suppressing execve"
+                    );
+                    return Ok(ProcFdResolution::Suppressed(errno));
+                }
+            }
+        } else {
             info!(
                 ?current_cmd_guest,
                 ?host_path,
@@ -76,13 +151,6 @@ fn resolve_proc_fd_link(
             );
             return Ok(ProcFdResolution::BypassWithFd { fd });
         }
-
-        info!(
-            ?current_cmd_guest,
-            ?host_path,
-            fd,
-            "Proc fd link has shebang, reifying instead of FD bypass"
-        );
     } else {
         info!(
             ?current_cmd_guest,
@@ -95,7 +163,7 @@ fn resolve_proc_fd_link(
     Ok(ProcFdResolution::Reified(reified))
 }
 
-fn resolve_symlink_target(host_path: &Path, current_cmd_guest: &Path) -> Result<PathBuf> {
+fn resolve_symlink_target(host_path: &Path, current_cmd_guest: &Path) -> std::io::Result<PathBuf> {
     let target = fs::read_link(host_path)?;
     let new_cmd_guest = if target.is_absolute() {
         normalize_path(&target)
@@ -113,29 +181,17 @@ fn resolve_symlink_target(host_path: &Path, current_cmd_guest: &Path) -> Result<
 fn parse_shebang_and_build_argv(
     tracee_pid: Pid,
     host_path: &Path,
-    current_cmd_guest: &Path,
+    invoked_script_guest: &Path,
     argv: &[OsString],
 ) -> Result<Option<(PathBuf, Vec<OsString>)>> {
     if let Some(shebang) = read_shebang_via_proc_fd(host_path, tracee_pid)? {
         info!(?shebang, "Found shebang in script");
-        let shebang_bytes = shebang.as_bytes();
-        let mut parts = shebang_bytes.splitn(2, |&b| b == b' ' || b == b'\t');
-
-        let interp_path_bytes = parts.next().ok_or_else(|| anyhow!("empty shebang"))?;
-        let interp_path = OsStr::from_bytes(interp_path_bytes).to_os_string();
-
-        let interp_arg = parts.next().and_then(|remaining_bytes| {
-            remaining_bytes
-                .iter()
-                .position(|&b| b != b' ' && b != b'\t')
-                .map(|pos| &remaining_bytes[pos..])
-                .filter(|trimmed| !trimmed.is_empty())
-                .map(|trimmed| OsStr::from_bytes(trimmed).to_os_string())
-        });
+        let (interp_path, interp_arg) =
+            parse_shebang_line(&shebang).ok_or_else(|| anyhow!("empty shebang"))?;
 
         let mut new_argv = vec![interp_path.clone()];
         new_argv.extend(interp_arg);
-        new_argv.push(current_cmd_guest.to_path_buf().into_os_string());
+        new_argv.push(invoked_script_guest.to_path_buf().into_os_string());
         new_argv.extend(argv.iter().skip(1).cloned());
 
         return Ok(Some((PathBuf::from(interp_path), new_argv)));
@@ -143,12 +199,14 @@ fn parse_shebang_and_build_argv(
     Ok(None)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn resolve_elf_interpreter(
     vfs: &VFS,
     cwd: &Path,
     host_path: &Path,
     interp_path: OsString,
     final_bin_guest_path: PathBuf,
+    invoked_guest_path: PathBuf,
     argv: Vec<OsString>,
 ) -> Result<ResolvedTarget> {
     info!(?interp_path, "Found PT_INTERP in ELF binary");
@@ -157,7 +215,18 @@ fn resolve_elf_interpreter(
 
     match resolved_interp {
         Ok(interp_res) => {
+            if interp_res.suppress_syscall {
+                return Ok(ResolvedTarget::Suppressed(Errno::EACCES));
+            }
             if interp_res.is_mount_transformed {
+                if interp_res.file_type.is_none() {
+                    debug!(
+                        guest_interp = ?interp_path,
+                        host_interp = %interp_res.host_path.display(),
+                        "Virtualized PT_INTERP does not exist in mount, suppressing with ENOENT"
+                    );
+                    return Ok(ResolvedTarget::Suppressed(Errno::ENOENT));
+                }
                 info!(
                     guest_interp = ?interp_path,
                     host_interp = %interp_res.host_path.display(),
@@ -167,6 +236,7 @@ fn resolve_elf_interpreter(
                     loader_host_path: interp_res.host_path,
                     loader_guest_path: PathBuf::from(interp_path),
                     final_bin_guest_path,
+                    invoked_guest_path,
                     argv,
                 })
             } else {
@@ -178,13 +248,14 @@ fn resolve_elf_interpreter(
                 })
             }
         }
-        Err(_) => {
-            info!("Interpreter not found, letting execve/execveat fail naturally");
-            Ok(ResolvedTarget::Direct {
-                final_bin_host_path: host_path.to_path_buf(),
-                final_bin_guest_path,
-                argv,
-            })
+        Err(e) => {
+            let errno = e.into_nix();
+            debug!(
+                guest_interp = ?interp_path,
+                ?errno,
+                "PT_INTERP failed VFS lookup, suppressing execve instead of falling back to host"
+            );
+            Ok(ResolvedTarget::Suppressed(errno))
         }
     }
 }
@@ -195,21 +266,25 @@ fn resolve_exec_target(
     argv: Vec<OsString>,
     nofollow: bool,
 ) -> Result<ResolvedTarget> {
-    let cmd_guest_clone = cmd_guest.clone();
-    resolve_exec_target_rec(thread, cmd_guest, cmd_guest_clone, argv, 0, nofollow)
+    let invoked = cmd_guest.clone();
+    resolve_exec_target_rec(thread, cmd_guest, invoked, argv, 0, nofollow)
 }
 
 fn resolve_exec_target_rec(
     thread: &mut TracedThread,
     current_cmd_guest: PathBuf,
-    final_bin_guest_path: PathBuf,
+    invoked_guest_path: PathBuf,
     argv: Vec<OsString>,
     iterations: usize,
     nofollow: bool,
 ) -> Result<ResolvedTarget> {
-    const MAX_EXEC_ITERATIONS: usize = 10;
+    const MAX_EXEC_ITERATIONS: usize = 40;
     if iterations >= MAX_EXEC_ITERATIONS {
-        bail!("Too many levels of symbolic links or interpreters");
+        debug!(
+            ?current_cmd_guest,
+            iterations, "Too many levels of symbolic links or interpreters, suppressing with ELOOP"
+        );
+        return Ok(ResolvedTarget::Suppressed(Errno::ELOOP));
     }
 
     let cwd = thread.env.cwd();
@@ -269,14 +344,20 @@ fn resolve_exec_target_rec(
                         false,
                     );
                 }
+                ProcFdResolution::Suppressed(errno) => {
+                    return Ok(ResolvedTarget::Suppressed(errno));
+                }
             }
         }
 
-        let new_cmd_guest = resolve_symlink_target(&resolved.host_path, &current_cmd_guest)?;
+        let new_cmd_guest = match resolve_symlink_target(&resolved.host_path, &current_cmd_guest) {
+            Ok(p) => p,
+            Err(e) => return Ok(ResolvedTarget::Suppressed(e.into_nix())),
+        };
         return resolve_exec_target_rec(
             thread,
             new_cmd_guest,
-            current_cmd_guest,
+            invoked_guest_path,
             argv,
             iterations + 1,
             false,
@@ -284,8 +365,16 @@ fn resolve_exec_target_rec(
     }
 
     if let Some((interp, new_argv)) =
-        parse_shebang_and_build_argv(thread.pid, &resolved.host_path, &current_cmd_guest, &argv)?
+        parse_shebang_and_build_argv(thread.pid, &resolved.host_path, &invoked_guest_path, &argv)?
     {
+        if let Err(errno) = check_exec_permission(thread, &resolved.host_path) {
+            debug!(
+                ?current_cmd_guest,
+                ?errno,
+                "Shebang script lacks execute permission, suppressing execve"
+            );
+            return Ok(ResolvedTarget::Suppressed(errno));
+        }
         return resolve_exec_target_rec(
             thread,
             interp.clone(),
@@ -303,9 +392,20 @@ fn resolve_exec_target_rec(
             &cwd,
             &resolved.host_path,
             interp_path,
-            final_bin_guest_path,
+            current_cmd_guest,
+            invoked_guest_path,
             argv,
         )?;
+        if matches!(target, ResolvedTarget::VirtualizedLoader { .. })
+            && let Err(errno) = check_exec_permission(thread, &resolved.host_path)
+        {
+            debug!(
+                host_path = ?resolved.host_path,
+                ?errno,
+                "Virtualized ELF target lacks execute permission, suppressing execve"
+            );
+            return Ok(ResolvedTarget::Suppressed(errno));
+        }
         return Ok(target);
     }
 
@@ -361,6 +461,9 @@ pub fn entry_stop(
     };
     let nofollow = is_execveat && (execveat_flags & libc::AT_SYMLINK_NOFOLLOW as u32) != 0;
 
+    let reified_base = thread.work.reified_proc_fds.len();
+    syscall.tracked.reified_proc_fd_base = Some(reified_base);
+
     let resolved = if is_execveat
         && command_path.as_os_str().is_empty()
         && (execveat_flags & libc::AT_EMPTY_PATH as u32) != 0
@@ -385,29 +488,7 @@ pub fn entry_stop(
             } else {
                 match resolve_proc_fd_link(thread, &proc_fd, &proc_fd)? {
                     ProcFdResolution::BypassWithFd { fd } => {
-                        if let Ok(Some(interp_path)) = read_elf_interp(&proc_fd) {
-                            let cwd = thread.env.cwd();
-                            let needs_virt = thread
-                                .vfs
-                                .lock()
-                                .resolve(Path::new(&interp_path), Intent::Read, Links::Follow, &cwd)
-                                .is_ok_and(|r| r.is_mount_transformed);
-                            if needs_virt {
-                                let reified = reify_proc_fd(thread, &proc_fd)?;
-                                resolve_exec_target_rec(
-                                    thread,
-                                    reified.clone(),
-                                    reified,
-                                    argv,
-                                    0,
-                                    false,
-                                )?
-                            } else {
-                                ResolvedTarget::ExecveatWithFd { fd, argv }
-                            }
-                        } else {
-                            ResolvedTarget::ExecveatWithFd { fd, argv }
-                        }
+                        ResolvedTarget::ExecveatWithFd { fd, argv }
                     }
                     ProcFdResolution::Reified(reified_path) => resolve_exec_target_rec(
                         thread,
@@ -417,6 +498,7 @@ pub fn entry_stop(
                         0,
                         false,
                     )?,
+                    ProcFdResolution::Suppressed(errno) => ResolvedTarget::Suppressed(errno),
                 }
             }
         }
@@ -440,6 +522,7 @@ pub fn entry_stop(
 
     match resolved {
         ResolvedTarget::Suppressed(errno) => {
+            thread.work.reified_proc_fds.truncate(reified_base);
             syscall.suppress(Err(errno), entry_regs)?;
         }
         ResolvedTarget::ExecveatWithFd { fd, argv } => {
@@ -470,13 +553,22 @@ pub fn entry_stop(
             loader_host_path,
             loader_guest_path,
             final_bin_guest_path,
+            invoked_guest_path,
             argv,
         } => {
             syscall.tracked.exec_guest_path = Some(final_bin_guest_path.clone());
 
-            let mut c_argv = Vec::with_capacity(argv.len() + 1);
+            let orig_argv0 = argv.first().map(|s| s.as_os_str());
+            let use_argv0 = orig_argv0.is_some() && loader_supports_argv0(&loader_host_path);
+            let mut c_argv = Vec::with_capacity(argv.len() + if use_argv0 { 3 } else { 1 });
             c_argv.push(loader_guest_path.try_to_crope().nix()?);
-            c_argv.push(final_bin_guest_path.try_to_crope().nix()?);
+            if let Some(a0) = orig_argv0.filter(|_| use_argv0) {
+                c_argv.push(CRope::from_bytes(b"--argv0"));
+                c_argv.push(a0.try_to_crope().nix()?);
+                c_argv.push(final_bin_guest_path.try_to_crope().nix()?);
+            } else {
+                c_argv.push(invoked_guest_path.try_to_crope().nix()?);
+            }
             for arg in argv.iter().skip(1) {
                 c_argv.push(arg.try_to_crope().nix()?);
             }
@@ -588,7 +680,16 @@ pub fn exec_event_stop(
         thread.env.mm.lock().exe_guest_path = Some(exe_path);
     }
 
+    // Reclaim any reified proc-fd temp files from previous process images while
+    // keeping those created for this newly exec'd image alive.
+    let reified_base = syscall.tracked.reified_proc_fd_base.take();
+
     syscall.reset();
+
+    if let Some(base) = reified_base {
+        let drop_len = base.min(thread.work.reified_proc_fds.len());
+        thread.work.reified_proc_fds.drain(..drop_len);
+    }
 
     let sibling_pids: HashSet<Pid> = threads
         .iter()

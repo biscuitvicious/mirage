@@ -203,6 +203,11 @@ pub struct TrackedSyscallState {
     /// `MmState::exe_guest_path` at the PTRACE_EVENT_EXEC stop.
     pub exec_guest_path: Option<PathBuf>,
 
+    /// Length of `thread.work.reified_proc_fds` before this `execve`/`execveat`
+    /// entry stop. On failure, entries from this index onward are dropped; on
+    /// `PTRACE_EVENT_EXEC`, older entries (`0..base`) are dropped.
+    pub reified_proc_fd_base: Option<usize>,
+
     /// Saved `AF_UNIX` `bind(2)` mapping so exit stop can register
     /// `wire_path`/`host_path -> original_guest_path` on `Ok(0)`.
     pub unix_bind: Option<PendingUnixBind>,

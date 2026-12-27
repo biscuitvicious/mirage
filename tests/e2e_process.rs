@@ -10752,3 +10752,290 @@ fn test_scratch_dynamic_growth_large_execve_and_register_restoration(
     let _: () = probe(())?;
     Ok(())
 }
+
+/// Bootstrap must handle >64 KiB trampoline payloads without pipe deadlock,
+/// propagate configured `env` + `HOSTNAME` and `--mkdir` to in-guest closures,
+/// tolerate non-UTF-8 env vars under INFO logging, and resolve `#!` shebangs
+/// through VFS for root commands.
+#[test]
+fn test_bootstrap_large_payload_closure_env_mkdir_and_shebang() -> Result<()> {
+    use std::{
+        ffi::OsString,
+        os::unix::{ffi::OsStringExt, fs::PermissionsExt},
+    };
+
+    let tmp = tempfile::tempdir()?;
+    let script_dir = tmp.path().join("scripts");
+    let mk_dir = tmp.path().join("mk_root");
+    fs::create_dir_all(&script_dir)?;
+    fs::create_dir_all(&mk_dir)?;
+
+    // Root `#!` script pointing to a virtualized interpreter path `/s20_sh_bin`.
+    let script_path = script_dir.join("hello.sh");
+    fs::write(&script_path, "#!/s20_sh_bin\necho \"shebang_ok:$1\"\n")?;
+    fs::set_permissions(&script_path, fs::Permissions::from_mode(0o755))?;
+
+    // 1. > 64 KiB trampoline payload + non-UTF-8 env var + root `#!` shebang.
+    let big_val = "X".repeat(96 * 1024);
+    let mut non_utf8_env = OsString::from("NON_UTF8_S20=");
+    non_utf8_env.push(OsString::from_vec(vec![0xff, 0xfe, b'a']));
+    let out = mirage::Mirage::new()
+        .mount(mirage::Mount::Bind {
+            mount_point: std::path::PathBuf::from("/s20_scripts"),
+            host: script_dir,
+            mode: Some(AccessMode::ReadOnly),
+        })
+        .mount(mirage::Mount::Bind {
+            mount_point: std::path::PathBuf::from("/s20_sh_bin"),
+            host: std::path::PathBuf::from("/bin/sh"),
+            mode: Some(AccessMode::ReadOnly),
+        })
+        .env(format!("BIG_S20_PAYLOAD={big_val}"))
+        .env(non_utf8_env)
+        .output_ref("/s20_scripts/hello.sh", ["from_root"])?;
+    assert!(
+        out.status.success(),
+        "root shebang with >64KiB payload failed: status={:?} stderr={}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        "shebang_ok:from_root"
+    );
+
+    // 2. In-guest closure receives configured env vars, virtual HOSTNAME, and auto-creates missing
+    //    workdir when `--mkdir` is set.
+    let mirage = mirage::Mirage::new()
+        .mount(mirage::Mount::Bind {
+            mount_point: std::path::PathBuf::from("/s20_mk"),
+            host: mk_dir.clone(),
+            mode: Some(AccessMode::ReadWrite),
+        })
+        .workdir("/s20_mk/auto_created")
+        .mkdir(true)
+        .hostname("s20-closure-host")
+        .env("S20_CLOSURE_VAR=visible_in_closure");
+
+    let probe = register_guest_entrypoint!(&mirage, |_unused: ()| -> GuestResult<(), String> {
+        let mut failures: Vec<String> = Vec::new();
+        if std::env::var("S20_CLOSURE_VAR").ok().as_deref() != Some("visible_in_closure") {
+            failures.push(format!(
+                "closure env S20_CLOSURE_VAR missing: {:?}",
+                std::env::var("S20_CLOSURE_VAR")
+            ));
+        }
+        if std::env::var("HOSTNAME").ok().as_deref() != Some("s20-closure-host") {
+            failures.push(format!(
+                "closure HOSTNAME mismatch: {:?}",
+                std::env::var("HOSTNAME")
+            ));
+        }
+        match std::env::current_dir() {
+            Ok(d) if d == std::path::Path::new("/s20_mk/auto_created") => {}
+            other => failures.push(format!("closure workdir mismatch: {other:?}")),
+        }
+        if !failures.is_empty() {
+            return Err(failures.join("\n"));
+        }
+        Ok(())
+    });
+    let _: () = probe(())?;
+    assert!(mk_dir.join("auto_created").is_dir());
+    Ok(())
+}
+
+/// `execve` secondary fidelity: `VirtualizedLoader` preserves `argv[0]`
+/// (including BusyBox multi-call applets on Alpine), enforces `+x` on `#!`
+/// scripts and virtualized ELF binaries, passes the original invoked symlink
+/// path to `#!` interpreters, and returns `ELOOP` (never bailing) on symlink
+/// loops.
+#[apply(gauntlet_test)]
+fn test_execve_argv0_exec_perms_shebang_symlink_and_eloop(
+    #[case] gauntlet: Gauntlet,
+) -> Result<()> {
+    if !gauntlet.is_library() {
+        return Ok(());
+    }
+
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempfile::tempdir()?;
+    let rw = tmp.path().join("rw");
+    fs::create_dir_all(&rw)?;
+
+    fs::write(rw.join("noexec.sh"), "#!/bin/sh\necho should_not_run\n")?;
+    fs::set_permissions(rw.join("noexec.sh"), fs::Permissions::from_mode(0o644))?;
+
+    fs::write(rw.join("real_script.sh"), "#!/bin/sh\nprintf '%s' \"$0\"\n")?;
+    fs::set_permissions(rw.join("real_script.sh"), fs::Permissions::from_mode(0o755))?;
+    std::os::unix::fs::symlink("real_script.sh", rw.join("link_script.sh"))?;
+
+    std::os::unix::fs::symlink("loop_b", rw.join("loop_a"))?;
+    std::os::unix::fs::symlink("loop_a", rw.join("loop_b"))?;
+
+    // 2-hop symlink chain to a shell binary (basename `sh` so BusyBox multi-call
+    // recognizes the preserved `argv[0]` on Alpine).
+    fs::create_dir_all(rw.join("hop_dir"))?;
+    std::os::unix::fs::symlink("/bin/sh", rw.join("sh_hop1"))?;
+    std::os::unix::fs::symlink("../sh_hop1", rw.join("hop_dir/sh"))?;
+
+    // Copy a host dynamic ELF (if host `/bin/true` has a PT_INTERP absent from
+    // Alpine) so `case_7_alpine_bind_lib` can verify a missing guest PT_INTERP
+    // returns ENOENT instead of silently falling back to the host loader.
+    let mut has_foreign_elf = false;
+    if gauntlet.is_alpine()
+        && fs::read("/bin/true").is_ok_and(|b| b.windows(8).any(|w| w == b"ld-linux"))
+        && fs::copy("/bin/true", rw.join("foreign_elf")).is_ok()
+    {
+        let _ = fs::set_permissions(rw.join("foreign_elf"), fs::Permissions::from_mode(0o755));
+        has_foreign_elf = true;
+    }
+
+    let is_alpine = gauntlet.is_alpine();
+
+    let mut mounts = gauntlet.mounts.clone();
+    mounts.push(mirage::Mount::Bind {
+        mount_point: std::path::PathBuf::from("/rw_s20"),
+        host: rw,
+        mode: Some(AccessMode::ReadWrite),
+    });
+    let gauntlet = gauntlet.with_mounts(mounts);
+
+    let mirage = case_mirage(&gauntlet);
+    let probe = register_guest_entrypoint!(&mirage, |is_alpine: bool,
+                                                     has_foreign_elf: bool|
+     -> GuestResult<(), String> {
+        use std::os::unix::process::CommandExt;
+        let mut failures: Vec<String> = Vec::new();
+        let last_err = || io::Error::last_os_error().raw_os_error().unwrap_or(0);
+
+        // 1. Non-executable `#!` script must fail EACCES (never run interpreter!).
+        let err_noexec = std::process::Command::new("/rw_s20/noexec.sh")
+            .output()
+            .err()
+            .and_then(|e| e.raw_os_error());
+        if err_noexec != Some(libc::EACCES) {
+            failures.push(format!(
+                "exec non-executable shebang script: expected EACCES, got {err_noexec:?}"
+            ));
+        }
+
+        // 2. Original invoked symlink path is passed as `$0` to `#!` interpreter.
+        match std::process::Command::new("/rw_s20/link_script.sh").output() {
+            Ok(out) if out.status.success() => {
+                let got = String::from_utf8_lossy(&out.stdout);
+                if got != "/rw_s20/link_script.sh" {
+                    failures.push(format!(
+                        "shebang symlink $0: expected /rw_s20/link_script.sh, got {got:?}"
+                    ));
+                }
+            }
+            other => failures.push(format!("shebang symlink exec failed: {other:?}")),
+        }
+
+        // 3. Symlink loop in execve returns ELOOP (never kills guest via tracer bail!).
+        let argv = [c"/rw_s20/loop_a".as_ptr(), std::ptr::null()];
+        let envp = [std::ptr::null()];
+        let rc = unsafe { libc::execve(c"/rw_s20/loop_a".as_ptr(), argv.as_ptr(), envp.as_ptr()) };
+        if rc != -1 || last_err() != libc::ELOOP {
+            failures.push(format!(
+                "execve(symlink_loop): expected (-1, ELOOP), got ({rc}, {})",
+                last_err()
+            ));
+        }
+
+        // 4. VirtualizedLoader preserves custom argv[0] (including BusyBox multi-call applet
+        //    dispatch on Alpine ld-musl!).
+        if is_alpine {
+            match std::process::Command::new("/bin/busybox")
+                .arg0("ash")
+                .args(["-c", "printf '%s' \"$0\""])
+                .output()
+            {
+                Ok(out) if out.status.success() => {
+                    let got = String::from_utf8_lossy(&out.stdout);
+                    if got != "ash" {
+                        failures.push(format!(
+                            "Alpine busybox arg0('ash'): expected 'ash', got {got:?}"
+                        ));
+                    }
+                }
+                other => failures.push(format!("Alpine busybox arg0('ash') failed: {other:?}")),
+            }
+            match std::process::Command::new("/bin/busybox")
+                .arg0("echo")
+                .arg("s20_busybox_ok")
+                .output()
+            {
+                Ok(out) if out.status.success() => {
+                    let got = String::from_utf8_lossy(&out.stdout);
+                    if got.trim() != "s20_busybox_ok" {
+                        failures.push(format!(
+                            "Alpine busybox arg0('echo'): expected 's20_busybox_ok', got {got:?}"
+                        ));
+                    }
+                }
+                other => failures.push(format!("Alpine busybox arg0('echo') failed: {other:?}")),
+            }
+        } else {
+            match std::process::Command::new("/bin/sh")
+                .arg0("custom_s20_argv0")
+                .args(["-c", "printf '%s' \"$0\""])
+                .output()
+            {
+                Ok(out) if out.status.success() => {
+                    let got = String::from_utf8_lossy(&out.stdout);
+                    if got != "custom_s20_argv0" {
+                        failures.push(format!(
+                            "execve custom argv[0]: expected 'custom_s20_argv0', got {got:?}"
+                        ));
+                    }
+                }
+                other => failures.push(format!("custom argv[0] exec failed: {other:?}")),
+            }
+        }
+
+        if is_alpine {
+            // Non-executable copy of ELF binary must fail EACCES even under VirtualizedLoader!
+            let _ = fs::copy("/bin/busybox", "/rw_s20/noexec_elf");
+            let _ = fs::set_permissions("/rw_s20/noexec_elf", fs::Permissions::from_mode(0o644));
+            let err_elf = std::process::Command::new("/rw_s20/noexec_elf")
+                .output()
+                .err()
+                .and_then(|e| e.raw_os_error());
+            if err_elf != Some(libc::EACCES) {
+                failures.push(format!(
+                    "exec non-executable Alpine ELF: expected EACCES, got {err_elf:?}"
+                ));
+            }
+            if has_foreign_elf {
+                let err_foreign = std::process::Command::new("/rw_s20/foreign_elf")
+                    .output()
+                    .err()
+                    .and_then(|e| e.raw_os_error());
+                if err_foreign != Some(libc::ENOENT) {
+                    failures.push(format!(
+                        "exec host-glibc ELF inside Alpine (missing PT_INTERP): expected ENOENT, got {err_foreign:?}"
+                    ));
+                }
+            }
+        }
+
+        // 5. 2-hop symlink to shell binary resolves and runs cleanly.
+        match std::process::Command::new("/rw_s20/hop_dir/sh")
+            .args(["-c", "printf 'hop2_ok'"])
+            .output()
+        {
+            Ok(out) if out.status.success() && out.stdout == b"hop2_ok" => {}
+            other => failures.push(format!("2-hop symlink exec failed: {other:?}")),
+        }
+
+        if !failures.is_empty() {
+            return Err(failures.join("\n"));
+        }
+        Ok(())
+    });
+    let _: () = probe(is_alpine, has_foreign_elf)?;
+    Ok(())
+}

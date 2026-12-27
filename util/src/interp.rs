@@ -1,12 +1,38 @@
 use std::{
-    ffi::OsString,
-    fs::File,
+    collections::HashMap,
+    ffi::{OsStr, OsString},
+    fs::{self, File},
     io::{Read, Seek, SeekFrom},
-    os::unix::ffi::OsStringExt,
+    os::unix::{
+        ffi::{OsStrExt, OsStringExt},
+        fs::MetadataExt,
+    },
     path::Path,
+    sync::{Mutex, OnceLock},
 };
 
 use anyhow::Result;
+
+/// Split a parsed `#!` interpreter line (already trimmed of leading/trailing
+/// spaces/tabs) into `(interpreter_path, optional_single_arg)`, matching Linux
+/// `fs/binfmt_script.c`.
+pub fn parse_shebang_line(shebang: &OsStr) -> Option<(OsString, Option<OsString>)> {
+    let bytes = shebang.as_bytes();
+    if bytes.is_empty() {
+        return None;
+    }
+    let mut parts = bytes.splitn(2, |&b| b == b' ' || b == b'\t');
+    let interp_bytes = parts.next().filter(|b| !b.is_empty())?;
+    let interp = OsStr::from_bytes(interp_bytes).to_os_string();
+    let arg = parts.next().and_then(|rest| {
+        rest.iter()
+            .position(|&b| b != b' ' && b != b'\t')
+            .map(|pos| &rest[pos..])
+            .filter(|trimmed| !trimmed.is_empty())
+            .map(|trimmed| OsStr::from_bytes(trimmed).to_os_string())
+    });
+    Some((interp, arg))
+}
 
 /// Read shebang interpreter from a reader in chunks, up to libc::PATH_MAX limit
 pub fn read_script_interpreter<R: Read>(mut reader: R) -> Result<Option<OsString>> {
@@ -122,12 +148,29 @@ pub fn read_elf_interp(binary_path: &Path) -> Result<Option<OsString>> {
     let phdr_entry_size = u16_from(header[54..56].try_into().unwrap()) as usize;
     let phdr_count = u16_from(header[56..58].try_into().unwrap()) as usize;
 
-    // Read program headers
-    file.seek(SeekFrom::Start(phdr_offset))?;
+    // Validate ELF64 program header dimensions defensively: Elf64_Phdr is 56
+    // bytes, and malformed/corrupt binaries must return Ok(None) so the kernel
+    // can fail execve with ENOEXEC rather than panicking or OOMing the tracer.
+    const MIN_ELF64_PHDR_SIZE: usize = 56;
+    const MAX_PHDR_ENTRY_SIZE: usize = 4096;
+    const MAX_PHDR_COUNT: usize = 4096;
+    if phdr_count == 0
+        || phdr_count > MAX_PHDR_COUNT
+        || !(MIN_ELF64_PHDR_SIZE..=MAX_PHDR_ENTRY_SIZE).contains(&phdr_entry_size)
+    {
+        return Ok(None);
+    }
 
+    // Read program headers
+    if file.seek(SeekFrom::Start(phdr_offset)).is_err() {
+        return Ok(None);
+    }
+
+    let mut phdr = vec![0u8; phdr_entry_size];
     for _ in 0..phdr_count {
-        let mut phdr = vec![0u8; phdr_entry_size];
-        file.read_exact(&mut phdr)?;
+        if file.read_exact(&mut phdr).is_err() {
+            return Ok(None);
+        }
 
         // PT_INTERP = 3
         let p_type = u32_from(phdr[0..4].try_into().unwrap());
@@ -136,17 +179,27 @@ pub fn read_elf_interp(binary_path: &Path) -> Result<Option<OsString>> {
             // Found PT_INTERP
             let offset = u64_from(phdr[8..16].try_into().unwrap());
             let filesz = u64_from(phdr[32..40].try_into().unwrap());
+            if filesz == 0 || filesz > libc::PATH_MAX as u64 {
+                return Ok(None);
+            }
 
             // Read interpreter path
-            file.seek(SeekFrom::Start(offset))?;
+            if file.seek(SeekFrom::Start(offset)).is_err() {
+                return Ok(None);
+            }
             let mut interp_buf = vec![0u8; filesz as usize];
-            file.read_exact(&mut interp_buf)?;
+            if file.read_exact(&mut interp_buf).is_err() {
+                return Ok(None);
+            }
 
             // Find null terminator
             let len = interp_buf
                 .iter()
                 .position(|&b| b == 0)
                 .unwrap_or(interp_buf.len());
+            if len == 0 {
+                return Ok(None);
+            }
             let interp_path = OsString::from_vec(interp_buf[..len].to_vec());
 
             return Ok(Some(interp_path));
@@ -155,6 +208,39 @@ pub fn read_elf_interp(binary_path: &Path) -> Result<Option<OsString>> {
 
     // No PT_INTERP found (static binary)
     Ok(None)
+}
+
+fn elf_bytes_support_argv0(bytes: &[u8]) -> bool {
+    bytes.windows(9).any(|w| w == b"\0--argv0\0")
+        || (bytes.windows(4).any(|w| w == b"musl") && bytes.windows(7).any(|w| w == b"\0argv0\0"))
+}
+
+/// Detect whether the dynamic linker at `loader_host_path` accepts
+/// `--argv0 <name>` before the target binary path (glibc >= 2.33, musl >= 1.2.3).
+///
+/// Results are cached per `(st_dev, st_ino)` for the lifetime of the process.
+/// Android Bionic `linker64` carries neither marker and safely returns `false`.
+pub fn loader_supports_argv0(loader_host_path: &Path) -> bool {
+    static CACHE: OnceLock<Mutex<HashMap<(u64, u64), bool>>> = OnceLock::new();
+    const MAX_LOADER_SCAN_BYTES: u64 = 32 * 1024 * 1024;
+
+    let Ok(meta) = fs::metadata(loader_host_path) else {
+        return false;
+    };
+    if !meta.is_file() || meta.len() > MAX_LOADER_SCAN_BYTES {
+        return false;
+    }
+    let key = (meta.dev(), meta.ino());
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(&cached) = cache.lock().unwrap().get(&key) {
+        return cached;
+    }
+
+    let supports = fs::read(loader_host_path)
+        .map(|bytes| elf_bytes_support_argv0(&bytes))
+        .unwrap_or(false);
+    cache.lock().unwrap().insert(key, supports);
+    supports
 }
 
 #[cfg(test)]
@@ -289,6 +375,65 @@ mod tests {
             parsed.map(|o| o.to_string_lossy().into_owned()),
             Some("/bin/sh".to_string())
         );
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_read_elf_interp_malformed_returns_ok_none() -> Result<()> {
+        // 1. Truncated program header table
+        let mut f1 = NamedTempFile::new()?;
+        let mut hdr = [0u8; 64];
+        hdr[0..4].copy_from_slice(b"\x7fELF");
+        hdr[4] = 2; // 64-bit
+        hdr[5] = 1; // little-endian
+        hdr[32..40].copy_from_slice(&64u64.to_le_bytes()); // e_phoff = 64
+        hdr[54..56].copy_from_slice(&56u16.to_le_bytes()); // e_phentsize = 56
+        hdr[56..58].copy_from_slice(&2u16.to_le_bytes()); // e_phnum = 2 (missing!)
+        f1.write_all(&hdr)?;
+        assert_eq!(read_elf_interp(f1.path())?, None);
+
+        // 2. Undersized e_phentsize (< 56) must not panic on slice indexing!
+        let mut f2 = NamedTempFile::new()?;
+        hdr[54..56].copy_from_slice(&8u16.to_le_bytes());
+        hdr[56..58].copy_from_slice(&1u16.to_le_bytes());
+        f2.write_all(&hdr)?;
+        f2.write_all(&[0u8; 64])?;
+        assert_eq!(read_elf_interp(f2.path())?, None);
+
+        // 3. Absurd PT_INTERP p_filesz (e.g. 1 GiB) must return Ok(None) without OOM!
+        let mut f3 = NamedTempFile::new()?;
+        hdr[54..56].copy_from_slice(&56u16.to_le_bytes());
+        hdr[56..58].copy_from_slice(&1u16.to_le_bytes());
+        let mut phdr = [0u8; 56];
+        phdr[0..4].copy_from_slice(&3u32.to_le_bytes()); // PT_INTERP
+        phdr[8..16].copy_from_slice(&120u64.to_le_bytes()); // p_offset
+        phdr[32..40].copy_from_slice(&(1u64 << 30).to_le_bytes()); // p_filesz = 1 GiB!
+        f3.write_all(&hdr)?;
+        f3.write_all(&phdr)?;
+        assert_eq!(read_elf_interp(f3.path())?, None);
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_loader_supports_argv0_markers() -> Result<()> {
+        let mut glibc_like = NamedTempFile::new()?;
+        glibc_like.write_all(b"\x7fELF...padding\0--argv0\0rest")?;
+        assert!(loader_supports_argv0(glibc_like.path()));
+
+        let mut musl_like = NamedTempFile::new()?;
+        musl_like.write_all(b"\x7fELF...musl libc\0argv0\0rest")?;
+        assert!(loader_supports_argv0(musl_like.path()));
+
+        let mut bionic_like = NamedTempFile::new()?;
+        bionic_like.write_all(b"\x7fELF...linker64\0--other\0")?;
+        assert!(!loader_supports_argv0(bionic_like.path()));
+
+        // Non-musl binary with bare "\0argv0\0" must not false-positive.
+        let mut bare_argv0 = NamedTempFile::new()?;
+        bare_argv0.write_all(b"\x7fELF...other\0argv0\0")?;
+        assert!(!loader_supports_argv0(bare_argv0.path()));
 
         Ok(())
     }

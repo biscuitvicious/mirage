@@ -21,7 +21,7 @@
 - [x] **Step 17 (Action)** — [Implement chosen VFS cache invalidation design](#step-17-action--implement-chosen-vfs-cache-invalidation-design)
 - [x] **Step 18 (Action)** — [Harden TracerScratchArea growth, concurrency, signal safety, and register restoration](#step-18-action--harden-tracerscratcharea-growth-concurrency-signal-safety-and-register-restoration)
 - [x] **Step 19 (Experiment)** — [Probe VirtualizedLoader argv0 preservation across glibc, Alpine musl, and Android](#step-19-experiment--probe-virtualizedloader-argv0-preservation-across-glibc-alpine-musl-and-android) *(promoted → Step 20)*
-- [·] **Step 20 (Action)** — [Fix bootstrap, trampoline, in-guest closure env, and execve secondary fidelity](#step-20-action--fix-bootstrap-trampoline-in-guest-closure-env-and-execve-secondary-fidelity)
+- [x] **Step 20 (Action)** — [Fix bootstrap, trampoline, in-guest closure env, and execve secondary fidelity](#step-20-action--fix-bootstrap-trampoline-in-guest-closure-env-and-execve-secondary-fidelity)
 - [ ] **Step 21 (Action)** — [Harden seccomp BPF, cover missing syscall families, and fix rlimit/stat/chown virtualization](#step-21-action--harden-seccomp-bpf-cover-missing-syscall-families-and-fix-rlimitstatchown-virtualization)
 - [ ] **Step 22 (Experiment)** — [Compare per-hypervisor SIGCHLD wakeup fan-out against shared pipe](#step-22-experiment--compare-per-hypervisor-sigchld-wakeup-fan-out-against-shared-pipe)
 - [ ] **Step 23 (Action)** — [Implement chosen SIGCHLD wakeup demuxing and legacy wait_next fix](#step-23-action--implement-chosen-sigchld-wakeup-demuxing-and-legacy-wait_next-fix)

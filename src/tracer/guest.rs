@@ -628,6 +628,8 @@ pub(crate) fn dispatch_closure(payload: ClosurePayload) {
     // region (`catch_unwind` below surfaces its panics via the envelope).
     unsafe {
         libc::fcntl(payload.write_error_fd, libc::F_SETFD, libc::FD_CLOEXEC);
+        libc::fcntl(payload.env_fd, libc::F_SETFD, libc::FD_CLOEXEC);
+        libc::fcntl(payload.result_fd, libc::F_SETFD, libc::FD_CLOEXEC);
     }
 
     let outcome = (|| -> Result<()> {
@@ -802,6 +804,7 @@ pub(crate) fn spawn_closure<E: GuestSerialize, R: GuestSerialize, Err: GuestSeri
         .map_err(|e| anyhow!("failed to serialize the in-guest payload: {e}"))?;
     let env_fd = create_secret_fd(c"mirage-guest-env")?;
     write_fd_all(env_fd.as_raw_fd(), &payload_bytes)?;
+    unsafe { libc::lseek(env_fd.as_raw_fd(), 0, libc::SEEK_SET) };
 
     let result_fd = create_secret_fd(c"mirage-guest-result")?;
 
@@ -820,13 +823,10 @@ pub(crate) fn spawn_closure<E: GuestSerialize, R: GuestSerialize, Err: GuestSeri
     };
     let child = Child::spawn(init)?;
 
-    // The child inherited its own copies of the fds at posix_spawn; the
-    // parent's env copy is no longer needed (closing it does not affect the
-    // child's table entry). Mark both CLOEXEC for hygiene.
+    // The child inherited its own copies of the fds at posix_spawn (where
+    // `BootstrapInit::dispatch` temporarily cleared and restored `FD_CLOEXEC`
+    // inside `SPAWN_LOCK`); the parent's env copy is no longer needed.
     drop(env_fd);
-    unsafe {
-        libc::fcntl(result_fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC);
-    }
 
     Ok(GuestTask {
         child,
@@ -835,10 +835,14 @@ pub(crate) fn spawn_closure<E: GuestSerialize, R: GuestSerialize, Err: GuestSeri
     })
 }
 
-/// A private file for payloads: `memfd_create` (Linux 3.17+), falling back to
-/// an unlinked temp file (portable, incl. old Android/Termux kernels). Not
-/// CLOEXEC — the child inherits these fds through posix_spawn's exec.
-fn create_secret_fd(name: &CStr) -> Result<OwnedFd> {
+/// A private `FD_CLOEXEC` file for payloads: `memfd_create(MFD_CLOEXEC)`
+/// (Linux 3.17+), falling back to an unlinked temp file (portable, incl. old
+/// Android/Termux kernels). Callers that pass this fd to a spawned child must
+/// clear and restore `FD_CLOEXEC` inside `SPAWN_LOCK` so concurrent spawns
+/// never inherit sibling fds.
+pub(super) fn create_secret_fd(name: &CStr) -> Result<OwnedFd> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     const SYS_MEMFD_CREATE: libc::c_long = if cfg!(target_arch = "x86_64") {
         319
@@ -847,20 +851,19 @@ fn create_secret_fd(name: &CStr) -> Result<OwnedFd> {
     };
     #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     const SYS_MEMFD_CREATE: libc::c_long = -1;
+    const MFD_CLOEXEC: libc::c_uint = 1;
 
-    let fd = unsafe { libc::syscall(SYS_MEMFD_CREATE, name.as_ptr(), 0) };
+    let fd = unsafe { libc::syscall(SYS_MEMFD_CREATE, name.as_ptr(), MFD_CLOEXEC) };
     if fd >= 0 {
         // SAFETY: fresh fd from the kernel, exclusively ours.
         return Ok(unsafe { OwnedFd::from_raw_fd(fd as RawFd) });
     }
 
-    // Fallback: an unlinked temp file (O_TMPFILE when available).
+    // Fallback: an unlinked temp file (`OpenOptions` sets `O_CLOEXEC` on Linux).
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let dir = std::env::temp_dir();
-    let path = dir.join(format!(
-        ".mirage-guest-{}-{:?}",
-        std::process::id(),
-        std::thread::current().id()
-    ));
+    let path = dir.join(format!(".mirage-guest-{}-{seq}", std::process::id()));
     let file = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -876,7 +879,7 @@ fn create_secret_fd(name: &CStr) -> Result<OwnedFd> {
     Ok(file.into())
 }
 
-fn read_fd_to_end(fd: i32) -> Result<Vec<u8>> {
+pub(super) fn read_fd_to_end(fd: i32) -> Result<Vec<u8>> {
     let mut data = Vec::new();
     let mut chunk = [0u8; 4096];
     loop {
@@ -896,7 +899,7 @@ fn read_fd_to_end(fd: i32) -> Result<Vec<u8>> {
     Ok(data)
 }
 
-fn write_fd_all(fd: i32, bytes: &[u8]) -> Result<()> {
+pub(super) fn write_fd_all(fd: i32, bytes: &[u8]) -> Result<()> {
     let mut written = 0usize;
     while written < bytes.len() {
         let n = unsafe {

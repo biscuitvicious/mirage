@@ -6,7 +6,7 @@ use std::{
     fs,
     marker::PhantomData,
     os::{
-        fd::{FromRawFd, OwnedFd},
+        fd::{AsRawFd, FromRawFd, OwnedFd},
         unix::{ffi::OsStrExt, io::RawFd, process::ExitStatusExt},
     },
     path::{Path, PathBuf},
@@ -35,7 +35,9 @@ use unicat::{
     ffi::{CStringResultExt, TryIntoCString, TryToCRope},
     trunc::Truncate,
 };
-use util::interp::read_elf_interp;
+use util::interp::{
+    loader_supports_argv0, parse_shebang_line, read_elf_interp, read_script_interpreter,
+};
 
 use crate::{
     config::IdentityConfig,
@@ -157,8 +159,8 @@ pub struct BootstrapForkChild {
 #[derive(Debug)]
 pub struct BootstrapForkParent {
     pub tracee: TraceeThread,
-    pub read_error_fd: i32,
-    pub sync_pipe_write: i32,
+    pub read_error_fd: OwnedFd,
+    pub sync_pipe_write: OwnedFd,
     pub vfs: Shared<VFS>,
     pub stats: Shared<ProgramStats>,
     pub guest_workdir: PathBuf,
@@ -1245,52 +1247,8 @@ impl Bootstrap {
             );
         }
 
-        let resolved_bin = vfs
-            .resolve(Path::new(&cmd), Intent::Read, Links::Follow, &guest_workdir)
-            .with_context(|| format!("Failed to resolve command {:?}", cmd))?;
-        let host_bin_path = &resolved_bin.host_path;
-        let guest_exe_path = resolved_bin.guest_path.clone();
-
-        // If the binary has a PT_INTERP that lives inside a mount
-        // (e.g. musl ld inside an Alpine rootfs), we must execve the
-        // interpreter directly — the kernel resolves the interpreter
-        // path before ptrace can virtualize it.
-        let (host_cmd, argv) = if let Some(interp_guest) = read_elf_interp(host_bin_path)? {
-            let resolved_interp = vfs.resolve(
-                Path::new(&interp_guest),
-                Intent::Read,
-                Links::Follow,
-                &guest_workdir,
-            );
-            match resolved_interp {
-                Ok(ref ir) if ir.is_mount_transformed => {
-                    info!(
-                        guest_interp = ?interp_guest,
-                        host_interp = %ir.host_path.display(),
-                        "PT_INTERP is virtualized, bootstrapping via loader"
-                    );
-                    // execve the host interpreter. argv[0] = guest interpreter
-                    // (display name), argv[1] = guest binary (the interpreter
-                    // opens this, but its open is traced and VFS-resolved, so
-                    // it must be a guest path that maps through mounts), rest
-                    // unchanged (guest paths).
-                    ir.host_path.try_to_crope().nix()?;
-                    interp_guest.try_to_crope().nix()?;
-                    let mut new_argv = Vec::with_capacity(argv.len() + 1);
-                    new_argv.push(interp_guest);
-                    new_argv.push(cmd);
-                    new_argv.extend(argv.into_iter().skip(1));
-                    (ir.host_path.clone().into_os_string(), new_argv)
-                }
-                _ => {
-                    host_bin_path.try_to_crope().nix()?;
-                    (host_bin_path.clone().into_os_string(), argv)
-                }
-            }
-        } else {
-            host_bin_path.try_to_crope().nix()?;
-            (host_bin_path.clone().into_os_string(), argv)
-        };
+        let (host_cmd, argv, guest_exe_path) =
+            Self::resolve_root_command(&vfs, &guest_workdir, cmd, argv)?;
 
         Ok(Bootstrap::Init(BootstrapInit {
             vfs: Shared::new(vfs),
@@ -1312,6 +1270,104 @@ impl Bootstrap {
             closure: None,
             inherit_fds,
         }))
+    }
+
+    /// Resolve the root command through the VFS: follow `#!` shebangs
+    /// iteratively (up to 40 hops) so root script commands use virtualized
+    /// interpreters, then check `PT_INTERP` and rewrite through a virtualized
+    /// dynamic linker (with `--argv0` preservation when supported) if needed.
+    fn resolve_root_command(
+        vfs: &VFS,
+        guest_workdir: &Path,
+        mut cmd: OsString,
+        mut argv: Vec<OsString>,
+    ) -> Result<(OsString, Vec<OsString>, PathBuf)> {
+        const MAX_SHEBANG_HOPS: usize = 40;
+
+        for _ in 0..MAX_SHEBANG_HOPS {
+            let resolved_bin = vfs
+                .resolve(Path::new(&cmd), Intent::Read, Links::Follow, guest_workdir)
+                .with_context(|| format!("Failed to resolve command {:?}", cmd))?;
+            let host_bin_path = &resolved_bin.host_path;
+
+            if let Ok(file) = fs::File::open(host_bin_path)
+                && let Some(shebang) = read_script_interpreter(file)?
+                && let Some((interp_path, interp_arg)) = parse_shebang_line(&shebang)
+            {
+                interp_path.try_to_crope().nix()?;
+                if let Some(ref arg) = interp_arg {
+                    arg.try_to_crope().nix()?;
+                }
+                let mut new_argv = Vec::with_capacity(argv.len() + 2);
+                new_argv.push(interp_path.clone());
+                if let Some(arg) = interp_arg {
+                    new_argv.push(arg);
+                }
+                new_argv.push(cmd);
+                new_argv.extend(argv.into_iter().skip(1));
+                cmd = interp_path;
+                argv = new_argv;
+                continue;
+            }
+
+            let guest_exe_path = resolved_bin.guest_path.clone();
+
+            // If the binary has a PT_INTERP that lives inside a mount
+            // (e.g. musl ld inside an Alpine rootfs), we must execve the
+            // interpreter directly — the kernel resolves the interpreter
+            // path before ptrace can virtualize it.
+            if let Some(interp_guest) = read_elf_interp(host_bin_path)? {
+                let resolved_interp = vfs
+                    .resolve(
+                        Path::new(&interp_guest),
+                        Intent::Read,
+                        Links::Follow,
+                        guest_workdir,
+                    )
+                    .with_context(|| {
+                        format!(
+                            "Failed to resolve ELF interpreter {:?} for {:?}",
+                            interp_guest, cmd
+                        )
+                    })?;
+                if resolved_interp.is_mount_transformed {
+                    info!(
+                        guest_interp = ?interp_guest,
+                        host_interp = %resolved_interp.host_path.display(),
+                        "PT_INTERP is virtualized, bootstrapping via loader"
+                    );
+                    resolved_interp.host_path.try_to_crope().nix()?;
+                    interp_guest.try_to_crope().nix()?;
+                    let orig_argv0 = argv.first().cloned();
+                    let use_argv0 =
+                        orig_argv0.is_some() && loader_supports_argv0(&resolved_interp.host_path);
+                    let mut new_argv =
+                        Vec::with_capacity(argv.len() + if use_argv0 { 3 } else { 1 });
+                    new_argv.push(interp_guest);
+                    if let Some(a0) = orig_argv0.filter(|_| use_argv0) {
+                        new_argv.push(OsString::from("--argv0"));
+                        new_argv.push(a0);
+                        new_argv.push(guest_exe_path.clone().into_os_string());
+                    } else {
+                        new_argv.push(cmd);
+                    }
+                    new_argv.extend(argv.into_iter().skip(1));
+                    return Ok((
+                        resolved_interp.host_path.into_os_string(),
+                        new_argv,
+                        guest_exe_path,
+                    ));
+                }
+            }
+
+            host_bin_path.try_to_crope().nix()?;
+            return Ok((host_bin_path.clone().into_os_string(), argv, guest_exe_path));
+        }
+
+        bail!(
+            "Too many levels of script interpreters (>{MAX_SHEBANG_HOPS}) while resolving {:?}",
+            cmd
+        )
     }
 
     pub fn dispatch(self) -> Result<Self> {
@@ -1693,6 +1749,54 @@ impl Drop for CreatedPipes {
     }
 }
 
+/// Resolves 0/1/2 cycles or `OpenNull` aliasing in `posix_spawn_file_actions`
+/// by duplicating any `Dup2 { fd, target }` source where `0 <= fd <= 2 && fd != target`
+/// to a fresh high `FD_CLOEXEC` scratch FD (`>= 3`). That guarantees earlier
+/// `dup2`/`open("/dev/null")` actions onto 0/1/2 can never clobber a source FD
+/// needed by a later action. The returned `OwnedFd`s must stay alive across
+/// `posix_spawn` and are closed automatically when dropped.
+fn resolve_stdio_action_conflicts(actions: &mut [StdioAction; 3]) -> Result<Vec<OwnedFd>> {
+    let mut scratch = Vec::new();
+    for action in actions.iter_mut() {
+        if let StdioAction::Dup2 { fd, target } = action
+            && (0..=2).contains(fd)
+            && *fd != *target
+        {
+            let dup_fd = Errno::result(unsafe { libc::fcntl(*fd, libc::F_DUPFD_CLOEXEC, 3) })
+                .with_context(|| format!("F_DUPFD_CLOEXEC failed for stdio override fd {}", *fd))?;
+            // SAFETY: fresh fd returned by fcntl(F_DUPFD_CLOEXEC).
+            scratch.push(unsafe { OwnedFd::from_raw_fd(dup_fd) });
+            *fd = dup_fd;
+        }
+    }
+    Ok(scratch)
+}
+
+/// Kills and reaps a spawned child on early bootstrap error unless disarmed.
+struct ChildCleanupGuard {
+    pid: Pid,
+    armed: bool,
+}
+
+impl ChildCleanupGuard {
+    fn new(pid: Pid) -> Self {
+        Self { pid, armed: true }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for ChildCleanupGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = nix::sys::signal::kill(self.pid, SIGKILL);
+            let _ = nix::sys::wait::waitpid(self.pid, None);
+        }
+    }
+}
+
 /// Serializes the critical section around `posix_spawn` where non-CLOEXEC FDs
 /// (trampoline bootstrap pipes and embedder inherited FDs) are temporarily
 /// inheritable. Without serialization across threads, concurrent spawns would
@@ -1700,7 +1804,20 @@ impl Drop for CreatedPipes {
 static SPAWN_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 impl BootstrapInit {
-    fn create_pipe(flags: i32) -> Result<(i32, i32)> {
+    fn create_pipe(flags: i32) -> Result<(OwnedFd, OwnedFd)> {
+        let mut fds = [0; 2];
+        Errno::result(unsafe { pipe2(fds.as_mut_ptr(), flags) })?;
+        let [read_fd, write_fd] = fds;
+        // SAFETY: fresh pipe fds returned by pipe2.
+        Ok(unsafe {
+            (
+                OwnedFd::from_raw_fd(read_fd),
+                OwnedFd::from_raw_fd(write_fd),
+            )
+        })
+    }
+
+    fn create_raw_pipe(flags: i32) -> Result<(i32, i32)> {
         let mut fds = [0; 2];
         Errno::result(unsafe { pipe2(fds.as_mut_ptr(), flags) })?;
         let [read_fd, write_fd] = fds;
@@ -1710,21 +1827,17 @@ impl BootstrapInit {
     pub fn dispatch(self) -> Result<Bootstrap> {
         let (read_error_fd, write_error_fd) = Self::create_pipe(libc::O_CLOEXEC)?;
         let (sync_pipe_read, sync_pipe_write) = Self::create_pipe(libc::O_CLOEXEC)?;
-        let (payload_read, payload_write) = Self::create_pipe(libc::O_CLOEXEC)?;
+        let payload_fd = super::guest::create_secret_fd(c"mirage-trampoline-payload")?;
 
         if tracing::enabled!(tracing::Level::INFO) {
             let mut env_buf = Truncate::at(200).new_buffer();
             for (i, (k, v)) in self.envp.iter().enumerate() {
-                let k = k
-                    .to_str()
-                    .unwrap_or_else(|| panic!("Invalid UTF-8 in env key: {k:?}"));
-                let v = v
-                    .to_str()
-                    .unwrap_or_else(|| panic!("Invalid UTF-8 in env value: {v:?}"));
+                let k = k.to_string_lossy();
+                let v = v.to_string_lossy();
                 if i > 0 && env_buf.append(" ").is_break()
-                    || env_buf.append(k).is_break()
+                    || env_buf.append(&k).is_break()
                     || env_buf.append("=").is_break()
-                    || env_buf.append(v).is_break()
+                    || env_buf.append(&v).is_break()
                 {
                     break;
                 }
@@ -1746,8 +1859,8 @@ impl BootstrapInit {
         let (bytes, arg1) = if let Some(closure) = &self.closure {
             info!(entry = ?closure.name, "Spawning in-guest closure under tracing hypervisor");
             let payload = super::guest::ClosurePayload {
-                write_error_fd,
-                sync_pipe_read,
+                write_error_fd: write_error_fd.as_raw_fd(),
+                sync_pipe_read: sync_pipe_read.as_raw_fd(),
                 host_workdir: self.host_workdir.clone(),
                 name: closure.name.clone(),
                 env_fd: closure.env_fd,
@@ -1758,8 +1871,8 @@ impl BootstrapInit {
             (payload.serialize(), c"__mirage_guest_closure__")
         } else {
             let bytes = serialize_trampoline_payload(
-                write_error_fd,
-                sync_pipe_read,
+                write_error_fd.as_raw_fd(),
+                sync_pipe_read.as_raw_fd(),
                 seccomp,
                 &self.host_workdir,
                 &self.host_cmd,
@@ -1768,30 +1881,20 @@ impl BootstrapInit {
             );
             (bytes, c"__mirage_trampoline__")
         };
-        unsafe {
-            let mut written = 0;
-            while written < bytes.len() {
-                let n = libc::write(
-                    payload_write,
-                    bytes[written..].as_ptr() as *const _,
-                    bytes.len() - written,
-                );
-                if n > 0 {
-                    written += n as usize;
-                } else if n == -1 && Errno::last() == Errno::EINTR {
-                    continue;
-                } else {
-                    break;
-                }
-            }
-            libc::close(payload_write);
-        }
+        super::guest::write_fd_all(payload_fd.as_raw_fd(), &bytes)
+            .context("Failed writing trampoline payload")?;
+        Errno::result(unsafe { libc::lseek(payload_fd.as_raw_fd(), 0, libc::SEEK_SET) })
+            .context("Failed rewinding trampoline payload fd")?;
 
         let current_exe = env::current_exe().context("Failed to locate current_exe")?;
         let c_exe = current_exe.as_path().try_into_cstring().nix()?;
 
         let arg0 = c"mirage-trampoline";
-        let arg2 = payload_read.to_string().try_into_cstring().nix()?;
+        let arg2 = payload_fd
+            .as_raw_fd()
+            .to_string()
+            .try_into_cstring()
+            .nix()?;
 
         let argv = [
             arg0.as_ptr(),
@@ -1799,6 +1902,42 @@ impl BootstrapInit {
             arg2.as_ptr(),
             std::ptr::null(),
         ];
+
+        // Build `envp` for `posix_spawn`:
+        // - For in-guest closures, the trampoline never re-execs, so the constructed `self.envp`
+        //   (host env + explicit `env_vars` + virtual `HOSTNAME`) must be passed directly to
+        //   `posix_spawn`.
+        // - For normal guests, the trampoline re-execs with `payload.envp`, so we only preserve
+        //   `LD_LIBRARY_PATH` (if set) so dynamically linked embedders locate their shared
+        //   libraries during trampoline startup.
+        let spawn_env_cstrings: Vec<CString> = if self.closure.is_some() {
+            let mut out = Vec::with_capacity(self.envp.len());
+            for (k, v) in &self.envp {
+                let mut entry = Vec::with_capacity(k.as_bytes().len() + 1 + v.as_bytes().len());
+                entry.extend_from_slice(k.as_bytes());
+                entry.push(b'=');
+                entry.extend_from_slice(v.as_bytes());
+                out.push(CString::new(entry).map_err(|_| Errno::EINVAL)?);
+            }
+            out
+        } else if let Some(ld_path) = env::var_os("LD_LIBRARY_PATH") {
+            let mut entry =
+                Vec::with_capacity(b"LD_LIBRARY_PATH=".len() + ld_path.as_bytes().len());
+            entry.extend_from_slice(b"LD_LIBRARY_PATH=");
+            entry.extend_from_slice(ld_path.as_bytes());
+            match CString::new(entry) {
+                Ok(c) => vec![c],
+                Err(_) => Vec::new(),
+            }
+        } else {
+            Vec::new()
+        };
+        let mut spawn_env_ptrs: Vec<*const libc::c_char> =
+            Vec::with_capacity(spawn_env_cstrings.len() + 1);
+        for c in &spawn_env_cstrings {
+            spawn_env_ptrs.push(c.as_ptr());
+        }
+        spawn_env_ptrs.push(std::ptr::null());
 
         // Pre-create pipes for Piped streams before touching the file actions.
         // `pipe2(O_CLOEXEC)`: the CLOEXEC on the child end is fine — posix_spawn
@@ -1809,7 +1948,7 @@ impl BootstrapInit {
             let mut guard = CreatedPipes(Vec::new());
             let stdin_ends = if self.stdin_fd.is_none() && self.stdin.is_piped() {
                 // Guest reads from the pipe: parent keeps write, child gets read.
-                let (read_fd, write_fd) = Self::create_pipe(libc::O_CLOEXEC)?;
+                let (read_fd, write_fd) = Self::create_raw_pipe(libc::O_CLOEXEC)?;
                 guard.0.push((write_fd, read_fd));
                 Some((write_fd, read_fd))
             } else {
@@ -1817,14 +1956,14 @@ impl BootstrapInit {
             };
             let stdout_ends = if self.stdout_fd.is_none() && self.stdout.is_piped() {
                 // Guest writes to the pipe: parent keeps read, child gets write.
-                let (read_fd, write_fd) = Self::create_pipe(libc::O_CLOEXEC)?;
+                let (read_fd, write_fd) = Self::create_raw_pipe(libc::O_CLOEXEC)?;
                 guard.0.push((read_fd, write_fd));
                 Some((read_fd, write_fd))
             } else {
                 None
             };
             let stderr_ends = if self.stderr_fd.is_none() && self.stderr.is_piped() {
-                let (read_fd, write_fd) = Self::create_pipe(libc::O_CLOEXEC)?;
+                let (read_fd, write_fd) = Self::create_raw_pipe(libc::O_CLOEXEC)?;
                 guard.0.push((read_fd, write_fd));
                 Some((read_fd, write_fd))
             } else {
@@ -1856,7 +1995,7 @@ impl BootstrapInit {
 
         // Resolve each stream's spawn-time file action, honoring FD overrides
         // and the pipe child-ends above. `Stdio::action` decides the wiring.
-        let actions = [
+        let mut actions = [
             self.stdin.action(
                 self.stdin_fd,
                 libc::STDIN_FILENO,
@@ -1874,6 +2013,11 @@ impl BootstrapInit {
             ),
         ];
         let mut has_file_actions = actions.iter().any(|a| !matches!(a, StdioAction::Inherit));
+        let scratch_dup_fds = if has_file_actions {
+            resolve_stdio_action_conflicts(&mut actions)?
+        } else {
+            Vec::new()
+        };
 
         // Align to 8 bytes.
         #[repr(align(8))]
@@ -1920,18 +2064,28 @@ impl BootstrapInit {
 
         let _spawn_guard = SPAWN_LOCK.lock().unwrap();
 
-        // Clear CLOEXEC on the bootstrap pipe ends intended for this child.
-        for &fd in &[write_error_fd, sync_pipe_read, payload_read] {
+        // Clear CLOEXEC on the bootstrap pipe/payload ends intended for this child.
+        for &fd in &[
+            write_error_fd.as_raw_fd(),
+            sync_pipe_read.as_raw_fd(),
+            payload_fd.as_raw_fd(),
+        ] {
             unsafe { libc::fcntl(fd, libc::F_SETFD, 0) };
         }
 
-        // Phase 12: clear CLOEXEC on the inherited fds for this spawn so the
-        // guest inherits them (the closure reads them via `InheritedFd`);
-        // restore the flags after spawn, on every path.
+        // Phase 12 + closure payload FDs: clear CLOEXEC on inherited fds and
+        // closure env/result fds only for this spawn (inside `SPAWN_LOCK`),
+        // then restore the original flags right after `posix_spawn`.
         let mut restore_cloexec: Vec<(i32, i32)> = Vec::new();
-        for &fd in &self.inherit_fds {
-            // SAFETY: fcntl on a caller-supplied fd; a closed fd is skipped
-            // (the closure's child-side validation surfaces it cleanly).
+        let closure_fds = self
+            .closure
+            .as_ref()
+            .map(|c| [c.env_fd, c.result_fd])
+            .into_iter()
+            .flatten();
+        for fd in closure_fds.chain(self.inherit_fds.iter().copied()) {
+            // SAFETY: fcntl on an open or caller-supplied fd; a closed fd is
+            // skipped (the closure's child-side validation surfaces it cleanly).
             let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
             if flags >= 0 && flags & libc::FD_CLOEXEC != 0 {
                 unsafe { libc::fcntl(fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) };
@@ -1951,7 +2105,7 @@ impl BootstrapInit {
                 },
                 std::ptr::null(),
                 argv.as_ptr() as *const *mut libc::c_char,
-                std::ptr::null(),
+                spawn_env_ptrs.as_ptr() as *const *mut libc::c_char,
             )
         };
 
@@ -1968,38 +2122,31 @@ impl BootstrapInit {
             unsafe { libc::fcntl(fd, libc::F_SETFD, flags) };
         }
 
-        // Close the parent's copies of the override FDs and pipe child ends now
-        // that posix_spawn has dup2'd its own copies into the child.
-        unsafe {
-            if let Some(fd) = self.stdin_fd {
-                libc::close(fd);
-            }
-            if let Some(fd) = self.stdout_fd {
-                libc::close(fd);
-            }
-            if let Some(fd) = self.stderr_fd {
-                libc::close(fd);
-            }
+        // Close the parent's copies of the override FDs (deduplicated in case
+        // two streams shared one FD) and pipe child ends now that posix_spawn
+        // has dup2'd its own copies into the child.
+        let mut override_fds: Vec<RawFd> = [self.stdin_fd, self.stdout_fd, self.stderr_fd]
+            .into_iter()
+            .flatten()
+            .collect();
+        override_fds.sort_unstable();
+        override_fds.dedup();
+        for fd in override_fds {
+            unsafe { libc::close(fd) };
         }
         for fd in child_pipe_ends {
             unsafe { libc::close(fd) };
         }
-
-        unsafe {
-            libc::close(write_error_fd);
-            libc::close(sync_pipe_read);
-            libc::close(payload_read);
-        }
+        drop(scratch_dup_fds);
+        drop(write_error_fd);
+        drop(sync_pipe_read);
+        drop(payload_fd);
 
         drop(_spawn_guard);
 
         if spawn_res != 0 {
-            unsafe {
-                libc::close(read_error_fd);
-                libc::close(sync_pipe_write);
-            }
-            // Dropping `parent_pipes` releases the parent-held pipe ends.
-            drop(parent_pipes);
+            // `read_error_fd`, `sync_pipe_write`, and `parent_pipes` all close
+            // cleanly on drop.
             return Err(anyhow!(Errno::from_raw(spawn_res)).context("posix_spawn failed"));
         }
 
@@ -2023,9 +2170,10 @@ impl BootstrapInit {
 }
 
 /// Bootstrap an in-guest closure (Phase 10): the child runs the registered
-/// entry instead of exec'ing a guest binary. The environment is inherited
-/// wholesale (`keep_env` semantics — the entry is embedder code and needs the
-/// embedder's environment), plus any `env_vars` from the options.
+/// entry instead of exec'ing a guest binary. Honors `opts.keep_env` and
+/// `opts.env_vars` (matching `Bootstrap::new`), while preserving host
+/// `LD_LIBRARY_PATH` by default so dynamically linked embedders locate their
+/// shared libraries on re-exec.
 impl Bootstrap {
     pub(crate) fn new_closure(opts: BootstrapOptions, closure: ClosureSpec) -> Result<Bootstrap> {
         let BootstrapOptions {
@@ -2035,6 +2183,7 @@ impl Bootstrap {
             host_env,
             work_dir,
             mkdir,
+            keep_env,
             env_vars,
             stdin,
             stdout,
@@ -2063,6 +2212,11 @@ impl Bootstrap {
                 )
             })
             .map(|r| r.host_path)?;
+        if mkdir && !host_workdir.exists() {
+            fs::create_dir_all(&host_workdir).with_context(|| {
+                format!("Failed to create workdir at {}", host_workdir.display())
+            })?;
+        }
         if !host_workdir.exists() {
             anyhow::bail!(
                 "Working directory '{}' resolved to '{}' which does not exist on disk. \
@@ -2077,13 +2231,16 @@ impl Bootstrap {
         let host_cmd = current_exe.clone().into_os_string();
         let argv = vec![host_cmd.clone()];
 
-        // The entry runs in the embedder's binary: inherit the full
-        // environment (plus any explicit env_vars).
+        let mut closure_env_vars = Vec::with_capacity(env_vars.len() + 1);
+        if !keep_env && host_env.contains_key(OsStr::new("LD_LIBRARY_PATH")) {
+            closure_env_vars.push(OsString::from("LD_LIBRARY_PATH"));
+        }
+        closure_env_vars.extend(env_vars);
         let (_, _, envp) = Self::build_execv_arguments(
             host_cmd.clone(),
             Vec::new(),
-            true,
-            env_vars,
+            keep_env,
+            closure_env_vars,
             host_env,
             &identity.hostname,
         )?;
@@ -2197,12 +2354,28 @@ pub(crate) fn await_parent_seize(sync_pipe_read: i32) -> nix::Result<()> {
 
 impl BootstrapForkParent {
     fn dispatch(self) -> anyhow::Result<BootstrapHandover> {
-        let child_pid = self.tracee.pid;
+        let BootstrapForkParent {
+            tracee,
+            read_error_fd,
+            sync_pipe_write,
+            vfs,
+            stats,
+            guest_workdir,
+            guest_exe_path,
+            seccomp,
+            is_closure,
+            identity,
+            parent_pipes,
+        } = self;
+
+        let child_pid = tracee.pid;
         let total_start = Instant::now();
+        let mut child_guard = ChildCleanupGuard::new(child_pid);
+        let mut read_error_fd = Some(read_error_fd);
 
         // 1. SEIZE the child with all ptrace options at once (both with and without seccomp-BPF so
         //    group-stop / PTRACE_LISTEN semantics are identical in both modes). Only
-        //    PTRACE_O_TRACESECCOMP is gated on `self.seccomp`.
+        //    PTRACE_O_TRACESECCOMP is gated on `seccomp`.
         //
         //    The child is blocked on the sync pipe and won't run until we
         //    close sync_pipe_write below, so there's no race.
@@ -2213,7 +2386,7 @@ impl BootstrapForkParent {
             | ptrace::Options::PTRACE_O_TRACEVFORK
             | ptrace::Options::PTRACE_O_TRACECLONE
             | ptrace::Options::PTRACE_O_TRACEEXIT;
-        if self.seccomp {
+        if seccomp {
             full_opts |= ptrace::Options::PTRACE_O_TRACESECCOMP;
         }
 
@@ -2227,12 +2400,12 @@ impl BootstrapForkParent {
         // 2. Release the sync pipe barrier so the child unblocks from read() and proceeds to
         //    (optionally) install the seccomp-bpf filter and call execve (or raise its closure
         //    setup SIGSTOP).
-        unsafe { libc::close(self.sync_pipe_write) };
+        drop(sync_pipe_write);
 
         // 3. WAIT FOR THE EXECVE STOP (guests) or the closure setup stop (in-guest closures: no
         //    re-exec, so the child raises SIGSTOP).
-        let status = if self.is_closure {
-            self.wait_for_closure_setup_stop(child_pid)?
+        let status = if is_closure {
+            Self::wait_for_closure_setup_stop(child_pid, &mut read_error_fd)?
         } else {
             loop {
                 let status = waitpid(child_pid, None).context("Failed waiting for execve stop")?;
@@ -2259,8 +2432,10 @@ impl BootstrapForkParent {
                         })?;
                     }
                     WaitStatus::Exited(_, code) => {
-                        if let Ok(Some((stage, errno))) =
-                            Self::read_child_status_pipe(self.read_error_fd, child_pid)
+                        child_guard.disarm();
+                        if let Some(fd) = read_error_fd.take()
+                            && let Ok(Some((stage, errno))) =
+                                Self::read_child_status_pipe(fd, child_pid)
                         {
                             bail!(
                                 "Child exited with code {}. Startup failed at [{:?}]: {}",
@@ -2287,13 +2462,13 @@ impl BootstrapForkParent {
         };
 
         // Check error pipe to see if execve (or previous steps) failed
-        if let Ok(Some((stage, errno))) =
-            Self::read_child_status_pipe(self.read_error_fd, child_pid)
+        if let Some(fd) = read_error_fd.take()
+            && let Ok(Some((stage, errno))) = Self::read_child_status_pipe(fd, child_pid)
         {
             return Err(errno).context(format!("Child startup failed at stage [{:?}]", stage));
         }
 
-        if self.is_closure
+        if is_closure
             || status
                 == WaitStatus::PtraceEvent(
                     child_pid,
@@ -2302,14 +2477,9 @@ impl BootstrapForkParent {
                 )
         {
             // Create the root thread supervisor
-            let mut root_thread = TracedThread::new(
-                self.tracee,
-                self.vfs.clone(),
-                self.stats.clone(),
-                &self.identity,
-            );
+            let mut root_thread = TracedThread::new(tracee, vfs.clone(), stats.clone(), &identity);
 
-            if !self.seccomp && !self.is_closure {
+            if !seccomp && !is_closure {
                 // When seccomp is disabled, we resume from PTRACE_EVENT_EXEC using
                 // PTRACE_SYSCALL. The kernel skips the entry stop of the currently
                 // executing execve() and stops at its exit stop.
@@ -2326,29 +2496,30 @@ impl BootstrapForkParent {
 
             {
                 // Set the guest's cwd, so that relative paths resolve correctly
-                root_thread.env.fs.lock().cwd = self.guest_workdir.clone();
+                root_thread.env.fs.lock().cwd = guest_workdir;
                 // Track the exec'd binary's guest path for /proc/self/exe synthesis
-                root_thread.env.mm.lock().exe_guest_path = Some(self.guest_exe_path.clone());
+                root_thread.env.mm.lock().exe_guest_path = Some(guest_exe_path);
             }
 
             // Snapshot inherited path FDs so *at syscalls can resolve
             // relative paths against them
-            self.populate_initial_fds(&mut root_thread)?;
+            Self::populate_initial_fds(&vfs, &mut root_thread)?;
 
             let bootstrap_time = total_start.elapsed();
             debug!(
                 "[bench] bootstrap: {:.2}ms",
                 bootstrap_time.as_micros() as f64 / 1000.0
             );
-            self.stats.lock().bootstrap_time = bootstrap_time;
+            stats.lock().bootstrap_time = bootstrap_time;
 
+            child_guard.disarm();
             Ok(BootstrapHandover {
-                vfs: self.vfs,
-                stats: self.stats,
+                vfs,
+                stats,
                 root_thread,
-                seccomp: self.seccomp,
-                identity: self.identity,
-                parent_pipes: self.parent_pipes,
+                seccomp,
+                identity,
+                parent_pipes,
             })
         } else {
             bail!("Child did not reach execve. Status: {:?}", status);
@@ -2374,7 +2545,10 @@ impl BootstrapForkParent {
     /// child raises SIGSTOP after its setup instead. Wait for that clean,
     /// dispatch-free stop, forwarding anything else (signals, intermediate
     /// events) and surfacing early exits via the error pipe.
-    fn wait_for_closure_setup_stop(&self, child_pid: Pid) -> anyhow::Result<WaitStatus> {
+    fn wait_for_closure_setup_stop(
+        child_pid: Pid,
+        read_error_fd: &mut Option<OwnedFd>,
+    ) -> anyhow::Result<WaitStatus> {
         loop {
             let status =
                 waitpid(child_pid, None).context("Failed waiting for the closure setup stop")?;
@@ -2396,8 +2570,9 @@ impl BootstrapForkParent {
                     })?;
                 }
                 WaitStatus::Exited(_, code) => {
-                    if let Ok(Some((stage, errno))) =
-                        Self::read_child_status_pipe(self.read_error_fd, child_pid)
+                    if let Some(fd) = read_error_fd.take()
+                        && let Ok(Some((stage, errno))) =
+                            Self::read_child_status_pipe(fd, child_pid)
                     {
                         bail!(
                             "Child exited with code {}. Startup failed at [{:?}]: {}",
@@ -2422,9 +2597,10 @@ impl BootstrapForkParent {
     }
 
     fn read_child_status_pipe(
-        read_fd: i32,
+        read_fd: OwnedFd,
         child: Pid,
     ) -> Result<Option<(StartupStage, Errno)>, anyhow::Error> {
+        let raw_fd = read_fd.as_raw_fd();
         // Protocol: child writes exactly 8 bytes (
         // [stage: i32, errno: i32]) on failure before calling _exit(1). On
         // successful execve, the write end is closed by CLOEXEC, making read()
@@ -2445,82 +2621,76 @@ impl BootstrapForkParent {
         // - 0 < bytes < 8: partial read — should not occur since 8-byte pipe writes are atomic
         //   (well under PIPE_BUF), but handled defensively.
         // - other errno: unexpected fd error; bail immediately.
-        let result = (|| -> Result<Option<(StartupStage, Errno)>, anyhow::Error> {
-            let startup_err = loop {
-                // Block until the pipe is readable or a 5s safety timeout fires.
-                // 5s is generous enough that no real startup will hit it; if we
-                // do time out it means the child died without touching the pipe.
-                let mut pfd = libc::pollfd {
-                    fd: read_fd,
-                    events: libc::POLLIN,
-                    revents: 0,
-                };
-                let poll_ret = unsafe { libc::poll(&mut pfd, 1, 5_000) };
-
-                if poll_ret == -1 {
-                    if Errno::last() == Errno::EINTR {
-                        continue; // signal interrupted poll, retry
-                    }
-                    return Err(anyhow!(
-                        "poll() on child status pipe failed: {}",
-                        Errno::last()
-                    ));
-                }
-
-                if poll_ret == 0 {
-                    // Timed out — check whether the child died silently.
-                    match nix::sys::wait::waitpid(child, Some(nix::sys::wait::WaitPidFlag::WNOHANG))
-                    {
-                        Ok(NixWaitStatus::Exited(_, _)) | Ok(NixWaitStatus::Signaled(_, _, _)) => {
-                            return Err(anyhow!("Child died during startup"));
-                        }
-                        _ => {
-                            return Err(anyhow!("No response from child (startup timeout)"));
-                        }
-                    }
-                }
-
-                // poll_ret > 0: pipe is readable (POLLIN or POLLHUP).
-                let mut err_buf = [0i32; 2];
-                let bytes = unsafe { libc::read(read_fd, err_buf.as_mut_ptr() as *mut _, 8) };
-
-                if bytes == 8 {
-                    let [stage, errno] = err_buf;
-                    break Some((StartupStage::from(stage), Errno::from_raw(errno)));
-                }
-
-                if bytes == 0 {
-                    break None; // EOF — execve success (CLOEXEC closed write end)
-                }
-
-                if bytes > 0 && bytes < 8 {
-                    return Err(anyhow!(
-                        "Partial read from child status pipe: {} of 8 bytes",
-                        bytes
-                    ));
-                }
-
-                // bytes == -1
-                match Errno::last() {
-                    Errno::EINTR => continue,  // signal interrupted read, retry poll
-                    Errno::EAGAIN => continue, // defensive: shouldn't happen after poll
-                    other => {
-                        return Err(anyhow!(
-                            "Unexpected error reading child status pipe: {}",
-                            other
-                        ));
-                    }
-                }
+        let startup_err = loop {
+            // Block until the pipe is readable or a 5s safety timeout fires.
+            // 5s is generous enough that no real startup will hit it; if we
+            // do time out it means the child died without touching the pipe.
+            let mut pfd = libc::pollfd {
+                fd: raw_fd,
+                events: libc::POLLIN,
+                revents: 0,
             };
+            let poll_ret = unsafe { libc::poll(&mut pfd, 1, 5_000) };
 
-            Ok(startup_err)
-        })();
+            if poll_ret == -1 {
+                if Errno::last() == Errno::EINTR {
+                    continue; // signal interrupted poll, retry
+                }
+                return Err(anyhow!(
+                    "poll() on child status pipe failed: {}",
+                    Errno::last()
+                ));
+            }
 
-        unsafe { libc::close(read_fd) };
-        result
+            if poll_ret == 0 {
+                // Timed out — check whether the child died silently.
+                match nix::sys::wait::waitpid(child, Some(nix::sys::wait::WaitPidFlag::WNOHANG)) {
+                    Ok(NixWaitStatus::Exited(_, _)) | Ok(NixWaitStatus::Signaled(_, _, _)) => {
+                        return Err(anyhow!("Child died during startup"));
+                    }
+                    _ => {
+                        return Err(anyhow!("No response from child (startup timeout)"));
+                    }
+                }
+            }
+
+            // poll_ret > 0: pipe is readable (POLLIN or POLLHUP).
+            let mut err_buf = [0i32; 2];
+            let bytes = unsafe { libc::read(raw_fd, err_buf.as_mut_ptr() as *mut _, 8) };
+
+            if bytes == 8 {
+                let [stage, errno] = err_buf;
+                break Some((StartupStage::from(stage), Errno::from_raw(errno)));
+            }
+
+            if bytes == 0 {
+                break None; // EOF — execve success (CLOEXEC closed write end)
+            }
+
+            if bytes > 0 && bytes < 8 {
+                return Err(anyhow!(
+                    "Partial read from child status pipe: {} of 8 bytes",
+                    bytes
+                ));
+            }
+
+            // bytes == -1
+            match Errno::last() {
+                Errno::EINTR => continue,  // signal interrupted read, retry poll
+                Errno::EAGAIN => continue, // defensive: shouldn't happen after poll
+                other => {
+                    return Err(anyhow!(
+                        "Unexpected error reading child status pipe: {}",
+                        other
+                    ));
+                }
+            }
+        };
+
+        Ok(startup_err)
     }
 
-    fn populate_initial_fds(&self, thread: &mut TracedThread) -> Result<()> {
+    fn populate_initial_fds(vfs: &Shared<VFS>, thread: &mut TracedThread) -> Result<()> {
         let proc = match procfs::process::Process::new(thread.pid.as_raw()) {
             Err(e) => {
                 return Err(e)
@@ -2546,7 +2716,7 @@ impl BootstrapForkParent {
                         // Backwards mapping is bootstrap-only: the parent
                         // opened these FDs before mirage existed, so only the
                         // host name is known. Result is cached in fd_paths.
-                        let guest_path = vfs::mask_host_path(&self.vfs.lock(), &path);
+                        let guest_path = vfs::mask_host_path(&vfs.lock(), &path);
                         thread.env.files.lock().fd_paths.insert(raw_fd, guest_path);
                     }
                 }
@@ -2999,7 +3169,8 @@ mod tests {
             }
             ForkResult::Parent { child } => {
                 unsafe { libc::close(write_fd) };
-                let result = BootstrapForkParent::read_child_status_pipe(read_fd, child);
+                let owned_read = unsafe { OwnedFd::from_raw_fd(read_fd) };
+                let result = BootstrapForkParent::read_child_status_pipe(owned_read, child);
                 assert!(result.is_ok(), "expected Ok, got {result:?}");
                 assert_eq!(result.unwrap(), None);
 
@@ -3026,7 +3197,8 @@ mod tests {
             }
             ForkResult::Parent { child } => {
                 unsafe { libc::close(write_fd) };
-                let result = BootstrapForkParent::read_child_status_pipe(read_fd, child);
+                let owned_read = unsafe { OwnedFd::from_raw_fd(read_fd) };
+                let result = BootstrapForkParent::read_child_status_pipe(owned_read, child);
                 assert!(result.is_ok(), "expected Ok, got {result:?}");
                 let (stage, _errno): (StartupStage, Errno) =
                     result.unwrap().expect("expected Some(error)");
@@ -3049,7 +3221,8 @@ mod tests {
             }
             ForkResult::Parent { child } => {
                 unsafe { libc::close(write_fd) };
-                let result = BootstrapForkParent::read_child_status_pipe(read_fd, child);
+                let owned_read = unsafe { OwnedFd::from_raw_fd(read_fd) };
+                let result = BootstrapForkParent::read_child_status_pipe(owned_read, child);
                 // The child may die before or after our first read, so we can
                 // get either Ok(None) (EOF before we notice death) or
                 // Err("Child died...") (EAGAIN then waitpid sees it). Either is
@@ -3091,7 +3264,8 @@ mod tests {
             }
             ForkResult::Parent { child } => {
                 unsafe { libc::close(write_fd) };
-                let result = BootstrapForkParent::read_child_status_pipe(read_fd, child);
+                let owned_read = unsafe { OwnedFd::from_raw_fd(read_fd) };
+                let result = BootstrapForkParent::read_child_status_pipe(owned_read, child);
                 assert!(result.is_ok(), "expected Ok for slow child, got {result:?}");
                 assert_eq!(result.unwrap(), None);
 
@@ -3110,7 +3284,8 @@ mod tests {
         // (empty pipe), then waitpid on a non-child will fail with ECHILD,
         // causing an error return. The fd should still be closed.
         let bogus = Pid::from_raw(999999);
-        let result = BootstrapForkParent::read_child_status_pipe(read_fd, bogus);
+        let owned_read = unsafe { OwnedFd::from_raw_fd(read_fd) };
+        let result = BootstrapForkParent::read_child_status_pipe(owned_read, bogus);
         assert!(result.is_err());
 
         // read_fd should now be closed. Check with fcntl to avoid a double-close race
@@ -3118,6 +3293,46 @@ mod tests {
         let rc = unsafe { libc::fcntl(read_fd, libc::F_GETFD) };
         assert_eq!(rc, -1);
         assert_eq!(Errno::last(), Errno::EBADF);
+    }
+
+    #[test]
+    fn test_resolve_stdio_action_conflicts_rewrites_low_sources() {
+        // 2-cycle swap (0 <- 1, 1 <- 0) plus OpenNull on 2: low sources != target
+        // must be relocated to fresh CLOEXEC scratch FDs >= 3.
+        let mut actions = [
+            StdioAction::Dup2 { fd: 1, target: 0 },
+            StdioAction::Dup2 { fd: 0, target: 1 },
+            StdioAction::OpenNull {
+                target: 2,
+                flags: libc::O_WRONLY,
+            },
+        ];
+        let scratch = resolve_stdio_action_conflicts(&mut actions).unwrap();
+        assert_eq!(scratch.len(), 2);
+        match actions[0] {
+            StdioAction::Dup2 { fd, target: 0 } => {
+                assert!(fd >= 3, "expected relocated fd >= 3, got {fd}");
+                assert_ne!(
+                    unsafe { libc::fcntl(fd, libc::F_GETFD) } & libc::FD_CLOEXEC,
+                    0
+                );
+            }
+            other => panic!("unexpected action[0]: {other:?}"),
+        }
+        match actions[1] {
+            StdioAction::Dup2 { fd, target: 1 } => {
+                assert!(fd >= 3, "expected relocated fd >= 3, got {fd}");
+            }
+            other => panic!("unexpected action[1]: {other:?}"),
+        }
+        // Self-dup (fd == target) and high FDs need no relocation.
+        let mut no_conflict = [
+            StdioAction::Dup2 { fd: 0, target: 0 },
+            StdioAction::Dup2 { fd: 99, target: 1 },
+            StdioAction::Inherit,
+        ];
+        let scratch2 = resolve_stdio_action_conflicts(&mut no_conflict).unwrap();
+        assert!(scratch2.is_empty());
     }
 
     // --- resolve_guest_workdir ---

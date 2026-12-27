@@ -1159,7 +1159,7 @@ fn auto_resolve_path_arg(
 }
 
 /// Portable Linux `AT_EACCESS` (`0x200`, absent from Android Bionic `libc`).
-const LINUX_AT_EACCESS: i32 = 0x200;
+pub(super) const LINUX_AT_EACCESS: i32 = 0x200;
 
 /// Evaluates Linux `access(2)` / `faccessat(2)` / `faccessat2(2)` permission
 /// checks against `VirtualIdentity` (`ruid`/`rgid` by default, `euid`/`egid`
@@ -1167,7 +1167,7 @@ const LINUX_AT_EACCESS: i32 = 0x200;
 /// read-only mounts, Linux root `uid == 0` `CAP_DAC_OVERRIDE` rules including
 /// requiring at least one execute bit for `X_OK` on non-directories).
 #[allow(clippy::too_many_arguments)]
-fn evaluate_access_permissions(
+pub(super) fn evaluate_access_permissions(
     mode: i32,
     flags: i32,
     is_dir: bool,

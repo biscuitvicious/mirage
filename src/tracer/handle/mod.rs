@@ -183,6 +183,9 @@ pub fn syscall_exit_stop(thread: &mut TracedThread, mut syscall: CurrentSyscall)
     match syscall.nr {
         execve | execveat => {
             if syscall.result.is_err() {
+                if let Some(base) = syscall.tracked.reified_proc_fd_base {
+                    thread.work.reified_proc_fds.truncate(base);
+                }
                 restore_syscall_arg_registers(thread, &syscall)?;
             }
             return Ok(());
