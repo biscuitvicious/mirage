@@ -586,9 +586,19 @@ fn test_epoch_rejects_stale_and_late_inserts() -> io::Result<()> {
         file_type: None,
     };
 
-    // A resolution snapshots the epoch at start and inserts under it.
+    // Empty fingerprints must never be cached (prevents stale negative/virtual entries).
     let e = cache.epoch();
     cache.insert(key.clone(), res.clone(), ResolutionFingerprint::new(), e);
+    assert!(
+        cache.lookup(&key, e).is_none(),
+        "empty fingerprint must not be cached"
+    );
+
+    let mut fp = ResolutionFingerprint::new();
+    fp.record(Path::new("/"));
+
+    // A resolution snapshots the epoch at start and inserts under it.
+    cache.insert(key.clone(), res.clone(), fp.clone(), e);
     assert!(
         cache.lookup(&key, e).is_some(),
         "entry valid under its own epoch"
@@ -602,7 +612,7 @@ fn test_epoch_rejects_stale_and_late_inserts() -> io::Result<()> {
     // The in-flight-insert race: an insert carrying the pre-bump epoch after
     // a clear is dropped — the cache is not re-polluted.
     cache.clear();
-    cache.insert(key.clone(), res.clone(), ResolutionFingerprint::new(), e);
+    cache.insert(key.clone(), res.clone(), fp.clone(), e);
     assert!(
         cache.lookup(&key, cache.epoch()).is_none(),
         "late insert under an old epoch must be rejected"
@@ -614,7 +624,7 @@ fn test_epoch_rejects_stale_and_late_inserts() -> io::Result<()> {
 
     // A fresh resolution under the new epoch works normally.
     let e2 = cache.epoch();
-    cache.insert(key.clone(), res, ResolutionFingerprint::new(), e2);
+    cache.insert(key.clone(), res, fp, e2);
     assert!(cache.lookup(&key, e2).is_some());
     Ok(())
 }

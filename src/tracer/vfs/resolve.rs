@@ -715,6 +715,9 @@ impl VFS {
             });
 
             if res.host_path.as_os_str().is_empty() || file_type.is_none() {
+                if !res.is_virtual && !res.host_path.as_os_str().is_empty() {
+                    ctx.fingerprint.record_dir_chain(&res.host_path);
+                }
                 if is_last {
                     return Ok(res);
                 }
@@ -846,6 +849,7 @@ impl VFS {
             Err(io::Error::from_raw_os_error(libc::EROFS))
         } else {
             // Transparent fallback
+            ctx.fingerprint.record_dir_chain(guest_path);
             Ok(ResolutionResult {
                 mutations: Vec::new(),
                 post_mutations: Vec::new(),

@@ -1,8 +1,9 @@
 use std::{
     cell::RefCell,
+    fs,
     num::NonZeroUsize,
     os::unix::fs::MetadataExt,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
 };
 
@@ -24,16 +25,48 @@ pub(super) struct CacheKey {
     pub symlinks: Links,
 }
 
-// ── Resolution Fingerprint ───────────────────────────────────────────────────
+// ── File Stamp & Resolution Fingerprint ─────────────────────────────────────
 
-/// Records filesystem metadata observed during path resolution.
-/// On cache lookup, each recorded path is re-stat'd. If any mtime
-/// differs (or the path no longer exists), the cache entry is invalidated.
+/// Captures host metadata sufficient to detect content, permission, inode-swap,
+/// and directory-entry mutations without colliding with Unix epoch `0.0` mtimes
+/// (represented distinctly as `Option<FileStamp>::None` for non-existent paths).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FileStamp {
+    dev: u64,
+    ino: u64,
+    ctime: i64,
+    ctime_nsec: i64,
+    mtime: i64,
+    mtime_nsec: i64,
+    mode: u32,
+}
+
+impl FileStamp {
+    fn from_meta(meta: &fs::Metadata) -> Self {
+        Self {
+            dev: meta.dev(),
+            ino: meta.ino(),
+            ctime: meta.ctime(),
+            ctime_nsec: meta.ctime_nsec(),
+            mtime: meta.mtime(),
+            mtime_nsec: meta.mtime_nsec(),
+            mode: meta.mode(),
+        }
+    }
+
+    fn of(path: &Path) -> Option<Self> {
+        fs::symlink_metadata(path).ok().map(|m| Self::from_meta(&m))
+    }
+}
+
+/// Records deduplicated directory-level and target `Option<FileStamp>` entries
+/// observed during path resolution (Variant B from Step 16).
+///
+/// Empty fingerprints are never considered valid and are never cached, ensuring
+/// virtual ancestors and un-fingerprinted lookups cannot go stale silently.
 #[derive(Debug, Clone)]
 pub(super) struct ResolutionFingerprint {
-    /// (host_path, (mtime_sec, mtime_nsec)) for each path stat'd during
-    /// resolution.
-    entries: Vec<(PathBuf, (i64, i64))>,
+    entries: Vec<(PathBuf, Option<FileStamp>)>,
 }
 
 impl Default for ResolutionFingerprint {
@@ -49,36 +82,65 @@ impl ResolutionFingerprint {
         }
     }
 
-    /// Record the mtime of a host path that was stat'd during resolution.
-    /// If the path doesn't exist, still record it (existence is part of the
-    /// fingerprint).
-    pub fn record(&mut self, path: &PathBuf) {
-        match std::fs::symlink_metadata(path) {
-            Ok(meta) => self
-                .entries
-                .push((path.clone(), (meta.mtime(), meta.mtime_nsec()))),
-            Err(_) => {
-                self.entries.push((path.clone(), (0, 0)));
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    fn insert_unique(&mut self, path: &Path, stamp: Option<FileStamp>) {
+        if self.entries.iter().any(|(p, _)| p == path) {
+            return;
+        }
+        self.entries.push((path.to_path_buf(), stamp));
+    }
+
+    /// Records the `Option<FileStamp>` of a host path.
+    pub fn record(&mut self, path: &Path) {
+        if self.entries.iter().any(|(p, _)| p == path) {
+            return;
+        }
+        self.entries.push((path.to_path_buf(), FileStamp::of(path)));
+    }
+
+    /// Records a path using already-obtained metadata, avoiding an extra stat.
+    pub fn record_with_meta(&mut self, path: &Path, meta: &fs::Metadata) {
+        self.insert_unique(path, Some(FileStamp::from_meta(meta)));
+    }
+
+    /// Records `path` and, if `path` does not currently exist, walks up to the
+    /// nearest existing ancestor directory and records its `FileStamp` too.
+    /// Creating any intermediate directory or file under that ancestor updates
+    /// its `ctime`/`mtime` and invalidates the cached entry immediately.
+    pub fn record_dir_chain(&mut self, path: &Path) {
+        if path.as_os_str().is_empty() {
+            return;
+        }
+        if let Ok(meta) = fs::symlink_metadata(path) {
+            self.record_with_meta(path, &meta);
+            return;
+        }
+        self.insert_unique(path, None);
+        let mut cur = path.parent();
+        while let Some(dir) = cur {
+            if dir.as_os_str().is_empty() {
+                break;
             }
+            if let Ok(meta) = fs::symlink_metadata(dir) {
+                self.record_with_meta(dir, &meta);
+                break;
+            }
+            cur = dir.parent();
         }
     }
 
-    /// Record the mtime of a path using already-obtained metadata.
-    /// Avoids a redundant symlink_metadata syscall.
-    pub fn record_with_meta(&mut self, path: &std::path::Path, meta: &std::fs::Metadata) {
-        self.entries
-            .push((path.to_path_buf(), (meta.mtime(), meta.mtime_nsec())));
-    }
-
-    /// Validate that all recorded mtimes still match the filesystem.
-    /// Returns true if the fingerprint is still valid (cache hit).
+    /// Validates that the fingerprint is non-empty and all recorded stamps
+    /// still match the host filesystem.
     fn is_valid(&self) -> bool {
-        self.entries.iter().all(
-            |(path, (cached_sec, cached_nsec))| match std::fs::symlink_metadata(path) {
-                Ok(meta) => meta.mtime() == *cached_sec && meta.mtime_nsec() == *cached_nsec,
-                Err(_) => *cached_sec == 0 && *cached_nsec == 0,
-            },
-        )
+        if self.entries.is_empty() {
+            return false;
+        }
+        self.entries
+            .iter()
+            .all(|(path, expected)| FileStamp::of(path) == *expected)
     }
 }
 
@@ -86,25 +148,8 @@ impl ResolutionFingerprint {
 
 const DEFAULT_CAPACITY: usize = 2048;
 
-/// LRU cache for path resolution results with modtime validation and
-/// **epoch-based invalidation**.
-///
-/// Every entry is tagged with the epoch snapshot taken when its resolution
-/// *started* (`VFS::resolve` reads the epoch before lookup). A mode flip /
-/// mount mutation bumps the epoch atomically:
-///
-/// - `lookup` rejects any entry whose tag differs from the caller's snapshot — a result computed
-///   under a pre-flip mount state is never served.
-/// - `insert` drops any entry whose tag is stale *at insert time* — a resolution that started
-///   before a flip but finishes its (possibly copy-up) computation after the bump cannot
-///   re-populate the cache with a pre-flip result (the in-flight-insert race). The epoch read at
-///   resolve start is the coherence anchor: an insert under an old epoch means the computation
-///   spanned a flip, so the result is discarded.
-///
-/// The epoch is a single `AtomicU64` — when the VFS becomes shared
-/// (multi-threaded multi-guest, plan/done/TOKIO_MULTITHREADED_HYPERVISOR.md)
-/// the bump stays a single atomic store; the `set_mode` + bump pair must then
-/// sit in one critical section (the per-guest `Mutex` from phase M2).
+/// LRU cache for path resolution results with directory/target stamp validation
+/// and **epoch-based invalidation**.
 #[derive(Debug)]
 pub(super) struct ResolutionCache {
     cache: RefCell<LruCache<CacheKey, ResolutionFingerprint>>,
@@ -146,8 +191,6 @@ impl ResolutionCache {
         }
         let (entry_epoch, result) = self.results.borrow_mut().get(key)?.clone();
         if entry_epoch != epoch {
-            // Computed under an older mount state: the epoch bump (mode flip,
-            // mount mutation) invalidated it.
             self.cache.borrow_mut().pop(key);
             self.results.borrow_mut().pop(key);
             return None;
@@ -162,10 +205,7 @@ impl ResolutionCache {
         fingerprint: ResolutionFingerprint,
         epoch: u64,
     ) {
-        // The epoch read at resolve start is the coherence anchor. If it is
-        // already stale, the computation spanned a mode flip / mount change —
-        // discard the result rather than cache a mixed-state entry.
-        if self.epoch.load(Ordering::Relaxed) != epoch {
+        if fingerprint.is_empty() || self.epoch.load(Ordering::Relaxed) != epoch {
             return;
         }
         self.cache.borrow_mut().put(key.clone(), fingerprint);
@@ -174,9 +214,7 @@ impl ResolutionCache {
 
     /// Invalidate every cached entry. Epoch-based: a single atomic bump makes
     /// all entries computed under an older epoch stale at lookup — race-free
-    /// even against an in-flight resolution inserting after this call (the
-    /// insert carries the pre-bump epoch and is dropped or never served).
-    /// The physical clear additionally bounds memory.
+    /// even against an in-flight resolution inserting after this call.
     pub fn clear(&self) {
         self.epoch.fetch_add(1, Ordering::Relaxed);
         self.cache.borrow_mut().clear();

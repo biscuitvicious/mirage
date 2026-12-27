@@ -10508,3 +10508,96 @@ fn test_access_faccessat_virtual_identity_and_overlay_semantics(
     );
     Ok(())
 }
+
+/// VFS resolution cache must stay coherent across negative lookups followed by
+/// creation, Unix epoch `0.0` mtime file deletion/recreation, and suppressed
+/// mutating syscalls (`rename`, `rmdir`, lower-only `unlink`).
+#[apply(gauntlet_test)]
+fn test_vfs_cache_coherency_epoch_zero_negative_and_suppressed_ops(
+    #[case] gauntlet: Gauntlet,
+) -> Result<()> {
+    if !gauntlet.is_library() {
+        return Ok(());
+    }
+
+    let tmp = tempfile::tempdir()?;
+    let lo = tmp.path().join("lo");
+    let up = tmp.path().join("up");
+    fs::create_dir_all(lo.join("sub"))?;
+    fs::create_dir_all(&up)?;
+    fs::write(lo.join("epoch0.txt"), "epoch_zero_data")?;
+    let ep_c = std::ffi::CString::new(lo.join("epoch0.txt").to_str().unwrap()).unwrap();
+    let zero_ts = [
+        libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        },
+        libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        },
+    ];
+    assert_eq!(
+        unsafe { libc::utimensat(libc::AT_FDCWD, ep_c.as_ptr(), zero_ts.as_ptr(), 0) },
+        0
+    );
+    fs::write(lo.join("ren_src.txt"), "moved_data")?;
+    fs::create_dir_all(lo.join("empty_rm"))?;
+
+    let mut mounts = gauntlet.mounts.clone();
+    mounts.push(mirage::Mount::Overlay {
+        mount_point: std::path::PathBuf::from("/ovl_s17"),
+        layers: vec![
+            mirage::tracer::vfs::OverlayLayer::Lower { path: lo },
+            mirage::tracer::vfs::OverlayLayer::Upper {
+                path: up,
+                work: None,
+            },
+        ],
+    });
+    let gauntlet = gauntlet.with_mounts(mounts);
+
+    let mirage = case_mirage(&gauntlet);
+    let probe = register_guest_entrypoint!(&mirage, |_unused: ()| -> GuestResult<(), String> {
+        let mut failures: Vec<String> = Vec::new();
+
+        // 1. Prime cache on epoch 0.0 file, unlink it, verify stat now fails ENOENT.
+        if fs::read_to_string("/ovl_s17/epoch0.txt").ok().as_deref() != Some("epoch_zero_data") {
+            failures.push("initial read of epoch0.txt failed".into());
+        }
+        fs::remove_file("/ovl_s17/epoch0.txt").map_err(|e| format!("rm epoch0: {e}"))?;
+        if fs::symlink_metadata("/ovl_s17/epoch0.txt").is_ok() {
+            failures.push("stale cache hit after unlinking epoch 0.0 file!".into());
+        }
+
+        // 2. Prime negative cache on /ovl_s17/ren_dst.txt, rename ren_src -> ren_dst, verify
+        //    immediate read sees moved_data and ren_src is ENOENT.
+        if fs::symlink_metadata("/ovl_s17/ren_dst.txt").is_ok() {
+            failures.push("ren_dst.txt unexpectedly existed before rename".into());
+        }
+        fs::rename("/ovl_s17/ren_src.txt", "/ovl_s17/ren_dst.txt")
+            .map_err(|e| format!("rename: {e}"))?;
+        if fs::read_to_string("/ovl_s17/ren_dst.txt").ok().as_deref() != Some("moved_data") {
+            failures.push("stale negative cache hit after suppressed rename!".into());
+        }
+        if fs::symlink_metadata("/ovl_s17/ren_src.txt").is_ok() {
+            failures.push("stale positive cache hit for old name after rename!".into());
+        }
+
+        // 3. Prime cache on empty_rm, rmdir it (suppressed), verify ENOENT immediately.
+        if !std::path::Path::new("/ovl_s17/empty_rm").is_dir() {
+            failures.push("empty_rm not a dir before rmdir".into());
+        }
+        fs::remove_dir("/ovl_s17/empty_rm").map_err(|e| format!("rmdir empty_rm: {e}"))?;
+        if std::path::Path::new("/ovl_s17/empty_rm").exists() {
+            failures.push("stale cache hit after suppressed rmdir!".into());
+        }
+
+        if !failures.is_empty() {
+            return Err(failures.join("\n"));
+        }
+        Ok(())
+    });
+    let _: () = probe(())?;
+    Ok(())
+}

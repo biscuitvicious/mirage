@@ -1050,6 +1050,7 @@ pub(super) fn resolve_layer_stack(
         } else {
             EMPTY_MOUNT_DIR.clone()
         };
+        ctx.fingerprint.record(&path);
         return Ok(ResolutionResult {
             mutations: Vec::new(),
             post_mutations: Vec::new(),
@@ -1138,6 +1139,13 @@ pub(super) fn resolve_layer_stack(
         let mut is_resurrection = false;
         found_lower_path_meta = None;
 
+        // Directory-level fingerprint on the upper layer directory (or its
+        // nearest existing ancestor): catches external upper file, `.wh.*`
+        // whiteout, and `.wh..wh..opq` opaque marker creation in O(1) stats.
+        if !current_upper_dir.as_os_str().is_empty() {
+            ctx.fingerprint.record_dir_chain(&current_upper_dir);
+        }
+
         if !current_upper_dir.as_os_str().is_empty()
             && is_in_upper(&current_upper_dir, ctx)
             && is_whiteout_present(&current_upper_dir, comp)
@@ -1200,6 +1208,7 @@ pub(super) fn resolve_layer_stack(
                 // a real entry; creating syscalls (`Create` / `Mkdir`)
                 // resurrect it in upper (with `MarkOpaque` for `Mkdir`).
                 let parent_dir = low.path().join(&encoded_prefix);
+                ctx.fingerprint.record_dir_chain(&parent_dir);
                 if is_whiteout_present(&parent_dir, comp) {
                     if is_last && op == Intent::Mkdir {
                         if upper.is_none() {
@@ -1639,6 +1648,7 @@ pub(super) fn resolve_simple(
                 "Read-only mount",
             ));
         }
+        ctx.fingerprint.record(host_target);
         return Ok(ResolutionResult {
             mutations: Vec::new(),
             post_mutations: Vec::new(),
@@ -1720,6 +1730,7 @@ pub(super) fn resolve_simple(
                             "Read-only mount",
                         ));
                     }
+                    ctx.fingerprint.record_dir_chain(&current_host);
                     return Ok(ResolutionResult {
                         mutations: Vec::new(),
                         post_mutations: Vec::new(),

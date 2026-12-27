@@ -239,8 +239,20 @@ impl VFS {
     }
 
     /// Commits a list of planned mutations to the host filesystem.
-    /// Mutations are applied in order.
+    /// Mutations are applied in order. Always invalidates the resolution cache
+    /// whenever `mutations` is non-empty, even on partial failure after an
+    /// earlier mutation modified host state.
     pub fn commit(&self, mutations: &[VfsMutation]) -> io::Result<()> {
+        struct ClearGuard<'a>(&'a VFS, bool);
+        impl Drop for ClearGuard<'_> {
+            fn drop(&mut self) {
+                if self.1 {
+                    self.0.clear_cache();
+                }
+            }
+        }
+        let _guard = ClearGuard(self, !mutations.is_empty());
+
         for mutation in mutations {
             match mutation {
                 VfsMutation::CreateDir {
@@ -370,14 +382,23 @@ impl VFS {
                 }
             }
         }
-        if !mutations.is_empty() {
-            self.clear_cache();
-        }
         Ok(())
     }
 
     /// Applies overlay metadata mutations after the host syscall succeeded.
+    /// Always invalidates the resolution cache whenever `post_mutations` is
+    /// non-empty, even on partial failure.
     pub fn commit_post(&self, post_mutations: &[PostSyscallMutation]) -> io::Result<()> {
+        struct ClearGuard<'a>(&'a VFS, bool);
+        impl Drop for ClearGuard<'_> {
+            fn drop(&mut self) {
+                if self.1 {
+                    self.0.clear_cache();
+                }
+            }
+        }
+        let _guard = ClearGuard(self, !post_mutations.is_empty());
+
         for mutation in post_mutations {
             match mutation {
                 PostSyscallMutation::MarkOpaque { dir } => {
@@ -421,9 +442,6 @@ impl VFS {
                     })?;
                 }
             }
-        }
-        if !post_mutations.is_empty() {
-            self.clear_cache();
         }
         Ok(())
     }

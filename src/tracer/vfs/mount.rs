@@ -979,10 +979,12 @@ impl VFS {
         // 3. Prepare (resolve host paths, create dirs, canonicalize, open anchors).
         fs.prepare(host_cwd, mkdir)?;
 
-        // 4. Push and update ancestor cache.
+        // 4. Push, update ancestor cache, and invalidate any stale cached resolutions now shadowed
+        //    by the newly mounted filesystem.
         let mount_point = fs.mount_point().to_path_buf();
         debug!(?mount_point, "Pushing mount");
         self.mount_stack.push_last(fs);
+        self.clear_cache();
 
         Ok(())
     }

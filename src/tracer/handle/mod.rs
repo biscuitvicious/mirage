@@ -147,6 +147,17 @@ pub fn syscall_exit_stop(thread: &mut TracedThread, mut syscall: CurrentSyscall)
     }
 
     if inject_suppression(thread, &mut syscall)?.is_break() {
+        if syscall.result.is_ok() {
+            let should_clear = match syscall.nr {
+                mkdir | mkdirat | rmdir | unlink | unlinkat | rename | renameat | renameat2
+                | link | linkat | symlink | symlinkat | mknod | mknodat | creat | bind => true,
+                open | openat | openat2 => syscall.tracked.is_write,
+                _ => false,
+            };
+            if should_clear {
+                thread.vfs.lock().clear_cache();
+            }
+        }
         return Ok(());
     }
 
