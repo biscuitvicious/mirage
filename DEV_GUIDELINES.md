@@ -36,6 +36,19 @@
 
 **Tests:** Inline `#[cfg(test)] mod tests` for small unit suites (up to ~400 lines), or `x/tests.rs` when larger. E2E in `tests/e2e_*.rs` via rstest + gauntlet.
 
+### Source File Layout (Top-Down Organization)
+
+Structure components within a source file in strict top-down order of abstraction. The most externally facing contracts (public types and trait definitions) appear at the top. Internal implementation details and private helpers follow, with unit tests at the bottom.
+
+1. **Module doc comment and imports**: `//!` module summary, followed by grouped `use` declarations.
+2. **Public API types**: Primary public structs, enums, type aliases, and public constants.
+3. **Public trait definitions**: Primary trait contracts exposed by the module.
+4. **Primary inherent `impl` blocks**: Constructors (`new`, `with_*`) and high-level public methods (most public at the top, most private at the bottom).
+5. **Trait implementation blocks**: Standard trait impls (`Display`, `From`, `Serialize`, etc.) implementing behavior for the primary types.
+6. **Internal / private types**: Supporting data structures, internal state structs, and private enums.
+7. **Internal / helper inherent `impl` blocks and private free functions**: Low-level helper functions and execution algorithms.
+8. **Unit tests**: `#[cfg(test)] mod tests { use super::*; ... }` (inline up to ~400 lines) or `#[cfg(test)] mod tests;` (when split into `x/tests.rs`) at the very bottom of the file.
+
 ### Design Preferences
 
 - **AsRef conversions:** Prefer using `AsRef<Path>` instead of `&Path` to enable zero-cost conversions and readability shortcuts for paths. More generally, prefer `AsRef` generics (like `AsRef<[T]>`) for any slice or collection that implements similar intelligent `AsRef`-aware mapping.
