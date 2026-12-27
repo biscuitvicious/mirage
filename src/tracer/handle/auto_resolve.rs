@@ -200,12 +200,7 @@ static AUTO_RESOLVE_MAPPING: LazyLock<AutoResolveMapping> = LazyLock::new(|| {
             lremovexattr,
         ] * PathArgPolicy::write()
         + [unlinkat, rmdir, unlink] * PathArgPolicy::delete()
-        + [mkdirat] * PathArgPolicy::mkdir()
-        + [mkdir]
-            * PathArgPolicy::Resolve {
-                intent: Mkdir,
-                links: Follow,
-            };
+        + [mkdir, mkdirat] * PathArgPolicy::mkdir();
 
     mapping
 });

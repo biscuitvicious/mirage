@@ -1,13 +1,68 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     ffi::{OsStr, OsString},
     fs, io,
-    path::{Path, PathBuf},
+    os::unix::ffi::OsStrExt,
+    path::{Component, Path, PathBuf},
     sync::{
         LazyLock,
         atomic::{AtomicU64, Ordering},
     },
 };
+
+/// Linux `openat2(2)` `open_how.resolve` flags (`include/uapi/linux/openat2.h`).
+pub const RESOLVE_NO_XDEV: u64 = 0x01;
+pub const RESOLVE_NO_MAGICLINKS: u64 = 0x02;
+pub const RESOLVE_NO_SYMLINKS: u64 = 0x04;
+pub const RESOLVE_BENEATH: u64 = 0x08;
+pub const RESOLVE_IN_ROOT: u64 = 0x10;
+pub const RESOLVE_CACHED: u64 = 0x20;
+pub const RESOLVE_KNOWN_MASK: u64 = 0x3f;
+
+/// Returns true if `guest_path` names a Linux procfs magic link
+/// (`/proc/<self|thread-self|<pid>>/{fd/<n>,cwd,root,exe}` or
+/// `/proc/<pid>/task/<tid>/{fd/<n>,cwd,root,exe}`).
+pub(crate) fn is_proc_magic_link(guest_path: &Path) -> bool {
+    let bytes = guest_path.as_os_str().as_bytes();
+    let Some(after_proc) = bytes.strip_prefix(b"/proc/") else {
+        return false;
+    };
+    let mut parts = after_proc.split(|&b| b == b'/').filter(|p| !p.is_empty());
+    let Some(who) = parts.next() else {
+        return false;
+    };
+    let valid_who = who == b"self"
+        || who == b"thread-self"
+        || (!who.is_empty() && who.iter().all(|b| b.is_ascii_digit()));
+    if !valid_who {
+        return false;
+    }
+    let Some(next) = parts.next() else {
+        return false;
+    };
+    let target = if next == b"task" {
+        let Some(tid) = parts.next() else {
+            return false;
+        };
+        if tid.is_empty() || !tid.iter().all(|b| b.is_ascii_digit()) {
+            return false;
+        }
+        match parts.next() {
+            Some(t) => t,
+            None => return false,
+        }
+    } else {
+        next
+    };
+    match target {
+        b"cwd" | b"root" | b"exe" => parts.next().is_none(),
+        b"fd" => matches!(
+            (parts.next(), parts.next()),
+            (Some(fd), None) if !fd.is_empty() && fd.iter().all(|b| b.is_ascii_digit())
+        ),
+        _ => false,
+    }
+}
 
 /// A temporary empty directory used as backing for mounts with no layers.
 /// The directory is created once and persists for the lifetime of the process
@@ -200,6 +255,235 @@ impl VFS {
         };
 
         self.stats.lock().vfs.resolve.record(result, start)
+    }
+
+    /// Returns an opaque identity for the mount owning `guest_path` (or `None`
+    /// if unmounted/virtual), used to enforce `openat2(RESOLVE_NO_XDEV)`.
+    fn mount_identity(&self, guest_path: &Path) -> Option<usize> {
+        self.find_mount(guest_path)
+            .map(|m| (m as *const dyn super::Filesystem).cast::<()>() as usize)
+    }
+
+    /// Resolves `raw_path` relative to `base_dir` while enforcing Linux
+    /// `openat2(2)` `open_how.resolve` flags (`RESOLVE_NO_XDEV`,
+    /// `RESOLVE_NO_MAGICLINKS`, `RESOLVE_NO_SYMLINKS`, `RESOLVE_BENEATH`,
+    /// `RESOLVE_IN_ROOT`).
+    #[instrument(level = Level::DEBUG, skip(self))]
+    pub fn resolve_with_flags(
+        &self,
+        raw_path: &Path,
+        base_dir: &Path,
+        op: Intent,
+        symlinks: Links,
+        resolve_flags: u64,
+    ) -> io::Result<ResolutionResult> {
+        let beneath = (resolve_flags & RESOLVE_BENEATH) != 0;
+        let in_root = (resolve_flags & RESOLVE_IN_ROOT) != 0;
+        let no_symlinks = (resolve_flags & RESOLVE_NO_SYMLINKS) != 0;
+        let no_magiclinks = (resolve_flags & RESOLVE_NO_MAGICLINKS) != 0;
+        let no_xdev = (resolve_flags & RESOLVE_NO_XDEV) != 0;
+
+        if (resolve_flags & !RESOLVE_KNOWN_MASK) != 0 || (beneath && in_root) {
+            return Err(io::Error::from_raw_os_error(libc::EINVAL));
+        }
+
+        if raw_path.as_os_str().len() + 1 > 4096 {
+            return Err(io::Error::from_raw_os_error(libc::ENAMETOOLONG));
+        }
+
+        if beneath && raw_path.is_absolute() {
+            return Err(io::Error::from_raw_os_error(libc::EXDEV));
+        }
+
+        let root_base = super::normalize_path(base_dir);
+        let start_mount = self.mount_identity(&root_base);
+        let mut ctx = ResolveContext::default();
+        const MAX_SYMLINKS: usize = 40;
+
+        let mut cur = if in_root {
+            root_base.clone()
+        } else if raw_path.is_absolute() {
+            PathBuf::from("/")
+        } else {
+            root_base.clone()
+        };
+
+        if no_xdev && self.mount_identity(&cur) != start_mount {
+            return Err(io::Error::from_raw_os_error(libc::EXDEV));
+        }
+
+        let mut queue: VecDeque<OsString> = VecDeque::new();
+        for comp in raw_path.components() {
+            match comp {
+                Component::RootDir | Component::Prefix(_) => {}
+                Component::CurDir => queue.push_back(OsString::from(".")),
+                Component::ParentDir => queue.push_back(OsString::from("..")),
+                Component::Normal(s) => queue.push_back(s.to_os_string()),
+            }
+        }
+
+        let mut last_res: Option<ResolutionResult> = None;
+
+        while let Some(comp) = queue.pop_front() {
+            let is_last = queue.is_empty();
+
+            if comp == "." {
+                if is_last {
+                    let mut res = self.resolve_prefix(&cur, &cur, op, &mut ctx)?;
+                    res.mutations = ctx.mutations;
+                    return Ok(res);
+                }
+                continue;
+            }
+
+            if comp == ".." {
+                if in_root {
+                    if cur != root_base {
+                        cur.pop();
+                    }
+                } else {
+                    if cur != Path::new("/") {
+                        cur.pop();
+                    }
+                    if beneath && !cur.starts_with(&root_base) {
+                        return Err(io::Error::from_raw_os_error(libc::EXDEV));
+                    }
+                }
+                if no_xdev && self.mount_identity(&cur) != start_mount {
+                    return Err(io::Error::from_raw_os_error(libc::EXDEV));
+                }
+                if is_last {
+                    let mut res = self.resolve_prefix(&cur, &cur, op, &mut ctx)?;
+                    res.mutations = ctx.mutations;
+                    return Ok(res);
+                }
+                continue;
+            }
+
+            cur.push(&comp);
+
+            if no_xdev && self.mount_identity(&cur) != start_mount {
+                return Err(io::Error::from_raw_os_error(libc::EXDEV));
+            }
+            if (no_magiclinks || no_symlinks) && is_proc_magic_link(&cur) {
+                return Err(io::Error::from_raw_os_error(libc::ELOOP));
+            }
+
+            let first_op = if is_last && symlinks == Links::Stop {
+                op
+            } else {
+                Intent::Read
+            };
+
+            let mut res = self.resolve_prefix(&cur, &cur, first_op, &mut ctx);
+            let mut cached_file_type = res.as_ref().ok().and_then(|r| r.file_type);
+
+            if is_last && symlinks == Links::Follow && op != Intent::Read {
+                let needs_upgrade = match &res {
+                    Ok(r) => match cached_file_type {
+                        Some(ft) => !ft.is_symlink(),
+                        None => match fs::symlink_metadata(&r.host_path) {
+                            Ok(meta) => {
+                                cached_file_type = Some(meta.file_type());
+                                !meta.file_type().is_symlink()
+                            }
+                            Err(_) => true,
+                        },
+                    },
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => true,
+                    _ => false,
+                };
+                if needs_upgrade {
+                    cached_file_type = None;
+                    res = self.resolve_prefix(&cur, &cur, op, &mut ctx);
+                }
+            }
+
+            let mut res = res?;
+            let file_type = cached_file_type.or(res.file_type).or_else(|| {
+                fs::symlink_metadata(&res.host_path)
+                    .ok()
+                    .map(|m| m.file_type())
+            });
+
+            if res.is_virtual || res.host_path.as_os_str().is_empty() || file_type.is_none() {
+                if is_last {
+                    res.mutations = ctx.mutations;
+                    return Ok(res);
+                }
+                last_res = Some(res);
+                continue;
+            }
+
+            if file_type.unwrap().is_symlink() {
+                if is_last && symlinks == Links::Stop {
+                    res.mutations = ctx.mutations;
+                    return Ok(res);
+                }
+                if no_symlinks {
+                    return Err(io::Error::from_raw_os_error(libc::ELOOP));
+                }
+                ctx.symlink_count += 1;
+                if ctx.symlink_count > MAX_SYMLINKS {
+                    return Err(io::Error::from_raw_os_error(libc::ELOOP));
+                }
+
+                let target = if let Some(super::VfsMutation::CopyUp { from, .. }) =
+                    ctx.mutations.iter().rev().find(|m| {
+                        matches!(m, super::VfsMutation::CopyUp { to, .. } if to == &res.host_path)
+                    }) {
+                    fs::read_link(from)?
+                } else {
+                    fs::read_link(&res.host_path)?
+                };
+
+                if beneath && target.is_absolute() {
+                    return Err(io::Error::from_raw_os_error(libc::EXDEV));
+                }
+
+                if target.is_absolute() {
+                    cur = if in_root {
+                        root_base.clone()
+                    } else {
+                        PathBuf::from("/")
+                    };
+                    if no_xdev && self.mount_identity(&cur) != start_mount {
+                        return Err(io::Error::from_raw_os_error(libc::EXDEV));
+                    }
+                } else {
+                    cur.pop();
+                }
+
+                let mut target_comps: Vec<OsString> = Vec::new();
+                for c in target.components() {
+                    match c {
+                        Component::RootDir | Component::Prefix(_) => {}
+                        Component::CurDir => target_comps.push(OsString::from(".")),
+                        Component::ParentDir => target_comps.push(OsString::from("..")),
+                        Component::Normal(s) => target_comps.push(s.to_os_string()),
+                    }
+                }
+                for c in target_comps.into_iter().rev() {
+                    queue.push_front(c);
+                }
+                last_res = None;
+            } else {
+                if is_last {
+                    res.mutations = ctx.mutations;
+                    return Ok(res);
+                }
+                last_res = Some(res);
+            }
+        }
+
+        if let Some(mut res) = last_res {
+            res.mutations = ctx.mutations;
+            Ok(res)
+        } else {
+            let mut res = self.resolve_prefix(&cur, &cur, op, &mut ctx)?;
+            res.mutations = ctx.mutations;
+            Ok(res)
+        }
     }
 
     fn resolve_impl(
@@ -439,5 +723,29 @@ impl VFS {
                 file_type: None,
             })
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_is_proc_magic_link() {
+        assert!(is_proc_magic_link(Path::new("/proc/self/fd/0")));
+        assert!(is_proc_magic_link(Path::new("/proc/self/cwd")));
+        assert!(is_proc_magic_link(Path::new("/proc/self/root")));
+        assert!(is_proc_magic_link(Path::new("/proc/self/exe")));
+        assert!(is_proc_magic_link(Path::new("/proc/thread-self/fd/42")));
+        assert!(is_proc_magic_link(Path::new("/proc/1234/exe")));
+        assert!(is_proc_magic_link(Path::new("/proc/1234/task/5678/fd/3")));
+        assert!(is_proc_magic_link(Path::new("/proc/1234/task/5678/cwd")));
+
+        assert!(!is_proc_magic_link(Path::new("/proc/self/status")));
+        assert!(!is_proc_magic_link(Path::new("/proc/self/fd")));
+        assert!(!is_proc_magic_link(Path::new("/proc/self/fd/abc")));
+        assert!(!is_proc_magic_link(Path::new("/proc/self/fd/3/extra")));
+        assert!(!is_proc_magic_link(Path::new("/proc/1234/task/abc/cwd")));
+        assert!(!is_proc_magic_link(Path::new("/tmp/proc/self/fd/0")));
     }
 }

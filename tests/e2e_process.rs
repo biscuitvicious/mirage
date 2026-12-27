@@ -7042,3 +7042,794 @@ fn test_worker_thread_exit_preserves_main_thread_readdir_session(
     let _: () = probe(())?;
     Ok(())
 }
+
+/// `O_NOFOLLOW`, `O_PATH`, accmode `3`, `O_CREAT|O_EXCL`, virtual ancestor
+/// `O_WRONLY`/`O_RDWR` (`EISDIR`), `mkdir` `Links::Stop`, and
+/// `AT_SYMLINK_NOFOLLOW` on `fchownat`/`faccessat2`.
+#[apply(gauntlet_test)]
+fn test_open_nofollow_opath_accmode3_excl_mkdir_and_virtual_eisdir(
+    #[case] gauntlet: Gauntlet,
+) -> Result<()> {
+    if !gauntlet.is_library() {
+        return Ok(());
+    }
+
+    let ovl_tmp = tempfile::tempdir()?;
+    let ovl_lower = ovl_tmp.path().join("lo");
+    let ovl_upper = ovl_tmp.path().join("up");
+    let ovl_work = ovl_tmp.path().join("wk");
+    fs::create_dir_all(&ovl_lower)?;
+    fs::create_dir_all(&ovl_upper)?;
+    fs::create_dir_all(&ovl_work)?;
+    fs::write(ovl_lower.join("file.txt"), "lower_content")?;
+    std::os::unix::fs::symlink("file.txt", ovl_lower.join("sym_to_file"))?;
+    std::os::unix::fs::symlink("missing_target", ovl_lower.join("dangling_sym"))?;
+    std::os::unix::fs::symlink("/ro_s6/ro.txt", ovl_lower.join("sym_to_ro"))?;
+
+    let ro_tmp = tempfile::tempdir()?;
+    fs::write(ro_tmp.path().join("ro.txt"), "ro_content")?;
+
+    let mut mounts = gauntlet.mounts.clone();
+    mounts.push(mirage::Mount::Overlay {
+        mount_point: std::path::PathBuf::from("/work_s6"),
+        layers: vec![
+            mirage::tracer::vfs::OverlayLayer::Lower {
+                path: ovl_lower.clone(),
+            },
+            mirage::tracer::vfs::OverlayLayer::Upper {
+                path: ovl_upper.clone(),
+                work: Some(ovl_work),
+            },
+        ],
+    });
+    mounts.push(mirage::Mount::Bind {
+        mount_point: std::path::PathBuf::from("/ro_s6"),
+        host: ro_tmp.path().to_path_buf(),
+        mode: Some(AccessMode::ReadOnly),
+    });
+    mounts.push(mirage::Mount::Bind {
+        mount_point: std::path::PathBuf::from("/virt_s6/sub"),
+        host: ro_tmp.path().to_path_buf(),
+        mode: Some(AccessMode::ReadOnly),
+    });
+    let gauntlet = gauntlet.with_mounts(mounts);
+
+    let mirage = case_mirage(&gauntlet);
+    let probe = register_guest_entrypoint!(&mirage, |_unused: ()| -> GuestResult<(), String> {
+        let last_err = || io::Error::last_os_error().raw_os_error().unwrap_or(0);
+        let mut failures = Vec::new();
+
+        // 1. open(symlink, O_NOFOLLOW) -> ELOOP.
+        let fd = unsafe {
+            libc::open(
+                c"/work_s6/sym_to_file".as_ptr(),
+                libc::O_RDONLY | libc::O_NOFOLLOW,
+            )
+        };
+        if fd >= 0 || last_err() != libc::ELOOP {
+            if fd >= 0 {
+                unsafe { libc::close(fd) };
+            }
+            failures.push(format!(
+                "open(sym, O_NOFOLLOW): expected (-1, ELOOP), got ({fd}, {})",
+                last_err()
+            ));
+        }
+
+        // 2. open(symlink, O_PATH | O_NOFOLLOW) -> succeeds, opens symlink itself.
+        let fd = unsafe {
+            libc::open(
+                c"/work_s6/sym_to_file".as_ptr(),
+                libc::O_PATH | libc::O_NOFOLLOW,
+            )
+        };
+        if fd < 0 {
+            failures.push(format!(
+                "open(sym, O_PATH|O_NOFOLLOW) failed: {}",
+                last_err()
+            ));
+        } else {
+            let mut buf = [0u8; 64];
+            let n =
+                unsafe { libc::readlinkat(fd, c"".as_ptr(), buf.as_mut_ptr().cast(), buf.len()) };
+            unsafe { libc::close(fd) };
+            if n != 8 || &buf[..8] != b"file.txt" {
+                failures.push(format!(
+                    "O_PATH|O_NOFOLLOW fd did not point to symlink itself: n={n}, err={}",
+                    last_err()
+                ));
+            }
+        }
+
+        // 3. O_PATH and accmode==3 on RO mount must force Intent::Read (no EROFS).
+        let fd_opath =
+            unsafe { libc::open(c"/ro_s6/ro.txt".as_ptr(), libc::O_PATH | libc::O_WRONLY) };
+        if fd_opath < 0 {
+            failures.push(format!("open(ro, O_PATH|O_WRONLY) failed: {}", last_err()));
+        } else {
+            unsafe { libc::close(fd_opath) };
+        }
+        let fd_acc3 = unsafe { libc::open(c"/ro_s6/ro.txt".as_ptr(), 3) };
+        if fd_acc3 < 0 {
+            failures.push(format!("open(ro, accmode=3) failed: {}", last_err()));
+        } else {
+            unsafe { libc::close(fd_acc3) };
+        }
+
+        // 4. O_CREAT | O_EXCL on existing lower file -> EEXIST without copy-up, and on an existing
+        //    file in a read-only mount -> EROFS (mnt_want_write order).
+        let fd_excl = unsafe {
+            libc::open(
+                c"/work_s6/file.txt".as_ptr(),
+                libc::O_CREAT | libc::O_EXCL | libc::O_WRONLY,
+                0o644,
+            )
+        };
+        if fd_excl >= 0 || last_err() != libc::EEXIST {
+            if fd_excl >= 0 {
+                unsafe { libc::close(fd_excl) };
+            }
+            failures.push(format!(
+                "open(existing, O_CREAT|O_EXCL): expected (-1, EEXIST), got ({fd_excl}, {})",
+                last_err()
+            ));
+        }
+        let fd_ro_excl = unsafe {
+            libc::open(
+                c"/ro_s6/ro.txt".as_ptr(),
+                libc::O_CREAT | libc::O_EXCL | libc::O_WRONLY,
+                0o644,
+            )
+        };
+        if fd_ro_excl >= 0 || last_err() != libc::EROFS {
+            if fd_ro_excl >= 0 {
+                unsafe { libc::close(fd_ro_excl) };
+            }
+            failures.push(format!(
+                "open(ro existing, O_CREAT|O_EXCL): expected (-1, EROFS), got ({fd_ro_excl}, {})",
+                last_err()
+            ));
+        }
+
+        // 5. O_WRONLY / O_RDWR on virtual ancestor -> EISDIR.
+        for (label, flag) in [("O_WRONLY", libc::O_WRONLY), ("O_RDWR", libc::O_RDWR)] {
+            let fd = unsafe { libc::open(c"/virt_s6".as_ptr(), flag) };
+            if fd >= 0 || last_err() != libc::EISDIR {
+                if fd >= 0 {
+                    unsafe { libc::close(fd) };
+                }
+                failures.push(format!(
+                    "open(/virt_s6, {label}): expected (-1, EISDIR), got ({fd}, {})",
+                    last_err()
+                ));
+            }
+        }
+
+        // 6. mkdir on dangling symlink -> EEXIST (Links::Stop), must not create target.
+        #[cfg(target_arch = "x86_64")]
+        let mrc =
+            unsafe { libc::syscall(libc::SYS_mkdir, c"/work_s6/dangling_sym".as_ptr(), 0o755u32) };
+        #[cfg(not(target_arch = "x86_64"))]
+        let mrc = unsafe {
+            libc::mkdirat(libc::AT_FDCWD, c"/work_s6/dangling_sym".as_ptr(), 0o755) as libc::c_long
+        };
+        if mrc != -1 || last_err() != libc::EEXIST {
+            failures.push(format!(
+                "mkdir(dangling_sym): expected (-1, EEXIST), got ({mrc}, {})",
+                last_err()
+            ));
+        }
+        if std::path::Path::new("/work_s6/missing_target").exists() {
+            failures.push("mkdir(dangling_sym) followed symlink and created missing_target".into());
+        }
+
+        // 7. fchownat(AT_SYMLINK_NOFOLLOW) on symlink to RO target must NOT fail with EROFS.
+        let rc = unsafe {
+            libc::fchownat(
+                libc::AT_FDCWD,
+                c"/work_s6/sym_to_ro".as_ptr(),
+                0,
+                0,
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        };
+        if rc != 0 {
+            failures.push(format!(
+                "fchownat(sym_to_ro, AT_SYMLINK_NOFOLLOW) failed: rc={rc}, err={}",
+                last_err()
+            ));
+        }
+
+        // 8. faccessat2(AT_SYMLINK_NOFOLLOW) on dangling symlink -> 0 (symlink exists).
+        let sys_faccessat2 = mirage::registry::generated::Sysnr::faccessat2.id() as libc::c_long;
+        let rc = unsafe {
+            libc::syscall(
+                sys_faccessat2,
+                libc::AT_FDCWD,
+                c"/work_s6/dangling_sym".as_ptr(),
+                libc::F_OK,
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        };
+        if rc != 0 {
+            failures.push(format!(
+                "faccessat2(dangling_sym, F_OK, AT_SYMLINK_NOFOLLOW): expected 0, got ({rc}, {})",
+                last_err()
+            ));
+        }
+
+        if !failures.is_empty() {
+            return Err(failures.join("\n"));
+        }
+        Ok(())
+    });
+    let _: () = probe(())?;
+
+    assert!(
+        !ovl_upper.join("file.txt").exists(),
+        "O_CREAT|O_EXCL on existing lower file must not copy it up to upper"
+    );
+    Ok(())
+}
+
+/// `O_TMPFILE` FD tracking (no false `EBUSY` on mount root), `AT_EMPTY_PATH`
+/// across `newfstatat`/`statx`/`fchownat`/`linkat`/`execveat`, and
+/// `execveat(..., AT_SYMLINK_NOFOLLOW)`.
+#[apply(gauntlet_test)]
+fn test_o_tmpfile_and_at_empty_path_across_stat_chown_link_exec(
+    #[case] gauntlet: Gauntlet,
+) -> Result<()> {
+    if !gauntlet.is_library() {
+        return Ok(());
+    }
+
+    let ovl_tmp = tempfile::tempdir()?;
+    let ovl_lower = ovl_tmp.path().join("lo");
+    let ovl_upper = ovl_tmp.path().join("up");
+    let ovl_work = ovl_tmp.path().join("wk");
+    fs::create_dir_all(&ovl_lower)?;
+    fs::create_dir_all(&ovl_upper)?;
+    fs::create_dir_all(&ovl_work)?;
+    std::os::unix::fs::symlink("/bin/sh", ovl_lower.join("sh_link"))?;
+
+    let ro_tmp = tempfile::tempdir()?;
+    fs::write(ro_tmp.path().join("ro.txt"), "ro")?;
+
+    let mut mounts = gauntlet.mounts.clone();
+    mounts.push(mirage::Mount::Overlay {
+        mount_point: std::path::PathBuf::from("/work_ep"),
+        layers: vec![
+            mirage::tracer::vfs::OverlayLayer::Lower {
+                path: ovl_lower.clone(),
+            },
+            mirage::tracer::vfs::OverlayLayer::Upper {
+                path: ovl_upper.clone(),
+                work: Some(ovl_work),
+            },
+        ],
+    });
+    mounts.push(mirage::Mount::Bind {
+        mount_point: std::path::PathBuf::from("/virt_ep/ro"),
+        host: ro_tmp.path().to_path_buf(),
+        mode: Some(AccessMode::ReadOnly),
+    });
+    let gauntlet = gauntlet.with_mounts(mounts);
+
+    let mirage = case_mirage(&gauntlet);
+    let probe = register_guest_entrypoint!(&mirage, |_unused: ()| -> GuestResult<(), String> {
+        let last_err = || io::Error::last_os_error().raw_os_error().unwrap_or(0);
+        let mut failures = Vec::new();
+
+        // 1. O_TMPFILE opened in mount root /work_ep must NOT record /work_ep in fd_paths (so
+        //    ftruncate/fchmod must NOT fail with EBUSY).
+        const O_TMPFILE_PORTABLE: libc::c_int = libc::O_DIRECTORY | 0o2000_0000;
+        let tmp_fd = unsafe {
+            libc::open(
+                c"/work_ep".as_ptr(),
+                O_TMPFILE_PORTABLE | libc::O_RDWR,
+                0o600,
+            )
+        };
+        if tmp_fd < 0 {
+            let err = last_err();
+            if err != libc::EOPNOTSUPP {
+                failures.push(format!("open(/work_ep, O_TMPFILE|O_RDWR) failed: {err}"));
+            }
+        } else {
+            if unsafe { libc::ftruncate(tmp_fd, 16) } != 0 {
+                failures.push(format!("ftruncate(O_TMPFILE) failed: {}", last_err()));
+            }
+            if unsafe { libc::fchmod(tmp_fd, 0o644) } != 0 {
+                failures.push(format!("fchmod(O_TMPFILE) failed: {}", last_err()));
+            }
+            let data = b"tmpfile_ok";
+            let wn = unsafe { libc::pwrite(tmp_fd, data.as_ptr().cast(), data.len(), 0) };
+            if wn != data.len() as isize {
+                failures.push(format!(
+                    "pwrite(O_TMPFILE) failed: {wn}, err={}",
+                    last_err()
+                ));
+            }
+            // linkat(tmp_fd, "", AT_FDCWD, "/work_ep/mat.txt", AT_EMPTY_PATH):
+            // must preserve tmp_fd (if kernel allows unprivileged AT_EMPTY_PATH
+            // or returns ENOENT/EPERM on older kernels, it must never fail EBUSY).
+            let lrc = unsafe {
+                libc::linkat(
+                    tmp_fd,
+                    c"".as_ptr(),
+                    libc::AT_FDCWD,
+                    c"/work_ep/mat.txt".as_ptr(),
+                    libc::AT_EMPTY_PATH,
+                )
+            };
+            if lrc == 0 {
+                let content = fs::read_to_string("/work_ep/mat.txt").unwrap_or_default();
+                if !content.starts_with("tmpfile_ok") {
+                    failures.push(format!(
+                        "linkat(O_TMPFILE) materialized wrong content: {content:?}"
+                    ));
+                }
+            } else if last_err() == libc::EBUSY {
+                failures.push("linkat(O_TMPFILE, AT_EMPTY_PATH) falsely returned EBUSY".into());
+            }
+            unsafe { libc::close(tmp_fd) };
+        }
+
+        // 2. newfstatat & statx with AT_EMPTY_PATH on synthetic virtual ancestor FD.
+        let synth_fd =
+            unsafe { libc::open(c"/virt_ep".as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY) };
+        if synth_fd < 0 {
+            failures.push(format!("open(/virt_ep) failed: {}", last_err()));
+        } else {
+            let sys_newfstatat =
+                mirage::registry::generated::Sysnr::newfstatat.id() as libc::c_long;
+            let sys_statx = mirage::registry::generated::Sysnr::statx.id() as libc::c_long;
+
+            let mut st = mirage::registry::ffi::stat::default();
+            let rc = unsafe {
+                libc::syscall(
+                    sys_newfstatat,
+                    synth_fd,
+                    c"".as_ptr(),
+                    &mut st as *mut mirage::registry::ffi::stat,
+                    libc::AT_EMPTY_PATH,
+                )
+            };
+            if rc != 0 {
+                failures.push(format!(
+                    "newfstatat(synth_fd, '', AT_EMPTY_PATH) failed: rc={rc}, err={}",
+                    last_err()
+                ));
+            }
+            let mut stx = mirage::registry::ffi::statx::default();
+            let rc2 = unsafe {
+                libc::syscall(
+                    sys_statx,
+                    synth_fd,
+                    c"".as_ptr(),
+                    libc::AT_EMPTY_PATH,
+                    0x07ffu32,
+                    &mut stx as *mut mirage::registry::ffi::statx,
+                )
+            };
+            if rc2 != 0 {
+                failures.push(format!(
+                    "statx(synth_fd, '', AT_EMPTY_PATH) failed: rc={rc2}, err={}",
+                    last_err()
+                ));
+            }
+            if rc == 0
+                && rc2 == 0
+                && (st.st_ino != stx.stx_ino || (st.st_mode & libc::S_IFMT) != libc::S_IFDIR)
+            {
+                failures.push(format!(
+                    "AT_EMPTY_PATH stat/statx mismatch on synth_fd: st_ino={} stx_ino={} mode={:#o}",
+                    st.st_ino, stx.stx_ino, st.st_mode
+                ));
+            }
+
+            // 3. fchownat with AT_EMPTY_PATH on synth_fd (EBUSY), ro_fd (EROFS), bad_fd (EBADF).
+            let rc_synth =
+                unsafe { libc::fchownat(synth_fd, c"".as_ptr(), 0, 0, libc::AT_EMPTY_PATH) };
+            if rc_synth != -1 || last_err() != libc::EBUSY {
+                failures.push(format!(
+                    "fchownat(synth_fd, '', AT_EMPTY_PATH): expected (-1, EBUSY), got ({rc_synth}, {})",
+                    last_err()
+                ));
+            }
+            unsafe { libc::close(synth_fd) };
+        }
+
+        let ro_fd = unsafe { libc::open(c"/virt_ep/ro/ro.txt".as_ptr(), libc::O_RDONLY) };
+        if ro_fd >= 0 {
+            let rc_ro = unsafe { libc::fchownat(ro_fd, c"".as_ptr(), 0, 0, libc::AT_EMPTY_PATH) };
+            if rc_ro != -1 || last_err() != libc::EROFS {
+                failures.push(format!(
+                    "fchownat(ro_fd, '', AT_EMPTY_PATH): expected (-1, EROFS), got ({rc_ro}, {})",
+                    last_err()
+                ));
+            }
+            unsafe { libc::close(ro_fd) };
+        }
+
+        let rc_bad = unsafe { libc::fchownat(99999, c"".as_ptr(), 0, 0, libc::AT_EMPTY_PATH) };
+        if rc_bad != -1 || last_err() != libc::EBADF {
+            failures.push(format!(
+                "fchownat(99999, '', AT_EMPTY_PATH): expected (-1, EBADF), got ({rc_bad}, {})",
+                last_err()
+            ));
+        }
+
+        // 4. execveat(..., AT_SYMLINK_NOFOLLOW) on symlink -> ELOOP. Run inside a forked child with
+        //    `-c exit 99` so if AT_SYMLINK_NOFOLLOW is ignored, the test fails fast instead of
+        //    replacing the guest with an interactive shell.
+        let sys_execveat = mirage::registry::generated::Sysnr::execveat.id() as libc::c_long;
+        {
+            let pid = unsafe { libc::fork() };
+            if pid == 0 {
+                let argv: [*const libc::c_char; 4] = [
+                    c"sh_link".as_ptr(),
+                    c"-c".as_ptr(),
+                    c"exit 99".as_ptr(),
+                    std::ptr::null(),
+                ];
+                let envp: [*const libc::c_char; 1] = [std::ptr::null()];
+                let rc_nf = unsafe {
+                    libc::syscall(
+                        sys_execveat,
+                        libc::AT_FDCWD,
+                        c"/work_ep/sh_link".as_ptr(),
+                        argv.as_ptr(),
+                        envp.as_ptr(),
+                        libc::AT_SYMLINK_NOFOLLOW,
+                    )
+                };
+                if rc_nf == -1 && last_err() == libc::ELOOP {
+                    unsafe { libc::_exit(0) };
+                }
+                unsafe { libc::_exit(last_err().clamp(1, 98)) };
+            }
+            let mut st = 0i32;
+            unsafe { libc::waitpid(pid, &mut st, 0) };
+            if !libc::WIFEXITED(st) || libc::WEXITSTATUS(st) != 0 {
+                failures.push(format!(
+                    "execveat(sh_link, AT_SYMLINK_NOFOLLOW): expected ELOOP (child exit 0), got st={st:#x} (exit={})",
+                    libc::WEXITSTATUS(st)
+                ));
+            }
+        }
+
+        // 5. execveat(memfd, "", argv, envp, AT_EMPTY_PATH) with a #!/bin/sh script.
+        let sys_memfd_create =
+            mirage::registry::generated::Sysnr::memfd_create.id() as libc::c_long;
+        let mfd = unsafe { libc::syscall(sys_memfd_create, c"ep_script".as_ptr(), 0u32) } as i32;
+        if mfd < 0 {
+            failures.push(format!("memfd_create failed: {}", last_err()));
+        } else {
+            let script = b"#!/bin/sh\nexit 17\n";
+            unsafe {
+                libc::write(mfd, script.as_ptr().cast(), script.len());
+                libc::fchmod(mfd, 0o755);
+            }
+            let pid = unsafe { libc::fork() };
+            if pid == 0 {
+                let s_argv: [*const libc::c_char; 2] = [c"ep_script".as_ptr(), std::ptr::null()];
+                let s_envp: [*const libc::c_char; 2] =
+                    [c"PATH=/usr/bin:/bin".as_ptr(), std::ptr::null()];
+                unsafe {
+                    libc::syscall(
+                        sys_execveat,
+                        mfd,
+                        c"".as_ptr(),
+                        s_argv.as_ptr(),
+                        s_envp.as_ptr(),
+                        libc::AT_EMPTY_PATH,
+                    );
+                    libc::_exit(99);
+                }
+            }
+            let mut st = 0i32;
+            unsafe {
+                libc::waitpid(pid, &mut st, 0);
+                libc::close(mfd);
+            }
+            if !libc::WIFEXITED(st) || libc::WEXITSTATUS(st) != 17 {
+                failures.push(format!(
+                    "execveat(memfd, '', AT_EMPTY_PATH) expected exit 17, got st={st:#x}"
+                ));
+            }
+        }
+
+        if !failures.is_empty() {
+            return Err(failures.join("\n"));
+        }
+        Ok(())
+    });
+    let _: () = probe(())?;
+    Ok(())
+}
+
+/// `openat2` must enforce `open_how.resolve` flags (`RESOLVE_BENEATH`,
+/// `RESOLVE_IN_ROOT`, `RESOLVE_NO_SYMLINKS`, `RESOLVE_NO_MAGICLINKS`,
+/// `RESOLVE_NO_XDEV`, and invalid combinations) in VFS resolution and clear
+/// path-resolution flags before calling the host kernel with a rewritten path.
+#[apply(gauntlet_test)]
+fn test_openat2_resolve_flags_semantics(#[case] gauntlet: Gauntlet) -> Result<()> {
+    if !gauntlet.is_library() {
+        return Ok(());
+    }
+
+    let ovl_tmp = tempfile::tempdir()?;
+    let ovl_lower = ovl_tmp.path().join("lo");
+    let ovl_upper = ovl_tmp.path().join("up");
+    let ovl_work = ovl_tmp.path().join("wk");
+    fs::create_dir_all(ovl_lower.join("sub"))?;
+    fs::create_dir_all(ovl_lower.join("nested"))?;
+    fs::create_dir_all(&ovl_upper)?;
+    fs::create_dir_all(&ovl_work)?;
+    fs::write(ovl_lower.join("sub/ok.txt"), "openat2_ok")?;
+    std::os::unix::fs::symlink("sub/ok.txt", ovl_lower.join("link_rel"))?;
+    std::os::unix::fs::symlink("/sub/ok.txt", ovl_lower.join("link_abs"))?;
+    std::os::unix::fs::symlink("/outside_o2/secret.txt", ovl_lower.join("link_escape"))?;
+
+    let nested_tmp = tempfile::tempdir()?;
+    fs::write(nested_tmp.path().join("nested.txt"), "nested")?;
+
+    let outside_tmp = tempfile::tempdir()?;
+    fs::write(outside_tmp.path().join("secret.txt"), "secret")?;
+
+    let mut mounts = gauntlet.mounts.clone();
+    mounts.push(mirage::Mount::Overlay {
+        mount_point: std::path::PathBuf::from("/work_o2"),
+        layers: vec![
+            mirage::tracer::vfs::OverlayLayer::Lower {
+                path: ovl_lower.clone(),
+            },
+            mirage::tracer::vfs::OverlayLayer::Upper {
+                path: ovl_upper.clone(),
+                work: Some(ovl_work),
+            },
+        ],
+    });
+    mounts.push(mirage::Mount::Bind {
+        mount_point: std::path::PathBuf::from("/work_o2/nested"),
+        host: nested_tmp.path().to_path_buf(),
+        mode: Some(AccessMode::ReadOnly),
+    });
+    mounts.push(mirage::Mount::Bind {
+        mount_point: std::path::PathBuf::from("/outside_o2"),
+        host: outside_tmp.path().to_path_buf(),
+        mode: Some(AccessMode::ReadOnly),
+    });
+    let gauntlet = gauntlet.with_mounts(mounts);
+
+    let mirage = case_mirage(&gauntlet);
+    let probe = register_guest_entrypoint!(&mirage, |_unused: ()| -> GuestResult<(), String> {
+        #[repr(C)]
+        struct OpenHow {
+            flags: u64,
+            mode: u64,
+            resolve: u64,
+        }
+        const RESOLVE_NO_XDEV: u64 = 0x01;
+        const RESOLVE_NO_MAGICLINKS: u64 = 0x02;
+        const RESOLVE_NO_SYMLINKS: u64 = 0x04;
+        const RESOLVE_BENEATH: u64 = 0x08;
+        const RESOLVE_IN_ROOT: u64 = 0x10;
+
+        let sys_openat2 = mirage::registry::generated::Sysnr::openat2.id() as libc::c_long;
+        let last_err = || io::Error::last_os_error().raw_os_error().unwrap_or(0);
+        let do_openat2 = |dirfd: i32, path: &std::ffi::CStr, flags: u64, resolve: u64| -> i32 {
+            let how = OpenHow {
+                flags,
+                mode: 0,
+                resolve,
+            };
+            unsafe {
+                libc::syscall(
+                    sys_openat2,
+                    dirfd,
+                    path.as_ptr(),
+                    &how as *const OpenHow,
+                    std::mem::size_of::<OpenHow>(),
+                ) as i32
+            }
+        };
+
+        let work_fd =
+            unsafe { libc::open(c"/work_o2".as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY) };
+        if work_fd < 0 {
+            return Err(format!("open(/work_o2) failed: {}", last_err()));
+        }
+
+        let mut failures = Vec::new();
+        let expect_ok_content =
+            |failures: &mut Vec<String>, label: &str, fd: i32, expected: &[u8]| {
+                if fd < 0 {
+                    failures.push(format!("{label}: expected ok, got err={}", last_err()));
+                    return;
+                }
+                let mut buf = [0u8; 32];
+                let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) };
+                unsafe { libc::close(fd) };
+                if n != expected.len() as isize || &buf[..expected.len()] != expected {
+                    failures.push(format!("{label}: read mismatch n={n}"));
+                }
+            };
+        let expect_err = |failures: &mut Vec<String>, label: &str, fd: i32, expected: i32| {
+            let err = last_err();
+            if fd >= 0 || err != expected {
+                if fd >= 0 {
+                    unsafe { libc::close(fd) };
+                }
+                failures.push(format!(
+                    "{label}: expected (-1, {expected}), got ({fd}, {err})"
+                ));
+            }
+        };
+
+        // 1. RESOLVE_BENEATH
+        expect_ok_content(
+            &mut failures,
+            "RESOLVE_BENEATH valid relative",
+            do_openat2(
+                work_fd,
+                c"sub/ok.txt",
+                libc::O_RDONLY as u64,
+                RESOLVE_BENEATH,
+            ),
+            b"openat2_ok",
+        );
+        expect_err(
+            &mut failures,
+            "RESOLVE_BENEATH dotdot escape",
+            do_openat2(
+                work_fd,
+                c"../outside_o2/secret.txt",
+                libc::O_RDONLY as u64,
+                RESOLVE_BENEATH,
+            ),
+            libc::EXDEV,
+        );
+        expect_err(
+            &mut failures,
+            "RESOLVE_BENEATH absolute path",
+            do_openat2(
+                work_fd,
+                c"/work_o2/sub/ok.txt",
+                libc::O_RDONLY as u64,
+                RESOLVE_BENEATH,
+            ),
+            libc::EXDEV,
+        );
+        expect_err(
+            &mut failures,
+            "RESOLVE_BENEATH symlink escape",
+            do_openat2(
+                work_fd,
+                c"link_escape",
+                libc::O_RDONLY as u64,
+                RESOLVE_BENEATH,
+            ),
+            libc::EXDEV,
+        );
+
+        // 2. RESOLVE_IN_ROOT
+        expect_ok_content(
+            &mut failures,
+            "RESOLVE_IN_ROOT leading slash",
+            do_openat2(
+                work_fd,
+                c"/sub/ok.txt",
+                libc::O_RDONLY as u64,
+                RESOLVE_IN_ROOT,
+            ),
+            b"openat2_ok",
+        );
+        expect_ok_content(
+            &mut failures,
+            "RESOLVE_IN_ROOT clamped dotdot",
+            do_openat2(
+                work_fd,
+                c"/../../sub/ok.txt",
+                libc::O_RDONLY as u64,
+                RESOLVE_IN_ROOT,
+            ),
+            b"openat2_ok",
+        );
+        expect_ok_content(
+            &mut failures,
+            "RESOLVE_IN_ROOT absolute symlink",
+            do_openat2(work_fd, c"link_abs", libc::O_RDONLY as u64, RESOLVE_IN_ROOT),
+            b"openat2_ok",
+        );
+
+        // 3. RESOLVE_NO_SYMLINKS
+        expect_err(
+            &mut failures,
+            "RESOLVE_NO_SYMLINKS symlink",
+            do_openat2(
+                work_fd,
+                c"link_rel",
+                libc::O_RDONLY as u64,
+                RESOLVE_NO_SYMLINKS,
+            ),
+            libc::ELOOP,
+        );
+        expect_ok_content(
+            &mut failures,
+            "RESOLVE_NO_SYMLINKS regular",
+            do_openat2(
+                work_fd,
+                c"sub/ok.txt",
+                libc::O_RDONLY as u64,
+                RESOLVE_NO_SYMLINKS,
+            ),
+            b"openat2_ok",
+        );
+
+        // 4. RESOLVE_NO_MAGICLINKS
+        expect_err(
+            &mut failures,
+            "RESOLVE_NO_MAGICLINKS /proc/self/fd/0",
+            do_openat2(
+                libc::AT_FDCWD,
+                c"/proc/self/fd/0",
+                libc::O_RDONLY as u64,
+                RESOLVE_NO_MAGICLINKS,
+            ),
+            libc::ELOOP,
+        );
+
+        // 5. RESOLVE_NO_XDEV
+        expect_ok_content(
+            &mut failures,
+            "RESOLVE_NO_XDEV same mount",
+            do_openat2(
+                work_fd,
+                c"sub/ok.txt",
+                libc::O_RDONLY as u64,
+                RESOLVE_NO_XDEV,
+            ),
+            b"openat2_ok",
+        );
+        expect_err(
+            &mut failures,
+            "RESOLVE_NO_XDEV cross mount",
+            do_openat2(
+                work_fd,
+                c"nested/nested.txt",
+                libc::O_RDONLY as u64,
+                RESOLVE_NO_XDEV,
+            ),
+            libc::EXDEV,
+        );
+
+        // 6. Invalid flags -> EINVAL
+        expect_err(
+            &mut failures,
+            "RESOLVE_BENEATH|RESOLVE_IN_ROOT",
+            do_openat2(
+                work_fd,
+                c"sub/ok.txt",
+                libc::O_RDONLY as u64,
+                RESOLVE_BENEATH | RESOLVE_IN_ROOT,
+            ),
+            libc::EINVAL,
+        );
+        expect_err(
+            &mut failures,
+            "unknown resolve bit",
+            do_openat2(work_fd, c"sub/ok.txt", libc::O_RDONLY as u64, 0x1000),
+            libc::EINVAL,
+        );
+
+        unsafe { libc::close(work_fd) };
+        if !failures.is_empty() {
+            return Err(failures.join("\n"));
+        }
+        Ok(())
+    });
+    let _: () = probe(())?;
+    Ok(())
+}

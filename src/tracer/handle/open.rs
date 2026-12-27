@@ -5,6 +5,16 @@ use crate::tracer::{thread::TracedThread, work_state::CurrentSyscall};
 pub fn track_exit(thread: &mut TracedThread, syscall: &mut CurrentSyscall) {
     let pending_uts = thread.work.pending_uts_open.take();
 
+    if syscall.tracked.open_is_tmpfile {
+        if let Ok(fd) = syscall.result {
+            let mut files = thread.env.files.lock();
+            files.fd_paths.remove(&fd);
+            files.synthetic_fds.remove(&fd);
+            debug!(fd, "open(O_TMPFILE) success (unlinked tmpfile fd)");
+        }
+        return;
+    }
+
     let Some(open_guest_path) = syscall.tracked.open_guest_path.take() else {
         return;
     };

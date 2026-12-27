@@ -49,14 +49,6 @@ pub fn handle_link(thread: &mut TracedThread, syscall: &mut CurrentSyscall) -> R
         return Ok(());
     };
     {
-        let src_guest = match super::path::resolve_guest_path(thread, &src_path, src_dirfd) {
-            Ok(p) => p,
-            Err(e) => {
-                warn!(?src_path, ?src_dirfd, error = %e, "Failed to resolve source path for link");
-                syscall.suppress(Err(Errno::EBADF), &regs)?;
-                return Ok(());
-            }
-        };
         let link_guest = match super::path::resolve_guest_path(thread, &link_path, link_dirfd) {
             Ok(p) => p,
             Err(e) => {
@@ -66,24 +58,76 @@ pub fn handle_link(thread: &mut TracedThread, syscall: &mut CurrentSyscall) -> R
             }
         };
 
+        // `linkat(olddirfd, "", newdirfd, newpath, AT_EMPTY_PATH)`: preserve
+        // `olddirfd`, `""`, and `AT_EMPTY_PATH` so `O_TMPFILE`, `memfd`, and
+        // unlinked FDs work directly without rewriting `olddirfd` to `AT_FDCWD`.
         if is_at_variant
             && src_path.as_os_str().is_empty()
             && (flags & libc::AT_EMPTY_PATH as u32) != 0
         {
             let src_fd = regs.syscall.args[0];
-
-            let files = thread.env.files.lock();
-            if files.synthetic_fds.contains(&src_fd) {
+            if thread.env.files.lock().synthetic_fds.contains(&src_fd) {
                 debug!(
                     src_fd,
                     "linkat AT_EMPTY_PATH on synthetic fd — suppressing with EBUSY"
                 );
-                drop(files);
                 syscall.suppress(Err(Errno::EBUSY), &regs)?;
                 return Ok(());
             }
-            drop(files);
+
+            let cwd = thread.env.cwd();
+            match thread.vfs.lock().is_read_only(&link_guest, &cwd) {
+                Ok(true) => {
+                    debug!(?link_guest, "Link target on read-only mount (EROFS)");
+                    syscall.suppress(Err(Errno::EROFS), &regs)?;
+                    return Ok(());
+                }
+                Err(e) => {
+                    syscall.suppress(Err(e.into_nix()), &regs)?;
+                    return Ok(());
+                }
+                Ok(false) => {}
+            }
+
+            let link_resolved =
+                match thread
+                    .vfs
+                    .lock()
+                    .resolve(&link_guest, Intent::Write, Links::Stop, &cwd)
+                {
+                    Ok(r) => r,
+                    Err(e) => {
+                        syscall.suppress(Err(e.into_nix()), &regs)?;
+                        return Ok(());
+                    }
+                };
+            thread.vfs.lock().commit(&link_resolved.mutations)?;
+
+            let link_crope = link_resolved.host_path.try_to_crope().nix()?;
+            let alloc = super::scratch::allocate_scratch_memory(thread, syscall, link_crope.len())?;
+            thread.tracee.memory.write_rope(&alloc, link_crope)?;
+
+            regs.with(|r| {
+                r.syscall.args[2] = libc::AT_FDCWD as u64;
+                r.syscall.args[3] = *alloc;
+            })?;
+            info!(
+                src_fd,
+                link_guest = ?link_guest,
+                link_host = ?link_resolved.host_path,
+                "linkat(AT_EMPTY_PATH): preserved olddirfd and rewrote target"
+            );
+            return Ok(());
         }
+
+        let src_guest = match super::path::resolve_guest_path(thread, &src_path, src_dirfd) {
+            Ok(p) => p,
+            Err(e) => {
+                warn!(?src_path, ?src_dirfd, error = %e, "Failed to resolve source path for link");
+                syscall.suppress(Err(Errno::EBADF), &regs)?;
+                return Ok(());
+            }
+        };
 
         let cwd = thread.env.cwd();
 

@@ -167,6 +167,11 @@ pub struct TrackedSyscallState {
     /// Tracked open guest path for fd tracking at exit.
     pub open_guest_path: Option<PathBuf>,
 
+    /// True when the current `open*` syscall carried `O_TMPFILE`: the target
+    /// path is a directory, not the unnamed tmpfile, so `open::track_exit`
+    /// must not insert it into `fd_paths`.
+    pub open_is_tmpfile: bool,
+
     /// Guest path saved at entry time for chdir, used at exit to update CWD.
     pub chdir_guest_path: Option<PathBuf>,
 

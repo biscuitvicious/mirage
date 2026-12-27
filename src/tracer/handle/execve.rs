@@ -193,9 +193,10 @@ fn resolve_exec_target(
     thread: &mut TracedThread,
     cmd_guest: PathBuf,
     argv: Vec<OsString>,
+    nofollow: bool,
 ) -> Result<ResolvedTarget> {
     let cmd_guest_clone = cmd_guest.clone();
-    resolve_exec_target_rec(thread, cmd_guest, cmd_guest_clone, argv, 0)
+    resolve_exec_target_rec(thread, cmd_guest, cmd_guest_clone, argv, 0, nofollow)
 }
 
 fn resolve_exec_target_rec(
@@ -204,6 +205,7 @@ fn resolve_exec_target_rec(
     final_bin_guest_path: PathBuf,
     argv: Vec<OsString>,
     iterations: usize,
+    nofollow: bool,
 ) -> Result<ResolvedTarget> {
     const MAX_EXEC_ITERATIONS: usize = 10;
     if iterations >= MAX_EXEC_ITERATIONS {
@@ -237,6 +239,14 @@ fn resolve_exec_target_rec(
     if let Some(ft) = resolved.file_type
         && ft.is_symlink()
     {
+        if iterations == 0 && nofollow {
+            debug!(
+                ?current_cmd_guest,
+                "execveat AT_SYMLINK_NOFOLLOW hit symlink, suppressing with ELOOP"
+            );
+            return Ok(ResolvedTarget::Suppressed(Errno::ELOOP));
+        }
+
         let is_proc_fd_link = current_cmd_guest.starts_with("/proc/")
             && current_cmd_guest
                 .as_os_str()
@@ -256,6 +266,7 @@ fn resolve_exec_target_rec(
                         reified_path,
                         argv,
                         iterations + 1,
+                        false,
                     );
                 }
             }
@@ -268,13 +279,21 @@ fn resolve_exec_target_rec(
             current_cmd_guest,
             argv,
             iterations + 1,
+            false,
         );
     }
 
     if let Some((interp, new_argv)) =
         parse_shebang_and_build_argv(thread.pid, &resolved.host_path, &current_cmd_guest, &argv)?
     {
-        return resolve_exec_target_rec(thread, interp.clone(), interp, new_argv, iterations + 1);
+        return resolve_exec_target_rec(
+            thread,
+            interp.clone(),
+            interp,
+            new_argv,
+            iterations + 1,
+            false,
+        );
     }
 
     if let Some(interp_path) = read_elf_interp(&resolved.host_path)? {
@@ -324,29 +343,6 @@ pub fn entry_stop(
         is_execveat, "Original execve/execveat command path"
     );
 
-    let cmd_guest_res = if is_execveat && command_path.as_os_str().is_empty() {
-        let flags = entry_regs.syscall.args[4] as u32;
-        if flags & libc::AT_EMPTY_PATH as u32 != 0 {
-            let dirfd = entry_regs.syscall.args[0] as i32;
-            super::path::resolve_guest_path(thread, "", Some(dirfd))
-        } else {
-            super::path::resolve_guest_path(thread, command_path, None)
-        }
-    } else if is_execveat {
-        let dirfd = entry_regs.syscall.args[0] as i32;
-        super::path::resolve_guest_path(thread, command_path, Some(dirfd))
-    } else {
-        super::path::resolve_guest_path(thread, command_path, None)
-    };
-    let cmd_guest = match cmd_guest_res {
-        Ok(p) => p,
-        Err(e) => {
-            debug!(error = %e, "Failed to resolve guest path for execve/execveat (EBADF)");
-            syscall.suppress(Err(Errno::EBADF), entry_regs)?;
-            return Ok(());
-        }
-    };
-
     let Some(argv) =
         super::try_guest_entry(thread, syscall, |mem| mem.read_os_string_array(argv_ptr))?
     else {
@@ -358,7 +354,89 @@ pub fn entry_stop(
         return Ok(());
     };
 
-    let resolved = resolve_exec_target(thread, cmd_guest, argv)?;
+    let execveat_flags = if is_execveat {
+        entry_regs.syscall.args[4] as u32
+    } else {
+        0
+    };
+    let nofollow = is_execveat && (execveat_flags & libc::AT_SYMLINK_NOFOLLOW as u32) != 0;
+
+    let resolved = if is_execveat
+        && command_path.as_os_str().is_empty()
+        && (execveat_flags & libc::AT_EMPTY_PATH as u32) != 0
+    {
+        let dirfd = entry_regs.syscall.args[0] as i32;
+        if dirfd == libc::AT_FDCWD {
+            ResolvedTarget::Suppressed(Errno::EACCES)
+        } else if dirfd < 0 {
+            ResolvedTarget::Suppressed(Errno::EBADF)
+        } else if thread
+            .env
+            .files
+            .lock()
+            .synthetic_fds
+            .contains(&(dirfd as u64))
+        {
+            ResolvedTarget::Suppressed(Errno::EACCES)
+        } else {
+            let proc_fd = PathBuf::from(format!("/proc/{}/fd/{}", thread.pid.as_raw(), dirfd));
+            if fs::symlink_metadata(&proc_fd).is_err() {
+                ResolvedTarget::Suppressed(Errno::EBADF)
+            } else {
+                match resolve_proc_fd_link(thread, &proc_fd, &proc_fd)? {
+                    ProcFdResolution::BypassWithFd { fd } => {
+                        if let Ok(Some(interp_path)) = read_elf_interp(&proc_fd) {
+                            let cwd = thread.env.cwd();
+                            let needs_virt = thread
+                                .vfs
+                                .lock()
+                                .resolve(Path::new(&interp_path), Intent::Read, Links::Follow, &cwd)
+                                .is_ok_and(|r| r.is_mount_transformed);
+                            if needs_virt {
+                                let reified = reify_proc_fd(thread, &proc_fd)?;
+                                resolve_exec_target_rec(
+                                    thread,
+                                    reified.clone(),
+                                    reified,
+                                    argv,
+                                    0,
+                                    false,
+                                )?
+                            } else {
+                                ResolvedTarget::ExecveatWithFd { fd, argv }
+                            }
+                        } else {
+                            ResolvedTarget::ExecveatWithFd { fd, argv }
+                        }
+                    }
+                    ProcFdResolution::Reified(reified_path) => resolve_exec_target_rec(
+                        thread,
+                        reified_path.clone(),
+                        reified_path,
+                        argv,
+                        0,
+                        false,
+                    )?,
+                }
+            }
+        }
+    } else {
+        let cmd_guest_res = if is_execveat {
+            let dirfd = entry_regs.syscall.args[0] as i32;
+            super::path::resolve_guest_path(thread, command_path, Some(dirfd))
+        } else {
+            super::path::resolve_guest_path(thread, command_path, None)
+        };
+        let cmd_guest = match cmd_guest_res {
+            Ok(p) => p,
+            Err(e) => {
+                debug!(error = %e, "Failed to resolve guest path for execve/execveat (EBADF)");
+                syscall.suppress(Err(Errno::EBADF), entry_regs)?;
+                return Ok(());
+            }
+        };
+        resolve_exec_target(thread, cmd_guest, argv, nofollow)?
+    };
 
     match resolved {
         ResolvedTarget::Suppressed(errno) => {
