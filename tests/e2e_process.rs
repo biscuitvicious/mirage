@@ -9215,3 +9215,375 @@ fn test_overlay_name_max_255_and_literal_wh_mirage_filenames(
     let _: () = probe(())?;
     Ok(())
 }
+
+/// `rename` / `renameat2` pre-mutation validation (self-rename, missing source,
+/// cross-mount `EXDEV`, RO `EROFS`, file-vs-dir `EISDIR`/`ENOTDIR`, non-empty
+/// target `ENOTEMPTY`, ancestor cycle `EINVAL`) and `renameat2` flags
+/// (`RENAME_NOREPLACE`, `RENAME_EXCHANGE`, `RENAME_WHITEOUT`/invalid `EINVAL`).
+#[apply(gauntlet_test)]
+fn test_rename_validation_self_missing_exdev_types_cycles_and_renameat2_flags(
+    #[case] gauntlet: Gauntlet,
+) -> Result<()> {
+    if !gauntlet.is_library() {
+        return Ok(());
+    }
+
+    let ovl_tmp = tempfile::tempdir()?;
+    let lo = ovl_tmp.path().join("lo");
+    let up = ovl_tmp.path().join("up");
+    fs::create_dir_all(lo.join("src_dir"))?;
+    fs::create_dir_all(lo.join("empty_dir"))?;
+    fs::create_dir_all(lo.join("nonempty_dir"))?;
+    fs::create_dir_all(lo.join("exch_dir"))?;
+    fs::create_dir_all(&up)?;
+    fs::write(lo.join("a.txt"), "a_data")?;
+    fs::write(lo.join("keep.txt"), "keep_data")?;
+    fs::write(lo.join("nonempty_dir/child.txt"), "nonempty")?;
+    fs::write(lo.join("exch_file.txt"), "exch_f_data")?;
+    fs::write(lo.join("exch_dir/inside.txt"), "exch_d_data")?;
+    std::os::unix::fs::symlink("empty_dir", lo.join("sym_to_dir"))?;
+
+    let other_rw = tempfile::tempdir()?;
+    let ro_dir = tempfile::tempdir()?;
+    fs::write(ro_dir.path().join("ro.txt"), "ro_data")?;
+
+    let mut mounts = gauntlet.mounts.clone();
+    mounts.push(mirage::Mount::Overlay {
+        mount_point: std::path::PathBuf::from("/ovl_s12a"),
+        layers: vec![
+            mirage::tracer::vfs::OverlayLayer::Lower { path: lo.clone() },
+            mirage::tracer::vfs::OverlayLayer::Upper {
+                path: up,
+                work: None,
+            },
+        ],
+    });
+    mounts.push(mirage::Mount::Bind {
+        mount_point: std::path::PathBuf::from("/other_s12"),
+        host: other_rw.path().to_path_buf(),
+        mode: Some(AccessMode::ReadWrite),
+    });
+    mounts.push(mirage::Mount::Bind {
+        mount_point: std::path::PathBuf::from("/ro_s12"),
+        host: ro_dir.path().to_path_buf(),
+        mode: Some(AccessMode::ReadOnly),
+    });
+    let gauntlet = gauntlet.with_mounts(mounts);
+
+    let mirage = case_mirage(&gauntlet);
+    let probe = register_guest_entrypoint!(&mirage, |_unused: ()| -> GuestResult<(), String> {
+        const RENAME_NOREPLACE: u32 = 1;
+        const RENAME_EXCHANGE: u32 = 2;
+        const RENAME_WHITEOUT: u32 = 4;
+
+        let sys_renameat2 = mirage::registry::generated::Sysnr::renameat2.id() as libc::c_long;
+        let last_err = || io::Error::last_os_error().raw_os_error().unwrap_or(0);
+        let r2 = |a: &std::ffi::CStr, b: &std::ffi::CStr, flags: u32| -> (i64, i32) {
+            let rc = unsafe {
+                libc::syscall(
+                    sys_renameat2,
+                    libc::AT_FDCWD,
+                    a.as_ptr(),
+                    libc::AT_FDCWD,
+                    b.as_ptr(),
+                    flags,
+                ) as i64
+            };
+            (rc, if rc == 0 { 0 } else { last_err() })
+        };
+
+        let mut failures = Vec::new();
+
+        // 1. Self-rename is a no-op; file must stay intact.
+        let (rc, err) = r2(c"/ovl_s12a/a.txt", c"/ovl_s12a/a.txt", 0);
+        if rc != 0 || fs::read_to_string("/ovl_s12a/a.txt").ok().as_deref() != Some("a_data") {
+            failures.push(format!(
+                "self-rename failed or damaged a.txt: rc={rc} err={err}"
+            ));
+        }
+
+        // 2. Missing source -> ENOENT, existing target untouched!
+        let (rc, err) = r2(c"/ovl_s12a/missing", c"/ovl_s12a/keep.txt", 0);
+        if rc != -1 || err != libc::ENOENT {
+            failures.push(format!("missing src: expected ENOENT, got ({rc}, {err})"));
+        }
+        if fs::read_to_string("/ovl_s12a/keep.txt").ok().as_deref() != Some("keep_data") {
+            failures.push("missing src rename destroyed keep.txt!".into());
+        }
+
+        // 3. Cross-mount rename -> EXDEV, source untouched!
+        let (rc, err) = r2(c"/ovl_s12a/a.txt", c"/other_s12/a.txt", 0);
+        if rc != -1 || err != libc::EXDEV {
+            failures.push(format!(
+                "cross-mount rename: expected EXDEV, got ({rc}, {err})"
+            ));
+        }
+        if fs::read_to_string("/ovl_s12a/a.txt").ok().as_deref() != Some("a_data") {
+            failures.push("failed cross-mount rename damaged a.txt!".into());
+        }
+
+        // 4. RO mount rename -> EROFS.
+        let (rc, err) = r2(c"/ro_s12/ro.txt", c"/ro_s12/ro2.txt", 0);
+        if rc != -1 || err != libc::EROFS {
+            failures.push(format!("ro rename: expected EROFS, got ({rc}, {err})"));
+        }
+
+        // 5. File over dir -> EISDIR; dir over file -> ENOTDIR; dir over symlink -> ENOTDIR.
+        let (rc, err) = r2(c"/ovl_s12a/a.txt", c"/ovl_s12a/empty_dir", 0);
+        if rc != -1 || err != libc::EISDIR {
+            failures.push(format!("file over dir: expected EISDIR, got ({rc}, {err})"));
+        }
+        let (rc, err) = r2(c"/ovl_s12a/src_dir", c"/ovl_s12a/a.txt", 0);
+        if rc != -1 || err != libc::ENOTDIR {
+            failures.push(format!(
+                "dir over file: expected ENOTDIR, got ({rc}, {err})"
+            ));
+        }
+        if fs::read_to_string("/ovl_s12a/a.txt").ok().as_deref() != Some("a_data") {
+            failures.push("failed dir-over-file destroyed a.txt!".into());
+        }
+        let (rc, err) = r2(c"/ovl_s12a/src_dir", c"/ovl_s12a/sym_to_dir", 0);
+        if rc != -1 || err != libc::ENOTDIR {
+            failures.push(format!(
+                "dir over symlink: expected ENOTDIR, got ({rc}, {err})"
+            ));
+        }
+        if fs::symlink_metadata("/ovl_s12a/sym_to_dir").is_err() {
+            failures.push("failed dir-over-symlink destroyed sym_to_dir!".into());
+        }
+
+        // 6. Dir over non-empty dir -> ENOTEMPTY; ancestor cycle -> EINVAL.
+        let (rc, err) = r2(c"/ovl_s12a/src_dir", c"/ovl_s12a/nonempty_dir", 0);
+        if rc != -1 || (err != libc::ENOTEMPTY && err != libc::EEXIST) {
+            failures.push(format!(
+                "dir over nonempty: expected ENOTEMPTY, got ({rc}, {err})"
+            ));
+        }
+        let (rc, err) = r2(c"/ovl_s12a/src_dir", c"/ovl_s12a/src_dir/sub", 0);
+        if rc != -1 || err != libc::EINVAL {
+            failures.push(format!(
+                "ancestor cycle: expected EINVAL, got ({rc}, {err})"
+            ));
+        }
+
+        // 7. RENAME_NOREPLACE, invalid flags, RENAME_WHITEOUT
+        let (rc, err) = r2(c"/ovl_s12a/a.txt", c"/ovl_s12a/keep.txt", RENAME_NOREPLACE);
+        if rc != -1 || err != libc::EEXIST {
+            failures.push(format!(
+                "RENAME_NOREPLACE existing: expected EEXIST, got ({rc}, {err})"
+            ));
+        }
+        if fs::read_to_string("/ovl_s12a/keep.txt").ok().as_deref() != Some("keep_data") {
+            failures.push("RENAME_NOREPLACE overwrote keep.txt!".into());
+        }
+        let (rc, err) = r2(c"/ovl_s12a/a.txt", c"/ovl_s12a/a.txt", RENAME_NOREPLACE);
+        if rc != -1 || err != libc::EEXIST {
+            failures.push(format!(
+                "RENAME_NOREPLACE self: expected EEXIST, got ({rc}, {err})"
+            ));
+        }
+        let (rc, err) = r2(
+            c"/ovl_s12a/a.txt",
+            c"/ovl_s12a/fresh_nr.txt",
+            RENAME_NOREPLACE,
+        );
+        if rc != 0 {
+            failures.push(format!("RENAME_NOREPLACE fresh failed: ({rc}, {err})"));
+        }
+        for (label, bad_flags) in [
+            ("NOREPLACE|EXCHANGE", RENAME_NOREPLACE | RENAME_EXCHANGE),
+            ("WHITEOUT", RENAME_WHITEOUT),
+            ("unknown 0x100", 0x100),
+        ] {
+            let (rc, err) = r2(c"/ovl_s12a/fresh_nr.txt", c"/ovl_s12a/keep.txt", bad_flags);
+            if rc != -1 || err != libc::EINVAL {
+                failures.push(format!(
+                    "renameat2({label}): expected EINVAL, got ({rc}, {err})"
+                ));
+            }
+        }
+
+        // 8. RENAME_EXCHANGE (missing -> ENOENT; lower file <-> lower dir -> swapped!)
+        let (rc, err) = r2(c"/ovl_s12a/missing", c"/ovl_s12a/keep.txt", RENAME_EXCHANGE);
+        if rc != -1 || err != libc::ENOENT {
+            failures.push(format!(
+                "RENAME_EXCHANGE missing: expected ENOENT, got ({rc}, {err})"
+            ));
+        }
+        let (rc, err) = r2(
+            c"/ovl_s12a/exch_file.txt",
+            c"/ovl_s12a/exch_dir",
+            RENAME_EXCHANGE,
+        );
+        if rc != 0 {
+            failures.push(format!("RENAME_EXCHANGE file<->dir failed: ({rc}, {err})"));
+        } else {
+            if !std::path::Path::new("/ovl_s12a/exch_file.txt").is_dir()
+                || fs::read_to_string("/ovl_s12a/exch_file.txt/inside.txt")
+                    .ok()
+                    .as_deref()
+                    != Some("exch_d_data")
+            {
+                failures.push("RENAME_EXCHANGE: exch_file.txt did not become exch_dir!".into());
+            }
+            if fs::read_to_string("/ovl_s12a/exch_dir").ok().as_deref() != Some("exch_f_data") {
+                failures.push("RENAME_EXCHANGE: exch_dir did not become exch_file.txt!".into());
+            }
+        }
+
+        if !failures.is_empty() {
+            return Err(failures.join("\n"));
+        }
+        Ok(())
+    });
+    let _: () = probe(())?;
+
+    // Lower layer must remain untouched.
+    assert!(lo.join("exch_file.txt").is_file());
+    assert!(lo.join("exch_dir").is_dir());
+    Ok(())
+}
+
+/// Renaming a merged overlay directory preserves lower+upper entries, respects
+/// whiteouts, preserves symlinks/FIFOs/modes, marks destination opaque over
+/// shadowed lower dirs, and updates tracked `cwd` and `fd_paths`.
+#[apply(gauntlet_test)]
+fn test_rename_merged_dir_preserves_lower_specials_and_updates_cwd_fd_paths(
+    #[case] gauntlet: Gauntlet,
+) -> Result<()> {
+    if !gauntlet.is_library() {
+        return Ok(());
+    }
+
+    use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+
+    let ovl_tmp = tempfile::tempdir()?;
+    let lo = ovl_tmp.path().join("lo");
+    let up = ovl_tmp.path().join("up");
+    fs::create_dir_all(lo.join("mdir/sub"))?;
+    fs::create_dir_all(lo.join("dst_dir"))?;
+    fs::create_dir_all(&up)?;
+    fs::write(lo.join("mdir/lo.txt"), "from_lower")?;
+    fs::write(lo.join("mdir/deleted.txt"), "should_stay_deleted")?;
+    fs::write(lo.join("mdir/sub/deep.txt"), "deep_lower")?;
+    fs::write(lo.join("mdir/mode.txt"), "mode_file")?;
+    fs::set_permissions(lo.join("mdir/mode.txt"), fs::Permissions::from_mode(0o640))?;
+    std::os::unix::fs::symlink("lo.txt", lo.join("mdir/sym"))?;
+    let fifo_c = std::ffi::CString::new(lo.join("mdir/my_fifo").to_str().unwrap()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(fifo_c.as_ptr(), 0o644) }, 0);
+    // Empty target dir in lower (to test renaming over existing lower dir -> opaque!)
+    // We leave dst_dir empty in lower so rename over dst_dir succeeds, AND test a
+    // whiteouted lower dir dst_wh with old_stale.txt inside.
+    fs::create_dir_all(lo.join("dst_wh"))?;
+    fs::write(lo.join("dst_wh/old_stale.txt"), "stale")?;
+
+    let mut mounts = gauntlet.mounts.clone();
+    mounts.push(mirage::Mount::Overlay {
+        mount_point: std::path::PathBuf::from("/ovl_s12b"),
+        layers: vec![
+            mirage::tracer::vfs::OverlayLayer::Lower { path: lo },
+            mirage::tracer::vfs::OverlayLayer::Upper {
+                path: up,
+                work: None,
+            },
+        ],
+    });
+    let gauntlet = gauntlet.with_mounts(mounts);
+
+    let mirage = case_mirage(&gauntlet);
+    let probe = register_guest_entrypoint!(&mirage, |_unused: ()| -> GuestResult<(), String> {
+        let mut failures = Vec::new();
+
+        // Mutate /ovl_s12b/mdir in upper so it is a merged (upper + lower) directory.
+        fs::write("/ovl_s12b/mdir/up.txt", "from_upper").map_err(|e| format!("write up: {e}"))?;
+        fs::remove_file("/ovl_s12b/mdir/deleted.txt")
+            .map_err(|e| format!("rm deleted.txt: {e}"))?;
+        // Delete dst_wh so it is whiteouted in upper while dst_wh/old_stale.txt exists in lower.
+        fs::remove_file("/ovl_s12b/dst_wh/old_stale.txt")
+            .map_err(|e| format!("rm old_stale: {e}"))?;
+        fs::remove_dir("/ovl_s12b/dst_wh").map_err(|e| format!("rmdir dst_wh: {e}"))?;
+
+        // Open dirfd on /ovl_s12b/mdir/sub and chdir into it BEFORE renaming /ovl_s12b/mdir.
+        let sub_fd = unsafe {
+            libc::open(
+                c"/ovl_s12b/mdir/sub".as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY,
+            )
+        };
+        if sub_fd < 0 {
+            return Err(format!("open sub failed: {}", io::Error::last_os_error()));
+        }
+        std::env::set_current_dir("/ovl_s12b/mdir/sub")
+            .map_err(|e| format!("chdir sub failed: {e}"))?;
+
+        // Rename merged directory /ovl_s12b/mdir -> /ovl_s12b/dst_wh
+        fs::rename("/ovl_s12b/mdir", "/ovl_s12b/dst_wh")
+            .map_err(|e| format!("rename merged dir failed: {e}"))?;
+
+        if std::path::Path::new("/ovl_s12b/mdir").exists() {
+            failures.push("old /ovl_s12b/mdir still exists after rename".into());
+        }
+        if fs::read_to_string("/ovl_s12b/dst_wh/lo.txt")
+            .ok()
+            .as_deref()
+            != Some("from_lower")
+        {
+            failures.push("lower-only file lo.txt vanished on merged dir rename!".into());
+        }
+        if fs::read_to_string("/ovl_s12b/dst_wh/up.txt")
+            .ok()
+            .as_deref()
+            != Some("from_upper")
+        {
+            failures.push("upper-only file up.txt missing after merged dir rename!".into());
+        }
+        if fs::read_to_string("/ovl_s12b/dst_wh/sub/deep.txt")
+            .ok()
+            .as_deref()
+            != Some("deep_lower")
+        {
+            failures.push("nested sub/deep.txt vanished on merged dir rename!".into());
+        }
+        if std::path::Path::new("/ovl_s12b/dst_wh/deleted.txt").exists() {
+            failures.push("whiteouted deleted.txt resurrected on merged dir rename!".into());
+        }
+        if std::path::Path::new("/ovl_s12b/dst_wh/old_stale.txt").exists() {
+            failures.push("destination was not marked opaque: old_stale.txt leaked!".into());
+        }
+        match fs::read_link("/ovl_s12b/dst_wh/sym") {
+            Ok(t) if t == std::path::Path::new("lo.txt") => {}
+            other => failures.push(format!("symlink not preserved: {other:?}")),
+        }
+        match fs::symlink_metadata("/ovl_s12b/dst_wh/my_fifo") {
+            Ok(m) if m.file_type().is_fifo() => {}
+            other => failures.push(format!("FIFO not preserved: {other:?}")),
+        }
+        match fs::symlink_metadata("/ovl_s12b/dst_wh/mode.txt") {
+            Ok(m) if (m.permissions().mode() & 0o777) == 0o640 => {}
+            other => failures.push(format!("mode 0640 not preserved: {other:?}")),
+        }
+
+        // Verify CWD and open dirfd were updated to follow the renamed directory!
+        let cwd = std::env::current_dir().map_err(|e| format!("getcwd: {e}"))?;
+        if cwd != std::path::Path::new("/ovl_s12b/dst_wh/sub") {
+            failures.push(format!(
+                "getcwd after dir rename: expected /ovl_s12b/dst_wh/sub, got {}",
+                cwd.display()
+            ));
+        }
+        match fs::read_link(format!("/proc/self/fd/{sub_fd}")) {
+            Ok(p) if p == std::path::Path::new("/ovl_s12b/dst_wh/sub") => {}
+            other => failures.push(format!(
+                "readlink(/proc/self/fd/{sub_fd}) after dir rename: expected /ovl_s12b/dst_wh/sub, got {other:?}"
+            )),
+        }
+        unsafe { libc::close(sub_fd) };
+
+        if !failures.is_empty() {
+            return Err(failures.join("\n"));
+        }
+        Ok(())
+    });
+    let _: () = probe(())?;
+    Ok(())
+}

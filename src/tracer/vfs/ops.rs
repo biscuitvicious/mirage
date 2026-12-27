@@ -1,4 +1,5 @@
 use std::{
+    ffi::{CString, OsStr},
     fs::{self, File, OpenOptions, Permissions, create_dir, read_dir},
     io::{self, Write},
     os::{
@@ -8,15 +9,192 @@ use std::{
             fs::{MetadataExt, PermissionsExt},
         },
     },
-    path::Path,
+    path::{Path, PathBuf},
 };
 
 use tracing::debug;
 
 use super::{
-    Intent, Links, PostSyscallMutation, VFS, VfsMutation, decode_overlay_name,
-    filesystem::Filesystem, read_whiteout_target, wh_name, wh_path, wh_target_payload,
+    Intent, Links, OverlayFilesystem, PostSyscallMutation, ResolutionResult, VFS, VfsMutation,
+    WH_WH_OPQ, decode_overlay_name, encode_overlay_name, filesystem::Filesystem,
+    read_whiteout_target, wh_name, wh_target_payload,
 };
+
+pub const RENAME_NOREPLACE: u32 = 1;
+pub const RENAME_EXCHANGE: u32 = 2;
+pub const RENAME_WHITEOUT: u32 = 4;
+
+fn path_to_cstring(p: &Path) -> io::Result<CString> {
+    CString::new(p.as_os_str().as_bytes()).map_err(|_| io::Error::from_raw_os_error(libc::EINVAL))
+}
+
+/// Copies extended attributes (`llistxattr` / `lgetxattr` / `lsetxattr`) from
+/// `from` to `to`, ignoring `EOPNOTSUPP` / `ENODATA` / `EPERM` on filesystems
+/// without xattr support.
+pub(super) fn copy_xattrs(from: &Path, to: &Path) {
+    let (Ok(from_c), Ok(to_c)) = (path_to_cstring(from), path_to_cstring(to)) else {
+        return;
+    };
+    let list_len = unsafe { libc::llistxattr(from_c.as_ptr(), std::ptr::null_mut(), 0) };
+    if list_len <= 0 {
+        return;
+    }
+    let mut list_buf = vec![0u8; list_len as usize];
+    let got = unsafe {
+        libc::llistxattr(
+            from_c.as_ptr(),
+            list_buf.as_mut_ptr().cast(),
+            list_buf.len(),
+        )
+    };
+    if got <= 0 {
+        return;
+    }
+    for name_bytes in list_buf[..got as usize]
+        .split(|&b| b == 0)
+        .filter(|s| !s.is_empty())
+    {
+        let Ok(attr_c) = CString::new(name_bytes) else {
+            continue;
+        };
+        let val_len =
+            unsafe { libc::lgetxattr(from_c.as_ptr(), attr_c.as_ptr(), std::ptr::null_mut(), 0) };
+        if val_len < 0 {
+            continue;
+        }
+        let mut val_buf = vec![0u8; val_len as usize];
+        let vgot = unsafe {
+            libc::lgetxattr(
+                from_c.as_ptr(),
+                attr_c.as_ptr(),
+                val_buf.as_mut_ptr().cast(),
+                val_buf.len(),
+            )
+        };
+        if vgot >= 0 {
+            unsafe {
+                libc::lsetxattr(
+                    to_c.as_ptr(),
+                    attr_c.as_ptr(),
+                    val_buf.as_ptr().cast(),
+                    vgot as usize,
+                    0,
+                );
+            }
+        }
+    }
+}
+
+/// Sets `atime` and `mtime` on `target` (without following symlinks) to match
+/// `meta`.
+pub(super) fn copy_timestamps_nofollow(meta: &fs::Metadata, target: &Path) {
+    let Ok(target_c) = path_to_cstring(target) else {
+        return;
+    };
+    let times = [
+        libc::timespec {
+            tv_sec: meta.atime() as _,
+            tv_nsec: meta.atime_nsec() as _,
+        },
+        libc::timespec {
+            tv_sec: meta.mtime() as _,
+            tv_nsec: meta.mtime_nsec() as _,
+        },
+    ];
+    unsafe {
+        libc::utimensat(
+            libc::AT_FDCWD,
+            target_c.as_ptr(),
+            times.as_ptr(),
+            libc::AT_SYMLINK_NOFOLLOW,
+        );
+    }
+}
+
+/// Copies a single non-directory entry (regular file, symlink, FIFO, socket,
+/// or device node) from `from` to `to`, preserving mode, timestamps, and xattrs.
+pub(super) fn copy_entry_preserving_metadata(from: &Path, to: &Path) -> io::Result<()> {
+    let meta = fs::symlink_metadata(from)?;
+    let mode = meta.mode();
+    let file_type_mode = mode & libc::S_IFMT;
+
+    if file_type_mode == libc::S_IFLNK {
+        let target = fs::read_link(from)?;
+        os::unix::fs::symlink(target, to)?;
+        copy_timestamps_nofollow(&meta, to);
+        copy_xattrs(from, to);
+        return Ok(());
+    }
+
+    if file_type_mode == libc::S_IFIFO {
+        let to_c = path_to_cstring(to)?;
+        if unsafe { libc::mkfifo(to_c.as_ptr(), (mode & 0o7777) as libc::mode_t) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        copy_timestamps_nofollow(&meta, to);
+        let _ = fs::set_permissions(to, Permissions::from_mode(mode & 0o7777));
+        copy_xattrs(from, to);
+        return Ok(());
+    }
+
+    if file_type_mode == libc::S_IFSOCK
+        || file_type_mode == libc::S_IFCHR
+        || file_type_mode == libc::S_IFBLK
+    {
+        let to_c = path_to_cstring(to)?;
+        if unsafe {
+            libc::mknod(
+                to_c.as_ptr(),
+                mode as libc::mode_t,
+                meta.rdev() as libc::dev_t,
+            )
+        } != 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        copy_timestamps_nofollow(&meta, to);
+        let _ = fs::set_permissions(to, Permissions::from_mode(mode & 0o7777));
+        copy_xattrs(from, to);
+        return Ok(());
+    }
+
+    // Regular file: copy bytes, preserve timestamps & xattrs BEFORE tightening
+    // permissions (so `0444`/`0400` files keep their timestamps).
+    fs::copy(from, to)?;
+    copy_timestamps_nofollow(&meta, to);
+    copy_xattrs(from, to);
+    fs::set_permissions(to, Permissions::from_mode(mode & 0o7777))?;
+    Ok(())
+}
+
+fn strip_trailing_slashes(p: &Path) -> PathBuf {
+    let bytes = p.as_os_str().as_bytes();
+    if bytes.len() <= 1 || !bytes.ends_with(b"/") {
+        return p.to_path_buf();
+    }
+    let trimmed = bytes
+        .iter()
+        .rposition(|&b| b != b'/')
+        .map(|i| &bytes[..=i])
+        .unwrap_or(b"/");
+    PathBuf::from(OsStr::from_bytes(trimmed))
+}
+
+fn next_staging_path(parent: &Path) -> PathBuf {
+    parent.join(format!(
+        ".mirage_s.{:016x}",
+        super::resolve::next_staging_id()
+    ))
+}
+
+fn remove_existing_host_entry(path: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_dir() => fs::remove_dir_all(path),
+        Ok(_) => fs::remove_file(path),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+}
 
 impl VFS {
     /// Commits a list of planned mutations to the host filesystem.
@@ -166,125 +344,459 @@ impl VFS {
     }
 
     pub fn rename(&self, cwd: &Path, source_guest: &Path, target_guest: &Path) -> io::Result<()> {
-        let span = tracing::debug_span!("rename", cwd = %cwd.display(), source = %source_guest.display(), target = %target_guest.display());
+        self.rename_with_flags(cwd, source_guest, target_guest, 0)
+            .map(|_| ())
+    }
+
+    /// Performs a kernel-faithful `rename` / `renameat` / `renameat2` across
+    /// the VFS mount stack, validating flags, source existence, self-rename,
+    /// read-only status, mount boundaries (`EXDEV`), file-vs-dir compatibility,
+    /// target directory emptiness (`ENOTEMPTY`), and ancestor cycles (`EINVAL`)
+    /// strictly **before** mutating target or source.
+    ///
+    /// Returns `(canonical_source_guest, canonical_target_guest)` on success so
+    /// callers can keep tracked `cwd` and `fd_paths` coherent.
+    pub fn rename_with_flags(
+        &self,
+        cwd: &Path,
+        source_guest: &Path,
+        target_guest: &Path,
+        flags: u32,
+    ) -> io::Result<(PathBuf, PathBuf)> {
+        let span = tracing::debug_span!(
+            "rename",
+            cwd = %cwd.display(),
+            source = %source_guest.display(),
+            target = %target_guest.display(),
+            flags
+        );
         let _enter = span.enter();
 
-        // 1. Check if either path is a mount point or ancestor of a mount.
-        let source_is_mount =
-            self.is_path_mount_point(source_guest) || self.is_ancestor_of_mount(source_guest);
-        let target_is_mount =
-            self.is_path_mount_point(target_guest) || self.is_ancestor_of_mount(target_guest);
-        if source_is_mount || target_is_mount {
+        // 1. Validate renameat2 flags.
+        const KNOWN_FLAGS: u32 = RENAME_NOREPLACE | RENAME_EXCHANGE | RENAME_WHITEOUT;
+        if (flags & !KNOWN_FLAGS) != 0 {
+            return Err(io::Error::from_raw_os_error(libc::EINVAL));
+        }
+        let is_noreplace = (flags & RENAME_NOREPLACE) != 0;
+        let is_exchange = (flags & RENAME_EXCHANGE) != 0;
+        let is_whiteout = (flags & RENAME_WHITEOUT) != 0;
+        if is_whiteout || (is_noreplace && is_exchange) {
+            return Err(io::Error::from_raw_os_error(libc::EINVAL));
+        }
+
+        if source_guest.as_os_str().is_empty() || target_guest.as_os_str().is_empty() {
+            return Err(io::Error::from_raw_os_error(libc::ENOENT));
+        }
+
+        let src_trailing = super::resolve::has_trailing_slash(source_guest);
+        let dst_trailing = super::resolve::has_trailing_slash(target_guest);
+        let src_lookup = strip_trailing_slashes(source_guest);
+        let dst_lookup = strip_trailing_slashes(target_guest);
+
+        // 2. Resolve source read-only (Links::Stop) and validate existence & type.
+        let source_res = self.resolve(&src_lookup, Intent::Read, Links::Stop, cwd)?;
+        let source_canonical = source_res.guest_path.clone();
+
+        if source_res.is_virtual
+            || self.is_path_mount_point(&source_canonical)
+            || self.is_ancestor_of_mount(&source_canonical)
+        {
             return Err(io::Error::from_raw_os_error(libc::EBUSY));
         }
 
-        // 2. Resolve both paths.
-        // Resolve for source_guest with Read
-        let source_res = self.resolve(source_guest, Intent::Read, Links::Stop, cwd)?;
-        self.commit(&source_res.mutations)?;
+        let source_meta = fs::symlink_metadata(&source_res.host_path)?;
+        if src_trailing && !source_meta.is_dir() {
+            return Err(io::Error::from_raw_os_error(libc::ENOTDIR));
+        }
+        if dst_trailing && !is_exchange && !source_meta.is_dir() {
+            return Err(io::Error::from_raw_os_error(libc::ENOTDIR));
+        }
 
-        // Resolve for target_guest with Create (triggers copy-up of parent and
-        // permits renaming over a whiteouted target).
-        let target_res = self.resolve(target_guest, Intent::Create, Links::Stop, cwd)?;
+        // 3. Resolve target parent & canonical path without mutating disk.
+        let target_canonical = self.resolve_canonical_parent_child(&dst_lookup, cwd)?;
+        if self.is_path_mount_point(&target_canonical)
+            || self.is_ancestor_of_mount(&target_canonical)
+        {
+            return Err(io::Error::from_raw_os_error(libc::EBUSY));
+        }
+
+        // Check whether target logically exists right now (read-only).
+        let target_existing: Option<(ResolutionResult, fs::Metadata)> =
+            match self.resolve(&target_canonical, Intent::Read, Links::Stop, cwd) {
+                Ok(r) if !r.is_virtual => fs::symlink_metadata(&r.host_path).ok().map(|m| (r, m)),
+                Ok(_) => return Err(io::Error::from_raw_os_error(libc::EBUSY)),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+                Err(e) => return Err(e),
+            };
+        if dst_trailing
+            && let Some((_, ref tmeta)) = target_existing
+            && !tmeta.is_dir()
+        {
+            return Err(io::Error::from_raw_os_error(libc::ENOTDIR));
+        }
+
+        // 4. Enforce read-only mounts (`EROFS`) and mount boundaries (`EXDEV`) before performing
+        //    any disk mutation.
+        let source_entry = self.find_mount(&source_canonical);
+        let target_entry = self.find_mount(&target_canonical);
+
+        if source_entry.is_some_and(|m| !m.has_writable_layer())
+            || target_entry.is_some_and(|m| !m.has_writable_layer())
+            || self.is_read_only(&source_canonical, cwd)?
+            || self.is_read_only(&target_canonical, cwd)?
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::ReadOnlyFilesystem,
+                "Read-only filesystem",
+            ));
+        }
+
+        let same_mount = match (source_entry, target_entry) {
+            (Some(a), Some(b)) => std::ptr::eq(
+                a as *const dyn Filesystem as *const (),
+                b as *const dyn Filesystem as *const (),
+            ),
+            (None, None) => true,
+            _ => false,
+        };
+        if !same_mount {
+            return Err(io::Error::from_raw_os_error(libc::EXDEV));
+        }
+
+        // 5. Self-rename or hard links to the same inode (POSIX/Linux no-op).
+        if source_canonical == target_canonical {
+            if is_noreplace {
+                return Err(io::Error::from_raw_os_error(libc::EEXIST));
+            }
+            return Ok((source_canonical, target_canonical));
+        }
+        if !is_noreplace
+            && !is_exchange
+            && let Some((_, ref target_meta)) = target_existing
+            && !source_meta.is_dir()
+            && source_meta.dev() == target_meta.dev()
+            && source_meta.ino() == target_meta.ino()
+        {
+            return Ok((source_canonical.clone(), source_canonical));
+        }
+
+        // 6. Validate flag preconditions, ancestor cycles, type compatibility, and target directory
+        //    emptiness BEFORE any disk mutation.
+        if is_noreplace && target_existing.is_some() {
+            return Err(io::Error::from_raw_os_error(libc::EEXIST));
+        }
+
+        if is_exchange {
+            let Some((_, ref target_meta)) = target_existing else {
+                return Err(io::Error::from_raw_os_error(libc::ENOENT));
+            };
+            if (source_meta.is_dir() && target_canonical.starts_with(&source_canonical))
+                || (target_meta.is_dir() && source_canonical.starts_with(&target_canonical))
+            {
+                return Err(io::Error::from_raw_os_error(libc::EINVAL));
+            }
+        } else {
+            if source_meta.is_dir() && target_canonical.starts_with(&source_canonical) {
+                return Err(io::Error::from_raw_os_error(libc::EINVAL));
+            }
+            if let Some((_, ref target_meta)) = target_existing {
+                if source_meta.is_dir() && !target_meta.is_dir() {
+                    return Err(io::Error::from_raw_os_error(libc::ENOTDIR));
+                }
+                if !source_meta.is_dir() && target_meta.is_dir() {
+                    return Err(io::Error::from_raw_os_error(libc::EISDIR));
+                }
+                if source_meta.is_dir() && target_meta.is_dir() {
+                    let entries = self.readdir(&target_canonical, cwd)?;
+                    if entries.len() > 2 {
+                        return Err(io::Error::from_raw_os_error(libc::ENOTEMPTY));
+                    }
+                }
+            }
+        }
+
+        let is_overlay = source_entry.is_some_and(|m| m.as_any().is::<OverlayFilesystem>());
+        let upper_root = source_entry.and_then(|e| e.writable_host_for(Path::new("")));
+
+        // 7. Execute exchange or standard rename.
+        if is_exchange {
+            let (target_read_res, target_meta) = target_existing.unwrap();
+            self.execute_rename_exchange(
+                cwd,
+                &source_canonical,
+                &source_res,
+                &source_meta,
+                &target_canonical,
+                &target_read_res,
+                &target_meta,
+                is_overlay,
+                upper_root.as_deref(),
+            )?;
+            self.clear_cache();
+            return Ok((source_canonical, target_canonical));
+        }
+
+        // Standard rename (`flags == 0` or `RENAME_NOREPLACE`).
+        let target_res = self.resolve(&target_canonical, Intent::Create, Links::Stop, cwd)?;
         self.commit(&target_res.mutations)?;
 
         let source_host = &source_res.host_path;
         let target_host = &target_res.host_path;
-
-        // 3. Prepare target: remove existing whiteout or file in upper if present
-        if target_host != Path::new("") {
-            if let (Some(parent), Some(fname)) = (target_host.parent(), target_host.file_name()) {
-                let wh = wh_path(parent, fname);
-                match fs::remove_file(&wh) {
-                    Ok(()) => {}
-                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                    Err(e) => return Err(e),
-                }
-            }
-
-            // If it's a file/symlink (not a directory), remove it so rename works cleanly
-            match fs::symlink_metadata(target_host) {
-                Ok(meta) => {
-                    if !meta.is_dir() {
-                        fs::remove_file(target_host)?;
-                    }
-                }
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                Err(e) => return Err(e),
-            }
-        }
-
-        // 4. Check for cross-device or lower-to-upper move
-        let source_meta = fs::symlink_metadata(source_host)?;
         let target_parent = target_host.parent().unwrap_or(target_host);
         let target_parent_meta = fs::symlink_metadata(target_parent)?;
         let cross_device = source_meta.dev() != target_parent_meta.dev();
 
-        // Check whether source exists in a writable layer
-        let source_entry = self.find_mount(source_guest);
-        let source_in_upper = source_entry
-            .and_then(|e| e.writable_host_for(Path::new("")))
-            .is_some_and(|uh| source_res.host_path.starts_with(&uh));
+        let source_in_upper = upper_root
+            .as_deref()
+            .is_some_and(|uh| source_host.starts_with(uh));
+        let needs_dir_materialize = source_meta.is_dir()
+            && is_overlay
+            && (!source_in_upper || !source_host.join(WH_WH_OPQ).exists());
 
-        if cross_device || !source_in_upper {
-            if source_meta.is_dir() {
-                self.copy_dir_recursive(source_host, target_host)?;
-                if source_in_upper
-                    && let Err(e) = fs::remove_dir_all(source_host)
-                    && e.kind() != io::ErrorKind::NotFound
-                {
-                    return Err(e);
-                }
+        if needs_dir_materialize || cross_device || !source_in_upper {
+            // Stage the full entry/merged directory into `target_parent` first
+            // so a mid-copy failure never destroys `target_host`.
+            let staging = next_staging_path(target_parent);
+            let stage_res = if source_meta.is_dir() {
+                self.materialize_merged_dir(&source_canonical, &staging, cwd, is_overlay)
             } else {
-                if source_meta.file_type().is_symlink() {
-                    let target = fs::read_link(source_host)?;
-                    os::unix::fs::symlink(target, target_host)?;
-                } else {
-                    fs::copy(source_host, target_host)?;
-                }
+                copy_entry_preserving_metadata(source_host, &staging)
+            };
+            if let Err(e) = stage_res {
+                let _ = remove_existing_host_entry(&staging);
+                return Err(e);
+            }
 
-                if source_in_upper
-                    && let Err(e) = fs::remove_file(source_host)
-                    && e.kind() != io::ErrorKind::NotFound
-                {
-                    return Err(e);
-                }
+            if let Err(e) = remove_existing_host_entry(target_host) {
+                let _ = remove_existing_host_entry(&staging);
+                return Err(e);
+            }
+            if let Err(e) = fs::rename(&staging, target_host) {
+                let _ = remove_existing_host_entry(&staging);
+                return Err(e);
+            }
+
+            if source_in_upper {
+                remove_existing_host_entry(source_host)?;
             }
         } else {
+            // Same-device upper-only entry (or already-opaque upper directory).
+            if source_meta.is_dir() {
+                // If target had a whiteout-only upper dir, remove it so
+                // `fs::rename` succeeds cleanly; also mark source opaque if
+                // target shadows a lower directory so old lower files don't leak.
+                if let Ok(tmeta) = fs::symlink_metadata(target_host)
+                    && tmeta.is_dir()
+                {
+                    fs::remove_dir_all(target_host)?;
+                }
+                if is_overlay && !source_host.join(WH_WH_OPQ).exists() {
+                    File::create(source_host.join(WH_WH_OPQ))?;
+                }
+            }
             fs::rename(source_host, target_host)?;
         }
 
-        // 5. Create whiteout for the old name if it shadowed a lower layer
+        // Remove any upper whiteout at the destination now that rename succeeded.
+        self.commit_post(&target_res.post_mutations)?;
+
+        // Create a whiteout at the old name if it shadowed a lower layer.
         if let Some(entry) = source_entry {
             let prefix = entry.mount_point();
-            let source_suffix = source_guest.strip_prefix(prefix).unwrap();
-            if let Some(wh_path) = entry.whiteout_host_for_rename(source_suffix, source_host) {
-                let parent = wh_path.parent().unwrap();
-                fs::create_dir_all(parent)?;
-                File::create(&wh_path)?;
+            if let Ok(source_suffix) = source_canonical.strip_prefix(prefix)
+                && let Some(wh) = entry.whiteout_host_for_rename(source_suffix, source_host)
+            {
+                let parent = wh.parent().unwrap();
+                if !parent.exists() {
+                    fs::create_dir_all(parent)?;
+                }
+                let payload = source_canonical.file_name().and_then(wh_target_payload);
+                Self::atomic_create_in_upper(parent, wh.file_name().unwrap(), |staging| {
+                    let mut f = File::create(staging)?;
+                    if let Some(ref name) = payload {
+                        f.write_all(name.as_bytes())?;
+                    }
+                    Ok(())
+                })?;
             }
         }
 
+        self.clear_cache();
+        Ok((source_canonical, target_canonical))
+    }
+
+    /// Resolves the canonical guest path of `raw_target` by resolving its
+    /// parent directory (following symlinks) and verifying the parent exists
+    /// and is a directory, without creating or mutating anything.
+    fn resolve_canonical_parent_child(&self, raw_target: &Path, cwd: &Path) -> io::Result<PathBuf> {
+        let abs = if raw_target.is_absolute() {
+            raw_target.to_path_buf()
+        } else {
+            super::normalize_path(cwd).join(raw_target)
+        };
+        let Some(leaf) = abs.file_name() else {
+            return Ok(PathBuf::from("/"));
+        };
+        let parent = abs.parent().unwrap_or(Path::new("/"));
+        let parent_res = self.resolve(parent, Intent::Read, Links::Follow, cwd)?;
+        if !parent_res.is_virtual {
+            let pmeta = fs::symlink_metadata(&parent_res.host_path)?;
+            if !pmeta.is_dir() {
+                return Err(io::Error::from_raw_os_error(libc::ENOTDIR));
+            }
+        }
+        Ok(parent_res.guest_path.join(leaf))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn execute_rename_exchange(
+        &self,
+        cwd: &Path,
+        src_canon: &Path,
+        src_read: &ResolutionResult,
+        src_meta: &fs::Metadata,
+        dst_canon: &Path,
+        dst_read: &ResolutionResult,
+        dst_meta: &fs::Metadata,
+        is_overlay: bool,
+        upper_root: Option<&Path>,
+    ) -> io::Result<()> {
+        let src_in_upper = upper_root.is_some_and(|uh| src_read.host_path.starts_with(uh));
+        let dst_in_upper = upper_root.is_some_and(|uh| dst_read.host_path.starts_with(uh));
+
+        let src_needs_mat = is_overlay
+            && (!src_in_upper
+                || (src_meta.is_dir() && !src_read.host_path.join(WH_WH_OPQ).exists()));
+        let dst_needs_mat = is_overlay
+            && (!dst_in_upper
+                || (dst_meta.is_dir() && !dst_read.host_path.join(WH_WH_OPQ).exists()));
+
+        // Fast path: non-overlay (or both entries live directly in upper without
+        // needing lower-dir merge) on same device -> native kernel RENAME_EXCHANGE.
+        if !src_needs_mat && !dst_needs_mat && src_meta.dev() == dst_meta.dev() {
+            let src_c = path_to_cstring(&src_read.host_path)?;
+            let dst_c = path_to_cstring(&dst_read.host_path)?;
+            let sys_renameat2 = crate::registry::generated::Sysnr::renameat2.id() as libc::c_long;
+            let rc = unsafe {
+                libc::syscall(
+                    sys_renameat2,
+                    libc::AT_FDCWD,
+                    src_c.as_ptr(),
+                    libc::AT_FDCWD,
+                    dst_c.as_ptr(),
+                    RENAME_EXCHANGE,
+                )
+            };
+            if rc != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            return Ok(());
+        }
+
+        // Overlay path: prepare both destination upper parent dirs (without
+        // materializing `src_upper` or `dst_upper` themselves, which would
+        // shadow lower metadata before staging), stage both entries completely,
+        // then swap them into upper.
+        let src_upper_res = self.resolve(src_canon, Intent::Create, Links::Stop, cwd)?;
+        let dst_upper_res = self.resolve(dst_canon, Intent::Create, Links::Stop, cwd)?;
+
+        let src_upper = &src_upper_res.host_path;
+        let dst_upper = &dst_upper_res.host_path;
+        let filter_parent_only = |muts: &[VfsMutation]| -> Vec<VfsMutation> {
+            muts.iter()
+                .filter(|m| {
+                    !matches!(
+                        m,
+                        VfsMutation::CreateDir { path, .. }
+                            if path == src_upper || path == dst_upper
+                    )
+                })
+                .cloned()
+                .collect()
+        };
+        self.commit(&filter_parent_only(&src_upper_res.mutations))?;
+        self.commit(&filter_parent_only(&dst_upper_res.mutations))?;
+
+        let src_parent = src_upper.parent().unwrap_or(src_upper);
+        let dst_parent = dst_upper.parent().unwrap_or(dst_upper);
+
+        let stage_for_dst = next_staging_path(dst_parent);
+        let stage_for_src = next_staging_path(src_parent);
+
+        let stage_a = if src_meta.is_dir() {
+            self.materialize_merged_dir(src_canon, &stage_for_dst, cwd, is_overlay)
+        } else {
+            copy_entry_preserving_metadata(&src_read.host_path, &stage_for_dst)
+        };
+        if let Err(e) = stage_a {
+            let _ = remove_existing_host_entry(&stage_for_dst);
+            return Err(e);
+        }
+
+        let stage_b = if dst_meta.is_dir() {
+            self.materialize_merged_dir(dst_canon, &stage_for_src, cwd, is_overlay)
+        } else {
+            copy_entry_preserving_metadata(&dst_read.host_path, &stage_for_src)
+        };
+        if let Err(e) = stage_b {
+            let _ = remove_existing_host_entry(&stage_for_dst);
+            let _ = remove_existing_host_entry(&stage_for_src);
+            return Err(e);
+        }
+
+        remove_existing_host_entry(src_upper)?;
+        remove_existing_host_entry(dst_upper)?;
+
+        fs::rename(&stage_for_dst, dst_upper)?;
+        fs::rename(&stage_for_src, src_upper)?;
+        self.commit_post(&src_upper_res.post_mutations)?;
+        self.commit_post(&dst_upper_res.post_mutations)?;
         Ok(())
     }
 
-    fn copy_dir_recursive(&self, from: &Path, to: &Path) -> io::Result<()> {
-        if !to.exists() {
-            fs::create_dir_all(to)?;
+    /// Recursively materializes the logical (merged lower + upper, respecting
+    /// whiteouts and opaque dirs) contents of `guest_dir` into `dest_host`,
+    /// preserving symlinks, FIFOs, sockets, modes, timestamps, and xattrs, and
+    /// marking `dest_host` opaque (`.wh..wh..opq`) when `mark_opaque` is true.
+    fn materialize_merged_dir(
+        &self,
+        guest_dir: &Path,
+        dest_host: &Path,
+        cwd: &Path,
+        mark_opaque: bool,
+    ) -> io::Result<()> {
+        let dir_res = self.resolve(guest_dir, Intent::Read, Links::Stop, cwd)?;
+        let dir_meta = fs::symlink_metadata(&dir_res.host_path)?;
+
+        fs::create_dir(dest_host)?;
+        if mark_opaque {
+            File::create(dest_host.join(WH_WH_OPQ))?;
         }
 
-        for entry in read_dir(from)? {
-            let entry = entry?;
-            let file_type = entry.file_type()?;
-            let dest_path = to.join(entry.file_name());
-
-            if file_type.is_dir() {
-                self.copy_dir_recursive(&entry.path(), &dest_path)?;
+        let entries = self.readdir(guest_dir, cwd)?;
+        for entry in entries {
+            let name_bytes = entry.name.as_bytes();
+            if name_bytes == b"." || name_bytes == b".." {
+                continue;
+            }
+            let child_guest = guest_dir.join(&entry.name);
+            let child_dest = if mark_opaque {
+                dest_host.join(&*encode_overlay_name(&entry.name))
             } else {
-                fs::copy(entry.path(), &dest_path)?;
+                dest_host.join(&entry.name)
+            };
+            let child_res = self.resolve(&child_guest, Intent::Read, Links::Stop, cwd)?;
+            let child_meta = fs::symlink_metadata(&child_res.host_path)?;
+            if child_meta.is_dir() {
+                self.materialize_merged_dir(&child_guest, &child_dest, cwd, mark_opaque)?;
+            } else {
+                copy_entry_preserving_metadata(&child_res.host_path, &child_dest)?;
             }
         }
 
+        copy_xattrs(&dir_res.host_path, dest_host);
+        copy_timestamps_nofollow(&dir_meta, dest_host);
+        let _ = fs::set_permissions(dest_host, Permissions::from_mode(dir_meta.mode() & 0o7777));
         Ok(())
     }
 

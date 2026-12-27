@@ -354,9 +354,13 @@ fn test_vfs_rename_cross_mount_same_device() -> io::Result<()> {
         AccessMode::ReadWrite,
     );
 
-    let res = vfs.rename(Path::new("/"), Path::new("/a/a.txt"), Path::new("/b/a.txt"));
-    assert!(res.is_ok());
-    assert!(h2.path().join("a.txt").exists());
+    // Linux enforces EXDEV across distinct mounts even when backed by the same host device.
+    let err = vfs
+        .rename(Path::new("/"), Path::new("/a/a.txt"), Path::new("/b/a.txt"))
+        .expect_err("cross-mount rename must return EXDEV");
+    assert_eq!(err.raw_os_error(), Some(libc::EXDEV));
+    assert!(h1.path().join("a.txt").exists());
+    assert!(!h2.path().join("a.txt").exists());
 
     Ok(())
 }

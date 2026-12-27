@@ -214,6 +214,36 @@ impl FsState {
             cwd: self.cwd.clone(),
         }
     }
+
+    /// Updates `cwd` after a successful rename (`old -> new`) or
+    /// `RENAME_EXCHANGE` (`old <-> new`), including descendant paths.
+    pub fn apply_rename(&mut self, old: &std::path::Path, new: &std::path::Path, exchange: bool) {
+        rewrite_path_for_rename(&mut self.cwd, old, new, exchange);
+    }
+}
+
+/// Rewrites `path` if it equals or descends from `old` (or swaps `old` <-> `new`
+/// when `exchange` is true). Uses `Path::strip_prefix` so component boundaries
+/// are respected (`/a/bc` is never matched by `/a/b`).
+pub(crate) fn rewrite_path_for_rename(
+    path: &mut PathBuf,
+    old: &std::path::Path,
+    new: &std::path::Path,
+    exchange: bool,
+) {
+    if let Ok(rel) = path.strip_prefix(old) {
+        *path = if rel.as_os_str().is_empty() {
+            new.to_path_buf()
+        } else {
+            new.join(rel)
+        };
+    } else if exchange && let Ok(rel) = path.strip_prefix(new) {
+        *path = if rel.as_os_str().is_empty() {
+            old.to_path_buf()
+        } else {
+            old.join(rel)
+        };
+    }
 }
 
 impl Default for FsState {
@@ -315,6 +345,14 @@ impl FdTable {
             .entry(fd)
             .or_insert_with(|| Shared::new(None))
             .clone()
+    }
+
+    /// Updates tracked `fd_paths` after a successful rename (`old -> new`) or
+    /// `RENAME_EXCHANGE` (`old <-> new`), including descendant paths.
+    pub fn apply_rename(&mut self, old: &std::path::Path, new: &std::path::Path, exchange: bool) {
+        for p in self.fd_paths.values_mut() {
+            rewrite_path_for_rename(p, old, new, exchange);
+        }
     }
 
     /// Prunes all FDs closed by `execve` (all tracked `cloexec_fds`, plus any
@@ -822,5 +860,38 @@ mod tests {
         assert!(table.synthetic_fds.is_empty());
         assert!(table.cloexec_fds.is_empty());
         assert!(table.dir_sessions.is_empty());
+    }
+
+    #[test]
+    fn test_rewrite_path_for_rename_boundaries_and_exchange() {
+        let old = PathBuf::from("/a/b");
+        let new = PathBuf::from("/x/y");
+
+        // Exact match, descendant, and component-boundary non-match (/a/bc).
+        let mut exact = PathBuf::from("/a/b");
+        rewrite_path_for_rename(&mut exact, &old, &new, false);
+        assert_eq!(exact, PathBuf::from("/x/y"));
+
+        let mut child = PathBuf::from("/a/b/sub/file");
+        rewrite_path_for_rename(&mut child, &old, &new, false);
+        assert_eq!(child, PathBuf::from("/x/y/sub/file"));
+
+        let mut sibling_prefix = PathBuf::from("/a/bc");
+        rewrite_path_for_rename(&mut sibling_prefix, &old, &new, false);
+        assert_eq!(sibling_prefix, PathBuf::from("/a/bc"));
+
+        // RENAME_EXCHANGE swaps both directions without double-rewriting.
+        let mut from_new = PathBuf::from("/x/y/deep");
+        rewrite_path_for_rename(&mut from_new, &old, &new, true);
+        assert_eq!(from_new, PathBuf::from("/a/b/deep"));
+
+        let mut exact_new = PathBuf::from("/x/y");
+        rewrite_path_for_rename(&mut exact_new, &old, &new, true);
+        assert_eq!(exact_new, PathBuf::from("/a/b"));
+
+        // Non-exchange leaves paths under `new` untouched.
+        let mut untouched = PathBuf::from("/x/y/deep");
+        rewrite_path_for_rename(&mut untouched, &old, &new, false);
+        assert_eq!(untouched, PathBuf::from("/x/y/deep"));
     }
 }

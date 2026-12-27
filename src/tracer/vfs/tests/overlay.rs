@@ -1067,17 +1067,22 @@ fn test_vfs_rename_dir_over_symlink_pointing_to_dir() -> io::Result<()> {
 
     std::os::unix::fs::symlink("other_dir", upper.path().join("link_to_dir"))?;
 
-    // Rename src_dir over link_to_dir
-    vfs.rename(
-        Path::new("/"),
-        Path::new("/work/src_dir"),
-        Path::new("/work/link_to_dir"),
-    )?;
-
-    // link_to_dir should be replaced by directory containing file.txt
-    let target_host = upper.path().join("link_to_dir");
-    assert!(target_host.is_dir());
-    assert_eq!(fs::read_to_string(target_host.join("file.txt"))?, "payload");
+    // Linux `rename(dir, symlink)` returns ENOTDIR (symlinks are non-directories),
+    // leaving both `src_dir` and `link_to_dir` intact.
+    let err = vfs
+        .rename(
+            Path::new("/"),
+            Path::new("/work/src_dir"),
+            Path::new("/work/link_to_dir"),
+        )
+        .expect_err("renaming a directory over a symlink must fail with ENOTDIR");
+    assert_eq!(err.raw_os_error(), Some(libc::ENOTDIR));
+    assert!(src_dir.is_dir());
+    assert!(
+        fs::symlink_metadata(upper.path().join("link_to_dir"))?
+            .file_type()
+            .is_symlink()
+    );
 
     Ok(())
 }

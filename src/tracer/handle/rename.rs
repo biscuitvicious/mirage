@@ -6,7 +6,7 @@ use util::err::IntoNixErrno;
 
 use crate::tracee::registers::EntryStop;
 
-use crate::tracer::{thread::TracedThread, work_state::CurrentSyscall};
+use crate::tracer::{thread::TracedThread, vfs::ops::RENAME_EXCHANGE, work_state::CurrentSyscall};
 
 pub fn handle_rename(thread: &mut TracedThread, syscall: &mut CurrentSyscall) -> Result<()> {
     let regs = thread.tracee.registers.load::<EntryStop>()?;
@@ -17,6 +17,11 @@ pub fn handle_rename(thread: &mut TracedThread, syscall: &mut CurrentSyscall) ->
 
     let old_ptr = regs.syscall.args[old_idx];
     let new_ptr = regs.syscall.args[new_idx];
+    let flags = if syscall.nr == renameat2 {
+        regs.syscall.args[4] as u32
+    } else {
+        0
+    };
 
     let dfds = if is_at_variant {
         (
@@ -54,15 +59,30 @@ pub fn handle_rename(thread: &mut TracedThread, syscall: &mut CurrentSyscall) ->
     };
 
     let cwd = thread.env.cwd();
-    debug!(?old_guest, ?new_guest, "Handling rename");
-    match thread.vfs.lock().rename(&cwd, &old_guest, &new_guest) {
-        Ok(()) => {
-            info!(?old_guest, ?new_guest, "Rename succeeded");
+    debug!(?old_guest, ?new_guest, flags, "Handling rename");
+    match thread
+        .vfs
+        .lock()
+        .rename_with_flags(&cwd, &old_guest, &new_guest, flags)
+    {
+        Ok((old_canon, new_canon)) => {
+            let is_exchange = (flags & RENAME_EXCHANGE) != 0;
+            thread
+                .env
+                .fs
+                .lock()
+                .apply_rename(&old_canon, &new_canon, is_exchange);
+            thread
+                .env
+                .files
+                .lock()
+                .apply_rename(&old_canon, &new_canon, is_exchange);
+            info!(?old_canon, ?new_canon, flags, "Rename succeeded");
             syscall.suppress(Ok(0), &regs)?;
         }
         Err(e) => {
             let errno = e.into_nix();
-            info!(?old_guest, ?new_guest, ?errno, "Rename failed");
+            info!(?old_guest, ?new_guest, flags, ?errno, "Rename failed");
             syscall.suppress(Err(errno), &regs)?;
         }
     }
