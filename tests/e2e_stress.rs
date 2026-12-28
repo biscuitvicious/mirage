@@ -42,11 +42,15 @@ fn test_stress_heavy_filesystem(#[case] gauntlet: Gauntlet) -> Result<()> {
 
     let script = STRESS_SCRIPT
         .replace("{STRESS_WORKERS}", &STRESS_WORKERS.to_string())
-        .replace("{NUM_BASE_FILES}", &NUM_BASE_FILES.to_string());
+        .replace("{NUM_BASE_FILES}", &NUM_BASE_FILES.to_string())
+        .replace(
+            "{SCOUT_CMD}",
+            &gauntlet.env.scout.guest_cmd.to_string_lossy(),
+        );
 
     let runner = gauntlet.runner();
 
-    runner.sh_ref(&script).ok();
+    runner.sh_ref(&script).scout().ok();
 
     let overlay = runner.overlay("/work");
 
@@ -243,7 +247,9 @@ base_cow_${ID}.txt
     LOCK_DIR="/work/shared_arena/contention/lock"
     while true; do
         mkdir_exit=0
-        mkdir "$LOCK_DIR" 2>/dev/null || mkdir_exit=$?
+        # Use raw mkdir(2) via scout: Ubuntu 26.04 uutils mkdir <= 0.5.0 has a
+        # TOCTOU bug (`Err(_) if path.is_dir() => Ok(())` without `-p`).
+        {SCOUT_CMD} mkdir "$LOCK_DIR" >/dev/null 2>&1 || mkdir_exit=$?
         if [ $mkdir_exit -eq 0 ]; then
             echo "$ID" > "$LOCK_DIR/owner" 2>/dev/null
 
@@ -588,7 +594,8 @@ base_cow_${ID}.txt
     LOCK_DIR="/work/shared_arena/contention/lock"
     while true; do
         mkdir_exit=0
-        mkdir "$LOCK_DIR" 2>/dev/null || mkdir_exit=$?
+        # Use raw mkdir(2) via scout (avoids uutils mkdir <= 0.5.0 TOCTOU bug).
+        {SCOUT_CMD} mkdir "$LOCK_DIR" >/dev/null 2>&1 || mkdir_exit=$?
         if [ $mkdir_exit -eq 0 ]; then
             echo "$ID" > "$LOCK_DIR/owner" 2>/dev/null
             actual_owner=$(cat "$LOCK_DIR/owner" 2>/dev/null)
@@ -615,7 +622,8 @@ base_cow_${ID}.txt
 }
 
 while true; do
-    if mkdir /work/.id_lock 2>/dev/null; then
+    # Use raw mkdir(2) via scout (avoids uutils mkdir <= 0.5.0 TOCTOU bug).
+    if {SCOUT_CMD} mkdir /work/.id_lock >/dev/null 2>&1; then
         ID=$(cat /work/.next_id)
         ID=$((ID + 1))
         echo $ID > /work/.next_id

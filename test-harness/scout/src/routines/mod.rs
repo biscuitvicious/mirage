@@ -20,6 +20,7 @@ pub mod futimens;
 pub mod getpid;
 pub mod io_loop;
 pub mod lchown;
+pub mod mkdir;
 pub mod mount;
 pub mod nop_loop;
 pub mod openat;
@@ -180,6 +181,17 @@ pub enum Routine {
         gid: u32,
         /// Path to the file.
         path: PathBuf,
+    },
+    /// Create a directory atomically using mkdir(2).
+    ///
+    /// Returns 0 on success, or errno (e.g. EEXIST) on failure.
+    #[command(before_help = "Routine: mkdir")]
+    Mkdir {
+        /// Path to the directory to create.
+        path: PathBuf,
+        /// Directory mode bits in octal (default: 777, subject to umask).
+        #[arg(long, short, value_parser = parse_octal_mode, default_value = "777")]
+        mode: u32,
     },
     /// Mount a filesystem using mount(2).
     #[command(before_help = "Routine: mount")]
@@ -352,6 +364,13 @@ impl Display for Routine {
             Self::Lchown { uid, gid, path } => {
                 write!(f, "lchown {} {} {}", uid, gid, path.display())
             }
+            Self::Mkdir { path, mode } => {
+                if *mode == 0o777 {
+                    write!(f, "mkdir {}", path.display())
+                } else {
+                    write!(f, "mkdir --mode {:o} {}", mode, path.display())
+                }
+            }
             Self::Mount {
                 source,
                 target,
@@ -450,6 +469,7 @@ impl Routine {
             Self::Lchown { uid, gid, path } => {
                 lchown::run(path, *uid, *gid, thread_name, logger).await
             }
+            Self::Mkdir { path, mode } => mkdir::run(path, *mode, thread_name, logger).await,
             Self::Mount {
                 source,
                 target,
