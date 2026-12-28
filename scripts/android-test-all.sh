@@ -71,8 +71,6 @@ auto_connect_adb() {
     done
 }
 
-auto_connect_adb
-
 NDK_LLVM="${ANDROID_NDK_HOME:-$HOME/android-ndk-r27c}/toolchains/llvm/prebuilt/linux-x86_64/bin"
 export CARGO_TARGET_X86_64_LINUX_ANDROID_LINKER="${CARGO_TARGET_X86_64_LINUX_ANDROID_LINKER:-$NDK_LLVM/x86_64-linux-android35-clang}"
 export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="${CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER:-$NDK_LLVM/aarch64-linux-android35-clang}"
@@ -95,6 +93,8 @@ if ! adb_host_cmd command -v adb >/dev/null 2>&1; then
     echo "Skipping Android e2e: adb not found on ${MIRAGE_REMOTE_HOST:-localhost}"
     exit 0
 fi
+
+auto_connect_adb
 
 arch_to_abi() {
     case "$1" in
