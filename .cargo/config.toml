@@ -15,13 +15,17 @@ linker = "clang"
 rustflags = ["-C", "link-arg=-fuse-ld=mold"]
 runner = ["sh", "-c", 'if [ "$(uname -m)" = "x86_64" ]; then "$@"; fi', "--"]
 
+[target.aarch64-unknown-linux-gnu]
+linker = "aarch64-linux-gnu-gcc"
+runner = ["sh", "-c", 'if [ "$(uname -m)" = "aarch64" ]; then exec "$@"; fi', "--"]
+
 [target.aarch64-unknown-linux-musl.env]
 RUST_TEST_THREADS = "1"
 
 [target.aarch64-unknown-linux-musl]
 linker = "aarch64-linux-gnu-gcc"
 rustflags = ["-C", "target-feature=+crt-static", "--cfg", 'remote_exec="adb"']
-runner = ["sh", "-c", 'BIN=${1##*/}; if [ -n "$MIRAGE_REMOTE_HOST" ] && [ ! "${BIN#e2e-}" = "$BIN" ]; then $CARGO_WORKSPACE_DIR/scripts/android-test-runner.sh "$@"; elif command -v qemu-aarch64-static >/dev/null 2>&1; then qemu-aarch64-static "$@"; else qemu-aarch64 "$@"; fi', "--"]
+runner = ["sh", "-c", 'BIN=${1##*/}; if [ "$(uname -m)" = "aarch64" ]; then exec "$@"; elif [ -n "$MIRAGE_REMOTE_HOST" ] && [ ! "${BIN#e2e-}" = "$BIN" ]; then $CARGO_WORKSPACE_DIR/scripts/android-test-runner.sh "$@"; elif command -v qemu-aarch64-static >/dev/null 2>&1; then qemu-aarch64-static "$@"; else qemu-aarch64 "$@"; fi', "--"]
 
 [target.aarch64-linux-android]
 # Linker is provided via CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER in the environment
