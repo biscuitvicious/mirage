@@ -560,13 +560,22 @@ mod tests {
 
     #[test]
     fn test_linux_makedev_matches_libc() {
-        for (maj, min) in [(0, 0), (0, 42), (8, 1), (259, 3), (4096, 1024)] {
+        for (maj, min) in [(0, 0), (0, 42), (8, 1), (259, 3)] {
             assert_eq!(
                 linux_makedev(maj, min),
                 libc::makedev(maj, min) as u64,
                 "makedev({maj}, {min}) mismatch"
             );
         }
+        // High 20-bit major (bits 44..63 in Linux's 64-bit dev_t layout).
+        assert_eq!(linux_makedev(4096, 1024), 0x0000_1000_0040_0000);
+        // Bionic's `libc::makedev` only implements the legacy 12-bit major mask.
+        #[cfg(not(target_os = "android"))]
+        assert_eq!(
+            linux_makedev(4096, 1024),
+            libc::makedev(4096, 1024) as u64,
+            "makedev(4096, 1024) mismatch"
+        );
     }
 
     #[test]

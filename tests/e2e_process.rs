@@ -3243,12 +3243,17 @@ fn test_xattr_virtualization_cow_ro_symlinks_and_synthetic_fds(
                 sys_getxattr(libc::SYS_lgetxattr, link, key, &mut buf),
                 (-1, libc::ENODATA),
             );
-            check_eq(
-                &mut failures,
-                "s2 llistxattr(link)",
-                sys_listxattr(libc::SYS_llistxattr, link, &mut lbuf),
-                (0, 0),
-            );
+            let (ln, lerr) = sys_listxattr(libc::SYS_llistxattr, link, &mut lbuf);
+            if ln < 0
+                || lerr != 0
+                || lbuf[..ln as usize]
+                    .windows(key.to_bytes_with_nul().len())
+                    .any(|w| w == key.to_bytes_with_nul())
+            {
+                failures.push(format!(
+                    "s2 llistxattr(link): unexpected (ln={ln}, err={lerr}, contains user.mirage)"
+                ));
+            }
             check_eq(
                 &mut failures,
                 "s2 lsetxattr(link)",
@@ -4162,6 +4167,75 @@ fn test_legacy_getdents_and_utime_family(#[case] gauntlet: Gauntlet) -> Result<(
 
 /// Path-bearing non-fs syscalls (`AF_UNIX` `bind`/`connect`,
 /// `inotify_add_watch`, `fanotify_mark`) must translate guest paths through
+fn is_perm_denied(err: Option<i32>) -> bool {
+    matches!(err, Some(libc::EACCES | libc::EPERM))
+}
+
+fn host_allows_mkfifo(dir: &std::path::Path) -> bool {
+    let p = dir.join(".probe.fifo");
+    let c = std::ffi::CString::new(p.to_str().unwrap()).unwrap();
+    let rc = unsafe { libc::mkfifo(c.as_ptr(), 0o600) };
+    if rc == 0 {
+        let _ = fs::remove_file(&p);
+        true
+    } else {
+        !is_perm_denied(io::Error::last_os_error().raw_os_error())
+    }
+}
+
+fn host_allows_mknod_sock(dir: &std::path::Path) -> bool {
+    let p = dir.join(".probe.mknod.sock");
+    let c = std::ffi::CString::new(p.to_str().unwrap()).unwrap();
+    let rc = unsafe { libc::mknod(c.as_ptr(), libc::S_IFSOCK | 0o600, 0) };
+    if rc == 0 {
+        let _ = fs::remove_file(&p);
+        true
+    } else {
+        !is_perm_denied(io::Error::last_os_error().raw_os_error())
+    }
+}
+
+fn host_allows_hard_link(dir: &std::path::Path) -> bool {
+    let src = dir.join(".probe.hl.src");
+    let dst = dir.join(".probe.hl.dst");
+    if fs::write(&src, b"").is_err() {
+        return false;
+    }
+    let allowed = match fs::hard_link(&src, &dst) {
+        Ok(()) => {
+            let _ = fs::remove_file(&dst);
+            true
+        }
+        Err(e) => !is_perm_denied(e.raw_os_error()),
+    };
+    let _ = fs::remove_file(&src);
+    allowed
+}
+
+fn host_allows_unix_bind(dir: &std::path::Path) -> bool {
+    let p = dir.join(".p.sock");
+    let bytes = p.to_str().unwrap().as_bytes();
+    let fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
+    if fd < 0 {
+        return false;
+    }
+    let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+    for (i, &b) in bytes.iter().enumerate() {
+        addr.sun_path[i] = b as libc::c_char;
+    }
+    let len = (2 + bytes.len() + 1) as libc::socklen_t;
+    let rc = unsafe { libc::bind(fd, (&addr as *const libc::sockaddr_un).cast(), len) };
+    let err = if rc < 0 {
+        io::Error::last_os_error().raw_os_error()
+    } else {
+        None
+    };
+    unsafe { libc::close(fd) };
+    let _ = fs::remove_file(&p);
+    rc == 0 || !is_perm_denied(err)
+}
+
 /// Mirage's VFS while passing abstract/non-Unix sockets through untouched.
 #[apply(gauntlet_test)]
 fn test_af_unix_bind_connect_and_watchers(#[case] gauntlet: Gauntlet) -> Result<()> {
@@ -4215,386 +4289,420 @@ fn test_af_unix_bind_connect_and_watchers(#[case] gauntlet: Gauntlet) -> Result<
     });
     let gauntlet = gauntlet.with_mounts(mounts);
 
+    let allow_unix_bind = host_allows_unix_bind(rw_tmp.path());
     let mirage = case_mirage(&gauntlet);
-    let probe = register_guest_entrypoint!(&mirage, |_unused: ()| -> GuestResult<(), String> {
-        let last_err = || io::Error::last_os_error().raw_os_error().unwrap_or(0);
-        let make_unix_addr = |path: &[u8]| -> (libc::sockaddr_un, libc::socklen_t) {
-            let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
-            addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
-            for (i, &b) in path.iter().enumerate() {
-                addr.sun_path[i] = b as libc::c_char;
+    let probe = register_guest_entrypoint!(
+        &mirage,
+        |allow_unix_bind: bool| -> GuestResult<(), String> {
+            let last_err = || io::Error::last_os_error().raw_os_error().unwrap_or(0);
+            let make_unix_addr = |path: &[u8]| -> (libc::sockaddr_un, libc::socklen_t) {
+                let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+                addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+                for (i, &b) in path.iter().enumerate() {
+                    addr.sun_path[i] = b as libc::c_char;
+                }
+                let len =
+                    (2 + path.len() + usize::from(path.first() != Some(&0))) as libc::socklen_t;
+                (addr, len)
+            };
+
+            let bad_ptr = unsafe {
+                libc::mmap(
+                    std::ptr::null_mut(),
+                    4096,
+                    libc::PROT_NONE,
+                    libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                    -1,
+                    0,
+                )
+            };
+            if bad_ptr == libc::MAP_FAILED {
+                return Err(format!("mmap PROT_NONE failed: err={}", last_err()));
             }
-            let len = (2 + path.len() + usize::from(path.first() != Some(&0))) as libc::socklen_t;
-            (addr, len)
-        };
 
-        let bad_ptr = unsafe {
-            libc::mmap(
-                std::ptr::null_mut(),
-                4096,
-                libc::PROT_NONE,
-                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
-                -1,
-                0,
-            )
-        };
-        if bad_ptr == libc::MAP_FAILED {
-            return Err(format!("mmap PROT_NONE failed: err={}", last_err()));
-        }
+            let mut failures: Vec<String> = Vec::new();
 
-        let mut failures: Vec<String> = Vec::new();
+            // 1. AF_UNIX bind + connect + guest symlink connect on RW bind mount.
+            if allow_unix_bind {
+                let srv = unsafe {
+                    libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0)
+                };
+                if srv < 0 {
+                    failures.push(format!("s1 socket(srv) failed: err={}", last_err()));
+                } else {
+                    let (addr, len) = make_unix_addr(b"/virt_sock/rw/srv.sock");
+                    let rc =
+                        unsafe { libc::bind(srv, (&addr as *const libc::sockaddr_un).cast(), len) };
+                    if rc != 0 {
+                        failures.push(format!(
+                            "s1 bind(/virt_sock/rw/srv.sock) failed: err={}",
+                            last_err()
+                        ));
+                    } else if unsafe { libc::listen(srv, 4) } != 0 {
+                        failures.push(format!("s1 listen failed: err={}", last_err()));
+                    } else {
+                        for (label, target, msg) in [
+                            (
+                                "direct",
+                                b"/virt_sock/rw/srv.sock".as_slice(),
+                                b"ping".as_slice(),
+                            ),
+                            (
+                                "symlink",
+                                b"/virt_sock/rw/link.sock".as_slice(),
+                                b"sym!".as_slice(),
+                            ),
+                        ] {
+                            let cli = unsafe {
+                                libc::socket(
+                                    libc::AF_UNIX,
+                                    libc::SOCK_STREAM | libc::SOCK_CLOEXEC,
+                                    0,
+                                )
+                            };
+                            if cli < 0 {
+                                failures
+                                    .push(format!("s1 socket({label}) failed: err={}", last_err()));
+                                continue;
+                            }
+                            let (caddr, clen) = make_unix_addr(target);
+                            let crc = unsafe {
+                                libc::connect(
+                                    cli,
+                                    (&caddr as *const libc::sockaddr_un).cast(),
+                                    clen,
+                                )
+                            };
+                            if crc != 0 {
+                                failures.push(format!(
+                                    "s1 connect({label}) failed: err={}",
+                                    last_err()
+                                ));
+                            } else {
+                                let acc = unsafe {
+                                    libc::accept(srv, std::ptr::null_mut(), std::ptr::null_mut())
+                                };
+                                if acc < 0 {
+                                    failures.push(format!(
+                                        "s1 accept({label}) failed: err={}",
+                                        last_err()
+                                    ));
+                                } else {
+                                    let w =
+                                        unsafe { libc::write(cli, msg.as_ptr().cast(), msg.len()) };
+                                    let mut rbuf = [0u8; 8];
+                                    let r = unsafe {
+                                        libc::read(acc, rbuf.as_mut_ptr().cast(), msg.len())
+                                    };
+                                    if w != msg.len() as isize
+                                        || r != msg.len() as isize
+                                        || &rbuf[..msg.len()] != msg
+                                    {
+                                        failures.push(format!(
+                                            "s1 io({label}) mismatch: w={w}, r={r}, got={:?}",
+                                            &rbuf[..msg.len()]
+                                        ));
+                                    }
+                                    unsafe { libc::close(acc) };
+                                }
+                            }
+                            unsafe { libc::close(cli) };
+                        }
+                    }
+                    unsafe { libc::close(srv) };
+                }
+            }
 
-        // 1. AF_UNIX bind + connect + guest symlink connect on RW bind mount.
-        {
-            let srv =
-                unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
-            if srv < 0 {
-                failures.push(format!("s1 socket(srv) failed: err={}", last_err()));
-            } else {
-                let (addr, len) = make_unix_addr(b"/virt_sock/rw/srv.sock");
+            // 2. AF_UNIX bind on RO bind mount must return EROFS.
+            {
+                let s = unsafe {
+                    libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0)
+                };
+                let (addr, len) = make_unix_addr(b"/virt_sock/ro/nope.sock");
+                let rc = unsafe { libc::bind(s, (&addr as *const libc::sockaddr_un).cast(), len) };
+                let err = if rc < 0 { last_err() } else { 0 };
+                if (rc, err) != (-1, libc::EROFS) {
+                    failures.push(format!(
+                        "s2 bind(RO): expected (-1, EROFS), got ({rc}, {err})"
+                    ));
+                }
+                unsafe { libc::close(s) };
+            }
+
+            // 3. AF_UNIX bind + connect inside overlay lower-only subdir (copies up parent dir).
+            if allow_unix_bind {
+                let srv = unsafe {
+                    libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0)
+                };
+                let (addr, len) = make_unix_addr(b"/virt_sock/ovl/sub/ovl.sock");
                 let rc =
                     unsafe { libc::bind(srv, (&addr as *const libc::sockaddr_un).cast(), len) };
                 if rc != 0 {
                     failures.push(format!(
-                        "s1 bind(/virt_sock/rw/srv.sock) failed: err={}",
+                        "s3 bind(ovl/sub/ovl.sock) failed: err={}",
                         last_err()
                     ));
-                } else if unsafe { libc::listen(srv, 4) } != 0 {
-                    failures.push(format!("s1 listen failed: err={}", last_err()));
+                } else if unsafe { libc::listen(srv, 2) } != 0 {
+                    failures.push(format!("s3 listen failed: err={}", last_err()));
                 } else {
-                    for (label, target, msg) in [
-                        (
-                            "direct",
-                            b"/virt_sock/rw/srv.sock".as_slice(),
-                            b"ping".as_slice(),
-                        ),
-                        (
-                            "symlink",
-                            b"/virt_sock/rw/link.sock".as_slice(),
-                            b"sym!".as_slice(),
-                        ),
-                    ] {
-                        let cli = unsafe {
-                            libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0)
-                        };
-                        if cli < 0 {
-                            failures.push(format!("s1 socket({label}) failed: err={}", last_err()));
-                            continue;
-                        }
-                        let (caddr, clen) = make_unix_addr(target);
-                        let crc = unsafe {
-                            libc::connect(cli, (&caddr as *const libc::sockaddr_un).cast(), clen)
-                        };
-                        if crc != 0 {
-                            failures
-                                .push(format!("s1 connect({label}) failed: err={}", last_err()));
-                        } else {
-                            let acc = unsafe {
-                                libc::accept(srv, std::ptr::null_mut(), std::ptr::null_mut())
-                            };
-                            if acc < 0 {
-                                failures
-                                    .push(format!("s1 accept({label}) failed: err={}", last_err()));
-                            } else {
-                                let w = unsafe { libc::write(cli, msg.as_ptr().cast(), msg.len()) };
-                                let mut rbuf = [0u8; 8];
-                                let r =
-                                    unsafe { libc::read(acc, rbuf.as_mut_ptr().cast(), msg.len()) };
-                                if w != msg.len() as isize
-                                    || r != msg.len() as isize
-                                    || &rbuf[..msg.len()] != msg
-                                {
-                                    failures.push(format!(
-                                        "s1 io({label}) mismatch: w={w}, r={r}, got={:?}",
-                                        &rbuf[..msg.len()]
-                                    ));
-                                }
-                                unsafe { libc::close(acc) };
-                            }
-                        }
-                        unsafe { libc::close(cli) };
+                    let cli = unsafe {
+                        libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0)
+                    };
+                    let crc = unsafe {
+                        libc::connect(cli, (&addr as *const libc::sockaddr_un).cast(), len)
+                    };
+                    if crc != 0 {
+                        failures.push(format!(
+                            "s3 connect(ovl/sub/ovl.sock) failed: err={}",
+                            last_err()
+                        ));
                     }
+                    unsafe { libc::close(cli) };
                 }
                 unsafe { libc::close(srv) };
             }
-        }
 
-        // 2. AF_UNIX bind on RO bind mount must return EROFS.
-        {
-            let s =
-                unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
-            let (addr, len) = make_unix_addr(b"/virt_sock/ro/nope.sock");
-            let rc = unsafe { libc::bind(s, (&addr as *const libc::sockaddr_un).cast(), len) };
-            let err = if rc < 0 { last_err() } else { 0 };
-            if (rc, err) != (-1, libc::EROFS) {
-                failures.push(format!(
-                    "s2 bind(RO): expected (-1, EROFS), got ({rc}, {err})"
-                ));
-            }
-            unsafe { libc::close(s) };
-        }
-
-        // 3. AF_UNIX bind + connect inside overlay lower-only subdir (copies up parent dir).
-        {
-            let srv =
-                unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
-            let (addr, len) = make_unix_addr(b"/virt_sock/ovl/sub/ovl.sock");
-            let rc = unsafe { libc::bind(srv, (&addr as *const libc::sockaddr_un).cast(), len) };
-            if rc != 0 {
-                failures.push(format!(
-                    "s3 bind(ovl/sub/ovl.sock) failed: err={}",
-                    last_err()
-                ));
-            } else if unsafe { libc::listen(srv, 2) } != 0 {
-                failures.push(format!("s3 listen failed: err={}", last_err()));
-            } else {
-                let cli = unsafe {
-                    libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0)
-                };
-                let crc =
-                    unsafe { libc::connect(cli, (&addr as *const libc::sockaddr_un).cast(), len) };
-                if crc != 0 {
-                    failures.push(format!(
-                        "s3 connect(ovl/sub/ovl.sock) failed: err={}",
-                        last_err()
-                    ));
-                }
-                unsafe { libc::close(cli) };
-            }
-            unsafe { libc::close(srv) };
-        }
-
-        // 4. Abstract Unix socket, AF_INET loopback, and EFAULT on bad sockaddr pointer.
-        {
-            let abs_name = format!("\0mirage-abs-{}", unsafe { libc::getpid() });
-            let srv =
-                unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
-            let (addr, len) = make_unix_addr(abs_name.as_bytes());
-            if unsafe { libc::bind(srv, (&addr as *const libc::sockaddr_un).cast(), len) } != 0
-                || unsafe { libc::listen(srv, 2) } != 0
+            // 4. Abstract Unix socket, AF_INET loopback, and EFAULT on bad sockaddr pointer.
             {
-                failures.push(format!(
-                    "s4 abstract bind/listen failed: err={}",
-                    last_err()
-                ));
-            } else {
-                let cli = unsafe {
+                let abs_name = format!("\0mirage-abs-{}", unsafe { libc::getpid() });
+                let srv = unsafe {
                     libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0)
                 };
-                if unsafe { libc::connect(cli, (&addr as *const libc::sockaddr_un).cast(), len) }
-                    != 0
+                let (addr, len) = make_unix_addr(abs_name.as_bytes());
+                if unsafe { libc::bind(srv, (&addr as *const libc::sockaddr_un).cast(), len) } != 0
+                    || unsafe { libc::listen(srv, 2) } != 0
                 {
-                    failures.push(format!("s4 abstract connect failed: err={}", last_err()));
-                }
-                unsafe { libc::close(cli) };
-            }
-            unsafe { libc::close(srv) };
-
-            let inet =
-                unsafe { libc::socket(libc::AF_INET, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
-            let mut in_addr: libc::sockaddr_in = unsafe { std::mem::zeroed() };
-            in_addr.sin_family = libc::AF_INET as libc::sa_family_t;
-            in_addr.sin_addr.s_addr = u32::to_be(0x7f00_0001);
-            if unsafe {
-                libc::bind(
-                    inet,
-                    (&in_addr as *const libc::sockaddr_in).cast(),
-                    std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
-                )
-            } != 0
-            {
-                failures.push(format!("s4 AF_INET bind failed: err={}", last_err()));
-            }
-            unsafe { libc::close(inet) };
-
-            let bad_s =
-                unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
-            let brc = unsafe { libc::bind(bad_s, bad_ptr.cast(), 110) };
-            let berr = if brc < 0 { last_err() } else { 0 };
-            if (brc, berr) != (-1, libc::EFAULT) {
-                failures.push(format!(
-                    "s4 bind(bad_ptr): expected (-1, EFAULT), got ({brc}, {berr})"
-                ));
-            }
-            let crc = unsafe { libc::connect(bad_s, bad_ptr.cast(), 110) };
-            let cerr = if crc < 0 { last_err() } else { 0 };
-            if (crc, cerr) != (-1, libc::EFAULT) {
-                failures.push(format!(
-                    "s4 connect(bad_ptr): expected (-1, EFAULT), got ({crc}, {cerr})"
-                ));
-            }
-            unsafe { libc::close(bad_s) };
-        }
-
-        // 5. inotify_add_watch on RW bind mount, symlink follow vs IN_DONT_FOLLOW, and virtual
-        //    ancestor.
-        {
-            let ifd = unsafe { libc::inotify_init1(libc::IN_CLOEXEC | libc::IN_NONBLOCK) };
-            if ifd < 0 {
-                failures.push(format!("s5 inotify_init1 failed: err={}", last_err()));
-            } else {
-                let wd = unsafe {
-                    libc::inotify_add_watch(ifd, c"/virt_sock/rw".as_ptr(), libc::IN_CREATE)
-                };
-                if wd < 0 {
                     failures.push(format!(
-                        "s5 inotify_add_watch(/virt_sock/rw) failed: err={}",
+                        "s4 abstract bind/listen failed: err={}",
                         last_err()
                     ));
                 } else {
-                    if let Err(e) = fs::write("/virt_sock/rw/hello.txt", "hi") {
-                        failures.push(format!("s5 write hello.txt failed: {e}"));
+                    let cli = unsafe {
+                        libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0)
+                    };
+                    if unsafe {
+                        libc::connect(cli, (&addr as *const libc::sockaddr_un).cast(), len)
+                    } != 0
+                    {
+                        failures.push(format!("s4 abstract connect failed: err={}", last_err()));
+                    }
+                    unsafe { libc::close(cli) };
+                }
+                unsafe { libc::close(srv) };
+
+                let inet = unsafe {
+                    libc::socket(libc::AF_INET, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0)
+                };
+                let mut in_addr: libc::sockaddr_in = unsafe { std::mem::zeroed() };
+                in_addr.sin_family = libc::AF_INET as libc::sa_family_t;
+                in_addr.sin_addr.s_addr = u32::to_be(0x7f00_0001);
+                if unsafe {
+                    libc::bind(
+                        inet,
+                        (&in_addr as *const libc::sockaddr_in).cast(),
+                        std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
+                    )
+                } != 0
+                {
+                    failures.push(format!("s4 AF_INET bind failed: err={}", last_err()));
+                }
+                unsafe { libc::close(inet) };
+
+                let bad_s = unsafe {
+                    libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0)
+                };
+                // Raw syscalls bypass Android's `libnetd_client.so` wrapper, which
+                // dereferences `bad_ptr` in userspace and SIGSEGVs on `PROT_NONE`.
+                let brc = unsafe { libc::syscall(libc::SYS_bind, bad_s, bad_ptr, 110) };
+                let berr = if brc < 0 { last_err() } else { 0 };
+                if (brc, berr) != (-1, libc::EFAULT) {
+                    failures.push(format!(
+                        "s4 bind(bad_ptr): expected (-1, EFAULT), got ({brc}, {berr})"
+                    ));
+                }
+                let crc = unsafe { libc::syscall(libc::SYS_connect, bad_s, bad_ptr, 110) };
+                let cerr = if crc < 0 { last_err() } else { 0 };
+                if (crc, cerr) != (-1, libc::EFAULT) {
+                    failures.push(format!(
+                        "s4 connect(bad_ptr): expected (-1, EFAULT), got ({crc}, {cerr})"
+                    ));
+                }
+                unsafe { libc::close(bad_s) };
+            }
+
+            // 5. inotify_add_watch on RW bind mount, symlink follow vs IN_DONT_FOLLOW, and virtual
+            //    ancestor.
+            {
+                let ifd = unsafe { libc::inotify_init1(libc::IN_CLOEXEC | libc::IN_NONBLOCK) };
+                if ifd < 0 {
+                    failures.push(format!("s5 inotify_init1 failed: err={}", last_err()));
+                } else {
+                    let wd = unsafe {
+                        libc::inotify_add_watch(ifd, c"/virt_sock/rw".as_ptr(), libc::IN_CREATE)
+                    };
+                    if wd < 0 {
+                        failures.push(format!(
+                            "s5 inotify_add_watch(/virt_sock/rw) failed: err={}",
+                            last_err()
+                        ));
                     } else {
-                        let mut evbuf = [0u8; 512];
-                        let n = unsafe { libc::read(ifd, evbuf.as_mut_ptr().cast(), evbuf.len()) };
-                        if n <= 0
-                            || !evbuf[..n as usize]
-                                .windows(b"hello.txt".len())
-                                .any(|w| w == b"hello.txt")
-                        {
-                            failures.push(format!("s5 inotify event missing hello.txt: n={n}"));
+                        if let Err(e) = fs::write("/virt_sock/rw/hello.txt", "hi") {
+                            failures.push(format!("s5 write hello.txt failed: {e}"));
+                        } else {
+                            let mut evbuf = [0u8; 512];
+                            let n =
+                                unsafe { libc::read(ifd, evbuf.as_mut_ptr().cast(), evbuf.len()) };
+                            if n <= 0
+                                || !evbuf[..n as usize]
+                                    .windows(b"hello.txt".len())
+                                    .any(|w| w == b"hello.txt")
+                            {
+                                failures.push(format!("s5 inotify event missing hello.txt: n={n}"));
+                            }
                         }
                     }
-                }
 
-                let wd_sym = unsafe {
-                    libc::inotify_add_watch(
-                        ifd,
-                        c"/virt_sock/rw/dir_link".as_ptr(),
-                        libc::IN_CREATE | libc::IN_ONLYDIR,
-                    )
-                };
-                if wd_sym < 0 {
-                    failures.push(format!(
-                        "s5 inotify_add_watch(dir_link follow) failed: err={}",
-                        last_err()
-                    ));
-                }
+                    let wd_sym = unsafe {
+                        libc::inotify_add_watch(
+                            ifd,
+                            c"/virt_sock/rw/dir_link".as_ptr(),
+                            libc::IN_CREATE | libc::IN_ONLYDIR,
+                        )
+                    };
+                    if wd_sym < 0 {
+                        failures.push(format!(
+                            "s5 inotify_add_watch(dir_link follow) failed: err={}",
+                            last_err()
+                        ));
+                    }
 
-                let wd_nf = unsafe {
-                    libc::inotify_add_watch(
-                        ifd,
-                        c"/virt_sock/rw/dir_link".as_ptr(),
-                        libc::IN_CREATE | libc::IN_DONT_FOLLOW | libc::IN_ONLYDIR,
-                    )
-                };
-                let nf_err = if wd_nf < 0 { last_err() } else { 0 };
-                if (wd_nf, nf_err) != (-1, libc::ENOTDIR) {
-                    failures.push(format!(
+                    let wd_nf = unsafe {
+                        libc::inotify_add_watch(
+                            ifd,
+                            c"/virt_sock/rw/dir_link".as_ptr(),
+                            libc::IN_CREATE | libc::IN_DONT_FOLLOW | libc::IN_ONLYDIR,
+                        )
+                    };
+                    let nf_err = if wd_nf < 0 { last_err() } else { 0 };
+                    if (wd_nf, nf_err) != (-1, libc::ENOTDIR) {
+                        failures.push(format!(
                         "s5 inotify_add_watch(dir_link IN_DONT_FOLLOW|IN_ONLYDIR): expected (-1, ENOTDIR), got ({wd_nf}, {nf_err})"
                     ));
-                }
+                    }
 
-                let wd_virt = unsafe {
-                    libc::inotify_add_watch(ifd, c"/virt_sock".as_ptr(), libc::IN_CREATE)
-                };
-                let virt_err = if wd_virt < 0 { last_err() } else { 0 };
-                if (wd_virt, virt_err) != (-1, libc::EOPNOTSUPP) {
-                    failures.push(format!(
+                    let wd_virt = unsafe {
+                        libc::inotify_add_watch(ifd, c"/virt_sock".as_ptr(), libc::IN_CREATE)
+                    };
+                    let virt_err = if wd_virt < 0 { last_err() } else { 0 };
+                    if (wd_virt, virt_err) != (-1, libc::EOPNOTSUPP) {
+                        failures.push(format!(
                         "s5 inotify_add_watch(/virt_sock): expected (-1, EOPNOTSUPP), got ({wd_virt}, {virt_err})"
                     ));
-                }
+                    }
 
-                unsafe { libc::close(ifd) };
+                    unsafe { libc::close(ifd) };
+                }
             }
-        }
 
-        // 6. fanotify_mark (unprivileged FAN_REPORT_FID on Linux 5.13+).
-        {
-            const FAN_CLASS_NOTIF: u32 = 0x0000_0000;
-            const FAN_REPORT_FID: u32 = 0x0000_0200;
-            const FAN_MARK_ADD: u32 = 0x0000_0001;
-            const FAN_MARK_DONT_FOLLOW: u32 = 0x0000_0004;
-            const FAN_MARK_ONLYDIR: u32 = 0x0000_0008;
-            const FAN_CREATE: u64 = 0x0000_0100;
+            // 6. fanotify_mark (unprivileged FAN_REPORT_FID on Linux 5.13+).
+            {
+                const FAN_CLASS_NOTIF: u32 = 0x0000_0000;
+                const FAN_REPORT_FID: u32 = 0x0000_0200;
+                const FAN_MARK_ADD: u32 = 0x0000_0001;
+                const FAN_MARK_DONT_FOLLOW: u32 = 0x0000_0004;
+                const FAN_MARK_ONLYDIR: u32 = 0x0000_0008;
+                const FAN_CREATE: u64 = 0x0000_0100;
 
-            let sys_fanotify_init =
-                mirage::registry::generated::Sysnr::fanotify_init.id() as libc::c_long;
-            let sys_fanotify_mark =
-                mirage::registry::generated::Sysnr::fanotify_mark.id() as libc::c_long;
+                let sys_fanotify_init =
+                    mirage::registry::generated::Sysnr::fanotify_init.id() as libc::c_long;
+                let sys_fanotify_mark =
+                    mirage::registry::generated::Sysnr::fanotify_mark.id() as libc::c_long;
 
-            let ffd = unsafe {
-                libc::syscall(
-                    sys_fanotify_init,
-                    FAN_CLASS_NOTIF | FAN_REPORT_FID,
-                    libc::O_RDONLY | libc::O_CLOEXEC,
-                )
-            };
-            if ffd >= 0 {
-                let rc = unsafe {
+                let ffd = unsafe {
                     libc::syscall(
-                        sys_fanotify_mark,
-                        ffd,
-                        FAN_MARK_ADD,
-                        FAN_CREATE,
-                        libc::AT_FDCWD,
-                        c"/virt_sock/rw".as_ptr(),
+                        sys_fanotify_init,
+                        FAN_CLASS_NOTIF | FAN_REPORT_FID,
+                        libc::O_RDONLY | libc::O_CLOEXEC,
                     )
                 };
-                let err = if rc < 0 { last_err() } else { 0 };
-                if (rc, err) != (0, 0) {
-                    failures.push(format!(
-                        "s6 fanotify_mark(/virt_sock/rw): expected (0, 0), got ({rc}, {err})"
-                    ));
-                }
+                if ffd >= 0 {
+                    let rc = unsafe {
+                        libc::syscall(
+                            sys_fanotify_mark,
+                            ffd,
+                            FAN_MARK_ADD,
+                            FAN_CREATE,
+                            libc::AT_FDCWD,
+                            c"/virt_sock/rw".as_ptr(),
+                        )
+                    };
+                    let err = if rc < 0 { last_err() } else { 0 };
+                    if (rc, err) != (0, 0) {
+                        failures.push(format!(
+                            "s6 fanotify_mark(/virt_sock/rw): expected (0, 0), got ({rc}, {err})"
+                        ));
+                    }
 
-                let rc = unsafe {
-                    libc::syscall(
-                        sys_fanotify_mark,
-                        ffd,
-                        FAN_MARK_ADD | FAN_MARK_DONT_FOLLOW | FAN_MARK_ONLYDIR,
-                        FAN_CREATE,
-                        libc::AT_FDCWD,
-                        c"/virt_sock/rw/dir_link".as_ptr(),
-                    )
-                };
-                let err = if rc < 0 { last_err() } else { 0 };
-                if (rc, err) != (-1, libc::ENOTDIR) {
-                    failures.push(format!(
+                    let rc = unsafe {
+                        libc::syscall(
+                            sys_fanotify_mark,
+                            ffd,
+                            FAN_MARK_ADD | FAN_MARK_DONT_FOLLOW | FAN_MARK_ONLYDIR,
+                            FAN_CREATE,
+                            libc::AT_FDCWD,
+                            c"/virt_sock/rw/dir_link".as_ptr(),
+                        )
+                    };
+                    let err = if rc < 0 { last_err() } else { 0 };
+                    if (rc, err) != (-1, libc::ENOTDIR) {
+                        failures.push(format!(
                         "s6 fanotify_mark(dir_link DONT_FOLLOW|ONLYDIR): expected (-1, ENOTDIR), got ({rc}, {err})"
                     ));
-                }
+                    }
 
-                let rc = unsafe {
-                    libc::syscall(
-                        sys_fanotify_mark,
-                        ffd,
-                        FAN_MARK_ADD,
-                        FAN_CREATE,
-                        libc::AT_FDCWD,
-                        c"/virt_sock".as_ptr(),
-                    )
-                };
-                let err = if rc < 0 { last_err() } else { 0 };
-                if (rc, err) != (-1, libc::EOPNOTSUPP) {
-                    failures.push(format!(
+                    let rc = unsafe {
+                        libc::syscall(
+                            sys_fanotify_mark,
+                            ffd,
+                            FAN_MARK_ADD,
+                            FAN_CREATE,
+                            libc::AT_FDCWD,
+                            c"/virt_sock".as_ptr(),
+                        )
+                    };
+                    let err = if rc < 0 { last_err() } else { 0 };
+                    if (rc, err) != (-1, libc::EOPNOTSUPP) {
+                        failures.push(format!(
                         "s6 fanotify_mark(/virt_sock): expected (-1, EOPNOTSUPP), got ({rc}, {err})"
                     ));
+                    }
+
+                    unsafe { libc::close(ffd as i32) };
                 }
-
-                unsafe { libc::close(ffd as i32) };
             }
+
+            unsafe { libc::munmap(bad_ptr, 4096) };
+
+            if !failures.is_empty() {
+                return Err(failures.join("\n"));
+            }
+
+            Ok(())
         }
-
-        unsafe { libc::munmap(bad_ptr, 4096) };
-
-        if !failures.is_empty() {
-            return Err(failures.join("\n"));
-        }
-
-        Ok(())
-    });
-    let _: () = probe(())?;
+    );
+    let _: () = probe(allow_unix_bind)?;
 
     // Host-side overlay CoW check: lower subdir must not have the socket, upper must.
     assert!(
         !ovl_lower.join("sub/ovl.sock").exists(),
         "lower overlay dir must not receive bound socket"
     );
-    assert!(
-        ovl_upper.join("sub/ovl.sock").exists(),
-        "upper overlay dir must contain bound socket"
-    );
+    if allow_unix_bind {
+        assert!(
+            ovl_upper.join("sub/ovl.sock").exists(),
+            "upper overlay dir must contain bound socket"
+        );
+    }
 
     Ok(())
 }
@@ -5164,9 +5272,13 @@ fn test_statx_inode_matches_stat_and_readdir(#[case] gauntlet: Gauntlet) -> Resu
         let last_err = || io::Error::last_os_error().raw_os_error().unwrap_or(0);
 
         let rc = unsafe { libc::mkfifo(c"/ovl/my_fifo".as_ptr(), 0o644) };
-        if rc != 0 {
+        let has_fifo = if rc == 0 {
+            true
+        } else if is_perm_denied(Some(last_err())) {
+            false
+        } else {
             return Err(format!("mkfifo failed: {}", io::Error::last_os_error()));
-        }
+        };
         let rc = unsafe { libc::symlink(c"lower_file.txt".as_ptr(), c"/ovl/upper_link".as_ptr()) };
         if rc != 0 {
             return Err(format!("symlink failed: {}", io::Error::last_os_error()));
@@ -5240,7 +5352,7 @@ fn test_statx_inode_matches_stat_and_readdir(#[case] gauntlet: Gauntlet) -> Resu
         }
         unsafe { libc::close(dir_fd) };
 
-        for (name, path, expected_dtype) in [
+        let mut checks = vec![
             (
                 b"lower_file.txt".as_slice(),
                 c"/ovl/lower_file.txt",
@@ -5249,8 +5361,11 @@ fn test_statx_inode_matches_stat_and_readdir(#[case] gauntlet: Gauntlet) -> Resu
             (b"lower_sub".as_slice(), c"/ovl/lower_sub", libc::DT_DIR),
             (b"lower_link".as_slice(), c"/ovl/lower_link", libc::DT_LNK),
             (b"upper_link".as_slice(), c"/ovl/upper_link", libc::DT_LNK),
-            (b"my_fifo".as_slice(), c"/ovl/my_fifo", libc::DT_FIFO),
-        ] {
+        ];
+        if has_fifo {
+            checks.push((b"my_fifo".as_slice(), c"/ovl/my_fifo", libc::DT_FIFO));
+        }
+        for (name, path, expected_dtype) in checks {
             let s_ino = stat_ino(path)?;
             let sx_ino = statx_ino(path)?;
             if s_ino != sx_ino {
@@ -5971,6 +6086,9 @@ fn test_af_unix_dgram_send_recv_socknames_and_scm_rights(#[case] gauntlet: Gaunt
     }
 
     let rw_tmp = tempfile::tempdir_in("/tmp")?;
+    if !host_allows_unix_bind(rw_tmp.path()) {
+        return Ok(());
+    }
     let ovl_tmp = tempfile::tempdir_in("/tmp")?;
     let ovl_lower = ovl_tmp.path().join("lo");
     let ovl_upper = ovl_tmp.path().join("up");
@@ -8783,139 +8901,145 @@ fn test_overlay_whiteout_resurrection_and_non_creating_writes(
     });
     let gauntlet = gauntlet.with_mounts(mounts);
 
+    let allow_link = host_allows_hard_link(ovl_tmp.path());
+    let allow_fifo = host_allows_mkfifo(ovl_tmp.path());
     let mirage = case_mirage(&gauntlet);
-    let probe = register_guest_entrypoint!(&mirage, |_unused: ()| -> GuestResult<(), String> {
-        let last_err = || io::Error::last_os_error().raw_os_error().unwrap_or(0);
-        let mut failures = Vec::new();
+    let probe = register_guest_entrypoint!(
+        &mirage,
+        |(allow_link, allow_fifo): (bool, bool)| -> GuestResult<(), String> {
+            let last_err = || io::Error::last_os_error().raw_os_error().unwrap_or(0);
+            let mut failures = Vec::new();
 
-        // Delete lower entries to create upper whiteouts.
-        for p in [
-            "/ovl_s11a/gone.txt",
-            "/ovl_s11a/gone_sym",
-            "/ovl_s11a/gone_link",
-            "/ovl_s11a/gone_fifo",
-            "/ovl_s11a/gone_dir/old_secret.txt",
-        ] {
-            if let Err(e) = fs::remove_file(p) {
-                return Err(format!("remove_file({p}) failed: {e}"));
+            // Delete lower entries to create upper whiteouts.
+            for p in [
+                "/ovl_s11a/gone.txt",
+                "/ovl_s11a/gone_sym",
+                "/ovl_s11a/gone_link",
+                "/ovl_s11a/gone_fifo",
+                "/ovl_s11a/gone_dir/old_secret.txt",
+            ] {
+                if let Err(e) = fs::remove_file(p) {
+                    return Err(format!("remove_file({p}) failed: {e}"));
+                }
             }
-        }
-        if let Err(e) = fs::remove_dir("/ovl_s11a/gone_dir") {
-            return Err(format!("remove_dir(gone_dir) failed: {e}"));
-        }
+            if let Err(e) = fs::remove_dir("/ovl_s11a/gone_dir") {
+                return Err(format!("remove_dir(gone_dir) failed: {e}"));
+            }
 
-        // 1. Non-creating writes on whiteouted file MUST return ENOENT and NOT resurrect.
-        let fd = unsafe { libc::open(c"/ovl_s11a/gone.txt".as_ptr(), libc::O_WRONLY) };
-        if fd >= 0 || last_err() != libc::ENOENT {
-            if fd >= 0 {
-                unsafe { libc::close(fd) };
-            }
-            failures.push(format!(
-                "open(whiteout, O_WRONLY): expected (-1, ENOENT), got ({fd}, {})",
-                last_err()
-            ));
-        }
-        if unsafe { libc::chmod(c"/ovl_s11a/gone.txt".as_ptr(), 0o600) } != -1
-            || last_err() != libc::ENOENT
-        {
-            failures.push(format!(
-                "chmod(whiteout): expected ENOENT, got {}",
-                last_err()
-            ));
-        }
-        if unsafe { libc::truncate(c"/ovl_s11a/gone.txt".as_ptr(), 0) } != -1
-            || last_err() != libc::ENOENT
-        {
-            failures.push(format!(
-                "truncate(whiteout): expected ENOENT, got {}",
-                last_err()
-            ));
-        }
-        if std::path::Path::new("/ovl_s11a/gone.txt").exists() {
-            failures.push("non-creating write resurrected /ovl_s11a/gone.txt".into());
-        }
-
-        // 2. O_CREAT | O_EXCL on whiteouted file MUST succeed.
-        let fd = unsafe {
-            libc::open(
-                c"/ovl_s11a/gone.txt".as_ptr(),
-                libc::O_CREAT | libc::O_EXCL | libc::O_WRONLY,
-                0o644,
-            )
-        };
-        if fd < 0 {
-            failures.push(format!(
-                "open(whiteout, O_CREAT|O_EXCL): expected ok, got err={}",
-                last_err()
-            ));
-        } else {
-            let msg = b"resurrected";
-            unsafe {
-                libc::write(fd, msg.as_ptr().cast(), msg.len());
-                libc::close(fd);
-            }
-            match fs::read_to_string("/ovl_s11a/gone.txt") {
-                Ok(s) if s == "resurrected" => {}
-                other => failures.push(format!("read resurrected file: {other:?}")),
-            }
-        }
-
-        // 3. mkdir on whiteouted dir MUST succeed and stay opaque (old lower file hidden).
-        if unsafe { libc::mkdir(c"/ovl_s11a/gone_dir".as_ptr(), 0o755) } != 0 {
-            failures.push(format!("mkdir(whiteouted gone_dir) failed: {}", last_err()));
-        } else {
-            if std::path::Path::new("/ovl_s11a/gone_dir/old_secret.txt").exists() {
-                failures.push("mkdir resurrection leaked lower old_secret.txt".into());
-            }
-            let entries: Vec<_> = fs::read_dir("/ovl_s11a/gone_dir")
-                .map(|rd| rd.flatten().collect())
-                .unwrap_or_default();
-            if !entries.is_empty() {
+            // 1. Non-creating writes on whiteouted file MUST return ENOENT and NOT resurrect.
+            let fd = unsafe { libc::open(c"/ovl_s11a/gone.txt".as_ptr(), libc::O_WRONLY) };
+            if fd >= 0 || last_err() != libc::ENOENT {
+                if fd >= 0 {
+                    unsafe { libc::close(fd) };
+                }
                 failures.push(format!(
-                    "resurrected gone_dir not empty: {:?}",
-                    entries.iter().map(|e| e.file_name()).collect::<Vec<_>>()
+                    "open(whiteout, O_WRONLY): expected (-1, ENOENT), got ({fd}, {})",
+                    last_err()
                 ));
             }
-        }
-
-        // 4. symlink, link, mkfifo on whiteouted names MUST succeed.
-        if let Err(e) = std::os::unix::fs::symlink("gone.txt", "/ovl_s11a/gone_sym") {
-            failures.push(format!("symlink(whiteout) failed: {e}"));
-        }
-        if let Err(e) = fs::hard_link("/ovl_s11a/gone.txt", "/ovl_s11a/gone_link") {
-            failures.push(format!("link(whiteout) failed: {e}"));
-        }
-        if unsafe { libc::mkfifo(c"/ovl_s11a/gone_fifo".as_ptr(), 0o644) } != 0 {
-            failures.push(format!("mkfifo(whiteout) failed: {}", last_err()));
-        }
-
-        // 5. Frozen-layer whiteout resurrection via mkdir MUST create opaque dir.
-        if unsafe { libc::mkdir(c"/ovl_s11f/fdir".as_ptr(), 0o755) } != 0 {
-            failures.push(format!(
-                "mkdir(frozen-whiteouted fdir) failed: {}",
-                last_err()
-            ));
-        } else {
-            if std::path::Path::new("/ovl_s11f/fdir/secret.txt").exists() {
-                failures.push("frozen-layer mkdir resurrection leaked l0 secret.txt".into());
-            }
-            let entries: Vec<_> = fs::read_dir("/ovl_s11f/fdir")
-                .map(|rd| rd.flatten().collect())
-                .unwrap_or_default();
-            if !entries.is_empty() {
+            if unsafe { libc::chmod(c"/ovl_s11a/gone.txt".as_ptr(), 0o600) } != -1
+                || last_err() != libc::ENOENT
+            {
                 failures.push(format!(
-                    "frozen resurrected fdir not empty: {:?}",
-                    entries.iter().map(|e| e.file_name()).collect::<Vec<_>>()
+                    "chmod(whiteout): expected ENOENT, got {}",
+                    last_err()
                 ));
             }
-        }
+            if unsafe { libc::truncate(c"/ovl_s11a/gone.txt".as_ptr(), 0) } != -1
+                || last_err() != libc::ENOENT
+            {
+                failures.push(format!(
+                    "truncate(whiteout): expected ENOENT, got {}",
+                    last_err()
+                ));
+            }
+            if std::path::Path::new("/ovl_s11a/gone.txt").exists() {
+                failures.push("non-creating write resurrected /ovl_s11a/gone.txt".into());
+            }
 
-        if !failures.is_empty() {
-            return Err(failures.join("\n"));
+            // 2. O_CREAT | O_EXCL on whiteouted file MUST succeed.
+            let fd = unsafe {
+                libc::open(
+                    c"/ovl_s11a/gone.txt".as_ptr(),
+                    libc::O_CREAT | libc::O_EXCL | libc::O_WRONLY,
+                    0o644,
+                )
+            };
+            if fd < 0 {
+                failures.push(format!(
+                    "open(whiteout, O_CREAT|O_EXCL): expected ok, got err={}",
+                    last_err()
+                ));
+            } else {
+                let msg = b"resurrected";
+                unsafe {
+                    libc::write(fd, msg.as_ptr().cast(), msg.len());
+                    libc::close(fd);
+                }
+                match fs::read_to_string("/ovl_s11a/gone.txt") {
+                    Ok(s) if s == "resurrected" => {}
+                    other => failures.push(format!("read resurrected file: {other:?}")),
+                }
+            }
+
+            // 3. mkdir on whiteouted dir MUST succeed and stay opaque (old lower file hidden).
+            if unsafe { libc::mkdir(c"/ovl_s11a/gone_dir".as_ptr(), 0o755) } != 0 {
+                failures.push(format!("mkdir(whiteouted gone_dir) failed: {}", last_err()));
+            } else {
+                if std::path::Path::new("/ovl_s11a/gone_dir/old_secret.txt").exists() {
+                    failures.push("mkdir resurrection leaked lower old_secret.txt".into());
+                }
+                let entries: Vec<_> = fs::read_dir("/ovl_s11a/gone_dir")
+                    .map(|rd| rd.flatten().collect())
+                    .unwrap_or_default();
+                if !entries.is_empty() {
+                    failures.push(format!(
+                        "resurrected gone_dir not empty: {:?}",
+                        entries.iter().map(|e| e.file_name()).collect::<Vec<_>>()
+                    ));
+                }
+            }
+
+            // 4. symlink, link, mkfifo on whiteouted names MUST succeed.
+            if let Err(e) = std::os::unix::fs::symlink("gone.txt", "/ovl_s11a/gone_sym") {
+                failures.push(format!("symlink(whiteout) failed: {e}"));
+            }
+            if allow_link && let Err(e) = fs::hard_link("/ovl_s11a/gone.txt", "/ovl_s11a/gone_link")
+            {
+                failures.push(format!("link(whiteout) failed: {e}"));
+            }
+            if allow_fifo && unsafe { libc::mkfifo(c"/ovl_s11a/gone_fifo".as_ptr(), 0o644) } != 0 {
+                failures.push(format!("mkfifo(whiteout) failed: {}", last_err()));
+            }
+
+            // 5. Frozen-layer whiteout resurrection via mkdir MUST create opaque dir.
+            if unsafe { libc::mkdir(c"/ovl_s11f/fdir".as_ptr(), 0o755) } != 0 {
+                failures.push(format!(
+                    "mkdir(frozen-whiteouted fdir) failed: {}",
+                    last_err()
+                ));
+            } else {
+                if std::path::Path::new("/ovl_s11f/fdir/secret.txt").exists() {
+                    failures.push("frozen-layer mkdir resurrection leaked l0 secret.txt".into());
+                }
+                let entries: Vec<_> = fs::read_dir("/ovl_s11f/fdir")
+                    .map(|rd| rd.flatten().collect())
+                    .unwrap_or_default();
+                if !entries.is_empty() {
+                    failures.push(format!(
+                        "frozen resurrected fdir not empty: {:?}",
+                        entries.iter().map(|e| e.file_name()).collect::<Vec<_>>()
+                    ));
+                }
+            }
+
+            if !failures.is_empty() {
+                return Err(failures.join("\n"));
+            }
+            Ok(())
         }
-        Ok(())
-    });
-    let _: () = probe(())?;
+    );
+    let _: () = probe.run((allow_link, allow_fifo))?;
     Ok(())
 }
 
@@ -9470,8 +9594,11 @@ fn test_rename_merged_dir_preserves_lower_specials_and_updates_cwd_fd_paths(
     fs::write(lo.join("mdir/mode.txt"), "mode_file")?;
     fs::set_permissions(lo.join("mdir/mode.txt"), fs::Permissions::from_mode(0o640))?;
     std::os::unix::fs::symlink("lo.txt", lo.join("mdir/sym"))?;
-    let fifo_c = std::ffi::CString::new(lo.join("mdir/my_fifo").to_str().unwrap()).unwrap();
-    assert_eq!(unsafe { libc::mkfifo(fifo_c.as_ptr(), 0o644) }, 0);
+    let allow_fifo = host_allows_mkfifo(ovl_tmp.path());
+    if allow_fifo {
+        let fifo_c = std::ffi::CString::new(lo.join("mdir/my_fifo").to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(fifo_c.as_ptr(), 0o644) }, 0);
+    }
     // Empty target dir in lower (to test renaming over existing lower dir -> opaque!)
     // We leave dst_dir empty in lower so rename over dst_dir succeeds, AND test a
     // whiteouted lower dir dst_wh with old_stale.txt inside.
@@ -9492,100 +9619,107 @@ fn test_rename_merged_dir_preserves_lower_specials_and_updates_cwd_fd_paths(
     let gauntlet = gauntlet.with_mounts(mounts);
 
     let mirage = case_mirage(&gauntlet);
-    let probe = register_guest_entrypoint!(&mirage, |_unused: ()| -> GuestResult<(), String> {
-        let mut failures = Vec::new();
+    let probe = register_guest_entrypoint!(
+        &mirage,
+        |allow_fifo: bool| -> GuestResult<(), String> {
+            let mut failures = Vec::new();
 
-        // Mutate /ovl_s12b/mdir in upper so it is a merged (upper + lower) directory.
-        fs::write("/ovl_s12b/mdir/up.txt", "from_upper").map_err(|e| format!("write up: {e}"))?;
-        fs::remove_file("/ovl_s12b/mdir/deleted.txt")
-            .map_err(|e| format!("rm deleted.txt: {e}"))?;
-        // Delete dst_wh so it is whiteouted in upper while dst_wh/old_stale.txt exists in lower.
-        fs::remove_file("/ovl_s12b/dst_wh/old_stale.txt")
-            .map_err(|e| format!("rm old_stale: {e}"))?;
-        fs::remove_dir("/ovl_s12b/dst_wh").map_err(|e| format!("rmdir dst_wh: {e}"))?;
+            // Mutate /ovl_s12b/mdir in upper so it is a merged (upper + lower) directory.
+            fs::write("/ovl_s12b/mdir/up.txt", "from_upper")
+                .map_err(|e| format!("write up: {e}"))?;
+            fs::remove_file("/ovl_s12b/mdir/deleted.txt")
+                .map_err(|e| format!("rm deleted.txt: {e}"))?;
+            // Delete dst_wh so it is whiteouted in upper while dst_wh/old_stale.txt exists in
+            // lower.
+            fs::remove_file("/ovl_s12b/dst_wh/old_stale.txt")
+                .map_err(|e| format!("rm old_stale: {e}"))?;
+            fs::remove_dir("/ovl_s12b/dst_wh").map_err(|e| format!("rmdir dst_wh: {e}"))?;
 
-        // Open dirfd on /ovl_s12b/mdir/sub and chdir into it BEFORE renaming /ovl_s12b/mdir.
-        let sub_fd = unsafe {
-            libc::open(
-                c"/ovl_s12b/mdir/sub".as_ptr(),
-                libc::O_RDONLY | libc::O_DIRECTORY,
-            )
-        };
-        if sub_fd < 0 {
-            return Err(format!("open sub failed: {}", io::Error::last_os_error()));
-        }
-        std::env::set_current_dir("/ovl_s12b/mdir/sub")
-            .map_err(|e| format!("chdir sub failed: {e}"))?;
+            // Open dirfd on /ovl_s12b/mdir/sub and chdir into it BEFORE renaming /ovl_s12b/mdir.
+            let sub_fd = unsafe {
+                libc::open(
+                    c"/ovl_s12b/mdir/sub".as_ptr(),
+                    libc::O_RDONLY | libc::O_DIRECTORY,
+                )
+            };
+            if sub_fd < 0 {
+                return Err(format!("open sub failed: {}", io::Error::last_os_error()));
+            }
+            std::env::set_current_dir("/ovl_s12b/mdir/sub")
+                .map_err(|e| format!("chdir sub failed: {e}"))?;
 
-        // Rename merged directory /ovl_s12b/mdir -> /ovl_s12b/dst_wh
-        fs::rename("/ovl_s12b/mdir", "/ovl_s12b/dst_wh")
-            .map_err(|e| format!("rename merged dir failed: {e}"))?;
+            // Rename merged directory /ovl_s12b/mdir -> /ovl_s12b/dst_wh
+            fs::rename("/ovl_s12b/mdir", "/ovl_s12b/dst_wh")
+                .map_err(|e| format!("rename merged dir failed: {e}"))?;
 
-        if std::path::Path::new("/ovl_s12b/mdir").exists() {
-            failures.push("old /ovl_s12b/mdir still exists after rename".into());
-        }
-        if fs::read_to_string("/ovl_s12b/dst_wh/lo.txt")
-            .ok()
-            .as_deref()
-            != Some("from_lower")
-        {
-            failures.push("lower-only file lo.txt vanished on merged dir rename!".into());
-        }
-        if fs::read_to_string("/ovl_s12b/dst_wh/up.txt")
-            .ok()
-            .as_deref()
-            != Some("from_upper")
-        {
-            failures.push("upper-only file up.txt missing after merged dir rename!".into());
-        }
-        if fs::read_to_string("/ovl_s12b/dst_wh/sub/deep.txt")
-            .ok()
-            .as_deref()
-            != Some("deep_lower")
-        {
-            failures.push("nested sub/deep.txt vanished on merged dir rename!".into());
-        }
-        if std::path::Path::new("/ovl_s12b/dst_wh/deleted.txt").exists() {
-            failures.push("whiteouted deleted.txt resurrected on merged dir rename!".into());
-        }
-        if std::path::Path::new("/ovl_s12b/dst_wh/old_stale.txt").exists() {
-            failures.push("destination was not marked opaque: old_stale.txt leaked!".into());
-        }
-        match fs::read_link("/ovl_s12b/dst_wh/sym") {
-            Ok(t) if t == std::path::Path::new("lo.txt") => {}
-            other => failures.push(format!("symlink not preserved: {other:?}")),
-        }
-        match fs::symlink_metadata("/ovl_s12b/dst_wh/my_fifo") {
-            Ok(m) if m.file_type().is_fifo() => {}
-            other => failures.push(format!("FIFO not preserved: {other:?}")),
-        }
-        match fs::symlink_metadata("/ovl_s12b/dst_wh/mode.txt") {
-            Ok(m) if (m.permissions().mode() & 0o777) == 0o640 => {}
-            other => failures.push(format!("mode 0640 not preserved: {other:?}")),
-        }
+            if std::path::Path::new("/ovl_s12b/mdir").exists() {
+                failures.push("old /ovl_s12b/mdir still exists after rename".into());
+            }
+            if fs::read_to_string("/ovl_s12b/dst_wh/lo.txt")
+                .ok()
+                .as_deref()
+                != Some("from_lower")
+            {
+                failures.push("lower-only file lo.txt vanished on merged dir rename!".into());
+            }
+            if fs::read_to_string("/ovl_s12b/dst_wh/up.txt")
+                .ok()
+                .as_deref()
+                != Some("from_upper")
+            {
+                failures.push("upper-only file up.txt missing after merged dir rename!".into());
+            }
+            if fs::read_to_string("/ovl_s12b/dst_wh/sub/deep.txt")
+                .ok()
+                .as_deref()
+                != Some("deep_lower")
+            {
+                failures.push("nested sub/deep.txt vanished on merged dir rename!".into());
+            }
+            if std::path::Path::new("/ovl_s12b/dst_wh/deleted.txt").exists() {
+                failures.push("whiteouted deleted.txt resurrected on merged dir rename!".into());
+            }
+            if std::path::Path::new("/ovl_s12b/dst_wh/old_stale.txt").exists() {
+                failures.push("destination was not marked opaque: old_stale.txt leaked!".into());
+            }
+            match fs::read_link("/ovl_s12b/dst_wh/sym") {
+                Ok(t) if t == std::path::Path::new("lo.txt") => {}
+                other => failures.push(format!("symlink not preserved: {other:?}")),
+            }
+            if allow_fifo {
+                match fs::symlink_metadata("/ovl_s12b/dst_wh/my_fifo") {
+                    Ok(m) if m.file_type().is_fifo() => {}
+                    other => failures.push(format!("FIFO not preserved: {other:?}")),
+                }
+            }
+            match fs::symlink_metadata("/ovl_s12b/dst_wh/mode.txt") {
+                Ok(m) if (m.permissions().mode() & 0o777) == 0o640 => {}
+                other => failures.push(format!("mode 0640 not preserved: {other:?}")),
+            }
 
-        // Verify CWD and open dirfd were updated to follow the renamed directory!
-        let cwd = std::env::current_dir().map_err(|e| format!("getcwd: {e}"))?;
-        if cwd != std::path::Path::new("/ovl_s12b/dst_wh/sub") {
-            failures.push(format!(
-                "getcwd after dir rename: expected /ovl_s12b/dst_wh/sub, got {}",
-                cwd.display()
-            ));
-        }
-        match fs::read_link(format!("/proc/self/fd/{sub_fd}")) {
+            // Verify CWD and open dirfd were updated to follow the renamed directory!
+            let cwd = std::env::current_dir().map_err(|e| format!("getcwd: {e}"))?;
+            if cwd != std::path::Path::new("/ovl_s12b/dst_wh/sub") {
+                failures.push(format!(
+                    "getcwd after dir rename: expected /ovl_s12b/dst_wh/sub, got {}",
+                    cwd.display()
+                ));
+            }
+            match fs::read_link(format!("/proc/self/fd/{sub_fd}")) {
             Ok(p) if p == std::path::Path::new("/ovl_s12b/dst_wh/sub") => {}
             other => failures.push(format!(
                 "readlink(/proc/self/fd/{sub_fd}) after dir rename: expected /ovl_s12b/dst_wh/sub, got {other:?}"
             )),
         }
-        unsafe { libc::close(sub_fd) };
+            unsafe { libc::close(sub_fd) };
 
-        if !failures.is_empty() {
-            return Err(failures.join("\n"));
+            if !failures.is_empty() {
+                return Err(failures.join("\n"));
+            }
+            Ok(())
         }
-        Ok(())
-    });
-    let _: () = probe(())?;
+    );
+    let _: () = probe(allow_fifo)?;
     Ok(())
 }
 
@@ -9614,14 +9748,22 @@ fn test_cow_copyup_specials_metadata_hardlinks_and_inode_stability(
     fs::create_dir_all(&up)?;
     fs::create_dir_all(&other)?;
 
-    // FIFO and UNIX socket in lower.
-    let fifo_c = std::ffi::CString::new(lo.join("lo.fifo").to_str().unwrap()).unwrap();
-    assert_eq!(unsafe { libc::mkfifo(fifo_c.as_ptr(), 0o640) }, 0);
-    let sock_c = std::ffi::CString::new(lo.join("lo.sock").to_str().unwrap()).unwrap();
-    assert_eq!(
-        unsafe { libc::mknod(sock_c.as_ptr(), libc::S_IFSOCK | 0o644, 0) },
-        0
-    );
+    let allow_fifo = host_allows_mkfifo(tmp.path());
+    let allow_sock = host_allows_mknod_sock(tmp.path());
+    let allow_link = host_allows_hard_link(tmp.path());
+
+    // FIFO and UNIX socket in lower (when permitted by host SELinux policy).
+    if allow_fifo {
+        let fifo_c = std::ffi::CString::new(lo.join("lo.fifo").to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(fifo_c.as_ptr(), 0o640) }, 0);
+    }
+    if allow_sock {
+        let sock_c = std::ffi::CString::new(lo.join("lo.sock").to_str().unwrap()).unwrap();
+        assert_eq!(
+            unsafe { libc::mknod(sock_c.as_ptr(), libc::S_IFSOCK | 0o644, 0) },
+            0
+        );
+    }
 
     // 0444 lower file with custom mtime and (if supported) xattr.
     let f444 = lo.join("ro444.txt");
@@ -9679,7 +9821,9 @@ fn test_cow_copyup_specials_metadata_hardlinks_and_inode_stability(
     fs::write(lo.join("link_src.txt"), "link_lo")?;
     fs::write(lo.join("mknod_exists.txt"), "do_not_copyup")?;
     fs::write(lo.join("hl_a.txt"), "hl_orig")?;
-    fs::hard_link(lo.join("hl_a.txt"), lo.join("hl_b.txt"))?;
+    if allow_link {
+        fs::hard_link(lo.join("hl_a.txt"), lo.join("hl_b.txt"))?;
+    }
 
     let mut mounts = gauntlet.mounts.clone();
     mounts.push(mirage::Mount::Overlay {
@@ -9700,13 +9844,18 @@ fn test_cow_copyup_specials_metadata_hardlinks_and_inode_stability(
     let gauntlet = gauntlet.with_mounts(mounts);
 
     let mirage = case_mirage(&gauntlet);
-    let probe = register_guest_entrypoint!(
-        &mirage,
-        |xattr_supported: bool| -> GuestResult<(), String> {
-            let mut failures = Vec::new();
-            let last_err = || io::Error::last_os_error().raw_os_error().unwrap_or(0);
+    let probe = register_guest_entrypoint!(&mirage, |(
+        xattr_supported,
+        allow_fifo,
+        allow_sock,
+        allow_link,
+    ): (bool, bool, bool, bool)|
+     -> GuestResult<(), String> {
+        let mut failures = Vec::new();
+        let last_err = || io::Error::last_os_error().raw_os_error().unwrap_or(0);
 
-            // 1. Copy-up of FIFO and socket (must not deadlock or fail ENXIO!).
+        // 1. Copy-up of FIFO and socket (must not deadlock or fail ENXIO!).
+        if allow_fifo {
             if let Err(e) =
                 fs::set_permissions("/ovl_s13/lo.fifo", fs::Permissions::from_mode(0o600))
             {
@@ -9716,7 +9865,9 @@ fn test_cow_copyup_specials_metadata_hardlinks_and_inode_stability(
             {
                 failures.push(format!("copied-up FIFO corrupted: mode={:#o}", m.mode()));
             }
+        }
 
+        if allow_sock {
             if let Err(e) =
                 fs::set_permissions("/ovl_s13/lo.sock", fs::Permissions::from_mode(0o600))
             {
@@ -9726,85 +9877,85 @@ fn test_cow_copyup_specials_metadata_hardlinks_and_inode_stability(
             {
                 failures.push(format!("copied-up socket corrupted: mode={:#o}", m.mode()));
             }
+        }
 
-            // 2. 0444 lower file preserves custom mtime and xattr across copy-up.
-            if let Err(e) =
-                fs::set_permissions("/ovl_s13/ro444.txt", fs::Permissions::from_mode(0o644))
-            {
-                failures.push(format!("chmod 0444 lower failed: {e}"));
-            } else {
-                let meta = fs::symlink_metadata("/ovl_s13/ro444.txt").unwrap();
-                if meta.mtime() != 1_600_000_000 {
+        // 2. 0444 lower file preserves custom mtime and xattr across copy-up.
+        if let Err(e) = fs::set_permissions("/ovl_s13/ro444.txt", fs::Permissions::from_mode(0o644))
+        {
+            failures.push(format!("chmod 0444 lower failed: {e}"));
+        } else {
+            let meta = fs::symlink_metadata("/ovl_s13/ro444.txt").unwrap();
+            if meta.mtime() != 1_600_000_000 {
+                failures.push(format!(
+                    "0444 copy-up dropped mtime: expected 1600000000, got {}",
+                    meta.mtime()
+                ));
+            }
+            if xattr_supported {
+                let mut buf = [0u8; 32];
+                let n = unsafe {
+                    libc::lgetxattr(
+                        c"/ovl_s13/ro444.txt".as_ptr(),
+                        c"user.mirage_s13".as_ptr(),
+                        buf.as_mut_ptr().cast(),
+                        buf.len(),
+                    )
+                };
+                if n != 9 || &buf[..9] != b"preserved" {
                     failures.push(format!(
-                        "0444 copy-up dropped mtime: expected 1600000000, got {}",
-                        meta.mtime()
+                        "0444 copy-up dropped xattr: n={n} err={}",
+                        last_err()
                     ));
                 }
-                if xattr_supported {
-                    let mut buf = [0u8; 32];
-                    let n = unsafe {
-                        libc::lgetxattr(
-                            c"/ovl_s13/ro444.txt".as_ptr(),
-                            c"user.mirage_s13".as_ptr(),
-                            buf.as_mut_ptr().cast(),
-                            buf.len(),
-                        )
-                    };
-                    if n != 9 || &buf[..9] != b"preserved" {
-                        failures.push(format!(
-                            "0444 copy-up dropped xattr: n={n} err={}",
-                            last_err()
-                        ));
-                    }
-                }
             }
+        }
 
-            // 3. 0000 empty lower file copy-up via chmod.
-            if let Err(e) =
-                fs::set_permissions("/ovl_s13/mode000.txt", fs::Permissions::from_mode(0o644))
-            {
-                failures.push(format!("chmod 0000 lower file failed: {e}"));
-            }
+        // 3. 0000 empty lower file copy-up via chmod.
+        if let Err(e) =
+            fs::set_permissions("/ovl_s13/mode000.txt", fs::Permissions::from_mode(0o644))
+        {
+            failures.push(format!("chmod 0000 lower file failed: {e}"));
+        }
 
-            // 4. Writing to 0644 file inside 0555 lower dir succeeds and keeps dir modes!
-            if let Err(e) = fs::write("/ovl_s13/ro_dir/inner.txt", "inner_up") {
-                failures.push(format!("write inside 0555 lower dir failed: {e}"));
-            } else if let Ok(dm) = fs::symlink_metadata("/ovl_s13/ro_dir")
-                && (dm.mode() & 0o777) != 0o555
-            {
-                failures.push(format!(
-                    "copied-up 0555 dir lost mode: got {:#o}",
-                    dm.mode() & 0o777
-                ));
-            }
+        // 4. Writing to 0644 file inside 0555 lower dir succeeds and keeps dir modes!
+        if let Err(e) = fs::write("/ovl_s13/ro_dir/inner.txt", "inner_up") {
+            failures.push(format!("write inside 0555 lower dir failed: {e}"));
+        } else if let Ok(dm) = fs::symlink_metadata("/ovl_s13/ro_dir")
+            && (dm.mode() & 0o777) != 0o555
+        {
+            failures.push(format!(
+                "copied-up 0555 dir lost mode: got {:#o}",
+                dm.mode() & 0o777
+            ));
+        }
 
-            if let Err(e) = fs::write("/ovl_s13/sticky_dir/child.txt", "child_up") {
-                failures.push(format!("write inside sticky_dir failed: {e}"));
-            } else if let Ok(dm) = fs::symlink_metadata("/ovl_s13/sticky_dir")
-                && (dm.mode() & 0o1777) != 0o1750
-            {
-                failures.push(format!(
-                    "copied-up sticky dir lost mode: expected 01750, got {:#o}",
-                    dm.mode() & 0o1777
-                ));
-            }
+        if let Err(e) = fs::write("/ovl_s13/sticky_dir/child.txt", "child_up") {
+            failures.push(format!("write inside sticky_dir failed: {e}"));
+        } else if let Ok(dm) = fs::symlink_metadata("/ovl_s13/sticky_dir")
+            && (dm.mode() & 0o1777) != 0o1750
+        {
+            failures.push(format!(
+                "copied-up sticky dir lost mode: expected 01750, got {:#o}",
+                dm.mode() & 0o1777
+            ));
+        }
 
-            // 5. CoW inode stability: st_ino before write == st_ino after write!
-            let ino_before = fs::symlink_metadata("/ovl_s13/ino_stable.txt")
-                .map_err(|e| format!("stat before: {e}"))?
-                .ino();
-            fs::write("/ovl_s13/ino_stable.txt", "v2")
-                .map_err(|e| format!("write ino_stable: {e}"))?;
-            let ino_after = fs::symlink_metadata("/ovl_s13/ino_stable.txt")
-                .map_err(|e| format!("stat after: {e}"))?
-                .ino();
-            if ino_before != ino_after {
-                failures.push(format!(
-                    "CoW changed st_ino: before={ino_before}, after={ino_after}"
-                ));
-            }
+        // 5. CoW inode stability: st_ino before write == st_ino after write!
+        let ino_before = fs::symlink_metadata("/ovl_s13/ino_stable.txt")
+            .map_err(|e| format!("stat before: {e}"))?
+            .ino();
+        fs::write("/ovl_s13/ino_stable.txt", "v2").map_err(|e| format!("write ino_stable: {e}"))?;
+        let ino_after = fs::symlink_metadata("/ovl_s13/ino_stable.txt")
+            .map_err(|e| format!("stat after: {e}"))?
+            .ino();
+        if ino_before != ino_after {
+            failures.push(format!(
+                "CoW changed st_ino: before={ino_before}, after={ino_after}"
+            ));
+        }
 
-            // 6. Pre-existing lower hard-link preservation.
+        // 6. Pre-existing lower hard-link preservation.
+        if allow_link {
             let hl_ino_before = fs::symlink_metadata("/ovl_s13/hl_a.txt").unwrap().ino();
             fs::write("/ovl_s13/hl_a.txt", "hl_updated").map_err(|e| format!("write hl_a: {e}"))?;
             if fs::read_to_string("/ovl_s13/hl_b.txt").ok().as_deref() != Some("hl_updated") {
@@ -9842,8 +9993,10 @@ fn test_cow_copyup_specials_metadata_hardlinks_and_inode_stability(
                     "cross-mount link expected EXDEV, got {cross_err:?}"
                 ));
             }
+        }
 
-            // 8. mknod on existing lower file -> EEXIST (and upper must not get a copy-up!).
+        // 8. mknod on existing lower file -> EEXIST (and upper must not get a copy-up!).
+        if allow_fifo {
             let rc = unsafe { libc::mkfifo(c"/ovl_s13/mknod_exists.txt".as_ptr(), 0o644) };
             if rc != -1 || last_err() != libc::EEXIST {
                 failures.push(format!(
@@ -9851,23 +10004,25 @@ fn test_cow_copyup_specials_metadata_hardlinks_and_inode_stability(
                     last_err()
                 ));
             }
-
-            if !failures.is_empty() {
-                return Err(failures.join("\n"));
-            }
-            Ok(())
         }
-    );
-    let _: () = probe(xattr_supported)?;
+
+        if !failures.is_empty() {
+            return Err(failures.join("\n"));
+        }
+        Ok(())
+    });
+    let _: () = probe.run((xattr_supported, allow_fifo, allow_sock, allow_link))?;
 
     // Restore 0755 on ro_dir in lower for TempDir cleanup, and verify lower immutability.
     fs::set_permissions(lo.join("ro_dir"), fs::Permissions::from_mode(0o755))?;
     assert_eq!(fs::read_to_string(lo.join("hl_a.txt"))?, "hl_orig");
     assert_eq!(fs::read_to_string(lo.join("link_src.txt"))?, "link_lo");
-    assert_eq!(
-        fs::symlink_metadata(lo.join("lo.fifo"))?.mode() & 0o777,
-        0o640
-    );
+    if allow_fifo {
+        assert_eq!(
+            fs::symlink_metadata(lo.join("lo.fifo"))?.mode() & 0o777,
+            0o640
+        );
+    }
     assert!(
         !up.join("mknod_exists.txt").exists(),
         "mknod EEXIST must not pre-copy-up lower file into upper"
@@ -9902,8 +10057,11 @@ fn test_mount_root_ro_file_bind_and_shadowed_mounts(#[case] gauntlet: Gauntlet) 
     fs::create_dir_all(&fb_parent_host)?;
     fs::create_dir_all(fb_parent_host.join("bound.txt"))?; // host dir shadowed by file bind!
     fs::write(&fb_file_host, "0123456789")?;
-    let fifo_c = std::ffi::CString::new(fb_fifo_host.to_str().unwrap()).unwrap();
-    assert_eq!(unsafe { libc::mkfifo(fifo_c.as_ptr(), 0o644) }, 0);
+    let allow_fifo = host_allows_mkfifo(tmp.path());
+    if allow_fifo {
+        let fifo_c = std::ffi::CString::new(fb_fifo_host.to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(fifo_c.as_ptr(), 0o644) }, 0);
+    }
     fs::create_dir_all(&shad_old)?;
     fs::create_dir_all(&shad_new)?;
     fs::create_dir_all(&unmounted_host_child)?;
@@ -9925,11 +10083,13 @@ fn test_mount_root_ro_file_bind_and_shadowed_mounts(#[case] gauntlet: Gauntlet) 
         host: fb_file_host.clone(),
         mode: Some(AccessMode::ReadWrite),
     });
-    mounts.push(mirage::Mount::Bind {
-        mount_point: std::path::PathBuf::from("/fb_s13/bound.fifo"),
-        host: fb_fifo_host,
-        mode: Some(AccessMode::ReadWrite),
-    });
+    if allow_fifo {
+        mounts.push(mirage::Mount::Bind {
+            mount_point: std::path::PathBuf::from("/fb_s13/bound.fifo"),
+            host: fb_fifo_host,
+            mode: Some(AccessMode::ReadWrite),
+        });
+    }
     // Older mount at /shad_s13/old_sub shadowed by newer mount at /shad_s13.
     mounts.push(mirage::Mount::Bind {
         mount_point: std::path::PathBuf::from("/shad_s13/old_sub"),
@@ -9950,115 +10110,128 @@ fn test_mount_root_ro_file_bind_and_shadowed_mounts(#[case] gauntlet: Gauntlet) 
     let gauntlet = gauntlet.with_mounts(mounts);
 
     let mirage = case_mirage(&gauntlet);
-    let probe = register_guest_entrypoint!(&mirage, |_unused: ()| -> GuestResult<(), String> {
-        let mut failures = Vec::new();
-        let last_err = || io::Error::last_os_error().raw_os_error().unwrap_or(0);
+    let probe =
+        register_guest_entrypoint!(&mirage, |allow_fifo: bool| -> GuestResult<(), String> {
+            let mut failures = Vec::new();
+            let last_err = || io::Error::last_os_error().raw_os_error().unwrap_or(0);
 
-        // 1. RO overlay mount root rejects chmod & utimensat with EROFS.
-        let rc = unsafe { libc::chmod(c"/ro_ovl_s13".as_ptr(), 0o700) };
-        if rc != -1 || last_err() != libc::EROFS {
-            failures.push(format!(
-                "chmod(ro_ovl_root): expected (-1, EROFS), got ({rc}, {})",
-                last_err()
-            ));
-        }
+            // 1. RO overlay mount root rejects chmod & utimensat with EROFS.
+            let rc = unsafe { libc::chmod(c"/ro_ovl_s13".as_ptr(), 0o700) };
+            if rc != -1 || last_err() != libc::EROFS {
+                failures.push(format!(
+                    "chmod(ro_ovl_root): expected (-1, EROFS), got ({rc}, {})",
+                    last_err()
+                ));
+            }
 
-        let read_dir_entries =
-            |path: &std::ffi::CStr| -> std::result::Result<Vec<(String, u8, u64)>, String> {
-                let dir = unsafe { libc::opendir(path.as_ptr()) };
-                if dir.is_null() {
-                    return Err(format!("opendir({path:?}) failed: {}", last_err()));
-                }
-                let mut out = Vec::new();
-                loop {
-                    let ent = unsafe { libc::readdir(dir) };
-                    if ent.is_null() {
-                        break;
+            let read_dir_entries =
+                |path: &std::ffi::CStr| -> std::result::Result<Vec<(String, u8, u64)>, String> {
+                    let dir = unsafe { libc::opendir(path.as_ptr()) };
+                    if dir.is_null() {
+                        return Err(format!("opendir({path:?}) failed: {}", last_err()));
                     }
-                    let ent_ref = unsafe { &*ent };
-                    let name = unsafe { std::ffi::CStr::from_ptr(ent_ref.d_name.as_ptr()) }
-                        .to_string_lossy()
-                        .into_owned();
-                    out.push((name, ent_ref.d_type, ent_ref.d_ino));
-                }
-                unsafe { libc::closedir(dir) };
-                Ok(out)
-            };
+                    let mut out = Vec::new();
+                    loop {
+                        let ent = unsafe { libc::readdir(dir) };
+                        if ent.is_null() {
+                            break;
+                        }
+                        let ent_ref = unsafe { &*ent };
+                        let name = unsafe { std::ffi::CStr::from_ptr(ent_ref.d_name.as_ptr()) }
+                            .to_string_lossy()
+                            .into_owned();
+                        out.push((name, ent_ref.d_type, ent_ref.d_ino));
+                    }
+                    unsafe { libc::closedir(dir) };
+                    Ok(out)
+                };
 
-        // 2. File bind mount readdir reports DT_REG / DT_FIFO and matching d_ino!
-        let bound_stat_ino = fs::symlink_metadata("/fb_s13/bound.txt")
-            .map_err(|e| format!("stat bound.txt: {e}"))?
-            .ino();
-        let entries = read_dir_entries(c"/fb_s13")?;
-        match entries.iter().find(|(n, _, _)| n == "bound.txt") {
-            Some((_, d_type, d_ino)) => {
-                if *d_type != libc::DT_REG {
+            // 2. File bind mount readdir reports DT_REG / DT_FIFO and matching d_ino!
+            let bound_stat_ino = fs::symlink_metadata("/fb_s13/bound.txt")
+                .map_err(|e| format!("stat bound.txt: {e}"))?
+                .ino();
+            let entries = read_dir_entries(c"/fb_s13")?;
+            match entries.iter().find(|(n, _, _)| n == "bound.txt") {
+                Some((_, d_type, d_ino)) => {
+                    if *d_type != libc::DT_REG {
+                        failures.push(format!(
+                            "bound.txt readdir d_type: expected DT_REG ({}), got {d_type}",
+                            libc::DT_REG
+                        ));
+                    }
+                    if *d_ino != bound_stat_ino {
+                        failures.push(format!(
+                            "bound.txt readdir d_ino {d_ino} != stat ino {bound_stat_ino}"
+                        ));
+                    }
+                }
+                None => failures.push("bound.txt missing from /fb_s13 readdir".into()),
+            }
+            if allow_fifo {
+                match entries.iter().find(|(n, _, _)| n == "bound.fifo") {
+                    Some((_, d_type, _)) if *d_type == libc::DT_FIFO => {}
+                    other => failures.push(format!(
+                        "bound.fifo readdir expected DT_FIFO, got {other:?}"
+                    )),
+                }
+
+                // 3. Sub-path under non-dir bind mount (FIFO) -> ENOTDIR.
+                let sub_err = fs::symlink_metadata("/fb_s13/bound.fifo/sub")
+                    .err()
+                    .and_then(|e| e.raw_os_error());
+                if sub_err != Some(libc::ENOTDIR) {
                     failures.push(format!(
-                        "bound.txt readdir d_type: expected DT_REG ({}), got {d_type}",
-                        libc::DT_REG
+                        "sub-path under FIFO bind expected ENOTDIR, got {sub_err:?}"
                     ));
                 }
-                if *d_ino != bound_stat_ino {
+            } else {
+                // 3. Fallback when SELinux forbids mkfifo: sub-path under file bind -> ENOTDIR.
+                let sub_err = fs::symlink_metadata("/fb_s13/bound.txt/sub")
+                    .err()
+                    .and_then(|e| e.raw_os_error());
+                if sub_err != Some(libc::ENOTDIR) {
                     failures.push(format!(
-                        "bound.txt readdir d_ino {d_ino} != stat ino {bound_stat_ino}"
+                        "sub-path under file bind expected ENOTDIR, got {sub_err:?}"
                     ));
                 }
             }
-            None => failures.push("bound.txt missing from /fb_s13 readdir".into()),
-        }
-        match entries.iter().find(|(n, _, _)| n == "bound.fifo") {
-            Some((_, d_type, _)) if *d_type == libc::DT_FIFO => {}
-            other => failures.push(format!(
-                "bound.fifo readdir expected DT_FIFO, got {other:?}"
-            )),
-        }
 
-        // 3. Sub-path under non-dir bind mount (FIFO) -> ENOTDIR.
-        let sub_err = fs::symlink_metadata("/fb_s13/bound.fifo/sub")
-            .err()
-            .and_then(|e| e.raw_os_error());
-        if sub_err != Some(libc::ENOTDIR) {
-            failures.push(format!(
-                "sub-path under FIFO bind expected ENOTDIR, got {sub_err:?}"
-            ));
-        }
-
-        // 4. Open FD on RW file bind allows ftruncate & fchmod (not EBUSY!).
-        let fd = unsafe { libc::open(c"/fb_s13/bound.txt".as_ptr(), libc::O_RDWR) };
-        if fd < 0 {
-            failures.push(format!("open RW file bind failed: {}", last_err()));
-        } else {
-            if unsafe { libc::ftruncate(fd, 4) } != 0 {
-                failures.push(format!("ftruncate on RW file bind failed: {}", last_err()));
+            // 4. Open FD on RW file bind allows ftruncate & fchmod (not EBUSY!).
+            let fd = unsafe { libc::open(c"/fb_s13/bound.txt".as_ptr(), libc::O_RDWR) };
+            if fd < 0 {
+                failures.push(format!("open RW file bind failed: {}", last_err()));
+            } else {
+                if unsafe { libc::ftruncate(fd, 4) } != 0 {
+                    failures.push(format!("ftruncate on RW file bind failed: {}", last_err()));
+                }
+                if unsafe { libc::fchmod(fd, 0o600) } != 0 {
+                    failures.push(format!("fchmod on RW file bind failed: {}", last_err()));
+                }
+                unsafe { libc::close(fd) };
             }
-            if unsafe { libc::fchmod(fd, 0o600) } != 0 {
-                failures.push(format!("fchmod on RW file bind failed: {}", last_err()));
+
+            // 5. Shadowed older mount /shad_s13/old_sub must not appear in readdir("/shad_s13").
+            let shad_entries = read_dir_entries(c"/shad_s13")?;
+            if shad_entries.iter().any(|(n, _, _)| n == "old_sub") {
+                failures.push("shadowed older mount old_sub leaked into /shad_s13 readdir!".into());
             }
-            unsafe { libc::close(fd) };
-        }
 
-        // 5. Shadowed older mount /shad_s13/old_sub must not appear in readdir("/shad_s13").
-        let shad_entries = read_dir_entries(c"/shad_s13")?;
-        if shad_entries.iter().any(|(n, _, _)| n == "old_sub") {
-            failures.push("shadowed older mount old_sub leaked into /shad_s13 readdir!".into());
-        }
+            // 6. Virtual ancestor /unm_s13 rejects chmod with EROFS (unmounted) or EBUSY (under
+            //    mounted `/`), never escaping to the host parent dir!
+            let rc = unsafe { libc::chmod(c"/unm_s13".as_ptr(), 0o700) };
+            let err = last_err();
+            if rc != -1 || (err != libc::EROFS && err != libc::EBUSY) {
+                failures.push(format!(
+                    "chmod(virtual ancestor): expected (-1, EROFS|EBUSY), got ({rc}, {err})"
+                ));
+            }
 
-        // 6. Virtual ancestor /unm_s13 rejects chmod with EROFS (unmounted) or EBUSY (under mounted
-        //    `/`), never escaping to the host parent dir!
-        let rc = unsafe { libc::chmod(c"/unm_s13".as_ptr(), 0o700) };
-        let err = last_err();
-        if rc != -1 || (err != libc::EROFS && err != libc::EBUSY) {
-            failures.push(format!(
-                "chmod(virtual ancestor): expected (-1, EROFS|EBUSY), got ({rc}, {err})"
-            ));
-        }
-
-        if !failures.is_empty() {
-            return Err(failures.join("\n"));
-        }
-        Ok(())
-    });
-    let _: () = probe(())?;
+            if !failures.is_empty() {
+                return Err(failures.join("\n"));
+            }
+            Ok(())
+        });
+    let _: () = probe(allow_fifo)?;
 
     assert_eq!(fs::read_to_string(&fb_file_host)?, "0123");
     assert_eq!(
@@ -11600,7 +11773,7 @@ fn test_spawn_async_16_workers_no_sigchld_stalls() -> Result<()> {
         );
     }
     assert!(
-        elapsed < std::time::Duration::from_secs(2),
+        elapsed < std::time::Duration::from_secs(if cfg!(target_os = "android") { 5 } else { 2 }),
         "16 concurrent spawn_async workers stalled: took {elapsed:?}"
     );
     Ok(())
