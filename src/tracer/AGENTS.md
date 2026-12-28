@@ -57,7 +57,7 @@ tracer/
 | Fix bootstrap hang | `bootstrap.rs` | Check sync pipe, seize options, execve stop. |
 | Add readdir support | `vfs/readdir.rs` | Shared open-file-description handles (`ReaddirSessionHandle = Shared<Option<ReaddirSession>>`) stored per FD in `FdTable::dir_sessions` (cloned across `dup*`/`F_DUPFD*`/`fork()` for POSIX shared offset/seek semantics, freed on close/exec prune), with LRU inode remapping, full `DT_*` type mapping, deterministic entry sorting, real `.`/`..` and unified `virtual_dir_inode` across `stat`/`fstat`/`statx`/`readdir`, and `lseek` virtualization (`rewinddir`/`seekdir`/`telldir`/pre-read & past-EOF seeks). `getdents`/`getdents64` preserve kernel errors (e.g., `ENOTDIR`) on non-synthetic FDs. |
 | Fix magic link / proc fd exec | `handle/proc_fd.rs` | Tiered strategy: AT_EMPTY_PATH → pidfd_getfd → readlink. See `doc/Magic Link.md`. |
-| Fix Android ptrace | `ptrace_ext.rs`, `thread.rs` | Ghost stack injection at `sp - 1024`. |
+| Fix scratch data injection | `memory/scratch.rs`, `thread.rs` | `TracerScratchArea` via injected `mmap` (never inject on tracee stack `sp - 1024`). |
 
 ## Handler Architecture
 
@@ -74,6 +74,10 @@ tracer/
 3. Never operate on paths blindly — always resolve via VFS mount stack.
 4. Mount ordering matters: args processed sequentially. `-m /:/path` shadows everything before it.
 5. Both seccomp-on and seccomp-off modes attach via `PTRACE_SEIZE` (gating only `PTRACE_O_TRACESECCOMP` and the BPF filter on `seccomp`), so newly cloned children stop with `PTRACE_EVENT_STOP(SIGTRAP)` rather than `SIGSTOP`, and real guest `SIGSTOP`/`SIGTSTP`/`SIGTTIN`/`SIGTTOU`/`SIGCONT`/`SIGTRAP`/`SIGSYS` signals are delivered faithfully.
+6. **Seccomp-BPF entry path**: Syscalls are intercepted via `PTRACE_EVENT_SECCOMP` (when seccomp is enabled); entry handling occurs primarily in `handle_seccomp_event_stop`.
+7. **`CurrentSyscall` discipline**: Store entry→exit state in `CurrentSyscall`, never shadow original register args (read `syscall.args` in exit handlers), and call `syscall.reset()` when the process image changes (e.g., `PTRACE_EVENT_EXEC`).
+8. **No stack injection**: Never write strings/data to the tracee stack (`sp - 1024`); allocate remote memory via `TracerScratchArea`.
+9. **Syscall suppression**: Block or mock syscalls via `syscall.suppress()` (rewrites syscall nr to `-1` / `Sysnr::suppressed` and injects the return value at exit).
 
 ## Ptrace Model
 

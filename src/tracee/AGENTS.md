@@ -38,7 +38,7 @@ tracee/
 
 - `SyscallResult = nix::Result<u64>` — use `nix` errors, not `anyhow`.
 - `into_syscall_result()` converts raw `u64` to `Result` (negative = errno).
-- Ghost stack injection: strings injected at `sp - 1024` to avoid Android's hardened allocator.
+- Never inject data onto the tracee's stack (`sp - 1024`); remote data injection uses `tracer`'s `mmap`-backed `TracerScratchArea`.
 - Architecture-specific code isolated in `arch/` modules.
 
 ## Critical Invariants

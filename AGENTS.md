@@ -61,6 +61,10 @@ The crate ships as both a library and a binary (`src/lib.rs` re-exports the modu
 ## Ptrace Invariants
 
 - **SEIZE mode** (not TRACEME). Options: `EXITKILL`, `TRACESYSGOOD`, `TRACEEXEC`, `TRACEFORK`, `TRACEVFORK`, `TRACECLONE`, `TRACEEXIT`, `TRACESECCOMP`.
+- **Seccomp-BPF driven**: Syscalls are intercepted via `PTRACE_EVENT_SECCOMP` (not pure `PTRACE_SYSCALL` stepping); entry handling occurs primarily in `handle_seccomp_event_stop`.
+- **`CurrentSyscall` state**: Pass entry→exit state via `CurrentSyscall` — do not shadow original register arguments into it (read `syscall.args` in exit handlers). Call `syscall.reset()` when the process image changes (e.g., `PTRACE_EVENT_EXEC`).
+- **Data injection**: Never inject strings/data onto the tracee's stack (`sp - 1024`); use `TracerScratchArea` (remote `mmap`-backed scratch memory).
+- **Syscall suppression**: To block or mock a syscall (e.g., `setuid`), use `syscall.suppress()` — it rewrites the syscall number to `-1` (`Sysnr::suppressed`) and injects the specified return value during the exit stop.
 - `PTRACE_LISTEN` must never be called with tracked signals (guard in `resume()`).
 - `ESRCH` on resume → silently ignore (process already exited).
 
@@ -129,6 +133,7 @@ Applies to the mirage crate and the gauntlet harness (`Command`/`Runner`/
 
 - Overlay stack: lower (RO) → upper (RW) → workdir. CoW on first write.
 - Never operate on paths blindly — always resolve via VFS mount stack.
+- Readdir: always return `EINVAL` if the user buffer is too small for a single entry (prevents infinite loops in standard tools).
 
 ## Workspace
 
