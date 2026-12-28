@@ -1,7 +1,7 @@
 # Guest Mount Virtualization Plan
 
 ## TODO List
-- [ ] **Phase 1: Dynamic VFS Mount Stack Mutations & MountStack Encapsulation** — Add MountStack, push_last, remove_last, and cache invalidation to VFS.
+- [x] **Phase 1: Dynamic VFS Mount Stack Mutations & MountStack Encapsulation** — Shipped in `src/tracer/vfs/mount.rs` via `plan/done/VFS_OVERLAY_REDESIGN.md`.
 - [ ] **Phase 2: `mount` Syscall Interception** — Parse `MS_BIND`, `proc`, `sysfs`, and `tmpfs` requests and mutate the stack.
 - [ ] **Phase 3: `umount2` Syscall Interception** — Resolve target and pop the corresponding `MountEntry`.
 - [ ] **Phase 4: Host Passthrough for Raw Mounts** — Implement target/source path translation and raw syscall passthrough for unsupported filesystems.

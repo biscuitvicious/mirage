@@ -8,7 +8,7 @@
 - [x] **Optimization 8**: Return symlink info from resolve — avoid re-stat in `resolve_impl`
 - [x] **Optimization 9**: Path resolution cache with modtime validation
 - [x] **Optimization 10**: Swap global allocator — `mimalloc` or `tikv-jemallocator` to address musl gap
-- [ ] **Optimization 4**: Add cwd to Gauntlet and pass it to mirage via `--workdir`, or default to the actual current directory back-resolved to a guest path
+- [x] **Optimization 4**: Add cwd to Gauntlet and pass it to mirage via `--workdir`, or default to the actual current directory back-resolved to a guest path — `Gauntlet::with_workdir`/`with_workdir_ref` and `vfs::resolve_guest_workdir` implemented.
 
 ---
 

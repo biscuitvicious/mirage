@@ -5,14 +5,10 @@ This document outlines the requirements and strategies for virtualizing the rema
 ## 1. Filesystem & VFS Extensions
 **Syscalls:** `futimens`, `sync`, `fsync`, `fdatasync`, `mount`, `umount`.
 
-*   **`futimens`:**
-    *   **Objective:** Enforce Read-Only (RO) mount constraints and handle virtual file descriptors.
-    *   **Implementation:** Look up the FD in `ProcessEnvironment.fd_paths`. 
-        *   If the path resides on a `ReadOnly` mount, return `EROFS`.
-        *   If the FD is in `synthetic_fds` (e.g., a virtual directory created for a missing ancestor), return `EBUSY` or `EINVAL`.
-*   **`mount` / `umount`:**
-    *   **Objective:** Prevent tracee escape and host filesystem modification.
-    *   **Implementation:** Suppress these syscalls and return `EPERM`. Mirage manages its own internal mount stack; the tracee should not be able to influence host-level mounts.
+*   **`futimens` — ✅ Implemented:**
+    *   Intercepted via `utimensat(fd, NULL)`. Looks up the FD in `ProcessEnvironment.fd_paths`, enforces RO mount (`EROFS`) and synthetic FD (`EBUSY`) checks, and triggers lower-FD CoW protection.
+*   **`mount` / `umount` — Suppression implemented; dynamic mounts open:**
+    *   Currently suppressed with `EPERM` to prevent host mount modification. See `plan/GUEST_MOUNT_VIRTUALIZATION.md` (Phases 2–4) for dynamic virtual mount-stack mutations.
 *   **`sync` / `fsync` / `fdatasync`:**
     *   **Objective:** Passthrough with monitoring.
     *   **Implementation:** Allow these to pass to the host kernel. They should be tracked in `ProgramStats` to measure I/O impact.
@@ -38,13 +34,10 @@ This document outlines the requirements and strategies for virtualizing the rema
 >
 > Depends on PID namespace foundation. Deferred indefinitely alongside it.
 
-## 5. Resource Constraints
+## 5. Resource Constraints — ✅ COMPLETED
 **Syscalls:** `prlimit64`, `getrlimit`, `setrlimit`.
 
-*   **Objective:** Mask host resource limits and prevent the tracee from exhausting host resources.
-*   **Implementation:**
-    *   **Read:** Suppress `getrlimit` and `prlimit` (read mode) to return virtual limits specified in the Mirage configuration.
-    *   **Write:** Mock `setrlimit` to return success (0) while optionally tracking the requested changes without actually applying them to the host process.
+*   **Status:** Fully implemented in `ProcessEnvironment` (reads return virtual limits; writes update virtual limits without altering host limits).
 
 ## 6. Memory & Heap
 **Syscalls:** `mmap`, `mprotect`, `munmap`, `brk`.
@@ -57,10 +50,7 @@ This document outlines the requirements and strategies for virtualizing the rema
 ## 7. Network Isolation (Low Priority)
 **Syscalls:** `socket`, `bind`, `connect`, `listen`, `accept`.
 
-*   **Objective:** Restrict network access to prevent port collisions and host network exposure.
-*   **Implementation:**
-    *   **Baseline:** Suppress and return `EAFNOSUPPORT` for non-local address families.
-    *   **Port Rewriting:** For `bind`, optionally rewrite privileged ports (0-1023) to high-numbered ports on the host.
+*   **Status:** `AF_UNIX` socket path virtualization (`bind`, `connect`, dgram, `SCM_RIGHTS`) is implemented. Non-local network isolation remains low priority / open.
 
 ---
 
@@ -74,4 +64,4 @@ This document outlines the requirements and strategies for virtualizing the rema
 | **VFS (futimens)** | FD Lookup + RO Check | Low | Medium | ✅ Implemented |
 | **Resources** | Limit Masking | Low | Medium | ✅ Implemented |
 | **Memory** | Passthrough + Collision Guard | Low | Low | 📋 Open |
-| **Network** | Suppression / Port Rewriting | High | Low | 📋 Open |
+| **Network** | `AF_UNIX` done; non-local isolation low priority | High | Low | 🚧 Partial |
