@@ -1,5 +1,6 @@
 #!/bin/bash
-# Android All-Device Test Runner — run the e2e suite against every connected
+# Android All-Device Test Runner — run the full workspace unit + e2e suite
+# (`--workspace --tests`, matching `scripts/check.sh`) against every connected
 # Android device of every supported architecture, in parallel.
 #
 # One cargo invocation per architecture; each invocation fans out to all
@@ -164,7 +165,7 @@ fi
 
 CARGO_ARGS=("$@")
 if [ "${#CARGO_ARGS[@]}" -eq 0 ]; then
-    CARGO_ARGS=(--test e2e_gauntlet)
+    CARGO_ARGS=(--workspace --tests)
 fi
 
 echo "==> Running e2e suite against: ${RUN[*]} (parallel)"

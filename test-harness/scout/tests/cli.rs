@@ -3,13 +3,15 @@ use std::{env, path::Path};
 use duct::cmd;
 
 fn scout(args: &[&str]) -> duct::Expression {
-    let bin = env::var("SCOUT_BIN_PATH").unwrap_or_else(|_| {
-        if Path::new("./scout").exists() {
-            "./scout".to_string()
-        } else {
-            env!("CARGO_BIN_EXE_scout").to_string()
-        }
-    });
+    let bin = env::var("SCOUT_BIN_PATH")
+        .or_else(|_| env::var("MIRAGE_SCOUT_PATH"))
+        .unwrap_or_else(|_| {
+            if Path::new("./scout").exists() {
+                "./scout".to_string()
+            } else {
+                env!("CARGO_BIN_EXE_scout").to_string()
+            }
+        });
     cmd(bin, args)
 }
 

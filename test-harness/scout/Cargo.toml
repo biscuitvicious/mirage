@@ -9,7 +9,7 @@ anyhow = "1.0.105"
 clap = { version = "4.6.10", features = ["derive"] }
 shlex = "2.0.1"
 libc = "0.2.192"
-nix = { version = "0.32.0", features = ["fs", "uio", "process", "mount"] }
+nix = { version = "0.32.0", features = ["fs", "uio", "process", "mount", "user"] }
 mimalloc = { version = "3.7.3", optional = true }
 util = { path = "../../util" }
 unicat = { path = "../../unicat" }

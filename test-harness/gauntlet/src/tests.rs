@@ -36,6 +36,12 @@ impl io::Write for SharedBuffer {
     }
 }
 
+fn test_alpine_tar_path() -> PathBuf {
+    env::var("MIRAGE_ALPINE_TAR_PATH")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from(alpine::ALPINE_TAR_PATH))
+}
+
 fn create_test_env() -> GauntletEnv {
     let tmp = env::temp_dir().join(format!("mirage-test-{}", std::process::id()));
     let _ = std::fs::create_dir_all(&tmp);
@@ -44,7 +50,7 @@ fn create_test_env() -> GauntletEnv {
         tmp_dir: tmp.clone(),
         mirage_cmd_path: "/usr/bin/echo".into(),
         scout: Scout::new("/tmp/scout"),
-        alpine: Alpine::new(alpine::ALPINE_TAR_PATH, &tmp),
+        alpine: Alpine::new(test_alpine_tar_path(), &tmp),
         source_filename: "test".to_string(),
         created_datetime: "test".to_string(),
         stats_registry: Arc::new(Mutex::new(Vec::new())),
@@ -508,7 +514,7 @@ fn test_clean_old_temp_dirs_preserves_freshly_extracted_alpine_root() {
         tmp_dir: tmp.path().to_path_buf(),
         mirage_cmd_path: "/usr/bin/echo".into(),
         scout: Scout::new("/tmp/scout"),
-        alpine: Alpine::new(alpine::ALPINE_TAR_PATH, tmp.path()),
+        alpine: Alpine::new(test_alpine_tar_path(), tmp.path()),
         source_filename: "test".to_string(),
         created_datetime: "test".to_string(),
         stats_registry: Arc::new(Mutex::new(Vec::new())),
@@ -535,7 +541,7 @@ fn test_clean_old_temp_dirs_respects_live_pid_and_reaps_stale_dirs() {
         tmp_dir: tmp.path().to_path_buf(),
         mirage_cmd_path: "/usr/bin/echo".into(),
         scout: Scout::new("/tmp/scout"),
-        alpine: Alpine::new(alpine::ALPINE_TAR_PATH, tmp.path()),
+        alpine: Alpine::new(test_alpine_tar_path(), tmp.path()),
         source_filename: "test".to_string(),
         created_datetime: "test".to_string(),
         stats_registry: Arc::new(Mutex::new(Vec::new())),
