@@ -5,7 +5,7 @@ edition = "2024"
 publish = false
 
 [dependencies]
-nix = { version = "0.31.3", features = ["ptrace", "uio", "user", "process", "signal", "fs"] }
+nix = { version = "0.32.0", features = ["ptrace", "uio", "user", "process", "signal", "fs"] }
 libc = "0.2"
 regex = "1.13"
 anyhow = "1.0"

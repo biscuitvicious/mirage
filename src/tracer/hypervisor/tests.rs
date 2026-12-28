@@ -18,7 +18,8 @@ async fn test_async_fd_borrowed() {
     let read = unsafe { OwnedFd::from_raw_fd(fds[0]) };
     let write = unsafe { OwnedFd::from_raw_fd(fds[1]) };
 
-    let async_read = AsyncFd::new(read.as_fd()).expect("AsyncFd::new failed");
+    // SAFETY: `read` stays open and outlives `async_read`.
+    let async_read = unsafe { AsyncFd::register(read.as_fd()) }.expect("AsyncFd::register failed");
     let byte = [42u8];
     assert_eq!(
         unsafe { libc::write(write.as_raw_fd(), byte.as_ptr() as *const _, 1) },

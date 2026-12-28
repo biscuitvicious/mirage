@@ -490,12 +490,14 @@ impl Hypervisor {
         let async_wake = self
             .wake_read
             .as_ref()
-            .map(|f| AsyncFd::new(RawFdWrapper(f.as_raw_fd())))
+            // SAFETY: `self.wake_read` stays open for the lifetime of this await.
+            .map(|f| unsafe { AsyncFd::register(RawFdWrapper(f.as_raw_fd())) })
             .transpose()?;
         let async_ctrl = if !self.ctrl_closed {
             self.ctrl_wake
                 .as_ref()
-                .map(|f| AsyncFd::new(RawFdWrapper(f.as_raw_fd())))
+                // SAFETY: `self.ctrl_wake` stays open for the lifetime of this await.
+                .map(|f| unsafe { AsyncFd::register(RawFdWrapper(f.as_raw_fd())) })
                 .transpose()?
         } else {
             None
@@ -503,7 +505,8 @@ impl Hypervisor {
 
         let mut pipe_asyncs = Vec::with_capacity(self.pipes.len());
         for &fd in self.pipes.keys() {
-            if let Ok(afd) = AsyncFd::new(RawFdWrapper(fd)) {
+            // SAFETY: Each fd in `self.pipes` is owned by `self` and stays open for this await.
+            if let Ok(afd) = unsafe { AsyncFd::register(RawFdWrapper(fd)) } {
                 pipe_asyncs.push(afd);
             }
         }
@@ -543,12 +546,14 @@ impl Hypervisor {
         let async_wake = self
             .wake_read
             .as_ref()
-            .map(|f| AsyncFd::new(RawFdWrapper(f.as_raw_fd())))
+            // SAFETY: `self.wake_read` remains open for the entire reactor loop.
+            .map(|f| unsafe { AsyncFd::register(RawFdWrapper(f.as_raw_fd())) })
             .transpose()?;
         let mut async_ctrl = if !self.ctrl_closed {
             self.ctrl_wake
                 .as_ref()
-                .map(|f| AsyncFd::new(RawFdWrapper(f.as_raw_fd())))
+                // SAFETY: `self.ctrl_wake` remains open even after `POLLHUP` until dropped.
+                .map(|f| unsafe { AsyncFd::register(RawFdWrapper(f.as_raw_fd())) })
                 .transpose()?
         } else {
             None
@@ -565,7 +570,9 @@ impl Hypervisor {
 
             let mut pipe_asyncs = Vec::with_capacity(self.pipes.len());
             for &fd in self.pipes.keys() {
-                if let Ok(afd) = AsyncFd::new(RawFdWrapper(fd)) {
+                // SAFETY: `self.pipes` entries are not closed until the next `self.pump`
+                // iteration, after `pipe_asyncs` is dropped.
+                if let Ok(afd) = unsafe { AsyncFd::register(RawFdWrapper(fd)) } {
                     pipe_asyncs.push(afd);
                 }
             }
