@@ -1669,6 +1669,7 @@ pub fn check_trampoline() -> bool {
         }
         unsafe { libc::_exit(1) };
     }
+    #[cfg(not(target_os = "android"))]
     if arg1 == Some(b"__mirage_guest_closure__".as_slice()) {
         // `std::process::Command` parity (same as the guest branch above):
         // reset SIGPIPE so a closure writing into a closed pipe dies of
@@ -1691,6 +1692,97 @@ pub fn check_trampoline() -> bool {
         unsafe { libc::_exit(1) };
     }
     false
+}
+
+/// On Android, Bionic's `linker64` holds `g_dl_mutex` while invoking
+/// `.init_array` constructors. Running `__mirage_guest_closure__` directly
+/// inside `.init_array` deadlocks any closure that joins a spawned thread
+/// which unwinds (panics) or calls `dl_iterate_phdr`/`dlopen`.
+///
+/// Interposing `__libc_init` lets us defer closure execution into the
+/// `slingshot` (`main`) callback, after `linker64` has released `g_dl_mutex`
+/// and Bionic has completed full libc initialization.
+#[cfg(target_os = "android")]
+mod android_closure_entry {
+    type SlingshotFn = unsafe extern "C" fn(
+        libc::c_int,
+        *mut *mut libc::c_char,
+        *mut *mut libc::c_char,
+    ) -> libc::c_int;
+
+    type LibcInitFn = unsafe extern "C" fn(
+        *mut libc::c_void,
+        Option<unsafe extern "C" fn()>,
+        SlingshotFn,
+        *const libc::c_void,
+    ) -> !;
+
+    unsafe extern "C" fn mirage_guest_closure_main(
+        argc: libc::c_int,
+        argv: *mut *mut libc::c_char,
+        _envp: *mut *mut libc::c_char,
+    ) -> libc::c_int {
+        // SAFETY: signal(2) with SIG_DFL; matches `std::process::Command` parity.
+        unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL) };
+        if argc >= 3 {
+            // SAFETY: kernel-provided argv with argc >= 3.
+            let arg2 = unsafe { *argv.add(2) };
+            if !arg2.is_null()
+                && let Some(payload_fd) = unsafe { std::ffi::CStr::from_ptr(arg2) }
+                    .to_str()
+                    .ok()
+                    .and_then(|s| s.parse::<i32>().ok())
+                && let Ok(payload) = crate::tracer::guest::ClosurePayload::read_from_fd(payload_fd)
+            {
+                // SAFETY: payload_fd was inherited specifically for this read.
+                unsafe { libc::close(payload_fd) };
+                crate::tracer::guest::dispatch_closure(payload);
+            }
+        }
+        // SAFETY: exits process immediately without unwinding.
+        unsafe { libc::_exit(1) };
+    }
+
+    /// SAFETY: Invoked by Bionic's `crtbegin_dynamic` before `main`. Must not
+    /// allocate, call into `std`, or panic before forwarding to the real
+    /// `__libc_init`.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn __libc_init(
+        raw_args: *mut libc::c_void,
+        onexit: Option<unsafe extern "C" fn()>,
+        slingshot: SlingshotFn,
+        structors: *const libc::c_void,
+    ) -> ! {
+        // SAFETY: Resolve Bionic's real `__libc_init` via RTLD_NEXT.
+        let sym = unsafe { libc::dlsym(libc::RTLD_NEXT, c"__libc_init".as_ptr()) };
+        if sym.is_null() {
+            unsafe { libc::_exit(127) };
+        }
+        // SAFETY: `sym` has the exact Bionic `__libc_init` ABI.
+        let real_libc_init: LibcInitFn = unsafe { std::mem::transmute(sym) };
+
+        let mut target = slingshot;
+        if !raw_args.is_null() {
+            // SAFETY: Linux initial stack layout: [argc, argv[0], argv[1], ...].
+            let argc = unsafe { *(raw_args as *const isize) };
+            if argc >= 3 {
+                let argv = unsafe { (raw_args as *const *const libc::c_char).add(1) };
+                let arg1 = unsafe { *argv.add(1) };
+                if !arg1.is_null()
+                    && unsafe { libc::strcmp(arg1, c"__mirage_guest_closure__".as_ptr()) } == 0
+                {
+                    target = mirage_guest_closure_main;
+                }
+            }
+        }
+
+        // SAFETY: Forward to Bionic's real `__libc_init` (never returns).
+        unsafe { real_libc_init(raw_args, onexit, target, structors) }
+    }
+
+    #[used]
+    #[allow(non_upper_case_globals)]
+    static MIRAGE_KEEP_LIBC_INIT: LibcInitFn = __libc_init;
 }
 
 #[used]
