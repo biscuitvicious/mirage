@@ -34,6 +34,8 @@ pub(super) struct CacheKey {
 struct FileStamp {
     dev: u64,
     ino: u64,
+    size: u64,
+    nlink: u64,
     ctime: i64,
     ctime_nsec: i64,
     mtime: i64,
@@ -46,6 +48,8 @@ impl FileStamp {
         Self {
             dev: meta.dev(),
             ino: meta.ino(),
+            size: meta.size(),
+            nlink: meta.nlink(),
             ctime: meta.ctime(),
             ctime_nsec: meta.ctime_nsec(),
             mtime: meta.mtime(),
@@ -104,6 +108,13 @@ impl ResolutionFingerprint {
     /// Records a path using already-obtained metadata, avoiding an extra stat.
     pub fn record_with_meta(&mut self, path: &Path, meta: &fs::Metadata) {
         self.insert_unique(path, Some(FileStamp::from_meta(meta)));
+    }
+
+    /// Records a path already known to be absent (negative stamp), catching
+    /// external file/marker creation even on coarse-tick filesystems where
+    /// the parent directory's `mtime`/`ctime` does not advance within the tick.
+    pub fn record_absent(&mut self, path: &Path) {
+        self.insert_unique(path, None);
     }
 
     /// Records `path` and, if `path` does not currently exist, walks up to the
@@ -219,5 +230,45 @@ impl ResolutionCache {
         self.epoch.fetch_add(1, Ordering::Relaxed);
         self.cache.borrow_mut().clear();
         self.results.borrow_mut().clear();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_record_absent_invalidates_even_when_parent_mtime_unchanged() {
+        let tmp = tempfile::tempdir().unwrap();
+        let target = tmp.path().join("created.txt");
+        let dir_meta_before = fs::symlink_metadata(tmp.path()).unwrap();
+
+        let mut fp = ResolutionFingerprint::new();
+        fp.record_with_meta(tmp.path(), &dir_meta_before);
+        fp.record_absent(&target);
+        assert!(fp.is_valid());
+
+        fs::write(&target, "hello").unwrap();
+        // Restore parent directory's mtime/atime to simulate coarse-tick FS
+        // where directory timestamps do not advance within the same tick.
+        let orig_times = [
+            libc::timespec {
+                tv_sec: dir_meta_before.atime(),
+                tv_nsec: dir_meta_before.atime_nsec(),
+            },
+            libc::timespec {
+                tv_sec: dir_meta_before.mtime(),
+                tv_nsec: dir_meta_before.mtime_nsec(),
+            },
+        ];
+        let dir_c = std::ffi::CString::new(tmp.path().to_str().unwrap()).unwrap();
+        unsafe {
+            libc::utimensat(libc::AT_FDCWD, dir_c.as_ptr(), orig_times.as_ptr(), 0);
+        }
+
+        assert!(
+            !fp.is_valid(),
+            "negative stamp must invalidate fingerprint when file appears"
+        );
     }
 }

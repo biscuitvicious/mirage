@@ -1146,39 +1146,46 @@ pub(super) fn resolve_layer_stack(
             ctx.fingerprint.record_dir_chain(&current_upper_dir);
         }
 
-        if !current_upper_dir.as_os_str().is_empty()
-            && is_in_upper(&current_upper_dir, ctx)
-            && is_whiteout_present(&current_upper_dir, comp)
-        {
-            let wh = wh_path(&current_upper_dir, comp);
-            debug!(wh_path = %wh.display(), "Found whiteout");
+        if !current_upper_dir.as_os_str().is_empty() && is_in_upper(&current_upper_dir, ctx) {
+            if is_whiteout_present(&current_upper_dir, comp) {
+                let wh = wh_path(&current_upper_dir, comp);
+                debug!(wh_path = %wh.display(), "Found whiteout");
 
-            if is_last && op == Intent::Mkdir {
-                let target_path = current_upper_dir.join(&*host_comp);
-                // Do NOT pre-create the directory before the kernel `mkdir`
-                // syscall (which would fail EEXIST). Instead mark opaque and
-                // remove the whiteout ONLY after kernel `mkdir` succeeds.
-                ctx.post_mutations.push(PostSyscallMutation::MarkOpaque {
-                    dir: target_path.clone(),
-                });
-                ctx.post_mutations
-                    .push(PostSyscallMutation::RemoveWhiteout { path: wh });
-                is_resurrection = true;
-            } else if is_last && op == Intent::Create {
-                // Do NOT pre-create a 0-byte file before the kernel syscall
-                // (so `O_CREAT|O_EXCL`, `symlink`, `link`, `mknod`, `bind`
-                // succeed natively and preserve umask/mode). Remove whiteout
-                // ONLY after the creating syscall succeeds.
-                ctx.post_mutations
-                    .push(PostSyscallMutation::RemoveWhiteout { path: wh });
-                is_resurrection = true;
+                if is_last && op == Intent::Mkdir {
+                    let target_path = current_upper_dir.join(&*host_comp);
+                    // Do NOT pre-create the directory before the kernel `mkdir`
+                    // syscall (which would fail EEXIST). Instead mark opaque and
+                    // remove the whiteout ONLY after kernel `mkdir` succeeds.
+                    ctx.post_mutations.push(PostSyscallMutation::MarkOpaque {
+                        dir: target_path.clone(),
+                    });
+                    ctx.post_mutations
+                        .push(PostSyscallMutation::RemoveWhiteout { path: wh });
+                    is_resurrection = true;
+                } else if is_last && op == Intent::Create {
+                    // Do NOT pre-create a 0-byte file before the kernel syscall
+                    // (so `O_CREAT|O_EXCL`, `symlink`, `link`, `mknod`, `bind`
+                    // succeed natively and preserve umask/mode). Remove whiteout
+                    // ONLY after the creating syscall succeeds.
+                    ctx.post_mutations
+                        .push(PostSyscallMutation::RemoveWhiteout { path: wh });
+                    is_resurrection = true;
+                } else {
+                    debug!(
+                        wh_path = %wh.display(),
+                        "Lower layer blocked by whiteout"
+                    );
+
+                    return Err(io::Error::from(io::ErrorKind::NotFound));
+                }
             } else {
-                debug!(
-                    wh_path = %wh.display(),
-                    "Lower layer blocked by whiteout"
-                );
-
-                return Err(io::Error::from(io::ErrorKind::NotFound));
+                // Record negative stamps for the absent whiteout and opaque
+                // marker so creation inside the same coarse FS timestamp tick
+                // still invalidates the cached resolution.
+                ctx.fingerprint
+                    .record_absent(&wh_path(&current_upper_dir, comp));
+                ctx.fingerprint
+                    .record_absent(&current_upper_dir.join(WH_WH_OPQ));
             }
         }
 
@@ -1284,6 +1291,11 @@ pub(super) fn resolve_layer_stack(
                 found_lower_path_meta = next_lower_meta;
             }
         } else if !next_lower.as_os_str().is_empty() {
+            if !next_upper.as_os_str().is_empty() {
+                // Negative stamp catches external upper creation within the
+                // same coarse FS timestamp tick.
+                ctx.fingerprint.record_absent(&next_upper);
+            }
             debug!(?next_lower, "Not in upper, using lower");
             if !is_last
                 && !next_lower_meta.as_ref().unwrap().is_dir()
@@ -1305,6 +1317,9 @@ pub(super) fn resolve_layer_stack(
                 final_file_type = next_lower_meta.as_ref().map(|m| m.file_type());
             }
         } else {
+            if !next_upper.as_os_str().is_empty() {
+                ctx.fingerprint.record_absent(&next_upper);
+            }
             // Not found in any physical layer.
             current_top = current_top.join(&*host_comp);
 
