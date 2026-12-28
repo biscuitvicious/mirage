@@ -1,6 +1,6 @@
 # Gauntlet Test Assets
 
-Alpine Linux minirootfs tarballs (`alpine-minirootfs-3.23.4-*.tar.gz`) are **not**
+Alpine Linux minirootfs tarballs (`alpine-minirootfs-3.25.1-*.tar.gz`) are **not**
 committed to git. They are fetched on demand from `dl-cdn.alpinelinux.org` and
 verified against pinned SHA-256 checksums:
 

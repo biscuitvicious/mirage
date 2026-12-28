@@ -7,30 +7,30 @@ use tempfile::TempDir;
 
 use crate::util::TarArchive;
 
-pub const ALPINE_VERSION: &str = "3.23.4";
-pub const ALPINE_BRANCH: &str = "v3.23";
+pub const ALPINE_VERSION: &str = "3.25.1";
+pub const ALPINE_BRANCH: &str = "v3.25";
 pub const ALPINE_SHA256_X86_64: &str =
-    "85498865362aa7ebececa0d725a2f2e4db7ac4e4b2850b8df21645afa0d03ee3";
+    "b1382140c8e6c1b83d2aa7a1e2f1ea96d049110e9e75f79ea64af63ec0fa5a53";
 pub const ALPINE_SHA256_AARCH64: &str =
-    "9250667a8affac8f1e98086392f80f43f086626701e9bce33398eb9b6c0bd64c";
+    "ec3045bc27d4fdb0a6f4405f7f8a71058477832225c03f853f062e949d442964";
 
 #[cfg(target_arch = "aarch64")]
 pub const ALPINE_TAR_PATH: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
-    "/assets/alpine-minirootfs-3.23.4-aarch64.tar.gz"
+    "/assets/alpine-minirootfs-3.25.1-aarch64.tar.gz"
 );
 
 #[cfg(target_arch = "x86_64")]
 pub const ALPINE_TAR_PATH: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
-    "/assets/alpine-minirootfs-3.23.4-x86_64.tar.gz"
+    "/assets/alpine-minirootfs-3.25.1-x86_64.tar.gz"
 );
 
 #[cfg(not(target_os = "android"))]
 fn pinned_alpine_source(path: &Path) -> Option<(&'static str, &'static str)> {
     match path.file_name()?.to_str()? {
-        "alpine-minirootfs-3.23.4-x86_64.tar.gz" => Some(("x86_64", ALPINE_SHA256_X86_64)),
-        "alpine-minirootfs-3.23.4-aarch64.tar.gz" => Some(("aarch64", ALPINE_SHA256_AARCH64)),
+        "alpine-minirootfs-3.25.1-x86_64.tar.gz" => Some(("x86_64", ALPINE_SHA256_X86_64)),
+        "alpine-minirootfs-3.25.1-aarch64.tar.gz" => Some(("aarch64", ALPINE_SHA256_AARCH64)),
         _ => None,
     }
 }
@@ -56,7 +56,7 @@ fn verify_sha256(path: &Path, expected: &str) -> Result<bool> {
 /// Ensures the Alpine minirootfs tarball exists locally.
 ///
 /// If `path` already exists, returns immediately with no network access. On
-/// non-Android hosts, pinned `3.23.4` tarballs are downloaded on demand to a
+/// non-Android hosts, pinned `3.25.1` tarballs are downloaded on demand to a
 /// sibling temp file, verified against their pinned SHA-256 digest, and moved
 /// atomically into place.
 pub fn ensure_alpine_tar(path: &Path) -> Result<()> {

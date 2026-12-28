@@ -757,9 +757,10 @@ impl Gauntlet {
 
         create_nested_file(
             Path::new("/etc/repositories"),
-            r#"https://dl-cdn.alpinelinux.org/alpine/v3.23/main
-https://dl-cdn.alpinelinux.org/alpine/v3.23/community
-"#,
+            &format!(
+                "https://dl-cdn.alpinelinux.org/alpine/{branch}/main\nhttps://dl-cdn.alpinelinux.org/alpine/{branch}/community\n",
+                branch = crate::alpine::ALPINE_BRANCH,
+            ),
         )?;
 
         Ok(())

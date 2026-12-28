@@ -52,8 +52,9 @@ macro_rules! define_gauntlet_env {
                     .unwrap_or_else(|_| {
                         let arch = ::std::env::consts::ARCH;
                         format!(
-                            "{}/test-harness/gauntlet/assets/alpine-minirootfs-3.23.4-{}.tar.gz",
+                            "{}/test-harness/gauntlet/assets/alpine-minirootfs-{}-{}.tar.gz",
                             base_dir.display(),
+                            ::gauntlet::alpine::ALPINE_VERSION,
                             arch
                         )
                     })
