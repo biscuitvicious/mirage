@@ -649,7 +649,7 @@ impl Command {
                 let stdout_raw_fd = session.take_stdout_write().into_raw_fd();
                 let stderr_raw_fd = session.take_stderr_write().into_raw_fd();
 
-                session.start_forwarding();
+                session.start_drain();
 
                 let mut mirage = mirage::Mirage::new()
                     .mounts(merged_mounts.clone())
@@ -907,6 +907,20 @@ fn echo_capture(stream_type: StreamType, data: &util::io::CaptureData) {
     let _ = sink.flush();
 }
 
+enum Forwarding {
+    Idle,
+    Streaming {
+        rx: Option<mpsc::Receiver<(StreamType, Vec<u8>)>>,
+        log_shutdown_tx: Option<PipeWriter>,
+        tee_out: thread::JoinHandle<anyhow::Result<SharedCapture>>,
+        tee_err: thread::JoinHandle<anyhow::Result<SharedCapture>>,
+        copy_log: Option<thread::JoinHandle<anyhow::Result<SharedCapture>>>,
+    },
+    QuietDrain {
+        drain_both: thread::JoinHandle<anyhow::Result<(SharedCapture, SharedCapture)>>,
+    },
+}
+
 struct CaptureSession {
     out_cap: SharedCapture,
     err_cap: SharedCapture,
@@ -920,12 +934,7 @@ struct CaptureSession {
     stderr_read: Option<PipeReader>,
     stderr_write: Option<PipeWriter>,
 
-    rx: Option<mpsc::Receiver<(StreamType, Vec<u8>)>>,
-    log_shutdown_tx: Option<PipeWriter>,
-
-    tee_out: Option<thread::JoinHandle<anyhow::Result<SharedCapture>>>,
-    tee_err: Option<thread::JoinHandle<anyhow::Result<SharedCapture>>>,
-    copy_log: Option<thread::JoinHandle<anyhow::Result<SharedCapture>>>,
+    forwarding: Forwarding,
 
     /// Echo `[bench]` stats lines from the log stream to the console.
     bench_echo: bool,
@@ -976,11 +985,7 @@ impl CaptureSession {
             stdout_write: Some(stdout_write),
             stderr_read: Some(stderr_read),
             stderr_write: Some(stderr_write),
-            rx: None,
-            log_shutdown_tx: None,
-            tee_out: None,
-            tee_err: None,
-            copy_log: None,
+            forwarding: Forwarding::Idle,
             bench_echo: false,
         }
     }
@@ -996,7 +1001,12 @@ impl CaptureSession {
     /// Close the shutdown pipe write end so the TCP log accept thread wakes
     /// immediately from `poll(2)` with `POLLHUP`.
     pub fn shutdown_log(&mut self) {
-        self.log_shutdown_tx.take();
+        if let Forwarding::Streaming {
+            log_shutdown_tx, ..
+        } = &mut self.forwarding
+        {
+            log_shutdown_tx.take();
+        }
     }
 
     pub fn take_stdout_write(&mut self) -> PipeWriter {
@@ -1011,6 +1021,20 @@ impl CaptureSession {
             .expect("stderr_write already taken")
     }
 
+    /// Drains stdout and stderr into capture buffers on a single `poll(2)`
+    /// thread without an `mpsc` channel (used by `Execution::Library`).
+    pub fn start_drain(&mut self) {
+        let stdout_read = self.stdout_read.take().expect("stdout_read already taken");
+        let stderr_read = self.stderr_read.take().expect("stderr_read already taken");
+        let drain_both = capture::drain_pair(
+            stdout_read,
+            self.out_cap.clone(),
+            stderr_read,
+            self.err_cap.clone(),
+        );
+        self.forwarding = Forwarding::QuietDrain { drain_both };
+    }
+
     pub fn start_forwarding(&mut self) {
         let (tx, rx) = mpsc::channel::<(StreamType, Vec<u8>)>();
 
@@ -1019,9 +1043,10 @@ impl CaptureSession {
 
         let tee_out = capture::tee(stdout_read, self.out_cap.clone(), &tx, StreamType::Stdout);
         let tee_err = capture::tee(stderr_read, self.err_cap.clone(), &tx, StreamType::Stderr);
+        let mut log_shutdown_tx = None;
         let copy_log = self.log_listener.take().map(|log_listener| {
             let (shutdown_rx, shutdown_tx) = pipe().expect("Should create log shutdown pipe");
-            self.log_shutdown_tx = Some(shutdown_tx);
+            log_shutdown_tx = Some(shutdown_tx);
             capture::forward_socket_with_tee(
                 log_listener,
                 self.log_cap.clone(),
@@ -1033,16 +1058,22 @@ impl CaptureSession {
         // Drop our own sender so the receiver closes when background threads exit
         drop(tx);
 
-        self.rx = Some(rx);
-        self.tee_out = Some(tee_out);
-        self.tee_err = Some(tee_err);
-        self.copy_log = copy_log;
+        self.forwarding = Forwarding::Streaming {
+            rx: Some(rx),
+            log_shutdown_tx,
+            tee_out,
+            tee_err,
+            copy_log,
+        };
     }
 
     /// Pumps output from the receiver channel until child exits or timeout
     /// occurs. Returns true if timed out.
     pub fn pump(&mut self, handle: &mut duct::Handle, timeout: Duration) -> bool {
-        let rx = self.rx.take().expect("forwarding not started");
+        let rx = match &mut self.forwarding {
+            Forwarding::Streaming { rx, .. } => rx.take().expect("forwarding already pumped"),
+            _ => panic!("forwarding not started"),
+        };
         let start = Instant::now();
         let mut timed_out = false;
 
@@ -1104,18 +1135,29 @@ impl CaptureSession {
         }
     }
 
-    pub fn finish(mut self, timed_out: bool) -> (CaptureData, CaptureData, CaptureData) {
-        if !timed_out {
-            if let Some(tee_out) = self.tee_out.take() {
+    pub fn finish(self, timed_out: bool) -> (CaptureData, CaptureData, CaptureData) {
+        match self.forwarding {
+            Forwarding::Idle => {}
+            Forwarding::Streaming {
+                tee_out,
+                tee_err,
+                copy_log,
+                ..
+            } if !timed_out => {
                 let _ = tee_out.join().expect("stdout tee thread panicked").unwrap();
-            }
-            if let Some(tee_err) = self.tee_err.take() {
                 let _ = tee_err.join().expect("stderr tee thread panicked").unwrap();
+                if let Some(copy_log) = copy_log {
+                    let _ = copy_log
+                        .join()
+                        .expect("log forward thread panicked")
+                        .unwrap();
+                }
             }
-            if let Some(copy_log) = self.copy_log.take() {
-                let _ = copy_log
+            Forwarding::Streaming { .. } => {}
+            Forwarding::QuietDrain { drain_both } => {
+                let _ = drain_both
                     .join()
-                    .expect("log forward thread panicked")
+                    .expect("pipe drain thread panicked")
                     .unwrap();
             }
         }
