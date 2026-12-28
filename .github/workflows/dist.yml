@@ -131,9 +131,6 @@ jobs:
                     - target: aarch64-linux-android
                       linker_env: CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER
                       ndk_linker: aarch64-linux-android34-clang
-                    - target: x86_64-linux-android
-                      linker_env: CARGO_TARGET_X86_64_LINUX_ANDROID_LINKER
-                      ndk_linker: x86_64-linux-android34-clang
 
         steps:
             - name: Checkout repository
@@ -166,9 +163,65 @@ jobs:
             - name: Build all workspace test targets
               run: cargo test --workspace --no-run --target ${{ matrix.target }}
 
+    android-test:
+        name: Test (x86_64-linux-android)
+        runs-on: ubuntu-latest
+        timeout-minutes: 35
+
+        steps:
+            - name: Checkout repository
+              uses: actions/checkout@v7
+              with:
+                  submodules: recursive
+
+            - name: Install system dependencies
+              run: |
+                  sudo apt-get update
+                  sudo apt-get install -y musl-tools clang gcc cmake mold
+
+            - name: Install pinned Rust toolchain
+              # Triggers rustup auto-install of channel/components/targets from rust-toolchain.toml.
+              run: rustup show active-toolchain && rustc --version
+
+            - name: Cache Cargo artifacts
+              uses: Swatinem/rust-cache@v2
+              with:
+                  key: android-x86_64-linux-android
+
+            - name: Set Android linker env
+              run: |
+                  echo "CARGO_TARGET_X86_64_LINUX_ANDROID_LINKER=$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/x86_64-linux-android34-clang" >> "$GITHUB_ENV"
+                  echo "$ANDROID_HOME/platform-tools" >> "$GITHUB_PATH"
+
+            - name: Fetch Alpine minirootfs
+              run: ./scripts/fetch-alpine.sh x86_64
+
+            - name: Build workspace, scout, and test targets
+              run: |
+                  cargo build --workspace --target x86_64-linux-android
+                  CARGO_TARGET_DIR="$PWD/target/scout-release" cargo build -p scout --bin scout --target x86_64-unknown-linux-musl --release
+                  cargo test --workspace --no-run --target x86_64-linux-android
+
+            - name: Enable KVM permissions
+              run: |
+                  echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+                  sudo udevadm control --reload-rules
+                  sudo udevadm trigger --name-match=kvm
+                  ls -la /dev/kvm
+
+            - name: Run Android emulator tests
+              uses: reactivecircus/android-emulator-runner@v2
+              with:
+                  api-level: 34
+                  target: aosp_atd
+                  arch: x86_64
+                  disable-animations: true
+                  emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -memory 4096 -cores 4
+                  script: cargo test --workspace --tests --no-fail-fast --target x86_64-linux-android -- --test-threads=4
+
     build:
         name: Build (${{ matrix.target }})
-        needs: [check, test, android-build]
+        needs: [check, test, android-build, android-test]
         # Avoid duplicate builds/uploads on same-repo PRs (already built on push).
         if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name != github.repository
         runs-on: ${{ matrix.os }}
