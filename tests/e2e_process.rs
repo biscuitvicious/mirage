@@ -10310,6 +10310,11 @@ fn test_lower_fd_cow_protection_unlinked_fd_and_fchown_ebadf(
         |xattr_supported: bool| -> GuestResult<(), String> {
             let mut failures = Vec::new();
             let last_err = || io::Error::last_os_error().raw_os_error().unwrap_or(0);
+            // Invoke raw `SYS_utimensat` for NULL-path calls because glibc's
+            // `utimensat(2)` wrapper may reject `pathname == NULL` in userspace
+            // with `EINVAL` before issuing the syscall (whereas the Linux kernel
+            // ABI and `futimens(3)` pass `NULL` through).
+            let sys_utimensat = mirage::registry::generated::Sysnr::utimensat.id() as libc::c_long;
 
             // 1. O_RDONLY lower FD: fchmod, utimensat(fd, NULL), fsetxattr, fgetxattr,
             //    fremovexattr.
@@ -10320,10 +10325,11 @@ fn test_lower_fd_cow_protection_unlinked_fd_and_fchown_ebadf(
 
             // Invalid flags on utimensat(fd, NULL, ...) -> EINVAL.
             let rc_bad_ut = unsafe {
-                libc::utimensat(
+                libc::syscall(
+                    sys_utimensat,
                     fd,
-                    std::ptr::null(),
-                    std::ptr::null(),
+                    std::ptr::null::<libc::c_char>(),
+                    std::ptr::null::<libc::timespec>(),
                     libc::AT_SYMLINK_NOFOLLOW,
                 )
             };
@@ -10348,7 +10354,16 @@ fn test_lower_fd_cow_protection_unlinked_fd_and_fchown_ebadf(
                     tv_nsec: 0,
                 },
             ];
-            if unsafe { libc::utimensat(fd, std::ptr::null(), target_ts.as_ptr(), 0) } != 0 {
+            if unsafe {
+                libc::syscall(
+                    sys_utimensat,
+                    fd,
+                    std::ptr::null::<libc::c_char>(),
+                    target_ts.as_ptr(),
+                    0,
+                )
+            } != 0
+            {
                 failures.push(format!(
                     "utimensat(lower_rd_fd, NULL) failed: {}",
                     last_err()
@@ -10431,8 +10446,15 @@ fn test_lower_fd_cow_protection_unlinked_fd_and_fchown_ebadf(
                         last_err()
                     ));
                 }
-                let rc3 =
-                    unsafe { libc::utimensat(opath_fd, std::ptr::null(), std::ptr::null(), 0) };
+                let rc3 = unsafe {
+                    libc::syscall(
+                        sys_utimensat,
+                        opath_fd,
+                        std::ptr::null::<libc::c_char>(),
+                        std::ptr::null::<libc::timespec>(),
+                        0,
+                    )
+                };
                 if rc3 != -1 || last_err() != libc::EBADF {
                     failures.push(format!(
                         "utimensat(O_PATH, NULL): expected EBADF, got ({rc3}, {})",
