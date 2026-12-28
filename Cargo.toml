@@ -62,3 +62,8 @@ opt-level = 2
 
 [profile.test.package.scout]
 opt-level = 2
+
+# Strip DWARF debuginfo from release binaries while retaining symbol names
+# for readable panic backtraces.
+[profile.release]
+strip = "debuginfo"

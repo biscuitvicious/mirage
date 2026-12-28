@@ -165,3 +165,111 @@ jobs:
 
             - name: Build all workspace test targets
               run: cargo test --workspace --no-run --target ${{ matrix.target }}
+
+    build:
+        name: Build (${{ matrix.target }})
+        needs: [check, test, android-build]
+        # Avoid duplicate builds/uploads on same-repo PRs (already built on push).
+        if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name != github.repository
+        runs-on: ${{ matrix.os }}
+        timeout-minutes: 25
+        strategy:
+            fail-fast: false
+            matrix:
+                include:
+                    - target: x86_64-unknown-linux-gnu
+                      os: ubuntu-latest
+                      android: false
+                    - target: x86_64-unknown-linux-musl
+                      os: ubuntu-latest
+                      android: false
+                    - target: aarch64-unknown-linux-gnu
+                      os: ubuntu-24.04-arm
+                      android: false
+                    - target: aarch64-unknown-linux-musl
+                      os: ubuntu-24.04-arm
+                      android: false
+                    - target: aarch64-linux-android
+                      os: ubuntu-latest
+                      android: true
+                      linker_env: CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER
+                      ndk_linker: aarch64-linux-android34-clang
+                    - target: x86_64-linux-android
+                      os: ubuntu-latest
+                      android: true
+                      linker_env: CARGO_TARGET_X86_64_LINUX_ANDROID_LINKER
+                      ndk_linker: x86_64-linux-android34-clang
+
+        steps:
+            - name: Checkout repository
+              uses: actions/checkout@v7
+              with:
+                  submodules: recursive
+
+            - name: Install system dependencies
+              run: |
+                  sudo apt-get update
+                  sudo apt-get install -y musl-tools clang gcc cmake mold
+
+            - name: Install pinned Rust toolchain
+              # Triggers rustup auto-install of channel/components/targets from rust-toolchain.toml.
+              run: rustup show active-toolchain && rustc --version
+
+            - name: Cache Cargo artifacts
+              uses: Swatinem/rust-cache@v2
+              with:
+                  key: release-${{ matrix.target }}
+
+            - name: Configure native ARM64 linkers
+              if: runner.arch == 'ARM64'
+              run: |
+                  echo "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=clang" >> "$GITHUB_ENV"
+                  echo "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS=-C link-arg=-fuse-ld=mold" >> "$GITHUB_ENV"
+                  echo "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=gcc" >> "$GITHUB_ENV"
+
+            - name: Set Android linker env
+              if: matrix.android
+              run: |
+                  echo "${{ matrix.linker_env }}=$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/${{ matrix.ndk_linker }}" >> "$GITHUB_ENV"
+
+            - name: Build release binary
+              run: cargo build --release --bin mirage --target ${{ matrix.target }}
+
+            - name: Stage binary artifact
+              run: |
+                  STAGE_DIR="stage-${{ matrix.target }}"
+                  mkdir -p "$STAGE_DIR"
+                  cp "target/${{ matrix.target }}/release/mirage" "$STAGE_DIR/mirage"
+                  chmod +x "$STAGE_DIR/mirage"
+                  (cd "$STAGE_DIR" && sha256sum mirage > mirage.sha256)
+                  ls -lh "$STAGE_DIR/mirage"
+
+            - name: Upload binary artifact
+              uses: actions/upload-artifact@v7
+              with:
+                  name: mirage-${{ matrix.target }}
+                  path: stage-${{ matrix.target }}/*
+                  if-no-files-found: error
+                  retention-days: 5
+
+    prune:
+        name: Prune Stale Artifacts
+        needs: [build]
+        if: github.event_name == 'push'
+        runs-on: ubuntu-latest
+        timeout-minutes: 5
+        permissions:
+            contents: read
+            actions: write
+
+        steps:
+            - name: Checkout repository
+              uses: actions/checkout@v7
+
+            - name: Prune stale artifacts
+              env:
+                  GH_TOKEN: ${{ github.token }}
+                  MAX_ARTIFACTS_MB: "250"
+                  MAX_BRANCH_ARTIFACTS_MB: "25"
+                  MAX_ARTIFACTS_DAYS: "5"
+              run: python3 .github/scripts/prune-artifacts.py
