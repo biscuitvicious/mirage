@@ -3061,7 +3061,7 @@ fn test_mknod_char_device_blocked(#[case] gauntlet: Gauntlet) -> Result<()> {
 
     runner
         .sh_ref("mknod /work/zero c 1 5")
-        .exit(1)
+        .err()
         .stderr(|e| e.matches("(?i)denied|permitted"));
 
     assert!(
@@ -3080,7 +3080,7 @@ fn test_mknod_block_device_blocked(#[case] gauntlet: Gauntlet) -> Result<()> {
 
     runner
         .sh_ref("mknod /work/sda b 8 0")
-        .exit(1)
+        .err()
         .stderr(|e| e.matches("(?i)denied|permitted"));
 
     assert!(
@@ -4798,7 +4798,7 @@ fn test_file_bind_stat_size(#[case] gauntlet: Gauntlet) -> Result<()> {
     Ok(())
 }
 
-/// A ReadOnly file bind rejects writes (EROFS → shell exit 1).
+/// A ReadOnly file bind rejects writes (EROFS).
 #[apply(gauntlet_test)]
 fn test_file_bind_read_only_write_fails(#[case] gauntlet: Gauntlet) -> Result<()> {
     let gauntlet = file_bind_gauntlet(
@@ -4807,7 +4807,11 @@ fn test_file_bind_read_only_write_fails(#[case] gauntlet: Gauntlet) -> Result<()
         "immutable\n",
         Some(AccessMode::ReadOnly),
     );
-    gauntlet.runner().sh_ref("echo x > /work/data.txt").exit(1);
+    gauntlet
+        .runner()
+        .sh_ref("echo x > /work/data.txt")
+        .err()
+        .stderr(|e| e.matches("(?i)read-only"));
     gauntlet
         .runner()
         .sh_ref("cat /work/data.txt")
