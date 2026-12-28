@@ -716,8 +716,11 @@ fn test_timeout_long_enough() {
 
 #[test]
 fn test_script_preserves_dollar_parens() {
-    let script = r#"echo "ABC123" >/tmp/next_id && ID=$(cat /tmp/next_id) && echo "got $ID""#;
-    let (code, out, _) = run(&["-s", script]);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("next_id");
+    let p = path.to_str().unwrap();
+    let script = format!(r#"echo "ABC123" >"{p}" && ID=$(cat "{p}") && echo "got $ID""#);
+    let (code, out, _) = run(&["-s", &script]);
     assert_eq!(code, 0);
     assert_eq!(out, "got ABC123\n");
 }

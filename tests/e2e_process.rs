@@ -4246,17 +4246,17 @@ fn test_af_unix_bind_connect_and_watchers(#[case] gauntlet: Gauntlet) -> Result<
         return Ok(());
     }
 
-    // Use short host tempdirs under /tmp so rewritten AF_UNIX host paths stay
+    // Use short host tempdirs (/tmp on Linux, /data/local/tmp on Android) so rewritten AF_UNIX host paths stay
     // well within Linux's 108-byte UNIX_PATH_MAX across every gauntlet case.
-    let rw_tmp = tempfile::tempdir_in("/tmp")?;
+    let rw_tmp = tempfile::tempdir()?;
     fs::create_dir(rw_tmp.path().join("sub"))?;
     std::os::unix::fs::symlink("/virt_sock/rw/srv.sock", rw_tmp.path().join("link.sock"))?;
     std::os::unix::fs::symlink("/virt_sock/rw/sub", rw_tmp.path().join("dir_link"))?;
 
-    let ro_tmp = tempfile::tempdir_in("/tmp")?;
+    let ro_tmp = tempfile::tempdir()?;
     fs::write(ro_tmp.path().join("ro.txt"), "r")?;
 
-    let ovl_tmp = tempfile::tempdir_in("/tmp")?;
+    let ovl_tmp = tempfile::tempdir()?;
     let ovl_lower = ovl_tmp.path().join("lo");
     let ovl_upper = ovl_tmp.path().join("up");
     let ovl_work = ovl_tmp.path().join("wk");
@@ -5860,7 +5860,7 @@ fn test_guest_efault_on_entry_syscalls_does_not_kill_guest(
         return Ok(());
     }
 
-    let ovl_tmp = tempfile::tempdir_in("/tmp")?;
+    let ovl_tmp = tempfile::tempdir()?;
     let ovl_lower = ovl_tmp.path().join("lo");
     let ovl_upper = ovl_tmp.path().join("up");
     let ovl_work = ovl_tmp.path().join("wk");
@@ -6085,11 +6085,11 @@ fn test_af_unix_dgram_send_recv_socknames_and_scm_rights(#[case] gauntlet: Gaunt
         return Ok(());
     }
 
-    let rw_tmp = tempfile::tempdir_in("/tmp")?;
+    let rw_tmp = tempfile::tempdir()?;
     if !host_allows_unix_bind(rw_tmp.path()) {
         return Ok(());
     }
-    let ovl_tmp = tempfile::tempdir_in("/tmp")?;
+    let ovl_tmp = tempfile::tempdir()?;
     let ovl_lower = ovl_tmp.path().join("lo");
     let ovl_upper = ovl_tmp.path().join("up");
     let ovl_work = ovl_tmp.path().join("wk");
