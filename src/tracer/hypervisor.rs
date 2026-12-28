@@ -195,6 +195,10 @@ pub struct Hypervisor {
     /// not be installed (the embedder set `SIG_IGN` or a custom handler) or
     /// all pool slots are busy — the legacy waitpid loop is used then.
     wake_read: Option<SigchldWakeup>,
+    /// True once `ensure_sigchld_wakeup()` has been attempted for this
+    /// hypervisor (so a non-replaceable embedder `SIGCHLD` disposition is only
+    /// checked once).
+    wake_tried: bool,
     /// Loop control queue (pipe watching), for multiplexed children.
     ctrl_queue: Option<CtrlQueue>,
     /// Read end of the control wakeup pipe, polled alongside the SIGCHLD wake
@@ -341,12 +345,14 @@ impl Hypervisor {
         // embedder already installed its own SIGCHLD handler (the legacy
         // waitpid loop is used then).
         let ctrl_closed = ctrl_wake.is_none();
+        let wake_tried = wake_read.is_some();
         Self {
             roots: root_states,
             root_index,
             root_by_stats,
             threads,
             wake_read,
+            wake_tried,
             ctrl_queue,
             ctrl_wake,
             ctrl_closed,
@@ -432,6 +438,7 @@ impl Hypervisor {
     pub fn enable_event_loop(&mut self) {
         if self.wake_read.is_none() {
             self.wake_read = ensure_sigchld_wakeup();
+            self.wake_tried = true;
         }
     }
 
@@ -446,6 +453,7 @@ impl Hypervisor {
         self.prepare()?;
         if self.wake_read.is_none() {
             self.wake_read = ensure_sigchld_wakeup();
+            self.wake_tried = true;
         }
         if self.wake_read.is_some() {
             if tokio::runtime::Handle::try_current().is_ok() {
@@ -1017,6 +1025,12 @@ impl Hypervisor {
                 return Err(nix::errno::Errno::ECHILD);
             }
 
+            // Drain BEFORE sweeping so any SIGCHLD arriving during or after
+            // the WNOHANG sweep leaves a fresh unread byte for poll(2).
+            if let Some(wake) = &self.wake_read {
+                wake.drain();
+            }
+
             let pids = self.collect_wait_pids();
             let mut dead_pids = Vec::new();
             for pid in pids {
@@ -1077,7 +1091,16 @@ impl Hypervisor {
             if self.threads.is_empty() {
                 return Err(nix::errno::Errno::ECHILD);
             }
-            std::thread::sleep(std::time::Duration::from_micros(200));
+            if self.wake_read.is_none() && !self.wake_tried {
+                self.wake_tried = true;
+                if let Some(wake) = ensure_sigchld_wakeup() {
+                    self.wake_read = Some(wake);
+                    // Re-sweep once now that SIGCHLD wakeup is armed so no stop
+                    // from before arming waits for the poll fallback timeout.
+                    continue;
+                }
+            }
+            wait_for_sigchld_or_backoff(self.wake_read.as_ref());
         }
     }
 
@@ -1519,6 +1542,28 @@ fn drain_fd(fd: RawFd) {
             continue;
         }
         break;
+    }
+}
+
+/// Wait for a `SIGCHLD` wakeup byte on `wake_read` (up to 50 ms fallback
+/// timeout) when available, or fall back to a 200 µs sleep when the embedder
+/// owns `SIGCHLD` (or all wakeup slots are in use).
+fn wait_for_sigchld_or_backoff(wake_read: Option<&SigchldWakeup>) {
+    if let Some(wake) = wake_read {
+        let mut pfd = libc::pollfd {
+            fd: wake.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        loop {
+            let rc = unsafe { libc::poll(&mut pfd, 1, 50) };
+            if rc < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            break;
+        }
+    } else {
+        std::thread::sleep(std::time::Duration::from_micros(200));
     }
 }
 

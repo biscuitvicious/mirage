@@ -51,6 +51,7 @@ async fn test_hypervisor_wait_wakeup_pipe() {
         root_by_stats: HashMap::new(),
         threads: HashMap::new(),
         wake_read: Some(SigchldWakeup::Owned(read)),
+        wake_tried: true,
         ctrl_queue: None,
         ctrl_wake: None,
         ctrl_closed: true,
@@ -79,6 +80,7 @@ async fn test_hypervisor_pump_async_completion() {
         root_by_stats: HashMap::new(),
         threads: HashMap::new(),
         wake_read: None,
+        wake_tried: false,
         ctrl_queue: None,
         ctrl_wake: None,
         ctrl_closed: true,
@@ -127,6 +129,7 @@ fn test_pump_drains_registered_and_queued_pipes_on_exit() {
         root_by_stats: HashMap::new(),
         threads: HashMap::new(),
         wake_read: None,
+        wake_tried: false,
         ctrl_queue: Some(ctrl_queue),
         ctrl_wake: Some(ctrl_wake),
         ctrl_closed: false,
@@ -182,6 +185,7 @@ fn test_drain_ctrl_clears_wake_and_absorbs_messages() {
         root_by_stats: HashMap::new(),
         threads: HashMap::new(),
         wake_read: None,
+        wake_tried: false,
         ctrl_queue: Some(ctrl_queue),
         ctrl_wake: Some(ctrl_wake),
         ctrl_closed: false,
@@ -234,6 +238,7 @@ fn test_hypervisor_drop_closes_ctrl_queue_and_flushes_pipes() {
         root_by_stats: HashMap::new(),
         threads: HashMap::new(),
         wake_read: None,
+        wake_tried: false,
         ctrl_queue: Some(ctrl_queue),
         ctrl_wake: Some(ctrl_wake),
         ctrl_closed: false,
@@ -446,6 +451,7 @@ fn test_wait_next_prunes_dead_echild_pids_without_livelock() {
         root_by_stats: HashMap::new(),
         threads,
         wake_read: None,
+        wake_tried: false,
         ctrl_queue: None,
         ctrl_wake: None,
         ctrl_closed: true,
@@ -510,4 +516,38 @@ fn test_classify_non_leader_echild_all_branches() {
     assert!(is_thread_execing(&thread));
     thread.work.current_syscall = Some(CurrentSyscall::new(execveat, [0; 6], dummy_state));
     assert!(is_thread_execing(&thread));
+}
+
+#[test]
+fn test_wait_for_sigchld_or_backoff_wakes_immediately_and_falls_back() {
+    let mut fds = [0; 2];
+    assert_eq!(
+        unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_NONBLOCK | libc::O_CLOEXEC) },
+        0
+    );
+    let read = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+    let write = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+    let wake = SigchldWakeup::Owned(read);
+
+    let byte = [1u8];
+    assert_eq!(
+        unsafe { libc::write(write.as_raw_fd(), byte.as_ptr() as *const _, 1) },
+        1
+    );
+
+    let start = Instant::now();
+    wait_for_sigchld_or_backoff(Some(&wake));
+    assert!(
+        start.elapsed() < std::time::Duration::from_millis(15),
+        "expected immediate SIGCHLD pipe wakeup, took {:?}",
+        start.elapsed()
+    );
+
+    let start = Instant::now();
+    wait_for_sigchld_or_backoff(None);
+    assert!(
+        start.elapsed() < std::time::Duration::from_millis(20),
+        "expected short fallback backoff, took {:?}",
+        start.elapsed()
+    );
 }
