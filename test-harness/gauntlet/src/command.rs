@@ -3,7 +3,7 @@ use std::{
     env,
     ffi::{OsStr, OsString},
     iter::chain,
-    net::{TcpListener, TcpStream},
+    net::TcpListener,
     os::unix::io::IntoRawFd,
     path::PathBuf,
     sync::mpsc,
@@ -591,8 +591,12 @@ impl Command {
             .cloned()
             .collect();
 
-        // Initialize output and log capture session
-        let mut session = CaptureSession::new(&self.run_file_base_path);
+        // Initialize output and log capture session (TCP log listener is only
+        // used by the binary backend; library mode runs in-process).
+        let mut session = CaptureSession::new(
+            &self.run_file_base_path,
+            self.execution == Execution::Binary,
+        );
         session.set_bench_echo(self.bench_echo);
         let env_vars = self.build_env_vars(session.log_port());
 
@@ -681,13 +685,6 @@ impl Command {
                     init_bench_tracing();
                 }
                 let exit_res = mirage.run_ref(&self.program, &self.args);
-
-                // Signal the log forward thread to stop: it blocks in
-                // listener.accept() and never exits on its own when the guest
-                // connects via TCP and then disconnects — it only exits on
-                // shutdown signal or when the accept loop drains. Without this
-                // signal, session.finish() deadlocks joining the copy_log thread.
-                session.shutdown_log();
 
                 // The pipe write-ends were consumed (closed) inside
                 // posix_spawn dispatch, so the tee threads will have seen EOF
@@ -826,7 +823,7 @@ impl Command {
         args
     }
 
-    fn build_env_vars(&self, log_port: u16) -> HashMap<OsString, OsString> {
+    fn build_env_vars(&self, log_port: Option<u16>) -> HashMap<OsString, OsString> {
         let mut env_vars = env::vars()
             .filter(|(k, v)| {
                 !v.trim().is_empty()
@@ -842,10 +839,12 @@ impl Command {
             .entry(OsStr::new(RUST_LOG).to_os_string())
             .or_insert_with(|| OsStr::new(DEFAULT_RUST_LOG).to_os_string());
 
-        env_vars.insert(
-            OsStr::new(MIRAGE_LOG_FILE).to_os_string(),
-            OsString::from(format!("tcp:127.0.0.1:{}", log_port)),
-        );
+        if let Some(log_port) = log_port {
+            env_vars.insert(
+                OsStr::new(MIRAGE_LOG_FILE).to_os_string(),
+                OsString::from(format!("tcp:127.0.0.1:{}", log_port)),
+            );
+        }
 
         env_vars
             .entry(OsStr::new(RUST_BACKTRACE).to_os_string())
@@ -914,7 +913,7 @@ struct CaptureSession {
     log_cap: SharedCapture,
 
     log_listener: Option<TcpListener>,
-    log_port: u16,
+    log_port: Option<u16>,
 
     stdout_read: Option<PipeReader>,
     stdout_write: Option<PipeWriter>,
@@ -922,7 +921,7 @@ struct CaptureSession {
     stderr_write: Option<PipeWriter>,
 
     rx: Option<mpsc::Receiver<(StreamType, Vec<u8>)>>,
-    log_shutdown_tx: Option<mpsc::Sender<()>>,
+    log_shutdown_tx: Option<PipeWriter>,
 
     tee_out: Option<thread::JoinHandle<anyhow::Result<SharedCapture>>>,
     tee_err: Option<thread::JoinHandle<anyhow::Result<SharedCapture>>>,
@@ -933,15 +932,20 @@ struct CaptureSession {
 }
 
 impl CaptureSession {
-    pub fn new(run_file_base_path: &std::path::Path) -> Self {
+    pub fn new(run_file_base_path: &std::path::Path, with_tcp_log: bool) -> Self {
         let out_path = run_file_base_path.with_added_extension("stdout");
         let err_path = run_file_base_path.with_added_extension("stderr");
         let log_path = run_file_base_path.with_added_extension("log");
 
-        let log_listener = TcpListener::bind("127.0.0.1:0")
-            .context("Failed to bind TCP log listener")
-            .unwrap();
-        let log_port = log_listener.local_addr().unwrap().port();
+        let (log_listener, log_port) = if with_tcp_log {
+            let listener = TcpListener::bind("127.0.0.1:0")
+                .context("Failed to bind TCP log listener")
+                .unwrap();
+            let port = listener.local_addr().unwrap().port();
+            (Some(listener), Some(port))
+        } else {
+            (None, None)
+        };
 
         let out_cap = TieredCapture::new(
             &out_path,
@@ -966,7 +970,7 @@ impl CaptureSession {
             out_cap: SharedCapture::new(out_cap),
             err_cap: SharedCapture::new(err_cap),
             log_cap: SharedCapture::new(log_cap),
-            log_listener: Some(log_listener),
+            log_listener,
             log_port,
             stdout_read: Some(stdout_read),
             stdout_write: Some(stdout_write),
@@ -985,22 +989,14 @@ impl CaptureSession {
         self.bench_echo = bench_echo;
     }
 
-    pub fn log_port(&self) -> u16 {
+    pub fn log_port(&self) -> Option<u16> {
         self.log_port
     }
 
-    /// Signal the log forward thread to stop waiting for a TCP connection.
-    /// Must be called in Library execution mode after `Mirage::run` returns,
-    /// because the log thread blocks on `listener.accept()` indefinitely and
-    /// only exits when either a connection drains or this shutdown signal
-    /// fires.
-    pub fn shutdown_log(&self) {
-        if let Some(tx) = &self.log_shutdown_tx {
-            let _ = tx.send(());
-        }
-        // Poke the listener with a dummy connection so the accept() call
-        // unblocks immediately even if the nonblocking poll hasn't fired yet.
-        let _ = std::net::TcpStream::connect(format!("127.0.0.1:{}", self.log_port));
+    /// Close the shutdown pipe write end so the TCP log accept thread wakes
+    /// immediately from `poll(2)` with `POLLHUP`.
+    pub fn shutdown_log(&mut self) {
+        self.log_shutdown_tx.take();
     }
 
     pub fn take_stdout_write(&mut self) -> PipeWriter {
@@ -1017,38 +1013,36 @@ impl CaptureSession {
 
     pub fn start_forwarding(&mut self) {
         let (tx, rx) = mpsc::channel::<(StreamType, Vec<u8>)>();
-        let (log_shutdown_tx, log_shutdown_rx) = mpsc::channel::<()>();
 
         let stdout_read = self.stdout_read.take().expect("stdout_read already taken");
         let stderr_read = self.stderr_read.take().expect("stderr_read already taken");
-        let log_listener = self
-            .log_listener
-            .take()
-            .expect("log_listener already taken");
 
         let tee_out = capture::tee(stdout_read, self.out_cap.clone(), &tx, StreamType::Stdout);
         let tee_err = capture::tee(stderr_read, self.err_cap.clone(), &tx, StreamType::Stderr);
-        let copy_log = capture::forward_socket_with_tee(
-            log_listener,
-            self.log_cap.clone(),
-            tx.clone(),
-            log_shutdown_rx,
-        );
+        let copy_log = self.log_listener.take().map(|log_listener| {
+            let (shutdown_rx, shutdown_tx) = pipe().expect("Should create log shutdown pipe");
+            self.log_shutdown_tx = Some(shutdown_tx);
+            capture::forward_socket_with_tee(
+                log_listener,
+                self.log_cap.clone(),
+                tx.clone(),
+                shutdown_rx,
+            )
+        });
 
         // Drop our own sender so the receiver closes when background threads exit
         drop(tx);
 
         self.rx = Some(rx);
-        self.log_shutdown_tx = Some(log_shutdown_tx);
         self.tee_out = Some(tee_out);
         self.tee_err = Some(tee_err);
-        self.copy_log = Some(copy_log);
+        self.copy_log = copy_log;
     }
 
     /// Pumps output from the receiver channel until child exits or timeout
     /// occurs. Returns true if timed out.
-    pub fn pump(&self, handle: &mut duct::Handle, timeout: Duration) -> bool {
-        let rx = self.rx.as_ref().expect("forwarding not started");
+    pub fn pump(&mut self, handle: &mut duct::Handle, timeout: Duration) -> bool {
+        let rx = self.rx.take().expect("forwarding not started");
         let start = Instant::now();
         let mut timed_out = false;
 
@@ -1063,6 +1057,7 @@ impl CaptureSession {
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => {
                     if handle.try_wait().ok().flatten().is_some() {
+                        self.shutdown_log();
                         while let Ok((stream_type, data)) =
                             rx.recv_timeout(Duration::from_millis(100))
                         {
@@ -1077,10 +1072,7 @@ impl CaptureSession {
 
         if timed_out {
             let _ = handle.kill();
-            if let Some(log_shutdown_tx) = &self.log_shutdown_tx {
-                let _ = log_shutdown_tx.send(());
-            }
-            let _ = TcpStream::connect(format!("127.0.0.1:{}", self.log_port));
+            self.shutdown_log();
 
             const KILL_WAIT_ATTEMPTS: u32 = 50;
             for _ in 0..KILL_WAIT_ATTEMPTS {
@@ -1146,7 +1138,7 @@ mod tests {
         let tmp = tempdir().unwrap();
         let run_base = tmp.path().join("run-001");
 
-        let mut session = CaptureSession::new(&run_base);
+        let mut session = CaptureSession::new(&run_base, true);
 
         let mut handle = cmd(
             "sh",
