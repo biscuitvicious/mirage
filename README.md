@@ -348,7 +348,7 @@ cargo test --workspace --target x86_64-unknown-linux-gnu
 cargo test test_cow_workflow -- --nocapture
 
 # Format and clippy checks
-cargo +nightly fmt --all -- --check
+cargo fmt --all -- --check
 cargo clippy --no-deps --target x86_64-unknown-linux-gnu -- -D warnings
 ```
 

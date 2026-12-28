@@ -5,7 +5,7 @@
 
 ## scripts/check.sh
 
-The main CI script. By default it runs nightly `rustfmt`, clippy on the host
+The main CI script. By default it runs `rustfmt`, clippy on the host
 plus a minimal cross-target lint matrix (`aarch64-linux-android` and
 `aarch64-unknown-linux-musl`, covering `aarch64`, `android`, `musl`, and
 `remote_exec="adb"`), and **unit and integration tests for the host target
@@ -21,7 +21,7 @@ fall back to clippy-only with an install tip).
 | Flag | Effect |
 |------|--------|
 | `--pre-commit` | Host unit + integration tests, probed non-host cross-targets, and Android device e2e (final sign-off) |
-| `--no-fmt` | Skip `cargo +nightly fmt` |
+| `--no-fmt` | Skip `cargo fmt` |
 | `--no-clippy` | Skip clippy (runs `cargo check` instead; `--fix` runs `cargo fix`) |
 | `--fix` | With `--no-clippy`, run `cargo fix` instead of `cargo check` |
 | `--no-build` / `--no-test` | Skip build + test phases (with `--pre-commit`, cross-targets are clippy-only) |

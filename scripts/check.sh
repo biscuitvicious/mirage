@@ -30,7 +30,7 @@ Usage: ./scripts/check.sh [OPTIONS]
 Options:
   --pre-commit         Full validation: host unit + integration tests, probed
                        non-host cross-targets, and Android device e2e (if NDK present)
-  --no-fmt             Skip cargo +nightly fmt
+  --no-fmt             Skip cargo fmt
   --no-clippy          Skip clippy (runs cargo check instead)
   --fix                With --no-clippy, run cargo fix instead of cargo check
   --fix-clippy         Accepted for compatibility (check-first auto-fix is default)
@@ -282,16 +282,6 @@ ensure_companion_musl_target() {
             ensure_rustup_target "${arch}-unknown-linux-musl"
             ;;
     esac
-}
-
-ensure_nightly_rustfmt() {
-    if ! command -v rustup >/dev/null 2>&1; then
-        return 0
-    fi
-    if ! rustup run nightly rustfmt --version >/dev/null 2>&1; then
-        echo "-----{ Installing +nightly component: rustfmt }-----"
-        rustup toolchain install nightly --component rustfmt
-    fi
 }
 
 # Resolve an executable Android NDK clang linker for the given arch (aarch64 | x86_64).
@@ -587,15 +577,10 @@ fi
 
 # 1. Format (apply directly in a single pass; unchanged files are left untouched)
 if [ "$fmt_mode" != "no" ]; then
-    ensure_nightly_rustfmt
     echo
-    echo "-----{ FORMAT: APPLY (NIGHTLY) }-----"
+    echo "-----{ FORMAT: APPLY }-----"
     t_start=$(date +%s%N)
-    if command -v rustup >/dev/null 2>&1; then
-        cargo +nightly fmt --all
-    else
-        cargo fmt --all
-    fi
+    cargo fmt --all
     t_end=$(date +%s%N)
     echo "-----{ FORMAT: ALL CLEAR ($(time_diff_sec "$t_start" "$t_end")s) }-----"
 fi

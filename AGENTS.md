@@ -183,7 +183,7 @@ See [DEV_WORKFLOW.md](DEV_WORKFLOW.md) for `scripts/check.sh` flags, manual test
 ./scripts/check.sh --pre-commit # thorough: + probed cross-targets + Android e2e
 cargo test test_cow_workflow -- --nocapture # single test
 
-cargo +nightly fmt --all -- --check
+cargo fmt --all -- --check
 ```
 
 ### Standard Development Workflow

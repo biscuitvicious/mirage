@@ -381,7 +381,7 @@ pub(crate) fn decode_envelope<R: GuestSerialize, E: GuestSerialize>(
 /// );
 /// let sum = add(1.0, 2.0)?;
 /// ```
-/// 
+///
 /// **Closure / `fn` item (typed handle)** — a single serialized payload in,
 /// the [`GuestEntrypoint`] handle out, carrying the mirage reference and the
 /// invoke/result/error types; `entry.run(payload)` (blocking) /
@@ -390,7 +390,7 @@ pub(crate) fn decode_envelope<R: GuestSerialize, E: GuestSerialize>(
 /// let double = register_guest_entrypoint!(&mirage, double_impl); // fn item
 /// let out = double.run(DoublePayload { value: 21 })?;
 /// ```
-/// 
+///
 /// The entrypoint is the guest's main: lazy statics, helper functions, and
 /// threads all work; it runs in a fresh exec of this binary. The error is
 /// typed (`GuestResult<R, E>`) — the embedder receives `GuestError::Entry(e)`.
