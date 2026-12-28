@@ -194,4 +194,4 @@ cargo fmt --all -- --check
 4. **Pre-commit verification gate**: Run `./scripts/check.sh --pre-commit` (zero warnings across all targets). Prefer not to mask or pipe validation script output into `head`/`tail`/etc. — the scripts are written to be low-output, high signal.
 5. **Sign-off**: Present the change summary and verification results, and pause for review before committing (never commit without explicit instruction).
 
-CI (`.github/workflows/dist.yml`): fmt + clippy across 6 targets; native tests on x86_64-gnu, x86_64-musl, aarch64-gnu, aarch64-musl; Android builds (`aarch64`/`x86_64`); stripped release binary artifacts uploaded for all 6 targets with tiered pruning (`25 MB`/branch, `250 MB` repo cap, `5d` retention).
+CI (`.github/workflows/dist.yml`): fmt + clippy across 6 targets; native tests on x86_64-gnu, x86_64-musl, aarch64-gnu, aarch64-musl; Android builds (`aarch64`/`x86_64`); stripped release binary artifacts uploaded for all 6 targets with tiered pruning (`25 MB`/branch, `250 MB` repo cap, `5d` retention); pushing to `release/*` auto-publishes a GitHub Release (`v<version>`) with standalone binaries, `.tar.gz` bundles, and `SHA256SUMS`.
