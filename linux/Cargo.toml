@@ -2,6 +2,9 @@
 name = "linux"
 version = "0.1.0"
 edition = "2024"
+license = "MIT"
+repository = "https://github.com/biscuitvicious/mirage"
+description = "Low-level Linux ptrace, syscall, and signal utilities for Mirage"
 publish = false
 
 [dependencies]

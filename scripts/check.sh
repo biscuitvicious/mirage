@@ -357,7 +357,7 @@ probe_target_plan() {
     command -v clang >/dev/null 2>&1 && has_clang=true
     command -v mold >/dev/null 2>&1 && has_mold=true
     command -v aarch64-linux-gnu-gcc >/dev/null 2>&1 && has_aarch64_gcc=true
-    command -v qemu-aarch64-static >/dev/null 2>&1 && has_qemu_aarch64=true
+    (command -v qemu-aarch64-static >/dev/null 2>&1 || command -v qemu-aarch64 >/dev/null 2>&1) && has_qemu_aarch64=true
 
     case "$target" in
         x86_64-unknown-linux-gnu | x86_64-unknown-linux-musl)
@@ -373,9 +373,9 @@ probe_target_plan() {
             if [ "$has_aarch64_gcc" = true ] && [ "$has_qemu_aarch64" = true ]; then
                 echo "test-unit|cross-build + QEMU unit tests|"
             elif [ "$has_aarch64_gcc" = true ]; then
-                echo "build-unit|cross-build only (missing qemu-aarch64-static)|Install QEMU user-mode emulation (qemu-aarch64-static) to run aarch64-unknown-linux-musl unit tests."
+                echo "build-unit|cross-build only (missing qemu-aarch64-static/qemu-aarch64)|Install QEMU user-mode emulation (qemu-aarch64-static or qemu-aarch64) to run aarch64-unknown-linux-musl unit tests."
             else
-                echo "clippy-lib|clippy-only (missing aarch64-linux-gnu-gcc)|Install an aarch64 Linux cross-compiler (aarch64-linux-gnu-gcc) and QEMU user-mode emulation (qemu-aarch64-static) to build and test aarch64-unknown-linux-musl."
+                echo "clippy-lib|clippy-only (missing aarch64-linux-gnu-gcc)|Install an aarch64 Linux cross-compiler (aarch64-linux-gnu-gcc) and QEMU user-mode emulation (qemu-aarch64-static or qemu-aarch64) to build and test aarch64-unknown-linux-musl."
             fi
             ;;
         aarch64-linux-android)

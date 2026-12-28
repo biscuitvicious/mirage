@@ -17,20 +17,13 @@ jobs:
 
         steps:
             - uses: actions/checkout@v6
-
-            - name: Set up QEMU
-              uses: docker/setup-qemu-action@v3
               with:
-                  # Ubuntu 24.04 ships QEMU 8.2 which has poor user-mode
-                  # emulation for fork() + waitpid() on aarch64. Use a
-                  # newer binfmt image with QEMU 9.2 for better syscall
-                  # coverage and stability.
-                  image: tonistiigi/binfmt:qemu-v9.2.0
+                  submodules: recursive
 
             - name: Install system dependencies
               run: |
                   sudo apt-get update
-                  sudo apt-get install -y musl-tools clang gcc-aarch64-linux-gnu cmake qemu-user-static mold
+                  sudo apt-get install -y musl-tools clang gcc-aarch64-linux-gnu cmake qemu-user mold
 
             - uses: dtolnay/rust-toolchain@stable
               with:
@@ -64,6 +57,9 @@ jobs:
                     --target x86_64-unknown-linux-musl \
                     --target aarch64-linux-android \
                     --target x86_64-linux-android
+
+            - name: Fetch Alpine minirootfs
+              run: ./scripts/fetch-alpine.sh x86_64
 
             - name: Test
               run: |

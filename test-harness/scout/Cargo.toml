@@ -2,6 +2,10 @@
 name = "scout"
 version = "0.1.0"
 edition = "2021"
+license = "MIT"
+repository = "https://github.com/biscuitvicious/mirage"
+description = "In-guest raw syscall probe binary for Mirage tests"
+publish = false
 
 [dependencies]
 tokio = { version = "1.55.1", features = ["full"] }

@@ -2,6 +2,12 @@
 name = "mirage"
 version = "0.1.0"
 edition = "2024"
+license = "MIT"
+readme = "README.md"
+repository = "https://github.com/biscuitvicious/mirage"
+description = "Rootless filesystem virtualization via ptrace and seccomp-bpf"
+keywords = ["ptrace", "seccomp", "vfs", "overlay", "android"]
+categories = ["os::linux-apis", "filesystem", "command-line-utilities"]
 
 [workspace]
 members = [".", "linux", "unicat", "util", "test-harness/gauntlet", "test-harness/scout"]
