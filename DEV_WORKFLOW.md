@@ -5,13 +5,16 @@
 
 ## scripts/check.sh
 
-The main CI script. By default it builds and runs **unit and integration tests
-for the host target only** (without passing `--target`, so Cargo shares
-`target/debug/` with manual `cargo` commands). Use `--unit-only` to skip
-integration tests during tight edit loops, and `--pre-commit` to add automatic
-cross-target verification based on the toolkits available on the build host
-(Android targets are only linked when the Android NDK linker is present;
-otherwise they fall back to clippy-only with an install tip).
+The main CI script. By default it runs nightly `rustfmt`, clippy on the host
+plus a minimal cross-target lint matrix (`aarch64-linux-android` and
+`aarch64-unknown-linux-musl`, covering `aarch64`, `android`, `musl`, and
+`remote_exec="adb"`), and **unit and integration tests for the host target
+only** (without passing `--target`, so Cargo shares `target/debug/` with manual
+`cargo` commands). Use `--unit-only` to skip integration tests during tight
+edit loops, and `--pre-commit` to add full cross-target verification across
+all 5 CI targets based on the toolkits available on the build host (Android
+targets are only linked when the Android NDK linker is present; otherwise they
+fall back to clippy-only with an install tip).
 
 ### Flags
 
@@ -32,7 +35,7 @@ otherwise they fall back to clippy-only with an install tip).
 ### Usage
 
 ```bash
-# Fast loop for active coding (host only, unit + integration tests)
+# Fast loop for active coding (fmt + host & aarch64-android/musl clippy + host unit & integration tests)
 ./scripts/check.sh
 
 # Unit tests only (tight edit loop)

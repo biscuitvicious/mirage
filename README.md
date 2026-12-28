@@ -328,7 +328,7 @@ Alpine minirootfs tarballs used by the Gauntlet E2E suite are fetched on demand 
 Common test commands:
 
 ```bash
-# Fast: host-only fmt + clippy + unit & integration tests (shares target/debug cache)
+# Fast: fmt + clippy (host + aarch64-android/musl) + host unit & integration tests (shares target/debug cache)
 ./scripts/check.sh
 
 # Thorough: + probed cross-targets + Android e2e (before commit)

@@ -35,6 +35,7 @@ fn pinned_alpine_source(path: &Path) -> Option<(&'static str, &'static str)> {
     }
 }
 
+#[cfg(any(not(target_os = "android"), test))]
 fn verify_sha256(path: &Path, expected: &str) -> Result<bool> {
     let out = std::process::Command::new("sha256sum")
         .arg(path)

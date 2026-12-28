@@ -147,6 +147,14 @@ CI_TARGETS=(
     x86_64-linux-android
 )
 
+# Minimal cross-target lint matrix run on the default fast path: covers
+# target_arch=aarch64, target_os=android, target_env=musl, and
+# remote_exec="adb" while reusing target dirs already kept for local builds.
+FAST_CROSS_CLIPPY_TARGETS=(
+    aarch64-linux-android
+    aarch64-unknown-linux-musl
+)
+
 # ── Resource shaping ────────────────────────────────────────────────────────
 
 reexec_low_priority() {
@@ -444,10 +452,13 @@ run_clippy_check_first() {
     local clippy_out=""
     if ! clippy_out=$("${clippy_cmd[@]}" 2>&1); then
         echo "-----{ CLIPPY: WARNINGS DETECTED, APPLYING FIXES }-----"
+        # Omit `-- -D warnings` during `--fix`: Cargo caps lints while fixing,
+        # and passing `-D warnings` here caches that downgraded artifact under
+        # the same fingerprint as the strict re-check below (making unfixable
+        # `dead_code` lints exit 0).
         cargo clippy --fix --allow-dirty --allow-staged --no-deps --workspace \
             "${scope_args[@]}" \
-            ${target_args[@]+"${target_args[@]}"} \
-            -- -D warnings 2>&1 \
+            ${target_args[@]+"${target_args[@]}"} 2>&1 \
             | grep -vE '^[[:space:]]*(Checking|Compiling|Finished)[[:space:]]' || true
         echo "-----{ CLIPPY: RE-CHECKING AFTER FIX }-----"
         "${clippy_cmd[@]}"
@@ -606,6 +617,39 @@ if [ "$TARGET_EXPLICIT" != true ] || [ -z "$TARGET" ]; then
     run_lint_phase false ""
     t_end=$(date +%s%N)
     echo "-----{ LINT: ALL CLEAR ($(time_diff_sec "$t_start" "$t_end")s) }-----"
+
+    # Fast-path cross-target lint (skipped under --pre-commit, which already
+    # lints all non-host CI_TARGETS in the cross-target verify phase below).
+    if [ "$pre_commit" != true ]; then
+        echo
+        echo "-----{ CROSS-LINT (FAST MATRIX) }-----"
+        t_start=$(date +%s%N)
+        for cross_target in "${FAST_CROSS_CLIPPY_TARGETS[@]}"; do
+            if [ "$cross_target" = "$HOST_TARGET" ]; then
+                continue
+            fi
+            IFS='|' read -r tier detail tip < <(probe_target_plan "$cross_target")
+            exclude_gauntlet=false
+            if [ "$tier" = "clippy-lib" ] || [ "$tier" = "build-lib" ]; then
+                exclude_gauntlet=true
+                add_tip "$tip"
+            else
+                ensure_companion_musl_target "$cross_target"
+            fi
+            step_start=$(date +%s%N)
+            ensure_rustup_target "$cross_target"
+            if [ "$exclude_gauntlet" = true ]; then
+                echo "  [$cross_target] linting (without gauntlet)..."
+            else
+                echo "  [$cross_target] linting..."
+            fi
+            run_lint_phase "$exclude_gauntlet" "$cross_target"
+            step_end=$(date +%s%N)
+            echo "  [$cross_target] ok ($(time_diff_sec "$step_start" "$step_end")s)"
+        done
+        t_end=$(date +%s%N)
+        echo "-----{ CROSS-LINT: ALL CLEAR ($(time_diff_sec "$t_start" "$t_end")s) }-----"
+    fi
 
     if [ "$no_build" != true ]; then
         echo
