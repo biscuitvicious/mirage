@@ -150,6 +150,7 @@ build_missing_binaries
 # ALPINE_ARCH is still needed below for the rootfs path.
 ALPINE_ARCH=$(echo "$TARGET" | cut -d'-' -f1)
 ALPINE_SRC="test-harness/gauntlet/assets/alpine-minirootfs-3.23.4-${ALPINE_ARCH}.tar.gz"
+"$WORKSPACE_ROOT/scripts/fetch-alpine.sh" "$ALPINE_ARCH"
 if [ ! -f "$ALPINE_SRC" ]; then
     echo "ERROR: alpine rootfs not found at $ALPINE_SRC"
     exit 1

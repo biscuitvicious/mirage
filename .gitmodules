@@ -1,4 +1,4 @@
 [submodule "unicat"]
 	path = unicat
-	url = git@github.com:biscuitvicious/unicat.git
+	url = https://github.com/biscuitvicious/unicat.git
 	branch = main

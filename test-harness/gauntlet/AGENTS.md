@@ -16,6 +16,7 @@
 | `Report` | `output.rs` | Post-execution: exit code, `Capture`, `Invocation`, merged mounts. |
 | `Capture` | `output.rs` | Groups `OutputInspector` for stdout, stderr, log. |
 | `Scout` | `scout.rs` | Embedded binary manager. Lazy-extracts scout to temp file. |
+| `Alpine` / `AlpineTar` | `alpine.rs` | Alpine minirootfs manager. Fetches pinned `3.23.4` tarballs on demand with SHA-256 verification (via `ensure_alpine_tar` / `scripts/fetch-alpine.sh`); tarballs are gitignored. |
 | `Mount` | `mount.rs` | Mount spec: bind, overlay, or identity. |
 | `TestError` | `error.rs` | Custom error wrapping `anyhow::Error` that intercepts early exits (via `?`) and marks the context as failed for preservation. |
 | `Result` | `error.rs` | Standard result type alias `Result<T, TestError>` used as the return type in test methods. |

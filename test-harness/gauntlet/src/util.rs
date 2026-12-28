@@ -86,6 +86,10 @@ impl TarArchive {
         }
     }
 
+    pub fn path(&self) -> &Path {
+        &self.tar_path
+    }
+
     pub fn extract(&self, target_dir: impl AsRef<Path>) -> Result<()> {
         let target_dir = target_dir.as_ref();
 

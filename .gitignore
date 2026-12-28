@@ -5,3 +5,5 @@ tests/tmp/
 session-*.json
 
 scripts/.android-connect
+test-harness/gauntlet/assets/*.tar.gz
+test-harness/gauntlet/assets/*.tmp.*
