@@ -88,11 +88,18 @@ pub struct TestCaptureStats {
 }
 
 impl GauntletEnv {
-    /// Cleans up any temp directories in `tmp_dir` that are older than a week.
+    /// Cleans up any temp directories in `tmp_dir` that are older than a week,
+    /// skipping `alpine-<pid>-*` rootfs directories owned by a live process
+    /// (in addition to `TarArchive::extract` passing `-m` so extracted
+    /// directories keep current mtimes and concurrent test binaries never
+    /// delete an active Alpine rootfs).
     pub fn clean_old_temp_dirs(&self) {
         let max_life = Duration::from_hours(24) * 7; // one week
         if let Ok(entries) = read_dir(&self.tmp_dir) {
             for entry in entries.flatten() {
+                if Self::is_live_alpine_dir(&entry.file_name()) {
+                    continue;
+                }
                 if let Ok(meta) = entry.metadata()
                     && meta.is_dir()
                     && let Ok(modified) = meta.modified()
@@ -103,6 +110,22 @@ impl GauntletEnv {
                     let _ = remove_dir_all(entry.path());
                 }
             }
+        }
+    }
+
+    fn is_live_alpine_dir(name: &OsStr) -> bool {
+        let Some(pid) = name
+            .to_str()
+            .and_then(|s| s.strip_prefix("alpine-"))
+            .and_then(|s| s.split('-').next())
+            .and_then(|s| s.parse::<libc::pid_t>().ok())
+            .filter(|&pid| pid > 0)
+        else {
+            return false;
+        };
+        unsafe {
+            libc::kill(pid, 0) == 0
+                || io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
         }
     }
 

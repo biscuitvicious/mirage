@@ -5,24 +5,26 @@
 
 ## scripts/check.sh
 
-The main CI script. By default it builds and runs **unit tests for the host
-target only** (without passing `--target`, so Cargo shares `target/debug/` with
-manual `cargo` commands). Use `--pre-commit` for full host integration tests
-plus automatic cross-target verification based on the toolkits available on the
-build host (Android targets are only linked when the Android NDK linker is
-present; otherwise they fall back to clippy-only with an install tip).
+The main CI script. By default it builds and runs **unit and integration tests
+for the host target only** (without passing `--target`, so Cargo shares
+`target/debug/` with manual `cargo` commands). Use `--unit-only` to skip
+integration tests during tight edit loops, and `--pre-commit` to add automatic
+cross-target verification based on the toolkits available on the build host
+(Android targets are only linked when the Android NDK linker is present;
+otherwise they fall back to clippy-only with an install tip).
 
 ### Flags
 
 | Flag | Effect |
 |------|--------|
-| `--pre-commit` | Full host unit + integration tests, probed non-host cross-targets, and Android device e2e (final sign-off) |
+| `--pre-commit` | Host unit + integration tests, probed non-host cross-targets, and Android device e2e (final sign-off) |
 | `--no-fmt` | Skip `cargo +nightly fmt` |
 | `--no-clippy` | Skip clippy (runs `cargo check` instead; `--fix` runs `cargo fix`) |
 | `--fix` | With `--no-clippy`, run `cargo fix` instead of `cargo check` |
 | `--no-build` / `--no-test` | Skip build + test phases (with `--pre-commit`, cross-targets are clippy-only) |
+| `--unit-only` | Run unit tests only (`--lib --bins`), skipping integration tests |
 | `--gauntlet` | Run unit tests + `e2e_gauntlet` on the primary target |
-| `--integration-test` | Run full unit + integration tests (`--tests`) on the primary target |
+| `--integration-test` | Accepted for compatibility (host integration tests run by default) |
 | `--benchmark-test` | Run ignored benchmarks (`e2e_bench`) |
 | `--target <triple>` | Explicitly pass `--target <triple>` and verify only that target (also `TARGET` / `MIRAGE_TARGET`) |
 | `--jobs <n\|auto\|all>` | Override `CARGO_BUILD_JOBS` (default: `auto` = 3/4 cores; also `MIRAGE_JOBS`) |
@@ -30,13 +32,16 @@ present; otherwise they fall back to clippy-only with an install tip).
 ### Usage
 
 ```bash
-# Fast loop for active coding (host only, unit tests only)
+# Fast loop for active coding (host only, unit + integration tests)
 ./scripts/check.sh
+
+# Unit tests only (tight edit loop)
+./scripts/check.sh --unit-only
 
 # Host unit tests + e2e_gauntlet
 ./scripts/check.sh --gauntlet
 
-# Thorough pass before commit (host full suite + probed cross-targets)
+# Thorough pass before commit (+ probed cross-targets & Android e2e)
 ./scripts/check.sh --pre-commit
 
 # Lint/format only

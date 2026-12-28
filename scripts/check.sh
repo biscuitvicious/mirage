@@ -12,6 +12,7 @@ fmt_mode=apply
 clippy_mode=apply
 fix_mode=false
 no_build=false
+unit_only=false
 gauntlet_test=false
 integration_test=false
 benchmark_test=false
@@ -35,8 +36,9 @@ Options:
   --fix-clippy         Accepted for compatibility (check-first auto-fix is default)
   --no-build           Skip build and test phases (alias: --no-test)
   --no-test            Skip build and test phases (alias: --no-build)
+  --unit-only          Run unit tests only (--lib --bins), skipping integration tests
   --gauntlet           Run unit tests + e2e_gauntlet on the primary target
-  --integration-test   Run unit + integration tests (--tests) on the primary target
+  --integration-test   Accepted for compatibility (host integration tests run by default)
   --benchmark-test     Run ignored benchmark suite (e2e_bench)
   --target <triple>    Explicitly pass --target <triple> and verify only that target
   --jobs <n|auto|all>  Override CARGO_BUILD_JOBS (default: auto = 3/4 cores)
@@ -71,6 +73,10 @@ while [[ $# -gt 0 ]]; do
             ;;
         --no-build | --no-test)
             no_build=true
+            shift
+            ;;
+        --unit-only)
+            unit_only=true
             shift
             ;;
         --gauntlet)
@@ -489,12 +495,12 @@ run_host_tests() {
         cargo test --workspace --test e2e_bench \
             ${target_args[@]+"${target_args[@]}"} \
             -- --ignored --no-capture
-    elif [ "$integration_test" = true ] || [ "$pre_commit" = true ]; then
-        echo "-----{ BUILD TESTS: UNIT + INTEGRATION (--no-run) }-----"
-        cargo test --quiet --workspace --no-run --all-targets \
+    elif [ "$unit_only" = true ]; then
+        echo "-----{ BUILD TESTS: UNIT (--no-run) }-----"
+        cargo test --quiet --workspace --no-run --lib --bins \
             ${target_args[@]+"${target_args[@]}"}
-        echo "-----{ TEST: UNIT + INTEGRATION (WARM) }-----"
-        cargo test --quiet --workspace --tests \
+        echo "-----{ TEST: UNIT (WARM) }-----"
+        cargo test --quiet --workspace --lib --bins \
             ${target_args[@]+"${target_args[@]}"}
     elif [ "$gauntlet_test" = true ]; then
         echo "-----{ BUILD TESTS: UNIT + GAUNTLET (--no-run) }-----"
@@ -507,11 +513,11 @@ run_host_tests() {
         cargo test --quiet --workspace --test e2e_gauntlet \
             ${target_args[@]+"${target_args[@]}"}
     else
-        echo "-----{ BUILD TESTS: UNIT (--no-run) }-----"
-        cargo test --quiet --workspace --no-run --lib --bins \
+        echo "-----{ BUILD TESTS: UNIT + INTEGRATION (--no-run) }-----"
+        cargo test --quiet --workspace --no-run --all-targets \
             ${target_args[@]+"${target_args[@]}"}
-        echo "-----{ TEST: UNIT (WARM) }-----"
-        cargo test --quiet --workspace --lib --bins \
+        echo "-----{ TEST: UNIT + INTEGRATION (WARM) }-----"
+        cargo test --quiet --workspace --tests \
             ${target_args[@]+"${target_args[@]}"}
     fi
 }
@@ -744,5 +750,5 @@ echo "-----{ DONE: ALL CLEAR! ($(time_diff_sec "$total_start" "$total_end")s) }-
 
 if [ "$pre_commit" != true ]; then
     echo
-    echo "Tip: Run with --pre-commit to exercise host integration tests and probed cross-targets."
+    echo "Tip: Run with --pre-commit to also verify probed cross-targets and Android e2e."
 fi

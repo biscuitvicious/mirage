@@ -90,7 +90,9 @@ impl TarArchive {
         let target_dir = target_dir.as_ref();
 
         let mut cmd = Command::new("tar");
-        cmd.arg("-x");
+        // `-m` avoids restoring old archive mtimes (e.g. a `./` root entry)
+        // so `clean_old_temp_dirs()` never reaps a freshly extracted rootfs.
+        cmd.arg("-x").arg("-m");
 
         let decompress = match self.tar_path.extension() {
             Some(ext) if ext == "gz" => "-z",

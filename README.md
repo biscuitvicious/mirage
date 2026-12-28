@@ -289,10 +289,10 @@ Linker configuration is in `.cargo/config.toml`.
 ## Testing
 
 ```bash
-# Fast: host-only fmt + clippy + unit tests (shares target/debug cache)
+# Fast: host-only fmt + clippy + unit & integration tests (shares target/debug cache)
 ./scripts/check.sh
 
-# Thorough: + host integration tests + probed cross-targets (before commit)
+# Thorough: + probed cross-targets + Android e2e (before commit)
 ./scripts/check.sh --pre-commit
 
 # Android e2e against every connected device, all architectures in parallel

@@ -499,3 +499,83 @@ LOG: <20/50 lines shown> (see: log):
     .to_string();
     assert_eq!(output, expected);
 }
+
+#[test]
+fn test_clean_old_temp_dirs_preserves_freshly_extracted_alpine_root() {
+    let tmp = tempfile::tempdir().unwrap();
+    let env = GauntletEnv {
+        base_dir: BaseDir::new(tmp.path()),
+        tmp_dir: tmp.path().to_path_buf(),
+        mirage_cmd_path: "/usr/bin/echo".into(),
+        scout: Scout::new("/tmp/scout"),
+        alpine: Alpine::new(alpine::ALPINE_TAR_PATH, tmp.path()),
+        source_filename: "test".to_string(),
+        created_datetime: "test".to_string(),
+        stats_registry: Arc::new(Mutex::new(Vec::new())),
+    };
+
+    let root = env.alpine.root_dir().unwrap();
+    assert!(root.exists());
+
+    env.clean_old_temp_dirs();
+    assert!(
+        root.exists(),
+        "clean_old_temp_dirs deleted freshly extracted Alpine root {}",
+        root.display()
+    );
+}
+
+#[test]
+fn test_clean_old_temp_dirs_respects_live_pid_and_reaps_stale_dirs() {
+    use std::time::SystemTime;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let env = GauntletEnv {
+        base_dir: BaseDir::new(tmp.path()),
+        tmp_dir: tmp.path().to_path_buf(),
+        mirage_cmd_path: "/usr/bin/echo".into(),
+        scout: Scout::new("/tmp/scout"),
+        alpine: Alpine::new(alpine::ALPINE_TAR_PATH, tmp.path()),
+        source_filename: "test".to_string(),
+        created_datetime: "test".to_string(),
+        stats_registry: Arc::new(Mutex::new(Vec::new())),
+    };
+
+    let old_time = SystemTime::now() - Duration::from_hours(24 * 10);
+    let set_old = |path: &Path| {
+        std::fs::File::open(path)
+            .unwrap()
+            .set_modified(old_time)
+            .unwrap();
+    };
+
+    let stale = tmp.path().join("stale-dir");
+    let live_alpine = tmp
+        .path()
+        .join(format!("alpine-{}-live", std::process::id()));
+    let dead_pid = (999_999..1_000_050)
+        .find(|&pid| unsafe { libc::kill(pid, 0) } != 0)
+        .expect("expected a nonexistent PID");
+    let dead_alpine = tmp.path().join(format!("alpine-{dead_pid}-dead"));
+    let fresh = tmp.path().join("fresh-dir");
+
+    for dir in [&stale, &live_alpine, &dead_alpine, &fresh] {
+        std::fs::create_dir(dir).unwrap();
+    }
+    set_old(&stale);
+    set_old(&live_alpine);
+    set_old(&dead_alpine);
+
+    env.clean_old_temp_dirs();
+
+    assert!(!stale.exists(), "stale non-alpine dir must be reaped");
+    assert!(
+        live_alpine.exists(),
+        "live alpine dir matching current PID must be preserved"
+    );
+    assert!(
+        !dead_alpine.exists(),
+        "stale alpine dir with dead PID must be reaped"
+    );
+    assert!(fresh.exists(), "fresh dir must be preserved");
+}

@@ -2079,7 +2079,7 @@ fn test_guest_closure_spawn_then_join(#[case] gauntlet: Gauntlet) -> Result<()> 
     if !gauntlet.is_library() {
         return Ok(());
     }
-    let mirage = case_mirage(&gauntlet);
+    let mirage = case_mirage(&gauntlet).stdout(Stdio::null());
     let print_entry = register_guest_entrypoint!(&mirage, print_impl);
     let mut task = print_entry.spawn("hi".to_string())?;
     // May already be done (the entry is tiny), but the probe must be callable

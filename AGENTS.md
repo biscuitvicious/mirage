@@ -174,8 +174,8 @@ Every modification, bug fix, or feature must expand the automated test suite und
 See [DEV_WORKFLOW.md](DEV_WORKFLOW.md) for `scripts/check.sh` flags, manual test commands, and the Android e2e testing guide.
 
 ```bash
-./scripts/check.sh              # fast: host-only fmt + clippy + unit tests
-./scripts/check.sh --pre-commit # thorough: + host integration tests + probed cross-targets
+./scripts/check.sh              # fast: host-only fmt + clippy + unit & integration tests
+./scripts/check.sh --pre-commit # thorough: + probed cross-targets + Android e2e
 cargo test test_cow_workflow -- --nocapture # single test
 
 cargo +nightly fmt --all -- --check
