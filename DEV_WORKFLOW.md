@@ -92,7 +92,7 @@ skips gracefully (exit 0) when `adb` is missing or no device matches.
 # All apk_add_package tests (single device)
 MIRAGE_REMOTE_HOST=<adb-host> MIRAGE_DEVICE_SERIAL=192.0.2.1:5555 \
   cargo test --test e2e_real_world apk_add_package \
-  --target aarch64-linux-android
+  --target aarch64-linux-android -- --ignored
 
 # Full dual-arch suite against every connected device
 scripts/android-test-all.sh
@@ -106,7 +106,7 @@ MIRAGE_REMOTE_HOST=<adb-host> MIRAGE_DEVICE_SERIAL=192.0.2.1:5555 \
   RUST_LOG=debug GAUNTLET_TIMEOUT_SECONDS=300 KEEP_GAUNTLET_TMP=1 \
   cargo test --test e2e_real_world \
     "test_apk_add_package::case_2_alpine_overlay_bpf_on" \
-  --target aarch64-linux-android
+  --target aarch64-linux-android -- --ignored
 ```
 
 ### Environment

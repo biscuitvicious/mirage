@@ -217,6 +217,7 @@ fn test_concurrent_process_spawning(#[case] gauntlet: Gauntlet) -> Result<()> {
 }
 
 #[apply(alpine_test)]
+#[ignore = "requires external network access to Alpine package repositories"]
 fn test_apk_add_package(#[case] gauntlet: Gauntlet) -> Result<()> {
     gauntlet
         .runner()
