@@ -58,9 +58,7 @@ impl VFS {
             cwd.as_ref(),
         ) {
             Ok(res) if res.is_virtual => true,
-            Ok(res) if !res.host_path.as_os_str().is_empty() => {
-                std::fs::metadata(&res.host_path).is_ok_and(|m| m.is_dir())
-            }
+            Ok(res) => std::fs::metadata(&res.host_path).is_ok_and(|m| m.is_dir()),
             _ => false,
         }
     }
@@ -68,7 +66,6 @@ impl VFS {
     fn dir_inode(&self, guest_path: &Path, cwd: &Path) -> u64 {
         if let Ok(res) = self.resolve(guest_path, Intent::Read, Links::Follow, cwd)
             && !res.is_virtual
-            && !res.host_path.as_os_str().is_empty()
             && let Ok(meta) = std::fs::metadata(&res.host_path)
         {
             return self.get_guest_inode(meta.dev(), meta.ino());
@@ -111,7 +108,7 @@ impl VFS {
         };
 
         let resolved_guest_path = super::normalize_path(&resolved.guest_path);
-        let dir_host_path = if !resolved.is_virtual && !resolved.host_path.as_os_str().is_empty() {
+        let dir_host_path = if !resolved.is_virtual {
             match std::fs::metadata(&resolved.host_path) {
                 Ok(meta) if !meta.is_dir() => {
                     return self
@@ -224,7 +221,7 @@ impl VFS {
                     // real `d_type` and `d_ino`.
                     let (d_type, host_dev, host_ino, guest_ino) =
                         match self.resolve(&child_guest, Intent::Read, Links::Stop, cwd) {
-                            Ok(res) if !res.is_virtual && !res.host_path.as_os_str().is_empty() => {
+                            Ok(res) if !res.is_virtual => {
                                 if let Ok(meta) = std::fs::symlink_metadata(&res.host_path) {
                                     let dev = meta.dev();
                                     let ino = meta.ino();

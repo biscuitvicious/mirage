@@ -10,8 +10,6 @@ This document outlines the remaining prioritized stages of Mirage's development.
     *   Virtualize guest-initiated `mount` (`MS_BIND`, `proc`, `sysfs`, `tmpfs`) and `umount2` calls instead of suppressing with `EPERM`, while preventing host mount modifications.
 *   **Mount Target Validation**
     *   Require the mount target (and its parent directory) to exist in the VFS view prior to mounting (startup panic for CLI mounts; `ENOENT` for dynamic guest `mount`).
-*   **Type-Safe `ResolutionResult.host_path`**
-    *   Refactor `ResolutionResult.host_path` from sentinel `PathBuf` to `Option<PathBuf>` (or a `HostBacking` enum).
 *   **Upper-to-Lower Layer Recycling & Marker Preservation**
     *   Support remounting a prior upper layer (preserving `.wh.<name>` and `.wh..wh..opq` markers) as a read-only lower layer under a fresh upper layer, with unit and E2E tests.
 *   **Persistent Mount Ownership Metadata**
@@ -35,6 +33,8 @@ Deferred indefinitely until prioritized. When implemented, it will only be enabl
     *   Translate target PID arguments on entry and returned child PIDs on exit.
 *   **`/proc` Directory and Content Virtualization**
     *   Remap numeric directory names in `getdents64` on `/proc` and rewrite PIDs in `/proc/<pid>/status` and `/proc/<pid>/stat`.
+*   **Pure Virtual Filesystems & Type-Safe `ResolutionResult.host_path`**
+    *   Revisit `Option<PathBuf>` / `HostBacking` on `ResolutionResult` when introducing host-less virtual filesystems (starting with `/proc` emulation and emulated `EmptyFilesystem`).
 
 ---
 

@@ -3,13 +3,13 @@ use std::{
     env,
     ffi::{CString, OsStr, OsString},
     fmt::Display,
-    fs,
+    fs, io,
     marker::PhantomData,
     os::{
         fd::{AsRawFd, FromRawFd, OwnedFd},
         unix::{ffi::OsStrExt, io::RawFd, process::ExitStatusExt},
     },
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     sync::{Arc, Mutex, mpsc},
     time::Instant,
 };
@@ -825,6 +825,128 @@ impl Default for Mirage {
     }
 }
 
+enum WorkdirProbe {
+    Existing(PathBuf),
+    Missing(Option<PathBuf>),
+}
+
+fn probe_workdir(vfs: &VFS, guest_dir: &Path) -> Result<WorkdirProbe> {
+    match vfs.resolve(guest_dir, Intent::Read, Links::Follow, Path::new("/")) {
+        Ok(res) if !res.is_virtual && res.host_path.is_dir() => {
+            Ok(WorkdirProbe::Existing(res.host_path))
+        }
+        Ok(res) if !res.is_virtual && res.host_path.exists() => {
+            Err(io::Error::from_raw_os_error(libc::ENOTDIR)).with_context(|| {
+                format!(
+                    "Working directory '{}' resolved to '{}' which is not a directory",
+                    guest_dir.display(),
+                    res.host_path.display(),
+                )
+            })
+        }
+        Ok(res) => Ok(WorkdirProbe::Missing(Some(res.host_path))),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(WorkdirProbe::Missing(None)),
+        Err(e) => Err(e).with_context(|| {
+            format!(
+                "Failed to resolve working directory '{}' through VFS",
+                guest_dir.display()
+            )
+        }),
+    }
+}
+
+fn mkdir_single_component(vfs: &VFS, guest_dir: &Path) -> Result<PathBuf> {
+    let res = vfs
+        .resolve(guest_dir, Intent::Mkdir, Links::Stop, Path::new("/"))
+        .with_context(|| {
+            format!(
+                "Failed to create working directory '{}' through VFS",
+                guest_dir.display()
+            )
+        })?;
+    let result = (|| -> io::Result<()> {
+        vfs.commit(&res.mutations)?;
+        if !res.host_path.exists() {
+            fs::create_dir(&res.host_path)?;
+        }
+        vfs.commit_post(&res.post_mutations)
+    })();
+    // `fs::create_dir` alone does not trigger cache invalidation when both
+    // mutation lists are empty, so clear unconditionally before returning.
+    vfs.clear_cache();
+    result.with_context(|| {
+        format!(
+            "Failed to create working directory '{}' at '{}'",
+            guest_dir.display(),
+            res.host_path.display()
+        )
+    })?;
+    Ok(res.host_path)
+}
+
+/// Resolve the guest working directory to a host directory, optionally
+/// creating missing components top-down through the VFS (`Intent::Mkdir`,
+/// `mkdir -p` semantics) when `mkdir` is true.
+///
+/// Routing each component through `Intent::Mkdir` enforces read-only mount
+/// checks, keeps overlay creations in the upper layer, resurrects intermediate
+/// and leaf whiteouts via `post_mutations`, and materializes in-mount virtual
+/// ancestors cleanly.
+pub(super) fn resolve_host_workdir(
+    vfs: &VFS,
+    guest_workdir: &Path,
+    mkdir: bool,
+) -> Result<PathBuf> {
+    match probe_workdir(vfs, guest_workdir)? {
+        WorkdirProbe::Existing(p) => return Ok(p),
+        WorkdirProbe::Missing(Some(host)) if !mkdir => {
+            anyhow::bail!(
+                "Working directory '{}' resolved to '{}' which does not exist on disk. \
+                 Use -p/--mkdir to auto-create missing directories.",
+                guest_workdir.display(),
+                host.display(),
+            );
+        }
+        WorkdirProbe::Missing(None) if !mkdir => {
+            return Err(io::Error::from(io::ErrorKind::NotFound)).with_context(|| {
+                format!(
+                    "Failed to resolve working directory '{}' through VFS",
+                    guest_workdir.display()
+                )
+            });
+        }
+        WorkdirProbe::Missing(_) => {}
+    }
+
+    let norm = vfs::normalize_path(guest_workdir);
+    let base = vfs
+        .find_mount(&norm)
+        .map(|m| m.mount_point().to_path_buf())
+        .unwrap_or_else(|| PathBuf::from("/"));
+
+    let mut cur = base.clone();
+    let mut host_path = None;
+    for comp in norm
+        .strip_prefix(&base)
+        .unwrap_or(Path::new(""))
+        .components()
+    {
+        let Component::Normal(seg) = comp else {
+            continue;
+        };
+        cur.push(seg);
+        host_path = Some(match probe_workdir(vfs, &cur)? {
+            WorkdirProbe::Existing(p) => p,
+            WorkdirProbe::Missing(_) => mkdir_single_component(vfs, &cur)?,
+        });
+    }
+
+    match host_path {
+        Some(p) => Ok(p),
+        None => mkdir_single_component(vfs, &norm),
+    }
+}
+
 impl Bootstrap {
     /// Run a traced program to completion and return its exit status.
     ///
@@ -1222,30 +1344,8 @@ impl Bootstrap {
         // bootstrap-only backwards mapping (the host CWD predates mirage).
         let guest_workdir = vfs::resolve_guest_workdir(&vfs, &host_cwd, work_dir.as_deref());
 
-        // Resolve guest workdir → host path. Create if --mkdir.
-        let host_workdir = vfs
-            .resolve(&guest_workdir, Intent::Read, Links::Stop, Path::new("/"))
-            .with_context(|| {
-                format!(
-                    "Failed to resolve working directory '{}' through VFS",
-                    guest_workdir.display()
-                )
-            })
-            .map(|r| r.host_path)?;
-
-        if mkdir && !host_workdir.exists() {
-            fs::create_dir_all(&host_workdir).with_context(|| {
-                format!("Failed to create workdir at {}", host_workdir.display())
-            })?;
-        }
-        if !host_workdir.exists() {
-            anyhow::bail!(
-                "Working directory '{}' resolved to '{}' which does not exist on disk. \
-                 Use -p/--mkdir to auto-create missing directories.",
-                guest_workdir.display(),
-                host_workdir.display(),
-            );
-        }
+        // Resolve guest workdir → host path. Create through VFS (`Intent::Mkdir`) if --mkdir.
+        let host_workdir = resolve_host_workdir(&vfs, &guest_workdir, mkdir)?;
 
         let (host_cmd, argv, guest_exe_path) =
             Self::resolve_root_command(&vfs, &guest_workdir, cmd, argv)?;
@@ -2270,28 +2370,7 @@ impl Bootstrap {
             .context("Failed to build VFS mount stack")?;
 
         let guest_workdir = vfs::resolve_guest_workdir(&vfs, &host_cwd, work_dir.as_deref());
-        let host_workdir = vfs
-            .resolve(&guest_workdir, Intent::Read, Links::Stop, Path::new("/"))
-            .with_context(|| {
-                format!(
-                    "Failed to resolve working directory '{}' through VFS",
-                    guest_workdir.display()
-                )
-            })
-            .map(|r| r.host_path)?;
-        if mkdir && !host_workdir.exists() {
-            fs::create_dir_all(&host_workdir).with_context(|| {
-                format!("Failed to create workdir at {}", host_workdir.display())
-            })?;
-        }
-        if !host_workdir.exists() {
-            anyhow::bail!(
-                "Working directory '{}' resolved to '{}' which does not exist on disk. \
-                 Use -p/--mkdir to auto-create missing directories.",
-                guest_workdir.display(),
-                host_workdir.display(),
-            );
-        }
+        let host_workdir = resolve_host_workdir(&vfs, &guest_workdir, mkdir)?;
 
         let current_exe = env::current_exe().context("Failed to locate current_exe")?;
         current_exe.try_to_crope().nix()?;

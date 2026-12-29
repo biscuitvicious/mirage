@@ -714,8 +714,8 @@ impl VFS {
                     .map(|m| m.file_type())
             });
 
-            if res.host_path.as_os_str().is_empty() || file_type.is_none() {
-                if !res.is_virtual && !res.host_path.as_os_str().is_empty() {
+            if file_type.is_none() {
+                if !res.is_virtual {
                     ctx.fingerprint.record_dir_chain(&res.host_path);
                 }
                 if is_last {
@@ -807,7 +807,7 @@ impl VFS {
         op: Intent,
         ctx: &mut ResolveContext,
     ) -> io::Result<ResolutionResult> {
-        if let Some(entry) = self.find_mount(guest_path) {
+        let res = if let Some(entry) = self.find_mount(guest_path) {
             let prefix = entry.mount_point();
             let sub_path = guest_path.strip_prefix(prefix).unwrap();
             entry.resolve(self, guest_path, prefix, sub_path, original_path, op, ctx)
@@ -860,7 +860,12 @@ impl VFS {
                 is_mount_transformed: false,
                 file_type: None,
             })
-        }
+        }?;
+        debug_assert!(
+            !res.host_path.as_os_str().is_empty(),
+            "ResolutionResult.host_path must never be empty"
+        );
+        Ok(res)
     }
 }
 

@@ -42,7 +42,7 @@ vfs/
 | `BindFilesystem` | `filesystem.rs` | Wraps a `Mount::Bind` origin. Maps guest prefix to a different host prefix. |
 | `OverlayFilesystem` | `filesystem.rs` | Wraps a `Mount::Overlay` origin. Multi-layer CoW stack using `OverlayLayerKind` natively. |
 | `EmptyFilesystem` | `filesystem.rs` | Programmatically constructed; no `Mount` origin. Presents an empty read-only directory. `origin()` returns `None`. |
-| `ResolutionResult` | `vfs.rs` | Resolved host path, planned mutations, and virtual flags returned by `vfs.resolve()`. |
+| `ResolutionResult` | `vfs.rs` | Resolved host path (`host_path: PathBuf`, always non-empty — every resolved path has a mapped host path), planned mutations, and virtual flags (`is_virtual` marks synthesized mount-ancestor directory existence) returned by `vfs.resolve()`. |
 | `VfsMutation` | `vfs.rs` | Planned host filesystem modifications (`CopyUp`, `CreateDir`, `RemoveWhiteout`). |
 
 ## Mount vs Filesystem

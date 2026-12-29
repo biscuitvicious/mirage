@@ -844,3 +844,292 @@ fn test_mirage_individual_setter_after_quiet_prevails() {
     assert_eq!(opts.stdin, Stdio::Null);
     assert_eq!(opts.stderr, Stdio::Null);
 }
+
+#[test]
+fn test_bootstrap_mkdir_respects_ro_bind_mount() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ro_host = tmp.path().join("ro");
+    std::fs::create_dir_all(&ro_host).unwrap();
+
+    let opts = BootstrapOptions {
+        mounts: vec![Mount::Bind {
+            mount_point: PathBuf::from("/ro"),
+            host: ro_host.clone(),
+            mode: Some(super::super::vfs::AccessMode::ReadOnly),
+        }],
+        work_dir: Some(OsString::from("/ro/new_dir")),
+        mkdir: true,
+        cmd: OsString::from("/bin/true"),
+        ..BootstrapOptions::default()
+    };
+
+    let err = Bootstrap::new(opts).expect_err("mkdir on RO bind mount must fail");
+    assert!(
+        !ro_host.join("new_dir").exists(),
+        "must not create directory on RO mount: {err:#}"
+    );
+}
+
+#[test]
+fn test_resolve_host_workdir_branches() {
+    use super::super::vfs::{AccessMode, OverlayLayer};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let rw_host = tmp.path().join("rw");
+    let ro_host = tmp.path().join("ro");
+    let lo_host = tmp.path().join("lo");
+    let up_host = tmp.path().join("up");
+    let ro_child = tmp.path().join("ro_child");
+    let rw_child = tmp.path().join("rw_child");
+    let unm_child = tmp.path().join("unm_child");
+    for d in [
+        &rw_host, &ro_host, &lo_host, &up_host, &ro_child, &rw_child, &unm_child,
+    ] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    std::fs::create_dir_all(ro_host.join("existing")).unwrap();
+    std::fs::create_dir_all(lo_host.join("gone_dir")).unwrap();
+    std::fs::write(up_host.join(".wh.gone_dir"), b"").unwrap();
+
+    let mut vfs = VFS::default();
+    vfs.push_mount(
+        Mount::Bind {
+            mount_point: PathBuf::from("/rw"),
+            host: rw_host.clone(),
+            mode: Some(AccessMode::ReadWrite),
+        },
+        Path::new("/"),
+        false,
+    )
+    .unwrap();
+    vfs.push_mount(
+        Mount::Bind {
+            mount_point: PathBuf::from("/ro"),
+            host: ro_host.clone(),
+            mode: Some(AccessMode::ReadOnly),
+        },
+        Path::new("/"),
+        false,
+    )
+    .unwrap();
+    vfs.push_mount(
+        Mount::Overlay {
+            mount_point: PathBuf::from("/ovl"),
+            layers: vec![
+                OverlayLayer::Lower {
+                    path: lo_host.clone(),
+                },
+                OverlayLayer::Upper {
+                    path: up_host.clone(),
+                    work: None,
+                },
+            ],
+        },
+        Path::new("/"),
+        false,
+    )
+    .unwrap();
+    vfs.push_mount(
+        Mount::Bind {
+            mount_point: PathBuf::from("/rw/anc/child"),
+            host: ro_child,
+            mode: Some(AccessMode::ReadOnly),
+        },
+        Path::new("/"),
+        false,
+    )
+    .unwrap();
+    vfs.push_mount(
+        Mount::Bind {
+            mount_point: PathBuf::from("/ro/anc/child"),
+            host: rw_child,
+            mode: Some(AccessMode::ReadWrite),
+        },
+        Path::new("/"),
+        false,
+    )
+    .unwrap();
+    vfs.push_mount(
+        Mount::Bind {
+            mount_point: PathBuf::from("/__mirage_unm_anc_test__/child"),
+            host: unm_child,
+            mode: Some(AccessMode::ReadWrite),
+        },
+        Path::new("/"),
+        false,
+    )
+    .unwrap();
+
+    // 1. Existing directory on RO mount succeeds for both mkdir=false and mkdir=true.
+    assert_eq!(
+        resolve_host_workdir(&vfs, Path::new("/ro/existing"), false).unwrap(),
+        ro_host.join("existing")
+    );
+    assert_eq!(
+        resolve_host_workdir(&vfs, Path::new("/ro/existing"), true).unwrap(),
+        ro_host.join("existing")
+    );
+
+    // 2. Missing directory with mkdir=false fails with helpful message.
+    let err = resolve_host_workdir(&vfs, Path::new("/rw/missing"), false).unwrap_err();
+    assert!(
+        err.to_string().contains("does not exist on disk"),
+        "unexpected error: {err:#}"
+    );
+    assert!(!rw_host.join("missing").exists());
+
+    // 3. Missing directory on RW bind mount with mkdir=true creates it.
+    assert_eq!(
+        resolve_host_workdir(&vfs, Path::new("/rw/created"), true).unwrap(),
+        rw_host.join("created")
+    );
+    assert!(rw_host.join("created").is_dir());
+
+    // 4. Missing directory on RW overlay creates it in upper, not lower.
+    assert_eq!(
+        resolve_host_workdir(&vfs, Path::new("/ovl/new_dir"), true).unwrap(),
+        up_host.join("new_dir")
+    );
+    assert!(up_host.join("new_dir").is_dir());
+    assert!(!lo_host.join("new_dir").exists());
+
+    // 5. Whiteouted directory on overlay with mkdir=true resurrects it in upper
+    //    and commits post_mutations (removes whiteout, creates .wh..wh..opq).
+    assert_eq!(
+        resolve_host_workdir(&vfs, Path::new("/ovl/gone_dir"), true).unwrap(),
+        up_host.join("gone_dir")
+    );
+    assert!(up_host.join("gone_dir").is_dir());
+    assert!(!up_host.join(".wh.gone_dir").exists());
+    assert!(up_host.join("gone_dir/.wh..wh..opq").exists());
+
+    // 6. Whiteouted directory on overlay with mkdir=false fails with NotFound.
+    std::fs::write(up_host.join(".wh.still_gone"), b"").unwrap();
+    vfs.clear_cache();
+    let err = resolve_host_workdir(&vfs, Path::new("/ovl/still_gone"), false).unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("Failed to resolve working directory"),
+        "unexpected error: {err:#}"
+    );
+
+    // 7. In-mount virtual ancestor: RW materializes, RO fails without creating.
+    assert_eq!(
+        resolve_host_workdir(&vfs, Path::new("/rw/anc"), true).unwrap(),
+        rw_host.join("anc")
+    );
+    assert!(rw_host.join("anc").is_dir());
+    assert!(resolve_host_workdir(&vfs, Path::new("/ro/anc"), true).is_err());
+    assert!(!ro_host.join("anc").exists());
+
+    // 8. Intermediate whiteouted directory with lower content: resurrecting
+    //    `/ovl/gone_anc/nested/deep` removes `.wh.gone_anc`, marks `gone_anc`
+    //    opaque so lower contents stay hidden, and creates `nested/deep` in upper.
+    std::fs::create_dir_all(lo_host.join("gone_anc")).unwrap();
+    std::fs::write(lo_host.join("gone_anc/lower_secret.txt"), b"hidden").unwrap();
+    std::fs::write(up_host.join(".wh.gone_anc"), b"").unwrap();
+    vfs.clear_cache();
+    assert_eq!(
+        resolve_host_workdir(&vfs, Path::new("/ovl/gone_anc/nested/deep"), true).unwrap(),
+        up_host.join("gone_anc/nested/deep")
+    );
+    assert!(up_host.join("gone_anc/nested/deep").is_dir());
+    assert!(!up_host.join(".wh.gone_anc").exists());
+    assert!(up_host.join("gone_anc/.wh..wh..opq").exists());
+    assert!(!lo_host.join("gone_anc/nested").exists());
+    let secret_res = vfs.resolve(
+        Path::new("/ovl/gone_anc/lower_secret.txt"),
+        Intent::Read,
+        Links::Stop,
+        Path::new("/"),
+    );
+    assert!(
+        secret_res.is_err() || !secret_res.unwrap().host_path.exists(),
+        "lower file under resurrected intermediate whiteout must stay hidden"
+    );
+
+    // 9. Intermediate in-mount virtual ancestors:
+    //    - `/rw/anc2/sub` (nested RO child under `/rw/anc2/child`) materializes
+    //      `anc2` in `rw_host` and creates `sub` inside it.
+    //    - `/ro/anc/child/sub` (RW child under RO parent with virtual `/ro/anc`)
+    //      creates `rw_child/sub` without touching `ro_host/anc`.
+    //    - `/ro/anc/sub` fails without creating `ro_host/anc`.
+    let ro_child2 = tmp.path().join("ro_child2");
+    std::fs::create_dir_all(&ro_child2).unwrap();
+    vfs.push_mount(
+        Mount::Bind {
+            mount_point: PathBuf::from("/rw/anc2/child"),
+            host: ro_child2,
+            mode: Some(AccessMode::ReadOnly),
+        },
+        Path::new("/"),
+        false,
+    )
+    .unwrap();
+    assert_eq!(
+        resolve_host_workdir(&vfs, Path::new("/rw/anc2/sub"), true).unwrap(),
+        rw_host.join("anc2/sub")
+    );
+    assert!(rw_host.join("anc2/sub").is_dir());
+
+    let rw_child_dir = tmp.path().join("rw_child");
+    assert_eq!(
+        resolve_host_workdir(&vfs, Path::new("/ro/anc/child/sub"), true).unwrap(),
+        rw_child_dir.join("sub")
+    );
+    assert!(rw_child_dir.join("sub").is_dir());
+    assert!(!ro_host.join("anc").exists());
+
+    assert!(resolve_host_workdir(&vfs, Path::new("/ro/anc/sub"), true).is_err());
+    assert!(!ro_host.join("anc").exists());
+
+    // 10. Existing lower directory with new nested subdirs copies up the dir
+    //     to upper and creates subdirs there without modifying lower.
+    std::fs::create_dir_all(lo_host.join("lower_dir")).unwrap();
+    vfs.clear_cache();
+    assert_eq!(
+        resolve_host_workdir(&vfs, Path::new("/ovl/lower_dir/new_sub/deep"), true).unwrap(),
+        up_host.join("lower_dir/new_sub/deep")
+    );
+    assert!(up_host.join("lower_dir/new_sub/deep").is_dir());
+    assert!(!lo_host.join("lower_dir/new_sub").exists());
+
+    // 11. Existing regular file as workdir or as intermediate ancestor fails with ENOTDIR.
+    std::fs::write(rw_host.join("a_file"), b"not a dir").unwrap();
+    vfs.clear_cache();
+    for bad in ["/rw/a_file", "/rw/a_file/sub"] {
+        let err = resolve_host_workdir(&vfs, Path::new(bad), true).unwrap_err();
+        let io_err = err
+            .chain()
+            .find_map(|e| e.downcast_ref::<std::io::Error>())
+            .expect("expected io::Error in chain");
+        assert_eq!(
+            io_err.raw_os_error(),
+            Some(libc::ENOTDIR),
+            "expected ENOTDIR for {bad}, got: {err:#}"
+        );
+    }
+    let err = resolve_host_workdir(&vfs, Path::new("/rw/a_file"), false).unwrap_err();
+    let io_err = err
+        .chain()
+        .find_map(|e| e.downcast_ref::<std::io::Error>())
+        .expect("expected io::Error in chain");
+    assert_eq!(io_err.raw_os_error(), Some(libc::ENOTDIR));
+
+    // 12. Guest symlink to an existing directory across mounts resolves via Links::Follow.
+    std::os::unix::fs::symlink("/ro/existing", rw_host.join("link_to_ro")).unwrap();
+    vfs.clear_cache();
+    assert_eq!(
+        resolve_host_workdir(&vfs, Path::new("/rw/link_to_ro"), false).unwrap(),
+        ro_host.join("existing")
+    );
+
+    // 13. Unmounted virtual ancestor (outside all mounts) fails without touching host /.
+    let err = resolve_host_workdir(&vfs, Path::new("/__mirage_unm_anc_test__"), true).unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("Failed to create working directory"),
+        "unexpected error: {err:#}"
+    );
+    assert!(!Path::new("/__mirage_unm_anc_test__").exists());
+}

@@ -11040,6 +11040,77 @@ fn test_bootstrap_large_payload_closure_env_mkdir_and_shebang() -> Result<()> {
     Ok(())
 }
 
+/// `--mkdir` must resurrect intermediate whiteouted directories in an overlay
+/// mount (marking the resurrected directory opaque so lower contents remain
+/// hidden) and must refuse to create directories inside a read-only bind mount.
+#[test]
+fn test_bootstrap_mkdir_resurrects_intermediate_whiteout_and_respects_ro() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let lo = tmp.path().join("lo");
+    let up = tmp.path().join("up");
+    let ro = tmp.path().join("ro");
+    fs::create_dir_all(lo.join("gone"))?;
+    fs::create_dir_all(&up)?;
+    fs::create_dir_all(&ro)?;
+    fs::write(lo.join("gone/secret.txt"), b"must stay hidden")?;
+    fs::write(up.join(".wh.gone"), b"")?;
+
+    let mirage = mirage::Mirage::new()
+        .mount(mirage::Mount::Overlay {
+            mount_point: std::path::PathBuf::from("/ovl"),
+            layers: vec![
+                mirage::tracer::vfs::OverlayLayer::Lower { path: lo.clone() },
+                mirage::tracer::vfs::OverlayLayer::Upper {
+                    path: up.clone(),
+                    work: None,
+                },
+            ],
+        })
+        .mount(mirage::Mount::Bind {
+            mount_point: std::path::PathBuf::from("/ro"),
+            host: ro.clone(),
+            mode: Some(AccessMode::ReadOnly),
+        })
+        .workdir("/ovl/gone/nested/deep")
+        .mkdir(true);
+
+    let probe = register_guest_entrypoint!(&mirage, |_unused: ()| -> GuestResult<(), String> {
+        let cwd = std::env::current_dir().map_err(|e| format!("current_dir failed: {e}"))?;
+        if cwd != std::path::Path::new("/ovl/gone/nested/deep") {
+            return Err(format!("unexpected cwd: {cwd:?}"));
+        }
+        if std::path::Path::new("/ovl/gone/secret.txt").exists() {
+            return Err("lower file under resurrected intermediate whiteout leaked through".into());
+        }
+        Ok(())
+    });
+    let _: () = probe(())?;
+
+    assert!(!up.join(".wh.gone").exists(), ".wh.gone should be removed");
+    assert!(
+        up.join("gone/.wh..wh..opq").exists(),
+        "resurrected gone dir must be marked opaque"
+    );
+    assert!(up.join("gone/nested/deep").is_dir());
+    assert!(!lo.join("gone/nested").exists());
+
+    let err = mirage::Mirage::new()
+        .mount(mirage::Mount::Bind {
+            mount_point: std::path::PathBuf::from("/ro"),
+            host: ro.clone(),
+            mode: Some(AccessMode::ReadOnly),
+        })
+        .workdir("/ro/new_dir")
+        .mkdir(true)
+        .output_ref("/bin/true", Vec::<&str>::new())
+        .expect_err("mkdir on RO bind mount must fail");
+    assert!(
+        !ro.join("new_dir").exists(),
+        "must not create directory on RO mount: {err:#}"
+    );
+    Ok(())
+}
+
 /// `execve` secondary fidelity: `VirtualizedLoader` preserves `argv[0]`
 /// (including BusyBox multi-call applets on Alpine), enforces `+x` on `#!`
 /// scripts and virtualized ELF binaries, passes the original invoked symlink
