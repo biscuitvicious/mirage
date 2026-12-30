@@ -35,7 +35,7 @@ fn test_vfs_delta_root() -> io::Result<()> {
         Links::Stop,
         Path::new("/"),
     )?;
-    assert_eq!(res.host_path, jail.path().join("existing.txt"));
+    assert_eq!(res.host_path().unwrap(), jail.path().join("existing.txt"));
 
     // 2. Write (Copy-up) to delta
     let res_w = vfs.resolve(
@@ -45,7 +45,10 @@ fn test_vfs_delta_root() -> io::Result<()> {
         Path::new("/"),
     )?;
     vfs.commit(&res_w.mutations)?;
-    assert_eq!(res_w.host_path, delta.path().join("existing.txt"));
+    assert_eq!(
+        res_w.host_path().unwrap(),
+        delta.path().join("existing.txt")
+    );
     assert!(delta.path().join("existing.txt").exists());
 
     // 3. New file in delta
@@ -56,7 +59,7 @@ fn test_vfs_delta_root() -> io::Result<()> {
         Path::new("/"),
     )?;
     vfs.commit(&res_new.mutations)?;
-    assert_eq!(res_new.host_path, delta.path().join("new.txt"));
+    assert_eq!(res_new.host_path().unwrap(), delta.path().join("new.txt"));
 
     Ok(())
 }
@@ -85,7 +88,7 @@ fn test_vfs_nested_ro_rw() -> io::Result<()> {
         Links::Stop,
         Path::new("/"),
     )?;
-    assert_eq!(res1.host_path, low.path().join("base.txt"));
+    assert_eq!(res1.host_path().unwrap(), low.path().join("base.txt"));
 
     let res_fail = vfs.resolve(
         Path::new("/work/new.txt"),
@@ -103,7 +106,7 @@ fn test_vfs_nested_ro_rw() -> io::Result<()> {
         Path::new("/"),
     )?;
     vfs.commit(&res2.mutations)?;
-    assert_eq!(res2.host_path, sub.path().join("new.txt"));
+    assert_eq!(res2.host_path().unwrap(), sub.path().join("new.txt"));
 
     Ok(())
 }
@@ -141,7 +144,7 @@ fn test_vfs_multi_lower_overlay() -> io::Result<()> {
         Links::Stop,
         Path::new("/"),
     )?;
-    assert_eq!(res1.host_path, low1.path().join("f1.txt"));
+    assert_eq!(res1.host_path().unwrap(), low1.path().join("f1.txt"));
 
     let res2 = vfs.resolve(
         Path::new("/work/f2.txt"),
@@ -149,7 +152,7 @@ fn test_vfs_multi_lower_overlay() -> io::Result<()> {
         Links::Stop,
         Path::new("/"),
     )?;
-    assert_eq!(res2.host_path, low2.path().join("f2.txt"));
+    assert_eq!(res2.host_path().unwrap(), low2.path().join("f2.txt"));
 
     // Copy up of f2 should go to up
     let res_up = vfs.resolve(
@@ -159,7 +162,7 @@ fn test_vfs_multi_lower_overlay() -> io::Result<()> {
         Path::new("/"),
     )?;
     vfs.commit(&res_up.mutations)?;
-    assert_eq!(res_up.host_path, up.path().join("f2.txt"));
+    assert_eq!(res_up.host_path().unwrap(), up.path().join("f2.txt"));
 
     Ok(())
 }
@@ -193,7 +196,7 @@ fn test_vfs_atomic_copy_up_wk() -> io::Result<()> {
         Path::new("/"),
     )?;
     vfs.commit(&res.mutations)?;
-    assert_eq!(res.host_path, up.path().join("big.txt"));
+    assert_eq!(res.host_path().unwrap(), up.path().join("big.txt"));
 
     Ok(())
 }
@@ -276,7 +279,7 @@ fn test_vfs_atomic_copy_up_no_wk() -> io::Result<()> {
         Path::new("/"),
     )?;
     vfs.commit(&res.mutations)?;
-    assert_eq!(res.host_path, up.path().join("base.txt"));
+    assert_eq!(res.host_path().unwrap(), up.path().join("base.txt"));
     assert!(up.path().join("base.txt").exists());
 
     Ok(())
@@ -377,7 +380,7 @@ fn test_vfs_whiteout_resurrection() -> io::Result<()> {
         Path::new("/"),
     )?;
     vfs.commit(&res.mutations)?;
-    fs::write(&res.host_path, "new")?;
+    fs::write(res.host_path().unwrap(), "new")?;
     vfs.commit_post(&res.post_mutations)?;
 
     // 3. Marker should be gone
@@ -385,7 +388,7 @@ fn test_vfs_whiteout_resurrection() -> io::Result<()> {
         !up.path().join(".wh.ghost.txt").exists(),
         "Whiteout marker must be cleared on resurrection"
     );
-    assert_eq!(res.host_path, up.path().join("ghost.txt"));
+    assert_eq!(res.host_path().unwrap(), up.path().join("ghost.txt"));
 
     Ok(())
 }
@@ -475,7 +478,7 @@ fn test_vfs_opaque_directory_resurrection() -> io::Result<()> {
         Path::new("/"),
     )?;
     vfs.commit(&res_mkdir.mutations)?;
-    fs::create_dir(&res_mkdir.host_path)?;
+    fs::create_dir(res_mkdir.host_path().unwrap())?;
     vfs.commit_post(&res_mkdir.post_mutations)?;
 
     // 4. Verify Opaque Marker exists
@@ -586,7 +589,7 @@ fn test_vfs_resolve_resurrection_file_vs_dir() -> io::Result<()> {
         Path::new("/"),
     )?;
     vfs.commit(&res_mkdir_f.mutations)?;
-    fs::create_dir(&res_mkdir_f.host_path)?;
+    fs::create_dir(res_mkdir_f.host_path().unwrap())?;
     vfs.commit_post(&res_mkdir_f.post_mutations)?;
     assert!(up.path().join("file").is_dir());
     assert!(up.path().join("file/.wh..wh..opq").exists());
@@ -609,7 +612,7 @@ fn test_vfs_resolve_resurrection_file_vs_dir() -> io::Result<()> {
         Path::new("/"),
     )?;
     vfs.commit(&res_write_d.mutations)?;
-    fs::write(&res_write_d.host_path, "now_file")?;
+    fs::write(res_write_d.host_path().unwrap(), "now_file")?;
     vfs.commit_post(&res_write_d.post_mutations)?;
     assert!(up.path().join("dir").is_file());
     assert!(!up.path().join(".wh.dir").exists());
@@ -800,7 +803,7 @@ fn test_vfs_nested_mounts_deep() -> io::Result<()> {
         Path::new("/"),
     )?;
     assert!(res.is_mount_transformed, "Should be mount transformed");
-    assert_eq!(res.host_path, upper2.path().join("file.txt"));
+    assert_eq!(res.host_path().unwrap(), upper2.path().join("file.txt"));
 
     Ok(())
 }
@@ -854,7 +857,8 @@ fn test_overlay_dir_merge_readdir() -> io::Result<()> {
     // resolve() returns the upper layer path (the directory exists there).
     let resolved = vfs.resolve(keys_guest, Intent::Read, Links::Follow, cwd)?;
     assert_eq!(
-        resolved.host_path, upper_keys,
+        resolved.host_path().unwrap(),
+        upper_keys,
         "resolve should return upper layer"
     );
     // The upper directory is intentionally empty — direct read gives nothing.
@@ -935,9 +939,10 @@ fn test_resolve_missing_intermediate_upper_not_found() -> io::Result<()> {
 
     let wrong_path = upper.path().join("a").join("c");
     assert_ne!(
-        res.host_path, wrong_path,
+        res.host_path().unwrap(),
+        wrong_path,
         "C1 regression: must not resolve /a/b/c to upper/a/c (stale current_upper_dir) - got {:?}",
-        res.host_path,
+        res.host_path().unwrap(),
     );
 
     Ok(())
@@ -1248,7 +1253,11 @@ fn test_overlay_file_layer_sub_path_resolved() -> io::Result<()> {
     });
 
     let res = vfs.resolve(Path::new("/mnt"), Intent::Read, Links::Stop, Path::new("/"))?;
-    assert_eq!(res.host_path, up_dir, "mount point resolves to upper dir");
+    assert_eq!(
+        res.host_path().unwrap(),
+        up_dir,
+        "mount point resolves to upper dir"
+    );
 
     // Sub-paths succeed because the topmost existing layer is a directory
     let res2 = vfs.resolve(
@@ -1257,7 +1266,7 @@ fn test_overlay_file_layer_sub_path_resolved() -> io::Result<()> {
         Links::Stop,
         Path::new("/"),
     )?;
-    assert_eq!(res2.host_path, up_dir.join("foo"));
+    assert_eq!(res2.host_path().unwrap(), up_dir.join("foo"));
 
     Ok(())
 }
@@ -1370,7 +1379,7 @@ fn test_overlay_whiteout_file_recreated_as_dir() -> io::Result<()> {
         Path::new("/"),
     )?;
     vfs.commit(&res_mkdir.mutations)?;
-    fs::create_dir(&res_mkdir.host_path)?;
+    fs::create_dir(res_mkdir.host_path().unwrap())?;
     vfs.commit_post(&res_mkdir.post_mutations)?;
     assert!(up.path().join("data").is_dir());
     assert!(!up.path().join(".wh.data").exists());
@@ -1383,7 +1392,7 @@ fn test_overlay_whiteout_file_recreated_as_dir() -> io::Result<()> {
         Path::new("/"),
     )?;
     assert_eq!(
-        res_sub.host_path,
+        res_sub.host_path().unwrap(),
         up.path().join("data").join("child"),
         "sub-path under resurrected dir resolves to upper"
     );

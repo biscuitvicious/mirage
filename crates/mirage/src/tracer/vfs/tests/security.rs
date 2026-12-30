@@ -29,7 +29,7 @@ fn test_vfs_file_binding_safety() -> io::Result<()> {
         Links::Stop,
         Path::new("/"),
     )?;
-    assert_eq!(res.host_path, host_file);
+    assert_eq!(res.host_path().unwrap(), host_file);
 
     // Sub-path should fail
     let res_sub = vfs.resolve(
@@ -166,9 +166,10 @@ fn test_destructo_symlink_wormhole() -> io::Result<()> {
     // Note: 'expected' won't exist physically unless we create it, so we check path
     // string logic.
     assert_eq!(
-        res.host_path, expected,
+        res.host_path().unwrap(),
+        expected,
         "WORMHOLE DETECTED! Resovled path escaped jail: {:?}",
-        res.host_path
+        res.host_path().unwrap()
     );
     Ok(())
 }
@@ -243,9 +244,10 @@ fn test_destructo_null_byte_injection() -> io::Result<()> {
     if let Ok(r) = res {
         // If it resolved, it better be inside the jail
         assert!(
-            r.host_path.starts_with(jail.path()) || r.host_path.starts_with(lower.path()),
+            r.host_path().unwrap().starts_with(jail.path())
+                || r.host_path().unwrap().starts_with(lower.path()),
             "Resolved path escaped jail via null injection: {:?}",
-            r.host_path
+            r.host_path().unwrap()
         );
     }
     Ok(())
@@ -338,9 +340,9 @@ fn test_malicious_jailbreak_parent_dir() -> io::Result<()> {
 
     // If it didn't fail or stay in jail, it's a jailbreak
     assert!(
-        res.host_path.starts_with(jail.path()),
+        res.host_path().unwrap().starts_with(jail.path()),
         "JAILBREAK DETECTED: Path escaped to {:?}",
-        res.host_path
+        res.host_path().unwrap()
     );
     Ok(())
 }
@@ -370,9 +372,10 @@ fn test_malicious_symlink_wormhole() -> io::Result<()> {
     // It should resolve to jail/etc, NOT host /etc
     let expected = jail.path().join("etc");
     assert_eq!(
-        res.host_path, expected,
+        res.host_path().unwrap(),
+        expected,
         "WORMHOLE DETECTED: Symlink escaped to {:?}",
-        res.host_path
+        res.host_path().unwrap()
     );
     Ok(())
 }

@@ -18,7 +18,7 @@ use std::{
 use tempfile::TempDir;
 
 use crate::tracer::vfs::{
-    Intent, Links, VFS,
+    HostBacking, Intent, Links, VFS,
     filesystem::{Filesystem, OverlayFilesystem},
     mount::{AccessMode, Mount, OverlayLayer},
 };
@@ -100,7 +100,7 @@ fn test_bind_freeze_thaw() -> io::Result<()> {
         Links::Follow,
         Path::new("/"),
     )?;
-    assert_eq!(fs::read_to_string(&read.host_path)?, "x");
+    assert_eq!(fs::read_to_string(read.host_path().unwrap())?, "x");
 
     // Thaw: writable again.
     vfs.thaw_mount(Path::new("/work")).unwrap();
@@ -169,7 +169,7 @@ fn test_overlay_freeze_thaw_whole_mount() -> io::Result<()> {
         Links::Follow,
         Path::new("/"),
     )?;
-    assert_eq!(res.host_path, upper.path().join("base.txt"));
+    assert_eq!(res.host_path().unwrap(), upper.path().join("base.txt"));
     assert!(write_resolves(&vfs, "/work/new.txt"));
 
     // Freeze → LL.
@@ -193,7 +193,7 @@ fn test_overlay_freeze_thaw_whole_mount() -> io::Result<()> {
         Links::Follow,
         Path::new("/"),
     )?;
-    assert_eq!(read.host_path, lower.path().join("base.txt"));
+    assert_eq!(read.host_path().unwrap(), lower.path().join("base.txt"));
 
     // Thaw → writable again (all layers reclassified to Upper).
     vfs.thaw_mount(Path::new("/work")).unwrap();
@@ -246,7 +246,7 @@ fn test_overlay_layer_freeze_thaw_top() -> io::Result<()> {
         Path::new("/"),
     )?;
     vfs.commit(&res.mutations)?;
-    assert_eq!(res.host_path, upper.path().join("base.txt"));
+    assert_eq!(res.host_path().unwrap(), upper.path().join("base.txt"));
     assert_eq!(fs::read_to_string(upper.path().join("base.txt"))?, "base");
     Ok(())
 }
@@ -294,14 +294,14 @@ fn test_freeze_middle_upper_absorbs_segment() -> io::Result<()> {
         Links::Follow,
         Path::new("/"),
     )?;
-    assert_eq!(in_u1.host_path, u1.path().join("file.txt"));
+    assert_eq!(in_u1.host_path().unwrap(), u1.path().join("file.txt"));
     let in_l3 = vfs.resolve(
         Path::new("/work/other.txt"),
         Intent::Write,
         Links::Follow,
         Path::new("/"),
     )?;
-    assert_eq!(in_l3.host_path, u2.path().join("other.txt"));
+    assert_eq!(in_l3.host_path().unwrap(), u2.path().join("other.txt"));
 
     // Freeze U1 (layer index 2). Its segment (L1, L2, U1) now belongs to U2.
     // Layer-level ops don't reach the resolution cache — clear it (a mode
@@ -320,7 +320,7 @@ fn test_freeze_middle_upper_absorbs_segment() -> io::Result<()> {
         Path::new("/"),
     )?;
     vfs.commit(&res.mutations)?;
-    assert_eq!(res.host_path, u2.path().join("file.txt"));
+    assert_eq!(res.host_path().unwrap(), u2.path().join("file.txt"));
     assert_eq!(fs::read_to_string(u2.path().join("file.txt"))?, "in-u1");
     assert_eq!(
         fs::read_to_string(u1.path().join("file.txt"))?,
@@ -367,7 +367,7 @@ fn test_hl_upper_below_lower() -> io::Result<()> {
         Links::Follow,
         Path::new("/"),
     )?;
-    assert_eq!(in_h.host_path, h.path().join("in_h.txt"));
+    assert_eq!(in_h.host_path().unwrap(), h.path().join("in_h.txt"));
     // New file: bottom upper captures it.
     let new = vfs.resolve(
         Path::new("/work/new.txt"),
@@ -375,7 +375,7 @@ fn test_hl_upper_below_lower() -> io::Result<()> {
         Links::Follow,
         Path::new("/"),
     )?;
-    assert_eq!(new.host_path, h.path().join("new.txt"));
+    assert_eq!(new.host_path().unwrap(), h.path().join("new.txt"));
     Ok(())
 }
 
@@ -416,7 +416,7 @@ fn test_hlh_segment_boundary_and_freeze() -> io::Result<()> {
         Path::new("/"),
     )?;
     vfs.commit(&mid.mutations)?;
-    assert_eq!(mid.host_path, h_top.path().join("mid.txt"));
+    assert_eq!(mid.host_path().unwrap(), h_top.path().join("mid.txt"));
     // Bottom-upper file writes in place.
     let own = vfs.resolve(
         Path::new("/work/own.txt"),
@@ -424,7 +424,7 @@ fn test_hlh_segment_boundary_and_freeze() -> io::Result<()> {
         Links::Follow,
         Path::new("/"),
     )?;
-    assert_eq!(own.host_path, h_bottom.path().join("own.txt"));
+    assert_eq!(own.host_path().unwrap(), h_bottom.path().join("own.txt"));
 
     // Freeze the top upper → the middle lower becomes uncaptured.
     overlay_fs(&mut vfs).layers[2].freeze();
@@ -440,14 +440,14 @@ fn test_hlh_segment_boundary_and_freeze() -> io::Result<()> {
         Links::Follow,
         Path::new("/"),
     )?;
-    assert_eq!(own2.host_path, h_bottom.path().join("own.txt"));
+    assert_eq!(own2.host_path().unwrap(), h_bottom.path().join("own.txt"));
     let new = vfs.resolve(
         Path::new("/work/new.txt"),
         Intent::Write,
         Links::Follow,
         Path::new("/"),
     )?;
-    assert_eq!(new.host_path, h_bottom.path().join("new.txt"));
+    assert_eq!(new.host_path().unwrap(), h_bottom.path().join("new.txt"));
     // The aggregate mode is still ReadWrite (one live upper remains).
     assert_eq!(overlay_fs(&mut vfs).mode(), AccessMode::ReadWrite);
     Ok(())
@@ -504,7 +504,7 @@ fn test_freeze_all_then_thaw_top() -> io::Result<()> {
     vfs.commit(&res.mutations)?;
     // Copy-up goes to the top (the only live upper) — from the topmost layer
     // holding the file (U1, now frozen).
-    assert_eq!(res.host_path, u2.path().join("f.txt"));
+    assert_eq!(res.host_path().unwrap(), u2.path().join("f.txt"));
     assert_eq!(fs::read_to_string(u2.path().join("f.txt"))?, "u1");
     Ok(())
 }
@@ -540,7 +540,7 @@ fn test_freeze_clears_resolution_cache() -> io::Result<()> {
         Links::Follow,
         Path::new("/"),
     )?;
-    assert_eq!(res.host_path, upper.path().join("base.txt"));
+    assert_eq!(res.host_path().unwrap(), upper.path().join("base.txt"));
 
     // Freeze — the cached Ok must not be served afterwards.
     vfs.freeze_mount(Path::new("/work")).unwrap();
@@ -577,11 +577,10 @@ fn test_epoch_rejects_stale_and_late_inserts() -> io::Result<()> {
     };
     let res = ResolutionResult {
         guest_path: PathBuf::from("/work/f.txt"),
-        host_path: PathBuf::from("/host/f.txt"),
+        backing: HostBacking::Host(PathBuf::from("/host/f.txt")),
         mutations: Vec::new(),
         post_mutations: Vec::new(),
         suppress_syscall: false,
-        is_virtual: false,
         is_mount_transformed: true,
         file_type: None,
     };

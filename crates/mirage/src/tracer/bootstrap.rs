@@ -832,19 +832,27 @@ enum WorkdirProbe {
 
 fn probe_workdir(vfs: &VFS, guest_dir: &Path) -> Result<WorkdirProbe> {
     match vfs.resolve(guest_dir, Intent::Read, Links::Follow, Path::new("/")) {
-        Ok(res) if !res.is_virtual && res.host_path.is_dir() => {
-            Ok(WorkdirProbe::Existing(res.host_path))
-        }
-        Ok(res) if !res.is_virtual && res.host_path.exists() => {
-            Err(io::Error::from_raw_os_error(libc::ENOTDIR)).with_context(|| {
-                format!(
-                    "Working directory '{}' resolved to '{}' which is not a directory",
-                    guest_dir.display(),
-                    res.host_path.display(),
-                )
-            })
-        }
-        Ok(res) => Ok(WorkdirProbe::Missing(Some(res.host_path))),
+        Ok(res) => match res.backing {
+            vfs::HostBacking::Host(p) if p.is_dir() => Ok(WorkdirProbe::Existing(p)),
+            vfs::HostBacking::Host(p) if p.exists() => {
+                Err(io::Error::from_raw_os_error(libc::ENOTDIR)).with_context(|| {
+                    format!(
+                        "Working directory '{}' resolved to '{}' which is not a directory",
+                        guest_dir.display(),
+                        p.display(),
+                    )
+                })
+            }
+            vfs::HostBacking::Host(p) => Ok(WorkdirProbe::Missing(Some(p))),
+            vfs::HostBacking::Virtual(v)
+                if v.is_dir()
+                    && (vfs.is_path_mount_point(guest_dir)
+                        || !vfs.is_ancestor_of_mount(guest_dir)) =>
+            {
+                Ok(WorkdirProbe::Existing(PathBuf::new()))
+            }
+            vfs::HostBacking::Virtual(_) => Ok(WorkdirProbe::Missing(None)),
+        },
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(WorkdirProbe::Missing(None)),
         Err(e) => Err(e).with_context(|| {
             format!(
@@ -864,10 +872,16 @@ fn mkdir_single_component(vfs: &VFS, guest_dir: &Path) -> Result<PathBuf> {
                 guest_dir.display()
             )
         })?;
+    let host_path = res.try_host_path().with_context(|| {
+        format!(
+            "Failed to create working directory '{}' through VFS",
+            guest_dir.display()
+        )
+    })?;
     let result = (|| -> io::Result<()> {
         vfs.commit(&res.mutations)?;
-        if !res.host_path.exists() {
-            fs::create_dir(&res.host_path)?;
+        if !host_path.exists() {
+            fs::create_dir(host_path)?;
         }
         vfs.commit_post(&res.post_mutations)
     })();
@@ -878,10 +892,10 @@ fn mkdir_single_component(vfs: &VFS, guest_dir: &Path) -> Result<PathBuf> {
         format!(
             "Failed to create working directory '{}' at '{}'",
             guest_dir.display(),
-            res.host_path.display()
+            host_path.display()
         )
     })?;
-    Ok(res.host_path)
+    Ok(host_path.to_path_buf())
 }
 
 /// Resolve the guest working directory to a host directory, optionally
@@ -1388,7 +1402,9 @@ impl Bootstrap {
             let resolved_bin = vfs
                 .resolve(Path::new(&cmd), Intent::Read, Links::Follow, guest_workdir)
                 .with_context(|| format!("Failed to resolve command {:?}", cmd))?;
-            let host_bin_path = &resolved_bin.host_path;
+            let host_bin_path = resolved_bin
+                .try_host_path_or(libc::EACCES)
+                .with_context(|| format!("Command {:?} has no host backing", cmd))?;
 
             if let Ok(file) = fs::File::open(host_bin_path)
                 && let Some(shebang) = read_script_interpreter(file)?
@@ -1431,16 +1447,23 @@ impl Bootstrap {
                         )
                     })?;
                 if resolved_interp.is_mount_transformed {
+                    let host_interp = resolved_interp
+                        .try_host_path_or(libc::EACCES)
+                        .with_context(|| {
+                            format!(
+                                "ELF interpreter {:?} for {:?} has no host backing",
+                                interp_guest, cmd
+                            )
+                        })?;
                     info!(
                         guest_interp = ?interp_guest,
-                        host_interp = %resolved_interp.host_path.display(),
+                        host_interp = %host_interp.display(),
                         "PT_INTERP is virtualized, bootstrapping via loader"
                     );
-                    resolved_interp.host_path.try_to_crope().nix()?;
+                    host_interp.try_to_crope().nix()?;
                     interp_guest.try_to_crope().nix()?;
                     let orig_argv0 = argv.first().cloned();
-                    let use_argv0 =
-                        orig_argv0.is_some() && loader_supports_argv0(&resolved_interp.host_path);
+                    let use_argv0 = orig_argv0.is_some() && loader_supports_argv0(host_interp);
                     let mut new_argv =
                         Vec::with_capacity(argv.len() + if use_argv0 { 3 } else { 1 });
                     new_argv.push(interp_guest);
@@ -1453,7 +1476,7 @@ impl Bootstrap {
                     }
                     new_argv.extend(argv.into_iter().skip(1));
                     return Ok((
-                        resolved_interp.host_path.into_os_string(),
+                        host_interp.to_path_buf().into_os_string(),
                         new_argv,
                         guest_exe_path,
                     ));
@@ -1461,7 +1484,11 @@ impl Bootstrap {
             }
 
             host_bin_path.try_to_crope().nix()?;
-            return Ok((host_bin_path.clone().into_os_string(), argv, guest_exe_path));
+            return Ok((
+                host_bin_path.to_path_buf().into_os_string(),
+                argv,
+                guest_exe_path,
+            ));
         }
 
         bail!(

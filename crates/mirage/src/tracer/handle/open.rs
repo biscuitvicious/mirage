@@ -4,6 +4,7 @@ use crate::tracer::{thread::TracedThread, work_state::CurrentSyscall};
 
 pub fn track_exit(thread: &mut TracedThread, syscall: &mut CurrentSyscall) {
     let pending_uts = thread.work.pending_uts_open.take();
+    let _pending_virtual_file = thread.work.pending_virtual_file_open.take();
     let is_synthetic = syscall.tracked.open_is_synthetic;
     let is_cloexec = syscall.tracked.open_is_cloexec;
     let is_opath = syscall.tracked.open_is_opath;

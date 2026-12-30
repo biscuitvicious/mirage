@@ -314,7 +314,11 @@ fn resolve_unix_sockaddr_entry(
             .resolve(&guest_path, Intent::Read, Links::Stop, &cwd)
         {
             Ok(existing) => {
-                if existing.suppress_syscall || fs::symlink_metadata(&existing.host_path).is_ok() {
+                if existing.suppress_syscall
+                    || existing
+                        .host_path()
+                        .is_some_and(|hp| fs::symlink_metadata(hp).is_ok())
+                {
                     debug!(
                         ?guest_path,
                         "AF_UNIX bind target already exists, suppressing with EADDRINUSE"
@@ -385,7 +389,20 @@ fn resolve_unix_sockaddr_entry(
         return Ok(UnixSockaddrRewrite::Suppressed);
     }
 
-    if !resolved.is_mount_transformed && resolved.host_path == original_path {
+    let is_mount_transformed = resolved.is_mount_transformed;
+    let resolved_host_path = match resolved.try_into_host_path_or(if is_bind {
+        libc::EADDRINUSE
+    } else {
+        libc::ECONNREFUSED
+    }) {
+        Ok(hp) => hp,
+        Err(e) => {
+            super::suppress(thread, syscall, Err(e.into_nix()))?;
+            return Ok(UnixSockaddrRewrite::Suppressed);
+        }
+    };
+
+    if !is_mount_transformed && resolved_host_path == original_path {
         return Ok(UnixSockaddrRewrite::Passthrough);
     }
 
@@ -393,7 +410,7 @@ fn resolve_unix_sockaddr_entry(
     // absolute host path exceeds 108 bytes, try expressing it relative to the
     // tracee's real host CWD before failing with ENAMETOOLONG.
     let wire_path: Cow<'_, Path> = {
-        let abs = resolved.host_path.as_path();
+        let abs = resolved_host_path.as_path();
         if abs.as_os_str().as_bytes().len() <= UNIX_PATH_MAX {
             Cow::Borrowed(abs)
         } else {
@@ -421,7 +438,7 @@ fn resolve_unix_sockaddr_entry(
         Err(errno) => {
             debug!(
                 syscall = %syscall.nr,
-                host_path = ?resolved.host_path,
+                host_path = ?resolved_host_path,
                 len = wire_bytes.len(),
                 "AF_UNIX resolved host path exceeds UNIX_PATH_MAX (108), suppressing with ENAMETOOLONG"
             );
@@ -434,7 +451,7 @@ fn resolve_unix_sockaddr_entry(
         let wire_owned = wire_path.into_owned();
         Some(PendingUnixBind {
             wire_path: wire_owned,
-            host_path: resolved.host_path,
+            host_path: resolved_host_path,
             guest_path: original_path.to_path_buf(),
         })
     } else {

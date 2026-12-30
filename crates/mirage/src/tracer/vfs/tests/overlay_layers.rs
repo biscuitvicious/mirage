@@ -32,8 +32,8 @@ fn test_layer_stack_l_readonly_only() -> io::Result<()> {
         Links::Follow,
         Path::new("/"),
     )?;
-    assert_eq!(res.host_path, lower.path().join("immutable.txt"));
-    assert_eq!(fs::read_to_string(&res.host_path)?, "ro_content");
+    assert_eq!(res.host_path().unwrap(), lower.path().join("immutable.txt"));
+    assert_eq!(fs::read_to_string(res.host_path().unwrap())?, "ro_content");
 
     // 2. is_read_only returns Ok(true)
     assert!(
@@ -80,7 +80,7 @@ fn test_layer_stack_h_upper_only() -> io::Result<()> {
         Links::Follow,
         Path::new("/"),
     )?;
-    assert_eq!(res.host_path, upper.path().join("existing.txt"));
+    assert_eq!(res.host_path().unwrap(), upper.path().join("existing.txt"));
 
     // 2. is_read_only returns Ok(false)
     assert!(
@@ -95,7 +95,10 @@ fn test_layer_stack_h_upper_only() -> io::Result<()> {
         Links::Follow,
         Path::new("/"),
     )?;
-    assert_eq!(write_res.host_path, upper.path().join("new_file.txt"));
+    assert_eq!(
+        write_res.host_path().unwrap(),
+        upper.path().join("new_file.txt")
+    );
 
     Ok(())
 }
@@ -134,8 +137,14 @@ fn test_layer_stack_ll_dual_lower_shadowing() -> io::Result<()> {
         Links::Follow,
         Path::new("/"),
     )?;
-    assert_eq!(res_shared.host_path, lower2.path().join("shared.txt"));
-    assert_eq!(fs::read_to_string(&res_shared.host_path)?, "top_layer2");
+    assert_eq!(
+        res_shared.host_path().unwrap(),
+        lower2.path().join("shared.txt")
+    );
+    assert_eq!(
+        fs::read_to_string(res_shared.host_path().unwrap())?,
+        "top_layer2"
+    );
 
     // 2. Unique files resolve to their respective lower layers
     let res_l1 = vfs.resolve(
@@ -144,7 +153,10 @@ fn test_layer_stack_ll_dual_lower_shadowing() -> io::Result<()> {
         Links::Follow,
         Path::new("/"),
     )?;
-    assert_eq!(res_l1.host_path, lower1.path().join("only_l1.txt"));
+    assert_eq!(
+        res_l1.host_path().unwrap(),
+        lower1.path().join("only_l1.txt")
+    );
 
     let res_l2 = vfs.resolve(
         Path::new("/work/only_l2.txt"),
@@ -152,7 +164,10 @@ fn test_layer_stack_ll_dual_lower_shadowing() -> io::Result<()> {
         Links::Follow,
         Path::new("/"),
     )?;
-    assert_eq!(res_l2.host_path, lower2.path().join("only_l2.txt"));
+    assert_eq!(
+        res_l2.host_path().unwrap(),
+        lower2.path().join("only_l2.txt")
+    );
 
     // 3. Write attempts on dual lower fail with EROFS
     let write_res = vfs.resolve(
@@ -198,7 +213,7 @@ fn test_layer_stack_lh_standard_overlay() -> io::Result<()> {
         Links::Follow,
         Path::new("/"),
     )?;
-    assert_eq!(res_read.host_path, lower.path().join("base.txt"));
+    assert_eq!(res_read.host_path().unwrap(), lower.path().join("base.txt"));
 
     // 2. Write intent plans copy-up mutation, committing applies copy-up to upper
     let res_write = vfs.resolve(
@@ -208,7 +223,10 @@ fn test_layer_stack_lh_standard_overlay() -> io::Result<()> {
         Path::new("/"),
     )?;
     vfs.commit(&res_write.mutations)?;
-    assert_eq!(res_write.host_path, upper.path().join("base.txt"));
+    assert_eq!(
+        res_write.host_path().unwrap(),
+        upper.path().join("base.txt")
+    );
     assert!(upper.path().join("base.txt").exists());
 
     Ok(())
@@ -248,7 +266,10 @@ fn test_layer_stack_llh_multi_lower_upper() -> io::Result<()> {
         Links::Follow,
         Path::new("/"),
     )?;
-    assert_eq!(res_read.host_path, lower2.path().join("file.txt"));
+    assert_eq!(
+        res_read.host_path().unwrap(),
+        lower2.path().join("file.txt")
+    );
 
     // 2. Write triggers copy-up of lower2 content to upper
     let res_write = vfs.resolve(
@@ -258,7 +279,10 @@ fn test_layer_stack_llh_multi_lower_upper() -> io::Result<()> {
         Path::new("/"),
     )?;
     vfs.commit(&res_write.mutations)?;
-    assert_eq!(res_write.host_path, upper.path().join("file.txt"));
+    assert_eq!(
+        res_write.host_path().unwrap(),
+        upper.path().join("file.txt")
+    );
     assert_eq!(fs::read_to_string(upper.path().join("file.txt"))?, "ver2");
 
     // 3. Rename creates whiteout in upper masking lower layers
@@ -311,8 +335,14 @@ fn test_layer_stack_llllllh_deep_lower_stacking() -> io::Result<()> {
         Links::Follow,
         Path::new("/"),
     )?;
-    assert_eq!(res_deep.host_path, lowers[5].path().join("deep.txt"));
-    assert_eq!(fs::read_to_string(&res_deep.host_path)?, "version_6");
+    assert_eq!(
+        res_deep.host_path().unwrap(),
+        lowers[5].path().join("deep.txt")
+    );
+    assert_eq!(
+        fs::read_to_string(res_deep.host_path().unwrap())?,
+        "version_6"
+    );
 
     // 2. Unique files resolve to their exact lower layer
     let res_l1 = vfs.resolve(
@@ -321,7 +351,10 @@ fn test_layer_stack_llllllh_deep_lower_stacking() -> io::Result<()> {
         Links::Follow,
         Path::new("/"),
     )?;
-    assert_eq!(res_l1.host_path, lowers[0].path().join("deep_l1.txt"));
+    assert_eq!(
+        res_l1.host_path().unwrap(),
+        lowers[0].path().join("deep_l1.txt")
+    );
 
     let res_l4 = vfs.resolve(
         Path::new("/work/deep_l4.txt"),
@@ -329,7 +362,10 @@ fn test_layer_stack_llllllh_deep_lower_stacking() -> io::Result<()> {
         Links::Follow,
         Path::new("/"),
     )?;
-    assert_eq!(res_l4.host_path, lowers[3].path().join("deep_l4.txt"));
+    assert_eq!(
+        res_l4.host_path().unwrap(),
+        lowers[3].path().join("deep_l4.txt")
+    );
 
     // 3. Write triggers copy-up from lower6 to upper
     let res_write = vfs.resolve(
@@ -339,7 +375,10 @@ fn test_layer_stack_llllllh_deep_lower_stacking() -> io::Result<()> {
         Path::new("/"),
     )?;
     vfs.commit(&res_write.mutations)?;
-    assert_eq!(res_write.host_path, upper.path().join("deep.txt"));
+    assert_eq!(
+        res_write.host_path().unwrap(),
+        upper.path().join("deep.txt")
+    );
     assert_eq!(
         fs::read_to_string(upper.path().join("deep.txt"))?,
         "version_6"
@@ -394,8 +433,11 @@ fn test_layer_stack_llhlh_interleaved_stacker() -> io::Result<()> {
         Links::Follow,
         Path::new("/"),
     )?;
-    assert_eq!(res_read.host_path, lower3.path().join("file.txt"));
-    assert_eq!(fs::read_to_string(&res_read.host_path)?, "l3");
+    assert_eq!(
+        res_read.host_path().unwrap(),
+        lower3.path().join("file.txt")
+    );
+    assert_eq!(fs::read_to_string(res_read.host_path().unwrap())?, "l3");
 
     // 2. Write triggers copy-up from lower3 to the topmost writable upper (upper2)
     let res_write = vfs.resolve(
@@ -405,7 +447,10 @@ fn test_layer_stack_llhlh_interleaved_stacker() -> io::Result<()> {
         Path::new("/"),
     )?;
     vfs.commit(&res_write.mutations)?;
-    assert_eq!(res_write.host_path, upper2.path().join("file.txt"));
+    assert_eq!(
+        res_write.host_path().unwrap(),
+        upper2.path().join("file.txt")
+    );
     assert_eq!(fs::read_to_string(upper2.path().join("file.txt"))?, "l3");
 
     Ok(())
@@ -454,7 +499,7 @@ fn test_layer_stack_hl_upper_below_lower() -> io::Result<()> {
         Links::Follow,
         Path::new("/"),
     )?;
-    assert_eq!(read_l.host_path, l.path().join("in_l.txt"));
+    assert_eq!(read_l.host_path().unwrap(), l.path().join("in_l.txt"));
 
     // 2. Upper-resident file writes in place.
     let write_h = vfs.resolve(
@@ -463,7 +508,7 @@ fn test_layer_stack_hl_upper_below_lower() -> io::Result<()> {
         Links::Follow,
         Path::new("/"),
     )?;
-    assert_eq!(write_h.host_path, h.path().join("in_h.txt"));
+    assert_eq!(write_h.host_path().unwrap(), h.path().join("in_h.txt"));
 
     // 3. New file lands in the bottom upper.
     let new = vfs.resolve(
@@ -472,7 +517,7 @@ fn test_layer_stack_hl_upper_below_lower() -> io::Result<()> {
         Links::Follow,
         Path::new("/"),
     )?;
-    assert_eq!(new.host_path, h.path().join("new.txt"));
+    assert_eq!(new.host_path().unwrap(), h.path().join("new.txt"));
     Ok(())
 }
 
@@ -514,7 +559,7 @@ fn test_layer_stack_hlh_segment_boundary() -> io::Result<()> {
         Path::new("/"),
     )?;
     vfs.commit(&mid.mutations)?;
-    assert_eq!(mid.host_path, h_top.path().join("mid.txt"));
+    assert_eq!(mid.host_path().unwrap(), h_top.path().join("mid.txt"));
 
     // 2. Bottom-upper file is visible and writable in place (not shadowed).
     let own = vfs.resolve(
@@ -523,7 +568,7 @@ fn test_layer_stack_hlh_segment_boundary() -> io::Result<()> {
         Links::Follow,
         Path::new("/"),
     )?;
-    assert_eq!(own.host_path, h_bottom.path().join("own.txt"));
+    assert_eq!(own.host_path().unwrap(), h_bottom.path().join("own.txt"));
 
     // 3. New file lands in the topmost upper.
     let new = vfs.resolve(
@@ -532,7 +577,7 @@ fn test_layer_stack_hlh_segment_boundary() -> io::Result<()> {
         Links::Follow,
         Path::new("/"),
     )?;
-    assert_eq!(new.host_path, h_top.path().join("new.txt"));
+    assert_eq!(new.host_path().unwrap(), h_top.path().join("new.txt"));
     Ok(())
 }
 
@@ -586,7 +631,7 @@ fn test_layer_stack_lllhlh_deep_interleave() -> io::Result<()> {
         Path::new("/"),
     )?;
     vfs.commit(&l2w.mutations)?;
-    assert_eq!(l2w.host_path, u1.path().join("l2.txt"));
+    assert_eq!(l2w.host_path().unwrap(), u1.path().join("l2.txt"));
 
     // 2. l4.txt (segment of U2) copies up to U2.
     let l4w = vfs.resolve(
@@ -596,7 +641,7 @@ fn test_layer_stack_lllhlh_deep_interleave() -> io::Result<()> {
         Path::new("/"),
     )?;
     vfs.commit(&l4w.mutations)?;
-    assert_eq!(l4w.host_path, u2.path().join("l4.txt"));
+    assert_eq!(l4w.host_path().unwrap(), u2.path().join("l4.txt"));
 
     Ok(())
 }

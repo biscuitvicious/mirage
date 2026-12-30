@@ -294,6 +294,11 @@ pub enum Mount {
         /// top/newest. Each layer's path is unresolved.
         layers: Vec<OverlayLayer>,
     },
+    /// Purely virtual, read-only empty directory with no host backing.
+    Empty {
+        /// Guest mount point.
+        mount_point: PathBuf,
+    },
 }
 
 impl Mount {
@@ -302,7 +307,8 @@ impl Mount {
         match self {
             Self::Identity { mount_point, .. }
             | Self::Bind { mount_point, .. }
-            | Self::Overlay { mount_point, .. } => mount_point,
+            | Self::Overlay { mount_point, .. }
+            | Self::Empty { mount_point } => mount_point,
         }
     }
 
@@ -330,6 +336,7 @@ impl Mount {
                 mount_point: new,
                 layers,
             },
+            Mount::Empty { .. } => Mount::Empty { mount_point: new },
         }
     }
 }
@@ -553,6 +560,7 @@ fn classify_and_parse_os(input: &OsStr) -> Result<Mount, ParseMountError> {
                     mode: Some(AccessMode::ReadWrite),
                     host: first,
                 }),
+                b"empty" => Ok(Mount::Empty { mount_point: first }),
                 other => {
                     // Bind without explicit mode (None)
                     Ok(Mount::Bind {
@@ -693,6 +701,11 @@ impl Mount {
                         }
                     }
                 }
+                s
+            }
+            Mount::Empty { mount_point } => {
+                let mut s = percent_encode_os(mount_point.as_os_str());
+                s.push(":empty");
                 s
             }
         }
@@ -843,6 +856,7 @@ impl Mount {
             Mount::Overlay { layers, .. } => layers
                 .iter()
                 .any(|l| matches!(l, OverlayLayer::Upper { .. })),
+            Mount::Empty { .. } => false,
         }
     }
 
@@ -873,6 +887,7 @@ impl Mount {
                 }
                 None
             }
+            Mount::Empty { .. } => None,
         }
     }
 }
@@ -921,7 +936,7 @@ impl VFS {
                     }]
                 }
                 Some(Mount::Overlay { layers, .. }) => layers.clone(),
-                None => Vec::new(),
+                Some(Mount::Empty { .. }) | None => Vec::new(),
             };
 
             // Add the new layer.

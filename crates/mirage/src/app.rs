@@ -315,6 +315,18 @@ mod tests {
     }
 
     #[test]
+    fn test_cli_mount_value_parser_empty() {
+        let args = Args::parse_from(["mirage", "-m", "/empty:empty", "--", "/bin/sh"]);
+        assert_eq!(args.mount.len(), 1);
+        assert_eq!(
+            args.mount[0],
+            Mount::Empty {
+                mount_point: PathBuf::from("/empty"),
+            }
+        );
+    }
+
+    #[test]
     fn test_cli_hostname_defaults() {
         let args = Args::parse_from(["mirage", "--", "/bin/true"]);
         assert_eq!(args.hostname, None);

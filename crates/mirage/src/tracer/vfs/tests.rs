@@ -10,6 +10,7 @@ pub mod readdir;
 pub mod resurrection;
 pub mod security;
 pub mod snapshot;
+pub mod virtual_fs;
 
 use super::*;
 

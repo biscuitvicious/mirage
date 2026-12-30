@@ -5,9 +5,6 @@
 //! (canonicalized paths, opened anchors, resolved access mode) are populated
 //! during [`prepare`](Filesystem::prepare).  `origin()` returns the original
 //! pre-resolve `Mount` for display and round-tripping.
-//!
-//! `EmptyFilesystem` is the one exception: it is created programmatically and
-//! has no `Mount` origin.
 
 #![allow(clippy::too_many_arguments)]
 
@@ -24,11 +21,12 @@ use tracing::{debug, trace};
 use std::collections::{HashMap, HashSet};
 
 use super::{
-    AccessMode, DirEntry, Intent, PostSyscallMutation, ResolutionResult, VFS, VfsMutation,
-    WH_WH_OPQ, decode_overlay_name, encode_overlay_name, is_whiteout_present, join_overlay_encoded,
+    AccessMode, DirEntry, HostBacking, Intent, PostSyscallMutation, ResolutionResult, VFS,
+    VfsMutation, VirtualEntry, VirtualStat, WH_WH_OPQ, decode_overlay_name, encode_overlay_name,
+    is_whiteout_present, join_overlay_encoded,
     mount::{AnchoredPath, Mount, OverlayLayer, OverlayLayerKind},
     read_whiteout_target,
-    resolve::{EMPTY_MOUNT_DIR, ResolveContext, is_in_upper, is_opaque_in_upper},
+    resolve::{ResolveContext, is_in_upper, is_opaque_in_upper},
     wh_path, wh_target_payload,
 };
 
@@ -54,8 +52,8 @@ pub trait Filesystem: fmt::Debug + Send + Sync {
     ///
     /// The origin is mutated in-place by [`prepare`](Self::prepare), so it
     /// reflects the post-canonicalization state rather than the raw CLI spec.
-    /// Returns `None` for programmatically constructed filesystems such as
-    /// [`EmptyFilesystem`].
+    /// Returns `None` for custom programmatically constructed filesystems
+    /// that do not originate from a [`Mount`] spec.
     fn origin(&self) -> Option<&Mount>;
 
     /// Try to map a host path back to a guest path through this filesystem.
@@ -178,6 +176,34 @@ pub trait Filesystem: fmt::Debug + Send + Sync {
         get_inode: &dyn Fn(u64, u64) -> u64,
     ) {
         let _ = (sub_path, entries, whiteouts, get_inode);
+    }
+
+    // ── Virtual / emulated filesystem hooks ──────────────────────────────
+
+    /// Optional synthesized `stat`/`statx` attributes for a purely virtual
+    /// entry under this filesystem. Returning `None` falls back to synthesizing
+    /// from [`VirtualEntry`].
+    fn virtual_stat(&self, _sub_path: &Path, _entry: &VirtualEntry) -> Option<VirtualStat> {
+        None
+    }
+
+    /// Optional synthesized directory entries for a purely virtual directory
+    /// under this filesystem (`.` and `..` and child mounts are merged by
+    /// `VFS::readdir`).
+    fn virtual_readdir(&self, _sub_path: &Path) -> Option<Vec<DirEntry>> {
+        None
+    }
+
+    /// Optional symlink target payload for a purely virtual symlink under this
+    /// filesystem. Returning `None` falls back to [`VirtualEntry::readlink_target`].
+    fn virtual_readlink(&self, _sub_path: &Path) -> Option<OsString> {
+        None
+    }
+
+    /// Optional byte payload materialized into an anonymous `memfd` (or temp
+    /// file on Android) when a purely virtual regular file is opened.
+    fn virtual_open_content(&self, _sub_path: &Path) -> Option<Vec<u8>> {
+        None
     }
 
     // ── rmdir_virtual lower-layer checks ────────────────────────────────
@@ -304,6 +330,7 @@ impl Mount {
                     layers: unresolved,
                 })
             }
+            Mount::Empty { mount_point } => Box::new(EmptyFilesystem::new(mount_point)),
         }
     }
 }
@@ -1048,16 +1075,29 @@ pub(super) fn resolve_layer_stack(
         } else if let Some(low) = layers.iter().rfind(|l| l.is_lower()) {
             low.path().to_path_buf()
         } else {
-            EMPTY_MOUNT_DIR.clone()
+            if op == Intent::Mkdir {
+                return Err(io::Error::from_raw_os_error(libc::EEXIST));
+            }
+            if op.is_delete() {
+                return Err(io::Error::from_raw_os_error(libc::EBUSY));
+            }
+            return Ok(ResolutionResult {
+                mutations: Vec::new(),
+                post_mutations: Vec::new(),
+                guest_path: original_path.to_path_buf(),
+                backing: HostBacking::Virtual(VirtualEntry::dir(false)),
+                suppress_syscall: true,
+                is_mount_transformed: true,
+                file_type: None,
+            });
         };
         ctx.fingerprint.record(&path);
         return Ok(ResolutionResult {
             mutations: Vec::new(),
             post_mutations: Vec::new(),
             guest_path: original_path.to_path_buf(),
-            host_path: path,
+            backing: HostBacking::Host(path),
             suppress_syscall: false,
-            is_virtual: false,
             is_mount_transformed: true,
             file_type: None,
         });
@@ -1400,9 +1440,8 @@ pub(super) fn resolve_layer_stack(
                 mutations: Vec::new(),
                 post_mutations: Vec::new(),
                 guest_path: original_path.to_path_buf(),
-                host_path: found_lower_path,
+                backing: HostBacking::Host(found_lower_path),
                 suppress_syscall: false,
-                is_virtual: false,
                 is_mount_transformed: true,
                 file_type: final_file_type,
             });
@@ -1442,9 +1481,8 @@ pub(super) fn resolve_layer_stack(
                     mutations: Vec::new(),
                     post_mutations: Vec::new(),
                     guest_path: original_path.to_path_buf(),
-                    host_path: path,
+                    backing: HostBacking::Host(path),
                     suppress_syscall: false,
-                    is_virtual: false,
                     is_mount_transformed: true,
                     file_type: final_file_type,
                 });
@@ -1479,9 +1517,8 @@ pub(super) fn resolve_layer_stack(
                 mutations: Vec::new(),
                 post_mutations: Vec::new(),
                 guest_path: original_path.to_path_buf(),
-                host_path: target_upper_path,
+                backing: HostBacking::Host(target_upper_path),
                 suppress_syscall: op == Intent::CopyUp,
-                is_virtual: false,
                 is_mount_transformed: true,
                 file_type: final_file_type
                     .or_else(|| found_lower_path_meta.as_ref().map(|m| m.file_type())),
@@ -1519,9 +1556,8 @@ pub(super) fn resolve_layer_stack(
                 mutations: Vec::new(),
                 post_mutations: Vec::new(),
                 guest_path: original_path.to_path_buf(),
-                host_path: target_upper_path,
+                backing: HostBacking::Host(target_upper_path),
                 suppress_syscall: true,
-                is_virtual: false,
                 is_mount_transformed: true,
                 file_type: final_file_type,
             })
@@ -1548,9 +1584,8 @@ pub(super) fn resolve_layer_stack(
                 mutations: Vec::new(),
                 post_mutations: Vec::new(),
                 guest_path: original_path.to_path_buf(),
-                host_path,
+                backing: HostBacking::Host(host_path),
                 suppress_syscall: false,
-                is_virtual: false,
                 is_mount_transformed: true,
                 file_type: final_file_type,
             })
@@ -1561,9 +1596,10 @@ pub(super) fn resolve_layer_stack(
                 mutations: Vec::new(),
                 post_mutations: Vec::new(),
                 guest_path: original_path.to_path_buf(),
-                host_path: current_top,
+                backing: HostBacking::Virtual(VirtualEntry::dir(
+                    upper.is_some() && vfs.has_writable_mount_below(original_path),
+                )),
                 suppress_syscall: true,
-                is_virtual: true,
                 is_mount_transformed: true,
                 file_type: final_file_type,
             });
@@ -1610,9 +1646,8 @@ pub(super) fn resolve_layer_stack(
             mutations: Vec::new(),
             post_mutations: Vec::new(),
             guest_path: original_path.to_path_buf(),
-            host_path: current_top,
+            backing: HostBacking::Host(current_top),
             suppress_syscall: false,
-            is_virtual: false,
             is_mount_transformed: true, // Mount transformation
             file_type: final_file_type,
         })
@@ -1668,9 +1703,8 @@ pub(super) fn resolve_simple(
             mutations: Vec::new(),
             post_mutations: Vec::new(),
             guest_path: original_path.to_path_buf(),
-            host_path: host_target.to_path_buf(),
+            backing: HostBacking::Host(host_target.to_path_buf()),
             suppress_syscall: false,
-            is_virtual: false,
             is_mount_transformed: true,
             file_type: None,
         });
@@ -1704,9 +1738,8 @@ pub(super) fn resolve_simple(
                         mutations: Vec::new(),
                         post_mutations: Vec::new(),
                         guest_path: original_path.to_path_buf(),
-                        host_path: current_host,
+                        backing: HostBacking::Host(current_host),
                         suppress_syscall: false,
-                        is_virtual: false,
                         is_mount_transformed: true,
                         file_type: Some(meta.file_type()),
                     });
@@ -1750,9 +1783,8 @@ pub(super) fn resolve_simple(
                         mutations: Vec::new(),
                         post_mutations: Vec::new(),
                         guest_path: original_path.to_path_buf(),
-                        host_path: current_host,
+                        backing: HostBacking::Host(current_host),
                         suppress_syscall: false,
-                        is_virtual: false,
                         is_mount_transformed: true,
                         file_type: None,
                     });
@@ -1771,9 +1803,8 @@ pub(super) fn resolve_simple(
         mutations: Vec::new(),
         post_mutations: Vec::new(),
         guest_path: original_path.to_path_buf(),
-        host_path: current_host,
+        backing: HostBacking::Host(current_host),
         suppress_syscall: false,
-        is_virtual: false,
         is_mount_transformed: true,
         file_type: None,
     })
@@ -1789,8 +1820,8 @@ pub(super) fn resolve_simple(
 /// - Mkdir intent: plan directory creation in the nearest writable parent mount (mkdir-on-demand).
 /// - Other writes: EBUSY.
 pub(super) fn handle_virtual_ancestor(
-    _vfs: &VFS,
-    _current_guest: &Path,
+    vfs: &VFS,
+    current_guest: &Path,
     current_host: &Path,
     original_path: &Path,
     op: Intent,
@@ -1804,9 +1835,8 @@ pub(super) fn handle_virtual_ancestor(
                     mutations: Vec::new(),
                     post_mutations: Vec::new(),
                     guest_path: original_path.to_path_buf(),
-                    host_path: current_host.to_path_buf(),
+                    backing: HostBacking::Host(current_host.to_path_buf()),
                     suppress_syscall: false,
-                    is_virtual: false,
                     is_mount_transformed: true,
                     file_type: None,
                 })
@@ -1815,9 +1845,10 @@ pub(super) fn handle_virtual_ancestor(
                     mutations: Vec::new(),
                     post_mutations: Vec::new(),
                     guest_path: original_path.to_path_buf(),
-                    host_path: current_host.to_path_buf(),
+                    backing: HostBacking::Virtual(VirtualEntry::dir(
+                        writable && vfs.has_writable_mount_below(current_guest),
+                    )),
                     suppress_syscall: true,
-                    is_virtual: true,
                     is_mount_transformed: true,
                     file_type: None,
                 })
@@ -1842,9 +1873,8 @@ pub(super) fn handle_virtual_ancestor(
                 mutations: Vec::new(),
                 post_mutations: Vec::new(),
                 guest_path: original_path.to_path_buf(),
-                host_path,
+                backing: HostBacking::Host(host_path),
                 suppress_syscall: false,
-                is_virtual: true,
                 is_mount_transformed: true,
                 file_type: None,
             })
@@ -1862,16 +1892,21 @@ pub(super) fn handle_virtual_ancestor(
 
 // ── EmptyFilesystem ────────────────────────────────────────────────────────
 
-/// A logical filesystem that presents an empty, read-only directory at a guest
-/// path.
-///
-/// Unlike the other implementations this filesystem has no `Mount` origin — it
-/// is always created programmatically.  Once Phase 12 (syscall emulation) is
-/// in place, resolution of sub-paths will be handled via fabricated responses
-/// instead of a real sentinel directory.
+/// A purely virtual filesystem presenting an empty, read-only directory at a
+/// guest path with no host backing directory on disk.
 #[derive(Clone, Debug)]
 pub struct EmptyFilesystem {
-    pub mount_point: PathBuf,
+    pub origin: Mount,
+}
+
+impl EmptyFilesystem {
+    pub fn new(mount_point: impl Into<PathBuf>) -> Self {
+        Self {
+            origin: Mount::Empty {
+                mount_point: mount_point.into(),
+            },
+        }
+    }
 }
 
 impl Filesystem for EmptyFilesystem {
@@ -1888,7 +1923,7 @@ impl Filesystem for EmptyFilesystem {
     }
 
     fn origin(&self) -> Option<&Mount> {
-        None
+        Some(&self.origin)
     }
 
     fn try_unmap_host_path(&self, _host_path: &Path) -> Option<PathBuf> {
@@ -1896,7 +1931,7 @@ impl Filesystem for EmptyFilesystem {
     }
 
     fn mount_point(&self) -> &Path {
-        &self.mount_point
+        self.origin.mount_point()
     }
 
     fn has_writable_layer(&self) -> bool {
@@ -1913,9 +1948,7 @@ impl Filesystem for EmptyFilesystem {
     }
 
     fn to_os_string(&self) -> OsString {
-        let mut s = OsString::from(self.mount_point.as_os_str());
-        s.push(":empty");
-        s
+        self.origin.to_os_string()
     }
 
     fn prepare(&mut self, _host_cwd: &Path, _mkdir: bool) -> io::Result<()> {
@@ -1928,35 +1961,55 @@ impl Filesystem for EmptyFilesystem {
 
     fn resolve(
         &self,
-        _vfs: &VFS,
-        _guest_path: &Path,
+        vfs: &VFS,
+        guest_path: &Path,
         _mount_point: &Path,
         sub_path: &Path,
         original_path: &Path,
         op: Intent,
         _ctx: &mut ResolveContext,
     ) -> io::Result<ResolutionResult> {
-        let sub_components: Vec<_> = sub_path.components().collect();
-        if sub_components.is_empty() {
-            if op.is_write() && op != Intent::Mkdir {
-                return Err(io::Error::new(
+        let is_root = sub_path.components().next().is_none();
+        if is_root {
+            return match op {
+                Intent::Read => Ok(ResolutionResult {
+                    mutations: Vec::new(),
+                    post_mutations: Vec::new(),
+                    guest_path: original_path.to_path_buf(),
+                    backing: HostBacking::Virtual(VirtualEntry::dir(false)),
+                    suppress_syscall: true,
+                    is_mount_transformed: true,
+                    file_type: None,
+                }),
+                Intent::Mkdir => Err(io::Error::from_raw_os_error(libc::EEXIST)),
+                op if op.is_delete() => Err(io::Error::from_raw_os_error(libc::EBUSY)),
+                _ => Err(io::Error::new(
                     io::ErrorKind::ReadOnlyFilesystem,
                     "Read-only mount",
-                ));
-            }
-            return Ok(ResolutionResult {
-                mutations: Vec::new(),
-                post_mutations: Vec::new(),
-                guest_path: original_path.to_path_buf(),
-                host_path: EMPTY_MOUNT_DIR.clone(),
-                suppress_syscall: false,
-                is_virtual: false,
-                is_mount_transformed: true,
-                file_type: None,
-            });
+                )),
+            };
         }
-        // Empty — no layers, sub-paths don't exist
-        Err(if op != Intent::Read && op.is_write() {
+
+        if vfs.is_ancestor_of_mount(guest_path) {
+            return match op {
+                Intent::Read => Ok(ResolutionResult {
+                    mutations: Vec::new(),
+                    post_mutations: Vec::new(),
+                    guest_path: original_path.to_path_buf(),
+                    backing: HostBacking::Virtual(VirtualEntry::dir(false)),
+                    suppress_syscall: true,
+                    is_mount_transformed: true,
+                    file_type: None,
+                }),
+                op if op.is_delete() => Err(io::Error::from_raw_os_error(libc::EBUSY)),
+                _ => Err(io::Error::new(
+                    io::ErrorKind::ReadOnlyFilesystem,
+                    "Read-only mount",
+                )),
+            };
+        }
+
+        Err(if op.is_write() {
             io::Error::new(io::ErrorKind::ReadOnlyFilesystem, "No writable layer")
         } else {
             io::Error::new(io::ErrorKind::NotFound, "path not found in empty mount")

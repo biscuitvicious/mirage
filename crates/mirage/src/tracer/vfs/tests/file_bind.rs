@@ -43,7 +43,8 @@ fn test_file_bind_read_resolves_to_host_file() -> io::Result<()> {
         Path::new("/"),
     )?;
     assert_eq!(
-        res.host_path, backing,
+        res.host_path().unwrap(),
+        backing,
         "read must resolve to the bound file"
     );
     Ok(())
@@ -88,7 +89,7 @@ fn test_file_bind_deep_virtual_parents() -> io::Result<()> {
     // Each ancestor is a virtual dir (syscall suppressed).
     for anc in ["/a", "/a/b"] {
         let res = vfs.resolve(Path::new(anc), Intent::Read, Links::Stop, Path::new("/"))?;
-        assert!(res.is_virtual, "{anc} must be a virtual ancestor");
+        assert!(res.is_virtual(), "{anc} must be a virtual ancestor");
         assert!(res.suppress_syscall, "{anc} must suppress the syscall");
     }
 
@@ -99,7 +100,7 @@ fn test_file_bind_deep_virtual_parents() -> io::Result<()> {
         Links::Stop,
         Path::new("/"),
     )?;
-    assert_eq!(res.host_path, backing);
+    assert_eq!(res.host_path().unwrap(), backing);
     Ok(())
 }
 
@@ -125,7 +126,7 @@ fn test_file_bind_read_only_write_erofs() -> io::Result<()> {
         Links::Stop,
         Path::new("/"),
     )?;
-    assert_eq!(read.host_path, backing);
+    assert_eq!(read.host_path().unwrap(), backing);
     for intent in [
         Intent::Write,
         Intent::Create,
@@ -166,7 +167,7 @@ fn test_file_bind_default_rw_resolves() -> io::Result<()> {
         Links::Stop,
         Path::new("/"),
     )?;
-    assert_eq!(res.host_path, backing);
+    assert_eq!(res.host_path().unwrap(), backing);
     Ok(())
 }
 
@@ -203,7 +204,8 @@ fn test_file_bind_shadows_lower_overlay_file() -> io::Result<()> {
         Path::new("/"),
     )?;
     assert_eq!(
-        res.host_path, backing,
+        res.host_path().unwrap(),
+        backing,
         "the file bind must shadow the overlay lower"
     );
     Ok(())
@@ -252,7 +254,8 @@ fn test_file_bind_delete_removes_backing() -> io::Result<()> {
         Path::new("/"),
     )?;
     assert_eq!(
-        res.host_path, backing,
+        res.host_path().unwrap(),
+        backing,
         "a delete must resolve to the bound file"
     );
     Ok(())

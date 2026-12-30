@@ -41,6 +41,79 @@ pub(crate) fn linux_makedev(major: u32, minor: u32) -> u64 {
         | (min & 0x0000_00ff)
 }
 
+/// Writes a synthesized `stat` or `statx` struct from `vstat` to `buf_ptr` and
+/// suppresses the syscall with `Ok(0)` (or `Err(EFAULT)` on null/unmapped buf).
+pub(super) fn write_virtual_stat(
+    thread: &TracedThread,
+    syscall: &mut CurrentSyscall,
+    buf_ptr: u64,
+    is_statx: bool,
+    vstat: &crate::tracer::vfs::VirtualStat,
+) -> Result<()> {
+    if buf_ptr == 0 {
+        super::suppress(thread, syscall, Err(Errno::EFAULT))?;
+        return Ok(());
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+
+    let write_res = if is_statx {
+        let timestamp = crate::registry::ffi::statx_timestamp {
+            tv_sec: now.as_secs() as i64,
+            tv_nsec: now.subsec_nanos(),
+            __reserved: 0,
+        };
+        let stx = statx {
+            stx_mask: 0x07FF,
+            stx_blksize: vstat.blksize,
+            stx_nlink: vstat.nlink,
+            stx_uid: vstat.uid,
+            stx_gid: vstat.gid,
+            stx_mode: vstat.mode as u16,
+            stx_ino: vstat.ino,
+            stx_size: vstat.size,
+            stx_blocks: vstat.blocks,
+            stx_atime: timestamp,
+            stx_btime: timestamp,
+            stx_ctime: timestamp,
+            stx_mtime: timestamp,
+            ..Default::default()
+        };
+        super::try_guest_entry(thread, syscall, |mem| {
+            mem.write_bytes(buf_ptr, stx.as_bytes())
+        })?
+    } else {
+        let st = stat {
+            st_dev: 0,
+            st_ino: vstat.ino,
+            st_nlink: vstat.nlink as _,
+            st_mode: vstat.mode,
+            st_uid: vstat.uid,
+            st_gid: vstat.gid,
+            st_size: vstat.size as _,
+            st_blksize: vstat.blksize as _,
+            st_blocks: vstat.blocks as _,
+            st_atime: now.as_secs(),
+            st_atime_nsec: now.subsec_nanos() as u64,
+            st_mtime: now.as_secs(),
+            st_mtime_nsec: now.subsec_nanos() as u64,
+            st_ctime: now.as_secs(),
+            st_ctime_nsec: now.subsec_nanos() as u64,
+            ..Default::default()
+        };
+        super::try_guest_entry(thread, syscall, |mem| {
+            mem.write_bytes(buf_ptr, st.as_bytes())
+        })?
+    };
+
+    if write_res.is_none() {
+        return Ok(());
+    }
+    super::suppress(thread, syscall, Ok(0))?;
+    Ok(())
+}
+
 pub fn fstat_synthetic_entry(
     thread: &mut TracedThread,
     syscall: &mut CurrentSyscall,
@@ -79,67 +152,35 @@ pub fn fstat_synthetic_entry(
     };
 
     let buf_ptr = syscall.args[1];
-    if buf_ptr == 0 {
-        super::suppress(thread, syscall, Err(Errno::EFAULT))?;
-        return Ok(ControlFlow::Break(()));
-    }
-
     let cwd = thread.env.cwd();
     let (base_uid, base_gid) = {
         let id = thread.env.identity.lock();
         (id.base_uid, id.base_gid)
     };
-    let ino = VFS::virtual_dir_inode(&virtual_path);
-    let (mode, nlink, uid, gid) = {
+    let vstat = {
         let vfs = thread.vfs.lock();
-        let mode = if vfs.has_writable_mount_below(&virtual_path) {
-            0o40777u32
-        } else {
-            0o40555u32
-        };
-        let nlink = vfs.merged_dir_nlink(&virtual_path, &cwd).unwrap_or(2);
-        let (uid, gid) = vfs.effective_uid_gid(ino, 0, 0, base_uid, base_gid);
-        (mode, nlink, uid, gid)
+        let entry = vfs
+            .resolve(
+                &virtual_path,
+                crate::tracer::vfs::Intent::Read,
+                crate::tracer::vfs::Links::Stop,
+                &cwd,
+            )
+            .ok()
+            .and_then(|r| r.virtual_entry().cloned())
+            .unwrap_or_else(|| {
+                crate::tracer::vfs::VirtualEntry::dir(vfs.has_writable_mount_below(&virtual_path))
+            });
+        vfs.resolve_virtual_stat(&virtual_path, &entry, &cwd, base_uid, base_gid)
     };
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default();
-
-    let st = stat {
-        st_ino: ino,
-        st_nlink: nlink as _,
-        st_mode: mode,
-        st_uid: uid,
-        st_gid: gid,
-        st_size: 4096,
-        st_blksize: 4096,
-        st_blocks: 8,
-        st_atime: now.as_secs(),
-        st_atime_nsec: now.subsec_nanos() as u64,
-        st_mtime: now.as_secs(),
-        st_mtime_nsec: now.subsec_nanos() as u64,
-        st_ctime: now.as_secs(),
-        st_ctime_nsec: now.subsec_nanos() as u64,
-        ..Default::default()
-    };
-
-    if super::try_guest_entry(thread, syscall, |mem| {
-        mem.write_bytes(buf_ptr, st.as_bytes())
-    })?
-    .is_none()
-    {
-        return Ok(ControlFlow::Break(()));
-    }
 
     debug!(
         fd,
         virtual_path = ?virtual_path,
-        ino,
-        stat = ?st,
+        ?vstat,
         "FSTAT: Returning synthetic stat for virtual fd"
     );
-
-    super::suppress(thread, syscall, Ok(0))?;
+    write_virtual_stat(thread, syscall, buf_ptr, false, &vstat)?;
     Ok(ControlFlow::Break(()))
 }
 
@@ -200,9 +241,21 @@ pub fn fstatfs_synthetic_entry(
         return Ok(ControlFlow::Continue(()));
     }
 
-    let is_read_only = virtual_path
-        .as_deref()
-        .is_none_or(|p| !thread.vfs.lock().has_writable_mount_below(p));
+    let cwd = thread.env.cwd();
+    let is_read_only = virtual_path.as_deref().is_none_or(|p| {
+        let vfs = thread.vfs.lock();
+        let entry_writable = vfs
+            .resolve(
+                p,
+                crate::tracer::vfs::Intent::Read,
+                crate::tracer::vfs::Links::Stop,
+                &cwd,
+            )
+            .ok()
+            .and_then(|r| r.virtual_entry().map(|v| v.writable))
+            .unwrap_or(false);
+        !entry_writable && !vfs.has_writable_mount_below(p)
+    });
     write_synthetic_statfs_entry(thread, syscall, syscall.args[1], is_read_only)?;
     Ok(ControlFlow::Break(()))
 }

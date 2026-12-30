@@ -137,7 +137,14 @@ pub fn handle_link(thread: &mut TracedThread, syscall: &mut CurrentSyscall) -> R
             }
             syscall.tracked.post_mutations = link_resolved.post_mutations.clone();
 
-            let link_crope = link_resolved.host_path.try_to_crope().nix()?;
+            let link_host = match link_resolved.try_host_path_or(libc::EROFS) {
+                Ok(hp) => hp,
+                Err(e) => {
+                    syscall.suppress(Err(e.into_nix()), &regs)?;
+                    return Ok(());
+                }
+            };
+            let link_crope = link_host.try_to_crope().nix()?;
             let alloc = super::scratch::allocate_scratch_memory(thread, syscall, link_crope.len())?;
             thread.tracee.memory.write_rope(&alloc, link_crope)?;
 
@@ -148,7 +155,7 @@ pub fn handle_link(thread: &mut TracedThread, syscall: &mut CurrentSyscall) -> R
             info!(
                 src_fd,
                 link_guest = ?link_guest,
-                link_host = ?link_resolved.host_path,
+                link_host = ?link_host,
                 "linkat(AT_EMPTY_PATH): preserved olddirfd and rewrote target"
             );
             return Ok(());
@@ -288,19 +295,24 @@ pub fn handle_link(thread: &mut TracedThread, syscall: &mut CurrentSyscall) -> R
                 let target_exists = vfs
                     .resolve(&link_resolved.guest_path, Intent::Read, Links::Stop, &cwd)
                     .is_ok_and(|existing| {
-                        existing.is_virtual || fs::symlink_metadata(&existing.host_path).is_ok()
+                        existing.is_virtual()
+                            || existing
+                                .host_path()
+                                .is_some_and(|hp| fs::symlink_metadata(hp).is_ok())
                     });
                 if target_exists {
                     PreLinkCheck::Fail(Errno::EEXIST)
-                } else if src_resolved.is_virtual
-                    || fs::symlink_metadata(&src_resolved.host_path).is_ok_and(|m| m.is_dir())
+                } else if src_resolved
+                    .host_path()
+                    .is_none_or(|hp| fs::symlink_metadata(hp).is_ok_and(|m| m.is_dir()))
                 {
                     PreLinkCheck::Fail(Errno::EPERM)
                 } else {
+                    let src_host = src_resolved.host_path().unwrap();
                     let needs_copyup = vfs.find_mount(&src_resolved.guest_path).is_some_and(|m| {
                         m.as_any().is::<crate::tracer::vfs::OverlayFilesystem>()
                             && m.writable_host_for(std::path::Path::new(""))
-                                .is_some_and(|uh| !src_resolved.host_path.starts_with(&uh))
+                                .is_some_and(|uh| !src_host.starts_with(&uh))
                     });
                     if needs_copyup {
                         PreLinkCheck::CopyUpSrc
@@ -349,22 +361,36 @@ pub fn handle_link(thread: &mut TracedThread, syscall: &mut CurrentSyscall) -> R
         }
         syscall.tracked.post_mutations = link_resolved.post_mutations.clone();
 
+        let src_host = match src_resolved.try_host_path_or(libc::EPERM) {
+            Ok(hp) => hp,
+            Err(e) => {
+                syscall.suppress(Err(e.into_nix()), &regs)?;
+                return Ok(());
+            }
+        };
+        let link_host = match link_resolved.try_host_path_or(libc::EROFS) {
+            Ok(hp) => hp,
+            Err(e) => {
+                syscall.suppress(Err(e.into_nix()), &regs)?;
+                return Ok(());
+            }
+        };
+
         // On Android, SELinux blocks linkat(2). For proc fd /proc/self/fd/N
         // links we emulate by copying the fd contents to the target.
         if is_proc_fd_src && cfg!(target_os = "android") {
             debug!(
-                ?src_guest, link_host = %link_resolved.host_path.display(),
+                ?src_guest, link_host = %link_host.display(),
                 "Reifying proc fd link on Android via copy"
             );
             // Try direct copy first (works on Linux, may fail on Android with EACCES)
-            let result = fs::copy(&src_resolved.host_path, &link_resolved.host_path);
+            let result = fs::copy(src_host, link_host);
             let result = match result {
                 Ok(_) => Ok(0u64),
                 Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
                     // Fallback: read the symlink target and copy from there
-                    let real_src =
-                        fs::read_link(&src_resolved.host_path).map_err(|_| Errno::EACCES)?;
-                    fs::copy(&real_src, &link_resolved.host_path).map(|_| 0u64)
+                    let real_src = fs::read_link(src_host).map_err(|_| Errno::EACCES)?;
+                    fs::copy(&real_src, link_host).map(|_| 0u64)
                 }
                 Err(e) => Err(e),
             }
@@ -373,8 +399,8 @@ pub fn handle_link(thread: &mut TracedThread, syscall: &mut CurrentSyscall) -> R
             return Ok(());
         }
 
-        let src_crope = src_resolved.host_path.try_to_crope().nix()?;
-        let link_crope = link_resolved.host_path.try_to_crope().nix()?;
+        let src_crope = src_host.try_to_crope().nix()?;
+        let link_crope = link_host.try_to_crope().nix()?;
 
         let src_aligned = word_align(src_crope.len());
         let combined_size = src_aligned + word_align(link_crope.len());
@@ -411,8 +437,8 @@ pub fn handle_link(thread: &mut TracedThread, syscall: &mut CurrentSyscall) -> R
             syscall = %syscall.nr,
             src_guest = ?src_guest,
             link_guest = ?link_guest,
-            src_host = ?src_resolved.host_path,
-            link_host = ?link_resolved.host_path,
+            src_host = ?src_host,
+            link_host = ?link_host,
             "Link paths rewritten"
         );
     }

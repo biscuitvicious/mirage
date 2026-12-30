@@ -119,9 +119,8 @@ pub fn lseek_dir_entry(
         let Some(path) = files.fd_paths.get(&fd).cloned() else {
             return Ok(ControlFlow::Continue(()));
         };
-        let is_dir_fd = files.synthetic_fds.contains(&fd)
-            || files.dir_sessions.contains_key(&fd)
-            || thread.vfs.lock().is_dir_path(&path, &cwd);
+        let is_dir_fd =
+            files.dir_sessions.contains_key(&fd) || thread.vfs.lock().is_dir_path(&path, &cwd);
         if !is_dir_fd {
             return Ok(ControlFlow::Continue(()));
         }

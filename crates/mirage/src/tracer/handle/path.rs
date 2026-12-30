@@ -13,10 +13,7 @@ use unicat::ffi::{CStringResultExt, TryToCRope};
 use util::err::IntoNixErrno;
 
 use crate::{
-    registry::{
-        ffi::{stat, statx},
-        types::SyscallDef,
-    },
+    registry::types::SyscallDef,
     tracee::registers::{EntryStop, ExitStop, Registers},
 };
 
@@ -401,15 +398,12 @@ fn handle_empty_path_at(
                     drop(vfs);
                     super::suppress(thread, syscall, Err(Errno::EROFS))?;
                 } else {
-                    if let Ok(r) = vfs.resolve(&cwd, Intent::Read, Links::Follow, &cwd) {
+                    if let Ok(r) = vfs.resolve(&cwd, Intent::Read, Links::Follow, &cwd)
+                        && let Some(hp) = r.host_path()
+                    {
                         let owner = syscall.args[2] as u32;
                         let group = syscall.args[3] as u32;
-                        super::stat::record_virtual_owner_for_host_path(
-                            &vfs,
-                            &r.host_path,
-                            owner,
-                            group,
-                        );
+                        super::stat::record_virtual_owner_for_host_path(&vfs, hp, owner, group);
                     }
                     drop(vfs);
                     super::suppress(thread, syscall, Ok(0))?;
@@ -511,9 +505,8 @@ fn handle_empty_path_stat(
     };
     let synth_res = vfs::ResolutionResult {
         guest_path: virtual_path.clone(),
-        host_path: virtual_path.clone(),
+        backing: vfs::HostBacking::Virtual(vfs::VirtualEntry::dir(false)),
         suppress_syscall: true,
-        is_virtual: true,
         is_mount_transformed: true,
         file_type: None,
         mutations: Vec::new(),
@@ -712,14 +705,17 @@ fn auto_resolve_path_arg(
                     .resolve(parent, Intent::Read, Links::Follow, &resolve_base)
             };
             match parent_res {
-                Ok(p) if !p.is_virtual && fs::symlink_metadata(&p.host_path).is_err() => {
+                Ok(p)
+                    if p.host_path()
+                        .is_some_and(|hp| fs::symlink_metadata(hp).is_err()) =>
+                {
                     let regs = thread.tracee.registers.load::<EntryStop>()?;
                     syscall.suppress(Err(Errno::ENOENT), &regs)?;
                     return Ok(());
                 }
                 Ok(p)
-                    if !p.is_virtual
-                        && fs::symlink_metadata(&p.host_path).is_ok_and(|m| !m.is_dir()) =>
+                    if p.host_path()
+                        .is_some_and(|hp| fs::symlink_metadata(hp).is_ok_and(|m| !m.is_dir())) =>
                 {
                     let regs = thread.tracee.registers.load::<EntryStop>()?;
                     syscall.suppress(Err(Errno::ENOTDIR), &regs)?;
@@ -765,20 +761,24 @@ fn auto_resolve_path_arg(
             }
         }
 
-        // Opening a virtual ancestor directory with O_WRONLY / O_RDWR / O_TRUNC
-        // (and not O_PATH/accmode 3/O_TMPFILE) must return EISDIR per Linux.
+        // Opening a virtual ancestor or virtual directory (e.g. EmptyFilesystem)
+        // with O_WRONLY / O_RDWR / O_TRUNC (and not O_PATH/accmode 3/O_TMPFILE)
+        // must return EISDIR per Linux `may_open()`.
         if def.is_open() && open_info.is_dir_incompatible_write_open() {
-            let virtual_ancestor = {
+            let virtual_dir = {
                 let vfs = thread.vfs.lock();
                 vfs.resolve(&guest_path_input, Intent::Read, links, &resolve_base)
                     .ok()
-                    .filter(|r| vfs.is_ancestor_of_mount(&r.guest_path))
+                    .filter(|r| {
+                        vfs.is_ancestor_of_mount(&r.guest_path)
+                            || r.virtual_entry().is_some_and(|v| v.is_dir())
+                    })
                     .map(|r| r.guest_path)
             };
-            if let Some(ancestor) = virtual_ancestor {
+            if let Some(dir) = virtual_dir {
                 debug!(
-                    guest_path = ?ancestor,
-                    "open write on virtual ancestor -> EISDIR"
+                    guest_path = ?dir,
+                    "open write on virtual directory -> EISDIR"
                 );
                 let regs = thread.tracee.registers.load::<EntryStop>()?;
                 syscall.suppress(Err(Errno::EISDIR), &regs)?;
@@ -808,7 +808,9 @@ fn auto_resolve_path_arg(
                         !vfs.is_read_only(&existing.guest_path, &cwd)
                             .unwrap_or(false)
                             && (existing.suppress_syscall
-                                || fs::symlink_metadata(&existing.host_path).is_ok())
+                                || existing
+                                    .host_path()
+                                    .is_some_and(|hp| fs::symlink_metadata(hp).is_ok()))
                     })
             };
             if exists_writable {
@@ -840,7 +842,9 @@ fn auto_resolve_path_arg(
                 !vfs.is_read_only(&existing.guest_path, &cwd)
                     .unwrap_or(false)
                     && (existing.suppress_syscall
-                        || fs::symlink_metadata(&existing.host_path).is_ok())
+                        || existing
+                            .host_path()
+                            .is_some_and(|hp| fs::symlink_metadata(hp).is_ok()))
             })
         };
         if exists_writable {
@@ -896,12 +900,13 @@ fn auto_resolve_path_arg(
         )
         && (syscall.nr == crate::registry::generated::Sysnr::unlink
             || (syscall.args[2] & libc::AT_REMOVEDIR as u64) == 0)
-        && (resolved.is_virtual
+        && (resolved.is_virtual()
             || resolved
                 .file_type
                 .or_else(|| {
-                    fs::symlink_metadata(&resolved.host_path)
-                        .ok()
+                    resolved
+                        .host_path()
+                        .and_then(|hp| fs::symlink_metadata(hp).ok())
                         .map(|m| m.file_type())
                 })
                 .is_some_and(|ft| ft.is_dir()))
@@ -919,12 +924,13 @@ fn auto_resolve_path_arg(
         && links == Links::Stop
         && !open_info.is_opath()
         && !requires_dir
-        && !resolved.is_virtual
+        && !resolved.is_virtual()
         && resolved
             .file_type
             .or_else(|| {
-                fs::symlink_metadata(&resolved.host_path)
-                    .ok()
+                resolved
+                    .host_path()
+                    .and_then(|hp| fs::symlink_metadata(hp).ok())
                     .map(|m| m.file_type())
             })
             .is_some_and(|ft| ft.is_symlink())
@@ -946,27 +952,31 @@ fn auto_resolve_path_arg(
             0
         };
 
-        let result: std::result::Result<(), Errno> = if resolved.is_virtual {
-            let (is_ro, file_mode) = {
+        let result: std::result::Result<(), Errno> = if let Some(entry) = resolved.virtual_entry() {
+            let (is_ro, file_mode) = if entry.writable {
+                (false, entry.mode & 0o7777)
+            } else {
                 let vfs = thread.vfs.lock();
                 let parent_writable = vfs
                     .find_mount(&guest_path)
                     .is_some_and(|m| m.has_writable_layer());
                 let has_writable = parent_writable && vfs.has_writable_mount_below(&guest_path);
-                if has_writable {
+                if has_writable && entry.is_dir() {
                     (false, 0o777u32)
                 } else {
-                    (true, 0o555u32)
+                    (true, entry.mode & 0o7777)
                 }
             };
             let id = thread.env.identity.lock().clone();
-            evaluate_access_permissions(mode, flags, true, is_ro, file_mode, 0, 0, &id)
+            evaluate_access_permissions(mode, flags, entry.is_dir(), is_ro, file_mode, 0, 0, &id)
         } else {
-            let meta_res = if links == Links::Stop {
-                fs::symlink_metadata(&resolved.host_path)
-            } else {
-                fs::metadata(&resolved.host_path)
-            };
+            let meta_res = resolved.try_host_path().and_then(|hp| {
+                if links == Links::Stop {
+                    fs::symlink_metadata(hp)
+                } else {
+                    fs::metadata(hp)
+                }
+            });
             match meta_res {
                 Err(e) => Err(e.into_nix()),
                 Ok(meta) => {
@@ -1007,14 +1017,33 @@ fn auto_resolve_path_arg(
 
     info!(syscall = %syscall.nr, ?resolved, "Path resolved and committed");
 
-    // Virtual ancestor opens are backed by a real kernel FD opened on Mirage's
-    // `0o555` `EMPTY_MOUNT_DIR` rather than suppressing `open`: the kernel
-    // allocates the FD natively (zero collision with pipes/sockets/memfds) and
-    // handles `dup*`, `fcntl`, `fchdir`, `close`, and `O_CLOEXEC` directly.
+    // Virtual directory opens are backed by a real kernel FD opened on
+    // `/dev/null` (zero temp dir on disk; `O_DIRECTORY` stripped, `fchdir`
+    // suppressed on `synthetic_fds`), while virtual regular files are backed
+    // by an ephemeral `memfd` (or temp file on Android). Both delegate FD
+    // allocation, `dup*`, `fcntl`, `close`, and `O_CLOEXEC` to the kernel.
     let virtual_open_backing = resolved.suppress_syscall && def.is_open();
     if virtual_open_backing && open_info.is_tmpfile() {
         let regs = thread.tracee.registers.load::<EntryStop>()?;
         syscall.suppress(Err(Errno::EROFS), &regs)?;
+        return Ok(());
+    }
+    let is_virtual_file = resolved.virtual_entry().is_some_and(|v| v.is_file());
+    if virtual_open_backing && is_virtual_file {
+        let flags = open_info.flags.unwrap_or(0);
+        if (flags & libc::O_DIRECTORY as u64) != 0 {
+            let regs = thread.tracee.registers.load::<EntryStop>()?;
+            syscall.suppress(Err(Errno::ENOTDIR), &regs)?;
+            return Ok(());
+        }
+        if open_info.wants_write_open() && !resolved.virtual_entry().is_some_and(|v| v.writable) {
+            let regs = thread.tracee.registers.load::<EntryStop>()?;
+            syscall.suppress(Err(Errno::EROFS), &regs)?;
+            return Ok(());
+        }
+    } else if virtual_open_backing && open_info.is_dir_incompatible_write_open() {
+        let regs = thread.tracee.registers.load::<EntryStop>()?;
+        syscall.suppress(Err(Errno::EISDIR), &regs)?;
         return Ok(());
     }
 
@@ -1043,7 +1072,11 @@ fn auto_resolve_path_arg(
                     return Ok(());
                 }
                 statfs => {
-                    let is_ro = !thread.vfs.lock().has_writable_mount_below(&guest_path);
+                    let is_ro = {
+                        let vfs = thread.vfs.lock();
+                        let entry_writable = resolved.virtual_entry().is_some_and(|v| v.writable);
+                        !entry_writable && !vfs.has_writable_mount_below(&guest_path)
+                    };
                     super::stat::write_synthetic_statfs_entry(
                         thread,
                         syscall,
@@ -1053,7 +1086,16 @@ fn auto_resolve_path_arg(
                     return Ok(());
                 }
                 readlink | readlinkat => {
-                    // Virtual ancestor directories are directories, not symlinks.
+                    if let Some(entry) = resolved.virtual_entry()
+                        && let Some(target) = thread
+                            .vfs
+                            .lock()
+                            .resolve_virtual_readlink(&guest_path, entry)
+                    {
+                        write_synthetic_readlink_entry(thread, syscall, def, Path::new(&target))?;
+                        return Ok(());
+                    }
+                    // Virtual directories and regular files are not symlinks.
                     syscall.suppress(Err(Errno::EINVAL), &regs)?;
                     return Ok(());
                 }
@@ -1061,7 +1103,7 @@ fn auto_resolve_path_arg(
             }
         }
 
-        if def.name == "chdir" && resolved.is_virtual {
+        if def.name == "chdir" && resolved.is_virtual() {
             thread.env.fs.lock().cwd = resolved.guest_path.clone();
             info!(guest_path = ?resolved.guest_path, "Virtual: Updating CWD for virtual ancestor");
         }
@@ -1069,10 +1111,41 @@ fn auto_resolve_path_arg(
         info!(?original_path, "Path suppressed by auto-resolve");
         syscall.suppress(Ok(0), &regs)?;
     } else {
-        let effective_host_path = if virtual_open_backing {
-            vfs::resolve::EMPTY_MOUNT_DIR.as_path()
+        let virtual_file_backing_path =
+            if virtual_open_backing && resolved.virtual_entry().is_some_and(|v| v.is_file()) {
+                let content = thread
+                    .vfs
+                    .lock()
+                    .resolve_virtual_open_content(&guest_path)
+                    .unwrap_or_default();
+                match materialize_virtual_file_backing(&content) {
+                    Ok((path, pending)) => {
+                        thread.work.pending_virtual_file_open = Some(pending);
+                        Some(path)
+                    }
+                    Err(e) => {
+                        let regs = thread.tracee.registers.load::<EntryStop>()?;
+                        syscall.suppress(Err(e.into_nix()), &regs)?;
+                        return Ok(());
+                    }
+                }
+            } else {
+                None
+            };
+        let is_virtual_file_open = virtual_file_backing_path.is_some();
+        let effective_host_path = if let Some(ref p) = virtual_file_backing_path {
+            p.as_path()
+        } else if virtual_open_backing {
+            Path::new("/dev/null")
         } else {
-            resolved.host_path.as_path()
+            match resolved.try_host_path() {
+                Ok(hp) => hp,
+                Err(e) => {
+                    let regs = thread.tracee.registers.load::<EntryStop>()?;
+                    syscall.suppress(Err(e.into_nix()), &regs)?;
+                    return Ok(());
+                }
+            }
         };
         let is_virtualized = virtual_open_backing || resolved.is_mount_transformed;
         let path_rewritten = is_virtualized || effective_host_path != original_path;
@@ -1105,15 +1178,22 @@ fn auto_resolve_path_arg(
             );
         }
 
-        // When `openat2` had VFS-enforced `open_how.resolve` flags and the path
-        // was rewritten to an absolute host path, clear those path-resolution
-        // flags in a scratch copy of `open_how` (and set dirfd = AT_FDCWD) so
-        // the host kernel does not falsely reject the rewritten path with
-        // EXDEV / ENOENT.
-        if use_openat2_resolve
-            && path_rewritten
-            && let Some(how) = open_info.how
-        {
+        // Patch `open`/`openat`/`openat2` flags and/or `open_how.resolve` in a
+        // single scratch copy when needed:
+        // - virtual file open: strip `O_NOFOLLOW` for `/proc/<tracer_pid>/fd/<n>` / temp file
+        // - virtual dir open: strip `O_DIRECTORY` for `/dev/null`
+        // - `openat2` with rewritten path + VFS-enforced resolve flags: clear resolve flags and set `AT_FDCWD`
+        let strip_flag = if is_virtual_file_open {
+            libc::O_NOFOLLOW as u64
+        } else if virtual_open_backing {
+            libc::O_DIRECTORY as u64
+        } else {
+            0
+        };
+        let clear_openat2_resolve = use_openat2_resolve && path_rewritten;
+        let need_openat2_patch = clear_openat2_resolve
+            || (strip_flag != 0 && open_info.how.is_some_and(|h| (h.flags & strip_flag) != 0));
+        if need_openat2_patch && let Some(how) = open_info.how {
             let how_size = (syscall.args[3] as usize).clamp(24, 256);
             let mut how_buf = vec![0u8; how_size];
             if how_size > 24 {
@@ -1122,8 +1202,13 @@ fn auto_resolve_path_arg(
                     .memory
                     .read_exact_into(syscall.args[2], &mut how_buf);
             }
-            let patched_resolve = how.resolve & vfs::resolve::RESOLVE_CACHED;
-            how_buf[0..8].copy_from_slice(&how.flags.to_ne_bytes());
+            let patched_flags = how.flags & !strip_flag;
+            let patched_resolve = if clear_openat2_resolve {
+                how.resolve & vfs::resolve::RESOLVE_CACHED
+            } else {
+                how.resolve
+            };
+            how_buf[0..8].copy_from_slice(&patched_flags.to_ne_bytes());
             how_buf[8..16].copy_from_slice(&how.mode.to_ne_bytes());
             how_buf[16..24].copy_from_slice(&patched_resolve.to_ne_bytes());
 
@@ -1132,13 +1217,31 @@ fn auto_resolve_path_arg(
 
             let regs = thread.tracee.registers.load::<EntryStop>()?;
             regs.with(|r| {
-                r.syscall.args[0] = libc::AT_FDCWD as u64;
+                if clear_openat2_resolve {
+                    r.syscall.args[0] = libc::AT_FDCWD as u64;
+                }
                 r.syscall.args[2] = *how_alloc;
             })?;
+        } else if strip_flag != 0 {
+            use crate::registry::generated::Sysnr::*;
+            let regs = thread.tracee.registers.load::<EntryStop>()?;
+            match syscall.nr {
+                #[cfg(target_arch = "x86_64")]
+                open => {
+                    regs.with(|r| r.syscall.args[1] &= !strip_flag)?;
+                }
+                openat => {
+                    regs.with(|r| r.syscall.args[2] &= !strip_flag)?;
+                }
+                _ => {}
+            }
         }
 
         if def.is_chown() {
-            if !resolved.is_virtual && fs::symlink_metadata(&resolved.host_path).is_err() {
+            if resolved
+                .host_path()
+                .is_some_and(|hp| fs::symlink_metadata(hp).is_err())
+            {
                 // Let it proceed to kernel for ENOENT
             } else {
                 let (owner, group) = if syscall.nr == crate::registry::generated::Sysnr::fchownat {
@@ -1146,20 +1249,15 @@ fn auto_resolve_path_arg(
                 } else {
                     (syscall.args[1] as u32, syscall.args[2] as u32)
                 };
-                if resolved.is_virtual {
+                if let Some(hp) = resolved.host_path() {
+                    let vfs = thread.vfs.lock();
+                    super::stat::record_virtual_owner_for_host_path(&vfs, hp, owner, group);
+                } else {
                     let guest_ino = vfs::VFS::virtual_dir_inode(&guest_path);
                     thread.vfs.lock().set_virtual_owner(
                         guest_ino,
                         (owner != u32::MAX).then_some(owner),
                         (group != u32::MAX).then_some(group),
-                    );
-                } else {
-                    let vfs = thread.vfs.lock();
-                    super::stat::record_virtual_owner_for_host_path(
-                        &vfs,
-                        &resolved.host_path,
-                        owner,
-                        group,
                     );
                 }
                 debug!(
@@ -1200,10 +1298,12 @@ fn auto_resolve_path_arg(
                 let vfs = thread.vfs.lock();
                 let writable = !vfs.is_read_only(&guest_path, &cwd).unwrap_or(false);
                 let is_lower = writable
-                    && vfs.find_mount(&guest_path).is_some_and(|m| {
-                        m.as_any().is::<vfs::OverlayFilesystem>()
-                            && m.writable_host_for(Path::new(""))
-                                .is_some_and(|uh| !resolved.host_path.starts_with(&uh))
+                    && resolved.host_path().is_some_and(|hp| {
+                        vfs.find_mount(&guest_path).is_some_and(|m| {
+                            m.as_any().is::<vfs::OverlayFilesystem>()
+                                && m.writable_host_for(Path::new(""))
+                                    .is_some_and(|uh| !hp.starts_with(&uh))
+                        })
                     });
                 (writable, is_lower)
             };
@@ -1289,7 +1389,7 @@ pub(super) fn evaluate_access_permissions(
 fn synthesize_stat_data(
     thread: &TracedThread,
     syscall: &mut CurrentSyscall,
-    guest_path: &PathBuf,
+    guest_path: &Path,
     resolved_path: &vfs::ResolutionResult,
     entry_regs: &Registers<EntryStop>,
     def: &SyscallDef,
@@ -1312,133 +1412,87 @@ fn synthesize_stat_data(
         .ok_or_else(|| anyhow!("Stat syscall must have an output stat struct in registry"))?;
 
     let stat_buf_ptr = entry_regs.syscall.args[stat_buf_ptr_arg_idx];
-    if stat_buf_ptr == 0 {
-        syscall.suppress(Err(Errno::EFAULT), entry_regs)?;
-        return Ok(());
-    }
+    let is_statx = match def.args[stat_buf_ptr_arg_idx].kind {
+        ArgKind::StructPtr {
+            struct_name: "statx",
+            ..
+        } => true,
+        ArgKind::StructPtr {
+            struct_name: "stat",
+            ..
+        } => false,
+        _ => bail!(
+            "Unsupported stat struct for synthesize: {:?}",
+            def.args[stat_buf_ptr_arg_idx].kind
+        ),
+    };
+
+    let cwd = thread.env.cwd();
+    let (base_uid, base_gid) = {
+        let id = thread.env.identity.lock();
+        (id.base_uid, id.base_gid)
+    };
+    let vstat = {
+        let vfs = thread.vfs.lock();
+        let entry = resolved_path
+            .virtual_entry()
+            .cloned()
+            .unwrap_or_else(|| vfs::VirtualEntry::dir(vfs.has_writable_mount_below(guest_path)));
+        vfs.resolve_virtual_stat(guest_path, &entry, &cwd, base_uid, base_gid)
+    };
+
+    debug!(
+        stat_buf_ptr = %util::fmt::Hex(stat_buf_ptr),
+        ?vstat,
+        "Injected synthesized stat for virtual entry"
+    );
+    super::stat::write_virtual_stat(thread, syscall, stat_buf_ptr, is_statx, &vstat)
+}
+
+/// Materialize a purely virtual file's bytes into an anonymous `memfd`
+/// (preferred on non-Android Linux so nothing hits disk) or a `NamedTempFile`
+/// fallback (Android SELinux / older kernels), returning the path to pass to
+/// the kernel `open*` syscall and the handle kept alive until exit stop.
+fn materialize_virtual_file_backing(
+    content: &[u8],
+) -> std::io::Result<(PathBuf, crate::tracer::work_state::PendingVirtualFileOpen)> {
+    use std::io::{Seek, SeekFrom, Write};
+
+    #[cfg(not(target_os = "android"))]
     {
-        let ino = vfs::VFS::virtual_dir_inode(guest_path);
-        let cwd = thread.env.cwd();
-        let (base_uid, base_gid) = {
-            let id = thread.env.identity.lock();
-            (id.base_uid, id.base_gid)
-        };
-        let (mode, nlink, uid, gid) = {
-            let vfs = thread.vfs.lock();
-            let mode = if resolved_path.is_virtual {
-                if vfs.has_writable_mount_below(&PathBuf::from(guest_path)) {
-                    0o40777u32
-                } else {
-                    0o40555u32
-                }
-            } else {
-                0o40755u32
-            };
-            let nlink = vfs.merged_dir_nlink(guest_path, &cwd).unwrap_or(2);
-            let (uid, gid) = vfs.effective_uid_gid(ino, 0, 0, base_uid, base_gid);
-            (mode, nlink, uid, gid)
-        };
-
-        let write_res = match def.args[stat_buf_ptr_arg_idx].kind {
-            ArgKind::StructPtr {
-                struct_name: "statx",
-                ..
-            } => {
-                let now = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap_or_default();
-
-                let timestamp = crate::registry::ffi::statx_timestamp {
-                    tv_sec: now.as_secs() as i64,
-                    tv_nsec: now.subsec_nanos(),
-                    __reserved: 0,
-                };
-
-                let stx = statx {
-                    stx_mask: 0x07FF, // Basic stats
-                    stx_blksize: 4096,
-                    stx_nlink: nlink,
-                    stx_uid: uid,
-                    stx_gid: gid,
-                    stx_mode: mode as u16,
-                    stx_ino: ino,
-                    stx_size: 4096,
-                    stx_blocks: 8,
-                    stx_atime: timestamp,
-                    stx_btime: timestamp,
-                    stx_ctime: timestamp,
-                    stx_mtime: timestamp,
-                    ..Default::default()
-                };
-
-                thread
-                    .tracee
-                    .memory
-                    .write_bytes(stat_buf_ptr, stx.as_bytes())
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+        let name = c"mirage-vfile";
+        let fd = unsafe { libc::memfd_create(name.as_ptr(), libc::MFD_CLOEXEC) };
+        if fd >= 0 {
+            let owned = unsafe { OwnedFd::from_raw_fd(fd) };
+            let mut file = std::fs::File::from(owned);
+            if !content.is_empty() {
+                file.write_all(content)?;
+                file.seek(SeekFrom::Start(0))?;
             }
-            ArgKind::StructPtr {
-                struct_name: "stat",
-                ..
-            } => {
-                let now = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap_or_default();
-
-                let st = stat {
-                    st_dev: 0, // Mocked
-                    st_ino: ino,
-                    st_nlink: nlink as _,
-                    st_mode: mode,
-                    st_uid: uid,
-                    st_gid: gid,
-                    st_size: 4096,
-                    st_blksize: 4096,
-                    st_blocks: 8,
-                    st_atime: now.as_secs(),
-                    st_atime_nsec: now.subsec_nanos() as u64,
-                    st_mtime: now.as_secs(),
-                    st_mtime_nsec: now.subsec_nanos() as u64,
-                    st_ctime: now.as_secs(),
-                    st_ctime_nsec: now.subsec_nanos() as u64,
-                    ..Default::default()
-                };
-
-                thread
-                    .tracee
-                    .memory
-                    .write_bytes(stat_buf_ptr, st.as_bytes())
-            }
-            _ => bail!(
-                "Unsupported stat struct for synthesize: {:?}",
-                def.args[stat_buf_ptr_arg_idx].kind
-            ),
-        };
-
-        match write_res {
-            Ok(()) => {}
-            Err(Errno::EFAULT) => {
-                debug!(
-                    syscall = %syscall.nr,
-                    stat_buf_ptr = %util::fmt::Hex(stat_buf_ptr),
-                    "Guest stat buffer fault at entry, suppressing syscall with EFAULT"
-                );
-                syscall.suppress(Err(Errno::EFAULT), entry_regs)?;
-                return Ok(());
-            }
-            Err(e) => return Err(e.into()),
+            let proc_path = PathBuf::from(format!(
+                "/proc/{}/fd/{}",
+                std::process::id(),
+                file.as_raw_fd()
+            ));
+            return Ok((
+                proc_path,
+                crate::tracer::work_state::PendingVirtualFileOpen::Memfd(OwnedFd::from(file)),
+            ));
         }
-
-        debug!(
-            stat_buf_ptr = %util::fmt::Hex(stat_buf_ptr),
-            ino,
-            mode = %format_args!("{:o}", mode),
-            "Injected fake stat for virtual directory"
-        );
     }
 
-    syscall.suppress(Ok(0), entry_regs)?;
-
-    Ok(())
+    let mut temp_file = tempfile::NamedTempFile::new()?;
+    if !content.is_empty() {
+        temp_file.write_all(content)?;
+        temp_file.flush()?;
+        temp_file.as_file_mut().seek(SeekFrom::Start(0))?;
+    }
+    let path = temp_file.path().to_path_buf();
+    Ok((
+        path,
+        crate::tracer::work_state::PendingVirtualFileOpen::TempFile(temp_file),
+    ))
 }
 
 #[tracing::instrument(level = Level::DEBUG, skip(thread, syscall), err)]

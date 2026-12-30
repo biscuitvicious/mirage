@@ -379,7 +379,7 @@ pub(crate) fn reify_proc_fd(thread: &mut TracedThread, proc_fd_path: &Path) -> R
             .resolve(guest_tmp, Intent::Write, Links::Follow, Path::new("/"))?;
     thread.vfs.lock().commit(&resolved_guest_tmp.mutations)?;
 
-    let temp_file = NamedTempFile::new_in(resolved_guest_tmp.host_path)?;
+    let temp_file = NamedTempFile::new_in(resolved_guest_tmp.try_into_host_path()?)?;
 
     // /proc/<pid>|self/fd/<n> is a magic symlink to the real file. On Linux,
     // fs::copy works because the kernel serves the open fd. On Android

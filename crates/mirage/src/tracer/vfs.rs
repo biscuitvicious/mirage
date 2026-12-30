@@ -138,22 +138,167 @@ pub enum PostSyscallMutation {
     },
 }
 
+/// Type of a purely virtual (host-less) filesystem entry.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum VirtualKind {
+    Dir,
+    File,
+    Symlink { target: OsString },
+}
+
+/// Logical metadata describing a purely virtual VFS entry that has no host
+/// filesystem backing.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct VirtualEntry {
+    pub kind: VirtualKind,
+    pub mode: u32,
+    pub writable: bool,
+    pub size: Option<u64>,
+    pub ino: Option<u64>,
+}
+
+/// Synthesized `stat`/`statx` attributes for a purely virtual VFS entry.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct VirtualStat {
+    pub ino: u64,
+    pub mode: u32,
+    pub nlink: u32,
+    pub uid: u32,
+    pub gid: u32,
+    pub size: u64,
+    pub blksize: u32,
+    pub blocks: u64,
+}
+
+impl VirtualEntry {
+    /// Construct a virtual directory entry (`0o777` if `writable`, else `0o555`).
+    pub fn dir(writable: bool) -> Self {
+        Self {
+            kind: VirtualKind::Dir,
+            mode: if writable { 0o40777 } else { 0o40555 },
+            writable,
+            size: None,
+            ino: None,
+        }
+    }
+
+    /// Construct a virtual regular file entry (`0o666` if `writable`, else `0o444`).
+    pub fn file(size: u64, writable: bool) -> Self {
+        Self {
+            kind: VirtualKind::File,
+            mode: if writable { 0o100666 } else { 0o100444 },
+            writable,
+            size: Some(size),
+            ino: None,
+        }
+    }
+
+    /// Construct a virtual symlink entry (`0o120777`, read-only).
+    pub fn symlink(target: impl Into<OsString>) -> Self {
+        Self {
+            kind: VirtualKind::Symlink {
+                target: target.into(),
+            },
+            mode: 0o120777,
+            writable: false,
+            size: None,
+            ino: None,
+        }
+    }
+
+    pub fn readlink_target(&self) -> Option<&OsStr> {
+        match &self.kind {
+            VirtualKind::Symlink { target } => Some(target.as_os_str()),
+            VirtualKind::Dir | VirtualKind::File => None,
+        }
+    }
+
+    pub fn d_type(&self) -> u8 {
+        match &self.kind {
+            VirtualKind::Dir => libc::DT_DIR,
+            VirtualKind::File => libc::DT_REG,
+            VirtualKind::Symlink { .. } => libc::DT_LNK,
+        }
+    }
+
+    pub fn is_dir(&self) -> bool {
+        matches!(self.kind, VirtualKind::Dir)
+    }
+
+    pub fn is_file(&self) -> bool {
+        matches!(self.kind, VirtualKind::File)
+    }
+
+    pub fn is_symlink(&self) -> bool {
+        matches!(self.kind, VirtualKind::Symlink { .. })
+    }
+}
+
+/// Backing target produced by VFS path resolution.
+///
+/// `Host(PathBuf)` is always a concrete, non-empty host path. `Virtual(VirtualEntry)`
+/// represents a purely logical entry with no host filesystem path.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum HostBacking {
+    Host(PathBuf),
+    Virtual(VirtualEntry),
+}
+
+impl HostBacking {
+    pub fn host_path(&self) -> Option<&Path> {
+        match self {
+            Self::Host(p) => Some(p.as_path()),
+            Self::Virtual(_) => None,
+        }
+    }
+
+    pub fn into_host_path(self) -> Option<PathBuf> {
+        match self {
+            Self::Host(p) => Some(p),
+            Self::Virtual(_) => None,
+        }
+    }
+
+    pub fn try_host_path(&self) -> io::Result<&Path> {
+        self.try_host_path_or(libc::EOPNOTSUPP)
+    }
+
+    pub fn try_host_path_or(&self, errno: i32) -> io::Result<&Path> {
+        self.host_path()
+            .ok_or_else(|| io::Error::from_raw_os_error(errno))
+    }
+
+    pub fn try_into_host_path(self) -> io::Result<PathBuf> {
+        self.try_into_host_path_or(libc::EOPNOTSUPP)
+    }
+
+    pub fn try_into_host_path_or(self, errno: i32) -> io::Result<PathBuf> {
+        self.into_host_path()
+            .ok_or_else(|| io::Error::from_raw_os_error(errno))
+    }
+
+    pub fn virtual_entry(&self) -> Option<&VirtualEntry> {
+        match self {
+            Self::Host(_) => None,
+            Self::Virtual(entry) => Some(entry),
+        }
+    }
+
+    pub fn is_virtual(&self) -> bool {
+        matches!(self, Self::Virtual(_))
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ResolutionResult {
     pub guest_path: PathBuf,
-    pub host_path: PathBuf,
+    /// Host path backing or purely virtual entry description.
+    pub backing: HostBacking,
     /// If true, the hypervisor must NOT execute the actual system call on the
     /// host. This occurs when the VFS has fully handled the operation (e.g.,
     /// creating a whiteout) or when the operation targets a purely virtual
     /// path.
     pub suppress_syscall: bool,
-    /// Indicates the path exists only in the VFS's logical view (e.g., a
-    /// virtual ancestor mount point directory that doesn't physically exist
-    /// on the host). Host syscalls on this path will inevitably fail. Used
-    /// both internally by the VFS (symlink checking, rename blocking) and by
-    /// handlers (mkdir/chdir cwd update, stat synthesis, chown existence
-    /// checks).
-    pub is_virtual: bool,
     /// Explicitly tracks whether the path was transformed by a mount
     /// (overlayfs). This is authoritative - entry handlers should use this,
     /// not compare paths.
@@ -169,6 +314,40 @@ pub struct ResolutionResult {
     /// Overlay metadata mutations to commit **only after** the host syscall
     /// succeeds (via `VFS::commit_post`).
     pub post_mutations: Vec<PostSyscallMutation>,
+}
+
+impl ResolutionResult {
+    pub fn host_path(&self) -> Option<&Path> {
+        self.backing.host_path()
+    }
+
+    pub fn into_host_path(self) -> Option<PathBuf> {
+        self.backing.into_host_path()
+    }
+
+    pub fn try_host_path(&self) -> io::Result<&Path> {
+        self.backing.try_host_path()
+    }
+
+    pub fn try_host_path_or(&self, errno: i32) -> io::Result<&Path> {
+        self.backing.try_host_path_or(errno)
+    }
+
+    pub fn try_into_host_path(self) -> io::Result<PathBuf> {
+        self.backing.try_into_host_path()
+    }
+
+    pub fn try_into_host_path_or(self, errno: i32) -> io::Result<PathBuf> {
+        self.backing.try_into_host_path_or(errno)
+    }
+
+    pub fn virtual_entry(&self) -> Option<&VirtualEntry> {
+        self.backing.virtual_entry()
+    }
+
+    pub fn is_virtual(&self) -> bool {
+        self.backing.is_virtual()
+    }
 }
 
 /// In-memory virtual ownership and special mode bits (`S_ISUID`/`S_ISGID`)
@@ -316,6 +495,85 @@ impl VFS {
 
     pub fn clear_cache(&self) {
         self.resolution_cache.clear();
+    }
+
+    /// Resolve synthesized `stat`/`statx` attributes for a virtual entry.
+    ///
+    /// Gives the capturing mount's [`Filesystem::virtual_stat`] hook first
+    /// refusal, otherwise synthesizes attributes from `entry`, and always
+    /// applies in-memory `virtual_meta` ownership/special-mode overrides.
+    pub fn resolve_virtual_stat(
+        &self,
+        guest_path: &Path,
+        entry: &VirtualEntry,
+        cwd: &Path,
+        base_uid: u32,
+        base_gid: u32,
+    ) -> VirtualStat {
+        use std::os::unix::ffi::OsStrExt;
+
+        let mut vstat = self
+            .find_mount(guest_path)
+            .and_then(|fs| {
+                let sub = guest_path.strip_prefix(fs.mount_point()).ok()?;
+                fs.virtual_stat(sub, entry)
+            })
+            .unwrap_or_else(|| {
+                let ino = entry
+                    .ino
+                    .unwrap_or_else(|| Self::virtual_dir_inode(guest_path));
+                let nlink = if entry.is_dir() {
+                    self.merged_dir_nlink(guest_path, cwd).unwrap_or(2)
+                } else {
+                    1
+                };
+                let size = entry.size.unwrap_or_else(|| match &entry.kind {
+                    VirtualKind::Dir => 4096,
+                    VirtualKind::File => 0,
+                    VirtualKind::Symlink { target } => target.as_bytes().len() as u64,
+                });
+                let blocks = if size == 0 { 0 } else { size.div_ceil(512) };
+                VirtualStat {
+                    ino,
+                    mode: entry.mode,
+                    nlink,
+                    uid: 0,
+                    gid: 0,
+                    size,
+                    blksize: 4096,
+                    blocks,
+                }
+            });
+
+        let (uid, gid) =
+            self.effective_uid_gid(vstat.ino, vstat.uid, vstat.gid, base_uid, base_gid);
+        vstat.uid = uid;
+        vstat.gid = gid;
+        vstat
+    }
+
+    /// Resolve a virtual symlink's target via the capturing mount's
+    /// [`Filesystem::virtual_readlink`] hook or the entry's inline target.
+    pub fn resolve_virtual_readlink(
+        &self,
+        guest_path: &Path,
+        entry: &VirtualEntry,
+    ) -> Option<OsString> {
+        self.find_mount(guest_path)
+            .and_then(|fs| {
+                let sub = guest_path.strip_prefix(fs.mount_point()).ok()?;
+                fs.virtual_readlink(sub)
+            })
+            .or_else(|| entry.readlink_target().map(OsStr::to_os_string))
+    }
+
+    /// Fetch the byte contents of a virtual file from its capturing mount's
+    /// [`Filesystem::virtual_open_content`] hook.
+    pub fn resolve_virtual_open_content(&self, guest_path: &Path) -> Option<Vec<u8>> {
+        self.find_mount(guest_path).and_then(|fs| {
+            let sub = guest_path.strip_prefix(fs.mount_point()).ok()?;
+            fs.virtual_open_content(sub)
+        })
     }
 
     /// Record virtual ownership set by `chown`/`lchown`/`fchown`/`fchownat` for

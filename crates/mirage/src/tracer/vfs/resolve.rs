@@ -4,10 +4,7 @@ use std::{
     fs, io,
     os::unix::ffi::OsStrExt,
     path::{Component, Path, PathBuf},
-    sync::{
-        LazyLock,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::atomic::{AtomicU64, Ordering},
 };
 
 /// Linux `openat2(2)` `open_how.resolve` flags (`include/uapi/linux/openat2.h`).
@@ -64,28 +61,10 @@ pub(crate) fn is_proc_magic_link(guest_path: &Path) -> bool {
     }
 }
 
-/// A temporary read-only (`0o555`) empty directory used as backing for empty
-/// mounts and kernel-backed virtual ancestor FDs. Created once and persisted
-/// for the lifetime of the process (cleaned up by the OS on reboot).
-pub(crate) static EMPTY_MOUNT_DIR: LazyLock<PathBuf> = LazyLock::new(|| {
-    use std::os::unix::fs::PermissionsExt;
-    let dir = std::env::temp_dir().join(format!(
-        "mirage-empty-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0)
-    ));
-    fs::create_dir_all(&dir).expect("failed to create empty mount temp dir");
-    let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o555));
-    dir
-});
-
 use tracing::{Level, instrument, trace, warn};
 
 use super::{
-    Intent, Links, ResolutionResult, VFS, WH_WH_OPQ,
+    HostBacking, Intent, Links, ResolutionResult, VFS, VirtualEntry, VirtualKind, WH_WH_OPQ,
     cache::{CacheKey, ResolutionFingerprint},
 };
 
@@ -461,12 +440,15 @@ impl VFS {
                 let needs_upgrade = match &res {
                     Ok(r) => match cached_file_type {
                         Some(ft) => !ft.is_symlink(),
-                        None => match fs::symlink_metadata(&r.host_path) {
-                            Ok(meta) => {
-                                cached_file_type = Some(meta.file_type());
-                                !meta.file_type().is_symlink()
-                            }
-                            Err(_) => true,
+                        None => match r.host_path() {
+                            Some(hp) => match fs::symlink_metadata(hp) {
+                                Ok(meta) => {
+                                    cached_file_type = Some(meta.file_type());
+                                    !meta.file_type().is_symlink()
+                                }
+                                Err(_) => true,
+                            },
+                            None => !r.virtual_entry().is_some_and(|v| v.is_symlink()),
                         },
                     },
                     Err(e) if e.kind() == io::ErrorKind::NotFound => true,
@@ -479,13 +461,67 @@ impl VFS {
             }
 
             let mut res = res?;
-            let file_type = cached_file_type.or(res.file_type).or_else(|| {
-                fs::symlink_metadata(&res.host_path)
-                    .ok()
-                    .map(|m| m.file_type())
-            });
-
-            if res.is_virtual || self.is_ancestor_of_mount(&cur) {
+            if let Some(entry) = res.virtual_entry().cloned() {
+                if entry.is_symlink() {
+                    if is_last && effective_symlinks == Links::Stop {
+                        if requires_dir && op.is_delete() {
+                            return Err(io::Error::from_raw_os_error(libc::ENOTDIR));
+                        }
+                        res.mutations = ctx.mutations;
+                        res.post_mutations = ctx.post_mutations;
+                        return Ok(res);
+                    }
+                    if no_symlinks {
+                        return Err(io::Error::from_raw_os_error(libc::ELOOP));
+                    }
+                    ctx.symlink_count += 1;
+                    if ctx.symlink_count > MAX_SYMLINKS {
+                        return Err(io::Error::from_raw_os_error(libc::ELOOP));
+                    }
+                    let target = self
+                        .resolve_virtual_readlink(&cur, &entry)
+                        .ok_or_else(|| io::Error::from_raw_os_error(libc::EINVAL))?;
+                    let target_path = Path::new(&target);
+                    if beneath && target_path.is_absolute() {
+                        return Err(io::Error::from_raw_os_error(libc::EXDEV));
+                    }
+                    if is_last && path_requires_dir(target_path) {
+                        requires_dir = true;
+                    }
+                    if target_path.is_absolute() {
+                        cur = if in_root {
+                            root_base.clone()
+                        } else {
+                            PathBuf::from("/")
+                        };
+                        if no_xdev && self.mount_identity(&cur) != start_mount {
+                            return Err(io::Error::from_raw_os_error(libc::EXDEV));
+                        }
+                    } else {
+                        cur.pop();
+                    }
+                    let mut target_comps: Vec<OsString> = Vec::new();
+                    for c in target_path.components() {
+                        match c {
+                            Component::RootDir | Component::Prefix(_) => {}
+                            Component::CurDir => target_comps.push(OsString::from(".")),
+                            Component::ParentDir => target_comps.push(OsString::from("..")),
+                            Component::Normal(s) => target_comps.push(s.to_os_string()),
+                        }
+                    }
+                    for c in target_comps.into_iter().rev() {
+                        queue.push_front(c);
+                    }
+                    continue;
+                }
+                if entry.is_file() {
+                    if !is_last || (requires_dir && op != Intent::Mkdir) {
+                        return Err(io::Error::from_raw_os_error(libc::ENOTDIR));
+                    }
+                    res.mutations = ctx.mutations;
+                    res.post_mutations = ctx.post_mutations;
+                    return Ok(res);
+                }
                 if is_last {
                     res.mutations = ctx.mutations;
                     res.post_mutations = ctx.post_mutations;
@@ -494,6 +530,22 @@ impl VFS {
                 last_res = Some(res);
                 continue;
             }
+
+            if self.is_ancestor_of_mount(&cur) {
+                if is_last {
+                    res.mutations = ctx.mutations;
+                    res.post_mutations = ctx.post_mutations;
+                    return Ok(res);
+                }
+                last_res = Some(res);
+                continue;
+            }
+
+            let file_type = cached_file_type.or(res.file_type).or_else(|| {
+                res.host_path()
+                    .and_then(|hp| fs::symlink_metadata(hp).ok())
+                    .map(|m| m.file_type())
+            });
 
             match file_type {
                 None => {
@@ -524,13 +576,14 @@ impl VFS {
                         return Err(io::Error::from_raw_os_error(libc::ELOOP));
                     }
 
+                    let host_path = res.try_host_path()?;
                     let target = if let Some(super::VfsMutation::CopyUp { from, .. }) =
                         ctx.mutations.iter().rev().find(|m| {
-                            matches!(m, super::VfsMutation::CopyUp { to, .. } if to == &res.host_path)
+                            matches!(m, super::VfsMutation::CopyUp { to, .. } if to == host_path)
                         }) {
                         fs::read_link(from)?
                     } else {
-                        fs::read_link(&res.host_path)?
+                        fs::read_link(host_path)?
                     };
 
                     if beneath && target.is_absolute() {
@@ -680,12 +733,15 @@ impl VFS {
                 let needs_upgrade = match &res {
                     Ok(r) => match cached_file_type {
                         Some(ft) => !ft.is_symlink(),
-                        None => match fs::symlink_metadata(&r.host_path) {
-                            Ok(meta) => {
-                                cached_file_type = Some(meta.file_type());
-                                !meta.file_type().is_symlink()
-                            }
-                            Err(_) => true,
+                        None => match r.host_path() {
+                            Some(hp) => match fs::symlink_metadata(hp) {
+                                Ok(meta) => {
+                                    cached_file_type = Some(meta.file_type());
+                                    !meta.file_type().is_symlink()
+                                }
+                                Err(_) => true,
+                            },
+                            None => !r.virtual_entry().is_some_and(|v| v.is_symlink()),
                         },
                     },
                     Err(e) if e.kind() == io::ErrorKind::NotFound => true,
@@ -701,23 +757,75 @@ impl VFS {
             let res = res?;
             trace!(?res, "Component resolved");
 
-            if res.is_virtual || self.is_ancestor_of_mount(&cur) {
+            if let Some(entry) = res.virtual_entry().cloned() {
+                if entry.is_symlink() {
+                    if is_last && effective_symlinks == Links::Stop {
+                        if requires_dir && op.is_delete() {
+                            return Err(io::Error::from_raw_os_error(libc::ENOTDIR));
+                        }
+                        return Ok(res);
+                    }
+                    ctx.symlink_count += 1;
+                    if ctx.symlink_count > MAX_SYMLINKS {
+                        return Err(io::Error::from_raw_os_error(libc::ELOOP));
+                    }
+                    let target = self
+                        .resolve_virtual_readlink(&cur, &entry)
+                        .ok_or_else(|| io::Error::from_raw_os_error(libc::EINVAL))?;
+                    let target_path = Path::new(&target);
+                    if is_last {
+                        if path_requires_dir(target_path) {
+                            requires_dir = true;
+                        }
+                        if has_trailing_slash(target_path) {
+                            trailing_slash = true;
+                        }
+                    }
+                    if target_path.is_absolute() {
+                        cur = PathBuf::from("/");
+                    } else {
+                        cur.pop();
+                    }
+                    let mut target_comps: Vec<OsString> = Vec::new();
+                    for c in target_path.components() {
+                        match c {
+                            Component::RootDir | Component::Prefix(_) => {}
+                            Component::CurDir => target_comps.push(OsString::from(".")),
+                            Component::ParentDir => target_comps.push(OsString::from("..")),
+                            Component::Normal(s) => target_comps.push(s.to_os_string()),
+                        }
+                    }
+                    for c in target_comps.into_iter().rev() {
+                        queue.push_front(c);
+                    }
+                    continue;
+                }
+                if entry.is_file() {
+                    if !is_last || (requires_dir && op != Intent::Mkdir) {
+                        return Err(io::Error::from_raw_os_error(libc::ENOTDIR));
+                    }
+                    return Ok(res);
+                }
                 if is_last {
                     return Ok(res);
                 }
                 continue;
             }
 
-            let file_type = cached_file_type.or(res.file_type).or_else(|| {
-                fs::symlink_metadata(&res.host_path)
-                    .ok()
-                    .map(|m| m.file_type())
-            });
+            if self.is_ancestor_of_mount(&cur) {
+                if is_last {
+                    return Ok(res);
+                }
+                continue;
+            }
+
+            let host_path = res.try_host_path()?;
+            let file_type = cached_file_type
+                .or(res.file_type)
+                .or_else(|| fs::symlink_metadata(host_path).ok().map(|m| m.file_type()));
 
             if file_type.is_none() {
-                if !res.is_virtual {
-                    ctx.fingerprint.record_dir_chain(&res.host_path);
-                }
+                ctx.fingerprint.record_dir_chain(host_path);
                 if is_last {
                     return Ok(res);
                 }
@@ -729,7 +837,7 @@ impl VFS {
                 }
                 continue;
             }
-            ctx.fingerprint.record(&res.host_path);
+            ctx.fingerprint.record(host_path);
 
             let file_type = file_type.unwrap();
             if file_type.is_symlink() {
@@ -747,12 +855,13 @@ impl VFS {
                 }
 
                 // Read the link target. If it's a planned CopyUp, read from the source.
-                let target = if let Some(super::VfsMutation::CopyUp { from, .. }) = ctx.mutations.iter().rev().find(|m| {
-                    matches!(m, super::VfsMutation::CopyUp { to, .. } if to == &res.host_path)
-                }) {
+                let target = if let Some(super::VfsMutation::CopyUp { from, .. }) =
+                    ctx.mutations.iter().rev().find(
+                        |m| matches!(m, super::VfsMutation::CopyUp { to, .. } if to == host_path),
+                    ) {
                     fs::read_link(from)?
                 } else {
-                    fs::read_link(&res.host_path)?
+                    fs::read_link(host_path)?
                 };
 
                 if is_last {
@@ -819,9 +928,8 @@ impl VFS {
                         mutations: Vec::new(),
                         post_mutations: Vec::new(),
                         guest_path: original_path.to_path_buf(),
-                        host_path,
+                        backing: HostBacking::Host(host_path),
                         suppress_syscall: false,
-                        is_virtual: false,
                         is_mount_transformed: true,
                         file_type: None,
                     });
@@ -830,9 +938,18 @@ impl VFS {
                     mutations: Vec::new(),
                     post_mutations: Vec::new(),
                     guest_path: original_path.to_path_buf(),
-                    host_path,
+                    backing: HostBacking::Virtual(VirtualEntry {
+                        kind: VirtualKind::Dir,
+                        mode: if self.has_writable_mount_below(guest_path) {
+                            0o40777
+                        } else {
+                            0o40555
+                        },
+                        writable: false,
+                        size: None,
+                        ino: None,
+                    }),
                     suppress_syscall: true,
-                    is_virtual: true,
                     is_mount_transformed: true,
                     file_type: None,
                 });
@@ -854,16 +971,15 @@ impl VFS {
                 mutations: Vec::new(),
                 post_mutations: Vec::new(),
                 guest_path: original_path.to_path_buf(),
-                host_path: guest_path.to_path_buf(),
+                backing: HostBacking::Host(guest_path.to_path_buf()),
                 suppress_syscall: false,
-                is_virtual: false,
                 is_mount_transformed: false,
                 file_type: None,
             })
         }?;
         debug_assert!(
-            !res.host_path.as_os_str().is_empty(),
-            "ResolutionResult.host_path must never be empty"
+            res.host_path().is_none_or(|p| !p.as_os_str().is_empty()),
+            "HostBacking::Host path must never be empty"
         );
         Ok(res)
     }
@@ -932,7 +1048,7 @@ mod tests {
         assert!(long_mount.as_os_str().len() + rel.len() > 4096);
 
         let res = vfs.resolve(Path::new(&rel), Intent::Read, Links::Stop, &long_mount)?;
-        assert_eq!(res.host_path, host.path().join(&rel));
+        assert_eq!(res.host_path().unwrap(), host.path().join(&rel));
         Ok(())
     }
 

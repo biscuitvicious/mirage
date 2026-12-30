@@ -8522,7 +8522,7 @@ fn test_chdir_getcwd_symlink_and_procfs_magic_links(#[case] gauntlet: Gauntlet) 
     Ok(())
 }
 
-/// Kernel-backed virtual ancestor FDs (`EMPTY_MOUNT_DIR`), zero FD collision
+/// Kernel-backed virtual ancestor FDs (`/dev/null`), zero FD collision
 /// with pipes/sockets, `dup2(synth, pipe)` EOF, `fcntl(F_GETFD/F_SETFD/F_GETFL)`,
 /// `fchdir(synth_fd)`, `O_CLOEXEC` pruning on `execve` (no ghost FD hijack),
 /// and shared open-file-description `readdir` offset across `dup`.
@@ -11107,6 +11107,374 @@ fn test_bootstrap_mkdir_resurrects_intermediate_whiteout_and_respects_ro() -> Re
     assert!(
         !ro.join("new_dir").exists(),
         "must not create directory on RO mount: {err:#}"
+    );
+    Ok(())
+}
+
+/// Pure virtual `Mount::Empty` (`-m /path:empty`) Living Truth Table E2E test:
+/// verifies stat/statx/fstat/fstatfs, open flags (O_DIRECTORY, O_WRONLY,
+/// O_RDWR, O_TMPFILE, O_CREAT), ENOENT/EROFS/EBUSY/EEXIST, access, chdir,
+/// fchdir, getdents64/lseek, dup/dup2 EOF, fcntl, readlink, xattrs, execve,
+/// nested RW child mount, `--workdir /empty`, and zero leaked
+/// `/tmp/mirage-empty-*` directories.
+#[test]
+fn test_empty_mount_pure_virtual_truth_table() -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+
+    let tmp = tempfile::tempdir()?;
+    let sub_host = tmp.path().join("sub");
+    fs::create_dir_all(&sub_host)?;
+
+    let empty_dirs_before = fs::read_dir(std::env::temp_dir())
+        .ok()
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with("mirage-empty-"))
+        .count();
+
+    let mirage = mirage::Mirage::new()
+        .mount(mirage::Mount::Empty {
+            mount_point: std::path::PathBuf::from("/empty"),
+        })
+        .mount(mirage::Mount::Empty {
+            mount_point: std::path::PathBuf::from("/empty_nested"),
+        })
+        .mount(mirage::Mount::Bind {
+            mount_point: std::path::PathBuf::from("/empty_nested/sub"),
+            host: sub_host.clone(),
+            mode: Some(AccessMode::ReadWrite),
+        })
+        .workdir("/empty");
+
+    let probe = register_guest_entrypoint!(&mirage, |_unused: ()| -> GuestResult<(), String> {
+        let mut errs: Vec<String> = Vec::new();
+        fn errno_of<T>(res: std::io::Result<T>) -> Option<i32> {
+            res.err().and_then(|e| e.raw_os_error())
+        }
+
+        // 1. `--workdir /empty` works.
+        match std::env::current_dir() {
+            Ok(d) if d == std::path::Path::new("/empty") => {}
+            other => errs.push(format!("workdir /empty mismatch: {other:?}")),
+        }
+
+        // 2. stat / lstat on /empty (dir, 0o555, nlink == 2; nlink == 3 with child mount).
+        let meta1 = std::fs::metadata("/empty").map_err(|e| format!("stat /empty: {e}"))?;
+        let meta2 =
+            std::fs::symlink_metadata("/empty").map_err(|e| format!("lstat /empty: {e}"))?;
+        if !meta1.is_dir() || (meta1.mode() & 0o777) != 0o555 || meta1.nlink() != 2 {
+            errs.push(format!(
+                "stat /empty unexpected: mode={:o} nlink={}",
+                meta1.mode(),
+                meta1.nlink()
+            ));
+        }
+        if meta1.ino() != meta2.ino() || meta1.ino() == 0 {
+            errs.push(format!(
+                "stat/lstat inode mismatch: {} vs {}",
+                meta1.ino(),
+                meta2.ino()
+            ));
+        }
+        let nested_meta =
+            std::fs::metadata("/empty_nested").map_err(|e| format!("stat /empty_nested: {e}"))?;
+        if nested_meta.nlink() != 3 {
+            errs.push(format!(
+                "expected /empty_nested nlink=3, got {}",
+                nested_meta.nlink()
+            ));
+        }
+
+        // 3. missing subpath -> ENOENT.
+        if errno_of(std::fs::metadata("/empty/missing")) != Some(libc::ENOENT) {
+            errs.push("stat /empty/missing must be ENOENT".into());
+        }
+        if errno_of(std::fs::File::open("/empty/missing")) != Some(libc::ENOENT) {
+            errs.push("open /empty/missing must be ENOENT".into());
+        }
+
+        // 4. open flags on /empty and /empty/new.
+        let fd = unsafe {
+            libc::open(
+                c"/empty".as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            errs.push(format!(
+                "open(/empty, O_RDONLY|O_DIRECTORY) failed: {}",
+                std::io::Error::last_os_error()
+            ));
+        } else {
+            // fstat
+            let mut st: libc::stat = unsafe { std::mem::zeroed() };
+            if unsafe { libc::fstat(fd, &mut st) } != 0 {
+                errs.push(format!(
+                    "fstat(empty_fd) failed: {}",
+                    std::io::Error::last_os_error()
+                ));
+            } else if st.st_ino != meta1.ino() || (st.st_mode as u32 & 0o777) != 0o555 {
+                errs.push(format!(
+                    "fstat(empty_fd) mismatch: ino={} mode={:o}",
+                    st.st_ino, st.st_mode
+                ));
+            }
+            // fstatfs (ST_RDONLY)
+            let mut sfs = mirage::registry::ffi::statfs::default();
+            let sys_fstatfs = mirage::registry::generated::Sysnr::fstatfs.id() as libc::c_long;
+            if unsafe { libc::syscall(sys_fstatfs, fd, &mut sfs) } != 0 {
+                errs.push(format!(
+                    "fstatfs(empty_fd) failed: {}",
+                    std::io::Error::last_os_error()
+                ));
+            } else if (sfs.f_flags & 1) == 0 {
+                errs.push(format!(
+                    "fstatfs(empty_fd) missing ST_RDONLY: {:#x}",
+                    sfs.f_flags
+                ));
+            }
+            // fchdir(empty_fd) + getcwd
+            if unsafe { libc::chdir(c"/".as_ptr()) } != 0 {
+                errs.push("chdir(/) failed".into());
+            }
+            if unsafe { libc::fchdir(fd) } != 0 {
+                errs.push(format!(
+                    "fchdir(empty_fd) failed: {}",
+                    std::io::Error::last_os_error()
+                ));
+            } else if std::env::current_dir().ok().as_deref()
+                != Some(std::path::Path::new("/empty"))
+            {
+                errs.push("fchdir(empty_fd) did not update cwd to /empty".into());
+            }
+            // fcntl F_GETFD / F_SETFD / F_GETFL
+            let fd_flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+            if (fd_flags & libc::FD_CLOEXEC) == 0 {
+                errs.push(format!(
+                    "expected FD_CLOEXEC set on empty_fd, got {fd_flags:#x}"
+                ));
+            }
+            if unsafe { libc::fcntl(fd, libc::F_SETFD, 0) } != 0 {
+                errs.push("F_SETFD(0) failed".into());
+            }
+            if unsafe { libc::fcntl(fd, libc::F_GETFL) } < 0 {
+                errs.push("F_GETFL failed".into());
+            }
+            // dup2(empty_fd, pipe_w) closes pipe_w and delivers EOF on pipe_r.
+            let mut pfds = [0i32; 2];
+            if unsafe { libc::pipe(pfds.as_mut_ptr()) } == 0 {
+                if unsafe { libc::dup2(fd, pfds[1]) } < 0 {
+                    errs.push("dup2(empty_fd, pipe_w) failed".into());
+                } else {
+                    let mut b = [0u8; 1];
+                    let n = unsafe { libc::read(pfds[0], b.as_mut_ptr().cast(), 1) };
+                    if n != 0 {
+                        errs.push(format!(
+                            "expected EOF after dup2(empty_fd, pipe_w), got {n}"
+                        ));
+                    }
+                }
+                unsafe {
+                    libc::close(pfds[0]);
+                    libc::close(pfds[1]);
+                }
+            }
+            // lseek rewind on empty_fd
+            if unsafe { libc::lseek(fd, 0, libc::SEEK_SET) } != 0 {
+                errs.push("lseek(empty_fd, 0, SEEK_SET) failed".into());
+            }
+            unsafe { libc::close(fd) };
+        }
+
+        for flag in [libc::O_WRONLY, libc::O_RDWR] {
+            let r = unsafe { libc::open(c"/empty".as_ptr(), flag | libc::O_CLOEXEC) };
+            let e = std::io::Error::last_os_error().raw_os_error();
+            if r >= 0 || e != Some(libc::EISDIR) {
+                if r >= 0 {
+                    unsafe { libc::close(r) };
+                }
+                errs.push(format!(
+                    "open(/empty, {flag:#x}) expected EISDIR, got r={r} e={e:?}"
+                ));
+            }
+        }
+        let r_tmp =
+            unsafe { libc::open(c"/empty".as_ptr(), libc::O_TMPFILE | libc::O_RDWR, 0o600) };
+        let e_tmp = std::io::Error::last_os_error().raw_os_error();
+        if r_tmp >= 0 || e_tmp != Some(libc::EROFS) {
+            if r_tmp >= 0 {
+                unsafe { libc::close(r_tmp) };
+            }
+            errs.push(format!(
+                "open(/empty, O_TMPFILE) expected EROFS, got r={r_tmp} e={e_tmp:?}"
+            ));
+        }
+        let r_creat = unsafe {
+            libc::open(
+                c"/empty/new".as_ptr(),
+                libc::O_CREAT | libc::O_WRONLY,
+                0o644,
+            )
+        };
+        let e_creat = std::io::Error::last_os_error().raw_os_error();
+        if r_creat >= 0 || e_creat != Some(libc::EROFS) {
+            if r_creat >= 0 {
+                unsafe { libc::close(r_creat) };
+            }
+            errs.push(format!(
+                "open(/empty/new, O_CREAT) expected EROFS, got r={r_creat} e={e_creat:?}"
+            ));
+        }
+
+        // 5. mkdir / unlink / rmdir / symlink on /empty.
+        if unsafe { libc::mkdir(c"/empty".as_ptr(), 0o755) } != -1
+            || std::io::Error::last_os_error().raw_os_error() != Some(libc::EEXIST)
+        {
+            errs.push("mkdir(/empty) must fail EEXIST".into());
+        }
+        if unsafe { libc::mkdir(c"/empty/new".as_ptr(), 0o755) } != -1
+            || std::io::Error::last_os_error().raw_os_error() != Some(libc::EROFS)
+        {
+            errs.push("mkdir(/empty/new) must fail EROFS".into());
+        }
+        if unsafe { libc::rmdir(c"/empty".as_ptr()) } != -1
+            || std::io::Error::last_os_error().raw_os_error() != Some(libc::EBUSY)
+        {
+            errs.push("rmdir(/empty) must fail EBUSY".into());
+        }
+        if unsafe { libc::unlink(c"/empty/x".as_ptr()) } != -1
+            || std::io::Error::last_os_error().raw_os_error() != Some(libc::EROFS)
+        {
+            errs.push("unlink(/empty/x) must fail EROFS".into());
+        }
+        if unsafe { libc::symlink(c"a".as_ptr(), c"/empty/l".as_ptr()) } != -1
+            || std::io::Error::last_os_error().raw_os_error() != Some(libc::EROFS)
+        {
+            errs.push("symlink(/empty/l) must fail EROFS".into());
+        }
+
+        // 6. access.
+        if unsafe { libc::access(c"/empty".as_ptr(), libc::R_OK | libc::X_OK) } != 0 {
+            errs.push("access(/empty, R_OK|X_OK) must succeed".into());
+        }
+        if unsafe { libc::access(c"/empty".as_ptr(), libc::W_OK) } != -1
+            || std::io::Error::last_os_error().raw_os_error() != Some(libc::EROFS)
+        {
+            errs.push("access(/empty, W_OK) must fail EROFS".into());
+        }
+
+        // 7. readlink, xattrs, execve.
+        let mut rbuf = [0u8; 32];
+        if unsafe { libc::readlink(c"/empty".as_ptr(), rbuf.as_mut_ptr().cast(), rbuf.len()) } != -1
+            || std::io::Error::last_os_error().raw_os_error() != Some(libc::EINVAL)
+        {
+            errs.push("readlink(/empty) must fail EINVAL".into());
+        }
+        let mut xbuf = [0u8; 16];
+        if unsafe {
+            libc::getxattr(
+                c"/empty".as_ptr(),
+                c"user.k".as_ptr(),
+                xbuf.as_mut_ptr().cast(),
+                xbuf.len(),
+            )
+        } != -1
+            || std::io::Error::last_os_error().raw_os_error() != Some(libc::ENODATA)
+        {
+            errs.push("getxattr(/empty) must fail ENODATA".into());
+        }
+        if unsafe { libc::listxattr(c"/empty".as_ptr(), xbuf.as_mut_ptr().cast(), xbuf.len()) } != 0
+        {
+            errs.push("listxattr(/empty) must return 0".into());
+        }
+        if unsafe {
+            libc::setxattr(
+                c"/empty".as_ptr(),
+                c"user.k".as_ptr(),
+                c"v".as_ptr().cast(),
+                1,
+                0,
+            )
+        } != -1
+            || std::io::Error::last_os_error().raw_os_error() != Some(libc::EROFS)
+        {
+            errs.push("setxattr(/empty) must fail EROFS".into());
+        }
+        let argv = [c"/empty".as_ptr(), std::ptr::null()];
+        let envp = [std::ptr::null()];
+        if unsafe { libc::execve(c"/empty".as_ptr(), argv.as_ptr(), envp.as_ptr()) } != -1
+            || std::io::Error::last_os_error().raw_os_error() != Some(libc::EACCES)
+        {
+            errs.push("execve(/empty) must fail EACCES".into());
+        }
+
+        // 8. readdir(/empty) is empty; readdir(/empty_nested) shows `sub`;
+        //    writes inside /empty_nested/sub succeed, writes on /empty_nested fail EROFS.
+        let empty_entries: Vec<_> = std::fs::read_dir("/empty")
+            .map_err(|e| format!("read_dir /empty: {e}"))?
+            .collect();
+        if !empty_entries.is_empty() {
+            errs.push(format!(
+                "expected /empty to be empty, got {empty_entries:?}"
+            ));
+        }
+        let nested_entries: Vec<_> = std::fs::read_dir("/empty_nested")
+            .map_err(|e| format!("read_dir /empty_nested: {e}"))?
+            .filter_map(|e| {
+                e.ok()
+                    .map(|de| de.file_name().to_string_lossy().into_owned())
+            })
+            .collect();
+        if nested_entries != vec!["sub".to_string()] {
+            errs.push(format!(
+                "expected /empty_nested entries [sub], got {nested_entries:?}"
+            ));
+        }
+        if let Err(e) = std::fs::write("/empty_nested/sub/file.txt", b"ok") {
+            errs.push(format!("write /empty_nested/sub/file.txt failed: {e}"));
+        }
+        if errno_of(std::fs::write("/empty_nested/nope", b"x")) != Some(libc::EROFS) {
+            errs.push("write /empty_nested/nope must fail EROFS".into());
+        }
+
+        if !errs.is_empty() {
+            return Err(errs.join("\n"));
+        }
+        Ok(())
+    });
+    let _: () = probe(())?;
+    assert_eq!(fs::read(sub_host.join("file.txt"))?, b"ok");
+
+    // `--workdir /empty/sub_missing --mkdir` must fail with EROFS.
+    let err = mirage::Mirage::new()
+        .mount(mirage::Mount::Empty {
+            mount_point: std::path::PathBuf::from("/empty"),
+        })
+        .workdir("/empty/sub_missing")
+        .mkdir(true)
+        .output_ref("/bin/true", Vec::<&str>::new())
+        .expect_err("mkdir under /empty must fail");
+    let io_err = err
+        .chain()
+        .find_map(|e| e.downcast_ref::<std::io::Error>())
+        .expect("expected io::Error in chain");
+    assert_eq!(
+        io_err.kind(),
+        std::io::ErrorKind::ReadOnlyFilesystem,
+        "expected ReadOnlyFilesystem error, got: {err:#}"
+    );
+
+    let empty_dirs_after = fs::read_dir(std::env::temp_dir())
+        .ok()
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with("mirage-empty-"))
+        .count();
+    assert_eq!(
+        empty_dirs_before, empty_dirs_after,
+        "must not leak any /tmp/mirage-empty-* directories"
     );
     Ok(())
 }

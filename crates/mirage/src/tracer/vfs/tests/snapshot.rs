@@ -47,9 +47,8 @@ fn names(vfs: &VFS, guest_dir: &str) -> io::Result<std::collections::HashSet<Str
 }
 
 fn resolve_read(vfs: &VFS, guest: &str) -> io::Result<PathBuf> {
-    Ok(vfs
-        .resolve(Path::new(guest), Intent::Read, Links::Stop, Path::new("/"))?
-        .host_path)
+    vfs.resolve(Path::new(guest), Intent::Read, Links::Stop, Path::new("/"))?
+        .try_into_host_path()
 }
 
 /// A whiteout in the frozen (snapshotted) layer suppresses the *original* lower
@@ -147,7 +146,7 @@ fn test_recycle_new_upper_write_copyup_from_recycled() -> io::Result<()> {
     )?;
     vfs.commit(&res.mutations)?;
     assert_eq!(
-        res.host_path,
+        res.host_path().unwrap(),
         up.path().join("base.txt"),
         "a write must copy up from the frozen (snapshotted) layer into the new upper"
     );
@@ -244,7 +243,7 @@ fn test_recycle_resurrection_in_new_upper() -> io::Result<()> {
         Links::Stop,
         Path::new("/"),
     )?;
-    assert_eq!(res.host_path, up.path().join("gone.txt"));
+    assert_eq!(res.host_path().unwrap(), up.path().join("gone.txt"));
 
     // The handler's open(O_CREAT) creates the file at that host path; the
     // frozen `.wh.gone.txt` marker stays (read-only) but is masked.
@@ -418,7 +417,7 @@ fn test_recycle_multi_generation_stack() -> io::Result<()> {
         Path::new("/"),
     )?;
     vfs.commit(&res.mutations)?;
-    assert_eq!(res.host_path, up.path().join("base.txt"));
+    assert_eq!(res.host_path().unwrap(), up.path().join("base.txt"));
     Ok(())
 }
 

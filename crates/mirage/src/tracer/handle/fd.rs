@@ -69,7 +69,7 @@ pub(super) fn resolve_or_copyup_lower_fd(
     let cwd = thread.env.cwd();
     let vfs = thread.vfs.lock();
     match vfs.resolve(&guest_path, Intent::Read, Links::Stop, &cwd) {
-        Ok(r) if r.is_virtual => return Ok(LowerFdCow::UnlinkedLower),
+        Ok(r) if r.is_virtual() => return Ok(LowerFdCow::UnlinkedLower),
         Ok(_) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             return Ok(LowerFdCow::UnlinkedLower);
@@ -83,7 +83,7 @@ pub(super) fn resolve_or_copyup_lower_fd(
     vfs.commit(&copyup.mutations).map_err(|e| e.into_nix())?;
     drop(vfs);
 
-    let upper_path = copyup.host_path;
+    let upper_path = copyup.try_into_host_path().map_err(|e| e.into_nix())?;
     thread
         .env
         .files

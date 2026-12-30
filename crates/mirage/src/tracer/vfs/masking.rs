@@ -105,7 +105,8 @@ pub(in crate::tracer) fn try_mask_host_path(
         // while still accepting legitimate cases (overlay lower candidate
         // resolving to the upper file, intra-mount symlink redirects, etc.).
         if let Ok(res) = vfs.resolve(&candidate_guest, Intent::Read, Links::Stop, Path::new("/"))
-            && fs.try_unmap_host_path(&res.host_path).as_deref() == Some(candidate_guest.as_path())
+            && let Some(hp) = res.host_path()
+            && fs.try_unmap_host_path(hp).as_deref() == Some(candidate_guest.as_path())
         {
             return Some(candidate_guest);
         }

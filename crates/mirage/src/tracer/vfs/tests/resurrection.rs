@@ -73,7 +73,7 @@ fn test_atomic_file_resurrection() {
     );
 
     // Simulate host syscall creating the file, then commit_post.
-    File::create(&res.host_path).unwrap();
+    File::create(res.host_path().unwrap()).unwrap();
     vfs.commit_post(&res.post_mutations).unwrap();
 
     // Verify whiteout is gone and file exists in upper

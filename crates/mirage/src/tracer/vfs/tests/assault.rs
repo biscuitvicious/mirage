@@ -125,7 +125,7 @@ fn test_deep_mount_stack_shadowing_assault() -> io::Result<()> {
         Links::Stop,
         Path::new("/"),
     )?;
-    assert_eq!(res.host_path, lower3.path().join("base.txt"));
+    assert_eq!(res.host_path().unwrap(), lower3.path().join("base.txt"));
 
     Ok(())
 }
@@ -174,8 +174,11 @@ fn test_pathological_symlink_maze() -> io::Result<()> {
         Path::new("/"),
     )?;
 
-    assert_eq!(res.host_path, upper.path().join("sub/target.txt"));
-    assert_eq!(fs::read_to_string(&res.host_path)?, "maze_solved");
+    assert_eq!(
+        res.host_path().unwrap(),
+        upper.path().join("sub/target.txt")
+    );
+    assert_eq!(fs::read_to_string(res.host_path().unwrap())?, "maze_solved");
 
     Ok(())
 }
@@ -208,7 +211,7 @@ fn test_symlink_loop_limit_boundary_assault() -> io::Result<()> {
         Links::Follow,
         Path::new("/"),
     )?;
-    assert_eq!(res_ok.host_path, root.path().join("target"));
+    assert_eq!(res_ok.host_path().unwrap(), root.path().join("target"));
 
     // Add 41st link (link40 -> link39, total 41 symlink hops > MAX_SYMLINKS)
     std::os::unix::fs::symlink("link39", root.path().join("link40"))?;
@@ -368,7 +371,10 @@ fn test_rapid_vfs_resolution_assault() -> io::Result<()> {
             Links::Follow,
             Path::new("/"),
         )?;
-        assert_eq!(fs::read_to_string(&res1.host_path)?, "thread_safe_data");
+        assert_eq!(
+            fs::read_to_string(res1.host_path().unwrap())?,
+            "thread_safe_data"
+        );
 
         let res2 = vfs.resolve(
             Path::new("/work/upper.txt"),
@@ -376,7 +382,7 @@ fn test_rapid_vfs_resolution_assault() -> io::Result<()> {
             Links::Follow,
             Path::new("/"),
         )?;
-        assert_eq!(fs::read_to_string(&res2.host_path)?, "upper_data");
+        assert_eq!(fs::read_to_string(res2.host_path().unwrap())?, "upper_data");
 
         // Helper queries
         assert!(vfs.is_virtualized(Path::new("/work/shared.txt")));

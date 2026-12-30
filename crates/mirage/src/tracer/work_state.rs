@@ -1,6 +1,7 @@
 use std::{
     collections::{HashSet, VecDeque},
     fmt::{Debug, Formatter},
+    os::fd::OwnedFd,
     path::PathBuf,
 };
 
@@ -28,6 +29,14 @@ pub struct PendingProcUtsOpen {
     pub temp_file: NamedTempFile,
     pub is_write: bool,
     pub initial_bytes: Vec<u8>,
+}
+
+/// Ephemeral backing object held across an `open*` syscall targeting a purely
+/// virtual file until `open::track_exit` closes/removes the tracer's handle.
+#[derive(Debug)]
+pub enum PendingVirtualFileOpen {
+    Memfd(OwnedFd),
+    TempFile(NamedTempFile),
 }
 
 /// Per-thread working state for the hypervisor's event loop.
@@ -61,6 +70,10 @@ pub struct WorkState {
     /// Temporary backing file for an in-flight `open*` of
     /// `/proc/sys/kernel/{hostname,domainname}`, consumed in `open::track_exit`.
     pub pending_uts_open: Option<PendingProcUtsOpen>,
+
+    /// Ephemeral `memfd` or temp file backing an in-flight `open*` of a purely
+    /// virtual regular file, dropped in `open::track_exit`.
+    pub pending_virtual_file_open: Option<PendingVirtualFileOpen>,
 
     pub pending: PendingWorkState,
 }
@@ -172,8 +185,8 @@ pub struct TrackedSyscallState {
     /// must not insert it into `fd_paths`.
     pub open_is_tmpfile: bool,
 
-    /// True when the current `open*` targets a virtual ancestor directory
-    /// backed by Mirage's read-only `EMPTY_MOUNT_DIR`.
+    /// True when the current `open*` targets a purely virtual entry backed by
+    /// a kernel FD (`/dev/null` for dirs, `memfd`/temp file for files).
     pub open_is_synthetic: bool,
 
     /// True when the current `open*` carried `O_CLOEXEC`.

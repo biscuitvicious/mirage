@@ -57,16 +57,18 @@ impl VFS {
             Links::Follow,
             cwd.as_ref(),
         ) {
-            Ok(res) if res.is_virtual => true,
-            Ok(res) => std::fs::metadata(&res.host_path).is_ok_and(|m| m.is_dir()),
+            Ok(res) => match res.backing {
+                super::HostBacking::Virtual(v) => v.is_dir(),
+                super::HostBacking::Host(hp) => std::fs::metadata(hp).is_ok_and(|m| m.is_dir()),
+            },
             _ => false,
         }
     }
 
     fn dir_inode(&self, guest_path: &Path, cwd: &Path) -> u64 {
         if let Ok(res) = self.resolve(guest_path, Intent::Read, Links::Follow, cwd)
-            && !res.is_virtual
-            && let Ok(meta) = std::fs::metadata(&res.host_path)
+            && let Some(hp) = res.host_path()
+            && let Ok(meta) = std::fs::metadata(hp)
         {
             return self.get_guest_inode(meta.dev(), meta.ino());
         }
@@ -108,8 +110,8 @@ impl VFS {
         };
 
         let resolved_guest_path = super::normalize_path(&resolved.guest_path);
-        let dir_host_path = if !resolved.is_virtual {
-            match std::fs::metadata(&resolved.host_path) {
+        let dir_host_path = if let Some(hp) = resolved.host_path() {
+            match std::fs::metadata(hp) {
                 Ok(meta) if !meta.is_dir() => {
                     return self
                         .stats
@@ -118,9 +120,16 @@ impl VFS {
                         .readdir
                         .record(Err(io::Error::from_raw_os_error(libc::ENOTDIR)), start);
                 }
-                Ok(_) => Some(resolved.host_path.clone()),
+                Ok(_) => Some(hp.to_path_buf()),
                 Err(e) => return self.stats.lock().vfs.readdir.record(Err(e), start),
             }
+        } else if resolved.virtual_entry().is_some_and(|v| !v.is_dir()) {
+            return self
+                .stats
+                .lock()
+                .vfs
+                .readdir
+                .record(Err(io::Error::from_raw_os_error(libc::ENOTDIR)), start);
         } else {
             None
         };
@@ -196,12 +205,21 @@ impl VFS {
             }
         }
 
-        // 2. Overlay injection — delegate to the filesystem's own layer-walking logic
+        // 2. Overlay injection or virtual directory entries — delegate to the
+        //    filesystem's own hooks.
         if let Some(entry) = self.find_mount(&resolved_guest_path) {
             let prefix = entry.mount_point();
             let sub = resolved_guest_path.strip_prefix(prefix).unwrap();
-            let get_inode = |dev: u64, ino: u64| self.get_guest_inode(dev, ino);
-            entry.inject_readdir(sub, &mut entries, &mut whiteouts, &get_inode);
+            if resolved.is_virtual()
+                && let Some(ventries) = entry.virtual_readdir(sub)
+            {
+                for ve in ventries {
+                    entries.insert(ve.name.clone(), ve);
+                }
+            } else {
+                let get_inode = |dev: u64, ino: u64| self.get_guest_inode(dev, ino);
+                entry.inject_readdir(sub, &mut entries, &mut whiteouts, &get_inode);
+            }
         }
 
         // Active (unshadowed) child mount points and virtual ancestors.
@@ -221,20 +239,29 @@ impl VFS {
                     // real `d_type` and `d_ino`.
                     let (d_type, host_dev, host_ino, guest_ino) =
                         match self.resolve(&child_guest, Intent::Read, Links::Stop, cwd) {
-                            Ok(res) if !res.is_virtual => {
-                                if let Ok(meta) = std::fs::symlink_metadata(&res.host_path) {
-                                    let dev = meta.dev();
-                                    let ino = meta.ino();
-                                    (
-                                        file_type_to_d_type(meta.file_type()),
-                                        dev,
-                                        ino,
-                                        self.get_guest_inode(dev, ino),
-                                    )
-                                } else {
-                                    (libc::DT_DIR, 0, 0, Self::virtual_dir_inode(&child_guest))
+                            Ok(res) => match &res.backing {
+                                super::HostBacking::Host(hp) => {
+                                    if let Ok(meta) = std::fs::symlink_metadata(hp) {
+                                        let dev = meta.dev();
+                                        let ino = meta.ino();
+                                        (
+                                            file_type_to_d_type(meta.file_type()),
+                                            dev,
+                                            ino,
+                                            self.get_guest_inode(dev, ino),
+                                        )
+                                    } else {
+                                        (libc::DT_DIR, 0, 0, Self::virtual_dir_inode(&child_guest))
+                                    }
                                 }
-                            }
+                                super::HostBacking::Virtual(v) => (
+                                    v.d_type(),
+                                    0,
+                                    0,
+                                    v.ino
+                                        .unwrap_or_else(|| Self::virtual_dir_inode(&child_guest)),
+                                ),
+                            },
                             _ => (libc::DT_DIR, 0, 0, Self::virtual_dir_inode(&child_guest)),
                         };
                     entries.insert(

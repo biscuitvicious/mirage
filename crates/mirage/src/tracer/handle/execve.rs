@@ -219,21 +219,25 @@ fn resolve_elf_interpreter(
                 return Ok(ResolvedTarget::Suppressed(Errno::EACCES));
             }
             if interp_res.is_mount_transformed {
-                if interp_res.file_type.is_none() {
+                let interp_file_type = interp_res.file_type;
+                let Ok(interp_host) = interp_res.try_into_host_path() else {
+                    return Ok(ResolvedTarget::Suppressed(Errno::EACCES));
+                };
+                if interp_file_type.is_none() {
                     debug!(
                         guest_interp = ?interp_path,
-                        host_interp = %interp_res.host_path.display(),
+                        host_interp = %interp_host.display(),
                         "Virtualized PT_INTERP does not exist in mount, suppressing with ENOENT"
                     );
                     return Ok(ResolvedTarget::Suppressed(Errno::ENOENT));
                 }
                 info!(
                     guest_interp = ?interp_path,
-                    host_interp = %interp_res.host_path.display(),
+                    host_interp = %interp_host.display(),
                     "Interpreter is virtualized, rewriting execve/execveat"
                 );
                 Ok(ResolvedTarget::VirtualizedLoader {
-                    loader_host_path: interp_res.host_path,
+                    loader_host_path: interp_host,
                     loader_guest_path: PathBuf::from(interp_path),
                     final_bin_guest_path,
                     invoked_guest_path,
@@ -311,7 +315,13 @@ fn resolve_exec_target_rec(
         return Ok(ResolvedTarget::Suppressed(Errno::EACCES));
     }
 
-    if let Some(ft) = resolved.file_type
+    let resolved_file_type = resolved.file_type;
+    let resolved_host = match resolved.try_into_host_path_or(libc::EACCES) {
+        Ok(hp) => hp,
+        Err(e) => return Ok(ResolvedTarget::Suppressed(e.into_nix())),
+    };
+
+    if let Some(ft) = resolved_file_type
         && ft.is_symlink()
     {
         if iterations == 0 && nofollow {
@@ -330,7 +340,7 @@ fn resolve_exec_target_rec(
                 .any(|w| w == b"/fd/");
 
         if is_proc_fd_link {
-            match resolve_proc_fd_link(thread, &resolved.host_path, &current_cmd_guest)? {
+            match resolve_proc_fd_link(thread, &resolved_host, &current_cmd_guest)? {
                 ProcFdResolution::BypassWithFd { fd } => {
                     return Ok(ResolvedTarget::ExecveatWithFd { fd, argv });
                 }
@@ -350,7 +360,7 @@ fn resolve_exec_target_rec(
             }
         }
 
-        let new_cmd_guest = match resolve_symlink_target(&resolved.host_path, &current_cmd_guest) {
+        let new_cmd_guest = match resolve_symlink_target(&resolved_host, &current_cmd_guest) {
             Ok(p) => p,
             Err(e) => return Ok(ResolvedTarget::Suppressed(e.into_nix())),
         };
@@ -365,9 +375,9 @@ fn resolve_exec_target_rec(
     }
 
     if let Some((interp, new_argv)) =
-        parse_shebang_and_build_argv(thread.pid, &resolved.host_path, &invoked_guest_path, &argv)?
+        parse_shebang_and_build_argv(thread.pid, &resolved_host, &invoked_guest_path, &argv)?
     {
-        if let Err(errno) = check_exec_permission(thread, &resolved.host_path) {
+        if let Err(errno) = check_exec_permission(thread, &resolved_host) {
             debug!(
                 ?current_cmd_guest,
                 ?errno,
@@ -385,22 +395,22 @@ fn resolve_exec_target_rec(
         );
     }
 
-    if let Some(interp_path) = read_elf_interp(&resolved.host_path)? {
+    if let Some(interp_path) = read_elf_interp(&resolved_host)? {
         let cwd = thread.env.cwd();
         let target = resolve_elf_interpreter(
             &thread.vfs.lock(),
             &cwd,
-            &resolved.host_path,
+            &resolved_host,
             interp_path,
             current_cmd_guest,
             invoked_guest_path,
             argv,
         )?;
         if matches!(target, ResolvedTarget::VirtualizedLoader { .. })
-            && let Err(errno) = check_exec_permission(thread, &resolved.host_path)
+            && let Err(errno) = check_exec_permission(thread, &resolved_host)
         {
             debug!(
-                host_path = ?resolved.host_path,
+                host_path = ?resolved_host,
                 ?errno,
                 "Virtualized ELF target lacks execute permission, suppressing execve"
             );
@@ -410,7 +420,7 @@ fn resolve_exec_target_rec(
     }
 
     Ok(ResolvedTarget::Direct {
-        final_bin_host_path: resolved.host_path,
+        final_bin_host_path: resolved_host,
         final_bin_guest_path: current_cmd_guest,
         argv,
     })

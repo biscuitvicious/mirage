@@ -261,11 +261,12 @@ pub struct FdTable {
     /// used to resolve dirfd arguments in `*at` syscalls and synthesize
     /// `/proc/self/fd/N` readlinks without backwards-resolving host paths.
     pub fd_paths: HashMap<u64, PathBuf>,
-    /// Set of kernel-backed FDs opened on `EMPTY_MOUNT_DIR` for virtual
-    /// ancestor directories. These are real kernel FDs (so allocation, `dup*`,
-    /// `fcntl`, `fchdir`, `close`, and `O_CLOEXEC` are handled natively by the
-    /// kernel), tagged here so `fstat`/`fstatfs`/`newfstatat`/`statx`/`getdents`
-    /// synthesize the virtual ancestor's metadata and child mounts.
+    /// Set of kernel-backed synthetic FDs for purely virtual entries (virtual
+    /// directories backed by `/dev/null` with `O_DIRECTORY` stripped and
+    /// `fchdir` suppressed; virtual files backed by `memfd`/temp file). These
+    /// are real kernel FDs (so allocation, `dup*`, `fcntl`, `close`, and
+    /// `O_CLOEXEC` are handled natively by the kernel), tagged here so
+    /// `fstat`/`fstatfs`/`getdents`/`lseek`/`fchdir` synthesize virtual state.
     pub synthetic_fds: HashSet<u64>,
     /// Set of FDs known to have `FD_CLOEXEC` set (updated on `open*`, `dup3`,
     /// `fcntl(F_DUPFD_CLOEXEC | F_SETFD)`, and `close_range(CLOSE_RANGE_CLOEXEC)`).

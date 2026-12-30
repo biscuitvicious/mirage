@@ -1044,7 +1044,11 @@ fn test_resolve_host_workdir_branches() {
         Path::new("/"),
     );
     assert!(
-        secret_res.is_err() || !secret_res.unwrap().host_path.exists(),
+        secret_res.is_err()
+            || secret_res
+                .unwrap()
+                .host_path()
+                .is_none_or(|hp| !hp.exists()),
         "lower file under resurrected intermediate whiteout must stay hidden"
     );
 
@@ -1132,4 +1136,29 @@ fn test_resolve_host_workdir_branches() {
         "unexpected error: {err:#}"
     );
     assert!(!Path::new("/__mirage_unm_anc_test__").exists());
+
+    // 14. Pure virtual Empty mount: `--workdir /empty` succeeds with empty
+    //     host_workdir (skipping host chdir), while `/empty/sub --mkdir` fails EROFS.
+    vfs.push_mount(
+        Mount::Empty {
+            mount_point: PathBuf::from("/empty"),
+        },
+        Path::new("/"),
+        false,
+    )
+    .unwrap();
+    assert_eq!(
+        resolve_host_workdir(&vfs, Path::new("/empty"), false).unwrap(),
+        PathBuf::new()
+    );
+    assert_eq!(
+        resolve_host_workdir(&vfs, Path::new("/empty"), true).unwrap(),
+        PathBuf::new()
+    );
+    let err = resolve_host_workdir(&vfs, Path::new("/empty/sub"), true).unwrap_err();
+    let io_err = err
+        .chain()
+        .find_map(|e| e.downcast_ref::<std::io::Error>())
+        .expect("expected io::Error in chain");
+    assert_eq!(io_err.kind(), std::io::ErrorKind::ReadOnlyFilesystem);
 }

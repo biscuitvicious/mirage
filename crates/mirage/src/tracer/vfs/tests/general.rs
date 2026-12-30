@@ -20,7 +20,7 @@ fn test_vfs_transparent_passthrough() -> io::Result<()> {
     let canonical_path = fs::canonicalize(&file_path)?;
 
     let res = vfs.resolve(&canonical_path, Intent::Read, Links::Stop, Path::new("/"))?;
-    assert_eq!(res.host_path, canonical_path);
+    assert_eq!(res.host_path().unwrap(), canonical_path);
     Ok(())
 }
 
@@ -41,7 +41,7 @@ fn test_vfs_virtual_appearance() -> io::Result<()> {
         Links::Stop,
         Path::new("/"),
     )?;
-    assert!(res.is_virtual);
+    assert!(res.is_virtual());
 
     // readdir on / should see work
     let entries = vfs.readdir(Path::new("/"), Path::new("/"))?;
@@ -82,7 +82,7 @@ fn test_vfs_nested_virtual_ancestor_resolution() -> io::Result<()> {
         Path::new("/"),
     )?;
     assert!(res_a.suppress_syscall);
-    assert!(res_a.is_virtual);
+    assert!(res_a.is_virtual());
 
     // /work/a/b is not covered by any mount point (mount is at /work/a/b/c),
     // so find_mount returns None and resolution falls through to
@@ -94,7 +94,7 @@ fn test_vfs_nested_virtual_ancestor_resolution() -> io::Result<()> {
         Path::new("/"),
     )?;
     assert!(res_b.suppress_syscall);
-    assert!(res_b.is_virtual);
+    assert!(res_b.is_virtual());
 
     // Now test within a mount:
     // Mount root at host_root
@@ -124,8 +124,8 @@ fn test_vfs_nested_virtual_ancestor_resolution() -> io::Result<()> {
         Path::new("/"),
     )?;
     assert!(res_mount.suppress_syscall);
-    assert!(res_mount.is_virtual);
-    assert_eq!(res_mount.host_path, host_root.path().join("mount"));
+    assert!(res_mount.is_virtual());
+    assert!(res_mount.host_path().is_none());
 
     Ok(())
 }
@@ -150,7 +150,7 @@ fn test_vfs_relative_mount_normalization() -> io::Result<()> {
         Links::Stop,
         Path::new("/"),
     )?;
-    assert_eq!(res.host_path, host.path().join("file.txt"));
+    assert_eq!(res.host_path().unwrap(), host.path().join("file.txt"));
     Ok(())
 }
 
@@ -182,7 +182,7 @@ fn test_vfs_scenario_mixed_hierarchy() -> io::Result<()> {
         Links::Stop,
         Path::new("/"),
     )?;
-    assert_eq!(res1.host_path, host_root.path().join("app.bin"));
+    assert_eq!(res1.host_path().unwrap(), host_root.path().join("app.bin"));
 
     // 2. Config should be in /work/etc (RW)
     let res2 = vfs.resolve(
@@ -191,7 +191,7 @@ fn test_vfs_scenario_mixed_hierarchy() -> io::Result<()> {
         Links::Stop,
         Path::new("/"),
     )?;
-    assert_eq!(res2.host_path, host_etc.path().join("config"));
+    assert_eq!(res2.host_path().unwrap(), host_etc.path().join("config"));
 
     // 3. Write to /work/etc works
     let res_w = vfs.resolve(
@@ -201,7 +201,7 @@ fn test_vfs_scenario_mixed_hierarchy() -> io::Result<()> {
         Path::new("/"),
     )?;
     vfs.commit(&res_w.mutations)?;
-    assert_eq!(res_w.host_path, host_etc.path().join("new.log"));
+    assert_eq!(res_w.host_path().unwrap(), host_etc.path().join("new.log"));
 
     // 4. Write to /work fails
     let res_fail = vfs.resolve(
@@ -250,7 +250,10 @@ fn test_vfs_transparent_relative_mount() -> io::Result<()> {
         Links::Stop,
         Path::new("/"),
     )?;
-    assert_eq!(res_abs.host_path, host_src.path().join("file.txt"));
+    assert_eq!(
+        res_abs.host_path().unwrap(),
+        host_src.path().join("file.txt")
+    );
 
     Ok(())
 }
@@ -284,7 +287,7 @@ fn test_vfs_cli_precedence() -> io::Result<()> {
     )?;
 
     // "second" should win because it was specified last
-    assert_eq!(res.host_path, low2.path().join("precedence.txt"));
+    assert_eq!(res.host_path().unwrap(), low2.path().join("precedence.txt"));
 
     Ok(())
 }
@@ -317,7 +320,7 @@ fn test_vfs_relative_symlink_move() -> io::Result<()> {
         Path::new("/"),
     )?;
     vfs.commit(&res_dir.mutations)?;
-    fs::create_dir_all(res_dir.host_path)?;
+    fs::create_dir_all(res_dir.host_path().unwrap())?;
 
     // 2. Move the link to a new virtual location
     vfs.rename(
@@ -379,7 +382,7 @@ fn test_proc_self_resolution() -> io::Result<()> {
     // With cwd-based resolution, /proc/self resolves to host PID (tracer's PID)
     let host_pid = std::process::id();
     assert_eq!(
-        res.host_path,
+        res.host_path().unwrap(),
         PathBuf::from(format!("/proc/{}/status", host_pid))
     );
 
@@ -392,7 +395,7 @@ fn test_proc_self_resolution() -> io::Result<()> {
     )?;
     let host_pid2 = std::process::id();
     assert_eq!(
-        res_no_pid.host_path,
+        res_no_pid.host_path().unwrap(),
         PathBuf::from(format!("/proc/{}/status", host_pid2))
     );
 
@@ -427,6 +430,154 @@ fn test_vfs_nested_mount_missing_intermediate_dir() -> io::Result<()> {
         Path::new("/"),
     )?;
 
-    assert_eq!(res.host_path, host_nested.path().join("target.txt"));
+    assert_eq!(
+        res.host_path().unwrap(),
+        host_nested.path().join("target.txt")
+    );
+    Ok(())
+}
+
+#[test]
+fn test_host_backing_and_virtual_entry_api() -> io::Result<()> {
+    use crate::tracer::vfs::{HostBacking, ResolutionResult, VirtualEntry, VirtualKind};
+    use std::ffi::OsString;
+
+    // Host backing accessors
+    let host_res = ResolutionResult {
+        guest_path: PathBuf::from("/mnt/a"),
+        backing: HostBacking::Host(PathBuf::from("/host/a")),
+        suppress_syscall: false,
+        is_mount_transformed: true,
+        file_type: None,
+        mutations: Vec::new(),
+        post_mutations: Vec::new(),
+    };
+    assert!(!host_res.is_virtual());
+    assert!(host_res.virtual_entry().is_none());
+    assert_eq!(host_res.host_path(), Some(Path::new("/host/a")));
+    assert_eq!(host_res.try_host_path()?, Path::new("/host/a"));
+    assert_eq!(
+        host_res.try_host_path_or(libc::EBUSY)?,
+        Path::new("/host/a")
+    );
+    assert_eq!(
+        host_res.clone().into_host_path(),
+        Some(PathBuf::from("/host/a"))
+    );
+    assert_eq!(
+        host_res.clone().try_into_host_path()?,
+        PathBuf::from("/host/a")
+    );
+    assert_eq!(
+        host_res.try_into_host_path_or(libc::EROFS)?,
+        PathBuf::from("/host/a")
+    );
+
+    // Virtual dir entry accessors (RO and RW)
+    let ro_dir = VirtualEntry::dir(false);
+    assert!(ro_dir.is_dir());
+    assert!(!ro_dir.is_file());
+    assert!(!ro_dir.is_symlink());
+    assert_eq!(ro_dir.mode, 0o40555);
+    assert!(!ro_dir.writable);
+
+    let rw_dir = VirtualEntry::dir(true);
+    assert_eq!(rw_dir.mode, 0o40777);
+    assert!(rw_dir.writable);
+
+    let virt_file = VirtualEntry {
+        kind: VirtualKind::File,
+        mode: 0o100444,
+        writable: false,
+        size: Some(42),
+        ino: Some(7),
+    };
+    assert!(virt_file.is_file());
+    assert!(!virt_file.is_dir());
+    assert!(!virt_file.is_symlink());
+
+    let virt_link = VirtualEntry {
+        kind: VirtualKind::Symlink {
+            target: OsString::from("/target"),
+        },
+        mode: 0o120777,
+        writable: false,
+        size: None,
+        ino: None,
+    };
+    assert!(virt_link.is_symlink());
+    assert!(!virt_link.is_dir());
+    assert!(!virt_link.is_file());
+
+    let virt_res = ResolutionResult {
+        guest_path: PathBuf::from("/virt"),
+        backing: HostBacking::Virtual(ro_dir.clone()),
+        suppress_syscall: true,
+        is_mount_transformed: true,
+        file_type: None,
+        mutations: Vec::new(),
+        post_mutations: Vec::new(),
+    };
+    assert!(virt_res.is_virtual());
+    assert_eq!(virt_res.virtual_entry(), Some(&ro_dir));
+    assert!(virt_res.host_path().is_none());
+    assert_eq!(
+        virt_res.try_host_path().unwrap_err().raw_os_error(),
+        Some(libc::EOPNOTSUPP)
+    );
+    assert_eq!(
+        virt_res
+            .try_host_path_or(libc::EBUSY)
+            .unwrap_err()
+            .raw_os_error(),
+        Some(libc::EBUSY)
+    );
+    assert!(virt_res.clone().into_host_path().is_none());
+    assert_eq!(
+        virt_res
+            .clone()
+            .try_into_host_path()
+            .unwrap_err()
+            .raw_os_error(),
+        Some(libc::EOPNOTSUPP)
+    );
+    assert_eq!(
+        virt_res
+            .try_into_host_path_or(libc::EROFS)
+            .unwrap_err()
+            .raw_os_error(),
+        Some(libc::EROFS)
+    );
+
+    // Chained `vfs.resolve(...)?.try_into_host_path()?` for both host and virtual ancestor.
+    let tmp = TempDir::new()?;
+    let host_child = tmp.path().join("child");
+    fs::create_dir_all(&host_child)?;
+    fs::write(host_child.join("f.txt"), b"ok")?;
+    let mut vfs = VFS::default();
+    vfs.add_mount(
+        PathBuf::from("/v_anc/child"),
+        host_child.clone(),
+        AccessMode::ReadOnly,
+    );
+    let chained = vfs
+        .resolve(
+            Path::new("/v_anc/child/f.txt"),
+            Intent::Read,
+            Links::Stop,
+            Path::new("/"),
+        )?
+        .try_into_host_path()?;
+    assert_eq!(chained, host_child.join("f.txt"));
+    let err = vfs
+        .resolve(
+            Path::new("/v_anc"),
+            Intent::Read,
+            Links::Stop,
+            Path::new("/"),
+        )?
+        .try_into_host_path()
+        .unwrap_err();
+    assert_eq!(err.raw_os_error(), Some(libc::EOPNOTSUPP));
     Ok(())
 }

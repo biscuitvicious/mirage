@@ -500,14 +500,15 @@ impl VFS {
         let source_res = self.resolve(&src_lookup, Intent::Read, Links::Stop, cwd)?;
         let source_canonical = source_res.guest_path.clone();
 
-        if source_res.is_virtual
+        if source_res.is_virtual()
             || self.is_path_mount_point(&source_canonical)
             || self.is_ancestor_of_mount(&source_canonical)
         {
             return Err(io::Error::from_raw_os_error(libc::EBUSY));
         }
 
-        let source_meta = fs::symlink_metadata(&source_res.host_path)?;
+        let source_host_read = source_res.try_host_path_or(libc::EBUSY)?;
+        let source_meta = fs::symlink_metadata(source_host_read)?;
         if src_trailing && !source_meta.is_dir() {
             return Err(io::Error::from_raw_os_error(libc::ENOTDIR));
         }
@@ -526,8 +527,10 @@ impl VFS {
         // Check whether target logically exists right now (read-only).
         let target_existing: Option<(ResolutionResult, fs::Metadata)> =
             match self.resolve(&target_canonical, Intent::Read, Links::Stop, cwd) {
-                Ok(r) if !r.is_virtual => fs::symlink_metadata(&r.host_path).ok().map(|m| (r, m)),
-                Ok(_) => return Err(io::Error::from_raw_os_error(libc::EBUSY)),
+                Ok(r) => match r.host_path() {
+                    Some(hp) => fs::symlink_metadata(hp).ok().map(|m| (r, m)),
+                    None => return Err(io::Error::from_raw_os_error(libc::EBUSY)),
+                },
                 Err(e) if e.kind() == io::ErrorKind::NotFound => None,
                 Err(e) => return Err(e),
             };
@@ -643,8 +646,8 @@ impl VFS {
         let target_res = self.resolve(&target_canonical, Intent::Create, Links::Stop, cwd)?;
         self.commit(&target_res.mutations)?;
 
-        let source_host = &source_res.host_path;
-        let target_host = &target_res.host_path;
+        let source_host = source_res.try_host_path_or(libc::EBUSY)?;
+        let target_host = target_res.try_host_path_or(libc::EROFS)?;
         let target_parent = target_host.parent().unwrap_or(target_host);
         let target_parent_meta = fs::symlink_metadata(target_parent)?;
         let cross_device = source_meta.dev() != target_parent_meta.dev();
@@ -742,8 +745,8 @@ impl VFS {
         };
         let parent = abs.parent().unwrap_or(Path::new("/"));
         let parent_res = self.resolve(parent, Intent::Read, Links::Follow, cwd)?;
-        if !parent_res.is_virtual {
-            let pmeta = fs::symlink_metadata(&parent_res.host_path)?;
+        if let Some(hp) = parent_res.host_path() {
+            let pmeta = fs::symlink_metadata(hp)?;
             if !pmeta.is_dir() {
                 return Err(io::Error::from_raw_os_error(libc::ENOTDIR));
             }
@@ -764,21 +767,21 @@ impl VFS {
         is_overlay: bool,
         upper_root: Option<&Path>,
     ) -> io::Result<()> {
-        let src_in_upper = upper_root.is_some_and(|uh| src_read.host_path.starts_with(uh));
-        let dst_in_upper = upper_root.is_some_and(|uh| dst_read.host_path.starts_with(uh));
+        let src_read_host = src_read.try_host_path_or(libc::EBUSY)?;
+        let dst_read_host = dst_read.try_host_path_or(libc::EBUSY)?;
+        let src_in_upper = upper_root.is_some_and(|uh| src_read_host.starts_with(uh));
+        let dst_in_upper = upper_root.is_some_and(|uh| dst_read_host.starts_with(uh));
 
         let src_needs_mat = is_overlay
-            && (!src_in_upper
-                || (src_meta.is_dir() && !src_read.host_path.join(WH_WH_OPQ).exists()));
+            && (!src_in_upper || (src_meta.is_dir() && !src_read_host.join(WH_WH_OPQ).exists()));
         let dst_needs_mat = is_overlay
-            && (!dst_in_upper
-                || (dst_meta.is_dir() && !dst_read.host_path.join(WH_WH_OPQ).exists()));
+            && (!dst_in_upper || (dst_meta.is_dir() && !dst_read_host.join(WH_WH_OPQ).exists()));
 
         // Fast path: non-overlay (or both entries live directly in upper without
         // needing lower-dir merge) on same device -> native kernel RENAME_EXCHANGE.
         if !src_needs_mat && !dst_needs_mat && src_meta.dev() == dst_meta.dev() {
-            let src_c = path_to_cstring(&src_read.host_path)?;
-            let dst_c = path_to_cstring(&dst_read.host_path)?;
+            let src_c = path_to_cstring(src_read_host)?;
+            let dst_c = path_to_cstring(dst_read_host)?;
             let sys_renameat2 = crate::registry::generated::Sysnr::renameat2.id() as libc::c_long;
             let rc = unsafe {
                 libc::syscall(
@@ -803,8 +806,8 @@ impl VFS {
         let src_upper_res = self.resolve(src_canon, Intent::Create, Links::Stop, cwd)?;
         let dst_upper_res = self.resolve(dst_canon, Intent::Create, Links::Stop, cwd)?;
 
-        let src_upper = &src_upper_res.host_path;
-        let dst_upper = &dst_upper_res.host_path;
+        let src_upper = src_upper_res.try_host_path_or(libc::EROFS)?;
+        let dst_upper = dst_upper_res.try_host_path_or(libc::EROFS)?;
         let filter_parent_only = |muts: &[VfsMutation]| -> Vec<VfsMutation> {
             muts.iter()
                 .filter(|m| {
@@ -829,7 +832,7 @@ impl VFS {
         let stage_a = if src_meta.is_dir() {
             self.materialize_merged_dir(src_canon, &stage_for_dst, cwd, is_overlay)
         } else {
-            copy_entry_preserving_metadata(&src_read.host_path, &stage_for_dst)
+            copy_entry_preserving_metadata(src_read_host, &stage_for_dst)
         };
         if let Err(e) = stage_a {
             let _ = remove_existing_host_entry(&stage_for_dst);
@@ -839,7 +842,7 @@ impl VFS {
         let stage_b = if dst_meta.is_dir() {
             self.materialize_merged_dir(dst_canon, &stage_for_src, cwd, is_overlay)
         } else {
-            copy_entry_preserving_metadata(&dst_read.host_path, &stage_for_src)
+            copy_entry_preserving_metadata(dst_read_host, &stage_for_src)
         };
         if let Err(e) = stage_b {
             let _ = remove_existing_host_entry(&stage_for_dst);
@@ -869,7 +872,8 @@ impl VFS {
         mark_opaque: bool,
     ) -> io::Result<()> {
         let dir_res = self.resolve(guest_dir, Intent::Read, Links::Stop, cwd)?;
-        let dir_meta = fs::symlink_metadata(&dir_res.host_path)?;
+        let dir_host = dir_res.try_host_path()?;
+        let dir_meta = fs::symlink_metadata(dir_host)?;
 
         fs::create_dir(dest_host)?;
         if mark_opaque {
@@ -889,15 +893,16 @@ impl VFS {
                 dest_host.join(&entry.name)
             };
             let child_res = self.resolve(&child_guest, Intent::Read, Links::Stop, cwd)?;
-            let child_meta = fs::symlink_metadata(&child_res.host_path)?;
+            let child_host = child_res.try_host_path()?;
+            let child_meta = fs::symlink_metadata(child_host)?;
             if child_meta.is_dir() {
                 self.materialize_merged_dir(&child_guest, &child_dest, cwd, mark_opaque)?;
             } else {
-                copy_entry_preserving_metadata(&child_res.host_path, &child_dest)?;
+                copy_entry_preserving_metadata(child_host, &child_dest)?;
             }
         }
 
-        copy_xattrs(&dir_res.host_path, dest_host);
+        copy_xattrs(dir_host, dest_host);
         copy_timestamps_nofollow(&dir_meta, dest_host);
         let _ = fs::set_permissions(dest_host, Permissions::from_mode(dir_meta.mode() & 0o7777));
         Ok(())
@@ -932,7 +937,7 @@ impl VFS {
             return Err(io::Error::from_raw_os_error(libc::EINVAL));
         }
 
-        match fs::symlink_metadata(&read_res.host_path) {
+        match fs::symlink_metadata(read_res.try_host_path_or(libc::EBUSY)?) {
             Ok(meta) if !meta.is_dir() => {
                 return Err(io::Error::from_raw_os_error(libc::ENOTDIR));
             }
@@ -1038,21 +1043,18 @@ impl VFS {
             if exists_in_lower {
                 let parent_res = self.resolve(parent_guest, Intent::Write, Links::Follow, cwd)?;
                 self.commit(&parent_res.mutations)?;
-                if !parent_res.host_path.exists() {
-                    fs::create_dir_all(&parent_res.host_path)?;
+                let parent_host = parent_res.try_host_path_or(libc::EROFS)?;
+                if !parent_host.exists() {
+                    fs::create_dir_all(parent_host)?;
                 }
                 let payload = wh_target_payload(dirname);
-                Self::atomic_create_in_upper(
-                    &parent_res.host_path,
-                    &wh_name(dirname),
-                    |staging| {
-                        let mut f = File::create(staging)?;
-                        if let Some(ref name) = payload {
-                            f.write_all(name.as_bytes())?;
-                        }
-                        Ok(())
-                    },
-                )?;
+                Self::atomic_create_in_upper(parent_host, &wh_name(dirname), |staging| {
+                    let mut f = File::create(staging)?;
+                    if let Some(ref name) = payload {
+                        f.write_all(name.as_bytes())?;
+                    }
+                    Ok(())
+                })?;
             }
         }
 

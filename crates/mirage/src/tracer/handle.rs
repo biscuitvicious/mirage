@@ -122,6 +122,7 @@ fn syscall_entry_stop_inner(thread: &mut TracedThread, syscall: &mut CurrentSysc
             return execve::entry_stop(thread, syscall, &regs);
         }
         getcwd => return getcwd::getcwd_entry(thread, syscall),
+        fchdir if chdir::fchdir_synthetic_entry(thread, syscall)?.is_break() => return Ok(()),
         fstat if stat::fstat_synthetic_entry(thread, syscall)?.is_break() => return Ok(()),
         fstatfs if stat::fstatfs_synthetic_entry(thread, syscall)?.is_break() => return Ok(()),
         lseek if dir::lseek_dir_entry(thread, syscall)?.is_break() => return Ok(()),

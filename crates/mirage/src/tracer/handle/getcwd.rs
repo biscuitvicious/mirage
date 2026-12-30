@@ -33,7 +33,9 @@ pub fn getcwd_entry(thread: &mut TracedThread, syscall: &mut CurrentSyscall) -> 
             .lock()
             .resolve(&guest_path, Intent::Read, Links::Stop, &guest_path)
         {
-            Ok(res) => res.is_virtual || fs::symlink_metadata(&res.host_path).is_ok(),
+            Ok(res) => res
+                .host_path()
+                .is_none_or(|hp| fs::symlink_metadata(hp).is_ok()),
             Err(e) if e.kind() == io::ErrorKind::NotFound => false,
             Err(_) => true,
         };

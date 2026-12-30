@@ -45,7 +45,7 @@ fn test_resolve_write_idempotency() {
             .create(true)
             .truncate(true)
             .write(true)
-            .open(&res1.host_path)
+            .open(res1.host_path().unwrap())
             .unwrap();
         f.write_all(b"new content").unwrap();
     }
@@ -61,10 +61,10 @@ fn test_resolve_write_idempotency() {
         )
         .unwrap();
 
-    assert_eq!(res1.host_path, res2.host_path);
+    assert_eq!(res1.host_path().unwrap(), res2.host_path().unwrap());
 
     // Verify content is preserved
-    let content = fs::read_to_string(&res2.host_path).unwrap();
+    let content = fs::read_to_string(res2.host_path().unwrap()).unwrap();
     assert_eq!(content, "new content");
 }
 
@@ -129,7 +129,7 @@ fn test_cache_invalidation_negative_upper_whiteout_opaque_epoch_zero_push_mount_
         Links::Follow,
         root,
     )?;
-    assert_eq!(r_pos.host_path, up.join("ghost.txt"));
+    assert_eq!(r_pos.host_path().unwrap(), up.join("ghost.txt"));
     assert!(
         r_pos.file_type.is_some_and(|ft| ft.is_file()),
         "negative cache entry went stale after external file creation!"
@@ -137,18 +137,18 @@ fn test_cache_invalidation_negative_upper_whiteout_opaque_epoch_zero_push_mount_
 
     // 2. Cached lower read -> external upper file created -> must resolve to upper!
     let r_lo_a = vfs.resolve(Path::new("/ovl/a.txt"), Intent::Read, Links::Follow, root)?;
-    assert_eq!(r_lo_a.host_path, lo.join("a.txt"));
+    assert_eq!(r_lo_a.host_path().unwrap(), lo.join("a.txt"));
     fs::write(up.join("a.txt"), "upper_a")?;
     let r_up_a = vfs.resolve(Path::new("/ovl/a.txt"), Intent::Read, Links::Follow, root)?;
     assert_eq!(
-        r_up_a.host_path,
+        r_up_a.host_path().unwrap(),
         up.join("a.txt"),
         "cached lower read missed external upper file creation!"
     );
 
     // 3. Cached lower read -> external upper whiteout created -> must return NotFound!
     let r_lo_b = vfs.resolve(Path::new("/ovl/b.txt"), Intent::Read, Links::Follow, root)?;
-    assert_eq!(r_lo_b.host_path, lo.join("b.txt"));
+    assert_eq!(r_lo_b.host_path().unwrap(), lo.join("b.txt"));
     File::create(up.join(".wh.b.txt"))?;
     let err_b = vfs
         .resolve(Path::new("/ovl/b.txt"), Intent::Read, Links::Follow, root)
@@ -162,7 +162,7 @@ fn test_cache_invalidation_negative_upper_whiteout_opaque_epoch_zero_push_mount_
         Links::Follow,
         root,
     )?;
-    assert_eq!(r_lo_c.host_path, lo.join("dir/c.txt"));
+    assert_eq!(r_lo_c.host_path().unwrap(), lo.join("dir/c.txt"));
     fs::create_dir_all(up.join("dir"))?;
     File::create(up.join("dir/.wh..wh..opq"))?;
     let r_after_opq = vfs.resolve(
@@ -172,7 +172,7 @@ fn test_cache_invalidation_negative_upper_whiteout_opaque_epoch_zero_push_mount_
         root,
     )?;
     assert!(
-        r_after_opq.file_type.is_none() && r_after_opq.host_path == up.join("dir/c.txt"),
+        r_after_opq.file_type.is_none() && r_after_opq.host_path().unwrap() == up.join("dir/c.txt"),
         "cached lower read missed external opaque dir: got {r_after_opq:?}"
     );
 
@@ -187,7 +187,7 @@ fn test_cache_invalidation_negative_upper_whiteout_opaque_epoch_zero_push_mount_
         Links::Follow,
         root,
     )?;
-    assert_eq!(r_deep.host_path, lo.join("deep_sub/d.txt"));
+    assert_eq!(r_deep.host_path().unwrap(), lo.join("deep_sub/d.txt"));
     fs::create_dir_all(up.join("deep_sub"))?;
     fs::write(up.join("deep_sub/d.txt"), "deep_upper")?;
     let r_deep_after = vfs.resolve(
@@ -197,7 +197,7 @@ fn test_cache_invalidation_negative_upper_whiteout_opaque_epoch_zero_push_mount_
         root,
     )?;
     assert_eq!(
-        r_deep_after.host_path,
+        r_deep_after.host_path().unwrap(),
         up.join("deep_sub/d.txt"),
         "depth-2 cached lower read missed external upper subdir + file creation!"
     );
@@ -248,7 +248,7 @@ fn test_cache_invalidation_negative_upper_whiteout_opaque_epoch_zero_push_mount_
 
     // 7. VFS::push_mount must invalidate cached paths under the new mount!
     let r_before_push = vfs.resolve(Path::new("/ovl/a.txt"), Intent::Read, Links::Follow, root)?;
-    assert_eq!(r_before_push.host_path, up.join("a.txt"));
+    assert_eq!(r_before_push.host_path().unwrap(), up.join("a.txt"));
     vfs.push_mount(
         Mount::Bind {
             mount_point: PathBuf::from("/ovl"),
@@ -260,7 +260,7 @@ fn test_cache_invalidation_negative_upper_whiteout_opaque_epoch_zero_push_mount_
     )?;
     let r_after_push = vfs.resolve(Path::new("/ovl/a.txt"), Intent::Read, Links::Follow, root)?;
     assert_eq!(
-        r_after_push.host_path,
+        r_after_push.host_path().unwrap(),
         new_bind.join("a.txt"),
         "push_mount failed to invalidate cached resolution!"
     );

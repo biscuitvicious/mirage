@@ -1,7 +1,38 @@
+use std::ops::ControlFlow;
+
 use anyhow::{Context, Result};
+use nix::errno::Errno;
 use tracing::info;
 
 use crate::tracer::{thread::TracedThread, work_state::CurrentSyscall};
+
+/// Handle `fchdir` on kernel-backed synthetic FDs (virtual dirs backed by
+/// `/dev/null`, or virtual files backed by `memfd`/temp file).
+pub fn fchdir_synthetic_entry(
+    thread: &mut TracedThread,
+    syscall: &mut CurrentSyscall,
+) -> Result<ControlFlow<()>> {
+    let fd = syscall.args[0];
+    let guest_path = {
+        let files = thread.env.files.lock();
+        if !files.synthetic_fds.contains(&fd) {
+            return Ok(ControlFlow::Continue(()));
+        }
+        files.fd_paths.get(&fd).cloned()
+    };
+    let Some(new_cwd) = guest_path else {
+        return Ok(ControlFlow::Continue(()));
+    };
+    let cwd = thread.env.cwd();
+    if !thread.vfs.lock().is_dir_path(&new_cwd, &cwd) {
+        super::suppress(thread, syscall, Err(Errno::ENOTDIR))?;
+        return Ok(ControlFlow::Break(()));
+    }
+    info!(fd, ?new_cwd, "FCHDIR: Updating CWD for synthetic fd");
+    thread.env.fs.lock().cwd = new_cwd;
+    super::suppress(thread, syscall, Ok(0))?;
+    Ok(ControlFlow::Break(()))
+}
 
 pub fn chdir_exit(thread: &mut TracedThread, syscall: &mut CurrentSyscall) -> Result<()> {
     if let Some(guest_path) = syscall.tracked.chdir_guest_path.take()

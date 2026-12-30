@@ -33,8 +33,6 @@ Deferred indefinitely until prioritized. When implemented, it will only be enabl
     *   Translate target PID arguments on entry and returned child PIDs on exit.
 *   **`/proc` Directory and Content Virtualization**
     *   Remap numeric directory names in `getdents64` on `/proc` and rewrite PIDs in `/proc/<pid>/status` and `/proc/<pid>/stat`.
-*   **Pure Virtual Filesystems & Type-Safe `ResolutionResult.host_path`**
-    *   Revisit `Option<PathBuf>` / `HostBacking` on `ResolutionResult` when introducing host-less virtual filesystems (starting with `/proc` emulation and emulated `EmptyFilesystem`).
 
 ---
 
