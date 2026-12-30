@@ -42,7 +42,7 @@ Deferred indefinitely until prioritized. When implemented, it will only be enabl
 
 *   **Memory Collision Guard**
     *   Ensure tracee `mmap(MAP_FIXED)` calls cannot collide with `TracerScratchArea`.
-*   **Gauntlet `Err` Return Diagnostics** (See [test-harness/gauntlet/TODO.md](test-harness/gauntlet/TODO.md))
+*   **Gauntlet `Err` Return Diagnostics** (See [crates/gauntlet/TODO.md](crates/gauntlet/TODO.md))
     *   Print the last stored `Report` when a test returns `Err(...)?` instead of panicking.
 *   **Minor Syscalls**
     *   Legacy 32-bit `getdents` and optional `sync`/`fsync`/`fdatasync`/`syncfs` pass-through stats tracking.

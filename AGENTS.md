@@ -8,7 +8,7 @@ See [DEV_GUIDELINES.md](DEV_GUIDELINES.md) for code conventions, [DEV_WORKFLOW.m
 
 ## AGENTS.md Maintenance
 
-When making a code change or structural change, update the AGENTS.md file(s) closest to the change. If you add a new syscall handler, update `src/tracer/AGENTS.md`. If you change the test harness API, update `test-harness/gauntlet/AGENTS.md`. Keep docs and code in sync.
+When making a code change or structural change, update the AGENTS.md file(s) closest to the change. If you add a new syscall handler, update `crates/mirage/src/tracer/AGENTS.md`. If you change the test harness API, update `crates/gauntlet/AGENTS.md`. Keep docs and code in sync.
 
 ## Commit Policy
 
@@ -18,32 +18,32 @@ Do not commit changes without direct instruction. Instead, stop and present a su
 
 | Directory | Purpose | AGENTS.md |
 |-----------|---------|-----------|
-| `src/tracer/` | Ptrace event loop, syscall handlers, VFS overlay | [src/tracer/AGENTS.md](src/tracer/AGENTS.md) |
-| `src/tracer/vfs/` | Path resolution, mount stack, CoW overlay, readdir | [src/tracer/vfs/AGENTS.md](src/tracer/vfs/AGENTS.md) |
-| `src/tracee/` | Low-level ptrace: registers, memory, architecture abstraction | [src/tracee/AGENTS.md](src/tracee/AGENTS.md) |
-| `test-harness/gauntlet/` | E2E test harness (immutable builder pattern) | [test-harness/gauntlet/AGENTS.md](test-harness/gauntlet/AGENTS.md) |
-| `tests/` | E2E integration tests (CoW, whiteout, threading, stress) | [tests/AGENTS.md](tests/AGENTS.md) |
+| `crates/mirage/src/tracer/` | Ptrace event loop, syscall handlers, VFS overlay | [crates/mirage/src/tracer/AGENTS.md](crates/mirage/src/tracer/AGENTS.md) |
+| `crates/mirage/src/tracer/vfs/` | Path resolution, mount stack, CoW overlay, readdir | [crates/mirage/src/tracer/vfs/AGENTS.md](crates/mirage/src/tracer/vfs/AGENTS.md) |
+| `crates/mirage/src/tracee/` | Low-level ptrace: registers, memory, architecture abstraction | [crates/mirage/src/tracee/AGENTS.md](crates/mirage/src/tracee/AGENTS.md) |
+| `crates/gauntlet/` | E2E test harness (immutable builder pattern) | [crates/gauntlet/AGENTS.md](crates/gauntlet/AGENTS.md) |
+| `crates/mirage/tests/` | E2E integration tests (CoW, whiteout, threading, stress) | [crates/mirage/tests/AGENTS.md](crates/mirage/tests/AGENTS.md) |
 
 ## Architecture
 
 ```
-src/main.rs → src/app.rs (CLI: arg parsing, identity; the only consumer of config/)
-             src/tracer/bootstrap.rs (VFS construction + fork, seize, execve; the embeddable
+crates/mirage/src/main.rs → crates/mirage/src/app.rs (CLI: arg parsing, identity; the only consumer of config/)
+             crates/mirage/src/tracer/bootstrap.rs (VFS construction + fork, seize, execve; the embeddable
                library entry point — takes BootstrapOptions { mounts, cmd, env, ... })
-             src/tracer/hypervisor.rs (ptrace event loop)
-             src/tracer/thread.rs (TracedThread, per-thread state)
-             src/tracer/work_state.rs (WorkState, pending syscalls)
-             src/tracer/process_env.rs (ProcessEnvironment, shared across threads)
-             src/tracer/vfs/ (path resolution, CoW overlay)
-             src/tracer/handle/auto_resolve.rs (auto-resolve rule table per Sysno)
-             src/tracer/seccomp.rs (BPF filter generation)
-             src/tracee/thread.rs (low-level ptrace: regs, memory)
-             src/tracee/memory/ (process_vm_readv/writev)
-             src/tracee/arch/ (x86_64, aarch64 register layouts)
-             src/config/ (Config, Verbose)
+             crates/mirage/src/tracer/hypervisor.rs (ptrace event loop)
+             crates/mirage/src/tracer/thread.rs (TracedThread, per-thread state)
+             crates/mirage/src/tracer/work_state.rs (WorkState, pending syscalls)
+             crates/mirage/src/tracer/process_env.rs (ProcessEnvironment, shared across threads)
+             crates/mirage/src/tracer/vfs/ (path resolution, CoW overlay)
+             crates/mirage/src/tracer/handle/auto_resolve.rs (auto-resolve rule table per Sysno)
+             crates/mirage/src/tracer/seccomp.rs (BPF filter generation)
+             crates/mirage/src/tracee/thread.rs (low-level ptrace: regs, memory)
+             crates/mirage/src/tracee/memory/ (process_vm_readv/writev)
+             crates/mirage/src/tracee/arch/ (x86_64, aarch64 register layouts)
+             crates/mirage/src/config/ (Config, Verbose)
 ```
 
-The crate ships as both a library and a binary (`src/lib.rs` re-exports the modules; `src/main.rs` is a thin wrapper). Process creation uses `posix_spawn` and an ELF `.init_array` trampoline (`__mirage_trampoline__`) to eliminate `fork()` entirely, enabling direct in-process embedding (`Mirage::run`) even within multithreaded applications. The **app.rs ↔ bootstrap.rs seam is the embeddability boundary**: `app.rs` is the CLI frontend, while everything needed to run a program under VFS from another application is reachable at the crate root — `mirage::{Mirage, Bootstrap, BootstrapOptions, Mount, VFS, Child, Stdio, Output, OutputStreams, LineStreams, LineReader, LineEvent, Pipeline, PipelineChild}`. `Mirage::run(cmd, args)` is the process-builder one-liner (fluent builder over `Bootstrap::run` = `start` + `wait`, returns `Result<std::process::ExitStatus>`, duct-style naming); `Mirage::start(cmd, args)` is the non-blocking variant returning a live `Child` handle (hypervisor on a background thread, `wait()`/`exit_code()` to collect the status, `stdin`/`stdout`/`stderr` pipe ends); `Mirage::output(cmd, args)` / `Child::output()` capture piped stdout/stderr + status (drained concurrently with the hypervisor, fail-fast on non-piped streams), `Child::stream_output()` streams chunks via `mpsc` receivers, and `Child::stream_lines()` lexes those chunks into lines (`LineEvent::Line` terminated, `LineEvent::Partial` incremental tail) with the final unterminated tail folded out at EOF via `next_line()`; `Mirage::pipe(self, right)` / `Pipeline::start`/`Pipeline::run` compose two guests over a shared pipe (`a | b`, both hypervisors on their own threads, kernel-driven EOF/SIGPIPE — the guest trampoline resets SIGPIPE to default for std parity); `Mirage::start_many(pairs)` / `Bootstrap::start_many(opts)` multiplex N guests onto **one** hypervisor loop (Phase 9: a SIGCHLD self-pipe wakes a `poll(2)` loop that sweeps the tracked pids and services the children's piped output itself — no thread per guest, per-child status channels); `Mirage::spawn_async(pairs)` / `spawn_async_one(cmd, args)` / `Child::wait_async()` (Phase M4) spawn concurrent guests running dedicated Tokio reactor-driven hypervisors under `SPAWN_LOCK` file-descriptor inheritance serialization; `Hypervisor::pump()`/`pump_async()`/`run_async()` + `Mirage::run_async` expose that loop for reactor embedding (Phase 11 / Phase M3: `AsyncFd` monitoring of wakeup fds drives `pump(ZERO)` under Tokio, with standalone `poll` fallback for non-Tokio executors); `register_guest_entry!` + `Mirage::run_in_guest`/`spawn_in_guest` run embedder-registered closures *inside* the VFS without `fork()` (Phase 10: a `mirage_entries` linker-section registry + memfd env/result channel via the trampoline re-entry — env in, typed `Result<R, _>` out, stdio wired per the builder); `examples/run_command.rs` demonstrates `run`, `examples/guest_closure.rs` the closures. The VFS is constructed *inside* `Bootstrap::new` from `BootstrapOptions.mounts: Vec<Mount>` — embedders describe mounts, not VFS internals.
+The crate ships as both a library and a binary (`src/lib.rs` re-exports the modules; `src/main.rs` is a thin wrapper). Process creation uses `posix_spawn` and an ELF `.init_array` trampoline (`__mirage_trampoline__`) to eliminate `fork()` entirely, enabling direct in-process embedding (`Mirage::run`) even within multithreaded applications. The **app.rs ↔ bootstrap.rs seam is the embeddability boundary**: `app.rs` is the CLI frontend, while everything needed to run a program under VFS from another application is reachable at the crate root — `mirage::{Mirage, Bootstrap, BootstrapOptions, Mount, VFS, Child, Stdio, Output, OutputStreams, LineStreams, LineReader, LineEvent, Pipeline, PipelineChild}`. `Mirage::run(cmd, args)` is the process-builder one-liner (fluent builder over `Bootstrap::run` = `start` + `wait`, returns `Result<std::process::ExitStatus>`, duct-style naming); `Mirage::start(cmd, args)` is the non-blocking variant returning a live `Child` handle (hypervisor on a background thread, `wait()`/`exit_code()` to collect the status, `stdin`/`stdout`/`stderr` pipe ends); `Mirage::output(cmd, args)` / `Child::output()` capture piped stdout/stderr + status (drained concurrently with the hypervisor, fail-fast on non-piped streams), `Child::stream_output()` streams chunks via `mpsc` receivers, and `Child::stream_lines()` lexes those chunks into lines (`LineEvent::Line` terminated, `LineEvent::Partial` incremental tail) with the final unterminated tail folded out at EOF via `next_line()`; `Mirage::pipe(self, right)` / `Pipeline::start`/`Pipeline::run` compose two guests over a shared pipe (`a | b`, both hypervisors on their own threads, kernel-driven EOF/SIGPIPE — the guest trampoline resets SIGPIPE to default for std parity); `Mirage::start_many(pairs)` / `Bootstrap::start_many(opts)` multiplex N guests onto **one** hypervisor loop (Phase 9: a SIGCHLD self-pipe wakes a `poll(2)` loop that sweeps the tracked pids and services the children's piped output itself — no thread per guest, per-child status channels); `Mirage::spawn_async(pairs)` / `spawn_async_one(cmd, args)` / `Child::wait_async()` (Phase M4) spawn concurrent guests running dedicated Tokio reactor-driven hypervisors under `SPAWN_LOCK` file-descriptor inheritance serialization; `Hypervisor::pump()`/`pump_async()`/`run_async()` + `Mirage::run_async` expose that loop for reactor embedding (Phase 11 / Phase M3: `AsyncFd` monitoring of wakeup fds drives `pump(ZERO)` under Tokio, with standalone `poll` fallback for non-Tokio executors); `register_guest_entry!` + `Mirage::run_in_guest`/`spawn_in_guest` run embedder-registered closures *inside* the VFS without `fork()` (Phase 10: a `mirage_entries` linker-section registry + memfd env/result channel via the trampoline re-entry — env in, typed `Result<R, _>` out, stdio wired per the builder); `crates/mirage/examples/run_command.rs` demonstrates `run`, `crates/mirage/examples/guest_closure.rs` the closures. The VFS is constructed *inside* `Bootstrap::new` from `BootstrapOptions.mounts: Vec<Mount>` — embedders describe mounts, not VFS internals.
 
 ## Key Types
 
@@ -138,14 +138,13 @@ Applies to the mirage crate and the gauntlet harness (`Command`/`Runner`/
 ## Workspace
 
 ```
-mirage/              # main crate (binary)
-linux/               # low-level Linux/ptrace/signal utilities
-unicat/              # unicode formatting, truncation, rope, and CString FFI utilities
-util/                # shared utilities (fmt, fs, mem)
-test-harness/
+crates/
+  mirage/            # main crate (library + binary), examples/, tests/
+  linux/             # low-level Linux/ptrace/signal utilities
+  util/              # shared utilities (fmt, fs, mem)
   gauntlet/          # test harness
   scout/             # binary run inside the jail for raw syscall tests
-tests/               # e2e integration tests
+unicat/              # unicode formatting, truncation, rope, and CString FFI utilities (submodule)
 ```
 
 All crates use edition 2024; the Rust version is pinned in `rust-toolchain.toml`.
@@ -161,7 +160,7 @@ All crates use edition 2024; the Rust version is pinned in `rust-toolchain.toml`
 Every modification, bug fix, or feature must expand the automated test suite under a strict test-first methodology using a dual-tier testing strategy:
 
 1. **Primary reproducing / specification E2E test**:
-   - For end-to-end features, syscall/VFS/CoW behaviors, hypervisor lifecycle changes, or defect reproductions, author a realistic integration test in `tests/e2e_*.rs` using Gauntlet (`gauntlet_test`, `scout`, or in-guest closures) so the full tracer is exercised across mount modes, library/binary backends, Alpine, and seccomp-on/off variants.
+   - For end-to-end features, syscall/VFS/CoW behaviors, hypervisor lifecycle changes, or defect reproductions, author a realistic integration test in `crates/mirage/tests/e2e_*.rs` using Gauntlet (`gauntlet_test`, `scout`, or in-guest closures) so the full tracer is exercised across mount modes, library/binary backends, Alpine, and seccomp-on/off variants.
 2. **Complementary unit tests for remaining branches**:
    - Author inline `#[cfg(test)] mod tests` unit tests (split to `x/tests.rs` once > ~400 lines, per [DEV_GUIDELINES.md](DEV_GUIDELINES.md)) *strictly to cover code branches, match arms, and boundary edge cases* that are not naturally exercised by the E2E integration test (e.g. isolated error paths, internal state-machine transitions, boundary clamping, malformed inputs).
    - Avoid duplicate unit tests that merely re-assert behaviors already thoroughly guarded by the E2E integration test.

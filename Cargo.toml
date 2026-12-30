@@ -1,53 +1,56 @@
-[package]
-name = "mirage"
+[workspace]
+resolver = "3"
+members = [
+    "crates/mirage",
+    "crates/linux",
+    "crates/util",
+    "crates/gauntlet",
+    "crates/scout",
+    "unicat",
+]
+default-members = ["crates/mirage"]
+
+[workspace.package]
 version = "0.1.0"
 edition = "2024"
 license = "MIT"
-readme = "README.md"
 repository = "https://github.com/biscuitvicious/mirage"
-description = "Rootless filesystem virtualization via ptrace and seccomp-bpf"
-keywords = ["ptrace", "seccomp", "vfs", "overlay", "android"]
-categories = ["os::linux-apis", "filesystem", "command-line-utilities"]
 publish = false
 
-[workspace]
-members = [".", "linux", "unicat", "util", "test-harness/gauntlet", "test-harness/scout"]
-
-[package.metadata.android]
-build_targets = ["aarch64-linux-android"]
-min_sdk_version = 35
-
-[dependencies]
-linux = { path = "linux" }
+[workspace.dependencies]
+# Workspace crates
+mirage = { path = "crates/mirage" }
+linux = { path = "crates/linux" }
+util = { path = "crates/util" }
 unicat = { path = "unicat" }
-util = { path = "util" }
-nix = { version = "0.32.0", features = ["ptrace", "uio", "user", "process", "signal", "fs"] }
-libc = "0.2"
-clap = { version = "4.6.10", features = ["derive"] }
+gauntlet = { path = "crates/gauntlet" }
+scout = { path = "crates/scout" }
+
+# External dependencies (lowest common feature sets)
 anyhow = "1.0.105"
-once_cell = "1.21"
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-thiserror = "2.0.27"
-tracing = "0.1.45"
-tracing-subscriber = { version = "0.3.24", features = ["env-filter", "registry"] }
-procfs = "0.18.0"
+async-trait = "0.1.95"
+clap = { version = "4.6.10", features = ["derive"] }
+duct = "1"
+flate2 = "1"
+libc = "0.2.192"
 lru = "0.19.2"
-tempfile = "3.27"
-tokio = { version = "1.55.1", features = ["rt", "net", "time", "sync", "macros"] }
-
-[target.'cfg(all(not(target_os = "android"), target_arch = "x86_64"))'.dependencies]
-mimalloc = { version = "3", default-features = false }
-
-[dev-dependencies]
-tokio = { version = "1.55.1", features = ["full"] }
-gauntlet = { path = "test-harness/gauntlet" }
-scout = { path = "test-harness/scout" }
+mimalloc = { version = "3.7.3", default-features = false }
+nix = "0.32.0"
+once_cell = "1.21"
+os_pipe = "1.2.4"
+procfs = "0.18.0"
+regex = "1.13"
 rstest = "0.29.1"
 rstest_reuse = "0.7.2"
-
-[target.'cfg(all(not(target_os = "android"), target_arch = "x86_64"))'.dev-dependencies]
-mimalloc = { version = "3", default-features = false }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+shlex = "2.0.1"
+tempfile = "3.27.0"
+thiserror = "2.0.27"
+time-format = "1.2.4"
+tokio = "1.55.1"
+tracing = "0.1.45"
+tracing-subscriber = { version = "0.3.24", features = ["env-filter"] }
 
 # Match dev and test opt-levels so clippy, build, and test share one compiled
 # dependency graph instead of building dependencies twice per target.

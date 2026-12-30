@@ -286,7 +286,7 @@ jobs:
                   echo "${{ matrix.linker_env }}=$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/${{ matrix.ndk_linker }}" >> "$GITHUB_ENV"
 
             - name: Build release binary
-              run: cargo build --release --bin mirage --target ${{ matrix.target }}
+              run: cargo build --release -p mirage --bin mirage --target ${{ matrix.target }}
 
             - name: Stage binary artifact
               run: |
@@ -322,7 +322,7 @@ jobs:
             - name: Extract package version
               id: version
               run: |
-                  VERSION="$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')"
+                  VERSION="$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')"
                   if [ -z "$VERSION" ]; then
                     echo "Error: Could not extract version from Cargo.toml" >&2
                     exit 1

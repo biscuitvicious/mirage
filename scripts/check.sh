@@ -278,7 +278,7 @@ ensure_companion_musl_target() {
     local arch="${target%%-*}"
     case "$arch" in
         x86_64 | aarch64)
-            # test-harness/gauntlet/build.rs compiles scout for <arch>-unknown-linux-musl.
+            # crates/gauntlet/build.rs compiles scout for <arch>-unknown-linux-musl.
             ensure_rustup_target "${arch}-unknown-linux-musl"
             ;;
     esac

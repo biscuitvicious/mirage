@@ -42,7 +42,7 @@
 
 ### Gauntlet Harness
 
-- [ ] `test-harness/gauntlet/TODO.md` — Panic context reporting for `Err` returns. When a test returns `Err(...)?`, the temp dir is cleaned up without printing the last stored `Report`. Need a wrapper macro or a "report consumed" flag.
+- [ ] `crates/gauntlet/TODO.md` — Panic context reporting for `Err` returns. When a test returns `Err(...)?`, the temp dir is cleaned up without printing the last stored `Report`. Need a wrapper macro or a "report consumed" flag.
 
 ---
 

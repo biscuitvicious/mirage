@@ -1,0 +1,27 @@
+[package]
+name = "scout"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+description = "In-guest raw syscall probe binary for Mirage tests"
+
+[dependencies]
+tokio = { workspace = true, features = ["full"] }
+anyhow.workspace = true
+clap.workspace = true
+shlex.workspace = true
+libc.workspace = true
+nix = { workspace = true, features = ["fs", "uio", "process", "mount", "user"] }
+mimalloc = { workspace = true, default-features = true, optional = true }
+util.workspace = true
+unicat.workspace = true
+async-trait.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+duct.workspace = true
+
+[target.'cfg(all(not(target_os = "android"), target_arch = "x86_64"))'.dependencies]
+mimalloc = { workspace = true, default-features = true }

@@ -58,7 +58,7 @@ The crate root exposes the embeddable process and hypervisor API (`Mirage`, `Boo
 - `Mirage::run_async` / `Mirage::spawn_async` — Tokio reactor-driven hypervisors via `AsyncFd` wakeup polling
 - `register_guest_entrypoint!` — run typed Rust closures *inside* the VFS via the `.init_array` trampoline without `fork()`
 
-See [examples/run_command.rs](examples/run_command.rs) and [examples/guest_closure.rs](examples/guest_closure.rs) for runnable examples.
+See [crates/mirage/examples/run_command.rs](crates/mirage/examples/run_command.rs) and [crates/mirage/examples/guest_closure.rs](crates/mirage/examples/guest_closure.rs) for runnable examples.
 
 ## System Requirements
 
@@ -103,7 +103,7 @@ Process creation uses `posix_spawn` and an ELF `.init_array` trampoline (`__mira
 
 ### Syscall Interception
 
-Mirage uses `ptrace` in **SEIZE mode** with `TRACESYSGOOD` and `TRACESECCOMP`. The BPF filter (generated in `src/tracer/seccomp.rs`) optimizes which syscalls cause stops:
+Mirage uses `ptrace` in **SEIZE mode** with `TRACESYSGOOD` and `TRACESECCOMP`. The BPF filter (generated in `crates/mirage/src/tracer/seccomp.rs`) optimizes which syscalls cause stops:
 
 - **Allowed syscalls** pass through with zero overhead
 - **Trace syscalls** trigger a seccomp stop; Mirage inspects arguments and decides what to do
@@ -132,62 +132,61 @@ The Virtual File System (VFS) provides the mount stack and path resolution:
 
 ## Architecture
 
-The `src/app.rs` ↔ `src/tracer/bootstrap.rs` seam is the embeddability boundary: `app.rs` is the CLI frontend, while everything needed to run a program under VFS from another application is re-exported from `src/lib.rs`.
+The `crates/mirage/src/app.rs` ↔ `crates/mirage/src/tracer/bootstrap.rs` seam is the embeddability boundary: `app.rs` is the CLI frontend, while everything needed to run a program under VFS from another application is re-exported from `crates/mirage/src/lib.rs`.
 
 ```
-src/main.rs          Thin binary wrapper
-src/lib.rs           Public library re-exports
-src/app.rs           CLI parsing (clap), identity setup, Bootstrap dispatch
-src/config/          Config, Verbose levels
+crates/mirage/
+  src/main.rs          Thin binary wrapper
+  src/lib.rs           Public library re-exports
+  src/app.rs           CLI parsing (clap), identity setup, Bootstrap dispatch
+  src/config/          Config, Verbose levels
 
-src/tracer/
-  bootstrap.rs       VFS construction + posix_spawn/seize/execve (BootstrapOptions)
-  hypervisor.rs      Ptrace event loop (poll + AsyncFd/Tokio reactor support)
-  thread.rs          TracedThread: per-thread state (pid, tracee, env, work)
-  process_env.rs     ProcessEnvironment: shared across threads (CWD, FD table, scratch)
-  work_state.rs      WorkState: pending syscalls, path rewrites, mmap injections
-  memory/            Scratch memory allocation (pack.rs, scratch.rs)
-  handle/            Per-syscall handlers (free functions taking &mut TracedThread)
-  handle/auto_resolve.rs  Auto-resolve rule table: which args are paths/FDs per syscall
-  vfs/               Mount stack (mount.rs), path resolution, CoW overlay, readdir
-  seccomp.rs         BPF filter generation
-  stats.rs           Timing and syscall statistics
+  src/tracer/
+    bootstrap.rs       VFS construction + posix_spawn/seize/execve (BootstrapOptions)
+    hypervisor.rs      Ptrace event loop (poll + AsyncFd/Tokio reactor support)
+    thread.rs          TracedThread: per-thread state (pid, tracee, env, work)
+    process_env.rs     ProcessEnvironment: shared across threads (CWD, FD table, scratch)
+    work_state.rs      WorkState: pending syscalls, path rewrites, mmap injections
+    memory/            Scratch memory allocation (pack.rs, scratch.rs)
+    handle/            Per-syscall handlers (free functions taking &mut TracedThread)
+    handle/auto_resolve.rs  Auto-resolve rule table: which args are paths/FDs per syscall
+    vfs/               Mount stack (mount.rs), path resolution, CoW overlay, readdir
+    seccomp.rs         BPF filter generation
+    stats.rs           Timing and syscall statistics
 
-src/tracee/
-  thread.rs          Low-level ptrace: registers, memory, syscall info
-  memory/            process_vm_readv/writev, buffer management
-  arch/              x86_64 and aarch64 register layouts
+  src/tracee/
+    thread.rs          Low-level ptrace: registers, memory, syscall info
+    memory/            process_vm_readv/writev, buffer management
+    arch/              x86_64 and aarch64 register layouts
 
-linux/               Low-level Linux, ptrace, syscall registry, and signal utilities
-unicat/              Unicode formatting, truncation, rope, and CString FFI utilities (submodule)
-util/                Shared formatting, filesystem, and memory utilities
+  tests/
+    e2e_gauntlet.rs    CoW, whiteout, rename, mount semantics
+    e2e_process.rs     Process API, IPC, pipelines, async hypervisor, in-guest closures
+    e2e_vfs.rs         VFS edge cases and integration tests
+    e2e_stress.rs      Deep nesting, batch operations
+    e2e_threading.rs   Multi-threaded fork/clone
+    e2e_real_world.rs  Real-world scenario tests
+    e2e_bench.rs       Benchmarks (ignored by default)
 
-test-harness/
-  gauntlet/          E2E test harness: immutable builder, Alpine rootfs, Scout
-  scout/             Binary run inside jail for raw syscall tests
-
-tests/
-  e2e_gauntlet.rs    CoW, whiteout, rename, mount semantics
-  e2e_process.rs     Process API, IPC, pipelines, async hypervisor, in-guest closures
-  e2e_vfs.rs         VFS edge cases and integration tests
-  e2e_stress.rs      Deep nesting, batch operations
-  e2e_threading.rs   Multi-threaded fork/clone
-  e2e_real_world.rs  Real-world scenario tests
-  e2e_bench.rs       Benchmarks (ignored by default)
+crates/linux/          Low-level Linux, ptrace, syscall registry, and signal utilities
+crates/util/           Shared formatting, filesystem, and memory utilities
+crates/gauntlet/       E2E test harness: immutable builder, Alpine rootfs, Scout
+crates/scout/          Binary run inside jail for raw syscall tests
+unicat/                Unicode formatting, truncation, rope, and CString FFI utilities (submodule)
 ```
 
 ### Key Types
 
 | Type | File | Role |
 |------|------|------|
-| `Hypervisor` | `src/tracer/hypervisor.rs` | Event loop. Owns `HashMap<Pid, TracedThread>`. |
-| `TracedThread` | `src/tracer/thread.rs` | One per thread. Holds `TraceeThread`, `Shared<ProcessEnvironment>`, `Shared<VFS>`, `Shared<ProgramStats>`, `WorkState`. |
-| `ProcessEnvironment` | `src/tracer/process_env.rs` | Per-process shared state: CWD, FD table, scratch memory area. |
-| `WorkState` | `src/tracer/work_state.rs` | Per-thread transient state: tracked rewrites, pending mmap injections, signals. |
-| `TraceeThread` | `src/tracee/thread.rs` | Low-level: pid, register access, memory read/write. |
-| `VFS` | `src/tracer/vfs.rs` | Path resolution, CoW, readdir. Holds `mount_stack: MountStack`. |
-| `MountStack` | `src/tracer/vfs/mount.rs` | Encapsulates `Vec<Mount>` + ancestor `HashSet`. `push_last`, `remove_last`. |
-| `Mount` | `src/tracer/vfs/mount.rs` | Enum carrying `Identity`, `Bind`, or `Overlay` mount definitions. |
+| `Hypervisor` | `crates/mirage/src/tracer/hypervisor.rs` | Event loop. Owns `HashMap<Pid, TracedThread>`. |
+| `TracedThread` | `crates/mirage/src/tracer/thread.rs` | One per thread. Holds `TraceeThread`, `Shared<ProcessEnvironment>`, `Shared<VFS>`, `Shared<ProgramStats>`, `WorkState`. |
+| `ProcessEnvironment` | `crates/mirage/src/tracer/process_env.rs` | Per-process shared state: CWD, FD table, scratch memory area. |
+| `WorkState` | `crates/mirage/src/tracer/work_state.rs` | Per-thread transient state: tracked rewrites, pending mmap injections, signals. |
+| `TraceeThread` | `crates/mirage/src/tracee/thread.rs` | Low-level: pid, register access, memory read/write. |
+| `VFS` | `crates/mirage/src/tracer/vfs.rs` | Path resolution, CoW, readdir. Holds `mount_stack: MountStack`. |
+| `MountStack` | `crates/mirage/src/tracer/vfs/mount.rs` | Encapsulates `Vec<Mount>` + ancestor `HashSet`. `push_last`, `remove_last`. |
+| `Mount` | `crates/mirage/src/tracer/vfs/mount.rs` | Enum carrying `Identity`, `Bind`, or `Overlay` mount definitions. |
 
 `Shared<T>` is `Arc<Mutex<T>>` (thread-safe shared interior mutability used across per-guest hypervisors and Tokio reactor integration).
 
@@ -360,13 +359,14 @@ cargo clippy --no-deps --target x86_64-unknown-linux-gnu -- -D warnings
 
 | Directory | Purpose |
 |-----------|---------|
-| `src/tracer/` | Ptrace event loop, syscall handlers, VFS overlay |
-| `src/tracee/` | Low-level ptrace: registers, memory, architecture abstraction |
-| `linux/` | Low-level Linux, ptrace, syscall registry, and signal utilities |
-| `unicat/` | Unicode formatting, truncation, rope, and CString FFI utilities |
-| `util/` | Shared formatting, filesystem, and memory utilities |
-| `test-harness/gauntlet/` | E2E test harness (immutable builder pattern) |
-| `tests/` | E2E integration tests (CoW, whiteout, threading, stress) |
+| `crates/mirage/src/tracer/` | Ptrace event loop, syscall handlers, VFS overlay |
+| `crates/mirage/src/tracee/` | Low-level ptrace: registers, memory, architecture abstraction |
+| `crates/linux/` | Low-level Linux, ptrace, syscall registry, and signal utilities |
+| `crates/util/` | Shared formatting, filesystem, and memory utilities |
+| `crates/gauntlet/` | E2E test harness (immutable builder pattern) |
+| `crates/scout/` | Binary run inside jail for raw syscall tests |
+| `crates/mirage/tests/` | E2E integration tests (CoW, whiteout, threading, stress) |
+| `unicat/` | Unicode formatting, truncation, rope, and CString FFI utilities (submodule) |
 
 See subdirectory `AGENTS.md` files for module-specific deep dives.
 

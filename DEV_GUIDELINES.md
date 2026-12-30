@@ -92,17 +92,17 @@ Unit tests live in `#[cfg(test)] mod tests` (inline up to ~400 lines, or split o
 
 1. **Unit tests** (inline up to ~400 lines, or `x/tests.rs` when larger) — cover every branch of functions, struct methods,
    and type conversions. Fast, no external dependencies.
-2. **Integration tests** (in `tests/e2e_*.rs`) — cover feature-level workflows via
+2. **Integration tests** (in `crates/mirage/tests/e2e_*.rs`) — cover feature-level workflows via
    Gauntlet harness and rstest. Each feature gets a dedicated test file or set of tests.
-   Model new files on `tests/e2e_gauntlet.rs`.
+   Model new files on `crates/mirage/tests/e2e_gauntlet.rs`.
 3. **Gauntlet suite** (1470+ tests, cross-compiled targets) — regression suite that
    must stay green across all refactors. Run via `./scripts/check.sh --pre-commit`.
 
 ### Shared Test Infrastructure
 
-- **Gauntlet harness** (`test-harness/gauntlet/`) — immutable builder for configuring
+- **Gauntlet harness** (`crates/gauntlet/`) — immutable builder for configuring
   and running Mirage in a subprocess. Used by both integration and unit tests.
-- **Scout binary** (`test-harness/scout/`) — lightweight binary run inside the jail for raw
+- **Scout binary** (`crates/scout/`) — lightweight binary run inside the jail for raw
   syscall tests.
 - **Temp directories** — Gauntlet creates and cleans up per-test temporary directories.
   Tests should never write to persistent locations.
@@ -148,7 +148,7 @@ Immutable builder: `Gauntlet` (config) → `.runner()` → `Runner` (exec). Buil
 - **Linkers:** x86_64: `clang` + `mold`. aarch64-musl: `aarch64-linux-gnu-gcc`. Android: env var.
 - **mimalloc:** Global allocator on x86_64 only. Configured in `main.rs`.
 - **`CARGO_WORKSPACE_DIR`:** Set by `.cargo/config.toml`. E2E tests use it.
-- **Registry regen:** `cargo regen` after modifying `linux/registry/` or `linux/src/registry_gen.rs`.
+- **Registry regen:** `cargo regen` after modifying `crates/linux/registry/` or `crates/linux/src/registry_gen.rs`.
 
 ## Naming
 

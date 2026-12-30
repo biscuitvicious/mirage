@@ -1,0 +1,47 @@
+[package]
+name = "mirage"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+readme = "../../README.md"
+description = "Rootless filesystem virtualization via ptrace and seccomp-bpf"
+keywords = ["ptrace", "seccomp", "vfs", "overlay", "android"]
+categories = ["os::linux-apis", "filesystem", "command-line-utilities"]
+
+[package.metadata.android]
+build_targets = ["aarch64-linux-android"]
+min_sdk_version = 35
+
+[dependencies]
+linux.workspace = true
+unicat.workspace = true
+util.workspace = true
+nix = { workspace = true, features = ["ptrace", "uio", "user", "process", "signal", "fs"] }
+libc.workspace = true
+clap.workspace = true
+anyhow.workspace = true
+once_cell.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+tracing-subscriber = { workspace = true, features = ["registry"] }
+procfs.workspace = true
+lru.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["rt", "net", "time", "sync", "macros"] }
+
+[target.'cfg(all(not(target_os = "android"), target_arch = "x86_64"))'.dependencies]
+mimalloc.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["full"] }
+gauntlet.workspace = true
+scout.workspace = true
+rstest.workspace = true
+rstest_reuse.workspace = true
+
+[target.'cfg(all(not(target_os = "android"), target_arch = "x86_64"))'.dev-dependencies]
+mimalloc.workspace = true

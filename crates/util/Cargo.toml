@@ -1,0 +1,19 @@
+[package]
+name = "util"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+description = "Shared formatting, filesystem, and memory utilities for Mirage"
+
+[dependencies]
+anyhow.workspace = true
+shlex.workspace = true
+thiserror.workspace = true
+nix.workspace = true
+flate2.workspace = true
+libc.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
