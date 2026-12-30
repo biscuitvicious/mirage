@@ -17,20 +17,17 @@ This document outlines the remaining prioritized stages of Mirage's development.
 
 ---
 
-## Stage 2: Process Namespace Virtualization (Deferred)
+## Stage 2: Rootfs, Virtual `/proc`, & Process Namespace Virtualization
 
-Deferred indefinitely until prioritized. When implemented, it will only be enabled in **Init Mode** (via `--init` or `--rootfs`). See [PID_VIRTUALIZATION.md](plan/PID_VIRTUALIZATION.md).
+Split into two sequential plans — VFS Mode `--rootfs` + virtual `/proc` ships first, followed by opt-in Init Mode (`--init`).
 
-*   **CLI Interface: `--init` & `--rootfs`**
-    *   Expose `--init` to enable process space isolation, and `--rootfs <path>` to bind mount a guest rootfs, wire `/proc`, `/sys`, and `/dev`, and auto-promote to `--init`.
-*   **Bi-directional `PidMap`**
-    *   Map Host PIDs/TIDs to virtualized Guest PIDs/TIDs at bootstrap, fork, and thread clone stops.
-*   **Signal Translation**
-    *   Rewrite `siginfo_t.si_pid` on signal delivery and translate guest target PIDs on `kill`, `tkill`, and `tgkill`.
-*   **`wait4` / `waitid` Translation**
-    *   Translate target PID arguments on entry and returned child PIDs on exit.
-*   **`/proc` Directory and Content Virtualization**
-    *   Remap numeric directory names in `getdents64` on `/proc` and rewrite PIDs in `/proc/<pid>/status` and `/proc/<pid>/stat`.
+*   **`--rootfs` Macro & Pure Virtual `ProcFilesystem` (VFS Mode)** (See [ROOTFS_AND_PROCFS.md](plan/ROOTFS_AND_PROCFS.md))
+    *   `--rootfs <spec>` layout macro binding/overlaying `/`, mounting `/proc`, `/sys:ro` (if present), `/dev`, and ephemeral `/tmp`, with `clear_env: true` and default `workdir: /`.
+    *   `Mount::Proc` (`-m /proc:proc`) on `HostBacking::Virtual` synthesizing `/proc/mounts`, `/proc/*/mountinfo`, `/proc/sys/kernel/{hostname,domainname}`, and `/proc/{self,thread-self}` via `memfd` at `open` time (keeping `read()` out of seccomp).
+*   **`--init` Mode: Coherent PID/Signal/Wait/PGID/SID/`/proc` Namespace** (See [PID_VIRTUALIZATION.md](plan/PID_VIRTUALIZATION.md))
+    *   Validate `PTRACE_SETSIGINFO` rewriting (Experiment), then add mode-aware seccomp BPF filter and monotonic bidirectional `PidMap` (`getpid`/`getppid`/`gettid`/`prlimit64`).
+    *   Translate `kill`/`tkill`/`tgkill` and `siginfo_t.si_pid`, `wait4`/`waitid` with PID 1 orphan reparenting, `/proc/<guest_pid>` filtering & `status`/`stat` rewriting, and PGID/SID/`TIOCGPGRP`/`TIOCSPGRP` handling.
+    *   Evaluate `pidfd_open`/`fcntl`/`SO_PEERCRED` on Alpine workloads, promote `--rootfs` to `--init` (with `--no-init` opt-out), and validate `tini`/`dumb-init`/`ps`/job control.
 
 ---
 
