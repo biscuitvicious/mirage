@@ -1298,13 +1298,9 @@ fn auto_resolve_path_arg(
                 let vfs = thread.vfs.lock();
                 let writable = !vfs.is_read_only(&guest_path, &cwd).unwrap_or(false);
                 let is_lower = writable
-                    && resolved.host_path().is_some_and(|hp| {
-                        vfs.find_mount(&guest_path).is_some_and(|m| {
-                            m.as_any().is::<vfs::OverlayFilesystem>()
-                                && m.writable_host_for(Path::new(""))
-                                    .is_some_and(|uh| !hp.starts_with(&uh))
-                        })
-                    });
+                    && resolved
+                        .host_path()
+                        .is_some_and(|hp| vfs.is_lower_overlay_backing(&guest_path, hp));
                 (writable, is_lower)
             };
             syscall.tracked.open_is_writable_mount = is_writable_mount;

@@ -90,17 +90,7 @@ pub fn handle_link(thread: &mut TracedThread, syscall: &mut CurrentSyscall) -> R
             let cwd = thread.env.cwd();
             if let Some(ref src_p) = src_fd_path {
                 let link_norm = crate::tracer::vfs::normalize_path(cwd.join(&link_guest));
-                let same_mount = {
-                    let vfs = thread.vfs.lock();
-                    match (vfs.find_mount(src_p), vfs.find_mount(&link_norm)) {
-                        (Some(a), Some(b)) => std::ptr::eq(
-                            a as *const dyn crate::tracer::vfs::Filesystem as *const (),
-                            b as *const dyn crate::tracer::vfs::Filesystem as *const (),
-                        ),
-                        (None, None) => true,
-                        _ => false,
-                    }
-                };
+                let same_mount = thread.vfs.lock().same_mount(src_p, &link_norm);
                 if !same_mount {
                     syscall.suppress(Err(Errno::EXDEV), &regs)?;
                     return Ok(());
@@ -254,20 +244,10 @@ pub fn handle_link(thread: &mut TracedThread, syscall: &mut CurrentSyscall) -> R
 
         // Enforce cross-mount `EXDEV` for non-magic-link hard links.
         if !is_proc_fd_src {
-            let same_mount = {
-                let vfs = thread.vfs.lock();
-                match (
-                    vfs.find_mount(&src_resolved.guest_path),
-                    vfs.find_mount(&link_resolved.guest_path),
-                ) {
-                    (Some(a), Some(b)) => std::ptr::eq(
-                        a as *const dyn crate::tracer::vfs::Filesystem as *const (),
-                        b as *const dyn crate::tracer::vfs::Filesystem as *const (),
-                    ),
-                    (None, None) => true,
-                    _ => false,
-                }
-            };
+            let same_mount = thread
+                .vfs
+                .lock()
+                .same_mount(&src_resolved.guest_path, &link_resolved.guest_path);
             if !same_mount {
                 debug!(
                     src = ?src_resolved.guest_path,
@@ -309,11 +289,8 @@ pub fn handle_link(thread: &mut TracedThread, syscall: &mut CurrentSyscall) -> R
                     PreLinkCheck::Fail(Errno::EPERM)
                 } else {
                     let src_host = src_resolved.host_path().unwrap();
-                    let needs_copyup = vfs.find_mount(&src_resolved.guest_path).is_some_and(|m| {
-                        m.as_any().is::<crate::tracer::vfs::OverlayFilesystem>()
-                            && m.writable_host_for(std::path::Path::new(""))
-                                .is_some_and(|uh| !src_host.starts_with(&uh))
-                    });
+                    let needs_copyup =
+                        vfs.is_lower_overlay_backing(&src_resolved.guest_path, src_host);
                     if needs_copyup {
                         PreLinkCheck::CopyUpSrc
                     } else {

@@ -118,11 +118,7 @@ pub fn handle_rmdir(
         return Ok(ControlFlow::Break(()));
     }
 
-    let is_overlay_dir = resolved
-        .host_path()
-        .is_some_and(|hp| hp.exists() && hp.is_dir() && hp.join(".wh..wh..opq").exists());
-
-    if !resolved.is_mount_transformed && !is_overlay_dir {
+    if !thread.vfs.lock().needs_virtual_rmdir(&resolved) {
         return Ok(ControlFlow::Continue(()));
     }
 

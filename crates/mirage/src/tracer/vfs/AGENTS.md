@@ -30,14 +30,14 @@ vfs/
 
 | Type | File | Role |
 |------|------|------|
-| `VFS` | `vfs.rs` | Main VFS container. Holds `mount_stack: MountStack`, resolution cache, and readdir sessions. |
+| `VFS` | `vfs.rs` | Main VFS container. Holds `mount_stack: MountStack`, resolution cache, and readdir sessions. Exposes semantic encapsulation queries (`same_mount`, `is_lower_overlay_backing`, `needs_virtual_rmdir`) so callers outside `vfs/` never inspect internal markers or downcast backends. |
 | `MountStack` | `mount.rs` | Encapsulates `Vec<Mount>` and `ancestors: HashSet<PathBuf>`. Implements `push_last`, `remove_last`, `find_mount`, and ancestor caching. |
 | `Mount` | `mount.rs` | Enum representing a mount specification (`Identity`, `Bind`, `Overlay`, `Empty`). Used for CLI parsing, round-trip serialization, and as the `origin` embedded in each `Filesystem`. |
 | `AnchoredPath` | `mount.rs` | A host `PathBuf` paired with an optional `Arc<fs::File>` anchor for TOCTOU protection. Implements `Deref<Target=Path>`. |
 | `OverlayLayer` | `mount.rs` | Individual layer in an `Overlay` mount (`Lower` = read-only, `Upper` = read-write). |
 | `AccessMode` | `mount.rs` | Explicit read/write permissions (`ReadOnly`, `ReadWrite`). Stored as `Option<AccessMode>` in `Mount` (`None` = default `ReadWrite`). |
 | `ResolvedLayer` | `mount.rs` | Zero-copy view of a single resolved layer (guest prefix, host prefix, mode, work dir, anchors). |
-| `Filesystem` | `filesystem.rs` | Trait for mountable filesystem backends. Exposes `mount_point`, `origin`, `has_writable_layer`, `resolve`, `to_os_string`, `prepare`, plus optional virtual emulation hooks (`virtual_stat`, `virtual_readdir`, `virtual_readlink`, `virtual_open_content`, all defaulting to `None`). |
+| `Filesystem` | `filesystem.rs` | Trait for mountable filesystem backends. Exposes `mount_point`, `origin`, `has_writable_layer`, `resolve`, `to_os_string`, `prepare`, semantic layer queries (`has_merged_layers`, `is_lower_layer_host`, `needs_virtual_rmdir`), plus optional virtual emulation hooks (`virtual_stat`, `virtual_readdir`, `virtual_readlink`, `virtual_open_content`, all defaulting to `None`). |
 | `IdentityFilesystem` | `filesystem.rs` | Wraps a `Mount::Identity` origin. Host path == guest path. |
 | `BindFilesystem` | `filesystem.rs` | Wraps a `Mount::Bind` origin. Maps guest prefix to a different host prefix. |
 | `OverlayFilesystem` | `filesystem.rs` | Wraps a `Mount::Overlay` origin. Multi-layer CoW stack using `OverlayLayerKind` natively. |
@@ -54,6 +54,8 @@ vfs/
 `Filesystem` is the **runtime dispatch type**: `Mount::into_filesystem()` converts a `Mount` into a `Box<dyn Filesystem>`, embedding the original `Mount` as `origin`. All concrete implementations (including `EmptyFilesystem` via `Mount::Empty`) delegate their methods to `origin`, so `origin()` reflects the post-`prepare()` canonical state.
 
 `mount.rs` is intentionally separate from `filesystem.rs` to keep CLI-level concerns (parsing, serialization) apart from runtime-dispatch concerns (path resolution, layer enumeration).
+
+**Encapsulation boundary:** `mod filesystem` and all concrete `*Filesystem` structs are private/internal to `vfs/`. Code outside `vfs/` (including `tracer/handle/`) only sees `Filesystem` and queries `VFS::same_mount`, `VFS::is_lower_overlay_backing`, and `VFS::needs_virtual_rmdir` — never inspecting `.wh.*` markers, downcasting concrete backends, or comparing raw trait-object pointers.
 
 ## Critical Invariants
 

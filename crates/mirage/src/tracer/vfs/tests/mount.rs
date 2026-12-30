@@ -7,7 +7,8 @@ use crate::tracer::{
     shared::Shared,
     stats::ProgramStats,
     vfs::{
-        EmptyFilesystem, Filesystem, Intent, Links, VFS,
+        Filesystem, Intent, Links, VFS,
+        filesystem::EmptyFilesystem,
         mount::{AccessMode, AnchoredPath, Mount, MountStack, OverlayLayer, OverlayLayerKind},
     },
 };

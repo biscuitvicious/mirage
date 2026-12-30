@@ -1,14 +1,12 @@
 mod cache;
-pub mod filesystem;
+mod filesystem;
 mod masking;
 pub mod mount;
 pub mod ops;
 pub mod readdir;
 pub mod resolve;
 
-pub use filesystem::{
-    BindFilesystem, EmptyFilesystem, Filesystem, IdentityFilesystem, OverlayFilesystem,
-};
+pub use filesystem::Filesystem;
 pub use mount::{AccessMode, AnchoredPath, Mount, MountStack, OverlayLayer, OverlayLayerKind};
 
 // Bootstrap-only backwards host→guest mapping. Re-exported as free functions
@@ -658,7 +656,7 @@ impl VFS {
         let is_ancestor = self.is_ancestor_of_mount(&norm);
         let is_overlay = self
             .find_mount(&norm)
-            .is_some_and(|m| m.as_any().is::<OverlayFilesystem>());
+            .is_some_and(|m| m.has_merged_layers());
         if !is_ancestor && !is_overlay {
             return None;
         }
@@ -669,6 +667,38 @@ impl VFS {
             .count()
             .max(2);
         Some(nlink as u32)
+    }
+
+    /// Returns `true` if guest paths `a` and `b` are captured by the same
+    /// active mount (or both fall outside all mounts).
+    pub fn same_mount(&self, a: &Path, b: &Path) -> bool {
+        match (self.find_mount(a), self.find_mount(b)) {
+            (Some(ma), Some(mb)) => std::ptr::eq(
+                ma as *const dyn Filesystem as *const (),
+                mb as *const dyn Filesystem as *const (),
+            ),
+            (None, None) => true,
+            _ => false,
+        }
+    }
+
+    /// Returns `true` if `host_path` resides in a read-only lower layer
+    /// beneath a writable upper layer of the mount capturing `guest_path`.
+    pub fn is_lower_overlay_backing(&self, guest_path: &Path, host_path: &Path) -> bool {
+        self.find_mount(guest_path)
+            .is_some_and(|m| m.is_lower_layer_host(host_path))
+    }
+
+    /// Returns `true` if removing `resolved` requires Mirage's virtual
+    /// `rmdir` path rather than raw kernel `rmdir`.
+    pub fn needs_virtual_rmdir(&self, resolved: &ResolutionResult) -> bool {
+        if resolved.is_mount_transformed {
+            return true;
+        }
+        resolved.host_path().is_some_and(|hp| {
+            self.find_mount(&resolved.guest_path)
+                .is_some_and(|m| m.needs_virtual_rmdir(hp))
+        })
     }
 
     /// Construct a VFS from an iterator of `Mount`s.

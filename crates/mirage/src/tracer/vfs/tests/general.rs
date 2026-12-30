@@ -581,3 +581,126 @@ fn test_host_backing_and_virtual_entry_api() -> io::Result<()> {
     assert_eq!(err.raw_os_error(), Some(libc::EOPNOTSUPP));
     Ok(())
 }
+
+#[test]
+fn test_vfs_encapsulation_queries() -> io::Result<()> {
+    let tmp = TempDir::new()?;
+    let lower = tmp.path().join("lower");
+    let upper = tmp.path().join("upper");
+    let bind_dir = tmp.path().join("bind");
+    let child_dir = tmp.path().join("child");
+    let id_dir = tmp.path().join("id");
+    fs::create_dir_all(lower.join("sub"))?;
+    fs::create_dir_all(upper.join("opq_dir"))?;
+    fs::create_dir_all(upper.join("plain_dir"))?;
+    fs::write(upper.join("opq_dir/.wh..wh..opq"), b"")?;
+    fs::create_dir_all(bind_dir.join("decoy_dir"))?;
+    fs::write(bind_dir.join("decoy_dir/.wh..wh..opq"), b"")?;
+    fs::create_dir_all(&child_dir)?;
+    fs::create_dir_all(&id_dir)?;
+
+    let mut vfs = VFS::default();
+    vfs.mount_stack.push_last(Mount::Overlay {
+        mount_point: PathBuf::from("/ovl"),
+        layers: vec![
+            OverlayLayer::Lower {
+                path: lower.clone(),
+            },
+            OverlayLayer::Upper {
+                path: upper.clone(),
+                work: None,
+            },
+        ],
+    });
+    vfs.mount_stack.push_last(Mount::Bind {
+        mount_point: PathBuf::from("/ovl/child"),
+        host: child_dir.clone(),
+        mode: Some(AccessMode::ReadOnly),
+    });
+    vfs.mount_stack.push_last(Mount::Bind {
+        mount_point: PathBuf::from("/bnd"),
+        host: bind_dir.clone(),
+        mode: Some(AccessMode::ReadWrite),
+    });
+    vfs.mount_stack.push_last(Mount::Identity {
+        mount_point: id_dir.clone(),
+        host: id_dir.clone(),
+        mode: Some(AccessMode::ReadOnly),
+    });
+    vfs.mount_stack.push_last(Mount::Empty {
+        mount_point: PathBuf::from("/emp"),
+    });
+
+    // 1. VFS::same_mount
+    assert!(vfs.same_mount(Path::new("/ovl/a"), Path::new("/ovl/b")));
+    assert!(vfs.same_mount(Path::new("/outside/a"), Path::new("/outside/b")));
+    assert!(!vfs.same_mount(Path::new("/ovl/a"), Path::new("/outside/a")));
+    assert!(!vfs.same_mount(Path::new("/ovl/a"), Path::new("/ovl/child/a")));
+
+    // 2. VFS::is_lower_overlay_backing
+    assert!(vfs.is_lower_overlay_backing(Path::new("/ovl/sub"), &lower.join("sub")));
+    assert!(!vfs.is_lower_overlay_backing(Path::new("/ovl/opq_dir"), &upper.join("opq_dir")));
+    assert!(
+        !vfs.is_lower_overlay_backing(Path::new("/bnd/decoy_dir"), &bind_dir.join("decoy_dir"))
+    );
+    assert!(!vfs.is_lower_overlay_backing(Path::new("/outside"), Path::new("/outside")));
+
+    // 3. VFS::needs_virtual_rmdir
+    let mk_res = |guest: &str, backing: HostBacking, transformed: bool| ResolutionResult {
+        mutations: Vec::new(),
+        post_mutations: Vec::new(),
+        guest_path: PathBuf::from(guest),
+        backing,
+        suppress_syscall: false,
+        is_mount_transformed: transformed,
+        file_type: None,
+    };
+    assert!(vfs.needs_virtual_rmdir(&mk_res(
+        "/bnd/decoy_dir",
+        HostBacking::Host(bind_dir.join("decoy_dir")),
+        true
+    )));
+    assert!(vfs.needs_virtual_rmdir(&mk_res(
+        "/ovl/opq_dir",
+        HostBacking::Host(upper.join("opq_dir")),
+        false
+    )));
+    assert!(!vfs.needs_virtual_rmdir(&mk_res(
+        "/ovl/plain_dir",
+        HostBacking::Host(upper.join("plain_dir")),
+        false
+    )));
+    assert!(!vfs.needs_virtual_rmdir(&mk_res(
+        "/bnd/decoy_dir",
+        HostBacking::Host(bind_dir.join("decoy_dir")),
+        false
+    )));
+    assert!(!vfs.needs_virtual_rmdir(&mk_res(
+        "/emp",
+        HostBacking::Virtual(VirtualEntry::dir(false)),
+        false
+    )));
+
+    // 4. Filesystem::has_merged_layers
+    assert!(
+        vfs.find_mount(Path::new("/ovl"))
+            .unwrap()
+            .has_merged_layers()
+    );
+    assert!(
+        !vfs.find_mount(Path::new("/bnd"))
+            .unwrap()
+            .has_merged_layers()
+    );
+    assert!(!vfs.find_mount(&id_dir).unwrap().has_merged_layers());
+    assert!(
+        !vfs.find_mount(Path::new("/emp"))
+            .unwrap()
+            .has_merged_layers()
+    );
+
+    // Frozen overlay (no writable upper layer) must report false for lower backing.
+    vfs.freeze_mount(Path::new("/ovl"))?;
+    assert!(!vfs.is_lower_overlay_backing(Path::new("/ovl/sub"), &lower.join("sub")));
+    Ok(())
+}

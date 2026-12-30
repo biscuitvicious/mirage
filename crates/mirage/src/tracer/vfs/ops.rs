@@ -15,9 +15,9 @@ use std::{
 use tracing::debug;
 
 use super::{
-    Intent, Links, OverlayFilesystem, PostSyscallMutation, ResolutionResult, VFS, VfsMutation,
-    WH_WH_OPQ, decode_overlay_name, encode_overlay_name, filesystem::Filesystem,
-    read_whiteout_target, wh_name, wh_target_payload,
+    Intent, Links, PostSyscallMutation, ResolutionResult, VFS, VfsMutation, WH_WH_OPQ,
+    decode_overlay_name, encode_overlay_name, filesystem::Filesystem, read_whiteout_target,
+    wh_name, wh_target_payload,
 };
 
 pub const RENAME_NOREPLACE: u32 = 1;
@@ -621,7 +621,7 @@ impl VFS {
             }
         }
 
-        let is_overlay = source_entry.is_some_and(|m| m.as_any().is::<OverlayFilesystem>());
+        let is_overlay = source_entry.is_some_and(|m| m.has_merged_layers());
         let upper_root = source_entry.and_then(|e| e.writable_host_for(Path::new("")));
 
         // 7. Execute exchange or standard rename.

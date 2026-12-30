@@ -258,6 +258,29 @@ pub trait Filesystem: fmt::Debug + Send + Sync {
         let _ = sub_path;
         false
     }
+
+    // ── Encapsulated mount/layer queries ────────────────────────────────
+
+    /// Returns `true` if this filesystem merges multiple layers (e.g. an
+    /// overlay), requiring merged directory `nlink` and multi-layer rename
+    /// semantics.
+    fn has_merged_layers(&self) -> bool {
+        false
+    }
+
+    /// Returns `true` if `host_path` resides in a read-only lower layer
+    /// beneath a writable upper layer of this filesystem (requiring copy-up
+    /// before in-place mutation or hard-linking).
+    fn is_lower_layer_host(&self, _host_path: &Path) -> bool {
+        false
+    }
+
+    /// Returns `true` if removing `host_path` requires Mirage's virtual
+    /// `rmdir` path rather than raw kernel `rmdir` (e.g. an overlay opaque
+    /// directory containing internal markers).
+    fn needs_virtual_rmdir(&self, _host_path: &Path) -> bool {
+        false
+    }
 }
 
 impl Clone for Box<dyn Filesystem> {
@@ -349,7 +372,7 @@ impl From<Mount> for Box<dyn Filesystem> {
 /// `resolved_host` and `resolved_mode` are populated during
 /// [`prepare`](Filesystem::prepare).
 #[derive(Clone, Debug)]
-pub struct IdentityFilesystem {
+pub(super) struct IdentityFilesystem {
     /// The immutable `Mount::Identity` that produced this filesystem
     /// (pre-resolve).
     pub origin: Mount,
@@ -478,7 +501,7 @@ impl Filesystem for IdentityFilesystem {
 /// `origin` is the immutable pre-resolve `Mount::Bind` spec. `resolved_host`
 /// and `resolved_mode` are populated during [`prepare`](Filesystem::prepare).
 #[derive(Clone, Debug)]
-pub struct BindFilesystem {
+pub(super) struct BindFilesystem {
     /// The immutable `Mount::Bind` that produced this filesystem (pre-resolve).
     pub origin: Mount,
     /// Resolved host path (canonicalized, with TOCTOU anchor).
@@ -625,7 +648,8 @@ impl ResolvedOverlayLayer {
 
     /// Structural kind of this layer — also its access mode
     /// (`Lower` = frozen / read-only, `Upper` = live / read-write).
-    pub fn kind(&self) -> OverlayLayerKind {
+    #[cfg(test)]
+    pub(super) fn kind(&self) -> OverlayLayerKind {
         self.kind
     }
 
@@ -641,13 +665,15 @@ impl ResolvedOverlayLayer {
 
     /// Freeze this layer: reclassify to `Lower` (read-only) — it stops
     /// capturing writes; its segment joins the next upper above it.
-    pub fn freeze(&mut self) {
+    #[cfg(test)]
+    pub(super) fn freeze(&mut self) {
         self.set_mode(AccessMode::ReadOnly);
     }
 
     /// Thaw this layer: reclassify to `Upper` (read-write) — it starts a new
     /// segment capturing the lowers directly beneath it.
-    pub fn thaw(&mut self) {
+    #[cfg(test)]
+    pub(super) fn thaw(&mut self) {
         self.set_mode(AccessMode::ReadWrite);
     }
 
@@ -718,7 +744,7 @@ fn resolve_anchored(raw: &Path, host_cwd: &Path, mkdir: bool) -> io::Result<Anch
 /// filesystem apply to every layer; drill into `layers` for per-layer
 /// control.
 #[derive(Clone, Debug)]
-pub struct OverlayFilesystem {
+pub(super) struct OverlayFilesystem {
     /// The immutable `Mount::Overlay` that produced this filesystem
     /// (pre-resolve).
     pub origin: Mount,
@@ -998,6 +1024,19 @@ impl Filesystem for OverlayFilesystem {
         self.layers
             .iter()
             .any(|l| join_overlay_encoded(l.path(), sub_path).is_dir())
+    }
+
+    fn has_merged_layers(&self) -> bool {
+        true
+    }
+
+    fn is_lower_layer_host(&self, host_path: &Path) -> bool {
+        self.writable_host_for(Path::new(""))
+            .is_some_and(|uh| !host_path.starts_with(&uh))
+    }
+
+    fn needs_virtual_rmdir(&self, host_path: &Path) -> bool {
+        host_path.is_dir() && host_path.join(WH_WH_OPQ).exists()
     }
 }
 
@@ -1895,7 +1934,7 @@ pub(super) fn handle_virtual_ancestor(
 /// A purely virtual filesystem presenting an empty, read-only directory at a
 /// guest path with no host backing directory on disk.
 #[derive(Clone, Debug)]
-pub struct EmptyFilesystem {
+pub(super) struct EmptyFilesystem {
     pub origin: Mount,
 }
 
