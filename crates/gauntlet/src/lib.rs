@@ -481,7 +481,9 @@ impl Gauntlet {
             .find(|m| m.mount_point() == Path::new("/"))
             .map(|m| match m {
                 Mount::Identity { mode, .. } => *mode == Some(AccessMode::ReadOnly),
-                Mount::Bind { mode, .. } => *mode == Some(AccessMode::ReadOnly),
+                Mount::Bind { mode, .. } | Mount::Shadow { mode, .. } => {
+                    *mode == Some(AccessMode::ReadOnly)
+                }
                 Mount::Overlay { layers, .. } => !layers
                     .iter()
                     .any(|l| matches!(l, OverlayLayer::Upper { .. })),

@@ -63,7 +63,7 @@ impl MountExt for Mount {
     fn host_path(&self) -> PathBuf {
         match self {
             Mount::Identity { host, .. } => host.clone(),
-            Mount::Bind { host, .. } => host.clone(),
+            Mount::Bind { host, .. } | Mount::Shadow { host, .. } => host.clone(),
             Mount::Overlay { layers, .. } => layers[0].path().to_owned(),
             Mount::Empty { .. } | Mount::Absent { .. } => PathBuf::new(),
         }

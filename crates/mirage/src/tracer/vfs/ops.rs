@@ -1018,8 +1018,12 @@ impl VFS {
         }
 
         // Create whiteout for the directory itself in the parent if it shadows
-        // a directory in a lower layer or earlier mount.
-        if let Some(parent_guest) = canonical_guest.parent()
+        // a directory in a lower layer or earlier mount. Skip for mounts that
+        // `allows_root_unlink()` (e.g. `:shadow` binds): removing the host
+        // shadow directory already flips `is_present()` back to `false` without
+        // polluting the parent mount with `.wh.*` markers.
+        if !(rel.as_os_str().is_empty() && mount_entry.allows_root_unlink())
+            && let Some(parent_guest) = canonical_guest.parent()
             && let Some(dirname) = canonical_guest.file_name()
         {
             let mut exists_in_lower = mount_entry.lower_dir_exists(rel);

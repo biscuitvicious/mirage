@@ -351,7 +351,24 @@ impl Mount {
                     mode,
                 },
                 resolved_host: AnchoredPath::new(host.clone()),
+                parent_anchor: None,
                 resolved_mode: mode.unwrap_or(AccessMode::ReadWrite),
+                shadow: false,
+            }),
+            Mount::Shadow {
+                mount_point,
+                host,
+                mode,
+            } => Box::new(BindFilesystem {
+                origin: Mount::Shadow {
+                    mount_point,
+                    host: host.clone(),
+                    mode,
+                },
+                resolved_host: AnchoredPath::new(host.clone()),
+                parent_anchor: None,
+                resolved_mode: mode.unwrap_or(AccessMode::ReadWrite),
+                shadow: true,
             }),
             Mount::Overlay {
                 mount_point,
@@ -534,12 +551,20 @@ impl Filesystem for IdentityFilesystem {
 /// and `resolved_mode` are populated during [`prepare`](Filesystem::prepare).
 #[derive(Clone, Debug)]
 pub(super) struct BindFilesystem {
-    /// The immutable `Mount::Bind` that produced this filesystem (pre-resolve).
+    /// The immutable `Mount::Bind` or `Mount::Shadow` that produced this
+    /// filesystem (pre-resolve).
     pub origin: Mount,
-    /// Resolved host path (canonicalized, with TOCTOU anchor).
+    /// Resolved host path (canonicalized, with TOCTOU anchor for non-shadow
+    /// mounts).
     resolved_host: AnchoredPath,
+    /// TOCTOU anchor on the canonical parent directory for `shadow` mounts
+    /// (since the target itself may start absent or be deleted/recreated).
+    parent_anchor: Option<AnchoredPath>,
     /// Resolved access mode (never `None` after construction).
     resolved_mode: AccessMode,
+    /// Whether this bind allows the host target to be absent/deleted back to
+    /// absent (`Mount::Shadow`).
+    shadow: bool,
 }
 
 impl BindFilesystem {
@@ -547,7 +572,7 @@ impl BindFilesystem {
         let resolved = &self.resolved_host.path;
         if !resolved.as_os_str().is_empty() {
             resolved
-        } else if let Mount::Bind { host, .. } = &self.origin {
+        } else if let Mount::Bind { host, .. } | Mount::Shadow { host, .. } = &self.origin {
             host.as_path()
         } else {
             unreachable!()
@@ -602,14 +627,44 @@ impl Filesystem for BindFilesystem {
 
     fn prepare(&mut self, host_cwd: &Path, mkdir: bool) -> io::Result<()> {
         let raw = match &self.origin {
-            Mount::Bind { host, .. } => host.clone(),
+            Mount::Bind { host, .. } | Mount::Shadow { host, .. } => host.clone(),
             _ => unreachable!(),
         };
-        let mut ap = if raw.is_relative() {
-            AnchoredPath::new(host_cwd.join(&raw))
+        let raw_abs = if raw.is_relative() {
+            host_cwd.join(&raw)
         } else {
-            AnchoredPath::new(raw)
+            raw
         };
+        if self.shadow {
+            if self.mount_point() == Path::new("/") {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "shadow mount point cannot be '/'",
+                ));
+            }
+            let (Some(parent), Some(file_name)) = (raw_abs.parent(), raw_abs.file_name()) else {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "shadow mount host target cannot be '/'",
+                ));
+            };
+            if parent.as_os_str().is_empty() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "shadow mount host target must have a parent directory",
+                ));
+            }
+            if mkdir && !parent.exists() {
+                fs::create_dir_all(parent)?;
+            }
+            let canonical_parent = fs::canonicalize(parent)?;
+            let mut parent_ap = AnchoredPath::new(canonical_parent.clone());
+            let _ = parent_ap.open_anchor(host_cwd);
+            self.parent_anchor = Some(parent_ap);
+            self.resolved_host = AnchoredPath::new(canonical_parent.join(file_name));
+            return Ok(());
+        }
+        let mut ap = AnchoredPath::new(raw_abs);
         if mkdir && !ap.path.exists() {
             fs::create_dir_all(&ap.path)?;
         }
@@ -619,16 +674,101 @@ impl Filesystem for BindFilesystem {
         Ok(())
     }
 
+    fn is_present(&self) -> bool {
+        if self.shadow {
+            self.host_target().symlink_metadata().is_ok()
+        } else {
+            true
+        }
+    }
+
+    fn has_dynamic_presence(&self) -> bool {
+        self.shadow
+    }
+
+    fn allows_root_unlink(&self) -> bool {
+        self.shadow
+    }
+
     fn resolve(
         &self,
         vfs: &VFS,
-        _guest_path: &Path,
+        guest_path: &Path,
         mount_point: &Path,
         sub_path: &Path,
         original_path: &Path,
         op: Intent,
         ctx: &mut ResolveContext,
     ) -> io::Result<ResolutionResult> {
+        if self.shadow && self.host_target().symlink_metadata().is_err() {
+            if vfs.is_ancestor_of_mount(guest_path) {
+                return match op {
+                    Intent::Read => Ok(ResolutionResult {
+                        mutations: Vec::new(),
+                        post_mutations: Vec::new(),
+                        guest_path: original_path.to_path_buf(),
+                        backing: HostBacking::Virtual(VirtualEntry::dir(
+                            self.resolved_mode.is_writable(),
+                        )),
+                        suppress_syscall: true,
+                        is_mount_transformed: true,
+                        file_type: None,
+                    }),
+                    Intent::Mkdir => Err(io::Error::from_raw_os_error(libc::EEXIST)),
+                    op if op.is_delete() => Err(io::Error::from_raw_os_error(libc::EBUSY)),
+                    _ => Err(io::Error::from_raw_os_error(libc::EROFS)),
+                };
+            }
+
+            if sub_path.components().next().is_none() {
+                return match op {
+                    Intent::Create | Intent::Mkdir => {
+                        if !self.resolved_mode.is_writable() {
+                            return Err(io::Error::from_raw_os_error(libc::EROFS));
+                        }
+                        ctx.fingerprint.record_absent(self.host_target());
+                        Ok(ResolutionResult {
+                            mutations: Vec::new(),
+                            post_mutations: Vec::new(),
+                            guest_path: original_path.to_path_buf(),
+                            backing: HostBacking::Host(self.host_target().to_path_buf()),
+                            suppress_syscall: false,
+                            is_mount_transformed: true,
+                            file_type: None,
+                        })
+                    }
+                    _ => Err(io::Error::from_raw_os_error(libc::ENOENT)),
+                };
+            }
+
+            if matches!(op, Intent::Create | Intent::Mkdir)
+                && guest_path
+                    .parent()
+                    .is_some_and(|p| vfs.is_ancestor_of_mount(p))
+            {
+                if !self.resolved_mode.is_writable() {
+                    return Err(io::Error::from_raw_os_error(libc::EROFS));
+                }
+                ctx.fingerprint.record_absent(self.host_target());
+                ctx.mutations.push(VfsMutation::CreateDir {
+                    path: self.host_target().to_path_buf(),
+                    is_opaque: false,
+                    source_dir: None,
+                });
+                return Ok(ResolutionResult {
+                    mutations: Vec::new(),
+                    post_mutations: Vec::new(),
+                    guest_path: original_path.to_path_buf(),
+                    backing: HostBacking::Host(self.host_target().join(sub_path)),
+                    suppress_syscall: false,
+                    is_mount_transformed: true,
+                    file_type: None,
+                });
+            }
+
+            return Err(io::Error::from_raw_os_error(libc::ENOENT));
+        }
+
         resolve_simple(
             vfs,
             self.host_target(),

@@ -5,7 +5,7 @@
 - [x] **Step 1 (Action)** — [Encapsulate VFS internal leaks behind VFS and Filesystem methods](#step-1-action--encapsulate-vfs-internal-leaks-behind-vfs-and-filesystem-methods)
 - [x] **Step 2 (Action)** — [Add Filesystem presence and root-unlink hooks](#step-2-action--add-filesystem-presence-and-root-unlink-hooks)
 - [x] **Step 3 (Action)** — [Implement AbsentFilesystem and Mount::Absent (-m /path:absent, including /:absent)](#step-3-action--implement-absentfilesystem-and-mountabsent--m-pathabsent-including-absent)
-- [ ] **Step 4 (Action)** — [Support disk-backed :shadow Bind mounts (:shadow, :rw,shadow, :ro,shadow)](#step-4-action--support-disk-backed-shadow-bind-mounts-shadow-rwshadow-roshadow)
+- [x] **Step 4 (Action)** — [Support disk-backed :shadow Bind mounts (:shadow, :rw,shadow, :ro,shadow)](#step-4-action--support-disk-backed-shadow-bind-mounts-shadow-rwshadow-roshadow)
 - [ ] **Step 5 (Action)** — [Add :absent layers inside Mount::Overlay](#step-5-action--add-absent-layers-inside-mountoverlay)
 
 ---
@@ -99,7 +99,7 @@ Add the stateless read-only non-existence mount — the exact counterpart to `Mo
 
 Allow a bind mount whose host target does not need to exist initially and can be created/deleted back to absent without tearing down the mount — keeping writes on real disk with caller-controlled persistence:
 
-- **`crates/mirage/src/tracer/vfs/mount.rs`:** extend `Mount::Bind` with `shadow: bool` (or a dedicated `BindMode`/flag); parse 3-part mode tokens:
+- **`crates/mirage/src/tracer/vfs/mount.rs`:** add `Mount::Shadow { mount_point, host, mode }` (non-breaking; reuses `BindFilesystem` internally with `shadow: true`); parse 3-part mode tokens:
   - `b"shadow"` → `mode: None, shadow: true` (defaults to `ReadWrite`, formats back as `:shadow`).
   - `b"rw,shadow"` → `mode: Some(AccessMode::ReadWrite), shadow: true` (formats back as `:rw,shadow`).
   - `b"ro,shadow"` → `mode: Some(AccessMode::ReadOnly), shadow: true` (formats back as `:ro,shadow`).

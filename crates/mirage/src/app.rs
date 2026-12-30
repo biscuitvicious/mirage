@@ -351,6 +351,41 @@ mod tests {
     }
 
     #[test]
+    fn test_cli_mount_value_parser_shadow() {
+        let args = Args::parse_from([
+            "mirage",
+            "-m",
+            "/a:/ha:shadow",
+            "-m",
+            "/b:/hb:rw,shadow",
+            "-m",
+            "/c:/hc:ro,shadow",
+            "--",
+            "/bin/sh",
+        ]);
+        assert_eq!(
+            args.mount,
+            vec![
+                Mount::Shadow {
+                    mount_point: PathBuf::from("/a"),
+                    host: PathBuf::from("/ha"),
+                    mode: None,
+                },
+                Mount::Shadow {
+                    mount_point: PathBuf::from("/b"),
+                    host: PathBuf::from("/hb"),
+                    mode: Some(vfs::AccessMode::ReadWrite),
+                },
+                Mount::Shadow {
+                    mount_point: PathBuf::from("/c"),
+                    host: PathBuf::from("/hc"),
+                    mode: Some(vfs::AccessMode::ReadOnly),
+                },
+            ]
+        );
+    }
+
+    #[test]
     fn test_cli_hostname_defaults() {
         let args = Args::parse_from(["mirage", "--", "/bin/true"]);
         assert_eq!(args.hostname, None);

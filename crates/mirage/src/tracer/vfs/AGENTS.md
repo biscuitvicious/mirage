@@ -7,7 +7,7 @@
 ```
 vfs.rs                 # VFS struct entrypoint, FsOp, VfsMutation, ResolutionResult
 vfs/
-├── mount.rs           # Mount enum (Identity, Bind, Overlay, Empty, Absent), AnchoredPath, MountStack, OverlayLayer, AccessMode, ResolvedLayer
+├── mount.rs           # Mount enum (Identity, Bind, Shadow, Overlay, Empty, Absent), AnchoredPath, MountStack, OverlayLayer, AccessMode, ResolvedLayer
 ├── filesystem.rs      # Filesystem trait, concrete backends (IdentityFilesystem, BindFilesystem, OverlayFilesystem, EmptyFilesystem, AbsentFilesystem)
 ├── resolve.rs         # Path resolution logic, symlink traversal, lower/upper layer matching
 ├── masking.rs         # ⚠️ Bootstrap-only backwards host→guest mapping ("here be dragons" — see module docs)
@@ -32,14 +32,14 @@ vfs/
 |------|------|------|
 | `VFS` | `vfs.rs` | Main VFS container. Holds `mount_stack: MountStack`, resolution cache, and readdir sessions. Exposes semantic encapsulation queries (`same_mount`, `is_lower_overlay_backing`, `needs_virtual_rmdir`) so callers outside `vfs/` never inspect internal markers or downcast backends. |
 | `MountStack` | `mount.rs` | Encapsulates `Vec<Mount>` and `ancestors: HashSet<PathBuf>`. Implements `push_last`, `remove_last`, `find_mount`, and ancestor caching. |
-| `Mount` | `mount.rs` | Enum representing a mount specification (`Identity`, `Bind`, `Overlay`, `Empty`, `Absent`). Used for CLI parsing, round-trip serialization, and as the `origin` embedded in each `Filesystem`. |
+| `Mount` | `mount.rs` | Enum representing a mount specification (`Identity`, `Bind`, `Shadow`, `Overlay`, `Empty`, `Absent`). Used for CLI parsing, round-trip serialization, and as the `origin` embedded in each `Filesystem`. |
 | `AnchoredPath` | `mount.rs` | A host `PathBuf` paired with an optional `Arc<fs::File>` anchor for TOCTOU protection. Implements `Deref<Target=Path>`. |
 | `OverlayLayer` | `mount.rs` | Individual layer in an `Overlay` mount (`Lower` = read-only, `Upper` = read-write). |
 | `AccessMode` | `mount.rs` | Explicit read/write permissions (`ReadOnly`, `ReadWrite`). Stored as `Option<AccessMode>` in `Mount` (`None` = default `ReadWrite`). |
 | `ResolvedLayer` | `mount.rs` | Zero-copy view of a single resolved layer (guest prefix, host prefix, mode, work dir, anchors). |
 | `Filesystem` | `filesystem.rs` | Trait for mountable filesystem backends. Exposes `mount_point`, `origin`, `has_writable_layer`, `resolve`, `to_os_string`, `prepare`, semantic layer queries (`has_merged_layers`, `is_lower_layer_host`, `needs_virtual_rmdir`), presence/root-unlink hooks (`is_present`, `has_dynamic_presence`, `allows_root_unlink`), plus optional virtual emulation hooks (`virtual_stat`, `virtual_readdir`, `virtual_readlink`, `virtual_open_content`, all defaulting to `None`). |
 | `IdentityFilesystem` | `filesystem.rs` | Wraps a `Mount::Identity` origin. Host path == guest path. |
-| `BindFilesystem` | `filesystem.rs` | Wraps a `Mount::Bind` origin. Maps guest prefix to a different host prefix. |
+| `BindFilesystem` | `filesystem.rs` | Wraps a `Mount::Bind` or `Mount::Shadow` origin. Maps guest prefix to a different host prefix; `shadow: true` anchors on the parent dir, enables dynamic `is_present()` and `allows_root_unlink()`, and returns `ENOENT` while the host target is absent. |
 | `OverlayFilesystem` | `filesystem.rs` | Wraps a `Mount::Overlay` origin. Multi-layer CoW stack using `OverlayLayerKind` natively. |
 | `EmptyFilesystem` | `filesystem.rs` | Wraps a `Mount::Empty` origin (`-m /path:empty`). Purely virtual read-only empty directory with zero host backing dir (`HostBacking::Virtual`). |
 | `AbsentFilesystem` | `filesystem.rs` | Wraps a `Mount::Absent` origin (`-m /path:absent`, including `/:absent` root detachment). Always `is_present() == false`; returns `ENOENT` unless a present descendant activates it as a read-only virtual ancestor directory, and `EROFS` on exact-root create. |

@@ -285,6 +285,19 @@ pub enum Mount {
         /// `ReadWrite`).
         mode: Option<AccessMode>,
     },
+    /// Disk-backed bind mount whose host target may start absent and can be
+    /// created/deleted back to absent without removing the mount (`:shadow`,
+    /// `:rw,shadow`, `:ro,shadow`). While the host target is absent, the mount
+    /// behaves as non-existent (`ENOENT`, omitted from parent `readdir`).
+    Shadow {
+        /// Guest mount point (cannot be `/`).
+        mount_point: PathBuf,
+        /// Unresolved host target path (parent directory must exist or be
+        /// creatable with `--mkdir`; the target itself may be absent).
+        host: PathBuf,
+        /// Optional access permissions (`None` = default `ReadWrite`).
+        mode: Option<AccessMode>,
+    },
     /// Stacks multiple read-only base layers and read-write mutation layers at
     /// a single guest path.
     Overlay {
@@ -316,6 +329,7 @@ impl Mount {
         match self {
             Self::Identity { mount_point, .. }
             | Self::Bind { mount_point, .. }
+            | Self::Shadow { mount_point, .. }
             | Self::Overlay { mount_point, .. }
             | Self::Empty { mount_point }
             | Self::Absent { mount_point } => mount_point,
@@ -338,6 +352,11 @@ impl Mount {
                 host: new,
             },
             Mount::Bind { host, mode, .. } => Mount::Bind {
+                mount_point: new,
+                host,
+                mode,
+            },
+            Mount::Shadow { host, mode, .. } => Mount::Shadow {
                 mount_point: new,
                 host,
                 mode,
@@ -597,10 +616,28 @@ fn classify_and_parse_os(input: &OsStr) -> Result<Mount, ParseMountError> {
                     host: second,
                     mode: Some(AccessMode::ReadWrite),
                 }),
+                b"shadow" => Ok(Mount::Shadow {
+                    mount_point: first,
+                    host: second,
+                    mode: None,
+                }),
+                b"rw,shadow" => Ok(Mount::Shadow {
+                    mount_point: first,
+                    host: second,
+                    mode: Some(AccessMode::ReadWrite),
+                }),
+                b"ro,shadow" => Ok(Mount::Shadow {
+                    mount_point: first,
+                    host: second,
+                    mode: Some(AccessMode::ReadOnly),
+                }),
                 other => {
                     let other_str = String::from_utf8_lossy(other);
                     Err(ParseMountError(
-                        format!("invalid mode token '{other_str}' — expected 'ro' or 'rw'").into(),
+                        format!(
+                            "invalid mode token '{other_str}' — expected 'ro', 'rw', 'shadow', 'rw,shadow', or 'ro,shadow'"
+                        )
+                        .into(),
                     ))
                 }
             }
@@ -683,6 +720,29 @@ impl Mount {
                     }
                     Some(AccessMode::ReadWrite) => {
                         s.push(":rw");
+                        s
+                    }
+                }
+            }
+            Mount::Shadow {
+                mount_point,
+                host,
+                mode,
+            } => {
+                let mut s = percent_encode_os(mount_point.as_os_str());
+                s.push(":");
+                s.push(percent_encode_os(host.as_os_str()));
+                match mode {
+                    None => {
+                        s.push(":shadow");
+                        s
+                    }
+                    Some(AccessMode::ReadOnly) => {
+                        s.push(":ro,shadow");
+                        s
+                    }
+                    Some(AccessMode::ReadWrite) => {
+                        s.push(":rw,shadow");
                         s
                     }
                 }
@@ -869,9 +929,9 @@ impl Mount {
     /// Returns true if any layer in this mount is writable.
     pub fn has_writable_layer(&self) -> bool {
         match self {
-            Mount::Identity { mode, .. } | Mount::Bind { mode, .. } => {
-                mode.unwrap_or(AccessMode::ReadWrite).is_writable()
-            }
+            Mount::Identity { mode, .. }
+            | Mount::Bind { mode, .. }
+            | Mount::Shadow { mode, .. } => mode.unwrap_or(AccessMode::ReadWrite).is_writable(),
             Mount::Overlay { layers, .. } => layers
                 .iter()
                 .any(|l| matches!(l, OverlayLayer::Upper { .. })),
@@ -890,6 +950,9 @@ impl Mount {
                     .map(|_| host_path.to_path_buf())
             }
             Mount::Bind {
+                mount_point, host, ..
+            }
+            | Mount::Shadow {
                 mount_point, host, ..
             } => host_path
                 .strip_prefix(host.as_path())
@@ -943,7 +1006,7 @@ impl VFS {
                         }
                     }]
                 }
-                Some(Mount::Bind { host, mode, .. }) => {
+                Some(Mount::Bind { host, mode, .. } | Mount::Shadow { host, mode, .. }) => {
                     let ro = mode.unwrap_or(AccessMode::ReadWrite).is_readonly();
                     vec![if ro {
                         OverlayLayer::Lower { path: host.clone() }

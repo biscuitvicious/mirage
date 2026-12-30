@@ -1334,3 +1334,164 @@ fn test_absent_mount_parsing_and_filesystem_semantics() -> io::Result<()> {
 
     Ok(())
 }
+
+#[test]
+fn test_shadow_mount_parsing_prepare_and_lifecycle() -> io::Result<()> {
+    // Round-trip parsing and metadata.
+    let s_def: Mount = "/g:/h:shadow".parse().unwrap();
+    assert_eq!(
+        s_def,
+        Mount::Shadow {
+            mount_point: PathBuf::from("/g"),
+            host: PathBuf::from("/h"),
+            mode: None,
+        }
+    );
+    assert_eq!(s_def.to_string(), "/g:/h:shadow");
+    assert!(s_def.has_writable_layer());
+    assert_eq!(
+        s_def.try_unmap_host_path(Path::new("/h/a")),
+        Some(PathBuf::from("/g/a"))
+    );
+
+    let s_rw: Mount = "/g:/h:rw,shadow".parse().unwrap();
+    assert_eq!(
+        s_rw,
+        Mount::Shadow {
+            mount_point: PathBuf::from("/g"),
+            host: PathBuf::from("/h"),
+            mode: Some(AccessMode::ReadWrite),
+        }
+    );
+    assert_eq!(s_rw.to_string(), "/g:/h:rw,shadow");
+    assert!(s_rw.has_writable_layer());
+
+    let s_ro: Mount = "/g:/h:ro,shadow".parse().unwrap();
+    assert_eq!(
+        s_ro,
+        Mount::Shadow {
+            mount_point: PathBuf::from("/g"),
+            host: PathBuf::from("/h"),
+            mode: Some(AccessMode::ReadOnly),
+        }
+    );
+    assert_eq!(s_ro.to_string(), "/g:/h:ro,shadow");
+    assert!(!s_ro.has_writable_layer());
+
+    // prepare() rejects `/` as guest mount point or host target.
+    let tmp = tempfile::tempdir()?;
+    let mut vfs = VFS::default();
+    let err = vfs
+        .push_mount(
+            Mount::Shadow {
+                mount_point: PathBuf::from("/"),
+                host: tmp.path().join("slot"),
+                mode: None,
+            },
+            Path::new("/"),
+            false,
+        )
+        .unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    let err = vfs
+        .push_mount(
+            Mount::Shadow {
+                mount_point: PathBuf::from("/slot"),
+                host: PathBuf::from("/"),
+                mode: None,
+            },
+            Path::new("/"),
+            false,
+        )
+        .unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+
+    // prepare() fails when parent dir is missing and mkdir == false; succeeds when mkdir == true.
+    let nested_slot = tmp.path().join("missing_parent/slot");
+    assert!(
+        vfs.push_mount(
+            Mount::Shadow {
+                mount_point: PathBuf::from("/nested"),
+                host: nested_slot.clone(),
+                mode: None,
+            },
+            Path::new("/"),
+            false,
+        )
+        .is_err()
+    );
+    vfs.push_mount(
+        Mount::Shadow {
+            mount_point: PathBuf::from("/nested"),
+            host: nested_slot.clone(),
+            mode: None,
+        },
+        Path::new("/"),
+        true,
+    )?;
+    assert!(nested_slot.parent().unwrap().is_dir());
+    assert!(!nested_slot.exists());
+
+    // Presence, dynamic presence, root-unlink, and ResolutionCache coherency.
+    let fs = vfs.find_mount(Path::new("/nested")).unwrap();
+    assert!(!fs.is_present());
+    assert!(fs.has_dynamic_presence());
+    assert!(fs.allows_root_unlink());
+    assert!(!vfs.is_path_mount_point(Path::new("/nested")));
+    assert!(!vfs.is_protected_mount_point(Path::new("/nested")));
+    assert_eq!(
+        vfs.resolve(
+            Path::new("/nested"),
+            Intent::Read,
+            Links::Stop,
+            Path::new("/")
+        )
+        .unwrap_err()
+        .raw_os_error(),
+        Some(libc::ENOENT)
+    );
+    assert_eq!(
+        vfs.resolve(
+            Path::new("/nested"),
+            Intent::Create,
+            Links::Stop,
+            Path::new("/")
+        )?
+        .host_path(),
+        Some(nested_slot.as_path())
+    );
+
+    // Materialize on disk: cache must immediately reflect present.
+    std::fs::write(&nested_slot, b"hi")?;
+    assert!(vfs.find_mount(Path::new("/nested")).unwrap().is_present());
+    assert!(vfs.is_path_mount_point(Path::new("/nested")));
+    assert!(!vfs.is_protected_mount_point(Path::new("/nested")));
+    assert_eq!(
+        vfs.resolve(
+            Path::new("/nested"),
+            Intent::Read,
+            Links::Stop,
+            Path::new("/")
+        )?
+        .host_path(),
+        Some(nested_slot.as_path())
+    );
+
+    // Remove on disk: cache must immediately reflect absent again.
+    std::fs::remove_file(&nested_slot)?;
+    assert!(!vfs.find_mount(Path::new("/nested")).unwrap().is_present());
+    assert!(!vfs.is_path_mount_point(Path::new("/nested")));
+    assert_eq!(
+        vfs.resolve(
+            Path::new("/nested"),
+            Intent::Read,
+            Links::Stop,
+            Path::new("/")
+        )
+        .unwrap_err()
+        .raw_os_error(),
+        Some(libc::ENOENT)
+    );
+
+    Ok(())
+}

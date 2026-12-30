@@ -11821,6 +11821,345 @@ fn test_absent_mount_truth_table_and_root_detachment() -> Result<()> {
     Ok(())
 }
 
+/// Disk-backed `Mount::Shadow` (`:shadow`, `:rw,shadow`, `:ro,shadow`) Living
+/// Truth Table E2E test:
+/// - Initially absent shadow slots hide underlying host files/dirs (`ENOENT`,
+///   never `EBUSY`, omitted from parent `readdir`, excluded from `st_nlink`).
+/// - `:ro,shadow` rejects creates while absent and writes/unlinks while present.
+/// - `:shadow` and `:rw,shadow` materialize on real host disk as dirs, files,
+///   or dangling symlinks, never leak or mutate hidden host nodes, and revert
+///   back to absent on `rmdir`/`unlink`.
+/// - Known seam: raw `rename(2)` across the shadow mount boundary returns
+///   `EXDEV`.
+/// - `--workdir /parent/real_dir --mkdir` materializes the shadow dir on disk.
+#[test]
+fn test_shadow_mount_truth_table() -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+
+    let tmp = tempfile::tempdir()?;
+    let parent_host = tmp.path().join("parent");
+    let shadow_root = tmp.path().join("shadow_root");
+    fs::create_dir_all(parent_host.join("real_dir"))?;
+    fs::create_dir_all(parent_host.join("keep_dir"))?;
+    fs::create_dir_all(&shadow_root)?;
+    fs::write(parent_host.join("real_dir/secret.txt"), b"real_dir_secret")?;
+    fs::write(parent_host.join("real_file.txt"), b"real_file_secret")?;
+    fs::write(shadow_root.join("slot_ro_present"), b"persisted_ro")?;
+
+    let slot_dir = shadow_root.join("slot_dir");
+    let slot_file = shadow_root.join("slot_file");
+    let slot_ro_absent = shadow_root.join("slot_ro_absent");
+    let slot_ro_present = shadow_root.join("slot_ro_present");
+
+    let mirage = mirage::Mirage::new()
+        .mount(mirage::Mount::Bind {
+            mount_point: std::path::PathBuf::from("/parent"),
+            host: parent_host.clone(),
+            mode: Some(AccessMode::ReadWrite),
+        })
+        .mount(mirage::Mount::Shadow {
+            mount_point: std::path::PathBuf::from("/parent/real_dir"),
+            host: slot_dir.clone(),
+            mode: None,
+        })
+        .mount(mirage::Mount::Shadow {
+            mount_point: std::path::PathBuf::from("/parent/real_file.txt"),
+            host: slot_file.clone(),
+            mode: Some(AccessMode::ReadWrite),
+        })
+        .mount(mirage::Mount::Shadow {
+            mount_point: std::path::PathBuf::from("/parent/ro_absent"),
+            host: slot_ro_absent.clone(),
+            mode: Some(AccessMode::ReadOnly),
+        })
+        .mount(mirage::Mount::Shadow {
+            mount_point: std::path::PathBuf::from("/parent/ro_present"),
+            host: slot_ro_present.clone(),
+            mode: Some(AccessMode::ReadOnly),
+        });
+
+    let probe = register_guest_entrypoint!(&mirage, |_unused: ()| -> GuestResult<(), String> {
+        let mut errs: Vec<String> = Vec::new();
+        fn errno_of<T>(res: std::io::Result<T>) -> Option<i32> {
+            res.err().and_then(|e| e.raw_os_error())
+        }
+        let c_errno = || std::io::Error::last_os_error().raw_os_error();
+        let parent_names = || -> Vec<String> {
+            let mut v: Vec<String> = std::fs::read_dir("/parent")
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            v.sort();
+            v
+        };
+
+        // 1. Initially absent shadow slots -> ENOENT, never EBUSY.
+        for p in [
+            c"/parent/real_dir",
+            c"/parent/real_file.txt",
+            c"/parent/ro_absent",
+            c"/parent/real_dir/secret.txt",
+        ] {
+            let ps = p.to_string_lossy();
+            let p_path = std::path::Path::new(ps.as_ref());
+            if errno_of(std::fs::metadata(p_path)) != Some(libc::ENOENT) {
+                errs.push(format!("stat {ps} must be ENOENT"));
+            }
+            if errno_of(std::fs::symlink_metadata(p_path)) != Some(libc::ENOENT) {
+                errs.push(format!("lstat {ps} must be ENOENT"));
+            }
+            for flag in [libc::O_RDONLY, libc::O_WRONLY] {
+                let fd = unsafe { libc::open(p.as_ptr(), flag | libc::O_CLOEXEC) };
+                if fd >= 0 || c_errno() != Some(libc::ENOENT) {
+                    if fd >= 0 {
+                        unsafe { libc::close(fd) };
+                    }
+                    errs.push(format!("open({ps}, {flag:#x}) must be ENOENT"));
+                }
+            }
+            for mode in [libc::F_OK, libc::W_OK] {
+                if unsafe { libc::access(p.as_ptr(), mode) } == 0 || c_errno() != Some(libc::ENOENT)
+                {
+                    errs.push(format!("access({ps}, {mode:#x}) must be ENOENT"));
+                }
+            }
+            if unsafe { libc::unlink(p.as_ptr()) } == 0 || c_errno() != Some(libc::ENOENT) {
+                errs.push(format!("unlink {ps} must be ENOENT"));
+            }
+            if unsafe { libc::rmdir(p.as_ptr()) } == 0 || c_errno() != Some(libc::ENOENT) {
+                errs.push(format!("rmdir {ps} must be ENOENT"));
+            }
+            if unsafe { libc::rename(p.as_ptr(), c"/parent/renamed".as_ptr()) } == 0
+                || c_errno() != Some(libc::ENOENT)
+            {
+                errs.push(format!("rename src {ps} must be ENOENT"));
+            }
+        }
+        // Sub-path creates inside absent shadow dir -> ENOENT.
+        let fd_sub = unsafe {
+            libc::open(
+                c"/parent/real_dir/child".as_ptr(),
+                libc::O_CREAT | libc::O_WRONLY | libc::O_CLOEXEC,
+                0o644,
+            )
+        };
+        if fd_sub >= 0 || c_errno() != Some(libc::ENOENT) {
+            if fd_sub >= 0 {
+                unsafe { libc::close(fd_sub) };
+            }
+            errs.push("open(O_CREAT) /parent/real_dir/child must be ENOENT".into());
+        }
+        if unsafe { libc::mkdir(c"/parent/real_dir/child".as_ptr(), 0o755) } == 0
+            || c_errno() != Some(libc::ENOENT)
+        {
+            errs.push("mkdir /parent/real_dir/child must be ENOENT".into());
+        }
+        if parent_names() != vec!["keep_dir", "ro_present"] {
+            errs.push(format!("initial /parent entries: {:?}", parent_names()));
+        }
+        if std::fs::metadata("/parent").unwrap().nlink() != 3 {
+            errs.push(format!(
+                "expected initial /parent nlink=3, got {}",
+                std::fs::metadata("/parent").unwrap().nlink()
+            ));
+        }
+
+        // :ro,shadow absent -> EROFS on create/mkdir; :ro,shadow present -> readable, RO.
+        let fd_ro = unsafe {
+            libc::open(
+                c"/parent/ro_absent".as_ptr(),
+                libc::O_CREAT | libc::O_WRONLY | libc::O_CLOEXEC,
+                0o644,
+            )
+        };
+        if fd_ro >= 0 || c_errno() != Some(libc::EROFS) {
+            if fd_ro >= 0 {
+                unsafe { libc::close(fd_ro) };
+            }
+            errs.push("open(O_CREAT) /parent/ro_absent must be EROFS".into());
+        }
+        if unsafe { libc::mkdir(c"/parent/ro_absent".as_ptr(), 0o755) } == 0
+            || c_errno() != Some(libc::EROFS)
+        {
+            errs.push("mkdir /parent/ro_absent must be EROFS".into());
+        }
+        match std::fs::read_to_string("/parent/ro_present") {
+            Ok(s) if s == "persisted_ro" => {}
+            other => errs.push(format!("unexpected ro_present: {other:?}")),
+        }
+        if errno_of(std::fs::write("/parent/ro_present", b"no")) != Some(libc::EROFS) {
+            errs.push("write /parent/ro_present must be EROFS".into());
+        }
+        if unsafe { libc::unlink(c"/parent/ro_present".as_ptr()) } == 0
+            || c_errno() != Some(libc::EROFS)
+        {
+            errs.push("unlink /parent/ro_present must be EROFS".into());
+        }
+
+        // 2. Materialize /parent/real_dir as dir, write inside, rmdir back to absent.
+        if let Err(e) = std::fs::create_dir("/parent/real_dir") {
+            errs.push(format!("mkdir /parent/real_dir failed: {e}"));
+        } else {
+            if !parent_names().contains(&"real_dir".to_string()) {
+                errs.push("real_dir missing from /parent after mkdir".into());
+            }
+            if std::fs::metadata("/parent").unwrap().nlink() != 4 {
+                errs.push(format!(
+                    "expected /parent nlink=4 after mkdir real_dir, got {}",
+                    std::fs::metadata("/parent").unwrap().nlink()
+                ));
+            }
+            if errno_of(std::fs::read_to_string("/parent/real_dir/secret.txt"))
+                != Some(libc::ENOENT)
+            {
+                errs.push("real_dir/secret.txt leaked after shadow mkdir".into());
+            }
+            if let Err(e) = std::fs::write("/parent/real_dir/fresh.txt", b"shadow_data") {
+                errs.push(format!("write real_dir/fresh.txt failed: {e}"));
+            }
+            match std::fs::read_to_string("/parent/real_dir/fresh.txt") {
+                Ok(s) if s == "shadow_data" => {}
+                other => errs.push(format!("unexpected fresh.txt: {other:?}")),
+            }
+            if errno_of(std::fs::remove_dir("/parent/real_dir")) != Some(libc::ENOTEMPTY) {
+                errs.push("rmdir non-empty /parent/real_dir must be ENOTEMPTY".into());
+            }
+            if let Err(e) = std::fs::remove_file("/parent/real_dir/fresh.txt") {
+                errs.push(format!("remove fresh.txt failed: {e}"));
+            }
+            if let Err(e) = std::fs::remove_dir("/parent/real_dir") {
+                errs.push(format!("rmdir /parent/real_dir failed: {e}"));
+            }
+            if errno_of(std::fs::metadata("/parent/real_dir")) != Some(libc::ENOENT) {
+                errs.push("real_dir must revert to ENOENT after rmdir".into());
+            }
+            if parent_names().contains(&"real_dir".to_string()) {
+                errs.push("real_dir must disappear from /parent after rmdir".into());
+            }
+            if std::fs::metadata("/parent").unwrap().nlink() != 3 {
+                errs.push("expected /parent nlink=3 after rmdir real_dir".into());
+            }
+        }
+
+        // 3. Materialize /parent/real_file.txt as file -> unlink -> dangling symlink -> unlink -> persist file.
+        if let Err(e) = std::fs::write("/parent/real_file.txt", b"new_shadow_file") {
+            errs.push(format!("write /parent/real_file.txt failed: {e}"));
+        } else {
+            match std::fs::read_to_string("/parent/real_file.txt") {
+                Ok(s) if s == "new_shadow_file" => {}
+                other => errs.push(format!("unexpected real_file.txt: {other:?}")),
+            }
+            if !parent_names().contains(&"real_file.txt".to_string()) {
+                errs.push("real_file.txt missing after write".into());
+            }
+            if let Err(e) = std::fs::remove_file("/parent/real_file.txt") {
+                errs.push(format!("unlink /parent/real_file.txt failed: {e}"));
+            }
+            if errno_of(std::fs::symlink_metadata("/parent/real_file.txt")) != Some(libc::ENOENT) {
+                errs.push("real_file.txt must revert to ENOENT after unlink".into());
+            }
+        }
+        if unsafe {
+            libc::symlink(
+                c"/nowhere_target".as_ptr(),
+                c"/parent/real_file.txt".as_ptr(),
+            )
+        } != 0
+        {
+            errs.push(format!(
+                "symlink /parent/real_file.txt failed: {:?}",
+                c_errno()
+            ));
+        } else {
+            match std::fs::read_link("/parent/real_file.txt") {
+                Ok(p) if p == std::path::Path::new("/nowhere_target") => {}
+                other => errs.push(format!("unexpected readlink: {other:?}")),
+            }
+            if !parent_names().contains(&"real_file.txt".to_string()) {
+                errs.push("dangling symlink real_file.txt missing from readdir".into());
+            }
+            if let Err(e) = std::fs::remove_file("/parent/real_file.txt") {
+                errs.push(format!("unlink symlink /parent/real_file.txt failed: {e}"));
+            }
+            if parent_names().contains(&"real_file.txt".to_string()) {
+                errs.push("real_file.txt must disappear after symlink unlink".into());
+            }
+        }
+        if let Err(e) = std::fs::write("/parent/real_file.txt", b"persisted_value") {
+            errs.push(format!("persist write /parent/real_file.txt failed: {e}"));
+        }
+
+        // 4. Known seam: raw rename(2) across mount boundary -> EXDEV (never EBUSY).
+        if let Err(e) = std::fs::write("/parent/src.txt", b"x") {
+            errs.push(format!("write /parent/src.txt failed: {e}"));
+        } else if unsafe { libc::rename(c"/parent/src.txt".as_ptr(), c"/parent/real_dir".as_ptr()) }
+            == 0
+            || c_errno() != Some(libc::EXDEV)
+        {
+            errs.push(format!(
+                "cross-mount rename into shadow must be EXDEV, got {:?}",
+                c_errno()
+            ));
+        }
+
+        if !errs.is_empty() {
+            return Err(errs.join("\n"));
+        }
+        Ok(())
+    });
+    let _: () = probe(())?;
+
+    // Verify host state after guest exit.
+    assert_eq!(
+        fs::read(parent_host.join("real_dir/secret.txt"))?,
+        b"real_dir_secret"
+    );
+    assert_eq!(
+        fs::read(parent_host.join("real_file.txt"))?,
+        b"real_file_secret"
+    );
+    assert!(!parent_host.join(".wh.real_dir").exists());
+    assert!(!slot_dir.exists());
+    assert_eq!(fs::read(&slot_file)?, b"persisted_value");
+
+    // `--workdir /parent/real_dir --mkdir` materializes shadow dir on disk.
+    let status = mirage::Mirage::new()
+        .mount(mirage::Mount::Bind {
+            mount_point: std::path::PathBuf::from("/parent"),
+            host: parent_host.clone(),
+            mode: Some(AccessMode::ReadWrite),
+        })
+        .mount(mirage::Mount::Shadow {
+            mount_point: std::path::PathBuf::from("/parent/real_dir"),
+            host: slot_dir.clone(),
+            mode: None,
+        })
+        .workdir("/parent/real_dir")
+        .mkdir(true)
+        .output_ref("/bin/true", Vec::<&str>::new())?;
+    assert!(status.status.success());
+    assert!(slot_dir.is_dir());
+
+    // `--workdir /parent/ro_absent --mkdir` fails with ReadOnlyFilesystem.
+    let err = mirage::Mirage::new()
+        .mount(mirage::Mount::Shadow {
+            mount_point: std::path::PathBuf::from("/parent/ro_absent"),
+            host: slot_ro_absent,
+            mode: Some(AccessMode::ReadOnly),
+        })
+        .workdir("/parent/ro_absent")
+        .mkdir(true)
+        .output_ref("/bin/true", Vec::<&str>::new())
+        .expect_err("mkdir on :ro,shadow must fail");
+    let io_err = err
+        .chain()
+        .find_map(|e| e.downcast_ref::<std::io::Error>())
+        .expect("expected io::Error in chain");
+    assert_eq!(io_err.kind(), std::io::ErrorKind::ReadOnlyFilesystem);
+
+    Ok(())
+}
+
 /// `execve` secondary fidelity: `VirtualizedLoader` preserves `argv[0]`
 /// (including BusyBox multi-call applets on Alpine), enforces `+x` on `#!`
 /// scripts and virtualized ELF binaries, passes the original invoked symlink
