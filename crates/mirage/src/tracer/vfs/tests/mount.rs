@@ -1495,3 +1495,121 @@ fn test_shadow_mount_parsing_prepare_and_lifecycle() -> io::Result<()> {
 
     Ok(())
 }
+
+#[test]
+fn test_overlay_absent_layer_parsing_and_validation() -> io::Result<()> {
+    // Round-trip parsing: below :up, above :up, multiple masks.
+    let spec_below = "/home:/real:lo,.ssh:absent,/up:up";
+    let m_below: Mount = spec_below.parse().unwrap();
+    assert_eq!(
+        m_below,
+        Mount::Overlay {
+            mount_point: PathBuf::from("/home"),
+            layers: vec![
+                OverlayLayer::Lower {
+                    path: PathBuf::from("/real"),
+                },
+                OverlayLayer::Absent {
+                    path: PathBuf::from(".ssh"),
+                },
+                OverlayLayer::Upper {
+                    path: PathBuf::from("/up"),
+                    work: None,
+                },
+            ],
+        }
+    );
+    assert_eq!(m_below.to_string(), spec_below);
+
+    let spec_above = "/home:/real:lo,/up:up,.ssh:absent";
+    let m_above: Mount = spec_above.parse().unwrap();
+    assert_eq!(m_above.to_string(), spec_above);
+
+    let spec_multi = "/home:/real:lo,.ssh:absent,sub/key:absent,/up:up";
+    let m_multi: Mount = spec_multi.parse().unwrap();
+    assert_eq!(m_multi.to_string(), spec_multi);
+
+    // Kind, Display, AccessMode conversion, and try_unmap_host_path skipping.
+    let absent_layer = OverlayLayer::Absent {
+        path: PathBuf::from(".ssh"),
+    };
+    assert_eq!(absent_layer.kind(), OverlayLayerKind::Absent);
+    assert_eq!(OverlayLayerKind::Absent.to_string(), "absent");
+    assert_eq!(
+        AccessMode::from(OverlayLayerKind::Absent),
+        AccessMode::ReadOnly
+    );
+    assert!(absent_layer.work().is_none());
+    assert!(
+        m_below
+            .try_unmap_host_path(Path::new(".ssh/id_rsa"))
+            .is_none()
+    );
+
+    // prepare() rejects invalid relative :absent paths.
+    let tmp = tempfile::tempdir()?;
+    let lo = tmp.path().join("lo");
+    let up = tmp.path().join("up");
+    std::fs::create_dir_all(&lo)?;
+    std::fs::create_dir_all(&up)?;
+    for bad in ["", ".", "/abs", "../escape", "a/../b"] {
+        let mut vfs = VFS::default();
+        let err = vfs
+            .push_mount(
+                Mount::Overlay {
+                    mount_point: PathBuf::from("/ovl"),
+                    layers: vec![
+                        OverlayLayer::Lower { path: lo.clone() },
+                        OverlayLayer::Absent {
+                            path: PathBuf::from(bad),
+                        },
+                        OverlayLayer::Upper {
+                            path: up.clone(),
+                            work: None,
+                        },
+                    ],
+                },
+                Path::new("/"),
+                false,
+            )
+            .unwrap_err();
+        assert_eq!(
+            err.kind(),
+            io::ErrorKind::InvalidInput,
+            "expected InvalidInput for bad :absent path {bad:?}, got {err}"
+        );
+    }
+
+    // prepare() normalizes `./.ssh` cleanly, and freeze/thaw preserves Absent layer kind.
+    let mut vfs = VFS::default();
+    vfs.push_mount(
+        Mount::Overlay {
+            mount_point: PathBuf::from("/ovl"),
+            layers: vec![
+                OverlayLayer::Lower { path: lo },
+                OverlayLayer::Absent {
+                    path: PathBuf::from("./.ssh"),
+                },
+                OverlayLayer::Upper {
+                    path: up,
+                    work: None,
+                },
+            ],
+        },
+        Path::new("/"),
+        false,
+    )?;
+    vfs.freeze_mount(Path::new("/ovl"))?;
+    vfs.thaw_mount(Path::new("/ovl"))?;
+    let ovl = vfs
+        .find_mount(Path::new("/ovl"))
+        .unwrap()
+        .as_any()
+        .downcast_ref::<super::super::filesystem::OverlayFilesystem>()
+        .unwrap();
+    assert_eq!(ovl.layers[1].kind(), OverlayLayerKind::Absent);
+    assert_eq!(ovl.layers[1].path(), Path::new(".ssh"));
+    assert_eq!(ovl.layers[2].kind(), OverlayLayerKind::Upper);
+
+    Ok(())
+}

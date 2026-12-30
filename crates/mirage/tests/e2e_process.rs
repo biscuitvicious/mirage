@@ -12160,6 +12160,316 @@ fn test_shadow_mount_truth_table() -> Result<()> {
     Ok(())
 }
 
+/// Overlay `:absent` layer (`OverlayLayer::Absent`) Living Truth Table E2E test:
+/// - Below `:up` (`.ssh:absent`, `nested/secret.key:absent`): masks lower nodes
+///   (`ENOENT`, omitted from `readdir`, excluded from parent `st_nlink`), allows
+///   recreation in `upper` (`mkdir` with opaque marker, `write`, same-mount
+///   `rename(2)` with zero `EXDEV` and zero lower leak), and reverts cleanly back
+///   to absent on `rmdir`/`unlink` without leaving `.wh.*` pollution in `upper`.
+/// - Above `:up` (`hard_hidden:absent`): masks both lower and existing upper
+///   entries (`ENOENT`), and rejects exact-path create/mkdir/rename with `EROFS`.
+#[test]
+fn test_overlay_absent_layer_truth_table() -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+
+    let tmp = tempfile::tempdir()?;
+    let lower = tmp.path().join("lower");
+    let upper = tmp.path().join("upper");
+    fs::create_dir_all(lower.join("keep_dir"))?;
+    fs::create_dir_all(lower.join(".ssh"))?;
+    fs::create_dir_all(lower.join("nested"))?;
+    fs::create_dir_all(lower.join("hard_hidden"))?;
+    fs::create_dir_all(upper.join("hard_hidden"))?;
+    fs::write(lower.join("visible.txt"), b"vis")?;
+    fs::write(lower.join(".ssh/id_rsa"), b"lower_secret_key")?;
+    fs::write(lower.join("nested/secret.key"), b"nested_secret")?;
+    fs::write(lower.join("nested/public.txt"), b"nested_pub")?;
+    fs::write(lower.join("hard_hidden/data.txt"), b"hard_lower")?;
+    fs::write(upper.join("hard_hidden/up_data.txt"), b"hard_upper")?;
+
+    let mirage = mirage::Mirage::new().mount(mirage::Mount::Overlay {
+        mount_point: std::path::PathBuf::from("/ovl"),
+        layers: vec![
+            mirage::tracer::vfs::OverlayLayer::Lower {
+                path: lower.clone(),
+            },
+            mirage::tracer::vfs::OverlayLayer::Absent {
+                path: std::path::PathBuf::from(".ssh"),
+            },
+            mirage::tracer::vfs::OverlayLayer::Absent {
+                path: std::path::PathBuf::from("nested/secret.key"),
+            },
+            mirage::tracer::vfs::OverlayLayer::Upper {
+                path: upper.clone(),
+                work: None,
+            },
+            mirage::tracer::vfs::OverlayLayer::Absent {
+                path: std::path::PathBuf::from("hard_hidden"),
+            },
+        ],
+    });
+
+    let probe = register_guest_entrypoint!(&mirage, |_unused: ()| -> GuestResult<(), String> {
+        let mut errs: Vec<String> = Vec::new();
+        fn errno_of<T>(res: std::io::Result<T>) -> Option<i32> {
+            res.err().and_then(|e| e.raw_os_error())
+        }
+        let c_errno = || std::io::Error::last_os_error().raw_os_error();
+        let list_dir = |dir: &str| -> Vec<String> {
+            let mut v: Vec<String> = std::fs::read_dir(dir)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            v.sort();
+            v
+        };
+
+        // 1. Initially masked below :up -> ENOENT, omitted from readdir & st_nlink.
+        for p in [c"/ovl/.ssh", c"/ovl/.ssh/id_rsa", c"/ovl/nested/secret.key"] {
+            let ps = p.to_string_lossy();
+            let p_path = std::path::Path::new(ps.as_ref());
+            if errno_of(std::fs::metadata(p_path)) != Some(libc::ENOENT) {
+                errs.push(format!("stat {ps} must be ENOENT"));
+            }
+            if errno_of(std::fs::symlink_metadata(p_path)) != Some(libc::ENOENT) {
+                errs.push(format!("lstat {ps} must be ENOENT"));
+            }
+            for flag in [libc::O_RDONLY, libc::O_WRONLY] {
+                let fd = unsafe { libc::open(p.as_ptr(), flag | libc::O_CLOEXEC) };
+                if fd >= 0 || c_errno() != Some(libc::ENOENT) {
+                    if fd >= 0 {
+                        unsafe { libc::close(fd) };
+                    }
+                    errs.push(format!("open({ps}, {flag:#x}) must be ENOENT"));
+                }
+            }
+            for mode in [libc::F_OK, libc::W_OK] {
+                if unsafe { libc::access(p.as_ptr(), mode) } == 0 || c_errno() != Some(libc::ENOENT)
+                {
+                    errs.push(format!("access({ps}, {mode:#x}) must be ENOENT"));
+                }
+            }
+            if unsafe { libc::unlink(p.as_ptr()) } == 0 || c_errno() != Some(libc::ENOENT) {
+                errs.push(format!("unlink {ps} must be ENOENT"));
+            }
+            if unsafe { libc::rmdir(p.as_ptr()) } == 0 || c_errno() != Some(libc::ENOENT) {
+                errs.push(format!("rmdir {ps} must be ENOENT"));
+            }
+            if unsafe { libc::rename(p.as_ptr(), c"/ovl/renamed".as_ptr()) } == 0
+                || c_errno() != Some(libc::ENOENT)
+            {
+                errs.push(format!("rename src {ps} must be ENOENT"));
+            }
+        }
+        let fd_sub = unsafe {
+            libc::open(
+                c"/ovl/.ssh/new_key".as_ptr(),
+                libc::O_CREAT | libc::O_WRONLY | libc::O_CLOEXEC,
+                0o600,
+            )
+        };
+        if fd_sub >= 0 || c_errno() != Some(libc::ENOENT) {
+            if fd_sub >= 0 {
+                unsafe { libc::close(fd_sub) };
+            }
+            errs.push("open(O_CREAT) /ovl/.ssh/new_key must be ENOENT".into());
+        }
+        if unsafe { libc::mkdir(c"/ovl/.ssh/new_dir".as_ptr(), 0o700) } == 0
+            || c_errno() != Some(libc::ENOENT)
+        {
+            errs.push("mkdir /ovl/.ssh/new_dir must be ENOENT".into());
+        }
+        if list_dir("/ovl") != vec!["keep_dir", "nested", "visible.txt"] {
+            errs.push(format!("initial /ovl entries: {:?}", list_dir("/ovl")));
+        }
+        if std::fs::metadata("/ovl").unwrap().nlink() != 4 {
+            errs.push(format!(
+                "expected initial /ovl nlink=4, got {}",
+                std::fs::metadata("/ovl").unwrap().nlink()
+            ));
+        }
+        if list_dir("/ovl/nested") != vec!["public.txt"] {
+            errs.push(format!(
+                "initial /ovl/nested entries: {:?}",
+                list_dir("/ovl/nested")
+            ));
+        }
+
+        // 2. Recreate .ssh in upper -> no lower leak -> rmdir reverts to absent.
+        if unsafe { libc::mkdir(c"/ovl/.ssh".as_ptr(), 0o700) } != 0 {
+            errs.push(format!("mkdir /ovl/.ssh failed: {:?}", c_errno()));
+        } else {
+            if !list_dir("/ovl").contains(&".ssh".to_string()) {
+                errs.push(".ssh missing from /ovl after mkdir".into());
+            }
+            if std::fs::metadata("/ovl").unwrap().nlink() != 5 {
+                errs.push(format!(
+                    "expected /ovl nlink=5 after mkdir .ssh, got {}",
+                    std::fs::metadata("/ovl").unwrap().nlink()
+                ));
+            }
+            if !list_dir("/ovl/.ssh").is_empty() {
+                errs.push(format!(
+                    "/ovl/.ssh leaked lower entries: {:?}",
+                    list_dir("/ovl/.ssh")
+                ));
+            }
+            if errno_of(std::fs::metadata("/ovl/.ssh/id_rsa")) != Some(libc::ENOENT) {
+                errs.push("/ovl/.ssh/id_rsa leaked after mkdir".into());
+            }
+            if let Err(e) = std::fs::write("/ovl/.ssh/fresh_key", b"new_key") {
+                errs.push(format!("write /ovl/.ssh/fresh_key failed: {e}"));
+            }
+            match std::fs::read_to_string("/ovl/.ssh/fresh_key") {
+                Ok(s) if s == "new_key" => {}
+                other => errs.push(format!("unexpected fresh_key: {other:?}")),
+            }
+            if errno_of(std::fs::remove_dir("/ovl/.ssh")) != Some(libc::ENOTEMPTY) {
+                errs.push("rmdir non-empty /ovl/.ssh must be ENOTEMPTY".into());
+            }
+            if let Err(e) = std::fs::remove_file("/ovl/.ssh/fresh_key") {
+                errs.push(format!("remove fresh_key failed: {e}"));
+            }
+            if let Err(e) = std::fs::remove_dir("/ovl/.ssh") {
+                errs.push(format!("rmdir /ovl/.ssh failed: {e}"));
+            }
+            if errno_of(std::fs::metadata("/ovl/.ssh")) != Some(libc::ENOENT) {
+                errs.push("/ovl/.ssh must revert to ENOENT after rmdir".into());
+            }
+            if errno_of(std::fs::metadata("/ovl/.ssh/id_rsa")) != Some(libc::ENOENT) {
+                errs.push("/ovl/.ssh/id_rsa must remain ENOENT after rmdir".into());
+            }
+            if list_dir("/ovl").contains(&".ssh".to_string()) {
+                errs.push(".ssh must disappear from /ovl after rmdir".into());
+            }
+            if std::fs::metadata("/ovl").unwrap().nlink() != 4 {
+                errs.push("expected /ovl nlink=4 after rmdir .ssh".into());
+            }
+        }
+
+        // 3. Same-mount rename(2) into masked paths (zero EXDEV, zero lower leak).
+        if let Err(e) = std::fs::write("/ovl/tmp_key", b"renamed_secret") {
+            errs.push(format!("write /ovl/tmp_key failed: {e}"));
+        } else if unsafe {
+            libc::rename(c"/ovl/tmp_key".as_ptr(), c"/ovl/nested/secret.key".as_ptr())
+        } != 0
+        {
+            errs.push(format!(
+                "same-mount rename into masked nested/secret.key failed: {:?}",
+                c_errno()
+            ));
+        } else {
+            match std::fs::read_to_string("/ovl/nested/secret.key") {
+                Ok(s) if s == "renamed_secret" => {}
+                other => errs.push(format!("unexpected renamed secret.key: {other:?}")),
+            }
+            if let Err(e) = std::fs::remove_file("/ovl/nested/secret.key") {
+                errs.push(format!("unlink /ovl/nested/secret.key failed: {e}"));
+            }
+            if errno_of(std::fs::metadata("/ovl/nested/secret.key")) != Some(libc::ENOENT) {
+                errs.push("lower nested/secret.key resurfaced after unlink".into());
+            }
+        }
+
+        if let Err(e) = std::fs::create_dir("/ovl/src_dir") {
+            errs.push(format!("mkdir /ovl/src_dir failed: {e}"));
+        } else if let Err(e) = std::fs::write("/ovl/src_dir/a.txt", b"a") {
+            errs.push(format!("write /ovl/src_dir/a.txt failed: {e}"));
+        } else if unsafe { libc::rename(c"/ovl/src_dir".as_ptr(), c"/ovl/.ssh".as_ptr()) } != 0 {
+            errs.push(format!(
+                "same-mount rename dir into masked .ssh failed: {:?}",
+                c_errno()
+            ));
+        } else {
+            match std::fs::read_to_string("/ovl/.ssh/a.txt") {
+                Ok(s) if s == "a" => {}
+                other => errs.push(format!("unexpected /ovl/.ssh/a.txt: {other:?}")),
+            }
+            if errno_of(std::fs::metadata("/ovl/.ssh/id_rsa")) != Some(libc::ENOENT) {
+                errs.push("lower .ssh/id_rsa leaked after dir rename".into());
+            }
+            let _ = std::fs::remove_file("/ovl/.ssh/a.txt");
+            if let Err(e) = std::fs::remove_dir("/ovl/.ssh") {
+                errs.push(format!("rmdir /ovl/.ssh after rename failed: {e}"));
+            }
+        }
+
+        // 4. Above-:up hard-no (`hard_hidden:absent` after `:up`).
+        for p in [
+            c"/ovl/hard_hidden",
+            c"/ovl/hard_hidden/data.txt",
+            c"/ovl/hard_hidden/up_data.txt",
+        ] {
+            let ps = p.to_string_lossy();
+            if errno_of(std::fs::metadata(std::path::Path::new(ps.as_ref()))) != Some(libc::ENOENT)
+            {
+                errs.push(format!("stat {ps} must be ENOENT"));
+            }
+        }
+        let fd_hh = unsafe {
+            libc::open(
+                c"/ovl/hard_hidden".as_ptr(),
+                libc::O_CREAT | libc::O_WRONLY | libc::O_CLOEXEC,
+                0o644,
+            )
+        };
+        if fd_hh >= 0 || c_errno() != Some(libc::EROFS) {
+            if fd_hh >= 0 {
+                unsafe { libc::close(fd_hh) };
+            }
+            errs.push("open(O_CREAT) /ovl/hard_hidden must be EROFS".into());
+        }
+        if unsafe { libc::mkdir(c"/ovl/hard_hidden".as_ptr(), 0o755) } == 0
+            || c_errno() != Some(libc::EROFS)
+        {
+            errs.push("mkdir /ovl/hard_hidden must be EROFS".into());
+        }
+        let fd_hh_sub = unsafe {
+            libc::open(
+                c"/ovl/hard_hidden/new".as_ptr(),
+                libc::O_CREAT | libc::O_WRONLY | libc::O_CLOEXEC,
+                0o644,
+            )
+        };
+        if fd_hh_sub >= 0 || c_errno() != Some(libc::ENOENT) {
+            if fd_hh_sub >= 0 {
+                unsafe { libc::close(fd_hh_sub) };
+            }
+            errs.push("open(O_CREAT) /ovl/hard_hidden/new must be ENOENT".into());
+        }
+        if let Err(e) = std::fs::write("/ovl/rename_src", b"x") {
+            errs.push(format!("write /ovl/rename_src failed: {e}"));
+        } else if unsafe { libc::rename(c"/ovl/rename_src".as_ptr(), c"/ovl/hard_hidden".as_ptr()) }
+            == 0
+            || c_errno() != Some(libc::EROFS)
+        {
+            errs.push(format!(
+                "rename into above-:up hard_hidden must be EROFS, got {:?}",
+                c_errno()
+            ));
+        }
+
+        if !errs.is_empty() {
+            return Err(errs.join("\n"));
+        }
+        Ok(())
+    });
+    let _: () = probe(())?;
+
+    // Host lower & masked upper must remain completely untouched, with no whiteout pollution.
+    assert_eq!(fs::read(lower.join(".ssh/id_rsa"))?, b"lower_secret_key");
+    assert_eq!(fs::read(lower.join("nested/secret.key"))?, b"nested_secret");
+    assert_eq!(fs::read(lower.join("hard_hidden/data.txt"))?, b"hard_lower");
+    assert_eq!(
+        fs::read(upper.join("hard_hidden/up_data.txt"))?,
+        b"hard_upper"
+    );
+    assert!(!upper.join(".wh..ssh").exists());
+    assert!(!upper.join("nested/.wh.secret.key").exists());
+
+    Ok(())
+}
+
 /// `execve` secondary fidelity: `VirtualizedLoader` preserves `argv[0]`
 /// (including BusyBox multi-call applets on Alpine), enforces `+x` on `#!`
 /// scripts and virtualized ELF binaries, passes the original invoked symlink

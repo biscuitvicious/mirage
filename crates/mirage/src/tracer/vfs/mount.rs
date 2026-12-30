@@ -55,7 +55,7 @@ impl From<AccessMode> for OverlayLayerKind {
 impl From<OverlayLayerKind> for AccessMode {
     fn from(kind: OverlayLayerKind) -> Self {
         match kind {
-            OverlayLayerKind::Lower => AccessMode::ReadOnly,
+            OverlayLayerKind::Lower | OverlayLayerKind::Absent => AccessMode::ReadOnly,
             OverlayLayerKind::Upper => AccessMode::ReadWrite,
         }
     }
@@ -68,6 +68,9 @@ pub enum OverlayLayerKind {
     Lower,
     /// Read-write layer that captures all mutations and copy-ups.
     Upper,
+    /// Virtual whiteout barrier masking a relative sub-path in all layers
+    /// below it (recreatable if an `Upper` sits above, hard-no if not).
+    Absent,
 }
 
 impl fmt::Display for OverlayLayerKind {
@@ -75,6 +78,7 @@ impl fmt::Display for OverlayLayerKind {
         match self {
             Self::Lower => write!(f, "lower"),
             Self::Upper => write!(f, "upper"),
+            Self::Absent => write!(f, "absent"),
         }
     }
 }
@@ -233,12 +237,23 @@ pub enum OverlayLayer {
         /// Host path of the overlay work directory (metadata staging area).
         work: Option<PathBuf>,
     },
+    /// A virtual whiteout barrier masking a relative sub-path inside the
+    /// overlay mount in all layers below it. Below an `Upper`, creates/renames
+    /// recreate the node in `Upper` and deletes revert to absent; above all
+    /// `Upper` layers, exact-path creates fail with `EROFS`.
+    Absent {
+        /// Relative guest sub-path inside the overlay mount (must be non-empty,
+        /// relative, and free of `..`).
+        path: PathBuf,
+    },
 }
 
 impl OverlayLayer {
     pub fn path(&self) -> &Path {
         match self {
-            OverlayLayer::Lower { path } | OverlayLayer::Upper { path, .. } => path.as_path(),
+            OverlayLayer::Lower { path }
+            | OverlayLayer::Upper { path, .. }
+            | OverlayLayer::Absent { path } => path.as_path(),
         }
     }
 
@@ -246,12 +261,13 @@ impl OverlayLayer {
         match self {
             OverlayLayer::Lower { .. } => OverlayLayerKind::Lower,
             OverlayLayer::Upper { .. } => OverlayLayerKind::Upper,
+            OverlayLayer::Absent { .. } => OverlayLayerKind::Absent,
         }
     }
 
     pub fn work(&self) -> Option<&Path> {
         match self {
-            OverlayLayer::Lower { .. } => None,
+            OverlayLayer::Lower { .. } | OverlayLayer::Absent { .. } => None,
             OverlayLayer::Upper { work, .. } => work.as_deref(),
         }
     }
@@ -515,6 +531,16 @@ fn parse_overlay_bytes(input: &[u8], mount_point: PathBuf) -> Result<Mount, Pars
                 work: None,
             });
             accum.clear();
+        } else if piece.ends_with(b":absent") {
+            accum.push(piece);
+            let full = join_bytes(&accum, b',');
+            let rest = &full[..full.len() - 7];
+            segments.push(OverlaySegment {
+                path: OsStr::from_bytes(&percent_decode_bytes(rest)).to_os_string(),
+                kind: OverlayLayerKind::Absent,
+                work: None,
+            });
+            accum.clear();
         } else {
             accum.push(piece);
         }
@@ -525,7 +551,7 @@ fn parse_overlay_bytes(input: &[u8], mount_point: PathBuf) -> Result<Mount, Pars
         let tail_str = String::from_utf8_lossy(&tail);
         return Err(ParseMountError(
             format!(
-                "incomplete overlay layer (missing :lo, :up, or :wk terminal): {}",
+                "incomplete overlay layer (missing :lo, :up, :wk, or :absent terminal): {}",
                 tail_str
             )
             .into(),
@@ -541,6 +567,9 @@ fn parse_overlay_bytes(input: &[u8], mount_point: PathBuf) -> Result<Mount, Pars
             OverlayLayerKind::Upper => OverlayLayer::Upper {
                 path: PathBuf::from(seg.path),
                 work: seg.work.map(PathBuf::from),
+            },
+            OverlayLayerKind::Absent => OverlayLayer::Absent {
+                path: PathBuf::from(seg.path),
             },
         })
         .collect();
@@ -771,6 +800,10 @@ impl Mount {
                                 s.push(":wk");
                             }
                         }
+                        OverlayLayer::Absent { path } => {
+                            s.push(percent_encode_os(path.as_os_str()));
+                            s.push(":absent");
+                        }
                     }
                 }
                 s
@@ -963,6 +996,9 @@ impl Mount {
                 layers,
             } => {
                 for layer in layers.iter().rev() {
+                    if matches!(layer, OverlayLayer::Absent { .. }) {
+                        continue;
+                    }
                     if let Ok(suffix) = host_path.strip_prefix(layer.path()) {
                         return Some(super::normalize_path(mount_point.join(suffix)));
                     }

@@ -34,7 +34,7 @@ vfs/
 | `MountStack` | `mount.rs` | Encapsulates `Vec<Mount>` and `ancestors: HashSet<PathBuf>`. Implements `push_last`, `remove_last`, `find_mount`, and ancestor caching. |
 | `Mount` | `mount.rs` | Enum representing a mount specification (`Identity`, `Bind`, `Shadow`, `Overlay`, `Empty`, `Absent`). Used for CLI parsing, round-trip serialization, and as the `origin` embedded in each `Filesystem`. |
 | `AnchoredPath` | `mount.rs` | A host `PathBuf` paired with an optional `Arc<fs::File>` anchor for TOCTOU protection. Implements `Deref<Target=Path>`. |
-| `OverlayLayer` | `mount.rs` | Individual layer in an `Overlay` mount (`Lower` = read-only, `Upper` = read-write). |
+| `OverlayLayer` | `mount.rs` | Individual layer in an `Overlay` mount (`Lower` = read-only, `Upper` = read-write, `Absent` = virtual whiteout barrier masking a relative sub-path in all layers below; recreatable below an `Upper`, hard-no `EROFS` above all `Upper` layers). |
 | `AccessMode` | `mount.rs` | Explicit read/write permissions (`ReadOnly`, `ReadWrite`). Stored as `Option<AccessMode>` in `Mount` (`None` = default `ReadWrite`). |
 | `ResolvedLayer` | `mount.rs` | Zero-copy view of a single resolved layer (guest prefix, host prefix, mode, work dir, anchors). |
 | `Filesystem` | `filesystem.rs` | Trait for mountable filesystem backends. Exposes `mount_point`, `origin`, `has_writable_layer`, `resolve`, `to_os_string`, `prepare`, semantic layer queries (`has_merged_layers`, `is_lower_layer_host`, `needs_virtual_rmdir`), presence/root-unlink hooks (`is_present`, `has_dynamic_presence`, `allows_root_unlink`), plus optional virtual emulation hooks (`virtual_stat`, `virtual_readdir`, `virtual_readlink`, `virtual_open_content`, all defaulting to `None`). |

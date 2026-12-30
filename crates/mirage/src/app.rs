@@ -386,6 +386,35 @@ mod tests {
     }
 
     #[test]
+    fn test_cli_mount_value_parser_overlay_absent() {
+        let args = Args::parse_from([
+            "mirage",
+            "-m",
+            "/home:/real:lo,.ssh:absent,/up:up",
+            "--",
+            "/bin/sh",
+        ]);
+        assert_eq!(
+            args.mount,
+            vec![Mount::Overlay {
+                mount_point: PathBuf::from("/home"),
+                layers: vec![
+                    vfs::OverlayLayer::Lower {
+                        path: PathBuf::from("/real"),
+                    },
+                    vfs::OverlayLayer::Absent {
+                        path: PathBuf::from(".ssh"),
+                    },
+                    vfs::OverlayLayer::Upper {
+                        path: PathBuf::from("/up"),
+                        work: None,
+                    },
+                ],
+            }]
+        );
+    }
+
+    #[test]
     fn test_cli_hostname_defaults() {
         let args = Args::parse_from(["mirage", "--", "/bin/true"]);
         assert_eq!(args.hostname, None);

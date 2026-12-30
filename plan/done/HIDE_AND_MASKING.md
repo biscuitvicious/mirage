@@ -6,7 +6,7 @@
 - [x] **Step 2 (Action)** — [Add Filesystem presence and root-unlink hooks](#step-2-action--add-filesystem-presence-and-root-unlink-hooks)
 - [x] **Step 3 (Action)** — [Implement AbsentFilesystem and Mount::Absent (-m /path:absent, including /:absent)](#step-3-action--implement-absentfilesystem-and-mountabsent--m-pathabsent-including-absent)
 - [x] **Step 4 (Action)** — [Support disk-backed :shadow Bind mounts (:shadow, :rw,shadow, :ro,shadow)](#step-4-action--support-disk-backed-shadow-bind-mounts-shadow-rwshadow-roshadow)
-- [ ] **Step 5 (Action)** — [Add :absent layers inside Mount::Overlay](#step-5-action--add-absent-layers-inside-mountoverlay)
+- [x] **Step 5 (Action)** — [Add :absent layers inside Mount::Overlay](#step-5-action--add-absent-layers-inside-mountoverlay)
 
 ---
 

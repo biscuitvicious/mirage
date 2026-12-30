@@ -389,6 +389,11 @@ impl Mount {
                                 work.clone().map(AnchoredPath::new),
                                 OverlayLayerKind::Upper,
                             ),
+                            OverlayLayer::Absent { path } => (
+                                AnchoredPath::new(path.clone()),
+                                None,
+                                OverlayLayerKind::Absent,
+                            ),
                         };
                         ResolvedOverlayLayer { path, work, kind }
                     })
@@ -827,9 +832,9 @@ impl ResolvedOverlayLayer {
 
     /// Sets this layer's access mode: `ReadOnly` reclassifies to `Lower`
     /// (frozen), `ReadWrite` to `Upper` (live). Setting the mode it already
-    /// has is a no-op (no reclassification, no state change).
+    /// has is a no-op, and `Absent` layers are immutable.
     pub fn set_mode(&mut self, mode: AccessMode) {
-        if self.mode() == mode {
+        if self.is_absent() || self.mode() == mode {
             return;
         }
         self.kind = mode.into();
@@ -867,6 +872,10 @@ impl ResolvedOverlayLayer {
         matches!(self.kind, OverlayLayerKind::Lower)
     }
 
+    pub(super) fn is_absent(&self) -> bool {
+        matches!(self.kind, OverlayLayerKind::Absent)
+    }
+
     /// Prepare a resolved layer from a spec `OverlayLayer`: resolve relative
     /// paths, create dirs if requested, canonicalize, open anchors.
     fn prepare_from(spec: &OverlayLayer, host_cwd: &Path, mkdir: bool) -> io::Result<Self> {
@@ -882,6 +891,35 @@ impl ResolvedOverlayLayer {
                     .map(|w| resolve_anchored(w, host_cwd, mkdir))
                     .transpose()?;
                 (ap, wk, OverlayLayerKind::Upper)
+            }
+            OverlayLayer::Absent { path } => {
+                use std::path::Component;
+                if path.is_absolute() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "overlay :absent path must be relative",
+                    ));
+                }
+                let mut norm = PathBuf::new();
+                for comp in path.components() {
+                    match comp {
+                        Component::Normal(c) => norm.push(c),
+                        Component::CurDir => {}
+                        Component::RootDir | Component::Prefix(_) | Component::ParentDir => {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidInput,
+                                "overlay :absent path must be a non-empty relative path without '..'",
+                            ));
+                        }
+                    }
+                }
+                if norm.as_os_str().is_empty() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "overlay :absent path must be a non-empty relative path without '..'",
+                    ));
+                }
+                (AnchoredPath::new(norm), None, OverlayLayerKind::Absent)
             }
         };
         Ok(Self { path, work, kind })
@@ -946,6 +984,9 @@ impl Filesystem for OverlayFilesystem {
     fn try_unmap_host_path(&self, host_path: &Path) -> Option<PathBuf> {
         let mount_point = self.origin.mount_point();
         for layer in self.layers.iter().rev() {
+            if layer.is_absent() {
+                continue;
+            }
             if let Ok(suffix) = host_path.strip_prefix(layer.path()) {
                 return Some(super::normalize_path(mount_point.join(suffix)));
             }
@@ -962,14 +1003,21 @@ impl Filesystem for OverlayFilesystem {
     }
 
     fn set_mode(&mut self, mode: AccessMode) {
-        // No-op when every layer already has this mode (e.g. freezing an
-        // already-frozen mount) — per-layer, not aggregate: on a mixed stack
-        // `set_mode(ReadWrite)` must still flip the frozen layers.
-        if self.layers.iter().all(|l| l.mode() == mode) {
+        // No-op when every non-absent layer already has this mode (e.g.
+        // freezing an already-frozen mount) — per-layer, not aggregate: on a
+        // mixed stack `set_mode(ReadWrite)` must still flip the frozen layers.
+        if self
+            .layers
+            .iter()
+            .filter(|l| !l.is_absent())
+            .all(|l| l.mode() == mode)
+        {
             return;
         }
         for layer in &mut self.layers {
-            layer.set_mode(mode);
+            if !layer.is_absent() {
+                layer.set_mode(mode);
+            }
         }
     }
 
@@ -1033,6 +1081,19 @@ impl Filesystem for OverlayFilesystem {
     ) {
         use std::os::unix::ffi::OsStrExt;
         for layer in &self.layers {
+            if layer.is_absent() {
+                if sub_path.starts_with(layer.path()) {
+                    entries.retain(|name, _| name == "." || name == "..");
+                    whiteouts.clear();
+                } else if layer.path().parent() == Some(sub_path)
+                    && let Some(target) = layer.path().file_name()
+                {
+                    let t = target.to_os_string();
+                    entries.remove(&t);
+                    whiteouts.insert(t);
+                }
+                continue;
+            }
             // Check whether any ancestor component (or `sub_path` itself) is
             // whiteouted or made opaque in this layer; if so, entries from
             // lower layers below `layer` are masked out.
@@ -1108,10 +1169,15 @@ impl Filesystem for OverlayFilesystem {
     }
 
     fn lower_dir_exists(&self, sub_path: &Path) -> bool {
-        self.layers
-            .iter()
-            .filter(|l| l.is_lower())
-            .any(|l| join_overlay_encoded(l.path(), sub_path).is_dir())
+        for l in self.layers.iter().rev().filter(|l| !l.is_upper()) {
+            if l.is_absent() && sub_path.starts_with(l.path()) {
+                return false;
+            }
+            if l.is_lower() && join_overlay_encoded(l.path(), sub_path).is_dir() {
+                return true;
+            }
+        }
+        false
     }
 
     fn lower_has_unwhiteouted_entry(
@@ -1120,10 +1186,21 @@ impl Filesystem for OverlayFilesystem {
         upper_whiteouts: &HashSet<Vec<u8>>,
     ) -> bool {
         use std::os::unix::ffi::OsStrExt;
-        // Walk lower layers top → bottom so frozen-layer whiteouts and opaque
-        // markers accurately mask entries in deeper layers.
+        // Walk lower/absent layers top → bottom so frozen-layer whiteouts,
+        // opaque markers, and `:absent` layers accurately mask deeper entries.
         let mut hidden: HashSet<Vec<u8>> = upper_whiteouts.clone();
-        for layer in self.layers.iter().rev().filter(|l| l.is_lower()) {
+        for layer in self.layers.iter().rev().filter(|l| !l.is_upper()) {
+            if layer.is_absent() {
+                if sub_path.starts_with(layer.path()) {
+                    break;
+                }
+                if layer.path().parent() == Some(sub_path)
+                    && let Some(name) = layer.path().file_name()
+                {
+                    hidden.insert(name.as_bytes().to_vec());
+                }
+                continue;
+            }
             let mut cur = layer.path().to_path_buf();
             let mut ancestor_blocks = false;
             for comp in sub_path.components() {
@@ -1184,6 +1261,13 @@ impl Filesystem for OverlayFilesystem {
                     .is_ok()
         })?;
 
+        if self.layers[ro_match + 1..]
+            .iter()
+            .any(|l| l.is_absent() && sub_path.starts_with(l.path()))
+        {
+            return None;
+        }
+
         let up = self.layers[ro_match + 1..].iter().find(|l| l.is_upper())?;
 
         let upper_host = join_overlay_encoded(up.path(), sub_path);
@@ -1193,9 +1277,15 @@ impl Filesystem for OverlayFilesystem {
     }
 
     fn dir_exists_at(&self, sub_path: &Path) -> bool {
-        self.layers
-            .iter()
-            .any(|l| join_overlay_encoded(l.path(), sub_path).is_dir())
+        for l in self.layers.iter().rev() {
+            if l.is_absent() && sub_path.starts_with(l.path()) {
+                return false;
+            }
+            if !l.is_absent() && join_overlay_encoded(l.path(), sub_path).is_dir() {
+                return true;
+            }
+        }
+        false
     }
 
     fn has_merged_layers(&self) -> bool {
@@ -1233,6 +1323,9 @@ fn plan_missing_upper_parents(
             rel_so_far.push(c);
             if !is_in_upper(&cur, ctx) {
                 let source_dir = below.iter().find_map(|low| {
+                    if low.is_absent() {
+                        return None;
+                    }
                     let cand = low.path().join(&rel_so_far);
                     cand.is_dir().then_some(cand)
                 });
@@ -1266,7 +1359,9 @@ pub(super) fn resolve_layer_stack(
     // Lower-layer non-dirs that have been whiteouted and replaced by a
     // directory in the upper layer are fine.
     if !sub_path.as_os_str().is_empty()
-        && let Some(top) = layers.iter().rfind(|l| l.path().symlink_metadata().is_ok())
+        && let Some(top) = layers
+            .iter()
+            .rfind(|l| !l.is_absent() && l.path().symlink_metadata().is_ok())
         && fs::metadata(top.path()).is_ok_and(|m| !m.is_dir())
     {
         return Err(io::Error::from_raw_os_error(libc::ENOTDIR));
@@ -1333,6 +1428,68 @@ pub(super) fn resolve_layer_stack(
 
     let upper = uppers.last().copied();
 
+    if upper.is_none() && lowers.is_empty() {
+        return Err(if op != Intent::Read && op.is_write() {
+            io::Error::from_raw_os_error(libc::EROFS)
+        } else {
+            io::Error::from_raw_os_error(libc::ENOENT)
+        });
+    }
+
+    // Above-`:up` `:absent` layer barrier: any `:absent` layer positioned above
+    // the topmost `:up` acts as a hard-no mask over both lower and upper layers.
+    if let Some(top_upper_idx) = layers.iter().rposition(|l| l.is_upper()) {
+        for l in layers[top_upper_idx + 1..].iter().rev() {
+            if !l.is_absent() {
+                if join_overlay_encoded(l.path(), sub_path)
+                    .symlink_metadata()
+                    .is_ok()
+                {
+                    break;
+                }
+                continue;
+            }
+            if sub_path.starts_with(l.path()) {
+                if vfs.is_ancestor_of_mount(original_path) {
+                    return match op {
+                        Intent::Read => Ok(ResolutionResult {
+                            mutations: Vec::new(),
+                            post_mutations: Vec::new(),
+                            guest_path: original_path.to_path_buf(),
+                            backing: HostBacking::Virtual(VirtualEntry::dir(false)),
+                            suppress_syscall: true,
+                            is_mount_transformed: true,
+                            file_type: None,
+                        }),
+                        Intent::Mkdir => Err(io::Error::from_raw_os_error(libc::EEXIST)),
+                        op if op.is_delete() => Err(io::Error::from_raw_os_error(libc::EBUSY)),
+                        _ => Err(io::Error::from_raw_os_error(libc::EROFS)),
+                    };
+                }
+                if sub_path == l.path() {
+                    return Err(io::Error::from_raw_os_error(
+                        if matches!(op, Intent::Create | Intent::Mkdir) {
+                            libc::EROFS
+                        } else {
+                            libc::ENOENT
+                        },
+                    ));
+                }
+                return Err(io::Error::from_raw_os_error(
+                    if matches!(op, Intent::Create | Intent::Mkdir)
+                        && original_path
+                            .parent()
+                            .is_some_and(|p| vfs.is_ancestor_of_mount(p))
+                    {
+                        libc::EROFS
+                    } else {
+                        libc::ENOENT
+                    },
+                ));
+            }
+        }
+    }
+
     // All layers *except the top upper*, top → bottom. The top upper's
     // subtree is walked with priority (`current_upper_dir`); everything else
     // — lowers, frozen (snapshotted) layers, and **non-top uppers** — is
@@ -1382,11 +1539,13 @@ pub(super) fn resolve_layer_stack(
     let mut found_lower_path_meta: Option<fs::Metadata> = None;
 
     let mut encoded_prefix = PathBuf::new();
+    let mut guest_prefix = PathBuf::new();
 
     for (i, &comp) in sub_components.iter().enumerate() {
         let is_last = i == sub_components.len() - 1;
         let host_comp = encode_overlay_name(comp);
         current_guest_path.push(comp);
+        guest_prefix.push(comp);
         let mut is_resurrection = false;
         found_lower_path_meta = None;
 
@@ -1459,6 +1618,48 @@ pub(super) fn resolve_layer_stack(
                     // A higher layer's opaque directory blocks the layers
                     // below it (frozen-upper snapshot semantics).
                     break;
+                }
+                if low.is_absent() {
+                    if low.path() == guest_prefix {
+                        if is_last && op == Intent::Mkdir {
+                            if upper.is_none() {
+                                return Err(io::Error::from_raw_os_error(libc::EROFS));
+                            }
+                            if next_upper.symlink_metadata().is_err() {
+                                ctx.post_mutations.push(PostSyscallMutation::MarkOpaque {
+                                    dir: next_upper.clone(),
+                                });
+                            }
+                            break;
+                        }
+                        if is_last && op == Intent::Create {
+                            if upper.is_none() {
+                                return Err(io::Error::from_raw_os_error(libc::EROFS));
+                            }
+                            break;
+                        }
+                        if next_upper.as_os_str().is_empty() || !is_in_upper(&next_upper, ctx) {
+                            if vfs.is_ancestor_of_mount(&current_guest_path) {
+                                if is_last {
+                                    return handle_virtual_ancestor(
+                                        vfs,
+                                        &current_guest_path,
+                                        &next_upper,
+                                        original_path,
+                                        op,
+                                        upper.is_some(),
+                                        ctx,
+                                    );
+                                }
+                                lower_blocked = true;
+                                break;
+                            }
+                            return Err(io::Error::from_raw_os_error(libc::ENOENT));
+                        }
+                        lower_blocked = true;
+                        break;
+                    }
+                    continue;
                 }
                 // A whiteout marker at this layer deletes the name here.
                 // Reads, traversals, and non-creating writes (`Intent::Write`)

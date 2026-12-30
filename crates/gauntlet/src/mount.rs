@@ -64,7 +64,11 @@ impl MountExt for Mount {
         match self {
             Mount::Identity { host, .. } => host.clone(),
             Mount::Bind { host, .. } | Mount::Shadow { host, .. } => host.clone(),
-            Mount::Overlay { layers, .. } => layers[0].path().to_owned(),
+            Mount::Overlay { layers, .. } => layers
+                .iter()
+                .find(|l| !matches!(l, OverlayLayer::Absent { .. }))
+                .map(|l| l.path().to_owned())
+                .unwrap_or_default(),
             Mount::Empty { .. } | Mount::Absent { .. } => PathBuf::new(),
         }
     }
