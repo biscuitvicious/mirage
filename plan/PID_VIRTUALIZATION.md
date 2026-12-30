@@ -41,7 +41,7 @@ Specifying `--rootfs` automatically mounts key kernel filesystems and virtual de
 #### C. Implicit Namespace Promotion
 Using `--rootfs` implicitly enables `--init`. Because the user has explicitly requested to pivot the entire process view to a custom guest distribution root, Mirage automatically activates the PID, signal, and `/proc` compatibility layers to ensure standard distribution utilities execute cleanly.
 
-> **Environment note:** once `keep_env` defaults to on (see `TODO.md`), container/jail invocation via `--rootfs`/`--init` must do the **opposite** — start with a **clean** environment (only a default `PATH`), because a container must not inherit the host's environment. The container macro should explicitly opt out (e.g. pass the clean-env flag) rather than rely on the inherit-by-default behavior.
+> **Environment note:** host env is inherited by default (see `-i` / `--clear-env` / `clear_env`). Container/jail invocation via `--rootfs`/`--init` must default to the **opposite** — `clear_env: true` (only a default `PATH` and virtual `HOSTNAME`, no host `HOME`/`TERM` or `LD_PRELOAD`), because a container must not inherit the host's environment.
 
 ## 2. Executive Summary
 

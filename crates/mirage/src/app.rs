@@ -92,9 +92,10 @@ pub struct Args {
     #[arg(short = 'p', long)]
     mkdir: bool,
 
-    /// Pass through all host environment variables to the guest
-    #[arg(long)]
-    keep_env: bool,
+    /// Start with a clean environment (only default PATH and virtual HOSTNAME)
+    /// instead of inheriting host environment variables
+    #[arg(short = 'i', long)]
+    clear_env: bool,
 
     /// Pass through specific environment variables to the guest (KEY=VALUE to
     /// set, KEY to inherit from host)
@@ -194,7 +195,7 @@ where
         mkdir: app_args.mkdir,
         cmd,
         args: cmd_and_args,
-        keep_env: app_args.keep_env,
+        clear_env: app_args.clear_env,
         env_vars: app_args.env_vars,
         stdin,
         stdout,
@@ -412,6 +413,20 @@ mod tests {
                 ],
             }]
         );
+    }
+
+    #[test]
+    fn test_cli_clear_env_flag() {
+        let default_args = Args::parse_from(["mirage", "--", "/bin/true"]);
+        assert!(!default_args.clear_env);
+
+        let long_args = Args::parse_from(["mirage", "--clear-env", "--", "/bin/true"]);
+        assert!(long_args.clear_env);
+
+        let short_args = Args::parse_from(["mirage", "-i", "--", "/bin/true"]);
+        assert!(short_args.clear_env);
+
+        assert!(Args::try_parse_from(["mirage", "--keep-env", "--", "/bin/true"]).is_err());
     }
 
     #[test]

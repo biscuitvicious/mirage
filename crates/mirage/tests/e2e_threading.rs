@@ -115,7 +115,7 @@ fn test_threading_stress(#[case] gauntlet: Gauntlet) -> Result<()> {
     assert_eq!(result.capture.stderr.content(), OutputContent::Empty);
 
     let mut lines = result.capture.stdout.read_lines_ok().collect::<Vec<_>>();
-    lines.sort_by_key(|l| l.split(':').next().unwrap().to_string());
+    lines.sort();
 
     // Extract ino and mode from actual output (umask differs per platform)
     let last_line = lines.iter().next_back().unwrap();

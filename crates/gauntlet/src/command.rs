@@ -49,6 +49,7 @@ pub struct Command {
     mirage_cmd_path: PathBuf,
     execution: Execution,
     seccomp: bool,
+    clear_env: bool,
     gauntlet_mounts: Vec<Mount>,
     gauntlet_envs: HashMap<OsString, OsString>,
     gauntlet_workdir: Option<OsString>,
@@ -105,6 +106,7 @@ impl Command {
             mirage_cmd_path: gauntlet.env.mirage_cmd_path.clone(),
             execution: gauntlet.execution,
             seccomp: gauntlet.seccomp,
+            clear_env: gauntlet.clear_env,
             gauntlet_mounts: gauntlet.mounts.clone(),
             gauntlet_envs: gauntlet.envs.clone(),
             gauntlet_workdir: gauntlet.workdir.clone(),
@@ -235,6 +237,12 @@ impl Command {
 
     pub fn mounts(mut self, mounts: Vec<Mount>) -> Self {
         self.mounts.extend(mounts);
+        self
+    }
+
+    /// Start the guest with a clean environment (`--clear-env`).
+    pub fn clear_env(mut self, clear: bool) -> Self {
+        self.clear_env = clear;
         self
     }
 
@@ -539,6 +547,7 @@ impl Command {
         let mut mirage = mirage::Mirage::new()
             .mounts(merged_mounts)
             .seccomp(self.seccomp)
+            .clear_env(self.clear_env)
             .stdin(self.stdin.unwrap_or(Stdio::Inherit))
             .stdout(self.stdout.unwrap_or(Stdio::Piped))
             .stderr(self.stderr.unwrap_or(Stdio::Piped));
@@ -654,6 +663,7 @@ impl Command {
                 let mut mirage = mirage::Mirage::new()
                     .mounts(merged_mounts.clone())
                     .seccomp(self.seccomp)
+                    .clear_env(self.clear_env)
                     .stdout_fd(stdout_raw_fd)
                     .stderr_fd(stderr_raw_fd);
                 if let Some(fd) = stdin_raw_fd {
@@ -675,6 +685,9 @@ impl Command {
                     mirage = mirage.domainname(domainname.clone());
                 }
                 for (k, v) in &env_vars {
+                    if self.clear_env && k == "PATH" {
+                        continue;
+                    }
                     let mut assignment = k.clone();
                     assignment.push("=");
                     assignment.push(v);
@@ -813,6 +826,10 @@ impl Command {
             args.push(OsStr::new("--no-seccomp").to_os_string());
         }
 
+        if self.clear_env {
+            args.push(OsStr::new("--clear-env").to_os_string());
+        }
+
         // `--` prevents mirage from consuming short flags meant for the
         // traced command (clap's `last = true` requires `--` before
         // the command-and-args positional).
@@ -830,7 +847,8 @@ impl Command {
                     && (k == RUST_LOG
                         || k == MIRAGE_LOG_FILE
                         || k == RUST_BACKTRACE
-                        || k == MIRAGE_SECCOMP)
+                        || k == MIRAGE_SECCOMP
+                        || k == "PATH")
             })
             .map(|(k, v)| (OsString::from(k), OsString::from(v)))
             .collect::<HashMap<_, _>>();

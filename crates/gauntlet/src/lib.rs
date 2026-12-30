@@ -441,6 +441,7 @@ pub struct Gauntlet {
     pub workdir: Option<OsString>,
     pub execution: Execution,
     pub seccomp: bool,
+    pub clear_env: bool,
 }
 
 pub struct Runner {
@@ -451,6 +452,7 @@ pub struct Runner {
     pub workdir: Option<OsString>,
     pub execution: Execution,
     pub seccomp: bool,
+    pub clear_env: bool,
 }
 
 impl Gauntlet {
@@ -472,6 +474,7 @@ impl Gauntlet {
             workdir: None,
             execution: Execution::default(),
             seccomp: true,
+            clear_env: false,
         }
     }
 
@@ -508,7 +511,15 @@ impl Gauntlet {
             workdir: self.workdir.clone(),
             execution: self.execution,
             seccomp: self.seccomp,
+            clear_env: self.clear_env,
         }
+    }
+
+    /// Start guest commands with a clean environment (`--clear-env`).
+    pub fn clear_env(&self, clear: bool) -> Self {
+        let mut g = self.clone_with(self.mounts.clone());
+        g.clear_env = clear;
+        g
     }
 
     pub fn bpf_off(&self) -> Self {
@@ -660,6 +671,9 @@ impl Gauntlet {
             mode: Some(AccessMode::ReadOnly),
         });
         let mut g = self.clone_with(mounts);
+        // Alpine rootfs containers must not inherit host PATH/LD_PRELOAD
+        // (especially on Android/Termux).
+        g.clear_env = true;
         g.mounts = g.add_root_jail_system_mounts();
         g
     }
@@ -692,6 +706,7 @@ impl Gauntlet {
         });
 
         let mut g = self.clone_with(mounts);
+        g.clear_env = true;
         g.config_alpine(&alpine_root_dir)
             .expect("Should configure Alpine");
         g.mounts = g.add_root_jail_system_mounts();
@@ -735,6 +750,7 @@ impl Gauntlet {
         });
 
         let mut g = self.clone_with(mounts);
+        g.clear_env = true;
         g.config_alpine(&alpine_upper_dir)
             .expect("Should configure Alpine");
         g.mounts = g.add_root_jail_system_mounts();
@@ -939,6 +955,7 @@ impl Gauntlet {
             workdir: self.workdir.clone(),
             execution: self.execution,
             seccomp: self.seccomp,
+            clear_env: self.clear_env,
         }
     }
 

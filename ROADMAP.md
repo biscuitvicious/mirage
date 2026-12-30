@@ -14,8 +14,6 @@ This document outlines the remaining prioritized stages of Mirage's development.
     *   Support remounting a prior upper layer (preserving `.wh.<name>` and `.wh..wh..opq` markers) as a read-only lower layer under a fresh upper layer, with unit and E2E tests.
 *   **Persistent Mount Ownership Metadata**
     *   Persist virtual `uid`/`gid` and `S_ISUID`/`S_ISGID` bits across invocations (building on `plan/done/KERNEL_FIDELITY.md` Step 21's in-memory metadata table).
-*   **Default `keep_env` to `true`**
-    *   Flip `BootstrapOptions.keep_env` default to `true` with a `--clean-env` opt-out (container `--rootfs`/`--init` mode remains clean by default).
 
 ---
 

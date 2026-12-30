@@ -208,7 +208,7 @@ pub struct BootstrapOptions {
     pub mkdir: bool,
     pub cmd: OsString,
     pub args: Vec<OsString>,
-    pub keep_env: bool,
+    pub clear_env: bool,
     pub env_vars: Vec<OsString>,
     pub stdin: Stdio,
     pub stdout: Stdio,
@@ -240,7 +240,7 @@ impl Default for BootstrapOptions {
             mkdir: false,
             cmd: OsString::new(),
             args: Vec::new(),
-            keep_env: false,
+            clear_env: false,
             env_vars: Vec::new(),
             stdin: Stdio::Inherit,
             stdout: Stdio::Inherit,
@@ -282,7 +282,7 @@ pub struct Mirage {
     mounts: Vec<Mount>,
     work_dir: Option<OsString>,
     mkdir: bool,
-    keep_env: bool,
+    clear_env: bool,
     /// Per-instance entrypoint registry (names registered via
     /// [`Self::register`]). Host-side bookkeeping/fail-fast; the child's
     /// fresh exec finds the entry code in its own linker section. `Arc` so
@@ -306,7 +306,7 @@ impl Mirage {
             mounts: Vec::new(),
             work_dir: None,
             mkdir: false,
-            keep_env: false,
+            clear_env: false,
             registry: Arc::new(Mutex::new(HashSet::new())),
             env_vars: Vec::new(),
             stdin: Stdio::Inherit,
@@ -333,9 +333,10 @@ impl Mirage {
         self
     }
 
-    /// Pass through all host environment variables to the guest.
-    pub fn keep_env(mut self, keep: bool) -> Self {
-        self.keep_env = keep;
+    /// Start the guest with a clean environment (only default `PATH` and
+    /// virtual `HOSTNAME`) instead of inheriting host environment variables.
+    pub fn clear_env(mut self, clear: bool) -> Self {
+        self.clear_env = clear;
         self
     }
 
@@ -803,7 +804,7 @@ impl Mirage {
             mkdir: self.mkdir,
             cmd,
             args,
-            keep_env: self.keep_env,
+            clear_env: self.clear_env,
             env_vars: self.env_vars,
             stdin: self.stdin,
             stdout: self.stdout,
@@ -1327,7 +1328,7 @@ impl Bootstrap {
             mkdir,
             cmd,
             args,
-            keep_env,
+            clear_env,
             env_vars,
             stdin,
             stdout,
@@ -1343,7 +1344,7 @@ impl Bootstrap {
         let (cmd, argv, envp) = Self::build_execv_arguments(
             cmd,
             args,
-            keep_env,
+            clear_env,
             env_vars,
             host_env,
             &identity.hostname,
@@ -1526,12 +1527,12 @@ impl Bootstrap {
     /// Build the guest's `argv`/`envp`.
     ///
     /// `hostname` is the virtual host name: it always seeds `$HOSTNAME` (never
-    /// the host's value, and `--keep-env` included), so the environment agrees
-    /// with `uname -n`.
+    /// the host's value, even when inheriting the host environment), so the
+    /// environment agrees with `uname -n`.
     fn build_execv_arguments(
         cmd: OsString,
         args: Vec<OsString>,
-        keep_env: bool,
+        clear_env: bool,
         env_vars: Vec<OsString>,
         host_env: HashMap<OsString, OsString>,
         hostname: &OsStr,
@@ -1545,30 +1546,20 @@ impl Bootstrap {
         full_argv.push(cmd.clone());
         full_argv.extend(args);
 
-        let mut env_map: HashMap<OsString, OsString> = if keep_env {
-            host_env.clone()
-        } else {
-            let mut defaults = HashMap::with_capacity(16);
+        let mut env_map: HashMap<OsString, OsString> = if clear_env {
+            let mut defaults = HashMap::with_capacity(8);
             defaults.insert(
                 OsStr::new("PATH").to_os_string(),
                 OsStr::new("/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin")
                     .to_os_string(),
             );
-            for (key, fallback) in [
-                (OsStr::new("HOME"), OsStr::new("/root")),
-                (OsStr::new("TERM"), OsStr::new("xterm")),
-            ] {
-                let value = host_env
-                    .get(key)
-                    .cloned()
-                    .unwrap_or_else(|| fallback.to_os_string());
-                defaults.insert(key.to_os_string(), value);
-            }
             defaults
+        } else {
+            host_env.clone()
         };
 
         // `$HOSTNAME` is the virtual host name, never the host's: it must
-        // agree with `uname -n`, and `--keep-env` must not leak the host name.
+        // agree with `uname -n`, even when inheriting the host environment.
         // An explicit `-e HOSTNAME=...` below still wins.
         env_map.insert(
             OsStr::new("HOSTNAME").to_os_string(),
@@ -2365,10 +2356,10 @@ impl BootstrapInit {
 }
 
 /// Bootstrap an in-guest closure (Phase 10): the child runs the registered
-/// entry instead of exec'ing a guest binary. Honors `opts.keep_env` and
+/// entry instead of exec'ing a guest binary. Honors `opts.clear_env` and
 /// `opts.env_vars` (matching `Bootstrap::new`), while preserving host
-/// `LD_LIBRARY_PATH` by default so dynamically linked embedders locate their
-/// shared libraries on re-exec.
+/// `LD_LIBRARY_PATH` when `clear_env` is set so dynamically linked embedders
+/// locate their shared libraries on re-exec.
 impl Bootstrap {
     pub(crate) fn new_closure(opts: BootstrapOptions, closure: ClosureSpec) -> Result<Bootstrap> {
         let BootstrapOptions {
@@ -2378,7 +2369,7 @@ impl Bootstrap {
             host_env,
             work_dir,
             mkdir,
-            keep_env,
+            clear_env,
             env_vars,
             stdin,
             stdout,
@@ -2406,14 +2397,14 @@ impl Bootstrap {
         let argv = vec![host_cmd.clone()];
 
         let mut closure_env_vars = Vec::with_capacity(env_vars.len() + 1);
-        if !keep_env && host_env.contains_key(OsStr::new("LD_LIBRARY_PATH")) {
+        if clear_env && host_env.contains_key(OsStr::new("LD_LIBRARY_PATH")) {
             closure_env_vars.push(OsString::from("LD_LIBRARY_PATH"));
         }
         closure_env_vars.extend(env_vars);
         let (_, _, envp) = Self::build_execv_arguments(
             host_cmd.clone(),
             Vec::new(),
-            keep_env,
+            clear_env,
             closure_env_vars,
             host_env,
             &identity.hostname,

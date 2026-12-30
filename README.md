@@ -203,7 +203,8 @@ Arguments:
 Options:
   -m, --mount <MOUNT_SPEC>  Mount specification (see "Mount Syntax" below)
   -p, --mkdir               Create host mount directories if they don't exist
-      --keep-env            Pass through all host environment variables
+  -i, --clear-env           Start with a clean environment (only default PATH
+                            and virtual HOSTNAME)
   -e, --env <KEY[=VALUE]>   Pass through/set specific environment variables
   -q, --quiet               Suppress output
       --no-seccomp          Disable seccomp-bpf syscall filtering (intercept all
@@ -269,8 +270,8 @@ mirage -m ./data:/data:ro -w /data -- ls -la
 # Overlay: lower (RO) + upper (RW) with CoW
 mirage -m /work:/lower:lo,/upper:up:/work/.workdir:wk -- /bin/ash
 
-# Pass through host environment, set a custom variable
-mirage --keep-env -e MY_VAR=hello -m ./root:/ -- /bin/ash
+# Start with a clean environment and set a custom variable
+mirage -i -e MY_VAR=hello -m ./root:/ -- /bin/ash
 
 # Run with a different virtual identity
 mirage --uid 1000 --gid 1000 -m ./root:/ -- id
