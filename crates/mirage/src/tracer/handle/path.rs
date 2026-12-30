@@ -391,7 +391,7 @@ fn handle_empty_path_at(
             if raw_fd == libc::AT_FDCWD {
                 let cwd = thread.env.cwd();
                 let vfs = thread.vfs.lock();
-                if vfs.is_path_mount_point(&cwd) || vfs.is_ancestor_of_mount(&cwd) {
+                if vfs.is_protected_mount_point(&cwd) || vfs.is_ancestor_of_mount(&cwd) {
                     drop(vfs);
                     super::suppress(thread, syscall, Err(Errno::EBUSY))?;
                 } else if vfs.is_read_only(&cwd, &cwd).unwrap_or(false) {
@@ -745,7 +745,7 @@ fn auto_resolve_path_arg(
                 vfs.resolve(&guest_path_input, Intent::Read, Links::Stop, &resolve_base)
                     .ok()
                     .filter(|r| {
-                        vfs.is_path_mount_point(&r.guest_path)
+                        vfs.is_protected_mount_point(&r.guest_path)
                             || vfs.is_ancestor_of_mount(&r.guest_path)
                     })
                     .map(|r| r.guest_path)

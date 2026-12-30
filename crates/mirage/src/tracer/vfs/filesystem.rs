@@ -281,6 +281,37 @@ pub trait Filesystem: fmt::Debug + Send + Sync {
     fn needs_virtual_rmdir(&self, _host_path: &Path) -> bool {
         false
     }
+
+    // ── Mount presence & root-unlink hooks ───────────────────────────────
+
+    /// Returns `true` if this mount point currently exists as a visible node
+    /// in the guest view. Returning `false` hides the entry from parent
+    /// `readdir`, suppresses virtual ancestor synthesis above it, updates
+    /// parent `merged_dir_nlink`, and avoids `EBUSY` existence leaks.
+    ///
+    /// Default: `true`.
+    fn is_present(&self) -> bool {
+        true
+    }
+
+    /// Returns `true` if `is_present()` can change dynamically at runtime
+    /// without pushing/removing mounts (e.g. disk-backed `:shadow` binds).
+    /// Dynamic-presence mounts are excluded from the static `ancestors` cache
+    /// and checked live in `is_ancestor_of_mount`.
+    ///
+    /// Default: `false`.
+    fn has_dynamic_presence(&self) -> bool {
+        false
+    }
+
+    /// Returns `true` if guest `unlink`/`rmdir` at the exact mount point is
+    /// permitted instead of returning `EBUSY` (e.g. `:shadow` binds whose
+    /// host target can be deleted back to absent).
+    ///
+    /// Default: `false`.
+    fn allows_root_unlink(&self) -> bool {
+        false
+    }
 }
 
 impl Clone for Box<dyn Filesystem> {

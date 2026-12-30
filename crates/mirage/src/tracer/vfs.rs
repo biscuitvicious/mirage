@@ -657,7 +657,11 @@ impl VFS {
         let is_overlay = self
             .find_mount(&norm)
             .is_some_and(|m| m.has_merged_layers());
-        if !is_ancestor && !is_overlay {
+        let has_hidden_child = self
+            .mount_stack
+            .active_filesystems()
+            .any(|fs| !fs.is_present() && fs.mount_point().parent() == Some(norm.as_path()));
+        if !is_ancestor && !is_overlay && !has_hidden_child {
             return None;
         }
         let entries = self.readdir(&norm, cwd).ok()?;

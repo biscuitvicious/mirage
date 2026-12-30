@@ -234,6 +234,10 @@ impl VFS {
                 let is_direct_mount = child_guest == m.mount_point();
 
                 if is_direct_mount {
+                    if !m.is_present() {
+                        entries.remove(&name);
+                        continue;
+                    }
                     // Direct child mount (directory OR file/FIFO/socket bind):
                     // always override any shadowed host entry with the mount's
                     // real `d_type` and `d_ino`.
@@ -274,7 +278,7 @@ impl VFS {
                             guest_ino,
                         },
                     );
-                } else if !entries.contains_key(&name) {
+                } else if m.is_present() && !entries.contains_key(&name) {
                     let guest_ino = self.dir_inode(&child_guest, cwd);
                     entries.insert(
                         name.clone(),

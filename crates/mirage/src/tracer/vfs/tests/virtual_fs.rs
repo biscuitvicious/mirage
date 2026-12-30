@@ -447,3 +447,223 @@ fn test_virtual_symlink_and_file_resolution_rules() {
     assert_eq!(res_dir.guest_path, Path::new("/mock/dir"));
     assert!(res_dir.virtual_entry().unwrap().is_dir());
 }
+
+/// Minimal filesystem exercising `is_present`, `has_dynamic_presence`, and
+/// `allows_root_unlink`.
+#[derive(Clone, Debug)]
+struct MockPresenceFs {
+    mount_point: PathBuf,
+    present: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    allow_unlink: bool,
+    dynamic: bool,
+}
+
+impl Filesystem for MockPresenceFs {
+    fn clone_box(&self) -> Box<dyn Filesystem> {
+        Box::new(self.clone())
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+
+    fn origin(&self) -> Option<&Mount> {
+        None
+    }
+
+    fn try_unmap_host_path(&self, _host_path: &Path) -> Option<PathBuf> {
+        None
+    }
+
+    fn mount_point(&self) -> &Path {
+        &self.mount_point
+    }
+
+    fn has_writable_layer(&self) -> bool {
+        false
+    }
+
+    fn set_mode(&mut self, _mode: AccessMode) {}
+
+    fn mode(&self) -> AccessMode {
+        AccessMode::ReadOnly
+    }
+
+    fn to_os_string(&self) -> OsString {
+        OsString::from(format!("{}:presence", self.mount_point.display()))
+    }
+
+    fn prepare(&mut self, _host_cwd: &Path, _mkdir: bool) -> io::Result<()> {
+        Ok(())
+    }
+
+    fn resolve(
+        &self,
+        _vfs: &VFS,
+        _guest_path: &Path,
+        _mount_point: &Path,
+        _sub_path: &Path,
+        original_path: &Path,
+        _op: Intent,
+        _ctx: &mut ResolveContext,
+    ) -> io::Result<ResolutionResult> {
+        if !self.is_present() {
+            return Err(io::Error::from_raw_os_error(libc::ENOENT));
+        }
+        Ok(ResolutionResult {
+            guest_path: original_path.to_path_buf(),
+            backing: HostBacking::Virtual(VirtualEntry::dir(false)),
+            suppress_syscall: true,
+            is_mount_transformed: true,
+            file_type: None,
+            mutations: Vec::new(),
+            post_mutations: Vec::new(),
+        })
+    }
+
+    fn writable_host_for(&self, _sub_path: &Path) -> Option<PathBuf> {
+        None
+    }
+
+    fn is_present(&self) -> bool {
+        self.present.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn has_dynamic_presence(&self) -> bool {
+        self.dynamic
+    }
+
+    fn allows_root_unlink(&self) -> bool {
+        self.allow_unlink
+    }
+}
+
+#[test]
+fn test_filesystem_presence_hooks_and_root_detachment() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    let mk = |mp: &str, present: bool, allow_unlink: bool, dynamic: bool| {
+        let flag = Arc::new(AtomicBool::new(present));
+        let fs = MockPresenceFs {
+            mount_point: PathBuf::from(mp),
+            present: flag.clone(),
+            allow_unlink,
+            dynamic,
+        };
+        (fs, flag)
+    };
+
+    // 1. Non-present mount at "/" alone: not a mount point, not protected, not ancestor.
+    let mut vfs = VFS::default();
+    let (root_hide, _) = mk("/", false, false, false);
+    vfs.mount_stack
+        .push_last(Box::new(root_hide) as Box<dyn Filesystem>);
+    assert!(!vfs.is_path_mount_point(Path::new("/")));
+    assert!(!vfs.is_protected_mount_point(Path::new("/")));
+    assert!(!vfs.is_ancestor_of_mount(Path::new("/")));
+
+    // 2. Push a present mount /app above non-present /: "/" becomes an ancestor, still not a mount point.
+    let (app, _) = mk("/app", true, false, false);
+    vfs.mount_stack
+        .push_last(Box::new(app) as Box<dyn Filesystem>);
+    assert!(vfs.is_ancestor_of_mount(Path::new("/")));
+    assert!(!vfs.is_path_mount_point(Path::new("/")));
+    assert!(vfs.is_path_mount_point(Path::new("/app")));
+    assert!(vfs.is_protected_mount_point(Path::new("/app")));
+
+    // 3. Non-present mount at /deep/missing/node does NOT synthesize ancestors or appear in readdir.
+    let (deep_hide, _) = mk("/deep/missing/node", false, false, false);
+    vfs.mount_stack
+        .push_last(Box::new(deep_hide) as Box<dyn Filesystem>);
+    assert!(!vfs.is_ancestor_of_mount(Path::new("/deep")));
+    assert!(!vfs.is_ancestor_of_mount(Path::new("/deep/missing")));
+
+    // 4. Non-present mount /parent/secret over real host dir /parent/{secret, keep}.
+    let tmp = TempDir::new().unwrap();
+    let parent_host = tmp.path().join("parent");
+    std::fs::create_dir_all(parent_host.join("secret")).unwrap();
+    std::fs::create_dir_all(parent_host.join("keep")).unwrap();
+    vfs.add_mount(
+        PathBuf::from("/parent"),
+        parent_host.clone(),
+        AccessMode::ReadWrite,
+    );
+    let (secret_hide, _) = mk("/parent/secret", false, false, false);
+    vfs.mount_stack
+        .push_last(Box::new(secret_hide) as Box<dyn Filesystem>);
+    let names: Vec<_> = vfs
+        .readdir("/parent", "/")
+        .unwrap()
+        .into_iter()
+        .map(|e| e.name.to_string_lossy().into_owned())
+        .collect();
+    assert!(!names.contains(&"secret".to_string()));
+    assert!(names.contains(&"keep".to_string()));
+    // nlink = 3 (`.` + `..` + `keep`, excluding hidden `secret/`).
+    assert_eq!(
+        vfs.merged_dir_nlink(Path::new("/parent"), Path::new("/")),
+        Some(3)
+    );
+
+    // rmdir_virtual and rename_with_flags on non-present mount return ENOENT (never EBUSY).
+    let rmdir_err = vfs
+        .rmdir_virtual(Path::new("/"), Path::new("/parent/secret"))
+        .unwrap_err();
+    assert_eq!(rmdir_err.raw_os_error(), Some(libc::ENOENT));
+    let rename_err = vfs
+        .rename_with_flags(
+            Path::new("/"),
+            Path::new("/parent/secret"),
+            Path::new("/parent/other"),
+            0,
+        )
+        .unwrap_err();
+    assert_eq!(rename_err.raw_os_error(), Some(libc::ENOENT));
+
+    // Present protected mount /app still returns EBUSY on rmdir_virtual and rename_with_flags.
+    let busy_rmdir = vfs
+        .rmdir_virtual(Path::new("/"), Path::new("/app"))
+        .unwrap_err();
+    assert_eq!(busy_rmdir.raw_os_error(), Some(libc::EBUSY));
+    let busy_rename = vfs
+        .rename_with_flags(Path::new("/"), Path::new("/app"), Path::new("/app2"), 0)
+        .unwrap_err();
+    assert_eq!(busy_rename.raw_os_error(), Some(libc::EBUSY));
+
+    // 5. Punch-through present descendant /parent/secret/ok above non-present /parent/secret.
+    let (punch, _) = mk("/parent/secret/ok", true, false, false);
+    vfs.mount_stack
+        .push_last(Box::new(punch) as Box<dyn Filesystem>);
+    assert!(vfs.is_ancestor_of_mount(Path::new("/parent/secret")));
+    let names_after_punch: Vec<_> = vfs
+        .readdir("/parent", "/")
+        .unwrap()
+        .into_iter()
+        .map(|e| e.name.to_string_lossy().into_owned())
+        .collect();
+    assert!(names_after_punch.contains(&"secret".to_string()));
+
+    // 6. Dynamic-presence mount flipping false -> true -> false.
+    let (dyn_fs, dyn_flag) = mk("/dyn/slot", false, true, true);
+    vfs.mount_stack
+        .push_last(Box::new(dyn_fs) as Box<dyn Filesystem>);
+    assert!(!vfs.is_path_mount_point(Path::new("/dyn/slot")));
+    assert!(!vfs.is_protected_mount_point(Path::new("/dyn/slot")));
+    assert!(!vfs.is_ancestor_of_mount(Path::new("/dyn")));
+
+    dyn_flag.store(true, Ordering::SeqCst);
+    assert!(vfs.is_path_mount_point(Path::new("/dyn/slot")));
+    assert!(!vfs.is_protected_mount_point(Path::new("/dyn/slot")));
+    assert!(vfs.is_ancestor_of_mount(Path::new("/dyn")));
+
+    dyn_flag.store(false, Ordering::SeqCst);
+    assert!(!vfs.is_path_mount_point(Path::new("/dyn/slot")));
+    assert!(!vfs.is_ancestor_of_mount(Path::new("/dyn")));
+}

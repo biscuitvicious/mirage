@@ -37,7 +37,7 @@ vfs/
 | `OverlayLayer` | `mount.rs` | Individual layer in an `Overlay` mount (`Lower` = read-only, `Upper` = read-write). |
 | `AccessMode` | `mount.rs` | Explicit read/write permissions (`ReadOnly`, `ReadWrite`). Stored as `Option<AccessMode>` in `Mount` (`None` = default `ReadWrite`). |
 | `ResolvedLayer` | `mount.rs` | Zero-copy view of a single resolved layer (guest prefix, host prefix, mode, work dir, anchors). |
-| `Filesystem` | `filesystem.rs` | Trait for mountable filesystem backends. Exposes `mount_point`, `origin`, `has_writable_layer`, `resolve`, `to_os_string`, `prepare`, semantic layer queries (`has_merged_layers`, `is_lower_layer_host`, `needs_virtual_rmdir`), plus optional virtual emulation hooks (`virtual_stat`, `virtual_readdir`, `virtual_readlink`, `virtual_open_content`, all defaulting to `None`). |
+| `Filesystem` | `filesystem.rs` | Trait for mountable filesystem backends. Exposes `mount_point`, `origin`, `has_writable_layer`, `resolve`, `to_os_string`, `prepare`, semantic layer queries (`has_merged_layers`, `is_lower_layer_host`, `needs_virtual_rmdir`), presence/root-unlink hooks (`is_present`, `has_dynamic_presence`, `allows_root_unlink`), plus optional virtual emulation hooks (`virtual_stat`, `virtual_readdir`, `virtual_readlink`, `virtual_open_content`, all defaulting to `None`). |
 | `IdentityFilesystem` | `filesystem.rs` | Wraps a `Mount::Identity` origin. Host path == guest path. |
 | `BindFilesystem` | `filesystem.rs` | Wraps a `Mount::Bind` origin. Maps guest prefix to a different host prefix. |
 | `OverlayFilesystem` | `filesystem.rs` | Wraps a `Mount::Overlay` origin. Multi-layer CoW stack using `OverlayLayerKind` natively. |

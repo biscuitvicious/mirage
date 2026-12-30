@@ -790,11 +790,13 @@ impl MountStack {
             .map(|(_, fs)| fs)
     }
 
-    /// Rebuild the ancestor cache from all active (unshadowed) mount points.
+    /// Rebuild the ancestor cache from all active (unshadowed), statically
+    /// present mount points. Dynamic-presence mounts are checked live in
+    /// `VFS::is_ancestor_of_mount` so `ancestors` never goes stale.
     fn rebuild_ancestors(&mut self) {
         let mut ancestors = HashSet::new();
         for (idx, fs) in self.filesystems.iter().enumerate() {
-            if !self.is_mount_shadowed(idx) {
+            if !self.is_mount_shadowed(idx) && !fs.has_dynamic_presence() && fs.is_present() {
                 insert_ancestors(&mut ancestors, fs.mount_point());
             }
         }
@@ -1059,34 +1061,50 @@ impl VFS {
         }
     }
 
-    /// Check if a guest path IS an active mount point (exact match).
+    /// Check if a guest path IS an active, currently present mount point
+    /// (exact match). Non-present mounts (e.g. `:absent` or an unmaterialized
+    /// `:shadow` bind) return `false`.
     pub fn is_path_mount_point(&self, guest_path: &Path) -> bool {
         self.find_mount(guest_path)
-            .map(|m| m.mount_point() == guest_path)
-            .unwrap_or(false)
+            .is_some_and(|m| m.mount_point() == guest_path && m.is_present())
     }
 
-    /// Checks if a path is an ancestor of any mount point (regardless of
-    /// whether the path exists). This is used to block operations like
+    /// Returns `true` if `guest_path` is an active, present mount point that
+    /// rejects deletion/rename/mount-root metadata mutation with `EBUSY`.
+    pub fn is_protected_mount_point(&self, guest_path: &Path) -> bool {
+        self.find_mount(guest_path).is_some_and(|m| {
+            m.mount_point() == guest_path && m.is_present() && !m.allows_root_unlink()
+        })
+    }
+
+    /// Checks if a path is an ancestor of any present mount point (regardless
+    /// of whether the path exists). This is used to block operations like
     /// rmdir/rename on mount ancestors, matching Linux EBUSY semantics.
     ///
     /// Note: Root ("/") is handled specially - it returns true explicitly
     /// rather than being stored in the mount_ancestors set, since we don't
     /// add root to avoid polluting the cache.
     pub fn is_ancestor_of_mount(&self, guest_path: &Path) -> bool {
-        // Root "/" is only a virtual ancestor if there are active mounts defined.
-        // For transparent passthrough (no mounts), "/" should pass through to host.
+        // Root "/" is only a virtual ancestor if there is at least one active,
+        // present mount strictly below "/". A non-present mount at "/" alone
+        // (e.g. `/:absent`) must not treat "/" as an ancestor of itself.
         if guest_path == Path::new("/") {
-            return self.mount_stack.active_filesystems().next().is_some();
+            return self
+                .mount_stack
+                .active_filesystems()
+                .any(|fs| fs.is_present() && fs.mount_point() != Path::new("/"));
         }
 
         // A path is only a proper ancestor of a mount if it's strictly shorter
-        // than an active (unshadowed) mount point.
+        // than an active (unshadowed), present mount point.
         if self.mount_stack.ancestors.contains(guest_path) {
             return true;
         }
 
         for fs in self.mount_stack.active_filesystems() {
+            if !fs.is_present() {
+                continue;
+            }
             let mp = fs.mount_point();
             if mp.starts_with(guest_path)
                 && mp.components().count() > guest_path.components().count()

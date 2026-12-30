@@ -501,7 +501,7 @@ impl VFS {
         let source_canonical = source_res.guest_path.clone();
 
         if source_res.is_virtual()
-            || self.is_path_mount_point(&source_canonical)
+            || self.is_protected_mount_point(&source_canonical)
             || self.is_ancestor_of_mount(&source_canonical)
         {
             return Err(io::Error::from_raw_os_error(libc::EBUSY));
@@ -518,7 +518,7 @@ impl VFS {
 
         // 3. Resolve target parent & canonical path without mutating disk.
         let target_canonical = self.resolve_canonical_parent_child(&dst_lookup, cwd)?;
-        if self.is_path_mount_point(&target_canonical)
+        if self.is_protected_mount_point(&target_canonical)
             || self.is_ancestor_of_mount(&target_canonical)
         {
             return Err(io::Error::from_raw_os_error(libc::EBUSY));
@@ -924,7 +924,8 @@ impl VFS {
         let read_res = self.resolve(guest_path, Intent::Read, Links::Stop, cwd)?;
         let canonical_guest = read_res.guest_path.clone();
 
-        if self.is_path_mount_point(&canonical_guest) || self.is_ancestor_of_mount(&canonical_guest)
+        if self.is_protected_mount_point(&canonical_guest)
+            || self.is_ancestor_of_mount(&canonical_guest)
         {
             debug!(
                 ?canonical_guest,

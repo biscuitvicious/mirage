@@ -405,7 +405,7 @@ pub(super) fn enforce_fd_write_policy(
         let cwd = thread.env.cwd();
         let is_dir_mount_point = {
             let vfs = thread.vfs.lock();
-            vfs.is_path_mount_point(path) && vfs.is_dir_path(path, &cwd)
+            vfs.is_protected_mount_point(path) && vfs.is_dir_path(path, &cwd)
         };
         if is_dir_mount_point {
             debug!(

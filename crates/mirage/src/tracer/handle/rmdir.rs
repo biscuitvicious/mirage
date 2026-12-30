@@ -106,7 +106,7 @@ pub fn handle_rmdir(
 
     let is_busy = {
         let vfs = thread.vfs.lock();
-        vfs.is_path_mount_point(&resolved.guest_path)
+        vfs.is_protected_mount_point(&resolved.guest_path)
             || vfs.is_ancestor_of_mount(&resolved.guest_path)
     };
     if is_busy {
