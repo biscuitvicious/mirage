@@ -327,6 +327,30 @@ mod tests {
     }
 
     #[test]
+    fn test_cli_mount_value_parser_absent() {
+        let args = Args::parse_from([
+            "mirage",
+            "-m",
+            "/:absent",
+            "-m",
+            "/secret:absent",
+            "--",
+            "/bin/sh",
+        ]);
+        assert_eq!(
+            args.mount,
+            vec![
+                Mount::Absent {
+                    mount_point: PathBuf::from("/"),
+                },
+                Mount::Absent {
+                    mount_point: PathBuf::from("/secret"),
+                },
+            ]
+        );
+    }
+
+    #[test]
     fn test_cli_hostname_defaults() {
         let args = Args::parse_from(["mirage", "--", "/bin/true"]);
         assert_eq!(args.hostname, None);

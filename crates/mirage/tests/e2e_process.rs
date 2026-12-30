@@ -11479,6 +11479,348 @@ fn test_empty_mount_pure_virtual_truth_table() -> Result<()> {
     Ok(())
 }
 
+/// Pure virtual `Mount::Absent` (`-m /path:absent`, including `/:absent`)
+/// Living Truth Table E2E test:
+/// - Subtest A: hiding a file and directory inside a RW bind mount, verifying
+///   `ENOENT` (never `EBUSY`) on reads/sub-paths/deletes, `EROFS` on exact-path
+///   create, `readdir` omission, accurate parent `st_nlink`, punch-through
+///   descendant mount activation, and untouched host files.
+/// - Subtest B: complete root detachment via `-m /:absent` with explicit child
+///   mounts stacked on top and `--workdir /`.
+/// - Subtest C: `--workdir /absent` fails with `ENOENT`.
+#[test]
+fn test_absent_mount_truth_table_and_root_detachment() -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+
+    let tmp = tempfile::tempdir()?;
+    let parent_host = tmp.path().join("parent");
+    let ok_host = tmp.path().join("ok_host");
+    fs::create_dir_all(parent_host.join("keep_dir"))?;
+    fs::create_dir_all(parent_host.join("hidden_dir"))?;
+    fs::create_dir_all(parent_host.join("punch"))?;
+    fs::create_dir_all(&ok_host)?;
+    fs::write(parent_host.join("visible.txt"), b"ok")?;
+    fs::write(parent_host.join("hidden_file.txt"), b"secret")?;
+    fs::write(parent_host.join("hidden_dir/inside.txt"), b"secret_dir")?;
+    fs::write(parent_host.join("punch/hidden_sibling.txt"), b"nope")?;
+    fs::write(ok_host.join("hello.txt"), b"punch_ok")?;
+
+    // Subtest A: hide file + dir + punch-through dir inside RW bind mount.
+    let mirage_a = mirage::Mirage::new()
+        .mount(mirage::Mount::Bind {
+            mount_point: std::path::PathBuf::from("/parent"),
+            host: parent_host.clone(),
+            mode: Some(AccessMode::ReadWrite),
+        })
+        .mount(mirage::Mount::Absent {
+            mount_point: std::path::PathBuf::from("/parent/hidden_file.txt"),
+        })
+        .mount(mirage::Mount::Absent {
+            mount_point: std::path::PathBuf::from("/parent/hidden_dir"),
+        })
+        .mount(mirage::Mount::Absent {
+            mount_point: std::path::PathBuf::from("/parent/punch"),
+        })
+        .mount(mirage::Mount::Bind {
+            mount_point: std::path::PathBuf::from("/parent/punch/ok"),
+            host: ok_host.clone(),
+            mode: Some(AccessMode::ReadOnly),
+        });
+
+    let probe_a = register_guest_entrypoint!(&mirage_a, |_unused: ()| -> GuestResult<(), String> {
+        let mut errs: Vec<String> = Vec::new();
+        fn errno_of<T>(res: std::io::Result<T>) -> Option<i32> {
+            res.err().and_then(|e| e.raw_os_error())
+        }
+        let c_errno = || std::io::Error::last_os_error().raw_os_error();
+
+        // Reads, open, access, unlink, rmdir, rename source on hidden nodes -> ENOENT.
+        for p in [
+            c"/parent/hidden_file.txt",
+            c"/parent/hidden_dir",
+            c"/parent/hidden_dir/inside.txt",
+            c"/parent/hidden_dir/new",
+        ] {
+            let ps = p.to_string_lossy();
+            let p_path = std::path::Path::new(ps.as_ref());
+            if errno_of(std::fs::metadata(p_path)) != Some(libc::ENOENT) {
+                errs.push(format!("stat {ps} must be ENOENT"));
+            }
+            if errno_of(std::fs::symlink_metadata(p_path)) != Some(libc::ENOENT) {
+                errs.push(format!("lstat {ps} must be ENOENT"));
+            }
+            let fd_r = unsafe { libc::open(p.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
+            if fd_r >= 0 || c_errno() != Some(libc::ENOENT) {
+                if fd_r >= 0 {
+                    unsafe { libc::close(fd_r) };
+                }
+                errs.push(format!("open(O_RDONLY) {ps} must be ENOENT"));
+            }
+            let fd_w = unsafe { libc::open(p.as_ptr(), libc::O_WRONLY | libc::O_CLOEXEC) };
+            if fd_w >= 0 || c_errno() != Some(libc::ENOENT) {
+                if fd_w >= 0 {
+                    unsafe { libc::close(fd_w) };
+                }
+                errs.push(format!("open(O_WRONLY) {ps} must be ENOENT"));
+            }
+            for mode in [libc::F_OK, libc::R_OK, libc::W_OK] {
+                if unsafe { libc::access(p.as_ptr(), mode) } == 0 || c_errno() != Some(libc::ENOENT)
+                {
+                    errs.push(format!("access({ps}, {mode:#x}) must be ENOENT"));
+                }
+            }
+            if unsafe { libc::unlink(p.as_ptr()) } == 0 || c_errno() != Some(libc::ENOENT) {
+                errs.push(format!("unlink {ps} must be ENOENT"));
+            }
+            if unsafe { libc::rmdir(p.as_ptr()) } == 0 || c_errno() != Some(libc::ENOENT) {
+                errs.push(format!("rmdir {ps} must be ENOENT"));
+            }
+            if unsafe { libc::rename(p.as_ptr(), c"/parent/renamed".as_ptr()) } == 0
+                || c_errno() != Some(libc::ENOENT)
+            {
+                errs.push(format!("rename src {ps} must be ENOENT"));
+            }
+        }
+
+        // Sub-path creates inside hidden_dir -> ENOENT (parent missing, no existence leak).
+        for p in [c"/parent/hidden_dir/inside.txt", c"/parent/hidden_dir/new"] {
+            let ps = p.to_string_lossy();
+            let fd = unsafe {
+                libc::open(
+                    p.as_ptr(),
+                    libc::O_CREAT | libc::O_WRONLY | libc::O_CLOEXEC,
+                    0o644,
+                )
+            };
+            if fd >= 0 || c_errno() != Some(libc::ENOENT) {
+                if fd >= 0 {
+                    unsafe { libc::close(fd) };
+                }
+                errs.push(format!("open(O_CREAT) {ps} must be ENOENT"));
+            }
+            if unsafe { libc::mkdir(p.as_ptr(), 0o755) } == 0 || c_errno() != Some(libc::ENOENT) {
+                errs.push(format!("mkdir {ps} must be ENOENT"));
+            }
+        }
+
+        // Exact-path create/mkdir/symlink on :absent mount -> EROFS.
+        for p in [c"/parent/hidden_file.txt", c"/parent/hidden_dir"] {
+            let ps = p.to_string_lossy();
+            let fd = unsafe {
+                libc::open(
+                    p.as_ptr(),
+                    libc::O_CREAT | libc::O_WRONLY | libc::O_CLOEXEC,
+                    0o644,
+                )
+            };
+            if fd >= 0 || c_errno() != Some(libc::EROFS) {
+                if fd >= 0 {
+                    unsafe { libc::close(fd) };
+                }
+                errs.push(format!("open(O_CREAT) {ps} must be EROFS"));
+            }
+            if unsafe { libc::mkdir(p.as_ptr(), 0o755) } == 0 || c_errno() != Some(libc::EROFS) {
+                errs.push(format!("mkdir {ps} must be EROFS"));
+            }
+            if unsafe { libc::symlink(c"/target".as_ptr(), p.as_ptr()) } == 0
+                || c_errno() != Some(libc::EROFS)
+            {
+                errs.push(format!("symlink {ps} must be EROFS"));
+            }
+        }
+
+        // Parent readdir omits hidden entries and exposes punch-through `punch`.
+        let mut parent_entries: Vec<String> = std::fs::read_dir("/parent")
+            .map_err(|e| format!("readdir /parent: {e}"))?
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        parent_entries.sort();
+        if parent_entries != vec!["keep_dir", "punch", "visible.txt"] {
+            errs.push(format!("unexpected /parent entries: {parent_entries:?}"));
+        }
+        let parent_meta = std::fs::metadata("/parent").map_err(|e| format!("stat /parent: {e}"))?;
+        // nlink = 4 (`.`, `..`, `keep_dir`, `punch`; excludes `hidden_dir`).
+        if parent_meta.nlink() != 4 {
+            errs.push(format!(
+                "expected /parent nlink=4, got {}",
+                parent_meta.nlink()
+            ));
+        }
+
+        // Punch-through `/parent/punch` activates as RO virtual dir containing only `ok`.
+        let punch_meta =
+            std::fs::metadata("/parent/punch").map_err(|e| format!("stat /parent/punch: {e}"))?;
+        if !punch_meta.is_dir() || (punch_meta.mode() & 0o777) != 0o555 || punch_meta.nlink() != 3 {
+            errs.push(format!(
+                "unexpected /parent/punch meta: mode={:o} nlink={}",
+                punch_meta.mode(),
+                punch_meta.nlink()
+            ));
+        }
+        let punch_entries: Vec<String> = std::fs::read_dir("/parent/punch")
+            .map_err(|e| format!("readdir /parent/punch: {e}"))?
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        if punch_entries != vec!["ok"] {
+            errs.push(format!(
+                "unexpected /parent/punch entries: {punch_entries:?}"
+            ));
+        }
+        if errno_of(std::fs::metadata("/parent/punch/hidden_sibling.txt")) != Some(libc::ENOENT) {
+            errs.push("stat /parent/punch/hidden_sibling.txt must be ENOENT".into());
+        }
+        let punch_new = unsafe {
+            libc::open(
+                c"/parent/punch/new".as_ptr(),
+                libc::O_CREAT | libc::O_WRONLY | libc::O_CLOEXEC,
+                0o644,
+            )
+        };
+        if punch_new >= 0 || c_errno() != Some(libc::EROFS) {
+            if punch_new >= 0 {
+                unsafe { libc::close(punch_new) };
+            }
+            errs.push("open(O_CREAT) /parent/punch/new must be EROFS".into());
+        }
+        let punch_deep = unsafe {
+            libc::open(
+                c"/parent/punch/missing/new".as_ptr(),
+                libc::O_CREAT | libc::O_WRONLY | libc::O_CLOEXEC,
+                0o644,
+            )
+        };
+        if punch_deep >= 0 || c_errno() != Some(libc::ENOENT) {
+            if punch_deep >= 0 {
+                unsafe { libc::close(punch_deep) };
+            }
+            errs.push("open(O_CREAT) /parent/punch/missing/new must be ENOENT".into());
+        }
+        match std::fs::read_to_string("/parent/punch/ok/hello.txt") {
+            Ok(s) if s == "punch_ok" => {}
+            other => errs.push(format!("unexpected punch/ok content: {other:?}")),
+        }
+
+        // Unrelated sibling writes still work.
+        if let Err(e) = std::fs::write("/parent/new_sibling.txt", b"ok") {
+            errs.push(format!("write /parent/new_sibling.txt failed: {e}"));
+        }
+
+        if !errs.is_empty() {
+            return Err(errs.join("\n"));
+        }
+        Ok(())
+    });
+    let _: () = probe_a(())?;
+
+    // Host hidden nodes must remain untouched; sibling write landed on host.
+    assert_eq!(fs::read(parent_host.join("hidden_file.txt"))?, b"secret");
+    assert_eq!(
+        fs::read(parent_host.join("hidden_dir/inside.txt"))?,
+        b"secret_dir"
+    );
+    assert_eq!(fs::read(parent_host.join("new_sibling.txt"))?, b"ok");
+
+    // Subtest B: complete root detachment via `/:absent` + explicit child mounts + `--workdir /`.
+    let app_host = tmp.path().join("app");
+    fs::create_dir_all(&app_host)?;
+    fs::write(app_host.join("hello.txt"), b"detached_ok")?;
+
+    let mut mirage_b = mirage::Mirage::new().mount(mirage::Mount::Absent {
+        mount_point: std::path::PathBuf::from("/"),
+    });
+    let mut runtime_dirs = vec![
+        std::path::PathBuf::from("/lib"),
+        std::path::PathBuf::from("/lib64"),
+        std::path::PathBuf::from("/usr"),
+    ];
+    if let Some(exe_dir) = std::env::current_exe()?.parent() {
+        runtime_dirs.push(exe_dir.to_path_buf());
+    }
+    for dir in runtime_dirs {
+        if dir.exists() {
+            mirage_b = mirage_b.mount(mirage::Mount::Identity {
+                mount_point: dir.clone(),
+                host: dir,
+                mode: Some(AccessMode::ReadOnly),
+            });
+        }
+    }
+    mirage_b = mirage_b
+        .mount(mirage::Mount::Bind {
+            mount_point: std::path::PathBuf::from("/app"),
+            host: app_host,
+            mode: Some(AccessMode::ReadOnly),
+        })
+        .workdir("/");
+
+    let probe_b = register_guest_entrypoint!(&mirage_b, |_unused: ()| -> GuestResult<(), String> {
+        let mut errs: Vec<String> = Vec::new();
+        fn errno_of<T>(res: std::io::Result<T>) -> Option<i32> {
+            res.err().and_then(|e| e.raw_os_error())
+        }
+        let c_errno = || std::io::Error::last_os_error().raw_os_error();
+
+        match std::env::current_dir() {
+            Ok(d) if d == std::path::Path::new("/") => {}
+            other => errs.push(format!("expected cwd /, got {other:?}")),
+        }
+        let top_entries: Vec<String> = std::fs::read_dir("/")
+            .map_err(|e| format!("readdir /: {e}"))?
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        if !top_entries.contains(&"app".to_string()) {
+            errs.push(format!("/ missing app: {top_entries:?}"));
+        }
+        for detached in ["etc", "var", "proc"] {
+            if top_entries.contains(&detached.to_string()) {
+                errs.push(format!("/ leaked host entry {detached}: {top_entries:?}"));
+            }
+        }
+        if errno_of(std::fs::metadata("/etc")) != Some(libc::ENOENT) {
+            errs.push("stat /etc must be ENOENT under /:absent".into());
+        }
+        if errno_of(std::fs::metadata("/etc/passwd")) != Some(libc::ENOENT) {
+            errs.push("stat /etc/passwd must be ENOENT under /:absent".into());
+        }
+        if unsafe { libc::mkdir(c"/new_top".as_ptr(), 0o755) } == 0
+            || c_errno() != Some(libc::EROFS)
+        {
+            errs.push("mkdir /new_top must be EROFS under activated /:absent".into());
+        }
+        if unsafe { libc::mkdir(c"/etc/sub".as_ptr(), 0o755) } == 0
+            || c_errno() != Some(libc::ENOENT)
+        {
+            errs.push("mkdir /etc/sub must be ENOENT under /:absent".into());
+        }
+        match std::fs::read_to_string("/app/hello.txt") {
+            Ok(s) if s == "detached_ok" => {}
+            other => errs.push(format!("unexpected /app/hello.txt: {other:?}")),
+        }
+
+        if !errs.is_empty() {
+            return Err(errs.join("\n"));
+        }
+        Ok(())
+    });
+    let _: () = probe_b(())?;
+
+    // Subtest C: `--workdir /absent` must fail with ENOENT.
+    let err = mirage::Mirage::new()
+        .mount(mirage::Mount::Absent {
+            mount_point: std::path::PathBuf::from("/absent"),
+        })
+        .workdir("/absent")
+        .output_ref("/bin/true", Vec::<&str>::new())
+        .expect_err("workdir /absent must fail");
+    let io_err = err
+        .chain()
+        .find_map(|e| e.downcast_ref::<std::io::Error>())
+        .expect("expected io::Error in chain");
+    assert_eq!(io_err.kind(), std::io::ErrorKind::NotFound);
+
+    Ok(())
+}
+
 /// `execve` secondary fidelity: `VirtualizedLoader` preserves `argv[0]`
 /// (including BusyBox multi-call applets on Alpine), enforces `+x` on `#!`
 /// scripts and virtualized ELF binaries, passes the original invoked symlink

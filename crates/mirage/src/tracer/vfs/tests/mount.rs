@@ -1215,3 +1215,122 @@ fn test_anchored_path_file_mount_anchor_validation() -> io::Result<()> {
 
     Ok(())
 }
+
+#[test]
+fn test_absent_mount_parsing_and_filesystem_semantics() -> io::Result<()> {
+    // Round-trip parsing and metadata.
+    let secret: Mount = "/secret:absent".parse().unwrap();
+    assert_eq!(
+        secret,
+        Mount::Absent {
+            mount_point: PathBuf::from("/secret"),
+        }
+    );
+    assert_eq!(secret.to_string(), "/secret:absent");
+    assert!(!secret.has_writable_layer());
+    assert!(secret.try_unmap_host_path(Path::new("/secret")).is_none());
+
+    let root_absent: Mount = "/:absent".parse().unwrap();
+    assert_eq!(
+        root_absent,
+        Mount::Absent {
+            mount_point: PathBuf::from("/"),
+        }
+    );
+    assert_eq!(root_absent.to_string(), "/:absent");
+
+    // `/:absent` alone: global ENOENT, exact root create -> EROFS, sub-path create -> ENOENT.
+    let mut vfs = VFS::default();
+    vfs.push_mount(root_absent.clone(), Path::new("/"), false)?;
+    let fs_root = vfs.find_mount(Path::new("/")).unwrap();
+    assert!(!fs_root.is_present());
+    assert_eq!(fs_root.mode(), AccessMode::ReadOnly);
+    assert_eq!(fs_root.origin(), Some(&root_absent));
+    assert!(!vfs.is_path_mount_point(Path::new("/")));
+    assert!(!vfs.is_ancestor_of_mount(Path::new("/")));
+
+    for path in ["/", "/anything", "/a/b"] {
+        let err = vfs
+            .resolve(Path::new(path), Intent::Read, Links::Stop, Path::new("/"))
+            .unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::ENOENT), "read {path}");
+    }
+    assert_eq!(
+        vfs.resolve(Path::new("/"), Intent::Mkdir, Links::Stop, Path::new("/"))
+            .unwrap_err()
+            .raw_os_error(),
+        Some(libc::EROFS)
+    );
+    assert_eq!(
+        vfs.resolve(
+            Path::new("/foo"),
+            Intent::Create,
+            Links::Stop,
+            Path::new("/")
+        )
+        .unwrap_err()
+        .raw_os_error(),
+        Some(libc::ENOENT)
+    );
+
+    // Push a present mount `/app` above `/:absent`: `/` activates as RO virtual ancestor.
+    let tmp = tempfile::tempdir()?;
+    let app_dir = tmp.path().join("app");
+    std::fs::create_dir_all(&app_dir)?;
+    vfs.push_mount(
+        Mount::Bind {
+            mount_point: PathBuf::from("/app"),
+            host: app_dir,
+            mode: Some(AccessMode::ReadOnly),
+        },
+        Path::new("/"),
+        false,
+    )?;
+    assert!(vfs.is_ancestor_of_mount(Path::new("/")));
+    assert!(
+        vfs.resolve(Path::new("/"), Intent::Read, Links::Stop, Path::new("/"))?
+            .virtual_entry()
+            .is_some_and(|v| v.is_dir())
+    );
+    assert_eq!(
+        vfs.resolve(Path::new("/"), Intent::Mkdir, Links::Stop, Path::new("/"))
+            .unwrap_err()
+            .raw_os_error(),
+        Some(libc::EEXIST)
+    );
+    assert_eq!(
+        vfs.resolve(
+            Path::new("/"),
+            Intent::DeleteDir,
+            Links::Stop,
+            Path::new("/")
+        )
+        .unwrap_err()
+        .raw_os_error(),
+        Some(libc::EBUSY)
+    );
+    assert_eq!(
+        vfs.resolve(
+            Path::new("/foo"),
+            Intent::Create,
+            Links::Stop,
+            Path::new("/")
+        )
+        .unwrap_err()
+        .raw_os_error(),
+        Some(libc::EROFS)
+    );
+    assert_eq!(
+        vfs.resolve(
+            Path::new("/foo/bar"),
+            Intent::Create,
+            Links::Stop,
+            Path::new("/")
+        )
+        .unwrap_err()
+        .raw_os_error(),
+        Some(libc::ENOENT)
+    );
+
+    Ok(())
+}

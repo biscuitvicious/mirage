@@ -186,7 +186,7 @@ unicat/                Unicode formatting, truncation, rope, and CString FFI uti
 | `TraceeThread` | `crates/mirage/src/tracee/thread.rs` | Low-level: pid, register access, memory read/write. |
 | `VFS` | `crates/mirage/src/tracer/vfs.rs` | Path resolution, CoW, readdir. Holds `mount_stack: MountStack`. |
 | `MountStack` | `crates/mirage/src/tracer/vfs/mount.rs` | Encapsulates `Vec<Mount>` + ancestor `HashSet`. `push_last`, `remove_last`. |
-| `Mount` | `crates/mirage/src/tracer/vfs/mount.rs` | Enum carrying `Identity`, `Bind`, `Overlay`, or `Empty` mount definitions. |
+| `Mount` | `crates/mirage/src/tracer/vfs/mount.rs` | Enum carrying `Identity`, `Bind`, `Overlay`, `Empty`, or `Absent` mount definitions. |
 
 `Shared<T>` is `Arc<Mutex<T>>` (thread-safe shared interior mutability used across per-guest hypervisors and Tokio reactor integration).
 

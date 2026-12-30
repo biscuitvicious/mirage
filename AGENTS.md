@@ -56,7 +56,7 @@ The crate ships as both a library and a binary (`src/lib.rs` re-exports the modu
 | `TraceeThread` | `tracee/thread.rs` | Low-level: pid, registers, memory, syscall info. |
 | `VFS` | `tracer/vfs.rs` | Path resolution, CoW, readdir. Holds `mount_stack: MountStack`. |
 | `MountStack` | `tracer/vfs/mount.rs` | Encapsulates `Vec<Mount>` + ancestor `HashSet`. `push_last`, `remove_last`. |
-| `Mount` | `tracer/vfs/mount.rs` | Enum carrying `Identity`, `Bind`, `Overlay`, or `Empty` mount definitions. |
+| `Mount` | `tracer/vfs/mount.rs` | Enum carrying `Identity`, `Bind`, `Overlay`, `Empty`, or `Absent` mount definitions. |
 
 ## Ptrace Invariants
 

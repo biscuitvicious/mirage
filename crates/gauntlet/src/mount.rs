@@ -65,7 +65,7 @@ impl MountExt for Mount {
             Mount::Identity { host, .. } => host.clone(),
             Mount::Bind { host, .. } => host.clone(),
             Mount::Overlay { layers, .. } => layers[0].path().to_owned(),
-            Mount::Empty { .. } => PathBuf::new(),
+            Mount::Empty { .. } | Mount::Absent { .. } => PathBuf::new(),
         }
     }
 

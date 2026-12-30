@@ -1161,4 +1161,61 @@ fn test_resolve_host_workdir_branches() {
         .find_map(|e| e.downcast_ref::<std::io::Error>())
         .expect("expected io::Error in chain");
     assert_eq!(io_err.kind(), std::io::ErrorKind::ReadOnlyFilesystem);
+
+    // 15. Absent mount: `--workdir /absent` fails ENOENT, `--mkdir` fails EROFS.
+    //     `/:absent` alone fails ENOENT for `/`, but stacking `/app` above it
+    //     activates `/` as a valid virtual ancestor workdir.
+    vfs.push_mount(
+        Mount::Absent {
+            mount_point: PathBuf::from("/absent"),
+        },
+        Path::new("/"),
+        false,
+    )
+    .unwrap();
+    let err = resolve_host_workdir(&vfs, Path::new("/absent"), false).unwrap_err();
+    let io_err = err
+        .chain()
+        .find_map(|e| e.downcast_ref::<std::io::Error>())
+        .expect("expected io::Error in chain");
+    assert_eq!(io_err.kind(), std::io::ErrorKind::NotFound);
+    let err = resolve_host_workdir(&vfs, Path::new("/absent"), true).unwrap_err();
+    let io_err = err
+        .chain()
+        .find_map(|e| e.downcast_ref::<std::io::Error>())
+        .expect("expected io::Error in chain");
+    assert_eq!(io_err.kind(), std::io::ErrorKind::ReadOnlyFilesystem);
+
+    let mut detached_vfs = VFS::default();
+    detached_vfs
+        .push_mount(
+            Mount::Absent {
+                mount_point: PathBuf::from("/"),
+            },
+            Path::new("/"),
+            false,
+        )
+        .unwrap();
+    let err = resolve_host_workdir(&detached_vfs, Path::new("/"), false).unwrap_err();
+    let io_err = err
+        .chain()
+        .find_map(|e| e.downcast_ref::<std::io::Error>())
+        .expect("expected io::Error in chain");
+    assert_eq!(io_err.kind(), std::io::ErrorKind::NotFound);
+
+    detached_vfs
+        .push_mount(
+            Mount::Bind {
+                mount_point: PathBuf::from("/app"),
+                host: ro_host.clone(),
+                mode: Some(AccessMode::ReadOnly),
+            },
+            Path::new("/"),
+            false,
+        )
+        .unwrap();
+    assert_eq!(
+        resolve_host_workdir(&detached_vfs, Path::new("/"), false).unwrap(),
+        PathBuf::new()
+    );
 }

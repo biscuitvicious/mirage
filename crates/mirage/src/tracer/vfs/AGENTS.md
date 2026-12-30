@@ -7,8 +7,8 @@
 ```
 vfs.rs                 # VFS struct entrypoint, FsOp, VfsMutation, ResolutionResult
 vfs/
-├── mount.rs           # Mount enum (Identity, Bind, Overlay, Empty), AnchoredPath, MountStack, OverlayLayer, AccessMode, ResolvedLayer
-├── filesystem.rs      # Filesystem trait, concrete backends (IdentityFilesystem, BindFilesystem, OverlayFilesystem, EmptyFilesystem)
+├── mount.rs           # Mount enum (Identity, Bind, Overlay, Empty, Absent), AnchoredPath, MountStack, OverlayLayer, AccessMode, ResolvedLayer
+├── filesystem.rs      # Filesystem trait, concrete backends (IdentityFilesystem, BindFilesystem, OverlayFilesystem, EmptyFilesystem, AbsentFilesystem)
 ├── resolve.rs         # Path resolution logic, symlink traversal, lower/upper layer matching
 ├── masking.rs         # ⚠️ Bootstrap-only backwards host→guest mapping ("here be dragons" — see module docs)
 ├── ops.rs             # VFS operations (CoW copy-up, rename, rmdir_virtual, commit)
@@ -32,7 +32,7 @@ vfs/
 |------|------|------|
 | `VFS` | `vfs.rs` | Main VFS container. Holds `mount_stack: MountStack`, resolution cache, and readdir sessions. Exposes semantic encapsulation queries (`same_mount`, `is_lower_overlay_backing`, `needs_virtual_rmdir`) so callers outside `vfs/` never inspect internal markers or downcast backends. |
 | `MountStack` | `mount.rs` | Encapsulates `Vec<Mount>` and `ancestors: HashSet<PathBuf>`. Implements `push_last`, `remove_last`, `find_mount`, and ancestor caching. |
-| `Mount` | `mount.rs` | Enum representing a mount specification (`Identity`, `Bind`, `Overlay`, `Empty`). Used for CLI parsing, round-trip serialization, and as the `origin` embedded in each `Filesystem`. |
+| `Mount` | `mount.rs` | Enum representing a mount specification (`Identity`, `Bind`, `Overlay`, `Empty`, `Absent`). Used for CLI parsing, round-trip serialization, and as the `origin` embedded in each `Filesystem`. |
 | `AnchoredPath` | `mount.rs` | A host `PathBuf` paired with an optional `Arc<fs::File>` anchor for TOCTOU protection. Implements `Deref<Target=Path>`. |
 | `OverlayLayer` | `mount.rs` | Individual layer in an `Overlay` mount (`Lower` = read-only, `Upper` = read-write). |
 | `AccessMode` | `mount.rs` | Explicit read/write permissions (`ReadOnly`, `ReadWrite`). Stored as `Option<AccessMode>` in `Mount` (`None` = default `ReadWrite`). |
@@ -42,6 +42,7 @@ vfs/
 | `BindFilesystem` | `filesystem.rs` | Wraps a `Mount::Bind` origin. Maps guest prefix to a different host prefix. |
 | `OverlayFilesystem` | `filesystem.rs` | Wraps a `Mount::Overlay` origin. Multi-layer CoW stack using `OverlayLayerKind` natively. |
 | `EmptyFilesystem` | `filesystem.rs` | Wraps a `Mount::Empty` origin (`-m /path:empty`). Purely virtual read-only empty directory with zero host backing dir (`HostBacking::Virtual`). |
+| `AbsentFilesystem` | `filesystem.rs` | Wraps a `Mount::Absent` origin (`-m /path:absent`, including `/:absent` root detachment). Always `is_present() == false`; returns `ENOENT` unless a present descendant activates it as a read-only virtual ancestor directory, and `EROFS` on exact-root create. |
 | `ResolutionResult` | `vfs.rs` | Resolved backing (`backing: HostBacking` — `Host(PathBuf)` or `Virtual(VirtualEntry)`), planned mutations, and syscall suppression flags returned by `vfs.resolve()`. Provides `try_host_path`/`try_into_host_path` (`_or(errno)`) and `Option` accessors (`host_path`, `into_host_path`, `virtual_entry`, `is_virtual`). |
 | `HostBacking` | `vfs.rs` | Enum distinguishing concrete non-empty host paths (`Host(PathBuf)`) from purely logical entries with no host path (`Virtual(VirtualEntry)`). |
 | `VirtualEntry` / `VirtualKind` / `VirtualStat` | `vfs.rs` | Metadata describing a host-less virtual VFS entry (`Dir`, `File`, `Symlink { target }`, mode, writable flag, optional size/inode) and its synthesized `stat`/`statx` attributes (`resolve_virtual_stat`, `resolve_virtual_readlink`, `resolve_virtual_open_content`). |

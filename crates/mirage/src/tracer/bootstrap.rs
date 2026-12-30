@@ -846,7 +846,8 @@ fn probe_workdir(vfs: &VFS, guest_dir: &Path) -> Result<WorkdirProbe> {
             vfs::HostBacking::Host(p) => Ok(WorkdirProbe::Missing(Some(p))),
             vfs::HostBacking::Virtual(v)
                 if v.is_dir()
-                    && (vfs.is_path_mount_point(guest_dir)
+                    && (guest_dir == Path::new("/")
+                        || vfs.is_path_mount_point(guest_dir)
                         || !vfs.is_ancestor_of_mount(guest_dir)) =>
             {
                 Ok(WorkdirProbe::Existing(PathBuf::new()))
