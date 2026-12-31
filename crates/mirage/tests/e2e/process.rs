@@ -5,17 +5,11 @@ use std::{
     time::Duration,
 };
 
-use crate::{GAUNTLET_ENV, block_on, gauntlet_lib_test};
-use gauntlet::{Result, *};
+use crate::{GAUNTLET_ENV, gauntlet_lib_test};
+use gauntlet::{ChildExt, Result, *};
 use mirage::{AccessMode, GuestError, GuestResult, LineEvent, Stdio, register_guest_entrypoint};
 use rstest::rstest;
 use rstest_reuse::apply;
-
-fn test_pipe() -> (i32, i32) {
-    let mut fds = [0; 2];
-    assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0, "pipe(2) failed");
-    (fds[0], fds[1])
-}
 
 /// Spawn a thread that drains `read_end` until EOF and hands the bytes back
 /// through the returned channel. Closing `read_end` unblocks a stuck reader.
@@ -175,7 +169,7 @@ fn test_stdio_all_piped_together(#[case] gauntlet: Gauntlet) -> Result<()> {
 /// drains the read end while the guest runs.
 #[apply(gauntlet_lib_test)]
 fn test_stdio_fd_override_stdout_bytes(#[case] gauntlet: Gauntlet) -> Result<()> {
-    let (read_end, write_end) = test_pipe();
+    let (read_end, write_end) = cloexec_pipe()?;
     let rx = drain_pipe(read_end);
     let child = gauntlet
         .run_sh("printf 'exact stdout payload\\n'")
@@ -193,7 +187,7 @@ fn test_stdio_fd_override_stdout_bytes(#[case] gauntlet: Gauntlet) -> Result<()>
 /// bytes.
 #[apply(gauntlet_lib_test)]
 fn test_stdio_fd_override_stdin_bytes(#[case] gauntlet: Gauntlet) -> Result<()> {
-    let (read_end, write_end) = test_pipe();
+    let (read_end, write_end) = cloexec_pipe()?;
     let payload = b"hello-stdin\n";
     unsafe {
         let n = libc::write(
@@ -223,7 +217,7 @@ fn test_stdio_fd_override_stdin_bytes(#[case] gauntlet: Gauntlet) -> Result<()> 
 /// EOF with no bytes and the assertion below would fail.
 #[apply(gauntlet_lib_test)]
 fn test_stdio_fd_override_wins_over_piped(#[case] gauntlet: Gauntlet) -> Result<()> {
-    let (read_end, write_end) = test_pipe();
+    let (read_end, write_end) = cloexec_pipe()?;
     let rx = drain_pipe(read_end);
     let child = gauntlet
         .run_sh("printf 'via-override\\n'")
@@ -253,11 +247,8 @@ fn test_child_wait_returns_status(#[case] gauntlet: Gauntlet) -> Result<()> {
 /// parent-held read end in the `Child` handle.
 #[apply(gauntlet_lib_test)]
 fn test_child_piped_stdout_byte_readback(#[case] gauntlet: Gauntlet) -> Result<()> {
-    use std::io::Read;
     let mut child = gauntlet.run_sh("printf 'hello from guest\\n'").start()?;
-    let mut out = File::from(child.stdout.take().expect("stdout end must be present"));
-    let mut bytes = Vec::new();
-    out.read_to_end(&mut bytes).unwrap();
+    let bytes = child.read_stdout_to_end();
     assert_eq!(String::from_utf8(bytes).unwrap(), "hello from guest\n");
     let status = child.wait()?;
     assert_eq!(status.code(), Some(0));
@@ -464,41 +455,14 @@ fn test_stream_lines_next_line_folds_tail(#[case] gauntlet: Gauntlet) -> Result<
     Ok(())
 }
 
-/// Run a two-guest pipeline (`left | right`), reading the right guest's
-/// captured stdout to EOF. Returns `(left_status, right_status, right_stdout)`.
-/// The pipeline's commands are passed explicitly (the `Command`s contribute
-/// mounts/envs/stdio config only).
-fn run_pipeline(
-    gauntlet: &Gauntlet,
-    left: (&str, &[&str]),
-    right: (&str, &[&str]),
-) -> Result<(std::process::ExitStatus, std::process::ExitStatus, Vec<u8>)> {
-    use std::io::Read;
-    let mut pipe = gauntlet
-        .run_cmd(left.0)
-        .pipe(gauntlet.run_cmd(right.0))
-        .start(left.0, left.1.to_vec(), right.0, right.1.to_vec())?;
-    let mut out = File::from(
-        pipe.right
-            .stdout
-            .take()
-            .expect("right stdout must be piped by default"),
-    );
-    let mut bytes = Vec::new();
-    out.read_to_end(&mut bytes).unwrap();
-    let (l, r) = pipe.wait()?;
-    Ok((l, r, bytes))
-}
-
 /// Text flow through the shared pipe (`printf | grep`-style) plus both exit
 /// statuses.
 #[apply(gauntlet_lib_test)]
 fn test_pipeline_text_flow_and_statuses(#[case] gauntlet: Gauntlet) -> Result<()> {
-    let (left, right, out) = run_pipeline(
-        &gauntlet,
-        ("/bin/sh", &["-ec", "printf 'hello\\nworld\\n'"]),
-        ("/bin/sh", &["-ec", "grep world"]),
-    )?;
+    let (left, right, out) = gauntlet
+        .run_sh("printf 'hello\\nworld\\n'")
+        .pipe(gauntlet.run_sh("grep world"))
+        .output()?;
     assert_eq!(String::from_utf8_lossy(&out), "world\n");
     assert_eq!(left.code(), Some(0));
     assert_eq!(right.code(), Some(0));
@@ -510,11 +474,10 @@ fn test_pipeline_text_flow_and_statuses(#[case] gauntlet: Gauntlet) -> Result<()
 /// pumping, no deadlock.
 #[apply(gauntlet_lib_test)]
 fn test_pipeline_mb_streams_no_deadlock(#[case] gauntlet: Gauntlet) -> Result<()> {
-    let (left, right, out) = run_pipeline(
-        &gauntlet,
-        ("/bin/sh", &["-ec", "head -c 2000000 /dev/zero"]),
-        ("/bin/sh", &["-ec", "wc -c"]),
-    )?;
+    let (left, right, out) = gauntlet
+        .run_sh("head -c 2000000 /dev/zero")
+        .pipe(gauntlet.run_sh("wc -c"))
+        .output()?;
     assert_eq!(String::from_utf8_lossy(&out).trim(), "2000000");
     assert_eq!(left.code(), Some(0));
     assert_eq!(right.code(), Some(0));
@@ -526,11 +489,10 @@ fn test_pipeline_mb_streams_no_deadlock(#[case] gauntlet: Gauntlet) -> Result<()
 /// behavior, no parent involvement.
 #[apply(gauntlet_lib_test)]
 fn test_pipeline_early_close_sigpipes_left(#[case] gauntlet: Gauntlet) -> Result<()> {
-    let (left, right, out) = run_pipeline(
-        &gauntlet,
-        ("/usr/bin/yes", &[]),
-        ("/usr/bin/head", &["-c", "100"]),
-    )?;
+    let (left, right, out) = gauntlet
+        .run_cmd("/usr/bin/yes")
+        .pipe(gauntlet.run_cmd("/usr/bin/head").args(["-c", "100"]))
+        .output()?;
     assert_eq!(out.len(), 100, "head must receive exactly 100 bytes");
     assert_eq!(
         left.signal(),
@@ -547,8 +509,11 @@ fn test_pipeline_early_close_sigpipes_left(#[case] gauntlet: Gauntlet) -> Result
 /// stdin and terminates on its own (no hang waiting for a parent-held end).
 #[apply(gauntlet_lib_test)]
 fn test_pipeline_eof_propagates_to_right(#[case] gauntlet: Gauntlet) -> Result<()> {
-    let (left, right, out) =
-        run_pipeline(&gauntlet, ("/usr/bin/printf", &["x"]), ("/bin/cat", &[]))?;
+    let (left, right, out) = gauntlet
+        .run_cmd("/usr/bin/printf")
+        .args(["x"])
+        .pipe(gauntlet.run_cmd("/bin/cat"))
+        .output()?;
     assert_eq!(out, b"x");
     assert_eq!(left.code(), Some(0));
     assert_eq!(right.code(), Some(0));
@@ -562,7 +527,7 @@ fn test_start_many_concurrent_statuses(#[case] gauntlet: Gauntlet) -> Result<()>
     let commands: Vec<Command> = (10..18)
         .map(|n| gauntlet.run_sh(format!("exit {n}")))
         .collect();
-    let children = gauntlet.run_cmd("/bin/sh").start_many(commands)?;
+    let children = gauntlet.start_many(commands)?;
     assert_eq!(children.len(), 8, "one child per command");
     for (n, child) in children.into_iter().enumerate() {
         let status = child.wait()?;
@@ -583,27 +548,18 @@ fn test_start_many_stream_output_loop_pipes(#[case] gauntlet: Gauntlet) -> Resul
         gauntlet.run_sh("printf 'guest-b\\n'; sleep 2; printf 'guest-b2\\n'"),
         gauntlet.run_sh("printf 'guest-c\\n'; sleep 2"),
     ];
-    let children = gauntlet.run_cmd("/bin/sh").start_many(commands)?;
-    // Register every stream first, then drain.
-    let streams: Vec<_> = children
-        .into_iter()
-        .map(|child| child.stream_output())
-        .collect::<anyhow::Result<Vec<_>>>()?;
-    let mut outputs = Vec::new();
-    for mut streams in streams {
-        let rx = streams.stdout.take().expect("stdout piped by default");
-        let mut bytes = Vec::new();
-        while let Ok(chunk) = rx.recv() {
-            bytes.extend_from_slice(&chunk);
-        }
-        outputs.push(String::from_utf8_lossy(&bytes).to_string());
-        let status = streams.wait()?;
+    let children = gauntlet.start_many(commands)?;
+    let results = drain_stream_outputs(children)?;
+    for (_, status) in &results {
         assert_eq!(status.code(), Some(0));
     }
-    assert_eq!(outputs[0], "guest-a\n");
-    assert!(outputs[1].contains("guest-b\n"), "got {:?}", outputs[1]);
-    assert!(outputs[1].contains("guest-b2\n"), "got {:?}", outputs[1]);
-    assert_eq!(outputs[2], "guest-c\n");
+    let out0 = String::from_utf8_lossy(&results[0].0);
+    let out1 = String::from_utf8_lossy(&results[1].0);
+    let out2 = String::from_utf8_lossy(&results[2].0);
+    assert_eq!(out0, "guest-a\n");
+    assert!(out1.contains("guest-b\n"), "got {:?}", out1);
+    assert!(out1.contains("guest-b2\n"), "got {:?}", out1);
+    assert_eq!(out2, "guest-c\n");
     Ok(())
 }
 
@@ -617,23 +573,15 @@ fn test_start_many_fast_exit_stream_output(#[case] gauntlet: Gauntlet) -> Result
     let commands: Vec<_> = (0..N)
         .map(|i| gauntlet.run_sh(format!("printf 'fast-{i}\\n'; exit {}", 10 + i)))
         .collect();
-    let children = gauntlet.run_cmd("/bin/sh").start_many(commands)?;
-    let streams: Vec<_> = children
-        .into_iter()
-        .map(|child| child.stream_output())
-        .collect::<anyhow::Result<Vec<_>>>()?;
-    for (i, mut stream) in streams.into_iter().enumerate() {
-        let rx = stream.stdout.take().expect("stdout piped by default");
-        let mut bytes = Vec::new();
-        while let Ok(chunk) = rx.recv() {
-            bytes.extend_from_slice(&chunk);
-        }
+    let children = gauntlet.start_many(commands)?;
+    let results = drain_stream_outputs(children)?;
+    for (i, (bytes, status)) in results.into_iter().enumerate() {
         assert_eq!(
             String::from_utf8_lossy(&bytes),
             format!("fast-{i}\n"),
             "guest {i} stdout"
         );
-        assert_eq!(stream.wait()?.code(), Some(10 + i as i32), "guest {i} exit");
+        assert_eq!(status.code(), Some(10 + i as i32), "guest {i} exit");
     }
     Ok(())
 }
@@ -647,22 +595,12 @@ fn test_start_many_mb_output_no_deadlock(#[case] gauntlet: Gauntlet) -> Result<(
         gauntlet.run_sh("sleep 1; head -c 1000000 /dev/zero | tr '\\0' x"),
         gauntlet.run_sh("sleep 1; head -c 1000000 /dev/zero | tr '\\0' y"),
     ];
-    let children = gauntlet.run_cmd("/bin/sh").start_many(commands)?;
-    // Register every stream first, then drain.
-    let streams: Vec<_> = children
-        .into_iter()
-        .map(|child| child.stream_output())
-        .collect::<anyhow::Result<Vec<_>>>()?;
-    let mut lengths = Vec::new();
-    for mut streams in streams {
-        let rx = streams.stdout.take().expect("stdout piped by default");
-        let mut len = 0usize;
-        while let Ok(chunk) = rx.recv() {
-            len += chunk.len();
-        }
-        lengths.push(len);
-        assert_eq!(streams.wait()?.code(), Some(0));
+    let children = gauntlet.start_many(commands)?;
+    let results = drain_stream_outputs(children)?;
+    for (_, status) in &results {
+        assert_eq!(status.code(), Some(0));
     }
+    let lengths: Vec<usize> = results.iter().map(|(bytes, _)| bytes.len()).collect();
     assert_eq!(lengths, vec![1_000_000, 1_000_000]);
     Ok(())
 }
@@ -671,15 +609,9 @@ fn test_start_many_mb_output_no_deadlock(#[case] gauntlet: Gauntlet) -> Result<(
 /// (they are stopped at the execve barrier) and fails `start_many` cleanly.
 #[apply(gauntlet_lib_test)]
 fn test_start_many_fails_cleanly_on_bad_command(#[case] gauntlet: Gauntlet) -> Result<()> {
-    use std::ffi::OsStr;
-
-    // Probe through the raw mirage API (anyhow::Result): the gauntlet
-    // Command's `map_err(Into::into)` converts the error into `TestError`,
-    // which marks the current temp as failed — an *expected* error would
-    // preserve the temp dir and pollute the log even though the case passes.
-    let err: anyhow::Result<Vec<mirage::Child>> = gauntlet.mirage().start_many(vec![
-        ("/bin/true", Vec::<&OsStr>::new()),
-        ("/nonexistent-binary-xyz", Vec::<&OsStr>::new()),
+    let err = gauntlet.try_start_many(vec![
+        gauntlet.run_cmd("/bin/true"),
+        gauntlet.run_cmd("/nonexistent-binary-xyz"),
     ]);
     assert!(err.is_err(), "start_many must fail on a bad command");
     Ok(())
@@ -945,13 +877,10 @@ fn test_guest_entrypoint_guest_program(#[case] gauntlet: Gauntlet) -> Result<()>
 /// lands in a piped stdout the caller reads.
 #[apply(gauntlet_lib_test)]
 fn test_guest_closure_prints_to_piped_stdout(#[case] gauntlet: Gauntlet) -> Result<()> {
-    use std::io::Read;
     let mirage = gauntlet.mirage().stdout(Stdio::piped());
     let print_entry = register_guest_entrypoint!(&mirage, print_impl);
     let mut task = print_entry.spawn("hi".to_string())?;
-    let mut out = File::from(task.child.stdout.take().expect("stdout piped"));
-    let mut bytes = Vec::new();
-    out.read_to_end(&mut bytes).unwrap();
+    let bytes = task.child.read_stdout_to_end();
     assert_eq!(String::from_utf8_lossy(&bytes), "in-guest says: hi\n");
     let result: String = task.join()?;
     assert_eq!(result, "echo:hi");
@@ -994,13 +923,10 @@ fn test_guest_closure_direct_abort(#[case] gauntlet: Gauntlet) -> Result<()> {
 fn test_guest_closure_spawned_thread_panic_guest_survives(
     #[case] gauntlet: Gauntlet,
 ) -> Result<()> {
-    use std::io::Read;
     let mirage = gauntlet.mirage().stderr(Stdio::piped());
     let spawned = register_guest_entrypoint!(&mirage, spawned_thread_panic_unjoined_impl);
     let mut task = spawned.spawn(())?;
-    let mut err = File::from(task.child.stderr.take().expect("stderr piped"));
-    let mut bytes = Vec::new();
-    err.read_to_end(&mut bytes).unwrap();
+    let bytes = task.child.read_stderr_to_end();
     let _: () = task.join()?; // the guest survives the spawned thread's panic
     assert!(
         String::from_utf8_lossy(&bytes).contains("boom from a spawned thread"),
@@ -1056,7 +982,7 @@ fn test_guest_closure_multithreaded_embedder(#[case] gauntlet: Gauntlet) -> Resu
 /// performance match `Mirage::run` exactly.
 #[apply(gauntlet_lib_test)]
 fn test_run_async_exit_status(#[case] gauntlet: Gauntlet) -> Result<()> {
-    let status = block_on(gauntlet.mirage().run_async("/bin/sh", ["-c", "exit 7"]))?;
+    let status = block_on_single_poll(gauntlet.run_sh("exit 7").run_async())?;
     assert_eq!(status.code(), Some(7));
     // Same command via `run` (the blocking loop) for parity.
     let status = gauntlet.mirage().run("/bin/sh", ["-c", "exit 7"])?;
@@ -1068,13 +994,10 @@ fn test_run_async_exit_status(#[case] gauntlet: Gauntlet) -> Result<()> {
 /// reactor (using `tokio::io::unix::AsyncFd` on the SIGCHLD wakeup pipe).
 #[apply(gauntlet_lib_test)]
 fn test_tokio_run_async_reactor(#[case] gauntlet: Gauntlet) -> Result<()> {
-    let rt = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
-        .enable_all()
-        .build()?;
-    let mirage = gauntlet.mirage();
-    let status =
-        rt.block_on(async move { mirage.run_async("/bin/sh", ["-c", "exit 19"]).await })?;
+    let status = with_tokio_rt(
+        2,
+        || async move { gauntlet.run_sh("exit 19").run_async().await },
+    )?;
     assert_eq!(status.code(), Some(19));
     Ok(())
 }
@@ -1083,19 +1006,14 @@ fn test_tokio_run_async_reactor(#[case] gauntlet: Gauntlet) -> Result<()> {
 /// tasks on a single multi-threaded Tokio runtime.
 #[apply(gauntlet_lib_test)]
 fn test_spawn_async_many_guests(#[case] gauntlet: Gauntlet) -> Result<()> {
-    let rt = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(4)
-        .enable_all()
-        .build()?;
-    let mirage = gauntlet.mirage();
-    rt.block_on(async move {
+    with_tokio_rt(4, || async move {
         let commands = vec![
-            ("/bin/sh", vec!["-c", "exit 10"]),
-            ("/bin/sh", vec!["-c", "exit 20"]),
-            ("/bin/sh", vec!["-c", "exit 30"]),
-            ("/bin/sh", vec!["-c", "exit 40"]),
+            gauntlet.run_sh("exit 10"),
+            gauntlet.run_sh("exit 20"),
+            gauntlet.run_sh("exit 30"),
+            gauntlet.run_sh("exit 40"),
         ];
-        let children = mirage.spawn_async(commands)?;
+        let children = gauntlet.spawn_async(commands)?;
         assert_eq!(children.len(), 4);
 
         let mut statuses = Vec::new();
@@ -1104,7 +1022,7 @@ fn test_spawn_async_many_guests(#[case] gauntlet: Gauntlet) -> Result<()> {
             statuses.push(status.code());
         }
         assert_eq!(statuses, vec![Some(10), Some(20), Some(30), Some(40)]);
-        Ok::<(), anyhow::Error>(())
+        Ok(())
     })?;
     Ok(())
 }
@@ -1112,16 +1030,11 @@ fn test_spawn_async_many_guests(#[case] gauntlet: Gauntlet) -> Result<()> {
 /// Phase M4: `Mirage::spawn_async_one` — single guest running as a Tokio task.
 #[apply(gauntlet_lib_test)]
 fn test_spawn_async_one_guest(#[case] gauntlet: Gauntlet) -> Result<()> {
-    let rt = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
-        .enable_all()
-        .build()?;
-    let mirage = gauntlet.mirage();
-    rt.block_on(async move {
-        let child = mirage.spawn_async_one("/bin/sh", ["-c", "exit 25"])?;
+    with_tokio_rt(2, || async move {
+        let child = gauntlet.run_sh("exit 25").spawn_async()?;
         let status = child.wait_async().await?;
         assert_eq!(status.code(), Some(25));
-        Ok::<(), anyhow::Error>(())
+        Ok(())
     })?;
     Ok(())
 }
@@ -1130,41 +1043,23 @@ fn test_spawn_async_one_guest(#[case] gauntlet: Gauntlet) -> Result<()> {
 /// async tasks.
 #[apply(gauntlet_lib_test)]
 fn test_spawn_async_stream_output(#[case] gauntlet: Gauntlet) -> Result<()> {
-    let rt = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(3)
-        .enable_all()
-        .build()?;
-    let mirage = gauntlet.mirage().stdout(Stdio::piped());
-    rt.block_on(async move {
+    with_tokio_rt(3, || async move {
         let commands = vec![
-            ("/bin/sh", vec!["-c", "printf 'task-alpha\\n'; sleep 2"]),
-            ("/bin/sh", vec!["-c", "printf 'task-beta\\n'; sleep 2"]),
-            ("/bin/sh", vec!["-c", "printf 'task-gamma\\n'; sleep 2"]),
+            gauntlet.run_sh("printf 'task-alpha\\n'; sleep 2"),
+            gauntlet.run_sh("printf 'task-beta\\n'; sleep 2"),
+            gauntlet.run_sh("printf 'task-gamma\\n'; sleep 2"),
         ];
-        let children = mirage.spawn_async(commands)?;
+        let children = gauntlet.spawn_async(commands)?;
         assert_eq!(children.len(), 3);
 
-        let streams: Vec<_> = children
-            .into_iter()
-            .map(|child| child.stream_output())
-            .collect::<anyhow::Result<Vec<_>>>()?;
-
-        let mut outputs = Vec::new();
-        for mut stream in streams {
-            let rx = stream.stdout.take().expect("stdout piped");
-            let mut bytes = Vec::new();
-            while let Ok(chunk) = rx.recv() {
-                bytes.extend_from_slice(&chunk);
-            }
-            outputs.push(String::from_utf8_lossy(&bytes).to_string());
-            let status = stream.wait()?;
+        let results = drain_stream_outputs(children)?;
+        for (_, status) in &results {
             assert_eq!(status.code(), Some(0));
         }
-
-        assert_eq!(outputs[0], "task-alpha\n");
-        assert_eq!(outputs[1], "task-beta\n");
-        assert_eq!(outputs[2], "task-gamma\n");
-        Ok::<(), anyhow::Error>(())
+        assert_eq!(String::from_utf8_lossy(&results[0].0), "task-alpha\n");
+        assert_eq!(String::from_utf8_lossy(&results[1].0), "task-beta\n");
+        assert_eq!(String::from_utf8_lossy(&results[2].0), "task-gamma\n");
+        Ok(())
     })?;
     Ok(())
 }
@@ -1173,20 +1068,12 @@ fn test_spawn_async_stream_output(#[case] gauntlet: Gauntlet) -> Result<()> {
 /// runtime.
 #[apply(gauntlet_lib_test)]
 fn test_spawn_async_fanout_16_guests(#[case] gauntlet: Gauntlet) -> Result<()> {
-    let rt = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(8)
-        .enable_all()
-        .build()?;
-    let mirage = gauntlet.mirage();
-    rt.block_on(async move {
+    with_tokio_rt(8, || async move {
         const N: usize = 16;
         let commands: Vec<_> = (0..N)
-            .map(|i| {
-                let script = format!("exit {}", 10 + i);
-                ("/bin/sh", vec!["-c".to_string(), script])
-            })
+            .map(|i| gauntlet.run_sh(format!("exit {}", 10 + i)))
             .collect();
-        let children = mirage.spawn_async(commands)?;
+        let children = gauntlet.spawn_async(commands)?;
         assert_eq!(children.len(), N);
 
         let mut statuses = Vec::new();
@@ -1196,7 +1083,7 @@ fn test_spawn_async_fanout_16_guests(#[case] gauntlet: Gauntlet) -> Result<()> {
         }
         let expected: Vec<_> = (0..N).map(|i| Some(10 + i as i32)).collect();
         assert_eq!(statuses, expected);
-        Ok::<(), anyhow::Error>(())
+        Ok(())
     })?;
     Ok(())
 }
@@ -1206,50 +1093,29 @@ fn test_spawn_async_fanout_16_guests(#[case] gauntlet: Gauntlet) -> Result<()> {
 #[apply(gauntlet_lib_test)]
 fn test_spawn_async_mixed_vfs_io(#[case] gauntlet: Gauntlet) -> Result<()> {
     let gauntlet = gauntlet.with_tmp_bind_mount("/work", AccessMode::ReadWrite, |_| Ok(()));
-    let rt = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(4)
-        .enable_all()
-        .build()?;
-    let mirage = gauntlet.mirage().stdout(Stdio::piped());
-    rt.block_on(async move {
+    with_tokio_rt(4, || async move {
         const N: usize = 8;
         let commands: Vec<_> = (0..N)
             .map(|i| {
-                let script = format!(
+                gauntlet.run_sh(format!(
                     "printf 'payload-{i}' > /work/guest_{i}.txt; printf 'done-{i}\\n'; exit {code}",
                     code = 20 + i
-                );
-                ("/bin/sh", vec!["-c".to_string(), script])
+                ))
             })
             .collect();
-        let children = mirage.spawn_async(commands)?;
+        let children = gauntlet.spawn_async(commands)?;
         assert_eq!(children.len(), N);
 
-        let streams: Vec<_> = children
-            .into_iter()
-            .map(|child| child.stream_output())
-            .collect::<anyhow::Result<Vec<_>>>()?;
-
-        let mut outputs = Vec::new();
-        for (i, mut stream) in streams.into_iter().enumerate() {
-            let rx = stream.stdout.take().expect("stdout piped");
-            let mut bytes = Vec::new();
-            while let Ok(chunk) = rx.recv() {
-                bytes.extend_from_slice(&chunk);
-            }
-            outputs.push(String::from_utf8_lossy(&bytes).to_string());
-            let status = stream.wait()?;
+        let results = drain_stream_outputs(children)?;
+        for (i, (bytes, status)) in results.into_iter().enumerate() {
             assert_eq!(status.code(), Some(20 + i as i32));
-        }
-
-        for (i, out) in outputs.iter().enumerate() {
-            assert_eq!(out, &format!("done-{i}\n"));
+            assert_eq!(String::from_utf8_lossy(&bytes), format!("done-{i}\n"));
             let file_path = gauntlet.bind("/work").join(format!("guest_{i}.txt"));
             let content = fs::read_to_string(&file_path)?;
             assert_eq!(content, format!("payload-{i}"));
         }
 
-        Ok::<(), anyhow::Error>(())
+        Ok(())
     })?;
     Ok(())
 }
@@ -1340,7 +1206,7 @@ fn read_inherited_fd_impl(payload: InheritFdPayload) -> GuestResult<InheritFdOut
 /// spawn, restored after); the closure reads it to EOF inside the VFS.
 #[apply(gauntlet_lib_test)]
 fn test_guest_closure_inherited_pipe_fd(#[case] gauntlet: Gauntlet) -> Result<()> {
-    let (read_end, write_end) = test_pipe();
+    let (read_end, write_end) = cloexec_pipe()?;
     let payload = b"fd-inherited payload";
     unsafe {
         let n = libc::write(
@@ -1366,16 +1232,7 @@ fn test_guest_closure_inherited_pipe_fd(#[case] gauntlet: Gauntlet) -> Result<()
 /// no deadlock (the closure's reads unblock the producer).
 #[apply(gauntlet_lib_test)]
 fn test_guest_closure_inherited_fd_streaming(#[case] gauntlet: Gauntlet) -> Result<()> {
-    // The write end must be CLOEXEC: the guest inherits every non-CLOEXEC fd
-    // at spawn, so a held-open write end would be inherited too and EOF would
-    // never fire. `inherit_fd(read_end)` clears CLOEXEC on the read end only.
-    let mut fds = [0; 2];
-    assert_eq!(
-        unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) },
-        0,
-        "pipe2 failed"
-    );
-    let (read_end, write_end) = (fds[0], fds[1]);
+    let (read_end, write_end) = cloexec_pipe()?;
     let payload = vec![0xabu8; 256 * 1024]; // > 64KB pipe buffer
     let payload_len = payload.len();
     thread::spawn(move || {
@@ -1411,7 +1268,7 @@ fn test_guest_closure_inherited_fd_streaming(#[case] gauntlet: Gauntlet) -> Resu
 /// may have reused for an internal fd (undetectable by number alone).
 #[apply(gauntlet_lib_test)]
 fn test_guest_closure_inherited_fd_not_announced(#[case] gauntlet: Gauntlet) -> Result<()> {
-    let (read_end, _write_end) = test_pipe();
+    let (read_end, _write_end) = cloexec_pipe()?;
     // Deliberately NOT inherit_fd(read_end): the payload claims a number the
     // parent never announced.
     let mirage = gauntlet.mirage();
@@ -1759,33 +1616,21 @@ fn test_guest_efault_on_entry_syscalls_does_not_kill_guest(
 /// without cross-hypervisor SIGCHLD wakeup stealing (zero 500ms stalls).
 #[test]
 fn test_spawn_async_16_workers_no_sigchld_stalls() -> Result<()> {
-    let tmp = tempfile::tempdir()?;
-    let work = tmp.path().join("work");
-    fs::create_dir_all(&work)?;
-
-    let mirage = mirage::Mirage::new()
-        .mount(mirage::Mount::Bind {
-            mount_point: std::path::PathBuf::from("/work"),
-            host: work.clone(),
-            mode: Some(AccessMode::ReadWrite),
-        })
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+    let gauntlet = Gauntlet::bare(&GAUNTLET_ENV)
+        .via_library()
+        .with_mount(MountSpec::bind("/work").rw());
+    let work = gauntlet.bind("/work");
 
     const N: usize = 16;
-    let commands: Vec<(&str, Vec<String>)> = (0..N)
+    let commands: Vec<Command> = (0..N)
         .map(|i| {
-            (
-                "/bin/sh",
-                vec![
-                    "-c".to_string(),
-                    format!("printf 'w-{i}' > /work/w_{i}.txt && printf 'ok-{i}\\n'"),
-                ],
-            )
+            gauntlet.run_sh(format!(
+                "printf 'w-{i}' > /work/w_{i}.txt && printf 'ok-{i}\\n'"
+            ))
         })
         .collect();
     let start = std::time::Instant::now();
-    let children = mirage.spawn_async(commands)?;
+    let children = gauntlet.spawn_async(commands)?;
     let mut outputs = Vec::with_capacity(N);
     for child in children {
         let out = child.output()?;

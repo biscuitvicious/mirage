@@ -8,7 +8,7 @@
 - [x] **Step 4 (Action)** — [Composable Post-Run Assertions (`OutputCheck`, `PathCheck`, `OverlayCheck`, `BindCheck`)](#step-4-action--composable-post-run-assertions-outputcheck-pathcheck-overlaycheck-bindcheck)
 - [x] **Step 5 (Action)** — [First-Class In-Guest Probe Toolkit (`gauntlet::probe` + `gauntlet_probe!`) and Runtime/IPC/Identity Closure Migration](#step-5-action--first-class-in-guest-probe-toolkit-gauntletprobe--gauntlet_probe-and-runtimeipcidentity-closure-migration)
 - [x] **Step 6 (Action)** — [Migrate VFS & FS In-Guest Closure Suites onto `gauntlet_probe!`, `FsTree`, and `MountSpec`](#step-6-action--migrate-vfs--fs-in-guest-closure-suites-onto-gauntlet_probe-fstree-and-mountspec)
-- [ ] **Step 7 (Action)** — [Process, Pipeline, Async, CLI-Env Parity, Stress Deduplication, and Legacy Cleanup](#step-7-action--process-pipeline-async-cli-env-parity-stress-deduplication-and-legacy-cleanup)
+- [x] **Step 7 (Action)** — [Process, Pipeline, Async, CLI-Env Parity, Stress Deduplication, and Legacy Cleanup](#step-7-action--process-pipeline-async-cli-env-parity-stress-deduplication-and-legacy-cleanup)
 
 ---
 

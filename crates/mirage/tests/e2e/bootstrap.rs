@@ -745,99 +745,51 @@ fn test_bootstrap_mkdir_resurrects_intermediate_whiteout_and_respects_ro() -> Re
 /// (only default `PATH` and virtual `HOSTNAME`, no `HOME`/`TERM` leaks).
 #[test]
 fn test_clear_env_vs_default_inherit_e2e() -> Result<()> {
-    let mirage_bin = std::env::var_os("MIRAGE_BIN_PATH")
-        .unwrap_or_else(|| std::ffi::OsString::from(env!("CARGO_BIN_EXE_mirage")));
-    let run_cli = |args: &[&str]| -> Result<String> {
-        let out = std::process::Command::new(&mirage_bin)
-            .env("MIRAGE_E2E_INHERIT_PROBE", "from_host")
-            .env("HOME", "/fake/home")
-            .env("TERM", "fake-term")
-            .args(args)
-            .output()?;
-        assert!(
-            out.status.success(),
-            "mirage {args:?} failed: status={} stderr={}",
-            out.status,
-            String::from_utf8_lossy(&out.stderr)
-        );
-        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    let cli = Gauntlet::bare(&GAUNTLET_ENV).via_binary();
+    let with_probe = |g: &Gauntlet| -> Command {
+        g.run_sh("env")
+            .tracer_env("MIRAGE_E2E_INHERIT_PROBE", "from_host")
+            .tracer_env("HOME", "/fake/home")
+            .tracer_env("TERM", "fake-term")
     };
 
     // 1. Default CLI inherits host env, while HOSTNAME stays virtual.
-    let inherited = run_cli(&["--", "/bin/sh", "-c", "env"])?;
-    assert!(
-        inherited
-            .lines()
-            .any(|l| l == "MIRAGE_E2E_INHERIT_PROBE=from_host"),
-        "default CLI must inherit host env: {inherited}"
-    );
-    assert!(
-        inherited.lines().any(|l| l == "HOSTNAME=localhost"),
-        "default CLI must seed virtual HOSTNAME: {inherited}"
-    );
+    with_probe(&cli).ok().stdout(|o| {
+        o.has_line("MIRAGE_E2E_INHERIT_PROBE=from_host")
+            .has_line("HOSTNAME=localhost")
+    });
 
     // 2. --clear-env drops host vars including HOME and TERM.
-    let cleared = run_cli(&["--clear-env", "--", "/bin/sh", "-c", "env"])?;
-    assert!(
-        !cleared
-            .lines()
-            .any(|l| l.starts_with("MIRAGE_E2E_INHERIT_PROBE=")),
-        "--clear-env leaked probe var: {cleared}"
-    );
-    assert!(
-        !cleared.lines().any(|l| l.starts_with("HOME=")),
-        "--clear-env leaked HOME: {cleared}"
-    );
-    assert!(
-        !cleared.lines().any(|l| l.starts_with("TERM=")),
-        "--clear-env leaked TERM: {cleared}"
-    );
-    assert!(
-        cleared
-            .lines()
-            .any(|l| l == "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"),
-        "--clear-env missing default PATH: {cleared}"
-    );
-    assert!(
-        cleared.lines().any(|l| l == "HOSTNAME=localhost"),
-        "--clear-env missing virtual HOSTNAME: {cleared}"
-    );
+    let cli_clear = cli.clear_env(true);
+    with_probe(&cli_clear).ok().stdout(|o| {
+        o.not_contains("MIRAGE_E2E_INHERIT_PROBE=")
+            .not_contains("HOME=")
+            .not_contains("TERM=")
+            .has_line("PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin")
+            .has_line("HOSTNAME=localhost")
+    });
 
     // 3. -i with explicit -e inherits/sets only requested vars.
-    let selective = run_cli(&[
-        "-i",
-        "-e",
-        "MIRAGE_E2E_INHERIT_PROBE",
-        "-e",
-        "CUSTOM=ok",
-        "--",
-        "/bin/sh",
-        "-c",
-        "env",
-    ])?;
-    assert!(
-        selective
-            .lines()
-            .any(|l| l == "MIRAGE_E2E_INHERIT_PROBE=from_host"),
-        "-i -e KEY did not inherit: {selective}"
-    );
-    assert!(
-        selective.lines().any(|l| l == "CUSTOM=ok"),
-        "-i -e KEY=VAL missing: {selective}"
-    );
-    assert!(!selective.lines().any(|l| l.starts_with("HOME=")));
-    assert!(!selective.lines().any(|l| l.starts_with("TERM=")));
+    with_probe(&cli_clear)
+        .guest_inherit_env("MIRAGE_E2E_INHERIT_PROBE")
+        .guest_env("CUSTOM", "ok")
+        .ok()
+        .stdout(|o| {
+            o.has_line("MIRAGE_E2E_INHERIT_PROBE=from_host")
+                .has_line("CUSTOM=ok")
+                .not_contains("HOME=")
+                .not_contains("TERM=")
+        });
 
     // 4. Library inherits host env by default; .clear_env(true) strips HOME/TERM.
-    let g_env = Gauntlet::bare(&GAUNTLET_ENV);
     let (guest_path, guest_host) =
-        gauntlet_probe!(&g_env, |_p| -> (Option<String>, Option<String>) {
+        gauntlet_probe!(&cli, |_p| -> (Option<String>, Option<String>) {
             Ok((std::env::var("PATH").ok(), std::env::var("HOSTNAME").ok()))
         })?;
     assert_eq!(guest_path, std::env::var("PATH").ok());
     assert_eq!(guest_host.as_deref(), Some("localhost"));
 
-    let g_clear = g_env.clear_env(true).with_env("LIB_VAR", "1");
+    let g_clear = cli.clear_env(true).with_env("LIB_VAR", "1");
     let vars: std::collections::HashMap<String, String> =
         gauntlet_probe!(&g_clear, |_p| -> Vec<(String, String)> {
             Ok(std::env::vars().collect())

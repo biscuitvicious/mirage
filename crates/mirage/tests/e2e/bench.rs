@@ -1,6 +1,6 @@
 use std::fs::write;
 
-use crate::{GAUNTLET_ENV, block_on, gauntlet_lib_test, gauntlet_test};
+use crate::{GAUNTLET_ENV, gauntlet_lib_test, gauntlet_test};
 use gauntlet::*;
 use mirage::AccessMode;
 use rstest::rstest;
@@ -101,15 +101,16 @@ fn test_io_loop_read_close_async(#[case] gauntlet: Gauntlet) -> Result<()> {
     gauntlet::init_bench_tracing();
     let mirage = gauntlet.with_mount(scout.mount()).mirage();
     let iterations = if gauntlet.seccomp { 500 } else { 50 };
-    let status = block_on(mirage.clone().run_async(
-        scout.guest_cmd.to_string_lossy().into_owned(),
-        [
-            "io_loop",
-            "/work/payload.bin",
-            &iterations.to_string(),
-            "4096",
-        ],
-    ))?;
+    let status = block_on_single_poll(
+        gauntlet
+            .run_scout([
+                "io_loop",
+                "/work/payload.bin",
+                &iterations.to_string(),
+                "4096",
+            ])
+            .run_async(),
+    )?;
     assert_eq!(status.code(), Some(0));
     let status = mirage.run(
         scout.guest_cmd.to_string_lossy().into_owned(),
@@ -132,19 +133,18 @@ fn test_mixed_io_and_nop_async(#[case] gauntlet: Gauntlet) -> Result<()> {
         write(bind.join("payload.bin"), vec![0u8; 512 * 1024])?;
         Ok(())
     });
-    let scout = gauntlet.env.scout.clone();
     gauntlet::init_bench_tracing();
-    let mirage = gauntlet.with_mount(scout.mount()).mirage();
-    let status = block_on(mirage.run_async(
-        scout.guest_cmd.to_string_lossy().into_owned(),
-        [
-            "-r",
-            "nop_loop 20000",
-            "-g",
-            "-r",
-            "io_loop /work/payload.bin 200 8192",
-        ],
-    ))?;
+    let status = block_on_single_poll(
+        gauntlet
+            .run_scout([
+                "-r",
+                "nop_loop 20000",
+                "-g",
+                "-r",
+                "io_loop /work/payload.bin 200 8192",
+            ])
+            .run_async(),
+    )?;
     assert_eq!(status.code(), Some(0));
     Ok(())
 }
@@ -180,13 +180,8 @@ echo "tar_stress: $N parallel roundtrips OK ($FILES_A files each)" >&2
     let gauntlet = gauntlet
         .with_tmp_bind_mount("/work", None, |_| Ok(()))
         .with_bind_mount(TAR_GUEST_PATH, alpine_tar, AccessMode::ReadOnly);
-    let scout = gauntlet.env.scout.clone();
     gauntlet::init_bench_tracing();
-    let mirage = gauntlet.with_mount(scout.mount()).mirage();
-    let status = block_on(mirage.run_async(
-        scout.guest_cmd.to_string_lossy().into_owned(),
-        ["-t", "2", "-s", &script],
-    ))?;
+    let status = block_on_single_poll(gauntlet.run_scout(["-t", "2", "-s", &script]).run_async())?;
     assert_eq!(status.code(), Some(0));
     Ok(())
 }
@@ -215,9 +210,8 @@ fn test_many_guests_one_loop_vs_threads(#[case] gauntlet: Gauntlet) -> Result<()
 
     // (a) One loop: all N guests multiplexed on a single hypervisor thread.
     let t0 = std::time::Instant::now();
-    let children = mirage
-        .clone()
-        .start_many(vec![(cmd.clone(), args.to_vec()); N])?;
+    let commands: Vec<Command> = (0..N).map(|_| gauntlet.run_scout(args)).collect();
+    let children = gauntlet.start_many(commands)?;
     for child in children {
         child.wait()?;
     }
@@ -240,19 +234,14 @@ fn test_many_guests_one_loop_vs_threads(#[case] gauntlet: Gauntlet) -> Result<()
 
     // (c) Tokio multi-tracer: N concurrent guests spawned via spawn_async.
     let t0 = std::time::Instant::now();
-    let rt = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(N)
-        .enable_all()
-        .build()?;
-    rt.block_on(async {
-        let children = mirage
-            .clone()
-            .spawn_async(vec![(cmd.clone(), args.to_vec()); N])?;
+    with_tokio_rt(N, || async {
+        let commands: Vec<Command> = (0..N).map(|_| gauntlet.run_scout(args)).collect();
+        let children = gauntlet.spawn_async(commands)?;
         for child in children {
             let status = child.wait_async().await?;
             assert!(status.success());
         }
-        Ok::<(), anyhow::Error>(())
+        Ok(())
     })?;
     let async_wall = t0.elapsed();
 

@@ -22,6 +22,7 @@ use mirage::{Child, Mount, Output, Pipeline, Stdio};
 use crate::{
     Gauntlet, GauntletTemp, Result, TestError,
     args::IntoArgs,
+    async_util::ChildExt,
     capture::{self, StreamType},
     mount::MountExt,
     output::{Capture, Invocation, OutputInspector, Report},
@@ -49,7 +50,7 @@ pub struct Command {
     mirage_cmd_path: PathBuf,
     execution: Execution,
     seccomp: bool,
-    clear_env: bool,
+    clear_env: Option<bool>,
     gauntlet_mounts: Vec<Mount>,
     gauntlet_envs: HashMap<OsString, OsString>,
     gauntlet_workdir: Option<OsString>,
@@ -59,6 +60,8 @@ pub struct Command {
     args: Vec<OsString>,
     mounts: Vec<Mount>,
     envs: HashMap<OsString, OsString>,
+    guest_envs: Vec<OsString>,
+    tracer_envs: HashMap<OsString, OsString>,
     workdir: Option<OsString>,
     mkdir: bool,
     uid: Option<u32>,
@@ -119,6 +122,8 @@ impl Command {
             args,
             mounts: Vec::new(),
             envs: HashMap::new(),
+            guest_envs: Vec::new(),
+            tracer_envs: HashMap::new(),
             workdir: None,
             mkdir: gauntlet.mkdir,
             uid: gauntlet.uid,
@@ -213,7 +218,7 @@ impl Command {
 
     /// Start the guest with a clean environment (`--clear-env`).
     pub fn clear_env(mut self, clear: bool) -> Self {
-        self.clear_env = clear;
+        self.clear_env = Some(clear);
         self
     }
 
@@ -230,6 +235,30 @@ impl Command {
     ) -> Self {
         self.envs
             .extend(envs.into_iter().map(|(k, v)| (k.into(), v.into())));
+        self
+    }
+
+    /// Pass an explicit guest environment assignment (`-e KEY=VAL` in binary
+    /// mode, `Mirage::env("KEY=VAL")` in library mode).
+    pub fn guest_env(mut self, key: impl Into<OsString>, val: impl Into<OsString>) -> Self {
+        let mut entry = key.into();
+        entry.push("=");
+        entry.push(val.into());
+        self.guest_envs.push(entry);
+        self
+    }
+
+    /// Inherit a single host environment variable into the guest (`-e KEY` in
+    /// binary mode, `Mirage::env("KEY")` in library mode).
+    pub fn guest_inherit_env(mut self, key: impl Into<OsString>) -> Self {
+        self.guest_envs.push(key.into());
+        self
+    }
+
+    /// Set an environment variable on the tracer (`mirage` binary) process
+    /// without injecting it into the guest via `-e` or `Mirage::env`.
+    pub fn tracer_env(mut self, key: impl Into<OsString>, val: impl Into<OsString>) -> Self {
+        self.tracer_envs.insert(key.into(), val.into());
         self
     }
 
@@ -356,29 +385,43 @@ impl Command {
     /// Compose this command as the **left** side of a two-guest pipeline with
     /// `right` ([`mirage::Pipeline`], Phase 8): the left guest's stdout feeds
     /// the right guest's stdin over one shared pipe, both hypervisors on their
-    /// own threads. Run with [`mirage::Pipeline::run`] (returns
-    /// `(left_status, right_status)`) or [`mirage::Pipeline::start`] (live
-    /// [`mirage::PipelineChild`] — read the right guest's captured output via
-    /// `child.right.stdout`).
+    /// own threads. Both commands' actual programs and arguments are forwarded.
     #[track_caller]
-    pub fn pipe(self, right: Command) -> Pipeline {
+    pub fn pipe(self, right: Command) -> GauntletPipeline {
         self.require_library("pipe()");
-        self.build_mirage().pipe(right.build_mirage())
+        let left_mirage = self.build_mirage();
+        let right_mirage = right.build_mirage();
+        GauntletPipeline {
+            pipeline: left_mirage.pipe(right_mirage),
+            left_program: self.program,
+            left_args: self.args,
+            right_program: right.program,
+            right_args: right.args,
+        }
     }
 
-    /// Multiplex several commands onto **one** hypervisor loop (Phase 9,
-    /// `mirage::Bootstrap::start_many`): this command contributes the mirage
-    /// configuration (mounts, env, stdio defaults) and `others` are the
-    /// guests (their programs/args are used). Returns one live
-    /// `mirage::Child` per guest, each reporting its own status
-    /// independently.
+    /// Run this command to completion through the async hypervisor loop
+    /// (`Mirage::run_async`). Library backend only.
+    pub async fn run_async(self) -> Result<std::process::ExitStatus> {
+        self.require_library("run_async()");
+        self.build_mirage()
+            .run_async(self.program, self.args)
+            .await
+            .map_err(TestError::from)
+    }
+
+    /// Spawn this command as an async guest on the active Tokio runtime (or
+    /// standalone poll fallback). Library backend only.
     #[track_caller]
-    pub fn start_many(self, others: Vec<Command>) -> Result<Vec<mirage::Child>> {
-        self.require_library("start_many()");
-        let mirage = self.build_mirage();
-        let pairs: Vec<(OsString, Vec<OsString>)> =
-            others.into_iter().map(|c| (c.program, c.args)).collect();
-        mirage.start_many(pairs).map_err(Into::into)
+    pub fn spawn_async(self) -> Result<Child> {
+        self.require_library("spawn_async()");
+        self.build_mirage()
+            .spawn_async_one(self.program, self.args)
+            .map_err(TestError::from)
+    }
+
+    pub(crate) fn into_program_args(self) -> (OsString, Vec<OsString>) {
+        (self.program, self.args)
     }
 
     #[track_caller]
@@ -536,11 +579,13 @@ impl Command {
         let mut mirage = mirage::Mirage::new()
             .mounts(merged_mounts)
             .seccomp(self.seccomp)
-            .clear_env(self.clear_env)
             .mkdir(self.mkdir)
             .stdin(self.stdin.unwrap_or(Stdio::Inherit))
             .stdout(self.stdout.unwrap_or(Stdio::Piped))
             .stderr(self.stderr.unwrap_or(Stdio::Piped));
+        if let Some(clear) = self.clear_env {
+            mirage = mirage.clear_env(clear);
+        }
         if let Some(root) = &self.rootfs {
             mirage = mirage.rootfs_mount(root.clone());
         }
@@ -576,6 +621,9 @@ impl Command {
             assignment.push("=");
             assignment.push(v);
             mirage = mirage.env(assignment);
+        }
+        for entry in &self.guest_envs {
+            mirage = mirage.env(entry.clone());
         }
         mirage
     }
@@ -659,10 +707,12 @@ impl Command {
                 let mut mirage = mirage::Mirage::new()
                     .mounts(merged_mounts.clone())
                     .seccomp(self.seccomp)
-                    .clear_env(self.clear_env)
                     .mkdir(self.mkdir)
                     .stdout_fd(stdout_raw_fd)
                     .stderr_fd(stderr_raw_fd);
+                if let Some(clear) = self.clear_env {
+                    mirage = mirage.clear_env(clear);
+                }
                 if let Some(root) = &self.rootfs {
                     mirage = mirage.rootfs_mount(root.clone());
                 }
@@ -687,14 +737,34 @@ impl Command {
                 if let Some(domainname) = &self.domainname {
                     mirage = mirage.domainname(domainname.clone());
                 }
+                let skip_tracer_defaults = self.clear_env.unwrap_or(self.rootfs.is_some());
                 for (k, v) in &env_vars {
-                    if self.clear_env && k == "PATH" {
+                    if self.tracer_envs.contains_key(k) {
+                        continue;
+                    }
+                    if skip_tracer_defaults
+                        && !self.envs.contains_key(k)
+                        && !self.gauntlet_envs.contains_key(k)
+                        && matches!(
+                            k.to_str(),
+                            Some(
+                                "PATH"
+                                    | RUST_LOG
+                                    | RUST_BACKTRACE
+                                    | MIRAGE_LOG_FILE
+                                    | MIRAGE_SECCOMP
+                            )
+                        )
+                    {
                         continue;
                     }
                     let mut assignment = k.clone();
                     assignment.push("=");
                     assignment.push(v);
                     mirage = mirage.env(assignment);
+                }
+                for entry in &self.guest_envs {
+                    mirage = mirage.env(entry.clone());
                 }
 
                 if self.bench_echo {
@@ -842,8 +912,13 @@ impl Command {
             args.push(OsStr::new("--no-seccomp").to_os_string());
         }
 
-        if self.clear_env {
+        if self.clear_env == Some(true) {
             args.push(OsStr::new("--clear-env").to_os_string());
+        }
+
+        for entry in &self.guest_envs {
+            args.push(OsStr::new("-e").to_os_string());
+            args.push(entry.clone());
         }
 
         // `--` prevents mirage from consuming short flags meant for the
@@ -884,10 +959,54 @@ impl Command {
             .entry(OsStr::new(RUST_BACKTRACE).to_os_string())
             .or_insert_with(|| OsStr::new("1").to_os_string());
 
+        env_vars.extend(self.tracer_envs.clone());
         env_vars.extend(self.gauntlet_envs.clone());
         env_vars.extend(self.envs.clone());
 
         env_vars
+    }
+}
+
+/// Two-guest pipeline built from [`Command::pipe`], carrying both commands'
+/// programs and arguments so callers never specify them twice.
+pub struct GauntletPipeline {
+    pipeline: Pipeline,
+    left_program: OsString,
+    left_args: Vec<OsString>,
+    right_program: OsString,
+    right_args: Vec<OsString>,
+}
+
+impl GauntletPipeline {
+    pub fn start(self) -> Result<mirage::PipelineChild> {
+        self.pipeline
+            .start(
+                self.left_program,
+                self.left_args,
+                self.right_program,
+                self.right_args,
+            )
+            .map_err(TestError::from)
+    }
+
+    pub fn run(self) -> Result<(std::process::ExitStatus, std::process::ExitStatus)> {
+        self.pipeline
+            .run(
+                self.left_program,
+                self.left_args,
+                self.right_program,
+                self.right_args,
+            )
+            .map_err(TestError::from)
+    }
+
+    /// Start the pipeline, drain the right guest's piped stdout to EOF, and
+    /// wait for both exit statuses.
+    pub fn output(self) -> Result<(std::process::ExitStatus, std::process::ExitStatus, Vec<u8>)> {
+        let mut pipe = self.start()?;
+        let bytes = pipe.right.read_stdout_to_end();
+        let (left, right) = pipe.wait()?;
+        Ok((left, right, bytes))
     }
 }
 

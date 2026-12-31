@@ -1861,47 +1861,18 @@ fn test_shadow_mount_truth_table() -> Result<()> {
 /// `workdir = /`, and appends user `-m` overrides last.
 #[test]
 fn test_rootfs_macro_cli_and_library_e2e() -> Result<()> {
-    let mirage_bin = std::env::var_os("MIRAGE_BIN_PATH")
-        .unwrap_or_else(|| std::ffi::OsString::from(env!("CARGO_BIN_EXE_mirage")));
-
-    let tmp = tempfile::tempdir()?;
+    let base = Gauntlet::bare(&GAUNTLET_ENV).via_binary();
+    let alpine_parent = base.tmp.create_dir("alpine_parent");
     let alpine_tmp = gauntlet::alpine::AlpineTar::new(GAUNTLET_ENV.alpine.tar_path())
-        .install_in_tmp_dir_in(tmp.path())?;
+        .install_in_tmp_dir_in(&alpine_parent)?;
     let alpine_path = alpine_tmp.path().to_path_buf();
-    let upper = tmp.path().join("upper");
-    let host_data = tmp.path().join("data");
-    let host_tmp = tmp.path().join("host_tmp");
-    let ephemeral_parent = tmp.path().join("ephemeral_parent");
-    for d in [&upper, &host_data, &host_tmp, &ephemeral_parent] {
-        fs::create_dir_all(d)?;
-    }
+    let upper = base.tmp.create_dir("upper");
+    let host_data = base.tmp.create_dir("data");
+    let host_tmp = base.tmp.create_dir("host_tmp");
+    let ephemeral_parent = base.tmp.create_dir("ephemeral_parent");
     fs::write(host_data.join("greeting.txt"), b"from_data")?;
 
-    let count_ephemeral = || -> usize {
-        fs::read_dir(&ephemeral_parent)
-            .map(|rd| {
-                rd.filter_map(|e| e.ok())
-                    .filter(|e| {
-                        e.file_name()
-                            .to_string_lossy()
-                            .starts_with("mirage-scratch-")
-                    })
-                    .count()
-            })
-            .unwrap_or(0)
-    };
-
-    let run_cli = |args: &[std::ffi::OsString]| -> std::process::Output {
-        std::process::Command::new(&mirage_bin)
-            .env("TMPDIR", &ephemeral_parent)
-            .env("MIRAGE_ROOTFS_PROBE", "from_host")
-            .env("HOME", "/fake/home")
-            .env("TERM", "fake-term")
-            .args(args)
-            .output()
-            .expect("spawn mirage")
-    };
-    let os = |s: &str| std::ffi::OsString::from(s);
+    let rootfs_bind = base.with_rootfs(&alpine_path);
 
     // 1. CLI plain bind `--rootfs <alpine>`: pwd == /, clean env, /proc, /dev, /sys:ro, ephemeral /tmp.
     let sys_check = if std::path::Path::new("/sys").is_dir() {
@@ -1919,120 +1890,63 @@ fn test_rootfs_macro_cli_and_library_e2e() -> Result<()> {
          test \"$(cat /tmp/ephemeral.txt)\" = ephem; \
          env"
     );
-    let out = run_cli(&[
-        os("--rootfs"),
-        alpine_path.clone().into_os_string(),
-        os("-e"),
-        os("CUSTOM=yes"),
-        os("--"),
-        os("/bin/sh"),
-        os("-c"),
-        os(&script),
-    ]);
-    assert!(
-        out.status.success(),
-        "cli --rootfs bind failed: status={} stderr={}",
-        out.status,
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let env_out = String::from_utf8_lossy(&out.stdout);
-    assert!(
-        !env_out
-            .lines()
-            .any(|l| l.starts_with("MIRAGE_ROOTFS_PROBE=")),
-        "{env_out}"
-    );
-    assert!(
-        !env_out.lines().any(|l| l.starts_with("HOME=")),
-        "{env_out}"
-    );
-    assert!(
-        !env_out.lines().any(|l| l.starts_with("TERM=")),
-        "{env_out}"
-    );
-    assert!(
-        env_out
-            .lines()
-            .any(|l| l == "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"),
-        "missing default PATH: {env_out}"
-    );
-    assert!(
-        env_out.lines().any(|l| l == "HOSTNAME=localhost"),
-        "{env_out}"
-    );
-    assert!(env_out.lines().any(|l| l == "CUSTOM=yes"), "{env_out}");
+    rootfs_bind
+        .run_sh(&script)
+        .tracer_env("TMPDIR", &ephemeral_parent)
+        .tracer_env("MIRAGE_ROOTFS_PROBE", "from_host")
+        .tracer_env("HOME", "/fake/home")
+        .tracer_env("TERM", "fake-term")
+        .guest_env("CUSTOM", "yes")
+        .ok()
+        .stdout(|o| {
+            o.not_contains("MIRAGE_ROOTFS_PROBE=")
+                .not_contains("HOME=")
+                .not_contains("TERM=")
+                .has_line("PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin")
+                .has_line("HOSTNAME=localhost")
+                .has_line("CUSTOM=yes")
+        });
     assert!(!alpine_path.join("tmp/ephemeral.txt").exists());
-    assert_eq!(count_ephemeral(), 0, "ephemeral /tmp leaked on exit 0");
+    assert_no_temp_leaks(&ephemeral_parent, "mirage-scratch-");
 
     // 2. Ephemeral /tmp is also cleaned up on non-zero guest exit.
-    let fail_out = run_cli(&[
-        os("--rootfs"),
-        alpine_path.clone().into_os_string(),
-        os("--"),
-        os("/bin/sh"),
-        os("-c"),
-        os("echo temp > /tmp/fail_ephem.txt && exit 1"),
-    ]);
-    assert_eq!(fail_out.status.code(), Some(1));
-    assert_eq!(count_ephemeral(), 0, "ephemeral /tmp leaked on exit 1");
+    rootfs_bind
+        .run_sh("echo temp > /tmp/fail_ephem.txt && exit 1")
+        .tracer_env("TMPDIR", &ephemeral_parent)
+        .exit(1);
+    assert_no_temp_leaks(&ephemeral_parent, "mirage-scratch-");
 
     // 3. CLI overlay `--rootfs <alpine>:lo,<upper>:up` writes land in upper, not lower.
-    let ovl_spec = format!("{}:lo,{}:up", alpine_path.display(), upper.display());
-    let ovl_out = run_cli(&[
-        os("--rootfs"),
-        os(&ovl_spec),
-        os("--"),
-        os("/bin/sh"),
-        os("-c"),
-        os("printf 'layered' > /etc/mirage_rootfs_ovl"),
-    ]);
-    assert!(
-        ovl_out.status.success(),
-        "cli --rootfs overlay failed: status={} stderr={}",
-        ovl_out.status,
-        String::from_utf8_lossy(&ovl_out.stderr)
+    let rootfs_ovl = base.with_rootfs_mount(
+        MountSpec::overlay("/")
+            .lower_dir(&alpine_path)
+            .upper_dir(&upper),
     );
+    rootfs_ovl
+        .run_sh("printf 'layered' > /etc/mirage_rootfs_ovl")
+        .tracer_env("TMPDIR", &ephemeral_parent)
+        .ok();
     assert_eq!(fs::read(upper.join("etc/mirage_rootfs_ovl"))?, b"layered");
     assert!(!alpine_path.join("etc/mirage_rootfs_ovl").exists());
 
     // 4. CLI overrides: -w /tmp, -m /data:<host>:ro, and -m /tmp:<host_tmp>.
-    let override_out = run_cli(&[
-        os("--rootfs"),
-        alpine_path.clone().into_os_string(),
-        os("-w"),
-        os("/tmp"),
-        os("-m"),
-        os(&format!("/data:{}:ro", host_data.display())),
-        os("-m"),
-        os(&format!("/tmp:{}", host_tmp.display())),
-        os("--"),
-        os("/bin/sh"),
-        os("-c"),
-        os(
+    rootfs_bind
+        .with_workdir("/tmp")
+        .with_mount(MountSpec::bind("/data").ro().host(&host_data))
+        .with_mount(MountSpec::bind("/tmp").host(&host_tmp))
+        .run_sh(
             "set -e; test \"$(pwd)\" = /tmp; test \"$(cat /data/greeting.txt)\" = from_data; ! touch /data/ro_fail 2>/dev/null; printf 'persist' > /tmp/keep.txt",
-        ),
-    ]);
-    assert!(
-        override_out.status.success(),
-        "cli --rootfs overrides failed: status={} stderr={}",
-        override_out.status,
-        String::from_utf8_lossy(&override_out.stderr)
-    );
+        )
+        .tracer_env("TMPDIR", &ephemeral_parent)
+        .ok();
     assert_eq!(fs::read(host_tmp.join("keep.txt"))?, b"persist");
-    assert_eq!(
-        count_ephemeral(),
-        0,
-        "user /tmp mount must not create ephemeral tmpdir"
-    );
+    assert_no_temp_leaks(&ephemeral_parent, "mirage-scratch-");
 
-    // 5. Library `Mirage::new().rootfs(...)`: default workdir=/, clear_env=true, ephemeral /tmp.
-    let lib_out = mirage::Mirage::new().rootfs(&alpine_path).output(
-        "/bin/sh",
-        [
-            "-c",
-            "set -e; test \"$(pwd)\" = /; printf 'lib' > /tmp/lib_ephem.txt; env",
-        ],
-    )?;
+    // 5. Library `rootfs`: default workdir=/, clear_env=true, ephemeral /tmp.
+    let lib_out = rootfs_bind
+        .via_library()
+        .run_sh("set -e; test \"$(pwd)\" = /; printf 'lib' > /tmp/lib_ephem.txt; env")
+        .output()?;
     assert!(
         lib_out.status.success(),
         "lib rootfs failed: stderr={}",
@@ -2051,22 +1965,17 @@ fn test_rootfs_macro_cli_and_library_e2e() -> Result<()> {
     );
     assert!(!alpine_path.join("tmp/lib_ephem.txt").exists());
 
-    // 6. Library `Mirage::new().rootfs_mount(Overlay)` writes to upper, not lower.
-    let lib_upper = tmp.path().join("lib_upper");
-    fs::create_dir_all(&lib_upper)?;
-    let lib_ovl_out = mirage::Mirage::new()
-        .rootfs_mount(mirage::Mount::Overlay {
-            mount_point: std::path::PathBuf::from("/"),
-            layers: vec![
-                mirage::tracer::vfs::OverlayLayer::Lower {
-                    path: alpine_path.clone(),
-                },
-                mirage::tracer::vfs::OverlayLayer::Upper {
-                    path: lib_upper.clone(),
-                },
-            ],
-        })
-        .output("/bin/sh", ["-c", "printf 'lib_ovl' > /etc/lib_rootfs_ovl"])?;
+    // 6. Library `with_rootfs_mount(Overlay)` writes to upper, not lower.
+    let lib_upper = base.tmp.create_dir("lib_upper");
+    let lib_ovl_out = base
+        .via_library()
+        .with_rootfs_mount(
+            MountSpec::overlay("/")
+                .lower_dir(&alpine_path)
+                .upper_dir(&lib_upper),
+        )
+        .run_sh("printf 'lib_ovl' > /etc/lib_rootfs_ovl")
+        .output()?;
     assert!(
         lib_ovl_out.status.success(),
         "lib rootfs_mount overlay failed: stderr={}",
@@ -2083,42 +1992,12 @@ fn test_rootfs_macro_cli_and_library_e2e() -> Result<()> {
 /// up on both exit 0 and exit 1.
 #[test]
 fn test_scratch_mount_e2e() -> Result<()> {
-    let mirage_bin = std::env::var_os("MIRAGE_BIN_PATH")
-        .unwrap_or_else(|| std::ffi::OsString::from(env!("CARGO_BIN_EXE_mirage")));
-
-    let tmp = tempfile::tempdir()?;
-    let ephemeral_parent = tmp.path().join("ephemeral_parent");
-    let underlying = tmp.path().join("underlying");
-    fs::create_dir_all(&ephemeral_parent)?;
-    fs::create_dir_all(&underlying)?;
+    let base = Gauntlet::bare(&GAUNTLET_ENV).via_binary();
+    let ephemeral_parent = base.tmp.create_dir("ephemeral_parent");
+    let underlying = base.tmp.create_dir("underlying");
     fs::write(underlying.join("host_secret.txt"), b"secret")?;
 
-    let count_scratch = || -> usize {
-        fs::read_dir(&ephemeral_parent)
-            .map(|rd| {
-                rd.filter_map(|e| e.ok())
-                    .filter(|e| {
-                        e.file_name()
-                            .to_string_lossy()
-                            .starts_with("mirage-scratch-")
-                    })
-                    .count()
-            })
-            .unwrap_or(0)
-    };
-
-    let run_cli = |script: &str| -> std::process::Output {
-        let mut mount_arg = std::ffi::OsString::from(&underlying);
-        mount_arg.push(":scratch");
-        std::process::Command::new(&mirage_bin)
-            .env("TMPDIR", &ephemeral_parent)
-            .arg("-m")
-            .arg(mount_arg)
-            .args(["--", "/bin/sh", "-c", script])
-            .output()
-            .expect("spawn mirage")
-    };
-
+    let g = base.with_mount(MountSpec::scratch(&underlying));
     let u = underlying.display();
     let script1 = format!(
         "set -e; \
@@ -2131,48 +2010,34 @@ fn test_scratch_mount_e2e() -> Result<()> {
          rm '{u}/link'; \
          test \"$(cat '{u}/b.txt')\" = hello"
     );
-    let out1 = run_cli(&script1);
-    assert!(
-        out1.status.success(),
-        "scratch CLI run 1 failed: status={} stderr={}",
-        out1.status,
-        String::from_utf8_lossy(&out1.stderr)
-    );
+    g.run_sh(&script1)
+        .tracer_env("TMPDIR", &ephemeral_parent)
+        .ok();
     assert_eq!(fs::read(underlying.join("host_secret.txt"))?, b"secret");
     assert!(!underlying.join("b.txt").exists());
     assert!(!underlying.join("sub").exists());
-    assert_eq!(count_scratch(), 0, "scratch dir leaked on exit 0");
+    assert_no_temp_leaks(&ephemeral_parent, "mirage-scratch-");
 
     // Second run is isolated and cleans up on non-zero exit.
     let script2 = format!("test ! -e '{u}/b.txt' && echo x > '{u}/fail.txt' && exit 1");
-    let out2 = run_cli(&script2);
-    assert_eq!(out2.status.code(), Some(1));
+    g.run_sh(&script2)
+        .tracer_env("TMPDIR", &ephemeral_parent)
+        .exit(1);
     assert!(!underlying.join("fail.txt").exists());
-    assert_eq!(count_scratch(), 0, "scratch dir leaked on exit 1");
+    assert_no_temp_leaks(&ephemeral_parent, "mirage-scratch-");
 
     // Library API `Mount::Scratch`: RW, isolated across runs.
-    let lib1 = mirage::Mirage::new()
-        .mount(mirage::Mount::Scratch {
-            mount_point: underlying.clone(),
-        })
-        .output(
-            "/bin/sh",
-            [
-                "-c",
-                &format!(
-                    "set -e; test ! -e '{u}/host_secret.txt'; printf 'lib' > '{u}/lib.txt'; cat '{u}/lib.txt'"
-                ),
-            ],
-        )?;
+    let g_lib = g.via_library();
+    let lib1 = g_lib
+        .run_sh(format!(
+            "set -e; test ! -e '{u}/host_secret.txt'; printf 'lib' > '{u}/lib.txt'; cat '{u}/lib.txt'"
+        ))
+        .output()?;
     assert!(lib1.status.success());
     assert_eq!(lib1.stdout, b"lib");
     assert!(!underlying.join("lib.txt").exists());
 
-    let lib2 = mirage::Mirage::new()
-        .mount(mirage::Mount::Scratch {
-            mount_point: underlying.clone(),
-        })
-        .output("/bin/sh", ["-c", &format!("test ! -e '{u}/lib.txt'")])?;
+    let lib2 = g_lib.run_sh(format!("test ! -e '{u}/lib.txt'")).output()?;
     assert!(lib2.status.success());
 
     Ok(())
@@ -2185,23 +2050,14 @@ fn test_scratch_mount_e2e() -> Result<()> {
 /// custom mount points, and `getdents64` small-buffer `EINVAL`.
 #[test]
 fn test_proc_filesystem_and_rootfs_mounts_e2e() -> Result<()> {
-    let mirage_bin = std::env::var_os("MIRAGE_BIN_PATH")
-        .unwrap_or_else(|| std::ffi::OsString::from(env!("CARGO_BIN_EXE_mirage")));
-
-    let tmp = tempfile::tempdir()?;
+    let base = Gauntlet::bare(&GAUNTLET_ENV).via_binary();
+    let alpine_parent = base.tmp.create_dir("alpine_parent");
     let alpine_tmp = gauntlet::alpine::AlpineTar::new(GAUNTLET_ENV.alpine.tar_path())
-        .install_in_tmp_dir_in(tmp.path())?;
+        .install_in_tmp_dir_in(&alpine_parent)?;
     let alpine_path = alpine_tmp.path().to_path_buf();
-    let host_data = tmp.path().join("data");
-    fs::create_dir_all(&host_data)?;
-    let os = |s: &str| std::ffi::OsString::from(s);
+    let host_data = base.tmp.create_dir("data");
 
-    let run_cli = |args: &[std::ffi::OsString]| -> std::process::Output {
-        std::process::Command::new(&mirage_bin)
-            .args(args)
-            .output()
-            .expect("spawn mirage")
-    };
+    let rootfs_g = base.with_rootfs(&alpine_path);
 
     // 1. `--rootfs` uses `Mount::Proc` at `/proc`: check symlinks, mounts, mountinfo,
     //    omission of Mount::Absent, passthrough, RO errors, /proc/self/fd/1 write, and readdir.
@@ -2238,83 +2094,41 @@ for name in mounts self thread-self sys cpuinfo; do
 done
 ! cat /proc/999999999/mounts 2>/dev/null
 ";
-    let out = run_cli(&[
-        os("--rootfs"),
-        alpine_path.clone().into_os_string(),
-        os("--hostname"),
-        os("procbox"),
-        os("-m"),
-        os(&format!("/data:{}:ro", host_data.display())),
-        os("-m"),
-        os("/hidden:absent"),
-        os("--"),
-        os("/bin/sh"),
-        os("-c"),
-        os(script),
-    ]);
-    assert!(
-        out.status.success(),
-        "rootfs Mount::Proc test failed: status={}\nstdout={}\nstderr={}",
-        out.status,
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
-    assert_eq!(out.stdout, b"fd_ok\n");
+    rootfs_g
+        .with_hostname("procbox")
+        .with_mount(MountSpec::bind("/data").ro().host(&host_data))
+        .with_mount(MountSpec::absent("/hidden"))
+        .run_sh(script)
+        .ok()
+        .stdout(|o| o.has_line("fd_ok"));
 
     // 2. Writable `/proc/sys/kernel/hostname`: virtual root succeeds and reflects immediately;
     //    non-root fails with EACCES.
-    let uts_root = run_cli(&[
-        os("--rootfs"),
-        alpine_path.clone().into_os_string(),
-        os("--uid"),
-        os("0"),
-        os("--hostname"),
-        os("before"),
-        os("--"),
-        os("/bin/sh"),
-        os("-c"),
-        os(
+    rootfs_g
+        .with_uid(0)
+        .with_hostname("before")
+        .run_sh(
             "set -e; printf 'updated\\n' > /proc/sys/kernel/hostname; test \"$(uname -n)\" = updated; test \"$(cat /proc/sys/kernel/hostname)\" = updated",
-        ),
-    ]);
-    assert!(
-        uts_root.status.success(),
-        "root UTS write under Mount::Proc failed: stderr={}",
-        String::from_utf8_lossy(&uts_root.stderr)
-    );
+        )
+        .ok();
 
-    let uts_nonroot = run_cli(&[
-        os("--rootfs"),
-        alpine_path.clone().into_os_string(),
-        os("--uid"),
-        os("1000"),
-        os("--"),
-        os("/bin/sh"),
-        os("-c"),
-        os("printf 'nope\\n' > /proc/sys/kernel/hostname"),
-    ]);
-    assert!(!uts_nonroot.status.success());
+    rootfs_g
+        .with_uid(1000)
+        .run_sh("printf 'nope\\n' > /proc/sys/kernel/hostname")
+        .err();
 
     // 3. Custom mount point `-m /altproc:proc`.
-    let alt_out = run_cli(&[
-        os("-m"),
-        os("/altproc:proc"),
-        os("--"),
-        os("/bin/sh"),
-        os("-c"),
-        os(
+    base.with_mount(MountSpec::proc("/altproc"))
+        .run_sh(
             "set -e; grep -q '^proc /altproc proc ' /altproc/mounts; pair=\"$(sh -c 'echo $$; exec readlink /altproc/self')\"; test \"$(echo \"$pair\" | sed -n 1p)\" = \"$(echo \"$pair\" | sed -n 2p)\"",
-        ),
-    ]);
-    assert!(
-        alt_out.status.success(),
-        "custom -m /altproc:proc failed: stderr={}",
-        String::from_utf8_lossy(&alt_out.stderr)
-    );
+        )
+        .ok();
 
     // 4. In-guest closure: spawned thread sees distinct TID in `/proc/thread-self`,
     //    and small-buffer `getdents64("/proc")` returns `EINVAL`.
-    let proc_g = Gauntlet::bare(&GAUNTLET_ENV).with_mount(MountSpec::proc("/proc"));
+    let proc_g = base
+        .replace_mounts(Vec::new())
+        .with_mount(MountSpec::proc("/proc"));
     gauntlet_probe!(&proc_g, |_probe| {
         let tgid = unsafe { libc::getpid() };
         let handle = std::thread::spawn(

@@ -30,7 +30,10 @@ pub use mirage as __mirage;
 pub use alpine::{ALPINE_TAR_PATH, Alpine, AlpineTar};
 pub use args::{ArgsExt, IntoArgs, NoArgs, SplitArgs};
 pub use assert::{BindCheck, OverlayCheck, PathCheck};
-pub use command::{Command, CommandStatus, Execution, init_bench_tracing};
+pub use async_util::{
+    ChildExt, block_on_single_poll, cloexec_pipe, drain_stream_outputs, with_tokio_rt,
+};
+pub use command::{Command, CommandStatus, Execution, GauntletPipeline, init_bench_tracing};
 pub use mount::{
     AutoTmpOverlayLayerSpec, BindSpec, FileBindSpec, IdentitySpec, MountExt, MountSpec,
     OverlayInspector, OverlaySpec, ShadowSpec,
@@ -48,6 +51,7 @@ pub use util::FixedWidthCounter;
 pub mod alpine;
 pub mod args;
 pub mod assert;
+pub mod async_util;
 pub mod caps;
 pub mod capture;
 pub mod command;
@@ -517,7 +521,7 @@ pub struct Gauntlet {
     pub timeout: Option<Duration>,
     pub execution: Execution,
     pub seccomp: bool,
-    pub clear_env: bool,
+    pub clear_env: Option<bool>,
 }
 
 impl Gauntlet {
@@ -547,7 +551,7 @@ impl Gauntlet {
             timeout: None,
             execution: Execution::default(),
             seccomp: true,
-            clear_env: false,
+            clear_env: None,
         }
     }
 
@@ -711,11 +715,60 @@ impl Gauntlet {
         })
     }
 
-    /// Configure the `--rootfs` layout macro with an explicit root [`Mount`].
-    pub fn with_rootfs_mount(&self, root: Mount) -> Self {
+    /// Configure the `--rootfs` layout macro with an explicit root [`Mount`] or [`MountSpec`].
+    pub fn with_rootfs_mount(&self, root: impl Into<MountSpec>) -> Self {
         let mut g = self.clone_with(self.mounts.clone());
-        g.rootfs = Some(root);
+        g.rootfs = Some(root.into().materialize(&self.tmp));
         g
+    }
+
+    /// Multiplex several commands onto **one** hypervisor loop (Phase 9,
+    /// `mirage::Bootstrap::start_many`), returning raw `anyhow::Result` so
+    /// expected startup errors do not trigger [`GauntletTemp`] preservation.
+    #[track_caller]
+    pub fn try_start_many(&self, commands: Vec<Command>) -> anyhow::Result<Vec<mirage::Child>> {
+        assert_eq!(
+            self.execution,
+            Execution::Library,
+            "Gauntlet::start_many() requires the library backend — build the gauntlet \
+             with via_library()"
+        );
+        let pairs: Vec<(OsString, Vec<OsString>)> = commands
+            .into_iter()
+            .map(Command::into_program_args)
+            .collect();
+        self.mirage()
+            .stdout(mirage::Stdio::piped())
+            .stderr(mirage::Stdio::piped())
+            .start_many(pairs)
+    }
+
+    /// Multiplex several commands onto **one** hypervisor loop (Phase 9,
+    /// `mirage::Bootstrap::start_many`). Library backend only.
+    #[track_caller]
+    pub fn start_many(&self, commands: Vec<Command>) -> Result<Vec<mirage::Child>> {
+        self.try_start_many(commands).map_err(TestError::from)
+    }
+
+    /// Spawn multiple concurrent guests as Tokio tasks (Phase M4,
+    /// `mirage::Mirage::spawn_async`). Library backend only.
+    #[track_caller]
+    pub fn spawn_async(&self, commands: Vec<Command>) -> Result<Vec<mirage::Child>> {
+        assert_eq!(
+            self.execution,
+            Execution::Library,
+            "Gauntlet::spawn_async() requires the library backend — build the gauntlet \
+             with via_library()"
+        );
+        let pairs: Vec<(OsString, Vec<OsString>)> = commands
+            .into_iter()
+            .map(Command::into_program_args)
+            .collect();
+        self.mirage()
+            .stdout(mirage::Stdio::piped())
+            .stderr(mirage::Stdio::piped())
+            .spawn_async(pairs)
+            .map_err(TestError::from)
     }
 
     /// Inherit an open FD into the guest (for in-guest closures).
@@ -739,8 +792,10 @@ impl Gauntlet {
         let mut mirage = mirage::Mirage::new()
             .mounts(self.mounts.clone())
             .seccomp(self.seccomp)
-            .clear_env(self.clear_env)
             .mkdir(self.mkdir);
+        if let Some(clear) = self.clear_env {
+            mirage = mirage.clear_env(clear);
+        }
         if let Some(root) = &self.rootfs {
             mirage = mirage.rootfs_mount(root.clone());
         }
@@ -774,7 +829,7 @@ impl Gauntlet {
     /// Start guest commands with a clean environment (`--clear-env`).
     pub fn clear_env(&self, clear: bool) -> Self {
         let mut g = self.clone_with(self.mounts.clone());
-        g.clear_env = clear;
+        g.clear_env = Some(clear);
         g
     }
 
@@ -924,7 +979,7 @@ impl Gauntlet {
         let mut g = self.clone_with(mounts);
         // Alpine rootfs containers must not inherit host PATH/LD_PRELOAD
         // (especially on Android/Termux).
-        g.clear_env = true;
+        g.clear_env = Some(true);
         g.mounts = g.add_root_jail_system_mounts();
         g
     }
@@ -957,7 +1012,7 @@ impl Gauntlet {
         });
 
         let mut g = self.clone_with(mounts);
-        g.clear_env = true;
+        g.clear_env = Some(true);
         g.config_alpine(&alpine_root_dir)
             .expect("Should configure Alpine");
         g.mounts = g.add_root_jail_system_mounts();
@@ -1000,7 +1055,7 @@ impl Gauntlet {
         });
 
         let mut g = self.clone_with(mounts);
-        g.clear_env = true;
+        g.clear_env = Some(true);
         g.config_alpine(&alpine_upper_dir)
             .expect("Should configure Alpine");
         g.mounts = g.add_root_jail_system_mounts();
@@ -1281,6 +1336,29 @@ impl Gauntlet {
     pub fn has_os_release(&self) -> bool {
         self.root().join("etc/os-release").exists()
     }
+}
+
+/// Count direct child entries in `dir` whose filename begins with `prefix`.
+pub fn count_temp_entries(dir: impl AsRef<Path>, prefix: &str) -> usize {
+    read_dir(dir.as_ref())
+        .map(|rd| {
+            rd.filter_map(|e| e.ok())
+                .filter(|e| e.file_name().to_string_lossy().starts_with(prefix))
+                .count()
+        })
+        .unwrap_or(0)
+}
+
+/// Assert that no direct child entries in `dir` begin with `prefix`.
+#[track_caller]
+pub fn assert_no_temp_leaks(dir: impl AsRef<Path>, prefix: &str) {
+    let count = count_temp_entries(dir.as_ref(), prefix);
+    assert_eq!(
+        count,
+        0,
+        "found {count} leaked '{prefix}*' entries in '{}'",
+        dir.as_ref().display()
+    );
 }
 
 #[cfg(test)]

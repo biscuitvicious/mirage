@@ -727,13 +727,71 @@ fn test_command_pipe_requires_library_backend() {
 }
 
 #[test]
-#[should_panic(expected = "Command::start_many() requires the library backend")]
+#[should_panic(expected = "Gauntlet::start_many() requires the library backend")]
 fn test_command_start_many_requires_library_backend() {
     let env: &'static GauntletEnv = Box::leak(Box::new(create_test_env()));
     let g = Gauntlet::bare(env).via_binary();
-    let _ = g
-        .run_cmd("/bin/true")
-        .start_many(vec![g.run_cmd("/bin/true")]);
+    let _ = g.start_many(vec![g.run_cmd("/bin/true")]);
+}
+
+#[test]
+fn test_command_guest_and_tracer_env_args() {
+    let env: &'static GauntletEnv = Box::leak(Box::new(create_test_env()));
+    let g = Gauntlet::bare(env).via_binary().clear_env(true);
+    let cmd = g
+        .run_cmd("/bin/env")
+        .guest_inherit_env("INHERITED")
+        .guest_env("CUSTOM", "ok")
+        .tracer_env("TMPDIR", "/tmp/tracer_only");
+    let args: Vec<String> = cmd
+        .build_args()
+        .into_iter()
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
+    assert!(args.contains(&"--clear-env".to_string()), "args={args:?}");
+    let pairs: Vec<(&str, &str)> = args
+        .windows(2)
+        .filter(|w| w[0] == "-e")
+        .map(|w| (w[0].as_str(), w[1].as_str()))
+        .collect();
+    assert_eq!(pairs, vec![("-e", "INHERITED"), ("-e", "CUSTOM=ok")]);
+}
+
+#[test]
+fn test_with_rootfs_mount_accepts_mount_spec_and_temp_leak_helper() {
+    let env: &'static GauntletEnv = Box::leak(Box::new(create_test_env()));
+    let g = Gauntlet::bare(env).with_rootfs_mount(
+        MountSpec::overlay("/")
+            .lower(FsTree::new().file("hello.txt", "hi"))
+            .upper_empty(),
+    );
+    assert!(matches!(g.rootfs, Some(Mount::Overlay { .. })));
+
+    let dir = g.tmp.create_dir("leak_check");
+    assert_eq!(count_temp_entries(&dir, "mirage-scratch-"), 0);
+    assert_no_temp_leaks(&dir, "mirage-scratch-");
+    fs::create_dir(dir.join("mirage-scratch-abc")).unwrap();
+    assert_eq!(count_temp_entries(&dir, "mirage-scratch-"), 1);
+}
+
+#[test]
+fn test_clear_env_option_preserves_rootfs_default() {
+    let env: &'static GauntletEnv = Box::leak(Box::new(create_test_env()));
+    let root = env.base_dir.path.clone();
+    let g = Gauntlet::bare(env).via_binary().with_rootfs(&root);
+    assert_eq!(g.clear_env, None);
+    let args: Vec<String> = g
+        .run_cmd("/bin/sh")
+        .build_args()
+        .into_iter()
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
+    assert!(
+        !args.contains(&"--clear-env".to_string()),
+        "with_rootfs must leave clear_env unset in CLI args: {args:?}"
+    );
+    assert_eq!(g.clear_env(true).clear_env, Some(true));
+    assert_eq!(g.clear_env(false).clear_env, Some(false));
 }
 
 #[test]

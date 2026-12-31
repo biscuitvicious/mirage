@@ -7,32 +7,6 @@ define_gauntlet_lib_test_template!();
 define_gauntlet_bin_test_template!();
 define_alpine_test_template!();
 
-/// Minimal `block_on` for the async API tests: the hypervisor future blocks
-/// its driving thread internally, so a single poll completes it.
-pub(crate) fn block_on<F: std::future::Future>(f: F) -> F::Output {
-    use std::{
-        pin::pin,
-        task::{Context, Poll, RawWaker, RawWakerVTable, Waker},
-    };
-    fn noop_raw() -> RawWaker {
-        fn clone(_: *const ()) -> RawWaker {
-            noop_raw()
-        }
-        fn wake(_: *const ()) {}
-        fn wake_by_ref(_: *const ()) {}
-        fn drop(_: *const ()) {}
-        static VTABLE: RawWakerVTable = RawWakerVTable::new(clone, wake, wake_by_ref, drop);
-        RawWaker::new(std::ptr::null(), &VTABLE)
-    }
-    // SAFETY: the vtable is valid for the lifetime of the poll below.
-    let waker = unsafe { Waker::from_raw(noop_raw()) };
-    let mut cx = Context::from_waker(&waker);
-    match pin!(f).poll(&mut cx) {
-        Poll::Ready(v) => v,
-        Poll::Pending => panic!("the hypervisor future must complete in a single poll"),
-    }
-}
-
 #[path = "e2e/bench.rs"]
 mod bench;
 #[path = "e2e/bootstrap.rs"]

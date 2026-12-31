@@ -8,7 +8,7 @@ All E2E integration tests compile into a single Cargo integration test binary (`
 
 | File | Focus |
 |------|-------|
-| `e2e.rs` | Crate root: `define_gauntlet_env!()`, `define_gauntlet_test_template!()`, `define_gauntlet_lib_test_template!()`, `define_gauntlet_bin_test_template!()`, `define_alpine_test_template!()`, and shared `block_on` helper |
+| `e2e.rs` | Crate root: `define_gauntlet_env!()`, `define_gauntlet_test_template!()`, `define_gauntlet_lib_test_template!()`, `define_gauntlet_bin_test_template!()`, `define_alpine_test_template!()`, and the 12 subsystem `mod` declarations |
 | `e2e/bench.rs` | Benchmark tests (ignored by default): `io_loop` / `mixed` / `tar_stress` workloads on blocking and async `run_async` pump paths (`bench::`) |
 | `e2e/bootstrap.rs` | Bootstrap hygiene (root-jail exec, inherited-fd, large payload), shell/execve/shebang parsing, non-UTF-8 args/env, `--clear-env`, scratch dynamic growth |
 | `e2e/fds_and_ipc.rs` | `close_range`, `dup2`/`dup3`, synthetic FDs, lower FD CoW protection, `AF_UNIX` bind/connect/dgram/`SCM_RIGHTS`, inotify/fanotify watchers |
@@ -78,12 +78,18 @@ is never used as a probe.
 
 ```rust
 let report = gauntlet.run_sh("cmd").ok();
-report.stdout(|o| o.contains("expected"));
+report.stdout(|o| o.contains("expected").not_contains("unexpected"));
 report.stderr(|e| e.contains("error"));
 report.contains("text in either stream");
+report.overlay("/work", |ov| {
+    ov.upper("file.txt").content_trimmed("new");
+    ov.has_whiteout("gone.txt");
+});
 report.capture.stdout.line();
 report.capture.stdout.single_match_single_capture(r"FD: (\d+)");
 ```
+
+In-guest syscall probes use `gauntlet_probe!(&gauntlet, |probe| { ... })?` (from `gauntlet::probe`), which expands `mirage::register_guest_entrypoint!` directly at the caller's line.
 
 ## Bootstrap Hygiene Tests (`test_bootstrap_*`)
 

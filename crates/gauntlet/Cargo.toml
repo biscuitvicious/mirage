@@ -23,4 +23,5 @@ duct.workspace = true
 os_pipe.workspace = true
 nix.workspace = true
 flate2.workspace = true
+tokio = { workspace = true, features = ["rt", "rt-multi-thread"] }
 tracing-subscriber.workspace = true
