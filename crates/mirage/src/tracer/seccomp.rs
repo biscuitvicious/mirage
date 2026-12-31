@@ -411,8 +411,8 @@ pub fn is_seccomp_traced_syscall(sysnr: Sysnr) -> bool {
 /// Build the BPF filter program for the current architecture.
 ///
 /// Pattern for each rule: `JEQ nr, 0, 1; RET_<ACTION>`
-/// - If match: jt=0, fall through to RET_<ACTION>
-/// - If no match: jf=1, skip RET_<ACTION>, fall through to next check
+/// - If match: jt=0, fall through to `RET_<ACTION>`
+/// - If no match: jf=1, skip `RET_<ACTION>`, fall through to next check
 pub fn bpf_program() -> Vec<sock_filter> {
     let mut prog = vec![
         // Prologue: fail closed with ENOSYS on non-native AUDIT_ARCH, then load

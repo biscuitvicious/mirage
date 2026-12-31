@@ -88,7 +88,7 @@ impl Add<usize> for RemoteBuffer {
     /// Advances the buffer cursor by `rhs` bytes.
     ///
     /// ### Preconditions
-    /// - `rhs` must be <= [`Self::len()`]
+    /// - `rhs` must be <= `self.size`
     fn add(self, rhs: usize) -> Self::Output {
         let mut copy = self;
         copy += rhs;
@@ -100,7 +100,7 @@ impl AddAssign<usize> for RemoteBuffer {
     /// Advances the buffer cursor by `rhs` bytes in place.
     ///
     /// ### Preconditions
-    /// - `rhs` must be <= [`Self::len()`]
+    /// - `rhs` must be <= `self.size`
     fn add_assign(&mut self, rhs: usize) {
         assert!(
             rhs <= self.size,

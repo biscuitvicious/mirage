@@ -131,7 +131,7 @@ pub fn generate(
     )?;
     writeln!(
         out,
-        "    /// Use [`try_id`] for a non-panicking alternative."
+        "    /// Use [`Self::try_id`] for a non-panicking alternative."
     )?;
     writeln!(out, "    pub fn id(self) -> u64 {{")?;
     writeln!(out, "        match self {{")?;

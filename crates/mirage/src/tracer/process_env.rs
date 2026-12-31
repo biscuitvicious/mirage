@@ -28,9 +28,14 @@ pub enum UtsField {
 /// → `write(1, ...)`) keep flushing until the last descriptor closes.
 #[derive(Debug)]
 pub struct PendingUtsWrite {
+    /// Set of `(tgid, fd)` pairs currently referring to this open file
+    /// description (tracked across `dup*`, `F_DUPFD*`, `close`, and `fork`).
     fds: HashSet<(i32, u64)>,
+    /// Target UTS field updated when new bytes are observed.
     field: UtsField,
+    /// Open handle to the backing temporary file shared with the guest.
     file: File,
+    /// Last contents read from `file`, used to skip unchanged flushes.
     last_bytes: Vec<u8>,
 }
 
@@ -42,8 +47,12 @@ pub struct PendingUtsWrite {
 /// visible to `uname(2)` and `/proc/sys/kernel/*` reads across the tree.
 #[derive(Debug)]
 pub struct UtsState {
+    /// Current virtual hostname (reported by `uname` and `/proc/sys/kernel/hostname`).
     pub hostname: OsString,
+    /// Optional virtual NIS domainname (reported by `uname` and `/proc/sys/kernel/domainname`).
     pub domainname: Option<OsString>,
+    /// Open writable `/proc/sys/kernel/{hostname,domainname}` backing files
+    /// polled on UTS reads, updates, and descriptor closes.
     pending_writes: Vec<PendingUtsWrite>,
 }
 
@@ -430,6 +439,14 @@ pub struct MmState {
     /// Tracer scratch area: an mmap'd region in the tracee's address space used
     /// for path rewriting and other memory operations.
     pub scratch_area: Option<TracerScratchArea>,
+    /// PID of the thread currently injecting a scratch `mmap` (initial
+    /// allocation or region growth) into this shared address space, if any.
+    ///
+    /// Acts as an address-space-wide lock: sibling threads sharing this
+    /// `MmState` that need scratch memory while `Some(_)` are held stopped in
+    /// `Hypervisor::scratch_held_threads` (`ThreadAction::HoldForScratch`) and
+    /// re-dispatched once the owner finishes the `mmap` injection (or exits /
+    /// fails and clears this field).
     pub pending_scratch_area: Option<Pid>,
     /// Guest path of the currently executed binary. Set on successful execve;
     /// used to synthesize `/proc/self/exe` readlink results without
@@ -469,11 +486,20 @@ impl MmState {
 /// Per-syscall working state lives in `WorkState`, not here.
 #[derive(Clone, Debug)]
 pub struct ProcessEnvironment {
+    /// Filesystem context (`cwd`), shared iff `CLONE_FS` (unshared via `unshare(CLONE_FS)`).
     pub fs: Shared<FsState>,
+    /// File descriptor metadata table, shared iff `CLONE_FILES` (unshared via
+    /// `CLOSE_RANGE_UNSHARE` or `unshare(CLONE_FILES)`).
     pub files: Shared<FdTable>,
+    /// Address-space metadata (scratch area, `exe_guest_path`), shared iff
+    /// `CLONE_VM` / `vfork` and replaced with a fresh `MmState` on `execve`.
     pub mm: Shared<MmState>,
+    /// Virtual UID/GID/groups/capabilities, shared iff `CLONE_THREAD`.
     pub identity: Shared<VirtualIdentity>,
+    /// Virtualized `RLIMIT_*` table, shared iff `CLONE_THREAD`.
     pub rlimits: Shared<VirtualResourceLimits>,
+    /// Virtual UTS namespace (`hostname`, `domainname`, pending proc writes),
+    /// shared across the root's process tree.
     pub uts: Shared<UtsState>,
 }
 
@@ -577,8 +603,11 @@ pub const FULL_LINUX_CAPS: u64 = (1u64 << 41) - 1;
 /// for a tracee process.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub struct VirtualCapabilities {
+    /// Bitmask of currently effective capabilities (`CAP_*`).
     pub effective: u64,
+    /// Bitmask of capabilities permitted for the process to raise into `effective`.
     pub permitted: u64,
+    /// Bitmask of capabilities preserved across `execve` (when eligible).
     pub inheritable: u64,
 }
 

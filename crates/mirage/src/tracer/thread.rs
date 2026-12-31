@@ -36,8 +36,9 @@ use super::{
 ///
 /// Each entry in the hypervisor's `threads` HashMap is one `TracedThread`.
 ///
-/// - **`env: Shared<ProcessEnvironment>`** — Shared, persistent state (CWD, FDs, scratch area).
-///   Cloned via `Shared::clone()` for threads, deep-copied for forks.
+/// - **`env: ProcessEnvironment`** — Handle to independently shareable process
+///   sub-resources (`fs`, `files`, `mm`, `identity`, `rlimits`, `uts`), mirroring
+///   Linux `clone(2)` sharing flags.
 /// - **`work: WorkState`** — Per-thread working state (pending syscall data, signal queues). Never
 ///   shared. Fresh `Default` for threads.
 /// - **`vfs: Shared<VFS>`** — Shared VFS mount stack, per-guest ownership.
@@ -90,12 +91,12 @@ impl TracedThread {
         self.env.identity.lock().clone()
     }
 
-    /// Caller identity (`pid`, `tgid`) of this traced thread for [`VfsView`].
+    /// Caller identity (`pid`, `tgid`) of this traced thread for [`VfsView`](crate::tracer::vfs::VfsView).
     pub fn vfs_caller(&self) -> crate::tracer::vfs::VfsCaller {
         crate::tracer::vfs::VfsCaller::new(self.pid.as_raw(), self.tgid)
     }
 
-    /// Acquires the shared VFS lock wrapped in a [`VfsView`] bound to this
+    /// Acquires the shared VFS lock wrapped in a [`VfsView`](crate::tracer::vfs::VfsView) bound to this
     /// thread's `(pid, tgid)`.
     pub fn vfs_view(&self) -> crate::tracer::vfs::VfsView<std::sync::MutexGuard<'_, VFS>> {
         crate::tracer::vfs::VfsView::new(self.vfs.lock(), self.vfs_caller())
@@ -105,9 +106,10 @@ impl TracedThread {
     /// order).
     ///
     /// Resume strategy priority:
-    /// 1. `in_syscall_tracing` → `PTRACE_SYSCALL` (kernel demands it, overrides everything)
+    /// 1. `current_syscall.is_some() || pending.mmap_injection.is_some()` → `PTRACE_SYSCALL` (kernel demands it, overrides everything)
     /// 2. No pending signals && `in_group_stop` → `PTRACE_LISTEN` (enter group-stop)
-    /// 3. Otherwise → `PTRACE_CONT` (deliver signal if pending, or continue normally)
+    /// 3. `!seccomp_mode` → `PTRACE_SYSCALL`
+    /// 4. Otherwise → `PTRACE_CONT` (deliver signal if pending, or continue normally)
     pub fn resume(&mut self, seccomp_mode: bool, action: ThreadAction) -> Result<()> {
         if let ThreadAction::Signal(new_signal) = action {
             self.work.pending.signals.push_back(new_signal);

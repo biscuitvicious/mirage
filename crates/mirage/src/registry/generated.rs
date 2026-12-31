@@ -429,7 +429,7 @@ impl Sysnr {
     /// # Panics
     /// Panics if this variant has no mapping on the current architecture
     /// (e.g. `undefined`, or a named syscall that only exists on another arch).
-    /// Use [`try_id`] for a non-panicking alternative.
+    /// Use [`Self::try_id`] for a non-panicking alternative.
     pub fn id(self) -> u64 {
         match self {
             Self::__raw(n) => n,

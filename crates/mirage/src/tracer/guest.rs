@@ -366,6 +366,8 @@ pub(crate) fn decode_envelope<R: GuestSerialize, E: GuestSerialize>(
 /// }
 /// // call site:
 /// let doubled = double(gauntlet.mirage(), 21)?;
+/// ```
+///
 /// Registers an **in-guest entrypoint** on a [`Mirage`](crate::Mirage)
 /// instance. Three forms:
 ///
@@ -744,10 +746,7 @@ impl<R, E> std::fmt::Debug for GuestTask<R, E> {
 
 impl<R: GuestSerialize, E: GuestSerialize> GuestTask<R, E> {
     /// Block until the entry finishes and return its typed result. The error
-    /// type is carried by the task itself (set at spawn: `String` for the
-    /// untyped [`Mirage::spawn_in_guest`](crate::Mirage::spawn_in_guest),
-    /// the entry's own type via
-    /// [`Mirage::spawn_in_guest_typed`](crate::Mirage::spawn_in_guest_typed)),
+    /// type is carried by the task itself (set by [`GuestEntrypoint::spawn`]),
     /// so `join` needs no qualification.
     pub fn join(self) -> Result<R, GuestError<E>> {
         // The exit status is only the success/failure byte; the real payload

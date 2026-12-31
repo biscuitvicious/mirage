@@ -9,14 +9,22 @@ use crate::registry::generated::Sysnr;
 use linux::ptrace::WaitStatus;
 use tracing::{info, warn};
 
+/// Aggregate timing and stop/syscall counters collected across a guest root.
 #[derive(Clone, Debug)]
 pub struct ProgramStats {
+    /// Wall-clock timestamp when tracing started for this guest root.
     pub start_time: Instant,
+    /// Elapsed time spent bootstrapping/seizing the guest process.
     pub bootstrap_time: Duration,
+    /// Counts of ptrace wait statuses grouped by stop category.
     pub stop_counts: StopCounts,
+    /// Per-syscall invocation count, outcome, and latency accumulators.
     pub syscall_stats: HashMap<Sysnr, UsageStats>,
+    /// VFS resolution, readdir, and cache hit/miss statistics.
     pub vfs: VfsStats,
+    /// Total time spent waiting in `waitpid` / wakeup polling.
     pub wait_time: Duration,
+    /// Total time spent actively handling ptrace stops in the hypervisor.
     pub busy_time: Duration,
 }
 
@@ -162,13 +170,20 @@ impl ProgramStats {
     }
 }
 
+/// Breakdown of observed `waitpid` stop statuses by kind.
 #[derive(Default, Clone, Debug)]
 pub struct StopCounts {
+    /// Total number of wait statuses recorded.
     total: u64,
+    /// `WaitStatus::PtraceSyscall` stops.
     syscall: u64,
+    /// `WaitStatus::PtraceEvent` stops.
     event: u64,
+    /// `WaitStatus::Stopped` signal-delivery stops.
     signal: u64,
+    /// `WaitStatus::Exited` and `WaitStatus::Signaled` terminal events.
     exit: u64,
+    /// Any other unexpected wait statuses.
     untracked: u64,
 }
 
@@ -195,11 +210,16 @@ impl StopCounts {
     }
 }
 
+/// Invocation count, outcome breakdown, and cumulative duration for an operation.
 #[derive(Clone, Debug, Default)]
 pub struct UsageStats {
+    /// Cumulative wall-clock duration across all recorded invocations.
     pub time: Duration,
+    /// Total number of recorded invocations.
     pub count: usize,
+    /// Number of invocations that returned `Ok(_)`.
     pub ok: usize,
+    /// Number of invocations that returned `Err(_)`.
     pub errors: usize,
 }
 
@@ -220,11 +240,16 @@ impl UsageStats {
     }
 }
 
+/// Timing and cache effectiveness metrics for VFS operations.
 #[derive(Clone, Debug, Default)]
 pub struct VfsStats {
+    /// Aggregate statistics for path resolution calls.
     pub resolve: UsageStats,
+    /// Aggregate statistics for `readdir` calls.
     pub readdir: UsageStats,
+    /// Number of `ResolutionCache` hits.
     pub cache_hits: u64,
+    /// Number of `ResolutionCache` misses.
     pub cache_misses: u64,
 }
 

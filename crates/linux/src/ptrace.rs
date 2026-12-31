@@ -16,7 +16,7 @@
 //! [`wait`] and [`waitpid`] call `libc::wait4` directly and parse the raw
 //! status with our own parser, producing a [`WaitStatus`] that uses
 //! [`crate::signal::Signal`] instead — which correctly represents real-time
-//! signals as [`Signal::Realtime(n)`].
+//! signals as [`Signal::Realtime`].
 //!
 //! ## Signal delivery in `ptrace_cont` / `ptrace_syscall`
 //!

@@ -9,11 +9,17 @@ use crate::tracee::{
     syscall_info::{SyscallInfo, get_syscall_info},
 };
 
+/// Low-level ptrace handle bundling register, memory, and syscall-info access
+/// for a single tracee thread.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct TraceeThread {
+    /// Tracee TID (as passed to `ptrace(2)`).
     pub pid: Pid,
+    /// Accessor for loading, saving, and backing up tracee registers.
     pub registers: TraceeRegisters,
+    /// Accessor for reading and writing tracee virtual memory.
     pub memory: TraceeMemory,
+    /// Accessor for `PTRACE_GET_SYSCALL_INFO` metadata.
     pub syscall_info: TraceeSyscallInfo,
 }
 
@@ -37,8 +43,10 @@ impl Debug for TraceeThread {
     }
 }
 
+/// Lightweight handle for querying `PTRACE_GET_SYSCALL_INFO` on a tracee.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct TraceeSyscallInfo {
+    /// Tracee TID targeted by `PTRACE_GET_SYSCALL_INFO`.
     pid: Pid,
 }
 
@@ -54,9 +62,12 @@ impl Debug for TraceeSyscallInfo {
     }
 }
 
+/// Lightweight handle for loading and snapshotting registers of a tracee.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct TraceeRegisters {
+    /// Tracee TID targeted by register access.
     pub pid: Pid,
+    /// Architecture-specific raw register loader/saver.
     pub native: NativeRegistersLoader,
 }
 

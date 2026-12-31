@@ -171,7 +171,7 @@ pub struct BootstrapForkParent {
     /// Parent-held ends of any `Stdio::Piped` streams. Kept open for the whole
     /// run so a guest writing to its (piped) stdout never hits SIGPIPE and a
     /// guest reading its (piped) stdin never sees premature EOF. Owned by the
-    /// [`Child`](crate::tracer::process::Child) handle (`Mirage::start`) and
+    /// [`Child`] handle (`Mirage::start`) and
     /// closed when it drops — at the end of `run()`/`wait()`.
     pub parent_pipes: ParentPipes,
 }
@@ -575,7 +575,7 @@ impl Mirage {
     /// the right guest's stdin over a single shared pipe, both hypervisors on
     /// their own threads, running concurrently with kernel-driven backpressure.
     /// Run with [`Pipeline::run`] (returns `(left_status, right_status)`) or
-    /// [`Pipeline::start`] (live [`PipelineChild`]). The parent holds no pipe
+    /// [`Pipeline::start`] (live [`PipelineChild`](crate::tracer::process::PipelineChild)). The parent holds no pipe
     /// ends: EOF and SIGPIPE are the kernel's business.
     pub fn pipe(self, right: Mirage) -> Pipeline {
         Pipeline::new(self, right)
@@ -634,16 +634,6 @@ impl Mirage {
         Ok(children.swap_remove(0))
     }
 
-    /// Run a registered in-guest closure to completion inside the virtual
-    /// filesystem and return its typed result (Phase 10). `name` must match a
-    /// [`register_guest_entrypoint!`](crate::register_guest_entrypoint!)
-    /// registration in this binary; `env` is serialized into the guest, and
-    /// the entry's `Result<R, _>` comes back through the result channel.
-    /// Blocking; [`Mirage::spawn_in_guest`] is the non-blocking variant.
-    ///
-    /// The entry runs as a traced guest: every path syscall it makes is
-    /// virtualized, and its stdio is wired per this builder's
-    /// `stdin/stdout/stderr` configuration.
     /// Register an in-guest entrypoint and get a typed handle carrying this
     /// `Mirage` reference and the entry's invoke/result/error types. The
     /// entrypoint is a closure or `fn` item taking the serialized payload and

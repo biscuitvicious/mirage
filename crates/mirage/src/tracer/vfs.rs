@@ -356,19 +356,24 @@ impl ResolutionResult {
 /// mutations faithfully.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct VirtualFileMeta {
+    /// Virtual owner UID override (reported by `stat`/`statx` instead of host UID).
     pub uid: Option<u32>,
+    /// Virtual owner GID override (reported by `stat`/`statx` instead of host GID).
     pub gid: Option<u32>,
     /// Virtual `S_ISUID` (`0o4000`) / `S_ISGID` (`0o2000`) bits preserved when
     /// rootless host filesystems strip them.
     pub special_mode_bits: Option<u32>,
 }
 
+/// Shared virtual filesystem state for a guest process tree.
 #[derive(Clone, Debug)]
 pub struct VFS {
+    /// Ordered mount stack (last matching mount wins).
     pub mount_stack: MountStack,
     /// Maps (host_dev, host_ino) pairs to stable guest inode numbers. Essential
     /// for maintaining inode consistency across VFS operations.
     pub inode_map: RefCell<LruCache<(u64, u64), u64>>,
+    /// Monotonic allocator for synthetic/guest inode numbers.
     pub next_inode: RefCell<u64>,
     /// In-memory virtual metadata overrides keyed by `guest_ino` (preserved
     /// across `rename`, hard links, `fchown`, and overlay copy-up).
@@ -383,24 +388,35 @@ pub struct VFS {
     /// the Mirage root so `getsockname`, `getpeername`, `accept*`, and
     /// `recv*` return exact guest paths.
     pub unix_socket_paths: HashMap<PathBuf, PathBuf>,
+    /// Fingerprint-validated cache for pure VFS path resolutions.
     resolution_cache: ResolutionCache,
+    /// Shared timing and cache-hit statistics accumulator.
     pub stats: Shared<ProgramStats>,
 }
 
+/// Single merged directory entry produced by VFS `readdir`.
 #[derive(Clone, Debug)]
 pub struct DirEntry {
+    /// Entry basename (no path separators).
     pub name: OsString,
+    /// Dirent file type constant (`DT_REG`, `DT_DIR`, `DT_LNK`, etc.).
     pub d_type: u8,
+    /// Underlying host device ID (`st_dev`).
     pub host_dev: u64,
+    /// Underlying host inode number (`st_ino`).
     pub host_ino: u64,
+    /// Stable virtualized inode number exposed to the guest.
     pub guest_ino: u64,
 }
 
 pub use readdir::{DirentBuf, DirentFormat};
 
+/// Per-open-file-description cursor state for virtualized `getdents*`/`lseek`.
 #[derive(Clone, Debug)]
 pub struct ReaddirSession {
+    /// Pre-serialized merged directory stream (`getdents` or `getdents64` format).
     pub buf: DirentBuf,
+    /// Current logical entry index (0-based) within `buf`.
     pub offset: usize,
     /// Preserves the exact logical position returned when a caller seeks past
     /// `total_entries` so subsequent `SEEK_CUR(0)` agrees with `SEEK_SET(n)`.

@@ -119,8 +119,11 @@ fn has_dot_components(path: &Path) -> bool {
 /// them directly.
 #[derive(Clone)]
 pub struct ResolveContext {
+    /// Caller identity (`pid`, `tgid`) used by caller-sensitive mounts such as `ProcFilesystem`.
     pub(super) caller: VfsCaller,
+    /// Number of symlinks expanded so far during this resolution (capped to detect loops).
     pub(super) symlink_count: usize,
+    /// Filesystem state fingerprint collected along the traversal to validate cache hits.
     pub(super) fingerprint: ResolutionFingerprint,
     /// Tracks directories that we have planned to create in the upper layer
     /// but haven't physically created yet. Key is the host path.

@@ -25,9 +25,14 @@ use super::{memory::scratch::ScratchAllocation, process_env::UtsField};
 /// path and (for writable opens) hands the `File` handle to `UtsState`.
 #[derive(Debug)]
 pub struct PendingProcUtsOpen {
+    /// Which UTS field (`hostname` or `domainname`) the opened path targets.
     pub field: UtsField,
+    /// Backing temporary file unlinked on exit (and transferred to `UtsState` if writable).
     pub temp_file: NamedTempFile,
+    /// `true` if opened for writing (`O_WRONLY` or `O_RDWR`), so the backing
+    /// handle must be registered in `UtsState::pending_writes`.
     pub is_write: bool,
+    /// Seed bytes originally written to `temp_file` before the guest opened it.
     pub initial_bytes: Vec<u8>,
 }
 
@@ -75,9 +80,12 @@ pub struct WorkState {
     /// virtual regular file, dropped in `open::track_exit`.
     pub pending_virtual_file_open: Option<PendingVirtualFileOpen>,
 
+    /// Cross-stop pending actions (mmap injection, queued signals, clone flags,
+    /// and captured `exit_group` status).
     pub pending: PendingWorkState,
 }
 
+/// Per-thread pending actions that persist across ptrace stops until consumed.
 #[derive(Default, Debug)]
 pub struct PendingWorkState {
     /// Pending mmap injection. Set when registers are overwritten with mmap,
@@ -97,13 +105,20 @@ pub struct PendingWorkState {
 
 use crate::registry::{DecodedArg, generated::Sysnr};
 
+/// State captured for an in-flight syscall between its entry stop and exit stop.
 #[derive(Clone)]
 pub struct CurrentSyscall {
+    /// Syscall number captured at entry.
     pub nr: Sysnr,
+    /// Original raw syscall arguments (`arg0..arg5`) captured at entry.
     pub args: [u64; 6],
+    /// Tracee program state (`pc`, `sp`) at syscall entry.
     pub state: ProgramState,
+    /// Syscall return value (populated at exit; initialized to `Ok(0)` at entry).
     pub result: SyscallResult,
+    /// Per-syscall transient metadata carried from entry to exit.
     pub tracked: TrackedSyscallState,
+    /// Registry-decoded argument descriptors captured at entry (for logging/handlers).
     pub decoded: Vec<DecodedArg>,
 }
 
@@ -168,6 +183,8 @@ impl Debug for CurrentSyscall {
 // --- Per-syscall tracked state (entry → exit, released at exit) ---
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct TrackedSyscallState {
+    /// Set when the syscall was rewritten to `Sysnr::suppressed` at entry so
+    /// the exit stop injects the recorded synthetic return value.
     pub suppression: Option<SyscallSuppression>,
 
     /// Records path argument rewrites from syscall entry for use by exit
@@ -245,22 +262,34 @@ pub struct TrackedSyscallState {
     pub post_mutations: Vec<super::vfs::PostSyscallMutation>,
 }
 
+/// Mapping recorded at `AF_UNIX` `bind(2)` entry so the exit stop can
+/// register `wire_path`/`host_path -> guest_path` once the bind succeeds.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PendingUnixBind {
+    /// Socket path passed to the kernel (may differ from `host_path` for long-path shims).
     pub wire_path: PathBuf,
+    /// Resolved host filesystem path for the bound socket.
     pub host_path: PathBuf,
+    /// Original guest `sun_path` passed to `bind(2)`.
     pub guest_path: PathBuf,
 }
 
+/// Scratch `mmsghdr` vector metadata saved at `sendmmsg(2)` entry so the exit
+/// stop copies kernel-written `msg_len` counts back into guest memory.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct SendmmsgRewrite {
+    /// Guest address of the caller's original `struct mmsghdr` array.
     pub orig_msgvec_ptr: u64,
+    /// Scratch address holding the rewritten `struct mmsghdr` array.
     pub scratch_msgvec_ptr: u64,
+    /// Number of `mmsghdr` elements in the vector.
     pub vlen: usize,
 }
 
+/// Synthetic result to inject at syscall exit for a suppressed syscall.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct SyscallSuppression {
+    /// Return value (or negative errno) written to the tracee at exit.
     pub inject_result: SyscallResult,
 }
 
@@ -270,14 +299,24 @@ pub enum MmapInjection {
     /// Signals that a scratch area is required and should be scheduled for
     /// injection at the next syscall entry stop.
     Required,
+    /// The triggering syscall was suppressed and registers are staged to inject
+    /// the scratch `mmap` once control reaches the exit stop.
     PreparedForInjectAtExit {
+        /// Byte size requested for the scratch `mmap`.
         size: usize,
+        /// Saved tracee registers to restore after the injected `mmap` completes.
         original_registers: NativeRegistersBackup,
+        /// Instruction pointer where the tracee should stop after the injected `mmap`.
         expected_exit_pc: u64,
     },
+    /// The tracee is currently executing the injected `mmap` syscall; the
+    /// tracer is waiting for its exit stop to record the mapped address.
     InjectedWaitingForResult {
+        /// Byte size requested for the scratch `mmap`.
         size: usize,
+        /// Saved tracee registers to restore after the injected `mmap` completes.
         original_registers: NativeRegistersBackup,
+        /// Instruction pointer where the tracee should stop after the injected `mmap`.
         expected_exit_pc: u64,
     },
 }

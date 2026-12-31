@@ -96,7 +96,7 @@ pub trait Filesystem: fmt::Debug + Send + Sync {
     ///
     /// For overlays the mode is applied to *every* layer (the filesystem is
     /// writable iff any layer is); per-layer control is available by drilling
-    /// into [`OverlayFilesystem::layers`].
+    /// into `OverlayFilesystem::layers`.
     ///
     /// **Atomicity**: the hypervisor is strictly single-threaded, so
     /// `&mut self` guarantees the flip can never interleave with an in-flight

@@ -151,12 +151,14 @@ impl LoopControl {
 /// Per-guest state owned by a multiplexed [`Hypervisor`] (Phase 9).
 #[derive(Debug)]
 struct RootState {
+    /// Shared VFS mount stack for this guest root.
     #[allow(dead_code)]
     vfs: Shared<VFS>,
+    /// Per-root syscall and VFS timing/count accumulator.
     stats: Shared<ProgramStats>,
+    /// Whether seccomp-BPF interception (`PTRACE_O_TRACESECCOMP`) is enabled for this root.
     seccomp: bool,
-    /// Virtual identity config. Currently used for `getuid`/`getgid` handlers;
-    /// will be used for `setuid`/`setgroups` mutable identity in Phase 2.
+    /// Initial virtual identity configuration used to seed this guest root.
     #[allow(dead_code)]
     identity: IdentityConfig,
     /// Raw `waitpid` status of the root process (exited → `code << 8`,
@@ -167,14 +169,21 @@ struct RootState {
 
 /// Input for one root of [`Hypervisor::new_many`].
 pub(crate) struct RootInput {
+    /// Initial PID (and TGID) of the seized guest root process.
     pub pid: Pid,
+    /// Shared VFS mount stack owned by this guest root.
     pub vfs: Shared<VFS>,
+    /// Per-root statistics accumulator shared across all threads of this guest.
     pub stats: Shared<ProgramStats>,
+    /// Initial `TracedThread` state for the root process.
     pub root_thread: TracedThread,
+    /// Whether seccomp-BPF interception is enabled for this guest.
     pub seccomp: bool,
+    /// Initial virtual identity configuration for this guest.
     pub identity: IdentityConfig,
 }
 
+/// Ptrace event loop supervising one or more guest process trees.
 #[derive(Debug)]
 pub struct Hypervisor {
     /// One entry per independent guest; order = `new_many` input order =
@@ -187,6 +196,7 @@ pub struct Hypervisor {
     /// clone/fork handlers), so this identifies the root of any thread,
     /// including forked tree children.
     root_by_stats: HashMap<SharedId, usize>,
+    /// All currently tracked tracee threads/processes, keyed by ptrace PID.
     threads: HashMap<Pid, TracedThread>,
     /// Private SIGCHLD wakeup handle (a dedicated slot in the permanent
     /// lock-free wakeup pipe pool poked by `sigchld_handler`). Each active

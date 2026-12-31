@@ -28,7 +28,9 @@ use super::{
 /// operations so [`VFS`] never holds mutable per-caller runtime state.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct VfsCaller {
+    /// Thread ID (TID / ptrace PID) of the calling thread.
     pub pid: i32,
+    /// Thread group ID (TGID / guest PID) of the calling process.
     pub tgid: i32,
 }
 
@@ -53,7 +55,9 @@ impl VfsCaller {
 /// directly accessible.
 #[derive(Clone, Copy)]
 pub struct VfsView<G> {
+    /// Underlying borrowed reference or guard granting access to the shared [`VFS`].
     pub(super) vfs: G,
+    /// Caller identity bound to every caller-sensitive operation on this view.
     pub(super) caller: VfsCaller,
 }
 
