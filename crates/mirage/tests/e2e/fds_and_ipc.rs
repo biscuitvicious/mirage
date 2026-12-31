@@ -530,51 +530,32 @@ fn test_dup2_dup3_overwrite_cleans_up_readdir_and_synthetic_fd(
 /// Mirage's VFS while passing abstract/non-Unix sockets through untouched.
 #[apply(gauntlet_lib_test)]
 fn test_af_unix_bind_connect_and_watchers(#[case] gauntlet: Gauntlet) -> Result<()> {
-    use mirage::{Mount, tracer::vfs::OverlayLayer};
-    use std::path::PathBuf;
-
     // Use short host tempdirs (/tmp on Linux, /data/local/tmp on Android) so rewritten AF_UNIX host paths stay
     // well within Linux's 108-byte UNIX_PATH_MAX across every gauntlet case.
-    let rw_tmp = tempfile::tempdir()?;
-    fs::create_dir(rw_tmp.path().join("sub"))?;
-    std::os::unix::fs::symlink("/virt_sock/rw/srv.sock", rw_tmp.path().join("link.sock"))?;
-    std::os::unix::fs::symlink("/virt_sock/rw/sub", rw_tmp.path().join("dir_link"))?;
-
-    let ro_tmp = tempfile::tempdir()?;
-    fs::write(ro_tmp.path().join("ro.txt"), "r")?;
-
-    let ovl_tmp = tempfile::tempdir()?;
-    let ovl_lower = ovl_tmp.path().join("lo");
-    let ovl_upper = ovl_tmp.path().join("up");
-    fs::create_dir_all(ovl_lower.join("sub"))?;
-    fs::create_dir_all(&ovl_upper)?;
-
-    let mounts = vec![
-        Mount::Bind {
-            mount_point: PathBuf::from("/virt_sock/rw"),
-            host: rw_tmp.path().to_path_buf(),
-            mode: Some(AccessMode::ReadWrite),
-        },
-        Mount::Bind {
-            mount_point: PathBuf::from("/virt_sock/ro"),
-            host: ro_tmp.path().to_path_buf(),
-            mode: Some(AccessMode::ReadOnly),
-        },
-        Mount::Overlay {
-            mount_point: PathBuf::from("/virt_sock/ovl"),
-            layers: vec![
-                OverlayLayer::Lower {
-                    path: ovl_lower.clone(),
-                },
-                OverlayLayer::Upper {
-                    path: ovl_upper.clone(),
-                },
-            ],
-        },
-    ];
-    let gauntlet = gauntlet.with_extra_mounts(mounts);
-
-    let allow_unix_bind = caps::allows_unix_bind(rw_tmp.path());
+    let gauntlet = gauntlet
+        .with_mount(
+            MountSpec::bind("/virt_sock/rw").rw().short_path().tree(
+                FsTree::new()
+                    .empty_dir("sub")
+                    .symlink("link.sock", "/virt_sock/rw/srv.sock")
+                    .symlink("dir_link", "/virt_sock/rw/sub"),
+            ),
+        )
+        .with_mount(
+            MountSpec::bind("/virt_sock/ro")
+                .ro()
+                .short_path()
+                .tree(FsTree::new().file("ro.txt", "r")),
+        )
+        .with_mount(
+            MountSpec::overlay("/virt_sock/ovl")
+                .short_path()
+                .lower(FsTree::new().empty_dir("sub"))
+                .upper_empty(),
+        );
+    let ovl_lower = gauntlet.overlay("/virt_sock/ovl").lower("");
+    let ovl_upper = gauntlet.overlay("/virt_sock/ovl").upper("");
+    let allow_unix_bind = caps::allows_unix_bind(gauntlet.bind("/virt_sock/rw"));
     let mirage = gauntlet.mirage();
     let probe = register_guest_entrypoint!(
         &mirage,
@@ -998,36 +979,17 @@ fn test_af_unix_bind_connect_and_watchers(#[case] gauntlet: Gauntlet) -> Result<
 /// `SCM_RIGHTS` FD passing into VFS-tracked `fd_paths`.
 #[apply(gauntlet_lib_test)]
 fn test_af_unix_dgram_send_recv_socknames_and_scm_rights(#[case] gauntlet: Gauntlet) -> Result<()> {
-    let rw_tmp = tempfile::tempdir()?;
-    if !caps::allows_unix_bind(rw_tmp.path()) {
+    let gauntlet = gauntlet
+        .with_mount(MountSpec::bind("/vs/rw").rw().short_path())
+        .with_mount(
+            MountSpec::overlay("/vs/ovl")
+                .short_path()
+                .lower(FsTree::new().file("sub/data.txt", "from_scm_rights"))
+                .upper_empty(),
+        );
+    if !caps::allows_unix_bind(gauntlet.bind("/vs/rw")) {
         return Ok(());
     }
-    let ovl_tmp = tempfile::tempdir()?;
-    let ovl_lower = ovl_tmp.path().join("lo");
-    let ovl_upper = ovl_tmp.path().join("up");
-    fs::create_dir_all(ovl_lower.join("sub"))?;
-    fs::write(ovl_lower.join("sub/data.txt"), "from_scm_rights")?;
-    fs::create_dir_all(&ovl_upper)?;
-
-    let mounts = vec![
-        mirage::Mount::Bind {
-            mount_point: std::path::PathBuf::from("/vs/rw"),
-            host: rw_tmp.path().to_path_buf(),
-            mode: Some(AccessMode::ReadWrite),
-        },
-        mirage::Mount::Overlay {
-            mount_point: std::path::PathBuf::from("/vs/ovl"),
-            layers: vec![
-                mirage::tracer::vfs::OverlayLayer::Lower {
-                    path: ovl_lower.clone(),
-                },
-                mirage::tracer::vfs::OverlayLayer::Upper {
-                    path: ovl_upper.clone(),
-                },
-            ],
-        },
-    ];
-    let gauntlet = gauntlet.with_extra_mounts(mounts);
 
     let mirage = gauntlet.mirage();
     let probe = register_guest_entrypoint!(&mirage, |_unused: ()| -> GuestResult<(), String> {

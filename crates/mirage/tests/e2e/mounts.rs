@@ -1,12 +1,11 @@
 use std::{
     fs::{self, read_to_string, write},
     io,
-    path::PathBuf,
 };
 
 use crate::{GAUNTLET_ENV, gauntlet_lib_test, gauntlet_test};
 use gauntlet::{Result, *};
-use mirage::{AccessMode, GuestResult, Mount, register_guest_entrypoint};
+use mirage::{AccessMode, GuestResult, register_guest_entrypoint};
 use rstest::rstest;
 use rstest_reuse::apply;
 
@@ -492,28 +491,10 @@ fn test_ls_root_with_extra_mount(#[case] gauntlet: Gauntlet) -> Result<()> {
     Ok(())
 }
 
-fn file_bind_gauntlet(
-    gauntlet: &Gauntlet,
-    mount_point: &str,
-    content: &str,
-    mode: Option<AccessMode>,
-) -> Gauntlet {
-    let file = gauntlet
-        .tmp
-        .create_mnt_pt_dir("/work", "vfile")
-        .join("data.txt");
-    write(&file, content).expect("write virtual file backing");
-    gauntlet.with_mount(Mount::Bind {
-        mount_point: PathBuf::from(mount_point),
-        host: file,
-        mode,
-    })
-}
-
 /// The guest reads the bound file's content.
 #[apply(gauntlet_test)]
 fn test_file_bind_guest_reads_content(#[case] gauntlet: Gauntlet) -> Result<()> {
-    let gauntlet = file_bind_gauntlet(&gauntlet, "/work/data.txt", "virtual content\n", None);
+    let gauntlet = gauntlet.with_mount(MountSpec::file("/work/data.txt", "virtual content\n"));
     gauntlet
         .run_sh("cat /work/data.txt")
         .ok()
@@ -524,7 +505,7 @@ fn test_file_bind_guest_reads_content(#[case] gauntlet: Gauntlet) -> Result<()> 
 /// stat sees the bound file's real size.
 #[apply(gauntlet_test)]
 fn test_file_bind_stat_size(#[case] gauntlet: Gauntlet) -> Result<()> {
-    let gauntlet = file_bind_gauntlet(&gauntlet, "/work/data.txt", "12345", None);
+    let gauntlet = gauntlet.with_mount(MountSpec::file("/work/data.txt", "12345"));
     gauntlet
         .run_sh("stat -c %s /work/data.txt")
         .ok()
@@ -535,12 +516,7 @@ fn test_file_bind_stat_size(#[case] gauntlet: Gauntlet) -> Result<()> {
 /// A ReadOnly file bind rejects writes (EROFS).
 #[apply(gauntlet_test)]
 fn test_file_bind_read_only_write_fails(#[case] gauntlet: Gauntlet) -> Result<()> {
-    let gauntlet = file_bind_gauntlet(
-        &gauntlet,
-        "/work/data.txt",
-        "immutable\n",
-        Some(AccessMode::ReadOnly),
-    );
+    let gauntlet = gauntlet.with_mount(MountSpec::file("/work/data.txt", "immutable\n").ro());
     gauntlet
         .run_sh("echo x > /work/data.txt")
         .err()
@@ -555,12 +531,7 @@ fn test_file_bind_read_only_write_fails(#[case] gauntlet: Gauntlet) -> Result<()
 /// A ReadOnly file bind also rejects truncate and chmod.
 #[apply(gauntlet_test)]
 fn test_file_bind_read_only_rejects_truncate_chmod(#[case] gauntlet: Gauntlet) -> Result<()> {
-    let gauntlet = file_bind_gauntlet(
-        &gauntlet,
-        "/work/data.txt",
-        "immutable\n",
-        Some(AccessMode::ReadOnly),
-    );
+    let gauntlet = gauntlet.with_mount(MountSpec::file("/work/data.txt", "immutable\n").ro());
     gauntlet.run_sh("truncate -s 1 /work/data.txt").exit(1);
     gauntlet.run_sh("chmod 777 /work/data.txt").exit(1);
     Ok(())
@@ -569,16 +540,8 @@ fn test_file_bind_read_only_rejects_truncate_chmod(#[case] gauntlet: Gauntlet) -
 /// An RW file bind: the guest's write modifies the host backing file.
 #[apply(gauntlet_test)]
 fn test_file_bind_rw_write_modifies_backing(#[case] gauntlet: Gauntlet) -> Result<()> {
-    let file = gauntlet
-        .tmp
-        .create_mnt_pt_dir("/work", "vfile")
-        .join("data.txt");
-    write(&file, "before").expect("write backing");
-    let gauntlet = gauntlet.with_mount(Mount::Bind {
-        mount_point: PathBuf::from("/work/data.txt"),
-        host: file.clone(),
-        mode: None,
-    });
+    let gauntlet = gauntlet.with_mount(MountSpec::file("/work/data.txt", "before"));
+    let file = gauntlet.bind("/work/data.txt");
     gauntlet.run_sh("echo after > /work/data.txt").ok();
     assert_eq!(
         read_to_string(&file)?,
@@ -591,7 +554,7 @@ fn test_file_bind_rw_write_modifies_backing(#[case] gauntlet: Gauntlet) -> Resul
 /// A path under a bound file is ENOTDIR.
 #[apply(gauntlet_test)]
 fn test_file_bind_subpath_entdir(#[case] gauntlet: Gauntlet) -> Result<()> {
-    let gauntlet = file_bind_gauntlet(&gauntlet, "/work/data.txt", "x", None);
+    let gauntlet = gauntlet.with_mount(MountSpec::file("/work/data.txt", "x"));
     gauntlet.run_sh("cat /work/data.txt/child").exit(1);
     Ok(())
 }
@@ -599,16 +562,7 @@ fn test_file_bind_subpath_entdir(#[case] gauntlet: Gauntlet) -> Result<()> {
 /// A file bound at a deep guest path: ancestors appear as virtual dirs.
 #[apply(gauntlet_test)]
 fn test_file_bind_deep_virtual_parents(#[case] gauntlet: Gauntlet) -> Result<()> {
-    let file = gauntlet
-        .tmp
-        .create_mnt_pt_dir("/work", "vfile")
-        .join("c.txt");
-    write(&file, "deep\n").expect("write backing");
-    let gauntlet = gauntlet.with_mount(Mount::Bind {
-        mount_point: PathBuf::from("/a/b/c.txt"),
-        host: file,
-        mode: None,
-    });
+    let gauntlet = gauntlet.with_mount(MountSpec::file("/a/b/c.txt", "deep\n"));
     gauntlet.run_sh("ls /a/b").ok();
     gauntlet
         .run_sh("cat /a/b/c.txt")
@@ -620,7 +574,7 @@ fn test_file_bind_deep_virtual_parents(#[case] gauntlet: Gauntlet) -> Result<()>
 /// The bound file appears in the (virtual) parent directory listing.
 #[apply(gauntlet_test)]
 fn test_file_bind_appears_in_parent_ls(#[case] gauntlet: Gauntlet) -> Result<()> {
-    let gauntlet = file_bind_gauntlet(&gauntlet, "/work/data.txt", "x", None);
+    let gauntlet = gauntlet.with_mount(MountSpec::file("/work/data.txt", "x"));
     gauntlet
         .run_sh("ls /work")
         .ok()
@@ -632,16 +586,8 @@ fn test_file_bind_appears_in_parent_ls(#[case] gauntlet: Gauntlet) -> Result<()>
 /// semantics — the backing file survives), not a host-file deletion.
 #[apply(gauntlet_test)]
 fn test_file_bind_unlink_is_ebusy(#[case] gauntlet: Gauntlet) -> Result<()> {
-    let file = gauntlet
-        .tmp
-        .create_mnt_pt_dir("/work", "vfile")
-        .join("data.txt");
-    write(&file, "x").expect("write backing");
-    let gauntlet = gauntlet.with_mount(Mount::Bind {
-        mount_point: PathBuf::from("/work/data.txt"),
-        host: file.clone(),
-        mode: None,
-    });
+    let gauntlet = gauntlet.with_mount(MountSpec::file("/work/data.txt", "x"));
+    let file = gauntlet.bind("/work/data.txt");
     gauntlet.run_sh("rm /work/data.txt").exit(1);
     assert!(
         file.exists(),
@@ -654,21 +600,13 @@ fn test_file_bind_unlink_is_ebusy(#[case] gauntlet: Gauntlet) -> Result<()> {
 /// A file bind nested under an overlay mount point (mount precedence).
 #[apply(gauntlet_test)]
 fn test_file_bind_inside_overlay(#[case] gauntlet: Gauntlet) -> Result<()> {
-    let overlay_gauntlet = gauntlet.with_basic_tmp_overlay_mount("/work", |overlay| {
-        write(overlay.lower("lower.txt"), "lower")?;
-        Ok(())
-    });
-    let file = gauntlet
-        .tmp
-        .create_mnt_pt_dir("/work", "vfile")
-        .join("config.txt");
-    write(&file, "bound-config\n").expect("write backing");
-    // Keep the overlay AND the file bind (with_mount appends).
-    let gauntlet = overlay_gauntlet.with_mount(Mount::Bind {
-        mount_point: PathBuf::from("/work/config.txt"),
-        host: file,
-        mode: Some(AccessMode::ReadOnly),
-    });
+    let gauntlet = gauntlet
+        .with_mount(
+            MountSpec::overlay("/work")
+                .lower(FsTree::new().file("lower.txt", "lower"))
+                .upper_empty(),
+        )
+        .with_mount(MountSpec::file("/work/config.txt", "bound-config\n").ro());
     gauntlet
         .run_sh("cat /work/config.txt")
         .ok()
@@ -989,10 +927,6 @@ fn test_vfs_cache_coherency_epoch_zero_negative_and_suppressed_ops(
 fn test_empty_mount_pure_virtual_truth_table() -> Result<()> {
     use std::os::unix::fs::MetadataExt;
 
-    let tmp = tempfile::tempdir()?;
-    let sub_host = tmp.path().join("sub");
-    fs::create_dir_all(&sub_host)?;
-
     let empty_dirs_before = fs::read_dir(std::env::temp_dir())
         .ok()
         .into_iter()
@@ -1001,19 +935,13 @@ fn test_empty_mount_pure_virtual_truth_table() -> Result<()> {
         .filter(|e| e.file_name().to_string_lossy().starts_with("mirage-empty-"))
         .count();
 
-    let mirage = mirage::Mirage::new()
-        .mount(mirage::Mount::Empty {
-            mount_point: std::path::PathBuf::from("/empty"),
-        })
-        .mount(mirage::Mount::Empty {
-            mount_point: std::path::PathBuf::from("/empty_nested"),
-        })
-        .mount(mirage::Mount::Bind {
-            mount_point: std::path::PathBuf::from("/empty_nested/sub"),
-            host: sub_host.clone(),
-            mode: Some(AccessMode::ReadWrite),
-        })
-        .workdir("/empty");
+    let gauntlet = Gauntlet::bare(&GAUNTLET_ENV)
+        .with_mount(MountSpec::empty("/empty"))
+        .with_mount(MountSpec::empty("/empty_nested"))
+        .with_mount(MountSpec::bind("/empty_nested/sub").rw())
+        .with_workdir("/empty");
+    let sub_host = gauntlet.bind("/empty_nested/sub");
+    let mirage = gauntlet.mirage();
 
     let probe = register_guest_entrypoint!(&mirage, |_unused: ()| -> GuestResult<(), String> {
         let mut errs: Vec<String> = Vec::new();
@@ -1360,40 +1288,28 @@ fn test_empty_mount_pure_virtual_truth_table() -> Result<()> {
 fn test_absent_mount_truth_table_and_root_detachment() -> Result<()> {
     use std::os::unix::fs::MetadataExt;
 
-    let tmp = tempfile::tempdir()?;
-    let parent_host = tmp.path().join("parent");
-    let ok_host = tmp.path().join("ok_host");
-    fs::create_dir_all(parent_host.join("keep_dir"))?;
-    fs::create_dir_all(parent_host.join("hidden_dir"))?;
-    fs::create_dir_all(parent_host.join("punch"))?;
-    fs::create_dir_all(&ok_host)?;
-    fs::write(parent_host.join("visible.txt"), b"ok")?;
-    fs::write(parent_host.join("hidden_file.txt"), b"secret")?;
-    fs::write(parent_host.join("hidden_dir/inside.txt"), b"secret_dir")?;
-    fs::write(parent_host.join("punch/hidden_sibling.txt"), b"nope")?;
-    fs::write(ok_host.join("hello.txt"), b"punch_ok")?;
-
     // Subtest A: hide file + dir + punch-through dir inside RW bind mount.
-    let mirage_a = mirage::Mirage::new()
-        .mount(mirage::Mount::Bind {
-            mount_point: std::path::PathBuf::from("/parent"),
-            host: parent_host.clone(),
-            mode: Some(AccessMode::ReadWrite),
-        })
-        .mount(mirage::Mount::Absent {
-            mount_point: std::path::PathBuf::from("/parent/hidden_file.txt"),
-        })
-        .mount(mirage::Mount::Absent {
-            mount_point: std::path::PathBuf::from("/parent/hidden_dir"),
-        })
-        .mount(mirage::Mount::Absent {
-            mount_point: std::path::PathBuf::from("/parent/punch"),
-        })
-        .mount(mirage::Mount::Bind {
-            mount_point: std::path::PathBuf::from("/parent/punch/ok"),
-            host: ok_host.clone(),
-            mode: Some(AccessMode::ReadOnly),
-        });
+    let gauntlet_a = Gauntlet::bare(&GAUNTLET_ENV)
+        .with_mount(
+            MountSpec::bind("/parent").rw().tree(
+                FsTree::new()
+                    .empty_dir("keep_dir")
+                    .file("visible.txt", "ok")
+                    .file("hidden_file.txt", "secret")
+                    .file("hidden_dir/inside.txt", "secret_dir")
+                    .file("punch/hidden_sibling.txt", "nope"),
+            ),
+        )
+        .with_mount(MountSpec::absent("/parent/hidden_file.txt"))
+        .with_mount(MountSpec::absent("/parent/hidden_dir"))
+        .with_mount(MountSpec::absent("/parent/punch"))
+        .with_mount(
+            MountSpec::bind("/parent/punch/ok")
+                .ro()
+                .tree(FsTree::new().file("hello.txt", "punch_ok")),
+        );
+    let parent_host = gauntlet_a.bind("/parent");
+    let mirage_a = gauntlet_a.mirage();
 
     let probe_a = register_guest_entrypoint!(&mirage_a, |_unused: ()| -> GuestResult<(), String> {
         let mut errs: Vec<String> = Vec::new();
@@ -1589,13 +1505,9 @@ fn test_absent_mount_truth_table_and_root_detachment() -> Result<()> {
     assert_eq!(fs::read(parent_host.join("new_sibling.txt"))?, b"ok");
 
     // Subtest B: complete root detachment via `/:absent` + explicit child mounts + `--workdir /`.
-    let app_host = tmp.path().join("app");
-    fs::create_dir_all(&app_host)?;
-    fs::write(app_host.join("hello.txt"), b"detached_ok")?;
-
-    let mut mirage_b = mirage::Mirage::new().mount(mirage::Mount::Absent {
-        mount_point: std::path::PathBuf::from("/"),
-    });
+    let mut gauntlet_b = gauntlet_a
+        .replace_mounts(Vec::new())
+        .with_mount(MountSpec::absent("/"));
     let mut runtime_dirs = vec![
         std::path::PathBuf::from("/lib"),
         std::path::PathBuf::from("/lib64"),
@@ -1606,20 +1518,17 @@ fn test_absent_mount_truth_table_and_root_detachment() -> Result<()> {
     }
     for dir in runtime_dirs {
         if dir.exists() {
-            mirage_b = mirage_b.mount(mirage::Mount::Identity {
-                mount_point: dir.clone(),
-                host: dir,
-                mode: Some(AccessMode::ReadOnly),
-            });
+            gauntlet_b = gauntlet_b.with_mount(MountSpec::identity(dir).ro());
         }
     }
-    mirage_b = mirage_b
-        .mount(mirage::Mount::Bind {
-            mount_point: std::path::PathBuf::from("/app"),
-            host: app_host,
-            mode: Some(AccessMode::ReadOnly),
-        })
-        .workdir("/");
+    gauntlet_b = gauntlet_b
+        .with_mount(
+            MountSpec::bind("/app")
+                .ro()
+                .tree(FsTree::new().file("hello.txt", "detached_ok")),
+        )
+        .with_workdir("/");
+    let mirage_b = gauntlet_b.mirage();
 
     let probe_b = register_guest_entrypoint!(&mirage_b, |_unused: ()| -> GuestResult<(), String> {
         let mut errs: Vec<String> = Vec::new();
@@ -1704,47 +1613,29 @@ fn test_absent_mount_truth_table_and_root_detachment() -> Result<()> {
 fn test_shadow_mount_truth_table() -> Result<()> {
     use std::os::unix::fs::MetadataExt;
 
-    let tmp = tempfile::tempdir()?;
-    let parent_host = tmp.path().join("parent");
-    let shadow_root = tmp.path().join("shadow_root");
-    fs::create_dir_all(parent_host.join("real_dir"))?;
-    fs::create_dir_all(parent_host.join("keep_dir"))?;
-    fs::create_dir_all(&shadow_root)?;
-    fs::write(parent_host.join("real_dir/secret.txt"), b"real_dir_secret")?;
-    fs::write(parent_host.join("real_file.txt"), b"real_file_secret")?;
-    fs::write(shadow_root.join("slot_ro_present"), b"persisted_ro")?;
+    let gauntlet = Gauntlet::bare(&GAUNTLET_ENV)
+        .with_mount(
+            MountSpec::bind("/parent").rw().tree(
+                FsTree::new()
+                    .empty_dir("keep_dir")
+                    .file("real_dir/secret.txt", "real_dir_secret")
+                    .file("real_file.txt", "real_file_secret"),
+            ),
+        )
+        .with_mount(MountSpec::shadow("/parent/real_dir"))
+        .with_mount(MountSpec::shadow("/parent/real_file.txt").rw())
+        .with_mount(MountSpec::shadow("/parent/ro_absent").ro())
+        .with_mount(
+            MountSpec::shadow("/parent/ro_present")
+                .ro()
+                .file("persisted_ro"),
+        );
 
-    let slot_dir = shadow_root.join("slot_dir");
-    let slot_file = shadow_root.join("slot_file");
-    let slot_ro_absent = shadow_root.join("slot_ro_absent");
-    let slot_ro_present = shadow_root.join("slot_ro_present");
-
-    let mirage = mirage::Mirage::new()
-        .mount(mirage::Mount::Bind {
-            mount_point: std::path::PathBuf::from("/parent"),
-            host: parent_host.clone(),
-            mode: Some(AccessMode::ReadWrite),
-        })
-        .mount(mirage::Mount::Shadow {
-            mount_point: std::path::PathBuf::from("/parent/real_dir"),
-            host: slot_dir.clone(),
-            mode: None,
-        })
-        .mount(mirage::Mount::Shadow {
-            mount_point: std::path::PathBuf::from("/parent/real_file.txt"),
-            host: slot_file.clone(),
-            mode: Some(AccessMode::ReadWrite),
-        })
-        .mount(mirage::Mount::Shadow {
-            mount_point: std::path::PathBuf::from("/parent/ro_absent"),
-            host: slot_ro_absent.clone(),
-            mode: Some(AccessMode::ReadOnly),
-        })
-        .mount(mirage::Mount::Shadow {
-            mount_point: std::path::PathBuf::from("/parent/ro_present"),
-            host: slot_ro_present.clone(),
-            mode: Some(AccessMode::ReadOnly),
-        });
+    let parent_host = gauntlet.bind("/parent");
+    let slot_dir = gauntlet.mount("/parent/real_dir").host_path();
+    let slot_file = gauntlet.mount("/parent/real_file.txt").host_path();
+    let slot_ro_absent = gauntlet.mount("/parent/ro_absent").host_path();
+    let mirage = gauntlet.mirage();
 
     let probe = register_guest_entrypoint!(&mirage, |_unused: ()| -> GuestResult<(), String> {
         let mut errs: Vec<String> = Vec::new();

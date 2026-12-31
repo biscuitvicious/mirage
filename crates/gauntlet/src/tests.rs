@@ -735,3 +735,59 @@ fn test_command_start_many_requires_library_backend() {
         .run_cmd("/bin/true")
         .start_many(vec![g.run_cmd("/bin/true")]);
 }
+
+#[test]
+fn test_snapshot_overlay_preserves_siblings_and_root_jail() {
+    let env: &'static GauntletEnv = Box::leak(Box::new(create_test_env()));
+    let g1 = Gauntlet::bare(env)
+        .with_mount(MountSpec::identity("/").ro())
+        .with_mount(
+            MountSpec::overlay("/work")
+                .lower(FsTree::new().file("a", "1"))
+                .upper_empty(),
+        )
+        .with_mount(MountSpec::empty("/sibling"));
+    let orig_upper = g1.overlay("/work").upper("");
+
+    let g2 = g1.snapshot_overlay("/work");
+    assert_eq!(g2.mounts.len(), 3);
+    assert_eq!(g2.mounts[0].mount_point(), Path::new("/"));
+    assert_eq!(g2.mounts[2].mount_point(), Path::new("/sibling"));
+
+    let ov2 = g2.overlay("/work");
+    assert_eq!(ov2.lower_at(1, ""), orig_upper);
+    assert_ne!(ov2.upper(""), orig_upper);
+    assert!(ov2.upper("").is_dir());
+}
+
+#[test]
+fn test_short_dir_cleanup_and_preservation() {
+    let normal_path: PathBuf;
+    {
+        let tmp = GauntletTemp::new(&create_test_env()).unwrap();
+        normal_path = tmp.create_short_dir();
+        assert!(normal_path.is_dir());
+    }
+    assert!(
+        !normal_path.exists(),
+        "short dir should be cleaned up on normal drop"
+    );
+
+    let buffer = SharedBuffer::new();
+    let sink = buffer.clone();
+    let preserved_path: Cell<Option<PathBuf>> = Cell::new(None);
+    let res = panic::catch_unwind(AssertUnwindSafe(|| {
+        let tmp = GauntletTemp::new(&create_test_env()).unwrap();
+        tmp.set_report_sink(Box::new(sink));
+        preserved_path.set(Some(tmp.create_short_dir()));
+        panic!("preserve short dir");
+    }));
+    assert!(res.is_err());
+    let preserved = preserved_path.take().unwrap();
+    assert!(
+        preserved.is_dir(),
+        "short dir should be preserved on panic: {}",
+        preserved.display()
+    );
+    let _ = std::fs::remove_dir_all(preserved);
+}

@@ -1,7 +1,6 @@
 use std::{
     fs::{self, create_dir, read_to_string, write},
     io,
-    path::PathBuf,
 };
 
 use crate::{GAUNTLET_ENV, gauntlet_lib_test, gauntlet_test};
@@ -238,31 +237,16 @@ os.execve(
 
 #[apply(gauntlet_test)]
 fn test_shebang_parsing_argument_splitting(#[case] gauntlet: Gauntlet) -> Result<()> {
-    let gauntlet = gauntlet.with_tmp_bind_mount("/work", None, |_| Ok(()));
-    let work = gauntlet.bind("/work");
-
-    // Write the interpreter script
-    let interp_path = work.join("my_interp");
-    let interp_content = r#"#!/bin/sh
-echo "1: $1"
-echo "2: $2"
-"#;
-    fs::write(&interp_path, interp_content)?;
-
-    // Make interpreter executable
-    use std::os::unix::fs::PermissionsExt;
-    let mut perms = fs::metadata(&interp_path)?.permissions();
-    perms.set_mode(0o755);
-    fs::set_permissions(&interp_path, perms)?;
-
-    // Write the test script pointing to the interpreter
-    let script_path = work.join("my_script");
-    let script_content = "#!/work/my_interp arg1 arg2\nsome dummy content\n";
-    fs::write(&script_path, script_content)?;
-
-    let mut perms = fs::metadata(&script_path)?.permissions();
-    perms.set_mode(0o755);
-    fs::set_permissions(&script_path, perms)?;
+    let gauntlet = gauntlet.with_mount(
+        MountSpec::bind("/work").tree(
+            FsTree::new()
+                .exec("my_interp", "#!/bin/sh\necho \"1: $1\"\necho \"2: $2\"\n")
+                .exec(
+                    "my_script",
+                    "#!/work/my_interp arg1 arg2\nsome dummy content\n",
+                ),
+        ),
+    );
 
     // Execute the test script under Mirage
     gauntlet
@@ -275,32 +259,23 @@ echo "2: $2"
 
 #[apply(gauntlet_test)]
 fn test_shebang_parsing_whitespace(#[case] gauntlet: Gauntlet) -> Result<()> {
-    let gauntlet = gauntlet.with_tmp_bind_mount("/work", None, |_| Ok(()));
-    let work = gauntlet.bind("/work");
-
-    // Write the interpreter script
-    let interp_path = work.join("my_interp");
-    let interp_content = r#"#!/bin/sh
-echo "argc: $#"
-echo "1: $1"
-echo "2: $2"
-"#;
-    fs::write(&interp_path, interp_content)?;
-
-    use std::os::unix::fs::PermissionsExt;
-    let mut perms = fs::metadata(&interp_path)?.permissions();
-    perms.set_mode(0o755);
-    fs::set_permissions(&interp_path, perms)?;
+    let gauntlet = gauntlet.with_mount(
+        MountSpec::bind("/work").tree(
+            FsTree::new()
+                .exec(
+                    "my_interp",
+                    "#!/bin/sh\necho \"argc: $#\"\necho \"1: $1\"\necho \"2: $2\"\n",
+                )
+                .exec(
+                    "script_spaces",
+                    "#!/work/my_interp   arg_with_spaces_and_tabs \t  \ndummy\n",
+                )
+                .exec("script_tab", "#!/work/my_interp\tmy_arg\t\ndummy\n")
+                .exec("script_no_arg", "#!/work/my_interp \t  \ndummy\n"),
+        ),
+    );
 
     // Case 1: Multiple spaces between interp and argument, and trailing spaces/tabs
-    // Shebang: "#!/work/my_interp   arg_with_spaces_and_tabs \t  \n"
-    let script_path = work.join("script_spaces");
-    let script_content = "#!/work/my_interp   arg_with_spaces_and_tabs \t  \ndummy\n";
-    fs::write(&script_path, script_content)?;
-    let mut perms = fs::metadata(&script_path)?.permissions();
-    perms.set_mode(0o755);
-    fs::set_permissions(&script_path, perms)?;
-
     gauntlet.run_sh("/work/script_spaces").ok().stdout(|o| {
         o.contains("argc: 2")
             .contains("1: arg_with_spaces_and_tabs")
@@ -308,14 +283,6 @@ echo "2: $2"
     });
 
     // Case 2: Tab separator and trailing whitespace
-    // Shebang: "#!/work/my_interp\tmy_arg\t\n"
-    let script_path = work.join("script_tab");
-    let script_content = "#!/work/my_interp\tmy_arg\t\ndummy\n";
-    fs::write(&script_path, script_content)?;
-    let mut perms = fs::metadata(&script_path)?.permissions();
-    perms.set_mode(0o755);
-    fs::set_permissions(&script_path, perms)?;
-
     gauntlet.run_sh("/work/script_tab").ok().stdout(|o| {
         o.contains("argc: 2")
             .contains("1: my_arg")
@@ -323,14 +290,6 @@ echo "2: $2"
     });
 
     // Case 3: No argument but trailing whitespace
-    // Shebang: "#!/work/my_interp \t  \n"
-    let script_path = work.join("script_no_arg");
-    let script_content = "#!/work/my_interp \t  \ndummy\n";
-    fs::write(&script_path, script_content)?;
-    let mut perms = fs::metadata(&script_path)?.permissions();
-    perms.set_mode(0o755);
-    fs::set_permissions(&script_path, perms)?;
-
     gauntlet
         .run_sh("/work/script_no_arg")
         .ok()
@@ -341,27 +300,16 @@ echo "2: $2"
 
 #[apply(gauntlet_test)]
 fn test_shebang_parsing_non_utf8(#[case] gauntlet: Gauntlet) -> Result<()> {
-    let gauntlet = gauntlet.with_tmp_bind_mount("/work", None, |_| Ok(()));
-    let work = gauntlet.bind("/work");
-
     if gauntlet.run_sh("which python3").execute().status.code() != Some(0) {
         return Ok(());
     }
 
-    use std::os::unix::{ffi::OsStrExt, fs::PermissionsExt};
+    use std::os::unix::ffi::OsStrExt;
 
-    // Define non-UTF-8 paths
     let interp_path_bytes = b"/work/my_interp_\xff";
-    let interp_os_str = std::ffi::OsStr::from_bytes(interp_path_bytes);
-    let _interp_path = PathBuf::from(interp_os_str);
+    let interp_name = std::ffi::OsStr::from_bytes(b"my_interp_\xff");
+    let script_name = std::ffi::OsStr::from_bytes(b"my_script_\xff");
 
-    let _script_path_bytes = b"/work/my_script_\xff";
-
-    // Host binding path for interpreter and script
-    let host_interp_path = work.join(std::ffi::OsStr::from_bytes(b"my_interp_\xff"));
-    let host_script_path = work.join(std::ffi::OsStr::from_bytes(b"my_script_\xff"));
-
-    // Write interpreter content: Python script that checks its non-UTF-8 arguments
     let interp_content = r#"#!/usr/bin/env python3
 import sys, os
 arg1 = os.fsencode(sys.argv[1])
@@ -373,23 +321,19 @@ else:
     print(f'MISMATCH: arg1={arg1!r} arg2={arg2!r}')
     sys.exit(1)
 "#;
-    fs::write(&host_interp_path, interp_content)?;
 
-    let mut perms = fs::metadata(&host_interp_path)?.permissions();
-    perms.set_mode(0o755);
-    fs::set_permissions(&host_interp_path, perms)?;
-
-    // Write script pointing to the non-UTF-8 interpreter path and non-UTF-8
-    // argument
     let mut script_content = Vec::new();
     script_content.extend_from_slice(b"#!");
     script_content.extend_from_slice(interp_path_bytes);
     script_content.extend_from_slice(b" arg_\xff_val\ndummy code\n");
-    fs::write(&host_script_path, script_content)?;
 
-    let mut perms = fs::metadata(&host_script_path)?.permissions();
-    perms.set_mode(0o755);
-    fs::set_permissions(&host_script_path, perms)?;
+    let gauntlet = gauntlet.with_mount(
+        MountSpec::bind("/work").tree(
+            FsTree::new()
+                .exec(interp_name, interp_content)
+                .exec(script_name, script_content),
+        ),
+    );
 
     // Execute the non-UTF-8 script under Mirage using shell globbing
     gauntlet

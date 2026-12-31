@@ -3,8 +3,9 @@ use std::{
     env,
     ffi::{OsStr, OsString},
     fmt::{self, Debug},
-    fs::{create_dir_all, read_dir, remove_dir_all, write},
+    fs::{self, create_dir_all, read_dir, remove_dir_all, write},
     io::{self, Write},
+    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
@@ -26,13 +27,17 @@ use mirage::{AccessMode, Mount, tracer::vfs::OverlayLayer};
 pub use alpine::{ALPINE_TAR_PATH, Alpine, AlpineTar};
 pub use args::{ArgsExt, IntoArgs, NoArgs, SplitArgs};
 pub use command::{Command, CommandStatus, Execution, init_bench_tracing};
-pub use mount::{AutoTmpOverlayLayerSpec, MountExt, OverlayInspector};
+pub use mount::{
+    AutoTmpOverlayLayerSpec, BindSpec, FileBindSpec, IdentitySpec, MountExt, MountSpec,
+    OverlayInspector, OverlaySpec, ShadowSpec,
+};
 pub use output::{
     Capture, CaptureState, CaptureStats, Invocation, OutputCheck, OutputContent, OutputInspector,
     Report,
 };
 pub use scout::Scout;
 pub use time_format;
+pub use tree::{EntryMeta, FsTree};
 pub use util::FixedWidthCounter;
 
 pub mod alpine;
@@ -45,6 +50,7 @@ pub mod mount;
 pub mod output;
 pub mod scout;
 pub mod settings;
+pub mod tree;
 pub mod util;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -236,6 +242,9 @@ pub(crate) struct GauntletTempInner {
     test_name: String,
     pub(crate) keep: AtomicBool,
     tmp_dir: TempDir,
+    short_dirs: Mutex<Vec<TempDir>>,
+    mode_restore_dirs: Mutex<Vec<PathBuf>>,
+    mnt_spec_counter: Mutex<FixedWidthCounter>,
     identity_mnt_dir_name_builder: Mutex<FixedWidthCounter>,
     run_name_builder: Mutex<FixedWidthCounter>,
     last_report: Mutex<Option<Report>>,
@@ -262,6 +271,9 @@ impl Drop for GauntletTempInner {
 
         if panicking() || self.keep_tmp_dir() {
             self.tmp_dir.disable_cleanup(true);
+            for dir in self.short_dirs.get_mut().unwrap().iter_mut() {
+                dir.disable_cleanup(true);
+            }
 
             // Flush any in-memory stdout/stderr/log to disk so they can be
             // inspected after the test exits.
@@ -303,6 +315,13 @@ impl Drop for GauntletTempInner {
                 "\n--- Gauntlet temp dir preserved at: '{}' ---",
                 self.base_dir.relativize(self.tmp_dir.path()).display()
             );
+        } else {
+            // Restore restrictive directory modes deepest-first before tempdirs drop.
+            let mut dirs = std::mem::take(self.mode_restore_dirs.get_mut().unwrap());
+            dirs.sort_by_key(|p| std::cmp::Reverse(p.components().count()));
+            for dir in dirs {
+                let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o755));
+            }
         }
     }
 }
@@ -348,6 +367,9 @@ impl GauntletTemp {
                 test_name,
                 keep: AtomicBool::new(false),
                 tmp_dir,
+                short_dirs: Mutex::new(Vec::new()),
+                mode_restore_dirs: Mutex::new(Vec::new()),
+                mnt_spec_counter: Mutex::new(FixedWidthCounter::new("m", "", 2)),
                 identity_mnt_dir_name_builder: Mutex::new(identity_mnt_dir_name_builder),
                 run_name_builder: Mutex::new(run_name_builder),
                 last_report: Mutex::new(None),
@@ -410,6 +432,44 @@ impl GauntletTemp {
         let tmp_dir_name = format!("{}-{}", mount_point_filename, label);
 
         self.create_mnt_dir(&tmp_dir_name)
+    }
+
+    /// Allocate a uniquely named backing directory for a mount spec, avoiding
+    /// collisions when multiple mounts share the same guest path.
+    pub fn next_mnt_dir(&self, mount_point: &str, label: &str) -> PathBuf {
+        let seq = self.inner.mnt_spec_counter.lock().unwrap().next();
+        self.create_mnt_pt_dir(mount_point, &format!("{label}-{seq}"))
+    }
+
+    /// Create a short-path temp directory (under `/tmp` when shorter than the
+    /// default temp dir) so `AF_UNIX` socket paths stay under `UNIX_PATH_MAX`.
+    /// Preserved on panic/`keep()` alongside the main `GauntletTemp` directory.
+    pub fn create_short_dir(&self) -> PathBuf {
+        let env_tmp = env::temp_dir();
+        let sys_tmp = Path::new("/tmp");
+        let base = if sys_tmp.is_dir() && sys_tmp.as_os_str().len() <= env_tmp.as_os_str().len() {
+            sys_tmp
+        } else {
+            env_tmp.as_path()
+        };
+        let dir = tempfile::Builder::new()
+            .prefix("m-")
+            .tempdir_in(base)
+            .with_context(|| format!("Failed to create short temp dir in '{}'", base.display()))
+            .unwrap();
+        let path = dir.path().to_path_buf();
+        self.inner.short_dirs.lock().unwrap().push(dir);
+        path
+    }
+
+    /// Register a directory whose restrictive mode (e.g. `0o555`) must be
+    /// restored to `0o755` on normal drop before temp dirs are removed.
+    pub fn register_mode_restore(&self, dir: impl Into<PathBuf>) {
+        self.inner
+            .mode_restore_dirs
+            .lock()
+            .unwrap()
+            .push(dir.into());
     }
 
     fn create_identity_mnt_dir(&self) -> PathBuf {
@@ -518,17 +578,51 @@ impl Gauntlet {
             .unwrap_or(false)
     }
 
-    /// Append a single mount to a copy of this gauntlet.
-    pub fn with_mount(&self, mount: Mount) -> Self {
+    /// Append a single mount (or [`MountSpec`]) to a copy of this gauntlet.
+    pub fn with_mount(&self, mount: impl Into<MountSpec>) -> Self {
         let mut mounts = self.mounts.clone();
-        mounts.push(mount);
+        mounts.push(mount.into().materialize(&self.tmp));
         self.clone_with(mounts)
     }
 
-    /// Append multiple mounts to a copy of this gauntlet.
-    pub fn with_extra_mounts(&self, extra: impl IntoIterator<Item = Mount>) -> Self {
+    /// Append multiple mounts (or [`MountSpec`]s) to a copy of this gauntlet.
+    pub fn with_extra_mounts(&self, extra: impl IntoIterator<Item = impl Into<MountSpec>>) -> Self {
         let mut mounts = self.mounts.clone();
-        mounts.extend(extra);
+        mounts.extend(extra.into_iter().map(|m| m.into().materialize(&self.tmp)));
+        self.clone_with(mounts)
+    }
+
+    /// Promote the latest overlay mount at `mount_point` by freezing its
+    /// `Upper` layer(s) into `Lower` and installing a fresh empty `Upper` on
+    /// top. Only that mount entry is replaced; root-jail and sibling mounts are
+    /// preserved.
+    pub fn snapshot_overlay(&self, mount_point: &str) -> Self {
+        let target = Path::new(mount_point);
+        let mut mounts = self.mounts.clone();
+        let idx = mounts
+            .iter()
+            .rposition(|m| m.mount_point() == target)
+            .unwrap_or_else(|| panic!("No mount found at '{mount_point}' to snapshot"));
+        let Mount::Overlay { layers, .. } = &mounts[idx] else {
+            panic!(
+                "Expected an overlay mount at '{mount_point}' to snapshot, got: {:?}",
+                mounts[idx]
+            );
+        };
+        let mut new_layers: Vec<OverlayLayer> = layers
+            .iter()
+            .map(|l| match l {
+                OverlayLayer::Upper { path } => OverlayLayer::Lower { path: path.clone() },
+                other => other.clone(),
+            })
+            .collect();
+        new_layers.push(OverlayLayer::Upper {
+            path: self.tmp.next_mnt_dir(mount_point, "snap-up"),
+        });
+        mounts[idx] = Mount::Overlay {
+            mount_point: target.to_path_buf(),
+            layers: new_layers,
+        };
         self.clone_with(mounts)
     }
 
