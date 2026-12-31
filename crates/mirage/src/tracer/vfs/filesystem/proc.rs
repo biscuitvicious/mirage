@@ -2,16 +2,14 @@
 //!
 //! Synthesizes `/proc/mounts`, `/proc/*/mountinfo`, `/proc/sys/kernel/{hostname,domainname}`,
 //! and `/proc/{self,thread-self}` symlinks directly from Mirage's live `MountStack`,
-//! caller `(pid, tgid)`, and `Shared<UtsState>` snapshot. Safe non-PID files
-//! (such as `/proc/cpuinfo` and `/proc/version`) pass through read-only to host
-//! `/proc`. All synthesized file contents are materialized at `open` time via
-//! `memfd` (temp-file fallback on Android), keeping `read()` permanently out of
-//! the seccomp BPF filter.
-//!
-//! Extension seam for `plan/PID_VIRTUALIZATION.md` Step 5 (`--init` Mode):
-//! add an `Option<Shared<PidMap>>` field here to filter `/proc/<guest_pid>` in
-//! `virtual_readdir`, rewrite `status`/`stat`/`loadavg`, and translate
-//! `self`/`thread-self` and `<guest_pid>` lookups through `PidMap`.
+//! caller `(pid, tgid)`, and `Shared<UtsState>` snapshot. When `--init` mode
+//! attaches a `Shared<PidMap>`, `/proc` and `/proc/<guest_pid>/task` filter out
+//! host PIDs/TIDs, unmapped numeric lookups fail with `ENOENT`, and `status`,
+//! `stat`, and `loadavg` are synthesized with virtual guest IDs at `open` time.
+//! Safe non-PID files (such as `/proc/cpuinfo` and `/proc/version`) pass through
+//! read-only to host `/proc`. All synthesized file contents are materialized at
+//! `open` time via `memfd` (temp-file fallback on Android), keeping `read()`
+//! permanently out of the seccomp BPF filter.
 
 use std::{
     collections::HashMap,
@@ -19,6 +17,11 @@ use std::{
     fs, io,
     os::unix::{ffi::OsStrExt, fs::MetadataExt},
     path::{Component, Path, PathBuf},
+};
+
+use crate::tracer::{
+    pid_map::{PidEntry, PidMap},
+    shared::Shared,
 };
 
 use super::super::{
@@ -35,6 +38,10 @@ pub(in crate::tracer::vfs) struct ProcFilesystem {
     origin: Mount,
     /// Host `/proc` path used for safe read-only passthrough and PID checks.
     host_proc: PathBuf,
+    /// Optional shared [`PidMap`] attached in `--init` mode to filter `/proc`
+    /// and synthesize guest-PID views. `None` keeps default host-transparent
+    /// VFS mode behavior.
+    pid_map: Option<Shared<PidMap>>,
 }
 
 impl ProcFilesystem {
@@ -44,7 +51,14 @@ impl ProcFilesystem {
                 mount_point: mount_point.into(),
             },
             host_proc: PathBuf::from("/proc"),
+            pid_map: None,
         }
+    }
+
+    /// Attaches the guest tree's shared [`PidMap`] so this `/proc` mount
+    /// operates in `--init` mode.
+    pub(in crate::tracer::vfs) fn set_pid_map(&mut self, pid_map: Shared<PidMap>) {
+        self.pid_map = Some(pid_map);
     }
 }
 
@@ -54,8 +68,24 @@ enum ProcNode<'a> {
     MountsLink,
     SelfLink,
     ThreadSelfLink,
-    MountsFile { pid: &'a [u8] },
-    MountInfoFile { pid: &'a [u8] },
+    LoadAvg,
+    MountsFile {
+        pid: &'a [u8],
+    },
+    MountInfoFile {
+        pid: &'a [u8],
+    },
+    StatusFile {
+        pid: &'a [u8],
+        tid: Option<&'a [u8]>,
+    },
+    StatFile {
+        pid: &'a [u8],
+        tid: Option<&'a [u8]>,
+    },
+    TaskDir {
+        pid: &'a [u8],
+    },
     UtsHostname,
     UtsDomainname,
     ProcFdPassthrough,
@@ -66,20 +96,36 @@ fn is_ascii_digits(bytes: &[u8]) -> bool {
     !bytes.is_empty() && bytes.iter().all(|b| b.is_ascii_digit())
 }
 
-fn classify_proc_subpath(sub_path: &Path) -> ProcNode<'_> {
-    let parts: Vec<&[u8]> = sub_path
+/// Parses a strictly canonical positive decimal PID (no leading zeros,
+/// non-empty, ASCII digits only, `>= 1`, fits in `i32`).
+fn parse_strict_positive_pid(bytes: &[u8]) -> Option<i32> {
+    if !is_ascii_digits(bytes) || bytes.starts_with(b"0") {
+        return None;
+    }
+    let s = std::str::from_utf8(bytes).ok()?;
+    let val = s.parse::<i32>().ok()?;
+    (val > 0).then_some(val)
+}
+
+fn subpath_parts(sub_path: &Path) -> Vec<&[u8]> {
+    sub_path
         .components()
         .filter_map(|c| match c {
             Component::Normal(s) => Some(s.as_bytes()),
             _ => None,
         })
-        .collect();
+        .collect()
+}
+
+fn classify_proc_subpath(sub_path: &Path) -> ProcNode<'_> {
+    let parts = subpath_parts(sub_path);
 
     match parts.as_slice() {
         [] => ProcNode::RootDir,
         [b"mounts"] => ProcNode::MountsLink,
         [b"self"] => ProcNode::SelfLink,
         [b"thread-self"] => ProcNode::ThreadSelfLink,
+        [b"loadavg"] => ProcNode::LoadAvg,
         [b"sys", b"kernel", b"hostname"] => ProcNode::UtsHostname,
         [b"sys", b"kernel", b"domainname"] => ProcNode::UtsDomainname,
         [b"self", b"mounts"] | [b"thread-self", b"mounts"] => ProcNode::MountsFile { pid: b"self" },
@@ -94,6 +140,21 @@ fn classify_proc_subpath(sub_path: &Path) -> ProcNode<'_> {
         [pid, b"task", tid, b"mountinfo"] if is_ascii_digits(pid) && is_ascii_digits(tid) => {
             ProcNode::MountInfoFile { pid }
         }
+        [pid, b"status"] if is_ascii_digits(pid) => ProcNode::StatusFile { pid, tid: None },
+        [pid, b"task", tid, b"status"] if is_ascii_digits(pid) && is_ascii_digits(tid) => {
+            ProcNode::StatusFile {
+                pid,
+                tid: Some(tid),
+            }
+        }
+        [pid, b"stat"] if is_ascii_digits(pid) => ProcNode::StatFile { pid, tid: None },
+        [pid, b"task", tid, b"stat"] if is_ascii_digits(pid) && is_ascii_digits(tid) => {
+            ProcNode::StatFile {
+                pid,
+                tid: Some(tid),
+            }
+        }
+        [pid, b"task"] if is_ascii_digits(pid) => ProcNode::TaskDir { pid },
         [pid, b"fd", fd] if is_ascii_digits(pid) && is_ascii_digits(fd) => {
             ProcNode::ProcFdPassthrough
         }
@@ -118,7 +179,7 @@ fn pid_exists_in_host_proc(host_proc: &Path, pid: &[u8]) -> bool {
 
 fn virtual_entry_for_node(node: &ProcNode<'_>) -> Option<VirtualEntry> {
     match node {
-        ProcNode::RootDir => Some(VirtualEntry {
+        ProcNode::RootDir | ProcNode::TaskDir { .. } => Some(VirtualEntry {
             kind: VirtualKind::Dir,
             mode: 0o040555,
             writable: false,
@@ -127,7 +188,11 @@ fn virtual_entry_for_node(node: &ProcNode<'_>) -> Option<VirtualEntry> {
         }),
         ProcNode::MountsLink => Some(VirtualEntry::symlink("self/mounts")),
         ProcNode::SelfLink | ProcNode::ThreadSelfLink => Some(VirtualEntry::symlink("")),
-        ProcNode::MountsFile { .. } | ProcNode::MountInfoFile { .. } => Some(VirtualEntry {
+        ProcNode::LoadAvg
+        | ProcNode::MountsFile { .. }
+        | ProcNode::MountInfoFile { .. }
+        | ProcNode::StatusFile { .. }
+        | ProcNode::StatFile { .. } => Some(VirtualEntry {
             kind: VirtualKind::File,
             mode: 0o100444,
             writable: false,
@@ -142,6 +207,194 @@ fn virtual_entry_for_node(node: &ProcNode<'_>) -> Option<VirtualEntry> {
             ino: None,
         }),
         ProcNode::ProcFdPassthrough | ProcNode::HostPassthrough => None,
+    }
+}
+
+fn rewrite_proc_status(raw: &str, entry: PidEntry, pid_map: &PidMap) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for chunk in raw.split_inclusive('\n') {
+        let (line, nl) = match chunk.strip_suffix('\n') {
+            Some(l) => (l, "\n"),
+            None => (chunk, ""),
+        };
+        if let Some(rest) = line.strip_prefix("TracerPid:") {
+            let host_tracer = rest.trim().parse::<i32>().unwrap_or(0);
+            let guest_tracer = if host_tracer > 0 {
+                pid_map.host_to_guest_tgid(host_tracer).unwrap_or(0)
+            } else {
+                0
+            };
+            out.push_str(&format!("TracerPid:\t{guest_tracer}{nl}"));
+        } else if line.starts_with("Pid:") {
+            out.push_str(&format!("Pid:\t{}{nl}", entry.guest_tid));
+        } else if line.starts_with("Tgid:") {
+            out.push_str(&format!("Tgid:\t{}{nl}", entry.guest_tgid));
+        } else if line.starts_with("PPid:") {
+            out.push_str(&format!("PPid:\t{}{nl}", entry.guest_ppid));
+        } else if line.starts_with("NStgid:") {
+            out.push_str(&format!("NStgid:\t{}{nl}", entry.guest_tgid));
+        } else if line.starts_with("NSpid:") {
+            out.push_str(&format!("NSpid:\t{}{nl}", entry.guest_tid));
+        } else if line.starts_with("NSpgid:") {
+            out.push_str(&format!("NSpgid:\t{}{nl}", entry.guest_pgid));
+        } else if line.starts_with("NSsid:") {
+            out.push_str(&format!("NSsid:\t{}{nl}", entry.guest_sid));
+        } else {
+            out.push_str(chunk);
+        }
+    }
+    out
+}
+
+fn rewrite_proc_stat(raw: &str, entry: PidEntry, pid_map: &PidMap) -> String {
+    let Some(lparen) = raw.find('(') else {
+        return raw.to_string();
+    };
+    let Some(rparen) = raw.rfind(')') else {
+        return raw.to_string();
+    };
+    if rparen < lparen {
+        return raw.to_string();
+    }
+    let comm_with_parens = &raw[lparen..=rparen];
+    let after = &raw[rparen + 1..];
+    let trimmed = after.trim_start();
+    let fields: Vec<&str> = trimmed.split_whitespace().collect();
+    // Fields after `(comm)`: 0=state, 1=ppid, 2=pgrp, 3=session, 4=tty_nr, 5=tpgid, ...
+    if fields.len() < 6 {
+        return raw.to_string();
+    }
+    let state = fields[0];
+    let host_pgrp = fields[2].parse::<i32>().unwrap_or(0);
+    let tty_nr = fields[4];
+    let raw_tpgid = fields[5].parse::<i32>().unwrap_or(-1);
+    let guest_tpgid = if raw_tpgid <= 0 {
+        raw_tpgid
+    } else if raw_tpgid == host_pgrp {
+        entry.guest_pgid
+    } else {
+        pid_map.guest_pgid_for_host_pgid(raw_tpgid).unwrap_or(0)
+    };
+
+    let mut out = String::with_capacity(raw.len());
+    use std::fmt::Write;
+    let _ = write!(
+        out,
+        "{} {comm_with_parens} {state} {} {} {} {tty_nr} {guest_tpgid}",
+        entry.guest_tid, entry.guest_ppid, entry.guest_pgid, entry.guest_sid
+    );
+    for rest in &fields[6..] {
+        out.push(' ');
+        out.push_str(rest);
+    }
+    if raw.ends_with('\n') {
+        out.push('\n');
+    }
+    out
+}
+
+fn rewrite_proc_loadavg(raw: &str, last_guest_pid: i32) -> String {
+    let fields: Vec<&str> = raw.split_whitespace().collect();
+    if fields.len() < 5 {
+        return raw.to_string();
+    }
+    let nl = if raw.ends_with('\n') { "\n" } else { "" };
+    format!(
+        "{} {} {} {} {last_guest_pid}{nl}",
+        fields[0], fields[1], fields[2], fields[3]
+    )
+}
+
+fn resolve_init_numeric_proc(
+    fs: &ProcFilesystem,
+    pid_map: &Shared<PidMap>,
+    vfs: &VFS,
+    guest_path: &Path,
+    parts: &[&[u8]],
+    op: Intent,
+    ctx: &mut ResolveContext,
+) -> io::Result<ResolutionResult> {
+    let Some(guest_pid) = parse_strict_positive_pid(parts[0]) else {
+        return Err(io::Error::from_raw_os_error(libc::ENOENT));
+    };
+    let Some(proc_entry) = pid_map.lock().lookup_proc_entry(guest_pid) else {
+        return Err(io::Error::from_raw_os_error(libc::ENOENT));
+    };
+
+    let read_only_file = |op: Intent, kind: VirtualEntry| match op {
+        Intent::Read => Ok(virtual_result(guest_path, kind)),
+        _ => Err(io::Error::from_raw_os_error(libc::EROFS)),
+    };
+
+    match &parts[1..] {
+        [b"mounts"] | [b"mountinfo"] | [b"status"] | [b"stat"] => read_only_file(
+            op,
+            VirtualEntry {
+                kind: VirtualKind::File,
+                mode: 0o100444,
+                writable: false,
+                size: Some(0),
+                ino: None,
+            },
+        ),
+        [b"task"] => match op {
+            Intent::Read => Ok(virtual_result(
+                guest_path,
+                VirtualEntry {
+                    kind: VirtualKind::Dir,
+                    mode: 0o040555,
+                    writable: false,
+                    size: Some(0),
+                    ino: None,
+                },
+            )),
+            Intent::Mkdir => Err(io::Error::from_raw_os_error(libc::EEXIST)),
+            Intent::DeleteFile | Intent::DeleteDir => {
+                Err(io::Error::from_raw_os_error(libc::EBUSY))
+            }
+            _ => Err(io::Error::from_raw_os_error(libc::EROFS)),
+        },
+        [b"task", tid_bytes, rest @ ..] => {
+            let Some(guest_tid) = parse_strict_positive_pid(tid_bytes) else {
+                return Err(io::Error::from_raw_os_error(libc::ENOENT));
+            };
+            let Some(task_entry) = pid_map.lock().lookup_proc_task_entry(guest_pid, guest_tid)
+            else {
+                return Err(io::Error::from_raw_os_error(libc::ENOENT));
+            };
+            match rest {
+                [b"mounts"] | [b"mountinfo"] | [b"status"] | [b"stat"] => read_only_file(
+                    op,
+                    VirtualEntry {
+                        kind: VirtualKind::File,
+                        mode: 0o100444,
+                        writable: false,
+                        size: Some(0),
+                        ino: None,
+                    },
+                ),
+                other => {
+                    let writable = matches!(other, [b"fd", fd_bytes] if is_ascii_digits(fd_bytes));
+                    let host_root = fs
+                        .host_proc
+                        .join(task_entry.host_tgid.to_string())
+                        .join("task")
+                        .join(task_entry.host_tid.to_string());
+                    let guest_root = fs
+                        .mount_point()
+                        .join(guest_pid.to_string())
+                        .join("task")
+                        .join(guest_tid.to_string());
+                    resolve_simple(vfs, &host_root, &guest_root, guest_path, op, writable, ctx)
+                }
+            }
+        }
+        other => {
+            let writable = matches!(other, [b"fd", fd_bytes] if is_ascii_digits(fd_bytes));
+            let host_root = fs.host_proc.join(proc_entry.host_tid.to_string());
+            let guest_root = fs.mount_point().join(guest_pid.to_string());
+            resolve_simple(vfs, &host_root, &guest_root, guest_path, op, writable, ctx)
+        }
     }
 }
 
@@ -420,8 +673,17 @@ impl Filesystem for ProcFilesystem {
         ctx: &mut ResolveContext,
     ) -> io::Result<ResolutionResult> {
         // Never cache `/proc` resolutions: `self`/`thread-self` depend on the
-        // calling thread, and mount/UTS views change dynamically.
+        // calling thread, and mount/UTS/PID views change dynamically.
         ctx.no_cache = true;
+
+        if let Some(pid_map) = &self.pid_map {
+            let parts = subpath_parts(sub_path);
+            if let Some(first) = parts.first()
+                && is_ascii_digits(first)
+            {
+                return resolve_init_numeric_proc(self, pid_map, vfs, guest_path, &parts, op, ctx);
+            }
+        }
 
         let node = classify_proc_subpath(sub_path);
         match node {
@@ -439,6 +701,13 @@ impl Filesystem for ProcFilesystem {
                 }
             },
             ProcNode::MountsLink | ProcNode::SelfLink | ProcNode::ThreadSelfLink => match op {
+                Intent::Read => Ok(virtual_result(
+                    guest_path,
+                    virtual_entry_for_node(&node).unwrap(),
+                )),
+                _ => Err(io::Error::from_raw_os_error(libc::EROFS)),
+            },
+            ProcNode::LoadAvg if self.pid_map.is_some() => match op {
                 Intent::Read => Ok(virtual_result(
                     guest_path,
                     virtual_entry_for_node(&node).unwrap(),
@@ -475,7 +744,11 @@ impl Filesystem for ProcFilesystem {
                 true,
                 ctx,
             ),
-            ProcNode::HostPassthrough => resolve_simple(
+            ProcNode::LoadAvg
+            | ProcNode::StatusFile { .. }
+            | ProcNode::StatFile { .. }
+            | ProcNode::TaskDir { .. }
+            | ProcNode::HostPassthrough => resolve_simple(
                 vfs,
                 &self.host_proc,
                 self.mount_point(),
@@ -492,7 +765,52 @@ impl Filesystem for ProcFilesystem {
     }
 
     fn dir_exists_at(&self, sub_path: &Path) -> bool {
-        sub_path.as_os_str().is_empty() || self.host_proc.join(sub_path).is_dir()
+        if sub_path.as_os_str().is_empty() {
+            return true;
+        }
+        if let Some(pid_map) = &self.pid_map {
+            let parts = subpath_parts(sub_path);
+            if let Some(first) = parts.first()
+                && is_ascii_digits(first)
+            {
+                let Some(guest_pid) = parse_strict_positive_pid(first) else {
+                    return false;
+                };
+                let Some(proc_entry) = pid_map.lock().lookup_proc_entry(guest_pid) else {
+                    return false;
+                };
+                return match &parts[1..] {
+                    [] | [b"task"] => true,
+                    [b"task", tid_bytes, rest @ ..] => {
+                        let Some(guest_tid) = parse_strict_positive_pid(tid_bytes) else {
+                            return false;
+                        };
+                        let Some(task_entry) =
+                            pid_map.lock().lookup_proc_task_entry(guest_pid, guest_tid)
+                        else {
+                            return false;
+                        };
+                        let mut host = self
+                            .host_proc
+                            .join(task_entry.host_tgid.to_string())
+                            .join("task")
+                            .join(task_entry.host_tid.to_string());
+                        for c in rest {
+                            host.push(std::ffi::OsStr::from_bytes(c));
+                        }
+                        host.is_dir()
+                    }
+                    rest => {
+                        let mut host = self.host_proc.join(proc_entry.host_tid.to_string());
+                        for c in rest {
+                            host.push(std::ffi::OsStr::from_bytes(c));
+                        }
+                        host.is_dir()
+                    }
+                };
+            }
+        }
+        self.host_proc.join(sub_path).is_dir()
     }
 
     fn virtual_stat(&self, sub_path: &Path, entry: &VirtualEntry) -> Option<VirtualStat> {
@@ -500,10 +818,14 @@ impl Filesystem for ProcFilesystem {
         let guest_path = self.mount_point().join(sub_path);
         let ino = VFS::virtual_dir_inode(&guest_path);
         let (mode, nlink, size) = match node {
-            ProcNode::RootDir => (0o040555, 2, 0),
+            ProcNode::RootDir | ProcNode::TaskDir { .. } => (0o040555, 2, 0),
             ProcNode::MountsLink => (0o120777, 1, "self/mounts".len() as u64),
             ProcNode::SelfLink | ProcNode::ThreadSelfLink => (0o120777, 1, 0),
-            ProcNode::MountsFile { .. } | ProcNode::MountInfoFile { .. } => (0o100444, 1, 0),
+            ProcNode::LoadAvg
+            | ProcNode::MountsFile { .. }
+            | ProcNode::MountInfoFile { .. }
+            | ProcNode::StatusFile { .. }
+            | ProcNode::StatFile { .. } => (0o100444, 1, 0),
             ProcNode::UtsHostname | ProcNode::UtsDomainname => (0o100644, 1, 0),
             ProcNode::ProcFdPassthrough | ProcNode::HostPassthrough => {
                 return Some(VirtualStat {
@@ -532,12 +854,40 @@ impl Filesystem for ProcFilesystem {
 
     fn virtual_readdir(&self, sub_path: &Path) -> Option<Vec<DirEntry>> {
         if !sub_path.as_os_str().is_empty() {
-            return None;
+            let pid_map = self.pid_map.as_ref()?;
+            let parts = subpath_parts(sub_path);
+            let [pid_bytes, b"task"] = parts.as_slice() else {
+                return None;
+            };
+            let guest_pid = parse_strict_positive_pid(pid_bytes)?;
+            let proc_entry = pid_map.lock().lookup_proc_entry(guest_pid)?;
+            let tids = pid_map
+                .lock()
+                .live_guest_tids_in_tgid(proc_entry.guest_tgid);
+            let entries = tids
+                .into_iter()
+                .map(|tid| {
+                    let os_name = OsString::from(tid.to_string());
+                    let guest_ino =
+                        VFS::virtual_dir_inode(&self.mount_point().join(sub_path).join(&os_name));
+                    DirEntry {
+                        name: os_name,
+                        d_type: libc::DT_DIR,
+                        host_dev: 0,
+                        host_ino: guest_ino,
+                        guest_ino,
+                    }
+                })
+                .collect();
+            return Some(entries);
         }
         let mut by_name: HashMap<OsString, DirEntry> = HashMap::new();
         if let Ok(rd) = fs::read_dir(&self.host_proc) {
             for ent in rd.flatten() {
                 let name = ent.file_name();
+                if self.pid_map.is_some() && is_ascii_digits(name.as_bytes()) {
+                    continue;
+                }
                 let (d_type, host_dev, host_ino) = match ent.metadata() {
                     Ok(meta) => (
                         file_type_to_d_type(meta.file_type()),
@@ -559,11 +909,28 @@ impl Filesystem for ProcFilesystem {
                 );
             }
         }
+        if let Some(pid_map) = &self.pid_map {
+            for gpid in pid_map.lock().live_guest_tgids() {
+                let os_name = OsString::from(gpid.to_string());
+                let guest_ino = VFS::virtual_dir_inode(&self.mount_point().join(&os_name));
+                by_name.insert(
+                    os_name.clone(),
+                    DirEntry {
+                        name: os_name,
+                        d_type: libc::DT_DIR,
+                        host_dev: 0,
+                        host_ino: guest_ino,
+                        guest_ino,
+                    },
+                );
+            }
+        }
         for (name, d_type) in [
             ("mounts", libc::DT_LNK),
             ("self", libc::DT_LNK),
             ("thread-self", libc::DT_LNK),
             ("sys", libc::DT_DIR),
+            ("loadavg", libc::DT_REG),
         ] {
             let os_name = OsString::from(name);
             by_name.entry(os_name.clone()).or_insert_with(|| {
@@ -588,11 +955,26 @@ impl Filesystem for ProcFilesystem {
     ) -> Option<OsString> {
         match classify_proc_subpath(sub_path) {
             ProcNode::MountsLink => Some(OsString::from("self/mounts")),
-            ProcNode::SelfLink => Some(OsString::from(caller.tgid.to_string())),
-            ProcNode::ThreadSelfLink => Some(OsString::from(format!(
-                "{}/task/{}",
-                caller.tgid, caller.pid
-            ))),
+            ProcNode::SelfLink => {
+                let tgid = self
+                    .pid_map
+                    .as_ref()
+                    .and_then(|pm| pm.lock().guest_tgid_of_host(caller.pid))
+                    .unwrap_or(caller.tgid);
+                Some(OsString::from(tgid.to_string()))
+            }
+            ProcNode::ThreadSelfLink => {
+                let (tgid, tid) = self
+                    .pid_map
+                    .as_ref()
+                    .and_then(|pm| {
+                        pm.lock()
+                            .get_by_host(caller.pid)
+                            .map(|e| (e.guest_tgid, e.guest_tid))
+                    })
+                    .unwrap_or((caller.tgid, caller.pid));
+                Some(OsString::from(format!("{tgid}/task/{tid}")))
+            }
             _ => None,
         }
     }
@@ -606,6 +988,62 @@ impl Filesystem for ProcFilesystem {
         match classify_proc_subpath(sub_path) {
             ProcNode::MountsFile { .. } => Some(format_proc_mounts(vfs)),
             ProcNode::MountInfoFile { .. } => Some(format_proc_mountinfo(vfs)),
+            ProcNode::LoadAvg => {
+                let pid_map = self.pid_map.as_ref()?;
+                let raw = fs::read_to_string(self.host_proc.join("loadavg")).ok()?;
+                let last_pid = pid_map.lock().last_allocated_guest_pid();
+                Some(rewrite_proc_loadavg(&raw, last_pid).into_bytes())
+            }
+            ProcNode::StatusFile { pid, tid } => {
+                let pid_map = self.pid_map.as_ref()?;
+                let guest_pid = parse_strict_positive_pid(pid)?;
+                let (entry, host_file) = {
+                    let pm = pid_map.lock();
+                    if let Some(tid_bytes) = tid {
+                        let guest_tid = parse_strict_positive_pid(tid_bytes)?;
+                        let e = pm.lookup_proc_task_entry(guest_pid, guest_tid)?;
+                        let p = self
+                            .host_proc
+                            .join(e.host_tgid.to_string())
+                            .join("task")
+                            .join(e.host_tid.to_string())
+                            .join("status");
+                        (e, p)
+                    } else {
+                        let e = pm.lookup_proc_entry(guest_pid)?;
+                        let p = self.host_proc.join(e.host_tid.to_string()).join("status");
+                        (e, p)
+                    }
+                };
+                let raw = fs::read_to_string(host_file).ok()?;
+                let rewritten = rewrite_proc_status(&raw, entry, &pid_map.lock());
+                Some(rewritten.into_bytes())
+            }
+            ProcNode::StatFile { pid, tid } => {
+                let pid_map = self.pid_map.as_ref()?;
+                let guest_pid = parse_strict_positive_pid(pid)?;
+                let (entry, host_file) = {
+                    let pm = pid_map.lock();
+                    if let Some(tid_bytes) = tid {
+                        let guest_tid = parse_strict_positive_pid(tid_bytes)?;
+                        let e = pm.lookup_proc_task_entry(guest_pid, guest_tid)?;
+                        let p = self
+                            .host_proc
+                            .join(e.host_tgid.to_string())
+                            .join("task")
+                            .join(e.host_tid.to_string())
+                            .join("stat");
+                        (e, p)
+                    } else {
+                        let e = pm.lookup_proc_entry(guest_pid)?;
+                        let p = self.host_proc.join(e.host_tid.to_string()).join("stat");
+                        (e, p)
+                    }
+                };
+                let raw = fs::read_to_string(host_file).ok()?;
+                let rewritten = rewrite_proc_stat(&raw, entry, &pid_map.lock());
+                Some(rewritten.into_bytes())
+            }
             ProcNode::UtsHostname => Some(synthesize_uts_bytes(
                 ctx.hostname.as_ref(),
                 Path::new("/proc/sys/kernel/hostname"),
@@ -616,5 +1054,105 @@ impl Filesystem for ProcFilesystem {
             )),
             _ => None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_strict_positive_pid() {
+        assert_eq!(parse_strict_positive_pid(b"1"), Some(1));
+        assert_eq!(parse_strict_positive_pid(b"42"), Some(42));
+        assert_eq!(parse_strict_positive_pid(b"0"), None);
+        assert_eq!(parse_strict_positive_pid(b"01"), None);
+        assert_eq!(parse_strict_positive_pid(b""), None);
+        assert_eq!(parse_strict_positive_pid(b"abc"), None);
+        assert_eq!(parse_strict_positive_pid(b"99999999999999"), None);
+    }
+
+    #[test]
+    fn test_rewrite_proc_status_fields_and_tracer_zeroing() {
+        let mut map = PidMap::new(500);
+        let child = map.register_clone(500, 600, false);
+        let raw = "\
+Name:\ttest
+Pid:\t600
+Tgid:\t600
+PPid:\t500
+TracerPid:\t9999
+NStgid:\t600
+NSpid:\t600
+NSpgid:\t500
+NSsid:\t500
+State:\tS (sleeping)
+";
+        let out = rewrite_proc_status(raw, child, &map);
+        assert!(out.contains("Name:\ttest\n"));
+        assert!(out.contains(&format!("Pid:\t{}\n", child.guest_tid)));
+        assert!(out.contains(&format!("Tgid:\t{}\n", child.guest_tgid)));
+        assert!(out.contains("PPid:\t1\n"));
+        assert!(out.contains("TracerPid:\t0\n"));
+        assert!(out.contains(&format!("NStgid:\t{}\n", child.guest_tgid)));
+        assert!(out.contains(&format!("NSpid:\t{}\n", child.guest_tid)));
+        assert!(out.contains("NSpgid:\t1\n"));
+        assert!(out.contains("NSsid:\t1\n"));
+        assert!(out.contains("State:\tS (sleeping)\n"));
+
+        // In-tree tracer PID translates to guest TGID.
+        let traced = raw.replace("TracerPid:\t9999", "TracerPid:\t500");
+        assert!(rewrite_proc_status(&traced, child, &map).contains("TracerPid:\t1\n"));
+    }
+
+    #[test]
+    fn test_rewrite_proc_stat_preserves_tricky_comm_and_tpgid_branches() {
+        let mut map = PidMap::new(500);
+        let child = map.register_clone(500, 600, false);
+
+        // `comm` containing spaces and `))`, matching host_pgrp -> guest_pgid.
+        let raw = "600 (my (weird)) proc) S 500 500 500 1234 500 4194304 10 0\n";
+        let out = rewrite_proc_stat(raw, child, &map);
+        assert_eq!(
+            out,
+            format!(
+                "{} (my (weird)) proc) S 1 1 1 1234 1 4194304 10 0\n",
+                child.guest_tid
+            )
+        );
+
+        // tpgid == -1 preserved.
+        let raw_neg = "600 (cmd) R 500 500 500 0 -1 4194304\n";
+        assert!(rewrite_proc_stat(raw_neg, child, &map).contains(" 0 -1 4194304\n"));
+
+        // Unrelated host tpgid zeroed.
+        let raw_ext = "600 (cmd) R 500 500 500 0 8888 4194304\n";
+        assert!(rewrite_proc_stat(raw_ext, child, &map).contains(" 0 0 4194304\n"));
+
+        // In-tree tpgid mapped through PidMap.
+        let other = map.register_clone(500, 700, false);
+        let raw_in = "600 (cmd) R 500 500 500 0 700 4194304\n";
+        assert!(
+            rewrite_proc_stat(raw_in, child, &map)
+                .contains(&format!(" 0 {} 4194304\n", other.guest_pgid))
+        );
+
+        // Malformed inputs returned verbatim.
+        assert_eq!(rewrite_proc_stat("malformed", child, &map), "malformed");
+        assert_eq!(rewrite_proc_stat("1 (x) S 0", child, &map), "1 (x) S 0");
+        assert_eq!(rewrite_proc_stat("1 )x( S 0", child, &map), "1 )x( S 0");
+    }
+
+    #[test]
+    fn test_rewrite_proc_loadavg() {
+        assert_eq!(
+            rewrite_proc_loadavg("0.10 0.20 0.30 1/200 12345\n", 7),
+            "0.10 0.20 0.30 1/200 7\n"
+        );
+        assert_eq!(
+            rewrite_proc_loadavg("0.10 0.20 0.30 1/200 12345", 7),
+            "0.10 0.20 0.30 1/200 7"
+        );
+        assert_eq!(rewrite_proc_loadavg("short", 7), "short");
     }
 }

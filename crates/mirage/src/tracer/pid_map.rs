@@ -297,6 +297,72 @@ impl PidMap {
         (matching.into_iter().collect(), all_match)
     }
 
+    /// Returns the virtual `guest_pgid` for any tracked entry whose
+    /// `host_tgid == host_pgid` (used to translate `tpgid` in `/proc/<pid>/stat`
+    /// without leaking host PGIDs).
+    pub fn guest_pgid_for_host_pgid(&self, host_pgid: i32) -> Option<i32> {
+        self.by_host
+            .values()
+            .find(|e| e.host_tgid == host_pgid)
+            .map(|e| e.guest_pgid)
+    }
+
+    /// Returns deduplicated, sorted `guest_tgid`s of all processes that have at
+    /// least one [`ThreadState::Alive`] thread (for `/proc` readdir filtering).
+    pub fn live_guest_tgids(&self) -> Vec<i32> {
+        self.by_host
+            .values()
+            .filter(|e| e.state == ThreadState::Alive)
+            .map(|e| e.guest_tgid)
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect()
+    }
+
+    /// Returns sorted `guest_tid`s of all [`ThreadState::Alive`] threads in
+    /// `guest_tgid` (for `/proc/<guest_pid>/task` readdir filtering).
+    pub fn live_guest_tids_in_tgid(&self, guest_tgid: i32) -> Vec<i32> {
+        self.by_host
+            .values()
+            .filter(|e| e.state == ThreadState::Alive && e.guest_tgid == guest_tgid)
+            .map(|e| e.guest_tid)
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect()
+    }
+
+    /// Returns the most recently allocated monotonic guest PID (at least `1`),
+    /// used to synthesize field 5 of `/proc/loadavg`.
+    pub fn last_allocated_guest_pid(&self) -> i32 {
+        (self.next_guest_pid - 1).max(1)
+    }
+
+    /// Resolves a `/proc/<guest_pid>` entry iff the entry itself is
+    /// [`ThreadState::Alive`], or it is a thread-group leader whose process
+    /// still has at least one alive sibling thread.
+    pub fn lookup_proc_entry(&self, guest_pid: i32) -> Option<PidEntry> {
+        let entry = self.get_by_guest(guest_pid)?;
+        if entry.state == ThreadState::Alive {
+            return Some(entry);
+        }
+        (entry.host_tid == entry.host_tgid
+            && self
+                .by_host
+                .values()
+                .any(|e| e.guest_tgid == entry.guest_tgid && e.state == ThreadState::Alive))
+        .then_some(entry)
+    }
+
+    /// Resolves a `/proc/<guest_pid>/task/<guest_tid>` entry iff the parent
+    /// process is visible via [`Self::lookup_proc_entry`] and `guest_tid` is an
+    /// alive thread belonging to that same `guest_tgid`.
+    pub fn lookup_proc_task_entry(&self, guest_pid: i32, guest_tid: i32) -> Option<PidEntry> {
+        let proc_entry = self.lookup_proc_entry(guest_pid)?;
+        let task = self.get_by_guest(guest_tid)?;
+        (task.state == ThreadState::Alive && task.guest_tgid == proc_entry.guest_tgid)
+            .then_some(task)
+    }
+
     /// Updates the map on `PTRACE_EVENT_EXEC`: drops all non-leader sibling
     /// threads of `host_tgid` and ensures the TGID leader entry is marked
     /// [`ThreadState::Alive`] (covering non-leader `execve` via `de_thread()`
@@ -536,5 +602,51 @@ mod tests {
         map.by_host.get_mut(&300).unwrap().guest_pgid = 77;
         assert_eq!(map.wait_children_in_pgid(100, 77), (vec![300], false));
         assert_eq!(map.wait_children_in_pgid(100, 1), (vec![200, 400], false));
+    }
+
+    #[test]
+    fn test_pid_map_proc_queries() {
+        let mut map = PidMap::new(100);
+        let root_worker = map.register_clone(100, 101, true);
+        let child = map.register_clone(100, 200, false);
+        let child_worker = map.register_clone(200, 201, true);
+        map.by_host.get_mut(&200).unwrap().guest_pgid = 55;
+        map.by_host.get_mut(&201).unwrap().guest_pgid = 55;
+
+        assert_eq!(map.last_allocated_guest_pid(), child_worker.guest_tid);
+        assert_eq!(map.live_guest_tgids(), vec![1, child.guest_tgid]);
+        assert_eq!(
+            map.live_guest_tids_in_tgid(1),
+            vec![1, root_worker.guest_tid]
+        );
+        assert_eq!(map.guest_pgid_for_host_pgid(200), Some(55));
+        assert_eq!(map.guest_pgid_for_host_pgid(9999), None);
+
+        // Zombie leader stays visible while sibling worker is alive.
+        map.mark_exited(200);
+        assert_eq!(
+            map.lookup_proc_entry(child.guest_tid).map(|e| e.host_tgid),
+            Some(200)
+        );
+        assert_eq!(
+            map.lookup_proc_task_entry(child.guest_tid, child.guest_tid),
+            None
+        );
+        assert_eq!(
+            map.lookup_proc_task_entry(child.guest_tid, child_worker.guest_tid)
+                .map(|e| e.host_tid),
+            Some(201)
+        );
+        // Cross-process task lookup rejected.
+        assert_eq!(map.lookup_proc_task_entry(1, child_worker.guest_tid), None);
+
+        // Once final thread exits, process disappears from /proc queries.
+        map.mark_exited(201);
+        assert_eq!(map.lookup_proc_entry(child.guest_tid), None);
+        assert_eq!(map.live_guest_tgids(), vec![1]);
+        assert_eq!(
+            map.live_guest_tids_in_tgid(child.guest_tgid),
+            Vec::<i32>::new()
+        );
     }
 }

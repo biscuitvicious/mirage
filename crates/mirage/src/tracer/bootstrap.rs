@@ -2704,8 +2704,9 @@ impl BootstrapForkParent {
                 root_thread.env.mm.lock().exe_guest_path = Some(guest_exe_path);
                 // Initialize virtual PID map (guest PID 1) when --init is enabled
                 if init_mode {
-                    root_thread.env.pid_map =
-                        Some(Shared::new(super::pid_map::PidMap::new(child_pid.as_raw())));
+                    let pid_map = Shared::new(super::pid_map::PidMap::new(child_pid.as_raw()));
+                    root_thread.env.pid_map = Some(pid_map.clone());
+                    vfs.lock().attach_pid_map(pid_map);
                 }
             }
 

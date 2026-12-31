@@ -55,8 +55,9 @@ pub fn resolve_guest_path(
         base.join(path)
     };
 
+    let (self_pid, self_tgid) = proc_fd::proc_self_ids(thread, &abs_raw);
     if let Some(proc_fd::SelfProcLink::Fd { fd, rest }) =
-        proc_fd::parse_self_proc_link(&abs_raw, thread.pid, thread.tgid)
+        proc_fd::parse_self_proc_link(&abs_raw, self_pid, self_tgid)
     {
         let files = thread.env.files.lock();
         if files.synthetic_fds.contains(&fd) {
@@ -103,15 +104,13 @@ pub fn resolve_guest_path(
         // Preserve bare `/proc/<pid>/fd/<n>` magic links for syscalls like
         // `linkat` / `O_TMPFILE` reification, rewriting `self`/`thread-self`
         // to explicit tracee PID/TID so VFS never resolves them in tracer context.
-        if let Some(rewritten) =
-            proc_fd::rewrite_proc_self_prefix(&abs_raw, thread.pid, thread.tgid)
-        {
+        if let Some(rewritten) = proc_fd::rewrite_proc_self_prefix(&abs_raw, self_pid, self_tgid) {
             return Ok(rewritten);
         }
         return Ok(abs_raw);
     }
 
-    if let Some(rewritten) = proc_fd::rewrite_proc_self_prefix(&abs_raw, thread.pid, thread.tgid) {
+    if let Some(rewritten) = proc_fd::rewrite_proc_self_prefix(&abs_raw, self_pid, self_tgid) {
         return Ok(rewritten);
     }
 
@@ -608,8 +607,9 @@ fn auto_resolve_path_arg(
         } else {
             base_dir.join(&original_path)
         };
+        let (self_pid, self_tgid) = proc_fd::proc_self_ids(thread, &candidate);
         if let Some(proc_fd::SelfProcLink::Fd { fd, rest }) =
-            proc_fd::parse_self_proc_link(&candidate, thread.pid, thread.tgid)
+            proc_fd::parse_self_proc_link(&candidate, self_pid, self_tgid)
             && rest.is_empty()
         {
             let synth_target = {
@@ -1611,8 +1611,14 @@ fn proc_magic_link_guest_path(
 
     let guest_path = match rewrite {
         // Redirected to different host storage — a genuine mount, not a
-        // transparent /proc magic link.
-        Some(r) if r.host_path != r.resolved_guest_path => return None,
+        // transparent /proc magic link (except `Mount::Proc`, which maps
+        // `/proc/<guest_pid>/...` to `/proc/<host_pid>/...`).
+        Some(r)
+            if r.host_path != r.resolved_guest_path
+                && !thread.vfs_view().is_proc_mount(&r.resolved_guest_path) =>
+        {
+            return None;
+        }
         Some(r) => r.resolved_guest_path.clone(),
         None => {
             let path_info = crate::registry::GLOBAL_REGISTRY
@@ -1623,7 +1629,8 @@ fn proc_magic_link_guest_path(
         }
     };
 
-    match proc_fd::parse_self_proc_link(&guest_path, thread.pid, thread.tgid)? {
+    let (self_pid, self_tgid) = proc_fd::proc_self_ids(thread, &guest_path);
+    match proc_fd::parse_self_proc_link(&guest_path, self_pid, self_tgid)? {
         proc_fd::SelfProcLink::Cwd => Some(thread.env.cwd()),
         proc_fd::SelfProcLink::Root => Some(PathBuf::from("/")),
         proc_fd::SelfProcLink::Exe => thread.env.mm.lock().exe_guest_path.clone(),

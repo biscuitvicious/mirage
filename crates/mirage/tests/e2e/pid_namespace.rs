@@ -1266,3 +1266,463 @@ fn test_init_mode_orphan_reparenting_to_pid1(#[case] gauntlet: Gauntlet) -> Resu
 
     Ok(())
 }
+
+/// Verifies `ProcFilesystem` (`Mount::Proc`) filtering and synthesis in
+/// `--init` mode: `/proc/self` & `/proc/thread-self`, `/proc` & `/proc/1/task`
+/// readdir filtering, `ENOENT` on unmapped host PIDs & leading zeros,
+/// rewritten `status`/`stat`/`loadavg`, mapped passthrough & magic links, and
+/// `EROFS` on writes.
+#[apply(gauntlet_lib_test)]
+fn test_init_mode_procfs_filtering_and_synthesis(#[case] gauntlet: Gauntlet) -> Result<()> {
+    let host_tracer_pid = std::process::id();
+    let g = gauntlet
+        .with_init(true)
+        .with_mount(MountSpec::proc("/proc"))
+        .with_env("HOST_TRACER_PID", host_tracer_pid.to_string());
+
+    gauntlet_probe!(&g, |p| {
+        let host_tracer_pid: i32 = std::env::var("HOST_TRACER_PID")
+            .expect("HOST_TRACER_PID env")
+            .parse()
+            .expect("valid host PID");
+
+        let parse_status_field = |content: &str, key: &str| -> Option<String> {
+            content
+                .lines()
+                .find_map(|line| line.strip_prefix(key).map(|rest| rest.trim().to_string()))
+        };
+
+        let parse_stat_ids = |content: &str| -> Option<(i32, i32, i32, i32)> {
+            let rparen = content.rfind(')')?;
+            let mut it = content[rparen + 1..].split_whitespace();
+            let pid: i32 = content.split_whitespace().next()?.parse().ok()?;
+            let _state = it.next()?;
+            let ppid: i32 = it.next()?.parse().ok()?;
+            let pgrp: i32 = it.next()?.parse().ok()?;
+            let session: i32 = it.next()?.parse().ok()?;
+            Some((pid, ppid, pgrp, session))
+        };
+
+        let read_errno =
+            |path: &str| -> Option<i32> { std::fs::read_to_string(path).err()?.raw_os_error() };
+
+        // 1. Root /proc/self and /proc/thread-self symlinks.
+        p.expect_eq(
+            "readlink /proc/self",
+            std::fs::read_link("/proc/self")
+                .map(|v| v.to_string_lossy().into_owned())
+                .ok(),
+            Some("1".to_string()),
+        );
+        p.expect_eq(
+            "readlink /proc/thread-self",
+            std::fs::read_link("/proc/thread-self")
+                .map(|v| v.to_string_lossy().into_owned())
+                .ok(),
+            Some("1/task/1".to_string()),
+        );
+
+        // 2. Live worker thread kept alive while inspected.
+        let (w_tx, w_rx) = std::sync::mpsc::channel::<(i32, String, String, String)>();
+        let (w_done_tx, w_done_rx) = std::sync::mpsc::channel::<()>();
+        let worker = std::thread::spawn(move || {
+            let tid = unsafe { sys::gettid() }.unwrap_or(-1) as i32;
+            let s_link = std::fs::read_link("/proc/self")
+                .map(|v| v.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let ts_link = std::fs::read_link("/proc/thread-self")
+                .map(|v| v.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let ts_status = std::fs::read_to_string("/proc/thread-self/status").unwrap_or_default();
+            w_tx.send((tid, s_link, ts_link, ts_status))
+                .expect("send worker info");
+            w_done_rx.recv().expect("recv worker done");
+        });
+        let (worker_tid, w_self, w_tself, w_ts_status) = w_rx
+            .recv()
+            .map_err(|e| format!("recv worker info failed: {e}"))?;
+        p.expect_eq("worker readlink /proc/self", w_self, "1".to_string());
+        p.expect_eq(
+            "worker readlink /proc/thread-self",
+            w_tself,
+            format!("1/task/{worker_tid}"),
+        );
+        p.expect_eq(
+            "worker /proc/thread-self/status Pid",
+            parse_status_field(&w_ts_status, "Pid:"),
+            Some(worker_tid.to_string()),
+        );
+        p.expect_eq(
+            "worker /proc/thread-self/status Tgid",
+            parse_status_field(&w_ts_status, "Tgid:"),
+            Some("1".to_string()),
+        );
+        p.expect_eq(
+            "worker /proc/thread-self/status PPid",
+            parse_status_field(&w_ts_status, "PPid:"),
+            Some("0".to_string()),
+        );
+        p.expect_eq(
+            "worker /proc/thread-self/status TracerPid",
+            parse_status_field(&w_ts_status, "TracerPid:"),
+            Some("0".to_string()),
+        );
+
+        // 3. Fork a child held alive via pipe while root inspects /proc.
+        let mut p2c = [0i32; 2];
+        if unsafe { libc::pipe(p2c.as_mut_ptr()) } != 0 {
+            return Err(format!("pipe failed: {}", io::Error::last_os_error()));
+        }
+        let child_pid = unsafe { libc::fork() };
+        if child_pid < 0 {
+            return Err(format!("fork failed: {}", io::Error::last_os_error()));
+        }
+        if child_pid == 0 {
+            unsafe {
+                libc::close(p2c[1]);
+                let mut b = 0u8;
+                libc::read(p2c[0], &mut b as *mut u8 as *mut libc::c_void, 1);
+                libc::close(p2c[0]);
+                libc::_exit(0);
+            }
+        }
+        unsafe { libc::close(p2c[0]) };
+
+        // 4. readdir("/proc") & readdir("/proc/1/task").
+        let proc_entries: Vec<String> = std::fs::read_dir("/proc")
+            .map_err(|e| format!("read_dir /proc failed: {e}"))?
+            .filter_map(|e| {
+                e.ok()
+                    .map(|ent| ent.file_name().to_string_lossy().into_owned())
+            })
+            .collect();
+        for required in [
+            "1".to_string(),
+            child_pid.to_string(),
+            "self".to_string(),
+            "thread-self".to_string(),
+            "mounts".to_string(),
+            "loadavg".to_string(),
+            "sys".to_string(),
+        ] {
+            p.check(
+                &format!("/proc contains {required}"),
+                proc_entries.contains(&required),
+                format!("missing {required} in /proc"),
+            );
+        }
+        let unexpected_pids: Vec<String> = proc_entries
+            .iter()
+            .filter(|name| !name.is_empty() && name.bytes().all(|b| b.is_ascii_digit()))
+            .filter(|name| **name != "1" && **name != child_pid.to_string())
+            .cloned()
+            .collect();
+        p.expect_eq(
+            "/proc numeric entries filtered to guest PIDs only",
+            unexpected_pids,
+            Vec::<String>::new(),
+        );
+        p.check(
+            "host_tracer_pid absent from /proc",
+            !proc_entries.contains(&host_tracer_pid.to_string()),
+            format!("host_tracer_pid={host_tracer_pid} leaked in /proc"),
+        );
+
+        let task_entries: Vec<String> = std::fs::read_dir("/proc/1/task")
+            .map_err(|e| format!("read_dir /proc/1/task failed: {e}"))?
+            .filter_map(|e| {
+                e.ok()
+                    .map(|ent| ent.file_name().to_string_lossy().into_owned())
+            })
+            .collect();
+        let mut numeric_tasks: Vec<i32> = task_entries
+            .iter()
+            .filter_map(|n| n.parse::<i32>().ok())
+            .collect();
+        numeric_tasks.sort_unstable();
+        p.expect_eq(
+            "/proc/1/task contains only guest TIDs",
+            numeric_tasks,
+            vec![1, worker_tid],
+        );
+
+        // 5. Unmapped host PID & leading-zero & invalid task rejection (ENOENT).
+        p.expect_eq(
+            "metadata /proc/<host_tracer_pid> == ENOENT",
+            std::fs::metadata(format!("/proc/{host_tracer_pid}"))
+                .err()
+                .and_then(|e| e.raw_os_error()),
+            Some(Errno::ENOENT as i32),
+        );
+        p.expect_eq(
+            "read /proc/<host_tracer_pid>/status == ENOENT",
+            read_errno(&format!("/proc/{host_tracer_pid}/status")),
+            Some(Errno::ENOENT as i32),
+        );
+        p.expect_eq(
+            "read /proc/<host_tracer_pid>/stat == ENOENT",
+            read_errno(&format!("/proc/{host_tracer_pid}/stat")),
+            Some(Errno::ENOENT as i32),
+        );
+        p.expect_eq(
+            "read /proc/01/status == ENOENT",
+            read_errno("/proc/01/status"),
+            Some(Errno::ENOENT as i32),
+        );
+        p.expect_eq(
+            "read /proc/1/task/999999/status == ENOENT",
+            read_errno("/proc/1/task/999999/status"),
+            Some(Errno::ENOENT as i32),
+        );
+
+        // 6. /proc/<guest_pid>/status & task status synthesis.
+        for path in ["/proc/self/status", "/proc/1/status"] {
+            let content =
+                std::fs::read_to_string(path).map_err(|e| format!("read {path} failed: {e}"))?;
+            p.expect_eq(
+                &format!("{path} Pid"),
+                parse_status_field(&content, "Pid:"),
+                Some("1".to_string()),
+            );
+            p.expect_eq(
+                &format!("{path} Tgid"),
+                parse_status_field(&content, "Tgid:"),
+                Some("1".to_string()),
+            );
+            p.expect_eq(
+                &format!("{path} PPid"),
+                parse_status_field(&content, "PPid:"),
+                Some("0".to_string()),
+            );
+            p.expect_eq(
+                &format!("{path} TracerPid"),
+                parse_status_field(&content, "TracerPid:"),
+                Some("0".to_string()),
+            );
+            for (k, exp) in [
+                ("NStgid:", "1"),
+                ("NSpid:", "1"),
+                ("NSpgid:", "1"),
+                ("NSsid:", "1"),
+            ] {
+                if let Some(val) = parse_status_field(&content, k) {
+                    p.expect_eq(&format!("{path} {k}"), val, exp.to_string());
+                }
+            }
+        }
+
+        let child_status = std::fs::read_to_string(format!("/proc/{child_pid}/status"))
+            .map_err(|e| format!("read /proc/{child_pid}/status failed: {e}"))?;
+        p.expect_eq(
+            "child status (Pid, Tgid, PPid, TracerPid)",
+            (
+                parse_status_field(&child_status, "Pid:"),
+                parse_status_field(&child_status, "Tgid:"),
+                parse_status_field(&child_status, "PPid:"),
+                parse_status_field(&child_status, "TracerPid:"),
+            ),
+            (
+                Some(child_pid.to_string()),
+                Some(child_pid.to_string()),
+                Some("1".to_string()),
+                Some("0".to_string()),
+            ),
+        );
+
+        let task_status = std::fs::read_to_string(format!("/proc/1/task/{worker_tid}/status"))
+            .map_err(|e| format!("read /proc/1/task/{worker_tid}/status failed: {e}"))?;
+        p.expect_eq(
+            "task status (Pid, Tgid, PPid, TracerPid)",
+            (
+                parse_status_field(&task_status, "Pid:"),
+                parse_status_field(&task_status, "Tgid:"),
+                parse_status_field(&task_status, "PPid:"),
+                parse_status_field(&task_status, "TracerPid:"),
+            ),
+            (
+                Some(worker_tid.to_string()),
+                Some("1".to_string()),
+                Some("0".to_string()),
+                Some("0".to_string()),
+            ),
+        );
+
+        // 7. /proc/<guest_pid>/stat & task stat synthesis.
+        let root_stat = std::fs::read_to_string("/proc/1/stat")
+            .map_err(|e| format!("read /proc/1/stat failed: {e}"))?;
+        p.expect_eq(
+            "/proc/1/stat ids",
+            parse_stat_ids(&root_stat),
+            Some((1, 0, 1, 1)),
+        );
+        let child_stat = std::fs::read_to_string(format!("/proc/{child_pid}/stat"))
+            .map_err(|e| format!("read /proc/{child_pid}/stat failed: {e}"))?;
+        p.expect_eq(
+            "/proc/<child>/stat ids",
+            parse_stat_ids(&child_stat),
+            Some((child_pid, 1, 1, 1)),
+        );
+        let task_stat = std::fs::read_to_string(format!("/proc/1/task/{worker_tid}/stat"))
+            .map_err(|e| format!("read /proc/1/task/{worker_tid}/stat failed: {e}"))?;
+        p.expect_eq(
+            "/proc/1/task/<tid>/stat ids",
+            parse_stat_ids(&task_stat),
+            Some((worker_tid, 0, 1, 1)),
+        );
+
+        // 8. Mapped passthrough files, magic links, and read-only enforcement.
+        for path in [
+            "/proc/1/cmdline".to_string(),
+            format!("/proc/{child_pid}/cmdline"),
+            "/proc/1/statm".to_string(),
+            "/proc/1/maps".to_string(),
+        ] {
+            let bytes = std::fs::read(&path).map_err(|e| format!("read {path} failed: {e}"))?;
+            p.check(
+                &format!("{path} readable and non-empty"),
+                !bytes.is_empty(),
+                format!("{path} was empty"),
+            );
+        }
+        let cwd = std::env::current_dir()
+            .map_err(|e| format!("current_dir failed: {e}"))?
+            .to_string_lossy()
+            .into_owned();
+        p.expect_eq(
+            "readlink /proc/1/root",
+            std::fs::read_link("/proc/1/root")
+                .map(|v| v.to_string_lossy().into_owned())
+                .ok(),
+            Some("/".to_string()),
+        );
+        p.expect_eq(
+            "readlink /proc/1/cwd",
+            std::fs::read_link("/proc/1/cwd")
+                .map(|v| v.to_string_lossy().into_owned())
+                .ok(),
+            Some(cwd.clone()),
+        );
+        p.expect_eq(
+            "readlink /proc/self/cwd",
+            std::fs::read_link("/proc/self/cwd")
+                .map(|v| v.to_string_lossy().into_owned())
+                .ok(),
+            Some(cwd),
+        );
+
+        let tmp_path = format!(
+            "/tmp/proc_fd_link_check_{}.txt",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        );
+        let tmp_file = std::fs::File::create(&tmp_path)
+            .map_err(|e| format!("create {tmp_path} failed: {e}"))?;
+        use std::os::fd::AsRawFd;
+        let fd_link = std::fs::read_link(format!("/proc/1/fd/{}", tmp_file.as_raw_fd()))
+            .map(|v| v.to_string_lossy().into_owned())
+            .ok();
+        drop(tmp_file);
+        let _ = std::fs::remove_file(&tmp_path);
+        p.expect_eq(
+            "readlink /proc/1/fd/<fd> returns masked guest path",
+            fd_link,
+            Some(tmp_path),
+        );
+
+        for ro_path in ["/proc/1/status", "/proc/1/stat", "/proc/loadavg"] {
+            let err = std::fs::OpenOptions::new()
+                .write(true)
+                .open(ro_path)
+                .err()
+                .and_then(|e| e.raw_os_error());
+            p.expect_eq(
+                &format!("write open {ro_path} == EROFS"),
+                err,
+                Some(Errno::EROFS as i32),
+            );
+        }
+
+        // 9. /proc/loadavg field 5 reports virtual guest PID.
+        let loadavg = std::fs::read_to_string("/proc/loadavg")
+            .map_err(|e| format!("read /proc/loadavg failed: {e}"))?;
+        let last_pid: i32 = loadavg
+            .split_whitespace()
+            .nth(4)
+            .ok_or_else(|| format!("missing field 5 in /proc/loadavg: {loadavg:?}"))?
+            .parse()
+            .map_err(|e| format!("invalid field 5 in /proc/loadavg {loadavg:?}: {e}"))?;
+        p.check(
+            "/proc/loadavg last PID is virtual guest PID",
+            last_pid >= child_pid && last_pid < 1000,
+            format!("got last_pid={last_pid}, child_pid={child_pid}, loadavg={loadavg:?}"),
+        );
+
+        // Clean up child and worker.
+        let go = 1u8;
+        unsafe {
+            libc::write(p2c[1], &go as *const u8 as *const libc::c_void, 1);
+            libc::close(p2c[1]);
+        }
+        let mut st = 0i32;
+        let _ = unsafe { sys::wait4(child_pid, &mut st, 0, sys::NULL) };
+        let _ = w_done_tx.send(());
+        worker
+            .join()
+            .map_err(|_| "procfs worker panicked".to_string())?;
+    })?;
+
+    Ok(())
+}
+
+/// Verifies `--rootfs` + `--init` `/proc` virtualization from a real Alpine
+/// shell across both Binary and Library backends.
+#[rstest]
+#[case::binary(true)]
+#[case::library(false)]
+fn test_init_mode_rootfs_procfs_cli_and_library(#[case] use_binary: bool) -> Result<()> {
+    let base = Gauntlet::bare(&GAUNTLET_ENV);
+    let base = if use_binary {
+        base.via_binary()
+    } else {
+        base.via_library()
+    };
+    let alpine_parent = base.tmp.create_dir("alpine_parent");
+    let alpine_tmp = gauntlet::alpine::AlpineTar::new(GAUNTLET_ENV.alpine.tar_path())
+        .install_in_tmp_dir_in(&alpine_parent)?;
+    let alpine_path = alpine_tmp.path().to_path_buf();
+    let host_tracer_pid = std::process::id();
+
+    let rootfs = base.with_rootfs(&alpine_path).with_init(true);
+    rootfs
+        .run_sh("exec readlink /proc/self")
+        .ok()
+        .stdout(|o| o.line("1"));
+
+    let script = format!(
+        "\
+set -e
+test \"$$\" = \"1\"
+self_pair=\"$(sh -c 'echo $$; exec readlink /proc/self')\"
+sub_pid=\"$(echo \"$self_pair\" | sed -n 1p)\"
+sub_self=\"$(echo \"$self_pair\" | sed -n 2p)\"
+test \"$sub_pid\" -ge 2
+test \"$sub_pid\" = \"$sub_self\"
+grep -q '^Pid:[[:space:]]*1$' /proc/1/status
+grep -q '^PPid:[[:space:]]*0$' /proc/1/status
+grep -q '^TracerPid:[[:space:]]*0$' /proc/1/status
+! ls /proc | grep -qx '{host_tracer_pid}'
+last_pid=\"$(awk '{{print $5}}' /proc/loadavg)\"
+test \"$last_pid\" -ge 1 -a \"$last_pid\" -lt 1000
+echo proc_init_ok
+"
+    );
+
+    rootfs
+        .run_sh(script)
+        .ok()
+        .stdout(|o| o.has_line("proc_init_ok"));
+
+    Ok(())
+}

@@ -929,6 +929,10 @@ impl MountStack {
         self.filesystems.iter()
     }
 
+    pub fn filesystems_mut(&mut self) -> impl Iterator<Item = &mut Box<dyn Filesystem>> {
+        self.filesystems.iter_mut()
+    }
+
     /// Returns the filesystem whose mount point captures `guest_path`
     /// (most recently pushed wins — reverse-lookup priority).
     pub fn get(&self, guest_path: &Path) -> Option<&dyn Filesystem> {

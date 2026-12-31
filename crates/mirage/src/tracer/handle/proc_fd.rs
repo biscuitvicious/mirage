@@ -21,6 +21,20 @@ use crate::tracer::{
     vfs::{Intent, Links},
 };
 
+/// Returns the `(pid, tgid)` pair used when interpreting `/proc/<who>/...`
+/// magic links for `thread`: virtual guest `(guest_tid, guest_tgid)` when
+/// `--init` mode is active on a `Mount::Proc` mount, otherwise host
+/// `(thread.pid, thread.tgid)`.
+pub(crate) fn proc_self_ids(thread: &TracedThread, path: &Path) -> (Pid, i32) {
+    if let Some(pid_map) = &thread.env.pid_map
+        && thread.vfs_view().is_proc_mount(path)
+        && let Some(entry) = pid_map.lock().get_by_host(thread.pid.as_raw())
+    {
+        return (Pid::from_raw(entry.guest_tid), entry.guest_tgid);
+    }
+    (thread.pid, thread.tgid)
+}
+
 /// Returns `true` if `bytes` is the exact decimal representation of `pid`,
 /// matching `pid.as_raw().to_string()` without allocating.
 pub(crate) fn is_pid_bytes(bytes: &[u8], pid: Pid) -> bool {

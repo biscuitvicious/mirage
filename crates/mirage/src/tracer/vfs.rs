@@ -523,6 +523,18 @@ impl VFS {
             .is_some_and(|m| matches!(m, Mount::Proc { .. }))
     }
 
+    /// Attaches the guest tree's shared [`PidMap`](crate::tracer::pid_map::PidMap)
+    /// to every [`ProcFilesystem`](filesystem::ProcFilesystem) mount in this
+    /// VFS so `/proc` operates in `--init` mode.
+    pub(crate) fn attach_pid_map(&mut self, pid_map: Shared<crate::tracer::pid_map::PidMap>) {
+        for fs in self.mount_stack.filesystems_mut() {
+            if let Some(proc_fs) = fs.as_any_mut().downcast_mut::<filesystem::ProcFilesystem>() {
+                proc_fs.set_pid_map(pid_map.clone());
+            }
+        }
+        self.clear_cache();
+    }
+
     pub fn clear_cache(&self) {
         self.resolution_cache.clear();
     }
