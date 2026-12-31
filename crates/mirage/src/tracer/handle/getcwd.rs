@@ -29,8 +29,7 @@ pub fn getcwd_entry(thread: &mut TracedThread, syscall: &mut CurrentSyscall) -> 
     // VFS (matching Linux `getcwd(2)` returning `ENOENT` for an unlinked CWD).
     let exists =
         match thread
-            .vfs
-            .lock()
+            .vfs_view()
             .resolve(&guest_path, Intent::Read, Links::Stop, &guest_path)
         {
             Ok(res) => res

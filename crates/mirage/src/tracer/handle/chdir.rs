@@ -24,7 +24,7 @@ pub fn fchdir_synthetic_entry(
         return Ok(ControlFlow::Continue(()));
     };
     let cwd = thread.env.cwd();
-    if !thread.vfs.lock().is_dir_path(&new_cwd, &cwd) {
+    if !thread.vfs_view().is_dir_path(&new_cwd, &cwd) {
         super::suppress(thread, syscall, Err(Errno::ENOTDIR))?;
         return Ok(ControlFlow::Break(()));
     }

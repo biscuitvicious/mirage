@@ -50,7 +50,7 @@ pub fn try_getdents_merge(
 
     let cwd = thread.env.cwd();
     let mut tracer_err = None;
-    let vfs = thread.vfs.lock();
+    let vfs = thread.vfs_view();
     let read_res = vfs.read_readdir_session(&handle, &path, &cwd, count, format, |chunk| {
         thread
             .tracee
@@ -120,7 +120,7 @@ pub fn lseek_dir_entry(
             return Ok(ControlFlow::Continue(()));
         };
         let is_dir_fd =
-            files.dir_sessions.contains_key(&fd) || thread.vfs.lock().is_dir_path(&path, &cwd);
+            files.dir_sessions.contains_key(&fd) || thread.vfs_view().is_dir_path(&path, &cwd);
         if !is_dir_fd {
             return Ok(ControlFlow::Continue(()));
         }
@@ -129,8 +129,7 @@ pub fn lseek_dir_entry(
     };
 
     let res = thread
-        .vfs
-        .lock()
+        .vfs_view()
         .seek_readdir_session(&handle, &path, &cwd, offset, whence);
 
     debug!(

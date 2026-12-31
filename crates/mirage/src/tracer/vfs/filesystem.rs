@@ -32,6 +32,13 @@ use super::{
 
 // ── Trait ──────────────────────────────────────────────────────────────────
 
+/// Per-open dynamic context supplied to [`Filesystem::virtual_open_content`].
+#[derive(Clone, Debug, Default)]
+pub struct VirtualOpenContext {
+    pub hostname: Option<OsString>,
+    pub domainname: Option<OsString>,
+}
+
 /// A mountable filesystem backend in the VFS.
 ///
 /// Each implementation owns its `Mount` origin (or equivalent state) and
@@ -94,18 +101,18 @@ pub trait Filesystem: fmt::Debug + Send + Sync {
     /// `VFS::clear_cache` after a mode change — the cache-safe accessors
     /// [`VFS::set_mount_mode`] / [`VFS::freeze_mount`] / [`VFS::thaw_mount`]
     /// do this for you.
-    fn set_mode(&mut self, mode: AccessMode);
+    fn set_mode(&mut self, mode: AccessMode) -> io::Result<()>;
 
     /// Freeze: seal this filesystem against mutations
     /// (`set_mode(ReadOnly)`).
-    fn freeze(&mut self) {
-        self.set_mode(AccessMode::ReadOnly);
+    fn freeze(&mut self) -> io::Result<()> {
+        self.set_mode(AccessMode::ReadOnly)
     }
 
     /// Thaw: re-open this filesystem for mutations
     /// (`set_mode(ReadWrite)`).
-    fn thaw(&mut self) {
-        self.set_mode(AccessMode::ReadWrite);
+    fn thaw(&mut self) -> io::Result<()> {
+        self.set_mode(AccessMode::ReadWrite)
     }
 
     /// Returns the current access mode of this filesystem.
@@ -196,13 +203,23 @@ pub trait Filesystem: fmt::Debug + Send + Sync {
 
     /// Optional symlink target payload for a purely virtual symlink under this
     /// filesystem. Returning `None` falls back to [`VirtualEntry::readlink_target`].
-    fn virtual_readlink(&self, _sub_path: &Path) -> Option<OsString> {
+    fn virtual_readlink(
+        &self,
+        _vfs: &VFS,
+        _sub_path: &Path,
+        _caller: super::VfsCaller,
+    ) -> Option<OsString> {
         None
     }
 
     /// Optional byte payload materialized into an anonymous `memfd` (or temp
     /// file on Android) when a purely virtual regular file is opened.
-    fn virtual_open_content(&self, _sub_path: &Path) -> Option<Vec<u8>> {
+    fn virtual_open_content(
+        &self,
+        _vfs: &VFS,
+        _sub_path: &Path,
+        _ctx: &VirtualOpenContext,
+    ) -> Option<Vec<u8>> {
         None
     }
 
@@ -418,6 +435,9 @@ impl Mount {
             }
             Mount::Empty { mount_point } => Box::new(EmptyFilesystem::new(mount_point)),
             Mount::Absent { mount_point } => Box::new(AbsentFilesystem::new(mount_point)),
+            Mount::Proc { mount_point } => {
+                Box::new(super::procfs::ProcFilesystem::new(mount_point))
+            }
         }
     }
 }
@@ -493,8 +513,9 @@ impl Filesystem for IdentityFilesystem {
         self.resolved_mode.is_writable()
     }
 
-    fn set_mode(&mut self, mode: AccessMode) {
+    fn set_mode(&mut self, mode: AccessMode) -> io::Result<()> {
         self.resolved_mode = mode;
+        Ok(())
     }
 
     fn mode(&self) -> AccessMode {
@@ -634,8 +655,9 @@ impl Filesystem for BindFilesystem {
         self.resolved_mode.is_writable()
     }
 
-    fn set_mode(&mut self, mode: AccessMode) {
+    fn set_mode(&mut self, mode: AccessMode) -> io::Result<()> {
         self.resolved_mode = mode;
+        Ok(())
     }
 
     fn mode(&self) -> AccessMode {
@@ -1036,7 +1058,7 @@ impl Filesystem for OverlayFilesystem {
         self.layers.iter().any(|l| l.is_upper())
     }
 
-    fn set_mode(&mut self, mode: AccessMode) {
+    fn set_mode(&mut self, mode: AccessMode) -> io::Result<()> {
         // No-op when every non-absent layer already has this mode (e.g.
         // freezing an already-frozen mount) — per-layer, not aggregate: on a
         // mixed stack `set_mode(ReadWrite)` must still flip the frozen layers.
@@ -1046,13 +1068,14 @@ impl Filesystem for OverlayFilesystem {
             .filter(|l| !l.is_absent())
             .all(|l| l.mode() == mode)
         {
-            return;
+            return Ok(());
         }
         for layer in &mut self.layers {
             if !layer.is_absent() {
                 layer.set_mode(mode);
             }
         }
+        Ok(())
     }
 
     fn mode(&self) -> AccessMode {
@@ -2384,9 +2407,13 @@ impl Filesystem for EmptyFilesystem {
         false
     }
 
-    fn set_mode(&mut self, _mode: AccessMode) {
+    fn set_mode(&mut self, mode: AccessMode) -> io::Result<()> {
         // Empty filesystems present an empty read-only directory; the mode is
-        // always ReadOnly — no state to flip.
+        // always ReadOnly — reject attempts to thaw with EROFS.
+        match mode {
+            AccessMode::ReadOnly => Ok(()),
+            AccessMode::ReadWrite => Err(io::Error::from_raw_os_error(libc::EROFS)),
+        }
     }
 
     fn mode(&self) -> AccessMode {
@@ -2516,8 +2543,12 @@ impl Filesystem for AbsentFilesystem {
         false
     }
 
-    fn set_mode(&mut self, _mode: AccessMode) {
-        // Absent filesystems are always read-only.
+    fn set_mode(&mut self, mode: AccessMode) -> io::Result<()> {
+        // Absent filesystems are always read-only; reject attempts to thaw with EROFS.
+        match mode {
+            AccessMode::ReadOnly => Ok(()),
+            AccessMode::ReadWrite => Err(io::Error::from_raw_os_error(libc::EROFS)),
+        }
     }
 
     fn mode(&self) -> AccessMode {

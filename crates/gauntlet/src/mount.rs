@@ -69,7 +69,10 @@ impl MountExt for Mount {
                 .find(|l| !matches!(l, OverlayLayer::Absent { .. }))
                 .map(|l| l.path().to_owned())
                 .unwrap_or_default(),
-            Mount::Empty { .. } | Mount::Absent { .. } | Mount::Scratch { .. } => PathBuf::new(),
+            Mount::Empty { .. }
+            | Mount::Absent { .. }
+            | Mount::Scratch { .. }
+            | Mount::Proc { .. } => PathBuf::new(),
         }
     }
 

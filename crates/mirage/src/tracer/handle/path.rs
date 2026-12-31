@@ -390,7 +390,7 @@ fn handle_empty_path_at(
             let raw_fd = syscall.args[0] as i32;
             if raw_fd == libc::AT_FDCWD {
                 let cwd = thread.env.cwd();
-                let vfs = thread.vfs.lock();
+                let vfs = thread.vfs_view();
                 if vfs.is_protected_mount_point(&cwd) || vfs.is_ancestor_of_mount(&cwd) {
                     drop(vfs);
                     super::suppress(thread, syscall, Err(Errno::EBUSY))?;
@@ -435,7 +435,7 @@ fn handle_empty_path_at(
                         .or_else(|| fs::metadata(&proc_fd).ok());
                     if let Some(m) = target_meta {
                         use std::os::unix::fs::MetadataExt;
-                        let vfs = thread.vfs.lock();
+                        let vfs = thread.vfs_view();
                         let guest_ino = vfs.get_guest_inode(m.dev(), m.ino());
                         vfs.set_virtual_owner(
                             guest_ino,
@@ -691,7 +691,7 @@ fn auto_resolve_path_arg(
         {
             let parent_res = if use_openat2_resolve {
                 let how = open_info.how.unwrap();
-                thread.vfs.lock().resolve_with_flags(
+                thread.vfs_view().resolve_with_flags(
                     parent,
                     &base_dir,
                     Intent::Read,
@@ -700,8 +700,7 @@ fn auto_resolve_path_arg(
                 )
             } else {
                 thread
-                    .vfs
-                    .lock()
+                    .vfs_view()
                     .resolve(parent, Intent::Read, Links::Follow, &resolve_base)
             };
             match parent_res {
@@ -741,7 +740,7 @@ fn auto_resolve_path_arg(
         // symlink expansion are used accurately.
         if effective_intent.is_delete() {
             let busy_path = {
-                let vfs = thread.vfs.lock();
+                let vfs = thread.vfs_view();
                 vfs.resolve(&guest_path_input, Intent::Read, Links::Stop, &resolve_base)
                     .ok()
                     .filter(|r| {
@@ -766,7 +765,7 @@ fn auto_resolve_path_arg(
         // must return EISDIR per Linux `may_open()`.
         if def.is_open() && open_info.is_dir_incompatible_write_open() {
             let virtual_dir = {
-                let vfs = thread.vfs.lock();
+                let vfs = thread.vfs_view();
                 vfs.resolve(&guest_path_input, Intent::Read, links, &resolve_base)
                     .ok()
                     .filter(|r| {
@@ -802,7 +801,7 @@ fn auto_resolve_path_arg(
                 );
         if is_exclusive_create {
             let exists_writable = {
-                let vfs = thread.vfs.lock();
+                let vfs = thread.vfs_view();
                 vfs.resolve(&guest_path_input, Intent::Read, Links::Stop, &resolve_base)
                     .is_ok_and(|existing| {
                         !vfs.is_read_only(&existing.guest_path, &cwd)
@@ -830,7 +829,7 @@ fn auto_resolve_path_arg(
         && let Some(how) = open_info.how
     {
         let exists_writable = {
-            let vfs = thread.vfs.lock();
+            let vfs = thread.vfs_view();
             vfs.resolve_with_flags(
                 &original_path,
                 &base_dir,
@@ -856,7 +855,7 @@ fn auto_resolve_path_arg(
 
     let resolved = if use_openat2_resolve {
         let how = open_info.how.unwrap();
-        thread.vfs.lock().resolve_with_flags(
+        thread.vfs_view().resolve_with_flags(
             &original_path,
             &base_dir,
             effective_intent,
@@ -865,8 +864,7 @@ fn auto_resolve_path_arg(
         )
     } else {
         thread
-            .vfs
-            .lock()
+            .vfs_view()
             .resolve(&guest_path_input, effective_intent, links, &resolve_base)
     };
 
@@ -884,7 +882,7 @@ fn auto_resolve_path_arg(
     if use_openat2_resolve
         && def.is_open()
         && open_info.is_dir_incompatible_write_open()
-        && thread.vfs.lock().is_ancestor_of_mount(&guest_path)
+        && thread.vfs_view().is_ancestor_of_mount(&guest_path)
     {
         let regs = thread.tracee.registers.load::<EntryStop>()?;
         syscall.suppress(Err(Errno::EISDIR), &regs)?;
@@ -956,7 +954,7 @@ fn auto_resolve_path_arg(
             let (is_ro, file_mode) = if entry.writable {
                 (false, entry.mode & 0o7777)
             } else {
-                let vfs = thread.vfs.lock();
+                let vfs = thread.vfs_view();
                 let parent_writable = vfs
                     .find_mount(&guest_path)
                     .is_some_and(|m| m.has_writable_layer());
@@ -982,8 +980,7 @@ fn auto_resolve_path_arg(
                 Ok(meta) => {
                     use std::os::unix::fs::MetadataExt;
                     let is_ro = thread
-                        .vfs
-                        .lock()
+                        .vfs_view()
                         .is_read_only(&guest_path, &cwd)
                         .unwrap_or(false);
                     let id = thread.env.identity.lock().clone();
@@ -1009,7 +1006,7 @@ fn auto_resolve_path_arg(
     // Apply planned mutations (Copy-Up, Whiteout, etc.). Surface recoverable
     // filesystem errors (ENOSPC, ENAMETOOLONG, etc.) as syscall errnos rather
     // than crashing the hypervisor.
-    if let Err(e) = thread.vfs.lock().commit(&resolved.mutations) {
+    if let Err(e) = thread.vfs_view().commit(&resolved.mutations) {
         let regs = thread.tracee.registers.load::<EntryStop>()?;
         syscall.suppress(Err(e.into_nix()), &regs)?;
         return Ok(());
@@ -1073,7 +1070,7 @@ fn auto_resolve_path_arg(
                 }
                 statfs => {
                     let is_ro = {
-                        let vfs = thread.vfs.lock();
+                        let vfs = thread.vfs_view();
                         let entry_writable = resolved.virtual_entry().is_some_and(|v| v.writable);
                         !entry_writable && !vfs.has_writable_mount_below(&guest_path)
                     };
@@ -1088,8 +1085,7 @@ fn auto_resolve_path_arg(
                 readlink | readlinkat => {
                     if let Some(entry) = resolved.virtual_entry()
                         && let Some(target) = thread
-                            .vfs
-                            .lock()
+                            .vfs_view()
                             .resolve_virtual_readlink(&guest_path, entry)
                     {
                         write_synthetic_readlink_entry(thread, syscall, def, Path::new(&target))?;
@@ -1113,10 +1109,14 @@ fn auto_resolve_path_arg(
     } else {
         let virtual_file_backing_path =
             if virtual_open_backing && resolved.virtual_entry().is_some_and(|v| v.is_file()) {
+                let (hostname, domainname) = thread.env.uts.lock().uts_snapshot();
+                let open_ctx = vfs::VirtualOpenContext {
+                    hostname: Some(hostname),
+                    domainname,
+                };
                 let content = thread
-                    .vfs
-                    .lock()
-                    .resolve_virtual_open_content(&guest_path)
+                    .vfs_view()
+                    .resolve_virtual_open_content(&guest_path, &open_ctx)
                     .unwrap_or_default();
                 match materialize_virtual_file_backing(&content) {
                     Ok((path, pending)) => {
@@ -1250,11 +1250,11 @@ fn auto_resolve_path_arg(
                     (syscall.args[1] as u32, syscall.args[2] as u32)
                 };
                 if let Some(hp) = resolved.host_path() {
-                    let vfs = thread.vfs.lock();
+                    let vfs = thread.vfs_view();
                     super::stat::record_virtual_owner_for_host_path(&vfs, hp, owner, group);
                 } else {
                     let guest_ino = vfs::VFS::virtual_dir_inode(&guest_path);
-                    thread.vfs.lock().set_virtual_owner(
+                    thread.vfs_view().set_virtual_owner(
                         guest_ino,
                         (owner != u32::MAX).then_some(owner),
                         (group != u32::MAX).then_some(group),
@@ -1275,8 +1275,7 @@ fn auto_resolve_path_arg(
 
         if syscall.nr == crate::registry::generated::Sysnr::statfs {
             syscall.tracked.statfs_is_ro = thread
-                .vfs
-                .lock()
+                .vfs_view()
                 .is_read_only(&guest_path, &cwd)
                 .unwrap_or(false);
         }
@@ -1295,7 +1294,7 @@ fn auto_resolve_path_arg(
             let (is_writable_mount, is_lower_overlay) = if virtual_open_backing {
                 (false, false)
             } else {
-                let vfs = thread.vfs.lock();
+                let vfs = thread.vfs_view();
                 let writable = !vfs.is_read_only(&guest_path, &cwd).unwrap_or(false);
                 let is_lower = writable
                     && resolved
@@ -1429,7 +1428,7 @@ fn synthesize_stat_data(
         (id.base_uid, id.base_gid)
     };
     let vstat = {
-        let vfs = thread.vfs.lock();
+        let vfs = thread.vfs_view();
         let entry = resolved_path
             .virtual_entry()
             .cloned()

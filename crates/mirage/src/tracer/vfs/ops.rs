@@ -466,6 +466,28 @@ impl VFS {
         target_guest: &Path,
         flags: u32,
     ) -> io::Result<(PathBuf, PathBuf)> {
+        self.view(super::VfsCaller::current()).rename_with_flags(
+            cwd,
+            source_guest,
+            target_guest,
+            flags,
+        )
+    }
+
+    pub fn rmdir_virtual(&self, cwd: &Path, guest_path: &Path) -> io::Result<()> {
+        self.view(super::VfsCaller::current())
+            .rmdir_virtual(cwd, guest_path)
+    }
+}
+
+impl super::VfsView<&VFS> {
+    pub(super) fn rename_with_flags_inner(
+        &self,
+        cwd: &Path,
+        source_guest: &Path,
+        target_guest: &Path,
+        flags: u32,
+    ) -> io::Result<(PathBuf, PathBuf)> {
         let span = tracing::debug_span!(
             "rename",
             cwd = %cwd.display(),
@@ -501,8 +523,8 @@ impl VFS {
         let source_canonical = source_res.guest_path.clone();
 
         if source_res.is_virtual()
-            || self.is_protected_mount_point(&source_canonical)
-            || self.is_ancestor_of_mount(&source_canonical)
+            || self.vfs.is_protected_mount_point(&source_canonical)
+            || self.vfs.is_ancestor_of_mount(&source_canonical)
         {
             return Err(io::Error::from_raw_os_error(libc::EBUSY));
         }
@@ -518,8 +540,8 @@ impl VFS {
 
         // 3. Resolve target parent & canonical path without mutating disk.
         let target_canonical = self.resolve_canonical_parent_child(&dst_lookup, cwd)?;
-        if self.is_protected_mount_point(&target_canonical)
-            || self.is_ancestor_of_mount(&target_canonical)
+        if self.vfs.is_protected_mount_point(&target_canonical)
+            || self.vfs.is_ancestor_of_mount(&target_canonical)
         {
             return Err(io::Error::from_raw_os_error(libc::EBUSY));
         }
@@ -543,8 +565,8 @@ impl VFS {
 
         // 4. Enforce read-only mounts (`EROFS`) and mount boundaries (`EXDEV`) before performing
         //    any disk mutation.
-        let source_entry = self.find_mount(&source_canonical);
-        let target_entry = self.find_mount(&target_canonical);
+        let source_entry = self.vfs.find_mount(&source_canonical);
+        let target_entry = self.vfs.find_mount(&target_canonical);
 
         if source_entry.is_some_and(|m| !m.has_writable_layer())
             || target_entry.is_some_and(|m| !m.has_writable_layer())
@@ -644,7 +666,7 @@ impl VFS {
 
         // Standard rename (`flags == 0` or `RENAME_NOREPLACE`).
         let target_res = self.resolve(&target_canonical, Intent::Create, Links::Stop, cwd)?;
-        self.commit(&target_res.mutations)?;
+        self.vfs.commit(&target_res.mutations)?;
 
         let source_host = source_res.try_host_path_or(libc::EBUSY)?;
         let target_host = target_res.try_host_path_or(libc::EROFS)?;
@@ -704,7 +726,7 @@ impl VFS {
         }
 
         // Remove any upper whiteout at the destination now that rename succeeded.
-        self.commit_post(&target_res.post_mutations)?;
+        self.vfs.commit_post(&target_res.post_mutations)?;
 
         // Create a whiteout at the old name if it shadowed a lower layer.
         if let Some(entry) = source_entry {
@@ -717,7 +739,7 @@ impl VFS {
                     fs::create_dir_all(parent)?;
                 }
                 let payload = source_canonical.file_name().and_then(wh_target_payload);
-                Self::atomic_create_in_upper(parent, wh.file_name().unwrap(), |staging| {
+                VFS::atomic_create_in_upper(parent, wh.file_name().unwrap(), |staging| {
                     let mut f = File::create(staging)?;
                     if let Some(ref name) = payload {
                         f.write_all(name.as_bytes())?;
@@ -820,8 +842,10 @@ impl VFS {
                 .cloned()
                 .collect()
         };
-        self.commit(&filter_parent_only(&src_upper_res.mutations))?;
-        self.commit(&filter_parent_only(&dst_upper_res.mutations))?;
+        self.vfs
+            .commit(&filter_parent_only(&src_upper_res.mutations))?;
+        self.vfs
+            .commit(&filter_parent_only(&dst_upper_res.mutations))?;
 
         let src_parent = src_upper.parent().unwrap_or(src_upper);
         let dst_parent = dst_upper.parent().unwrap_or(dst_upper);
@@ -855,8 +879,8 @@ impl VFS {
 
         fs::rename(&stage_for_dst, dst_upper)?;
         fs::rename(&stage_for_src, src_upper)?;
-        self.commit_post(&src_upper_res.post_mutations)?;
-        self.commit_post(&dst_upper_res.post_mutations)?;
+        self.vfs.commit_post(&src_upper_res.post_mutations)?;
+        self.vfs.commit_post(&dst_upper_res.post_mutations)?;
         Ok(())
     }
 
@@ -915,7 +939,7 @@ impl VFS {
     /// 2. Deletes inner whiteouts and removes the upper directory if present.
     /// 3. Commits upper parent dirs and atomically creates a whiteout for the removed directory if
     ///    it shadowed a lower layer or earlier mount.
-    pub fn rmdir_virtual(&self, cwd: &Path, guest_path: &Path) -> io::Result<()> {
+    pub(super) fn rmdir_virtual_inner(&self, cwd: &Path, guest_path: &Path) -> io::Result<()> {
         let span = tracing::debug_span!("rmdir_virtual", path = %guest_path.display());
         let _enter = span.enter();
 
@@ -924,8 +948,8 @@ impl VFS {
         let read_res = self.resolve(guest_path, Intent::Read, Links::Stop, cwd)?;
         let canonical_guest = read_res.guest_path.clone();
 
-        if self.is_protected_mount_point(&canonical_guest)
-            || self.is_ancestor_of_mount(&canonical_guest)
+        if self.vfs.is_protected_mount_point(&canonical_guest)
+            || self.vfs.is_ancestor_of_mount(&canonical_guest)
         {
             debug!(
                 ?canonical_guest,
@@ -947,7 +971,7 @@ impl VFS {
         }
 
         // Verify the active mount capturing canonical_guest has a writable layer.
-        let Some(mount_entry) = self.find_mount(&canonical_guest) else {
+        let Some(mount_entry) = self.vfs.find_mount(&canonical_guest) else {
             return Err(io::Error::from_raw_os_error(libc::EROFS));
         };
         if !mount_entry.has_writable_layer() {
@@ -1029,12 +1053,12 @@ impl VFS {
             let mut exists_in_lower = mount_entry.lower_dir_exists(rel);
 
             if !exists_in_lower {
-                let best_pos = self.mount_stack.filesystems.iter().position(|m| {
+                let best_pos = self.vfs.mount_stack.filesystems.iter().position(|m| {
                     let fs: &dyn Filesystem = m.as_ref();
                     std::ptr::eq(fs, mount_entry)
                 });
                 if let Some(pos) = best_pos {
-                    for m in &self.mount_stack.filesystems[..pos] {
+                    for m in &self.vfs.mount_stack.filesystems[..pos] {
                         if let Ok(sub) = canonical_guest.strip_prefix(m.mount_point())
                             && m.dir_exists_at(sub)
                         {
@@ -1047,13 +1071,13 @@ impl VFS {
 
             if exists_in_lower {
                 let parent_res = self.resolve(parent_guest, Intent::Write, Links::Follow, cwd)?;
-                self.commit(&parent_res.mutations)?;
+                self.vfs.commit(&parent_res.mutations)?;
                 let parent_host = parent_res.try_host_path_or(libc::EROFS)?;
                 if !parent_host.exists() {
                     fs::create_dir_all(parent_host)?;
                 }
                 let payload = wh_target_payload(dirname);
-                Self::atomic_create_in_upper(parent_host, &wh_name(dirname), |staging| {
+                VFS::atomic_create_in_upper(parent_host, &wh_name(dirname), |staging| {
                     let mut f = File::create(staging)?;
                     if let Some(ref name) = payload {
                         f.write_all(name.as_bytes())?;

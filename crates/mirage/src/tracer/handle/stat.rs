@@ -158,7 +158,7 @@ pub fn fstat_synthetic_entry(
         (id.base_uid, id.base_gid)
     };
     let vstat = {
-        let vfs = thread.vfs.lock();
+        let vfs = thread.vfs_view();
         let entry = vfs
             .resolve(
                 &virtual_path,
@@ -243,7 +243,7 @@ pub fn fstatfs_synthetic_entry(
 
     let cwd = thread.env.cwd();
     let is_read_only = virtual_path.as_deref().is_none_or(|p| {
-        let vfs = thread.vfs.lock();
+        let vfs = thread.vfs_view();
         let entry_writable = vfs
             .resolve(
                 p,
@@ -275,7 +275,7 @@ pub fn statfs_flags_rewrite_exit(thread: &mut TracedThread, syscall: &CurrentSys
             match files.fd_paths.get(&fd) {
                 Some(path) => {
                     let cwd = thread.env.cwd();
-                    thread.vfs.lock().is_read_only(path, &cwd).unwrap_or(false)
+                    thread.vfs_view().is_read_only(path, &cwd).unwrap_or(false)
                 }
                 None => false,
             }
@@ -328,7 +328,7 @@ pub fn chmod_record_exit(thread: &mut TracedThread, syscall: &CurrentSyscall) {
     };
 
     if let Some(m) = meta {
-        let vfs = thread.vfs.lock();
+        let vfs = thread.vfs_view();
         let guest_ino = vfs.get_guest_inode(m.dev(), m.ino());
         vfs.set_virtual_special_mode(guest_ino, mode);
     }
@@ -429,7 +429,7 @@ fn stat_exit(thread: &mut TracedThread, syscall: &CurrentSyscall, buf_ptr: u64) 
     let cwd = thread.env.cwd();
 
     let (guest_ino, new_uid, new_gid, new_mode, merged_nlink) = {
-        let vfs = thread.vfs.lock();
+        let vfs = thread.vfs_view();
         let guest_ino = vfs.get_guest_inode(host_dev, host_ino);
         let (uid, gid) = vfs.effective_uid_gid(guest_ino, orig_uid, orig_gid, base_uid, base_gid);
         let new_mode = match vfs
@@ -527,7 +527,7 @@ fn statx_exit(
     let cwd = thread.env.cwd();
 
     let (guest_ino, new_uid, new_gid, new_mode, merged_nlink) = {
-        let vfs = thread.vfs.lock();
+        let vfs = thread.vfs_view();
         let guest_ino = vfs.get_guest_inode(host_dev, host_ino);
         let (uid, gid) = vfs.effective_uid_gid(guest_ino, orig_uid, orig_gid, base_uid, base_gid);
         let new_mode = match vfs

@@ -21,7 +21,7 @@ Deliver an opt-in `--init` mode providing a coherent, all-or-nothing virtual PID
 
 ### Prerequisites & Foundations
 
-- **Prerequisite plan:** [`ROOTFS_AND_PROCFS.md`](ROOTFS_AND_PROCFS.md) delivers the `--rootfs` layout macro and pure virtual `ProcFilesystem` (`Mount::Proc`, `-m /proc:proc`) on `HostBacking::Virtual`, including the `Option<Shared<PidMap>>` extension hook consumed by Step 5 below.
+- **Prerequisite plan:** [`done/ROOTFS_AND_PROCFS.md`](done/ROOTFS_AND_PROCFS.md) delivers the `--rootfs` layout macro and pure virtual `ProcFilesystem` (`Mount::Proc`, `-m /proc:proc`) on `HostBacking::Virtual`, including the `Option<Shared<PidMap>>` extension hook consumed by Step 5 below.
 - **Already landed:**
   - Pure virtual filesystems (`plan/done/PURE_VIRTUAL_FILESYSTEMS.md`): `memfd` materialization at `open` time (temp-file fallback on Android) — eliminating any need to trap `read()` in seccomp.
   - Node hiding & root detachment (`plan/done/HIDE_AND_MASKING.md`).
@@ -145,7 +145,7 @@ Keep process-lifecycle waits and orphan adoption coherent with guest PID 1.
 
 ### Step 5 (Action) — Extend `ProcFilesystem` for Init Mode (`/proc/<guest_pid>` filtering and synthesis)
 
-Wire `Shared<PidMap>` into the `ProcFilesystem` introduced by [`ROOTFS_AND_PROCFS.md`](ROOTFS_AND_PROCFS.md) so `/proc` presents a complete, leak-free PID namespace when `init_mode == true`.
+Wire `Shared<PidMap>` into the `ProcFilesystem` introduced by [`done/ROOTFS_AND_PROCFS.md`](done/ROOTFS_AND_PROCFS.md) so `/proc` presents a complete, leak-free PID namespace when `init_mode == true`.
 
 **Scope & files:**
 - `crates/mirage/src/tracer/vfs/procfs.rs`:

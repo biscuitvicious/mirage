@@ -93,8 +93,7 @@ pub fn handle_rmdir(
 
     let cwd = thread.env.cwd();
     let resolved = match thread
-        .vfs
-        .lock()
+        .vfs_view()
         .resolve(&lookup_path, Intent::Read, Links::Stop, &cwd)
     {
         Ok(r) => r,
@@ -105,7 +104,7 @@ pub fn handle_rmdir(
     };
 
     let is_busy = {
-        let vfs = thread.vfs.lock();
+        let vfs = thread.vfs_view();
         vfs.is_protected_mount_point(&resolved.guest_path)
             || vfs.is_ancestor_of_mount(&resolved.guest_path)
     };
@@ -118,7 +117,7 @@ pub fn handle_rmdir(
         return Ok(ControlFlow::Break(()));
     }
 
-    if !thread.vfs.lock().needs_virtual_rmdir(&resolved) {
+    if !thread.vfs_view().needs_virtual_rmdir(&resolved) {
         return Ok(ControlFlow::Continue(()));
     }
 
@@ -133,7 +132,7 @@ pub fn handle_rmdir(
     }
 
     let regs = thread.tracee.registers.load::<EntryStop>()?;
-    let entries_res = thread.vfs.lock().readdir(&resolved.guest_path, &cwd);
+    let entries_res = thread.vfs_view().readdir(&resolved.guest_path, &cwd);
     match entries_res {
         Ok(entries) if entries.len() > 2 => {
             debug!(
@@ -142,7 +141,7 @@ pub fn handle_rmdir(
             );
             syscall.suppress(Err(Errno::ENOTEMPTY), &regs)?;
         }
-        Ok(_) => match thread.vfs.lock().rmdir_virtual(&cwd, &resolved.guest_path) {
+        Ok(_) => match thread.vfs_view().rmdir_virtual(&cwd, &resolved.guest_path) {
             Ok(()) => {
                 info!(path = ?resolved.guest_path, "Virtual rmdir success");
                 syscall.suppress(Ok(0), &regs)?;

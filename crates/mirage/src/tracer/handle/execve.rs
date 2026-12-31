@@ -106,7 +106,7 @@ fn resolve_proc_fd_link(
             );
         } else if let Some(interp_path) = read_elf_interp(host_path)? {
             let cwd = thread.env.cwd();
-            let interp_res = thread.vfs.lock().resolve(
+            let interp_res = thread.vfs_view().resolve(
                 Path::new(&interp_path),
                 Intent::Read,
                 Links::Follow,
@@ -294,8 +294,7 @@ fn resolve_exec_target_rec(
     let cwd = thread.env.cwd();
     let resolved =
         match thread
-            .vfs
-            .lock()
+            .vfs_view()
             .resolve(&current_cmd_guest, Intent::Read, Links::Stop, &cwd)
         {
             Ok(p) => p,
@@ -398,7 +397,7 @@ fn resolve_exec_target_rec(
     if let Some(interp_path) = read_elf_interp(&resolved_host)? {
         let cwd = thread.env.cwd();
         let target = resolve_elf_interpreter(
-            &thread.vfs.lock(),
+            &thread.vfs_view(),
             &cwd,
             &resolved_host,
             interp_path,

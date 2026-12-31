@@ -51,6 +51,26 @@ impl VFS {
     /// Returns `true` if `guest_path` resolves to a directory (real or virtual
     /// ancestor) in the VFS.
     pub fn is_dir_path(&self, guest_path: impl AsRef<Path>, cwd: impl AsRef<Path>) -> bool {
+        self.view(super::VfsCaller::current())
+            .is_dir_path(guest_path, cwd)
+    }
+
+    pub fn readdir(
+        &self,
+        guest_path: impl AsRef<Path>,
+        cwd: impl AsRef<Path>,
+    ) -> io::Result<Vec<DirEntry>> {
+        self.view(super::VfsCaller::current())
+            .readdir(guest_path, cwd)
+    }
+}
+
+impl super::VfsView<&VFS> {
+    pub(super) fn is_dir_path_inner(
+        &self,
+        guest_path: impl AsRef<Path>,
+        cwd: impl AsRef<Path>,
+    ) -> bool {
         match self.resolve(
             guest_path.as_ref(),
             Intent::Read,
@@ -70,11 +90,13 @@ impl VFS {
             && let Some(hp) = res.host_path()
             && let Ok(meta) = std::fs::metadata(hp)
         {
-            return self.get_guest_inode(meta.dev(), meta.ino());
+            return self.vfs.get_guest_inode(meta.dev(), meta.ino());
         }
-        Self::virtual_dir_inode(guest_path)
+        VFS::virtual_dir_inode(guest_path)
     }
+}
 
+impl VFS {
     pub fn get_guest_inode(&self, host_dev: u64, host_ino: u64) -> u64 {
         let mut map = self.inode_map.borrow_mut();
         if let Some(&guest_ino) = map.get(&(host_dev, host_ino)) {
@@ -87,8 +109,10 @@ impl VFS {
             guest_ino
         }
     }
+}
 
-    pub fn readdir(
+impl super::VfsView<&VFS> {
+    pub(super) fn readdir_inner(
         &self,
         guest_path: impl AsRef<Path>,
         cwd: impl AsRef<Path>,
@@ -106,7 +130,7 @@ impl VFS {
         // lower layers.
         let resolved = match self.resolve(&normalized_input, Intent::Read, Links::Follow, cwd) {
             Ok(res) => res,
-            Err(e) => return self.stats.lock().vfs.readdir.record(Err(e), start),
+            Err(e) => return self.vfs.stats.lock().vfs.readdir.record(Err(e), start),
         };
 
         let resolved_guest_path = super::normalize_path(&resolved.guest_path);
@@ -114,6 +138,7 @@ impl VFS {
             match std::fs::metadata(hp) {
                 Ok(meta) if !meta.is_dir() => {
                     return self
+                        .vfs
                         .stats
                         .lock()
                         .vfs
@@ -121,10 +146,11 @@ impl VFS {
                         .record(Err(io::Error::from_raw_os_error(libc::ENOTDIR)), start);
                 }
                 Ok(_) => Some(hp.to_path_buf()),
-                Err(e) => return self.stats.lock().vfs.readdir.record(Err(e), start),
+                Err(e) => return self.vfs.stats.lock().vfs.readdir.record(Err(e), start),
             }
         } else if resolved.virtual_entry().is_some_and(|v| !v.is_dir()) {
             return self
+                .vfs
                 .stats
                 .lock()
                 .vfs
@@ -190,7 +216,7 @@ impl VFS {
 
                 let host_dev = meta.dev();
                 let host_ino = meta.ino();
-                let guest_ino = self.get_guest_inode(host_dev, host_ino);
+                let guest_ino = self.vfs.get_guest_inode(host_dev, host_ino);
 
                 entries.insert(
                     name.clone(),
@@ -207,7 +233,7 @@ impl VFS {
 
         // 2. Overlay injection or virtual directory entries — delegate to the
         //    filesystem's own hooks.
-        if let Some(entry) = self.find_mount(&resolved_guest_path) {
+        if let Some(entry) = self.vfs.find_mount(&resolved_guest_path) {
             let prefix = entry.mount_point();
             let sub = resolved_guest_path.strip_prefix(prefix).unwrap();
             if resolved.is_virtual()
@@ -217,13 +243,13 @@ impl VFS {
                     entries.insert(ve.name.clone(), ve);
                 }
             } else {
-                let get_inode = |dev: u64, ino: u64| self.get_guest_inode(dev, ino);
+                let get_inode = |dev: u64, ino: u64| self.vfs.get_guest_inode(dev, ino);
                 entry.inject_readdir(sub, &mut entries, &mut whiteouts, &get_inode);
             }
         }
 
         // Active (unshadowed) child mount points and virtual ancestors.
-        for m in self.mount_stack.active_filesystems() {
+        for m in self.vfs.mount_stack.active_filesystems() {
             if let Ok(rel) = m.mount_point().strip_prefix(&resolved_guest_path)
                 && !rel.as_os_str().is_empty()
                 && let Some(comp) = rel.components().next()
@@ -252,10 +278,10 @@ impl VFS {
                                             file_type_to_d_type(meta.file_type()),
                                             dev,
                                             ino,
-                                            self.get_guest_inode(dev, ino),
+                                            self.vfs.get_guest_inode(dev, ino),
                                         )
                                     } else {
-                                        (libc::DT_DIR, 0, 0, Self::virtual_dir_inode(&child_guest))
+                                        (libc::DT_DIR, 0, 0, VFS::virtual_dir_inode(&child_guest))
                                     }
                                 }
                                 super::HostBacking::Virtual(v) => (
@@ -263,10 +289,10 @@ impl VFS {
                                     0,
                                     0,
                                     v.ino
-                                        .unwrap_or_else(|| Self::virtual_dir_inode(&child_guest)),
+                                        .unwrap_or_else(|| VFS::virtual_dir_inode(&child_guest)),
                                 ),
                             },
-                            _ => (libc::DT_DIR, 0, 0, Self::virtual_dir_inode(&child_guest)),
+                            _ => (libc::DT_DIR, 0, 0, VFS::virtual_dir_inode(&child_guest)),
                         };
                     entries.insert(
                         name.clone(),
@@ -309,9 +335,11 @@ impl VFS {
         });
 
         let result = Ok(list);
-        self.stats.lock().vfs.readdir.record(result, start)
+        self.vfs.stats.lock().vfs.readdir.record(result, start)
     }
+}
 
+impl VFS {
     pub fn fnv1a_hash(bytes: &[u8]) -> u64 {
         let mut hash: u64 = 0xcbf29ce484222325;
         for &b in bytes {
@@ -354,6 +382,33 @@ impl VFS {
     /// `max_bytes` is smaller than the next record, or any `Errno` returned by
     /// `readdir` or `write` (leaving the session offset unchanged).
     pub fn read_readdir_session(
+        &self,
+        handle: &ReaddirSessionHandle,
+        guest_path: impl AsRef<Path>,
+        cwd: impl AsRef<Path>,
+        max_bytes: u64,
+        format: DirentFormat,
+        write: impl FnOnce(&[u8]) -> nix::Result<()>,
+    ) -> nix::Result<Option<usize>> {
+        self.view(super::VfsCaller::current())
+            .read_readdir_session(handle, guest_path, cwd, max_bytes, format, write)
+    }
+
+    pub fn seek_readdir_session(
+        &self,
+        handle: &ReaddirSessionHandle,
+        guest_path: impl AsRef<Path>,
+        cwd: impl AsRef<Path>,
+        offset: i64,
+        whence: i32,
+    ) -> Result<u64, Errno> {
+        self.view(super::VfsCaller::current())
+            .seek_readdir_session(handle, guest_path, cwd, offset, whence)
+    }
+}
+
+impl super::VfsView<&VFS> {
+    pub(super) fn read_readdir_session_inner(
         &self,
         handle: &ReaddirSessionHandle,
         guest_path: impl AsRef<Path>,
@@ -422,7 +477,7 @@ impl VFS {
 
     /// Seeks within a directory session using 1-based entry-index cookies
     /// matching the `d_off` values emitted by [`DirentBuf::from_entries`].
-    pub fn seek_readdir_session(
+    pub(super) fn seek_readdir_session_inner(
         &self,
         handle: &ReaddirSessionHandle,
         guest_path: impl AsRef<Path>,

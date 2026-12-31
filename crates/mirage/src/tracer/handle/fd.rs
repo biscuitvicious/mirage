@@ -67,7 +67,7 @@ pub(super) fn resolve_or_copyup_lower_fd(
     };
 
     let cwd = thread.env.cwd();
-    let vfs = thread.vfs.lock();
+    let vfs = thread.vfs_view();
     match vfs.resolve(&guest_path, Intent::Read, Links::Stop, &cwd) {
         Ok(r) if r.is_virtual() => return Ok(LowerFdCow::UnlinkedLower),
         Ok(_) => {}
@@ -336,7 +336,7 @@ pub fn try_fd_virtualization(
             .or_else(|| fs::metadata(&proc_fd).ok());
         if let Some(m) = target_meta {
             use std::os::unix::fs::MetadataExt;
-            let vfs = thread.vfs.lock();
+            let vfs = thread.vfs_view();
             let guest_ino = vfs.get_guest_inode(m.dev(), m.ino());
             vfs.set_virtual_owner(
                 guest_ino,
@@ -404,7 +404,7 @@ pub(super) fn enforce_fd_write_policy(
     if let Some(ref path) = guest_path {
         let cwd = thread.env.cwd();
         let is_dir_mount_point = {
-            let vfs = thread.vfs.lock();
+            let vfs = thread.vfs_view();
             vfs.is_protected_mount_point(path) && vfs.is_dir_path(path, &cwd)
         };
         if is_dir_mount_point {
@@ -423,7 +423,7 @@ pub(super) fn enforce_fd_write_policy(
         && let Some(ref path) = guest_path
     {
         let cwd = thread.env.cwd();
-        match thread.vfs.lock().is_read_only(path, &cwd) {
+        match thread.vfs_view().is_read_only(path, &cwd) {
             Ok(true) => {
                 debug!(
                     syscall = %syscall.nr,

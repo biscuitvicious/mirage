@@ -51,14 +51,19 @@ impl Filesystem for MockVirtualFs {
         false
     }
 
-    fn set_mode(&mut self, _mode: AccessMode) {}
-
     fn mode(&self) -> AccessMode {
         AccessMode::ReadOnly
     }
 
     fn to_os_string(&self) -> OsString {
         OsString::from("/mock:virtual")
+    }
+
+    fn set_mode(&mut self, mode: AccessMode) -> io::Result<()> {
+        match mode {
+            AccessMode::ReadOnly => Ok(()),
+            AccessMode::ReadWrite => Err(io::Error::from_raw_os_error(libc::EROFS)),
+        }
     }
 
     fn prepare(&mut self, _host_cwd: &Path, _mkdir: bool) -> io::Result<()> {
@@ -150,11 +155,21 @@ impl Filesystem for MockVirtualFs {
         }
     }
 
-    fn virtual_readlink(&self, sub_path: &Path) -> Option<OsString> {
+    fn virtual_readlink(
+        &self,
+        _vfs: &VFS,
+        sub_path: &Path,
+        _caller: super::super::VfsCaller,
+    ) -> Option<OsString> {
         (sub_path == Path::new("link_hook")).then(|| OsString::from("hello"))
     }
 
-    fn virtual_open_content(&self, sub_path: &Path) -> Option<Vec<u8>> {
+    fn virtual_open_content(
+        &self,
+        _vfs: &VFS,
+        sub_path: &Path,
+        _ctx: &super::super::VirtualOpenContext,
+    ) -> Option<Vec<u8>> {
         (sub_path == Path::new("hello")).then(|| b"hello".to_vec())
     }
 }
@@ -189,8 +204,18 @@ fn test_virtual_entry_constructors_and_default_hooks() {
     let fs = vfs.find_mount(Path::new("/bind")).unwrap();
     assert!(fs.virtual_stat(Path::new(""), &d).is_none());
     assert!(fs.virtual_readdir(Path::new("")).is_none());
-    assert!(fs.virtual_readlink(Path::new("")).is_none());
-    assert!(fs.virtual_open_content(Path::new("")).is_none());
+    assert!(
+        fs.virtual_readlink(&vfs, Path::new(""), super::super::VfsCaller::current())
+            .is_none()
+    );
+    assert!(
+        fs.virtual_open_content(
+            &vfs,
+            Path::new(""),
+            &super::super::VirtualOpenContext::default()
+        )
+        .is_none()
+    );
 }
 
 #[test]
@@ -302,12 +327,13 @@ fn test_virtual_stat_readlink_and_open_content() {
     );
 
     // virtual_open_content hook.
+    let open_ctx = super::super::VirtualOpenContext::default();
     assert_eq!(
-        vfs.resolve_virtual_open_content(Path::new("/mock/hello")),
+        vfs.resolve_virtual_open_content(Path::new("/mock/hello"), &open_ctx),
         Some(b"hello".to_vec())
     );
     assert!(
-        vfs.resolve_virtual_open_content(Path::new("/mock/writable"))
+        vfs.resolve_virtual_open_content(Path::new("/mock/writable"), &open_ctx)
             .is_none()
     );
 }
@@ -487,7 +513,12 @@ impl Filesystem for MockPresenceFs {
         false
     }
 
-    fn set_mode(&mut self, _mode: AccessMode) {}
+    fn set_mode(&mut self, mode: AccessMode) -> io::Result<()> {
+        match mode {
+            AccessMode::ReadOnly => Ok(()),
+            AccessMode::ReadWrite => Err(io::Error::from_raw_os_error(libc::EROFS)),
+        }
+    }
 
     fn mode(&self) -> AccessMode {
         AccessMode::ReadOnly
@@ -666,4 +697,445 @@ fn test_filesystem_presence_hooks_and_root_detachment() {
     dyn_flag.store(false, Ordering::SeqCst);
     assert!(!vfs.is_path_mount_point(Path::new("/dyn/slot")));
     assert!(!vfs.is_ancestor_of_mount(Path::new("/dyn")));
+}
+
+#[test]
+fn test_mount_proc_parse_display_and_errors() {
+    use std::ffi::OsStr;
+
+    let p: Mount = "/proc:proc".parse().unwrap();
+    assert_eq!(
+        p,
+        Mount::Proc {
+            mount_point: PathBuf::from("/proc"),
+        }
+    );
+    assert_eq!(p.to_string(), "/proc:proc");
+    assert!(!p.has_writable_layer());
+    assert!(p.try_unmap_host_path(Path::new("/proc/cpuinfo")).is_none());
+
+    let alt: Mount = "/altproc:proc".parse().unwrap();
+    assert_eq!(alt.to_string(), "/altproc:proc");
+
+    for bad in ["/proc:proc:ro", "/proc:proc:rw", "/proc:/host:proc"] {
+        assert!(bad.parse::<Mount>().is_err(), "expected {bad:?} rejected");
+    }
+    assert!(Mount::parse_rootfs(OsStr::new("proc")).is_err());
+
+    let mut vfs = VFS::default();
+    vfs.push_mount(p, Path::new("/"), false).unwrap();
+    assert!(vfs.is_proc_mount(Path::new("/proc")));
+    assert!(vfs.is_proc_mount(Path::new("/proc/sys/kernel/hostname")));
+    assert!(!vfs.is_proc_mount(Path::new("/etc/hosts")));
+
+    // Root error codes.
+    assert_eq!(
+        vfs.resolve(
+            Path::new("/proc"),
+            Intent::Mkdir,
+            Links::Stop,
+            Path::new("/")
+        )
+        .unwrap_err()
+        .raw_os_error(),
+        Some(libc::EEXIST)
+    );
+    for intent in [Intent::DeleteDir, Intent::DeleteFile] {
+        assert_eq!(
+            vfs.resolve(Path::new("/proc"), intent, Links::Stop, Path::new("/"))
+                .unwrap_err()
+                .raw_os_error(),
+            Some(libc::EBUSY)
+        );
+    }
+    for intent in [Intent::Create, Intent::Write, Intent::CheckWrite] {
+        assert_eq!(
+            vfs.resolve(Path::new("/proc"), intent, Links::Stop, Path::new("/"))
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::ReadOnlyFilesystem
+        );
+    }
+
+    // Non-existent PID mounts returns ENOENT; synthesized mounts rejects writes with EROFS.
+    assert_eq!(
+        vfs.resolve(
+            Path::new("/proc/999999999/mounts"),
+            Intent::Read,
+            Links::Stop,
+            Path::new("/")
+        )
+        .unwrap_err()
+        .kind(),
+        std::io::ErrorKind::NotFound
+    );
+    assert_eq!(
+        vfs.resolve(
+            Path::new("/proc/self/mounts"),
+            Intent::Write,
+            Links::Stop,
+            Path::new("/")
+        )
+        .unwrap_err()
+        .kind(),
+        std::io::ErrorKind::ReadOnlyFilesystem
+    );
+}
+
+#[test]
+fn test_procfs_mount_tables_escaping_uts_and_no_cache() {
+    let tmp = TempDir::new().unwrap();
+    let space_dir = tmp.path().join("my dir\twith\\chars");
+    let nested_dir = tmp.path().join("nested");
+    let absent_shadow = tmp.path().join("missing_shadow");
+    std::fs::create_dir_all(&space_dir).unwrap();
+    std::fs::create_dir_all(&nested_dir).unwrap();
+
+    let mut vfs = VFS::default();
+    vfs.push_mount(
+        Mount::Proc {
+            mount_point: PathBuf::from("/proc"),
+        },
+        Path::new("/"),
+        false,
+    )
+    .unwrap();
+    vfs.push_mount(
+        Mount::Bind {
+            mount_point: PathBuf::from("/mnt/a b\tc\\d"),
+            host: space_dir,
+            mode: Some(AccessMode::ReadOnly),
+        },
+        Path::new("/"),
+        false,
+    )
+    .unwrap();
+    vfs.push_mount(
+        Mount::Bind {
+            mount_point: PathBuf::from("/mnt/a b\tc\\d/sub"),
+            host: nested_dir,
+            mode: Some(AccessMode::ReadWrite),
+        },
+        Path::new("/"),
+        false,
+    )
+    .unwrap();
+    vfs.push_mount(
+        Mount::Absent {
+            mount_point: PathBuf::from("/hidden"),
+        },
+        Path::new("/"),
+        false,
+    )
+    .unwrap();
+    vfs.push_mount(
+        Mount::Shadow {
+            mount_point: PathBuf::from("/dyn_absent"),
+            host: absent_shadow,
+            mode: None,
+        },
+        Path::new("/"),
+        false,
+    )
+    .unwrap();
+
+    let open_ctx = super::super::VirtualOpenContext {
+        hostname: Some(OsString::from("testbox")),
+        domainname: Some(OsString::from("example.test")),
+    };
+    let mounts_txt = String::from_utf8(
+        vfs.resolve_virtual_open_content(Path::new("/proc/self/mounts"), &open_ctx)
+            .unwrap(),
+    )
+    .unwrap();
+    // Synthetic root `/` prepended when MountStack has no `/` mount.
+    assert!(mounts_txt.lines().next().unwrap().starts_with("root / "));
+    assert!(mounts_txt.contains(" /mnt/a\\040b\\011c\\134d bind ro"));
+    assert!(mounts_txt.contains(" /mnt/a\\040b\\011c\\134d/sub bind rw"));
+    assert!(!mounts_txt.contains("/hidden"));
+    assert!(!mounts_txt.contains("/dyn_absent"));
+
+    let mountinfo = String::from_utf8(
+        vfs.resolve_virtual_open_content(Path::new("/proc/self/mountinfo"), &open_ctx)
+            .unwrap(),
+    )
+    .unwrap();
+    let mut ids = std::collections::HashMap::new();
+    for line in mountinfo.lines() {
+        let cols: Vec<&str> = line.split(' ').collect();
+        ids.insert(cols[4], (cols[0], cols[1]));
+    }
+    assert_eq!(ids.get("/"), Some(&("1", "0")));
+    let parent_id = ids.get("/mnt/a\\040b\\011c\\134d").unwrap().0;
+    assert_eq!(
+        ids.get("/mnt/a\\040b\\011c\\134d/sub").unwrap().1,
+        parent_id
+    );
+
+    // UTS files reflect VirtualOpenContext (including domainname = None fallback).
+    assert_eq!(
+        vfs.resolve_virtual_open_content(Path::new("/proc/sys/kernel/hostname"), &open_ctx),
+        Some(b"testbox\n".to_vec())
+    );
+    assert_eq!(
+        vfs.resolve_virtual_open_content(Path::new("/proc/sys/kernel/domainname"), &open_ctx),
+        Some(b"example.test\n".to_vec())
+    );
+    let none_domain = super::super::VirtualOpenContext {
+        hostname: Some(OsString::from("testbox")),
+        domainname: None,
+    };
+    let domain_bytes = vfs
+        .resolve_virtual_open_content(Path::new("/proc/sys/kernel/domainname"), &none_domain)
+        .unwrap();
+    assert!(domain_bytes.ends_with(b"\n"));
+
+    // Two simultaneous `VfsView`s on the same immutable `&VFS` synthesize
+    // distinct `/proc/self` and `/proc/thread-self` targets without mutating VFS.
+    let v1 = vfs.view(super::super::VfsCaller::new(111, 100));
+    let v2 = vfs.view(super::super::VfsCaller::new(222, 200));
+    let self_res1 = v1
+        .resolve(
+            Path::new("/proc/self"),
+            Intent::Read,
+            Links::Stop,
+            Path::new("/"),
+        )
+        .unwrap();
+    let self_res2 = v2
+        .resolve(
+            Path::new("/proc/self"),
+            Intent::Read,
+            Links::Stop,
+            Path::new("/"),
+        )
+        .unwrap();
+    assert_eq!(
+        v1.resolve_virtual_readlink(Path::new("/proc/self"), self_res1.virtual_entry().unwrap()),
+        Some(OsString::from("100"))
+    );
+    assert_eq!(
+        v1.resolve_virtual_readlink(
+            Path::new("/proc/thread-self"),
+            self_res1.virtual_entry().unwrap()
+        ),
+        Some(OsString::from("100/task/111"))
+    );
+    assert_eq!(
+        v2.resolve_virtual_readlink(Path::new("/proc/self"), self_res2.virtual_entry().unwrap()),
+        Some(OsString::from("200"))
+    );
+    assert_eq!(
+        v2.resolve_virtual_readlink(
+            Path::new("/proc/thread-self"),
+            self_res2.virtual_entry().unwrap()
+        ),
+        Some(OsString::from("200/task/222"))
+    );
+    // `resolve` and `is_dir_path` propagate `VfsView`'s caller through symlink expansion.
+    let pid = std::process::id() as i32;
+    let me_view = vfs.view(super::super::VfsCaller::new(pid, pid));
+    assert!(me_view.is_dir_path("/proc/self", "/"));
+    let mounts_res = me_view
+        .resolve(
+            Path::new("/proc/mounts"),
+            Intent::Read,
+            Links::Follow,
+            Path::new("/"),
+        )
+        .unwrap();
+    assert_eq!(
+        mounts_res.guest_path,
+        PathBuf::from(format!("/proc/{pid}/mounts"))
+    );
+    let bogus_view = vfs.view(super::super::VfsCaller::new(999_999_999, 999_999_999));
+    assert!(!bogus_view.is_dir_path("/proc/self", "/"));
+    assert_eq!(
+        bogus_view
+            .resolve(
+                Path::new("/proc/mounts"),
+                Intent::Read,
+                Links::Follow,
+                Path::new("/"),
+            )
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::NotFound
+    );
+}
+
+#[test]
+fn test_procfs_fd_magic_link_pipe_and_flags() {
+    use std::os::fd::AsRawFd;
+
+    use crate::tracer::vfs::resolve::RESOLVE_NO_MAGICLINKS;
+
+    let (_rfd, wfd_owned) = nix::unistd::pipe().unwrap();
+    let wfd = wfd_owned.as_raw_fd();
+    let pid = std::process::id() as i32;
+    let expected_host = PathBuf::from(format!("/proc/{pid}/fd/{wfd}"));
+
+    let mut vfs = VFS::default();
+    vfs.push_mount(
+        Mount::Proc {
+            mount_point: PathBuf::from("/proc"),
+        },
+        Path::new("/"),
+        false,
+    )
+    .unwrap();
+    vfs.push_mount(
+        Mount::Proc {
+            mount_point: PathBuf::from("/altproc"),
+        },
+        Path::new("/"),
+        false,
+    )
+    .unwrap();
+    let view = vfs.view(super::super::VfsCaller::new(pid, pid));
+
+    // Terminal pipe fd magic link under /proc: Create+Follow returns host path directly.
+    let res = view
+        .resolve(
+            Path::new(&format!("/proc/self/fd/{wfd}")),
+            Intent::Create,
+            Links::Follow,
+            Path::new("/"),
+        )
+        .unwrap();
+    assert_eq!(res.host_path(), Some(expected_host.as_path()));
+
+    // Trailing slash on a non-directory proc fd magic link fails with ENOTDIR.
+    let err = view
+        .resolve(
+            Path::new(&format!("/proc/self/fd/{wfd}/")),
+            Intent::Read,
+            Links::Follow,
+            Path::new("/"),
+        )
+        .unwrap_err();
+    assert_eq!(err.raw_os_error(), Some(libc::ENOTDIR));
+
+    // Custom mount point /altproc:proc resolves to host /proc/<pid>/fd/<wfd>.
+    let alt_res = view
+        .resolve(
+            Path::new(&format!("/altproc/self/fd/{wfd}")),
+            Intent::Create,
+            Links::Follow,
+            Path::new("/"),
+        )
+        .unwrap();
+    assert_eq!(alt_res.host_path(), Some(expected_host.as_path()));
+
+    // RESOLVE_NO_MAGICLINKS rejects /altproc/self/fd/<wfd> via host_path check; flags=0 succeeds.
+    let err = view
+        .resolve_with_flags(
+            Path::new(&format!("/altproc/self/fd/{wfd}")),
+            Path::new("/"),
+            Intent::Read,
+            Links::Follow,
+            RESOLVE_NO_MAGICLINKS,
+        )
+        .unwrap_err();
+    assert_eq!(err.raw_os_error(), Some(libc::ELOOP));
+
+    let flags_ok = view
+        .resolve_with_flags(
+            Path::new(&format!("/altproc/self/fd/{wfd}")),
+            Path::new("/"),
+            Intent::Read,
+            Links::Follow,
+            0,
+        )
+        .unwrap();
+    assert_eq!(flags_ok.host_path(), Some(expected_host.as_path()));
+
+    // Non-fd /proc files remain read-only.
+    let err = view
+        .resolve(
+            Path::new("/proc/cpuinfo"),
+            Intent::Create,
+            Links::Follow,
+            Path::new("/"),
+        )
+        .unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::ReadOnlyFilesystem);
+
+    // Read-only Identity mount over /proc still rejects Create via needs_upgrade.
+    let mut ro_vfs = VFS::default();
+    ro_vfs
+        .push_mount(
+            Mount::Identity {
+                mount_point: PathBuf::from("/proc"),
+                host: PathBuf::from("/proc"),
+                mode: Some(AccessMode::ReadOnly),
+            },
+            Path::new("/"),
+            false,
+        )
+        .unwrap();
+    let err = ro_vfs
+        .resolve(
+            Path::new(&format!("/proc/{pid}/fd/{wfd}")),
+            Intent::Create,
+            Links::Follow,
+            Path::new("/"),
+        )
+        .unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::ReadOnlyFilesystem);
+}
+
+#[test]
+fn test_readonly_virtual_mounts_reject_thaw_with_erofs() {
+    let mut vfs = VFS::default();
+    vfs.push_mount(
+        Mount::Proc {
+            mount_point: PathBuf::from("/proc"),
+        },
+        Path::new("/"),
+        false,
+    )
+    .unwrap();
+    vfs.push_mount(
+        Mount::Empty {
+            mount_point: PathBuf::from("/empty"),
+        },
+        Path::new("/"),
+        false,
+    )
+    .unwrap();
+    vfs.push_mount(
+        Mount::Absent {
+            mount_point: PathBuf::from("/absent"),
+        },
+        Path::new("/"),
+        false,
+    )
+    .unwrap();
+    // Present descendant under /absent ensures /absent itself is still reachable.
+    vfs.push_mount(
+        Mount::Empty {
+            mount_point: PathBuf::from("/absent/ok"),
+        },
+        Path::new("/"),
+        false,
+    )
+    .unwrap();
+
+    for mp in ["/proc", "/empty", "/absent"] {
+        let p = Path::new(mp);
+        // Idempotent freeze succeeds via VFS::freeze_mount.
+        vfs.freeze_mount(p).unwrap();
+        // Thawing permanently read-only virtual mounts fails with EROFS.
+        let err = vfs.thaw_mount(p).unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::EROFS), "mount {mp}");
+        assert_eq!(err.kind(), io::ErrorKind::ReadOnlyFilesystem, "mount {mp}");
+        // Direct trait calls exercise both ReadOnly (Ok) and ReadWrite (EROFS) arms.
+        let fs = vfs.find_mount_mut(p).unwrap();
+        assert_eq!(fs.mode(), AccessMode::ReadOnly, "mount {mp}");
+        fs.set_mode(AccessMode::ReadOnly).unwrap();
+        let direct_err = fs.set_mode(AccessMode::ReadWrite).unwrap_err();
+        assert_eq!(direct_err.raw_os_error(), Some(libc::EROFS), "mount {mp}");
+        assert_eq!(fs.mode(), AccessMode::ReadOnly, "mount {mp}");
+    }
 }

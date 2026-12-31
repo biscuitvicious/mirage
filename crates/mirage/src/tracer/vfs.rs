@@ -3,11 +3,14 @@ mod filesystem;
 mod masking;
 pub mod mount;
 pub mod ops;
+mod procfs;
 pub mod readdir;
 pub mod resolve;
+mod view;
 
-pub use filesystem::Filesystem;
+pub use filesystem::{Filesystem, VirtualOpenContext};
 pub use mount::{AccessMode, AnchoredPath, Mount, MountStack, OverlayLayer, OverlayLayerKind};
+pub use view::{VfsCaller, VfsView};
 
 // Bootstrap-only backwards host→guest mapping. Re-exported as free functions
 // (NOT methods on `VFS`) so the runtime types don't carry this dangerous
@@ -491,6 +494,20 @@ impl VFS {
         }
     }
 
+    /// Creates a lightweight scoped [`VfsView`] bound to `caller` so
+    /// caller-sensitive operations run in that tracee's context without
+    /// mutating `VFS`.
+    pub fn view(&self, caller: VfsCaller) -> VfsView<&VFS> {
+        VfsView::new(self, caller)
+    }
+
+    /// Return `true` if `guest_path` is captured by a `Mount::Proc` mount.
+    pub fn is_proc_mount(&self, guest_path: &Path) -> bool {
+        self.find_mount(guest_path)
+            .and_then(|fs| fs.origin())
+            .is_some_and(|m| matches!(m, Mount::Proc { .. }))
+    }
+
     pub fn clear_cache(&self) {
         self.resolution_cache.clear();
     }
@@ -508,46 +525,8 @@ impl VFS {
         base_uid: u32,
         base_gid: u32,
     ) -> VirtualStat {
-        use std::os::unix::ffi::OsStrExt;
-
-        let mut vstat = self
-            .find_mount(guest_path)
-            .and_then(|fs| {
-                let sub = guest_path.strip_prefix(fs.mount_point()).ok()?;
-                fs.virtual_stat(sub, entry)
-            })
-            .unwrap_or_else(|| {
-                let ino = entry
-                    .ino
-                    .unwrap_or_else(|| Self::virtual_dir_inode(guest_path));
-                let nlink = if entry.is_dir() {
-                    self.merged_dir_nlink(guest_path, cwd).unwrap_or(2)
-                } else {
-                    1
-                };
-                let size = entry.size.unwrap_or_else(|| match &entry.kind {
-                    VirtualKind::Dir => 4096,
-                    VirtualKind::File => 0,
-                    VirtualKind::Symlink { target } => target.as_bytes().len() as u64,
-                });
-                let blocks = if size == 0 { 0 } else { size.div_ceil(512) };
-                VirtualStat {
-                    ino,
-                    mode: entry.mode,
-                    nlink,
-                    uid: 0,
-                    gid: 0,
-                    size,
-                    blksize: 4096,
-                    blocks,
-                }
-            });
-
-        let (uid, gid) =
-            self.effective_uid_gid(vstat.ino, vstat.uid, vstat.gid, base_uid, base_gid);
-        vstat.uid = uid;
-        vstat.gid = gid;
-        vstat
+        self.view(VfsCaller::current())
+            .resolve_virtual_stat(guest_path, entry, cwd, base_uid, base_gid)
     }
 
     /// Resolve a virtual symlink's target via the capturing mount's
@@ -557,20 +536,20 @@ impl VFS {
         guest_path: &Path,
         entry: &VirtualEntry,
     ) -> Option<OsString> {
-        self.find_mount(guest_path)
-            .and_then(|fs| {
-                let sub = guest_path.strip_prefix(fs.mount_point()).ok()?;
-                fs.virtual_readlink(sub)
-            })
-            .or_else(|| entry.readlink_target().map(OsStr::to_os_string))
+        self.view(VfsCaller::current())
+            .resolve_virtual_readlink(guest_path, entry)
     }
 
     /// Fetch the byte contents of a virtual file from its capturing mount's
     /// [`Filesystem::virtual_open_content`] hook.
-    pub fn resolve_virtual_open_content(&self, guest_path: &Path) -> Option<Vec<u8>> {
+    pub fn resolve_virtual_open_content(
+        &self,
+        guest_path: &Path,
+        ctx: &VirtualOpenContext,
+    ) -> Option<Vec<u8>> {
         self.find_mount(guest_path).and_then(|fs| {
             let sub = guest_path.strip_prefix(fs.mount_point()).ok()?;
-            fs.virtual_open_content(sub)
+            fs.virtual_open_content(self, sub, ctx)
         })
     }
 
@@ -652,25 +631,8 @@ impl VFS {
     /// Returns `None` for plain single-layer directories with no child mounts
     /// so the host kernel's `st_nlink` is preserved at zero extra cost.
     pub fn merged_dir_nlink(&self, guest_path: &Path, cwd: &Path) -> Option<u32> {
-        let norm = normalize_path(guest_path);
-        let is_ancestor = self.is_ancestor_of_mount(&norm);
-        let is_overlay = self
-            .find_mount(&norm)
-            .is_some_and(|m| m.has_merged_layers());
-        let has_hidden_child = self
-            .mount_stack
-            .active_filesystems()
-            .any(|fs| !fs.is_present() && fs.mount_point().parent() == Some(norm.as_path()));
-        if !is_ancestor && !is_overlay && !has_hidden_child {
-            return None;
-        }
-        let entries = self.readdir(&norm, cwd).ok()?;
-        let nlink = entries
-            .iter()
-            .filter(|e| e.d_type == libc::DT_DIR)
-            .count()
-            .max(2);
-        Some(nlink as u32)
+        self.view(VfsCaller::current())
+            .merged_dir_nlink(guest_path, cwd)
     }
 
     /// Returns `true` if guest paths `a` and `b` are captured by the same

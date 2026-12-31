@@ -182,7 +182,7 @@ pub fn syscall_exit_stop(thread: &mut TracedThread, mut syscall: CurrentSyscall)
                 _ => false,
             };
             if should_clear {
-                thread.vfs.lock().clear_cache();
+                thread.vfs_view().clear_cache();
             }
         }
         return Ok(());
@@ -269,8 +269,7 @@ pub fn syscall_exit_stop(thread: &mut TracedThread, mut syscall: CurrentSyscall)
     {
         if !syscall.tracked.post_mutations.is_empty() {
             thread
-                .vfs
-                .lock()
+                .vfs_view()
                 .commit_post(&syscall.tracked.post_mutations)?;
         }
 
@@ -281,7 +280,7 @@ pub fn syscall_exit_stop(thread: &mut TracedThread, mut syscall: CurrentSyscall)
             _ => false,
         };
         if should_clear {
-            thread.vfs.lock().clear_cache();
+            thread.vfs_view().clear_cache();
         }
     }
 

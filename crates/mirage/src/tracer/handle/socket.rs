@@ -296,7 +296,7 @@ fn resolve_unix_sockaddr_entry(
 
         // Match Linux `unix_bind_bsd` -> `kern_path_create`: check EROFS first,
         // then check if target already exists (EADDRINUSE).
-        match thread.vfs.lock().is_read_only(&guest_path, &cwd) {
+        match thread.vfs_view().is_read_only(&guest_path, &cwd) {
             Ok(true) => {
                 super::suppress(thread, syscall, Err(Errno::EROFS))?;
                 return Ok(UnixSockaddrRewrite::Suppressed);
@@ -309,8 +309,7 @@ fn resolve_unix_sockaddr_entry(
         }
 
         match thread
-            .vfs
-            .lock()
+            .vfs_view()
             .resolve(&guest_path, Intent::Read, Links::Stop, &cwd)
         {
             Ok(existing) => {
@@ -341,7 +340,7 @@ fn resolve_unix_sockaddr_entry(
         (Intent::Read, Links::Follow)
     };
 
-    let resolved = match thread.vfs.lock().resolve(&guest_path, intent, links, &cwd) {
+    let resolved = match thread.vfs_view().resolve(&guest_path, intent, links, &cwd) {
         Ok(r) => r,
         Err(e) => {
             debug!(
@@ -365,7 +364,7 @@ fn resolve_unix_sockaddr_entry(
         return Ok(UnixSockaddrRewrite::Passthrough);
     }
 
-    if let Err(e) = thread.vfs.lock().commit(&resolved.mutations) {
+    if let Err(e) = thread.vfs_view().commit(&resolved.mutations) {
         super::suppress(thread, syscall, Err(e.into_nix()))?;
         return Ok(UnixSockaddrRewrite::Suppressed);
     }
@@ -515,7 +514,7 @@ pub fn bind_exit(thread: &mut TracedThread, syscall: &mut CurrentSyscall) {
     if let Some(rec) = syscall.tracked.unix_bind.take()
         && syscall.result == Ok(0)
     {
-        let mut vfs = thread.vfs.lock();
+        let mut vfs = thread.vfs_view();
         vfs.unix_socket_paths
             .insert(rec.wire_path, rec.guest_path.clone());
         vfs.unix_socket_paths.insert(rec.host_path, rec.guest_path);
@@ -929,7 +928,7 @@ fn reverse_map_sockaddr_buf(
     let host_path = Path::new(OsStr::from_bytes(host_bytes));
 
     let guest_path = {
-        let vfs = thread.vfs.lock();
+        let vfs = thread.vfs_view();
         vfs.unix_socket_paths
             .get(host_path)
             .cloned()
@@ -984,7 +983,7 @@ fn track_scm_rights_fd(thread: &TracedThread, fd: u64) {
     }
 
     let guest_path = {
-        let vfs = thread.vfs.lock();
+        let vfs = thread.vfs_view();
         mask_host_path(&vfs, &host_target)
     };
     debug!(

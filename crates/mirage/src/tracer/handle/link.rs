@@ -90,13 +90,13 @@ pub fn handle_link(thread: &mut TracedThread, syscall: &mut CurrentSyscall) -> R
             let cwd = thread.env.cwd();
             if let Some(ref src_p) = src_fd_path {
                 let link_norm = crate::tracer::vfs::normalize_path(cwd.join(&link_guest));
-                let same_mount = thread.vfs.lock().same_mount(src_p, &link_norm);
+                let same_mount = thread.vfs_view().same_mount(src_p, &link_norm);
                 if !same_mount {
                     syscall.suppress(Err(Errno::EXDEV), &regs)?;
                     return Ok(());
                 }
             }
-            match thread.vfs.lock().is_read_only(&link_guest, &cwd) {
+            match thread.vfs_view().is_read_only(&link_guest, &cwd) {
                 Ok(true) => {
                     debug!(?link_guest, "Link target on read-only mount (EROFS)");
                     syscall.suppress(Err(Errno::EROFS), &regs)?;
@@ -111,8 +111,7 @@ pub fn handle_link(thread: &mut TracedThread, syscall: &mut CurrentSyscall) -> R
 
             let link_resolved =
                 match thread
-                    .vfs
-                    .lock()
+                    .vfs_view()
                     .resolve(&link_guest, Intent::Create, Links::Stop, &cwd)
                 {
                     Ok(r) => r,
@@ -121,7 +120,7 @@ pub fn handle_link(thread: &mut TracedThread, syscall: &mut CurrentSyscall) -> R
                         return Ok(());
                     }
                 };
-            if let Err(e) = thread.vfs.lock().commit(&link_resolved.mutations) {
+            if let Err(e) = thread.vfs_view().commit(&link_resolved.mutations) {
                 syscall.suppress(Err(e.into_nix()), &regs)?;
                 return Ok(());
             }
@@ -193,8 +192,7 @@ pub fn handle_link(thread: &mut TracedThread, syscall: &mut CurrentSyscall) -> R
 
         let mut src_resolved =
             match thread
-                .vfs
-                .lock()
+                .vfs_view()
                 .resolve(&src_guest, Intent::Read, src_links, &cwd)
             {
                 Ok(r) => r,
@@ -216,7 +214,7 @@ pub fn handle_link(thread: &mut TracedThread, syscall: &mut CurrentSyscall) -> R
         };
 
         // Check destination read-only status BEFORE any mutations.
-        match thread.vfs.lock().is_read_only(&link_guest, &cwd) {
+        match thread.vfs_view().is_read_only(&link_guest, &cwd) {
             Ok(true) => {
                 debug!(?link_guest, "Link target on read-only mount (EROFS)");
                 syscall.suppress(Err(Errno::EROFS), &regs)?;
@@ -231,8 +229,7 @@ pub fn handle_link(thread: &mut TracedThread, syscall: &mut CurrentSyscall) -> R
 
         let link_resolved =
             match thread
-                .vfs
-                .lock()
+                .vfs_view()
                 .resolve(&link_guest, Intent::Create, Links::Stop, &cwd)
             {
                 Ok(r) => r,
@@ -245,8 +242,7 @@ pub fn handle_link(thread: &mut TracedThread, syscall: &mut CurrentSyscall) -> R
         // Enforce cross-mount `EXDEV` for non-magic-link hard links.
         if !is_proc_fd_src {
             let same_mount = thread
-                .vfs
-                .lock()
+                .vfs_view()
                 .same_mount(&src_resolved.guest_path, &link_resolved.guest_path);
             if !same_mount {
                 debug!(
@@ -271,7 +267,7 @@ pub fn handle_link(thread: &mut TracedThread, syscall: &mut CurrentSyscall) -> R
                 Fail(Errno),
             }
             let pre = {
-                let vfs = thread.vfs.lock();
+                let vfs = thread.vfs_view();
                 let target_exists = vfs
                     .resolve(&link_resolved.guest_path, Intent::Read, Links::Stop, &cwd)
                     .is_ok_and(|existing| {
@@ -305,7 +301,7 @@ pub fn handle_link(thread: &mut TracedThread, syscall: &mut CurrentSyscall) -> R
                 }
                 PreLinkCheck::CopyUpSrc => {
                     let copyup_res = {
-                        let vfs = thread.vfs.lock();
+                        let vfs = thread.vfs_view();
                         let res = vfs.resolve(
                             &src_resolved.guest_path,
                             Intent::CopyUp,
@@ -332,7 +328,7 @@ pub fn handle_link(thread: &mut TracedThread, syscall: &mut CurrentSyscall) -> R
             }
         }
 
-        if let Err(e) = thread.vfs.lock().commit(&link_resolved.mutations) {
+        if let Err(e) = thread.vfs_view().commit(&link_resolved.mutations) {
             syscall.suppress(Err(e.into_nix()), &regs)?;
             return Ok(());
         }

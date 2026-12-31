@@ -107,6 +107,7 @@ pub struct Args {
     ///   -m /guest:/host       bind mount (rw)
     ///   -m /guest:/host:ro    bind mount (ro)
     ///   -m /tmp:scratch       ephemeral rw scratch directory (deleted on exit)
+    ///   -m /proc:proc         pure virtual read-only /proc filesystem
     ///   -m /mnt:/lower:lo     overlay with one lower layer
     ///   -m /mnt:/lo:lo,/up:up:/w:wk   overlay with lower+upper+workdir
     #[arg(short = 'm', long, value_parser = MountValueParser, value_name = "MOUNT_SPEC")]
@@ -620,6 +621,21 @@ mod tests {
 
         let err = Args::try_parse_from(["mirage", "-m", "/work:scratch:ro", "--", "/bin/sh"])
             .unwrap_err();
+        assert_eq!(err.kind(), clap::error::ErrorKind::ValueValidation);
+    }
+
+    #[test]
+    fn test_cli_mount_value_parser_proc() {
+        let args = Args::parse_from(["mirage", "-m", "/proc:proc", "--", "/bin/sh"]);
+        assert_eq!(
+            args.mount,
+            vec![Mount::Proc {
+                mount_point: PathBuf::from("/proc"),
+            }]
+        );
+
+        let err =
+            Args::try_parse_from(["mirage", "-m", "/proc:proc:ro", "--", "/bin/sh"]).unwrap_err();
         assert_eq!(err.kind(), clap::error::ErrorKind::ValueValidation);
     }
 }

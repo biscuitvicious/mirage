@@ -523,6 +523,13 @@ pub(super) fn try_proc_uts_open_entry(
         return Ok(ControlFlow::Break(()));
     }
 
+    // Under `Mount::Proc`, read-only opens flow into `ProcFilesystem::virtual_open_content`
+    // (`memfd` materialization); writable opens continue using the temp-file
+    // backing + eager flush path below.
+    if !is_write && thread.vfs_view().is_proc_mount(guest_path) {
+        return Ok(ControlFlow::Continue(()));
+    }
+
     let (hostname, domainname) = thread.env.uts.lock().uts_snapshot();
 
     // When `domainname` is unset (`None`), read-only opens pass through to the
@@ -1113,7 +1120,7 @@ pub fn pidfd_getfd_exit(thread: &mut TracedThread, syscall: &CurrentSyscall) {
         && target.is_absolute()
         && target.exists()
     {
-        let guest_path = crate::tracer::vfs::mask_host_path(&thread.vfs.lock(), &target);
+        let guest_path = crate::tracer::vfs::mask_host_path(&thread.vfs_view(), &target);
         files.fd_paths.insert(new_fd, guest_path);
     }
 }

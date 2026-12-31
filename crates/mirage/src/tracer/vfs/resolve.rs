@@ -16,55 +16,68 @@ pub const RESOLVE_IN_ROOT: u64 = 0x10;
 pub const RESOLVE_CACHED: u64 = 0x20;
 pub const RESOLVE_KNOWN_MASK: u64 = 0x3f;
 
-/// Returns true if `guest_path` names a Linux procfs magic link
-/// (`/proc/<self|thread-self|<pid>>/{fd/<n>,cwd,root,exe}` or
-/// `/proc/<pid>/task/<tid>/{fd/<n>,cwd,root,exe}`).
-pub(crate) fn is_proc_magic_link(guest_path: &Path) -> bool {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProcMagicKind {
+    Fd,
+    Cwd,
+    Root,
+    Exe,
+}
+
+fn proc_magic_link_kind(guest_path: &Path) -> Option<ProcMagicKind> {
     let bytes = guest_path.as_os_str().as_bytes();
-    let Some(after_proc) = bytes.strip_prefix(b"/proc/") else {
-        return false;
-    };
+    let after_proc = bytes.strip_prefix(b"/proc/")?;
     let mut parts = after_proc.split(|&b| b == b'/').filter(|p| !p.is_empty());
-    let Some(who) = parts.next() else {
-        return false;
-    };
+    let who = parts.next()?;
     let valid_who = who == b"self"
         || who == b"thread-self"
         || (!who.is_empty() && who.iter().all(|b| b.is_ascii_digit()));
     if !valid_who {
-        return false;
+        return None;
     }
-    let Some(next) = parts.next() else {
-        return false;
-    };
+    let next = parts.next()?;
     let target = if next == b"task" {
-        let Some(tid) = parts.next() else {
-            return false;
-        };
+        let tid = parts.next()?;
         if tid.is_empty() || !tid.iter().all(|b| b.is_ascii_digit()) {
-            return false;
+            return None;
         }
-        match parts.next() {
-            Some(t) => t,
-            None => return false,
-        }
+        parts.next()?
     } else {
         next
     };
     match target {
-        b"cwd" | b"root" | b"exe" => parts.next().is_none(),
-        b"fd" => matches!(
-            (parts.next(), parts.next()),
-            (Some(fd), None) if !fd.is_empty() && fd.iter().all(|b| b.is_ascii_digit())
-        ),
-        _ => false,
+        b"cwd" if parts.next().is_none() => Some(ProcMagicKind::Cwd),
+        b"root" if parts.next().is_none() => Some(ProcMagicKind::Root),
+        b"exe" if parts.next().is_none() => Some(ProcMagicKind::Exe),
+        b"fd" => match (parts.next(), parts.next()) {
+            (Some(fd), None) if !fd.is_empty() && fd.iter().all(|b| b.is_ascii_digit()) => {
+                Some(ProcMagicKind::Fd)
+            }
+            _ => None,
+        },
+        _ => None,
     }
+}
+
+/// Returns true if `guest_path` names a Linux procfs magic link
+/// (`/proc/<self|thread-self|<pid>>/{fd/<n>,cwd,root,exe}` or
+/// `/proc/<pid>/task/<tid>/{fd/<n>,cwd,root,exe}`).
+pub(crate) fn is_proc_magic_link(guest_path: &Path) -> bool {
+    proc_magic_link_kind(guest_path).is_some()
+}
+
+/// Returns true if `path` names a Linux procfs file-descriptor magic link
+/// (`/proc/<self|thread-self|<pid>>/fd/<n>` or
+/// `/proc/<pid>/task/<tid>/fd/<n>`).
+pub(crate) fn is_proc_fd_magic_link(path: &Path) -> bool {
+    proc_magic_link_kind(path) == Some(ProcMagicKind::Fd)
 }
 
 use tracing::{Level, instrument, trace, warn};
 
 use super::{
-    HostBacking, Intent, Links, ResolutionResult, VFS, VirtualEntry, VirtualKind, WH_WH_OPQ,
+    HostBacking, Intent, Links, ResolutionResult, VFS, VfsCaller, VfsView, VirtualEntry,
+    VirtualKind, WH_WH_OPQ,
     cache::{CacheKey, ResolutionFingerprint},
 };
 
@@ -104,8 +117,9 @@ fn has_dot_components(path: &Path) -> bool {
 /// is `pub` (matching `Filesystem::resolve`'s trait-level visibility), but
 /// its fields stay `pub(super)` — only VFS-internal code constructs or reads
 /// them directly.
-#[derive(Default, Clone)]
+#[derive(Clone)]
 pub struct ResolveContext {
+    pub(super) caller: VfsCaller,
     pub(super) symlink_count: usize,
     pub(super) fingerprint: ResolutionFingerprint,
     /// Tracks directories that we have planned to create in the upper layer
@@ -116,6 +130,29 @@ pub struct ResolveContext {
     pub(super) mutations: Vec<super::VfsMutation>,
     /// Overlay metadata mutations to commit only after the host syscall succeeds.
     pub(super) post_mutations: Vec<super::PostSyscallMutation>,
+    /// When `true`, skip inserting the resolved result into `ResolutionCache`
+    /// (used by dynamic virtual filesystems such as `ProcFilesystem`).
+    pub(super) no_cache: bool,
+}
+
+impl ResolveContext {
+    pub(super) fn new(caller: VfsCaller) -> Self {
+        Self {
+            caller,
+            symlink_count: 0,
+            fingerprint: ResolutionFingerprint::default(),
+            virtual_upper: HashMap::new(),
+            mutations: Vec::new(),
+            post_mutations: Vec::new(),
+            no_cache: false,
+        }
+    }
+}
+
+impl Default for ResolveContext {
+    fn default() -> Self {
+        Self::new(VfsCaller::current())
+    }
 }
 
 static STAGING_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -228,10 +265,53 @@ impl VFS {
         symlinks: Links,
         cwd: &Path,
     ) -> io::Result<ResolutionResult> {
+        self.view(VfsCaller::current())
+            .resolve(guest_path, op, symlinks, cwd)
+    }
+
+    /// Resolves `raw_path` relative to `base_dir` while enforcing Linux
+    /// `openat2(2)` `open_how.resolve` flags (`RESOLVE_NO_XDEV`,
+    /// `RESOLVE_NO_MAGICLINKS`, `RESOLVE_NO_SYMLINKS`, `RESOLVE_BENEATH`,
+    /// `RESOLVE_IN_ROOT`).
+    pub fn resolve_with_flags(
+        &self,
+        raw_path: &Path,
+        base_dir: &Path,
+        op: Intent,
+        symlinks: Links,
+        resolve_flags: u64,
+    ) -> io::Result<ResolutionResult> {
+        self.view(VfsCaller::current()).resolve_with_flags(
+            raw_path,
+            base_dir,
+            op,
+            symlinks,
+            resolve_flags,
+        )
+    }
+
+    /// Returns an opaque identity for the mount owning `guest_path` (or `None`
+    /// if unmounted/virtual), used to enforce `openat2(RESOLVE_NO_XDEV)`.
+    fn mount_identity(&self, guest_path: &Path) -> Option<usize> {
+        self.find_mount(guest_path)
+            .map(|m| (m as *const dyn super::Filesystem).cast::<()>() as usize)
+    }
+}
+
+impl VfsView<&VFS> {
+    #[instrument(level = Level::DEBUG, skip(self))]
+    pub(super) fn resolve_inner(
+        &self,
+        guest_path: &Path,
+        op: Intent,
+        symlinks: Links,
+        cwd: &Path,
+    ) -> io::Result<ResolutionResult> {
         let start = std::time::Instant::now();
 
         if guest_path.as_os_str().is_empty() {
             return self
+                .vfs
                 .stats
                 .lock()
                 .vfs
@@ -244,6 +324,7 @@ impl VFS {
         // deep `cwd` is not falsely rejected).
         if guest_path.as_os_str().as_bytes().len() + 1 > 4096 {
             return self
+                .vfs
                 .stats
                 .lock()
                 .vfs
@@ -274,23 +355,28 @@ impl VFS {
         // Snapshot the epoch before the first lookup: the result is only
         // valid while the mount state is unchanged. `insert` re-checks it —
         // a result computed across a mode flip / mount mutation is dropped.
-        let epoch = self.resolution_cache.epoch();
-        let result = if let Some(result) = self.resolution_cache.lookup(&key, epoch) {
+        let epoch = self.vfs.resolution_cache.epoch();
+        let result = if let Some(result) = self.vfs.resolution_cache.lookup(&key, epoch) {
             trace!(path = %guest_path.display(), "Cache HIT");
-            self.stats.lock().vfs.record_cache_hit();
+            self.vfs.stats.lock().vfs.record_cache_hit();
             Ok(result)
         } else {
-            let mut ctx = ResolveContext::default();
-            let result = self.resolve_impl(guest_path, &base, op, symlinks, &mut ctx);
+            let mut ctx = ResolveContext::new(self.caller);
+            let result = self
+                .vfs
+                .resolve_impl(guest_path, &base, op, symlinks, &mut ctx);
 
             if let Ok(mut res) = result {
-                self.stats.lock().vfs.record_cache_miss();
+                self.vfs.stats.lock().vfs.record_cache_miss();
                 // Move accumulated mutations from context to the final result
                 res.mutations = ctx.mutations.clone();
                 res.post_mutations = ctx.post_mutations.clone();
 
-                self.resolution_cache
-                    .insert(key, res.clone(), ctx.fingerprint, epoch);
+                if !ctx.no_cache {
+                    self.vfs
+                        .resolution_cache
+                        .insert(key, res.clone(), ctx.fingerprint, epoch);
+                }
                 trace!(path = %guest_path.display(), "Cache MISS");
                 Ok(res)
             } else {
@@ -298,28 +384,33 @@ impl VFS {
             }
         };
 
-        self.stats.lock().vfs.resolve.record(result, start)
+        self.vfs.stats.lock().vfs.resolve.record(result, start)
     }
 
-    /// Returns an opaque identity for the mount owning `guest_path` (or `None`
-    /// if unmounted/virtual), used to enforce `openat2(RESOLVE_NO_XDEV)`.
-    fn mount_identity(&self, guest_path: &Path) -> Option<usize> {
-        self.find_mount(guest_path)
-            .map(|m| (m as *const dyn super::Filesystem).cast::<()>() as usize)
-    }
-
-    /// Resolves `raw_path` relative to `base_dir` while enforcing Linux
-    /// `openat2(2)` `open_how.resolve` flags (`RESOLVE_NO_XDEV`,
-    /// `RESOLVE_NO_MAGICLINKS`, `RESOLVE_NO_SYMLINKS`, `RESOLVE_BENEATH`,
-    /// `RESOLVE_IN_ROOT`).
     #[instrument(level = Level::DEBUG, skip(self))]
-    pub fn resolve_with_flags(
+    pub(super) fn resolve_with_flags_inner(
         &self,
         raw_path: &Path,
         base_dir: &Path,
         op: Intent,
         symlinks: Links,
         resolve_flags: u64,
+    ) -> io::Result<ResolutionResult> {
+        let mut ctx = ResolveContext::new(self.caller);
+        self.vfs
+            .resolve_with_flags_impl(raw_path, base_dir, op, symlinks, resolve_flags, &mut ctx)
+    }
+}
+
+impl VFS {
+    fn resolve_with_flags_impl(
+        &self,
+        raw_path: &Path,
+        base_dir: &Path,
+        op: Intent,
+        symlinks: Links,
+        resolve_flags: u64,
+        ctx: &mut ResolveContext,
     ) -> io::Result<ResolutionResult> {
         let beneath = (resolve_flags & RESOLVE_BENEATH) != 0;
         let in_root = (resolve_flags & RESOLVE_IN_ROOT) != 0;
@@ -345,7 +436,6 @@ impl VFS {
 
         let root_base = super::normalize_path(base_dir);
         let start_mount = self.mount_identity(&root_base);
-        let mut ctx = ResolveContext::default();
         const MAX_SYMLINKS: usize = 40;
         let mut requires_dir = path_requires_dir(raw_path);
 
@@ -378,9 +468,9 @@ impl VFS {
 
             if comp == "." {
                 if is_last {
-                    let mut res = self.resolve_prefix(&cur, &cur, op, &mut ctx)?;
-                    res.mutations = ctx.mutations;
-                    res.post_mutations = ctx.post_mutations;
+                    let mut res = self.resolve_prefix(&cur, &cur, op, ctx)?;
+                    res.mutations = std::mem::take(&mut ctx.mutations);
+                    res.post_mutations = std::mem::take(&mut ctx.post_mutations);
                     return Ok(res);
                 }
                 continue;
@@ -403,9 +493,9 @@ impl VFS {
                     return Err(io::Error::from_raw_os_error(libc::EXDEV));
                 }
                 if is_last {
-                    let mut res = self.resolve_prefix(&cur, &cur, op, &mut ctx)?;
-                    res.mutations = ctx.mutations;
-                    res.post_mutations = ctx.post_mutations;
+                    let mut res = self.resolve_prefix(&cur, &cur, op, ctx)?;
+                    res.mutations = std::mem::take(&mut ctx.mutations);
+                    res.post_mutations = std::mem::take(&mut ctx.post_mutations);
                     return Ok(res);
                 }
                 continue;
@@ -433,11 +523,12 @@ impl VFS {
                 Intent::Read
             };
 
-            let mut res = self.resolve_prefix(&cur, &cur, first_op, &mut ctx);
+            let mut res = self.resolve_prefix(&cur, &cur, first_op, ctx);
             let mut cached_file_type = res.as_ref().ok().and_then(|r| r.file_type);
 
             if is_last && effective_symlinks == Links::Follow && op != Intent::Read {
                 let needs_upgrade = match &res {
+                    Ok(r) if r.host_path().is_some_and(is_proc_fd_magic_link) => true,
                     Ok(r) => match cached_file_type {
                         Some(ft) => !ft.is_symlink(),
                         None => match r.host_path() {
@@ -456,7 +547,7 @@ impl VFS {
                 };
                 if needs_upgrade {
                     cached_file_type = None;
-                    res = self.resolve_prefix(&cur, &cur, op, &mut ctx);
+                    res = self.resolve_prefix(&cur, &cur, op, ctx);
                 }
             }
 
@@ -467,8 +558,8 @@ impl VFS {
                         if requires_dir && op.is_delete() {
                             return Err(io::Error::from_raw_os_error(libc::ENOTDIR));
                         }
-                        res.mutations = ctx.mutations;
-                        res.post_mutations = ctx.post_mutations;
+                        res.mutations = std::mem::take(&mut ctx.mutations);
+                        res.post_mutations = std::mem::take(&mut ctx.post_mutations);
                         return Ok(res);
                     }
                     if no_symlinks {
@@ -479,6 +570,7 @@ impl VFS {
                         return Err(io::Error::from_raw_os_error(libc::ELOOP));
                     }
                     let target = self
+                        .view(ctx.caller)
                         .resolve_virtual_readlink(&cur, &entry)
                         .ok_or_else(|| io::Error::from_raw_os_error(libc::EINVAL))?;
                     let target_path = Path::new(&target);
@@ -518,13 +610,13 @@ impl VFS {
                     if !is_last || (requires_dir && op != Intent::Mkdir) {
                         return Err(io::Error::from_raw_os_error(libc::ENOTDIR));
                     }
-                    res.mutations = ctx.mutations;
-                    res.post_mutations = ctx.post_mutations;
+                    res.mutations = std::mem::take(&mut ctx.mutations);
+                    res.post_mutations = std::mem::take(&mut ctx.post_mutations);
                     return Ok(res);
                 }
                 if is_last {
-                    res.mutations = ctx.mutations;
-                    res.post_mutations = ctx.post_mutations;
+                    res.mutations = std::mem::take(&mut ctx.mutations);
+                    res.post_mutations = std::mem::take(&mut ctx.post_mutations);
                     return Ok(res);
                 }
                 last_res = Some(res);
@@ -533,8 +625,8 @@ impl VFS {
 
             if self.is_ancestor_of_mount(&cur) {
                 if is_last {
-                    res.mutations = ctx.mutations;
-                    res.post_mutations = ctx.post_mutations;
+                    res.mutations = std::mem::take(&mut ctx.mutations);
+                    res.post_mutations = std::mem::take(&mut ctx.post_mutations);
                     return Ok(res);
                 }
                 last_res = Some(res);
@@ -550,8 +642,8 @@ impl VFS {
             match file_type {
                 None => {
                     if is_last {
-                        res.mutations = ctx.mutations;
-                        res.post_mutations = ctx.post_mutations;
+                        res.mutations = std::mem::take(&mut ctx.mutations);
+                        res.post_mutations = std::mem::take(&mut ctx.post_mutations);
                         return Ok(res);
                     }
                     if matches!(
@@ -564,19 +656,33 @@ impl VFS {
                 }
                 Some(ft) if ft.is_symlink() => {
                     if is_last && effective_symlinks == Links::Stop {
-                        res.mutations = ctx.mutations;
-                        res.post_mutations = ctx.post_mutations;
+                        res.mutations = std::mem::take(&mut ctx.mutations);
+                        res.post_mutations = std::mem::take(&mut ctx.post_mutations);
                         return Ok(res);
                     }
                     if no_symlinks {
                         return Err(io::Error::from_raw_os_error(libc::ELOOP));
+                    }
+                    let host_path = res.try_host_path()?;
+                    if is_last && is_proc_fd_magic_link(host_path) {
+                        if no_magiclinks {
+                            return Err(io::Error::from_raw_os_error(libc::ELOOP));
+                        }
+                        if requires_dir
+                            && op != Intent::Mkdir
+                            && fs::metadata(host_path).is_ok_and(|m| !m.is_dir())
+                        {
+                            return Err(io::Error::from_raw_os_error(libc::ENOTDIR));
+                        }
+                        res.mutations = std::mem::take(&mut ctx.mutations);
+                        res.post_mutations = std::mem::take(&mut ctx.post_mutations);
+                        return Ok(res);
                     }
                     ctx.symlink_count += 1;
                     if ctx.symlink_count > MAX_SYMLINKS {
                         return Err(io::Error::from_raw_os_error(libc::ELOOP));
                     }
 
-                    let host_path = res.try_host_path()?;
                     let target = if let Some(super::VfsMutation::CopyUp { from, .. }) =
                         ctx.mutations.iter().rev().find(|m| {
                             matches!(m, super::VfsMutation::CopyUp { to, .. } if to == host_path)
@@ -625,14 +731,14 @@ impl VFS {
                     if !is_last || (requires_dir && op != Intent::Mkdir) {
                         return Err(io::Error::from_raw_os_error(libc::ENOTDIR));
                     }
-                    res.mutations = ctx.mutations;
-                    res.post_mutations = ctx.post_mutations;
+                    res.mutations = std::mem::take(&mut ctx.mutations);
+                    res.post_mutations = std::mem::take(&mut ctx.post_mutations);
                     return Ok(res);
                 }
                 Some(_) => {
                     if is_last {
-                        res.mutations = ctx.mutations;
-                        res.post_mutations = ctx.post_mutations;
+                        res.mutations = std::mem::take(&mut ctx.mutations);
+                        res.post_mutations = std::mem::take(&mut ctx.post_mutations);
                         return Ok(res);
                     }
                     last_res = Some(res);
@@ -641,13 +747,13 @@ impl VFS {
         }
 
         if let Some(mut res) = last_res {
-            res.mutations = ctx.mutations;
-            res.post_mutations = ctx.post_mutations;
+            res.mutations = std::mem::take(&mut ctx.mutations);
+            res.post_mutations = std::mem::take(&mut ctx.post_mutations);
             Ok(res)
         } else {
-            let mut res = self.resolve_prefix(&cur, &cur, op, &mut ctx)?;
-            res.mutations = ctx.mutations;
-            res.post_mutations = ctx.post_mutations;
+            let mut res = self.resolve_prefix(&cur, &cur, op, ctx)?;
+            res.mutations = std::mem::take(&mut ctx.mutations);
+            res.post_mutations = std::mem::take(&mut ctx.post_mutations);
             Ok(res)
         }
     }
@@ -731,6 +837,7 @@ impl VFS {
                 res.as_ref().ok().and_then(|r| r.file_type);
             if is_last && effective_symlinks == Links::Follow && op != Intent::Read {
                 let needs_upgrade = match &res {
+                    Ok(r) if r.host_path().is_some_and(is_proc_fd_magic_link) => true,
                     Ok(r) => match cached_file_type {
                         Some(ft) => !ft.is_symlink(),
                         None => match r.host_path() {
@@ -770,6 +877,7 @@ impl VFS {
                         return Err(io::Error::from_raw_os_error(libc::ELOOP));
                     }
                     let target = self
+                        .view(ctx.caller)
                         .resolve_virtual_readlink(&cur, &entry)
                         .ok_or_else(|| io::Error::from_raw_os_error(libc::EINVAL))?;
                     let target_path = Path::new(&target);
@@ -846,6 +954,20 @@ impl VFS {
                     if trailing_slash && op.is_delete() {
                         return Err(io::Error::from_raw_os_error(libc::ENOTDIR));
                     }
+                    return Ok(res);
+                }
+
+                // Terminal `/proc/.../fd/<n>` magic links must not be expanded
+                // via `readlink` (pipes/sockets yield pseudo-targets like
+                // `pipe:[...]`); let the kernel traverse the magic link itself.
+                if is_last && is_proc_fd_magic_link(host_path) {
+                    if requires_dir
+                        && op != Intent::Mkdir
+                        && fs::metadata(host_path).is_ok_and(|m| !m.is_dir())
+                    {
+                        return Err(io::Error::from_raw_os_error(libc::ENOTDIR));
+                    }
+                    ctx.no_cache = true;
                     return Ok(res);
                 }
 
@@ -1006,6 +1128,19 @@ mod tests {
         assert!(!is_proc_magic_link(Path::new("/proc/self/fd/3/extra")));
         assert!(!is_proc_magic_link(Path::new("/proc/1234/task/abc/cwd")));
         assert!(!is_proc_magic_link(Path::new("/tmp/proc/self/fd/0")));
+
+        assert!(is_proc_fd_magic_link(Path::new("/proc/self/fd/0")));
+        assert!(is_proc_fd_magic_link(Path::new("/proc/thread-self/fd/42")));
+        assert!(is_proc_fd_magic_link(Path::new("/proc/1234/fd/1")));
+        assert!(is_proc_fd_magic_link(Path::new(
+            "/proc/1234/task/5678/fd/3"
+        )));
+        assert!(!is_proc_fd_magic_link(Path::new("/proc/self/cwd")));
+        assert!(!is_proc_fd_magic_link(Path::new("/proc/self/root")));
+        assert!(!is_proc_fd_magic_link(Path::new("/proc/self/exe")));
+        assert!(!is_proc_fd_magic_link(Path::new("/proc/self/fd")));
+        assert!(!is_proc_fd_magic_link(Path::new("/proc/self/fd/3/extra")));
+        assert!(!is_proc_fd_magic_link(Path::new("/tmp/proc/self/fd/0")));
     }
 
     #[test]

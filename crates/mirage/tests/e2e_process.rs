@@ -13677,3 +13677,203 @@ fn test_scratch_mount_e2e() -> Result<()> {
 
     Ok(())
 }
+
+/// Pure virtual `ProcFilesystem` (`Mount::Proc`, `-m /proc:proc`) and its
+/// integration with `--rootfs`: live `/proc/mounts` + `/proc/*/mountinfo`,
+/// `/proc/{self,thread-self}` in tracee PID context, `/proc/sys/kernel/hostname`
+/// via `Shared<UtsState>`, safe non-PID passthrough, `/proc/self/fd/N` writes,
+/// custom mount points, and `getdents64` small-buffer `EINVAL`.
+#[test]
+fn test_proc_filesystem_and_rootfs_mounts_e2e() -> Result<()> {
+    let mirage_bin = std::env::var_os("MIRAGE_BIN_PATH")
+        .unwrap_or_else(|| std::ffi::OsString::from(env!("CARGO_BIN_EXE_mirage")));
+
+    let tmp = tempfile::tempdir()?;
+    let alpine_tmp = gauntlet::alpine::AlpineTar::new(GAUNTLET_ENV.alpine.tar_path())
+        .install_in_tmp_dir_in(tmp.path())?;
+    let alpine_path = alpine_tmp.path().to_path_buf();
+    let host_data = tmp.path().join("data");
+    fs::create_dir_all(&host_data)?;
+    let os = |s: &str| std::ffi::OsString::from(s);
+
+    let run_cli = |args: &[std::ffi::OsString]| -> std::process::Output {
+        std::process::Command::new(&mirage_bin)
+            .args(args)
+            .output()
+            .expect("spawn mirage")
+    };
+
+    // 1. `--rootfs` uses `Mount::Proc` at `/proc`: check symlinks, mounts, mountinfo,
+    //    omission of Mount::Absent, passthrough, RO errors, /proc/self/fd/1 write, and readdir.
+    let script = "\
+set -e
+test \"$(readlink /proc/mounts)\" = \"self/mounts\"
+me=\"$$\"
+pair=\"$(sh -c 'echo $$; exec readlink /proc/self')\"
+test \"$(echo \"$pair\" | sed -n 1p)\" = \"$(echo \"$pair\" | sed -n 2p)\"
+tpair=\"$(sh -c 'echo $$/task/$$; exec readlink /proc/thread-self')\"
+test \"$(echo \"$tpair\" | sed -n 1p)\" = \"$(echo \"$tpair\" | sed -n 2p)\"
+for f in /proc/mounts /proc/self/mounts \"/proc/$me/mounts\"; do
+  grep -q ' / proc ' \"$f\" || grep -q '^proc /proc proc ' \"$f\"
+  grep -q ' /tmp tmpfs ' \"$f\"
+  grep -q ' /data bind ro' \"$f\"
+  ! grep -q ' /hidden ' \"$f\"
+done
+for f in /proc/self/mountinfo \"/proc/$me/mountinfo\"; do
+  grep -q '^1 0 ' \"$f\"
+  grep -q ' /proc rw.* - proc ' \"$f\"
+  grep -q ' /tmp rw.* - tmpfs ' \"$f\"
+  grep -q ' /data ro.* - bind ' \"$f\"
+  ! grep -q ' /hidden ' \"$f\"
+done
+test \"$(cat /proc/sys/kernel/hostname)\" = \"procbox\"
+test -r /proc/cpuinfo
+test -r /proc/version
+! (printf 'bad' > /proc/mounts 2>/dev/null)
+! (printf 'bad' > /proc/cpuinfo 2>/dev/null)
+echo fd_ok > /proc/self/fd/1
+for e in /proc/*; do echo \"${e#/proc/}\"; done > /tmp/proc_list.txt
+for name in mounts self thread-self sys cpuinfo; do
+  grep -qx \"$name\" /tmp/proc_list.txt
+done
+! cat /proc/999999999/mounts 2>/dev/null
+";
+    let out = run_cli(&[
+        os("--rootfs"),
+        alpine_path.clone().into_os_string(),
+        os("--hostname"),
+        os("procbox"),
+        os("-m"),
+        os(&format!("/data:{}:ro", host_data.display())),
+        os("-m"),
+        os("/hidden:absent"),
+        os("--"),
+        os("/bin/sh"),
+        os("-c"),
+        os(script),
+    ]);
+    assert!(
+        out.status.success(),
+        "rootfs Mount::Proc test failed: status={}\nstdout={}\nstderr={}",
+        out.status,
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(out.stdout, b"fd_ok\n");
+
+    // 2. Writable `/proc/sys/kernel/hostname`: virtual root succeeds and reflects immediately;
+    //    non-root fails with EACCES.
+    let uts_root = run_cli(&[
+        os("--rootfs"),
+        alpine_path.clone().into_os_string(),
+        os("--uid"),
+        os("0"),
+        os("--hostname"),
+        os("before"),
+        os("--"),
+        os("/bin/sh"),
+        os("-c"),
+        os(
+            "set -e; printf 'updated\\n' > /proc/sys/kernel/hostname; test \"$(uname -n)\" = updated; test \"$(cat /proc/sys/kernel/hostname)\" = updated",
+        ),
+    ]);
+    assert!(
+        uts_root.status.success(),
+        "root UTS write under Mount::Proc failed: stderr={}",
+        String::from_utf8_lossy(&uts_root.stderr)
+    );
+
+    let uts_nonroot = run_cli(&[
+        os("--rootfs"),
+        alpine_path.clone().into_os_string(),
+        os("--uid"),
+        os("1000"),
+        os("--"),
+        os("/bin/sh"),
+        os("-c"),
+        os("printf 'nope\\n' > /proc/sys/kernel/hostname"),
+    ]);
+    assert!(!uts_nonroot.status.success());
+
+    // 3. Custom mount point `-m /altproc:proc`.
+    let alt_out = run_cli(&[
+        os("-m"),
+        os("/altproc:proc"),
+        os("--"),
+        os("/bin/sh"),
+        os("-c"),
+        os(
+            "set -e; grep -q '^proc /altproc proc ' /altproc/mounts; pair=\"$(sh -c 'echo $$; exec readlink /altproc/self')\"; test \"$(echo \"$pair\" | sed -n 1p)\" = \"$(echo \"$pair\" | sed -n 2p)\"",
+        ),
+    ]);
+    assert!(
+        alt_out.status.success(),
+        "custom -m /altproc:proc failed: stderr={}",
+        String::from_utf8_lossy(&alt_out.stderr)
+    );
+
+    // 4. In-guest closure: spawned thread sees distinct TID in `/proc/thread-self`,
+    //    and small-buffer `getdents64("/proc")` returns `EINVAL`.
+    let m = mirage::Mirage::new().mount(mirage::Mount::Proc {
+        mount_point: std::path::PathBuf::from("/proc"),
+    });
+    let probe = register_guest_entrypoint!(&m, |_unused: ()| -> GuestResult<(), String> {
+        let tgid = unsafe { libc::getpid() };
+        let handle = std::thread::spawn(
+            move || -> std::result::Result<(String, String, i32), String> {
+                let tid = unsafe { libc::syscall(libc::SYS_gettid) } as i32;
+                let self_link = std::fs::read_link("/proc/self")
+                    .map_err(|e| e.to_string())?
+                    .to_string_lossy()
+                    .into_owned();
+                let thread_link = std::fs::read_link("/proc/thread-self")
+                    .map_err(|e| e.to_string())?
+                    .to_string_lossy()
+                    .into_owned();
+                Ok((self_link, thread_link, tid))
+            },
+        );
+        let (self_link, thread_link, tid) =
+            handle.join().map_err(|_| "thread panicked".to_string())??;
+        if tid == tgid {
+            return Err("expected spawned thread tid != tgid".into());
+        }
+        if self_link != tgid.to_string() {
+            return Err(format!("expected /proc/self == {tgid}, got {self_link}"));
+        }
+        let expected_thread = format!("{tgid}/task/{tid}");
+        if thread_link != expected_thread {
+            return Err(format!(
+                "expected /proc/thread-self == {expected_thread}, got {thread_link}"
+            ));
+        }
+
+        // Small-buffer getdents64 on /proc must return EINVAL.
+        let c_proc = c"/proc";
+        let fd = unsafe {
+            libc::open(
+                c_proc.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            return Err(format!(
+                "open(/proc) failed: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        let mut tiny = [0u8; 8];
+        let rc = unsafe { libc::syscall(libc::SYS_getdents64, fd, tiny.as_mut_ptr(), tiny.len()) };
+        let errno = std::io::Error::last_os_error().raw_os_error();
+        unsafe { libc::close(fd) };
+        if rc != -1 || errno != Some(libc::EINVAL) {
+            return Err(format!(
+                "expected getdents64(/proc, 8) == -1/EINVAL, got rc={rc} errno={errno:?}"
+            ));
+        }
+        Ok(())
+    });
+    let _: () = probe(())?;
+
+    Ok(())
+}

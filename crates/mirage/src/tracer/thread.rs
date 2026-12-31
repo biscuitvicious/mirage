@@ -90,6 +90,17 @@ impl TracedThread {
         self.env.identity.lock().clone()
     }
 
+    /// Caller identity (`pid`, `tgid`) of this traced thread for [`VfsView`].
+    pub fn vfs_caller(&self) -> crate::tracer::vfs::VfsCaller {
+        crate::tracer::vfs::VfsCaller::new(self.pid.as_raw(), self.tgid)
+    }
+
+    /// Acquires the shared VFS lock wrapped in a [`VfsView`] bound to this
+    /// thread's `(pid, tgid)`.
+    pub fn vfs_view(&self) -> crate::tracer::vfs::VfsView<std::sync::MutexGuard<'_, VFS>> {
+        crate::tracer::vfs::VfsView::new(self.vfs.lock(), self.vfs_caller())
+    }
+
     /// Resumes the tracee, delivering the first of any pending signals (FIFO
     /// order).
     ///

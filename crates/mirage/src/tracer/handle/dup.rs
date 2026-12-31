@@ -11,7 +11,7 @@ fn track_duplicated_fd(thread: &mut TracedThread, old_fd: u64, new_fd: u64, cloe
         } else if let Some(path) = files.fd_paths.get(&old_fd).cloned() {
             drop(files);
             let cwd = thread.env.cwd();
-            thread.vfs.lock().is_dir_path(&path, &cwd)
+            thread.vfs_view().is_dir_path(&path, &cwd)
         } else {
             false
         }

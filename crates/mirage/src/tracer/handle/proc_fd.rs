@@ -374,10 +374,9 @@ pub(crate) fn reify_proc_fd(thread: &mut TracedThread, proc_fd_path: &Path) -> R
     let guest_tmp = Path::new("/tmp");
     let resolved_guest_tmp =
         thread
-            .vfs
-            .lock()
+            .vfs_view()
             .resolve(guest_tmp, Intent::Write, Links::Follow, Path::new("/"))?;
-    thread.vfs.lock().commit(&resolved_guest_tmp.mutations)?;
+    thread.vfs_view().commit(&resolved_guest_tmp.mutations)?;
 
     let temp_file = NamedTempFile::new_in(resolved_guest_tmp.try_into_host_path()?)?;
 

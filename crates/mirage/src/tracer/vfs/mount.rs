@@ -344,6 +344,14 @@ pub enum Mount {
         /// Guest mount point.
         mount_point: PathBuf,
     },
+    /// Purely virtual read-only `/proc` filesystem synthesizing `/proc/mounts`,
+    /// `/proc/*/mountinfo`, `/proc/sys/kernel/{hostname,domainname}`, and
+    /// `/proc/{self,thread-self}` via `memfd` at `open` time (CLI syntax:
+    /// `/proc:proc`).
+    Proc {
+        /// Guest mount point.
+        mount_point: PathBuf,
+    },
 }
 
 impl Mount {
@@ -356,7 +364,8 @@ impl Mount {
             | Self::Overlay { mount_point, .. }
             | Self::Empty { mount_point }
             | Self::Absent { mount_point }
-            | Self::Scratch { mount_point } => mount_point,
+            | Self::Scratch { mount_point }
+            | Self::Proc { mount_point } => mount_point,
         }
     }
 
@@ -417,6 +426,7 @@ impl Mount {
             Mount::Empty { .. } => Mount::Empty { mount_point: new },
             Mount::Absent { .. } => Mount::Absent { mount_point: new },
             Mount::Scratch { .. } => Mount::Scratch { mount_point: new },
+            Mount::Proc { .. } => Mount::Proc { mount_point: new },
         }
     }
 }
@@ -656,6 +666,7 @@ fn classify_and_parse_os(input: &OsStr) -> Result<Mount, ParseMountError> {
                 b"empty" => Ok(Mount::Empty { mount_point: first }),
                 b"absent" => Ok(Mount::Absent { mount_point: first }),
                 b"scratch" => Ok(Mount::Scratch { mount_point: first }),
+                b"proc" => Ok(Mount::Proc { mount_point: first }),
                 other => {
                     // Bind without explicit mode (None)
                     Ok(Mount::Bind {
@@ -671,6 +682,11 @@ fn classify_and_parse_os(input: &OsStr) -> Result<Mount, ParseMountError> {
             if parts[1] == b"scratch" {
                 return Err(ParseMountError(
                     "scratch mounts are always read-write and do not accept a mode suffix (use './scratch' to bind a relative directory named 'scratch')".into(),
+                ));
+            }
+            if parts[1] == b"proc" {
+                return Err(ParseMountError(
+                    "proc mounts are virtual and do not accept a mode suffix (use './proc' to bind a relative directory named 'proc')".into(),
                 ));
             }
             let second = decoded_path(parts[1]);
@@ -863,6 +879,11 @@ impl Mount {
                 s.push(":scratch");
                 s
             }
+            Mount::Proc { mount_point } => {
+                let mut s = percent_encode_os(mount_point.as_os_str());
+                s.push(":proc");
+                s
+            }
         }
     }
 }
@@ -1013,7 +1034,7 @@ impl Mount {
             Mount::Overlay { layers, .. } => layers
                 .iter()
                 .any(|l| matches!(l, OverlayLayer::Upper { .. })),
-            Mount::Empty { .. } | Mount::Absent { .. } => false,
+            Mount::Empty { .. } | Mount::Absent { .. } | Mount::Proc { .. } => false,
             Mount::Scratch { .. } => true,
         }
     }
@@ -1051,7 +1072,10 @@ impl Mount {
                 }
                 None
             }
-            Mount::Empty { .. } | Mount::Absent { .. } | Mount::Scratch { .. } => None,
+            Mount::Empty { .. }
+            | Mount::Absent { .. }
+            | Mount::Scratch { .. }
+            | Mount::Proc { .. } => None,
         }
     }
 }
@@ -1100,9 +1124,13 @@ impl VFS {
                     }]
                 }
                 Some(Mount::Overlay { layers, .. }) => layers.clone(),
-                Some(Mount::Empty { .. } | Mount::Absent { .. } | Mount::Scratch { .. }) | None => {
-                    Vec::new()
-                }
+                Some(
+                    Mount::Empty { .. }
+                    | Mount::Absent { .. }
+                    | Mount::Scratch { .. }
+                    | Mount::Proc { .. },
+                )
+                | None => Vec::new(),
             };
 
             // Add the new layer.
@@ -1203,26 +1231,8 @@ impl VFS {
     /// Check if a guest path is on a read-only mount or layer (cannot be
     /// written to).
     pub fn is_read_only(&self, guest_path: &Path, cwd: &Path) -> io::Result<bool> {
-        let abs_path = super::normalize_path(cwd.join(guest_path));
-        let Some(entry) = self.find_mount(&abs_path) else {
-            return Ok(false);
-        };
-        if !entry.has_writable_layer() {
-            return Ok(true);
-        }
-        // Mount has writable layers — resolve the specific path
-        // to determine if it shadows a writable layer.
-        match self.resolve(
-            &abs_path,
-            super::Intent::CheckWrite,
-            super::Links::Stop,
-            cwd,
-        ) {
-            Ok(_) => Ok(false),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
-            Err(e) if e.kind() == io::ErrorKind::ReadOnlyFilesystem => Ok(true),
-            Err(e) => Err(e),
-        }
+        self.view(super::VfsCaller::current())
+            .is_read_only(guest_path, cwd)
     }
 
     /// Check if a guest path IS an active, currently present mount point
@@ -1313,7 +1323,7 @@ impl VFS {
         if fs.mode() == mode {
             return Ok(());
         }
-        fs.set_mode(mode);
+        fs.set_mode(mode)?;
         self.clear_cache();
         Ok(())
     }

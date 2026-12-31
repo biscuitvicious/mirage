@@ -61,8 +61,7 @@ pub fn handle_rename(thread: &mut TracedThread, syscall: &mut CurrentSyscall) ->
     let cwd = thread.env.cwd();
     debug!(?old_guest, ?new_guest, flags, "Handling rename");
     match thread
-        .vfs
-        .lock()
+        .vfs_view()
         .rename_with_flags(&cwd, &old_guest, &new_guest, flags)
     {
         Ok((old_canon, new_canon)) => {

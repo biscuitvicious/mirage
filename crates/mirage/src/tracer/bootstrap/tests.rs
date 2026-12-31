@@ -1193,6 +1193,12 @@ fn test_expand_rootfs_mounts_and_temp_dir_lifecycle() {
         ]
     );
     assert_eq!(
+        mounts[1],
+        Mount::Proc {
+            mount_point: PathBuf::from("/proc"),
+        }
+    );
+    assert_eq!(
         mounts[2],
         Mount::Identity {
             mount_point: PathBuf::from("/sys"),

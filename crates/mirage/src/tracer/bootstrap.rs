@@ -998,7 +998,7 @@ pub(super) fn resolve_host_workdir(
 
 /// Expands a `--rootfs` root mount into the ordered mount stack:
 /// 1. `rootfs` (must be `Mount::Bind` or `Mount::Overlay` at `/`)
-/// 2. `/proc` (identity mount; switched to `Mount::Proc` in Step 2)
+/// 2. `/proc` (`Mount::Proc` pure virtual procfs)
 /// 3. `/sys:ro` (only when `sys_dir` exists on the host)
 /// 4. `/dev` (identity mount)
 /// 5. `Mount::Scratch` at `/tmp` (unless `user_mounts` already mounts `/tmp`)
@@ -1027,10 +1027,8 @@ pub(super) fn expand_rootfs_mounts(
 
     let mut mounts = Vec::with_capacity(5 + user_mounts.len());
     mounts.push(rootfs);
-    mounts.push(Mount::Identity {
+    mounts.push(Mount::Proc {
         mount_point: PathBuf::from("/proc"),
-        host: PathBuf::from("/proc"),
-        mode: None,
     });
     if sys_dir.is_dir() {
         mounts.push(Mount::Identity {
