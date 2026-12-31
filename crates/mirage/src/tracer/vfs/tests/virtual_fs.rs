@@ -73,10 +73,8 @@ impl Filesystem for MockVirtualFs {
     fn resolve(
         &self,
         _vfs: &VFS,
-        _guest_path: &Path,
-        _mount_point: &Path,
+        guest_path: &Path,
         sub_path: &Path,
-        original_path: &Path,
         op: Intent,
         _ctx: &mut ResolveContext,
     ) -> io::Result<ResolutionResult> {
@@ -101,7 +99,7 @@ impl Filesystem for MockVirtualFs {
             return Err(io::Error::from_raw_os_error(libc::EROFS));
         }
         Ok(ResolutionResult {
-            guest_path: original_path.to_path_buf(),
+            guest_path: guest_path.to_path_buf(),
             backing: HostBacking::Virtual(entry),
             suppress_syscall: true,
             is_mount_transformed: true,
@@ -535,10 +533,8 @@ impl Filesystem for MockPresenceFs {
     fn resolve(
         &self,
         _vfs: &VFS,
-        _guest_path: &Path,
-        _mount_point: &Path,
+        guest_path: &Path,
         _sub_path: &Path,
-        original_path: &Path,
         _op: Intent,
         _ctx: &mut ResolveContext,
     ) -> io::Result<ResolutionResult> {
@@ -546,7 +542,7 @@ impl Filesystem for MockPresenceFs {
             return Err(io::Error::from_raw_os_error(libc::ENOENT));
         }
         Ok(ResolutionResult {
-            guest_path: original_path.to_path_buf(),
+            guest_path: guest_path.to_path_buf(),
             backing: HostBacking::Virtual(VirtualEntry::dir(false)),
             suppress_syscall: true,
             is_mount_transformed: true,

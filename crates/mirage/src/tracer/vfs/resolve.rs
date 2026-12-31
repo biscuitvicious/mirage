@@ -468,7 +468,7 @@ impl VFS {
 
             if comp == "." {
                 if is_last {
-                    let mut res = self.resolve_prefix(&cur, &cur, op, ctx)?;
+                    let mut res = self.resolve_prefix(&cur, op, ctx)?;
                     res.mutations = std::mem::take(&mut ctx.mutations);
                     res.post_mutations = std::mem::take(&mut ctx.post_mutations);
                     return Ok(res);
@@ -493,7 +493,7 @@ impl VFS {
                     return Err(io::Error::from_raw_os_error(libc::EXDEV));
                 }
                 if is_last {
-                    let mut res = self.resolve_prefix(&cur, &cur, op, ctx)?;
+                    let mut res = self.resolve_prefix(&cur, op, ctx)?;
                     res.mutations = std::mem::take(&mut ctx.mutations);
                     res.post_mutations = std::mem::take(&mut ctx.post_mutations);
                     return Ok(res);
@@ -523,7 +523,7 @@ impl VFS {
                 Intent::Read
             };
 
-            let mut res = self.resolve_prefix(&cur, &cur, first_op, ctx);
+            let mut res = self.resolve_prefix(&cur, first_op, ctx);
             let mut cached_file_type = res.as_ref().ok().and_then(|r| r.file_type);
 
             if is_last && effective_symlinks == Links::Follow && op != Intent::Read {
@@ -547,7 +547,7 @@ impl VFS {
                 };
                 if needs_upgrade {
                     cached_file_type = None;
-                    res = self.resolve_prefix(&cur, &cur, op, ctx);
+                    res = self.resolve_prefix(&cur, op, ctx);
                 }
             }
 
@@ -751,7 +751,7 @@ impl VFS {
             res.post_mutations = std::mem::take(&mut ctx.post_mutations);
             Ok(res)
         } else {
-            let mut res = self.resolve_prefix(&cur, &cur, op, ctx)?;
+            let mut res = self.resolve_prefix(&cur, op, ctx)?;
             res.mutations = std::mem::take(&mut ctx.mutations);
             res.post_mutations = std::mem::take(&mut ctx.post_mutations);
             Ok(res)
@@ -795,7 +795,7 @@ impl VFS {
 
             if comp == "." {
                 if is_last {
-                    return self.resolve_prefix(&cur, &cur, op, ctx);
+                    return self.resolve_prefix(&cur, op, ctx);
                 }
                 continue;
             }
@@ -805,7 +805,7 @@ impl VFS {
                     cur.pop();
                 }
                 if is_last {
-                    return self.resolve_prefix(&cur, &cur, op, ctx);
+                    return self.resolve_prefix(&cur, op, ctx);
                 }
                 continue;
             }
@@ -830,7 +830,7 @@ impl VFS {
                 Intent::Read
             };
 
-            let mut res = self.resolve_prefix(&cur, &cur, first_op, ctx);
+            let mut res = self.resolve_prefix(&cur, first_op, ctx);
 
             // If we used Read but needed Write/Delete/etc, check if we need to upgrade.
             let mut cached_file_type: Option<fs::FileType> =
@@ -857,7 +857,7 @@ impl VFS {
 
                 if needs_upgrade {
                     cached_file_type = None;
-                    res = self.resolve_prefix(&cur, &cur, op, ctx);
+                    res = self.resolve_prefix(&cur, op, ctx);
                 }
             }
 
@@ -1027,21 +1027,20 @@ impl VFS {
         }
 
         // Final resolution (e.g. `/`, `.`, or symlink resolving to `/`).
-        self.resolve_prefix(&cur, &cur, op, ctx)
+        self.resolve_prefix(&cur, op, ctx)
     }
 
     /// Internal helper to resolve a path prefix without symlink following
     fn resolve_prefix(
         &self,
         guest_path: &Path,
-        original_path: &Path,
         op: Intent,
         ctx: &mut ResolveContext,
     ) -> io::Result<ResolutionResult> {
         let res = if let Some(entry) = self.find_mount(guest_path) {
             let prefix = entry.mount_point();
             let sub_path = guest_path.strip_prefix(prefix).unwrap();
-            entry.resolve(self, guest_path, prefix, sub_path, original_path, op, ctx)
+            entry.resolve(self, guest_path, sub_path, op, ctx)
         } else if self.is_ancestor_of_mount(guest_path) {
             if op == Intent::Read {
                 let host_path = guest_path.to_path_buf();
@@ -1049,7 +1048,7 @@ impl VFS {
                     return Ok(ResolutionResult {
                         mutations: Vec::new(),
                         post_mutations: Vec::new(),
-                        guest_path: original_path.to_path_buf(),
+                        guest_path: guest_path.to_path_buf(),
                         backing: HostBacking::Host(host_path),
                         suppress_syscall: false,
                         is_mount_transformed: true,
@@ -1059,7 +1058,7 @@ impl VFS {
                 return Ok(ResolutionResult {
                     mutations: Vec::new(),
                     post_mutations: Vec::new(),
-                    guest_path: original_path.to_path_buf(),
+                    guest_path: guest_path.to_path_buf(),
                     backing: HostBacking::Virtual(VirtualEntry {
                         kind: VirtualKind::Dir,
                         mode: if self.has_writable_mount_below(guest_path) {
@@ -1092,7 +1091,7 @@ impl VFS {
             Ok(ResolutionResult {
                 mutations: Vec::new(),
                 post_mutations: Vec::new(),
-                guest_path: original_path.to_path_buf(),
+                guest_path: guest_path.to_path_buf(),
                 backing: HostBacking::Host(guest_path.to_path_buf()),
                 suppress_syscall: false,
                 is_mount_transformed: false,

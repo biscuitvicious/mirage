@@ -3,7 +3,6 @@ mod filesystem;
 mod masking;
 pub mod mount;
 pub mod ops;
-mod procfs;
 pub mod readdir;
 pub mod resolve;
 mod view;

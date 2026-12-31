@@ -21,16 +21,16 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
-use super::{
+use super::super::{
     DirEntry, HostBacking, Intent, ResolutionResult, VFS, VirtualEntry, VirtualKind, VirtualStat,
-    filesystem::{Filesystem, VirtualOpenContext, resolve_simple},
     mount::{AccessMode, Mount},
     resolve::ResolveContext,
 };
+use super::{Filesystem, VirtualOpenContext, resolve_simple};
 
 /// A purely virtual `/proc` mount (`Mount::Proc`, `-m /proc:proc`).
 #[derive(Clone, Debug)]
-pub(super) struct ProcFilesystem {
+pub(in crate::tracer::vfs) struct ProcFilesystem {
     /// Immutable `Mount::Proc` origin.
     origin: Mount,
     /// Host `/proc` path used for safe read-only passthrough and PID checks.
@@ -415,9 +415,7 @@ impl Filesystem for ProcFilesystem {
         &self,
         vfs: &VFS,
         guest_path: &Path,
-        mount_point: &Path,
         sub_path: &Path,
-        original_path: &Path,
         op: Intent,
         ctx: &mut ResolveContext,
     ) -> io::Result<ResolutionResult> {
@@ -471,9 +469,8 @@ impl Filesystem for ProcFilesystem {
             ProcNode::ProcFdPassthrough => resolve_simple(
                 vfs,
                 &self.host_proc,
-                mount_point,
-                sub_path,
-                original_path,
+                self.mount_point(),
+                guest_path,
                 op,
                 true,
                 ctx,
@@ -481,9 +478,8 @@ impl Filesystem for ProcFilesystem {
             ProcNode::HostPassthrough => resolve_simple(
                 vfs,
                 &self.host_proc,
-                mount_point,
-                sub_path,
-                original_path,
+                self.mount_point(),
+                guest_path,
                 op,
                 false,
                 ctx,
@@ -588,7 +584,7 @@ impl Filesystem for ProcFilesystem {
         &self,
         _vfs: &VFS,
         sub_path: &Path,
-        caller: super::VfsCaller,
+        caller: super::super::VfsCaller,
     ) -> Option<OsString> {
         match classify_proc_subpath(sub_path) {
             ProcNode::MountsLink => Some(OsString::from("self/mounts")),

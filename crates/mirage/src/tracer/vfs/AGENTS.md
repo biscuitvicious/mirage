@@ -8,8 +8,16 @@
 vfs.rs                 # VFS struct entrypoint, FsOp, VfsMutation, ResolutionResult
 vfs/
 ├── mount.rs           # Mount enum (Identity, Bind, Shadow, Overlay, Empty, Absent), AnchoredPath, MountStack, OverlayLayer, AccessMode, ResolvedLayer
-├── filesystem.rs      # Filesystem trait, VirtualOpenContext, concrete backends (IdentityFilesystem, BindFilesystem, OverlayFilesystem, EmptyFilesystem, AbsentFilesystem)
-├── procfs.rs          # Pure virtual ProcFilesystem (Mount::Proc, -m /proc:proc)
+├── filesystem.rs      # Filesystem trait, VirtualOpenContext, Mount::into_filesystem, shared helpers (resolve_simple, handle_virtual_ancestor)
+├── filesystem/        # Concrete Filesystem backends (one file per backend)
+│   ├── absent.rs      # AbsentFilesystem (Mount::Absent, -m /path:absent)
+│   ├── bind.rs        # BindFilesystem (Mount::Bind, Mount::Shadow, Mount::Scratch)
+│   ├── empty.rs       # EmptyFilesystem (Mount::Empty, -m /path:empty)
+│   ├── identity.rs    # IdentityFilesystem (Mount::Identity)
+│   ├── overlay.rs     # OverlayFilesystem + ResolvedOverlayLayer + resolve_layer_stack
+│   ├── proc.rs        # Pure virtual ProcFilesystem (Mount::Proc, -m /proc:proc)
+│   ├── scratch.rs     # ScratchFilesystem (Mount::Scratch, ephemeral RW dir)
+│   └── shadow.rs      # ShadowFilesystem (Mount::Shadow, dynamic presence)
 ├── resolve.rs         # Path resolution logic, symlink traversal, lower/upper layer matching
 ├── view.rs            # VfsView<G> and VfsCaller scoped per-call wrapper over VFS
 ├── masking.rs         # ⚠️ Bootstrap-only backwards host→guest mapping ("here be dragons" — see module docs)
@@ -41,12 +49,14 @@ vfs/
 | `AccessMode` | `mount.rs` | Explicit read/write permissions (`ReadOnly`, `ReadWrite`). Stored as `Option<AccessMode>` in `Mount` (`None` = default `ReadWrite`). |
 | `ResolvedLayer` | `mount.rs` | Zero-copy view of a single resolved layer (guest prefix, host prefix, mode, work dir, anchors). |
 | `Filesystem` | `filesystem.rs` | Trait for mountable filesystem backends. Exposes `mount_point`, `origin`, `has_writable_layer`, `resolve`, `to_os_string`, `prepare`, semantic layer queries (`has_merged_layers`, `is_lower_layer_host`, `needs_virtual_rmdir`), presence/root-unlink hooks (`is_present`, `has_dynamic_presence`, `allows_root_unlink`), plus optional virtual emulation hooks (`virtual_stat`, `virtual_readdir`, `virtual_readlink`, `virtual_open_content`, all defaulting to `None`). |
-| `IdentityFilesystem` | `filesystem.rs` | Wraps a `Mount::Identity` origin. Host path == guest path. |
-| `BindFilesystem` | `filesystem.rs` | Wraps a `Mount::Bind`, `Mount::Shadow`, or `Mount::Scratch` origin. Maps guest prefix to a different host prefix; `shadow: true` anchors on the parent dir, enables dynamic `is_present()` and `allows_root_unlink()`, and returns `ENOENT` while the host target is absent; `Mount::Scratch` (`-m /path:scratch`) lazily allocates an always-RW ephemeral `Arc<TempDir>` (`mirage-scratch-*` in `$TMPDIR`) in `prepare()` and deletes it when the last `VFS` clone drops. |
-| `OverlayFilesystem` | `filesystem.rs` | Wraps a `Mount::Overlay` origin. Multi-layer CoW stack using `OverlayLayerKind` natively. |
-| `EmptyFilesystem` | `filesystem.rs` | Wraps a `Mount::Empty` origin (`-m /path:empty`). Purely virtual read-only empty directory with zero host backing dir (`HostBacking::Virtual`). |
-| `AbsentFilesystem` | `filesystem.rs` | Wraps a `Mount::Absent` origin (`-m /path:absent`, including `/:absent` root detachment). Always `is_present() == false`; returns `ENOENT` unless a present descendant activates it as a read-only virtual ancestor directory, and `EROFS` on exact-root create. |
-| `ProcFilesystem` | `procfs.rs` | Wraps a `Mount::Proc` origin (`-m /proc:proc`). Purely virtual read-only `/proc` synthesizing `/proc/mounts`, `/proc/*/mountinfo` (from live `MountStack::active_filesystems()` skipping `!is_present()`), `/proc/sys/kernel/{hostname,domainname}` (via `VirtualOpenContext`), and `/proc/{self,thread-self}` (via `VfsCaller` passed through `VfsView`); safe non-PID files pass through read-only and `/proc/<pid>/fd/<n>` forwards writable. Sets `ResolveContext::no_cache = true`. |
+| `IdentityFilesystem` | `filesystem/identity.rs` | Wraps a `Mount::Identity` origin. Host path == guest path. |
+| `BindFilesystem` | `filesystem/bind.rs` | Wraps a `Mount::Bind` origin. Maps guest prefix to a different host prefix. |
+| `ScratchFilesystem` | `filesystem/scratch.rs` | Wraps a `Mount::Scratch` origin (`-m /path:scratch`). Lazily allocates an ephemeral `Arc<TempDir>` (`mirage-scratch-*` in `$TMPDIR`) in `prepare()` and deletes it when the last `VFS` clone drops. |
+| `ShadowFilesystem` | `filesystem/shadow.rs` | Wraps a `Mount::Shadow` origin. Anchors on the parent dir, enables dynamic `is_present()` and `allows_root_unlink()`, and returns `ENOENT` while the host target is absent. |
+| `OverlayFilesystem` | `filesystem/overlay.rs` | Wraps a `Mount::Overlay` origin. Multi-layer CoW stack using `OverlayLayerKind` natively. |
+| `EmptyFilesystem` | `filesystem/empty.rs` | Wraps a `Mount::Empty` origin (`-m /path:empty`). Purely virtual read-only empty directory with zero host backing dir (`HostBacking::Virtual`). |
+| `AbsentFilesystem` | `filesystem/absent.rs` | Wraps a `Mount::Absent` origin (`-m /path:absent`, including `/:absent` root detachment). Always `is_present() == false`; returns `ENOENT` unless a present descendant activates it as a read-only virtual ancestor directory, and `EROFS` on exact-root create. |
+| `ProcFilesystem` | `filesystem/proc.rs` | Wraps a `Mount::Proc` origin (`-m /proc:proc`). Purely virtual read-only `/proc` synthesizing `/proc/mounts`, `/proc/*/mountinfo` (from live `MountStack::active_filesystems()` skipping `!is_present()`), `/proc/sys/kernel/{hostname,domainname}` (via `VirtualOpenContext`), and `/proc/{self,thread-self}` (via `VfsCaller` passed through `VfsView`); safe non-PID files pass through read-only and `/proc/<pid>/fd/<n>` forwards writable. Sets `ResolveContext::no_cache = true`. |
 | `ResolutionResult` | `vfs.rs` | Resolved backing (`backing: HostBacking` — `Host(PathBuf)` or `Virtual(VirtualEntry)`), planned mutations, and syscall suppression flags returned by `vfs.resolve()`. Provides `try_host_path`/`try_into_host_path` (`_or(errno)`) and `Option` accessors (`host_path`, `into_host_path`, `virtual_entry`, `is_virtual`). |
 | `HostBacking` | `vfs.rs` | Enum distinguishing concrete non-empty host paths (`Host(PathBuf)`) from purely logical entries with no host path (`Virtual(VirtualEntry)`). |
 | `VirtualEntry` / `VirtualKind` / `VirtualStat` | `vfs.rs` | Metadata describing a host-less virtual VFS entry (`Dir`, `File`, `Symlink { target }`, mode, writable flag, optional size/inode) and its synthesized `stat`/`statx` attributes (`resolve_virtual_stat`, `resolve_virtual_readlink`, `resolve_virtual_open_content` taking `VirtualOpenContext`). |
