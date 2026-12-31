@@ -2,7 +2,7 @@
 
 ## Roadmap & Status
 
-- [ ] **Step 1 (Experiment)** — [Validate `PTRACE_SETSIGINFO` and `siginfo_t` rewriting on Linux and Android](#step-1-experiment--validate-ptrace_setsiginfo-and-siginfo_t-rewriting-on-linux-and-android)
+- [x] **Step 1 (Experiment)** — [Validate `PTRACE_SETSIGINFO` and `siginfo_t` rewriting on Linux and Android](#step-1-experiment--validate-ptrace_setsiginfo-and-siginfo_t-rewriting-on-linux-and-android) *(promoted → Step 3)*
 - [ ] **Step 2 (Action)** — [Add `--init` mode, mode-aware seccomp filter, `PidMap`, and basic PID getters](#step-2-action--add---init-mode-mode-aware-seccomp-filter-pidmap-and-basic-pid-getters)
 - [ ] **Step 3 (Action)** — [Virtualize `kill`/`tkill`/`tgkill` and `siginfo_t.si_pid` signal delivery](#step-3-action--virtualize-killtkilltgkill-and-siginfo_tsi_pid-signal-delivery)
 - [ ] **Step 4 (Action)** — [Bidirectional `wait4`/`waitid` translation and PID 1 orphan reparenting](#step-4-action--bidirectional-wait4waitid-translation-and-pid-1-orphan-reparenting)
@@ -71,6 +71,24 @@ Deliver an opt-in `--init` mode providing a coherent, all-or-nothing virtual PID
    - **Variant B (Suppress + re-queue via `rt_sigqueueinfo` / `pidfd_send_signal`):** Suppress the original signal and re-inject a forged `siginfo_t` from tracer or tracee context (only if Variant A fails on a specific kernel/signal class).
 4. **Probe:** Uncommitted minimal prototype in `hypervisor.rs` exercised by a small `SA_SIGINFO` probe test covering `kill`, `sigqueue`, `tgkill`, `SIGCHLD` (exit + stop), and out-of-tree host sender, run on host Linux and Android target (aarch64 device or x86_64 emulator).
 
+**Result (`Promote → Step 3 (Action)` — Variant A selected; Variant B unnecessary):**
+
+| Case | `si_code` | Host Linux (`x86_64`) | Android (`aarch64` device) | Notes |
+|------|-----------|-----------------------|------------------------------|-------|
+| `kill(self, SIGUSR1)` | `SI_USER` (`0`) | `Ok(())` → `si_pid=42` | `Ok(())` → `si_pid=42` | In-tree sender rewritten |
+| `rt_sigqueueinfo` (`sival_int=0x1234`) | `SI_QUEUE` (`-1`) | `Ok(())` → `si_pid=42`, `val=4660` | `Ok(())` → `si_pid=42`, `val=4660` | `si_value` preserved intact |
+| `tgkill(me, tid, SIGUSR1)` | `SI_TKILL` (`-6`) | `Ok(())` → `si_pid=42` | `Ok(())` → `si_pid=42` | In-tree sender rewritten |
+| Child `exit(7)` | `CLD_EXITED` (`1`) | `Ok(())` → `si_pid=99`, `status=7` | `Ok(())` → `si_pid=99`, `status=7` | `si_status` preserved |
+| Child `SIGSTOP` / `SIGCONT` | `CLD_STOPPED` (`5`) / `CLD_CONTINUED` (`6`) | `Ok(())` → `(99, 99)` | `Ok(())` → `(99, 99)` | Rewritten cleanly (also `CLD_KILLED=2` observed on cleanup) |
+| Out-of-tree host `kill(guest, SIGUSR2)` | `SI_USER` (`0`) | `Ok(())` → `si_pid=0` | `Ok(())` → `si_pid=0` | Cross-namespace sender zeroed |
+| Pipe `SIGIO` (`F_SETOWN` + `O_ASYNC`) | `SI_KERNEL` (`128`) | `Ok(())` (passthrough, `si_pid_raw=0`) | `Ok(())` (passthrough, `si_pid_raw=0`) | **Not PID-bearing** — never rewrite offset 16 |
+
+- **Invariants learned:**
+  - `PTRACE_GETSIGINFO` (`0x4202`) + `PTRACE_SETSIGINFO` (`0x4203`) work identically on glibc `x86_64` (`u32` request) and Android bionic `aarch64` (`i32` request) with zero SELinux/seccomp blocking.
+  - On 64-bit Linux (`x86_64` and `aarch64`), `si_pid` sits at byte offset `16` of `libc::siginfo_t` for `_kill`, `_rt`, and `_sigchld` (`debug_assert_eq!` verified against `info.si_pid()`).
+  - Restrict rewriting to the explicit PID-bearing `si_code` allowlist: `SI_USER` (`0`), `SI_QUEUE` (`-1`), `SI_TKILL` (`-6`), and for `SIGCHLD`: `CLD_EXITED` (`1`), `CLD_KILLED` (`2`), `CLD_DUMPED` (`3`), `CLD_STOPPED` (`5`), `CLD_CONTINUED` (`6`). Never rewrite `SI_KERNEL` (`128`) or `POLL_*` (`SIGIO` uses `_sigpoll.si_band` at offset 16, not `si_pid`).
+  - Note: Android `SIGRTMIN` is a function (`libc::SIGRTMIN()`), returning `42` on the tested device vs `34` on Linux `x86_64`.
+
 ---
 
 ### Step 2 (Action) — Add `--init` mode, mode-aware seccomp filter, `PidMap`, and basic PID getters
@@ -117,7 +135,7 @@ Ensure every signal sent *or* received within an `--init` guest tree uses guest 
 - `crates/mirage/src/tracer/hypervisor.rs`: apply the winning signal-delivery rewriting mechanism from **Step 1** on signal-delivery stops when `init_mode == true`:
   - Map `si_pid` through `PidMap::host_to_guest`.
   - If sender is outside the guest tree, rewrite `si_pid = 0`.
-  - Preserve `si_pid` rewriting for `SIGCHLD` (`CLD_EXITED`, `CLD_KILLED`, `CLD_DUMPED`, `CLD_STOPPED`, `CLD_CONTINUED`) and `SIGIO`.
+  - Preserve `si_pid` rewriting strictly for the validated PID-bearing `si_code` allowlist from Step 1: `SI_USER`, `SI_QUEUE`, `SI_TKILL`, and `SIGCHLD` (`CLD_EXITED`, `CLD_KILLED`, `CLD_DUMPED`, `CLD_STOPPED`, `CLD_CONTINUED`). Leave `SI_KERNEL` and `POLL_*` (`SIGIO`) untouched (offset 16 holds `_sigpoll.si_band`, not `si_pid`).
 
 **Safety invariant:**
 - A guest in `--init` mode must **never** be able to pass a raw `-1` or negative guest PGID through to the host `kill(2)` syscall.
