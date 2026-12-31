@@ -66,7 +66,7 @@ The crate ships as both a library and a binary (`src/lib.rs` re-exports the modu
 - **Data injection**: Never inject strings/data onto the tracee's stack (`sp - 1024`); use `TracerScratchArea` (remote `mmap`-backed scratch memory).
 - **Syscall suppression**: To block or mock a syscall (e.g., `setuid`), use `syscall.suppress()` — it rewrites the syscall number to `-1` (`Sysnr::suppressed`) and injects the specified return value during the exit stop.
 - `PTRACE_LISTEN` must never be called with tracked signals (guard in `resume()`).
-- `ESRCH` on resume → silently ignore (process already exited).
+- `ESRCH` on ptrace handling/resume → keep the thread tracked in `self.threads` (a concurrent `exit_group` `SIGKILL` can race it into `PTRACE_EVENT_EXIT` before `exit_files()`); let `wait_next()`'s `WNOHANG` sweep resume/reap it or prune it once `waitpid` returns `ECHILD`.
 
 ## API Contract: String-Like Parameters
 

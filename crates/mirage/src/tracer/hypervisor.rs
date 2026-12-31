@@ -244,6 +244,28 @@ fn is_thread_execing(thread: &TracedThread) -> bool {
         .is_some_and(|s| matches!(s.nr, execve | execveat))
 }
 
+/// Returns `true` if `err` or any cause in its chain is the given `errno`
+/// (either as a `nix::errno::Errno` or an `std::io::Error` raw OS error).
+fn error_has_errno(err: &anyhow::Error, target: nix::errno::Errno) -> bool {
+    err.chain().any(|cause| {
+        cause.downcast_ref::<nix::Error>() == Some(&target)
+            || cause
+                .downcast_ref::<io::Error>()
+                .and_then(io::Error::raw_os_error)
+                == Some(target as i32)
+    })
+}
+
+/// Returns `true` when a thread must remain in `self.threads` after a ptrace
+/// resume attempt. `ESRCH` does **not** guarantee the thread has exited: a
+/// sibling's `exit_group` can wake it with `SIGKILL` and race it into
+/// `PTRACE_EVENT_EXIT` before `exit_files()` runs. Keeping it tracked lets
+/// `wait_next()`'s `WNOHANG` sweep either resume `PTRACE_EVENT_EXIT`, reap its
+/// exit, or prune it once `waitpid(..., WNOHANG | __WALL)` returns `ECHILD`.
+fn keep_tracked_after_ptrace(res: &nix::Result<()>) -> bool {
+    matches!(res, Ok(()) | Err(nix::errno::Errno::ESRCH))
+}
+
 fn classify_non_leader_echild(
     is_execing: bool,
     tgid_pid: Pid,
@@ -1191,36 +1213,34 @@ impl Hypervisor {
                         self.threads.insert(pid, thread);
                     }
                     Err(e) => {
-                        // If ESRCH, the process is already gone — clear any
-                        // pending scratch lock it held so siblings can proceed.
-                        if e.downcast_ref::<nix::Error>()
-                            .is_some_and(|err| *err == nix::Error::ESRCH)
-                        {
-                            let mut mm = thread.env.mm.lock();
-                            if mm.pending_scratch_area == Some(pid) {
-                                mm.pending_scratch_area = None;
-                            }
-                            debug!(?pid, "Resume failed with ESRCH. Process already gone.");
+                        let mut mm = thread.env.mm.lock();
+                        if mm.pending_scratch_area == Some(pid) {
+                            mm.pending_scratch_area = None;
+                        }
+                        drop(mm);
+                        if error_has_errno(&e, nix::errno::Errno::ESRCH) {
+                            // Keep tracked: a concurrent exit_group SIGKILL can
+                            // race the thread into PTRACE_EVENT_EXIT; waitpid
+                            // will resume/reap it or prune it on ECHILD.
+                            debug!(
+                                ?pid,
+                                "Resume failed with ESRCH; keeping thread tracked until waitpid confirms exit."
+                            );
+                            self.threads.insert(pid, thread);
                         } else {
                             error!(error = ?e, "Failed to resume process. Force-resuming with SIGKILL.");
-                            let mut mm = thread.env.mm.lock();
-                            if mm.pending_scratch_area == Some(pid) {
-                                mm.pending_scratch_area = None;
-                            }
-                            drop(mm);
                             // ptrace::cont delivers the signal AND resumes execution;
-                            // keep the thread tracked so waitpid reaps its exit status.
-                            match ptrace::cont(pid, SIGKILL) {
-                                Ok(_) => {
-                                    self.threads.insert(pid, thread);
-                                }
-                                Err(e) => {
-                                    warn!("Failed to deliver SIGKILL to {}: {}", pid, e);
-                                    if let Some(&root_idx) = self.root_index.get(&pid) {
-                                        self.roots[root_idx]
-                                            .exit_status
-                                            .get_or_insert(libc::SIGKILL as u32);
-                                    }
+                            // keep the thread tracked on Ok or ESRCH so waitpid
+                            // observes PTRACE_EVENT_EXIT / exit or prunes on ECHILD.
+                            let cont_res = ptrace::cont(pid, SIGKILL);
+                            if keep_tracked_after_ptrace(&cont_res) {
+                                self.threads.insert(pid, thread);
+                            } else if let Err(e) = cont_res {
+                                warn!("Failed to deliver SIGKILL to {}: {}", pid, e);
+                                if let Some(&root_idx) = self.root_index.get(&pid) {
+                                    self.roots[root_idx]
+                                        .exit_status
+                                        .get_or_insert(libc::SIGKILL as u32);
                                 }
                             }
                         }
@@ -1249,21 +1269,25 @@ impl Hypervisor {
                 // CRITICAL: The process is currently ptrace-stopped. A SIGKILL
                 // won't be delivered until we resume it. We MUST resume first,
                 // otherwise the process hangs forever as a zombie.
-                let is_eio = e
-                    .downcast_ref::<nix::Error>()
-                    .is_some_and(|err| *err == nix::Error::EIO);
+                let is_eio_or_esrch = error_has_errno(&e, nix::errno::Errno::EIO)
+                    || error_has_errno(&e, nix::errno::Errno::ESRCH);
 
-                if is_eio {
-                    // EIO means the process is likely exiting or gone.
-                    // Try to resume; if it succeeds, re-insert so it is not orphaned.
-                    debug!(?pid, "EIO during wait status handling. Attempting resume.");
-                    match ptrace::syscall(pid, None) {
-                        Ok(_) => {
-                            self.threads.insert(pid, thread);
-                        }
-                        Err(_) => {
-                            debug!(?pid, "Resume after EIO failed. Process is gone.");
-                        }
+                if is_eio_or_esrch {
+                    // EIO/ESRCH during wait-status handling typically means the
+                    // thread is racing into exit (e.g. from a sibling's
+                    // exit_group). Attempt resume and keep it tracked on Ok or
+                    // ESRCH so waitpid observes PTRACE_EVENT_EXIT / exit or
+                    // prunes it on ECHILD.
+                    debug!(
+                        ?pid,
+                        error = ?e,
+                        "EIO/ESRCH during wait status handling. Attempting resume."
+                    );
+                    let resume_res = ptrace::syscall(pid, None);
+                    if keep_tracked_after_ptrace(&resume_res) {
+                        self.threads.insert(pid, thread);
+                    } else {
+                        debug!(?pid, error = ?resume_res, "Resume after EIO/ESRCH failed.");
                     }
                     self.release_ready_scratch_waiters()?;
                     return Ok(());
@@ -1287,15 +1311,13 @@ impl Hypervisor {
                 }
 
                 // Resume first so the pending SIGKILL is actually delivered, and
-                // re-insert into `self.threads` so the loop reaps its exit and
-                // records SIGKILL accurately instead of leaking a zombie.
-                let resumed = match ptrace::syscall(pid, None) {
-                    Ok(_) => true,
-                    Err(e) => {
-                        warn!("Failed to resume process {}: {}", pid, e);
-                        false
-                    }
-                };
+                // keep tracked on Ok or ESRCH so the loop reaps its exit /
+                // PTRACE_EVENT_EXIT or prunes it on ECHILD.
+                let resume_res = ptrace::syscall(pid, None);
+                let keep_tracked = keep_tracked_after_ptrace(&resume_res);
+                if let Err(e) = resume_res {
+                    warn!("Failed to resume process {}: {}", pid, e);
+                }
 
                 // Deliver SIGKILL to the entire process/thread group
                 let tgid = thread.tgid;
@@ -1304,7 +1326,7 @@ impl Hypervisor {
                     warn!("Failed to deliver SIGKILL to TGID {}: {}", tgid, e);
                 }
 
-                if resumed {
+                if keep_tracked {
                     self.threads.insert(pid, thread);
                 } else if let Some(&root_idx) = self.root_index.get(&tgid_pid) {
                     self.roots[root_idx]
@@ -1378,6 +1400,10 @@ impl Hypervisor {
                         Ok(ThreadAction::Resume)
                     }
                     libc::PTRACE_EVENT_EXIT => {
+                        // A thread woken from group-stop by SIGKILL enters
+                        // PTRACE_EVENT_EXIT outside group-stop; clear the flag
+                        // so resume() never calls PTRACE_LISTEN (which returns EIO).
+                        thread.work.in_group_stop = false;
                         debug!("Process exiting");
                         Ok(ThreadAction::Resume)
                     }

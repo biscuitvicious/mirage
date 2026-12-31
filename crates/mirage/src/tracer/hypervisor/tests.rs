@@ -552,3 +552,79 @@ fn test_wait_for_sigchld_or_backoff_wakes_immediately_and_falls_back() {
         start.elapsed()
     );
 }
+
+#[test]
+fn test_error_has_errno_matches_nix_wrapped_and_io_errors() {
+    use anyhow::anyhow;
+    use nix::errno::Errno;
+
+    let direct_nix = anyhow::Error::new(Errno::ESRCH);
+    assert!(error_has_errno(&direct_nix, Errno::ESRCH));
+    assert!(!error_has_errno(&direct_nix, Errno::EIO));
+
+    let wrapped_nix = direct_nix.context("ptrace failed");
+    assert!(error_has_errno(&wrapped_nix, Errno::ESRCH));
+    assert!(!error_has_errno(&wrapped_nix, Errno::EPERM));
+
+    let io_err = anyhow::Error::new(io::Error::from_raw_os_error(Errno::EIO as i32))
+        .context("syscall info failed");
+    assert!(error_has_errno(&io_err, Errno::EIO));
+    assert!(!error_has_errno(&io_err, Errno::ESRCH));
+
+    let plain = anyhow!("unrelated failure");
+    assert!(!error_has_errno(&plain, Errno::ESRCH));
+    assert!(!error_has_errno(&plain, Errno::EIO));
+}
+
+#[test]
+fn test_keep_tracked_after_ptrace_all_branches() {
+    use nix::errno::Errno;
+
+    assert!(keep_tracked_after_ptrace(&Ok(())));
+    assert!(keep_tracked_after_ptrace(&Err(Errno::ESRCH)));
+    assert!(!keep_tracked_after_ptrace(&Err(Errno::EPERM)));
+    assert!(!keep_tracked_after_ptrace(&Err(Errno::EINVAL)));
+}
+
+#[test]
+fn test_ptrace_event_exit_clears_group_stop_flag() {
+    use crate::tracee::thread::TraceeThread;
+    use nix::sys::signal::Signal;
+
+    let pid = Pid::from_raw(4242);
+    let vfs = Shared::new(VFS::default());
+    let stats = Shared::new(ProgramStats::default());
+    let id = IdentityConfig::from_host();
+
+    let mut thread = TracedThread::new(TraceeThread::new(pid), vfs.clone(), stats.clone(), &id);
+    thread.work.in_group_stop = true;
+
+    let mut root_index = HashMap::new();
+    root_index.insert(pid, 0);
+    let mut root_by_stats = HashMap::new();
+    root_by_stats.insert(stats.id(), 0);
+    let mut hyp = Hypervisor {
+        roots: vec![RootState {
+            vfs,
+            stats,
+            seccomp: true,
+            identity: id,
+            exit_status: None,
+        }],
+        root_index,
+        root_by_stats,
+        threads: HashMap::new(),
+        wake_read: None,
+        wake_tried: false,
+        ctrl_queue: None,
+        ctrl_wake: None,
+        ctrl_closed: true,
+        pipes: HashMap::new(),
+        scratch_held_threads: Vec::new(),
+    };
+
+    let status = WaitStatus::PtraceEvent(pid, Signal::SIGTRAP, libc::PTRACE_EVENT_EXIT);
+    let action = hyp.handle_wait_status(&mut thread, status).unwrap();
+    assert!(matches!(action, ThreadAction::Resume));
+    assert!(!thread.work.in_group_stop);
+}

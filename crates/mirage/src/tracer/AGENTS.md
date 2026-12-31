@@ -70,7 +70,7 @@ tracer/
 ## Critical Invariants
 
 1. `PTRACE_LISTEN` must never be called with tracked signals — guard exists in `resume()` (thread.rs).
-2. `ESRCH` from ptrace resume silently ignored — process already exited (race condition).
+2. `ESRCH` from ptrace handling/resume must keep the thread tracked in `self.threads` (a sibling's `exit_group` `SIGKILL` can race it into `PTRACE_EVENT_EXIT` before `exit_files()`); `wait_next()`'s `WNOHANG` sweep resumes `PTRACE_EVENT_EXIT`, reaps its exit, or prunes it once `waitpid` returns `ECHILD`. Also clear `in_group_stop` on `PTRACE_EVENT_EXIT` so `resume()` never calls `PTRACE_LISTEN` outside group-stop.
 3. Never operate on paths blindly — always resolve via VFS mount stack.
 4. Mount ordering matters: args processed sequentially. `-m /:/path` shadows everything before it.
 5. Both seccomp-on and seccomp-off modes attach via `PTRACE_SEIZE` (gating only `PTRACE_O_TRACESECCOMP` and the BPF filter on `seccomp`), so newly cloned children stop with `PTRACE_EVENT_STOP(SIGTRAP)` rather than `SIGSTOP`, and real guest `SIGSTOP`/`SIGTSTP`/`SIGTTIN`/`SIGTTOU`/`SIGCONT`/`SIGTRAP`/`SIGSYS` signals are delivered faithfully.

@@ -1,8 +1,8 @@
 use std::{fs, io};
 
 use crate::{GAUNTLET_ENV, gauntlet_lib_test, gauntlet_test};
-use gauntlet::{Result, *};
-use mirage::Stdio;
+use gauntlet::{ChildExt, Result, *};
+use mirage::{GuestResult, Stdio, register_guest_entrypoint};
 use rstest::rstest;
 use rstest_reuse::apply;
 
@@ -724,5 +724,52 @@ fn test_worker_thread_exit_preserves_main_thread_readdir_session(
             format!("got total={} unique={}", seen.len(), unique.len()),
         );
     })?;
+    Ok(())
+}
+
+fn busy_unjoined_workers_impl(_payload: ()) -> GuestResult<(), String> {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    let started = Arc::new(AtomicUsize::new(0));
+    for _ in 0..4 {
+        let started = started.clone();
+        std::thread::spawn(move || {
+            started.fetch_add(1, Ordering::Release);
+            loop {
+                unsafe {
+                    libc::access(c"/dev/null".as_ptr(), libc::F_OK);
+                }
+            }
+        });
+    }
+    while started.load(Ordering::Acquire) < 4 {
+        std::thread::yield_now();
+    }
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    Ok(())
+}
+
+/// Regression test for the `ESRCH` → `PTRACE_EVENT_EXIT` hypervisor deadlock:
+/// when the leader calls `exit_group(0)` while unjoined worker threads are
+/// actively hitting ptrace syscall stops, the hypervisor must keep any worker
+/// returning `ESRCH` tracked in `self.threads` until `waitpid` observes its
+/// `PTRACE_EVENT_EXIT`/exit or prunes it on `ECHILD` (otherwise `wait_next()`
+/// can fall into blocking `waitpid(leader, __WALL)` and deadlock permanently).
+#[apply(gauntlet_lib_test)]
+fn test_exit_group_while_busy_worker_threads_in_syscall_stops_never_hangs(
+    #[case] gauntlet: Gauntlet,
+) -> Result<()> {
+    for iter in 0..8 {
+        let mirage = gauntlet.mirage().stderr(Stdio::piped());
+        let entry = register_guest_entrypoint!(&mirage, busy_unjoined_workers_impl);
+        let mut task = entry.spawn(())?;
+        let _ = task.child.read_stderr_to_end();
+        let _: () = task
+            .join()
+            .map_err(|e| anyhow::anyhow!("iter {iter} failed: {e}"))?;
+    }
     Ok(())
 }
