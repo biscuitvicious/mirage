@@ -1334,7 +1334,6 @@ fn test_guest_buffer_efault_returns_errno_without_killing_guest(
         .with_gid(0);
     gauntlet_probe!(&gauntlet, |p| {
         let guard = p.guard_page();
-        let bad_ptr = guard.ptr();
 
         // 1. getdents64 with bad buffer returns EFAULT and leaves offset intact.
         let fd = unsafe {
@@ -1346,8 +1345,8 @@ fn test_guest_buffer_efault_returns_errno_without_killing_guest(
         if fd < 0 {
             return Err(format!("open failed: {}", p.last_errno()));
         }
-        p.expect_efault("getdents64", || unsafe {
-            libc::syscall(libc::SYS_getdents64, fd, bad_ptr, 1024usize)
+        p.expect_sys_efault("getdents64", unsafe {
+            sys::getdents64(fd, &guard, 1024usize)
         });
 
         let entries = p.read_dir_entries_fd(fd);
@@ -1363,98 +1362,69 @@ fn test_guest_buffer_efault_returns_errno_without_killing_guest(
 
         // 2. statx on virtual ancestor dir with bad buffer (raw syscall so musl's fstatat
         //    wrapper doesn't SIGSEGV copying into bad_ptr).
-        p.expect_efault("statx(/virtual)", || unsafe {
-            libc::syscall(
-                libc::SYS_statx,
-                libc::AT_FDCWD,
-                c"/virtual".as_ptr(),
-                0i32,
-                0x07FFu32,
-                bad_ptr,
-            )
+        p.expect_sys_efault("statx(/virtual)", unsafe {
+            sys::statx(libc::AT_FDCWD, c"/virtual", 0i32, 0x07FFu32, &guard)
         });
 
         // 3. getresuid / getresgid with bad output pointer.
         let mut a: u32 = 0;
         let mut b: u32 = 0;
-        p.expect_efault("getresuid", || unsafe {
-            libc::syscall(libc::SYS_getresuid, &mut a, &mut b, bad_ptr)
+        p.expect_sys_efault("getresuid", unsafe {
+            sys::getresuid(&mut a, &mut b, &guard)
         });
-        p.expect_efault("getresgid", || unsafe {
-            libc::syscall(libc::SYS_getresgid, &mut a, &mut b, bad_ptr)
+        p.expect_sys_efault("getresgid", unsafe {
+            sys::getresgid(&mut a, &mut b, &guard)
         });
 
         // 4. prlimit64 (bad new_limit, bad old_limit) preserves existing limit.
-        let mut initial = [0u64; 2];
-        let rc = unsafe {
-            libc::syscall(
-                libc::SYS_prlimit64,
-                0i32,
-                libc::RLIMIT_NOFILE,
-                std::ptr::null::<u64>(),
-                initial.as_mut_ptr(),
-            )
+        let mut initial = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
         };
-        if rc != 0 {
-            return Err(format!("prlimit64 get failed: {}", p.last_errno()));
-        }
-        p.expect_efault("prlimit64(bad new)", || unsafe {
-            libc::syscall(
-                libc::SYS_prlimit64,
-                0i32,
-                libc::RLIMIT_NOFILE,
-                bad_ptr,
-                std::ptr::null_mut::<u64>(),
-            )
+        unsafe { sys::prlimit64(0i32, libc::RLIMIT_NOFILE, sys::NULL, &mut initial) }
+            .map_err(|e| format!("prlimit64 get failed: {e:?}"))?;
+        p.expect_sys_efault("prlimit64(bad new)", unsafe {
+            sys::prlimit64(0i32, libc::RLIMIT_NOFILE, guard.arg(), sys::NULL)
         });
-        let new_lim = [initial[0].saturating_sub(1), initial[1]];
-        p.expect_efault("prlimit64(bad old)", || unsafe {
-            libc::syscall(
-                libc::SYS_prlimit64,
-                0i32,
-                libc::RLIMIT_NOFILE,
-                new_lim.as_ptr(),
-                bad_ptr,
-            )
-        });
-        let mut after = [0u64; 2];
-        let rc = unsafe {
-            libc::syscall(
-                libc::SYS_prlimit64,
-                0i32,
-                libc::RLIMIT_NOFILE,
-                std::ptr::null::<u64>(),
-                after.as_mut_ptr(),
-            )
+        let new_lim = libc::rlimit {
+            rlim_cur: initial.rlim_cur.saturating_sub(1),
+            rlim_max: initial.rlim_max,
         };
+        p.expect_sys_efault("prlimit64(bad old)", unsafe {
+            sys::prlimit64(0i32, libc::RLIMIT_NOFILE, &new_lim, &guard)
+        });
+        let mut after = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        let res = unsafe { sys::prlimit64(0i32, libc::RLIMIT_NOFILE, sys::NULL, &mut after) };
         p.check(
             "prlimit64 unchanged after EFAULT",
-            rc == 0 && after == initial,
-            format!("initial={initial:?}, after={after:?}, rc={rc}"),
+            res == Ok(0)
+                && after.rlim_cur == initial.rlim_cur
+                && after.rlim_max == initial.rlim_max,
+            format!(
+                "initial=({}, {}), after=({}, {}), res={res:?}",
+                initial.rlim_cur, initial.rlim_max, after.rlim_cur, after.rlim_max
+            ),
         );
 
         #[cfg(target_arch = "x86_64")]
         {
-            p.expect_efault("getrlimit", || unsafe {
-                libc::syscall(libc::SYS_getrlimit, libc::RLIMIT_NOFILE, bad_ptr)
+            p.expect_sys_efault("getrlimit", unsafe {
+                sys::getrlimit(libc::RLIMIT_NOFILE, &guard)
             });
-            p.expect_efault("setrlimit", || unsafe {
-                libc::syscall(libc::SYS_setrlimit, libc::RLIMIT_NOFILE, bad_ptr)
+            p.expect_sys_efault("setrlimit", unsafe {
+                sys::setrlimit(libc::RLIMIT_NOFILE, guard.arg())
             });
         }
 
         // 5. setgroups / getgroups with bad pointers.
-        p.expect_efault("setgroups", || unsafe {
-            libc::syscall(libc::SYS_setgroups, 1usize, bad_ptr)
-        });
+        p.expect_sys_efault("setgroups", unsafe { sys::setgroups(1usize, guard.arg()) });
         let groups = [42u32];
-        let rc = unsafe { libc::syscall(libc::SYS_setgroups, 1usize, groups.as_ptr()) };
-        if rc != 0 {
-            return Err(format!("setgroups valid failed: {}", p.last_errno()));
-        }
-        p.expect_efault("getgroups", || unsafe {
-            libc::syscall(libc::SYS_getgroups, 1usize, bad_ptr)
-        });
+        unsafe { sys::setgroups(1usize, groups.as_ptr()) }
+            .map_err(|e| format!("setgroups valid failed: {e:?}"))?;
+        p.expect_sys_efault("getgroups", unsafe { sys::getgroups(1usize, &guard) });
     })?;
     Ok(())
 }
@@ -1480,58 +1450,33 @@ fn test_guest_efault_on_entry_syscalls_does_not_kill_guest(
         let guard = pages.guard_ptr().cast::<u8>();
 
         // 1. openat with unmapped path pointer.
-        p.expect_efault("openat(bad_path)", || unsafe {
-            libc::syscall(
-                libc::SYS_openat,
-                libc::AT_FDCWD,
-                guard,
-                libc::O_RDONLY,
-                0u32,
-            )
+        p.expect_sys_efault("openat(bad_path)", unsafe {
+            sys::openat(libc::AT_FDCWD, pages.guard_ptr(), libc::O_RDONLY, 0u32)
         });
 
         // 2. openat2 with unmapped open_how pointer.
-        let sys_openat2 = mirage::registry::generated::Sysnr::openat2.id() as libc::c_long;
-        p.expect_efault("openat2(bad_how)", || unsafe {
-            libc::syscall(
-                sys_openat2,
+        p.expect_sys_efault("openat2(bad_how)", unsafe {
+            sys::openat2(
                 libc::AT_FDCWD,
-                c"/ef_ovl/existing.txt".as_ptr(),
-                guard,
+                c"/ef_ovl/existing.txt",
+                guard.cast::<mirage::registry::ffi::open_how>(),
                 24usize,
             )
         });
 
         // 3. chdir with unmapped path pointer.
-        p.expect_efault("chdir(bad_path)", || unsafe {
-            libc::syscall(libc::SYS_chdir, guard)
-        });
+        p.expect_sys_efault("chdir(bad_path)", unsafe { sys::chdir(pages.guard_ptr()) });
 
         // 4. execve with unmapped path, unmapped argv, and unmapped envp.
-        p.expect_efault("execve(bad_path)", || unsafe {
-            libc::syscall(
-                libc::SYS_execve,
-                guard,
-                std::ptr::null::<*const libc::c_char>(),
-                std::ptr::null::<*const libc::c_char>(),
-            )
+        p.expect_sys_efault("execve(bad_path)", unsafe {
+            sys::execve(pages.guard_ptr(), sys::NULL, sys::NULL)
         });
-        p.expect_efault("execve(bad_argv)", || unsafe {
-            libc::syscall(
-                libc::SYS_execve,
-                c"/bin/true".as_ptr(),
-                guard,
-                std::ptr::null::<*const libc::c_char>(),
-            )
+        p.expect_sys_efault("execve(bad_argv)", unsafe {
+            sys::execve(c"/bin/true", guard, sys::NULL)
         });
         let argv_ok: [*const libc::c_char; 2] = [c"/bin/true".as_ptr(), std::ptr::null()];
-        p.expect_efault("execve(bad_envp)", || unsafe {
-            libc::syscall(
-                libc::SYS_execve,
-                c"/bin/true".as_ptr(),
-                argv_ok.as_ptr(),
-                guard,
-            )
+        p.expect_sys_efault("execve(bad_envp)", unsafe {
+            sys::execve(c"/bin/true", argv_ok.as_ptr(), guard)
         });
 
         // 5. AF_UNIX bind/connect partial-read page-straddling tests and addrlen bounds.
@@ -1564,16 +1509,11 @@ fn test_guest_efault_on_entry_syscalls_does_not_kill_guest(
         big_addr[0..2].copy_from_slice(&fam);
         let sock_p = b"/ef_ovl/oversize.sock";
         big_addr[2..2 + sock_p.len()].copy_from_slice(sock_p);
-        p.expect_errno("bind(negative addrlen)", Errno::EINVAL, || unsafe {
-            libc::syscall(
-                libc::SYS_bind,
-                sock,
-                big_addr.as_ptr(),
-                (-1i32) as libc::c_long,
-            )
+        p.expect_sys_err("bind(negative addrlen)", Errno::EINVAL, unsafe {
+            sys::bind(sock, big_addr.as_ptr(), -1i32)
         });
-        p.expect_errno("bind(addrlen > 110)", Errno::EINVAL, || unsafe {
-            libc::syscall(libc::SYS_bind, sock, big_addr.as_ptr(), 115 as libc::c_long)
+        p.expect_sys_err("bind(addrlen > 110)", Errno::EINVAL, unsafe {
+            sys::bind(sock, big_addr.as_ptr(), 115i32)
         });
 
         // bind on non-socket FD must fail with ENOTSOCK and NOT create upper/sub.

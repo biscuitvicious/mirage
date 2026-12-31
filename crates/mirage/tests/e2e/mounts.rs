@@ -984,12 +984,8 @@ fn test_empty_mount_pure_virtual_truth_table() -> Result<()> {
             }
             // fstatfs (ST_RDONLY)
             let mut sfs = mirage::registry::ffi::statfs::default();
-            let sys_fstatfs = mirage::registry::generated::Sysnr::fstatfs.id() as libc::c_long;
-            if unsafe { libc::syscall(sys_fstatfs, fd, &mut sfs) } != 0 {
-                probe.fail(format!(
-                    "fstatfs(empty_fd) failed: {}",
-                    std::io::Error::last_os_error()
-                ));
+            if let Err(e) = unsafe { sys::fstatfs(fd, &mut sfs) } {
+                probe.fail(format!("fstatfs(empty_fd) failed: {e:?}"));
             } else if (sfs.f_flags & 1) == 0 {
                 probe.fail(format!(
                     "fstatfs(empty_fd) missing ST_RDONLY: {:#x}",
@@ -2133,7 +2129,7 @@ done
         let tgid = unsafe { libc::getpid() };
         let handle = std::thread::spawn(
             move || -> std::result::Result<(String, String, i32), String> {
-                let tid = unsafe { libc::syscall(libc::SYS_gettid) } as i32;
+                let tid = unsafe { sys::gettid() }.map_err(|e| e.to_string())? as i32;
                 let self_link = std::fs::read_link("/proc/self")
                     .map_err(|e| e.to_string())?
                     .to_string_lossy()
@@ -2175,12 +2171,11 @@ done
             ));
         }
         let mut tiny = [0u8; 8];
-        let rc = unsafe { libc::syscall(libc::SYS_getdents64, fd, tiny.as_mut_ptr(), tiny.len()) };
-        let errno = std::io::Error::last_os_error().raw_os_error();
+        let res = unsafe { sys::getdents64(fd, &mut tiny, 8) };
         unsafe { libc::close(fd) };
-        if rc != -1 || errno != Some(libc::EINVAL) {
+        if res != Err(nix::errno::Errno::EINVAL) {
             return Err(format!(
-                "expected getdents64(/proc, 8) == -1/EINVAL, got rc={rc} errno={errno:?}"
+                "expected getdents64(/proc, 8) == Err(EINVAL), got {res:?}"
             ));
         }
     })?;

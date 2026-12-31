@@ -259,10 +259,9 @@ fn test_clone3_thread_shares_fd_and_cwd_and_close_range_unshare(
     );
     gauntlet_probe!(&gauntlet, |p| {
         // 1. clone3 with unmapped cl_args pointer must return EFAULT (not kill guest).
-        let sys_clone3 = mirage::registry::generated::Sysnr::clone3.id() as libc::c_long;
         let guard = p.guard_page();
-        p.expect_efault("clone3(PROT_NONE, 88)", || unsafe {
-            libc::syscall(sys_clone3, guard.ptr(), 88usize)
+        p.expect_sys_efault("clone3(PROT_NONE, 88)", unsafe {
+            sys::clone3(guard.arg(), 88usize)
         });
         drop(guard);
 
@@ -304,24 +303,11 @@ fn test_clone3_thread_shares_fd_and_cwd_and_close_range_unshare(
 
         // 3. Worker calls close_range(shared_fd, shared_fd, CLOSE_RANGE_UNSHARE); main thread's
         //    tracked fd_paths entry for shared_fd must remain intact.
-        let sys_close_range = mirage::registry::generated::Sysnr::close_range.id() as libc::c_long;
         const CLOSE_RANGE_UNSHARE: u32 = 1 << 1;
         let unshare_res: std::result::Result<(), String> = std::thread::spawn(move || {
-            let rc = unsafe {
-                libc::syscall(
-                    sys_close_range,
-                    shared_fd as u32,
-                    shared_fd as u32,
-                    CLOSE_RANGE_UNSHARE,
-                )
-            };
-            if rc != 0 {
-                return Err(format!(
-                    "worker close_range(CLOSE_RANGE_UNSHARE) failed: {}",
-                    io::Error::last_os_error()
-                ));
-            }
-            Ok(())
+            unsafe { sys::close_range(shared_fd, shared_fd, CLOSE_RANGE_UNSHARE) }
+                .map(|_| ())
+                .map_err(|e| format!("worker close_range(CLOSE_RANGE_UNSHARE) failed: {e:?}"))
         })
         .join()
         .map_err(|_| "unshare worker panicked".to_string())?;
@@ -496,7 +482,7 @@ fn test_exit_group_child_does_not_clobber_root_status_and_masks_8bit(
     // 2. Root calls exit_group(300) -> 300 & 0xff == 44.
     let mirage2 = gauntlet.mirage();
     let task2 = gauntlet_spawn_probe!(mirage2, |_p| {
-        unsafe { libc::syscall(libc::SYS_exit_group, 300i32) };
+        let _ = unsafe { sys::exit_group(300i32) };
     })?;
     let status2 = task2.child.wait()?;
     assert_eq!(
@@ -690,12 +676,9 @@ fn test_worker_thread_exit_preserves_main_thread_readdir_session(
         let mut buf = [0u8; 128];
 
         let mut read_chunk = || -> std::result::Result<usize, String> {
-            let n =
-                unsafe { libc::syscall(libc::SYS_getdents64, dir_fd, buf.as_mut_ptr(), buf.len()) };
-            if n < 0 {
-                return Err(format!("getdents64 failed: {}", io::Error::last_os_error()));
-            }
-            let n = n as usize;
+            let len = buf.len();
+            let n = unsafe { sys::getdents64(dir_fd, &mut buf, len) }
+                .map_err(|e| format!("getdents64 failed: {e:?}"))? as usize;
             let mut pos = 0;
             while pos < n {
                 let hdr = mirage::registry::ffi::dirent64_header::from_bytes(&buf[pos..]).unwrap();

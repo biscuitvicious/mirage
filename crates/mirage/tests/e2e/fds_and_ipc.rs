@@ -226,11 +226,10 @@ fn test_dup2_dup3_overwrite_cleans_up_readdir_and_synthetic_fd(
                 ));
             }
             let _ = p.read_dir_entries_fd(dir_fd)?;
-            let rc = unsafe { libc::syscall(libc::SYS_dup3, file_fd, dir_fd, libc::O_CLOEXEC) };
-            if rc != dir_fd as libc::c_long {
+            let res = unsafe { sys::dup3(file_fd, dir_fd, libc::O_CLOEXEC) };
+            if res != Ok(dir_fd as i64) {
                 return Err(format!(
-                    "scenario 2 dup3({file_fd}, {dir_fd}, O_CLOEXEC) returned {rc}: {}",
-                    io::Error::last_os_error()
+                    "scenario 2 dup3({file_fd}, {dir_fd}, O_CLOEXEC) returned {res:?}"
                 ));
             }
             let end = unsafe { libc::lseek(dir_fd, 0, libc::SEEK_END) };
@@ -387,21 +386,14 @@ fn test_dup2_dup3_overwrite_cleans_up_readdir_and_synthetic_fd(
                     io::Error::last_os_error()
                 ));
             }
-            let same_rc = unsafe { libc::syscall(libc::SYS_dup3, synth_src, synth_src, 0) };
-            let same_err = io::Error::last_os_error().raw_os_error().unwrap_or(0);
-            if same_rc != -1 || same_err != libc::EINVAL {
-                p.fail(format!(
-                    "scenario 5 dup3(synth, synth, 0) expected (-1, EINVAL), got ({same_rc}, {same_err})"
-                ));
-            }
-            let flags_rc =
-                unsafe { libc::syscall(libc::SYS_dup3, synth_src, synth_bad_target, 0x1234) };
-            let flags_err = io::Error::last_os_error().raw_os_error().unwrap_or(0);
-            if flags_rc != -1 || flags_err != libc::EINVAL {
-                p.fail(format!(
-                    "scenario 5 dup3(synth, {synth_bad_target}, 0x1234) expected (-1, EINVAL), got ({flags_rc}, {flags_err})"
-                ));
-            }
+            p.expect_sys_err("scenario 5 dup3(synth, synth, 0)", Errno::EINVAL, unsafe {
+                sys::dup3(synth_src, synth_src, 0)
+            });
+            p.expect_sys_err(
+                &format!("scenario 5 dup3(synth, {synth_bad_target}, 0x1234)"),
+                Errno::EINVAL,
+                unsafe { sys::dup3(synth_src, synth_bad_target, 0x1234) },
+            );
 
             let fd_d = unsafe {
                 libc::open(
@@ -697,20 +689,12 @@ fn test_af_unix_bind_connect_and_watchers(#[case] gauntlet: Gauntlet) -> Result<
                 unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
             // Raw syscalls bypass Android's `libnetd_client.so` wrapper, which
             // dereferences `bad_ptr` in userspace and SIGSEGVs on `PROT_NONE`.
-            let brc = unsafe { libc::syscall(libc::SYS_bind, bad_s, bad_ptr, 110) };
-            let berr = if brc < 0 { p.last_errno() } else { 0 };
-            if (brc, berr) != (-1, libc::EFAULT) {
-                p.fail(format!(
-                    "s4 bind(bad_ptr): expected (-1, EFAULT), got ({brc}, {berr})"
-                ));
-            }
-            let crc = unsafe { libc::syscall(libc::SYS_connect, bad_s, bad_ptr, 110) };
-            let cerr = if crc < 0 { p.last_errno() } else { 0 };
-            if (crc, cerr) != (-1, libc::EFAULT) {
-                p.fail(format!(
-                    "s4 connect(bad_ptr): expected (-1, EFAULT), got ({crc}, {cerr})"
-                ));
-            }
+            p.expect_sys_efault("s4 bind(bad_ptr)", unsafe {
+                sys::bind(bad_s, bad_ptr, 110)
+            });
+            p.expect_sys_efault("s4 connect(bad_ptr)", unsafe {
+                sys::connect(bad_s, bad_ptr, 110)
+            });
             unsafe { libc::close(bad_s) };
         }
 
@@ -796,71 +780,40 @@ fn test_af_unix_bind_connect_and_watchers(#[case] gauntlet: Gauntlet) -> Result<
             const FAN_MARK_ONLYDIR: u32 = 0x0000_0008;
             const FAN_CREATE: u64 = 0x0000_0100;
 
-            let sys_fanotify_init =
-                mirage::registry::generated::Sysnr::fanotify_init.id() as libc::c_long;
-            let sys_fanotify_mark =
-                mirage::registry::generated::Sysnr::fanotify_mark.id() as libc::c_long;
-
-            let ffd = unsafe {
-                libc::syscall(
-                    sys_fanotify_init,
+            if let Ok(ffd) = unsafe {
+                sys::fanotify_init(
                     FAN_CLASS_NOTIF | FAN_REPORT_FID,
                     libc::O_RDONLY | libc::O_CLOEXEC,
                 )
-            };
-            if ffd >= 0 {
-                let rc = unsafe {
-                    libc::syscall(
-                        sys_fanotify_mark,
+            } {
+                let ffd = ffd as i32;
+                p.expect_sys_ok("s6 fanotify_mark(/virt_sock/rw)", unsafe {
+                    sys::fanotify_mark(
                         ffd,
                         FAN_MARK_ADD,
                         FAN_CREATE,
                         libc::AT_FDCWD,
-                        c"/virt_sock/rw".as_ptr(),
+                        c"/virt_sock/rw",
                     )
-                };
-                let err = if rc < 0 { p.last_errno() } else { 0 };
-                if (rc, err) != (0, 0) {
-                    p.fail(format!(
-                        "s6 fanotify_mark(/virt_sock/rw): expected (0, 0), got ({rc}, {err})"
-                    ));
-                }
+                });
+                p.expect_sys_err(
+                    "s6 fanotify_mark(dir_link DONT_FOLLOW|ONLYDIR)",
+                    Errno::ENOTDIR,
+                    unsafe {
+                        sys::fanotify_mark(
+                            ffd,
+                            FAN_MARK_ADD | FAN_MARK_DONT_FOLLOW | FAN_MARK_ONLYDIR,
+                            FAN_CREATE,
+                            libc::AT_FDCWD,
+                            c"/virt_sock/rw/dir_link",
+                        )
+                    },
+                );
+                p.expect_sys_err("s6 fanotify_mark(/virt_sock)", Errno::EOPNOTSUPP, unsafe {
+                    sys::fanotify_mark(ffd, FAN_MARK_ADD, FAN_CREATE, libc::AT_FDCWD, c"/virt_sock")
+                });
 
-                let rc = unsafe {
-                    libc::syscall(
-                        sys_fanotify_mark,
-                        ffd,
-                        FAN_MARK_ADD | FAN_MARK_DONT_FOLLOW | FAN_MARK_ONLYDIR,
-                        FAN_CREATE,
-                        libc::AT_FDCWD,
-                        c"/virt_sock/rw/dir_link".as_ptr(),
-                    )
-                };
-                let err = if rc < 0 { p.last_errno() } else { 0 };
-                if (rc, err) != (-1, libc::ENOTDIR) {
-                    p.fail(format!(
-                        "s6 fanotify_mark(dir_link DONT_FOLLOW|ONLYDIR): expected (-1, ENOTDIR), got ({rc}, {err})"
-                    ));
-                }
-
-                let rc = unsafe {
-                    libc::syscall(
-                        sys_fanotify_mark,
-                        ffd,
-                        FAN_MARK_ADD,
-                        FAN_CREATE,
-                        libc::AT_FDCWD,
-                        c"/virt_sock".as_ptr(),
-                    )
-                };
-                let err = if rc < 0 { p.last_errno() } else { 0 };
-                if (rc, err) != (-1, libc::EOPNOTSUPP) {
-                    p.fail(format!(
-                        "s6 fanotify_mark(/virt_sock): expected (-1, EOPNOTSUPP), got ({rc}, {err})"
-                    ));
-                }
-
-                unsafe { libc::close(ffd as i32) };
+                unsafe { libc::close(ffd) };
             }
         }
     })?;
@@ -1135,16 +1088,11 @@ fn test_af_unix_dgram_send_recv_socknames_and_scm_rights(#[case] gauntlet: Gaunt
             smmsgs[1].msg_hdr.msg_iov = &mut iov2;
             smmsgs[1].msg_hdr.msg_iovlen = 1;
 
-            let sys_sendmmsg = mirage::registry::generated::Sysnr::sendmmsg.id() as libc::c_long;
-            let sys_recvmmsg = mirage::registry::generated::Sysnr::recvmmsg.id() as libc::c_long;
-            let sent =
-                unsafe { libc::syscall(sys_sendmmsg, dcli, smmsgs.as_mut_ptr(), 2u32, 0i32) };
-            if sent != 2 || smmsgs[0].msg_len != 5 || smmsgs[1].msg_len != 5 {
+            let sent = unsafe { sys::sendmmsg(dcli, smmsgs.as_mut_ptr(), 2u32, 0i32) };
+            if sent != Ok(2) || smmsgs[0].msg_len != 5 || smmsgs[1].msg_len != 5 {
                 p.fail(format!(
-                    "sendmmsg failed: sent={sent}, lens=({}, {}), err={}",
-                    smmsgs[0].msg_len,
-                    smmsgs[1].msg_len,
-                    p.last_errno()
+                    "sendmmsg failed: sent={sent:?}, lens=({}, {})",
+                    smmsgs[0].msg_len, smmsgs[1].msg_len
                 ));
             } else {
                 let mut r1 = [0u8; 16];
@@ -1172,20 +1120,16 @@ fn test_af_unix_dgram_send_recv_socknames_and_scm_rights(#[case] gauntlet: Gaunt
                 rmmsgs[1].msg_hdr.msg_iovlen = 1;
 
                 let recvd = unsafe {
-                    libc::syscall(
-                        sys_recvmmsg,
+                    sys::recvmmsg(
                         dsrv,
                         rmmsgs.as_mut_ptr(),
                         2u32,
                         libc::MSG_DONTWAIT,
-                        std::ptr::null::<libc::timespec>(),
+                        sys::NULL,
                     )
                 };
-                if recvd != 2 || &r1[..5] != b"mmsg1" || &r2[..5] != b"mmsg2" {
-                    p.fail(format!(
-                        "recvmmsg mismatch: recvd={recvd}, err={}",
-                        p.last_errno()
-                    ));
+                if recvd != Ok(2) || &r1[..5] != b"mmsg1" || &r2[..5] != b"mmsg2" {
+                    p.fail(format!("recvmmsg mismatch: recvd={recvd:?}"));
                 } else {
                     for (idx, (addr, len)) in [
                         (&f1, rmmsgs[0].msg_hdr.msg_namelen),
@@ -1504,9 +1448,8 @@ fn test_synthetic_fd_kernel_backed_cloexec_fchdir_dup_shared_offset(
                 }
                 let target_fd = 3;
                 if synth_fd != target_fd {
-                    let sys_dup3 = mirage::registry::generated::Sysnr::dup3.id() as libc::c_long;
                     unsafe {
-                        libc::syscall(sys_dup3, synth_fd, target_fd, libc::O_CLOEXEC);
+                        let _ = sys::dup3(synth_fd, target_fd, libc::O_CLOEXEC);
                         libc::close(synth_fd);
                     }
                 } else {
@@ -1550,8 +1493,6 @@ fn test_synthetic_fd_kernel_backed_cloexec_fchdir_dup_shared_offset(
             if d2 < 0 {
                 p.fail(format!("dup(d1) failed: {}", p.last_errno()));
             } else {
-                let sys_getdents64 =
-                    mirage::registry::generated::Sysnr::getdents64.id() as libc::c_long;
                 let parse_names = |buf: &[u8]| -> Vec<String> {
                     let mut names = Vec::new();
                     let mut off = 0usize;
@@ -1575,59 +1516,54 @@ fn test_synthetic_fd_kernel_backed_cloexec_fchdir_dup_shared_offset(
                 // the rest via d2.
                 let mut seen = Vec::new();
                 let mut small = [0u8; 64];
-                let n1 =
-                    unsafe { libc::syscall(sys_getdents64, d1, small.as_mut_ptr(), small.len()) };
-                if n1 <= 0 {
-                    p.fail(format!("getdents64(d1) first chunk failed: n1={n1}"));
-                } else {
-                    seen.extend(parse_names(&small[..n1 as usize]));
-                    let off1 = unsafe { libc::lseek(d1, 0, libc::SEEK_CUR) };
-                    let off2 = unsafe { libc::lseek(d2, 0, libc::SEEK_CUR) };
-                    if off1 <= 0 || off1 != off2 {
-                        p.fail(format!(
-                            "dup(dirfd) SEEK_CUR mismatch after d1 read: off1={off1}, off2={off2}"
-                        ));
-                    }
-
-                    // Drain remaining entries via d2.
-                    let mut big = [0u8; 4096];
-                    loop {
-                        let n = unsafe {
-                            libc::syscall(sys_getdents64, d2, big.as_mut_ptr(), big.len())
-                        };
-                        if n < 0 {
-                            p.fail(format!("getdents64(d2) failed: {}", p.last_errno()));
-                            break;
-                        }
-                        if n == 0 {
-                            break;
-                        }
-                        seen.extend(parse_names(&big[..n as usize]));
-                    }
-
-                    let unique: std::collections::HashSet<&String> = seen.iter().collect();
-                    if unique.len() != seen.len() || seen.len() != 8 {
-                        p.fail(format!(
-                            "dup(dirfd) combined entries mismatch (expected 8 unique, got {} total / {} unique): {:?}",
-                            seen.len(),
-                            unique.len(),
-                            seen
-                        ));
-                    }
-
-                    // Rewinding via d2 must also rewind d1!
-                    if unsafe { libc::lseek(d2, 0, libc::SEEK_SET) } != 0 {
-                        p.fail(format!("lseek(d2, 0, SEEK_SET) failed: {}", p.last_errno()));
-                    } else {
-                        let n_again = unsafe {
-                            libc::syscall(sys_getdents64, d1, big.as_mut_ptr(), big.len())
-                        };
-                        if n_again <= 0 {
+                let n1 = unsafe { sys::getdents64(d1, &mut small, 64) };
+                match n1 {
+                    Ok(n1) if n1 > 0 => {
+                        seen.extend(parse_names(&small[..n1 as usize]));
+                        let off1 = unsafe { libc::lseek(d1, 0, libc::SEEK_CUR) };
+                        let off2 = unsafe { libc::lseek(d2, 0, libc::SEEK_CUR) };
+                        if off1 <= 0 || off1 != off2 {
                             p.fail(format!(
-                                "getdents64(d1) after lseek(d2, 0, SEEK_SET) returned {n_again}"
+                                "dup(dirfd) SEEK_CUR mismatch after d1 read: off1={off1}, off2={off2}"
                             ));
                         }
+
+                        // Drain remaining entries via d2.
+                        let mut big = [0u8; 4096];
+                        loop {
+                            match unsafe { sys::getdents64(d2, &mut big, 4096) } {
+                                Ok(0) => break,
+                                Ok(n) => seen.extend(parse_names(&big[..n as usize])),
+                                Err(e) => {
+                                    p.fail(format!("getdents64(d2) failed: {e:?}"));
+                                    break;
+                                }
+                            }
+                        }
+
+                        let unique: std::collections::HashSet<&String> = seen.iter().collect();
+                        if unique.len() != seen.len() || seen.len() != 8 {
+                            p.fail(format!(
+                                "dup(dirfd) combined entries mismatch (expected 8 unique, got {} total / {} unique): {:?}",
+                                seen.len(),
+                                unique.len(),
+                                seen
+                            ));
+                        }
+
+                        // Rewinding via d2 must also rewind d1!
+                        if unsafe { libc::lseek(d2, 0, libc::SEEK_SET) } != 0 {
+                            p.fail(format!("lseek(d2, 0, SEEK_SET) failed: {}", p.last_errno()));
+                        } else {
+                            let n_again = unsafe { sys::getdents64(d1, &mut big, 4096) };
+                            if !matches!(n_again, Ok(n) if n > 0) {
+                                p.fail(format!(
+                                    "getdents64(d1) after lseek(d2, 0, SEEK_SET) returned {n_again:?}"
+                                ));
+                            }
+                        }
                     }
+                    other => p.fail(format!("getdents64(d1) first chunk failed: {other:?}")),
                 }
                 unsafe { libc::close(d2) };
             }
@@ -1685,8 +1621,6 @@ fn test_lower_fd_cow_protection_unlinked_fd_and_fchown_ebadf(
         // `utimensat(2)` wrapper may reject `pathname == NULL` in userspace
         // with `EINVAL` before issuing the syscall (whereas the Linux kernel
         // ABI and `futimens(3)` pass `NULL` through).
-        let sys_utimensat = mirage::registry::generated::Sysnr::utimensat.id() as libc::c_long;
-
         // 1. O_RDONLY lower FD: fchmod, utimensat(fd, NULL), fsetxattr, fgetxattr,
         //    fremovexattr.
         let fd = unsafe { libc::open(c"/ovl_s15/lo.txt".as_ptr(), libc::O_RDONLY) };
@@ -1695,21 +1629,11 @@ fn test_lower_fd_cow_protection_unlinked_fd_and_fchown_ebadf(
         }
 
         // Invalid flags on utimensat(fd, NULL, ...) -> EINVAL.
-        let rc_bad_ut = unsafe {
-            libc::syscall(
-                sys_utimensat,
-                fd,
-                std::ptr::null::<libc::c_char>(),
-                std::ptr::null::<libc::timespec>(),
-                libc::AT_SYMLINK_NOFOLLOW,
-            )
-        };
-        if rc_bad_ut != -1 || p.last_errno() != libc::EINVAL {
-            p.fail(format!(
-                "utimensat(fd, NULL, AT_SYMLINK_NOFOLLOW): expected (-1, EINVAL), got ({rc_bad_ut}, {})",
-                p.last_errno()
-            ));
-        }
+        p.expect_sys_err(
+            "utimensat(fd, NULL, AT_SYMLINK_NOFOLLOW)",
+            Errno::EINVAL,
+            unsafe { sys::utimensat(fd, sys::NULL, sys::NULL, libc::AT_SYMLINK_NOFOLLOW) },
+        );
 
         if unsafe { libc::fchmod(fd, 0o600) } != 0 {
             p.fail(format!(
@@ -1728,21 +1652,9 @@ fn test_lower_fd_cow_protection_unlinked_fd_and_fchown_ebadf(
                 tv_nsec: 0,
             },
         ];
-        if unsafe {
-            libc::syscall(
-                sys_utimensat,
-                fd,
-                std::ptr::null::<libc::c_char>(),
-                target_ts.as_ptr(),
-                0,
-            )
-        } != 0
-        {
-            p.fail(format!(
-                "utimensat(lower_rd_fd, NULL) failed: {}",
-                p.last_errno()
-            ));
-        }
+        p.expect_sys_ok("utimensat(lower_rd_fd, NULL)", unsafe {
+            sys::utimensat(fd, sys::NULL, &target_ts, 0)
+        });
 
         // Both stat(path) and fstat(fd) must reflect the copied-up mode and mtime!
         if let Ok(st_path) = fs::symlink_metadata("/ovl_s15/lo.txt") {
@@ -1803,41 +1715,19 @@ fn test_lower_fd_cow_protection_unlinked_fd_and_fchown_ebadf(
         // 2. O_PATH FD must return EBADF on raw fchmod/fchown/utimensat without copy-up.
         //    (Invoke raw syscalls directly because musl's `libc::fchmod`/`fchown` wrappers
         //    catch EBADF and fall back to `/proc/self/fd/<N>`.)
-        let sys_fchmod = mirage::registry::generated::Sysnr::fchmod.id() as libc::c_long;
-        let sys_fchown = mirage::registry::generated::Sysnr::fchown.id() as libc::c_long;
         let opath_fd = unsafe { libc::open(c"/ovl_s15/opath.txt".as_ptr(), libc::O_PATH) };
         if opath_fd < 0 {
             p.fail(format!("open O_PATH failed: {}", p.last_errno()));
         } else {
-            let rc1 = unsafe { libc::syscall(sys_fchmod, opath_fd, 0o600) };
-            if rc1 != -1 || p.last_errno() != libc::EBADF {
-                p.fail(format!(
-                    "fchmod(O_PATH): expected EBADF, got ({rc1}, {})",
-                    p.last_errno()
-                ));
-            }
-            let rc2 = unsafe { libc::syscall(sys_fchown, opath_fd, 0, 0) };
-            if rc2 != -1 || p.last_errno() != libc::EBADF {
-                p.fail(format!(
-                    "fchown(O_PATH): expected EBADF, got ({rc2}, {})",
-                    p.last_errno()
-                ));
-            }
-            let rc3 = unsafe {
-                libc::syscall(
-                    sys_utimensat,
-                    opath_fd,
-                    std::ptr::null::<libc::c_char>(),
-                    std::ptr::null::<libc::timespec>(),
-                    0,
-                )
-            };
-            if rc3 != -1 || p.last_errno() != libc::EBADF {
-                p.fail(format!(
-                    "utimensat(O_PATH, NULL): expected EBADF, got ({rc3}, {})",
-                    p.last_errno()
-                ));
-            }
+            p.expect_sys_err("fchmod(O_PATH)", Errno::EBADF, unsafe {
+                sys::fchmod(opath_fd, 0o600)
+            });
+            p.expect_sys_err("fchown(O_PATH)", Errno::EBADF, unsafe {
+                sys::fchown(opath_fd, 0, 0)
+            });
+            p.expect_sys_err("utimensat(O_PATH, NULL)", Errno::EBADF, unsafe {
+                sys::utimensat(opath_fd, sys::NULL, sys::NULL, 0)
+            });
             unsafe { libc::close(opath_fd) };
         }
 

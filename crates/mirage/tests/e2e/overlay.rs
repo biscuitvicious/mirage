@@ -1861,26 +1861,11 @@ fn test_rename_validation_self_missing_exdev_types_cycles_and_renameat2_flags(
         const RENAME_EXCHANGE: u32 = 2;
         const RENAME_WHITEOUT: u32 = 4;
 
-        let sys_renameat2 = mirage::registry::generated::Sysnr::renameat2.id() as libc::c_long;
         let r2 = |a: &std::ffi::CStr, b: &std::ffi::CStr, flags: u32| -> (i64, i32) {
-            let rc = unsafe {
-                libc::syscall(
-                    sys_renameat2,
-                    libc::AT_FDCWD,
-                    a.as_ptr(),
-                    libc::AT_FDCWD,
-                    b.as_ptr(),
-                    flags,
-                ) as i64
-            };
-            (
-                rc,
-                if rc == 0 {
-                    0
-                } else {
-                    io::Error::last_os_error().raw_os_error().unwrap_or(0)
-                },
-            )
+            match unsafe { sys::renameat2(libc::AT_FDCWD, a, libc::AT_FDCWD, b, flags) } {
+                Ok(rc) => (rc, 0),
+                Err(e) => (-1, e as i32),
+            }
         };
 
         // 1. Self-rename is a no-op; file must stay intact.

@@ -267,17 +267,12 @@ pub fn read_dir_entries_fd(fd: i32) -> std::result::Result<Vec<String>, String> 
     let hdr_size = mem::size_of::<dirent64_header>();
 
     loop {
-        let n = unsafe { libc::syscall(libc::SYS_getdents64, fd, buf.as_mut_ptr(), buf.len()) };
-        if n < 0 {
-            return Err(format!(
-                "getdents64({fd}) failed: {}",
-                io::Error::last_os_error()
-            ));
-        }
+        let len = buf.len();
+        let n = unsafe { sys::getdents64(fd, &mut buf, len) }
+            .map_err(|e| format!("getdents64({fd}) failed: {e:?}"))? as usize;
         if n == 0 {
             break;
         }
-        let n = n as usize;
         let mut off = 0usize;
         while off < n {
             let hdr = dirent64_header::from_bytes(&buf[off..n])

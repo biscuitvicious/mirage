@@ -1415,31 +1415,14 @@ fn test_xattr_virtualization_cow_ro_symlinks_and_synthetic_fds(
     let lower_c = CString::new(ovl_lower.as_os_str().as_bytes()).unwrap();
     let upper_c = CString::new(ovl_upper.as_os_str().as_bytes()).unwrap();
     let mut hbuf = [0u8; 64];
-    let lower_rc = unsafe {
-        libc::syscall(
-            libc::SYS_getxattr,
-            lower_c.as_ptr(),
-            key.as_ptr(),
-            hbuf.as_mut_ptr(),
-            hbuf.len(),
-        )
-    };
-    let lower_err = io::Error::last_os_error().raw_os_error().unwrap_or(0);
+    let lower_res = unsafe { sys::getxattr(&lower_c, key, &mut hbuf, 64) };
     assert_eq!(
-        (lower_rc, lower_err),
-        (-1, libc::ENODATA),
+        lower_res,
+        Err(Errno::ENODATA),
         "lower overlay file must not gain user.cow xattr"
     );
-    let upper_rc = unsafe {
-        libc::syscall(
-            libc::SYS_getxattr,
-            upper_c.as_ptr(),
-            key.as_ptr(),
-            hbuf.as_mut_ptr(),
-            hbuf.len(),
-        )
-    };
-    assert_eq!(upper_rc, 13, "upper overlay file must carry user.cow");
+    let upper_res = unsafe { sys::getxattr(&upper_c, key, &mut hbuf, 64) };
+    assert_eq!(upper_res, Ok(13), "upper overlay file must carry user.cow");
     assert_eq!(&hbuf[..13], b"kept-in-upper");
 
     Ok(())
@@ -1591,46 +1574,24 @@ fn test_statx_inode_matches_stat_and_readdir(#[case] gauntlet: Gauntlet) -> Resu
             return Err(format!("symlink failed: {}", io::Error::last_os_error()));
         }
 
-        let sys_newfstatat = mirage::registry::generated::Sysnr::newfstatat.id() as libc::c_long;
-        let sys_fstat = mirage::registry::generated::Sysnr::fstat.id() as libc::c_long;
-
         let stat_ino = |path: &CStr| -> std::result::Result<u64, String> {
             let mut st: libc::stat = unsafe { mem::zeroed() };
-            let rc = unsafe {
-                libc::syscall(
-                    sys_newfstatat,
-                    libc::AT_FDCWD,
-                    path.as_ptr(),
-                    &mut st as *mut libc::stat,
-                    libc::AT_SYMLINK_NOFOLLOW,
-                )
-            };
-            if rc != 0 {
-                return Err(format!(
-                    "newfstatat({path:?}) failed: {}",
-                    io::Error::last_os_error().raw_os_error().unwrap_or(0)
-                ));
-            }
+            unsafe { sys::newfstatat(libc::AT_FDCWD, path, &mut st, libc::AT_SYMLINK_NOFOLLOW) }
+                .map_err(|e| format!("newfstatat({path:?}) failed: {e:?}"))?;
             Ok(st.st_ino)
         };
         let statx_ino = |path: &CStr| -> std::result::Result<u64, String> {
             let mut stx: mirage::registry::ffi::statx = Default::default();
-            let rc = unsafe {
-                libc::syscall(
-                    libc::SYS_statx,
+            unsafe {
+                sys::statx(
                     libc::AT_FDCWD,
-                    path.as_ptr(),
+                    path,
                     libc::AT_SYMLINK_NOFOLLOW,
                     0x07FFu32,
-                    &mut stx as *mut mirage::registry::ffi::statx,
+                    &mut stx,
                 )
-            };
-            if rc != 0 {
-                return Err(format!(
-                    "statx({path:?}) failed: {}",
-                    io::Error::last_os_error().raw_os_error().unwrap_or(0)
-                ));
             }
+            .map_err(|e| format!("statx({path:?}) failed: {e:?}"))?;
             Ok(stx.stx_ino)
         };
 
@@ -1642,17 +1603,17 @@ fn test_statx_inode_matches_stat_and_readdir(#[case] gauntlet: Gauntlet) -> Resu
             std::collections::HashMap::new();
         let mut buf = [0u8; 4096];
         loop {
-            let n =
-                unsafe { libc::syscall(libc::SYS_getdents64, dir_fd, buf.as_mut_ptr(), buf.len()) };
-            if n < 0 {
-                unsafe { libc::close(dir_fd) };
-                return Err(format!("getdents64(/ovl) failed: {}", probe.last_errno()));
-            }
-            if n == 0 {
-                break;
-            }
+            let len = buf.len();
+            let n = match unsafe { sys::getdents64(dir_fd, &mut buf, len) } {
+                Ok(0) => break,
+                Ok(n) => n as usize,
+                Err(e) => {
+                    unsafe { libc::close(dir_fd) };
+                    return Err(format!("getdents64(/ovl) failed: {e:?}"));
+                }
+            };
             let mut pos = 0usize;
-            while pos < n as usize {
+            while pos < n {
                 let hdr = mirage::registry::ffi::dirent64_header::from_bytes(&buf[pos..]).unwrap();
                 let d_ino = hdr.d_ino;
                 let reclen = hdr.d_reclen as usize;
@@ -1721,10 +1682,10 @@ fn test_statx_inode_matches_stat_and_readdir(#[case] gauntlet: Gauntlet) -> Resu
             return Err(format!("open(/virt_root) failed: {}", probe.last_errno()));
         }
         let mut vst: libc::stat = unsafe { mem::zeroed() };
-        let rc = unsafe { libc::syscall(sys_fstat, virt_fd, &mut vst as *mut libc::stat) };
-        if rc != 0 || vst.st_ino != virt_stat_ino {
+        let res = unsafe { sys::fstat(virt_fd, &mut vst) };
+        if res != Ok(0) || vst.st_ino != virt_stat_ino {
             probe.fail(format!(
-                "fstat(/virt_root): rc={rc}, ino={} != stat ino {virt_stat_ino}",
+                "fstat(/virt_root): res={res:?}, ino={} != stat ino {virt_stat_ino}",
                 vst.st_ino
             ));
         }
@@ -1734,27 +1695,22 @@ fn test_statx_inode_matches_stat_and_readdir(#[case] gauntlet: Gauntlet) -> Resu
                 vst.st_mode & 0o777
             ));
         }
-        let rc = unsafe { libc::syscall(sys_fstat, virt_fd, 0u64) };
-        if rc != -1 || probe.last_errno() != libc::EFAULT {
-            probe.fail(format!(
-                "fstat(synth_fd, NULL): expected (-1, EFAULT), got ({rc}, {})",
-                probe.last_errno()
-            ));
-        }
+        probe.expect_sys_efault("fstat(synth_fd, NULL)", unsafe {
+            sys::fstat(virt_fd, sys::NULL)
+        });
         unsafe { libc::close(virt_fd) };
 
         let root_fd = unsafe { libc::open(c"/".as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY) };
         if root_fd >= 0 {
             let mut found_virt_ino = None;
             loop {
-                let n = unsafe {
-                    libc::syscall(libc::SYS_getdents64, root_fd, buf.as_mut_ptr(), buf.len())
+                let len = buf.len();
+                let n = match unsafe { sys::getdents64(root_fd, &mut buf, len) } {
+                    Ok(n) if n > 0 => n as usize,
+                    _ => break,
                 };
-                if n <= 0 {
-                    break;
-                }
                 let mut pos = 0usize;
-                while pos < n as usize {
+                while pos < n {
                     let hdr =
                         mirage::registry::ffi::dirent64_header::from_bytes(&buf[pos..]).unwrap();
                     let reclen = hdr.d_reclen as usize;
@@ -1792,8 +1748,6 @@ fn test_statfs_fstatfs_ro_flag_and_synthetic_counts(#[case] gauntlet: Gauntlet) 
         });
     gauntlet_probe!(&gauntlet, |probe| {
         const ST_RDONLY: i64 = 0x0001;
-        let sys_statfs = mirage::registry::generated::Sysnr::statfs.id() as libc::c_long;
-        let sys_fstatfs = mirage::registry::generated::Sysnr::fstatfs.id() as libc::c_long;
 
         for (label, path, expect_ro, expect_synthetic) in [
             ("ro bind mount", c"/ro_virt/sub", true, false),
@@ -1801,18 +1755,8 @@ fn test_statfs_fstatfs_ro_flag_and_synthetic_counts(#[case] gauntlet: Gauntlet) 
             ("rw virtual ancestor", c"/rw_virt", false, true),
         ] {
             let mut sfs = mirage::registry::ffi::statfs::default();
-            let rc = unsafe {
-                libc::syscall(
-                    sys_statfs,
-                    path.as_ptr(),
-                    &mut sfs as *mut mirage::registry::ffi::statfs,
-                )
-            };
-            if rc != 0 {
-                probe.fail(format!(
-                    "statfs({label}) failed: {}",
-                    io::Error::last_os_error()
-                ));
+            if let Err(e) = unsafe { sys::statfs(path, &mut sfs) } {
+                probe.fail(format!("statfs({label}) failed: {e:?}"));
                 continue;
             }
             let is_ro = (sfs.f_flags & ST_RDONLY) != 0;
@@ -1838,19 +1782,10 @@ fn test_statfs_fstatfs_ro_flag_and_synthetic_counts(#[case] gauntlet: Gauntlet) 
                 continue;
             }
             let mut fsfs = mirage::registry::ffi::statfs::default();
-            let rc = unsafe {
-                libc::syscall(
-                    sys_fstatfs,
-                    fd,
-                    &mut fsfs as *mut mirage::registry::ffi::statfs,
-                )
-            };
+            let res = unsafe { sys::fstatfs(fd, &mut fsfs) };
             unsafe { libc::close(fd) };
-            if rc != 0 {
-                probe.fail(format!(
-                    "fstatfs({label}) failed: {}",
-                    io::Error::last_os_error()
-                ));
+            if let Err(e) = res {
+                probe.fail(format!("fstatfs({label}) failed: {e:?}"));
                 continue;
             }
             let is_ro = (fsfs.f_flags & ST_RDONLY) != 0;
@@ -2004,8 +1939,6 @@ fn test_access_faccessat_virtual_identity_and_overlay_semantics(
     let up = gauntlet.overlay("/ovl_acc_s15").upper("");
 
     gauntlet_probe!(&gauntlet, |probe| {
-        let sys_faccessat2 = mirage::registry::generated::Sysnr::faccessat2.id() as libc::c_long;
-
         // 1. As virtual root (uid=0, euid=0): W_OK on 0444 file in writable overlay -> 0 (and NO
         //    copy-up!).
         if unsafe { libc::access(c"/ovl_acc_s15/ro444.txt".as_ptr(), libc::W_OK) } != 0 {
@@ -2053,21 +1986,14 @@ fn test_access_faccessat_virtual_identity_and_overlay_semantics(
                 probe.last_errno()
             ));
         }
-        let rc_bad_flag = unsafe {
-            libc::syscall(
-                sys_faccessat2,
+        probe.expect_sys_err("faccessat2 invalid flag", Errno::EINVAL, unsafe {
+            sys::faccessat2(
                 libc::AT_FDCWD,
-                c"/ovl_acc_s15/ro444.txt".as_ptr(),
+                c"/ovl_acc_s15/ro444.txt",
                 libc::F_OK,
                 0x8000,
             )
-        };
-        if rc_bad_flag != -1 || probe.last_errno() != libc::EINVAL {
-            probe.fail(format!(
-                "faccessat2 invalid flag: expected (-1, EINVAL), got ({rc_bad_flag}, {})",
-                probe.last_errno()
-            ));
-        }
+        });
 
         // 3. Drop ruid to 1000 while keeping euid=0: access() checks ruid=1000 -> EACCES on 0444
         //    file; faccessat2(..., AT_EACCESS) checks euid=0 -> 0!
@@ -2081,21 +2007,17 @@ fn test_access_faccessat_virtual_identity_and_overlay_semantics(
                 probe.last_errno()
             ));
         }
-        let rc_eff = unsafe {
-            libc::syscall(
-                sys_faccessat2,
-                libc::AT_FDCWD,
-                c"/ovl_acc_s15/ro444.txt".as_ptr(),
-                libc::W_OK,
-                0x200i32, // AT_EACCESS (portable across glibc/musl/Android)
-            )
-        };
-        if rc_eff != 0 {
-            probe.fail(format!(
-                "faccessat2(ruid=1000, euid=0, 0444, W_OK, AT_EACCESS): expected 0, got ({rc_eff}, {})",
-                probe.last_errno()
-            ));
-        }
+        probe.expect_sys_ok(
+            "faccessat2(ruid=1000, euid=0, 0444, W_OK, AT_EACCESS)",
+            unsafe {
+                sys::faccessat2(
+                    libc::AT_FDCWD,
+                    c"/ovl_acc_s15/ro444.txt",
+                    libc::W_OK,
+                    0x200i32, // AT_EACCESS (portable across glibc/musl/Android)
+                )
+            },
+        );
     })?;
 
     assert!(

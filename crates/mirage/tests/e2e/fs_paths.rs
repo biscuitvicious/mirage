@@ -780,15 +780,17 @@ fn test_dir_lseek_rewinddir_seekdir_telldir(#[case] gauntlet: Gauntlet) -> Resul
             return Ok(());
         }
         let mut dbuf = [0u8; 4096];
+        let dbuf_len = dbuf.len();
         let mut total_entries = 0i64;
         loop {
-            let n =
-                unsafe { libc::syscall(libc::SYS_getdents64, dfd, dbuf.as_mut_ptr(), dbuf.len()) };
-            if n < 0 {
-                unsafe { libc::close(dfd) };
-                probe.fail(format!("getdents64 failed: {}", io::Error::last_os_error()));
-                return Ok(());
-            }
+            let n = match unsafe { sys::getdents64(dfd, &mut dbuf[..], dbuf_len) } {
+                Ok(n) => n,
+                Err(e) => {
+                    unsafe { libc::close(dfd) };
+                    probe.fail(format!("getdents64 failed: {e:?}"));
+                    return Ok(());
+                }
+            };
             if n == 0 {
                 break;
             }
@@ -875,34 +877,32 @@ fn test_legacy_getdents_and_utime_family(#[case] gauntlet: Gauntlet) -> Result<(
 
     gauntlet_probe!(gauntlet, |probe| {
         type LegacyDirent = (String, u8, i64);
-        let read_legacy_dir =
-            |fd: i32| -> std::result::Result<Vec<LegacyDirent>, (libc::c_long, i32)> {
-                let mut dbuf = [0u8; 4096];
-                let mut out = Vec::new();
-                loop {
-                    let n = unsafe {
-                        libc::syscall(libc::SYS_getdents, fd, dbuf.as_mut_ptr(), dbuf.len())
-                    };
-                    if n < 0 {
-                        return Err((n, io::Error::last_os_error().raw_os_error().unwrap_or(0)));
-                    }
-                    if n == 0 {
-                        break;
-                    }
-                    let mut off = 0usize;
-                    while off < n as usize {
-                        let d_off = i64::from_ne_bytes(dbuf[off + 8..off + 16].try_into().unwrap());
-                        let reclen = u16::from_ne_bytes([dbuf[off + 16], dbuf[off + 17]]) as usize;
-                        let name = unsafe { CStr::from_ptr(dbuf.as_ptr().add(off + 18).cast()) }
-                            .to_string_lossy()
-                            .into_owned();
-                        let d_type = dbuf[off + reclen - 1];
-                        out.push((name, d_type, d_off));
-                        off += reclen;
-                    }
+        let read_legacy_dir = |fd: i32| -> std::result::Result<Vec<LegacyDirent>, Errno> {
+            let mut dbuf = [0u8; 4096];
+            let dbuf_len = dbuf.len();
+            let mut out = Vec::new();
+            loop {
+                let n = match unsafe { sys::getdents(fd, &mut dbuf[..], dbuf_len) } {
+                    Ok(n) => n,
+                    Err(e) => return Err(e),
+                };
+                if n == 0 {
+                    break;
                 }
-                Ok(out)
-            };
+                let mut off = 0usize;
+                while off < n as usize {
+                    let d_off = i64::from_ne_bytes(dbuf[off + 8..off + 16].try_into().unwrap());
+                    let reclen = u16::from_ne_bytes([dbuf[off + 16], dbuf[off + 17]]) as usize;
+                    let name = unsafe { CStr::from_ptr(dbuf.as_ptr().add(off + 18).cast()) }
+                        .to_string_lossy()
+                        .into_owned();
+                    let d_type = dbuf[off + reclen - 1];
+                    out.push((name, d_type, d_off));
+                    off += reclen;
+                }
+            }
+            Ok(out)
+        };
 
         let stat_mtime = |path: &CStr| -> std::result::Result<i64, String> {
             let mut st: libc::stat = unsafe { std::mem::zeroed() };
@@ -917,7 +917,6 @@ fn test_legacy_getdents_and_utime_family(#[case] gauntlet: Gauntlet) -> Result<(
         };
 
         let bad_guard = probe.guard_page();
-        let bad_ptr = bad_guard.ptr();
 
         // 1. Legacy SYS_getdents on merged overlay directory.
         if let Err(e) = fs::remove_file("/virt_legacy/ovl/hidden.txt") {
@@ -974,22 +973,13 @@ fn test_legacy_getdents_and_utime_family(#[case] gauntlet: Gauntlet) -> Result<(
                 // Rewind and test EINVAL (too small) + EFAULT (PROT_NONE) + recovery.
                 unsafe { libc::lseek(dfd, 0, libc::SEEK_SET) };
                 let mut small = [0u8; 8];
-                let rc = unsafe {
-                    libc::syscall(libc::SYS_getdents, dfd, small.as_mut_ptr(), small.len())
-                };
-                let err = if rc < 0 { probe.last_errno() } else { 0 };
-                if (rc, err) != (-1, libc::EINVAL) {
-                    probe.fail(format!(
-                        "s1 getdents(small_buf=8): expected (-1, EINVAL), got ({rc}, {err})"
-                    ));
-                }
-                let rc = unsafe { libc::syscall(libc::SYS_getdents, dfd, bad_ptr, 4096usize) };
-                let err = if rc < 0 { probe.last_errno() } else { 0 };
-                if (rc, err) != (-1, libc::EFAULT) {
-                    probe.fail(format!(
-                        "s1 getdents(bad_ptr): expected (-1, EFAULT), got ({rc}, {err})"
-                    ));
-                }
+                let small_len = small.len();
+                probe.expect_sys_err("s1 getdents(small_buf=8)", Errno::EINVAL, unsafe {
+                    sys::getdents(dfd, &mut small[..], small_len)
+                });
+                probe.expect_sys_efault("s1 getdents(bad_ptr)", unsafe {
+                    sys::getdents(dfd, &bad_guard, 4096usize)
+                });
                 match read_legacy_dir(dfd) {
                     Ok(entries) => {
                         if !entries.iter().any(|(n, _, _)| n == "lower.txt") {
@@ -1035,13 +1025,10 @@ fn test_legacy_getdents_and_utime_family(#[case] gauntlet: Gauntlet) -> Result<(
                 modtime: 1_700_000_123,
             };
             let p = c"/virt_legacy/ovl/lower.txt";
-            let rc = unsafe { libc::syscall(libc::SYS_utime, p.as_ptr(), &times) };
-            let err = if rc < 0 { probe.last_errno() } else { 0 };
-            if (rc, err) != (0, 0) {
-                probe.fail(format!(
-                    "s3 utime(lower.txt): expected (0, 0), got ({rc}, {err})"
-                ));
-            } else {
+            if probe
+                .expect_sys_ok("s3 utime(lower.txt)", unsafe { sys::utime(p, &times) })
+                .is_some()
+            {
                 match stat_mtime(p) {
                     Ok(1_700_000_123) => {}
                     other => probe.fail(format!(
@@ -1050,13 +1037,9 @@ fn test_legacy_getdents_and_utime_family(#[case] gauntlet: Gauntlet) -> Result<(
                 }
             }
             let ro = c"/virt_legacy/ro/ro.txt";
-            let rc = unsafe { libc::syscall(libc::SYS_utime, ro.as_ptr(), &times) };
-            let err = if rc < 0 { probe.last_errno() } else { 0 };
-            if (rc, err) != (-1, libc::EROFS) {
-                probe.fail(format!(
-                    "s3 utime(ro.txt): expected (-1, EROFS), got ({rc}, {err})"
-                ));
-            }
+            probe.expect_sys_err("s3 utime(ro.txt)", Errno::EROFS, unsafe {
+                sys::utime(ro, &times)
+            });
         }
 
         // 4. SYS_utimes on overlay lower file & RO mount.
@@ -1072,13 +1055,10 @@ fn test_legacy_getdents_and_utime_family(#[case] gauntlet: Gauntlet) -> Result<(
                 },
             ];
             let p = c"/virt_legacy/ovl/lower_u.txt";
-            let rc = unsafe { libc::syscall(libc::SYS_utimes, p.as_ptr(), tvs.as_ptr()) };
-            let err = if rc < 0 { probe.last_errno() } else { 0 };
-            if (rc, err) != (0, 0) {
-                probe.fail(format!(
-                    "s4 utimes(lower_u.txt): expected (0, 0), got ({rc}, {err})"
-                ));
-            } else {
+            if probe
+                .expect_sys_ok("s4 utimes(lower_u.txt)", unsafe { sys::utimes(p, &tvs) })
+                .is_some()
+            {
                 match stat_mtime(p) {
                     Ok(1_700_000_456) => {}
                     other => probe.fail(format!(
@@ -1087,13 +1067,9 @@ fn test_legacy_getdents_and_utime_family(#[case] gauntlet: Gauntlet) -> Result<(
                 }
             }
             let ro = c"/virt_legacy/ro/ro.txt";
-            let rc = unsafe { libc::syscall(libc::SYS_utimes, ro.as_ptr(), tvs.as_ptr()) };
-            let err = if rc < 0 { probe.last_errno() } else { 0 };
-            if (rc, err) != (-1, libc::EROFS) {
-                probe.fail(format!(
-                    "s4 utimes(ro.txt): expected (-1, EROFS), got ({rc}, {err})"
-                ));
-            }
+            probe.expect_sys_err("s4 utimes(ro.txt)", Errno::EROFS, unsafe {
+                sys::utimes(ro, &tvs)
+            });
         }
 
         // 5. SYS_futimesat (dirfd-relative CoW, RO dirfd-relative, pathname == NULL on RO FD and
@@ -1121,20 +1097,12 @@ fn test_legacy_getdents_and_utime_family(#[case] gauntlet: Gauntlet) -> Result<(
                     probe.last_errno()
                 ));
             } else {
-                let rc = unsafe {
-                    libc::syscall(
-                        libc::SYS_futimesat,
-                        ovl_dir,
-                        c"lower_f.txt".as_ptr(),
-                        tvs.as_ptr(),
-                    )
-                };
-                let err = if rc < 0 { probe.last_errno() } else { 0 };
-                if (rc, err) != (0, 0) {
-                    probe.fail(format!(
-                        "s5 futimesat(ovl_dir, lower_f.txt): expected (0, 0), got ({rc}, {err})"
-                    ));
-                } else {
+                if probe
+                    .expect_sys_ok("s5 futimesat(ovl_dir, lower_f.txt)", unsafe {
+                        sys::futimesat(ovl_dir, c"lower_f.txt", &tvs)
+                    })
+                    .is_some()
+                {
                     match stat_mtime(c"/virt_legacy/ovl/lower_f.txt") {
                         Ok(1_700_000_789) => {}
                         other => probe.fail(format!(
@@ -1157,20 +1125,9 @@ fn test_legacy_getdents_and_utime_family(#[case] gauntlet: Gauntlet) -> Result<(
                     probe.last_errno()
                 ));
             } else {
-                let rc = unsafe {
-                    libc::syscall(
-                        libc::SYS_futimesat,
-                        ro_dir,
-                        c"ro.txt".as_ptr(),
-                        tvs.as_ptr(),
-                    )
-                };
-                let err = if rc < 0 { probe.last_errno() } else { 0 };
-                if (rc, err) != (-1, libc::EROFS) {
-                    probe.fail(format!(
-                        "s5 futimesat(ro_dir, ro.txt): expected (-1, EROFS), got ({rc}, {err})"
-                    ));
-                }
+                probe.expect_sys_err("s5 futimesat(ro_dir, ro.txt)", Errno::EROFS, unsafe {
+                    sys::futimesat(ro_dir, c"ro.txt", &tvs)
+                });
                 unsafe { libc::close(ro_dir) };
             }
 
@@ -1186,38 +1143,16 @@ fn test_legacy_getdents_and_utime_family(#[case] gauntlet: Gauntlet) -> Result<(
                     probe.last_errno()
                 ));
             } else {
-                let rc = unsafe {
-                    libc::syscall(
-                        libc::SYS_futimesat,
-                        ro_file,
-                        std::ptr::null::<libc::c_char>(),
-                        tvs.as_ptr(),
-                    )
-                };
-                let err = if rc < 0 { probe.last_errno() } else { 0 };
-                if (rc, err) != (-1, libc::EROFS) {
-                    probe.fail(format!(
-                        "s5 futimesat(ro_file, NULL): expected (-1, EROFS), got ({rc}, {err})"
-                    ));
-                }
+                probe.expect_sys_err("s5 futimesat(ro_file, NULL)", Errno::EROFS, unsafe {
+                    sys::futimesat(ro_file, sys::NULL, &tvs)
+                });
                 unsafe { libc::close(ro_file) };
             }
 
             if has_synth {
-                let rc = unsafe {
-                    libc::syscall(
-                        libc::SYS_futimesat,
-                        synth_legacy_fd,
-                        std::ptr::null::<libc::c_char>(),
-                        tvs.as_ptr(),
-                    )
-                };
-                let err = if rc < 0 { probe.last_errno() } else { 0 };
-                if (rc, err) != (-1, libc::EBUSY) {
-                    probe.fail(format!(
-                        "s5 futimesat(synth_fd, NULL): expected (-1, EBUSY), got ({rc}, {err})"
-                    ));
-                }
+                probe.expect_sys_err("s5 futimesat(synth_fd, NULL)", Errno::EBUSY, unsafe {
+                    sys::futimesat(synth_legacy_fd, sys::NULL, &tvs)
+                });
                 unsafe { libc::close(synth_legacy_fd) };
             }
         }
@@ -1267,24 +1202,15 @@ fn test_getdents_regular_file_enotdir_and_pre_read_lseek(#[case] gauntlet: Gaunt
             return Ok(());
         }
         let mut buf = [0u8; 512];
-        let rc =
-            unsafe { libc::syscall(libc::SYS_getdents64, file_fd, buf.as_mut_ptr(), buf.len()) };
-        if rc != -1 || probe.last_errno() != libc::ENOTDIR {
-            probe.fail(format!(
-                "getdents64(reg_file): expected (-1, ENOTDIR), got ({rc}, {})",
-                probe.last_errno()
-            ));
-        }
+        let buf_len = buf.len();
+        probe.expect_sys_err("getdents64(reg_file)", Errno::ENOTDIR, unsafe {
+            sys::getdents64(file_fd, &mut buf[..], buf_len)
+        });
         #[cfg(target_arch = "x86_64")]
         {
-            let rc =
-                unsafe { libc::syscall(libc::SYS_getdents, file_fd, buf.as_mut_ptr(), buf.len()) };
-            if rc != -1 || probe.last_errno() != libc::ENOTDIR {
-                probe.fail(format!(
-                    "getdents(reg_file): expected (-1, ENOTDIR), got ({rc}, {})",
-                    probe.last_errno()
-                ));
-            }
+            probe.expect_sys_err("getdents(reg_file)", Errno::ENOTDIR, unsafe {
+                sys::getdents(file_fd, &mut buf[..], buf_len)
+            });
         }
         unsafe { libc::close(file_fd) };
 
@@ -1297,10 +1223,10 @@ fn test_getdents_regular_file_enotdir_and_pre_read_lseek(#[case] gauntlet: Gaunt
         if end_off <= 0 {
             probe.fail(format!("pre-read lseek(SEEK_END) returned {end_off}"));
         }
-        let n = unsafe { libc::syscall(libc::SYS_getdents64, dir_fd, buf.as_mut_ptr(), buf.len()) };
-        if n != 0 {
+        let n = unsafe { sys::getdents64(dir_fd, &mut buf[..], buf_len) };
+        if n != Ok(0) {
             probe.fail(format!(
-                "getdents64 after pre-read SEEK_END expected 0 (EOF), got {n}"
+                "getdents64 after pre-read SEEK_END expected Ok(0) (EOF), got {n:?}"
             ));
         }
 
@@ -1313,10 +1239,10 @@ fn test_getdents_regular_file_enotdir_and_pre_read_lseek(#[case] gauntlet: Gaunt
         }
 
         let rw = unsafe { libc::lseek(dir_fd, 0, libc::SEEK_SET) };
-        let n = unsafe { libc::syscall(libc::SYS_getdents64, dir_fd, buf.as_mut_ptr(), buf.len()) };
+        let n = unsafe { sys::getdents64(dir_fd, &mut buf[..], buf_len) };
         unsafe { libc::close(dir_fd) };
-        if rw != 0 || n <= 0 {
-            probe.fail(format!("rewind after past-EOF failed: rw={rw}, n={n}"));
+        if rw != 0 || !matches!(n, Ok(bytes) if bytes > 0) {
+            probe.fail(format!("rewind after past-EOF failed: rw={rw}, n={n:?}"));
         }
     })?;
     Ok(())
@@ -1467,17 +1393,21 @@ fn test_open_nofollow_opath_accmode3_excl_mkdir_and_virtual_eisdir(
 
         // 6. mkdir on dangling symlink -> EEXIST (Links::Stop), must not create target.
         #[cfg(target_arch = "x86_64")]
-        let mrc =
-            unsafe { libc::syscall(libc::SYS_mkdir, c"/work_s6/dangling_sym".as_ptr(), 0o755u32) };
+        probe.expect_sys_err("mkdir(dangling_sym)", Errno::EEXIST, unsafe {
+            sys::mkdir(c"/work_s6/dangling_sym", 0o755u32)
+        });
         #[cfg(not(target_arch = "x86_64"))]
-        let mrc = unsafe {
-            libc::mkdirat(libc::AT_FDCWD, c"/work_s6/dangling_sym".as_ptr(), 0o755) as libc::c_long
-        };
-        if mrc != -1 || probe.last_errno() != libc::EEXIST {
-            probe.fail(format!(
-                "mkdir(dangling_sym): expected (-1, EEXIST), got ({mrc}, {})",
-                probe.last_errno()
-            ));
+        {
+            let mrc = unsafe {
+                libc::mkdirat(libc::AT_FDCWD, c"/work_s6/dangling_sym".as_ptr(), 0o755)
+                    as libc::c_long
+            };
+            if mrc != -1 || probe.last_errno() != libc::EEXIST {
+                probe.fail(format!(
+                    "mkdir(dangling_sym): expected (-1, EEXIST), got ({mrc}, {})",
+                    probe.last_errno()
+                ));
+            }
         }
         if std::path::Path::new("/work_s6/missing_target").exists() {
             probe.fail("mkdir(dangling_sym) followed symlink and created missing_target");
@@ -1501,22 +1431,17 @@ fn test_open_nofollow_opath_accmode3_excl_mkdir_and_virtual_eisdir(
         }
 
         // 8. faccessat2(AT_SYMLINK_NOFOLLOW) on dangling symlink -> 0 (symlink exists).
-        let sys_faccessat2 = mirage::registry::generated::Sysnr::faccessat2.id() as libc::c_long;
-        let rc = unsafe {
-            libc::syscall(
-                sys_faccessat2,
-                libc::AT_FDCWD,
-                c"/work_s6/dangling_sym".as_ptr(),
-                libc::F_OK,
-                libc::AT_SYMLINK_NOFOLLOW,
-            )
-        };
-        if rc != 0 {
-            probe.fail(format!(
-                "faccessat2(dangling_sym, F_OK, AT_SYMLINK_NOFOLLOW): expected 0, got ({rc}, {})",
-                probe.last_errno()
-            ));
-        }
+        probe.expect_sys_ok(
+            "faccessat2(dangling_sym, F_OK, AT_SYMLINK_NOFOLLOW)",
+            unsafe {
+                sys::faccessat2(
+                    libc::AT_FDCWD,
+                    c"/work_s6/dangling_sym",
+                    libc::F_OK,
+                    libc::AT_SYMLINK_NOFOLLOW,
+                )
+            },
+        );
     })?;
 
     assert!(
@@ -1610,45 +1535,19 @@ fn test_o_tmpfile_and_at_empty_path_across_stat_chown_link_exec(
         if synth_fd < 0 {
             probe.fail(format!("open(/virt_ep) failed: {}", probe.last_errno()));
         } else {
-            let sys_newfstatat =
-                mirage::registry::generated::Sysnr::newfstatat.id() as libc::c_long;
-            let sys_statx = mirage::registry::generated::Sysnr::statx.id() as libc::c_long;
-
             let mut st = mirage::registry::ffi::stat::default();
-            let rc = unsafe {
-                libc::syscall(
-                    sys_newfstatat,
-                    synth_fd,
-                    c"".as_ptr(),
-                    &mut st as *mut mirage::registry::ffi::stat,
-                    libc::AT_EMPTY_PATH,
-                )
-            };
-            if rc != 0 {
-                probe.fail(format!(
-                    "newfstatat(synth_fd, '', AT_EMPTY_PATH) failed: rc={rc}, err={}",
-                    probe.last_errno()
-                ));
-            }
+            let rc = unsafe { sys::newfstatat(synth_fd, c"", &mut st, libc::AT_EMPTY_PATH) };
+            let ok1 = probe
+                .expect_sys_ok("newfstatat(synth_fd, '', AT_EMPTY_PATH)", rc)
+                .is_some();
             let mut stx = mirage::registry::ffi::statx::default();
-            let rc2 = unsafe {
-                libc::syscall(
-                    sys_statx,
-                    synth_fd,
-                    c"".as_ptr(),
-                    libc::AT_EMPTY_PATH,
-                    0x07ffu32,
-                    &mut stx as *mut mirage::registry::ffi::statx,
-                )
-            };
-            if rc2 != 0 {
-                probe.fail(format!(
-                    "statx(synth_fd, '', AT_EMPTY_PATH) failed: rc={rc2}, err={}",
-                    probe.last_errno()
-                ));
-            }
-            if rc == 0
-                && rc2 == 0
+            let rc2 =
+                unsafe { sys::statx(synth_fd, c"", libc::AT_EMPTY_PATH, 0x07ffu32, &mut stx) };
+            let ok2 = probe
+                .expect_sys_ok("statx(synth_fd, '', AT_EMPTY_PATH)", rc2)
+                .is_some();
+            if ok1
+                && ok2
                 && (st.st_ino != stx.stx_ino || (st.st_mode & libc::S_IFMT) != libc::S_IFDIR)
             {
                 probe.fail(format!(
@@ -1692,7 +1591,6 @@ fn test_o_tmpfile_and_at_empty_path_across_stat_chown_link_exec(
         // 4. execveat(..., AT_SYMLINK_NOFOLLOW) on symlink -> ELOOP. Run inside a forked child with
         //    `-c exit 99` so if AT_SYMLINK_NOFOLLOW is ignored, the test fails fast instead of
         //    replacing the guest with an interactive shell.
-        let sys_execveat = mirage::registry::generated::Sysnr::execveat.id() as libc::c_long;
         {
             let pid = unsafe { libc::fork() };
             if pid == 0 {
@@ -1703,20 +1601,19 @@ fn test_o_tmpfile_and_at_empty_path_across_stat_chown_link_exec(
                     std::ptr::null(),
                 ];
                 let envp: [*const libc::c_char; 1] = [std::ptr::null()];
-                let rc_nf = unsafe {
-                    libc::syscall(
-                        sys_execveat,
+                match unsafe {
+                    sys::execveat(
                         libc::AT_FDCWD,
-                        c"/work_ep/sh_link".as_ptr(),
+                        c"/work_ep/sh_link",
                         argv.as_ptr(),
                         envp.as_ptr(),
                         libc::AT_SYMLINK_NOFOLLOW,
                     )
-                };
-                if rc_nf == -1 && probe.last_errno() == libc::ELOOP {
-                    unsafe { libc::_exit(0) };
+                } {
+                    Err(Errno::ELOOP) => unsafe { libc::_exit(0) },
+                    Err(e) => unsafe { libc::_exit((e as i32).clamp(1, 98)) },
+                    Ok(_) => unsafe { libc::_exit(99) },
                 }
-                unsafe { libc::_exit(probe.last_errno().clamp(1, 98)) };
             }
             let mut st = 0i32;
             unsafe { libc::waitpid(pid, &mut st, 0) };
@@ -1729,12 +1626,14 @@ fn test_o_tmpfile_and_at_empty_path_across_stat_chown_link_exec(
         }
 
         // 5. execveat(memfd, "", argv, envp, AT_EMPTY_PATH) with a #!/bin/sh script.
-        let sys_memfd_create =
-            mirage::registry::generated::Sysnr::memfd_create.id() as libc::c_long;
-        let mfd = unsafe { libc::syscall(sys_memfd_create, c"ep_script".as_ptr(), 0u32) } as i32;
-        if mfd < 0 {
-            probe.fail(format!("memfd_create failed: {}", probe.last_errno()));
-        } else {
+        let mfd = match unsafe { sys::memfd_create(c"ep_script", 0u32) } {
+            Ok(fd) => fd as i32,
+            Err(e) => {
+                probe.fail(format!("memfd_create failed: {e:?}"));
+                -1
+            }
+        };
+        if mfd >= 0 {
             let script = b"#!/bin/sh\nexit 17\n";
             unsafe {
                 libc::write(mfd, script.as_ptr().cast(), script.len());
@@ -1746,10 +1645,9 @@ fn test_o_tmpfile_and_at_empty_path_across_stat_chown_link_exec(
                 let s_envp: [*const libc::c_char; 2] =
                     [c"PATH=/usr/bin:/bin".as_ptr(), std::ptr::null()];
                 unsafe {
-                    libc::syscall(
-                        sys_execveat,
+                    let _ = sys::execveat(
                         mfd,
-                        c"".as_ptr(),
+                        c"",
                         s_argv.as_ptr(),
                         s_envp.as_ptr(),
                         libc::AT_EMPTY_PATH,
@@ -2283,25 +2181,11 @@ fn test_path_trailing_slash_dotdot_empty_and_deep_symlinks(
                 probe.last_errno()
             ));
         }
-        let sys_execveat = mirage::registry::generated::Sysnr::execveat.id() as libc::c_long;
         let argv: [*const libc::c_char; 2] = [c"empty".as_ptr(), std::ptr::null()];
         let envp: [*const libc::c_char; 1] = [std::ptr::null()];
-        let erc = unsafe {
-            libc::syscall(
-                sys_execveat,
-                libc::AT_FDCWD,
-                c"".as_ptr(),
-                argv.as_ptr(),
-                envp.as_ptr(),
-                0i32,
-            )
-        };
-        if erc != -1 || probe.last_errno() != libc::ENOENT {
-            probe.fail(format!(
-                "execveat(AT_FDCWD, '', 0): expected (-1, ENOENT), got ({erc}, {})",
-                probe.last_errno()
-            ));
-        }
+        probe.expect_sys_err("execveat(AT_FDCWD, '', 0)", Errno::ENOENT, unsafe {
+            sys::execveat(libc::AT_FDCWD, c"", argv.as_ptr(), envp.as_ptr(), 0i32)
+        });
 
         // 4. Deep symlink chain (> 255 total steps, <= 40 symlinks) must succeed.
         match fs::read_to_string("/work_s7/hop9") {
@@ -2397,7 +2281,7 @@ fn test_chdir_getcwd_symlink_and_procfs_magic_links(#[case] gauntlet: Gauntlet) 
             let tgid = unsafe { libc::getpid() };
             let worker_errs: Vec<String> = std::thread::spawn(move || {
                 let mut errs = Vec::new();
-                let tid = unsafe { libc::syscall(libc::SYS_gettid) } as i32;
+                let tid = unsafe { sys::gettid() }.unwrap_or(-1) as i32;
                 for p in [
                     "/proc/thread-self/cwd".to_string(),
                     format!("/proc/{tgid}/cwd"),
@@ -2504,24 +2388,22 @@ fn test_chdir_getcwd_symlink_and_procfs_magic_links(#[case] gauntlet: Gauntlet) 
             probe.fail(format!("chdir(/s7) failed: {}", probe.last_errno()));
             return Ok(());
         }
-        let sys_getcwd = mirage::registry::generated::Sysnr::getcwd.id() as libc::c_long;
         let mut exact_buf = [0u8; 4]; // "/s7\0"
-        let rc = unsafe { libc::syscall(sys_getcwd, exact_buf.as_mut_ptr(), exact_buf.len()) };
-        if rc != 4 || &exact_buf != b"/s7\0" {
+        let exact_len = exact_buf.len();
+        let rc = unsafe { sys::getcwd(&mut exact_buf[..], exact_len) };
+        if rc != Ok(4) || &exact_buf != b"/s7\0" {
             probe.fail(format!(
-                "getcwd(buf, 4) in /s7: expected (4, '/s7\\0'), got ({rc}, {:?}, err={})",
-                exact_buf,
-                probe.last_errno()
+                "getcwd(buf, 4) in /s7: expected (Ok(4), '/s7\\0'), got ({rc:?}, {exact_buf:?})"
             ));
         }
         let mut small_buf = [0xAAu8; 3];
-        let rc_small =
-            unsafe { libc::syscall(sys_getcwd, small_buf.as_mut_ptr(), small_buf.len()) };
-        if rc_small != -1 || probe.last_errno() != libc::ERANGE || small_buf != [0xAA; 3] {
+        let small_len = small_buf.len();
+        probe.expect_sys_err("getcwd(buf, 3) in /s7", Errno::ERANGE, unsafe {
+            sys::getcwd(&mut small_buf[..], small_len)
+        });
+        if small_buf != [0xAA; 3] {
             probe.fail(format!(
-                "getcwd(buf, 3) in /s7: expected (-1, ERANGE, untouched), got ({rc_small}, {}, {:?})",
-                probe.last_errno(),
-                small_buf
+                "getcwd(buf, 3) in /s7 mutated buffer: {small_buf:?}"
             ));
         }
 
@@ -2534,13 +2416,10 @@ fn test_chdir_getcwd_symlink_and_procfs_magic_links(#[case] gauntlet: Gauntlet) 
             probe.fail(format!("rmdir(doomed_dir) failed: {}", probe.last_errno()));
         } else {
             let mut buf = [0u8; 64];
-            let rc_gone = unsafe { libc::syscall(sys_getcwd, buf.as_mut_ptr(), buf.len()) };
-            if rc_gone != -1 || probe.last_errno() != libc::ENOENT {
-                probe.fail(format!(
-                    "getcwd after whiteouted CWD: expected (-1, ENOENT), got ({rc_gone}, {})",
-                    probe.last_errno()
-                ));
-            }
+            let buf_len = buf.len();
+            probe.expect_sys_err("getcwd after whiteouted CWD", Errno::ENOENT, unsafe {
+                sys::getcwd(&mut buf[..], buf_len)
+            });
         }
 
         // 7. chdir("/") succeeds cleanly.

@@ -844,16 +844,9 @@ fn test_identity_getresuid_getresgid_4byte_writes_no_corruption(
             0x3333_3333,
             SENTINEL_B,
         ];
-        let rc = unsafe {
-            libc::syscall(
-                libc::SYS_getresuid,
-                &mut u[1] as *mut u32,
-                &mut u[2] as *mut u32,
-                &mut u[3] as *mut u32,
-            )
-        };
-        if rc != 0 {
-            return Err(format!("getresuid failed: {}", p.last_errno()));
+        {
+            let [_, r, e, s, _] = &mut u;
+            unsafe { sys::getresuid(r, e, s) }.map_err(|e| format!("getresuid failed: {e:?}"))?;
         }
         p.expect_eq(
             "getresuid 4-byte writes",
@@ -868,16 +861,9 @@ fn test_identity_getresuid_getresgid_4byte_writes_no_corruption(
             0x3333_3333,
             SENTINEL_B,
         ];
-        let rc = unsafe {
-            libc::syscall(
-                libc::SYS_getresgid,
-                &mut g[1] as *mut u32,
-                &mut g[2] as *mut u32,
-                &mut g[3] as *mut u32,
-            )
-        };
-        if rc != 0 {
-            return Err(format!("getresgid failed: {}", p.last_errno()));
+        {
+            let [_, r, e, s, _] = &mut g;
+            unsafe { sys::getresgid(r, e, s) }.map_err(|e| format!("getresgid failed: {e:?}"))?;
         }
         p.expect_eq(
             "getresgid 4-byte writes",
@@ -897,11 +883,11 @@ fn test_identity_groups_validation_and_page_boundary(#[case] gauntlet: Gauntlet)
     let unpriv = gauntlet.with_uid(1000).with_gid(1000);
     gauntlet_probe!(&unpriv, |p| {
         let g = [1000u32];
-        p.expect_errno("unprivileged setgroups(1)", Errno::EPERM, || unsafe {
-            libc::syscall(libc::SYS_setgroups, 1usize, g.as_ptr())
+        p.expect_sys_err("unprivileged setgroups(1)", Errno::EPERM, unsafe {
+            sys::setgroups(1usize, g.as_ptr())
         });
-        p.expect_errno("unprivileged setgroups(0)", Errno::EPERM, || unsafe {
-            libc::syscall(libc::SYS_setgroups, 0usize, std::ptr::null::<u32>())
+        p.expect_sys_err("unprivileged setgroups(0)", Errno::EPERM, unsafe {
+            sys::setgroups(0usize, sys::NULL)
         });
     })?;
 
@@ -919,59 +905,49 @@ fn test_identity_groups_validation_and_page_boundary(#[case] gauntlet: Gauntlet)
         }
 
         // setgroups with exact 4-byte reads must NOT fault on the guard page.
-        let rc = unsafe { libc::syscall(libc::SYS_setgroups, 2usize, tail_ptr) };
-        p.expect_eq("setgroups at page boundary", rc, 0);
+        p.expect_sys_ok("setgroups at page boundary", unsafe {
+            sys::setgroups(2usize, tail_ptr)
+        });
 
         // getgroups into exact 8-byte tail before guard page must NOT fault or overflow.
         unsafe {
             tail_ptr.write(0);
             tail_ptr.add(1).write(0);
         }
-        let rc = unsafe { libc::syscall(libc::SYS_getgroups, 2usize, tail_ptr) };
+        let rc = unsafe { sys::getgroups(2usize, tail_ptr) };
         let got = unsafe { [tail_ptr.read(), tail_ptr.add(1).read()] };
-        p.expect_eq("getgroups at page boundary", (rc, got), (2, [101, 202]));
+        p.expect_eq("getgroups at page boundary", (rc, got), (Ok(2), [101, 202]));
 
         // getgroups into buffer with trailing sentinel must not touch element [2].
         let mut buf = [0u32, 0u32, 0xDEAD_BEEF, 0xCAFE_BABE];
-        let rc = unsafe { libc::syscall(libc::SYS_getgroups, 4usize, buf.as_mut_ptr()) };
+        let rc = unsafe { sys::getgroups(4usize, buf.as_mut_ptr()) };
         p.expect_eq(
             "getgroups sentinel intact",
             (rc, buf),
-            (2, [101, 202, 0xDEAD_BEEF, 0xCAFE_BABE]),
+            (Ok(2), [101, 202, 0xDEAD_BEEF, 0xCAFE_BABE]),
         );
 
         // Negative and oversized counts must return EINVAL (never OOM/wrap).
-        for (name, sysnr, count, ptr) in [
-            (
-                "getgroups(-1)",
-                libc::SYS_getgroups,
-                (-1i32) as usize,
-                buf.as_mut_ptr() as u64,
-            ),
-            (
-                "setgroups(-1)",
-                libc::SYS_setgroups,
-                (-1i32) as usize,
-                buf.as_ptr() as u64,
-            ),
-            (
-                "setgroups(65537)",
-                libc::SYS_setgroups,
-                65537usize,
-                buf.as_ptr() as u64,
-            ),
+        for (name, res) in [
+            ("getgroups(-1)", unsafe {
+                sys::getgroups(-1i32, buf.as_mut_ptr())
+            }),
+            ("setgroups(-1)", unsafe {
+                sys::setgroups(-1i32, buf.as_ptr())
+            }),
+            ("setgroups(65537)", unsafe {
+                sys::setgroups(65537usize, buf.as_ptr())
+            }),
         ] {
-            p.expect_errno(name, Errno::EINVAL, || unsafe {
-                libc::syscall(sysnr, count, ptr)
-            });
+            p.expect_sys_err(name, Errno::EINVAL, res);
         }
 
         // NULL buffer with non-zero count must return EFAULT.
-        p.expect_efault("setgroups(1, NULL)", || unsafe {
-            libc::syscall(libc::SYS_setgroups, 1usize, 0u64)
+        p.expect_sys_efault("setgroups(1, NULL)", unsafe {
+            sys::setgroups(1usize, sys::NULL)
         });
-        p.expect_efault("getgroups(2, NULL)", || unsafe {
-            libc::syscall(libc::SYS_getgroups, 2usize, 0u64)
+        p.expect_sys_efault("getgroups(2, NULL)", unsafe {
+            sys::getgroups(2usize, sys::NULL)
         });
     })?;
     Ok(())
@@ -988,94 +964,88 @@ fn test_identity_setfsuid_setfsgid_and_setuid_ruid_invariants(
     let g = gauntlet.with_uid(0).with_gid(0);
     gauntlet_probe!(&g, |p| {
         // 1. `setuid(-1)` and `setgid(-1)` must return EINVAL even as root.
-        p.expect_errno("setuid(-1)", Errno::EINVAL, || unsafe {
-            libc::syscall(libc::SYS_setuid, u32::MAX as u64)
+        p.expect_sys_err("setuid(-1)", Errno::EINVAL, unsafe {
+            sys::setuid(u32::MAX as u64)
         });
-        p.expect_errno("setgid(-1)", Errno::EINVAL, || unsafe {
-            libc::syscall(libc::SYS_setgid, u32::MAX as u64)
+        p.expect_sys_err("setgid(-1)", Errno::EINVAL, unsafe {
+            sys::setgid(u32::MAX as u64)
         });
 
         // 2. `setfsuid(-1)` queries without clobbering uid/euid/fsuid.
-        let prev = unsafe { libc::syscall(libc::SYS_setfsuid, u32::MAX as u64) };
+        let prev = unsafe { sys::setfsuid(u32::MAX as u64) };
         let uid = unsafe { libc::getuid() };
         let euid = unsafe { libc::geteuid() };
-        p.expect_eq("setfsuid(-1) state", (prev, uid, euid), (0, 0, 0));
+        p.expect_eq("setfsuid(-1) state", (prev, uid, euid), (Ok(0), 0, 0));
 
         // 3. Privileged `setfsuid(500)` / `setfsgid(600)` must NOT change uid/euid/gid/egid.
-        let old_fsuid = unsafe { libc::syscall(libc::SYS_setfsuid, 500u64) };
-        let cur_fsuid = unsafe { libc::syscall(libc::SYS_setfsuid, u32::MAX as u64) };
-        let old_fsgid = unsafe { libc::syscall(libc::SYS_setfsgid, 600u64) };
-        let cur_fsgid = unsafe { libc::syscall(libc::SYS_setfsgid, u32::MAX as u64) };
+        let old_fsuid = unsafe { sys::setfsuid(500u64) };
+        let cur_fsuid = unsafe { sys::setfsuid(u32::MAX as u64) };
+        let old_fsgid = unsafe { sys::setfsgid(600u64) };
+        let cur_fsgid = unsafe { sys::setfsgid(u32::MAX as u64) };
         p.expect_eq(
             "setfsuid(500) mismatch",
             (old_fsuid, cur_fsuid, unsafe { libc::getuid() }, unsafe {
                 libc::geteuid()
             }),
-            (0, 500, 0, 0),
+            (Ok(0), Ok(500), 0, 0),
         );
         p.expect_eq(
             "setfsgid(600) mismatch",
             (old_fsgid, cur_fsgid, unsafe { libc::getgid() }, unsafe {
                 libc::getegid()
             }),
-            (0, 600, 0, 0),
+            (Ok(0), Ok(600), 0, 0),
         );
 
         // 4. Drop to rgid=1000, egid=1000, sgid=2000 FIRST (while still root),
         // then drop ruid=1000, euid=1000, suid=2000. Both must sync fsgid/fsuid.
-        if unsafe { libc::syscall(libc::SYS_setresgid, 1000u64, 1000u64, 2000u64) } != 0 {
-            return Err(format!("setresgid failed: {}", p.last_errno()));
-        }
-        if unsafe { libc::syscall(libc::SYS_setresuid, 1000u64, 1000u64, 2000u64) } != 0 {
-            return Err(format!("setresuid failed: {}", p.last_errno()));
-        }
-        let synced_fsuid = unsafe { libc::syscall(libc::SYS_setfsuid, u32::MAX as u64) };
-        let synced_fsgid = unsafe { libc::syscall(libc::SYS_setfsgid, u32::MAX as u64) };
+        unsafe { sys::setresgid(1000u64, 1000u64, 2000u64) }
+            .map_err(|e| format!("setresgid failed: {e:?}"))?;
+        unsafe { sys::setresuid(1000u64, 1000u64, 2000u64) }
+            .map_err(|e| format!("setresuid failed: {e:?}"))?;
+        let synced_fsuid = unsafe { sys::setfsuid(u32::MAX as u64) };
+        let synced_fsgid = unsafe { sys::setfsgid(u32::MAX as u64) };
         p.expect_eq(
             "fsuid/fsgid synced after setresuid/setresgid",
             (synced_fsuid, synced_fsgid),
-            (1000, 1000),
+            (Ok(1000), Ok(1000)),
         );
 
         // Unprivileged `setfsuid(9999)` / `setfsgid(9999)` must leave values unchanged.
-        let ret = unsafe { libc::syscall(libc::SYS_setfsuid, 9999u64) };
-        let after = unsafe { libc::syscall(libc::SYS_setfsuid, u32::MAX as u64) };
-        p.expect_eq("unprivileged setfsuid(9999)", (ret, after), (1000, 1000));
-        let ret_g = unsafe { libc::syscall(libc::SYS_setfsgid, 9999u64) };
-        let after_g = unsafe { libc::syscall(libc::SYS_setfsgid, u32::MAX as u64) };
+        let ret = unsafe { sys::setfsuid(9999u64) };
+        let after = unsafe { sys::setfsuid(u32::MAX as u64) };
+        p.expect_eq(
+            "unprivileged setfsuid(9999)",
+            (ret, after),
+            (Ok(1000), Ok(1000)),
+        );
+        let ret_g = unsafe { sys::setfsgid(9999u64) };
+        let after_g = unsafe { sys::setfsgid(u32::MAX as u64) };
         p.expect_eq(
             "unprivileged setfsgid(9999)",
             (ret_g, after_g),
-            (1000, 1000),
+            (Ok(1000), Ok(1000)),
         );
 
         // Unprivileged `setuid(suid=2000)` must change euid/fsuid to 2000 while keeping
         // getuid()==1000!
-        p.expect_eq(
-            "unprivileged setuid(2000)",
-            unsafe { libc::syscall(libc::SYS_setuid, 2000u64) },
-            0,
-        );
+        p.expect_sys_ok("unprivileged setuid(2000)", unsafe { sys::setuid(2000u64) });
         let (uid, euid) = (unsafe { libc::getuid() }, unsafe { libc::geteuid() });
-        let fsuid = unsafe { libc::syscall(libc::SYS_setfsuid, u32::MAX as u64) };
+        let fsuid = unsafe { sys::setfsuid(u32::MAX as u64) };
         p.expect_eq(
             "unprivileged setuid(suid)",
             (uid, euid, fsuid),
-            (1000, 2000, 2000),
+            (1000, 2000, Ok(2000)),
         );
 
         // Same for unprivileged `setgid(sgid=2000)`.
-        p.expect_eq(
-            "unprivileged setgid(2000)",
-            unsafe { libc::syscall(libc::SYS_setgid, 2000u64) },
-            0,
-        );
+        p.expect_sys_ok("unprivileged setgid(2000)", unsafe { sys::setgid(2000u64) });
         let (gid, egid) = (unsafe { libc::getgid() }, unsafe { libc::getegid() });
-        let fsgid = unsafe { libc::syscall(libc::SYS_setfsgid, u32::MAX as u64) };
+        let fsgid = unsafe { sys::setfsgid(u32::MAX as u64) };
         p.expect_eq(
             "unprivileged setgid(sgid)",
             (gid, egid, fsgid),
-            (1000, 2000, 2000),
+            (1000, 2000, Ok(2000)),
         );
     })?;
     Ok(())
@@ -1247,47 +1217,24 @@ fn test_seccomp_bypass_blocks_unshare_caps_and_rlimits(#[case] gauntlet: Gauntle
     // 1. Virtual root run: checks bypass blocks, unshare, capget/capset, rlimits.
     let root_g = gauntlet.with_uid(0).with_gid(0);
     gauntlet_probe!(&root_g, |p| {
-        use mirage::registry::generated::Sysnr;
-
         // A. Bypass syscalls blocked with ENOSYS.
-        p.expect_errno("io_uring_setup", Errno::ENOSYS, || unsafe {
-            libc::syscall(
-                Sysnr::io_uring_setup.id() as libc::c_long,
-                1u32,
-                std::ptr::null_mut::<libc::c_void>(),
-            )
+        p.expect_sys_err("io_uring_setup", Errno::ENOSYS, unsafe {
+            sys::io_uring_setup(1u32, sys::NULL)
         });
-        p.expect_errno("landlock_create_ruleset", Errno::ENOSYS, || unsafe {
-            libc::syscall(
-                Sysnr::landlock_create_ruleset.id() as libc::c_long,
-                std::ptr::null::<libc::c_void>(),
-                0usize,
-                0u32,
-            )
+        p.expect_sys_err("landlock_create_ruleset", Errno::ENOSYS, unsafe {
+            sys::landlock_create_ruleset(sys::NULL, 0usize, 0u32)
         });
 
         // B. Mount/namespace/handle-open syscalls blocked with EPERM.
         p.expect_errno("chroot", Errno::EPERM, || unsafe {
             libc::chroot(c"/".as_ptr()) as libc::c_long
         });
-        p.expect_errno("setns", Errno::EPERM, || unsafe {
-            libc::syscall(libc::SYS_setns, -1i32, 0i32)
+        p.expect_sys_err("setns", Errno::EPERM, unsafe { sys::setns(-1i32, 0i32) });
+        p.expect_sys_err("open_tree", Errno::EPERM, unsafe {
+            sys::open_tree(libc::AT_FDCWD, c"/", 0u32)
         });
-        p.expect_errno("open_tree", Errno::EPERM, || unsafe {
-            libc::syscall(
-                Sysnr::open_tree.id() as libc::c_long,
-                libc::AT_FDCWD,
-                c"/".as_ptr(),
-                0u32,
-            )
-        });
-        p.expect_errno("open_by_handle_at", Errno::EPERM, || unsafe {
-            libc::syscall(
-                libc::SYS_open_by_handle_at,
-                libc::AT_FDCWD,
-                std::ptr::null::<libc::c_void>(),
-                0i32,
-            )
+        p.expect_sys_err("open_by_handle_at", Errno::EPERM, unsafe {
+            sys::open_by_handle_at(libc::AT_FDCWD, sys::NULL, 0i32)
         });
 
         // C. unshare(CLONE_NEWUSER/CLONE_NEWNS) -> EPERM; unshare(CLONE_FILES|CLONE_FS)
@@ -1335,59 +1282,38 @@ fn test_seccomp_bypass_blocks_unshare_caps_and_rlimits(#[case] gauntlet: Gauntle
         }
         const LINUX_CAP_V3: u32 = 0x2008_0522;
         let mut hdr = CapHeader { version: 0, pid: 0 };
-        let rc = unsafe {
-            libc::syscall(
-                libc::SYS_capget,
-                &mut hdr as *mut CapHeader,
-                std::ptr::null_mut::<CapData>(),
-            )
-        };
-        p.expect_eq("capget version probe", (rc, hdr.version), (0, LINUX_CAP_V3));
+        let rc = unsafe { sys::capget(&mut hdr as *mut CapHeader, sys::NULL) };
+        p.expect_eq(
+            "capget version probe",
+            (rc, hdr.version),
+            (Ok(0), LINUX_CAP_V3),
+        );
         let mut data = [CapData::default(); 2];
-        let rc = unsafe {
-            libc::syscall(
-                libc::SYS_capget,
-                &mut hdr as *mut CapHeader,
-                data.as_mut_ptr(),
-            )
-        };
+        let rc = unsafe { sys::capget(&mut hdr as *mut CapHeader, data.as_mut_ptr()) };
         p.expect_eq(
             "capget root full low-32 caps",
             (rc, data[0].effective, data[0].permitted),
-            (0, u32::MAX, u32::MAX),
+            (Ok(0), u32::MAX, u32::MAX),
         );
         // Drop CAP_CHOWN (bit 0) via capset and verify capget reflects it.
         data[0].effective &= !1u32;
         data[0].permitted &= !1u32;
-        let rc =
-            unsafe { libc::syscall(libc::SYS_capset, &mut hdr as *mut CapHeader, data.as_ptr()) };
-        if rc != 0 {
-            p.fail(format!(
-                "capset drop failed: rc={rc} err={}",
-                p.last_errno()
-            ));
-        } else {
+        if p.expect_sys_ok("capset drop", unsafe {
+            sys::capset(&mut hdr as *mut CapHeader, data.as_ptr())
+        })
+        .is_some()
+        {
             let mut reread = [CapData::default(); 2];
-            let rc = unsafe {
-                libc::syscall(
-                    libc::SYS_capget,
-                    &mut hdr as *mut CapHeader,
-                    reread.as_mut_ptr(),
-                )
-            };
+            let rc = unsafe { sys::capget(&mut hdr as *mut CapHeader, reread.as_mut_ptr()) };
             p.expect_eq(
                 "capget after capset drop",
                 (rc, reread[0].effective & 1, reread[0].permitted & 1),
-                (0, 0, 0),
+                (Ok(0), 0, 0),
             );
             // Raising dropped bit back into permitted must fail EPERM.
             reread[0].permitted |= 1;
-            p.expect_errno("capset re-raise dropped bit", Errno::EPERM, || unsafe {
-                libc::syscall(
-                    libc::SYS_capset,
-                    &mut hdr as *mut CapHeader,
-                    reread.as_ptr(),
-                )
+            p.expect_sys_err("capset re-raise dropped bit", Errno::EPERM, unsafe {
+                sys::capset(&mut hdr as *mut CapHeader, reread.as_ptr())
             });
         }
 
@@ -1403,8 +1329,13 @@ fn test_seccomp_bypass_blocks_unshare_caps_and_rlimits(#[case] gauntlet: Gauntle
             rc == 0 && rl.rlim_cur != libc::RLIM_INFINITY && rl.rlim_cur != 0,
             format!("rc={rc} cur={} max={}", rl.rlim_cur, rl.rlim_max),
         );
-        p.expect_errno("getrlimit(99)", Errno::EINVAL, || unsafe {
-            libc::syscall(libc::SYS_getrlimit, 99i32, &mut rl as *mut libc::rlimit)
+        #[cfg(target_arch = "x86_64")]
+        p.expect_sys_err("getrlimit(99)", Errno::EINVAL, unsafe {
+            sys::getrlimit(99i32, &mut rl)
+        });
+        #[cfg(not(target_arch = "x86_64"))]
+        p.expect_sys_err("prlimit64(99)", Errno::EINVAL, unsafe {
+            sys::prlimit64(0i32, 99i32, sys::NULL, &mut rl)
         });
         let bad_rl = libc::rlimit {
             rlim_cur: 2048,
@@ -1413,23 +1344,11 @@ fn test_seccomp_bypass_blocks_unshare_caps_and_rlimits(#[case] gauntlet: Gauntle
         p.expect_errno("setrlimit(cur>max)", Errno::EINVAL, || unsafe {
             libc::setrlimit(libc::RLIMIT_NOFILE, &bad_rl) as libc::c_long
         });
-        p.expect_errno("prlimit64(-5)", Errno::EINVAL, || unsafe {
-            libc::syscall(
-                libc::SYS_prlimit64,
-                -5i32,
-                libc::RLIMIT_NOFILE,
-                std::ptr::null::<libc::rlimit>(),
-                &mut rl as *mut libc::rlimit,
-            )
+        p.expect_sys_err("prlimit64(-5)", Errno::EINVAL, unsafe {
+            sys::prlimit64(-5i32, libc::RLIMIT_NOFILE, sys::NULL, &mut rl)
         });
-        p.expect_errno("prlimit64(nonexistent)", Errno::ESRCH, || unsafe {
-            libc::syscall(
-                libc::SYS_prlimit64,
-                1_999_999i32,
-                libc::RLIMIT_NOFILE,
-                std::ptr::null::<libc::rlimit>(),
-                &mut rl as *mut libc::rlimit,
-            )
+        p.expect_sys_err("prlimit64(nonexistent)", Errno::ESRCH, unsafe {
+            sys::prlimit64(1_999_999i32, libc::RLIMIT_NOFILE, sys::NULL, &mut rl)
         });
         let tgid = unsafe { libc::getpid() };
         let worker_ok = std::thread::spawn(move || {
@@ -1437,20 +1356,11 @@ fn test_seccomp_bypass_blocks_unshare_caps_and_rlimits(#[case] gauntlet: Gauntle
                 rlim_cur: 0,
                 rlim_max: 0,
             };
-            let rc = unsafe {
-                libc::syscall(
-                    libc::SYS_prlimit64,
-                    tgid,
-                    libc::RLIMIT_NOFILE,
-                    std::ptr::null::<libc::rlimit>(),
-                    &mut wrl as *mut libc::rlimit,
-                )
-            };
-            (rc, io::Error::last_os_error().raw_os_error().unwrap_or(0))
+            unsafe { sys::prlimit64(tgid, libc::RLIMIT_NOFILE, sys::NULL, &mut wrl) }
         })
         .join()
         .unwrap();
-        p.expect_eq("worker prlimit64(tgid)", worker_ok.0, 0);
+        p.expect_sys_ok("worker prlimit64(tgid)", worker_ok);
     })?;
 
     // 2. Unprivileged run: raising hard rlimit max must fail EPERM.
@@ -1534,19 +1444,18 @@ fn test_virtual_chown_suid_and_merged_dir_nlink(#[case] gauntlet: Gauntlet) -> R
         p.expect_eq("fstat after fchown", (fm.uid(), fm.gid()), (2345, 6789));
         let mut stx: mirage::registry::ffi::statx = Default::default();
         let rc = unsafe {
-            libc::syscall(
-                libc::SYS_statx,
+            sys::statx(
                 libc::AT_FDCWD,
-                c"/ovl_s21/owned_moved.txt".as_ptr(),
+                c"/ovl_s21/owned_moved.txt",
                 0i32,
                 0x07FFu32,
-                &mut stx as *mut mirage::registry::ffi::statx,
+                &mut stx,
             )
         };
         p.expect_eq(
             "statx after fchown",
             (rc, stx.stx_uid, stx.stx_gid),
-            (0, 2345, 6789),
+            (Ok(0), 2345, 6789),
         );
 
         // 4. S_ISUID / S_ISGID preserved via chmod.
@@ -1563,20 +1472,11 @@ fn test_virtual_chown_suid_and_merged_dir_nlink(#[case] gauntlet: Gauntlet) -> R
         let ovl_meta = fs::metadata("/ovl_s21").map_err(|e| e.to_string())?;
         p.expect_eq("merged overlay dir st_nlink", ovl_meta.nlink(), 5);
         let mut stx_dir: mirage::registry::ffi::statx = Default::default();
-        let rc = unsafe {
-            libc::syscall(
-                libc::SYS_statx,
-                libc::AT_FDCWD,
-                c"/ovl_s21".as_ptr(),
-                0i32,
-                0x07FFu32,
-                &mut stx_dir as *mut mirage::registry::ffi::statx,
-            )
-        };
+        let rc = unsafe { sys::statx(libc::AT_FDCWD, c"/ovl_s21", 0i32, 0x07FFu32, &mut stx_dir) };
         p.expect_eq(
             "merged overlay dir statx stx_nlink",
             (rc, stx_dir.stx_nlink),
-            (0, 5),
+            (Ok(0), 5),
         );
 
         // 6. Virtual ancestor /virt_s21 with 2 child mounts has st_nlink == 4 (2 + 2).
