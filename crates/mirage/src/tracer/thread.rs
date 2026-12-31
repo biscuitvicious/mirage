@@ -294,6 +294,18 @@ impl TracedThread {
     ) -> Result<ThreadAction> {
         match signal {
             SIGTRAP | SIGCONT => {
+                if let Some((addr, guest_tid)) = self.work.pending.child_settid.take()
+                    && let Err(e) = self
+                        .tracee
+                        .memory
+                        .write_bytes(addr, &guest_tid.to_ne_bytes())
+                {
+                    // Linux ignores `put_user` faults for CLONE_CHILD_SETTID.
+                    debug!(
+                        ?e,
+                        addr, guest_tid, "Failed to rewrite CLONE_CHILD_SETTID at initial stop"
+                    );
+                }
                 self.work.in_group_stop = false;
                 trace!(?signal, "PTRACE_EVENT_STOP non-group-stop/wakeup, resuming");
                 Ok(ThreadAction::Resume)

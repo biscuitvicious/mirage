@@ -38,11 +38,24 @@ const UTSNAME_NODENAME_OFFSET: usize = UTS_FIELD_LEN;
 const UTSNAME_DOMAINNAME_OFFSET: usize = 5 * UTS_FIELD_LEN;
 
 pub fn capture_clone_flags(thread: &mut TracedThread, syscall: &CurrentSyscall) {
-    thread.work.pending.clone_flags = Some(syscall.args[0]);
-    trace!(flags = syscall.args[0], "Captured clone flags at entry");
+    let flags = syscall.args[0];
+    let parent_tidptr = syscall.args[2];
+    #[cfg(target_arch = "x86_64")]
+    let child_tidptr = syscall.args[3];
+    #[cfg(target_arch = "aarch64")]
+    let child_tidptr = syscall.args[4];
+
+    thread.work.pending.clone_flags = Some(flags);
+    thread.work.pending.clone_parent_tidptr = (parent_tidptr != 0).then_some(parent_tidptr);
+    thread.work.pending.clone_child_tidptr = (child_tidptr != 0).then_some(child_tidptr);
+    trace!(
+        flags,
+        parent_tidptr, child_tidptr, "Captured clone flags at entry"
+    );
 }
 
-/// Captures `clone_args.flags` (offset 0 of `args[0]`) for `clone3(2)`.
+/// Captures `clone_args.flags`, `child_tid`, and `parent_tid` (first 32 bytes
+/// of `args[0]`) for `clone3(2)`.
 ///
 /// Linux validates `size < CLONE_ARGS_SIZE_VER0 (64)` (`EINVAL`) before
 /// copying `cl_args`, so undersized or null calls pass through to the kernel.
@@ -55,17 +68,39 @@ pub fn capture_clone3_flags(
     let cl_args_ptr = syscall.args[0];
     let size = syscall.args[1];
     if cl_args_ptr == 0 || size < CLONE_ARGS_SIZE_VER0 {
-        thread.work.pending.clone_flags = None;
+        clear_clone_flags(thread);
         return Ok(ControlFlow::Continue(()));
     }
 
-    let Some(flags) = super::try_guest_entry(thread, syscall, |mem| mem.read_word(cl_args_ptr))?
+    let Some(bytes) = super::try_guest_entry(thread, syscall, |mem| {
+        let raw = mem.read_bytes(cl_args_ptr, 32)?;
+        if raw.len() != 32 {
+            return Err(Errno::EFAULT);
+        }
+        Ok(raw)
+    })?
     else {
         return Ok(ControlFlow::Break(()));
     };
+
+    let flags = u64::from_ne_bytes(bytes[0..8].try_into().unwrap());
+    let child_tidptr = u64::from_ne_bytes(bytes[16..24].try_into().unwrap());
+    let parent_tidptr = u64::from_ne_bytes(bytes[24..32].try_into().unwrap());
+
     thread.work.pending.clone_flags = Some(flags);
-    trace!(flags, "Captured clone3 flags at entry");
+    thread.work.pending.clone_parent_tidptr = (parent_tidptr != 0).then_some(parent_tidptr);
+    thread.work.pending.clone_child_tidptr = (child_tidptr != 0).then_some(child_tidptr);
+    trace!(
+        flags,
+        parent_tidptr, child_tidptr, "Captured clone3 flags at entry"
+    );
     Ok(ControlFlow::Continue(()))
+}
+
+pub fn capture_fork_flags(thread: &mut TracedThread, flags: u64) {
+    thread.work.pending.clone_flags = Some(flags);
+    thread.work.pending.clone_parent_tidptr = None;
+    thread.work.pending.clone_child_tidptr = None;
 }
 
 pub fn capture_exit_status(thread: &mut TracedThread, syscall: &CurrentSyscall) {
@@ -78,6 +113,8 @@ pub fn capture_exit_status(thread: &mut TracedThread, syscall: &CurrentSyscall) 
 
 pub fn clear_clone_flags(thread: &mut TracedThread) {
     thread.work.pending.clone_flags = None;
+    thread.work.pending.clone_parent_tidptr = None;
+    thread.work.pending.clone_child_tidptr = None;
 }
 
 /// Intercept getuid/geteuid/getgid/getegid and return the virtual identity.

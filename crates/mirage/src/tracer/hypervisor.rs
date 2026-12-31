@@ -226,6 +226,10 @@ pub struct Hypervisor {
     /// sharing the same `MmState` completes an in-flight scratch `mmap`
     /// injection. Re-dispatched as soon as `pending_scratch_area` clears.
     scratch_held_threads: Vec<(Pid, WaitStatus)>,
+    /// Cloning parent threads held stopped at `PTRACE_EVENT_CLONE`/`FORK`/
+    /// `VFORK` until `(child_pid)` reaches its initial `PTRACE_EVENT_STOP` and
+    /// finishes rewriting `CLONE_CHILD_SETTID`.
+    child_init_held_parents: Vec<(Pid, Pid)>,
 }
 
 /// Action when `waitpid(non_leader_pid, WNOHANG | __WALL)` returns `ECHILD`.
@@ -454,6 +458,7 @@ impl Hypervisor {
             ctrl_closed,
             pipes: HashMap::new(),
             scratch_held_threads: Vec::new(),
+            child_init_held_parents: Vec::new(),
         }
     }
 
@@ -922,6 +927,12 @@ impl Hypervisor {
                         }
                         // Gone: drop it.
                         self.threads.remove(&pid);
+                        self.child_init_held_parents.retain(|(p, _)| *p != pid);
+                        if !self.child_init_held_parents.is_empty()
+                            && let Err(e) = self.release_child_init_waiters()
+                        {
+                            warn!(error = ?e, "Failed to release child-init waiters after ECHILD");
+                        }
                     }
                     Err(e) => {
                         warn!(?pid, error = ?e, "waitpid sweep failed");
@@ -1190,6 +1201,12 @@ impl Hypervisor {
             }
             for dead in dead_pids {
                 self.threads.remove(&dead);
+                self.child_init_held_parents.retain(|(p, _)| *p != dead);
+            }
+            if !self.child_init_held_parents.is_empty()
+                && let Err(e) = self.release_child_init_waiters()
+            {
+                warn!(error = ?e, "Failed to release child-init waiters after ECHILD");
             }
             if self.threads.is_empty() {
                 return Err(nix::errno::Errno::ECHILD);
@@ -1211,6 +1228,8 @@ impl Hypervisor {
     fn dispatch_wait_status(&mut self, pid: Pid, status: WaitStatus) -> anyhow::Result<()> {
         let span = debug_span!("dispatch", ?pid);
         let _ = span.enter();
+
+        self.child_init_held_parents.retain(|(p, _)| *p != pid);
 
         let mut thread = if matches!(
             status,
@@ -1266,60 +1285,18 @@ impl Hypervisor {
                 self.threads.insert(pid, thread);
                 self.scratch_held_threads.push((pid, status));
             }
+            Ok(ThreadAction::HoldForChildInit(child_pid)) => {
+                debug!(
+                    ?pid,
+                    ?child_pid,
+                    "Holding parent stopped until child finishes CLONE_CHILD_SETTID rewrite"
+                );
+                self.threads.insert(pid, thread);
+                self.child_init_held_parents.push((pid, child_pid));
+            }
             Ok(thread_action @ ThreadAction::Resume)
             | Ok(thread_action @ ThreadAction::Signal(_)) => {
-                // Only record exit_group status for a tracked root TGID (never
-                // let a forked child's exit_group clobber the root's exit
-                // status) and mask to Linux's 8-bit wait status code.
-                if let Some(status) = thread.work.pending.exit_group_status.take()
-                    && let Some(&root_idx) = self.root_index.get(&Pid::from_raw(thread.tgid))
-                {
-                    debug!(
-                        status,
-                        "exit_group detected on root, setting process exit status"
-                    );
-                    self.roots[root_idx].exit_status = Some(((status as u32) & 0xff) << 8);
-                }
-
-                let seccomp = self.roots[self.root_idx_of(&thread.stats)].seccomp;
-                match thread.resume(seccomp, thread_action) {
-                    Ok(_) => {
-                        self.threads.insert(pid, thread);
-                    }
-                    Err(e) => {
-                        let mut mm = thread.env.mm.lock();
-                        if mm.pending_scratch_area == Some(pid) {
-                            mm.pending_scratch_area = None;
-                        }
-                        drop(mm);
-                        if error_has_errno(&e, nix::errno::Errno::ESRCH) {
-                            // Keep tracked: a concurrent exit_group SIGKILL can
-                            // race the thread into PTRACE_EVENT_EXIT; waitpid
-                            // will resume/reap it or prune it on ECHILD.
-                            debug!(
-                                ?pid,
-                                "Resume failed with ESRCH; keeping thread tracked until waitpid confirms exit."
-                            );
-                            self.threads.insert(pid, thread);
-                        } else {
-                            error!(error = ?e, "Failed to resume process. Force-resuming with SIGKILL.");
-                            // ptrace::cont delivers the signal AND resumes execution;
-                            // keep the thread tracked on Ok or ESRCH so waitpid
-                            // observes PTRACE_EVENT_EXIT / exit or prunes on ECHILD.
-                            let cont_res = ptrace::cont(pid, SIGKILL);
-                            if keep_tracked_after_ptrace(&cont_res) {
-                                self.threads.insert(pid, thread);
-                            } else if let Err(e) = cont_res {
-                                warn!("Failed to deliver SIGKILL to {}: {}", pid, e);
-                                if let Some(&root_idx) = self.root_index.get(&pid) {
-                                    self.roots[root_idx]
-                                        .exit_status
-                                        .get_or_insert(libc::SIGKILL as u32);
-                                }
-                            }
-                        }
-                    }
-                }
+                self.resume_or_kill_thread(pid, thread, thread_action);
             }
             Ok(ThreadAction::Reap) => {
                 debug!("Process exited, detaching");
@@ -1367,6 +1344,7 @@ impl Hypervisor {
                         debug!(?pid, error = ?resume_res, "Resume after EIO/ESRCH failed.");
                     }
                     self.release_ready_scratch_waiters()?;
+                    self.release_child_init_waiters()?;
                     return Ok(());
                 }
 
@@ -1417,6 +1395,95 @@ impl Hypervisor {
         }
 
         self.release_ready_scratch_waiters()?;
+        self.release_child_init_waiters()?;
+        Ok(())
+    }
+
+    fn resume_or_kill_thread(
+        &mut self,
+        pid: Pid,
+        mut thread: TracedThread,
+        thread_action: ThreadAction,
+    ) {
+        // Only record exit_group status for a tracked root TGID (never let a
+        // forked child's exit_group clobber the root's exit status) and mask
+        // to Linux's 8-bit wait status code.
+        if let Some(status) = thread.work.pending.exit_group_status.take()
+            && let Some(&root_idx) = self.root_index.get(&Pid::from_raw(thread.tgid))
+        {
+            debug!(
+                status,
+                "exit_group detected on root, setting process exit status"
+            );
+            self.roots[root_idx].exit_status = Some(((status as u32) & 0xff) << 8);
+        }
+
+        let seccomp = self.roots[self.root_idx_of(&thread.stats)].seccomp;
+        match thread.resume(seccomp, thread_action) {
+            Ok(_) => {
+                self.threads.insert(pid, thread);
+            }
+            Err(e) => {
+                let mut mm = thread.env.mm.lock();
+                if mm.pending_scratch_area == Some(pid) {
+                    mm.pending_scratch_area = None;
+                }
+                drop(mm);
+                if error_has_errno(&e, nix::errno::Errno::ESRCH) {
+                    // Keep tracked: a concurrent exit_group SIGKILL can race
+                    // the thread into PTRACE_EVENT_EXIT; waitpid will
+                    // resume/reap it or prune it on ECHILD.
+                    debug!(
+                        ?pid,
+                        "Resume failed with ESRCH; keeping thread tracked until waitpid confirms exit."
+                    );
+                    self.threads.insert(pid, thread);
+                } else {
+                    error!(error = ?e, "Failed to resume process. Force-resuming with SIGKILL.");
+                    // ptrace::cont delivers the signal AND resumes execution;
+                    // keep the thread tracked on Ok or ESRCH so waitpid
+                    // observes PTRACE_EVENT_EXIT / exit or prunes on ECHILD.
+                    let cont_res = ptrace::cont(pid, SIGKILL);
+                    if keep_tracked_after_ptrace(&cont_res) {
+                        self.threads.insert(pid, thread);
+                    } else if let Err(e) = cont_res {
+                        warn!("Failed to deliver SIGKILL to {}: {}", pid, e);
+                        if let Some(&root_idx) = self.root_index.get(&pid) {
+                            self.roots[root_idx]
+                                .exit_status
+                                .get_or_insert(libc::SIGKILL as u32);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Resumes any cloning parents held while their `CLONE_VM` child reached
+    /// its initial `PTRACE_EVENT_STOP` to finish rewriting `CLONE_CHILD_SETTID`.
+    fn release_child_init_waiters(&mut self) -> anyhow::Result<()> {
+        if self.child_init_held_parents.is_empty() {
+            return Ok(());
+        }
+        let mut still_waiting = Vec::new();
+        let mut ready = Vec::new();
+        for (parent_pid, child_pid) in std::mem::take(&mut self.child_init_held_parents) {
+            let child_ready = self
+                .threads
+                .get(&child_pid)
+                .is_none_or(|c| c.work.pending.child_settid.is_none());
+            if child_ready {
+                ready.push(parent_pid);
+            } else {
+                still_waiting.push((parent_pid, child_pid));
+            }
+        }
+        self.child_init_held_parents = still_waiting;
+        for parent_pid in ready {
+            if let Some(parent) = self.threads.remove(&parent_pid) {
+                self.resume_or_kill_thread(parent_pid, parent, ThreadAction::Resume);
+            }
+        }
         Ok(())
     }
 

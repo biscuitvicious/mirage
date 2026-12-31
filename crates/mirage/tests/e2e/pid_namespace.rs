@@ -743,3 +743,526 @@ fn test_init_mode_out_of_tree_signal_zeroes_si_pid(#[case] gauntlet: Gauntlet) -
     );
     Ok(())
 }
+
+/// Verifies `fork`/`clone`/`clone3` return-value translation,
+/// `CLONE_PARENT_SETTID`/`CLONE_CHILD_SETTID` rewriting (`raise`, `pthread_kill`,
+/// `pthread_join`), bidirectional `wait4`/`waitid` translation (including
+/// `WNOHANG` and `siginfo_t.si_pid`), and `std::process::Command` coherence in
+/// `--init` mode.
+#[apply(gauntlet_lib_test)]
+fn test_init_mode_fork_clone_return_values_and_wait4_waitid(
+    #[case] gauntlet: Gauntlet,
+) -> Result<()> {
+    const CLD_EXITED: i32 = 1;
+
+    let host_tracer_pid = std::process::id();
+    let g = gauntlet
+        .with_init(true)
+        .with_env("HOST_TRACER_PID", host_tracer_pid.to_string());
+
+    gauntlet_probe!(&g, |p| {
+        let host_tracer_pid: i32 = std::env::var("HOST_TRACER_PID")
+            .expect("HOST_TRACER_PID env")
+            .parse()
+            .expect("valid host PID");
+
+        let wait_count = |counter: &AtomicI32, target: i32| -> bool {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+            while counter.load(Ordering::Acquire) < target {
+                if std::time::Instant::now() >= deadline {
+                    return false;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            true
+        };
+
+        let read_i32 = |fd: i32| -> i32 {
+            let mut val = -1i32;
+            let mut got = 0usize;
+            while got < 4 {
+                let n = unsafe {
+                    libc::read(
+                        fd,
+                        (&mut val as *mut i32 as *mut u8).add(got).cast(),
+                        4 - got,
+                    )
+                };
+                if n <= 0 {
+                    break;
+                }
+                got += n as usize;
+            }
+            val
+        };
+
+        unsafe { install_siginfo_handler(libc::SIGUSR1, sigusr1_handler) }
+            .map_err(|e| format!("sigaction SIGUSR1 failed: {e}"))?;
+
+        // 1. fork() returns guest PID, child raise() uses rewritten CLONE_CHILD_SETTID,
+        //    and wait4() validates/translates bidirectionally.
+        let mut c2p = [0i32; 2];
+        let mut p2c = [0i32; 2];
+        if unsafe { libc::pipe(c2p.as_mut_ptr()) } != 0
+            || unsafe { libc::pipe(p2c.as_mut_ptr()) } != 0
+        {
+            return Err(format!("pipe failed: {}", io::Error::last_os_error()));
+        }
+
+        let fork_ret = unsafe { libc::fork() };
+        if fork_ret < 0 {
+            return Err(format!("fork failed: {}", io::Error::last_os_error()));
+        }
+        if fork_ret == 0 {
+            unsafe {
+                libc::close(c2p[0]);
+                libc::close(p2c[1]);
+            }
+            SIG_USR1_COUNT.store(0, Ordering::Release);
+            let raised = unsafe { libc::raise(libc::SIGUSR1) };
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+            while SIG_USR1_COUNT.load(Ordering::Acquire) < 1 && std::time::Instant::now() < deadline
+            {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            let my_guest_pid = unsafe { sys::getpid() }.unwrap_or(-1) as i32;
+            let report = [my_guest_pid, raised, SIG_USR1_COUNT.load(Ordering::Acquire)];
+            unsafe {
+                libc::write(
+                    c2p[1],
+                    report.as_ptr().cast(),
+                    std::mem::size_of_val(&report),
+                );
+                let mut go = 0u8;
+                libc::read(p2c[0], &mut go as *mut u8 as *mut libc::c_void, 1);
+                libc::close(c2p[1]);
+                libc::close(p2c[0]);
+                libc::_exit(19);
+            }
+        }
+        unsafe {
+            libc::close(c2p[1]);
+            libc::close(p2c[0]);
+        }
+        let child_guest_pid = read_i32(c2p[0]);
+        let child_raised = read_i32(c2p[0]);
+        let child_sig_count = read_i32(c2p[0]);
+        unsafe { libc::close(c2p[0]) };
+
+        p.check(
+            "fork_ret >= 2",
+            fork_ret >= 2,
+            format!("got fork_ret={fork_ret}"),
+        );
+        p.expect_eq("fork_ret == child sys::getpid()", fork_ret, child_guest_pid);
+        p.expect_eq("child raise(SIGUSR1) == 0", child_raised, 0);
+        p.check(
+            "child raise(SIGUSR1) delivered",
+            child_sig_count >= 1,
+            format!("got count={child_sig_count}"),
+        );
+
+        let mut st = 0i32;
+        p.expect_eq(
+            "wait4(fork_ret, WNOHANG) while running",
+            unsafe { sys::wait4(fork_ret, &mut st, libc::WNOHANG, sys::NULL) },
+            Ok(0),
+        );
+        p.expect_sys_err("wait4(99999)", Errno::ECHILD, unsafe {
+            sys::wait4(99999, &mut st, 0, sys::NULL)
+        });
+        p.expect_sys_err("wait4(host_tracer_pid)", Errno::ECHILD, unsafe {
+            sys::wait4(host_tracer_pid, &mut st, 0, sys::NULL)
+        });
+        p.expect_sys_err("wait4(-9999)", Errno::ECHILD, unsafe {
+            sys::wait4(-9999, &mut st, 0, sys::NULL)
+        });
+        p.expect_sys_err("wait4(i32::MIN)", Errno::ECHILD, unsafe {
+            sys::wait4(i32::MIN, &mut st, 0, sys::NULL)
+        });
+        p.expect_sys_err("wait4 invalid options", Errno::EINVAL, unsafe {
+            sys::wait4(fork_ret, &mut st, 0x1234_5678, sys::NULL)
+        });
+
+        let go = 1u8;
+        unsafe {
+            libc::write(p2c[1], &go as *const u8 as *const libc::c_void, 1);
+            libc::close(p2c[1]);
+        }
+        p.expect_eq(
+            "wait4(fork_ret)",
+            unsafe { sys::wait4(fork_ret, &mut st, 0, sys::NULL) },
+            Ok(fork_ret as i64),
+        );
+        p.check(
+            "wait4(fork_ret) exit code 19",
+            libc::WIFEXITED(st) && libc::WEXITSTATUS(st) == 19,
+            format!("raw status={st:#x}"),
+        );
+
+        // 2. wait4(-1) and wait4(0) return guest PIDs.
+        let child2 = unsafe { libc::fork() };
+        if child2 < 0 {
+            return Err(format!(
+                "fork child2 failed: {}",
+                io::Error::last_os_error()
+            ));
+        }
+        if child2 == 0 {
+            unsafe { libc::_exit(23) };
+        }
+        st = 0;
+        p.expect_eq(
+            "wait4(-1)",
+            unsafe { sys::wait4(-1, &mut st, 0, sys::NULL) },
+            Ok(child2 as i64),
+        );
+        p.check(
+            "wait4(-1) exit code 23",
+            libc::WIFEXITED(st) && libc::WEXITSTATUS(st) == 23,
+            format!("raw status={st:#x}"),
+        );
+
+        let child3 = unsafe { libc::fork() };
+        if child3 < 0 {
+            return Err(format!(
+                "fork child3 failed: {}",
+                io::Error::last_os_error()
+            ));
+        }
+        if child3 == 0 {
+            unsafe { libc::_exit(29) };
+        }
+        st = 0;
+        p.expect_eq(
+            "wait4(0)",
+            unsafe { sys::wait4(0, &mut st, 0, sys::NULL) },
+            Ok(child3 as i64),
+        );
+        p.check(
+            "wait4(0) exit code 29",
+            libc::WIFEXITED(st) && libc::WEXITSTATUS(st) == 29,
+            format!("raw status={st:#x}"),
+        );
+
+        // 3. waitid(P_PID / P_ALL / P_PGID) + WNOHANG + si_pid translation.
+        let mut p2c4 = [0i32; 2];
+        if unsafe { libc::pipe(p2c4.as_mut_ptr()) } != 0 {
+            return Err(format!("pipe4 failed: {}", io::Error::last_os_error()));
+        }
+        let child4 = unsafe { libc::fork() };
+        if child4 < 0 {
+            return Err(format!(
+                "fork child4 failed: {}",
+                io::Error::last_os_error()
+            ));
+        }
+        if child4 == 0 {
+            unsafe {
+                libc::close(p2c4[1]);
+                let mut b = 0u8;
+                libc::read(p2c4[0], &mut b as *mut u8 as *mut libc::c_void, 1);
+                libc::close(p2c4[0]);
+                libc::_exit(31);
+            }
+        }
+        unsafe { libc::close(p2c4[0]) };
+
+        let mut si: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        p.expect_sys_ok("waitid(P_PID, child4, WEXITED|WNOHANG)", unsafe {
+            sys::waitid(
+                libc::P_PID,
+                child4 as u32,
+                &mut si,
+                libc::WEXITED | libc::WNOHANG,
+                sys::NULL,
+            )
+        });
+        p.expect_eq("waitid WNOHANG si_pid == 0", unsafe { si.si_pid() }, 0);
+        p.expect_sys_err("waitid(P_PID, host_tracer_pid)", Errno::ECHILD, unsafe {
+            sys::waitid(
+                libc::P_PID,
+                host_tracer_pid as u32,
+                &mut si,
+                libc::WEXITED,
+                sys::NULL,
+            )
+        });
+        p.expect_sys_err("waitid(P_PID, 0)", Errno::EINVAL, unsafe {
+            sys::waitid(libc::P_PID, 0, &mut si, libc::WEXITED, sys::NULL)
+        });
+        p.expect_sys_err("waitid(P_PGID, 9999)", Errno::ECHILD, unsafe {
+            sys::waitid(libc::P_PGID, 9999, &mut si, libc::WEXITED, sys::NULL)
+        });
+        p.expect_sys_err("waitid options == 0", Errno::EINVAL, unsafe {
+            sys::waitid(libc::P_PID, 99999, &mut si, 0, sys::NULL)
+        });
+
+        unsafe {
+            libc::write(p2c4[1], &go as *const u8 as *const libc::c_void, 1);
+            libc::close(p2c4[1]);
+        }
+        si = unsafe { std::mem::zeroed() };
+        p.expect_sys_ok("waitid(P_PID, child4, WEXITED)", unsafe {
+            sys::waitid(
+                libc::P_PID,
+                child4 as u32,
+                &mut si,
+                libc::WEXITED,
+                sys::NULL,
+            )
+        });
+        p.expect_eq(
+            "waitid(P_PID) (si_pid, si_code, si_status)",
+            (unsafe { si.si_pid() }, si.si_code, unsafe {
+                si.si_status()
+            }),
+            (child4, CLD_EXITED, 31),
+        );
+
+        let child5 = unsafe { libc::fork() };
+        if child5 < 0 {
+            return Err(format!(
+                "fork child5 failed: {}",
+                io::Error::last_os_error()
+            ));
+        }
+        if child5 == 0 {
+            unsafe { libc::_exit(37) };
+        }
+        si = unsafe { std::mem::zeroed() };
+        p.expect_sys_ok("waitid(P_ALL, 0, WEXITED)", unsafe {
+            sys::waitid(libc::P_ALL, 0, &mut si, libc::WEXITED, sys::NULL)
+        });
+        p.expect_eq(
+            "waitid(P_ALL) (si_pid, si_status)",
+            (unsafe { si.si_pid() }, unsafe { si.si_status() }),
+            (child5, 37),
+        );
+
+        let child6 = unsafe { libc::fork() };
+        if child6 < 0 {
+            return Err(format!(
+                "fork child6 failed: {}",
+                io::Error::last_os_error()
+            ));
+        }
+        if child6 == 0 {
+            unsafe { libc::_exit(41) };
+        }
+        si = unsafe { std::mem::zeroed() };
+        p.expect_sys_ok("waitid(P_PGID, 1, WEXITED)", unsafe {
+            sys::waitid(libc::P_PGID, 1, &mut si, libc::WEXITED, sys::NULL)
+        });
+        p.expect_eq(
+            "waitid(P_PGID, 1) (si_pid, si_status)",
+            (unsafe { si.si_pid() }, unsafe { si.si_status() }),
+            (child6, 41),
+        );
+
+        // 4. Thread CLONE_PARENT_SETTID / CLONE_CHILD_SETTID via pthread_kill + join.
+        SIG_USR1_COUNT.store(0, Ordering::Release);
+        let (tx, rx) = std::sync::mpsc::channel::<usize>();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        let handle = std::thread::spawn(move || {
+            let self_pt = unsafe { libc::pthread_self() } as usize;
+            tx.send(self_pt).expect("send pthread_t");
+            done_rx.recv().expect("recv done");
+        });
+        let worker_pt = rx.recv().map_err(|e| format!("recv pthread_t: {e}"))? as libc::pthread_t;
+        let ptk_rc = unsafe { libc::pthread_kill(worker_pt, libc::SIGUSR1) };
+        p.expect_eq("pthread_kill(worker, SIGUSR1) == 0", ptk_rc, 0);
+        p.check(
+            "pthread_kill SIGUSR1 delivered",
+            wait_count(&SIG_USR1_COUNT, 1),
+            "timed out waiting for pthread_kill SIGUSR1".to_string(),
+        );
+        let _ = done_tx.send(());
+        handle
+            .join()
+            .map_err(|_| "pthread_kill worker panicked".to_string())?;
+
+        // 5. std::process::Command spawn id matches printed $$.
+        let child = std::process::Command::new("/bin/sh")
+            .args(["-c", "echo $$"])
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("Command::spawn failed: {e}"))?;
+        let spawned_id = child.id() as i32;
+        let output = child
+            .wait_with_output()
+            .map_err(|e| format!("wait_with_output failed: {e}"))?;
+        let printed_pid: i32 = String::from_utf8_lossy(&output.stdout)
+            .trim()
+            .parse()
+            .map_err(|e| format!("bad $$ output {:?}: {e}", output.stdout))?;
+        p.check(
+            "Command::id() >= 2",
+            spawned_id >= 2,
+            format!("got spawned_id={spawned_id}"),
+        );
+        p.expect_eq("Command::id() == printed $$", spawned_id, printed_pid);
+    })?;
+
+    Ok(())
+}
+
+/// Verifies orphan reparenting to guest PID 1 (`PR_SET_CHILD_SUBREAPER` +
+/// `PidMap::mark_exited`) for both live and already-exited zombie grandchildren.
+#[apply(gauntlet_lib_test)]
+fn test_init_mode_orphan_reparenting_to_pid1(#[case] gauntlet: Gauntlet) -> Result<()> {
+    let g = gauntlet.with_init(true);
+
+    gauntlet_probe!(&g, |p| {
+        let read_i32 = |fd: i32| -> i32 {
+            let mut val = -1i32;
+            let mut got = 0usize;
+            while got < 4 {
+                let n = unsafe {
+                    libc::read(
+                        fd,
+                        (&mut val as *mut i32 as *mut u8).add(got).cast(),
+                        4 - got,
+                    )
+                };
+                if n <= 0 {
+                    break;
+                }
+                got += n as usize;
+            }
+            val
+        };
+
+        // 1. Live orphan case: child A forks grandchild B, child A exits immediately,
+        //    grandchild B sees getppid() == 1, exits 42, and PID 1 reaps B via wait4(-1).
+        let mut gc_pipe = [0i32; 2];
+        if unsafe { libc::pipe(gc_pipe.as_mut_ptr()) } != 0 {
+            return Err(format!("pipe failed: {}", io::Error::last_os_error()));
+        }
+        let child_a = unsafe { libc::fork() };
+        if child_a < 0 {
+            return Err(format!(
+                "fork child_a failed: {}",
+                io::Error::last_os_error()
+            ));
+        }
+        if child_a == 0 {
+            let gc_b = unsafe { libc::fork() };
+            if gc_b == 0 {
+                let gc_pid = unsafe { sys::getpid() }.unwrap_or(-1) as i32;
+                unsafe {
+                    libc::close(gc_pipe[0]);
+                    libc::write(gc_pipe[1], &gc_pid as *const i32 as *const libc::c_void, 4);
+                }
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+                let mut ppid = unsafe { libc::getppid() };
+                while ppid != 1 && std::time::Instant::now() < deadline {
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                    ppid = unsafe { libc::getppid() };
+                }
+                unsafe {
+                    libc::write(gc_pipe[1], &ppid as *const i32 as *const libc::c_void, 4);
+                    libc::close(gc_pipe[1]);
+                    libc::_exit(42);
+                }
+            }
+            unsafe {
+                libc::close(gc_pipe[0]);
+                libc::close(gc_pipe[1]);
+                libc::_exit(0);
+            }
+        }
+        unsafe { libc::close(gc_pipe[1]) };
+        let mut st = 0i32;
+        p.expect_eq(
+            "reap child_a",
+            unsafe { sys::wait4(child_a, &mut st, 0, sys::NULL) },
+            Ok(child_a as i64),
+        );
+        let gc_b_pid = read_i32(gc_pipe[0]);
+        let gc_b_ppid = read_i32(gc_pipe[0]);
+        unsafe { libc::close(gc_pipe[0]) };
+
+        p.check(
+            "grandchild_b guest pid >= 2",
+            gc_b_pid >= 2,
+            format!("got gc_b_pid={gc_b_pid}"),
+        );
+        p.expect_eq("live orphan grandchild_b getppid() == 1", gc_b_ppid, 1);
+
+        st = 0;
+        p.expect_eq(
+            "PID 1 reaps live orphan grandchild_b via wait4(-1)",
+            unsafe { sys::wait4(-1, &mut st, 0, sys::NULL) },
+            Ok(gc_b_pid as i64),
+        );
+        p.check(
+            "live orphan grandchild_b exit code 42",
+            libc::WIFEXITED(st) && libc::WEXITSTATUS(st) == 42,
+            format!("raw status={st:#x}"),
+        );
+
+        // 2. Zombie orphan case: grandchild D exits 43 before child C exits (unreaped);
+        //    PID 1 reaps child C, then reaps orphaned zombie grandchild D via waitid(P_ALL).
+        let mut z_pipe = [0i32; 2];
+        if unsafe { libc::pipe(z_pipe.as_mut_ptr()) } != 0 {
+            return Err(format!("z_pipe failed: {}", io::Error::last_os_error()));
+        }
+        let child_c = unsafe { libc::fork() };
+        if child_c < 0 {
+            return Err(format!(
+                "fork child_c failed: {}",
+                io::Error::last_os_error()
+            ));
+        }
+        if child_c == 0 {
+            let mut sync = [0i32; 2];
+            let _ = unsafe { libc::pipe(sync.as_mut_ptr()) };
+            let gc_d = unsafe { libc::fork() };
+            if gc_d == 0 {
+                let gc_pid = unsafe { sys::getpid() }.unwrap_or(-1) as i32;
+                unsafe {
+                    libc::close(z_pipe[0]);
+                    libc::close(sync[0]);
+                    libc::write(z_pipe[1], &gc_pid as *const i32 as *const libc::c_void, 4);
+                    libc::close(z_pipe[1]);
+                    libc::close(sync[1]);
+                    libc::_exit(43);
+                }
+            }
+            unsafe {
+                libc::close(z_pipe[0]);
+                libc::close(z_pipe[1]);
+                libc::close(sync[1]);
+                // Wait for grandchild D to close sync[1] (exiting).
+                let mut b = 0u8;
+                libc::read(sync[0], &mut b as *mut u8 as *mut libc::c_void, 1);
+                libc::close(sync[0]);
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                libc::_exit(0);
+            }
+        }
+        unsafe { libc::close(z_pipe[1]) };
+        let gc_d_pid = read_i32(z_pipe[0]);
+        unsafe { libc::close(z_pipe[0]) };
+
+        st = 0;
+        p.expect_eq(
+            "reap child_c",
+            unsafe { sys::wait4(child_c, &mut st, 0, sys::NULL) },
+            Ok(child_c as i64),
+        );
+        let mut si: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        p.expect_sys_ok(
+            "PID 1 reaps zombie orphan grandchild_d via waitid(P_ALL)",
+            unsafe { sys::waitid(libc::P_ALL, 0, &mut si, libc::WEXITED, sys::NULL) },
+        );
+        p.expect_eq(
+            "zombie orphan grandchild_d (si_pid, si_status)",
+            (unsafe { si.si_pid() }, unsafe { si.si_status() }),
+            (gc_d_pid, 43),
+        );
+    })?;
+
+    Ok(())
+}

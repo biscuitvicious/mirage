@@ -254,6 +254,49 @@ impl PidMap {
         entry
     }
 
+    /// Resolves a direct child `target_guest_pid` of `caller_host_tid` to its
+    /// real `host_tid` (accepting both [`ThreadState::Alive`] and
+    /// [`ThreadState::Zombie`] children).
+    pub fn wait_child_host_tid(&self, caller_host_tid: i32, target_guest_pid: i32) -> Option<i32> {
+        let caller = self.get_by_host(caller_host_tid)?;
+        let target = self.get_by_guest(target_guest_pid)?;
+        (target.guest_ppid == caller.guest_tgid && target.guest_tgid != caller.guest_tgid)
+            .then_some(target.host_tid)
+    }
+
+    /// Returns `(matching_host_tids, all_children_match)` for direct process
+    /// children of `caller_host_tid` whose virtual process group equals
+    /// `target_guest_pgid`.
+    ///
+    /// `matching_host_tids` is deduplicated and sorted ascending.
+    /// `all_children_match` is `true` iff `caller` has at least one direct
+    /// process child and every direct process child belongs to
+    /// `target_guest_pgid`.
+    pub fn wait_children_in_pgid(
+        &self,
+        caller_host_tid: i32,
+        target_guest_pgid: i32,
+    ) -> (Vec<i32>, bool) {
+        let Some(caller) = self.get_by_host(caller_host_tid) else {
+            return (Vec::new(), false);
+        };
+        let mut total_children = 0usize;
+        let mut matching = BTreeSet::new();
+        for e in self.by_host.values() {
+            if e.guest_ppid == caller.guest_tgid
+                && e.guest_tgid != caller.guest_tgid
+                && e.host_tid == e.host_tgid
+            {
+                total_children += 1;
+                if e.guest_pgid == target_guest_pgid {
+                    matching.insert(e.host_tid);
+                }
+            }
+        }
+        let all_match = total_children > 0 && matching.len() == total_children;
+        (matching.into_iter().collect(), all_match)
+    }
+
     /// Updates the map on `PTRACE_EVENT_EXEC`: drops all non-leader sibling
     /// threads of `host_tgid` and ensures the TGID leader entry is marked
     /// [`ThreadState::Alive`] (covering non-leader `execve` via `de_thread()`
@@ -295,7 +338,7 @@ impl PidMap {
                 .retain(|&(htgid, _), _| htgid != exiting_host_tgid);
             if exiting_tgid != 1 {
                 for entry in self.by_host.values_mut() {
-                    if entry.state == ThreadState::Alive && entry.guest_ppid == exiting_tgid {
+                    if entry.guest_ppid == exiting_tgid {
                         entry.guest_ppid = 1;
                     }
                 }
@@ -444,5 +487,54 @@ mod tests {
         map.mark_exited(201);
         assert_eq!(map.alive_host_tgid_for_guest(c1.guest_tid), None);
         assert_eq!(map.pop_fanout_sender(200, libc::SIGUSR1), None);
+    }
+
+    #[test]
+    fn test_pid_map_zombie_reparenting_and_wait_helpers() {
+        let mut map = PidMap::new(100);
+        let root_worker = map.register_clone(100, 101, true);
+        let child_a = map.register_clone(100, 200, false);
+        let child_b = map.register_clone(100, 300, false);
+        let grandchild = map.register_clone(200, 400, false);
+
+        // Zombie grandchild must also reparent to PID 1 when parent exits.
+        map.mark_exited(400);
+        assert_eq!(map.guest_ppid_of_host(400), Some(child_a.guest_tgid));
+        assert_eq!(map.wait_child_host_tid(100, grandchild.guest_tid), None);
+        assert_eq!(
+            map.wait_child_host_tid(200, grandchild.guest_tid),
+            Some(400)
+        );
+
+        // Self, own thread, siblings, and unknown IDs are rejected.
+        assert_eq!(map.wait_child_host_tid(100, 1), None);
+        assert_eq!(map.wait_child_host_tid(100, root_worker.guest_tid), None);
+        assert_eq!(map.wait_child_host_tid(200, child_b.guest_tid), None);
+        assert_eq!(map.wait_child_host_tid(100, 9999), None);
+        assert_eq!(map.wait_child_host_tid(9999, child_a.guest_tid), None);
+
+        // Direct child accepted when alive and when zombie.
+        assert_eq!(map.wait_child_host_tid(100, child_a.guest_tid), Some(200));
+        map.mark_exited(200);
+        assert_eq!(map.wait_child_host_tid(100, child_a.guest_tid), Some(200));
+
+        // Now grandchild (zombie) is reparented to PID 1 and waitable by root.
+        assert_eq!(map.guest_ppid_of_host(400), Some(1));
+        assert_eq!(
+            map.wait_child_host_tid(100, grandchild.guest_tid),
+            Some(400)
+        );
+
+        // PGID wait helper: unknown caller, non-matching PGID, all match, partial match.
+        assert_eq!(map.wait_children_in_pgid(9999, 1), (Vec::new(), false));
+        assert_eq!(map.wait_children_in_pgid(100, 42), (Vec::new(), false));
+        assert_eq!(
+            map.wait_children_in_pgid(100, 1),
+            (vec![200, 300, 400], true)
+        );
+
+        map.by_host.get_mut(&300).unwrap().guest_pgid = 77;
+        assert_eq!(map.wait_children_in_pgid(100, 77), (vec![300], false));
+        assert_eq!(map.wait_children_in_pgid(100, 1), (vec![200, 400], false));
     }
 }

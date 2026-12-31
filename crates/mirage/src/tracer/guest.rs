@@ -649,6 +649,9 @@ pub(crate) fn dispatch_closure(payload: ClosurePayload) {
             nix::unistd::chdir(payload.host_workdir.as_path())
                 .map_err(|e| anyhow!("chdir: {e}"))?;
         }
+        if payload.init_mode {
+            crate::tracer::bootstrap::enable_child_subreaper();
+        }
         if payload.seccomp {
             crate::tracer::seccomp::set_no_new_privs()
                 .map_err(|e| anyhow!("set_no_new_privs: {e}"))?;

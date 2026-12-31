@@ -21,6 +21,7 @@ mod scratch;
 mod signal;
 mod socket;
 mod stat;
+mod wait;
 
 use std::ops::ControlFlow;
 
@@ -89,15 +90,12 @@ fn syscall_entry_stop_inner(thread: &mut TracedThread, syscall: &mut CurrentSysc
     match nr {
         getpid | getppid | gettid if init_mode => return pid::get_pid_entry(thread, syscall),
         kill | tkill | tgkill if init_mode => return signal::signal_entry(thread, syscall),
+        wait4 | waitid if init_mode => return wait::wait_entry(thread, syscall),
         clone => identity::capture_clone_flags(thread, syscall),
         clone3 if identity::capture_clone3_flags(thread, syscall)?.is_break() => return Ok(()),
         clone3 => {}
-        fork => {
-            thread.work.pending.clone_flags = Some(0);
-        }
-        vfork => {
-            thread.work.pending.clone_flags = Some((libc::CLONE_VM | libc::CLONE_VFORK) as u64);
-        }
+        fork => identity::capture_fork_flags(thread, 0),
+        vfork => identity::capture_fork_flags(thread, (libc::CLONE_VM | libc::CLONE_VFORK) as u64),
         exit_group => identity::capture_exit_status(thread, syscall),
         unshare => return identity::unshare_entry(thread, syscall),
         capget => return identity::capget_entry(thread, syscall),
@@ -208,7 +206,13 @@ pub fn syscall_exit_stop(thread: &mut TracedThread, mut syscall: CurrentSyscall)
             }
             return Ok(());
         }
-        clone | clone3 | fork | vfork => identity::clear_clone_flags(thread),
+        clone | clone3 | fork | vfork => {
+            identity::clear_clone_flags(thread);
+            if init_mode {
+                pid::clone_return_exit(thread, &syscall)?;
+            }
+        }
+        wait4 | waitid if init_mode => wait::wait_exit(thread, &syscall)?,
         unshare => identity::unshare_exit(thread, &syscall),
         pidfd_getfd => identity::pidfd_getfd_exit(thread, &syscall),
         chmod | fchmod | fchmodat | fchmodat2 => {
@@ -322,6 +326,17 @@ fn restore_syscall_arg_registers(thread: &TracedThread, syscall: &CurrentSyscall
         native.regs[1..6].copy_from_slice(&syscall.args[1..6]);
     }
     thread.tracee.registers.native.save(native)?;
+    Ok(())
+}
+
+pub(super) fn rewrite_entry_args(
+    thread: &TracedThread,
+    syscall: &mut CurrentSyscall,
+    mut updates: impl FnMut(&mut [u64; 6]),
+) -> Result<()> {
+    let regs = thread.tracee.registers.load::<EntryStop>()?;
+    regs.with(|r| updates(&mut r.syscall.args))?;
+    syscall.tracked.args_rewritten = true;
     Ok(())
 }
 

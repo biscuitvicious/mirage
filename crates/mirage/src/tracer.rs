@@ -24,6 +24,11 @@ pub enum ThreadAction {
     /// Hold this thread stopped without resuming until another thread sharing
     /// the same `MmState` finishes its in-flight scratch `mmap` injection.
     HoldForScratch,
+    /// Hold the cloning parent stopped at `PTRACE_EVENT_CLONE`/`FORK`/`VFORK`
+    /// until `child_pid` reaches its initial `PTRACE_EVENT_STOP` and finishes
+    /// rewriting `CLONE_CHILD_SETTID` (prevents SMP overwrite races when
+    /// `CLONE_VM` shares memory between parent and child).
+    HoldForChildInit(nix::unistd::Pid),
 }
 
 /// Which part of a syscall stop we're currently processing.

@@ -67,12 +67,38 @@ pub fn clone_fork_event_stop(
             child_thread.tgid = child_tgid;
             child_thread.env = child_env;
 
+            let mut hold_parent = None;
             if let Some(pid_map) = &thread.env.pid_map {
                 let entry = pid_map.lock().register_clone(
                     thread.pid.as_raw(),
                     child_pid.as_raw(),
                     is_thread,
                 );
+                let guest_tid = entry.guest_tid;
+                if (flags & libc::CLONE_PARENT_SETTID as u64) != 0
+                    && let Some(ptr) = thread.work.pending.clone_parent_tidptr
+                    && let Err(e) = thread
+                        .tracee
+                        .memory
+                        .write_bytes(ptr, &guest_tid.to_ne_bytes())
+                {
+                    // Linux ignores `put_user` faults for CLONE_PARENT_SETTID.
+                    debug!(?e, ptr, guest_tid, "Failed to rewrite CLONE_PARENT_SETTID");
+                }
+                if (flags & libc::CLONE_CHILD_SETTID as u64) != 0
+                    && let Some(ptr) = thread.work.pending.clone_child_tidptr
+                {
+                    // Apply on the child's initial PTRACE_EVENT_STOP so the
+                    // write lands strictly after kernel `schedule_tail()` wrote
+                    // `host_tid` and before any child user instruction runs.
+                    child_thread.work.pending.child_settid = Some((ptr, guest_tid));
+                    if (flags & libc::CLONE_VM as u64) != 0 {
+                        // Prevent the parent from observing `host_tid` via
+                        // shared memory (e.g. `pthread_kill`) before the child
+                        // reaches its initial stop and rewrites `*ctid`.
+                        hold_parent = Some(child_pid);
+                    }
+                }
                 debug!(
                     parent = %thread.pid,
                     child = %child_pid,
@@ -94,6 +120,11 @@ pub fn clone_fork_event_stop(
             );
 
             threads.entry(child_pid).or_insert(child_thread);
+
+            return Ok(match hold_parent {
+                Some(cpid) => ThreadAction::HoldForChildInit(cpid),
+                None => ThreadAction::Resume,
+            });
         }
         Err(e) => {
             error!(

@@ -99,6 +99,19 @@ pub struct PendingWorkState {
     /// Clone flags captured at clone() entry. Used at PTRACE_EVENT_CLONE.
     pub clone_flags: Option<u64>,
 
+    /// `parent_tidptr` captured at `clone`/`clone3` entry for
+    /// `CLONE_PARENT_SETTID` rewriting in `--init` mode.
+    pub clone_parent_tidptr: Option<u64>,
+
+    /// `child_tidptr` captured at `clone`/`clone3` entry for
+    /// `CLONE_CHILD_SETTID` rewriting in `--init` mode.
+    pub clone_child_tidptr: Option<u64>,
+
+    /// Deferred `(child_tidptr, guest_tid)` rewrite applied on a newly cloned
+    /// child's initial `PTRACE_EVENT_STOP` (guaranteed to run after kernel
+    /// `schedule_tail()` wrote `host_tid`, before any child user instruction).
+    pub child_settid: Option<(u64, i32)>,
+
     /// Exit status captured when exit_group() is called.
     pub exit_group_status: Option<i32>,
 }

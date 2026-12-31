@@ -2476,6 +2476,10 @@ impl BootstrapForkChild {
                     .map_err(StartupStage::Chdir.errno_decorator())?;
             }
 
+            if self.init_mode {
+                enable_child_subreaper();
+            }
+
             if self.seccomp {
                 // Install seccomp-bpf filter to reduce ptrace stops.
                 // PR_SET_NO_NEW_PRIVS is required before installing a filter without
@@ -2505,6 +2509,22 @@ impl BootstrapForkChild {
 
     fn await_parent_seize(&self) -> nix::Result<()> {
         await_parent_seize(self.sync_pipe_read)
+    }
+}
+
+/// Enables `PR_SET_CHILD_SUBREAPER` on the guest PID 1 process so orphaned
+/// descendants are reparented to guest PID 1 by the host kernel in `--init`
+/// mode. Best-effort (logs/ignores errors if restricted by the host kernel).
+pub(crate) fn enable_child_subreaper() {
+    const PR_SET_CHILD_SUBREAPER: libc::c_int = 36;
+    // SAFETY: `prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0)` only updates the
+    // calling process's subreaper attribute and is cleared across `fork()`.
+    let rc = unsafe { libc::prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) };
+    if rc != 0 {
+        warn!(
+            errno = ?Errno::last(),
+            "PR_SET_CHILD_SUBREAPER failed; orphan reparenting may be unavailable"
+        );
     }
 }
 

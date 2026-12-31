@@ -9,7 +9,6 @@ use tracing::trace;
 
 use crate::{
     registry::generated::Sysnr,
-    tracee::registers::EntryStop,
     tracer::{thread::TracedThread, work_state::CurrentSyscall},
 };
 
@@ -31,17 +30,6 @@ pub fn signal_entry(thread: &mut TracedThread, syscall: &mut CurrentSyscall) -> 
     }
 }
 
-fn rewrite_entry_args(
-    thread: &TracedThread,
-    syscall: &mut CurrentSyscall,
-    mut updates: impl FnMut(&mut [u64; 6]),
-) -> Result<()> {
-    let regs = thread.tracee.registers.load::<EntryStop>()?;
-    regs.with(|r| updates(&mut r.syscall.args))?;
-    syscall.tracked.args_rewritten = true;
-    Ok(())
-}
-
 fn kill_entry(thread: &mut TracedThread, syscall: &mut CurrentSyscall) -> Result<()> {
     let Some(pid_map) = thread.env.pid_map.clone() else {
         return Ok(());
@@ -59,7 +47,7 @@ fn kill_entry(thread: &mut TracedThread, syscall: &mut CurrentSyscall) -> Result
             return super::suppress(thread, syscall, Err(Errno::ESRCH));
         };
         trace!(guest_pid = pid, host_tgid, sig, "Translating kill target");
-        return rewrite_entry_args(thread, syscall, |args| args[0] = host_tgid as u64);
+        return super::rewrite_entry_args(thread, syscall, |args| args[0] = host_tgid as u64);
     }
 
     let (sender_guest_tgid, targets) = {
@@ -104,7 +92,7 @@ fn dispatch_fanout(
             target,
             sig, "Translating single-target group/broadcast kill"
         );
-        return rewrite_entry_args(thread, syscall, |args| args[0] = target as u64);
+        return super::rewrite_entry_args(thread, syscall, |args| args[0] = target as u64);
     }
 
     let includes_self = targets.contains(&thread.tgid);
@@ -135,7 +123,7 @@ fn dispatch_fanout(
         // Let the kernel deliver the self-signal synchronously with the guest
         // caller's own PID so `si_pid` stays accurate without queueing a fake
         // tracer sender entry.
-        return rewrite_entry_args(thread, syscall, |args| args[0] = thread.tgid as u64);
+        return super::rewrite_entry_args(thread, syscall, |args| args[0] = thread.tgid as u64);
     }
 
     if any_ok {
@@ -162,7 +150,7 @@ fn tkill_entry(thread: &mut TracedThread, syscall: &mut CurrentSyscall) -> Resul
     };
 
     trace!(guest_tid = tid, host_tid, sig, "Translating tkill target");
-    rewrite_entry_args(thread, syscall, |args| args[0] = host_tid as u64)
+    super::rewrite_entry_args(thread, syscall, |args| args[0] = host_tid as u64)
 }
 
 fn tgkill_entry(thread: &mut TracedThread, syscall: &mut CurrentSyscall) -> Result<()> {
@@ -196,7 +184,7 @@ fn tgkill_entry(thread: &mut TracedThread, syscall: &mut CurrentSyscall) -> Resu
         sig,
         "Translating tgkill target"
     );
-    rewrite_entry_args(thread, syscall, |args| {
+    super::rewrite_entry_args(thread, syscall, |args| {
         args[0] = entry.host_tgid as u64;
         args[1] = entry.host_tid as u64;
     })

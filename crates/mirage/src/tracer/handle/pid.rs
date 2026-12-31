@@ -40,3 +40,32 @@ pub fn get_pid_entry(thread: &mut TracedThread, syscall: &mut CurrentSyscall) ->
     trace!(host_tid, sysnr = %syscall.nr, ?result, "Injected virtual PID getter");
     Ok(())
 }
+
+/// Translates the return value of `clone`/`clone3`/`fork`/`vfork` from the
+/// kernel-allocated `host_child_tid` to the virtual `guest_tid` in `--init`
+/// mode.
+pub fn clone_return_exit(thread: &mut TracedThread, syscall: &CurrentSyscall) -> Result<()> {
+    let Some(pid_map) = &thread.env.pid_map else {
+        return Ok(());
+    };
+    let Ok(host_child) = syscall.result else {
+        return Ok(());
+    };
+    if host_child == 0 {
+        return Ok(());
+    }
+    if let Some(guest_tid) = pid_map.lock().host_to_guest(host_child as i32) {
+        let regs = thread
+            .tracee
+            .registers
+            .load::<crate::tracee::registers::ExitStop>()?;
+        regs.with(|r| r.result = Ok(guest_tid as u64))?;
+        trace!(
+            host_child,
+            guest_tid,
+            sysnr = %syscall.nr,
+            "Translated clone/fork exit return value"
+        );
+    }
+    Ok(())
+}
