@@ -5,7 +5,7 @@
 - [x] **Step 1 (Action)** — [Fix Latent Bugs, Collapse Runner into Gauntlet, and Unify Config Knobs](#step-1-action--fix-latent-bugs-collapse-runner-into-gauntlet-and-unify-config-knobs)
 - [x] **Step 2 (Action)** — [Right-Size Test Matrices (`gauntlet_lib_test`, `gauntlet_bin_test`) and Centralize Capability Probes (`gauntlet::caps`)](#step-2-action--right-size-test-matrices-gauntlet_lib_test-gauntlet_bin_test-and-centralize-capability-probes-gauntletcaps)
 - [x] **Step 3 (Action)** — [Declarative `FsTree` Fixture Seeding and Unified `MountSpec` Algebra](#step-3-action--declarative-fstree-fixture-seeding-and-unified-mountspec-algebra)
-- [ ] **Step 4 (Action)** — [Composable Post-Run Assertions (`OutputCheck`, `PathCheck`, `OverlayCheck`, `BindCheck`)](#step-4-action--composable-post-run-assertions-outputcheck-pathcheck-overlaycheck-bindcheck)
+- [x] **Step 4 (Action)** — [Composable Post-Run Assertions (`OutputCheck`, `PathCheck`, `OverlayCheck`, `BindCheck`)](#step-4-action--composable-post-run-assertions-outputcheck-pathcheck-overlaycheck-bindcheck)
 - [ ] **Step 5 (Action)** — [First-Class In-Guest Probe Toolkit (`gauntlet::probe` + `gauntlet_probe!`) and Runtime/IPC/Identity Closure Migration](#step-5-action--first-class-in-guest-probe-toolkit-gauntletprobe--gauntlet_probe-and-runtimeipcidentity-closure-migration)
 - [ ] **Step 6 (Action)** — [Migrate VFS & FS In-Guest Closure Suites onto `gauntlet_probe!`, `FsTree`, and `MountSpec`](#step-6-action--migrate-vfs--fs-in-guest-closure-suites-onto-gauntlet_probe-fstree-and-mountspec)
 - [ ] **Step 7 (Action)** — [Process, Pipeline, Async, CLI-Env Parity, Stress Deduplication, and Legacy Cleanup](#step-7-action--process-pipeline-async-cli-env-parity-stress-deduplication-and-legacy-cleanup)
@@ -54,7 +54,7 @@ Additionally, `Gauntlet` and `Runner` carry the exact same 8 fields, `Gauntlet::
 | Matrices & Caps | `fixtures.rs`, `caps.rs` | `gauntlet_test`, `gauntlet_lib_test`, `gauntlet_bin_test`, `alpine_test`, `gauntlet::caps` | Right-sized matrices + cached `OnceLock` kernel/host FS/SELinux capability probes |
 | Fixture Seeding | `tree.rs` | `FsTree`, `Entry`, `Meta`, `ModeGuard` | Declarative file/dir/exec/symlink/hardlink/fifo/socket/xattr/whiteout/opaque seeding + `0o555` drop restoration |
 | Mount Algebra | `mount.rs` | `MountSpec`, `OverlaySpec`, `BindSpec`, `ShadowSpec`, `snapshot_overlay` | Unified stackable specs for `Overlay` (multi-lower, RO, `:absent`), `Bind` (dir/file/short-path), `Identity`, `Empty`, `Absent`, `Shadow`, `Scratch`, `Proc` |
-| Assertions | `output.rs`, `assert.rs` | `OutputCheck`, `PathCheck`, `OverlayCheck`, `BindCheck`, `Command::exit_errno` | Chainable report-attached output and host-FS assertions + temp-leak assertions |
+| Assertions | `output.rs`, `assert.rs` | `OutputCheck`, `PathCheck`, `OverlayCheck`, `BindCheck`, `Command::errno` | Chainable report-attached output and host-FS assertions + temp-leak assertions |
 | In-Guest Probes | `probe.rs` | `Probe`, `GuardPage`, `gauntlet_probe!`, `read_dir_entries`, `make_unix_addr`, `find_unused_fd` | First-class in-guest syscall probe runner and shared low-level guest primitives |
 
 ### Target Composable Shape (Illustrative)
@@ -247,7 +247,7 @@ Eliminate tests dropping out of `Report` (losing full command/capture panic cont
   - `BindCheck`: `.path(sub) -> PathCheck`.
   - Inline unit tests for every `OutputCheck`, `PathCheck`, and `OverlayCheck` failure message and matching branch.
 - **`command.rs`**:
-  - Add `Command::exit_errno(self, errno: nix::errno::Errno) -> Report` (replacing `.exit(Errno::EROFS as i32)` and magic `.exit(2)` / `.exit(30)`).
+  - Add `Command::errno(self, errno: nix::errno::Errno) -> Report` (replacing `.exit(Errno::EROFS as i32)` and magic `.exit(2)` / `.exit(30)`).
   - Add `Command::expect_startup_err(self) -> anyhow::Error` (or `Command::try_execute`) working in **both** Binary and Library mode without panicking or falsely marking `GauntletTemp` failed.
 
 ### E2E Migration Slice
@@ -255,11 +255,11 @@ Eliminate tests dropping out of `Report` (losing full command/capture panic cont
   - Convert all `49` `.wh.` / `8` `.wh..wh..opq` assertion sites and `42` `read_to_string` host checks in shell tests to `.overlay("/work", |ov| ...)`.
   - Replace `assert!(!result.capture.stdout.contains(...))` (`overlay.rs:653–668, 692–701`) and the extra `ls /work | grep -c gone.txt` `.exit(1)` call (`overlay.rs:1653`) with `.stdout(|o| o.not_contains(...))`.
 - **`fs_metadata.rs`**:
-  - Convert all `17` `.exit(Errno::... as i32)` calls to `.exit_errno(Errno::...)`.
+  - Convert all `17` `.exit(Errno::... as i32)` calls to `.errno(Errno::...)`.
   - Normalize mode assertions (`0o100600` / `0o7777` / `0o777`) onto `PathCheck::perm` / `PathCheck::mode_bits` and `same_inode`.
 - **`fs_paths.rs`**:
   - Replace the `3` `.capture.stdout.line().trim()` checks (`:207–210, 230–234, 257–258`) with `.stdout(|o| o.trim_eq(...))`.
-  - Replace magic `.exit(2)` / `.exit(30)` (`:169, 179`) with `.exit_errno(Errno::ENOENT)` / `.exit_errno(Errno::EROFS)`.
+  - Replace magic `.exit(2)` / `.exit(30)` (`:169, 179`) with `.errno(Errno::ENOENT)` / `.errno(Errno::EROFS)`.
 - **`mounts.rs`**:
   - Normalize `(?i:resource busy)` / `(?i)resource busy` stderr checks to `.matches_ci(...)`.
   - Migrate `test_bootstrap_root_jail_rejects_host_path_command` (`bootstrap.rs:475`) to test both Binary and Library via `expect_startup_err()` where applicable.

@@ -58,22 +58,16 @@ fn test_whiteout_semantics(#[case] gauntlet: Gauntlet) -> Result<()> {
         Ok(())
     });
 
-    // 1. Delete a file that exists in the lower layer
-    gauntlet.run_sh("rm /work/to_be_deleted.txt").ok();
-
-    // 2. Verify it is gone from the guest's perspective
+    // 1. Delete a file that exists in the lower layer, verify it is gone from
+    // the guest, a whiteout exists in upper, and original remains in lower.
+    gauntlet
+        .run_sh("rm /work/to_be_deleted.txt")
+        .ok()
+        .overlay("/work", |ov| {
+            ov.has_whiteout("to_be_deleted.txt");
+            ov.lower("to_be_deleted.txt").exists();
+        });
     gauntlet.run_sh("! ls /work/to_be_deleted.txt").ok();
-
-    let work = gauntlet.overlay("/work");
-
-    // 3. Verify a whiteout was created in the upper layer
-    assert!(
-        work.upper(".wh.to_be_deleted.txt").exists(),
-        "Whiteout should hide lower-layer file"
-    );
-
-    // 4. Verify original remains in lower
-    assert!(work.lower("to_be_deleted.txt").exists());
 
     Ok(())
 }
@@ -188,23 +182,21 @@ fn test_unlink_lower_symlink_preserves_target(#[case] gauntlet: Gauntlet) -> Res
         Ok(())
     });
 
-    gauntlet.run_sh("rm /work/link").ok();
-
-    assert!(
-        gauntlet.upper("/work", ".wh.link").exists(),
-        "Whiteout should hide the symlink"
-    );
+    gauntlet
+        .run_sh("rm /work/link")
+        .ok()
+        .overlay("/work", |ov| {
+            ov.has_whiteout("link");
+        });
 
     gauntlet
         .run_sh("cat /work/target.txt")
         .ok()
-        .stdout(|o| o.contains("I should survive"));
-
-    assert!(gauntlet.lower("/work", "target.txt").exists());
-    assert!(
-        !gauntlet.upper("/work", "target.txt").exists(),
-        "Target should not be copied up"
-    );
+        .stdout(|o| o.contains("I should survive"))
+        .overlay("/work", |ov| {
+            ov.lower("target.txt").exists();
+            ov.upper("target.txt").missing();
+        });
 
     Ok(())
 }
@@ -376,10 +368,11 @@ fn test_rmdir_fully_virtualized(#[case] gauntlet: Gauntlet) -> Result<()> {
 
     gauntlet
         .run_sh("rm /work/test_dir/file.txt && rmdir /work/test_dir")
-        .ok();
-
-    assert!(!gauntlet.upper("/work", "test_dir").exists());
-    assert!(gauntlet.upper("/work", ".wh.test_dir").exists());
+        .ok()
+        .overlay("/work", |ov| {
+            ov.upper("test_dir").missing();
+            ov.has_whiteout("test_dir");
+        });
 
     Ok(())
 }
@@ -417,19 +410,13 @@ fn test_unlink_fully_virtualized(#[case] gauntlet: Gauntlet) -> Result<()> {
     gauntlet.run_sh("cat /work/to_be_deleted.txt").ok();
 
     // Unlink should create whiteout (hide lower file)
-    gauntlet.run_sh("rm /work/to_be_deleted.txt").ok();
-
-    // Verify whiteout was created in upper
-    assert!(
-        gauntlet.upper("/work", ".wh.to_be_deleted.txt").exists(),
-        "Whiteout should exist"
-    );
-
-    // Verify lower layer is untouched
-    assert!(
-        gauntlet.lower("/work", "to_be_deleted.txt").exists(),
-        "Lower should be untouched"
-    );
+    gauntlet
+        .run_sh("rm /work/to_be_deleted.txt")
+        .ok()
+        .overlay("/work", |ov| {
+            ov.has_whiteout("to_be_deleted.txt");
+            ov.lower("to_be_deleted.txt").exists();
+        });
 
     // Verify file is now hidden from guest
     gauntlet.run_sh("cat /work/to_be_deleted.txt").exit(1);
@@ -448,22 +435,15 @@ fn test_unlink_partial_virtualization(#[case] gauntlet: Gauntlet) -> Result<()> 
             Ok(())
         });
 
-    // Unlink from guest should create whiteout in INNER mount's upper
-    gauntlet.run_sh("rm /work/outer/inner/lower_file.txt").ok();
-
-    // Verify whiteout was created in inner mount's upper (not main upper)
-    assert_eq!(
-        read_to_string(gauntlet.upper("/work/outer/inner", ".wh.lower_file.txt"))?,
-        "",
-        "Empty whiteout marker file should exist in inner mount's upper"
-    );
-
-    // Verify lower is untouched
-    assert_eq!(
-        read_to_string(gauntlet.lower("/work/outer/inner", "lower_file.txt"))?,
-        "lower content",
-        "Original file should remain untouched in Inner mount's lower"
-    );
+    // Unlink from guest should create whiteout in INNER mount's upper (not main upper)
+    gauntlet
+        .run_sh("rm /work/outer/inner/lower_file.txt")
+        .ok()
+        .overlay("/work/outer/inner", |ov| {
+            ov.has_whiteout("lower_file.txt");
+            ov.upper(".wh.lower_file.txt").content("");
+            ov.lower("lower_file.txt").content("lower content");
+        });
 
     Ok(())
 }
@@ -497,18 +477,14 @@ fn test_unlink_no_whiteout_for_upper_only_file(#[case] gauntlet: Gauntlet) -> Re
     gauntlet.run_sh(format!("rm {}", file_path)).ok();
 
     // Verify file is gone
+    // CRITICAL: No whiteout should exist because the file never existed in lower
+    let work_ov = gauntlet.overlay("/work");
     assert!(
-        !gauntlet
-            .upper("/work", "parent_dir/upper_file.txt")
-            .exists(),
+        !work_ov.upper("parent_dir/upper_file.txt").exists(),
         "File should be removed after unlink"
     );
-
-    // CRITICAL: No whiteout should exist because the file never existed in lower
     assert!(
-        !gauntlet
-            .upper("/work", "parent_dir/.wh.upper_file.txt")
-            .exists(),
+        !work_ov.has_whiteout("parent_dir/upper_file.txt"),
         "Whiteout should NOT exist (file never existed in lower)"
     );
 
@@ -530,20 +506,13 @@ fn test_unlink_whiteout_across_multiple_lower_layers(#[case] gauntlet: Gauntlet)
     write(gauntlet.upper("/work", "shadowed_file.txt"), "from upper")?;
 
     // Unlink should create whiteout because file exists in lower
-    gauntlet.run_sh("rm /work/shadowed_file.txt").ok();
-
-    // Whiteout MUST exist because file was shadowing something in lower
-    assert!(
-        gauntlet.upper("/work", ".wh.shadowed_file.txt").exists(),
-        "Whiteout should exist (file shadowed something in lower)"
-    );
-
-    // Lower should be untouched
-    assert_eq!(
-        read_to_string(gauntlet.lower("/work", "shadowed_file.txt"))?,
-        "from lower",
-        "Lower layer file should be untouched"
-    );
+    gauntlet
+        .run_sh("rm /work/shadowed_file.txt")
+        .ok()
+        .overlay("/work", |ov| {
+            ov.has_whiteout("shadowed_file.txt");
+            ov.lower("shadowed_file.txt").content("from lower");
+        });
 
     Ok(())
 }
@@ -565,21 +534,13 @@ fn test_unlink_whiteout_checks_all_lower_layers(#[case] gauntlet: Gauntlet) -> R
     write(gauntlet.upper("/work", "deep_file.txt"), "from upper")?;
 
     // Unlink should create whiteout because file exists in lower1
-    gauntlet.run_sh("rm /work/deep_file.txt").ok();
-
-    // Whiteout MUST exist even though file doesn't exist in lower2 (the "last"
-    // lower)
-    assert!(
-        gauntlet.upper("/work", ".wh.deep_file.txt").exists(),
-        "Whiteout should exist (file shadowed something in lower layer 1)"
-    );
-
-    // Lower1 should be untouched
-    assert_eq!(
-        read_to_string(gauntlet.lower("/work", "deep_file.txt"))?,
-        "from deepest layer",
-        "Lowest layer file should be untouched"
-    );
+    gauntlet
+        .run_sh("rm /work/deep_file.txt")
+        .ok()
+        .overlay("/work", |ov| {
+            ov.has_whiteout("deep_file.txt");
+            ov.lower("deep_file.txt").content("from deepest layer");
+        });
 
     Ok(())
 }
@@ -633,25 +594,10 @@ fn test_readdir_whiteout_filtering(#[case] gauntlet: Gauntlet) -> Result<()> {
     write(gauntlet.upper("/work", ".wh.will_be_whiteout.txt"), "")?;
 
     // List directory from guest
-    let result = gauntlet.run_sh("ls /work").ok();
-
-    // visible.txt should appear (from lower, not whiteouted)
-    assert!(
-        result.capture.stdout.contains("visible.txt"),
-        "visible.txt should appear in readdir"
-    );
-
-    // will_be_whiteout.txt should NOT appear (whiteouted)
-    assert!(
-        !result.capture.stdout.contains("will_be_whiteout.txt"),
-        "will_be_whiteout.txt should be hidden by whiteout"
-    );
-
-    // Whiteout marker itself should NOT appear
-    assert!(
-        !result.capture.stdout.contains(".wh."),
-        "Whiteout markers should not appear in readdir"
-    );
+    gauntlet.run_sh("ls /work").ok().stdout(|o| {
+        o.contains("visible.txt")
+            .contains_none(&["will_be_whiteout.txt", ".wh."])
+    });
 
     Ok(())
 }
@@ -668,7 +614,7 @@ fn test_readdir_opaque_directory(#[case] gauntlet: Gauntlet) -> Result<()> {
 
     // Create opaque directory in upper (hides all lower contents)
     create_dir(gauntlet.upper("/work", "opaque_dir"))?;
-    write(gauntlet.upper("/work", "opaque_dir/.wh..wh..opq"), "")?;
+    write(gauntlet.overlay("/work").opaque_path("opaque_dir"), "")?;
     // Add a file in the upper opaque directory
     write(
         gauntlet.upper("/work", "opaque_dir/upper_file.txt"),
@@ -676,19 +622,10 @@ fn test_readdir_opaque_directory(#[case] gauntlet: Gauntlet) -> Result<()> {
     )?;
 
     // List directory from guest
-    let result = gauntlet.run_sh("ls /work/opaque_dir").ok();
-
-    // upper_file.txt should appear
-    assert!(
-        result.capture.stdout.contains("upper_file.txt"),
-        "upper_file.txt should appear in opaque dir"
-    );
-
-    // lower_file.txt should NOT appear (hidden by opaque marker)
-    assert!(
-        !result.capture.stdout.contains("lower_file.txt"),
-        "lower_file.txt should be hidden by opaque marker"
-    );
+    gauntlet
+        .run_sh("ls /work/opaque_dir")
+        .ok()
+        .stdout(|o| o.contains("upper_file.txt").not_contains("lower_file.txt"));
 
     Ok(())
 }
@@ -724,8 +661,9 @@ fn test_rename_no_whiteout_for_upper_only(#[case] gauntlet: Gauntlet) -> Result<
     );
 
     // No whiteout for file.txt since it never existed in lower
+    let work_ov = gauntlet.overlay("/work");
     assert!(
-        !gauntlet.upper("/work", "parent/.wh.file.txt").exists(),
+        !work_ov.has_whiteout("parent/file.txt"),
         "No whiteout for file that never existed in lower"
     );
 
@@ -744,31 +682,16 @@ fn test_rename_whiteout_for_shadowed_file(#[case] gauntlet: Gauntlet) -> Result<
     // Create same file in upper (shadowing lower)
     write(gauntlet.upper("/work", "file.txt"), "upper content")?;
 
-    // Rename the file
-    gauntlet.run_sh("mv /work/file.txt /work/renamed.txt").ok();
-
-    // Verify rename worked
-    assert!(
-        gauntlet.upper("/work", "renamed.txt").is_file(),
-        "Renamed file should exist"
-    );
-    assert!(
-        !gauntlet.upper("/work", "file.txt").exists(),
-        "Original file should be gone"
-    );
-
-    // Whiteout for file.txt IS needed since it shadowed something in lower
-    assert!(
-        gauntlet.upper("/work", ".wh.file.txt").exists(),
-        "Whiteout needed for file that shadowed lower"
-    );
-
-    // Lower should be untouched
-    assert_eq!(
-        read_to_string(gauntlet.lower("/work", "file.txt"))?,
-        "lower content",
-        "Lower layer should be untouched"
-    );
+    // Rename the file — verify result and whiteout on lower-shadowed entry
+    gauntlet
+        .run_sh("mv /work/file.txt /work/renamed.txt")
+        .ok()
+        .overlay("/work", |ov| {
+            ov.upper("renamed.txt").is_file();
+            ov.upper("file.txt").missing();
+            ov.has_whiteout("file.txt");
+            ov.lower("file.txt").content("lower content");
+        });
 
     Ok(())
 }
@@ -929,15 +852,15 @@ fn test_recursive_rm(#[case] gauntlet: Gauntlet) -> Result<()> {
 
     // Test rmdir on directory containing only a whiteout
     // Use rm -r which uses unlinkat with AT_REMOVEDIR
-    gauntlet.run_sh("rm -r /work/existing_dir").ok();
-
-    assert!(!gauntlet.upper("/work", "existing_dir/file.txt").is_file());
-    assert!(!gauntlet.upper("/work", "existing_dir").is_dir());
-    assert_eq!(
-        read_to_string(gauntlet.upper("/work", ".wh.existing_dir"))?,
-        "",
-        "Empty whiteout file for deleted directory should have been created in upper"
-    );
+    gauntlet
+        .run_sh("rm -r /work/existing_dir")
+        .ok()
+        .overlay("/work", |ov| {
+            ov.upper("existing_dir/file.txt").missing();
+            ov.upper("existing_dir").missing();
+            ov.has_whiteout("existing_dir");
+            ov.upper(".wh.existing_dir").content("");
+        });
 
     Ok(())
 }
@@ -977,24 +900,21 @@ fn test_whiteout_resurrection(#[case] gauntlet: Gauntlet) -> Result<()> {
         Ok(())
     });
 
-    gauntlet.run_sh("rm /work/read_only.txt").ok();
-    assert!(gauntlet.upper("/work", ".wh.read_only.txt").is_file());
+    gauntlet
+        .run_sh("rm /work/read_only.txt")
+        .ok()
+        .overlay("/work", |ov| {
+            ov.has_whiteout("read_only.txt");
+        });
 
     gauntlet
         .run_sh("echo -n 'resurrected' > /work/read_only.txt")
-        .ok();
-
-    assert!(!gauntlet.upper("/work", ".wh.read_only.txt").exists());
-    assert_eq!(
-        read_to_string(gauntlet.upper("/work", "read_only.txt"))?,
-        "resurrected",
-        "File should have been resurrected with expected content",
-    );
-    assert_eq!(
-        read_to_string(gauntlet.lower("/work", "read_only.txt"))?,
-        "I am immutable",
-        "Lower file should remain unchanged",
-    );
+        .ok()
+        .overlay("/work", |ov| {
+            ov.no_whiteout("read_only.txt");
+            ov.upper("read_only.txt").content("resurrected");
+            ov.lower("read_only.txt").content("I am immutable");
+        });
 
     Ok(())
 }
@@ -1220,42 +1140,29 @@ fn test_mkdir_rmdir_cycle(#[case] gauntlet: Gauntlet) -> Result<()> {
         );
 
         // Remove the file from inside test_lock
-        gauntlet.run_sh(format!("rm {}", owner_file)).ok();
-        assert!(
-            !gauntlet
-                .upper("/work", "test_cycle_parent/test_lock/owner")
-                .exists(),
-            "Iteration {}: Owner file should be removed",
-            iteration
-        );
-        // No whiteout for the file since it never existed in lower
-        assert!(
-            !gauntlet
-                .upper("/work", "test_cycle_parent/test_lock/.wh.owner")
-                .exists(),
-            "Iteration {}: Whiteout for owner file should NOT exist",
-            iteration
-        );
+        gauntlet
+            .run_sh(format!("rm {}", owner_file))
+            .ok()
+            .overlay("/work", |ov| {
+                ov.upper("test_cycle_parent/test_lock/owner").missing();
+                ov.no_whiteout("test_cycle_parent/test_lock/owner");
+            });
 
         // rmdir should succeed
-        gauntlet.run_sh(format!("rmdir {}", lock_dir)).ok();
-
-        // Verify the directory was removed
-        assert!(
-            !gauntlet
-                .upper("/work", "test_cycle_parent/test_lock")
-                .exists(),
-            "Iteration {}: Lock directory should be removed after rmdir",
-            iteration
-        );
+        gauntlet
+            .run_sh(format!("rmdir {}", lock_dir))
+            .ok()
+            .overlay("/work", |ov| {
+                ov.upper("test_cycle_parent/test_lock").missing();
+            });
     }
 
     // 6. CRITICAL: There should be NO whiteout for the lock directory
     // because lock never existed in lower layer, so no need to whiteout
     assert!(
         !gauntlet
-            .upper("/work", "test_cycle_parent/.wh.test_lock")
-            .exists(),
+            .overlay("/work")
+            .has_whiteout("test_cycle_parent/test_lock"),
         "Whiteout for lock directory should NOT exist (lock never existed in lower)"
     );
 
@@ -1388,7 +1295,7 @@ fn test_snapshot_two_generations(#[case] gauntlet: Gauntlet) -> Result<()> {
     // A's whiteout survives (B's `touch` resurrected in B's own upper, not by
     // deleting the frozen marker).
     assert!(
-        frozen.join(".wh.gone.txt").is_file(),
+        gauntlet_a.overlay("/work").has_whiteout("gone.txt"),
         "frozen whiteout must survive B"
     );
     // A's copy-up keeps its content (B's `echo b-base` copied up to upperB).
@@ -1500,12 +1407,10 @@ fn test_snapshot_readdir_merged(#[case] gauntlet: Gauntlet) -> Result<()> {
 
     let gauntlet_b = gauntlet_a.snapshot_overlay("/work");
 
-    gauntlet_b
-        .run_sh("ls /work")
-        .ok()
-        .stdout(|o| o.contains_all(&["l0-only.txt", "a-only.txt"]));
-    // The whiteouted name is absent from the merged listing AND the path.
-    gauntlet_b.run_sh("ls /work | grep -c gone.txt").exit(1);
+    gauntlet_b.run_sh("ls /work").ok().stdout(|o| {
+        o.contains_all(&["l0-only.txt", "a-only.txt"])
+            .not_contains("gone.txt")
+    });
     gauntlet_b.run_sh("test ! -e /work/gone.txt").ok();
     Ok(())
 }
@@ -2871,8 +2776,8 @@ fn test_overlay_absent_layer_truth_table() -> Result<()> {
         fs::read(upper.join("hard_hidden/up_data.txt"))?,
         b"hard_upper"
     );
-    assert!(!upper.join(".wh..ssh").exists());
-    assert!(!upper.join("nested/.wh.secret.key").exists());
+    assert!(!ovl.has_whiteout(".ssh"));
+    assert!(!ovl.has_whiteout("nested/secret.key"));
 
     Ok(())
 }

@@ -429,6 +429,48 @@ impl Command {
         }
     }
 
+    /// Assert that the command exited with the given Linux errno code.
+    #[track_caller]
+    pub fn errno(self, errno: nix::errno::Errno) -> Report {
+        self.exit(errno as i32)
+    }
+
+    /// Execute expecting startup to fail before the guest runs, returning the
+    /// startup error without triggering [`GauntletTemp`] failure preservation.
+    #[track_caller]
+    pub fn expect_startup_err(self) -> anyhow::Error {
+        match self.execution {
+            Execution::Library => {
+                let mirage = self
+                    .build_mirage()
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null());
+                match mirage.run(&self.program, &self.args) {
+                    Ok(status) => panic!(
+                        "Expected startup error for {:?}, but guest started and exited with {status}",
+                        self.program
+                    ),
+                    Err(e) => e,
+                }
+            }
+            Execution::Binary => {
+                let program = self.program.clone();
+                let report = self.execute();
+                if matches!(report.status, CommandStatus::Exit(0)) {
+                    panic!("Expected startup error for {program:?}, but CLI exited 0\n{report}");
+                }
+                let stderr = report
+                    .capture
+                    .stderr
+                    .read_lines_ok()
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                anyhow::anyhow!("{stderr}")
+            }
+        }
+    }
+
     // ── Embedder terminators: the process API (Phases 5-7) ──────────────────
     //
     // `start()`/`output()` return live [`mirage::Child`]/[`mirage::Output`]

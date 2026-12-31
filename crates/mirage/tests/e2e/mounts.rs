@@ -175,7 +175,7 @@ fn test_rmdir_mount_point_forbidden(#[case] gauntlet: Gauntlet) -> Result<()> {
         .with_tmp_bind_mount("/work/mymount", None, |_| Ok(()))
         .run_sh("rmdir /work/mymount")
         .exit(1)
-        .stderr(|e| e.matches("(?i:resource busy)"));
+        .stderr(|e| e.matches_ci("resource busy"));
 
     Ok(())
 }
@@ -193,7 +193,7 @@ fn test_rmdir_ancestor_of_mount_forbidden(#[case] gauntlet: Gauntlet) -> Result<
         .with_basic_tmp_overlay_mount("/work/parent/child", |_| Ok(()))
         .run_sh("rmdir /work/parent")
         .exit(1)
-        .stderr(|e| e.matches("(?i)resource busy"));
+        .stderr(|e| e.matches_ci("resource busy"));
 
     Ok(())
 }
@@ -212,7 +212,7 @@ fn test_rename_from_mount_point_forbidden(#[case] gauntlet: Gauntlet) -> Result<
     gauntlet
         .run_sh("mv /work/mymount /work/mymount_renamed")
         .exit(1)
-        .stderr(|e| e.matches("(?i)resource busy"));
+        .stderr(|e| e.matches_ci("resource busy"));
 
     Ok(())
 }
@@ -261,7 +261,7 @@ fn test_rename_ancestor_of_mount_forbidden(#[case] gauntlet: Gauntlet) -> Result
     gauntlet
         .run_sh("mv /work/parent /work/parent_renamed")
         .exit(1)
-        .stderr(|e| e.matches("(?i)resource busy"));
+        .stderr(|e| e.matches_ci("resource busy"));
 
     Ok(())
 }
@@ -280,7 +280,7 @@ fn test_rename_nonexistent_ancestor_of_mount_forbidden(#[case] gauntlet: Gauntle
         .with_basic_tmp_overlay_mount("/work/parent/child", |_| Ok(()))
         .run_sh("mv /work/parent /work/parent_renamed")
         .exit(1)
-        .stderr(|e| e.matches("(?i)resource busy"));
+        .stderr(|e| e.matches_ci("resource busy"));
 
     Ok(())
 }
@@ -520,7 +520,7 @@ fn test_file_bind_read_only_write_fails(#[case] gauntlet: Gauntlet) -> Result<()
     gauntlet
         .run_sh("echo x > /work/data.txt")
         .err()
-        .stderr(|e| e.matches("(?i)read-only"));
+        .stderr(|e| e.matches_ci("read-only"));
     gauntlet
         .run_sh("cat /work/data.txt")
         .ok()
@@ -541,13 +541,12 @@ fn test_file_bind_read_only_rejects_truncate_chmod(#[case] gauntlet: Gauntlet) -
 #[apply(gauntlet_test)]
 fn test_file_bind_rw_write_modifies_backing(#[case] gauntlet: Gauntlet) -> Result<()> {
     let gauntlet = gauntlet.with_mount(MountSpec::file("/work/data.txt", "before"));
-    let file = gauntlet.bind("/work/data.txt");
-    gauntlet.run_sh("echo after > /work/data.txt").ok();
-    assert_eq!(
-        read_to_string(&file)?,
-        "after\n",
-        "a guest write to an RW file bind must land in the host backing"
-    );
+    gauntlet
+        .run_sh("echo after > /work/data.txt")
+        .ok()
+        .bind("/work/data.txt", |b| {
+            b.root().content("after\n");
+        });
     Ok(())
 }
 
@@ -587,12 +586,12 @@ fn test_file_bind_appears_in_parent_ls(#[case] gauntlet: Gauntlet) -> Result<()>
 #[apply(gauntlet_test)]
 fn test_file_bind_unlink_is_ebusy(#[case] gauntlet: Gauntlet) -> Result<()> {
     let gauntlet = gauntlet.with_mount(MountSpec::file("/work/data.txt", "x"));
-    let file = gauntlet.bind("/work/data.txt");
-    gauntlet.run_sh("rm /work/data.txt").exit(1);
-    assert!(
-        file.exists(),
-        "the mount-point backing must survive an attempted unlink"
-    );
+    gauntlet
+        .run_sh("rm /work/data.txt")
+        .exit(1)
+        .bind("/work/data.txt", |b| {
+            b.root().exists();
+        });
     gauntlet.run_sh("test -e /work/data.txt").ok();
     Ok(())
 }

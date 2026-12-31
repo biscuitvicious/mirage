@@ -285,13 +285,10 @@ fn test_fchmod_real_file(#[case] gauntlet: Gauntlet) -> Result<()> {
     gauntlet
         .run_scout("fchmod 755 /work/test_file.txt".args())
         .ok()
-        .stdout(|o| o.contains("fchmod").contains("ok"));
-
-    assert_eq!(
-        gauntlet.upper("/work", "test_file.txt").metadata()?.mode(),
-        0o100755,
-        "Mode should be 755 after fchmod"
-    );
+        .stdout(|o| o.contains("fchmod").contains("ok"))
+        .overlay("/work", |ov| {
+            ov.upper("test_file.txt").perm(0o755);
+        });
 
     Ok(())
 }
@@ -313,20 +310,14 @@ fn test_fchmod_synthetic_vs_real_fd(#[case] gauntlet: Gauntlet) -> Result<()> {
 
     gauntlet
         .run_scout("fchmod 755 /work/child_a".args())
-        .exit(Errno::EBUSY as i32);
+        .errno(Errno::EBUSY);
 
     gauntlet
         .run_scout("fchmod 755 /work/child_a/grandchild_b".args())
-        .exit(Errno::EBUSY as i32);
-
-    assert_eq!(
-        gauntlet
-            .bind("/work/child_a/grandchild_b")
-            .metadata()?
-            .mode(),
-        0o40700,
-        "Mount point mode should remain 700 after failed fchmod"
-    );
+        .errno(Errno::EBUSY)
+        .bind("/work/child_a/grandchild_b", |b| {
+            b.root().perm(0o700);
+        });
 
     Ok(())
 }
@@ -337,7 +328,7 @@ fn test_fchmod_nonexistent_file(#[case] gauntlet: Gauntlet) -> Result<()> {
     gauntlet
         .with_basic_tmp_overlay_mount("/work", |_overlay| Ok(()))
         .run_scout("fchmod 644 /work/nonexistent.txt".args())
-        .exit(Errno::ENOENT as i32);
+        .errno(Errno::ENOENT);
 
     Ok(())
 }
@@ -354,13 +345,10 @@ fn test_fchmod_readonly_mount(#[case] gauntlet: Gauntlet) -> Result<()> {
 
     gauntlet
         .run_scout("fchmod 755 /work/real.txt".args())
-        .exit(Errno::EROFS as i32);
-
-    assert_eq!(
-        gauntlet.bind("/work").join("real.txt").metadata()?.mode(),
-        0o100600,
-        "File mode should remain 600 after failed fchmod on read-only mount"
-    );
+        .errno(Errno::EROFS)
+        .bind("/work", |b| {
+            b.path("real.txt").perm(0o600);
+        });
 
     Ok(())
 }
@@ -406,11 +394,11 @@ fn test_futimens_synthetic_vs_real_fd(#[case] gauntlet: Gauntlet) -> Result<()> 
 
     gauntlet
         .run_scout("futimens 123456789 /work/child_a".args())
-        .exit(Errno::EBUSY as i32);
+        .errno(Errno::EBUSY);
 
     gauntlet
         .run_scout("futimens 123456789 /work/child_a/grandchild_b".args())
-        .exit(Errno::EBUSY as i32);
+        .errno(Errno::EBUSY);
 
     Ok(())
 }
@@ -425,7 +413,7 @@ fn test_futimens_readonly_mount(#[case] gauntlet: Gauntlet) -> Result<()> {
 
     gauntlet
         .run_scout("futimens 123456789 /work/real.txt".args())
-        .exit(Errno::EROFS as i32);
+        .errno(Errno::EROFS);
 
     Ok(())
 }
@@ -470,11 +458,11 @@ fn test_fchown_mount_point(#[case] gauntlet: Gauntlet) -> Result<()> {
 
     gauntlet
         .run_scout("fchown 0 0 /work/child_a".args())
-        .exit(Errno::EBUSY as i32);
+        .errno(Errno::EBUSY);
 
     gauntlet
         .run_scout("fchown 0 0 /work/child_a/grandchild_b".args())
-        .exit(Errno::EBUSY as i32);
+        .errno(Errno::EBUSY);
 
     Ok(())
 }
@@ -485,7 +473,7 @@ fn test_fchown_nonexistent_file(#[case] gauntlet: Gauntlet) -> Result<()> {
     gauntlet
         .with_basic_tmp_overlay_mount("/work", |_overlay| Ok(()))
         .run_scout("fchown 0 0 /work/nonexistent.txt".args())
-        .exit(Errno::ENOENT as i32);
+        .errno(Errno::ENOENT);
 
     Ok(())
 }
@@ -501,7 +489,7 @@ fn test_fchown_readonly_mount(#[case] gauntlet: Gauntlet) -> Result<()> {
             Ok(())
         })
         .run_scout(format!("fchown {} {} /work/file.txt", uid, gid).args())
-        .exit(Errno::EROFS as i32);
+        .errno(Errno::EROFS);
 
     Ok(())
 }
@@ -568,7 +556,7 @@ fn test_lchown_nonexistent_file(#[case] gauntlet: Gauntlet) -> Result<()> {
     gauntlet
         .with_basic_tmp_overlay_mount("/work", |_overlay| Ok(()))
         .run_scout("lchown 0 0 /work/nonexistent.txt".args())
-        .exit(Errno::ENOENT as i32);
+        .errno(Errno::ENOENT);
 
     Ok(())
 }
@@ -585,7 +573,7 @@ fn test_lchown_readonly_mount(#[case] gauntlet: Gauntlet) -> Result<()> {
             Ok(())
         })
         .run_scout(format!("lchown {} {} /work/file.txt", uid, gid).args())
-        .exit(Errno::EROFS as i32);
+        .errno(Errno::EROFS);
 
     Ok(())
 }
@@ -619,7 +607,7 @@ fn test_ftruncate_nonexistent_file(#[case] gauntlet: Gauntlet) -> Result<()> {
     gauntlet
         .with_basic_tmp_overlay_mount("/work", |_overlay| Ok(()))
         .run_scout("ftruncate 100 /work/nonexistent.txt".args())
-        .exit(Errno::ENOENT as i32);
+        .errno(Errno::ENOENT);
 
     Ok(())
 }
@@ -634,7 +622,7 @@ fn test_ftruncate_readonly_mount(#[case] gauntlet: Gauntlet) -> Result<()> {
 
     gauntlet
         .run_scout("ftruncate 5 /work/file.txt".args())
-        .exit(Errno::EROFS as i32);
+        .errno(Errno::EROFS);
 
     assert_eq!(
         std::fs::read(gauntlet.bind("/work").join("file.txt"))?.len(),
@@ -674,7 +662,7 @@ fn test_truncate_nonexistent_file(#[case] gauntlet: Gauntlet) -> Result<()> {
     gauntlet
         .with_basic_tmp_overlay_mount("/work", |_overlay| Ok(()))
         .run_scout("truncate 100 /work/nonexistent.txt".args())
-        .exit(Errno::ENOENT as i32);
+        .errno(Errno::ENOENT);
 
     Ok(())
 }
@@ -715,7 +703,7 @@ fn test_truncate_readonly_mount(#[case] gauntlet: Gauntlet) -> Result<()> {
 
     gauntlet
         .run_scout("truncate 5 /work/file.txt".args())
-        .exit(Errno::EROFS as i32);
+        .errno(Errno::EROFS);
 
     assert_eq!(
         std::fs::read(gauntlet.bind("/work").join("file.txt"))?.len(),
@@ -739,18 +727,14 @@ fn test_link_real_file(#[case] gauntlet: Gauntlet) -> Result<()> {
         return Ok(());
     }
 
-    gauntlet.run_sh("ln /work/target.txt /work/link.txt").ok();
-
-    let data = std::fs::read_to_string(gauntlet.upper("/work", "link.txt"))?;
-    assert_eq!(data, "hello", "Link should have same content as target");
-
-    let target_meta = std::fs::metadata(gauntlet.upper("/work", "target.txt"))?;
-    let link_meta = std::fs::metadata(gauntlet.upper("/work", "link.txt"))?;
-    assert_eq!(
-        target_meta.ino(),
-        link_meta.ino(),
-        "Hard link should share inode"
-    );
+    gauntlet
+        .run_sh("ln /work/target.txt /work/link.txt")
+        .ok()
+        .overlay("/work", |ov| {
+            ov.upper("link.txt")
+                .content("hello")
+                .same_inode(ov.inspector().upper("target.txt"));
+        });
 
     Ok(())
 }
@@ -762,7 +746,7 @@ fn test_link_nonexistent_target(#[case] gauntlet: Gauntlet) -> Result<()> {
         .with_basic_tmp_overlay_mount("/work", |_overlay| Ok(()))
         .run_sh("ln /work/nonexistent.txt /work/link.txt")
         .exit(1)
-        .stderr(|e| e.matches("(?i)no such file"));
+        .stderr(|e| e.matches_ci("no such file"));
 
     Ok(())
 }
@@ -778,12 +762,10 @@ fn test_link_readonly_mount(#[case] gauntlet: Gauntlet) -> Result<()> {
     gauntlet
         .run_sh("ln /work/target.txt /work/link.txt")
         .exit(1)
-        .stderr(|e| e.matches("(?i)read-only"));
-
-    assert!(
-        !gauntlet.bind("/work").join("link.txt").exists(),
-        "Link should not be created on RO mount"
-    );
+        .stderr(|e| e.matches_ci("read-only"))
+        .bind("/work", |b| {
+            b.path("link.txt").missing();
+        });
 
     Ok(())
 }
@@ -800,10 +782,10 @@ fn test_link_existing_target(#[case] gauntlet: Gauntlet) -> Result<()> {
     gauntlet
         .run_sh("ln /work/source.txt /work/dest.txt")
         .exit(1)
-        .stderr(|e| e.matches("(?i)(file exists|already)"));
-
-    let dest = std::fs::read_to_string(gauntlet.upper("/work", "dest.txt"))?;
-    assert_eq!(dest, "world", "dest.txt should be unchanged");
+        .stderr(|e| e.matches_ci("file exists|already"))
+        .overlay("/work", |ov| {
+            ov.upper("dest.txt").content("world");
+        });
 
     Ok(())
 }
@@ -933,7 +915,7 @@ fn test_fallocate_nonexistent_file(#[case] gauntlet: Gauntlet) -> Result<()> {
     gauntlet
         .with_basic_tmp_overlay_mount("/work", |_overlay| Ok(()))
         .run_scout("fallocate 4096 /work/nonexistent.txt".args())
-        .exit(Errno::ENOENT as i32);
+        .errno(Errno::ENOENT);
 
     Ok(())
 }
@@ -948,7 +930,7 @@ fn test_fallocate_readonly_mount(#[case] gauntlet: Gauntlet) -> Result<()> {
 
     gauntlet
         .run_scout("fallocate 4096 /work/file.txt".args())
-        .exit(Errno::EROFS as i32);
+        .errno(Errno::EROFS);
 
     assert_eq!(
         gauntlet.bind("/work").join("file.txt").metadata()?.len(),

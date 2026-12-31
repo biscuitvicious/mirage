@@ -515,3 +515,163 @@ fn test_output_content_evil_unicode() {
         panic!("Expected SingleLine");
     }
 }
+
+fn make_check_inspector(text: &str) -> OutputInspector {
+    let mut file = NamedTempFile::new().unwrap();
+    write!(file, "{text}").unwrap();
+    let (file, path) = file.keep().unwrap();
+    drop(file);
+    OutputInspector::new("OUT", path)
+}
+
+#[test]
+fn test_output_check_new_predicates_pass_and_fail() {
+    let out = make_check_inspector("beta\nalpha\ngamma\n");
+    fn check(i: &OutputInspector) -> OutputCheck<'_> {
+        OutputCheck {
+            output: i,
+            failure: None,
+        }
+    }
+
+    assert!(check(&out).not_contains("delta").failure.is_none());
+    assert!(check(&out).not_contains("alpha").failure.is_some());
+
+    assert!(
+        check(&out)
+            .contains_none(&["delta", "eps"])
+            .failure
+            .is_none()
+    );
+    assert!(
+        check(&out)
+            .contains_none(&["delta", "beta"])
+            .failure
+            .is_some()
+    );
+
+    assert!(check(&out).not_matches(r"^\d+$").failure.is_none());
+    assert!(check(&out).not_matches(r"^alp").failure.is_some());
+
+    assert!(check(&out).matches_ci("ALPHA").failure.is_none());
+    assert!(check(&out).matches_ci("DELTA").failure.is_some());
+
+    assert!(check(&out).is_not_empty().failure.is_none());
+    assert!(check(&out).is_empty().failure.is_some());
+
+    assert!(check(&out).has_line("alpha").failure.is_none());
+    assert!(check(&out).has_line("alp").failure.is_some());
+    assert!(check(&out).no_line("delta").failure.is_none());
+    assert!(check(&out).no_line("alpha").failure.is_some());
+
+    assert!(
+        check(&out)
+            .lines_unordered(&["gamma", "alpha", "beta"])
+            .failure
+            .is_none()
+    );
+    assert!(
+        check(&out)
+            .lines_unordered(&["alpha", "beta"])
+            .failure
+            .is_some()
+    );
+
+    let trimmed = make_check_inspector("  hello world \n");
+    assert!(check(&trimmed).trim_eq("hello world").failure.is_none());
+    assert!(check(&trimmed).trim_eq("other").failure.is_some());
+
+    let empty = make_check_inspector("");
+    assert!(check(&empty).is_empty().failure.is_none());
+    assert!(check(&empty).is_not_empty().failure.is_some());
+
+    // Clean up temp files created via NamedTempFile::keep.
+    for i in [out, trimmed, empty] {
+        let _ = std::fs::remove_file(i.display_path());
+    }
+}
+
+#[test]
+fn test_report_does_not_contain_overlay_and_bind() {
+    let tmp = tempfile::tempdir().unwrap();
+    let lo = tmp.path().join("lo");
+    let up = tmp.path().join("up");
+    let bind_dir = tmp.path().join("bind");
+    std::fs::create_dir_all(&lo).unwrap();
+    std::fs::create_dir_all(&up).unwrap();
+    std::fs::create_dir_all(&bind_dir).unwrap();
+    std::fs::write(lo.join("orig.txt"), "base").unwrap();
+    std::fs::write(up.join(".wh.gone.txt"), "").unwrap();
+    std::fs::write(bind_dir.join("data.txt"), "ok").unwrap();
+
+    let out = make_check_inspector("visible\n");
+    let err = make_check_inspector("");
+    let log = make_check_inspector("");
+    let out_p = out.display_path().to_path_buf();
+    let err_p = err.display_path().to_path_buf();
+    let log_p = log.display_path().to_path_buf();
+
+    let report = Report::new(
+        vec![
+            Mount::Overlay {
+                mount_point: PathBuf::from("/work"),
+                layers: vec![
+                    mirage::tracer::vfs::OverlayLayer::Lower { path: lo },
+                    mirage::tracer::vfs::OverlayLayer::Upper { path: up },
+                ],
+            },
+            Mount::Bind {
+                mount_point: PathBuf::from("/b"),
+                host: bind_dir,
+                mode: None,
+            },
+        ],
+        HashMap::new(),
+        Invocation {
+            bin: PathBuf::from("/usr/bin/mirage"),
+            args: Vec::new(),
+            backend: crate::Execution::Library,
+        },
+        OsString::from("/bin/sh"),
+        Vec::new(),
+        CommandStatus::Exit(0),
+        Capture {
+            stdout: out,
+            stderr: err,
+            log,
+        },
+    );
+
+    let report = report
+        .does_not_contain("secret")
+        .overlay("/work", |ov| {
+            ov.lower("orig.txt").content("base");
+            ov.has_whiteout("gone.txt").no_whiteout("orig.txt");
+        })
+        .bind("/b", |b| {
+            b.path("data.txt").content("ok");
+        });
+
+    let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = report.clone().does_not_contain("visible");
+    }));
+    assert!(failed.is_err());
+
+    let ov_failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = report.clone().overlay("/work", |ov| {
+            ov.has_whiteout("orig.txt");
+        });
+    }));
+    assert!(ov_failed.is_err());
+
+    let bind_failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = report.bind("/b", |b| {
+            b.path("data.txt").content("nope");
+        });
+    }));
+    assert!(bind_failed.is_err());
+
+    let _ = std::fs::remove_file(out_p);
+    let _ = std::fs::remove_file(err_p);
+    let _ = std::fs::remove_file(log_p);
+}

@@ -26,7 +26,7 @@ use util::{
 
 use mirage::Mount;
 
-use crate::{CommandStatus, OverlayInspector};
+use crate::{BindCheck, CommandStatus, OverlayCheck, OverlayInspector};
 
 /// Categorized view of the output content, providing different representation
 /// strategies based on the size and structure of the output.
@@ -497,14 +497,14 @@ impl Report {
     #[track_caller]
     pub fn overlay<F>(self, mount_point: &str, block: F) -> Self
     where
-        F: FnOnce(OverlayInspector) -> Result<()>,
+        F: FnOnce(&OverlayCheck),
     {
         let mount_point_path = Path::new(mount_point);
 
         let mount = self
             .merged_mounts
             .iter()
-            .find(|m| m.mount_point() == mount_point_path)
+            .rfind(|m| m.mount_point() == mount_point_path)
             .unwrap_or_else(|| {
                 panic!(
                     "Expected mount at {:?}, but none was found\n{}",
@@ -520,10 +520,68 @@ impl Report {
             ),
         };
 
-        if let Err(e) = block(inspector) {
+        let check = OverlayCheck::new(inspector);
+        block(&check);
+        let failures = check.into_failures();
+        if !failures.is_empty() {
             panic!(
-                "Failure checking overlay at {:?}: {:?}\n{}",
-                mount_point, e, self
+                "Failure checking overlay at {:?}:\n  - {}\n{}",
+                mount_point,
+                failures.join("\n  - "),
+                self
+            );
+        }
+
+        self
+    }
+
+    #[track_caller]
+    pub fn bind<F>(self, mount_point: &str, block: F) -> Self
+    where
+        F: FnOnce(&BindCheck),
+    {
+        let mount_point_path = Path::new(mount_point);
+
+        let mount = self
+            .merged_mounts
+            .iter()
+            .rfind(|m| m.mount_point() == mount_point_path)
+            .unwrap_or_else(|| {
+                panic!(
+                    "Expected mount at {:?}, but none was found\n{}",
+                    mount_point, self
+                )
+            });
+
+        let root = match mount {
+            Mount::Bind { host, .. } => host.clone(),
+            invalid => panic!(
+                "Expected mount at {:?} to be a bind mount, but was: {:?}\n{}",
+                mount_point, invalid, self
+            ),
+        };
+
+        let check = BindCheck::new(root);
+        block(&check);
+        let failures = check.into_failures();
+        if !failures.is_empty() {
+            panic!(
+                "Failure checking bind at {:?}:\n  - {}\n{}",
+                mount_point,
+                failures.join("\n  - "),
+                self
+            );
+        }
+
+        self
+    }
+
+    #[track_caller]
+    pub fn does_not_contain(self, substring: &str) -> Self {
+        if self.capture.stdout.contains(substring) || self.capture.stderr.contains(substring) {
+            panic!(
+                "Expected output not to contain {:?}, but stdout or stderr contained it\n{}",
+                substring, self,
             );
         }
 
@@ -978,6 +1036,169 @@ impl<'a> OutputCheck<'a> {
             self.failure = Some(format!(
                 "Expected {} to contain at least one of {:?}, but it contained none of them",
                 self.output.label, substrings,
+            ));
+        }
+
+        self
+    }
+
+    pub fn not_contains(mut self, substring: &str) -> Self {
+        if self.failure.is_none() && self.output.contains(substring) {
+            self.failure = Some(format!(
+                "Expected {} not to contain {:?}, but it did",
+                self.output.label, substring
+            ));
+        }
+
+        self
+    }
+
+    pub fn contains_none(mut self, substrings: &[&str]) -> Self {
+        if self.failure.is_some() {
+            return self;
+        }
+
+        let found = substrings
+            .iter()
+            .filter(|&value| self.output.contains(value))
+            .collect::<Vec<_>>();
+
+        if !found.is_empty() {
+            self.failure = Some(format!(
+                "Expected {} to contain none of {:?}, but it contained {:?}",
+                self.output.label, substrings, found,
+            ));
+        }
+
+        self
+    }
+
+    #[track_caller]
+    pub fn not_matches(mut self, pattern: &str) -> Self {
+        if self.failure.is_some() {
+            return self;
+        }
+
+        let rex =
+            Regex::new(pattern).unwrap_or_else(|_| panic!("Invalid regex pattern: {:?}", pattern));
+
+        if self
+            .output
+            .read_lines_ok()
+            .any(|l| rex.is_match(l.as_ref()))
+        {
+            self.failure = Some(format!(
+                "Expected {} not to match regex {:?}",
+                self.output.label, pattern,
+            ));
+        }
+
+        self
+    }
+
+    #[track_caller]
+    pub fn matches_ci(mut self, pattern: &str) -> Self {
+        if self.failure.is_some() {
+            return self;
+        }
+
+        let wrapped = format!("(?i:{pattern})");
+        let rex =
+            Regex::new(&wrapped).unwrap_or_else(|_| panic!("Invalid regex pattern: {:?}", pattern));
+
+        if !self
+            .output
+            .read_lines_ok()
+            .any(|l| rex.is_match(l.as_ref()))
+        {
+            self.failure = Some(format!(
+                "Expected {} to match case-insensitive regex {:?}",
+                self.output.label, pattern,
+            ));
+        }
+
+        self
+    }
+
+    pub fn is_empty(mut self) -> Self {
+        if self.failure.is_none() && self.output.read_lines_ok().next().is_some() {
+            self.failure = Some(format!("Expected {} to be empty", self.output.label));
+        }
+
+        self
+    }
+
+    pub fn is_not_empty(mut self) -> Self {
+        if self.failure.is_none() && self.output.read_lines_ok().next().is_none() {
+            self.failure = Some(format!("Expected {} not to be empty", self.output.label));
+        }
+
+        self
+    }
+
+    pub fn trim_eq(mut self, expected: &str) -> Self {
+        if self.failure.is_some() {
+            return self;
+        }
+
+        let actual = self.output.read_lines_ok().collect::<Vec<_>>().join("\n");
+        let trimmed = actual.trim();
+
+        if trimmed != expected {
+            self.failure = Some(format!(
+                "Expected {} trimmed to equal {:?}, got {:?}",
+                self.output.label, expected, trimmed
+            ));
+        }
+
+        self
+    }
+
+    pub fn has_line(mut self, expected: &str) -> Self {
+        if self.failure.is_none() && !self.output.read_lines_ok().any(|l| l.as_ref() == expected) {
+            self.failure = Some(format!(
+                "Expected {} to contain line {:?}",
+                self.output.label, expected
+            ));
+        }
+
+        self
+    }
+
+    pub fn no_line(mut self, unexpected: &str) -> Self {
+        if self.failure.is_none()
+            && self
+                .output
+                .read_lines_ok()
+                .any(|l| l.as_ref() == unexpected)
+        {
+            self.failure = Some(format!(
+                "Expected {} not to contain line {:?}",
+                self.output.label, unexpected
+            ));
+        }
+
+        self
+    }
+
+    pub fn lines_unordered(mut self, expected_lines: &[&str]) -> Self {
+        if self.failure.is_some() {
+            return self;
+        }
+
+        let mut actual: Vec<String> = self
+            .output
+            .read_lines_ok()
+            .map(|l| l.into_owned())
+            .collect();
+        let mut expected: Vec<String> = expected_lines.iter().map(|&l| l.to_string()).collect();
+        actual.sort();
+        expected.sort();
+
+        if actual != expected {
+            self.failure = Some(format!(
+                "Expected {} to have unordered lines {:?}, got {:?}",
+                self.output.label, expected, actual
             ));
         }
 

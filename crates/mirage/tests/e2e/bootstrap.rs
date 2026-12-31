@@ -361,9 +361,10 @@ fn test_bootstrap_root_jail_exec_does_not_leak(#[case] gauntlet: Gauntlet) -> Re
 /// error-pipe protocol (`read_child_status_pipe` in src/tracer/bootstrap.rs):
 /// the child reports `[Execve, ENOENT]` and the CLI exits 1 with a clear
 /// message on stderr.
-#[test]
-fn test_bootstrap_root_jail_rejects_host_path_command() -> Result<()> {
-    let gauntlet = Gauntlet::root_jail(&GAUNTLET_ENV).via_binary();
+#[rstest]
+#[case::bin(Gauntlet::root_jail(&GAUNTLET_ENV).via_binary())]
+#[case::lib(Gauntlet::root_jail(&GAUNTLET_ENV).via_library())]
+fn test_bootstrap_root_jail_rejects_host_path_command(#[case] gauntlet: Gauntlet) -> Result<()> {
     let host_scout = gauntlet
         .env
         .scout
@@ -371,10 +372,12 @@ fn test_bootstrap_root_jail_rejects_host_path_command() -> Result<()> {
         .to_string_lossy()
         .into_owned();
 
-    gauntlet
-        .run_cmd(host_scout)
-        .exit(1)
-        .stderr(|e| e.contains("Startup failed at [Execve]"));
+    let err = gauntlet.run_cmd(host_scout).expect_startup_err();
+    let msg = format!("{err:#}");
+    assert!(
+        msg.contains("Startup failed at [Execve]"),
+        "expected startup Execve error, got: {msg}"
+    );
 
     Ok(())
 }

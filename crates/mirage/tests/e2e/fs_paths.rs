@@ -9,6 +9,7 @@ use crate::{GAUNTLET_ENV, gauntlet_lib_test, gauntlet_test};
 use anyhow::anyhow;
 use gauntlet::{Result, *};
 use mirage::{AccessMode, GuestResult, register_guest_entrypoint};
+use nix::errno::Errno;
 use rstest::rstest;
 use rstest_reuse::apply;
 
@@ -91,10 +92,7 @@ fn test_openat2_copy_up(#[case] gauntlet: Gauntlet) -> Result<()> {
         .run_scout("openat2 /work/openat2_victim.txt 66".args())
         .ok()
         .overlay("/work", |work| {
-            let content = read_to_string(work.upper("openat2_victim.txt"))?;
-            assert_eq!(content, "modified");
-
-            Ok(())
+            work.upper("openat2_victim.txt").content("modified");
         });
 
     Ok(())
@@ -160,7 +158,7 @@ fn test_openat_nonexistent_returns_enoent(#[case] gauntlet: Gauntlet) -> Result<
 
     gauntlet
         .run_scout("openat /nonexistent_file_12345".args())
-        .exit(2)
+        .errno(Errno::ENOENT)
         .stdout(|o| o.contains("ENOENT"));
 
     if is_android {
@@ -169,12 +167,16 @@ fn test_openat_nonexistent_returns_enoent(#[case] gauntlet: Gauntlet) -> Result<
 
     let root_is_readonly = gauntlet.is_root_readonly(); // host_passthru is rw
 
-    let expected_unlink_exit = if root_is_readonly { 30 } else { 2 };
+    let expected_unlink_errno = if root_is_readonly {
+        Errno::EROFS
+    } else {
+        Errno::ENOENT
+    };
     let expected_unlink_str = if root_is_readonly { "EROFS" } else { "ENOENT" };
 
     gauntlet
         .run_scout("unlinkat /nonexistent_file_12345".args())
-        .exit(expected_unlink_exit)
+        .errno(expected_unlink_errno)
         .stdout(|o| o.contains(expected_unlink_str));
 
     Ok(())
@@ -187,7 +189,7 @@ fn test_readlink_relative_virtualization_leak(#[case] gauntlet: Gauntlet) -> Res
         Ok(())
     });
 
-    let stdout = gauntlet
+    gauntlet
         .with_tmp_bind_mount("/guest_src", AccessMode::ReadWrite, move |host_path| {
             // Symlink payloads are guest-namespace strings: provision a
             // guest-relative target, which readlink must return verbatim
@@ -196,14 +198,8 @@ fn test_readlink_relative_virtualization_leak(#[case] gauntlet: Gauntlet) -> Res
             Ok(())
         })
         .run_sh("readlink /guest_src/link")
-        .env("RUST_LOG", "debug")
         .ok()
-        .capture
-        .stdout
-        .line();
-
-    // The guest-relative payload is returned verbatim
-    assert_eq!(stdout.trim(), "../guest_dst/file");
+        .stdout(|o| o.trim_eq("../guest_dst/file"));
     Ok(())
 }
 
@@ -215,20 +211,16 @@ fn test_readlink_relative_call_virtualization(#[case] gauntlet: Gauntlet) -> Res
     });
 
     // Call readlink with a relative path
-    let stdout = gauntlet
+    // We expect the guest relative payload verbatim, NOT an absolute path
+    // like /guest_dst/file and NOT a host path
+    gauntlet
         .with_tmp_bind_mount("/guest_src", AccessMode::ReadWrite, move |host_path| {
             symlink("../guest_dst/file", host_path.join("link"))?;
             Ok(())
         })
         .run_sh("cd /guest_src && readlink link")
         .ok()
-        .capture
-        .stdout
-        .line();
-
-    // We expect the guest relative payload verbatim, NOT an absolute path
-    // like /guest_dst/file and NOT a host path
-    assert_eq!(stdout.trim(), "../guest_dst/file");
+        .stdout(|o| o.trim_eq("../guest_dst/file"));
     Ok(())
 }
 
@@ -242,17 +234,14 @@ fn test_readlink_relative_resolution_works(#[case] gauntlet: Gauntlet) -> Result
     // cat will try to open /guest_src/link, whose guest-relative payload must
     // resolve against the link's guest parent directory:
     // /guest_src/../guest_dst/file
-    let line = gauntlet
+    gauntlet
         .with_tmp_bind_mount("/guest_src", AccessMode::ReadWrite, move |host_path| {
             symlink("../guest_dst/file", host_path.join("link"))?;
             Ok(())
         })
         .run_sh("cat /guest_src/link")
         .ok()
-        .capture
-        .stdout
-        .line();
-    assert_eq!(line.trim(), "hello");
+        .stdout(|o| o.trim_eq("hello"));
 
     Ok(())
 }

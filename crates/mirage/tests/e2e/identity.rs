@@ -3,6 +3,7 @@ use std::{ffi::CStr, fs, io, mem, slice};
 use crate::{GAUNTLET_ENV, gauntlet_bin_test, gauntlet_lib_test, gauntlet_test};
 use gauntlet::{Result, *};
 use mirage::{AccessMode, GuestResult, register_guest_entrypoint};
+use nix::errno::Errno;
 use rstest::rstest;
 use rstest_reuse::apply;
 
@@ -293,7 +294,7 @@ fn test_identity_setuid_setgid_unprivileged(#[case] gauntlet: Gauntlet) -> Resul
         .run_scout("setuid".args())
         .uid(1000)
         .gid(1000)
-        .exit(libc::EPERM)
+        .errno(Errno::EPERM)
         .stdout(|o| o.contains("setuid(9999) failed"));
 
     Ok(())
@@ -310,7 +311,7 @@ fn test_mount_suppression(#[case] gauntlet: Gauntlet) -> Result<()> {
     // Using scout to invoke the raw syscall and check the exact errno.
     gauntlet
         .run_scout(["mount", "none", "/tmp/mnt_target", "tmpfs", "0", ""])
-        .exit(1); // EPERM = 1
+        .errno(Errno::EPERM);
 
     // 2. Test mount suppression (OS binary)
     // Most standard 'mount' binaries will fail when denied by seccomp.
@@ -319,7 +320,7 @@ fn test_mount_suppression(#[case] gauntlet: Gauntlet) -> Result<()> {
     // 3. Test umount2 suppression (raw syscall)
     gauntlet
         .run_scout(["umount", "/tmp/mnt_target", "0"])
-        .exit(1); // EPERM = 1
+        .errno(Errno::EPERM);
 
     // 4. Test umount2 suppression (OS binary)
     gauntlet.run_sh("umount /tmp/mnt_target").err();

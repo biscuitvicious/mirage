@@ -7,6 +7,7 @@ use std::{
 use crate::{GAUNTLET_ENV, find_unused_fd, gauntlet_lib_test, gauntlet_test};
 use gauntlet::{Result, *};
 use mirage::{AccessMode, GuestResult, register_guest_entrypoint};
+use nix::errno::Errno;
 use rstest::rstest;
 use rstest_reuse::apply;
 
@@ -51,7 +52,7 @@ fn test_close_range_fd_tracking(#[case] gauntlet: Gauntlet) -> Result<()> {
 
     gauntlet
         .run_scout("openat --dirfd 1000000 /nonexistent".args())
-        .exit(9)
+        .errno(Errno::EBADF)
         .stdout(|o| o.contains("EBADF"));
 
     Ok(())

@@ -26,6 +26,7 @@ use mirage::{AccessMode, Mount, tracer::vfs::OverlayLayer};
 
 pub use alpine::{ALPINE_TAR_PATH, Alpine, AlpineTar};
 pub use args::{ArgsExt, IntoArgs, NoArgs, SplitArgs};
+pub use assert::{BindCheck, OverlayCheck, PathCheck};
 pub use command::{Command, CommandStatus, Execution, init_bench_tracing};
 pub use mount::{
     AutoTmpOverlayLayerSpec, BindSpec, FileBindSpec, IdentitySpec, MountExt, MountSpec,
@@ -42,6 +43,7 @@ pub use util::FixedWidthCounter;
 
 pub mod alpine;
 pub mod args;
+pub mod assert;
 pub mod caps;
 pub mod capture;
 pub mod command;
