@@ -2,16 +2,30 @@
 //! returns, `pidfd_open`, `getsockopt(SOL_SOCKET, SO_PEERCRED)`, and `fcntl`
 //! PID/owner operations in `--init` mode.
 
-use std::mem::offset_of;
+use std::{
+    io::{Seek, SeekFrom, Write},
+    mem::offset_of,
+    ops::ControlFlow,
+    path::{Component, Path},
+};
 
 use anyhow::Result;
 use nix::errno::Errno;
+use tempfile::NamedTempFile;
 use tracing::trace;
+use unicat::ffi::{CStringResultExt, TryToCRope};
 
 use crate::{
-    registry::generated::Sysnr,
-    tracee::registers::{EntryStop, ExitStop},
-    tracer::{thread::TracedThread, work_state::CurrentSyscall},
+    registry::{SyscallDef, generated::Sysnr},
+    tracee::{
+        memory::TraceeMemory,
+        registers::{EntryStop, ExitStop},
+    },
+    tracer::{
+        pid_map::TASK_COMM_LEN,
+        thread::TracedThread,
+        work_state::{CurrentSyscall, PendingProcCommOpen},
+    },
 };
 
 /// `SOL_SOCKET` level (`u64` form matching `syscall.args[1]`).
@@ -19,6 +33,12 @@ pub const SOL_SOCKET_U64: u64 = 1;
 
 /// `SO_PEERCRED` socket option (`u64` form matching `syscall.args[2]`).
 pub const SO_PEERCRED_U64: u64 = 17;
+
+/// `prctl(PR_SET_NAME, ...)` option (`u64` form matching `syscall.args[0]`).
+pub const PR_SET_NAME_U64: u64 = 15;
+
+/// `prctl(PR_GET_NAME, ...)` option (`u64` form matching `syscall.args[0]`).
+pub const PR_GET_NAME_U64: u64 = 16;
 
 // Linux UAPI `fcntl(2)` command and owner-type constants (portable across glibc/musl/Bionic).
 const F_GETLK_CMD: i32 = 5;
@@ -405,4 +425,231 @@ pub fn fcntl_pid_exit(thread: &mut TracedThread, syscall: &CurrentSyscall) -> Re
         }
         _ => Ok(()),
     }
+}
+
+/// Reads up to `TASK_COMM_LEN - 1` (15) bytes from `addr`, stopping at the
+/// first NUL byte so short buffers near an unmapped page boundary never fault.
+fn read_comm_bytes(mem: &TraceeMemory, addr: u64) -> nix::Result<Vec<u8>> {
+    let mut out = Vec::with_capacity(TASK_COMM_LEN - 1);
+    for i in 0..(TASK_COMM_LEN - 1) {
+        let b = mem.read_bytes(addr + i as u64, 1)?;
+        if b.is_empty() || b[0] == 0 {
+            break;
+        }
+        out.push(b[0]);
+    }
+    Ok(out)
+}
+
+/// Mirrors `prctl(PR_SET_NAME | PR_GET_NAME)` against `PidMap`'s virtual `comm`
+/// in `--init` mode so thread names set via `prctl`/`pthread_setname_np` stay
+/// coherent with `/proc/*/comm`, `status`, and `stat`.
+pub fn prctl_name_exit(thread: &mut TracedThread, syscall: &CurrentSyscall) -> Result<()> {
+    let Some(pid_map) = thread.env.pid_map.clone() else {
+        return Ok(());
+    };
+    if syscall.result != Ok(0) {
+        return Ok(());
+    }
+    let addr = syscall.args[1];
+    if addr == 0 {
+        return Ok(());
+    }
+    match syscall.args[0] {
+        PR_SET_NAME_U64 => {
+            let Some(bytes) =
+                super::try_guest_exit(thread, syscall, |mem| read_comm_bytes(mem, addr))?
+            else {
+                return Ok(());
+            };
+            pid_map.lock().set_comm(thread.pid.as_raw(), &bytes);
+            trace!(
+                host_tid = thread.pid.as_raw(),
+                "Updated virtual comm via PR_SET_NAME"
+            );
+            Ok(())
+        }
+        PR_GET_NAME_U64 => {
+            let Some(comm) = pid_map.lock().comm_of_host(thread.pid.as_raw()) else {
+                return Ok(());
+            };
+            let len = comm
+                .iter()
+                .position(|&b| b == 0)
+                .unwrap_or(TASK_COMM_LEN - 1);
+            let _ =
+                super::try_guest_exit(thread, syscall, |mem| mem.write_bytes(addr, &comm[..=len]))?;
+            trace!(
+                host_tid = thread.pid.as_raw(),
+                "Served virtual comm via PR_GET_NAME"
+            );
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+fn parse_strict_positive_pid_bytes(bytes: &[u8]) -> Option<i32> {
+    if bytes.is_empty() || bytes.starts_with(b"0") || !bytes.iter().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let val = std::str::from_utf8(bytes).ok()?.parse::<i32>().ok()?;
+    (val > 0).then_some(val)
+}
+
+/// Intercepts writable `open*` calls on
+/// `/proc/{self,thread-self,<pid>}[/task/<tid>]/comm` in `--init` mode using
+/// an unlinked temporary backing file flushed eagerly into `PidMap` (mirroring
+/// `identity::try_proc_uts_open_entry`).
+///
+/// Cross-process writable opens return `EINVAL` (matching Linux kernel
+/// `comm_write` / thread-group ownership semantics). Read-only opens fall
+/// through to `ProcFilesystem::virtual_open_content`.
+pub(super) fn try_proc_comm_open_entry(
+    thread: &mut TracedThread,
+    syscall: &mut CurrentSyscall,
+    guest_path: &Path,
+    path_idx: usize,
+    def: &SyscallDef,
+) -> Result<ControlFlow<()>> {
+    let Some(pid_map) = thread.env.pid_map.clone() else {
+        return Ok(ControlFlow::Continue(()));
+    };
+    let Some(sub_path) = thread.vfs_view().proc_subpath(guest_path) else {
+        return Ok(ControlFlow::Continue(()));
+    };
+
+    let parts: Vec<&[u8]> = sub_path
+        .components()
+        .filter_map(|c| match c {
+            Component::Normal(s) => Some(s.as_encoded_bytes()),
+            _ => None,
+        })
+        .collect();
+
+    let (target_pid_opt, target_tid_opt): (Option<i32>, Option<i32>) = match parts.as_slice() {
+        [b"self", b"comm"] => {
+            let Some(tgid) = pid_map.lock().guest_tgid_of_host(thread.pid.as_raw()) else {
+                return Ok(ControlFlow::Continue(()));
+            };
+            (Some(tgid), None)
+        }
+        [b"thread-self", b"comm"] => {
+            let Some(e) = pid_map.lock().get_by_host(thread.pid.as_raw()) else {
+                return Ok(ControlFlow::Continue(()));
+            };
+            (Some(e.guest_tgid), Some(e.guest_tid))
+        }
+        [b"self", b"task", tid_b, b"comm"] => {
+            let Some(tgid) = pid_map.lock().guest_tgid_of_host(thread.pid.as_raw()) else {
+                return Ok(ControlFlow::Continue(()));
+            };
+            (Some(tgid), parse_strict_positive_pid_bytes(tid_b))
+        }
+        [pid_b, b"comm"] => (parse_strict_positive_pid_bytes(pid_b), None),
+        [pid_b, b"task", tid_b, b"comm"] => (
+            parse_strict_positive_pid_bytes(pid_b),
+            parse_strict_positive_pid_bytes(tid_b),
+        ),
+        _ => return Ok(ControlFlow::Continue(())),
+    };
+
+    let flags = if syscall.nr == Sysnr::creat {
+        (libc::O_CREAT | libc::O_WRONLY | libc::O_TRUNC) as u64
+    } else if let Some((idx, _)) = def.flags_arg_find("open_flags") {
+        syscall.args[idx]
+    } else if let Some((idx, _)) = def.struct_arg_find("open_how") {
+        let how_ptr = syscall.args[idx];
+        let Some(f) = super::try_guest_entry(thread, syscall, |mem| mem.read_word(how_ptr))? else {
+            return Ok(ControlFlow::Break(()));
+        };
+        f
+    } else {
+        0
+    };
+
+    let is_opath = (flags & libc::O_PATH as u64) != 0;
+    let accmode = (flags as i32) & libc::O_ACCMODE;
+    let is_trunc = (flags & libc::O_TRUNC as u64) != 0;
+    let is_write = !is_opath && (accmode == libc::O_WRONLY || accmode == libc::O_RDWR || is_trunc);
+    if !is_write {
+        return Ok(ControlFlow::Continue(()));
+    }
+
+    let (target_host_tid, existing_comm) = {
+        let mut pm = pid_map.lock();
+        pm.flush_pending_comm_writes();
+        let Some(caller) = pm.get_by_host(thread.pid.as_raw()) else {
+            drop(pm);
+            super::suppress(thread, syscall, Err(Errno::ENOENT))?;
+            return Ok(ControlFlow::Break(()));
+        };
+        let Some(target_pid) = target_pid_opt else {
+            drop(pm);
+            super::suppress(thread, syscall, Err(Errno::ENOENT))?;
+            return Ok(ControlFlow::Break(()));
+        };
+        let target_entry = match target_tid_opt {
+            Some(tid) => pm.lookup_proc_task_entry(target_pid, tid),
+            None if parts.first() == Some(&&b"self"[..])
+                || parts.first() == Some(&&b"thread-self"[..]) =>
+            {
+                pm.lookup_proc_entry(target_pid)
+            }
+            None => {
+                if matches!(parts.as_slice(), [_, b"task", _, b"comm"]) {
+                    None
+                } else {
+                    pm.lookup_proc_entry(target_pid)
+                }
+            }
+        };
+        let Some(target) = target_entry else {
+            drop(pm);
+            super::suppress(thread, syscall, Err(Errno::ENOENT))?;
+            return Ok(ControlFlow::Break(()));
+        };
+        if target.guest_tgid != caller.guest_tgid {
+            drop(pm);
+            super::suppress(thread, syscall, Err(Errno::EINVAL))?;
+            return Ok(ControlFlow::Break(()));
+        }
+        let comm = if target.has_comm() {
+            let mut v = target.comm_bytes().to_vec();
+            v.push(b'\n');
+            v
+        } else {
+            std::fs::read(format!("/proc/{}/comm", target.host_tid)).unwrap_or_default()
+        };
+        (target.host_tid, comm)
+    };
+
+    let initial_bytes = if accmode == libc::O_WRONLY || is_trunc {
+        Vec::new()
+    } else {
+        existing_comm
+    };
+
+    let mut temp_file = NamedTempFile::new()?;
+    if !initial_bytes.is_empty() {
+        temp_file.write_all(&initial_bytes)?;
+        temp_file.flush()?;
+        temp_file.as_file_mut().seek(SeekFrom::Start(0))?;
+    }
+
+    let crope = temp_file.path().try_to_crope().nix()?;
+    let allocation = super::scratch::allocate_scratch_memory(thread, syscall, crope.len())?;
+    thread.tracee.memory.write_rope(&allocation, crope)?;
+
+    let regs = thread.tracee.registers.load::<EntryStop>()?;
+    regs.with(|r| r.syscall.args[path_idx] = *allocation)?;
+
+    syscall.tracked.open_guest_path = Some(guest_path.to_path_buf());
+    syscall.tracked.is_write = true;
+    thread.work.pending_comm_open = Some(PendingProcCommOpen {
+        target_host_tid,
+        temp_file,
+        initial_bytes,
+    });
+    Ok(ControlFlow::Break(()))
 }

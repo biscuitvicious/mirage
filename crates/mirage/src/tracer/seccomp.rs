@@ -62,6 +62,8 @@ const AUDIT_ARCH: u32 = 0xc000_00b7;
 // seccomp_data field offsets.
 const OFF_NR: u32 = 0;
 const OFF_ARCH: u32 = 4;
+const OFF_ARG0_LO: u32 = 16;
+const OFF_ARG0_HI: u32 = 20;
 const OFF_ARG1_LO: u32 = 24;
 const OFF_ARG1_HI: u32 = 28;
 const OFF_ARG2_LO: u32 = 32;
@@ -74,6 +76,10 @@ const TIOCSPGRP: u32 = 0x5410;
 // Socket peer-credential option codes (Linux UAPI, identical on x86_64/aarch64).
 const SOL_SOCKET_U32: u32 = 1;
 const SO_PEERCRED_U32: u32 = 17;
+
+// prctl(2) thread-name option codes (Linux UAPI, identical on x86_64/aarch64).
+const PR_SET_NAME_U32: u32 = 15;
+const PR_GET_NAME_U32: u32 = 16;
 
 const fn insn(code: u32, jt: u8, jf: u8, k: u32) -> sock_filter {
     sock_filter {
@@ -508,7 +514,7 @@ pub fn bpf_program(init_mode: bool) -> Vec<sock_filter> {
 
         // Only trap getsockopt(fd, SOL_SOCKET, SO_PEERCRED, ...) in Init mode.
         // Accumulator still holds OFF_NR when skipped above.
-        prog.push(jeq(Sysnr::getsockopt.id() as u32, 0, 9));
+        prog.push(jeq(Sysnr::getsockopt.id() as u32, 0, 10));
         prog.push(ld_abs(OFF_ARG1_HI));
         prog.push(jeq(0, 0, 7));
         prog.push(ld_abs(OFF_ARG1_LO));
@@ -517,6 +523,17 @@ pub fn bpf_program(init_mode: bool) -> Vec<sock_filter> {
         prog.push(jeq(0, 0, 3));
         prog.push(ld_abs(OFF_ARG2_LO));
         prog.push(jeq(SO_PEERCRED_U32, 0, 1));
+        prog.push(ret_val(SECCOMP_RET_TRACE));
+        prog.push(ret_val(SECCOMP_RET_ALLOW));
+
+        // Only trap prctl(PR_SET_NAME | PR_GET_NAME, ...) in Init mode.
+        // Accumulator still holds OFF_NR when skipped above.
+        prog.push(jeq(Sysnr::prctl.id() as u32, 0, 6));
+        prog.push(ld_abs(OFF_ARG0_HI));
+        prog.push(jeq(0, 0, 4));
+        prog.push(ld_abs(OFF_ARG0_LO));
+        prog.push(jeq(PR_SET_NAME_U32, 1, 0));
+        prog.push(jeq(PR_GET_NAME_U32, 0, 1));
         prog.push(ret_val(SECCOMP_RET_TRACE));
     }
 
@@ -684,10 +701,11 @@ mod tests {
         );
     }
 
-    /// Simulate the BPF program for a given `(arch, syscall_nr, arg1, arg2, init_mode)`.
-    fn simulate_with_args(
+    /// Simulate the BPF program for a given `(arch, syscall_nr, arg0, arg1, arg2, init_mode)`.
+    fn simulate_with_all_args(
         arch: u32,
         syscall_nr: u32,
+        arg0: u64,
         arg1: u64,
         arg2: u64,
         init_mode: bool,
@@ -730,6 +748,10 @@ mod tests {
                     acc = syscall_nr;
                 } else if inst.k == OFF_ARCH {
                     acc = arch;
+                } else if inst.k == OFF_ARG0_LO {
+                    acc = arg0 as u32;
+                } else if inst.k == OFF_ARG0_HI {
+                    acc = (arg0 >> 32) as u32;
                 } else if inst.k == OFF_ARG1_LO {
                     acc = arg1 as u32;
                 } else if inst.k == OFF_ARG1_HI {
@@ -745,6 +767,17 @@ mod tests {
 
             pc += 1;
         }
+    }
+
+    /// Simulate the BPF program for a given `(arch, syscall_nr, arg1, arg2, init_mode)`.
+    fn simulate_with_args(
+        arch: u32,
+        syscall_nr: u32,
+        arg1: u64,
+        arg2: u64,
+        init_mode: bool,
+    ) -> u32 {
+        simulate_with_all_args(arch, syscall_nr, 0, arg1, arg2, init_mode)
     }
 
     /// Simulate the BPF program for a given `(arch, syscall_nr, init_mode)`.
@@ -1104,5 +1137,38 @@ mod tests {
                 "expected ALLOW for getsockopt level={lvl:#x} opt={opt:#x}"
             );
         }
+    }
+
+    #[test]
+    fn test_init_mode_bpf_program_filters_prctl_name_only() {
+        use crate::registry::generated::Sysnr::prctl;
+        const PR_SET_NO_NEW_PRIVS: u64 = 38;
+
+        for opt in [PR_SET_NAME_U32 as u64, PR_GET_NAME_U32 as u64] {
+            assert_eq!(
+                simulate_with_all_args(AUDIT_ARCH, prctl.id() as u32, opt, 0, 0, false),
+                SECCOMP_RET_ALLOW
+            );
+            assert_eq!(
+                simulate_with_all_args(AUDIT_ARCH, prctl.id() as u32, opt, 0, 0, true),
+                SECCOMP_RET_TRACE
+            );
+            let spoof = (1u64 << 32) | opt;
+            assert_eq!(
+                simulate_with_all_args(AUDIT_ARCH, prctl.id() as u32, spoof, 0, 0, true),
+                SECCOMP_RET_ALLOW
+            );
+        }
+        assert_eq!(
+            simulate_with_all_args(
+                AUDIT_ARCH,
+                prctl.id() as u32,
+                PR_SET_NO_NEW_PRIVS,
+                0,
+                0,
+                true
+            ),
+            SECCOMP_RET_ALLOW
+        );
     }
 }

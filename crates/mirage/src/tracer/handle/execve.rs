@@ -473,6 +473,7 @@ pub fn entry_stop(
     let reified_base = thread.work.reified_proc_fds.len();
     syscall.tracked.reified_proc_fd_base = Some(reified_base);
 
+    let mut orig_comm_path: Option<PathBuf> = None;
     let resolved = if is_execveat
         && command_path.as_os_str().is_empty()
         && (execveat_flags & libc::AT_EMPTY_PATH as u32) != 0
@@ -526,6 +527,7 @@ pub fn entry_stop(
                 return Ok(());
             }
         };
+        orig_comm_path = Some(cmd_guest.clone());
         resolve_exec_target(thread, cmd_guest, argv, nofollow)?
     };
 
@@ -537,8 +539,13 @@ pub fn entry_stop(
         ResolvedTarget::ExecveatWithFd { fd, argv } => {
             // Best-effort: the guest path behind a proc-fd exec is whatever
             // the FD was opened with (tracked at open/dup time).
-            syscall.tracked.exec_guest_path =
-                thread.env.files.lock().fd_paths.get(&(fd as u64)).cloned();
+            let guest_path = thread.env.files.lock().fd_paths.get(&(fd as u64)).cloned();
+            syscall.tracked.exec_comm = guest_path
+                .as_ref()
+                .and_then(|p| p.file_name())
+                .map(|s| s.as_bytes().to_vec());
+            syscall.tracked.exec_cmdline = Some(crate::tracer::pid_map::encode_cmdline(&argv));
+            syscall.tracked.exec_guest_path = guest_path;
 
             let c_argv = os_strings_to_cropes(&argv)?;
             let c_envp = os_strings_to_cropes(&original_envp)?;
@@ -566,6 +573,12 @@ pub fn entry_stop(
             argv,
         } => {
             syscall.tracked.exec_guest_path = Some(final_bin_guest_path.clone());
+            syscall.tracked.exec_comm = orig_comm_path
+                .as_deref()
+                .unwrap_or(&invoked_guest_path)
+                .file_name()
+                .map(|s| s.as_bytes().to_vec());
+            syscall.tracked.exec_cmdline = Some(crate::tracer::pid_map::encode_cmdline(&argv));
 
             let orig_argv0 = argv.first().map(|s| s.as_os_str());
             let use_argv0 = orig_argv0.is_some() && loader_supports_argv0(&loader_host_path);
@@ -617,6 +630,12 @@ pub fn entry_stop(
             final_bin_guest_path,
             argv,
         } => {
+            syscall.tracked.exec_comm = orig_comm_path
+                .as_deref()
+                .unwrap_or(&final_bin_guest_path)
+                .file_name()
+                .map(|s| s.as_bytes().to_vec());
+            syscall.tracked.exec_cmdline = Some(crate::tracer::pid_map::encode_cmdline(&argv));
             syscall.tracked.exec_guest_path = Some(final_bin_guest_path);
 
             let c_cmd = final_bin_host_path.try_to_crope().nix()?;
@@ -683,11 +702,13 @@ pub fn exec_event_stop(
         );
     }
 
-    // Persist the guest path of the exec'd binary for /proc/self/exe
-    // synthesis (must happen before reset() clears tracked state).
+    // Persist the guest path, virtual comm, and virtual cmdline (must happen
+    // before reset() clears tracked state).
     if let Some(exe_path) = syscall.tracked.exec_guest_path.take() {
         thread.env.mm.lock().exe_guest_path = Some(exe_path);
     }
+    let exec_comm = syscall.tracked.exec_comm.take();
+    let exec_cmdline = syscall.tracked.exec_cmdline.take();
 
     // Reclaim any reified proc-fd temp files from previous process images while
     // keeping those created for this newly exec'd image alive.
@@ -716,7 +737,9 @@ pub fn exec_event_stop(
     threads.retain(|pid, _| !sibling_pids.contains(pid));
 
     if let Some(pid_map) = &thread.env.pid_map {
-        pid_map.lock().on_exec(thread.tgid);
+        pid_map
+            .lock()
+            .on_exec(thread.tgid, exec_comm.as_deref(), exec_cmdline);
     }
 
     // Prune all FDs closed by execve (`O_CLOEXEC` / `FD_CLOEXEC`, reconciled
@@ -725,8 +748,15 @@ pub fn exec_event_stop(
     let pruned_fds = thread.env.files.lock().prune_on_exec(thread.pid);
     if !pruned_fds.is_empty() {
         let mut uts = thread.env.uts.lock();
-        for fd in pruned_fds {
+        for &fd in &pruned_fds {
             uts.close_pending_fd(thread.tgid, fd);
+        }
+        drop(uts);
+        if let Some(pid_map) = &thread.env.pid_map {
+            let mut pm = pid_map.lock();
+            for fd in pruned_fds {
+                pm.close_pending_comm_fd(thread.tgid, fd);
+            }
         }
     }
 

@@ -36,6 +36,19 @@ pub struct PendingProcUtsOpen {
     pub initial_bytes: Vec<u8>,
 }
 
+/// Temporary backing file held across an `open*` syscall targeting a
+/// writable `/proc/{self,thread-self,<pid>}[/task/<tid>]/comm` in `--init`
+/// mode until `open::track_exit` hands the `File` handle to `PidMap`.
+#[derive(Debug)]
+pub struct PendingProcCommOpen {
+    /// Target host TID whose virtual `comm` receives writes.
+    pub target_host_tid: i32,
+    /// Backing temporary file unlinked on open exit.
+    pub temp_file: NamedTempFile,
+    /// Seed bytes originally written to `temp_file` before the guest opened it.
+    pub initial_bytes: Vec<u8>,
+}
+
 /// Ephemeral backing object held across an `open*` syscall targeting a purely
 /// virtual file until `open::track_exit` closes/removes the tracer's handle.
 #[derive(Debug)]
@@ -75,6 +88,10 @@ pub struct WorkState {
     /// Temporary backing file for an in-flight `open*` of
     /// `/proc/sys/kernel/{hostname,domainname}`, consumed in `open::track_exit`.
     pub pending_uts_open: Option<PendingProcUtsOpen>,
+
+    /// Temporary backing file for an in-flight writable `open*` of
+    /// `/proc/*/comm` in `--init` mode, consumed in `open::track_exit`.
+    pub pending_comm_open: Option<PendingProcCommOpen>,
 
     /// Ephemeral `memfd` or temp file backing an in-flight `open*` of a purely
     /// virtual regular file, dropped in `open::track_exit`.
@@ -278,6 +295,15 @@ pub struct TrackedSyscallState {
     /// Guest path of the binary being exec'd, saved at execve entry. Moved to
     /// `MmState::exe_guest_path` at the PTRACE_EVENT_EXEC stop.
     pub exec_guest_path: Option<PathBuf>,
+
+    /// Original guest command basename (before shebang/loader rewriting),
+    /// committed into `PidMap` at `PTRACE_EVENT_EXEC` for virtual `comm`.
+    pub exec_comm: Option<Vec<u8>>,
+
+    /// Encoded NUL-delimited guest `argv` (after shebang expansion, before
+    /// `PT_INTERP` loader rewriting), committed into `PidMap` at
+    /// `PTRACE_EVENT_EXEC` for `/proc/<pid>/cmdline`.
+    pub exec_cmdline: Option<Vec<u8>>,
 
     /// Length of `thread.work.reified_proc_fds` before this `execve`/`execveat`
     /// entry stop. On failure, entries from this index onward are dropped; on

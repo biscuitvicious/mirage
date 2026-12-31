@@ -660,13 +660,15 @@ fn auto_resolve_path_arg(
     };
 
     if def.is_open() && !use_openat2_resolve && {
-        let uts_candidate = if is_direct_relative {
+        let candidate = if is_direct_relative {
             vfs::normalize_path(resolve_base.join(&guest_path_input))
         } else {
             vfs::normalize_path(&guest_path_input)
         };
-        super::identity::try_proc_uts_open_entry(thread, syscall, &uts_candidate, path_idx, def)?
+        super::identity::try_proc_uts_open_entry(thread, syscall, &candidate, path_idx, def)?
             .is_break()
+            || super::pid::try_proc_comm_open_entry(thread, syscall, &candidate, path_idx, def)?
+                .is_break()
     } {
         return Ok(());
     }

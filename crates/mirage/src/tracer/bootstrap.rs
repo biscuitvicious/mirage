@@ -124,6 +124,12 @@ pub struct BootstrapInit {
     pub host_workdir: PathBuf,
     pub guest_workdir: PathBuf,
     pub guest_exe_path: PathBuf,
+    /// Original guest command basename (before shebang/loader rewriting) for
+    /// virtual `comm` in `--init` mode (`None` for in-guest closures).
+    pub guest_comm: Option<Vec<u8>>,
+    /// Encoded NUL-delimited guest `argv` (after shebang expansion, before
+    /// `PT_INTERP` loader rewriting) for `/proc/1/cmdline` (`None` for closures).
+    pub guest_cmdline: Option<Vec<u8>>,
     pub host_cmd: OsString,
     pub argv: Vec<OsString>,
     pub envp: Vec<EnvEntry>,
@@ -167,6 +173,8 @@ pub struct BootstrapForkParent {
     pub stats: Shared<ProgramStats>,
     pub guest_workdir: PathBuf,
     pub guest_exe_path: PathBuf,
+    pub guest_comm: Option<Vec<u8>>,
+    pub guest_cmdline: Option<Vec<u8>>,
     pub seccomp: bool,
     pub init_mode: bool,
     pub is_closure: bool,
@@ -961,6 +969,14 @@ fn build_vfs_and_workdir(
     Ok((vfs, effective_work_dir))
 }
 
+struct ResolvedRootCommand {
+    host_cmd: OsString,
+    argv: Vec<OsString>,
+    guest_exe_path: PathBuf,
+    guest_comm: Option<Vec<u8>>,
+    guest_cmdline: Option<Vec<u8>>,
+}
+
 impl Bootstrap {
     /// Run a traced program to completion and return its exit status.
     ///
@@ -1364,8 +1380,13 @@ impl Bootstrap {
         // Resolve guest workdir → host path. Create through VFS (`Intent::Mkdir`) if --mkdir.
         let host_workdir = resolve_host_workdir(&vfs, &guest_workdir, mkdir)?;
 
-        let (host_cmd, argv, guest_exe_path) =
-            Self::resolve_root_command(&vfs, &guest_workdir, cmd, argv)?;
+        let ResolvedRootCommand {
+            host_cmd,
+            argv,
+            guest_exe_path,
+            guest_comm,
+            guest_cmdline,
+        } = Self::resolve_root_command(&vfs, &guest_workdir, cmd, argv)?;
 
         Ok(Bootstrap::Init(BootstrapInit {
             vfs: Shared::new(vfs),
@@ -1373,6 +1394,8 @@ impl Bootstrap {
             host_workdir,
             guest_workdir,
             guest_exe_path,
+            guest_comm,
+            guest_cmdline,
             host_cmd,
             argv,
             envp,
@@ -1399,8 +1422,9 @@ impl Bootstrap {
         guest_workdir: &Path,
         mut cmd: OsString,
         mut argv: Vec<OsString>,
-    ) -> Result<(OsString, Vec<OsString>, PathBuf)> {
+    ) -> Result<ResolvedRootCommand> {
         const MAX_SHEBANG_HOPS: usize = 40;
+        let guest_comm = Path::new(&cmd).file_name().map(|s| s.as_bytes().to_vec());
 
         for _ in 0..MAX_SHEBANG_HOPS {
             let resolved_bin = vfs
@@ -1431,6 +1455,7 @@ impl Bootstrap {
             }
 
             let guest_exe_path = resolved_bin.guest_path.clone();
+            let guest_cmdline = Some(super::pid_map::encode_cmdline(&argv));
 
             // If the binary has a PT_INTERP that lives inside a mount
             // (e.g. musl ld inside an Alpine rootfs), we must execve the
@@ -1479,20 +1504,24 @@ impl Bootstrap {
                         new_argv.push(cmd);
                     }
                     new_argv.extend(argv.into_iter().skip(1));
-                    return Ok((
-                        host_interp.to_path_buf().into_os_string(),
-                        new_argv,
+                    return Ok(ResolvedRootCommand {
+                        host_cmd: host_interp.to_path_buf().into_os_string(),
+                        argv: new_argv,
                         guest_exe_path,
-                    ));
+                        guest_comm,
+                        guest_cmdline,
+                    });
                 }
             }
 
             host_bin_path.try_to_crope().nix()?;
-            return Ok((
-                host_bin_path.to_path_buf().into_os_string(),
+            return Ok(ResolvedRootCommand {
+                host_cmd: host_bin_path.to_path_buf().into_os_string(),
                 argv,
                 guest_exe_path,
-            ));
+                guest_comm,
+                guest_cmdline,
+            });
         }
 
         bail!(
@@ -2361,6 +2390,8 @@ impl BootstrapInit {
             stats: self.stats,
             guest_workdir: self.guest_workdir,
             guest_exe_path: self.guest_exe_path,
+            guest_comm: self.guest_comm,
+            guest_cmdline: self.guest_cmdline,
             seccomp,
             init_mode,
             is_closure: self.closure.is_some(),
@@ -2434,6 +2465,8 @@ impl Bootstrap {
             host_workdir,
             guest_workdir,
             guest_exe_path: current_exe,
+            guest_comm: None,
+            guest_cmdline: None,
             host_cmd,
             argv,
             envp,
@@ -2567,6 +2600,8 @@ impl BootstrapForkParent {
             stats,
             guest_workdir,
             guest_exe_path,
+            guest_comm,
+            guest_cmdline,
             seccomp,
             init_mode,
             is_closure,
@@ -2712,6 +2747,9 @@ impl BootstrapForkParent {
                         identity.euid,
                         identity.egid,
                     ));
+                    pid_map
+                        .lock()
+                        .set_root_image(guest_comm.as_deref(), guest_cmdline);
                     root_thread.env.pid_map = Some(pid_map.clone());
                     vfs.lock().attach_pid_map(pid_map);
                 }

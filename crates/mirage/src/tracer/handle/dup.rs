@@ -26,6 +26,11 @@ fn track_duplicated_fd(thread: &mut TracedThread, old_fd: u64, new_fd: u64, cloe
         .uts
         .lock()
         .dup_pending_fd(thread.tgid, old_fd, new_fd);
+    if let Some(pid_map) = &thread.env.pid_map {
+        pid_map
+            .lock()
+            .dup_pending_comm_fd(thread.tgid, old_fd, new_fd);
+    }
 
     info!(
         old_fd,

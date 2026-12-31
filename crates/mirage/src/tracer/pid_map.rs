@@ -7,9 +7,67 @@
 //! are never reused, preventing ABA aliasing on delayed signals, `wait4`, or
 //! stale `/proc` lookups.
 
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::{
+    borrow::Cow,
+    collections::{BTreeSet, HashMap, VecDeque},
+    ffi::OsString,
+    fs::File,
+    io::{Read, Seek, SeekFrom},
+    os::unix::ffi::OsStrExt,
+};
 
 use nix::errno::Errno;
+
+/// Linux `TASK_COMM_LEN` (15 characters plus trailing NUL byte).
+pub const TASK_COMM_LEN: usize = 16;
+
+/// Encodes raw bytes as a Linux `task->comm` buffer: truncates at the first
+/// NUL byte and at 15 bytes, always NUL-terminated.
+pub fn encode_comm(raw: &[u8]) -> [u8; TASK_COMM_LEN] {
+    let mut out = [0u8; TASK_COMM_LEN];
+    let end = raw
+        .iter()
+        .position(|&b| b == 0)
+        .unwrap_or(raw.len())
+        .min(TASK_COMM_LEN - 1);
+    out[..end].copy_from_slice(&raw[..end]);
+    out
+}
+
+/// Parses bytes written to `/proc/<pid>/comm`: stops at the first NUL byte,
+/// strips trailing newlines (`\n`), and encodes via [`encode_comm`].
+pub fn parse_proc_comm_write(raw: &[u8]) -> [u8; TASK_COMM_LEN] {
+    let nul_trimmed = match raw.iter().position(|&b| b == 0) {
+        Some(pos) => &raw[..pos],
+        None => raw,
+    };
+    let nl_trimmed = nul_trimmed
+        .iter()
+        .rposition(|&b| b != b'\n')
+        .map_or(&[][..], |idx| &nul_trimmed[..=idx]);
+    encode_comm(nl_trimmed)
+}
+
+/// Encodes a guest `argv` slice into `/proc/<pid>/cmdline` format (NUL-separated,
+/// NUL-terminated bytes).
+pub fn encode_cmdline(argv: &[OsString]) -> Vec<u8> {
+    let cap: usize = argv.iter().map(|s| s.as_bytes().len() + 1).sum();
+    let mut out = Vec::with_capacity(cap);
+    for arg in argv {
+        out.extend_from_slice(arg.as_bytes());
+        out.push(0);
+    }
+    out
+}
+
+/// Open writable backing file for `/proc/{self,thread-self,<pid>}[/task/<tid>]/comm`.
+#[derive(Debug)]
+struct PendingCommWrite {
+    target_host_tid: i32,
+    fds: Vec<(i32, u64)>,
+    file: File,
+    initial_bytes: Vec<u8>,
+}
 
 /// Lifecycle state of a tracked guest thread/process entry.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -46,11 +104,36 @@ pub struct PidEntry {
     /// Virtual effective GID synchronized with `VirtualIdentity` (used by
     /// `SO_PEERCRED` in `--init` mode).
     pub virtual_egid: u32,
+    /// Virtual `task->comm` name (truncated to 15 bytes, NUL-terminated; all
+    /// zeros means fall back to host `/proc/<host_tid>/comm`).
+    pub comm: [u8; TASK_COMM_LEN],
     /// Whether this process has called `execve` since its last `fork`/`clone`
     /// (used to reject post-`execve` child `setpgid` with `EACCES`).
     pub has_execed: bool,
     /// Current lifecycle state of this thread.
     pub state: ThreadState,
+}
+
+impl PidEntry {
+    /// Returns the virtual `comm` bytes up to the first NUL terminator.
+    pub fn comm_bytes(&self) -> &[u8] {
+        let len = self
+            .comm
+            .iter()
+            .position(|&b| b == 0)
+            .unwrap_or(TASK_COMM_LEN - 1);
+        &self.comm[..len]
+    }
+
+    /// Returns `true` when an explicit virtual `comm` has been recorded.
+    pub fn has_comm(&self) -> bool {
+        !self.comm_bytes().is_empty()
+    }
+
+    /// Returns the virtual `comm` decoded lossily as UTF-8.
+    pub fn comm_lossy(&self) -> Cow<'_, str> {
+        String::from_utf8_lossy(self.comm_bytes())
+    }
 }
 
 /// Bidirectional host↔guest PID/TID map for an `--init` mode guest tree.
@@ -62,6 +145,10 @@ pub struct PidMap {
     by_host: HashMap<i32, PidEntry>,
     /// Reverse index from virtual `guest_tid` to real `host_tid`.
     by_guest: HashMap<i32, i32>,
+    /// Virtual `/proc/<pid>/cmdline` bytes keyed by `host_tgid`.
+    cmdlines: HashMap<i32, Vec<u8>>,
+    /// Active writable `/proc/*/comm` backing files awaiting eager flush.
+    pending_comm_writes: Vec<PendingCommWrite>,
     /// Virtual foreground process group ID per controlling TTY device `(st_dev, st_rdev)`.
     tty_fg_pgids: HashMap<(u64, u64), i32>,
     /// FIFO queue of original guest sender TGIDs for tracer-dispatched
@@ -93,6 +180,7 @@ impl PidMap {
             guest_sid: 1,
             virtual_euid: euid,
             virtual_egid: egid,
+            comm: [0u8; TASK_COMM_LEN],
             has_execed: false,
             state: ThreadState::Alive,
         };
@@ -104,8 +192,26 @@ impl PidMap {
             next_guest_pid: 2,
             by_host,
             by_guest,
+            cmdlines: HashMap::new(),
+            pending_comm_writes: Vec::new(),
             tty_fg_pgids: HashMap::new(),
             pending_fanout_senders: HashMap::new(),
+        }
+    }
+
+    /// Seeds guest PID `1`'s virtual `comm` and `cmdline` at bootstrap (left
+    /// `None` for in-guest closures so they keep real host metadata).
+    pub fn set_root_image(&mut self, comm: Option<&[u8]>, cmdline: Option<Vec<u8>>) {
+        let Some(&root_host_pid) = self.by_guest.get(&1) else {
+            return;
+        };
+        if let Some(c) = comm
+            && let Some(entry) = self.by_host.get_mut(&root_host_pid)
+        {
+            entry.comm = encode_comm(c);
+        }
+        if let Some(cl) = cmdline {
+            self.cmdlines.insert(root_host_pid, cl);
         }
     }
 
@@ -239,6 +345,9 @@ impl PidMap {
         // Evict any stale mapping if the kernel recycled `child_host_tid`.
         if let Some(stale) = self.by_host.remove(&child_host_tid) {
             self.by_guest.remove(&stale.guest_tid);
+            if stale.host_tid == stale.host_tgid {
+                self.cmdlines.remove(&child_host_tid);
+            }
         }
 
         let parent = self
@@ -264,10 +373,14 @@ impl PidMap {
                 guest_sid: parent.guest_sid,
                 virtual_euid: parent.virtual_euid,
                 virtual_egid: parent.virtual_egid,
+                comm: parent.comm,
                 has_execed: parent.has_execed,
                 state: ThreadState::Alive,
             }
         } else {
+            if let Some(cl) = self.cmdlines.get(&parent.host_tgid).cloned() {
+                self.cmdlines.insert(child_host_tid, cl);
+            }
             PidEntry {
                 host_tid: child_host_tid,
                 host_tgid: child_host_tid,
@@ -278,6 +391,7 @@ impl PidMap {
                 guest_sid: parent.guest_sid,
                 virtual_euid: parent.virtual_euid,
                 virtual_egid: parent.virtual_egid,
+                comm: parent.comm,
                 has_execed: false,
                 state: ThreadState::Alive,
             }
@@ -633,10 +747,11 @@ impl PidMap {
     }
 
     /// Updates the map on `PTRACE_EVENT_EXEC`: drops all non-leader sibling
-    /// threads of `host_tgid` and ensures the TGID leader entry is marked
+    /// threads of `host_tgid`, ensures the TGID leader entry is marked
     /// [`ThreadState::Alive`] (covering non-leader `execve` via `de_thread()`
-    /// even if the original leader had already called `pthread_exit`).
-    pub fn on_exec(&mut self, host_tgid: i32) {
+    /// even if the original leader had already called `pthread_exit`), and
+    /// records the new virtual `comm` / `cmdline` when supplied.
+    pub fn on_exec(&mut self, host_tgid: i32, comm: Option<&[u8]>, cmdline: Option<Vec<u8>>) {
         let stale_tids: Vec<(i32, i32)> = self
             .by_host
             .values()
@@ -650,7 +765,121 @@ impl PidMap {
         if let Some(leader) = self.by_host.get_mut(&host_tgid) {
             leader.state = ThreadState::Alive;
             leader.has_execed = true;
+            if let Some(c) = comm {
+                leader.comm = encode_comm(c);
+            }
         }
+        if let Some(cl) = cmdline {
+            self.cmdlines.insert(host_tgid, cl);
+        }
+    }
+
+    /// Sets `host_tid`'s virtual `comm` (flushing pending `/proc/*/comm`
+    /// writes first so ordering matches kernel semantics).
+    pub fn set_comm(&mut self, host_tid: i32, raw: &[u8]) {
+        self.flush_pending_comm_writes();
+        if let Some(entry) = self.by_host.get_mut(&host_tid) {
+            entry.comm = encode_comm(raw);
+        }
+    }
+
+    /// Returns `host_tid`'s virtual `comm` buffer (flushing pending
+    /// `/proc/*/comm` writes first), or `None` if unset/untracked.
+    pub fn comm_of_host(&mut self, host_tid: i32) -> Option<[u8; TASK_COMM_LEN]> {
+        self.flush_pending_comm_writes();
+        self.by_host
+            .get(&host_tid)
+            .filter(|e| e.has_comm())
+            .map(|e| e.comm)
+    }
+
+    /// Returns the virtual `/proc/<pid>/cmdline` bytes recorded for `host_tgid`.
+    pub fn cmdline_of_host_tgid(&self, host_tgid: i32) -> Option<&[u8]> {
+        self.cmdlines.get(&host_tgid).map(Vec::as_slice)
+    }
+
+    /// Registers a writable `/proc/*/comm` backing file for eager flushing.
+    pub fn register_pending_comm_write(
+        &mut self,
+        target_host_tid: i32,
+        owner_tgid: i32,
+        fd: u64,
+        file: File,
+        initial_bytes: Vec<u8>,
+    ) {
+        self.pending_comm_writes.push(PendingCommWrite {
+            target_host_tid,
+            fds: vec![(owner_tgid, fd)],
+            file,
+            initial_bytes,
+        });
+    }
+
+    /// Flushes any modified writable `/proc/*/comm` backing files into their
+    /// target [`PidEntry::comm`].
+    pub fn flush_pending_comm_writes(&mut self) {
+        for pending in &mut self.pending_comm_writes {
+            let mut buf = Vec::new();
+            if pending.file.seek(SeekFrom::Start(0)).is_ok()
+                && pending.file.read_to_end(&mut buf).is_ok()
+                && buf != pending.initial_bytes
+            {
+                let comm = parse_proc_comm_write(&buf);
+                if let Some(target) = self.by_host.get_mut(&pending.target_host_tid) {
+                    target.comm = comm;
+                }
+                pending.initial_bytes = buf;
+            }
+        }
+    }
+
+    /// Tracks `new_fd` as sharing any pending `/proc/*/comm` open held by `old_fd`.
+    pub fn dup_pending_comm_fd(&mut self, owner_tgid: i32, old_fd: u64, new_fd: u64) {
+        for pending in &mut self.pending_comm_writes {
+            if pending.fds.contains(&(owner_tgid, old_fd))
+                && !pending.fds.contains(&(owner_tgid, new_fd))
+            {
+                pending.fds.push((owner_tgid, new_fd));
+            }
+        }
+    }
+
+    /// Flushes pending `/proc/*/comm` writes and drops `(owner_tgid, fd)`.
+    pub fn close_pending_comm_fd(&mut self, owner_tgid: i32, fd: u64) {
+        if self.pending_comm_writes.is_empty() {
+            return;
+        }
+        self.flush_pending_comm_writes();
+        for pending in &mut self.pending_comm_writes {
+            pending.fds.retain(|&pair| pair != (owner_tgid, fd));
+        }
+        self.pending_comm_writes.retain(|p| !p.fds.is_empty());
+    }
+
+    /// Flushes pending `/proc/*/comm` writes and drops FDs in `first..=last`.
+    pub fn close_pending_comm_range(&mut self, owner_tgid: i32, first: u64, last: u64) {
+        if self.pending_comm_writes.is_empty() {
+            return;
+        }
+        self.flush_pending_comm_writes();
+        for pending in &mut self.pending_comm_writes {
+            pending
+                .fds
+                .retain(|&(t, fd)| t != owner_tgid || fd < first || fd > last);
+        }
+        self.pending_comm_writes.retain(|p| !p.fds.is_empty());
+    }
+
+    /// Flushes pending `/proc/*/comm` writes and drops all FDs owned by `owner_tgid`.
+    pub fn close_pending_comm_tgid(&mut self, owner_tgid: i32) {
+        if self.pending_comm_writes.is_empty() {
+            return;
+        }
+        self.flush_pending_comm_writes();
+        for pending in &mut self.pending_comm_writes {
+            pending.fds.retain(|&(t, _)| t != owner_tgid);
+        }
+        self.pending_comm_writes.retain(|p| !p.fds.is_empty());
     }
 
     /// Marks `host_tid` as [`ThreadState::Zombie`] (unless already
@@ -766,7 +995,7 @@ mod tests {
         map.mark_exited(200);
         assert_eq!(map.guest_to_host_alive(child.guest_tid), None);
 
-        map.on_exec(200);
+        map.on_exec(200, None, None);
         assert_eq!(map.get_by_host(201), None);
         assert_eq!(map.get_by_guest(worker.guest_tid), None);
         assert_eq!(map.guest_to_host_alive(child.guest_tid), Some(200));
@@ -964,7 +1193,7 @@ mod tests {
         // No-op move into current PGID succeeds for non-leader before exec.
         assert_eq!(map.setpgid(100, b.guest_tgid, a.guest_tgid), Ok(()));
         // Self setpgid after execve is allowed (EACCES applies only to child).
-        map.on_exec(300);
+        map.on_exec(300, None, None);
         assert_eq!(map.setpgid(300, 0, 0), Ok(()));
         assert_eq!(map.getpgid(300, 0), Ok(b.guest_tgid));
         // Parent setpgid on exec'd child fails with EACCES.
@@ -1064,5 +1293,79 @@ mod tests {
         assert_eq!(map.pgid_representative_host_tgid(p1.guest_tgid), Some(400));
         map.mark_exited(400);
         assert_eq!(map.pgid_representative_host_tgid(p1.guest_tgid), None);
+    }
+
+    #[test]
+    fn test_pid_map_comm_cmdline_and_pending_writes() {
+        use std::io::Write;
+
+        assert_eq!(&encode_comm(b"short\0extra")[..6], b"short\0");
+        assert_eq!(
+            encode_comm(b"0123456789abcdef_extra"),
+            *b"0123456789abcde\0"
+        );
+        assert_eq!(&parse_proc_comm_write(b"mycmd\n\n")[..6], b"mycmd\0");
+        assert_eq!(&parse_proc_comm_write(b"cut\0ignored\n")[..4], b"cut\0");
+        assert_eq!(parse_proc_comm_write(b"\n\n"), [0u8; TASK_COMM_LEN]);
+        assert_eq!(
+            encode_cmdline(&[OsString::from("/bin/sh"), OsString::from("-c")]),
+            b"/bin/sh\0-c\0"
+        );
+
+        let mut map = PidMap::new_with_creds(100, 0, 0);
+        assert_eq!(map.comm_of_host(100), None);
+        assert_eq!(map.cmdline_of_host_tgid(100), None);
+
+        map.set_root_image(Some(b"sh"), Some(b"/bin/sh\0-c\0".to_vec()));
+        assert_eq!(map.get_by_host(100).unwrap().comm_bytes(), b"sh");
+        assert_eq!(map.cmdline_of_host_tgid(100), Some(&b"/bin/sh\0-c\0"[..]));
+
+        // Thread and fork inherit comm; fork clones cmdline.
+        let _w = map.register_clone(100, 101, true);
+        let child = map.register_clone(100, 200, false);
+        assert_eq!(map.get_by_host(101).unwrap().comm_bytes(), b"sh");
+        assert_eq!(child.comm_bytes(), b"sh");
+        assert_eq!(map.cmdline_of_host_tgid(200), Some(&b"/bin/sh\0-c\0"[..]));
+
+        // on_exec updates leader comm & cmdline without affecting parent.
+        map.on_exec(200, Some(b"sleep"), Some(b"sleep\x005\0".to_vec()));
+        assert_eq!(map.get_by_host(200).unwrap().comm_bytes(), b"sleep");
+        assert_eq!(map.cmdline_of_host_tgid(200), Some(&b"sleep\x005\0"[..]));
+        assert_eq!(map.get_by_host(100).unwrap().comm_bytes(), b"sh");
+
+        // set_comm updates only the target thread.
+        map.set_comm(101, b"worker");
+        assert_eq!(map.get_by_host(101).unwrap().comm_bytes(), b"worker");
+        assert_eq!(map.get_by_host(100).unwrap().comm_bytes(), b"sh");
+
+        // Pending comm write: flush, dup, close_fd, close_range, close_tgid.
+        let mut f = tempfile::tempfile().unwrap();
+        let mut f_dup = f.try_clone().unwrap();
+        map.register_pending_comm_write(100, 100, 5, f.try_clone().unwrap(), b"sh\n".to_vec());
+        map.dup_pending_comm_fd(100, 5, 6);
+        f.write_all(b"renamed1\n").unwrap();
+        assert_eq!(
+            map.comm_of_host(100).as_ref().map(|c| &c[..9]),
+            Some(&b"renamed1\0"[..])
+        );
+        map.close_pending_comm_fd(100, 5);
+        // Still tracked via dup'd fd 6.
+        f_dup.set_len(0).unwrap();
+        f_dup.seek(SeekFrom::Start(0)).unwrap();
+        f_dup.write_all(b"renamed2\n").unwrap();
+        map.close_pending_comm_range(100, 6, 8);
+        assert_eq!(
+            map.comm_of_host(100).as_ref().map(|c| &c[..9]),
+            Some(&b"renamed2\0"[..])
+        );
+
+        let mut f2 = tempfile::tempfile().unwrap();
+        map.register_pending_comm_write(100, 100, 9, f2.try_clone().unwrap(), Vec::new());
+        f2.write_all(b"on_exit\n").unwrap();
+        map.close_pending_comm_tgid(100);
+        assert_eq!(
+            map.comm_of_host(100).as_ref().map(|c| &c[..8]),
+            Some(&b"on_exit\0"[..])
+        );
     }
 }

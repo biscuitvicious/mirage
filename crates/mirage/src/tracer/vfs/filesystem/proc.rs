@@ -83,6 +83,14 @@ enum ProcNode<'a> {
         pid: &'a [u8],
         tid: Option<&'a [u8]>,
     },
+    CommFile {
+        pid: &'a [u8],
+        tid: Option<&'a [u8]>,
+    },
+    CmdlineFile {
+        pid: &'a [u8],
+        tid: Option<&'a [u8]>,
+    },
     TaskDir {
         pid: &'a [u8],
     },
@@ -154,6 +162,20 @@ fn classify_proc_subpath(sub_path: &Path) -> ProcNode<'_> {
                 tid: Some(tid),
             }
         }
+        [pid, b"comm"] if is_ascii_digits(pid) => ProcNode::CommFile { pid, tid: None },
+        [pid, b"task", tid, b"comm"] if is_ascii_digits(pid) && is_ascii_digits(tid) => {
+            ProcNode::CommFile {
+                pid,
+                tid: Some(tid),
+            }
+        }
+        [pid, b"cmdline"] if is_ascii_digits(pid) => ProcNode::CmdlineFile { pid, tid: None },
+        [pid, b"task", tid, b"cmdline"] if is_ascii_digits(pid) && is_ascii_digits(tid) => {
+            ProcNode::CmdlineFile {
+                pid,
+                tid: Some(tid),
+            }
+        }
         [pid, b"task"] if is_ascii_digits(pid) => ProcNode::TaskDir { pid },
         [pid, b"fd", fd] if is_ascii_digits(pid) && is_ascii_digits(fd) => {
             ProcNode::ProcFdPassthrough
@@ -192,20 +214,23 @@ fn virtual_entry_for_node(node: &ProcNode<'_>) -> Option<VirtualEntry> {
         | ProcNode::MountsFile { .. }
         | ProcNode::MountInfoFile { .. }
         | ProcNode::StatusFile { .. }
-        | ProcNode::StatFile { .. } => Some(VirtualEntry {
+        | ProcNode::StatFile { .. }
+        | ProcNode::CmdlineFile { .. } => Some(VirtualEntry {
             kind: VirtualKind::File,
             mode: 0o100444,
             writable: false,
             size: Some(0),
             ino: None,
         }),
-        ProcNode::UtsHostname | ProcNode::UtsDomainname => Some(VirtualEntry {
-            kind: VirtualKind::File,
-            mode: 0o100644,
-            writable: false,
-            size: Some(0),
-            ino: None,
-        }),
+        ProcNode::CommFile { .. } | ProcNode::UtsHostname | ProcNode::UtsDomainname => {
+            Some(VirtualEntry {
+                kind: VirtualKind::File,
+                mode: 0o100644,
+                writable: false,
+                size: Some(0),
+                ino: None,
+            })
+        }
         ProcNode::ProcFdPassthrough | ProcNode::HostPassthrough => None,
     }
 }
@@ -225,6 +250,8 @@ fn rewrite_proc_status(raw: &str, entry: PidEntry, pid_map: &PidMap) -> String {
                 0
             };
             out.push_str(&format!("TracerPid:\t{guest_tracer}{nl}"));
+        } else if line.starts_with("Name:") && entry.has_comm() {
+            out.push_str(&format!("Name:\t{}{nl}", entry.comm_lossy()));
         } else if line.starts_with("Pid:") {
             out.push_str(&format!("Pid:\t{}{nl}", entry.guest_tid));
         } else if line.starts_with("Tgid:") {
@@ -256,7 +283,13 @@ fn rewrite_proc_stat(raw: &str, entry: PidEntry, pid_map: &PidMap) -> String {
     if rparen < lparen {
         return raw.to_string();
     }
-    let comm_with_parens = &raw[lparen..=rparen];
+    let comm_owned;
+    let comm_with_parens: &str = if entry.has_comm() {
+        comm_owned = format!("({})", entry.comm_lossy());
+        &comm_owned
+    } else {
+        &raw[lparen..=rparen]
+    };
     let after = &raw[rparen + 1..];
     let trimmed = after.trim_start();
     let fields: Vec<&str> = trimmed.split_whitespace().collect();
@@ -327,11 +360,21 @@ fn resolve_init_numeric_proc(
     };
 
     match &parts[1..] {
-        [b"mounts"] | [b"mountinfo"] | [b"status"] | [b"stat"] => read_only_file(
+        [b"mounts"] | [b"mountinfo"] | [b"status"] | [b"stat"] | [b"cmdline"] => read_only_file(
             op,
             VirtualEntry {
                 kind: VirtualKind::File,
                 mode: 0o100444,
+                writable: false,
+                size: Some(0),
+                ino: None,
+            },
+        ),
+        [b"comm"] => read_only_file(
+            op,
+            VirtualEntry {
+                kind: VirtualKind::File,
+                mode: 0o100644,
                 writable: false,
                 size: Some(0),
                 ino: None,
@@ -363,11 +406,23 @@ fn resolve_init_numeric_proc(
                 return Err(io::Error::from_raw_os_error(libc::ENOENT));
             };
             match rest {
-                [b"mounts"] | [b"mountinfo"] | [b"status"] | [b"stat"] => read_only_file(
+                [b"mounts"] | [b"mountinfo"] | [b"status"] | [b"stat"] | [b"cmdline"] => {
+                    read_only_file(
+                        op,
+                        VirtualEntry {
+                            kind: VirtualKind::File,
+                            mode: 0o100444,
+                            writable: false,
+                            size: Some(0),
+                            ino: None,
+                        },
+                    )
+                }
+                [b"comm"] => read_only_file(
                     op,
                     VirtualEntry {
                         kind: VirtualKind::File,
-                        mode: 0o100444,
+                        mode: 0o100644,
                         writable: false,
                         size: Some(0),
                         ino: None,
@@ -747,6 +802,8 @@ impl Filesystem for ProcFilesystem {
             ProcNode::LoadAvg
             | ProcNode::StatusFile { .. }
             | ProcNode::StatFile { .. }
+            | ProcNode::CommFile { .. }
+            | ProcNode::CmdlineFile { .. }
             | ProcNode::TaskDir { .. }
             | ProcNode::HostPassthrough => resolve_simple(
                 vfs,
@@ -825,8 +882,11 @@ impl Filesystem for ProcFilesystem {
             | ProcNode::MountsFile { .. }
             | ProcNode::MountInfoFile { .. }
             | ProcNode::StatusFile { .. }
-            | ProcNode::StatFile { .. } => (0o100444, 1, 0),
-            ProcNode::UtsHostname | ProcNode::UtsDomainname => (0o100644, 1, 0),
+            | ProcNode::StatFile { .. }
+            | ProcNode::CmdlineFile { .. } => (0o100444, 1, 0),
+            ProcNode::CommFile { .. } | ProcNode::UtsHostname | ProcNode::UtsDomainname => {
+                (0o100644, 1, 0)
+            }
             ProcNode::ProcFdPassthrough | ProcNode::HostPassthrough => {
                 return Some(VirtualStat {
                     ino,
@@ -998,7 +1058,8 @@ impl Filesystem for ProcFilesystem {
                 let pid_map = self.pid_map.as_ref()?;
                 let guest_pid = parse_strict_positive_pid(pid)?;
                 let (entry, host_file) = {
-                    let pm = pid_map.lock();
+                    let mut pm = pid_map.lock();
+                    pm.flush_pending_comm_writes();
                     if let Some(tid_bytes) = tid {
                         let guest_tid = parse_strict_positive_pid(tid_bytes)?;
                         let e = pm.lookup_proc_task_entry(guest_pid, guest_tid)?;
@@ -1023,7 +1084,8 @@ impl Filesystem for ProcFilesystem {
                 let pid_map = self.pid_map.as_ref()?;
                 let guest_pid = parse_strict_positive_pid(pid)?;
                 let (entry, host_file) = {
-                    let pm = pid_map.lock();
+                    let mut pm = pid_map.lock();
+                    pm.flush_pending_comm_writes();
                     if let Some(tid_bytes) = tid {
                         let guest_tid = parse_strict_positive_pid(tid_bytes)?;
                         let e = pm.lookup_proc_task_entry(guest_pid, guest_tid)?;
@@ -1043,6 +1105,61 @@ impl Filesystem for ProcFilesystem {
                 let raw = fs::read_to_string(host_file).ok()?;
                 let rewritten = rewrite_proc_stat(&raw, entry, &pid_map.lock());
                 Some(rewritten.into_bytes())
+            }
+            ProcNode::CommFile { pid, tid } => {
+                let pid_map = self.pid_map.as_ref()?;
+                let guest_pid = parse_strict_positive_pid(pid)?;
+                let (entry, host_file) = {
+                    let mut pm = pid_map.lock();
+                    pm.flush_pending_comm_writes();
+                    if let Some(tid_bytes) = tid {
+                        let guest_tid = parse_strict_positive_pid(tid_bytes)?;
+                        let e = pm.lookup_proc_task_entry(guest_pid, guest_tid)?;
+                        let p = self
+                            .host_proc
+                            .join(e.host_tgid.to_string())
+                            .join("task")
+                            .join(e.host_tid.to_string())
+                            .join("comm");
+                        (e, p)
+                    } else {
+                        let e = pm.lookup_proc_entry(guest_pid)?;
+                        let p = self.host_proc.join(e.host_tid.to_string()).join("comm");
+                        (e, p)
+                    }
+                };
+                if entry.has_comm() {
+                    let bytes = entry.comm_bytes();
+                    let mut out = Vec::with_capacity(bytes.len() + 1);
+                    out.extend_from_slice(bytes);
+                    out.push(b'\n');
+                    Some(out)
+                } else {
+                    fs::read(host_file).ok()
+                }
+            }
+            ProcNode::CmdlineFile { pid, tid } => {
+                let pid_map = self.pid_map.as_ref()?;
+                let guest_pid = parse_strict_positive_pid(pid)?;
+                let (cmdline, host_file) = {
+                    let pm = pid_map.lock();
+                    if let Some(tid_bytes) = tid {
+                        let guest_tid = parse_strict_positive_pid(tid_bytes)?;
+                        let e = pm.lookup_proc_task_entry(guest_pid, guest_tid)?;
+                        let p = self
+                            .host_proc
+                            .join(e.host_tgid.to_string())
+                            .join("task")
+                            .join(e.host_tid.to_string())
+                            .join("cmdline");
+                        (pm.cmdline_of_host_tgid(e.host_tgid).map(|b| b.to_vec()), p)
+                    } else {
+                        let e = pm.lookup_proc_entry(guest_pid)?;
+                        let p = self.host_proc.join(e.host_tid.to_string()).join("cmdline");
+                        (pm.cmdline_of_host_tgid(e.host_tgid).map(|b| b.to_vec()), p)
+                    }
+                };
+                cmdline.or_else(|| fs::read(host_file).ok())
             }
             ProcNode::UtsHostname => Some(synthesize_uts_bytes(
                 ctx.hostname.as_ref(),
@@ -1103,6 +1220,15 @@ State:\tS (sleeping)
         // In-tree tracer PID translates to guest TGID.
         let traced = raw.replace("TracerPid:\t9999", "TracerPid:\t500");
         assert!(rewrite_proc_status(&traced, child, &map).contains("TracerPid:\t1\n"));
+
+        // Explicit virtual comm overrides Name: line.
+        map.set_comm(600, b"mybin");
+        let named = map.get_by_host(600).unwrap();
+        assert!(rewrite_proc_status(raw, named, &map).contains("Name:\tmybin\n"));
+        assert!(
+            rewrite_proc_stat("600 (ld-musl-x86_64.) S 500 500 500 0 -1 0\n", named, &map)
+                .starts_with(&format!("{} (mybin) S 1 1 1 0 -1 0\n", child.guest_tid))
+        );
     }
 
     #[test]

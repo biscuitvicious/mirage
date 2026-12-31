@@ -523,6 +523,18 @@ impl VFS {
             .is_some_and(|m| matches!(m, Mount::Proc { .. }))
     }
 
+    /// If `guest_path` is captured by a `Mount::Proc` mount, returns its
+    /// relative sub-path beneath that mount point (supporting custom mount
+    /// points such as `-m /altproc:proc`).
+    pub fn proc_subpath(&self, guest_path: &Path) -> Option<PathBuf> {
+        let fs = self.find_mount(guest_path)?;
+        if !matches!(fs.origin(), Some(Mount::Proc { .. })) {
+            return None;
+        }
+        let rel = guest_path.strip_prefix(fs.mount_point()).ok()?;
+        Some(rel.to_path_buf())
+    }
+
     /// Attaches the guest tree's shared [`PidMap`](crate::tracer::pid_map::PidMap)
     /// to every [`ProcFilesystem`](filesystem::ProcFilesystem) mount in this
     /// VFS so `/proc` operates in `--init` mode.

@@ -1341,6 +1341,9 @@ impl Hypervisor {
                 }
                 if !self.threads.values().any(|t| t.tgid == thread.tgid) {
                     thread.env.uts.lock().close_pending_tgid(thread.tgid);
+                    if let Some(pid_map) = &thread.env.pid_map {
+                        pid_map.lock().close_pending_comm_tgid(thread.tgid);
+                    }
                 }
                 if let Some(pid_map) = &thread.env.pid_map {
                     pid_map.lock().mark_exited(pid.as_raw());

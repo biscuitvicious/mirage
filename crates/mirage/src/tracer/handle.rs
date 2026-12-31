@@ -107,9 +107,13 @@ fn syscall_entry_stop_inner(thread: &mut TracedThread, syscall: &mut CurrentSysc
         && syscall.nr == getsockopt
         && syscall.args[1] == pid::SOL_SOCKET_U64
         && syscall.args[2] == pid::SO_PEERCRED_U64;
+    let is_init_prctl_name = init_mode
+        && syscall.nr == prctl
+        && matches!(syscall.args[0], pid::PR_SET_NAME_U64 | pid::PR_GET_NAME_U64);
     if !is_seccomp_traced_syscall_for_mode(syscall.nr, init_mode)
         && !is_init_ioctl
         && !is_init_peercred
+        && !is_init_prctl_name
     {
         return Ok(());
     }
@@ -122,6 +126,7 @@ fn syscall_entry_stop_inner(thread: &mut TracedThread, syscall: &mut CurrentSysc
         pidfd_open if init_mode => return pid::pidfd_open_entry(thread, syscall),
         fcntl if init_mode => return pid::fcntl_pid_entry(thread, syscall),
         getsockopt if is_init_peercred => return Ok(()),
+        prctl if is_init_prctl_name => return Ok(()),
         #[cfg(target_arch = "x86_64")]
         getpgrp if init_mode => return pgid::pgid_sid_entry(thread, syscall),
         getpgid | getsid | setpgid | setsid if init_mode => {
@@ -236,9 +241,13 @@ pub fn syscall_exit_stop(thread: &mut TracedThread, mut syscall: CurrentSyscall)
         && syscall.nr == getsockopt
         && syscall.args[1] == pid::SOL_SOCKET_U64
         && syscall.args[2] == pid::SO_PEERCRED_U64;
+    let is_init_prctl_name = init_mode
+        && syscall.nr == prctl
+        && matches!(syscall.args[0], pid::PR_SET_NAME_U64 | pid::PR_GET_NAME_U64);
     if !is_seccomp_traced_syscall_for_mode(syscall.nr, init_mode)
         && !is_init_ioctl
         && !is_init_peercred
+        && !is_init_prctl_name
     {
         return Ok(());
     }
@@ -262,6 +271,7 @@ pub fn syscall_exit_stop(thread: &mut TracedThread, mut syscall: CurrentSyscall)
         set_tid_address if init_mode => pid::set_tid_address_exit(thread, &syscall)?,
         wait4 | waitid if init_mode => wait::wait_exit(thread, &syscall)?,
         getsockopt if is_init_peercred => pid::getsockopt_peercred_exit(thread, &syscall)?,
+        prctl if is_init_prctl_name => pid::prctl_name_exit(thread, &syscall)?,
         setsid if init_mode => pgid::setsid_exit(thread, &syscall)?,
         ioctl if is_init_ioctl => pgid::ioctl_exit(thread, &syscall)?,
         unshare => identity::unshare_exit(thread, &syscall),

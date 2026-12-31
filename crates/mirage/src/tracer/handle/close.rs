@@ -12,6 +12,9 @@ pub fn cleanup_exit(thread: &mut TracedThread, syscall: &CurrentSyscall) {
     if syscall.result != Err(Errno::EBADF) {
         thread.env.files.lock().close_fd(fd);
         thread.env.uts.lock().close_pending_fd(thread.tgid, fd);
+        if let Some(pid_map) = &thread.env.pid_map {
+            pid_map.lock().close_pending_comm_fd(thread.tgid, fd);
+        }
     }
 }
 
@@ -91,6 +94,11 @@ pub fn range_cleanup_exit(thread: &mut TracedThread, syscall: &mut CurrentSyscal
                 .uts
                 .lock()
                 .close_pending_range(thread.tgid, first, last);
+            if let Some(pid_map) = &thread.env.pid_map {
+                pid_map
+                    .lock()
+                    .close_pending_comm_range(thread.tgid, first, last);
+            }
         }
     }
 

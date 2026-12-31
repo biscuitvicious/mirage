@@ -2184,15 +2184,31 @@ fn test_init_mode_pgid_sid_job_control_and_tty_pgrp(#[case] gauntlet: Gauntlet) 
             return Err(format!("pipe pfds failed: {}", io::Error::last_os_error()));
         }
         let mut pgrp = 0i32;
+        let gp_res = libc_res(unsafe { libc::ioctl(pfds[0], libc::TIOCGPGRP, &mut pgrp) });
+        #[cfg(target_os = "android")]
+        p.check(
+            "ioctl(pipe, TIOCGPGRP) == ENOTTY or EACCES (Android SELinux)",
+            matches!(gp_res, Err(Errno::ENOTTY | Errno::EACCES)),
+            format!("got {gp_res:?}"),
+        );
+        #[cfg(not(target_os = "android"))]
         p.expect_eq(
             "ioctl(pipe, TIOCGPGRP) == ENOTTY",
-            libc_res(unsafe { libc::ioctl(pfds[0], libc::TIOCGPGRP, &mut pgrp) }),
+            gp_res,
             Err(Errno::ENOTTY),
         );
         let one = 1i32;
+        let sp_res = libc_res(unsafe { libc::ioctl(pfds[0], libc::TIOCSPGRP, &one) });
+        #[cfg(target_os = "android")]
+        p.check(
+            "ioctl(pipe, TIOCSPGRP, 1) == ENOTTY or EACCES (Android SELinux)",
+            matches!(sp_res, Err(Errno::ENOTTY | Errno::EACCES)),
+            format!("got {sp_res:?}"),
+        );
+        #[cfg(not(target_os = "android"))]
         p.expect_eq(
             "ioctl(pipe, TIOCSPGRP, 1) == ENOTTY",
-            libc_res(unsafe { libc::ioctl(pfds[0], libc::TIOCSPGRP, &one) }),
+            sp_res,
             Err(Errno::ENOTTY),
         );
         p.expect_eq(
@@ -2963,6 +2979,294 @@ echo rootfs_init_default_ok
         "--no-init must expose host PID (> 1), got {host_pid}"
     );
     assert_eq!(lines[1].trim(), lines[0].trim());
+
+    Ok(())
+}
+
+/// Verifies `/proc/<pid>/{comm,status,stat,cmdline}`, `pidof`, and `ps` report
+/// the real guest binary name and original argv (not `ld-musl-x86_64.` or the
+/// `--argv0` trampoline prefix) across both Binary and Library backends on
+/// Alpine `--rootfs` (including a `#!` script).
+#[rstest]
+#[case::binary(true)]
+#[case::library(false)]
+fn test_init_mode_alpine_comm_and_cmdline(#[case] use_binary: bool) -> Result<()> {
+    let base = Gauntlet::bare(&GAUNTLET_ENV);
+    let base = if use_binary {
+        base.via_binary()
+    } else {
+        base.via_library()
+    };
+    let alpine_parent = base.tmp.create_dir("alpine_parent");
+    let alpine_tmp = gauntlet::alpine::AlpineTar::new(GAUNTLET_ENV.alpine.tar_path())
+        .install_in_tmp_dir_in(&alpine_parent)?;
+    let alpine_path = alpine_tmp.path().to_path_buf();
+
+    let rootfs = base.with_rootfs(&alpine_path);
+    let script = "\
+set -e
+test \"$(cat /proc/1/comm)\" = \"sh\"
+grep -q '^Name:[[:space:]]*sh$' /proc/1/status
+grep -q '^1 (sh) ' /proc/1/stat
+cmdline_head=\"$(tr '\\0' '\\n' < /proc/1/cmdline | sed -n '1,2p')\"
+expected_head=\"/bin/sh
+-ec\"
+test \"$cmdline_head\" = \"$expected_head\"
+pidof sh | grep -qw 1
+ps -o pid,comm | grep -q '^[[:space:]]*1[[:space:]]*sh$'
+! ps -o pid,comm | grep -q 'ld-musl'
+
+# Forked child running sleep 5
+sleep 5 &
+sp=$!
+sleep 0.1
+test \"$(cat /proc/$sp/comm)\" = \"sleep\"
+grep -q '^Name:[[:space:]]*sleep$' \"/proc/$sp/status\"
+grep -q \"^$sp (sleep) \" \"/proc/$sp/stat\"
+scmd=\"$(tr '\\0' ' ' < /proc/$sp/cmdline)\"
+test \"$scmd\" = \"sleep 5 \"
+kill -TERM \"$sp\"
+wait \"$sp\" || true
+
+# Shebang script preserves script basename as comm
+cat <<'EOF' > /tmp/myscript.sh
+#!/bin/sh
+cat /proc/$$/comm
+grep '^Name:' /proc/$$/status
+EOF
+chmod +x /tmp/myscript.sh
+out=\"$(/tmp/myscript.sh)\"
+test \"$(printf '%s\\n' \"$out\" | sed -n 1p)\" = \"myscript.sh\"
+printf '%s\\n' \"$out\" | grep -q '^Name:[[:space:]]*myscript.sh$'
+
+echo comm_cmdline_ok
+";
+    rootfs
+        .run_sh(script)
+        .ok()
+        .stdout(|o| o.has_line("comm_cmdline_ok"));
+
+    Ok(())
+}
+
+/// Verifies `prctl(PR_SET_NAME | PR_GET_NAME)`, 15-byte truncation, writable
+/// `/proc/self/comm` & `/proc/thread-self/comm` (including per-thread isolation
+/// and before/after `close`), and cross-process `/proc/<child>/comm` write
+/// rejection with `EINVAL` in `--init` mode.
+#[apply(gauntlet_lib_test)]
+fn test_init_mode_prctl_and_proc_comm_updates(#[case] gauntlet: Gauntlet) -> Result<()> {
+    let g = gauntlet
+        .with_init(true)
+        .with_mount(MountSpec::proc("/proc"));
+
+    gauntlet_probe!(&g, |p| {
+        let get_prctl_name = || -> std::result::Result<String, String> {
+            let mut buf = [0u8; 16];
+            let rc = unsafe { libc::prctl(libc::PR_GET_NAME, buf.as_mut_ptr(), 0, 0, 0) };
+            if rc != 0 {
+                return Err(format!(
+                    "PR_GET_NAME failed: {}",
+                    io::Error::last_os_error()
+                ));
+            }
+            let len = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+            Ok(String::from_utf8_lossy(&buf[..len]).into_owned())
+        };
+        let set_prctl_name = |name: &std::ffi::CStr| -> std::result::Result<(), String> {
+            let rc = unsafe { libc::prctl(libc::PR_SET_NAME, name.as_ptr(), 0, 0, 0) };
+            if rc != 0 {
+                return Err(format!(
+                    "PR_SET_NAME failed: {}",
+                    io::Error::last_os_error()
+                ));
+            }
+            Ok(())
+        };
+        let read_status_name = |path: &str| -> std::result::Result<String, String> {
+            let raw =
+                std::fs::read_to_string(path).map_err(|e| format!("read {path} failed: {e}"))?;
+            raw.lines()
+                .find_map(|l| l.strip_prefix("Name:\t"))
+                .map(|s| s.to_string())
+                .ok_or_else(|| format!("missing Name: in {path}: {raw:?}"))
+        };
+        let read_stat_comm = |path: &str| -> std::result::Result<String, String> {
+            let raw =
+                std::fs::read_to_string(path).map_err(|e| format!("read {path} failed: {e}"))?;
+            let l = raw.find('(').ok_or_else(|| format!("no ( in {path}"))?;
+            let r = raw.rfind(')').ok_or_else(|| format!("no ) in {path}"))?;
+            Ok(raw[l + 1..r].to_string())
+        };
+
+        // 1. PR_SET_NAME / PR_GET_NAME reflected in /proc/{self/comm, 1/status, 1/stat}.
+        set_prctl_name(c"custom_root")?;
+        p.expect_eq(
+            "PR_GET_NAME custom_root",
+            get_prctl_name()?.as_str(),
+            "custom_root",
+        );
+        p.expect_eq(
+            "/proc/self/comm custom_root",
+            std::fs::read_to_string("/proc/self/comm")
+                .map_err(|e| format!("read /proc/self/comm: {e}"))?
+                .as_str(),
+            "custom_root\n",
+        );
+        p.expect_eq(
+            "/proc/1/status Name custom_root",
+            read_status_name("/proc/1/status")?.as_str(),
+            "custom_root",
+        );
+        p.expect_eq(
+            "/proc/1/stat comm custom_root",
+            read_stat_comm("/proc/1/stat")?.as_str(),
+            "custom_root",
+        );
+
+        // 2. Over-15-byte truncation.
+        set_prctl_name(c"0123456789abcdef_extra")?;
+        p.expect_eq(
+            "PR_GET_NAME truncated to 15 bytes",
+            get_prctl_name()?.as_str(),
+            "0123456789abcde",
+        );
+        p.expect_eq(
+            "/proc/self/comm truncated to 15 bytes",
+            std::fs::read_to_string("/proc/self/comm")
+                .map_err(|e| format!("read /proc/self/comm: {e}"))?
+                .as_str(),
+            "0123456789abcde\n",
+        );
+
+        // 3. Writable /proc/self/comm (both while fd is still open and after close).
+        {
+            use std::io::Write;
+            let mut f = std::fs::OpenOptions::new()
+                .write(true)
+                .truncate(true)
+                .open("/proc/self/comm")
+                .map_err(|e| format!("open /proc/self/comm write failed: {e}"))?;
+            f.write_all(b"via_proc_comm\n")
+                .map_err(|e| format!("write /proc/self/comm failed: {e}"))?;
+            f.flush().map_err(|e| format!("flush failed: {e}"))?;
+            p.expect_eq(
+                "open-fd /proc/self/comm reflected immediately",
+                std::fs::read_to_string("/proc/self/comm")
+                    .map_err(|e| format!("read /proc/self/comm: {e}"))?
+                    .as_str(),
+                "via_proc_comm\n",
+            );
+        }
+        p.expect_eq(
+            "PR_GET_NAME after /proc/self/comm write",
+            get_prctl_name()?.as_str(),
+            "via_proc_comm",
+        );
+        p.expect_eq(
+            "/proc/1/status Name after /proc/self/comm write",
+            read_status_name("/proc/1/status")?.as_str(),
+            "via_proc_comm",
+        );
+        p.expect_eq(
+            "/proc/1/stat comm after /proc/self/comm write",
+            read_stat_comm("/proc/1/stat")?.as_str(),
+            "via_proc_comm",
+        );
+
+        // 4. Worker thread isolation via PR_SET_NAME and /proc/thread-self/comm.
+        let (w_ready_tx, w_ready_rx) = std::sync::mpsc::channel();
+        let (w_done_tx, w_done_rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || -> std::result::Result<(i32, String), String> {
+            let tid = unsafe { sys::gettid() }.unwrap_or(-1) as i32;
+            let rc = unsafe { libc::prctl(libc::PR_SET_NAME, c"worker_thr".as_ptr(), 0, 0, 0) };
+            if rc != 0 {
+                return Err(format!(
+                    "worker PR_SET_NAME failed: {}",
+                    io::Error::last_os_error()
+                ));
+            }
+            let _ = w_ready_tx.send(tid);
+            let _ = w_done_rx.recv();
+            std::fs::write("/proc/thread-self/comm", b"worker_proc\n")
+                .map_err(|e| format!("worker write /proc/thread-self/comm failed: {e}"))?;
+            let mut buf = [0u8; 16];
+            let grc = unsafe { libc::prctl(libc::PR_GET_NAME, buf.as_mut_ptr(), 0, 0, 0) };
+            if grc != 0 {
+                return Err(format!(
+                    "worker PR_GET_NAME failed: {}",
+                    io::Error::last_os_error()
+                ));
+            }
+            let len = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+            Ok((tid, String::from_utf8_lossy(&buf[..len]).into_owned()))
+        });
+        let wtid = w_ready_rx
+            .recv()
+            .map_err(|e| format!("worker ready: {e}"))?;
+        p.expect_eq(
+            "worker /proc/1/task/<wtid>/comm",
+            std::fs::read_to_string(format!("/proc/1/task/{wtid}/comm"))
+                .map_err(|e| format!("read task comm: {e}"))?
+                .as_str(),
+            "worker_thr\n",
+        );
+        p.expect_eq(
+            "worker /proc/1/task/<wtid>/status Name",
+            read_status_name(&format!("/proc/1/task/{wtid}/status"))?.as_str(),
+            "worker_thr",
+        );
+        p.expect_eq(
+            "worker /proc/1/task/<wtid>/stat comm",
+            read_stat_comm(&format!("/proc/1/task/{wtid}/stat"))?.as_str(),
+            "worker_thr",
+        );
+        p.expect_eq(
+            "root comm unaffected by worker",
+            std::fs::read_to_string("/proc/self/comm")
+                .map_err(|e| format!("read /proc/self/comm: {e}"))?
+                .as_str(),
+            "via_proc_comm\n",
+        );
+        let _ = w_done_tx.send(());
+        let (_wtid2, wname_after) = worker.join().map_err(|_| "worker panicked".to_string())??;
+        p.expect_eq(
+            "worker PR_GET_NAME after /proc/thread-self/comm",
+            wname_after.as_str(),
+            "worker_proc",
+        );
+        p.expect_eq(
+            "root comm still unaffected after worker write",
+            get_prctl_name()?.as_str(),
+            "via_proc_comm",
+        );
+
+        // 5. Cross-process write open on child's /proc/<child>/comm fails with EINVAL.
+        let c_pid = unsafe { libc::fork() };
+        if c_pid < 0 {
+            return Err(format!("fork failed: {}", io::Error::last_os_error()));
+        }
+        if c_pid == 0 {
+            unsafe {
+                libc::pause();
+                libc::_exit(0);
+            }
+        }
+        let cross_err = std::fs::OpenOptions::new()
+            .write(true)
+            .open(format!("/proc/{c_pid}/comm"))
+            .err()
+            .and_then(|e| e.raw_os_error());
+        p.expect_eq(
+            "cross-process open /proc/<child>/comm write == EINVAL",
+            cross_err,
+            Some(Errno::EINVAL as i32),
+        );
+        unsafe {
+            let _ = sys::kill(c_pid, libc::SIGKILL);
+            let mut st = 0i32;
+            let _ = sys::wait4(c_pid, &mut st, 0, sys::NULL);
+        }
+    })?;
 
     Ok(())
 }
