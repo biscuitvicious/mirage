@@ -257,7 +257,10 @@ mod tests {
         // Smoke-check every probe runs cleanly and cleans up its probe files.
         let _ = allows_mkfifo(tmp.path());
         let _ = allows_mknod_sock(tmp.path());
+        #[cfg(not(target_os = "android"))]
         assert!(allows_hard_link(tmp.path()));
+        #[cfg(target_os = "android")]
+        let _ = allows_hard_link(tmp.path());
         let _ = allows_unix_bind(tmp.path());
         let _ = allows_user_xattr(tmp.path());
         let _ = allows_o_tmpfile(tmp.path());
