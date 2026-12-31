@@ -1003,7 +1003,7 @@ fn test_legacy_getdents_and_utime_family(#[case] gauntlet: Gauntlet) -> Result<(
         }
 
         // 2. Legacy SYS_getdents on synthetic directory FD (/virt_legacy).
-        let synth_legacy_fd = crate::find_unused_fd(200);
+        let synth_legacy_fd = gauntlet::probe::find_unused_fd(200);
         let synth_raw = unsafe {
             libc::open(
                 c"/virt_legacy".as_ptr(),

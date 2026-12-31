@@ -1,11 +1,8 @@
-use std::{
-    fs::{self, create_dir, read_to_string, write},
-    io,
-};
+use std::fs::{self, create_dir, read_to_string, write};
 
 use crate::{GAUNTLET_ENV, gauntlet_lib_test, gauntlet_test};
 use gauntlet::{Result, *};
-use mirage::{AccessMode, GuestResult, register_guest_entrypoint};
+use mirage::AccessMode;
 use rstest::rstest;
 use rstest_reuse::apply;
 
@@ -477,22 +474,13 @@ fn probe_fd_table(gauntlet: &Gauntlet) -> String {
 fn test_scratch_dynamic_growth_large_execve_and_register_restoration(
     #[case] gauntlet: Gauntlet,
 ) -> Result<()> {
-    let tmp = tempfile::tempdir()?;
-    let rw = tmp.path().join("rw");
-    fs::create_dir_all(&rw)?;
-    fs::write(rw.join("probe.txt"), "hello_s18")?;
+    let gauntlet = gauntlet.with_mount(
+        MountSpec::bind("/rw_s18")
+            .rw()
+            .tree(FsTree::new().file("probe.txt", "hello_s18")),
+    );
 
-    let mounts = vec![mirage::Mount::Bind {
-        mount_point: std::path::PathBuf::from("/rw_s18"),
-        host: rw,
-        mode: Some(AccessMode::ReadWrite),
-    }];
-    let gauntlet = gauntlet.with_extra_mounts(mounts);
-
-    let mirage = gauntlet.mirage();
-    let probe = register_guest_entrypoint!(&mirage, |_unused: ()| -> GuestResult<(), String> {
-        let mut failures: Vec<String> = Vec::new();
-
+    gauntlet_probe!(&gauntlet, |p| {
         // 1. Large execve (> 96 KiB argv + envp) must trigger dynamic scratch growth instead of
         //    InsufficientAllocationSize SIGKILL.
         let big_arg = "A".repeat(40 * 1024);
@@ -507,15 +495,17 @@ fn test_scratch_dynamic_growth_large_execve_and_register_restoration(
         {
             Ok(out) if out.status.success() => {
                 let got = String::from_utf8_lossy(&out.stdout);
-                if got != format!("{}:{}", big_arg.len(), big_env.len()) {
-                    failures.push(format!("large execve output mismatch: got {got:?}"));
-                }
+                p.expect_eq(
+                    "large execve output",
+                    got.as_ref(),
+                    &format!("{}:{}", big_arg.len(), big_env.len()),
+                );
             }
             Ok(out) => {
-                failures.push(format!("large execve failed with status {:?}", out.status));
+                p.fail(format!("large execve failed with status {:?}", out.status));
             }
             Err(e) => {
-                failures.push(format!("large execve spawn error: {e}"));
+                p.fail(format!("large execve spawn error: {e}"));
             }
         }
 
@@ -523,9 +513,9 @@ fn test_scratch_dynamic_growth_large_execve_and_register_restoration(
         //    preserve `rdi`/`rsi`/`rdx` unchanged.
         #[cfg(target_arch = "x86_64")]
         {
-            let p = c"/rw_s18/probe.txt";
+            let path = c"/rw_s18/probe.txt";
             let orig_rdi = libc::AT_FDCWD as u64;
-            let orig_rsi = p.as_ptr() as u64;
+            let orig_rsi = path.as_ptr() as u64;
             let orig_rdx = libc::O_RDONLY as u64;
             let mut rdi = orig_rdi;
             let mut rsi = orig_rsi;
@@ -545,13 +535,13 @@ fn test_scratch_dynamic_growth_large_execve_and_register_restoration(
             if ret >= 0 {
                 unsafe { libc::close(ret as i32) };
             } else {
-                failures.push(format!("raw openat(/rw_s18/probe.txt) failed: {ret}"));
+                p.fail(format!("raw openat(/rw_s18/probe.txt) failed: {ret}"));
             }
-            if rdi != orig_rdi || rsi != orig_rsi || rdx != orig_rdx {
-                failures.push(format!(
-                    "openat clobbered arg regs: got ({rdi:#x}, {rsi:#x}, {rdx:#x}), expected ({orig_rdi:#x}, {orig_rsi:#x}, {orig_rdx:#x})"
-                ));
-            }
+            p.expect_eq(
+                "openat arg regs",
+                (rdi, rsi, rdx),
+                (orig_rdi, orig_rsi, orig_rdx),
+            );
 
             // Failed execve on virtualized non-executable file must restore rdi/rsi/rdx!
             let bad_exec = c"/rw_s18/probe.txt";
@@ -575,14 +565,16 @@ fn test_scratch_dynamic_growth_large_execve_and_register_restoration(
                     out("r11") _,
                 );
             }
-            if e_ret >= 0 {
-                failures.push(format!("execve on non-exec unexpectedly returned {e_ret}"));
-            }
-            if e_rdi != e_orig_rdi || e_rsi != e_orig_rsi || e_rdx != e_orig_rdx {
-                failures.push(format!(
-                    "failed execve clobbered arg regs: got ({e_rdi:#x}, {e_rsi:#x}, {e_rdx:#x}), expected ({e_orig_rdi:#x}, {e_orig_rsi:#x}, {e_orig_rdx:#x})"
-                ));
-            }
+            p.check(
+                "execve on non-exec must fail",
+                e_ret < 0,
+                format!("unexpectedly returned {e_ret}"),
+            );
+            p.expect_eq(
+                "failed execve arg regs",
+                (e_rdi, e_rsi, e_rdx),
+                (e_orig_rdi, e_orig_rsi, e_orig_rdx),
+            );
         }
 
         // 3. Concurrent multithreaded burst of virtualized path syscalls.
@@ -601,17 +593,9 @@ fn test_scratch_dynamic_growth_large_execve_and_register_restoration(
             })
             .collect();
         for h in handles {
-            if let Err(e) = h.join().unwrap() {
-                failures.push(e);
-            }
+            p.expect_ok("mt read thread", h.join().unwrap());
         }
-
-        if !failures.is_empty() {
-            return Err(failures.join("\n"));
-        }
-        Ok(())
-    });
-    let _: () = probe(())?;
+    })?;
     Ok(())
 }
 
@@ -668,41 +652,31 @@ fn test_bootstrap_large_payload_closure_env_mkdir_and_shebang() -> Result<()> {
 
     // 2. In-guest closure receives configured env vars, virtual HOSTNAME, and auto-creates missing
     //    workdir when `--mkdir` is set.
-    let mirage = mirage::Mirage::new()
-        .mount(mirage::Mount::Bind {
-            mount_point: std::path::PathBuf::from("/s20_mk"),
-            host: mk_dir.clone(),
-            mode: Some(AccessMode::ReadWrite),
-        })
-        .workdir("/s20_mk/auto_created")
-        .mkdir(true)
-        .hostname("s20-closure-host")
-        .env("S20_CLOSURE_VAR=visible_in_closure");
+    let closure_g = Gauntlet::bare(&GAUNTLET_ENV)
+        .with_mount(MountSpec::bind("/s20_mk").rw().host(&mk_dir))
+        .with_workdir("/s20_mk/auto_created")
+        .with_mkdir(true)
+        .with_hostname("s20-closure-host")
+        .with_env("S20_CLOSURE_VAR", "visible_in_closure");
 
-    let probe = register_guest_entrypoint!(&mirage, |_unused: ()| -> GuestResult<(), String> {
-        let mut failures: Vec<String> = Vec::new();
-        if std::env::var("S20_CLOSURE_VAR").ok().as_deref() != Some("visible_in_closure") {
-            failures.push(format!(
-                "closure env S20_CLOSURE_VAR missing: {:?}",
-                std::env::var("S20_CLOSURE_VAR")
-            ));
-        }
-        if std::env::var("HOSTNAME").ok().as_deref() != Some("s20-closure-host") {
-            failures.push(format!(
-                "closure HOSTNAME mismatch: {:?}",
-                std::env::var("HOSTNAME")
-            ));
-        }
-        match std::env::current_dir() {
-            Ok(d) if d == std::path::Path::new("/s20_mk/auto_created") => {}
-            other => failures.push(format!("closure workdir mismatch: {other:?}")),
-        }
-        if !failures.is_empty() {
-            return Err(failures.join("\n"));
-        }
-        Ok(())
-    });
-    let _: () = probe(())?;
+    gauntlet_probe!(&closure_g, |p| {
+        p.expect_eq(
+            "closure env S20_CLOSURE_VAR",
+            std::env::var("S20_CLOSURE_VAR").ok().as_deref(),
+            Some("visible_in_closure"),
+        );
+        p.expect_eq(
+            "closure HOSTNAME",
+            std::env::var("HOSTNAME").ok().as_deref(),
+            Some("s20-closure-host"),
+        );
+        let cwd = std::env::current_dir().map_err(|e| format!("current_dir failed: {e}"))?;
+        p.expect_eq(
+            "closure workdir",
+            cwd.as_path(),
+            std::path::Path::new("/s20_mk/auto_created"),
+        );
+    })?;
     assert!(mk_dir.join("auto_created").is_dir());
     Ok(())
 }
@@ -722,23 +696,17 @@ fn test_bootstrap_mkdir_resurrects_intermediate_whiteout_and_respects_ro() -> Re
     fs::write(lo.join("gone/secret.txt"), b"must stay hidden")?;
     fs::write(up.join(".wh.gone"), b"")?;
 
-    let mirage = mirage::Mirage::new()
-        .mount(mirage::Mount::Overlay {
-            mount_point: std::path::PathBuf::from("/ovl"),
-            layers: vec![
-                mirage::tracer::vfs::OverlayLayer::Lower { path: lo.clone() },
-                mirage::tracer::vfs::OverlayLayer::Upper { path: up.clone() },
-            ],
-        })
-        .mount(mirage::Mount::Bind {
-            mount_point: std::path::PathBuf::from("/ro"),
-            host: ro.clone(),
-            mode: Some(AccessMode::ReadOnly),
-        })
-        .workdir("/ovl/gone/nested/deep")
-        .mkdir(true);
+    let g = Gauntlet::bare(&GAUNTLET_ENV)
+        .with_mount(
+            MountSpec::overlay("/ovl")
+                .lower_dir(lo.clone())
+                .upper_dir(up.clone()),
+        )
+        .with_mount(MountSpec::bind("/ro").ro().host(&ro))
+        .with_workdir("/ovl/gone/nested/deep")
+        .with_mkdir(true);
 
-    let probe = register_guest_entrypoint!(&mirage, |_unused: ()| -> GuestResult<(), String> {
+    gauntlet_probe!(&g, |_p| {
         let cwd = std::env::current_dir().map_err(|e| format!("current_dir failed: {e}"))?;
         if cwd != std::path::Path::new("/ovl/gone/nested/deep") {
             return Err(format!("unexpected cwd: {cwd:?}"));
@@ -746,9 +714,7 @@ fn test_bootstrap_mkdir_resurrects_intermediate_whiteout_and_respects_ro() -> Re
         if std::path::Path::new("/ovl/gone/secret.txt").exists() {
             return Err("lower file under resurrected intermediate whiteout leaked through".into());
         }
-        Ok(())
-    });
-    let _: () = probe(())?;
+    })?;
 
     assert!(!up.join(".wh.gone").exists(), ".wh.gone should be removed");
     assert!(
@@ -862,26 +828,22 @@ fn test_clear_env_vs_default_inherit_e2e() -> Result<()> {
     assert!(!selective.lines().any(|l| l.starts_with("HOME=")));
     assert!(!selective.lines().any(|l| l.starts_with("TERM=")));
 
-    // 4. Library Mirage::new() inherits by default; .clear_env(true) strips HOME/TERM.
-    let m_default = mirage::Mirage::new();
-    let probe_default = register_guest_entrypoint!(&m_default, |_unused: ()| -> GuestResult<
-        (Option<String>, Option<String>),
-        String,
-    > {
-        Ok((std::env::var("PATH").ok(), std::env::var("HOSTNAME").ok()))
-    });
-    let (guest_path, guest_host) = probe_default(())?;
+    // 4. Library inherits host env by default; .clear_env(true) strips HOME/TERM.
+    let g_env = Gauntlet::bare(&GAUNTLET_ENV);
+    let (guest_path, guest_host) =
+        gauntlet_probe!(&g_env, |_p| -> (Option<String>, Option<String>) {
+            Ok((std::env::var("PATH").ok(), std::env::var("HOSTNAME").ok()))
+        })?;
     assert_eq!(guest_path, std::env::var("PATH").ok());
     assert_eq!(guest_host.as_deref(), Some("localhost"));
 
-    let m_clear = mirage::Mirage::new().clear_env(true).env("LIB_VAR=1");
-    let probe_clear = register_guest_entrypoint!(&m_clear, |_unused: ()| -> GuestResult<
-        Vec<(String, String)>,
-        String,
-    > {
-        Ok(std::env::vars().collect())
-    });
-    let vars: std::collections::HashMap<String, String> = probe_clear(())?.into_iter().collect();
+    let g_clear = g_env.clear_env(true).with_env("LIB_VAR", "1");
+    let vars: std::collections::HashMap<String, String> =
+        gauntlet_probe!(&g_clear, |_p| -> Vec<(String, String)> {
+            Ok(std::env::vars().collect())
+        })?
+        .into_iter()
+        .collect();
     assert_eq!(
         vars.get("PATH").map(String::as_str),
         Some("/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin")
@@ -946,48 +908,45 @@ fn test_execve_argv0_exec_perms_shebang_symlink_and_eloop(
     }];
     let gauntlet = gauntlet.with_extra_mounts(mounts);
 
-    let mirage = gauntlet.mirage();
-    let probe = register_guest_entrypoint!(&mirage, |is_alpine: bool,
-                                                     has_foreign_elf: bool|
-     -> GuestResult<(), String> {
+    gauntlet_probe!(&gauntlet, (is_alpine, has_foreign_elf), |p,
+                                                              flags: (
+        bool,
+        bool
+    )| {
         use std::os::unix::process::CommandExt;
-        let mut failures: Vec<String> = Vec::new();
-        let last_err = || io::Error::last_os_error().raw_os_error().unwrap_or(0);
+        let (is_alpine, has_foreign_elf) = flags;
 
         // 1. Non-executable `#!` script must fail EACCES (never run interpreter!).
         let err_noexec = std::process::Command::new("/rw_s20/noexec.sh")
             .output()
             .err()
             .and_then(|e| e.raw_os_error());
-        if err_noexec != Some(libc::EACCES) {
-            failures.push(format!(
-                "exec non-executable shebang script: expected EACCES, got {err_noexec:?}"
-            ));
-        }
+        p.expect_eq(
+            "exec non-executable shebang script",
+            err_noexec,
+            Some(libc::EACCES),
+        );
 
         // 2. Original invoked symlink path is passed as `$0` to `#!` interpreter.
         match std::process::Command::new("/rw_s20/link_script.sh").output() {
             Ok(out) if out.status.success() => {
                 let got = String::from_utf8_lossy(&out.stdout);
-                if got != "/rw_s20/link_script.sh" {
-                    failures.push(format!(
-                        "shebang symlink $0: expected /rw_s20/link_script.sh, got {got:?}"
-                    ));
-                }
+                p.expect_eq("shebang symlink $0", got.as_ref(), "/rw_s20/link_script.sh");
             }
-            other => failures.push(format!("shebang symlink exec failed: {other:?}")),
+            other => p.fail(format!("shebang symlink exec failed: {other:?}")),
         }
 
         // 3. Symlink loop in execve returns ELOOP (never kills guest via tracer bail!).
         let argv = [c"/rw_s20/loop_a".as_ptr(), std::ptr::null()];
         let envp = [std::ptr::null()];
-        let rc = unsafe { libc::execve(c"/rw_s20/loop_a".as_ptr(), argv.as_ptr(), envp.as_ptr()) };
-        if rc != -1 || last_err() != libc::ELOOP {
-            failures.push(format!(
-                "execve(symlink_loop): expected (-1, ELOOP), got ({rc}, {})",
-                last_err()
-            ));
-        }
+        p.expect_errno(
+            "execve(symlink_loop)",
+            nix::errno::Errno::ELOOP,
+            || unsafe {
+                libc::execve(c"/rw_s20/loop_a".as_ptr(), argv.as_ptr(), envp.as_ptr())
+                    as libc::c_long
+            },
+        );
 
         // 4. VirtualizedLoader preserves custom argv[0] (including BusyBox multi-call applet
         //    dispatch on Alpine ld-musl!).
@@ -999,13 +958,9 @@ fn test_execve_argv0_exec_perms_shebang_symlink_and_eloop(
             {
                 Ok(out) if out.status.success() => {
                     let got = String::from_utf8_lossy(&out.stdout);
-                    if got != "ash" {
-                        failures.push(format!(
-                            "Alpine busybox arg0('ash'): expected 'ash', got {got:?}"
-                        ));
-                    }
+                    p.expect_eq("Alpine busybox arg0('ash')", got.as_ref(), "ash");
                 }
-                other => failures.push(format!("Alpine busybox arg0('ash') failed: {other:?}")),
+                other => p.fail(format!("Alpine busybox arg0('ash') failed: {other:?}")),
             }
             match std::process::Command::new("/bin/busybox")
                 .arg0("echo")
@@ -1014,13 +969,9 @@ fn test_execve_argv0_exec_perms_shebang_symlink_and_eloop(
             {
                 Ok(out) if out.status.success() => {
                     let got = String::from_utf8_lossy(&out.stdout);
-                    if got.trim() != "s20_busybox_ok" {
-                        failures.push(format!(
-                            "Alpine busybox arg0('echo'): expected 's20_busybox_ok', got {got:?}"
-                        ));
-                    }
+                    p.expect_eq("Alpine busybox arg0('echo')", got.trim(), "s20_busybox_ok");
                 }
-                other => failures.push(format!("Alpine busybox arg0('echo') failed: {other:?}")),
+                other => p.fail(format!("Alpine busybox arg0('echo') failed: {other:?}")),
             }
         } else {
             match std::process::Command::new("/bin/sh")
@@ -1030,13 +981,9 @@ fn test_execve_argv0_exec_perms_shebang_symlink_and_eloop(
             {
                 Ok(out) if out.status.success() => {
                     let got = String::from_utf8_lossy(&out.stdout);
-                    if got != "custom_s20_argv0" {
-                        failures.push(format!(
-                            "execve custom argv[0]: expected 'custom_s20_argv0', got {got:?}"
-                        ));
-                    }
+                    p.expect_eq("execve custom argv[0]", got.as_ref(), "custom_s20_argv0");
                 }
-                other => failures.push(format!("custom argv[0] exec failed: {other:?}")),
+                other => p.fail(format!("custom argv[0] exec failed: {other:?}")),
             }
         }
 
@@ -1048,21 +995,21 @@ fn test_execve_argv0_exec_perms_shebang_symlink_and_eloop(
                 .output()
                 .err()
                 .and_then(|e| e.raw_os_error());
-            if err_elf != Some(libc::EACCES) {
-                failures.push(format!(
-                    "exec non-executable Alpine ELF: expected EACCES, got {err_elf:?}"
-                ));
-            }
+            p.expect_eq(
+                "exec non-executable Alpine ELF",
+                err_elf,
+                Some(libc::EACCES),
+            );
             if has_foreign_elf {
                 let err_foreign = std::process::Command::new("/rw_s20/foreign_elf")
                     .output()
                     .err()
                     .and_then(|e| e.raw_os_error());
-                if err_foreign != Some(libc::ENOENT) {
-                    failures.push(format!(
-                        "exec host-glibc ELF inside Alpine (missing PT_INTERP): expected ENOENT, got {err_foreign:?}"
-                    ));
-                }
+                p.expect_eq(
+                    "exec host-glibc ELF inside Alpine (missing PT_INTERP)",
+                    err_foreign,
+                    Some(libc::ENOENT),
+                );
             }
         }
 
@@ -1072,14 +1019,8 @@ fn test_execve_argv0_exec_perms_shebang_symlink_and_eloop(
             .output()
         {
             Ok(out) if out.status.success() && out.stdout == b"hop2_ok" => {}
-            other => failures.push(format!("2-hop symlink exec failed: {other:?}")),
+            other => p.fail(format!("2-hop symlink exec failed: {other:?}")),
         }
-
-        if !failures.is_empty() {
-            return Err(failures.join("\n"));
-        }
-        Ok(())
-    });
-    let _: () = probe(is_alpine, has_foreign_elf)?;
+    })?;
     Ok(())
 }

@@ -24,6 +24,9 @@ use tempfile::TempDir;
 
 use mirage::{AccessMode, Mount, tracer::vfs::OverlayLayer};
 
+#[doc(hidden)]
+pub use mirage as __mirage;
+
 pub use alpine::{ALPINE_TAR_PATH, Alpine, AlpineTar};
 pub use args::{ArgsExt, IntoArgs, NoArgs, SplitArgs};
 pub use assert::{BindCheck, OverlayCheck, PathCheck};
@@ -36,6 +39,7 @@ pub use output::{
     Capture, CaptureState, CaptureStats, Invocation, OutputCheck, OutputContent, OutputInspector,
     Report,
 };
+pub use probe::{GuardPage, Probe, RwGuardPages};
 pub use scout::Scout;
 pub use time_format;
 pub use tree::{EntryMeta, FsTree};
@@ -50,6 +54,7 @@ pub mod command;
 pub mod fixtures;
 pub mod mount;
 pub mod output;
+pub mod probe;
 pub mod scout;
 pub mod settings;
 pub mod tree;

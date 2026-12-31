@@ -6,7 +6,7 @@
 - [x] **Step 2 (Action)** — [Right-Size Test Matrices (`gauntlet_lib_test`, `gauntlet_bin_test`) and Centralize Capability Probes (`gauntlet::caps`)](#step-2-action--right-size-test-matrices-gauntlet_lib_test-gauntlet_bin_test-and-centralize-capability-probes-gauntletcaps)
 - [x] **Step 3 (Action)** — [Declarative `FsTree` Fixture Seeding and Unified `MountSpec` Algebra](#step-3-action--declarative-fstree-fixture-seeding-and-unified-mountspec-algebra)
 - [x] **Step 4 (Action)** — [Composable Post-Run Assertions (`OutputCheck`, `PathCheck`, `OverlayCheck`, `BindCheck`)](#step-4-action--composable-post-run-assertions-outputcheck-pathcheck-overlaycheck-bindcheck)
-- [ ] **Step 5 (Action)** — [First-Class In-Guest Probe Toolkit (`gauntlet::probe` + `gauntlet_probe!`) and Runtime/IPC/Identity Closure Migration](#step-5-action--first-class-in-guest-probe-toolkit-gauntletprobe--gauntlet_probe-and-runtimeipcidentity-closure-migration)
+- [x] **Step 5 (Action)** — [First-Class In-Guest Probe Toolkit (`gauntlet::probe` + `gauntlet_probe!`) and Runtime/IPC/Identity Closure Migration](#step-5-action--first-class-in-guest-probe-toolkit-gauntletprobe--gauntlet_probe-and-runtimeipcidentity-closure-migration)
 - [ ] **Step 6 (Action)** — [Migrate VFS & FS In-Guest Closure Suites onto `gauntlet_probe!`, `FsTree`, and `MountSpec`](#step-6-action--migrate-vfs--fs-in-guest-closure-suites-onto-gauntlet_probe-fstree-and-mountspec)
 - [ ] **Step 7 (Action)** — [Process, Pipeline, Async, CLI-Env Parity, Stress Deduplication, and Legacy Cleanup](#step-7-action--process-pipeline-async-cli-env-parity-stress-deduplication-and-legacy-cleanup)
 

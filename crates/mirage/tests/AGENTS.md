@@ -8,7 +8,7 @@ All E2E integration tests compile into a single Cargo integration test binary (`
 
 | File | Focus |
 |------|-------|
-| `e2e.rs` | Crate root: `define_gauntlet_env!()`, `define_gauntlet_test_template!()`, `define_gauntlet_lib_test_template!()`, `define_gauntlet_bin_test_template!()`, `define_alpine_test_template!()`, and shared helpers (`block_on`, `find_unused_fd`) |
+| `e2e.rs` | Crate root: `define_gauntlet_env!()`, `define_gauntlet_test_template!()`, `define_gauntlet_lib_test_template!()`, `define_gauntlet_bin_test_template!()`, `define_alpine_test_template!()`, and shared `block_on` helper |
 | `e2e/bench.rs` | Benchmark tests (ignored by default): `io_loop` / `mixed` / `tar_stress` workloads on blocking and async `run_async` pump paths (`bench::`) |
 | `e2e/bootstrap.rs` | Bootstrap hygiene (root-jail exec, inherited-fd, large payload), shell/execve/shebang parsing, non-UTF-8 args/env, `--clear-env`, scratch dynamic growth |
 | `e2e/fds_and_ipc.rs` | `close_range`, `dup2`/`dup3`, synthetic FDs, lower FD CoW protection, `AF_UNIX` bind/connect/dgram/`SCM_RIGHTS`, inotify/fanotify watchers |

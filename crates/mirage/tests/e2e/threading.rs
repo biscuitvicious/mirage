@@ -2,7 +2,7 @@ use std::{fs, io};
 
 use crate::{GAUNTLET_ENV, gauntlet_lib_test, gauntlet_test};
 use gauntlet::{Result, *};
-use mirage::{GuestResult, Stdio, register_guest_entrypoint};
+use mirage::Stdio;
 use rstest::rstest;
 use rstest_reuse::apply;
 
@@ -252,38 +252,19 @@ fn test_nested_fork_chain(#[case] gauntlet: Gauntlet) -> Result<()> {
 fn test_clone3_thread_shares_fd_and_cwd_and_close_range_unshare(
     #[case] gauntlet: Gauntlet,
 ) -> Result<()> {
-    let gauntlet = gauntlet.with_basic_tmp_overlay_mount("/work", |ovl| {
-        fs::create_dir_all(ovl.lower("sub"))?;
-        fs::write(ovl.lower("sub/f.txt"), "from_thread")?;
-        Ok(())
-    });
-    let mirage = gauntlet.mirage();
-    let probe = register_guest_entrypoint!(&mirage, |_unused: ()| -> GuestResult<(), String> {
-        let last_err = || io::Error::last_os_error().raw_os_error().unwrap_or(0);
-        let mut failures = Vec::new();
-
+    let gauntlet = gauntlet.with_mount(
+        MountSpec::overlay("/work")
+            .lower(FsTree::new().file("sub/f.txt", "from_thread"))
+            .upper_empty(),
+    );
+    gauntlet_probe!(&gauntlet, |p| {
         // 1. clone3 with unmapped cl_args pointer must return EFAULT (not kill guest).
         let sys_clone3 = mirage::registry::generated::Sysnr::clone3.id() as libc::c_long;
-        let bad_ptr = unsafe {
-            libc::mmap(
-                std::ptr::null_mut(),
-                4096,
-                libc::PROT_NONE,
-                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
-                -1,
-                0,
-            )
-        };
-        if bad_ptr != libc::MAP_FAILED {
-            let rc = unsafe { libc::syscall(sys_clone3, bad_ptr, 88usize) };
-            let err = last_err();
-            unsafe { libc::munmap(bad_ptr, 4096) };
-            if rc != -1 || err != libc::EFAULT {
-                failures.push(format!(
-                    "clone3(PROT_NONE, 88): expected (-1, EFAULT), got ({rc}, {err})"
-                ));
-            }
-        }
+        let guard = p.guard_page();
+        p.expect_efault("clone3(PROT_NONE, 88)", || unsafe {
+            libc::syscall(sys_clone3, guard.ptr(), 88usize)
+        });
+        drop(guard);
 
         // 2. Worker thread opens /work/sub and chdirs to /work/sub; main thread must observe both
         //    the new cwd and the tracked dirfd.
@@ -308,20 +289,18 @@ fn test_clone3_thread_shares_fd_and_cwd_and_close_range_unshare(
         .map_err(|_| "worker thread panicked".to_string())??;
 
         let cwd = std::env::current_dir().map_err(|e| format!("getcwd failed: {e}"))?;
-        if cwd != std::path::Path::new("/work/sub") {
-            failures.push(format!(
-                "main thread getcwd after worker chdir: expected /work/sub, got {}",
-                cwd.display()
-            ));
-        }
+        p.expect_eq(
+            "main thread getcwd after worker chdir",
+            cwd.as_path(),
+            std::path::Path::new("/work/sub"),
+        );
 
         let link = fs::read_link(format!("/proc/self/fd/{shared_fd}"));
-        match link {
-            Ok(p) if p == std::path::Path::new("/work/sub") => {}
-            other => failures.push(format!(
-                "main thread readlink(/proc/self/fd/{shared_fd}): expected /work/sub, got {other:?}"
-            )),
-        }
+        p.check(
+            "main thread readlink(/proc/self/fd/shared_fd)",
+            link.as_deref().ok() == Some(std::path::Path::new("/work/sub")),
+            format!("expected /work/sub, got {link:?}"),
+        );
 
         // 3. Worker calls close_range(shared_fd, shared_fd, CLOSE_RANGE_UNSHARE); main thread's
         //    tracked fd_paths entry for shared_fd must remain intact.
@@ -346,40 +325,33 @@ fn test_clone3_thread_shares_fd_and_cwd_and_close_range_unshare(
         })
         .join()
         .map_err(|_| "unshare worker panicked".to_string())?;
-        if let Err(e) = unshare_res {
-            failures.push(e);
-        }
+        p.expect_ok("worker close_range(CLOSE_RANGE_UNSHARE)", unshare_res);
 
         let link_after = fs::read_link(format!("/proc/self/fd/{shared_fd}"));
-        match link_after {
-            Ok(p) if p == std::path::Path::new("/work/sub") => {}
-            other => failures.push(format!(
-                "main thread readlink after worker CLOSE_RANGE_UNSHARE: expected /work/sub, got {other:?}"
-            )),
-        }
+        p.check(
+            "main thread readlink after worker CLOSE_RANGE_UNSHARE",
+            link_after.as_deref().ok() == Some(std::path::Path::new("/work/sub")),
+            format!("expected /work/sub, got {link_after:?}"),
+        );
 
         let f_fd = unsafe { libc::openat(shared_fd, c"f.txt".as_ptr(), libc::O_RDONLY) };
         if f_fd < 0 {
-            failures.push(format!(
+            p.fail(format!(
                 "main thread openat(shared_fd, f.txt) after worker CLOSE_RANGE_UNSHARE failed: {}",
-                last_err()
+                p.last_errno()
             ));
         } else {
             let mut buf = [0u8; 32];
             let n = unsafe { libc::read(f_fd, buf.as_mut_ptr().cast(), buf.len()) };
             unsafe { libc::close(f_fd) };
-            if n != 11 || &buf[..11] != b"from_thread" {
-                failures.push(format!("unexpected content read from f.txt: n={n}"));
-            }
+            p.check(
+                "read f.txt after CLOSE_RANGE_UNSHARE",
+                n == 11 && &buf[..11] == b"from_thread",
+                format!("unexpected content: n={n}"),
+            );
         }
         unsafe { libc::close(shared_fd) };
-
-        if !failures.is_empty() {
-            return Err(failures.join("\n"));
-        }
-        Ok(())
-    });
-    let _: () = probe(())?;
+    })?;
     Ok(())
 }
 
@@ -398,8 +370,7 @@ fn test_non_leader_thread_execve_succeeds_and_preserves_exit_code(
         Ok(())
     });
     let mirage = gauntlet.mirage().stdout(Stdio::Piped);
-
-    fn non_leader_exec_guest(_unused: ()) -> GuestResult<(), String> {
+    let mut task = gauntlet_spawn_probe!(mirage, |_p| {
         let _worker = std::thread::spawn(|| {
             let sh = c"/bin/sh";
             let arg1 = c"-c";
@@ -414,10 +385,7 @@ fn test_non_leader_thread_execve_succeeds_and_preserves_exit_code(
         loop {
             std::thread::sleep(std::time::Duration::from_secs(60));
         }
-    }
-    let entry = register_guest_entrypoint!(&mirage, non_leader_exec_guest);
-
-    let mut task = entry.spawn(())?;
+    })?;
     let mut out = String::new();
     if let Some(stdout) = task.child.stdout.take() {
         use std::io::Read;
@@ -443,8 +411,7 @@ fn test_fork_scratch_isolation_and_vfork_exec(#[case] gauntlet: Gauntlet) -> Res
         fs::write(ovl.lower("data.txt"), "scratch_ok")?;
         Ok(())
     });
-    let mirage = gauntlet.mirage();
-    let probe = register_guest_entrypoint!(&mirage, |_unused: ()| -> GuestResult<(), String> {
+    gauntlet_probe!(&gauntlet, |_p| {
         // 1. Trigger vfork() + execve() via Command::status (glibc/musl posix_spawn uses
         //    vfork/CLONE_VM) then perform VFS path syscalls in the parent.
         for i in 0..4 {
@@ -495,10 +462,7 @@ fn test_fork_scratch_isolation_and_vfork_exec(#[case] gauntlet: Gauntlet) -> Res
                 ));
             }
         }
-
-        Ok(())
-    });
-    let _: () = probe(())?;
+    })?;
     Ok(())
 }
 
@@ -513,7 +477,7 @@ fn test_exit_group_child_does_not_clobber_root_status_and_masks_8bit(
 
     // 1. Child calls _exit(0), then root dies of SIGUSR1.
     let mirage1 = gauntlet.mirage();
-    fn child_exit0_root_sigusr1(_: ()) -> GuestResult<(), String> {
+    let task1 = gauntlet_spawn_probe!(mirage1, |_p| {
         let pid = unsafe { libc::fork() };
         if pid == 0 {
             unsafe { libc::_exit(0) };
@@ -521,10 +485,7 @@ fn test_exit_group_child_does_not_clobber_root_status_and_masks_8bit(
         let mut st = 0i32;
         unsafe { libc::waitpid(pid, &mut st, 0) };
         unsafe { libc::raise(libc::SIGUSR1) };
-        Ok(())
-    }
-    let e1 = register_guest_entrypoint!(&mirage1, child_exit0_root_sigusr1);
-    let task1 = e1.spawn(())?;
+    })?;
     let status1 = task1.child.wait()?;
     assert_eq!(
         status1.signal(),
@@ -534,12 +495,9 @@ fn test_exit_group_child_does_not_clobber_root_status_and_masks_8bit(
 
     // 2. Root calls exit_group(300) -> 300 & 0xff == 44.
     let mirage2 = gauntlet.mirage();
-    fn root_exit_300(_: ()) -> GuestResult<(), String> {
+    let task2 = gauntlet_spawn_probe!(mirage2, |_p| {
         unsafe { libc::syscall(libc::SYS_exit_group, 300i32) };
-        Ok(())
-    }
-    let e2 = register_guest_entrypoint!(&mirage2, root_exit_300);
-    let task2 = e2.spawn(())?;
+    })?;
     let status2 = task2.child.wait()?;
     assert_eq!(
         status2.code(),
@@ -556,8 +514,7 @@ fn test_exit_group_child_does_not_clobber_root_status_and_masks_8bit(
 fn test_signals_sigstop_sigtstp_sigcont_sigtrap_sigsys_delivery(
     #[case] gauntlet: Gauntlet,
 ) -> Result<()> {
-    let mirage = gauntlet.mirage();
-    let probe = register_guest_entrypoint!(&mirage, |_unused: ()| -> GuestResult<(), String> {
+    gauntlet_probe!(&gauntlet, |p| {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
         static TRAP_COUNT: AtomicUsize = AtomicUsize::new(0);
@@ -570,8 +527,6 @@ fn test_signals_sigstop_sigtstp_sigcont_sigtrap_sigsys_delivery(
             SYS_COUNT.fetch_add(1, Ordering::SeqCst);
         }
         extern "C" fn on_cont(_sig: libc::c_int) {}
-
-        let mut failures = Vec::new();
 
         // 1. SIGTRAP and SIGSYS delivery to guest handlers.
         unsafe {
@@ -588,18 +543,8 @@ fn test_signals_sigstop_sigtstp_sigcont_sigtrap_sigsys_delivery(
             libc::raise(libc::SIGTRAP);
             libc::raise(libc::SIGSYS);
         }
-        if TRAP_COUNT.load(Ordering::SeqCst) != 1 {
-            failures.push(format!(
-                "SIGTRAP handler was not invoked (count={})",
-                TRAP_COUNT.load(Ordering::SeqCst)
-            ));
-        }
-        if SYS_COUNT.load(Ordering::SeqCst) != 1 {
-            failures.push(format!(
-                "SIGSYS handler was not invoked (count={})",
-                SYS_COUNT.load(Ordering::SeqCst)
-            ));
-        }
+        p.expect_eq("SIGTRAP count", TRAP_COUNT.load(Ordering::SeqCst), 1);
+        p.expect_eq("SIGSYS count", SYS_COUNT.load(Ordering::SeqCst), 1);
 
         // 2. SIGSTOP + SIGCONT and SIGTSTP + SIGCONT on a forked child.
         let mut ready_pipe = [0i32; 2];
@@ -684,7 +629,7 @@ fn test_signals_sigstop_sigtstp_sigcont_sigtrap_sigsys_delivery(
         std::thread::sleep(std::time::Duration::from_millis(20));
         unsafe { libc::kill(child, libc::SIGSTOP) };
         if let Err(e) = wait_stopped(child, libc::SIGSTOP) {
-            failures.push(format!("external SIGSTOP: {e}"));
+            p.fail(format!("external SIGSTOP: {e}"));
             unsafe {
                 libc::kill(child, libc::SIGKILL);
                 libc::waitpid(child, std::ptr::null_mut(), 0);
@@ -694,24 +639,24 @@ fn test_signals_sigstop_sigtstp_sigcont_sigtrap_sigsys_delivery(
             unsafe { libc::kill(child, libc::SIGCONT) };
             let mut b1 = 0u8;
             let n1 = unsafe { libc::read(ack_pipe[0], (&mut b1 as *mut u8).cast(), 1) };
-            if n1 != 1 || b1 != b'1' {
-                failures.push(format!(
-                    "after SIGSTOP+SIGCONT expected b'1', got n={n1}, b={b1}"
-                ));
-            }
+            p.check(
+                "after SIGSTOP+SIGCONT",
+                n1 == 1 && b1 == b'1',
+                format!("expected b'1', got n={n1}, b={b1}"),
+            );
 
             if let Err(e) = wait_stopped(child, libc::SIGTSTP) {
-                failures.push(format!("SIGTSTP group-stop: {e}"));
+                p.fail(format!("SIGTSTP group-stop: {e}"));
                 unsafe { libc::kill(child, libc::SIGKILL) };
             } else {
                 unsafe { libc::kill(child, libc::SIGCONT) };
                 let mut b2 = 0u8;
                 let n2 = unsafe { libc::read(ack_pipe[0], (&mut b2 as *mut u8).cast(), 1) };
-                if n2 != 1 || b2 != b'2' {
-                    failures.push(format!(
-                        "after SIGTSTP+SIGCONT expected b'2', got n={n2}, b={b2}"
-                    ));
-                }
+                p.check(
+                    "after SIGTSTP+SIGCONT",
+                    n2 == 1 && b2 == b'2',
+                    format!("expected b'2', got n={n2}, b={b2}"),
+                );
             }
             let mut st = 0i32;
             unsafe {
@@ -719,13 +664,7 @@ fn test_signals_sigstop_sigtstp_sigcont_sigtrap_sigsys_delivery(
                 libc::close(ack_pipe[0]);
             }
         }
-
-        if !failures.is_empty() {
-            return Err(failures.join("\n"));
-        }
-        Ok(())
-    });
-    let _: () = probe(())?;
+    })?;
     Ok(())
 }
 
@@ -741,14 +680,10 @@ fn test_worker_thread_exit_preserves_main_thread_readdir_session(
         }
         Ok(())
     });
-    let mirage = gauntlet.mirage();
-    let probe = register_guest_entrypoint!(&mirage, |_unused: ()| -> GuestResult<(), String> {
+    gauntlet_probe!(&gauntlet, |p| {
         let dir_fd = unsafe { libc::open(c"/work".as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY) };
         if dir_fd < 0 {
-            return Err(format!(
-                "open(/work) failed: {}",
-                io::Error::last_os_error()
-            ));
+            return Err(format!("open(/work) failed: {}", p.last_errno()));
         }
 
         let mut seen = Vec::new();
@@ -800,15 +735,11 @@ fn test_worker_thread_exit_preserves_main_thread_readdir_session(
         unsafe { libc::close(dir_fd) };
 
         let unique: std::collections::HashSet<&str> = seen.iter().map(String::as_str).collect();
-        if seen.len() != 42 || unique.len() != 42 {
-            return Err(format!(
-                "expected 42 unique entries (., .., 40 files), got total={} unique={}",
-                seen.len(),
-                unique.len()
-            ));
-        }
-        Ok(())
-    });
-    let _: () = probe(())?;
+        p.check(
+            "expected 42 unique entries (., .., 40 files)",
+            seen.len() == 42 && unique.len() == 42,
+            format!("got total={} unique={}", seen.len(), unique.len()),
+        );
+    })?;
     Ok(())
 }

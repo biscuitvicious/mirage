@@ -1,6 +1,5 @@
 use std::{
     fs::{self, File},
-    io,
     os::unix::{net::UnixStream, prelude::*},
     thread,
     time::Duration,
@@ -1468,182 +1467,138 @@ fn test_guest_closure_inherited_socket_writeback(#[case] gauntlet: Gauntlet) -> 
 fn test_guest_buffer_efault_returns_errno_without_killing_guest(
     #[case] gauntlet: Gauntlet,
 ) -> Result<()> {
-    let gauntlet = gauntlet.with_tmp_bind_mount("/virtual/sub", AccessMode::ReadOnly, |host| {
-        fs::write(host.join("hello.txt"), "hi")?;
-        Ok(())
-    });
-    let mirage = gauntlet.mirage().uid(0).gid(0);
-    let probe = register_guest_entrypoint!(&mirage, |_unused: ()| -> GuestResult<(), String> {
-        let expect_efault = |name: &str, rc: libc::c_long| -> std::result::Result<(), String> {
-            let errno = io::Error::last_os_error().raw_os_error().unwrap_or(0);
-            if rc != -1 || errno != libc::EFAULT {
-                return Err(format!(
-                    "{name}: expected (-1, EFAULT={}), got ({rc}, {errno})",
-                    libc::EFAULT
-                ));
-            }
-            Ok(())
-        };
+    let gauntlet = gauntlet
+        .with_mount(
+            MountSpec::bind("/virtual/sub")
+                .ro()
+                .tree(FsTree::new().file("hello.txt", "hi")),
+        )
+        .with_uid(0)
+        .with_gid(0);
+    gauntlet_probe!(&gauntlet, |p| {
+        let guard = p.guard_page();
+        let bad_ptr = guard.ptr();
 
-        let bad_ptr = unsafe {
-            libc::mmap(
-                std::ptr::null_mut(),
-                4096,
-                libc::PROT_NONE,
-                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
-                -1,
-                0,
+        // 1. getdents64 with bad buffer returns EFAULT and leaves offset intact.
+        let fd = unsafe {
+            libc::open(
+                c"/virtual/sub".as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
             )
         };
-        if bad_ptr == libc::MAP_FAILED {
-            return Err(format!("mmap failed: {}", io::Error::last_os_error()));
+        if fd < 0 {
+            return Err(format!("open failed: {}", p.last_errno()));
+        }
+        p.expect_efault("getdents64", || unsafe {
+            libc::syscall(libc::SYS_getdents64, fd, bad_ptr, 1024usize)
+        });
+
+        let entries = p.read_dir_entries_fd(fd);
+        unsafe { libc::close(fd) };
+        match entries {
+            Ok(names) => p.check(
+                "getdents64 follow-up contains hello.txt",
+                names.iter().any(|n| n == "hello.txt"),
+                format!("got {names:?}"),
+            ),
+            Err(e) => p.fail(format!("getdents64 follow-up failed: {e}")),
         }
 
-        let res = (|| -> std::result::Result<(), String> {
-            // 1. getdents64 with bad buffer returns EFAULT and leaves offset intact.
-            let fd = unsafe {
-                libc::open(
-                    c"/virtual/sub".as_ptr(),
-                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
-                )
-            };
-            if fd < 0 {
-                return Err(format!("open failed: {}", io::Error::last_os_error()));
-            }
-            let rc = unsafe { libc::syscall(libc::SYS_getdents64, fd, bad_ptr, 1024usize) };
-            expect_efault("getdents64", rc)?;
+        // 2. statx on virtual ancestor dir with bad buffer (raw syscall so musl's fstatat
+        //    wrapper doesn't SIGSEGV copying into bad_ptr).
+        p.expect_efault("statx(/virtual)", || unsafe {
+            libc::syscall(
+                libc::SYS_statx,
+                libc::AT_FDCWD,
+                c"/virtual".as_ptr(),
+                0i32,
+                0x07FFu32,
+                bad_ptr,
+            )
+        });
 
-            let mut dir_buf = [0u8; 1024];
-            let n = unsafe {
-                libc::syscall(
-                    libc::SYS_getdents64,
-                    fd,
-                    dir_buf.as_mut_ptr(),
-                    dir_buf.len(),
-                )
-            };
-            unsafe { libc::close(fd) };
-            if n <= 0 {
-                return Err(format!(
-                    "getdents64 follow-up failed: {n} ({})",
-                    io::Error::last_os_error()
-                ));
-            }
-            if !dir_buf[..n as usize]
-                .windows(b"hello.txt".len())
-                .any(|w| w == b"hello.txt")
-            {
-                return Err("getdents64 follow-up missing hello.txt".into());
-            }
+        // 3. getresuid / getresgid with bad output pointer.
+        let mut a: u32 = 0;
+        let mut b: u32 = 0;
+        p.expect_efault("getresuid", || unsafe {
+            libc::syscall(libc::SYS_getresuid, &mut a, &mut b, bad_ptr)
+        });
+        p.expect_efault("getresgid", || unsafe {
+            libc::syscall(libc::SYS_getresgid, &mut a, &mut b, bad_ptr)
+        });
 
-            // 2. statx on virtual ancestor dir with bad buffer (raw syscall so musl's fstatat
-            //    wrapper doesn't SIGSEGV copying into bad_ptr).
-            let rc = unsafe {
-                libc::syscall(
-                    libc::SYS_statx,
-                    libc::AT_FDCWD,
-                    c"/virtual".as_ptr(),
-                    0i32,
-                    0x07FFu32,
-                    bad_ptr,
-                )
-            };
-            expect_efault("statx(/virtual)", rc)?;
+        // 4. prlimit64 (bad new_limit, bad old_limit) preserves existing limit.
+        let mut initial = [0u64; 2];
+        let rc = unsafe {
+            libc::syscall(
+                libc::SYS_prlimit64,
+                0i32,
+                libc::RLIMIT_NOFILE,
+                std::ptr::null::<u64>(),
+                initial.as_mut_ptr(),
+            )
+        };
+        if rc != 0 {
+            return Err(format!("prlimit64 get failed: {}", p.last_errno()));
+        }
+        p.expect_efault("prlimit64(bad new)", || unsafe {
+            libc::syscall(
+                libc::SYS_prlimit64,
+                0i32,
+                libc::RLIMIT_NOFILE,
+                bad_ptr,
+                std::ptr::null_mut::<u64>(),
+            )
+        });
+        let new_lim = [initial[0].saturating_sub(1), initial[1]];
+        p.expect_efault("prlimit64(bad old)", || unsafe {
+            libc::syscall(
+                libc::SYS_prlimit64,
+                0i32,
+                libc::RLIMIT_NOFILE,
+                new_lim.as_ptr(),
+                bad_ptr,
+            )
+        });
+        let mut after = [0u64; 2];
+        let rc = unsafe {
+            libc::syscall(
+                libc::SYS_prlimit64,
+                0i32,
+                libc::RLIMIT_NOFILE,
+                std::ptr::null::<u64>(),
+                after.as_mut_ptr(),
+            )
+        };
+        p.check(
+            "prlimit64 unchanged after EFAULT",
+            rc == 0 && after == initial,
+            format!("initial={initial:?}, after={after:?}, rc={rc}"),
+        );
 
-            // 3. getresuid / getresgid with bad output pointer.
-            let mut a: u32 = 0;
-            let mut b: u32 = 0;
-            let rc = unsafe { libc::syscall(libc::SYS_getresuid, &mut a, &mut b, bad_ptr) };
-            expect_efault("getresuid", rc)?;
-            let rc = unsafe { libc::syscall(libc::SYS_getresgid, &mut a, &mut b, bad_ptr) };
-            expect_efault("getresgid", rc)?;
+        #[cfg(target_arch = "x86_64")]
+        {
+            p.expect_efault("getrlimit", || unsafe {
+                libc::syscall(libc::SYS_getrlimit, libc::RLIMIT_NOFILE, bad_ptr)
+            });
+            p.expect_efault("setrlimit", || unsafe {
+                libc::syscall(libc::SYS_setrlimit, libc::RLIMIT_NOFILE, bad_ptr)
+            });
+        }
 
-            // 4. prlimit64 (bad new_limit, bad old_limit) preserves existing limit.
-            let mut initial = [0u64; 2];
-            let rc = unsafe {
-                libc::syscall(
-                    libc::SYS_prlimit64,
-                    0i32,
-                    libc::RLIMIT_NOFILE,
-                    std::ptr::null::<u64>(),
-                    initial.as_mut_ptr(),
-                )
-            };
-            if rc != 0 {
-                return Err(format!(
-                    "prlimit64 get failed: {}",
-                    io::Error::last_os_error()
-                ));
-            }
-            let rc = unsafe {
-                libc::syscall(
-                    libc::SYS_prlimit64,
-                    0i32,
-                    libc::RLIMIT_NOFILE,
-                    bad_ptr,
-                    std::ptr::null_mut::<u64>(),
-                )
-            };
-            expect_efault("prlimit64(bad new)", rc)?;
-            let new_lim = [initial[0].saturating_sub(1), initial[1]];
-            let rc = unsafe {
-                libc::syscall(
-                    libc::SYS_prlimit64,
-                    0i32,
-                    libc::RLIMIT_NOFILE,
-                    new_lim.as_ptr(),
-                    bad_ptr,
-                )
-            };
-            expect_efault("prlimit64(bad old)", rc)?;
-            let mut after = [0u64; 2];
-            let rc = unsafe {
-                libc::syscall(
-                    libc::SYS_prlimit64,
-                    0i32,
-                    libc::RLIMIT_NOFILE,
-                    std::ptr::null::<u64>(),
-                    after.as_mut_ptr(),
-                )
-            };
-            if rc != 0 || after != initial {
-                return Err(format!(
-                    "prlimit64 mutated state on EFAULT: initial={initial:?}, after={after:?}, rc={rc}"
-                ));
-            }
-
-            #[cfg(target_arch = "x86_64")]
-            {
-                let rc =
-                    unsafe { libc::syscall(libc::SYS_getrlimit, libc::RLIMIT_NOFILE, bad_ptr) };
-                expect_efault("getrlimit", rc)?;
-                let rc =
-                    unsafe { libc::syscall(libc::SYS_setrlimit, libc::RLIMIT_NOFILE, bad_ptr) };
-                expect_efault("setrlimit", rc)?;
-            }
-
-            // 5. setgroups / getgroups with bad pointers.
-            let rc = unsafe { libc::syscall(libc::SYS_setgroups, 1usize, bad_ptr) };
-            expect_efault("setgroups", rc)?;
-            let groups = [42u32];
-            let rc = unsafe { libc::syscall(libc::SYS_setgroups, 1usize, groups.as_ptr()) };
-            if rc != 0 {
-                return Err(format!(
-                    "setgroups valid failed: {}",
-                    io::Error::last_os_error()
-                ));
-            }
-            let rc = unsafe { libc::syscall(libc::SYS_getgroups, 1usize, bad_ptr) };
-            expect_efault("getgroups", rc)?;
-
-            Ok(())
-        })();
-
-        unsafe { libc::munmap(bad_ptr, 4096) };
-        res?;
-        Ok(())
-    });
-    let _: () = probe(())?;
+        // 5. setgroups / getgroups with bad pointers.
+        p.expect_efault("setgroups", || unsafe {
+            libc::syscall(libc::SYS_setgroups, 1usize, bad_ptr)
+        });
+        let groups = [42u32];
+        let rc = unsafe { libc::syscall(libc::SYS_setgroups, 1usize, groups.as_ptr()) };
+        if rc != 0 {
+            return Err(format!("setgroups valid failed: {}", p.last_errno()));
+        }
+        p.expect_efault("getgroups", || unsafe {
+            libc::syscall(libc::SYS_getgroups, 1usize, bad_ptr)
+        });
+    })?;
     Ok(())
 }
 
@@ -1655,60 +1610,20 @@ fn test_guest_buffer_efault_returns_errno_without_killing_guest(
 fn test_guest_efault_on_entry_syscalls_does_not_kill_guest(
     #[case] gauntlet: Gauntlet,
 ) -> Result<()> {
-    let ovl_tmp = tempfile::tempdir()?;
-    let ovl_lower = ovl_tmp.path().join("lo");
-    let ovl_upper = ovl_tmp.path().join("up");
-    fs::create_dir_all(ovl_lower.join("sub"))?;
-    fs::create_dir_all(&ovl_upper)?;
-    fs::write(ovl_lower.join("existing.txt"), "keep")?;
+    let gauntlet = gauntlet.with_mount(
+        MountSpec::overlay("/ef_ovl")
+            .lower(FsTree::new().empty_dir("sub").file("existing.txt", "keep"))
+            .upper_empty(),
+    );
+    let ovl_upper = gauntlet.overlay("/ef_ovl").upper("");
 
-    let mounts = vec![mirage::Mount::Overlay {
-        mount_point: std::path::PathBuf::from("/ef_ovl"),
-        layers: vec![
-            mirage::tracer::vfs::OverlayLayer::Lower {
-                path: ovl_lower.clone(),
-            },
-            mirage::tracer::vfs::OverlayLayer::Upper {
-                path: ovl_upper.clone(),
-            },
-        ],
-    }];
-    let gauntlet = gauntlet.with_extra_mounts(mounts);
-
-    let mirage = gauntlet.mirage();
-    let probe = register_guest_entrypoint!(&mirage, |_unused: ()| -> GuestResult<(), String> {
-        let last_err = || io::Error::last_os_error().raw_os_error().unwrap_or(0);
-        let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
-        let mapping = unsafe {
-            libc::mmap(
-                std::ptr::null_mut(),
-                page_size * 2,
-                libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
-                -1,
-                0,
-            )
-        };
-        if mapping == libc::MAP_FAILED {
-            return Err(format!("mmap failed: {}", last_err()));
-        }
-        let guard = unsafe { mapping.cast::<u8>().add(page_size) };
-        if unsafe { libc::mprotect(guard.cast(), page_size, libc::PROT_NONE) } != 0 {
-            return Err(format!("mprotect failed: {}", last_err()));
-        }
-
-        let mut failures = Vec::new();
-        let mut expect_errno = |label: &str, rc: libc::c_long, expected: i32| {
-            let err = last_err();
-            if rc != -1 || err != expected {
-                failures.push(format!(
-                    "{label}: expected (-1, {expected}), got ({rc}, {err})"
-                ));
-            }
-        };
+    gauntlet_probe!(&gauntlet, |p| {
+        use nix::errno::Errno;
+        let pages = p.rw_guard_pages();
+        let guard = pages.guard_ptr().cast::<u8>();
 
         // 1. openat with unmapped path pointer.
-        let rc = unsafe {
+        p.expect_efault("openat(bad_path)", || unsafe {
             libc::syscall(
                 libc::SYS_openat,
                 libc::AT_FDCWD,
@@ -1716,12 +1631,11 @@ fn test_guest_efault_on_entry_syscalls_does_not_kill_guest(
                 libc::O_RDONLY,
                 0u32,
             )
-        };
-        expect_errno("openat(bad_path)", rc, libc::EFAULT);
+        });
 
         // 2. openat2 with unmapped open_how pointer.
         let sys_openat2 = mirage::registry::generated::Sysnr::openat2.id() as libc::c_long;
-        let rc = unsafe {
+        p.expect_efault("openat2(bad_how)", || unsafe {
             libc::syscall(
                 sys_openat2,
                 libc::AT_FDCWD,
@@ -1729,56 +1643,52 @@ fn test_guest_efault_on_entry_syscalls_does_not_kill_guest(
                 guard,
                 24usize,
             )
-        };
-        expect_errno("openat2(bad_how)", rc, libc::EFAULT);
+        });
 
         // 3. chdir with unmapped path pointer.
-        let rc = unsafe { libc::syscall(libc::SYS_chdir, guard) };
-        expect_errno("chdir(bad_path)", rc, libc::EFAULT);
+        p.expect_efault("chdir(bad_path)", || unsafe {
+            libc::syscall(libc::SYS_chdir, guard)
+        });
 
         // 4. execve with unmapped path, unmapped argv, and unmapped envp.
-        let rc = unsafe {
+        p.expect_efault("execve(bad_path)", || unsafe {
             libc::syscall(
                 libc::SYS_execve,
                 guard,
                 std::ptr::null::<*const libc::c_char>(),
                 std::ptr::null::<*const libc::c_char>(),
             )
-        };
-        expect_errno("execve(bad_path)", rc, libc::EFAULT);
-
-        let rc = unsafe {
+        });
+        p.expect_efault("execve(bad_argv)", || unsafe {
             libc::syscall(
                 libc::SYS_execve,
                 c"/bin/true".as_ptr(),
                 guard,
                 std::ptr::null::<*const libc::c_char>(),
             )
-        };
-        expect_errno("execve(bad_argv)", rc, libc::EFAULT);
-
+        });
         let argv_ok: [*const libc::c_char; 2] = [c"/bin/true".as_ptr(), std::ptr::null()];
-        let rc = unsafe {
+        p.expect_efault("execve(bad_envp)", || unsafe {
             libc::syscall(
                 libc::SYS_execve,
                 c"/bin/true".as_ptr(),
                 argv_ok.as_ptr(),
                 guard,
             )
-        };
-        expect_errno("execve(bad_envp)", rc, libc::EFAULT);
+        });
 
         // 5. AF_UNIX bind/connect partial-read page-straddling tests and addrlen bounds.
         let sock = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0) };
         if sock < 0 {
-            return Err(format!("socket failed: {}", last_err()));
+            return Err(format!("socket failed: {}", p.last_errno()));
         }
 
         // Straddling 1 byte before PROT_NONE (previously panicked on family_bytes[1]).
         let one_before_guard = unsafe { guard.sub(1) };
         unsafe { *one_before_guard = (libc::AF_UNIX as u16).to_ne_bytes()[0] };
-        let rc = unsafe { libc::bind(sock, one_before_guard.cast(), 16) } as libc::c_long;
-        expect_errno("bind(1-byte straddling family)", rc, libc::EFAULT);
+        p.expect_efault("bind(1-byte straddling family)", || unsafe {
+            libc::bind(sock, one_before_guard.cast(), 16) as libc::c_long
+        });
 
         // Straddling inside sun_path (2-byte family + 4 bytes of path readable, rest PROT_NONE).
         let six_before_guard = unsafe { guard.sub(6) };
@@ -1788,72 +1698,51 @@ fn test_guest_efault_on_entry_syscalls_does_not_kill_guest(
             *six_before_guard.add(1) = fam[1];
             std::ptr::copy_nonoverlapping(b"/ef_".as_ptr(), six_before_guard.add(2), 4);
         }
-        let rc = unsafe { libc::bind(sock, six_before_guard.cast(), 20) } as libc::c_long;
-        expect_errno("bind(straddling sun_path)", rc, libc::EFAULT);
+        p.expect_efault("bind(straddling sun_path)", || unsafe {
+            libc::bind(sock, six_before_guard.cast(), 20) as libc::c_long
+        });
 
         // Negative addrlen and oversized addrlen (> sizeof(sockaddr_un) == 110) must be EINVAL.
         let mut big_addr = [0u8; 128];
         big_addr[0..2].copy_from_slice(&fam);
-        let p = b"/ef_ovl/oversize.sock";
-        big_addr[2..2 + p.len()].copy_from_slice(p);
-        let rc = unsafe {
+        let sock_p = b"/ef_ovl/oversize.sock";
+        big_addr[2..2 + sock_p.len()].copy_from_slice(sock_p);
+        p.expect_errno("bind(negative addrlen)", Errno::EINVAL, || unsafe {
             libc::syscall(
                 libc::SYS_bind,
                 sock,
                 big_addr.as_ptr(),
                 (-1i32) as libc::c_long,
             )
-        };
-        expect_errno("bind(negative addrlen)", rc, libc::EINVAL);
-
-        let rc =
-            unsafe { libc::syscall(libc::SYS_bind, sock, big_addr.as_ptr(), 115 as libc::c_long) };
-        expect_errno("bind(addrlen > 110)", rc, libc::EINVAL);
+        });
+        p.expect_errno("bind(addrlen > 110)", Errno::EINVAL, || unsafe {
+            libc::syscall(libc::SYS_bind, sock, big_addr.as_ptr(), 115 as libc::c_long)
+        });
 
         // bind on non-socket FD must fail with ENOTSOCK and NOT create upper/sub.
-        let mut sub_addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
-        sub_addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
-        let sub_path = b"/ef_ovl/sub/nosock.sock";
-        for (i, &b) in sub_path.iter().enumerate() {
-            sub_addr.sun_path[i] = b as libc::c_char;
-        }
-        let sub_len = (2 + sub_path.len() + 1) as libc::socklen_t;
+        let (sub_addr, sub_len) = p.make_unix_addr(b"/ef_ovl/sub/nosock.sock");
         let reg_fd = unsafe { libc::open(c"/ef_ovl/existing.txt".as_ptr(), libc::O_RDONLY) };
         if reg_fd >= 0 {
-            let rc = unsafe {
+            p.expect_errno("bind(non-socket fd)", Errno::ENOTSOCK, || unsafe {
                 libc::bind(
                     reg_fd,
                     (&sub_addr as *const libc::sockaddr_un).cast(),
                     sub_len,
-                )
-            } as libc::c_long;
-            expect_errno("bind(non-socket fd)", rc, libc::ENOTSOCK);
+                ) as libc::c_long
+            });
             unsafe { libc::close(reg_fd) };
         }
 
         // bind on already-existing lower file must fail with EADDRINUSE and NOT copy it up.
-        let mut ex_addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
-        ex_addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
-        let ex_path = b"/ef_ovl/existing.txt";
-        for (i, &b) in ex_path.iter().enumerate() {
-            ex_addr.sun_path[i] = b as libc::c_char;
-        }
-        let ex_len = (2 + ex_path.len() + 1) as libc::socklen_t;
-        let rc = unsafe { libc::bind(sock, (&ex_addr as *const libc::sockaddr_un).cast(), ex_len) }
-            as libc::c_long;
-        expect_errno("bind(existing lower file)", rc, libc::EADDRINUSE);
+        let (ex_addr, ex_len) = p.make_unix_addr(b"/ef_ovl/existing.txt");
+        p.expect_errno("bind(existing lower file)", Errno::EADDRINUSE, || unsafe {
+            libc::bind(sock, (&ex_addr as *const libc::sockaddr_un).cast(), ex_len) as libc::c_long
+        });
 
         unsafe {
             libc::close(sock);
-            libc::munmap(mapping, page_size * 2);
         }
-
-        if !failures.is_empty() {
-            return Err(failures.join("\n"));
-        }
-        Ok(())
-    });
-    let _: () = probe(())?;
+    })?;
 
     assert!(
         !ovl_upper.join("sub").exists(),

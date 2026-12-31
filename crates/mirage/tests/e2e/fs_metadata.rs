@@ -5,7 +5,7 @@ use std::{
     os::unix::{fs::symlink, prelude::*},
 };
 
-use crate::{GAUNTLET_ENV, find_unused_fd, gauntlet_lib_test, gauntlet_test};
+use crate::{GAUNTLET_ENV, gauntlet_lib_test, gauntlet_test};
 use gauntlet::{Result, *};
 use mirage::{AccessMode, GuestResult, register_guest_entrypoint};
 use nix::{
@@ -1354,7 +1354,7 @@ fn test_xattr_virtualization_cow_ro_symlinks_and_synthetic_fds(
                 (0, 0),
             );
 
-            let synth_xattr_fd = find_unused_fd(200);
+            let synth_xattr_fd = gauntlet::probe::find_unused_fd(200);
             let synth_raw = unsafe {
                 libc::open(
                     virt.as_ptr(),
@@ -1541,7 +1541,7 @@ fn test_fstatfs_synthetic_fd_and_statfs_virtual_ancestor(#[case] gauntlet: Gaunt
         }
 
         // 3 & 4. fstatfs on synthetic FD (use high slot to avoid guest closure's result memfd).
-        let synth_statfs_fd = find_unused_fd(200);
+        let synth_statfs_fd = gauntlet::probe::find_unused_fd(200);
         let synth_raw = unsafe {
             libc::open(
                 virt.as_ptr(),

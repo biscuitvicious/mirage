@@ -1,5 +1,3 @@
-use std::io;
-
 use gauntlet::*;
 use rstest_reuse::template;
 
@@ -33,18 +31,6 @@ pub(crate) fn block_on<F: std::future::Future>(f: F) -> F::Output {
         Poll::Ready(v) => v,
         Poll::Pending => panic!("the hypervisor future must complete in a single poll"),
     }
-}
-
-/// Returns the lowest FD `>= start` that is not currently open in the kernel,
-/// preventing synthetic-FD test slots from colliding with inherited FDs such
-/// as the in-guest closure's result memfd under parallel test execution.
-pub(crate) fn find_unused_fd(start: i32) -> i32 {
-    (start..)
-        .find(|&fd| {
-            let rc = unsafe { libc::fcntl(fd, libc::F_GETFD) };
-            rc == -1 && io::Error::last_os_error().raw_os_error() == Some(libc::EBADF)
-        })
-        .expect("should find an unused fd")
 }
 
 #[path = "e2e/bench.rs"]
