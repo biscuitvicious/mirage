@@ -53,9 +53,9 @@ fn test_something(#[case] gauntlet: Gauntlet) -> Result<()> {
 }
 ```
 
-Generates **9 variants** (host): `host_passthru`, `host_bind`, `host_overlay` × `binary`/`lib` backends, plus `alpine_bind_lib` (Alpine minirootfs bind, library backend) and the two seccomp-off `host_overlay_bpf_off` (binary) / `host_overlay_bpf_off_lib` (library) cases. On-device (`remote_exec = "adb"`): 7 alpine-only cases (bind/overlay × bpf on/off binary + `alpine_bind_lib`, `alpine_overlay_lib`, `alpine_overlay_bpf_off_lib`). `alpine_test` (3, incl. the seccomp-off `alpine_overlay_bpf_off` variant) is used by `e2e_real_world.rs`.
+Generates **9 variants** (host): `host_passthru`, `host_bind`, `host_overlay` × `binary`/`lib` backends, plus `alpine_bind_lib` (Alpine minirootfs bind, library backend) and the two seccomp-off `host_overlay_bpf_off` (binary) / `host_overlay_bpf_off_lib` (library) cases. On-device (`remote_exec = "adb"`): 7 alpine-only cases (bind/overlay × bpf on/off binary + `alpine_bind_lib`, `alpine_overlay_lib`, `alpine_overlay_bpf_off_lib`). `alpine_test` (3, incl. the seccomp-off `alpine_overlay_bpf_off` variant) is used by `tests/e2e/real_world.rs`.
 
-**`gauntlet_test` is the single default matrix** — the mount/VFS suites and the process-API suite (`crates/mirage/tests/e2e_process.rs`) both ride it. The process-API tests skip the binary-backend cases (`if !gauntlet.is_library() { return Ok(()); }` — see `Gauntlet::is_library()`): the embedder API (`Command::start()` — live `mirage::Child` — and `Command::output()`) only exists in-process; the binary backend keeps full coverage through the report-terminator suites.
+**`gauntlet_test` is the single default matrix** — the mount/VFS suites and the process-API suite (`crates/mirage/tests/e2e/process.rs`) both ride it. The process-API tests skip the binary-backend cases (`if !gauntlet.is_library() { return Ok(()); }` — see `Gauntlet::is_library()`): the embedder API (`Command::start()` — live `mirage::Child` — and `Command::output()`) only exists in-process; the binary backend keeps full coverage through the report-terminator suites.
 
 The library backend runs `Mirage::run` **in-process** in the test thread — possible because the Phase 3 `posix_spawn` + `.init_array` trampoline eliminated `fork()`, so embedding from a multithreaded process is safe (no `std::env` locks to trip). stdio is wired by passing raw pipe write FDs via the `stdin_fd`/`stdout_fd`/`stderr_fd` builder methods, which `posix_spawn_file_actions` redirect in the child only.
 
@@ -73,7 +73,7 @@ No implicit string-to-args conversion.
 
 ```bash
 # Gauntlet is a workspace member — built automatically
-cargo test --workspace --test e2e_gauntlet
+cargo test --workspace --test e2e
 
 # Single test
 cargo test test_cow_workflow -- --nocapture

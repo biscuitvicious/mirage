@@ -26,9 +26,9 @@ fall back to clippy-only with an install tip).
 | `--fix` | With `--no-clippy`, run `cargo fix` instead of `cargo check` |
 | `--no-build` / `--no-test` | Skip build + test phases (with `--pre-commit`, cross-targets are clippy-only) |
 | `--unit-only` | Run unit tests only (`--lib --bins`), skipping integration tests |
-| `--gauntlet` | Run unit tests + `e2e_gauntlet` on the primary target |
+| `--gauntlet` | Run unit tests + `e2e` on the primary target |
 | `--integration-test` | Accepted for compatibility (host integration tests run by default) |
-| `--benchmark-test` | Run ignored benchmarks (`e2e_bench`) |
+| `--benchmark-test` | Run ignored benchmarks (`e2e::bench`) |
 | `--target <triple>` | Explicitly pass `--target <triple>` and verify only that target (also `TARGET` / `MIRAGE_TARGET`) |
 | `--jobs <n\|auto\|all>` | Override `CARGO_BUILD_JOBS` (default: `auto` = 3/4 cores; also `MIRAGE_JOBS`) |
 
@@ -41,7 +41,7 @@ fall back to clippy-only with an install tip).
 # Unit tests only (tight edit loop)
 ./scripts/check.sh --unit-only
 
-# Host unit tests + e2e_gauntlet
+# Host unit tests + e2e
 ./scripts/check.sh --gauntlet
 
 # Thorough pass before commit (+ probed cross-targets & Android e2e)
@@ -57,13 +57,13 @@ fall back to clippy-only with an install tip).
 cargo test --workspace --lib --bins
 
 # E2E tests (x86_64 only — ptrace fails under QEMU)
-cargo test --test e2e_gauntlet
+cargo test --test e2e
 
 # Single test
 cargo test test_cow_workflow -- --nocapture
 
 # Benchmarks
-cargo test --workspace --test e2e_bench -- --ignored
+cargo test --workspace --test e2e -- bench:: --ignored
 ```
 
 ### CI
@@ -94,21 +94,21 @@ skips gracefully (exit 0) when `adb` is missing or no device matches.
 ```bash
 # All apk_add_package tests (single device)
 MIRAGE_REMOTE_HOST=<adb-host> MIRAGE_DEVICE_SERIAL=192.0.2.1:5555 \
-  cargo test --test e2e_real_world apk_add_package \
+  cargo test --test e2e real_world::test_apk_add_package \
   --target aarch64-linux-android -- --ignored
 
 # Full dual-arch suite against every connected device
 scripts/android-test-all.sh
 
 # Local emulator only (both x86_64 AVDs, in parallel)
-cargo test --test e2e_gauntlet --target x86_64-linux-android
+cargo test --test e2e --target x86_64-linux-android
 
 # Single case with debug logging
 # (large logs: ~250MB for apk_add_package)
 MIRAGE_REMOTE_HOST=<adb-host> MIRAGE_DEVICE_SERIAL=192.0.2.1:5555 \
   RUST_LOG=debug GAUNTLET_TIMEOUT_SECONDS=300 KEEP_GAUNTLET_TMP=1 \
-  cargo test --test e2e_real_world \
-    "test_apk_add_package::case_2_alpine_overlay_bpf_on" \
+  cargo test --test e2e \
+    "real_world::test_apk_add_package::case_2_alpine_overlay_bpf_on" \
   --target aarch64-linux-android -- --ignored
 ```
 

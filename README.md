@@ -160,13 +160,20 @@ crates/mirage/
     arch/              x86_64 and aarch64 register layouts
 
   tests/
-    e2e_gauntlet.rs    CoW, whiteout, rename, mount semantics
-    e2e_process.rs     Process API, IPC, pipelines, async hypervisor, in-guest closures
-    e2e_vfs.rs         VFS edge cases and integration tests
-    e2e_stress.rs      Deep nesting, batch operations
-    e2e_threading.rs   Multi-threaded fork/clone
-    e2e_real_world.rs  Real-world scenario tests
-    e2e_bench.rs       Benchmarks (ignored by default)
+    e2e.rs             Single integration test root (shared helpers, rstest templates)
+    e2e/
+      bench.rs         Benchmarks (ignored by default)
+      bootstrap.rs     Shell/execve/shebang, root-jail, inherited-fd, scratch growth
+      fds_and_ipc.rs   close_range, dup2/dup3, synthetic FDs, AF_UNIX, SCM_RIGHTS
+      fs_metadata.rs   stat/statx/statfs, xattr, chmod/chown/utimens/truncate/link/mknod/fallocate
+      fs_paths.rs      open/openat2/O_TMPFILE, readdir/lseek/getdents, symlinks, chdir/getcwd
+      identity.rs      UID/GID, UTS/hostname, /proc/sys/kernel/*, rlimits, seccomp bypass
+      mounts.rs        Identity, bind, file bind, empty/absent/shadow/scratch/proc, rootfs
+      overlay.rs       CoW, whiteout, opaque dirs, snapshots, NAME_MAX, rename, :absent layers
+      process.rs       Process API, Stdio, pipelines, start_many, async, closures, EFAULT
+      real_world.rs    Real-world Alpine scenario tests
+      stress.rs        Deep nesting, batch operations, concurrency stress
+      threading.rs     Multi-threaded fork/clone/clone3/execve/signals
 
 crates/linux/          Low-level Linux, ptrace, syscall registry, and signal utilities
 crates/util/           Shared formatting, filesystem, and memory utilities
@@ -392,7 +399,7 @@ See subdirectory `AGENTS.md` files for module-specific deep dives.
 1. **Rule** — Add `AutoResolvePath` or `AutoResolveFd` entry in `src/tracer/handle/auto_resolve.rs` if the syscall takes path/FD arguments.
 2. **Handler** — Add free function in `src/tracer/handle/` (takes `&mut TracedThread`).
 3. **Dispatch** — Add arm in `src/tracer/handle.rs` match expression.
-4. **Tests** — Add E2E test in `tests/e2e_gauntlet.rs` using the Gauntlet harness.
+4. **Tests** — Add E2E test in `crates/mirage/tests/e2e/<category>.rs` using the Gauntlet harness.
 
 ### Code Style
 

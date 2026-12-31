@@ -1,0 +1,2149 @@
+use std::{
+    fs::{self, File},
+    io,
+    os::unix::{net::UnixStream, prelude::*},
+    thread,
+    time::Duration,
+};
+
+use crate::{GAUNTLET_ENV, block_on, case_mirage, gauntlet_test};
+use gauntlet::{Result, *};
+use mirage::{AccessMode, GuestError, GuestResult, LineEvent, Stdio, register_guest_entrypoint};
+use rstest::rstest;
+use rstest_reuse::apply;
+
+fn test_pipe() -> (i32, i32) {
+    let mut fds = [0; 2];
+    assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0, "pipe(2) failed");
+    (fds[0], fds[1])
+}
+
+/// Spawn a thread that drains `read_end` until EOF and hands the bytes back
+/// through the returned channel. Closing `read_end` unblocks a stuck reader.
+fn drain_pipe(read_end: i32) -> std::sync::mpsc::Receiver<Vec<u8>> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let mut buf = [0u8; 256];
+        loop {
+            let n =
+                unsafe { libc::read(read_end, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
+            if n <= 0 {
+                break;
+            }
+            bytes.extend_from_slice(&buf[..n as usize]);
+        }
+        unsafe { libc::close(read_end) };
+        let _ = tx.send(bytes);
+    });
+    rx
+}
+
+/// A `Piped` stdout whose parent end is (correctly) held open must NOT SIGPIPE
+/// the guest — a closed parent end would kill it (shell → 141).
+#[apply(gauntlet_test)]
+fn test_stdio_piped_stdout_kept_open(#[case] gauntlet: Gauntlet) -> Result<()> {
+    if !gauntlet.is_library() {
+        return Ok(());
+    }
+    let status = gauntlet
+        .runner()
+        .sh_ref("printf 'hello stdout' && exit 7")
+        .start()? // stdout/stderr are Piped by default
+        .wait()?;
+    assert_eq!(
+        status.code(),
+        Some(7),
+        "guest must exit 7, not die of SIGPIPE (code={:?}, signal={:?})",
+        status.code(),
+        status.signal()
+    );
+    Ok(())
+}
+
+/// Same for a `Piped` stderr.
+#[apply(gauntlet_test)]
+fn test_stdio_piped_stderr_kept_open(#[case] gauntlet: Gauntlet) -> Result<()> {
+    if !gauntlet.is_library() {
+        return Ok(());
+    }
+    let status = gauntlet
+        .runner()
+        .sh_ref("echo 'hello stderr' >&2 && exit 6")
+        .start()?
+        .wait()?;
+    assert_eq!(
+        status.code(),
+        Some(6),
+        "guest must exit 6, not die of SIGPIPE (code={:?}, signal={:?})",
+        status.code(),
+        status.signal()
+    );
+    Ok(())
+}
+
+/// A `Piped` stdin must not matter to a guest that never reads it (the parent
+/// end is held open by the Child for the whole run).
+#[apply(gauntlet_test)]
+fn test_stdio_piped_stdin_held_open(#[case] gauntlet: Gauntlet) -> Result<()> {
+    if !gauntlet.is_library() {
+        return Ok(());
+    }
+    let status = gauntlet
+        .runner()
+        .sh_ref("exit 0")
+        .stdin(Stdio::piped())
+        .start()?
+        .wait()?;
+    assert_eq!(status.code(), Some(0));
+    Ok(())
+}
+
+/// `cat` of a bound file over a piped stdout: byte-level read-back through the
+/// VFS (bind mount) plus the exit status.
+#[apply(gauntlet_test)]
+fn test_stdio_piped_stdout_cat_bound_file(#[case] gauntlet: Gauntlet) -> Result<()> {
+    if !gauntlet.is_library() {
+        return Ok(());
+    }
+    let gauntlet = gauntlet.with_tmp_bind_mount("/work", AccessMode::ReadOnly, |host| {
+        fs::write(host.join("data.txt"), "payload line\n")?;
+        Ok(())
+    });
+    let out = gauntlet.runner().sh_ref("cat /work/data.txt").output()?;
+    assert_eq!(out.stdout, b"payload line\n");
+    assert_eq!(out.status.code(), Some(0));
+    Ok(())
+}
+
+/// A `Null` stream must never deadlock, even when the guest writes more than a
+/// pipe buffer (128KB > 64KB) — mis-wiring `Null` as a pipe with no reader
+/// would block the guest forever.
+#[apply(gauntlet_test)]
+fn test_stdio_null_swallows_large_output(#[case] gauntlet: Gauntlet) -> Result<()> {
+    if !gauntlet.is_library() {
+        return Ok(());
+    }
+    let status = gauntlet
+        .runner()
+        .sh_ref("dd if=/dev/zero bs=4096 count=32 2>/dev/null")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .start()?
+        .wait()?;
+    assert_eq!(status.code(), Some(0));
+    Ok(())
+}
+
+/// A `Null` stderr must not disturb the exit code.
+#[apply(gauntlet_test)]
+fn test_stdio_null_stderr_keeps_exit_code(#[case] gauntlet: Gauntlet) -> Result<()> {
+    if !gauntlet.is_library() {
+        return Ok(());
+    }
+    let status = gauntlet
+        .runner()
+        .sh_ref("echo to-stderr >&2 && exit 3")
+        .stderr(Stdio::null())
+        .start()?
+        .wait()?;
+    assert_eq!(status.code(), Some(3));
+    Ok(())
+}
+
+/// `quiet()` is the all-`Null` sugar and must not disturb the exit code.
+#[apply(gauntlet_test)]
+fn test_stdio_quiet_is_all_null(#[case] gauntlet: Gauntlet) -> Result<()> {
+    if !gauntlet.is_library() {
+        return Ok(());
+    }
+    let status = gauntlet
+        .runner()
+        .sh_ref("echo loud >&2; echo also-loud; exit 4")
+        .quiet()
+        .start()?
+        .wait()?;
+    assert_eq!(status.code(), Some(4));
+    Ok(())
+}
+
+/// A `Null` stdin must present immediate EOF to the guest, not a blocking pipe.
+#[apply(gauntlet_test)]
+fn test_stdio_null_stdin_reads_eof(#[case] gauntlet: Gauntlet) -> Result<()> {
+    if !gauntlet.is_library() {
+        return Ok(());
+    }
+    let status = gauntlet
+        .runner()
+        .sh_ref("if read line; then exit 1; else exit 0; fi")
+        .stdin(Stdio::null())
+        .start()?
+        .wait()?;
+    assert_eq!(status.code(), Some(0));
+    Ok(())
+}
+
+/// All three streams `Piped` at once: three pipes are created, held open for
+/// the guest's lifetime, and closed cleanly when the run finishes.
+#[apply(gauntlet_test)]
+fn test_stdio_all_piped_together(#[case] gauntlet: Gauntlet) -> Result<()> {
+    if !gauntlet.is_library() {
+        return Ok(());
+    }
+    let status = gauntlet
+        .runner()
+        .sh_ref("echo out; echo err >&2; exit 5")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .start()?
+        .wait()?;
+    assert_eq!(
+        status.code(),
+        Some(5),
+        "guest writing both piped streams must not SIGPIPE"
+    );
+    Ok(())
+}
+
+/// Byte-level capture of a guest's stdout through the FD-override path: the
+/// test owns the pipe, passes its write end via `stdout_fd`, and a thread
+/// drains the read end while the guest runs.
+#[apply(gauntlet_test)]
+fn test_stdio_fd_override_stdout_bytes(#[case] gauntlet: Gauntlet) -> Result<()> {
+    if !gauntlet.is_library() {
+        return Ok(());
+    }
+    let (read_end, write_end) = test_pipe();
+    let rx = drain_pipe(read_end);
+    let child = gauntlet
+        .runner()
+        .sh_ref("printf 'exact stdout payload\\n'")
+        .stdout_fd(write_end)
+        .start()?;
+    let status = child.wait()?;
+    assert_eq!(status.code(), Some(0));
+    let bytes = rx.recv().unwrap();
+    assert_eq!(String::from_utf8(bytes).unwrap(), "exact stdout payload\n");
+    Ok(())
+}
+
+/// Byte-level feed into a guest's stdin through the FD-override path: the test
+/// writes into the pipe before running, and the guest must read the exact
+/// bytes.
+#[apply(gauntlet_test)]
+fn test_stdio_fd_override_stdin_bytes(#[case] gauntlet: Gauntlet) -> Result<()> {
+    if !gauntlet.is_library() {
+        return Ok(());
+    }
+    let (read_end, write_end) = test_pipe();
+    let payload = b"hello-stdin\n";
+    unsafe {
+        let n = libc::write(
+            write_end,
+            payload.as_ptr() as *const libc::c_void,
+            payload.len(),
+        );
+        assert_eq!(n, payload.len() as isize);
+        libc::close(write_end);
+    }
+    let status = gauntlet
+        .runner()
+        .sh_ref("IFS= read -r line && [ \"$line\" = \"hello-stdin\" ]")
+        .stdin_fd(read_end)
+        .start()?
+        .wait()?;
+    assert_eq!(
+        status.code(),
+        Some(0),
+        "guest must have read the exact payload from stdin"
+    );
+    Ok(())
+}
+
+/// An FD override must beat a `Stdio` value set on the same stream: the guest's
+/// output must land in the caller's pipe (not in a mirage-created pipe the
+/// caller never reads). If `Piped` erroneously won, the drain thread would see
+/// EOF with no bytes and the assertion below would fail.
+#[apply(gauntlet_test)]
+fn test_stdio_fd_override_wins_over_piped(#[case] gauntlet: Gauntlet) -> Result<()> {
+    if !gauntlet.is_library() {
+        return Ok(());
+    }
+    let (read_end, write_end) = test_pipe();
+    let rx = drain_pipe(read_end);
+    let child = gauntlet
+        .runner()
+        .sh_ref("printf 'via-override\\n'")
+        .stdout(Stdio::piped())
+        .stdout_fd(write_end)
+        .start()?;
+    let status = child.wait()?;
+    assert_eq!(status.code(), Some(0));
+    let bytes = rx.recv().unwrap();
+    assert_eq!(
+        String::from_utf8(bytes).unwrap(),
+        "via-override\n",
+        "FD override must win over Stdio::Piped"
+    );
+    Ok(())
+}
+
+/// `start()` + `wait()` round-trip: the exit status survives the handle.
+#[apply(gauntlet_test)]
+fn test_child_wait_returns_status(#[case] gauntlet: Gauntlet) -> Result<()> {
+    if !gauntlet.is_library() {
+        return Ok(());
+    }
+    let status = gauntlet.runner().sh_ref("exit 7").start()?.wait()?;
+    assert_eq!(status.code(), Some(7));
+    Ok(())
+}
+
+/// Piped stdout via `start()`: the caller reads the guest's bytes through the
+/// parent-held read end in the `Child` handle.
+#[apply(gauntlet_test)]
+fn test_child_piped_stdout_byte_readback(#[case] gauntlet: Gauntlet) -> Result<()> {
+    if !gauntlet.is_library() {
+        return Ok(());
+    }
+    use std::io::Read;
+    let mut child = gauntlet
+        .runner()
+        .sh_ref("printf 'hello from guest\\n'")
+        .start()?;
+    let mut out = File::from(child.stdout.take().expect("stdout end must be present"));
+    let mut bytes = Vec::new();
+    out.read_to_end(&mut bytes).unwrap();
+    assert_eq!(String::from_utf8(bytes).unwrap(), "hello from guest\n");
+    let status = child.wait()?;
+    assert_eq!(status.code(), Some(0));
+    Ok(())
+}
+
+/// Piped stdin via `start()`: the caller feeds bytes into the guest through
+/// the parent-held write end in the `Child` handle, then closes it so the
+/// guest observes EOF.
+#[apply(gauntlet_test)]
+fn test_child_piped_stdin_feed_and_eof(#[case] gauntlet: Gauntlet) -> Result<()> {
+    if !gauntlet.is_library() {
+        return Ok(());
+    }
+    use std::io::Write;
+    let mut child = gauntlet
+        .runner()
+        .sh_ref("IFS= read -r line && test \"$line\" = fed-from-parent")
+        .stdin(Stdio::piped())
+        .start()?;
+    let mut stdin = File::from(child.stdin.take().expect("stdin end must be present"));
+    writeln!(stdin, "fed-from-parent").unwrap();
+    drop(stdin); // EOF so the guest's read returns
+    let status = child.wait()?;
+    assert_eq!(
+        status.code(),
+        Some(0),
+        "guest must read the parent-fed line"
+    );
+    Ok(())
+}
+
+/// `exit_code()` is a non-blocking probe: `None` while the guest runs, `Some`
+/// once it exits. Uses a sleeping guest to make the running window
+/// deterministic.
+#[apply(gauntlet_test)]
+fn test_child_exit_code_none_while_running_then_some(#[case] gauntlet: Gauntlet) -> Result<()> {
+    if !gauntlet.is_library() {
+        return Ok(());
+    }
+    let mut child = gauntlet.runner().sh_ref("sleep 1; exit 3").start()?;
+    // Must still be running immediately after start() returns.
+    assert_eq!(child.exit_code(), None, "guest still running");
+    // Block until it finishes (bounded) and assert the probe flips.
+    let mut seen_some = false;
+    for _ in 0..200 {
+        if child.exit_code().is_some() {
+            seen_some = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(seen_some, "exit_code must become Some");
+    // The probe reports the exact status that wait() will also return.
+    let status = child.wait()?;
+    assert_eq!(status.code(), Some(3));
+    Ok(())
+}
+
+/// Dropping a `Child` without `wait()` must NOT kill the guest (no EXITKILL
+/// surprise): the hypervisor thread keeps driving it. The guest writes a
+/// marker file through the bind mount after a delay; dropping the handle early
+/// must not prevent it.
+#[apply(gauntlet_test)]
+fn test_child_dropping_handle_does_not_kill_guest(#[case] gauntlet: Gauntlet) -> Result<()> {
+    if !gauntlet.is_library() {
+        return Ok(());
+    }
+    let gauntlet = gauntlet.with_tmp_bind_mount("/work", AccessMode::ReadWrite, |_| Ok(()));
+    let _child = gauntlet
+        .runner()
+        .sh_ref("sleep 0.5 && touch /work/done.txt")
+        .start()?;
+    drop(_child); // must not kill the guest
+
+    let done = gauntlet.bind("/work").join("done.txt");
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        if done.exists() {
+            return Ok(());
+        }
+        if std::time::Instant::now() > deadline {
+            panic!("guest was killed by dropping the Child handle");
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// `output()` captures exact stdout and stderr bytes plus the exit status.
+#[apply(gauntlet_test)]
+fn test_output_captures_stdout_stderr_and_status(#[case] gauntlet: Gauntlet) -> Result<()> {
+    if !gauntlet.is_library() {
+        return Ok(());
+    }
+    let out = gauntlet
+        .runner()
+        .sh_ref("printf 'out-1\\n'; printf 'err-1\\n' >&2; exit 5")
+        .output()?;
+    assert_eq!(out.stdout, b"out-1\n");
+    assert_eq!(out.stderr, b"err-1\n");
+    assert_eq!(out.status.code(), Some(5));
+    Ok(())
+}
+
+/// 2MB >> the ~64KB pipe buffer: `output()` drains concurrently with the
+/// hypervisor thread, so the guest never blocks on a full pipe.
+#[apply(gauntlet_test)]
+fn test_output_mb_scale_no_deadlock(#[case] gauntlet: Gauntlet) -> Result<()> {
+    if !gauntlet.is_library() {
+        return Ok(());
+    }
+    let out = gauntlet
+        .runner()
+        .sh_ref("head -c 2000000 /dev/zero | tr '\\0' x")
+        .output()?;
+    assert_eq!(out.stdout.len(), 2_000_000);
+    assert!(out.stdout.iter().all(|&b| b == b'x'));
+    assert_eq!(out.status.code(), Some(0));
+    Ok(())
+}
+
+/// A stream that was not `Piped` is a caller bug: `Child::output()` fails fast
+/// (std `wait_with_output`-style strictness, as an error rather than a panic)
+/// instead of silently returning empty bytes.
+#[apply(gauntlet_test)]
+fn test_output_fails_fast_non_piped(#[case] gauntlet: Gauntlet) -> Result<()> {
+    if !gauntlet.is_library() {
+        return Ok(());
+    }
+    // Neither stream piped → the stdout guard fires.
+    let child = gauntlet
+        .runner()
+        .sh_ref("true")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .start()?;
+    let err = child.output().unwrap_err().to_string();
+    assert!(err.contains("stdout"), "unexpected error: {err}");
+
+    // With only stdout piped (the default), the missing stderr is the offender.
+    let child = gauntlet
+        .runner()
+        .sh_ref("true")
+        .stderr(Stdio::null())
+        .start()?;
+    let err = child.output().unwrap_err().to_string();
+    assert!(err.contains("stderr"), "unexpected error: {err}");
+    Ok(())
+}
+
+/// `stream_output()` delivers chunks in order while the guest is still
+/// running, and the status is collectable afterwards.
+#[apply(gauntlet_test)]
+fn test_stream_output_chunks_and_exit_code(#[case] gauntlet: Gauntlet) -> Result<()> {
+    if !gauntlet.is_library() {
+        return Ok(());
+    }
+    let mut streams = gauntlet
+        .runner()
+        .sh_ref("printf 'aaa'; sleep 1; printf 'bbb'")
+        .start()?
+        .stream_output()?;
+    let rx = streams.stdout.take().expect("stdout receiver");
+    // The first chunk arrives while the guest is still sleeping.
+    let first = rx.recv().unwrap();
+    assert_eq!(String::from_utf8_lossy(&first), "aaa");
+    assert_eq!(streams.exit_code(), None, "guest still sleeping");
+    // Drain the rest (the first chunk was already consumed): the receiver
+    // disconnects once the pump sees EOF.
+    let mut bytes = Vec::new();
+    while let Ok(chunk) = rx.recv() {
+        bytes.extend_from_slice(&chunk);
+    }
+    assert_eq!(String::from_utf8_lossy(&bytes), "bbb");
+    let status = streams.wait()?;
+    assert_eq!(status.code(), Some(0));
+    Ok(())
+}
+
+/// `stream_lines()` lexes the chunk pump into lines while a line is still
+/// unterminated: the in-progress tail surfaces incrementally as a `Partial`
+/// (a `cargo test --quiet`-style producer is visible before its newline),
+/// completed lines arrive as `Line`s, and the final unterminated tail comes
+/// out at EOF. Status is collectable via the streams handle.
+#[apply(gauntlet_test)]
+fn test_stream_lines_incremental_partial_and_tail(#[case] gauntlet: Gauntlet) -> Result<()> {
+    if !gauntlet.is_library() {
+        return Ok(());
+    }
+    let mut streams = gauntlet
+        .runner()
+        .sh_ref("printf 'loading'; sleep 1; printf ' done\\nsecond\\n'; sleep 1; printf 'tail'")
+        .start()?
+        .stream_lines()?;
+    let mut reader = streams.stdout.take().expect("stdout reader");
+    // The unterminated prefix is visible *while the guest is still sleeping*.
+    assert_eq!(
+        reader.next_event()?,
+        Some(LineEvent::Partial(b"loading".to_vec())),
+        "the in-progress line must surface before its newline"
+    );
+    assert_eq!(streams.exit_code(), None, "guest still sleeping");
+    // The line terminates, then the next one arrives terminated too.
+    assert_eq!(
+        reader.next_event()?,
+        Some(LineEvent::Line(b"loading done".to_vec()))
+    );
+    assert_eq!(
+        reader.next_event()?,
+        Some(LineEvent::Line(b"second".to_vec()))
+    );
+    // EOF folds out the final unterminated remainder as a last partial.
+    assert_eq!(
+        reader.next_event()?,
+        Some(LineEvent::Partial(b"tail".to_vec()))
+    );
+    assert_eq!(reader.next_event()?, None);
+    let status = streams.wait()?;
+    assert_eq!(status.code(), Some(0));
+    Ok(())
+}
+
+/// `stream_lines()` via `next_line()`: terminated lines only, with the final
+/// unterminated line still folded in at EOF (std `BufRead` parity).
+#[apply(gauntlet_test)]
+fn test_stream_lines_next_line_folds_tail(#[case] gauntlet: Gauntlet) -> Result<()> {
+    if !gauntlet.is_library() {
+        return Ok(());
+    }
+    let mut streams = gauntlet
+        .runner()
+        .sh_ref("printf 'one\\ntwo\\nunterminated'")
+        .start()?
+        .stream_lines()?;
+    let mut reader = streams.stdout.take().expect("stdout reader");
+    assert_eq!(reader.next_line()?, Some(b"one".to_vec()));
+    assert_eq!(reader.next_line()?, Some(b"two".to_vec()));
+    // No trailing newline on the last line — still surfaced at EOF.
+    assert_eq!(reader.next_line()?, Some(b"unterminated".to_vec()));
+    assert_eq!(reader.next_line()?, None);
+    let status = streams.wait()?;
+    assert_eq!(status.code(), Some(0));
+    Ok(())
+}
+
+/// Run a two-guest pipeline (`left | right`), reading the right guest's
+/// captured stdout to EOF. Returns `(left_status, right_status, right_stdout)`.
+/// The pipeline's commands are passed explicitly (the `Command`s contribute
+/// mounts/envs/stdio config only).
+fn run_pipeline(
+    gauntlet: &Gauntlet,
+    left: (&str, &[&str]),
+    right: (&str, &[&str]),
+) -> Result<(std::process::ExitStatus, std::process::ExitStatus, Vec<u8>)> {
+    use std::io::Read;
+    let mut pipe = gauntlet
+        .runner()
+        .cmd_ref(left.0)
+        .pipe(gauntlet.runner().cmd_ref(right.0))
+        .start(left.0, left.1.to_vec(), right.0, right.1.to_vec())?;
+    let mut out = File::from(
+        pipe.right
+            .stdout
+            .take()
+            .expect("right stdout must be piped by default"),
+    );
+    let mut bytes = Vec::new();
+    out.read_to_end(&mut bytes).unwrap();
+    let (l, r) = pipe.wait()?;
+    Ok((l, r, bytes))
+}
+
+/// Text flow through the shared pipe (`printf | grep`-style) plus both exit
+/// statuses.
+#[apply(gauntlet_test)]
+fn test_pipeline_text_flow_and_statuses(#[case] gauntlet: Gauntlet) -> Result<()> {
+    if !gauntlet.is_library() {
+        return Ok(());
+    }
+    let (left, right, out) = run_pipeline(
+        &gauntlet,
+        ("/bin/sh", &["-ec", "printf 'hello\\nworld\\n'"]),
+        ("/bin/sh", &["-ec", "grep world"]),
+    )?;
+    assert_eq!(String::from_utf8_lossy(&out), "world\n");
+    assert_eq!(left.code(), Some(0));
+    assert_eq!(right.code(), Some(0));
+    Ok(())
+}
+
+/// 2MB >> the ~64KB pipe buffer through the shared pipe: backpressure is
+/// kernel-driven between the two concurrently-running hypervisors — no parent
+/// pumping, no deadlock.
+#[apply(gauntlet_test)]
+fn test_pipeline_mb_streams_no_deadlock(#[case] gauntlet: Gauntlet) -> Result<()> {
+    if !gauntlet.is_library() {
+        return Ok(());
+    }
+    let (left, right, out) = run_pipeline(
+        &gauntlet,
+        ("/bin/sh", &["-ec", "head -c 2000000 /dev/zero"]),
+        ("/bin/sh", &["-ec", "wc -c"]),
+    )?;
+    assert_eq!(String::from_utf8_lossy(&out).trim(), "2000000");
+    assert_eq!(left.code(), Some(0));
+    assert_eq!(right.code(), Some(0));
+    Ok(())
+}
+
+/// Kernel pipe semantics: when the right guest exits early (closing the read
+/// end), the left guest's next write raises SIGPIPE — a real shell pipeline
+/// behavior, no parent involvement.
+#[apply(gauntlet_test)]
+fn test_pipeline_early_close_sigpipes_left(#[case] gauntlet: Gauntlet) -> Result<()> {
+    if !gauntlet.is_library() {
+        return Ok(());
+    }
+    let (left, right, out) = run_pipeline(
+        &gauntlet,
+        ("/usr/bin/yes", &[]),
+        ("/usr/bin/head", &["-c", "100"]),
+    )?;
+    assert_eq!(out.len(), 100, "head must receive exactly 100 bytes");
+    assert_eq!(
+        left.signal(),
+        Some(13),
+        "left guest must die of SIGPIPE when the right guest exits early (code={:?}, signal={:?})",
+        left.code(),
+        left.signal()
+    );
+    assert_eq!(right.code(), Some(0));
+    Ok(())
+}
+
+/// EOF propagation: when the left guest exits, the right guest sees EOF on
+/// stdin and terminates on its own (no hang waiting for a parent-held end).
+#[apply(gauntlet_test)]
+fn test_pipeline_eof_propagates_to_right(#[case] gauntlet: Gauntlet) -> Result<()> {
+    if !gauntlet.is_library() {
+        return Ok(());
+    }
+    let (left, right, out) =
+        run_pipeline(&gauntlet, ("/usr/bin/printf", &["x"]), ("/bin/cat", &[]))?;
+    assert_eq!(out, b"x");
+    assert_eq!(left.code(), Some(0));
+    assert_eq!(right.code(), Some(0));
+    Ok(())
+}
+
+/// N guests on ONE hypervisor loop (SIGCHLD-wakeup poll loop): every status
+/// arrives on its own per-child channel, independently and in order.
+#[apply(gauntlet_test)]
+fn test_start_many_concurrent_statuses(#[case] gauntlet: Gauntlet) -> Result<()> {
+    if !gauntlet.is_library() {
+        return Ok(());
+    }
+    let commands: Vec<Command> = (10..18)
+        .map(|n| gauntlet.runner().sh_ref(format!("exit {n}")))
+        .collect();
+    let children = gauntlet.runner().cmd_ref("/bin/sh").start_many(commands)?;
+    assert_eq!(children.len(), 8, "one child per command");
+    for (n, child) in children.into_iter().enumerate() {
+        let status = child.wait()?;
+        assert_eq!(status.code(), Some(10 + n as i32), "guest {n} status");
+    }
+    Ok(())
+}
+
+/// The shared loop services the children's piped output itself (no pump
+/// threads): `stream_output()` on multiplexed children registers the read
+/// ends with the loop's poll set via the control channel.
+#[apply(gauntlet_test)]
+fn test_start_many_stream_output_loop_pipes(#[case] gauntlet: Gauntlet) -> Result<()> {
+    if !gauntlet.is_library() {
+        return Ok(());
+    }
+    // Guests stay alive while the streams register (a too-quick guest can
+    // finish the whole loop before stream_output() wires its pipe).
+    let commands = vec![
+        gauntlet.runner().sh_ref("printf 'guest-a\\n'; sleep 2"),
+        gauntlet
+            .runner()
+            .sh_ref("printf 'guest-b\\n'; sleep 2; printf 'guest-b2\\n'"),
+        gauntlet.runner().sh_ref("printf 'guest-c\\n'; sleep 2"),
+    ];
+    let children = gauntlet.runner().cmd_ref("/bin/sh").start_many(commands)?;
+    // Register every stream first, then drain.
+    let streams: Vec<_> = children
+        .into_iter()
+        .map(|child| child.stream_output())
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    let mut outputs = Vec::new();
+    for mut streams in streams {
+        let rx = streams.stdout.take().expect("stdout piped by default");
+        let mut bytes = Vec::new();
+        while let Ok(chunk) = rx.recv() {
+            bytes.extend_from_slice(&chunk);
+        }
+        outputs.push(String::from_utf8_lossy(&bytes).to_string());
+        let status = streams.wait()?;
+        assert_eq!(status.code(), Some(0));
+    }
+    assert_eq!(outputs[0], "guest-a\n");
+    assert!(outputs[1].contains("guest-b\n"), "got {:?}", outputs[1]);
+    assert!(outputs[1].contains("guest-b2\n"), "got {:?}", outputs[1]);
+    assert_eq!(outputs[2], "guest-c\n");
+    Ok(())
+}
+
+/// Instant-exit multiplexed guests calling `stream_output()` without any
+/// `sleep`: whether a child registers while the loop is still active, during
+/// loop shutdown, or after the loop has exited, all stdout bytes and exit
+/// codes must be delivered reliably (no lost wakeups or dropped pipe buffers).
+#[apply(gauntlet_test)]
+fn test_start_many_fast_exit_stream_output(#[case] gauntlet: Gauntlet) -> Result<()> {
+    if !gauntlet.is_library() {
+        return Ok(());
+    }
+    const N: usize = 6;
+    let commands: Vec<_> = (0..N)
+        .map(|i| {
+            gauntlet
+                .runner()
+                .sh(format!("printf 'fast-{i}\\n'; exit {}", 10 + i))
+        })
+        .collect();
+    let children = gauntlet.runner().cmd_ref("/bin/sh").start_many(commands)?;
+    let streams: Vec<_> = children
+        .into_iter()
+        .map(|child| child.stream_output())
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    for (i, mut stream) in streams.into_iter().enumerate() {
+        let rx = stream.stdout.take().expect("stdout piped by default");
+        let mut bytes = Vec::new();
+        while let Ok(chunk) = rx.recv() {
+            bytes.extend_from_slice(&chunk);
+        }
+        assert_eq!(
+            String::from_utf8_lossy(&bytes),
+            format!("fast-{i}\n"),
+            "guest {i} stdout"
+        );
+        assert_eq!(stream.wait()?.code(), Some(10 + i as i32), "guest {i} exit");
+    }
+    Ok(())
+}
+
+/// MB-scale output from several multiplexed guests at once: the loop drains
+/// every registered pipe concurrently with driving the ptrace stops — no
+/// pipe-buffer deadlock, no pump threads.
+#[apply(gauntlet_test)]
+fn test_start_many_mb_output_no_deadlock(#[case] gauntlet: Gauntlet) -> Result<()> {
+    if !gauntlet.is_library() {
+        return Ok(());
+    }
+    let commands = vec![
+        gauntlet
+            .runner()
+            .sh_ref("sleep 1; head -c 1000000 /dev/zero | tr '\\0' x"),
+        gauntlet
+            .runner()
+            .sh_ref("sleep 1; head -c 1000000 /dev/zero | tr '\\0' y"),
+    ];
+    let children = gauntlet.runner().cmd_ref("/bin/sh").start_many(commands)?;
+    // Register every stream first, then drain.
+    let streams: Vec<_> = children
+        .into_iter()
+        .map(|child| child.stream_output())
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    let mut lengths = Vec::new();
+    for mut streams in streams {
+        let rx = streams.stdout.take().expect("stdout piped by default");
+        let mut len = 0usize;
+        while let Ok(chunk) = rx.recv() {
+            len += chunk.len();
+        }
+        lengths.push(len);
+        assert_eq!(streams.wait()?.code(), Some(0));
+    }
+    assert_eq!(lengths, vec![1_000_000, 1_000_000]);
+    Ok(())
+}
+
+/// A bootstrap failure in the batch kills the already-bootstrapped guests
+/// (they are stopped at the execve barrier) and fails `start_many` cleanly.
+#[apply(gauntlet_test)]
+fn test_start_many_fails_cleanly_on_bad_command(#[case] gauntlet: Gauntlet) -> Result<()> {
+    use std::ffi::OsStr;
+
+    if !gauntlet.is_library() {
+        return Ok(());
+    }
+    // Probe through the raw mirage API (anyhow::Result): the gauntlet
+    // Command's `map_err(Into::into)` converts the error into `TestError`,
+    // which marks the current temp as failed — an *expected* error would
+    // preserve the temp dir and pollute the log even though the case passes.
+    let err: anyhow::Result<Vec<mirage::Child>> = case_mirage(&gauntlet).start_many_ref(vec![
+        ("/bin/true", Vec::<&OsStr>::new()),
+        ("/nonexistent-binary-xyz", Vec::<&OsStr>::new()),
+    ]);
+    assert!(err.is_err(), "start_many must fail on a bad command");
+    Ok(())
+}
+
+// ── Phase 10: in-guest closures (registered entries, memfd payload)
+// ───────────
+
+// The entries live in the *test binary's* `mirage_entrypoints` section, so the
+// re-exec'd child (a fresh posix_spawn of /proc/self/exe) finds them through
+// the same section scan.
+
+#[derive(serde::Serialize, serde::Deserialize, PartialEq, Debug)]
+struct DoubleOut {
+    value: i64,
+}
+
+// ── Payload + impl-fn pairs. Each entrypoint is a plain `fn(payload) ->
+//    GuestResult<R, E>` (a closure works identically — same registration
+//    method); the macro is invoked per test on the case's `Mirage` and the
+//    handle carries the mirage + types through to `run`/`spawn`.
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct DoublePayload {
+    value: i64,
+}
+
+fn double_impl(payload: DoublePayload) -> GuestResult<DoubleOut, String> {
+    Ok(DoubleOut {
+        value: payload.value * 2,
+    })
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct ReadFilePayload {
+    path: String,
+}
+
+#[derive(serde::Serialize, serde::Deserialize, PartialEq, Debug)]
+struct ReadFileOut {
+    content: String,
+}
+
+// The closure's path syscalls are virtualized: reads the file through the
+// VFS mount stack.
+fn read_file_impl(payload: ReadFilePayload) -> GuestResult<ReadFileOut, String> {
+    let content = fs::read_to_string(&payload.path).map_err(|e| format!("{e}"))?;
+    Ok(ReadFileOut { content })
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct DividePayload {
+    a: i64,
+    b: i64,
+}
+
+#[derive(serde::Serialize, serde::Deserialize, Debug, PartialEq)]
+struct DivideErr {
+    reason: String,
+}
+
+// Typed error: `GuestResult<i64, DivideErr>` — the embedder receives the
+// original `DivideErr` un-stringified via `GuestError::Entry`.
+fn divide_impl(payload: DividePayload) -> GuestResult<i64, DivideErr> {
+    if payload.b == 0 {
+        return Err(DivideErr {
+            reason: "division by zero".into(),
+        });
+    }
+    Ok(payload.a / payload.b)
+}
+
+// A "guest-side embedded program" demo: the entrypoint *is* the guest's main
+// — it initializes state (lazy statics work — the guest is a fresh exec of
+// the same binary, constructors ran before the trampoline), calls helper
+// functions, spawns threads, and derives its result from both state and
+// payload. Nothing about the entrypoint precludes building a large program
+// this way.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct GuestProgramPayload {
+    seed: i64,
+}
+
+#[derive(serde::Serialize, serde::Deserialize, PartialEq, Debug)]
+struct ProgramOut {
+    doubled_plus_offset: i64,
+    thread_checked: bool,
+}
+
+// Entrypoint-as-main: reads a static config, runs a helper, joins a spawned
+// worker, and returns a result combining payload + state.
+fn guest_program_impl(payload: GuestProgramPayload) -> GuestResult<ProgramOut, String> {
+    let config = guest_program_config();
+    let worker = thread::spawn(guest_worker_ok);
+    let doubled = guest_helper(payload.seed + config.offset);
+    let thread_checked = worker.join().unwrap();
+    Ok(ProgramOut {
+        doubled_plus_offset: doubled,
+        thread_checked,
+    })
+}
+
+// Guest-side helpers + state — ordinary Rust in the same binary.
+fn guest_helper(x: i64) -> i64 {
+    x * 2
+}
+
+fn guest_worker_ok() -> bool {
+    true
+}
+
+fn guest_program_config() -> &'static GuestConfig {
+    static CONFIG: std::sync::LazyLock<GuestConfig> =
+        std::sync::LazyLock::new(|| GuestConfig { offset: 100 });
+    &CONFIG
+}
+
+struct GuestConfig {
+    offset: i64,
+}
+
+fn print_impl(payload: String) -> GuestResult<String, String> {
+    println!("in-guest says: {payload}");
+    Ok(format!("echo:{payload}"))
+}
+
+fn panic_impl(_payload: ()) -> GuestResult<(), String> {
+    panic!("boom from inside the VFS");
+}
+
+fn abort_impl(_payload: ()) -> GuestResult<(), String> {
+    std::process::abort();
+    #[allow(unreachable_code)]
+    Ok(())
+}
+
+// std::thread semantics: an uncaught panic on a spawned thread runs the
+// panic hook (message → the guest's stderr) and then the *thread* exits —
+// the guest process lives on (the entry does not join, so it cannot see the
+// panic; that is the caller's choice, exactly like `std::thread::spawn`).
+fn spawned_thread_panic_unjoined_impl(_payload: ()) -> GuestResult<(), String> {
+    thread::spawn(|| {
+        panic!("boom from a spawned thread");
+    });
+    thread::sleep(Duration::from_millis(200));
+    Ok(())
+}
+
+// The entry *joins* the panicking thread and propagates the payload with
+// `resume_unwind` — the panic then surfaces through the result envelope, the
+// same way `handle.join().unwrap()` would propagate in std.
+fn spawned_thread_joined_impl(_payload: ()) -> GuestResult<(), String> {
+    let handle = thread::spawn(|| {
+        panic!("boom from a spawned thread");
+    });
+    match handle.join() {
+        Ok(()) => Ok(()),
+        Err(payload) => std::panic::resume_unwind(payload),
+    }
+}
+
+/// Env → result round-trip with a non-trivial typed payload.
+#[apply(gauntlet_test)]
+fn test_guest_closure_env_result_roundtrip(#[case] gauntlet: Gauntlet) -> Result<()> {
+    if !gauntlet.is_library() {
+        return Ok(());
+    }
+    let mirage = case_mirage(&gauntlet);
+    let double = register_guest_entrypoint!(&mirage, double_impl);
+    let out: DoubleOut = double.run(DoublePayload { value: 21 })?;
+    assert_eq!(out, DoubleOut { value: 42 });
+    Ok(())
+}
+
+/// The closure's path syscalls are virtualized: it reads a file through a
+/// bind mount (ReadOnly — the entry only reads).
+#[apply(gauntlet_test)]
+fn test_guest_closure_reads_mounted_file(#[case] gauntlet: Gauntlet) -> Result<()> {
+    if !gauntlet.is_library() {
+        return Ok(());
+    }
+    let gauntlet = gauntlet.with_tmp_bind_mount("/work", AccessMode::ReadOnly, |host| {
+        fs::write(host.join("data.txt"), "payload line\n")?;
+        Ok(())
+    });
+    let mirage = case_mirage(&gauntlet);
+    let read_file = register_guest_entrypoint!(&mirage, read_file_impl);
+    let out: ReadFileOut = read_file.run(ReadFilePayload {
+        path: "/work/data.txt".to_string(),
+    })?;
+    assert_eq!(
+        out,
+        ReadFileOut {
+            content: "payload line\n".to_string()
+        }
+    );
+    Ok(())
+}
+
+/// Free-form closure form: `|x: f64, y: f64| Ok(x + y)` — the args become
+/// the serialized payload and the macro returns a *callable* (invocation
+/// semantics: `add(1.0, 2.0)?` maps to `run`).
+#[apply(gauntlet_test)]
+fn test_guest_entrypoint_callable(#[case] gauntlet: Gauntlet) -> Result<()> {
+    if !gauntlet.is_library() {
+        return Ok(());
+    }
+    let mirage = case_mirage(&gauntlet);
+    let add = register_guest_entrypoint!(&mirage, |x: f64, y: f64| -> GuestResult<f64, String> {
+        Ok(x + y)
+    });
+    assert_eq!(add(1.0, 2.0)?, 3.0);
+    assert_eq!(add(-5.0, 5.0)?, 0.0);
+    // The typed-error free-form form:
+    let divide =
+        register_guest_entrypoint!(&mirage, |a: i64, b: i64| -> GuestResult<i64, DivideErr> {
+            if b == 0 {
+                return Err(DivideErr {
+                    reason: "division by zero".into(),
+                });
+            }
+            Ok(a / b)
+        });
+    assert_eq!(divide(10, 3)?, 3);
+    match divide(1, 0) {
+        Err(GuestError::Entry(e)) => assert_eq!(e.reason, "division by zero"),
+        other => panic!("expected a typed Entry error, got {other:?}"),
+    }
+    Ok(())
+}
+
+/// The fn-form caller's typed error: the embedder receives the entry's own
+/// error type (`GuestError::Entry`), not a stringified blob.
+#[apply(gauntlet_test)]
+fn test_guest_closure_typed_error(#[case] gauntlet: Gauntlet) -> Result<()> {
+    if !gauntlet.is_library() {
+        return Ok(());
+    }
+    let mirage = case_mirage(&gauntlet);
+    let divide = register_guest_entrypoint!(&mirage, divide_impl);
+    assert_eq!(divide.run(DividePayload { a: 10, b: 3 })?, 3);
+    match divide.run(DividePayload { a: 1, b: 0 }) {
+        Err(GuestError::Entry(e)) => {
+            assert_eq!(
+                e,
+                DivideErr {
+                    reason: "division by zero".into()
+                }
+            )
+        }
+        other => panic!("expected a typed Entry error, got {other:?}"),
+    }
+    Ok(())
+}
+
+/// The entrypoint is a full guest-side program: lazy-static state, helper
+/// functions, and spawned threads all work — the result combines payload and
+/// state.
+#[apply(gauntlet_test)]
+fn test_guest_entrypoint_guest_program(#[case] gauntlet: Gauntlet) -> Result<()> {
+    if !gauntlet.is_library() {
+        return Ok(());
+    }
+    let mirage = case_mirage(&gauntlet);
+    let guest_program = register_guest_entrypoint!(&mirage, guest_program_impl);
+    let out = guest_program.run(GuestProgramPayload { seed: 5 })?;
+    assert_eq!(
+        out,
+        ProgramOut {
+            doubled_plus_offset: 210, // (5 + 100) * 2
+            thread_checked: true,
+        }
+    );
+    Ok(())
+}
+
+/// The entry's stdout is wired per the builder: `println!` inside the closure
+/// lands in a piped stdout the caller reads.
+#[apply(gauntlet_test)]
+fn test_guest_closure_prints_to_piped_stdout(#[case] gauntlet: Gauntlet) -> Result<()> {
+    if !gauntlet.is_library() {
+        return Ok(());
+    }
+    use std::io::Read;
+    let mirage = case_mirage(&gauntlet).stdout(Stdio::piped());
+    let print_entry = register_guest_entrypoint!(&mirage, print_impl);
+    let mut task = print_entry.spawn("hi".to_string())?;
+    let mut out = File::from(task.child.stdout.take().expect("stdout piped"));
+    let mut bytes = Vec::new();
+    out.read_to_end(&mut bytes).unwrap();
+    assert_eq!(String::from_utf8_lossy(&bytes), "in-guest says: hi\n");
+    let result: String = task.join()?;
+    assert_eq!(result, "echo:hi");
+    Ok(())
+}
+
+/// A panic inside the entry surfaces as a clean typed error through `join`.
+#[apply(gauntlet_test)]
+fn test_guest_closure_panic_surfaces_error(#[case] gauntlet: Gauntlet) -> Result<()> {
+    if !gauntlet.is_library() {
+        return Ok(());
+    }
+    // The entry panics on the *main* thread: dispatch's catch_unwind contains
+    // it and `join` surfaces the message via the envelope. Pipe stderr so the
+    // default hook's printout (which also runs for caught panics) stays out
+    // of the test log.
+    let mirage = case_mirage(&gauntlet).stderr(Stdio::piped());
+    let panic_entry = register_guest_entrypoint!(&mirage, panic_impl);
+    let err = panic_entry.run(());
+    let msg = err.unwrap_err().to_string();
+    assert!(msg.contains("boom"), "unexpected error: {msg}");
+    Ok(())
+}
+
+/// A direct `abort()` from the entry: the guest dies by SIGABRT and `join`
+/// reports the signal death (no envelope for a process death).
+#[apply(gauntlet_test)]
+fn test_guest_closure_direct_abort(#[case] gauntlet: Gauntlet) -> Result<()> {
+    if !gauntlet.is_library() {
+        return Ok(());
+    }
+    let mirage = case_mirage(&gauntlet);
+    let abort_entry = register_guest_entrypoint!(&mirage, abort_impl);
+    let err = abort_entry.run(());
+    let msg = err.unwrap_err().to_string();
+    assert!(msg.contains("SIGABRT"), "expected SIGABRT, got: {msg}");
+    Ok(())
+}
+
+/// std::thread semantics for an uncaught panic on a spawned thread the entry
+/// does **not** join: the default hook prints the message to the guest's
+/// stderr and the *thread* exits — the guest process lives on, so `join`
+/// returns Ok. The embedder chooses detection via the closure, exactly like
+/// `std::thread::spawn`.
+#[apply(gauntlet_test)]
+fn test_guest_closure_spawned_thread_panic_guest_survives(
+    #[case] gauntlet: Gauntlet,
+) -> Result<()> {
+    if !gauntlet.is_library() {
+        return Ok(());
+    }
+    use std::io::Read;
+    let mirage = case_mirage(&gauntlet).stderr(Stdio::piped());
+    let spawned = register_guest_entrypoint!(&mirage, spawned_thread_panic_unjoined_impl);
+    let mut task = spawned.spawn(())?;
+    let mut err = File::from(task.child.stderr.take().expect("stderr piped"));
+    let mut bytes = Vec::new();
+    err.read_to_end(&mut bytes).unwrap();
+    let _: () = task.join()?; // the guest survives the spawned thread's panic
+    assert!(
+        String::from_utf8_lossy(&bytes).contains("boom from a spawned thread"),
+        "panic message missing from guest stderr: {}",
+        String::from_utf8_lossy(&bytes)
+    );
+    Ok(())
+}
+
+/// The closure joins the panicking thread and propagates the payload with
+/// `resume_unwind` — the panic surfaces through the result envelope, the
+/// same way `handle.join().unwrap()` propagates in std.
+#[apply(gauntlet_test)]
+fn test_guest_closure_spawned_thread_panic_propagates(#[case] gauntlet: Gauntlet) -> Result<()> {
+    if !gauntlet.is_library() {
+        return Ok(());
+    }
+    let mirage = case_mirage(&gauntlet).stderr(Stdio::piped());
+    let spawned = register_guest_entrypoint!(&mirage, spawned_thread_joined_impl);
+    let err = spawned.run(());
+    let msg = err.unwrap_err().to_string();
+    assert!(
+        msg.contains("boom from a spawned thread"),
+        "unexpected error: {msg}"
+    );
+    Ok(())
+}
+
+/// The no-fork guarantee: an entry runs while sibling threads of the embedder
+/// are busy (a fork-based implementation would risk the std::env lock).
+#[apply(gauntlet_test)]
+fn test_guest_closure_multithreaded_embedder(#[case] gauntlet: Gauntlet) -> Result<()> {
+    if !gauntlet.is_library() {
+        return Ok(());
+    }
+    let mut workers = Vec::new();
+    for _ in 0..4 {
+        workers.push(thread::spawn(|| {
+            let mut acc = 0u64;
+            for i in 0..100_000u64 {
+                acc = acc.wrapping_add(i).wrapping_mul(31);
+            }
+            acc
+        }));
+    }
+    let mirage = case_mirage(&gauntlet);
+    let double = register_guest_entrypoint!(&mirage, double_impl);
+    let out: DoubleOut = double.run(DoublePayload { value: 5 })?;
+    assert_eq!(out, DoubleOut { value: 10 });
+    for w in workers {
+        let _ = w.join().unwrap();
+    }
+    Ok(())
+}
+
+/// Phase 11: `Mirage::run_async` — a `Future` that blocks its driving thread
+/// until the guest exits. A single guest traces on the plain blocking wait4
+/// loop (no SIGCHLD handler — the lowest per-stop wakeup), so semantics and
+/// performance match `Mirage::run` exactly.
+#[apply(gauntlet_test)]
+fn test_run_async_exit_status(#[case] gauntlet: Gauntlet) -> Result<()> {
+    if !gauntlet.is_library() {
+        return Ok(());
+    }
+    let status = block_on(case_mirage(&gauntlet).run_async_ref("/bin/sh", ["-c", "exit 7"]))?;
+    assert_eq!(status.code(), Some(7));
+    // Same command via `run` (the blocking loop) for parity.
+    let status = case_mirage(&gauntlet).run_ref("/bin/sh", ["-c", "exit 7"])?;
+    assert_eq!(status.code(), Some(7));
+    Ok(())
+}
+
+/// Phase M3: `Mirage::run_async` driven by a real multi-threaded Tokio runtime
+/// reactor (using `tokio::io::unix::AsyncFd` on the SIGCHLD wakeup pipe).
+#[apply(gauntlet_test)]
+fn test_tokio_run_async_reactor(#[case] gauntlet: Gauntlet) -> Result<()> {
+    if !gauntlet.is_library() {
+        return Ok(());
+    }
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()?;
+    let mirage = case_mirage(&gauntlet);
+    let status =
+        rt.block_on(async move { mirage.run_async_ref("/bin/sh", ["-c", "exit 19"]).await })?;
+    assert_eq!(status.code(), Some(19));
+    Ok(())
+}
+
+/// Phase M4: `Mirage::spawn_async` — N guests running concurrently as N Tokio
+/// tasks on a single multi-threaded Tokio runtime.
+#[apply(gauntlet_test)]
+fn test_spawn_async_many_guests(#[case] gauntlet: Gauntlet) -> Result<()> {
+    if !gauntlet.is_library() {
+        return Ok(());
+    }
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .enable_all()
+        .build()?;
+    let mirage = case_mirage(&gauntlet);
+    rt.block_on(async move {
+        let commands = vec![
+            ("/bin/sh", vec!["-c", "exit 10"]),
+            ("/bin/sh", vec!["-c", "exit 20"]),
+            ("/bin/sh", vec!["-c", "exit 30"]),
+            ("/bin/sh", vec!["-c", "exit 40"]),
+        ];
+        let children = mirage.spawn_async_ref(commands)?;
+        assert_eq!(children.len(), 4);
+
+        let mut statuses = Vec::new();
+        for child in children {
+            let status = child.wait_async().await?;
+            statuses.push(status.code());
+        }
+        assert_eq!(statuses, vec![Some(10), Some(20), Some(30), Some(40)]);
+        Ok::<(), anyhow::Error>(())
+    })?;
+    Ok(())
+}
+
+/// Phase M4: `Mirage::spawn_async_one` — single guest running as a Tokio task.
+#[apply(gauntlet_test)]
+fn test_spawn_async_one_guest(#[case] gauntlet: Gauntlet) -> Result<()> {
+    if !gauntlet.is_library() {
+        return Ok(());
+    }
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()?;
+    let mirage = case_mirage(&gauntlet);
+    rt.block_on(async move {
+        let child = mirage.spawn_async_one_ref("/bin/sh", ["-c", "exit 25"])?;
+        let status = child.wait_async().await?;
+        assert_eq!(status.code(), Some(25));
+        Ok::<(), anyhow::Error>(())
+    })?;
+    Ok(())
+}
+
+/// Phase M4: `Mirage::spawn_async` with streamed piped stdout across multiple
+/// async tasks.
+#[apply(gauntlet_test)]
+fn test_spawn_async_stream_output(#[case] gauntlet: Gauntlet) -> Result<()> {
+    if !gauntlet.is_library() {
+        return Ok(());
+    }
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(3)
+        .enable_all()
+        .build()?;
+    let mirage = case_mirage(&gauntlet).stdout(Stdio::piped());
+    rt.block_on(async move {
+        let commands = vec![
+            ("/bin/sh", vec!["-c", "printf 'task-alpha\\n'; sleep 2"]),
+            ("/bin/sh", vec!["-c", "printf 'task-beta\\n'; sleep 2"]),
+            ("/bin/sh", vec!["-c", "printf 'task-gamma\\n'; sleep 2"]),
+        ];
+        let children = mirage.spawn_async_ref(commands)?;
+        assert_eq!(children.len(), 3);
+
+        let streams: Vec<_> = children
+            .into_iter()
+            .map(|child| child.stream_output())
+            .collect::<anyhow::Result<Vec<_>>>()?;
+
+        let mut outputs = Vec::new();
+        for mut stream in streams {
+            let rx = stream.stdout.take().expect("stdout piped");
+            let mut bytes = Vec::new();
+            while let Ok(chunk) = rx.recv() {
+                bytes.extend_from_slice(&chunk);
+            }
+            outputs.push(String::from_utf8_lossy(&bytes).to_string());
+            let status = stream.wait()?;
+            assert_eq!(status.code(), Some(0));
+        }
+
+        assert_eq!(outputs[0], "task-alpha\n");
+        assert_eq!(outputs[1], "task-beta\n");
+        assert_eq!(outputs[2], "task-gamma\n");
+        Ok::<(), anyhow::Error>(())
+    })?;
+    Ok(())
+}
+
+/// Phase M5: Fan-out scaling with 16 concurrent guests on Tokio multi-thread
+/// runtime.
+#[apply(gauntlet_test)]
+fn test_spawn_async_fanout_16_guests(#[case] gauntlet: Gauntlet) -> Result<()> {
+    if !gauntlet.is_library() {
+        return Ok(());
+    }
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(8)
+        .enable_all()
+        .build()?;
+    let mirage = case_mirage(&gauntlet);
+    rt.block_on(async move {
+        const N: usize = 16;
+        let commands: Vec<_> = (0..N)
+            .map(|i| {
+                let script = format!("exit {}", 10 + i);
+                ("/bin/sh", vec!["-c".to_string(), script])
+            })
+            .collect();
+        let commands_ref: Vec<_> = commands
+            .iter()
+            .map(|(cmd, args)| (*cmd, args.iter().map(|s| s.as_str()).collect::<Vec<_>>()))
+            .collect();
+        let children = mirage.spawn_async_ref(commands_ref)?;
+        assert_eq!(children.len(), N);
+
+        let mut statuses = Vec::new();
+        for child in children {
+            let status = child.wait_async().await?;
+            statuses.push(status.code());
+        }
+        let expected: Vec<_> = (0..N).map(|i| Some(10 + i as i32)).collect();
+        assert_eq!(statuses, expected);
+        Ok::<(), anyhow::Error>(())
+    })?;
+    Ok(())
+}
+
+/// Phase M5: Mixed VFS I/O across concurrent guests (virtualized file creation
+/// + streaming).
+#[apply(gauntlet_test)]
+fn test_spawn_async_mixed_vfs_io(#[case] gauntlet: Gauntlet) -> Result<()> {
+    if !gauntlet.is_library() {
+        return Ok(());
+    }
+    let gauntlet = gauntlet.with_tmp_bind_mount("/work", AccessMode::ReadWrite, |_| Ok(()));
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .enable_all()
+        .build()?;
+    let mirage = case_mirage(&gauntlet).stdout(Stdio::piped());
+    rt.block_on(async move {
+        const N: usize = 8;
+        let commands: Vec<_> = (0..N)
+            .map(|i| {
+                let script = format!(
+                    "printf 'payload-{i}' > /work/guest_{i}.txt; printf 'done-{i}\\n'; exit {code}",
+                    code = 20 + i
+                );
+                ("/bin/sh", vec!["-c".to_string(), script])
+            })
+            .collect();
+        let commands_ref: Vec<_> = commands
+            .iter()
+            .map(|(cmd, args)| (*cmd, args.iter().map(|s| s.as_str()).collect::<Vec<_>>()))
+            .collect();
+        let children = mirage.spawn_async_ref(commands_ref)?;
+        assert_eq!(children.len(), N);
+
+        let streams: Vec<_> = children
+            .into_iter()
+            .map(|child| child.stream_output())
+            .collect::<anyhow::Result<Vec<_>>>()?;
+
+        let mut outputs = Vec::new();
+        for (i, mut stream) in streams.into_iter().enumerate() {
+            let rx = stream.stdout.take().expect("stdout piped");
+            let mut bytes = Vec::new();
+            while let Ok(chunk) = rx.recv() {
+                bytes.extend_from_slice(&chunk);
+            }
+            outputs.push(String::from_utf8_lossy(&bytes).to_string());
+            let status = stream.wait()?;
+            assert_eq!(status.code(), Some(20 + i as i32));
+        }
+
+        for (i, out) in outputs.iter().enumerate() {
+            assert_eq!(out, &format!("done-{i}\n"));
+            let file_path = gauntlet.bind("/work").join(format!("guest_{i}.txt"));
+            let content = fs::read_to_string(&file_path)?;
+            assert_eq!(content, format!("payload-{i}"));
+        }
+
+        Ok::<(), anyhow::Error>(())
+    })?;
+    Ok(())
+}
+
+/// `spawn_in_guest` + `exit_code` probe + `join`, non-blocking.
+#[apply(gauntlet_test)]
+fn test_guest_closure_spawn_then_join(#[case] gauntlet: Gauntlet) -> Result<()> {
+    if !gauntlet.is_library() {
+        return Ok(());
+    }
+    let mirage = case_mirage(&gauntlet).stdout(Stdio::null());
+    let print_entry = register_guest_entrypoint!(&mirage, print_impl);
+    let mut task = print_entry.spawn("hi".to_string())?;
+    // May already be done (the entry is tiny), but the probe must be callable
+    // and consistent with join's status.
+    let _probe = task.exit_code();
+    let out = task.join()?;
+    assert_eq!(out, "echo:hi");
+    Ok(())
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct WriteFilePayload {
+    path: String,
+    content: String,
+}
+
+#[derive(serde::Serialize, serde::Deserialize, PartialEq, Debug)]
+struct WriteFileOut {
+    wrote: usize,
+}
+
+fn write_file_impl(payload: WriteFilePayload) -> GuestResult<WriteFileOut, String> {
+    fs::write(&payload.path, &payload.content).map_err(|e| format!("{e}"))?;
+    Ok(WriteFileOut {
+        wrote: payload.content.len(),
+    })
+}
+
+/// The closure's writes go through the VFS with CoW semantics: a write to a
+/// path under an overlay mount lands in the overlay's **upper** layer (copy-up
+/// from inside a closure).
+#[apply(gauntlet_test)]
+fn test_guest_closure_writes_through_overlay(#[case] gauntlet: Gauntlet) -> Result<()> {
+    if !gauntlet.is_library() {
+        return Ok(());
+    }
+    let gauntlet = gauntlet.with_basic_tmp_overlay_mount("/work", |overlay| {
+        fs::write(overlay.lower("immutable.txt"), "lower content")?;
+        Ok(())
+    });
+    let mirage = case_mirage(&gauntlet);
+    let write_file = register_guest_entrypoint!(&mirage, write_file_impl);
+    let out: WriteFileOut = write_file.run(WriteFilePayload {
+        path: "/work/from_closure.txt".to_string(),
+        content: "written inside the VFS".to_string(),
+    })?;
+    assert_eq!(out, WriteFileOut { wrote: 22 });
+    // CoW: the new file must land in the overlay's upper layer.
+    let upper = gauntlet.overlay("/work").upper("from_closure.txt");
+    assert!(
+        upper.exists(),
+        "the closure's write must land in the upper layer"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&upper).unwrap(),
+        "written inside the VFS"
+    );
+    // The lower layer stays untouched.
+    assert!(!gauntlet.overlay("/work").lower("from_closure.txt").exists());
+    Ok(())
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct InheritFdPayload {
+    fd: mirage::InheritedFd,
+}
+
+#[derive(serde::Serialize, serde::Deserialize, PartialEq, Debug)]
+struct InheritFdOut {
+    bytes: Vec<u8>,
+}
+
+fn read_inherited_fd_impl(payload: InheritFdPayload) -> GuestResult<InheritFdOut, String> {
+    use std::io::Read;
+    // SAFETY: `InheritedFd`'s deserialization validated the fd is open.
+    let mut file = unsafe { fs::File::from_raw_fd(payload.fd.raw()) };
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).map_err(|e| format!("{e}"))?;
+    Ok(InheritFdOut { bytes })
+}
+
+/// An inherited pipe read end crosses into the guest (CLOEXEC cleared for the
+/// spawn, restored after); the closure reads it to EOF inside the VFS.
+#[apply(gauntlet_test)]
+fn test_guest_closure_inherited_pipe_fd(#[case] gauntlet: Gauntlet) -> Result<()> {
+    if !gauntlet.is_library() {
+        return Ok(());
+    }
+    let (read_end, write_end) = test_pipe();
+    let payload = b"fd-inherited payload";
+    unsafe {
+        let n = libc::write(
+            write_end,
+            payload.as_ptr() as *const libc::c_void,
+            payload.len(),
+        );
+        assert_eq!(n, payload.len() as isize);
+        libc::close(write_end);
+    }
+    let mirage = case_mirage(&gauntlet).inherit_fd(read_end);
+    let read_inherited_fd = register_guest_entrypoint!(&mirage, read_inherited_fd_impl);
+    let out: InheritFdOut = read_inherited_fd.run(InheritFdPayload {
+        fd: mirage::InheritedFd::new(read_end),
+    })?;
+    assert_eq!(out.bytes, payload);
+    unsafe { libc::close(read_end) };
+    Ok(())
+}
+
+/// Streaming: a producer thread writes > a pipe buffer while the closure
+/// drains the inherited fd incrementally — no full buffering in the parent,
+/// no deadlock (the closure's reads unblock the producer).
+#[apply(gauntlet_test)]
+fn test_guest_closure_inherited_fd_streaming(#[case] gauntlet: Gauntlet) -> Result<()> {
+    if !gauntlet.is_library() {
+        return Ok(());
+    }
+    // The write end must be CLOEXEC: the guest inherits every non-CLOEXEC fd
+    // at spawn, so a held-open write end would be inherited too and EOF would
+    // never fire. `inherit_fd(read_end)` clears CLOEXEC on the read end only.
+    let mut fds = [0; 2];
+    assert_eq!(
+        unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) },
+        0,
+        "pipe2 failed"
+    );
+    let (read_end, write_end) = (fds[0], fds[1]);
+    let payload = vec![0xabu8; 256 * 1024]; // > 64KB pipe buffer
+    let payload_len = payload.len();
+    thread::spawn(move || {
+        let mut off = 0;
+        while off < payload.len() {
+            let n = unsafe {
+                libc::write(
+                    write_end,
+                    payload[off..].as_ptr() as *const libc::c_void,
+                    payload.len() - off,
+                )
+            };
+            assert!(n > 0, "producer write failed");
+            off += n as usize;
+        }
+        unsafe { libc::close(write_end) };
+    });
+    let mirage = case_mirage(&gauntlet).inherit_fd(read_end);
+    let read_inherited_fd = register_guest_entrypoint!(&mirage, read_inherited_fd_impl);
+    let out: InheritFdOut = read_inherited_fd.run(InheritFdPayload {
+        fd: mirage::InheritedFd::new(read_end),
+    })?;
+    assert_eq!(out.bytes.len(), payload_len);
+    assert!(out.bytes.iter().all(|&b| b == 0xab));
+    unsafe { libc::close(read_end) };
+    Ok(())
+}
+
+/// Child-side validation: a closed fd is a clean `Err` from `join` (the
+/// Child-side validation: an `InheritedFd` env value whose number the parent
+/// never announced (no matching `inherit_fd`) is a clean `Err` from `join` —
+/// deterministic, unlike a closed-before-spawn number, whose slot the guest
+/// may have reused for an internal fd (undetectable by number alone).
+#[apply(gauntlet_test)]
+fn test_guest_closure_inherited_fd_not_announced(#[case] gauntlet: Gauntlet) -> Result<()> {
+    if !gauntlet.is_library() {
+        return Ok(());
+    }
+    let (read_end, _write_end) = test_pipe();
+    // Deliberately NOT inherit_fd(read_end): the payload claims a number the
+    // parent never announced.
+    let mirage = case_mirage(&gauntlet);
+    let read_inherited_fd = register_guest_entrypoint!(&mirage, read_inherited_fd_impl);
+    let err: std::result::Result<InheritFdOut, GuestError<String>> =
+        read_inherited_fd.run(InheritFdPayload {
+            fd: mirage::InheritedFd::new(read_end),
+        });
+    let msg = err.unwrap_err().to_string();
+    assert!(
+        msg.contains("not in the inherited set"),
+        "unexpected error: {msg}"
+    );
+    unsafe { libc::close(read_end) };
+    Ok(())
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct WriteInheritFdPayload {
+    fd: mirage::InheritedFd,
+}
+
+fn write_inherited_fd_impl(payload: WriteInheritFdPayload) -> GuestResult<(), String> {
+    use std::io::Write;
+    // SAFETY: validated open by `InheritedFd`'s deserialization.
+    let mut file = unsafe { fs::File::from_raw_fd(payload.fd.raw()) };
+    file.write_all(b"hello from the guest")
+        .map_err(|e| format!("{e}"))?;
+    Ok(())
+}
+
+/// The closure can also WRITE to an inherited fd — here a socket pair: the
+/// guest writes a response through the inherited end, the parent reads it
+/// from the peer.
+#[apply(gauntlet_test)]
+fn test_guest_closure_inherited_socket_writeback(#[case] gauntlet: Gauntlet) -> Result<()> {
+    if !gauntlet.is_library() {
+        return Ok(());
+    }
+    use std::io::Read;
+    let (a, mut b) = UnixStream::pair()?;
+    let mirage = case_mirage(&gauntlet).inherit_fd(a.as_raw_fd());
+    let write_inherited_fd = register_guest_entrypoint!(&mirage, write_inherited_fd_impl);
+    let _: () = write_inherited_fd.run(WriteInheritFdPayload {
+        fd: mirage::InheritedFd::new(a.as_raw_fd()),
+    })?;
+    let mut buf = vec![0u8; 64];
+    let n = b.read(&mut buf)?;
+    assert_eq!(&buf[..n], b"hello from the guest");
+    Ok(())
+}
+
+/// Guest-supplied bad buffers (`PROT_NONE`) must return `-EFAULT` to the
+/// calling syscall without killing the tracee or mutating tracer state.
+#[apply(gauntlet_test)]
+fn test_guest_buffer_efault_returns_errno_without_killing_guest(
+    #[case] gauntlet: Gauntlet,
+) -> Result<()> {
+    if !gauntlet.is_library() {
+        return Ok(());
+    }
+    let gauntlet = gauntlet.with_tmp_bind_mount("/virtual/sub", AccessMode::ReadOnly, |host| {
+        fs::write(host.join("hello.txt"), "hi")?;
+        Ok(())
+    });
+    let mirage = case_mirage(&gauntlet).uid(0).gid(0);
+    let probe = register_guest_entrypoint!(&mirage, |_unused: ()| -> GuestResult<(), String> {
+        let expect_efault = |name: &str, rc: libc::c_long| -> std::result::Result<(), String> {
+            let errno = io::Error::last_os_error().raw_os_error().unwrap_or(0);
+            if rc != -1 || errno != libc::EFAULT {
+                return Err(format!(
+                    "{name}: expected (-1, EFAULT={}), got ({rc}, {errno})",
+                    libc::EFAULT
+                ));
+            }
+            Ok(())
+        };
+
+        let bad_ptr = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                4096,
+                libc::PROT_NONE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        if bad_ptr == libc::MAP_FAILED {
+            return Err(format!("mmap failed: {}", io::Error::last_os_error()));
+        }
+
+        let res = (|| -> std::result::Result<(), String> {
+            // 1. getdents64 with bad buffer returns EFAULT and leaves offset intact.
+            let fd = unsafe {
+                libc::open(
+                    c"/virtual/sub".as_ptr(),
+                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+                )
+            };
+            if fd < 0 {
+                return Err(format!("open failed: {}", io::Error::last_os_error()));
+            }
+            let rc = unsafe { libc::syscall(libc::SYS_getdents64, fd, bad_ptr, 1024usize) };
+            expect_efault("getdents64", rc)?;
+
+            let mut dir_buf = [0u8; 1024];
+            let n = unsafe {
+                libc::syscall(
+                    libc::SYS_getdents64,
+                    fd,
+                    dir_buf.as_mut_ptr(),
+                    dir_buf.len(),
+                )
+            };
+            unsafe { libc::close(fd) };
+            if n <= 0 {
+                return Err(format!(
+                    "getdents64 follow-up failed: {n} ({})",
+                    io::Error::last_os_error()
+                ));
+            }
+            if !dir_buf[..n as usize]
+                .windows(b"hello.txt".len())
+                .any(|w| w == b"hello.txt")
+            {
+                return Err("getdents64 follow-up missing hello.txt".into());
+            }
+
+            // 2. statx on virtual ancestor dir with bad buffer (raw syscall so musl's fstatat
+            //    wrapper doesn't SIGSEGV copying into bad_ptr).
+            let rc = unsafe {
+                libc::syscall(
+                    libc::SYS_statx,
+                    libc::AT_FDCWD,
+                    c"/virtual".as_ptr(),
+                    0i32,
+                    0x07FFu32,
+                    bad_ptr,
+                )
+            };
+            expect_efault("statx(/virtual)", rc)?;
+
+            // 3. getresuid / getresgid with bad output pointer.
+            let mut a: u32 = 0;
+            let mut b: u32 = 0;
+            let rc = unsafe { libc::syscall(libc::SYS_getresuid, &mut a, &mut b, bad_ptr) };
+            expect_efault("getresuid", rc)?;
+            let rc = unsafe { libc::syscall(libc::SYS_getresgid, &mut a, &mut b, bad_ptr) };
+            expect_efault("getresgid", rc)?;
+
+            // 4. prlimit64 (bad new_limit, bad old_limit) preserves existing limit.
+            let mut initial = [0u64; 2];
+            let rc = unsafe {
+                libc::syscall(
+                    libc::SYS_prlimit64,
+                    0i32,
+                    libc::RLIMIT_NOFILE,
+                    std::ptr::null::<u64>(),
+                    initial.as_mut_ptr(),
+                )
+            };
+            if rc != 0 {
+                return Err(format!(
+                    "prlimit64 get failed: {}",
+                    io::Error::last_os_error()
+                ));
+            }
+            let rc = unsafe {
+                libc::syscall(
+                    libc::SYS_prlimit64,
+                    0i32,
+                    libc::RLIMIT_NOFILE,
+                    bad_ptr,
+                    std::ptr::null_mut::<u64>(),
+                )
+            };
+            expect_efault("prlimit64(bad new)", rc)?;
+            let new_lim = [initial[0].saturating_sub(1), initial[1]];
+            let rc = unsafe {
+                libc::syscall(
+                    libc::SYS_prlimit64,
+                    0i32,
+                    libc::RLIMIT_NOFILE,
+                    new_lim.as_ptr(),
+                    bad_ptr,
+                )
+            };
+            expect_efault("prlimit64(bad old)", rc)?;
+            let mut after = [0u64; 2];
+            let rc = unsafe {
+                libc::syscall(
+                    libc::SYS_prlimit64,
+                    0i32,
+                    libc::RLIMIT_NOFILE,
+                    std::ptr::null::<u64>(),
+                    after.as_mut_ptr(),
+                )
+            };
+            if rc != 0 || after != initial {
+                return Err(format!(
+                    "prlimit64 mutated state on EFAULT: initial={initial:?}, after={after:?}, rc={rc}"
+                ));
+            }
+
+            #[cfg(target_arch = "x86_64")]
+            {
+                let rc =
+                    unsafe { libc::syscall(libc::SYS_getrlimit, libc::RLIMIT_NOFILE, bad_ptr) };
+                expect_efault("getrlimit", rc)?;
+                let rc =
+                    unsafe { libc::syscall(libc::SYS_setrlimit, libc::RLIMIT_NOFILE, bad_ptr) };
+                expect_efault("setrlimit", rc)?;
+            }
+
+            // 5. setgroups / getgroups with bad pointers.
+            let rc = unsafe { libc::syscall(libc::SYS_setgroups, 1usize, bad_ptr) };
+            expect_efault("setgroups", rc)?;
+            let groups = [42u32];
+            let rc = unsafe { libc::syscall(libc::SYS_setgroups, 1usize, groups.as_ptr()) };
+            if rc != 0 {
+                return Err(format!(
+                    "setgroups valid failed: {}",
+                    io::Error::last_os_error()
+                ));
+            }
+            let rc = unsafe { libc::syscall(libc::SYS_getgroups, 1usize, bad_ptr) };
+            expect_efault("getgroups", rc)?;
+
+            Ok(())
+        })();
+
+        unsafe { libc::munmap(bad_ptr, 4096) };
+        res?;
+        Ok(())
+    });
+    let _: () = probe(())?;
+    Ok(())
+}
+
+/// Guest-supplied bad/unmapped pointers (including partial reads straddling a
+/// `PROT_NONE` guard page) across `openat`, `openat2`, `chdir`, `execve`, and
+/// `bind`/`connect` must return `-EFAULT`/`-EINVAL`/`-ENOTSOCK`/`-EADDRINUSE`
+/// without crashing the tracer or killing the guest or mutating overlay upper.
+#[apply(gauntlet_test)]
+fn test_guest_efault_on_entry_syscalls_does_not_kill_guest(
+    #[case] gauntlet: Gauntlet,
+) -> Result<()> {
+    if !gauntlet.is_library() {
+        return Ok(());
+    }
+
+    let ovl_tmp = tempfile::tempdir()?;
+    let ovl_lower = ovl_tmp.path().join("lo");
+    let ovl_upper = ovl_tmp.path().join("up");
+    fs::create_dir_all(ovl_lower.join("sub"))?;
+    fs::create_dir_all(&ovl_upper)?;
+    fs::write(ovl_lower.join("existing.txt"), "keep")?;
+
+    let mut mounts = gauntlet.mounts.clone();
+    mounts.push(mirage::Mount::Overlay {
+        mount_point: std::path::PathBuf::from("/ef_ovl"),
+        layers: vec![
+            mirage::tracer::vfs::OverlayLayer::Lower {
+                path: ovl_lower.clone(),
+            },
+            mirage::tracer::vfs::OverlayLayer::Upper {
+                path: ovl_upper.clone(),
+            },
+        ],
+    });
+    let gauntlet = gauntlet.with_mounts(mounts);
+
+    let mirage = case_mirage(&gauntlet);
+    let probe = register_guest_entrypoint!(&mirage, |_unused: ()| -> GuestResult<(), String> {
+        let last_err = || io::Error::last_os_error().raw_os_error().unwrap_or(0);
+        let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
+        let mapping = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                page_size * 2,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        if mapping == libc::MAP_FAILED {
+            return Err(format!("mmap failed: {}", last_err()));
+        }
+        let guard = unsafe { mapping.cast::<u8>().add(page_size) };
+        if unsafe { libc::mprotect(guard.cast(), page_size, libc::PROT_NONE) } != 0 {
+            return Err(format!("mprotect failed: {}", last_err()));
+        }
+
+        let mut failures = Vec::new();
+        let mut expect_errno = |label: &str, rc: libc::c_long, expected: i32| {
+            let err = last_err();
+            if rc != -1 || err != expected {
+                failures.push(format!(
+                    "{label}: expected (-1, {expected}), got ({rc}, {err})"
+                ));
+            }
+        };
+
+        // 1. openat with unmapped path pointer.
+        let rc = unsafe {
+            libc::syscall(
+                libc::SYS_openat,
+                libc::AT_FDCWD,
+                guard,
+                libc::O_RDONLY,
+                0u32,
+            )
+        };
+        expect_errno("openat(bad_path)", rc, libc::EFAULT);
+
+        // 2. openat2 with unmapped open_how pointer.
+        let sys_openat2 = mirage::registry::generated::Sysnr::openat2.id() as libc::c_long;
+        let rc = unsafe {
+            libc::syscall(
+                sys_openat2,
+                libc::AT_FDCWD,
+                c"/ef_ovl/existing.txt".as_ptr(),
+                guard,
+                24usize,
+            )
+        };
+        expect_errno("openat2(bad_how)", rc, libc::EFAULT);
+
+        // 3. chdir with unmapped path pointer.
+        let rc = unsafe { libc::syscall(libc::SYS_chdir, guard) };
+        expect_errno("chdir(bad_path)", rc, libc::EFAULT);
+
+        // 4. execve with unmapped path, unmapped argv, and unmapped envp.
+        let rc = unsafe {
+            libc::syscall(
+                libc::SYS_execve,
+                guard,
+                std::ptr::null::<*const libc::c_char>(),
+                std::ptr::null::<*const libc::c_char>(),
+            )
+        };
+        expect_errno("execve(bad_path)", rc, libc::EFAULT);
+
+        let rc = unsafe {
+            libc::syscall(
+                libc::SYS_execve,
+                c"/bin/true".as_ptr(),
+                guard,
+                std::ptr::null::<*const libc::c_char>(),
+            )
+        };
+        expect_errno("execve(bad_argv)", rc, libc::EFAULT);
+
+        let argv_ok: [*const libc::c_char; 2] = [c"/bin/true".as_ptr(), std::ptr::null()];
+        let rc = unsafe {
+            libc::syscall(
+                libc::SYS_execve,
+                c"/bin/true".as_ptr(),
+                argv_ok.as_ptr(),
+                guard,
+            )
+        };
+        expect_errno("execve(bad_envp)", rc, libc::EFAULT);
+
+        // 5. AF_UNIX bind/connect partial-read page-straddling tests and addrlen bounds.
+        let sock = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0) };
+        if sock < 0 {
+            return Err(format!("socket failed: {}", last_err()));
+        }
+
+        // Straddling 1 byte before PROT_NONE (previously panicked on family_bytes[1]).
+        let one_before_guard = unsafe { guard.sub(1) };
+        unsafe { *one_before_guard = (libc::AF_UNIX as u16).to_ne_bytes()[0] };
+        let rc = unsafe { libc::bind(sock, one_before_guard.cast(), 16) } as libc::c_long;
+        expect_errno("bind(1-byte straddling family)", rc, libc::EFAULT);
+
+        // Straddling inside sun_path (2-byte family + 4 bytes of path readable, rest PROT_NONE).
+        let six_before_guard = unsafe { guard.sub(6) };
+        let fam = (libc::AF_UNIX as u16).to_ne_bytes();
+        unsafe {
+            *six_before_guard = fam[0];
+            *six_before_guard.add(1) = fam[1];
+            std::ptr::copy_nonoverlapping(b"/ef_".as_ptr(), six_before_guard.add(2), 4);
+        }
+        let rc = unsafe { libc::bind(sock, six_before_guard.cast(), 20) } as libc::c_long;
+        expect_errno("bind(straddling sun_path)", rc, libc::EFAULT);
+
+        // Negative addrlen and oversized addrlen (> sizeof(sockaddr_un) == 110) must be EINVAL.
+        let mut big_addr = [0u8; 128];
+        big_addr[0..2].copy_from_slice(&fam);
+        let p = b"/ef_ovl/oversize.sock";
+        big_addr[2..2 + p.len()].copy_from_slice(p);
+        let rc = unsafe {
+            libc::syscall(
+                libc::SYS_bind,
+                sock,
+                big_addr.as_ptr(),
+                (-1i32) as libc::c_long,
+            )
+        };
+        expect_errno("bind(negative addrlen)", rc, libc::EINVAL);
+
+        let rc =
+            unsafe { libc::syscall(libc::SYS_bind, sock, big_addr.as_ptr(), 115 as libc::c_long) };
+        expect_errno("bind(addrlen > 110)", rc, libc::EINVAL);
+
+        // bind on non-socket FD must fail with ENOTSOCK and NOT create upper/sub.
+        let mut sub_addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+        sub_addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+        let sub_path = b"/ef_ovl/sub/nosock.sock";
+        for (i, &b) in sub_path.iter().enumerate() {
+            sub_addr.sun_path[i] = b as libc::c_char;
+        }
+        let sub_len = (2 + sub_path.len() + 1) as libc::socklen_t;
+        let reg_fd = unsafe { libc::open(c"/ef_ovl/existing.txt".as_ptr(), libc::O_RDONLY) };
+        if reg_fd >= 0 {
+            let rc = unsafe {
+                libc::bind(
+                    reg_fd,
+                    (&sub_addr as *const libc::sockaddr_un).cast(),
+                    sub_len,
+                )
+            } as libc::c_long;
+            expect_errno("bind(non-socket fd)", rc, libc::ENOTSOCK);
+            unsafe { libc::close(reg_fd) };
+        }
+
+        // bind on already-existing lower file must fail with EADDRINUSE and NOT copy it up.
+        let mut ex_addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+        ex_addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+        let ex_path = b"/ef_ovl/existing.txt";
+        for (i, &b) in ex_path.iter().enumerate() {
+            ex_addr.sun_path[i] = b as libc::c_char;
+        }
+        let ex_len = (2 + ex_path.len() + 1) as libc::socklen_t;
+        let rc = unsafe { libc::bind(sock, (&ex_addr as *const libc::sockaddr_un).cast(), ex_len) }
+            as libc::c_long;
+        expect_errno("bind(existing lower file)", rc, libc::EADDRINUSE);
+
+        unsafe {
+            libc::close(sock);
+            libc::munmap(mapping, page_size * 2);
+        }
+
+        if !failures.is_empty() {
+            return Err(failures.join("\n"));
+        }
+        Ok(())
+    });
+    let _: () = probe(())?;
+
+    assert!(
+        !ovl_upper.join("sub").exists(),
+        "failed bind on non-socket FD must not create upper/sub"
+    );
+    assert!(
+        !ovl_upper.join("existing.txt").exists(),
+        "failed bind on existing lower file must not copy it up to upper"
+    );
+    Ok(())
+}
+
+/// 16 concurrent `spawn_async` workers running VFS I/O must finish quickly
+/// without cross-hypervisor SIGCHLD wakeup stealing (zero 500ms stalls).
+#[test]
+fn test_spawn_async_16_workers_no_sigchld_stalls() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let work = tmp.path().join("work");
+    fs::create_dir_all(&work)?;
+
+    let mirage = mirage::Mirage::new()
+        .mount(mirage::Mount::Bind {
+            mount_point: std::path::PathBuf::from("/work"),
+            host: work.clone(),
+            mode: Some(AccessMode::ReadWrite),
+        })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    const N: usize = 16;
+    let commands: Vec<(&str, Vec<String>)> = (0..N)
+        .map(|i| {
+            (
+                "/bin/sh",
+                vec![
+                    "-c".to_string(),
+                    format!("printf 'w-{i}' > /work/w_{i}.txt && printf 'ok-{i}\\n'"),
+                ],
+            )
+        })
+        .collect();
+    let commands_ref: Vec<_> = commands
+        .iter()
+        .map(|(c, a)| (*c, a.iter().map(|s| s.as_str()).collect::<Vec<_>>()))
+        .collect();
+
+    let start = std::time::Instant::now();
+    let children = mirage.spawn_async_ref(commands_ref)?;
+    let mut outputs = Vec::with_capacity(N);
+    for child in children {
+        let out = child.output()?;
+        assert!(out.status.success());
+        outputs.push(String::from_utf8_lossy(&out.stdout).into_owned());
+    }
+    let elapsed = start.elapsed();
+
+    for (i, out) in outputs.iter().enumerate() {
+        assert_eq!(out, &format!("ok-{i}\n"));
+        assert_eq!(
+            fs::read_to_string(work.join(format!("w_{i}.txt")))?,
+            format!("w-{i}")
+        );
+    }
+    // Under parallel e2e execution on mobile devices, SPAWN_LOCK/CPU
+    // contention pushes the 16-worker batch to ~7s (standalone is ~1.5s),
+    // whereas actual 500ms-per-stop SIGCHLD wakeup stealing stalls well past 15s.
+    assert!(
+        elapsed < std::time::Duration::from_secs(if cfg!(target_os = "android") { 15 } else { 2 }),
+        "16 concurrent spawn_async workers stalled: took {elapsed:?}"
+    );
+    Ok(())
+}

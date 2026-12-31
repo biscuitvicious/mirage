@@ -94,7 +94,7 @@ Unit tests live in `#[cfg(test)] mod tests` (inline up to ~400 lines, or split o
    and type conversions. Fast, no external dependencies.
 2. **Integration tests** (in `crates/mirage/tests/e2e_*.rs`) — cover feature-level workflows via
    Gauntlet harness and rstest. Each feature gets a dedicated test file or set of tests.
-   Model new files on `crates/mirage/tests/e2e_gauntlet.rs`.
+   Model new files on `crates/mirage/tests/e2e.rs`.
 3. **Gauntlet suite** (1470+ tests, cross-compiled targets) — regression suite that
    must stay green across all refactors. Run via `./scripts/check.sh --pre-commit`.
 

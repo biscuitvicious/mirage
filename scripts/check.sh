@@ -37,9 +37,9 @@ Options:
   --no-build           Skip build and test phases (alias: --no-test)
   --no-test            Skip build and test phases (alias: --no-build)
   --unit-only          Run unit tests only (--lib --bins), skipping integration tests
-  --gauntlet           Run unit tests + e2e_gauntlet on the primary target
+  --gauntlet           Run unit tests + e2e on the primary target
   --integration-test   Accepted for compatibility (host integration tests run by default)
-  --benchmark-test     Run ignored benchmark suite (e2e_bench)
+  --benchmark-test     Run ignored benchmark suite (e2e::bench)
   --target <triple>    Explicitly pass --target <triple> and verify only that target
   --jobs <n|auto|all>  Override CARGO_BUILD_JOBS (default: auto = 3/4 cores)
   -h, --help           Show this help message
@@ -493,9 +493,9 @@ run_host_tests() {
 
     if [ "$benchmark_test" = true ]; then
         echo "-----{ BENCHMARK TEST }-----"
-        cargo test --workspace --test e2e_bench \
+        cargo test --workspace --test e2e \
             ${target_args[@]+"${target_args[@]}"} \
-            -- --ignored --no-capture
+            -- bench:: --ignored --no-capture
     elif [ "$unit_only" = true ]; then
         echo "-----{ BUILD TESTS: UNIT (--no-run) }-----"
         cargo test --quiet --workspace --no-run --lib --bins \
@@ -504,14 +504,14 @@ run_host_tests() {
         cargo test --quiet --workspace --lib --bins \
             ${target_args[@]+"${target_args[@]}"}
     elif [ "$gauntlet_test" = true ]; then
-        echo "-----{ BUILD TESTS: UNIT + GAUNTLET (--no-run) }-----"
-        cargo test --quiet --workspace --no-run --lib --bins --test e2e_gauntlet \
+        echo "-----{ BUILD TESTS: UNIT + E2E (--no-run) }-----"
+        cargo test --quiet --workspace --no-run --lib --bins --test e2e \
             ${target_args[@]+"${target_args[@]}"}
         echo "-----{ TEST: UNIT (WARM) }-----"
         cargo test --quiet --workspace --lib --bins \
             ${target_args[@]+"${target_args[@]}"}
-        echo "-----{ TEST: E2E_GAUNTLET (WARM) }-----"
-        cargo test --quiet --workspace --test e2e_gauntlet \
+        echo "-----{ TEST: E2E (WARM) }-----"
+        cargo test --quiet --workspace --test e2e \
             ${target_args[@]+"${target_args[@]}"}
     else
         echo "-----{ BUILD TESTS: UNIT + INTEGRATION (--no-run) }-----"

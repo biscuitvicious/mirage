@@ -167,7 +167,7 @@ mod tests {
 
     /// `Mirage::pipe` and `Pipeline::new` both construct a pipeline (the
     /// wiring + concurrency semantics are covered e2e in
-    /// `tests/e2e_process.rs`).
+    /// `tests/e2e/process.rs`).
     #[test]
     fn test_pipeline_construction_smoke() {
         let _ = Mirage::new().pipe(Mirage::new());

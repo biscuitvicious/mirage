@@ -3,7 +3,7 @@
 The layer rules for `Overlay` mounts in Mirage's VFS. Every behavior below is
 established by unit tests in `src/tracer/vfs/tests/overlay_layers.rs` (the
 scenario series) and `src/tracer/vfs/tests/mode.rs` (access-mode control);
-the e2e equivalents live in `tests/e2e_gauntlet.rs`.
+the e2e equivalents live in `crates/mirage/tests/e2e/overlay.rs`.
 
 ## The model
 

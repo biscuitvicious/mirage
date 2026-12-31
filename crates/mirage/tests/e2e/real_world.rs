@@ -1,14 +1,10 @@
 use std::fs::{self, create_dir, write};
 
-use gauntlet::Result;
-use rstest::rstest;
-use rstest_reuse::{self, *};
-
-use gauntlet::*;
+use crate::{GAUNTLET_ENV, alpine_test};
+use gauntlet::{Result, *};
 use mirage::AccessMode;
-
-define_gauntlet_env!();
-define_alpine_test_template!();
+use rstest::rstest;
+use rstest_reuse::apply;
 
 #[apply(alpine_test)]
 fn test_data_processing_pipeline(#[case] gauntlet: Gauntlet) -> Result<()> {

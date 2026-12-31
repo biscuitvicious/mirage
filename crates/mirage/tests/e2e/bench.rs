@@ -1,12 +1,10 @@
 use std::fs::write;
 
+use crate::{GAUNTLET_ENV, block_on, gauntlet_test};
 use gauntlet::*;
 use mirage::AccessMode;
 use rstest::rstest;
-use rstest_reuse::{self, *};
-
-define_gauntlet_env!();
-define_gauntlet_test_template!();
+use rstest_reuse::apply;
 
 #[apply(gauntlet_test)]
 #[ignore = "benchmark"]
@@ -91,32 +89,6 @@ fn test_mixed_io_and_nop(#[case] gauntlet: Gauntlet) -> Result<()> {
         .ok();
 
     Ok(())
-}
-
-/// Minimal `block_on` for the async bench: the hypervisor future blocks its
-/// driving thread internally (`pump(None)`), so a single poll completes it.
-fn block_on<F: std::future::Future>(f: F) -> F::Output {
-    use std::{
-        pin::pin,
-        task::{Context, Poll, RawWaker, RawWakerVTable, Waker},
-    };
-    fn noop_raw() -> RawWaker {
-        fn clone(_: *const ()) -> RawWaker {
-            noop_raw()
-        }
-        fn wake(_: *const ()) {}
-        fn wake_by_ref(_: *const ()) {}
-        fn drop(_: *const ()) {}
-        static VTABLE: RawWakerVTable = RawWakerVTable::new(clone, wake, wake_by_ref, drop);
-        RawWaker::new(std::ptr::null(), &VTABLE)
-    }
-    // SAFETY: the vtable is valid for the lifetime of the poll below.
-    let waker = unsafe { Waker::from_raw(noop_raw()) };
-    let mut cx = Context::from_waker(&waker);
-    match pin!(f).poll(&mut cx) {
-        Poll::Ready(v) => v,
-        Poll::Pending => panic!("the hypervisor future must complete in a single poll"),
-    }
 }
 
 /// Phase 11: the same io_loop workload driven through the **async**

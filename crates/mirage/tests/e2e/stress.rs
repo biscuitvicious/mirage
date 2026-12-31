@@ -1,12 +1,12 @@
-use gauntlet::{Result, *};
-use rstest::rstest;
-use rstest_reuse::{self, *};
 use std::fs::{self, create_dir, write};
 
-define_gauntlet_env!();
-define_gauntlet_test_template!();
+use crate::{GAUNTLET_ENV, gauntlet_test};
+use gauntlet::{Result, *};
+use rstest::rstest;
+use rstest_reuse::apply;
 
 const STRESS_WORKERS: usize = if cfg!(target_os = "android") { 5 } else { 10 };
+
 const NUM_BASE_FILES: usize = 50;
 
 #[apply(gauntlet_test)]

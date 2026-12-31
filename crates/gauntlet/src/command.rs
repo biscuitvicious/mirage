@@ -342,7 +342,7 @@ impl Command {
 
     /// Echo the tracer's `[bench]` stats lines to the console (stderr) as they
     /// stream over the log channel. Intended for the benchmark suite
-    /// (`e2e_bench.rs`); off by default so routine e2e runs stay quiet.
+    /// (`tests/e2e/bench.rs`); off by default so routine e2e runs stay quiet.
     pub fn bench_echo(mut self) -> Self {
         self.bench_echo = true;
         self

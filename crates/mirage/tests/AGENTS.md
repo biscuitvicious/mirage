@@ -4,14 +4,23 @@
 
 ## Structure
 
+All E2E integration tests compile into a single Cargo integration test binary (`e2e.rs`, with `#[path = "e2e/<category>.rs"]` submodules) so shared helpers and the `GAUNTLET_ENV` fixture live in one place and Android/CI only links and pushes one test binary.
+
 | File | Focus |
 |------|-------|
-| `e2e_gauntlet.rs` | CoW, whiteout, rename, mount semantics, symlinks, permissions, bootstrap hygiene (root-jail exec, inherited-fd), UTS virtualization (`--hostname` across `uname -n`, `hostname`, `$HOSTNAME`) — the mount/VFS suite on the shared `gauntlet_test` template |
-| `e2e_process.rs` | Process API (Phases 5-8): `Stdio` redirection, `start()`/`Child` handle, `output()` capture, `stream_output()`/`stream_lines()` streaming, `pipe()` pipelines (text flow, MB-scale, early-close SIGPIPE, EOF propagation), `start_many()` multiplexed guests (per-child statuses, loop-serviced streams, MB output, clean batch failure), `run_in_guest`/`spawn_in_guest` closures (env→result round-trip, read through a bind mount, CoW write through an overlay, piped stdout, panic→error, unknown-entry fail-fast, multithreaded embedder, byte-level `uname` UTS fields: `nodename` NUL termination and passthrough fields, virtual `nodename`/`domainname` byte placement, exact 64-byte boundary, `getdomainname(3)`, `sethostname`/`setdomainname` `EPERM`/`EINVAL`/`EFAULT`/embedded-NUL/empty-name/fork-inheritance semantics) — on the **same** shared `gauntlet_test` template, skipping the binary-backend cases (embedder API is in-process only) |
-| `e2e_stress.rs` | Deep nesting, batch ops, stress tests |
-| `e2e_threading.rs` | Multi-threaded fork/clone scenarios |
-| `e2e_real_world.rs` | Real-world scenario tests |
-| `e2e_bench.rs` | Benchmark tests (ignored by default): io_loop / mixed / tar_stress workloads, each on the blocking path and (Phase 11) on the async `run_async` pump path |
+| `e2e.rs` | Crate root: `define_gauntlet_env!()`, `define_gauntlet_test_template!()`, `define_alpine_test_template!()`, and shared helpers (`case_mirage`, `block_on`, `get_host_uname`, `guest_kernel_release`, `guest_supports_close_range`, `guest_supports_openat2`, `find_unused_fd`, `is_perm_denied`, `host_allows_*`) |
+| `e2e/bench.rs` | Benchmark tests (ignored by default): `io_loop` / `mixed` / `tar_stress` workloads on blocking and async `run_async` pump paths (`bench::`) |
+| `e2e/bootstrap.rs` | Bootstrap hygiene (root-jail exec, inherited-fd, large payload), shell/execve/shebang parsing, non-UTF-8 args/env, `--clear-env`, scratch dynamic growth |
+| `e2e/fds_and_ipc.rs` | `close_range`, `dup2`/`dup3`, synthetic FDs, lower FD CoW protection, `AF_UNIX` bind/connect/dgram/`SCM_RIGHTS`, inotify/fanotify watchers |
+| `e2e/fs_metadata.rs` | `stat`/`statx`/`statfs`/`fstatfs`, `xattr`, `access`/`faccessat`, `chmod`/`fchmod`/`fchmodat2`/`chown`/`fchown`/`lchown`/`utimensat`/`futimens`/`truncate`/`ftruncate`/`link`/`mknod`/`fallocate` |
+| `e2e/fs_paths.rs` | `open`/`openat`/`openat2`/`O_TMPFILE`/`AT_EMPTY_PATH`, `readdir`/`lseek`/`getdents`, symlinks, `readlink`, `chdir`/`getcwd`, relative workdir, non-UTF-8 paths |
+| `e2e/identity.rs` | UID/GID, `getresuid`/`getresgid`, `getgroups`, `setfsuid`/`setfsgid`, `setuid`/`setgid`, virtual `chown`/SUID, UTS/`--hostname`/`sethostname`/`/proc/sys/kernel/*`, rlimits, seccomp filter/bypass |
+| `e2e/mounts.rs` | Identity, bind, file bind, empty, absent, shadow, scratch, `/proc`, `--rootfs`, mount-point/ancestor invariants, root RO integrity, VFS cache coherency |
+| `e2e/overlay.rs` | CoW, whiteouts, opaque dirs, multi-generation snapshots, `:absent` layers, `NAME_MAX`/`.wh.` escaping, copy-up metadata/hardlinks/inodes, overlay rename/rmdir/unlink |
+| `e2e/process.rs` | Process API (Phases 5–10, M4): `Stdio`, `Child`, `output()`, `stream_output()`/`stream_lines()`, `pipe()`, `start_many()`, `run_async`/`spawn_async`, `run_in_guest`/`spawn_in_guest` closures, guest buffer `EFAULT` |
+| `e2e/real_world.rs` | Real-world Alpine scenario tests (`alpine_test` template; includes ignored network/long-running tests) |
+| `e2e/stress.rs` | Deep nesting, batch ops, fork/mmap race, distributed heavy filesystem stress tests |
+| `e2e/threading.rs` | Multi-threaded fork/clone/`clone3`, non-leader `execve`, `vfork`, `exit_group`, signals, worker exit readdir preservation, concurrent exec stress |
 
 ## Test Pattern
 
@@ -45,7 +54,7 @@ Each `#[apply(gauntlet_test)]` generates **9 cases** (host) — the merged defau
 
 On-device (`remote_exec = "adb"`): 7 alpine-only cases (bind/overlay × bpf on/off binary + `alpine_bind_lib`, `alpine_overlay_lib`, `alpine_overlay_bpf_off_lib`).
 
-The `lib` backend exercises the embedded library in-process (`Mirage::run` in the test thread); `bin` runs the `mirage` CLI. The process-API tests (`e2e_process.rs`) skip the binary-backend cases via `if !gauntlet.is_library() { return Ok(()); }` — the embedder API only exists in-process; the binary backend keeps full coverage through the report-terminator suites. Additional seccomp-disabled coverage lives in the `alpine_overlay_bpf_off` case of `alpine_test` (used by `e2e_real_world.rs`).
+The `lib` backend exercises the embedded library in-process (`Mirage::run` in the test thread); `bin` runs the `mirage` CLI. The process-API tests (`e2e/process.rs`) skip the binary-backend cases via `if !gauntlet.is_library() { return Ok(()); }` — the embedder API only exists in-process; the binary backend keeps full coverage through the report-terminator suites. Additional seccomp-disabled coverage lives in the `alpine_overlay_bpf_off` case of `alpine_test` (used by `e2e/real_world.rs`).
 
 Alpine tests need rootfs at path in `Alpine::new()` (defaults to `/dev/shm`). Missing = skipped.
 
@@ -78,8 +87,7 @@ report.capture.stdout.single_match_single_capture(r"FD: (\d+)");
 
 ## Bootstrap Hygiene Tests (`test_bootstrap_*`)
 
-Regression tests for the posix_spawn bootstrap, in the `Bootstrap hygiene` section
-at the end of `e2e_gauntlet.rs`:
+Regression tests for the posix_spawn bootstrap, in `e2e/bootstrap.rs`:
 
 - `test_bootstrap_root_jail_exec_does_not_leak` — a `/` bind root jail (`root_jail()`
   helper: empty tmp dir at `/` + `/proc`,`/dev`,`/sys` identity + scout bind at
@@ -100,16 +108,17 @@ To prove a test catches its bug, revert the corresponding fix and expect a failu
 
 ```bash
 # All e2e tests (x86_64 only — ptrace fails under QEMU)
-cargo test --workspace --test e2e_gauntlet --target x86_64-unknown-linux-gnu
+cargo test --workspace --test e2e --target x86_64-unknown-linux-gnu
 
 # Single test with output
-cargo test test_cow_workflow -- --nocapture
+cargo test --test e2e test_cow_workflow -- --nocapture
 
-# Stress tests
-cargo test --test e2e_stress
+# Single subsystem
+cargo test --test e2e stress::
+cargo test --test e2e threading::
 
-# Threading tests
-cargo test --test e2e_threading
+# Benchmarks (ignored by default)
+cargo test --workspace --test e2e -- bench:: --ignored
 ```
 
 ## Conventions

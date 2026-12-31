@@ -109,7 +109,7 @@ tracer/
 # 1. Add rule in crates/mirage/src/tracer/handle/auto_resolve.rs (auto-resolve config)
 # 2. Add handler in crates/mirage/src/tracer/handle/<domain>.rs
 # 3. Wire dispatch in crates/mirage/src/tracer/handle.rs
-# 4. Add test in crates/mirage/tests/e2e_gauntlet.rs
+# 4. Add test in crates/mirage/tests/e2e/<category>.rs
 
 # Run e2e tests (x86_64 only — ptrace fails under QEMU)
 cargo test --workspace --target x86_64-unknown-linux-gnu

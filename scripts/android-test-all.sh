@@ -16,7 +16,7 @@
 #   android-test-all.sh [cargo-test-args...]
 #
 # Example:
-#   scripts/android-test-all.sh --test e2e_gauntlet test_close_range
+#   scripts/android-test-all.sh --test e2e test_close_range
 #
 # Environment variables:
 #   MIRAGE_REMOTE_HOST        SSH host running adb (default: localhost)
