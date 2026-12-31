@@ -3,7 +3,7 @@
 //!
 //! Build with [`Mirage::pipe`](crate::Mirage::pipe) or [`Pipeline::new`].
 
-use std::{ffi::OsStr, io, process::ExitStatus};
+use std::{ffi::OsString, io, process::ExitStatus};
 
 use anyhow::{Context, Result, anyhow};
 
@@ -103,10 +103,10 @@ impl Pipeline {
     /// SIGPIPE and it does not linger on a pipe nobody reads.
     pub fn start(
         self,
-        left_cmd: impl AsRef<OsStr>,
-        left_args: impl IntoIterator<Item = impl AsRef<OsStr>>,
-        right_cmd: impl AsRef<OsStr>,
-        right_args: impl IntoIterator<Item = impl AsRef<OsStr>>,
+        left_cmd: impl Into<OsString>,
+        left_args: impl IntoIterator<Item = impl Into<OsString>>,
+        right_cmd: impl Into<OsString>,
+        right_args: impl IntoIterator<Item = impl Into<OsString>>,
     ) -> Result<PipelineChild> {
         let mut fds = [0; 2];
         // SAFETY: pipe2(2) into a valid [i32; 2]; O_CLOEXEC keeps the ends out
@@ -119,11 +119,7 @@ impl Pipeline {
         let (read_end, write_end) = (fds[0], fds[1]);
 
         // Hand the write end to the left guest (consumed by `start`).
-        let left = match self
-            .left
-            .stdout_fd(write_end)
-            .start_ref(left_cmd, left_args)
-        {
+        let left = match self.left.stdout_fd(write_end).start(left_cmd, left_args) {
             Ok(child) => child,
             Err(e) => {
                 // The read end was never handed over: close it. The write end
@@ -136,11 +132,7 @@ impl Pipeline {
             }
         };
         // Hand the read end to the right guest (consumed by `start`).
-        let right = match self
-            .right
-            .stdin_fd(read_end)
-            .start_ref(right_cmd, right_args)
-        {
+        let right = match self.right.stdin_fd(read_end).start(right_cmd, right_args) {
             Ok(child) => child,
             Err(e) => return Err(e.context("failed to start the pipeline's right guest")),
         };
@@ -151,10 +143,10 @@ impl Pipeline {
     /// `(left_status, right_status)`.
     pub fn run(
         self,
-        left_cmd: impl AsRef<OsStr>,
-        left_args: impl IntoIterator<Item = impl AsRef<OsStr>>,
-        right_cmd: impl AsRef<OsStr>,
-        right_args: impl IntoIterator<Item = impl AsRef<OsStr>>,
+        left_cmd: impl Into<OsString>,
+        left_args: impl IntoIterator<Item = impl Into<OsString>>,
+        right_cmd: impl Into<OsString>,
+        right_args: impl IntoIterator<Item = impl Into<OsString>>,
     ) -> Result<(ExitStatus, ExitStatus)> {
         self.start(left_cmd, left_args, right_cmd, right_args)?
             .wait()

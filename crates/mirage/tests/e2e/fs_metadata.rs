@@ -5,7 +5,7 @@ use std::{
     os::unix::{fs::symlink, prelude::*},
 };
 
-use crate::{GAUNTLET_ENV, case_mirage, find_unused_fd, gauntlet_test, is_perm_denied};
+use crate::{GAUNTLET_ENV, find_unused_fd, gauntlet_test, is_perm_denied};
 use gauntlet::{Result, *};
 use mirage::{AccessMode, GuestResult, register_guest_entrypoint};
 use nix::{
@@ -22,18 +22,17 @@ fn test_faccessat_copy_up(#[case] gauntlet: Gauntlet) -> Result<()> {
 
         Ok(())
     });
-    let runner = gauntlet.runner();
-    let work = runner.overlay("/work");
+    let work = gauntlet.overlay("/work");
 
     // 1. Check access with W_OK
-    runner.sh_ref("[ -w /work/read_only.txt ]").ok();
+    gauntlet.run_sh("[ -w /work/read_only.txt ]").ok();
 
     // 2. Verify copy-up did NOT happen yet
     assert!(!work.upper("read_only.txt").exists());
 
     // 5. Actually write
-    runner
-        .sh_ref("echo -n ': append' >> /work/read_only.txt")
+    gauntlet
+        .run_sh("echo -n ': append' >> /work/read_only.txt")
         .ok();
 
     // 6. Verify copy-up
@@ -62,8 +61,7 @@ fn test_faccessat_x_ok_no_exec_permission(#[case] gauntlet: Gauntlet) -> Result<
 
             Ok(())
         })
-        .runner()
-        .sh_ref("[ -x /work/not_executable.txt ]")
+        .run_sh("[ -x /work/not_executable.txt ]")
         .exit(1);
 
     Ok(())
@@ -77,17 +75,16 @@ fn test_faccessat_valid_permissions(#[case] gauntlet: Gauntlet) -> Result<()> {
 
         Ok(())
     });
-    let runner = gauntlet.runner();
 
     // Test write access (W_OK = 2) - should return 0 (access granted)
-    runner
-        .scout("access /work/writable_file.txt 2".args())
+    gauntlet
+        .run_scout("access /work/writable_file.txt 2".args())
         .ok()
         .stdout(|o| o.contains("access"));
 
     // Test read access (R_OK = 4) - should return 0 (access granted)
-    runner
-        .scout("access /work/writable_file.txt 4".args())
+    gauntlet
+        .run_scout("access /work/writable_file.txt 4".args())
         .ok()
         .stdout(|o| o.contains("access"));
 
@@ -102,11 +99,10 @@ fn test_stat_symlinks(#[case] gauntlet: Gauntlet) -> Result<()> {
 
         Ok(())
     });
-    let runner = gauntlet.runner();
 
-    runner.sh_ref("ls -l /work/link_to_target").ok();
+    gauntlet.run_sh("ls -l /work/link_to_target").ok();
 
-    runner.sh_ref("[ -L /work/link_to_target ]").ok();
+    gauntlet.run_sh("[ -L /work/link_to_target ]").ok();
 
     Ok(())
 }
@@ -119,17 +115,16 @@ fn test_utimensat_nofollow(#[case] gauntlet: Gauntlet) -> Result<()> {
 
         Ok(())
     });
-    let runner = gauntlet.runner();
 
     // Use mirage test scout to invoke utimensat with AT_SYMLINK_NOFOLLOW
     // This sets mtime to 2000000000 seconds (Feb 18, 2033)
-    runner
-        .scout("utime /work/link_to_target 2000000000".args())
+    gauntlet
+        .run_scout("utime /work/link_to_target 2000000000".args())
         .ok();
 
     // Verify symlink mtime was changed (but not target)
     assert_eq!(
-        runner
+        gauntlet
             .upper("/work", "link_to_target")
             .symlink_metadata()?
             .mtime(),
@@ -138,7 +133,7 @@ fn test_utimensat_nofollow(#[case] gauntlet: Gauntlet) -> Result<()> {
 
     // Verify original symlink mtime in lower layer was NOT changed
     assert_ne!(
-        runner
+        gauntlet
             .lower("/work", "link_to_target")
             .symlink_metadata()?
             .mtime(),
@@ -147,9 +142,9 @@ fn test_utimensat_nofollow(#[case] gauntlet: Gauntlet) -> Result<()> {
 
     // Verify target was NOT modified (remains unchanged in lower layer, not copied
     // up)
-    assert!(!runner.upper("/work", "target.txt").exists());
+    assert!(!gauntlet.upper("/work", "target.txt").exists());
     assert_ne!(
-        runner
+        gauntlet
             .lower("/work", "target.txt")
             .symlink_metadata()?
             .mtime(),
@@ -169,8 +164,7 @@ fn test_stat_transparent_fallback(#[case] gauntlet: Gauntlet) -> Result<()> {
 
     // stat on transparent path should work (host handles it)
     gauntlet
-        .runner()
-        .sh_ref(format!("stat {}", host_file.display()))
+        .run_sh(format!("stat {}", host_file.display()))
         .ok();
 
     Ok(())
@@ -181,8 +175,7 @@ fn test_stat_transparent_fallback(#[case] gauntlet: Gauntlet) -> Result<()> {
 fn test_stat_fully_virtualized(#[case] gauntlet: Gauntlet) -> Result<()> {
     gauntlet
         .with_basic_tmp_overlay_mount("/work", |_| Ok(()))
-        .runner()
-        .sh_ref("touch /work/stat_test.txt && ls -l /work/stat_test.txt")
+        .run_sh("touch /work/stat_test.txt && ls -l /work/stat_test.txt")
         .ok();
 
     Ok(())
@@ -194,8 +187,7 @@ fn test_stat_partial_virtualization(#[case] gauntlet: Gauntlet) -> Result<()> {
     gauntlet
         .with_basic_tmp_overlay_mount("/work", |_| Ok(()))
         .with_basic_tmp_overlay_mount("/work/outer/inner", |_| Ok(()))
-        .runner()
-        .sh_ref("touch /work/outer/inner/file.txt && ls -l /work/outer/inner/file.txt")
+        .run_sh("touch /work/outer/inner/file.txt && ls -l /work/outer/inner/file.txt")
         .ok();
 
     Ok(())
@@ -209,8 +201,7 @@ fn test_stat_consistency(#[case] gauntlet: Gauntlet) -> Result<()> {
 
             Ok(())
         })
-        .runner()
-        .sh_ref("test $(stat -c %s /work/read_only.txt) -eq 14 && echo 'new content' > /work/read_only.txt && test $(stat -c %s /work/read_only.txt) -eq 12")
+        .run_sh("test $(stat -c %s /work/read_only.txt) -eq 14 && echo 'new content' > /work/read_only.txt && test $(stat -c %s /work/read_only.txt) -eq 12")
         .ok();
 
     Ok(())
@@ -229,8 +220,7 @@ fn test_fstat_on_overlay_file(#[case] gauntlet: Gauntlet) -> Result<()> {
             write(overlay.lower("fstat_target.txt"), "fstat content")?;
             Ok(())
         })
-        .runner()
-        .scout("fstat /work/fstat_target.txt".args())
+        .run_scout("fstat /work/fstat_target.txt".args())
         .ok()
         .stdout(|o| o.contains("fstat").contains("mode="));
 
@@ -244,14 +234,15 @@ fn test_fstat_after_copy_up(#[case] gauntlet: Gauntlet) -> Result<()> {
         write(overlay.lower("to_copy_up.txt"), "original")?;
         Ok(())
     });
-    let runner = gauntlet.runner();
 
     // Modify the file to trigger copy-up
-    runner.sh_ref("echo 'modified' > /work/to_copy_up.txt").ok();
+    gauntlet
+        .run_sh("echo 'modified' > /work/to_copy_up.txt")
+        .ok();
 
     // fstat should still work on the copied-up file
-    runner
-        .scout("fstat /work/to_copy_up.txt".args())
+    gauntlet
+        .run_scout("fstat /work/to_copy_up.txt".args())
         .ok()
         .stdout(|o| o.contains("fstat").contains("mode="));
 
@@ -270,8 +261,7 @@ fn test_fstat_on_virtual_ancestor(#[case] gauntlet: Gauntlet) -> Result<()> {
             write(bind.join("file.txt"), "test content")?;
             Ok(())
         })
-        .runner()
-        .scout("fstat /work/child_a".args())
+        .run_scout("fstat /work/child_a".args())
         .ok()
         .stdout(|o| o.contains("fstat").contains("mode="));
 
@@ -291,15 +281,14 @@ fn test_fchmod_real_file(#[case] gauntlet: Gauntlet) -> Result<()> {
         fs::set_permissions(&path, fs::Permissions::from_mode(0o644))?;
         Ok(())
     });
-    let runner = gauntlet.runner();
 
-    runner
-        .scout("fchmod 755 /work/test_file.txt".args())
+    gauntlet
+        .run_scout("fchmod 755 /work/test_file.txt".args())
         .ok()
         .stdout(|o| o.contains("fchmod").contains("ok"));
 
     assert_eq!(
-        runner.upper("/work", "test_file.txt").metadata()?.mode(),
+        gauntlet.upper("/work", "test_file.txt").metadata()?.mode(),
         0o100755,
         "Mode should be 755 after fchmod"
     );
@@ -321,18 +310,20 @@ fn test_fchmod_synthetic_vs_real_fd(#[case] gauntlet: Gauntlet) -> Result<()> {
             fs::set_permissions(bind, fs::Permissions::from_mode(0o700))?;
             Ok(())
         });
-    let runner = gauntlet.runner();
 
-    runner
-        .scout("fchmod 755 /work/child_a".args())
+    gauntlet
+        .run_scout("fchmod 755 /work/child_a".args())
         .exit(Errno::EBUSY as i32);
 
-    runner
-        .scout("fchmod 755 /work/child_a/grandchild_b".args())
+    gauntlet
+        .run_scout("fchmod 755 /work/child_a/grandchild_b".args())
         .exit(Errno::EBUSY as i32);
 
     assert_eq!(
-        runner.bind("/work/child_a/grandchild_b").metadata()?.mode(),
+        gauntlet
+            .bind("/work/child_a/grandchild_b")
+            .metadata()?
+            .mode(),
         0o40700,
         "Mount point mode should remain 700 after failed fchmod"
     );
@@ -345,8 +336,7 @@ fn test_fchmod_synthetic_vs_real_fd(#[case] gauntlet: Gauntlet) -> Result<()> {
 fn test_fchmod_nonexistent_file(#[case] gauntlet: Gauntlet) -> Result<()> {
     gauntlet
         .with_basic_tmp_overlay_mount("/work", |_overlay| Ok(()))
-        .runner()
-        .scout("fchmod 644 /work/nonexistent.txt".args())
+        .run_scout("fchmod 644 /work/nonexistent.txt".args())
         .exit(Errno::ENOENT as i32);
 
     Ok(())
@@ -361,14 +351,13 @@ fn test_fchmod_readonly_mount(#[case] gauntlet: Gauntlet) -> Result<()> {
         fs::set_permissions(bind.join("real.txt"), fs::Permissions::from_mode(0o600))?;
         Ok(())
     });
-    let runner = gauntlet.runner();
 
-    runner
-        .scout("fchmod 755 /work/real.txt".args())
+    gauntlet
+        .run_scout("fchmod 755 /work/real.txt".args())
         .exit(Errno::EROFS as i32);
 
     assert_eq!(
-        runner.bind("/work").join("real.txt").metadata()?.mode(),
+        gauntlet.bind("/work").join("real.txt").metadata()?.mode(),
         0o100600,
         "File mode should remain 600 after failed fchmod on read-only mount"
     );
@@ -386,14 +375,13 @@ fn test_futimens_real_file(#[case] gauntlet: Gauntlet) -> Result<()> {
         write(&path, "test content")?;
         Ok(())
     });
-    let runner = gauntlet.runner();
 
-    runner
-        .scout("futimens 123456789 /work/test_file.txt".args())
+    gauntlet
+        .run_scout("futimens 123456789 /work/test_file.txt".args())
         .ok()
         .stdout(|o| o.contains("futimens").contains("ok"));
 
-    let mtime = runner
+    let mtime = gauntlet
         .upper("/work", "test_file.txt")
         .metadata()?
         .modified()?
@@ -415,14 +403,13 @@ fn test_futimens_synthetic_vs_real_fd(#[case] gauntlet: Gauntlet) -> Result<()> 
             write(bind.join("file.txt"), "test content")?;
             Ok(())
         });
-    let runner = gauntlet.runner();
 
-    runner
-        .scout("futimens 123456789 /work/child_a".args())
+    gauntlet
+        .run_scout("futimens 123456789 /work/child_a".args())
         .exit(Errno::EBUSY as i32);
 
-    runner
-        .scout("futimens 123456789 /work/child_a/grandchild_b".args())
+    gauntlet
+        .run_scout("futimens 123456789 /work/child_a/grandchild_b".args())
         .exit(Errno::EBUSY as i32);
 
     Ok(())
@@ -435,10 +422,9 @@ fn test_futimens_readonly_mount(#[case] gauntlet: Gauntlet) -> Result<()> {
         write(bind.join("real.txt"), "content")?;
         Ok(())
     });
-    let runner = gauntlet.runner();
 
-    runner
-        .scout("futimens 123456789 /work/real.txt".args())
+    gauntlet
+        .run_scout("futimens 123456789 /work/real.txt".args())
         .exit(Errno::EROFS as i32);
 
     Ok(())
@@ -456,14 +442,13 @@ fn test_fchown_real_file(#[case] gauntlet: Gauntlet) -> Result<()> {
         write(overlay.upper("file.txt"), "content")?;
         Ok(())
     });
-    let runner = gauntlet.runner();
 
-    runner
-        .scout(format!("fchown {} {} /work/file.txt", uid, gid).args())
+    gauntlet
+        .run_scout(format!("fchown {} {} /work/file.txt", uid, gid).args())
         .ok()
         .stdout(|o| o.contains("fchown").contains("ok"));
 
-    let meta = runner.upper("/work", "file.txt").metadata()?;
+    let meta = gauntlet.upper("/work", "file.txt").metadata()?;
     assert_eq!(meta.uid(), uid, "uid should match after fchown");
     assert_eq!(meta.gid(), gid, "gid should match after fchown");
 
@@ -482,14 +467,13 @@ fn test_fchown_mount_point(#[case] gauntlet: Gauntlet) -> Result<()> {
             Ok(())
         },
     );
-    let runner = gauntlet.runner();
 
-    runner
-        .scout("fchown 0 0 /work/child_a".args())
+    gauntlet
+        .run_scout("fchown 0 0 /work/child_a".args())
         .exit(Errno::EBUSY as i32);
 
-    runner
-        .scout("fchown 0 0 /work/child_a/grandchild_b".args())
+    gauntlet
+        .run_scout("fchown 0 0 /work/child_a/grandchild_b".args())
         .exit(Errno::EBUSY as i32);
 
     Ok(())
@@ -500,8 +484,7 @@ fn test_fchown_mount_point(#[case] gauntlet: Gauntlet) -> Result<()> {
 fn test_fchown_nonexistent_file(#[case] gauntlet: Gauntlet) -> Result<()> {
     gauntlet
         .with_basic_tmp_overlay_mount("/work", |_overlay| Ok(()))
-        .runner()
-        .scout("fchown 0 0 /work/nonexistent.txt".args())
+        .run_scout("fchown 0 0 /work/nonexistent.txt".args())
         .exit(Errno::ENOENT as i32);
 
     Ok(())
@@ -517,8 +500,7 @@ fn test_fchown_readonly_mount(#[case] gauntlet: Gauntlet) -> Result<()> {
             write(bind.join("file.txt"), "content")?;
             Ok(())
         })
-        .runner()
-        .scout(format!("fchown {} {} /work/file.txt", uid, gid).args())
+        .run_scout(format!("fchown {} {} /work/file.txt", uid, gid).args())
         .exit(Errno::EROFS as i32);
 
     Ok(())
@@ -535,14 +517,13 @@ fn test_lchown_real_file(#[case] gauntlet: Gauntlet) -> Result<()> {
         write(overlay.upper("file.txt"), "content")?;
         Ok(())
     });
-    let runner = gauntlet.runner();
 
-    runner
-        .scout(format!("lchown {} {} /work/file.txt", uid, gid).args())
+    gauntlet
+        .run_scout(format!("lchown {} {} /work/file.txt", uid, gid).args())
         .ok()
         .stdout(|o| o.contains("lchown").contains("ok"));
 
-    let meta = runner.upper("/work", "file.txt").metadata()?;
+    let meta = gauntlet.upper("/work", "file.txt").metadata()?;
     assert_eq!(meta.uid(), uid, "uid should match after lchown");
     assert_eq!(meta.gid(), gid, "gid should match after lchown");
 
@@ -561,13 +542,12 @@ fn test_lchown_on_symlink(#[case] gauntlet: Gauntlet) -> Result<()> {
         std::os::unix::fs::symlink("target.txt", overlay.upper("link"))?;
         Ok(())
     });
-    let runner = gauntlet.runner();
 
-    runner
-        .scout(format!("lchown {} {} /work/link", uid, gid).args())
+    gauntlet
+        .run_scout(format!("lchown {} {} /work/link", uid, gid).args())
         .ok();
 
-    let link_meta = std::fs::symlink_metadata(runner.upper("/work", "link"))?;
+    let link_meta = std::fs::symlink_metadata(gauntlet.upper("/work", "link"))?;
     assert_eq!(
         link_meta.uid(),
         uid,
@@ -587,8 +567,7 @@ fn test_lchown_on_symlink(#[case] gauntlet: Gauntlet) -> Result<()> {
 fn test_lchown_nonexistent_file(#[case] gauntlet: Gauntlet) -> Result<()> {
     gauntlet
         .with_basic_tmp_overlay_mount("/work", |_overlay| Ok(()))
-        .runner()
-        .scout("lchown 0 0 /work/nonexistent.txt".args())
+        .run_scout("lchown 0 0 /work/nonexistent.txt".args())
         .exit(Errno::ENOENT as i32);
 
     Ok(())
@@ -605,8 +584,7 @@ fn test_lchown_readonly_mount(#[case] gauntlet: Gauntlet) -> Result<()> {
             write(bind.join("file.txt"), "content")?;
             Ok(())
         })
-        .runner()
-        .scout(format!("lchown {} {} /work/file.txt", uid, gid).args())
+        .run_scout(format!("lchown {} {} /work/file.txt", uid, gid).args())
         .exit(Errno::EROFS as i32);
 
     Ok(())
@@ -622,14 +600,13 @@ fn test_ftruncate_real_file(#[case] gauntlet: Gauntlet) -> Result<()> {
         write(overlay.upper("file.txt"), "hello world")?;
         Ok(())
     });
-    let runner = gauntlet.runner();
 
-    runner
-        .scout("ftruncate 5 /work/file.txt".args())
+    gauntlet
+        .run_scout("ftruncate 5 /work/file.txt".args())
         .ok()
         .stdout(|o| o.contains("ftruncate").contains("ok"));
 
-    let data = std::fs::read(runner.upper("/work", "file.txt"))?;
+    let data = std::fs::read(gauntlet.upper("/work", "file.txt"))?;
     assert_eq!(data.len(), 5, "File should be truncated to 5 bytes");
     assert_eq!(&data, b"hello", "File content should be truncated");
 
@@ -641,8 +618,7 @@ fn test_ftruncate_real_file(#[case] gauntlet: Gauntlet) -> Result<()> {
 fn test_ftruncate_nonexistent_file(#[case] gauntlet: Gauntlet) -> Result<()> {
     gauntlet
         .with_basic_tmp_overlay_mount("/work", |_overlay| Ok(()))
-        .runner()
-        .scout("ftruncate 100 /work/nonexistent.txt".args())
+        .run_scout("ftruncate 100 /work/nonexistent.txt".args())
         .exit(Errno::ENOENT as i32);
 
     Ok(())
@@ -655,14 +631,13 @@ fn test_ftruncate_readonly_mount(#[case] gauntlet: Gauntlet) -> Result<()> {
         write(bind.join("file.txt"), "hello world")?;
         Ok(())
     });
-    let runner = gauntlet.runner();
 
-    runner
-        .scout("ftruncate 5 /work/file.txt".args())
+    gauntlet
+        .run_scout("ftruncate 5 /work/file.txt".args())
         .exit(Errno::EROFS as i32);
 
     assert_eq!(
-        std::fs::read(runner.bind("/work").join("file.txt"))?.len(),
+        std::fs::read(gauntlet.bind("/work").join("file.txt"))?.len(),
         11,
         "File should remain unmodified on RO mount"
     );
@@ -680,14 +655,13 @@ fn test_truncate_real_file(#[case] gauntlet: Gauntlet) -> Result<()> {
         write(overlay.upper("file.txt"), "hello world")?;
         Ok(())
     });
-    let runner = gauntlet.runner();
 
-    runner
-        .scout("truncate 5 /work/file.txt".args())
+    gauntlet
+        .run_scout("truncate 5 /work/file.txt".args())
         .ok()
         .stdout(|o| o.contains("truncate").contains("ok"));
 
-    let data = std::fs::read(runner.upper("/work", "file.txt"))?;
+    let data = std::fs::read(gauntlet.upper("/work", "file.txt"))?;
     assert_eq!(data.len(), 5, "File should be truncated to 5 bytes");
     assert_eq!(&data, b"hello", "File content should be truncated");
 
@@ -699,8 +673,7 @@ fn test_truncate_real_file(#[case] gauntlet: Gauntlet) -> Result<()> {
 fn test_truncate_nonexistent_file(#[case] gauntlet: Gauntlet) -> Result<()> {
     gauntlet
         .with_basic_tmp_overlay_mount("/work", |_overlay| Ok(()))
-        .runner()
-        .scout("truncate 100 /work/nonexistent.txt".args())
+        .run_scout("truncate 100 /work/nonexistent.txt".args())
         .exit(Errno::ENOENT as i32);
 
     Ok(())
@@ -714,14 +687,13 @@ fn test_truncate_extend_file(#[case] gauntlet: Gauntlet) -> Result<()> {
         write(overlay.upper("file.txt"), "hello")?;
         Ok(())
     });
-    let runner = gauntlet.runner();
 
-    runner
-        .scout("truncate 10 /work/file.txt".args())
+    gauntlet
+        .run_scout("truncate 10 /work/file.txt".args())
         .ok()
         .stdout(|o| o.contains("truncate").contains("ok"));
 
-    let data = std::fs::read(runner.upper("/work", "file.txt"))?;
+    let data = std::fs::read(gauntlet.upper("/work", "file.txt"))?;
     assert_eq!(data.len(), 10, "File should be extended to 10 bytes");
     assert_eq!(&data[..5], b"hello", "Original content preserved");
     assert_eq!(
@@ -740,14 +712,13 @@ fn test_truncate_readonly_mount(#[case] gauntlet: Gauntlet) -> Result<()> {
         write(bind.join("file.txt"), "hello world")?;
         Ok(())
     });
-    let runner = gauntlet.runner();
 
-    runner
-        .scout("truncate 5 /work/file.txt".args())
+    gauntlet
+        .run_scout("truncate 5 /work/file.txt".args())
         .exit(Errno::EROFS as i32);
 
     assert_eq!(
-        std::fs::read(runner.bind("/work").join("file.txt"))?.len(),
+        std::fs::read(gauntlet.bind("/work").join("file.txt"))?.len(),
         11,
         "File should remain unmodified on RO mount"
     );
@@ -768,15 +739,14 @@ fn test_link_real_file(#[case] gauntlet: Gauntlet) -> Result<()> {
         write(overlay.upper("target.txt"), "hello")?;
         Ok(())
     });
-    let runner = gauntlet.runner();
 
-    runner.sh_ref("ln /work/target.txt /work/link.txt").ok();
+    gauntlet.run_sh("ln /work/target.txt /work/link.txt").ok();
 
-    let data = std::fs::read_to_string(runner.upper("/work", "link.txt"))?;
+    let data = std::fs::read_to_string(gauntlet.upper("/work", "link.txt"))?;
     assert_eq!(data, "hello", "Link should have same content as target");
 
-    let target_meta = std::fs::metadata(runner.upper("/work", "target.txt"))?;
-    let link_meta = std::fs::metadata(runner.upper("/work", "link.txt"))?;
+    let target_meta = std::fs::metadata(gauntlet.upper("/work", "target.txt"))?;
+    let link_meta = std::fs::metadata(gauntlet.upper("/work", "link.txt"))?;
     assert_eq!(
         target_meta.ino(),
         link_meta.ino(),
@@ -791,8 +761,7 @@ fn test_link_real_file(#[case] gauntlet: Gauntlet) -> Result<()> {
 fn test_link_nonexistent_target(#[case] gauntlet: Gauntlet) -> Result<()> {
     gauntlet
         .with_basic_tmp_overlay_mount("/work", |_overlay| Ok(()))
-        .runner()
-        .sh_ref("ln /work/nonexistent.txt /work/link.txt")
+        .run_sh("ln /work/nonexistent.txt /work/link.txt")
         .exit(1)
         .stderr(|e| e.matches("(?i)no such file"));
 
@@ -806,15 +775,14 @@ fn test_link_readonly_mount(#[case] gauntlet: Gauntlet) -> Result<()> {
         write(bind.join("target.txt"), "hello")?;
         Ok(())
     });
-    let runner = gauntlet.runner();
 
-    runner
-        .sh_ref("ln /work/target.txt /work/link.txt")
+    gauntlet
+        .run_sh("ln /work/target.txt /work/link.txt")
         .exit(1)
         .stderr(|e| e.matches("(?i)read-only"));
 
     assert!(
-        !runner.bind("/work").join("link.txt").exists(),
+        !gauntlet.bind("/work").join("link.txt").exists(),
         "Link should not be created on RO mount"
     );
 
@@ -829,14 +797,13 @@ fn test_link_existing_target(#[case] gauntlet: Gauntlet) -> Result<()> {
         write(overlay.upper("dest.txt"), "world")?;
         Ok(())
     });
-    let runner = gauntlet.runner();
 
-    runner
-        .sh_ref("ln /work/source.txt /work/dest.txt")
+    gauntlet
+        .run_sh("ln /work/source.txt /work/dest.txt")
         .exit(1)
         .stderr(|e| e.matches("(?i)(file exists|already)"));
 
-    let dest = std::fs::read_to_string(runner.upper("/work", "dest.txt"))?;
+    let dest = std::fs::read_to_string(gauntlet.upper("/work", "dest.txt"))?;
     assert_eq!(dest, "world", "dest.txt should be unchanged");
 
     Ok(())
@@ -854,18 +821,17 @@ fn test_link_does_not_follow_symlinks(#[case] gauntlet: Gauntlet) -> Result<()> 
         write(overlay.upper("real.txt"), "content")?;
         Ok(())
     });
-    let runner = gauntlet.runner();
 
-    runner.sh_ref("ln -s /work/real.txt /work/symlink").ok();
-    runner.sh_ref("ln /work/symlink /work/hardlink").ok();
+    gauntlet.run_sh("ln -s /work/real.txt /work/symlink").ok();
+    gauntlet.run_sh("ln /work/symlink /work/hardlink").ok();
 
-    let symlink_meta = std::fs::symlink_metadata(runner.upper("/work", "hardlink"))?;
+    let symlink_meta = std::fs::symlink_metadata(gauntlet.upper("/work", "hardlink"))?;
     assert!(
         symlink_meta.file_type().is_symlink(),
         "hardlink should be a symlink (linked to the symlink inode, not the target)"
     );
 
-    let target = std::fs::read_link(runner.upper("/work", "hardlink"))?;
+    let target = std::fs::read_link(gauntlet.upper("/work", "hardlink"))?;
     assert_eq!(&*target.to_string_lossy(), "/work/real.txt");
 
     Ok(())
@@ -882,11 +848,10 @@ fn test_mknod_fifo(#[case] gauntlet: Gauntlet) -> Result<()> {
         return Ok(());
     }
     let gauntlet = gauntlet.with_basic_tmp_overlay_mount("/work", |_overlay| Ok(()));
-    let runner = gauntlet.runner();
 
-    runner.sh_ref("mkfifo /work/myfifo").ok();
+    gauntlet.run_sh("mkfifo /work/myfifo").ok();
 
-    let meta = std::fs::symlink_metadata(runner.upper("/work", "myfifo"))?;
+    let meta = std::fs::symlink_metadata(gauntlet.upper("/work", "myfifo"))?;
     assert!(meta.file_type().is_fifo(), "Created file should be a FIFO");
 
     Ok(())
@@ -896,15 +861,14 @@ fn test_mknod_fifo(#[case] gauntlet: Gauntlet) -> Result<()> {
 #[apply(gauntlet_test)]
 fn test_mknod_char_device_blocked(#[case] gauntlet: Gauntlet) -> Result<()> {
     let gauntlet = gauntlet.with_basic_tmp_overlay_mount("/work", |_overlay| Ok(()));
-    let runner = gauntlet.runner();
 
-    runner
-        .sh_ref("mknod /work/zero c 1 5")
+    gauntlet
+        .run_sh("mknod /work/zero c 1 5")
         .err()
         .stderr(|e| e.matches("(?i)denied|permitted"));
 
     assert!(
-        !runner.upper("/work", "zero").exists(),
+        !gauntlet.upper("/work", "zero").exists(),
         "Device node should not be created"
     );
 
@@ -915,15 +879,14 @@ fn test_mknod_char_device_blocked(#[case] gauntlet: Gauntlet) -> Result<()> {
 #[apply(gauntlet_test)]
 fn test_mknod_block_device_blocked(#[case] gauntlet: Gauntlet) -> Result<()> {
     let gauntlet = gauntlet.with_basic_tmp_overlay_mount("/work", |_overlay| Ok(()));
-    let runner = gauntlet.runner();
 
-    runner
-        .sh_ref("mknod /work/sda b 8 0")
+    gauntlet
+        .run_sh("mknod /work/sda b 8 0")
         .err()
         .stderr(|e| e.matches("(?i)denied|permitted"));
 
     assert!(
-        !runner.upper("/work", "sda").exists(),
+        !gauntlet.upper("/work", "sda").exists(),
         "Block device should not be created"
     );
 
@@ -935,8 +898,7 @@ fn test_mknod_block_device_blocked(#[case] gauntlet: Gauntlet) -> Result<()> {
 fn test_mknod_readonly_mount(#[case] gauntlet: Gauntlet) -> Result<()> {
     gauntlet
         .with_tmp_bind_mount("/work", AccessMode::ReadOnly, |_bind| Ok(()))
-        .runner()
-        .sh_ref("mkfifo /work/myfifo")
+        .run_sh("mkfifo /work/myfifo")
         .exit(1)
         .stderr(|e| e.matches("(?i)read-only"));
 
@@ -953,14 +915,13 @@ fn test_fallocate_real_file(#[case] gauntlet: Gauntlet) -> Result<()> {
         write(overlay.upper("file.txt"), "hello")?;
         Ok(())
     });
-    let runner = gauntlet.runner();
 
-    runner
-        .scout("fallocate 4096 /work/file.txt".args())
+    gauntlet
+        .run_scout("fallocate 4096 /work/file.txt".args())
         .ok()
         .stdout(|o| o.contains("fallocate").contains("ok"));
 
-    let meta = runner.upper("/work", "file.txt").metadata()?;
+    let meta = gauntlet.upper("/work", "file.txt").metadata()?;
     assert!(
         meta.len() >= 4096,
         "File should be at least 4096 bytes after fallocate"
@@ -974,8 +935,7 @@ fn test_fallocate_real_file(#[case] gauntlet: Gauntlet) -> Result<()> {
 fn test_fallocate_nonexistent_file(#[case] gauntlet: Gauntlet) -> Result<()> {
     gauntlet
         .with_basic_tmp_overlay_mount("/work", |_overlay| Ok(()))
-        .runner()
-        .scout("fallocate 4096 /work/nonexistent.txt".args())
+        .run_scout("fallocate 4096 /work/nonexistent.txt".args())
         .exit(Errno::ENOENT as i32);
 
     Ok(())
@@ -988,14 +948,13 @@ fn test_fallocate_readonly_mount(#[case] gauntlet: Gauntlet) -> Result<()> {
         write(bind.join("file.txt"), "hello")?;
         Ok(())
     });
-    let runner = gauntlet.runner();
 
-    runner
-        .scout("fallocate 4096 /work/file.txt".args())
+    gauntlet
+        .run_scout("fallocate 4096 /work/file.txt".args())
         .exit(Errno::EROFS as i32);
 
     assert_eq!(
-        runner.bind("/work").join("file.txt").metadata()?.len(),
+        gauntlet.bind("/work").join("file.txt").metadata()?.len(),
         5,
         "File should remain 5 bytes on RO mount"
     );
@@ -1038,7 +997,7 @@ fn test_xattr_virtualization_cow_ro_symlinks_and_synthetic_fds(
             Ok(())
         });
 
-    let mirage = case_mirage(&gauntlet);
+    let mirage = gauntlet.mirage();
     let probe = register_guest_entrypoint!(&mirage, |_unused: ()| -> GuestResult<(), String> {
         let mut failures: Vec<String> = Vec::new();
         let last_err = || io::Error::last_os_error().raw_os_error().unwrap_or(0);
@@ -1521,7 +1480,7 @@ fn test_fstatfs_synthetic_fd_and_statfs_virtual_ancestor(#[case] gauntlet: Gaunt
         Ok(())
     });
 
-    let mirage = case_mirage(&gauntlet);
+    let mirage = gauntlet.mirage();
     let probe = register_guest_entrypoint!(&mirage, |_unused: ()| -> GuestResult<(), String> {
         #[repr(C)]
         #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1724,7 +1683,7 @@ fn test_statx_inode_matches_stat_and_readdir(#[case] gauntlet: Gauntlet) -> Resu
             Ok(())
         });
 
-    let mirage = case_mirage(&gauntlet);
+    let mirage = gauntlet.mirage();
     let probe = register_guest_entrypoint!(&mirage, |_unused: ()| -> GuestResult<(), String> {
         let mut failures = Vec::new();
         let last_err = || io::Error::last_os_error().raw_os_error().unwrap_or(0);
@@ -1944,7 +1903,7 @@ fn test_statfs_fstatfs_ro_flag_and_synthetic_counts(#[case] gauntlet: Gauntlet) 
             fs::write(host.join("b"), "2")?;
             Ok(())
         });
-    let mirage = case_mirage(&gauntlet);
+    let mirage = gauntlet.mirage();
     let probe = register_guest_entrypoint!(&mirage, |_unused: ()| -> GuestResult<(), String> {
         const ST_RDONLY: i64 = 0x0001;
         let mut failures = Vec::new();
@@ -2064,26 +2023,27 @@ fn test_fchmodat2_virtualization_and_flags(#[case] gauntlet: Gauntlet) -> Result
 
     std::os::unix::fs::symlink("/virt_fc2/ro/ro.txt", ovl_lower.join("link_to_ro"))?;
 
-    let mut mounts = gauntlet.mounts.clone();
-    mounts.push(mirage::Mount::Overlay {
-        mount_point: std::path::PathBuf::from("/virt_fc2/ovl"),
-        layers: vec![
-            mirage::tracer::vfs::OverlayLayer::Lower {
-                path: ovl_lower.clone(),
-            },
-            mirage::tracer::vfs::OverlayLayer::Upper {
-                path: ovl_upper.clone(),
-            },
-        ],
-    });
-    mounts.push(mirage::Mount::Bind {
-        mount_point: std::path::PathBuf::from("/virt_fc2/ro"),
-        host: ro_tmp.path().to_path_buf(),
-        mode: Some(AccessMode::ReadOnly),
-    });
-    let gauntlet = gauntlet.with_mounts(mounts);
+    let mounts = vec![
+        mirage::Mount::Overlay {
+            mount_point: std::path::PathBuf::from("/virt_fc2/ovl"),
+            layers: vec![
+                mirage::tracer::vfs::OverlayLayer::Lower {
+                    path: ovl_lower.clone(),
+                },
+                mirage::tracer::vfs::OverlayLayer::Upper {
+                    path: ovl_upper.clone(),
+                },
+            ],
+        },
+        mirage::Mount::Bind {
+            mount_point: std::path::PathBuf::from("/virt_fc2/ro"),
+            host: ro_tmp.path().to_path_buf(),
+            mode: Some(AccessMode::ReadOnly),
+        },
+    ];
+    let gauntlet = gauntlet.with_extra_mounts(mounts);
 
-    let mirage = case_mirage(&gauntlet);
+    let mirage = gauntlet.mirage();
     let probe = register_guest_entrypoint!(&mirage, |_unused: ()| -> GuestResult<(), String> {
         let last_err = || io::Error::last_os_error().raw_os_error().unwrap_or(0);
         let sys_fchmodat2 = mirage::registry::generated::Sysnr::fchmodat2.id() as libc::c_long;
@@ -2251,27 +2211,28 @@ fn test_access_faccessat_virtual_identity_and_overlay_semantics(
     fs::write(ro.join("ro.txt"), "ro_file")?;
     fs::set_permissions(ro.join("ro.txt"), fs::Permissions::from_mode(0o666))?;
 
-    let mut mounts = gauntlet.mounts.clone();
-    mounts.push(mirage::Mount::Overlay {
-        mount_point: std::path::PathBuf::from("/ovl_acc_s15"),
-        layers: vec![
-            mirage::tracer::vfs::OverlayLayer::Lower { path: lo },
-            mirage::tracer::vfs::OverlayLayer::Upper { path: up.clone() },
-        ],
-    });
-    mounts.push(mirage::Mount::Bind {
-        mount_point: std::path::PathBuf::from("/ro_acc_s15"),
-        host: ro,
-        mode: Some(AccessMode::ReadOnly),
-    });
-    mounts.push(mirage::Mount::Bind {
-        mount_point: std::path::PathBuf::from("/virt_ro_s15/child"),
-        host: virt_ro_child,
-        mode: Some(AccessMode::ReadOnly),
-    });
-    let gauntlet = gauntlet.with_mounts(mounts);
+    let mounts = vec![
+        mirage::Mount::Overlay {
+            mount_point: std::path::PathBuf::from("/ovl_acc_s15"),
+            layers: vec![
+                mirage::tracer::vfs::OverlayLayer::Lower { path: lo },
+                mirage::tracer::vfs::OverlayLayer::Upper { path: up.clone() },
+            ],
+        },
+        mirage::Mount::Bind {
+            mount_point: std::path::PathBuf::from("/ro_acc_s15"),
+            host: ro,
+            mode: Some(AccessMode::ReadOnly),
+        },
+        mirage::Mount::Bind {
+            mount_point: std::path::PathBuf::from("/virt_ro_s15/child"),
+            host: virt_ro_child,
+            mode: Some(AccessMode::ReadOnly),
+        },
+    ];
+    let gauntlet = gauntlet.with_extra_mounts(mounts);
 
-    let mirage = case_mirage(&gauntlet).uid(0).gid(0);
+    let mirage = gauntlet.mirage().uid(0).gid(0);
     let probe = register_guest_entrypoint!(&mirage, |_unused: ()| -> GuestResult<(), String> {
         let mut failures = Vec::new();
         let last_err = || io::Error::last_os_error().raw_os_error().unwrap_or(0);

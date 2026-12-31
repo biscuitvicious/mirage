@@ -374,33 +374,20 @@ impl Mirage {
     /// Set or inherit an environment variable in the guest: `KEY=VALUE` to set
     /// a value, `KEY` to inherit from the host. May be called repeatedly.
     ///
-    /// Main contract: moves an owned value (`OsString`/`String`) into the
-    /// guest environment without copying. For `&str` literals use
-    /// [`Self::env_ref`].
+    /// Accepts owned values without copying or borrowed string-likes
+    /// (`&str`/`&OsStr`/`&Path`) via [`Into<OsString>`].
     pub fn env(mut self, var: impl Into<OsString>) -> Self {
         self.env_vars.push(var.into());
         self
     }
 
-    /// Convenience over [`Self::env`] for borrowed string-likes
-    /// (`impl AsRef<OsStr>`): converts by copying.
-    pub fn env_ref(self, var: impl AsRef<OsStr>) -> Self {
-        self.env(var.as_ref().to_os_string())
-    }
-
     /// Guest working directory (joined onto the snapped host CWD).
     ///
-    /// Main contract: moves an owned value (`OsString`/`String`) in without
-    /// copying. For `&str` literals use [`Self::workdir_ref`].
+    /// Accepts owned values without copying or borrowed string-likes
+    /// (`&str`/`&OsStr`/`&Path`) via [`Into<OsString>`].
     pub fn workdir(mut self, dir: impl Into<OsString>) -> Self {
         self.work_dir = Some(dir.into());
         self
-    }
-
-    /// Convenience over [`Self::workdir`] for borrowed string-likes
-    /// (`impl AsRef<OsStr>`): converts by copying.
-    pub fn workdir_ref(self, dir: impl AsRef<OsStr>) -> Self {
-        self.workdir(dir.as_ref().to_os_string())
     }
 
     /// Create missing host mount directories (like `mkdir -p`).
@@ -497,8 +484,8 @@ impl Mirage {
     /// Virtual host name reported by `uname`/`gethostname(3)` and seeded into
     /// the guest's `$HOSTNAME` (default: `"localhost"`).
     ///
-    /// Main contract: moves an owned value in without copying. For `&str`
-    /// literals use [`Self::hostname_ref`].
+    /// Accepts owned values without copying or borrowed string-likes via
+    /// [`Into<OsString>`].
     ///
     /// # Panics
     ///
@@ -513,21 +500,11 @@ impl Mirage {
         self
     }
 
-    /// Convenience over [`Self::hostname`] for borrowed string-likes
-    /// (`impl AsRef<OsStr>`): converts by copying.
-    ///
-    /// # Panics
-    ///
-    /// Panics if `hostname` contains an interior NUL byte.
-    pub fn hostname_ref(self, hostname: impl AsRef<OsStr>) -> Self {
-        self.hostname(hostname.as_ref().to_os_string())
-    }
-
     /// Virtual NIS domain name reported by `uname`/`getdomainname(3)`.
     /// Unset (the default) leaves the kernel's value untouched.
     ///
-    /// Main contract: moves an owned value in without copying. For `&str`
-    /// literals use [`Self::domainname_ref`].
+    /// Accepts owned values without copying or borrowed string-likes via
+    /// [`Into<OsString>`].
     ///
     /// # Panics
     ///
@@ -542,14 +519,17 @@ impl Mirage {
         self
     }
 
-    /// Convenience over [`Self::domainname`] for borrowed string-likes
-    /// (`impl AsRef<OsStr>`): converts by copying.
-    ///
-    /// # Panics
-    ///
-    /// Panics if `domainname` contains an interior NUL byte.
-    pub fn domainname_ref(self, domainname: impl AsRef<OsStr>) -> Self {
-        self.domainname(domainname.as_ref().to_os_string())
+    /// Run `cmd` with `args` inside the virtual filesystem to completion
+    /// behind a `Future` ([`Bootstrap::run_async`], Phase 11): the returned
+    /// future blocks its driving thread until the guest exits, tracing on
+    /// the plain blocking wait4 loop (single guest).
+    pub async fn run_async(
+        self,
+        cmd: impl Into<OsString>,
+        args: impl IntoIterator<Item = impl Into<OsString>>,
+    ) -> Result<std::process::ExitStatus> {
+        let args = args.into_iter().map(Into::into).collect();
+        Bootstrap::run_async(self.into_options(cmd.into(), args)).await
     }
 
     /// Run `cmd` with `args` inside the virtual filesystem to completion and
@@ -561,51 +541,12 @@ impl Mirage {
     /// `exit_status.code()`/`exit_status.signal()` to distinguish a normal
     /// exit from a signal kill (a bare `i32` would collapse both to a single
     /// number).
-    /// Run `cmd` with `args` inside the virtual filesystem to completion
-    /// behind a `Future` ([`Bootstrap::run_async`], Phase 11): the returned
-    /// future blocks its driving thread until the guest exits, tracing on
-    /// the plain blocking wait4 loop (single guest).
-    /// Main contract for [`Self::run_async_ref`]: takes already-owned command
-    /// + args, moving them in without copying.
-    pub async fn run_async(
+    pub fn run(
         self,
-        cmd: OsString,
-        args: Vec<OsString>,
+        cmd: impl Into<OsString>,
+        args: impl IntoIterator<Item = impl Into<OsString>>,
     ) -> Result<std::process::ExitStatus> {
-        Bootstrap::run_async(self.into_options(cmd, args)).await
-    }
-
-    /// Convenience over [`Self::run_async`] for borrowed string-likes
-    /// (`impl AsRef<OsStr>`): converts by copying.
-    pub async fn run_async_ref(
-        self,
-        cmd: impl AsRef<OsStr>,
-        args: impl IntoIterator<Item = impl AsRef<OsStr>>,
-    ) -> Result<std::process::ExitStatus> {
-        let args = args
-            .into_iter()
-            .map(|a| a.as_ref().to_os_string())
-            .collect();
-        Bootstrap::run_async(self.into_options(cmd.as_ref().to_os_string(), args)).await
-    }
-
-    /// Run `cmd` with `args` inside the virtual filesystem to completion and
-    /// return its exit status.
-    ///
-    /// Main contract: takes already-owned command + args, moving them in
-    /// without copying. For borrowed string-likes use [`Self::run_ref`].
-    pub fn run(self, cmd: OsString, args: Vec<OsString>) -> Result<std::process::ExitStatus> {
         self.start(cmd, args)?.wait()
-    }
-
-    /// Convenience over [`Self::run`] for borrowed string-likes
-    /// (`impl AsRef<OsStr>`): converts by copying.
-    pub fn run_ref(
-        self,
-        cmd: impl AsRef<OsStr>,
-        args: impl IntoIterator<Item = impl AsRef<OsStr>>,
-    ) -> Result<std::process::ExitStatus> {
-        self.start_ref(cmd, args)?.wait()
     }
 
     /// Run `cmd` with `args` inside the virtual filesystem and return its
@@ -618,25 +559,14 @@ impl Mirage {
     /// separately configured `stdin` is left as-is. The captured bytes are
     /// drained concurrently with the hypervisor thread (see [`Child::output`]),
     /// so MB-scale guest output never deadlocks.
-    /// Main contract for [`Self::output_ref`]: takes already-owned command +
-    /// args, moving them in without copying.
-    pub fn output(self, cmd: OsString, args: Vec<OsString>) -> Result<Output> {
-        self.stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .start(cmd, args)?
-            .output()
-    }
-
-    /// Convenience over [`Self::output`] for borrowed string-likes
-    /// (`impl AsRef<OsStr>`): converts by copying.
-    pub fn output_ref(
+    pub fn output(
         self,
-        cmd: impl AsRef<OsStr>,
-        args: impl IntoIterator<Item = impl AsRef<OsStr>>,
+        cmd: impl Into<OsString>,
+        args: impl IntoIterator<Item = impl Into<OsString>>,
     ) -> Result<Output> {
         self.stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .start_ref(cmd, args)?
+            .start(cmd, args)?
             .output()
     }
 
@@ -656,33 +586,18 @@ impl Mirage {
     /// `commands` is a sequence of `(cmd, args)` pairs; returns one live
     /// [`Child`] per pair, in order, each reporting its own status
     /// independently.
-    /// Main contract for [`Self::start_many_ref`]: takes already-owned
-    /// `(cmd, args)` pairs, moving them in without copying.
-    pub fn start_many(self, commands: Vec<(OsString, Vec<OsString>)>) -> Result<Vec<Child>> {
-        let opts = commands
-            .into_iter()
-            .map(|(cmd, args)| self.clone().into_options(cmd, args))
-            .collect();
-        Bootstrap::start_many(opts)
-    }
-
-    /// Convenience over [`Self::start_many`] for borrowed string-likes
-    /// (`(cmd, args)` pairs of `impl AsRef<OsStr>`): converts by copying.
-    pub fn start_many_ref<I, C, A>(self, commands: I) -> Result<Vec<Child>>
+    pub fn start_many<I, C, A>(self, commands: I) -> Result<Vec<Child>>
     where
         I: IntoIterator<Item = (C, A)>,
-        C: AsRef<OsStr>,
+        C: Into<OsString>,
         A: IntoIterator,
-        A::Item: AsRef<OsStr>,
+        A::Item: Into<OsString>,
     {
         let opts = commands
             .into_iter()
             .map(|(cmd, args)| {
-                let args = args
-                    .into_iter()
-                    .map(|a| a.as_ref().to_os_string())
-                    .collect();
-                self.clone().into_options(cmd.as_ref().to_os_string(), args)
+                let args = args.into_iter().map(Into::into).collect();
+                self.clone().into_options(cmd.into(), args)
             })
             .collect();
         Bootstrap::start_many(opts)
@@ -690,34 +605,18 @@ impl Mirage {
 
     /// Spawn N traced guests concurrently as Tokio tasks on the current
     /// runtime ([`Bootstrap::spawn_async`], Phase M4).
-    ///
-    /// Main contract for [`Self::spawn_async_ref`]: takes already-owned
-    /// `(cmd, args)` pairs, moving them in without copying.
-    pub fn spawn_async(self, commands: Vec<(OsString, Vec<OsString>)>) -> Result<Vec<Child>> {
-        let opts = commands
-            .into_iter()
-            .map(|(cmd, args)| self.clone().into_options(cmd, args))
-            .collect();
-        Bootstrap::spawn_async(opts)
-    }
-
-    /// Convenience over [`Self::spawn_async`] for borrowed string-likes
-    /// (`(cmd, args)` pairs of `impl AsRef<OsStr>`): converts by copying.
-    pub fn spawn_async_ref<I, C, A>(self, commands: I) -> Result<Vec<Child>>
+    pub fn spawn_async<I, C, A>(self, commands: I) -> Result<Vec<Child>>
     where
         I: IntoIterator<Item = (C, A)>,
-        C: AsRef<OsStr>,
+        C: Into<OsString>,
         A: IntoIterator,
-        A::Item: AsRef<OsStr>,
+        A::Item: Into<OsString>,
     {
         let opts = commands
             .into_iter()
             .map(|(cmd, args)| {
-                let args = args
-                    .into_iter()
-                    .map(|a| a.as_ref().to_os_string())
-                    .collect();
-                self.clone().into_options(cmd.as_ref().to_os_string(), args)
+                let args = args.into_iter().map(Into::into).collect();
+                self.clone().into_options(cmd.into(), args)
             })
             .collect();
         Bootstrap::spawn_async(opts)
@@ -725,22 +624,14 @@ impl Mirage {
 
     /// Convenience to spawn a single guest as a Tokio task on the current
     /// runtime (Phase M4).
-    pub fn spawn_async_one(self, cmd: OsString, args: Vec<OsString>) -> Result<Child> {
-        let mut children = Bootstrap::spawn_async(vec![self.into_options(cmd, args)])?;
-        Ok(children.swap_remove(0))
-    }
-
-    /// Convenience over [`Self::spawn_async_one`] for borrowed string-likes.
-    pub fn spawn_async_one_ref(
+    pub fn spawn_async_one(
         self,
-        cmd: impl AsRef<OsStr>,
-        args: impl IntoIterator<Item = impl AsRef<OsStr>>,
+        cmd: impl Into<OsString>,
+        args: impl IntoIterator<Item = impl Into<OsString>>,
     ) -> Result<Child> {
-        let args = args
-            .into_iter()
-            .map(|a| a.as_ref().to_os_string())
-            .collect();
-        self.spawn_async_one(cmd.as_ref().to_os_string(), args)
+        let args = args.into_iter().map(Into::into).collect();
+        let mut children = Bootstrap::spawn_async(vec![self.into_options(cmd.into(), args)])?;
+        Ok(children.swap_remove(0))
     }
 
     /// Run a registered in-guest closure to completion inside the virtual
@@ -806,24 +697,13 @@ impl Mirage {
     /// while the guest runs. Collect the result with [`Child::wait`] (blocking)
     /// or [`Child::exit_code`] (non-blocking probe). The duct-style name
     /// mirrors `run` as the non-blocking spawn.
-    /// Main contract for [`Self::start_ref`]: takes already-owned command +
-    /// args, moving them in without copying.
-    pub fn start(self, cmd: OsString, args: Vec<OsString>) -> Result<Child> {
-        Bootstrap::start(self.into_options(cmd, args))
-    }
-
-    /// Convenience over [`Self::start`] for borrowed string-likes
-    /// (`impl AsRef<OsStr>`): converts by copying.
-    pub fn start_ref(
+    pub fn start(
         self,
-        cmd: impl AsRef<OsStr>,
-        args: impl IntoIterator<Item = impl AsRef<OsStr>>,
+        cmd: impl Into<OsString>,
+        args: impl IntoIterator<Item = impl Into<OsString>>,
     ) -> Result<Child> {
-        let args = args
-            .into_iter()
-            .map(|a| a.as_ref().to_os_string())
-            .collect();
-        Bootstrap::start(self.into_options(cmd.as_ref().to_os_string(), args))
+        let args = args.into_iter().map(Into::into).collect();
+        Bootstrap::start(self.into_options(cmd.into(), args))
     }
 
     /// Main contract: folds the builder with already-owned command + args,

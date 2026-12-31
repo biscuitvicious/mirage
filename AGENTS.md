@@ -71,39 +71,35 @@ The crate ships as both a library and a binary (`src/lib.rs` re-exports the modu
 ## API Contract: String-Like Parameters
 
 Path, argument, and environment inputs follow one rule: **`OsString`/`PathBuf`
-are the canonical carriers — never `String`** (Unix paths/argv/env are raw
-byte sequences).
+are the canonical storage carriers — never `String`** (Unix paths/argv/env are
+raw byte sequences).
 
-**Owned = main contract, unmarked.** Methods that store the value take it by
-value and move it in with no copy: `env(impl Into<OsString>)`,
-`workdir(impl Into<OsString>)`, `start(OsString, Vec<OsString>)`,
-`start_many(Vec<(OsString, Vec<OsString>)>)`, `arg(OsString)`, …
-(`impl Into<…>` so `String` also moves in — the `String→OsString`/
-`String→PathBuf` conversions are free on Unix).
+**Single unmarked method via `Into`.** Both `impl Into<OsString>` and
+`impl Into<PathBuf>` accept owned values (`OsString`, `String`, `PathBuf`) with
+zero copy *and* borrowed string-likes (`&str`, `&OsStr`, `&Path`, `&String`,
+`&OsString`, `&PathBuf`) automatically via `std`'s blanket `From<&T>` impls:
 
-**Borrowed = side contract, `_ref` suffix.** The convenience that accepts any
-string-like by reference and copies is decorated: `env_ref(impl AsRef<OsStr>)`,
-`start_ref(cmd, args)`, `cmd_ref(program)`, `sh_ref(script)`, … Each is a
-one-line delegator to the owned form (`self.env(var.as_ref().to_os_string())`).
-Prefer the owned form when the value is already owned — never pay a boundary
-copy. (`std` has no `From<&str> for OsString`, which is why the split exists.)
+- Single string-like: `env(impl Into<OsString>)`,
+  `workdir(impl Into<OsString>)`, `hostname(impl Into<OsString>)`,
+  `run_sh(impl Into<OsString>)`, `run_cmd(impl Into<OsString>)`, …
+- Paths: `AnchoredPath::new(impl Into<PathBuf>)`, …
+- Arg/command collections: `impl IntoIterator<Item = impl Into<OsString>>`
+  (or `IntoArgs` in Gauntlet) so both `["-c", "exit 0"]` and `Vec<OsString>`
+  work directly with no `_ref` suffix.
 
-**Paths need no `_ref`.** `impl Into<PathBuf>` already accepts `&str`/`&Path`
-(blanket `From<&T> for PathBuf where T: AsRef<OsStr>`) *and* moves owned
-values, so path-taking methods are single and unmarked:
-`AnchoredPath::new(impl Into<PathBuf>)`.
+**No `_ref` split.** Do not add `*_ref` convenience duplicates alongside
+`Into<OsString>` / `Into<PathBuf>` methods.
 
-**Bubble clones up, never down.** Internal callers that already own a value
-call the owned form (e.g. `mirage.env(assignment)` with a fresh `OsString`,
-`mirage.start_many(pairs)` with owned pairs, `execute()` moving
-`self.program` into the `Report`). Borrowing callers use `_ref`.
+**Borrow-only exception.** When a method does not take ownership of the value
+and only inspects or borrows it, use a single unmarked `impl AsRef<OsStr>` /
+`impl AsRef<Path>` parameter instead of `impl Into<…>` (still never both).
 
 **Boundary conveniences only.** A `&str`/`String`-taking helper is acceptable
 only as a thin entry point that converts immediately and delegates to the
 `OsString`/`PathBuf` internals — never as a storage type.
 
-Applies to the mirage crate and the gauntlet harness (`Command`/`Runner`/
-`Gauntlet` builders, `IntoArgs`).
+Applies to the mirage crate and the gauntlet harness (`Command`/`Gauntlet`
+builders, `IntoArgs`).
 
 ## API Contract: In-Guest Closures
 

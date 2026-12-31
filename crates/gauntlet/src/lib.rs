@@ -435,21 +435,18 @@ impl GauntletTemp {
 #[derive(Debug)]
 pub struct Gauntlet {
     pub mounts: Vec<Mount>,
+    pub rootfs: Option<Mount>,
     pub tmp: GauntletTemp,
     pub env: &'static GauntletEnv,
     pub envs: HashMap<OsString, OsString>,
     pub workdir: Option<OsString>,
-    pub execution: Execution,
-    pub seccomp: bool,
-    pub clear_env: bool,
-}
-
-pub struct Runner {
-    pub mounts: Vec<Mount>,
-    pub tmp: GauntletTemp,
-    pub env: &'static GauntletEnv,
-    pub envs: HashMap<OsString, OsString>,
-    pub workdir: Option<OsString>,
+    pub mkdir: bool,
+    pub uid: Option<u32>,
+    pub gid: Option<u32>,
+    pub hostname: Option<OsString>,
+    pub domainname: Option<OsString>,
+    pub inherit_fds: Vec<std::os::unix::io::RawFd>,
+    pub timeout: Option<Duration>,
     pub execution: Execution,
     pub seccomp: bool,
     pub clear_env: bool,
@@ -468,14 +465,38 @@ impl Gauntlet {
 
         Self {
             mounts: Vec::new(),
+            rootfs: None,
             tmp,
             env,
             envs: HashMap::new(),
             workdir: None,
+            mkdir: false,
+            uid: None,
+            gid: None,
+            hostname: None,
+            domainname: None,
+            inherit_fds: Vec::new(),
+            timeout: None,
             execution: Execution::default(),
             seccomp: true,
             clear_env: false,
         }
+    }
+
+    /// Empty gauntlet with no mounts (alias for [`Self::new`]).
+    pub fn bare(env: &'static GauntletEnv) -> Self {
+        Self::new(env)
+    }
+
+    /// Builds a `/` bind root jail: an empty tmp dir bound at `/` (read/write)
+    /// with `/proc`, `/dev`, `/sys` identity-mounted. Scout is the only
+    /// executable inside (mounted automatically by `scout()`).
+    pub fn root_jail(env: &'static GauntletEnv) -> Self {
+        Self::new(env)
+            .with_tmp_bind_mount("/", None, |_| Ok(()))
+            .with_identity_mount("/proc", None)
+            .with_identity_mount("/dev", None)
+            .with_identity_mount("/sys", None)
     }
 
     pub fn is_root_readonly(&self) -> bool {
@@ -496,24 +517,156 @@ impl Gauntlet {
             .unwrap_or(false)
     }
 
-    /// Add mounts to a copy of this gauntlet (replaces the mount list).
-    /// Used by tests that build overlay stacks with explicit layer paths
-    /// (e.g. snapshot flows that reuse a previous upper as a lower).
-    pub fn with_mounts(&self, mounts: Vec<Mount>) -> Self {
+    /// Append a single mount to a copy of this gauntlet.
+    pub fn with_mount(&self, mount: Mount) -> Self {
+        let mut mounts = self.mounts.clone();
+        mounts.push(mount);
+        self.clone_with(mounts)
+    }
+
+    /// Append multiple mounts to a copy of this gauntlet.
+    pub fn with_extra_mounts(&self, extra: impl IntoIterator<Item = Mount>) -> Self {
+        let mut mounts = self.mounts.clone();
+        mounts.extend(extra);
+        self.clone_with(mounts)
+    }
+
+    /// Replace the mount list explicitly (use [`Self::with_mount`] to append
+    /// without dropping root-jail mounts).
+    pub fn replace_mounts(&self, mounts: Vec<Mount>) -> Self {
         self.clone_with(mounts)
     }
 
     fn clone_with(&self, mounts: Vec<Mount>) -> Self {
         Self {
             mounts,
+            rootfs: self.rootfs.clone(),
             tmp: self.tmp.clone(),
             env: self.env,
             envs: self.envs.clone(),
             workdir: self.workdir.clone(),
+            mkdir: self.mkdir,
+            uid: self.uid,
+            gid: self.gid,
+            hostname: self.hostname.clone(),
+            domainname: self.domainname.clone(),
+            inherit_fds: self.inherit_fds.clone(),
+            timeout: self.timeout,
             execution: self.execution,
             seccomp: self.seccomp,
             clear_env: self.clear_env,
         }
+    }
+
+    /// Set a guest environment variable (accepts owned or borrowed string-likes).
+    pub fn with_env(&self, key: impl Into<OsString>, val: impl Into<OsString>) -> Self {
+        let mut g = self.clone_with(self.mounts.clone());
+        g.envs.insert(key.into(), val.into());
+        g
+    }
+
+    /// Create missing host mount directories on startup (`--mkdir` / `-p`).
+    pub fn with_mkdir(&self, mkdir: bool) -> Self {
+        let mut g = self.clone_with(self.mounts.clone());
+        g.mkdir = mkdir;
+        g
+    }
+
+    /// Set the virtual UID seen by the guest (`--uid`).
+    pub fn with_uid(&self, uid: u32) -> Self {
+        let mut g = self.clone_with(self.mounts.clone());
+        g.uid = Some(uid);
+        g
+    }
+
+    /// Set the virtual GID seen by the guest (`--gid`).
+    pub fn with_gid(&self, gid: u32) -> Self {
+        let mut g = self.clone_with(self.mounts.clone());
+        g.gid = Some(gid);
+        g
+    }
+
+    /// Set the virtual hostname seen by the guest (`--hostname`).
+    pub fn with_hostname(&self, hostname: impl Into<OsString>) -> Self {
+        let mut g = self.clone_with(self.mounts.clone());
+        g.hostname = Some(hostname.into());
+        g
+    }
+
+    /// Set the virtual NIS domainname seen by the guest (`--domainname`).
+    pub fn with_domainname(&self, domainname: impl Into<OsString>) -> Self {
+        let mut g = self.clone_with(self.mounts.clone());
+        g.domainname = Some(domainname.into());
+        g
+    }
+
+    /// Configure the `--rootfs` layout macro with a host directory path.
+    pub fn with_rootfs(&self, host: impl Into<PathBuf>) -> Self {
+        self.with_rootfs_mount(Mount::Bind {
+            mount_point: PathBuf::from("/"),
+            host: host.into(),
+            mode: None,
+        })
+    }
+
+    /// Configure the `--rootfs` layout macro with an explicit root [`Mount`].
+    pub fn with_rootfs_mount(&self, root: Mount) -> Self {
+        let mut g = self.clone_with(self.mounts.clone());
+        g.rootfs = Some(root);
+        g
+    }
+
+    /// Inherit an open FD into the guest (for in-guest closures).
+    pub fn with_inherit_fd(&self, fd: std::os::unix::io::RawFd) -> Self {
+        let mut g = self.clone_with(self.mounts.clone());
+        g.inherit_fds.push(fd);
+        g
+    }
+
+    /// Set the default command timeout in seconds.
+    pub fn with_timeout(&self, seconds: u64) -> Self {
+        let mut g = self.clone_with(self.mounts.clone());
+        g.timeout = Some(Duration::from_secs(seconds));
+        g
+    }
+
+    /// Build a [`mirage::Mirage`] carrying every configured knob on this
+    /// gauntlet (mounts, rootfs, seccomp, clear_env, workdir, mkdir, uid/gid,
+    /// hostname/domainname, inherit_fds, and envs).
+    pub fn mirage(&self) -> mirage::Mirage {
+        let mut mirage = mirage::Mirage::new()
+            .mounts(self.mounts.clone())
+            .seccomp(self.seccomp)
+            .clear_env(self.clear_env)
+            .mkdir(self.mkdir);
+        if let Some(root) = &self.rootfs {
+            mirage = mirage.rootfs_mount(root.clone());
+        }
+        if let Some(wd) = &self.workdir {
+            mirage = mirage.workdir(wd);
+        }
+        if let Some(uid) = self.uid {
+            mirage = mirage.uid(uid);
+        }
+        if let Some(gid) = self.gid {
+            mirage = mirage.gid(gid);
+        }
+        if let Some(hostname) = &self.hostname {
+            mirage = mirage.hostname(hostname.clone());
+        }
+        if let Some(domainname) = &self.domainname {
+            mirage = mirage.domainname(domainname.clone());
+        }
+        for &fd in &self.inherit_fds {
+            mirage = mirage.inherit_fd(fd);
+        }
+        for (k, v) in &self.envs {
+            let mut assignment = k.clone();
+            assignment.push("=");
+            assignment.push(v);
+            mirage = mirage.env(assignment);
+        }
+        mirage
     }
 
     /// Start guest commands with a clean environment (`--clear-env`).
@@ -584,10 +737,6 @@ impl Gauntlet {
         let mut g = self.clone_with(self.mounts.clone());
         g.workdir = Some(dir.into());
         g
-    }
-
-    pub fn with_workdir_ref(&self, dir: impl AsRef<OsStr>) -> Self {
-        self.with_workdir(dir.as_ref().to_os_string())
     }
 
     fn add_root_jail_system_mounts(&self) -> Vec<Mount> {
@@ -938,113 +1087,15 @@ impl Gauntlet {
             .expect("Should have an Alpine root dir")
     }
 
-    pub fn runner(&self) -> Runner {
-        Runner {
-            mounts: self.mounts.clone(),
-            tmp: self.tmp.clone(),
-            env: self.env,
-            envs: self.envs.clone(),
-            workdir: self.workdir.clone(),
-            execution: self.execution,
-            seccomp: self.seccomp,
-            clear_env: self.clear_env,
-        }
+    pub fn run_sh(&self, script: impl Into<OsString>) -> Command {
+        Command::sh(self, script)
     }
 
-    pub fn root(&self) -> PathBuf {
-        self.mounts
-            .iter()
-            .rfind(|m| m.mount_point() == Path::new("/"))
-            .map(|m| m.host_path())
-            .unwrap_or_else(|| PathBuf::from("/"))
+    pub fn run_cmd(&self, program: impl Into<OsString>) -> Command {
+        Command::cmd(self, program)
     }
 
-    pub fn overlay(&self, mount_point: &str) -> OverlayInspector {
-        let mount = self.mount(mount_point);
-
-        let Mount::Overlay { layers, .. } = mount else {
-            panic!(
-                "Expected an overlay mount at '{}', but was: {:?}",
-                mount_point, mount
-            );
-        };
-
-        OverlayInspector::new(layers.clone())
-    }
-
-    pub fn lower(&self, mount_point: &str, path: &str) -> PathBuf {
-        self.overlay(mount_point).lower(path)
-    }
-
-    pub fn upper(&self, mount_point: &str, path: &str) -> PathBuf {
-        self.overlay(mount_point).upper(path)
-    }
-
-    pub fn bind(&self, mount_point: &str) -> PathBuf {
-        let mount = self.mount(mount_point);
-
-        let Mount::Bind { host, .. } = mount else {
-            panic!(
-                "Expected a bind mount at '{}', but was: {:?}",
-                mount_point, mount
-            );
-        };
-
-        host.clone()
-    }
-
-    pub fn identity(&self, mount_point: &str) -> PathBuf {
-        let mount = self.mount(mount_point);
-
-        let Mount::Identity { mount_point, .. } = mount else {
-            panic!(
-                "Expected an identity mount at '{}', but was: {:?}",
-                mount_point, mount
-            );
-        };
-
-        mount_point.clone()
-    }
-
-    pub fn mount(&self, mount_point: &str) -> &Mount {
-        let mount_point = Path::new(mount_point);
-
-        self.mounts
-            .iter()
-            .rfind(|mnt| mnt.mount_point() == mount_point)
-            .unwrap_or_else(|| panic!("Failed to find mount at: '{}'", mount_point.display()))
-    }
-
-    pub fn is_root_jail(&self) -> bool {
-        self.mounts
-            .iter()
-            .any(|m| m.mount_point() == Path::new("/"))
-    }
-
-    /// Returns true if the gauntlet uses the Alpine rootfs.
-    pub fn is_alpine(&self) -> bool {
-        self.root().join("etc/alpine-release").exists()
-    }
-}
-
-impl Runner {
-    pub fn sh(&self, script: impl Into<OsString>) -> Command {
-        Command::sh(self, script.into())
-    }
-
-    pub fn sh_ref(&self, script: impl AsRef<OsStr>) -> Command {
-        Command::sh_ref(self, script)
-    }
-
-    pub fn cmd(&self, program: impl Into<OsString>) -> Command {
-        Command::cmd(self, program.into())
-    }
-
-    pub fn cmd_ref(&self, program: impl AsRef<OsStr>) -> Command {
-        Command::cmd_ref(self, program)
-    }
-
-    pub fn scout(&self, args: impl IntoArgs) -> Command {
+    pub fn run_scout(&self, args: impl IntoArgs) -> Command {
         self.env.scout.scout(self, args)
     }
 

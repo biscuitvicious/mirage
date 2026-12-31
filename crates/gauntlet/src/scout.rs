@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 
 use mirage::{AccessMode, Mount};
 
-use crate::{Command, Runner, args::IntoArgs};
+use crate::{Command, Gauntlet, args::IntoArgs};
 
 // NOTE ON PATH SELECTION (ANDROID/TERMUX COMPATIBILITY):
 // We MUST NOT use standard Linux paths like `/usr/bin/mirage`, `/bin/mirage`,
@@ -30,8 +30,8 @@ impl Scout {
         }
     }
 
-    pub fn scout(&self, gauntlet: &Runner, args: impl IntoArgs) -> Command {
-        let mut cmd = Command::cmd_with_args_ref(gauntlet, self.guest_cmd.as_os_str(), args);
+    pub fn scout(&self, gauntlet: &Gauntlet, args: impl IntoArgs) -> Command {
+        let mut cmd = Command::cmd_with_args(gauntlet, &self.guest_cmd, args);
         cmd = cmd.mount(self.mount());
         cmd
     }

@@ -6,7 +6,7 @@ use std::{
     time::Duration,
 };
 
-use crate::{GAUNTLET_ENV, block_on, case_mirage, gauntlet_test};
+use crate::{GAUNTLET_ENV, block_on, gauntlet_test};
 use gauntlet::{Result, *};
 use mirage::{AccessMode, GuestError, GuestResult, LineEvent, Stdio, register_guest_entrypoint};
 use rstest::rstest;
@@ -47,8 +47,7 @@ fn test_stdio_piped_stdout_kept_open(#[case] gauntlet: Gauntlet) -> Result<()> {
         return Ok(());
     }
     let status = gauntlet
-        .runner()
-        .sh_ref("printf 'hello stdout' && exit 7")
+        .run_sh("printf 'hello stdout' && exit 7")
         .start()? // stdout/stderr are Piped by default
         .wait()?;
     assert_eq!(
@@ -68,8 +67,7 @@ fn test_stdio_piped_stderr_kept_open(#[case] gauntlet: Gauntlet) -> Result<()> {
         return Ok(());
     }
     let status = gauntlet
-        .runner()
-        .sh_ref("echo 'hello stderr' >&2 && exit 6")
+        .run_sh("echo 'hello stderr' >&2 && exit 6")
         .start()?
         .wait()?;
     assert_eq!(
@@ -90,8 +88,7 @@ fn test_stdio_piped_stdin_held_open(#[case] gauntlet: Gauntlet) -> Result<()> {
         return Ok(());
     }
     let status = gauntlet
-        .runner()
-        .sh_ref("exit 0")
+        .run_sh("exit 0")
         .stdin(Stdio::piped())
         .start()?
         .wait()?;
@@ -110,7 +107,7 @@ fn test_stdio_piped_stdout_cat_bound_file(#[case] gauntlet: Gauntlet) -> Result<
         fs::write(host.join("data.txt"), "payload line\n")?;
         Ok(())
     });
-    let out = gauntlet.runner().sh_ref("cat /work/data.txt").output()?;
+    let out = gauntlet.run_sh("cat /work/data.txt").output()?;
     assert_eq!(out.stdout, b"payload line\n");
     assert_eq!(out.status.code(), Some(0));
     Ok(())
@@ -125,8 +122,7 @@ fn test_stdio_null_swallows_large_output(#[case] gauntlet: Gauntlet) -> Result<(
         return Ok(());
     }
     let status = gauntlet
-        .runner()
-        .sh_ref("dd if=/dev/zero bs=4096 count=32 2>/dev/null")
+        .run_sh("dd if=/dev/zero bs=4096 count=32 2>/dev/null")
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .start()?
@@ -142,8 +138,7 @@ fn test_stdio_null_stderr_keeps_exit_code(#[case] gauntlet: Gauntlet) -> Result<
         return Ok(());
     }
     let status = gauntlet
-        .runner()
-        .sh_ref("echo to-stderr >&2 && exit 3")
+        .run_sh("echo to-stderr >&2 && exit 3")
         .stderr(Stdio::null())
         .start()?
         .wait()?;
@@ -158,8 +153,7 @@ fn test_stdio_quiet_is_all_null(#[case] gauntlet: Gauntlet) -> Result<()> {
         return Ok(());
     }
     let status = gauntlet
-        .runner()
-        .sh_ref("echo loud >&2; echo also-loud; exit 4")
+        .run_sh("echo loud >&2; echo also-loud; exit 4")
         .quiet()
         .start()?
         .wait()?;
@@ -174,8 +168,7 @@ fn test_stdio_null_stdin_reads_eof(#[case] gauntlet: Gauntlet) -> Result<()> {
         return Ok(());
     }
     let status = gauntlet
-        .runner()
-        .sh_ref("if read line; then exit 1; else exit 0; fi")
+        .run_sh("if read line; then exit 1; else exit 0; fi")
         .stdin(Stdio::null())
         .start()?
         .wait()?;
@@ -191,8 +184,7 @@ fn test_stdio_all_piped_together(#[case] gauntlet: Gauntlet) -> Result<()> {
         return Ok(());
     }
     let status = gauntlet
-        .runner()
-        .sh_ref("echo out; echo err >&2; exit 5")
+        .run_sh("echo out; echo err >&2; exit 5")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -217,8 +209,7 @@ fn test_stdio_fd_override_stdout_bytes(#[case] gauntlet: Gauntlet) -> Result<()>
     let (read_end, write_end) = test_pipe();
     let rx = drain_pipe(read_end);
     let child = gauntlet
-        .runner()
-        .sh_ref("printf 'exact stdout payload\\n'")
+        .run_sh("printf 'exact stdout payload\\n'")
         .stdout_fd(write_end)
         .start()?;
     let status = child.wait()?;
@@ -248,8 +239,7 @@ fn test_stdio_fd_override_stdin_bytes(#[case] gauntlet: Gauntlet) -> Result<()> 
         libc::close(write_end);
     }
     let status = gauntlet
-        .runner()
-        .sh_ref("IFS= read -r line && [ \"$line\" = \"hello-stdin\" ]")
+        .run_sh("IFS= read -r line && [ \"$line\" = \"hello-stdin\" ]")
         .stdin_fd(read_end)
         .start()?
         .wait()?;
@@ -273,8 +263,7 @@ fn test_stdio_fd_override_wins_over_piped(#[case] gauntlet: Gauntlet) -> Result<
     let (read_end, write_end) = test_pipe();
     let rx = drain_pipe(read_end);
     let child = gauntlet
-        .runner()
-        .sh_ref("printf 'via-override\\n'")
+        .run_sh("printf 'via-override\\n'")
         .stdout(Stdio::piped())
         .stdout_fd(write_end)
         .start()?;
@@ -295,7 +284,7 @@ fn test_child_wait_returns_status(#[case] gauntlet: Gauntlet) -> Result<()> {
     if !gauntlet.is_library() {
         return Ok(());
     }
-    let status = gauntlet.runner().sh_ref("exit 7").start()?.wait()?;
+    let status = gauntlet.run_sh("exit 7").start()?.wait()?;
     assert_eq!(status.code(), Some(7));
     Ok(())
 }
@@ -308,10 +297,7 @@ fn test_child_piped_stdout_byte_readback(#[case] gauntlet: Gauntlet) -> Result<(
         return Ok(());
     }
     use std::io::Read;
-    let mut child = gauntlet
-        .runner()
-        .sh_ref("printf 'hello from guest\\n'")
-        .start()?;
+    let mut child = gauntlet.run_sh("printf 'hello from guest\\n'").start()?;
     let mut out = File::from(child.stdout.take().expect("stdout end must be present"));
     let mut bytes = Vec::new();
     out.read_to_end(&mut bytes).unwrap();
@@ -331,8 +317,7 @@ fn test_child_piped_stdin_feed_and_eof(#[case] gauntlet: Gauntlet) -> Result<()>
     }
     use std::io::Write;
     let mut child = gauntlet
-        .runner()
-        .sh_ref("IFS= read -r line && test \"$line\" = fed-from-parent")
+        .run_sh("IFS= read -r line && test \"$line\" = fed-from-parent")
         .stdin(Stdio::piped())
         .start()?;
     let mut stdin = File::from(child.stdin.take().expect("stdin end must be present"));
@@ -355,7 +340,7 @@ fn test_child_exit_code_none_while_running_then_some(#[case] gauntlet: Gauntlet)
     if !gauntlet.is_library() {
         return Ok(());
     }
-    let mut child = gauntlet.runner().sh_ref("sleep 1; exit 3").start()?;
+    let mut child = gauntlet.run_sh("sleep 1; exit 3").start()?;
     // Must still be running immediately after start() returns.
     assert_eq!(child.exit_code(), None, "guest still running");
     // Block until it finishes (bounded) and assert the probe flips.
@@ -385,8 +370,7 @@ fn test_child_dropping_handle_does_not_kill_guest(#[case] gauntlet: Gauntlet) ->
     }
     let gauntlet = gauntlet.with_tmp_bind_mount("/work", AccessMode::ReadWrite, |_| Ok(()));
     let _child = gauntlet
-        .runner()
-        .sh_ref("sleep 0.5 && touch /work/done.txt")
+        .run_sh("sleep 0.5 && touch /work/done.txt")
         .start()?;
     drop(_child); // must not kill the guest
 
@@ -410,8 +394,7 @@ fn test_output_captures_stdout_stderr_and_status(#[case] gauntlet: Gauntlet) -> 
         return Ok(());
     }
     let out = gauntlet
-        .runner()
-        .sh_ref("printf 'out-1\\n'; printf 'err-1\\n' >&2; exit 5")
+        .run_sh("printf 'out-1\\n'; printf 'err-1\\n' >&2; exit 5")
         .output()?;
     assert_eq!(out.stdout, b"out-1\n");
     assert_eq!(out.stderr, b"err-1\n");
@@ -427,8 +410,7 @@ fn test_output_mb_scale_no_deadlock(#[case] gauntlet: Gauntlet) -> Result<()> {
         return Ok(());
     }
     let out = gauntlet
-        .runner()
-        .sh_ref("head -c 2000000 /dev/zero | tr '\\0' x")
+        .run_sh("head -c 2000000 /dev/zero | tr '\\0' x")
         .output()?;
     assert_eq!(out.stdout.len(), 2_000_000);
     assert!(out.stdout.iter().all(|&b| b == b'x'));
@@ -446,8 +428,7 @@ fn test_output_fails_fast_non_piped(#[case] gauntlet: Gauntlet) -> Result<()> {
     }
     // Neither stream piped → the stdout guard fires.
     let child = gauntlet
-        .runner()
-        .sh_ref("true")
+        .run_sh("true")
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .start()?;
@@ -455,11 +436,7 @@ fn test_output_fails_fast_non_piped(#[case] gauntlet: Gauntlet) -> Result<()> {
     assert!(err.contains("stdout"), "unexpected error: {err}");
 
     // With only stdout piped (the default), the missing stderr is the offender.
-    let child = gauntlet
-        .runner()
-        .sh_ref("true")
-        .stderr(Stdio::null())
-        .start()?;
+    let child = gauntlet.run_sh("true").stderr(Stdio::null()).start()?;
     let err = child.output().unwrap_err().to_string();
     assert!(err.contains("stderr"), "unexpected error: {err}");
     Ok(())
@@ -473,8 +450,7 @@ fn test_stream_output_chunks_and_exit_code(#[case] gauntlet: Gauntlet) -> Result
         return Ok(());
     }
     let mut streams = gauntlet
-        .runner()
-        .sh_ref("printf 'aaa'; sleep 1; printf 'bbb'")
+        .run_sh("printf 'aaa'; sleep 1; printf 'bbb'")
         .start()?
         .stream_output()?;
     let rx = streams.stdout.take().expect("stdout receiver");
@@ -505,8 +481,7 @@ fn test_stream_lines_incremental_partial_and_tail(#[case] gauntlet: Gauntlet) ->
         return Ok(());
     }
     let mut streams = gauntlet
-        .runner()
-        .sh_ref("printf 'loading'; sleep 1; printf ' done\\nsecond\\n'; sleep 1; printf 'tail'")
+        .run_sh("printf 'loading'; sleep 1; printf ' done\\nsecond\\n'; sleep 1; printf 'tail'")
         .start()?
         .stream_lines()?;
     let mut reader = streams.stdout.take().expect("stdout reader");
@@ -545,8 +520,7 @@ fn test_stream_lines_next_line_folds_tail(#[case] gauntlet: Gauntlet) -> Result<
         return Ok(());
     }
     let mut streams = gauntlet
-        .runner()
-        .sh_ref("printf 'one\\ntwo\\nunterminated'")
+        .run_sh("printf 'one\\ntwo\\nunterminated'")
         .start()?
         .stream_lines()?;
     let mut reader = streams.stdout.take().expect("stdout reader");
@@ -571,9 +545,8 @@ fn run_pipeline(
 ) -> Result<(std::process::ExitStatus, std::process::ExitStatus, Vec<u8>)> {
     use std::io::Read;
     let mut pipe = gauntlet
-        .runner()
-        .cmd_ref(left.0)
-        .pipe(gauntlet.runner().cmd_ref(right.0))
+        .run_cmd(left.0)
+        .pipe(gauntlet.run_cmd(right.0))
         .start(left.0, left.1.to_vec(), right.0, right.1.to_vec())?;
     let mut out = File::from(
         pipe.right
@@ -672,9 +645,9 @@ fn test_start_many_concurrent_statuses(#[case] gauntlet: Gauntlet) -> Result<()>
         return Ok(());
     }
     let commands: Vec<Command> = (10..18)
-        .map(|n| gauntlet.runner().sh_ref(format!("exit {n}")))
+        .map(|n| gauntlet.run_sh(format!("exit {n}")))
         .collect();
-    let children = gauntlet.runner().cmd_ref("/bin/sh").start_many(commands)?;
+    let children = gauntlet.run_cmd("/bin/sh").start_many(commands)?;
     assert_eq!(children.len(), 8, "one child per command");
     for (n, child) in children.into_iter().enumerate() {
         let status = child.wait()?;
@@ -694,13 +667,11 @@ fn test_start_many_stream_output_loop_pipes(#[case] gauntlet: Gauntlet) -> Resul
     // Guests stay alive while the streams register (a too-quick guest can
     // finish the whole loop before stream_output() wires its pipe).
     let commands = vec![
-        gauntlet.runner().sh_ref("printf 'guest-a\\n'; sleep 2"),
-        gauntlet
-            .runner()
-            .sh_ref("printf 'guest-b\\n'; sleep 2; printf 'guest-b2\\n'"),
-        gauntlet.runner().sh_ref("printf 'guest-c\\n'; sleep 2"),
+        gauntlet.run_sh("printf 'guest-a\\n'; sleep 2"),
+        gauntlet.run_sh("printf 'guest-b\\n'; sleep 2; printf 'guest-b2\\n'"),
+        gauntlet.run_sh("printf 'guest-c\\n'; sleep 2"),
     ];
-    let children = gauntlet.runner().cmd_ref("/bin/sh").start_many(commands)?;
+    let children = gauntlet.run_cmd("/bin/sh").start_many(commands)?;
     // Register every stream first, then drain.
     let streams: Vec<_> = children
         .into_iter()
@@ -735,13 +706,9 @@ fn test_start_many_fast_exit_stream_output(#[case] gauntlet: Gauntlet) -> Result
     }
     const N: usize = 6;
     let commands: Vec<_> = (0..N)
-        .map(|i| {
-            gauntlet
-                .runner()
-                .sh(format!("printf 'fast-{i}\\n'; exit {}", 10 + i))
-        })
+        .map(|i| gauntlet.run_sh(format!("printf 'fast-{i}\\n'; exit {}", 10 + i)))
         .collect();
-    let children = gauntlet.runner().cmd_ref("/bin/sh").start_many(commands)?;
+    let children = gauntlet.run_cmd("/bin/sh").start_many(commands)?;
     let streams: Vec<_> = children
         .into_iter()
         .map(|child| child.stream_output())
@@ -771,14 +738,10 @@ fn test_start_many_mb_output_no_deadlock(#[case] gauntlet: Gauntlet) -> Result<(
         return Ok(());
     }
     let commands = vec![
-        gauntlet
-            .runner()
-            .sh_ref("sleep 1; head -c 1000000 /dev/zero | tr '\\0' x"),
-        gauntlet
-            .runner()
-            .sh_ref("sleep 1; head -c 1000000 /dev/zero | tr '\\0' y"),
+        gauntlet.run_sh("sleep 1; head -c 1000000 /dev/zero | tr '\\0' x"),
+        gauntlet.run_sh("sleep 1; head -c 1000000 /dev/zero | tr '\\0' y"),
     ];
-    let children = gauntlet.runner().cmd_ref("/bin/sh").start_many(commands)?;
+    let children = gauntlet.run_cmd("/bin/sh").start_many(commands)?;
     // Register every stream first, then drain.
     let streams: Vec<_> = children
         .into_iter()
@@ -811,7 +774,7 @@ fn test_start_many_fails_cleanly_on_bad_command(#[case] gauntlet: Gauntlet) -> R
     // Command's `map_err(Into::into)` converts the error into `TestError`,
     // which marks the current temp as failed — an *expected* error would
     // preserve the temp dir and pollute the log even though the case passes.
-    let err: anyhow::Result<Vec<mirage::Child>> = case_mirage(&gauntlet).start_many_ref(vec![
+    let err: anyhow::Result<Vec<mirage::Child>> = gauntlet.mirage().start_many(vec![
         ("/bin/true", Vec::<&OsStr>::new()),
         ("/nonexistent-binary-xyz", Vec::<&OsStr>::new()),
     ]);
@@ -981,7 +944,7 @@ fn test_guest_closure_env_result_roundtrip(#[case] gauntlet: Gauntlet) -> Result
     if !gauntlet.is_library() {
         return Ok(());
     }
-    let mirage = case_mirage(&gauntlet);
+    let mirage = gauntlet.mirage();
     let double = register_guest_entrypoint!(&mirage, double_impl);
     let out: DoubleOut = double.run(DoublePayload { value: 21 })?;
     assert_eq!(out, DoubleOut { value: 42 });
@@ -999,7 +962,7 @@ fn test_guest_closure_reads_mounted_file(#[case] gauntlet: Gauntlet) -> Result<(
         fs::write(host.join("data.txt"), "payload line\n")?;
         Ok(())
     });
-    let mirage = case_mirage(&gauntlet);
+    let mirage = gauntlet.mirage();
     let read_file = register_guest_entrypoint!(&mirage, read_file_impl);
     let out: ReadFileOut = read_file.run(ReadFilePayload {
         path: "/work/data.txt".to_string(),
@@ -1021,7 +984,7 @@ fn test_guest_entrypoint_callable(#[case] gauntlet: Gauntlet) -> Result<()> {
     if !gauntlet.is_library() {
         return Ok(());
     }
-    let mirage = case_mirage(&gauntlet);
+    let mirage = gauntlet.mirage();
     let add = register_guest_entrypoint!(&mirage, |x: f64, y: f64| -> GuestResult<f64, String> {
         Ok(x + y)
     });
@@ -1052,7 +1015,7 @@ fn test_guest_closure_typed_error(#[case] gauntlet: Gauntlet) -> Result<()> {
     if !gauntlet.is_library() {
         return Ok(());
     }
-    let mirage = case_mirage(&gauntlet);
+    let mirage = gauntlet.mirage();
     let divide = register_guest_entrypoint!(&mirage, divide_impl);
     assert_eq!(divide.run(DividePayload { a: 10, b: 3 })?, 3);
     match divide.run(DividePayload { a: 1, b: 0 }) {
@@ -1077,7 +1040,7 @@ fn test_guest_entrypoint_guest_program(#[case] gauntlet: Gauntlet) -> Result<()>
     if !gauntlet.is_library() {
         return Ok(());
     }
-    let mirage = case_mirage(&gauntlet);
+    let mirage = gauntlet.mirage();
     let guest_program = register_guest_entrypoint!(&mirage, guest_program_impl);
     let out = guest_program.run(GuestProgramPayload { seed: 5 })?;
     assert_eq!(
@@ -1098,7 +1061,7 @@ fn test_guest_closure_prints_to_piped_stdout(#[case] gauntlet: Gauntlet) -> Resu
         return Ok(());
     }
     use std::io::Read;
-    let mirage = case_mirage(&gauntlet).stdout(Stdio::piped());
+    let mirage = gauntlet.mirage().stdout(Stdio::piped());
     let print_entry = register_guest_entrypoint!(&mirage, print_impl);
     let mut task = print_entry.spawn("hi".to_string())?;
     let mut out = File::from(task.child.stdout.take().expect("stdout piped"));
@@ -1120,7 +1083,7 @@ fn test_guest_closure_panic_surfaces_error(#[case] gauntlet: Gauntlet) -> Result
     // it and `join` surfaces the message via the envelope. Pipe stderr so the
     // default hook's printout (which also runs for caught panics) stays out
     // of the test log.
-    let mirage = case_mirage(&gauntlet).stderr(Stdio::piped());
+    let mirage = gauntlet.mirage().stderr(Stdio::piped());
     let panic_entry = register_guest_entrypoint!(&mirage, panic_impl);
     let err = panic_entry.run(());
     let msg = err.unwrap_err().to_string();
@@ -1135,7 +1098,7 @@ fn test_guest_closure_direct_abort(#[case] gauntlet: Gauntlet) -> Result<()> {
     if !gauntlet.is_library() {
         return Ok(());
     }
-    let mirage = case_mirage(&gauntlet);
+    let mirage = gauntlet.mirage();
     let abort_entry = register_guest_entrypoint!(&mirage, abort_impl);
     let err = abort_entry.run(());
     let msg = err.unwrap_err().to_string();
@@ -1156,7 +1119,7 @@ fn test_guest_closure_spawned_thread_panic_guest_survives(
         return Ok(());
     }
     use std::io::Read;
-    let mirage = case_mirage(&gauntlet).stderr(Stdio::piped());
+    let mirage = gauntlet.mirage().stderr(Stdio::piped());
     let spawned = register_guest_entrypoint!(&mirage, spawned_thread_panic_unjoined_impl);
     let mut task = spawned.spawn(())?;
     let mut err = File::from(task.child.stderr.take().expect("stderr piped"));
@@ -1179,7 +1142,7 @@ fn test_guest_closure_spawned_thread_panic_propagates(#[case] gauntlet: Gauntlet
     if !gauntlet.is_library() {
         return Ok(());
     }
-    let mirage = case_mirage(&gauntlet).stderr(Stdio::piped());
+    let mirage = gauntlet.mirage().stderr(Stdio::piped());
     let spawned = register_guest_entrypoint!(&mirage, spawned_thread_joined_impl);
     let err = spawned.run(());
     let msg = err.unwrap_err().to_string();
@@ -1207,7 +1170,7 @@ fn test_guest_closure_multithreaded_embedder(#[case] gauntlet: Gauntlet) -> Resu
             acc
         }));
     }
-    let mirage = case_mirage(&gauntlet);
+    let mirage = gauntlet.mirage();
     let double = register_guest_entrypoint!(&mirage, double_impl);
     let out: DoubleOut = double.run(DoublePayload { value: 5 })?;
     assert_eq!(out, DoubleOut { value: 10 });
@@ -1226,10 +1189,10 @@ fn test_run_async_exit_status(#[case] gauntlet: Gauntlet) -> Result<()> {
     if !gauntlet.is_library() {
         return Ok(());
     }
-    let status = block_on(case_mirage(&gauntlet).run_async_ref("/bin/sh", ["-c", "exit 7"]))?;
+    let status = block_on(gauntlet.mirage().run_async("/bin/sh", ["-c", "exit 7"]))?;
     assert_eq!(status.code(), Some(7));
     // Same command via `run` (the blocking loop) for parity.
-    let status = case_mirage(&gauntlet).run_ref("/bin/sh", ["-c", "exit 7"])?;
+    let status = gauntlet.mirage().run("/bin/sh", ["-c", "exit 7"])?;
     assert_eq!(status.code(), Some(7));
     Ok(())
 }
@@ -1245,9 +1208,9 @@ fn test_tokio_run_async_reactor(#[case] gauntlet: Gauntlet) -> Result<()> {
         .worker_threads(2)
         .enable_all()
         .build()?;
-    let mirage = case_mirage(&gauntlet);
+    let mirage = gauntlet.mirage();
     let status =
-        rt.block_on(async move { mirage.run_async_ref("/bin/sh", ["-c", "exit 19"]).await })?;
+        rt.block_on(async move { mirage.run_async("/bin/sh", ["-c", "exit 19"]).await })?;
     assert_eq!(status.code(), Some(19));
     Ok(())
 }
@@ -1263,7 +1226,7 @@ fn test_spawn_async_many_guests(#[case] gauntlet: Gauntlet) -> Result<()> {
         .worker_threads(4)
         .enable_all()
         .build()?;
-    let mirage = case_mirage(&gauntlet);
+    let mirage = gauntlet.mirage();
     rt.block_on(async move {
         let commands = vec![
             ("/bin/sh", vec!["-c", "exit 10"]),
@@ -1271,7 +1234,7 @@ fn test_spawn_async_many_guests(#[case] gauntlet: Gauntlet) -> Result<()> {
             ("/bin/sh", vec!["-c", "exit 30"]),
             ("/bin/sh", vec!["-c", "exit 40"]),
         ];
-        let children = mirage.spawn_async_ref(commands)?;
+        let children = mirage.spawn_async(commands)?;
         assert_eq!(children.len(), 4);
 
         let mut statuses = Vec::new();
@@ -1295,9 +1258,9 @@ fn test_spawn_async_one_guest(#[case] gauntlet: Gauntlet) -> Result<()> {
         .worker_threads(2)
         .enable_all()
         .build()?;
-    let mirage = case_mirage(&gauntlet);
+    let mirage = gauntlet.mirage();
     rt.block_on(async move {
-        let child = mirage.spawn_async_one_ref("/bin/sh", ["-c", "exit 25"])?;
+        let child = mirage.spawn_async_one("/bin/sh", ["-c", "exit 25"])?;
         let status = child.wait_async().await?;
         assert_eq!(status.code(), Some(25));
         Ok::<(), anyhow::Error>(())
@@ -1316,14 +1279,14 @@ fn test_spawn_async_stream_output(#[case] gauntlet: Gauntlet) -> Result<()> {
         .worker_threads(3)
         .enable_all()
         .build()?;
-    let mirage = case_mirage(&gauntlet).stdout(Stdio::piped());
+    let mirage = gauntlet.mirage().stdout(Stdio::piped());
     rt.block_on(async move {
         let commands = vec![
             ("/bin/sh", vec!["-c", "printf 'task-alpha\\n'; sleep 2"]),
             ("/bin/sh", vec!["-c", "printf 'task-beta\\n'; sleep 2"]),
             ("/bin/sh", vec!["-c", "printf 'task-gamma\\n'; sleep 2"]),
         ];
-        let children = mirage.spawn_async_ref(commands)?;
+        let children = mirage.spawn_async(commands)?;
         assert_eq!(children.len(), 3);
 
         let streams: Vec<_> = children
@@ -1362,7 +1325,7 @@ fn test_spawn_async_fanout_16_guests(#[case] gauntlet: Gauntlet) -> Result<()> {
         .worker_threads(8)
         .enable_all()
         .build()?;
-    let mirage = case_mirage(&gauntlet);
+    let mirage = gauntlet.mirage();
     rt.block_on(async move {
         const N: usize = 16;
         let commands: Vec<_> = (0..N)
@@ -1371,11 +1334,7 @@ fn test_spawn_async_fanout_16_guests(#[case] gauntlet: Gauntlet) -> Result<()> {
                 ("/bin/sh", vec!["-c".to_string(), script])
             })
             .collect();
-        let commands_ref: Vec<_> = commands
-            .iter()
-            .map(|(cmd, args)| (*cmd, args.iter().map(|s| s.as_str()).collect::<Vec<_>>()))
-            .collect();
-        let children = mirage.spawn_async_ref(commands_ref)?;
+        let children = mirage.spawn_async(commands)?;
         assert_eq!(children.len(), N);
 
         let mut statuses = Vec::new();
@@ -1402,7 +1361,7 @@ fn test_spawn_async_mixed_vfs_io(#[case] gauntlet: Gauntlet) -> Result<()> {
         .worker_threads(4)
         .enable_all()
         .build()?;
-    let mirage = case_mirage(&gauntlet).stdout(Stdio::piped());
+    let mirage = gauntlet.mirage().stdout(Stdio::piped());
     rt.block_on(async move {
         const N: usize = 8;
         let commands: Vec<_> = (0..N)
@@ -1414,11 +1373,7 @@ fn test_spawn_async_mixed_vfs_io(#[case] gauntlet: Gauntlet) -> Result<()> {
                 ("/bin/sh", vec!["-c".to_string(), script])
             })
             .collect();
-        let commands_ref: Vec<_> = commands
-            .iter()
-            .map(|(cmd, args)| (*cmd, args.iter().map(|s| s.as_str()).collect::<Vec<_>>()))
-            .collect();
-        let children = mirage.spawn_async_ref(commands_ref)?;
+        let children = mirage.spawn_async(commands)?;
         assert_eq!(children.len(), N);
 
         let streams: Vec<_> = children
@@ -1456,7 +1411,7 @@ fn test_guest_closure_spawn_then_join(#[case] gauntlet: Gauntlet) -> Result<()> 
     if !gauntlet.is_library() {
         return Ok(());
     }
-    let mirage = case_mirage(&gauntlet).stdout(Stdio::null());
+    let mirage = gauntlet.mirage().stdout(Stdio::null());
     let print_entry = register_guest_entrypoint!(&mirage, print_impl);
     let mut task = print_entry.spawn("hi".to_string())?;
     // May already be done (the entry is tiny), but the probe must be callable
@@ -1497,7 +1452,7 @@ fn test_guest_closure_writes_through_overlay(#[case] gauntlet: Gauntlet) -> Resu
         fs::write(overlay.lower("immutable.txt"), "lower content")?;
         Ok(())
     });
-    let mirage = case_mirage(&gauntlet);
+    let mirage = gauntlet.mirage();
     let write_file = register_guest_entrypoint!(&mirage, write_file_impl);
     let out: WriteFileOut = write_file.run(WriteFilePayload {
         path: "/work/from_closure.txt".to_string(),
@@ -1556,7 +1511,7 @@ fn test_guest_closure_inherited_pipe_fd(#[case] gauntlet: Gauntlet) -> Result<()
         assert_eq!(n, payload.len() as isize);
         libc::close(write_end);
     }
-    let mirage = case_mirage(&gauntlet).inherit_fd(read_end);
+    let mirage = gauntlet.mirage().inherit_fd(read_end);
     let read_inherited_fd = register_guest_entrypoint!(&mirage, read_inherited_fd_impl);
     let out: InheritFdOut = read_inherited_fd.run(InheritFdPayload {
         fd: mirage::InheritedFd::new(read_end),
@@ -1601,7 +1556,7 @@ fn test_guest_closure_inherited_fd_streaming(#[case] gauntlet: Gauntlet) -> Resu
         }
         unsafe { libc::close(write_end) };
     });
-    let mirage = case_mirage(&gauntlet).inherit_fd(read_end);
+    let mirage = gauntlet.mirage().inherit_fd(read_end);
     let read_inherited_fd = register_guest_entrypoint!(&mirage, read_inherited_fd_impl);
     let out: InheritFdOut = read_inherited_fd.run(InheritFdPayload {
         fd: mirage::InheritedFd::new(read_end),
@@ -1625,7 +1580,7 @@ fn test_guest_closure_inherited_fd_not_announced(#[case] gauntlet: Gauntlet) -> 
     let (read_end, _write_end) = test_pipe();
     // Deliberately NOT inherit_fd(read_end): the payload claims a number the
     // parent never announced.
-    let mirage = case_mirage(&gauntlet);
+    let mirage = gauntlet.mirage();
     let read_inherited_fd = register_guest_entrypoint!(&mirage, read_inherited_fd_impl);
     let err: std::result::Result<InheritFdOut, GuestError<String>> =
         read_inherited_fd.run(InheritFdPayload {
@@ -1664,7 +1619,7 @@ fn test_guest_closure_inherited_socket_writeback(#[case] gauntlet: Gauntlet) -> 
     }
     use std::io::Read;
     let (a, mut b) = UnixStream::pair()?;
-    let mirage = case_mirage(&gauntlet).inherit_fd(a.as_raw_fd());
+    let mirage = gauntlet.mirage().inherit_fd(a.as_raw_fd());
     let write_inherited_fd = register_guest_entrypoint!(&mirage, write_inherited_fd_impl);
     let _: () = write_inherited_fd.run(WriteInheritFdPayload {
         fd: mirage::InheritedFd::new(a.as_raw_fd()),
@@ -1688,7 +1643,7 @@ fn test_guest_buffer_efault_returns_errno_without_killing_guest(
         fs::write(host.join("hello.txt"), "hi")?;
         Ok(())
     });
-    let mirage = case_mirage(&gauntlet).uid(0).gid(0);
+    let mirage = gauntlet.mirage().uid(0).gid(0);
     let probe = register_guest_entrypoint!(&mirage, |_unused: ()| -> GuestResult<(), String> {
         let expect_efault = |name: &str, rc: libc::c_long| -> std::result::Result<(), String> {
             let errno = io::Error::last_os_error().raw_os_error().unwrap_or(0);
@@ -1882,8 +1837,7 @@ fn test_guest_efault_on_entry_syscalls_does_not_kill_guest(
     fs::create_dir_all(&ovl_upper)?;
     fs::write(ovl_lower.join("existing.txt"), "keep")?;
 
-    let mut mounts = gauntlet.mounts.clone();
-    mounts.push(mirage::Mount::Overlay {
+    let mounts = vec![mirage::Mount::Overlay {
         mount_point: std::path::PathBuf::from("/ef_ovl"),
         layers: vec![
             mirage::tracer::vfs::OverlayLayer::Lower {
@@ -1893,10 +1847,10 @@ fn test_guest_efault_on_entry_syscalls_does_not_kill_guest(
                 path: ovl_upper.clone(),
             },
         ],
-    });
-    let gauntlet = gauntlet.with_mounts(mounts);
+    }];
+    let gauntlet = gauntlet.with_extra_mounts(mounts);
 
-    let mirage = case_mirage(&gauntlet);
+    let mirage = gauntlet.mirage();
     let probe = register_guest_entrypoint!(&mirage, |_unused: ()| -> GuestResult<(), String> {
         let last_err = || io::Error::last_os_error().raw_os_error().unwrap_or(0);
         let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
@@ -2116,13 +2070,8 @@ fn test_spawn_async_16_workers_no_sigchld_stalls() -> Result<()> {
             )
         })
         .collect();
-    let commands_ref: Vec<_> = commands
-        .iter()
-        .map(|(c, a)| (*c, a.iter().map(|s| s.as_str()).collect::<Vec<_>>()))
-        .collect();
-
     let start = std::time::Instant::now();
-    let children = mirage.spawn_async_ref(commands_ref)?;
+    let children = mirage.spawn_async(commands)?;
     let mut outputs = Vec::with_capacity(N);
     for child in children {
         let out = child.output()?;

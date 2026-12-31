@@ -4,7 +4,7 @@ use std::{
     path::PathBuf,
 };
 
-use crate::{GAUNTLET_ENV, case_mirage, gauntlet_test};
+use crate::{GAUNTLET_ENV, gauntlet_test};
 use gauntlet::{Result, *};
 use mirage::{AccessMode, GuestResult, register_guest_entrypoint};
 use rstest::rstest;
@@ -16,14 +16,13 @@ const EXIT_SHELL_NOT_EXECUTABLE: i32 = 126;
 #[apply(gauntlet_test)]
 fn test_complex_shell_piping(#[case] gauntlet: Gauntlet) -> Result<()> {
     let gauntlet = gauntlet.with_basic_tmp_overlay_mount("/work", |_| Ok(()));
-    let runner = gauntlet.runner();
 
     // Challenge the tracer with a fork/pipe/exec chain
-    runner
-        .sh_ref("echo 'hello' | grep 'h' | cat > /work/out.txt")
+    gauntlet
+        .run_sh("echo 'hello' | grep 'h' | cat > /work/out.txt")
         .ok();
 
-    let content = read_to_string(runner.upper("/work", "out.txt"))?;
+    let content = read_to_string(gauntlet.upper("/work", "out.txt"))?;
     assert_eq!(content.trim(), "hello");
 
     Ok(())
@@ -37,7 +36,6 @@ fn test_inheritance_safety(#[case] gauntlet: Gauntlet) -> Result<()> {
 
         Ok(())
     });
-    let runner = gauntlet.runner();
 
     // 2. Complex script that forks, child changes CWD and closes parent FD
     let script = r#"
@@ -54,9 +52,9 @@ fn test_inheritance_safety(#[case] gauntlet: Gauntlet) -> Result<()> {
             wait
         "#;
 
-    runner.sh_ref(script).ok();
+    gauntlet.run_sh(script).ok();
 
-    let work = runner.overlay("/work");
+    let work = gauntlet.overlay("/work");
     assert_eq!(
         fs::read_to_string(work.upper("child_result.txt"))?,
         "child_read_ok\n"
@@ -82,8 +80,7 @@ fn test_bootstrap_inherited_stdin_fd_is_virtualized(#[case] gauntlet: Gauntlet) 
     let host_input = gauntlet.mount("/work").host_path().join("input.txt");
 
     gauntlet
-        .runner()
-        .sh_ref("readlink /proc/self/fd/0")
+        .run_sh("readlink /proc/self/fd/0")
         .stdin_path(host_input)
         .ok()
         .stdout(|c| c.line("/work/input.txt"));
@@ -120,8 +117,7 @@ fn test_bootstrap_inherited_fd_round_trip_closure(#[case] gauntlet: Gauntlet) ->
         .with_bind_mount("/a/sub", base.path().join("other"), AccessMode::ReadOnly);
 
     gauntlet
-        .runner()
-        .sh_ref("readlink /proc/self/fd/0; cat $(readlink /proc/self/fd/0)")
+        .run_sh("readlink /proc/self/fd/0; cat $(readlink /proc/self/fd/0)")
         .stdin_path(base.path().join("sub/f"))
         .ok()
         .stdout(|c| c.contains("/c/sub/f").contains("right"));
@@ -137,8 +133,7 @@ fn test_exec_virtual_ancestor_forbidden(#[case] gauntlet: Gauntlet) -> Result<()
     // found but not executable")
     gauntlet
         .with_tmp_bind_mount("/work/a/b", None, |_| Ok(()))
-        .runner()
-        .sh_ref("/work/a")
+        .run_sh("/work/a")
         .exit(EXIT_SHELL_NOT_EXECUTABLE);
 
     Ok(())
@@ -147,13 +142,12 @@ fn test_exec_virtual_ancestor_forbidden(#[case] gauntlet: Gauntlet) -> Result<()
 #[apply(gauntlet_test)]
 fn test_command_substitution(#[case] gauntlet: Gauntlet) -> Result<()> {
     let gauntlet = gauntlet.with_basic_tmp_overlay_mount("/work", |_| Ok(()));
-    let runner = gauntlet.runner();
 
-    runner
-        .sh_ref("echo -n $(echo -n hello | tr a-z A-Z) > /work/caps.txt")
+    gauntlet
+        .run_sh("echo -n $(echo -n hello | tr a-z A-Z) > /work/caps.txt")
         .ok();
 
-    let content = read_to_string(runner.upper("/work", "caps.txt"))?;
+    let content = read_to_string(gauntlet.upper("/work", "caps.txt"))?;
     assert_eq!(content, "HELLO");
 
     Ok(())
@@ -165,13 +159,12 @@ fn test_command_substitution(#[case] gauntlet: Gauntlet) -> Result<()> {
 #[apply(gauntlet_test)]
 fn test_shell_basic_execution(#[case] gauntlet: Gauntlet) -> Result<()> {
     let gauntlet = gauntlet.with_basic_tmp_overlay_mount("/work", |_| Ok(()));
-    let runner = gauntlet.runner();
 
-    runner
-        .sh_ref("export TEST_VAR=mirage; echo $TEST_VAR > /work/env.txt")
+    gauntlet
+        .run_sh("export TEST_VAR=mirage; echo $TEST_VAR > /work/env.txt")
         .ok();
 
-    let content = read_to_string(runner.upper("/work", "env.txt"))?;
+    let content = read_to_string(gauntlet.upper("/work", "env.txt"))?;
     assert_eq!(content.trim(), "mirage");
 
     Ok(())
@@ -179,10 +172,9 @@ fn test_shell_basic_execution(#[case] gauntlet: Gauntlet) -> Result<()> {
 
 #[apply(gauntlet_test)]
 fn test_conditional_execution(#[case] gauntlet: Gauntlet) -> Result<()> {
-    let runner = gauntlet.runner();
-    runner.sh_ref("true && ! false").ok();
+    gauntlet.run_sh("true && ! false").ok();
 
-    runner.sh_ref("false").exit(1);
+    gauntlet.run_sh("false").exit(1);
 
     Ok(())
 }
@@ -190,8 +182,7 @@ fn test_conditional_execution(#[case] gauntlet: Gauntlet) -> Result<()> {
 #[apply(gauntlet_test)]
 fn test_direct_command(#[case] gauntlet: Gauntlet) -> Result<()> {
     gauntlet
-        .runner()
-        .cmd_ref("/bin/ls")
+        .run_cmd("/bin/ls")
         .args(["-la", "/"])
         .ok()
         .stdout(|o| o.contains_all(&["bin", "etc"]));
@@ -210,16 +201,13 @@ fn test_host_passthrough_workdir_resolution(#[case] gauntlet: Gauntlet) -> Resul
     // This test verifies the bootstrap falls back to the raw host path
     // when VFS resolution fails, allowing mirage to start under any
     // mount configuration.
-    let runner = gauntlet.runner();
-    runner.sh_ref("true").ok();
+    gauntlet.run_sh("true").ok();
     Ok(())
 }
 
 #[apply(gauntlet_test)]
 fn test_non_utf8_exec_args_env(#[case] gauntlet: Gauntlet) -> Result<()> {
-    let runner = gauntlet.runner();
-
-    if runner.sh_ref("which python3").execute().status.code() != Some(0) {
+    if gauntlet.run_sh("which python3").execute().status.code() != Some(0) {
         return Ok(());
     }
 
@@ -237,8 +225,8 @@ os.execve(
 )
 "#;
 
-    runner
-        .sh_ref(format!("python3 -c \"{}\"", script.replace('$', "\\$")))
+    gauntlet
+        .run_sh(format!("python3 -c \"{}\"", script.replace('$', "\\$")))
         .ok()
         .stdout(|o| {
             o.contains("MATCH_ARG:6172675fff5f76616c7565")
@@ -251,8 +239,7 @@ os.execve(
 #[apply(gauntlet_test)]
 fn test_shebang_parsing_argument_splitting(#[case] gauntlet: Gauntlet) -> Result<()> {
     let gauntlet = gauntlet.with_tmp_bind_mount("/work", None, |_| Ok(()));
-    let runner = gauntlet.runner();
-    let work = runner.bind("/work");
+    let work = gauntlet.bind("/work");
 
     // Write the interpreter script
     let interp_path = work.join("my_interp");
@@ -278,8 +265,8 @@ echo "2: $2"
     fs::set_permissions(&script_path, perms)?;
 
     // Execute the test script under Mirage
-    runner
-        .sh_ref("/work/my_script")
+    gauntlet
+        .run_sh("/work/my_script")
         .ok()
         .stdout(|o| o.contains("1: arg1 arg2").contains("2: /work/my_script"));
 
@@ -289,8 +276,7 @@ echo "2: $2"
 #[apply(gauntlet_test)]
 fn test_shebang_parsing_whitespace(#[case] gauntlet: Gauntlet) -> Result<()> {
     let gauntlet = gauntlet.with_tmp_bind_mount("/work", None, |_| Ok(()));
-    let runner = gauntlet.runner();
-    let work = runner.bind("/work");
+    let work = gauntlet.bind("/work");
 
     // Write the interpreter script
     let interp_path = work.join("my_interp");
@@ -315,7 +301,7 @@ echo "2: $2"
     perms.set_mode(0o755);
     fs::set_permissions(&script_path, perms)?;
 
-    runner.sh_ref("/work/script_spaces").ok().stdout(|o| {
+    gauntlet.run_sh("/work/script_spaces").ok().stdout(|o| {
         o.contains("argc: 2")
             .contains("1: arg_with_spaces_and_tabs")
             .contains("2: /work/script_spaces")
@@ -330,7 +316,7 @@ echo "2: $2"
     perms.set_mode(0o755);
     fs::set_permissions(&script_path, perms)?;
 
-    runner.sh_ref("/work/script_tab").ok().stdout(|o| {
+    gauntlet.run_sh("/work/script_tab").ok().stdout(|o| {
         o.contains("argc: 2")
             .contains("1: my_arg")
             .contains("2: /work/script_tab")
@@ -345,8 +331,8 @@ echo "2: $2"
     perms.set_mode(0o755);
     fs::set_permissions(&script_path, perms)?;
 
-    runner
-        .sh_ref("/work/script_no_arg")
+    gauntlet
+        .run_sh("/work/script_no_arg")
         .ok()
         .stdout(|o| o.contains("argc: 1").contains("1: /work/script_no_arg"));
 
@@ -356,10 +342,9 @@ echo "2: $2"
 #[apply(gauntlet_test)]
 fn test_shebang_parsing_non_utf8(#[case] gauntlet: Gauntlet) -> Result<()> {
     let gauntlet = gauntlet.with_tmp_bind_mount("/work", None, |_| Ok(()));
-    let runner = gauntlet.runner();
-    let work = runner.bind("/work");
+    let work = gauntlet.bind("/work");
 
-    if runner.sh_ref("which python3").execute().status.code() != Some(0) {
+    if gauntlet.run_sh("which python3").execute().status.code() != Some(0) {
         return Ok(());
     }
 
@@ -407,36 +392,20 @@ else:
     fs::set_permissions(&host_script_path, perms)?;
 
     // Execute the non-UTF-8 script under Mirage using shell globbing
-    runner
-        .sh_ref("/work/my_script_*")
+    gauntlet
+        .run_sh("/work/my_script_*")
         .ok()
         .stdout(|o| o.contains("MATCH_NON_UTF8"));
 
     Ok(())
 }
 
-/// Builds a `/` bind root jail: an empty tmp dir bound at `/` (read/write) with
-/// `/proc`, `/dev`, `/sys` passed through. scout is the only executable inside.
-fn root_jail(env: &'static GauntletEnv) -> Gauntlet {
-    Gauntlet::new(env)
-        .with_tmp_bind_mount("/", None, |_| Ok(()))
-        .with_identity_mount("/proc", None)
-        .with_identity_mount("/dev", None)
-        .with_identity_mount("/sys", None)
-}
-
-/// A `/` bind root jail must not corrupt the bootstrap exec (regression for the
-/// host-path exec leak above). scout is the only guest binary (bind-mounted at
-/// `/.mirage/bin/scout`); if the trampoline's host-path exec ever reaches the
-/// hypervisor it is rewritten into the empty jail root → ENOENT and the command
-/// fails with a non-zero exit instead of printing the PID.
 #[rstest]
-#[case::bin(root_jail(&GAUNTLET_ENV).via_binary())]
-#[case::lib(root_jail(&GAUNTLET_ENV).via_library())]
+#[case::bin(Gauntlet::root_jail(&GAUNTLET_ENV).via_binary())]
+#[case::lib(Gauntlet::root_jail(&GAUNTLET_ENV).via_library())]
 fn test_bootstrap_root_jail_exec_does_not_leak(#[case] gauntlet: Gauntlet) -> Result<()> {
     gauntlet
-        .runner()
-        .scout(["getpid"])
+        .run_scout(["getpid"])
         .ok()
         .stdout(|o| o.contains("getpid ="));
     Ok(())
@@ -450,16 +419,16 @@ fn test_bootstrap_root_jail_exec_does_not_leak(#[case] gauntlet: Gauntlet) -> Re
 /// message on stderr.
 #[test]
 fn test_bootstrap_root_jail_rejects_host_path_command() -> Result<()> {
-    let runner = root_jail(&GAUNTLET_ENV).via_binary().runner();
-    let host_scout = runner
+    let gauntlet = Gauntlet::root_jail(&GAUNTLET_ENV).via_binary();
+    let host_scout = gauntlet
         .env
         .scout
         .host_cmd_path
         .to_string_lossy()
         .into_owned();
 
-    runner
-        .cmd_ref(host_scout)
+    gauntlet
+        .run_cmd(host_scout)
         .exit(1)
         .stderr(|e| e.contains("Startup failed at [Execve]"));
 
@@ -471,12 +440,11 @@ fn test_bootstrap_root_jail_rejects_host_path_command() -> Result<()> {
 /// resolution machinery the leaked bootstrap exec wrongly entered. Companion to
 /// `test_bootstrap_root_jail_exec_does_not_leak`.
 #[rstest]
-#[case::bin(root_jail(&GAUNTLET_ENV).via_binary())]
-#[case::lib(root_jail(&GAUNTLET_ENV).via_library())]
+#[case::bin(Gauntlet::root_jail(&GAUNTLET_ENV).via_binary())]
+#[case::lib(Gauntlet::root_jail(&GAUNTLET_ENV).via_library())]
 fn test_bootstrap_guest_execve_under_root_jail(#[case] gauntlet: Gauntlet) -> Result<()> {
     gauntlet
-        .runner()
-        .scout(["-r", "exec execve /.mirage/bin/scout getpid"])
+        .run_scout(["-r", "exec execve /.mirage/bin/scout getpid"])
         .ok()
         .stdout(|o| {
             o.contains("getpid =")
@@ -518,8 +486,8 @@ fn test_bootstrap_no_inherited_pipe_fds() {
             Execution::Library => gauntlet.via_library(),
         };
 
-        let on = probe_fd_table(gauntlet.runner());
-        let off = probe_fd_table(gauntlet.bpf_off().runner());
+        let on = probe_fd_table(&gauntlet);
+        let off = probe_fd_table(&gauntlet.bpf_off());
 
         assert_eq!(
             on, off,
@@ -534,9 +502,9 @@ fn test_bootstrap_no_inherited_pipe_fds() {
     }
 }
 
-fn probe_fd_table(runner: Runner) -> String {
-    let mut lines: Vec<String> = runner
-        .sh_ref("echo /proc/self/fd/*")
+fn probe_fd_table(gauntlet: &Gauntlet) -> String {
+    let mut lines: Vec<String> = gauntlet
+        .run_sh("echo /proc/self/fd/*")
         .ok()
         .capture
         .stdout
@@ -571,15 +539,14 @@ fn test_scratch_dynamic_growth_large_execve_and_register_restoration(
     fs::create_dir_all(&rw)?;
     fs::write(rw.join("probe.txt"), "hello_s18")?;
 
-    let mut mounts = gauntlet.mounts.clone();
-    mounts.push(mirage::Mount::Bind {
+    let mounts = vec![mirage::Mount::Bind {
         mount_point: std::path::PathBuf::from("/rw_s18"),
         host: rw,
         mode: Some(AccessMode::ReadWrite),
-    });
-    let gauntlet = gauntlet.with_mounts(mounts);
+    }];
+    let gauntlet = gauntlet.with_extra_mounts(mounts);
 
-    let mirage = case_mirage(&gauntlet);
+    let mirage = gauntlet.mirage();
     let probe = register_guest_entrypoint!(&mirage, |_unused: ()| -> GuestResult<(), String> {
         let mut failures: Vec<String> = Vec::new();
 
@@ -744,7 +711,7 @@ fn test_bootstrap_large_payload_closure_env_mkdir_and_shebang() -> Result<()> {
         })
         .env(format!("BIG_S20_PAYLOAD={big_val}"))
         .env(non_utf8_env)
-        .output_ref("/s20_scripts/hello.sh", ["from_root"])?;
+        .output("/s20_scripts/hello.sh", ["from_root"])?;
     assert!(
         out.status.success(),
         "root shebang with >64KiB payload failed: status={:?} stderr={}",
@@ -856,7 +823,7 @@ fn test_bootstrap_mkdir_resurrects_intermediate_whiteout_and_respects_ro() -> Re
         })
         .workdir("/ro/new_dir")
         .mkdir(true)
-        .output_ref("/bin/true", Vec::<&str>::new())
+        .output("/bin/true", Vec::<&str>::new())
         .expect_err("mkdir on RO bind mount must fail");
     assert!(
         !ro.join("new_dir").exists(),
@@ -1033,15 +1000,14 @@ fn test_execve_argv0_exec_perms_shebang_symlink_and_eloop(
 
     let is_alpine = gauntlet.is_alpine();
 
-    let mut mounts = gauntlet.mounts.clone();
-    mounts.push(mirage::Mount::Bind {
+    let mounts = vec![mirage::Mount::Bind {
         mount_point: std::path::PathBuf::from("/rw_s20"),
         host: rw,
         mode: Some(AccessMode::ReadWrite),
-    });
-    let gauntlet = gauntlet.with_mounts(mounts);
+    }];
+    let gauntlet = gauntlet.with_extra_mounts(mounts);
 
-    let mirage = case_mirage(&gauntlet);
+    let mirage = gauntlet.mirage();
     let probe = register_guest_entrypoint!(&mirage, |is_alpine: bool,
                                                      has_foreign_elf: bool|
      -> GuestResult<(), String> {

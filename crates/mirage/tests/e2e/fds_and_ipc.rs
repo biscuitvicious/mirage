@@ -5,7 +5,7 @@ use std::{
 };
 
 use crate::{
-    GAUNTLET_ENV, case_mirage, find_unused_fd, gauntlet_test, guest_supports_close_range,
+    GAUNTLET_ENV, find_unused_fd, gauntlet_test, guest_supports_close_range,
     guest_supports_openat2, host_allows_unix_bind,
 };
 use gauntlet::{Result, *};
@@ -22,8 +22,7 @@ fn test_close_range_basic(#[case] gauntlet: Gauntlet) -> Result<()> {
         return Ok(()); // kernel < 5.9: close_range returns ENOSYS
     }
     gauntlet
-        .runner()
-        .scout("close_range 100 110 0".args())
+        .run_scout("close_range 100 110 0".args())
         .ok()
         .stdout(|o| o.line("close_range(100, 110, 0) = 0"));
 
@@ -36,15 +35,14 @@ fn test_close_range_fd_tracking(#[case] gauntlet: Gauntlet) -> Result<()> {
         return Ok(()); // needs close_range (5.9+) and openat2 (5.6+)
     }
     let gauntlet = gauntlet.with_tmp_bind_mount("/work", None, |_| Ok(()));
-    let runner = gauntlet.runner();
 
-    let work = runner.bind("/work");
+    let work = gauntlet.bind("/work");
 
     let test_file = work.join("close_range_test.txt");
     write(&test_file, "test content")?;
 
-    let result = runner
-        .scout("openat2 /work/close_range_test.txt 66".args())
+    let result = gauntlet
+        .run_scout("openat2 /work/close_range_test.txt 66".args())
         .ok();
 
     let fd = result
@@ -52,10 +50,10 @@ fn test_close_range_fd_tracking(#[case] gauntlet: Gauntlet) -> Result<()> {
         .stdout
         .single_match_single_capture(r"FD: (\d+)");
 
-    runner.scout(["close_range", &fd, &fd, "0"]).ok();
+    gauntlet.run_scout(["close_range", &fd, &fd, "0"]).ok();
 
-    runner
-        .scout("openat --dirfd 1000000 /nonexistent".args())
+    gauntlet
+        .run_scout("openat --dirfd 1000000 /nonexistent".args())
         .exit(9)
         .stdout(|o| o.contains("EBADF"));
 
@@ -68,8 +66,7 @@ fn test_close_range_cloexec_flag(#[case] gauntlet: Gauntlet) -> Result<()> {
         return Ok(()); // kernel < 5.9: close_range returns ENOSYS
     }
     gauntlet
-        .runner()
-        .scout("close_range 100 110 4".args())
+        .run_scout("close_range 100 110 4".args())
         .ok()
         .stdout(|o| o.line("close_range(100, 110, 4) = 0"));
 
@@ -82,8 +79,7 @@ fn test_close_range_unshare_flag(#[case] gauntlet: Gauntlet) -> Result<()> {
         return Ok(()); // kernel < 5.9: close_range returns ENOSYS
     }
     gauntlet
-        .runner()
-        .scout("close_range 100 110 2".args())
+        .run_scout("close_range 100 110 2".args())
         .ok()
         .stdout(|o| o.line("close_range(100, 110, 2) = 0"));
 
@@ -104,7 +100,6 @@ fn test_close_range_error_isolation(#[case] gauntlet: Gauntlet) -> Result<()> {
     let scout_host_path = gauntlet.env.scout.host_cmd_path.clone();
     let gauntlet =
         gauntlet.with_bind_mount("/.mirage/bin/scout", scout_host_path, AccessMode::ReadOnly);
-    let runner = gauntlet.runner();
 
     // 1. Open a file and get its FD.
     // 2. Call close_range with invalid flags (0x80000000), which should return EINVAL.
@@ -134,9 +129,9 @@ fn test_close_range_error_isolation(#[case] gauntlet: Gauntlet) -> Result<()> {
             exit 1
         fi
     "#;
-    runner.sh_ref(script).ok();
+    gauntlet.run_sh(script).ok();
 
-    let work = runner.overlay("/work");
+    let work = gauntlet.overlay("/work");
     assert_eq!(
         fs::read_to_string(work.upper("final_result.txt"))?,
         "metadata_preserved\n"
@@ -166,7 +161,7 @@ fn test_dup2_dup3_overwrite_cleans_up_readdir_and_synthetic_fd(
             fs::write(host.join("regular.txt"), "hello world")?;
             Ok(())
         });
-    let mirage = case_mirage(&gauntlet);
+    let mirage = gauntlet.mirage();
     let probe = register_guest_entrypoint!(&mirage, |_unused: ()| -> GuestResult<(), String> {
         let read_dir_names_via_getdents64 = |fd: i32| -> std::result::Result<Vec<String>, String> {
             let mut dbuf = [0u8; 4096];
@@ -564,32 +559,33 @@ fn test_af_unix_bind_connect_and_watchers(#[case] gauntlet: Gauntlet) -> Result<
     fs::create_dir_all(ovl_lower.join("sub"))?;
     fs::create_dir_all(&ovl_upper)?;
 
-    let mut mounts = gauntlet.mounts.clone();
-    mounts.push(Mount::Bind {
-        mount_point: PathBuf::from("/virt_sock/rw"),
-        host: rw_tmp.path().to_path_buf(),
-        mode: Some(AccessMode::ReadWrite),
-    });
-    mounts.push(Mount::Bind {
-        mount_point: PathBuf::from("/virt_sock/ro"),
-        host: ro_tmp.path().to_path_buf(),
-        mode: Some(AccessMode::ReadOnly),
-    });
-    mounts.push(Mount::Overlay {
-        mount_point: PathBuf::from("/virt_sock/ovl"),
-        layers: vec![
-            OverlayLayer::Lower {
-                path: ovl_lower.clone(),
-            },
-            OverlayLayer::Upper {
-                path: ovl_upper.clone(),
-            },
-        ],
-    });
-    let gauntlet = gauntlet.with_mounts(mounts);
+    let mounts = vec![
+        Mount::Bind {
+            mount_point: PathBuf::from("/virt_sock/rw"),
+            host: rw_tmp.path().to_path_buf(),
+            mode: Some(AccessMode::ReadWrite),
+        },
+        Mount::Bind {
+            mount_point: PathBuf::from("/virt_sock/ro"),
+            host: ro_tmp.path().to_path_buf(),
+            mode: Some(AccessMode::ReadOnly),
+        },
+        Mount::Overlay {
+            mount_point: PathBuf::from("/virt_sock/ovl"),
+            layers: vec![
+                OverlayLayer::Lower {
+                    path: ovl_lower.clone(),
+                },
+                OverlayLayer::Upper {
+                    path: ovl_upper.clone(),
+                },
+            ],
+        },
+    ];
+    let gauntlet = gauntlet.with_extra_mounts(mounts);
 
     let allow_unix_bind = host_allows_unix_bind(rw_tmp.path());
-    let mirage = case_mirage(&gauntlet);
+    let mirage = gauntlet.mirage();
     let probe = register_guest_entrypoint!(
         &mirage,
         |allow_unix_bind: bool| -> GuestResult<(), String> {
@@ -1027,26 +1023,27 @@ fn test_af_unix_dgram_send_recv_socknames_and_scm_rights(#[case] gauntlet: Gaunt
     fs::write(ovl_lower.join("sub/data.txt"), "from_scm_rights")?;
     fs::create_dir_all(&ovl_upper)?;
 
-    let mut mounts = gauntlet.mounts.clone();
-    mounts.push(mirage::Mount::Bind {
-        mount_point: std::path::PathBuf::from("/vs/rw"),
-        host: rw_tmp.path().to_path_buf(),
-        mode: Some(AccessMode::ReadWrite),
-    });
-    mounts.push(mirage::Mount::Overlay {
-        mount_point: std::path::PathBuf::from("/vs/ovl"),
-        layers: vec![
-            mirage::tracer::vfs::OverlayLayer::Lower {
-                path: ovl_lower.clone(),
-            },
-            mirage::tracer::vfs::OverlayLayer::Upper {
-                path: ovl_upper.clone(),
-            },
-        ],
-    });
-    let gauntlet = gauntlet.with_mounts(mounts);
+    let mounts = vec![
+        mirage::Mount::Bind {
+            mount_point: std::path::PathBuf::from("/vs/rw"),
+            host: rw_tmp.path().to_path_buf(),
+            mode: Some(AccessMode::ReadWrite),
+        },
+        mirage::Mount::Overlay {
+            mount_point: std::path::PathBuf::from("/vs/ovl"),
+            layers: vec![
+                mirage::tracer::vfs::OverlayLayer::Lower {
+                    path: ovl_lower.clone(),
+                },
+                mirage::tracer::vfs::OverlayLayer::Upper {
+                    path: ovl_upper.clone(),
+                },
+            ],
+        },
+    ];
+    let gauntlet = gauntlet.with_extra_mounts(mounts);
 
-    let mirage = case_mirage(&gauntlet);
+    let mirage = gauntlet.mirage();
     let probe = register_guest_entrypoint!(&mirage, |_unused: ()| -> GuestResult<(), String> {
         let last_err = || io::Error::last_os_error().raw_os_error().unwrap_or(0);
         let make_unix_addr = |path: &[u8]| -> (libc::sockaddr_un, libc::socklen_t) {
@@ -1525,31 +1522,32 @@ fn test_synthetic_fd_kernel_backed_cloexec_fchdir_dup_shared_offset(
     let virt_sub = tempfile::tempdir()?;
     fs::write(virt_sub.path().join("file.txt"), "virt_ok")?;
 
-    let mut mounts = gauntlet.mounts.clone();
-    mounts.push(mirage::Mount::Overlay {
-        mount_point: std::path::PathBuf::from("/work_s9"),
-        layers: vec![
-            mirage::tracer::vfs::OverlayLayer::Lower {
-                path: ovl_lower.clone(),
-            },
-            mirage::tracer::vfs::OverlayLayer::Upper {
-                path: ovl_upper.clone(),
-            },
-        ],
-    });
-    mounts.push(mirage::Mount::Bind {
-        mount_point: std::path::PathBuf::from("/virt_s9/sub"),
-        host: virt_sub.path().to_path_buf(),
-        mode: Some(AccessMode::ReadOnly),
-    });
-    mounts.push(mirage::Mount::Bind {
-        mount_point: std::path::PathBuf::from("/virt_s9/sub2"),
-        host: virt_sub.path().to_path_buf(),
-        mode: Some(AccessMode::ReadOnly),
-    });
-    let gauntlet = gauntlet.with_mounts(mounts);
+    let mounts = vec![
+        mirage::Mount::Overlay {
+            mount_point: std::path::PathBuf::from("/work_s9"),
+            layers: vec![
+                mirage::tracer::vfs::OverlayLayer::Lower {
+                    path: ovl_lower.clone(),
+                },
+                mirage::tracer::vfs::OverlayLayer::Upper {
+                    path: ovl_upper.clone(),
+                },
+            ],
+        },
+        mirage::Mount::Bind {
+            mount_point: std::path::PathBuf::from("/virt_s9/sub"),
+            host: virt_sub.path().to_path_buf(),
+            mode: Some(AccessMode::ReadOnly),
+        },
+        mirage::Mount::Bind {
+            mount_point: std::path::PathBuf::from("/virt_s9/sub2"),
+            host: virt_sub.path().to_path_buf(),
+            mode: Some(AccessMode::ReadOnly),
+        },
+    ];
+    let gauntlet = gauntlet.with_extra_mounts(mounts);
 
-    let mirage = case_mirage(&gauntlet);
+    let mirage = gauntlet.mirage();
     let probe = register_guest_entrypoint!(&mirage, |_unused: ()| -> GuestResult<(), String> {
         let last_err = || io::Error::last_os_error().raw_os_error().unwrap_or(0);
         let mut failures = Vec::new();
@@ -1869,17 +1867,16 @@ fn test_lower_fd_cow_protection_unlinked_fd_and_fchown_ebadf(
         fs::Permissions::from_mode(0o644),
     )?;
 
-    let mut mounts = gauntlet.mounts.clone();
-    mounts.push(mirage::Mount::Overlay {
+    let mounts = vec![mirage::Mount::Overlay {
         mount_point: std::path::PathBuf::from("/ovl_s15"),
         layers: vec![
             mirage::tracer::vfs::OverlayLayer::Lower { path: lo.clone() },
             mirage::tracer::vfs::OverlayLayer::Upper { path: up.clone() },
         ],
-    });
-    let gauntlet = gauntlet.with_mounts(mounts);
+    }];
+    let gauntlet = gauntlet.with_extra_mounts(mounts);
 
-    let mirage = case_mirage(&gauntlet);
+    let mirage = gauntlet.mirage();
     let probe = register_guest_entrypoint!(
         &mirage,
         |xattr_supported: bool| -> GuestResult<(), String> {

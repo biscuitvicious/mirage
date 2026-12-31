@@ -2,7 +2,7 @@
 
 ## Roadmap & Status
 
-- [ ] **Step 1 (Action)** — [Fix Latent Bugs, Collapse Runner into Gauntlet, and Unify Config Knobs](#step-1-action--fix-latent-bugs-collapse-runner-into-gauntlet-and-unify-config-knobs)
+- [x] **Step 1 (Action)** — [Fix Latent Bugs, Collapse Runner into Gauntlet, and Unify Config Knobs](#step-1-action--fix-latent-bugs-collapse-runner-into-gauntlet-and-unify-config-knobs)
 - [ ] **Step 2 (Action)** — [Right-Size Test Matrices (`gauntlet_lib_test`, `gauntlet_bin_test`) and Centralize Capability Probes (`gauntlet::caps`)](#step-2-action--right-size-test-matrices-gauntlet_lib_test-gauntlet_bin_test-and-centralize-capability-probes-gauntletcaps)
 - [ ] **Step 3 (Action)** — [Declarative `FsTree` Fixture Seeding and Unified `MountSpec` Algebra](#step-3-action--declarative-fstree-fixture-seeding-and-unified-mountspec-algebra)
 - [ ] **Step 4 (Action)** — [Composable Post-Run Assertions (`OutputCheck`, `PathCheck`, `OverlayCheck`, `BindCheck`)](#step-4-action--composable-post-run-assertions-outputcheck-pathcheck-overlaycheck-bindcheck)
@@ -16,7 +16,7 @@
 
 An audit of `crates/gauntlet` and all 12 E2E modules under `crates/mirage/tests/e2e/` (`20,597` LOC, `2,655` test cases) showed that the test suite has fractured into three parallel worlds as Mirage outgrew the original CLI-only harness:
 
-1. **Classic Gauntlet** (`gauntlet.with_basic_tmp_overlay_mount(...).runner().sh_ref(...).ok()`) — clean for basic shell/scout cases, but missing declarative fixture seeding, host-FS assertions, virtual mounts, and negative output assertions.
+1. **Classic Gauntlet** (`gauntlet.with_basic_tmp_overlay_mount(...).run_sh(...).ok()`) — clean for basic shell/scout cases, but missing declarative fixture seeding, host-FS assertions, virtual mounts, and negative output assertions.
 2. **The `case_mirage` closure escape hatch** — `105` `if !gauntlet.is_library() { return Ok(()); }` skips (`332` ghost binary runs creating and destroying tempdirs only to return `Ok(())`), `81` `register_guest_entrypoint!` sites, `79` `case_mirage(&gauntlet)` calls (silently dropping `envs`/`workdir`), `36` hand-rolled `failures: Vec<String>` collectors, `27` `let last_err = ...` closures, `7` `mmap(PROT_NONE)` guard-page setups, `8` `getdents64` parsers, and `5` `make_unix_addr` copies.
 3. **Raw `#[test]` bypass** — `13` standalone tests allocating `tempfile::tempdir()` (`48×` across the suite) and invoking `Mirage::new()` (`28×`) or raw `std::process::Command::new(&mirage_bin)` (`15×`), losing `GauntletTemp` failure preservation, `Report` diagnostics, timeouts, and matrix coverage.
 
@@ -72,7 +72,7 @@ let g = gauntlet
     )
     .mount(MountSpec::file("/etc/cfg", "k=v").ro());
 
-g.sh_ref("echo new > /work/a.txt && rm /work/gone.txt")
+g.run_sh("echo new > /work/a.txt && rm /work/gone.txt")
     .ok()
     .stdout(|o| o.is_empty())
     .overlay("/work", |ov| {
@@ -100,14 +100,14 @@ Eliminate the redundant `Runner` struct, make `Gauntlet` the single immutable co
   - Add `mark_current_temp_failed()` to `From<mirage::GuestError<E>> for TestError` (fixes Defect #1).
 - **`lib.rs`**:
   - Collapse `Runner` into `Gauntlet` (`pub type Runner = Gauntlet;` temporarily removed or migrated cleanly in the same step — prefer removing `Runner` and deleting `.runner()` calls in one mechanical pass so only one type exists).
-  - Move `sh`, `sh_ref`, `cmd`, `cmd_ref`, `scout` onto `Gauntlet` directly.
+  - Move `sh`, `cmd`, `scout` onto `Gauntlet` directly (renamed `run_sh`, `run_cmd`, `run_scout`), and unify all string-like parameters across `Mirage`, `Pipeline`, `Gauntlet`, and `Command` onto `impl Into<OsString>` (removing all `*_ref` splits).
   - Add missing unified config fields & immutable setters on `Gauntlet` (all overridable per `Command`):
     - `with_mount(mount: Mount)` (appends — leaving `replace_mounts(Vec<Mount>)` / deprecating replacing `with_mounts`),
     - `with_uid(u32)`, `with_gid(u32)`,
-    - `with_hostname(impl Into<OsString>)` / `with_hostname_ref(...)`,
-    - `with_domainname(impl Into<OsString>)` / `with_domainname_ref(...)`,
+    - `with_hostname(impl Into<OsString>)`,
+    - `with_domainname(impl Into<OsString>)`,
     - `with_mkdir(bool)`,
-    - `with_env(key, val)` / `with_env_ref(...)` (exposing the previously setter-less `Gauntlet.envs`),
+    - `with_env(key, val)` (exposing the previously setter-less `Gauntlet.envs`),
     - `with_rootfs(impl Into<PathBuf>)` / `with_rootfs_mount(Mount)`,
     - `with_inherit_fd(RawFd)`.
   - Add `Gauntlet::mirage(&self) -> mirage::Mirage` (replaces `case_mirage(&gauntlet)` and preserves `mounts`, `envs`, `workdir`, `mkdir`, `clear_env`, `seccomp`, `uid`, `gid`, `hostname`, `domainname`, `inherit_fds`).
@@ -335,7 +335,7 @@ Finish the redesign by fixing the remaining `Command`/`Mirage` ergonomics (`pipe
   - Remove temporary deprecated shims (`with_mounts` if fully migrated to `replace_mounts` / `mount`, `with_basic_tmp_overlay_mount` / `with_tmp_bind_mount` once zero callers remain, or keep them as 2-line delegators if genuinely concise for simple tests).
 
 ### E2E Migration Slice
-- **`process.rs`**: replace `run_pipeline`, dummy-receiver `start_many` calls, `case_mirage().start_many_ref()` workaround, `7×` inline Tokio runtime builders, `test_pipe` (upgrade to `pipe2(O_CLOEXEC)` helper), and repeated `read_to_end`/`stream_output` loops.
+- **`process.rs`**: replace `run_pipeline`, dummy-receiver `start_many` calls, `gauntlet.mirage().start_many()` workaround, `7×` inline Tokio runtime builders, `test_pipe` (upgrade to `pipe2(O_CLOEXEC)` helper), and repeated `read_to_end`/`stream_output` loops.
 - **`bench.rs`**: remove `e2e.rs`'s duplicate `block_on` and wire all `4` async/many benchmarks through `gauntlet.mirage()` / `gauntlet::async_util`.
 - **`bootstrap.rs` & `mounts.rs`**: migrate raw `std::process::Command::new(&mirage_bin)` tests (`test_clear_env_vs_default_inherit_e2e`, `test_rootfs_macro_cli_and_library_e2e`, `test_scratch_mount_e2e`, `test_proc_filesystem_and_rootfs_mounts_e2e`) to reuse `GAUNTLET_ENV.mirage_cmd_path`, `GAUNTLET_ENV.alpine`, and `Command::guest_env`/`inherit_env` where parity applies.
 - **`stress.rs`**: factor the ~350 duplicated lines between `STRESS_SCRIPT` and `THREADING_STRESS_SCRIPT` (and setup/validation loops) into shared helpers + `FsTree`/`OverlayCheck`.

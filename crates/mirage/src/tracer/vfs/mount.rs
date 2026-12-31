@@ -96,9 +96,8 @@ pub struct AnchoredPath {
 }
 
 impl AnchoredPath {
-    /// Main contract: takes a host path by value (`PathBuf`/`String` move in;
-    /// `&str`/`&Path` are copied via `Into<PathBuf>`). No `_ref` variant is
-    /// needed — `Into<PathBuf>` already accepts borrowed string-likes.
+    /// Takes a host path via `Into<PathBuf>` (`PathBuf`/`String` move in;
+    /// `&str`/`&Path` are copied).
     pub fn new(path: impl Into<PathBuf>) -> Self {
         Self {
             path: path.into(),

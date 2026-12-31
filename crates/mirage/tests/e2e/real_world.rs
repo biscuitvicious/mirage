@@ -18,8 +18,7 @@ fn test_data_processing_pipeline(#[case] gauntlet: Gauntlet) -> Result<()> {
                 .collect();
             Ok(write(overlay.upper("data.csv"), rows.join("\n"))?)
         })
-        .runner()
-        .sh_ref(
+        .run_sh(
             r#"
             cd /work
 
@@ -51,8 +50,7 @@ fn test_build_simulation(#[case] gauntlet: Gauntlet) -> Result<()> {
             create_dir(overlay.upper("build"))?;
             Ok(())
         })
-        .runner()
-        .sh_ref(
+        .run_sh(
             r#"
             cd /work
 
@@ -98,8 +96,7 @@ fn test_tar_roundtrip_analysis(#[case] gauntlet: Gauntlet) -> Result<()> {
             fs::copy(gauntlet.env.alpine.tar_path(), overlay.upper("alpine.tar.gz"))?;
             Ok(())
         })
-        .runner()
-        .sh_ref(
+        .run_sh(
             r#"
             cd /work
 
@@ -138,8 +135,7 @@ fn test_shell_scripting_realistic(#[case] gauntlet: Gauntlet) -> Result<()> {
                 "hello world\nfoo bar\nbaz qux\nhello again\n",
             )?)
         })
-        .runner()
-        .sh_ref(
+        .run_sh(
             r#"
             cd /work
 
@@ -184,8 +180,7 @@ fn test_concurrent_process_spawning(#[case] gauntlet: Gauntlet) -> Result<()> {
             create_dir(overlay.upper("results"))?;
             Ok(())
         })
-        .runner()
-        .sh_ref(
+        .run_sh(
             r#"
             cd /work
 
@@ -216,8 +211,7 @@ fn test_concurrent_process_spawning(#[case] gauntlet: Gauntlet) -> Result<()> {
 #[ignore = "requires external network access to Alpine package repositories"]
 fn test_apk_add_package(#[case] gauntlet: Gauntlet) -> Result<()> {
     gauntlet
-        .runner()
-        .sh_ref(
+        .run_sh(
             r#"
             apk update
             apk upgrade
@@ -239,8 +233,7 @@ fn test_apk_add_package(#[case] gauntlet: Gauntlet) -> Result<()> {
 #[ignore] // Too slow for regular CI, run manually at will
 fn test_npm_install_gemini(#[case] gauntlet: Gauntlet) -> Result<()> {
     gauntlet
-        .runner()
-        .sh_ref(
+        .run_sh(
             r#"
             apk add npm
 
@@ -258,8 +251,7 @@ fn test_npm_install_gemini(#[case] gauntlet: Gauntlet) -> Result<()> {
 #[ignore] // Too slow for regular CI, run manually at will
 fn test_self_hosting_trophy(#[case] gauntlet: Gauntlet) -> Result<()> {
     gauntlet
-        .runner()
-        .sh_ref(
+        .run_sh(
             r#"
             apk update
             apk add cargo build-base
@@ -289,7 +281,7 @@ EOF
 }
 
 #[apply(alpine_test)]
-fn test_tar_roundtrip(#[case] gauntlet: Gauntlet) -> anyhow::Result<()> {
+fn test_tar_roundtrip(#[case] gauntlet: Gauntlet) -> Result<()> {
     let alpine_tar = gauntlet.env.alpine.tar_path();
     assert!(alpine_tar.exists());
 
@@ -314,8 +306,7 @@ echo "tar_roundtrip: roundtrip OK ($FILES_A files each)"
     gauntlet
         .with_tmp_bind_mount("/work", None, |_| Ok(()))
         .with_bind_mount(TAR_GUEST_PATH, alpine_tar, AccessMode::ReadOnly)
-        .runner()
-        .sh_ref(&script)
+        .run_sh(&script)
         .ok();
 
     Ok(())

@@ -1,6 +1,6 @@
 use std::{ffi::CStr, fs, io, mem, slice};
 
-use crate::{GAUNTLET_ENV, case_mirage, gauntlet_test, get_host_uname};
+use crate::{GAUNTLET_ENV, gauntlet_test, get_host_uname};
 use gauntlet::{Result, *};
 use mirage::{AccessMode, GuestResult, register_guest_entrypoint};
 use rstest::rstest;
@@ -30,14 +30,15 @@ use rstest_reuse::apply;
 #[case::alpine_bind(Gauntlet::alpine_bind(&GAUNTLET_ENV))]
 #[case::alpine_overlay(Gauntlet::alpine_overlay(&GAUNTLET_ENV))]
 fn test_seccomp_bpf_filter(#[case] gauntlet: Gauntlet) -> Result<()> {
-    let runner = gauntlet.runner();
-    let getpid = runner.scout(["getpid"]).env_ref("RUST_LOG", "mirage=debug");
+    let getpid = gauntlet
+        .run_scout(["getpid"])
+        .env("RUST_LOG", "mirage=debug");
 
     // Probe a syscall mirage's filter routes via SECCOMP_RET_TRACE. fstat is
     // universally available (unlike close_range, which needs kernel 5.9+).
-    let fstat = runner
-        .scout(["fstat", "/dev/null"])
-        .env_ref("RUST_LOG", "mirage=debug");
+    let fstat = gauntlet
+        .run_scout(["fstat", "/dev/null"])
+        .env("RUST_LOG", "mirage=debug");
 
     // --- MIRAGE_SECCOMP=0: filter disabled ---
 
@@ -109,13 +110,7 @@ fn test_seccomp_bpf_filter(#[case] gauntlet: Gauntlet) -> Result<()> {
 #[apply(gauntlet_test)]
 fn test_uname_nodename_virtualization(#[case] gauntlet: Gauntlet) -> Result<()> {
     let host_parts = get_host_uname();
-    let output = gauntlet
-        .runner()
-        .sh_ref("uname -a")
-        .ok()
-        .capture
-        .stdout
-        .line();
+    let output = gauntlet.run_sh("uname -a").ok().capture.stdout.line();
     assert!(
         output.starts_with("Linux localhost"),
         "nodename should be virtualized to localhost"
@@ -143,10 +138,9 @@ fn test_uname_nodename_virtualization(#[case] gauntlet: Gauntlet) -> Result<()> 
 #[apply(gauntlet_test)]
 fn test_hostname_flag_virtualizes_all_surfaces(#[case] gauntlet: Gauntlet) -> Result<()> {
     let output = gauntlet
-        .runner()
-        .sh_ref("echo \"$(uname -n)|$(hostname)|$HOSTNAME\"")
-        .hostname_ref("build-01")
-        .domainname_ref("lab.example")
+        .run_sh("echo \"$(uname -n)|$(hostname)|$HOSTNAME\"")
+        .hostname("build-01")
+        .domainname("lab.example")
         .ok()
         .capture
         .stdout
@@ -161,19 +155,17 @@ fn test_hostname_flag_virtualizes_all_surfaces(#[case] gauntlet: Gauntlet) -> Re
 /// configured).
 #[apply(gauntlet_test)]
 fn test_identity_default_transparent(#[case] gauntlet: Gauntlet) -> Result<()> {
-    let runner = gauntlet.runner();
-
     // Query host UID/GID for comparison
     let host_uid = nix::unistd::getuid().as_raw().to_string();
     let host_gid = nix::unistd::getgid().as_raw().to_string();
 
-    runner
-        .sh_ref("id -u")
+    gauntlet
+        .run_sh("id -u")
         .ok()
         .stdout(|o| o.contains(&host_uid));
 
-    runner
-        .sh_ref("id -g")
+    gauntlet
+        .run_sh("id -g")
         .ok()
         .stdout(|o| o.contains(&host_gid));
 
@@ -183,17 +175,15 @@ fn test_identity_default_transparent(#[case] gauntlet: Gauntlet) -> Result<()> {
 /// Verifies that `--uid 0 --gid 0` makes the tracee appear as root.
 #[apply(gauntlet_test)]
 fn test_identity_virtual_root(#[case] gauntlet: Gauntlet) -> Result<()> {
-    let runner = gauntlet.runner();
-
-    runner
-        .sh_ref("id -u")
+    gauntlet
+        .run_sh("id -u")
         .uid(0)
         .gid(0)
         .ok()
         .stdout(|o| o.contains("0"));
 
-    runner
-        .sh_ref("id -g")
+    gauntlet
+        .run_sh("id -g")
         .uid(0)
         .gid(0)
         .ok()
@@ -210,17 +200,16 @@ fn test_identity_virtual_arbitrary(#[case] gauntlet: Gauntlet) -> Result<()> {
     if cfg!(target_os = "android") {
         return Ok(());
     }
-    let runner = gauntlet.runner();
 
-    runner
-        .sh_ref("id -u")
+    gauntlet
+        .run_sh("id -u")
         .uid(1234)
         .gid(5678)
         .ok()
         .stdout(|o| o.contains("1234"));
 
-    runner
-        .sh_ref("id -g")
+    gauntlet
+        .run_sh("id -g")
         .uid(1234)
         .gid(5678)
         .ok()
@@ -237,26 +226,25 @@ fn test_identity_getresuid_getresgid(#[case] gauntlet: Gauntlet) -> Result<()> {
     if cfg!(target_os = "android") {
         return Ok(());
     }
-    let runner = gauntlet.runner();
 
     // With --uid 0 --gid 0, getresuid should return 0 0 0
-    runner
-        .sh_ref("id -ru")
+    gauntlet
+        .run_sh("id -ru")
         .uid(0)
         .gid(0)
         .ok()
         .stdout(|o| o.contains("0"));
 
-    runner
-        .sh_ref("id -rg")
+    gauntlet
+        .run_sh("id -rg")
         .uid(0)
         .gid(0)
         .ok()
         .stdout(|o| o.contains("0"));
 
     // With arbitrary UID/GID
-    runner
-        .sh_ref("id -ru")
+    gauntlet
+        .run_sh("id -ru")
         .uid(1234)
         .gid(5678)
         .ok()
@@ -268,11 +256,9 @@ fn test_identity_getresuid_getresgid(#[case] gauntlet: Gauntlet) -> Result<()> {
 /// Verifies that getgroups reflects the configured virtual groups.
 #[apply(gauntlet_test)]
 fn test_identity_getgroups(#[case] gauntlet: Gauntlet) -> Result<()> {
-    let runner = gauntlet.runner();
-
     // Default groups for root should contain 0
-    runner
-        .sh_ref("id -G")
+    gauntlet
+        .run_sh("id -G")
         .uid(0)
         .gid(0)
         .ok()
@@ -286,10 +272,8 @@ fn test_identity_getgroups(#[case] gauntlet: Gauntlet) -> Result<()> {
 /// values.
 #[apply(gauntlet_test)]
 fn test_identity_setuid_setgid_privileged(#[case] gauntlet: Gauntlet) -> Result<()> {
-    let runner = gauntlet.runner();
-
-    runner
-        .scout("setuid".args())
+    gauntlet
+        .run_scout("setuid".args())
         .uid(0)
         .gid(0)
         .ok()
@@ -310,10 +294,8 @@ fn test_identity_setuid_setgid_privileged(#[case] gauntlet: Gauntlet) -> Result<
 /// arbitrary value, returning EPERM.
 #[apply(gauntlet_test)]
 fn test_identity_setuid_setgid_unprivileged(#[case] gauntlet: Gauntlet) -> Result<()> {
-    let runner = gauntlet.runner();
-
-    runner
-        .scout("setuid".args())
+    gauntlet
+        .run_scout("setuid".args())
         .uid(1000)
         .gid(1000)
         .exit(libc::EPERM)
@@ -326,26 +308,26 @@ fn test_identity_setuid_setgid_unprivileged(#[case] gauntlet: Gauntlet) -> Resul
 /// EPERM.
 #[apply(gauntlet_test)]
 fn test_mount_suppression(#[case] gauntlet: Gauntlet) -> Result<()> {
-    let runner = gauntlet.runner();
-
     // Ensure we have a valid directory to attempt mounting on
-    runner.sh_ref("mkdir -p /tmp/mnt_target").ok();
+    gauntlet.run_sh("mkdir -p /tmp/mnt_target").ok();
 
     // 1. Test mount suppression (raw syscall)
     // Using scout to invoke the raw syscall and check the exact errno.
-    runner
-        .scout(["mount", "none", "/tmp/mnt_target", "tmpfs", "0", ""])
+    gauntlet
+        .run_scout(["mount", "none", "/tmp/mnt_target", "tmpfs", "0", ""])
         .exit(1); // EPERM = 1
 
     // 2. Test mount suppression (OS binary)
     // Most standard 'mount' binaries will fail when denied by seccomp.
-    runner.sh_ref("mount -t tmpfs none /tmp/mnt_target").err();
+    gauntlet.run_sh("mount -t tmpfs none /tmp/mnt_target").err();
 
     // 3. Test umount2 suppression (raw syscall)
-    runner.scout(["umount", "/tmp/mnt_target", "0"]).exit(1); // EPERM = 1
+    gauntlet
+        .run_scout(["umount", "/tmp/mnt_target", "0"])
+        .exit(1); // EPERM = 1
 
     // 4. Test umount2 suppression (OS binary)
-    runner.sh_ref("umount /tmp/mnt_target").err();
+    gauntlet.run_sh("umount /tmp/mnt_target").err();
 
     Ok(())
 }
@@ -353,8 +335,6 @@ fn test_mount_suppression(#[case] gauntlet: Gauntlet) -> Result<()> {
 /// Test that guest-initiated resource limit modifications are virtualized.
 #[apply(gauntlet_test)]
 fn test_rlimit_virtualization(#[case] gauntlet: Gauntlet) -> Result<()> {
-    let runner = gauntlet.runner();
-
     // 7 is RLIMIT_NOFILE on both x86_64 and aarch64
     let nofile_res = "7";
     let mut host_rl = libc::rlimit {
@@ -368,8 +348,8 @@ fn test_rlimit_virtualization(#[case] gauntlet: Gauntlet) -> Result<()> {
     let expected_initial = format!("rlimit: cur={}, max={}", host_rl.rlim_cur, host_rl.rlim_max);
 
     // 1. Initial read should match the real host RLIMIT_NOFILE (never fake RLIM_INFINITY).
-    runner
-        .scout(["rlimit", nofile_res])
+    gauntlet
+        .run_scout(["rlimit", nofile_res])
         .ok()
         .stdout(|o| o.contains(&expected_initial));
 
@@ -381,8 +361,8 @@ fn test_rlimit_virtualization(#[case] gauntlet: Gauntlet) -> Result<()> {
     let soft2 = 1024u64.min(hard2);
     let expected_1 = format!("rlimit: cur={soft1}, max={hard1}");
     let expected_2 = format!("rlimit: cur={soft2}, max={hard2}");
-    runner
-        .scout([
+    gauntlet
+        .run_scout([
             "-r",
             &format!("rlimit {nofile_res} --new-soft {soft1} --new-hard {hard1}"),
             "-r",
@@ -404,8 +384,6 @@ fn test_rlimit_virtualization(#[case] gauntlet: Gauntlet) -> Result<()> {
 /// virtualized resource limits.
 #[apply(gauntlet_test)]
 fn test_rlimit_os_utilities(#[case] gauntlet: Gauntlet) -> Result<()> {
-    let runner = gauntlet.runner();
-
     let mut host_rl = libc::rlimit {
         rlim_cur: 0,
         rlim_max: 0,
@@ -421,44 +399,44 @@ fn test_rlimit_os_utilities(#[case] gauntlet: Gauntlet) -> Result<()> {
     };
 
     // 1. Initial state check: Mirage seeds RLIMIT_NOFILE from the real host limit.
-    runner
-        .sh_ref("ulimit -n")
+    gauntlet
+        .run_sh("ulimit -n")
         .ok()
         .stdout(|o| o.contains(&expected_initial));
 
     // 2. Basic modification and persistence in subshells.
     // We set the soft limit and verify it survives an exec to a child shell.
-    runner
-        .sh_ref("ulimit -n 1234 && /bin/sh -c 'ulimit -n'")
+    gauntlet
+        .run_sh("ulimit -n 1234 && /bin/sh -c 'ulimit -n'")
         .ok()
         .stdout(|o| o.contains("1234"));
 
     // 3. Hard limit virtualization.
     // -H specifies the hard limit; lower soft limit first so cur <= max (Linux EINVAL rule).
-    runner
-        .sh_ref("ulimit -S -n 5000 && ulimit -H -n 5000 && ulimit -H -n")
+    gauntlet
+        .run_sh("ulimit -S -n 5000 && ulimit -H -n 5000 && ulimit -H -n")
         .ok()
         .stdout(|o| o.contains("5000"));
 
     // 4. Multiple resources check (e.g., stack size).
     // RLIMIT_STACK is usually resource 3.
-    runner
-        .sh_ref("ulimit -s 1024 && ulimit -s")
+    gauntlet
+        .run_sh("ulimit -s 1024 && ulimit -s")
         .ok()
         .stdout(|o| o.contains("1024"));
 
     // 5. The 'prlimit' utility (external binary using prlimit64 syscall).
     // prlimit is not available on Alpine or Android — skip on those targets.
-    if cfg!(not(target_os = "android")) && !runner.is_alpine() {
-        runner
-            .sh_ref("ulimit -S -n 1024 && ulimit -H -n 2048 && prlimit --nofile --output SOFT,HARD --noheadings")
+    if cfg!(not(target_os = "android")) && !gauntlet.is_alpine() {
+        gauntlet
+            .run_sh("ulimit -S -n 1024 && ulimit -H -n 2048 && prlimit --nofile --output SOFT,HARD --noheadings")
             .ok()
             .stdout(|o| o.contains("1024").contains("2048"));
     }
 
     // 6. Edge case: Extremely low limits.
-    runner
-        .sh_ref("ulimit -n 10 && ulimit -n")
+    gauntlet
+        .run_sh("ulimit -n 10 && ulimit -n")
         .ok()
         .stdout(|o| o.contains("10"));
 
@@ -495,7 +473,7 @@ fn test_uname_nodename_field_terminated(#[case] gauntlet: Gauntlet) -> Result<()
     const POISON: u8 = 0xA5;
 
     let host = host_uname_bytes();
-    let mirage = case_mirage(&gauntlet);
+    let mirage = gauntlet.mirage();
     let guest_uname =
         register_guest_entrypoint!(&mirage, |_unused: ()| -> GuestResult<Vec<u8>, String> {
             let mut uts = mem::MaybeUninit::<libc::utsname>::uninit();
@@ -557,9 +535,7 @@ fn test_uname_utsname_fields_virtualized(#[case] gauntlet: Gauntlet) -> Result<(
     const FIELD: usize = 65;
     const POISON: u8 = 0xA5;
 
-    let mirage = case_mirage(&gauntlet)
-        .hostname_ref("bh")
-        .domainname_ref("lab.example");
+    let mirage = gauntlet.mirage().hostname("bh").domainname("lab.example");
     let guest_uname = register_guest_entrypoint!(&mirage, |_unused: ()| -> GuestResult<
         (Vec<u8>, i32, String),
         String,
@@ -624,7 +600,7 @@ fn test_set_uts_names_requires_virtual_root(#[case] gauntlet: Gauntlet) -> Resul
     if !gauntlet.is_library() {
         return Ok(());
     }
-    let mirage = case_mirage(&gauntlet).uid(1000).hostname_ref("build-01");
+    let mirage = gauntlet.mirage().uid(1000).hostname("build-01");
     let probe = register_guest_entrypoint!(&mirage, |_unused: ()| -> GuestResult<
         (Vec<(i32, i32)>, Vec<u8>),
         String,
@@ -691,9 +667,10 @@ fn test_set_uts_names_as_virtual_root(#[case] gauntlet: Gauntlet) -> Result<()> 
     if !gauntlet.is_library() {
         return Ok(());
     }
-    let mirage = case_mirage(&gauntlet)
-        .hostname_ref("build-01")
-        .domainname_ref("lab.example")
+    let mirage = gauntlet
+        .mirage()
+        .hostname("build-01")
+        .domainname("lab.example")
         .uid(0);
     let probe = register_guest_entrypoint!(&mirage, |_unused: ()| -> GuestResult<
         (
@@ -868,7 +845,8 @@ fn test_uname_utsname_max_len_64_bytes(#[case] gauntlet: Gauntlet) -> Result<()>
     let max_host = "h".repeat(64);
     let max_dom = "d".repeat(64);
     let host = host_uname_bytes();
-    let mirage = case_mirage(&gauntlet)
+    let mirage = gauntlet
+        .mirage()
         .hostname(max_host.clone())
         .domainname(max_dom.clone());
     let guest_uname =
@@ -930,7 +908,7 @@ fn test_set_uts_names_inherited_across_fork(#[case] gauntlet: Gauntlet) -> Resul
     if !gauntlet.is_library() {
         return Ok(());
     }
-    let mirage = case_mirage(&gauntlet).uid(0);
+    let mirage = gauntlet.mirage().uid(0);
     let probe = register_guest_entrypoint!(
         &mirage,
         |_unused: ()| -> GuestResult<(String, String), String> {
@@ -1017,7 +995,7 @@ fn test_identity_getresuid_getresgid_4byte_writes_no_corruption(
     if !gauntlet.is_library() {
         return Ok(());
     }
-    let mirage = case_mirage(&gauntlet).uid(1234).gid(5678);
+    let mirage = gauntlet.mirage().uid(1234).gid(5678);
     let probe = register_guest_entrypoint!(&mirage, |_unused: ()| -> GuestResult<(), String> {
         const SENTINEL_A: u32 = 0xDEAD_BEEF;
         const SENTINEL_B: u32 = 0xCAFE_BABE;
@@ -1081,7 +1059,7 @@ fn test_identity_groups_validation_and_page_boundary(#[case] gauntlet: Gauntlet)
     }
 
     // 1. Unprivileged `setgroups` must return EPERM (even with empty list).
-    let unpriv = case_mirage(&gauntlet).uid(1000).gid(1000);
+    let unpriv = gauntlet.mirage().uid(1000).gid(1000);
     let unpriv_probe =
         register_guest_entrypoint!(&unpriv, |_unused: ()| -> GuestResult<(), String> {
             let g = [1000u32];
@@ -1104,7 +1082,7 @@ fn test_identity_groups_validation_and_page_boundary(#[case] gauntlet: Gauntlet)
     let _: () = unpriv_probe(())?;
 
     // 2. Privileged bounds checks, NULL handling, and exact 4-byte page-boundary transfers.
-    let priv_mirage = case_mirage(&gauntlet).uid(0).gid(0);
+    let priv_mirage = gauntlet.mirage().uid(0).gid(0);
     let priv_probe = register_guest_entrypoint!(
         &priv_mirage,
         |_unused: ()| -> GuestResult<(), String> {
@@ -1237,7 +1215,7 @@ fn test_identity_setfsuid_setfsgid_and_setuid_ruid_invariants(
     if !gauntlet.is_library() {
         return Ok(());
     }
-    let mirage = case_mirage(&gauntlet).uid(0).gid(0);
+    let mirage = gauntlet.mirage().uid(0).gid(0);
     let probe = register_guest_entrypoint!(&mirage, |_unused: ()| -> GuestResult<(), String> {
         let last_err = || io::Error::last_os_error().raw_os_error().unwrap_or(0);
         let mut failures = Vec::new();
@@ -1375,10 +1353,11 @@ fn test_proc_sys_kernel_uts_read_write_and_shared_namespace(
     }
 
     // 1. Non-root reads virtual values and gets EACCES on write open.
-    let unpriv = case_mirage(&gauntlet)
+    let unpriv = gauntlet
+        .mirage()
         .uid(1000)
-        .hostname_ref("node-ro")
-        .domainname_ref("ro.example");
+        .hostname("node-ro")
+        .domainname("ro.example");
     let unpriv_probe =
         register_guest_entrypoint!(&unpriv, |_unused: ()| -> GuestResult<(), String> {
             let h = fs::read_to_string("/proc/sys/kernel/hostname")
@@ -1408,10 +1387,11 @@ fn test_proc_sys_kernel_uts_read_write_and_shared_namespace(
     let _: () = unpriv_probe(())?;
 
     // 2. Virtual root reads, writes (visible to uname before close), and child writes propagate.
-    let priv_mirage = case_mirage(&gauntlet)
+    let priv_mirage = gauntlet
+        .mirage()
         .uid(0)
-        .hostname_ref("init-host")
-        .domainname_ref("init.dom");
+        .hostname("init-host")
+        .domainname("init.dom");
     let priv_probe = register_guest_entrypoint!(
         &priv_mirage,
         |_unused: ()| -> GuestResult<(), String> {
@@ -1553,7 +1533,7 @@ fn test_seccomp_bypass_blocks_unshare_caps_and_rlimits(#[case] gauntlet: Gauntle
     }
 
     // 1. Virtual root run: checks bypass blocks, unshare, capget/capset, rlimits.
-    let root_mirage = case_mirage(&gauntlet).uid(0).gid(0);
+    let root_mirage = gauntlet.mirage().uid(0).gid(0);
     let root_probe = register_guest_entrypoint!(
         &root_mirage,
         |_unused: ()| -> GuestResult<(), String> {
@@ -1838,7 +1818,7 @@ fn test_seccomp_bypass_blocks_unshare_caps_and_rlimits(#[case] gauntlet: Gauntle
     let _: () = root_probe(())?;
 
     // 2. Unprivileged run: raising hard rlimit max must fail EPERM.
-    let unpriv_mirage = case_mirage(&gauntlet).uid(1000).gid(1000);
+    let unpriv_mirage = gauntlet.mirage().uid(1000).gid(1000);
     let unpriv_probe =
         register_guest_entrypoint!(&unpriv_mirage, |_unused: ()| -> GuestResult<(), String> {
             let mut rl = libc::rlimit {
@@ -1890,32 +1870,33 @@ fn test_virtual_chown_suid_and_merged_dir_nlink(#[case] gauntlet: Gauntlet) -> R
     fs::create_dir_all(&virt_child_a)?;
     fs::create_dir_all(&virt_child_b)?;
 
-    let mut mounts = gauntlet.mounts.clone();
-    mounts.push(mirage::Mount::Overlay {
-        mount_point: std::path::PathBuf::from("/ovl_s21"),
-        layers: vec![
-            mirage::tracer::vfs::OverlayLayer::Lower { path: lower },
-            mirage::tracer::vfs::OverlayLayer::Upper { path: upper },
-        ],
-    });
-    mounts.push(mirage::Mount::Bind {
-        mount_point: std::path::PathBuf::from("/ovl_s21/dir_mnt"),
-        host: sub_mnt,
-        mode: Some(AccessMode::ReadOnly),
-    });
-    mounts.push(mirage::Mount::Bind {
-        mount_point: std::path::PathBuf::from("/virt_s21/child_a"),
-        host: virt_child_a,
-        mode: Some(AccessMode::ReadOnly),
-    });
-    mounts.push(mirage::Mount::Bind {
-        mount_point: std::path::PathBuf::from("/virt_s21/child_b"),
-        host: virt_child_b,
-        mode: Some(AccessMode::ReadOnly),
-    });
-    let gauntlet = gauntlet.with_mounts(mounts);
+    let mounts = vec![
+        mirage::Mount::Overlay {
+            mount_point: std::path::PathBuf::from("/ovl_s21"),
+            layers: vec![
+                mirage::tracer::vfs::OverlayLayer::Lower { path: lower },
+                mirage::tracer::vfs::OverlayLayer::Upper { path: upper },
+            ],
+        },
+        mirage::Mount::Bind {
+            mount_point: std::path::PathBuf::from("/ovl_s21/dir_mnt"),
+            host: sub_mnt,
+            mode: Some(AccessMode::ReadOnly),
+        },
+        mirage::Mount::Bind {
+            mount_point: std::path::PathBuf::from("/virt_s21/child_a"),
+            host: virt_child_a,
+            mode: Some(AccessMode::ReadOnly),
+        },
+        mirage::Mount::Bind {
+            mount_point: std::path::PathBuf::from("/virt_s21/child_b"),
+            host: virt_child_b,
+            mode: Some(AccessMode::ReadOnly),
+        },
+    ];
+    let gauntlet = gauntlet.with_extra_mounts(mounts);
 
-    let mirage = case_mirage(&gauntlet).uid(0).gid(0);
+    let mirage = gauntlet.mirage().uid(0).gid(0);
     let probe = register_guest_entrypoint!(&mirage, |_unused: ()| -> GuestResult<(), String> {
         let mut failures: Vec<String> = Vec::new();
 

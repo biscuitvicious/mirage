@@ -20,7 +20,7 @@ use util::io::{CaptureData, SharedCapture, TieredCapture};
 use mirage::{Child, Mount, Output, Pipeline, Stdio};
 
 use crate::{
-    GauntletTemp, Result, Runner, TestError,
+    Gauntlet, GauntletTemp, Result, TestError,
     args::IntoArgs,
     capture::{self, StreamType},
     mount::MountExt,
@@ -53,16 +53,19 @@ pub struct Command {
     gauntlet_mounts: Vec<Mount>,
     gauntlet_envs: HashMap<OsString, OsString>,
     gauntlet_workdir: Option<OsString>,
+    rootfs: Option<Mount>,
     scout_mount: Option<Mount>,
     program: OsString,
     args: Vec<OsString>,
     mounts: Vec<Mount>,
     envs: HashMap<OsString, OsString>,
     workdir: Option<OsString>,
+    mkdir: bool,
     uid: Option<u32>,
     gid: Option<u32>,
     hostname: Option<OsString>,
     domainname: Option<OsString>,
+    inherit_fds: Vec<std::os::unix::io::RawFd>,
     context_store: GauntletTemp,
     timeout: Option<Duration>,
     stdin_path: Option<PathBuf>,
@@ -100,7 +103,7 @@ impl CommandStatus {
 }
 
 impl Command {
-    pub fn from_gauntlet(gauntlet: &Runner, program: OsString, args: Vec<OsString>) -> Self {
+    pub fn from_gauntlet(gauntlet: &Gauntlet, program: OsString, args: Vec<OsString>) -> Self {
         Self {
             run_file_base_path: gauntlet.tmp.run_file_base_path(),
             mirage_cmd_path: gauntlet.env.mirage_cmd_path.clone(),
@@ -110,18 +113,21 @@ impl Command {
             gauntlet_mounts: gauntlet.mounts.clone(),
             gauntlet_envs: gauntlet.envs.clone(),
             gauntlet_workdir: gauntlet.workdir.clone(),
+            rootfs: gauntlet.rootfs.clone(),
             scout_mount: Some(gauntlet.env.scout.mount()),
             program,
             args,
             mounts: Vec::new(),
             envs: HashMap::new(),
             workdir: None,
-            uid: None,
-            gid: None,
-            hostname: None,
-            domainname: None,
+            mkdir: gauntlet.mkdir,
+            uid: gauntlet.uid,
+            gid: gauntlet.gid,
+            hostname: gauntlet.hostname.clone(),
+            domainname: gauntlet.domainname.clone(),
+            inherit_fds: gauntlet.inherit_fds.clone(),
             context_store: gauntlet.tmp.clone(),
-            timeout: None,
+            timeout: gauntlet.timeout,
             stdin_path: None,
             bench_echo: false,
             stdin: None,
@@ -149,9 +155,8 @@ impl Command {
         self.execution
     }
 
-    /// Main contract for [`Self::sh_ref`]: takes an owned script
-    /// (`OsString`/`String`), moving it in without copying.
-    pub fn sh(gauntlet: &Runner, script: impl Into<OsString>) -> Self {
+    /// Build a `/bin/sh -ec <script>` command (accepts owned or borrowed string-likes).
+    pub fn sh(gauntlet: &Gauntlet, script: impl Into<OsString>) -> Self {
         Self::from_gauntlet(
             gauntlet,
             OsStr::new("/bin/sh").to_os_string(),
@@ -159,63 +164,29 @@ impl Command {
         )
     }
 
-    /// Convenience over [`Self::sh`] for borrowed scripts
-    /// (`impl AsRef<OsStr>`): converts by copying.
-    pub fn sh_ref(gauntlet: &Runner, script: impl AsRef<OsStr>) -> Self {
-        Self::sh(gauntlet, script.as_ref().to_os_string())
+    /// Build a command for `program` (accepts owned or borrowed string-likes).
+    pub fn cmd(gauntlet: &Gauntlet, program: impl Into<OsString>) -> Self {
+        Self::from_gauntlet(gauntlet, program.into(), Vec::new())
     }
 
-    /// Main contract: moves an owned program `OsString` in without copying.
-    /// For `&str` literals use [`Self::cmd_ref`].
-    pub fn cmd(gauntlet: &Runner, program: OsString) -> Self {
-        Self::from_gauntlet(gauntlet, program, Vec::new())
-    }
-
-    /// Convenience over [`Self::cmd`] for borrowed programs
-    /// (`impl AsRef<OsStr>`): converts by copying.
-    pub fn cmd_ref(gauntlet: &Runner, program: impl AsRef<OsStr>) -> Self {
-        Self::cmd(gauntlet, program.as_ref().to_os_string())
-    }
-
-    /// Main contract for [`Self::cmd_with_args_ref`]: takes an owned program
-    /// plus already-owned args, moving them in without copying.
-    pub fn cmd_with_args(gauntlet: &Runner, program: OsString, args: impl IntoArgs) -> Self {
-        Self::from_gauntlet(gauntlet, program, args.into_args())
-    }
-
-    /// Convenience over [`Self::cmd_with_args`] for borrowed programs
-    /// (`impl AsRef<OsStr>`): converts by copying.
-    pub fn cmd_with_args_ref(
-        gauntlet: &Runner,
-        program: impl AsRef<OsStr>,
+    /// Build a command for `program` with `args`.
+    pub fn cmd_with_args(
+        gauntlet: &Gauntlet,
+        program: impl Into<OsString>,
         args: impl IntoArgs,
     ) -> Self {
-        Self::cmd_with_args(gauntlet, program.as_ref().to_os_string(), args)
+        Self::from_gauntlet(gauntlet, program.into(), args.into_args())
     }
 
-    /// Main contract: moves an owned arg `OsString` in without copying. For
-    /// `&str` literals use [`Self::arg_ref`].
-    pub fn arg(mut self, arg: OsString) -> Self {
-        self.args.push(arg);
+    /// Append a single argument (accepts owned or borrowed string-likes).
+    pub fn arg(mut self, arg: impl Into<OsString>) -> Self {
+        self.args.push(arg.into());
         self
     }
 
-    /// Convenience over [`Self::arg`] for borrowed args
-    /// (`impl AsRef<OsStr>`): converts by copying.
-    pub fn arg_ref(self, arg: impl AsRef<OsStr>) -> Self {
-        self.arg(arg.as_ref().to_os_string())
-    }
-
-    /// Main contract for [`Self::arg_pair_ref`]: moves both owned values in
-    /// without copying.
-    pub fn arg_pair(self, arg: OsString, val: OsString) -> Self {
+    /// Append a pair of arguments (e.g. a flag and its value).
+    pub fn arg_pair(self, arg: impl Into<OsString>, val: impl Into<OsString>) -> Self {
         self.arg(arg).arg(val)
-    }
-
-    /// Convenience over [`Self::arg_pair`] for borrowed values
-    /// (`impl AsRef<OsStr>`): converts by copying.
-    pub fn arg_pair_ref(self, arg: impl AsRef<OsStr>, val: impl AsRef<OsStr>) -> Self {
-        self.arg_ref(arg).arg_ref(val)
     }
 
     pub fn args(mut self, args: impl IntoArgs) -> Self {
@@ -246,36 +217,19 @@ impl Command {
         self
     }
 
-    /// Main contract: moves owned key/value `OsString`s in without copying.
-    /// For `&str` literals use [`Self::env_ref`].
-    pub fn env(mut self, key: OsString, val: OsString) -> Self {
-        self.envs.insert(key, val);
+    /// Set an environment variable (accepts owned or borrowed string-likes).
+    pub fn env(mut self, key: impl Into<OsString>, val: impl Into<OsString>) -> Self {
+        self.envs.insert(key.into(), val.into());
         self
     }
 
-    /// Convenience over [`Self::env`] for borrowed key/value
-    /// (`impl AsRef<OsStr>`): converts by copying.
-    pub fn env_ref(self, key: impl AsRef<OsStr>, val: impl AsRef<OsStr>) -> Self {
-        self.env(key.as_ref().to_os_string(), val.as_ref().to_os_string())
-    }
-
-    /// Main contract for [`Self::envs_ref`]: takes already-owned `(key, value)`
-    /// pairs, moving them in without copying.
-    pub fn envs(mut self, envs: impl IntoIterator<Item = (OsString, OsString)>) -> Self {
-        self.envs.extend(envs);
-        self
-    }
-
-    /// Convenience over [`Self::envs`] for borrowed pairs
-    /// (`impl AsRef<OsStr>`): converts by copying.
-    pub fn envs_ref(
+    /// Set multiple environment variables from `(key, value)` pairs.
+    pub fn envs<K: Into<OsString>, V: Into<OsString>>(
         mut self,
-        envs: impl IntoIterator<Item = (impl AsRef<OsStr>, impl AsRef<OsStr>)>,
+        envs: impl IntoIterator<Item = (K, V)>,
     ) -> Self {
-        self.envs.extend(
-            envs.into_iter()
-                .map(|(k, v)| (k.as_ref().to_os_string(), v.as_ref().to_os_string())),
-        );
+        self.envs
+            .extend(envs.into_iter().map(|(k, v)| (k.into(), v.into())));
         self
     }
 
@@ -284,17 +238,22 @@ impl Command {
         self
     }
 
-    /// Main contract: moves an owned workdir `OsString` in without copying.
-    /// For `&str` literals use [`Self::workdir_ref`].
-    pub fn workdir(mut self, dir: OsString) -> Self {
-        self.workdir = Some(dir);
+    /// Set the guest working directory (accepts owned or borrowed string-likes).
+    pub fn workdir(mut self, dir: impl Into<OsString>) -> Self {
+        self.workdir = Some(dir.into());
         self
     }
 
-    /// Convenience over [`Self::workdir`] for borrowed dirs
-    /// (`impl AsRef<OsStr>`): converts by copying.
-    pub fn workdir_ref(self, dir: impl AsRef<OsStr>) -> Self {
-        self.workdir(dir.as_ref().to_os_string())
+    /// Create missing host mount directories on startup (`--mkdir` / `-p`).
+    pub fn mkdir(mut self, mkdir: bool) -> Self {
+        self.mkdir = mkdir;
+        self
+    }
+
+    /// Inherit an open FD into the guest (embedder/library backend).
+    pub fn inherit_fd(mut self, fd: std::os::unix::io::RawFd) -> Self {
+        self.inherit_fds.push(fd);
+        self
     }
 
     pub fn uid(mut self, uid: u32) -> Self {
@@ -308,31 +267,15 @@ impl Command {
     }
 
     /// Virtual host name the guest sees (`uname -n`, `$HOSTNAME`).
-    /// Main contract: moves an owned value in without copying. For `&str`
-    /// literals use [`Self::hostname_ref`].
-    pub fn hostname(mut self, hostname: OsString) -> Self {
-        self.hostname = Some(hostname);
+    pub fn hostname(mut self, hostname: impl Into<OsString>) -> Self {
+        self.hostname = Some(hostname.into());
         self
-    }
-
-    /// Convenience over [`Self::hostname`] for borrowed string-likes
-    /// (`impl AsRef<OsStr>`): converts by copying.
-    pub fn hostname_ref(self, hostname: impl AsRef<OsStr>) -> Self {
-        self.hostname(hostname.as_ref().to_os_string())
     }
 
     /// Virtual NIS domain name the guest sees (`getdomainname`).
-    /// Main contract: moves an owned value in without copying. For `&str`
-    /// literals use [`Self::domainname_ref`].
-    pub fn domainname(mut self, domainname: OsString) -> Self {
-        self.domainname = Some(domainname);
+    pub fn domainname(mut self, domainname: impl Into<OsString>) -> Self {
+        self.domainname = Some(domainname.into());
         self
-    }
-
-    /// Convenience over [`Self::domainname`] for borrowed string-likes
-    /// (`impl AsRef<OsStr>`): converts by copying.
-    pub fn domainname_ref(self, domainname: impl AsRef<OsStr>) -> Self {
-        self.domainname(domainname.as_ref().to_os_string())
     }
 
     pub fn timeout(mut self, seconds: u64) -> Self {
@@ -417,7 +360,9 @@ impl Command {
     /// `(left_status, right_status)`) or [`mirage::Pipeline::start`] (live
     /// [`mirage::PipelineChild`] — read the right guest's captured output via
     /// `child.right.stdout`).
+    #[track_caller]
     pub fn pipe(self, right: Command) -> Pipeline {
+        self.require_library("pipe()");
         self.build_mirage().pipe(right.build_mirage())
     }
 
@@ -427,7 +372,9 @@ impl Command {
     /// guests (their programs/args are used). Returns one live
     /// `mirage::Child` per guest, each reporting its own status
     /// independently.
+    #[track_caller]
     pub fn start_many(self, others: Vec<Command>) -> Result<Vec<mirage::Child>> {
+        self.require_library("start_many()");
         let mirage = self.build_mirage();
         let pairs: Vec<(OsString, Vec<OsString>)> =
             others.into_iter().map(|c| (c.program, c.args)).collect();
@@ -502,7 +449,7 @@ impl Command {
     pub fn start(self) -> Result<Child> {
         self.require_library("start()");
         self.build_mirage()
-            .start_ref(&self.program, &self.args)
+            .start(self.program, self.args)
             .map_err(TestError::from)
     }
 
@@ -520,7 +467,7 @@ impl Command {
             .build_mirage()
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .start_ref(&self.program, &self.args)?;
+            .start(self.program, self.args)?;
         child.output().map_err(TestError::from)
     }
 
@@ -548,9 +495,16 @@ impl Command {
             .mounts(merged_mounts)
             .seccomp(self.seccomp)
             .clear_env(self.clear_env)
+            .mkdir(self.mkdir)
             .stdin(self.stdin.unwrap_or(Stdio::Inherit))
             .stdout(self.stdout.unwrap_or(Stdio::Piped))
             .stderr(self.stderr.unwrap_or(Stdio::Piped));
+        if let Some(root) = &self.rootfs {
+            mirage = mirage.rootfs_mount(root.clone());
+        }
+        for &fd in &self.inherit_fds {
+            mirage = mirage.inherit_fd(fd);
+        }
         if let Some(fd) = self.stdin_fd {
             mirage = mirage.stdin_fd(fd);
         }
@@ -664,8 +618,15 @@ impl Command {
                     .mounts(merged_mounts.clone())
                     .seccomp(self.seccomp)
                     .clear_env(self.clear_env)
+                    .mkdir(self.mkdir)
                     .stdout_fd(stdout_raw_fd)
                     .stderr_fd(stderr_raw_fd);
+                if let Some(root) = &self.rootfs {
+                    mirage = mirage.rootfs_mount(root.clone());
+                }
+                for &fd in &self.inherit_fds {
+                    mirage = mirage.inherit_fd(fd);
+                }
                 if let Some(fd) = stdin_raw_fd {
                     mirage = mirage.stdin_fd(fd);
                 }
@@ -697,7 +658,7 @@ impl Command {
                 if self.bench_echo {
                     init_bench_tracing();
                 }
-                let exit_res = mirage.run_ref(&self.program, &self.args);
+                let exit_res = mirage.run(&self.program, &self.args);
 
                 // The pipe write-ends were consumed (closed) inside
                 // posix_spawn dispatch, so the tee threads will have seen EOF
@@ -786,8 +747,17 @@ impl Command {
         (cmd_handle, timed_out)
     }
 
-    fn build_args(&self) -> Vec<OsString> {
+    pub(crate) fn build_args(&self) -> Vec<OsString> {
         let mut args = Vec::new();
+
+        if let Some(root) = &self.rootfs {
+            let full = root.to_string();
+            let spec = full
+                .strip_prefix("/:")
+                .unwrap_or_else(|| panic!("rootfs mount must be anchored at '/', got: {full}"));
+            args.push(OsStr::new("--rootfs").to_os_string());
+            args.push(OsString::from(spec));
+        }
 
         let mount_specs_args =
             chain(&self.gauntlet_mounts, &self.mounts).flat_map(|mnt| mnt.cmd_mnt_arg_specs());
@@ -795,6 +765,10 @@ impl Command {
         for mount_spec in mount_specs_args {
             args.push(OsStr::new("-m").to_os_string());
             args.push(OsString::from(mount_spec));
+        }
+
+        if self.mkdir {
+            args.push(OsStr::new("--mkdir").to_os_string());
         }
 
         if let Some(workdir) = self.workdir.as_ref().or(self.gauntlet_workdir.as_ref()) {

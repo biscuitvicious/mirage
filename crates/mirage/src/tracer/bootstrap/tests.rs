@@ -83,8 +83,8 @@ fn test_mirage_hostname_panics_on_nul() {
 
 #[test]
 #[should_panic(expected = "interior NUL")]
-fn test_mirage_hostname_ref_panics_on_nul() {
-    let _ = Mirage::new().hostname_ref("bad\0host");
+fn test_mirage_hostname_str_panics_on_nul() {
+    let _ = Mirage::new().hostname("bad\0host");
 }
 
 #[test]
@@ -95,8 +95,8 @@ fn test_mirage_domainname_panics_on_nul() {
 
 #[test]
 #[should_panic(expected = "interior NUL")]
-fn test_mirage_domainname_ref_panics_on_nul() {
-    let _ = Mirage::new().domainname_ref("bad\0domain");
+fn test_mirage_domainname_str_panics_on_nul() {
+    let _ = Mirage::new().domainname("bad\0domain");
 }
 
 #[test]

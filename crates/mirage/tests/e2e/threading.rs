@@ -1,6 +1,6 @@
 use std::{fs, io};
 
-use crate::{GAUNTLET_ENV, case_mirage, gauntlet_test};
+use crate::{GAUNTLET_ENV, gauntlet_test};
 use gauntlet::{Result, *};
 use mirage::{GuestResult, Stdio, register_guest_entrypoint};
 use rstest::rstest;
@@ -9,8 +9,7 @@ use rstest_reuse::apply;
 #[apply(gauntlet_test)]
 fn test_simple_single_threaded_with_prefix(#[case] gauntlet: Gauntlet) -> Result<()> {
     gauntlet
-        .runner()
-        .scout([
+        .run_scout([
             "--prefix-output",
             "--threads",
             "1",
@@ -26,8 +25,7 @@ fn test_simple_single_threaded_with_prefix(#[case] gauntlet: Gauntlet) -> Result
 #[apply(gauntlet_test)]
 fn test_simple_no_prefix(#[case] gauntlet: Gauntlet) -> Result<()> {
     gauntlet
-        .runner()
-        .scout(["--threads", "1", "--routine", "access / 0"])
+        .run_scout(["--threads", "1", "--routine", "access / 0"])
         .ok()
         .stdout(|o| o.line("access(/, 0) = 0"));
 
@@ -37,8 +35,7 @@ fn test_simple_no_prefix(#[case] gauntlet: Gauntlet) -> Result<()> {
 #[apply(gauntlet_test)]
 fn test_ls_root(#[case] gauntlet: Gauntlet) -> Result<()> {
     gauntlet
-        .runner()
-        .scout(["-p", "--threads", "1", "--script", "ls /"])
+        .run_scout(["-p", "--threads", "1", "--script", "ls /"])
         .ok()
         .stdout(|o| o.contains("group-1|thread-1:"));
 
@@ -48,8 +45,7 @@ fn test_ls_root(#[case] gauntlet: Gauntlet) -> Result<()> {
 #[apply(gauntlet_test)]
 fn test_two_threads_parallel(#[case] gauntlet: Gauntlet) -> Result<()> {
     gauntlet
-        .runner()
-        .scout(["-p", "--threads", "2", "--routine", "access / 0"])
+        .run_scout(["-p", "--threads", "2", "--routine", "access / 0"])
         .ok()
         .stdout(|o| o.contains("group-1|thread-1: access(/, 0) = 0"))
         .stdout(|o| o.contains("group-1|thread-2: access(/, 0) = 0"));
@@ -60,8 +56,7 @@ fn test_two_threads_parallel(#[case] gauntlet: Gauntlet) -> Result<()> {
 #[apply(gauntlet_test)]
 fn test_shell_spawn_threaded(#[case] gauntlet: Gauntlet) -> Result<()> {
     gauntlet
-        .runner()
-        .scout(["-p", "--threads", "2", "--script", "echo hello"])
+        .run_scout(["-p", "--threads", "2", "--script", "echo hello"])
         .ok()
         .stdout(|o| o.contains("group-1|thread-1: hello"))
         .stdout(|o| o.contains("group-1|thread-2: hello"));
@@ -84,8 +79,7 @@ fn test_threading_stress(#[case] gauntlet: Gauntlet) -> Result<()> {
 
             Ok(())
         })
-        .runner()
-        .scout([
+        .run_scout([
             "-p",
             "-g",
             "-t",
@@ -147,8 +141,7 @@ fn test_exec_concurrent_stress(
 ) -> Result<()> {
     let lines: Vec<String> = gauntlet
         .with_basic_tmp_overlay_mount("/work", |_| Ok(()))
-        .runner()
-        .scout([
+        .run_scout([
             "-p",
             "-t",
             "10",
@@ -245,8 +238,7 @@ fn test_exec_concurrent_stress(
 fn test_nested_fork_chain(#[case] gauntlet: Gauntlet) -> Result<()> {
     // Nested shell with command substitution and pipes
     gauntlet
-        .runner()
-        .sh_ref(r#"sh -c "sh -c 'echo nested_fork | cat' | grep nested""#)
+        .run_sh(r#"sh -c "sh -c 'echo nested_fork | cat' | grep nested""#)
         .ok();
 
     Ok(())
@@ -268,7 +260,7 @@ fn test_clone3_thread_shares_fd_and_cwd_and_close_range_unshare(
         fs::write(ovl.lower("sub/f.txt"), "from_thread")?;
         Ok(())
     });
-    let mirage = case_mirage(&gauntlet);
+    let mirage = gauntlet.mirage();
     let probe = register_guest_entrypoint!(&mirage, |_unused: ()| -> GuestResult<(), String> {
         let last_err = || io::Error::last_os_error().raw_os_error().unwrap_or(0);
         let mut failures = Vec::new();
@@ -411,7 +403,7 @@ fn test_non_leader_thread_execve_succeeds_and_preserves_exit_code(
         fs::write(ovl.lower("hello.txt"), "hello_non_leader")?;
         Ok(())
     });
-    let mirage = case_mirage(&gauntlet).stdout(Stdio::Piped);
+    let mirage = gauntlet.mirage().stdout(Stdio::Piped);
 
     fn non_leader_exec_guest(_unused: ()) -> GuestResult<(), String> {
         let _worker = std::thread::spawn(|| {
@@ -460,7 +452,7 @@ fn test_fork_scratch_isolation_and_vfork_exec(#[case] gauntlet: Gauntlet) -> Res
         fs::write(ovl.lower("data.txt"), "scratch_ok")?;
         Ok(())
     });
-    let mirage = case_mirage(&gauntlet);
+    let mirage = gauntlet.mirage();
     let probe = register_guest_entrypoint!(&mirage, |_unused: ()| -> GuestResult<(), String> {
         // 1. Trigger vfork() + execve() via Command::status (glibc/musl posix_spawn uses
         //    vfork/CLONE_VM) then perform VFS path syscalls in the parent.
@@ -533,7 +525,7 @@ fn test_exit_group_child_does_not_clobber_root_status_and_masks_8bit(
     }
 
     // 1. Child calls _exit(0), then root dies of SIGUSR1.
-    let mirage1 = case_mirage(&gauntlet);
+    let mirage1 = gauntlet.mirage();
     fn child_exit0_root_sigusr1(_: ()) -> GuestResult<(), String> {
         let pid = unsafe { libc::fork() };
         if pid == 0 {
@@ -554,7 +546,7 @@ fn test_exit_group_child_does_not_clobber_root_status_and_masks_8bit(
     );
 
     // 2. Root calls exit_group(300) -> 300 & 0xff == 44.
-    let mirage2 = case_mirage(&gauntlet);
+    let mirage2 = gauntlet.mirage();
     fn root_exit_300(_: ()) -> GuestResult<(), String> {
         unsafe { libc::syscall(libc::SYS_exit_group, 300i32) };
         Ok(())
@@ -580,7 +572,7 @@ fn test_signals_sigstop_sigtstp_sigcont_sigtrap_sigsys_delivery(
     if !gauntlet.is_library() {
         return Ok(());
     }
-    let mirage = case_mirage(&gauntlet);
+    let mirage = gauntlet.mirage();
     let probe = register_guest_entrypoint!(&mirage, |_unused: ()| -> GuestResult<(), String> {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -768,7 +760,7 @@ fn test_worker_thread_exit_preserves_main_thread_readdir_session(
         }
         Ok(())
     });
-    let mirage = case_mirage(&gauntlet);
+    let mirage = gauntlet.mirage();
     let probe = register_guest_entrypoint!(&mirage, |_unused: ()| -> GuestResult<(), String> {
         let dir_fd = unsafe { libc::open(c"/work".as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY) };
         if dir_fd < 0 {

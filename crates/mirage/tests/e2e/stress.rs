@@ -48,11 +48,9 @@ fn test_stress_heavy_filesystem(#[case] gauntlet: Gauntlet) -> Result<()> {
             &gauntlet.env.scout.guest_cmd.to_string_lossy(),
         );
 
-    let runner = gauntlet.runner();
+    gauntlet.run_sh(&script).scout().ok();
 
-    runner.sh_ref(&script).scout().ok();
-
-    let overlay = runner.overlay("/work");
+    let overlay = gauntlet.overlay("/work");
 
     for i in 1..=STRESS_WORKERS {
         let upper_file = overlay.upper(&format!("cow_{}/immutable.txt", i));
@@ -325,8 +323,6 @@ fn test_stress_fork_mmap_race(#[case] gauntlet: Gauntlet) -> Result<()> {
         Ok(())
     });
 
-    let runner = gauntlet.runner();
-
     let mut cmd: Vec<String> = Vec::new();
 
     for group in 0..FORK_EXECS {
@@ -341,9 +337,9 @@ fn test_stress_fork_mmap_race(#[case] gauntlet: Gauntlet) -> Result<()> {
         cmd.push(format!("exec execve /bin/sh -c \"echo g{}\"", group));
     }
 
-    let _result = runner.scout(cmd).ok();
+    let _result = gauntlet.run_scout(cmd).ok();
 
-    let overlay = runner.overlay("/work");
+    let overlay = gauntlet.overlay("/work");
     assert!(
         overlay.upper("file_0.txt").exists(),
         "file_0.txt should exist"
@@ -387,8 +383,6 @@ fn test_stress_heavy_filesystem_distributed(#[case] gauntlet: Gauntlet) -> Resul
         Ok(())
     });
 
-    let runner = gauntlet.runner();
-
     let script = THREADING_STRESS_SCRIPT
         .replace("{NUM_BASE_FILES}", &NUM_BASE_FILES.to_string())
         .replace(
@@ -396,8 +390,8 @@ fn test_stress_heavy_filesystem_distributed(#[case] gauntlet: Gauntlet) -> Resul
             &gauntlet.env.scout.guest_cmd.to_string_lossy(),
         );
 
-    runner
-        .scout([
+    gauntlet
+        .run_scout([
             "--threads",
             &n_threads.to_string(),
             "--timeout",
@@ -407,7 +401,7 @@ fn test_stress_heavy_filesystem_distributed(#[case] gauntlet: Gauntlet) -> Resul
         ])
         .ok();
 
-    let overlay = runner.overlay("/work");
+    let overlay = gauntlet.overlay("/work");
 
     for i in 1..=n_threads {
         let upper_file = overlay.upper(&format!("cow_{}/immutable.txt", i));

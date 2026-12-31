@@ -4,7 +4,7 @@ use std::{
     path::PathBuf,
 };
 
-use crate::{GAUNTLET_ENV, case_mirage, gauntlet_test, host_allows_mkfifo};
+use crate::{GAUNTLET_ENV, gauntlet_test, host_allows_mkfifo};
 use gauntlet::{Result, *};
 use mirage::{AccessMode, GuestResult, Mount, register_guest_entrypoint};
 use rstest::rstest;
@@ -12,32 +12,40 @@ use rstest_reuse::apply;
 
 #[apply(gauntlet_test)]
 fn test_e2e_identity_mount(#[case] gauntlet: Gauntlet) -> Result<()> {
-    let gauntlet = gauntlet.with_basic_tmp_overlay_mount("/work", |overlay| {
-        std::fs::write(overlay.lower("test.txt"), "hello identity")?;
-        Ok(())
-    });
-    let runner = gauntlet.runner();
+    let (gauntlet, path) = gauntlet.with_tmp_identity_mount(None);
+    write(path.join("test.txt"), "hello identity")?;
+    let path_str = path.to_string_lossy();
 
-    runner
-        .sh_ref("cat /work/test.txt")
+    gauntlet
+        .run_sh(format!("cat '{path_str}/test.txt'"))
         .ok()
         .stdout(|o| o.contains("hello identity"));
+
+    gauntlet
+        .run_sh(format!("printf 'written' > '{path_str}/out.txt'"))
+        .ok();
+    assert_eq!(read_to_string(path.join("out.txt"))?, "written");
 
     Ok(())
 }
 
 #[apply(gauntlet_test)]
 fn test_e2e_bind_mount(#[case] gauntlet: Gauntlet) -> Result<()> {
-    let gauntlet = gauntlet.with_basic_tmp_overlay_mount("/work", |overlay| {
-        std::fs::write(overlay.lower("read.txt"), "bind read success")?;
+    let gauntlet = gauntlet.with_tmp_bind_mount("/work", None, |bind| {
+        write(bind.join("read.txt"), "bind read success")?;
         Ok(())
     });
-    let runner = gauntlet.runner();
 
-    runner
-        .sh_ref("cat /work/read.txt")
+    gauntlet
+        .run_sh("cat /work/read.txt")
         .ok()
         .stdout(|o| o.contains("bind read success"));
+
+    gauntlet.run_sh("printf 'bound' > /work/out.txt").ok();
+    assert_eq!(
+        read_to_string(gauntlet.bind("/work").join("out.txt"))?,
+        "bound"
+    );
 
     Ok(())
 }
@@ -48,41 +56,47 @@ fn test_e2e_overlay_mount_cow_and_whiteout(#[case] gauntlet: Gauntlet) -> Result
         std::fs::write(overlay.lower("lower_only.txt"), "immutable_lower")?;
         Ok(())
     });
-    let runner = gauntlet.runner();
-    let work = runner.overlay("/work");
+    let work = gauntlet.overlay("/work");
 
     // 1. CoW write: modifying lower file copies up to upper
-    runner
-        .sh_ref("echo 'modified_upper' > /work/lower_only.txt")
+    gauntlet
+        .run_sh("echo 'modified_upper' > /work/lower_only.txt")
         .ok();
 
-    runner
-        .sh_ref("cat /work/lower_only.txt")
+    gauntlet
+        .run_sh("cat /work/lower_only.txt")
         .ok()
         .stdout(|o| o.contains("modified_upper"));
     assert!(work.upper("lower_only.txt").exists());
 
     // 2. Unlink lower file: plants whiteout in upper
-    runner.sh_ref("rm /work/lower_only.txt").ok();
+    gauntlet.run_sh("rm /work/lower_only.txt").ok();
     assert!(work.upper(".wh.lower_only.txt").exists());
 
-    runner.sh_ref("cat /work/lower_only.txt").exit(1);
+    gauntlet.run_sh("cat /work/lower_only.txt").exit(1);
 
     Ok(())
 }
 
 #[apply(gauntlet_test)]
 fn test_e2e_mount_shadowing_priority(#[case] gauntlet: Gauntlet) -> Result<()> {
-    let gauntlet = gauntlet.with_basic_tmp_overlay_mount("/work", |overlay| {
-        std::fs::write(overlay.lower("file.txt"), "first_mount_content")?;
-        Ok(())
-    });
-    let runner = gauntlet.runner();
+    let first = gauntlet.tmp.create_mnt_pt_dir("/work", "shadow-first");
+    let second = gauntlet.tmp.create_mnt_pt_dir("/work", "shadow-second");
+    write(first.join("file.txt"), "first_mount_content")?;
+    write(second.join("file.txt"), "second_mount_wins")?;
 
-    runner
-        .sh_ref("cat /work/file.txt")
+    let gauntlet = gauntlet
+        .with_bind_mount("/work", first, None)
+        .with_bind_mount("/work", second, None);
+
+    let report = gauntlet
+        .run_sh("cat /work/file.txt")
         .ok()
-        .stdout(|o| o.contains("first_mount_content"));
+        .stdout(|o| o.contains("second_mount_wins"));
+    assert!(
+        !report.capture.stdout.contains("first_mount_content"),
+        "later mount must shadow earlier mount at /work"
+    );
 
     Ok(())
 }
@@ -94,10 +108,9 @@ fn test_e2e_symlink_traversal_across_overlay(#[case] gauntlet: Gauntlet) -> Resu
         std::os::unix::fs::symlink("target.txt", overlay.lower("link.txt"))?;
         Ok(())
     });
-    let runner = gauntlet.runner();
 
-    runner
-        .sh_ref("cat /work/link.txt")
+    gauntlet
+        .run_sh("cat /work/link.txt")
         .ok()
         .stdout(|o| o.contains("target_payload"));
 
@@ -111,19 +124,20 @@ fn test_e2e_symlink_traversal_across_overlay(#[case] gauntlet: Gauntlet) -> Resu
 #[case::host_bind(Gauntlet::host_bind(&GAUNTLET_ENV))]
 #[case::alpine_bind(Gauntlet::alpine_bind(&GAUNTLET_ENV))]
 fn test_root_readonly_integrity_bind(#[case] gauntlet: Gauntlet) -> Result<()> {
-    let runner = gauntlet.runner();
     // /etc/os-release doesn't exist on Android hosts — skip gracefully
-    if !runner.root().join("etc/os-release").exists() {
+    if !gauntlet.root().join("etc/os-release").exists() {
         return Ok(());
     }
     // Verify we can read os-release via the guest view
-    runner.sh_ref("grep -q ^PRETTY_NAME= /etc/os-release").ok();
+    gauntlet
+        .run_sh("grep -q ^PRETTY_NAME= /etc/os-release")
+        .ok();
 
     // Verify that attempting to delete a system file fails (for readonly mounts)
-    runner.sh_ref("rm /etc/os-release").exit(1);
+    gauntlet.run_sh("rm /etc/os-release").exit(1);
 
     // Verify that the file still exists after the failed delete
-    assert!(runner.root().join("etc/os-release").exists());
+    assert!(gauntlet.root().join("etc/os-release").exists());
 
     Ok(())
 }
@@ -134,23 +148,24 @@ fn test_root_readonly_integrity_bind(#[case] gauntlet: Gauntlet) -> Result<()> {
 #[case::host_overlay(Gauntlet::host_overlay(&GAUNTLET_ENV))]
 #[case::alpine_overlay(Gauntlet::alpine_overlay(&GAUNTLET_ENV))]
 fn test_root_readonly_integrity_overlay(#[case] gauntlet: Gauntlet) -> Result<()> {
-    let runner = gauntlet.runner();
     // /etc/os-release doesn't exist on Android hosts — skip gracefully
-    if !runner.root().join("etc/os-release").exists() {
+    if !gauntlet.root().join("etc/os-release").exists() {
         return Ok(());
     }
     // Verify we can read os-release via the guest view
-    runner.sh_ref("grep -q ^PRETTY_NAME= /etc/os-release").ok();
+    gauntlet
+        .run_sh("grep -q ^PRETTY_NAME= /etc/os-release")
+        .ok();
 
     // For overlays, deleting a file in the lower layer creates a whiteout.
     // The delete command succeeds (exit 0) because whiteout is created.
-    runner.sh_ref("rm /etc/os-release").ok();
+    gauntlet.run_sh("rm /etc/os-release").ok();
 
     // The file appears deleted to the guest (whiteout hides it)
-    runner.sh_ref("test -e /etc/os-release").exit(1);
+    gauntlet.run_sh("test -e /etc/os-release").exit(1);
 
     // But the file still exists on the host (in the lower layer)
-    assert!(runner.root().join("etc/os-release").exists());
+    assert!(gauntlet.root().join("etc/os-release").exists());
 
     Ok(())
 }
@@ -159,8 +174,7 @@ fn test_root_readonly_integrity_overlay(#[case] gauntlet: Gauntlet) -> Result<()
 fn test_rmdir_mount_point_forbidden(#[case] gauntlet: Gauntlet) -> Result<()> {
     gauntlet
         .with_tmp_bind_mount("/work/mymount", None, |_| Ok(()))
-        .runner()
-        .sh_ref("rmdir /work/mymount")
+        .run_sh("rmdir /work/mymount")
         .exit(1)
         .stderr(|e| e.matches("(?i:resource busy)"));
 
@@ -178,8 +192,7 @@ fn test_rmdir_ancestor_of_mount_forbidden(#[case] gauntlet: Gauntlet) -> Result<
     // rmdir on it should fail with EBUSY
     gauntlet
         .with_basic_tmp_overlay_mount("/work/parent/child", |_| Ok(()))
-        .runner()
-        .sh_ref("rmdir /work/parent")
+        .run_sh("rmdir /work/parent")
         .exit(1)
         .stderr(|e| e.matches("(?i)resource busy"));
 
@@ -192,14 +205,13 @@ fn test_rename_from_mount_point_forbidden(#[case] gauntlet: Gauntlet) -> Result<
     let gauntlet = gauntlet
         .with_basic_tmp_overlay_mount("/work", |_| Ok(()))
         .with_basic_tmp_overlay_mount("/work/mymount", |_| Ok(()));
-    let runner = gauntlet.runner();
 
     // Create a file inside the mount
-    runner.sh_ref("touch /work/mymount/file.txt").ok();
+    gauntlet.run_sh("touch /work/mymount/file.txt").ok();
 
     // Try to rename the mount point itself - should fail with EBUSY
-    runner
-        .sh_ref("mv /work/mymount /work/mymount_renamed")
+    gauntlet
+        .run_sh("mv /work/mymount /work/mymount_renamed")
         .exit(1)
         .stderr(|e| e.matches("(?i)resource busy"));
 
@@ -214,23 +226,22 @@ fn test_rename_to_mount_point_allowed(#[case] gauntlet: Gauntlet) -> Result<()> 
     let gauntlet = gauntlet
         .with_basic_tmp_overlay_mount("/work", |_| Ok(()))
         .with_basic_tmp_overlay_mount("/work/mymount", |_| Ok(()));
-    let runner = gauntlet.runner();
 
     // Create a file outside the mount
-    runner.sh_ref("touch /work/other.txt").ok();
+    gauntlet.run_sh("touch /work/other.txt").ok();
 
     // Renaming INTO a mount point should work (it's just a directory)
-    runner
-        .sh_ref("mv /work/other.txt /work/mymount/other.txt")
+    gauntlet
+        .run_sh("mv /work/other.txt /work/mymount/other.txt")
         .ok();
 
     // Verify file is now in the inner mount, and not in the outer mount
     assert!(
-        runner.upper("/work/mymount", "other.txt").exists(),
+        gauntlet.upper("/work/mymount", "other.txt").exists(),
         "File should exist in inner mount's upper"
     );
     assert!(
-        !runner.upper("/work", "other.txt").exists(),
+        !gauntlet.upper("/work", "other.txt").exists(),
         "File should not exist in outer mount's upper"
     );
 
@@ -243,14 +254,13 @@ fn test_rename_ancestor_of_mount_forbidden(#[case] gauntlet: Gauntlet) -> Result
     let gauntlet = gauntlet
         .with_basic_tmp_overlay_mount("/work", |_| Ok(()))
         .with_basic_tmp_overlay_mount("/work/parent/child", |_| Ok(()));
-    let runner = gauntlet.runner();
 
     // First create the parent directory
-    runner.sh_ref("mkdir -p /work/parent").ok();
+    gauntlet.run_sh("mkdir -p /work/parent").ok();
 
     // Try to rename /work/parent (ancestor of mount) - should fail with EBUSY
-    runner
-        .sh_ref("mv /work/parent /work/parent_renamed")
+    gauntlet
+        .run_sh("mv /work/parent /work/parent_renamed")
         .exit(1)
         .stderr(|e| e.matches("(?i)resource busy"));
 
@@ -269,8 +279,7 @@ fn test_rename_nonexistent_ancestor_of_mount_forbidden(#[case] gauntlet: Gauntle
     gauntlet
         .with_basic_tmp_overlay_mount("/work", |_| Ok(()))
         .with_basic_tmp_overlay_mount("/work/parent/child", |_| Ok(()))
-        .runner()
-        .sh_ref("mv /work/parent /work/parent_renamed")
+        .run_sh("mv /work/parent /work/parent_renamed")
         .exit(1)
         .stderr(|e| e.matches("(?i)resource busy"));
 
@@ -286,24 +295,23 @@ fn test_rename_cross_mount(#[case] gauntlet: Gauntlet) -> Result<()> {
     let gauntlet = gauntlet
         .with_basic_tmp_overlay_mount("/work", |_| Ok(()))
         .with_basic_tmp_overlay_mount("/work/extra", |_| Ok(()));
-    let runner = gauntlet.runner();
 
     // Create file in first location
-    runner.sh_ref("touch /work/source.txt").ok();
+    gauntlet.run_sh("touch /work/source.txt").ok();
 
     // Rename to different mount (in same parent)
     // /work/source.txt -> /work/extra/target.txt
-    runner
-        .sh_ref("mv /work/source.txt /work/extra/target.txt")
+    gauntlet
+        .run_sh("mv /work/source.txt /work/extra/target.txt")
         .ok();
 
     // Verify file moved to extra mount's upper
     assert!(
-        runner.upper("/work/extra", "target.txt").exists(),
+        gauntlet.upper("/work/extra", "target.txt").exists(),
         "File should exist in extra mount's upper",
     );
     assert!(
-        !runner.upper("/work", "target.txt").exists(),
+        !gauntlet.upper("/work", "target.txt").exists(),
         "File should NOT exist in work mount's upper",
     );
 
@@ -319,20 +327,19 @@ fn test_rename_transparent_to_virtual(#[case] gauntlet: Gauntlet) -> Result<()> 
 
     // Then add overlay mount
     let gauntlet = gauntlet.with_basic_tmp_overlay_mount("/work", |_| Ok(()));
-    let runner = gauntlet.runner();
 
     // Create source file on HOST (inside the identity-mounted directory)
     let source_path = host_path.join("source.txt");
     write(&source_path, "content")?;
 
     // Rename from transparent passthrough to virtualized overlay
-    runner
-        .sh_ref(format!("mv {} /work/target.txt", source_path.display()))
+    gauntlet
+        .run_sh(format!("mv {} /work/target.txt", source_path.display()))
         .ok();
 
     // Verify file is now in /work's upper layer
     assert_eq!(
-        read_to_string(runner.upper("/work", "target.txt"))?,
+        read_to_string(gauntlet.upper("/work", "target.txt"))?,
         "content",
         "File should have been moved to work upper",
     );
@@ -349,7 +356,7 @@ fn test_rename_transparent_to_virtual(#[case] gauntlet: Gauntlet) -> Result<()> 
 #[apply(gauntlet_test)]
 fn test_read_only_enforcement(#[case] gauntlet: Gauntlet) -> Result<()> {
     // /etc/os-release doesn't exist on Android hosts — skip gracefully
-    if !gauntlet.runner().root().join("etc/os-release").exists() {
+    if !gauntlet.root().join("etc/os-release").exists() {
         return Ok(());
     }
     // 1. Create a Gauntlet with a read-only mount at /work/ro_mount
@@ -358,21 +365,20 @@ fn test_read_only_enforcement(#[case] gauntlet: Gauntlet) -> Result<()> {
         write(bind.join("ro_file.txt"), "original")?;
         Ok(())
     });
-    let runner = gauntlet.runner();
 
     // 3. Try to write to the file from within the jail (guest-side)
     // Since it is a read-only mount, any write attempt (open with
     // O_WRONLY/O_RDWR/O_CREAT) should fail. We expect "Read-only file system"
     // (EROFS) or "Permission denied" (EACCES) depending on how VFS handles it.
     // Mirage VFS likely returns EROFS for write on RO mount.
-    runner
-        .sh_ref("cp /etc/os-release /work/ro_mount/ro_file.txt")
+    gauntlet
+        .run_sh("cp /etc/os-release /work/ro_mount/ro_file.txt")
         .exit(1)
         // Error text varies by host shell/OS, so we accept either EROFS or EACCES wording.
         .stderr(|e| e.contains_any(&["Read-only file system", "Permission denied"]));
 
     // 4. Verify content remains unchanged in the backing store
-    let content = read_to_string(runner.bind("/work/ro_mount").join("ro_file.txt"))?;
+    let content = read_to_string(gauntlet.bind("/work/ro_mount").join("ro_file.txt"))?;
     assert_eq!(content, "original");
 
     Ok(())
@@ -386,27 +392,26 @@ fn test_stat_bind_mount_ancestors(#[case] gauntlet: Gauntlet) -> Result<()> {
 
             Ok(())
         });
-    let runner = gauntlet.runner();
 
-    runner
-        .sh_ref("ls -l /work/child_a/grandchild_b/file.txt")
+    gauntlet
+        .run_sh("ls -l /work/child_a/grandchild_b/file.txt")
         .ok()
         .stdout(|o| o.contains("file.txt"));
 
     // Directory listing should work (virtual ancestors)
-    runner
-        .sh_ref("ls -ld /work/child_a/grandchild_b")
+    gauntlet
+        .run_sh("ls -ld /work/child_a/grandchild_b")
         .ok()
         .stdout(|o| o.contains("grandchild_b"));
 
-    runner
-        .sh_ref("ls -ld /work/child_a")
+    gauntlet
+        .run_sh("ls -ld /work/child_a")
         .ok()
         .stdout(|o| o.contains("child_a"));
 
     // /work is also a virtual ancestor - should be listable
-    runner
-        .sh_ref("ls -ld /work")
+    gauntlet
+        .run_sh("ls -ld /work")
         .ok()
         .stdout(|o| o.contains("work"));
 
@@ -420,27 +425,26 @@ fn test_stat_overlay_mount_ancestors(#[case] gauntlet: Gauntlet) -> Result<()> {
 
         Ok(())
     });
-    let runner = gauntlet.runner();
 
-    runner
-        .sh_ref("ls -l /work/child_a/grandchild_b/file.txt")
+    gauntlet
+        .run_sh("ls -l /work/child_a/grandchild_b/file.txt")
         .ok()
         .stdout(|o| o.contains("file.txt"));
 
     // Directory listing should work (virtual ancestors)
-    runner
-        .sh_ref("ls -ld /work/child_a/grandchild_b")
+    gauntlet
+        .run_sh("ls -ld /work/child_a/grandchild_b")
         .ok()
         .stdout(|o| o.contains("grandchild_b"));
 
-    runner
-        .sh_ref("ls -ld /work/child_a")
+    gauntlet
+        .run_sh("ls -ld /work/child_a")
         .ok()
         .stdout(|o| o.contains("child_a"));
 
     // /work is also a virtual ancestor - should be listable
-    runner
-        .sh_ref("ls -ld /work")
+    gauntlet
+        .run_sh("ls -ld /work")
         .ok()
         .stdout(|o| o.contains("work"));
 
@@ -457,32 +461,31 @@ fn test_ls_root_with_extra_mount(#[case] gauntlet: Gauntlet) -> Result<()> {
     }
     // Add a mount into a sub-path of .mirage to trigger virtual ancestor creation
     let gauntlet = gauntlet.with_bind_mount("/.mirage/etc", "/etc", AccessMode::ReadOnly);
-    let runner = gauntlet.runner();
 
     // 1. Verify ls / sees the virtual ancestor .mirage
-    runner
-        .cmd_ref("/bin/ls")
+    gauntlet
+        .run_cmd("/bin/ls")
         .args(["-1a", "/"])
         .ok()
         .stdout(|o| o.contains_all(&[".mirage", "bin", "etc"]));
 
     // 2. Verify ls /.mirage sees the mount point etc
-    runner
-        .cmd_ref("/bin/ls")
+    gauntlet
+        .run_cmd("/bin/ls")
         .args(["-1", "/.mirage"])
         .ok()
         .stdout(|o| o.contains("etc"));
 
     // 3. Verify ls /.mirage/etc sees the contents of etc
-    runner
-        .cmd_ref("/bin/ls")
+    gauntlet
+        .run_cmd("/bin/ls")
         .args(["-1", "/.mirage/etc"])
         .ok()
         .stdout(|o| o.contains("hostname"));
 
     // 4. Verify cat /.mirage/etc/hostname reads a regular file through the mount
-    runner
-        .cmd_ref("/bin/cat")
+    gauntlet
+        .run_cmd("/bin/cat")
         .args(["/.mirage/etc/hostname"])
         .ok();
 
@@ -500,11 +503,11 @@ fn file_bind_gauntlet(
         .create_mnt_pt_dir("/work", "vfile")
         .join("data.txt");
     write(&file, content).expect("write virtual file backing");
-    gauntlet.with_mounts(vec![Mount::Bind {
+    gauntlet.with_mount(Mount::Bind {
         mount_point: PathBuf::from(mount_point),
         host: file,
         mode,
-    }])
+    })
 }
 
 /// The guest reads the bound file's content.
@@ -512,8 +515,7 @@ fn file_bind_gauntlet(
 fn test_file_bind_guest_reads_content(#[case] gauntlet: Gauntlet) -> Result<()> {
     let gauntlet = file_bind_gauntlet(&gauntlet, "/work/data.txt", "virtual content\n", None);
     gauntlet
-        .runner()
-        .sh_ref("cat /work/data.txt")
+        .run_sh("cat /work/data.txt")
         .ok()
         .stdout(|o| o.contains("virtual content"));
     Ok(())
@@ -524,8 +526,7 @@ fn test_file_bind_guest_reads_content(#[case] gauntlet: Gauntlet) -> Result<()> 
 fn test_file_bind_stat_size(#[case] gauntlet: Gauntlet) -> Result<()> {
     let gauntlet = file_bind_gauntlet(&gauntlet, "/work/data.txt", "12345", None);
     gauntlet
-        .runner()
-        .sh_ref("stat -c %s /work/data.txt")
+        .run_sh("stat -c %s /work/data.txt")
         .ok()
         .stdout(|o| o.contains("5"));
     Ok(())
@@ -541,13 +542,11 @@ fn test_file_bind_read_only_write_fails(#[case] gauntlet: Gauntlet) -> Result<()
         Some(AccessMode::ReadOnly),
     );
     gauntlet
-        .runner()
-        .sh_ref("echo x > /work/data.txt")
+        .run_sh("echo x > /work/data.txt")
         .err()
         .stderr(|e| e.matches("(?i)read-only"));
     gauntlet
-        .runner()
-        .sh_ref("cat /work/data.txt")
+        .run_sh("cat /work/data.txt")
         .ok()
         .stdout(|o| o.contains("immutable"));
     Ok(())
@@ -562,11 +561,8 @@ fn test_file_bind_read_only_rejects_truncate_chmod(#[case] gauntlet: Gauntlet) -
         "immutable\n",
         Some(AccessMode::ReadOnly),
     );
-    gauntlet
-        .runner()
-        .sh_ref("truncate -s 1 /work/data.txt")
-        .exit(1);
-    gauntlet.runner().sh_ref("chmod 777 /work/data.txt").exit(1);
+    gauntlet.run_sh("truncate -s 1 /work/data.txt").exit(1);
+    gauntlet.run_sh("chmod 777 /work/data.txt").exit(1);
     Ok(())
 }
 
@@ -578,12 +574,12 @@ fn test_file_bind_rw_write_modifies_backing(#[case] gauntlet: Gauntlet) -> Resul
         .create_mnt_pt_dir("/work", "vfile")
         .join("data.txt");
     write(&file, "before").expect("write backing");
-    let gauntlet = gauntlet.with_mounts(vec![Mount::Bind {
+    let gauntlet = gauntlet.with_mount(Mount::Bind {
         mount_point: PathBuf::from("/work/data.txt"),
         host: file.clone(),
         mode: None,
-    }]);
-    gauntlet.runner().sh_ref("echo after > /work/data.txt").ok();
+    });
+    gauntlet.run_sh("echo after > /work/data.txt").ok();
     assert_eq!(
         read_to_string(&file)?,
         "after\n",
@@ -596,7 +592,7 @@ fn test_file_bind_rw_write_modifies_backing(#[case] gauntlet: Gauntlet) -> Resul
 #[apply(gauntlet_test)]
 fn test_file_bind_subpath_entdir(#[case] gauntlet: Gauntlet) -> Result<()> {
     let gauntlet = file_bind_gauntlet(&gauntlet, "/work/data.txt", "x", None);
-    gauntlet.runner().sh_ref("cat /work/data.txt/child").exit(1);
+    gauntlet.run_sh("cat /work/data.txt/child").exit(1);
     Ok(())
 }
 
@@ -608,15 +604,14 @@ fn test_file_bind_deep_virtual_parents(#[case] gauntlet: Gauntlet) -> Result<()>
         .create_mnt_pt_dir("/work", "vfile")
         .join("c.txt");
     write(&file, "deep\n").expect("write backing");
-    let gauntlet = gauntlet.with_mounts(vec![Mount::Bind {
+    let gauntlet = gauntlet.with_mount(Mount::Bind {
         mount_point: PathBuf::from("/a/b/c.txt"),
         host: file,
         mode: None,
-    }]);
-    gauntlet.runner().sh_ref("ls /a/b").ok();
+    });
+    gauntlet.run_sh("ls /a/b").ok();
     gauntlet
-        .runner()
-        .sh_ref("cat /a/b/c.txt")
+        .run_sh("cat /a/b/c.txt")
         .ok()
         .stdout(|o| o.contains("deep"));
     Ok(())
@@ -627,8 +622,7 @@ fn test_file_bind_deep_virtual_parents(#[case] gauntlet: Gauntlet) -> Result<()>
 fn test_file_bind_appears_in_parent_ls(#[case] gauntlet: Gauntlet) -> Result<()> {
     let gauntlet = file_bind_gauntlet(&gauntlet, "/work/data.txt", "x", None);
     gauntlet
-        .runner()
-        .sh_ref("ls /work")
+        .run_sh("ls /work")
         .ok()
         .stdout(|o| o.contains("data.txt"));
     Ok(())
@@ -643,17 +637,17 @@ fn test_file_bind_unlink_is_ebusy(#[case] gauntlet: Gauntlet) -> Result<()> {
         .create_mnt_pt_dir("/work", "vfile")
         .join("data.txt");
     write(&file, "x").expect("write backing");
-    let gauntlet = gauntlet.with_mounts(vec![Mount::Bind {
+    let gauntlet = gauntlet.with_mount(Mount::Bind {
         mount_point: PathBuf::from("/work/data.txt"),
         host: file.clone(),
         mode: None,
-    }]);
-    gauntlet.runner().sh_ref("rm /work/data.txt").exit(1);
+    });
+    gauntlet.run_sh("rm /work/data.txt").exit(1);
     assert!(
         file.exists(),
         "the mount-point backing must survive an attempted unlink"
     );
-    gauntlet.runner().sh_ref("test -e /work/data.txt").ok();
+    gauntlet.run_sh("test -e /work/data.txt").ok();
     Ok(())
 }
 
@@ -669,23 +663,19 @@ fn test_file_bind_inside_overlay(#[case] gauntlet: Gauntlet) -> Result<()> {
         .create_mnt_pt_dir("/work", "vfile")
         .join("config.txt");
     write(&file, "bound-config\n").expect("write backing");
-    // Keep the overlay AND the file bind (with_mounts replaces; append here).
-    let mut mounts = overlay_gauntlet.mounts.clone();
-    mounts.push(Mount::Bind {
+    // Keep the overlay AND the file bind (with_mount appends).
+    let gauntlet = overlay_gauntlet.with_mount(Mount::Bind {
         mount_point: PathBuf::from("/work/config.txt"),
         host: file,
         mode: Some(AccessMode::ReadOnly),
     });
-    let gauntlet = gauntlet.with_mounts(mounts);
     gauntlet
-        .runner()
-        .sh_ref("cat /work/config.txt")
+        .run_sh("cat /work/config.txt")
         .ok()
         .stdout(|o| o.contains("bound-config"));
     // The overlay beneath still works.
     gauntlet
-        .runner()
-        .sh_ref("cat /work/lower.txt")
+        .run_sh("cat /work/lower.txt")
         .ok()
         .stdout(|o| o.contains("lower"));
     Ok(())
@@ -733,21 +723,39 @@ fn test_mount_root_ro_file_bind_and_shadowed_mounts(#[case] gauntlet: Gauntlet) 
 
     let unm_parent_mode_before = fs::symlink_metadata(&unmounted_host_parent)?.mode() & 0o777;
 
-    let mut mounts = gauntlet.mounts.clone();
-    mounts.push(mirage::Mount::Overlay {
-        mount_point: std::path::PathBuf::from("/ro_ovl_s13"),
-        layers: vec![mirage::tracer::vfs::OverlayLayer::Lower { path: ro_lo }],
-    });
-    mounts.push(mirage::Mount::Bind {
-        mount_point: std::path::PathBuf::from("/fb_s13"),
-        host: fb_parent_host,
-        mode: Some(AccessMode::ReadWrite),
-    });
-    mounts.push(mirage::Mount::Bind {
-        mount_point: std::path::PathBuf::from("/fb_s13/bound.txt"),
-        host: fb_file_host.clone(),
-        mode: Some(AccessMode::ReadWrite),
-    });
+    let mut mounts = vec![
+        mirage::Mount::Overlay {
+            mount_point: std::path::PathBuf::from("/ro_ovl_s13"),
+            layers: vec![mirage::tracer::vfs::OverlayLayer::Lower { path: ro_lo }],
+        },
+        mirage::Mount::Bind {
+            mount_point: std::path::PathBuf::from("/fb_s13"),
+            host: fb_parent_host,
+            mode: Some(AccessMode::ReadWrite),
+        },
+        mirage::Mount::Bind {
+            mount_point: std::path::PathBuf::from("/fb_s13/bound.txt"),
+            host: fb_file_host.clone(),
+            mode: Some(AccessMode::ReadWrite),
+        },
+        // Older mount at /shad_s13/old_sub shadowed by newer mount at /shad_s13.
+        mirage::Mount::Bind {
+            mount_point: std::path::PathBuf::from("/shad_s13/old_sub"),
+            host: shad_old,
+            mode: Some(AccessMode::ReadWrite),
+        },
+        mirage::Mount::Bind {
+            mount_point: std::path::PathBuf::from("/shad_s13"),
+            host: shad_new,
+            mode: Some(AccessMode::ReadWrite),
+        },
+        // Unmounted virtual ancestor /unm_s13/child.
+        mirage::Mount::Bind {
+            mount_point: std::path::PathBuf::from("/unm_s13/child"),
+            host: unmounted_host_child,
+            mode: Some(AccessMode::ReadWrite),
+        },
+    ];
     if allow_fifo {
         mounts.push(mirage::Mount::Bind {
             mount_point: std::path::PathBuf::from("/fb_s13/bound.fifo"),
@@ -755,26 +763,9 @@ fn test_mount_root_ro_file_bind_and_shadowed_mounts(#[case] gauntlet: Gauntlet) 
             mode: Some(AccessMode::ReadWrite),
         });
     }
-    // Older mount at /shad_s13/old_sub shadowed by newer mount at /shad_s13.
-    mounts.push(mirage::Mount::Bind {
-        mount_point: std::path::PathBuf::from("/shad_s13/old_sub"),
-        host: shad_old,
-        mode: Some(AccessMode::ReadWrite),
-    });
-    mounts.push(mirage::Mount::Bind {
-        mount_point: std::path::PathBuf::from("/shad_s13"),
-        host: shad_new,
-        mode: Some(AccessMode::ReadWrite),
-    });
-    // Unmounted virtual ancestor /unm_s13/child.
-    mounts.push(mirage::Mount::Bind {
-        mount_point: std::path::PathBuf::from("/unm_s13/child"),
-        host: unmounted_host_child,
-        mode: Some(AccessMode::ReadWrite),
-    });
-    let gauntlet = gauntlet.with_mounts(mounts);
+    let gauntlet = gauntlet.with_extra_mounts(mounts);
 
-    let mirage = case_mirage(&gauntlet);
+    let mirage = gauntlet.mirage();
     let probe =
         register_guest_entrypoint!(&mirage, |allow_fifo: bool| -> GuestResult<(), String> {
             let mut failures = Vec::new();
@@ -942,17 +933,16 @@ fn test_vfs_cache_coherency_epoch_zero_negative_and_suppressed_ops(
     fs::write(lo.join("ren_src.txt"), "moved_data")?;
     fs::create_dir_all(lo.join("empty_rm"))?;
 
-    let mut mounts = gauntlet.mounts.clone();
-    mounts.push(mirage::Mount::Overlay {
+    let mounts = vec![mirage::Mount::Overlay {
         mount_point: std::path::PathBuf::from("/ovl_s17"),
         layers: vec![
             mirage::tracer::vfs::OverlayLayer::Lower { path: lo },
             mirage::tracer::vfs::OverlayLayer::Upper { path: up },
         ],
-    });
-    let gauntlet = gauntlet.with_mounts(mounts);
+    }];
+    let gauntlet = gauntlet.with_extra_mounts(mounts);
 
-    let mirage = case_mirage(&gauntlet);
+    let mirage = gauntlet.mirage();
     let probe = register_guest_entrypoint!(&mirage, |_unused: ()| -> GuestResult<(), String> {
         let mut failures: Vec<String> = Vec::new();
 
@@ -1339,7 +1329,7 @@ fn test_empty_mount_pure_virtual_truth_table() -> Result<()> {
         })
         .workdir("/empty/sub_missing")
         .mkdir(true)
-        .output_ref("/bin/true", Vec::<&str>::new())
+        .output("/bin/true", Vec::<&str>::new())
         .expect_err("mkdir under /empty must fail");
     let io_err = err
         .chain()
@@ -1696,7 +1686,7 @@ fn test_absent_mount_truth_table_and_root_detachment() -> Result<()> {
             mount_point: std::path::PathBuf::from("/absent"),
         })
         .workdir("/absent")
-        .output_ref("/bin/true", Vec::<&str>::new())
+        .output("/bin/true", Vec::<&str>::new())
         .expect_err("workdir /absent must fail");
     let io_err = err
         .chain()
@@ -2022,7 +2012,7 @@ fn test_shadow_mount_truth_table() -> Result<()> {
         })
         .workdir("/parent/real_dir")
         .mkdir(true)
-        .output_ref("/bin/true", Vec::<&str>::new())?;
+        .output("/bin/true", Vec::<&str>::new())?;
     assert!(status.status.success());
     assert!(slot_dir.is_dir());
 
@@ -2035,7 +2025,7 @@ fn test_shadow_mount_truth_table() -> Result<()> {
         })
         .workdir("/parent/ro_absent")
         .mkdir(true)
-        .output_ref("/bin/true", Vec::<&str>::new())
+        .output("/bin/true", Vec::<&str>::new())
         .expect_err("mkdir on :ro,shadow must fail");
     let io_err = err
         .chain()
@@ -2217,7 +2207,7 @@ fn test_rootfs_macro_cli_and_library_e2e() -> Result<()> {
     );
 
     // 5. Library `Mirage::new().rootfs(...)`: default workdir=/, clear_env=true, ephemeral /tmp.
-    let lib_out = mirage::Mirage::new().rootfs(&alpine_path).output_ref(
+    let lib_out = mirage::Mirage::new().rootfs(&alpine_path).output(
         "/bin/sh",
         [
             "-c",
@@ -2257,7 +2247,7 @@ fn test_rootfs_macro_cli_and_library_e2e() -> Result<()> {
                 },
             ],
         })
-        .output_ref("/bin/sh", ["-c", "printf 'lib_ovl' > /etc/lib_rootfs_ovl"])?;
+        .output("/bin/sh", ["-c", "printf 'lib_ovl' > /etc/lib_rootfs_ovl"])?;
     assert!(
         lib_ovl_out.status.success(),
         "lib rootfs_mount overlay failed: stderr={}",
@@ -2346,7 +2336,7 @@ fn test_scratch_mount_e2e() -> Result<()> {
         .mount(mirage::Mount::Scratch {
             mount_point: underlying.clone(),
         })
-        .output_ref(
+        .output(
             "/bin/sh",
             [
                 "-c",
@@ -2363,7 +2353,7 @@ fn test_scratch_mount_e2e() -> Result<()> {
         .mount(mirage::Mount::Scratch {
             mount_point: underlying.clone(),
         })
-        .output_ref("/bin/sh", ["-c", &format!("test ! -e '{u}/lib.txt'")])?;
+        .output("/bin/sh", ["-c", &format!("test ! -e '{u}/lib.txt'")])?;
     assert!(lib2.status.success());
 
     Ok(())

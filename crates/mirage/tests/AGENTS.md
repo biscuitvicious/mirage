@@ -8,7 +8,7 @@ All E2E integration tests compile into a single Cargo integration test binary (`
 
 | File | Focus |
 |------|-------|
-| `e2e.rs` | Crate root: `define_gauntlet_env!()`, `define_gauntlet_test_template!()`, `define_alpine_test_template!()`, and shared helpers (`case_mirage`, `block_on`, `get_host_uname`, `guest_kernel_release`, `guest_supports_close_range`, `guest_supports_openat2`, `find_unused_fd`, `is_perm_denied`, `host_allows_*`) |
+| `e2e.rs` | Crate root: `define_gauntlet_env!()`, `define_gauntlet_test_template!()`, `define_alpine_test_template!()`, and shared helpers (`block_on`, `get_host_uname`, `guest_kernel_release`, `guest_supports_close_range`, `guest_supports_openat2`, `find_unused_fd`, `is_perm_denied`, `host_allows_*`) |
 | `e2e/bench.rs` | Benchmark tests (ignored by default): `io_loop` / `mixed` / `tar_stress` workloads on blocking and async `run_async` pump paths (`bench::`) |
 | `e2e/bootstrap.rs` | Bootstrap hygiene (root-jail exec, inherited-fd, large payload), shell/execve/shebang parsing, non-UTF-8 args/env, `--clear-env`, scratch dynamic growth |
 | `e2e/fds_and_ipc.rs` | `close_range`, `dup2`/`dup3`, synthetic FDs, lower FD CoW protection, `AF_UNIX` bind/connect/dgram/`SCM_RIGHTS`, inotify/fanotify watchers |
@@ -34,10 +34,9 @@ fn test_cow_workflow(#[case] gauntlet: Gauntlet) -> Result<()> {
         write(overlay.lower("read_only.txt"), "I am immutable")?;
         Ok(())
     });
-    let runner = gauntlet.runner();
-    let work = runner.overlay("/work");
+    let work = gauntlet.overlay("/work");
 
-    runner.sh("echo modified > /work/read_only.txt").ok();
+    gauntlet.run_sh("echo modified > /work/read_only.txt").ok();
     assert!(work.upper("read_only.txt").exists());
 }
 ```
@@ -77,7 +76,7 @@ is never used as a probe.
 ## Post-Execution Inspection
 
 ```rust
-let report = runner.sh("cmd").ok();
+let report = gauntlet.run_sh("cmd").ok();
 report.stdout(|o| o.contains("expected"));
 report.stderr(|e| e.contains("error"));
 report.contains("text in either stream");
@@ -125,4 +124,4 @@ cargo test --workspace --test e2e -- bench:: --ignored
 
 - Use `#[track_caller]` on validation methods so panics point to test line, not harness internals.
 - `Command` is `#[must_use]` — execution only in `.ok()` / `.err()` / `.exit(n)`.
-- Use `runner.overlay("/work")` for post-test filesystem assertions.
+- Use `gauntlet.overlay("/work")` for post-test filesystem assertions.

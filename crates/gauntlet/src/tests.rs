@@ -585,3 +585,153 @@ fn test_clean_old_temp_dirs_respects_live_pid_and_reaps_stale_dirs() {
     );
     assert!(fresh.exists(), "fresh dir must be preserved");
 }
+
+#[test]
+fn test_guest_error_coercion_preserves_context() {
+    let buffer = SharedBuffer::new();
+    let sink = buffer.clone();
+    let preserved_path: Cell<Option<PathBuf>> = Cell::new(None);
+
+    let test_fn = || -> Result<()> {
+        let tmp = GauntletTemp::new(&create_test_env()).unwrap();
+        tmp.set_report_sink(Box::new(sink));
+        tmp.store_last_report(create_test_report(CommandStatus::Exit(0)));
+        preserved_path.set(Some(tmp.inner.tmp_dir.path().to_path_buf()));
+
+        let err: mirage::GuestError<String> =
+            mirage::GuestError::Message("simulated guest error".into());
+        Err(err)?;
+
+        Ok(())
+    };
+
+    let res = test_fn();
+    assert!(res.is_err());
+
+    let output = buffer.take_output();
+    assert!(
+        output.contains("--- Last command output ---"),
+        "GuestError coercion must preserve report output, got: {output}"
+    );
+    let path = preserved_path.take().unwrap();
+    assert!(
+        path.exists(),
+        "GuestError coercion must preserve temp dir: {}",
+        path.display()
+    );
+}
+
+#[test]
+fn test_gauntlet_with_mount_appends_and_replace_mounts_replaces() {
+    let env: &'static GauntletEnv = Box::leak(Box::new(create_test_env()));
+    let g = Gauntlet::bare(env)
+        .with_mount(Mount::Empty {
+            mount_point: PathBuf::from("/a"),
+        })
+        .with_mount(Mount::Empty {
+            mount_point: PathBuf::from("/b"),
+        })
+        .with_extra_mounts([Mount::Empty {
+            mount_point: PathBuf::from("/c"),
+        }]);
+    let pts: Vec<_> = g
+        .mounts
+        .iter()
+        .map(|m| m.mount_point().to_path_buf())
+        .collect();
+    assert_eq!(
+        pts,
+        vec![
+            PathBuf::from("/a"),
+            PathBuf::from("/b"),
+            PathBuf::from("/c")
+        ]
+    );
+
+    let replaced = g.replace_mounts(vec![Mount::Empty {
+        mount_point: PathBuf::from("/only"),
+    }]);
+    assert_eq!(replaced.mounts.len(), 1);
+    assert_eq!(replaced.mounts[0].mount_point(), Path::new("/only"));
+}
+
+#[test]
+fn test_gauntlet_unified_knobs_propagate_to_command_and_mirage() {
+    let env: &'static GauntletEnv = Box::leak(Box::new(create_test_env()));
+    let root = env.tmp_dir.join("rootfs-unit");
+    std::fs::create_dir_all(&root).unwrap();
+
+    let g = Gauntlet::bare(env)
+        .with_rootfs(&root)
+        .with_mkdir(true)
+        .with_uid(1000)
+        .with_gid(2000)
+        .with_hostname("vhost")
+        .with_domainname(String::from("vdom"))
+        .with_workdir("/work")
+        .with_env("FOO", String::from("bar"))
+        .with_inherit_fd(3)
+        .with_timeout(42)
+        .with_mount(Mount::Empty {
+            mount_point: PathBuf::from("/e"),
+        });
+
+    let cmd = g.run_cmd("/bin/true");
+    assert_eq!(cmd.resolve_timeout(), Duration::from_secs(42));
+    let args: Vec<String> = cmd
+        .build_args()
+        .into_iter()
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
+    assert!(
+        args.windows(2)
+            .any(|w| w[0] == "--rootfs" && w[1] == root.to_string_lossy())
+    );
+    assert!(args.iter().any(|a| a == "--mkdir"));
+    assert!(args.windows(2).any(|w| w == ["--uid", "1000"]));
+    assert!(args.windows(2).any(|w| w == ["--gid", "2000"]));
+    assert!(args.windows(2).any(|w| w == ["--hostname", "vhost"]));
+    assert!(args.windows(2).any(|w| w == ["--domainname", "vdom"]));
+    assert!(args.windows(2).any(|w| w == ["-w", "/work"]));
+
+    // Also verify overlay rootfs arg formatting.
+    let ovl_root = Mount::Overlay {
+        mount_point: PathBuf::from("/"),
+        layers: vec![OverlayLayer::Lower { path: root.clone() }],
+    };
+    let ovl_args: Vec<String> = g
+        .with_rootfs_mount(ovl_root)
+        .run_cmd("/bin/true")
+        .build_args()
+        .into_iter()
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
+    let expected_ovl = format!("{}:lo", root.to_string_lossy());
+    assert!(
+        ovl_args
+            .windows(2)
+            .any(|w| w[0] == "--rootfs" && w[1] == expected_ovl),
+        "unexpected args: {ovl_args:?}"
+    );
+
+    // Smoke-check mirage() compiles and consumes all unified knobs cleanly.
+    let _m = g.mirage();
+}
+
+#[test]
+#[should_panic(expected = "Command::pipe() requires the library backend")]
+fn test_command_pipe_requires_library_backend() {
+    let env: &'static GauntletEnv = Box::leak(Box::new(create_test_env()));
+    let g = Gauntlet::bare(env).via_binary();
+    let _ = g.run_cmd("/bin/true").pipe(g.run_cmd("/bin/true"));
+}
+
+#[test]
+#[should_panic(expected = "Command::start_many() requires the library backend")]
+fn test_command_start_many_requires_library_backend() {
+    let env: &'static GauntletEnv = Box::leak(Box::new(create_test_env()));
+    let g = Gauntlet::bare(env).via_binary();
+    let _ = g
+        .run_cmd("/bin/true")
+        .start_many(vec![g.run_cmd("/bin/true")]);
+}

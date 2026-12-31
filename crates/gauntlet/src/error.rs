@@ -47,6 +47,7 @@ impl From<io::Error> for TestError {
 /// `TestError` like any other error, so `?` works at the test call site.
 impl<E: std::fmt::Debug + Send + Sync + 'static> From<mirage::GuestError<E>> for TestError {
     fn from(err: mirage::GuestError<E>) -> Self {
+        mark_current_temp_failed();
         TestError(anyhow::Error::new(err))
     }
 }

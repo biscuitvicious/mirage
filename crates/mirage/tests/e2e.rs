@@ -8,15 +8,6 @@ define_gauntlet_env!();
 define_gauntlet_test_template!();
 define_alpine_test_template!();
 
-/// Build a `Mirage` from the gauntlet case's mounts + seccomp, for the
-/// in-process closure API.
-pub(crate) fn case_mirage(gauntlet: &Gauntlet) -> mirage::Mirage {
-    mirage::Mirage::new()
-        .mounts(gauntlet.mounts.clone())
-        .seccomp(gauntlet.seccomp)
-        .clear_env(gauntlet.clear_env)
-}
-
 /// Minimal `block_on` for the async API tests: the hypervisor future blocks
 /// its driving thread internally, so a single poll completes it.
 pub(crate) fn block_on<F: std::future::Future>(f: F) -> F::Output {

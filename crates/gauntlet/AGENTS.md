@@ -6,11 +6,10 @@
 
 | Type | File | Role |
 |------|------|------|
-| `Gauntlet` | `lib.rs` | Test config: mounts, env vars, workdir. Immutable builder (`&self` methods). |
-| `Runner` | `lib.rs` | Execution phase: creates `Command`s. Holds cloned `Arc<GauntletTemp>`. |
+| `Gauntlet` | `lib.rs` | Unified test blueprint & execution entry point (absorbed `Runner`): mounts, `rootfs`, env vars, workdir, `mkdir`, `uid`/`gid`, `hostname`/`domainname`, `inherit_fds`, `timeout`, `execution`, `seccomp`, `clear_env`. Immutable builder (`&self` methods). `with_mount`/`with_extra_mounts` append; `replace_mounts` explicitly replaces; `mirage()` builds a `mirage::Mirage` carrying every configured knob. |
 | `GauntletEnv` | `lib.rs` | Shared environment: base dir, tmp dir, mirage binary path, Scout, Alpine rootfs. `LazyLock` static. |
 | `GauntletTemp` | `lib.rs` | Temp directory management. Thread-safe via `AtomicBool`/`Mutex`. |
-| `Command` | `command.rs` | Command builder. `#[must_use]` terminators: `.ok()` / `.err()` / `.exit(n)` (report-based) and the **embedder terminators** `.start()` / `.output()` (library backend only, return a live `mirage::Child` / captured `mirage::Output`), plus `.pipe(other)` (compose two commands into a `mirage::Pipeline`) and `.start_many(others)` (multiplex several commands onto one `mirage` hypervisor loop). Embedder stdio mirroring `Mirage`: `.stdin/.stdout/.stderr(Stdio)`, `.quiet()`, `.stdin_fd/.stdout_fd/.stderr_fd(fd)` — applied in `build_mirage()` (defaults: `Inherit` stdin, `Piped` stdout/stderr). Identity/UTS and env knobs mirror `Mirage` too: `.uid(u32)`/`.gid(u32)`, `.hostname(OsString)`/`.domainname(OsString)` (with `_ref` conveniences), and `.clear_env(bool)` (Alpine rootfs builders default to `true`), emitted as `--uid`/`--gid`/`--hostname`/`--domainname`/`--clear-env` by `build_args()` and applied in both `build_mirage()` and the inline library path. |
+| `Command` | `command.rs` | Command builder. `#[must_use]` terminators: `.ok()` / `.err()` / `.exit(n)` (report-based) and the **embedder terminators** `.start()` / `.output()` (library backend only, return a live `mirage::Child` / captured `mirage::Output`), plus `.pipe(other)` (compose two commands into a `mirage::Pipeline`) and `.start_many(others)` (multiplex several commands onto one `mirage` hypervisor loop). Embedder stdio mirroring `Mirage`: `.stdin/.stdout/.stderr(Stdio)`, `.quiet()`, `.stdin_fd/.stdout_fd/.stderr_fd(fd)` — applied in `build_mirage()` (defaults: `Inherit` stdin, `Piped` stdout/stderr). Identity/UTS and env knobs mirror `Mirage` too: `.uid(u32)`/`.gid(u32)`, `.hostname(impl Into<OsString>)`/`.domainname(impl Into<OsString>)`, and `.clear_env(bool)` (Alpine rootfs builders default to `true`), emitted as `--uid`/`--gid`/`--hostname`/`--domainname`/`--clear-env` by `build_args()` and applied in both `build_mirage()` and the inline library path. |
 | `Execution` | `command.rs` | Execution backend: `Binary` (spawn `mirage` CLI) or `Library` (call `Mirage::run` in-process). Selected via `Gauntlet::via_library()` / `via_binary()`. |
 | `CaptureSession` | `command.rs` | Internally manages stdout/stderr/log setup, background forwarding, timeout-based process termination, and capture completion. |
 | `Report` | `output.rs` | Post-execution: exit code, `Capture`, `Invocation`, merged mounts. |
@@ -29,11 +28,8 @@ let gauntlet = Gauntlet::host_bind(&env)
     .with_basic_tmp_overlay_mount("/work", |inspector| Ok(()))
     .with_workdir("/work");
 
-// Runner owns Arc<GauntletTemp> keeping temp dirs alive
-let runner = gauntlet.runner();
-
-// Command cloned from runner state
-runner.sh("echo hello")
+// Execute commands directly on Gauntlet
+gauntlet.run_sh("echo hello")
     .env("KEY", "val")
     .ok()                     // execute + assert exit 0
     .stdout(|o| o.contains("hello"));
@@ -49,7 +45,7 @@ define_gauntlet_test_template!();
 
 #[apply(gauntlet_test)]
 fn test_something(#[case] gauntlet: Gauntlet) -> Result<()> {
-    gauntlet.runner().sh("cmd").ok();
+    gauntlet.run_sh("cmd").ok();
 }
 ```
 
@@ -61,7 +57,7 @@ The library backend runs `Mirage::run` **in-process** in the test thread — pos
 
 ## IntoArgs
 
-`Command` and `Runner::scout()` accept `impl IntoArgs`:
+`Command` and `Gauntlet::run_scout()` accept `impl IntoArgs`:
 - `["arg1", "arg2"]` — array, one arg per element
 - `"arg1 arg2".args()` — explicit whitespace split (sealed `ArgsExt`)
 - `vec!["a", "b"]` — dynamic args

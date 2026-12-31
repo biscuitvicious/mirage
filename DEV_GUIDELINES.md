@@ -120,7 +120,7 @@ relevant plan's test requirements.
 Immutable builder: `Gauntlet` (config) → `.runner()` → `Runner` (exec). Builder methods take `&self`, return new `Gauntlet`.
 
 - **Config:** `with_basic_tmp_overlay_mount`, `with_bind_mount`, `bpf_off`
-- **Exec:** `runner.sh("cmd")`, `runner.cmd("/bin/ls")`, `runner.scout(args)`
+- **Exec:** `gauntlet.run_sh("cmd")`, `gauntlet.run_cmd("/bin/ls")`, `gauntlet.run_scout(args)`
 - **Inspect:** `overlay()`, `lower()`, `upper()`, `bind()`, `root()`
 - **Validate:** `Command` is `#[must_use]`. Chain `.ok()` / `.err()` / `.exit(n)`. No `.run()` escape hatch.
 

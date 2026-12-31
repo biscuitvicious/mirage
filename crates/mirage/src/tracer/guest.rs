@@ -365,7 +365,7 @@ pub(crate) fn decode_envelope<R: GuestSerialize, E: GuestSerialize>(
 ///     }
 /// }
 /// // call site:
-/// let doubled = double(case_mirage(&gauntlet), 21)?;
+/// let doubled = double(gauntlet.mirage(), 21)?;
 /// Registers an **in-guest entrypoint** on a [`Mirage`](crate::Mirage)
 /// instance. Three forms:
 ///

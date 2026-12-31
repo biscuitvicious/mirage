@@ -5,7 +5,7 @@ use std::{
     os::unix::fs::symlink,
 };
 
-use crate::{GAUNTLET_ENV, case_mirage, gauntlet_test, guest_supports_openat2};
+use crate::{GAUNTLET_ENV, gauntlet_test, guest_supports_openat2};
 use anyhow::anyhow;
 use gauntlet::{Result, *};
 use mirage::{AccessMode, GuestResult, register_guest_entrypoint};
@@ -19,17 +19,18 @@ fn test_symlink_traversal(#[case] gauntlet: Gauntlet) -> Result<()> {
 
         Ok(())
     });
-    let runner = gauntlet.runner();
 
     // Create a relative symlink in the guest pointing to another guest path
-    runner.sh_ref("ln -s read_only.txt /work/link_to_file").ok();
-
-    // Verify shell can resolve and read through the link
-    runner
-        .sh_ref("cat /work/link_to_file | grep 'immutable'")
+    gauntlet
+        .run_sh("ln -s read_only.txt /work/link_to_file")
         .ok();
 
-    let host_link = runner.upper("/work", "link_to_file");
+    // Verify shell can resolve and read through the link
+    gauntlet
+        .run_sh("cat /work/link_to_file | grep 'immutable'")
+        .ok();
+
+    let host_link = gauntlet.upper("/work", "link_to_file");
     assert!(host_link.is_symlink());
 
     Ok(())
@@ -38,8 +39,7 @@ fn test_symlink_traversal(#[case] gauntlet: Gauntlet) -> Result<()> {
 #[apply(gauntlet_test)]
 fn test_complex_symlink_chain(#[case] gauntlet: Gauntlet) -> Result<()> {
     // /etc/os-release doesn't exist on Android hosts — skip gracefully
-    let runner = gauntlet.runner();
-    if !runner.root().join("etc/os-release").exists() {
+    if !gauntlet.root().join("etc/os-release").exists() {
         return Ok(());
     }
     fn read_os_name(path: &str) -> Result<String> {
@@ -63,13 +63,12 @@ fn test_complex_symlink_chain(#[case] gauntlet: Gauntlet) -> Result<()> {
 
         Ok(())
     });
-    let runner = gauntlet.runner();
 
-    let expected_os = read_os_name(&runner.root().join("etc/os-release").to_string_lossy())?;
+    let expected_os = read_os_name(&gauntlet.root().join("etc/os-release").to_string_lossy())?;
 
     // Verify mirage can follow the chain
-    runner
-        .sh_ref(format!("grep 'NAME={}' /work/os-link-3", expected_os))
+    gauntlet
+        .run_sh(format!("grep 'NAME={}' /work/os-link-3", expected_os))
         .ok();
 
     Ok(())
@@ -89,8 +88,7 @@ fn test_openat2_copy_up(#[case] gauntlet: Gauntlet) -> Result<()> {
 
             Ok(())
         })
-        .runner()
-        .scout("openat2 /work/openat2_victim.txt 66".args())
+        .run_scout("openat2 /work/openat2_victim.txt 66".args())
         .ok()
         .overlay("/work", |work| {
             let content = read_to_string(work.upper("openat2_victim.txt"))?;
@@ -117,8 +115,7 @@ fn test_readdir_partial_virtualization(#[case] gauntlet: Gauntlet) -> Result<()>
 
             Ok(())
         })
-        .runner()
-        .sh_ref("ls /work/mount1/")
+        .run_sh("ls /work/mount1/")
         .ok()
         .stdout(|o| o.contains_all(&["lower_file.txt", "upper_file.txt"]));
 
@@ -133,8 +130,7 @@ fn test_readdir_transparent_fallback(#[case] gauntlet: Gauntlet) -> Result<()> {
     write(host_path.join("host_file.txt"), "host")?;
 
     gauntlet
-        .runner()
-        .sh_ref(format!("ls {}", host_path.display()))
+        .run_sh(format!("ls {}", host_path.display()))
         .ok()
         .stdout(|o| o.contains("host_file.txt"));
 
@@ -150,8 +146,7 @@ fn test_cwd_priority(#[case] gauntlet: Gauntlet) -> Result<()> {
 
             Ok(())
         })
-        .runner()
-        .sh_ref("cd /work/existing_dir && cat file.txt")
+        .run_sh("cd /work/existing_dir && cat file.txt")
         .ok();
 
     Ok(())
@@ -159,14 +154,12 @@ fn test_cwd_priority(#[case] gauntlet: Gauntlet) -> Result<()> {
 
 #[apply(gauntlet_test)]
 fn test_openat_nonexistent_returns_enoent(#[case] gauntlet: Gauntlet) -> Result<()> {
-    let runner = gauntlet.runner();
-
     // Root read-only detection doesn't work reliably on Android —
     // skip the unlinkat subtest there.
     let is_android = cfg!(target_os = "android");
 
-    runner
-        .scout("openat /nonexistent_file_12345".args())
+    gauntlet
+        .run_scout("openat /nonexistent_file_12345".args())
         .exit(2)
         .stdout(|o| o.contains("ENOENT"));
 
@@ -179,8 +172,8 @@ fn test_openat_nonexistent_returns_enoent(#[case] gauntlet: Gauntlet) -> Result<
     let expected_unlink_exit = if root_is_readonly { 30 } else { 2 };
     let expected_unlink_str = if root_is_readonly { "EROFS" } else { "ENOENT" };
 
-    runner
-        .scout("unlinkat /nonexistent_file_12345".args())
+    gauntlet
+        .run_scout("unlinkat /nonexistent_file_12345".args())
         .exit(expected_unlink_exit)
         .stdout(|o| o.contains(expected_unlink_str));
 
@@ -202,9 +195,8 @@ fn test_readlink_relative_virtualization_leak(#[case] gauntlet: Gauntlet) -> Res
             symlink("../guest_dst/file", host_path.join("link"))?;
             Ok(())
         })
-        .runner()
-        .sh_ref("readlink /guest_src/link")
-        .env_ref("RUST_LOG", "debug")
+        .run_sh("readlink /guest_src/link")
+        .env("RUST_LOG", "debug")
         .ok()
         .capture
         .stdout
@@ -228,8 +220,7 @@ fn test_readlink_relative_call_virtualization(#[case] gauntlet: Gauntlet) -> Res
             symlink("../guest_dst/file", host_path.join("link"))?;
             Ok(())
         })
-        .runner()
-        .sh_ref("cd /guest_src && readlink link")
+        .run_sh("cd /guest_src && readlink link")
         .ok()
         .capture
         .stdout
@@ -256,8 +247,7 @@ fn test_readlink_relative_resolution_works(#[case] gauntlet: Gauntlet) -> Result
             symlink("../guest_dst/file", host_path.join("link"))?;
             Ok(())
         })
-        .runner()
-        .sh_ref("cat /guest_src/link")
+        .run_sh("cat /guest_src/link")
         .ok()
         .capture
         .stdout
@@ -293,12 +283,11 @@ fn test_relative_workdir(#[case] gauntlet: Gauntlet) -> Result<()> {
 
             Ok(())
         })
-        .with_workdir_ref("/work");
-    let runner = gauntlet.runner();
+        .with_workdir("/work");
 
-    runner.sh_ref(RELATIVE_WORKDIR_SCRIPT).ok();
+    gauntlet.run_sh(RELATIVE_WORKDIR_SCRIPT).ok();
 
-    runner.sh_ref(RELATIVE_WORKDIR_VERIFY_SCRIPT).ok();
+    gauntlet.run_sh(RELATIVE_WORKDIR_VERIFY_SCRIPT).ok();
 
     Ok(())
 }
@@ -617,8 +606,7 @@ fn test_non_utf8_path_handling(#[case] gauntlet: Gauntlet) -> Result<()> {
     use std::os::unix::ffi::OsStrExt;
 
     let gauntlet = gauntlet.with_tmp_bind_mount("/work", None, |_| Ok(()));
-    let runner = gauntlet.runner();
-    let work = runner.bind("/work");
+    let work = gauntlet.bind("/work");
 
     // The name we want is valid on unix, invalid UTF-8.
     // E.g. [0x68, 0x65, 0x6c, 0x6c, 0x6f, 0xff] => "hello\xff"
@@ -641,16 +629,16 @@ sys.exit(1)
 "#;
 
     // Check if python3 is available (some environments may not have it)
-    if runner.sh_ref("which python3").execute().status.code() == Some(0) {
-        runner
-            .sh_ref(format!("python3 -c \"{}\"", script))
+    if gauntlet.run_sh("which python3").execute().status.code() == Some(0) {
+        gauntlet
+            .run_sh(format!("python3 -c \"{}\"", script))
             .ok()
             .stdout(|o| o.contains("this file has a non-utf8 name"));
     } else {
         // Fallback check with ls just to ensure the kernel processed the string
         // correctly (ls might output 'hello?_world.txt' or similar due to ?
         // replacement for non-printable chars)
-        runner.sh_ref("ls /work").ok();
+        gauntlet.run_sh("ls /work").ok();
     }
 
     Ok(())
@@ -661,8 +649,7 @@ fn test_non_utf8_readlink(#[case] gauntlet: Gauntlet) -> Result<()> {
     use std::os::unix::ffi::OsStrExt;
 
     let gauntlet = gauntlet.with_tmp_bind_mount("/work", None, |_| Ok(()));
-    let runner = gauntlet.runner();
-    let work = runner.bind("/work");
+    let work = gauntlet.bind("/work");
 
     // The target path contains a non-UTF-8 byte sequence
     let invalid_utf8_bytes = b"hello\xff_world.txt";
@@ -684,9 +671,9 @@ print(f'readlink_failed: {target_bytes}')
 sys.exit(1)
 "#;
 
-    if runner.sh_ref("which python3").execute().status.code() == Some(0) {
-        runner
-            .sh_ref(format!("python3 -c \"{}\"", script))
+    if gauntlet.run_sh("which python3").execute().status.code() == Some(0) {
+        gauntlet
+            .run_sh(format!("python3 -c \"{}\"", script))
             .ok()
             .stdout(|o| o.contains("readlink_success"));
     }
@@ -729,7 +716,7 @@ fn test_dir_lseek_rewinddir_seekdir_telldir(#[case] gauntlet: Gauntlet) -> Resul
         fs::write(host.join("c.txt"), "c")?;
         Ok(())
     });
-    let mirage = case_mirage(&gauntlet);
+    let mirage = gauntlet.mirage();
     let probe = register_guest_entrypoint!(&mirage, |_unused: ()| -> GuestResult<(), String> {
         let read_next_name = |dir: *mut libc::DIR| -> Option<String> {
             let ent = unsafe { libc::readdir(dir) };
@@ -890,7 +877,7 @@ fn test_legacy_getdents_and_utime_family(#[case] gauntlet: Gauntlet) -> Result<(
             Ok(())
         });
 
-    let mirage = case_mirage(&gauntlet);
+    let mirage = gauntlet.mirage();
     let probe = register_guest_entrypoint!(&mirage, |_unused: ()| -> GuestResult<(), String> {
         let last_err = || io::Error::last_os_error().raw_os_error().unwrap_or(0);
         type LegacyDirent = (String, u8, i64);
@@ -1303,7 +1290,7 @@ fn test_getdents_regular_file_enotdir_and_pre_read_lseek(#[case] gauntlet: Gaunt
         fs::write(ovl.lower("other.txt"), "world")?;
         Ok(())
     });
-    let mirage = case_mirage(&gauntlet);
+    let mirage = gauntlet.mirage();
     let probe = register_guest_entrypoint!(&mirage, |_unused: ()| -> GuestResult<(), String> {
         let mut failures = Vec::new();
         let last_err = || io::Error::last_os_error().raw_os_error().unwrap_or(0);
@@ -1397,31 +1384,32 @@ fn test_open_nofollow_opath_accmode3_excl_mkdir_and_virtual_eisdir(
     let ro_tmp = tempfile::tempdir()?;
     fs::write(ro_tmp.path().join("ro.txt"), "ro_content")?;
 
-    let mut mounts = gauntlet.mounts.clone();
-    mounts.push(mirage::Mount::Overlay {
-        mount_point: std::path::PathBuf::from("/work_s6"),
-        layers: vec![
-            mirage::tracer::vfs::OverlayLayer::Lower {
-                path: ovl_lower.clone(),
-            },
-            mirage::tracer::vfs::OverlayLayer::Upper {
-                path: ovl_upper.clone(),
-            },
-        ],
-    });
-    mounts.push(mirage::Mount::Bind {
-        mount_point: std::path::PathBuf::from("/ro_s6"),
-        host: ro_tmp.path().to_path_buf(),
-        mode: Some(AccessMode::ReadOnly),
-    });
-    mounts.push(mirage::Mount::Bind {
-        mount_point: std::path::PathBuf::from("/virt_s6/sub"),
-        host: ro_tmp.path().to_path_buf(),
-        mode: Some(AccessMode::ReadOnly),
-    });
-    let gauntlet = gauntlet.with_mounts(mounts);
+    let mounts = vec![
+        mirage::Mount::Overlay {
+            mount_point: std::path::PathBuf::from("/work_s6"),
+            layers: vec![
+                mirage::tracer::vfs::OverlayLayer::Lower {
+                    path: ovl_lower.clone(),
+                },
+                mirage::tracer::vfs::OverlayLayer::Upper {
+                    path: ovl_upper.clone(),
+                },
+            ],
+        },
+        mirage::Mount::Bind {
+            mount_point: std::path::PathBuf::from("/ro_s6"),
+            host: ro_tmp.path().to_path_buf(),
+            mode: Some(AccessMode::ReadOnly),
+        },
+        mirage::Mount::Bind {
+            mount_point: std::path::PathBuf::from("/virt_s6/sub"),
+            host: ro_tmp.path().to_path_buf(),
+            mode: Some(AccessMode::ReadOnly),
+        },
+    ];
+    let gauntlet = gauntlet.with_extra_mounts(mounts);
 
-    let mirage = case_mirage(&gauntlet);
+    let mirage = gauntlet.mirage();
     let probe = register_guest_entrypoint!(&mirage, |_unused: ()| -> GuestResult<(), String> {
         let last_err = || io::Error::last_os_error().raw_os_error().unwrap_or(0);
         let mut failures = Vec::new();
@@ -1620,26 +1608,27 @@ fn test_o_tmpfile_and_at_empty_path_across_stat_chown_link_exec(
     let ro_tmp = tempfile::tempdir()?;
     fs::write(ro_tmp.path().join("ro.txt"), "ro")?;
 
-    let mut mounts = gauntlet.mounts.clone();
-    mounts.push(mirage::Mount::Overlay {
-        mount_point: std::path::PathBuf::from("/work_ep"),
-        layers: vec![
-            mirage::tracer::vfs::OverlayLayer::Lower {
-                path: ovl_lower.clone(),
-            },
-            mirage::tracer::vfs::OverlayLayer::Upper {
-                path: ovl_upper.clone(),
-            },
-        ],
-    });
-    mounts.push(mirage::Mount::Bind {
-        mount_point: std::path::PathBuf::from("/virt_ep/ro"),
-        host: ro_tmp.path().to_path_buf(),
-        mode: Some(AccessMode::ReadOnly),
-    });
-    let gauntlet = gauntlet.with_mounts(mounts);
+    let mounts = vec![
+        mirage::Mount::Overlay {
+            mount_point: std::path::PathBuf::from("/work_ep"),
+            layers: vec![
+                mirage::tracer::vfs::OverlayLayer::Lower {
+                    path: ovl_lower.clone(),
+                },
+                mirage::tracer::vfs::OverlayLayer::Upper {
+                    path: ovl_upper.clone(),
+                },
+            ],
+        },
+        mirage::Mount::Bind {
+            mount_point: std::path::PathBuf::from("/virt_ep/ro"),
+            host: ro_tmp.path().to_path_buf(),
+            mode: Some(AccessMode::ReadOnly),
+        },
+    ];
+    let gauntlet = gauntlet.with_extra_mounts(mounts);
 
-    let mirage = case_mirage(&gauntlet);
+    let mirage = gauntlet.mirage();
     let probe = register_guest_entrypoint!(&mirage, |_unused: ()| -> GuestResult<(), String> {
         let last_err = || io::Error::last_os_error().raw_os_error().unwrap_or(0);
         let mut failures = Vec::new();
@@ -1900,31 +1889,32 @@ fn test_openat2_resolve_flags_semantics(#[case] gauntlet: Gauntlet) -> Result<()
     let outside_tmp = tempfile::tempdir()?;
     fs::write(outside_tmp.path().join("secret.txt"), "secret")?;
 
-    let mut mounts = gauntlet.mounts.clone();
-    mounts.push(mirage::Mount::Overlay {
-        mount_point: std::path::PathBuf::from("/work_o2"),
-        layers: vec![
-            mirage::tracer::vfs::OverlayLayer::Lower {
-                path: ovl_lower.clone(),
-            },
-            mirage::tracer::vfs::OverlayLayer::Upper {
-                path: ovl_upper.clone(),
-            },
-        ],
-    });
-    mounts.push(mirage::Mount::Bind {
-        mount_point: std::path::PathBuf::from("/work_o2/nested"),
-        host: nested_tmp.path().to_path_buf(),
-        mode: Some(AccessMode::ReadOnly),
-    });
-    mounts.push(mirage::Mount::Bind {
-        mount_point: std::path::PathBuf::from("/outside_o2"),
-        host: outside_tmp.path().to_path_buf(),
-        mode: Some(AccessMode::ReadOnly),
-    });
-    let gauntlet = gauntlet.with_mounts(mounts);
+    let mounts = vec![
+        mirage::Mount::Overlay {
+            mount_point: std::path::PathBuf::from("/work_o2"),
+            layers: vec![
+                mirage::tracer::vfs::OverlayLayer::Lower {
+                    path: ovl_lower.clone(),
+                },
+                mirage::tracer::vfs::OverlayLayer::Upper {
+                    path: ovl_upper.clone(),
+                },
+            ],
+        },
+        mirage::Mount::Bind {
+            mount_point: std::path::PathBuf::from("/work_o2/nested"),
+            host: nested_tmp.path().to_path_buf(),
+            mode: Some(AccessMode::ReadOnly),
+        },
+        mirage::Mount::Bind {
+            mount_point: std::path::PathBuf::from("/outside_o2"),
+            host: outside_tmp.path().to_path_buf(),
+            mode: Some(AccessMode::ReadOnly),
+        },
+    ];
+    let gauntlet = gauntlet.with_extra_mounts(mounts);
 
-    let mirage = case_mirage(&gauntlet);
+    let mirage = gauntlet.mirage();
     let probe = register_guest_entrypoint!(&mirage, |_unused: ()| -> GuestResult<(), String> {
         #[repr(C)]
         struct OpenHow {
@@ -2210,8 +2200,7 @@ fn test_path_trailing_slash_dotdot_empty_and_deep_symlinks(
         )?;
     }
 
-    let mut mounts = gauntlet.mounts.clone();
-    mounts.push(mirage::Mount::Overlay {
+    let mounts = vec![mirage::Mount::Overlay {
         mount_point: std::path::PathBuf::from("/work_s7"),
         layers: vec![
             mirage::tracer::vfs::OverlayLayer::Lower {
@@ -2221,10 +2210,10 @@ fn test_path_trailing_slash_dotdot_empty_and_deep_symlinks(
                 path: ovl_upper.clone(),
             },
         ],
-    });
-    let gauntlet = gauntlet.with_mounts(mounts);
+    }];
+    let gauntlet = gauntlet.with_extra_mounts(mounts);
 
-    let mirage = case_mirage(&gauntlet);
+    let mirage = gauntlet.mirage();
     let probe = register_guest_entrypoint!(&mirage, |_unused: ()| -> GuestResult<(), String> {
         let last_err = || io::Error::last_os_error().raw_os_error().unwrap_or(0);
         let mut failures = Vec::new();
@@ -2493,31 +2482,32 @@ fn test_chdir_getcwd_symlink_and_procfs_magic_links(#[case] gauntlet: Gauntlet) 
         .join("very_long_host_directory_segment_two");
     fs::create_dir_all(&long_host)?;
 
-    let mut mounts = gauntlet.mounts.clone();
-    mounts.push(mirage::Mount::Overlay {
-        mount_point: std::path::PathBuf::from("/work_s7b"),
-        layers: vec![
-            mirage::tracer::vfs::OverlayLayer::Lower {
-                path: ovl_lower.clone(),
-            },
-            mirage::tracer::vfs::OverlayLayer::Upper {
-                path: ovl_upper.clone(),
-            },
-        ],
-    });
-    mounts.push(mirage::Mount::Bind {
-        mount_point: std::path::PathBuf::from("/s7"),
-        host: long_host.clone(),
-        mode: Some(AccessMode::ReadWrite),
-    });
-    mounts.push(mirage::Mount::Bind {
-        mount_point: std::path::PathBuf::from("/virt_s7b/child"),
-        host: long_host.clone(),
-        mode: Some(AccessMode::ReadOnly),
-    });
-    let gauntlet = gauntlet.with_mounts(mounts);
+    let mounts = vec![
+        mirage::Mount::Overlay {
+            mount_point: std::path::PathBuf::from("/work_s7b"),
+            layers: vec![
+                mirage::tracer::vfs::OverlayLayer::Lower {
+                    path: ovl_lower.clone(),
+                },
+                mirage::tracer::vfs::OverlayLayer::Upper {
+                    path: ovl_upper.clone(),
+                },
+            ],
+        },
+        mirage::Mount::Bind {
+            mount_point: std::path::PathBuf::from("/s7"),
+            host: long_host.clone(),
+            mode: Some(AccessMode::ReadWrite),
+        },
+        mirage::Mount::Bind {
+            mount_point: std::path::PathBuf::from("/virt_s7b/child"),
+            host: long_host.clone(),
+            mode: Some(AccessMode::ReadOnly),
+        },
+    ];
+    let gauntlet = gauntlet.with_extra_mounts(mounts);
 
-    let mirage = case_mirage(&gauntlet);
+    let mirage = gauntlet.mirage();
     let probe = register_guest_entrypoint!(&mirage, |_unused: ()| -> GuestResult<(), String> {
         let last_err = || io::Error::last_os_error().raw_os_error().unwrap_or(0);
         let mut failures = Vec::new();

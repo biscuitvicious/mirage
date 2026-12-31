@@ -38,8 +38,7 @@ echo "tar_stress: $N parallel roundtrips OK ($FILES_A files each)" >&2
     gauntlet
         .with_tmp_bind_mount("/work", None, |_| Ok(()))
         .with_bind_mount(TAR_GUEST_PATH, alpine_tar, AccessMode::ReadOnly)
-        .runner()
-        .scout(["-t", "2", "-s", &script])
+        .run_scout(["-t", "2", "-s", &script])
         .bench_echo()
         .ok();
 
@@ -49,20 +48,18 @@ echo "tar_stress: $N parallel roundtrips OK ($FILES_A files each)" >&2
 #[apply(gauntlet_test)]
 #[ignore = "benchmark"]
 fn test_io_loop_read_close(#[case] gauntlet: Gauntlet) -> Result<()> {
-    let runner = gauntlet
-        .with_tmp_bind_mount("/work", None, |bind| {
-            write(bind.join("payload.bin"), vec![0u8; 1024 * 1024])?;
-            Ok(())
-        })
-        .runner();
+    let gauntlet = gauntlet.with_tmp_bind_mount("/work", None, |bind| {
+        write(bind.join("payload.bin"), vec![0u8; 1024 * 1024])?;
+        Ok(())
+    });
 
     // With seccomp off every syscall is ptrace-intercepted, so the io_loop's
     // read/close pairs cost ~10x more tracer stops. Scale iterations down
     // 1/10 to keep the bpf_off variant from taking ~80s.
-    let iterations = if runner.seccomp { 500 } else { 50 };
+    let iterations = if gauntlet.seccomp { 500 } else { 50 };
 
-    runner
-        .scout(format!("io_loop /work/payload.bin {iterations} 4096").args())
+    gauntlet
+        .run_scout(format!("io_loop /work/payload.bin {iterations} 4096").args())
         .bench_echo()
         .ok();
 
@@ -77,8 +74,7 @@ fn test_mixed_io_and_nop(#[case] gauntlet: Gauntlet) -> Result<()> {
             write(bind.join("payload.bin"), vec![0u8; 512 * 1024])?;
             Ok(())
         })
-        .runner()
-        .scout([
+        .run_scout([
             "-r",
             "nop_loop 20000",
             "-g",
@@ -109,7 +105,7 @@ fn test_io_loop_read_close_async(#[case] gauntlet: Gauntlet) -> Result<()> {
         .mounts(mounts)
         .seccomp(gauntlet.seccomp);
     let iterations = if gauntlet.seccomp { 500 } else { 50 };
-    let status = block_on(mirage.clone().run_async_ref(
+    let status = block_on(mirage.clone().run_async(
         scout.guest_cmd.to_string_lossy().into_owned(),
         [
             "io_loop",
@@ -119,7 +115,7 @@ fn test_io_loop_read_close_async(#[case] gauntlet: Gauntlet) -> Result<()> {
         ],
     ))?;
     assert_eq!(status.code(), Some(0));
-    let status = mirage.run_ref(
+    let status = mirage.run(
         scout.guest_cmd.to_string_lossy().into_owned(),
         [
             "io_loop",
@@ -147,7 +143,7 @@ fn test_mixed_io_and_nop_async(#[case] gauntlet: Gauntlet) -> Result<()> {
     let mirage = mirage::Mirage::new()
         .mounts(mounts)
         .seccomp(gauntlet.seccomp);
-    let status = block_on(mirage.run_async_ref(
+    let status = block_on(mirage.run_async(
         scout.guest_cmd.to_string_lossy().into_owned(),
         [
             "-r",
@@ -199,7 +195,7 @@ echo "tar_stress: $N parallel roundtrips OK ($FILES_A files each)" >&2
     let mirage = mirage::Mirage::new()
         .mounts(mounts)
         .seccomp(gauntlet.seccomp);
-    let status = block_on(mirage.run_async_ref(
+    let status = block_on(mirage.run_async(
         scout.guest_cmd.to_string_lossy().into_owned(),
         ["-t", "2", "-s", &script],
     ))?;
@@ -237,7 +233,7 @@ fn test_many_guests_one_loop_vs_threads(#[case] gauntlet: Gauntlet) -> Result<()
     let t0 = std::time::Instant::now();
     let children = mirage
         .clone()
-        .start_many_ref(vec![(cmd.clone(), args.to_vec()); N])?;
+        .start_many(vec![(cmd.clone(), args.to_vec()); N])?;
     for child in children {
         child.wait()?;
     }
@@ -250,7 +246,7 @@ fn test_many_guests_one_loop_vs_threads(#[case] gauntlet: Gauntlet) -> Result<()
         .map(|_| {
             let m = mirage.clone();
             let c = cmd.clone();
-            std::thread::spawn(move || m.run_ref(c, args.to_vec()))
+            std::thread::spawn(move || m.run(c, args.to_vec()))
         })
         .collect();
     for h in handles {
@@ -258,7 +254,7 @@ fn test_many_guests_one_loop_vs_threads(#[case] gauntlet: Gauntlet) -> Result<()
     }
     let thread_wall = t0.elapsed();
 
-    // (c) Tokio multi-tracer: N concurrent guests spawned via spawn_async_ref.
+    // (c) Tokio multi-tracer: N concurrent guests spawned via spawn_async.
     let t0 = std::time::Instant::now();
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(N)
@@ -267,7 +263,7 @@ fn test_many_guests_one_loop_vs_threads(#[case] gauntlet: Gauntlet) -> Result<()
     rt.block_on(async {
         let children = mirage
             .clone()
-            .spawn_async_ref(vec![(cmd.clone(), args.to_vec()); N])?;
+            .spawn_async(vec![(cmd.clone(), args.to_vec()); N])?;
         for child in children {
             let status = child.wait_async().await?;
             assert!(status.success());
