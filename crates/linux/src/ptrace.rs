@@ -241,6 +241,104 @@ impl From<NixWaitStatus> for WaitStatus {
 #[cfg(all(target_arch = "x86_64", not(target_os = "android")))]
 pub use nix::sys::ptrace::{interrupt, seize};
 
+// Musl and Android use i32 (c_int) for the ptrace request, while glibc x86_64
+// uses u32 (c_uint).
+#[cfg(any(target_os = "android", target_env = "musl"))]
+type PtraceRequest = i32;
+#[cfg(all(not(target_os = "android"), not(target_env = "musl")))]
+type PtraceRequest = u32;
+
+const PTRACE_GETSIGINFO: PtraceRequest = 0x4202;
+const PTRACE_SETSIGINFO: PtraceRequest = 0x4203;
+
+/// Byte offset of `si_pid` inside `libc::siginfo_t` on 64-bit Linux (`x86_64`
+/// and `aarch64`) for `_kill`, `_rt`, and `_sigchld` union arms.
+pub const SIGINFO_SI_PID_OFFSET: usize = 16;
+
+/// Reads the pending signal's `siginfo_t` from a signal-delivery-stopped tracee
+/// via `PTRACE_GETSIGINFO`.
+pub fn getsiginfo(pid: Pid) -> nix::Result<libc::siginfo_t> {
+    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    let ret = unsafe {
+        libc::ptrace(
+            PTRACE_GETSIGINFO,
+            pid.as_raw() as libc::pid_t,
+            std::ptr::null_mut::<libc::c_void>(),
+            (&mut info as *mut libc::siginfo_t).cast::<libc::c_void>(),
+        )
+    };
+    if ret < 0 {
+        Err(Errno::last())
+    } else {
+        Ok(info)
+    }
+}
+
+/// Replaces the pending signal's `siginfo_t` on a signal-delivery-stopped
+/// tracee via `PTRACE_SETSIGINFO`.
+pub fn setsiginfo(pid: Pid, info: &libc::siginfo_t) -> nix::Result<()> {
+    let ret = unsafe {
+        libc::ptrace(
+            PTRACE_SETSIGINFO,
+            pid.as_raw() as libc::pid_t,
+            std::ptr::null_mut::<libc::c_void>(),
+            (info as *const libc::siginfo_t).cast::<libc::c_void>(),
+        )
+    };
+    if ret < 0 { Err(Errno::last()) } else { Ok(()) }
+}
+
+/// Returns `true` iff `info` carries a sender `si_pid` at
+/// [`SIGINFO_SI_PID_OFFSET`] according to the Step 1 validated allowlist.
+///
+/// Never matches `SI_KERNEL` or `POLL_*` (e.g. `SIGIO` stores `_sigpoll.si_band`
+/// at offset 16, not `si_pid`).
+pub fn siginfo_has_pid(info: &libc::siginfo_t) -> bool {
+    const SI_USER: i32 = 0;
+    const SI_QUEUE: i32 = -1;
+    const SI_TKILL: i32 = -6;
+    const CLD_EXITED: i32 = 1;
+    const CLD_KILLED: i32 = 2;
+    const CLD_DUMPED: i32 = 3;
+    const CLD_STOPPED: i32 = 5;
+    const CLD_CONTINUED: i32 = 6;
+
+    match info.si_code {
+        SI_USER | SI_QUEUE | SI_TKILL => true,
+        CLD_EXITED | CLD_KILLED | CLD_DUMPED | CLD_STOPPED | CLD_CONTINUED => {
+            info.si_signo == libc::SIGCHLD
+        }
+        _ => false,
+    }
+}
+
+/// Reads the native-endian `si_pid` field at [`SIGINFO_SI_PID_OFFSET`].
+pub fn siginfo_si_pid(info: &libc::siginfo_t) -> i32 {
+    debug_assert_eq!(unsafe { info.si_pid() }, read_siginfo_i32(info));
+    read_siginfo_i32(info)
+}
+
+fn read_siginfo_i32(info: &libc::siginfo_t) -> i32 {
+    let base = (info as *const libc::siginfo_t).cast::<u8>();
+    let mut bytes = [0u8; 4];
+    // SAFETY: `siginfo_t` is 128 bytes on Linux and offset 16..20 is always in bounds.
+    unsafe {
+        std::ptr::copy_nonoverlapping(base.add(SIGINFO_SI_PID_OFFSET), bytes.as_mut_ptr(), 4);
+    }
+    i32::from_ne_bytes(bytes)
+}
+
+/// Writes the native-endian `si_pid` field at [`SIGINFO_SI_PID_OFFSET`].
+pub fn siginfo_set_si_pid(info: &mut libc::siginfo_t, pid: i32) {
+    let base = (info as *mut libc::siginfo_t).cast::<u8>();
+    let bytes = pid.to_ne_bytes();
+    // SAFETY: `siginfo_t` is 128 bytes on Linux and offset 16..20 is always in bounds.
+    unsafe {
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), base.add(SIGINFO_SI_PID_OFFSET), 4);
+    }
+    debug_assert_eq!(unsafe { info.si_pid() }, pid);
+}
+
 #[cfg(any(
     target_arch = "aarch64",
     all(target_arch = "x86_64", target_os = "android")
@@ -248,13 +346,6 @@ pub use nix::sys::ptrace::{interrupt, seize};
 mod custom_ptrace {
     use super::*;
     use std::ptr;
-
-    // Musl and Android use i32 (c_int) for the request, while glibc x86_64 uses u32
-    // (c_uint).
-    #[cfg(any(target_os = "android", target_env = "musl"))]
-    type PtraceRequest = i32;
-    #[cfg(all(not(target_os = "android"), not(target_env = "musl")))]
-    type PtraceRequest = u32;
 
     const PTRACE_SEIZE: PtraceRequest = 0x4206;
     const PTRACE_INTERRUPT: PtraceRequest = 0x4207;
@@ -383,5 +474,35 @@ mod tests {
     fn test_parse_exited_zero() {
         let s = parse_raw_status(pid(), 0).unwrap();
         assert_eq!(s, WaitStatus::Exited(pid(), 0));
+    }
+
+    #[test]
+    fn test_siginfo_has_pid_allowlist_and_roundtrip() {
+        let make = |signo: i32, code: i32| -> libc::siginfo_t {
+            let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+            info.si_signo = signo;
+            info.si_code = code;
+            info
+        };
+
+        // Allowed user/queue/tkill codes on any signal.
+        for code in [0, -1, -6] {
+            let mut info = make(libc::SIGUSR1, code);
+            assert!(siginfo_has_pid(&info), "code {code} must be allowed");
+            siginfo_set_si_pid(&mut info, 42);
+            assert_eq!(siginfo_si_pid(&info), 42);
+        }
+
+        // Allowed CLD_* codes ONLY on SIGCHLD.
+        for code in [1, 2, 3, 5, 6] {
+            assert!(siginfo_has_pid(&make(libc::SIGCHLD, code)));
+            assert!(!siginfo_has_pid(&make(libc::SIGUSR1, code)));
+        }
+
+        // Never rewrite SI_KERNEL (128), POLL_IN (1 on SIGIO), or SEGV_MAPERR (1 on SIGSEGV).
+        assert!(!siginfo_has_pid(&make(libc::SIGIO, 128)));
+        assert!(!siginfo_has_pid(&make(libc::SIGIO, 1)));
+        assert!(!siginfo_has_pid(&make(libc::SIGSEGV, 1)));
+        assert!(!siginfo_has_pid(&make(libc::SIGCHLD, 4)));
     }
 }

@@ -187,6 +187,11 @@ pub struct TrackedSyscallState {
     /// the exit stop injects the recorded synthetic return value.
     pub suppression: Option<SyscallSuppression>,
 
+    /// True when one or more non-path syscall argument registers were rewritten
+    /// at entry (e.g. `kill`/`tkill`/`tgkill` PID translation) and must be
+    /// restored to `syscall.args` at exit to preserve the Linux syscall ABI.
+    pub args_rewritten: bool,
+
     /// Records path argument rewrites from syscall entry for use by exit
     /// handlers.
     pub path_rewrites: Vec<PathRewrite>,

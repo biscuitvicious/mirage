@@ -628,3 +628,55 @@ fn test_ptrace_event_exit_clears_group_stop_flag() {
     assert!(matches!(action, ThreadAction::Resume));
     assert!(!thread.work.in_group_stop);
 }
+
+#[test]
+fn test_translate_siginfo_pid_all_branches() {
+    use crate::tracer::pid_map::PidMap;
+
+    const TRACER_PID: i32 = 9000;
+    let mut map = PidMap::new(100);
+    let child = map.register_clone(100, 200, false);
+    let _worker = map.register_clone(200, 201, true);
+
+    // Non-positive host sender maps to 0.
+    assert_eq!(
+        translate_siginfo_pid(0, 100, libc::SIGUSR1, TRACER_PID, &mut map),
+        0
+    );
+    assert_eq!(
+        translate_siginfo_pid(-5, 100, libc::SIGUSR1, TRACER_PID, &mut map),
+        0
+    );
+
+    // In-tree sender (including worker TID and zombie for SIGCHLD).
+    assert_eq!(
+        translate_siginfo_pid(100, 200, libc::SIGUSR1, TRACER_PID, &mut map),
+        1
+    );
+    assert_eq!(
+        translate_siginfo_pid(201, 100, libc::SIGUSR1, TRACER_PID, &mut map),
+        child.guest_tgid
+    );
+    map.mark_exited(200);
+    assert_eq!(
+        translate_siginfo_pid(200, 100, libc::SIGCHLD, TRACER_PID, &mut map),
+        child.guest_tgid
+    );
+
+    // Out-of-tree host PID maps to 0.
+    assert_eq!(
+        translate_siginfo_pid(7777, 100, libc::SIGUSR1, TRACER_PID, &mut map),
+        0
+    );
+
+    // Tracer PID checks fan-out sender queue first, falling back to 0.
+    map.push_fanout_sender(200, libc::SIGTERM, 1);
+    assert_eq!(
+        translate_siginfo_pid(TRACER_PID, 200, libc::SIGTERM, TRACER_PID, &mut map),
+        1
+    );
+    assert_eq!(
+        translate_siginfo_pid(TRACER_PID, 200, libc::SIGTERM, TRACER_PID, &mut map),
+        0
+    );
+}

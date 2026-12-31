@@ -7,7 +7,7 @@
 //! are never reused, preventing ABA aliasing on delayed signals, `wait4`, or
 //! stale `/proc` lookups.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap, VecDeque};
 
 /// Lifecycle state of a tracked guest thread/process entry.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -49,6 +49,11 @@ pub struct PidMap {
     by_host: HashMap<i32, PidEntry>,
     /// Reverse index from virtual `guest_tid` to real `host_tid`.
     by_guest: HashMap<i32, i32>,
+    /// FIFO queue of original guest sender TGIDs for tracer-dispatched
+    /// `kill(0 | -1 | -pgid, sig)` fan-outs, keyed by `(target_host_tgid, signo)`.
+    /// Consumed when the target receives the signal from the tracer PID so
+    /// `si_pid` reflects the real guest sender rather than `0`.
+    pending_fanout_senders: HashMap<(i32, i32), VecDeque<i32>>,
 }
 
 impl PidMap {
@@ -72,6 +77,7 @@ impl PidMap {
             next_guest_pid: 2,
             by_host,
             by_guest,
+            pending_fanout_senders: HashMap::new(),
         }
     }
 
@@ -111,6 +117,86 @@ impl PidMap {
     /// Returns the virtual `guest_tid` for `host_tid`.
     pub fn guest_tid_of_host(&self, host_tid: i32) -> Option<i32> {
         self.by_host.get(&host_tid).map(|e| e.guest_tid)
+    }
+
+    /// Returns the virtual `guest_tgid` for `host_tid` (alive or zombie).
+    pub fn host_to_guest_tgid(&self, host_tid: i32) -> Option<i32> {
+        self.by_host.get(&host_tid).map(|e| e.guest_tgid)
+    }
+
+    /// Resolves a virtual `guest_pid` (process TGID or any thread TID within
+    /// it) to its real `host_tgid` iff at least one thread in that `guest_tgid`
+    /// is still [`ThreadState::Alive`].
+    pub fn alive_host_tgid_for_guest(&self, guest_pid: i32) -> Option<i32> {
+        let entry = self.get_by_guest(guest_pid)?;
+        if entry.state == ThreadState::Alive {
+            return Some(entry.host_tgid);
+        }
+        self.by_host
+            .values()
+            .any(|e| e.guest_tgid == entry.guest_tgid && e.state == ThreadState::Alive)
+            .then_some(entry.host_tgid)
+    }
+
+    /// Returns deduplicated, sorted `host_tgid`s of all alive processes whose
+    /// virtual process group equals `guest_pgid`.
+    pub fn alive_host_tgids_in_pgid(&self, guest_pgid: i32) -> Vec<i32> {
+        self.by_host
+            .values()
+            .filter(|e| e.state == ThreadState::Alive && e.guest_pgid == guest_pgid)
+            .map(|e| e.host_tgid)
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect()
+    }
+
+    /// Returns deduplicated, sorted `host_tgid`s of all alive processes for a
+    /// `kill(-1, sig)` broadcast: excludes guest PID `1` and the caller's own
+    /// `guest_tgid` (mirroring Linux PID namespace rules).
+    pub fn alive_host_tgids_for_broadcast(&self, caller_guest_tgid: i32) -> Vec<i32> {
+        self.by_host
+            .values()
+            .filter(|e| {
+                e.state == ThreadState::Alive
+                    && e.guest_tgid != 1
+                    && e.guest_tgid != caller_guest_tgid
+            })
+            .map(|e| e.host_tgid)
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect()
+    }
+
+    /// Records the original guest sender TGID for a tracer-dispatched fan-out
+    /// signal targeting `(target_host_tgid, sig)`.
+    pub fn push_fanout_sender(&mut self, target_host_tgid: i32, sig: i32, sender_guest_tgid: i32) {
+        self.pending_fanout_senders
+            .entry((target_host_tgid, sig))
+            .or_default()
+            .push_back(sender_guest_tgid);
+    }
+
+    /// Consumes the oldest queued guest sender TGID for `(target_host_tgid, sig)`.
+    pub fn pop_fanout_sender(&mut self, target_host_tgid: i32, sig: i32) -> Option<i32> {
+        let key = (target_host_tgid, sig);
+        let q = self.pending_fanout_senders.get_mut(&key)?;
+        let sender = q.pop_front();
+        if q.is_empty() {
+            self.pending_fanout_senders.remove(&key);
+        }
+        sender
+    }
+
+    /// Reverts the most recently queued guest sender TGID for
+    /// `(target_host_tgid, sig)` (used if `libc::kill` fails immediately).
+    pub fn revert_fanout_sender(&mut self, target_host_tgid: i32, sig: i32) {
+        let key = (target_host_tgid, sig);
+        if let Some(q) = self.pending_fanout_senders.get_mut(&key) {
+            q.pop_back();
+            if q.is_empty() {
+                self.pending_fanout_senders.remove(&key);
+            }
+        }
     }
 
     /// Registers a newly forked process or cloned thread with a fresh
@@ -192,26 +278,26 @@ impl PidMap {
     /// thread of a non-PID-1 process, reparents all alive children of that
     /// process to guest PID `1`.
     pub fn mark_exited(&mut self, host_tid: i32) {
-        let exiting_tgid = match self.by_host.get_mut(&host_tid) {
+        let (exiting_tgid, exiting_host_tgid) = match self.by_host.get_mut(&host_tid) {
             Some(entry) => {
                 entry.state = ThreadState::Zombie;
-                entry.guest_tgid
+                (entry.guest_tgid, entry.host_tgid)
             }
             None => return,
         };
-
-        if exiting_tgid == 1 {
-            return;
-        }
 
         let any_alive_in_tgid = self
             .by_host
             .values()
             .any(|e| e.guest_tgid == exiting_tgid && e.state == ThreadState::Alive);
         if !any_alive_in_tgid {
-            for entry in self.by_host.values_mut() {
-                if entry.state == ThreadState::Alive && entry.guest_ppid == exiting_tgid {
-                    entry.guest_ppid = 1;
+            self.pending_fanout_senders
+                .retain(|&(htgid, _), _| htgid != exiting_host_tgid);
+            if exiting_tgid != 1 {
+                for entry in self.by_host.values_mut() {
+                    if entry.state == ThreadState::Alive && entry.guest_ppid == exiting_tgid {
+                        entry.guest_ppid = 1;
+                    }
                 }
             }
         }
@@ -325,5 +411,38 @@ mod tests {
         map.mark_exited(9999);
         map.mark_exited(100);
         assert_eq!(map.guest_ppid_of_host(300), Some(1));
+    }
+
+    #[test]
+    fn test_pid_map_signal_targets_and_fanout_queue() {
+        let mut map = PidMap::new(100);
+        let c1 = map.register_clone(100, 200, false);
+        let _c1_w = map.register_clone(200, 201, true);
+        let c2 = map.register_clone(100, 300, false);
+
+        // Even after c1 leader exits, c1_w keeps guest_tgid alive.
+        map.mark_exited(200);
+        assert_eq!(map.host_to_guest_tgid(200), Some(c1.guest_tgid));
+        assert_eq!(map.alive_host_tgid_for_guest(c1.guest_tid), Some(200));
+
+        // PGID query deduplicates multi-thread processes and sorts ascending.
+        assert_eq!(map.alive_host_tgids_in_pgid(1), vec![100, 200, 300]);
+        assert_eq!(map.alive_host_tgids_in_pgid(99), Vec::<i32>::new());
+
+        // Broadcast excludes PID 1 and caller's own guest_tgid.
+        assert_eq!(map.alive_host_tgids_for_broadcast(1), vec![200, 300]);
+        assert_eq!(map.alive_host_tgids_for_broadcast(c1.guest_tgid), vec![300]);
+
+        // Fanout queue FIFO + revert + cleanup on final thread exit.
+        map.push_fanout_sender(200, libc::SIGUSR1, 1);
+        map.push_fanout_sender(200, libc::SIGUSR1, c2.guest_tgid);
+        map.push_fanout_sender(200, libc::SIGUSR1, 999);
+        map.revert_fanout_sender(200, libc::SIGUSR1);
+        assert_eq!(map.pop_fanout_sender(200, libc::SIGUSR1), Some(1));
+
+        // Last thread of c1 exits: remaining fanout queue entry is pruned.
+        map.mark_exited(201);
+        assert_eq!(map.alive_host_tgid_for_guest(c1.guest_tid), None);
+        assert_eq!(map.pop_fanout_sender(200, libc::SIGUSR1), None);
     }
 }

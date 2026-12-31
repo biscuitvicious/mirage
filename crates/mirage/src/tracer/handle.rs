@@ -18,6 +18,7 @@ mod rename;
 mod resource;
 mod rmdir;
 mod scratch;
+mod signal;
 mod socket;
 mod stat;
 
@@ -87,6 +88,7 @@ fn syscall_entry_stop_inner(thread: &mut TracedThread, syscall: &mut CurrentSysc
     let nr = syscall.nr;
     match nr {
         getpid | getppid | gettid if init_mode => return pid::get_pid_entry(thread, syscall),
+        kill | tkill | tgkill if init_mode => return signal::signal_entry(thread, syscall),
         clone => identity::capture_clone_flags(thread, syscall),
         clone3 if identity::capture_clone3_flags(thread, syscall)?.is_break() => return Ok(()),
         clone3 => {}
@@ -299,7 +301,10 @@ pub fn syscall_exit_stop(thread: &mut TracedThread, mut syscall: CurrentSyscall)
 /// original values so every traced syscall (including failed `execve`) adheres
 /// strictly to the x86_64/aarch64 Linux syscall ABI.
 fn restore_syscall_arg_registers(thread: &TracedThread, syscall: &CurrentSyscall) -> Result<()> {
-    if syscall.tracked.scratch_allocations.is_empty() && syscall.tracked.path_rewrites.is_empty() {
+    if syscall.tracked.scratch_allocations.is_empty()
+        && syscall.tracked.path_rewrites.is_empty()
+        && !syscall.tracked.args_rewritten
+    {
         return Ok(());
     }
 

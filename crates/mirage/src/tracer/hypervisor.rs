@@ -276,6 +276,70 @@ fn keep_tracked_after_ptrace(res: &nix::Result<()>) -> bool {
     matches!(res, Ok(()) | Err(nix::errno::Errno::ESRCH))
 }
 
+/// Translates a signal's host sender `si_pid` into the virtual guest PID
+/// visible inside `--init` mode.
+///
+/// - Non-positive senders (`<= 0`) map to `0`.
+/// - Signals sent by the tracer process itself check the per-target
+///   `pending_fanout_senders` queue (populated by `kill(0 | -1 | -pgid, sig)`
+///   fan-outs); if empty, the signal came from an out-of-tree thread in the
+///   embedder process and maps to `0`.
+/// - In-tree senders map via `PidMap::host_to_guest_tgid`; out-of-tree host
+///   senders map to `0` (matching Linux cross-namespace signal semantics).
+fn translate_siginfo_pid(
+    host_sender: i32,
+    target_host_tgid: i32,
+    signo: i32,
+    tracer_pid: i32,
+    pid_map: &mut super::pid_map::PidMap,
+) -> i32 {
+    if host_sender <= 0 {
+        return 0;
+    }
+    if host_sender == tracer_pid {
+        return pid_map
+            .pop_fanout_sender(target_host_tgid, signo)
+            .unwrap_or(0);
+    }
+    pid_map.host_to_guest_tgid(host_sender).unwrap_or(0)
+}
+
+/// Rewrites `siginfo_t.si_pid` in place at a signal-delivery stop in `--init`
+/// mode using `PTRACE_GETSIGINFO` + `PTRACE_SETSIGINFO`.
+fn rewrite_stopped_siginfo(
+    pid: Pid,
+    target_host_tgid: i32,
+    pid_map: &Shared<super::pid_map::PidMap>,
+) {
+    let Ok(mut info) = linux::ptrace::getsiginfo(pid) else {
+        return;
+    };
+    if !linux::ptrace::siginfo_has_pid(&info) {
+        return;
+    }
+    let host_sender = linux::ptrace::siginfo_si_pid(&info);
+    let tracer_pid = std::process::id() as i32;
+    let guest_sender = translate_siginfo_pid(
+        host_sender,
+        target_host_tgid,
+        info.si_signo,
+        tracer_pid,
+        &mut pid_map.lock(),
+    );
+    if guest_sender != host_sender {
+        linux::ptrace::siginfo_set_si_pid(&mut info, guest_sender);
+        if let Err(e) = linux::ptrace::setsiginfo(pid, &info) {
+            debug!(
+                ?pid,
+                host_sender,
+                guest_sender,
+                error = ?e,
+                "PTRACE_SETSIGINFO failed while rewriting si_pid"
+            );
+        }
+    }
+}
+
 fn classify_non_leader_echild(
     is_execing: bool,
     tgid_pid: Pid,
@@ -1464,6 +1528,9 @@ impl Hypervisor {
                 // SECCOMP_RET_TRAP.
                 if sig == Signal::Posix(SIGCONT) {
                     thread.work.in_group_stop = false;
+                }
+                if let Some(pid_map) = &thread.env.pid_map {
+                    rewrite_stopped_siginfo(thread.pid, thread.tgid, pid_map);
                 }
                 debug!(?sig, "Queueing external signal for injection");
                 thread.work.pending.signals.push_back(sig);
