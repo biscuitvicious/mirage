@@ -93,7 +93,7 @@ jobs:
             - name: Install system dependencies
               run: |
                   sudo apt-get update
-                  sudo apt-get install -y musl-tools clang gcc cmake mold
+                  sudo apt-get install -y musl-tools clang gcc cmake mold gdb
 
             - name: Install pinned Rust toolchain
               # Triggers rustup auto-install of channel/components/targets from rust-toolchain.toml.
@@ -118,7 +118,9 @@ jobs:
               run: cargo test --no-run --workspace --all-targets --target ${{ matrix.target }}
 
             - name: Run workspace tests
-              run: cargo test --workspace --tests --no-fail-fast --target ${{ matrix.target }} -- --test-threads=4
+              run: |
+                  python3 scripts/run-with-hang-dump.py --idle-timeout 180 --total-timeout 900 -- \
+                    cargo test --workspace --tests --no-fail-fast --target ${{ matrix.target }} -- --test-threads=4
 
     android-build:
         name: Android Build (${{ matrix.target }})
@@ -177,7 +179,7 @@ jobs:
             - name: Install system dependencies
               run: |
                   sudo apt-get update
-                  sudo apt-get install -y musl-tools clang gcc cmake mold
+                  sudo apt-get install -y musl-tools clang gcc cmake mold gdb
 
             - name: Install pinned Rust toolchain
               # Triggers rustup auto-install of channel/components/targets from rust-toolchain.toml.
@@ -217,7 +219,7 @@ jobs:
                   arch: x86_64
                   disable-animations: true
                   emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -memory 4096 -cores 4
-                  script: cargo test --workspace --tests --no-fail-fast --target x86_64-linux-android -- --test-threads=4
+                  script: python3 scripts/run-with-hang-dump.py --idle-timeout 300 --total-timeout 1500 -- cargo test --workspace --tests --no-fail-fast --target x86_64-linux-android -- --test-threads=4
 
     build:
         name: Build (${{ matrix.target }})
