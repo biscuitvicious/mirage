@@ -352,6 +352,31 @@ impl Mount {
         }
     }
 
+    /// Parses a `--rootfs` specification (plain host directory, `dir:ro`/`dir:rw`,
+    /// or overlay layer spec such as `/lo:lo,/up:up[:/wk:wk]`) anchored at `/`.
+    ///
+    /// Accepts only [`Mount::Bind`] and [`Mount::Overlay`]; rejects `ro`, `rw`,
+    /// `empty`, `absent`, shadow specs, and empty inputs.
+    pub fn parse_rootfs(spec: &OsStr) -> Result<Self, ParseMountError> {
+        if spec.is_empty() {
+            return Err(ParseMountError("empty rootfs spec".into()));
+        }
+        let mut full = Vec::with_capacity(2 + spec.as_bytes().len());
+        full.extend_from_slice(b"/:");
+        full.extend_from_slice(spec.as_bytes());
+        let mount = classify_and_parse_os(OsStr::from_bytes(&full))?;
+        match mount {
+            Self::Bind { .. } | Self::Overlay { .. } => Ok(mount),
+            other => Err(ParseMountError(
+                format!(
+                    "rootfs spec must be a directory bind or overlay spec, got '{other}': {}",
+                    spec.to_string_lossy()
+                )
+                .into(),
+            )),
+        }
+    }
+
     /// Constructs a new `Mount` identical to `self` but with the guest mount
     /// point replaced by `new`.
     ///

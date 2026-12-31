@@ -2,7 +2,7 @@
 
 ## Roadmap & Status
 
-- [ ] **Step 1 (Action)** — [Implement `--rootfs` layout macro](#step-1-action--implement---rootfs-layout-macro)
+- [x] **Step 1 (Action)** — [Implement `--rootfs` layout macro](#step-1-action--implement---rootfs-layout-macro)
 - [ ] **Step 2 (Action)** — [Implement pure virtual `ProcFilesystem` (`Mount::Proc`, `-m /proc:proc`)](#step-2-action--implement-pure-virtual-procfilesystem-mountproc--m-procproc)
 
 ---

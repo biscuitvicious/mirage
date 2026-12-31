@@ -13353,3 +13353,227 @@ fn test_spawn_async_16_workers_no_sigchld_stalls() -> Result<()> {
     );
     Ok(())
 }
+
+/// `--rootfs` layout macro (CLI + library): mounts rootfs at `/`, wires
+/// `/proc`, `/sys:ro` (when host `/sys` exists), `/dev`, and ephemeral RW `/tmp`
+/// (cleaned up on both exit 0 and exit 1), defaults `clear_env = true` and
+/// `workdir = /`, and appends user `-m` overrides last.
+#[test]
+fn test_rootfs_macro_cli_and_library_e2e() -> Result<()> {
+    let mirage_bin = std::env::var_os("MIRAGE_BIN_PATH")
+        .unwrap_or_else(|| std::ffi::OsString::from(env!("CARGO_BIN_EXE_mirage")));
+
+    let tmp = tempfile::tempdir()?;
+    let alpine_tmp = gauntlet::alpine::AlpineTar::new(GAUNTLET_ENV.alpine.tar_path())
+        .install_in_tmp_dir_in(tmp.path())?;
+    let alpine_path = alpine_tmp.path().to_path_buf();
+    let upper = tmp.path().join("upper");
+    let host_data = tmp.path().join("data");
+    let host_tmp = tmp.path().join("host_tmp");
+    let ephemeral_parent = tmp.path().join("ephemeral_parent");
+    for d in [&upper, &host_data, &host_tmp, &ephemeral_parent] {
+        fs::create_dir_all(d)?;
+    }
+    fs::write(host_data.join("greeting.txt"), b"from_data")?;
+
+    let count_ephemeral = || -> usize {
+        fs::read_dir(&ephemeral_parent)
+            .map(|rd| {
+                rd.filter_map(|e| e.ok())
+                    .filter(|e| {
+                        e.file_name()
+                            .to_string_lossy()
+                            .starts_with("mirage-rootfs-tmp-")
+                    })
+                    .count()
+            })
+            .unwrap_or(0)
+    };
+
+    let run_cli = |args: &[std::ffi::OsString]| -> std::process::Output {
+        std::process::Command::new(&mirage_bin)
+            .env("TMPDIR", &ephemeral_parent)
+            .env("MIRAGE_ROOTFS_PROBE", "from_host")
+            .env("HOME", "/fake/home")
+            .env("TERM", "fake-term")
+            .args(args)
+            .output()
+            .expect("spawn mirage")
+    };
+    let os = |s: &str| std::ffi::OsString::from(s);
+
+    // 1. CLI plain bind `--rootfs <alpine>`: pwd == /, clean env, /proc, /dev, /sys:ro, ephemeral /tmp.
+    let sys_check = if std::path::Path::new("/sys").is_dir() {
+        "! touch /sys/mirage_ro_probe 2>/dev/null"
+    } else {
+        "true"
+    };
+    let script = format!(
+        "set -e; \
+         test \"$(pwd)\" = /; \
+         test -r /proc/self/cmdline; \
+         echo ok > /dev/null; \
+         {sys_check}; \
+         printf 'ephem' > /tmp/ephemeral.txt; \
+         test \"$(cat /tmp/ephemeral.txt)\" = ephem; \
+         env"
+    );
+    let out = run_cli(&[
+        os("--rootfs"),
+        alpine_path.clone().into_os_string(),
+        os("-e"),
+        os("CUSTOM=yes"),
+        os("--"),
+        os("/bin/sh"),
+        os("-c"),
+        os(&script),
+    ]);
+    assert!(
+        out.status.success(),
+        "cli --rootfs bind failed: status={} stderr={}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let env_out = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        !env_out
+            .lines()
+            .any(|l| l.starts_with("MIRAGE_ROOTFS_PROBE=")),
+        "{env_out}"
+    );
+    assert!(
+        !env_out.lines().any(|l| l.starts_with("HOME=")),
+        "{env_out}"
+    );
+    assert!(
+        !env_out.lines().any(|l| l.starts_with("TERM=")),
+        "{env_out}"
+    );
+    assert!(
+        env_out
+            .lines()
+            .any(|l| l == "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"),
+        "missing default PATH: {env_out}"
+    );
+    assert!(
+        env_out.lines().any(|l| l == "HOSTNAME=localhost"),
+        "{env_out}"
+    );
+    assert!(env_out.lines().any(|l| l == "CUSTOM=yes"), "{env_out}");
+    assert!(!alpine_path.join("tmp/ephemeral.txt").exists());
+    assert_eq!(count_ephemeral(), 0, "ephemeral /tmp leaked on exit 0");
+
+    // 2. Ephemeral /tmp is also cleaned up on non-zero guest exit.
+    let fail_out = run_cli(&[
+        os("--rootfs"),
+        alpine_path.clone().into_os_string(),
+        os("--"),
+        os("/bin/sh"),
+        os("-c"),
+        os("echo temp > /tmp/fail_ephem.txt && exit 1"),
+    ]);
+    assert_eq!(fail_out.status.code(), Some(1));
+    assert_eq!(count_ephemeral(), 0, "ephemeral /tmp leaked on exit 1");
+
+    // 3. CLI overlay `--rootfs <alpine>:lo,<upper>:up` writes land in upper, not lower.
+    let ovl_spec = format!("{}:lo,{}:up", alpine_path.display(), upper.display());
+    let ovl_out = run_cli(&[
+        os("--rootfs"),
+        os(&ovl_spec),
+        os("--"),
+        os("/bin/sh"),
+        os("-c"),
+        os("printf 'layered' > /etc/mirage_rootfs_ovl"),
+    ]);
+    assert!(
+        ovl_out.status.success(),
+        "cli --rootfs overlay failed: status={} stderr={}",
+        ovl_out.status,
+        String::from_utf8_lossy(&ovl_out.stderr)
+    );
+    assert_eq!(fs::read(upper.join("etc/mirage_rootfs_ovl"))?, b"layered");
+    assert!(!alpine_path.join("etc/mirage_rootfs_ovl").exists());
+
+    // 4. CLI overrides: -w /tmp, -m /data:<host>:ro, and -m /tmp:<host_tmp>.
+    let override_out = run_cli(&[
+        os("--rootfs"),
+        alpine_path.clone().into_os_string(),
+        os("-w"),
+        os("/tmp"),
+        os("-m"),
+        os(&format!("/data:{}:ro", host_data.display())),
+        os("-m"),
+        os(&format!("/tmp:{}", host_tmp.display())),
+        os("--"),
+        os("/bin/sh"),
+        os("-c"),
+        os(
+            "set -e; test \"$(pwd)\" = /tmp; test \"$(cat /data/greeting.txt)\" = from_data; ! touch /data/ro_fail 2>/dev/null; printf 'persist' > /tmp/keep.txt",
+        ),
+    ]);
+    assert!(
+        override_out.status.success(),
+        "cli --rootfs overrides failed: status={} stderr={}",
+        override_out.status,
+        String::from_utf8_lossy(&override_out.stderr)
+    );
+    assert_eq!(fs::read(host_tmp.join("keep.txt"))?, b"persist");
+    assert_eq!(
+        count_ephemeral(),
+        0,
+        "user /tmp mount must not create ephemeral tmpdir"
+    );
+
+    // 5. Library `Mirage::new().rootfs(...)`: default workdir=/, clear_env=true, ephemeral /tmp.
+    let lib_out = mirage::Mirage::new().rootfs(&alpine_path).output_ref(
+        "/bin/sh",
+        [
+            "-c",
+            "set -e; test \"$(pwd)\" = /; printf 'lib' > /tmp/lib_ephem.txt; env",
+        ],
+    )?;
+    assert!(
+        lib_out.status.success(),
+        "lib rootfs failed: stderr={}",
+        String::from_utf8_lossy(&lib_out.stderr)
+    );
+    let lib_env = String::from_utf8_lossy(&lib_out.stdout);
+    assert!(
+        lib_env
+            .lines()
+            .any(|l| l == "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"),
+        "lib rootfs must default clear_env=true: {lib_env}"
+    );
+    assert!(
+        lib_env.lines().any(|l| l == "HOSTNAME=localhost"),
+        "{lib_env}"
+    );
+    assert!(!alpine_path.join("tmp/lib_ephem.txt").exists());
+
+    // 6. Library `Mirage::new().rootfs_mount(Overlay)` writes to upper, not lower.
+    let lib_upper = tmp.path().join("lib_upper");
+    fs::create_dir_all(&lib_upper)?;
+    let lib_ovl_out = mirage::Mirage::new()
+        .rootfs_mount(mirage::Mount::Overlay {
+            mount_point: std::path::PathBuf::from("/"),
+            layers: vec![
+                mirage::tracer::vfs::OverlayLayer::Lower {
+                    path: alpine_path.clone(),
+                },
+                mirage::tracer::vfs::OverlayLayer::Upper {
+                    path: lib_upper.clone(),
+                    work: None,
+                },
+            ],
+        })
+        .output_ref("/bin/sh", ["-c", "printf 'lib_ovl' > /etc/lib_rootfs_ovl"])?;
+    assert!(
+        lib_ovl_out.status.success(),
+        "lib rootfs_mount overlay failed: stderr={}",
+        String::from_utf8_lossy(&lib_ovl_out.stderr)
+    );
+    assert_eq!(fs::read(lib_upper.join("etc/lib_rootfs_ovl"))?, b"lib_ovl");
+    assert!(!alpine_path.join("etc/lib_rootfs_ovl").exists());
+
+    Ok(())
+}

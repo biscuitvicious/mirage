@@ -202,6 +202,11 @@ pub struct BootstrapOptions {
     /// `Bootstrap::new` (via `VFS::from_mounts`), so the caller only needs to
     /// describe the virtual filesystem, not build it.
     pub mounts: Vec<Mount>,
+    /// Optional `--rootfs` layout macro root (must be `Mount::Bind` or
+    /// `Mount::Overlay` anchored at `/`). Expands into root + `/proc`,
+    /// `/sys:ro` (if present), `/dev`, ephemeral RW `/tmp` (unless overridden
+    /// by a user mount at `/tmp`), followed by `mounts`.
+    pub rootfs: Option<Mount>,
     pub stats: Shared<ProgramStats>,
     pub host_cwd: PathBuf,
     pub work_dir: Option<OsString>,
@@ -233,6 +238,7 @@ impl Default for BootstrapOptions {
         #[allow(clippy::arc_with_non_send_sync)]
         Self {
             mounts: Vec::new(),
+            rootfs: None,
             stats: Shared::new(ProgramStats::default()),
             host_cwd,
             host_env,
@@ -280,9 +286,10 @@ impl Default for BootstrapOptions {
 #[derive(Debug, Clone)]
 pub struct Mirage {
     mounts: Vec<Mount>,
+    rootfs: Option<Mount>,
     work_dir: Option<OsString>,
     mkdir: bool,
-    clear_env: bool,
+    clear_env: Option<bool>,
     /// Per-instance entrypoint registry (names registered via
     /// [`Self::register`]). Host-side bookkeeping/fail-fast; the child's
     /// fresh exec finds the entry code in its own linker section. `Arc` so
@@ -304,9 +311,10 @@ impl Mirage {
     pub fn new() -> Self {
         Self {
             mounts: Vec::new(),
+            rootfs: None,
             work_dir: None,
             mkdir: false,
-            clear_env: false,
+            clear_env: None,
             registry: Arc::new(Mutex::new(HashSet::new())),
             env_vars: Vec::new(),
             stdin: Stdio::Inherit,
@@ -333,10 +341,33 @@ impl Mirage {
         self
     }
 
+    /// Mount a host directory at `/` via the `--rootfs` layout macro:
+    /// automatically wires `/proc`, `/sys:ro` (if present), `/dev`, and an
+    /// ephemeral RW `/tmp`, sets default `workdir` to `/`, and defaults
+    /// `clear_env` to `true` (unless overridden by [`Self::clear_env`]).
+    /// User [`Self::mount`] entries are appended last so overrides always win.
+    pub fn rootfs(mut self, host: impl Into<PathBuf>) -> Self {
+        self.rootfs = Some(Mount::Bind {
+            mount_point: PathBuf::from("/"),
+            host: host.into(),
+            mode: None,
+        });
+        self
+    }
+
+    /// Configure the `--rootfs` layout macro with an explicit root [`Mount`]
+    /// (must be [`Mount::Bind`] or [`Mount::Overlay`] anchored at `/`).
+    pub fn rootfs_mount(mut self, root: Mount) -> Self {
+        self.rootfs = Some(root);
+        self
+    }
+
     /// Start the guest with a clean environment (only default `PATH` and
     /// virtual `HOSTNAME`) instead of inheriting host environment variables.
+    /// Defaults to `false`, or `true` when [`Self::rootfs`]/[`Self::rootfs_mount`]
+    /// is configured.
     pub fn clear_env(mut self, clear: bool) -> Self {
-        self.clear_env = clear;
+        self.clear_env = Some(clear);
         self
     }
 
@@ -798,13 +829,15 @@ impl Mirage {
     /// Main contract: folds the builder with already-owned command + args,
     /// moving them in without copying.
     fn into_options(self, cmd: OsString, args: Vec<OsString>) -> BootstrapOptions {
+        let clear_env = self.clear_env.unwrap_or(self.rootfs.is_some());
         BootstrapOptions {
             mounts: self.mounts,
+            rootfs: self.rootfs,
             work_dir: self.work_dir,
             mkdir: self.mkdir,
             cmd,
             args,
-            clear_env: self.clear_env,
+            clear_env,
             env_vars: self.env_vars,
             stdin: self.stdin,
             stdout: self.stdout,
@@ -961,6 +994,107 @@ pub(super) fn resolve_host_workdir(
         Some(p) => Ok(p),
         None => mkdir_single_component(vfs, &norm),
     }
+}
+
+/// Expands a `--rootfs` root mount into the ordered mount stack:
+/// 1. `rootfs` (must be `Mount::Bind` or `Mount::Overlay` at `/`)
+/// 2. `/proc` (identity mount; switched to `Mount::Proc` in Step 2)
+/// 3. `/sys:ro` (only when `sys_dir` exists on the host)
+/// 4. `/dev` (identity mount)
+/// 5. Ephemeral RW `/tmp` (unless `user_mounts` already mounts `/tmp`)
+/// 6. `user_mounts` appended last so explicit overrides always win.
+pub(super) fn expand_rootfs_mounts(
+    rootfs: Mount,
+    user_mounts: Vec<Mount>,
+    sys_dir: &Path,
+) -> Result<(Vec<Mount>, Option<tempfile::TempDir>)> {
+    if !matches!(rootfs, Mount::Bind { .. } | Mount::Overlay { .. }) {
+        bail!(
+            "rootfs mount must be Bind or Overlay, got: {}",
+            rootfs.to_os_string().to_string_lossy()
+        );
+    }
+    if vfs::normalize_path(rootfs.mount_point()) != Path::new("/") {
+        bail!(
+            "rootfs mount point must be '/', got '{}'",
+            rootfs.mount_point().display()
+        );
+    }
+
+    let has_user_tmp = user_mounts
+        .iter()
+        .any(|m| vfs::normalize_path(m.mount_point()) == Path::new("/tmp"));
+
+    let mut mounts = Vec::with_capacity(5 + user_mounts.len());
+    mounts.push(rootfs);
+    mounts.push(Mount::Identity {
+        mount_point: PathBuf::from("/proc"),
+        host: PathBuf::from("/proc"),
+        mode: None,
+    });
+    if sys_dir.is_dir() {
+        mounts.push(Mount::Identity {
+            mount_point: PathBuf::from("/sys"),
+            host: sys_dir.to_path_buf(),
+            mode: Some(vfs::AccessMode::ReadOnly),
+        });
+    }
+    mounts.push(Mount::Identity {
+        mount_point: PathBuf::from("/dev"),
+        host: PathBuf::from("/dev"),
+        mode: None,
+    });
+
+    let ephemeral_tmp = if has_user_tmp {
+        None
+    } else {
+        let dir = tempfile::Builder::new()
+            .prefix("mirage-rootfs-tmp-")
+            .tempdir()
+            .context("Failed to create ephemeral /tmp directory for --rootfs")?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o1777));
+        }
+        mounts.push(Mount::Bind {
+            mount_point: PathBuf::from("/tmp"),
+            host: dir.path().to_path_buf(),
+            mode: Some(vfs::AccessMode::ReadWrite),
+        });
+        Some(dir)
+    };
+
+    mounts.extend(user_mounts);
+    debug!(?mounts, "Expanded --rootfs layout macro");
+    Ok((mounts, ephemeral_tmp))
+}
+
+fn build_vfs_and_workdir(
+    rootfs: Option<Mount>,
+    mounts: Vec<Mount>,
+    work_dir: Option<OsString>,
+    stats: Shared<ProgramStats>,
+    host_cwd: &Path,
+    mkdir: bool,
+) -> Result<(VFS, Option<OsString>)> {
+    let (effective_mounts, ephemeral_tmp, effective_work_dir) = if let Some(root) = rootfs {
+        let (expanded, tmp) = expand_rootfs_mounts(root, mounts, Path::new("/sys"))?;
+        (
+            expanded,
+            tmp,
+            work_dir.or_else(|| Some(OsString::from("/"))),
+        )
+    } else {
+        (mounts, None, work_dir)
+    };
+
+    let mut vfs = VFS::from_mounts(effective_mounts, stats, host_cwd, mkdir)
+        .context("Failed to build VFS mount stack")?;
+    if let Some(dir) = ephemeral_tmp {
+        vfs.attach_temp_dir(dir);
+    }
+    Ok((vfs, effective_work_dir))
 }
 
 impl Bootstrap {
@@ -1321,6 +1455,7 @@ impl Bootstrap {
     pub fn new(opts: BootstrapOptions) -> Result<Self> {
         let BootstrapOptions {
             mounts,
+            rootfs,
             stats,
             host_cwd,
             host_env,
@@ -1350,11 +1485,12 @@ impl Bootstrap {
             &identity.hostname,
         )?;
 
-        // Construct the VFS from the caller's mount list. Relative host paths
-        // are resolved against the host CWD, and missing host directories are
-        // optionally created (`mkdir`).
-        let vfs = VFS::from_mounts(mounts, stats.clone(), &host_cwd, mkdir)
-            .context("Failed to build VFS mount stack")?;
+        // Construct the VFS from the caller's mount list (expanding `--rootfs`
+        // macro mounts first when configured). Relative host paths are resolved
+        // against the host CWD, and missing host directories are optionally
+        // created (`mkdir`).
+        let (vfs, work_dir) =
+            build_vfs_and_workdir(rootfs, mounts, work_dir, stats.clone(), &host_cwd, mkdir)?;
 
         // Resolve the guest workdir from args + host CWD + VFS. This is
         // bootstrap-only backwards mapping (the host CWD predates mirage).
@@ -2364,6 +2500,7 @@ impl Bootstrap {
     pub(crate) fn new_closure(opts: BootstrapOptions, closure: ClosureSpec) -> Result<Bootstrap> {
         let BootstrapOptions {
             mounts,
+            rootfs,
             stats,
             host_cwd,
             host_env,
@@ -2385,8 +2522,8 @@ impl Bootstrap {
 
         Self::validate_identity_names(&identity)?;
 
-        let vfs = VFS::from_mounts(mounts, stats.clone(), &host_cwd, mkdir)
-            .context("Failed to build VFS mount stack")?;
+        let (vfs, work_dir) =
+            build_vfs_and_workdir(rootfs, mounts, work_dir, stats.clone(), &host_cwd, mkdir)?;
 
         let guest_workdir = vfs::resolve_guest_workdir(&vfs, &host_cwd, work_dir.as_deref());
         let host_workdir = resolve_host_workdir(&vfs, &guest_workdir, mkdir)?;

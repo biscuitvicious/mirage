@@ -1613,3 +1613,79 @@ fn test_overlay_absent_layer_parsing_and_validation() -> io::Result<()> {
 
     Ok(())
 }
+
+#[test]
+fn test_mount_parse_rootfs() {
+    use std::ffi::OsStr;
+
+    assert_eq!(
+        Mount::parse_rootfs(OsStr::new("/alpine")).unwrap(),
+        Mount::Bind {
+            mount_point: PathBuf::from("/"),
+            host: PathBuf::from("/alpine"),
+            mode: None,
+        }
+    );
+    assert_eq!(
+        Mount::parse_rootfs(OsStr::new("/alpine:ro")).unwrap(),
+        Mount::Bind {
+            mount_point: PathBuf::from("/"),
+            host: PathBuf::from("/alpine"),
+            mode: Some(AccessMode::ReadOnly),
+        }
+    );
+    assert_eq!(
+        Mount::parse_rootfs(OsStr::new("/alpine:rw")).unwrap(),
+        Mount::Bind {
+            mount_point: PathBuf::from("/"),
+            host: PathBuf::from("/alpine"),
+            mode: Some(AccessMode::ReadWrite),
+        }
+    );
+    assert_eq!(
+        Mount::parse_rootfs(OsStr::new("rel/alpine")).unwrap(),
+        Mount::Bind {
+            mount_point: PathBuf::from("/"),
+            host: PathBuf::from("rel/alpine"),
+            mode: None,
+        }
+    );
+    assert_eq!(
+        Mount::parse_rootfs(OsStr::new("/lo:lo,/up:up")).unwrap(),
+        Mount::Overlay {
+            mount_point: PathBuf::from("/"),
+            layers: vec![
+                OverlayLayer::Lower {
+                    path: PathBuf::from("/lo"),
+                },
+                OverlayLayer::Upper {
+                    path: PathBuf::from("/up"),
+                    work: None,
+                },
+            ],
+        }
+    );
+    assert_eq!(
+        Mount::parse_rootfs(OsStr::new("/lo:lo,/up:up:/wk:wk")).unwrap(),
+        Mount::Overlay {
+            mount_point: PathBuf::from("/"),
+            layers: vec![
+                OverlayLayer::Lower {
+                    path: PathBuf::from("/lo"),
+                },
+                OverlayLayer::Upper {
+                    path: PathBuf::from("/up"),
+                    work: Some(PathBuf::from("/wk")),
+                },
+            ],
+        }
+    );
+
+    // Invalid / rejected specs.
+    for bad in ["", "ro", "rw", "empty", "absent", "/dir:shadow", "/:/dir"] {
+        assert!(
+            Mount::parse_rootfs(OsStr::new(bad)).is_err(),
+            "expected parse_rootfs({bad:?}) to fail"
+        );
+    }
+}

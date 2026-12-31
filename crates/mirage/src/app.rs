@@ -43,6 +43,30 @@ impl TypedValueParser for MountValueParser {
     }
 }
 
+/// Clap value parser for `--rootfs` specs (plain directory, `:ro`/`:rw`, or overlay).
+#[derive(Clone)]
+struct RootfsValueParser;
+
+impl TypedValueParser for RootfsValueParser {
+    type Value = Mount;
+
+    fn parse_ref(
+        &self,
+        _cmd: &clap::Command,
+        _arg: Option<&clap::Arg>,
+        value: &OsStr,
+    ) -> Result<Self::Value, clap::Error> {
+        Mount::parse_rootfs(value).map_err(|e| {
+            let mut err = clap::Error::new(clap::error::ErrorKind::ValueValidation);
+            err.insert(
+                clap::error::ContextKind::InvalidValue,
+                clap::error::ContextValue::String(format!("invalid rootfs spec: {}", e)),
+            );
+            err
+        })
+    }
+}
+
 /// Clap value parser for virtual UTS names (`--hostname`, `--domainname`).
 ///
 /// Host names are raw byte sequences, not UTF-8, so the value stays an
@@ -86,6 +110,13 @@ pub struct Args {
     ///   -m /mnt:/lo:lo,/up:up:/w:wk   overlay with lower+upper+workdir
     #[arg(short = 'm', long, value_parser = MountValueParser, value_name = "MOUNT_SPEC")]
     mount: Vec<Mount>,
+
+    /// Root filesystem layout macro: mount SPEC (directory bind or overlay) at
+    /// `/`, wire `/proc`, `/sys:ro` (if present), `/dev`, and ephemeral RW
+    /// `/tmp`, default `workdir` to `/`, and imply `--clear-env`.
+    /// User `-m` mounts apply after the macro mounts so overrides always win.
+    #[arg(long, value_parser = RootfsValueParser, value_name = "SPEC")]
+    rootfs: Option<Mount>,
 
     /// Create host mount directories if they don't exist (like `mkdir -p`).
     /// Without this flag, a missing host path causes an error.
@@ -189,13 +220,15 @@ where
         (Stdio::Inherit, Stdio::Inherit, Stdio::Inherit)
     };
 
+    let clear_env = app_args.clear_env || app_args.rootfs.is_some();
     let exit_status = Bootstrap::run(BootstrapOptions {
         mounts: app_args.mount,
+        rootfs: app_args.rootfs,
         work_dir: app_args.work_dir,
         mkdir: app_args.mkdir,
         cmd,
         args: cmd_and_args,
-        clear_env: app_args.clear_env,
+        clear_env,
         env_vars: app_args.env_vars,
         stdin,
         stdout,
@@ -541,5 +574,36 @@ mod tests {
         ]);
         assert_eq!(args.mount.len(), 1);
         assert!(matches!(args.mount[0], Mount::Overlay { .. }));
+    }
+
+    #[test]
+    fn test_cli_rootfs_parser() {
+        let bind = Args::parse_from(["mirage", "--rootfs", "/alpine", "--", "/bin/sh"]);
+        assert_eq!(
+            bind.rootfs,
+            Some(Mount::Bind {
+                mount_point: PathBuf::from("/"),
+                host: PathBuf::from("/alpine"),
+                mode: None,
+            })
+        );
+
+        let ovl = Args::parse_from([
+            "mirage",
+            "--rootfs",
+            "/lo:lo,/up:up",
+            "-m",
+            "/data:/host:ro",
+            "--",
+            "/bin/sh",
+        ]);
+        assert!(matches!(ovl.rootfs, Some(Mount::Overlay { .. })));
+        assert_eq!(ovl.mount.len(), 1);
+
+        for bad in ["empty", "ro"] {
+            let err =
+                Args::try_parse_from(["mirage", "--rootfs", bad, "--", "/bin/sh"]).unwrap_err();
+            assert_eq!(err.kind(), clap::error::ErrorKind::ValueValidation);
+        }
     }
 }

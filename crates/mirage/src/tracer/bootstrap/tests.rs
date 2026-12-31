@@ -23,7 +23,11 @@ fn default_hostname() -> &'static OsStr {
 #[test]
 fn test_default_inherits_all_host_vars() {
     assert!(!BootstrapOptions::default().clear_env);
-    assert!(!Mirage::new().clear_env);
+    assert!(
+        !Mirage::new()
+            .into_options(OsString::from("cmd"), Vec::new())
+            .clear_env
+    );
 
     let mut host_env = HashMap::new();
     host_env.insert(
@@ -1147,5 +1151,146 @@ fn test_resolve_host_workdir_branches() {
     assert_eq!(
         resolve_host_workdir(&detached_vfs, Path::new("/"), false).unwrap(),
         PathBuf::new()
+    );
+}
+
+#[test]
+fn test_expand_rootfs_mounts_and_temp_dir_lifecycle() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root_dir = tmp.path().join("root");
+    let fake_sys = tmp.path().join("sys");
+    let user_data = tmp.path().join("data");
+    let user_tmp = tmp.path().join("user_tmp");
+    for d in [&root_dir, &fake_sys, &user_data, &user_tmp] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+
+    // 1. With /sys present and no user /tmp override: root, /proc, /sys:ro, /dev, ephemeral /tmp, then user mounts.
+    let (mounts, ephem) = expand_rootfs_mounts(
+        Mount::Bind {
+            mount_point: PathBuf::from("/"),
+            host: root_dir.clone(),
+            mode: None,
+        },
+        vec![Mount::Bind {
+            mount_point: PathBuf::from("/data"),
+            host: user_data.clone(),
+            mode: Some(super::super::vfs::AccessMode::ReadOnly),
+        }],
+        &fake_sys,
+    )
+    .unwrap();
+    let ephem = ephem.expect("expected ephemeral /tmp tempdir");
+    let ephem_path = ephem.path().to_path_buf();
+    assert!(ephem_path.is_dir());
+    let mount_points: Vec<&Path> = mounts.iter().map(|m| m.mount_point()).collect();
+    assert_eq!(
+        mount_points,
+        vec![
+            Path::new("/"),
+            Path::new("/proc"),
+            Path::new("/sys"),
+            Path::new("/dev"),
+            Path::new("/tmp"),
+            Path::new("/data"),
+        ]
+    );
+    assert_eq!(
+        mounts[2],
+        Mount::Identity {
+            mount_point: PathBuf::from("/sys"),
+            host: fake_sys.clone(),
+            mode: Some(super::super::vfs::AccessMode::ReadOnly),
+        }
+    );
+
+    // Attaching temp dir to VFS removes it automatically when VFS drops.
+    let mut vfs = VFS::default();
+    vfs.attach_temp_dir(ephem);
+    assert!(ephem_path.is_dir());
+    drop(vfs);
+    assert!(!ephem_path.exists());
+
+    // 2. With /sys missing and user /tmp override: omits /sys and skips ephemeral tempdir.
+    let missing_sys = tmp.path().join("no_such_sys");
+    let (mounts, ephem) = expand_rootfs_mounts(
+        Mount::Bind {
+            mount_point: PathBuf::from("/"),
+            host: root_dir.clone(),
+            mode: None,
+        },
+        vec![Mount::Bind {
+            mount_point: PathBuf::from("/tmp"),
+            host: user_tmp,
+            mode: None,
+        }],
+        &missing_sys,
+    )
+    .unwrap();
+    assert!(ephem.is_none());
+    let mount_points: Vec<&Path> = mounts.iter().map(|m| m.mount_point()).collect();
+    assert_eq!(
+        mount_points,
+        vec![
+            Path::new("/"),
+            Path::new("/proc"),
+            Path::new("/dev"),
+            Path::new("/tmp"),
+        ]
+    );
+
+    // 3. Invalid rootfs variant and non-root mount point fail.
+    assert!(
+        expand_rootfs_mounts(
+            Mount::Empty {
+                mount_point: PathBuf::from("/"),
+            },
+            vec![],
+            &missing_sys,
+        )
+        .is_err()
+    );
+    assert!(
+        expand_rootfs_mounts(
+            Mount::Bind {
+                mount_point: PathBuf::from("/not_root"),
+                host: root_dir,
+                mode: None,
+            },
+            vec![],
+            &missing_sys,
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn test_mirage_rootfs_clear_env_matrix() {
+    assert!(!Mirage::new().into_options("c".into(), vec![]).clear_env);
+    assert!(
+        Mirage::new()
+            .rootfs("/alpine")
+            .into_options("c".into(), vec![])
+            .clear_env
+    );
+    assert!(
+        !Mirage::new()
+            .rootfs("/alpine")
+            .clear_env(false)
+            .into_options("c".into(), vec![])
+            .clear_env
+    );
+    assert!(
+        !Mirage::new()
+            .clear_env(false)
+            .rootfs("/alpine")
+            .into_options("c".into(), vec![])
+            .clear_env
+    );
+    assert!(
+        Mirage::new()
+            .clear_env(true)
+            .into_options("c".into(), vec![])
+            .clear_env
     );
 }
