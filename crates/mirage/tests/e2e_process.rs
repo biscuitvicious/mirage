@@ -12475,9 +12475,10 @@ fn test_overlay_absent_layer_truth_table() -> Result<()> {
 /// (only default `PATH` and virtual `HOSTNAME`, no `HOME`/`TERM` leaks).
 #[test]
 fn test_clear_env_vs_default_inherit_e2e() -> Result<()> {
-    let mirage_bin = env!("CARGO_BIN_EXE_mirage");
+    let mirage_bin = std::env::var_os("MIRAGE_BIN_PATH")
+        .unwrap_or_else(|| std::ffi::OsString::from(env!("CARGO_BIN_EXE_mirage")));
     let run_cli = |args: &[&str]| -> Result<String> {
-        let out = std::process::Command::new(mirage_bin)
+        let out = std::process::Command::new(&mirage_bin)
             .env("MIRAGE_E2E_INHERIT_PROBE", "from_host")
             .env("HOME", "/fake/home")
             .env("TERM", "fake-term")
@@ -13343,8 +13344,11 @@ fn test_spawn_async_16_workers_no_sigchld_stalls() -> Result<()> {
             format!("w-{i}")
         );
     }
+    // Under parallel e2e_process execution on mobile devices, SPAWN_LOCK/CPU
+    // contention pushes the 16-worker batch to ~7s (standalone is ~1.5s),
+    // whereas actual 500ms-per-stop SIGCHLD wakeup stealing stalls well past 15s.
     assert!(
-        elapsed < std::time::Duration::from_secs(if cfg!(target_os = "android") { 5 } else { 2 }),
+        elapsed < std::time::Duration::from_secs(if cfg!(target_os = "android") { 15 } else { 2 }),
         "16 concurrent spawn_async workers stalled: took {elapsed:?}"
     );
     Ok(())
