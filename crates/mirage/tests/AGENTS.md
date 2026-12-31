@@ -8,7 +8,7 @@ All E2E integration tests compile into a single Cargo integration test binary (`
 
 | File | Focus |
 |------|-------|
-| `e2e.rs` | Crate root: `define_gauntlet_env!()`, `define_gauntlet_test_template!()`, `define_alpine_test_template!()`, and shared helpers (`block_on`, `get_host_uname`, `guest_kernel_release`, `guest_supports_close_range`, `guest_supports_openat2`, `find_unused_fd`, `is_perm_denied`, `host_allows_*`) |
+| `e2e.rs` | Crate root: `define_gauntlet_env!()`, `define_gauntlet_test_template!()`, `define_gauntlet_lib_test_template!()`, `define_gauntlet_bin_test_template!()`, `define_alpine_test_template!()`, and shared helpers (`block_on`, `find_unused_fd`) |
 | `e2e/bench.rs` | Benchmark tests (ignored by default): `io_loop` / `mixed` / `tar_stress` workloads on blocking and async `run_async` pump paths (`bench::`) |
 | `e2e/bootstrap.rs` | Bootstrap hygiene (root-jail exec, inherited-fd, large payload), shell/execve/shebang parsing, non-UTF-8 args/env, `--clear-env`, scratch dynamic growth |
 | `e2e/fds_and_ipc.rs` | `close_range`, `dup2`/`dup3`, synthetic FDs, lower FD CoW protection, `AF_UNIX` bind/connect/dgram/`SCM_RIGHTS`, inotify/fanotify watchers |
@@ -53,7 +53,7 @@ Each `#[apply(gauntlet_test)]` generates **9 cases** (host) — the merged defau
 
 On-device (`remote_exec = "adb"`): 7 alpine-only cases (bind/overlay × bpf on/off binary + `alpine_bind_lib`, `alpine_overlay_lib`, `alpine_overlay_bpf_off_lib`).
 
-The `lib` backend exercises the embedded library in-process (`Mirage::run` in the test thread); `bin` runs the `mirage` CLI. The process-API tests (`e2e/process.rs`) skip the binary-backend cases via `if !gauntlet.is_library() { return Ok(()); }` — the embedder API only exists in-process; the binary backend keeps full coverage through the report-terminator suites. Additional seccomp-disabled coverage lives in the `alpine_overlay_bpf_off` case of `alpine_test` (used by `e2e/real_world.rs`).
+The `lib` backend exercises the embedded library in-process (`Mirage::run` in the test thread); `bin` runs the `mirage` CLI. Library-only tests (process API and in-guest closures) use `#[apply(gauntlet_lib_test)]` (5 host / 3 adb variants), and binary-only tests (e.g. `test_seccomp_bpf_filter`, which asserts on TCP-forwarded logs) use `#[apply(gauntlet_bin_test)]` (5 host / 2 adb variants). Additional seccomp-disabled coverage lives in the `alpine_overlay_bpf_off` case of `alpine_test` (used by `e2e/real_world.rs`).
 
 Alpine tests need rootfs at path in `Alpine::new()` (defaults to `/dev/shm`). Missing = skipped.
 
@@ -63,10 +63,11 @@ The suite runs on Android 11 (kernel 5.4) through current kernels. Syscalls
 missing on old kernels return ENOSYS, so tests that exercise them early-return
 (skip) when the guest kernel predates them:
 
-- `guest_kernel_release()` parses `get_host_uname()[2]` into a padded
+- `gauntlet::caps::kernel_release()` parses `caps::host_uname()[2]` into a padded
   `[major, minor, patch]` once per process.
-- `guest_supports_close_range()` — Linux 5.9+ (`close_range`).
-- `guest_supports_openat2()` — Linux 5.6+ (`openat2`).
+- `gauntlet::caps::supports_close_range()` — Linux 5.9+ (`close_range`).
+- `gauntlet::caps::supports_openat2()` — Linux 5.6+ (`openat2`).
+- `gauntlet::caps::supports_fchmodat2()` — Linux 6.6+ (`fchmodat2`).
 
 Only tests *about* those syscalls use them as their subject. Tests that merely
 need a "syscall the seccomp filter traces" use a universally available one

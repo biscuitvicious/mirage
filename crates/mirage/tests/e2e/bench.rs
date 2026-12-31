@@ -1,6 +1,6 @@
 use std::fs::write;
 
-use crate::{GAUNTLET_ENV, block_on, gauntlet_test};
+use crate::{GAUNTLET_ENV, block_on, gauntlet_lib_test, gauntlet_test};
 use gauntlet::*;
 use mirage::AccessMode;
 use rstest::rstest;
@@ -90,7 +90,7 @@ fn test_mixed_io_and_nop(#[case] gauntlet: Gauntlet) -> Result<()> {
 /// Phase 11: the same io_loop workload driven through the **async**
 /// hypervisor loop (`Mirage::run_async`). The tracer stats should match the
 /// blocking path — the loop mechanics differ, the ptrace stop cost does not.
-#[apply(gauntlet_test)]
+#[apply(gauntlet_lib_test)]
 #[ignore = "benchmark"]
 fn test_io_loop_read_close_async(#[case] gauntlet: Gauntlet) -> Result<()> {
     let gauntlet = gauntlet.with_tmp_bind_mount("/work", None, |bind| {
@@ -98,12 +98,8 @@ fn test_io_loop_read_close_async(#[case] gauntlet: Gauntlet) -> Result<()> {
         Ok(())
     });
     let scout = gauntlet.env.scout.clone();
-    let mut mounts = gauntlet.mounts.clone();
-    mounts.push(scout.mount());
     gauntlet::init_bench_tracing();
-    let mirage = mirage::Mirage::new()
-        .mounts(mounts)
-        .seccomp(gauntlet.seccomp);
+    let mirage = gauntlet.with_mount(scout.mount()).mirage();
     let iterations = if gauntlet.seccomp { 500 } else { 50 };
     let status = block_on(mirage.clone().run_async(
         scout.guest_cmd.to_string_lossy().into_owned(),
@@ -129,7 +125,7 @@ fn test_io_loop_read_close_async(#[case] gauntlet: Gauntlet) -> Result<()> {
 }
 
 /// Phase 11: the mixed nop+io workload through the async pump loop.
-#[apply(gauntlet_test)]
+#[apply(gauntlet_lib_test)]
 #[ignore = "benchmark"]
 fn test_mixed_io_and_nop_async(#[case] gauntlet: Gauntlet) -> Result<()> {
     let gauntlet = gauntlet.with_tmp_bind_mount("/work", None, |bind| {
@@ -137,12 +133,8 @@ fn test_mixed_io_and_nop_async(#[case] gauntlet: Gauntlet) -> Result<()> {
         Ok(())
     });
     let scout = gauntlet.env.scout.clone();
-    let mut mounts = gauntlet.mounts.clone();
-    mounts.push(scout.mount());
     gauntlet::init_bench_tracing();
-    let mirage = mirage::Mirage::new()
-        .mounts(mounts)
-        .seccomp(gauntlet.seccomp);
+    let mirage = gauntlet.with_mount(scout.mount()).mirage();
     let status = block_on(mirage.run_async(
         scout.guest_cmd.to_string_lossy().into_owned(),
         [
@@ -158,7 +150,7 @@ fn test_mixed_io_and_nop_async(#[case] gauntlet: Gauntlet) -> Result<()> {
 }
 
 /// Phase 11: the tar-stress workload through the async pump loop.
-#[apply(gauntlet_test)]
+#[apply(gauntlet_lib_test)]
 #[ignore = "benchmark"]
 fn test_tar_stress_async(#[case] gauntlet: Gauntlet) -> Result<()> {
     let alpine_tar = gauntlet.env.alpine.tar_path();
@@ -189,12 +181,8 @@ echo "tar_stress: $N parallel roundtrips OK ($FILES_A files each)" >&2
         .with_tmp_bind_mount("/work", None, |_| Ok(()))
         .with_bind_mount(TAR_GUEST_PATH, alpine_tar, AccessMode::ReadOnly);
     let scout = gauntlet.env.scout.clone();
-    let mut mounts = gauntlet.mounts.clone();
-    mounts.push(scout.mount());
     gauntlet::init_bench_tracing();
-    let mirage = mirage::Mirage::new()
-        .mounts(mounts)
-        .seccomp(gauntlet.seccomp);
+    let mirage = gauntlet.with_mount(scout.mount()).mirage();
     let status = block_on(mirage.run_async(
         scout.guest_cmd.to_string_lossy().into_owned(),
         ["-t", "2", "-s", &script],
@@ -208,7 +196,7 @@ echo "tar_stress: $N parallel roundtrips OK ($FILES_A files each)" >&2
 /// handling but shares a single thread; the threads parallelize stops at the
 /// cost of N hypervisor threads. Reports both walls so the trade-off is
 /// measurable, not asserted.
-#[apply(gauntlet_test)]
+#[apply(gauntlet_lib_test)]
 #[ignore = "benchmark"]
 fn test_many_guests_one_loop_vs_threads(#[case] gauntlet: Gauntlet) -> Result<()> {
     const N: usize = 4;
@@ -221,11 +209,7 @@ fn test_many_guests_one_loop_vs_threads(#[case] gauntlet: Gauntlet) -> Result<()
         Ok(())
     });
     let scout = gauntlet.env.scout.clone();
-    let mut mounts = gauntlet.mounts.clone();
-    mounts.push(scout.mount());
-    let mirage = mirage::Mirage::new()
-        .mounts(mounts)
-        .seccomp(gauntlet.seccomp);
+    let mirage = gauntlet.with_mount(scout.mount()).mirage();
     let cmd = scout.guest_cmd.to_string_lossy().into_owned();
     let args = ["io_loop", "/work/payload.bin", "2000", "4096"];
 

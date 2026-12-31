@@ -17,6 +17,7 @@
 | `Scout` | `scout.rs` | Embedded binary manager. Lazy-extracts scout to temp file. |
 | `Alpine` / `AlpineTar` | `alpine.rs` | Alpine minirootfs manager. Fetches pinned `3.25.1` tarballs on demand with SHA-256 verification (via `ensure_alpine_tar` / `scripts/fetch-alpine.sh`); tarballs are gitignored. |
 | `Mount` | `mount.rs` | Mount spec: bind, overlay, or identity. |
+| `caps` | `caps.rs` | Cached kernel-version (`host_uname`, `kernel_release`, `supports_openat2`, `supports_close_range`, `supports_fchmodat2`) and host-FS/SELinux (`is_perm_denied`, `allows_mkfifo`, `allows_mknod_sock`, `allows_hard_link`, `allows_unix_bind`, `allows_user_xattr`, `allows_o_tmpfile`) probes. |
 | `TestError` | `error.rs` | Custom error wrapping `anyhow::Error` that intercepts early exits (via `?`) and marks the context as failed for preservation. |
 | `Result` | `error.rs` | Standard result type alias `Result<T, TestError>` used as the return type in test methods. |
 
@@ -51,7 +52,7 @@ fn test_something(#[case] gauntlet: Gauntlet) -> Result<()> {
 
 Generates **9 variants** (host): `host_passthru`, `host_bind`, `host_overlay` × `binary`/`lib` backends, plus `alpine_bind_lib` (Alpine minirootfs bind, library backend) and the two seccomp-off `host_overlay_bpf_off` (binary) / `host_overlay_bpf_off_lib` (library) cases. On-device (`remote_exec = "adb"`): 7 alpine-only cases (bind/overlay × bpf on/off binary + `alpine_bind_lib`, `alpine_overlay_lib`, `alpine_overlay_bpf_off_lib`). `alpine_test` (3, incl. the seccomp-off `alpine_overlay_bpf_off` variant) is used by `tests/e2e/real_world.rs`.
 
-**`gauntlet_test` is the single default matrix** — the mount/VFS suites and the process-API suite (`crates/mirage/tests/e2e/process.rs`) both ride it. The process-API tests skip the binary-backend cases (`if !gauntlet.is_library() { return Ok(()); }` — see `Gauntlet::is_library()`): the embedder API (`Command::start()` — live `mirage::Child` — and `Command::output()`) only exists in-process; the binary backend keeps full coverage through the report-terminator suites.
+**`gauntlet_lib_test` (5 host / 3 adb)** is the library-only subset of `gauntlet_test` for embedder API and in-guest closure tests so binary variants are never instantiated just to skip. **`gauntlet_bin_test` (5 host / 2 adb)** is the binary-only matrix (seccomp on by default, for CLI/TCP-log tests like `test_seccomp_bpf_filter`).
 
 The library backend runs `Mirage::run` **in-process** in the test thread — possible because the Phase 3 `posix_spawn` + `.init_array` trampoline eliminated `fork()`, so embedding from a multithreaded process is safe (no `std::env` locks to trip). stdio is wired by passing raw pipe write FDs via the `stdin_fd`/`stdout_fd`/`stderr_fd` builder methods, which `posix_spawn_file_actions` redirect in the child only.
 

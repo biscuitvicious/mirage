@@ -3,7 +3,7 @@
 ## Roadmap & Status
 
 - [x] **Step 1 (Action)** — [Fix Latent Bugs, Collapse Runner into Gauntlet, and Unify Config Knobs](#step-1-action--fix-latent-bugs-collapse-runner-into-gauntlet-and-unify-config-knobs)
-- [ ] **Step 2 (Action)** — [Right-Size Test Matrices (`gauntlet_lib_test`, `gauntlet_bin_test`) and Centralize Capability Probes (`gauntlet::caps`)](#step-2-action--right-size-test-matrices-gauntlet_lib_test-gauntlet_bin_test-and-centralize-capability-probes-gauntletcaps)
+- [x] **Step 2 (Action)** — [Right-Size Test Matrices (`gauntlet_lib_test`, `gauntlet_bin_test`) and Centralize Capability Probes (`gauntlet::caps`)](#step-2-action--right-size-test-matrices-gauntlet_lib_test-gauntlet_bin_test-and-centralize-capability-probes-gauntletcaps)
 - [ ] **Step 3 (Action)** — [Declarative `FsTree` Fixture Seeding and Unified `MountSpec` Algebra](#step-3-action--declarative-fstree-fixture-seeding-and-unified-mountspec-algebra)
 - [ ] **Step 4 (Action)** — [Composable Post-Run Assertions (`OutputCheck`, `PathCheck`, `OverlayCheck`, `BindCheck`)](#step-4-action--composable-post-run-assertions-outputcheck-pathcheck-overlaycheck-bindcheck)
 - [ ] **Step 5 (Action)** — [First-Class In-Guest Probe Toolkit (`gauntlet::probe` + `gauntlet_probe!`) and Runtime/IPC/Identity Closure Migration](#step-5-action--first-class-in-guest-probe-toolkit-gauntletprobe--gauntlet_probe-and-runtimeipcidentity-closure-migration)

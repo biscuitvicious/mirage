@@ -161,6 +161,76 @@ macro_rules! define_gauntlet_test_template {
     };
 }
 
+/// Defines the library-only `gauntlet_lib_test` rstest template (the in-process
+/// subset of `gauntlet_test`) for embedder API and in-guest closure tests so
+/// binary-backend variants are never instantiated just to return `Ok(())`.
+///
+/// Local builds: 5 variants (`host_passthru_lib`, `host_bind_lib`,
+/// `host_overlay_lib`, `alpine_bind_lib`, `host_overlay_bpf_off_lib`).
+/// Remote builds (`cfg(remote_exec = "adb")`): 3 alpine-only variants.
+#[cfg(not(remote_exec = "adb"))]
+#[macro_export]
+macro_rules! define_gauntlet_lib_test_template {
+    () => {
+        #[template]
+        #[rstest]
+        #[case::host_passthru_lib(::gauntlet::Gauntlet::host_passthru(&GAUNTLET_ENV).via_library())]
+        #[case::host_bind_lib(::gauntlet::Gauntlet::host_bind(&GAUNTLET_ENV).via_library())]
+        #[case::host_overlay_lib(::gauntlet::Gauntlet::host_overlay(&GAUNTLET_ENV).via_library())]
+        #[case::alpine_bind_lib(::gauntlet::Gauntlet::alpine_bind(&GAUNTLET_ENV).via_library())]
+        #[case::host_overlay_bpf_off_lib(
+                    ::gauntlet::Gauntlet::host_overlay(&GAUNTLET_ENV).via_library().bpf_off()
+                )]
+        fn gauntlet_lib_test(#[case] gauntlet: ::gauntlet::Gauntlet) {}
+    };
+}
+
+#[cfg(remote_exec = "adb")]
+#[macro_export]
+macro_rules! define_gauntlet_lib_test_template {
+    () => {
+        #[template]
+        #[rstest]
+        #[case::alpine_bind_lib(::gauntlet::Gauntlet::alpine_bind(&GAUNTLET_ENV).via_library())]
+        #[case::alpine_overlay_lib(::gauntlet::Gauntlet::alpine_overlay(&GAUNTLET_ENV).via_library())]
+        #[case::alpine_overlay_bpf_off_lib(
+            ::gauntlet::Gauntlet::alpine_overlay(&GAUNTLET_ENV).via_library().bpf_off()
+        )]
+        fn gauntlet_lib_test(#[case] gauntlet: ::gauntlet::Gauntlet) {}
+    };
+}
+
+/// Defines the binary-only `gauntlet_bin_test` rstest template (seccomp enabled
+/// by default so tests such as `test_seccomp_bpf_filter` can toggle `.bpf_off()`
+/// explicitly). Used for tests that require the CLI backend (e.g. TCP log
+/// capture).
+#[cfg(not(remote_exec = "adb"))]
+#[macro_export]
+macro_rules! define_gauntlet_bin_test_template {
+    () => {
+        #[template]
+        #[rstest]
+        #[case::host_passthru_bin(::gauntlet::Gauntlet::host_passthru(&GAUNTLET_ENV).via_binary())]
+        #[case::host_bind_bin(::gauntlet::Gauntlet::host_bind(&GAUNTLET_ENV).via_binary())]
+        #[case::host_overlay_bin(::gauntlet::Gauntlet::host_overlay(&GAUNTLET_ENV).via_binary())]
+        #[case::alpine_bind_bin(::gauntlet::Gauntlet::alpine_bind(&GAUNTLET_ENV).via_binary())]
+        #[case::alpine_overlay_bin(::gauntlet::Gauntlet::alpine_overlay(&GAUNTLET_ENV).via_binary())]
+        fn gauntlet_bin_test(#[case] gauntlet: ::gauntlet::Gauntlet) {}
+    };
+}
+
+#[cfg(remote_exec = "adb")]
+#[macro_export]
+macro_rules! define_gauntlet_bin_test_template {
+    () => {
+        #[template]
+        #[rstest]
+        #[case::alpine_bind_bin(::gauntlet::Gauntlet::alpine_bind(&GAUNTLET_ENV).via_binary())]
+        #[case::alpine_overlay_bin(::gauntlet::Gauntlet::alpine_overlay(&GAUNTLET_ENV).via_binary())]
+        fn gauntlet_bin_test(#[case] gauntlet: ::gauntlet::Gauntlet) {}
+    };
+}
+
 /// Defines the 3-variant `alpine_test` rstest template.
 ///
 /// Generates Alpine rootfs variants:

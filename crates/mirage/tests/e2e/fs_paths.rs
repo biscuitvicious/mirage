@@ -5,7 +5,7 @@ use std::{
     os::unix::fs::symlink,
 };
 
-use crate::{GAUNTLET_ENV, gauntlet_test, guest_supports_openat2};
+use crate::{GAUNTLET_ENV, gauntlet_lib_test, gauntlet_test};
 use anyhow::anyhow;
 use gauntlet::{Result, *};
 use mirage::{AccessMode, GuestResult, register_guest_entrypoint};
@@ -39,7 +39,7 @@ fn test_symlink_traversal(#[case] gauntlet: Gauntlet) -> Result<()> {
 #[apply(gauntlet_test)]
 fn test_complex_symlink_chain(#[case] gauntlet: Gauntlet) -> Result<()> {
     // /etc/os-release doesn't exist on Android hosts — skip gracefully
-    if !gauntlet.root().join("etc/os-release").exists() {
+    if !gauntlet.has_os_release() {
         return Ok(());
     }
     fn read_os_name(path: &str) -> Result<String> {
@@ -76,7 +76,7 @@ fn test_complex_symlink_chain(#[case] gauntlet: Gauntlet) -> Result<()> {
 
 #[apply(gauntlet_test)]
 fn test_openat2_copy_up(#[case] gauntlet: Gauntlet) -> Result<()> {
-    if !guest_supports_openat2() {
+    if !caps::supports_openat2() {
         return Ok(()); // kernel < 5.6: openat2 returns ENOSYS
     }
     // Scout openat2 takes flags as a decimal integer.
@@ -705,11 +705,8 @@ sys.exit(1)
 /// Directory `lseek` virtualization (`rewinddir`, `seekdir`, `telldir`,
 /// `SEEK_CUR`, `SEEK_END`) stays consistent with Mirage's `ReaddirSession`
 /// without breaking normal regular-file `lseek`.
-#[apply(gauntlet_test)]
+#[apply(gauntlet_lib_test)]
 fn test_dir_lseek_rewinddir_seekdir_telldir(#[case] gauntlet: Gauntlet) -> Result<()> {
-    if !gauntlet.is_library() {
-        return Ok(());
-    }
     let gauntlet = gauntlet.with_tmp_bind_mount("/work", AccessMode::ReadWrite, |host| {
         fs::write(host.join("a.txt"), "0123456789")?;
         fs::write(host.join("b.txt"), "b")?;
@@ -851,13 +848,9 @@ fn test_dir_lseek_rewinddir_seekdir_telldir(#[case] gauntlet: Gauntlet) -> Resul
 /// (`utime`, `utimes`, `futimesat`) must go through Mirage's VFS merge, CoW,
 /// RO `EROFS` guards, and synthetic FD handling.
 #[cfg(target_arch = "x86_64")]
-#[apply(gauntlet_test)]
+#[apply(gauntlet_lib_test)]
 fn test_legacy_getdents_and_utime_family(#[case] gauntlet: Gauntlet) -> Result<()> {
     use std::{os::unix::fs::MetadataExt, path::PathBuf};
-
-    if !gauntlet.is_library() {
-        return Ok(());
-    }
 
     let mut ovl_lower = PathBuf::new();
     let mut ovl_upper = PathBuf::new();
@@ -1280,11 +1273,8 @@ fn test_legacy_getdents_and_utime_family(#[case] gauntlet: Gauntlet) -> Result<(
 /// fail with `ENOTDIR` instead of returning fake `"."`/`".."`, and `lseek` on
 /// a directory FD before the first `getdents` (and past-EOF `SEEK_CUR(0)`)
 /// must stay consistent with Mirage's readdir session.
-#[apply(gauntlet_test)]
+#[apply(gauntlet_lib_test)]
 fn test_getdents_regular_file_enotdir_and_pre_read_lseek(#[case] gauntlet: Gauntlet) -> Result<()> {
-    if !gauntlet.is_library() {
-        return Ok(());
-    }
     let gauntlet = gauntlet.with_basic_tmp_overlay_mount("/work", |ovl| {
         fs::write(ovl.lower("reg.txt"), "hello")?;
         fs::write(ovl.lower("other.txt"), "world")?;
@@ -1363,14 +1353,10 @@ fn test_getdents_regular_file_enotdir_and_pre_read_lseek(#[case] gauntlet: Gaunt
 /// `O_NOFOLLOW`, `O_PATH`, accmode `3`, `O_CREAT|O_EXCL`, virtual ancestor
 /// `O_WRONLY`/`O_RDWR` (`EISDIR`), `mkdir` `Links::Stop`, and
 /// `AT_SYMLINK_NOFOLLOW` on `fchownat`/`faccessat2`.
-#[apply(gauntlet_test)]
+#[apply(gauntlet_lib_test)]
 fn test_open_nofollow_opath_accmode3_excl_mkdir_and_virtual_eisdir(
     #[case] gauntlet: Gauntlet,
 ) -> Result<()> {
-    if !gauntlet.is_library() {
-        return Ok(());
-    }
-
     let ovl_tmp = tempfile::tempdir()?;
     let ovl_lower = ovl_tmp.path().join("lo");
     let ovl_upper = ovl_tmp.path().join("up");
@@ -1590,14 +1576,10 @@ fn test_open_nofollow_opath_accmode3_excl_mkdir_and_virtual_eisdir(
 /// `O_TMPFILE` FD tracking (no false `EBUSY` on mount root), `AT_EMPTY_PATH`
 /// across `newfstatat`/`statx`/`fchownat`/`linkat`/`execveat`, and
 /// `execveat(..., AT_SYMLINK_NOFOLLOW)`.
-#[apply(gauntlet_test)]
+#[apply(gauntlet_lib_test)]
 fn test_o_tmpfile_and_at_empty_path_across_stat_chown_link_exec(
     #[case] gauntlet: Gauntlet,
 ) -> Result<()> {
-    if !gauntlet.is_library() {
-        return Ok(());
-    }
-
     let ovl_tmp = tempfile::tempdir()?;
     let ovl_lower = ovl_tmp.path().join("lo");
     let ovl_upper = ovl_tmp.path().join("up");
@@ -1866,9 +1848,9 @@ fn test_o_tmpfile_and_at_empty_path_across_stat_chown_link_exec(
 /// `RESOLVE_IN_ROOT`, `RESOLVE_NO_SYMLINKS`, `RESOLVE_NO_MAGICLINKS`,
 /// `RESOLVE_NO_XDEV`, and invalid combinations) in VFS resolution and clear
 /// path-resolution flags before calling the host kernel with a rewritten path.
-#[apply(gauntlet_test)]
+#[apply(gauntlet_lib_test)]
 fn test_openat2_resolve_flags_semantics(#[case] gauntlet: Gauntlet) -> Result<()> {
-    if !gauntlet.is_library() {
+    if !caps::supports_openat2() {
         return Ok(());
     }
 
@@ -2148,14 +2130,10 @@ fn test_openat2_resolve_flags_semantics(#[case] gauntlet: Gauntlet) -> Result<()
 /// Linux path resolution semantics: trailing slashes, left-to-right `..` after
 /// symlink expansion, intermediate component existence/dir checks, empty path
 /// `ENOENT`, and >255 total component traversals within `MAXSYMLINKS = 40`.
-#[apply(gauntlet_test)]
+#[apply(gauntlet_lib_test)]
 fn test_path_trailing_slash_dotdot_empty_and_deep_symlinks(
     #[case] gauntlet: Gauntlet,
 ) -> Result<()> {
-    if !gauntlet.is_library() {
-        return Ok(());
-    }
-
     let ovl_tmp = tempfile::tempdir()?;
     let ovl_lower = ovl_tmp.path().join("lo");
     let ovl_upper = ovl_tmp.path().join("up");
@@ -2459,12 +2437,8 @@ fn test_path_trailing_slash_dotdot_empty_and_deep_symlinks(
 /// never clobbers CWD, `getcwd` runs at entry (exact guest buffer fit, no host
 /// byte leak on `ERANGE`, `ENOENT` on whiteouted CWD), and `/proc` magic links
 /// handle `thread-self`, `tgid`, `task/<tid>`, `.` segments, and synthetic FDs.
-#[apply(gauntlet_test)]
+#[apply(gauntlet_lib_test)]
 fn test_chdir_getcwd_symlink_and_procfs_magic_links(#[case] gauntlet: Gauntlet) -> Result<()> {
-    if !gauntlet.is_library() {
-        return Ok(());
-    }
-
     let ovl_tmp = tempfile::tempdir()?;
     let ovl_lower = ovl_tmp.path().join("lo");
     let ovl_upper = ovl_tmp.path().join("up");

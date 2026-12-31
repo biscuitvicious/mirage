@@ -4,7 +4,7 @@ use std::{
     path::PathBuf,
 };
 
-use crate::{GAUNTLET_ENV, gauntlet_test};
+use crate::{GAUNTLET_ENV, gauntlet_lib_test, gauntlet_test};
 use gauntlet::{Result, *};
 use mirage::{AccessMode, GuestResult, register_guest_entrypoint};
 use rstest::rstest;
@@ -526,14 +526,10 @@ fn probe_fd_table(gauntlet: &Gauntlet) -> String {
 /// > 64 KiB), preserve non-return syscall argument registers across rewritten
 /// path and failed `execve` syscalls, and survive concurrent multithreaded
 /// first-syscall `mmap_injection` without SIGKILLing the guest.
-#[apply(gauntlet_test)]
+#[apply(gauntlet_lib_test)]
 fn test_scratch_dynamic_growth_large_execve_and_register_restoration(
     #[case] gauntlet: Gauntlet,
 ) -> Result<()> {
-    if !gauntlet.is_library() {
-        return Ok(());
-    }
-
     let tmp = tempfile::tempdir()?;
     let rw = tmp.path().join("rw");
     fs::create_dir_all(&rw)?;
@@ -956,14 +952,10 @@ fn test_clear_env_vs_default_inherit_e2e() -> Result<()> {
 /// scripts and virtualized ELF binaries, passes the original invoked symlink
 /// path to `#!` interpreters, and returns `ELOOP` (never bailing) on symlink
 /// loops.
-#[apply(gauntlet_test)]
+#[apply(gauntlet_lib_test)]
 fn test_execve_argv0_exec_perms_shebang_symlink_and_eloop(
     #[case] gauntlet: Gauntlet,
 ) -> Result<()> {
-    if !gauntlet.is_library() {
-        return Ok(());
-    }
-
     use std::os::unix::fs::PermissionsExt;
 
     let tmp = tempfile::tempdir()?;

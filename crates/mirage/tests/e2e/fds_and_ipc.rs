@@ -4,10 +4,7 @@ use std::{
     io,
 };
 
-use crate::{
-    GAUNTLET_ENV, find_unused_fd, gauntlet_test, guest_supports_close_range,
-    guest_supports_openat2, host_allows_unix_bind,
-};
+use crate::{GAUNTLET_ENV, find_unused_fd, gauntlet_lib_test, gauntlet_test};
 use gauntlet::{Result, *};
 use mirage::{AccessMode, GuestResult, register_guest_entrypoint};
 use rstest::rstest;
@@ -18,7 +15,7 @@ use rstest_reuse::apply;
 /// correctly and returns expected values.
 #[apply(gauntlet_test)]
 fn test_close_range_basic(#[case] gauntlet: Gauntlet) -> Result<()> {
-    if !guest_supports_close_range() {
+    if !caps::supports_close_range() {
         return Ok(()); // kernel < 5.9: close_range returns ENOSYS
     }
     gauntlet
@@ -31,7 +28,7 @@ fn test_close_range_basic(#[case] gauntlet: Gauntlet) -> Result<()> {
 
 #[apply(gauntlet_test)]
 fn test_close_range_fd_tracking(#[case] gauntlet: Gauntlet) -> Result<()> {
-    if !guest_supports_close_range() || !guest_supports_openat2() {
+    if !caps::supports_close_range() || !caps::supports_openat2() {
         return Ok(()); // needs close_range (5.9+) and openat2 (5.6+)
     }
     let gauntlet = gauntlet.with_tmp_bind_mount("/work", None, |_| Ok(()));
@@ -62,7 +59,7 @@ fn test_close_range_fd_tracking(#[case] gauntlet: Gauntlet) -> Result<()> {
 
 #[apply(gauntlet_test)]
 fn test_close_range_cloexec_flag(#[case] gauntlet: Gauntlet) -> Result<()> {
-    if !guest_supports_close_range() {
+    if !caps::supports_close_range() {
         return Ok(()); // kernel < 5.9: close_range returns ENOSYS
     }
     gauntlet
@@ -75,7 +72,7 @@ fn test_close_range_cloexec_flag(#[case] gauntlet: Gauntlet) -> Result<()> {
 
 #[apply(gauntlet_test)]
 fn test_close_range_unshare_flag(#[case] gauntlet: Gauntlet) -> Result<()> {
-    if !guest_supports_close_range() {
+    if !caps::supports_close_range() {
         return Ok(()); // kernel < 5.9: close_range returns ENOSYS
     }
     gauntlet
@@ -88,7 +85,7 @@ fn test_close_range_unshare_flag(#[case] gauntlet: Gauntlet) -> Result<()> {
 
 #[apply(gauntlet_test)]
 fn test_close_range_error_isolation(#[case] gauntlet: Gauntlet) -> Result<()> {
-    if !guest_supports_close_range() {
+    if !caps::supports_close_range() {
         return Ok(()); // kernel < 5.9: close_range returns ENOSYS
     }
     let gauntlet = gauntlet.with_basic_tmp_overlay_mount("/work", |overlay| {
@@ -144,13 +141,10 @@ fn test_close_range_error_isolation(#[case] gauntlet: Gauntlet) -> Result<()> {
 /// clear stale `synthetic_fds` state, handle self-dup as a no-op, validate
 /// `dup3` arguments on synthetic FDs, and clear `fd_paths` when overwriting
 /// with a non-path FD (e.g., a pipe).
-#[apply(gauntlet_test)]
+#[apply(gauntlet_lib_test)]
 fn test_dup2_dup3_overwrite_cleans_up_readdir_and_synthetic_fd(
     #[case] gauntlet: Gauntlet,
 ) -> Result<()> {
-    if !gauntlet.is_library() {
-        return Ok(());
-    }
     let gauntlet = gauntlet
         .with_tmp_bind_mount("/virt_dup/dir_a", AccessMode::ReadWrite, |host| {
             fs::write(host.join("only_in_a.txt"), "a")?;
@@ -534,14 +528,10 @@ fn test_dup2_dup3_overwrite_cleans_up_readdir_and_synthetic_fd(
 }
 
 /// Mirage's VFS while passing abstract/non-Unix sockets through untouched.
-#[apply(gauntlet_test)]
+#[apply(gauntlet_lib_test)]
 fn test_af_unix_bind_connect_and_watchers(#[case] gauntlet: Gauntlet) -> Result<()> {
     use mirage::{Mount, tracer::vfs::OverlayLayer};
     use std::path::PathBuf;
-
-    if !gauntlet.is_library() {
-        return Ok(());
-    }
 
     // Use short host tempdirs (/tmp on Linux, /data/local/tmp on Android) so rewritten AF_UNIX host paths stay
     // well within Linux's 108-byte UNIX_PATH_MAX across every gauntlet case.
@@ -584,7 +574,7 @@ fn test_af_unix_bind_connect_and_watchers(#[case] gauntlet: Gauntlet) -> Result<
     ];
     let gauntlet = gauntlet.with_extra_mounts(mounts);
 
-    let allow_unix_bind = host_allows_unix_bind(rw_tmp.path());
+    let allow_unix_bind = caps::allows_unix_bind(rw_tmp.path());
     let mirage = gauntlet.mirage();
     let probe = register_guest_entrypoint!(
         &mirage,
@@ -1006,14 +996,10 @@ fn test_af_unix_bind_connect_and_watchers(#[case] gauntlet: Gauntlet) -> Result<
 /// connectionless `SOCK_DGRAM` (`sendto`, `sendmsg`, `sendmmsg`, `recvfrom`,
 /// `recvmsg`, `recvmmsg`) address virtualization & reverse-mapping, and
 /// `SCM_RIGHTS` FD passing into VFS-tracked `fd_paths`.
-#[apply(gauntlet_test)]
+#[apply(gauntlet_lib_test)]
 fn test_af_unix_dgram_send_recv_socknames_and_scm_rights(#[case] gauntlet: Gauntlet) -> Result<()> {
-    if !gauntlet.is_library() {
-        return Ok(());
-    }
-
     let rw_tmp = tempfile::tempdir()?;
-    if !host_allows_unix_bind(rw_tmp.path()) {
+    if !caps::allows_unix_bind(rw_tmp.path()) {
         return Ok(());
     }
     let ovl_tmp = tempfile::tempdir()?;
@@ -1502,14 +1488,10 @@ fn test_af_unix_dgram_send_recv_socknames_and_scm_rights(#[case] gauntlet: Gaunt
 /// with pipes/sockets, `dup2(synth, pipe)` EOF, `fcntl(F_GETFD/F_SETFD/F_GETFL)`,
 /// `fchdir(synth_fd)`, `O_CLOEXEC` pruning on `execve` (no ghost FD hijack),
 /// and shared open-file-description `readdir` offset across `dup`.
-#[apply(gauntlet_test)]
+#[apply(gauntlet_lib_test)]
 fn test_synthetic_fd_kernel_backed_cloexec_fchdir_dup_shared_offset(
     #[case] gauntlet: Gauntlet,
 ) -> Result<()> {
-    if !gauntlet.is_library() {
-        return Ok(());
-    }
-
     let ovl_tmp = tempfile::tempdir()?;
     let ovl_lower = ovl_tmp.path().join("lo");
     let ovl_upper = ovl_tmp.path().join("up");
@@ -1824,14 +1806,10 @@ fn test_synthetic_fd_kernel_backed_cloexec_fchdir_dup_shared_offset(
 /// while keeping `fstat(fd)` coherent; `O_PATH` FDs and invalid FDs (`fchown(-1)`)
 /// must return `EBADF`; open-but-unlinked writable FDs must succeed on
 /// `ftruncate`/`fchmod` instead of returning `ENOENT`.
-#[apply(gauntlet_test)]
+#[apply(gauntlet_lib_test)]
 fn test_lower_fd_cow_protection_unlinked_fd_and_fchown_ebadf(
     #[case] gauntlet: Gauntlet,
 ) -> Result<()> {
-    if !gauntlet.is_library() {
-        return Ok(());
-    }
-
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
     let tmp = tempfile::tempdir()?;
@@ -1846,18 +1824,7 @@ fn test_lower_fd_cow_protection_unlinked_fd_and_fchown_ebadf(
     let lo_mtime_before = fs::symlink_metadata(&lo_f)?.mtime();
 
     // Probe xattr support on tmpfs/host FS.
-    let probe_f = tmp.path().join("xattr_probe");
-    fs::write(&probe_f, "x")?;
-    let probe_c = std::ffi::CString::new(probe_f.to_str().unwrap()).unwrap();
-    let xattr_supported = unsafe {
-        libc::lsetxattr(
-            probe_c.as_ptr(),
-            c"user.s15_probe".as_ptr(),
-            c"ok".as_ptr().cast(),
-            2,
-            0,
-        )
-    } == 0;
+    let xattr_supported = caps::allows_user_xattr(tmp.path());
 
     fs::write(lo.join("opath.txt"), "opath_lo")?;
     fs::write(lo.join("unlinked_rw.txt"), "0123456789")?;

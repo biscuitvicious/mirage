@@ -1,6 +1,6 @@
 use std::{fs, io};
 
-use crate::{GAUNTLET_ENV, gauntlet_test};
+use crate::{GAUNTLET_ENV, gauntlet_lib_test, gauntlet_test};
 use gauntlet::{Result, *};
 use mirage::{GuestResult, Stdio, register_guest_entrypoint};
 use rstest::rstest;
@@ -248,13 +248,10 @@ fn test_nested_fork_chain(#[case] gauntlet: Gauntlet) -> Result<()> {
 /// and `cwd` with the parent thread, `clone3` bad pointer must return `EFAULT`,
 /// and `close_range(..., CLOSE_RANGE_UNSHARE)` in a worker thread must not
 /// wipe out sibling threads' `fd_paths`.
-#[apply(gauntlet_test)]
+#[apply(gauntlet_lib_test)]
 fn test_clone3_thread_shares_fd_and_cwd_and_close_range_unshare(
     #[case] gauntlet: Gauntlet,
 ) -> Result<()> {
-    if !gauntlet.is_library() {
-        return Ok(());
-    }
     let gauntlet = gauntlet.with_basic_tmp_overlay_mount("/work", |ovl| {
         fs::create_dir_all(ovl.lower("sub"))?;
         fs::write(ovl.lower("sub/f.txt"), "from_thread")?;
@@ -390,15 +387,12 @@ fn test_clone3_thread_shares_fd_and_cwd_and_close_range_unshare(
 /// thread's state onto the TGID at `PTRACE_EVENT_EXEC`, kill sibling threads
 /// cleanly, keep VFS mounts working in the new image, and preserve the new
 /// image's exit code.
-#[apply(gauntlet_test)]
+#[apply(gauntlet_lib_test)]
 fn test_non_leader_thread_execve_succeeds_and_preserves_exit_code(
     #[case] gauntlet: Gauntlet,
 ) -> Result<()> {
     use std::os::unix::process::ExitStatusExt;
 
-    if !gauntlet.is_library() {
-        return Ok(());
-    }
     let gauntlet = gauntlet.with_basic_tmp_overlay_mount("/work", |ovl| {
         fs::write(ovl.lower("hello.txt"), "hello_non_leader")?;
         Ok(())
@@ -443,11 +437,8 @@ fn test_non_leader_thread_execve_succeeds_and_preserves_exit_code(
 /// `vfork()` followed by `execve()` in the child must not wipe the parent's
 /// `TracerScratchArea`, and `fork()` children must receive independent scratch
 /// allocators rather than aliasing the parent's free list.
-#[apply(gauntlet_test)]
+#[apply(gauntlet_lib_test)]
 fn test_fork_scratch_isolation_and_vfork_exec(#[case] gauntlet: Gauntlet) -> Result<()> {
-    if !gauntlet.is_library() {
-        return Ok(());
-    }
     let gauntlet = gauntlet.with_basic_tmp_overlay_mount("/work", |ovl| {
         fs::write(ovl.lower("data.txt"), "scratch_ok")?;
         Ok(())
@@ -514,15 +505,11 @@ fn test_fork_scratch_isolation_and_vfork_exec(#[case] gauntlet: Gauntlet) -> Res
 /// A forked child's `exit_group(0)` must never overwrite the root process's
 /// `ExitStatus` (e.g. when the root later dies from a signal), and a root's
 /// `exit_group(code)` must mask `code & 0xff` just like Linux `waitpid`.
-#[apply(gauntlet_test)]
+#[apply(gauntlet_lib_test)]
 fn test_exit_group_child_does_not_clobber_root_status_and_masks_8bit(
     #[case] gauntlet: Gauntlet,
 ) -> Result<()> {
     use std::os::unix::process::ExitStatusExt;
-
-    if !gauntlet.is_library() {
-        return Ok(());
-    }
 
     // 1. Child calls _exit(0), then root dies of SIGUSR1.
     let mirage1 = gauntlet.mirage();
@@ -565,13 +552,10 @@ fn test_exit_group_child_does_not_clobber_root_status_and_masks_8bit(
 
 /// Real guest `SIGSTOP`, `SIGTSTP`, `SIGCONT`, `SIGTRAP`, and `SIGSYS` signals
 /// must be delivered faithfully (never swallowed or stuck in `PTRACE_LISTEN`).
-#[apply(gauntlet_test)]
+#[apply(gauntlet_lib_test)]
 fn test_signals_sigstop_sigtstp_sigcont_sigtrap_sigsys_delivery(
     #[case] gauntlet: Gauntlet,
 ) -> Result<()> {
-    if !gauntlet.is_library() {
-        return Ok(());
-    }
     let mirage = gauntlet.mirage();
     let probe = register_guest_entrypoint!(&mirage, |_unused: ()| -> GuestResult<(), String> {
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -747,13 +731,10 @@ fn test_signals_sigstop_sigtstp_sigcont_sigtrap_sigsys_delivery(
 
 /// A worker thread exiting must NOT close the thread group's active readdir
 /// sessions while sibling threads are still iterating directories.
-#[apply(gauntlet_test)]
+#[apply(gauntlet_lib_test)]
 fn test_worker_thread_exit_preserves_main_thread_readdir_session(
     #[case] gauntlet: Gauntlet,
 ) -> Result<()> {
-    if !gauntlet.is_library() {
-        return Ok(());
-    }
     let gauntlet = gauntlet.with_basic_tmp_overlay_mount("/work", |ovl| {
         for i in 0..40 {
             fs::write(ovl.lower(&format!("entry_{i:02}.txt")), "x")?;

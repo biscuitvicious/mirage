@@ -4,7 +4,7 @@ use std::{
     path::PathBuf,
 };
 
-use crate::{GAUNTLET_ENV, gauntlet_test, host_allows_mkfifo};
+use crate::{GAUNTLET_ENV, gauntlet_lib_test, gauntlet_test};
 use gauntlet::{Result, *};
 use mirage::{AccessMode, GuestResult, Mount, register_guest_entrypoint};
 use rstest::rstest;
@@ -125,7 +125,7 @@ fn test_e2e_symlink_traversal_across_overlay(#[case] gauntlet: Gauntlet) -> Resu
 #[case::alpine_bind(Gauntlet::alpine_bind(&GAUNTLET_ENV))]
 fn test_root_readonly_integrity_bind(#[case] gauntlet: Gauntlet) -> Result<()> {
     // /etc/os-release doesn't exist on Android hosts — skip gracefully
-    if !gauntlet.root().join("etc/os-release").exists() {
+    if !gauntlet.has_os_release() {
         return Ok(());
     }
     // Verify we can read os-release via the guest view
@@ -149,7 +149,7 @@ fn test_root_readonly_integrity_bind(#[case] gauntlet: Gauntlet) -> Result<()> {
 #[case::alpine_overlay(Gauntlet::alpine_overlay(&GAUNTLET_ENV))]
 fn test_root_readonly_integrity_overlay(#[case] gauntlet: Gauntlet) -> Result<()> {
     // /etc/os-release doesn't exist on Android hosts — skip gracefully
-    if !gauntlet.root().join("etc/os-release").exists() {
+    if !gauntlet.has_os_release() {
         return Ok(());
     }
     // Verify we can read os-release via the guest view
@@ -356,7 +356,7 @@ fn test_rename_transparent_to_virtual(#[case] gauntlet: Gauntlet) -> Result<()> 
 #[apply(gauntlet_test)]
 fn test_read_only_enforcement(#[case] gauntlet: Gauntlet) -> Result<()> {
     // /etc/os-release doesn't exist on Android hosts — skip gracefully
-    if !gauntlet.root().join("etc/os-release").exists() {
+    if !gauntlet.has_os_release() {
         return Ok(());
     }
     // 1. Create a Gauntlet with a read-only mount at /work/ro_mount
@@ -690,12 +690,8 @@ fn test_file_bind_inside_overlay(#[case] gauntlet: Gauntlet) -> Result<()> {
 /// mounts (FIFOs), and permit `ftruncate`/`fchmod` on RW file bind FDs; shadowed
 /// older mounts are invisible; unmounted virtual ancestors reject writes with
 /// `EROFS` instead of escaping to host parents.
-#[apply(gauntlet_test)]
+#[apply(gauntlet_lib_test)]
 fn test_mount_root_ro_file_bind_and_shadowed_mounts(#[case] gauntlet: Gauntlet) -> Result<()> {
-    if !gauntlet.is_library() {
-        return Ok(());
-    }
-
     use std::os::unix::fs::MetadataExt;
 
     let tmp = tempfile::tempdir()?;
@@ -712,7 +708,7 @@ fn test_mount_root_ro_file_bind_and_shadowed_mounts(#[case] gauntlet: Gauntlet) 
     fs::create_dir_all(&fb_parent_host)?;
     fs::create_dir_all(fb_parent_host.join("bound.txt"))?; // host dir shadowed by file bind!
     fs::write(&fb_file_host, "0123456789")?;
-    let allow_fifo = host_allows_mkfifo(tmp.path());
+    let allow_fifo = caps::allows_mkfifo(tmp.path());
     if allow_fifo {
         let fifo_c = std::ffi::CString::new(fb_fifo_host.to_str().unwrap()).unwrap();
         assert_eq!(unsafe { libc::mkfifo(fifo_c.as_ptr(), 0o644) }, 0);
@@ -901,14 +897,10 @@ fn test_mount_root_ro_file_bind_and_shadowed_mounts(#[case] gauntlet: Gauntlet) 
 /// VFS resolution cache must stay coherent across negative lookups followed by
 /// creation, Unix epoch `0.0` mtime file deletion/recreation, and suppressed
 /// mutating syscalls (`rename`, `rmdir`, lower-only `unlink`).
-#[apply(gauntlet_test)]
+#[apply(gauntlet_lib_test)]
 fn test_vfs_cache_coherency_epoch_zero_negative_and_suppressed_ops(
     #[case] gauntlet: Gauntlet,
 ) -> Result<()> {
-    if !gauntlet.is_library() {
-        return Ok(());
-    }
-
     let tmp = tempfile::tempdir()?;
     let lo = tmp.path().join("lo");
     let up = tmp.path().join("up");

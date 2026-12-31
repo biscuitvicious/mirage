@@ -6,7 +6,7 @@ use std::{
     time::Duration,
 };
 
-use crate::{GAUNTLET_ENV, block_on, gauntlet_test};
+use crate::{GAUNTLET_ENV, block_on, gauntlet_lib_test};
 use gauntlet::{Result, *};
 use mirage::{AccessMode, GuestError, GuestResult, LineEvent, Stdio, register_guest_entrypoint};
 use rstest::rstest;
@@ -41,11 +41,8 @@ fn drain_pipe(read_end: i32) -> std::sync::mpsc::Receiver<Vec<u8>> {
 
 /// A `Piped` stdout whose parent end is (correctly) held open must NOT SIGPIPE
 /// the guest — a closed parent end would kill it (shell → 141).
-#[apply(gauntlet_test)]
+#[apply(gauntlet_lib_test)]
 fn test_stdio_piped_stdout_kept_open(#[case] gauntlet: Gauntlet) -> Result<()> {
-    if !gauntlet.is_library() {
-        return Ok(());
-    }
     let status = gauntlet
         .run_sh("printf 'hello stdout' && exit 7")
         .start()? // stdout/stderr are Piped by default
@@ -61,11 +58,8 @@ fn test_stdio_piped_stdout_kept_open(#[case] gauntlet: Gauntlet) -> Result<()> {
 }
 
 /// Same for a `Piped` stderr.
-#[apply(gauntlet_test)]
+#[apply(gauntlet_lib_test)]
 fn test_stdio_piped_stderr_kept_open(#[case] gauntlet: Gauntlet) -> Result<()> {
-    if !gauntlet.is_library() {
-        return Ok(());
-    }
     let status = gauntlet
         .run_sh("echo 'hello stderr' >&2 && exit 6")
         .start()?
@@ -82,11 +76,8 @@ fn test_stdio_piped_stderr_kept_open(#[case] gauntlet: Gauntlet) -> Result<()> {
 
 /// A `Piped` stdin must not matter to a guest that never reads it (the parent
 /// end is held open by the Child for the whole run).
-#[apply(gauntlet_test)]
+#[apply(gauntlet_lib_test)]
 fn test_stdio_piped_stdin_held_open(#[case] gauntlet: Gauntlet) -> Result<()> {
-    if !gauntlet.is_library() {
-        return Ok(());
-    }
     let status = gauntlet
         .run_sh("exit 0")
         .stdin(Stdio::piped())
@@ -98,11 +89,8 @@ fn test_stdio_piped_stdin_held_open(#[case] gauntlet: Gauntlet) -> Result<()> {
 
 /// `cat` of a bound file over a piped stdout: byte-level read-back through the
 /// VFS (bind mount) plus the exit status.
-#[apply(gauntlet_test)]
+#[apply(gauntlet_lib_test)]
 fn test_stdio_piped_stdout_cat_bound_file(#[case] gauntlet: Gauntlet) -> Result<()> {
-    if !gauntlet.is_library() {
-        return Ok(());
-    }
     let gauntlet = gauntlet.with_tmp_bind_mount("/work", AccessMode::ReadOnly, |host| {
         fs::write(host.join("data.txt"), "payload line\n")?;
         Ok(())
@@ -116,11 +104,8 @@ fn test_stdio_piped_stdout_cat_bound_file(#[case] gauntlet: Gauntlet) -> Result<
 /// A `Null` stream must never deadlock, even when the guest writes more than a
 /// pipe buffer (128KB > 64KB) — mis-wiring `Null` as a pipe with no reader
 /// would block the guest forever.
-#[apply(gauntlet_test)]
+#[apply(gauntlet_lib_test)]
 fn test_stdio_null_swallows_large_output(#[case] gauntlet: Gauntlet) -> Result<()> {
-    if !gauntlet.is_library() {
-        return Ok(());
-    }
     let status = gauntlet
         .run_sh("dd if=/dev/zero bs=4096 count=32 2>/dev/null")
         .stdout(Stdio::null())
@@ -132,11 +117,8 @@ fn test_stdio_null_swallows_large_output(#[case] gauntlet: Gauntlet) -> Result<(
 }
 
 /// A `Null` stderr must not disturb the exit code.
-#[apply(gauntlet_test)]
+#[apply(gauntlet_lib_test)]
 fn test_stdio_null_stderr_keeps_exit_code(#[case] gauntlet: Gauntlet) -> Result<()> {
-    if !gauntlet.is_library() {
-        return Ok(());
-    }
     let status = gauntlet
         .run_sh("echo to-stderr >&2 && exit 3")
         .stderr(Stdio::null())
@@ -147,11 +129,8 @@ fn test_stdio_null_stderr_keeps_exit_code(#[case] gauntlet: Gauntlet) -> Result<
 }
 
 /// `quiet()` is the all-`Null` sugar and must not disturb the exit code.
-#[apply(gauntlet_test)]
+#[apply(gauntlet_lib_test)]
 fn test_stdio_quiet_is_all_null(#[case] gauntlet: Gauntlet) -> Result<()> {
-    if !gauntlet.is_library() {
-        return Ok(());
-    }
     let status = gauntlet
         .run_sh("echo loud >&2; echo also-loud; exit 4")
         .quiet()
@@ -162,11 +141,8 @@ fn test_stdio_quiet_is_all_null(#[case] gauntlet: Gauntlet) -> Result<()> {
 }
 
 /// A `Null` stdin must present immediate EOF to the guest, not a blocking pipe.
-#[apply(gauntlet_test)]
+#[apply(gauntlet_lib_test)]
 fn test_stdio_null_stdin_reads_eof(#[case] gauntlet: Gauntlet) -> Result<()> {
-    if !gauntlet.is_library() {
-        return Ok(());
-    }
     let status = gauntlet
         .run_sh("if read line; then exit 1; else exit 0; fi")
         .stdin(Stdio::null())
@@ -178,11 +154,8 @@ fn test_stdio_null_stdin_reads_eof(#[case] gauntlet: Gauntlet) -> Result<()> {
 
 /// All three streams `Piped` at once: three pipes are created, held open for
 /// the guest's lifetime, and closed cleanly when the run finishes.
-#[apply(gauntlet_test)]
+#[apply(gauntlet_lib_test)]
 fn test_stdio_all_piped_together(#[case] gauntlet: Gauntlet) -> Result<()> {
-    if !gauntlet.is_library() {
-        return Ok(());
-    }
     let status = gauntlet
         .run_sh("echo out; echo err >&2; exit 5")
         .stdin(Stdio::piped())
@@ -201,11 +174,8 @@ fn test_stdio_all_piped_together(#[case] gauntlet: Gauntlet) -> Result<()> {
 /// Byte-level capture of a guest's stdout through the FD-override path: the
 /// test owns the pipe, passes its write end via `stdout_fd`, and a thread
 /// drains the read end while the guest runs.
-#[apply(gauntlet_test)]
+#[apply(gauntlet_lib_test)]
 fn test_stdio_fd_override_stdout_bytes(#[case] gauntlet: Gauntlet) -> Result<()> {
-    if !gauntlet.is_library() {
-        return Ok(());
-    }
     let (read_end, write_end) = test_pipe();
     let rx = drain_pipe(read_end);
     let child = gauntlet
@@ -222,11 +192,8 @@ fn test_stdio_fd_override_stdout_bytes(#[case] gauntlet: Gauntlet) -> Result<()>
 /// Byte-level feed into a guest's stdin through the FD-override path: the test
 /// writes into the pipe before running, and the guest must read the exact
 /// bytes.
-#[apply(gauntlet_test)]
+#[apply(gauntlet_lib_test)]
 fn test_stdio_fd_override_stdin_bytes(#[case] gauntlet: Gauntlet) -> Result<()> {
-    if !gauntlet.is_library() {
-        return Ok(());
-    }
     let (read_end, write_end) = test_pipe();
     let payload = b"hello-stdin\n";
     unsafe {
@@ -255,11 +222,8 @@ fn test_stdio_fd_override_stdin_bytes(#[case] gauntlet: Gauntlet) -> Result<()> 
 /// output must land in the caller's pipe (not in a mirage-created pipe the
 /// caller never reads). If `Piped` erroneously won, the drain thread would see
 /// EOF with no bytes and the assertion below would fail.
-#[apply(gauntlet_test)]
+#[apply(gauntlet_lib_test)]
 fn test_stdio_fd_override_wins_over_piped(#[case] gauntlet: Gauntlet) -> Result<()> {
-    if !gauntlet.is_library() {
-        return Ok(());
-    }
     let (read_end, write_end) = test_pipe();
     let rx = drain_pipe(read_end);
     let child = gauntlet
@@ -279,11 +243,8 @@ fn test_stdio_fd_override_wins_over_piped(#[case] gauntlet: Gauntlet) -> Result<
 }
 
 /// `start()` + `wait()` round-trip: the exit status survives the handle.
-#[apply(gauntlet_test)]
+#[apply(gauntlet_lib_test)]
 fn test_child_wait_returns_status(#[case] gauntlet: Gauntlet) -> Result<()> {
-    if !gauntlet.is_library() {
-        return Ok(());
-    }
     let status = gauntlet.run_sh("exit 7").start()?.wait()?;
     assert_eq!(status.code(), Some(7));
     Ok(())
@@ -291,11 +252,8 @@ fn test_child_wait_returns_status(#[case] gauntlet: Gauntlet) -> Result<()> {
 
 /// Piped stdout via `start()`: the caller reads the guest's bytes through the
 /// parent-held read end in the `Child` handle.
-#[apply(gauntlet_test)]
+#[apply(gauntlet_lib_test)]
 fn test_child_piped_stdout_byte_readback(#[case] gauntlet: Gauntlet) -> Result<()> {
-    if !gauntlet.is_library() {
-        return Ok(());
-    }
     use std::io::Read;
     let mut child = gauntlet.run_sh("printf 'hello from guest\\n'").start()?;
     let mut out = File::from(child.stdout.take().expect("stdout end must be present"));
@@ -310,11 +268,8 @@ fn test_child_piped_stdout_byte_readback(#[case] gauntlet: Gauntlet) -> Result<(
 /// Piped stdin via `start()`: the caller feeds bytes into the guest through
 /// the parent-held write end in the `Child` handle, then closes it so the
 /// guest observes EOF.
-#[apply(gauntlet_test)]
+#[apply(gauntlet_lib_test)]
 fn test_child_piped_stdin_feed_and_eof(#[case] gauntlet: Gauntlet) -> Result<()> {
-    if !gauntlet.is_library() {
-        return Ok(());
-    }
     use std::io::Write;
     let mut child = gauntlet
         .run_sh("IFS= read -r line && test \"$line\" = fed-from-parent")
@@ -335,11 +290,8 @@ fn test_child_piped_stdin_feed_and_eof(#[case] gauntlet: Gauntlet) -> Result<()>
 /// `exit_code()` is a non-blocking probe: `None` while the guest runs, `Some`
 /// once it exits. Uses a sleeping guest to make the running window
 /// deterministic.
-#[apply(gauntlet_test)]
+#[apply(gauntlet_lib_test)]
 fn test_child_exit_code_none_while_running_then_some(#[case] gauntlet: Gauntlet) -> Result<()> {
-    if !gauntlet.is_library() {
-        return Ok(());
-    }
     let mut child = gauntlet.run_sh("sleep 1; exit 3").start()?;
     // Must still be running immediately after start() returns.
     assert_eq!(child.exit_code(), None, "guest still running");
@@ -363,11 +315,8 @@ fn test_child_exit_code_none_while_running_then_some(#[case] gauntlet: Gauntlet)
 /// surprise): the hypervisor thread keeps driving it. The guest writes a
 /// marker file through the bind mount after a delay; dropping the handle early
 /// must not prevent it.
-#[apply(gauntlet_test)]
+#[apply(gauntlet_lib_test)]
 fn test_child_dropping_handle_does_not_kill_guest(#[case] gauntlet: Gauntlet) -> Result<()> {
-    if !gauntlet.is_library() {
-        return Ok(());
-    }
     let gauntlet = gauntlet.with_tmp_bind_mount("/work", AccessMode::ReadWrite, |_| Ok(()));
     let _child = gauntlet
         .run_sh("sleep 0.5 && touch /work/done.txt")
@@ -388,11 +337,8 @@ fn test_child_dropping_handle_does_not_kill_guest(#[case] gauntlet: Gauntlet) ->
 }
 
 /// `output()` captures exact stdout and stderr bytes plus the exit status.
-#[apply(gauntlet_test)]
+#[apply(gauntlet_lib_test)]
 fn test_output_captures_stdout_stderr_and_status(#[case] gauntlet: Gauntlet) -> Result<()> {
-    if !gauntlet.is_library() {
-        return Ok(());
-    }
     let out = gauntlet
         .run_sh("printf 'out-1\\n'; printf 'err-1\\n' >&2; exit 5")
         .output()?;
@@ -404,11 +350,8 @@ fn test_output_captures_stdout_stderr_and_status(#[case] gauntlet: Gauntlet) -> 
 
 /// 2MB >> the ~64KB pipe buffer: `output()` drains concurrently with the
 /// hypervisor thread, so the guest never blocks on a full pipe.
-#[apply(gauntlet_test)]
+#[apply(gauntlet_lib_test)]
 fn test_output_mb_scale_no_deadlock(#[case] gauntlet: Gauntlet) -> Result<()> {
-    if !gauntlet.is_library() {
-        return Ok(());
-    }
     let out = gauntlet
         .run_sh("head -c 2000000 /dev/zero | tr '\\0' x")
         .output()?;
@@ -421,11 +364,8 @@ fn test_output_mb_scale_no_deadlock(#[case] gauntlet: Gauntlet) -> Result<()> {
 /// A stream that was not `Piped` is a caller bug: `Child::output()` fails fast
 /// (std `wait_with_output`-style strictness, as an error rather than a panic)
 /// instead of silently returning empty bytes.
-#[apply(gauntlet_test)]
+#[apply(gauntlet_lib_test)]
 fn test_output_fails_fast_non_piped(#[case] gauntlet: Gauntlet) -> Result<()> {
-    if !gauntlet.is_library() {
-        return Ok(());
-    }
     // Neither stream piped → the stdout guard fires.
     let child = gauntlet
         .run_sh("true")
@@ -444,11 +384,8 @@ fn test_output_fails_fast_non_piped(#[case] gauntlet: Gauntlet) -> Result<()> {
 
 /// `stream_output()` delivers chunks in order while the guest is still
 /// running, and the status is collectable afterwards.
-#[apply(gauntlet_test)]
+#[apply(gauntlet_lib_test)]
 fn test_stream_output_chunks_and_exit_code(#[case] gauntlet: Gauntlet) -> Result<()> {
-    if !gauntlet.is_library() {
-        return Ok(());
-    }
     let mut streams = gauntlet
         .run_sh("printf 'aaa'; sleep 1; printf 'bbb'")
         .start()?
@@ -475,11 +412,8 @@ fn test_stream_output_chunks_and_exit_code(#[case] gauntlet: Gauntlet) -> Result
 /// (a `cargo test --quiet`-style producer is visible before its newline),
 /// completed lines arrive as `Line`s, and the final unterminated tail comes
 /// out at EOF. Status is collectable via the streams handle.
-#[apply(gauntlet_test)]
+#[apply(gauntlet_lib_test)]
 fn test_stream_lines_incremental_partial_and_tail(#[case] gauntlet: Gauntlet) -> Result<()> {
-    if !gauntlet.is_library() {
-        return Ok(());
-    }
     let mut streams = gauntlet
         .run_sh("printf 'loading'; sleep 1; printf ' done\\nsecond\\n'; sleep 1; printf 'tail'")
         .start()?
@@ -514,11 +448,8 @@ fn test_stream_lines_incremental_partial_and_tail(#[case] gauntlet: Gauntlet) ->
 
 /// `stream_lines()` via `next_line()`: terminated lines only, with the final
 /// unterminated line still folded in at EOF (std `BufRead` parity).
-#[apply(gauntlet_test)]
+#[apply(gauntlet_lib_test)]
 fn test_stream_lines_next_line_folds_tail(#[case] gauntlet: Gauntlet) -> Result<()> {
-    if !gauntlet.is_library() {
-        return Ok(());
-    }
     let mut streams = gauntlet
         .run_sh("printf 'one\\ntwo\\nunterminated'")
         .start()?
@@ -562,11 +493,8 @@ fn run_pipeline(
 
 /// Text flow through the shared pipe (`printf | grep`-style) plus both exit
 /// statuses.
-#[apply(gauntlet_test)]
+#[apply(gauntlet_lib_test)]
 fn test_pipeline_text_flow_and_statuses(#[case] gauntlet: Gauntlet) -> Result<()> {
-    if !gauntlet.is_library() {
-        return Ok(());
-    }
     let (left, right, out) = run_pipeline(
         &gauntlet,
         ("/bin/sh", &["-ec", "printf 'hello\\nworld\\n'"]),
@@ -581,11 +509,8 @@ fn test_pipeline_text_flow_and_statuses(#[case] gauntlet: Gauntlet) -> Result<()
 /// 2MB >> the ~64KB pipe buffer through the shared pipe: backpressure is
 /// kernel-driven between the two concurrently-running hypervisors — no parent
 /// pumping, no deadlock.
-#[apply(gauntlet_test)]
+#[apply(gauntlet_lib_test)]
 fn test_pipeline_mb_streams_no_deadlock(#[case] gauntlet: Gauntlet) -> Result<()> {
-    if !gauntlet.is_library() {
-        return Ok(());
-    }
     let (left, right, out) = run_pipeline(
         &gauntlet,
         ("/bin/sh", &["-ec", "head -c 2000000 /dev/zero"]),
@@ -600,11 +525,8 @@ fn test_pipeline_mb_streams_no_deadlock(#[case] gauntlet: Gauntlet) -> Result<()
 /// Kernel pipe semantics: when the right guest exits early (closing the read
 /// end), the left guest's next write raises SIGPIPE — a real shell pipeline
 /// behavior, no parent involvement.
-#[apply(gauntlet_test)]
+#[apply(gauntlet_lib_test)]
 fn test_pipeline_early_close_sigpipes_left(#[case] gauntlet: Gauntlet) -> Result<()> {
-    if !gauntlet.is_library() {
-        return Ok(());
-    }
     let (left, right, out) = run_pipeline(
         &gauntlet,
         ("/usr/bin/yes", &[]),
@@ -624,11 +546,8 @@ fn test_pipeline_early_close_sigpipes_left(#[case] gauntlet: Gauntlet) -> Result
 
 /// EOF propagation: when the left guest exits, the right guest sees EOF on
 /// stdin and terminates on its own (no hang waiting for a parent-held end).
-#[apply(gauntlet_test)]
+#[apply(gauntlet_lib_test)]
 fn test_pipeline_eof_propagates_to_right(#[case] gauntlet: Gauntlet) -> Result<()> {
-    if !gauntlet.is_library() {
-        return Ok(());
-    }
     let (left, right, out) =
         run_pipeline(&gauntlet, ("/usr/bin/printf", &["x"]), ("/bin/cat", &[]))?;
     assert_eq!(out, b"x");
@@ -639,11 +558,8 @@ fn test_pipeline_eof_propagates_to_right(#[case] gauntlet: Gauntlet) -> Result<(
 
 /// N guests on ONE hypervisor loop (SIGCHLD-wakeup poll loop): every status
 /// arrives on its own per-child channel, independently and in order.
-#[apply(gauntlet_test)]
+#[apply(gauntlet_lib_test)]
 fn test_start_many_concurrent_statuses(#[case] gauntlet: Gauntlet) -> Result<()> {
-    if !gauntlet.is_library() {
-        return Ok(());
-    }
     let commands: Vec<Command> = (10..18)
         .map(|n| gauntlet.run_sh(format!("exit {n}")))
         .collect();
@@ -659,11 +575,8 @@ fn test_start_many_concurrent_statuses(#[case] gauntlet: Gauntlet) -> Result<()>
 /// The shared loop services the children's piped output itself (no pump
 /// threads): `stream_output()` on multiplexed children registers the read
 /// ends with the loop's poll set via the control channel.
-#[apply(gauntlet_test)]
+#[apply(gauntlet_lib_test)]
 fn test_start_many_stream_output_loop_pipes(#[case] gauntlet: Gauntlet) -> Result<()> {
-    if !gauntlet.is_library() {
-        return Ok(());
-    }
     // Guests stay alive while the streams register (a too-quick guest can
     // finish the whole loop before stream_output() wires its pipe).
     let commands = vec![
@@ -699,11 +612,8 @@ fn test_start_many_stream_output_loop_pipes(#[case] gauntlet: Gauntlet) -> Resul
 /// `sleep`: whether a child registers while the loop is still active, during
 /// loop shutdown, or after the loop has exited, all stdout bytes and exit
 /// codes must be delivered reliably (no lost wakeups or dropped pipe buffers).
-#[apply(gauntlet_test)]
+#[apply(gauntlet_lib_test)]
 fn test_start_many_fast_exit_stream_output(#[case] gauntlet: Gauntlet) -> Result<()> {
-    if !gauntlet.is_library() {
-        return Ok(());
-    }
     const N: usize = 6;
     let commands: Vec<_> = (0..N)
         .map(|i| gauntlet.run_sh(format!("printf 'fast-{i}\\n'; exit {}", 10 + i)))
@@ -732,11 +642,8 @@ fn test_start_many_fast_exit_stream_output(#[case] gauntlet: Gauntlet) -> Result
 /// MB-scale output from several multiplexed guests at once: the loop drains
 /// every registered pipe concurrently with driving the ptrace stops — no
 /// pipe-buffer deadlock, no pump threads.
-#[apply(gauntlet_test)]
+#[apply(gauntlet_lib_test)]
 fn test_start_many_mb_output_no_deadlock(#[case] gauntlet: Gauntlet) -> Result<()> {
-    if !gauntlet.is_library() {
-        return Ok(());
-    }
     let commands = vec![
         gauntlet.run_sh("sleep 1; head -c 1000000 /dev/zero | tr '\\0' x"),
         gauntlet.run_sh("sleep 1; head -c 1000000 /dev/zero | tr '\\0' y"),
@@ -763,13 +670,10 @@ fn test_start_many_mb_output_no_deadlock(#[case] gauntlet: Gauntlet) -> Result<(
 
 /// A bootstrap failure in the batch kills the already-bootstrapped guests
 /// (they are stopped at the execve barrier) and fails `start_many` cleanly.
-#[apply(gauntlet_test)]
+#[apply(gauntlet_lib_test)]
 fn test_start_many_fails_cleanly_on_bad_command(#[case] gauntlet: Gauntlet) -> Result<()> {
     use std::ffi::OsStr;
 
-    if !gauntlet.is_library() {
-        return Ok(());
-    }
     // Probe through the raw mirage API (anyhow::Result): the gauntlet
     // Command's `map_err(Into::into)` converts the error into `TestError`,
     // which marks the current temp as failed — an *expected* error would
@@ -939,11 +843,8 @@ fn spawned_thread_joined_impl(_payload: ()) -> GuestResult<(), String> {
 }
 
 /// Env → result round-trip with a non-trivial typed payload.
-#[apply(gauntlet_test)]
+#[apply(gauntlet_lib_test)]
 fn test_guest_closure_env_result_roundtrip(#[case] gauntlet: Gauntlet) -> Result<()> {
-    if !gauntlet.is_library() {
-        return Ok(());
-    }
     let mirage = gauntlet.mirage();
     let double = register_guest_entrypoint!(&mirage, double_impl);
     let out: DoubleOut = double.run(DoublePayload { value: 21 })?;
@@ -953,11 +854,8 @@ fn test_guest_closure_env_result_roundtrip(#[case] gauntlet: Gauntlet) -> Result
 
 /// The closure's path syscalls are virtualized: it reads a file through a
 /// bind mount (ReadOnly — the entry only reads).
-#[apply(gauntlet_test)]
+#[apply(gauntlet_lib_test)]
 fn test_guest_closure_reads_mounted_file(#[case] gauntlet: Gauntlet) -> Result<()> {
-    if !gauntlet.is_library() {
-        return Ok(());
-    }
     let gauntlet = gauntlet.with_tmp_bind_mount("/work", AccessMode::ReadOnly, |host| {
         fs::write(host.join("data.txt"), "payload line\n")?;
         Ok(())
@@ -979,11 +877,8 @@ fn test_guest_closure_reads_mounted_file(#[case] gauntlet: Gauntlet) -> Result<(
 /// Free-form closure form: `|x: f64, y: f64| Ok(x + y)` — the args become
 /// the serialized payload and the macro returns a *callable* (invocation
 /// semantics: `add(1.0, 2.0)?` maps to `run`).
-#[apply(gauntlet_test)]
+#[apply(gauntlet_lib_test)]
 fn test_guest_entrypoint_callable(#[case] gauntlet: Gauntlet) -> Result<()> {
-    if !gauntlet.is_library() {
-        return Ok(());
-    }
     let mirage = gauntlet.mirage();
     let add = register_guest_entrypoint!(&mirage, |x: f64, y: f64| -> GuestResult<f64, String> {
         Ok(x + y)
@@ -1010,11 +905,8 @@ fn test_guest_entrypoint_callable(#[case] gauntlet: Gauntlet) -> Result<()> {
 
 /// The fn-form caller's typed error: the embedder receives the entry's own
 /// error type (`GuestError::Entry`), not a stringified blob.
-#[apply(gauntlet_test)]
+#[apply(gauntlet_lib_test)]
 fn test_guest_closure_typed_error(#[case] gauntlet: Gauntlet) -> Result<()> {
-    if !gauntlet.is_library() {
-        return Ok(());
-    }
     let mirage = gauntlet.mirage();
     let divide = register_guest_entrypoint!(&mirage, divide_impl);
     assert_eq!(divide.run(DividePayload { a: 10, b: 3 })?, 3);
@@ -1035,11 +927,8 @@ fn test_guest_closure_typed_error(#[case] gauntlet: Gauntlet) -> Result<()> {
 /// The entrypoint is a full guest-side program: lazy-static state, helper
 /// functions, and spawned threads all work — the result combines payload and
 /// state.
-#[apply(gauntlet_test)]
+#[apply(gauntlet_lib_test)]
 fn test_guest_entrypoint_guest_program(#[case] gauntlet: Gauntlet) -> Result<()> {
-    if !gauntlet.is_library() {
-        return Ok(());
-    }
     let mirage = gauntlet.mirage();
     let guest_program = register_guest_entrypoint!(&mirage, guest_program_impl);
     let out = guest_program.run(GuestProgramPayload { seed: 5 })?;
@@ -1055,11 +944,8 @@ fn test_guest_entrypoint_guest_program(#[case] gauntlet: Gauntlet) -> Result<()>
 
 /// The entry's stdout is wired per the builder: `println!` inside the closure
 /// lands in a piped stdout the caller reads.
-#[apply(gauntlet_test)]
+#[apply(gauntlet_lib_test)]
 fn test_guest_closure_prints_to_piped_stdout(#[case] gauntlet: Gauntlet) -> Result<()> {
-    if !gauntlet.is_library() {
-        return Ok(());
-    }
     use std::io::Read;
     let mirage = gauntlet.mirage().stdout(Stdio::piped());
     let print_entry = register_guest_entrypoint!(&mirage, print_impl);
@@ -1074,11 +960,8 @@ fn test_guest_closure_prints_to_piped_stdout(#[case] gauntlet: Gauntlet) -> Resu
 }
 
 /// A panic inside the entry surfaces as a clean typed error through `join`.
-#[apply(gauntlet_test)]
+#[apply(gauntlet_lib_test)]
 fn test_guest_closure_panic_surfaces_error(#[case] gauntlet: Gauntlet) -> Result<()> {
-    if !gauntlet.is_library() {
-        return Ok(());
-    }
     // The entry panics on the *main* thread: dispatch's catch_unwind contains
     // it and `join` surfaces the message via the envelope. Pipe stderr so the
     // default hook's printout (which also runs for caught panics) stays out
@@ -1093,11 +976,8 @@ fn test_guest_closure_panic_surfaces_error(#[case] gauntlet: Gauntlet) -> Result
 
 /// A direct `abort()` from the entry: the guest dies by SIGABRT and `join`
 /// reports the signal death (no envelope for a process death).
-#[apply(gauntlet_test)]
+#[apply(gauntlet_lib_test)]
 fn test_guest_closure_direct_abort(#[case] gauntlet: Gauntlet) -> Result<()> {
-    if !gauntlet.is_library() {
-        return Ok(());
-    }
     let mirage = gauntlet.mirage();
     let abort_entry = register_guest_entrypoint!(&mirage, abort_impl);
     let err = abort_entry.run(());
@@ -1111,13 +991,10 @@ fn test_guest_closure_direct_abort(#[case] gauntlet: Gauntlet) -> Result<()> {
 /// stderr and the *thread* exits — the guest process lives on, so `join`
 /// returns Ok. The embedder chooses detection via the closure, exactly like
 /// `std::thread::spawn`.
-#[apply(gauntlet_test)]
+#[apply(gauntlet_lib_test)]
 fn test_guest_closure_spawned_thread_panic_guest_survives(
     #[case] gauntlet: Gauntlet,
 ) -> Result<()> {
-    if !gauntlet.is_library() {
-        return Ok(());
-    }
     use std::io::Read;
     let mirage = gauntlet.mirage().stderr(Stdio::piped());
     let spawned = register_guest_entrypoint!(&mirage, spawned_thread_panic_unjoined_impl);
@@ -1137,11 +1014,8 @@ fn test_guest_closure_spawned_thread_panic_guest_survives(
 /// The closure joins the panicking thread and propagates the payload with
 /// `resume_unwind` — the panic surfaces through the result envelope, the
 /// same way `handle.join().unwrap()` propagates in std.
-#[apply(gauntlet_test)]
+#[apply(gauntlet_lib_test)]
 fn test_guest_closure_spawned_thread_panic_propagates(#[case] gauntlet: Gauntlet) -> Result<()> {
-    if !gauntlet.is_library() {
-        return Ok(());
-    }
     let mirage = gauntlet.mirage().stderr(Stdio::piped());
     let spawned = register_guest_entrypoint!(&mirage, spawned_thread_joined_impl);
     let err = spawned.run(());
@@ -1155,11 +1029,8 @@ fn test_guest_closure_spawned_thread_panic_propagates(#[case] gauntlet: Gauntlet
 
 /// The no-fork guarantee: an entry runs while sibling threads of the embedder
 /// are busy (a fork-based implementation would risk the std::env lock).
-#[apply(gauntlet_test)]
+#[apply(gauntlet_lib_test)]
 fn test_guest_closure_multithreaded_embedder(#[case] gauntlet: Gauntlet) -> Result<()> {
-    if !gauntlet.is_library() {
-        return Ok(());
-    }
     let mut workers = Vec::new();
     for _ in 0..4 {
         workers.push(thread::spawn(|| {
@@ -1184,11 +1055,8 @@ fn test_guest_closure_multithreaded_embedder(#[case] gauntlet: Gauntlet) -> Resu
 /// until the guest exits. A single guest traces on the plain blocking wait4
 /// loop (no SIGCHLD handler — the lowest per-stop wakeup), so semantics and
 /// performance match `Mirage::run` exactly.
-#[apply(gauntlet_test)]
+#[apply(gauntlet_lib_test)]
 fn test_run_async_exit_status(#[case] gauntlet: Gauntlet) -> Result<()> {
-    if !gauntlet.is_library() {
-        return Ok(());
-    }
     let status = block_on(gauntlet.mirage().run_async("/bin/sh", ["-c", "exit 7"]))?;
     assert_eq!(status.code(), Some(7));
     // Same command via `run` (the blocking loop) for parity.
@@ -1199,11 +1067,8 @@ fn test_run_async_exit_status(#[case] gauntlet: Gauntlet) -> Result<()> {
 
 /// Phase M3: `Mirage::run_async` driven by a real multi-threaded Tokio runtime
 /// reactor (using `tokio::io::unix::AsyncFd` on the SIGCHLD wakeup pipe).
-#[apply(gauntlet_test)]
+#[apply(gauntlet_lib_test)]
 fn test_tokio_run_async_reactor(#[case] gauntlet: Gauntlet) -> Result<()> {
-    if !gauntlet.is_library() {
-        return Ok(());
-    }
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
@@ -1217,11 +1082,8 @@ fn test_tokio_run_async_reactor(#[case] gauntlet: Gauntlet) -> Result<()> {
 
 /// Phase M4: `Mirage::spawn_async` — N guests running concurrently as N Tokio
 /// tasks on a single multi-threaded Tokio runtime.
-#[apply(gauntlet_test)]
+#[apply(gauntlet_lib_test)]
 fn test_spawn_async_many_guests(#[case] gauntlet: Gauntlet) -> Result<()> {
-    if !gauntlet.is_library() {
-        return Ok(());
-    }
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(4)
         .enable_all()
@@ -1249,11 +1111,8 @@ fn test_spawn_async_many_guests(#[case] gauntlet: Gauntlet) -> Result<()> {
 }
 
 /// Phase M4: `Mirage::spawn_async_one` — single guest running as a Tokio task.
-#[apply(gauntlet_test)]
+#[apply(gauntlet_lib_test)]
 fn test_spawn_async_one_guest(#[case] gauntlet: Gauntlet) -> Result<()> {
-    if !gauntlet.is_library() {
-        return Ok(());
-    }
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
@@ -1270,11 +1129,8 @@ fn test_spawn_async_one_guest(#[case] gauntlet: Gauntlet) -> Result<()> {
 
 /// Phase M4: `Mirage::spawn_async` with streamed piped stdout across multiple
 /// async tasks.
-#[apply(gauntlet_test)]
+#[apply(gauntlet_lib_test)]
 fn test_spawn_async_stream_output(#[case] gauntlet: Gauntlet) -> Result<()> {
-    if !gauntlet.is_library() {
-        return Ok(());
-    }
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(3)
         .enable_all()
@@ -1316,11 +1172,8 @@ fn test_spawn_async_stream_output(#[case] gauntlet: Gauntlet) -> Result<()> {
 
 /// Phase M5: Fan-out scaling with 16 concurrent guests on Tokio multi-thread
 /// runtime.
-#[apply(gauntlet_test)]
+#[apply(gauntlet_lib_test)]
 fn test_spawn_async_fanout_16_guests(#[case] gauntlet: Gauntlet) -> Result<()> {
-    if !gauntlet.is_library() {
-        return Ok(());
-    }
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(8)
         .enable_all()
@@ -1351,11 +1204,8 @@ fn test_spawn_async_fanout_16_guests(#[case] gauntlet: Gauntlet) -> Result<()> {
 
 /// Phase M5: Mixed VFS I/O across concurrent guests (virtualized file creation
 /// + streaming).
-#[apply(gauntlet_test)]
+#[apply(gauntlet_lib_test)]
 fn test_spawn_async_mixed_vfs_io(#[case] gauntlet: Gauntlet) -> Result<()> {
-    if !gauntlet.is_library() {
-        return Ok(());
-    }
     let gauntlet = gauntlet.with_tmp_bind_mount("/work", AccessMode::ReadWrite, |_| Ok(()));
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(4)
@@ -1406,11 +1256,8 @@ fn test_spawn_async_mixed_vfs_io(#[case] gauntlet: Gauntlet) -> Result<()> {
 }
 
 /// `spawn_in_guest` + `exit_code` probe + `join`, non-blocking.
-#[apply(gauntlet_test)]
+#[apply(gauntlet_lib_test)]
 fn test_guest_closure_spawn_then_join(#[case] gauntlet: Gauntlet) -> Result<()> {
-    if !gauntlet.is_library() {
-        return Ok(());
-    }
     let mirage = gauntlet.mirage().stdout(Stdio::null());
     let print_entry = register_guest_entrypoint!(&mirage, print_impl);
     let mut task = print_entry.spawn("hi".to_string())?;
@@ -1443,11 +1290,8 @@ fn write_file_impl(payload: WriteFilePayload) -> GuestResult<WriteFileOut, Strin
 /// The closure's writes go through the VFS with CoW semantics: a write to a
 /// path under an overlay mount lands in the overlay's **upper** layer (copy-up
 /// from inside a closure).
-#[apply(gauntlet_test)]
+#[apply(gauntlet_lib_test)]
 fn test_guest_closure_writes_through_overlay(#[case] gauntlet: Gauntlet) -> Result<()> {
-    if !gauntlet.is_library() {
-        return Ok(());
-    }
     let gauntlet = gauntlet.with_basic_tmp_overlay_mount("/work", |overlay| {
         fs::write(overlay.lower("immutable.txt"), "lower content")?;
         Ok(())
@@ -1495,11 +1339,8 @@ fn read_inherited_fd_impl(payload: InheritFdPayload) -> GuestResult<InheritFdOut
 
 /// An inherited pipe read end crosses into the guest (CLOEXEC cleared for the
 /// spawn, restored after); the closure reads it to EOF inside the VFS.
-#[apply(gauntlet_test)]
+#[apply(gauntlet_lib_test)]
 fn test_guest_closure_inherited_pipe_fd(#[case] gauntlet: Gauntlet) -> Result<()> {
-    if !gauntlet.is_library() {
-        return Ok(());
-    }
     let (read_end, write_end) = test_pipe();
     let payload = b"fd-inherited payload";
     unsafe {
@@ -1524,11 +1365,8 @@ fn test_guest_closure_inherited_pipe_fd(#[case] gauntlet: Gauntlet) -> Result<()
 /// Streaming: a producer thread writes > a pipe buffer while the closure
 /// drains the inherited fd incrementally — no full buffering in the parent,
 /// no deadlock (the closure's reads unblock the producer).
-#[apply(gauntlet_test)]
+#[apply(gauntlet_lib_test)]
 fn test_guest_closure_inherited_fd_streaming(#[case] gauntlet: Gauntlet) -> Result<()> {
-    if !gauntlet.is_library() {
-        return Ok(());
-    }
     // The write end must be CLOEXEC: the guest inherits every non-CLOEXEC fd
     // at spawn, so a held-open write end would be inherited too and EOF would
     // never fire. `inherit_fd(read_end)` clears CLOEXEC on the read end only.
@@ -1572,11 +1410,8 @@ fn test_guest_closure_inherited_fd_streaming(#[case] gauntlet: Gauntlet) -> Resu
 /// never announced (no matching `inherit_fd`) is a clean `Err` from `join` —
 /// deterministic, unlike a closed-before-spawn number, whose slot the guest
 /// may have reused for an internal fd (undetectable by number alone).
-#[apply(gauntlet_test)]
+#[apply(gauntlet_lib_test)]
 fn test_guest_closure_inherited_fd_not_announced(#[case] gauntlet: Gauntlet) -> Result<()> {
-    if !gauntlet.is_library() {
-        return Ok(());
-    }
     let (read_end, _write_end) = test_pipe();
     // Deliberately NOT inherit_fd(read_end): the payload claims a number the
     // parent never announced.
@@ -1612,11 +1447,8 @@ fn write_inherited_fd_impl(payload: WriteInheritFdPayload) -> GuestResult<(), St
 /// The closure can also WRITE to an inherited fd — here a socket pair: the
 /// guest writes a response through the inherited end, the parent reads it
 /// from the peer.
-#[apply(gauntlet_test)]
+#[apply(gauntlet_lib_test)]
 fn test_guest_closure_inherited_socket_writeback(#[case] gauntlet: Gauntlet) -> Result<()> {
-    if !gauntlet.is_library() {
-        return Ok(());
-    }
     use std::io::Read;
     let (a, mut b) = UnixStream::pair()?;
     let mirage = gauntlet.mirage().inherit_fd(a.as_raw_fd());
@@ -1632,13 +1464,10 @@ fn test_guest_closure_inherited_socket_writeback(#[case] gauntlet: Gauntlet) -> 
 
 /// Guest-supplied bad buffers (`PROT_NONE`) must return `-EFAULT` to the
 /// calling syscall without killing the tracee or mutating tracer state.
-#[apply(gauntlet_test)]
+#[apply(gauntlet_lib_test)]
 fn test_guest_buffer_efault_returns_errno_without_killing_guest(
     #[case] gauntlet: Gauntlet,
 ) -> Result<()> {
-    if !gauntlet.is_library() {
-        return Ok(());
-    }
     let gauntlet = gauntlet.with_tmp_bind_mount("/virtual/sub", AccessMode::ReadOnly, |host| {
         fs::write(host.join("hello.txt"), "hi")?;
         Ok(())
@@ -1822,14 +1651,10 @@ fn test_guest_buffer_efault_returns_errno_without_killing_guest(
 /// `PROT_NONE` guard page) across `openat`, `openat2`, `chdir`, `execve`, and
 /// `bind`/`connect` must return `-EFAULT`/`-EINVAL`/`-ENOTSOCK`/`-EADDRINUSE`
 /// without crashing the tracer or killing the guest or mutating overlay upper.
-#[apply(gauntlet_test)]
+#[apply(gauntlet_lib_test)]
 fn test_guest_efault_on_entry_syscalls_does_not_kill_guest(
     #[case] gauntlet: Gauntlet,
 ) -> Result<()> {
-    if !gauntlet.is_library() {
-        return Ok(());
-    }
-
     let ovl_tmp = tempfile::tempdir()?;
     let ovl_lower = ovl_tmp.path().join("lo");
     let ovl_upper = ovl_tmp.path().join("up");

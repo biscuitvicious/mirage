@@ -37,6 +37,7 @@ pub use util::FixedWidthCounter;
 
 pub mod alpine;
 pub mod args;
+pub mod caps;
 pub mod capture;
 pub mod command;
 pub mod fixtures;
@@ -1172,6 +1173,12 @@ impl Gauntlet {
     /// Returns true if the gauntlet uses the Alpine rootfs.
     pub fn is_alpine(&self) -> bool {
         self.root().join("etc/alpine-release").exists()
+    }
+
+    /// Returns true if `/etc/os-release` exists in the gauntlet's rootfs
+    /// (absent on Android hosts).
+    pub fn has_os_release(&self) -> bool {
+        self.root().join("etc/os-release").exists()
     }
 }
 

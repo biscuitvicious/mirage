@@ -5,9 +5,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use crate::{
-    GAUNTLET_ENV, gauntlet_test, host_allows_hard_link, host_allows_mkfifo, host_allows_mknod_sock,
-};
+use crate::{GAUNTLET_ENV, gauntlet_lib_test, gauntlet_test};
 use gauntlet::{Result, *};
 use mirage::{
     AccessMode, GuestResult, Mount, register_guest_entrypoint,
@@ -1603,14 +1601,10 @@ fn lower_at(gauntlet: &Gauntlet, idx: usize) -> PathBuf {
 /// names return `ENOENT` without resurrecting, while `O_CREAT|O_EXCL`, `mkdir`,
 /// `symlink`, `link`, `mknod`, and frozen-layer `mkdir` resurrect cleanly with
 /// opaque directory markers.
-#[apply(gauntlet_test)]
+#[apply(gauntlet_lib_test)]
 fn test_overlay_whiteout_resurrection_and_non_creating_writes(
     #[case] gauntlet: Gauntlet,
 ) -> Result<()> {
-    if !gauntlet.is_library() {
-        return Ok(());
-    }
-
     let ovl_tmp = tempfile::tempdir()?;
     let lo = ovl_tmp.path().join("lo");
     let up = ovl_tmp.path().join("up");
@@ -1651,8 +1645,8 @@ fn test_overlay_whiteout_resurrection_and_non_creating_writes(
     ];
     let gauntlet = gauntlet.with_extra_mounts(mounts);
 
-    let allow_link = host_allows_hard_link(ovl_tmp.path());
-    let allow_fifo = host_allows_mkfifo(ovl_tmp.path());
+    let allow_link = caps::allows_hard_link(ovl_tmp.path());
+    let allow_fifo = caps::allows_mkfifo(ovl_tmp.path());
     let mirage = gauntlet.mirage();
     let probe = register_guest_entrypoint!(
         &mirage,
@@ -1797,14 +1791,10 @@ fn test_overlay_whiteout_resurrection_and_non_creating_writes(
 /// merged-dir `ENOTEMPTY` without deleting inner whiteouts, `Links::Stop` in
 /// `rmdir_virtual`, deep lower-only `unlink`, RO overlay `EROFS`, and lower
 /// dangling symlink whiteout.
-#[apply(gauntlet_test)]
+#[apply(gauntlet_lib_test)]
 fn test_overlay_unlink_rmdir_type_emptiness_deep_ro_and_dangling_symlink(
     #[case] gauntlet: Gauntlet,
 ) -> Result<()> {
-    if !gauntlet.is_library() {
-        return Ok(());
-    }
-
     let ovl_tmp = tempfile::tempdir()?;
     let lo = ovl_tmp.path().join("lo");
     let up = ovl_tmp.path().join("up");
@@ -1950,14 +1940,10 @@ fn test_overlay_unlink_rmdir_type_emptiness_deep_ro_and_dangling_symlink(
 /// Overlay `NAME_MAX` (255-byte) filename support across copy-up, unlink,
 /// readdir, and resurrection, plus literal `.wh.*` and `.mirage_*` guest
 /// filenames without metadata collision.
-#[apply(gauntlet_test)]
+#[apply(gauntlet_lib_test)]
 fn test_overlay_name_max_255_and_literal_wh_mirage_filenames(
     #[case] gauntlet: Gauntlet,
 ) -> Result<()> {
-    if !gauntlet.is_library() {
-        return Ok(());
-    }
-
     let ovl_tmp = tempfile::tempdir()?;
     let lo = ovl_tmp.path().join("lo");
     let up = ovl_tmp.path().join("up");
@@ -2089,14 +2075,10 @@ fn test_overlay_name_max_255_and_literal_wh_mirage_filenames(
 /// cross-mount `EXDEV`, RO `EROFS`, file-vs-dir `EISDIR`/`ENOTDIR`, non-empty
 /// target `ENOTEMPTY`, ancestor cycle `EINVAL`) and `renameat2` flags
 /// (`RENAME_NOREPLACE`, `RENAME_EXCHANGE`, `RENAME_WHITEOUT`/invalid `EINVAL`).
-#[apply(gauntlet_test)]
+#[apply(gauntlet_lib_test)]
 fn test_rename_validation_self_missing_exdev_types_cycles_and_renameat2_flags(
     #[case] gauntlet: Gauntlet,
 ) -> Result<()> {
-    if !gauntlet.is_library() {
-        return Ok(());
-    }
-
     let ovl_tmp = tempfile::tempdir()?;
     let lo = ovl_tmp.path().join("lo");
     let up = ovl_tmp.path().join("up");
@@ -2314,14 +2296,10 @@ fn test_rename_validation_self_missing_exdev_types_cycles_and_renameat2_flags(
 /// Renaming a merged overlay directory preserves lower+upper entries, respects
 /// whiteouts, preserves symlinks/FIFOs/modes, marks destination opaque over
 /// shadowed lower dirs, and updates tracked `cwd` and `fd_paths`.
-#[apply(gauntlet_test)]
+#[apply(gauntlet_lib_test)]
 fn test_rename_merged_dir_preserves_lower_specials_and_updates_cwd_fd_paths(
     #[case] gauntlet: Gauntlet,
 ) -> Result<()> {
-    if !gauntlet.is_library() {
-        return Ok(());
-    }
-
     use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 
     let ovl_tmp = tempfile::tempdir()?;
@@ -2336,7 +2314,7 @@ fn test_rename_merged_dir_preserves_lower_specials_and_updates_cwd_fd_paths(
     fs::write(lo.join("mdir/mode.txt"), "mode_file")?;
     fs::set_permissions(lo.join("mdir/mode.txt"), fs::Permissions::from_mode(0o640))?;
     std::os::unix::fs::symlink("lo.txt", lo.join("mdir/sym"))?;
-    let allow_fifo = host_allows_mkfifo(ovl_tmp.path());
+    let allow_fifo = caps::allows_mkfifo(ovl_tmp.path());
     if allow_fifo {
         let fifo_c = std::ffi::CString::new(lo.join("mdir/my_fifo").to_str().unwrap()).unwrap();
         assert_eq!(unsafe { libc::mkfifo(fifo_c.as_ptr(), 0o644) }, 0);
@@ -2467,14 +2445,10 @@ fn test_rename_merged_dir_preserves_lower_specials_and_updates_cwd_fd_paths(
 /// hard links and `link()` lower-layer isolation + cross-mount `EXDEV`, keep
 /// `st_ino` stable across copy-up, and avoid copying up lower files when
 /// `mknod` fails with `EEXIST`.
-#[apply(gauntlet_test)]
+#[apply(gauntlet_lib_test)]
 fn test_cow_copyup_specials_metadata_hardlinks_and_inode_stability(
     #[case] gauntlet: Gauntlet,
 ) -> Result<()> {
-    if !gauntlet.is_library() {
-        return Ok(());
-    }
-
     use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 
     let tmp = tempfile::tempdir()?;
@@ -2486,9 +2460,9 @@ fn test_cow_copyup_specials_metadata_hardlinks_and_inode_stability(
     fs::create_dir_all(&up)?;
     fs::create_dir_all(&other)?;
 
-    let allow_fifo = host_allows_mkfifo(tmp.path());
-    let allow_sock = host_allows_mknod_sock(tmp.path());
-    let allow_link = host_allows_hard_link(tmp.path());
+    let allow_fifo = caps::allows_mkfifo(tmp.path());
+    let allow_sock = caps::allows_mknod_sock(tmp.path());
+    let allow_link = caps::allows_hard_link(tmp.path());
 
     // FIFO and UNIX socket in lower (when permitted by host SELinux policy).
     if allow_fifo {
@@ -2507,15 +2481,16 @@ fn test_cow_copyup_specials_metadata_hardlinks_and_inode_stability(
     let f444 = lo.join("ro444.txt");
     fs::write(&f444, "readonly_data")?;
     let f444_c = std::ffi::CString::new(f444.to_str().unwrap()).unwrap();
-    let xattr_supported = unsafe {
-        libc::lsetxattr(
-            f444_c.as_ptr(),
-            c"user.mirage_s13".as_ptr(),
-            c"preserved".as_ptr().cast(),
-            9,
-            0,
-        )
-    } == 0;
+    let xattr_supported = caps::allows_user_xattr(&lo)
+        && unsafe {
+            libc::lsetxattr(
+                f444_c.as_ptr(),
+                c"user.mirage_s13".as_ptr(),
+                c"preserved".as_ptr().cast(),
+                9,
+                0,
+            )
+        } == 0;
     let custom_times = [
         libc::timespec {
             tv_sec: 1_600_000_000,

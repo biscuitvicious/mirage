@@ -5,7 +5,7 @@ use std::{
     os::unix::{fs::symlink, prelude::*},
 };
 
-use crate::{GAUNTLET_ENV, find_unused_fd, gauntlet_test, is_perm_denied};
+use crate::{GAUNTLET_ENV, find_unused_fd, gauntlet_lib_test, gauntlet_test};
 use gauntlet::{Result, *};
 use mirage::{AccessMode, GuestResult, register_guest_entrypoint};
 use nix::{
@@ -731,14 +731,13 @@ fn test_truncate_readonly_mount(#[case] gauntlet: Gauntlet) -> Result<()> {
 /// Test creating a hard link within a writable overlay — both paths rewritten.
 #[apply(gauntlet_test)]
 fn test_link_real_file(#[case] gauntlet: Gauntlet) -> Result<()> {
-    // Android SELinux blocks hard links — skip
-    if cfg!(target_os = "android") {
-        return Ok(());
-    }
     let gauntlet = gauntlet.with_basic_tmp_overlay_mount("/work", |overlay| {
         write(overlay.upper("target.txt"), "hello")?;
         Ok(())
     });
+    if !caps::allows_hard_link(gauntlet.upper("/work", "")) {
+        return Ok(());
+    }
 
     gauntlet.run_sh("ln /work/target.txt /work/link.txt").ok();
 
@@ -813,14 +812,13 @@ fn test_link_existing_target(#[case] gauntlet: Gauntlet) -> Result<()> {
 /// link(2) creates a hard link to the symlink itself, not its target.
 #[apply(gauntlet_test)]
 fn test_link_does_not_follow_symlinks(#[case] gauntlet: Gauntlet) -> Result<()> {
-    // Android SELinux blocks hard links — skip
-    if cfg!(target_os = "android") {
-        return Ok(());
-    }
     let gauntlet = gauntlet.with_basic_tmp_overlay_mount("/work", |overlay| {
         write(overlay.upper("real.txt"), "content")?;
         Ok(())
     });
+    if !caps::allows_hard_link(gauntlet.upper("/work", "")) {
+        return Ok(());
+    }
 
     gauntlet.run_sh("ln -s /work/real.txt /work/symlink").ok();
     gauntlet.run_sh("ln /work/symlink /work/hardlink").ok();
@@ -843,11 +841,10 @@ fn test_link_does_not_follow_symlinks(#[case] gauntlet: Gauntlet) -> Result<()> 
 /// through.
 #[apply(gauntlet_test)]
 fn test_mknod_fifo(#[case] gauntlet: Gauntlet) -> Result<()> {
-    // Android SELinux blocks mkfifo — skip
-    if cfg!(target_os = "android") {
+    let gauntlet = gauntlet.with_basic_tmp_overlay_mount("/work", |_overlay| Ok(()));
+    if !caps::allows_mkfifo(gauntlet.upper("/work", "")) {
         return Ok(());
     }
-    let gauntlet = gauntlet.with_basic_tmp_overlay_mount("/work", |_overlay| Ok(()));
 
     gauntlet.run_sh("mkfifo /work/myfifo").ok();
 
@@ -966,15 +963,11 @@ fn test_fallocate_readonly_mount(#[case] gauntlet: Gauntlet) -> Result<()> {
 /// RW bind mounts, symlink follow vs nofollow, RO `EROFS` guards (path and FD),
 /// overlay CoW with immediate read-cache invalidation and whiteouts, and
 /// virtual ancestor / synthetic FD handling.
-#[apply(gauntlet_test)]
+#[apply(gauntlet_lib_test)]
 fn test_xattr_virtualization_cow_ro_symlinks_and_synthetic_fds(
     #[case] gauntlet: Gauntlet,
 ) -> Result<()> {
     use std::{ffi::CString, os::unix::ffi::OsStrExt, path::PathBuf};
-
-    if !gauntlet.is_library() {
-        return Ok(());
-    }
 
     let mut ovl_lower = PathBuf::new();
     let mut ovl_upper = PathBuf::new();
@@ -996,6 +989,9 @@ fn test_xattr_virtualization_cow_ro_symlinks_and_synthetic_fds(
             fs::write(ovl.lower("deleted.txt"), "del")?;
             Ok(())
         });
+    if !caps::allows_user_xattr(gauntlet.bind("/virt_xattr/rw")) {
+        return Ok(());
+    }
 
     let mirage = gauntlet.mirage();
     let probe = register_guest_entrypoint!(&mirage, |_unused: ()| -> GuestResult<(), String> {
@@ -1469,12 +1465,8 @@ fn test_xattr_virtualization_cow_ro_symlinks_and_synthetic_fds(
 /// `fstatfs` on synthetic FDs and `statfs` on virtual ancestors must populate
 /// a valid synthetic `struct statfs` (and return `EFAULT` on bad/null buffers)
 /// while passing real paths and FDs through to the backing filesystem.
-#[apply(gauntlet_test)]
+#[apply(gauntlet_lib_test)]
 fn test_fstatfs_synthetic_fd_and_statfs_virtual_ancestor(#[case] gauntlet: Gauntlet) -> Result<()> {
-    if !gauntlet.is_library() {
-        return Ok(());
-    }
-
     let gauntlet = gauntlet.with_tmp_bind_mount("/virt_statfs/rw", AccessMode::ReadWrite, |host| {
         fs::write(host.join("file.txt"), "hi")?;
         Ok(())
@@ -1666,11 +1658,8 @@ fn test_fstatfs_synthetic_fd_and_statfs_virtual_ancestor(#[case] gauntlet: Gaunt
 /// regular files, subdirs, symlinks, FIFOs, `.`/`..`, and virtual ancestors,
 /// plus accurate `d_type` (`DT_LNK`, `DT_FIFO`, `DT_DIR`, `DT_REG`) and
 /// `fstat(synth_fd, NULL) == EFAULT`.
-#[apply(gauntlet_test)]
+#[apply(gauntlet_lib_test)]
 fn test_statx_inode_matches_stat_and_readdir(#[case] gauntlet: Gauntlet) -> Result<()> {
-    if !gauntlet.is_library() {
-        return Ok(());
-    }
     let gauntlet = gauntlet
         .with_basic_tmp_overlay_mount("/ovl", |ovl| {
             fs::write(ovl.lower("lower_file.txt"), "lower")?;
@@ -1691,7 +1680,7 @@ fn test_statx_inode_matches_stat_and_readdir(#[case] gauntlet: Gauntlet) -> Resu
         let rc = unsafe { libc::mkfifo(c"/ovl/my_fifo".as_ptr(), 0o644) };
         let has_fifo = if rc == 0 {
             true
-        } else if is_perm_denied(Some(last_err())) {
+        } else if caps::is_perm_denied(Some(last_err())) {
             false
         } else {
             return Err(format!("mkfifo failed: {}", io::Error::last_os_error()));
@@ -1889,11 +1878,8 @@ fn test_statx_inode_matches_stat_and_readdir(#[case] gauntlet: Gauntlet) -> Resu
 
 /// `statfs`/`fstatfs` must report `ST_RDONLY` on read-only mounts and RO
 /// virtual ancestors, and non-zero block/inode counts on synthetic ancestors.
-#[apply(gauntlet_test)]
+#[apply(gauntlet_lib_test)]
 fn test_statfs_fstatfs_ro_flag_and_synthetic_counts(#[case] gauntlet: Gauntlet) -> Result<()> {
-    if !gauntlet.is_library() {
-        return Ok(());
-    }
     let gauntlet = gauntlet
         .with_tmp_bind_mount("/ro_virt/sub", AccessMode::ReadOnly, |host| {
             fs::write(host.join("a"), "1")?;
@@ -1995,13 +1981,9 @@ fn test_statfs_fstatfs_ro_flag_and_synthetic_counts(#[case] gauntlet: Gauntlet) 
 /// `fchmodat2` must be registered and virtualized through VFS (CoW on writable
 /// overlays, `EROFS` on read-only mounts, `AT_SYMLINK_NOFOLLOW` via `Links::Stop`,
 /// and `AT_EMPTY_PATH` enforcing RO/synthetic FD policies).
-#[apply(gauntlet_test)]
+#[apply(gauntlet_lib_test)]
 fn test_fchmodat2_virtualization_and_flags(#[case] gauntlet: Gauntlet) -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
-
-    if !gauntlet.is_library() {
-        return Ok(());
-    }
 
     let ovl_tmp = tempfile::tempdir()?;
     let ovl_lower = ovl_tmp.path().join("lower");
@@ -2184,14 +2166,10 @@ fn test_fchmodat2_virtualization_and_flags(#[case] gauntlet: Gauntlet) -> Result
 /// `uid == 0` rules including `X_OK` requiring an exec bit on non-dirs) and VFS
 /// mount writability (writable overlay lower `W_OK` without copy-up, RO mount
 /// `EROFS`, virtual ancestor mode validation and invalid-mode `EINVAL`).
-#[apply(gauntlet_test)]
+#[apply(gauntlet_lib_test)]
 fn test_access_faccessat_virtual_identity_and_overlay_semantics(
     #[case] gauntlet: Gauntlet,
 ) -> Result<()> {
-    if !gauntlet.is_library() {
-        return Ok(());
-    }
-
     use std::os::unix::fs::PermissionsExt;
 
     let tmp = tempfile::tempdir()?;

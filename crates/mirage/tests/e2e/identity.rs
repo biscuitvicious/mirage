@@ -1,6 +1,6 @@
 use std::{ffi::CStr, fs, io, mem, slice};
 
-use crate::{GAUNTLET_ENV, gauntlet_test, get_host_uname};
+use crate::{GAUNTLET_ENV, gauntlet_bin_test, gauntlet_lib_test, gauntlet_test};
 use gauntlet::{Result, *};
 use mirage::{AccessMode, GuestResult, register_guest_entrypoint};
 use rstest::rstest;
@@ -23,12 +23,7 @@ use rstest_reuse::apply;
 /// Uses scout([...]) (not sh) to avoid shell startup noise that may
 /// trigger unrelated syscalls. Runs with RUST_LOG=mirage=debug to capture
 /// debug-level log lines from the hypervisor.
-#[rstest]
-#[case::host_passthru(Gauntlet::host_passthru(&GAUNTLET_ENV))]
-#[case::host_bind(Gauntlet::host_bind(&GAUNTLET_ENV))]
-#[case::host_overlay(Gauntlet::host_overlay(&GAUNTLET_ENV))]
-#[case::alpine_bind(Gauntlet::alpine_bind(&GAUNTLET_ENV))]
-#[case::alpine_overlay(Gauntlet::alpine_overlay(&GAUNTLET_ENV))]
+#[apply(gauntlet_bin_test)]
 fn test_seccomp_bpf_filter(#[case] gauntlet: Gauntlet) -> Result<()> {
     let getpid = gauntlet
         .run_scout(["getpid"])
@@ -109,7 +104,7 @@ fn test_seccomp_bpf_filter(#[case] gauntlet: Gauntlet) -> Result<()> {
 
 #[apply(gauntlet_test)]
 fn test_uname_nodename_virtualization(#[case] gauntlet: Gauntlet) -> Result<()> {
-    let host_parts = get_host_uname();
+    let host_parts = caps::host_uname();
     let output = gauntlet.run_sh("uname -a").ok().capture.stdout.line();
     assert!(
         output.starts_with("Linux localhost"),
@@ -464,11 +459,8 @@ fn host_uname_bytes() -> Vec<u8> {
 /// that stops short of the terminator then leaves a non-zero byte at the
 /// name's end (wherever the host nodename is long enough to have written one
 /// there) instead of a zero that satisfies the check by accident.
-#[apply(gauntlet_test)]
+#[apply(gauntlet_lib_test)]
 fn test_uname_nodename_field_terminated(#[case] gauntlet: Gauntlet) -> Result<()> {
-    if !gauntlet.is_library() {
-        return Ok(());
-    }
     const FIELD: usize = 65;
     const POISON: u8 = 0xA5;
 
@@ -527,11 +519,8 @@ fn test_uname_nodename_field_terminated(#[case] gauntlet: Gauntlet) -> Result<()
 /// Byte-level `uname` virtualization of both UTS fields: `nodename` always,
 /// `domainname` only when a virtual one is configured. The buffer is poisoned
 /// first, so the NUL at the expected offset can only be the byte we wrote.
-#[apply(gauntlet_test)]
+#[apply(gauntlet_lib_test)]
 fn test_uname_utsname_fields_virtualized(#[case] gauntlet: Gauntlet) -> Result<()> {
-    if !gauntlet.is_library() {
-        return Ok(());
-    }
     const FIELD: usize = 65;
     const POISON: u8 = 0xA5;
 
@@ -595,11 +584,8 @@ fn test_uname_utsname_fields_virtualized(#[case] gauntlet: Gauntlet) -> Result<(
 /// unless the virtual euid is 0 (checked *before* length validation, so
 /// over-long or negative lengths still report `EPERM` for non-root), and a
 /// rejected call leaves the virtual name untouched.
-#[apply(gauntlet_test)]
+#[apply(gauntlet_lib_test)]
 fn test_set_uts_names_requires_virtual_root(#[case] gauntlet: Gauntlet) -> Result<()> {
-    if !gauntlet.is_library() {
-        return Ok(());
-    }
     let mirage = gauntlet.mirage().uid(1000).hostname("build-01");
     let probe = register_guest_entrypoint!(&mirage, |_unused: ()| -> GuestResult<
         (Vec<(i32, i32)>, Vec<u8>),
@@ -662,11 +648,8 @@ fn test_set_uts_names_requires_virtual_root(#[case] gauntlet: Gauntlet) -> Resul
 /// while invalid lengths (`> 64` or `< 0`) return `EINVAL`, bad pointers
 /// return `EFAULT`, embedded NULs truncate at the first NUL, and `len == 0`
 /// with a NULL pointer sets an empty name.
-#[apply(gauntlet_test)]
+#[apply(gauntlet_lib_test)]
 fn test_set_uts_names_as_virtual_root(#[case] gauntlet: Gauntlet) -> Result<()> {
-    if !gauntlet.is_library() {
-        return Ok(());
-    }
     let mirage = gauntlet
         .mirage()
         .hostname("build-01")
@@ -834,11 +817,8 @@ fn test_set_uts_names_as_virtual_root(#[case] gauntlet: Gauntlet) -> Result<()> 
 
 /// Exact 64-byte `nodename` and `domainname` fill their 65-byte `utsname`
 /// fields (64 bytes + NUL at index 64) without spilling into adjacent fields.
-#[apply(gauntlet_test)]
+#[apply(gauntlet_lib_test)]
 fn test_uname_utsname_max_len_64_bytes(#[case] gauntlet: Gauntlet) -> Result<()> {
-    if !gauntlet.is_library() {
-        return Ok(());
-    }
     const FIELD: usize = 65;
     const POISON: u8 = 0xA5;
 
@@ -903,11 +883,8 @@ fn test_uname_utsname_max_len_64_bytes(#[case] gauntlet: Gauntlet) -> Result<()>
 /// A forked child inherits the virtual UTS names in effect at fork time (even
 /// after `sethostname`/`setdomainname`), and subsequent child renames remain
 /// private to the child.
-#[apply(gauntlet_test)]
+#[apply(gauntlet_lib_test)]
 fn test_set_uts_names_inherited_across_fork(#[case] gauntlet: Gauntlet) -> Result<()> {
-    if !gauntlet.is_library() {
-        return Ok(());
-    }
     let mirage = gauntlet.mirage().uid(0);
     let probe = register_guest_entrypoint!(
         &mirage,
@@ -988,13 +965,10 @@ fn test_set_uts_names_inherited_across_fork(#[case] gauntlet: Gauntlet) -> Resul
 
 /// `getresuid` and `getresgid` must write exactly 4 bytes (`u32`) per output
 /// pointer, never overflowing into adjacent stack slots or sentinels.
-#[apply(gauntlet_test)]
+#[apply(gauntlet_lib_test)]
 fn test_identity_getresuid_getresgid_4byte_writes_no_corruption(
     #[case] gauntlet: Gauntlet,
 ) -> Result<()> {
-    if !gauntlet.is_library() {
-        return Ok(());
-    }
     let mirage = gauntlet.mirage().uid(1234).gid(5678);
     let probe = register_guest_entrypoint!(&mirage, |_unused: ()| -> GuestResult<(), String> {
         const SENTINEL_A: u32 = 0xDEAD_BEEF;
@@ -1052,12 +1026,8 @@ fn test_identity_getresuid_getresgid_4byte_writes_no_corruption(
 /// `getgroups`/`setgroups` must use 4-byte `gid_t` transfers (never reading or
 /// writing past the final element), validate negative/oversized counts and NULL
 /// buffers, and enforce virtual `euid == 0` for `setgroups`.
-#[apply(gauntlet_test)]
+#[apply(gauntlet_lib_test)]
 fn test_identity_groups_validation_and_page_boundary(#[case] gauntlet: Gauntlet) -> Result<()> {
-    if !gauntlet.is_library() {
-        return Ok(());
-    }
-
     // 1. Unprivileged `setgroups` must return EPERM (even with empty list).
     let unpriv = gauntlet.mirage().uid(1000).gid(1000);
     let unpriv_probe =
@@ -1208,13 +1178,10 @@ fn test_identity_groups_validation_and_page_boundary(#[case] gauntlet: Gauntlet)
 /// `uid`/`euid`/`gid`/`egid` (honoring the `setfsuid(-1)` query idiom and
 /// unprivileged restrictions), and `setuid`/`setgid` must reject `-1` with
 /// `EINVAL` and leave `ruid`/`rgid` unchanged on unprivileged `setuid(suid)`.
-#[apply(gauntlet_test)]
+#[apply(gauntlet_lib_test)]
 fn test_identity_setfsuid_setfsgid_and_setuid_ruid_invariants(
     #[case] gauntlet: Gauntlet,
 ) -> Result<()> {
-    if !gauntlet.is_library() {
-        return Ok(());
-    }
     let mirage = gauntlet.mirage().uid(0).gid(0);
     let probe = register_guest_entrypoint!(&mirage, |_unused: ()| -> GuestResult<(), String> {
         let last_err = || io::Error::last_os_error().raw_os_error().unwrap_or(0);
@@ -1344,14 +1311,10 @@ fn test_identity_setfsuid_setfsgid_and_setuid_ruid_invariants(
 /// virtual UTS state on read, reject non-root writes with `EACCES`, apply
 /// virtual-root writes (visible to `uname(2)` even before `close(fd)`), and
 /// share UTS updates across forked child processes.
-#[apply(gauntlet_test)]
+#[apply(gauntlet_lib_test)]
 fn test_proc_sys_kernel_uts_read_write_and_shared_namespace(
     #[case] gauntlet: Gauntlet,
 ) -> Result<()> {
-    if !gauntlet.is_library() {
-        return Ok(());
-    }
-
     // 1. Non-root reads virtual values and gets EACCES on write open.
     let unpriv = gauntlet
         .mirage()
@@ -1526,12 +1489,8 @@ fn test_proc_sys_kernel_uts_read_write_and_shared_namespace(
 /// `landlock_*`, mount/ns syscalls, `open_by_handle_at`), `unshare` namespace
 /// blocking + `CLONE_FILES`/`CLONE_FS` detaching, `capget`/`capset`
 /// virtualization, and `getrlimit`/`setrlimit`/`prlimit64` fidelity.
-#[apply(gauntlet_test)]
+#[apply(gauntlet_lib_test)]
 fn test_seccomp_bypass_blocks_unshare_caps_and_rlimits(#[case] gauntlet: Gauntlet) -> Result<()> {
-    if !gauntlet.is_library() {
-        return Ok(());
-    }
-
     // 1. Virtual root run: checks bypass blocks, unshare, capget/capset, rlimits.
     let root_mirage = gauntlet.mirage().uid(0).gid(0);
     let root_probe = register_guest_entrypoint!(
@@ -1848,12 +1807,8 @@ fn test_seccomp_bypass_blocks_unshare_caps_and_rlimits(#[case] gauntlet: Gauntle
 /// UID/GID mapping under `--uid`/`--gid`), virtual `S_ISUID`/`S_ISGID` mode
 /// bits, and accurate merged-directory `st_nlink` across `stat`/`lstat`/
 /// `fstat`/`newfstatat`/`statx`.
-#[apply(gauntlet_test)]
+#[apply(gauntlet_lib_test)]
 fn test_virtual_chown_suid_and_merged_dir_nlink(#[case] gauntlet: Gauntlet) -> Result<()> {
-    if !gauntlet.is_library() {
-        return Ok(());
-    }
-
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
     let tmp = tempfile::tempdir()?;
