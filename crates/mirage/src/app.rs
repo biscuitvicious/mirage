@@ -109,7 +109,7 @@ pub struct Args {
     ///   -m /tmp:scratch       ephemeral rw scratch directory (deleted on exit)
     ///   -m /proc:proc         pure virtual read-only /proc filesystem
     ///   -m /mnt:/lower:lo     overlay with one lower layer
-    ///   -m /mnt:/lo:lo,/up:up:/w:wk   overlay with lower+upper+workdir
+    ///   -m /mnt:/lo:lo,/up:up overlay with lower+upper
     #[arg(short = 'm', long, value_parser = MountValueParser, value_name = "MOUNT_SPEC")]
     mount: Vec<Mount>,
 
@@ -443,7 +443,6 @@ mod tests {
                     },
                     vfs::OverlayLayer::Upper {
                         path: PathBuf::from("/up"),
-                        work: None,
                     },
                 ],
             }]
@@ -567,13 +566,7 @@ mod tests {
 
     #[test]
     fn test_cli_mount_value_parser_overlay() {
-        let args = Args::parse_from([
-            "mirage",
-            "-m",
-            "/mnt:/lower:lo,/upper:up:/w:wk",
-            "--",
-            "/bin/sh",
-        ]);
+        let args = Args::parse_from(["mirage", "-m", "/mnt:/lower:lo,/upper:up", "--", "/bin/sh"]);
         assert_eq!(args.mount.len(), 1);
         assert!(matches!(args.mount[0], Mount::Overlay { .. }));
     }

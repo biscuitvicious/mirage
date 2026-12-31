@@ -4260,10 +4260,8 @@ fn test_af_unix_bind_connect_and_watchers(#[case] gauntlet: Gauntlet) -> Result<
     let ovl_tmp = tempfile::tempdir()?;
     let ovl_lower = ovl_tmp.path().join("lo");
     let ovl_upper = ovl_tmp.path().join("up");
-    let ovl_work = ovl_tmp.path().join("wk");
     fs::create_dir_all(ovl_lower.join("sub"))?;
     fs::create_dir_all(&ovl_upper)?;
-    fs::create_dir_all(&ovl_work)?;
 
     let mut mounts = gauntlet.mounts.clone();
     mounts.push(Mount::Bind {
@@ -4284,7 +4282,6 @@ fn test_af_unix_bind_connect_and_watchers(#[case] gauntlet: Gauntlet) -> Result<
             },
             OverlayLayer::Upper {
                 path: ovl_upper.clone(),
-                work: Some(ovl_work),
             },
         ],
     });
@@ -5674,10 +5671,8 @@ fn test_fchmodat2_virtualization_and_flags(#[case] gauntlet: Gauntlet) -> Result
     let ovl_tmp = tempfile::tempdir()?;
     let ovl_lower = ovl_tmp.path().join("lower");
     let ovl_upper = ovl_tmp.path().join("upper");
-    let ovl_work = ovl_tmp.path().join("work");
     fs::create_dir_all(&ovl_lower)?;
     fs::create_dir_all(&ovl_upper)?;
-    fs::create_dir_all(&ovl_work)?;
     fs::write(ovl_lower.join("file.txt"), "hello")?;
     fs::set_permissions(
         ovl_lower.join("file.txt"),
@@ -5702,7 +5697,6 @@ fn test_fchmodat2_virtualization_and_flags(#[case] gauntlet: Gauntlet) -> Result
             },
             mirage::tracer::vfs::OverlayLayer::Upper {
                 path: ovl_upper.clone(),
-                work: Some(ovl_work),
             },
         ],
     });
@@ -5864,10 +5858,8 @@ fn test_guest_efault_on_entry_syscalls_does_not_kill_guest(
     let ovl_tmp = tempfile::tempdir()?;
     let ovl_lower = ovl_tmp.path().join("lo");
     let ovl_upper = ovl_tmp.path().join("up");
-    let ovl_work = ovl_tmp.path().join("wk");
     fs::create_dir_all(ovl_lower.join("sub"))?;
     fs::create_dir_all(&ovl_upper)?;
-    fs::create_dir_all(&ovl_work)?;
     fs::write(ovl_lower.join("existing.txt"), "keep")?;
 
     let mut mounts = gauntlet.mounts.clone();
@@ -5879,7 +5871,6 @@ fn test_guest_efault_on_entry_syscalls_does_not_kill_guest(
             },
             mirage::tracer::vfs::OverlayLayer::Upper {
                 path: ovl_upper.clone(),
-                work: Some(ovl_work),
             },
         ],
     });
@@ -6093,11 +6084,9 @@ fn test_af_unix_dgram_send_recv_socknames_and_scm_rights(#[case] gauntlet: Gaunt
     let ovl_tmp = tempfile::tempdir()?;
     let ovl_lower = ovl_tmp.path().join("lo");
     let ovl_upper = ovl_tmp.path().join("up");
-    let ovl_work = ovl_tmp.path().join("wk");
     fs::create_dir_all(ovl_lower.join("sub"))?;
     fs::write(ovl_lower.join("sub/data.txt"), "from_scm_rights")?;
     fs::create_dir_all(&ovl_upper)?;
-    fs::create_dir_all(&ovl_work)?;
 
     let mut mounts = gauntlet.mounts.clone();
     mounts.push(mirage::Mount::Bind {
@@ -6113,7 +6102,6 @@ fn test_af_unix_dgram_send_recv_socknames_and_scm_rights(#[case] gauntlet: Gaunt
             },
             mirage::tracer::vfs::OverlayLayer::Upper {
                 path: ovl_upper.clone(),
-                work: Some(ovl_work),
             },
         ],
     });
@@ -7176,10 +7164,8 @@ fn test_open_nofollow_opath_accmode3_excl_mkdir_and_virtual_eisdir(
     let ovl_tmp = tempfile::tempdir()?;
     let ovl_lower = ovl_tmp.path().join("lo");
     let ovl_upper = ovl_tmp.path().join("up");
-    let ovl_work = ovl_tmp.path().join("wk");
     fs::create_dir_all(&ovl_lower)?;
     fs::create_dir_all(&ovl_upper)?;
-    fs::create_dir_all(&ovl_work)?;
     fs::write(ovl_lower.join("file.txt"), "lower_content")?;
     std::os::unix::fs::symlink("file.txt", ovl_lower.join("sym_to_file"))?;
     std::os::unix::fs::symlink("missing_target", ovl_lower.join("dangling_sym"))?;
@@ -7197,7 +7183,6 @@ fn test_open_nofollow_opath_accmode3_excl_mkdir_and_virtual_eisdir(
             },
             mirage::tracer::vfs::OverlayLayer::Upper {
                 path: ovl_upper.clone(),
-                work: Some(ovl_work),
             },
         ],
     });
@@ -7405,10 +7390,8 @@ fn test_o_tmpfile_and_at_empty_path_across_stat_chown_link_exec(
     let ovl_tmp = tempfile::tempdir()?;
     let ovl_lower = ovl_tmp.path().join("lo");
     let ovl_upper = ovl_tmp.path().join("up");
-    let ovl_work = ovl_tmp.path().join("wk");
     fs::create_dir_all(&ovl_lower)?;
     fs::create_dir_all(&ovl_upper)?;
-    fs::create_dir_all(&ovl_work)?;
     std::os::unix::fs::symlink("/bin/sh", ovl_lower.join("sh_link"))?;
 
     let ro_tmp = tempfile::tempdir()?;
@@ -7423,7 +7406,6 @@ fn test_o_tmpfile_and_at_empty_path_across_stat_chown_link_exec(
             },
             mirage::tracer::vfs::OverlayLayer::Upper {
                 path: ovl_upper.clone(),
-                work: Some(ovl_work),
             },
         ],
     });
@@ -7681,11 +7663,9 @@ fn test_openat2_resolve_flags_semantics(#[case] gauntlet: Gauntlet) -> Result<()
     let ovl_tmp = tempfile::tempdir()?;
     let ovl_lower = ovl_tmp.path().join("lo");
     let ovl_upper = ovl_tmp.path().join("up");
-    let ovl_work = ovl_tmp.path().join("wk");
     fs::create_dir_all(ovl_lower.join("sub"))?;
     fs::create_dir_all(ovl_lower.join("nested"))?;
     fs::create_dir_all(&ovl_upper)?;
-    fs::create_dir_all(&ovl_work)?;
     fs::write(ovl_lower.join("sub/ok.txt"), "openat2_ok")?;
     std::os::unix::fs::symlink("sub/ok.txt", ovl_lower.join("link_rel"))?;
     std::os::unix::fs::symlink("/sub/ok.txt", ovl_lower.join("link_abs"))?;
@@ -7706,7 +7686,6 @@ fn test_openat2_resolve_flags_semantics(#[case] gauntlet: Gauntlet) -> Result<()
             },
             mirage::tracer::vfs::OverlayLayer::Upper {
                 path: ovl_upper.clone(),
-                work: Some(ovl_work),
             },
         ],
     });
@@ -7967,12 +7946,10 @@ fn test_path_trailing_slash_dotdot_empty_and_deep_symlinks(
     let ovl_tmp = tempfile::tempdir()?;
     let ovl_lower = ovl_tmp.path().join("lo");
     let ovl_upper = ovl_tmp.path().join("up");
-    let ovl_work = ovl_tmp.path().join("wk");
     fs::create_dir_all(ovl_lower.join("a/b"))?;
     fs::create_dir_all(ovl_lower.join("dir"))?;
     fs::create_dir_all(ovl_lower.join("empty_dir"))?;
     fs::create_dir_all(&ovl_upper)?;
-    fs::create_dir_all(&ovl_work)?;
 
     fs::write(ovl_lower.join("file.txt"), "root_file")?;
     fs::write(ovl_lower.join("target.txt"), "wrong_root_target")?;
@@ -8019,7 +7996,6 @@ fn test_path_trailing_slash_dotdot_empty_and_deep_symlinks(
             },
             mirage::tracer::vfs::OverlayLayer::Upper {
                 path: ovl_upper.clone(),
-                work: Some(ovl_work),
             },
         ],
     });
@@ -8280,11 +8256,9 @@ fn test_chdir_getcwd_symlink_and_procfs_magic_links(#[case] gauntlet: Gauntlet) 
     let ovl_tmp = tempfile::tempdir()?;
     let ovl_lower = ovl_tmp.path().join("lo");
     let ovl_upper = ovl_tmp.path().join("up");
-    let ovl_work = ovl_tmp.path().join("wk");
     fs::create_dir_all(ovl_lower.join("real"))?;
     fs::create_dir_all(ovl_lower.join("doomed_dir"))?;
     fs::create_dir_all(&ovl_upper)?;
-    fs::create_dir_all(&ovl_work)?;
     fs::write(ovl_lower.join("sibling.txt"), "found_sibling")?;
     std::os::unix::fs::symlink("real", ovl_lower.join("link_to_real"))?;
 
@@ -8305,7 +8279,6 @@ fn test_chdir_getcwd_symlink_and_procfs_magic_links(#[case] gauntlet: Gauntlet) 
             },
             mirage::tracer::vfs::OverlayLayer::Upper {
                 path: ovl_upper.clone(),
-                work: Some(ovl_work),
             },
         ],
     });
@@ -8538,10 +8511,8 @@ fn test_synthetic_fd_kernel_backed_cloexec_fchdir_dup_shared_offset(
     let ovl_tmp = tempfile::tempdir()?;
     let ovl_lower = ovl_tmp.path().join("lo");
     let ovl_upper = ovl_tmp.path().join("up");
-    let ovl_work = ovl_tmp.path().join("wk");
     fs::create_dir_all(&ovl_lower)?;
     fs::create_dir_all(&ovl_upper)?;
-    fs::create_dir_all(&ovl_work)?;
     for i in 1..=6 {
         fs::write(ovl_lower.join(format!("entry_{i:02}.txt")), format!("v{i}"))?;
     }
@@ -8558,7 +8529,6 @@ fn test_synthetic_fd_kernel_backed_cloexec_fchdir_dup_shared_offset(
             },
             mirage::tracer::vfs::OverlayLayer::Upper {
                 path: ovl_upper.clone(),
-                work: Some(ovl_work),
             },
         ],
     });
@@ -8883,10 +8853,7 @@ fn test_overlay_whiteout_resurrection_and_non_creating_writes(
         mount_point: std::path::PathBuf::from("/ovl_s11a"),
         layers: vec![
             mirage::tracer::vfs::OverlayLayer::Lower { path: lo },
-            mirage::tracer::vfs::OverlayLayer::Upper {
-                path: up,
-                work: None,
-            },
+            mirage::tracer::vfs::OverlayLayer::Upper { path: up },
         ],
     });
     mounts.push(mirage::Mount::Overlay {
@@ -8894,10 +8861,7 @@ fn test_overlay_whiteout_resurrection_and_non_creating_writes(
         layers: vec![
             mirage::tracer::vfs::OverlayLayer::Lower { path: frz_l0 },
             mirage::tracer::vfs::OverlayLayer::Lower { path: frz_l1 },
-            mirage::tracer::vfs::OverlayLayer::Upper {
-                path: frz_up,
-                work: None,
-            },
+            mirage::tracer::vfs::OverlayLayer::Upper { path: frz_up },
         ],
     });
     let gauntlet = gauntlet.with_mounts(mounts);
@@ -9082,10 +9046,7 @@ fn test_overlay_unlink_rmdir_type_emptiness_deep_ro_and_dangling_symlink(
         mount_point: std::path::PathBuf::from("/ovl_s11b"),
         layers: vec![
             mirage::tracer::vfs::OverlayLayer::Lower { path: lo },
-            mirage::tracer::vfs::OverlayLayer::Upper {
-                path: up,
-                work: None,
-            },
+            mirage::tracer::vfs::OverlayLayer::Upper { path: up },
         ],
     });
     mounts.push(mirage::Mount::Overlay {
@@ -9226,10 +9187,7 @@ fn test_overlay_name_max_255_and_literal_wh_mirage_filenames(
         mount_point: std::path::PathBuf::from("/ovl_s11c"),
         layers: vec![
             mirage::tracer::vfs::OverlayLayer::Lower { path: lo },
-            mirage::tracer::vfs::OverlayLayer::Upper {
-                path: up,
-                work: None,
-            },
+            mirage::tracer::vfs::OverlayLayer::Upper { path: up },
         ],
     });
     let gauntlet = gauntlet.with_mounts(mounts);
@@ -9378,10 +9336,7 @@ fn test_rename_validation_self_missing_exdev_types_cycles_and_renameat2_flags(
         mount_point: std::path::PathBuf::from("/ovl_s12a"),
         layers: vec![
             mirage::tracer::vfs::OverlayLayer::Lower { path: lo.clone() },
-            mirage::tracer::vfs::OverlayLayer::Upper {
-                path: up,
-                work: None,
-            },
+            mirage::tracer::vfs::OverlayLayer::Upper { path: up },
         ],
     });
     mounts.push(mirage::Mount::Bind {
@@ -9611,10 +9566,7 @@ fn test_rename_merged_dir_preserves_lower_specials_and_updates_cwd_fd_paths(
         mount_point: std::path::PathBuf::from("/ovl_s12b"),
         layers: vec![
             mirage::tracer::vfs::OverlayLayer::Lower { path: lo },
-            mirage::tracer::vfs::OverlayLayer::Upper {
-                path: up,
-                work: None,
-            },
+            mirage::tracer::vfs::OverlayLayer::Upper { path: up },
         ],
     });
     let gauntlet = gauntlet.with_mounts(mounts);
@@ -9831,10 +9783,7 @@ fn test_cow_copyup_specials_metadata_hardlinks_and_inode_stability(
         mount_point: std::path::PathBuf::from("/ovl_s13"),
         layers: vec![
             mirage::tracer::vfs::OverlayLayer::Lower { path: lo.clone() },
-            mirage::tracer::vfs::OverlayLayer::Upper {
-                path: up.clone(),
-                work: None,
-            },
+            mirage::tracer::vfs::OverlayLayer::Upper { path: up.clone() },
         ],
     });
     mounts.push(mirage::Mount::Bind {
@@ -10297,10 +10246,7 @@ fn test_lower_fd_cow_protection_unlinked_fd_and_fchown_ebadf(
         mount_point: std::path::PathBuf::from("/ovl_s15"),
         layers: vec![
             mirage::tracer::vfs::OverlayLayer::Lower { path: lo.clone() },
-            mirage::tracer::vfs::OverlayLayer::Upper {
-                path: up.clone(),
-                work: None,
-            },
+            mirage::tracer::vfs::OverlayLayer::Upper { path: up.clone() },
         ],
     });
     let gauntlet = gauntlet.with_mounts(mounts);
@@ -10579,10 +10525,7 @@ fn test_access_faccessat_virtual_identity_and_overlay_semantics(
         mount_point: std::path::PathBuf::from("/ovl_acc_s15"),
         layers: vec![
             mirage::tracer::vfs::OverlayLayer::Lower { path: lo },
-            mirage::tracer::vfs::OverlayLayer::Upper {
-                path: up.clone(),
-                work: None,
-            },
+            mirage::tracer::vfs::OverlayLayer::Upper { path: up.clone() },
         ],
     });
     mounts.push(mirage::Mount::Bind {
@@ -10745,10 +10688,7 @@ fn test_vfs_cache_coherency_epoch_zero_negative_and_suppressed_ops(
         mount_point: std::path::PathBuf::from("/ovl_s17"),
         layers: vec![
             mirage::tracer::vfs::OverlayLayer::Lower { path: lo },
-            mirage::tracer::vfs::OverlayLayer::Upper {
-                path: up,
-                work: None,
-            },
+            mirage::tracer::vfs::OverlayLayer::Upper { path: up },
         ],
     });
     let gauntlet = gauntlet.with_mounts(mounts);
@@ -11061,10 +11001,7 @@ fn test_bootstrap_mkdir_resurrects_intermediate_whiteout_and_respects_ro() -> Re
             mount_point: std::path::PathBuf::from("/ovl"),
             layers: vec![
                 mirage::tracer::vfs::OverlayLayer::Lower { path: lo.clone() },
-                mirage::tracer::vfs::OverlayLayer::Upper {
-                    path: up.clone(),
-                    work: None,
-                },
+                mirage::tracer::vfs::OverlayLayer::Upper { path: up.clone() },
             ],
         })
         .mount(mirage::Mount::Bind {
@@ -12202,7 +12139,6 @@ fn test_overlay_absent_layer_truth_table() -> Result<()> {
             },
             mirage::tracer::vfs::OverlayLayer::Upper {
                 path: upper.clone(),
-                work: None,
             },
             mirage::tracer::vfs::OverlayLayer::Absent {
                 path: std::path::PathBuf::from("hard_hidden"),
@@ -13122,7 +13058,6 @@ fn test_virtual_chown_suid_and_merged_dir_nlink(#[case] gauntlet: Gauntlet) -> R
     let tmp = tempfile::tempdir()?;
     let lower = tmp.path().join("lower");
     let upper = tmp.path().join("upper");
-    let work = tmp.path().join("work");
     let sub_mnt = tmp.path().join("sub_mnt");
     let virt_child_a = tmp.path().join("virt_a");
     let virt_child_b = tmp.path().join("virt_b");
@@ -13130,7 +13065,6 @@ fn test_virtual_chown_suid_and_merged_dir_nlink(#[case] gauntlet: Gauntlet) -> R
     fs::create_dir_all(lower.join("dir_lo_rm"))?;
     fs::write(lower.join("base.txt"), "hello")?;
     fs::create_dir_all(&upper)?;
-    fs::create_dir_all(&work)?;
     fs::create_dir_all(&sub_mnt)?;
     fs::create_dir_all(&virt_child_a)?;
     fs::create_dir_all(&virt_child_b)?;
@@ -13140,10 +13074,7 @@ fn test_virtual_chown_suid_and_merged_dir_nlink(#[case] gauntlet: Gauntlet) -> R
         mount_point: std::path::PathBuf::from("/ovl_s21"),
         layers: vec![
             mirage::tracer::vfs::OverlayLayer::Lower { path: lower },
-            mirage::tracer::vfs::OverlayLayer::Upper {
-                path: upper,
-                work: Some(work),
-            },
+            mirage::tracer::vfs::OverlayLayer::Upper { path: upper },
         ],
     });
     mounts.push(mirage::Mount::Bind {
@@ -13562,7 +13493,6 @@ fn test_rootfs_macro_cli_and_library_e2e() -> Result<()> {
                 },
                 mirage::tracer::vfs::OverlayLayer::Upper {
                     path: lib_upper.clone(),
-                    work: None,
                 },
             ],
         })

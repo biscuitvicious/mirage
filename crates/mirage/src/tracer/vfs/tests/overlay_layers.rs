@@ -69,7 +69,6 @@ fn test_layer_stack_h_upper_only() -> io::Result<()> {
         mount_point: PathBuf::from("/work"),
         layers: vec![OverlayLayer::Upper {
             path: upper.path().to_path_buf(),
-            work: None,
         }],
     });
 
@@ -201,7 +200,6 @@ fn test_layer_stack_lh_standard_overlay() -> io::Result<()> {
             },
             OverlayLayer::Upper {
                 path: upper.path().to_path_buf(),
-                work: None,
             },
         ],
     });
@@ -254,7 +252,6 @@ fn test_layer_stack_llh_multi_lower_upper() -> io::Result<()> {
             },
             OverlayLayer::Upper {
                 path: upper.path().to_path_buf(),
-                work: None,
             },
         ],
     });
@@ -320,7 +317,6 @@ fn test_layer_stack_llllllh_deep_lower_stacking() -> io::Result<()> {
         .collect();
     layers.push(OverlayLayer::Upper {
         path: upper.path().to_path_buf(),
-        work: None,
     });
 
     vfs.mount_stack.push_last(Mount::Overlay {
@@ -414,14 +410,12 @@ fn test_layer_stack_llhlh_interleaved_stacker() -> io::Result<()> {
             },
             OverlayLayer::Upper {
                 path: upper1.path().to_path_buf(),
-                work: None,
             },
             OverlayLayer::Lower {
                 path: lower3.path().to_path_buf(),
             },
             OverlayLayer::Upper {
                 path: upper2.path().to_path_buf(),
-                work: None,
             },
         ],
     });
@@ -473,7 +467,6 @@ fn test_layer_stack_hl_upper_below_lower() -> io::Result<()> {
         layers: vec![
             OverlayLayer::Upper {
                 path: h.path().to_path_buf(),
-                work: None,
             },
             OverlayLayer::Lower {
                 path: l.path().to_path_buf(),
@@ -539,14 +532,12 @@ fn test_layer_stack_hlh_segment_boundary() -> io::Result<()> {
         layers: vec![
             OverlayLayer::Upper {
                 path: h_bottom.path().to_path_buf(),
-                work: None,
             },
             OverlayLayer::Lower {
                 path: l.path().to_path_buf(),
             },
             OverlayLayer::Upper {
                 path: h_top.path().to_path_buf(),
-                work: None,
             },
         ],
     });
@@ -611,14 +602,12 @@ fn test_layer_stack_lllhlh_deep_interleave() -> io::Result<()> {
             },
             OverlayLayer::Upper {
                 path: u1.path().to_path_buf(),
-                work: None,
             },
             OverlayLayer::Lower {
                 path: l4.path().to_path_buf(),
             },
             OverlayLayer::Upper {
                 path: u2.path().to_path_buf(),
-                work: None,
             },
         ],
     });

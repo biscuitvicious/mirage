@@ -7,7 +7,7 @@
 ```
 vfs.rs                 # VFS struct entrypoint, FsOp, VfsMutation, ResolutionResult
 vfs/
-├── mount.rs           # Mount enum (Identity, Bind, Shadow, Overlay, Empty, Absent), AnchoredPath, MountStack, OverlayLayer, AccessMode, ResolvedLayer
+├── mount.rs           # Mount enum (Identity, Bind, Shadow, Overlay, Empty, Absent, Scratch, Proc), AnchoredPath, MountStack, OverlayLayer, AccessMode
 ├── filesystem.rs      # Filesystem trait, VirtualOpenContext, Mount::into_filesystem, shared helpers (resolve_simple, handle_virtual_ancestor)
 ├── filesystem/        # Concrete Filesystem backends (one file per backend)
 │   ├── absent.rs      # AbsentFilesystem (Mount::Absent, -m /path:absent)
@@ -47,7 +47,6 @@ vfs/
 | `AnchoredPath` | `mount.rs` | A host `PathBuf` paired with an optional `Arc<fs::File>` anchor for TOCTOU protection. Implements `Deref<Target=Path>`. |
 | `OverlayLayer` | `mount.rs` | Individual layer in an `Overlay` mount (`Lower` = read-only, `Upper` = read-write, `Absent` = virtual whiteout barrier masking a relative sub-path in all layers below; recreatable below an `Upper`, hard-no `EROFS` above all `Upper` layers). |
 | `AccessMode` | `mount.rs` | Explicit read/write permissions (`ReadOnly`, `ReadWrite`). Stored as `Option<AccessMode>` in `Mount` (`None` = default `ReadWrite`). |
-| `ResolvedLayer` | `mount.rs` | Zero-copy view of a single resolved layer (guest prefix, host prefix, mode, work dir, anchors). |
 | `Filesystem` | `filesystem.rs` | Trait for mountable filesystem backends. Exposes `mount_point`, `origin`, `has_writable_layer`, `resolve`, `to_os_string`, `prepare`, semantic layer queries (`has_merged_layers`, `is_lower_layer_host`, `needs_virtual_rmdir`), presence/root-unlink hooks (`is_present`, `has_dynamic_presence`, `allows_root_unlink`), plus optional virtual emulation hooks (`virtual_stat`, `virtual_readdir`, `virtual_readlink`, `virtual_open_content`, all defaulting to `None`). |
 | `IdentityFilesystem` | `filesystem/identity.rs` | Wraps a `Mount::Identity` origin. Host path == guest path. |
 | `BindFilesystem` | `filesystem/bind.rs` | Wraps a `Mount::Bind` origin. Maps guest prefix to a different host prefix. |

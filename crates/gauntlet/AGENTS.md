@@ -26,7 +26,7 @@
 ```rust
 // Immutable builder — methods take &self, return new Gauntlet
 let gauntlet = Gauntlet::host_bind(&env)
-    .with_overlay_mount("/work", host_lower, host_upper, host_workdir)
+    .with_basic_tmp_overlay_mount("/work", |inspector| Ok(()))
     .with_workdir("/work");
 
 // Runner owns Arc<GauntletTemp> keeping temp dirs alive

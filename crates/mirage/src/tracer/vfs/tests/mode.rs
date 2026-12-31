@@ -157,7 +157,6 @@ fn test_overlay_freeze_thaw_whole_mount() -> io::Result<()> {
             },
             OverlayLayer::Upper {
                 path: upper.path().to_path_buf(),
-                work: None,
             },
         ],
     );
@@ -220,7 +219,6 @@ fn test_overlay_layer_freeze_thaw_top() -> io::Result<()> {
             },
             OverlayLayer::Upper {
                 path: upper.path().to_path_buf(),
-                work: None,
             },
         ],
     );
@@ -275,14 +273,12 @@ fn test_freeze_middle_upper_absorbs_segment() -> io::Result<()> {
             },
             OverlayLayer::Upper {
                 path: u1.path().to_path_buf(),
-                work: None,
             },
             OverlayLayer::Lower {
                 path: l3.path().to_path_buf(),
             },
             OverlayLayer::Upper {
                 path: u2.path().to_path_buf(),
-                work: None,
             },
         ],
     );
@@ -347,7 +343,6 @@ fn test_hl_upper_below_lower() -> io::Result<()> {
         vec![
             OverlayLayer::Upper {
                 path: h.path().to_path_buf(),
-                work: None,
             },
             OverlayLayer::Lower {
                 path: l.path().to_path_buf(),
@@ -396,14 +391,12 @@ fn test_hlh_segment_boundary_and_freeze() -> io::Result<()> {
         vec![
             OverlayLayer::Upper {
                 path: h_bottom.path().to_path_buf(),
-                work: None,
             },
             OverlayLayer::Lower {
                 path: l.path().to_path_buf(),
             },
             OverlayLayer::Upper {
                 path: h_top.path().to_path_buf(),
-                work: None,
             },
         ],
     );
@@ -472,14 +465,12 @@ fn test_freeze_all_then_thaw_top() -> io::Result<()> {
             },
             OverlayLayer::Upper {
                 path: u1.path().to_path_buf(),
-                work: None,
             },
             OverlayLayer::Lower {
                 path: l2.path().to_path_buf(),
             },
             OverlayLayer::Upper {
                 path: u2.path().to_path_buf(),
-                work: None,
             },
         ],
     );
@@ -528,7 +519,6 @@ fn test_freeze_clears_resolution_cache() -> io::Result<()> {
             },
             OverlayLayer::Upper {
                 path: upper.path().to_path_buf(),
-                work: None,
             },
         ],
     );

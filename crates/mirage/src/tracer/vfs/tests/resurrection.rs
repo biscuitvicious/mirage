@@ -13,11 +13,9 @@ fn test_atomic_file_resurrection() {
     let temp = TempDir::new().unwrap();
     let lower = temp.path().join("lower");
     let upper = temp.path().join("upper");
-    let work = temp.path().join("work");
 
     fs::create_dir(&lower).unwrap();
     fs::create_dir(&upper).unwrap();
-    fs::create_dir(&work).unwrap();
 
     // Create file in lower
     File::create(lower.join("foo")).unwrap();
@@ -34,7 +32,6 @@ fn test_atomic_file_resurrection() {
             },
             OverlayLayer::Upper {
                 path: upper.clone(),
-                work: Some(work.clone()),
             },
         ],
     });

@@ -31,7 +31,6 @@ fn recycled_stack(l0: &TempDir, recycled: &TempDir, up: &TempDir) -> VFS {
             },
             OverlayLayer::Upper {
                 path: up.path().to_path_buf(),
-                work: None,
             },
         ],
     });
@@ -385,7 +384,6 @@ fn test_recycle_multi_generation_stack() -> io::Result<()> {
             },
             OverlayLayer::Upper {
                 path: up.path().to_path_buf(),
-                work: None,
             },
         ],
     });

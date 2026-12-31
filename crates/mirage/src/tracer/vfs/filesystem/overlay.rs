@@ -34,8 +34,6 @@ use super::{Filesystem, handle_virtual_ancestor};
 #[derive(Clone, Debug)]
 pub struct ResolvedOverlayLayer {
     pub(super) path: AnchoredPath,
-    #[allow(dead_code)]
-    pub(super) work: Option<AnchoredPath>,
     pub(super) kind: OverlayLayerKind,
 }
 
@@ -81,11 +79,6 @@ impl ResolvedOverlayLayer {
         self.kind.into()
     }
 
-    #[allow(dead_code)]
-    pub(super) fn work(&self) -> Option<&Path> {
-        self.work.as_deref()
-    }
-
     pub(super) fn is_upper(&self) -> bool {
         matches!(self.kind, OverlayLayerKind::Upper)
     }
@@ -101,18 +94,14 @@ impl ResolvedOverlayLayer {
     /// Prepare a resolved layer from a spec `OverlayLayer`: resolve relative
     /// paths, create dirs if requested, canonicalize, open anchors.
     fn prepare_from(spec: &OverlayLayer, host_cwd: &Path, mkdir: bool) -> io::Result<Self> {
-        let (path, work, kind) = match spec {
+        let (path, kind) = match spec {
             OverlayLayer::Lower { path } => {
                 let ap = resolve_anchored(path, host_cwd, mkdir)?;
-                (ap, None, OverlayLayerKind::Lower)
+                (ap, OverlayLayerKind::Lower)
             }
-            OverlayLayer::Upper { path, work } => {
+            OverlayLayer::Upper { path } => {
                 let ap = resolve_anchored(path, host_cwd, mkdir)?;
-                let wk = work
-                    .as_ref()
-                    .map(|w| resolve_anchored(w, host_cwd, mkdir))
-                    .transpose()?;
-                (ap, wk, OverlayLayerKind::Upper)
+                (ap, OverlayLayerKind::Upper)
             }
             OverlayLayer::Absent { path } => {
                 use std::path::Component;
@@ -141,10 +130,10 @@ impl ResolvedOverlayLayer {
                         "overlay :absent path must be a non-empty relative path without '..'",
                     ));
                 }
-                (AnchoredPath::new(norm), None, OverlayLayerKind::Absent)
+                (AnchoredPath::new(norm), OverlayLayerKind::Absent)
             }
         };
-        Ok(Self { path, work, kind })
+        Ok(Self { path, kind })
     }
 }
 
@@ -191,24 +180,18 @@ impl OverlayFilesystem {
         let unresolved: Vec<ResolvedOverlayLayer> = layers
             .iter()
             .map(|spec| {
-                let (path, work, kind) = match spec {
-                    OverlayLayer::Lower { path } => (
-                        AnchoredPath::new(path.clone()),
-                        None,
-                        OverlayLayerKind::Lower,
-                    ),
-                    OverlayLayer::Upper { path, work } => (
-                        AnchoredPath::new(path.clone()),
-                        work.clone().map(AnchoredPath::new),
-                        OverlayLayerKind::Upper,
-                    ),
-                    OverlayLayer::Absent { path } => (
-                        AnchoredPath::new(path.clone()),
-                        None,
-                        OverlayLayerKind::Absent,
-                    ),
+                let (path, kind) = match spec {
+                    OverlayLayer::Lower { path } => {
+                        (AnchoredPath::new(path.clone()), OverlayLayerKind::Lower)
+                    }
+                    OverlayLayer::Upper { path } => {
+                        (AnchoredPath::new(path.clone()), OverlayLayerKind::Upper)
+                    }
+                    OverlayLayer::Absent { path } => {
+                        (AnchoredPath::new(path.clone()), OverlayLayerKind::Absent)
+                    }
                 };
-                ResolvedOverlayLayer { path, work, kind }
+                ResolvedOverlayLayer { path, kind }
             })
             .collect();
         Self {

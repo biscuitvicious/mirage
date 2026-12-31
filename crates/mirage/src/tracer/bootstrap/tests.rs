@@ -855,7 +855,6 @@ fn test_resolve_host_workdir_branches() {
                 },
                 OverlayLayer::Upper {
                     path: up_host.clone(),
-                    work: None,
                 },
             ],
         },

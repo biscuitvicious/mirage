@@ -23,7 +23,6 @@ fn test_vfs_delta_root() -> io::Result<()> {
             },
             OverlayLayer::Upper {
                 path: delta.path().to_path_buf(),
-                work: None,
             },
         ],
     });
@@ -132,7 +131,6 @@ fn test_vfs_multi_lower_overlay() -> io::Result<()> {
             },
             OverlayLayer::Upper {
                 path: up.path().to_path_buf(),
-                work: None,
             },
         ],
     });
@@ -172,7 +170,6 @@ fn test_vfs_atomic_copy_up_wk() -> io::Result<()> {
     let mut vfs = VFS::default();
     let low = TempDir::new()?;
     let up = TempDir::new()?;
-    let wk = TempDir::new()?;
 
     fs::write(low.path().join("big.txt"), "data")?;
 
@@ -184,7 +181,6 @@ fn test_vfs_atomic_copy_up_wk() -> io::Result<()> {
             },
             OverlayLayer::Upper {
                 path: up.path().to_path_buf(),
-                work: Some(wk.path().to_path_buf()),
             },
         ],
     });
@@ -216,7 +212,6 @@ fn test_vfs_scenario_whiteout() -> io::Result<()> {
             },
             OverlayLayer::Upper {
                 path: up.path().to_path_buf(),
-                work: None,
             },
         ],
     });
@@ -266,7 +261,6 @@ fn test_vfs_atomic_copy_up_no_wk() -> io::Result<()> {
             },
             OverlayLayer::Upper {
                 path: up.path().to_path_buf(),
-                work: None,
             },
         ],
     });
@@ -304,7 +298,6 @@ fn test_vfs_deep_nested_whiteout() -> io::Result<()> {
             },
             OverlayLayer::Upper {
                 path: up.path().to_path_buf(),
-                work: None,
             },
         ],
     });
@@ -357,7 +350,6 @@ fn test_vfs_whiteout_resurrection() -> io::Result<()> {
             },
             OverlayLayer::Upper {
                 path: up.path().to_path_buf(),
-                work: None,
             },
         ],
     });
@@ -412,7 +404,6 @@ fn test_vfs_recursive_directory_rename() -> io::Result<()> {
             },
             OverlayLayer::Upper {
                 path: up.path().to_path_buf(),
-                work: None,
             },
         ],
     });
@@ -455,7 +446,6 @@ fn test_vfs_opaque_directory_resurrection() -> io::Result<()> {
             },
             OverlayLayer::Upper {
                 path: up.path().to_path_buf(),
-                work: None,
             },
         ],
     });
@@ -530,7 +520,6 @@ fn test_vfs_readdir_opaque_clearing() -> io::Result<()> {
             },
             OverlayLayer::Upper {
                 path: up.path().to_path_buf(),
-                work: None,
             },
         ],
     });
@@ -567,7 +556,6 @@ fn test_vfs_resolve_resurrection_file_vs_dir() -> io::Result<()> {
             },
             OverlayLayer::Upper {
                 path: up.path().to_path_buf(),
-                work: None,
             },
         ],
     });
@@ -635,7 +623,6 @@ fn test_vfs_rmdir_virtual_internal_cleanup() -> io::Result<()> {
             },
             OverlayLayer::Upper {
                 path: up.path().to_path_buf(),
-                work: None,
             },
         ],
     });
@@ -672,7 +659,6 @@ fn test_rmdir_virtual_lower_layer_not_empty() -> io::Result<()> {
             },
             OverlayLayer::Upper {
                 path: up.path().to_path_buf(),
-                work: None,
             },
         ],
     });
@@ -720,7 +706,6 @@ fn test_rmdir_virtual_deepest_match() -> io::Result<()> {
             },
             OverlayLayer::Upper {
                 path: outer_upper.path().to_path_buf(),
-                work: None,
             },
         ],
     });
@@ -732,7 +717,6 @@ fn test_rmdir_virtual_deepest_match() -> io::Result<()> {
             },
             OverlayLayer::Upper {
                 path: inner_upper.path().to_path_buf(),
-                work: None,
             },
         ],
     });
@@ -776,7 +760,6 @@ fn test_vfs_nested_mounts_deep() -> io::Result<()> {
             },
             OverlayLayer::Upper {
                 path: upper1.path().to_path_buf(),
-                work: None,
             },
         ],
     });
@@ -790,7 +773,6 @@ fn test_vfs_nested_mounts_deep() -> io::Result<()> {
             },
             OverlayLayer::Upper {
                 path: upper2.path().to_path_buf(),
-                work: None,
             },
         ],
     });
@@ -846,7 +828,6 @@ fn test_overlay_dir_merge_readdir() -> io::Result<()> {
             },
             OverlayLayer::Upper {
                 path: upper.path().to_path_buf(),
-                work: None,
             },
         ],
     });
@@ -925,7 +906,6 @@ fn test_resolve_missing_intermediate_upper_not_found() -> io::Result<()> {
             },
             OverlayLayer::Upper {
                 path: upper.path().to_path_buf(),
-                work: None,
             },
         ],
     });
@@ -962,7 +942,6 @@ fn test_vfs_rename_over_dangling_symlink() -> io::Result<()> {
             },
             OverlayLayer::Upper {
                 path: upper.path().to_path_buf(),
-                work: None,
             },
         ],
     });
@@ -1004,7 +983,6 @@ fn test_vfs_rename_over_symlink_pointing_to_dir() -> io::Result<()> {
             },
             OverlayLayer::Upper {
                 path: upper.path().to_path_buf(),
-                work: None,
             },
         ],
     });
@@ -1056,7 +1034,6 @@ fn test_vfs_rename_dir_over_symlink_pointing_to_dir() -> io::Result<()> {
             },
             OverlayLayer::Upper {
                 path: upper.path().to_path_buf(),
-                work: None,
             },
         ],
     });
@@ -1106,7 +1083,6 @@ fn test_vfs_rename_over_whiteout() -> io::Result<()> {
             },
             OverlayLayer::Upper {
                 path: upper.path().to_path_buf(),
-                work: None,
             },
         ],
     });
@@ -1143,7 +1119,6 @@ fn test_vfs_rename_multi_lower_topmost_whiteout() -> io::Result<()> {
     let lower1 = TempDir::new()?;
     let lower2 = TempDir::new()?;
     let upper = TempDir::new()?;
-    let work = TempDir::new()?;
 
     // Populate file.txt in lower1 and lower2
     fs::write(lower1.path().join("file.txt"), "bottom lower")?;
@@ -1160,7 +1135,6 @@ fn test_vfs_rename_multi_lower_topmost_whiteout() -> io::Result<()> {
             },
             OverlayLayer::Upper {
                 path: upper.path().to_path_buf(),
-                work: Some(work.path().to_path_buf()),
             },
         ],
     });
@@ -1190,7 +1164,6 @@ fn test_vfs_rename_dangling_symlink_in_lower_layer_whiteout() -> io::Result<()> 
     let mut vfs = VFS::default();
     let lower = TempDir::new()?;
     let upper = TempDir::new()?;
-    let work = TempDir::new()?;
 
     // Create a dangling symlink in lower layer pointing to /nonexistent
     std::os::unix::fs::symlink("/nonexistent_path_xyz", lower.path().join("dangling_lower"))?;
@@ -1203,7 +1176,6 @@ fn test_vfs_rename_dangling_symlink_in_lower_layer_whiteout() -> io::Result<()> 
             },
             OverlayLayer::Upper {
                 path: upper.path().to_path_buf(),
-                work: Some(work.path().to_path_buf()),
             },
         ],
     });
@@ -1247,7 +1219,6 @@ fn test_overlay_file_layer_sub_path_resolved() -> io::Result<()> {
             },
             OverlayLayer::Upper {
                 path: up_dir.clone(),
-                work: None,
             },
         ],
     });
@@ -1315,10 +1286,7 @@ fn test_overlay_upper_file_layer_enotdir() -> io::Result<()> {
         mount_point: PathBuf::from("/mnt"),
         layers: vec![
             OverlayLayer::Lower { path: low_dir },
-            OverlayLayer::Upper {
-                path: up_file,
-                work: None,
-            },
+            OverlayLayer::Upper { path: up_file },
         ],
     });
 
@@ -1356,7 +1324,6 @@ fn test_overlay_whiteout_file_recreated_as_dir() -> io::Result<()> {
             },
             OverlayLayer::Upper {
                 path: up.path().to_path_buf(),
-                work: None,
             },
         ],
     });
@@ -1418,7 +1385,6 @@ fn test_overlay_whiteout_file_not_recreated() -> io::Result<()> {
             },
             OverlayLayer::Upper {
                 path: up.path().to_path_buf(),
-                work: None,
             },
         ],
     });
@@ -1468,10 +1434,7 @@ fn test_overlay_dir_in_lower_file_in_upper_enotdir() -> io::Result<()> {
         mount_point: PathBuf::from("/mnt"),
         layers: vec![
             OverlayLayer::Lower { path: low_path },
-            OverlayLayer::Upper {
-                path: up_path,
-                work: None,
-            },
+            OverlayLayer::Upper { path: up_path },
         ],
     });
 

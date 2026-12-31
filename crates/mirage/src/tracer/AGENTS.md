@@ -87,7 +87,7 @@ tracer/
 
 ## VFS Semantics
 
-- Overlay stack: lower (RO) → upper (RW) → workdir. CoW on first write.
+- Overlay stack: lower (RO) → upper (RW). CoW on first write (in-directory atomic staging).
 - Atomic copy-up via staging file + rename.
 - Resolution limits: 40 symlink hops (`ELOOP`), raw syscall pathname `PATH_MAX` = 4096 (`ENAMETOOLONG`), left-to-right component walking with trailing-slash enforcement.
 - Whiteout files: `.wh.<name>` in upper layer. Unlink checks ALL lower layers before creating whiteout.

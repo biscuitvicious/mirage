@@ -44,29 +44,15 @@ fn test_overlay_layer_lower() {
     };
     assert_eq!(layer.path(), Path::new("/lower"));
     assert_eq!(layer.kind(), OverlayLayerKind::Lower);
-    assert_eq!(layer.work(), None);
 }
 
 #[test]
-fn test_overlay_layer_upper_no_work() {
+fn test_overlay_layer_upper() {
     let layer = OverlayLayer::Upper {
         path: PathBuf::from("/upper"),
-        work: None,
     };
     assert_eq!(layer.path(), Path::new("/upper"));
     assert_eq!(layer.kind(), OverlayLayerKind::Upper);
-    assert_eq!(layer.work(), None);
-}
-
-#[test]
-fn test_overlay_layer_upper_with_work() {
-    let layer = OverlayLayer::Upper {
-        path: PathBuf::from("/upper"),
-        work: Some(PathBuf::from("/work")),
-    };
-    assert_eq!(layer.path(), Path::new("/upper"));
-    assert_eq!(layer.kind(), OverlayLayerKind::Upper);
-    assert_eq!(layer.work(), Some(Path::new("/work")));
 }
 
 // ── Mount ───────────────────────────────────────────────────
@@ -190,7 +176,6 @@ fn test_has_writable_layer_overlay_with_upper() {
                 },
                 OverlayLayer::Upper {
                     path: PathBuf::from("/up"),
-                    work: None,
                 },
             ],
         })
@@ -966,23 +951,18 @@ fn rt_overlay_multi_lower() {
 }
 
 #[test]
-fn rt_overlay_lower_upper_no_work() {
+fn rt_overlay_lower_upper() {
     rt("/mnt:/lower:lo,/upper:up");
 }
 
 #[test]
-fn rt_overlay_standard_with_workdir() {
-    rt("/mnt:/lower:lo,/upper:up:/work:wk");
-}
-
-#[test]
 fn rt_overlay_multi_lower_single_upper() {
-    rt("/mnt:/lo1:lo,/lo2:lo,/lo3:lo,/up:up:/w:wk");
+    rt("/mnt:/lo1:lo,/lo2:lo,/lo3:lo,/up:up");
 }
 
 #[test]
 fn rt_overlay_nested_capture_zones() {
-    rt("/mnt:/lo1:up:/w1:wk,/lo2:lo,/up2:up:/w2:wk");
+    rt("/mnt:/lo1:up,/lo2:lo,/up2:up");
 }
 
 #[test]
@@ -1005,11 +985,6 @@ fn rt_percent_colon_in_bind_host() {
 #[test]
 fn rt_percent_colon_in_overlay_layer() {
     rt("/mnt:/lower%3Apath:lo");
-}
-
-#[test]
-fn rt_percent_colon_in_overlay_workdir() {
-    rt("/mnt:/lower:lo,/upper:up:/work%3Adir:wk");
 }
 
 #[test]
@@ -1052,7 +1027,8 @@ fn err_too_many_colons() {
 }
 
 #[test]
-fn err_wk_after_lo() {
+fn err_wk_removed() {
+    rt_fail("/mnt:/lower:lo,/upper:up:/work:wk");
     rt_fail("/mnt:/lower:lo:/work:wk");
 }
 
@@ -1081,7 +1057,7 @@ fn overlay_parse_commas_in_path() {
 
 #[test]
 fn overlay_multi_layer_order_preserved() {
-    let m: Mount = "/mnt:/a:lo,/b:lo,/c:up:/w:wk".parse().unwrap();
+    let m: Mount = "/mnt:/a:lo,/b:lo,/c:up".parse().unwrap();
     if let Mount::Overlay { layers, .. } = &m {
         assert_eq!(layers.len(), 3);
         assert_eq!(layers[0].path(), Path::new("/a"));
@@ -1090,7 +1066,6 @@ fn overlay_multi_layer_order_preserved() {
         assert_eq!(layers[1].kind(), OverlayLayerKind::Lower);
         assert_eq!(layers[2].path(), Path::new("/c"));
         assert_eq!(layers[2].kind(), OverlayLayerKind::Upper);
-        assert_eq!(layers[2].work(), Some(Path::new("/w")));
     } else {
         panic!("not an overlay");
     }
@@ -1514,7 +1489,6 @@ fn test_overlay_absent_layer_parsing_and_validation() -> io::Result<()> {
                 },
                 OverlayLayer::Upper {
                     path: PathBuf::from("/up"),
-                    work: None,
                 },
             ],
         }
@@ -1539,7 +1513,6 @@ fn test_overlay_absent_layer_parsing_and_validation() -> io::Result<()> {
         AccessMode::from(OverlayLayerKind::Absent),
         AccessMode::ReadOnly
     );
-    assert!(absent_layer.work().is_none());
     assert!(
         m_below
             .try_unmap_host_path(Path::new(".ssh/id_rsa"))
@@ -1563,10 +1536,7 @@ fn test_overlay_absent_layer_parsing_and_validation() -> io::Result<()> {
                         OverlayLayer::Absent {
                             path: PathBuf::from(bad),
                         },
-                        OverlayLayer::Upper {
-                            path: up.clone(),
-                            work: None,
-                        },
+                        OverlayLayer::Upper { path: up.clone() },
                     ],
                 },
                 Path::new("/"),
@@ -1590,10 +1560,7 @@ fn test_overlay_absent_layer_parsing_and_validation() -> io::Result<()> {
                 OverlayLayer::Absent {
                     path: PathBuf::from("./.ssh"),
                 },
-                OverlayLayer::Upper {
-                    path: up,
-                    work: None,
-                },
+                OverlayLayer::Upper { path: up },
             ],
         },
         Path::new("/"),
@@ -1660,26 +1627,11 @@ fn test_mount_parse_rootfs() {
                 },
                 OverlayLayer::Upper {
                     path: PathBuf::from("/up"),
-                    work: None,
                 },
             ],
         }
     );
-    assert_eq!(
-        Mount::parse_rootfs(OsStr::new("/lo:lo,/up:up:/wk:wk")).unwrap(),
-        Mount::Overlay {
-            mount_point: PathBuf::from("/"),
-            layers: vec![
-                OverlayLayer::Lower {
-                    path: PathBuf::from("/lo"),
-                },
-                OverlayLayer::Upper {
-                    path: PathBuf::from("/up"),
-                    work: Some(PathBuf::from("/wk")),
-                },
-            ],
-        }
-    );
+    assert!(Mount::parse_rootfs(OsStr::new("/lo:lo,/up:up:/wk:wk")).is_err());
 
     // Invalid / rejected specs.
     for bad in ["", "ro", "rw", "empty", "absent", "/dir:shadow", "/:/dir"] {

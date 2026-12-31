@@ -11,7 +11,7 @@ use mirage::AccessMode;
 #[derive(Clone, Debug)]
 pub enum AutoTmpOverlayLayerSpec {
     Lower,
-    Upper { work_dir: bool },
+    Upper,
 }
 
 #[derive(Clone, Debug)]
@@ -100,15 +100,8 @@ mod tests {
 
         let upper = OverlayLayer::Upper {
             path: PathBuf::from("/u"),
-            work: None,
         };
         assert_eq!(upper.kind(), OverlayLayerKind::Upper);
-
-        let upper_with_work = OverlayLayer::Upper {
-            path: PathBuf::from("/u"),
-            work: Some(PathBuf::from("/w")),
-        };
-        assert_eq!(upper_with_work.kind(), OverlayLayerKind::Upper);
     }
 
     #[test]
@@ -119,7 +112,6 @@ mod tests {
             },
             OverlayLayer::Upper {
                 path: PathBuf::from("/upper"),
-                work: None,
             },
         ];
         let inspector = OverlayInspector::new(layers);
@@ -204,13 +196,12 @@ mod tests {
                 },
                 OverlayLayer::Upper {
                     path: PathBuf::from("/upper"),
-                    work: Some(PathBuf::from("/workdir")),
                 },
             ],
         };
         let specs = mount.cmd_mnt_arg_specs();
         assert_eq!(specs.len(), 1);
-        assert_eq!(specs[0], "/work:/lower:lo,/upper:up:/workdir:wk");
+        assert_eq!(specs[0], "/work:/lower:lo,/upper:up");
     }
 
     #[test]

@@ -688,10 +688,7 @@ fn test_readdir_rejects_whiteouted_dir_and_regular_file_and_sorts_deterministica
         mount_point: PathBuf::from("/ovl"),
         layers: vec![
             OverlayLayer::Lower { path: lower },
-            OverlayLayer::Upper {
-                path: upper,
-                work: None,
-            },
+            OverlayLayer::Upper { path: upper },
         ],
     });
 

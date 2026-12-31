@@ -106,10 +106,7 @@ fn test_cache_invalidation_negative_upper_whiteout_opaque_epoch_zero_push_mount_
         mount_point: PathBuf::from("/ovl"),
         layers: vec![
             OverlayLayer::Lower { path: lo.clone() },
-            OverlayLayer::Upper {
-                path: up.clone(),
-                work: None,
-            },
+            OverlayLayer::Upper { path: up.clone() },
         ],
     });
     let root = Path::new("/");

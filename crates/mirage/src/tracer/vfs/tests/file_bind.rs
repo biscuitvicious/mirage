@@ -186,7 +186,6 @@ fn test_file_bind_shadows_lower_overlay_file() -> io::Result<()> {
             },
             OverlayLayer::Upper {
                 path: up.path().to_path_buf(),
-                work: None,
             },
         ],
     });

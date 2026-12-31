@@ -654,7 +654,6 @@ impl Gauntlet {
                 },
                 OverlayLayer::Upper {
                     path: create_overlay_dir("upper"),
-                    work: Some(create_overlay_dir("upper-work")),
                 },
             ],
         });
@@ -745,7 +744,6 @@ impl Gauntlet {
                 },
                 OverlayLayer::Upper {
                     path: alpine_upper_dir.clone(),
-                    work: Some(create_overlay_dir("upper-work")),
                 },
             ],
         });
@@ -792,7 +790,7 @@ impl Gauntlet {
     {
         let layer_specs = [
             AutoTmpOverlayLayerSpec::Lower,
-            AutoTmpOverlayLayerSpec::Upper { work_dir: true },
+            AutoTmpOverlayLayerSpec::Upper,
         ];
 
         self.with_tmp_overlay_mount(mount_point, &layer_specs, init)
@@ -837,7 +835,7 @@ impl Gauntlet {
 
                 let kind = match layer_spec {
                     Lower => "lo",
-                    Upper { .. } => "up",
+                    Upper => "up",
                 };
                 let dirname = format!("layer-{:0layer_num_max_width$}-{}", idx + 1, kind);
 
@@ -845,14 +843,7 @@ impl Gauntlet {
 
                 match layer_spec {
                     Lower => OverlayLayer::Lower { path },
-                    Upper { work_dir } => {
-                        let work = match *work_dir {
-                            true => Some(create_overlay_tmp_subdir(format!("{}-wk", dirname))),
-                            false => None,
-                        };
-
-                        OverlayLayer::Upper { path, work }
-                    }
+                    Upper => OverlayLayer::Upper { path },
                 }
             })
             .collect::<Vec<_>>();

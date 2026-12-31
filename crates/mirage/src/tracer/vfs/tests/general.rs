@@ -608,7 +608,6 @@ fn test_vfs_encapsulation_queries() -> io::Result<()> {
             },
             OverlayLayer::Upper {
                 path: upper.clone(),
-                work: None,
             },
         ],
     });

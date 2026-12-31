@@ -234,8 +234,6 @@ pub enum OverlayLayer {
     Upper {
         /// Host path where mutations and copy-ups are written.
         path: PathBuf,
-        /// Host path of the overlay work directory (metadata staging area).
-        work: Option<PathBuf>,
     },
     /// A virtual whiteout barrier masking a relative sub-path inside the
     /// overlay mount in all layers below it. Below an `Upper`, creates/renames
@@ -262,13 +260,6 @@ impl OverlayLayer {
             OverlayLayer::Lower { .. } => OverlayLayerKind::Lower,
             OverlayLayer::Upper { .. } => OverlayLayerKind::Upper,
             OverlayLayer::Absent { .. } => OverlayLayerKind::Absent,
-        }
-    }
-
-    pub fn work(&self) -> Option<&Path> {
-        match self {
-            OverlayLayer::Lower { .. } | OverlayLayer::Absent { .. } => None,
-            OverlayLayer::Upper { work, .. } => work.as_deref(),
         }
     }
 }
@@ -370,7 +361,7 @@ impl Mount {
     }
 
     /// Parses a `--rootfs` specification (plain host directory, `dir:ro`/`dir:rw`,
-    /// or overlay layer spec such as `/lo:lo,/up:up[:/wk:wk]`) anchored at `/`.
+    /// or overlay layer spec such as `/lo:lo,/up:up`) anchored at `/`.
     ///
     /// Accepts only [`Mount::Bind`] and [`Mount::Overlay`]; rejects `ro`, `rw`,
     /// `empty`, `absent`, shadow specs, and empty inputs.
@@ -497,7 +488,6 @@ impl std::error::Error for ParseMountError {}
 struct OverlaySegment {
     path: OsString,
     kind: OverlayLayerKind,
-    work: Option<OsString>,
 }
 
 fn join_bytes(slices: &[&[u8]], sep: u8) -> Vec<u8> {
@@ -511,23 +501,8 @@ fn join_bytes(slices: &[&[u8]], sep: u8) -> Vec<u8> {
     out
 }
 
-fn rfind_subsequence(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    if needle.is_empty() || haystack.len() < needle.len() {
-        return None;
-    }
-    let end = haystack.len() - needle.len();
-    for i in (0..=end).rev() {
-        if haystack[i..i + needle.len()] == *needle {
-            return Some(i);
-        }
-    }
-    None
-}
-
 fn has_overlay_tokens(input: &[u8]) -> bool {
-    input
-        .windows(3)
-        .any(|w| w == b":lo" || w == b":up" || w == b":wk")
+    input.windows(3).any(|w| w == b":lo" || w == b":up")
 }
 
 fn parse_overlay_bytes(input: &[u8], mount_point: PathBuf) -> Result<Mount, ParseMountError> {
@@ -543,27 +518,7 @@ fn parse_overlay_bytes(input: &[u8], mount_point: PathBuf) -> Result<Mount, Pars
             segments.push(OverlaySegment {
                 path: OsStr::from_bytes(&percent_decode_bytes(path)).to_os_string(),
                 kind: OverlayLayerKind::Lower,
-                work: None,
             });
-            accum.clear();
-        } else if piece.ends_with(b":wk") {
-            accum.push(piece);
-            let full = join_bytes(&accum, b',');
-            let before_wk = &full[..full.len() - 3];
-            if let Some(up_pos) = rfind_subsequence(before_wk, b":up:") {
-                let path_part = &before_wk[..up_pos];
-                let work_part = &before_wk[up_pos + 4..];
-                segments.push(OverlaySegment {
-                    path: OsStr::from_bytes(&percent_decode_bytes(path_part)).to_os_string(),
-                    kind: OverlayLayerKind::Upper,
-                    work: Some(OsStr::from_bytes(&percent_decode_bytes(work_part)).to_os_string()),
-                });
-            } else {
-                let full_str = String::from_utf8_lossy(&full);
-                return Err(ParseMountError(
-                    format!(":wk without preceding :up in overlay segment: {}", full_str).into(),
-                ));
-            }
             accum.clear();
         } else if piece.ends_with(b":up") {
             accum.push(piece);
@@ -572,7 +527,6 @@ fn parse_overlay_bytes(input: &[u8], mount_point: PathBuf) -> Result<Mount, Pars
             segments.push(OverlaySegment {
                 path: OsStr::from_bytes(&percent_decode_bytes(rest)).to_os_string(),
                 kind: OverlayLayerKind::Upper,
-                work: None,
             });
             accum.clear();
         } else if piece.ends_with(b":absent") {
@@ -582,7 +536,6 @@ fn parse_overlay_bytes(input: &[u8], mount_point: PathBuf) -> Result<Mount, Pars
             segments.push(OverlaySegment {
                 path: OsStr::from_bytes(&percent_decode_bytes(rest)).to_os_string(),
                 kind: OverlayLayerKind::Absent,
-                work: None,
             });
             accum.clear();
         } else {
@@ -595,7 +548,7 @@ fn parse_overlay_bytes(input: &[u8], mount_point: PathBuf) -> Result<Mount, Pars
         let tail_str = String::from_utf8_lossy(&tail);
         return Err(ParseMountError(
             format!(
-                "incomplete overlay layer (missing :lo, :up, :wk, or :absent terminal): {}",
+                "incomplete overlay layer (missing :lo, :up, or :absent terminal): {}",
                 tail_str
             )
             .into(),
@@ -610,7 +563,6 @@ fn parse_overlay_bytes(input: &[u8], mount_point: PathBuf) -> Result<Mount, Pars
             },
             OverlayLayerKind::Upper => OverlayLayer::Upper {
                 path: PathBuf::from(seg.path),
-                work: seg.work.map(PathBuf::from),
             },
             OverlayLayerKind::Absent => OverlayLayer::Absent {
                 path: PathBuf::from(seg.path),
@@ -847,14 +799,9 @@ impl Mount {
                             s.push(percent_encode_os(path.as_os_str()));
                             s.push(":lo");
                         }
-                        OverlayLayer::Upper { path, work } => {
+                        OverlayLayer::Upper { path } => {
                             s.push(percent_encode_os(path.as_os_str()));
                             s.push(":up");
-                            if let Some(wk) = work {
-                                s.push(":");
-                                s.push(percent_encode_os(wk.as_os_str()));
-                                s.push(":wk");
-                            }
                         }
                         OverlayLayer::Absent { path } => {
                             s.push(percent_encode_os(path.as_os_str()));
@@ -1106,10 +1053,7 @@ impl VFS {
                     vec![if ro {
                         OverlayLayer::Lower { path: host.clone() }
                     } else {
-                        OverlayLayer::Upper {
-                            path: host.clone(),
-                            work: None,
-                        }
+                        OverlayLayer::Upper { path: host.clone() }
                     }]
                 }
                 Some(Mount::Bind { host, mode, .. } | Mount::Shadow { host, mode, .. }) => {
@@ -1117,10 +1061,7 @@ impl VFS {
                     vec![if ro {
                         OverlayLayer::Lower { path: host.clone() }
                     } else {
-                        OverlayLayer::Upper {
-                            path: host.clone(),
-                            work: None,
-                        }
+                        OverlayLayer::Upper { path: host.clone() }
                     }]
                 }
                 Some(Mount::Overlay { layers, .. }) => layers.clone(),
@@ -1140,7 +1081,6 @@ impl VFS {
                 },
                 AccessMode::ReadWrite => OverlayLayer::Upper {
                     path: normalized_host,
-                    work: None,
                 },
             });
 

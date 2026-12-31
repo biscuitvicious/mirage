@@ -47,7 +47,6 @@ fn test_deep_mount_stack_shadowing_assault() -> io::Result<()> {
             },
             OverlayLayer::Upper {
                 path: upper1.path().to_path_buf(),
-                work: None,
             },
         ],
     });
@@ -68,7 +67,6 @@ fn test_deep_mount_stack_shadowing_assault() -> io::Result<()> {
             },
             OverlayLayer::Upper {
                 path: upper2.path().to_path_buf(),
-                work: None,
             },
         ],
     });
@@ -82,7 +80,6 @@ fn test_deep_mount_stack_shadowing_assault() -> io::Result<()> {
             },
             OverlayLayer::Upper {
                 path: upper3.path().to_path_buf(),
-                work: None,
             },
         ],
     });
@@ -150,7 +147,6 @@ fn test_pathological_symlink_maze() -> io::Result<()> {
             },
             OverlayLayer::Upper {
                 path: upper.path().to_path_buf(),
-                work: None,
             },
         ],
     });
@@ -260,7 +256,6 @@ fn test_rmdir_virtual_opaque_lower_masking_assault() -> io::Result<()> {
             },
             OverlayLayer::Upper {
                 path: upper.path().to_path_buf(),
-                work: None,
             },
         ],
     });
@@ -297,7 +292,6 @@ fn test_rename_cross_layer_symlink_preserves_target() -> io::Result<()> {
             },
             OverlayLayer::Upper {
                 path: upper.path().to_path_buf(),
-                work: None,
             },
         ],
     });
@@ -358,7 +352,6 @@ fn test_rapid_vfs_resolution_assault() -> io::Result<()> {
             },
             OverlayLayer::Upper {
                 path: upper.path().to_path_buf(),
-                work: None,
             },
         ],
     });

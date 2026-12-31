@@ -43,7 +43,7 @@ mirage -m ./alpine:/ -- /bin/ash
 mirage -m ./data:/data:ro -- ls /data
 
 # Overlay mount: lower (RO) + upper (RW) with copy-on-write
-mirage -m /work:/lower:lo,/upper:up:/work/.workdir:wk -- /bin/ash
+mirage -m /work:/lower:lo,/upper:up -- /bin/ash
 ```
 
 ## Library Usage
@@ -124,7 +124,7 @@ When a traced syscall fires:
 The Virtual File System (VFS) provides the mount stack and path resolution:
 
 - **Mount stack** — Ordered `MountStack` of `Mount` variants (`Identity`, `Bind`, `Overlay`). Later mounts shadow earlier ones.
-- **Overlay mode** — Lower (read-only) + upper (read-write) + workdir. First write to a lower-layer file triggers atomic copy-up to the upper layer.
+- **Overlay mode** — Lower (read-only) + upper (read-write). First write to a lower-layer file triggers atomic copy-up to the upper layer (staged in-directory).
 - **Whiteout files** — `.wh.<name>` in upper layer marks a file as deleted (visible in union mounts)
 - **Opaque directories** — `.wh..wh..opq` in a directory hides all lower-layer entries
 - **Path resolution** — Follows symlinks (max 40 hops), normalizes components, resolves against mount stack
@@ -242,15 +242,13 @@ available:
 single guest path:
 ```
 -m /mnt:/lower:lo                          single lower (RO overlay)
--m /mnt:/lower:lo,/upper:up               lower + upper (no workdir)
--m /mnt:/lower:lo,/upper:up:/work:wk      standard overlay with CoW workdir
--m /mnt:/lower_a:lo,/lower_b:lo,/upper:up:/work:wk   multi-layer stacked lowers
+-m /mnt:/lower:lo,/upper:up                lower + upper
+-m /mnt:/lower_a:lo,/lower_b:lo,/upper:up  multi-layer stacked lowers
 ```
 
 Layer tokens:
 - `:lo` — Read-only lower layer (one or more, ordered bottom-up)
-- `:up` — Read-write upper layer (exactly one)
-- `:work:wk` — Work directory for the upper layer (optional, metadata staging)
+- `:up` — Read-write upper layer (one or more; each captures the lowers directly beneath it)
 
 Percent-encoding: literal colons in paths must be encoded as `%3A` (and `%` as `%25`).
 
@@ -268,7 +266,7 @@ mirage -m ./alpine:/ -m /proc -m /dev -m /sys -- /bin/ash
 mirage -m ./data:/data:ro -w /data -- ls -la
 
 # Overlay: lower (RO) + upper (RW) with CoW
-mirage -m /work:/lower:lo,/upper:up:/work/.workdir:wk -- /bin/ash
+mirage -m /work:/lower:lo,/upper:up -- /bin/ash
 
 # Start with a clean environment and set a custom variable
 mirage -i -e MY_VAR=hello -m ./root:/ -- /bin/ash

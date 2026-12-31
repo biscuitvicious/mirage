@@ -131,7 +131,7 @@ Applies to the mirage crate and the gauntlet harness (`Command`/`Runner`/
 
 ## VFS
 
-- Overlay stack: lower (RO) → upper (RW) → workdir. CoW on first write.
+- Overlay stack: lower (RO) → upper (RW). CoW on first write (in-directory atomic staging).
 - Never operate on paths blindly — always resolve via VFS mount stack.
 - Readdir: always return `EINVAL` if the user buffer is too small for a single entry (prevents infinite loops in standard tools).
 

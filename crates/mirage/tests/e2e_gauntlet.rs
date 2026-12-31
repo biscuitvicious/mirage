@@ -1337,15 +1337,11 @@ fn test_unlink_whiteout_across_multiple_lower_layers(#[case] gauntlet: Gauntlet)
 fn test_unlink_whiteout_checks_all_lower_layers(#[case] gauntlet: Gauntlet) -> Result<()> {
     use gauntlet::AutoTmpOverlayLayerSpec::{Lower, Upper};
 
-    let gauntlet = gauntlet.with_tmp_overlay_mount(
-        "/work",
-        &[Lower, Lower, Upper { work_dir: true }],
-        |overlay| {
-            // File only in the FIRST (lowest) lower layer, not the second
-            write(overlay.lower("deep_file.txt"), "from deepest layer")?;
-            Ok(())
-        },
-    );
+    let gauntlet = gauntlet.with_tmp_overlay_mount("/work", &[Lower, Lower, Upper], |overlay| {
+        // File only in the FIRST (lowest) lower layer, not the second
+        write(overlay.lower("deep_file.txt"), "from deepest layer")?;
+        Ok(())
+    });
     let runner = gauntlet.runner();
 
     // Create the same file in upper (shadowing both lowers)
@@ -4974,17 +4970,16 @@ fn test_snapshot_two_generations(#[case] gauntlet: Gauntlet) -> Result<()> {
 
     let mut a_upper = None;
     let mut a_lower = None;
-    let gauntlet_a =
-        gauntlet.with_tmp_overlay_mount("/work", &[Lower, Upper { work_dir: true }], |i| {
-            write(i.lower("base.txt"), "l0-base")?;
-            write(i.lower("gone.txt"), "l0-gone")?;
-            write(i.lower("untouched.txt"), "l0-untouched")?;
-            fs::create_dir_all(i.lower("opaque"))?;
-            write(i.lower("opaque/hidden.txt"), "l0-hidden")?;
-            a_upper = Some(i.upper(""));
-            a_lower = Some(i.lower(""));
-            Ok(())
-        });
+    let gauntlet_a = gauntlet.with_tmp_overlay_mount("/work", &[Lower, Upper], |i| {
+        write(i.lower("base.txt"), "l0-base")?;
+        write(i.lower("gone.txt"), "l0-gone")?;
+        write(i.lower("untouched.txt"), "l0-untouched")?;
+        fs::create_dir_all(i.lower("opaque"))?;
+        write(i.lower("opaque/hidden.txt"), "l0-hidden")?;
+        a_upper = Some(i.upper(""));
+        a_lower = Some(i.lower(""));
+        Ok(())
+    });
 
     // ── Guest A's session ──
     gauntlet_a
@@ -5003,7 +4998,6 @@ fn test_snapshot_two_generations(#[case] gauntlet: Gauntlet) -> Result<()> {
 
     // ── Guest B: [L0, upperA-as-frozen-lower, upperB] ──
     let up_b = gauntlet.tmp.create_mnt_pt_dir("/work", "snapshot-up");
-    let wk_b = gauntlet.tmp.create_mnt_pt_dir("/work", "snapshot-wk");
     let frozen = a_upper.unwrap();
     let gauntlet_b = gauntlet.with_mounts(vec![Mount::Overlay {
         mount_point: PathBuf::from("/work"),
@@ -5014,10 +5008,7 @@ fn test_snapshot_two_generations(#[case] gauntlet: Gauntlet) -> Result<()> {
             OverlayLayer::Lower {
                 path: frozen.clone(),
             },
-            OverlayLayer::Upper {
-                path: up_b,
-                work: Some(wk_b),
-            },
+            OverlayLayer::Upper { path: up_b },
         ],
     }]);
 
@@ -5088,7 +5079,7 @@ fn test_snapshot_three_generations(#[case] gauntlet: Gauntlet) -> Result<()> {
 
     let mut gen1_upper = None;
     let mut l0 = None;
-    let g1 = gauntlet.with_tmp_overlay_mount("/work", &[Lower, Upper { work_dir: true }], |i| {
+    let g1 = gauntlet.with_tmp_overlay_mount("/work", &[Lower, Upper], |i| {
         write(i.lower("base.txt"), "l0")?;
         write(i.lower("killed-in-gen2.txt"), "l0")?;
         gen1_upper = Some(i.upper(""));
@@ -5109,7 +5100,6 @@ fn test_snapshot_three_generations(#[case] gauntlet: Gauntlet) -> Result<()> {
             },
             OverlayLayer::Upper {
                 path: gauntlet.tmp.create_mnt_pt_dir("/work", "snap2-up"),
-                work: Some(gauntlet.tmp.create_mnt_pt_dir("/work", "snap2-wk")),
             },
         ],
     }]);
@@ -5130,7 +5120,6 @@ fn test_snapshot_three_generations(#[case] gauntlet: Gauntlet) -> Result<()> {
             OverlayLayer::Lower { path: gen2_upper },
             OverlayLayer::Upper {
                 path: gauntlet.tmp.create_mnt_pt_dir("/work", "snap3-up"),
-                work: Some(gauntlet.tmp.create_mnt_pt_dir("/work", "snap3-wk")),
             },
         ],
     }]);
@@ -5157,14 +5146,13 @@ fn test_snapshot_opaque_dir(#[case] gauntlet: Gauntlet) -> Result<()> {
 
     let mut a_upper = None;
     let mut a_lower = None;
-    let gauntlet_a =
-        gauntlet.with_tmp_overlay_mount("/work", &[Lower, Upper { work_dir: true }], |i| {
-            fs::create_dir_all(i.lower("dir"))?;
-            write(i.lower("dir/hidden.txt"), "l0-hidden")?;
-            a_upper = Some(i.upper(""));
-            a_lower = Some(i.lower(""));
-            Ok(())
-        });
+    let gauntlet_a = gauntlet.with_tmp_overlay_mount("/work", &[Lower, Upper], |i| {
+        fs::create_dir_all(i.lower("dir"))?;
+        write(i.lower("dir/hidden.txt"), "l0-hidden")?;
+        a_upper = Some(i.upper(""));
+        a_lower = Some(i.lower(""));
+        Ok(())
+    });
     // A adds a file to the lower dir (copy-up into A's upper, which becomes
     // the frozen layer), then the dir is made opaque — the same marker a
     // delete-and-recreate would leave, seeded host-side like the existing
@@ -5190,7 +5178,6 @@ fn test_snapshot_opaque_dir(#[case] gauntlet: Gauntlet) -> Result<()> {
             },
             OverlayLayer::Upper {
                 path: gauntlet.tmp.create_mnt_pt_dir("/work", "opq-up"),
-                work: Some(gauntlet.tmp.create_mnt_pt_dir("/work", "opq-wk")),
             },
         ],
     }]);
@@ -5229,14 +5216,13 @@ fn test_snapshot_readdir_merged(#[case] gauntlet: Gauntlet) -> Result<()> {
 
     let mut a_upper = None;
     let mut a_lower = None;
-    let gauntlet_a =
-        gauntlet.with_tmp_overlay_mount("/work", &[Lower, Upper { work_dir: true }], |i| {
-            write(i.lower("l0-only.txt"), "l0")?;
-            write(i.lower("gone.txt"), "l0")?;
-            a_upper = Some(i.upper(""));
-            a_lower = Some(i.lower(""));
-            Ok(())
-        });
+    let gauntlet_a = gauntlet.with_tmp_overlay_mount("/work", &[Lower, Upper], |i| {
+        write(i.lower("l0-only.txt"), "l0")?;
+        write(i.lower("gone.txt"), "l0")?;
+        a_upper = Some(i.upper(""));
+        a_lower = Some(i.lower(""));
+        Ok(())
+    });
     gauntlet_a
         .runner()
         .sh_ref("rm /work/gone.txt && touch /work/a-only.txt")
@@ -5253,7 +5239,6 @@ fn test_snapshot_readdir_merged(#[case] gauntlet: Gauntlet) -> Result<()> {
             },
             OverlayLayer::Upper {
                 path: gauntlet.tmp.create_mnt_pt_dir("/work", "ls-up"),
-                work: Some(gauntlet.tmp.create_mnt_pt_dir("/work", "ls-wk")),
             },
         ],
     }]);
