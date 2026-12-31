@@ -522,7 +522,7 @@ pub struct Gauntlet {
     pub timeout: Option<Duration>,
     pub execution: Execution,
     pub seccomp: bool,
-    pub init_mode: bool,
+    pub init_mode: Option<bool>,
     pub clear_env: Option<bool>,
 }
 
@@ -553,7 +553,7 @@ impl Gauntlet {
             timeout: None,
             execution: Execution::default(),
             seccomp: true,
-            init_mode: false,
+            init_mode: None,
             clear_env: None,
         }
     }
@@ -713,7 +713,7 @@ impl Gauntlet {
     /// Enable or disable `--init` mode (coherent PID namespace virtualization).
     pub fn with_init(&self, init: bool) -> Self {
         let mut g = self.clone_with(self.mounts.clone());
-        g.init_mode = init;
+        g.init_mode = Some(init);
         g
     }
 
@@ -803,8 +803,10 @@ impl Gauntlet {
         let mut mirage = mirage::Mirage::new()
             .mounts(self.mounts.clone())
             .seccomp(self.seccomp)
-            .init(self.init_mode)
             .mkdir(self.mkdir);
+        if let Some(init) = self.init_mode {
+            mirage = mirage.init(init);
+        }
         if let Some(clear) = self.clear_env {
             mirage = mirage.clear_env(clear);
         }

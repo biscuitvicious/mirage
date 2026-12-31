@@ -36,8 +36,8 @@ Mirage ships as both a CLI binary and an embeddable Rust library.
 ## Quick Start
 
 ```bash
-# Run a shell inside an Alpine rootfs
-mirage -m ./alpine:/ -- /bin/ash
+# Run a shell inside an Alpine rootfs (wires /proc, /sys:ro, /dev, ephemeral /tmp, clean env, and --init PID 1; pass --no-init to keep host PIDs)
+mirage --rootfs ./alpine -- /bin/ash
 
 # Mount a host directory read-only into the guest
 mirage -m ./data:/data:ro -- ls /data

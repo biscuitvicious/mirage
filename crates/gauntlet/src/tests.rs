@@ -790,8 +790,23 @@ fn test_clear_env_option_preserves_rootfs_default() {
         !args.contains(&"--clear-env".to_string()),
         "with_rootfs must leave clear_env unset in CLI args: {args:?}"
     );
+    assert_eq!(g.init_mode, None);
+    assert!(
+        !args.contains(&"--init".to_string()) && !args.contains(&"--no-init".to_string()),
+        "with_rootfs must leave init_mode unset in CLI args: {args:?}"
+    );
+    let no_init_args: Vec<String> = g
+        .with_init(false)
+        .run_cmd("/bin/sh")
+        .build_args()
+        .into_iter()
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
+    assert!(no_init_args.contains(&"--no-init".to_string()));
     assert_eq!(g.clear_env(true).clear_env, Some(true));
     assert_eq!(g.clear_env(false).clear_env, Some(false));
+    assert_eq!(g.with_init(true).init_mode, Some(true));
+    assert_eq!(g.with_init(false).init_mode, Some(false));
 }
 
 #[test]

@@ -40,6 +40,12 @@ pub struct PidEntry {
     pub guest_pgid: i32,
     /// Virtual guest session ID.
     pub guest_sid: i32,
+    /// Virtual effective UID synchronized with `VirtualIdentity` (used by
+    /// `SO_PEERCRED` in `--init` mode).
+    pub virtual_euid: u32,
+    /// Virtual effective GID synchronized with `VirtualIdentity` (used by
+    /// `SO_PEERCRED` in `--init` mode).
+    pub virtual_egid: u32,
     /// Whether this process has called `execve` since its last `fork`/`clone`
     /// (used to reject post-`execve` child `setpgid` with `EACCES`).
     pub has_execed: bool,
@@ -66,8 +72,17 @@ pub struct PidMap {
 }
 
 impl PidMap {
-    /// Creates a new `PidMap` rooted at `root_host_pid` mapped to guest PID `1`.
+    /// Creates a new `PidMap` rooted at `root_host_pid` mapped to guest PID `1`,
+    /// seeded with the current host effective UID/GID.
     pub fn new(root_host_pid: i32) -> Self {
+        // SAFETY: `geteuid`/`getegid` are infallible queries with no side effects.
+        let (euid, egid) = unsafe { (libc::geteuid(), libc::getegid()) };
+        Self::new_with_creds(root_host_pid, euid, egid)
+    }
+
+    /// Creates a new `PidMap` rooted at `root_host_pid` mapped to guest PID `1`,
+    /// seeded with explicit virtual effective `(euid, egid)`.
+    pub fn new_with_creds(root_host_pid: i32, euid: u32, egid: u32) -> Self {
         let root = PidEntry {
             host_tid: root_host_pid,
             host_tgid: root_host_pid,
@@ -76,6 +91,8 @@ impl PidMap {
             guest_ppid: 0,
             guest_pgid: 1,
             guest_sid: 1,
+            virtual_euid: euid,
+            virtual_egid: egid,
             has_execed: false,
             state: ThreadState::Alive,
         };
@@ -245,6 +262,8 @@ impl PidMap {
                 guest_ppid: parent.guest_ppid,
                 guest_pgid: parent.guest_pgid,
                 guest_sid: parent.guest_sid,
+                virtual_euid: parent.virtual_euid,
+                virtual_egid: parent.virtual_egid,
                 has_execed: parent.has_execed,
                 state: ThreadState::Alive,
             }
@@ -257,6 +276,8 @@ impl PidMap {
                 guest_ppid: parent.guest_tgid,
                 guest_pgid: parent.guest_pgid,
                 guest_sid: parent.guest_sid,
+                virtual_euid: parent.virtual_euid,
+                virtual_egid: parent.virtual_egid,
                 has_execed: false,
                 state: ThreadState::Alive,
             }
@@ -484,6 +505,65 @@ impl PidMap {
             return Err(Errno::EPERM);
         }
         Ok(())
+    }
+
+    /// Updates cached virtual effective `(euid, egid)` for every thread in
+    /// `host_tgid` so `SO_PEERCRED` reflects `setuid`/`setgid` mutations.
+    pub fn update_creds(&mut self, host_tgid: i32, euid: u32, egid: u32) {
+        for entry in self.by_host.values_mut() {
+            if entry.host_tgid == host_tgid {
+                entry.virtual_euid = euid;
+                entry.virtual_egid = egid;
+            }
+        }
+    }
+
+    /// Returns `(guest_tgid, virtual_euid, virtual_egid)` for `host_tgid` (used
+    /// to rewrite `getsockopt(SOL_SOCKET, SO_PEERCRED)` in `--init` mode).
+    pub fn peer_cred_for_host_tgid(&self, host_tgid: i32) -> Option<(i32, u32, u32)> {
+        let entry = self
+            .by_host
+            .get(&host_tgid)
+            .or_else(|| self.by_host.values().find(|e| e.host_tgid == host_tgid))?;
+        Some((entry.guest_tgid, entry.virtual_euid, entry.virtual_egid))
+    }
+
+    /// Resolves a `pidfd_open(guest_pid, flags)` target to its real host ID.
+    ///
+    /// - `guest_pid <= 0` → `Err(Errno::EINVAL)`
+    /// - missing or [`ThreadState::Reaped`] → `Err(Errno::ESRCH)`
+    /// - `thread == true` (`PIDFD_THREAD` / `O_EXCL`) → `Ok(entry.host_tid)`
+    /// - non-leader TID with `thread == false` → `Err(Errno::EINVAL)`
+    /// - thread-group leader → `Ok(entry.host_tgid)`
+    pub fn pidfd_target_host_tid(&self, guest_pid: i32, thread: bool) -> Result<i32, Errno> {
+        if guest_pid <= 0 {
+            return Err(Errno::EINVAL);
+        }
+        let entry = self
+            .get_by_guest(guest_pid)
+            .filter(|e| e.state != ThreadState::Reaped)
+            .ok_or(Errno::ESRCH)?;
+        if thread {
+            return Ok(entry.host_tid);
+        }
+        if entry.guest_tid != entry.guest_tgid {
+            return Err(Errno::EINVAL);
+        }
+        Ok(entry.host_tgid)
+    }
+
+    /// Returns a representative alive `host_tgid` for `guest_pgid` (preferring
+    /// the process group leader if alive, else the smallest alive `host_tgid`).
+    pub fn pgid_representative_host_tgid(&self, guest_pgid: i32) -> Option<i32> {
+        self.by_host
+            .values()
+            .find(|e| {
+                e.state == ThreadState::Alive
+                    && e.guest_tgid == guest_pgid
+                    && e.guest_pgid == guest_pgid
+            })
+            .map(|e| e.host_tgid)
+            .or_else(|| self.alive_host_tgids_in_pgid(guest_pgid).into_iter().next())
     }
 
     /// Returns the virtual `guest_pgid` for any tracked entry whose
@@ -934,5 +1014,55 @@ mod tests {
         assert_eq!(matching, vec![200]);
         assert!(!all_match);
         let _ = a_worker;
+    }
+
+    #[test]
+    fn test_pid_map_creds_pidfd_and_pgid_representative() {
+        let mut map = PidMap::new_with_creds(100, 0, 0);
+        let root_w = map.register_clone(100, 101, true);
+        let child = map.register_clone(100, 200, false);
+        assert_eq!(map.peer_cred_for_host_tgid(100), Some((1, 0, 0)));
+        assert_eq!(
+            map.peer_cred_for_host_tgid(200),
+            Some((child.guest_tgid, 0, 0))
+        );
+        assert_eq!(map.peer_cred_for_host_tgid(9999), None);
+
+        // Updating creds updates every thread in the TGID without affecting others.
+        map.update_creds(200, 1234, 5678);
+        assert_eq!(map.peer_cred_for_host_tgid(100), Some((1, 0, 0)));
+        assert_eq!(
+            map.peer_cred_for_host_tgid(200),
+            Some((child.guest_tgid, 1234, 5678))
+        );
+
+        // pidfd_target_host_tid edge cases.
+        assert_eq!(map.pidfd_target_host_tid(0, false), Err(Errno::EINVAL));
+        assert_eq!(map.pidfd_target_host_tid(-1, false), Err(Errno::EINVAL));
+        assert_eq!(map.pidfd_target_host_tid(9999, false), Err(Errno::ESRCH));
+        assert_eq!(
+            map.pidfd_target_host_tid(root_w.guest_tid, false),
+            Err(Errno::EINVAL)
+        );
+        assert_eq!(map.pidfd_target_host_tid(root_w.guest_tid, true), Ok(101));
+        assert_eq!(map.pidfd_target_host_tid(1, false), Ok(100));
+        map.mark_exited(200);
+        assert_eq!(map.pidfd_target_host_tid(child.guest_tgid, false), Ok(200));
+        map.mark_reaped(200);
+        assert_eq!(
+            map.pidfd_target_host_tid(child.guest_tgid, false),
+            Err(Errno::ESRCH)
+        );
+
+        // pgid_representative_host_tgid prefers leader, falls back to smallest alive member.
+        let p1 = map.register_clone(100, 300, false);
+        let p2 = map.register_clone(100, 400, false);
+        assert_eq!(map.setpgid(100, p1.guest_tgid, 0), Ok(()));
+        assert_eq!(map.setpgid(100, p2.guest_tgid, p1.guest_tgid), Ok(()));
+        assert_eq!(map.pgid_representative_host_tgid(p1.guest_tgid), Some(300));
+        map.mark_exited(300);
+        assert_eq!(map.pgid_representative_host_tgid(p1.guest_tgid), Some(400));
+        map.mark_exited(400);
+        assert_eq!(map.pgid_representative_host_tgid(p1.guest_tgid), None);
     }
 }

@@ -1317,4 +1317,31 @@ fn test_mirage_rootfs_clear_env_matrix() {
             .into_options("c".into(), vec![])
             .clear_env
     );
+    assert!(!Mirage::new().into_options("c".into(), vec![]).init_mode);
+    assert!(
+        Mirage::new()
+            .rootfs("/alpine")
+            .into_options("c".into(), vec![])
+            .init_mode
+    );
+    assert!(
+        !Mirage::new()
+            .rootfs("/alpine")
+            .init(false)
+            .into_options("c".into(), vec![])
+            .init_mode
+    );
+    assert!(
+        !Mirage::new()
+            .init(false)
+            .rootfs("/alpine")
+            .into_options("c".into(), vec![])
+            .init_mode
+    );
+    assert!(
+        Mirage::new()
+            .init(true)
+            .into_options("c".into(), vec![])
+            .init_mode
+    );
 }

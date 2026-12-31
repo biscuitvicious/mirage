@@ -351,6 +351,12 @@ fn sync_caps_on_uid_change(id: &mut crate::tracer::process_env::VirtualIdentity,
     }
 }
 
+fn sync_pid_map_creds(thread: &TracedThread, euid: u32, egid: u32) {
+    if let Some(pid_map) = &thread.env.pid_map {
+        pid_map.lock().update_creds(thread.tgid, euid, egid);
+    }
+}
+
 /// Intercept setuid and update the virtual user identity.
 pub fn setuid_entry(thread: &mut TracedThread, syscall: &mut CurrentSyscall) -> Result<()> {
     let new_uid = syscall.args[0] as u32;
@@ -378,12 +384,16 @@ pub fn setuid_entry(thread: &mut TracedThread, syscall: &mut CurrentSyscall) -> 
     } else {
         false
     };
-    if success {
+    let synced = if success {
         sync_caps_on_uid_change(&mut id, prev_euid);
-    }
+        Some((id.euid, id.egid))
+    } else {
+        None
+    };
     drop(id);
 
-    if success {
+    if let Some((euid, egid)) = synced {
+        sync_pid_map_creds(thread, euid, egid);
         info!(new_uid, "Accepted virtual setuid");
         suppress_entry(thread, syscall, Ok(0))
     } else {
@@ -418,9 +428,11 @@ pub fn setgid_entry(thread: &mut TracedThread, syscall: &mut CurrentSyscall) -> 
     } else {
         false
     };
+    let synced = success.then_some((id.euid, id.egid));
     drop(id);
 
-    if success {
+    if let Some((euid, egid)) = synced {
+        sync_pid_map_creds(thread, euid, egid);
         info!(new_gid, "Accepted virtual setgid");
         suppress_entry(thread, syscall, Ok(0))
     } else {
@@ -739,6 +751,9 @@ pub fn setresuid_entry(thread: &mut TracedThread, syscall: &mut CurrentSyscall) 
         }
         id.fsuid = id.euid;
         sync_caps_on_uid_change(&mut id, prev_euid);
+        let (euid, egid) = (id.euid, id.egid);
+        drop(id);
+        sync_pid_map_creds(thread, euid, egid);
         syscall.suppress(Ok(0), &regs)?;
         trace!(ruid_arg, euid_arg, suid_arg, "Accepted virtual setresuid");
     } else {
@@ -791,6 +806,9 @@ pub fn setresgid_entry(thread: &mut TracedThread, syscall: &mut CurrentSyscall) 
             id.sgid = sgid_arg as u32;
         }
         id.fsgid = id.egid;
+        let (euid, egid) = (id.euid, id.egid);
+        drop(id);
+        sync_pid_map_creds(thread, euid, egid);
         syscall.suppress(Ok(0), &regs)?;
         trace!(rgid_arg, egid_arg, sgid_arg, "Accepted virtual setresgid");
     } else {
@@ -850,6 +868,9 @@ pub fn setreuid_entry(thread: &mut TracedThread, syscall: &mut CurrentSyscall) -
         }
         id.fsuid = id.euid;
         sync_caps_on_uid_change(&mut id, prev_euid);
+        let (euid, egid) = (id.euid, id.egid);
+        drop(id);
+        sync_pid_map_creds(thread, euid, egid);
 
         syscall.suppress(Ok(0), &regs)?;
         trace!(ruid_arg, euid_arg, "Accepted virtual setreuid");
@@ -905,6 +926,9 @@ pub fn setregid_entry(thread: &mut TracedThread, syscall: &mut CurrentSyscall) -
             id.sgid = id.egid;
         }
         id.fsgid = id.egid;
+        let (euid, egid) = (id.euid, id.egid);
+        drop(id);
+        sync_pid_map_creds(thread, euid, egid);
 
         syscall.suppress(Ok(0), &regs)?;
         trace!(rgid_arg, egid_arg, "Accepted virtual setregid");

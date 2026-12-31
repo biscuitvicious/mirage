@@ -64,10 +64,16 @@ const OFF_NR: u32 = 0;
 const OFF_ARCH: u32 = 4;
 const OFF_ARG1_LO: u32 = 24;
 const OFF_ARG1_HI: u32 = 28;
+const OFF_ARG2_LO: u32 = 32;
+const OFF_ARG2_HI: u32 = 36;
 
 // TTY foreground process group ioctl request codes (Linux UAPI, identical on x86_64/aarch64).
 const TIOCGPGRP: u32 = 0x540F;
 const TIOCSPGRP: u32 = 0x5410;
+
+// Socket peer-credential option codes (Linux UAPI, identical on x86_64/aarch64).
+const SOL_SOCKET_U32: u32 = 1;
+const SO_PEERCRED_U32: u32 = 17;
 
 const fn insn(code: u32, jt: u8, jf: u8, k: u32) -> sock_filter {
     sock_filter {
@@ -390,6 +396,7 @@ pub const SECCOMP_INIT_TRACE_SYSCALLS: &[Sysnr] = &[
     Sysnr::setpgid,
     Sysnr::setsid,
     Sysnr::set_tid_address,
+    Sysnr::pidfd_open,
 ];
 
 /// Check if a syscall number is in the base (VFS-mode) seccomp trace list.
@@ -490,12 +497,26 @@ pub fn bpf_program(init_mode: bool) -> Vec<sock_filter> {
         // Only trap ioctl(fd, TIOCGPGRP | TIOCSPGRP, ...) in Init mode so
         // unrelated terminal/device ioctls incur zero ptrace overhead.
         // Accumulator still holds OFF_NR.
-        prog.push(jeq(Sysnr::ioctl.id() as u32, 0, 6));
+        prog.push(jeq(Sysnr::ioctl.id() as u32, 0, 7));
         prog.push(ld_abs(OFF_ARG1_HI));
         prog.push(jeq(0, 0, 4));
         prog.push(ld_abs(OFF_ARG1_LO));
         prog.push(jeq(TIOCGPGRP, 1, 0));
         prog.push(jeq(TIOCSPGRP, 0, 1));
+        prog.push(ret_val(SECCOMP_RET_TRACE));
+        prog.push(ret_val(SECCOMP_RET_ALLOW));
+
+        // Only trap getsockopt(fd, SOL_SOCKET, SO_PEERCRED, ...) in Init mode.
+        // Accumulator still holds OFF_NR when skipped above.
+        prog.push(jeq(Sysnr::getsockopt.id() as u32, 0, 9));
+        prog.push(ld_abs(OFF_ARG1_HI));
+        prog.push(jeq(0, 0, 7));
+        prog.push(ld_abs(OFF_ARG1_LO));
+        prog.push(jeq(SOL_SOCKET_U32, 0, 5));
+        prog.push(ld_abs(OFF_ARG2_HI));
+        prog.push(jeq(0, 0, 3));
+        prog.push(ld_abs(OFF_ARG2_LO));
+        prog.push(jeq(SO_PEERCRED_U32, 0, 1));
         prog.push(ret_val(SECCOMP_RET_TRACE));
     }
 
@@ -663,8 +684,14 @@ mod tests {
         );
     }
 
-    /// Simulate the BPF program for a given `(arch, syscall_nr, arg1, init_mode)`.
-    fn simulate_with_args(arch: u32, syscall_nr: u32, arg1: u64, init_mode: bool) -> u32 {
+    /// Simulate the BPF program for a given `(arch, syscall_nr, arg1, arg2, init_mode)`.
+    fn simulate_with_args(
+        arch: u32,
+        syscall_nr: u32,
+        arg1: u64,
+        arg2: u64,
+        init_mode: bool,
+    ) -> u32 {
         let prog = bpf_program(init_mode);
         let mut acc = 0u32;
         let mut pc = 0usize;
@@ -707,6 +734,10 @@ mod tests {
                     acc = arg1 as u32;
                 } else if inst.k == OFF_ARG1_HI {
                     acc = (arg1 >> 32) as u32;
+                } else if inst.k == OFF_ARG2_LO {
+                    acc = arg2 as u32;
+                } else if inst.k == OFF_ARG2_HI {
+                    acc = (arg2 >> 32) as u32;
                 }
                 pc += 1;
                 continue;
@@ -718,7 +749,7 @@ mod tests {
 
     /// Simulate the BPF program for a given `(arch, syscall_nr, init_mode)`.
     fn simulate_with_mode(arch: u32, syscall_nr: u32, init_mode: bool) -> u32 {
-        simulate_with_args(arch, syscall_nr, 0, init_mode)
+        simulate_with_args(arch, syscall_nr, 0, 0, init_mode)
     }
 
     /// Simulate the BPF program for a given `(arch, syscall_nr)` in VFS mode.
@@ -1018,19 +1049,19 @@ mod tests {
 
         for cmd in [TIOCGPGRP as u64, TIOCSPGRP as u64] {
             assert_eq!(
-                simulate_with_args(AUDIT_ARCH, ioctl.id() as u32, cmd, false),
+                simulate_with_args(AUDIT_ARCH, ioctl.id() as u32, cmd, 0, false),
                 SECCOMP_RET_ALLOW,
                 "VFS mode must not trace ioctl({cmd:#x})"
             );
             assert_eq!(
-                simulate_with_args(AUDIT_ARCH, ioctl.id() as u32, cmd, true),
+                simulate_with_args(AUDIT_ARCH, ioctl.id() as u32, cmd, 0, true),
                 SECCOMP_RET_TRACE,
                 "Init mode must trace ioctl({cmd:#x})"
             );
             // High 32 bits non-zero spoof must NOT match TIOCGPGRP/TIOCSPGRP.
             let spoof = (1u64 << 32) | cmd;
             assert_eq!(
-                simulate_with_args(AUDIT_ARCH, ioctl.id() as u32, spoof, true),
+                simulate_with_args(AUDIT_ARCH, ioctl.id() as u32, spoof, 0, true),
                 SECCOMP_RET_ALLOW,
                 "Init mode must not trace spoofed ioctl({spoof:#x})"
             );
@@ -1039,9 +1070,38 @@ mod tests {
         // Unrelated ioctls remain ALLOW in both modes.
         for init in [false, true] {
             assert_eq!(
-                simulate_with_args(AUDIT_ARCH, ioctl.id() as u32, TCGETS, init),
+                simulate_with_args(AUDIT_ARCH, ioctl.id() as u32, TCGETS, 0, init),
                 SECCOMP_RET_ALLOW,
                 "TCGETS must remain untraced (init={init})"
+            );
+        }
+    }
+
+    #[test]
+    fn test_init_mode_bpf_program_filters_getsockopt_peercred_only() {
+        use crate::registry::generated::Sysnr::getsockopt;
+        let sol = SOL_SOCKET_U32 as u64;
+        let cred = SO_PEERCRED_U32 as u64;
+
+        assert_eq!(
+            simulate_with_args(AUDIT_ARCH, getsockopt.id() as u32, sol, cred, false),
+            SECCOMP_RET_ALLOW
+        );
+        assert_eq!(
+            simulate_with_args(AUDIT_ARCH, getsockopt.id() as u32, sol, cred, true),
+            SECCOMP_RET_TRACE
+        );
+        // Wrong level, wrong optname, or high-32-bit spoof on arg1/arg2 remain ALLOW.
+        for (lvl, opt) in [
+            (6, cred),
+            (sol, 2),
+            ((1u64 << 32) | sol, cred),
+            (sol, (1u64 << 32) | cred),
+        ] {
+            assert_eq!(
+                simulate_with_args(AUDIT_ARCH, getsockopt.id() as u32, lvl, opt, true),
+                SECCOMP_RET_ALLOW,
+                "expected ALLOW for getsockopt level={lvl:#x} opt={opt:#x}"
             );
         }
     }

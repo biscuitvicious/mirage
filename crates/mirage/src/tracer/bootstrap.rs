@@ -305,7 +305,7 @@ pub struct Mirage {
     stdout: Stdio,
     stderr: Stdio,
     seccomp: bool,
-    init_mode: bool,
+    init_mode: Option<bool>,
     identity: IdentityConfig,
     inherit_fds: Vec<RawFd>,
     stdin_fd: Option<RawFd>,
@@ -327,7 +327,7 @@ impl Mirage {
             stdout: Stdio::Inherit,
             stderr: Stdio::Inherit,
             seccomp: true,
-            init_mode: false,
+            init_mode: None,
             identity: IdentityConfig::from_host(),
             stdin_fd: None,
             stdout_fd: None,
@@ -350,8 +350,9 @@ impl Mirage {
 
     /// Mount a host directory at `/` via the `--rootfs` layout macro:
     /// automatically wires `/proc`, `/sys:ro` (if present), `/dev`, and an
-    /// ephemeral RW `/tmp`, sets default `workdir` to `/`, and defaults
-    /// `clear_env` to `true` (unless overridden by [`Self::clear_env`]).
+    /// ephemeral RW `/tmp`, sets default `workdir` to `/`, and defaults both
+    /// `clear_env` and `init` (`--init` mode) to `true` (unless overridden by
+    /// [`Self::clear_env`] / [`Self::init`]).
     /// User [`Self::mount`] entries are appended last so overrides always win.
     pub fn rootfs(mut self, host: impl Into<PathBuf>) -> Self {
         self.rootfs = Some(Mount::Bind {
@@ -436,10 +437,11 @@ impl Mirage {
         self
     }
 
-    /// Enable or disable coherent PID namespace virtualization (`--init` mode,
-    /// default: false).
+    /// Enable or disable coherent PID namespace virtualization (`--init` mode).
+    /// Defaults to `false`, or `true` when [`Self::rootfs`]/[`Self::rootfs_mount`]
+    /// is configured.
     pub fn init(mut self, init_mode: bool) -> Self {
-        self.init_mode = init_mode;
+        self.init_mode = Some(init_mode);
         self
     }
 
@@ -714,6 +716,7 @@ impl Mirage {
     /// moving them in without copying.
     fn into_options(self, cmd: OsString, args: Vec<OsString>) -> BootstrapOptions {
         let clear_env = self.clear_env.unwrap_or(self.rootfs.is_some());
+        let init_mode = self.init_mode.unwrap_or(self.rootfs.is_some());
         BootstrapOptions {
             mounts: self.mounts,
             rootfs: self.rootfs,
@@ -727,7 +730,7 @@ impl Mirage {
             stdout: self.stdout,
             stderr: self.stderr,
             seccomp: self.seccomp,
-            init_mode: self.init_mode,
+            init_mode,
             identity: self.identity,
             stdin_fd: self.stdin_fd,
             stdout_fd: self.stdout_fd,
@@ -2704,7 +2707,11 @@ impl BootstrapForkParent {
                 root_thread.env.mm.lock().exe_guest_path = Some(guest_exe_path);
                 // Initialize virtual PID map (guest PID 1) when --init is enabled
                 if init_mode {
-                    let pid_map = Shared::new(super::pid_map::PidMap::new(child_pid.as_raw()));
+                    let pid_map = Shared::new(super::pid_map::PidMap::new_with_creds(
+                        child_pid.as_raw(),
+                        identity.euid,
+                        identity.egid,
+                    ));
                     root_thread.env.pid_map = Some(pid_map.clone());
                     vfs.lock().attach_pid_map(pid_map);
                 }

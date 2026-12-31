@@ -77,4 +77,4 @@ Refactor VFS mount tracking into a dedicated `MountStack` struct to delegate mou
 ### Phase 4: Host Passthrough for Raw Mounts
 - Implement path rewriting (source and target) for passthrough mounts to ensure that any kernel-level mounts are correctly anchored inside the host jail.
 - Implement path rewriting (target) for `umount2` passthrough to ensure host mounts can be cleanly unmounted by privileged tracees.
-- Note: Since dynamic mounts change runtime state, tools like `df` or `findmnt` will expect to see them in `/proc/mounts`. This relies entirely on the `PID_VIRTUALIZATION.md` content-filtering phase. Until `/proc` virtualization is implemented, dynamic mounts will work correctly logically but remain invisible to `df`.
+- Note: Since dynamic mounts change runtime state, tools like `df` or `findmnt` will expect to see them in `/proc/mounts`. This relies entirely on the `done/PID_VIRTUALIZATION.md` content-filtering phase. Until `/proc` virtualization is implemented, dynamic mounts will work correctly logically but remain invisible to `df`.

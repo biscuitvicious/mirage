@@ -2342,3 +2342,627 @@ fn test_init_mode_pgid_sid_job_control_and_tty_pgrp(#[case] gauntlet: Gauntlet) 
 
     Ok(())
 }
+
+/// Verifies the Step 7-promoted PID consumers in `--init` mode:
+/// `pidfd_open` (plus inherited correctness for `pidfd_send_signal`),
+/// `getsockopt(SOL_SOCKET, SO_PEERCRED)` (PID and virtual UID/GID sync), and
+/// `fcntl` (`F_GETLK`, `F_OFD_GETLK`, `F_SETOWN`, `F_GETOWN`, `F_SETOWN_EX`,
+/// `F_GETOWN_EX`, including shared per-OFD PGID ownership across `dup`).
+#[apply(gauntlet_lib_test)]
+fn test_init_mode_pidfd_fcntl_and_so_peercred(#[case] gauntlet: Gauntlet) -> Result<()> {
+    let host_tracer_pid = std::process::id();
+    let g1 = gauntlet
+        .with_init(true)
+        .with_env("HOST_TRACER_PID", host_tracer_pid.to_string());
+
+    gauntlet_probe!(&g1, |p| {
+        const F_GETLK: i32 = 5;
+        const F_SETLK: i32 = 6;
+        const F_SETOWN: i32 = 8;
+        const F_GETOWN: i32 = 9;
+        const F_SETOWN_EX: i32 = 15;
+        const F_GETOWN_EX: i32 = 16;
+        const F_OFD_GETLK: i32 = 36;
+        const F_OFD_SETLK: i32 = 37;
+        const F_OWNER_TID: i32 = 0;
+        const F_OWNER_PID: i32 = 1;
+        const F_OWNER_PGRP: i32 = 2;
+        const SO_PEERCRED: i32 = 17;
+
+        #[repr(C)]
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        struct FOwnerEx {
+            r#type: i32,
+            pid: i32,
+        }
+
+        #[repr(C)]
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        struct UCred {
+            pid: i32,
+            uid: u32,
+            gid: u32,
+        }
+
+        let libc_res = |rc: i32| -> std::result::Result<i32, Errno> {
+            if rc < 0 { Err(Errno::last()) } else { Ok(rc) }
+        };
+
+        let host_tracer_pid: i32 = std::env::var("HOST_TRACER_PID")
+            .expect("HOST_TRACER_PID env")
+            .parse()
+            .expect("valid host PID");
+
+        // 1. pidfd_open validation + pidfd_send_signal on a real guest child.
+        p.expect_sys_err("pidfd_open(0, 0)", Errno::EINVAL, unsafe {
+            sys::pidfd_open(0i32, 0u32)
+        });
+        p.expect_sys_err("pidfd_open(-1, 0)", Errno::EINVAL, unsafe {
+            sys::pidfd_open(-1i32, 0u32)
+        });
+        p.expect_sys_err("pidfd_open(host_tracer_pid, 0)", Errno::ESRCH, unsafe {
+            sys::pidfd_open(host_tracer_pid, 0u32)
+        });
+        p.expect_sys_err("pidfd_open(1, 0x1234)", Errno::EINVAL, unsafe {
+            sys::pidfd_open(1i32, 0x1234u32)
+        });
+
+        // Worker thread TID (non-leader) rejected without PIDFD_THREAD (O_EXCL).
+        let (wt_tx, wt_rx) = std::sync::mpsc::channel();
+        let (wd_tx, wd_rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let tid = unsafe { sys::gettid() }.unwrap_or(-1) as i32;
+            let _ = wt_tx.send(tid);
+            let _ = wd_rx.recv();
+        });
+        let worker_tid = wt_rx.recv().map_err(|e| format!("worker recv: {e}"))?;
+        p.expect_sys_err("pidfd_open(worker_tid, 0)", Errno::EINVAL, unsafe {
+            sys::pidfd_open(worker_tid, 0u32)
+        });
+
+        let c_pid = unsafe { libc::fork() };
+        if c_pid < 0 {
+            return Err(format!("fork failed: {}", io::Error::last_os_error()));
+        }
+        if c_pid == 0 {
+            unsafe {
+                libc::pause();
+                libc::_exit(0);
+            }
+        }
+        let pfd_res = unsafe { sys::pidfd_open(c_pid, 0u32) };
+        match pfd_res {
+            Ok(pfd) => {
+                p.expect_sys_ok("pidfd_send_signal(pfd, SIGTERM)", unsafe {
+                    sys::pidfd_send_signal(pfd as i32, libc::SIGTERM, sys::NULL, 0u32)
+                });
+                unsafe { libc::close(pfd as i32) };
+            }
+            Err(e) => {
+                p.check(
+                    "pidfd_open(child_pid, 0) ok",
+                    false,
+                    format!("got Err({e:?})"),
+                );
+            }
+        }
+        // Ensure child always exits even if pidfd_send_signal failed pre-fix.
+        let mut st = 0i32;
+        let waited = unsafe { sys::wait4(c_pid, &mut st, libc::WNOHANG, sys::NULL) };
+        if waited == Ok(0) {
+            unsafe {
+                let _ = sys::kill(c_pid, libc::SIGTERM);
+                let _ = sys::wait4(c_pid, &mut st, 0, sys::NULL);
+            }
+        }
+        p.check(
+            "pidfd child killed by SIGTERM",
+            libc::WIFSIGNALED(st) && libc::WTERMSIG(st) == libc::SIGTERM,
+            format!("raw status={st:#x}"),
+        );
+
+        // 2. getsockopt(SOL_SOCKET, SO_PEERCRED) reports guest PID 1.
+        let mut sv = [0i32; 2];
+        if unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, sv.as_mut_ptr()) } != 0 {
+            return Err(format!("socketpair failed: {}", io::Error::last_os_error()));
+        }
+        let mut cred = UCred {
+            pid: -1,
+            uid: u32::MAX,
+            gid: u32::MAX,
+        };
+        let mut cred_len = std::mem::size_of::<UCred>() as libc::socklen_t;
+        let grc = unsafe {
+            libc::getsockopt(
+                sv[0],
+                libc::SOL_SOCKET,
+                SO_PEERCRED,
+                (&mut cred as *mut UCred).cast(),
+                &mut cred_len,
+            )
+        };
+        unsafe {
+            libc::close(sv[0]);
+            libc::close(sv[1]);
+        }
+        p.expect_eq("SO_PEERCRED rc == 0", grc, 0);
+        p.expect_eq("SO_PEERCRED ucred.pid == 1", cred.pid, 1);
+
+        // 3. fcntl F_GETLK (POSIX lock) and F_OFD_GETLK (OFD lock).
+        let lock_path = format!(
+            "/tmp/mirage_step8_lock_{}.tmp",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        );
+        let lock_file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&lock_path)
+            .map_err(|e| format!("open lock file failed: {e}"))?;
+        use std::os::unix::io::AsRawFd;
+        let lock_fd = lock_file.as_raw_fd();
+        let _ = std::fs::write(&lock_path, b"hello");
+
+        let run_lock_check = |set_cmd: i32,
+                              get_cmd: i32,
+                              expect_l_pid: Option<i32>|
+         -> std::result::Result<(i32, i16, i32), String> {
+            let mut c2p = [0i32; 2];
+            let mut p2c = [0i32; 2];
+            if unsafe { libc::pipe(c2p.as_mut_ptr()) } != 0
+                || unsafe { libc::pipe(p2c.as_mut_ptr()) } != 0
+            {
+                return Err(format!("pipe failed: {}", io::Error::last_os_error()));
+            }
+            let pid = unsafe { libc::fork() };
+            if pid < 0 {
+                return Err(format!("fork failed: {}", io::Error::last_os_error()));
+            }
+            if pid == 0 {
+                unsafe {
+                    libc::close(c2p[0]);
+                    libc::close(p2c[1]);
+                }
+                let mut fl: libc::flock = unsafe { std::mem::zeroed() };
+                fl.l_type = libc::F_WRLCK as i16;
+                fl.l_whence = libc::SEEK_SET as i16;
+                fl.l_start = 0;
+                fl.l_len = 5;
+                let cpath = std::ffi::CString::new(lock_path.as_str()).unwrap();
+                let cfd = unsafe { libc::open(cpath.as_ptr(), libc::O_RDWR) };
+                if cfd >= 0 {
+                    let _ = unsafe { libc::fcntl(cfd, set_cmd, &fl) };
+                }
+                let b = 1u8;
+                unsafe {
+                    let _ = libc::write(c2p[1], (&b as *const u8).cast(), 1);
+                    let mut r = 0u8;
+                    let _ = libc::read(p2c[0], (&mut r as *mut u8).cast(), 1);
+                    if cfd >= 0 {
+                        libc::close(cfd);
+                    }
+                    libc::close(c2p[1]);
+                    libc::close(p2c[0]);
+                    libc::_exit(0);
+                }
+            }
+            unsafe {
+                libc::close(c2p[1]);
+                libc::close(p2c[0]);
+            }
+            let mut rb = 0u8;
+            unsafe { libc::read(c2p[0], (&mut rb as *mut u8).cast(), 1) };
+            let mut probe: libc::flock = unsafe { std::mem::zeroed() };
+            probe.l_type = libc::F_WRLCK as i16;
+            probe.l_whence = libc::SEEK_SET as i16;
+            probe.l_start = 0;
+            probe.l_len = 5;
+            probe.l_pid = 0;
+            let _ = unsafe { libc::fcntl(lock_fd, get_cmd, &mut probe) };
+            let wb = 1u8;
+            unsafe {
+                let _ = libc::write(p2c[1], (&wb as *const u8).cast(), 1);
+                libc::close(c2p[0]);
+                libc::close(p2c[1]);
+                let mut cst = 0i32;
+                let _ = sys::wait4(pid, &mut cst, 0, sys::NULL);
+            }
+            let _ = expect_l_pid;
+            Ok((pid, probe.l_type, probe.l_pid))
+        };
+
+        let (lk_child, lk_type, lk_pid) = run_lock_check(F_SETLK, F_GETLK, None)?;
+        p.expect_eq(
+            "F_GETLK (l_type, l_pid)",
+            (lk_type, lk_pid),
+            (libc::F_WRLCK as i16, lk_child),
+        );
+
+        let (_ofd_child, ofd_type, ofd_pid) = run_lock_check(F_OFD_SETLK, F_OFD_GETLK, Some(-1))?;
+        p.expect_eq(
+            "F_OFD_GETLK (l_type, l_pid)",
+            (ofd_type, ofd_pid),
+            (libc::F_WRLCK as i16, -1),
+        );
+        drop(lock_file);
+        let _ = std::fs::remove_file(&lock_path);
+
+        // 4. fcntl F_SETOWN / F_GETOWN / F_SETOWN_EX / F_GETOWN_EX + dup sharing.
+        let mut pfds = [0i32; 2];
+        if unsafe { libc::pipe(pfds.as_mut_ptr()) } != 0 {
+            return Err(format!("pipe failed: {}", io::Error::last_os_error()));
+        }
+        let pr = pfds[0];
+        p.expect_eq(
+            "F_SETOWN(host_tracer_pid) == ESRCH",
+            libc_res(unsafe { libc::fcntl(pr, F_SETOWN, host_tracer_pid) }),
+            Err(Errno::ESRCH),
+        );
+        p.expect_eq(
+            "F_SETOWN(-99999) == ESRCH",
+            libc_res(unsafe { libc::fcntl(pr, F_SETOWN, -99999) }),
+            Err(Errno::ESRCH),
+        );
+        p.expect_eq(
+            "F_SETOWN(1) == Ok(0)",
+            libc_res(unsafe { libc::fcntl(pr, F_SETOWN, 1) }),
+            Ok(0),
+        );
+        p.expect_eq(
+            "F_GETOWN == 1",
+            libc_res(unsafe { libc::fcntl(pr, F_GETOWN) }),
+            Ok(1),
+        );
+        let mut owner = FOwnerEx {
+            r#type: -1,
+            pid: -1,
+        };
+        p.expect_eq(
+            "F_GETOWN_EX after F_SETOWN(1)",
+            (
+                libc_res(unsafe { libc::fcntl(pr, F_GETOWN_EX, &mut owner) }),
+                owner,
+            ),
+            (
+                Ok(0),
+                FOwnerEx {
+                    r#type: F_OWNER_PID,
+                    pid: 1,
+                },
+            ),
+        );
+
+        let tid_owner = FOwnerEx {
+            r#type: F_OWNER_TID,
+            pid: worker_tid,
+        };
+        p.expect_eq(
+            "F_SETOWN_EX(TID, worker_tid)",
+            libc_res(unsafe { libc::fcntl(pr, F_SETOWN_EX, &tid_owner) }),
+            Ok(0),
+        );
+        let mut got_tid = FOwnerEx {
+            r#type: -1,
+            pid: -1,
+        };
+        p.expect_eq(
+            "F_GETOWN_EX(TID)",
+            (
+                libc_res(unsafe { libc::fcntl(pr, F_GETOWN_EX, &mut got_tid) }),
+                got_tid,
+            ),
+            (
+                Ok(0),
+                FOwnerEx {
+                    r#type: F_OWNER_TID,
+                    pid: worker_tid,
+                },
+            ),
+        );
+
+        let bad_type = FOwnerEx { r#type: 99, pid: 1 };
+        p.expect_eq(
+            "F_SETOWN_EX(99, 1) == EINVAL",
+            libc_res(unsafe { libc::fcntl(pr, F_SETOWN_EX, &bad_type) }),
+            Err(Errno::EINVAL),
+        );
+        let host_owner = FOwnerEx {
+            r#type: F_OWNER_PID,
+            pid: host_tracer_pid,
+        };
+        p.expect_eq(
+            "F_SETOWN_EX(PID, host_tracer_pid) == ESRCH",
+            libc_res(unsafe { libc::fcntl(pr, F_SETOWN_EX, &host_owner) }),
+            Err(Errno::ESRCH),
+        );
+        let neg_tid = FOwnerEx {
+            r#type: F_OWNER_TID,
+            pid: -1,
+        };
+        p.expect_eq(
+            "F_SETOWN_EX(TID, -1) == ESRCH",
+            libc_res(unsafe { libc::fcntl(pr, F_SETOWN_EX, &neg_tid) }),
+            Err(Errno::ESRCH),
+        );
+
+        let mut pg_rdy = [0i32; 2];
+        let _ = unsafe { libc::pipe(pg_rdy.as_mut_ptr()) };
+        let pg_child = unsafe { libc::fork() };
+        if pg_child == 0 {
+            unsafe {
+                libc::close(pg_rdy[0]);
+                let _ = sys::setpgid(0i32, 0i32);
+                let b = 1u8;
+                let _ = libc::write(pg_rdy[1], (&b as *const u8).cast(), 1);
+                libc::close(pg_rdy[1]);
+                libc::pause();
+                libc::_exit(0);
+            }
+        }
+        unsafe { libc::close(pg_rdy[1]) };
+        let mut rbyte = 0u8;
+        unsafe { libc::read(pg_rdy[0], (&mut rbyte as *mut u8).cast(), 1) };
+        unsafe { libc::close(pg_rdy[0]) };
+
+        p.expect_eq(
+            "F_SETOWN(-pg_child)",
+            libc_res(unsafe { libc::fcntl(pr, F_SETOWN, -pg_child) }),
+            Ok(0),
+        );
+        let mut pg_owner = FOwnerEx {
+            r#type: -1,
+            pid: -1,
+        };
+        p.expect_eq(
+            "F_GETOWN_EX after F_SETOWN(-pg_child)",
+            (
+                libc_res(unsafe { libc::fcntl(pr, F_GETOWN_EX, &mut pg_owner) }),
+                pg_owner,
+            ),
+            (
+                Ok(0),
+                FOwnerEx {
+                    r#type: F_OWNER_PGRP,
+                    pid: pg_child,
+                },
+            ),
+        );
+        let pr_dup = unsafe { libc::dup(pr) };
+        let mut dup_owner = FOwnerEx {
+            r#type: -1,
+            pid: -1,
+        };
+        p.expect_eq(
+            "dup fd shares F_GETOWN_EX PGRP",
+            (
+                libc_res(unsafe { libc::fcntl(pr_dup, F_GETOWN_EX, &mut dup_owner) }),
+                dup_owner,
+            ),
+            (
+                Ok(0),
+                FOwnerEx {
+                    r#type: F_OWNER_PGRP,
+                    pid: pg_child,
+                },
+            ),
+        );
+        unsafe { libc::close(pr_dup) };
+
+        p.expect_eq(
+            "F_SETOWN(0) clears owner",
+            libc_res(unsafe { libc::fcntl(pr, F_SETOWN, 0) }),
+            Ok(0),
+        );
+        let mut cleared = FOwnerEx {
+            r#type: -1,
+            pid: -1,
+        };
+        let _ = unsafe { libc::fcntl(pr, F_GETOWN_EX, &mut cleared) };
+        p.expect_eq("F_GETOWN_EX after clear has pid == 0", cleared.pid, 0);
+
+        unsafe {
+            let _ = sys::kill(pg_child, libc::SIGKILL);
+            let mut pst = 0i32;
+            let _ = sys::wait4(pg_child, &mut pst, 0, sys::NULL);
+            libc::close(pfds[0]);
+            libc::close(pfds[1]);
+        }
+        let _ = wd_tx.send(());
+        worker
+            .join()
+            .map_err(|_| "worker thread panicked".to_string())?;
+    })?;
+
+    // Probe 2: SO_PEERCRED virtual UID/GID synchronization (initial --uid/--gid and setuid/setgid).
+    let g2 = gauntlet.with_init(true).with_uid(0).with_gid(0);
+    gauntlet_probe!(&g2, |p| {
+        const SO_PEERCRED: i32 = 17;
+
+        #[repr(C)]
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        struct UCred {
+            pid: i32,
+            uid: u32,
+            gid: u32,
+        }
+
+        let mut sv = [0i32; 2];
+        if unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, sv.as_mut_ptr()) } != 0 {
+            return Err(format!("socketpair failed: {}", io::Error::last_os_error()));
+        }
+        let mut cred = UCred {
+            pid: -1,
+            uid: u32::MAX,
+            gid: u32::MAX,
+        };
+        let mut len = std::mem::size_of::<UCred>() as libc::socklen_t;
+        let rc = unsafe {
+            libc::getsockopt(
+                sv[0],
+                libc::SOL_SOCKET,
+                SO_PEERCRED,
+                (&mut cred as *mut UCred).cast(),
+                &mut len,
+            )
+        };
+        unsafe {
+            libc::close(sv[0]);
+            libc::close(sv[1]);
+        }
+        p.expect_eq(
+            "root SO_PEERCRED == (1, 0, 0)",
+            (rc, cred),
+            (
+                0,
+                UCred {
+                    pid: 1,
+                    uid: 0,
+                    gid: 0,
+                },
+            ),
+        );
+
+        let mut rep = [0i32; 2];
+        if unsafe { libc::pipe(rep.as_mut_ptr()) } != 0 {
+            return Err(format!("pipe failed: {}", io::Error::last_os_error()));
+        }
+        let cpid = unsafe { libc::fork() };
+        if cpid == 0 {
+            unsafe { libc::close(rep[0]) };
+            let me = unsafe { sys::getpid() }.unwrap_or(-1) as i32;
+            let _ = unsafe { libc::setgid(5678) };
+            let _ = unsafe { libc::setuid(1234) };
+            let mut csv = [0i32; 2];
+            let _ =
+                unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, csv.as_mut_ptr()) };
+            let mut ccred = UCred {
+                pid: -1,
+                uid: u32::MAX,
+                gid: u32::MAX,
+            };
+            let mut clen = std::mem::size_of::<UCred>() as libc::socklen_t;
+            let _ = unsafe {
+                libc::getsockopt(
+                    csv[0],
+                    libc::SOL_SOCKET,
+                    SO_PEERCRED,
+                    (&mut ccred as *mut UCred).cast(),
+                    &mut clen,
+                )
+            };
+            let out = [me, ccred.pid, ccred.uid as i32, ccred.gid as i32];
+            unsafe {
+                libc::write(rep[1], out.as_ptr().cast(), std::mem::size_of_val(&out));
+                libc::close(csv[0]);
+                libc::close(csv[1]);
+                libc::close(rep[1]);
+                libc::_exit(0);
+            }
+        }
+        unsafe { libc::close(rep[1]) };
+        let mut out = [0i32; 4];
+        let mut got = 0usize;
+        let total = std::mem::size_of_val(&out);
+        while got < total {
+            let n = unsafe {
+                libc::read(
+                    rep[0],
+                    (out.as_mut_ptr() as *mut u8).add(got).cast(),
+                    total - got,
+                )
+            };
+            if n <= 0 {
+                break;
+            }
+            got += n as usize;
+        }
+        unsafe {
+            libc::close(rep[0]);
+            let mut cst = 0i32;
+            let _ = sys::wait4(cpid, &mut cst, 0, sys::NULL);
+        }
+        p.expect_eq(
+            "child SO_PEERCRED after setgid(5678)+setuid(1234)",
+            (out[1], out[2], out[3]),
+            (out[0], 1234, 5678),
+        );
+    })?;
+
+    Ok(())
+}
+
+/// Verifies `--rootfs` defaults to `--init` mode (PID 1, `/proc` isolation,
+/// `ps`, busybox `ash` job control, `setsid`, and orphan reparenting) across
+/// both Binary and Library backends, and `--no-init` / `.init(false)` opts out
+/// to host PIDs.
+#[rstest]
+#[case::binary(true)]
+#[case::library(false)]
+fn test_rootfs_defaults_to_init_mode_and_no_init_opt_out(#[case] use_binary: bool) -> Result<()> {
+    let base = Gauntlet::bare(&GAUNTLET_ENV);
+    let base = if use_binary {
+        base.via_binary()
+    } else {
+        base.via_library()
+    };
+    let alpine_parent = base.tmp.create_dir("alpine_parent");
+    let alpine_tmp = gauntlet::alpine::AlpineTar::new(GAUNTLET_ENV.alpine.tar_path())
+        .install_in_tmp_dir_in(&alpine_parent)?;
+    let alpine_path = alpine_tmp.path().to_path_buf();
+    let host_tracer_pid = std::process::id();
+
+    let rootfs = base.with_rootfs(&alpine_path);
+    rootfs
+        .run_sh("exec readlink /proc/self")
+        .ok()
+        .stdout(|o| o.line("1"));
+    let script = format!(
+        "\
+set -e
+test \"$$\" = \"1\"
+grep -q '^Pid:[[:space:]]*1$' /proc/1/status
+grep -q '^PPid:[[:space:]]*0$' /proc/1/status
+grep -q '^TracerPid:[[:space:]]*0$' /proc/1/status
+! ls /proc | grep -qx '{host_tracer_pid}'
+ps -o pid,ppid,pgid,sid | grep -q '^[[:space:]]*1[[:space:]]*0[[:space:]]*1[[:space:]]*1'
+sleep 5 &
+job_pid=$!
+kill -TERM \"$job_pid\"
+wait \"$job_pid\" || true
+setsid /bin/sh -c 'echo \"setsid_ok=$$:$PPID\"'
+/bin/sh -c '(sleep 0.15; exec grep \"^PPid:\" /proc/self/status > /tmp/orphan_ppid.txt) & exit 0'
+sleep 0.4
+grep -q '^PPid:[[:space:]]*1$' /tmp/orphan_ppid.txt
+echo rootfs_init_default_ok
+"
+    );
+    rootfs
+        .run_sh(script)
+        .ok()
+        .stdout(|o| o.has_line("rootfs_init_default_ok"));
+
+    // Explicit opt-out: `--no-init` / `.init(false)` keeps host PIDs (> 1).
+    let no_init_out = rootfs
+        .with_init(false)
+        .run_sh("echo $$; exec readlink /proc/self")
+        .ok();
+    let lines: Vec<String> = no_init_out
+        .capture
+        .stdout
+        .read_lines_ok()
+        .map(|l| l.into_owned())
+        .collect();
+    assert_eq!(lines.len(), 2, "expected 2 lines, got {lines:?}");
+    let host_pid: i32 = lines[0].trim().parse().expect("numeric host PID");
+    assert!(
+        host_pid > 1,
+        "--no-init must expose host PID (> 1), got {host_pid}"
+    );
+    assert_eq!(lines[1].trim(), lines[0].trim());
+
+    Ok(())
+}

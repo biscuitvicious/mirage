@@ -17,14 +17,12 @@ This document outlines the remaining prioritized stages of Mirage's development.
 
 ---
 
-## Stage 2: Rootfs, Virtual `/proc`, & Process Namespace Virtualization
+## Stage 2: Rootfs, Virtual `/proc`, & Process Namespace Virtualization *(Complete)*
 
-VFS Mode `--rootfs` + pure virtual `/proc` (`Mount::Proc`) is complete — see [done/ROOTFS_AND_PROCFS.md](plan/done/ROOTFS_AND_PROCFS.md). Next is opt-in Init Mode (`--init`).
+VFS Mode `--rootfs` + pure virtual `/proc` (`Mount::Proc`) ([done/ROOTFS_AND_PROCFS.md](plan/done/ROOTFS_AND_PROCFS.md)) and coherent Init Mode (`--init`, default for `--rootfs` with `--no-init` opt-out) ([done/PID_VIRTUALIZATION.md](plan/done/PID_VIRTUALIZATION.md)) are complete.
 
-*   **`--init` Mode: Coherent PID/Signal/Wait/PGID/SID/`/proc` Namespace** (See [PID_VIRTUALIZATION.md](plan/PID_VIRTUALIZATION.md))
-    *   Validate `PTRACE_SETSIGINFO` rewriting (Experiment), then add mode-aware seccomp BPF filter and monotonic bidirectional `PidMap` (`getpid`/`getppid`/`gettid`/`prlimit64`).
-    *   Translate `kill`/`tkill`/`tgkill` and `siginfo_t.si_pid`, `wait4`/`waitid` with PID 1 orphan reparenting, `/proc/<guest_pid>` filtering & `status`/`stat` rewriting, and PGID/SID/`TIOCGPGRP`/`TIOCSPGRP` handling.
-    *   Evaluate `pidfd_open`/`fcntl`/`SO_PEERCRED` on Alpine workloads, promote `--rootfs` to `--init` (with `--no-init` opt-out), and validate `tini`/`dumb-init`/`ps`/job control.
+*   **`--init` Mode: Coherent PID/Signal/Wait/PGID/SID/`/proc` Namespace** (Complete — see [done/PID_VIRTUALIZATION.md](plan/done/PID_VIRTUALIZATION.md))
+    *   All 8 steps landed: mode-aware seccomp BPF filter, monotonic bidirectional `PidMap`, `kill`/`tkill`/`tgkill` and `siginfo_t.si_pid`, `wait4`/`waitid` with PID 1 orphan reparenting, `/proc/<guest_pid>` filtering & `status`/`stat` rewriting, PGID/SID/`TIOCGPGRP`/`TIOCSPGRP`, `pidfd_open`, `getsockopt(SO_PEERCRED)` (with virtual UID/GID sync), `fcntl` locks/owners, and `--rootfs` auto-promotion to `--init` (`--no-init` opt-out).
 
 ---
 

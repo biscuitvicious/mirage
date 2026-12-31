@@ -300,6 +300,10 @@ pub struct FdTable {
     /// a metadata mutation (`fchmod`/`fsetxattr`/`utimensat(fd, NULL)`) has
     /// triggered CoW, keeping subsequent `fstat`/`statx`/`fgetxattr` coherent.
     pub copied_up_host: HashMap<u64, PathBuf>,
+    /// Shared open-file-description handles tracking virtual PGID ownership set
+    /// via `fcntl(F_SETOWN | F_SETOWN_EX)` in `--init` mode so `dup*`/`fork()`
+    /// share ownership semantics identically to the Linux kernel.
+    pub fd_pgrp_owners: HashMap<u64, Shared<Option<i32>>>,
 }
 
 impl FdTable {
@@ -313,6 +317,7 @@ impl FdTable {
             writable_mount_fds: self.writable_mount_fds.clone(),
             lower_overlay_fds: self.lower_overlay_fds.clone(),
             copied_up_host: self.copied_up_host.clone(),
+            fd_pgrp_owners: self.fd_pgrp_owners.clone(),
         }
     }
 
@@ -325,6 +330,23 @@ impl FdTable {
         self.writable_mount_fds.remove(&fd);
         self.lower_overlay_fds.remove(&fd);
         self.copied_up_host.remove(&fd);
+        self.fd_pgrp_owners.remove(&fd);
+    }
+
+    /// Sets or clears the virtual PGID owner on `fd`'s open-file-description
+    /// handle (updating the shared handle in place when already present).
+    pub fn set_fd_pgrp_owner(&mut self, fd: u64, pgid: Option<i32>) {
+        if let Some(handle) = self.fd_pgrp_owners.get(&fd) {
+            *handle.lock() = pgid;
+        } else if pgid.is_some() {
+            self.fd_pgrp_owners.insert(fd, Shared::new(pgid));
+        }
+    }
+
+    /// Returns the virtual PGID owner recorded on `fd`'s open-file-description
+    /// handle, if any.
+    pub fn fd_pgrp_owner(&self, fd: u64) -> Option<i32> {
+        self.fd_pgrp_owners.get(&fd).and_then(|h| *h.lock())
     }
 
     pub fn set_cloexec(&mut self, fd: u64, cloexec: bool) {
@@ -362,6 +384,12 @@ impl FdTable {
             self.copied_up_host.insert(new_fd, host);
         } else {
             self.copied_up_host.remove(&new_fd);
+        }
+
+        if let Some(owner) = self.fd_pgrp_owners.get(&old_fd).cloned() {
+            self.fd_pgrp_owners.insert(new_fd, owner);
+        } else {
+            self.fd_pgrp_owners.remove(&new_fd);
         }
 
         if let Some(p) = self.fd_paths.get(&old_fd).cloned() {
@@ -417,6 +445,7 @@ impl FdTable {
                 .keys()
                 .chain(self.synthetic_fds.iter())
                 .chain(self.dir_sessions.keys())
+                .chain(self.fd_pgrp_owners.keys())
             {
                 if !live.contains(&fd) {
                     to_prune.insert(fd);

@@ -50,7 +50,7 @@ pub struct Command {
     mirage_cmd_path: PathBuf,
     execution: Execution,
     seccomp: bool,
-    init_mode: bool,
+    init_mode: Option<bool>,
     clear_env: Option<bool>,
     gauntlet_mounts: Vec<Mount>,
     gauntlet_envs: HashMap<OsString, OsString>,
@@ -581,11 +581,13 @@ impl Command {
         let mut mirage = mirage::Mirage::new()
             .mounts(merged_mounts)
             .seccomp(self.seccomp)
-            .init(self.init_mode)
             .mkdir(self.mkdir)
             .stdin(self.stdin.unwrap_or(Stdio::Inherit))
             .stdout(self.stdout.unwrap_or(Stdio::Piped))
             .stderr(self.stderr.unwrap_or(Stdio::Piped));
+        if let Some(init) = self.init_mode {
+            mirage = mirage.init(init);
+        }
         if let Some(clear) = self.clear_env {
             mirage = mirage.clear_env(clear);
         }
@@ -710,10 +712,12 @@ impl Command {
                 let mut mirage = mirage::Mirage::new()
                     .mounts(merged_mounts.clone())
                     .seccomp(self.seccomp)
-                    .init(self.init_mode)
                     .mkdir(self.mkdir)
                     .stdout_fd(stdout_raw_fd)
                     .stderr_fd(stderr_raw_fd);
+                if let Some(init) = self.init_mode {
+                    mirage = mirage.init(init);
+                }
                 if let Some(clear) = self.clear_env {
                     mirage = mirage.clear_env(clear);
                 }
@@ -916,8 +920,10 @@ impl Command {
             args.push(OsStr::new("--no-seccomp").to_os_string());
         }
 
-        if self.init_mode {
-            args.push(OsStr::new("--init").to_os_string());
+        match self.init_mode {
+            Some(true) => args.push(OsStr::new("--init").to_os_string()),
+            Some(false) => args.push(OsStr::new("--no-init").to_os_string()),
+            None => {}
         }
 
         if self.clear_env == Some(true) {

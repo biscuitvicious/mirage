@@ -23,14 +23,14 @@ This document outlines the requirements and strategies for virtualizing the rema
 ## 3. Process & PID Namespace — ⏸️ DEFERRED INDEFINITELY
 **Syscalls:** `getpid`, `getppid`, `gettid`, `wait4`, `waitid`.
 
-> **Superseded by `plan/PID_VIRTUALIZATION.md`.**
+> **Superseded by `plan/done/PID_VIRTUALIZATION.md`.**
 >
-> Partial PID virtualization creates dangerous coherence gaps (e.g. `getpid()` returns a virtual value but `/proc/self/status`, `si_pid`, and `waitpid()` return host values). Deferred indefinitely per project decision on 2026-06-27 to focus exclusively on VFS overlay correctness and validation. See `plan/PID_VIRTUALIZATION.md` for details.
+> Partial PID virtualization creates dangerous coherence gaps (e.g. `getpid()` returns a virtual value but `/proc/self/status`, `si_pid`, and `waitpid()` return host values). Deferred indefinitely per project decision on 2026-06-27 to focus exclusively on VFS overlay correctness and validation. See `plan/done/PID_VIRTUALIZATION.md` for details.
 
 ## 4. Signal Isolation — ⏸️ DEFERRED INDEFINITELY
 **Syscalls:** `kill`, `tkill`, `tgkill`.
 
-> **Superseded by `plan/PID_VIRTUALIZATION.md`.**
+> **Superseded by `plan/done/PID_VIRTUALIZATION.md`.**
 >
 > Depends on PID namespace foundation. Deferred indefinitely alongside it.
 

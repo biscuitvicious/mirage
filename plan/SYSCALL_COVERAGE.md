@@ -50,7 +50,7 @@
 - [x] `prlimit64`/`getrlimit`/`setrlimit` — virtual resource limits in `ProcessEnvironment`
 
 ## Process (Deferred)
-- [ ] `getpid`/`getppid`/`gettid` — PID namespace virtualization (deferred — see `PID_VIRTUALIZATION.md`)
+- [ ] `getpid`/`getppid`/`gettid` — PID namespace virtualization (implemented in `--init` mode — see `done/PID_VIRTUALIZATION.md`)
 - [ ] `wait4`/`waitid` — container-aware reaping (deferred — tied to PID virtualization)
 - [ ] `kill`/`tkill`/`tgkill` — signal isolation (deferred — tied to PID virtualization)
 

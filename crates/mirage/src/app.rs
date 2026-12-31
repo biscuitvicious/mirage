@@ -115,7 +115,8 @@ pub struct Args {
 
     /// Root filesystem layout macro: mount SPEC (directory bind or overlay) at
     /// `/`, wire `/proc`, `/sys:ro` (if present), `/dev`, and ephemeral RW
-    /// `/tmp`, default `workdir` to `/`, and imply `--clear-env`.
+    /// `/tmp`, default `workdir` to `/`, and imply `--clear-env` and `--init`
+    /// (override with `--no-init`).
     /// User `-m` mounts apply after the macro mounts so overrides always win.
     #[arg(long, value_parser = RootfsValueParser, value_name = "SPEC")]
     rootfs: Option<Mount>,
@@ -145,8 +146,13 @@ pub struct Args {
 
     /// Enable coherent PID namespace virtualization (`--init` mode): root guest
     /// runs as PID 1 and PID-bearing syscalls translate through `PidMap`.
-    #[arg(long)]
+    /// Implied by `--rootfs` unless `--no-init` is passed.
+    #[arg(long, conflicts_with = "no_init")]
     init: bool,
+
+    /// Disable `--init` mode (keep host PIDs) even when `--rootfs` is set.
+    #[arg(long, conflicts_with = "init")]
+    no_init: bool,
 
     #[arg(short, long)]
     verbose: bool,
@@ -228,6 +234,11 @@ where
     };
 
     let clear_env = app_args.clear_env || app_args.rootfs.is_some();
+    let init_mode = if app_args.no_init {
+        false
+    } else {
+        app_args.init || app_args.rootfs.is_some()
+    };
     let exit_status = Bootstrap::run(BootstrapOptions {
         mounts: app_args.mount,
         rootfs: app_args.rootfs,
@@ -241,7 +252,7 @@ where
         stdout,
         stderr,
         seccomp: !app_args.no_seccomp,
-        init_mode: app_args.init,
+        init_mode,
         identity,
         ..BootstrapOptions::default()
     })
@@ -640,10 +651,33 @@ mod tests {
 
     #[test]
     fn test_cli_init_flag() {
+        let resolve = |a: &Args| {
+            if a.no_init {
+                false
+            } else {
+                a.init || a.rootfs.is_some()
+            }
+        };
+
         let default_args = Args::parse_from(["mirage", "--", "/bin/sh"]);
         assert!(!default_args.init);
+        assert!(!default_args.no_init);
+        assert!(!resolve(&default_args));
 
         let init_args = Args::parse_from(["mirage", "--init", "--", "/bin/sh"]);
         assert!(init_args.init);
+        assert!(resolve(&init_args));
+
+        let rootfs_args = Args::parse_from(["mirage", "--rootfs", "/tmp", "--", "/bin/sh"]);
+        assert!(resolve(&rootfs_args));
+
+        let rootfs_no_init =
+            Args::parse_from(["mirage", "--rootfs", "/tmp", "--no-init", "--", "/bin/sh"]);
+        assert!(rootfs_no_init.no_init);
+        assert!(!resolve(&rootfs_no_init));
+
+        let err =
+            Args::try_parse_from(["mirage", "--init", "--no-init", "--", "/bin/sh"]).unwrap_err();
+        assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict);
     }
 }

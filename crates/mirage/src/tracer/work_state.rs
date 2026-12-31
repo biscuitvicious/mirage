@@ -304,6 +304,11 @@ pub struct TrackedSyscallState {
     /// the host kernel validates `fd`.
     pub tiocspgrp: Option<((u64, u64), i32)>,
 
+    /// Saved virtual PGID owner update for an in-flight `fcntl(F_SETOWN |
+    /// F_SETOWN_EX)` in `--init` mode (`Some(Some(pgid))` sets a PGID owner;
+    /// `Some(None)` clears any prior PGID owner).
+    pub fcntl_pgrp_owner: Option<Option<i32>>,
+
     /// Tracks whether this syscall had a mutating/write intent.
     pub is_write: bool,
 

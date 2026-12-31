@@ -8,8 +8,8 @@
 - [x] **Step 4 (Action)** — [Bidirectional `wait4`/`waitid` translation and PID 1 orphan reparenting](#step-4-action--bidirectional-wait4waitid-translation-and-pid-1-orphan-reparenting)
 - [x] **Step 5 (Action)** — [Extend `ProcFilesystem` for Init Mode (`/proc/<guest_pid>` filtering and synthesis)](#step-5-action--extend-procfilesystem-for-init-mode-procguest_pid-filtering-and-synthesis)
 - [x] **Step 6 (Action)** — [Virtualize process groups, sessions, and controlling-terminal queries](#step-6-action--virtualize-process-groups-sessions-and-controlling-terminal-queries)
-- [ ] **Step 7 (Experiment)** — [Evaluate advanced PID consumers (`pidfd_open`, `fcntl`, `SO_PEERCRED`) on real Alpine workloads](#step-7-experiment--evaluate-advanced-pid-consumers-pidfd_open-fcntl-so_peercred-on-real-alpine-workloads)
-- [ ] **Step 8 (Action)** — [Land promoted PID consumers, promote `--rootfs` to `--init`, and validate Alpine init workloads](#step-8-action--land-promoted-pid-consumers-promote---rootfs-to---init-and-validate-alpine-init-workloads)
+- [x] **Step 7 (Experiment)** — [Evaluate advanced PID consumers (`pidfd_open`, `fcntl`, `SO_PEERCRED`) on real Alpine workloads](#step-7-experiment--evaluate-advanced-pid-consumers-pidfd_open-fcntl-so_peercred-on-real-alpine-workloads) *(selective → Step 8)*
+- [x] **Step 8 (Action)** — [Land promoted PID consumers, promote `--rootfs` to `--init`, and validate Alpine init workloads](#step-8-action--land-promoted-pid-consumers-promote---rootfs-to---init-and-validate-alpine-init-workloads)
 
 ---
 
@@ -21,7 +21,7 @@ Deliver an opt-in `--init` mode providing a coherent, all-or-nothing virtual PID
 
 ### Prerequisites & Foundations
 
-- **Prerequisite plan:** [`done/ROOTFS_AND_PROCFS.md`](done/ROOTFS_AND_PROCFS.md) delivers the `--rootfs` layout macro and pure virtual `ProcFilesystem` (`Mount::Proc`, `-m /proc:proc`) on `HostBacking::Virtual`, including the `Option<Shared<PidMap>>` extension hook consumed by Step 5 below.
+- **Prerequisite plan:** [`ROOTFS_AND_PROCFS.md`](ROOTFS_AND_PROCFS.md) delivers the `--rootfs` layout macro and pure virtual `ProcFilesystem` (`Mount::Proc`, `-m /proc:proc`) on `HostBacking::Virtual`, including the `Option<Shared<PidMap>>` extension hook consumed by Step 5 below.
 - **Already landed:**
   - Pure virtual filesystems (`plan/done/PURE_VIRTUAL_FILESYSTEMS.md`): `memfd` materialization at `open` time (temp-file fallback on Android) — eliminating any need to trap `read()` in seccomp.
   - Node hiding & root detachment (`plan/done/HIDE_AND_MASKING.md`).
@@ -59,6 +59,9 @@ Deliver an opt-in `--init` mode providing a coherent, all-or-nothing virtual PID
 | Init (`--init`) | `readlink("/proc/self")` / `readlink("/proc/thread-self")` | Guest `<guest_tgid>` / `<guest_tgid>/task/<guest_tid>` |
 | Init (`--init`) | `setsid()` / `setpgid(0, 0)` / `kill(-guest_pgid, sig)` | Updates virtual PGID/SID tables; negative PID signals all members matching virtual PGID |
 | Init (`--init`) | `prlimit64(guest_pid, ...)` / `prlimit64(out_of_tree_pid, ...)` | Translates `guest_pid -> host_pid` (or `-ESRCH` if out of tree) |
+| Init (`--init`) | `pidfd_open(guest_pid, flags)` / `pidfd_open(out_of_tree_pid, flags)` | Translates `guest_pid -> host_tgid` (or `-ESRCH` if out of tree); `pidfd_send_signal`/`pidfd_getfd` inherit correctness |
+| Init (`--init`) | `getsockopt(fd, SOL_SOCKET, SO_PEERCRED, ...)` | Rewrites `ucred.pid` via `PidMap` (`0` if out of tree); note `dbus-daemon` under `--uid 0` also needs `ucred.uid`/`ucred.gid` consistency |
+| Init (`--init`) | `fcntl(F_GETLK/F_OFD_GETLK)` / `fcntl(F_SETOWN/F_GETOWN/F_SETOWN_EX/F_GETOWN_EX)` | Translates `l_pid` and owner PID/PGID bidirectionally (musl lowers `F_GETOWN` to `F_GETOWN_EX`) |
 
 ---
 
@@ -166,7 +169,7 @@ Keep process creation and lifecycle waits coherent with guest PID 1.
 
 ### Step 5 (Action) — Extend `ProcFilesystem` for Init Mode (`/proc/<guest_pid>` filtering and synthesis)
 
-Wire `Shared<PidMap>` into the `ProcFilesystem` introduced by [`done/ROOTFS_AND_PROCFS.md`](done/ROOTFS_AND_PROCFS.md) so `/proc` presents a complete, leak-free PID namespace when `init_mode == true`.
+Wire `Shared<PidMap>` into the `ProcFilesystem` introduced by [`ROOTFS_AND_PROCFS.md`](ROOTFS_AND_PROCFS.md) so `/proc` presents a complete, leak-free PID namespace when `init_mode == true`.
 
 **Scope & files:**
 - `crates/mirage/src/tracer/vfs/procfs.rs`:
@@ -216,6 +219,34 @@ Complete job-control and daemonization coherence inside `--init` mode so shells 
    - **Variant B (Minimal / selective):** Translate only the specific syscalls/commands observed in failing Alpine workloads; leave unused ones untraced or document them as known limits.
 4. **Probe:** Run an uncommitted Alpine workload suite under `--init` with seccomp logging/tracing on `pidfd_open`, `pidfd_send_signal`, `fcntl`, and `getsockopt(SO_PEERCRED)`, recording every hit and every failure.
 
+**Result (`Promote → Step 8 (Action)` — Variant B selective):**
+
+Promoted to Step 8:
+- **`pidfd_open(pid, flags)`** (live hit in `dbus-daemon` and Python probe; translating it makes `pidfd_send_signal`/`pidfd_getfd` target the right guest process).
+- **`getsockopt(fd, SOL_SOCKET, SO_PEERCRED)`** (live hit in `dbus-daemon` and Python probe; leaks host PID, and under `--uid 0` breaks `dbus-daemon` peer auth due to host UID mismatch).
+- **`fcntl` (`F_GETLK`, `F_OFD_GETLK`, `F_SETOWN`, `F_GETOWN`, `F_SETOWN_EX`, `F_GETOWN_EX`)** (zero Alpine workload hits, but `fcntl` is already in `SECCOMP_TRACE_SYSCALLS`, so fixing confirmed `l_pid` leaks and `F_SETOWN` misdirection adds zero extra BPF overhead).
+
+Deferred (0 hits across all real Alpine workloads): `SO_PEERPIDFD`, `SO_PASSCRED`/`SCM_CREDENTIALS`, `rt_sigqueueinfo`, `rt_tgsigqueueinfo`, `getpriority`/`setpriority`, `sched_*`, `ioprio_*`, `kcmp`, `process_vm_readv`/`process_vm_writev`.
+
+| Workload | Result | `[pid-probe]` Hits | Leaks / Failures Observed |
+|----------|--------|--------------------|---------------------------|
+| A: Busybox `ash` (`ps`, `pidof`, job control, `setsid`, `flock`, `/proc`) | `RC=0` | 0 | None for PID consumers. Unrelated quirk: `comm` is `ld-musl-x86_64.` under virtualized loader, so `pidof sh` returned empty. |
+| B (offline): `apk info`, `apk list --installed`, `apk audit` | `RC=0` | 0 | None (`apk audit` reports usermode unsupported as expected). |
+| B (online): `apk update && apk add` (24 pkgs: `tini`, `dumb-init`, `dbus`, `openssh-server`, `python3`) | `RC=0` | 0 | None. |
+| C1: `tini` (0.19.0-r3) as PID 1 (child kill + orphan reaping) | `RC=0` | 0 | None (`tini_ok`). |
+| C2: `dumb-init` (1.2.5-r4) as PID 1 (child kill + orphan reaping) | `RC=0` | 0 | None (`dumb_init_ok`). |
+| C3: `tini` `SIGTERM` forwarding (`kill -TERM 1`) | `RC=0` | 0 | None (`got_sigterm`). |
+| D1: `dbus-daemon` + `dbus-send` (`--uid 0 --gid 0`) | `RC=0` (bus call failed) | `pidfd_open(3)` → `Ok(4)`; `getsockopt(SO_PEERCRED)` ×2 → `Ok(0)` | Opened host PID 3; `dbus-send` failed with *"Did not receive a reply"* (peer `ucred.uid` was host UID `1000`, not virtual UID `0`). |
+| D1: `dbus-daemon` + `dbus-send` (host UID `1000`) | `RC=0` | `pidfd_open(2)` → `Ok(4)`, `pidfd_open(3)` → `Ok(11)`; `getsockopt(SO_PEERCRED)` ×2 → `Ok(0)` | `GetConnectionCredentials` returned a real `ProcessFD` pointing to **host PID 3** via untranslated `pidfd_open`. |
+| D2: `ssh-keygen -A && /usr/sbin/sshd -t` (`--uid 0 --gid 0`) | `RC=0` | 0 | None (`sshd_ok`). |
+| E: Python 3 micro-probes (`pidfd_open`, `pidfd_send_signal`, `F_SETLK`/`F_GETLK`, `F_SETOWN`/`F_GETOWN`, `SO_PEERCRED`) | `RC=0` | All probed syscalls | `pidfd_open(2)` opened host PID 2 (`pidfd_send_signal` → `EPERM`); `F_GETLK` leaked `l_pid=3864933` (vs guest `2`); `F_SETOWN(1)` succeeded targeting host PID 1; `SO_PEERCRED` leaked `ucred=(3864932, 1000, 1000)` (vs guest `1`). |
+
+- **Invariants / surprises learned:**
+  - **musl lowers `fcntl(fd, F_GETOWN)` to `F_GETOWN_EX` (cmd `16`)**, not `F_GETOWN` (`9`) — Step 8 must handle both `F_GETOWN`/`F_SETOWN` and `F_GETOWN_EX`/`F_SETOWN_EX`.
+  - **`dbus-daemon` uses `pidfd_open` + `SO_PEERCRED` unconditionally**; without translating `pidfd_open`, guests can open host kernel threads and pass them as `ProcessFD`.
+  - **Virtual identity interacts with `SO_PEERCRED`**: when `--uid`/`--gid` is set, `ucred.uid`/`ucred.gid` should also reflect virtual identity so local AF_UNIX peers (like `dbus-daemon` under `--uid 0`) don't fail authentication.
+  - **Out-of-scope discovery:** Alpine binaries invoked via Mirage's virtualized `ld-musl-x86_64.so.1` loader display `comm = ld-musl-x86_64.` in `/proc/<pid>/{status,stat}`, breaking `pidof sh` — track separately from PID consumer translation.
+
 ---
 
 ### Step 8 (Action) — Land promoted PID consumers, promote `--rootfs` to `--init`, and validate Alpine init workloads
@@ -223,7 +254,11 @@ Complete job-control and daemonization coherence inside `--init` mode so shells 
 Close out `--init` Mode and make `--rootfs` provide a full container-like environment by default.
 
 **Scope & files:**
-- Implement whichever advanced PID consumers Step 7 promotes (`pidfd_open`, `fcntl`, `SO_PEERCRED`), or document deferred ones explicitly.
+- Implement the promoted PID consumers from Step 7:
+  - **`pidfd_open(pid, flags)`** (add to `SECCOMP_INIT_TRACE_SYSCALLS`): translate `guest_pid -> host_tgid` (or `-ESRCH` for unmapped/out-of-tree PIDs). `pidfd_send_signal` and `pidfd_getfd` operate on the opened `pidfd` and inherit correctness.
+  - **`getsockopt(fd, SOL_SOCKET, SO_PEERCRED)`** (filter via seccomp BPF `arg1 == SOL_SOCKET && arg2 == SO_PEERCRED` in `--init` mode, or trace selectively): rewrite `ucred.pid` via `PidMap` (`0` if out of tree), and rewrite `ucred.uid`/`ucred.gid` when virtual identity is active so `dbus-daemon` under `--uid 0` works coherently.
+  - **`fcntl` (`F_GETLK`, `F_OFD_GETLK`, `F_SETOWN`, `F_GETOWN`, `F_SETOWN_EX`, `F_GETOWN_EX`)** (already in `SECCOMP_TRACE_SYSCALLS`): translate `flock.l_pid` on `F_GETLK`/`F_OFD_GETLK` exit and owner PID/PGID bidirectionally on `F_SETOWN`/`F_GETOWN`/`F_SETOWN_EX`/`F_GETOWN_EX` (remember musl lowers `F_GETOWN` to `F_GETOWN_EX`).
+  - Explicitly deferred (0 hits in Step 7): `SO_PEERPIDFD`, `SO_PASSCRED`/`SCM_CREDENTIALS`, `rt_sigqueueinfo`, `rt_tgsigqueueinfo`, `getpriority`/`setpriority`, `sched_*`, `ioprio_*`, `kcmp`, `process_vm_readv`/`process_vm_writev`.
 - `crates/mirage/src/app.rs` & `crates/mirage/src/tracer/bootstrap.rs`: promote `--rootfs` to enable `--init` by default (providing an explicit `--no-init` opt-out for callers that want only the mount layout with host PIDs).
 - Add Gauntlet E2E tests (`crates/mirage/tests/e2e_pid_namespace.rs` or matching naming convention) covering:
   - `--rootfs` + `Mount::Proc` truth table (VFS Mode with `--no-init` and full Init Mode default).
