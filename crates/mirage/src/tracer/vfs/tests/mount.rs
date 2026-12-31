@@ -1689,3 +1689,85 @@ fn test_mount_parse_rootfs() {
         );
     }
 }
+
+#[test]
+fn test_mount_scratch_parse_display_prepare_and_drop() {
+    use std::ffi::OsStr;
+
+    let parsed: Mount = "/tmp:scratch".parse().unwrap();
+    assert_eq!(
+        parsed,
+        Mount::Scratch {
+            mount_point: PathBuf::from("/tmp"),
+        }
+    );
+    assert_eq!(parsed.to_string(), "/tmp:scratch");
+    assert!(parsed.has_writable_layer());
+    assert!(parsed.try_unmap_host_path(Path::new("/tmp")).is_none());
+
+    for bad in ["/tmp:scratch:ro", "/tmp:scratch:rw", "/tmp:/host:scratch"] {
+        assert!(
+            bad.parse::<Mount>().is_err(),
+            "expected {bad:?} to be rejected"
+        );
+    }
+    assert!(Mount::parse_rootfs(OsStr::new("scratch")).is_err());
+
+    // Push into VFS, confirm ephemeral mirage-scratch-* host dir is created and writable.
+    let mut vfs = VFS::default();
+    vfs.push_mount(parsed, Path::new("/"), false).unwrap();
+    let root_res = vfs
+        .resolve(Path::new("/tmp"), Intent::Read, Links::Stop, Path::new("/"))
+        .unwrap();
+    let host_dir = root_res.host_path().unwrap().to_path_buf();
+    assert!(host_dir.is_dir());
+    assert!(
+        host_dir
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with("mirage-scratch-"),
+        "unexpected scratch host dir: {}",
+        host_dir.display()
+    );
+    let create_res = vfs
+        .resolve(
+            Path::new("/tmp/note.txt"),
+            Intent::Create,
+            Links::Stop,
+            Path::new("/"),
+        )
+        .unwrap();
+    std::fs::write(create_res.host_path().unwrap(), b"ok").unwrap();
+
+    // Freeze / thaw toggles mode cleanly.
+    vfs.freeze_mount(Path::new("/tmp")).unwrap();
+    assert_eq!(
+        vfs.resolve(
+            Path::new("/tmp/ro_blocked"),
+            Intent::Create,
+            Links::Stop,
+            Path::new("/"),
+        )
+        .unwrap_err()
+        .kind(),
+        std::io::ErrorKind::ReadOnlyFilesystem
+    );
+    vfs.thaw_mount(Path::new("/tmp")).unwrap();
+    assert!(
+        vfs.resolve(
+            Path::new("/tmp/rw_again"),
+            Intent::Create,
+            Links::Stop,
+            Path::new("/"),
+        )
+        .is_ok()
+    );
+
+    // Cloning VFS shares ownership of the backing TempDir; dropping all cleans it up.
+    let vfs_clone = vfs.clone();
+    drop(vfs);
+    assert!(host_dir.is_dir(), "clone must keep scratch dir alive");
+    drop(vfs_clone);
+    assert!(!host_dir.exists(), "last drop must delete scratch dir");
+}

@@ -382,10 +382,6 @@ pub struct VFS {
     /// `recv*` return exact guest paths.
     pub unix_socket_paths: HashMap<PathBuf, PathBuf>,
     resolution_cache: ResolutionCache,
-    /// Ephemeral host directories (e.g. `--rootfs` `/tmp`) whose lifetime is
-    /// bound to this VFS (and any clones) so they are cleaned up on both normal
-    /// and error exits.
-    owned_temp_dirs: Vec<std::sync::Arc<tempfile::TempDir>>,
     pub stats: Shared<ProgramStats>,
 }
 
@@ -491,14 +487,8 @@ impl VFS {
             lower_copyup_index: RefCell::new(HashMap::new()),
             unix_socket_paths: HashMap::new(),
             resolution_cache: ResolutionCache::new(),
-            owned_temp_dirs: Vec::new(),
             stats,
         }
-    }
-
-    /// Attach a temporary host directory whose lifetime is tied to this `VFS`.
-    pub(in crate::tracer) fn attach_temp_dir(&mut self, dir: tempfile::TempDir) {
-        self.owned_temp_dirs.push(std::sync::Arc::new(dir));
     }
 
     pub fn clear_cache(&self) {

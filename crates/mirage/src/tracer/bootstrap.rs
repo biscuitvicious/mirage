@@ -1001,13 +1001,13 @@ pub(super) fn resolve_host_workdir(
 /// 2. `/proc` (identity mount; switched to `Mount::Proc` in Step 2)
 /// 3. `/sys:ro` (only when `sys_dir` exists on the host)
 /// 4. `/dev` (identity mount)
-/// 5. Ephemeral RW `/tmp` (unless `user_mounts` already mounts `/tmp`)
+/// 5. `Mount::Scratch` at `/tmp` (unless `user_mounts` already mounts `/tmp`)
 /// 6. `user_mounts` appended last so explicit overrides always win.
 pub(super) fn expand_rootfs_mounts(
     rootfs: Mount,
     user_mounts: Vec<Mount>,
     sys_dir: &Path,
-) -> Result<(Vec<Mount>, Option<tempfile::TempDir>)> {
+) -> Result<Vec<Mount>> {
     if !matches!(rootfs, Mount::Bind { .. } | Mount::Overlay { .. }) {
         bail!(
             "rootfs mount must be Bind or Overlay, got: {}",
@@ -1044,30 +1044,15 @@ pub(super) fn expand_rootfs_mounts(
         host: PathBuf::from("/dev"),
         mode: None,
     });
-
-    let ephemeral_tmp = if has_user_tmp {
-        None
-    } else {
-        let dir = tempfile::Builder::new()
-            .prefix("mirage-rootfs-tmp-")
-            .tempdir()
-            .context("Failed to create ephemeral /tmp directory for --rootfs")?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o1777));
-        }
-        mounts.push(Mount::Bind {
+    if !has_user_tmp {
+        mounts.push(Mount::Scratch {
             mount_point: PathBuf::from("/tmp"),
-            host: dir.path().to_path_buf(),
-            mode: Some(vfs::AccessMode::ReadWrite),
         });
-        Some(dir)
-    };
+    }
 
     mounts.extend(user_mounts);
     debug!(?mounts, "Expanded --rootfs layout macro");
-    Ok((mounts, ephemeral_tmp))
+    Ok(mounts)
 }
 
 fn build_vfs_and_workdir(
@@ -1078,22 +1063,15 @@ fn build_vfs_and_workdir(
     host_cwd: &Path,
     mkdir: bool,
 ) -> Result<(VFS, Option<OsString>)> {
-    let (effective_mounts, ephemeral_tmp, effective_work_dir) = if let Some(root) = rootfs {
-        let (expanded, tmp) = expand_rootfs_mounts(root, mounts, Path::new("/sys"))?;
-        (
-            expanded,
-            tmp,
-            work_dir.or_else(|| Some(OsString::from("/"))),
-        )
+    let (effective_mounts, effective_work_dir) = if let Some(root) = rootfs {
+        let expanded = expand_rootfs_mounts(root, mounts, Path::new("/sys"))?;
+        (expanded, work_dir.or_else(|| Some(OsString::from("/"))))
     } else {
-        (mounts, None, work_dir)
+        (mounts, work_dir)
     };
 
-    let mut vfs = VFS::from_mounts(effective_mounts, stats, host_cwd, mkdir)
+    let vfs = VFS::from_mounts(effective_mounts, stats, host_cwd, mkdir)
         .context("Failed to build VFS mount stack")?;
-    if let Some(dir) = ephemeral_tmp {
-        vfs.attach_temp_dir(dir);
-    }
     Ok((vfs, effective_work_dir))
 }
 

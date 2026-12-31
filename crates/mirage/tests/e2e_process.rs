@@ -13383,7 +13383,7 @@ fn test_rootfs_macro_cli_and_library_e2e() -> Result<()> {
                     .filter(|e| {
                         e.file_name()
                             .to_string_lossy()
-                            .starts_with("mirage-rootfs-tmp-")
+                            .starts_with("mirage-scratch-")
                     })
                     .count()
             })
@@ -13574,6 +13574,106 @@ fn test_rootfs_macro_cli_and_library_e2e() -> Result<()> {
     );
     assert_eq!(fs::read(lib_upper.join("etc/lib_rootfs_ovl"))?, b"lib_ovl");
     assert!(!alpine_path.join("etc/lib_rootfs_ovl").exists());
+
+    Ok(())
+}
+
+/// `Mount::Scratch` (`-m /path:scratch`): always-RW ephemeral host-`TempDir`-
+/// backed mount that masks any underlying directory, isolates runs, and cleans
+/// up on both exit 0 and exit 1.
+#[test]
+fn test_scratch_mount_e2e() -> Result<()> {
+    let mirage_bin = std::env::var_os("MIRAGE_BIN_PATH")
+        .unwrap_or_else(|| std::ffi::OsString::from(env!("CARGO_BIN_EXE_mirage")));
+
+    let tmp = tempfile::tempdir()?;
+    let ephemeral_parent = tmp.path().join("ephemeral_parent");
+    let underlying = tmp.path().join("underlying");
+    fs::create_dir_all(&ephemeral_parent)?;
+    fs::create_dir_all(&underlying)?;
+    fs::write(underlying.join("host_secret.txt"), b"secret")?;
+
+    let count_scratch = || -> usize {
+        fs::read_dir(&ephemeral_parent)
+            .map(|rd| {
+                rd.filter_map(|e| e.ok())
+                    .filter(|e| {
+                        e.file_name()
+                            .to_string_lossy()
+                            .starts_with("mirage-scratch-")
+                    })
+                    .count()
+            })
+            .unwrap_or(0)
+    };
+
+    let run_cli = |script: &str| -> std::process::Output {
+        let mut mount_arg = std::ffi::OsString::from(&underlying);
+        mount_arg.push(":scratch");
+        std::process::Command::new(&mirage_bin)
+            .env("TMPDIR", &ephemeral_parent)
+            .arg("-m")
+            .arg(mount_arg)
+            .args(["--", "/bin/sh", "-c", script])
+            .output()
+            .expect("spawn mirage")
+    };
+
+    let u = underlying.display();
+    let script1 = format!(
+        "set -e; \
+         test ! -e '{u}/host_secret.txt'; \
+         printf 'hello' > '{u}/a.txt'; \
+         mkdir '{u}/sub'; \
+         ln -s a.txt '{u}/link'; \
+         test \"$(cat '{u}/link')\" = hello; \
+         mv '{u}/a.txt' '{u}/b.txt'; \
+         rm '{u}/link'; \
+         test \"$(cat '{u}/b.txt')\" = hello"
+    );
+    let out1 = run_cli(&script1);
+    assert!(
+        out1.status.success(),
+        "scratch CLI run 1 failed: status={} stderr={}",
+        out1.status,
+        String::from_utf8_lossy(&out1.stderr)
+    );
+    assert_eq!(fs::read(underlying.join("host_secret.txt"))?, b"secret");
+    assert!(!underlying.join("b.txt").exists());
+    assert!(!underlying.join("sub").exists());
+    assert_eq!(count_scratch(), 0, "scratch dir leaked on exit 0");
+
+    // Second run is isolated and cleans up on non-zero exit.
+    let script2 = format!("test ! -e '{u}/b.txt' && echo x > '{u}/fail.txt' && exit 1");
+    let out2 = run_cli(&script2);
+    assert_eq!(out2.status.code(), Some(1));
+    assert!(!underlying.join("fail.txt").exists());
+    assert_eq!(count_scratch(), 0, "scratch dir leaked on exit 1");
+
+    // Library API `Mount::Scratch`: RW, isolated across runs.
+    let lib1 = mirage::Mirage::new()
+        .mount(mirage::Mount::Scratch {
+            mount_point: underlying.clone(),
+        })
+        .output_ref(
+            "/bin/sh",
+            [
+                "-c",
+                &format!(
+                    "set -e; test ! -e '{u}/host_secret.txt'; printf 'lib' > '{u}/lib.txt'; cat '{u}/lib.txt'"
+                ),
+            ],
+        )?;
+    assert!(lib1.status.success());
+    assert_eq!(lib1.stdout, b"lib");
+    assert!(!underlying.join("lib.txt").exists());
+
+    let lib2 = mirage::Mirage::new()
+        .mount(mirage::Mount::Scratch {
+            mount_point: underlying.clone(),
+        })
+        .output_ref("/bin/sh", ["-c", &format!("test ! -e '{u}/lib.txt'")])?;
+    assert!(lib2.status.success());
 
     Ok(())
 }

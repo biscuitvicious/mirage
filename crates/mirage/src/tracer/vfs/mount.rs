@@ -337,6 +337,13 @@ pub enum Mount {
         /// Guest mount point.
         mount_point: PathBuf,
     },
+    /// Always-RW ephemeral mount backed by a fresh host temporary directory
+    /// (`$TMPDIR`, prefix `mirage-scratch-`) deleted automatically when the
+    /// last handle owning the VFS drops (CLI syntax: `/path:scratch`).
+    Scratch {
+        /// Guest mount point.
+        mount_point: PathBuf,
+    },
 }
 
 impl Mount {
@@ -348,7 +355,8 @@ impl Mount {
             | Self::Shadow { mount_point, .. }
             | Self::Overlay { mount_point, .. }
             | Self::Empty { mount_point }
-            | Self::Absent { mount_point } => mount_point,
+            | Self::Absent { mount_point }
+            | Self::Scratch { mount_point } => mount_point,
         }
     }
 
@@ -408,6 +416,7 @@ impl Mount {
             },
             Mount::Empty { .. } => Mount::Empty { mount_point: new },
             Mount::Absent { .. } => Mount::Absent { mount_point: new },
+            Mount::Scratch { .. } => Mount::Scratch { mount_point: new },
         }
     }
 }
@@ -646,6 +655,7 @@ fn classify_and_parse_os(input: &OsStr) -> Result<Mount, ParseMountError> {
                 }),
                 b"empty" => Ok(Mount::Empty { mount_point: first }),
                 b"absent" => Ok(Mount::Absent { mount_point: first }),
+                b"scratch" => Ok(Mount::Scratch { mount_point: first }),
                 other => {
                     // Bind without explicit mode (None)
                     Ok(Mount::Bind {
@@ -658,6 +668,11 @@ fn classify_and_parse_os(input: &OsStr) -> Result<Mount, ParseMountError> {
         }
         3 => {
             let first = decoded_path(parts[0]);
+            if parts[1] == b"scratch" {
+                return Err(ParseMountError(
+                    "scratch mounts are always read-write and do not accept a mode suffix (use './scratch' to bind a relative directory named 'scratch')".into(),
+                ));
+            }
             let second = decoded_path(parts[1]);
             match parts[2] {
                 b"ro" => Ok(Mount::Bind {
@@ -843,6 +858,11 @@ impl Mount {
                 s.push(":absent");
                 s
             }
+            Mount::Scratch { mount_point } => {
+                let mut s = percent_encode_os(mount_point.as_os_str());
+                s.push(":scratch");
+                s
+            }
         }
     }
 }
@@ -994,6 +1014,7 @@ impl Mount {
                 .iter()
                 .any(|l| matches!(l, OverlayLayer::Upper { .. })),
             Mount::Empty { .. } | Mount::Absent { .. } => false,
+            Mount::Scratch { .. } => true,
         }
     }
 
@@ -1030,7 +1051,7 @@ impl Mount {
                 }
                 None
             }
-            Mount::Empty { .. } | Mount::Absent { .. } => None,
+            Mount::Empty { .. } | Mount::Absent { .. } | Mount::Scratch { .. } => None,
         }
     }
 }
@@ -1079,7 +1100,9 @@ impl VFS {
                     }]
                 }
                 Some(Mount::Overlay { layers, .. }) => layers.clone(),
-                Some(Mount::Empty { .. } | Mount::Absent { .. }) | None => Vec::new(),
+                Some(Mount::Empty { .. } | Mount::Absent { .. } | Mount::Scratch { .. }) | None => {
+                    Vec::new()
+                }
             };
 
             // Add the new layer.

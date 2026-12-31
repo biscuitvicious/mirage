@@ -1165,8 +1165,8 @@ fn test_expand_rootfs_mounts_and_temp_dir_lifecycle() {
         std::fs::create_dir_all(d).unwrap();
     }
 
-    // 1. With /sys present and no user /tmp override: root, /proc, /sys:ro, /dev, ephemeral /tmp, then user mounts.
-    let (mounts, ephem) = expand_rootfs_mounts(
+    // 1. With /sys present and no user /tmp override: root, /proc, /sys:ro, /dev, Mount::Scratch at /tmp, then user mounts.
+    let mounts = expand_rootfs_mounts(
         Mount::Bind {
             mount_point: PathBuf::from("/"),
             host: root_dir.clone(),
@@ -1180,9 +1180,6 @@ fn test_expand_rootfs_mounts_and_temp_dir_lifecycle() {
         &fake_sys,
     )
     .unwrap();
-    let ephem = ephem.expect("expected ephemeral /tmp tempdir");
-    let ephem_path = ephem.path().to_path_buf();
-    assert!(ephem_path.is_dir());
     let mount_points: Vec<&Path> = mounts.iter().map(|m| m.mount_point()).collect();
     assert_eq!(
         mount_points,
@@ -1203,17 +1200,39 @@ fn test_expand_rootfs_mounts_and_temp_dir_lifecycle() {
             mode: Some(super::super::vfs::AccessMode::ReadOnly),
         }
     );
+    assert_eq!(
+        mounts[4],
+        Mount::Scratch {
+            mount_point: PathBuf::from("/tmp"),
+        }
+    );
 
-    // Attaching temp dir to VFS removes it automatically when VFS drops.
-    let mut vfs = VFS::default();
-    vfs.attach_temp_dir(ephem);
-    assert!(ephem_path.is_dir());
+    // Building VFS from expanded mounts creates and owns the scratch tempdir; dropping VFS deletes it.
+    let vfs = VFS::from_mounts(
+        mounts,
+        Shared::new(ProgramStats::default()),
+        Path::new("/"),
+        false,
+    )
+    .unwrap();
+    let tmp_host = vfs
+        .resolve(
+            Path::new("/tmp"),
+            super::super::vfs::Intent::Read,
+            super::super::vfs::Links::Stop,
+            Path::new("/"),
+        )
+        .unwrap()
+        .host_path()
+        .unwrap()
+        .to_path_buf();
+    assert!(tmp_host.is_dir());
     drop(vfs);
-    assert!(!ephem_path.exists());
+    assert!(!tmp_host.exists());
 
-    // 2. With /sys missing and user /tmp override: omits /sys and skips ephemeral tempdir.
+    // 2. With /sys missing and user /tmp override: omits /sys and skips Mount::Scratch.
     let missing_sys = tmp.path().join("no_such_sys");
-    let (mounts, ephem) = expand_rootfs_mounts(
+    let mounts = expand_rootfs_mounts(
         Mount::Bind {
             mount_point: PathBuf::from("/"),
             host: root_dir.clone(),
@@ -1227,7 +1246,6 @@ fn test_expand_rootfs_mounts_and_temp_dir_lifecycle() {
         &missing_sys,
     )
     .unwrap();
-    assert!(ephem.is_none());
     let mount_points: Vec<&Path> = mounts.iter().map(|m| m.mount_point()).collect();
     assert_eq!(
         mount_points,
@@ -1238,6 +1256,7 @@ fn test_expand_rootfs_mounts_and_temp_dir_lifecycle() {
             Path::new("/tmp"),
         ]
     );
+    assert!(!mounts.iter().any(|m| matches!(m, Mount::Scratch { .. })));
 
     // 3. Invalid rootfs variant and non-root mount point fail.
     assert!(

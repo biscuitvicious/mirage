@@ -61,7 +61,7 @@ Add a high-level `--rootfs SPEC` CLI option and `Mirage::rootfs` library builder
   2. `/proc` (initially real bind until Step 2 switches it to `Mount::Proc`).
   3. `/sys:ro` if `/sys` exists on the host (omit cleanly otherwise).
   4. `/dev` bind mount (host `/dev`).
-  5. Ephemeral RW `/tmp` (fresh temporary directory scoped to the `Bootstrap` lifetime).
+  5. Ephemeral RW `/tmp` (implemented via `Mount::Scratch`, `-m /tmp:scratch`, owning an `Arc<TempDir>` in `BindFilesystem`).
   6. All user-supplied `-m` mounts appended last so they override any macro mount.
 - Defaults set by `--rootfs`:
   - `clear_env = true` (explicitly opts out of host env inheritance; user `--env` still overrides/adds).

@@ -354,6 +354,7 @@ impl Mount {
                 parent_anchor: None,
                 resolved_mode: mode.unwrap_or(AccessMode::ReadWrite),
                 shadow: false,
+                owned_temp_dir: None,
             }),
             Mount::Shadow {
                 mount_point,
@@ -369,6 +370,15 @@ impl Mount {
                 parent_anchor: None,
                 resolved_mode: mode.unwrap_or(AccessMode::ReadWrite),
                 shadow: true,
+                owned_temp_dir: None,
+            }),
+            Mount::Scratch { mount_point } => Box::new(BindFilesystem {
+                origin: Mount::Scratch { mount_point },
+                resolved_host: AnchoredPath::new(PathBuf::new()),
+                parent_anchor: None,
+                resolved_mode: AccessMode::ReadWrite,
+                shadow: false,
+                owned_temp_dir: None,
             }),
             Mount::Overlay {
                 mount_point,
@@ -570,6 +580,10 @@ pub(super) struct BindFilesystem {
     /// Whether this bind allows the host target to be absent/deleted back to
     /// absent (`Mount::Shadow`).
     shadow: bool,
+    /// Ephemeral host directory backing a `Mount::Scratch` mount; kept alive
+    /// via `Arc` so cloned `VFS` instances share ownership and deletion happens
+    /// automatically when the last clone drops.
+    owned_temp_dir: Option<std::sync::Arc<tempfile::TempDir>>,
 }
 
 impl BindFilesystem {
@@ -579,6 +593,8 @@ impl BindFilesystem {
             resolved
         } else if let Mount::Bind { host, .. } | Mount::Shadow { host, .. } = &self.origin {
             host.as_path()
+        } else if matches!(self.origin, Mount::Scratch { .. }) {
+            Path::new("")
         } else {
             unreachable!()
         }
@@ -631,6 +647,24 @@ impl Filesystem for BindFilesystem {
     }
 
     fn prepare(&mut self, host_cwd: &Path, mkdir: bool) -> io::Result<()> {
+        if matches!(self.origin, Mount::Scratch { .. }) {
+            if self.owned_temp_dir.is_some() {
+                return Ok(());
+            }
+            let dir = tempfile::Builder::new()
+                .prefix("mirage-scratch-")
+                .tempdir()?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o1777));
+            }
+            let mut ap = AnchoredPath::new(fs::canonicalize(dir.path())?);
+            let _ = ap.open_anchor(host_cwd);
+            self.resolved_host = ap;
+            self.owned_temp_dir = Some(std::sync::Arc::new(dir));
+            return Ok(());
+        }
         let raw = match &self.origin {
             Mount::Bind { host, .. } | Mount::Shadow { host, .. } => host.clone(),
             _ => unreachable!(),
